@@ -296,8 +296,45 @@ test("install --apply: creates both ohmyai and oh-my-ai links, and a rerun keeps
   const userFile = path.join(sb.bin, "ohmyai");
   fs.rmSync(userFile);
   fs.writeFileSync(userFile, "user file\n");
-  cli(sb, ["install", "--apply"]);
+  const conflict = cli(sb, ["install", "--apply"]);
+  assert.notEqual(conflict.status, 0);
+  assert.match(conflict.stderr, /PARTIAL/);
   assert.equal(fs.readFileSync(userFile, "utf8"), "user file\n");
+});
+
+test("bootstrap installs and start forwards argv and cwd without a shell", () => {
+  const sb = makeFixture("bootstrap-start");
+  const bootstrap = spawnSync(path.join(sb.clone, "ohmyai"), ["install", "--apply"], {
+    cwd: sb.clone, env: envFor(sb), encoding: "utf8",
+  });
+  assert.equal(bootstrap.status, 0, `${bootstrap.stdout}\n${bootstrap.stderr}`);
+  const fakeBin = path.join(sb.base, "fake bin");
+  const project = path.join(sb.base, "project space");
+  fs.mkdirSync(fakeBin);
+  fs.mkdirSync(project);
+  for (const name of ["codex", "claude"]) {
+    fs.writeFileSync(path.join(fakeBin, name), '#!/bin/sh\nprintf "%s\\n" "$PWD" "$@"\nexit 23\n', { mode: 0o755 });
+    const result = spawnSync(path.join(sb.bin, "ohmyai"), ["start", name, "a b", "$(touch nope)"], {
+      cwd: project, env: envFor(sb, { PATH: `${fakeBin}:${process.env.PATH}` }), encoding: "utf8",
+    });
+    assert.equal(result.status, 23, result.stderr);
+    assert.equal(result.stdout, `${project}\na b\n$(touch nope)\n`);
+    assert.equal(fs.existsSync(path.join(project, "nope")), false);
+  }
+  assert.equal(cli(sb, ["start", "bad"]).status, 2);
+  assert.equal(cli(sb, ["start", "codex"], { PATH: "/nonexistent" }).status, 127);
+});
+
+test("bootstrap preserves existing global instructions and reports incomplete install", () => {
+  const sb = makeFixture("bootstrap-conflict");
+  fs.mkdirSync(sb.codex, { recursive: true });
+  fs.writeFileSync(path.join(sb.codex, "AGENTS.md"), "personal instructions\n");
+  const result = spawnSync(path.join(sb.clone, "ohmyai"), ["install", "--apply"], {
+    cwd: sb.clone, env: envFor(sb), encoding: "utf8",
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /PARTIAL/);
+  assert.equal(fs.readFileSync(path.join(sb.codex, "AGENTS.md"), "utf8"), "personal instructions\n");
 });
 
 test("doctor: delegates to setup.sh, prints fix hints for dangling links, strict fails", () => {

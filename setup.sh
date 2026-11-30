@@ -628,8 +628,25 @@ install_shared() {
 
   safe_link "$REPO/claude/CLAUDE.md" "$CLAUDE_DIR/CLAUDE.md" "Claude instruction"
   safe_link "$REPO/AGENTS.md" "$CODEX_DIR/AGENTS.md" "Codex instruction"
+  if [ "$DRY_RUN" -ne 1 ]; then
+    for instruction_pair in claude codex; do
+      if [ "$instruction_pair" = claude ]; then
+        instruction_source="$REPO/claude/CLAUDE.md"; instruction_target="$CLAUDE_DIR/CLAUDE.md"
+      else
+        instruction_source="$REPO/AGENTS.md"; instruction_target="$CODEX_DIR/AGENTS.md"
+      fi
+      if ! same_managed_path "$instruction_source" "$instruction_target"; then
+        say "FAIL: $instruction_pair instruction is not linked; existing path preserved ($instruction_target)"
+        INSTALL_FAILURE=1
+      fi
+    done
+  fi
   safe_link "$REPO/scripts/oh-my-ai.mjs" "$LOCAL_BIN/oh-my-ai" "oh-my-ai"
   safe_link "$REPO/scripts/oh-my-ai.mjs" "$LOCAL_BIN/ohmyai" "ohmyai"
+  if [ "$DRY_RUN" -ne 1 ] && ! same_managed_path "$REPO/scripts/oh-my-ai.mjs" "$LOCAL_BIN/ohmyai"; then
+    say "FAIL: ohmyai entry is not linked; existing path preserved ($LOCAL_BIN/ohmyai)"
+    INSTALL_FAILURE=1
+  fi
   safe_link "$REPO/scripts/harness-event.mjs" "$LOCAL_BIN/harness-event" "harness-event"
   install_runtime_hooks claude "$REPO/claude/settings.json" "$CLAUDE_DIR/settings.json" "Claude managed hooks"
   install_runtime_hooks codex "$REPO/codex/hooks.json" "$CODEX_DIR/hooks.json" "Codex managed hooks"

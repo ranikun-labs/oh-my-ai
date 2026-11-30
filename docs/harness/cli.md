@@ -10,8 +10,8 @@
 
 ```bash
 git clone <oh-my-ai 저장소 URL> && cd oh-my-ai
-./setup.sh --install-shared --dry-run     # 변경 없이 무엇이 만들어질지 확인
-./setup.sh --install-shared               # 적용 (기존 사용자 파일은 덮어쓰지 않는다)
+./ohmyai install                         # 변경 없이 무엇이 만들어질지 확인
+./ohmyai install --apply                 # 적용 (기존 사용자 파일은 덮어쓰지 않는다)
 ohmyai status                             # 설치 결과 확인 (또는 node scripts/oh-my-ai.mjs status)
 ```
 
@@ -36,6 +36,7 @@ ohmyai status                             # 설치 결과 확인 (또는 node sc
 | `ohmyai status [--json]` | 한 화면 요약 (읽기 전용). OK/WARN/FAIL 집계 후 `doctor` 안내 | skill-discovery, merge-runtime-hooks, render-instructions(임시 복사본) |
 | `ohmyai doctor [--strict]` | 점검 결과 + 상태별 수정 안내 | `setup.sh --doctor`, `setup.sh --doctor-dev-main-flow` |
 | `ohmyai install [--profile N] [--dev-main-flow [--with-handoff] [--with-record-sync] [--with-spec]] [--apply]` | 기본은 dry-run. `--apply` 해야 변경 | `setup.sh --install-shared` / `--install-profile` / `--install-dev-main-flow` |
+| `ohmyai start <codex\|claude> [args...]` | 현재 디렉터리에서 설치된 런타임 실행 | codex 또는 claude |
 | `ohmyai update [--ref REF] [--apply]` | `git fetch` 후 기준 ref(기본 `origin/master`)와 비교 | git; `--apply` 시 render + doctor |
 | `ohmyai config list|get|set` | 사용자 설정 조회·저장 | 직접 (`config.json`) |
 | `ohmyai skills [--core\|--library\|--all] [--json]` | Skill 목록, 출처, explicit-only, 노출 상태 | skill-discovery |

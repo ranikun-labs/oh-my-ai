@@ -52,16 +52,21 @@ Windows는 Public V1 검증 범위에 포함되지 않습니다. `ripgrep`은 �
 ## Quick Start
 
 ```bash
-git clone --branch v1.0.0 \
+git clone \
   https://github.com/aixion1506/oh-my-ai.git \
   ~/Github/oh-my-ai
 
 cd ~/Github/oh-my-ai
 
-make doctor
-make install-shared
-make doctor-strict
+./ohmyai install --apply
+
+# ~/.local/bin을 PATH에 추가한 뒤 실제 작업 디렉터리에서 실행
+cd /path/to/your/project
+ohmyai start codex  # 또는 ohmyai start claude
 ```
+
+설치는 기존 전역 instruction 파일과 링크를 보존하고 충돌이 있으면 불완전한 설치를 보고합니다. 기본 Core Skill을 연결하며 Library Skill은 별도 선택입니다. 런타임은 미리 설치하고 로그인해야 합니다. `ohmyai update --apply`로 갱신합니다.
+로컬 및 Cloud 런타임에서 실제 공급과 호출을 확인하려면 [Client supply check](docs/testing/client-supply-check.md)를 따르세요.
 
 ### Opt-in Codex workflow Skills
 
@@ -180,7 +185,7 @@ substitution can execute an installation example.
 
 설치는 non-destructive 방식입니다. 같은 이름의 사용자 Skill이나 손상된 설정처럼 자동으로 해결할 수 없는 충돌은 원본을 보존하고 실패로 보고합니다.
 
-이 Quick Start는 `v1.0.0` Stable Tag에 설치를 고정합니다. Git에는 branch 이름 대신 `HEAD (no branch)`가 표시되는데, 이는 현재 설치가 특정 Release Version에 고정되어 `master`의 이후 변경을 자동으로 받지 않는 정상 상태입니다. 새 버전은 자동으로 설치되지 않으며, 이 설치 방식에서는 `make update`를 사용하지 않습니다.
+Quick Start는 기본 Branch를 추적합니다. Stable Tag를 직접 선택한 설치는 새 버전으로 자동 이동하지 않습니다.
 
 ## 업데이트
 
@@ -202,6 +207,16 @@ make doctor-strict
 
 ### Branch-tracking 설치
 
+공유 설치를 한 번 갱신하면 `ohmyai`가 설치됩니다. `~/.local/bin`이
+`PATH`에 있으면 어느 폴더에서든 아래 명령을 실행할 수 있습니다.
+
+```bash
+ohmyai update
+```
+
+`ohmyai update`는 변경 사항을 확인하며, `ohmyai update --apply`는 조건을 충족하면 fast-forward 후 설치를 갱신합니다.
+
+
 `make update`는 `master` 같은 Git Branch를 추적하는 개발·검증용 Clone에서만 사용할 수 있습니다. Stable Tag 설치본에서는 사용하지 않습니다.
 
 ```bash
@@ -209,7 +224,7 @@ make update
 make doctor-strict
 ```
 
-Branch-tracking 설치는 최신 branch 변경을 추적하는 개발용 방식이며, Public Stable Release에 고정된 기본 설치가 아닙니다.
+`make update`는 현재 브랜치가 추적하는 원격 브랜치로 빠른 병합(fast-forward)한 뒤, 공유 지침과 스킬 설치를 갱신합니다. 커밋되지 않은 추적 파일 변경이 있거나 두 브랜치 이력이 갈라져 있으면 멈춥니다.
 
 ## 첫 실행
 

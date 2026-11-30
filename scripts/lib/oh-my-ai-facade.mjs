@@ -20,7 +20,7 @@ import {
 } from "./oh-my-ai-config.mjs";
 
 export const FACADE_COMMANDS = Object.freeze([
-  "version", "--version", "status", "doctor", "install", "update", "config", "skills", "models", "help", "--help", "-h",
+  "version", "--version", "status", "doctor", "install", "start", "update", "config", "skills", "models", "help", "--help", "-h",
 ]);
 
 // model policy 는 scripts/model-policy.mjs (PR #227) 에 있다. 이 파사드는 정책 로직을 갖지 않고 그대로 넘긴다.
@@ -59,6 +59,8 @@ export function runFacade(command, args, ctx) {
       return cmdDoctor(repoRoot, env, args, io);
     case "install":
       return cmdInstall(repoRoot, env, args, io);
+    case "start":
+      return cmdStart(args, env, io);
     case "update":
       return cmdUpdate(repoRoot, env, args, io);
     case "config":
@@ -75,6 +77,20 @@ export function runFacade(command, args, ctx) {
       err(`unknown command: ${command}`);
       return 2;
   }
+}
+
+function cmdStart(args, env, { err }) {
+  const [runtime, ...runtimeArgs] = args;
+  if (runtime !== "codex" && runtime !== "claude") {
+    err(`usage: ${BIN} start <codex|claude> [args...]`);
+    return 2;
+  }
+  const result = spawnSync(runtime, runtimeArgs, { env, stdio: "inherit" });
+  if (result.error) {
+    err(`cannot start ${runtime}: ${result.error.message}`);
+    return result.error.code === "ENOENT" ? 127 : 1;
+  }
+  return result.status ?? 1;
 }
 
 // ---------- helpers ----------
@@ -441,8 +457,8 @@ function bootstrapHint(localBin) {
   return [
     "=== bootstrap (ohmyai 미설치: 진입점 링크가 없습니다) ===",
     "  git clone <oh-my-ai 저장소 URL> && cd oh-my-ai",
-    "  ./setup.sh --install-shared --dry-run    # 변경 없이 미리 보기",
-    "  ./setup.sh --install-shared              # 적용 (기존 사용자 파일은 보존)",
+    "  ./ohmyai install                         # 변경 없이 미리 보기",
+    "  ./ohmyai install --apply                 # 적용 (기존 사용자 파일은 보존)",
     "  ohmyai status                            # 결과 확인",
     `  PATH: ${localBin} 이 PATH에 있어야 ohmyai를 실행할 수 있습니다 (echo $PATH 로 확인, 없으면 셸 설정에 추가).`,
     "  Windows Native: install/doctor/update --apply 는 UNSUPPORTED (bash 필요). WSL 안에서 실행하세요.",
@@ -1220,6 +1236,7 @@ function cmdHelp({ out }) {
   out("  doctor [--strict]            setup.sh --doctor / --doctor-dev-main-flow 위임 + 수정 안내");
   out("  install [--profile N] [--dev-main-flow [--with-handoff] [--with-record-sync] [--with-spec]] [--with <id>]... [--apply]");
   out("                               기본 dry-run. --apply: shared + Core 링크(claude/codex). Library는 --with <id>로만 추가. 기존 파일 보존, 실패는 PARTIAL + exit 1");
+  out("  start <codex|claude> [args...]  현재 디렉터리에서 선택한 런타임 실행");
   out("  update [--ref REF] [--apply] [--force-worktrees]  fetch 후 비교 (기본 origin/master). --apply: clean fast-forward → render → Core 링크 → doctor");
   out("  config list|get|set         ~/.config/oh-my-ai/config.json (update.policy, context.inject, context.preload)");
   out("  skills [--core|--library|--all] [--json]   Skill 목록, 출처, explicit-only, 노출 상태");

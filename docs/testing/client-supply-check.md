@@ -1,0 +1,12 @@
+# Client supply check
+
+Use this checklist in the target environment after installation. Record the source commit (`git -C <oh-my-ai-checkout> rev-parse HEAD`), client version, environment, and each observed result. Files and links on disk alone do not prove a client loaded or invoked them. Keep any existing user instructions and resolve installer conflicts deliberately.
+
+| Surface | Supply and native-session check |
+| --- | --- |
+| Local Codex | Run `ohmyai doctor --strict`; inspect the reported conflicts and the intended `~/.codex/AGENTS.md` and `~/.agents/skills/work-start` paths. In a **new** Codex session started from a test project with `ohmyai start codex`, verify the client's own available-skill display if exposed, then explicitly invoke `$work-start` with a harmless test task. Check that its candidate appears under that project. |
+| Local Claude | Run `ohmyai doctor --strict`; inspect the reported conflicts and the intended `~/.claude/CLAUDE.md` and `~/.claude/skills/work-start` paths. In a **new** Claude session started from a test project with `ohmyai start claude`, verify the client's own available-skill display if exposed, then explicitly invoke `/work-start` with a harmless test task. Check that its candidate appears under that project. |
+| Cloud Codex | In the actual cloud session, identify the checkout, its commit, and the client's supported instruction and skill source/catalog. Inspect the paths the client actually exposes. If supported and supplied, start a new session in a test project and explicitly invoke `$work-start`; check the candidate in that project. |
+| Cloud Claude | In the actual cloud session, identify the checkout, its commit, and the client's supported instruction and skill source/catalog. Inspect the paths the client actually exposes. If supported and supplied, start a new session in a test project and explicitly invoke `/work-start`; check the candidate in that project. |
+
+For each surface record separately: source revision, supply path, client-observed loading/discovery, explicit invocation, and artifact location. If the client cannot expose a loaded source or catalog, record loading/discovery as unknown; a manual file read is not native loading. If a cloud environment does not supply the paths or runtime, record that check as not run and use its documented provisioning mechanism; local installation does not supply a separate cloud session. Do not infer that a successful invocation proves which instruction file was loaded. The work-start candidate requires human review.
