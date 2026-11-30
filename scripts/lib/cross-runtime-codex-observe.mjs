@@ -46,7 +46,8 @@ export function isValidUsage(value) {
   return value != null && typeof value === "object" && !Array.isArray(value) &&
     required.every(field => Number.isSafeInteger(value[field]) && value[field] >= 0) &&
     optional.every(field => !(field in value) || (Number.isSafeInteger(value[field]) && value[field] >= 0)) &&
-    value.cached_input_tokens <= value.input_tokens;
+    value.cached_input_tokens <= value.input_tokens &&
+    [...required, ...optional].some(field => value[field] > 0);
 }
 
 // Thread-cumulative values must never be summed; tokens cannot determine subscription usage deduction.
@@ -76,8 +77,10 @@ export function extractEffectiveSettings(rolloutJsonlText) {
       const event = JSON.parse(line);
       if (event.type === "turn_context") {
         context = event.payload ?? {};
-        turnContextCount++;
-        turnIds.push(context.turn_id);
+        if (typeof context.turn_id !== "string" || !context.turn_id || !turnIds.includes(context.turn_id)) {
+          turnIds.push(context.turn_id);
+          turnContextCount++;
+        }
       }
       if (event.type === "event_msg" && event.payload?.type === "task_complete") {
         completedTurnId = event.payload.turn_id ?? event.payload.turn_attribution?.turn_id;
@@ -131,7 +134,14 @@ export function evaluateExecOutcome({ requested, exitCode, timedOut, events, eff
   const baselineTurnIds = Array.isArray(baseline?.turnIds) ? baseline.turnIds : [];
   if (baselineTurnIds.includes(effective.turnId)) return indeterminate("STALE_TURN");
   if (requested.mode === "RESUME" &&
-      (!Array.isArray(effective.turnIds) || effective.turnIds.length !== baselineTurnIds.length + 1)) {
+      (!Array.isArray(effective.turnIds) ||
+       baselineTurnIds.some(id => typeof id !== "string" || !id) ||
+       effective.turnIds.some(id => typeof id !== "string" || !id) ||
+       new Set(baselineTurnIds).size !== baselineTurnIds.length ||
+       new Set(effective.turnIds).size !== effective.turnIds.length ||
+       baselineTurnIds.some(id => !effective.turnIds.includes(id)) ||
+       effective.turnIds.length !== baselineTurnIds.length + 1 ||
+       !effective.turnIds.includes(effective.turnId))) {
     return indeterminate("TURN_COUNT_UNEXPECTED");
   }
   if (typeof effective.turnId !== "string" || !effective.turnId ||
