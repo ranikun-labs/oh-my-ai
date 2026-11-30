@@ -73,9 +73,16 @@ try {
   observeDenied(evidence, "worktree_dirty");
   fs.writeFileSync(tracked, original);
   runGit(evidenceRepo, ["add", "README.md"]);
+  for (const flag of ["assume-unchanged", "skip-worktree"]) {
+    runGit(evidenceRepo, ["update-index", `--${flag}`, "README.md"]);
+    fs.appendFileSync(tracked, "hidden change");
+    observeDenied(evidence, "worktree_visibility_unverified");
+    runGit(evidenceRepo, ["update-index", `--no-${flag}`, "README.md"]);
+    fs.writeFileSync(tracked, original);
+  }
   fs.writeFileSync(path.join(evidenceRepo, "untracked.txt"), "fixture");
   observeDenied(evidence, "worktree_dirty");
-  pass("RPL-154 source evidence via handoff-preflight (12 cases)");
+  pass("RPL-154 source evidence via handoff-preflight (14 cases)");
 
   const noActivity = checkpointStatus({ cwd: primary, env: fixtureEnv });
   assert.equal(noActivity.availability, "available");
