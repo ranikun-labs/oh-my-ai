@@ -1,0 +1,18 @@
+import assert from 'node:assert/strict';
+import { summarizeExecEvents, isValidUsage, usageDelta, evaluateExecOutcome } from './lib/cross-runtime-codex-observe.mjs';
+const zero = { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 };
+const real = { input_tokens: 8, cached_input_tokens: 0, output_tokens: 0 };
+const withOptional = { ...zero, reasoning_output_tokens: 1 };
+assert.equal(isValidUsage(zero), false);
+assert.equal(isValidUsage({ ...zero, cache_write_input_tokens: 0, reasoning_output_tokens: 0 }), false);
+assert.equal(isValidUsage(real), true);
+assert.equal(isValidUsage(withOptional), true);
+assert.equal(usageDelta(zero, real), 'UNKNOWN');
+assert.deepEqual(usageDelta(real, real), { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, nonCachedInput: 0 });
+const receive = usage => summarizeExecEvents([JSON.stringify({ type: 'thread.started', thread_id: 't' }), JSON.stringify({ type: 'turn.completed', usage })].join('\n'));
+const requested = { model: 'm', effort: 'low', sandbox: 'read-only', cwd: '/repo' };
+const effective = { sessionId: 't', turnId: 'turn', completedTurnId: 'turn', model: 'm', effort: 'low', sandbox: 'read-only', cwd: '/repo', modelProvider: 'openai' };
+const evaluate = usage => evaluateExecOutcome({ requested, exitCode: 0, events: receive(usage), effective });
+assert.deepEqual(evaluate(zero), { status: 'INDETERMINATE', code: 'USAGE_EVIDENCE_INVALID', retryAllowed: false });
+assert.deepEqual(evaluate(real), { status: 'SUCCEEDED' });
+console.log('all-zero sentinel, individual zero fields, optional tokens, cumulative delta and outcome PASS');
