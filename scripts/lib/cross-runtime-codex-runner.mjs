@@ -5,7 +5,7 @@ import { spawn as spawnDefault } from "node:child_process";
 import { buildCodexExecArgs, resolveCodexExecutable, buildSpawnEnv, classifyLoginStatus,
   classifyUsage } from "./cross-runtime-codex-exec.mjs";
 import { summarizeExecEvents, extractEffectiveSettings, evaluateExecOutcome,
-  normalizeSandbox } from "./cross-runtime-codex-observe.mjs";
+  normalizeSandbox, isValidUsage } from "./cross-runtime-codex-observe.mjs";
 
 const boundary = { claim_status: "NOT_ACQUIRED", dispatch_status: "NOT_RUN" };
 const blocked = code => ({ status: "BLOCKED", code, attemptBoundary: { ...boundary } });
@@ -13,7 +13,7 @@ const limit = 64 * 1024 * 1024;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function safeUsage(usage) {
-  if (!usage || typeof usage !== "object") return null;
+  if (!isValidUsage(usage)) return null;
   const fields = ["input_tokens", "cached_input_tokens", "output_tokens", "cache_write_input_tokens",
     "reasoning_output_tokens"];
   return Object.fromEntries(fields.filter(key => Number.isSafeInteger(usage[key])).map(key => [key, usage[key]]));
