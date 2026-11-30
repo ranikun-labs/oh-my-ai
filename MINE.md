@@ -10,13 +10,14 @@
 
 ### born-here (처음부터 이 레포에서 만든 것)
 - `skills/adaptive-goal-closure/` — 승인된 목표를 READY→실행→검증→독립 검수→재개까지 이어가는 F4 명시 호출 플레이북
+- `skills/batch-report/` — 병렬 에이전트 결과를 Main이 검증하고 다음 판단을 내릴 수 있도록 근거를 보존해 묶고, 사용자에게 종합 1개로 전달
 - `skills/completion-notify/` — Codex·Claude Turn 완료 알림을 opt-in으로 안전하게 설치·점검·제거하는 로컬 통합
 - `skills/cross-runtime-delegate/` — Owner-approved read-only Codex worker delegation for RPL-118
 - `skills/daily-report/` — Optional Slack/Notion 일일보고 workflow
 - `skills/dev-main-flow/` — 기존 개발 기능·승인·실행·범용 인계·서비스별 보고를 연결하는 임시 진입 안내
 - `skills/engineering-communication-ko/` — 개발 결과를 사용자 관점과 검증 근거 중심으로 한국어 보고
 - `skills/execution-recovery/` — 도구·권한·샌드박스 장애의 재시도 폭주를 차단하고 안전하게 대피
-- `skills/f1/` — 개발 결과를 F1 보고 순서로 정리하고, 보고서 파일이면 구조 advisory를 읽기 전용으로 실행
+- `skills/f1/` — 일반 질문·설계·연구의 핵심정리와 개발 F1 보고를 구분하고 정식 보고서의 구조 검사를 유지
 - `skills/git-work-preflight/` — Git Mutation 전 공통으로 소비하는 읽기 전용 Repository 안전 Gate
 - `skills/handoff-prompt/` — 세션 전환 시 다음 AI 세션에 붙여넣을 handoff prompt를 사람이 직접 작성하도록 안내
 - `skills/harness-automation/` — 반복 업무를 감지하고 적절한 자동화 형태로 구조화
