@@ -194,7 +194,7 @@ Guard 상태를 unresolved로 유지한다.
 oh-my-ai context-checkpoint handoff-preflight --evidence-stdin --base-ref refs/remotes/origin/master --json < checkpoint.json
 ```
 
-`LOCAL_SOURCE_MATCH`는 확인한 로컬 Git 근거만 재사용할 후보가 됨을 뜻한다. `NOT_REUSABLE`이면 해당 근거를 재사용하기 전에 차이를 확인한다. 승인 효력은 항상 `NOT_VERIFIED`이며, 원격 ref의 최신 여부·Writer 소유권·Native Resume/Compact는 별도 확인한다. 이 검사 결과는 기존 Handoff 허용 여부나 체크포인트 해결 상태를 변경하지 않는다.
+`LOCAL_SOURCE_MATCH`는 확인한 로컬 Git 근거만 재사용할 후보가 됨을 뜻한다. `NOT_REUSABLE`이면 해당 근거를 재사용하기 전에 차이를 확인한다. Git이 일부 경로의 변경을 숨길 수 있는 index 설정(`assume-unchanged`, `skip-worktree`)도 확인 불가로 처리한다. 승인 효력은 항상 `NOT_VERIFIED`이며, 원격 ref의 최신 여부·Writer 소유권·Native Resume/Compact는 별도 확인한다. 이 검사 결과는 기존 Handoff 허용 여부나 체크포인트 해결 상태를 변경하지 않는다.
 
 예를 들어 승인된 Git 설계의 새 revision에서 완료 기준이 바뀌었지만 Confluence 요약의 최신 읽기 버전에 이전 기준이 남아 있다면, 두 원본의 경로와 revision/버전, 달라진 조건, 담당 Owner를 함께 남긴다. 다음 세션에서는 이를 갱신 후보로 읽는다. 실제 문서 갱신은 대상 문서와 승인 범위를 확인한 뒤 `work-record-sync`의 쓰기 전 재조회와 변경 후 검증 절차를 따른다.
 

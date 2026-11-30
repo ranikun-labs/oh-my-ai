@@ -281,7 +281,14 @@ export function verifyCheckpointSource({ cwd, baseRef, evidence }) {
   }
   if (base !== evidence.base) return result("NOT_REUSABLE", "base_changed");
 
-  const dirty = gitCommand(cwd, ["--no-optional-locks", "status", "--porcelain=v1",
+  // Git status hides paths marked assume-unchanged or skip-worktree.
+  const indexEntries = gitCommand(cwd, ["ls-files", "-v", "-z"]);
+  if (indexEntries === null) return result("NOT_REUSABLE", "git_unavailable");
+  if (/(?:^|\0)[a-zS] /u.test(indexEntries)) {
+    return result("NOT_REUSABLE", "worktree_visibility_unverified");
+  }
+  const dirty = gitCommand(cwd, ["--no-optional-locks", "-c", "core.fsmonitor=false",
+    "status", "--porcelain=v1",
     "--untracked-files=all", "--ignore-submodules=none"]);
   if (dirty === null) return result("NOT_REUSABLE", "git_unavailable");
   if (dirty) return result("NOT_REUSABLE", "worktree_dirty");
