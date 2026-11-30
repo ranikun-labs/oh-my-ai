@@ -28,6 +28,55 @@ try {
     XDG_STATE_HOME: stateHome,
   };
 
+  const evidenceRepo = makeRepository("checkpoint-source");
+  const gitValue = (...args) => {
+    const result = spawnSync("git", args, { cwd: evidenceRepo, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const base = gitValue("rev-parse", "HEAD");
+  runGit(evidenceRepo, ["branch", "evidence-base"]);
+  runGit(evidenceRepo, ["commit", "--allow-empty", "-qm", "candidate"]);
+  const evidence = { base, head: gitValue("rev-parse", "HEAD"), tree: gitValue("rev-parse", "HEAD^{tree}") };
+  const baseRef = "refs/heads/evidence-base";
+  const observeEvidence = (payload, expected, reason, ref = baseRef) => {
+    const result = runEntry(evidenceRepo, fixtureEnv,
+      ["context-checkpoint", "handoff-preflight", "--evidence-stdin", "--base-ref", ref, "--json"],
+      payload);
+    assert.equal(result.status, expected === "LOCAL_SOURCE_MATCH" ? 0 : 1, result.stderr);
+    const output = JSON.parse(result.stdout);
+    assert.equal(output.source_evidence.status, expected);
+    assert.equal(output.source_evidence.reason_code, reason);
+    assert.equal(output.source_evidence.approval_validity, "NOT_VERIFIED");
+    assert.equal(output.allow_handoff, true);
+    assert.equal(output.hard_block, false);
+    assert.equal(output.checkpoint_state, "clean");
+  };
+  const observeDenied = (payload, reason, ref) => observeEvidence(payload, "NOT_REUSABLE", reason, ref);
+  observeEvidence({ ...evidence, approval: "must not become authoritative" }, "LOCAL_SOURCE_MATCH");
+  observeDenied({ ...evidence, head: "0".repeat(40) }, "head_or_tree_changed");
+  observeDenied({ ...evidence, tree: "0".repeat(40) }, "head_or_tree_changed");
+  observeDenied({ ...evidence, base: "0".repeat(40) }, "base_not_verified");
+  observeDenied({ ...evidence, base: "HEAD" }, "invalid_source_identity");
+  observeDenied("", "invalid_source_identity");
+  observeDenied("x".repeat(65537), "invalid_source_identity");
+  observeDenied(evidence, "base_not_verified", "refs/heads/nonexistent");
+  runGit(evidenceRepo, ["branch", "-f", "evidence-base", "HEAD"]);
+  observeDenied(evidence, "base_changed");
+  runGit(evidenceRepo, ["branch", "-f", "evidence-base", base]);
+
+  const tracked = path.join(evidenceRepo, "README.md");
+  const original = fs.readFileSync(tracked);
+  fs.appendFileSync(tracked, "changed");
+  observeDenied(evidence, "worktree_dirty");
+  runGit(evidenceRepo, ["add", "README.md"]);
+  observeDenied(evidence, "worktree_dirty");
+  fs.writeFileSync(tracked, original);
+  runGit(evidenceRepo, ["add", "README.md"]);
+  fs.writeFileSync(path.join(evidenceRepo, "untracked.txt"), "fixture");
+  observeDenied(evidence, "worktree_dirty");
+  pass("RPL-154 source evidence via handoff-preflight (12 cases)");
+
   const noActivity = checkpointStatus({ cwd: primary, env: fixtureEnv });
   assert.equal(noActivity.availability, "available");
   assert.equal(noActivity.checkpoint_state, "clean");

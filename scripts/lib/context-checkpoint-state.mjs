@@ -254,6 +254,40 @@ export function checkpointHandoffPreflight(options = {}) {
   };
 }
 
+// This checks local Git evidence only. Approval and Runtime custody stay with
+// the existing handoff and governance contracts.
+export function verifyCheckpointSource({ cwd, baseRef, evidence }) {
+  const result = (status, reason_code) => ({
+    status, ...(reason_code ? { reason_code } : {}), approval_validity: "NOT_VERIFIED",
+  });
+  const sha = /^[a-f0-9]{40}$/;
+  if (![evidence?.base, evidence?.head, evidence?.tree].every(value =>
+    typeof value === "string" && sha.test(value))) {
+    return result("NOT_REUSABLE", "invalid_source_identity");
+  }
+  if (typeof baseRef !== "string" || !/^refs\/(heads|remotes)\/.+$/u.test(baseRef)) {
+    return result("NOT_REUSABLE", "invalid_base_ref");
+  }
+
+  const headTree = gitPath(cwd, ["rev-parse", "HEAD", "HEAD^{tree}"]);
+  if (!headTree) return result("NOT_REUSABLE", "git_unavailable");
+  const [head, tree] = headTree.split(/\r?\n/u);
+  if (head !== evidence.head || tree !== evidence.tree) {
+    return result("NOT_REUSABLE", "head_or_tree_changed");
+  }
+  const base = gitPath(cwd, ["show-ref", "--verify", "--hash", baseRef]);
+  if (!base || gitCommand(cwd, ["merge-base", "--is-ancestor", evidence.base, head]) === null) {
+    return result("NOT_REUSABLE", "base_not_verified");
+  }
+  if (base !== evidence.base) return result("NOT_REUSABLE", "base_changed");
+
+  const dirty = gitCommand(cwd, ["--no-optional-locks", "status", "--porcelain=v1",
+    "--untracked-files=all", "--ignore-submodules=none"]);
+  if (dirty === null) return result("NOT_REUSABLE", "git_unavailable");
+  if (dirty) return result("NOT_REUSABLE", "worktree_dirty");
+  return result("LOCAL_SOURCE_MATCH");
+}
+
 function mutateState(scope, options, transform) {
   const selected = selectStateLocation(scope, options);
   if (selected.kind === "error") return unavailable(selected.reason, scope);
@@ -315,6 +349,10 @@ function resolveScope(options) {
 }
 
 function gitPath(cwd, args) {
+  return gitCommand(cwd, args) ?? "";
+}
+
+function gitCommand(cwd, args) {
   try {
     const result = spawnSync("git", args, {
       cwd,
@@ -322,9 +360,9 @@ function gitPath(cwd, args) {
       timeout: 1000,
       stdio: ["ignore", "pipe", "ignore"],
     });
-    return result.status === 0 ? result.stdout.trim() : "";
+    return result.status === 0 ? result.stdout.trim() : null;
   } catch {
-    return "";
+    return null;
   }
 }
 

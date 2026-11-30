@@ -10,6 +10,7 @@ import {
   checkpointHandoffPreflight,
   checkpointStatus,
   resolveCheckpoint,
+  verifyCheckpointSource,
 } from "./lib/context-checkpoint-state.mjs";
 import { rememberWorkStartExecution } from "./lib/work-start-execution-state.mjs";
 import { appendHookFailure } from "./lib/hook-failure-state.mjs";
@@ -73,7 +74,7 @@ function runWorkView(args) {
 
   let input;
   try {
-    input = JSON.parse(readWorkViewStdin());
+    input = JSON.parse(readBoundedStdin(8 * 1024 * 1024));
   } catch (error) {
     if (error.code === "WORK_VIEW_INPUT_TOO_LARGE") {
       process.stderr.write("work-view input exceeds 8388608 bytes\n");
@@ -319,6 +320,20 @@ function runContextCheckpoint(args) {
     && onlyOptions(args.slice(1), ["--json"])
   ) {
     result = checkpointHandoffPreflight({ cwd: process.cwd(), env: process.env });
+  } else if (action === "handoff-preflight" && args[1] === "--evidence-stdin" &&
+      args[2] === "--base-ref" && args[3] &&
+      (args.length === 4 || (args.length === 5 && args[4] === "--json"))) {
+    let evidence;
+    try {
+      evidence = JSON.parse(readBoundedStdin(64 * 1024));
+    } catch {
+      // Missing, malformed or oversized evidence must not be reused.
+    }
+    const cwd = process.cwd();
+    result = {
+      ...checkpointHandoffPreflight({ cwd, env: process.env }),
+      source_evidence: verifyCheckpointSource({ cwd, baseRef: args[3], evidence }),
+    };
   } else if (action === "resolve") {
     const resolution = args[1] || "";
     const sourceIndex = args.indexOf("--promotion-source");
@@ -352,7 +367,8 @@ function runContextCheckpoint(args) {
   } else {
     writeContextCheckpointText(action, result);
   }
-  process.exit(result.availability === "available" ? 0 : 1);
+  process.exit(result.availability === "available" &&
+    result.source_evidence?.status !== "NOT_REUSABLE" ? 0 : 1);
 }
 
 function onlyOptions(values, allowed) {
@@ -384,6 +400,11 @@ function writeContextCheckpointText(action, result) {
       process.stdout.write("choices: checkpoint | no_update | continue_unresolved\n");
     }
   }
+  if (result.source_evidence) {
+    const { status, reason_code, approval_validity } = result.source_evidence;
+    process.stdout.write(`source_evidence: ${status}${reason_code ? ` (${reason_code})` : ""}\n`);
+    process.stdout.write(`approval_validity: ${approval_validity}\n`);
+  }
   if (result.manual_checkpoint_required) {
     process.stdout.write("manual_action: run a Manual Context Checkpoint review\n");
   }
@@ -391,14 +412,13 @@ function writeContextCheckpointText(action, result) {
 
 function contextCheckpointUsage() {
   process.stderr.write("usage: oh-my-ai context-checkpoint status [--json]\n");
-  process.stderr.write("       oh-my-ai context-checkpoint handoff-preflight [--json]\n");
+  process.stderr.write("       oh-my-ai context-checkpoint handoff-preflight [--evidence-stdin --base-ref <local-ref>] [--json]\n");
   process.stderr.write("       oh-my-ai context-checkpoint resolve checkpointed --promotion-source <sanitized-ref> [--epoch <opaque-epoch-id>] [--json]\n");
   process.stderr.write("       oh-my-ai context-checkpoint resolve no-update [--epoch <opaque-epoch-id>] [--json]\n");
   process.exit(2);
 }
 
-function readWorkViewStdin() {
-  const limit = 8 * 1024 * 1024;
+function readBoundedStdin(limit) {
   const buffer = Buffer.allocUnsafe(limit + 1);
   let total = 0;
   while (true) {

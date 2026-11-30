@@ -188,6 +188,14 @@ Guard 상태를 unresolved로 유지한다.
 
 세션 간 전달 시에는 결정·현재 상태·다음 행동에 각각 원본 경로와 revision 또는 관측 시각을 연결한다. 다음 세션은 원본과 현재 업무 상태를 확인해 내용을 이어받는다. 결정의 소유자나 적용 범위를 확인하지 못한 항목은 미확인으로 표시한다. 유효한 기록이 상충하면 선택한 값으로 덮지 말고 근거와 새 판단이 필요한 지점을 남긴다.
 
+고정 Git 근거를 재사용하기 전 기존 체크포인트의 `base`, `head`, `tree` 전체 SHA를 담은 JSON을 다음 읽기 전용 사전 점검에 전달할 수 있다. `--base-ref`에는 현재 목적에 맞는 로컬 브랜치 또는 원격 추적 ref를 지정한다.
+
+```bash
+oh-my-ai context-checkpoint handoff-preflight --evidence-stdin --base-ref refs/remotes/origin/master --json < checkpoint.json
+```
+
+`LOCAL_SOURCE_MATCH`는 확인한 로컬 Git 근거만 재사용할 후보가 됨을 뜻한다. `NOT_REUSABLE`이면 해당 근거를 재사용하기 전에 차이를 확인한다. 승인 효력은 항상 `NOT_VERIFIED`이며, 원격 ref의 최신 여부·Writer 소유권·Native Resume/Compact는 별도 확인한다. 이 검사 결과는 기존 Handoff 허용 여부나 체크포인트 해결 상태를 변경하지 않는다.
+
 예를 들어 승인된 Git 설계의 새 revision에서 완료 기준이 바뀌었지만 Confluence 요약의 최신 읽기 버전에 이전 기준이 남아 있다면, 두 원본의 경로와 revision/버전, 달라진 조건, 담당 Owner를 함께 남긴다. 다음 세션에서는 이를 갱신 후보로 읽는다. 실제 문서 갱신은 대상 문서와 승인 범위를 확인한 뒤 `work-record-sync`의 쓰기 전 재조회와 변경 후 검증 절차를 따른다.
 
 
