@@ -821,7 +821,7 @@ function printStep(out, err, step) {
 // 실패가 하나라도 있으면 성공이라고 쓰지 않는다. 실패 단계와 사유를 모두 보여준다.
 function reportPartial(err, steps) {
   const failed = steps.filter(s => !s.ok);
-  err(`PARTIAL: ${failed.length} step(s) failed (not reported as success)`);
+  err(`PARTIAL: ${failed.length} installation step(s) failed; reasons follow (not reported as success)`);
   for (const s of failed) {
     for (const reason of s.reasons) err(`  - [${s.label}] ${reason}`);
   }

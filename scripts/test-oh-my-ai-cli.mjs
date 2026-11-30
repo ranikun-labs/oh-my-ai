@@ -280,6 +280,9 @@ test("install: default is dry-run and changes nothing", () => {
   const r = cli(sb, ["install"]);
   assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
   assert.match(r.stdout, /dry-run/);
+  assert.match(r.stdout, /would link: ohmyai ->/);
+  assert.match(r.stdout, /would link: Claude work-start skill ->/);
+  assert.doesNotMatch(r.stdout, /^linked: (ohmyai|Claude work-start skill) ->/m);
   assert.deepEqual(snapshot(sb.home), before);
 });
 
@@ -328,12 +331,16 @@ test("bootstrap installs and start forwards argv and cwd without a shell", () =>
 test("bootstrap preserves existing global instructions and reports incomplete install", () => {
   const sb = makeFixture("bootstrap-conflict");
   fs.mkdirSync(sb.codex, { recursive: true });
+  fs.mkdirSync(sb.claude, { recursive: true });
   fs.writeFileSync(path.join(sb.codex, "AGENTS.md"), "personal instructions\n");
+  fs.writeFileSync(path.join(sb.claude, "CLAUDE.md"), "personal instructions\n");
   const result = spawnSync(path.join(sb.clone, "ohmyai"), ["install", "--apply"], {
     cwd: sb.clone, env: envFor(sb), encoding: "utf8",
   });
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /PARTIAL/);
+  assert.match(result.stderr, /PARTIAL: 1 installation step\(s\) failed; reasons follow/);
+  assert.match(result.stderr, /\[shared\] claude instruction/);
+  assert.match(result.stderr, /\[shared\] codex instruction/);
   assert.equal(fs.readFileSync(path.join(sb.codex, "AGENTS.md"), "utf8"), "personal instructions\n");
 });
 
@@ -577,7 +584,7 @@ test("doctor: prints bootstrap hint when ohmyai entrypoints are absent", () => {
   const sb = makeFixture("doctor-bootstrap");
   const r = cli(sb, ["doctor"]);
   assert.match(r.stdout, /=== bootstrap/);
-  assert.match(r.stdout, /\.\/setup\.sh --install-shared --dry-run/);
+  assert.match(r.stdout, /\.\/ohmyai install\s+# 변경 없이 미리 보기/);
   assert.match(r.stdout, /Windows Native/);
 });
 

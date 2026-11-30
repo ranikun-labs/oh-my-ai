@@ -309,7 +309,7 @@ install_work_start_skill() {
     say "stale: $label was $(readlink "$dest") (missing) — relinking to $source"
     run rm -f "$dest"
     run ln -s "$source" "$dest"
-    say "linked: $label -> $source"
+    if [ "$DRY_RUN" -eq 1 ]; then say "would link: $label -> $source"; else say "linked: $label -> $source"; fi
     return 0
   fi
   if [ -e "$dest" ] || [ -L "$dest" ]; then
@@ -320,7 +320,7 @@ install_work_start_skill() {
   fi
   run mkdir -p "$(dirname "$dest")"
   run ln -s "$source" "$dest"
-  say "linked: $label -> $source"
+  if [ "$DRY_RUN" -eq 1 ]; then say "would link: $label -> $source"; else say "linked: $label -> $source"; fi
 }
 
 path_state() {
@@ -447,7 +447,7 @@ safe_link() {
   fi
   run mkdir -p "$(dirname "$dest")"
   run ln -s "$src" "$dest"
-  say "linked: $label -> $src"
+  if [ "$DRY_RUN" -eq 1 ]; then say "would link: $label -> $src"; else say "linked: $label -> $src"; fi
 }
 
 git_hook_path() {
