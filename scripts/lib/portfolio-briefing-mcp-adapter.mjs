@@ -194,7 +194,8 @@ function normalizeConfluenceResults(entries) {
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index] || {};
     const result = entry.result;
-    const nodes = result?.structuredContent?.content?.nodes;
+    const nodes = result?.structuredContent?.content?.nodes
+      ?? (nonEmptyString(entry.requested_page_id) ? confluenceTextNodes(result) : null);
     if (result?.isError || !Array.isArray(nodes) || nodes.length === 0) {
       snapshots.push({
         name: "confluence",
@@ -231,6 +232,21 @@ function normalizeConfluenceResults(entries) {
     }
   }
   return snapshots;
+}
+
+// getConfluenceContent returns a JSON text block rather than content.nodes.
+function confluenceTextNodes(result) {
+  const blocks = result?.content;
+  if (!Array.isArray(blocks) || blocks.length !== 1 || blocks[0]?.type !== "text"
+      || typeof blocks[0].text !== "string") return null;
+  try {
+    const page = JSON.parse(blocks[0].text)?.data;
+    if (!page || !["markdown", "html"].includes(page.body?.format)
+        || typeof page.body?.value !== "string") return null;
+    return [{ id: page.id, body: page.body.value, webUrl: page.webUrl }];
+  } catch {
+    return null;
+  }
 }
 
 function summarizeCheckStates(statuses) {

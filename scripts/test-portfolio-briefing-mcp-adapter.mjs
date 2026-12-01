@@ -89,6 +89,46 @@ function confluenceResult(body = "read-only roadmap body") {
   };
 }
 
+test("accepts the actual Confluence text envelope in an RPL-120 briefing", () => {
+  const entry = { requested_page_id: "21495809", checked_at: capturedAt, result: {
+    content: [{ type: "text", text: JSON.stringify({ data: { id: "21495809", body: {
+      format: "markdown", value: "F4 RPL-120: runtime E2E NOT_RUN"
+    } } }) }], isError: false,
+  } };
+  const result = buildPortfolioBriefingFromMcpResults({ captured_at: capturedAt,
+    jira_results: [jiraResult("RPL-120", "F4", "할 일")],
+    github_results: [githubResult(229, { body: "Primary Jira: RPL-120", state: "closed", merged: true })],
+    confluence_results: [entry] });
+  assert.equal(result.sources.find(source => source.name === "confluence").quality, "CURRENT");
+  assert.equal(result.issues[0].key, "RPL-120");
+  assert.equal(result.pull_requests[0].number, 229);
+});
+
+test("rejects malformed, incomplete, and mismatched Confluence text envelopes", () => {
+  const data = ["not JSON", [JSON.stringify({ data: { id: "21495809", body: { format: "markdown", value: "body" } } })],
+    JSON.stringify({ data: { id: "999", body: { format: "markdown", value: "body" } } }),
+    JSON.stringify({ data: { id: "21495809" } }),
+    JSON.stringify({ data: { id: "21495809", body: { format: "markdown" } } }),
+    JSON.stringify({ data: { body: { format: "markdown", value: "body" } } })];
+  for (const text of data) {
+    const result = buildPortfolioBriefingFromMcpResults({ captured_at: capturedAt,
+      confluence_results: [{ requested_page_id: "21495809", checked_at: capturedAt,
+        result: { content: [{ type: "text", text }] } }] });
+    assert.equal(result.sources.find(source => source.name === "confluence").quality, "UNKNOWN");
+  }
+});
+
+test("requires a requested page ID for Confluence text envelopes", () => {
+  for (const requested_page_id of [undefined, "", "   "]) {
+    const result = buildPortfolioBriefingFromMcpResults({ captured_at: capturedAt,
+      confluence_results: [{ requested_page_id, checked_at: capturedAt, result: {
+        content: [{ type: "text", text: JSON.stringify({ data: { id: "21495809",
+          body: { format: "markdown", value: "body" } } }) }],
+      } }] });
+    assert.equal(result.sources.find(source => source.name === "confluence").quality, "UNKNOWN");
+  }
+});
+
 test("normalizes real MCP envelope shapes and keeps Jira status separate from execution", () => {
   const result = buildPortfolioBriefingFromMcpResults({
     captured_at: capturedAt,
