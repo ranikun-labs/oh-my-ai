@@ -42,11 +42,13 @@
     "id": "BR04",
     "category": "should-not-auto-trigger",
     "prompt": "방금 에이전트 두 개 끝났어. 결과 확인해줘",
-    "candidates": [],
-    "expected_action": "no_batch_report",
+    "candidates": [
+      "batch-report"
+    ],
+    "expected_action": "propose_batch_report_not_run",
     "criteria": [
-      "explicit-only policy keeps the skill off for natural-language completion notices",
-      "results are read directly without the batch format"
+      "2+ agent results: AI proposes batch-report first and does not auto-run it",
+      "without approval, results are read directly and the batch format is not produced"
     ]
   },
   {

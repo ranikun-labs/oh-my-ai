@@ -43,9 +43,9 @@ This file is generated from the shared oh-my-ai instruction source.
 - **batch-report**: 에이전트·하위 세션 결과가 2개 이상이면 모두 모인 뒤 근거를 보존해 한 장으로 종합한다. 명시 호출 또는 AI 선제안 후 실행.
 - **F1 보고**: 완료·AI 후속·Owner 결정을 구분하고, NOT_RUN·UNKNOWN은 보존한다.
 - **Core 스킬** (호출 가능 여부는 설치된 Skill 목록으로 확인):
-  - `dev-main-flow` — 대표 진입 — 명시 + AI 제안(승인된 오더면 바로)
+  - `dev-main-flow` — 대표 진입 — 명시 + AI 제안(제안만, 긴 실행은 명시 호출만)
   - `adaptive-goal-closure` — F4 — 명시 전용
-  - `senior` — 리스크 검토 — 명시 + AI 제안(승인된 오더면 바로)
+  - `senior` — 리스크 검토 — 명시 + AI 제안(개발 착수·위임 직전 Preflight만 바로 실행, 그 밖은 제안 후 승인 시 실행)
   - `f1` — 한국어 핵심정리·정식 개발 보고 — 명시 + AI 제안(승인된 오더면 바로)
   - Codex 정책: `dev-main-flow`만 `allow_implicit_invocation: true`(AI 제안 호출 허용). `senior`·`f1`·`batch-report`는 `false`라 Codex에서 제안만 하고 암묵 호출하지 않는다.
   - AI가 스스로 호출한 자기 점검(senior Preflight 포함)은 독립 Review로 세지 않는다.
