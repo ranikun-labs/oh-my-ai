@@ -1,6 +1,6 @@
 ---
 name: dev-main-flow
-description: Use only for development start or resume requests (implementing, modifying, or opening or continuing a PR for an approved Objective). Not for questions, explanations, review-only requests, status checks, docs Q&A, or quoted mentions of this Skill; those stay read-only. Loading it is not approval to start a long run. A bare $dev-main-flow resumes the existing approved Checkpoint.
+description: Use only to start or resume development work for an approved Objective (implementing, modifying, or opening or continuing a PR under it). Not for implementation requests without an approved Objective, questions, explanations, review-only requests, status checks, docs Q&A, or quoted mentions of this Skill; those stay read-only. Loading it is not approval to start a long run. A bare $dev-main-flow resumes the existing approved Checkpoint.
 metadata:
   source: born-here
   summary: 기존 개발 기능·승인·실행·범용 인계·서비스별 보고를 연결하는 임시 진입 안내

@@ -1,7 +1,6 @@
 ---
 name: batch-report
-description: Explicit-only consolidation of several parallel agent results into one evidence-preserving report that Main can verify and decide from. Invoke only when the user types /batch-report or $batch-report.
-disable-model-invocation: true
+description: Consolidate parallel agent or subagent results into one evidence-preserving report that Main can verify and decide from. When two or more agent or subagent results are involved, wait until all have arrived, then summarize them in one report. Invoke when the user types /batch-report or $batch-report, or propose it first when such results need consolidating.
 metadata:
   source: born-here
   summary: 병렬 에이전트 결과를 Main이 검증하고 다음 판단을 내릴 수 있도록 근거를 보존해 묶고, 사용자에게 종합 1개로 전달
@@ -9,7 +8,7 @@ metadata:
 
 # /batch-report — 병렬 결과의 근거 보존 종합
 
-명시 호출(`/batch-report`, `$batch-report`) 전용이다. 여러 에이전트 결과를 요약하는 도구가 아니다.
+명시 호출(`/batch-report`, `$batch-report`)이거나, 에이전트·하위 세션 결과가 2개 이상 있을 때 AI가 먼저 제안한 뒤 실행한다. 모든 결과가 모일 때까지 기다렸다가 한 장으로 종합한다. 여러 에이전트 결과를 요약하는 도구가 아니다.
 목적은 Main이 각 결과를 검증하고 다음 판단을 내릴 수 있는 입력을 만들고, 사용자에게 종합 결과 하나를 주는 것이다.
 
 독립 Core Skill이다. 단독으로 쓰거나 다른 workflow가 참조해 쓴다. 이 Skill은 다른 workflow를 참조하지 않는다(역방향 의존 금지). 파일·상태를 저장하지 않는다.
@@ -77,7 +76,7 @@ f. **정정 기록**: 에이전트 보고를 그대로 믿지 않는다. 주장�
 - 시각(열림·닫힘 등)은 실행 환경에서 얻은 실제 값만 쓴다. 값을 얻지 못했으면 추정하지 않고 `UNKNOWN`으로 쓴다.
 - 관측 범위는 `complete` | `partial` | `unknown`으로 표시한다. `complete`는 호출자가 이 묶음의 입력을 빠짐없이 넘겼다고 확인한 경우에만 쓴다.
 - 보존 불변식은 `skills/한글화/SKILL.md`의 `## 보존 대상 (변경 금지)` 절을 따른다. 목록을 이 Skill에 복제하지 않는다.
-- 이 Skill은 `/한글화`와 `/f1`을 호출하지 않는다. 두 Skill은 명시 호출 전용이며, 여기서는 기준만 참조한다.
+- 이 Skill은 `/한글화`와 `/f1`을 호출하지 않는다. 두 Skill 모두 AI가 제안만 할 수 있는 Skill이 아니다(`/한글화`는 명시 호출 전용, `/f1`은 명시 호출 또는 AI 제안 후 실행). 여기서는 기준만 참조한다.
 
 ## 6. 관측 범위와 증거 표현
 - 에이전트 주장, Main 직접 확인, 미확인(`UNKNOWN`), 미실행(`NOT_RUN`)을 섞지 않는다.

@@ -53,7 +53,8 @@ for (const [name, clause] of guards) {
 assert.ok(flow.includes("the F4 playbook owns the `batch-report` composition (start, checkpoint and final)"));
 assert.ok(flow.includes("use that one aggregate as the input to this fan-in"));
 assert.ok(flow.includes("important blockers, security issues, Owner Gate items, handoffs, recovery, AttemptOutcome and required checkpoints are not deferred"));
-assert.ok(batch.includes("disable-model-invocation: true"));
+assert.ok(!batch.includes("disable-model-invocation"), "batch-report must allow AI proposal");
+assert.ok(batch.includes("AI가 먼저 제안"));
 assert.ok(batch.includes("다른 workflow가 참조해 쓴다"));
 assert.ok(plan.includes("정본 표 (보고 타이밍 소유 경계, 단일 원본)"));
 assert.ok(plan.includes("dev-main-flow는 F4의 종합 결과를 참조하며 중복 호출하지 않는다"));
