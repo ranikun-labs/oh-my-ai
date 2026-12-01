@@ -226,7 +226,23 @@ export function resolveCheckpoint(options = {}) {
   });
 }
 
+// Without --evidence-stdin no source identity is verified, so the result must
+// never claim reuse. Handoff stays advisory here; the evidence-bound path is the
+// only one that can block (see withSourceEvidence).
 export function checkpointHandoffPreflight(options = {}) {
+  return {
+    ...checkpointPreflightState(options),
+    source_evidence: {
+      status: "NOT_PROVIDED",
+      reason_code: "source_evidence_not_provided",
+      approval_validity: "NOT_VERIFIED",
+      reuse_eligible: false,
+    },
+    reuse_eligible: false,
+  };
+}
+
+function checkpointPreflightState(options) {
   const status = checkpointStatus(options);
   if (status.availability !== "available") {
     return {
@@ -392,7 +408,19 @@ function gitCommand(cwd, args) {
 // maxBuffer must cover full-index listings: Node's 1 MiB default fails on ~60k paths.
 const GIT_MAX_BUFFER = 64 * 1024 * 1024;
 
-export function gitCommandOutcome(cwd, args, { timeout = 1000, maxBuffer = GIT_MAX_BUFFER } = {}) {
+// 1000 ms rejected valid checkpoints on large repositories (60k-file fixture).
+// Override with OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS (1..60000); invalid values fall back.
+const GIT_TIMEOUT_MS = 5000;
+const GIT_TIMEOUT_MAX_MS = 60000;
+
+export function gitTimeoutMs(env = process.env) {
+  const raw = env.OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS;
+  if (typeof raw !== "string" || !/^[1-9][0-9]*$/u.test(raw)) return GIT_TIMEOUT_MS;
+  const value = Number(raw);
+  return value <= GIT_TIMEOUT_MAX_MS ? value : GIT_TIMEOUT_MS;
+}
+
+export function gitCommandOutcome(cwd, args, { timeout = gitTimeoutMs(), maxBuffer = GIT_MAX_BUFFER } = {}) {
   try {
     const result = spawnSync("git", args, {
       cwd,
