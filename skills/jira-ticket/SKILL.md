@@ -210,6 +210,10 @@ Allowed Next Step: 누락 Metadata 보완
 
 Branch and Current HEAD remain Description evidence, not minimum Create input.
 
+When the work is a child of an existing parent issue (work-assignment), include the
+parent key (`RPL-<number>`) in the Preview and Create input. Do not guess it; a
+missing or malformed parent key is a Create 0 `not_verifiable` stop.
+
 After approval, derive the Create request only from that approved canonical
 Preview Snapshot; do not reread mutable Contract or Metadata. Technical Labels
 are canonicalized as a trimmed, deduplicated, lexically sorted set, so their
