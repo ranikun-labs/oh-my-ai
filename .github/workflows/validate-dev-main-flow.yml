@@ -51,10 +51,12 @@ jobs:
           const skill = fs.readFileSync(skillPath, 'utf8');
           const match = skill.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
           assert.ok(match, 'SKILL.md must have frontmatter');
-          const { validateExplicitOnlyFrontmatter, validateExplicitOnlyAgentMetadata } = require(path.join(root, 'scripts', 'lib', 'skill-frontmatter-validation.cjs'));
-          validateExplicitOnlyFrontmatter(match[1]);
+          // 계약: 사용자 명시 호출 + AI 제안 호출. 오발동 방지를 위해 description이 개발 착수·재개로 범위를 좁히는지 확인한다.
+          assert.ok(!/^disable-model-invocation:\s*true/m.test(match[1]), 'dev-main-flow must allow AI-proposed invocation');
+          assert.ok(/^description:.*Use only for development start or resume requests/m.test(match[1]), 'description must restrict to development start/resume');
+          assert.ok(/^description:.*Not for questions/m.test(match[1]), 'description must exclude questions/status/quotes');
           const agentMetadata = fs.readFileSync(path.join(skillDir, 'agents', 'openai.yaml'), 'utf8');
-          validateExplicitOnlyAgentMetadata(agentMetadata);
+          assert.ok(/allow_implicit_invocation:\s*true/.test(agentMetadata), 'Codex metadata must match Claude invocation contract');
 
           const linkPath = path.join(root, '.agents', 'skills', 'dev-main-flow');
           assert.ok(fs.lstatSync(linkPath).isSymbolicLink(), 'Repository Skill link must be a symlink');
@@ -67,7 +69,7 @@ jobs:
               `${name} through the link must resolve to the source file`,
             );
           }
-          console.log('Explicit-only metadata and relative source link are valid. This check does not establish Native discovery or Apply.');
+          console.log('Invocation contract and relative source link are valid. This check does not establish Native discovery or Apply.');
           NODE
 
       - name: Validate .claude/skills and .agents/skills exposure links
