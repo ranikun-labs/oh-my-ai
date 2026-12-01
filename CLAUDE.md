@@ -41,7 +41,7 @@ This file is generated from the shared oh-my-ai instruction source.
 - **F4·역할 격리** (정본: adaptive-goal-closure, #225/RPL-149): 승인된 목표의 연속 실행은 명시 호출·승인 범위 안에서만. 불명확한 결과 자동 재시도 금지. Main은 위임된 Writer의 구현·수정·테스트·CI를 인수하지 않는다. Writer 종료 시 Resume 또는 승인된 승계, 불가하면 해당 범위 BLOCKED. 승인 없는 고비용 모델·높은 추론 강도로 대체하지 않는다. 명시 승인된 단일 Writer 실행과 한정된 Owner 역할 변경은 예외. 필수 독립 Review·Merge Gate 유지. 단순 질문엔 Agent를 만들지 않는다.
 - **모델 정책**: 모델·추론 강도·모드 선택은 활성 모델 정책(개인 정책 파일)을 따른다. 정책에 없는 조합은 쓰지 않는다.
 - **batch-report**: 에이전트·하위 세션 결과가 2개 이상이면 모두 모인 뒤 근거를 보존해 한 장으로 종합한다. 명시 호출 또는 AI 선제안 후 실행.
-- **F1 보고**: 완료·AI 후속·Owner 결정을 구분하고, NOT_RUN·UNKNOWN은 보존한다.
+- **F1 보고**: 채팅 기본은 "30초 안에 파악" 구조(🔴 지금 정할 것 1개 → 🟡 다음 순서 → ⚪ 나중에)이고, 여덟 절 정본 보고서는 파일 보고·"자세히" 요청에만 쓴다. 완료·AI 후속·Owner 결정을 구분하고, NOT_RUN·UNKNOWN은 보존한다.
 - **Core 스킬** (호출 가능 여부는 설치된 Skill 목록으로 확인):
   - `dev-main-flow` — 대표 진입 — 명시 + AI 제안(제안만, 긴 실행은 명시 호출만)
   - `adaptive-goal-closure` — F4 — 명시 전용
