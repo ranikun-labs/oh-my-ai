@@ -51,7 +51,11 @@ or perform remote writes.
   A different task on the same worktree returns `WRITER_WORKTREE_HELD`. A task already bound to another
   worktree returns `WRITER_TASK_BOUND_ELSEWHERE`. Any other held record returns `WRITER_LEASE_HELD`.
   Records never expire with time. A record is released only after every spawned process tree is confirmed
-  gone. An unconfirmed tree keeps both records, and clearing them needs a separate Owner decision.
+  gone. An unconfirmed tree keeps both records and stores the pids it spawned.
+- Manual release (operator only): `node scripts/cross-runtime-codex-run.mjs --release-writer-lock <taskId> --by <who> --reason <text>`.
+  It refuses with `LOCK_PROCESS_ALIVE` while any recorded pid (or its process group) is alive, and with
+  `LOCK_STATE_UNKNOWN` for an unconfirmed record that lists no pids or on Windows. Each release is appended to
+  `writer-locks/audit.log` with who, when, task, and the removed record. Nothing else clears a record.
 - The worktree must be clean before the run (`WRITER_WORKTREE_DIRTY`). After the run, every change in
   `preHead..postHead`, in the working tree or index, and every untracked non-ignored file must fall inside
   `scope`. Otherwise the result is `FAILED` with `WRITER_SCOPE_VIOLATION` and `outOfScope` lists the paths.

@@ -88,7 +88,8 @@ function runProcess(spawn, exe, args, options, timeout, platform, env, input, rp
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ exitCode, stdout, stderr, timedOut, overflow, exited, treeConfirmed: confirmed && exited });
+      resolve({ exitCode, stdout, stderr, timedOut, overflow, exited, treeConfirmed: confirmed && exited,
+        pid: child ? child.pid : undefined });
     };
     const cleanup = async () => {
       if (cleanupStarted) return;
@@ -191,6 +192,7 @@ async function runCodex(request, deps, sandbox, report = {}, extraEnv = {}) {
     const options = { env: spawnEnv, cwd: os.tmpdir() };
     if (identity(fs.statSync(executable)) !== initial) return blocked("EXECUTABLE_CHANGED");
     const track = (...args) => runProcess(...args).then(result => {
+      if (Number.isInteger(result.pid)) (report.pids ||= []).push(result.pid);
       if (!result.treeConfirmed) report.processTreeUnconfirmed = true;
       return result;
     });
@@ -385,6 +387,14 @@ export async function runCodexWriter(request, deps = {}) {
     }
   };
   const readRecord = file => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
+  // Failure here throws on purpose: an unconfirmed record without pids could be released while a child still runs.
+  const markUnconfirmed = () => {
+    const pids = [...new Set([process.pid, ...(report.pids || [])])];
+    for (const file of held) {
+      if (fs.readFileSync(file, "utf8") !== token) continue;
+      fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(token), processTreeUnconfirmed: true, pids }));
+    }
+  };
   const takeLock = (file, heldCode) => {
     try { fs.mkdirSync(lockDir, { recursive: true }); fs.writeFileSync(file, token, { flag: "wx" }); held.push(file); return null; }
     catch (error) {
@@ -431,8 +441,58 @@ export async function runCodexWriter(request, deps = {}) {
     }
     return outcome;
   } finally {
-    if (!report.processTreeUnconfirmed) release();
+    if (report.processTreeUnconfirmed) markUnconfirmed(); else release();
   }
+}
+
+export function defaultWriterStateRoot(env = process.env) {
+  return path.join(env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "oh-my-ai");
+}
+
+// True when the pid or its process group still exists. EPERM means it exists but is not ours: alive.
+function liveProcess(pid, kill) {
+  const probe = target => { try { kill(target, 0); return true; } catch (error) { return error.code === "EPERM"; } };
+  return probe(pid) || probe(-pid);
+}
+
+// Operator-only manual release. No time-based release exists; this command is the only way to clear a
+// record. It refuses while any recorded process is alive, and every release is appended to audit.log.
+export function releaseWriterLock(taskId, { by, reason, stateRoot = defaultWriterStateRoot(), fs = fsDefault,
+  kill = process.kill.bind(process), now = Date.now, platform = process.platform } = {}) {
+  const reject = code => ({ status: "BLOCKED", code, taskId: typeof taskId === "string" ? taskId : null });
+  if (typeof taskId !== "string" || !taskIdPattern.test(taskId) || !nonEmpty(by) || !nonEmpty(reason)) {
+    return reject("REQUEST_INVALID");
+  }
+  if (platform === "win32") return reject("LOCK_STATE_UNKNOWN");
+  const lockDir = path.join(stateRoot, "writer-locks");
+  const taskLock = path.join(lockDir, `task-${taskId}.lock`);
+  let taskRaw;
+  try { taskRaw = fs.readFileSync(taskLock, "utf8"); } catch { return reject("LOCK_NOT_FOUND"); }
+  let record;
+  try { record = JSON.parse(taskRaw); } catch { return reject("LOCK_STATE_UNKNOWN"); }
+  if (typeof record?.worktree !== "string" || !Number.isInteger(record.pid) || record.pid <= 0) {
+    return reject("LOCK_STATE_UNKNOWN");
+  }
+  const listed = Array.isArray(record.pids) ? record.pids : [];
+  if (record.processTreeUnconfirmed === true && listed.length === 0) return reject("LOCK_STATE_UNKNOWN");
+  const pids = [...new Set([record.pid, ...listed])];
+  if (pids.some(pid => !Number.isInteger(pid) || pid <= 0)) return reject("LOCK_STATE_UNKNOWN");
+  if (pids.some(pid => liveProcess(pid, kill))) return { ...reject("LOCK_PROCESS_ALIVE"), pids };
+
+  const worktreeLock = path.join(lockDir, `worktree-${createHash("sha256").update(record.worktree).digest("hex")}.lock`);
+  const worktreeRaw = (() => { try { return fs.readFileSync(worktreeLock, "utf8"); } catch { return null; } })();
+  const at = new Date(now()).toISOString();
+  fs.mkdirSync(lockDir, { recursive: true });
+  fs.appendFileSync(path.join(lockDir, "audit.log"), JSON.stringify({ at, by, reason, taskId,
+    worktree: record.worktree, pids, lockRecord: record, worktreeRecordPresent: worktreeRaw !== null }) + "\n");
+  // Remove only what we inspected: re-read and compare first, so a record written meanwhile survives.
+  const removed = [];
+  for (const [file, expected] of [[taskLock, taskRaw], [worktreeLock, worktreeRaw]]) {
+    if (expected === null) continue;
+    try { if (fs.readFileSync(file, "utf8") === expected) { fs.unlinkSync(file); removed.push(path.basename(file)); } }
+    catch {}
+  }
+  return { status: "RELEASED", taskId, by, at, released: removed };
 }
 
 // Single dispatch for the existing CLI entry: a writerLease selects Writer mode, otherwise the read-only contract.

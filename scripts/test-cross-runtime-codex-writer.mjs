@@ -6,10 +6,10 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { main } from "./cross-runtime-codex-run.mjs";
-import { runCodexReadOnly, runCodexRequest, runCodexWriter, ownerApprovalDigest,
+import { runCodexReadOnly, runCodexRequest, runCodexWriter, ownerApprovalDigest, releaseWriterLock,
   writerGitGuard } from "./lib/cross-runtime-codex-runner.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "writer-tests-"));
@@ -364,6 +364,102 @@ try {
     assert.equal(readOnly.result.code, "WRITER_LEASE_REQUIRED");
   });
 
+  // G. Manual release: operator-only, refuses while any recorded process is alive, audited
+  const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid; // exited: not alive
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  await test("a stale lock from a dead process is not released by time alone", async () => {
+    const f = fixture({ now: () => Date.now() + 10 * 365 * 24 * 3600 * 1000 });
+    const old = { taskId, attemptId: "crashed", worktree: fs.realpathSync.native(f.repo.wt), pid: deadPid(), acquiredAt: 0 };
+    seedLock(f.taskLock, old);
+    seedLock(f.worktreeLock, old);
+    assert.equal((await run(f)).code, "WRITER_LEASE_HELD");
+    assert.equal(f.calls.length, 0);
+    assert.equal(fs.existsSync(f.taskLock), true);
+  });
+  await test("manual release refuses while a recorded process is alive and removes nothing", async () => {
+    const f = fixture();
+    const held = { taskId, attemptId: "live", worktree: fs.realpathSync.native(f.repo.wt), pid: process.pid };
+    seedLock(f.taskLock, held);
+    seedLock(f.worktreeLock, held);
+    const result = releaseWriterLock(taskId, { by: "owner-test", reason: "should refuse", stateRoot: f.stateRoot });
+    assert.equal(result.code, "LOCK_PROCESS_ALIVE");
+    assert.equal(fs.existsSync(f.taskLock), true);
+    assert.equal(fs.existsSync(f.worktreeLock), true);
+    assert.equal(fs.existsSync(path.join(f.lockDir, "audit.log")), false, "refused releases are not audited as done");
+  });
+  await test("manual release after exit removes both records and logs who, when and which task", async () => {
+    const f = fixture();
+    const dead = { taskId, attemptId: "crashed", worktree: fs.realpathSync.native(f.repo.wt), pid: deadPid() };
+    seedLock(f.taskLock, dead);
+    seedLock(f.worktreeLock, dead);
+    const result = releaseWriterLock(taskId, { by: "owner-test", reason: "crashed writer", stateRoot: f.stateRoot });
+    assert.equal(result.status, "RELEASED", JSON.stringify(result));
+    assert.deepEqual(lockFiles(f).filter(name => name !== "audit.log"), []);
+    const [entry] = fs.readFileSync(path.join(f.lockDir, "audit.log"), "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(entry.by, "owner-test");
+    assert.equal(entry.taskId, taskId);
+    assert.equal(entry.reason, "crashed writer");
+    assert.ok(!Number.isNaN(Date.parse(entry.at)));
+  });
+  await test("manual release rejects bad input and unknown tasks", async () => {
+    const f = fixture();
+    assert.equal(releaseWriterLock(taskId, { by: "", reason: "x", stateRoot: f.stateRoot }).code, "REQUEST_INVALID");
+    assert.equal(releaseWriterLock("../x", { by: "a", reason: "x", stateRoot: f.stateRoot }).code, "REQUEST_INVALID");
+    assert.equal(releaseWriterLock(taskId, { by: "a", reason: "x", stateRoot: f.stateRoot }).code, "LOCK_NOT_FOUND");
+  });
+  await test("an unconfirmed run records its child pid and cannot be released while the child lives", async () => {
+    const children = [];
+    const killTree = async ({ child }) => {
+      if (!child.spawnargs.includes("exec")) { try { child.kill("SIGKILL"); } catch {} return true; }
+      children.push(child);
+      return false;
+    };
+    const f = fixture({ scenario: "hang", killTree });
+    f.request.timeoutMs = 300;
+    try {
+      assert.equal((await run(f)).code, "PROCESS_TREE_EXIT_UNCONFIRMED");
+      const record = JSON.parse(fs.readFileSync(f.taskLock, "utf8"));
+      assert.equal(record.processTreeUnconfirmed, true);
+      assert.ok(record.pids.includes(children[0].pid), "child pid must be recorded");
+      // Simulate the writer process having exited: its pid is dead, the child's pid is still recorded.
+      const writerGone = { ...record, pid: deadPid(), pids: record.pids.filter(pid => pid !== process.pid) };
+      for (const file of [f.taskLock, f.worktreeLock]) fs.writeFileSync(file, JSON.stringify({ ...writerGone, worktree: writerGone.worktree }));
+      assert.equal(releaseWriterLock(taskId, { by: "owner-test", reason: "still running", stateRoot: f.stateRoot }).code,
+        "LOCK_PROCESS_ALIVE");
+      children[0].kill("SIGKILL");
+      for (let i = 0; i < 100 && (() => { try { process.kill(children[0].pid, 0); return true; } catch { return false; } })(); i++) {
+        await sleep(20);
+      }
+      const released = releaseWriterLock(taskId, { by: "owner-test", reason: "child confirmed gone", stateRoot: f.stateRoot });
+      assert.equal(released.status, "RELEASED", JSON.stringify(released));
+      assert.deepEqual(lockFiles(f).filter(name => name !== "audit.log"), []);
+    } finally {
+      for (const child of children) { try { child.kill("SIGKILL"); } catch {} }
+    }
+  });
+  await test("CLI --release-writer-lock requires --by and --reason and releases through the same path", async () => {
+    const xdg = fs.mkdtempSync(path.join(root, "xdg-"));
+    const stateRoot = path.join(xdg, "oh-my-ai");
+    const lockDirX = path.join(stateRoot, "writer-locks");
+    const repo = makeRepo();
+    const wtReal = fs.realpathSync.native(repo.wt);
+    const dead = { taskId, attemptId: "crashed", worktree: wtReal, pid: deadPid() };
+    seedLock(path.join(lockDirX, `task-${taskId}.lock`), dead);
+    seedLock(path.join(lockDirX, `worktree-${createHash("sha256").update(wtReal).digest("hex")}.lock`), dead);
+    const usage = await main(["--release-writer-lock", taskId, "--by", "tester"]);
+    assert.equal(usage.exitCode, 2);
+    assert.equal(fs.existsSync(path.join(lockDirX, `task-${taskId}.lock`)), true, "usage error must not release");
+    const previous = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = xdg;
+    try {
+      const done = await main(["--release-writer-lock", taskId, "--by", "tester", "--reason", "cli test"]);
+      assert.equal(done.exitCode, 0, JSON.stringify(done.result));
+      assert.equal(done.result.status, "RELEASED");
+    } finally {
+      if (previous === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = previous;
+    }
+    assert.equal(fs.existsSync(path.join(lockDirX, `task-${taskId}.lock`)), false);
+  });
   console.log(`cross-runtime writer tests passed: ${count}`);
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
