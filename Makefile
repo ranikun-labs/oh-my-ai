@@ -240,3 +240,6 @@ test-cross-runtime-codex-exec:
 .PHONY: test-cross-runtime-codex-runner
 test-cross-runtime-codex-runner:
 	node ./scripts/test-cross-runtime-codex-runner.mjs
+.PHONY: test-cross-runtime-codex-writer
+test-cross-runtime-codex-writer:
+	node ./scripts/test-cross-runtime-codex-writer.mjs

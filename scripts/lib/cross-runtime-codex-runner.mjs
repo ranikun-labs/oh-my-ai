@@ -1,7 +1,7 @@
 import fsDefault from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn as spawnDefault } from "node:child_process";
+import { spawn as spawnDefault, execFileSync } from "node:child_process";
 import { buildCodexExecArgs, resolveCodexExecutable, buildSpawnEnv, classifyLoginStatus,
   classifyUsage } from "./cross-runtime-codex-exec.mjs";
 import { summarizeExecEvents, extractEffectiveSettings, evaluateExecOutcome,
@@ -145,20 +145,25 @@ function runProcess(spawn, exe, args, options, timeout, platform, env, input, rp
 }
 
 export async function runCodexReadOnly(request, deps = {}) {
+  if (request?.sandbox !== undefined && request.sandbox !== "read-only") return blocked("WRITER_LEASE_REQUIRED");
+  return runCodex(request, deps, "read-only");
+}
+
+// Shared exec pipeline. Callers choose the sandbox; only runCodexReadOnly and runCodexWriter may call it.
+async function runCodex(request, deps, sandbox) {
   const fs = deps.fs || fsDefault, spawn = deps.spawn || spawnDefault, env = deps.env || process.env;
   const platform = deps.platform || process.platform, now = deps.now || Date.now;
   const start = now();
   let dispatched = false, dir;
-  const requested = { model: request?.model, effort: request?.effort, sandbox: "read-only",
+  const requested = { model: request?.model, effort: request?.effort, sandbox,
     cwd: request?.cwd, mode: request?.mode, modelProvider: "openai" };
   try {
-    if (request?.sandbox !== undefined && request.sandbox !== "read-only") return blocked("WRITER_LEASE_REQUIRED");
     if (!Array.isArray(request.worktreeRoots)) return blocked("WORKTREE_ROOT_INVALID");
     if (!Number.isInteger(request.timeoutMs) || request.timeoutMs < 1 || request.timeoutMs > 2147483647 ||
         !Number.isFinite(request.usageCeilingPercent) || request.usageCeilingPercent < 0 ||
         request.usageCeilingPercent > 100 || typeof request.promptText !== "string") return blocked("REQUEST_INVALID");
     const paths = platform === "win32" ? path.win32 : path.posix;
-    const validation = buildCodexExecArgs({ ...request, sandbox: "read-only",
+    const validation = buildCodexExecArgs({ ...request, sandbox,
       outputLastMessagePath: paths.join(paths.parse(request.cwd || "").root || paths.sep, "message.txt") }, platform);
     if (validation.status !== "READY") return validation;
     if (request.worktreeRoots.some(root => typeof root !== "string" || !paths.isAbsolute(root))) {
@@ -215,7 +220,7 @@ export async function runCodexReadOnly(request, deps = {}) {
     dir = fs.mkdtempSync(path.join(deps.tmpDir || os.tmpdir(), "codex-runner-"));
     const outputLastMessagePath = path.join(dir, "message.txt");
     if (fs.existsSync(outputLastMessagePath)) return blocked("OUTPUT_PATH_EXISTS");
-    const args = buildCodexExecArgs({ ...request, sandbox: "read-only", outputLastMessagePath }, platform);
+    const args = buildCodexExecArgs({ ...request, sandbox, outputLastMessagePath }, platform);
     if (args.status !== "READY") return args;
     if (identity(fs.statSync(executable)) !== initial) return blocked("EXECUTABLE_CHANGED");
     // A TOCTOU window remains between this final identity check and the OS spawn.
@@ -260,5 +265,59 @@ export async function runCodexReadOnly(request, deps = {}) {
       processTreeExitConfirmed: false, durationMs: now() - start } : blocked("RUNNER_ERROR");
   } finally {
     if (dir) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} }
+  }
+}
+
+// Writer mode: Owner-approved, single writer per task, confined to one linked worktree.
+// Codex never pushes; Claude Main reviews the diff and performs any push.
+const taskIdPattern = /^[A-Za-z0-9][\w.-]{0,127}$/;
+const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
+
+function defaultGit(cwd, args) {
+  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+}
+
+export async function runCodexWriter(request, deps = {}) {
+  const fs = deps.fs || fsDefault, git = deps.git || defaultGit, env = deps.env || process.env;
+  const platform = deps.platform || process.platform, now = deps.now || Date.now;
+  const paths = platform === "win32" ? path.win32 : path.posix;
+  const lease = request?.writerLease;
+  if (!lease || typeof lease !== "object" || !nonEmpty(lease.attemptId) || !nonEmpty(lease.ownerApprovalRef) ||
+      typeof lease.taskId !== "string" || !taskIdPattern.test(lease.taskId)) {
+    return blocked("WRITER_LEASE_REQUIRED");
+  }
+  const { taskId, attemptId, worktreePath } = lease;
+  if (typeof worktreePath !== "string" || !paths.isAbsolute(worktreePath)) return blocked("WRITER_WORKTREE_INVALID");
+
+  // Must be a linked worktree whose top level is the given path, never the main checkout.
+  try {
+    const [gitDir, commonDir, top] = git(worktreePath, ["rev-parse", "--path-format=absolute",
+      "--git-dir", "--git-common-dir", "--show-toplevel"]).split(/\r?\n/);
+    if (fs.realpathSync.native(top) !== fs.realpathSync.native(worktreePath)) return blocked("WRITER_WORKTREE_INVALID");
+    if (paths.resolve(gitDir) === paths.resolve(commonDir)) return blocked("WRITER_WORKTREE_INVALID");
+  } catch { return blocked("WRITER_WORKTREE_INVALID"); }
+
+  // Exclusive per-task lease: O_EXCL create; any existing lock blocks (no auto-expiry).
+  const stateRoot = deps.stateRoot || paths.join(env.XDG_STATE_HOME || paths.join(os.homedir(), ".local", "state"),
+    "oh-my-ai");
+  const lockDir = paths.join(stateRoot, "writer-locks");
+  const lockFile = paths.join(lockDir, `${taskId}.lock`);
+  const token = JSON.stringify({ taskId, attemptId, pid: process.pid, acquiredAt: now() });
+  try { fs.mkdirSync(lockDir, { recursive: true }); fs.writeFileSync(lockFile, token, { flag: "wx" }); }
+  catch (error) { return blocked(error?.code === "EEXIST" ? "WRITER_LEASE_HELD" : "WRITER_LEASE_UNAVAILABLE"); }
+
+  const head = () => git(worktreePath, ["rev-parse", "HEAD"]);
+  const writer = (preHead, postHead) => ({ taskId, attemptId, worktreePath, preHead, postHead });
+  let preHead = null;
+  try {
+    try { preHead = head(); } catch { return { ...blocked("WRITER_WORKTREE_INVALID"), writer: writer(null, null) }; }
+    const result = await runCodex({ ...request, cwd: worktreePath,
+      worktreeRoots: Array.isArray(request.worktreeRoots) ? request.worktreeRoots : [worktreePath] },
+    deps, "workspace-write");
+    let postHead = null;
+    try { postHead = head(); } catch {}
+    return { ...result, writer: writer(preHead, postHead) };
+  } finally {
+    try { if (fs.readFileSync(lockFile, "utf8") === token) fs.unlinkSync(lockFile); } catch {}
   }
 }

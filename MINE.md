@@ -13,7 +13,7 @@
 - `skills/batch-report/` — 병렬 에이전트 결과를 Main이 검증하고 다음 판단을 내릴 수 있도록 근거를 보존해 묶고, 사용자에게 종합 1개로 전달
 - `skills/cloud-local-session-bridge/` — 클라우드 세션과 로컬(Mac·Windows) 세션 사이 연결이 막힐 때 막힌 방향을 진단하고 필요한 승인만 받아 인계하는 플레이북
 - `skills/completion-notify/` — Codex·Claude Turn 완료 알림을 opt-in으로 안전하게 설치·점검·제거하는 로컬 통합
-- `skills/cross-runtime-delegate/` — Owner-approved read-only Codex worker delegation for RPL-118
+- `skills/cross-runtime-delegate/` — Owner-approved Codex worker delegation (read-only default, single approved Writer in linked worktree) for RPL-118
 - `skills/daily-report/` — Optional Slack/Notion 일일보고 workflow
 - `skills/dev-main-flow/` — 기존 개발 기능·승인·실행·범용 인계·서비스별 보고를 연결하는 임시 진입 안내
 - `skills/engineering-communication-ko/` — 개발 결과를 사용자 관점과 검증 근거 중심으로 한국어 보고
