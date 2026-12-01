@@ -1,7 +1,6 @@
 ---
 name: f1
-description: Explicit-only Korean F1 summary and development reporting. Choose a concise answer for questions, design or research and preserve the existing report and advisory contract for development outcomes. Invoke only when the user types /f1.
-disable-model-invocation: true
+description: Formal Korean F1 development and goal report, with its structure check. Use when a development or goal outcome needs an F1 report; propose it first rather than applying it to ordinary questions, design, or research answers. Also runs on an explicit /f1.
 metadata:
   source: born-here
   summary: 일반 질문·설계·연구의 핵심정리와 개발 F1 보고를 구분하고 정식 보고서의 구조 검사를 유지
@@ -9,7 +8,7 @@ metadata:
 
 # /f1 — 목표 중심 핵심정리와 개발 결과 보고
 
-명시 호출(`/f1`) 전용이다. 질문 의도와 요청한 산출물에 맞게 출력 형태를 선택한다. 별도의 실행·위임·원격 쓰기 권한을 부여하지 않는다.
+사용자는 `/f1`로 언제든 호출할 수 있다. AI는 개발·목표 결과의 정식 보고가 필요할 때 "/f1로 정식 보고할까요?"라고 먼저 제안하고, 승인된 오더면 바로 실행한다. 질문 의도와 요청한 산출물에 맞게 출력 형태를 선택한다. 별도의 실행·위임·원격 쓰기 권한을 부여하지 않는다.
 
 ## 절차
 1. `skills/engineering-communication-ko/SKILL.md`의 공통 작성 원칙과 출력 선택 기준을 읽고 적용한다. F1 계약은 여기서 중복 정의하지 않는다.

@@ -31,10 +31,11 @@
 - **batch-report**: 병렬 결과는 근거를 보존해 종합한다.
 - **F1 보고**: 완료·AI 후속·Owner 결정을 구분하고, NOT_RUN·UNKNOWN은 보존한다.
 - **Core 스킬** (호출 가능 여부는 설치된 Skill 목록으로 확인):
-  - `dev-main-flow` — 대표 진입 — 명시 전용
+  - `dev-main-flow` — 대표 진입 — 명시 + AI 제안(승인된 오더면 바로)
   - `adaptive-goal-closure` — F4 — 명시 전용
-  - `senior` — 리스크 검토 — 명시 전용
-  - `f1` — 한국어 핵심정리·정식 개발 보고 — 명시 전용
+  - `senior` — 리스크 검토 — 명시 + AI 제안(승인된 오더면 바로)
+  - `f1` — 한국어 핵심정리·정식 개발 보고 — 명시 + AI 제안(승인된 오더면 바로)
+  - AI가 스스로 호출한 자기 점검(senior Preflight 포함)은 독립 Review로 세지 않는다.
   - `work-start` — 신규 범위 수집(호환 경로) — 명시 전용
   - `engineering-communication-ko` — 한국어 결과 보고 — 자동
   - `project-context` — 맥락 저장·체크포인트 — 자동
