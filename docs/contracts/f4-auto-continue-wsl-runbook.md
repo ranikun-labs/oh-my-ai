@@ -552,3 +552,10 @@ git -C "$REPO" worktree list                  # 기대: $WT 없음
 
 다음 행동: Owner가 환경의 OpenAI Network secret 값을 다시 저장한 뒤 **새 세션**에서 0단계부터 다시 실행한다. 저장 직후 반영이 늦을 수 있으므로 `curl -H "Authorization: Bearer dummy" https://api.openai.com/v1/models`가 200인지 먼저 본다.
 
+### 11.1 재시도 (같은 날, Network secret 재저장 후)
+
+- 키 반영: `curl -H "Authorization: Bearer dummy" https://api.openai.com/v1/models` → **200**. 첫 시도의 401은 Network secret 설정 문제였다(헤더·prefix가 `Authorization: Bearer` 형식이 아니었던 것으로 추정, 미확인).
+- `codex exec -m gpt-5.4-nano -c model_reasoning_effort=low` → **FAIL**: `codex_byok_restricted_by_api_credit_promo` — 이 OpenAI 조직은 "ChatGPT 구독 월간 API 크레딧" 혜택에 가입돼 있어 API 키로 Codex를 쓸 수 없다. 조직 Owner가 platform.openai.com 결제 설정에서 혜택을 해지해야 한다.
+- 1·2단계 실제 실행은 계속 NOT_RUN이다. 모델을 바꿔 재시도해도 조직 단위 제한이라 결과가 같으므로 재시도하지 않았다.
+- 모델 정책 파일(`~/.config/oh-my-ai/model-policy.json`)이 클라우드 컨테이너에 없다. 사용한 nano·low 조합이 정책에 맞는지는 UNKNOWN이다.
+
