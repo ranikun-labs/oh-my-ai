@@ -406,7 +406,7 @@ doctor_strict_status() {
 }
 
 # Doctor guidance is only useful if following it literally clears strict failure.
-# Case A: managed source still exists -> install-shared can relink.
+# Case A: a dangling link is preserved until the user resolves it.
 # Case B: managed source is gone      -> install-shared skips, so it must tell the
 #         user to remove the dangling link instead.
 check_dangling_link_recovery() {
@@ -425,10 +425,13 @@ check_dangling_link_recovery() {
 
   output="$(run_setup "$clone" "$home_dir" --doctor)"
   require_fixed "dangling: $link_path" "$output"
-  require_fixed "source exists; run: make install-shared to relink" "$output"
+  require_fixed "link preserved; resolve the conflict yourself" "$output"
   [ "$(doctor_strict_status "$clone" "$home_dir")" = "1" ] || fail "case A: strict doctor did not fail on dangling link"
 
-  # Follow the printed guidance.
+  # Verify preservation, then resolve the conflict explicitly.
+  if run_setup "$clone" "$home_dir" --install-shared >/dev/null; then fail "case A: dangling link was accepted"; fi
+  [ "$(readlink "$link_path")" = "$clone/claude/CLAUDE.md.missing" ] || fail "case A: link changed"
+  rm -- "$link_path"
   run_setup "$clone" "$home_dir" --install-shared >/dev/null
   [ "$(doctor_strict_status "$clone" "$home_dir")" = "0" ] \
     || fail "case A: strict doctor still fails after following install-shared guidance"
@@ -1212,6 +1215,11 @@ check_work_start_source_relocation() {
   set -e
   [ "$status" -eq 1 ] || fail "relocated source did not leave stale managed entry incomplete"
   require_fixed "Claude: incomplete" "$before"
+  if run_setup "$relocated" "$home_dir" --install-shared >/dev/null; then fail "relocation links were accepted without resolution"; fi
+  # The fixture knows these were created by its own initial install.
+  while IFS= read -r -d '' link; do
+    case "$(readlink "$link")" in "$clone"/*) rm -- "$link" ;; esac
+  done < <(find "$home_dir" -type l -print0)
   run_setup "$relocated" "$home_dir" --install-shared >/dev/null
   assert_link "$home_dir/.local/bin/oh-my-ai" "$relocated/scripts/oh-my-ai.mjs"
   [ "$(doctor_strict_status "$relocated" "$home_dir")" = "0" ] || fail "reinstall did not recover relocated source"
