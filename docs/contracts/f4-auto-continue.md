@@ -21,7 +21,7 @@
 
 ## 입력 이벤트
 
-호출자가 아래 형태로 정규화해 넘긴다. App Server `turn/completed`를 이 형태로 바꾸는 어댑터는 이 모듈 밖에 있다.
+호출자가 아래 형태로 정규화해 넘긴다. App Server `turn/completed`를 이 형태로 바꾸는 어댑터는 [`scripts/lib/f4-app-server-completion.mjs`](../../scripts/lib/f4-app-server-completion.mjs)에 있다 (아래 "App Server 어댑터" 절). 이 모듈은 어댑터를 모른다.
 
 ```json
 {
@@ -39,6 +39,19 @@
 - 중복 판정 키는 `<source>:<eventId>`다.
 - `cli-runner` completion은 `dispatch()`가 동기로 만들어 반환한다 (`eventId = cli:<attemptId>`). 호출자가 이를 `onCompletion()`에 넘겨야 Attempt가 정리된다.
 - 처리 시작 시 정규화된 이벤트 전체(`source, eventId, taskId, attemptId, sourceRevision, status, prHead`)를 event 기록의 `event` 필드에 저장한다. `resume()`은 이 저장본을 기준으로 한다 (아래 재개 절).
+
+## App Server 어댑터 (`turn/completed` → 입력 이벤트)
+
+구현: [`scripts/lib/f4-app-server-completion.mjs`](../../scripts/lib/f4-app-server-completion.mjs). 단위 검증: `make test-f4-app-server-completion`.
+
+- `createAppServerCompletionAdapter({ autoContinue, lookupAttempt })`의 `handleNotification(message)`만 노출한다. 상태를 갖지 않고, 알림 한 건을 `autoContinue.onCompletion()` 한 번으로 넘긴다.
+- `method !== "turn/completed"`이면 `IGNORED / NOT_TURN_COMPLETED`. 객체가 아니면 `REJECTED / EVENT_INVALID`. 예외는 던지지 않는다 (`REJECTED / HANDLER_ERROR`).
+- 필드 경로는 `TURN_COMPLETED_FIELDS` 한 곳에 모아 두었다. **모두 미확인**이며 WSL에서 실제 알림으로 확인한다 (`threadId`만 `thread/tokenUsage/updated` 알림 params에서 쓰임이 확인됨).
+- `lookupAttempt({threadId})`는 dispatch 때 기록한 `{taskId, attemptId, sourceRevision}`을 돌려준다. 알 수 없는 thread면 `REJECTED / UNKNOWN_THREAD`이고 추측하지 않는다.
+- `eventId = <threadId>:<turnId>`. 같은 알림은 원장의 `app-server:<eventId>` 키로 중복 판정된다.
+- status: `completed` → `SUCCEEDED`, 그 밖의 값(`failed`, `interrupted` 등) → `FAILED`, 없음 → `REJECTED / STATUS_UNKNOWN` (onCompletion을 부르지 않는다).
+- 위험: "그 밖의 값 → FAILED"라서 turn이 아직 진행 중인 상태(예: `inProgress`)가 `turn/completed`에 실려 오면 Attempt가 FAILED가 된다. 이 경우 B는 시작하지 않고 재dispatch에는 새 READY 관측이 필요하다. 실제 enum을 확인한 뒤 매핑을 다시 본다.
+- `prHead`는 항상 `null`이다. turn/completed에 PR head가 있는지 확인되지 않았다.
 
 ## 처리 순서 (`processOne`)
 
