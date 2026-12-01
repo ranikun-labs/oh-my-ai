@@ -1,7 +1,6 @@
 ---
 name: dev-main-flow
-description: When discovered or loaded, a direct bare $dev-main-flow or clear work-with-this-Skill request resumes the caller's existing approved Objective and Checkpoint with existing F4 intent after its gates. Status, design, explanation, and quoted mentions remain read-only.
-disable-model-invocation: true
+description: Use only for development start or resume requests (implementing, modifying, or opening or continuing a PR for an approved Objective). Not for questions, explanations, review-only requests, status checks, docs Q&A, or quoted mentions of this Skill; those stay read-only. Loading it is not approval to start a long run. A bare $dev-main-flow resumes the existing approved Checkpoint.
 metadata:
   source: born-here
   summary: 기존 개발 기능·승인·실행·범용 인계·서비스별 보고를 연결하는 임시 진입 안내
@@ -30,6 +29,12 @@ The continuation request does not create or infer a new Goal, Objective, Accepta
 ## Full-wrapper workflow
 
 Apply this ordered workflow only for the direct bare invocation or clear continuation request defined above; status/design/explanation-only requests and quoted mentions remain read-only. Use the Owner's explicit run budget when supplied and 60 minutes by default. Record the selected budget, the actual UTC start and the calculated UTC deadline. Use the time for safe approved work and checkpoint at the deadline unless an earlier stop condition in section 5 applies. Never imply background execution, an automatic restart, or control over another Cloud session.
+
+### 0. Prompt Preflight and approval gate
+
+- Run Prompt Preflight once before any write or delegation: check the premise, duplicate work, and safety conditions of the request.
+- If the Objective, scope, or permissions are not already stated in the current order or the existing approved Checkpoint, ask once: "이대로 진행할까요?" and wait for the answer. Do not infer approval from loading this Skill, from the Skill's own description, or from an earlier summary.
+- Loading this Skill is not approval to start a long continuous run. Continuous execution stays under explicit `adaptive-goal-closure` (F4) invocation.
 
 ### 1. Resume the real workstream and establish current truth
 
