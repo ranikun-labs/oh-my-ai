@@ -67,7 +67,7 @@ Objective + Gate check
 - **Adaptive reuse/scale-down:** prefer existing session/context and valid test evidence. Return the slot when done or blocked; do not repeatedly spawn an Agent to solve an unchanged gate.
 - **Review:** a Writer's self-check, a CI PASS, and a policy-compliant independent Reviewer are separate outcomes. A Reviewer does not fix source. Treat requested model/reasoning/Fast and effective attested values as separate; unknown remains `UNKNOWN`.
 - **Failure:** distinguish code defect, environment failure, missing authority, response loss, duplicate execution, stale callback, and unavailable Runner. Do not retry ambiguous remote writes automatically. Avoid the same failing investigation loop.
-- **Stop:** approved Objective completed, budget/runtime limit, unsafe work, necessary Owner decision, or all approved READY lanes blocked. Do not expand into a different Objective or create more work just to keep the loop alive. No promise of background or timed execution without actual Runtime support.
+- **Stop:** isolate unsafe work or a required Owner decision to the affected Lane and continue other independent approved READY work. Stop the Goal when the approved Objective is complete, the budget or Runtime limit is reached, or bounded coverage shows no other safe approved READY remains. Do not expand into a different Objective or create more work just to keep the loop alive. No promise of background or timed execution without actual Runtime support.
 
 ## Parallel result reporting — compose the existing batch-report contract
 
