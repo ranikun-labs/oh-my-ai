@@ -9,6 +9,7 @@ import {
   checkpointHandoffPreflight,
   checkpointStatus,
   gitCommandOutcome,
+  gitTimeoutMs,
   notifyUnresolvedCheckpoint,
   recordCheckpointActivity,
   resolveCheckpoint,
@@ -100,6 +101,44 @@ try {
   fs.rmSync(path.join(evidenceRepo, "untracked.txt"));
   pass("RPL-154 source evidence via handoff-preflight and resolve (16 cases)");
 
+  // Default path (no evidence) must never claim reuse.
+  const docRepo = makeRepository("documented-preflight");
+  runGit(docRepo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  runGit(docRepo, ["commit", "--allow-empty", "-qm", "candidate"]);
+  const withoutEvidence = runEntry(docRepo, fixtureEnv, ["context-checkpoint", "handoff-preflight", "--json"]);
+  assert.equal(withoutEvidence.status, 0, withoutEvidence.stderr);
+  const withoutEvidenceOutput = JSON.parse(withoutEvidence.stdout);
+  assert.equal(withoutEvidenceOutput.reuse_eligible, false);
+  assert.equal(withoutEvidenceOutput.source_evidence.status, "NOT_PROVIDED");
+  assert.equal(withoutEvidenceOutput.allow_handoff, true);
+
+  // The invocation documented in handoff-prompt must apply the source check, clean and dirty.
+  const handoffSkill = fs.readFileSync(path.join(productRoot, "skills", "handoff-prompt", "SKILL.md"), "utf8");
+  const documentedBlock = [...handoffSkill.matchAll(/```bash\n([\s\S]*?)```/gu)]
+    .map((match) => match[1])
+    .find((block) => block.includes("handoff-preflight --evidence-stdin"));
+  assert.ok(documentedBlock, "handoff-prompt must document the evidence-bound preflight");
+  const documentedCommand = documentedBlock.replaceAll(
+    "oh-my-ai context-checkpoint",
+    `${JSON.stringify(process.execPath)} ${JSON.stringify(publicEntry)} context-checkpoint`,
+  );
+  const runDocumented = () => spawnSync("bash", ["-c", documentedCommand], {
+    cwd: docRepo,
+    env: fixtureEnv,
+    encoding: "utf8",
+  });
+  const documentedClean = runDocumented();
+  assert.equal(documentedClean.status, 0, documentedClean.stderr);
+  assert.match(documentedClean.stdout, /source_evidence: LOCAL_SOURCE_MATCH/u);
+  assert.match(documentedClean.stdout, /reuse_eligible: true/u);
+  fs.writeFileSync(path.join(docRepo, "untracked.txt"), "fixture");
+  const documentedDirty = runDocumented();
+  assert.equal(documentedDirty.status, 1, documentedDirty.stdout);
+  assert.match(documentedDirty.stdout, /source_evidence: NOT_REUSABLE \(worktree_dirty\)/u);
+  assert.match(documentedDirty.stdout, /reuse_eligible: false/u);
+  assert.doesNotMatch(documentedDirty.stdout, /NOT_PROVIDED/u);
+  pass("RPL-154 handoff-prompt documented preflight applies the source check; default path never reuses");
+
   // Scale: Git output for 60k paths exceeds Node's 1 MiB spawnSync default; the verdict must still be computed.
   const scaleRepo = path.join(sandbox, "scale-60k");
   fs.mkdirSync(scaleRepo, { recursive: true });
@@ -119,6 +158,22 @@ try {
   const scaleEvidence = { base: scaleHead[0], head: scaleHead[0], tree: scaleHead[1] };
   const scaleOutcome = gitCommandOutcome(scaleRepo, ["ls-files", "-v", "-z"], { timeout: 1 });
   assert.equal(scaleOutcome.reason, "git_timeout");
+  // Timeout default is env-overridable; the env override must reach the default path, and invalid values must fall back.
+  const savedTimeoutEnv = process.env.OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS;
+  try {
+    assert.equal(gitTimeoutMs({}), 5000);
+    assert.equal(gitTimeoutMs({ OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS: "20000" }), 20000);
+    for (const invalid of ["", "0", "-5", "1.5", "abc", "60001"]) {
+      assert.equal(gitTimeoutMs({ OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS: invalid }), 5000, invalid);
+    }
+    process.env.OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS = "1";
+    assert.equal(gitCommandOutcome(scaleRepo, ["ls-files", "-v", "-z"]).reason, "git_timeout");
+    process.env.OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS = "not-a-number";
+    assert.equal(gitCommandOutcome(scaleRepo, ["ls-files", "-v", "-z"]).ok, true);
+  } finally {
+    if (savedTimeoutEnv === undefined) delete process.env.OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS;
+    else process.env.OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS = savedTimeoutEnv;
+  }
   const scaleLimit = gitCommandOutcome(scaleRepo, ["ls-files", "-v", "-z"], { maxBuffer: 1024 });
   assert.equal(scaleLimit.reason, "git_output_limit");
   const scaleStart = Date.now();

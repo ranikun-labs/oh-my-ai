@@ -111,8 +111,17 @@ Structured Handoff Candidate를 만들기 전에 Durable Context의 존재와 �
 
 위 Preflight에 따라 Durable Context를 확인한 뒤 CLI로 현재 상태를 직접 확인한다.
 
+Source evidence를 묶어 preflight를 실행한다. 근거 없이 실행하면 `reuse_eligible: false`로만 나온다.
+`BASE_REF`는 이번 Handoff의 실제 base(PR base 등)로 바꾼다. 근거가 재사용 불가면 exit 1이다.
+
 ```bash
-oh-my-ai context-checkpoint handoff-preflight
+BASE_REF=refs/remotes/origin/master
+printf '{"base":"%s","head":"%s","tree":"%s"}\n' \
+  "$(git rev-parse "$BASE_REF")" "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" \
+  | oh-my-ai context-checkpoint handoff-preflight --evidence-stdin --base-ref "$BASE_REF"
+```
+
+```bash
 git remote -v         # remote 확인 (credential 제거)
 git branch            # 현재 브랜치
 git status            # worktree 상태
