@@ -1,6 +1,7 @@
 import fsDefault from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { spawn as spawnDefault, execFileSync } from "node:child_process";
 import { buildCodexExecArgs, resolveCodexExecutable, buildSpawnEnv, classifyLoginStatus,
   classifyUsage } from "./cross-runtime-codex-exec.mjs";
@@ -150,7 +151,9 @@ export async function runCodexReadOnly(request, deps = {}) {
 }
 
 // Shared exec pipeline. Callers choose the sandbox; only runCodexReadOnly and runCodexWriter may call it.
-async function runCodex(request, deps, sandbox) {
+// report.processTreeUnconfirmed is set when any spawned process tree could not be proven gone.
+// extraEnv is merged after the allowlist; only the Writer uses it (push guard).
+async function runCodex(request, deps, sandbox, report = {}, extraEnv = {}) {
   const fs = deps.fs || fsDefault, spawn = deps.spawn || spawnDefault, env = deps.env || process.env;
   const platform = deps.platform || process.platform, now = deps.now || Date.now;
   const start = now();
@@ -184,15 +187,20 @@ async function runCodex(request, deps, sandbox) {
     const initial = identity(fs.statSync(executable));
     const clean = buildSpawnEnv(env, platform);
     if (clean.status !== "READY") return clean;
-    const options = { env: clean.env, cwd: os.tmpdir() };
+    const spawnEnv = { ...clean.env, ...extraEnv };
+    const options = { env: spawnEnv, cwd: os.tmpdir() };
     if (identity(fs.statSync(executable)) !== initial) return blocked("EXECUTABLE_CHANGED");
-    const login = await runProcess(spawn, executable, ["login", "status"], options, 10000, platform,
-      clean.env, null, false, deps.killTree);
+    const track = (...args) => runProcess(...args).then(result => {
+      if (!result.treeConfirmed) report.processTreeUnconfirmed = true;
+      return result;
+    });
+    const login = await track(spawn, executable, ["login", "status"], options, 10000, platform,
+      spawnEnv, null, false, deps.killTree);
     if (!login.treeConfirmed) return blocked("PROCESS_TREE_EXIT_UNCONFIRMED");
     const auth = classifyLoginStatus(login);
     if (auth.status !== "READY") return auth;
     if (identity(fs.statSync(executable)) !== initial) return blocked("EXECUTABLE_CHANGED");
-    const usageProcess = await runProcess(spawn, executable, ["app-server"], options, 15000, platform, clean.env,
+    const usageProcess = await track(spawn, executable, ["app-server"], options, 15000, platform, spawnEnv,
       null, true, deps.killTree);
     if (!usageProcess.treeConfirmed) return blocked("PROCESS_TREE_EXIT_UNCONFIRMED");
     if (usageProcess.timedOut) return blocked("USAGE_UNKNOWN");
@@ -225,8 +233,8 @@ async function runCodex(request, deps, sandbox) {
     if (identity(fs.statSync(executable)) !== initial) return blocked("EXECUTABLE_CHANGED");
     // A TOCTOU window remains between this final identity check and the OS spawn.
     dispatched = true;
-    const execution = await runProcess(spawn, executable, args.argv, { ...options, cwd: args.spawnCwd },
-      request.timeoutMs, platform, clean.env, request.promptText, false, deps.killTree);
+    const execution = await track(spawn, executable, args.argv, { ...options, cwd: args.spawnCwd },
+      request.timeoutMs, platform, spawnEnv, request.promptText, false, deps.killTree);
     const events = summarizeExecEvents(execution.stdout);
     const threadId = request.mode === "RESUME" ? request.resumeThreadId : events.threadId;
     const file = rollout(fs, home, threadId);
@@ -261,6 +269,8 @@ async function runCodex(request, deps, sandbox) {
       usageBasis: events.usageBasis, finalMessage, durationMs: now() - start,
       processTreeExitConfirmed: execution.treeConfirmed, retryAllowed: outcome.status === "SUCCEEDED" };
   } catch {
+    // After dispatch we cannot prove the child is gone, so the Writer lease must stay held.
+    if (dispatched) report.processTreeUnconfirmed = true;
     return dispatched ? { status: "INDETERMINATE", code: "RUNNER_ERROR", retryAllowed: false,
       processTreeExitConfirmed: false, durationMs: now() - start } : blocked("RUNNER_ERROR");
   } finally {
@@ -268,13 +278,63 @@ async function runCodex(request, deps, sandbox) {
   }
 }
 
-// Writer mode: Owner-approved, single writer per task, confined to one linked worktree.
+// Writer mode: Owner-approved, one Writer per task and per worktree, confined to one linked worktree.
 // Codex never pushes; Claude Main reviews the diff and performs any push.
 const taskIdPattern = /^[A-Za-z0-9][\w.-]{0,127}$/;
+const revisionPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
+const PUSH_DENIED_BASE = "oh-my-ai-writer-push-denied://";
 
+// Raw stdout: callers trim single-value output themselves; -z lists must not be trimmed.
 function defaultGit(cwd, args) {
-  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+}
+
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
+  }
+  return value;
+}
+
+// Digest of the whole Owner approval record. The lease carries this digest as ownerApprovalRef,
+// so editing target, scope or revision after approval changes the digest and the run is refused.
+export function ownerApprovalDigest(approval) {
+  return createHash("sha256").update(JSON.stringify(canonical(approval))).digest("hex");
+}
+
+// Scope entries: "dir/" covers every path under dir; "file" covers exactly that path.
+function validScope(scope) {
+  return Array.isArray(scope) && scope.length > 0 && scope.length <= 256 && scope.every(entry =>
+    typeof entry === "string" && entry.length > 0 && entry.length <= 512 && !entry.startsWith("/") &&
+    !/[\\\0]|^[A-Za-z]:/.test(entry) && !entry.split("/").some(segment => segment === "." || segment === ".."));
+}
+
+const inScope = (file, scope) => scope.some(entry => entry.endsWith("/") ? file.startsWith(entry) : file === entry);
+const splitZ = text => text.split("\0").filter(Boolean);
+
+// Working tree + index against HEAD, plus untracked non-ignored files (the same set `git status` reports).
+function dirtyPaths(git, cwd) {
+  return [...splitZ(git(cwd, ["diff", "--no-ext-diff", "-z", "--name-only", "--no-renames", "HEAD"])),
+    ...splitZ(git(cwd, ["ls-files", "-z", "--others", "--exclude-standard"]))];
+}
+
+const commitPaths = (git, cwd, from, to) =>
+  splitZ(git(cwd, ["diff", "--no-ext-diff", "-z", "--name-only", "--no-renames", from, to]));
+
+// Push guard for the Codex child env. pushInsteadOf "" rewrites every push URL to a helper that does not
+// exist, so `git push` fails even with an explicit URL or --no-verify. core.hooksPath adds a pre-push
+// hook that also refuses. Both are set through GIT_CONFIG_* so the child cannot be configured away by repo config.
+export function writerGitGuard(stateRoot, { fs = fsDefault, platform = process.platform } = {}) {
+  const paths = platform === "win32" ? path.win32 : path.posix;
+  const hooksDir = paths.join(stateRoot, "writer-git-guard", "hooks");
+  fs.mkdirSync(hooksDir, { recursive: true });
+  const hook = paths.join(hooksDir, "pre-push");
+  fs.writeFileSync(hook, "#!/bin/sh\necho 'oh-my-ai writer: git push is blocked; Claude Main pushes after review.' >&2\nexit 1\n");
+  fs.chmodSync(hook, 0o755);
+  return { env: { GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: hooksDir,
+    GIT_CONFIG_KEY_1: `url.${PUSH_DENIED_BASE}.pushInsteadOf`, GIT_CONFIG_VALUE_1: "" } };
 }
 
 export async function runCodexWriter(request, deps = {}) {
@@ -286,38 +346,96 @@ export async function runCodexWriter(request, deps = {}) {
       typeof lease.taskId !== "string" || !taskIdPattern.test(lease.taskId)) {
     return blocked("WRITER_LEASE_REQUIRED");
   }
-  const { taskId, attemptId, worktreePath } = lease;
+  const { taskId, attemptId, worktreePath, ownerApproval } = lease;
+  if (request.sandbox !== undefined && request.sandbox !== "workspace-write") return blocked("SANDBOX_NOT_ALLOWED");
   if (typeof worktreePath !== "string" || !paths.isAbsolute(worktreePath)) return blocked("WRITER_WORKTREE_INVALID");
+  if (request.cwd !== undefined && (typeof request.cwd !== "string" ||
+      paths.resolve(request.cwd) !== paths.resolve(worktreePath))) return blocked("WRITER_WORKTREE_INVALID");
+
+  // The Owner approval binds one task, one worktree, a scope and one revision.
+  if (!ownerApproval || typeof ownerApproval !== "object" || ownerApproval.taskId !== taskId ||
+      typeof ownerApproval.worktreePath !== "string" ||
+      paths.resolve(ownerApproval.worktreePath) !== paths.resolve(worktreePath) ||
+      typeof ownerApproval.revision !== "string" || !revisionPattern.test(ownerApproval.revision) ||
+      !validScope(ownerApproval.scope)) return blocked("OWNER_APPROVAL_INVALID");
+  if (ownerApprovalDigest(ownerApproval) !== lease.ownerApprovalRef) return blocked("OWNER_APPROVAL_MISMATCH");
 
   // Must be a linked worktree whose top level is the given path, never the main checkout.
+  let worktree;
   try {
     const [gitDir, commonDir, top] = git(worktreePath, ["rev-parse", "--path-format=absolute",
-      "--git-dir", "--git-common-dir", "--show-toplevel"]).split(/\r?\n/);
-    if (fs.realpathSync.native(top) !== fs.realpathSync.native(worktreePath)) return blocked("WRITER_WORKTREE_INVALID");
+      "--git-dir", "--git-common-dir", "--show-toplevel"]).trim().split(/\r?\n/);
+    worktree = fs.realpathSync.native(worktreePath);
+    if (fs.realpathSync.native(top) !== worktree) return blocked("WRITER_WORKTREE_INVALID");
     if (paths.resolve(gitDir) === paths.resolve(commonDir)) return blocked("WRITER_WORKTREE_INVALID");
   } catch { return blocked("WRITER_WORKTREE_INVALID"); }
 
-  // Exclusive per-task lease: O_EXCL create; any existing lock blocks (no auto-expiry).
+  // Two O_EXCL records, neither with an expiry: one per task (binds task to its worktree) and one per
+  // worktree (binds the worktree to its task). A record leaves only through release() below.
   const stateRoot = deps.stateRoot || paths.join(env.XDG_STATE_HOME || paths.join(os.homedir(), ".local", "state"),
     "oh-my-ai");
   const lockDir = paths.join(stateRoot, "writer-locks");
-  const lockFile = paths.join(lockDir, `${taskId}.lock`);
-  const token = JSON.stringify({ taskId, attemptId, pid: process.pid, acquiredAt: now() });
-  try { fs.mkdirSync(lockDir, { recursive: true }); fs.writeFileSync(lockFile, token, { flag: "wx" }); }
-  catch (error) { return blocked(error?.code === "EEXIST" ? "WRITER_LEASE_HELD" : "WRITER_LEASE_UNAVAILABLE"); }
+  const taskLock = paths.join(lockDir, `task-${taskId}.lock`);
+  const worktreeLock = paths.join(lockDir, `worktree-${createHash("sha256").update(worktree).digest("hex")}.lock`);
+  const token = JSON.stringify({ taskId, attemptId, worktree, pid: process.pid, acquiredAt: now() });
+  const held = [];
+  const release = () => {
+    for (const file of held.splice(0)) {
+      try { if (fs.readFileSync(file, "utf8") === token) fs.unlinkSync(file); } catch {}
+    }
+  };
+  const readRecord = file => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
+  const takeLock = (file, heldCode) => {
+    try { fs.mkdirSync(lockDir, { recursive: true }); fs.writeFileSync(file, token, { flag: "wx" }); held.push(file); return null; }
+    catch (error) {
+      if (error?.code !== "EEXIST") return blocked("WRITER_LEASE_UNAVAILABLE");
+      return blocked(heldCode(readRecord(file)));
+    }
+  };
+  const blockedAtLock = takeLock(taskLock, record => record && record.worktree !== worktree
+    ? "WRITER_TASK_BOUND_ELSEWHERE" : "WRITER_LEASE_HELD")
+    || takeLock(worktreeLock, record => record && record.taskId !== taskId ? "WRITER_WORKTREE_HELD" : "WRITER_LEASE_HELD");
+  if (blockedAtLock) { release(); return blockedAtLock; }
 
-  const head = () => git(worktreePath, ["rev-parse", "HEAD"]);
-  const writer = (preHead, postHead) => ({ taskId, attemptId, worktreePath, preHead, postHead });
-  let preHead = null;
+  // Released only when no process can still be running. An unconfirmed process tree keeps both records.
+  const report = { processTreeUnconfirmed: false };
+  const head = () => git(worktree, ["rev-parse", "HEAD"]).trim();
   try {
-    try { preHead = head(); } catch { return { ...blocked("WRITER_WORKTREE_INVALID"), writer: writer(null, null) }; }
-    const result = await runCodex({ ...request, cwd: worktreePath,
-      worktreeRoots: Array.isArray(request.worktreeRoots) ? request.worktreeRoots : [worktreePath] },
-    deps, "workspace-write");
+    let preHead;
+    try { preHead = head(); } catch { return blocked("WRITER_WORKTREE_INVALID"); }
+    if (preHead !== ownerApproval.revision) return blocked("REVISION_MISMATCH");
+    if (dirtyPaths(git, worktree).length > 0) return blocked("WRITER_WORKTREE_DIRTY");
+    let guardEnv;
+    try { guardEnv = writerGitGuard(stateRoot, { fs, platform }).env; } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
+
+    const roots = Array.isArray(request.worktreeRoots) ? request.worktreeRoots : [];
+    const result = await runCodex({ ...request, cwd: worktree, worktreeRoots: [worktreePath, ...roots] },
+      deps, "workspace-write", report, guardEnv);
     let postHead = null;
     try { postHead = head(); } catch {}
-    return { ...result, writer: writer(preHead, postHead) };
+    const outcome = { ...result, writer: { taskId, attemptId, worktreePath, preHead, postHead } };
+    if (report.processTreeUnconfirmed) return outcome;
+
+    // Scope covers committed range preHead..postHead, staged/unstaged changes and untracked files.
+    let changed = null;
+    if (postHead !== null) {
+      try {
+        changed = [...new Set([...commitPaths(git, worktree, preHead, postHead), ...dirtyPaths(git, worktree)])];
+      } catch { changed = null; }
+    }
+    if (changed === null) return { ...outcome, status: "INDETERMINATE", code: "WRITER_SCOPE_UNVERIFIED", retryAllowed: false };
+    const outOfScope = changed.filter(file => !inScope(file, ownerApproval.scope));
+    if (outOfScope.length > 0) {
+      return { ...outcome, status: "FAILED", priorCode: outcome.code ?? null, code: "WRITER_SCOPE_VIOLATION",
+        retryAllowed: false, outOfScope: outOfScope.slice(0, 50), changedCount: changed.length };
+    }
+    return outcome;
   } finally {
-    try { if (fs.readFileSync(lockFile, "utf8") === token) fs.unlinkSync(lockFile); } catch {}
+    if (!report.processTreeUnconfirmed) release();
   }
+}
+
+// Single dispatch for the existing CLI entry: a writerLease selects Writer mode, otherwise the read-only contract.
+export function runCodexRequest(request, deps = {}) {
+  return request?.writerLease !== undefined ? runCodexWriter(request, deps) : runCodexReadOnly(request, deps);
 }

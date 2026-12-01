@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { runCodexReadOnly } from "./lib/cross-runtime-codex-runner.mjs";
+import { runCodexRequest } from "./lib/cross-runtime-codex-runner.mjs";
 
-export async function main(args, run = runCodexReadOnly, read = readFileSync) {
+export async function main(args, run = runCodexRequest, read = readFileSync) {
   if (args.length !== 4 || args[0] !== "--request" || args[2] !== "--prompt") {
     return { exitCode: 2, error: "Usage: node scripts/cross-runtime-codex-run.mjs --request <json> --prompt <txt>" };
   }
