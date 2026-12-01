@@ -44,6 +44,7 @@ function makeRepo() {
   git(main, "worktree", "add", "-q", "-b", `writer-${++seq}`, wt);
   const remote = path.join(dir, "remote.git");
   execFileSync("git", ["init", "-q", "--bare", remote]);
+  git(main, "remote", "add", "origin", remote);
   return { main, wt, remote, dir };
 }
 
@@ -460,6 +461,78 @@ try {
     }
     assert.equal(fs.existsSync(path.join(lockDirX, `task-${taskId}.lock`)), false);
   });
+  // H. Push guard limits: env-based guard can be unset by Codex, so Main verifies remote refs and the child env.
+  await test("Main's remote check catches a push that bypasses the guard env, and the run is FAILED", async () => {
+    const f = fixture({ scenario: "push_bypass" });
+    const result = await run(f);
+    assert.equal(result.status, "FAILED", JSON.stringify(result));
+    assert.equal(result.code, "WRITER_REMOTE_CHANGED");
+    assert.equal(git(f.repo.remote, "for-each-ref", "--format=%(refname)"), "refs/heads/bypass");
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("the Writer child runs with an isolated HOME, an empty global git config and the real CODEX_HOME", async () => {
+    const f = fixture();
+    assert.equal((await run(f)).status, "SUCCEEDED");
+    const env = f.calls.find(call => call.args.includes("exec")).options.env;
+    assert.notEqual(env.HOME, process.env.HOME);
+    assert.equal(fs.readFileSync(env.GIT_CONFIG_GLOBAL, "utf8"), "");
+    assert.equal(env.GIT_CONFIG_NOSYSTEM, "1");
+    assert.equal(env.CODEX_HOME, f.deps.codexHome);
+  });
+  await test("an unverifiable remote blocks the Writer before any spawn", async () => {
+    const f = fixture();
+    git(f.repo.main, "remote", "set-url", "origin", path.join(root, "no-such-remote.git"));
+    assert.equal((await run(f)).code, "WRITER_REMOTE_UNVERIFIED");
+    assert.equal(f.calls.length, 0);
+    assert.deepEqual(lockFiles(f), []);
+  });
+
+  // I. Runner death: the detached child outlives the runner (SIGKILL skips finally), so the lock must keep its pid.
+  await test("runner killed mid-run: its detached child pid is recorded and keeps the lock held", async () => {
+    const f = fixture({ scenario: "hang" });
+    f.request.timeoutMs = 60000;
+    const runnerSource = `
+      const { runCodexWriter } = await import(process.env.RUNNER_URL);
+      const { spawn } = await import("node:child_process");
+      const deps = JSON.parse(process.env.DEPS_JSON);
+      const node = process.env.NODE_EXE;
+      deps.spawn = (exe, args, options) => exe !== node ? spawn(exe, args, options) :
+        spawn(process.execPath, [process.env.FAKE, ...args], { ...options, env: { ...options.env,
+          FAKE_CODEX_SCENARIO: "hang", FAKE_CODEX_RECORD: process.env.FAKE_RECORD } });
+      await runCodexWriter(JSON.parse(process.env.REQUEST_JSON), deps);`;
+    const { killTree, ...serializableDeps } = f.deps;
+    const runner = spawn(process.execPath, ["--input-type=module", "-e", runnerSource], { stdio: "ignore",
+      env: { ...process.env, RUNNER_URL: new URL("./lib/cross-runtime-codex-runner.mjs", import.meta.url).href,
+        DEPS_JSON: JSON.stringify(serializableDeps), REQUEST_JSON: JSON.stringify(f.request),
+        NODE_EXE: node, FAKE: fake, FAKE_RECORD: f.record } });
+    const lockRecord = () => { try { return JSON.parse(fs.readFileSync(f.taskLock, "utf8")); } catch { return null; } };
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline && !(lockRecord()?.pids?.length > 1 && fs.existsSync(f.record))) await sleep(20);
+    const exited = new Promise(resolve => runner.once("exit", resolve));
+    runner.kill("SIGKILL");
+    await exited;
+    // login and app-server exit quickly; the exec child is the one whose group is still alive.
+    const groupAlive = pid => { try { process.kill(-pid, 0); return true; } catch { return false; } };
+    const childPids = (lockRecord()?.pids || []).filter(pid => pid !== runner.pid);
+    const alivePids = childPids.filter(groupAlive);
+    try {
+      assert.ok(childPids.length >= 1, `child pids must be recorded at spawn: ${JSON.stringify(lockRecord())}`);
+      assert.equal(alivePids.length, 1, `exactly the exec child must be alive: ${JSON.stringify(lockRecord())}`);
+      const [childPid] = alivePids;
+      assert.ok(lockRecord().pgids.includes(childPid), "the child process group must be recorded");
+      const refused = releaseWriterLock(taskId, { by: "owner-test", reason: "runner died", stateRoot: f.stateRoot });
+      assert.equal(refused.code, "LOCK_PROCESS_ALIVE", JSON.stringify(refused));
+      assert.equal(fs.existsSync(f.taskLock), true);
+      process.kill(-childPid, "SIGKILL");
+      for (let i = 0; i < 100; i++) { try { process.kill(childPid, 0); await sleep(20); } catch { break; } }
+      const released = releaseWriterLock(taskId, { by: "owner-test", reason: "child confirmed gone", stateRoot: f.stateRoot });
+      assert.equal(released.status, "RELEASED", JSON.stringify(released));
+      assert.deepEqual(lockFiles(f).filter(name => name !== "audit.log"), []);
+    } finally {
+      for (const pid of alivePids) { try { process.kill(-pid, "SIGKILL"); } catch {} }
+    }
+  });
+
   console.log(`cross-runtime writer tests passed: ${count}`);
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

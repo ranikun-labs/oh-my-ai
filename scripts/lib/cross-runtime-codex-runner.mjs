@@ -191,18 +191,21 @@ async function runCodex(request, deps, sandbox, report = {}, extraEnv = {}) {
     const spawnEnv = { ...clean.env, ...extraEnv };
     const options = { env: spawnEnv, cwd: os.tmpdir() };
     if (identity(fs.statSync(executable)) !== initial) return blocked("EXECUTABLE_CHANGED");
+    // Writer only: report.onChild runs right after each spawn, before the child can do work, so its pid is recorded.
+    const spawnFn = report.onChild ? (...args) => { const child = spawn(...args); report.onChild(child); return child; }
+      : spawn;
     const track = (...args) => runProcess(...args).then(result => {
       if (Number.isInteger(result.pid)) (report.pids ||= []).push(result.pid);
       if (!result.treeConfirmed) report.processTreeUnconfirmed = true;
       return result;
     });
-    const login = await track(spawn, executable, ["login", "status"], options, 10000, platform,
+    const login = await track(spawnFn, executable, ["login", "status"], options, 10000, platform,
       spawnEnv, null, false, deps.killTree);
     if (!login.treeConfirmed) return blocked("PROCESS_TREE_EXIT_UNCONFIRMED");
     const auth = classifyLoginStatus(login);
     if (auth.status !== "READY") return auth;
     if (identity(fs.statSync(executable)) !== initial) return blocked("EXECUTABLE_CHANGED");
-    const usageProcess = await track(spawn, executable, ["app-server"], options, 15000, platform, spawnEnv,
+    const usageProcess = await track(spawnFn, executable, ["app-server"], options, 15000, platform, spawnEnv,
       null, true, deps.killTree);
     if (!usageProcess.treeConfirmed) return blocked("PROCESS_TREE_EXIT_UNCONFIRMED");
     if (usageProcess.timedOut) return blocked("USAGE_UNKNOWN");
@@ -235,7 +238,7 @@ async function runCodex(request, deps, sandbox, report = {}, extraEnv = {}) {
     if (identity(fs.statSync(executable)) !== initial) return blocked("EXECUTABLE_CHANGED");
     // A TOCTOU window remains between this final identity check and the OS spawn.
     dispatched = true;
-    const execution = await track(spawn, executable, args.argv, { ...options, cwd: args.spawnCwd },
+    const execution = await track(spawnFn, executable, args.argv, { ...options, cwd: args.spawnCwd },
       request.timeoutMs, platform, spawnEnv, request.promptText, false, deps.killTree);
     const events = summarizeExecEvents(execution.stdout);
     const threadId = request.mode === "RESUME" ? request.resumeThreadId : events.threadId;
@@ -289,7 +292,14 @@ const PUSH_DENIED_BASE = "oh-my-ai-writer-push-denied://";
 
 // Raw stdout: callers trim single-value output themselves; -z lists must not be trimmed.
 function defaultGit(cwd, args) {
-  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+    timeout: 60000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+}
+
+// Advertised refs of every configured remote. Read-only. A remote that cannot be read throws.
+function remoteState(git, cwd) {
+  return git(cwd, ["remote"]).split(/\r?\n/).filter(Boolean).sort()
+    .map(name => `${name}\n${git(cwd, ["ls-remote", "--refs", name])}`).join("\0");
 }
 
 function canonical(value) {
@@ -325,17 +335,26 @@ function dirtyPaths(git, cwd) {
 const commitPaths = (git, cwd, from, to) =>
   splitZ(git(cwd, ["diff", "--no-ext-diff", "-z", "--name-only", "--no-renames", from, to]));
 
-// Push guard for the Codex child env. pushInsteadOf "" rewrites every push URL to a helper that does not
-// exist, so `git push` fails even with an explicit URL or --no-verify. core.hooksPath adds a pre-push
-// hook that also refuses. Both are set through GIT_CONFIG_* so the child cannot be configured away by repo config.
+// Push guard for the Codex child env, a best-effort layer. pushInsteadOf "" rewrites every push URL to a helper
+// that does not exist, so `git push` fails even with an explicit URL or --no-verify. core.hooksPath adds a
+// pre-push hook that also refuses. Both are GIT_CONFIG_* env vars, so a child that unsets them (`env -u`) and
+// pushes is NOT stopped here. The real checks are in runCodexWriter: Main compares remote refs before and after
+// the run, and the child gets an isolated HOME and an empty global git config, so ~/.gitconfig, ~/.git-credentials,
+// ~/.ssh and gh credentials under HOME are not visible. System-level credential helpers are not covered.
 export function writerGitGuard(stateRoot, { fs = fsDefault, platform = process.platform } = {}) {
   const paths = platform === "win32" ? path.win32 : path.posix;
-  const hooksDir = paths.join(stateRoot, "writer-git-guard", "hooks");
+  const guardDir = paths.join(stateRoot, "writer-git-guard");
+  const hooksDir = paths.join(guardDir, "hooks");
+  const home = paths.join(guardDir, "home");
+  const globalConfig = paths.join(guardDir, "empty.gitconfig");
   fs.mkdirSync(hooksDir, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(globalConfig, "");
   const hook = paths.join(hooksDir, "pre-push");
   fs.writeFileSync(hook, "#!/bin/sh\necho 'oh-my-ai writer: git push is blocked; Claude Main pushes after review.' >&2\nexit 1\n");
   fs.chmodSync(hook, 0o755);
-  return { env: { GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: hooksDir,
+  return { env: { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: home, GIT_CONFIG_GLOBAL: globalConfig,
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: hooksDir,
     GIT_CONFIG_KEY_1: `url.${PUSH_DENIED_BASE}.pushInsteadOf`, GIT_CONFIG_VALUE_1: "" } };
 }
 
@@ -381,20 +400,29 @@ export async function runCodexWriter(request, deps = {}) {
   const worktreeLock = paths.join(lockDir, `worktree-${createHash("sha256").update(worktree).digest("hex")}.lock`);
   const token = JSON.stringify({ taskId, attemptId, worktree, pid: process.pid, acquiredAt: now() });
   const held = [];
+  // The record text grows as children spawn, so release and rewrite compare against the current text.
+  let current = token;
   const release = () => {
     for (const file of held.splice(0)) {
-      try { if (fs.readFileSync(file, "utf8") === token) fs.unlinkSync(file); } catch {}
+      try { if (fs.readFileSync(file, "utf8") === current) fs.unlinkSync(file); } catch {}
     }
   };
   const readRecord = file => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
-  // Failure here throws on purpose: an unconfirmed record without pids could be released while a child still runs.
-  const markUnconfirmed = () => {
-    const pids = [...new Set([process.pid, ...(report.pids || [])])];
+  // Atomic replace (temp file + rename). Failure throws on purpose: a record without the child pids could be
+  // released while a child still runs, so a mismatch leaves the lock held and needs the manual release.
+  const rewrite = extra => {
+    const next = JSON.stringify({ ...JSON.parse(token), ...extra });
     for (const file of held) {
-      if (fs.readFileSync(file, "utf8") !== token) continue;
-      fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(token), processTreeUnconfirmed: true, pids }));
+      if (fs.readFileSync(file, "utf8") !== current) throw new Error("lock record changed underneath the writer");
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, next);
+      fs.renameSync(tmp, file);
     }
+    current = next;
   };
+  // pgid of a detached child equals its pid; releaseWriterLock probes both the pid and the group.
+  const processRecord = () => ({ pids: [...new Set([process.pid, ...report.pids])],
+    pgids: platform === "win32" ? [] : [...new Set(report.pids)] });
   const takeLock = (file, heldCode) => {
     try { fs.mkdirSync(lockDir, { recursive: true }); fs.writeFileSync(file, token, { flag: "wx" }); held.push(file); return null; }
     catch (error) {
@@ -408,15 +436,35 @@ export async function runCodexWriter(request, deps = {}) {
   if (blockedAtLock) { release(); return blockedAtLock; }
 
   // Released only when no process can still be running. An unconfirmed process tree keeps both records.
-  const report = { processTreeUnconfirmed: false };
+  // onChild runs right after every spawn and records the child pid and group in the lock before it can act.
+  // If the write fails, the child is killed here, because nothing would otherwise keep track of it.
+  const report = { processTreeUnconfirmed: false, pids: [], onChild: child => {
+    if (!Number.isInteger(child.pid)) throw new Error("spawned child has no pid");
+    report.pids.push(child.pid);
+    try { rewrite(processRecord()); }
+    catch (error) {
+      try { process.kill(platform === "win32" ? child.pid : -child.pid, "SIGKILL"); } catch {}
+      throw error;
+    }
+  } };
   const head = () => git(worktree, ["rev-parse", "HEAD"]).trim();
   try {
     let preHead;
     try { preHead = head(); } catch { return blocked("WRITER_WORKTREE_INVALID"); }
     if (preHead !== ownerApproval.revision) return blocked("REVISION_MISMATCH");
     if (dirtyPaths(git, worktree).length > 0) return blocked("WRITER_WORKTREE_DIRTY");
+    let remoteBefore;
+    try { remoteBefore = remoteState(git, worktree); } catch { return blocked("WRITER_REMOTE_UNVERIFIED"); }
     let guardEnv;
-    try { guardEnv = writerGitGuard(stateRoot, { fs, platform }).env; } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
+    try {
+      const configured = key => { try { return git(worktree, ["config", "--get", key]).trim() || null; } catch { return null; } };
+      // HOME is isolated, so the child cannot read the Owner's git identity. Commit identity comes from Main instead.
+      const name = configured("user.name"), email = configured("user.email");
+      guardEnv = { ...writerGitGuard(stateRoot, { fs, platform }).env,
+        CODEX_HOME: deps.codexHome || env.CODEX_HOME || path.join(os.homedir(), ".codex"),
+        ...(name ? { GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name } : {}),
+        ...(email ? { GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email } : {}) };
+    } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
 
     const roots = Array.isArray(request.worktreeRoots) ? request.worktreeRoots : [];
     const result = await runCodex({ ...request, cwd: worktree, worktreeRoots: [worktreePath, ...roots] },
@@ -425,6 +473,15 @@ export async function runCodexWriter(request, deps = {}) {
     try { postHead = head(); } catch {}
     const outcome = { ...result, writer: { taskId, attemptId, worktreePath, preHead, postHead } };
     if (report.processTreeUnconfirmed) return outcome;
+
+    // Main verifies that no ref moved on any remote. This catches pushes that bypassed the env guard.
+    let remoteAfter = null;
+    try { remoteAfter = remoteState(git, worktree); } catch {}
+    if (remoteAfter === null) return { ...outcome, status: "INDETERMINATE", code: "WRITER_REMOTE_UNVERIFIED", retryAllowed: false };
+    if (remoteAfter !== remoteBefore) {
+      return { ...outcome, status: "FAILED", priorCode: outcome.code ?? null, code: "WRITER_REMOTE_CHANGED",
+        retryAllowed: false };
+    }
 
     // Scope covers committed range preHead..postHead, staged/unstaged changes and untracked files.
     let changed = null;
@@ -441,7 +498,7 @@ export async function runCodexWriter(request, deps = {}) {
     }
     return outcome;
   } finally {
-    if (report.processTreeUnconfirmed) markUnconfirmed(); else release();
+    if (report.processTreeUnconfirmed) rewrite({ ...processRecord(), processTreeUnconfirmed: true }); else release();
   }
 }
 
@@ -473,7 +530,8 @@ export function releaseWriterLock(taskId, { by, reason, stateRoot = defaultWrite
   if (typeof record?.worktree !== "string" || !Number.isInteger(record.pid) || record.pid <= 0) {
     return reject("LOCK_STATE_UNKNOWN");
   }
-  const listed = Array.isArray(record.pids) ? record.pids : [];
+  const listed = [...(Array.isArray(record.pids) ? record.pids : []),
+    ...(Array.isArray(record.pgids) ? record.pgids : [])];
   if (record.processTreeUnconfirmed === true && listed.length === 0) return reject("LOCK_STATE_UNKNOWN");
   const pids = [...new Set([record.pid, ...listed])];
   if (pids.some(pid => !Number.isInteger(pid) || pid <= 0)) return reject("LOCK_STATE_UNKNOWN");
