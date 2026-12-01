@@ -201,6 +201,8 @@ For each service/function, report these facts in this order:
 4. Functions unavailable or unverified and the specific reason. Distinguish source prepared from source merged, Native-loaded/applied, usable in the supported Runtime, and deployed.
 5. Next user goal, first action, responsible Lane, and required conditions/prerequisites. Keep the recommended next goal separate from executable approved READY work; include relevant coverage labels, remaining `UNKNOWN`, and the factual stop reason.
 
+Show the required F1 fields for each service/function in one table, one row per service/function, with these columns: 기능명, 사용 가능 범위 (what users can use now and where), Gate 상태 (the existing five Gate states), 다음 목표. Keep the detailed facts above the table; the table does not replace them.
+
 Always state the current Merge status and, if unmerged, why and what Owner decision or action is needed next. If merged, provide the verified target branch and merge SHA.
 
 When no approved READY remains, recommend one next user goal, its benefit, and the exact Owner decisions or prerequisites needed to make it READY. Do not execute or silently add that goal to the current approved Objective. If a lane is blocked, report the unaffected next READY separately. Put Jira, PR, SHA, test counts, and links below the function result as evidence. Do not invent PASS states or fork the RPL-119 checker.
