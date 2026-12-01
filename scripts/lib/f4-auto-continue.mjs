@@ -124,6 +124,10 @@ export function createF4AutoContinue(deps) {
       expectedRevision: current?.checkpointRevision ?? null, checkpoint: projected.checkpoint });
     if (!saved?.ok) return { status: "STOPPED", code: "CHECKPOINT_CONFLICT" };
     const checkpoint = projected.checkpoint;
+    // A partial source read must not start new work, even if one row looks READY.
+    if (checkpoint.scopeCoverage !== "COMPLETE") {
+      return { status: "STOPPED", code: "PARTIAL_DISCOVERY", checkpointRevision: checkpoint.checkpointRevision };
+    }
     if (checkpoint.nextReadyId === null) {
       return { status: checkpoint.goalDoneEligible ? "GOAL_DONE" : "STOPPED",
         code: checkpoint.stopReason, checkpointRevision: checkpoint.checkpointRevision };
