@@ -121,3 +121,19 @@
 - **재dispatch 기준**: `FAILED`/`BLOCKED` Attempt의 재dispatch는 checkpoint row의 sourceRevision이 바뀐 새 READY 관측이 있을 때만 허용한다. 같은 관측으로는 재시도하지 않는다. 이 규칙은 단위 테스트(test 5)로 확인했다.
 - **CLI completion 전달 누락**: `dispatch()`가 돌려준 CLI completion을 호출자가 `onCompletion()`에 넘기지 않으면 Attempt는 `DISPATCHED`로 남는다.
 - 위 규칙의 단위 검증은 `scripts/test-f4-auto-continue.mjs`(fake runner/source, 실제 ledger 파일)로 한다. 실제 App Server 연동은 여전히 NOT_RUN이다.
+
+## RPL-164 대응 관계
+
+[RPL-164](https://ranikunlabs.atlassian.net/browse/RPL-164)의 목표는 승인된 Goal의 사전 점검, 다음 업무 실행, 최종 보고를 사용자가 매번 다시 요청하지 않아도 이어지게 하는 것입니다. 이 문서가 다루는 범위는 그중 F3·F4의 "완료 뒤 다음 승인 READY 선택"입니다.
+
+| RPL-164 항목 | 이 PR(RPL-168) | 상태 |
+|---|---|---|
+| 사전 점검 1회 (F2·F5, Prompt Preflight #217) | 연결하지 않음 | 남은 범위 |
+| 일반 질문·인용·에이전트 반환에는 실행하지 않음 | 처리하는 입력은 완료 이벤트(app-server, cli-runner)뿐 | 부분 |
+| 기존 실행기·승인·체크포인트 재사용 | RPL-120 Checkpoint와 CAS, #239 Runner·Writer 잠금 재사용 | 충족(대역 시험) |
+| 완료 뒤 다음 승인 READY 선택 | `onCompletion` → `advance` → `dispatch` | 충족(대역 시험) |
+| 막힌 작업을 분리하고 독립 작업 계속 | 막히면(WRITER_CONFLICT, RESULT_UNKNOWN 등) 멈춤. 다른 READY로 우회하지 않음 | 남은 범위 |
+| 테스트·독립 검수·인수/병합·기록 확인 | 하지 않음. merge 금지는 유지 | 남은 범위 |
+| 중요 차단 즉시 전달, 최종 F1 1회 (F1·F6) | 차단은 STOPPED 결과로 반환만 함. F1 취합 연결 없음 | 남은 범위 |
+| 별도 실행기·Coordinator 추가 금지 | 추가 없음 | 충족 |
+| 실제 환경 승인 Goal 한 건 관측 | 실제 Codex App Server에서 확인 안 함 | NOT_RUN(WSL 기기 필요) |
