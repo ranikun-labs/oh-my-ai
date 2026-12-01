@@ -325,6 +325,16 @@ const resumeClosureCases = [
 ];
 cases.push(...resumeClosureCases);
 
+// PR #208 review: English requests detected on master must stay detected.
+const englishImperativeCases = [
+  ["Login API bug: fix it now",true],
+  ["I want you to implement the oauth flow",true],
+  ["Skill build 방법을 조사해줘",false],
+  ["Skill에서 build 명령어가 사용되는지 확인해줘",false],
+  ["Explain how to build a skill",false],
+];
+cases.push(...englishImperativeCases);
+
 for (const [prompt, expected] of cases) {
   assert.equal(needsJiraFirstDevelopmentPreflight(prompt), expected, prompt);
 }
@@ -400,6 +410,7 @@ for (const [prompt, expected] of [
   ...reviewerDeltaCases,
   ...resumeIntentCases,
   ...resumeClosureCases,
+  ...englishImperativeCases,
 ]) {
   const result = spawnSync(process.execPath, ["scripts/prompt-routing-hook.mjs", "--format=text"], {
     cwd: root,
