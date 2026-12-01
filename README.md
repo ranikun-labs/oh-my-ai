@@ -639,6 +639,9 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
 3. 설치: `make install-shared`. 비대화형으로 끝나며 입력을 요구하지 않는다. 관리 Hook만 기존 settings/hooks에 additive merge하고 `work-start`만 개별 링크한다.
    이어서 `make install-dev-main-flow`를 실행한다. Core Skill(`dev-main-flow`, `adaptive-goal-closure`, `senior`, `f1`, `project-context`, `engineering-communication-ko`)을 Claude(`~/.claude/skills`)와 Codex(`~/.agents/skills`) 양쪽에 같은 정책으로 링크한다. 먼저 `make doctor-dev-main-flow`(읽기 전용)나 `make install-dev-main-flow DRY_RUN=1`로 확인할 수 있다.
 4. 검증: `make doctor-strict`(실패 시 nonzero 종료), 아래 "검증" 절.
+5. (선택, 로컬 전용) 세션 시작 시 자동 최신화: 셸 프로필에 `export OH_MY_AI_AUTO_UPDATE=1`을 둔다. 기본값은 꺼짐이다.
+   켜지면 세션 시작 시 기본 브랜치가 깨끗하고 origin에서 ff-only로만 앞서 나갈 수 있을 때 `git fetch` + `git merge --ff-only`를 실행하며, 6시간에 한 번만 시도한다. 실패·오프라인·분기 시에는 조용히 건너뛴다.
+   CI, 작업 중 변경이 있는 체크아웃, 기본 브랜치가 아닌 체크아웃에서는 동작하지 않는다. 적용되면 `oh-my-ai updated a→b` 한 줄이 나온다. 새 Core Skill이 추가됐다면 `make install-dev-main-flow`를 다시 실행한다.
 
 **환경별 방법**
 

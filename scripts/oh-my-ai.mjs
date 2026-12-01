@@ -17,6 +17,7 @@ import { handleJiraTicketRuntimeInput } from "./lib/jira-ticket-runtime-entry.mj
 import { formatWorkStateObservationView } from "./lib/work-state-observation-view.mjs";
 import { formatWorkTree } from "./lib/work-tree-view.mjs";
 import { jiraObservations } from "./lib/jira-observations.mjs";
+import { runSessionStartAutoUpdate } from "./lib/session-start-auto-update.mjs";
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -166,6 +167,7 @@ function runHook(args) {
       if (backlog) {
         output.additionalContext = [output.additionalContext, backlog].filter(Boolean).join("\n\n");
       }
+      appendAutoUpdateNote(output);
     }
     writeClaudeHookOutput(eventName, output);
     process.exit(0);
@@ -177,6 +179,7 @@ function runHook(args) {
     && ["PostToolUse", "SessionEnd", "SessionStart", "UserPromptSubmit"].includes(eventName)
   ) {
     codexCheckpointOutput = handleCodexCheckpointHook(eventName, input, { env: process.env });
+    if (eventName === "SessionStart") appendAutoUpdateNote(codexCheckpointOutput);
     if (eventName !== "UserPromptSubmit") {
       writeHookOutput(eventName, codexCheckpointOutput);
       process.exit(0);
@@ -226,6 +229,19 @@ function runHook(args) {
   }
 
   process.exit(0);
+}
+
+// 자동 최신화는 opt-in(OH_MY_AI_AUTO_UPDATE=1)이며, 실패해도 세션 시작을 막지 않는다.
+// 적용된 경우에만 안내 한 줄을 systemMessage에 붙인다.
+function appendAutoUpdateNote(output) {
+  try {
+    const { applied, message } = runSessionStartAutoUpdate({ env: process.env });
+    if (applied) {
+      output.systemMessage = [output.systemMessage, message].filter(Boolean).join("\n");
+    }
+  } catch {
+    // 자동 최신화 실패는 세션 시작에 영향을 주지 않는다.
+  }
 }
 
 function sessionStartBacklog() {

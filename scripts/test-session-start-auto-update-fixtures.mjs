@@ -1,0 +1,261 @@
+#!/usr/bin/env node
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import {
+  AUTO_UPDATE_THROTTLE_MS,
+  runSessionStartAutoUpdate,
+} from "./lib/session-start-auto-update.mjs";
+
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.dirname(scriptDir);
+const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "oh-my-ai-auto-update-fixtures."));
+const cleanup = () => fs.rmSync(tempRoot, { recursive: true, force: true });
+
+const GIT_ENV = {
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_AUTHOR_NAME: "fixture",
+  GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+  GIT_COMMITTER_NAME: "fixture",
+  GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+};
+
+function git(cwd, args, env = {}) {
+  const result = spawnSync("git", args, {
+    cwd,
+    env: { ...process.env, ...GIT_ENV, ...env },
+    encoding: "utf8",
+  });
+  if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+let fixtureCount = 0;
+/**
+ * temp bare remote + seed(작성용) + clone(설치본) + 임시 HOME.
+ * HOME/.claude/CLAUDE.md 는 clone/claude/CLAUDE.md 를 가리키는 심볼릭 링크다.
+ */
+function makeFixture(label) {
+  const root = path.join(tempRoot, `${++fixtureCount}-${label}`);
+  const remote = path.join(root, "remote.git");
+  const seed = path.join(root, "seed");
+  const clone = path.join(root, "clone");
+  const home = path.join(root, "home");
+  const stateHome = path.join(root, "state");
+  fs.mkdirSync(path.join(seed, "claude"), { recursive: true });
+  fs.writeFileSync(path.join(seed, "claude", "CLAUDE.md"), "v1\n");
+  fs.writeFileSync(path.join(seed, "VERSION"), "1.0.0\n");
+  git(root, ["init", "-q", "-b", "main", seed]);
+  git(root, ["init", "-q", "--bare", "-b", "main", remote]);
+  git(seed, ["add", "."]);
+  git(seed, ["commit", "-q", "-m", "seed"]);
+  git(seed, ["remote", "add", "origin", remote]);
+  git(seed, ["push", "-q", "origin", "main"]);
+  git(root, ["clone", "-q", remote, clone]);
+  fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+  fs.symlinkSync(path.join(clone, "claude", "CLAUDE.md"), path.join(home, ".claude", "CLAUDE.md"));
+  return {
+    root, remote, seed, clone, home, stateHome,
+    stamp: path.join(stateHome, "oh-my-ai", "auto-update-last-attempt"),
+    env(extra = {}) {
+      return { HOME: home, XDG_STATE_HOME: stateHome, OH_MY_AI_AUTO_UPDATE: "1", ...extra };
+    },
+  };
+}
+
+let counter = 0;
+function advanceRemote(fixture) {
+  counter += 1;
+  fs.writeFileSync(path.join(fixture.seed, "VERSION"), `1.0.${counter}\n`);
+  git(fixture.seed, ["commit", "-qam", `upgrade ${counter}`]);
+  git(fixture.seed, ["push", "-q", "origin", "main"]);
+  return git(fixture.seed, ["rev-parse", "HEAD"]);
+}
+
+const head = (fixture) => git(fixture.clone, ["rev-parse", "HEAD"]);
+const NOW = Date.parse("2026-12-01T00:00:00Z");
+
+const results = [];
+function test(name, fn) {
+  try {
+    fn();
+    results.push(`PASS ${name}`);
+  } catch (error) {
+    results.push(`FAIL ${name}: ${error.message}`);
+    throw error;
+  }
+}
+
+test("behind and clean: fast-forwards and reports one line", () => {
+  const f = makeFixture("behind");
+  const target = advanceRemote(f);
+  const before = head(f);
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
+  assert.equal(out.applied, true);
+  assert.equal(head(f), target);
+  assert.notEqual(head(f), before);
+  assert.match(out.message, /^oh-my-ai updated [0-9a-f]{7}→[0-9a-f]{7}; re-run make install-dev-main-flow/);
+});
+
+test("dirty working tree: skipped without fetching or stamping", () => {
+  const f = makeFixture("dirty");
+  advanceRemote(f);
+  const before = head(f);
+  fs.writeFileSync(path.join(f.clone, "VERSION"), "local edit\n");
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
+  assert.equal(out.applied, false);
+  assert.equal(head(f), before);
+  assert.equal(fs.existsSync(f.stamp), false);
+});
+
+test("untracked file counts as dirty", () => {
+  const f = makeFixture("untracked");
+  advanceRemote(f);
+  const before = head(f);
+  fs.writeFileSync(path.join(f.clone, "notes.txt"), "scratch\n");
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW }).applied, false);
+  assert.equal(head(f), before);
+});
+
+test("diverged history: ff-only refuses and stays silent", () => {
+  const f = makeFixture("diverged");
+  advanceRemote(f);
+  fs.writeFileSync(path.join(f.clone, "local.txt"), "local\n");
+  git(f.clone, ["add", "."]);
+  git(f.clone, ["commit", "-qm", "local commit"]);
+  const before = head(f);
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
+  assert.equal(out.applied, false);
+  assert.equal(out.message, "");
+  assert.equal(head(f), before);
+});
+
+test("not opted in: no fetch and no stamp", () => {
+  const f = makeFixture("optout");
+  advanceRemote(f);
+  const before = head(f);
+  const out = runSessionStartAutoUpdate({ env: f.env({ OH_MY_AI_AUTO_UPDATE: undefined }), now: NOW });
+  assert.equal(out.applied, false);
+  assert.equal(head(f), before);
+  assert.equal(fs.existsSync(f.stamp), false);
+});
+
+test("opt-in value other than 1 is not enough", () => {
+  const f = makeFixture("optvalue");
+  advanceRemote(f);
+  const before = head(f);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env({ OH_MY_AI_AUTO_UPDATE: "true" }), now: NOW }).applied, false);
+  assert.equal(head(f), before);
+});
+
+test("non-default branch: skipped", () => {
+  const f = makeFixture("branch");
+  advanceRemote(f);
+  git(f.clone, ["checkout", "-q", "-b", "feature"]);
+  const before = head(f);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW }).applied, false);
+  assert.equal(head(f), before);
+});
+
+test("in-progress merge: skipped", () => {
+  const f = makeFixture("merging");
+  advanceRemote(f);
+  fs.writeFileSync(path.join(f.clone, ".git", "MERGE_HEAD"), `${head(f)}\n`);
+  const before = head(f);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW }).applied, false);
+  assert.equal(head(f), before);
+});
+
+test("throttle: second attempt within 6h skipped, allowed after window", () => {
+  const f = makeFixture("throttle");
+  const first = advanceRemote(f);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW }).applied, true);
+  assert.equal(head(f), first);
+  advanceRemote(f);
+  const beforeThrottled = head(f);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW + AUTO_UPDATE_THROTTLE_MS - 1 }).applied, false);
+  assert.equal(head(f), beforeThrottled);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW + AUTO_UPDATE_THROTTLE_MS }).applied, true);
+  assert.notEqual(head(f), beforeThrottled);
+});
+
+test("offline remote: silent skip, no throw, throttle still recorded", () => {
+  const f = makeFixture("offline");
+  advanceRemote(f);
+  git(f.clone, ["remote", "set-url", "origin", path.join(f.root, "does-not-exist.git")]);
+  const before = head(f);
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
+  assert.deepEqual(out, { applied: false, message: "" });
+  assert.equal(head(f), before);
+  assert.equal(fs.existsSync(f.stamp), true);
+});
+
+test("CI environment: never runs", () => {
+  const f = makeFixture("ci");
+  advanceRemote(f);
+  const before = head(f);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env({ CI: "true" }), now: NOW }).applied, false);
+  assert.equal(head(f), before);
+  assert.equal(fs.existsSync(f.stamp), false);
+});
+
+test("state directory not writable: never runs", () => {
+  const f = makeFixture("state");
+  advanceRemote(f);
+  const before = head(f);
+  fs.mkdirSync(f.stateHome, { recursive: true });
+  fs.writeFileSync(path.join(f.stateHome, "oh-my-ai"), "not a directory\n");
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW }).applied, false);
+  assert.equal(head(f), before);
+});
+
+test("no ~/.claude/CLAUDE.md symlink: never runs", () => {
+  const f = makeFixture("nolink");
+  advanceRemote(f);
+  fs.rmSync(path.join(f.home, ".claude", "CLAUDE.md"));
+  fs.writeFileSync(path.join(f.home, ".claude", "CLAUDE.md"), "plain\n");
+  const before = head(f);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW }).applied, false);
+  assert.equal(head(f), before);
+});
+
+test("hook entry point: SessionStart prints the update note as systemMessage", () => {
+  const f = makeFixture("hook");
+  advanceRemote(f);
+  const result = spawnSync(process.execPath, [path.join(repoRoot, "scripts", "oh-my-ai.mjs"), "hook", "claude", "SessionStart"], {
+    input: "{}",
+    encoding: "utf8",
+    env: { ...f.env(), PATH: process.env.PATH },
+    timeout: 20000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const notes = result.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  assert.ok(
+    notes.some((entry) => /oh-my-ai updated /.test(entry.systemMessage || "")),
+    `no update note in hook output: ${result.stdout}`,
+  );
+  assert.equal(head(f), git(f.remote, ["rev-parse", "main"]));
+});
+
+test("hook entry point: opt-out keeps the session output unchanged", () => {
+  const f = makeFixture("hook-optout");
+  advanceRemote(f);
+  const before = head(f);
+  const result = spawnSync(process.execPath, [path.join(repoRoot, "scripts", "oh-my-ai.mjs"), "hook", "claude", "SessionStart"], {
+    input: "{}",
+    encoding: "utf8",
+    env: { ...f.env({ OH_MY_AI_AUTO_UPDATE: undefined }), PATH: process.env.PATH },
+    timeout: 20000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.includes("oh-my-ai updated"), false);
+  assert.equal(head(f), before);
+});
+
+cleanup();
+for (const line of results) console.log(line);
+console.log(`PASS session-start auto-update fixtures (${results.length} cases)`);
