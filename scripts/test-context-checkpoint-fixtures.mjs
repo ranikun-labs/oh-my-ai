@@ -8,9 +8,11 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   checkpointHandoffPreflight,
   checkpointStatus,
+  gitCommandOutcome,
   notifyUnresolvedCheckpoint,
   recordCheckpointActivity,
   resolveCheckpoint,
+  verifyCheckpointSource,
 } from "./lib/context-checkpoint-state.mjs";
 
 const productRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
@@ -48,8 +50,10 @@ try {
     assert.equal(output.source_evidence.status, expected);
     assert.equal(output.source_evidence.reason_code, reason);
     assert.equal(output.source_evidence.approval_validity, "NOT_VERIFIED");
-    assert.equal(output.allow_handoff, true);
-    assert.equal(output.hard_block, false);
+    const eligible = expected === "LOCAL_SOURCE_MATCH";
+    assert.equal(output.reuse_eligible, eligible);
+    assert.equal(output.allow_handoff, eligible);
+    assert.equal(output.hard_block, !eligible);
     assert.equal(output.checkpoint_state, "clean");
   };
   const observeDenied = (payload, reason, ref) => observeEvidence(payload, "NOT_REUSABLE", reason, ref);
@@ -82,7 +86,50 @@ try {
   }
   fs.writeFileSync(path.join(evidenceRepo, "untracked.txt"), "fixture");
   observeDenied(evidence, "worktree_dirty");
-  pass("RPL-154 source evidence via handoff-preflight (14 cases)");
+  // Denied evidence must also be refused by the reuse path (resolve), before any state write.
+  const deniedResolve = runEntry(evidenceRepo, fixtureEnv,
+    ["context-checkpoint", "resolve", "checkpointed", "--promotion-source", "context-checkpoint-fixture",
+      "--evidence-stdin", "--base-ref", baseRef, "--json"],
+    { ...evidence, head: "0".repeat(40) });
+  assert.equal(deniedResolve.status, 1, deniedResolve.stderr);
+  const deniedResolveOutput = JSON.parse(deniedResolve.stdout);
+  assert.equal(deniedResolveOutput.reuse_eligible, false);
+  assert.equal(deniedResolveOutput.allow_handoff, false);
+  assert.equal(deniedResolveOutput.reason_code, "source_evidence_not_reusable");
+  assert.equal(deniedResolveOutput.changed, false);
+  fs.rmSync(path.join(evidenceRepo, "untracked.txt"));
+  pass("RPL-154 source evidence via handoff-preflight and resolve (16 cases)");
+
+  // Scale: Git output for 60k paths exceeds Node's 1 MiB spawnSync default; the verdict must still be computed.
+  const scaleRepo = path.join(sandbox, "scale-60k");
+  fs.mkdirSync(scaleRepo, { recursive: true });
+  runGit(scaleRepo, ["init", "-q"]);
+  runGit(scaleRepo, ["config", "user.email", "fixture@example.invalid"]);
+  runGit(scaleRepo, ["config", "user.name", "Fixture"]);
+  const scaleFiles = 60000;
+  for (let index = 0; index < scaleFiles; index += 1) {
+    const directory = path.join(scaleRepo, `pkg-${String(index % 100).padStart(3, "0")}`, "generated-fixture-tree");
+    if (index < 100) fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(directory, `module-file-${index}.txt`), `${index}\n`);
+  }
+  runGit(scaleRepo, ["add", "-A"]);
+  runGit(scaleRepo, ["commit", "-qm", "scale fixture"]);
+  const scaleHead = spawnSync("git", ["rev-parse", "HEAD", "HEAD^{tree}"], { cwd: scaleRepo, encoding: "utf8" }).stdout.trim().split("\n");
+  runGit(scaleRepo, ["branch", "scale-base"]);
+  const scaleEvidence = { base: scaleHead[0], head: scaleHead[0], tree: scaleHead[1] };
+  const scaleOutcome = gitCommandOutcome(scaleRepo, ["ls-files", "-v", "-z"], { timeout: 1 });
+  assert.equal(scaleOutcome.reason, "git_timeout");
+  const scaleLimit = gitCommandOutcome(scaleRepo, ["ls-files", "-v", "-z"], { maxBuffer: 1024 });
+  assert.equal(scaleLimit.reason, "git_output_limit");
+  const scaleStart = Date.now();
+  const scaleClean = verifyCheckpointSource({ cwd: scaleRepo, baseRef: "refs/heads/scale-base", evidence: scaleEvidence });
+  const scaleElapsedMs = Date.now() - scaleStart;
+  assert.equal(scaleClean.status, "LOCAL_SOURCE_MATCH");
+  assert.equal(scaleClean.reuse_eligible, true);
+  fs.writeFileSync(path.join(scaleRepo, "pkg-000", "generated-fixture-tree", "module-file-0.txt"), "changed\n");
+  const scaleDirty = verifyCheckpointSource({ cwd: scaleRepo, baseRef: "refs/heads/scale-base", evidence: scaleEvidence });
+  assert.deepEqual([scaleDirty.status, scaleDirty.reason_code], ["NOT_REUSABLE", "worktree_dirty"]);
+  pass(`RPL-154 60k-file scale evidence (clean and dirty verdicts, ${scaleElapsedMs} ms clean)`);
 
   const noActivity = checkpointStatus({ cwd: primary, env: fixtureEnv });
   assert.equal(noActivity.availability, "available");

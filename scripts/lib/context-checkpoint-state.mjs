@@ -173,6 +173,16 @@ export function resolveCheckpoint(options = {}) {
 
   const scope = resolveScope(options);
   if (!scope.ok) return unavailable(scope.reason);
+  // Reuse is refused before any state write when the Git source evidence is not verified.
+  if (options.sourceEvidence && options.sourceEvidence.status !== "LOCAL_SOURCE_MATCH") {
+    return {
+      ...unavailable("source_evidence_not_reusable", scope),
+      reuse_eligible: false,
+      allow_handoff: false,
+      hard_block: true,
+      source_evidence: options.sourceEvidence,
+    };
+  }
   const timestamp = nowIso(options);
 
   return mutateState(scope, options, (state) => {
@@ -258,7 +268,10 @@ export function checkpointHandoffPreflight(options = {}) {
 // the existing handoff and governance contracts.
 export function verifyCheckpointSource({ cwd, baseRef, evidence }) {
   const result = (status, reason_code) => ({
-    status, ...(reason_code ? { reason_code } : {}), approval_validity: "NOT_VERIFIED",
+    status,
+    ...(reason_code ? { reason_code } : {}),
+    approval_validity: "NOT_VERIFIED",
+    reuse_eligible: status === "LOCAL_SOURCE_MATCH",
   });
   const sha = /^[a-f0-9]{40}$/;
   if (![evidence?.base, evidence?.head, evidence?.tree].every(value =>
@@ -282,17 +295,29 @@ export function verifyCheckpointSource({ cwd, baseRef, evidence }) {
   if (base !== evidence.base) return result("NOT_REUSABLE", "base_changed");
 
   // Git status hides paths marked assume-unchanged or skip-worktree.
-  const indexEntries = gitCommand(cwd, ["ls-files", "-v", "-z"]);
-  if (indexEntries === null) return result("NOT_REUSABLE", "git_unavailable");
-  if (/(?:^|\0)[a-zS] /u.test(indexEntries)) {
+  const indexEntries = gitCommandOutcome(cwd, ["ls-files", "-v", "-z"]);
+  if (!indexEntries.ok) return result("NOT_REUSABLE", indexEntries.reason);
+  if (/(?:^|\0)[a-zS] /u.test(indexEntries.stdout)) {
     return result("NOT_REUSABLE", "worktree_visibility_unverified");
   }
-  const dirty = gitCommand(cwd, ["--no-optional-locks", "-c", "core.fsmonitor=false",
+  const dirty = gitCommandOutcome(cwd, ["--no-optional-locks", "-c", "core.fsmonitor=false",
     "status", "--porcelain=v1",
     "--untracked-files=all", "--ignore-submodules=none"]);
-  if (dirty === null) return result("NOT_REUSABLE", "git_unavailable");
-  if (dirty) return result("NOT_REUSABLE", "worktree_dirty");
+  if (!dirty.ok) return result("NOT_REUSABLE", dirty.reason);
+  if (dirty.stdout) return result("NOT_REUSABLE", "worktree_dirty");
   return result("LOCAL_SOURCE_MATCH");
+}
+
+// Applies a source verdict to a handoff preflight. NOT_REUSABLE blocks the handoff.
+export function withSourceEvidence(preflight, sourceEvidence) {
+  const reuseEligible = sourceEvidence.status === "LOCAL_SOURCE_MATCH";
+  return {
+    ...preflight,
+    source_evidence: sourceEvidence,
+    reuse_eligible: reuseEligible,
+    allow_handoff: reuseEligible && preflight.allow_handoff === true,
+    hard_block: !reuseEligible || preflight.hard_block === true,
+  };
 }
 
 function mutateState(scope, options, transform) {
@@ -360,16 +385,29 @@ function gitPath(cwd, args) {
 }
 
 function gitCommand(cwd, args) {
+  const outcome = gitCommandOutcome(cwd, args);
+  return outcome.ok ? outcome.stdout : null;
+}
+
+// maxBuffer must cover full-index listings: Node's 1 MiB default fails on ~60k paths.
+const GIT_MAX_BUFFER = 64 * 1024 * 1024;
+
+export function gitCommandOutcome(cwd, args, { timeout = 1000, maxBuffer = GIT_MAX_BUFFER } = {}) {
   try {
     const result = spawnSync("git", args, {
       cwd,
       encoding: "utf8",
-      timeout: 1000,
+      timeout,
+      maxBuffer,
       stdio: ["ignore", "pipe", "ignore"],
     });
-    return result.status === 0 ? result.stdout.trim() : null;
+    if (result.error?.code === "ETIMEDOUT") return { ok: false, reason: "git_timeout" };
+    if (result.error?.code === "ENOBUFS") return { ok: false, reason: "git_output_limit" };
+    if (result.error) return { ok: false, reason: "git_unavailable" };
+    if (result.status !== 0) return { ok: false, reason: "git_failed" };
+    return { ok: true, stdout: result.stdout.trim() };
   } catch {
-    return null;
+    return { ok: false, reason: "git_unavailable" };
   }
 }
 

@@ -11,6 +11,7 @@ import {
   checkpointStatus,
   resolveCheckpoint,
   verifyCheckpointSource,
+  withSourceEvidence,
 } from "./lib/context-checkpoint-state.mjs";
 import { rememberWorkStartExecution } from "./lib/work-start-execution-state.mjs";
 import { appendHookFailure } from "./lib/hook-failure-state.mjs";
@@ -330,32 +331,46 @@ function runContextCheckpoint(args) {
       // Missing, malformed or oversized evidence must not be reused.
     }
     const cwd = process.cwd();
-    result = {
-      ...checkpointHandoffPreflight({ cwd, env: process.env }),
-      source_evidence: verifyCheckpointSource({ cwd, baseRef: args[3], evidence }),
-    };
+    const sourceEvidence = verifyCheckpointSource({ cwd, baseRef: args[3], evidence });
+    result = withSourceEvidence(checkpointHandoffPreflight({ cwd, env: process.env }), sourceEvidence);
   } else if (action === "resolve") {
     const resolution = args[1] || "";
     const sourceIndex = args.indexOf("--promotion-source");
     const promotionSourceRef = sourceIndex === -1 ? "" : args[sourceIndex + 1] || "";
     const epochIndex = args.indexOf("--epoch");
     const epochId = epochIndex === -1 ? "" : args[epochIndex + 1] || "";
+    const evidenceRequested = args.includes("--evidence-stdin");
+    const baseRefIndex = args.indexOf("--base-ref");
+    const baseRef = baseRefIndex === -1 ? "" : args[baseRefIndex + 1] || "";
     const allowed = resolution.replace("-", "_") === "checkpointed"
-      ? ["--json", "--promotion-source", promotionSourceRef, "--epoch", epochId]
-      : ["--json", "--epoch", epochId];
+      ? ["--json", "--promotion-source", promotionSourceRef, "--epoch", epochId, "--evidence-stdin", "--base-ref", baseRef]
+      : ["--json", "--epoch", epochId, "--evidence-stdin", "--base-ref", baseRef];
     if (
       !["checkpointed", "no-update", "no_update"].includes(resolution)
       || !onlyOptions(args.slice(2), allowed)
       || (sourceIndex !== -1 && !promotionSourceRef)
       || (epochIndex !== -1 && !epochId)
+      || evidenceRequested !== (baseRefIndex !== -1)
+      || (baseRefIndex !== -1 && !baseRef)
     ) {
       contextCheckpointUsage();
+    }
+    let sourceEvidence;
+    if (evidenceRequested) {
+      let evidence;
+      try {
+        evidence = JSON.parse(readBoundedStdin(64 * 1024));
+      } catch {
+        // Missing, malformed or oversized evidence must not be reused.
+      }
+      sourceEvidence = verifyCheckpointSource({ cwd: process.cwd(), baseRef, evidence });
     }
     result = resolveCheckpoint({
       cwd: process.cwd(),
       resolution,
       promotionSourceRef,
       epochId,
+      sourceEvidence,
       env: process.env,
     });
   } else {
@@ -376,7 +391,7 @@ function onlyOptions(values, allowed) {
   for (let index = 0; index < values.length; index += 1) {
     const value = values[index];
     if (!allowedSet.has(value)) return false;
-    if (value === "--promotion-source" || value === "--epoch") index += 1;
+    if (value === "--promotion-source" || value === "--epoch" || value === "--base-ref") index += 1;
   }
   return true;
 }
@@ -395,7 +410,9 @@ function writeContextCheckpointText(action, result) {
   if (result.resolution) process.stdout.write(`resolution: ${result.resolution}\n`);
   if (action === "handoff-preflight") {
     process.stdout.write(`context_checkpoint: ${result.context_checkpoint}\n`);
-    process.stdout.write("handoff: allowed (advisory; not a hard block)\n");
+    process.stdout.write(result.allow_handoff === false
+      ? "handoff: blocked (source evidence not reusable)\n"
+      : "handoff: allowed (advisory; not a hard block)\n");
     if (result.checkpoint_state === "review_needed") {
       process.stdout.write("choices: checkpoint | no_update | continue_unresolved\n");
     }
@@ -404,6 +421,7 @@ function writeContextCheckpointText(action, result) {
     const { status, reason_code, approval_validity } = result.source_evidence;
     process.stdout.write(`source_evidence: ${status}${reason_code ? ` (${reason_code})` : ""}\n`);
     process.stdout.write(`approval_validity: ${approval_validity}\n`);
+    process.stdout.write(`reuse_eligible: ${result.source_evidence.reuse_eligible}\n`);
   }
   if (result.manual_checkpoint_required) {
     process.stdout.write("manual_action: run a Manual Context Checkpoint review\n");
@@ -413,8 +431,8 @@ function writeContextCheckpointText(action, result) {
 function contextCheckpointUsage() {
   process.stderr.write("usage: oh-my-ai context-checkpoint status [--json]\n");
   process.stderr.write("       oh-my-ai context-checkpoint handoff-preflight [--evidence-stdin --base-ref <local-ref>] [--json]\n");
-  process.stderr.write("       oh-my-ai context-checkpoint resolve checkpointed --promotion-source <sanitized-ref> [--epoch <opaque-epoch-id>] [--json]\n");
-  process.stderr.write("       oh-my-ai context-checkpoint resolve no-update [--epoch <opaque-epoch-id>] [--json]\n");
+  process.stderr.write("       oh-my-ai context-checkpoint resolve checkpointed --promotion-source <sanitized-ref> [--epoch <opaque-epoch-id>] [--evidence-stdin --base-ref <local-ref>] [--json]\n");
+  process.stderr.write("       oh-my-ai context-checkpoint resolve no-update [--epoch <opaque-epoch-id>] [--evidence-stdin --base-ref <local-ref>] [--json]\n");
   process.exit(2);
 }
 
