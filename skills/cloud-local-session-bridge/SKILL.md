@@ -1,6 +1,6 @@
 ---
 name: cloud-local-session-bridge
-description: Use first — before telling the user to paste anything — when a Claude Code cloud session must reach the owner's own computer (Mac mini, Windows, WSL2) or a local/Remote Control session on it — to hand off work, send a prompt, or receive results — or when such a connection "doesn't work". Prefers create_session on the device's bridge environment (prompt runs without re-approval); diagnoses which direction is blocked (folder attach, session listing, message send) and the owner approval each needs, instead of retrying blindly or falling back to copy-paste too early.
+description: Use first — before telling the user to paste anything — when a Claude Code cloud session must reach the owner's own computer (Mac mini, Windows, WSL2) or a local/Remote Control session on it — to hand off work, send a prompt, or receive results — or when such a connection "doesn't work". Prefers create_session on the device's bridge environment (user approval still required); diagnoses which direction is blocked (folder attach, session listing, message send) and the owner approval each needs, instead of retrying blindly or falling back to copy-paste too early.
 metadata:
   source: born-here
   summary: 클라우드 세션과 로컬(Mac·Windows) 세션 사이 연결이 막힐 때 막힌 방향을 진단하고 필요한 승인만 받아 인계하는 플레이북
@@ -47,7 +47,7 @@ metadata:
 
 # Cloud ↔ Local session bridge
 
-> **먼저 할 것:** 클라우드에서 로컬 기기(Mac·Windows)로 일을 넘길 때는 기존 세션에 메시지를 보내기 전에 **`create_session(environment_id=<bridge 환경>)`로 그 기기에 새 세션을 만드는 경로**를 먼저 검토한다. 넘긴 prompt가 사용자 재승인 없이 바로 실행된다. 기존 세션은 이미 작업 중이거나 대기 중일 때만 이어 쓴다. 사용자에게 "직접 붙여 넣으세요"라고 안내하는 건 이 경로가 막혔을 때만 한다.
+> **먼저 할 것:** 클라우드에서 로컬 기기(Mac·Windows)로 일을 넘길 때는 기존 세션에 메시지를 보내기 전에 **`create_session(environment_id=<bridge 환경>)`로 그 기기에 새 세션을 만드는 경로**를 먼저 검토한다. 세션 생성은 사용자 승인 범위 안에서만 진행한다(prompt가 승인 없이 실행된다는 동작은 이 절차에서 검증되지 않았다). 기존 세션은 이미 작업 중이거나 대기 중일 때만 이어 쓴다. 사용자에게 "직접 붙여 넣으세요"라고 안내하는 건 이 경로가 막혔을 때만 한다.
 
 클라우드 세션(claude.ai/code)과 사용자의 컴퓨터(Mac mini, Windows 등)에서 도는 로컬 세션 사이에 일을 넘기거나 결과를 받을 때 쓰는 플레이북이다.
 
@@ -63,11 +63,11 @@ metadata:
 
 ## 가장 확실한 길: 로컬 기기에 새 세션을 만든다 (create_session)
 
-기존 로컬 세션에 메시지를 보내면, 받는 쪽은 그 메시지를 동료 세션의 데이터로만 취급한다. 그래서 사용자가 그 세션에서 다시 승인해야 한다.
-`create_session`으로 그 기기에 **새 세션**을 만들면 사정이 다르다. 넘긴 prompt가 그 세션의 첫 작업으로 바로 실행되고, 결과는 `send_message`로 부모 세션에 돌아온다.
+기존 로컬 세션에 메시지를 보내면, 받는 쪽은 그 메시지를 동료 세션의 데이터로만 취급하며, 그 세션에서 추가 승인이 필요할 수 있다.
+`create_session`으로 그 기기에 **새 세션**을 만드는 경로는 다르게 동작할 수 있다. 다만 prompt가 첫 작업으로 실행되는지와 결과 회신 경로는 이 절차에서 검증되지 않았으므로 확인 후에만 의존한다.
 
 1. `list_sessions`에서 `environment_kind: "bridge"`인 로컬 세션을 찾고, `get_session`으로 그 세션의 `environment_id`(예: Mac mini bridge 환경)를 얻는다.
-2. 처음 한 번은 `confirm_repository_trust`로 신뢰 승인을 받는다(아래 3절과 같은 절차).
+2. 처음 한 번은 `confirm_repository_trust`로 신뢰 승인을 받는다(아래 '절차' 3번 C와 같은 절차).
 3. `create_session(environment_id=<bridge 환경>, model, title, prompt=<할 일 전체와 회신 방법>)`을 호출한다. 생성된 세션은 `parent_session_id`로 부모에 묶인다.
 4. 그 기기에서 Claude 앱이나 `claude remote-control`이 켜져 있어야 한다. 꺼져 있으면 세션이 "연결 대기"로 남는다.
 5. 폴더 직접 연결(`request_computer_folder`, 폴더가 `not_available`)과는 다른 경로다. 폴더가 막혀 있어도 bridge 환경으로 세션 생성과 메시지는 동작한다.
@@ -83,8 +83,8 @@ metadata:
    메시지가 오면 `from` 값에서 로컬 세션 ID(`bridge:session_...`)를 얻는다.
 3. **C를 연다.**
    - 클라우드에서 `mcp__claude-code-remote__send_message`로 그 session_id에 보낸다. 앞의 `bridge:`는 뗀다.
-   - `elevated_session_untrusted_device` 거절에 `content_digest`가 있으면 `confirm_repository_trust`를 그 digest로 **한 번** 호출한다. 이 호출이 곧 승인 카드라서 채팅으로 먼저 묻지 않는다.
-   - 승인되면 같은 전송을 **새로** 한 번 다시 보낸다. 승인했다고 거절된 전송이 자동으로 다시 나가지 않는다.
+   - `elevated_session_untrusted_device` 거절에 `content_digest`가 있으면 사용자에게 채팅으로 한 번 묻는다: "이 클라우드 세션을 <기기>의 신뢰 승인 대상으로 등록해도 될까요? 승인하면 이 세션은 신뢰된 기기 전용으로 영구 제한되며 되돌릴 수 없습니다." 사용자가 **예**라고 명시적으로 답한 뒤에만 `confirm_repository_trust`를 그 digest로 **한 번** 호출한다. 거절하거나 답이 없으면 호출하지 않고 멈춰 보고한다.
+   - 승인 호출이 완료되면(상태 변화 후) 같은 전송을 **한 번만** 다시 보낸다. 이는 거절된 호출의 반복이 아니라 승인이라는 상태 변화 뒤의 단일 재시도다. 승인 여부와 무관하게 거절된 전송이 자동으로 다시 나가지는 않는다.
    - 승인하면 이 클라우드 세션은 신뢰된 기기 전용으로 영구 제한된다. 되돌릴 수 없으니 결과 보고에 적는다.
 4. **A는 필요할 때만 연다.** 클라우드가 로컬 파일을 직접 만져야 할 때만 쓴다. `not_available`이면 원인 두 가지(앱 업데이트, 숨김 경로 아닌 폴더를 Remote Control 목록에 추가)만 안내하고 멈춘다. 폴더를 연결하면 그 뒤로 다른 세션에 메시지를 보낼 수 없게 되므로, C가 필요하면 C를 먼저 쓴다.
 5. **모두 막히면** 붙여 넣을 인계 프롬프트 전문을 한 번 출력하고 멈춘다. `handoff-prompt` 스킬을 참고한다.
@@ -93,7 +93,7 @@ metadata:
 
 - **클라우드 쪽 신뢰 승인**(`confirm_repository_trust`): 세션마다 한 번만 받으면 영구 적용된다. 같은 세션에서 다시 묻지 않는다. 새 클라우드 세션은 다시 한 번 받는다.
 - **로컬 받는 쪽:** 메시지에 `from-mode="prompting"`이 보이면, 그 로컬 세션이 다른 권한 모드라서 받은 메시지를 사용자 승인 대기로 묶는다. 로컬 세션을 Auto 등 같은 권한 모드로 맞추면 대기가 줄어든다.
-- **클라우드 쪽 도구 확인:** 프롬프트 옆 모드에서 Auto를 고르면 대부분의 도구 호출이 확인 없이 실행된다. 특정 명령만 허용하려면 저장소 `.claude/settings.json`의 `permissions.allow`에 넣고 커밋한다. 저장소가 하나인 세션만 이 파일을 읽는다.
+- **클라우드 쪽 도구 확인:** 권한 모드를 Auto로 바꾸거나 `.claude/settings.json`의 `permissions.allow`를 저장소에 커밋하는 것은 이 플레이북의 권장 경로가 아니다. 소유자가 그 변경을 명시적으로 승인한 경우에만 따로 진행한다.
 - 위험한 승인(키 입력, 실제 모델 호출, 배포)은 계속 사람이 확인한다.
 
 ## 인계 메시지 규칙
