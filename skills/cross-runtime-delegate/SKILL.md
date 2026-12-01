@@ -45,6 +45,9 @@ or perform remote writes.
   `ownerApprovalRef` must be the SHA-256 of the canonical (sorted-key) JSON of `ownerApproval`.
   Any edit after approval fails the digest (`OWNER_APPROVAL_MISMATCH`). A record that is internally
   inconsistent, such as a different taskId or worktree or an unsafe scope, returns `OWNER_APPROVAL_INVALID`.
+  The digest is a consistency check: it shows the record was not edited after Main built the lease. It is
+  not Owner authentication, because anyone who can write the lease can compute a matching digest. Owner
+  identity is established in the conversation before Main builds the lease.
 - `worktreePath` must be an absolute linked git worktree, not the main checkout or a subdirectory
   (`WRITER_WORKTREE_INVALID`). `cwd`, if given, must equal it.
 - Locks: two O_EXCL records, one per task and one per worktree. Each stores the task id and worktree.
@@ -52,6 +55,10 @@ or perform remote writes.
   worktree returns `WRITER_TASK_BOUND_ELSEWHERE`. Any other held record returns `WRITER_LEASE_HELD`.
   Records never expire with time. A record is released only after every spawned process tree is confirmed
   gone. An unconfirmed tree keeps both records and stores the pids it spawned.
+  Right after every spawn, the runner rewrites both records with the child `pids` and `pgids` (a detached
+  child's pgid equals its pid). So a runner killed mid-run (SIGKILL skips cleanup) still leaves the live child
+  recorded, and manual release refuses while that group is alive. The window between spawn and the write
+  is not covered; it is synchronous code, so a signal cannot land in it.
 - Manual release (operator only): `node scripts/cross-runtime-codex-run.mjs --release-writer-lock <taskId> --by <who> --reason <text>`.
   It refuses with `LOCK_PROCESS_ALIVE` while any recorded pid (or its process group) is alive, and with
   `LOCK_STATE_UNKNOWN` for an unconfirmed record that lists no pids or on Windows. Each release is appended to
@@ -59,9 +66,22 @@ or perform remote writes.
 - The worktree must be clean before the run (`WRITER_WORKTREE_DIRTY`). After the run, every change in
   `preHead..postHead`, in the working tree or index, and every untracked non-ignored file must fall inside
   `scope`. Otherwise the result is `FAILED` with `WRITER_SCOPE_VIOLATION` and `outOfScope` lists the paths.
-  Ignored files are not checked.
-- Push guard: the Codex child gets `pushInsteadOf` for every URL and a refusing pre-push hook, so
-  `git push` fails with explicit URLs and `--no-verify` too. Codex's own sandbox network setting is a separate control.
+  Ignored files (`.gitignore`d paths) are outside the scope check, so Codex can write there unseen. Keep
+  secrets out of the worktree. A violation is not rolled back automatically. The lock is released (no process
+  is alive), and the result lists `outOfScope`. Cleanup happens only after an Owner decision: if commits
+  were made, `git -C <worktree> reset --hard <preHead>` (destructive, needs Owner approval). For untracked
+  files, run `git -C <worktree> clean -n` first, then remove only the listed paths. Confirm `git status` is
+  clean before any new approval. A new run on a dirty or moved worktree is refused by the existing checks.
+- Push guard is best effort, not a boundary. The Codex child gets `pushInsteadOf` for every URL and a
+  refusing pre-push hook, so `git push` fails with explicit URLs and `--no-verify`. It also gets an isolated
+  `HOME`, `XDG_CONFIG_HOME` and an empty global git config, so user-level git and gh credentials are not
+  visible; `CODEX_HOME` still points at the real Codex home for auth. These are env settings, so the child
+  can unset them (`env -u`) and push. The enforcement is Main's check: it reads every configured remote's
+  refs (`git ls-remote`) before and after the run. A change returns `FAILED` with `WRITER_REMOTE_CHANGED`.
+  A remote that cannot be read before the run returns `WRITER_REMOTE_UNVERIFIED`, with no spawn.
+  Not covered: pushes to a URL that is not a configured remote, system-level credential helpers,
+  credentials embedded in a remote URL (the worktree shares `.git/config`), and a concurrent push by someone
+  else (a false positive for the Owner to judge). Codex's own sandbox network setting is a separate control.
 - Writer work RESUMEs its own thread (`mode` RESUME, `resumeThreadId`), and a RESUME needs a fresh
   approval at the new revision. Never start a second Writer on the same task.
 - Review is a NEW thread (read-only) that receives a findings summary and the diff. It is not the Writer thread.

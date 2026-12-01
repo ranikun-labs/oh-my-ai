@@ -35,7 +35,7 @@ if (args[0] === "app-server") {
 const scenarios = new Set(["ok", "no_terminal", "malformed", "failed", "hang", "mismatch",
   "stale", "two-turns", "new-two-turns", "overflow", "spawn_grandchild_hang",
   "edit_in_scope", "edit_out_of_scope_worktree", "edit_out_of_scope_commit", "edit_out_of_scope_staged",
-  "edit_out_of_scope_untracked", "push_attempt"]);
+  "edit_out_of_scope_untracked", "push_attempt", "push_bypass"]);
 const scenario = process.env.FAKE_CODEX_SCENARIO || "ok";
 if (!scenarios.has(scenario)) {
   console.error("Unknown fake Codex scenario");
@@ -73,6 +73,13 @@ if (scenario === "edit_out_of_scope_commit") { inWorktree("docs/x.md", "x\n"); g
   gitIn("commit", "-q", "-m", "out of scope"); }
 if (scenario === "edit_out_of_scope_staged") { inWorktree("docs/y.md", "y\n"); gitIn("add", "docs/y.md"); }
 if (scenario === "edit_out_of_scope_untracked") inWorktree("docs/z.md", "z\n");
+if (scenario === "push_bypass") {
+  // Simulates `env -u GIT_CONFIG_COUNT ... git push`: drop every GIT_CONFIG_* override, then push.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_CONFIG")));
+  const pushed = spawnSync("git", ["-C", value("-C"), "push", process.env.FAKE_CODEX_PUSH_REMOTE,
+    "HEAD:refs/heads/bypass"], { env, stdio: "ignore" });
+  writeFileSync(process.env.FAKE_CODEX_RECORD + ".push", String(pushed.status));
+}
 if (scenario === "push_attempt") {
   const pushed = spawnSync("git", ["-C", value("-C"), "push", process.env.FAKE_CODEX_PUSH_REMOTE,
     "HEAD:refs/heads/writer-probe"], { stdio: "ignore" });
