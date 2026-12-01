@@ -60,7 +60,7 @@
 
 ## 4. 후속 작업 PR 상태
 
-이 문서의 일부 원칙은 아래 PR이 merge되어야 실제 동작이 된다. 조회 시점은 2026-12-01이다. #211, #215, #217은 merge 완료, #214만 open 상태다.
+이 문서의 일부 원칙은 아래 PR이 merge되어야 실제 동작이 된다. 조회 시점은 2026-12-01이다. #211, #214, #215, #217은 모두 merge 완료 상태다.
 
 - #211 `feat(RPL-113): 업무 종료 시 Jira 마무리 댓글 초안 누락 방지` — merged (2026-11-26)
   - `dev-main-flow/SKILL.md`를 수정하는 PR이다. 대표 진입 문구 갱신은 이 PR merge 후 별도 후속으로 처리한다.
@@ -68,8 +68,8 @@
   - Core 계약의 Prompt Preflight 원칙은 있으며, 전용 절차는 senior Preflight 모드로 연결된다.
 - #215 `feat(batch-report): 병렬 에이전트 결과를 Main이 검증·후속 판단할 수 있는 근거 보존 종합으로 제공` — merged (2026-11-26)
   - batch-report 원칙은 적용된다. 전용 Skill 존재 여부는 이 문서에서 확인하지 않았다.
-- #214 `feat(git-identity): 회사·개인 GitHub 계정 혼용 커밋과 push를 실수 단계에서 차단 (Slice 1)` — open
-  - merge 후 Git 쓰기 Guard 단계가 실제 차단 동작으로 연결된다. 그 전에는 Git 원칙 텍스트만 적용된다.
+- #214 `feat(git-identity): 회사·개인 GitHub 계정 혼용 커밋과 push를 실수 단계에서 차단 (Slice 1)` — merged (2026-12-01)
+  - Git 쓰기 Guard 단계가 실제 차단 동작으로 연결된다.
 
 ## 5. 인지 확인 probe (Owner 실행용, 이 문서 작성 시점에는 실행하지 않음)
 
