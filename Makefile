@@ -34,6 +34,7 @@ test-routing-fixtures:
 	node ./scripts/test-render-skill-index-symlink.mjs
 	node ./scripts/test-skill-discovery.mjs
 	node ./skills/research/evals/check-routing.mjs
+	node ./skills/research/evals/check-routing.mjs ./skills/tech-hive/evals/cases.json
 
 # BASE_SHA: PR 기준 커밋. 주면 그 커밋의 노출 링크가 모두 남아 있어야 PASS (링크 유실 검출). 없으면 SKIP 사유를 찍고 구조만 검사.
 test-skill-discovery:
