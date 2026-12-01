@@ -194,7 +194,13 @@ Guard 상태를 unresolved로 유지한다.
 oh-my-ai context-checkpoint handoff-preflight --evidence-stdin --base-ref refs/remotes/origin/master --json < checkpoint.json
 ```
 
-`LOCAL_SOURCE_MATCH`는 확인한 로컬 Git 근거만 재사용할 후보가 됨을 뜻한다. `NOT_REUSABLE`이면 해당 근거를 재사용하기 전에 차이를 확인한다. Git이 일부 경로의 변경을 숨길 수 있는 index 설정(`assume-unchanged`, `skip-worktree`)도 확인 불가로 처리한다. 승인 효력은 항상 `NOT_VERIFIED`이며, 원격 ref의 최신 여부·Writer 소유권·Native Resume/Compact는 별도 확인한다. 이 검사 결과는 기존 Handoff 허용 여부나 체크포인트 해결 상태를 변경하지 않는다.
+`LOCAL_SOURCE_MATCH`일 때만 `reuse_eligible: true`다. `NOT_REUSABLE`이면 `reuse_eligible: false`, `allow_handoff: false`, `hard_block: true`가 되어 Handoff가 막히고 해당 근거는 재사용하지 않는다. 같은 옵션으로 `resolve checkpointed|no-update`에 `--evidence-stdin --base-ref <local-ref>`를 주면, 근거가 `NOT_REUSABLE`일 때 체크포인트 해결을 상태 기록 전에 거부한다(`reason_code: source_evidence_not_reusable`). 근거 옵션을 생략하면 검증이 없으므로 기존 동작(advisory, 해결 허용)이 유지된다.
+
+Git이 일부 경로의 변경을 숨길 수 있는 index 설정(`assume-unchanged`, `skip-worktree`)은 확인 불가로 거부한다. Git 명령이 시간 초과되면 `git_timeout`, 출력 한도를 넘으면 `git_output_limit`, 그 밖의 실패는 `git_unavailable`·`git_failed`로 구분해 보고하며 모두 거부한다. 출력 한도는 64 MiB다.
+
+**검사 범위 밖**: `.gitignore`로 제외된 경로(ignored path)의 변경은 `git status --untracked-files=all`이 보고하지 않으므로 이 검사가 판정하지 않는다. 생성물·캐시처럼 ignore된 파일이 근거 판단에 필요하면 별도로 확인한다.
+
+승인 효력은 항상 `NOT_VERIFIED`이며, 원격 ref의 최신 여부·Writer 소유권·Native Resume/Compact는 별도 확인한다.
 
 예를 들어 승인된 Git 설계의 새 revision에서 완료 기준이 바뀌었지만 Confluence 요약의 최신 읽기 버전에 이전 기준이 남아 있다면, 두 원본의 경로와 revision/버전, 달라진 조건, 담당 Owner를 함께 남긴다. 다음 세션에서는 이를 갱신 후보로 읽는다. 실제 문서 갱신은 대상 문서와 승인 범위를 확인한 뒤 `work-record-sync`의 쓰기 전 재조회와 변경 후 검증 절차를 따른다.
 
