@@ -9,8 +9,8 @@
 ## 🟡 2~3. 다음 순서
 | # | 할 일 | 상태·누가 |
 |---|---|---|
-| 2 | exact-base와 diff를 재확인하고 승인된 branch/PR handoff 준비 | NOT_RUN · RPL-119 F1 Source Writer / Main publication coordinator |
-| 3 | Required CI와 fixed-head 독립 Review 실행 | NOT_RUN · 담당 Lane 배정 전 |
+| 2 | exact-base와 diff를 재확인하고 승인된 branch/PR handoff 준비 | NOT_RUN · 원본 문서 재확인과 branch/PR 준비 담당 |
+| 3 | Required CI와 fixed-head 독립 Review 실행 | NOT_RUN · 담당 작업 배정 전 |
 
 ## 기능 요약 (표)
 | 기능명 | 사용 가능 범위 | Gate 상태 | 다음 목표 |
