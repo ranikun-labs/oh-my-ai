@@ -3,6 +3,7 @@ name: work-assignment
 description: Before starting a development or ops task, or delegating one to an Agent or sub-session, decide the owner session (Dev AI Main, ops improvement, or PR cleanup), the execution form (long independent large work as a sub-session on Opus·Low, otherwise an Agent), and the Jira ticket (a child of an existing parent issue, one child = one PR). Use when work is about to start and these three are not yet set, to prevent duplicate sessions.
 metadata:
   source: born-here
+  tier: core
   summary: 작업 착수 전 담당 세션·실행 방식·티켓을 정해 세션 난립과 PR 뒤섞임을 막는 분담 절차
 ---
 
