@@ -4,7 +4,9 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { matchSkillCandidatesWithStatus } from "./lib/routing-status.mjs";
+import { loadContextConfig } from "./lib/oh-my-ai-context.mjs";
 import { needsJiraFirstDevelopmentPreflight } from "./lib/jira-first-development-intent.mjs";
+import { extractRoutingPrompt } from "./lib/routing-prompt-source.mjs";
 import {
   appendAutomationCandidate,
   claimWorkStartSuggestion,
@@ -31,13 +33,16 @@ process.stdin.on("data", chunk => {
 });
 process.stdin.on("end", () => {
   const event = parseInput(input);
-  const prompt = String(event.prompt || event.user_prompt || event.message || input || "");
-  if (isSyntheticPromptEvent(event, prompt)) {
+  const originalPrompt = String(event.prompt || event.user_prompt || event.message || input || "");
+  const prompt = extractRoutingPrompt(event, originalPrompt);
+  if (prompt === null) {
     process.exit(0);
   }
   const runtime = format === "claude-json" ? "claude" : format === "codex-json" ? "codex" : "text";
   const sessionId = String(event.session_id || event.sessionId || "");
-  const payload = buildPromptRoutingPayload(prompt, { runtime, sessionId });
+  // context.inject=off 는 advisory 주입만 끈다. 설정 실패는 기본값(on)으로 돌아간다.
+  const inject = loadContextConfig(process.env).inject !== "off";
+  const payload = buildPromptRoutingPayload(prompt, { runtime, sessionId, inject, originalPrompt });
 
   if (format === "routing-json") {
     process.stdout.write(`${JSON.stringify(payload.routing, null, 2)}\n`);
@@ -84,22 +89,14 @@ function parseInput(input) {
   }
 }
 
-function isSyntheticPromptEvent(event, prompt) {
-  if (!event || typeof event !== "object") return false;
-
-  // Both adapters pass the UserPromptSubmit JSON payload through unchanged.
-  // A task notification is provider-inserted only when it occupies that prompt field.
-  const hasPromptField = ["prompt", "user_prompt", "message"]
-    .some(field => typeof event[field] === "string");
-  if (!hasPromptField) return false;
-
-  return /^\s*<task-notification(?:\s[^>]*)?>[\s\S]*<\/task-notification>\s*$/i.test(prompt);
-}
-
 function buildPromptRoutingPayload(prompt, options = {}) {
   const normalized = prompt.toLowerCase();
   const runtime = options.runtime;
   const sessionId = options.sessionId;
+  // inject=false: 스킬 후보·toil/handoff/project-context 힌트·work-start 제안 같은 advisory 문구만 뺀다.
+  // Jira-first 힌트는 항상 켠다: Jira Create/Update 승인 경계와 중복 이슈 방지를 알리는 안전 문구라서 주입 설정으로 끄지 않는다.
+  // state 쓰기(toil 후보 기록)·실패 진단 문구·라우팅 경고도 계속 남긴다 (telemetry/진단은 설정과 무관).
+  const inject = options.inject !== false;
   const explicitWorkStart = hasExplicitWorkStartInvocation(prompt, runtime);
   const executionStatus = getWorkStartExecutionStatus(process.cwd(), runtime, sessionId, prompt);
   const completedWorkStart = executionStatus.recent;
@@ -121,6 +118,12 @@ function buildPromptRoutingPayload(prompt, options = {}) {
     };
   }
 
+  const firstLine = prompt.split(/\r?\n/, 1)[0].trimEnd();
+  const originalFirstLine = String(options.originalPrompt ?? prompt).split(/\r?\n/, 1)[0].trimEnd();
+  if (inject && firstLine === originalFirstLine && /^(?:\/goal[ \t]+\$dev-main-flow|\$dev-main-flow[ \t]+\/goal)(?:[ \t]+\/(?:senior|resume|f1|한글화))*$/i.test(firstLine)) {
+    notes.push("- Goal Prompt Preflight (advisory): use the existing dev-main-flow first-assignment check for an approved Goal. Reuse the prior check on an unchanged resume. This hint grants no execution authority.");
+  }
+
   let workStartSuggestion = null;
 
   if (needsJiraFirstDevelopmentPreflight(prompt)) {
@@ -130,7 +133,7 @@ function buildPromptRoutingPayload(prompt, options = {}) {
   if (hasToilSignal(prompt, normalized)) {
     const candidateResult = appendAutomationCandidate(harnessRepositoryRoot, prompt, { productCwd: process.cwd() });
     if (candidateResult.persisted) {
-      notes.push("- Toil signal: a prompt digest was stored under the user-local oh-my-ai state root. Promote only user-confirmed items to `automation-backlog.md`; nudge only if the flow is recurring, stable, and worth automating. Do not create automation before user confirmation.");
+      if (inject) notes.push("- Toil signal: a prompt digest was stored under the user-local oh-my-ai state root. Promote only user-confirmed items to `automation-backlog.md`; nudge only if the flow is recurring, stable, and worth automating. Do not create automation before user confirmation.");
     } else {
       const errorCode = candidateResult.errorCode || "state_write_failed";
       const outcomeUncertain = ["state_publish_durability_unknown", "state_lock_release_failed"].includes(errorCode);
@@ -142,8 +145,8 @@ function buildPromptRoutingPayload(prompt, options = {}) {
     }
   }
 
-  const handoff = hasHandoffSignal(prompt, normalized);
-  const pr = hasPrSignal(prompt, normalized);
+  const handoff = inject && hasHandoffSignal(prompt, normalized);
+  const pr = inject && hasPrSignal(prompt, normalized);
   const legacyHandoffNudged = handoff || pr;
   if (legacyHandoffNudged) {
     const prSuffix = pr ? " For PR creation, verify first and also consider whether the `project-context` CONTEXT CHECKPOINT needs updating." : "";
@@ -152,12 +155,13 @@ function buildPromptRoutingPayload(prompt, options = {}) {
     );
   }
 
-  if (hasProjectContextSignal(prompt, normalized)) {
+  if (inject && hasProjectContextSignal(prompt, normalized)) {
     notes.push("- Project context signal: consider `project-context` CREATE/UPDATE before proceeding; a durable context checkpoint must include decision background, not only a task list.");
   }
 
   if (
-    (runtime === "claude" || runtime === "codex")
+    inject
+    && (runtime === "claude" || runtime === "codex")
     && hasWorkStartIntentSignal(prompt, normalized)
   ) {
     workStartSuggestion = buildWorkStartSuggestion(prompt, options.runtime);
@@ -184,7 +188,7 @@ function buildPromptRoutingPayload(prompt, options = {}) {
     }
   }
 
-  if (routedCandidates.candidates.length > 0) {
+  if (inject && routedCandidates.candidates.length > 0) {
     const rendered = routedCandidates.candidates
       .map(candidate => `\`${candidate.name}\` (matched: ${candidate.matched.join(", ")})`)
       .join(", ");
@@ -229,10 +233,8 @@ function buildWorkStartSuggestion(prompt, runtime) {
   const promptHash = crypto.createHash("sha256").update(normalizedPrompt).digest("hex");
   const claim = claimWorkStartSuggestion(process.cwd(), runtime, promptHash);
   if (claim.persisted && !claim.claimed) return "";
-  const command = runtime === "codex"
-    ? `$work-start ${normalizedPrompt}`
-    : `/work-start ${normalizedPrompt}`;
   const commandName = runtime === "codex" ? "$work-start" : "/work-start";
+  const command = `${commandName} <작업 내용>`;
 
   const systemMessage = [
     "Suggested by oh-my-ai: Work-start",
@@ -242,7 +244,7 @@ function buildWorkStartSuggestion(prompt, runtime) {
     "Work-start는 로컬 Artifact를 생성합니다.",
     "아직 Work-start는 실행되지 않았습니다.",
     "",
-    "실행:",
+    "실행하려면 명령 뒤에 작업 내용을 직접 입력하세요:",
     command,
     "",
     "사용하지 않으려면 현재 요청을 그대로 계속하세요.",
@@ -268,7 +270,7 @@ function buildWorkStartSuggestion(prompt, runtime) {
     "  - Suggestion text is not a Skill invocation request",
     "  - Suggestion text is not Engine consent",
     "",
-    "  실행하려면 사용자가 다음 명시 명령을 직접 입력해야 합니다:",
+    "  실행하려면 사용자가 다음 명시 명령 뒤에 작업 내용을 직접 입력해야 합니다:",
     `  ${command}`,
     "",
     "  사용하지 않으려면 현재 요청을 그대로 계속하세요.",
