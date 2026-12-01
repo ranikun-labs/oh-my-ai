@@ -37,13 +37,29 @@ or perform remote writes.
 
 ## Writer mode (Owner-approved only)
 
-- Requires `writerLease` `{taskId, attemptId, worktreePath, ownerApprovalRef}` in the request.
-  Missing or empty values return `WRITER_LEASE_REQUIRED`. `worktreePath` must be an absolute
-  linked git worktree, not the main checkout (`WRITER_WORKTREE_INVALID`).
-- One Writer per task. A held lease returns `WRITER_LEASE_HELD`. A stale lock from a crash is not
-  auto-expired; clearing it needs a separate Owner decision.
-- Writer work RESUMEs its own thread (`mode` RESUME, `resumeThreadId`). Never start a second
-  Writer on the same task.
+- Requires `writerLease` `{taskId, attemptId, worktreePath, ownerApproval, ownerApprovalRef}`.
+  Missing or empty fields return `WRITER_LEASE_REQUIRED`.
+- `ownerApproval` is the Owner approval record: `{taskId, worktreePath, revision, scope}`.
+  `revision` is a full commit SHA and must equal the worktree HEAD at run time (`REVISION_MISMATCH`).
+  `scope` lists repo-relative paths: `dir/` covers everything under it, `file` covers that file only.
+  `ownerApprovalRef` must be the SHA-256 of the canonical (sorted-key) JSON of `ownerApproval`.
+  Any edit after approval fails the digest (`OWNER_APPROVAL_MISMATCH`). A record that is internally
+  inconsistent, such as a different taskId or worktree or an unsafe scope, returns `OWNER_APPROVAL_INVALID`.
+- `worktreePath` must be an absolute linked git worktree, not the main checkout or a subdirectory
+  (`WRITER_WORKTREE_INVALID`). `cwd`, if given, must equal it.
+- Locks: two O_EXCL records, one per task and one per worktree. Each stores the task id and worktree.
+  A different task on the same worktree returns `WRITER_WORKTREE_HELD`. A task already bound to another
+  worktree returns `WRITER_TASK_BOUND_ELSEWHERE`. Any other held record returns `WRITER_LEASE_HELD`.
+  Records never expire with time. A record is released only after every spawned process tree is confirmed
+  gone. An unconfirmed tree keeps both records, and clearing them needs a separate Owner decision.
+- The worktree must be clean before the run (`WRITER_WORKTREE_DIRTY`). After the run, every change in
+  `preHead..postHead`, in the working tree or index, and every untracked non-ignored file must fall inside
+  `scope`. Otherwise the result is `FAILED` with `WRITER_SCOPE_VIOLATION` and `outOfScope` lists the paths.
+  Ignored files are not checked.
+- Push guard: the Codex child gets `pushInsteadOf` for every URL and a refusing pre-push hook, so
+  `git push` fails with explicit URLs and `--no-verify` too. Codex's own sandbox network setting is a separate control.
+- Writer work RESUMEs its own thread (`mode` RESUME, `resumeThreadId`), and a RESUME needs a fresh
+  approval at the new revision. Never start a second Writer on the same task.
 - Review is a NEW thread (read-only) that receives a findings summary and the diff. It is not the Writer thread.
 - Codex never pushes. Claude Main reviews the diff from `writer.preHead` to `writer.postHead`,
   then commits and pushes.
@@ -54,7 +70,7 @@ or perform remote writes.
 Run from the repository root. The request JSON requires `mode` (NEW or RESUME), `resumeThreadId`
 for RESUME, `model`, `effort`, `timeoutMs`, `usageCeilingPercent`, and `configuredExecutablePath`.
 Read-only also requires `cwd` (an Owner-approved absolute path) and `worktreeRoots`. Writer mode
-takes `cwd` from `writerLease.worktreePath` and defaults `worktreeRoots` to that path.
+takes `cwd` from `writerLease.worktreePath`, and its `worktreeRoots` always include that path.
 Provide the absolute path to a trusted Codex executable outside the worktree; the runner does not
 discover it from PATH. Omitting it returns `BLOCKED ENVIRONMENT_UNIDENTIFIED`.
 Set `ownerUsageException` only when the Owner explicitly granted it; the agent must never set it on its own.
