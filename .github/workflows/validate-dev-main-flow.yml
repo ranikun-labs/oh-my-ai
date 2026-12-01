@@ -56,7 +56,9 @@ jobs:
           assert.ok(/^description:.*Use only for development start or resume requests/m.test(match[1]), 'description must restrict to development start/resume');
           assert.ok(/^description:.*Not for questions/m.test(match[1]), 'description must exclude questions/status/quotes');
           const agentMetadata = fs.readFileSync(path.join(skillDir, 'agents', 'openai.yaml'), 'utf8');
-          assert.ok(/allow_implicit_invocation:\s*true/.test(agentMetadata), 'Codex metadata must match Claude invocation contract');
+          // 원문 정규식은 주석 속 'allow_implicit_invocation: true' 에 속으므로 YAML 파싱 결과로 판정한다.
+          const { implicitInvocationAllowed } = require(path.join(root, 'scripts', 'lib', 'skill-invocation-policy.cjs'));
+          assert.ok(implicitInvocationAllowed(agentMetadata), 'Codex metadata must match Claude invocation contract');
 
           const linkPath = path.join(root, '.agents', 'skills', 'dev-main-flow');
           assert.ok(fs.lstatSync(linkPath).isSymbolicLink(), 'Repository Skill link must be a symlink');
@@ -71,6 +73,9 @@ jobs:
           }
           console.log('Invocation contract and relative source link are valid. This check does not establish Native discovery or Apply.');
           NODE
+
+      - name: Validate invocation policy helper against comment-trap fixtures
+        run: node scripts/test-skill-invocation-policy.mjs
 
       - name: Validate .claude/skills and .agents/skills exposure links
         env:
