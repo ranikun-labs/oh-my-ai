@@ -1,7 +1,6 @@
 ---
 name: senior
-description: Explicit-only senior design, contract, and risk review in three modes (Preflight, fixed-base read-only Review, Delta Closure) plus a one-pass Prompt Preflight that corrects a delegated or pasted work prompt before execution. Invoke only when the user types /senior.
-disable-model-invocation: true
+description: Senior design, contract, and risk review in three modes (Preflight, fixed-base read-only Review, Delta Closure) plus a one-pass Prompt Preflight that corrects a delegated or pasted work prompt before execution. Run Preflight right before an approved development start or delegation; for other design or risk questions, propose invoking it first instead of running it. A self-check by the agent that writes the change is not an independent Review. Also runs on an explicit /senior.
 metadata:
   source: born-here
   summary: 시니어 수준 설계·계약·위험을 Preflight·독립 Review·Delta Closure 3모드와 작업 프롬프트 1회 사전 보정(Prompt Preflight)으로 검토
@@ -9,7 +8,7 @@ metadata:
 
 # /senior — 시니어 설계·위험 검토
 
-명시 호출(`/senior`) 전용이다. 모델이 자율적으로 호출하지 않는다.
+사용자는 `/senior`로 언제든 호출할 수 있다. AI는 승인된 개발 착수·위임 직전의 Preflight만 바로 실행한다. 그 밖의 설계·위험 검토는 "/senior로 검토할까요?"라고 먼저 제안하고 승인 후 실행한다. AI가 스스로 실행한 검토는 독립 Review로 세지 않는다.
 
 ## 입력
 - 대상 Repository와 PR 번호 또는 작업 설명
