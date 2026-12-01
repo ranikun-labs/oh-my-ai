@@ -634,8 +634,9 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
 
 1. 레포 위치 확인: 이미 clone되어 있으면 그 경로로 `cd`한다. 없으면 [Quick Start](#quick-start)의 clone 명령을 쓴다.
 2. 읽기 전용 점검: `make doctor`. 기존 스킬·설정·훅을 바꾸지 않는다. 충돌(`conflict`), 손상(`incomplete`), 기존 로컬 Skill 이름 충돌을 먼저 확인한다.
-3. 설치: `make install-shared`. 비대화형으로 끝나며 입력을 요구하지 않는다. 관리 Hook만 기존 settings/hooks에 additive merge하고 `work-start`만 개별 링크한다.
-4. 검증: `make doctor-strict`(실패 시 nonzero 종료), 아래 "검증" 절.
+3. 승인: 2단계의 점검 결과(충돌·손상·기존 Skill 이름 충돌 포함)를 사용자에게 보여주고 설치 승인을 받는다. 승인 전에는 `~/.claude`, `~/.codex`, `~/.agents`, `~/.local/bin`의 설정·Hook·Skill을 수정하는 명령을 실행하지 않는다.
+4. 설치(승인 후에만): `make install-shared`. 승인 후에는 추가 입력 없이 끝난다. 관리 Hook만 기존 settings/hooks에 additive merge하고 `work-start`만 개별 링크한다.
+5. 검증: `make doctor-strict`(실패 시 nonzero 종료), 아래 "검증" 절.
 
 **환경별 방법**
 
@@ -649,7 +650,7 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
 
 ```bash
 if [ -d oh-my-ai ]; then
-  cd oh-my-ai && make doctor && make install-shared
+  cd oh-my-ai && make doctor-strict && make install-shared
 fi
 ```
 
