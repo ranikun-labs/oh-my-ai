@@ -123,11 +123,13 @@ async function startA(h, threadId = "thr-A") {
   return a;
 }
 
-// turn/completed in the shape assumed by TURN_COMPLETED_FIELDS (미확인 — see the adapter comment).
+// turn/completed in the TurnCompletedNotification shape of codex-cli 0.172.0 (generate-json-schema):
+// params = { threadId, turn: { id, items, status, error, startedAt, completedAt, durationMs } }.
 // Pass status: null to omit the field (a default parameter would turn undefined into "completed").
 const turnCompleted = ({ threadId = "thr-A", turnId = "turn-A-1", status = "completed" } = {}) => ({
   jsonrpc: "2.0", method: "turn/completed",
-  params: { threadId, turn: { id: turnId, ...(status === null ? {} : { status }) } },
+  params: { threadId, turn: { id: turnId, items: [], ...(status === null ? {} : { status }),
+    error: null, startedAt: 1764579000, completedAt: 1764579004, durationMs: 4000 } },
 });
 
 await test("1 A 완료: turn/completed가 A의 completion이 되어 B가 정확히 한 번 dispatch된다", async () => {
@@ -204,7 +206,7 @@ await test("5 실패한 turn: status failed면 FAILED로 기록되고 B는 dispa
   }
 });
 
-await test("6 status 없음: turn.status가 없으면 onCompletion을 부르지 않고 STATUS_UNKNOWN으로 거부한다", async () => {
+await test("6 status 없음·비종료: turn.status가 없거나 inProgress면 onCompletion을 부르지 않고 STATUS_UNKNOWN으로 거부한다", async () => {
   const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
   await startA(h);
   const missing = await h.adapter.handleNotification(turnCompleted({ status: null }));
@@ -212,6 +214,13 @@ await test("6 status 없음: turn.status가 없으면 onCompletion을 부르지 
   assert.equal(h.calls.length, 1, "no B dispatch without a known status");
   assert.equal(h.ledger.readEvent("app-server:thr-A:turn-A-1"), null, "no event claimed");
   assert.equal(h.ledger.readAttempt("A").state, "DISPATCHED", "A is not settled by an unknown status");
+  // "inProgress" is a TurnStatus value but not terminal; an unknown value is treated the same way.
+  for (const status of ["inProgress", "cancelled"]) {
+    const res = await h.adapter.handleNotification(turnCompleted({ status }));
+    assert.deepEqual([res.status, res.code], ["REJECTED", "STATUS_UNKNOWN"], status);
+  }
+  assert.equal(h.calls.length, 1, "non-terminal status makes no runner call");
+  assert.equal(h.ledger.readAttempt("A").state, "DISPATCHED");
 });
 
 await test("7 이전 attempt: 기록된 attemptId와 다른 turn/completed는 STALE_CALLBACK이다", async () => {

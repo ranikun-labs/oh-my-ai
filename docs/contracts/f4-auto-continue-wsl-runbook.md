@@ -440,7 +440,7 @@ runner 호출 수:        <>
 | # | 항목 | 확인 방법 |
 |---|---|---|
 | U-1 | App Server `turn/completed`를 F4 이벤트로 바꾸는 어댑터는 `scripts/lib/f4-app-server-completion.mjs`로 추가됐다. 아직 미확인: 이를 구동하는 JSON-RPC 읽기 루프(저장소 밖), 그리고 threadId→Attempt 매핑을 dispatch 때 기록하는 주체 | S0 grep. 구동 주체가 없으면 T-06 NOT_RUN |
-| U-2 | `codex app-server` 실행 인자 (저장소에는 `app-server`, `app-server --stdio`가 나온다). `turn/completed` 필드명(`params.threadId`, `params.turn.id`, `params.turn.status`)은 **미확인**. `threadId`만 `thread/tokenUsage/updated` 알림 params에서 쓰임이 확인됐고, `turnId`는 테스트 픽스처에만 있다 | 실행한 Codex 버전의 `codex app-server --help`와 스키마, 그리고 WSL에서 캡처한 `turn/completed` 알림 한 건으로 `TURN_COMPLETED_FIELDS`를 확인한다 |
+| U-2 | `turn/completed` **형태는 스키마로 확인**(codex-cli 0.172.0, `codex app-server generate-json-schema` → `v2/TurnCompletedNotification.json`): `params.threadId`(필수), `params.turn.id`(필수), `params.turn.status` ∈ `completed`/`interrupted`/`failed`/`inProgress`. 어댑터는 `inProgress`·미지 값을 완료로 보지 않는다. **실제 캡처 원문은 미확인**(11장, 키 반영 실패) | WSL 또는 키가 반영된 클라우드에서 `turn/completed` 한 건을 캡처해 스키마와 대조 |
 | U-3 | `codex login status` READY 판정 문자열 (`classifyLoginStatus`) | `scripts/lib/cross-runtime-codex-exec.mjs`에서 확인 후 기록 |
 | U-4 | 실행 Codex 버전과 저장소 문서 버전(0.142.0~0.159.2) 호환성 | `codex --version` 기록만. 호환성 판단은 미확인 |
 | U-5 | `CODEX_HOME` 격리 가능 여부 (Writer 기본값은 `~/.codex`) | 실행 전 설정 방법 확인 |
@@ -527,3 +527,28 @@ git -C "$REPO" worktree list                  # 기대: $WT 없음
 - [ ] 메인 체크아웃 HEAD = RUN_SHA, 변경 없음
 - [ ] 미확인 항목 U-1 ~ U-12의 해소 여부 기록
 - [ ] 이 문서와 결과 파일은 커밋하지 않는다 (Owner 결정 후 별도 처리)
+
+---
+
+## 11. 클라우드 실행 결과 (2026-12-01, RPL-168)
+
+결론: **실제 A→B 시험은 실행하지 못했다.** 클라우드 프록시가 api.openai.com 요청에 OpenAI 키를 넣지 않아(401) Codex 모델 호출이 불가능했다. 키 없이 가능한 App Server 프로토콜 스키마 확인과, 그 근거에 따른 어댑터 수정만 했다.
+
+- 환경: Claude Code 클라우드 컨테이너, `codex-cli 0.172.0` (setup script의 `npm i -g @openai/codex`), Node 22
+- 기준 SHA: 시작 `14c1c83`, 이 절을 포함한 커밋은 PR #249 브랜치 로그로 확인
+
+| 단계 | 판정 | 근거 |
+|---|---|---|
+| 0. `codex --version` | PASS | `codex-cli 0.172.0` |
+| 0. `codex exec` PONG | FAIL | `401 Unauthorized: Missing bearer or basic authentication in header` (api.openai.com/v1/responses). 약 1분 뒤 1회 재시도도 동일. `curl -H "Authorization: Bearer dummy" https://api.openai.com/v1/models`도 같은 401 → Codex 문제가 아니라 프록시가 키를 주입하지 않음. 환경에는 Network secret(api.openai.com, Authorization)이 등록돼 있음 |
+| 1. 스키마로 `turn/completed` 형태 확인 | PASS | `generate-json-schema` v2 `TurnCompletedNotification`: `{threadId, turn: Turn}`, `Turn.{id, status, items, error, startedAt, completedAt, durationMs}`, `TurnStatus` 4값 |
+| 1. 어댑터·픽스처 반영 | PASS | `inProgress`·미지 status → `STATUS_UNKNOWN`(전달 안 함). 이전 구현은 이를 FAILED로 기록해 A를 실패 처리할 수 있었다 |
+| 1. 실제 `turn/completed` 원문 캡처 | NOT_RUN | 모델 호출 불가(401) |
+| 2. 실제 A→B (ledger·checkpoint·writer-locks·remote ref·runner 호출 수) | NOT_RUN | 0단계 중단 조건 |
+| 3. `make test-f4-auto-continue` | PASS | 7 passed |
+| 3. `make test-f4-source-observer` | PASS | 15 passed |
+| 3. `make test-f4-approval-gate` | PASS | 6 passed |
+| 3. `make test-f4-app-server-completion` | PASS | 8 passed |
+
+다음 행동: Owner가 환경의 OpenAI Network secret 값을 다시 저장한 뒤 **새 세션**에서 0단계부터 다시 실행한다. 저장 직후 반영이 늦을 수 있으므로 `curl -H "Authorization: Bearer dummy" https://api.openai.com/v1/models`가 200인지 먼저 본다.
+
