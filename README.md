@@ -38,6 +38,8 @@ $work-start 로그인 실패 메시지를 더 명확하게 바꾸고 싶어
 
 이 단계까지 제품 코드는 수정되지 않으며 기본 선택지도 없습니다.
 
+> 개발 요청의 대표 진입은 `dev-main-flow`(신규·재개)이고, `work-start`는 그 아래의 신규 범위 수집 하위 기능이자 호환 경로입니다. 전체 흐름은 [대표 작업 흐름](docs/harness/representative-workflow.md)을 참고하세요.
+
 ## Requirements
 
 - macOS 또는 Linux
@@ -231,7 +233,7 @@ Codex에서:
 $work-start 로그인 실패 메시지를 개선해줘
 ```
 
-Work-start는 이처럼 사용자가 명시적으로 호출할 때만 실행됩니다. 자연어 요청만으로 Engine이나 Artifact가 자동 실행·생성되지는 않습니다.
+Work-start는 이처럼 사용자가 명시적으로 호출할 때만 실행됩니다. 자연어 요청만으로 Engine이나 Artifact가 자동 실행·생성되지는 않습니다. 신규 개발·재개 작업의 대표 흐름은 `dev-main-flow`이며, 역할 분담은 [대표 작업 흐름](docs/harness/representative-workflow.md)에 정리되어 있습니다.
 
 ## 생성되는 파일
 
@@ -625,6 +627,47 @@ harness-event report --since-days 30
 ```
 
 ## 설치
+
+### AI 설치 가이드
+
+AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따르는 절차다. 아래 명령은 모두 이 레포에 이미 있는 Makefile 타겟이다.
+
+**공통 순서**
+
+1. 레포 위치 확인: 이미 clone되어 있으면 그 경로로 `cd`한다. 없으면 [Quick Start](#quick-start)의 clone 명령을 쓴다.
+2. 읽기 전용 점검: `make doctor`. 기존 스킬·설정·훅을 바꾸지 않는다. 충돌(`conflict`), 손상(`incomplete`), 기존 로컬 Skill 이름 충돌을 먼저 확인한다.
+3. 승인: 2단계의 점검 결과(충돌·손상·기존 Skill 이름 충돌 포함)를 사용자에게 보여주고 설치 승인을 받는다. 승인 전에는 `~/.claude`, `~/.codex`, `~/.agents`, `~/.local/bin`의 설정·Hook·Skill을 수정하는 명령을 실행하지 않는다.
+4. 설치(승인 후에만): `make install-shared`. 승인 후에는 추가 입력 없이 끝난다. 관리 Hook만 기존 settings/hooks에 additive merge하고 `work-start`만 개별 링크한다.
+5. 검증: `make doctor-strict`(실패 시 nonzero 종료), 아래 "검증" 절.
+
+**환경별 방법**
+
+| 환경 | 방법 |
+|------|------|
+| 로컬 / WSL | 위 공통 순서를 그대로 실행한다. 링크 대상은 `~/.claude`, `~/.codex`, `~/.agents`, `~/.local/bin`이다. |
+| Claude 클라우드 세션 | 환경 설정의 setup script에 아래 명령을 넣는다. setup script는 root로, 세션 레포를 clone한 뒤 실행된다. 레포 디렉터리명은 환경마다 다르므로 상대 경로를 쓴다. |
+| Codex | `make install-shared`가 Codex 쪽 hook과 `work-start`를 연결한다. Codex trust는 자동 승인되지 않으므로 Codex `/hooks`에서 직접 확인한다. workflow Skill 3개를 `$HOME/.agents/skills`에 따로 연결하는 옵트인은 `make install-dev-main-flow`이며, 먼저 `make doctor-dev-main-flow`(읽기 전용)로 상태를 본다. |
+
+클라우드 setup script 예시(레포 디렉터리명 `oh-my-ai`를 가정):
+
+```bash
+if [ -d oh-my-ai ]; then
+  cd oh-my-ai && make doctor-strict && make install-shared
+fi
+```
+
+**기존 파일 보호 정책**
+
+- 기존 `~/.claude/skills`, `~/.agents/skills`는 디렉터리 단위로 교체하지 않는다. 같은 이름의 사용자 Skill은 보존하고 `conflict`로 보고한다.
+- 기존 settings/hooks가 유효 JSON이면 관리 Hook만 추가한다. 손상된 JSON은 원본을 두고 실패로 끝낸다.
+- 위 두 경우를 AI가 임의로 덮어쓰거나 정리하지 않는다. 충돌은 사용자가 직접 결정한다.
+
+**검증**
+
+- 링크·상태: `make doctor` 출력에서 `linked`/`managed`/`ok` 항목과 `hook activation` 줄을 확인한다.
+- Skill 목록: `node scripts/lib/skill-discovery.mjs --list --format names --root "$PWD"`가 Core Skill(`dev-main-flow`, `f1`, `senior`, `project-context`, `handoff-prompt` 등)을 출력하는지 본다. 세션의 설치 Skill 목록에도 같은 이름이 보여야 한다.
+- 훅 동작: 새 세션에서 Core Skill 하나를 명시 호출한 뒤 `harness-event report`(`~/.local/bin/harness-event`)에 해당 Skill 기록이 남는지 본다. 기록되면 PostToolUse 훅이 동작한 것이다. 기록이 없으면 훅 미연결로 보고한다.
+- 통과 기준: `make doctor-strict` 종료 코드 0, Skill 목록 확인, 훅 기록 확인. 세 가지 중 하나라도 확인하지 못하면 "미검증"으로 남긴다.
 
 ### 실제 머신 (심링크 방식)
 
