@@ -22,6 +22,16 @@ const isKnownText = (value) =>
 const isScopeValue = (value) =>
   isKnownText(value) && value.length <= 256 && !/[\u0000-\u001f\u007f]/u.test(value);
 const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
+const isSha = (value) => typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
+
+// Reused evidence is valid only for the HEAD it verified. If the evidence's
+// target HEAD SHA differs from the observation's current target HEAD SHA, the
+// evidence must be re-verified before the observation is compared.
+function staleEvidence(observation) {
+  if (observation?.evidence?.reused !== true) return false;
+  return !isSha(observation.targetHeadSha) ||
+    observation.evidence.targetHeadSha !== observation.targetHeadSha;
+}
 
 function observedUsage(observation, role) {
   const usage = observation.usage;
@@ -76,6 +86,7 @@ function compare(before, after) {
       !MODES.some((group) => group.includes(before?.mode) && group.includes(after?.mode))) {
     reasons.push("intervention pair");
   }
+  if (staleEvidence(before) || staleEvidence(after)) reasons.push("evidence.targetHeadSha");
   if (reasons.length > 0) return { status: "NOT_COMPARABLE", reasons };
 
   const role = before.usage?.caller_scope?.role;

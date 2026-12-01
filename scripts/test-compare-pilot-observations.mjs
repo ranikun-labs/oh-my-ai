@@ -140,3 +140,14 @@ test("rejects invalid input without exposing it", () => {
     assert.match(result.stderr, /^Expected two bounded JSONL observation rows\./);
   }
 });
+
+test("reused evidence must target the current HEAD SHA", () => {
+  const head = "a".repeat(40);
+  const reused = (sha) => ({ ...candidate, targetHeadSha: head, evidence: { reused: true, targetHeadSha: sha } });
+  assert.equal(compare(baseline, reused(head)).exit, 0);
+  assert.deepEqual(compare(baseline, reused("b".repeat(40))),
+    { exit: 1, body: { status: "NOT_COMPARABLE", reasons: ["evidence.targetHeadSha"] } });
+  assert.equal(compare(baseline, reused(undefined)).exit, 1);
+  assert.equal(compare(baseline, { ...reused(head), targetHeadSha: "UNKNOWN" }).exit, 1);
+  assert.equal(compare(baseline, { ...candidate, evidence: { reused: false } }).exit, 0);
+});
