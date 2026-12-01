@@ -1,0 +1,32 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__claude-code-remote__send_message",
+      "mcp__claude-code-remote__get_session",
+      "mcp__claude-code-remote__list_events",
+      "Bash(git push origin feat/*)",
+      "Bash(git push -u origin feat/*)",
+      "Bash(git push origin fix/*)",
+      "Bash(git push -u origin fix/*)",
+      "Bash(git push origin chore/*)",
+      "Bash(git push -u origin chore/*)",
+      "Bash(git push origin split/*)",
+      "Bash(git push -u origin split/*)",
+      "Bash(gh api repos/ranikun-labs/oh-my-ai/pulls*)",
+      "mcp__Atlassian_MCP__searchJiraIssuesUsingJql",
+      "mcp__Atlassian_MCP__getJiraIssue",
+      "mcp__Atlassian_MCP__createJiraIssue",
+      "mcp__Atlassian_MCP__editJiraIssue",
+      "mcp__Atlassian_MCP__addOrEditJiraIssueComment"
+    ],
+    "deny": [
+      "Bash(git push --force*)",
+      "Bash(git push -f*)",
+      "Bash(git push * --force*)",
+      "Bash(git push * -f *)",
+      "Bash(git push origin master*)",
+      "Bash(git push origin main*)",
+      "Bash(gh api -X PUT repos/ranikun-labs/oh-my-ai/pulls/*/merge*)"
+    ]
+  }
+}
