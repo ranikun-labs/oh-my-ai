@@ -20,7 +20,7 @@
 ## Portable 경로 (공유 설정 파일 위치 역추적 금지)
 - 머신마다 절대경로가 다르고, `~/.claude/settings.json`·`~/.codex/hooks.json`은 여러 도구가 병합해서 쓰는 공유 설정 파일이 될 수 있다.
 - 그래서 훅은 설정 파일 위치에서 레포 루트를 추측하지 않는다. 설정 파일에는 `oh-my-ai hook ...` 진입점만 두고, `~/.local/bin/oh-my-ai` symlink의 실제 위치로 레포 루트를 찾는다.
-- 레포 위치를 옮기면 `make install-shared`를 다시 실행해 `~/.local/bin/oh-my-ai` 링크를 갱신한다.
+- 레포 위치를 옮기면 기존 링크를 확인하고 직접 제거한 뒤 `make install-shared`를 다시 실행한다. 출처를 확인할 수 없는 끊어진 링크는 보존하며 자동 갱신하지 않는다.
 
 ## 커밋/푸시 — shared 기본 원칙
 - 커밋·푸시 전 현재 `remote`, `branch`, `author`, GitHub 인증 계정을 확인한다.
