@@ -58,17 +58,17 @@
 - "로그인 실패 메시지 개선해줘": Preflight 후 Jira·Context·승인을 확인하고, 상세 절차가 필요하면 `/dev-main-flow` 호출을 1회 권유한다. 승인 전에는 파일을 수정하지 않는다.
 - "어제 하던 작업 이어서 해줘": project-context 파일을 먼저 읽고, 이전 승인 범위를 다시 확인한다. F4 결과가 불명확하면 자동 재시도하지 않는다.
 
-## 4. 아직 merge되지 않은 후속 작업
+## 4. 후속 작업 PR 상태
 
-이 문서의 일부 원칙은 아래 PR이 merge되어야 실제 동작이 된다. 조회 시점은 2026-11-25이며 모두 open 상태였다.
+이 문서의 일부 원칙은 아래 PR이 merge되어야 실제 동작이 된다. 조회 시점은 2026-12-01이다. #211, #215, #217은 merge 완료, #214만 open 상태다.
 
-- #211 `feat(RPL-113): 업무 종료 시 Jira 마무리 댓글 초안 누락 방지`
-  - `dev-main-flow/SKILL.md`를 수정하는 PR이다. 대표 진입 문구 갱신은 이 PR이 merge된 뒤 별도 후속으로 처리한다.
-- #217 `feat(senior): 작업 프롬프트 1회 사전 보정(Prompt Preflight) 모드 추가`
-  - 현재 Core 계약의 Prompt Preflight 원칙은 있으나, 전용 절차는 senior Preflight 모드가 merge된 뒤 연결된다.
-- #215 `feat(batch-report): 병렬 에이전트 결과를 Main이 검증·후속 판단할 수 있는 근거 보존 종합으로 제공`
-  - merge 전에는 batch-report 원칙만 적용된다. Skill 자체는 아직 없다.
-- #214 `feat(git-identity): 회사·개인 GitHub 계정 혼용 커밋과 push를 실수 단계에서 차단 (Slice 1)`
+- #211 `feat(RPL-113): 업무 종료 시 Jira 마무리 댓글 초안 누락 방지` — merged (2026-11-26)
+  - `dev-main-flow/SKILL.md`를 수정하는 PR이다. 대표 진입 문구 갱신은 이 PR merge 후 별도 후속으로 처리한다.
+- #217 `feat(senior): 작업 프롬프트 1회 사전 보정(Prompt Preflight) 모드 추가` — merged (2026-12-01)
+  - Core 계약의 Prompt Preflight 원칙은 있으며, 전용 절차는 senior Preflight 모드로 연결된다.
+- #215 `feat(batch-report): 병렬 에이전트 결과를 Main이 검증·후속 판단할 수 있는 근거 보존 종합으로 제공` — merged (2026-11-26)
+  - batch-report 원칙은 적용된다. 전용 Skill 존재 여부는 이 문서에서 확인하지 않았다.
+- #214 `feat(git-identity): 회사·개인 GitHub 계정 혼용 커밋과 push를 실수 단계에서 차단 (Slice 1)` — open
   - merge 후 Git 쓰기 Guard 단계가 실제 차단 동작으로 연결된다. 그 전에는 Git 원칙 텍스트만 적용된다.
 
 ## 5. 인지 확인 probe (Owner 실행용, 이 문서 작성 시점에는 실행하지 않음)
@@ -95,7 +95,7 @@
 1. 생성물 바이트
    - 변경 후: `wc -c CLAUDE.md AGENTS.md claude/CLAUDE.md`
    - 변경 전: `git show <base>:CLAUDE.md | wc -c` (AGENTS.md, claude/CLAUDE.md도 같은 방식)
-   - 이 PR의 기준값: CLAUDE.md 12768 -> 14368 B, AGENTS.md 14608 -> 16208 B (+1600 B)
+   - 이 PR은 CLAUDE.md·AGENTS.md를 변경하지 않는다(생성물 증분 0 B). 기준값은 origin/master 실측이다 (조회 2026-12-01): CLAUDE.md 15535 B, AGENTS.md 17375 B (`git show origin/master:CLAUDE.md | wc -c`, AGENTS.md 동일).
 2. 훅 출력 바이트
    - 설치된 세션 시작·프롬프트 제출 훅 명령을 `~/.claude/settings.json`(Codex는 해당 설정)에서 찾는다.
    - 훅을 빈 입력으로 실행하고 stdout 바이트를 `| wc -c`로 잰다.
