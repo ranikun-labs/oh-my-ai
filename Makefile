@@ -243,3 +243,6 @@ test-cross-runtime-codex-runner:
 .PHONY: test-cross-runtime-codex-writer
 test-cross-runtime-codex-writer:
 	node ./scripts/test-cross-runtime-codex-writer.mjs
+.PHONY: test-f4-auto-continue
+test-f4-auto-continue:
+	node ./scripts/test-f4-auto-continue.mjs

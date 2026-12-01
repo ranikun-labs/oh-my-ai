@@ -4,14 +4,13 @@
 // the #239 Writer lease (runCodexRequest). Completion evidence = an App Server `turn/completed` or a CLI Runner
 // result. Every event is processed at most once; a callback from an earlier Attempt or another source revision
 // is refused; a lost or unclear result is never retried automatically.
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fsDefault from "node:fs";
 import path from "node:path";
 import { createF4ScopePreservingCheckpoint } from "./f4-scope-preservation-checkpoint.mjs";
 
 const SOURCES = new Set(["app-server", "cli-runner"]);
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
-const ACTIVE = new Set(["DISPATCHED", "UNKNOWN"]);
 const RETRYABLE = new Set(["FAILED", "BLOCKED"]);
 
 const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
@@ -32,7 +31,7 @@ export function createContinuationLedger(stateRoot, { fs = fsDefault } = {}) {
   const replace = (file, expected, next) => {
     const raw = (() => { try { return fs.readFileSync(file, "utf8"); } catch { return null; } })();
     if (raw === null || JSON.stringify(JSON.parse(raw)) !== JSON.stringify(expected)) return false;
-    const tmp = `${file}.${process.pid}.tmp`;
+    const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(next));
     fs.renameSync(tmp, file);
     return true;
@@ -71,7 +70,9 @@ export function createF4AutoContinue(deps) {
     const record = { taskId, attemptId, sourceRevision: row.sourceRevision, state: "DISPATCHED" };
     if (!ledger.createAttempt(taskId, record)) {
       const prior = ledger.readAttempt(taskId);
-      if (!prior || !RETRYABLE.has(prior.state) || !ledger.updateAttempt(taskId, prior, record)) {
+      // Re-dispatch is allowed only after a new READY observation (a different sourceRevision).
+      const newObservation = prior !== null && prior.sourceRevision !== row.sourceRevision;
+      if (!prior || !RETRYABLE.has(prior.state) || !newObservation || !ledger.updateAttempt(taskId, prior, record)) {
         return { status: "STOPPED", code: "ALREADY_DISPATCHED", taskId, attemptId: prior?.attemptId ?? null };
       }
     }
@@ -85,6 +86,10 @@ export function createF4AutoContinue(deps) {
       settle("UNKNOWN");
       return { status: "STOPPED", code: "RESULT_UNKNOWN", taskId, attemptId };
     }
+    if (result.status === "FAILED") {
+      settle("FAILED");
+      return { status: "STOPPED", code: "RUNNER_FAILED", taskId, attemptId };
+    }
     if (result.status === "BLOCKED") {
       settle("BLOCKED");
       const writerConflict = /^WRITER_(LEASE_HELD|WORKTREE_HELD|TASK_BOUND_ELSEWHERE)$/.test(result.code);
@@ -97,6 +102,11 @@ export function createF4AutoContinue(deps) {
         sourceRevision: row.sourceRevision, status: result.status, prHead: result.writer?.postHead ?? null } };
   }
 
+  function primaryJiraOf(taskId) {
+    const item = approvedScope.items.find(entry => entry.id === taskId);
+    return nonEmpty(item?.primaryJira) ? item.primaryJira : taskId;
+  }
+
   async function advance(event) {
     const refresh = await observeSource({ taskId: event.taskId });
     const stored = await checkpointStore.readCheckpoint({ objectiveId });
@@ -104,7 +114,7 @@ export function createF4AutoContinue(deps) {
     const current = stored.value;
     const projected = createF4ScopePreservingCheckpoint({ approvedScope, currentCheckpoint: current,
       expectedCheckpointRevision: current?.checkpointRevision ?? null, refresh,
-      recentExecution: { primaryJira: event.taskId, writer,
+      recentExecution: { primaryJira: primaryJiraOf(event.taskId), writer,
         prHead: /^[0-9a-f]{40}$/i.test(event.prHead ?? "") ? event.prHead : null },
       nextReadyId: null, stopReason: null });
     if (!projected.ok) return { status: "STOPPED", code: projected.reason ?? "CHECKPOINT_REJECTED" };
@@ -128,8 +138,7 @@ export function createF4AutoContinue(deps) {
     for (let i = 0; next && i <= maxSteps; i++) {
       const step = await processOne(next);
       steps.push(step);
-      next = step.dispatched?.status === "DISPATCHED" && step.dispatched.completion.status === "SUCCEEDED"
-        ? step.dispatched.completion : null;
+      next = completionOf(step);
     }
     return { steps, last: steps.at(-1) };
   }
@@ -141,8 +150,17 @@ export function createF4AutoContinue(deps) {
     if (!ledger.claimEvent(key, received)) return { status: "IGNORED", code: "DUPLICATE_EVENT", eventId: event.eventId };
 
     const attempt = ledger.readAttempt(event.taskId);
-    if (!attempt || attempt.attemptId !== event.attemptId || attempt.sourceRevision !== event.sourceRevision ||
-        !ACTIVE.has(attempt.state)) {
+    if (!attempt || attempt.attemptId !== event.attemptId || attempt.sourceRevision !== event.sourceRevision) {
+      ledger.updateEvent(key, received, { ...received, state: "REJECTED_STALE" });
+      return { status: "REJECTED", code: "STALE_CALLBACK", taskId: event.taskId };
+    }
+    // A lost result stays UNKNOWN until a human checks it; a late callback must not continue the chain.
+    if (attempt.state === "UNKNOWN") {
+      ledger.updateEvent(key, received, { ...received, state: "REJECTED_RECOVERY" });
+      return { status: "REJECTED", code: "RECOVERY_REQUIRED", taskId: event.taskId };
+    }
+    // Only an open Attempt accepts a completion; COMPLETED, FAILED, BLOCKED mean a second source or a replay.
+    if (attempt.state !== "DISPATCHED") {
       ledger.updateEvent(key, received, { ...received, state: "REJECTED_STALE" });
       return { status: "REJECTED", code: "STALE_CALLBACK", taskId: event.taskId };
     }
@@ -174,17 +192,31 @@ export function createF4AutoContinue(deps) {
     const key = `${event.source}:${event.eventId}`;
     const recorded = ledger.readEvent(key);
     const attempt = ledger.readAttempt(event.taskId);
-    if (attempt && attempt.attemptId === event.attemptId && attempt.state === "UNKNOWN") {
+    const sameAttempt = attempt?.attemptId === event.attemptId;
+    if (sameAttempt && attempt.state === "UNKNOWN") {
       return { status: "STOPPED", code: "RECOVERY_REQUIRED", taskId: event.taskId };
     }
     if (recorded === null) return onCompletion(event);
-    if (recorded.state === "RECEIVED" && attempt?.attemptId === event.attemptId && attempt.state === "COMPLETED") {
-      return continueFrom(key, recorded, event);
+    // Crash after the event was claimed but before the Attempt was marked COMPLETED: the Runner outcome is unknown.
+    if (recorded.state === "RECEIVED" && sameAttempt && attempt.state === "DISPATCHED") {
+      return { status: "STOPPED", code: "RECOVERY_REQUIRED", taskId: event.taskId };
+    }
+    if (recorded.state === "RECEIVED" && sameAttempt && attempt.state === "COMPLETED") {
+      const first = await continueFrom(key, recorded, event);
+      const next = completionOf(first);
+      const rest = next ? await onCompletion(next) : null;
+      return { ...first, steps: [first, ...(rest?.steps ?? [])] };
     }
     return { status: "IGNORED", code: "ALREADY_PROCESSED", state: recorded.state };
   }
 
   return Object.freeze({ dispatch, onCompletion, resume });
+}
+
+// The chain continues only from a synchronous CLI Runner completion that SUCCEEDED.
+function completionOf(step) {
+  return step.dispatched?.status === "DISPATCHED" && step.dispatched.completion.status === "SUCCEEDED"
+    ? step.dispatched.completion : null;
 }
 
 function validEvent(event) {
