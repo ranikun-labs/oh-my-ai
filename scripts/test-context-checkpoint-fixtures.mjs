@@ -9,6 +9,7 @@ import {
   checkpointHandoffPreflight,
   checkpointStatus,
   gitCommandOutcome,
+  SESSION_END_GIT_BUDGET_MS,
   gitTimeoutMs,
   notifyUnresolvedCheckpoint,
   recordCheckpointActivity,
@@ -158,14 +159,15 @@ try {
   const scaleEvidence = { base: scaleHead[0], head: scaleHead[0], tree: scaleHead[1] };
   const scaleOutcome = gitCommandOutcome(scaleRepo, ["ls-files", "-v", "-z"], { timeout: 1 });
   assert.equal(scaleOutcome.reason, "git_timeout");
-  // Timeout default is env-overridable; the env override must reach the default path, and invalid values must fall back.
+  // The env var sets the shared git budget per checkpoint operation (default 3000 ms).
   const savedTimeoutEnv = process.env.OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS;
   try {
-    assert.equal(gitTimeoutMs({}), 5000);
+    assert.equal(gitTimeoutMs({}), 3000);
     assert.equal(gitTimeoutMs({ OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS: "20000" }), 20000);
     for (const invalid of ["", "0", "-5", "1.5", "abc", "60001"]) {
-      assert.equal(gitTimeoutMs({ OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS: invalid }), 5000, invalid);
+      assert.equal(gitTimeoutMs({ OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS: invalid }), 3000, invalid);
     }
+    assert.ok(SESSION_END_GIT_BUDGET_MS <= 500, "SessionEnd budget must fit a 1 s hook limit with node startup");
     process.env.OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS = "1";
     assert.equal(gitCommandOutcome(scaleRepo, ["ls-files", "-v", "-z"]).reason, "git_timeout");
     process.env.OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS = "not-a-number";
@@ -174,6 +176,14 @@ try {
     if (savedTimeoutEnv === undefined) delete process.env.OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS;
     else process.env.OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS = savedTimeoutEnv;
   }
+  // Shared budget: a 1 ms total cannot cover the 60k-file ls-files plus the other git calls, so it must fail closed.
+  const budgetDenied = verifyCheckpointSource({ cwd: scaleRepo, baseRef: "refs/heads/scale-base", evidence: scaleEvidence, gitBudgetMs: 1 });
+  assert.equal(budgetDenied.reuse_eligible, false);
+  assert.equal(budgetDenied.status, "NOT_REUSABLE");
+  // Hook path: SessionEnd (1 s hook limit) finishes with an empty result on a normal repository.
+  const budgetSessionEnd = runEntry(primary, fixtureEnv, ["hook", "claude", "SessionEnd"],
+    { session_id: "budget-session", cwd: primary, hook_event_name: "SessionEnd" });
+  assert.equal(budgetSessionEnd.status, 0, budgetSessionEnd.stderr);
   const scaleLimit = gitCommandOutcome(scaleRepo, ["ls-files", "-v", "-z"], { maxBuffer: 1024 });
   assert.equal(scaleLimit.reason, "git_output_limit");
   const scaleStart = Date.now();

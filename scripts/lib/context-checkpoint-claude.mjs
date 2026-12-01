@@ -1,4 +1,5 @@
 import {
+  SESSION_END_GIT_BUDGET_MS,
   checkpointStatus,
   notifyUnresolvedCheckpoint,
   recordCheckpointActivity,
@@ -19,6 +20,7 @@ export function handleClaudeCheckpointHook(eventName, rawInput, options = {}) {
     const status = checkpointStatus({
       cwd: event.cwd,
       env: options.env,
+      gitBudgetMs: SESSION_END_GIT_BUDGET_MS,
     });
     return status.availability === "available"
       ? {}

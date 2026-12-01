@@ -1,4 +1,5 @@
 import {
+  SESSION_END_GIT_BUDGET_MS,
   checkpointStatus,
   notifyUnresolvedCheckpoint,
   recordCheckpointActivity,
@@ -30,6 +31,7 @@ export function handleCodexCheckpointHook(eventName, rawInput, options = {}) {
     checkpointStatus({
       cwd: event.cwd,
       env: options.env,
+      gitBudgetMs: SESSION_END_GIT_BUDGET_MS,
     });
     return {};
   }
