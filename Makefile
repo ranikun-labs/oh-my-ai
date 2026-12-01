@@ -254,3 +254,7 @@ test-f4-source-observer:
 .PHONY: test-f4-approval-gate
 test-f4-approval-gate:
 	node ./scripts/test-f4-approval-gate.mjs
+
+.PHONY: test-f4-app-server-completion
+test-f4-app-server-completion:
+	node ./scripts/test-f4-app-server-completion.mjs

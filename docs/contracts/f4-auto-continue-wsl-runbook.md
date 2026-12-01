@@ -24,12 +24,12 @@
 
 | 확인 항목 | 저장소에서 확인된 내용 | 의미 |
 |---|---|---|
-| `turn/completed`를 F4 이벤트로 바꾸는 코드 | 없음. `f4-auto-continue.mjs` 4행·`f4-auto-continue.md` 24행이 "어댑터는 이 모듈 밖에 있다"고 명시 | App Server 알림을 `{source:"app-server", ...}`로 정규화하고 `onCompletion()`에 넣는 주체가 저장소에 없다 |
+| `turn/completed`를 F4 이벤트로 바꾸는 코드 | `scripts/lib/f4-app-server-completion.mjs`의 `createAppServerCompletionAdapter` (이 어댑터 PR에서 추가). 필드 경로는 `TURN_COMPLETED_FIELDS`에 모아 두었고 **turn/completed payload 필드명은 미확인** | 어댑터는 알림을 `{source:"app-server", ...}`로 바꿔 `onCompletion()`에 넘긴다. 이 어댑터를 구동하는 주체(JSON-RPC 읽기 루프)는 여전히 저장소 밖이다 |
 | 이 모듈을 구동하는 CLI/서비스 | 없음. `scripts/cross-runtime-codex-run.mjs`는 Writer 실행과 `--release-writer-lock`만 제공 | 체인 전체를 돌리는 실행 주체는 운영자가 레포 밖에서 만들어야 한다 |
 | `runCodexRequest`의 App Server 사용 | `cross-runtime-codex-runner.mjs` 208행에서 `app-server`를 띄워 `initialize`(id 1), `initialized`, `account/rateLimits/read`(id 2)만 보낸다 | 실제 작업 실행은 `codex exec`이며 App Server `turn/*`는 쓰지 않는다. `turn/completed`는 현재 코드 어디에서도 읽지 않는다 |
 | 동기 CLI completion | `dispatch()`는 runner가 `SUCCEEDED`를 반환하면 `cli-runner` completion을 돌려주고, `onCompletion()`은 SUCCEEDED인 cli completion을 같은 호출 안에서 자동으로 이어 처리한다 | 운영 경로에서는 App Server 이벤트가 없어도 A→B가 진행된다. "App Server 이벤트가 체인을 구동한다"는 상황을 만들려면 **cli completion을 일부러 넘기지 않아야** 한다 (S5) |
 
-**게이트 판정 (S0)**: 위 저장소 상태에서 App Server `turn/completed` 어댑터가 확인되지 않으면, 이 런북의 "App Server 구동" 항목(T-06 이후)은 **NOT_RUN**으로 기록한다. 나머지 Writer·Checkpoint·잠금 검증은 드라이버(S5~S8)로 수행할 수 있다. 어댑터가 별도 PR로 들어온 경우에는 그 PR의 SHA를 실행 기록에 남기고 어댑터 파일 경로를 적는다.
+**게이트 판정 (S0)**: 어댑터 파일 `scripts/lib/f4-app-server-completion.mjs`가 있어야 T-06을 시도할 수 있다. 어댑터가 있어도 `turn/completed`의 실제 payload 필드(`TURN_COMPLETED_FIELDS`: threadId, turn.id, turn.status)는 미확인이므로, WSL에서 실제 알림 한 건을 캡처해 필드 경로가 맞는지 확인하기 전에는 T-06을 **NOT_RUN**으로 기록한다. 필드가 다르면 `TURN_COMPLETED_FIELDS`만 고친다. 나머지 Writer·Checkpoint·잠금 검증은 드라이버(S5~S8)로 수행할 수 있다. 실행 기록에는 어댑터 PR의 SHA와 파일 경로를 남긴다.
 
 ---
 
@@ -131,9 +131,10 @@ grep -rn "turn/completed" scripts/lib scripts/*.mjs
 grep -rln 'source: "app-server"' scripts
 ```
 
-- 기대 (현재 저장소): `turn/completed`는 주석·문서·테스트에만 나온다. `source: "app-server"`를 만드는 프로덕션 코드가 없다.
-- 판정: 프로덕션 어댑터가 없으면 T-06(App Server 구동) = **NOT_RUN**. 드라이버 기반 검증(S1~S8)은 계속 진행한다.
-- 어댑터가 있다면 그 파일 경로와 SHA를 `env.txt`에 추가한다.
+- 기대 (어댑터 PR 이후): `turn/completed`는 `scripts/lib/f4-app-server-completion.mjs`에 나온다. `source: "app-server"`는 그 어댑터가 만든다. 두 grep 결과에 이 파일이 보여야 한다.
+- 판정: 어댑터 파일이 없으면 T-06(App Server 구동) = **NOT_RUN**. 드라이버 기반 검증(S1~S8)은 계속 진행한다. 어댑터가 있어도 실제 payload 확인 전에는 T-06을 PASS로 바꾸지 않는다.
+- 어댑터 단위 검증: `make test-f4-app-server-completion` (fake 알림으로 필드 매핑·중복·거부만 확인한다. 실제 App Server 증거가 아니다).
+- 어댑터 파일 경로와 SHA를 `env.txt`에 추가한다.
 
 ### S1. 전제 확인
 
@@ -198,6 +199,7 @@ import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createContinuationLedger, createF4AutoContinue } from "<REPO>/scripts/lib/f4-auto-continue.mjs";
+import { createAppServerCompletionAdapter } from "<REPO>/scripts/lib/f4-app-server-completion.mjs";
 import { runCodexRequest, ownerApprovalDigest } from "<REPO>/scripts/lib/cross-runtime-codex-runner.mjs";
 
 const WT = process.env.WT;
@@ -240,18 +242,20 @@ const out = {};
 // S5: A를 Writer로 dispatch. 반환된 cli-runner completion은 일부러 넘기지 않는다 (App Server 경로 시험).
 out.S5 = await engine.dispatch("A", checkpoint);
 out.S5_runnerCalls = runnerCalls.length;
+// 실제 threadId는 Codex 실행 결과에서 얻는다 (미확인). 여기서 dispatch 시점에 매핑을 기록한다.
+const threadMap = new Map([[NATIVE_THREAD_A, { taskId: "A", attemptId: out.S5.attemptId,
+  sourceRevision: out.S5.sourceRevision }]]); // NATIVE_THREAD_A: 미확인 — 실행 기록에서 가져온다
 
-// S6: App Server turn/completed를 정규화한 이벤트를 주입한다 (정규화 로직은 드라이버 책임, 미확인 — 어댑터 없음).
-const appA = {
-  source: "app-server", eventId: "turn-A-1", taskId: "A",
-  attemptId: out.S5.attemptId, sourceRevision: out.S5.sourceRevision,
-  status: "SUCCEEDED", prHead: out.S5.completion?.prHead ?? null,
-};
-out.S6 = await engine.onCompletion(appA);
+// S6: App Server turn/completed 알림을 어댑터로 넘긴다. 필드 경로는 미확인 (TURN_COMPLETED_FIELDS 참고).
+// lookupAttempt는 S5 dispatch 직후 기록한 threadId -> {taskId, attemptId, sourceRevision} 매핑을 읽어야 한다.
+const adapter = createAppServerCompletionAdapter({ autoContinue: engine,
+  lookupAttempt: async ({ threadId }) => threadMap.get(threadId) ?? null });
+const notification = JSON.parse(capturedTurnCompletedLine); // WSL에서 캡처한 실제 알림 한 줄 (미확인 payload)
+out.S6 = await adapter.handleNotification(notification);
 out.S6_runnerCalls = runnerCalls.length;
 
 // S7: 같은 이벤트 재전달 → DUPLICATE_EVENT 기대, runner 호출 증가 없어야 함.
-out.S7_dup = await engine.onCompletion(appA);
+out.S7_dup = await adapter.handleNotification(notification);
 // S7b: 동기 cli completion을 뒤늦게 넘김 → Attempt A는 이미 COMPLETED → STALE_CALLBACK 기대.
 out.S7b_cli = out.S5.completion ? await engine.onCompletion(out.S5.completion) : null;
 out.runnerCallsFinal = runnerCalls.length;
@@ -435,8 +439,8 @@ runner 호출 수:        <>
 
 | # | 항목 | 확인 방법 |
 |---|---|---|
-| U-1 | App Server `turn/completed`를 F4 이벤트로 바꾸는 어댑터와 그 구동 주체 (저장소에 없음) | S0 grep. 없으면 T-06 NOT_RUN |
-| U-2 | `codex app-server` 실행 인자 (저장소에는 `app-server`, `app-server --stdio`가 나오나 `turn/*` 메서드·알림 필드는 없음) | 실행한 Codex 버전의 `codex app-server --help`와 스키마. 이벤트 JSON 필드(`turn/completed`의 식별자, status) 미확인 |
+| U-1 | App Server `turn/completed`를 F4 이벤트로 바꾸는 어댑터는 `scripts/lib/f4-app-server-completion.mjs`로 추가됐다. 아직 미확인: 이를 구동하는 JSON-RPC 읽기 루프(저장소 밖), 그리고 threadId→Attempt 매핑을 dispatch 때 기록하는 주체 | S0 grep. 구동 주체가 없으면 T-06 NOT_RUN |
+| U-2 | `codex app-server` 실행 인자 (저장소에는 `app-server`, `app-server --stdio`가 나온다). `turn/completed` 필드명(`params.threadId`, `params.turn.id`, `params.turn.status`)은 **미확인**. `threadId`만 `thread/tokenUsage/updated` 알림 params에서 쓰임이 확인됐고, `turnId`는 테스트 픽스처에만 있다 | 실행한 Codex 버전의 `codex app-server --help`와 스키마, 그리고 WSL에서 캡처한 `turn/completed` 알림 한 건으로 `TURN_COMPLETED_FIELDS`를 확인한다 |
 | U-3 | `codex login status` READY 판정 문자열 (`classifyLoginStatus`) | `scripts/lib/cross-runtime-codex-exec.mjs`에서 확인 후 기록 |
 | U-4 | 실행 Codex 버전과 저장소 문서 버전(0.142.0~0.159.2) 호환성 | `codex --version` 기록만. 호환성 판단은 미확인 |
 | U-5 | `CODEX_HOME` 격리 가능 여부 (Writer 기본값은 `~/.codex`) | 실행 전 설정 방법 확인 |
