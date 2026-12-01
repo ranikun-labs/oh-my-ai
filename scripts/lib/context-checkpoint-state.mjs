@@ -13,7 +13,40 @@ const MAX_EVENT_HASHES = 64;
 const LOCK_ATTEMPTS = 20;
 const LOCK_WAIT_MS = 5;
 
-export function checkpointStatus(options = {}) {
+// Every git-touching entry point runs under one total deadline. Git calls inside
+// it share the remaining budget, so a hook's time limit bounds the whole run,
+// not each call. Nested entry points reuse the active deadline.
+export const SESSION_END_GIT_BUDGET_MS = 400;
+const DEFAULT_GIT_BUDGET_MS = 3000;
+const GIT_BUDGET_MAX_MS = 60000;
+let gitDeadlineAt = null;
+
+function budgeted(impl) {
+  return (options = {}, ...rest) => {
+    if (gitDeadlineAt !== null) return impl(options, ...rest);
+    gitDeadlineAt = Date.now() + gitBudgetFor(options);
+    try {
+      return impl(options, ...rest);
+    } finally {
+      gitDeadlineAt = null;
+    }
+  };
+}
+
+function gitBudgetFor(options) {
+  const explicit = options?.gitBudgetMs;
+  if (Number.isInteger(explicit) && explicit >= 1 && explicit <= GIT_BUDGET_MAX_MS) return explicit;
+  return gitTimeoutMs(options?.env || process.env);
+}
+
+export const checkpointStatus = budgeted(checkpointStatusImpl);
+export const recordCheckpointActivity = budgeted(recordCheckpointActivityImpl);
+export const notifyUnresolvedCheckpoint = budgeted(notifyUnresolvedCheckpointImpl);
+export const resolveCheckpoint = budgeted(resolveCheckpointImpl);
+export const checkpointHandoffPreflight = budgeted(checkpointHandoffPreflightImpl);
+export const verifyCheckpointSource = budgeted(verifyCheckpointSourceImpl);
+
+function checkpointStatusImpl(options = {}) {
   const scope = resolveScope(options);
   if (!scope.ok) return unavailable(scope.reason);
 
@@ -25,7 +58,7 @@ export function checkpointStatus(options = {}) {
   return publicState(state, { changed: false });
 }
 
-export function recordCheckpointActivity(options = {}) {
+function recordCheckpointActivityImpl(options = {}) {
   const runtime = normalizeRuntime(options.runtime);
   if (!runtime) return unavailable("unsupported_runtime");
   const sessionId = normalizeIdentifier(options.sessionId);
@@ -89,7 +122,7 @@ export function recordCheckpointActivity(options = {}) {
   });
 }
 
-export function notifyUnresolvedCheckpoint(options = {}) {
+function notifyUnresolvedCheckpointImpl(options = {}) {
   const runtime = normalizeRuntime(options.runtime);
   if (!runtime) return unavailableNotification("unsupported_runtime");
   const sessionId = normalizeIdentifier(options.sessionId);
@@ -159,7 +192,7 @@ export function notifyUnresolvedCheckpoint(options = {}) {
   return { ...result, notify: Boolean(result.notify) };
 }
 
-export function resolveCheckpoint(options = {}) {
+function resolveCheckpointImpl(options = {}) {
   const resolution = String(options.resolution || "").trim().replace("-", "_");
   if (!SUPPORTED_RESOLUTIONS.has(resolution)) return unavailable("unsupported_resolution");
 
@@ -229,7 +262,7 @@ export function resolveCheckpoint(options = {}) {
 // Without --evidence-stdin no source identity is verified, so the result must
 // never claim reuse. Handoff stays advisory here; the evidence-bound path is the
 // only one that can block (see withSourceEvidence).
-export function checkpointHandoffPreflight(options = {}) {
+function checkpointHandoffPreflightImpl(options = {}) {
   return {
     ...checkpointPreflightState(options),
     source_evidence: {
@@ -282,7 +315,7 @@ function checkpointPreflightState(options) {
 
 // This checks local Git evidence only. Approval and Runtime custody stay with
 // the existing handoff and governance contracts.
-export function verifyCheckpointSource({ cwd, baseRef, evidence }) {
+function verifyCheckpointSourceImpl({ cwd, baseRef, evidence }) {
   const result = (status, reason_code) => ({
     status,
     ...(reason_code ? { reason_code } : {}),
@@ -408,24 +441,32 @@ function gitCommand(cwd, args) {
 // maxBuffer must cover full-index listings: Node's 1 MiB default fails on ~60k paths.
 const GIT_MAX_BUFFER = 64 * 1024 * 1024;
 
-// 1000 ms rejected valid checkpoints on large repositories (60k-file fixture).
-// Override with OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS (1..60000); invalid values fall back.
-const GIT_TIMEOUT_MS = 5000;
-const GIT_TIMEOUT_MAX_MS = 60000;
-
+// Total git budget per checkpoint operation. 1000 ms rejected valid checkpoints on
+// a 60k-file repository. Hooks have 5 s (SessionEnd: 1 s) limits, so the default
+// stays at 3 s and SessionEnd passes SESSION_END_GIT_BUDGET_MS. Override with
+// OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS (1..60000); invalid values fall back.
 export function gitTimeoutMs(env = process.env) {
   const raw = env.OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS;
-  if (typeof raw !== "string" || !/^[1-9][0-9]*$/u.test(raw)) return GIT_TIMEOUT_MS;
+  if (typeof raw !== "string" || !/^[1-9][0-9]*$/u.test(raw)) return DEFAULT_GIT_BUDGET_MS;
   const value = Number(raw);
-  return value <= GIT_TIMEOUT_MAX_MS ? value : GIT_TIMEOUT_MS;
+  return value <= GIT_BUDGET_MAX_MS ? value : DEFAULT_GIT_BUDGET_MS;
 }
 
-export function gitCommandOutcome(cwd, args, { timeout = gitTimeoutMs(), maxBuffer = GIT_MAX_BUFFER } = {}) {
+// Per-call timeout is capped by the remaining shared deadline.
+function gitCallTimeout(requested) {
+  const base = Number.isFinite(requested) ? requested : gitTimeoutMs();
+  if (gitDeadlineAt === null) return Math.floor(base);
+  return Math.floor(Math.min(base, gitDeadlineAt - Date.now()));
+}
+
+export function gitCommandOutcome(cwd, args, { timeout, maxBuffer = GIT_MAX_BUFFER } = {}) {
+  const limit = gitCallTimeout(timeout);
+  if (limit < 1) return { ok: false, reason: "git_timeout" };
   try {
     const result = spawnSync("git", args, {
       cwd,
       encoding: "utf8",
-      timeout,
+      timeout: limit,
       maxBuffer,
       stdio: ["ignore", "pipe", "ignore"],
     });
