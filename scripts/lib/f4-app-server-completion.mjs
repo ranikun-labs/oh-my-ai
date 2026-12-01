@@ -7,18 +7,22 @@ const METHOD = "turn/completed";
 const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
 const isPlainObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 
-// Field paths for the turn/completed notification. All of them are 미확인 — WSL 실행 시 실제 payload로 확인.
-// Evidence in this repo (not a turn/completed payload):
-// - threadId: read from notification params in scripts/lib/pending-handoff-codex-runtime-adapter.mjs:513-514
-//   (thread/tokenUsage/updated params). Also sent as request params at :219 and :270 (thread/read, thread/resume).
-// - turnId: only in test fixtures, as params.turnId on thread/tokenUsage/updated
-//   (scripts/test-pending-handoff-codex-runtime-adapter-fixtures.mjs:1332, :1337). Not read by production code.
-// - turn.id / turn.status: no evidence in the repo. The nested `turn` object is an assumption.
+// Field paths for the turn/completed notification, confirmed against codex-cli 0.172.0
+// (`codex app-server generate-json-schema`, v2/TurnCompletedNotification.json):
+//   TurnCompletedNotification = { threadId: string, turn: Turn }   (both required)
+//   Turn = { id: string, status: TurnStatus, items, error?, startedAt?, completedAt?, durationMs?, ... }
+//   TurnStatus = "completed" | "interrupted" | "failed" | "inProgress"
+// The schema fixes only the shape. A live turn/completed capture from the cloud run was NOT_RUN
+// (OpenAI key not injected by the proxy, 401), so the values below are schema evidence, not a capture.
 export const TURN_COMPLETED_FIELDS = Object.freeze({
-  threadId: Object.freeze(["params", "threadId"]),   // 일부 확인 (thread/tokenUsage/updated params.threadId)
-  turnId: Object.freeze(["params", "turn", "id"]),   // 미확인 (fixture는 params.turnId 형태)
-  status: Object.freeze(["params", "turn", "status"]), // 미확인 (값 "completed" 가정. 실제 enum 확인 필요)
+  threadId: Object.freeze(["params", "threadId"]),
+  turnId: Object.freeze(["params", "turn", "id"]),
+  status: Object.freeze(["params", "turn", "status"]),
 });
+
+// TurnStatus (codex-cli 0.172.0) -> F4 completion status. "inProgress" is not terminal, so it is not
+// a completion: it maps to null like a missing or unknown value and is never forwarded.
+const TERMINAL_STATUS = Object.freeze({ completed: "SUCCEEDED", failed: "FAILED", interrupted: "FAILED" });
 
 // Reads a dot path without throwing. Missing or non-object segments return undefined.
 function readPath(root, path) {
@@ -30,10 +34,9 @@ function readPath(root, path) {
   return current;
 }
 
-// completed -> SUCCEEDED; any other present value (failed, interrupted, ...) -> FAILED; missing -> null.
+// completed -> SUCCEEDED; failed/interrupted -> FAILED; inProgress, unknown or missing -> null (not forwarded).
 function statusOf(raw) {
-  if (!nonEmpty(raw)) return null;
-  return raw === "completed" ? "SUCCEEDED" : "FAILED";
+  return nonEmpty(raw) && Object.hasOwn(TERMINAL_STATUS, raw) ? TERMINAL_STATUS[raw] : null;
 }
 
 const validAttempt = attempt => isPlainObject(attempt) && nonEmpty(attempt.taskId) && nonEmpty(attempt.attemptId) &&
@@ -63,7 +66,7 @@ export function createAppServerCompletionAdapter({ autoContinue, lookupAttempt }
     if (!nonEmpty(threadId) || !nonEmpty(turnId)) return { status: "REJECTED", code: "EVENT_INVALID" };
 
     const status = statusOf(readPath(message, TURN_COMPLETED_FIELDS.status));
-    // No status: the outcome is unknown, so the completion is not forwarded at all.
+    // No terminal status (missing, inProgress, unknown value): the outcome is unknown, so nothing is forwarded.
     if (status === null) return { status: "REJECTED", code: "STATUS_UNKNOWN", threadId };
 
     let attempt;
