@@ -1381,11 +1381,46 @@ function readBoundedUsageInput(filename) {
   return Buffer.concat(chunks, totalBytes).toString("utf8");
 }
 
+// 채팅 F1(30초 안에 파악) 요약 검사: 🔴 막힌 것/Owner 결정이 "없음"이면 막힌 표지가 🔴 밖에 없어야 한다.
+// 막힌 항목을 🟡·⚪에 숨긴 채 "없음"을 쓰는 오표기를 잡는다. 구조 검사일 뿐 사실 진위는 보지 않는다.
+const CHAT_RED_HEADING = /^##[ \t]+🔴/u;
+const CHAT_BLOCKER_MARKER = /\bBLOCKED\b|\bblocker\b|블로커|막힘|막힌|\bFAIL\b|차단/iu;
+
+function validateChatSummary(markdown) {
+  const errors = [];
+  const lines = String(markdown).split(/\r?\n/u);
+  const redIndex = lines.findIndex((line) => CHAT_RED_HEADING.test(line));
+  if (redIndex === -1) {
+    errors.push("chat summary must have a 🔴 section (막힌 것/Owner 결정)");
+    return { valid: false, errors, scope: "CHAT_SUMMARY_BLOCKERS" };
+  }
+  let redEnd = lines.length;
+  for (let index = redIndex + 1; index < lines.length; index += 1) {
+    if (/^##[ \t]/u.test(lines[index])) {
+      redEnd = index;
+      break;
+    }
+  }
+  const redBody = lines.slice(redIndex, redEnd);
+  const decisionsNone = /:\s*(?:없음|none)\s*$/iu.test(redBody[0]) || redBody.slice(1).every((line) => !line.trim() || /^(?:[-*]\s*)?(?:없음|none)\.?$/iu.test(line.trim()));
+  if (decisionsNone) {
+    lines.forEach((line, index) => {
+      if (index >= redIndex && index < redEnd) return;
+      if (CHAT_BLOCKER_MARKER.test(line)) {
+        errors.push(`🔴 is 없음 but a blocker is outside 🔴 (line ${index + 1}): ${line.trim()} — 막힌 항목은 🔴에 1줄로 올린다`);
+      }
+    });
+  }
+  return { valid: errors.length === 0, errors, scope: "CHAT_SUMMARY_BLOCKERS" };
+}
+
 function parseCliArguments(args) {
-  const parsed = { file: null, options: {}, aiStatusOnly: false, usageObservation: null };
+  const parsed = { file: null, options: {}, aiStatusOnly: false, chatSummary: false, usageObservation: null };
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
-    if (argument === "--require-ai-status") {
+    if (argument === "--chat-summary") {
+      parsed.chatSummary = true;
+    } else if (argument === "--require-ai-status") {
       parsed.options.requireAiStatus = true;
     } else if (argument === "--ai-status-only") {
       parsed.aiStatusOnly = true;
@@ -1475,6 +1510,17 @@ function main() {
   }
 
   const markdown = fs.readFileSync(file, "utf8");
+  if (parsed.chatSummary) {
+    const chat = validateChatSummary(markdown);
+    if (!chat.valid) {
+      for (const error of chat.errors) console.error(`invalid: ${error}`);
+      console.error("advisory_only: chat summary structure only; facts, URLs, SHAs, and review independence are not verified");
+      process.exit(1);
+    }
+    console.log(`f1_chat_summary_blockers_valid: ${file}`);
+    console.log("advisory_only: chat summary structure only; this does not mean the eight-section F1 is valid");
+    return;
+  }
   const result = parsed.aiStatusOnly
     ? validateAiStatus(markdown, parsed.options)
     : validateF1Report(markdown, parsed.options);
@@ -1496,4 +1542,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   main();
 }
 
-export { AI_STATUS_SECTION, REQUIRED_SECTIONS, validateAiStatus, validateF1Report, splitSections };
+export { AI_STATUS_SECTION, REQUIRED_SECTIONS, validateAiStatus, validateF1Report, validateChatSummary, splitSections };

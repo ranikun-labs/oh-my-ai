@@ -4,7 +4,7 @@
 
 ## 🔴 1. 막힌 것/Owner 결정 (결정마다 1줄)
 - 원격 publication: 이 후보를 원격에 올리는 일은 아직 승인되지 않았다. 승인하시면 기존 RPL-119 Source 절차에 따라 branch/PR handoff를 준비합니다. (되돌리기: 해당 없음, 아직 게시하지 않음)
-- Source Merge: 기존 Owner Merge Gate를 충족한 뒤에만 병합할 수 있다. 승인하시면 Required CI와 fixed-head 독립 Review 결과를 보고 판단합니다. (되돌리기: 병합 전이라 해당 없음)
+- Source Merge: 막힘. Required CI와 fixed-head 독립 Review가 NOT_RUN이라 병합 승인을 아직 요청할 수 없다. 두 결과가 끝난 뒤 기존 Owner Merge Gate 승인을 따로 요청한다. (되돌리기: 병합 전이라 해당 없음)
 
 ## 🟡 2~3. 다음 순서
 | # | 할 일 | 상태·누가 |
@@ -24,4 +24,4 @@
 - 정본 advisory checker: NOT_RUN. 이 예시는 정본 보고서가 아니다.
 
 ---
-지금 정하실 것은 2개입니다. 원격 publication 승인 여부와 Source Merge 승인 시점을 정해 주시면 진행합니다.
+지금 정하실 것은 1개입니다. 원격 publication 승인 여부를 정해 주시면 진행합니다. Source Merge 승인은 CI와 독립 Review가 끝난 뒤 따로 요청합니다.

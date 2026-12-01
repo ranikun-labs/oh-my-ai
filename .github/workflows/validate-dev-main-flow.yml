@@ -112,6 +112,7 @@ jobs:
       - name: Run existing report, result and preflight regressions
         run: |
           node scripts/test-f1-report-advisory.mjs
+          node scripts/test-f1-chat-summary-blockers.mjs
           node scripts/f1-report-advisory.mjs docs/examples/f1-report-rpl119.md
           make test-result-fixtures
           make test-truthfulness-fixtures
