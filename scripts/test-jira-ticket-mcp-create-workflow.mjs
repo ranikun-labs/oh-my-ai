@@ -68,4 +68,46 @@ for (const scenario of fixture.scenarios) {
   console.log(`passed: ${scenario.id}`);
 }
 
+
+// 부모 이슈(parent) 전달 회귀: 하위 작업을 만들 때 Create 요청에 parent 키가 실제로 실려야 한다.
+// 회귀 배경: createRequest가 parent를 버려 상위 이슈 밑이 아닌 고아 이슈가 생길 수 있었다.
+{
+  const runWithParent = async (metadataOverrides) => {
+    let createRequestSeen = null;
+    let createCount = 0;
+    const adapter = createFakeJiraMcpAdapter({
+      runtime: "codex",
+      capabilities: readyCapabilities,
+      runtime_evidence: { jira_site_origin: "https://jira.example" },
+      search: () => ({ status: "none" }),
+      create: (request) => {
+        createCount += 1;
+        createRequestSeen = request;
+        return { kind: "created", key: "RPL-22", url: "https://jira.example/browse/RPL-22", project: "RPL", summary: "MCP-backed Jira Create Workflow" };
+      },
+    });
+    const report = await runJiraTicketCreateWorkflow({
+      adapter,
+      contract,
+      metadata: { ...metadata, ...metadataOverrides },
+      approval: { status: "approved", current: true },
+    });
+    return { report, createRequestSeen, createCount };
+  };
+
+  const withParent = await runWithParent({ parent: "RPL-1" });
+  assert.equal(withParent.createCount, 1, "parent 지정 Create는 정확히 1회 호출돼야 한다");
+  assert.equal(withParent.createRequestSeen.parent, "RPL-1", "Create 요청에 parent 키가 전달돼야 한다");
+
+  const withoutParent = await runWithParent({});
+  assert.equal(withoutParent.createCount, 1);
+  assert.ok(!Object.hasOwn(withoutParent.createRequestSeen, "parent"), "parent가 없으면 Create 요청에 parent 키를 만들지 않는다");
+
+  const badParent = await runWithParent({ parent: "not a key" });
+  assert.equal(badParent.createCount, 0, "잘못된 parent 키는 Create 0회여야 한다(추측 전달 금지)");
+  assert.equal(badParent.report.verification_status, "not_verifiable");
+
+  console.log("passed: parent key is passed to Create only when valid");
+}
+
 console.log("jira-ticket MCP-backed Create Workflow fixtures passed");

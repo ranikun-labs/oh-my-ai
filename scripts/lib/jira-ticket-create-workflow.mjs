@@ -222,6 +222,8 @@ function previewPayload(state, search) {
     branch: state.metadata.branch ?? null,
     pr: state.metadata.pr ?? null,
     current_head: state.metadata.current_head ?? null,
+    // 부모 이슈는 승인된 Preview에 포함돼야 승인 뒤 바뀌지 않는다. 없으면 키 자체를 만들지 않는다.
+    ...(state.metadata.parent != null ? { parent: state.metadata.parent } : {}),
     ...(state.target_mode ? { target_create: state.metadata.target_create } : {}),
     duplicate_search: search,
     reuse_candidate: search.issue ?? null,
@@ -265,6 +267,8 @@ function createRequest(snapshot) {
     project: snapshot.project, issue_type: snapshot.issue_type, summary: snapshot.contract.Summary,
     description: createDescription(snapshot), assignee: snapshot.assignee,
     priority: snapshot.priority, labels: snapshot.labels,
+    // 하위 작업은 상위 이슈 키를 실어야 상위 밑에 생긴다(work-assignment: 기존 상위 이슈 밑에 만든다).
+    ...(snapshot.parent != null ? { parent: snapshot.parent } : {}),
     ...(snapshot.target_create ? { fields: targetCreateFields(snapshot) } : {}),
   };
 }
@@ -317,6 +321,11 @@ export function beginJiraTicketCreateWorkflow(input) {
   if (state.metadata.project !== "RPL") return terminal(state, {
     verification_status: "not_verifiable", allowed_next_step: "Project를 RPL로 수정",
   });
+  if (state.metadata.parent != null && !(typeof state.metadata.parent === "string" && /^RPL-[0-9]+$/.test(state.metadata.parent))) {
+    return terminal(state, {
+      verification_status: "not_verifiable", allowed_next_step: "상위 이슈 키를 RPL-<번호> 형식으로 확인 (추측 전달 금지)",
+    });
+  }
   if (!hasCapability(state, "jira.search")) return terminal(state, {
     allowed_next_step: "Connect Jira MCP/Plugin or review the Ticket Contract manually",
   });
