@@ -1279,7 +1279,7 @@ check_work_start_consent_boundary() {
 # Skill Source가 skills/<id>에서 skills/library/<id>로 옮겨져도 노출 경로(<id>)와 설치 결과가 같은 규칙을 따르는지 본다.
 # 옛 flat 경로를 가리키는 기존 링크는 자동으로 다시 연결하지 않고 stale-source로 보고·보존해야 한다.
 check_dev_main_flow_moved_source() {
-  local base home_dir clone agents_dir output status
+  local base home_dir clone agents_dir claude_dir output status
 
   base="$TEMP_ROOT/dev-main-flow-moved"
   home_dir="$base/home with spaces"
@@ -1289,9 +1289,11 @@ check_dev_main_flow_moved_source() {
   cp "$REPO/setup.sh" "$clone/setup.sh"
   cp "$REPO/scripts/lib/skill-discovery.mjs" "$clone/scripts/lib/skill-discovery.mjs"
 
+  claude_dir="$base/flat claude"
   # 1. 현재 flat 트리: 기존과 같은 링크(회귀)
   agents_dir="$base/flat agents"
-  output="$(env HOME="$home_dir" AGENT_DIR="$agents_dir" "$clone/setup.sh" --install-dev-main-flow 2>&1)" \
+  claude_dir="$base/flat claude"
+  output="$(env HOME="$home_dir" CLAUDE_DIR="$claude_dir" AGENT_DIR="$agents_dir" "$clone/setup.sh" --install-dev-main-flow 2>&1)" \
     || fail "flat dev-main-flow install failed: $output"
   assert_link "$agents_dir/skills/adaptive-goal-closure" "$clone/skills/adaptive-goal-closure"
 
@@ -1299,20 +1301,22 @@ check_dev_main_flow_moved_source() {
   mkdir -p "$clone/skills/library"
   mv "$clone/skills/adaptive-goal-closure" "$clone/skills/library/adaptive-goal-closure"
   agents_dir="$base/moved agents"
-  output="$(env HOME="$home_dir" AGENT_DIR="$agents_dir" "$clone/setup.sh" --install-dev-main-flow 2>&1)" \
+  claude_dir="$base/moved claude"
+  output="$(env HOME="$home_dir" CLAUDE_DIR="$claude_dir" AGENT_DIR="$agents_dir" "$clone/setup.sh" --install-dev-main-flow 2>&1)" \
     || fail "moved-source dev-main-flow install failed: $output"
   assert_link "$agents_dir/skills/adaptive-goal-closure" "$clone/skills/library/adaptive-goal-closure"
   require_fixed "linked: adaptive-goal-closure -> $clone/skills/library/adaptive-goal-closure" "$output"
-  output="$(env HOME="$home_dir" AGENT_DIR="$agents_dir" "$clone/setup.sh" --doctor-dev-main-flow 2>&1)" \
+  output="$(env HOME="$home_dir" CLAUDE_DIR="$claude_dir" AGENT_DIR="$agents_dir" "$clone/setup.sh" --doctor-dev-main-flow 2>&1)" \
     || fail "doctor after moved install must be ready: $output"
   require_fixed "adaptive-goal-closure: ready" "$output"
 
   # 3. 옛 flat 경로 링크가 남아 있으면 stale-source로 보고하고 덮어쓰지 않는다
   agents_dir="$base/stale agents"
+  claude_dir="$base/stale claude"
   mkdir -p "$agents_dir/skills"
   ln -s "$clone/skills/adaptive-goal-closure" "$agents_dir/skills/adaptive-goal-closure"
   set +e
-  output="$(env HOME="$home_dir" AGENT_DIR="$agents_dir" "$clone/setup.sh" --install-dev-main-flow 2>&1)"
+  output="$(env HOME="$home_dir" CLAUDE_DIR="$claude_dir" AGENT_DIR="$agents_dir" "$clone/setup.sh" --install-dev-main-flow 2>&1)"
   status=$?
   set -e
   [ "$status" -eq 1 ] || fail "stale old-path link install exit was $status, expected 1"
@@ -1320,7 +1324,7 @@ check_dev_main_flow_moved_source() {
   [ "$(readlink "$agents_dir/skills/adaptive-goal-closure")" = "$clone/skills/adaptive-goal-closure" ] \
     || fail "stale old-path link was overwritten"
   set +e
-  output="$(env HOME="$home_dir" AGENT_DIR="$agents_dir" "$clone/setup.sh" --doctor-dev-main-flow 2>&1)"
+  output="$(env HOME="$home_dir" CLAUDE_DIR="$claude_dir" AGENT_DIR="$agents_dir" "$clone/setup.sh" --doctor-dev-main-flow 2>&1)"
   status=$?
   set -e
   [ "$status" -eq 1 ] || fail "doctor with stale-source exit was $status, expected 1"
@@ -1329,8 +1333,9 @@ check_dev_main_flow_moved_source() {
   # 4. 같은 이름이 flat과 library에 둘 다 있으면 Source가 모호하므로 링크를 만들지 않는다
   cp -R "$clone/skills/library/adaptive-goal-closure" "$clone/skills/adaptive-goal-closure"
   agents_dir="$base/ambiguous agents"
+  claude_dir="$base/ambiguous claude"
   set +e
-  output="$(env HOME="$home_dir" AGENT_DIR="$agents_dir" "$clone/setup.sh" --install-dev-main-flow 2>&1)"
+  output="$(env HOME="$home_dir" CLAUDE_DIR="$claude_dir" AGENT_DIR="$agents_dir" "$clone/setup.sh" --install-dev-main-flow 2>&1)"
   status=$?
   set -e
   [ "$status" -eq 1 ] || fail "ambiguous source install exit was $status, expected 1"
@@ -1345,6 +1350,8 @@ check_dev_main_flow_codex_installer() {
 
   home_dir="$TEMP_ROOT/dev-main-flow-install/home with spaces"
   agents_dir="$TEMP_ROOT/dev-main-flow-install/agents root with spaces"
+  # 외부 셸의 CLAUDE_DIR을 상속해 실제 ~/.claude를 건드리지 않도록 임시 HOME 아래로 고정한다.
+  local -x CLAUDE_DIR="$home_dir/.claude"
 
   set +e
   output="$(env HOME="$home_dir" AGENT_DIR="$agents_dir" make --no-print-directory -C "$REPO" doctor-dev-main-flow 2>&1)"
@@ -1354,17 +1361,25 @@ check_dev_main_flow_codex_installer() {
   require_fixed "dev-main-flow: missing" "$output"
   require_fixed "adaptive-goal-closure: missing" "$output"
   require_fixed "engineering-communication-ko: missing" "$output"
+  require_fixed "senior: missing" "$output"
+  require_fixed "f1: missing" "$output"
+  require_fixed "project-context: missing" "$output"
+  require_fixed "=== dev-main-flow Claude skill paths (read-only) ===" "$output"
   require_fixed "Native Skill loading/invocation: NOT_RUN" "$output"
   [ ! -e "$agents_dir" ] || fail "doctor created the Codex skills root"
+  [ ! -e "$CLAUDE_DIR" ] || fail "doctor created the Claude skills root"
 
   output="$(env HOME="$home_dir" AGENT_DIR="$agents_dir" make --no-print-directory -C "$REPO" install-dev-main-flow 2>&1)" \
     || fail "default dev-main-flow Make install failed: $output"
-  for skill_name in dev-main-flow adaptive-goal-closure engineering-communication-ko; do
+  for skill_name in dev-main-flow adaptive-goal-closure senior f1 project-context engineering-communication-ko; do
     assert_link "$agents_dir/skills/$skill_name" "$REPO/skills/$skill_name"
+    assert_link "$CLAUDE_DIR/skills/$skill_name" "$REPO/skills/$skill_name"
   done
   [ ! -e "$agents_dir/skills/handoff-prompt" ] || fail "optional Handoff Skill installed without opt-in"
   [ ! -e "$agents_dir/skills/work-record-sync" ] || fail "optional record Skill installed without opt-in"
-  [ ! -e "$home_dir/.claude" ] && [ ! -e "$home_dir/.codex" ] && [ ! -e "$home_dir/.local/bin" ] \
+  [ ! -e "$CLAUDE_DIR/skills/handoff-prompt" ] || fail "optional Handoff Skill installed for Claude without opt-in"
+  [ ! -e "$home_dir/.codex" ] && [ ! -e "$home_dir/.local/bin" ] \
+    && [ ! -e "$CLAUDE_DIR/settings.json" ] && [ ! -e "$CLAUDE_DIR/CLAUDE.md" ] && [ ! -e "$CLAUDE_DIR/agents" ] \
     || fail "dev-main-flow target performed shared Runtime or CLI installation"
   printf '%s\n' "$output" | grep -q -F -- "render-instructions.sh" \
     && fail "dev-main-flow Make target invoked instruction generation"
@@ -1379,6 +1394,9 @@ check_dev_main_flow_codex_installer() {
   output="$(env HOME="$home_dir" AGENT_DIR="$agents_dir" make --no-print-directory -C "$REPO" doctor-dev-main-flow 2>&1)" \
     || fail "doctor failed when required links were ready: $output"
   require_fixed "dev-main-flow: ready" "$output"
+  require_fixed "senior: ready" "$output"
+  require_fixed "f1: ready" "$output"
+  require_fixed "project-context: ready" "$output"
   require_fixed "handoff-prompt: not installed (optional)" "$output"
   require_fixed "Native Skill loading/invocation: NOT_RUN" "$output"
 
@@ -1482,7 +1500,57 @@ check_dev_main_flow_codex_installer() {
   require_fixed "work-record-sync source is missing" "$output"
   assert_link "$target_root/skills/dev-main-flow" "$clone/skills/dev-main-flow"
   [ ! -e "$target_root/skills/work-record-sync" ] || fail "missing optional source created a target link"
-  echo "passed: Codex dev-main-flow opt-in install, doctor, dry-run, and conflict preservation"
+  echo "passed: Codex and Claude dev-main-flow Core install, doctor, dry-run, and conflict preservation"
+}
+
+check_dev_main_flow_claude_side() {
+  local base home_dir agents_dir claude_dir output status external
+
+  base="$TEMP_ROOT/dev-main-flow-claude"
+  home_dir="$base/home with spaces"
+  agents_dir="$base/agents"
+  claude_dir="$home_dir/.claude"
+  local -x CLAUDE_DIR="$claude_dir"
+
+  # dry-run: Claude 쪽도 아무것도 만들지 않는다
+  output="$(env HOME="$home_dir" AGENT_DIR="$agents_dir" "$REPO/setup.sh" --install-dev-main-flow --dry-run 2>&1)" \
+    || fail "Claude-side dry-run failed: $output"
+  require_fixed "--- Claude: $claude_dir/skills" "$output"
+  require_fixed "DRY-RUN: would link $claude_dir/skills/senior" "$output"
+  [ ! -e "$base" ] || fail "dry-run created the Codex or Claude skills root"
+
+  # 사용자 디렉터리 충돌(senior)은 보존하고, 나머지 Core 링크는 독립적으로 만든다
+  mkdir -p "$claude_dir/skills/senior"
+  printf '%s\n' "user content" >"$claude_dir/skills/senior/keep.txt"
+  set +e
+  output="$(env HOME="$home_dir" AGENT_DIR="$agents_dir" "$REPO/setup.sh" --install-dev-main-flow 2>&1)"
+  status=$?
+  set -e
+  [ "$status" -eq 1 ] || fail "Claude senior conflict install exit was $status, expected 1"
+  require_fixed "conflict: senior target is conflict: existing directory; preserving it" "$output"
+  [ "$(cat "$claude_dir/skills/senior/keep.txt")" = "user content" ] || fail "Claude user Skill directory was changed"
+  assert_link "$claude_dir/skills/f1" "$REPO/skills/f1"
+  assert_link "$agents_dir/skills/senior" "$REPO/skills/senior"
+  set +e
+  output="$(env HOME="$home_dir" AGENT_DIR="$agents_dir" "$REPO/setup.sh" --doctor-dev-main-flow 2>&1)"
+  status=$?
+  set -e
+  [ "$status" -eq 1 ] || fail "doctor with Claude conflict exit was $status, expected 1"
+  require_fixed "senior: conflict: existing directory" "$output"
+
+  # Claude skills 루트가 symlink이면 Claude 쪽만 차단하고 Codex 쪽은 계속 설치한다
+  external="$base/external claude root"
+  mkdir -p "$external" "$base/symlink-home"
+  ln -s "$external" "$base/symlink-home/.claude"
+  set +e
+  output="$(env HOME="$base/symlink-home" CLAUDE_DIR="$base/symlink-home/.claude" AGENT_DIR="$base/symlink-agents" "$REPO/setup.sh" --install-dev-main-flow 2>&1)"
+  status=$?
+  set -e
+  [ "$status" -eq 1 ] || fail "symlinked Claude root install exit was $status, expected 1"
+  require_fixed "blocked: dev-main-flow target root is unsafe" "$output"
+  [ ! -e "$external/skills" ] || fail "installer traversed a symlinked Claude root"
+  assert_link "$base/symlink-agents/skills/dev-main-flow" "$REPO/skills/dev-main-flow"
+  echo "passed: Claude-side dev-main-flow dry-run, conflict preservation, and unsafe-root isolation"
 }
 
 require_file "setup.sh"
@@ -1561,6 +1629,7 @@ check_legacy_dir_link_warning() {
 if [ "${1:-}" = "--dev-main-flow-only" ]; then
   run_isolated_check check_dev_main_flow_codex_installer
   run_isolated_check check_dev_main_flow_moved_source
+  run_isolated_check check_dev_main_flow_claude_side
   echo "dev-main-flow install fixtures passed"
   exit 0
 fi
@@ -1595,5 +1664,8 @@ run_isolated_check check_work_start_skill_moved_source
 run_isolated_check check_work_start_consent_boundary
 run_isolated_check check_skill_doctor_per_skill
 run_isolated_check check_legacy_dir_link_warning
+run_isolated_check check_dev_main_flow_codex_installer
+run_isolated_check check_dev_main_flow_moved_source
+run_isolated_check check_dev_main_flow_claude_side
 
 echo "all install fixtures passed"

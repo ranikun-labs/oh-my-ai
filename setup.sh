@@ -648,24 +648,32 @@ install_shared() {
   say "Codex trust: unverified — review the installed hook in Codex /hooks before relying on execution."
 }
 
+# Core Skill 집합. Codex(~/.agents/skills)와 Claude(~/.claude/skills) 양쪽에 같은 정책으로 연결한다.
+# work-start는 install-shared가 양 런타임에 이미 연결하므로 여기서 다루지 않는다.
+DEV_MAIN_CORE_SKILLS="dev-main-flow adaptive-goal-closure senior f1 project-context engineering-communication-ko"
+DEV_MAIN_CORE_FAILURES=0
+
 dev_main_flow_root_status() {
-  if [ -L "$AGENT_DIR" ]; then
-    printf '%s\n' "conflict: AGENT_DIR is a symlink ($AGENT_DIR)"
-  elif [ -e "$AGENT_DIR" ] && [ ! -d "$AGENT_DIR" ]; then
-    printf '%s\n' "conflict: AGENT_DIR is not a directory ($AGENT_DIR)"
-  elif [ -L "$AGENT_DIR/skills" ]; then
-    printf '%s\n' "conflict: skills path is a symlink ($AGENT_DIR/skills)"
-  elif [ -e "$AGENT_DIR/skills" ] && [ ! -d "$AGENT_DIR/skills" ]; then
-    printf '%s\n' "conflict: skills path is not a directory ($AGENT_DIR/skills)"
+  base_dir="$1"
+  if [ -L "$base_dir" ]; then
+    printf '%s\n' "conflict: root is a symlink ($base_dir)"
+  elif [ -e "$base_dir" ] && [ ! -d "$base_dir" ]; then
+    printf '%s\n' "conflict: root is not a directory ($base_dir)"
+  elif [ -L "$base_dir/skills" ]; then
+    printf '%s\n' "conflict: skills path is a symlink ($base_dir/skills)"
+  elif [ -e "$base_dir/skills" ] && [ ! -d "$base_dir/skills" ]; then
+    printf '%s\n' "conflict: skills path is not a directory ($base_dir/skills)"
   else
     printf '%s\n' "safe"
   fi
 }
 
+# 인자: <runtime 루트 디렉터리> <skill 이름>
 dev_main_flow_skill_status() {
-  skill_name="$1"
-  target_path="$AGENT_DIR/skills/$skill_name"
-  root_status="$(dev_main_flow_root_status)"
+  base_dir="$1"
+  skill_name="$2"
+  target_path="$base_dir/skills/$skill_name"
+  root_status="$(dev_main_flow_root_status "$base_dir")"
   source_path=""
   if [ "$root_status" = "safe" ]; then
     source_path="$(resolve_skill_source "$skill_name" 2>/dev/null)" || source_path=""
@@ -696,29 +704,36 @@ dev_main_flow_skill_status() {
   fi
 }
 
-dev_main_flow_doctor() {
-  local root_status skill_name status source_path target_path core_failures
-  core_failures=0
-  say "=== dev-main-flow Codex skill paths (read-only) ==="
-  root_status="$(dev_main_flow_root_status)"
+# 인자: <표시 라벨> <runtime 루트 디렉터리>
+dev_main_flow_doctor_runtime() {
+  label="$1"
+  base_dir="$2"
+  say "=== dev-main-flow $label skill paths (read-only) ==="
+  root_status="$(dev_main_flow_root_status "$base_dir")"
   if [ "$root_status" = "safe" ]; then
-    say "Codex skills root: safe ($AGENT_DIR/skills)"
+    say "$label skills root: safe ($base_dir/skills)"
   else
-    say "Codex skills root: $root_status"
+    say "$label skills root: $root_status"
   fi
 
   say "Core skills (required for this install):"
-  for skill_name in dev-main-flow adaptive-goal-closure engineering-communication-ko; do
-    status="$(dev_main_flow_skill_status "$skill_name")"
+  for skill_name in $DEV_MAIN_CORE_SKILLS; do
+    status="$(dev_main_flow_skill_status "$base_dir" "$skill_name")"
     say "  $skill_name: $status"
     if [ "$status" != "ready" ]; then
-      core_failures=$((core_failures + 1))
+      DEV_MAIN_CORE_FAILURES=$((DEV_MAIN_CORE_FAILURES + 1))
     fi
   done
+}
 
-  say "Optional skills (reported separately; install only when selected):"
+dev_main_flow_doctor() {
+  DEV_MAIN_CORE_FAILURES=0
+  dev_main_flow_doctor_runtime "Codex" "$AGENT_DIR"
+  dev_main_flow_doctor_runtime "Claude" "$CLAUDE_DIR"
+
+  say "Optional skills (Codex only; reported separately; install only when selected):"
   for skill_name in handoff-prompt work-record-sync spec-to-implementation; do
-    status="$(dev_main_flow_skill_status "$skill_name")"
+    status="$(dev_main_flow_skill_status "$AGENT_DIR" "$skill_name")"
     if [ "$status" = "missing" ]; then
       status="not installed (optional)"
     fi
@@ -726,17 +741,18 @@ dev_main_flow_doctor() {
   done
   say "Native Skill loading/invocation: NOT_RUN (filesystem links do not prove runtime discovery or execution)"
 
-  if [ "$core_failures" -gt 0 ]; then
+  if [ "$DEV_MAIN_CORE_FAILURES" -gt 0 ]; then
     return 1
   fi
 }
 
+# 인자: <runtime 루트 디렉터리> <skill 이름>
 dev_main_flow_install_one() {
-  local skill_name source_path target_path status root_status
-  skill_name="$1"
+  base_dir="$1"
+  skill_name="$2"
+  target_path="$base_dir/skills/$skill_name"
   source_path="$(resolve_skill_source "$skill_name" 2>/dev/null)" || source_path=""
-  target_path="$AGENT_DIR/skills/$skill_name"
-  status="$(dev_main_flow_skill_status "$skill_name")"
+  status="$(dev_main_flow_skill_status "$base_dir" "$skill_name")"
 
   if [ "$status" = "ready" ]; then
     say "ready: $skill_name already links to this source"
@@ -750,6 +766,7 @@ dev_main_flow_install_one() {
       ;;
     blocked:*)
       say "blocked: $skill_name target root is unsafe; preserving all paths"
+      say "      $status"
       INSTALL_FAILURE=1
       return 0
       ;;
@@ -778,25 +795,25 @@ dev_main_flow_install_one() {
     return 0
   fi
 
-  root_status="$(dev_main_flow_root_status)"
+  root_status="$(dev_main_flow_root_status "$base_dir")"
   if [ "$root_status" != "safe" ]; then
     say "blocked: install root changed before linking $skill_name ($root_status)"
     INSTALL_FAILURE=1
     return 0
   fi
-  if ! mkdir -p "$AGENT_DIR/skills"; then
-    say "failed: could not create $AGENT_DIR/skills; no link created for $skill_name"
+  if ! mkdir -p "$base_dir/skills"; then
+    say "failed: could not create $base_dir/skills; no link created for $skill_name"
     INSTALL_FAILURE=1
     return 0
   fi
-  root_status="$(dev_main_flow_root_status)"
+  root_status="$(dev_main_flow_root_status "$base_dir")"
   if [ "$root_status" != "safe" ]; then
     say "blocked: install root changed while preparing $skill_name ($root_status)"
     INSTALL_FAILURE=1
     return 0
   fi
   if ln -s "$source_path" "$target_path"; then
-    status="$(dev_main_flow_skill_status "$skill_name")"
+    status="$(dev_main_flow_skill_status "$base_dir" "$skill_name")"
     if [ "$status" = "ready" ]; then
       say "linked: $skill_name -> $source_path"
     else
@@ -804,7 +821,7 @@ dev_main_flow_install_one() {
       INSTALL_FAILURE=1
     fi
   else
-    status="$(dev_main_flow_skill_status "$skill_name")"
+    status="$(dev_main_flow_skill_status "$base_dir" "$skill_name")"
     say "conflict: could not create $target_path ($status); existing paths preserved"
     INSTALL_FAILURE=1
   fi
@@ -812,23 +829,28 @@ dev_main_flow_install_one() {
 
 install_dev_main_flow() {
   local skill_name
-  say "=== install-dev-main-flow for Codex (explicit opt-in; non-destructive) ==="
-  say "Target: $AGENT_DIR/skills (no hooks, settings, Runtime discovery, or other installation)"
-  say "Core: dev-main-flow, adaptive-goal-closure, engineering-communication-ko"
-  say "Optional selection: handoff-prompt=$DEV_MAIN_WITH_HANDOFF, work-record-sync=$DEV_MAIN_WITH_RECORD_SYNC, spec-to-implementation=$DEV_MAIN_WITH_SPEC"
+  say "=== install-dev-main-flow for Codex and Claude (explicit opt-in; non-destructive) ==="
+  say "Targets: Codex $AGENT_DIR/skills, Claude $CLAUDE_DIR/skills (no hooks, settings, Runtime discovery, or other installation)"
+  say "Core: $DEV_MAIN_CORE_SKILLS"
+  say "Optional selection (Codex only): handoff-prompt=$DEV_MAIN_WITH_HANDOFF, work-record-sync=$DEV_MAIN_WITH_RECORD_SYNC, spec-to-implementation=$DEV_MAIN_WITH_SPEC"
   INSTALL_FAILURE=0
 
-  for skill_name in dev-main-flow adaptive-goal-closure engineering-communication-ko; do
-    dev_main_flow_install_one "$skill_name"
+  say "--- Codex: $AGENT_DIR/skills"
+  for skill_name in $DEV_MAIN_CORE_SKILLS; do
+    dev_main_flow_install_one "$AGENT_DIR" "$skill_name"
+  done
+  say "--- Claude: $CLAUDE_DIR/skills"
+  for skill_name in $DEV_MAIN_CORE_SKILLS; do
+    dev_main_flow_install_one "$CLAUDE_DIR" "$skill_name"
   done
   if [ "$DEV_MAIN_WITH_HANDOFF" -eq 1 ]; then
-    dev_main_flow_install_one handoff-prompt
+    dev_main_flow_install_one "$AGENT_DIR" handoff-prompt
   fi
   if [ "$DEV_MAIN_WITH_RECORD_SYNC" -eq 1 ]; then
-    dev_main_flow_install_one work-record-sync
+    dev_main_flow_install_one "$AGENT_DIR" work-record-sync
   fi
   if [ "$DEV_MAIN_WITH_SPEC" -eq 1 ]; then
-    dev_main_flow_install_one spec-to-implementation
+    dev_main_flow_install_one "$AGENT_DIR" spec-to-implementation
   fi
 
   say "Native Skill loading/invocation: NOT_RUN"

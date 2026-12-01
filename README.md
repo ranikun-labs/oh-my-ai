@@ -65,8 +65,10 @@ make doctor-strict
 
 ### Opt-in Codex workflow Skills
 
-These targets only link the three core workflow Skills into
-`${AGENT_DIR:-$HOME/.agents}/skills`; they do not run the shared installer,
+These targets only link the core workflow Skills (`dev-main-flow`,
+`adaptive-goal-closure`, `senior`, `f1`, `project-context`,
+`engineering-communication-ko`) into both `${AGENT_DIR:-$HOME/.agents}/skills`
+(Codex) and `${CLAUDE_DIR:-$HOME/.claude}/skills` (Claude); they do not run the shared installer,
 generate instructions, change hooks/settings, or prove that Codex loaded or
 invoked a Skill. The doctor is read-only and returns a nonzero status when a
 core source link is not ready.
@@ -635,6 +637,7 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
 1. 레포 위치 확인: 이미 clone되어 있으면 그 경로로 `cd`한다. 없으면 [Quick Start](#quick-start)의 clone 명령을 쓴다.
 2. 읽기 전용 점검: `make doctor`. 기존 스킬·설정·훅을 바꾸지 않는다. 충돌(`conflict`), 손상(`incomplete`), 기존 로컬 Skill 이름 충돌을 먼저 확인한다.
 3. 설치: `make install-shared`. 비대화형으로 끝나며 입력을 요구하지 않는다. 관리 Hook만 기존 settings/hooks에 additive merge하고 `work-start`만 개별 링크한다.
+   이어서 `make install-dev-main-flow`를 실행한다. Core Skill(`dev-main-flow`, `adaptive-goal-closure`, `senior`, `f1`, `project-context`, `engineering-communication-ko`)을 Claude(`~/.claude/skills`)와 Codex(`~/.agents/skills`) 양쪽에 같은 정책으로 링크한다. 먼저 `make doctor-dev-main-flow`(읽기 전용)나 `make install-dev-main-flow DRY_RUN=1`로 확인할 수 있다.
 4. 검증: `make doctor-strict`(실패 시 nonzero 종료), 아래 "검증" 절.
 
 **환경별 방법**
@@ -643,7 +646,7 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
 |------|------|
 | 로컬 / WSL | 위 공통 순서를 그대로 실행한다. 링크 대상은 `~/.claude`, `~/.codex`, `~/.agents`, `~/.local/bin`이다. |
 | Claude 클라우드 세션 | 환경 설정의 setup script에 아래 명령을 넣는다. setup script는 root로, 세션 레포를 clone한 뒤 실행된다. 레포 디렉터리명은 환경마다 다르므로 상대 경로를 쓴다. |
-| Codex | `make install-shared`가 Codex 쪽 hook과 `work-start`를 연결한다. Codex trust는 자동 승인되지 않으므로 Codex `/hooks`에서 직접 확인한다. workflow Skill 3개를 `$HOME/.agents/skills`에 따로 연결하는 옵트인은 `make install-dev-main-flow`이며, 먼저 `make doctor-dev-main-flow`(읽기 전용)로 상태를 본다. |
+| Codex | `make install-shared`가 Codex 쪽 hook과 `work-start`를 연결한다. Codex trust는 자동 승인되지 않으므로 Codex `/hooks`에서 직접 확인한다. Core Skill을 `$HOME/.agents/skills`에 연결하는 옵트인은 `make install-dev-main-flow`이며, 먼저 `make doctor-dev-main-flow`(읽기 전용)로 상태를 본다. 같은 명령이 Claude 쪽 `$HOME/.claude/skills`에도 Core Skill을 연결한다. |
 
 클라우드 setup script 예시(레포 디렉터리명 `oh-my-ai`를 가정):
 
