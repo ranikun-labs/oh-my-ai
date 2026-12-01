@@ -11,6 +11,7 @@ import {
   checkpointStatus,
   resolveCheckpoint,
   verifyCheckpointSource,
+  verifyRecordedCheckpointSource,
   withSourceEvidence,
 } from "./lib/context-checkpoint-state.mjs";
 import { rememberWorkStartExecution } from "./lib/work-start-execution-state.mjs";
@@ -321,17 +322,25 @@ function runContextCheckpoint(args) {
     && onlyOptions(args.slice(1), ["--json"])
   ) {
     result = checkpointHandoffPreflight({ cwd: process.cwd(), env: process.env });
-  } else if (action === "handoff-preflight" && args[1] === "--evidence-stdin" &&
+  } else if (action === "handoff-preflight" &&
+      ["--evidence-stdin", "--recorded-source"].includes(args[1]) &&
       args[2] === "--base-ref" && args[3] &&
       (args.length === 4 || (args.length === 5 && args[4] === "--json"))) {
-    let evidence;
-    try {
-      evidence = JSON.parse(readBoundedStdin(64 * 1024));
-    } catch {
-      // Missing, malformed or oversized evidence must not be reused.
+    // The reference is the source recorded by the last checkpoint resolution. Stdin
+    // evidence is only an assertion and must equal that record.
+    let evidence = null;
+    if (args[1] === "--evidence-stdin") {
+      try {
+        const parsed = JSON.parse(readBoundedStdin(64 * 1024));
+        // JSON null must not read as "no evidence": it fails closed like malformed input.
+        evidence = parsed === null ? undefined : parsed;
+      } catch {
+        evidence = undefined;
+      }
     }
     const cwd = process.cwd();
-    const sourceEvidence = verifyCheckpointSource({ cwd, baseRef: args[3], evidence });
+    const recorded = checkpointStatus({ cwd, env: process.env }).source_identity ?? null;
+    const sourceEvidence = verifyRecordedCheckpointSource({ cwd, baseRef: args[3], recorded, evidence });
     result = withSourceEvidence(checkpointHandoffPreflight({ cwd, env: process.env }), sourceEvidence);
   } else if (action === "resolve") {
     const resolution = args[1] || "";
@@ -430,7 +439,7 @@ function writeContextCheckpointText(action, result) {
 
 function contextCheckpointUsage() {
   process.stderr.write("usage: oh-my-ai context-checkpoint status [--json]\n");
-  process.stderr.write("       oh-my-ai context-checkpoint handoff-preflight [--evidence-stdin --base-ref <local-ref>] [--json]\n");
+  process.stderr.write("       oh-my-ai context-checkpoint handoff-preflight [--recorded-source | --evidence-stdin] --base-ref <local-ref> [--json]\n");
   process.stderr.write("       oh-my-ai context-checkpoint resolve checkpointed --promotion-source <sanitized-ref> [--epoch <opaque-epoch-id>] [--evidence-stdin --base-ref <local-ref>] [--json]\n");
   process.stderr.write("       oh-my-ai context-checkpoint resolve no-update [--epoch <opaque-epoch-id>] [--evidence-stdin --base-ref <local-ref>] [--json]\n");
   process.exit(2);
