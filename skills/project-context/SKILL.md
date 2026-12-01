@@ -191,10 +191,10 @@ Guard 상태를 unresolved로 유지한다.
 고정 Git 근거를 재사용하기 전 기존 체크포인트의 `base`, `head`, `tree` 전체 SHA를 담은 JSON을 다음 읽기 전용 사전 점검에 전달할 수 있다. `--base-ref`에는 현재 목적에 맞는 로컬 브랜치 또는 원격 추적 ref를 지정한다.
 
 ```bash
-oh-my-ai context-checkpoint handoff-preflight --evidence-stdin --base-ref refs/remotes/origin/master --json < checkpoint.json
+oh-my-ai context-checkpoint handoff-preflight --recorded-source --base-ref refs/remotes/origin/master --json
 ```
 
-`LOCAL_SOURCE_MATCH`일 때만 `reuse_eligible: true`다. `NOT_REUSABLE`이면 `reuse_eligible: false`, `allow_handoff: false`, `hard_block: true`가 되어 Handoff가 막히고 해당 근거는 재사용하지 않는다. 같은 옵션으로 `resolve checkpointed|no-update`에 `--evidence-stdin --base-ref <local-ref>`를 주면, 근거가 `NOT_REUSABLE`일 때 체크포인트 해결을 상태 기록 전에 거부한다(`reason_code: source_evidence_not_reusable`). 근거 옵션을 생략하면 검증이 없으므로 기존 동작(advisory, 해결 허용)이 유지된다.
+`LOCAL_SOURCE_MATCH`일 때만 `reuse_eligible: true`다. `NOT_REUSABLE`이면 `reuse_eligible: false`, `allow_handoff: false`, `hard_block: true`가 되어 Handoff가 막히고 해당 근거는 재사용하지 않는다. 재사용 판정(`handoff-preflight`)의 기준값은 마지막 해결 때 기록된 source다. 현재 Git 상태로 기준을 다시 만들지 않는다. `--evidence-stdin`은 호출자의 주장일 뿐이며 기록된 값과 같아야 한다(`evidence_mismatch`). 기록이 없으면 `checkpoint_source_not_recorded`로 재사용을 주장하지 않고 Handoff는 advisory로 유지된다. Source 기록은 `resolve checkpointed|no-update --evidence-stdin --base-ref <local-ref>`로 한다. 근거가 `NOT_REUSABLE`이면 상태 기록 전에 해결을 거부한다(`reason_code: source_evidence_not_reusable`). 근거 옵션을 생략한 해결은 source를 기록하지 않는다.
 
 Git이 일부 경로의 변경을 숨길 수 있는 index 설정(`assume-unchanged`, `skip-worktree`)은 확인 불가로 거부한다. Git 명령이 시간 초과되면 `git_timeout`, 출력 한도를 넘으면 `git_output_limit`, 그 밖의 실패는 `git_unavailable`·`git_failed`로 구분해 보고하며 모두 거부한다. 출력 한도는 64 MiB다.
 
