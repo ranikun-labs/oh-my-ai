@@ -198,6 +198,37 @@ hook_context="$(printf '%s' "$hook_json" | json_field hookSpecificOutput.additio
   || fail "FX-RT-041: F1 advisory status disagrees with the displayed candidates"
 echo "passed: FX-RT-041-filtered-f1-advisory-status"
 
+# RPL-195: everyday Tech Hive phrasing must surface the tech-hive candidate,
+# while generic F1 requests and quoted command mentions must not.
+assert_tech_hive_candidate() {
+  local fixture_id="$1"
+  local task="$2"
+  local expected="$3"
+  local json actual
+  for consumer in work prompt; do
+    if [ "$consumer" = "work" ]; then
+      json="$(run_work_start_consumer "$real_index" "$task")"
+    else
+      json="$(run_prompt_consumer "$real_index" "$task")"
+    fi
+    actual="$(printf '%s' "$json" | node -e '
+      const input = JSON.parse(require("fs").readFileSync(0, "utf8"));
+      process.stdout.write((input.skill_candidates || []).some(c => c.name === "tech-hive") ? "yes" : "no");
+    ')"
+    [ "$actual" = "$expected" ] || fail "$fixture_id ($consumer): tech-hive candidate expected=$expected actual=$actual for: $task"
+  done
+}
+assert_tech_hive_candidate "FX-RT-050" "테크하이브 스킬 써서 정리해줘" yes
+assert_tech_hive_candidate "FX-RT-050" "Tech Hive 스킬로 이 라이브러리 정리해줘" yes
+assert_tech_hive_candidate "FX-RT-050" "이 기술 테크하이브에 정리" yes
+assert_tech_hive_candidate "FX-RT-050" "이 기술 Tech Hive에 정리해줘" yes
+assert_tech_hive_candidate "FX-RT-050" "/tech-hive" yes
+assert_tech_hive_candidate "FX-RT-051" "F1로 핵심정리해줘" no
+assert_tech_hive_candidate "FX-RT-051" "https://github.com/example/tool 정리해줘" no
+assert_tech_hive_candidate "FX-RT-051" '"/tech-hive" 라는 명령은 뭐야?' no
+assert_tech_hive_candidate "FX-RT-051" '`테크하이브 스킬 사용`이라고 쓰면 어떻게 돼?' no
+echo "passed: FX-RT-050/051-tech-hive-natural-language-trigger"
+
 node scripts/test-agent-return-routing.mjs
 
 echo "all routing fixtures passed"

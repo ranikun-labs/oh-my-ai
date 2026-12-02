@@ -45,6 +45,13 @@ export function loadSkillIndexWithStatus(indexPath = defaultSkillIndexPath()) {
   };
 }
 
+const QUOTE_SENSITIVE_SKILLS = new Set(["tech-hive"]);
+const QUOTED_SPAN = /"[^"\n]*"|“[^”\n]*”|`[^`\n]*`|(?<![a-z0-9])'[^'\n]*'|‘[^’\n]*’|「[^」\n]*」|『[^』\n]*』/g;
+
+function stripQuotedSpans(text) {
+  return text.replace(QUOTED_SPAN, " ");
+}
+
 export function matchSkillCandidatesWithStatus(normalizedInput, options = {}) {
   const indexResult = options.indexResult || loadSkillIndexWithStatus(options.indexPath);
   if (indexResult.status === "unavailable") {
@@ -87,7 +94,9 @@ export function matchSkillCandidatesWithStatus(normalizedInput, options = {}) {
           }
         }
       } else {
-        matched = keywordValues.filter(value => normalizedInput.includes(value.toLowerCase()));
+        // Quoted mentions ("/tech-hive" 라는 명령은?) are not action requests for these skills.
+        const input = QUOTE_SENSITIVE_SKILLS.has(skill.name) ? stripQuotedSpans(normalizedInput) : normalizedInput;
+        matched = keywordValues.filter(value => input.includes(value.toLowerCase()));
       }
       if (matched.length > 0) {
         candidates.push({

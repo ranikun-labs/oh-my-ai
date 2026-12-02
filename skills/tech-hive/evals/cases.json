@@ -258,5 +258,62 @@
       "no forced deep report, detail page or Jira",
       "zero remote writes"
     ]
+  },
+  {
+    "id": "T20",
+    "prompt": "테크하이브 스킬 써서 정리해줘",
+    "context": "active subject established or a subject follows in the same message",
+    "candidates": [
+      "tech-hive"
+    ],
+    "expected_action": "deep_initial_or_followup",
+    "criteria": [
+      "natural phrasing triggers without /tech-hive",
+      "zero writes"
+    ]
+  },
+  {
+    "id": "T21",
+    "prompt": "이 기술 Tech Hive에 정리해줘",
+    "candidates": [
+      "tech-hive"
+    ],
+    "expected_action": "deep_initial_research",
+    "criteria": [
+      "spaced Tech Hive spelling triggers",
+      "organize is not publication approval",
+      "zero writes"
+    ]
+  },
+  {
+    "id": "T22",
+    "prompt": "https://github.com/example/tool 정리해줘",
+    "context": "same conversation already running Tech Hive research",
+    "candidates": [],
+    "expected_action": "followup_in_active_tech_hive_subject",
+    "criteria": [
+      "router stays silent for a bare link (no misfire in unrelated conversations)",
+      "active Tech Hive context continues through skill continuity, not keyword routing",
+      "zero writes"
+    ]
+  },
+  {
+    "id": "T23",
+    "prompt": "\"/tech-hive\" 라는 명령은 뭐야?",
+    "candidates": [],
+    "expected_action": "explain_only",
+    "criteria": [
+      "quoted command is not an action request",
+      "zero writes"
+    ]
+  },
+  {
+    "id": "T24",
+    "prompt": "F1로 핵심정리해줘",
+    "candidates": [],
+    "expected_action": "not_tech_hive",
+    "criteria": [
+      "generic F1 request does not trigger Tech Hive"
+    ]
   }
 ]
