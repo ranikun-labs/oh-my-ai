@@ -600,6 +600,10 @@ BASH
   for artifact in "$path_a" "$path_b"; do
     [ "$(sed -n 's/^- handoff_ref: //p' "$sandbox/product/$artifact/handoff-candidate.md")" = "handoff-${artifact##*/}" ] \
       || fail "concurrent Work-start produced an unexpected handoff_ref for $artifact"
+    # Scratch files must not leak into the Candidate directory (no fixed-name .tmp or .head leftovers).
+    if find "$sandbox/product/$artifact" -maxdepth 1 \( -name '.*.tmp*' -o -name '*.head' \) | grep -q .; then
+      fail "concurrent Work-start left scratch files in $artifact"
+    fi
   done
   echo "passed: concurrent Work-start preserves separate Candidates and handoff references"
 }
@@ -729,7 +733,7 @@ make_isolated_bin() {
   done
 }
 
-WORK_START_BASE_TOOLS=(bash date sed awk find cut sort head wc tr mkdir mv rm cat basename dirname readlink git xargs uname)
+WORK_START_BASE_TOOLS=(bash date sed awk find cut sort head wc tr mkdir mktemp mv rm cat basename dirname readlink git xargs uname)
 
 manifest_field() {
   local field="$1"
