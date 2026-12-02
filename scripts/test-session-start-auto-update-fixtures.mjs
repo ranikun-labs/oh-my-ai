@@ -8,6 +8,8 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   AUTO_UPDATE_THROTTLE_MS,
+  CANONICAL_REMOTE,
+  normalizeRemoteUrl,
   runSessionStartAutoUpdate,
 } from "./lib/session-start-auto-update.mjs";
 
@@ -41,7 +43,7 @@ let fixtureCount = 0;
  */
 const CANONICAL_ORIGIN = "https://github.com/ranikun-labs/oh-my-ai.git";
 
-function makeFixture(label, { markers = true, origin = CANONICAL_ORIGIN } = {}) {
+function makeFixture(label, { markers = true, origin } = {}) {
   const root = path.join(tempRoot, `${++fixtureCount}-${label}`);
   const remote = path.join(root, "remote.git");
   const seed = path.join(root, "seed");
@@ -65,15 +67,16 @@ function makeFixture(label, { markers = true, origin = CANONICAL_ORIGIN } = {}) 
   git(seed, ["remote", "add", "origin", remote]);
   git(seed, ["push", "-q", "origin", "main"]);
   git(root, ["clone", "-q", remote, clone]);
-  if (origin) {
-    // 원격 표시 주소(origin URL)는 그대로 두고, 실제 fetch만 로컬 bare 저장소로 우회한다.
-    git(clone, ["config", "remote.origin.url", origin]);
-    git(clone, ["config", `url.${remote}.insteadOf`, origin]);
-  }
+  // 정식 원격 주소를 흉내 내지 않는다. 로컬 bare 저장소를 file:// 주소로 직접 가리키고,
+  // 테스트에서는 그 주소를 정식 원격(canonicalOrigin)으로 넘겨 정체성 판정을 실제 fetch 주소 기준으로 검증한다.
+  const fileOrigin = `file://${remote}`;
+  const originUrl = origin === undefined ? fileOrigin : origin;
+  if (originUrl !== null) git(clone, ["config", "remote.origin.url", originUrl]);
   fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
   fs.symlinkSync(path.join(clone, "claude", "CLAUDE.md"), path.join(home, ".claude", "CLAUDE.md"));
   return {
     root, remote, seed, clone, home, stateHome,
+    origin: fileOrigin,
     stamp: path.join(stateHome, "oh-my-ai", "auto-update-last-attempt"),
     env(extra = {}) {
       return { HOME: home, XDG_STATE_HOME: stateHome, OH_MY_AI_AUTO_UPDATE: "1", ...extra };
@@ -109,7 +112,7 @@ test("unrelated repository behind its remote: never fetched or updated", () => {
   const f = makeFixture("unrelated", { markers: false });
   advanceRemote(f);
   const before = head(f);
-  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin });
   assert.equal(out.applied, false);
   assert.equal(out.message, "");
   assert.equal(head(f), before);
@@ -121,25 +124,22 @@ test("same marker files but another GitHub remote: never fetched or updated", ()
   const f = makeFixture("other-remote", { origin: "https://github.com/someone-else/oh-my-ai.git" });
   advanceRemote(f);
   const before = head(f);
-  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin });
   assert.equal(out.applied, false);
   assert.equal(out.message, "");
   assert.equal(head(f), before);
   assert.equal(fs.existsSync(f.stamp), false);
 });
 
-test("canonical origin in other spellings (credentials, ssh, case, no .git): still updates", () => {
-  for (const [name, origin] of [
-    ["token", "https://x-access-token:secret@github.com/ranikun-labs/oh-my-ai.git"],
-    ["ssh-scp", "git@github.com:ranikun-labs/oh-my-ai.git"],
-    ["ssh-url", "ssh://git@github.com/ranikun-labs/oh-my-ai"],
-    ["case", "https://GitHub.com/RaniKun-Labs/OH-MY-AI/"],
+test("canonical origin spellings normalize to the canonical identity (credentials, ssh, case, no .git)", () => {
+  for (const origin of [
+    "https://x-access-token:secret@github.com/ranikun-labs/oh-my-ai.git",
+    "git@github.com:ranikun-labs/oh-my-ai.git",
+    "ssh://git@github.com/ranikun-labs/oh-my-ai",
+    "https://GitHub.com/RaniKun-Labs/OH-MY-AI/",
+    CANONICAL_ORIGIN,
   ]) {
-    const f = makeFixture(`origin-${name}`, { origin });
-    const target = advanceRemote(f);
-    const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
-    assert.equal(out.applied, true, `origin spelling ${name} should be accepted`);
-    assert.equal(head(f), target);
+    assert.equal(normalizeRemoteUrl(origin), CANONICAL_REMOTE, origin);
   }
 });
 
@@ -153,17 +153,44 @@ test("look-alike origins (fork, suffix, other host, other owner): never updated"
     const f = makeFixture(`lookalike-${name}`, { origin });
     advanceRemote(f);
     const before = head(f);
-    const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
+    const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin });
     assert.equal(out.applied, false, `origin ${name} must not be treated as oh-my-ai`);
     assert.equal(head(f), before);
   }
+});
+
+test("repro: multi-valued origin URL: the checked URL must be the one fetched", () => {
+  // 재현: origin 주소가 두 개다. git config --get 은 마지막 값(정식 GitHub 주소)을 보지만,
+  // git fetch origin 은 첫 번째 값(공격자 저장소)에서 가져온다. 확인한 주소와 실제 fetch 주소가 달라 거부해야 한다.
+  const f = makeFixture("multi-origin", { origin: null });
+  git(f.clone, ["config", "remote.origin.url", f.remote]);
+  git(f.clone, ["config", "--add", "remote.origin.url", CANONICAL_ORIGIN]);
+  advanceRemote(f);
+  const before = head(f);
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin });
+  assert.equal(out.applied, false, "ambiguous origin (multiple URLs) must be refused");
+  assert.equal(head(f), before);
+  assert.equal(fs.existsSync(f.stamp), false);
+});
+
+test("repro: insteadOf redirects the real fetch away from the displayed origin: refused", () => {
+  // 재현: 설정된 origin 은 정식 GitHub 주소로 보이지만 insteadOf 규칙이 실제 fetch 를 다른 저장소로 돌린다.
+  // 확인한 주소와 fetch 한 주소가 다르므로 갱신하지 않아야 한다.
+  const f = makeFixture("insteadof-redirect", { origin: null });
+  git(f.clone, ["config", "remote.origin.url", CANONICAL_ORIGIN]);
+  git(f.clone, ["config", `url.${f.remote}.insteadOf`, CANONICAL_ORIGIN]);
+  advanceRemote(f);
+  const before = head(f);
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
+  assert.equal(out.applied, false, "displayed origin differs from the fetched URL: must be refused");
+  assert.equal(head(f), before);
 });
 
 test("behind and clean: fast-forwards and reports one line", () => {
   const f = makeFixture("behind");
   const target = advanceRemote(f);
   const before = head(f);
-  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin });
   assert.equal(out.applied, true);
   assert.equal(head(f), target);
   assert.notEqual(head(f), before);
@@ -175,7 +202,7 @@ test("dirty working tree: skipped without fetching or stamping", () => {
   advanceRemote(f);
   const before = head(f);
   fs.writeFileSync(path.join(f.clone, "VERSION"), "local edit\n");
-  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin });
   assert.equal(out.applied, false);
   assert.equal(head(f), before);
   assert.equal(fs.existsSync(f.stamp), false);
@@ -186,7 +213,7 @@ test("untracked file counts as dirty", () => {
   advanceRemote(f);
   const before = head(f);
   fs.writeFileSync(path.join(f.clone, "notes.txt"), "scratch\n");
-  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW }).applied, false);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin }).applied, false);
   assert.equal(head(f), before);
 });
 
@@ -197,7 +224,7 @@ test("diverged history: ff-only refuses and stays silent", () => {
   git(f.clone, ["add", "."]);
   git(f.clone, ["commit", "-qm", "local commit"]);
   const before = head(f);
-  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin });
   assert.equal(out.applied, false);
   assert.equal(out.message, "");
   assert.equal(head(f), before);
@@ -207,7 +234,7 @@ test("not opted in: no fetch and no stamp", () => {
   const f = makeFixture("optout");
   advanceRemote(f);
   const before = head(f);
-  const out = runSessionStartAutoUpdate({ env: f.env({ OH_MY_AI_AUTO_UPDATE: undefined }), now: NOW });
+  const out = runSessionStartAutoUpdate({ env: f.env({ OH_MY_AI_AUTO_UPDATE: undefined }), now: NOW, canonicalOrigin: f.origin });
   assert.equal(out.applied, false);
   assert.equal(head(f), before);
   assert.equal(fs.existsSync(f.stamp), false);
@@ -217,7 +244,7 @@ test("opt-in value other than 1 is not enough", () => {
   const f = makeFixture("optvalue");
   advanceRemote(f);
   const before = head(f);
-  assert.equal(runSessionStartAutoUpdate({ env: f.env({ OH_MY_AI_AUTO_UPDATE: "true" }), now: NOW }).applied, false);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env({ OH_MY_AI_AUTO_UPDATE: "true" }), now: NOW, canonicalOrigin: f.origin }).applied, false);
   assert.equal(head(f), before);
 });
 
@@ -226,7 +253,7 @@ test("non-default branch: skipped", () => {
   advanceRemote(f);
   git(f.clone, ["checkout", "-q", "-b", "feature"]);
   const before = head(f);
-  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW }).applied, false);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin }).applied, false);
   assert.equal(head(f), before);
 });
 
@@ -235,31 +262,31 @@ test("in-progress merge: skipped", () => {
   advanceRemote(f);
   fs.writeFileSync(path.join(f.clone, ".git", "MERGE_HEAD"), `${head(f)}\n`);
   const before = head(f);
-  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW }).applied, false);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin }).applied, false);
   assert.equal(head(f), before);
 });
 
 test("throttle: second attempt within 6h skipped, allowed after window", () => {
   const f = makeFixture("throttle");
   const first = advanceRemote(f);
-  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW }).applied, true);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin }).applied, true);
   assert.equal(head(f), first);
   advanceRemote(f);
   const beforeThrottled = head(f);
-  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW + AUTO_UPDATE_THROTTLE_MS - 1 }).applied, false);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW + AUTO_UPDATE_THROTTLE_MS - 1, canonicalOrigin: f.origin }).applied, false);
   assert.equal(head(f), beforeThrottled);
-  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW + AUTO_UPDATE_THROTTLE_MS }).applied, true);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW + AUTO_UPDATE_THROTTLE_MS, canonicalOrigin: f.origin }).applied, true);
   assert.notEqual(head(f), beforeThrottled);
 });
 
 test("offline remote: silent skip, no throw, throttle still recorded", () => {
   const f = makeFixture("offline");
   advanceRemote(f);
-  // 원격 표시 주소(정체성)는 그대로 두고, fetch 대상만 존재하지 않는 경로로 바꾼다.
-  git(f.clone, ["config", "--unset", `url.${f.remote}.insteadOf`]);
-  git(f.clone, ["config", `url.${path.join(f.root, "does-not-exist.git")}.insteadOf`, CANONICAL_ORIGIN]);
+  // 정식 원격 주소가 존재하지 않는 로컬 경로로 해석되는 경우: 정체성은 맞고 fetch 만 실패해야 한다.
+  const missing = `file://${path.join(f.root, "does-not-exist.git")}`;
+  git(f.clone, ["config", "remote.origin.url", missing]);
   const before = head(f);
-  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: missing });
   assert.deepEqual(out, { applied: false, message: "" });
   assert.equal(head(f), before);
   assert.equal(fs.existsSync(f.stamp), true);
@@ -269,7 +296,7 @@ test("CI environment: never runs", () => {
   const f = makeFixture("ci");
   advanceRemote(f);
   const before = head(f);
-  assert.equal(runSessionStartAutoUpdate({ env: f.env({ CI: "true" }), now: NOW }).applied, false);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env({ CI: "true" }), now: NOW, canonicalOrigin: f.origin }).applied, false);
   assert.equal(head(f), before);
   assert.equal(fs.existsSync(f.stamp), false);
 });
@@ -280,7 +307,7 @@ test("state directory not writable: never runs", () => {
   const before = head(f);
   fs.mkdirSync(f.stateHome, { recursive: true });
   fs.writeFileSync(path.join(f.stateHome, "oh-my-ai"), "not a directory\n");
-  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW }).applied, false);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin }).applied, false);
   assert.equal(head(f), before);
 });
 
@@ -290,26 +317,23 @@ test("no ~/.claude/CLAUDE.md symlink: never runs", () => {
   fs.rmSync(path.join(f.home, ".claude", "CLAUDE.md"));
   fs.writeFileSync(path.join(f.home, ".claude", "CLAUDE.md"), "plain\n");
   const before = head(f);
-  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW }).applied, false);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin }).applied, false);
   assert.equal(head(f), before);
 });
 
-test("hook entry point: SessionStart prints the update note as systemMessage", () => {
-  const f = makeFixture("hook");
+test("hook entry point: a non-canonical checkout is never updated by the session hook", () => {
+  const f = makeFixture("hook-noncanonical");
   advanceRemote(f);
+  const before = head(f);
   const result = spawnSync(process.execPath, [path.join(repoRoot, "scripts", "oh-my-ai.mjs"), "hook", "claude", "SessionStart"], {
     input: "{}",
     encoding: "utf8",
-    env: { ...f.env(), PATH: process.env.PATH },
+    env: { ...f.env({ OH_MY_AI_AUTO_UPDATE: "1" }), PATH: process.env.PATH },
     timeout: 20000,
   });
   assert.equal(result.status, 0, result.stderr);
-  const notes = result.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line));
-  assert.ok(
-    notes.some((entry) => /oh-my-ai updated /.test(entry.systemMessage || "")),
-    `no update note in hook output: ${result.stdout}`,
-  );
-  assert.equal(head(f), git(f.remote, ["rev-parse", "main"]));
+  assert.equal(result.stdout.includes("oh-my-ai updated"), false);
+  assert.equal(head(f), before);
 });
 
 test("hook entry point: opt-out keeps the session output unchanged", () => {
