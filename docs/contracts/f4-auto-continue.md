@@ -66,6 +66,7 @@
 - runner 결과가 `FAILED`면 Attempt를 즉시 `FAILED`로 기록하고 `STOPPED / RUNNER_FAILED`로 멈춘다. 같은 sourceRevision으로는 재dispatch되지 않는다.
 - `BLOCKED`는 `BLOCKED`로 기록한다. 코드가 `WRITER_LEASE_HELD | WRITER_WORKTREE_HELD | WRITER_TASK_BOUND_ELSEWHERE`이면 `WRITER_CONFLICT`, 그 밖이면 `RUNNER_BLOCKED`로 멈춘다.
 - 그 밖의 결과는 runner 상태(`runnerStatus`)와 함께 `DISPATCHED`로 기록한다. `DISPATCHED`는 결과가 있을 때만 존재한다.
+- **명시 dispatch 순서 규칙**: 외부(Owner/운영자)가 부르는 `dispatch()`는 승인된 다른 업무의 Attempt가 `STARTING`·`DISPATCHED`·`UNKNOWN`(미정산)이면 `STOPPED / NOT_AFTER_COMPLETION`으로 멈추고 runner를 부르지 않는다 (Attempt도 만들지 않는다). 단, 그 업무 자기 Attempt가 `STARTING`이면 dispatch가 `RECOVERY_REQUIRED`를 낸다. 자동 연쇄(`onCompletion`/`resume`)는 선행 Attempt가 `COMPLETED`인 상태에서만 진행하므로 이 검사를 거치지 않는다.
 
 ## 중복 방지
 
@@ -110,6 +111,20 @@
 | 그 밖 (`CONTINUED` 정상, `STOPPED`, `REJECTED_*`) | `IGNORED / ALREADY_PROCESSED` |
 
 `CONTINUED` 이벤트의 `next` Attempt가 `DISPATCHED`(결과 있음)이고 completion이 아직 처리되지 않았다면, 호출자는 그 completion (`eventId = cli:<attemptId>`)을 `onCompletion()`에 넘긴다. runner는 다시 부르지 않는다.
+
+## B 실행 전 승인 확인
+
+`dispatch()`는 runner를 부르기 전에 Owner 승인을 확인한다. 승인 기록(`readOwnerApproval`)이 유일한 기준이며, `buildRequest`가 만든 승인 값은 믿지 않는다.
+
+- 기록된 승인이 없거나 읽기가 throw하면 `OWNER_APPROVAL_REQUIRED` (fail closed).
+- 요청의 `writerLease.ownerApproval`이 기록된 승인 (`taskId`, `worktreePath`, `revision`, `scope`)과 다르거나, `ownerApprovalRef`가 `ownerApprovalDigest(기록된 승인)`과 다르면 `OWNER_APPROVAL_MISMATCH`.
+- 기록된 `revision`이 worktree HEAD (`readWorktreeHead`)와 다르면 `OWNER_APPROVAL_STALE`. 승인이 A 이전 HEAD에 기록된 경우가 여기 해당한다.
+- 확인은 `buildRequest` 직후와 runner 호출 직전에 두 번 한다. 두 번째 확인에서 실패하면 runner를 부르지 않는다.
+- Writer 프로세스를 띄우기 직전(두 Writer lock 획득 뒤, HEAD·dirty 검사 뒤)에 `request.preStartCheck`로 승인·HEAD를 한 번 더 확인한다. 실패하거나 throw하면 `runCodexWriter`가 `OWNER_APPROVAL_CHANGED`로 BLOCKED하고 Codex를 띄우지 않으며 lock을 푼다. 엔진은 이를 `OWNER_APPROVAL_MISMATCH`로 Attempt에 기록한다.
+- 실패하면 Attempt를 `BLOCKED`로 기록하고 `code`와 `approvalRevision`(본 승인 revision)을 남긴다. `STOPPED`로 멈추며 `UNKNOWN`이 아니므로 `resume()` 대상이 아니다.
+- `OWNER_APPROVAL_*`로 `BLOCKED`된 Attempt는 **기록된 승인 revision이 저장된 `approvalRevision`과 달라졌을 때만** 재dispatch된다. 같은 revision으로는 재시도하지 않는다. 이 규칙은 `FAILED`/`BLOCKED`의 sourceRevision 규칙과 별도로 동작한다.
+
+단위 검증: `scripts/test-f4-approval-gate.mjs` (`make test-f4-approval-gate`).
 
 ## 재사용 계약
 

@@ -7,13 +7,23 @@
 import { createHash, randomUUID } from "node:crypto";
 import fsDefault from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { createF4ScopePreservingCheckpoint } from "./f4-scope-preservation-checkpoint.mjs";
+import { ownerApprovalDigest } from "./cross-runtime-codex-runner.mjs";
 
 const SOURCES = new Set(["app-server", "cli-runner"]);
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const RETRYABLE = new Set(["FAILED", "BLOCKED"]);
 const EVENT_FIELDS = ["source", "eventId", "taskId", "attemptId", "sourceRevision", "status", "prHead"];
 const SAVE_STATES = new Set(["SAVING", "SAVED"]);
+// An Attempt of another approved task in one of these states has not settled, so an explicit dispatch must wait.
+const OPEN_ATTEMPT_STATES = new Set(["STARTING", "DISPATCHED", "UNKNOWN"]);
+// Refusals from the Owner approval gate. An Attempt blocked with one of these is re-dispatched only when the
+// Owner records a different approval revision, never because the source observation changed.
+const OWNER_APPROVAL_CODES = new Set(["OWNER_APPROVAL_REQUIRED", "OWNER_APPROVAL_STALE", "OWNER_APPROVAL_MISMATCH",
+  "OWNER_APPROVAL_INVALID"]);
+const approvalFields = approval => ({ taskId: approval.taskId, worktreePath: approval.worktreePath,
+  revision: approval.revision, scope: approval.scope });
 
 const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
 const sha = value => createHash("sha256").update(value).digest("hex");
@@ -55,15 +65,56 @@ export function createContinuationLedger(stateRoot, { fs = fsDefault } = {}) {
  *   approvedScope     the Owner-approved scope (RPL-120 shape)
  *   observeSource     async ({taskId}) => refresh   trusted Jira/GitHub reader; the only way a row becomes DONE/READY
  *   buildRequest      ({taskId, attemptId, sourceRevision, checkpoint}) => runner request with writerLease
+ *   readOwnerApproval ({taskId}) => Owner-recorded approval {taskId, worktreePath, revision, scope} | null
+ *                     the source of truth for B-and-later runs; buildRequest never creates it
+ *   readWorktreeHead  ({worktreePath}) => HEAD SHA string
  *   runner            runCodexRequest (or a test double)
  *   newAttemptId      () => unique id
  *   writer            writer identity recorded in recentExecution
  */
 export function createF4AutoContinue(deps) {
   const { ledger, checkpointStore, approvedScope, observeSource, buildRequest, runner, newAttemptId } = deps;
+  const { readOwnerApproval, readWorktreeHead } = deps;
+  for (const [name, fn] of [["readOwnerApproval", readOwnerApproval], ["readWorktreeHead", readWorktreeHead]]) {
+    if (typeof fn !== "function") throw new TypeError(`createF4AutoContinue: ${name} is required`);
+  }
   const objectiveId = approvedScope.objectiveId;
   const writer = deps.writer || "codex-writer";
   const maxSteps = approvedScope.items.length;
+
+  // Owner approval gate. The Owner-recorded approval is the only source of truth; the request must carry exactly
+  // it, and its revision must still be the worktree HEAD. Any reader error fails closed as REQUIRED.
+  async function checkOwnerApproval(taskId, request) {
+    let approval;
+    try { approval = await readOwnerApproval({ taskId }); } catch { return { code: "OWNER_APPROVAL_REQUIRED", revision: null }; }
+    if (!approval || typeof approval !== "object") return { code: "OWNER_APPROVAL_REQUIRED", revision: null };
+    const revision = typeof approval.revision === "string" ? approval.revision : null;
+    const leased = request?.writerLease?.ownerApproval;
+    const forged = approval.taskId !== taskId || !leased || typeof leased !== "object" ||
+      !isDeepStrictEqual(approvalFields(leased), approvalFields(approval)) ||
+      request.writerLease.ownerApprovalRef !== ownerApprovalDigest(approval);
+    if (forged) return { code: "OWNER_APPROVAL_MISMATCH", revision };
+    let head;
+    try { head = await readWorktreeHead({ worktreePath: approval.worktreePath }); } catch {
+      return { code: "OWNER_APPROVAL_REQUIRED", revision };
+    }
+    if (head !== approval.revision) return { code: "OWNER_APPROVAL_STALE", revision };
+    return { code: null, revision };
+  }
+
+  // Checked after buildRequest and again immediately before the runner, since the approval or HEAD may change between.
+  async function ownerApprovalGate(taskId, request) {
+    const first = await checkOwnerApproval(taskId, request);
+    return first.code ? first : checkOwnerApproval(taskId, request);
+  }
+
+  // An Attempt blocked by the approval gate is re-dispatchable only after the Owner records a different revision.
+  async function approvalRevisionChanged(taskId, blockedRevision) {
+    try {
+      const approval = await readOwnerApproval({ taskId });
+      return typeof approval?.revision === "string" && approval.revision !== blockedRevision;
+    } catch { return false; }
+  }
 
   // In-process serialization: one promise chain per taskId. Ledger transitions and runner dispatch for a task
   // never interleave inside this process. This is NOT a cross-process lock (see the contract's known limits).
@@ -117,24 +168,39 @@ export function createF4AutoContinue(deps) {
     const attemptId = newAttemptId();
     // STARTING is written before the runner. A crash from here on leaves STARTING, which is never re-run.
     const record = { taskId, attemptId, sourceRevision: row.sourceRevision, state: "STARTING" };
+    const settle = (state, extra = {}) => ledger.updateAttempt(taskId, record, { ...record, state, ...extra });
     if (!ledger.createAttempt(taskId, record)) {
       const prior = ledger.readAttempt(taskId);
       if (prior?.state === "STARTING") {
         return { status: "STOPPED", code: "RECOVERY_REQUIRED", taskId, attemptId: prior.attemptId };
       }
-      // Re-dispatch is allowed only after a new READY observation (a different sourceRevision), and never automatically.
-      const newObservation = prior !== null && prior.sourceRevision !== row.sourceRevision;
-      if (!allowRedispatch || !prior || !RETRYABLE.has(prior.state) || !newObservation
-        || !ledger.updateAttempt(taskId, prior, record)) {
+      // Settled Attempts are re-dispatched only by an explicit dispatch (allowRedispatch), never by the automatic chain:
+      // - Blocked by the Owner approval gate: only after the Owner records a different approval revision.
+      // - Other FAILED/BLOCKED: only after a new READY observation (a different sourceRevision).
+      let redispatchable = false;
+      if (allowRedispatch && prior) {
+        redispatchable = OWNER_APPROVAL_CODES.has(prior.code) && prior.state === "BLOCKED"
+          ? await approvalRevisionChanged(taskId, prior.approvalRevision ?? null)
+          : RETRYABLE.has(prior.state) && prior.sourceRevision !== row.sourceRevision;
+      }
+      if (!prior || !redispatchable || !ledger.updateAttempt(taskId, prior, record)) {
         return { status: "STOPPED", code: "ALREADY_DISPATCHED", taskId, attemptId: prior?.attemptId ?? null };
       }
     }
     if (link && !link({ taskId, attemptId })) return { status: "STOPPED", code: "EVENT_LINK_FAILED", taskId, attemptId };
-    let result;
+    let result, built = null;
     try {
-      result = await runner(buildRequest({ taskId, attemptId, sourceRevision: row.sourceRevision, checkpoint }));
+      built = buildRequest({ taskId, attemptId, sourceRevision: row.sourceRevision, checkpoint });
+      const gate = await ownerApprovalGate(taskId, built);
+      if (gate.code) {
+        // Refused before the runner: the Attempt is BLOCKED, not UNKNOWN, and records the approval revision it saw.
+        settle("BLOCKED", { code: gate.code, approvalRevision: gate.revision });
+        return { status: "STOPPED", code: gate.code, taskId, attemptId };
+      }
+      // The runner re-runs this same check right before the Writer child starts (after its locks).
+      const request = { ...built, preStartCheck: async () => (await checkOwnerApproval(taskId, built)).code === null };
+      result = await runner(request);
     } catch { result = null; }
-    const settle = (state, extra = {}) => ledger.updateAttempt(taskId, record, { ...record, state, ...extra });
     if (!result || result.status === "INDETERMINATE") {
       // Response lost or unclear: keep the attempt, require recovery, never retry here.
       settle("UNKNOWN");
@@ -145,6 +211,12 @@ export function createF4AutoContinue(deps) {
       return { status: "STOPPED", code: "RUNNER_FAILED", taskId, attemptId };
     }
     if (result.status === "BLOCKED") {
+      // The runner's last check failed before the Writer started: approval or HEAD changed after the engine's checks.
+      const approvalCode = result.code === "OWNER_APPROVAL_CHANGED" ? "OWNER_APPROVAL_MISMATCH" : result.code;
+      if (OWNER_APPROVAL_CODES.has(approvalCode)) {
+        settle("BLOCKED", { code: approvalCode, approvalRevision: built.writerLease?.ownerApproval?.revision ?? null });
+        return { status: "STOPPED", code: approvalCode, taskId, attemptId };
+      }
       settle("BLOCKED");
       const writerConflict = /^WRITER_(LEASE_HELD|WORKTREE_HELD|TASK_BOUND_ELSEWHERE)$/.test(result.code);
       return { status: "STOPPED", code: writerConflict ? "WRITER_CONFLICT" : "RUNNER_BLOCKED",
@@ -376,7 +448,19 @@ export function createF4AutoContinue(deps) {
       : { status: "OK", taskId, attemptId: attempt.attemptId, state: attempt.state };
   }
 
-  return Object.freeze({ dispatch, onCompletion, resume, inspect });
+  // Explicit dispatch (Owner/operator). A task may start only after the other approved tasks' Attempts have settled:
+  // while one is STARTING, DISPATCHED or UNKNOWN, the explicit dispatch refuses with NOT_AFTER_COMPLETION and
+  // the runner is not called. The automatic chain never goes through this wrapper (see continueFrom).
+  async function explicitDispatch(taskId, checkpoint) {
+    // A task's own STARTING Attempt (crash before/inside its runner) is reported by dispatch as RECOVERY_REQUIRED.
+    const ownStarting = ledger.readAttempt(taskId)?.state === "STARTING";
+    const blocking = ownStarting ? undefined : approvedScope.items.map(item => item.id)
+      .find(id => id !== taskId && OPEN_ATTEMPT_STATES.has(ledger.readAttempt(id)?.state));
+    if (blocking !== undefined) return { status: "STOPPED", code: "NOT_AFTER_COMPLETION", taskId, blockingTaskId: blocking };
+    return dispatch(taskId, checkpoint);
+  }
+
+  return Object.freeze({ dispatch: explicitDispatch, onCompletion, resume, inspect });
 }
 
 // A SAVING retry projects onto the stored Checkpoint, whose revision advance() has just checked. An in-memory source

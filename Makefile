@@ -250,3 +250,7 @@ test-f4-auto-continue:
 .PHONY: test-f4-source-observer
 test-f4-source-observer:
 	node ./scripts/test-f4-source-observer.mjs
+
+.PHONY: test-f4-approval-gate
+test-f4-approval-gate:
+	node ./scripts/test-f4-approval-gate.mjs

@@ -9,6 +9,7 @@ import path from "node:path";
 import { createContinuationLedger, createF4AutoContinue } from "./lib/f4-auto-continue.mjs";
 import { createF4ScopePreservingCheckpoint } from "./lib/f4-scope-preservation-checkpoint.mjs";
 import { createF4SourceObserver } from "./lib/f4-source-observer.mjs";
+import { ownerApprovalDigest } from "./lib/cross-runtime-codex-runner.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "f4-source-observer-tests-"));
 const ISSUE_URI = "https://ranikunlabs.atlassian.net/rest/api/3/search";
@@ -355,9 +356,16 @@ async function integration(forge, finish) {
     checkpointStore: store,
     approvedScope,
     observeSource: observe,
-    buildRequest: ({ taskId, attemptId, sourceRevision, checkpoint }) => ({
-      taskId, attemptId, sourceRevision, checkpointRevision: checkpoint.checkpointRevision,
-      writerLease: { taskId, attemptId, worktreePath: "/nonexistent/wt" }, promptText: "stub" }),
+    // Owner approval is recorded at the current HEAD for every task, so the approval gate passes.
+    buildRequest: ({ taskId, attemptId, sourceRevision, checkpoint }) => {
+      const ownerApproval = { taskId, worktreePath: "/nonexistent/wt", revision: "a".repeat(40), scope: ["scripts/"] };
+      return { taskId, attemptId, sourceRevision, checkpointRevision: checkpoint.checkpointRevision,
+        writerLease: { taskId, attemptId, worktreePath: "/nonexistent/wt", ownerApproval,
+          ownerApprovalRef: ownerApprovalDigest(ownerApproval) }, promptText: "stub" };
+    },
+    readOwnerApproval: async ({ taskId }) => ({ taskId, worktreePath: "/nonexistent/wt",
+      revision: "a".repeat(40), scope: ["scripts/"] }),
+    readWorktreeHead: async () => "a".repeat(40),
     runner: async request => {
       calls.push(request.taskId);
       finish(request.taskId);
