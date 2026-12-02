@@ -4,7 +4,37 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export const STATUSES = new Set(["pending", "done", "failed", "unknown", "skipped"]);
+export const STATUSES = new Set(["pending", "done", "failed", "unknown", "skipped"]); // in_progress is set only by claimStep
+const LOCK_WAIT_MS = 3000;
+const LOCK_STALE_MS = 30000;
+
+// Cross-process mutual exclusion for read-modify-write. A stale lock is
+// reported, never broken automatically: breaking it could admit a second writer.
+function withLock(file, fn) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const lock = `${file}.lock`;
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      fs.closeSync(fs.openSync(lock, "wx", 0o600));
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      let age = 0;
+      try { age = Date.now() - fs.statSync(lock).mtimeMs; } catch { continue; }
+      if (age > LOCK_STALE_MS) throw new Error(`publish ledger lock is stale (${Math.round(age / 1000)}s): inspect, then remove ${lock}`);
+      if (Date.now() > deadline) throw new Error(`publish ledger is busy (another session holds ${lock}); retry`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    fs.rmSync(lock, { force: true });
+  }
+}
+
+const blank = (value) => value === undefined || value === null || String(value).trim() === "";
 
 function readLedger(file) {
   let raw;
@@ -44,6 +74,17 @@ export function loadRun(file, subject, { steps, fresh = false } = {}) {
     }
   }
   if (!Array.isArray(steps) || steps.length === 0) throw new Error("no publish run recorded for this subject; begin one with its steps");
+  return withLock(file, () => {
+    const raced = readLedger(file);
+    if (raced && !fresh) return raced; // another session began it first
+    if (raced && summarize(raced).status !== "DONE") {
+      throw new Error(`unfinished publish run for this subject; resume it instead of starting over:\n${summarize(raced).text}`);
+    }
+    return createRun(file, subject, steps);
+  });
+}
+
+function createRun(file, subject, steps) {
   const now = new Date().toISOString();
   const data = {
     schema: 1,
@@ -57,28 +98,66 @@ export function loadRun(file, subject, { steps, fresh = false } = {}) {
   return data;
 }
 
-export function recordStep(file, subject, name, { status, ref, version, error, note } = {}) {
+/**
+ * Durable "I am about to write this step" intent, taken atomically before the
+ * remote write. Exactly one session wins; an interrupted claim stays
+ * in_progress and can only be reconciled, so a crash after a successful remote
+ * write never leads to a second write.
+ */
+export function claimStep(file, subject, name, { owner } = {}) {
+  if (blank(owner)) throw new Error("claim requires an owner (session id)");
+  return withLock(file, () => {
+    const data = loadRun(file, subject);
+    const current = data.steps[name];
+    if (!current) throw new Error(`step ${name} is not part of this run (${data.order.join(", ")})`);
+    if (current.status === "done" || current.status === "skipped") throw new Error(`step ${name} is already ${current.status}; nothing to claim`);
+    if (current.status === "in_progress") throw new Error(`step ${name} is claimed by ${current.owner}; reconcile by reread before any retry`);
+    if (current.status === "unknown") throw new Error(`step ${name} is UNKNOWN; reconcile by reread before any retry`);
+    data.steps[name] = { ...keepRef(current), status: "in_progress", owner: String(owner), at: new Date().toISOString() };
+    data.updated_at = data.steps[name].at;
+    writeLedger(file, data);
+    return data;
+  });
+}
+
+function keepRef(step) {
+  return step.ref ? { ref: step.ref } : {};
+}
+
+export function recordStep(file, subject, name, { status, ref, version, error, note, owner, reconciled } = {}) {
   if (!STATUSES.has(status)) throw new Error(`unknown status: ${status}`);
-  const data = loadRun(file, subject);
-  const current = data.steps[name];
-  if (!current) throw new Error(`step ${name} is not part of this run (${data.order.join(", ")})`);
-  if (current.status === "done" && current.ref && ref && String(current.ref) !== String(ref)) {
-    throw new Error(`duplicate ${name}: already done as ${current.ref}; refusing a second record ${ref}`);
-  }
-  if (current.status === "done" && status !== "done") {
-    throw new Error(`step ${name} is already done as ${current.ref ?? "(no ref)"}; refusing to downgrade to ${status}`);
-  }
-  data.steps[name] = {
-    status,
-    ...(ref !== undefined ? { ref: String(ref) } : current.ref ? { ref: current.ref } : {}),
-    ...(version !== undefined ? { version } : {}),
-    ...(error ? { error: String(error).slice(0, 500) } : {}),
-    ...(note ? { note: String(note).slice(0, 500) } : {}),
-    at: new Date().toISOString(),
-  };
-  data.updated_at = data.steps[name].at;
-  writeLedger(file, data);
-  return data;
+  return withLock(file, () => {
+    const data = loadRun(file, subject);
+    const current = data.steps[name];
+    if (!current) throw new Error(`step ${name} is not part of this run (${data.order.join(", ")})`);
+    const newRef = blank(ref) ? undefined : String(ref); // an empty ref never erases a recorded id
+    if (current.status === "done" && current.ref && newRef && current.ref !== newRef) {
+      throw new Error(`duplicate ${name}: already done as ${current.ref}; refusing a second record ${newRef}`);
+    }
+    if (current.status === "done" && status !== "done") {
+      throw new Error(`step ${name} is already done as ${current.ref ?? "(no ref)"}; refusing to downgrade to ${status}`);
+    }
+    if (status === "done" && !newRef && !current.ref) throw new Error(`done ${name} needs the stored id (--ref) from the write or reread`);
+    const hasEvidence = !blank(reconciled);
+    if (current.status === "in_progress" && String(owner ?? "") !== current.owner && !hasEvidence) {
+      throw new Error(`step ${name} is claimed by ${current.owner}; only that owner or a reconcile with reread evidence (--reconciled) may record ${status}`);
+    }
+    if (current.status === "unknown" && ["failed", "pending"].includes(status) && !hasEvidence) {
+      throw new Error(`step ${name} is UNKNOWN; reread by exact id/identity and pass the evidence (--reconciled) before reopening it`);
+    }
+    data.steps[name] = {
+      status,
+      ...(newRef ? { ref: newRef } : keepRef(current)),
+      ...(version !== undefined ? { version } : {}),
+      ...(error ? { error: String(error).slice(0, 500) } : {}),
+      ...(note ? { note: String(note).slice(0, 500) } : {}),
+      ...(hasEvidence ? { reconciled: String(reconciled).slice(0, 500) } : {}),
+      at: new Date().toISOString(),
+    };
+    data.updated_at = data.steps[name].at;
+    writeLedger(file, data);
+    return data;
+  });
 }
 
 /**
@@ -90,7 +169,9 @@ export function nextSteps(data) {
   for (const name of data.order) {
     const step = data.steps[name];
     if (step.status === "done" || step.status === "skipped") continue;
-    if (step.status === "unknown") return [{ name, action: "reconcile" }];
+    // UNKNOWN, or claimed and never recorded (crash or another live session):
+    // the remote write may have happened, so reread before anything else.
+    if (step.status === "unknown" || step.status === "in_progress") return [{ name, action: "reconcile", previous: step.status }];
     plan.push({ name, action: "run", previous: step.status });
   }
   return plan;
@@ -101,7 +182,7 @@ export function summarize(data) {
   const done = pick("done");
   const failed = pick("failed");
   const unknown = pick("unknown");
-  const pending = pick("pending");
+  const pending = [...pick("pending"), ...pick("in_progress")];
   const skipped = pick("skipped");
   const status = failed.length + unknown.length + pending.length === 0 ? "DONE"
     : done.length === 0 ? (failed.length + unknown.length > 0 ? "FAILED" : "NOT_STARTED")

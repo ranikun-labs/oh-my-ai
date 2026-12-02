@@ -41,17 +41,18 @@ function publish(file, subject, connector) {
   const state = ledger.loadRun(file, subject, { steps: ["detail", "catalog", "jira_link"] });
   for (const step of ledger.nextSteps(state)) {
     if (step.action === "reconcile") break; // ambiguous result: reread before any retry
+    ledger.claimStep(file, subject, step.name, { owner: "test" });
     try {
       const result = step.name === "detail" ? connector.createDetail()
         : step.name === "catalog" ? connector.linkCatalog(state.steps.detail.ref)
           : connector.linkJira();
       if (result.ambiguous) {
-        ledger.recordStep(file, subject, step.name, { status: "unknown", error: "ambiguous write response" });
+        ledger.recordStep(file, subject, step.name, { status: "unknown", error: "ambiguous write response", owner: "test" });
         break;
       }
-      ledger.recordStep(file, subject, step.name, { status: "done", ref: result.id, version: result.version });
+      ledger.recordStep(file, subject, step.name, { status: "done", ref: result.id, version: result.version, owner: "test" });
     } catch (error) {
-      ledger.recordStep(file, subject, step.name, { status: "failed", error: error.message });
+      ledger.recordStep(file, subject, step.name, { status: "failed", error: error.message, owner: "test" });
       break;
     }
   }
@@ -145,6 +146,57 @@ ok("TH-PL-008 a new run starts only after the previous one is DONE", () => {
   ledger.recordStep(file, subject, "catalog", { status: "done", ref: "2" });
   const next = ledger.loadRun(file, subject, { steps: ["detail"], fresh: true });
   assert.equal(next.steps.detail.status, "pending");
+});
+
+ok("TH-PL-009 crash after a successful remote write never re-creates the detail (Codex MAJOR)", () => {
+  const file = path.join(tmp, "g.json");
+  ledger.loadRun(file, subject, { steps: ["detail", "catalog"] });
+  const connector = fakeConnector();
+  ledger.claimStep(file, subject, "detail", { owner: "session-a" }); // durable intent before the write
+  connector.createDetail(); // remote success ...
+  // ... process dies here, before recordStep.
+  const rerun = fakeConnector();
+  publish(file, subject, rerun);
+  assert.equal(rerun.calls.detail, 0, "an interrupted claimed write must be reconciled, not repeated");
+  assert.equal(ledger.nextSteps(ledger.loadRun(file, subject))[0].action, "reconcile");
+  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001", owner: "session-b" }), /reconcile/);
+  ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001", owner: "session-b", reconciled: "reread by title found 910001" });
+  assert.equal(ledger.nextSteps(ledger.loadRun(file, subject))[0].name, "catalog");
+});
+
+ok("TH-PL-010 concurrent sessions: exactly one claim wins (Codex MAJOR)", () => {
+  const env = { ...process.env, XDG_STATE_HOME: path.join(tmp, "state-race") };
+  const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", env });
+  assert.equal(run("begin", "--subject", subject, "--steps", "detail,catalog").status, 0);
+  const script = `
+    const { spawn } = require("node:child_process");
+    let done = 0; const codes = [];
+    for (let i = 0; i < 8; i++) {
+      const p = spawn(process.execPath, [${JSON.stringify(cli)}, "claim", "--subject", ${JSON.stringify(subject)}, "--step", "detail", "--owner", "s" + i], { env: process.env });
+      p.on("exit", (code) => { codes.push(code); if (++done === 8) console.log(JSON.stringify(codes)); });
+    }`;
+  const res = spawnSync(process.execPath, ["-e", script], { encoding: "utf8", env });
+  const codes = JSON.parse(res.stdout.trim());
+  assert.equal(codes.filter((code) => code === 0).length, 1, `claim exit codes: ${codes}`);
+});
+
+ok("TH-PL-011 unknown or interrupted steps reopen only with reread evidence (Codex MAJOR)", () => {
+  const file = path.join(tmp, "h.json");
+  ledger.loadRun(file, subject, { steps: ["detail"] });
+  ledger.recordStep(file, subject, "detail", { status: "unknown", error: "timeout" });
+  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "failed", error: "retry" }), /reread|reconcil/i);
+  assert.throws(() => ledger.claimStep(file, subject, "detail", { owner: "x" }), /reconcil/i);
+  ledger.recordStep(file, subject, "detail", { status: "failed", reconciled: "reread by title: no page exists" });
+  ledger.claimStep(file, subject, "detail", { owner: "x" });
+});
+
+ok("TH-PL-012 an empty ref never erases a recorded id; done needs an id (Codex MAJOR)", () => {
+  const file = path.join(tmp, "i.json");
+  ledger.loadRun(file, subject, { steps: ["detail"] });
+  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "done", ref: "" }), /ref/i);
+  ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001" });
+  ledger.recordStep(file, subject, "detail", { status: "done", ref: "" });
+  assert.equal(ledger.loadRun(file, subject).steps.detail.ref, "910001");
 });
 
 console.log(`tech-hive publish ledger: ${passed} PASS (fake connector; real Confluence/Jira writes NOT_RUN)`);
