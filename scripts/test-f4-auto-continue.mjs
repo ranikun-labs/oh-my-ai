@@ -435,6 +435,24 @@ await test("R1 operator BLOCKED: save 응답 유실 후 resume해도 operator가
   assert.equal(h.ledger.readAttempt("B").attemptId, "attempt-ops-block");
 });
 
+await test("R1b current source BLOCKED: save 응답 유실 후 resume해도 현재 source에서 BLOCKED인 B는 dispatch되지 않고 NEXT_NOT_READY로 멈춘다", async () => {
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  const completionA = await startA(h);
+  h.store.saveFaults.push("after-unreadable"); // write landed (stored: A DONE, B READY), response lost, re-read fails
+  const stopped = await h.engine.onCompletion(completionA);
+  assert.equal(stopped.steps[0].code, "CHECKPOINT_CONFLICT");
+  assert.equal(h.ledger.readEvent(KEY_CLI_A).state, "SAVING");
+  assert.equal(h.ledger.readAttempt("B"), null, "the ledger has no record for B (no BLOCKED entry)");
+  h.source.statuses.B = "BLOCKED"; // the current source now observes B as BLOCKED
+
+  const resumed = await h.engine.resume(completionA);
+  assert.equal(h.calls.length, 1, "runner must not be called for B: the current source no longer shows B READY");
+  assert.equal(resumed.status, "STOPPED", `got ${resumed.status}/${resumed.code}`);
+  assert.equal(resumed.code, "NEXT_NOT_READY");
+  assert.equal(h.ledger.readAttempt("B"), null, "no Attempt is created for B");
+  assert.equal(h.ledger.readEvent(KEY_CLI_A).state, "SAVED", "A's save is proven, so the event is SAVED");
+});
+
 await test("R2 second source: 같은 attempt의 cli 완료가 claim만 되고 멈춘 뒤 resume해도 A는 한 번만 저장되고 PR HEAD를 덮어쓰지 않는다", async () => {
   const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
   const cli = await startA(h);
@@ -517,6 +535,29 @@ await test("R3 pre-write save failure: 실제 source observer(in-memory expected
   assert.equal(resumed.status, "CONTINUED", `resume must proceed, got ${resumed.code ?? resumed.status}`);
   assert.equal(store.saves.length, 2, "A and B each saved once");
   assert.deepEqual(calls, ["A", "B"], "B dispatched once after resume");
+});
+
+await test("R4 legacy attempt: completedBy 없이 기록된 이전 버전의 COMPLETED attempt에서 resume해도 event를 REJECTED_STALE로 바꾸지 않고 RECOVERY_REQUIRED로 멈춘다", async () => {
+  for (const state of ["RECEIVED", "SAVING"]) {
+    const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
+    const completionA = await startA(h);
+    // Old-format records: the Attempt is COMPLETED with no completedBy, the event is still open with its stored event.
+    const dispatched = h.ledger.readAttempt("A");
+    assert.ok(h.ledger.updateAttempt("A", dispatched, { taskId: "A", attemptId: dispatched.attemptId,
+      sourceRevision: dispatched.sourceRevision, state: "COMPLETED" }));
+    assert.equal(h.ledger.readAttempt("A").completedBy, undefined, "legacy record has no completedBy");
+    assert.ok(h.ledger.claimEvent(KEY_CLI_A, { key: KEY_CLI_A, taskId: "A", attemptId: completionA.attemptId,
+      state, event: completionA, ...(state === "SAVING" ? { expectedRevision: 1 } : {}) }));
+    const before = JSON.stringify(h.ledger.readEvent(KEY_CLI_A));
+
+    const resumed = await h.engine.resume(completionA);
+    assert.equal(resumed.status, "STOPPED", `${state}: got ${resumed.status}/${resumed.code}`);
+    assert.equal(resumed.code, "RECOVERY_REQUIRED", state);
+    assert.equal(h.ledger.readEvent(KEY_CLI_A).state === "REJECTED_STALE", false, `${state}: never REJECTED_STALE`);
+    assert.equal(JSON.stringify(h.ledger.readEvent(KEY_CLI_A)), before, `${state}: event record untouched`);
+    assert.equal(h.calls.length, 1, `${state}: runner not called for B`);
+    assert.equal(h.ledger.readAttempt("A").state, "COMPLETED", `${state}: attempt left as found`);
+  }
 });
 
 process.stdout.write(`\n${count} passed, ${failed} failed\n`);

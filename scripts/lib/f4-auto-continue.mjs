@@ -224,6 +224,16 @@ export function createF4AutoContinue(deps) {
       return { status: checkpoint.goalDoneEligible ? "GOAL_DONE" : "STOPPED",
         code: checkpoint.stopReason, checkpointRevision: checkpoint.checkpointRevision };
     }
+    // A stored Checkpoint (savedBy path) was projected from an earlier observation. Dispatch only if the observation
+    // made in this call still shows the next task READY; otherwise the stored READY is stale and must not start work.
+    if (observed.coverage !== "COMPLETE") {
+      return { status: "STOPPED", code: "PARTIAL_DISCOVERY", checkpointRevision: checkpoint.checkpointRevision };
+    }
+    const nextStillReady = (observed.observations ?? []).some(item => item.id === checkpoint.nextReadyId && item.status === "READY");
+    if (!nextStillReady) {
+      return { status: "STOPPED", code: "NEXT_NOT_READY", taskId: checkpoint.nextReadyId,
+        checkpointRevision: checkpoint.checkpointRevision };
+    }
     return { status: "NEXT", checkpoint };
   }
 
@@ -326,6 +336,12 @@ export function createF4AutoContinue(deps) {
     }
     if (sameAttempt && recorded.state === "RECEIVED" && attempt.state === "DISPATCHED") {
       // Crash after the event was claimed but before the Attempt was marked COMPLETED: the outcome is unknown.
+      return { step: { status: "STOPPED", code: "RECOVERY_REQUIRED", taskId: event.taskId } };
+    }
+    // Legacy Attempt written before completedBy existed (previous version): the completer is unknown. Neither reject
+    // this event as stale (that would lose the save) nor continue it. Stop for a human to confirm; event left as found.
+    if (sameAttempt && attempt.state === "COMPLETED" && !nonEmpty(attempt.completedBy)
+      && (recorded.state === "RECEIVED" || SAVE_STATES.has(recorded.state))) {
       return { step: { status: "STOPPED", code: "RECOVERY_REQUIRED", taskId: event.taskId } };
     }
     // A second source for an already COMPLETED Attempt that was claimed but never rejected: it must not finish the
