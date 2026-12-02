@@ -103,6 +103,23 @@ ok("TH-PC-005 a light prose edit is a format change, a re-summary is missing", (
   assert.ok(kinds(report.missing).includes("prose"));
 });
 
+ok("TH-PC-006 changed values are omissions even when the old text is a substring (Codex MAJOR)", () => {
+  const cases = [
+    ["250ms", "1250ms"],          // prose number
+    ["-35%", "35%"],              // sign dropped
+    ["12.5%", "112.5%"],
+    ["| EventCore | 실거래 엔진 | 이벤트 기반 | Apache-2.0 | 보류 |", "| EventCore | 실거래 엔진 | 이벤트 기반 | Apache-2.0 | 보류 중단 |"], // table cell
+    ["fees=0.00015)", "fees=0.000150)"], // code value
+    ["DataFeed[Data Feed]", "DataFeed[Data Feed v2]"], // diagram label
+  ];
+  for (const [before, after] of cases) {
+    assert.ok(original.includes(before), before);
+    const report = checkPublishDraft(original.replace(before, after), { original });
+    assert.equal(report.verdict, "BLOCK", `${before} -> ${after} must not pass`);
+    assert.ok(report.missing.length > 0, `${before} -> ${after}`);
+  }
+});
+
 ok("TH-PC-010 non-Confluence tools and unrelated Confluence writes are untouched", () => {
   let res = hook({ tool_name: "Bash", tool_input: { command: "ls" } });
   assert.equal(res.status, 0);
@@ -113,7 +130,7 @@ ok("TH-PC-010 non-Confluence tools and unrelated Confluence writes are untouched
 });
 
 ok("TH-PC-011 registered Tech Hive publish with a lossy body is denied with reasons", () => {
-  register(["--original", fx("approved-original.md"), "--parent-id", "900001"]);
+  register(["--original", fx("approved-original.md"), "--parent-id", "900001", "--title", "Example Quant"]);
   const res = hook(createInput(read("lossy-publish.md")));
   assert.equal(res.status, 0);
   assert.equal(decision(res), "deny");
@@ -160,7 +177,7 @@ ok("TH-PC-015 checker errors fail open (other Confluence work is never blocked)"
 
 ok("TH-PC-016 expired manifests are ignored; database/csv bodies are not checked", () => {
   const env = { ...baseEnv, XDG_STATE_HOME: path.join(tmp, "state-expired") };
-  register(["--original", fx("approved-original.md"), "--parent-id", "900001", "--ttl-hours", "0"], env);
+  register(["--original", fx("approved-original.md"), "--parent-id", "900001", "--title", "Example Quant", "--ttl-hours", "0"], env);
   let res = hook(createInput(read("lossy-publish.md")), env);
   assert.equal(decision(res), null);
   res = hook(createInput("a,b\n1,2", "900001", "csv"));
@@ -193,6 +210,22 @@ ok("TH-PC-020 target IDs from the personal config file; a broken config fails op
   res = hook(createInput(read("shallow-no-source.md"), "900901"), env);
   assert.equal(res.status, 0);
   assert.equal(decision(res), null);
+});
+
+ok("TH-PC-021 a parent registration covers only the registered page, not its siblings (Codex MAJOR)", () => {
+  const env = { ...baseEnv, XDG_STATE_HOME: path.join(tmp, "state-sibling") };
+  register(["--original", fx("approved-original.md"), "--parent-id", "900500", "--title", "Example Quant"], env);
+  const sibling = createInput(read("faithful-confluence.html").replace("Example Quant", "Other Tech"), "900500", "html");
+  sibling.tool_input.title = "Other Tech";
+  let res = hook(sibling, env);
+  assert.equal(decision(res), null, "a sibling page must not be compared with another page's original");
+  res = hook(createInput(read("lossy-publish.md"), "900500"), env); // title "Example Quant"
+  assert.equal(decision(res), "deny");
+  register(["--original", fx("lossy-publish.md"), "--parent-id", "900500", "--title", "Other Tech"], env);
+  res = hook(createInput(read("lossy-publish.md"), "900500"), env);
+  assert.equal(decision(res), "deny", "a second title under the same parent must not overwrite the first registration");
+  const missingTitle = spawnSync(process.execPath, [gate, "register", "--original", fx("approved-original.md"), "--parent-id", "900500"], { encoding: "utf8", env });
+  assert.equal(missingTitle.status, 2, "--parent-id requires --title");
 });
 
 ok("TH-PC-018 CLI check reports the three categories", () => {
