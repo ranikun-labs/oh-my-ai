@@ -69,7 +69,7 @@ function install(repoRoot) {
 // 쓰기 전 점검. 전부 읽기 전용이다.
 //  - setup.sh doctor 출력 (경로 상태·런타임 준비 상태)
 //  - install-shared --dry-run / install-core --dry-run: 실제 설치와 같은 setup.sh 판단 경로를 쓰기 없이 돈다
-//  - 관리 Hook 병합 가능 여부 (merge-runtime-hooks --mode check)
+//  - 관리 Hook 병합 가능 여부 (merge-runtime-hooks --mode plan: 설치(--mode merge)와 같은 planMerge 판단을 쓰고 쓰지 않는다)
 function judgeBeforeWrite(repoRoot) {
   return [
     ...doctorConflicts(repoRoot),
@@ -96,7 +96,8 @@ function planConflicts(repoRoot, mode, label) {
   return conflicts;
 }
 
-// 관리 Hook 병합 대상(settings.json, hooks.json)이 손상됐거나 모호하면 쓰기 전에 알린다. --mode check 는 읽기 전용이다.
+// 관리 Hook 병합 대상(settings.json, hooks.json)이 설치 때 병합에 실패할 것이면 쓰기 전에 알린다.
+// 설치와 다른 판단(--mode check)을 쓰면 일부만 설치된 상태가 남으므로 설치와 같은 판단(--mode plan)을 쓴다.
 function managedHookConflicts(repoRoot) {
   const home = os.homedir();
   const targets = [
@@ -107,7 +108,7 @@ function managedHookConflicts(repoRoot) {
   for (const t of targets) {
     const result = spawnSync(process.execPath, [
       path.join(repoRoot, "scripts", "merge-runtime-hooks.mjs"),
-      "--mode", "check", "--runtime", t.runtime,
+      "--mode", "plan", "--runtime", t.runtime,
       "--source", path.join(repoRoot, t.source),
       "--target", t.target,
     ], { encoding: "utf8", env: process.env });
