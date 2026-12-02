@@ -114,6 +114,9 @@ function looksLikeCustomisedManagedOperation(operation, command) {
   if (operation.id.endsWith("context-checkpoint-session-end")) {
     return value.includes(`<oh-my-ai> hook ${operation.runtime} SessionEnd`);
   }
+  if (operation.id.endsWith("jira-tracking-guard")) {
+    return value.includes(`<oh-my-ai> hook ${operation.runtime} PreToolUse`);
+  }
   return false;
 }
 
@@ -179,6 +182,13 @@ const operationSpecs = [
     event: "PostToolUse",
     matcher: "literal:Write|Edit|MultiEdit|NotebookEdit|Bash",
     matches: (hook) => hook?.type === "command" && isWrapperOperation(hook.command, "claude", "PostToolUse"),
+  },
+  {
+    id: "claude.jira-tracking-guard",
+    runtime: "claude",
+    event: "PreToolUse",
+    matcher: "literal:^(Bash|mcp__claude-code-remote__create_session|mcp__.*[Aa]tlassian.*__(createJiraIssue|executeWrite))$",
+    matches: (hook) => hook?.type === "command" && isWrapperOperation(hook.command, "claude", "PreToolUse"),
   },
   {
     id: "claude.context-checkpoint-session-end",

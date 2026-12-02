@@ -24,6 +24,7 @@ import { formatWorkTree } from "./lib/work-tree-view.mjs";
 import { jiraObservations } from "./lib/jira-observations.mjs";
 import { FACADE_COMMANDS, runFacade } from "./lib/oh-my-ai-facade.mjs";
 import { buildPreloadBlock, loadContextConfig } from "./lib/oh-my-ai-context.mjs";
+import { JIRA_GUARD_FAILURE_ERROR_CODE, jiraPostToolUseFields, jiraPreToolUsePayload } from "./lib/jira-tracking-guard.mjs";
 
 const CONFIG_FALLBACK_MESSAGE = "[oh-my-ai] config.json을 읽지 못해 기본값(context.inject=on, preload 없음)으로 동작합니다. `ohmyai config list`로 확인하세요.";
 import { runSessionStartAutoUpdate } from "./lib/session-start-auto-update.mjs";
@@ -174,6 +175,11 @@ function runHook(args) {
   const eventName = args[1] || "";
   const input = readStdin();
 
+  if (runtime === "claude" && eventName === "PreToolUse") {
+    // Jira guard decides first; when it emits a decision, skip the Tech Hive gate so only one JSON answer is written.
+    if (runJiraTrackingPreToolUse(input)) process.exit(0);
+  }
+
   if (
     runtime === "claude"
     && ["PostToolUse", "SessionEnd", "SessionStart"].includes(eventName)
@@ -183,7 +189,17 @@ function runHook(args) {
     if (eventName === "PostToolUse") output = mergePromptPreflightAdvisory(output, input);
     if (eventName === "SessionStart") applySessionStartContext("claude", output);
     if (eventName === "SessionStart") appendAutoUpdateNote(output);
-    writeClaudeHookOutput(eventName, output);
+    if (eventName === "PostToolUse") {
+      // Jira tracking is advisory and fail-open: a guard error never blocks the tool result, but is shown to the user.
+      const tracking = jiraPostToolUseFields(parseHookEvent(input), { onFailure: () => logJiraGuardFailure(runtime, eventName) });
+      const systemMessage = [output.systemMessage, tracking.systemMessage].filter(Boolean).join("\n");
+      writeClaudeHookOutput(eventName, {
+        systemMessage: systemMessage || undefined,
+        additionalContext: [output.additionalContext, tracking.additionalContext].filter(Boolean).join("\n\n"),
+      });
+    } else {
+      writeClaudeHookOutput(eventName, output);
+    }
     process.exit(0);
   }
 
@@ -334,6 +350,33 @@ function mergePromptPreflightAdvisory(output, input) {
   if (!advisory) return output;
   const base = output && typeof output === "object" ? output : {};
   return { ...base, additionalContext: [base.additionalContext, advisory].filter(Boolean).join("\n") };
+}
+
+function parseHookEvent(input) {
+  try {
+    const parsed = JSON.parse(String(input || ""));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+// RPL-166: deny untracked sub-session/push/PR and incomplete Jira creates. Errors fail open, with a visible warning.
+function runJiraTrackingPreToolUse(input) {
+  const payload = jiraPreToolUsePayload(parseHookEvent(input), {
+    onFailure: () => logJiraGuardFailure("claude", "PreToolUse"),
+  });
+  if (!payload) return false;
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
+  return true;
+}
+
+function logJiraGuardFailure(runtime, eventName) {
+  try {
+    logHookFailure({ runtime, eventName, errorCode: JIRA_GUARD_FAILURE_ERROR_CODE });
+  } catch {
+    // Telemetry must not turn a fail-open guard into a crash.
+  }
 }
 
 function writeClaudeHookOutput(eventName, output) {

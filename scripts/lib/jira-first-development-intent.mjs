@@ -3,9 +3,17 @@
 // English verbs count only as imperatives: at a sentence/colon start or after
 // "please / can you / I want you to", so "Skill build 방법" stays a non-request.
 const DEVELOPMENT_ACTION = /(?:시작하자|시작해|개발하자|구현하자|설계하자|만들자|개발해|구현해|설계해|생성해|생성하자|(?:개발|구현|설계|생성)\s*(?:좀\s*)?부탁(?:해|드려|합니다)|설계부터\s*진행해|(?:SKILL\s+md\s*)작성해|수정해|별도\s*(?:Jira\s*)?(?:티켓|이슈)(?:으로|로)\s*(?:개발|구현|작업)(?=\s*(?:[.!?。;]|$))|고쳐\s*(?:줘|주세요|주십시오|줄래|주실래요|주실\s*수\s*(?:있나요|있을까요))|개선해|변경해|처리해|추가해|만들어\s*(?:줘|주세요|주십시오|주실래요|주실\s*수\s*(?:있나요|있을까요))|진행시켜|고쳐줄래|개선만\s*해줘|수정\s*좀\s*부탁해|리팩터링해|리팩토링해|작업해|이어(?:서)?\s*(?:(?:개발|구현|수정|작업|처리)해|진행(?:해|하자))|계속\s*진행(?:해|하자)|재개(?:해|하자)|(?:^|[.!?:;。]\s*)\s*(?:please\s+|(?:can|could|would)\s+you\s+|I\s+(?:want|need|would\s+like)\s+you\s+to\s+)?(?:fix|implement|refactor|build|develop|design|create)\b)(?!\s*(?:(?:줬|주었|했|봤|보았)(?:어|어요|습니다|다|음|죠)|(?:놓은|둔)\s*상태))/i;
-const DEVELOPMENT_TARGET = /(?:\b(?:RPL-\d+|PR\s*#?\d+|carelog|finance|oauth|api|backend|frontend|skills?|hooks?|adapters?|harness|infrastructure)\b|로그인|결제|이체|서비스|기능|버그|오류|장애|인증|백엔드|프론트엔드|엔드포인트|이슈|토큰|검증|테스트|문서|설정|스킬|훅|하네스|어댑터|인프라|(?:리서치|연구|research)\s*(?:시스템|파이프라인|워크플로|system|pipeline|workflow)|별도\s*(?:Jira\s*)?(?:티켓|이슈)(?:으로|로)\s*(?:개발|구현|작업))/i;
+const DEVELOPMENT_TARGET = /(?:\b(?:RPL-\d+|PR\s*#?\d+|carelog|finance|oauth|api|backend|frontend|f1|skills?|hooks?|adapters?|harness|infrastructure)\b|로그인|결제|이체|서비스|기능|버그|오류|장애|인증|백엔드|프론트엔드|엔드포인트|이슈|토큰|검증|테스트|문서|설정|스킬|훅|하네스|어댑터|인프라|(?:리서치|연구|research)\s*(?:시스템|파이프라인|워크플로|system|pipeline|workflow)|별도\s*(?:Jira\s*)?(?:티켓|이슈)(?:으로|로)\s*(?:개발|구현|작업))/i;
 const NO_IMPLEMENTATION = /(?:추가해\s*주지\s*(?:마|말|않)|만들(?:어\s*주)?지\s*(?:마|말|않)|진행(?:시키|시켜\s*주|해\s*주|하)지\s*(?:마|말|않)|(?:개발|구현|설계|생성|작성|수정|개선|작업|변경|처리|추가|리팩터링|리팩토링|재개)(?:하|해\s*주)?지\s*(?:마|말|않)|고치(?:지\s*(?:마|말|않)|어\s*주지\s*(?:마|말|않))|고쳐\s*주지\s*(?:마|말|않)|\b(?:do\s+not|don't|never)\s+(?:fix|implement|refactor|build|develop|design|create)\b)/i;
 const EXPLANATION_ONLY = /(?:설명만|개념만|예시만|뭐야|뭔지|무엇인지|알려줘|\b(?:what\s+is|explain|concept\s+of)\b)/i;
+
+// Noun-form requests such as "f1 개선" have no verb. Only a clause ending in the noun is treated as a request,
+// so "Carelog OAuth 개선 아이디어만 설명해줘" stays a non-request.
+const NOUN_FORM_ACTION_END = /(?:개선|구현|개발|수정|리팩터링|리팩토링|변경)(?:\s*(?:요청|작업|건))?$/u;
+
+// The harness development entry point. An explicit invocation is a development request even without a verb,
+// as in a GOAL document whose body states the work in prose (RPL-166 failure case).
+const DEV_FLOW_INVOCATION = /(?:^|\s|\()[/$]dev-main-flow(?=\s|$|[.,;)])/iu;
 
 const QUESTION = /\?\s*$/;
 const POLITE_REQUEST = /(?:줘|주세요|줄래|부탁해|부탁드려|주십시오|주실래요|주실\s*수\s*(?:있나요|있을까요))\s*\?\s*$/;
@@ -70,9 +78,17 @@ function splitRequestClausesWithOffsets(text) {
   return clauses;
 }
 
+function actionMatch(text) {
+  const direct = DEVELOPMENT_ACTION.exec(text);
+  if (direct) return direct;
+  const trimmed = text.replace(/[\s.!?。;,]+$/u, "");
+  const noun = NOUN_FORM_ACTION_END.exec(trimmed);
+  return noun ? { index: noun.index, 0: noun[0] } : null;
+}
+
 function requestScopeDetails(clause) {
   const request = clause.trim();
-  const action = DEVELOPMENT_ACTION.exec(request);
+  const action = actionMatch(request);
   const withdrawal = NO_IMPLEMENTATION.exec(request);
   const marker = action ?? withdrawal;
   if (!marker) return null;
@@ -107,19 +123,22 @@ function clauseHasTarget(clause) {
 function hasPositiveAction(clause) {
   const request = clause.trim();
   return Boolean(request && !NO_IMPLEMENTATION.test(request) && !EXPLANATION_ONLY.test(request) &&
-    !(QUESTION.test(request) && !POLITE_REQUEST.test(request)) && DEVELOPMENT_ACTION.test(request));
+    !(QUESTION.test(request) && !POLITE_REQUEST.test(request)) && actionMatch(request));
 }
 
 function hasDevelopmentAction(clause) {
-  return DEVELOPMENT_ACTION.test(clause);
+  return Boolean(actionMatch(clause));
 }
 
 function positiveRequestScope(clause) {
   const request = clause.trim();
   if (!request || NO_IMPLEMENTATION.test(request) || EXPLANATION_ONLY.test(request)) return null;
   if (QUESTION.test(request) && !POLITE_REQUEST.test(request)) return null;
-  const action = DEVELOPMENT_ACTION.exec(request);
-  if (!action) return null;
+  const action = actionMatch(request);
+  if (!action) {
+    if (!DEV_FLOW_INVOCATION.test(request)) return null;
+    return { scope: request, references: extractScopeReferences(request) };
+  }
   const references = extractScopeReferences(request);
   if (!DEVELOPMENT_TARGET.test(request) && references.size === 0) return null;
   const scope = scopeAroundAction(request, action);
@@ -316,10 +335,11 @@ export function needsJiraFirstDevelopmentPreflight(prompt) {
   // Normalize file references before recognizing quoted commands. A quoted
   // filename is a target; a quoted request is data, not an instruction.
   // Fenced examples and blockquotes (also inside list items) are data; keep only request prose.
+  // Long GOAL documents put the request after a long preamble, so the window is 20000 chars.
   const content = prompt.trimStart();
   const leadingWhitespace = prompt.slice(0, prompt.length - content.length);
   const firstLineIndent = leadingWhitespace.slice(leadingWhitespace.lastIndexOf("\n") + 1);
-  let limited = maskQuotedCommands(retainRequestProse(firstLineIndent + content.slice(0, 2000))
+  let limited = maskQuotedCommands(retainRequestProse(firstLineIndent + content.slice(0, 20000))
     .trim()
     .replace(/`(SKILL\.md)`/gi, "$1")
     .replace(/\bSKILL\.md\b/gi, "SKILL md"));

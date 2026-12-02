@@ -188,6 +188,22 @@ const additionalCases = [
   ['로그인 API 수정하지 말고 기능 개선만 해줘',true],
 ];
 cases.push(...additionalCases);
+// RPL-166: noun-form requests and long GOAL documents must not be silently missed.
+const rpl166Cases = [
+  ["f1 개선", true],
+  ["f1 개선 요청", true],
+  ["f1 개선 아이디어가 뭐야?", false],
+  ["f1 개선 아이디어만 설명해줘", false],
+  // Long GOAL document: the request sits beyond the former 2000-character cut.
+  ["# GOAL\nRPL-166 배경과 목표 정리.\n" + "배경 설명 문장입니다. ".repeat(150) + "\nCarelog OAuth 로그인 흐름을 구현해줘.", true],
+  ["# GOAL\n" + "배경 설명 문장입니다. ".repeat(150) + "\nCarelog OAuth 로그인 흐름을 설명만 해줘.", false],
+  // RPL-166 real failure sentence: a GOAL header plus /dev-main-flow invocation with no action verb.
+  ["[Developer AI Platform · GOAL] 기존 하네스 개발 인수 및 실제 연속 개발 완성\n/dev-main-flow /RESUME /SENIOR /F1 /한글화\n레인별 목적 브랜치에서 구현·테스트·draft PR 생성과 갱신을 허용한다.", true],
+  ["1. f1 개선", true],
+  ["이게 뭐더라?", false],
+  ["왜 성공한거야?", false],
+];
+cases.push(...rpl166Cases);
 
 const newTrackableWorkCases = [
   ["Research·TechHive Skill 신규 개발해줘",true],

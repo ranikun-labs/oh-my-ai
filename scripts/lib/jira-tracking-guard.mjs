@@ -1,0 +1,650 @@
+// RPL-166: Jira tracking guard for Claude Code hooks.
+// Pure decision functions. scripts/oh-my-ai.mjs wires them into `hook claude PreToolUse|PostToolUse`.
+// Scope: blocks untracked git push / gh pr create / create_session and incomplete Jira creates.
+// Not a Jira writer: hooks cannot call MCP tools, so PR links are handed back as an instruction.
+import { existsSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+
+// Connector identity is matched by server-name pattern, never by a connector UUID: the UUID differs per account.
+// Claude Code treats a matcher with characters beyond letters, digits, "_" and "|" as a regex.
+const ATLASSIAN_SERVER = "mcp__.*[Aa]tlassian.*__";
+const CREATE_JIRA_OP = "createJiraIssue";
+const EXECUTE_WRITE_OP = "executeWrite";
+export const CREATE_SESSION_TOOL = "mcp__claude-code-remote__create_session";
+// Must equal the PreToolUse matcher in claude/settings.json and the claude.jira-tracking-guard spec in
+// scripts/merge-runtime-hooks.mjs (the merge compares strings exactly). scripts/test-jira-tracking-guard.mjs enforces this.
+export const PRE_TOOL_USE_MATCHER = `^(Bash|${CREATE_SESSION_TOOL}|${ATLASSIAN_SERVER}(${CREATE_JIRA_OP}|${EXECUTE_WRITE_OP}))$`;
+const CREATE_JIRA_RE = new RegExp(`^${ATLASSIAN_SERVER}${CREATE_JIRA_OP}$`, "u");
+const EXECUTE_WRITE_RE = new RegExp(`^${ATLASSIAN_SERVER}${EXECUTE_WRITE_OP}$`, "u");
+export const isJiraCreateTool = toolName => CREATE_JIRA_RE.test(String(toolName ?? ""));
+export const isAtlassianExecuteWriteTool = toolName => EXECUTE_WRITE_RE.test(String(toolName ?? ""));
+
+const RPL_KEY = /\bRPL-\d+\b/giu;
+// Opt-in marker: the guard acts only in repositories that contain this local file (".oh-my-ai/" is gitignored).
+// Ordinary repositories and sessions stay silent.
+export const OPT_IN_MARKER = path.join(".oh-my-ai", "jira-tracking.enabled");
+const PR_LINE = /^https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/\d+$/u;
+
+// Jira custom fields are matched by ID, not by label: the label is "Product (Target)" with a space on this site,
+// and label regexes drift. Values below come from the Owner's brief and are not checked against the live site.
+export const PRODUCT_FIELD_ID = "customfield_10108";
+export const COMPONENT_FIELD_ID = "customfield_10109";
+
+const DESCRIPTION_FACTS = [
+  ["Product", /\bProduct\s*[:：]\s*\S/iu],
+  ["Primary Repository", /\bPrimary\s+Repository\s*[:：]\s*\S/iu],
+  ["Area", /\bArea\s*[:：]\s*\S/iu],
+  ["AC", /(?:\bAC\b|Acceptance\s+Criteria)\s*[:：]\s*\S/iu],
+];
+
+const TICKET_CHOICE_HINT = "AskUserQuestion으로 티켓 선택을 물어라 (기존 RPL 이슈에 연결하거나 새 티켓 생성 중 하나를 사용자가 고르게 한다).";
+
+export function findRplKeys(text) {
+  return new Set((String(text ?? "").match(RPL_KEY) ?? []).map(key => key.toUpperCase()));
+}
+
+// ---------------------------------------------------------------------------
+// Shell command analysis (token level, not regex).
+// The lexer splits a command line into simple commands and collects nested bodies the shell would run:
+// $(...) and `...` (also inside double quotes). Single-quoted text is data and is never analysed.
+// ---------------------------------------------------------------------------
+
+const MAX_NESTING = 8;
+const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
+const GUARD_PROGRAMS = new Set(["git", "gh", "eval", ...SHELLS]);
+// Wrappers: skip forward to the first guarded program, so their own options need no parsing.
+const WRAPPERS = new Set(["env", "command", "exec", "nohup", "time", "builtin", "nice", "timeout", "sudo", "xargs", "stdbuf"]);
+const RESERVED = new Set(["!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until"]);
+// git global options that take a separate value (`-C <path>`). The `--opt=value` forms are single tokens.
+const GIT_OPTS_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"]);
+// Marks a word part the shell expands ($VAR, $(...), `...`). Its value is unknown to this hook.
+const DYN = "\u0000";
+// Environment names that choose the repository a git call uses. GIT_DIR and GIT_WORK_TREE are resolved like their options
+// (`--git-dir`, `--work-tree`). The rest redirect refs, objects, config or the index, which this guard does not model.
+const TARGET_ENV = new Set(["GIT_DIR", "GIT_WORK_TREE"]);
+const UNMODELLED_GIT_ENV = /^(GIT_COMMON_DIR|GIT_NAMESPACE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_INDEX_FILE|GIT_REPLACE_REF_BASE|GIT_CONFIG(?:_[A-Z0-9_]+)?)$/u;
+const isTargetEnvName = name => TARGET_ENV.has(name) || UNMODELLED_GIT_ENV.test(name);
+// A value the hook cannot turn into one path: empty, shell-expanded, or a tilde the shell may expand.
+const isUnresolvedValue = value => value === "" || value.includes(DYN) || value.startsWith("~");
+const nameOf = token => (token.includes("=") ? token.slice(0, token.indexOf("=")) : token);
+const ENV_BUILTINS = new Set(["export", "declare", "typeset", "readonly", "local"]);
+const MAX_ENV_TAINT_DEPTH = MAX_NESTING;
+
+function readSingleQuoted(s, start) {
+  const end = s.indexOf("'", start);
+  return { text: s.slice(start, end === -1 ? s.length : end), end: end === -1 ? s.length : end + 1 };
+}
+
+// Body of $( ... ) starting after "$(", tracking nested parens and quotes.
+function readSubstitution(s, start) {
+  let depth = 1;
+  let j = start;
+  while (j < s.length) {
+    const c = s[j];
+    if (c === "\\") { j += 2; continue; }
+    if (c === "'") { j = readSingleQuoted(s, j + 1).end; continue; }
+    if (c === "\"") {
+      j += 1;
+      while (j < s.length && s[j] !== "\"") j += s[j] === "\\" ? 2 : 1;
+      j += 1;
+      continue;
+    }
+    if (c === "(") depth += 1;
+    if (c === ")") {
+      depth -= 1;
+      if (depth === 0) return { body: s.slice(start, j), end: j + 1 };
+    }
+    j += 1;
+  }
+  throw new Error("unterminated command substitution");
+}
+
+function readBacktick(s, start) {
+  let j = start;
+  while (j < s.length && s[j] !== "`") j += s[j] === "\\" ? 2 : 1;
+  if (j >= s.length) throw new Error("unterminated backtick substitution");
+  return { body: s.slice(start, j), end: j + 1 };
+}
+
+// Returns { commands: string[][], bodies: string[] }. Words are dequoted.
+export function parseShellCommands(input) {
+  const s = String(input ?? "");
+  const commands = [];
+  const bodies = [];
+  let words = [];
+  let word = null;
+  const endWord = () => { if (word !== null) { words.push(word); word = null; } };
+  const endCommand = () => { endWord(); if (words.length) commands.push(words); words = []; };
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === " " || c === "\t" || c === "\r") { endWord(); i += 1; continue; }
+    if (c === "\n" || c === ";" || c === "|" || c === "(" || c === ")") { endCommand(); i += 1; continue; }
+    if (c === "&") {
+      // "&>", ">&", "<&" are redirections, not command separators.
+      if (s[i + 1] === ">" || s[i - 1] === ">" || s[i - 1] === "<") { word = (word ?? "") + c; i += 1; continue; }
+      endCommand(); i += 1; continue;
+    }
+    if (c === "#" && word === null) { // comment to end of line
+      while (i < s.length && s[i] !== "\n") i += 1;
+      continue;
+    }
+    if (c === "\\") { word = (word ?? "") + (s[i + 1] ?? ""); i += 2; continue; }
+    if (c === "'") { const q = readSingleQuoted(s, i + 1); word = (word ?? "") + q.text; i = q.end; continue; }
+    if (c === "\"") {
+      let j = i + 1;
+      let buf = "";
+      while (j < s.length && s[j] !== "\"") {
+        if (s[j] === "\\") { buf += s[j + 1] ?? ""; j += 2; continue; }
+        if (s[j] === "$" && s[j + 1] === "(") { const r = readSubstitution(s, j + 2); bodies.push(r.body); buf += DYN; j = r.end; continue; }
+        if (s[j] === "`") { const r = readBacktick(s, j + 1); bodies.push(r.body); buf += DYN; j = r.end; continue; }
+        if (s[j] === "$") { buf += DYN; j += 1; continue; }
+        buf += s[j];
+        j += 1;
+      }
+      word = (word ?? "") + buf;
+      i = j + 1;
+      continue;
+    }
+    if (c === "$" && s[i + 1] === "(") { const r = readSubstitution(s, i + 2); bodies.push(r.body); word = (word ?? "") + DYN; i = r.end; continue; }
+    if (c === "`") { const r = readBacktick(s, i + 1); bodies.push(r.body); word = (word ?? "") + DYN; i = r.end; continue; }
+    if (c === "$") { word = (word ?? "") + DYN; i += 1; continue; }
+    word = (word ?? "") + c;
+    i += 1;
+  }
+  endCommand();
+  return { commands, bodies };
+}
+
+function baseName(token) {
+  return path.posix.basename(String(token));
+}
+
+function isAssignment(token) {
+  return /^[A-Za-z_][A-Za-z0-9_]*=/u.test(token);
+}
+
+const HEAD_REF = "HEAD";
+// `git` global options that move the target repository. `-C` paths are relative to the previous `-C`.
+// `--git-dir` / `--work-tree` also resolve against the current target directory.
+// `git push` options that take a separate value: that value is not a remote or refspec.
+const PUSH_OPTS_WITH_VALUE = new Set(["-o", "--push-option", "--receive-pack", "--exec"]);
+// `gh pr create` options that take a separate value; those values are not positional words.
+const GH_PR_CREATE_VALUE_OPTS = new Set(["-t", "--title", "-b", "--body", "-B", "--base", "-H", "--head", "-l", "--label", "-a", "--assignee", "-r", "--reviewer", "-m", "--milestone", "--project", "-T", "--template", "-F", "--body-file", "-R", "--repo"]);
+
+// `shell -c '<script>'`, `sh -lc "<script>"`: the script is the argument after the flag that contains "c".
+function shellScript(args) {
+  for (let k = 0; k < args.length; k += 1) {
+    const token = args[k];
+    if (token === "-o" || token === "+o") { k += 1; continue; }
+    if (/^-[A-Za-z]*c[A-Za-z]*$/u.test(token)) return args[k + 1] ?? null;
+    if (token.startsWith("-") || token.startsWith("+")) continue;
+    return null; // script file or stdin: the contents are not available to the hook
+  }
+  return null;
+}
+
+// Branches a push writes: the destination of each refspec ("+src:dst", "dst", "refs/heads/dst"), or HEAD when none is named.
+function pushBranches(args) {
+  const positional = [];
+  for (let k = 0; k < args.length; k += 1) {
+    const token = args[k];
+    if (PUSH_OPTS_WITH_VALUE.has(token)) { k += 1; continue; }
+    if (token.startsWith("-")) continue;
+    positional.push(token);
+  }
+  const refspecs = positional.slice(1); // positional[0] is the remote
+  if (!refspecs.length) return [HEAD_REF];
+  return refspecs.map(spec => {
+    const bare = spec.replace(/^\+/u, "");
+    const dst = bare.slice(bare.lastIndexOf(":") + 1);
+    if (!dst || dst === HEAD_REF) return HEAD_REF;
+    return dst.replace(/^refs\/heads\//u, "");
+  });
+}
+
+// `git [global options] <subcommand> ...`: returns the subcommand, the target repository and the remaining args.
+// `-C` takes effect at once, so later relative paths resolve against it. `--git-dir` / `--work-tree` and the GIT_DIR /
+// GIT_WORK_TREE environment are resolved after the loop, from the final directory, as git does. A command-line option
+// overrides the environment value (git's own precedence). An unresolved value (`$`, `~`, empty) or an unmodelled GIT_* name
+// makes the target unverified: the caller must block it rather than guess.
+function parseGitGlobals(args, cwd, env = {}) {
+  const target = { cwd, gitDir: null, workTree: null, unverified: false };
+  let gitDirOpt = null;
+  let workTreeOpt = null;
+  let result = { subcommand: null, rest: [] };
+  for (let k = 0; k < args.length; k += 1) {
+    const token = args[k];
+    const eq = token.startsWith("--") ? token.indexOf("=") : -1;
+    const name = eq === -1 ? token : token.slice(0, eq);
+    if (name === "-C" || name === "--git-dir" || name === "--work-tree") {
+      const value = eq === -1 ? args[k + 1] : token.slice(eq + 1);
+      if (value === undefined) break;
+      if (eq === -1) k += 1;
+      if (isUnresolvedValue(value)) target.unverified = true;
+      if (name === "-C") target.cwd = path.resolve(target.cwd, value);
+      else if (name === "--git-dir") gitDirOpt = value;
+      else workTreeOpt = value;
+      continue;
+    }
+    if (GIT_OPTS_WITH_VALUE.has(token)) { k += 1; continue; }
+    if (token.startsWith("-")) continue;
+    result = { subcommand: token, rest: args.slice(k + 1) };
+    break;
+  }
+  for (const [name, value] of Object.entries(env)) {
+    if (UNMODELLED_GIT_ENV.test(name)) target.unverified = true;
+    if (TARGET_ENV.has(name) && isUnresolvedValue(value)) target.unverified = true;
+  }
+  const gitDirRaw = gitDirOpt ?? env.GIT_DIR ?? null;
+  const workTreeRaw = workTreeOpt ?? env.GIT_WORK_TREE ?? null;
+  target.gitDir = gitDirRaw === null ? null : path.resolve(target.cwd, gitDirRaw);
+  target.workTree = workTreeRaw === null ? null : path.resolve(target.cwd, workTreeRaw);
+  return { ...result, target };
+}
+
+// `gh [-R|--repo <owner/repo>] pr create [--head <branch>]`: null unless this is `pr create`.
+function ghPrCreateHead(args) {
+  const positional = [];
+  let head = null;
+  let repo = null; // `-R` / `--repo` value: the repository the PR is created in, when given
+  for (let k = 0; k < args.length; k += 1) {
+    const token = args[k];
+    if (GH_PR_CREATE_VALUE_OPTS.has(token)) {
+      if (token === "-H" || token === "--head") head = args[k + 1] ?? null;
+      if (token === "-R" || token === "--repo") repo = args[k + 1] ?? null;
+      k += 1;
+      continue;
+    }
+    if (token.startsWith("--head=")) { head = token.slice("--head=".length); continue; }
+    if (/^-H./u.test(token)) { head = token.slice(2); continue; }
+    if (token.startsWith("--repo=")) { repo = token.slice("--repo=".length); continue; }
+    if (/^-R./u.test(token)) { repo = token.slice(2); continue; }
+    if (token.startsWith("-")) continue;
+    positional.push(token);
+  }
+  if (positional[0] !== "pr" || positional[1] !== "create") return null;
+  return {
+    head: head ? head.slice(head.lastIndexOf(":") + 1) : null, // "owner:branch" -> "branch"
+    repo,
+  };
+}
+
+// One event per git/gh invocation the command line runs (including nested shells and substitutions).
+// `action` is set only for guarded calls; `program` lets callers count every gh call.
+// `env -S "<command line>"` / `--split-string=<command line>`: the string runs as a command line, so it is analysed as one.
+function envSplitString(args) {
+  for (let k = 0; k < args.length; k += 1) {
+    const token = args[k];
+    if (token === "-S" || token === "--split-string") return args[k + 1] ?? null;
+    if (token.startsWith("--split-string=")) return token.slice("--split-string=".length);
+    if (/^-S./u.test(token)) return token.slice(2);
+    if (token.startsWith("-") || isAssignment(token)) continue;
+    return null;
+  }
+  return null;
+}
+
+// A statement that changes the shell environment every later command in the same line inherits: export/declare of a
+// target variable, a bare `GIT_DIR=...`, or `source`/`.` (the file's contents are unknown here). `eval` is looked into.
+function changesTargetEnv(words, depth = 0) {
+  if (depth > MAX_ENV_TAINT_DEPTH) return true;
+  let i = 0;
+  while (i < words.length && (isAssignment(words[i]) || RESERVED.has(words[i]))) i += 1;
+  if (i >= words.length) return words.some(token => isAssignment(token) && isTargetEnvName(nameOf(token)));
+  const program = baseName(words[i]);
+  if (program === "." || program === "source") return true;
+  if (program === "eval") {
+    return parseShellCommands(words.slice(i + 1).join(" ")).commands.some(inner => changesTargetEnv(inner, depth + 1));
+  }
+  if (ENV_BUILTINS.has(program)) {
+    return words.slice(i + 1).some(token => {
+      const name = nameOf(token);
+      return name.includes(DYN) || isTargetEnvName(name);
+    });
+  }
+  return false;
+}
+
+// `inheritedUnverified` is true when an earlier statement in the same command line changed the shell environment.
+function analyzeWords(words, depth, cwd, inheritedUnverified) {
+  const env = {};
+  const collect = token => {
+    env[nameOf(token)] = token.slice(token.indexOf("=") + 1);
+  };
+  let i = 0;
+  while (i < words.length && (isAssignment(words[i]) || RESERVED.has(words[i]))) {
+    if (isAssignment(words[i])) collect(words[i]);
+    i += 1;
+  }
+  if (i >= words.length) return [];
+  let program = baseName(words[i]);
+  if (program === "env") {
+    const split = envSplitString(words.slice(i + 1));
+    if (split !== null) return commandEvents(split, cwd, depth + 1, inheritedUnverified);
+  }
+  if (WRAPPERS.has(program)) {
+    const next = words.findIndex((token, index) => index > i && GUARD_PROGRAMS.has(baseName(token)));
+    if (next === -1) return [];
+    // `env GIT_DIR=... git push`: assignments between the wrapper and the guarded program feed the same target resolution.
+    for (let k = i + 1; k < next; k += 1) if (isAssignment(words[k])) collect(words[k]);
+    i = next;
+    program = baseName(words[i]);
+  }
+  const args = words.slice(i + 1);
+  if (program === "git") {
+    const { subcommand, target, rest } = parseGitGlobals(args, cwd, env);
+    if (subcommand !== "push") return [];
+    return [{ program, action: "git push", ...target, unverified: inheritedUnverified || target.unverified, branches: pushBranches(rest) }];
+  }
+  if (program === "gh") {
+    const create = ghPrCreateHead(args);
+    if (!create) return [{ program, action: null }];
+    const { target } = parseGitGlobals([], cwd, env);
+    return [{ program, action: "gh pr create", ...target, unverified: inheritedUnverified || target.unverified, branches: [create.head || HEAD_REF], repo: create.repo }];
+  }
+  if (SHELLS.has(program)) {
+    const script = shellScript(args);
+    return script === null ? [] : commandEvents(script, cwd, depth + 1, inheritedUnverified);
+  }
+  if (program === "eval") return commandEvents(args.join(" "), cwd, depth + 1, inheritedUnverified);
+  return [];
+}
+
+// `inheritedUnverified`: the caller's command line already changed its environment (export/source) or is unverified.
+export function commandEvents(command, cwd, depth = 0, inheritedUnverified = false) {
+  if (depth > MAX_NESTING) throw new Error(`command nesting deeper than ${MAX_NESTING}`);
+  const { commands, bodies } = parseShellCommands(command);
+  // One line-level flag: an export/source anywhere in the line makes every guarded call in it unverified.
+  const unverified = inheritedUnverified || commands.some(words => changesTargetEnv(words));
+  const events = [];
+  for (const words of commands) events.push(...analyzeWords(words, depth, cwd, unverified));
+  for (const body of bodies) events.push(...commandEvents(body, cwd, depth + 1, unverified));
+  return events;
+}
+
+// Guarded calls with the repository they target. Each target: { action, cwd, gitDir, workTree, branches }.
+export function guardedTargets(command, cwd = process.cwd()) {
+  return commandEvents(command, cwd).filter(event => event.action);
+}
+
+// Guarded actions ("git push", "gh pr create") that this command line would run, including nested shells.
+export function guardedActions(command, depth = 0) {
+  return commandEvents(command, process.cwd(), depth).filter(event => event.action).map(event => event.action);
+}
+
+// ---------------------------------------------------------------------------
+
+function isFile(file) {
+  try { return statSync(file).isFile(); } catch { return false; }
+}
+
+// Opt-in check without spawning git on the hot path. The marker counts in cwd itself, or in the repository
+// root (the nearest ancestor holding ".git"). Only a GIT_DIR-style setup asks git, since it can name a root
+// without a ".git" entry above cwd.
+export function isJiraTrackingOptedIn(cwd) {
+  const start = path.resolve(cwd || process.cwd());
+  if (isFile(path.join(start, OPT_IN_MARKER))) return true;
+  let dir = start;
+  for (;;) {
+    if (existsSync(path.join(dir, ".git"))) return isFile(path.join(dir, OPT_IN_MARKER));
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  if (!process.env.GIT_DIR) return false;
+  const top = spawnSync("git", ["-C", start, "rev-parse", "--show-toplevel"], { encoding: "utf8", timeout: 3000 });
+  return top.status === 0 && isFile(path.join(top.stdout.trim(), OPT_IN_MARKER));
+}
+
+function gitQuery(argv, cwd) {
+  const result = spawnSync("git", argv, { cwd, encoding: "utf8", timeout: 3000 });
+  return result.status === 0 ? result.stdout.trim() : null;
+}
+
+// owner/repo in lower case from a GitHub remote URL (https or ssh). Null when it names no GitHub repository.
+function slugFromRemoteUrl(url) {
+  const m = /github\.com[:/]([^\s/]+)\/([^\s/]+?)(?:\.git)?\/?$/iu.exec(String(url ?? "").trim());
+  return m ? `${m[1]}/${m[2]}`.toLowerCase() : null;
+}
+
+// RPL-166 review MAJOR (context mixing): one context per guarded call. The marker, HEAD, origin and the key checked
+// against them all come from this object, so no value mixes two repositories.
+//   git: the repository git itself targets. Every query reuses the same -C / --git-dir / --work-tree argv, and the
+//        git directory it reports decides the repository root (marker) and the HEAD (branch) and origin (slug).
+//   gh: the cwd repository. It is consulted for HEAD and origin only when `-R` names that repository.
+export function resolveGuardContext(target, options = {}) {
+  const base = ["-C", target.cwd];
+  if (target.gitDir) base.push(`--git-dir=${target.gitDir}`);
+  if (target.workTree) base.push(`--work-tree=${target.workTree}`);
+  const gitDir = gitQuery([...base, "rev-parse", "--absolute-git-dir"], target.cwd);
+  let root = null;
+  if (gitDir) {
+    root = path.basename(gitDir) === ".git"
+      ? path.dirname(gitDir)
+      : gitQuery([...base, "rev-parse", "--show-toplevel"], target.cwd);
+  }
+  // A git dir with no work tree (bare repository) has no root to hold a marker. Falling back to the caller's cwd would
+  // borrow that checkout's marker (RPL-166 bypass). Such a target is unverified, so it is guarded, never silently skipped.
+  const bare = gitDir !== null && root === null;
+  const where = root ?? target.cwd;
+  const gitDirArg = gitDir ? [`--git-dir=${gitDir}`] : [];
+  const headBranch = typeof options.branch === "string"
+    ? options.branch
+    : (gitDir ? gitQuery([...gitDirArg, "rev-parse", "--abbrev-ref", "HEAD"], where) ?? "" : "");
+  const originSlug = gitDir ? slugFromRemoteUrl(gitQuery([...gitDirArg, "remote", "get-url", "origin"], where)) : null;
+  const optedIn = typeof options.optedIn === "boolean"
+    ? options.optedIn
+    : (bare ? true : isJiraTrackingOptedIn(where));
+  return { where, optedIn, headBranch, originSlug };
+}
+
+// Two repository identities are the same only when both are known and equal. An unresolved side never matches anything,
+// including another unresolved side (RPL-166 bypass: null === null borrowed the cwd checkout's branch).
+function sameRepo(a, b) {
+  return a !== null && b !== null && a === b;
+}
+
+// Branches this guarded call writes, resolved in the same context. For a gh `-R` naming another repository, the cwd
+// checkout's branch belongs to a different repository, so no branch is borrowed from it (empty = unknown).
+function contextBranches(ctx, target) {
+  if (target.action === "gh pr create") {
+    const head = target.branches[0];
+    if (head !== HEAD_REF) return [head];
+    const foreign = target.repo !== null && !sameRepo(slugFromGhRepoFlag(target.repo), ctx.originSlug);
+    return [foreign ? "" : ctx.headBranch];
+  }
+  return target.branches.map(branch => (branch === HEAD_REF ? ctx.headBranch : branch));
+}
+
+function deny(reason) {
+  return {
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: reason,
+    },
+  };
+}
+
+function isFilled(value) {
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "number") return true;
+  if (value && typeof value === "object") return isFilled(value.id) || isFilled(value.value);
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+// Only the exact field ID counts. Other fields such as "Component Area" or a label-only key never satisfy it.
+export function evaluateJiraCreateArgs(args) {
+  const missing = [];
+  const fields = args?.additional_fields && typeof args.additional_fields === "object" ? args.additional_fields : {};
+  const hasField = fieldId => isFilled(fields[fieldId]);
+  if (!hasField(PRODUCT_FIELD_ID)) missing.push(`Product(Target) 필드(${PRODUCT_FIELD_ID})`);
+  if (!hasField(COMPONENT_FIELD_ID)) missing.push(`Component(Target) 필드(${COMPONENT_FIELD_ID})`);
+  const description = String(args?.description ?? "");
+  for (const [label, pattern] of DESCRIPTION_FACTS) {
+    if (!pattern.test(description)) missing.push(`Description의 "${label}"`);
+  }
+  if (!missing.length) return null;
+  return deny(
+    `Jira 생성 차단 (RPL-166): 필수 사실이 빠졌습니다 — ${missing.join(", ")}. `
+    + "Product(Target)·Component(Target)을 채우고 Description에 Product, Primary Repository, Area, AC를 `라벨: 값` 형식으로 넣은 뒤 다시 만드세요.",
+  );
+}
+
+function optedIn(event, options) {
+  return typeof options.optedIn === "boolean" ? options.optedIn : isJiraTrackingOptedIn(event?.cwd);
+}
+
+export function evaluatePreToolUse(event, options = {}) {
+  const toolName = event?.tool_name;
+  const input = event?.tool_input && typeof event.tool_input === "object" ? event.tool_input : {};
+
+  if (toolName === "Bash") return evaluateBashCommand(event, input, options);
+  if (!optedIn(event, options)) return null;
+
+  if (isJiraCreateTool(toolName)) return evaluateJiraCreateArgs(input);
+  if (isAtlassianExecuteWriteTool(toolName) && input.name === "createJiraIssue") {
+    return evaluateJiraCreateArgs(input.inputs);
+  }
+
+  if (toolName === CREATE_SESSION_TOOL) {
+    const keys = findRplKeys(JSON.stringify(input));
+    if (keys.size) return null;
+    return deny(`연결된 RPL 키가 없어 하위 세션 생성을 차단합니다 (RPL-166). ${TICKET_CHOICE_HINT} 선택한 키를 하위 세션 prompt/title에 넣으세요.`);
+  }
+
+  return null;
+}
+
+// A key written in the command text can be attributed to a guarded call only when the command line has exactly one.
+// With several, the text may name another call's branch or repository, so each call must carry its own key in its branch.
+function attributableCommandKeys(command, targets) {
+  return targets.length === 1 ? findRplKeys(command) : new Set();
+}
+
+// RPL-166 review: each guarded call is judged in the repository it targets (its marker, its branch and its key), not the hook cwd.
+function evaluateBashCommand(event, input, options) {
+  const command = String(input.command ?? "");
+  const targets = guardedTargets(command, event?.cwd || process.cwd());
+  const commandKeys = attributableCommandKeys(command, targets);
+  for (const target of targets) {
+    // RPL-166 5차: a target the hook cannot resolve (shell-expanded or tilde values, GIT_* redirects, export/source of
+    // GIT_DIR in the same line) is not verified, so the call is blocked rather than judged in a guessed repository.
+    if (target.unverified) {
+      return deny(`대상 저장소를 확인할 수 없어 ${target.action}를 차단합니다 (RPL-166). GIT_DIR·GIT_WORK_TREE·-C·--git-dir 값이 셸 확장(\`$\`, \`~\`)이거나, export·source로 같은 명령 줄에서 환경이 바뀌었거나, 추적 대상이 아닌 GIT_* 변수가 지정되어 어느 저장소인지 확정되지 않습니다. 대상 경로를 리터럴로 적어 다시 실행하세요.`);
+    }
+    const ctx = resolveGuardContext(target, options);
+    if (!ctx.optedIn) continue;
+    if (commandKeys.size) continue;
+    const missing = contextBranches(ctx, target).filter(branch => !findRplKeys(branch).size);
+    if (missing.length) {
+      const shown = missing.map(branch => branch || "(확인 불가)").join(", ");
+      return deny(`연결된 RPL 키가 없어 ${target.action}(대상 브랜치: ${shown})를 차단합니다 (RPL-166). 브랜치명 또는 명령(PR 제목·본문)에 RPL 키가 있어야 합니다. ${TICKET_CHOICE_HINT}`);
+    }
+  }
+  return null;
+}
+
+// RPL-166 fail-open: an internal guard fault never blocks the tool call, but the user is told the check was skipped.
+export const JIRA_GUARD_FAILURE_ERROR_CODE = "hook_jira_tracking_failed";
+
+export function jiraGuardFailureWarning(error) {
+  const name = String(error?.name ?? "Error");
+  const message = String(error?.message ?? error).replace(/\s+/gu, " ").slice(0, 160);
+  return `Jira 가드 오류로 검사 생략됨 (RPL-166, fail-open): ${name}: ${message}. 이번 호출은 허용됐습니다. Jira 추적 여부를 직접 확인하세요.`;
+}
+
+// Hook payload for PreToolUse: a deny decision and/or a visible warning on internal failure. null = silent allow.
+export function jiraPreToolUsePayload(event, { evaluate = evaluatePreToolUse, options = {}, onFailure } = {}) {
+  let decision = null;
+  try {
+    decision = evaluate(event, options);
+  } catch (error) {
+    onFailure?.(error);
+    return { systemMessage: jiraGuardFailureWarning(error) };
+  }
+  return decision ? { ...decision } : null;
+}
+
+// Fields for PostToolUse: tracking context and/or a visible warning on internal failure. Never blocks.
+export function jiraPostToolUseFields(event, { evaluate = evaluatePostToolUse, options = {}, onFailure } = {}) {
+  try {
+    const result = evaluate(event, options);
+    return result?.additionalContext ? { additionalContext: result.additionalContext } : {};
+  } catch (error) {
+    onFailure?.(error);
+    return { systemMessage: jiraGuardFailureWarning(error) };
+  }
+}
+
+// The PR created by this call is the last full output line that is a PR URL. URLs inside prose are not it.
+function createdPrUrl(stdout) {
+  const lines = String(stdout).split(/\r?\n/u).map(line => line.trim()).filter(line => PR_LINE.test(line));
+  return lines[lines.length - 1] ?? null;
+}
+
+// owner/repo in lower case (GitHub names are case-insensitive). Null when the value does not name a GitHub repository.
+function slugFromPrUrl(url) {
+  const m = /^https:\/\/github\.com\/([^\s/]+)\/([^\s/]+)\/pull\/\d+$/u.exec(url);
+  return m ? `${m[1]}/${m[2]}`.toLowerCase() : null;
+}
+
+// `gh -R` / `--repo` value: "owner/repo" or "github.com/owner/repo".
+function slugFromGhRepoFlag(value) {
+  const parts = String(value ?? "").replace(/\/+$/u, "").split("/").filter(Boolean);
+  const slug = parts.length === 3 && parts[0].toLowerCase() === "github.com" ? parts.slice(1) : parts;
+  return slug.length === 2 ? `${slug[0]}/${slug[1]}`.toLowerCase() : null;
+}
+
+// Returns extra context only; never blocks. A PR created without a linked key is reported, not guessed.
+export function evaluatePostToolUse(event, options = {}) {
+  if (event?.tool_name !== "Bash") return null;
+  const command = String(event.tool_input?.command ?? "");
+  const events = commandEvents(command, event.cwd || process.cwd());
+  const creates = events.filter(item => item.action === "gh pr create");
+  if (!creates.length) return null;
+  const target = creates[0];
+  if (target.unverified) {
+    return {
+      additionalContext: "[HARNESS:jira-tracking] PR 생성 대상 저장소를 확정할 수 없어(셸 확장·환경변수 변경) 이번 PR을 기록하지 않았습니다. 추측하지 말고 gh pr view로 생성 저장소를 확인한 뒤 Jira에 기록하세요.",
+    };
+  }
+  const ctx = resolveGuardContext(target, options);
+  if (!ctx.optedIn) return null;
+  const response = event.tool_response && typeof event.tool_response === "object" ? event.tool_response : {};
+  if (response.is_error === true || response.interrupted === true) return null;
+  const stdout = typeof event.tool_response === "string" ? event.tool_response : String(response.stdout ?? "");
+  const prUrl = createdPrUrl(stdout);
+  if (!prUrl) return null;
+
+  // Another gh call in the same command line, or a second create, makes the output ambiguous: no URL is named.
+  const ghCalls = events.filter(item => item.program === "gh").length;
+  if (creates.length !== 1 || ghCalls !== 1) {
+    return {
+      additionalContext: "[HARNESS:jira-tracking] PR 생성 명령이 다른 gh 호출과 섞여 이번 PR 링크를 특정하지 못했습니다(추측해 기록하지 않음). gh pr view로 생성된 PR을 확인한 뒤 Jira에 기록하세요.",
+    };
+  }
+
+  // MAJOR 2: the URL must name this call's resolved repository (gh -R, else origin). Otherwise it is not this call's PR.
+  const expectedRepo = target.repo === null ? ctx.originSlug : slugFromGhRepoFlag(target.repo);
+  if (!expectedRepo || slugFromPrUrl(prUrl) !== expectedRepo) {
+    return {
+      additionalContext: `[HARNESS:jira-tracking] PR 링크(${prUrl})가 이번 gh 호출의 대상 저장소(${expectedRepo ?? "확인 불가"})와 일치하지 않아 기록하지 않았습니다. 추측하지 말고 gh pr view로 실제 생성 저장소를 확인한 뒤 Jira에 기록하세요.`,
+    };
+  }
+
+  // MAJOR 1: the key must come from this call's own target, the same as the PreToolUse check.
+  const allowedCalls = events.filter(item => item.action);
+  const keys = [...attributableCommandKeys(command, allowedCalls), ...contextBranches(ctx, target).flatMap(branch => [...findRplKeys(branch)])];
+  if (!keys.length) {
+    return {
+      additionalContext: `[HARNESS:jira-tracking] PR이 생성됐지만(${prUrl}) 연결된 RPL 키를 찾지 못했습니다. 추측하지 말고 ${TICKET_CHOICE_HINT} 그 뒤 Jira에 PR 링크를 기록하세요.`,
+    };
+  }
+  const key = keys[0];
+  return {
+    additionalContext: `[HARNESS:jira-tracking] PR 생성 성공: ${prUrl}. Hook은 Jira를 직접 쓸 수 없으니 이 세션에서 ${key}에 PR 링크를 기록하세요(addOrEditJiraIssueComment 등). 기록이 실패해도 PR은 되돌리지 않고 실패만 보고하세요.`,
+  };
+}
