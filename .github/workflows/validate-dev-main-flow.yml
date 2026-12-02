@@ -28,6 +28,9 @@ jobs:
       - name: Run Skill frontmatter YAML fixtures
         run: node scripts/test-skill-frontmatter-validation.cjs
 
+      - name: Run Tech Hive publish gate fixtures (offline)
+        run: node scripts/test-tech-hive-publish-check.mjs
+
       - name: Validate Jira closure draft source contract
         run: node scripts/test-dev-main-flow-jira-closure-contract.mjs
 

@@ -26,6 +26,9 @@ doctor-strict:
 work-start:
 	./scripts/work-start.sh
 
+test-tech-hive-publish-check:
+	node ./scripts/test-tech-hive-publish-check.mjs
+
 test-routing-fixtures:
 	./scripts/test-routing-fixtures.sh
 	bash ./scripts/test-f1-shared-routing.sh

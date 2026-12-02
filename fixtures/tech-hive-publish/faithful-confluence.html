@@ -1,0 +1,28 @@
+<h1>Example Quant — 정량 전략 검증 기술 연구 (synthetic fixture)</h1>
+<h2>01. F1 — 30초 핵심 판단</h2>
+<table><tbody><tr><th>질문</th><th>답</th></tr><tr><td>무엇인가</td><td>백테스트·성과분석 도구 조합</td></tr><tr><td>지금 적용</td><td>소규모 Pilot</td></tr></tbody></table>
+<h2>03. 기술 원리</h2>
+<p>샤프 지수는 초과수익을 변동성으로 나눈 값이다.</p>
+<ac:structured-macro ac:name="mathblock"><ac:plain-text-body><![CDATA[Sharpe = \frac{E[R_p - R_f]}{\sigma_p}]]></ac:plain-text-body></ac:structured-macro>
+<p>동일 수익률 12.5%라도 최대 낙폭(MDD)이 -35%인 전략과 -8%인 전략은 위험이 다르다.</p>
+<h2>05. 기술 비교 매트릭스</h2>
+<table><tbody>
+<tr><th>기술</th><th>역할</th><th>실행 모델</th><th>라이선스</th><th>판단</th></tr>
+<tr><td>VectorLab</td><td>전략 탐색</td><td>벡터화</td><td>Apache-2.0</td><td>직접 사용</td></tr>
+<tr><td>EventCore</td><td>실거래 엔진</td><td>이벤트 기반</td><td>Apache-2.0</td><td>보류</td></tr>
+<tr><td>StatsKit</td><td>성과 분석</td><td>리포트</td><td>MIT</td><td>직접 사용</td></tr>
+</tbody></table>
+<h2>06. 적용 아키텍처</h2>
+<table><tbody><tr><td>Data Feed</td><td>→</td><td>Strategy Lab</td><td>→</td><td>Risk Gate</td><td>→</td><td>Broker Adapter</td></tr></tbody></table>
+<h2>07. 사용자 화면 예시</h2>
+<ac:structured-macro ac:name="code"><ac:parameter ac:name="language">text</ac:parameter><ac:plain-text-body><![CDATA[┌ Strategy Lab ───────────────┐
+│ 기간: 2015-2025   수수료: 0.015% │
+│ [백테스트 실행]  CAGR 9.4%      │
+└─────────────────────────────┘]]></ac:plain-text-body></ac:structured-macro>
+<h2>09. Trade-off</h2>
+<p>백테스트 1회 250ms, 파라미터 그리드 400개 탐색 시 약 100초. 과최적화 위험이 3배 커진다.</p>
+<ac:structured-macro ac:name="code"><ac:parameter ac:name="language">python</ac:parameter><ac:plain-text-body><![CDATA[pf = Portfolio.from_signals(close, entries, exits, fees=0.00015)
+print(pf.sharpe_ratio())]]></ac:plain-text-body></ac:structured-macro>
+<h2>14. 원문</h2>
+<ul><li><a href="https://example.org/vectorlab/docs">https://example.org/vectorlab/docs</a> (조회일 2026-12-01)</li>
+<li><a href="https://example.org/eventcore/architecture">https://example.org/eventcore/architecture</a> (조회일 2026-12-01)</li></ul>

@@ -183,6 +183,22 @@ function runHook(args) {
     process.exit(0);
   }
 
+  if (runtime === "claude" && eventName === "PreToolUse") {
+    // RPL-196: Tech Hive publish gate. Child failure or timeout fails open.
+    const gateScript = path.join(findRepoRoot(), "scripts", "tech-hive-publish-check.mjs");
+    if (fs.existsSync(gateScript)) {
+      const gate = spawnSync(process.execPath, [gateScript, "hook"], {
+        input,
+        encoding: "utf8",
+        maxBuffer: 1024 * 1024,
+        timeout: 4000,
+      });
+      if (gate.status === 0 && gate.stdout) process.stdout.write(gate.stdout);
+      else if (gate.status !== 0 || gate.error) logHookFailure({ runtime, eventName, errorCode: childHookFailureCode(gate) });
+    }
+    process.exit(0);
+  }
+
   let codexCheckpointOutput = {};
   if (
     runtime === "codex"
