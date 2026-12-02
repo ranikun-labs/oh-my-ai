@@ -63,7 +63,7 @@ ok("TH-PC-004 publishing the approved original as-is passes", () => {
 // ---- Claude PreToolUse hook ----
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "th-publish-"));
 process.on("exit", () => fs.rmSync(tmp, { recursive: true, force: true }));
-const baseEnv = { ...process.env, XDG_STATE_HOME: path.join(tmp, "state"), OH_MY_AI_TECH_HIVE_TARGET_IDS: "" };
+const baseEnv = { ...process.env, XDG_STATE_HOME: path.join(tmp, "state"), XDG_CONFIG_HOME: path.join(tmp, "config-none"), OH_MY_AI_TECH_HIVE_TARGET_IDS: "" };
 const TOOL_CREATE = "mcp__atlassian__createConfluenceContent";
 const TOOL_UPDATE = "mcp__fc35cd8f-3a25-4341-b9aa-6de968784e9f__updateConfluenceContent";
 
@@ -168,13 +168,31 @@ ok("TH-PC-016 expired manifests are ignored; database/csv bodies are not checked
 });
 
 ok("TH-PC-017 configured Tech Hive target without an original enforces the baseline", () => {
-  const env = { ...baseEnv, XDG_STATE_HOME: path.join(tmp, "state-binding"), OH_MY_AI_TECH_HIVE_TARGET_IDS: "38305794, 555" };
-  let res = hook(createInput(read("shallow-no-source.md"), "38305794"), env);
+  const env = { ...baseEnv, XDG_STATE_HOME: path.join(tmp, "state-binding"), OH_MY_AI_TECH_HIVE_TARGET_IDS: "900900, 555" };
+  let res = hook(createInput(read("shallow-no-source.md"), "900900"), env);
   assert.equal(decision(res), "deny");
   assert.match(res.json.hookSpecificOutput.permissionDecisionReason, /원문/);
-  res = hook(createInput(read("faithful-confluence.html"), "38305794", "html"), env);
+  res = hook(createInput(read("faithful-confluence.html"), "900900", "html"), env);
   assert.equal(decision(res), null);
   assert.match(res.json?.hookSpecificOutput?.additionalContext || "", /NOT_RUN/);
+});
+
+ok("TH-PC-020 target IDs from the personal config file; a broken config fails open", () => {
+  const configHome = path.join(tmp, "config");
+  fs.mkdirSync(path.join(configHome, "oh-my-ai"), { recursive: true });
+  const configFile = path.join(configHome, "oh-my-ai", "tech-hive.json");
+  fs.writeFileSync(configFile, JSON.stringify({ target_ids: ["900901", 900902] }));
+  const env = { ...baseEnv, XDG_STATE_HOME: path.join(tmp, "state-config"), XDG_CONFIG_HOME: configHome };
+  let res = hook(createInput(read("shallow-no-source.md"), "900901"), env);
+  assert.equal(decision(res), "deny");
+  res = hook({ tool_name: TOOL_UPDATE, tool_input: { cloudId: "x", contentId: "900902", body: { format: "markdown", value: read("shallow-no-source.md") } } }, env);
+  assert.equal(decision(res), "deny"); // numeric IDs are accepted too
+  res = hook(createInput(read("shallow-no-source.md"), "123"), env);
+  assert.equal(decision(res), null);
+  fs.writeFileSync(configFile, "{broken");
+  res = hook(createInput(read("shallow-no-source.md"), "900901"), env);
+  assert.equal(res.status, 0);
+  assert.equal(decision(res), null);
 });
 
 ok("TH-PC-018 CLI check reports the three categories", () => {
