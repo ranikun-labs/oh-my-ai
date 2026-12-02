@@ -231,12 +231,81 @@ function normalizeScope(text) {
     : tokens).join(" ");
 }
 
+function retainRequestProse(text) {
+  const prose = [];
+  let openFence = null;
+  let listIndent = 0;
+  let listQuote = "";
+  let quoteParagraph = false;
+  // A quoted paragraph that itself carries a development action is a quoted request; a following
+  // unquoted line without a blank line is then a new instruction, not part of the quote.
+  let quoteParagraphAction = false;
+  let pendingQuotedContext = false;
+  for (const line of text.split(/\r\n?|\n/u)) {
+    const listQuoteIndent = listIndent > 0 && listQuote === "" && line.startsWith(" ".repeat(listIndent))
+      ? listIndent : 0;
+    const quoteMarker = /^(?: {0,3}(?:(?:[-+*]|\d{1,9}[.)]) +)?(?: {0,3}>[ \t]?)+)/u.exec(line.slice(listQuoteIndent))?.[0];
+    const quote = quoteMarker ? line.slice(0, listQuoteIndent) + quoteMarker : "";
+    if (quote && !quoteParagraph) quoteParagraphAction = DEVELOPMENT_ACTION.test(line.slice(quote.length));
+    const lazyQuote = quoteParagraph && !quoteParagraphAction && !quote && line.trim() !== ""
+      && !/^ {0,3}(?:#{1,6} |[-+*] |\d{1,9}[.)] |`{3,}|~{3,}|(?:-[ \t]*){3,}$|(?:\*[ \t]*){3,}$|(?:_[ \t]*){3,}$)/u.test(line);
+    quoteParagraph = (quote !== "" || lazyQuote) && line.slice(quote.length).trim() !== "";
+    const quoteLevel = quote.replace(/[^>]/gu, "");
+    let content = line.slice(quote.length);
+    if (openFence && (openFence.quoteLevel !== quoteLevel
+      || (openFence.indent > 0 && content.trim() !== "" && !content.startsWith(" ".repeat(openFence.indent))))) {
+      openFence = null;
+    }
+    if (!openFence && (quoteLevel !== listQuote
+      || (content.trim() !== "" && !content.startsWith(" ".repeat(listIndent))))) {
+      listIndent = 0;
+    }
+    const list = !openFence && /^ {0,3}(?:[-+*]|\d{1,9}[.)]) {1,4}/u.exec(content)?.[0];
+    if (list) {
+      listIndent = list.length;
+      listQuote = quoteLevel;
+    }
+    content = content.slice(openFence?.indent ?? listIndent);
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(content);
+    if (openFence) {
+      if (fence && fence[1][0] === openFence.marker[0] && fence[1].length >= openFence.marker.length &&
+          !fence[2].trim()) {
+        openFence = null;
+        quoteParagraph = false;
+      }
+      continue;
+    }
+    if (fence && !(fence[1][0] === "`" && fence[2].includes("`"))) {
+      openFence = { marker: fence[1], quoteLevel, indent: listIndent };
+      quoteParagraph = false;
+      prose.push(".");
+      continue;
+    }
+    // Preserve the target title for explicit follow-ups and scoped withdrawals.
+    const quoteText = line.slice(quote.length);
+    if (!quote && !lazyQuote && line.trim() !== "" && pendingQuotedContext) {
+      if (/^\s*(?:(?:이|위)\s*)?(?:요청의\s*)?(?:문장|문구|표현|맞춤법)\s*(?:을|를|은|는)?\s*(?:수정|고쳐|다듬|변경)|^\s*(?:fix|rewrite|edit)\s+(?:(?:the|this)\s+)?(?:wording|sentence|phrasing)\b/iu.test(line)) {
+        prose.push(".");
+      }
+      pendingQuotedContext = false;
+    }
+    if ((quote || lazyQuote) && !pendingQuotedContext) {
+      prose.push(".");
+      pendingQuotedContext = true;
+    }
+    prose.push(quote || lazyQuote ? quoteText
+      .replace(new RegExp(NO_IMPLEMENTATION.source, "giu"), "")
+      .replace(new RegExp(EXPLANATION_ONLY.source, "giu"), "")
+      .replace(new RegExp(DEVELOPMENT_ACTION.source, "giu"), "")
+      .replace(/[.!?。;]/gu, " ") : line);
+  }
+  return prose.join("\n");
+}
+
 // A quoted command is data, not an instruction. Keep quoted artifact names
 // without actions (e.g. 'Research Skill' 개발해줘) available as targets.
 function maskQuotedCommands(prompt) {
   return prompt
-    .replace(/```[\s\S]*?(?:```|$)/gu, value => " ".repeat(value.length))
-    .replace(/^[ \t]*>[^\r\n]*/gmu, value => " ".repeat(value.length))
     .replace(/“[^”]*”|‘[^’]*’|"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`/gu, value =>
       DEVELOPMENT_ACTION.test(value.slice(1, -1)) && DEVELOPMENT_TARGET.test(value)
         ? " ".repeat(value.length) : value);
@@ -246,7 +315,12 @@ export function needsJiraFirstDevelopmentPreflight(prompt) {
   if (typeof prompt !== "string") return false;
   // Normalize file references before recognizing quoted commands. A quoted
   // filename is a target; a quoted request is data, not an instruction.
-  let limited = maskQuotedCommands(prompt.trim().slice(0, 2000)
+  // Fenced examples and blockquotes (also inside list items) are data; keep only request prose.
+  const content = prompt.trimStart();
+  const leadingWhitespace = prompt.slice(0, prompt.length - content.length);
+  const firstLineIndent = leadingWhitespace.slice(leadingWhitespace.lastIndexOf("\n") + 1);
+  let limited = maskQuotedCommands(retainRequestProse(firstLineIndent + content.slice(0, 2000))
+    .trim()
     .replace(/`(SKILL\.md)`/gi, "$1")
     .replace(/\bSKILL\.md\b/gi, "SKILL md"));
   if (!limited || !DEVELOPMENT_TARGET.test(limited)) return false;
