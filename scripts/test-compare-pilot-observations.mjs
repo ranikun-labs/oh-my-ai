@@ -151,3 +151,17 @@ test("reused evidence must target the current HEAD SHA", () => {
   assert.equal(compare(baseline, { ...reused(head), targetHeadSha: "UNKNOWN" }).exit, 1);
   assert.equal(compare(baseline, { ...candidate, evidence: { reused: false } }).exit, 0);
 });
+
+test("reuse metadata with a missing or non-boolean reused flag is not comparable", () => {
+  const head = "a".repeat(40);
+  const stale = "b".repeat(40);
+  const refused = { exit: 1, body: { status: "NOT_COMPARABLE", reasons: ["evidence.reused"] } };
+  const withEvidence = (evidence) => ({ ...candidate, targetHeadSha: head, evidence });
+  // A stale SHA must not slip through just because the reuse flag is not the boolean true.
+  assert.deepEqual(compare(baseline, withEvidence({ targetHeadSha: stale })), refused);
+  assert.deepEqual(compare(baseline, withEvidence({ reused: "true", targetHeadSha: stale })), refused);
+  assert.deepEqual(compare(baseline, withEvidence({ reused: "true", targetHeadSha: head })), refused);
+  assert.deepEqual(compare(baseline, withEvidence({ reused: 1, targetHeadSha: head })), refused);
+  assert.deepEqual(compare(baseline, { ...candidate, evidence: null }), refused);
+  assert.deepEqual(compare({ ...baseline, targetHeadSha: head, evidence: { targetHeadSha: stale } }, candidate), refused);
+});

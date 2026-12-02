@@ -27,6 +27,13 @@ const isSha = (value) => typeof value === "string" && /^[0-9a-f]{40}$/.test(valu
 // Reused evidence is valid only for the HEAD it verified. If the evidence's
 // target HEAD SHA differs from the observation's current target HEAD SHA, the
 // evidence must be re-verified before the observation is compared.
+// Reuse metadata whose flag is missing or not a boolean (e.g. the string "true")
+// cannot prove whether the evidence was reused, so the SHA check must not be skipped.
+function unverifiedReuse(observation) {
+  return observation?.evidence !== undefined &&
+    typeof observation.evidence?.reused !== "boolean";
+}
+
 function staleEvidence(observation) {
   if (observation?.evidence?.reused !== true) return false;
   return !isSha(observation.targetHeadSha) ||
@@ -86,6 +93,7 @@ function compare(before, after) {
       !MODES.some((group) => group.includes(before?.mode) && group.includes(after?.mode))) {
     reasons.push("intervention pair");
   }
+  if (unverifiedReuse(before) || unverifiedReuse(after)) reasons.push("evidence.reused");
   if (staleEvidence(before) || staleEvidence(after)) reasons.push("evidence.targetHeadSha");
   if (reasons.length > 0) return { status: "NOT_COMPARABLE", reasons };
 

@@ -10,4 +10,4 @@ Codex 사용량을 비교할 때는 `conditions.runtime`을 `codex`로 쓰고 `a
 
 Context Pilot 전에는 Objective, 완료 기준, 승인, HEAD, Writer, 결과·Finding 참조와 다음 READY를 기존 Checkpoint/Handoff에 보존합니다. 재개 후 해당 내용이 일치하는지 확인한 뒤 비교합니다. Lean Pilot에서는 시간과 작업량의 차이를 해석하기 전에 필수 검증과 승인 결과를 확인합니다.
 
-근거를 재사용한 관측값은 `targetHeadSha`(현재 대상 HEAD, 40자리 소문자 SHA)와 `evidence: { "reused": true, "targetHeadSha": "<근거의 대상 HEAD SHA>" }`를 기록합니다. 근거의 대상 HEAD SHA가 현재 대상 HEAD SHA와 다르거나 확인되지 않으면 `NOT_COMPARABLE`(사유 `evidence.targetHeadSha`)을 반환하며, 해당 근거를 재검증한 뒤 비교합니다.
+근거를 재사용한 관측값은 `targetHeadSha`(현재 대상 HEAD, 40자리 소문자 SHA)와 `evidence: { "reused": true, "targetHeadSha": "<근거의 대상 HEAD SHA>" }`를 기록합니다. 근거의 대상 HEAD SHA가 현재 대상 HEAD SHA와 다르거나 확인되지 않으면 `NOT_COMPARABLE`(사유 `evidence.targetHeadSha`)을 반환하며, 해당 근거를 재검증한 뒤 비교합니다. `evidence`를 기록했는데 `reused`가 없거나 불리언이 아니면(예: 문자열 `"true"`) SHA와 무관하게 `NOT_COMPARABLE`(사유 `evidence.reused`)을 반환합니다.
