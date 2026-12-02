@@ -178,4 +178,28 @@ for (const scenario of fixture.scenarios) {
   console.log("passed: legacy preview is consumed once and never reused");
 }
 
+// 회귀(MAJOR): 승인 ID는 시도(attempt)에 묶여야 한다. 내용이 같은 Preview는 시도 A·B에서 같은 preview_id를 가지므로,
+// 시도 A의 승인이 시도 B의 Create를 허가하면 안 된다. (재현: 같은 내용, 서로 다른 시도)
+{
+  const runtimeEvidence = { jira_site_origin: "https://jira.example" };
+  const publishedPreview = () => {
+    const begun = beginJiraTicketCreateWorkflow({ runtime: "codex", contract, metadata, capabilities: readyCapabilities, runtime_evidence: runtimeEvidence });
+    return applyJiraSearchResult(begun.state, { status: "none", tool_call_count: 1 });
+  };
+  const attemptA = publishedPreview();
+  const attemptB = publishedPreview();
+  assert.notEqual(attemptA.state.attempt_id, attemptB.state.attempt_id, "두 시도는 서로 다른 attempt_id를 가져야 한다");
+
+  const approvalFromA = { status: "approved", preview_id: attemptA.state.preview_id };
+  const crossAttempt = applyJiraPreviewApproval(attemptB.state, approvalFromA);
+  assert.equal(crossAttempt.required_action, null, "시도 A의 승인으로 시도 B의 Create를 허가하면 안 된다");
+  assert.notEqual(crossAttempt.report.approval_status, "approved", "시도 B는 시도 A의 승인으로 approved가 되면 안 된다");
+
+  // 같은 시도의 자기 승인은 여전히 Create 1회를 허가해야 한다(수정이 정상 경로를 막지 않는지 확인).
+  const ownApproval = applyJiraPreviewApproval(attemptB.state, { status: "approved", preview_id: attemptB.state.preview_id });
+  assert.equal(ownApproval.required_action?.type, "jira.create_required", "같은 시도의 승인은 Create 1회를 허가해야 한다");
+
+  console.log("passed: approval from another attempt with identical preview content does not authorize Create");
+}
+
 console.log("jira-ticket MCP-backed Create Workflow fixtures passed");
