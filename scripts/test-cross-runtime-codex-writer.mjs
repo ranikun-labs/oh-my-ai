@@ -533,6 +533,61 @@ try {
     }
   });
 
+  // D. Review follow-ups (MAJOR): compare-and-delete on release, and HEAD re-check right before spawn.
+  // The rival simulates another owner writing the task lock in the window between this runner's check and its
+  // delete. It fires only on the release path: a rename or unlink whose source is the task lock itself.
+  const rivalAtRelease = (lockFile, rivalText) => {
+    let fired = false;
+    const hit = src => { if (!fired && src === lockFile) { fired = true; fs.writeFileSync(lockFile, rivalText); } };
+    return { fired: () => fired, fs: { ...fs, unlinkSync: p => { hit(p); return fs.unlinkSync(p); },
+      renameSync: (a, b) => { hit(a); return fs.renameSync(a, b); } } };
+  };
+
+  await test("release never deletes a task lock another owner wrote during the release window", async () => {
+    const f = fixture();
+    const rival = JSON.stringify({ taskId, attemptId: "rival", worktree: fs.realpathSync.native(f.repo.wt),
+      ownerToken: "rival-token" });
+    const hook = rivalAtRelease(f.taskLock, rival);
+    f.deps.fs = hook.fs;
+    const result = await run(f);
+    assert.equal(hook.fired(), true, "the release path must run");
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.ok(fs.existsSync(f.taskLock), "the rival lock must survive");
+    assert.equal(fs.readFileSync(f.taskLock, "utf8"), rival);
+  });
+
+  await test("manual release never deletes a lock rewritten after it was inspected", async () => {
+    const f = fixture();
+    const dead = { taskId, attemptId: "crashed", worktree: fs.realpathSync.native(f.repo.wt), pid: deadPid() };
+    seedLock(f.taskLock, dead);
+    seedLock(f.worktreeLock, dead);
+    const rival = JSON.stringify({ taskId, attemptId: "rival", worktree: fs.realpathSync.native(f.repo.wt),
+      ownerToken: "rival-token" });
+    const hook = rivalAtRelease(f.taskLock, rival);
+    const result = releaseWriterLock(taskId, { by: "owner-test", reason: "race", stateRoot: f.stateRoot, fs: hook.fs });
+    assert.equal(hook.fired(), true, "the manual release path must run");
+    assert.notEqual(result.status, "RELEASED", JSON.stringify(result));
+    assert.equal(fs.readFileSync(f.taskLock, "utf8"), rival, "the rival lock must survive");
+  });
+
+  await test("a HEAD that moves after the revision check but before spawn blocks the run", async () => {
+    const f = fixture();
+    let moved = false;
+    f.deps.git = (cwd, args) => {
+      // The guard-env lookups are the last git calls before spawn; move HEAD right there.
+      if (!moved && args[0] === "config") {
+        moved = true;
+        execFileSync("git", ["-C", cwd, "commit", "-q", "--allow-empty", "-m", "moved before spawn"], { stdio: "ignore" });
+      }
+      return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    };
+    const result = await run(f);
+    assert.equal(moved, true, "the hook must fire");
+    assert.equal(result.code, "REVISION_MISMATCH", JSON.stringify(result));
+    assert.equal(f.calls.length, 0, "no child may spawn when HEAD moved");
+    assert.deepEqual(lockFiles(f), []);
+  });
+
   console.log(`cross-runtime writer tests passed: ${count}`);
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
