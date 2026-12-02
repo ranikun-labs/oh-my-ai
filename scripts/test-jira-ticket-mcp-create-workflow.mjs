@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { createFakeJiraMcpAdapter } from "./lib/jira-ticket-fake-mcp-adapter.mjs";
 import { CONTRACT_FIELDS, applyJiraPreviewApproval, applyJiraSearchResult, beginJiraTicketCreateWorkflow, runJiraTicketCreateWorkflow } from "./lib/jira-ticket-create-workflow.mjs";
+import * as jiraWorkflow from "./lib/jira-ticket-create-workflow.mjs";
 
 // 레거시 소비 원장을 테스트 전용 임시 디렉터리로 돌린다(사용자 state 디렉터리에 기록하지 않음).
 process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR ??= fs.mkdtempSync(path.join(os.tmpdir(), "jira-preview-ledger-"));
@@ -220,6 +221,53 @@ for (const scenario of fixture.scenarios) {
   assert.equal(report.actual_issue_key, null);
   assert.equal(report.automatic_retry, false);
   console.log("passed: create-rejected-before-jira-call-records-zero");
+}
+
+// Reproduction helpers: drive the pure stages to the point where Create is next.
+const SITE_EVIDENCE = { jira_site_origin: "https://jira.example" };
+function stateAwaitingCreate() {
+  let step = jiraWorkflow.beginJiraTicketCreateWorkflow({ runtime: "codex", contract, metadata, capabilities: readyCapabilities, runtime_evidence: SITE_EVIDENCE });
+  step = jiraWorkflow.applyJiraSearchResult(step.state, { status: "none", tool_call_count: 1 });
+  step = jiraWorkflow.applyJiraPreviewApproval(step.state, { status: "approved", preview_id: step.state.preview_id });
+  assert.equal(step.required_action.type, "jira.create_required");
+  return step.state;
+}
+const REJECTED_BEFORE_CALL = { tool_call_count: 0, mutation_status: "not_started" };
+
+// Reproduction 1: a Create rejection must not erase evidence of an earlier Jira call.
+{
+  const state = stateAwaitingCreate();
+  state.report.create_call_count = 1;
+  state.report.write_evidence.push("Create tool calls: 1");
+  const report = jiraWorkflow.applyJiraCreateResult(state, { kind: "rejected_before_call", ...REJECTED_BEFORE_CALL }).report;
+  assert.notEqual(report.mutation_status, "0", "prior call evidence must not be overwritten to zero writes");
+  assert.equal(report.mutation_status, "possibly_applied");
+  assert.equal(report.create_call_count, 1, "prior create_call_count must survive");
+  console.log("passed: create-rejection-keeps-prior-call-evidence");
+}
+
+// Reproduction 2: a rejection kind without connector proof (tool_call_count 0 + not_started) is ambiguous.
+{
+  const state = stateAwaitingCreate();
+  const report = jiraWorkflow.applyJiraCreateResult(state, { kind: "rejected_before_call" }).report;
+  assert.notEqual(report.mutation_status, "0", "unproven rejection must not record zero writes");
+  assert.equal(report.mutation_status, "possibly_applied");
+  console.log("passed: unproven-create-rejection-stays-ambiguous");
+}
+
+// Reproduction 3: in Target mode, a rejection outside the await_create stage must quarantine, not report 0.
+{
+  const state = {
+    target_mode: true, stage: "await_intent", metadata: metadata, runtime_evidence: SITE_EVIDENCE,
+    approved_snapshot: { target_create: { request_id: "req-1234567", ledger_ref: "ledger:1" } },
+    report: { create_attempted: false, create_call_count: 0, mutation_status: "0", write_evidence: [],
+      actual_issue_key: null, actual_issue_url: null, automatic_retry: false, allowed_next_step: "" },
+  };
+  const report = jiraWorkflow.applyJiraCreateResult(state, { kind: "rejected_before_call", ...REJECTED_BEFORE_CALL }).report;
+  assert.notEqual(report.mutation_status, "0", "out-of-stage rejection must not report zero writes");
+  assert.equal(report.mutation_status, "possibly_applied");
+  assert.equal(report.automatic_retry, false);
+  console.log("passed: target-out-of-stage-rejection-quarantines");
 }
 
 console.log("jira-ticket MCP-backed Create Workflow fixtures passed");

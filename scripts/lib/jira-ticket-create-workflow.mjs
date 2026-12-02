@@ -532,15 +532,37 @@ export function applyJiraPreviewApproval(state, approval) {
 /** Only an explicit pre-call rejection (no Jira tool invoked) may record zero writes; any other throw stays ambiguous. */
 function createCallFailure(error) {
   if (error?.tool_call_count === 0 && error?.mutation_status === "not_started")
-    return { kind: "rejected_before_call", tool_call_count: 0 };
+    return { kind: "rejected_before_call", tool_call_count: 0, mutation_status: "not_started" };
   return { kind: "timeout", tool_call_count: 1 };
 }
 
+function hasPriorCreateCallEvidence(report) {
+  return (report.create_call_count ?? 0) !== 0 || report.actual_issue_key != null
+    || report.write_evidence.some((line) => /^Create tool calls: [1-9]/.test(line));
+}
+
+// Zero writes is only claimed when the connector proved "not_started" with
+// tool_call_count 0 and no earlier Create call is on record. Anything else is
+// treated as a call that may have happened.
+function normalizeCreateOutcome(report, created) {
+  if (created?.kind !== "rejected_before_call") return created;
+  const proven = created.tool_call_count === 0 && created.mutation_status === "not_started"
+    && !hasPriorCreateCallEvidence(report);
+  return proven ? created : { kind: "timeout", tool_call_count: 1 };
+}
+
 /** Validates a runtime-normalized Create result without constructing a Jira URL or Key. */
-export function applyJiraCreateResult(state, created) {
+export function applyJiraCreateResult(state, rawCreated) {
+  // Read prior evidence before anything below writes to the report.
+  const created = normalizeCreateOutcome(state.report, rawCreated);
   state.report.create_attempted = true;
-  if (created?.kind === "rejected_before_call") {
-    // Rejected before the Jira tool call: no write happened, so never report possibly_applied.
+  const targetExpected = Boolean(state?.approved_snapshot?.target_create || state?.metadata?.target_create || state?.preview?.target_create);
+  if (created.kind === "rejected_before_call") {
+    // Only a proven pre-call rejection may end here, and only at the stage where Create was allowed.
+    if (targetExpected && state.target_mode !== true)
+      return targetQuarantine(state, "Target classification stage flag tampered");
+    if (state.target_mode && (state.stage !== "await_create" || approvedTargetSnapshotError(state)))
+      return targetQuarantine(state, "Rejected Create outside the approved Create stage");
     state.report.create_call_count = 0;
     state.report.write_evidence.push("Create tool calls: 0 (rejected before the Jira call)");
     return terminal(state, {
@@ -550,7 +572,6 @@ export function applyJiraCreateResult(state, created) {
   }
   // A Jira Create result may already represent a real mutation. Until both GET
   // and durable Origin registration pass it is never safe to report 0 writes.
-  const targetExpected = Boolean(state?.approved_snapshot?.target_create || state?.metadata?.target_create || state?.preview?.target_create);
   if (targetExpected) state.report.mutation_status = "possibly_applied";
   state.report.create_call_count = created?.tool_call_count ?? 0;
   state.report.actual_issue_key = created?.key ?? null;
