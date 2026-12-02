@@ -397,6 +397,11 @@ export async function runCodexWriter(request, deps = {}) {
   if (typeof worktreePath !== "string" || !paths.isAbsolute(worktreePath)) return blocked("WRITER_WORKTREE_INVALID");
   if (request.cwd !== undefined && (typeof request.cwd !== "string" ||
       paths.resolve(request.cwd) !== paths.resolve(worktreePath))) return blocked("WRITER_WORKTREE_INVALID");
+  // Opt-in commit after verification (RPL-228). Validated here so a bad message is refused before any spawn or lock.
+  if (request.writerCommit !== undefined && typeof request.writerCommit !== "boolean") return blocked("REQUEST_INVALID");
+  const commitMessage = request.writerCommitMessage ?? `chore(writer): ${taskId} 시도 ${attemptId} 변경 반영`;
+  if (request.writerCommit === true && (typeof commitMessage !== "string" || !nonEmpty(commitMessage) ||
+      commitMessage.length > 200 || /[\r\n\0]/.test(commitMessage))) return blocked("REQUEST_INVALID");
 
   // The Owner approval binds one task, one worktree, a scope and one revision.
   if (!ownerApproval || typeof ownerApproval !== "object" || ownerApproval.taskId !== taskId ||
@@ -473,6 +478,39 @@ export async function runCodexWriter(request, deps = {}) {
     }
   } };
   const head = () => git(worktree, ["rev-parse", "HEAD"]).trim();
+  // Writer commit (RPL-228, opt-in, runs only after every verification pass). Main commits the verified in-scope
+  // changes; the sandboxed child cannot write the common git dir, so it never commits them itself.
+  // --no-verify skips pre-commit and commit-msg; the empty core.hooksPath also skips post-commit, which --no-verify
+  // does not skip. Writer content is untrusted, so no repo hook runs under the Main identity.
+  // Any failure after the commit is attempted is INDETERMINATE: a half-done commit is never reported as success.
+  const commitVerified = (outcome, scope) => {
+    const failed = () => {
+      let current = null;
+      try { current = head(); } catch {}
+      return { ...outcome, status: "INDETERMINATE", code: "WRITER_COMMIT_FAILED", retryAllowed: false,
+        writer: { ...outcome.writer, postHead: current ?? outcome.writer.postHead } };
+    };
+    try {
+      const pending = [...new Set(dirtyPaths(git, worktree))].sort();
+      if (pending.length === 0) return outcome;
+      if (pending.some(file => !inScope(file, scope))) return failed();
+      const configValue = key => git(worktree, ["config", "--get", key]).trim();
+      if (!configValue("user.name") || !configValue("user.email")) return failed();
+      const noHooks = paths.join(stateRoot, "writer-git-guard", "no-hooks");
+      fs.mkdirSync(noHooks, { recursive: true });
+      git(worktree, ["add", "--", ...pending]);
+      git(worktree, ["-c", `core.hooksPath=${noHooks}`, "commit", "--no-verify", "-q", "-m", commitMessage]);
+      const newHead = head();
+      const postHead = outcome.writer.postHead;
+      if (newHead === postHead || git(worktree, ["rev-parse", "HEAD^"]).trim() !== postHead) return failed();
+      const committed = [...new Set(commitPaths(git, worktree, postHead, newHead))].sort();
+      if (committed.join("\0") !== pending.join("\0") || committed.some(file => !inScope(file, scope))) return failed();
+      if (dirtyPaths(git, worktree).length > 0) return failed();
+      return { ...outcome, writer: { ...outcome.writer, commit: newHead, postHead: newHead } };
+    } catch {
+      return failed();
+    }
+  };
   try {
     let preHead;
     try { preHead = head(); } catch { return blocked("WRITER_WORKTREE_INVALID"); }
@@ -538,6 +576,9 @@ export async function runCodexWriter(request, deps = {}) {
     if (outOfScope.length > 0) {
       return { ...outcome, status: "FAILED", priorCode: outcome.code ?? null, code: "WRITER_SCOPE_VIOLATION",
         retryAllowed: false, outOfScope: outOfScope.slice(0, 50), changedCount: changed.length };
+    }
+    if (request.writerCommit === true && outcome.status === "SUCCEEDED") {
+      return commitVerified(outcome, ownerApproval.scope);
     }
     return outcome;
   } finally {
