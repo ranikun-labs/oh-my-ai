@@ -131,7 +131,31 @@ fx_validation_structure_only() {
     expect_invalid "$out" "Validation-Structure-only-$name" "requires at least one entry under Validation Performed"
   done
 
+  # Structure-only HTML (void elements, empty table cells and sections, empty containers) is never evidence.
+  for name in hr-after-empty-div void-hr void-br empty-table empty-table-sections nested-empty-div; do
+    case "$name" in
+      hr-after-empty-div) repl=$'<div></div>\n<hr>' ;;
+      void-hr) repl='<hr>' ;;
+      void-br) repl='<br>' ;;
+      empty-table) repl='<table><tr><td></td></tr></table>' ;;
+      empty-table-sections) repl='<table><thead><tr><th></th></tr></thead><tbody><tr><td></td></tr></tbody></table>' ;;
+      nested-empty-div) repl='<div><div></div></div>' ;;
+    esac
+    sandbox d
+    out="$d/$name.md"
+    mutate_result "$src" "$out" "$bullet" "$repl"
+    expect_invalid "$out" "Validation-Structure-only-$name" "requires at least one entry under Validation Performed"
+  done
+
   # Positive controls: real validation text is still evidence, with or without a single-line wrapper.
+  sandbox d
+  out="$d/table-evidence.md"
+  mutate_result "$src" "$out" "$bullet" '<table><tr><td>15 passed</td></tr></table>'
+  expect_valid "$out" "Validation-Structure-positive-table-evidence"
+  sandbox d
+  out="$d/table-mixed-evidence.md"
+  mutate_result "$src" "$out" "$bullet" '<table><tr><td></td><td>15 passed</td></tr></table>'
+  expect_valid "$out" "Validation-Structure-positive-table-mixed-evidence"
   sandbox d
   out="$d/plain-evidence.md"
   mutate_result "$src" "$out" "$bullet" "Tests passed: 15 fixtures"
