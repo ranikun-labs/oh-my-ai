@@ -87,7 +87,13 @@ function runWorkView(args) {
   try {
     if (args[1] === "--jira-observations") {
       const normalized = jiraObservations(input.issues, input.observed_at);
-      view = `조회 범위: PARTIAL — 수동 제공 관찰이며 Jira 자동 조회가 아닙니다.\n입력 범위 밖의 지원 관계(Parent·Blocks·Relates) 관찰: ${normalized.omitted_relation_observations}건; 표시하지 않은 기타 링크 관찰: ${normalized.unsupported_link_observations}건. 관찰 횟수이며 고유 관계 건수나 미조회 데이터 전체가 아닙니다.\n\n${formatWorkTree({items: normalized.items, relations: normalized.relations})}`;
+      const observationNote = normalized.observation_time === null
+        ? "확인 시각: UNKNOWN — 입력에서 유효한 시각을 확인할 수 없습니다."
+        : "";
+      const chronologyNote = normalized.source_updates_after_observation > 0
+        ? `시간 불일치: 이슈 수정 시각이 확인 시각보다 늦은 ${normalized.source_updates_after_observation}건의 수정 시각을 UNKNOWN으로 표시했습니다.`
+        : "";
+      view = `조회 범위: PARTIAL — 수동 제공 관찰이며 Jira 자동 조회가 아닙니다.\n입력 범위 밖의 지원 관계(Parent·Blocks·Relates) 관찰: ${normalized.omitted_relation_observations}건; 표시하지 않은 기타 링크 관찰: ${normalized.unsupported_link_observations}건. 관찰 횟수이며 고유 관계 건수나 미조회 데이터 전체가 아닙니다.\n${[observationNote, chronologyNote].filter(Boolean).map(note => `${note}\n`).join("")}\n${formatWorkTree({items: normalized.items, relations: normalized.relations})}`;
     } else view = args.length === 2 ? formatWorkTree(input) : formatWorkStateObservationView(input);
   } catch (error) {
     process.stderr.write(`work-view input invalid: ${error.message}\n`);
