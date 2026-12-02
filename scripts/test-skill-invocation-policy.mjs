@@ -40,9 +40,9 @@ for (const c of cases) {
   assert.equal(implicitInvocationAllowed(c.yaml), c.expected, c.name);
 }
 
-// 실제 dev-main-flow 메타데이터는 Owner 결정 대기 중이므로 값을 바꾸지 않는다(현재 true 유지).
+// 실제 dev-main-flow 메타데이터는 Owner 승인(2026-12-02)에 따라 false 여야 한다: Codex 암묵 호출 금지, 긴 실행은 명시 호출만.
 const realYaml = fs.readFileSync(path.join(root, "skills", "dev-main-flow", "agents", "openai.yaml"), "utf8");
-assert.equal(implicitInvocationAllowed(realYaml), true, "dev-main-flow 실제 정책 값은 현재 true 여야 한다(Owner 결정 전 변경 금지)");
+assert.equal(implicitInvocationAllowed(realYaml), false, "dev-main-flow 실제 정책 값은 false 여야 한다(Owner 승인: Codex 암묵 호출 금지)");
 
 // 워크플로가 원문 정규식 검사로 되돌아가지 않아야 한다.
 const workflow = fs.readFileSync(path.join(root, ".github", "workflows", "validate-dev-main-flow.yml"), "utf8");
@@ -51,8 +51,8 @@ assert.ok(
   "validate-dev-main-flow.yml 은 원문 정규식 대신 implicitInvocationAllowed(YAML 파싱 결과)를 써야 한다",
 );
 assert.ok(
-  workflow.includes("implicitInvocationAllowed("),
-  "validate-dev-main-flow.yml 이 skill-invocation-policy 헬퍼를 호출해야 한다",
+  workflow.includes("assert.ok(!implicitInvocationAllowed(agentMetadata)"),
+  "validate-dev-main-flow.yml 이 skill-invocation-policy 헬퍼로 암묵 호출 false 를 단언해야 한다",
 );
 
 console.log(`skill-invocation-policy: PASS (${cases.length} fixture + real metadata + workflow wiring)`);
