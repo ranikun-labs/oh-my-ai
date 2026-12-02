@@ -380,6 +380,15 @@ function visibleMarkdownLines(markdown, statusEvidenceOnly = false, onOpaqueEvid
         if (rawHtmlBlock.endPattern.test(line)) rawHtmlBlock = null;
         continue;
       } else if (hasContent) {
+        // Evidence reader only: a plain HTML block body is visible text, so
+        // "<div>\nTests passed\n</div>" is evidence. Comment markers hide the rest
+        // of the block, and heading lines stay non-evidence.
+        if (onOpaqueEvidence) {
+          if (/<!--|-->/u.test(line)) rawHtmlBlock.hideBody = true;
+          if (!rawHtmlBlock.hideBody) {
+            visibleLines.push({ text: line, lineIndex, atxHeading: isAtxHeadingLine(line) });
+          }
+        }
         continue;
       } else {
         rawHtmlBlock = null;
@@ -689,15 +698,17 @@ export function readMarkdownEvidence(markdown, { proseOnly = false } = {}) {
   // Strip list/quote markers so an empty container or bare rule is not evidence.
   const container = /^(?:(?:>[ \t]*|(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)))+/u;
   const thematicBreak = /^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/u;
-  const referenceDefinition = /^\[[^\]\n]+\]:[ \t]*https?:\/\/[^\s<>]+$/iu;
-  const emptyHtmlContainer = /^<(div|span|p|section|blockquote|ul|ol|li|code)(?:[ \t]+[^<>\n]*)?>[ \t]*<\/\1\s*>$/iu;
+  // A link reference definition may carry a title ("...", '...', or (...)).
+  const referenceDefinition = /^\[[^\]\n]+\]:[ \t]*https?:\/\/[^\s<>]+(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?$/iu;
+  // Wrapper-only lines, including each half of a multi-line <div>, carry no validation content.
+  const htmlWrapperOnly = /^(?:<\/?(?:div|span|p|section|blockquote|ul|ol|li|code|pre)(?:[ \t]+[^<>\n]*)?>[ \t]*)+$/iu;
   const text = lines
     .filter((line) => !line.heading && !line.atxHeading && (!proseOnly || line.isProse))
     .map((line) => line.text.trim())
     .filter((line) => !thematicBreak.test(line))
     .map((line) => line.replace(container, "").trim())
     .filter((line) => line && !thematicBreak.test(line)
-      && !referenceDefinition.test(line) && !emptyHtmlContainer.test(line.replace(/<!--.*?-->/gu, "").trim()))
+      && !referenceDefinition.test(line) && !htmlWrapperOnly.test(line.replace(/<!--.*?-->/gu, "").trim()))
     .join("\n");
   return { text, hasOpaqueEvidence };
 }
