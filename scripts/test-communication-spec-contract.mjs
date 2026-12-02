@@ -1,6 +1,10 @@
 // RPL-206 소통 규격 구조 계약. 문서·링크 구조만 본다. 모델·Agent·Runtime이 규칙대로 말하는지는 증명하지 않는다.
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import nodePath from "node:path";
+import { execFileSync } from "node:child_process";
+import { findTermWarnings } from "./communication-term-advisory.mjs";
 
 const read = path => fs.readFileSync(new URL("../" + path, import.meta.url), "utf8");
 const SPEC = "docs/harness/communication-spec.md";
@@ -36,6 +40,9 @@ for (const [label, phrase] of [
   ["card details", "<details><summary>배경</summary>"],
   ["F1 contract unchanged", "바꾸지 않는 것"],
   ["no authority", "권한을 주지 않는다"],
+  ["no raw status terms", "내부 상태값·영어 약어를 본문에 그대로 쓰지 않는다"],
+  ["one fact per line", "**한 줄에 하나만.**"],
+  ["term advisory link", "scripts/communication-term-advisory.mjs"],
 ]) assert.ok(spec.includes(phrase), `spec must keep ${label}: ${phrase}`);
 
 // 2. 상시 지침과 세 스킬은 규격을 링크한다
@@ -64,5 +71,26 @@ const comm = read("skills/engineering-communication-ko/SKILL.md");
 for (const phrase of ["## 채팅 기본 F1 — 30초 안에 파악", "## 서비스별 필수 필드", "## 증거 표현"]) {
   assert.ok(comm.includes(phrase), `F1 contract section must remain: ${phrase}`);
 }
+
+// 5. 두 규칙의 좋은 예/나쁜 예가 1쌍씩 있다
+assert.equal((spec.match(/- 나쁜 예:/g) || []).length, 2, "spec must have exactly one bad example per rule (2)");
+assert.equal((spec.match(/- 좋은 예:/g) || []).length, 2, "spec must have exactly one good example per rule (2)");
+
+// 6. 금지 용어 안내 검사: 원어 노출은 경고, 괄호·코드 블록은 통과, 항상 종료 코드 0
+const bad = findTermWarnings("advisory PASS, Runtime E2E NOT_RUN, MERGE_READY.");
+assert.deepEqual(bad.map(w => w.term).sort(), ["MERGE_READY", "NOT_RUN", "PASS", "advisory"].sort(), "raw terms must warn");
+assert.equal(findTermWarnings("안내만 하는 검사(advisory)는 통과(PASS), 실행 안 함（NOT_RUN）").length, 0, "parenthesized originals must not warn");
+assert.equal(findTermWarnings("```\nNOT_RUN FAIL\n```\n쉬운 말").length, 0, "fenced code must not warn");
+assert.equal(findTermWarnings("PASSED 그리고 FAILURE").length, 2, "compound raw terms must warn");
+assert.equal(findTermWarnings("COMPASS·BYPASS 단어").length, 0, "terms inside other words must not warn");
+assert.equal(findTermWarnings("검사: node scripts/f1-report-advisory.mjs, scripts/communication-term-advisory.mjs").length, 0, "file paths must not warn");
+const tmpDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "comm-term-"));
+const tmp = nodePath.join(tmpDir, "report.md");
+fs.writeFileSync(tmp, "결과: NOT_RUN\n");
+try {
+  const out = execFileSync(process.execPath, [new URL("./communication-term-advisory.mjs", import.meta.url).pathname, tmp], { encoding: "utf8" });
+  assert.match(out, /경고 .*"NOT_RUN"/, "CLI must print a warning");
+  assert.match(out, /막지 않음/, "CLI must state it does not block");
+} finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
 
 console.log("communication spec contract: PASS");
