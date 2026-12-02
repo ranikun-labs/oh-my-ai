@@ -196,6 +196,52 @@ for written in .claude/CLAUDE.md .codex/AGENTS.md .codex/hooks.json .local/bin/o
 done
 echo "ok: disabled Claude hooks are reported before any HOME write"
 
+echo "== F. settings hook pre-check must judge with the same logic as the real install (stop before any write)"
+# 쓰기 전 점검(judgeBeforeWrite)과 실제 설치(install-shared의 hook merge)가 같은 판단을 써야 한다.
+# 점검이 통과했는데 설치가 중간에 실패하면 링크·스킬만 쓰이고 훅은 빠진 부분 설치가 남는다.
+check_hook_precheck_stops_before_write() {
+  local label="$1"
+  local home_dir="$TEMP_ROOT/$label-home"
+  local out="$TEMP_ROOT/$label.out"
+  local clone_label
+  clone_label="$(make_clone "$label")"
+  mkdir -p "$home_dir/.claude"
+  shift
+  "$@" "$home_dir"
+  if run_isolated "$home_dir" "" "$clone_label/install" > "$out" 2>&1; then
+    cat "$out" >&2
+    fail "$label: install unexpectedly exited 0"
+  fi
+  assert_contains "중단" "$out"
+  assert_contains "claude managed hooks" "$out"
+  assert_not_contains "충돌 없음." "$out"
+  [ ! -e "$home_dir/.claude/CLAUDE.md" ] && [ ! -L "$home_dir/.claude/CLAUDE.md" ] || fail "$label: install wrote CLAUDE.md before stopping"
+  [ ! -e "$home_dir/.local/bin/oh-my-ai" ] && [ ! -L "$home_dir/.local/bin/oh-my-ai" ] || fail "$label: install wrote the CLI before stopping"
+  [ ! -e "$home_dir/.agents" ] || fail "$label: install wrote skills before stopping"
+}
+
+# (a) ~/.claude/settings.json 이 올바른 JSON을 가리키는 심볼릭 링크이고 관리 훅이 없다.
+#     설치의 merge 모드는 심볼릭 링크 대상에 훅을 추가하지 않고 거부한다. 점검이 이를 같은 방식으로 판정해야 한다.
+set_symlink_settings() {
+  local home_dir="$1"
+  printf '{}\n' > "$home_dir/real-settings.json"
+  ln -s "$home_dir/real-settings.json" "$home_dir/.claude/settings.json"
+}
+check_hook_precheck_stops_before_write "repro-symlink-settings" set_symlink_settings
+[ -L "$TEMP_ROOT/repro-symlink-settings-home/.claude/settings.json" ] || fail "symlink settings was replaced"
+[ "$(cat "$TEMP_ROOT/repro-symlink-settings-home/real-settings.json")" = "{}" ] || fail "symlink target settings was modified"
+echo "ok: symlinked settings.json with missing hooks is reported before any HOME write"
+
+# (b) SessionEnd 항목이 잘못됐다(hooks 가 배열이 아님). 점검은 앞 항목에서 멈춰 이를 보지 못하고,
+#     설치는 SessionEnd 단계에서 실패한다.
+set_invalid_sessionend() {
+  local home_dir="$1"
+  printf '%s\n' '{"hooks":{"SessionEnd":[{"hooks":"not-an-array"}]}}' > "$home_dir/.claude/settings.json"
+}
+check_hook_precheck_stops_before_write "repro-invalid-sessionend" set_invalid_sessionend
+[ "$(cat "$TEMP_ROOT/repro-invalid-sessionend-home/.claude/settings.json")" = '{"hooks":{"SessionEnd":[{"hooks":"not-an-array"}]}}' ] || fail "user settings.json was modified"
+echo "ok: invalid SessionEnd entry is reported before any HOME write"
+
 echo "== D. oh-my-ai update --apply refuses a dirty tree"
 # update의 안전 규칙은 scripts/lib/oh-my-ai-facade.mjs(master)가 정본이다. 여기서는 그 규칙이 설치 경로와 함께 유지되는지만 확인한다.
 clone_u="$(make_clone update)"

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 function usage() {
-  console.error("usage: merge-runtime-hooks.mjs --mode <check|merge|enabled> --runtime <claude|codex> --target <path> [--source <path>] [--config <path>]");
+  console.error("usage: merge-runtime-hooks.mjs --mode <check|plan|merge|enabled> --runtime <claude|codex> --target <path> [--source <path>] [--config <path>]");
   process.exit(2);
 }
 
@@ -18,8 +18,8 @@ const runtime = argument("--runtime");
 const sourcePath = argument("--source");
 const targetPath = argument("--target");
 const configPath = argument("--config");
-if (!mode || !runtime || !targetPath || !["claude", "codex"].includes(runtime) || !["check", "merge", "enabled"].includes(mode)) usage();
-if (["check", "merge"].includes(mode) && !sourcePath) usage();
+if (!mode || !runtime || !targetPath || !["claude", "codex"].includes(runtime) || !["check", "plan", "merge", "enabled"].includes(mode)) usage();
+if (["check", "plan", "merge"].includes(mode) && !sourcePath) usage();
 
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -406,6 +406,21 @@ function enabledStatus(target, targetExists) {
   return codexHooksEnabled(configPath);
 }
 
+// 쓰기 판단의 단일 기준. plan(쓰기 전 점검)과 merge(실제 설치)가 모두 이 함수를 쓴다.
+// changed=false 면 쓸 것이 없다. 충돌이면 throw 한다 (설치와 점검이 같은 충돌을 같은 방식으로 판정하기 위함).
+function planMerge(target, targetStat, operations) {
+  const currentStatus = statusFor(target, operations);
+  if (currentStatus === "ready") return { changed: false };
+  if (currentStatus === "conflict") throw new Error("target hook config has an ambiguous or malformed managed hook");
+
+  const { merged, changed } = mergeManagedHooks(target, operations);
+  if (!changed) return { changed: false };
+  if (targetStat?.isSymbolicLink()) {
+    throw new Error("target hook config is a symlink with missing managed hooks; preserving it without replacement");
+  }
+  return { changed: true, merged };
+}
+
 try {
   let target = {};
   let targetStat = null;
@@ -428,24 +443,21 @@ try {
   const managed = readJson(sourcePath, "managed hook source");
   validateManagedHooks(managed);
   const operations = buildOperations(managed);
-  const currentStatus = statusFor(target, operations);
   if (mode === "check") {
-    console.log(currentStatus);
+    // 읽기 전용 상태 진단(setup.sh doctor용). 설치 판단에는 쓰지 않는다.
+    console.log(statusFor(target, operations));
     process.exit(0);
   }
-  if (currentStatus === "ready") {
-    console.log("ready");
-    process.exit(0);
-  }
-  if (currentStatus === "conflict") throw new Error("target hook config has an ambiguous or malformed managed hook");
 
-  const { merged, changed } = mergeManagedHooks(target, operations);
+  // plan 과 merge 는 같은 판단(planMerge)을 쓴다. plan 은 쓰기 전 점검, merge 는 실제 쓰기다.
+  const { merged, changed } = planMerge(target, targetStat, operations);
+  if (mode === "plan") {
+    console.log(changed ? "updated" : "ready");
+    process.exit(0);
+  }
   if (!changed) {
     console.log("ready");
     process.exit(0);
-  }
-  if (targetStat?.isSymbolicLink()) {
-    throw new Error("target hook config is a symlink with missing managed hooks; preserving it without replacement");
   }
   atomicWrite(targetPath, `${JSON.stringify(merged, null, 2)}\n`, targetStat?.mode);
   console.log("updated");
