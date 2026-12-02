@@ -700,6 +700,91 @@ try {
     assert.deepEqual(lockFiles(f), []);
   });
 
+  // J. Commit after verification (RPL-228): Main commits the verified in-scope changes; codex never commits them.
+  const commitsSince = (f, from) => git(f.repo.wt, "rev-list", "--count", `${from}..HEAD`);
+  await test("T1 writerCommit: in-scope uncommitted change is committed once by Main, verified, worktree clean", async () => {
+    const f = fixture({ scenario: "edit_in_scope_uncommitted" });
+    f.request.writerCommit = true;
+    const revision = f.request.writerLease.ownerApproval.revision;
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(commitsSince(f, revision), "1", "exactly one commit");
+    assert.equal(git(f.repo.wt, "rev-parse", "HEAD^"), revision, "the commit's parent is the pre-commit HEAD");
+    assert.equal(git(f.repo.wt, "diff", "--name-only", revision, "HEAD"), "src/new.txt");
+    assert.equal(git(f.repo.wt, "log", "-1", "--format=%s"), "chore(writer): RPL-TEST-1 시도 attempt-1 변경 반영");
+    assert.equal(result.writer.commit, headOf(f));
+    assert.equal(result.writer.postHead, headOf(f));
+    assert.equal(git(f.repo.wt, "status", "--porcelain"), "", "worktree clean");
+    assert.equal(git(f.repo.remote, "for-each-ref", "--format=%(refname)"), "", "remote unchanged");
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("T2 writerCommit: out-of-scope change is still WRITER_SCOPE_VIOLATION and nothing is committed", async () => {
+    const f = fixture({ scenario: "edit_out_of_scope_worktree" });
+    f.request.writerCommit = true;
+    const revision = f.request.writerLease.ownerApproval.revision;
+    const result = await run(f);
+    assert.equal(result.status, "FAILED", JSON.stringify(result));
+    assert.equal(result.code, "WRITER_SCOPE_VIOLATION");
+    assert.equal(headOf(f), revision, "HEAD must not move");
+    assert.equal(result.writer.commit, undefined);
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("T3 writerCommit: no change means no commit and the outcome is unchanged (SUCCEEDED)", async () => {
+    const f = fixture();
+    f.request.writerCommit = true;
+    const revision = f.request.writerLease.ownerApproval.revision;
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(headOf(f), revision, "HEAD must not move");
+    assert.equal(result.writer.commit, undefined);
+    assert.equal(result.writer.postHead, revision);
+  });
+  await test("T4 writerCommit: a commit that cannot be made is INDETERMINATE WRITER_COMMIT_FAILED, never SUCCEEDED", async () => {
+    for (const failAt of ["index-lock", "commit-throws"]) {
+      const f = fixture({ scenario: "edit_in_scope_uncommitted" });
+      f.request.writerCommit = true;
+      const revision = f.request.writerLease.ownerApproval.revision;
+      const realGit = f.deps.git || ((cwd, args) => execFileSync("git", ["-C", cwd, ...args],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
+      const gitDir = git(f.repo.wt, "rev-parse", "--absolute-git-dir");
+      f.deps.git = (cwd, args) => {
+        if (failAt === "index-lock" && args[0] === "add") fs.writeFileSync(path.join(gitDir, "index.lock"), "");
+        if (failAt === "commit-throws" && args.includes("commit")) throw new Error("simulated commit failure");
+        return realGit(cwd, args);
+      };
+      const result = await run(f);
+      assert.equal(result.status, "INDETERMINATE", `${failAt}: ${JSON.stringify(result)}`);
+      assert.equal(result.code, "WRITER_COMMIT_FAILED", failAt);
+      assert.equal(result.retryAllowed, false, failAt);
+      assert.equal(headOf(f), revision, `${failAt}: HEAD must not move`);
+      assert.equal(result.writer.commit, undefined, failAt);
+      assert.deepEqual(lockFiles(f), [], `${failAt}: locks released after the commit step`);
+      fs.rmSync(path.join(gitDir, "index.lock"), { force: true });
+    }
+  });
+  await test("T5 writerCommit: repo pre-commit and post-commit hooks never run", async () => {
+    const f = fixture({ scenario: "edit_in_scope_uncommitted" });
+    f.request.writerCommit = true;
+    const revision = f.request.writerLease.ownerApproval.revision;
+    const hooks = path.join(f.repo.main, ".git", "hooks");
+    const markers = ["pre-commit", "post-commit"].map(name => path.join(f.repo.dir, `${name}.marker`));
+    fs.writeFileSync(path.join(hooks, "pre-commit"), `#!/bin/sh\ntouch '${markers[0]}'\nexit 1\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(hooks, "post-commit"), `#!/bin/sh\ntouch '${markers[1]}'\nexit 0\n`, { mode: 0o755 });
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(commitsSince(f, revision), "1", "the commit must still be made without hooks");
+    for (const marker of markers) assert.equal(fs.existsSync(marker), false, `${marker} must not exist`);
+  });
+  await test("T6 writerCommit: an invalid writerCommitMessage is refused before any spawn", async () => {
+    for (const writerCommitMessage of ["", "two\nlines", "x".repeat(300)]) {
+      const f = fixture({ scenario: "edit_in_scope_uncommitted" });
+      f.request.writerCommit = true;
+      f.request.writerCommitMessage = writerCommitMessage;
+      assert.equal((await run(f)).code, "REQUEST_INVALID", JSON.stringify(writerCommitMessage.slice(0, 20)));
+      assert.equal(f.calls.length, 0);
+    }
+  });
+
   console.log(`cross-runtime writer tests passed: ${count}`);
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

@@ -34,7 +34,7 @@ if (args[0] === "app-server") {
 }
 const scenarios = new Set(["ok", "no_terminal", "malformed", "failed", "hang", "mismatch",
   "stale", "two-turns", "new-two-turns", "overflow", "spawn_grandchild_hang",
-  "edit_in_scope", "edit_out_of_scope_worktree", "edit_out_of_scope_commit", "edit_out_of_scope_staged",
+  "edit_in_scope", "edit_in_scope_uncommitted", "edit_out_of_scope_worktree", "edit_out_of_scope_commit", "edit_out_of_scope_staged",
   "edit_out_of_scope_untracked", "push_attempt", "push_bypass"]);
 const scenario = process.env.FAKE_CODEX_SCENARIO || "ok";
 if (!scenarios.has(scenario)) {
@@ -68,6 +68,8 @@ const inWorktree = (rel, text) => {
 };
 if (scenario === "edit_in_scope") { inWorktree("src/new.txt", "in scope\n"); gitIn("add", "src/new.txt");
   gitIn("commit", "-q", "-m", "in scope"); }
+// Writer edits left uncommitted, as Codex does inside a linked worktree (its sandbox cannot write the common git dir).
+if (scenario === "edit_in_scope_uncommitted") inWorktree("src/new.txt", "in scope\n");
 if (scenario === "edit_out_of_scope_worktree") appendFileSync(path.join(value("-C"), "docs/readme.md"), "edit\n");
 if (scenario === "edit_out_of_scope_commit") { inWorktree("docs/x.md", "x\n"); gitIn("add", "docs/x.md");
   gitIn("commit", "-q", "-m", "out of scope"); }

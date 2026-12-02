@@ -140,6 +140,22 @@
 
 단위 검증: `scripts/test-f4-approval-gate.mjs` (`make test-f4-approval-gate`).
 
+## Writer 커밋: 검사 후 커밋 (RPL-228)
+
+배경: Codex `workspace-write` 샌드박스는 linked worktree 밖의 공통 git 디렉터리(`index.lock`, objects)에 쓰지 못해 Writer가 커밋을 만들지 못했다(`f4-auto-continue-wsl-runbook.md` 11.3). 그래서 Main이 A와 B 사이에 손으로 커밋했고, 무인 A→B가 막혔다. 이 단계는 `runCodexWriter`가 Codex 실행 뒤 Main 프로세스에서 변경을 커밋해 이 수작업을 없앤다. 샌드박스 안의 자식 프로세스는 여전히 커밋하지 않는다.
+
+- **옵트인**: `request.writerCommit === true`일 때만 동작한다. 기본값은 `false`이며 기존 동작은 바뀌지 않는다. 옵션이 boolean이 아니면 `REQUEST_INVALID`로 spawn 전에 막는다.
+- **메시지**: `request.writerCommitMessage`, 기본값 `chore(writer): <taskId> 시도 <attemptId> 변경 반영`. 한 줄, 200자 이하, 빈 문자열 금지. 잘못되면 spawn 전에 `REQUEST_INVALID`.
+- **실행 조건**: 기존 검사를 모두 통과한 뒤에만 실행한다. 원격 ref 불변, scope 통과(변경 파일이 전부 `scope` 안), `processTreeUnconfirmed` 아님, `SUCCEEDED`, 미커밋 변경(tracked·staged·untracked)이 1개 이상. 변경이 없으면 커밋하지 않고 결과는 그대로 둔다.
+- **커밋 방식**: 변경 파일을 하나씩 `git add -- <경로>`로 stage한다(`git add -A` 금지). 그다음 `git -c core.hooksPath=<빈 디렉터리> commit --no-verify -m <메시지>`를 실행한다. identity는 worktree의 `user.name`·`user.email`을 쓰며, 둘 중 하나라도 없으면 실패한다. push는 하지 않는다.
+- **훅을 실행하지 않는 이유**: Writer가 만든 내용은 신뢰하지 않는 입력이다. 레포 훅이 Main identity로 돌면 안 된다. `--no-verify`는 pre-commit과 commit-msg만 건너뛰고 post-commit은 건너뛰지 않으므로, 빈 `core.hooksPath`를 함께 준다.
+- **커밋 뒤 재검증**: 새 HEAD의 부모가 실행 후 HEAD(`postHead`)와 같아야 하고, 커밋된 경로 집합이 커밋 전 변경 집합과 같아야 하며(모두 scope 안), 커밋 뒤 worktree가 깨끗해야 한다. 통과하면 `outcome.writer.commit`에 새 SHA를, `outcome.writer.postHead`에 새 HEAD를 기록한다.
+- **실패**: 커밋 실패나 재검증 실패는 모두 `INDETERMINATE`, `WRITER_COMMIT_FAILED`, `retryAllowed: false`다. 성공으로 기록하지 않는다. `git add`가 일부만 stage한 채 실패했다면 그 worktree는 dirty라서 다음 실행이 `WRITER_WORKTREE_DIRTY`로 막힌다. 사람이 확인한 뒤 정리한다.
+- **잠금**: 커밋은 `finally`의 잠금 해제 전에 끝난다. 잠금 해제 규칙은 바뀌지 않는다.
+- **한계**: worktree의 git 설정(예: `commit.gpgsign`)은 그대로 적용된다. 서명이 필요한 레포에서는 커밋이 실패하고 `WRITER_COMMIT_FAILED`로 닫힌다. 변경 파일이 아주 많으면 argv 길이 제한에 걸릴 수 있으며, 이 경우에도 `WRITER_COMMIT_FAILED`다. F4 `buildRequest`가 `writerCommit: true`를 설정하도록 바꾸는 일은 이 단계에 포함하지 않는다(후속).
+
+단위 검증: `scripts/test-cross-runtime-codex-writer.mjs` 섹션 J (T1–T6).
+
 ## 재사용 계약
 
 - **Checkpoint**: RPL-120 `createF4ScopePreservingCheckpoint` 투영과 revision CAS store (`readCheckpoint`, `compareAndSetCheckpoint`). 새 Checkpoint 스키마를 만들지 않는다.
