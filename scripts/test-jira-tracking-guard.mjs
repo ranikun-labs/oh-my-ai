@@ -276,6 +276,58 @@ for (const [label, command, cwd, expectBlock] of envCases) {
 }
 assert.deepEqual(envFailures, [], `RPL-166 5차 env/target bypass cases:\n  ${envFailures.join("\n  ")}`);
 
+// RPL-166 6차 (unknown-target policy, "모르면 막기"): a push or PR whose target repository cannot be determined is blocked
+// with a reason, never allowed by falling back to the hook's cwd. Each `deny` case is a bypass on the previous code.
+// `allow` cases are negative controls: normal pushes, unrelated commands and literal-path pushes keep passing.
+const aliasRepo = makeRepo("alias-nokey", "feat/no-ticket");
+for (const [key, value] of [["alias.ship", "push origin"], ["alias.shell-push", "!git push origin"], ["alias.st", "status"]]) {
+  const r = spawnSync("git", ["-C", aliasRepo, "config", key, value], { encoding: "utf8" });
+  assert.equal(r.status, 0, `git config ${key}: ${r.stderr}`);
+}
+const aliasCwd = aliasRepo;
+const policyCases = [
+  // Deny: cd / pushd / subshell change the directory before the push, so the hook cwd is not the target.
+  ["cd <other no-key> && git push denied (cwd has key)", `cd ${repoTargetNoKey} && git push origin feat/no-ticket`, repoCwdRpl, true],
+  ["cd <other no-key>; git push denied (semicolon, refspec, regression)", `cd ${repoTargetNoKey}; git push origin feat/no-ticket`, repoCwdRpl, true],
+  ["pushd <other no-key> && git push denied", `pushd ${repoTargetNoKey} && git push origin feat/no-ticket`, repoCwdRpl, true],
+  ["(cd <other no-key> && git push) denied", `(cd ${repoTargetNoKey} && git push origin feat/no-ticket)`, repoCwdRpl, true],
+  ["cd <other no-key> && git push (no refspec) denied", `cd ${repoTargetNoKey} && git push`, repoCwdRpl, true],
+  ["cd <other no-key> && gh pr create denied", `cd ${repoTargetNoKey} && gh pr create --title t --body b`, repoCwdRpl, true],
+  ["pushd <other no-key> && git push (no refspec) denied", `pushd ${repoTargetNoKey} && git push`, repoCwdRpl, true],
+  ["(cd <other no-key> && git push) (no refspec) denied", `(cd ${repoTargetNoKey} && git push)`, repoCwdRpl, true],
+  ["env -C <other no-key> git push (no refspec) denied", `env -C ${repoTargetNoKey} git push`, repoCwdRpl, true],
+  ["builtin cd then push denied", `builtin cd ${repoTargetNoKey} && git push origin feat/no-ticket`, repoCwdRpl, true],
+  ["env -C <other no-key> git push denied", `env -C ${repoTargetNoKey} git push origin feat/no-ticket`, repoCwdRpl, true],
+  // Deny: dynamic command name or git subcommand.
+  ["CMD=git; $CMD push denied", "CMD=git; $CMD push origin feat/no-ticket", repoCwdNoKey, true],
+  ["$GIT push (unset variable) denied", "$GIT push origin feat/no-ticket", repoCwdRpl, true],
+  ["git \"$SUB\" (subcommand variable) denied", 'git "$SUB" origin feat/no-ticket', repoCwdRpl, true],
+  ["git $(echo push) denied", "git $(echo push) origin feat/no-ticket", repoCwdRpl, true],
+  ["bash -c \"$X\" (unresolved script) denied", 'bash -c "$X"', repoCwdRpl, true],
+  ["eval \"$X\" (unresolved script) denied", 'eval "$X"', repoCwdRpl, true],
+  ["git <alias> mapping to push denied", "git ship origin feat/no-ticket", aliasCwd, true],
+  ["git <shell alias> denied (cannot verify its body)", "git shell-push", aliasCwd, true],
+  // Allow: controls.
+  ["cd <other> && ls not blocked", `cd ${repoTargetNoKey} && ls`, repoCwdRpl, false],
+  ["cd <dir> && echo not blocked", `cd ${repoTargetNoKey} && echo done`, repoCwdRpl, false],
+  ["cd <no-key> then git -C <literal key repo> push allowed (absolute -C)", `cd ${repoTargetNoKey} && git -C ${repoTargetRpl} push`, repoCwdNoKey, false],
+  ["normal push in current repo with key allowed", "git push origin feat/rpl-166-cwd", repoCwdRpl, false],
+  ["normal push with key via -C literal allowed", `git -C ${repoTargetRpl} push`, repoCwdNoKey, false],
+  ["CMD=git; $CMD status not blocked (no push/pr)", "CMD=git; $CMD status", repoCwdRpl, false],
+  ["echo $HOME && git status not blocked", "echo $HOME && git status", repoCwdRpl, false],
+  ["bash -c \"echo $HOME\" not blocked", 'bash -c "echo $HOME"', repoCwdRpl, false],
+  ["git st (alias to status) not blocked", "git st", aliasCwd, false],
+];
+const policyFailures = [];
+for (const [label, command, cwd, expectBlock] of policyCases) {
+  const event = { tool_name: "Bash", tool_input: { command }, cwd };
+  let decision;
+  try { decision = evaluatePreToolUse(event, realOptions); } catch (error) { policyFailures.push(`${label}: threw ${error.message}`); continue; }
+  if (denied(decision) !== expectBlock) policyFailures.push(`${label}: expected ${expectBlock ? "deny" : "allow"}, got ${denied(decision) ? "deny" : "allow"}`);
+  else if (expectBlock && !/\(RPL-166\)/u.test(decision.hookSpecificOutput.permissionDecisionReason)) policyFailures.push(`${label}: deny reason lacks RPL-166 explanation`);
+}
+assert.deepEqual(policyFailures, [], `RPL-166 6차 unknown-target policy cases:\n  ${policyFailures.join("\n  ")}`);
+
 // Matcher: Claude Code tests the matcher as an unanchored JS regex against the full tool name (mcp__server__tool).
 const matcherRe = new RegExp(PRE_TOOL_USE_MATCHER, "u");
 for (const name of ["Bash", CREATE_SESSION_TOOL, CREATE_JIRA_TOOL, EXECUTE_WRITE_TOOL, "mcp__atlassian__createJiraIssue"]) {
