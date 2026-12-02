@@ -261,9 +261,14 @@ await assert.rejects(() => signedFlow.verifyGate({ stage: "create", context: {
   request: { ...createRequest, summary: "[FIXTURE ONLY] changed after approval" },
   create_request_id: requestId, activation_ref: activationRef,
 } }), /Create request differs/i);
-await signedFlow.verifyGate({ stage: "create", context: {
+const createProof = await signedFlow.verifyGate({ stage: "create", context: {
   request: createRequest, create_request_id: requestId, activation_ref: activationRef,
 } });
+// The create proof carries the Owner approval validity window so the connector can re-check it before Jira.
+assert.ok(Date.parse(createProof.approval_not_before) <= Date.now(), "approval not-before must be the issued_at");
+assert.ok(Date.parse(createProof.approval_not_before) < Date.parse(createProof.approval_expires_at),
+  "approval window must be non-empty");
+assert.ok(Date.parse(createProof.approval_expires_at) > Date.now(), "approval expiry must be in the future");
 await signedFlow.verifyGate({ stage: "read", context: {
   key: "RPL-901", fields: ["issuetype", "customfield_10108", "customfield_10109", "customfield_10110"],
   create_request_id: requestId,
