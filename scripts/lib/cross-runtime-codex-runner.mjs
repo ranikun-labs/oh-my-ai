@@ -336,11 +336,17 @@ function validScope(scope) {
 const inScope = (file, scope) => scope.some(entry => entry.endsWith("/") ? file.startsWith(entry) : file === entry);
 const splitZ = text => text.split("\0").filter(Boolean);
 
-// Working tree + index against HEAD, plus untracked non-ignored files (the same set `git status` reports).
-function dirtyPaths(git, cwd) {
-  return [...splitZ(git(cwd, ["diff", "--no-ext-diff", "-z", "--name-only", "--no-renames", "HEAD"])),
-    ...splitZ(git(cwd, ["ls-files", "-z", "--others", "--exclude-standard"]))];
-}
+// `pre` holds leading git options (e.g. -c flags) so the Writer commit path can isolate hooks and fsmonitor.
+// The index is listed on its own: `git diff HEAD` cannot see a path that was staged and then reverted in the
+// worktree, and a bare `git commit` would still commit that staged change.
+const cachedPaths = (git, cwd, pre = []) =>
+  splitZ(git(cwd, [...pre, "diff", "--cached", "--no-ext-diff", "-z", "--name-only", "--no-renames", "HEAD"]));
+// Worktree against HEAD, plus untracked non-ignored files.
+const worktreePaths = (git, cwd, pre = []) =>
+  [...splitZ(git(cwd, [...pre, "diff", "--no-ext-diff", "-z", "--name-only", "--no-renames", "HEAD"])),
+    ...splitZ(git(cwd, [...pre, "ls-files", "-z", "--others", "--exclude-standard"]))];
+// Index and worktree together: everything `git status` reports as changed relative to HEAD.
+const dirtyPaths = (git, cwd, pre = []) => [...cachedPaths(git, cwd, pre), ...worktreePaths(git, cwd, pre)];
 
 const commitPaths = (git, cwd, from, to) =>
   splitZ(git(cwd, ["diff", "--no-ext-diff", "-z", "--name-only", "--no-renames", from, to]));
@@ -478,11 +484,16 @@ export async function runCodexWriter(request, deps = {}) {
     }
   } };
   const head = () => git(worktree, ["rev-parse", "HEAD"]).trim();
+  // Every git call that can run after Codex (index refresh, add, commit) gets these flags. The empty hooks dir
+  // stops post-index-change and post-commit (--no-verify does not skip post-commit); core.fsmonitor=false stops the
+  // fsmonitor command, which git runs on index refresh. Writer content is untrusted, so no repo hook or fsmonitor
+  // runs under the Main identity.
+  const noHooks = paths.join(stateRoot, "writer-git-guard", "no-hooks");
+  const iso = ["-c", `core.hooksPath=${noHooks}`, "-c", "core.fsmonitor=false"];
   // Writer commit (RPL-228, opt-in, runs only after every verification pass). Main commits the verified in-scope
   // changes; the sandboxed child cannot write the common git dir, so it never commits them itself.
-  // --no-verify skips pre-commit and commit-msg; the empty core.hooksPath also skips post-commit, which --no-verify
-  // does not skip. Writer content is untrusted, so no repo hook runs under the Main identity.
-  // Any failure after the commit is attempted is INDETERMINATE: a half-done commit is never reported as success.
+  // Every check that can refuse runs BEFORE `git add`/`commit`. After the commit, the result is re-verified, and a
+  // failure there is INDETERMINATE: a half-done commit is never reported as success.
   const commitVerified = (outcome, scope) => {
     const failed = () => {
       let current = null;
@@ -491,21 +502,33 @@ export async function runCodexWriter(request, deps = {}) {
         writer: { ...outcome.writer, postHead: current ?? outcome.writer.postHead } };
     };
     try {
-      const pending = [...new Set(dirtyPaths(git, worktree))].sort();
+      if (head() !== outcome.writer.postHead) return failed();
+      // The index must equal HEAD before Main stages anything. A pre-staged or hidden change would otherwise be
+      // committed by `git commit` even though the verification never looked at it.
+      if (cachedPaths(git, worktree, iso).length > 0) return failed();
+      const pending = [...new Set(worktreePaths(git, worktree, iso))].sort();
       if (pending.length === 0) return outcome;
       if (pending.some(file => !inScope(file, scope))) return failed();
+      // A committed .gitattributes can name a clean filter; the driver comes from Main's config and would run on
+      // `git add`. A Writer-authored one is refused. Filters are a residual risk for attributes already in HEAD.
+      if (pending.some(file => path.posix.basename(file) === ".gitattributes")) return failed();
       const configValue = key => git(worktree, ["config", "--get", key]).trim();
       if (!configValue("user.name") || !configValue("user.email")) return failed();
-      const noHooks = paths.join(stateRoot, "writer-git-guard", "no-hooks");
-      fs.mkdirSync(noHooks, { recursive: true });
-      git(worktree, ["add", "--", ...pending]);
-      git(worktree, ["-c", `core.hooksPath=${noHooks}`, "commit", "--no-verify", "-q", "-m", commitMessage]);
+      git(worktree, [...iso, "add", "--", ...pending]);
+      // After staging: the index must hold exactly the pending paths, and must match the worktree for each of them.
+      const staged = [...new Set(cachedPaths(git, worktree, iso))].sort();
+      if (staged.join("\0") !== pending.join("\0")) return failed();
+      if (splitZ(git(worktree, [...iso, "diff", "--no-ext-diff", "-z", "--name-only", "--no-renames"])).length > 0) {
+        return failed();
+      }
+      if (splitZ(git(worktree, [...iso, "ls-files", "-z", "--others", "--exclude-standard"])).length > 0) return failed();
+      git(worktree, [...iso, "commit", "--no-verify", "-q", "-m", commitMessage]);
       const newHead = head();
       const postHead = outcome.writer.postHead;
       if (newHead === postHead || git(worktree, ["rev-parse", "HEAD^"]).trim() !== postHead) return failed();
       const committed = [...new Set(commitPaths(git, worktree, postHead, newHead))].sort();
       if (committed.join("\0") !== pending.join("\0") || committed.some(file => !inScope(file, scope))) return failed();
-      if (dirtyPaths(git, worktree).length > 0) return failed();
+      if (dirtyPaths(git, worktree, iso).length > 0) return failed();
       return { ...outcome, writer: { ...outcome.writer, commit: newHead, postHead: newHead } };
     } catch {
       return failed();
@@ -515,7 +538,8 @@ export async function runCodexWriter(request, deps = {}) {
     let preHead;
     try { preHead = head(); } catch { return blocked("WRITER_WORKTREE_INVALID"); }
     if (preHead !== ownerApproval.revision) return blocked("REVISION_MISMATCH");
-    if (dirtyPaths(git, worktree).length > 0) return blocked("WRITER_WORKTREE_DIRTY");
+    try { fs.mkdirSync(noHooks, { recursive: true }); } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
+    if (dirtyPaths(git, worktree, iso).length > 0) return blocked("WRITER_WORKTREE_DIRTY");
     let remoteBefore;
     try { remoteBefore = remoteState(git, worktree); } catch { return blocked("WRITER_REMOTE_UNVERIFIED"); }
     let guardEnv;
@@ -568,7 +592,7 @@ export async function runCodexWriter(request, deps = {}) {
     let changed = null;
     if (postHead !== null) {
       try {
-        changed = [...new Set([...commitPaths(git, worktree, preHead, postHead), ...dirtyPaths(git, worktree)])];
+        changed = [...new Set([...commitPaths(git, worktree, preHead, postHead), ...dirtyPaths(git, worktree, iso)])];
       } catch { changed = null; }
     }
     if (changed === null) return { ...outcome, status: "INDETERMINATE", code: "WRITER_SCOPE_UNVERIFIED", retryAllowed: false };
