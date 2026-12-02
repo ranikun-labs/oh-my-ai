@@ -220,6 +220,7 @@ const engine = createF4AutoContinue({
   buildRequest: ({ taskId, attemptId }) => {
     const ownerApproval = readApprovals()[taskId];   // 드라이버가 HEAD에서 만들지 않는다. 기록된 승인만 쓴다
     return {
+      configuredExecutablePath: "<codex 네이티브 바이너리 절대 경로>", // Linux에서 필수. 없으면 ENVIRONMENT_UNIDENTIFIED (11.2)
       model: "<정책 허용값>", effort: "<정책 허용값>",   // model-policy 허용 조합만 (허용 값은 미확인)
       mode: "NEW", cwd: WT, worktreeRoots: [WT],
       timeoutMs: 900000, usageCeilingPercent: 80,
@@ -244,10 +245,10 @@ out.S5 = await engine.dispatch("A", checkpoint);
 out.S5_runnerCalls = runnerCalls.length;
 // 실제 threadId는 Codex 실행 결과에서 얻는다 (미확인). 여기서 dispatch 시점에 매핑을 기록한다.
 const threadMap = new Map([[NATIVE_THREAD_A, { taskId: "A", attemptId: out.S5.attemptId,
-  sourceRevision: out.S5.sourceRevision }]]); // NATIVE_THREAD_A: 미확인 — 실행 기록에서 가져온다
+  sourceRevision: out.S5.sourceRevision, turnId: NATIVE_TURN_A }]]); // NATIVE_THREAD_A / NATIVE_TURN_A: 미확인 — 실행 기록에서 가져온다. turnId 없으면 UNKNOWN_TURN
 
 // S6: App Server turn/completed 알림을 어댑터로 넘긴다. 필드 경로는 미확인 (TURN_COMPLETED_FIELDS 참고).
-// lookupAttempt는 S5 dispatch 직후 기록한 threadId -> {taskId, attemptId, sourceRevision} 매핑을 읽어야 한다.
+// lookupAttempt는 S5 dispatch 직후 기록한 threadId -> {taskId, attemptId, sourceRevision, turnId} 매핑을 읽어야 한다. turnId가 다른 turn/completed는 TURN_MISMATCH로 거부된다.
 const adapter = createAppServerCompletionAdapter({ autoContinue: engine,
   lookupAttempt: async ({ threadId }) => threadMap.get(threadId) ?? null });
 const notification = JSON.parse(capturedTurnCompletedLine); // WSL에서 캡처한 실제 알림 한 줄 (미확인 payload)
@@ -559,3 +560,32 @@ git -C "$REPO" worktree list                  # 기대: $WT 없음
 - 1·2단계 실제 실행은 계속 NOT_RUN이다. 모델을 바꿔 재시도해도 조직 단위 제한이라 결과가 같으므로 재시도하지 않았다.
 - 모델 정책 파일(`~/.config/oh-my-ai/model-policy.json`)이 클라우드 컨테이너에 없다. 사용한 nano·low 조합이 정책에 맞는지는 UNKNOWN이다.
 
+### 11.2 ChatGPT 계정 로그인 후 실제 실행 (2026-12-01~02)
+
+결론: **`turn/completed` 실제 원문 확보와 어댑터 고정은 완료했다. 실제 A→B는 사용량 게이트(`USAGE_CEILING`, 주간 사용량 87% ≥ 상한 80%)에서 A가 Codex 호출 전에 멈춰 NOT_RUN이다.** 게이트가 설계대로 동작했고 자동 재시도는 하지 않았다.
+
+- 인증: API 키(`AUTH_MODE_API_KEY`로 Writer가 막는 경로) 대신 `codex login --device-auth`로 ChatGPT 계정 로그인. 환경 허용 호스트에 `auth.openai.com`, `chatgpt.com` 추가
+- 기준 SHA(RUN_SHA): `ce5f362` (캡처 픽스처 커밋). worktree: scratchpad 아래 detached linked worktree, `XDG_STATE_HOME` 격리
+- 모델: `gpt-5.6-luna` / effort `low` (ChatGPT 계정 `model/list` 중 소형 계열로 선택. 실제 단가는 미확인, 정책 파일 부재로 정책 적합성 UNKNOWN)
+
+| 단계 | 판정 | 근거 |
+|---|---|---|
+| 0. `codex exec` PONG (ChatGPT 로그인) | PASS | 기본 모델 `gpt-6.2-sol`, effort low, tokens 6,854 |
+| 1. `turn/completed` 실제 캡처 — completed | PASS | `params.{threadId, turn.{id,status:"completed",items,...}}`, 최상위 `emittedAtMs`, `jsonrpc` 키 없음 |
+| 1. `turn/completed` 실제 캡처 — failed | PASS | `gpt-5.4-mini`는 ChatGPT 계정 미지원 → `status:"failed"`, `error.codexErrorInfo:"modelNotFound"` |
+| 1. `turn/start` 응답의 turn.status | 관측 | `"inProgress"` → 비종료 상태를 완료로 보지 않는 처리의 근거 |
+| 1. `interrupted` 캡처 | NOT_RUN | 스키마 근거만 있음 |
+| 1. 어댑터 픽스처를 캡처 원문으로 고정 | PASS | `make test-f4-app-server-completion` 9 passed (캡처 원문 테스트 9번 추가) |
+| 2-1회차. A dispatch | BLOCKED `ENVIRONMENT_UNIDENTIFIED` | 드라이버가 `configuredExecutablePath`를 넣지 않음 (Linux 필수 입력, 런북 S5 누락 → 이번에 보완). Codex 호출 0회, attempt-A `BLOCKED`, writer-locks 해제 |
+| 2-2회차(새 격리 상태). A dispatch | BLOCKED `USAGE_CEILING` | `account/rateLimits/read`: primary(10080분 창) `usedPercent` 87, 상한 80. Codex 호출 0회, attempt-A `BLOCKED`, writer-locks 해제 |
+| 2. A→B 체인, checkpoint revision 증가, B 승인 게이트 | NOT_RUN | A 미실행 (seed checkpoint revision 1만 존재) |
+| 2. 원격 ref 불변 | PASS | `ls-remote --refs origin` 실행 전후 동일 |
+| 2. worktree 불변 | PASS | HEAD = RUN_SHA, status 빈 출력 |
+| 3. `make test-f4-auto-continue / source-observer / approval-gate / app-server-completion` | PASS | 7 / 15 / 6 / 9 passed (`test-cross-runtime-codex-writer` 39 passed) |
+
+설계상 확인된 사항 (실행 전 판단, 다음 실행에 반영):
+- A의 App Server 알림은 실제로 생기지 않는다. Writer는 `codex exec`로 돌기 때문에 `turn/completed`가 나오지 않는다. 드라이버는 A의 실제 exec 결과(threadId, turnId)를 캡처한 알림 형태에 넣어 조립한다. 따라서 T-06은 "형태는 실제, 이벤트는 조립"으로 기록하고, 완전한 PASS로 적지 않는다.
+- B 승인(`approval-B.json`)은 A 실행 후 HEAD가 정해져야 만들 수 있다. 드라이버는 1단계(A → 알림 → B는 `OWNER_APPROVAL_REQUIRED` 기대)와 2단계(승인 기록 → B dispatch)로 나뉜다.
+- 더미 reader: Jira 대신 worktree HEAD에 `f4-sandbox/<id>.txt`가 커밋됐는지로 DONE을 판정한다. URI는 Jira 형식 라벨만 사용한다.
+
+다음 행동 (Owner 결정): ① 주간 창 리셋(2026-12-04 11:49 KST) 뒤 재실행, ② 이번 시험만 `ownerUsageException` 승인, ③ 계정의 무료 "Full reset" 크레딧 사용 중 하나. 추천은 ①이다. 시험 비용이 작아도 상한 예외를 쓰면 게이트 예외의 첫 선례가 되기 때문이다.
