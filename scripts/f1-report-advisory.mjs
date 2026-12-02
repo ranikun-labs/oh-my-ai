@@ -1384,7 +1384,9 @@ function readBoundedUsageInput(filename) {
 // 채팅 F1(30초 안에 파악) 요약 검사: 🔴 막힌 것/Owner 결정이 "없음"이면 막힌 표지가 🔴 밖에 없어야 한다.
 // 막힌 항목을 🟡·⚪에 숨긴 채 "없음"을 쓰는 오표기를 잡는다. 구조 검사일 뿐 사실 진위는 보지 않는다.
 const CHAT_RED_HEADING = /^##[ \t]+🔴/u;
-const CHAT_BLOCKER_MARKER = /\bBLOCKED\b|\bblocker\b|블로커|막힘|막힌|\bFAIL\b|차단/iu;
+const CHAT_BLOCKER_MARKER = /\bBLOCKED\b|\bblocker\b|블로커|막힘|막힌|\bFAIL(?:ED|URE|S)?\b|\bfail(?:ed|ure)?\b|실패|차단|중단/iu;
+// "차단 없음", "FAIL 0건", "막힘 없습니다"처럼 막힘이 없다고 쓴 서술은 표지에서 먼저 지운다(오탐 방지).
+const CHAT_NEGATED_BLOCKER = /(?:\bBLOCKED\b|\bblocker\b|블로커|막힘|막힌|\bFAIL(?:ED|URE|S)?\b|\bfail(?:ed|ure)?\b|실패|차단|중단)\s*(?:은|는|이|가|도)?\s*(?:없음|없다|없습니다|없고|없이|아님|아니다|0\s*건|0개|없는|없어요)/giu;
 
 function validateChatSummary(markdown) {
   const errors = [];
@@ -1406,7 +1408,7 @@ function validateChatSummary(markdown) {
   if (decisionsNone) {
     lines.forEach((line, index) => {
       if (index >= redIndex && index < redEnd) return;
-      if (CHAT_BLOCKER_MARKER.test(line)) {
+      if (CHAT_BLOCKER_MARKER.test(line.replace(CHAT_NEGATED_BLOCKER, " "))) {
         errors.push(`🔴 is 없음 but a blocker is outside 🔴 (line ${index + 1}): ${line.trim()} — 막힌 항목은 🔴에 1줄로 올린다`);
       }
     });
@@ -1457,6 +1459,13 @@ function parseCliArguments(args) {
   if ((parsed.options.observedParticipants !== undefined || parsed.options.observationCoverage !== undefined)
     && !parsed.options.requireAiStatus) {
     throw new Error("participant options require --require-ai-status or --ai-status-only");
+  }
+  if (parsed.chatSummary) {
+    // 채팅 요약은 전용 검사다. 다른 검사 옵션과 섞으면 일부 검사가 조용히 건너뛰므로 거부한다.
+    if (parsed.aiStatusOnly || parsed.options.requireAiStatus || parsed.options.observedParticipants !== undefined
+      || parsed.options.observationCoverage !== undefined || parsed.usageObservation !== null) {
+      throw new Error("--chat-summary cannot be combined with other check options (--require-ai-status, --ai-status-only, participant options, usage observation)");
+    }
   }
   if (parsed.usageObservation !== null) {
     if (parsed.file !== null || parsed.aiStatusOnly || parsed.options.requireAiStatus
