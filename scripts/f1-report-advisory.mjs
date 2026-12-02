@@ -1388,6 +1388,11 @@ const CHAT_BLOCKER_MARKER = /\bBLOCKED\b|\bblocker\b|블로커|막힘|막힌|\bF
 // "차단 없음", "FAIL 0건", "막힘 없습니다"처럼 막힘이 없다고 쓴 서술은 표지에서 먼저 지운다(오탐 방지).
 const CHAT_NEGATED_BLOCKER = /(?:\bBLOCKED\b|\bblocker\b|블로커|막힘|막힌|\bFAIL(?:ED|URE|S)?\b|\bfail(?:ed|ure)?\b|실패|차단|중단)\s*(?:은|는|이|가|도)?\s*(?:없음|없다|없습니다|없고|없이|아님|아니다|0\s*건|0개|없는|없어요)/giu;
 
+// "CI 실패 원인 수정 완료 · PASS"처럼 실패를 해결했다는 근거(PASS)가 같은 줄에 있을 때만 해결된 실패로 본다.
+const CHAT_RESOLVED_FAILURE = /(?:\bCI\s*)?(?:실패|FAIL(?:ED|URE|S)?)\s*(?:원인\s*)?(?:은|는|이|가)?\s*(?:수정|해결|복구)\s*(?:완료|됨|했습니다|함)/giu;
+// 굵게·기울임·코드 표시를 걷어낸 뒤 "없음"/"none"인지 본다(예: **없음**).
+const stripChatEmphasis = (text) => String(text).replace(/[*_`]/gu, "").trim();
+
 function validateChatSummary(markdown) {
   const errors = [];
   const lines = String(markdown).split(/\r?\n/u);
@@ -1404,11 +1409,14 @@ function validateChatSummary(markdown) {
     }
   }
   const redBody = lines.slice(redIndex, redEnd);
-  const decisionsNone = /:\s*(?:없음|none)\s*$/iu.test(redBody[0]) || redBody.slice(1).every((line) => !line.trim() || /^(?:[-*]\s*)?(?:없음|none)\.?$/iu.test(line.trim()));
+  const redHeading = stripChatEmphasis(redBody[0]);
+  const decisionsNone = /:\s*(?:없음|none)\s*$/iu.test(redHeading) || redBody.slice(1).every((line) => !stripChatEmphasis(line) || /^(?:[-*]\s*)?(?:없음|none)\.?$/iu.test(stripChatEmphasis(line)));
   if (decisionsNone) {
     lines.forEach((line, index) => {
       if (index >= redIndex && index < redEnd) return;
-      if (CHAT_BLOCKER_MARKER.test(line.replace(CHAT_NEGATED_BLOCKER, " "))) {
+      let scanned = line.replace(CHAT_NEGATED_BLOCKER, " ");
+      if (/\bPASS\b/u.test(line)) scanned = scanned.replace(CHAT_RESOLVED_FAILURE, " ");
+      if (CHAT_BLOCKER_MARKER.test(scanned)) {
         errors.push(`🔴 is 없음 but a blocker is outside 🔴 (line ${index + 1}): ${line.trim()} — 막힌 항목은 🔴에 1줄로 올린다`);
       }
     });
