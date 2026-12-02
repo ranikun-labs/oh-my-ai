@@ -4,7 +4,8 @@
 //   register --original <file> (--content-id <id> | --parent-id <id>) [--title <t>] [--ttl-hours <n>]
 //   hook     Claude PreToolUse: reads the hook JSON on stdin.
 // Hook contract: deny only a Tech Hive publish that is declared (registered
-// manifest or configured OH_MY_AI_TECH_HIVE_TARGET_IDS) and fails the check.
+// manifest, or target IDs from ~/.config/oh-my-ai/tech-hive.json or
+// OH_MY_AI_TECH_HIVE_TARGET_IDS) and fails the check.
 // Any checker error fails open, and a pass never emits "allow", so normal
 // permission prompts are unchanged. Codex enforcement is a known gap.
 import crypto from "node:crypto";
@@ -119,8 +120,22 @@ function findManifest(target, env) {
   return null;
 }
 
+// Personal, never committed: ${XDG_CONFIG_HOME:-~/.config}/oh-my-ai/tech-hive.json
+// {"target_ids": ["<folder or page id>", ...]}. Merged with OH_MY_AI_TECH_HIVE_TARGET_IDS.
+function configFileIds(env) {
+  const base = env.XDG_CONFIG_HOME && path.isAbsolute(env.XDG_CONFIG_HOME)
+    ? env.XDG_CONFIG_HOME : path.join(env.HOME || os.homedir(), ".config");
+  try {
+    const data = JSON.parse(fs.readFileSync(path.join(base, "oh-my-ai", "tech-hive.json"), "utf8"));
+    return Array.isArray(data?.target_ids) ? data.target_ids.map((id) => String(id).trim()).filter(Boolean) : [];
+  } catch {
+    return []; // Missing or broken personal config never blocks Confluence work.
+  }
+}
+
 function configuredTarget(target, env) {
   const ids = String(env.OH_MY_AI_TECH_HIVE_TARGET_IDS || "").split(",").map((id) => id.trim()).filter(Boolean);
+  ids.push(...configFileIds(env));
   return ids.includes(target.contentId) || ids.includes(target.parentId);
 }
 
