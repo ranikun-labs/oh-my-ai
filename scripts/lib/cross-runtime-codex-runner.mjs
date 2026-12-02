@@ -154,7 +154,8 @@ export async function runCodexReadOnly(request, deps = {}) {
 // Shared exec pipeline. Callers choose the sandbox; only runCodexReadOnly and runCodexWriter may call it.
 // report.processTreeUnconfirmed is set when any spawned process tree could not be proven gone.
 // extraEnv is merged after the allowlist; only the Writer uses it (push guard).
-async function runCodex(request, deps, sandbox, report = {}, extraEnv = {}) {
+// hooks.beforeExecSync (Writer only) runs synchronously right before the exec spawn; a non-null result blocks the run.
+async function runCodex(request, deps, sandbox, report = {}, extraEnv = {}, hooks = {}) {
   const fs = deps.fs || fsDefault, spawn = deps.spawn || spawnDefault, env = deps.env || process.env;
   const platform = deps.platform || process.platform, now = deps.now || Date.now;
   const start = now();
@@ -236,7 +237,10 @@ async function runCodex(request, deps, sandbox, report = {}, extraEnv = {}) {
     const args = buildCodexExecArgs({ ...request, sandbox, outputLastMessagePath }, platform);
     if (args.status !== "READY") return args;
     if (identity(fs.statSync(executable)) !== initial) return blocked("EXECUTABLE_CHANGED");
-    // A TOCTOU window remains between this final identity check and the OS spawn.
+    // No await between this gate and the spawn inside track(): the async prep above (login, app-server, rollout)
+    // is where HEAD can move, so the Writer re-checks it here. A TOCTOU window remains between the OS spawn and exec.
+    const gate = hooks.beforeExecSync ? hooks.beforeExecSync() : null;
+    if (gate) return gate;
     dispatched = true;
     const execution = await track(spawnFn, executable, args.argv, { ...options, cwd: args.spawnCwd },
       request.timeoutMs, platform, spawnEnv, request.promptText, false, deps.killTree);
@@ -488,8 +492,14 @@ export async function runCodexWriter(request, deps = {}) {
     if (spawnHead !== ownerApproval.revision) return blocked("REVISION_MISMATCH");
 
     const roots = Array.isArray(request.worktreeRoots) ? request.worktreeRoots : [];
+    // Synchronous HEAD gate run by runCodex immediately before the exec spawn (see runCodex).
+    const beforeExecSync = () => {
+      let current;
+      try { current = head(); } catch { return blocked("WRITER_WORKTREE_INVALID"); }
+      return current === ownerApproval.revision ? null : blocked("REVISION_MISMATCH");
+    };
     const result = await runCodex({ ...request, cwd: worktree, worktreeRoots: [worktreePath, ...roots] },
-      deps, "workspace-write", report, guardEnv);
+      deps, "workspace-write", report, guardEnv, { beforeExecSync });
     let postHead = null;
     try { postHead = head(); } catch {}
     const outcome = { ...result, writer: { taskId, attemptId, worktreePath, preHead, postHead } };
@@ -533,6 +543,14 @@ function liveProcess(pid, kill) {
   return probe(pid) || probe(-pid);
 }
 
+// Owner identity of a lock record. Null when unreadable, so an unreadable record never matches another one.
+function ownerOf(raw) {
+  try {
+    const record = JSON.parse(raw);
+    return JSON.stringify([record.taskId, record.attemptId, record.pid, record.acquiredAt, record.ownerToken]);
+  } catch { return null; }
+}
+
 // Operator-only manual release. No time-based release exists; this command is the only way to clear a
 // record. It refuses while any recorded process is alive, and every release is appended to audit.log.
 export function releaseWriterLock(taskId, { by, reason, stateRoot = defaultWriterStateRoot(), fs = fsDefault,
@@ -560,6 +578,11 @@ export function releaseWriterLock(taskId, { by, reason, stateRoot = defaultWrite
 
   const worktreeLock = path.join(lockDir, `worktree-${createHash("sha256").update(record.worktree).digest("hex")}.lock`);
   const worktreeRaw = (() => { try { return fs.readFileSync(worktreeLock, "utf8"); } catch { return null; } })();
+  // Both records must name the same owner. A worktree record written by another owner is not ours to drop, so
+  // nothing is removed (fail-closed). A missing worktree record is fine: only the task record is released.
+  if (worktreeRaw !== null && ownerOf(worktreeRaw) !== ownerOf(taskRaw)) {
+    return { ...reject("LOCK_OWNER_MISMATCH"), pids, worktreeRecordPresent: true };
+  }
   const at = new Date(now()).toISOString();
   fs.mkdirSync(lockDir, { recursive: true });
   // Compare-and-delete on what was inspected. If the task lock changed since inspection, another owner took it:
