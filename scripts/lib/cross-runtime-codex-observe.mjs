@@ -87,6 +87,7 @@ export function extractEffectiveSettings(rolloutJsonlText) {
   let turnContextCount = 0;
   const turnIds = [];
   const completedTurnIds = [];
+  const completedContexts = new Map();
   let malformed = false;
   for (const line of rolloutJsonlText.split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -108,7 +109,17 @@ export function extractEffectiveSettings(rolloutJsonlText) {
           (typeof (event.payload.session_id ?? event.payload.id) !== "string" ||
            !(event.payload.session_id ?? event.payload.id))) malformed = true;
       if (event.type === "turn_context") {
-        context = event.payload;
+        const nextContext = event.payload;
+        if (completedContexts.has(nextContext.turn_id)) {
+          const before = completedContexts.get(nextContext.turn_id);
+          if (!before || before.model !== nextContext.model ||
+              (before.effort ?? before.reasoning_effort) !== (nextContext.effort ?? nextContext.reasoning_effort) ||
+              normalizeSandbox(before.sandbox_policy ?? before.sandbox) !==
+                normalizeSandbox(nextContext.sandbox_policy ?? nextContext.sandbox) ||
+              before.cwd !== nextContext.cwd) malformed = true;
+          continue;
+        }
+        context = nextContext;
         if (typeof context.turn_id !== "string" || !context.turn_id) malformed = true;
         if (typeof context.turn_id !== "string" || !context.turn_id || !turnIds.includes(context.turn_id)) {
           turnIds.push(context.turn_id);
@@ -119,6 +130,9 @@ export function extractEffectiveSettings(rolloutJsonlText) {
         completedTurnId = event.payload.turn_id ?? event.payload.turn_attribution?.turn_id;
         if (typeof completedTurnId !== "string" || !completedTurnId) malformed = true;
         completedTurnIds.push(completedTurnId);
+        if (!completedContexts.has(completedTurnId)) {
+          completedContexts.set(completedTurnId, context.turn_id === completedTurnId ? context : undefined);
+        }
       }
       if (event.type === "session_meta") meta = event.payload ?? {};
     } catch {
