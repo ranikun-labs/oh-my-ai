@@ -64,7 +64,9 @@ function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin) {
   }
 
   const target = resolveRepo(home, env, timeoutMs, canonicalOrigin);
-  if (!target || !isEligible(target.dir, env, timeoutMs)) return NONE;
+  if (!target) return NONE;
+  const branch = eligibleBranch(target.dir, env, timeoutMs);
+  if (!branch) return NONE;
   const repo = target.dir;
 
   // 시도 자체를 기록해 오프라인·실패 상태에서 매 세션 fetch하지 않게 한다.
@@ -72,7 +74,9 @@ function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin) {
 
   const before = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
   // 정체성을 확인한 바로 그 주소(target.fetchUrl)로 fetch한다. "origin" 이름으로 다시 풀면 확인한 값과 달라질 수 있다.
-  const fetched = git(repo, ["fetch", "--quiet", "--no-tags", target.fetchUrl, "+refs/heads/*:refs/remotes/origin/*"], env, timeoutMs);
+  // 받는 범위는 갱신 대상 브랜치 하나뿐이다. 와일드카드(+refs/heads/*)로 받으면 single-branch 설정을 무시하고
+  // 다른 브랜치 추적 ref(origin/*)를 덮어쓰므로, 대상 ref 하나만 명시한다.
+  const fetched = git(repo, ["fetch", "--quiet", "--no-tags", target.fetchUrl, `+refs/heads/${branch}:refs/remotes/origin/${branch}`], env, timeoutMs);
   if (!fetched.ok) return NONE;
   const merged = git(repo, ["merge", "--ff-only", "--quiet", "@{u}"], env, timeoutMs);
   if (!merged.ok) return NONE;
@@ -158,24 +162,25 @@ function resolveRepo(home, env, timeoutMs, canonicalOrigin) {
   }
 }
 
-function isEligible(repo, env, timeoutMs) {
+// 갱신 가능하면 대상 브랜치 이름을, 아니면 "" 를 돌려준다.
+function eligibleBranch(repo, env, timeoutMs) {
   // 기본 브랜치(origin/HEAD)에서, 그 브랜치의 origin 추적 상태로만 동작한다.
   const branch = git(repo, ["symbolic-ref", "--quiet", "--short", "HEAD"], env, timeoutMs);
   const originHead = git(repo, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], env, timeoutMs);
-  if (!branch.ok || !originHead.ok) return false;
-  if (originHead.stdout !== `origin/${branch.stdout}`) return false;
+  if (!branch.ok || !originHead.ok) return "";
+  if (originHead.stdout !== `origin/${branch.stdout}`) return "";
 
   const upstream = git(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], env, timeoutMs);
-  if (!upstream.ok || upstream.stdout !== `origin/${branch.stdout}`) return false;
+  if (!upstream.ok || upstream.stdout !== `origin/${branch.stdout}`) return "";
 
   const status = git(repo, ["status", "--porcelain", "--untracked-files=normal"], env, timeoutMs);
-  if (!status.ok || status.stdout !== "") return false;
+  if (!status.ok || status.stdout !== "") return "";
 
   for (const name of IN_PROGRESS_GIT_PATHS) {
     const gitPath = git(repo, ["rev-parse", "--git-path", name], env, timeoutMs);
-    if (!gitPath.ok || fs.existsSync(path.resolve(repo, gitPath.stdout))) return false;
+    if (!gitPath.ok || fs.existsSync(path.resolve(repo, gitPath.stdout))) return "";
   }
-  return true;
+  return branch.stdout;
 }
 
 function git(cwd, args, env, timeoutMs) {
