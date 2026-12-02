@@ -108,15 +108,41 @@ fi
 artifact_root=".oh-my-ai/work-start"
 mkdir -p "$artifact_root"
 artifact_base="$artifact_root/${timestamp}-${slug}"
-OUT_DIR="$artifact_base"
-collision_index=2
-# Reserve the directory atomically because concurrent runs can have the same
-# timestamp and slug. Only an occupied path calls for a different suffix.
-until mkdir "$OUT_DIR" 2>/dev/null; do
-  if [ ! -e "$OUT_DIR" ] && [ ! -L "$OUT_DIR" ]; then
+# Claim the artifact directory exclusively because concurrent runs can have the
+# same timestamp and slug. Ownership comes from a bash noclobber open (O_EXCL),
+# not from mkdir's exit status: some coreutils builds (uutils 0.10.0 on the
+# GitHub runner) exit 0 when the directory already exists, which let two runs
+# share one artifact directory (RPL-199). Returns 1 when the name is occupied.
+claim_artifact_dir() {
+  local claim="${OUT_DIR}.claim"
+  if [ -e "$OUT_DIR" ] || [ -L "$OUT_DIR" ]; then
+    return 1
+  fi
+  if ! ( set -C; : > "$claim" ) 2>/dev/null; then
+    if [ -e "$claim" ] || [ -L "$claim" ]; then
+      return 1
+    fi
     printf 'Work-start could not create artifact directory: %s\n' "$OUT_DIR" >&2
     exit 1
   fi
+  # Re-check under the claim: a run that finished earlier may have created the
+  # directory and already released its claim.
+  if [ -e "$OUT_DIR" ] || [ -L "$OUT_DIR" ]; then
+    rm -f -- "$claim"
+    return 1
+  fi
+  mkdir "$OUT_DIR" 2>/dev/null || true
+  rm -f -- "$claim"
+  if [ ! -d "$OUT_DIR" ] || [ -L "$OUT_DIR" ]; then
+    printf 'Work-start could not create artifact directory: %s\n' "$OUT_DIR" >&2
+    exit 1
+  fi
+  return 0
+}
+
+OUT_DIR="$artifact_base"
+collision_index=2
+until claim_artifact_dir; do
   OUT_DIR="${artifact_base}-${collision_index}"
   collision_index=$((collision_index + 1))
 done
