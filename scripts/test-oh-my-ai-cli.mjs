@@ -831,6 +831,10 @@ function writeModelStub(sb, mode = "ok") {
 
 test("models: absent script prints not-available, status exits 0, mutating exits 2", () => {
   const sb = makeFixture("models-absent");
+  // makeFixture 는 레포 전체를 복사하므로 #227 스크립트가 존재한다. 부재 상태를 만들려면 직접 지운다.
+  const modelScript = path.join(sb.clone, "scripts", "model-policy.mjs");
+  fs.rmSync(modelScript, { force: true });
+  assert.equal(fs.existsSync(modelScript), false, "fixture must truly lack scripts/model-policy.mjs");
   const st = cli(sb, ["models", "status"]);
   assert.equal(st.status, 0, st.stderr);
   assert.match(st.stdout, /model policy: not available in this source \(requires #227\)/);
