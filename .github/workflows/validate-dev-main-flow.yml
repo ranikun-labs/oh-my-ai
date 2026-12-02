@@ -139,6 +139,11 @@ jobs:
         run: |
           node scripts/test-role-usage-summary.mjs
           node scripts/test-usage-f1.mjs
+          node scripts/test-app-server-turn-usage.mjs
+          node scripts/test-app-server-usage-segments.mjs
+          node scripts/test-app-server-live-f1.mjs
+          bash scripts/test-app-server-usage-jsonl.sh
+          bash scripts/test-codex-app-server-f1.sh
         timeout-minutes: 2
 
       - name: Check whitespace in the pull request diff
