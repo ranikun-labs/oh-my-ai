@@ -91,6 +91,27 @@ for (const c of cases2) {
   }
 }
 
+// (d) 🔴 본문이 굵은 글씨 **없음** 이어도 "없음"으로 읽어야 한다. 그러면 🟡의 CI 실패는 막혀야 한다(우회 금지).
+const boldNoneWithCiFailure = cleanNone
+  .replace("## 🔴 1. 막힌 것/Owner 결정: 없음\n지금 정하실 것은 0개입니다.\n", "## 🔴 1. 막힌 것/Owner 결정\n**없음**\n")
+  .replace("| 2 | 로컬 검증 재실행 | PASS · Main 직접 확인 |", "| 2 | Required CI | CI 실패 · 재실행 필요 |");
+// (e) "CI 실패 원인 수정 완료"가 PASS 근거와 같은 줄에 있으면 막힌 표지가 아니므로 통과해야 한다(오탐 금지).
+const ciFailureResolvedWithPass = cleanNone.replace(
+  "| 2 | 로컬 검증 재실행 | PASS · Main 직접 확인 |",
+  "| 2 | Required CI | CI 실패 원인 수정 완료 · PASS |",
+);
+const cases3 = [
+  { name: "회귀(d): 🔴 **없음**(굵게)인데 🟡에 CI 실패", md: boldNoneWithCiFailure, valid: false, errorIncludes: "🔴" },
+  { name: "회귀(e): CI 실패 원인 수정 완료 + PASS 는 통과", md: ciFailureResolvedWithPass, valid: true },
+];
+for (const c of cases3) {
+  const result = validateChatSummary(c.md);
+  assert.equal(result.valid, c.valid, `${c.name}: ${JSON.stringify(result.errors)}`);
+  if (!c.valid) {
+    assert.ok(result.errors.some((e) => e.includes(c.errorIncludes)), `${c.name}: error must point at 🔴 (${JSON.stringify(result.errors)})`);
+  }
+}
+
 // (c) 채팅 요약 모드와 다른 검사 옵션을 섞으면 검사를 건너뛰지 말고 인자 오류(exit 2)로 거부해야 한다.
 const mixedDir = fs.mkdtempSync(path.join(process.env.TMPDIR || "/tmp", "f1-mixed-"));
 const mixedFile = path.join(mixedDir, "clean.md");
@@ -110,6 +131,11 @@ const skill = fs.readFileSync(path.join(repoRoot, "skills", "engineering-communi
 assert.ok(
   skill.includes("막힌 항목이 하나라도 있으면") && /🔴[^\n]*없음[^\n]*막힌/u.test(skill.replace(/\n/gu, " ")) === true,
   "engineering-communication-ko 정본은 막힌 항목이 있으면 🔴 '없음'을 쓰지 않는다는 규칙을 가져야 한다",
+);
+// (a-2) 호출 절차: 스킬이 채팅 요약 검사 명령을 직접 안내해야 실제 보고 전에 검사를 돌린다.
+assert.ok(
+  skill.includes("node <oh-my-ai 루트>/scripts/f1-report-advisory.mjs --chat-summary"),
+  "engineering-communication-ko 정본은 채팅 요약 검사 명령(--chat-summary)을 절차로 안내해야 한다",
 );
 
 // (b) 예시 순서: Source Merge 승인 요청은 Required CI와 독립 Review가 끝난 뒤에만 한다(NOT_RUN 상태에서 승인을 묻지 않는다).
