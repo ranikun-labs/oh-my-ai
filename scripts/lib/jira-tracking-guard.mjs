@@ -209,10 +209,11 @@ function pushBranches(args) {
 // GIT_WORK_TREE environment are resolved after the loop, from the final directory, as git does. A command-line option
 // overrides the environment value (git's own precedence). An unresolved value (`$`, `~`, empty) or an unmodelled GIT_* name
 // makes the target unverified: the caller must block it rather than guess.
-function parseGitGlobals(args, cwd, env = {}) {
-  const target = { cwd, gitDir: null, workTree: null, unverified: false };
+function parseGitGlobals(args, cwd, env = {}, cwdChanged = false) {
+  const target = { cwd, gitDir: null, workTree: null, unverified: false, reason: null };
   let gitDirOpt = null;
   let workTreeOpt = null;
+  const cwdOpts = [];
   let result = { subcommand: null, rest: [] };
   for (let k = 0; k < args.length; k += 1) {
     const token = args[k];
@@ -223,6 +224,7 @@ function parseGitGlobals(args, cwd, env = {}) {
       if (value === undefined) break;
       if (eq === -1) k += 1;
       if (isUnresolvedValue(value)) target.unverified = true;
+      if (name === "-C") cwdOpts.push(value);
       if (name === "-C") target.cwd = path.resolve(target.cwd, value);
       else if (name === "--git-dir") gitDirOpt = value;
       else workTreeOpt = value;
@@ -232,6 +234,12 @@ function parseGitGlobals(args, cwd, env = {}) {
     if (token.startsWith("-")) continue;
     result = { subcommand: token, rest: args.slice(k + 1) };
     break;
+  }
+  // A directory change earlier in the line (cd, pushd, env -C) moves the relative start point. Only literal absolute -C
+  // paths name the target without it; anything else (no -C, relative or shell-expanded -C) is unknown.
+  if (cwdChanged && !(cwdOpts.length && cwdOpts.every(value => path.isAbsolute(value) && !isUnresolvedValue(value)))) {
+    target.unverified = true;
+    target.reason = "cd·pushd·env -C 등으로 작업 디렉터리가 바뀌어 hook 실행 위치가 대상이 아님";
   }
   for (const [name, value] of Object.entries(env)) {
     if (UNMODELLED_GIT_ENV.test(name)) target.unverified = true;
@@ -307,8 +315,45 @@ function changesTargetEnv(words, depth = 0) {
   return false;
 }
 
-// `inheritedUnverified` is true when an earlier statement in the same command line changed the shell environment.
-function analyzeWords(words, depth, cwd, inheritedUnverified) {
+// A directory change (cd, pushd, popd, chdir) or a dynamic program name in the line makes later guarded calls in the same
+// line unverifiable: the hook cwd is no longer the target, and an unknown program might be git.
+const CWD_BUILTINS = new Set(["cd", "pushd", "popd", "chdir"]);
+const PASS_BUILTINS = new Set(["builtin", "command", "exec"]);
+function changesCwd(words) {
+  let i = 0;
+  while (i < words.length && (isAssignment(words[i]) || RESERVED.has(words[i]) || PASS_BUILTINS.has(words[i]))) i += 1;
+  if (i >= words.length) return false;
+  return CWD_BUILTINS.has(baseName(words[i])) || words[i].includes(DYN);
+}
+
+// Display form of a command the hook cannot fully resolve (expansions shown as `$…`).
+const showWords = words => words.join(" ").replaceAll(DYN, "$…").slice(0, 80);
+const GIT_ALIAS_MAX_DEPTH = 2;
+
+// Unverified event: the call may be a guarded push or PR, but its target or program is unknown. Always blocks (fail closed).
+function unknownEvent(words, cwd, cause) {
+  return [{ program: "?", action: `미확인 실행(${showWords(words)})`, cwd, gitDir: null, workTree: null, unverified: true, reason: cause, branches: [] }];
+}
+
+// `git <alias>` that expands to push. Looked up in the target repository's config (and global config). A shell alias
+// (`!...`) cannot be read here, so it is unverified. Returns null when the name is not a push alias.
+function gitAliasPush(target, subcommand, depth) {
+  if (depth > GIT_ALIAS_MAX_DEPTH) return { unverified: true };
+  const base = ["-C", target.cwd];
+  if (target.gitDir) base.push(`--git-dir=${target.gitDir}`);
+  if (target.workTree) base.push(`--work-tree=${target.workTree}`);
+  const value = gitQuery([...base, "config", "--get", `alias.${subcommand}`], target.cwd);
+  if (value === null) return null;
+  if (value.startsWith("!")) return { unverified: true };
+  const words = value.split(/\s+/u).filter(Boolean);
+  const first = words.findIndex(token => !token.startsWith("-"));
+  if (first === -1) return null;
+  if (words[first] === "push") return { rest: words.slice(first + 1) };
+  return gitAliasPush({ ...target }, words[first], depth + 1);
+}
+
+// `inheritedCwd`: an earlier statement in the line changed the directory (see changesCwd).
+function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = false) {
   const env = {};
   const collect = token => {
     env[nameOf(token)] = token.slice(token.indexOf("=") + 1);
@@ -320,47 +365,68 @@ function analyzeWords(words, depth, cwd, inheritedUnverified) {
   }
   if (i >= words.length) return [];
   let program = baseName(words[i]);
+  let localCwd = false;
   if (program === "env") {
     const split = envSplitString(words.slice(i + 1));
-    if (split !== null) return commandEvents(split, cwd, depth + 1, inheritedUnverified);
+    if (split !== null) return commandEvents(split, cwd, depth + 1, inheritedUnverified, inheritedCwd);
   }
   if (WRAPPERS.has(program)) {
-    const next = words.findIndex((token, index) => index > i && GUARD_PROGRAMS.has(baseName(token)));
+    const next = words.findIndex((token, index) => index > i && (GUARD_PROGRAMS.has(baseName(token)) || token.includes(DYN)));
     if (next === -1) return [];
     // `env GIT_DIR=... git push`: assignments between the wrapper and the guarded program feed the same target resolution.
-    for (let k = i + 1; k < next; k += 1) if (isAssignment(words[k])) collect(words[k]);
+    for (let k = i + 1; k < next; k += 1) {
+      if (isAssignment(words[k])) collect(words[k]);
+      if (words[k] === "-C" || words[k].startsWith("--chdir")) localCwd = true; // `env -C <dir> git push` changes the directory
+    }
     i = next;
     program = baseName(words[i]);
   }
+  const cwdChanged = inheritedCwd || localCwd;
   const args = words.slice(i + 1);
+  // A program name produced by expansion (`$CMD push`, `$GIT`) could be git: unknown unless it names no push or PR.
+  if (words[i].includes(DYN)) {
+    const risky = args.some(token => token.includes(DYN) || token === "push" || token === "pr");
+    if (depth > 0 || risky) return unknownEvent(words.slice(i), cwd, "실행할 명령 이름이 셸 변수·치환이라 git push·gh pr create 여부를 확인할 수 없음");
+    return [];
+  }
   if (program === "git") {
-    const { subcommand, target, rest } = parseGitGlobals(args, cwd, env);
-    if (subcommand !== "push") return [];
+    const { subcommand, target, rest } = parseGitGlobals(args, cwd, env, cwdChanged);
+    if (subcommand === null) return [];
+    if (subcommand.includes(DYN)) return unknownEvent(words.slice(i), cwd, "git 서브커맨드가 셸 변수·치환이라 push 여부를 확인할 수 없음");
+    if (subcommand !== "push") {
+      // Only an unchanged directory has a known repository to read aliases from.
+      if (cwdChanged || target.unverified) return [];
+      const alias = gitAliasPush(target, subcommand, 0);
+      if (alias === null) return [];
+      if (alias.unverified) return unknownEvent(words.slice(i), cwd, "git alias가 셸 명령(`!`)이라 실행 내용을 확인할 수 없음");
+      return [{ program, action: "git push", ...target, unverified: inheritedUnverified, branches: pushBranches([...alias.rest, ...rest]), via: subcommand }];
+    }
     return [{ program, action: "git push", ...target, unverified: inheritedUnverified || target.unverified, branches: pushBranches(rest) }];
   }
   if (program === "gh") {
     const create = ghPrCreateHead(args);
     if (!create) return [{ program, action: null }];
-    const { target } = parseGitGlobals([], cwd, env);
+    const { target } = parseGitGlobals([], cwd, env, cwdChanged);
     return [{ program, action: "gh pr create", ...target, unverified: inheritedUnverified || target.unverified, branches: [create.head || HEAD_REF], repo: create.repo }];
   }
   if (SHELLS.has(program)) {
     const script = shellScript(args);
-    return script === null ? [] : commandEvents(script, cwd, depth + 1, inheritedUnverified);
+    return script === null ? [] : commandEvents(script, cwd, depth + 1, inheritedUnverified, cwdChanged);
   }
-  if (program === "eval") return commandEvents(args.join(" "), cwd, depth + 1, inheritedUnverified);
+  if (program === "eval") return commandEvents(args.join(" "), cwd, depth + 1, inheritedUnverified, cwdChanged);
   return [];
 }
 
 // `inheritedUnverified`: the caller's command line already changed its environment (export/source) or is unverified.
-export function commandEvents(command, cwd, depth = 0, inheritedUnverified = false) {
+export function commandEvents(command, cwd, depth = 0, inheritedUnverified = false, inheritedCwd = false) {
   if (depth > MAX_NESTING) throw new Error(`command nesting deeper than ${MAX_NESTING}`);
   const { commands, bodies } = parseShellCommands(command);
-  // One line-level flag: an export/source anywhere in the line makes every guarded call in it unverified.
+  // Line-level flags: an export/source anywhere in the line makes every guarded call in it unverified; so does a cd/pushd.
   const unverified = inheritedUnverified || commands.some(words => changesTargetEnv(words));
+  const cwdChanged = inheritedCwd || commands.some(words => changesCwd(words));
   const events = [];
-  for (const words of commands) events.push(...analyzeWords(words, depth, cwd, unverified));
-  for (const body of bodies) events.push(...commandEvents(body, cwd, depth + 1, unverified));
+  for (const words of commands) events.push(...analyzeWords(words, depth, cwd, unverified, cwdChanged));
+  for (const body of bodies) events.push(...commandEvents(body, cwd, depth + 1, unverified, cwdChanged));
   return events;
 }
 
@@ -533,7 +599,9 @@ function evaluateBashCommand(event, input, options) {
     // RPL-166 5차: a target the hook cannot resolve (shell-expanded or tilde values, GIT_* redirects, export/source of
     // GIT_DIR in the same line) is not verified, so the call is blocked rather than judged in a guessed repository.
     if (target.unverified) {
-      return deny(`대상 저장소를 확인할 수 없어 ${target.action}를 차단합니다 (RPL-166). GIT_DIR·GIT_WORK_TREE·-C·--git-dir 값이 셸 확장(\`$\`, \`~\`)이거나, export·source로 같은 명령 줄에서 환경이 바뀌었거나, 추적 대상이 아닌 GIT_* 변수가 지정되어 어느 저장소인지 확정되지 않습니다. 대상 경로를 리터럴로 적어 다시 실행하세요.`);
+      // Fail closed: an unknown target is never judged in the hook's cwd or a guessed repository (RPL-166 policy).
+      const cause = target.reason ?? "GIT_DIR·GIT_WORK_TREE·-C·--git-dir 값이 셸 확장(`$`, `~`)이거나, export·source로 같은 명령 줄에서 환경이 바뀌었거나, 추적 대상이 아닌 GIT_* 변수가 지정됨";
+      return deny(`대상 저장소를 확인할 수 없어 차단합니다 (RPL-166): ${target.action}. 원인: ${cause}. 대상을 확정할 수 있게 리터럴 경로로 다시 실행하세요. 예) \`git -C <절대경로> push origin <브랜치>\` 또는 \`gh -R <owner/repo> pr create ...\` (cd·pushd·subshell 대신 -C, 명령 이름과 서브커맨드는 리터럴로).`);
     }
     const ctx = resolveGuardContext(target, options);
     if (!ctx.optedIn) continue;
