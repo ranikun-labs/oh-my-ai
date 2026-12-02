@@ -128,7 +128,7 @@ Selection (`selectDefault({ policy, role, runtime, risk })`, no AI call):
 - Without `runtimeCapabilities`: structural validation only (used by resolve and by drafts).
 - With `runtimeCapabilities` (the `validate` CLI takes `--runtime-capabilities FILE`): any model that is enabled (or has any effort/mode ON) must be declared by the runtime, and every ON effort/mode must be declared. Otherwise `POLICY_INVALID`. This is the **validate-time** rule: the Owner cannot enable an option the runtime does not declare.
 
-Runtime capability input is provider-keyed. An optional per-model narrowing `by_model` overrides the provider-level lists for one model:
+Runtime capability input is provider-keyed. A supplied `by_model` map is authoritative. A missing or malformed model entry is unsupported. Legacy policy consumers can use provider-level lists when the map is omitted. Cross-Runtime execution argument validation always requires explicit per-model evidence:
 
 ```json
 { "example": { "models": ["example-small", "example-large"], "efforts": ["low", "medium", "high", "max"], "modes": ["standard", "fast"],
