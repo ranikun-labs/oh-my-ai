@@ -748,7 +748,7 @@ try {
         { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
       const gitDir = git(f.repo.wt, "rev-parse", "--absolute-git-dir");
       f.deps.git = (cwd, args) => {
-        if (failAt === "index-lock" && args[0] === "add") fs.writeFileSync(path.join(gitDir, "index.lock"), "");
+        if (failAt === "index-lock" && args.includes("add")) fs.writeFileSync(path.join(gitDir, "index.lock"), "");
         if (failAt === "commit-throws" && args.includes("commit")) throw new Error("simulated commit failure");
         return realGit(cwd, args);
       };
@@ -782,6 +782,99 @@ try {
       f.request.writerCommitMessage = writerCommitMessage;
       assert.equal((await run(f)).code, "REQUEST_INVALID", JSON.stringify(writerCommitMessage.slice(0, 20)));
       assert.equal(f.calls.length, 0);
+    }
+  });
+
+  // K. Index isolation and post-commit verification (RPL-228 review). K1-K3 reproduce index/worktree gaps;
+  // K4-K6 inject post-commit faults through the git dep. Every case must end not SUCCEEDED, with HEAD unchanged
+  // when the fault comes before the commit.
+  const realGit = (cwd, args) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const headFiles = f => git(f.repo.wt, "ls-tree", "-r", "--name-only", "HEAD").split("\n");
+  await test("K1 writerCommit: an out-of-scope change staged then removed from the worktree is never committed", async () => {
+    const f = fixture({ scenario: "edit_in_scope_hidden_staged" });
+    f.request.writerCommit = true;
+    const revision = f.request.writerLease.ownerApproval.revision;
+    const result = await run(f);
+    assert.notEqual(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(headOf(f), revision, `HEAD must not move: ${JSON.stringify(result)}`);
+    assert.equal(result.writer.commit, undefined);
+    assert.equal(headFiles(f).includes("docs/hidden.md"), false, "docs/hidden.md must not be committed");
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("K2 writerCommit: an in-scope path staged with content different from the worktree is refused, no commit", async () => {
+    const f = fixture({ scenario: "edit_in_scope_staged_then_modified" });
+    f.request.writerCommit = true;
+    const revision = f.request.writerLease.ownerApproval.revision;
+    const result = await run(f);
+    assert.notEqual(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(result.code, "WRITER_COMMIT_FAILED", JSON.stringify(result));
+    assert.equal(headOf(f), revision, `HEAD must not move: ${JSON.stringify(result)}`);
+    assert.equal(result.writer.commit, undefined);
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("K3 writerCommit: git add and commit run no repo post-index-change hook and no fsmonitor", async () => {
+    const f = fixture({ scenario: "edit_in_scope_uncommitted" });
+    f.request.writerCommit = true;
+    const revision = f.request.writerLease.ownerApproval.revision;
+    const hookMarker = path.join(f.repo.dir, "post-index-change.marker");
+    const fsmMarker = path.join(f.repo.dir, "fsmonitor.marker");
+    const fsmScript = path.join(f.repo.dir, "fsmonitor.sh");
+    fs.writeFileSync(path.join(f.repo.main, ".git", "hooks", "post-index-change"),
+      `#!/bin/sh\ntouch '${hookMarker}'\n`, { mode: 0o755 });
+    fs.writeFileSync(fsmScript, `#!/bin/sh\ntouch '${fsmMarker}'\n`, { mode: 0o755 });
+    git(f.repo.main, "config", "core.fsmonitor", fsmScript);
+    const seen = { fsmDuringAdd: null };
+    f.deps.git = (cwd, args) => {
+      if (args.includes("add") && seen.fsmDuringAdd === null) {
+        fs.rmSync(fsmMarker, { force: true });
+        const out = realGit(cwd, args);
+        seen.fsmDuringAdd = fs.existsSync(fsmMarker);
+        return out;
+      }
+      return realGit(cwd, args);
+    };
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(commitsSince(f, revision), "1");
+    assert.equal(fs.existsSync(hookMarker), false, "post-index-change hook must not run");
+    assert.equal(seen.fsmDuringAdd, false, "fsmonitor must not run during git add");
+  });
+  await test("K7 writerCommit: a Writer-authored .gitattributes is refused before git add, no commit", async () => {
+    const f = fixture({ scenario: "edit_in_scope_gitattributes" });
+    f.request.writerCommit = true;
+    const revision = f.request.writerLease.ownerApproval.revision;
+    const result = await run(f);
+    assert.equal(result.status, "INDETERMINATE", JSON.stringify(result));
+    assert.equal(result.code, "WRITER_COMMIT_FAILED", JSON.stringify(result));
+    assert.equal(headOf(f), revision, "HEAD must not move");
+    assert.deepEqual(lockFiles(f), []);
+  });
+  // K4-K6: faults injected after the commit. The commit exists, so the outcome must be INDETERMINATE, never SUCCEEDED.
+  await test("K4-K6 writerCommit: post-commit verification failures are INDETERMINATE WRITER_COMMIT_FAILED", async () => {
+    const faults = {
+      "K4 parent mismatch": (cwd, args, out) => args.includes("HEAD^") ? `${"f".repeat(40)}\n` : out,
+      "K5 committed paths differ from the pending set": (cwd, args, out) =>
+        args.includes("--name-only") && args.some(a => /^[0-9a-f]{40}$/.test(a)) ? "docs/forged.md\0" : out,
+      "K6 dirty after commit": (cwd, args, out, state) => {
+        if (!state.lateWritten) { state.lateWritten = true; fs.writeFileSync(path.join(cwd, "src", "late.txt"), "late\n"); }
+        return out;
+      },
+    };
+    for (const [name, fault] of Object.entries(faults)) {
+      const f = fixture({ scenario: "edit_in_scope_uncommitted" });
+      f.request.writerCommit = true;
+      const state = { committed: false, lateWritten: false };
+      f.deps.git = (cwd, args) => {
+        const out = realGit(cwd, args);
+        if (args.includes("commit")) state.committed = true;
+        return state.committed ? fault(cwd, args, out, state) : out;
+      };
+      const result = await run(f);
+      assert.equal(result.status, "INDETERMINATE", `${name}: ${JSON.stringify(result)}`);
+      assert.equal(result.code, "WRITER_COMMIT_FAILED", name);
+      assert.equal(result.retryAllowed, false, name);
+      assert.equal(result.writer.commit, undefined, name);
+      assert.deepEqual(lockFiles(f), [], `${name}: locks released`);
     }
   });
 

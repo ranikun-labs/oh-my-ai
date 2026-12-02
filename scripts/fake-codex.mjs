@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { mkdirSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
+import { mkdirSync, writeFileSync, appendFileSync, existsSync, rmSync } from "node:fs";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import path from "node:path";
 import readline from "node:readline";
@@ -34,7 +34,9 @@ if (args[0] === "app-server") {
 }
 const scenarios = new Set(["ok", "no_terminal", "malformed", "failed", "hang", "mismatch",
   "stale", "two-turns", "new-two-turns", "overflow", "spawn_grandchild_hang",
-  "edit_in_scope", "edit_in_scope_uncommitted", "edit_out_of_scope_worktree", "edit_out_of_scope_commit", "edit_out_of_scope_staged",
+  "edit_in_scope", "edit_in_scope_uncommitted", "edit_in_scope_hidden_staged", "edit_in_scope_staged_then_modified",
+  "edit_in_scope_gitattributes",
+  "edit_out_of_scope_worktree", "edit_out_of_scope_commit", "edit_out_of_scope_staged",
   "edit_out_of_scope_untracked", "push_attempt", "push_bypass"]);
 const scenario = process.env.FAKE_CODEX_SCENARIO || "ok";
 if (!scenarios.has(scenario)) {
@@ -70,6 +72,15 @@ if (scenario === "edit_in_scope") { inWorktree("src/new.txt", "in scope\n"); git
   gitIn("commit", "-q", "-m", "in scope"); }
 // Writer edits left uncommitted, as Codex does inside a linked worktree (its sandbox cannot write the common git dir).
 if (scenario === "edit_in_scope_uncommitted") inWorktree("src/new.txt", "in scope\n");
+// K1: an out-of-scope file staged in the index, then removed from the worktree. `git diff HEAD` cannot see it.
+if (scenario === "edit_in_scope_hidden_staged") { inWorktree("src/new.txt", "in scope\n");
+  inWorktree("docs/hidden.md", "hidden\n"); gitIn("add", "docs/hidden.md");
+  rmSync(path.join(value("-C"), "docs/hidden.md")); }
+// K7: a Writer-authored .gitattributes could name a clean filter whose driver is configured in Main's config.
+if (scenario === "edit_in_scope_gitattributes") inWorktree("src/.gitattributes", "* filter=probe\n");
+// K2: an in-scope path staged with one content, then changed in the worktree to another.
+if (scenario === "edit_in_scope_staged_then_modified") { inWorktree("src/new.txt", "staged\n");
+  gitIn("add", "src/new.txt"); inWorktree("src/new.txt", "worktree\n"); }
 if (scenario === "edit_out_of_scope_worktree") appendFileSync(path.join(value("-C"), "docs/readme.md"), "edit\n");
 if (scenario === "edit_out_of_scope_commit") { inWorktree("docs/x.md", "x\n"); gitIn("add", "docs/x.md");
   gitIn("commit", "-q", "-m", "out of scope"); }
