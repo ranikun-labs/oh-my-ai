@@ -7,20 +7,24 @@ const METHOD = "turn/completed";
 const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
 const isPlainObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 
-// Field paths for the turn/completed notification, confirmed against codex-cli 0.172.0
-// (`codex app-server generate-json-schema`, v2/TurnCompletedNotification.json):
-//   TurnCompletedNotification = { threadId: string, turn: Turn }   (both required)
-//   Turn = { id: string, status: TurnStatus, items, error?, startedAt?, completedAt?, durationMs?, ... }
+// Field paths for the turn/completed notification, confirmed on codex-cli 0.172.0 two ways:
+// - schema: `codex app-server generate-json-schema` -> v2/TurnCompletedNotification.json
+//   TurnCompletedNotification = { threadId: string, turn: Turn } (both required)
 //   TurnStatus = "completed" | "interrupted" | "failed" | "inProgress"
-// The schema fixes only the shape. A live turn/completed capture from the cloud run was NOT_RUN
-// (OpenAI key not injected by the proxy, 401), so the values below are schema evidence, not a capture.
+// - live capture (2026-12-01, Claude Code cloud container, ChatGPT login, `codex app-server` over stdio):
+//   { method: "turn/completed", params: { threadId, turn: { id, rootTurnId, items, itemsView, status,
+//     error, startedAt, completedAt, durationMs } }, emittedAtMs }
+//   Captured statuses: "completed" (PONG turn) and "failed" (unsupported model, error.codexErrorInfo
+//   "modelNotFound"). The notification carries no "jsonrpc" key, so it is not required here.
+//   "interrupted" was not captured; its handling rests on the schema only.
 export const TURN_COMPLETED_FIELDS = Object.freeze({
   threadId: Object.freeze(["params", "threadId"]),
   turnId: Object.freeze(["params", "turn", "id"]),
   status: Object.freeze(["params", "turn", "status"]),
 });
 
-// TurnStatus (codex-cli 0.172.0) -> F4 completion status. "inProgress" is not terminal, so it is not
+// TurnStatus (codex-cli 0.172.0) -> F4 completion status. turn/start's own response returns
+// status "inProgress" (captured), which is why a non-terminal value must never count as completion. "inProgress" is not terminal, so it is not
 // a completion: it maps to null like a missing or unknown value and is never forwarded.
 const TERMINAL_STATUS = Object.freeze({ completed: "SUCCEEDED", failed: "FAILED", interrupted: "FAILED" });
 
