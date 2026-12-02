@@ -376,6 +376,14 @@ function createArgs(request, siteOrigin, cloudId, gateProof) {
   return { cloudId, ...buildG3JiraCreateToolPayload(request, binding.localized_issue_type_name) };
 }
 
+// The gate proves Owner approval when it issues the proof, but session
+// confirmation may wait past that point. Re-check before any Jira call.
+function assertApprovalUnexpired(gateProof, nowMs) {
+  const expires = Date.parse(gateProof?.approval_expires_at);
+  if (!Number.isFinite(expires) || expires <= nowMs)
+    throw createError("Owner approval expired or lacks an expiry before Jira Create; the call was not made", { toolCallCount: 0 });
+}
+
 function createError(message, { toolCallCount = 0, possibleApplied = false, cause } = {}) {
   const error = new Error(message, cause ? { cause } : undefined);
   error.code = possibleApplied ? "JIRA_CREATE_POSSIBLY_APPLIED" : "JIRA_CONNECTOR_ERROR";
@@ -446,6 +454,7 @@ async function createG3JiraConnectorWithMode({ invokeTool, verifySession, sessio
     ...(!readOnly ? { async create(request, gateProof) {
       const args = createArgs(request, siteOrigin, cloudId, gateProof);
       await authorize("create");
+      assertApprovalUnexpired(gateProof, now());
       let response;
       try { response = await invokeTool(TOOL.create, args); }
       catch (cause) {
