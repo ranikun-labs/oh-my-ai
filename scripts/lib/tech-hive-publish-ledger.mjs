@@ -7,6 +7,10 @@ import path from "node:path";
 export const STATUSES = new Set(["pending", "done", "failed", "unknown", "skipped"]); // in_progress is set only by claimStep
 const LOCK_WAIT_MS = 3000;
 const LOCK_STALE_MS = 30000;
+// A claim is live until its lease ends; the owner extends it with heartbeat()
+// while a slow write is in flight. Another session may reopen the step only
+// after the lease is proven expired AND it has reread the remote side.
+export const CLAIM_LEASE_MS = 15 * 60 * 1000;
 
 // Cross-process mutual exclusion for read-modify-write. A stale lock is
 // reported, never broken automatically: breaking it could admit a second writer.
@@ -104,17 +108,43 @@ function createRun(file, subject, steps) {
  * in_progress and can only be reconciled, so a crash after a successful remote
  * write never leads to a second write.
  */
-export function claimStep(file, subject, name, { owner } = {}) {
+export function claimStep(file, subject, name, { owner, now = Date.now() } = {}) {
   if (blank(owner)) throw new Error("claim requires an owner (session id)");
   return withLock(file, () => {
     const data = loadRun(file, subject);
     const current = data.steps[name];
     if (!current) throw new Error(`step ${name} is not part of this run (${data.order.join(", ")})`);
     if (current.status === "done" || current.status === "skipped") throw new Error(`step ${name} is already ${current.status}; nothing to claim`);
-    if (current.status === "in_progress") throw new Error(`step ${name} is claimed by ${current.owner}; reconcile by reread before any retry`);
+    if (current.status === "in_progress") throw new Error(`step ${name} is claimed by ${current.owner}${claimLive(current, now) ? " (live claim)" : " (lease expired)"}; reconcile by reread before any retry`);
     if (current.status === "unknown") throw new Error(`step ${name} is UNKNOWN; reconcile by reread before any retry`);
-    data.steps[name] = { ...keepRef(current), status: "in_progress", owner: String(owner), at: new Date().toISOString() };
+    data.steps[name] = {
+      ...keepRef(current),
+      status: "in_progress",
+      owner: String(owner),
+      lease_expires_at: new Date(now + CLAIM_LEASE_MS).toISOString(),
+      at: new Date(now).toISOString(),
+    };
     data.updated_at = data.steps[name].at;
+    writeLedger(file, data);
+    return data;
+  });
+}
+
+function claimLive(step, now) {
+  const until = Date.parse(step.lease_expires_at ?? "");
+  // A claim without a readable lease is treated as live: never assume expiry.
+  return !Number.isFinite(until) || now < until;
+}
+
+/** Owner-only lease extension while a slow remote write is still running. */
+export function heartbeat(file, subject, name, { owner, now = Date.now() } = {}) {
+  return withLock(file, () => {
+    const data = loadRun(file, subject);
+    const current = data.steps[name];
+    if (!current || current.status !== "in_progress" || current.owner !== String(owner ?? "")) {
+      throw new Error(`step ${name} is not claimed by ${owner}; the claim was lost — stop and reconcile`);
+    }
+    current.lease_expires_at = new Date(now + CLAIM_LEASE_MS).toISOString();
     writeLedger(file, data);
     return data;
   });
@@ -124,7 +154,7 @@ function keepRef(step) {
   return step.ref ? { ref: step.ref } : {};
 }
 
-export function recordStep(file, subject, name, { status, ref, version, error, note, owner, reconciled } = {}) {
+export function recordStep(file, subject, name, { status, ref, version, error, note, owner, reconciled, now = Date.now() } = {}) {
   if (!STATUSES.has(status)) throw new Error(`unknown status: ${status}`);
   return withLock(file, () => {
     const data = loadRun(file, subject);
@@ -139,8 +169,15 @@ export function recordStep(file, subject, name, { status, ref, version, error, n
     }
     if (status === "done" && !newRef && !current.ref) throw new Error(`done ${name} needs the stored id (--ref) from the write or reread`);
     const hasEvidence = !blank(reconciled);
-    if (current.status === "in_progress" && String(owner ?? "") !== current.owner && !hasEvidence) {
-      throw new Error(`step ${name} is claimed by ${current.owner}; only that owner or a reconcile with reread evidence (--reconciled) may record ${status}`);
+    if (current.status === "in_progress" && String(owner ?? "") !== current.owner) {
+      // Fencing: a live claim belongs to its owner even if a reread finds nothing
+      // yet (the owner may be about to write). A late former owner is refused too.
+      if (claimLive(current, now)) {
+        throw new Error(`step ${name} is an active live claim of ${current.owner} until ${current.lease_expires_at}; only that owner may record it`);
+      }
+      if (!hasEvidence) {
+        throw new Error(`step ${name}: claim of ${current.owner} expired; reread the remote side and pass the evidence (--reconciled) before recording ${status}`);
+      }
     }
     if (current.status === "unknown" && ["failed", "pending"].includes(status) && !hasEvidence) {
       throw new Error(`step ${name} is UNKNOWN; reread by exact id/identity and pass the evidence (--reconciled) before reopening it`);
@@ -152,7 +189,7 @@ export function recordStep(file, subject, name, { status, ref, version, error, n
       ...(error ? { error: String(error).slice(0, 500) } : {}),
       ...(note ? { note: String(note).slice(0, 500) } : {}),
       ...(hasEvidence ? { reconciled: String(reconciled).slice(0, 500) } : {}),
-      at: new Date().toISOString(),
+      at: new Date(now).toISOString(),
     };
     data.updated_at = data.steps[name].at;
     writeLedger(file, data);

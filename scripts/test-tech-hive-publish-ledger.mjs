@@ -128,7 +128,10 @@ ok("TH-PL-006 CLI records, plans and reports with exit codes", () => {
   assert.match(res.stdout, /실패 단계: catalog/);
   res = run("record", "--subject", subject, "--step", "detail", "--status", "done", "--ref", "999");
   assert.notEqual(res.status, 0);
-  assert.equal(run("record", "--subject", subject, "--step", "catalog", "--status", "done", "--ref", "row-1").status, 0);
+  assert.equal(run("claim", "--subject", subject, "--step", "catalog", "--owner", "cli").status, 0);
+  assert.equal(run("heartbeat", "--subject", subject, "--step", "catalog", "--owner", "cli").status, 0);
+  assert.notEqual(run("heartbeat", "--subject", subject, "--step", "catalog", "--owner", "other").status, 0);
+  assert.equal(run("record", "--subject", subject, "--step", "catalog", "--status", "done", "--ref", "row-1", "--owner", "cli").status, 0);
   assert.equal(run("report", "--subject", subject).status, 0);
 });
 
@@ -159,8 +162,11 @@ ok("TH-PL-009 crash after a successful remote write never re-creates the detail 
   publish(file, subject, rerun);
   assert.equal(rerun.calls.detail, 0, "an interrupted claimed write must be reconciled, not repeated");
   assert.equal(ledger.nextSteps(ledger.loadRun(file, subject))[0].action, "reconcile");
-  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001", owner: "session-b" }), /reconcile/);
-  ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001", owner: "session-b", reconciled: "reread by title found 910001" });
+  // While session-a's claim is live, nobody else may record it, even with evidence.
+  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001", owner: "session-b", reconciled: "reread found 910001" }), /live claim/);
+  const afterLease = Date.now() + 2 * ledger.CLAIM_LEASE_MS;
+  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001", owner: "session-b", now: afterLease }), /reread|reconcil/);
+  ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001", owner: "session-b", reconciled: "reread by title found 910001", now: afterLease });
   assert.equal(ledger.nextSteps(ledger.loadRun(file, subject))[0].name, "catalog");
 });
 
@@ -197,6 +203,41 @@ ok("TH-PL-012 an empty ref never erases a recorded id; done needs an id (Codex M
   ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001" });
   ledger.recordStep(file, subject, "detail", { status: "done", ref: "" });
   assert.equal(ledger.loadRun(file, subject).steps.detail.ref, "910001");
+});
+
+ok("TH-PL-013 a live claim cannot be reopened by another session, whatever its reread says (Codex MAJOR)", () => {
+  const file = path.join(tmp, "j.json");
+  const t0 = Date.parse("2026-12-02T00:00:00Z");
+  ledger.loadRun(file, subject, { steps: ["detail", "catalog"] });
+  const a = fakeConnector();
+  const b = fakeConnector();
+  ledger.claimStep(file, subject, "detail", { owner: "A", now: t0 }); // A claims, then pauses before writing
+  // B rereads Confluence, finds nothing yet, and tries to reopen and take the step.
+  assert.throws(
+    () => ledger.recordStep(file, subject, "detail", { status: "failed", owner: "B", reconciled: "reread: no page", now: t0 + 60_000 }),
+    /live claim|active/i,
+  );
+  assert.throws(() => ledger.claimStep(file, subject, "detail", { owner: "B", now: t0 + 60_000 }), /claimed by A/);
+  a.createDetail(); // A resumes and writes
+  ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001", owner: "A", now: t0 + 90_000 });
+  assert.equal(a.calls.detail + b.calls.detail, 1, "only one detail page may be created");
+});
+
+ok("TH-PL-014 a heartbeat keeps the claim alive; only a proven-expired claim reopens, with reread evidence", () => {
+  const file = path.join(tmp, "k.json");
+  const t0 = Date.parse("2026-12-02T00:00:00Z");
+  const lease = ledger.CLAIM_LEASE_MS;
+  ledger.loadRun(file, subject, { steps: ["detail"] });
+  ledger.claimStep(file, subject, "detail", { owner: "A", now: t0 });
+  ledger.heartbeat(file, subject, "detail", { owner: "A", now: t0 + lease - 1000 }); // still writing
+  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "failed", owner: "B", reconciled: "reread: no page", now: t0 + lease + 1000 }), /live claim|active/i);
+  const expired = t0 + 2 * lease + 1000;
+  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "failed", owner: "B", now: expired }), /reread|reconcil/i);
+  ledger.recordStep(file, subject, "detail", { status: "failed", owner: "B", reconciled: "reread by title: no page", now: expired });
+  ledger.claimStep(file, subject, "detail", { owner: "B", now: expired + 1000 });
+  // A wakes up late: its claim was lost, so it must not record over B.
+  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "done", ref: "910009", owner: "A", now: expired + 2000 }), /claim/i);
+  assert.throws(() => ledger.heartbeat(file, subject, "detail", { owner: "A", now: expired + 2000 }), /claim/i);
 });
 
 console.log(`tech-hive publish ledger: ${passed} PASS (fake connector; real Confluence/Jira writes NOT_RUN)`);

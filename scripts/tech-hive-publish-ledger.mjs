@@ -2,6 +2,7 @@
 // RPL-197 Tech Hive publish step ledger CLI (no remote calls).
 //   begin  --subject <canonical-url-or-id> --steps detail,catalog[,jira_link] [--new]   (--new only after a DONE run)
 //   claim  --subject <s> --step <name> --owner <session-id>   atomically, BEFORE the remote write (exit 1 if not claimable)
+//   heartbeat --subject <s> --step <name> --owner <session-id> extend the 15-minute claim lease during a slow write
 //   record --subject <s> --step <name> --status done|failed|unknown|skipped|pending [--owner <id>] [--ref <id>]
 //          [--version <n>] [--error <msg>] [--note <msg>] [--reconciled <reread evidence>]
 //   plan   --subject <s>      prints the steps to run next (done steps are never repeated)
@@ -9,7 +10,7 @@
 import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { claimStep, loadRun, nextSteps, recordStep, summarize } from "./lib/tech-hive-publish-ledger.mjs";
+import { claimStep, heartbeat, loadRun, nextSteps, recordStep, summarize } from "./lib/tech-hive-publish-ledger.mjs";
 
 function option(args, name) {
   const index = args.indexOf(name);
@@ -30,7 +31,7 @@ function ledgerFile(subject, env = process.env) {
 const [command, ...args] = process.argv.slice(2);
 const subject = option(args, "--subject");
 if (!command || !subject) {
-  fail("usage: tech-hive-publish-ledger.mjs <begin|claim|record|plan|report> --subject <canonical-url-or-id> [...]");
+  fail("usage: tech-hive-publish-ledger.mjs <begin|claim|heartbeat|record|plan|report> --subject <canonical-url-or-id> [...]");
 }
 const file = ledgerFile(subject);
 
@@ -44,6 +45,11 @@ try {
     if (!step) fail("--step is required");
     claimStep(file, subject, step, { owner: option(args, "--owner") });
     process.stdout.write(`claimed: ${step}\n`);
+  } else if (command === "heartbeat") {
+    const step = option(args, "--step");
+    if (!step) fail("--step is required");
+    heartbeat(file, subject, step, { owner: option(args, "--owner") });
+    process.stdout.write(`lease extended: ${step}\n`);
   } else if (command === "record") {
     const step = option(args, "--step");
     if (!step) fail("--step is required");
