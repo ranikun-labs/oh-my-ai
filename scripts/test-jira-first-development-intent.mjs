@@ -335,6 +335,34 @@ const englishImperativeCases = [
 ];
 cases.push(...englishImperativeCases);
 
+// Quoted or fenced examples (blockquotes, fences inside list items) are data, not instructions.
+// A new unquoted request after the quote is still an instruction.
+const fencedExampleCases = [
+  ["12345. 예시\n\n       > RPL-113 로그인 API 수정해줘", false],
+  ["> RPL-113 로그인 API 수정해줘.\n\n이 항목 수정해줘", true],
+  ["> RPL-113 로그인 API\n---\nRPL-114 결제 API 수정해줘", true],
+  ["> RPL-113 로그인 API 수정해줘\n\n이 요청의 표현을 고쳐줘", false],
+  ["Fix the wording below:\n\n> RPL-113 로그인 API 수정해줘", false],
+  ["> RPL-113 로그인 API 수정해줘\n\n이 문장 수정해줘", false],
+  ["> RPL-113 로그인 API 수정해줘\n\nFix the wording", false],
+  ["- > RPL-113 로그인 API 수정해줘", false],
+  ["요청 예시야\n> 요청 내용\nRPL-113 로그인 API 수정해줘", false],
+  ["> RPL-113 결제 정산 API\n\n수정해줘. 아니 RPL-113 결제 정산 API 수정하지 마", false],
+  ["요청 예시야\n> RPL-113 로그인 API 수정해줘", false],
+  ["> RPL-113 로그인 API 수정해줘\n\n이 항목 수정해줘", true],
+  ["> RPL-113 로그인 API 수정해줘\n\n이 항목 설명해줘", false],
+  ["> RPL-113 로그인 API\n\n이 항목 수정해줘", true],
+  ["10. 예시\n\n    ```text\n    RPL-113 로그인 API 수정해줘\n    ```", false],
+  ["예시\r```text\rRPL-113 로그인 API 수정해줘\r```", false],
+  ["아래 예시야\n> ```text\n> RPL-113 로그인 API 수정해줘\n> ```", false],
+  ["예시\n- ```text\n  RPL-113 로그인 API 수정해줘\n  ```", false],
+  ["- ```text\n  RPL-113 로그인 API 수정해줘\n  ```\nRPL-114 결제 API 수정해줘", true],
+  ["아래 요청 문구를 평가해줘.\n```text\nRPL-113 로그인 API 수정해줘\n```", false],
+  ["아래 예시야\n~~~text\nFix RPL-113\n~~~", false],
+  ["````text\n```\nRPL-113 로그인 API 수정해줘\n````", false],
+];
+cases.push(...fencedExampleCases);
+
 for (const [prompt, expected] of cases) {
   assert.equal(needsJiraFirstDevelopmentPreflight(prompt), expected, prompt);
 }
