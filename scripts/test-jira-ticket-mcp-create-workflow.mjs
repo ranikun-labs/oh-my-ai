@@ -202,4 +202,24 @@ for (const scenario of fixture.scenarios) {
   console.log("passed: approval from another attempt with identical preview content does not authorize Create");
 }
 
+// Reproduction: a Create rejected before any Jira tool call must report zero writes.
+{
+  let adapterCalls = 0;
+  const adapter = createFakeJiraMcpAdapter({
+    runtime: "codex", capabilities: readyCapabilities, runtime_evidence: { jira_site_origin: "https://jira.example" },
+    search: () => ({ status: "none" }),
+    create: () => {
+      adapterCalls += 1;
+      throw Object.assign(new Error("approval expired before Jira call"), { tool_call_count: 0, mutation_status: "not_started" });
+    },
+  });
+  const report = await runJiraTicketCreateWorkflow({ adapter, contract, metadata, approval: { status: "approved", current: true } });
+  assert.equal(adapterCalls, 1);
+  assert.equal(report.mutation_status, "0", "rejected before call must not be reported as possibly_applied");
+  assert.equal(report.create_call_count, 0, "rejected before call: create_call_count");
+  assert.equal(report.actual_issue_key, null);
+  assert.equal(report.automatic_retry, false);
+  console.log("passed: create-rejected-before-jira-call-records-zero");
+}
+
 console.log("jira-ticket MCP-backed Create Workflow fixtures passed");

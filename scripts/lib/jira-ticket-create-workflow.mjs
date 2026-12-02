@@ -529,9 +529,25 @@ export function applyJiraPreviewApproval(state, approval) {
   return { state, report: state.report, required_action: { type: "jira.create_required", request: buildJiraTicketCreateRequest(state.approved_snapshot), preview_id: state.preview_id } };
 }
 
+/** Only an explicit pre-call rejection (no Jira tool invoked) may record zero writes; any other throw stays ambiguous. */
+function createCallFailure(error) {
+  if (error?.tool_call_count === 0 && error?.mutation_status === "not_started")
+    return { kind: "rejected_before_call", tool_call_count: 0 };
+  return { kind: "timeout", tool_call_count: 1 };
+}
+
 /** Validates a runtime-normalized Create result without constructing a Jira URL or Key. */
 export function applyJiraCreateResult(state, created) {
   state.report.create_attempted = true;
+  if (created?.kind === "rejected_before_call") {
+    // Rejected before the Jira tool call: no write happened, so never report possibly_applied.
+    state.report.create_call_count = 0;
+    state.report.write_evidence.push("Create tool calls: 0 (rejected before the Jira call)");
+    return terminal(state, {
+      mutation_status: "0", verification_status: "not_verifiable", automatic_retry: false,
+      allowed_next_step: "Jira Create was not called; obtain a fresh approved Preview before any retry",
+    });
+  }
   // A Jira Create result may already represent a real mutation. Until both GET
   // and durable Origin registration pass it is never safe to report 0 writes.
   const targetExpected = Boolean(state?.approved_snapshot?.target_create || state?.metadata?.target_create || state?.preview?.target_create);
@@ -672,7 +688,7 @@ export async function runJiraTicketCreateWorkflow({ adapter, contract, metadata,
   }
   if (step.required_action?.type !== "jira.create_required") return step.report;
   let created;
-  try { created = await adapter.create(step.required_action.request); } catch { created = { kind: "timeout", tool_call_count: 1 }; }
+  try { created = await adapter.create(step.required_action.request); } catch (error) { created = createCallFailure(error); }
   step = applyJiraCreateResult(step.state, created);
   if (step.required_action?.type === "jira.read_required") {
     let read;
