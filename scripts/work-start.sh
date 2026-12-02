@@ -121,18 +121,33 @@ until mkdir "$OUT_DIR" 2>/dev/null; do
   collision_index=$((collision_index + 1))
 done
 
-SOURCES_TMP="$OUT_DIR/.sources.tmp"
-DOCS_TMP="$OUT_DIR/.docs.tmp"
-CODE_TMP="$OUT_DIR/.code.tmp"
-DECISIONS_TMP="$OUT_DIR/.decisions.tmp"
-RISKS_TMP="$OUT_DIR/.risks.tmp"
-KEYWORDS_TMP="$OUT_DIR/.keywords.tmp"
-: > "$SOURCES_TMP"
-: > "$DOCS_TMP"
-: > "$CODE_TMP"
-: > "$DECISIONS_TMP"
-: > "$RISKS_TMP"
-: > "$KEYWORDS_TMP"
+# Scratch files get a per-run unique name from mktemp (created in OUT_DIR so the
+# later mv stays a same-filesystem rename). Fixed names such as .docs.tmp.head
+# let two runs that share a directory overwrite or move each other's files.
+WORK_START_TMP_FILES=()
+new_tmp_file() {
+  # Sets REPLY to a new unique file in OUT_DIR and records it for cleanup.
+  REPLY="$(mktemp "$OUT_DIR/$1.XXXXXX")"
+  WORK_START_TMP_FILES+=("$REPLY")
+}
+cleanup_work_start_tmp() {
+  # Only reached on abnormal exit: the normal path removes these files below.
+  local tmp_file
+  for tmp_file in "${WORK_START_TMP_FILES[@]+"${WORK_START_TMP_FILES[@]}"}"; do
+    if [ -e "$tmp_file" ]; then
+      rm -f -- "$tmp_file"
+    fi
+  done
+  return 0
+}
+trap cleanup_work_start_tmp EXIT
+
+new_tmp_file .sources.tmp; SOURCES_TMP="$REPLY"
+new_tmp_file .docs.tmp; DOCS_TMP="$REPLY"
+new_tmp_file .code.tmp; CODE_TMP="$REPLY"
+new_tmp_file .decisions.tmp; DECISIONS_TMP="$REPLY"
+new_tmp_file .risks.tmp; RISKS_TMP="$REPLY"
+new_tmp_file .keywords.tmp; KEYWORDS_TMP="$REPLY"
 
 yaml_escape() {
   printf '%s' "$1" | sed "s/'/''/g"
@@ -326,10 +341,16 @@ done < "$KEYWORDS_TMP"
 
 sort -u "$DOCS_TMP" -o "$DOCS_TMP"
 sort -u "$CODE_TMP" -o "$CODE_TMP"
-head -15 "$DOCS_TMP" > "$DOCS_TMP.head"
-head -15 "$CODE_TMP" > "$CODE_TMP.head"
-mv "$DOCS_TMP.head" "$DOCS_TMP"
-mv "$CODE_TMP.head" "$CODE_TMP"
+trim_tmp_file() {
+  # Keep the first $2 lines of $1: write to a unique sibling file, then rename it over $1.
+  local file="$1" limit="$2" trimmed
+  new_tmp_file .trim.tmp
+  trimmed="$REPLY"
+  head -n "$limit" "$file" > "$trimmed"
+  mv -f -- "$trimmed" "$file"
+}
+trim_tmp_file "$DOCS_TMP" 15
+trim_tmp_file "$CODE_TMP" 15
 
 candidate_paths() {
   cut -f1 "$DOCS_TMP" "$CODE_TMP" 2>/dev/null | awk 'NF && !seen[$0]++' | head -30
@@ -343,10 +364,8 @@ while IFS= read -r path; do
     | sed -E "s#^#${path}:#" >> "$RISKS_TMP" || true
 done < <(candidate_paths)
 
-head -12 "$DECISIONS_TMP" > "$DECISIONS_TMP.head"
-head -12 "$RISKS_TMP" > "$RISKS_TMP.head"
-mv "$DECISIONS_TMP.head" "$DECISIONS_TMP"
-mv "$RISKS_TMP.head" "$RISKS_TMP"
+trim_tmp_file "$DECISIONS_TMP" 12
+trim_tmp_file "$RISKS_TMP" 12
 
 docs_count="$(wc -l < "$DOCS_TMP" | tr -d ' ')"
 code_count="$(wc -l < "$CODE_TMP" | tr -d ' ')"
