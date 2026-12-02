@@ -24,6 +24,7 @@ import { FACADE_COMMANDS, runFacade } from "./lib/oh-my-ai-facade.mjs";
 import { buildPreloadBlock, loadContextConfig } from "./lib/oh-my-ai-context.mjs";
 
 const CONFIG_FALLBACK_MESSAGE = "[oh-my-ai] config.json을 읽지 못해 기본값(context.inject=on, preload 없음)으로 동작합니다. `ohmyai config list`로 확인하세요.";
+import { runSessionStartAutoUpdate } from "./lib/session-start-auto-update.mjs";
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -177,6 +178,7 @@ function runHook(args) {
   ) {
     const output = handleClaudeCheckpointHook(eventName, input, { env: process.env });
     if (eventName === "SessionStart") applySessionStartContext("claude", output);
+    if (eventName === "SessionStart") appendAutoUpdateNote(output);
     writeClaudeHookOutput(eventName, output);
     process.exit(0);
   }
@@ -187,6 +189,7 @@ function runHook(args) {
     && ["PostToolUse", "SessionEnd", "SessionStart", "UserPromptSubmit"].includes(eventName)
   ) {
     codexCheckpointOutput = handleCodexCheckpointHook(eventName, input, { env: process.env });
+    if (eventName === "SessionStart") appendAutoUpdateNote(codexCheckpointOutput);
     if (eventName !== "UserPromptSubmit") {
       if (eventName === "SessionStart") applySessionStartContext("codex", codexCheckpointOutput);
       writeHookOutput(eventName, codexCheckpointOutput);
@@ -265,6 +268,19 @@ function applySessionStartContext(runtime, output) {
     logHookFailure({ runtime, eventName: "SessionStart", errorCode: "hook_preload_failed" });
   }
   return output;
+}
+
+// 자동 최신화는 opt-in(OH_MY_AI_AUTO_UPDATE=1)이며, 실패해도 세션 시작을 막지 않는다.
+// 적용된 경우에만 안내 한 줄을 systemMessage에 붙인다.
+function appendAutoUpdateNote(output) {
+  try {
+    const { applied, message } = runSessionStartAutoUpdate({ env: process.env });
+    if (applied) {
+      output.systemMessage = [output.systemMessage, message].filter(Boolean).join("\n");
+    }
+  } catch {
+    // 자동 최신화 실패는 세션 시작에 영향을 주지 않는다.
+  }
 }
 
 function sessionStartBacklog() {
