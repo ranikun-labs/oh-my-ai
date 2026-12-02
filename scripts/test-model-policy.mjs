@@ -13,6 +13,7 @@ import {
   validateModelPolicy,
 } from "./lib/model-policy.mjs";
 import { compareEffective, preflightDispatch } from "./lib/agent-manifest-guard.mjs";
+import { buildPolicyCheckedCodexExecArgs } from "./lib/cross-runtime-codex-exec.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
@@ -61,6 +62,45 @@ function basePolicy(overrides = {}) {
     evaluation_ref: "eval-ref-a",
     ...overrides,
   };
+}
+// The trusted dispatcher supplies policy and capability separately from the execution request.
+{
+  const request = {
+    mode: "NEW", model: SMALL_HIGH.model, effort: SMALL_HIGH.effort,
+    sandbox: "read-only", cwd: "/fixture/worktree", outputLastMessagePath: "/fixture/output",
+    role: "writer", provider: "untrusted-provider", fast: true,
+  };
+  const context = {
+    policy: basePolicy(), role: "writer", provider: "example", mode: "standard",
+    runtimeCapabilities: RUNTIME, platform: "linux",
+  };
+  for (const invocation of [
+    request,
+    { ...request, mode: "RESUME", resumeThreadId: "00000000-0000-0000-0000-000000000001" },
+  ]) {
+    const allowed = buildPolicyCheckedCodexExecArgs(invocation, context);
+    assert.equal(allowed.status, "READY");
+    assert.equal(allowed.argv[allowed.argv.indexOf("-m") + 1], SMALL_HIGH.model);
+    assert.ok(allowed.argv.includes("model_reasoning_effort=high"));
+  }
+  const rejected = [
+    [request, { ...context, policy: undefined }, "POLICY_MISSING"],
+    [request, { ...context, runtimeCapabilities: undefined }, "RUNTIME_UNSUPPORTED"],
+    [request, { ...context, role: "reviewer" }, "ROLE_NOT_ALLOWED"],
+    [request, { ...context, mode: "fast" }, "MODE_DISABLED"],
+    [{ ...request, effort: "xhigh" }, context, "EFFORT_DISABLED"],
+  ];
+  for (const [invocation, evidence, code] of rejected) {
+    assert.deepEqual(buildPolicyCheckedCodexExecArgs(invocation, evidence), {
+      status: "BLOCKED", code,
+      attemptBoundary: { claim_status: "NOT_ACQUIRED", dispatch_status: "NOT_RUN" },
+    });
+  }
+  let effortReads = 0;
+  const dynamicRequest = { ...request, get effort() { effortReads++; return "high"; } };
+  const checked = buildPolicyCheckedCodexExecArgs(dynamicRequest, context);
+  assert.equal(checked.status, "READY");
+  assert.equal(effortReads, 1, "the policy and argv must use the same effort snapshot");
 }
 // Disabling a model also drops role defaults that select it: a default that points at an OFF
 // option is POLICY_INVALID by design, so the owner must move the default in the same change.
