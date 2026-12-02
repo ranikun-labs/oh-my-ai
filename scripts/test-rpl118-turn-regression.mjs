@@ -18,5 +18,5 @@ assert.equal(newTurn.model, 'model');
 assert.equal(judge(parse([meta, context('other'), context('new'), done('new')])).code, 'TURN_COUNT_UNEXPECTED');
 assert.equal(judge(parse([meta, context('old'), context('new'), context('third'), done('third')])).code, 'TURN_COUNT_UNEXPECTED');
 assert.equal(judge(parse([meta, context('old'), context('old'), done('old')])).code, 'STALE_TURN');
-assert.equal(judge(parse([meta, context('old'), context(undefined), context('new'), done('new')])).code, 'TURN_COUNT_UNEXPECTED');
+assert.equal(judge(parse([meta, context('old'), context(undefined), context('new'), done('new')])).code, 'MALFORMED_OUTPUT');
 console.log('duplicate contexts, latest settings, baseline preservation, stale, extra and invalid turns PASS');

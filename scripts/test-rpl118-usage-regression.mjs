@@ -9,7 +9,7 @@ assert.equal(isValidUsage(real), true);
 assert.equal(isValidUsage(withOptional), true);
 assert.equal(usageDelta(zero, real), 'UNKNOWN');
 assert.deepEqual(usageDelta(real, real), { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, nonCachedInput: 0 });
-const receive = usage => summarizeExecEvents([JSON.stringify({ type: 'thread.started', thread_id: 't' }), JSON.stringify({ type: 'turn.completed', usage })].join('\n'));
+const receive = usage => summarizeExecEvents([JSON.stringify({ type: 'thread.started', thread_id: 't' }), JSON.stringify({ type: 'turn.started' }), JSON.stringify({ type: 'turn.completed', usage })].join('\n'));
 const requested = { model: 'm', effort: 'low', sandbox: 'read-only', cwd: '/repo' };
 const effective = { sessionId: 't', turnId: 'turn', completedTurnId: 'turn', model: 'm', effort: 'low', sandbox: 'read-only', cwd: '/repo', modelProvider: 'openai' };
 const evaluate = usage => evaluateExecOutcome({ requested, exitCode: 0, events: receive(usage), effective });

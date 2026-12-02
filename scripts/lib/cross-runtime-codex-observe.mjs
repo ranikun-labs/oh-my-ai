@@ -4,6 +4,10 @@
 // NOT_ACQUIRED/NOT_RUN means this module acquired and executed nothing.
 import path from "node:path";
 
+function isObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 export function summarizeExecEvents(jsonlText) {
   const events = {};
   const terminals = [];
@@ -21,12 +25,18 @@ export function summarizeExecEvents(jsonlText) {
       malformed = true;
       continue;
     }
-    if (!event || typeof event.type !== "string") {
+    if (!event || typeof event !== "object" || Array.isArray(event) || typeof event.type !== "string") {
       malformed = true;
       continue;
     }
     events[event.type] = (events[event.type] || 0) + 1;
-    if (event.type === "thread.started" || event.type === "turn.completed" || event.type === "turn.failed") order.push(event.type);
+    if (["thread.started", "turn.started", "turn.completed", "turn.failed"].includes(event.type)) {
+      order.push(event.type);
+    }
+    if (event.type === "turn.failed" && (!isObject(event.error) || typeof event.error.message !== "string")) {
+      malformed = true;
+    }
+    if (event.type === "error" && typeof event.message !== "string") malformed = true;
     if (event.type === "error") sawError = true;
     if (event.type === "thread.started") {
       if (typeof event.thread_id !== "string") malformed = true;
@@ -37,8 +47,9 @@ export function summarizeExecEvents(jsonlText) {
       if (event.type === "turn.completed") usage = event.usage;
     }
   }
-  const terminal = events["thread.started"] === 1 && terminals.length === 1 &&
-    order[0] === "thread.started" && !(sawError && terminals[0] === "turn.completed")
+  const terminal = order.length === 3 && order[0] === "thread.started" &&
+    order[1] === "turn.started" && terminals.length === 1 &&
+    !(sawError && terminals[0] === "turn.completed")
     ? terminals[0].slice(5) : "none";
   // On resume, turn.completed.usage is thread-cumulative; never sum attempts.
   return { threadId, terminal, events, usage, usageBasis: "THREAD_CUMULATIVE", malformed };
@@ -85,8 +96,20 @@ export function extractEffectiveSettings(rolloutJsonlText) {
         malformed = true;
         continue;
       }
+      if (["session_meta", "turn_context", "event_msg"].includes(event.type) && !isObject(event.payload)) {
+        malformed = true;
+        continue;
+      }
+      if (event.type === "event_msg" && typeof event.payload.type !== "string") {
+        malformed = true;
+        continue;
+      }
+      if (event.type === "session_meta" &&
+          (typeof (event.payload.session_id ?? event.payload.id) !== "string" ||
+           !(event.payload.session_id ?? event.payload.id))) malformed = true;
       if (event.type === "turn_context") {
-        context = event.payload ?? {};
+        context = event.payload;
+        if (typeof context.turn_id !== "string" || !context.turn_id) malformed = true;
         if (typeof context.turn_id !== "string" || !context.turn_id || !turnIds.includes(context.turn_id)) {
           turnIds.push(context.turn_id);
           turnContextCount++;
@@ -94,6 +117,7 @@ export function extractEffectiveSettings(rolloutJsonlText) {
       }
       if (event.type === "event_msg" && event.payload?.type === "task_complete") {
         completedTurnId = event.payload.turn_id ?? event.payload.turn_attribution?.turn_id;
+        if (typeof completedTurnId !== "string" || !completedTurnId) malformed = true;
         completedTurnIds.push(completedTurnId);
       }
       if (event.type === "session_meta") meta = event.payload ?? {};
