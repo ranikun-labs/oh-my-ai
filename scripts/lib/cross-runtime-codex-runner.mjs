@@ -1,7 +1,7 @@
 import fsDefault from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn as spawnDefault, execFileSync } from "node:child_process";
 import { buildCodexExecArgs, resolveCodexExecutable, buildSpawnEnv, classifyLoginStatus,
   classifyUsage } from "./cross-runtime-codex-exec.mjs";
@@ -358,6 +358,21 @@ export function writerGitGuard(stateRoot, { fs = fsDefault, platform = process.p
     GIT_CONFIG_KEY_1: `url.${PUSH_DENIED_BASE}.pushInsteadOf`, GIT_CONFIG_VALUE_1: "" } };
 }
 
+// Compare-and-delete. Node has no unlink-if-equal, so the file is first moved aside and only the moved bytes are
+// compared: a record written after our check cannot be deleted by us. A mismatch is put back with link(), which
+// fails instead of overwriting a lock created meanwhile; in that case the moved copy is kept for the operator.
+// Returns "RELEASED", "MISSING", "CHANGED" (restored) or "CHANGED_KEPT_ASIDE".
+function releaseIfUnchanged(fs, file, expected) {
+  const aside = `${file}.release-${randomUUID()}`;
+  try { fs.renameSync(file, aside); } catch (error) { return error?.code === "ENOENT" ? "MISSING" : "CHANGED"; }
+  let seen = null;
+  try { seen = fs.readFileSync(aside, "utf8"); } catch {}
+  if (seen === expected) { try { fs.unlinkSync(aside); } catch {} return "RELEASED"; }
+  try { fs.linkSync(aside, file); } catch { return "CHANGED_KEPT_ASIDE"; }
+  try { fs.unlinkSync(aside); } catch {}
+  return "CHANGED";
+}
+
 export async function runCodexWriter(request, deps = {}) {
   const fs = deps.fs || fsDefault, git = deps.git || defaultGit, env = deps.env || process.env;
   const platform = deps.platform || process.platform, now = deps.now || Date.now;
@@ -398,14 +413,14 @@ export async function runCodexWriter(request, deps = {}) {
   const lockDir = paths.join(stateRoot, "writer-locks");
   const taskLock = paths.join(lockDir, `task-${taskId}.lock`);
   const worktreeLock = paths.join(lockDir, `worktree-${createHash("sha256").update(worktree).digest("hex")}.lock`);
-  const token = JSON.stringify({ taskId, attemptId, worktree, pid: process.pid, acquiredAt: now() });
+  // ownerToken is random per acquire, so two runners with the same attemptId, worktree and clock never write equal records.
+  const token = JSON.stringify({ taskId, attemptId, worktree, pid: process.pid, acquiredAt: now(),
+    ownerToken: randomUUID() });
   const held = [];
   // The record text grows as children spawn, so release and rewrite compare against the current text.
   let current = token;
   const release = () => {
-    for (const file of held.splice(0)) {
-      try { if (fs.readFileSync(file, "utf8") === current) fs.unlinkSync(file); } catch {}
-    }
+    for (const file of held.splice(0)) releaseIfUnchanged(fs, file, current);
   };
   const readRecord = file => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
   // Atomic replace (temp file + rename). Failure throws on purpose: a record without the child pids could be
@@ -465,6 +480,12 @@ export async function runCodexWriter(request, deps = {}) {
         ...(name ? { GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name } : {}),
         ...(email ? { GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email } : {}) };
     } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
+
+    // The revision check above ran before the guard setup. Re-check right before spawn so a HEAD that moved
+    // in between never runs. This narrows the window; it cannot close it, because git has no lock here.
+    let spawnHead;
+    try { spawnHead = head(); } catch { return blocked("WRITER_WORKTREE_INVALID"); }
+    if (spawnHead !== ownerApproval.revision) return blocked("REVISION_MISMATCH");
 
     const roots = Array.isArray(request.worktreeRoots) ? request.worktreeRoots : [];
     const result = await runCodex({ ...request, cwd: worktree, worktreeRoots: [worktreePath, ...roots] },
@@ -541,15 +562,15 @@ export function releaseWriterLock(taskId, { by, reason, stateRoot = defaultWrite
   const worktreeRaw = (() => { try { return fs.readFileSync(worktreeLock, "utf8"); } catch { return null; } })();
   const at = new Date(now()).toISOString();
   fs.mkdirSync(lockDir, { recursive: true });
+  // Compare-and-delete on what was inspected. If the task lock changed since inspection, another owner took it:
+  // nothing is removed and the release is refused. A worktree record that changed is kept; it is not ours to drop.
+  const taskOutcome = releaseIfUnchanged(fs, taskLock, taskRaw);
+  if (taskOutcome !== "RELEASED") return { ...reject("LOCK_CHANGED_DURING_RELEASE"), pids, taskOutcome };
+  const worktreeOutcome = worktreeRaw === null ? "MISSING" : releaseIfUnchanged(fs, worktreeLock, worktreeRaw);
   fs.appendFileSync(path.join(lockDir, "audit.log"), JSON.stringify({ at, by, reason, taskId,
-    worktree: record.worktree, pids, lockRecord: record, worktreeRecordPresent: worktreeRaw !== null }) + "\n");
-  // Remove only what we inspected: re-read and compare first, so a record written meanwhile survives.
-  const removed = [];
-  for (const [file, expected] of [[taskLock, taskRaw], [worktreeLock, worktreeRaw]]) {
-    if (expected === null) continue;
-    try { if (fs.readFileSync(file, "utf8") === expected) { fs.unlinkSync(file); removed.push(path.basename(file)); } }
-    catch {}
-  }
+    worktree: record.worktree, pids, lockRecord: record, worktreeRecordPresent: worktreeRaw !== null,
+    worktreeOutcome }) + "\n");
+  const removed = [path.basename(taskLock), ...(worktreeOutcome === "RELEASED" ? [path.basename(worktreeLock)] : [])];
   return { status: "RELEASED", taskId, by, at, released: removed };
 }
 
