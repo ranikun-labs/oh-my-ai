@@ -239,6 +239,8 @@ function previewPayload(state, search) {
     runtime: state.runtime,
     capability_evidence: state.capabilities,
     runtime_evidence: state.runtime_evidence,
+    // 시도(attempt)를 해시 재료에 넣어 preview_id가 시도마다 달라지게 한다. 같은 내용이어도 시도 A의 승인은 시도 B에 쓰이지 않는다.
+    attempt_id: state.attempt_id ?? null,
   });
 }
 

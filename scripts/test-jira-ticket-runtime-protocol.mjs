@@ -132,9 +132,12 @@ for (const [name, mutate] of [
 }
 const labelOrderA = previewState({ metadata: { labels: ["b", "a", "a", " "] } });
 const labelOrderB = previewState({ metadata: { labels: ["a", "b"] } });
-assert.equal(labelOrderA.state.preview_id, labelOrderB.state.preview_id, "label order and duplicates are canonicalized");
+// preview_id는 시도(attempt)에 묶이므로 서로 다른 시도의 같은 내용은 같은 ID를 갖지 않는다. 라벨 정규화는 요청 스냅샷으로 확인한다.
+assert.notEqual(labelOrderA.state.preview_id, labelOrderB.state.preview_id, "preview_id is bound to its attempt");
 approved = applyJiraPreviewApproval(labelOrderA.state, { status: "approved", preview_id: labelOrderA.state.preview_id });
-assert.deepEqual(approved.required_action.request.labels, ["a", "b"]);
+assert.deepEqual(approved.required_action.request.labels, ["a", "b"], "label order and duplicates are canonicalized");
+const approvedB = applyJiraPreviewApproval(labelOrderB.state, { status: "approved", preview_id: labelOrderB.state.preview_id });
+assert.deepEqual(approvedB.required_action.request.labels, ["a", "b"], "label canonical form is the same for the second attempt");
 const currentLabelCreate = applyJiraCreateResult(approved.state, { kind: "created", tool_call_count: 1, key: "RPL-30", url: "https://jira.example/browse/RPL-30", project: "RPL", summary: contract.Summary });
 assert.equal(currentLabelCreate.report.create_call_count, 1, "current label snapshot permits exactly one Create result");
 console.log("passed: labels-canonical-order-and-current-snapshot");
