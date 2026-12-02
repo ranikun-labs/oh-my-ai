@@ -72,7 +72,9 @@ function basePolicy(overrides = {}) {
   };
   const context = {
     policy: basePolicy(), role: "writer", provider: "example", mode: "standard",
-    runtimeCapabilities: RUNTIME, platform: "linux",
+    runtimeCapabilities: { example: { ...RUNTIME.example, by_model: {
+      "example-small": { efforts: ["high"], modes: ["standard"] },
+    } } }, platform: "linux",
   };
   for (const invocation of [
     request,
@@ -95,6 +97,20 @@ function basePolicy(overrides = {}) {
       status: "BLOCKED", code,
       attemptBoundary: { claim_status: "NOT_ACQUIRED", dispatch_status: "NOT_RUN" },
     });
+  }
+  for (const evidence of [
+    RUNTIME.example,
+    { ...RUNTIME.example, by_model: null },
+    { ...RUNTIME.example, by_model: {} },
+    { ...RUNTIME.example, by_model: { "example-small": false } },
+    { ...RUNTIME.example, by_model: { "example-small": { efforts: ["high"] } } },
+    { ...RUNTIME.example, by_model: { "example-small": { efforts: ["high", null], modes: ["standard"] } } },
+  ]) {
+    const result = buildPolicyCheckedCodexExecArgs(request, {
+      ...context, runtimeCapabilities: { example: evidence },
+    });
+    assert.equal(result.code, "RUNTIME_UNSUPPORTED", "model evidence must not fall back to provider support");
+    assert.equal(result.argv, undefined);
   }
   let effortReads = 0;
   const dynamicRequest = { ...request, get effort() { effortReads++; return "high"; } };
@@ -292,7 +308,7 @@ check("FX-MP-011 runtime capability is checked separately, fails closed, and sup
   // Per-model narrowing: runtime supports only low/standard for the small model.
   const narrowed = { example: { ...RUNTIME.example, by_model: { "example-small": { efforts: ["low"], modes: ["standard"] } } } };
   assert.equal(resolve(policy, "writer", req("example-small", "high", "standard"), narrowed).code, "RUNTIME_UNSUPPORTED");
-  assert.equal(resolve(policy, "writer", req("example-large", "high", "fast"), narrowed).status, "ALLOW");
+  assert.equal(resolve(policy, "writer", req("example-large", "high", "fast"), narrowed).code, "RUNTIME_UNSUPPORTED");
 });
 
 check("FX-MP-012 provider-compat with a real public model ID (temp policy only)", () => {

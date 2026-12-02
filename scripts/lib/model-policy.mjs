@@ -189,13 +189,21 @@ export function validateModelPolicy(policy, options = {}) {
 }
 
 /**
- * Per-model runtime support. Provider-level lists apply to every model of that provider;
- * an optional runtime.by_model[id] = {efforts, modes} narrows support for one model.
+ * A declared per-model map is authoritative. Callers requiring model-specific
+ * evidence cannot use provider defaults even when the map is absent.
  */
-function supportFor(runtime, modelId) {
-  const scoped = isRecord(runtime.by_model) && isRecord(runtime.by_model[modelId]) ? runtime.by_model[modelId] : null;
-  const source = scoped ?? runtime;
-  return { efforts: list(source.efforts), modes: list(source.modes) };
+function supportFor(runtime, modelId, requireModelEvidence = false) {
+  if (!requireModelEvidence && !hasOwn(runtime, "by_model")) {
+    return { efforts: list(runtime.efforts), modes: list(runtime.modes) };
+  }
+  const scoped = isRecord(runtime.by_model) && hasOwn(runtime.by_model, modelId)
+    ? runtime.by_model[modelId] : undefined;
+  if (!isRecord(scoped) ||
+      !Array.isArray(scoped.efforts) || !scoped.efforts.every(effort => EFFORT_LEVELS.includes(effort)) ||
+      !Array.isArray(scoped.modes) || !scoped.modes.every(mode => MODES.includes(mode))) {
+    return { efforts: [], modes: [] };
+  }
+  return { efforts: scoped.efforts, modes: scoped.modes };
 }
 
 function runtimeSupportErrors(models, runtimeCapabilities) {
@@ -232,7 +240,7 @@ function findModel(policy, provider, id) {
   return policy.models.find(m => m.provider === provider && m.id === id);
 }
 
-function evaluate(policy, role, requested, runtimeCapabilities) {
+function evaluate(policy, role, requested, runtimeCapabilities, requireModelEvidence) {
   if (!isRecord(requested)) return decision("DENY", "UNKNOWN_MODEL", ["requested selection missing"]);
   const model = findModel(policy, requested.provider, requested.model);
   if (!model) return decision("DENY", "UNKNOWN_MODEL", [`${requested.provider}/${requested.model} is not listed in the policy (unlisted models are disabled)`]);
@@ -251,7 +259,7 @@ function evaluate(policy, role, requested, runtimeCapabilities) {
   if (!isRecord(runtime)) {
     return decision("DENY", "RUNTIME_UNSUPPORTED", [`no runtime capability supplied for provider ${requested.provider} (fail-closed)`]);
   }
-  const support = supportFor(runtime, requested.model);
+  const support = supportFor(runtime, requested.model, requireModelEvidence);
   const supported = list(runtime.models).includes(requested.model)
     && support.efforts.includes(requested.effort)
     && support.modes.includes(requested.mode);
@@ -268,19 +276,19 @@ function evaluate(policy, role, requested, runtimeCapabilities) {
  * when the caller passes `substitute` AND the exact (requested -> substitute) pair is
  * listed in policy.substitutions. Draft policies are denied (POLICY_NOT_APPROVED).
  */
-export function resolveModelSelection({ policy, role, requested, runtimeCapabilities, substitute } = {}) {
+export function resolveModelSelection({ policy, role, requested, runtimeCapabilities, substitute, requireModelEvidence = false } = {}) {
   if (policy === undefined || policy === null) return decision("DENY", "POLICY_MISSING", ["no model policy supplied"]);
   const checked = validateModelPolicy(policy);
   if (!checked.valid) return decision("DENY", "POLICY_INVALID", checked.errors);
   if (policy.status !== "ACTIVE") return decision("DENY", "POLICY_NOT_APPROVED", [`policy status ${policy.status} is not ACTIVE; drafts cannot execute`]);
-  const direct = evaluate(policy, role, requested, runtimeCapabilities);
+  const direct = evaluate(policy, role, requested, runtimeCapabilities, requireModelEvidence);
   if (direct.status === "ALLOW" || substitute === undefined) return direct;
   // `substitutions` is optional: a policy without the key approves no pair (DENY, never a TypeError).
   const approved = list(policy.substitutions).some(pair => sameTuple(pair.from, requested) && sameTuple(pair.to, substitute));
   if (!approved) {
     return decision("DENY", "SUBSTITUTION_NOT_APPROVED", ["requested->substitute pair is not listed in substitutions"]);
   }
-  const alt = evaluate(policy, role, substitute, runtimeCapabilities);
+  const alt = evaluate(policy, role, substitute, runtimeCapabilities, requireModelEvidence);
   return { ...alt, substituted_for: requested };
 }
 

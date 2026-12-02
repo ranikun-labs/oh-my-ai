@@ -75,6 +75,7 @@ export function buildPolicyCheckedCodexExecArgs(request, {
     role,
     requested: { provider, model: invocationRequest.model, effort: invocationRequest.effort, mode },
     runtimeCapabilities,
+    requireModelEvidence: true,
   });
   return verdict.status === "ALLOW" ? invocation : blocked(verdict.code);
 }
