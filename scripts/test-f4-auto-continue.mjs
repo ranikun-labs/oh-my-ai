@@ -45,15 +45,23 @@ function build({ statuses, plan = {} }) {
   const store = {
     value: null,
     saves: [],
+    saveCalls: 0,
+    saveFaults: [], // per save call: "before" = throw before the write, "after" = write then throw,
+    //                  "after-unreadable" = write, throw, and make the follow-up re-read fail too
     failReads: 0,
     async readCheckpoint() {
       if (store.failReads > 0) { store.failReads -= 1; return { ok: false }; }
       return { ok: true, value: store.value };
     },
     async compareAndSetCheckpoint({ expectedRevision, checkpoint }) {
+      store.saveCalls += 1;
+      const fault = store.saveFaults.shift() ?? null;
+      if (fault === "before") throw new Error("save lost before the write");
       if ((store.value?.checkpointRevision ?? null) !== expectedRevision) return { ok: false };
       store.value = checkpoint;
       store.saves.push(checkpoint);
+      if (fault === "after") throw new Error("response lost after the write");
+      if (fault === "after-unreadable") { store.failReads = 1; throw new Error("response lost after the write"); }
       return { ok: true };
     },
   };
@@ -72,13 +80,13 @@ function build({ statuses, plan = {} }) {
   };
   const calls = [];
   let attempts = 0;
-  const runner = async request => {
-    calls.push(request);
-    const outcome = (plan[request.taskId] ?? succeed)(request);
+  const makeRunner = (planFor, log) => async request => {
+    log.push(request);
+    const outcome = await (planFor[request.taskId] ?? succeed)(request);
     if (outcome.status === "SUCCEEDED") source.statuses[request.taskId] = "DONE";
     return outcome;
   };
-  const engine = createF4AutoContinue({
+  const makeEngine = runner => createF4AutoContinue({
     ledger, checkpointStore: store, approvedScope, observeSource: source.observe,
     buildRequest: ({ taskId, attemptId, sourceRevision, checkpoint }) => ({
       taskId, attemptId, sourceRevision, checkpointRevision: checkpoint.checkpointRevision,
@@ -87,6 +95,12 @@ function build({ statuses, plan = {} }) {
     newAttemptId: () => `attempt-${++attempts}`,
     writer: "codex-writer",
   });
+  const engine = makeEngine(makeRunner(plan, calls));
+  // A new process on the same ledger and store (crash/restart): its own runner, its own call log.
+  const reboot = () => {
+    const log = [];
+    return { engine: makeEngine(makeRunner({}, log)), calls: log };
+  };
   const seed = createF4ScopePreservingCheckpoint({
     approvedScope, currentCheckpoint: null, expectedCheckpointRevision: null,
     refresh: { sourceUri: ISSUE_URI, sourceRevision: "jira-snapshot/rev-0", expectedPriorRevision: null,
@@ -96,7 +110,7 @@ function build({ statuses, plan = {} }) {
   });
   assert.equal(seed.ok, true);
   store.value = seed.checkpoint;
-  return { engine, ledger, store, source, calls };
+  return { engine, ledger, store, source, calls, reboot };
 }
 
 // Dispatch A from the seeded checkpoint and return the CLI Runner completion event for A.
@@ -162,7 +176,7 @@ await test("3 재개: attempt COMPLETED 후 event RECEIVED 상태에서 crash하
   const h2 = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
   const completionA2 = await startA(h2);
   h2.ledger.claimEvent("cli-runner:cli:attempt-1", { key: "cli-runner:cli:attempt-1", taskId: "A",
-    attemptId: "attempt-1", state: "RECEIVED" });
+    attemptId: "attempt-1", state: "RECEIVED", event: completionA2 });
   const unclear = await h2.engine.resume(completionA2);
   assert.equal(unclear.status, "STOPPED");
   assert.equal(unclear.code, "RECOVERY_REQUIRED");
@@ -283,6 +297,122 @@ await test("7 Writer 충돌: B가 Writer lock으로 막히면 WRITER_CONFLICT로
     assert.equal(h.ledger.readAttempt("B").state, "BLOCKED", code);
     assert.equal(h.store.value.inventory.find(row => row.id === "B").status, "READY", `${code}: B not DONE`);
   }
+});
+
+const KEY_CLI_A = "cli-runner:cli:attempt-1";
+
+await test("8 save 응답 유실: write 후 throw면 재조회로 저장을 인정해 B를 한 번만 진행하고, 재조회도 실패하면 resume이 한 번만 이어 간다", async () => {
+  // (a) lost response, the re-read confirms the write: no second save of A, B dispatched once.
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  const completionA = await startA(h);
+  h.store.saveFaults.push("after");
+  const res = await h.engine.onCompletion(completionA);
+  assert.equal(res.steps[0].status, "CONTINUED");
+  assert.equal(h.calls.length, 2, "runner calls: A (seed) + B once");
+  assert.equal(h.store.saves.filter(cp => cp.recentExecution?.primaryJira === "A").length, 1, "A saved exactly once");
+  assert.equal(h.store.saves.length, 2, "saves: A and B only");
+  assert.equal(h.ledger.readEvent(KEY_CLI_A).state, "CONTINUED");
+
+  // (b) lost response and the re-read also fails: the event stays SAVING, no dispatch yet; resume continues once.
+  const g = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  const completionG = await startA(g);
+  g.store.saveFaults.push("after-unreadable");
+  const stopped = await g.engine.onCompletion(completionG);
+  assert.equal(stopped.steps[0].code, "CHECKPOINT_CONFLICT");
+  assert.equal(g.ledger.readEvent(KEY_CLI_A).state, "SAVING");
+  assert.equal(g.calls.length, 1, "no dispatch before the save is confirmed");
+  const resumed = await g.engine.resume(completionG);
+  assert.equal(resumed.status, "CONTINUED");
+  assert.equal(g.calls.length, 2, "B dispatched once after resume");
+  assert.equal(g.store.saves.length, 2, "A saved once, B saved once");
+  const again = await g.engine.resume(completionG);
+  assert.equal(again.code, "ALREADY_PROCESSED");
+  assert.equal(g.calls.length, 2, "second resume makes no runner call");
+});
+
+await test("9 save 전 throw: 재개는 저장을 한 번 재시도하고 중복 진행하지 않는다", async () => {
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  const completionA = await startA(h);
+  h.store.saveFaults.push("before");
+  const lost = await h.engine.onCompletion(completionA);
+  assert.equal(lost.steps[0].code, "CHECKPOINT_CONFLICT");
+  assert.equal(h.store.saves.length, 0, "nothing written");
+  assert.equal(h.ledger.readEvent(KEY_CLI_A).state, "SAVING", "intent kept so resume can retry");
+  assert.equal(h.calls.length, 1, "no dispatch while the save is unconfirmed");
+
+  const resumed = await h.engine.resume(completionA);
+  assert.equal(resumed.status, "CONTINUED");
+  assert.equal(h.store.saveCalls, 3, "failed save, retried save for A, save for B");
+  assert.equal(h.store.saves.length, 2, "A and B each saved once");
+  assert.equal(h.calls.length, 2, "B dispatched once");
+});
+
+await test("10 crash: createAttempt 후 runner 전후에 멈춘 attempt는 RECOVERY_REQUIRED이며 runner를 다시 부르지 않는다", async () => {
+  // (a) The process dies inside B's runner call. A restarted process resumes A's event.
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" },
+    plan: { B: () => new Promise(() => {}) } });
+  const completionA = await startA(h);
+  h.engine.onCompletion(completionA); // never settles: this process "dies" here
+  while (h.calls.length < 2) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.ledger.readAttempt("B").state, "STARTING");
+  const restarted = h.reboot();
+  const resumed = await restarted.engine.resume(completionA);
+  assert.equal(resumed.status, "STOPPED");
+  assert.equal(resumed.code, "RECOVERY_REQUIRED");
+  assert.equal(restarted.calls.length, 0, "the restarted process never calls the runner for B");
+  assert.equal(h.ledger.readAttempt("B").state, "STARTING", "B is left as found");
+  assert.equal(restarted.engine.inspect("B").status, "RECOVERY_REQUIRED");
+
+  // (b) The process died after B's STARTING record but before any runner call: dispatch refuses, no runner call.
+  const g = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  await startA(g);
+  const rowB = g.store.value.inventory.find(row => row.id === "B");
+  assert.ok(g.ledger.createAttempt("B", { taskId: "B", attemptId: "attempt-crash", sourceRevision: rowB.sourceRevision,
+    state: "STARTING" }));
+  const again = await g.engine.dispatch("B", g.store.value);
+  assert.equal(again.code, "RECOVERY_REQUIRED");
+  assert.equal(g.calls.length, 1, "no runner call for B");
+  assert.equal(g.engine.inspect("B").status, "RECOVERY_REQUIRED");
+});
+
+await test("11 EVENT_MISMATCH: 저장된 이벤트와 다른 필드로 resume하면 거부하고, 저장된 이벤트 그대로는 한 번 이어 간다", async () => {
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  const completionA = await startA(h);
+  h.store.failReads = 1; // leaves the event RECEIVED with the Attempt COMPLETED: a resumable state
+  await h.engine.onCompletion(completionA);
+  const before = JSON.stringify(h.ledger.readEvent(KEY_CLI_A));
+  const altered = [
+    { ...completionA, status: "FAILED" },
+    { ...completionA, prHead: "a".repeat(40) },
+    { ...completionA, sourceRevision: "jira-snapshot/rev-other" },
+  ];
+  for (const event of altered) {
+    const rejected = await h.engine.resume(event);
+    assert.equal(rejected.status, "REJECTED");
+    assert.equal(rejected.code, "EVENT_MISMATCH");
+  }
+  assert.equal(h.calls.length, 1, "no runner call for any altered event");
+  assert.equal(JSON.stringify(h.ledger.readEvent(KEY_CLI_A)), before, "event record untouched");
+  assert.equal(h.ledger.readAttempt("A").state, "COMPLETED");
+
+  const ok = await h.engine.resume(completionA);
+  assert.equal(ok.status, "CONTINUED");
+  assert.equal(h.calls.length, 2, "the stored event continues once");
+});
+
+await test("12 동시 이벤트: 같은 attempt의 app-server와 cli-runner 완료가 동시에 와도 하나만 진행하고 runner는 B에 한 번만 호출된다", async () => {
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  const cli = await startA(h);
+  const app = { source: "app-server", eventId: "turn-a-1", taskId: "A", attemptId: cli.attemptId,
+    sourceRevision: cli.sourceRevision, status: "SUCCEEDED" };
+  const [x, y] = await Promise.all([h.engine.onCompletion(app), h.engine.onCompletion(cli)]);
+  const heads = [x.steps[0], y.steps[0]];
+  assert.equal(heads.filter(step => step.status === "CONTINUED").length, 1, "exactly one source continues");
+  const loser = heads.find(step => step.status !== "CONTINUED");
+  assert.equal(loser.code, "STALE_CALLBACK");
+  assert.equal(h.calls.filter(call => call.taskId === "B").length, 1, "runner called for B once");
+  assert.equal(h.calls.length, 2, "runner calls: A (seed) + B");
+  assert.equal(h.store.saves.filter(cp => cp.recentExecution?.primaryJira === "A").length, 1, "A saved once");
 });
 
 process.stdout.write(`\n${count} passed, ${failed} failed\n`);
