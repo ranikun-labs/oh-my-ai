@@ -268,9 +268,20 @@ await test("5 응답 유실: B 결과가 throw 또는 INDETERMINATE면 RESULT_UN
   const sameObservation = await f.engine.dispatch("B", f.store.value);
   assert.equal(sameObservation.code, "ALREADY_DISPATCHED", "same sourceRevision: no re-dispatch");
   assert.equal(f.calls.length, 2);
-  const newRow = structuredClone(f.store.value);
-  newRow.inventory.find(row => row.id === "B").sourceRevision = "jira-snapshot/rev-new";
-  const redispatched = await f.engine.dispatch("B", newRow);
+  // The new READY observation is stored first, through the trusted observer and the same checkpoint projection that
+  // advance() uses. The explicit dispatch then reads the stored row, whose sourceRevision now differs from B's Attempt.
+  const observed = await f.source.observe();
+  const current = f.store.value;
+  const projected = createF4ScopePreservingCheckpoint({ approvedScope, currentCheckpoint: current,
+    expectedCheckpointRevision: current.checkpointRevision, refresh: observed,
+    recentExecution: current.recentExecution, nextReadyId: null, stopReason: null });
+  assert.equal(projected.ok, true, `projection refused: ${projected.reason ?? ""}`);
+  const saved = await f.store.compareAndSetCheckpoint({ objectiveId: "RPL-112",
+    expectedRevision: current.checkpointRevision, checkpoint: projected.checkpoint });
+  assert.equal(saved.ok, true, "new observation saved");
+  assert.equal(f.store.value.inventory.find(row => row.id === "B").sourceRevision, observed.sourceRevision,
+    "stored B row carries the new observation revision");
+  const redispatched = await f.engine.dispatch("B", f.store.value);
   assert.equal(redispatched.status, "DISPATCHED", "new READY observation allows re-dispatch");
   assert.equal(f.calls.length, 3);
 });
