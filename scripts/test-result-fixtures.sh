@@ -110,6 +110,39 @@ fx_validation_performed() {
   echo "passed: FX-RS-validation-performed"
 }
 
+# --- 1b. Validation Performed structure-only lines are not evidence ---------
+
+fx_validation_structure_only() {
+  local src="$FIXTURE_ROOT/FX-RS-good-complete-validation-performed.md"
+  local bullet="- \`bash -n README.md\` is not applicable to Markdown; visually diffed the single-line change against the surrounding install steps."
+  local d out name
+
+  # Titled link reference definitions and empty multi-line <div> wrappers carry no validation content.
+  for name in linkref-titled linkref-single-quoted div-multiline-blank div-multiline-tight; do
+    case "$name" in
+      linkref-titled) repl='[x]: https://example.com "title"' ;;
+      linkref-single-quoted) repl="[x]: https://example.com 'title'" ;;
+      div-multiline-blank) repl=$'<div>\n\n</div>' ;;
+      div-multiline-tight) repl=$'<div>\n</div>' ;;
+    esac
+    sandbox d
+    out="$d/$name.md"
+    mutate_result "$src" "$out" "$bullet" "$repl"
+    expect_invalid "$out" "Validation-Structure-only-$name" "requires at least one entry under Validation Performed"
+  done
+
+  # Positive controls: real validation text is still evidence, with or without a single-line wrapper.
+  sandbox d
+  out="$d/plain-evidence.md"
+  mutate_result "$src" "$out" "$bullet" "Tests passed: 15 fixtures"
+  expect_valid "$out" "Validation-Structure-positive-plain-evidence"
+  sandbox d
+  out="$d/wrapped-evidence.md"
+  mutate_result "$src" "$out" "$bullet" "<div>Tests passed: 15 fixtures</div>"
+  expect_valid "$out" "Validation-Structure-positive-wrapped-evidence"
+  echo "passed: FX-RS-validation-structure-only"
+}
+
 # --- 2. Validation Not Performed --------------------------------------------
 
 fx_validation_not_performed() {
@@ -776,6 +809,7 @@ for f in FX-RS-good-complete-validation-performed FX-RS-good-partial-validation-
 done
 
 fx_validation_performed
+fx_validation_structure_only
 fx_validation_not_performed
 fx_files_read_changed_separation
 fx_scope_deviation
