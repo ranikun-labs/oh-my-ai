@@ -197,6 +197,42 @@ test("behind and clean: fast-forwards and reports one line", () => {
   assert.match(out.message, /^oh-my-ai updated [0-9a-f]{7}→[0-9a-f]{7}; re-run make install-dev-main-flow/);
 });
 
+test("repro: fetch touches only the target branch; non-target remote-tracking refs and single-branch config are kept", () => {
+  // 재현: 자동 최신화가 `+refs/heads/*:refs/remotes/origin/*` 로 받아서
+  //  (a) 설정된 single-branch fetch 범위(main 만)를 무시하고 secret 브랜치 추적 ref 를 새로 만들고,
+  //  (b) 대상이 아닌 origin/dev 추적 ref 를 원격 최신값(devB)으로 덮어쓴다.
+  const f = makeFixture("single-branch-scope");
+  const seedRun = (args) => git(f.seed, args);
+  seedRun(["checkout", "-q", "-b", "dev"]);
+  fs.writeFileSync(path.join(f.seed, "dev.txt"), "devA\n");
+  seedRun(["add", "."]);
+  seedRun(["commit", "-qm", "dev A"]);
+  seedRun(["push", "-q", "origin", "dev"]);
+  seedRun(["checkout", "-q", "-b", "secret", "main"]);
+  fs.writeFileSync(path.join(f.seed, "secret.txt"), "s\n");
+  seedRun(["add", "."]);
+  seedRun(["commit", "-qm", "secret"]);
+  seedRun(["push", "-q", "origin", "secret"]);
+  seedRun(["checkout", "-q", "main"]);
+  // 클론: 원격 dev 를 받아 origin/dev 를 devA 로 만든 뒤, single-branch 설정(main 만)을 건다.
+  git(f.clone, ["fetch", "-q", "--no-tags", "origin", "+refs/heads/dev:refs/remotes/origin/dev"]);
+  git(f.clone, ["config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main"]);
+  const devA = git(f.clone, ["rev-parse", "refs/remotes/origin/dev"]);
+  // 원격 dev 를 devB 로 전진시킨다. 클론의 origin/dev 는 devA 로 남아 있어야 한다.
+  seedRun(["checkout", "-q", "dev"]);
+  fs.writeFileSync(path.join(f.seed, "dev.txt"), "devB\n");
+  seedRun(["commit", "-qam", "dev B"]);
+  seedRun(["push", "-q", "origin", "dev"]);
+  seedRun(["checkout", "-q", "main"]);
+  const target = advanceRemote(f);
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin });
+  assert.equal(out.applied, true, "main must still fast-forward");
+  assert.equal(head(f), target);
+  assert.equal(git(f.clone, ["rev-parse", "refs/remotes/origin/dev"]), devA, "non-target origin/dev must not be overwritten");
+  const secretRef = spawnSync("git", ["rev-parse", "-q", "--verify", "refs/remotes/origin/secret"], { cwd: f.clone, encoding: "utf8" });
+  assert.notEqual(secretRef.status, 0, "branch outside single-branch config must not get a remote-tracking ref");
+});
+
 test("dirty working tree: skipped without fetching or stamping", () => {
   const f = makeFixture("dirty");
   advanceRemote(f);
