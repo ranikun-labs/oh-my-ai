@@ -1601,6 +1601,18 @@ run_isolated_check check_work_start_engine_failure_modes
 run_isolated_check check_work_start_source_relocation
 run_isolated_check check_work_start_skill_moved_source
 run_isolated_check check_work_start_consent_boundary
+check_default_shared_install_links_work_assignment() {
+  local clone home_dir
+  clone="$(clone_fixture_repo default-shared-work-assignment)"
+  home_dir="$TEMP_ROOT/default-shared-work-assignment/home"
+  # 기본 설치(install-shared, setup.sh 기본 모드)는 작업 착수 전 게이트인 work-assignment를 work-start와 함께 연결해야 한다.
+  run_setup "$clone" "$home_dir" --install-shared >/dev/null
+  assert_link "$home_dir/.claude/skills/work-assignment" "$clone/skills/work-assignment"
+  assert_link "$home_dir/.agents/skills/work-assignment" "$clone/skills/work-assignment"
+
+  echo "passed: default shared install links work-assignment for Claude and Codex"
+}
+
 check_default_core_install_includes_work_assignment() {
   local clone home_dir output
 
@@ -1618,5 +1630,6 @@ check_default_core_install_includes_work_assignment() {
 run_isolated_check check_skill_doctor_per_skill
 run_isolated_check check_legacy_dir_link_warning
 run_isolated_check check_default_core_install_includes_work_assignment
+run_isolated_check check_default_shared_install_links_work_assignment
 
 echo "all install fixtures passed"
