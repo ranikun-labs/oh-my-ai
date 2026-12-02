@@ -20,6 +20,7 @@ const CREATE_REQUEST = {
 const CREATE_GATE_PROOF = {
   jira_connection: { site_origin: SITE, cloud_id: CLOUD },
   allowed: true, evidence_ref: "synthetic:verified-metadata",
+  approval_not_before: new Date(Date.now() - 60 * 1000).toISOString(),
   approval_expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
   issue_type_binding: { canonical_issue_type: "Task", issue_type_id: "10010",
     localized_issue_type_name: "Task", metadata_sha256: "a".repeat(64) },
@@ -536,6 +537,31 @@ async function approvalExpiredDuringSessionConfirmation() {
   assert.equal(calls, 0, "a gate proof without an approval expiry must fail closed");
 }
 
+async function approvalWindowEnforcedBeforeJiraCall() {
+  // Reproduction: an Owner approval whose validity window has not started yet
+  // (not-before in the future) must never reach Jira and must report a pre-call rejection.
+  let calls = 0;
+  const jira = await createG3JiraConnector({
+    invokeTool: async () => { calls += 1; return { structuredContent: jiraIssue({ summary: CREATE_REQUEST.summary }) }; },
+    verifySession: async input => validProof(input),
+    session: SESSION, siteOrigin: SITE, cloudId: CLOUD,
+  });
+  const notYetValid = { ...CREATE_GATE_PROOF, approval_not_before: new Date(Date.now() + 60_000).toISOString() };
+  await assert.rejects(jira.create(CREATE_REQUEST, notYetValid), error =>
+    error.tool_call_count === 0 && error.mutation_status === "not_started" && /not yet valid/.test(error.message));
+  assert.equal(calls, 0, "an approval that is not yet valid must not reach Jira");
+  const { approval_not_before: _omittedStart, ...withoutNotBefore } = CREATE_GATE_PROOF;
+  await assert.rejects(jira.create(CREATE_REQUEST, withoutNotBefore), error => error.tool_call_count === 0);
+  assert.equal(calls, 0, "a gate proof without a not-before must fail closed");
+  const emptyWindow = { ...CREATE_GATE_PROOF, approval_not_before: new Date(Date.now() - 1000).toISOString(),
+    approval_expires_at: new Date(Date.now() - 2000).toISOString() };
+  await assert.rejects(jira.create(CREATE_REQUEST, emptyWindow), error => error.tool_call_count === 0);
+  assert.equal(calls, 0, "an expiry before the not-before must fail closed");
+  // Positive control: inside the window the same connector reaches Jira exactly once.
+  await jira.create(CREATE_REQUEST, CREATE_GATE_PROOF);
+  assert.equal(calls, 1, "an approval inside its validity window must reach Jira exactly once");
+}
+
 async function supervisedWorkflowIntegration(rovoEnvelope = false) {
   const toolCalls = [];
   const jira = await connector(async (name, args) => {
@@ -597,6 +623,7 @@ async function supervisedWorkflowIntegration(rovoEnvelope = false) {
         issue_type_binding: { canonical_issue_type: "Task", issue_type_id: "10010",
           localized_issue_type_name: "작업", metadata_sha256: "b".repeat(64) } } : {}),
       ...(stage === "create" ? { jira_connection: { site_origin: SITE, cloud_id: CLOUD },
+        approval_not_before: new Date(Date.now() - 60 * 1000).toISOString(),
         approval_expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(), issue_type_binding: { canonical_issue_type: "Task",
         issue_type_id: "10010", localized_issue_type_name: "작업", metadata_sha256: "b".repeat(64) } } : {}) }),
     siteOrigin: SITE,
@@ -732,6 +759,7 @@ await createAmbiguityAndNoRetry();
 await authScopeAndGetValidation();
 await readOnlyCapabilityBoundary();
 await approvalExpiredDuringSessionConfirmation();
+await approvalWindowEnforcedBeforeJiraCall();
 await supervisedWorkflowIntegration();
 await supervisedWorkflowIntegration(true);
 process.stdout.write("Synthetic G3 Jira connector checks passed.\n");

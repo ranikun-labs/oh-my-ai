@@ -376,12 +376,18 @@ function createArgs(request, siteOrigin, cloudId, gateProof) {
   return { cloudId, ...buildG3JiraCreateToolPayload(request, binding.localized_issue_type_name) };
 }
 
-// The gate proves Owner approval when it issues the proof, but session
-// confirmation may wait past that point. Re-check before any Jira call.
-function assertApprovalUnexpired(gateProof, nowMs) {
+// The gate proves the Owner approval window when it issues the proof, but session
+// confirmation may wait past either edge (not-before or expiry). Re-check both
+// before any Jira call; every rejection here is a pre-call rejection (tool_call_count 0).
+function assertApprovalWindow(gateProof, nowMs) {
+  const notBefore = Date.parse(gateProof?.approval_not_before);
   const expires = Date.parse(gateProof?.approval_expires_at);
-  if (!Number.isFinite(expires) || expires <= nowMs)
-    throw createError("Owner approval expired or lacks an expiry before Jira Create; the call was not made", { toolCallCount: 0 });
+  if (!Number.isFinite(notBefore) || !Number.isFinite(expires) || expires <= notBefore)
+    throw createError("Owner approval expired or lacks a validity window before Jira Create; the call was not made", { toolCallCount: 0 });
+  if (nowMs < notBefore)
+    throw createError("Owner approval is not yet valid before Jira Create; the call was not made", { toolCallCount: 0 });
+  if (expires <= nowMs)
+    throw createError("Owner approval expired before Jira Create; the call was not made", { toolCallCount: 0 });
 }
 
 function createError(message, { toolCallCount = 0, possibleApplied = false, cause } = {}) {
@@ -454,7 +460,7 @@ async function createG3JiraConnectorWithMode({ invokeTool, verifySession, sessio
     ...(!readOnly ? { async create(request, gateProof) {
       const args = createArgs(request, siteOrigin, cloudId, gateProof);
       await authorize("create");
-      assertApprovalUnexpired(gateProof, now());
+      assertApprovalWindow(gateProof, now());
       let response;
       try { response = await invokeTool(TOOL.create, args); }
       catch (cause) {
