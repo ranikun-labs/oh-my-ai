@@ -387,6 +387,30 @@ await test("S2 대기 후 순서 재검사: B의 STARTING 시도를 기다리는
   assert.equal(h.calls.length, 1, "runner not called for B after the wait: only A ran");
 });
 
+// V1: a caller copy that forges a new sourceRevision on A's row (same checkpointRevision) must not re-dispatch a FAILED A.
+// The re-dispatch decision reads the stored Checkpoint's revision, which only the observer-backed save path changes.
+await test("V1 위조 revision: FAILED된 A의 caller 사본에서 row sourceRevision만 r2로 바꿔도 저장된 revision(r1)이 그대로면 runner를 다시 부르지 않는다", async () => {
+  const h = build({ statuses: statusesAB, plan: { A: () => ({ status: "FAILED" }) } });
+  const first = await h.engine.dispatch("A", h.store.value);
+  assert.equal(first.status, "STOPPED");
+  assert.equal(first.code, "RUNNER_FAILED");
+  assert.equal(h.ledger.readAttempt("A").state, "FAILED");
+  assert.equal(h.calls.length, 1, "precondition: A's runner ran once and FAILED");
+  const storedRow = h.store.value.inventory.find(row => row.id === "A");
+  assert.equal(storedRow.status, "READY", "precondition: stored row for A is still READY");
+  const r1 = storedRow.sourceRevision;
+  assert.equal(h.ledger.readAttempt("A").sourceRevision, r1, "precondition: the Attempt recorded the stored revision");
+
+  const forged = structuredClone(h.store.value); // same checkpointRevision, caller-chosen row label
+  forged.inventory.find(row => row.id === "A").sourceRevision = "jira-snapshot/r2-forged";
+  const res = await h.engine.dispatch("A", forged);
+  assert.equal(res.status, "STOPPED", `got ${JSON.stringify(res)}`);
+  assert.equal(res.code, "ALREADY_DISPATCHED");
+  assert.equal(h.calls.length, 1, "runner not called again for A");
+  assert.equal(h.ledger.readAttempt("A").state, "FAILED", "the settled attempt is not replaced");
+  assert.equal(h.ledger.readAttempt("A").sourceRevision, r1);
+});
+
 process.stdout.write(`\n${count} passed, ${failed} failed\n`);
 fs.rmSync(root, { recursive: true, force: true });
 process.exitCode = failed === 0 ? 0 : 1;

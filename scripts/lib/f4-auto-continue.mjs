@@ -492,14 +492,11 @@ export function createF4AutoContinue(deps) {
     if (callerCheckpoint?.checkpointRevision !== stored.value?.checkpointRevision) {
       return { status: "STOPPED", code: "CHECKPOINT_STALE", taskId, storedRevision: stored.value?.checkpointRevision ?? null };
     }
-    // Only the sourceRevision label of this task's row comes from the caller (the "new READY observation" that allows a
-    // FAILED/BLOCKED re-dispatch). Order, nextReadyId and READY status come from the stored Checkpoint. Residual: the
-    // label itself is not checked against the trusted reader (see the report; test 5 requires the caller label).
-    const callerRow = callerCheckpoint?.inventory?.find(item => item.id === taskId);
-    const view = { ...stored.value, inventory: stored.value.inventory.map(item => (item.id === taskId
-      && typeof callerRow?.sourceRevision === "string" ? { ...item, sourceRevision: callerRow.sourceRevision } : item)) };
+    // Every field comes from the STORED Checkpoint, including the row sourceRevision that decides a FAILED/BLOCKED
+    // re-dispatch ("new READY observation"). The caller's row label is ignored, so a forged revision cannot re-run a
+    // settled Attempt (V1). A stored row changes only through the observer-backed save path.
     // The guard is re-run by dispatch after any wait, right before an Attempt is created or replaced (S2).
-    return dispatch(taskId, view, null, { guard: () => explicitOrderBlock(taskId) });
+    return dispatch(taskId, stored.value, null, { guard: () => explicitOrderBlock(taskId) });
   }
 
   // The explicit-dispatch ordering rule, decided from the STORED Checkpoint at the moment it is called. Returns a

@@ -163,7 +163,7 @@
 - **runner 결과 기록 전 중단**: runner가 결과를 준 뒤 Attempt를 `DISPATCHED`로 기록하기 전에 죽으면 `STARTING`으로 남는다. 위와 같이 복구 필요로 멈춘다.
 - **이벤트 기록 후 중단**: 이벤트가 `RECEIVED`이고 Attempt가 `DISPATCHED`(COMPLETED 쓰기 전 중단)이면 `resume()`이 `RECOVERY_REQUIRED`로 멈춘다. runner 결과를 알 수 없으므로 자동으로 이어 가지 않는다.
 - **늦은 callback 거부**: `UNKNOWN` Attempt에 도착한 callback은 authoritative 결과로 인정하지 않고 `RECOVERY_REQUIRED`로 거부한다. 결과 유실 뒤 실제로 성공했는지는 사람이 확인해야 하며, 이를 callback으로 정하는 정책은 Owner 결정이 필요하다.
-- **재dispatch 기준**: `FAILED`/`BLOCKED` Attempt의 재dispatch는 checkpoint row의 sourceRevision이 바뀐 새 READY 관측이 있을 때만 허용한다. 같은 관측으로는 재시도하지 않는다. 이 규칙은 단위 테스트(test 5)로 확인했다.
+- **재dispatch 기준**: `FAILED`/`BLOCKED` Attempt의 재dispatch는 checkpoint row의 sourceRevision이 바뀐 새 READY 관측이 있을 때만 허용한다. 같은 관측으로는 재시도하지 않는다. 이 규칙은 단위 테스트(test 5)로 확인했다. 재dispatch 판정의 sourceRevision은 **저장된 Checkpoint row**에서만 읽으며, 호출자가 넘긴 사본의 row sourceRevision은 무시한다 (위조 revision으로 재실행 불가, 테스트 V1).
 - **CLI completion 전달 누락**: `dispatch()`가 돌려준 CLI completion을 호출자가 `onCompletion()`에 넘기지 않으면 Attempt는 `DISPATCHED`로 남는다. 이 경우 `resume(completion)`으로 저장된 결과를 처리할 수 있고, runner는 다시 부르지 않는다.
 - 위 규칙의 단위 검증은 `scripts/test-f4-auto-continue.mjs`(fake runner/source, 실제 ledger 파일)로 한다. 실제 App Server 연동은 여전히 NOT_RUN이다.
 
