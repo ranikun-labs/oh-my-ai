@@ -39,7 +39,7 @@
         ]
       },
       {
-        "matcher": "mcp__.*__createJiraIssue",
+        "matcher": "^(Bash|mcp__claude-code-remote__create_session|mcp__.*[Aa]tlassian.*__(createJiraIssue|executeWrite))$",
         "hooks": [
           {
             "type": "command",

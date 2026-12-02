@@ -1,0 +1,410 @@
+#!/usr/bin/env node
+// RPL-166 fixtures: blocked and allowed cases for the Jira tracking guard, plus the CLI hook path.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import { evaluatePostToolUse, evaluatePreToolUse, jiraPreToolUsePayload, jiraPostToolUseFields, guardedActions, isJiraCreateTool, isAtlassianExecuteWriteTool, PRE_TOOL_USE_MATCHER, CREATE_SESSION_TOOL, OPT_IN_MARKER, isJiraTrackingOptedIn } from "./lib/jira-tracking-guard.mjs";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+// Connector server name is "Atlassian_MCP" here; the guard matches by server-name pattern, not by a UUID.
+const CREATE_JIRA_TOOL = "mcp__Atlassian_MCP__createJiraIssue";
+const EXECUTE_WRITE_TOOL = "mcp__Atlassian_MCP__executeWrite";
+// Every guard case runs in an opted-in repository unless it says otherwise (RPL-166 scope change).
+const noRplBranch = { branch: "feat/no-ticket", optedIn: true };
+const rplBranch = { branch: "feat/rpl-166-jira-tracking-guard", optedIn: true };
+const notOptedIn = { branch: "feat/no-ticket", optedIn: false };
+const bash = (command) => ({ tool_name: "Bash", tool_input: { command }, cwd: root });
+const denied = (decision) => decision?.hookSpecificOutput?.permissionDecision === "deny";
+
+const goodDescription = [
+  "Product: Oh My AI",
+  "Primary Repository: ranikun-labs/oh-my-ai",
+  "Area: Harness hooks",
+  "AC: PreToolUse 차단·허용 fixture 통과",
+].join("\n");
+const goodJira = {
+  tool_name: CREATE_JIRA_TOOL,
+  tool_input: {
+    cloudId: "x", projectKey: "RPL", summary: "s", issueType: "Task",
+    description: goodDescription,
+    additional_fields: { customfield_10108: { id: "10027" }, customfield_10109: { id: "10032" } },
+  },
+};
+
+const cases = [
+  // Blocked: git push / gh pr create without any RPL key.
+  ["push without key blocked", bash("git push -u origin feat/x"), noRplBranch, true],
+  ["pr create without key blocked", bash("gh pr create --draft --title t --body b"), noRplBranch, true],
+  ["chained push without key blocked", bash("make test && git push origin feat/x"), noRplBranch, true],
+  // Allowed: key in branch or in command.
+  // RPL-166 review finding 1: a named refspec branch is judged; the cwd branch only when no refspec is given.
+  ["push with no refspec and key in cwd branch allowed", bash("git push -u origin"), rplBranch, false],
+  ["push of keyless refspec denied even with key in cwd branch", bash("git push -u origin feat/x"), rplBranch, true],
+  ["pr create with key in body allowed", bash("gh pr create --title 'RPL-166 guard' --body 'Jira: https://ranikunlabs.atlassian.net/browse/RPL-166'"), noRplBranch, false],
+  // Command matching: absolute-path git is caught; quoted text is not.
+  ["absolute-path git push blocked", bash("/usr/bin/git push origin feat/x"), noRplBranch, true],
+  ["quoted echo of push ignored (single)", bash("echo 'git push later'"), noRplBranch, false],
+  ["quoted echo of push ignored (double)", bash("echo \"git push later\""), noRplBranch, false],
+  ["push after quoted commit message still blocked", bash("git commit -m \"wip\" && git push origin feat/x"), noRplBranch, true],
+  // RPL-166 review bypasses (token-level parsing): global options, nested shells, substitutions, gh repo selector.
+  ["git -C path push blocked", bash("git -C . push"), noRplBranch, true],
+  ["git --no-pager push blocked", bash("git --no-pager push origin feat/x"), noRplBranch, true],
+  ["git -c k=v push blocked", bash("git -c user.name=x push origin feat/x"), noRplBranch, true],
+  ["git --git-dir=.git push blocked", bash("git --git-dir=.git push origin feat/x"), noRplBranch, true],
+  ["bash -c push blocked", bash("bash -c 'git push origin feat/x'"), noRplBranch, true],
+  ["bash -lc push blocked", bash("bash -lc \"git push origin feat/x\""), noRplBranch, true],
+  ["command substitution in double quotes blocked", bash("echo \"$(git push origin feat/x)\""), noRplBranch, true],
+  ["backtick substitution blocked", bash("echo `git push origin feat/x`"), noRplBranch, true],
+  ["gh -R pr create blocked", bash("gh -R o/r pr create --title t --body b"), noRplBranch, true],
+  ["gh --repo= pr create blocked", bash("gh --repo=o/r pr create --title t --body b"), noRplBranch, true],
+  ["sh -c gh pr create blocked", bash("sh -c \"gh pr create --draft --title t --body b\""), noRplBranch, true],
+  ["eval push blocked", bash("eval \"git push origin feat/x\""), noRplBranch, true],
+  ["env wrapper push blocked", bash("env FOO=1 /usr/bin/env git push origin feat/x"), noRplBranch, true],
+  ["brace group push blocked", bash("{ make test; git push origin feat/x; }"), noRplBranch, true],
+  ["subshell push blocked", bash("(cd . && git push origin feat/x)"), noRplBranch, true],
+  ["gh -R pr create allowed with key in body", bash("gh -R o/r pr create --title 'RPL-166 guard' --body b"), noRplBranch, false],
+  ["bash -c push with key allowed", bash("bash -c 'git push origin RPL-166'"), noRplBranch, false],
+  // Non-blocking negatives: data, not commands.
+  ["echo plain git push text ignored", bash("echo git push"), noRplBranch, false],
+  ["bash -c echo of push ignored", bash("bash -c 'echo git push'"), noRplBranch, false],
+  ["single-quoted command substitution ignored", bash("echo '$(git push origin feat/x)'"), noRplBranch, false],
+  ["git log with push argument ignored", bash("git log --grep push"), noRplBranch, false],
+  ["git -C with status ignored", bash("git -C . status"), noRplBranch, false],
+  ["gh pr view ignored", bash("gh -R o/r pr view 12"), noRplBranch, false],
+  ["heredoc-free commit message with push text ignored", bash("git commit -m \"note: git push later\""), noRplBranch, false],
+  ["comment with push ignored", bash("make test # git push later"), noRplBranch, false],
+  // Not guarded commands.
+  ["git status ignored", bash("git status"), noRplBranch, false],
+  // Opt-in gating: a repository without the marker is never guarded.
+  ["push in non-opted repo allowed", bash("git push -u origin feat/x"), notOptedIn, false],
+  ["jira create missing facts in non-opted repo allowed", { tool_name: CREATE_JIRA_TOOL, tool_input: { ...goodJira.tool_input, additional_fields: {} } }, notOptedIn, false],
+  ["create_session without key in non-opted repo allowed", { tool_name: CREATE_SESSION_TOOL, tool_input: { prompt: "do work" } }, notOptedIn, false],
+  // Sub-session creation needs a key in its input.
+  ["create_session without key blocked", { tool_name: CREATE_SESSION_TOOL, tool_input: { prompt: "do work" } }, noRplBranch, true],
+  ["create_session with key allowed", { tool_name: CREATE_SESSION_TOOL, tool_input: { prompt: "RPL-113 이어서 처리" } }, noRplBranch, false],
+  // Jira create: missing facts blocked, complete allowed.
+  ["jira create missing Product/Component blocked", {
+    tool_name: CREATE_JIRA_TOOL,
+    tool_input: { ...goodJira.tool_input, additional_fields: {} },
+  }, noRplBranch, true],
+  ["jira create label-only Product (Target) blocked (ID required)", {
+    tool_name: CREATE_JIRA_TOOL,
+    tool_input: { ...goodJira.tool_input, additional_fields: { "Product (Target)": "Oh My AI", "Component (Target)": "ai" } },
+  }, noRplBranch, true],
+  ["jira create Product ID without Component ID blocked", {
+    tool_name: CREATE_JIRA_TOOL,
+    tool_input: { ...goodJira.tool_input, additional_fields: { customfield_10108: { id: "10027" } } },
+  }, noRplBranch, true],
+  ["jira create empty Component ID blocked", {
+    tool_name: CREATE_JIRA_TOOL,
+    tool_input: { ...goodJira.tool_input, additional_fields: { customfield_10108: { id: "10027" }, customfield_10109: { id: "" } } },
+  }, noRplBranch, true],
+  ["jira create Component Area does not satisfy Component", {
+    tool_name: CREATE_JIRA_TOOL,
+    tool_input: { ...goodJira.tool_input, additional_fields: { customfield_10108: { id: "10027" }, "Component Area": "Platform / Auth" } },
+  }, noRplBranch, true],
+  ["jira create missing AC in description blocked", {
+    tool_name: CREATE_JIRA_TOOL,
+    tool_input: { ...goodJira.tool_input, description: goodDescription.replace(/\nAC:.*/u, "") },
+  }, noRplBranch, true],
+  ["jira create complete allowed", goodJira, noRplBranch, false],
+  ["jira executeWrite wrapper missing facts blocked", {
+    tool_name: EXECUTE_WRITE_TOOL,
+    tool_input: { name: "createJiraIssue", inputs: { ...goodJira.tool_input, additional_fields: {} } },
+  }, noRplBranch, true],
+  ["jira executeWrite wrapper complete allowed", {
+    tool_name: EXECUTE_WRITE_TOOL,
+    tool_input: { name: "createJiraIssue", inputs: goodJira.tool_input },
+  }, noRplBranch, false],
+  ["unrelated tool ignored", { tool_name: "Read", tool_input: { file_path: "/x" } }, noRplBranch, false],
+  // Sub-agents (Agent/Task) are intentionally outside the guard (Owner decision).
+  ["Agent subagent without key not guarded", { tool_name: "Agent", tool_input: { prompt: "do work" } }, noRplBranch, false],
+  ["Task subagent without key not guarded", { tool_name: "Task", tool_input: { prompt: "do work" } }, noRplBranch, false],
+];
+
+for (const [label, event, options, expectBlock] of cases) {
+  const decision = evaluatePreToolUse(event, options);
+  assert.equal(denied(decision), expectBlock, `${label}: ${JSON.stringify(decision)}`);
+  if (expectBlock && event.tool_name === "Bash") {
+    assert.match(decision.hookSpecificOutput.permissionDecisionReason, /AskUserQuestion으로 티켓 선택을 물어라/, label);
+  }
+}
+
+// RPL-166 review finding 1: the guard must judge the repository and branch the git/gh command actually targets,
+// not the hook's cwd. These cases use real temporary repositories so `-C`, `--git-dir`, refspecs and the marker are real.
+const targetRoot = mkdtempSync(path.join(os.tmpdir(), "guard-target-"));
+function makeRepo(name, branch, { optedIn = true } = {}) {
+  const dir = path.join(targetRoot, name);
+  mkdirSync(dir, { recursive: true });
+  const git = (...args) => {
+    const r = spawnSync("git", ["-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: dir, encoding: "utf8" });
+    assert.equal(r.status, 0, `${args.join(" ")}: ${r.stderr}`);
+  };
+  git("init", "-q", "-b", branch);
+  git("commit", "-q", "--allow-empty", "-m", "init");
+  if (optedIn) {
+    mkdirSync(path.join(dir, ".oh-my-ai"), { recursive: true });
+    writeFileSync(path.join(dir, OPT_IN_MARKER), "");
+  }
+  return dir;
+}
+const repoCwdRpl = makeRepo("cwd-rpl", "feat/rpl-166-cwd");
+const repoCwdNoKey = makeRepo("cwd-nokey", "feat/no-ticket");
+const repoTargetNoKey = makeRepo("target-nokey", "feat/no-ticket");
+const repoTargetRpl = makeRepo("target-rpl", "feat/rpl-166-target");
+const repoTargetUnopted = makeRepo("target-unopted", "feat/no-ticket", { optedIn: false });
+const inRepo = (cwd, command) => ({ tool_name: "Bash", tool_input: { command }, cwd });
+const realOptions = {};
+const targetCases = [
+  ["git -C other repo (no key) denied even though cwd branch has key", inRepo(repoCwdRpl, `git -C ${repoTargetNoKey} push origin feat/no-ticket`), realOptions, true],
+  ["git -C other repo (key in its HEAD) allowed though cwd branch lacks key", inRepo(repoCwdNoKey, `git -C ${repoTargetRpl} push`), realOptions, false],
+  ["git -C unopted repo ignored (marker of target decides)", inRepo(repoCwdNoKey, `git -C ${repoTargetUnopted} push origin feat/no-ticket`), realOptions, false],
+  ["git --git-dir of other repo denied", inRepo(repoCwdRpl, `git --git-dir=${repoTargetNoKey}/.git push origin feat/no-ticket`), realOptions, true],
+  ["refspec HEAD:dst judged by destination branch", inRepo(repoCwdRpl, "git push origin HEAD:feat/no-ticket"), realOptions, true],
+  ["push without refspec judged by target HEAD", inRepo(repoCwdRpl, `git -C ${repoTargetNoKey} push`), realOptions, true],
+  ["push option value not mistaken for remote/refspec", inRepo(repoCwdRpl, `git -C ${repoTargetNoKey} push -o ci.skip origin feat/no-ticket`), realOptions, true],
+  ["gh pr create --head judged by head branch", inRepo(repoCwdRpl, "gh pr create --head feat/no-ticket --title t --body b"), realOptions, true],
+  ["nested bash -c with git -C judged by target", inRepo(repoCwdRpl, `bash -c 'git -C ${repoTargetNoKey} push origin feat/no-ticket'`), realOptions, true],
+  // RPL-166 review MAJOR 1: the key that clears a guarded call must belong to that call's own target repository.
+  // A key in an unopted repository's branch must not clear an opted-in repository's push.
+  ["key in unopted repo branch does not clear opted-in push", inRepo(repoCwdNoKey, `git -C ${repoTargetNoKey} push origin feat/no-ticket && git -C ${repoTargetUnopted} push origin feat/rpl-9-unopted`), realOptions, true],
+  ["command key with two guarded targets is not attributed to either", inRepo(repoCwdNoKey, `git -C ${repoTargetNoKey} push origin feat/no-ticket && git -C ${repoCwdNoKey} push origin feat/no-ticket # RPL-9`), realOptions, true],
+  ["command key with a single guarded target still allowed", inRepo(repoCwdNoKey, `git -C ${repoTargetNoKey} push origin feat/no-ticket # RPL-9`), realOptions, false],
+];
+for (const [label, event, options, expectBlock] of targetCases) {
+  const decision = evaluatePreToolUse(event, options);
+  assert.equal(denied(decision), expectBlock, `${label}: ${JSON.stringify(decision)}`);
+}
+
+// RPL-166 review MAJOR (context mixing): marker, HEAD and Jira key of one guarded call must come from ONE target
+// repository context. Each case below mixes two repositories on the old code path; each must fail before the fix.
+// M1: marker judged in --work-tree (B), HEAD read from cwd repo (A). Git pushes A's refs, so A's marker and HEAD decide.
+const mixWorkTree = inRepo(repoCwdNoKey, `git --work-tree=${repoTargetUnopted} push origin`);
+assert.equal(denied(evaluatePreToolUse(mixWorkTree, realOptions)), true, "M1: opted-in cwd repo with keyless HEAD denies even when --work-tree names another repo");
+// M2: marker judged in cwd (A, opted in), HEAD read from --git-dir (B, unopted). B's own marker decides.
+const mixGitDir = inRepo(repoCwdRpl, `git --git-dir=${repoTargetUnopted}/.git push origin feat/no-ticket`);
+assert.equal(denied(evaluatePreToolUse(mixGitDir, realOptions)), false, "M2: --git-dir target without its own marker is not guarded by the cwd marker");
+// M3 (Pre): gh -R names another repository; the branch key must not be borrowed from the cwd's checked-out branch.
+const mixGhPre = inRepo(repoCwdRpl, "gh -R other/fork pr create --title t --body b");
+assert.equal(denied(evaluatePreToolUse(mixGhPre, realOptions)), true, "M3: gh -R other repo does not borrow cwd branch key");
+// M4 (Post): gh -R names another repository whose PR URL is printed; the cwd branch's key must not be recorded for it.
+const mixGhPostRepo = makeRepo("post-mix-origin", "feat/rpl-166-post");
+spawnSync("git", ["-C", mixGhPostRepo, "remote", "add", "origin", "https://github.com/ranikun-labs/oh-my-ai.git"], { encoding: "utf8" });
+const mixGhPost = { tool_name: "Bash", tool_input: { command: "gh -R ranikun-labs/other pr create --title t" }, cwd: mixGhPostRepo, tool_response: { stdout: "https://github.com/ranikun-labs/other/pull/5\n", is_error: false } };
+assert.ok(!/PR 생성 성공/u.test(evaluatePostToolUse(mixGhPost, { optedIn: true })?.additionalContext ?? ""), "M4: cwd branch key is not recorded for another repository's PR");
+
+// RPL-166 bypass MAJOR A: a bare repository has no work tree, so it has no root marker of its own. The old code fell back
+// to the caller's cwd and borrowed that checkout's marker. A bare target is now judged on its own: no marker of its own
+// means it is unverified and guarded like an opted-in repository (its own branch or the command must carry a key).
+const bareRoot = mkdtempSync(path.join(os.tmpdir(), "guard-bare-"));
+const bareNoKey = path.join(bareRoot, "nokey.git");
+const bareRpl = path.join(bareRoot, "rpl.git");
+for (const [dst, src] of [[bareNoKey, repoTargetNoKey], [bareRpl, repoTargetRpl]]) {
+  const r = spawnSync("git", ["clone", "-q", "--bare", src, dst], { encoding: "utf8" });
+  assert.equal(r.status, 0, `clone --bare: ${r.stderr}`);
+}
+const bareCases = [
+  // A: caller checkout is NOT opted in; the bare target has no key. Must be denied (the caller's marker is not borrowed).
+  ["bare --git-dir target without key denied from unopted caller", inRepo(repoTargetUnopted, `git --git-dir=${bareNoKey} push origin feat/no-ticket`), realOptions, true],
+  ["bare -C target without key denied from unopted caller", inRepo(repoTargetUnopted, `git -C ${bareNoKey} push origin feat/no-ticket`), realOptions, true],
+  ["bare push without refspec judged by bare HEAD (no key) denied", inRepo(repoTargetUnopted, `git --git-dir=${bareNoKey} push`), realOptions, true],
+  // Negative control: the bare target carries its own key in its branch, so it is allowed.
+  ["bare target with key in its own branch allowed", inRepo(repoTargetUnopted, `git --git-dir=${bareRpl} push origin feat/rpl-166-target`), realOptions, false],
+];
+// RPL-166 bypass MAJOR B: two unresolved repositories must never compare equal. A gh -R value that names no GitHub repository
+// (unresolved) and a cwd without an origin (unresolved) were both null, so the cwd branch was borrowed for the call.
+const unresolvedRepo = makeRepo("unresolved-rpl", "feat/rpl-9-unresolved"); // branch carries a key, no origin
+bareCases.push(
+  ["unresolved gh -R target does not borrow cwd branch key (both unresolved)", inRepo(unresolvedRepo, "gh -R not-a-repo pr create --title t --body b"), realOptions, true],
+);
+for (const [label, event, options, expectBlock] of bareCases) {
+  const decision = evaluatePreToolUse(event, options);
+  assert.equal(denied(decision), expectBlock, `${label}: ${JSON.stringify(decision)}`);
+}
+
+// RPL-166 5차 MAJOR (safety bypass): leading `VAR=value`, `env` wrapper, `export`, `env -S`, substitutions and `~`/`$` in
+// target-selecting values all change the repository git pushes to. Each case runs from an opted-in cwd whose branch carries
+// a key, so the old code (which ignored these forms) allowed every `deny` case. `allow` cases are controls.
+// Unresolvable forms (dynamic, `~`, export/source) are unverified, so they block regardless of keys.
+const envCwd = repoCwdRpl; // opted in, branch feat/rpl-166-cwd (key present)
+const envCwdNoKey = repoCwdNoKey; // opted in, branch feat/no-ticket (no key)
+const envCases = [
+  // Deny: leading assignment and env wrapper feed GIT_DIR / GIT_WORK_TREE into target resolution (same rules as --git-dir).
+  ["GIT_DIR=<bare> git push (leading assignment) denied", `GIT_DIR=${bareNoKey} git push`, envCwd, true],
+  ["env GIT_DIR=<bare> git push (env wrapper) denied", `env GIT_DIR=${bareNoKey} git push`, envCwd, true],
+  ["GIT_DIR=<bare> GIT_WORK_TREE=<cwd> git push denied", `GIT_DIR=${bareNoKey} GIT_WORK_TREE=${repoCwdRpl} git push`, envCwd, true],
+  ["GIT_DIR=<bare> git -C <cwd> push denied (-C does not move GIT_DIR)", `GIT_DIR=${bareNoKey} git -C ${repoCwdRpl} push`, envCwd, true],
+  ["GIT_DIR=<bare> gh pr create denied", `GIT_DIR=${bareNoKey} gh pr create --title t --body b`, envCwd, true],
+  ["env -S string with git push denied (wrapper split string)", `env -S "git push origin feat/no-ticket"`, envCwdNoKey, true],
+  ["env -S string with GIT_DIR denied", `env -S "GIT_DIR=${bareNoKey} git push"`, envCwd, true],
+  // Deny: export / declare in the same command line is not resolvable (earlier statement), so the push is unverified.
+  ["export GIT_DIR then git push denied (unverified)", `export GIT_DIR=${bareNoKey}; git push`, envCwd, true],
+  ["declare -x GIT_DIR then git push denied (unverified)", `declare -x GIT_DIR=${bareNoKey}; git push`, envCwd, true],
+  ["export GIT_DIR then keyed refspec still denied (unverified)", `export GIT_DIR=${bareNoKey}; git push origin feat/rpl-166-cwd`, envCwd, true],
+  ["eval exporting GIT_DIR then push denied (unverified)", `eval "export GIT_DIR=${bareNoKey}; git push"`, envCwd, true],
+  ["bash -c exporting GIT_DIR then push denied (nested unverified)", `bash -c 'export GIT_DIR=${bareNoKey}; git push'`, envCwd, true],
+  ["source before push denied (file contents unknown)", "source ./env.sh && git push", envCwd, true],
+  // Deny: values the shell expands (substitution, variable, tilde) cannot be resolved here.
+  ["GIT_DIR from command substitution denied (unverified)", `GIT_DIR=$(echo ${bareNoKey}) git push`, envCwd, true],
+  ["GIT_DIR from variable denied (unverified)", `GIT_DIR="$HOME/x" git push`, envCwd, true],
+  ["env GIT_DIR from variable denied (unverified)", `env GIT_DIR=$BARE git push`, envCwd, true],
+  ["git -C with variable denied (unverified)", `git -C "$REPO" push origin feat/no-ticket`, envCwd, true],
+  ["git -C with tilde denied (unverified)", `git -C ~/rpl-166-nonexistent push origin feat/no-ticket`, envCwd, true],
+  // Allow: controls. Option overrides env (git's own precedence); a bare target with its own key is allowed.
+  ["GIT_DIR=<bare with key> git push from keyless cwd allowed", `GIT_DIR=${bareRpl} git push`, envCwdNoKey, false],
+  ["--git-dir option overrides GIT_DIR env (option target decides)", `GIT_DIR=${bareNoKey} git --git-dir=${repoCwdRpl}/.git push`, envCwd, false],
+  ["GIT_DIR=.git relative to cwd allowed (cwd repo has key)", "GIT_DIR=.git git push", envCwd, false],
+  ["plain leading assignment does not change target", "FOO=1 git push", envCwd, false],
+  ["GIT_TERMINAL_PROMPT=0 git push (unrelated env) allowed", "GIT_TERMINAL_PROMPT=0 git push origin feat/rpl-166-cwd", envCwd, false],
+  ["unrelated $ expansion does not make a keyed push unverified", "echo $HOME && git push origin feat/rpl-166-cwd", envCwd, false],
+  ["GIT_CONFIG_COUNT leading assignment denied (unmodelled target env)", "GIT_CONFIG_COUNT=1 git push origin feat/rpl-166-cwd", envCwd, true],
+  ["GIT_COMMON_DIR leading assignment denied (unmodelled target env)", `GIT_COMMON_DIR=${bareNoKey} git push origin feat/rpl-166-cwd`, envCwd, true],
+  // Regression positives: equals and separate-value forms of --git-dir / --work-tree already resolved; they stay denied.
+  ["git --git-dir=<bare> --work-tree=<cwd> push denied", `git --git-dir=${bareNoKey} --work-tree=${repoCwdRpl} push`, envCwd, true],
+  ["git --git-dir <bare> push (separate value) denied", `git --git-dir ${bareNoKey} push`, envCwd, true],
+];
+// Every case is evaluated and reported together, so one run shows each case's pass/fail.
+const envFailures = [];
+for (const [label, command, cwd, expectBlock] of envCases) {
+  const event = { tool_name: "Bash", tool_input: { command }, cwd };
+  let decision;
+  try { decision = evaluatePreToolUse(event, realOptions); } catch (error) { envFailures.push(`${label}: threw ${error.message}`); continue; }
+  if (denied(decision) !== expectBlock) envFailures.push(`${label}: expected ${expectBlock ? "deny" : "allow"}, got ${denied(decision) ? "deny" : "allow"}`);
+}
+assert.deepEqual(envFailures, [], `RPL-166 5차 env/target bypass cases:\n  ${envFailures.join("\n  ")}`);
+
+// Matcher: Claude Code tests the matcher as an unanchored JS regex against the full tool name (mcp__server__tool).
+const matcherRe = new RegExp(PRE_TOOL_USE_MATCHER, "u");
+for (const name of ["Bash", CREATE_SESSION_TOOL, CREATE_JIRA_TOOL, EXECUTE_WRITE_TOOL, "mcp__atlassian__createJiraIssue"]) {
+  assert.ok(matcherRe.test(name), `matcher must match ${name}`);
+}
+for (const name of ["BashOutput", "Read", "mcp__Atlassian_MCP__getJiraIssue", "mcp__Atlassian_MCP__createConfluenceContent", "mcp__Other__createJiraIssue", "xmcp__Atlassian_MCP__createJiraIssue"]) {
+  assert.ok(!matcherRe.test(name), `matcher must not match ${name}`);
+}
+assert.ok(isJiraCreateTool(CREATE_JIRA_TOOL) && !isJiraCreateTool("mcp__Other__createJiraIssue"), "create tool pattern");
+assert.ok(isAtlassianExecuteWriteTool(EXECUTE_WRITE_TOOL) && !isAtlassianExecuteWriteTool("mcp__Atlassian_MCP__executeRead"), "executeWrite pattern");
+
+// The matcher string must be identical in claude/settings.json and the merge spec (the merge compares exactly).
+const settings = JSON.parse(readFileSync(path.join(root, "claude/settings.json"), "utf8"));
+assert.ok(settings.hooks.PreToolUse.some(group => group.matcher === PRE_TOOL_USE_MATCHER), "settings.json PreToolUse matcher equals guard matcher");
+const mergeSource = readFileSync(path.join(root, "scripts/merge-runtime-hooks.mjs"), "utf8");
+assert.ok(mergeSource.includes(`matcher: "literal:${PRE_TOOL_USE_MATCHER}"`), "merge spec matcher equals guard matcher");
+const guardSource = readFileSync(path.join(root, "scripts/lib/jira-tracking-guard.mjs"), "utf8");
+for (const [label, text] of [["settings.json", JSON.stringify(settings)], ["merge-runtime-hooks.mjs", mergeSource], ["jira-tracking-guard.mjs", guardSource]]) {
+  assert.ok(!/fc35cd8f-3a25-4341-b9aa-6de968784e9f/u.test(text), `${label} must not hardcode a connector UUID`);
+}
+
+// Parser: the lexer/analyzer returns the action it would run, and never analyses single-quoted text.
+assert.deepEqual(guardedActions("git -C . push"), ["git push"]);
+assert.deepEqual(guardedActions("echo git push"), []);
+assert.deepEqual(guardedActions("echo '$(git push)'"), []);
+assert.deepEqual(guardedActions("echo \"$(git push)\""), ["git push"]);
+
+// Nesting beyond the limit cannot be analysed: fail-open with a visible warning, never a silent allow.
+let deep = "git status";
+for (let level = 0; level < 12; level += 1) deep = `echo $(${deep})`;
+assert.throws(() => guardedActions(deep), /nesting/u);
+const deepPayload = jiraPreToolUsePayload(bash(deep), { options: noRplBranch });
+assert.equal(deepPayload.hookSpecificOutput, undefined, "deep nesting must not deny");
+assert.match(deepPayload.systemMessage, /fail-open/u);
+
+// Opt-in walk: the marker counts in cwd or in the repository root, found without spawning git.
+const walkRepo = mkdtempSync(path.join(os.tmpdir(), "rpl-166-walk-"));
+mkdirSync(path.join(walkRepo, ".git"));
+mkdirSync(path.join(walkRepo, "sub", "deeper"), { recursive: true });
+assert.equal(isJiraTrackingOptedIn(path.join(walkRepo, "sub", "deeper")), false, "repo without marker is not opted in");
+mkdirSync(path.join(walkRepo, ".oh-my-ai"), { recursive: true });
+writeFileSync(path.join(walkRepo, OPT_IN_MARKER), "");
+assert.equal(isJiraTrackingOptedIn(path.join(walkRepo, "sub", "deeper")), true, "subdirectory finds root marker");
+assert.equal(isJiraTrackingOptedIn(walkRepo), true, "root finds its marker");
+
+// PostToolUse: PR link advisory on success only. prRepo's origin is the oh-my-ai repository, so the PR URLs below
+// belong to this call's target; the fixture does not depend on the checkout's own remote.
+const prRepo = makeRepo("pr-origin", "feat/no-ticket");
+spawnSync("git", ["-C", prRepo, "remote", "add", "origin", "https://github.com/ranikun-labs/oh-my-ai.git"], { encoding: "utf8" });
+const prOk = { tool_name: "Bash", tool_input: { command: "gh pr create --title RPL-166" }, cwd: prRepo, tool_response: { stdout: "https://github.com/ranikun-labs/oh-my-ai/pull/230\n", is_error: false } };
+assert.match(evaluatePostToolUse(prOk, rplBranch).additionalContext, /pull\/230/u); assert.match(evaluatePostToolUse(prOk, rplBranch).additionalContext, /RPL-166/u);
+assert.equal(evaluatePostToolUse({ ...prOk, tool_response: { stdout: "pull request create failed", is_error: true } }, rplBranch), null, "failed PR not recorded");
+assert.equal(evaluatePostToolUse({ ...prOk, tool_response: { stdout: "no url" } }, rplBranch), null, "no PR URL not recorded");
+assert.match(evaluatePostToolUse({ ...prOk, tool_input: { command: "gh pr create" } }, noRplBranch).additionalContext, /연결된 RPL 키를 찾지 못했습니다/u, "PR without key reported");
+
+// RPL-166 review finding 2: only the PR URL produced by THIS gh pr create call may be recorded in Jira.
+const prUrl = (n) => `https://github.com/ranikun-labs/oh-my-ai/pull/${n}`;
+const prPost = (command, stdout) => ({ tool_name: "Bash", tool_input: { command }, cwd: prRepo, tool_response: { stdout, is_error: false } });
+// Full-line PR URL printed last is the created PR; an earlier unrelated URL must not win.
+assert.match(evaluatePostToolUse(prPost("gh pr create --title RPL-166", `${prUrl(9)}\n${prUrl(230)}\n`), rplBranch).additionalContext, /pull\/230/u, "last PR line is the created PR");
+assert.ok(!/pull\/9\b/u.test(evaluatePostToolUse(prPost("gh pr create --title RPL-166", `${prUrl(9)}\n${prUrl(230)}\n`), rplBranch).additionalContext), "unrelated earlier URL not recorded");
+// A URL inside prose is not the gh output line; nothing is recorded from it.
+assert.equal(evaluatePostToolUse(prPost("gh pr create --title RPL-166", `see ${prUrl(9)} for details\n`), rplBranch), null, "URL inside prose not recorded");
+// Another gh call in the same command makes attribution ambiguous: the unrelated URL is not recorded.
+const ambiguous = evaluatePostToolUse(prPost("gh pr list && gh pr create --title RPL-166", `${prUrl(9)}\n`), rplBranch);
+assert.ok(!/pull\/9\b/u.test(ambiguous?.additionalContext ?? ""), "ambiguous attribution must not record a URL");
+// A URL echoed before the create is not recorded when the create's own URL is printed.
+assert.match(evaluatePostToolUse(prPost(`echo ${prUrl(7)} && gh pr create --title RPL-166`, `${prUrl(7)}\n${prUrl(230)}\n`), rplBranch).additionalContext, /pull\/230/u, "echoed URL before create not recorded");
+
+// RPL-166 review MAJOR 1 (PostToolUse): the key must come from this PR's own target. A key in another repository's
+// branch, named in the same command line, does not make this PR tracked.
+const mixedPost = { tool_name: "Bash", tool_input: { command: `git -C ${repoTargetUnopted} push origin feat/rpl-9-unopted && gh pr create --title t` }, cwd: prRepo, tool_response: { stdout: `${prUrl(230)}\n`, is_error: false } };
+const mixedCtx = evaluatePostToolUse(mixedPost, noRplBranch).additionalContext;
+assert.ok(!/PR 생성 성공/u.test(mixedCtx), `key of another repo must not be recorded for this PR: ${mixedCtx}`);
+assert.match(mixedCtx, /연결된 RPL 키를 찾지 못했습니다/u, "PR without its own key is reported");
+
+// RPL-166 review MAJOR 2: the PR URL must belong to this call's resolved target repository (gh -R, else cwd origin).
+// Otherwise the URL is not recorded and the user is told why.
+const ghPost = (command, cwd, stdout) => ({ tool_name: "Bash", tool_input: { command }, cwd, tool_response: { stdout, is_error: false } });
+const keyedOptions = { optedIn: true, branch: "feat/rpl-166-pr" };
+const recorded = (event) => /PR 생성 성공/u.test(evaluatePostToolUse(event, keyedOptions)?.additionalContext ?? "");
+assert.ok(!recorded(ghPost("gh -R other/fork pr create --title RPL-166", prRepo, `${prUrl(230)}\n`)), "URL of a repo other than gh -R target is not recorded");
+assert.ok(!recorded(ghPost("gh pr create --title RPL-166", prRepo, "https://github.com/other/fork/pull/5\n")), "URL of a repo other than cwd origin is not recorded");
+assert.ok(!recorded(ghPost("gh pr create --title RPL-166", makeRepo("no-origin", "feat/x"), `${prUrl(230)}\n`)), "no -R and no origin: target unknown, not recorded");
+assert.ok(recorded(ghPost("gh pr create --title RPL-166", prRepo, `${prUrl(230)}\n`)), "URL of cwd origin is recorded");
+assert.ok(recorded(ghPost("gh -R Ranikun-Labs/Oh-My-AI pr create --title RPL-166", prRepo, `${prUrl(230)}\n`)), "gh -R target matches URL case-insensitively");
+assert.match(evaluatePostToolUse(ghPost("gh -R other/fork pr create --title RPL-166", prRepo, `${prUrl(230)}\n`), keyedOptions).additionalContext, /대상 저장소/u, "mismatch explains why nothing was recorded");
+
+// CLI path: the real hook entry point emits a deny JSON and stays silent for allowed calls.
+function runHook(event) {
+  const result = spawnSync(process.execPath, [path.join(root, "scripts/oh-my-ai.mjs"), "hook", "claude", "PreToolUse"], {
+    input: JSON.stringify(event),
+    encoding: "utf8",
+    timeout: 10000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim();
+}
+// Opt-in fixture repo: marker present, branch has no RPL key, so the PR is denied.
+const optedDir = mkdtempSync(path.join(os.tmpdir(), "rpl-166-opted-"));
+mkdirSync(path.join(optedDir, ".oh-my-ai"), { recursive: true });
+writeFileSync(path.join(optedDir, OPT_IN_MARKER), "");
+const plainDir = mkdtempSync(path.join(os.tmpdir(), "rpl-166-plain-"));
+assert.equal(isJiraTrackingOptedIn(optedDir), true, "marker detected");
+assert.equal(isJiraTrackingOptedIn(plainDir), false, "no marker means not opted in");
+const blockedOut = runHook({ tool_name: "Bash", tool_input: { command: "gh pr create --title x" }, cwd: optedDir });
+assert.ok(blockedOut, "blocked call must emit a decision");
+assert.equal(JSON.parse(blockedOut).hookSpecificOutput.permissionDecision, "deny");
+assert.equal(runHook({ tool_name: "Bash", tool_input: { command: "git push origin x" }, cwd: plainDir }), "", "non-opted push is silent");
+assert.equal(runHook({ tool_name: "Read", tool_input: { file_path: "/x" } }), "", "allowed call is silent");
+
+// RPL-166 fail-open with visible warning: an internal guard error never blocks, but the user sees it.
+const boom = () => { throw new TypeError("boom: simulated guard fault"); };
+const warnRe = /Jira 가드 오류로 검사 생략됨.*TypeError: boom/u;
+let failures = 0;
+const preFail = jiraPreToolUsePayload(bash("git push -u origin feat/x"), { evaluate: boom, onFailure: () => { failures += 1; } });
+assert.equal(preFail.hookSpecificOutput, undefined, "pre failure must not deny");
+assert.match(preFail.systemMessage, warnRe, "pre failure shows warning");
+assert.equal(failures, 1, "pre failure is logged once");
+assert.equal(jiraPreToolUsePayload(bash("git status")), null, "no warning on normal allowed call");
+assert.equal(jiraPreToolUsePayload(bash("git push -u origin feat/x"), { options: notOptedIn }), null, "non-opted repo stays silent");
+const preDeny = jiraPreToolUsePayload(bash("git push -u origin feat/x"), { options: noRplBranch });
+assert.equal(preDeny.hookSpecificOutput.permissionDecision, "deny");
+assert.equal(preDeny.systemMessage, undefined, "normal deny has no warning");
+const postFail = jiraPostToolUseFields(prOk, { evaluate: boom, options: rplBranch });
+assert.match(postFail.systemMessage, warnRe, "post failure shows warning");
+assert.equal(postFail.additionalContext, undefined, "post failure adds no tracking context");
+const postOk = jiraPostToolUseFields(prOk, { options: rplBranch });
+assert.match(postOk.additionalContext, /pull\/230/u);
+assert.equal(postOk.systemMessage, undefined, "normal post has no warning");
+
+console.log(`passed: Jira tracking guard (${cases.length} PreToolUse cases, PostToolUse PR advisory, CLI hook path)`);
