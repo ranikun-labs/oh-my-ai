@@ -145,9 +145,10 @@ test("normalize sandbox", () => {
   assert.equal(normalizeSandbox({}), "UNKNOWN");
 });
 const started = JSON.stringify({ type: "thread.started", thread_id: threadId });
+const turnStarted = JSON.stringify({ type: "turn.started" });
 const completed = JSON.stringify({ type: "turn.completed",
   usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 0 } });
-const good = summarizeExecEvents([started, completed].join("\n"));
+const good = summarizeExecEvents([started, turnStarted, completed].join("\n"));
 const requested = { model: request.model, effort: request.effort, sandbox: request.sandbox, cwd: request.cwd };
 function outcome(changes = {}) {
   return evaluateExecOutcome({ requested, exitCode: 0, timedOut: false, events: good, effective, ...changes });
@@ -183,11 +184,35 @@ test("windows cwd normalization", () => assert.equal(outcome({ platform: "win32"
 test("malformed rollout cannot establish success", () => expectIndeterminate(outcome({
   effective: extractEffectiveSettings(fixture("rollout-terra-low.jsonl") + "\n{broken"),
 }), "MALFORMED_OUTPUT"));
+for (const invalid of [
+  { type: "session_meta", payload: null }, { type: "session_meta", payload: [] },
+  { type: "session_meta", payload: {} },
+  { type: "turn_context", payload: "broken" }, { type: "turn_context", payload: null },
+  { type: "turn_context", payload: {} },
+  { type: "event_msg", payload: [] }, { type: "event_msg", payload: {} },
+  { type: "event_msg", payload: { type: "task_complete" } },
+]) {
+  test("bad required rollout payload cannot be hidden by later valid data", () => expectIndeterminate(outcome({
+    effective: extractEffectiveSettings(JSON.stringify(invalid) + "\n" + fixture("rollout-terra-low.jsonl")),
+  }), "MALFORMED_OUTPUT"));
+}
+for (const sequence of [
+  [started, completed], [started, turnStarted, turnStarted, completed],
+  [started, completed, turnStarted], [turnStarted, started, completed],
+  [started, turnStarted, completed, turnStarted],
+]) {
+  test("invalid turn event order", () => expectIndeterminate(outcome({
+    events: summarizeExecEvents(sequence.join("\n")),
+  }), "NO_TERMINAL_EVENT"));
+}
+test("malformed turn failure", () => expectIndeterminate(outcome({
+  events: summarizeExecEvents([started, turnStarted, JSON.stringify({ type: "turn.failed", error: null })].join("\n")),
+}), "MALFORMED_OUTPUT"));
 test("terminal before thread is not success", () => expectIndeterminate(outcome({
   events: summarizeExecEvents([completed, started].join("\n")),
 }), "NO_TERMINAL_EVENT"));
 test("error conflicting with completion is not success", () => expectIndeterminate(outcome({
-  events: summarizeExecEvents([started, JSON.stringify({type: "error", message: "failed"}), completed].join("\n")),
+  events: summarizeExecEvents([started, turnStarted, JSON.stringify({type: "error", message: "failed"}), completed].join("\n")),
 }), "NO_TERMINAL_EVENT"));
 test("posix backslash is a literal path character", () => expectIndeterminate(outcome({
   platform: "linux", requested: { ...requested, cwd: "/synthetic/worktree" },
@@ -203,7 +228,7 @@ for (const [text, code] of [
   [`{"type":"thread.started","thread_id":"${threadId}"}`, "NO_TERMINAL_EVENT"],
   [[started, completed, completed].join("\n"), "NO_TERMINAL_EVENT"],
   [`{"type":"thread.started","thread_id":"${threadId}"}\n{"type":"turn.completed"}\n{"type":"turn.failed"}`,
-    "NO_TERMINAL_EVENT"],
+    "MALFORMED_OUTPUT"],
   ["{\"type\":\"thread.started\"}\n{\"type\":\"turn.completed\"}", "MALFORMED_OUTPUT"],
   ["bad", "MALFORMED_OUTPUT"],
 ]) {
