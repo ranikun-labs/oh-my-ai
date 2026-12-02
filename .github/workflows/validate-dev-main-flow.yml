@@ -90,6 +90,9 @@ jobs:
       - name: Validate invocation policy helper against comment-trap fixtures
         run: node scripts/test-skill-invocation-policy.mjs
 
+      - name: Run Tech Hive partial publish resume fixtures (offline)
+        run: node scripts/test-tech-hive-publish-ledger.mjs
+
       - name: Reproduce that the Skill metadata step rejects removed contract fields
         run: node scripts/test-validate-dev-main-flow-ci-step.mjs
         timeout-minutes: 2

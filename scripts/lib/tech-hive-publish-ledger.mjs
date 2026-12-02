@@ -1,0 +1,122 @@
+// RPL-197: per-subject step ledger for Tech Hive publication.
+// Records detail / catalog / jira_link results so a partial failure resumes
+// only the missing step. It never calls Confluence or Jira itself.
+import fs from "node:fs";
+import path from "node:path";
+
+export const STATUSES = new Set(["pending", "done", "failed", "unknown", "skipped"]);
+
+function readLedger(file) {
+  let raw;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw new Error(`publish ledger unreadable: ${file}: ${error.message}`);
+  }
+  try {
+    const data = JSON.parse(raw);
+    if (!data || data.schema !== 1 || typeof data.steps !== "object") throw new Error("unexpected shape");
+    return data;
+  } catch (error) {
+    // Resetting would forget a created detail page and invite a duplicate.
+    throw new Error(`publish ledger is corrupt; inspect it before resuming: ${file}: ${error.message}`);
+  }
+}
+
+function writeLedger(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
+/** Loads the run for a subject, creating it with `steps` when absent. */
+export function loadRun(file, subject, { steps, fresh = false } = {}) {
+  const existing = readLedger(file);
+  if (existing) {
+    if (existing.subject !== subject) throw new Error(`publish ledger belongs to another subject: ${existing.subject}`);
+    if (!fresh) return existing;
+    // A new publication may start only after the previous one finished;
+    // an unfinished run must be resumed so its created page is reused.
+    if (summarize(existing).status !== "DONE") {
+      throw new Error(`unfinished publish run for this subject; resume it instead of starting over:\n${summarize(existing).text}`);
+    }
+  }
+  if (!Array.isArray(steps) || steps.length === 0) throw new Error("no publish run recorded for this subject; begin one with its steps");
+  const now = new Date().toISOString();
+  const data = {
+    schema: 1,
+    subject,
+    order: steps,
+    steps: Object.fromEntries(steps.map((name) => [name, { status: "pending" }])),
+    created_at: now,
+    updated_at: now,
+  };
+  writeLedger(file, data);
+  return data;
+}
+
+export function recordStep(file, subject, name, { status, ref, version, error, note } = {}) {
+  if (!STATUSES.has(status)) throw new Error(`unknown status: ${status}`);
+  const data = loadRun(file, subject);
+  const current = data.steps[name];
+  if (!current) throw new Error(`step ${name} is not part of this run (${data.order.join(", ")})`);
+  if (current.status === "done" && current.ref && ref && String(current.ref) !== String(ref)) {
+    throw new Error(`duplicate ${name}: already done as ${current.ref}; refusing a second record ${ref}`);
+  }
+  if (current.status === "done" && status !== "done") {
+    throw new Error(`step ${name} is already done as ${current.ref ?? "(no ref)"}; refusing to downgrade to ${status}`);
+  }
+  data.steps[name] = {
+    status,
+    ...(ref !== undefined ? { ref: String(ref) } : current.ref ? { ref: current.ref } : {}),
+    ...(version !== undefined ? { version } : {}),
+    ...(error ? { error: String(error).slice(0, 500) } : {}),
+    ...(note ? { note: String(note).slice(0, 500) } : {}),
+    at: new Date().toISOString(),
+  };
+  data.updated_at = data.steps[name].at;
+  writeLedger(file, data);
+  return data;
+}
+
+/**
+ * Steps still to execute, in order. An UNKNOWN step returns a single
+ * "reconcile" action: reread by exact id/identity before any retry.
+ */
+export function nextSteps(data) {
+  const plan = [];
+  for (const name of data.order) {
+    const step = data.steps[name];
+    if (step.status === "done" || step.status === "skipped") continue;
+    if (step.status === "unknown") return [{ name, action: "reconcile" }];
+    plan.push({ name, action: "run", previous: step.status });
+  }
+  return plan;
+}
+
+export function summarize(data) {
+  const pick = (status) => data.order.filter((name) => data.steps[name].status === status);
+  const done = pick("done");
+  const failed = pick("failed");
+  const unknown = pick("unknown");
+  const pending = pick("pending");
+  const skipped = pick("skipped");
+  const status = failed.length + unknown.length + pending.length === 0 ? "DONE"
+    : done.length === 0 ? (failed.length + unknown.length > 0 ? "FAILED" : "NOT_STARTED")
+      : "PARTIAL";
+  const line = (name) => {
+    const step = data.steps[name];
+    return `  - ${name}: ${step.status}${step.ref ? ` (${step.ref}${step.version ? ` v${step.version}` : ""})` : ""}${step.error ? ` — ${step.error}` : ""}${step.note ? ` — ${step.note}` : ""}`;
+  };
+  const next = nextSteps(data);
+  const text = [
+    `Tech Hive 게시 결과: ${status} · ${data.subject}`,
+    ...(failed.length ? [`실패 단계: ${failed.join(", ")}`] : []),
+    ...(unknown.length ? [`결과 불명(UNKNOWN) 단계: ${unknown.join(", ")} — 재조회로 확인 전 재시도 금지`] : []),
+    ...data.order.map(line),
+    next.length ? `다음: ${next.map((s) => `${s.action}: ${s.name}`).join(" → ")}` : "다음: 없음",
+  ].join("\n");
+  return { status, done, failed, unknown, pending, skipped, next, text };
+}

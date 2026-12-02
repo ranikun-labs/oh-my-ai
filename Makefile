@@ -239,3 +239,6 @@ test-cross-runtime-codex-exec:
 .PHONY: test-cross-runtime-codex-runner
 test-cross-runtime-codex-runner:
 	node ./scripts/test-cross-runtime-codex-runner.mjs
+
+test-tech-hive-publish-ledger:
+	node ./scripts/test-tech-hive-publish-ledger.mjs
