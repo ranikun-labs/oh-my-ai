@@ -654,6 +654,7 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
 5. 검증: `make doctor-strict`(실패 시 nonzero 종료), 아래 "검증" 절.
 6. (선택, 로컬 전용) 세션 시작 시 자동 최신화: 셸 프로필에 `export OH_MY_AI_AUTO_UPDATE=1`을 둔다. 기본값은 꺼짐이다.
    켜지면 세션 시작 시 기본 브랜치가 깨끗하고 origin에서 ff-only로만 앞서 나갈 수 있을 때 `git fetch` + `git merge --ff-only`를 실행하며, 6시간에 한 번만 시도한다. 실패·오프라인·분기 시에는 조용히 건너뛴다.
+   origin 원격 주소가 `github.com/ranikun-labs/oh-my-ai`인 체크아웃에서만 동작한다. CI, 작업 중 변경이 있는 체크아웃, 기본 브랜치가 아닌 체크아웃에서는 동작하지 않는다. 적용되면 `oh-my-ai updated a→b` 한 줄이 나온다. 새 Core Skill이 추가됐다면 `make install-dev-main-flow`를 다시 실행한다.
    CI, 작업 중 변경이 있는 체크아웃, 기본 브랜치가 아닌 체크아웃에서는 동작하지 않는다. 적용되면 `oh-my-ai updated a→b` 한 줄이 나온다. 새 Core Skill이 추가됐다면 `make install-dev-main-flow`를 다시 실행한다.
 
 **환경별 방법**

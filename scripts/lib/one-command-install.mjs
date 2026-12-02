@@ -13,9 +13,21 @@ import { fileURLToPath } from "node:url";
 // 요약·픽스처 검증용 표시 목록이다. 실제 링크 대상은 setup.sh --install-core가 skill-discovery의 core tier로 정한다.
 const CORE_SKILLS = ["dev-main-flow", "adaptive-goal-closure", "senior", "f1", "project-context", "engineering-communication-ko"];
 
-// 충돌·손상 신호. setup.sh doctor 출력의 상태 토큰(줄 끝 또는 ':' 앞)만 본다.
-// 경로 안의 단어(예: ~/conflict-home)에는 반응하지 않도록 토큰 경계를 엄격히 한다.
-const CONFLICT_LINE = /(^|[\s:])(conflict|dangling|stale-source|source-missing|legacy-dir-link|exists-local|exists-symlink|blocked)(:|\s*$)|discovery: failed/;
+// 충돌·차단 판단의 단일 기준. 쓰기 전 점검(judgeBeforeWrite)과 설치 단계의 출력 검사(blockingLines)가 모두 이 함수를 쓴다.
+// setup.sh가 내는 상태 토큰(줄 끝 또는 ':' 앞)만 본다. 경로 안의 단어(예: ~/conflict-home)에는 반응하지 않도록 토큰 경계를 엄격히 한다.
+const CONFLICT_TOKEN = /(^|[\s:])(conflict|dangling|stale-source|source-missing|legacy-dir-link|exists-local|exists-symlink|blocked)(:|\s*$)|discovery: failed/;
+// 사용자 설정이 훅을 꺼 둔 상태(settings.json의 disableAllHooks, config.toml의 hooks=false). 설치가 쓰기 뒤에 이걸 발견하면 일부만 설치되므로 미리 막는다.
+const HOOKS_DISABLED_LINE = /hooks are disabled by /;
+const INFORMATIONAL_LINE = /^\s*(managed|ok|ready):/;
+
+function isBlockingLine(line) {
+  if (INFORMATIONAL_LINE.test(line)) return false;
+  return /^\s*FAIL:/.test(line) || CONFLICT_TOKEN.test(line) || HOOKS_DISABLED_LINE.test(line);
+}
+
+function blockingLines(output) {
+  return output.split("\n").filter(isBlockingLine).map((line) => line.trimEnd());
+}
 
 export function runInstall(repoRoot) {
   return install(repoRoot);
@@ -23,14 +35,9 @@ export function runInstall(repoRoot) {
 
 function install(repoRoot) {
   console.log("=== oh-my-ai install: 1/3 읽기 전용 점검 ===");
-  const conflicts = [];
-  for (const mode of ["--doctor", "--doctor-dev-main-flow"]) {
-    // doctor 모드는 종료 코드로 실패를 주지 않으므로 출력 줄만 본다 (dev-main-flow doctor는 미설치면 1을 반환할 수 있음).
-    const out = runSetup(repoRoot, mode).out;
-    for (const line of out.split("\n")) {
-      if (CONFLICT_LINE.test(line) && !/^\s*(managed|ok|ready):/.test(line)) conflicts.push(line.trimEnd());
-    }
-  }
+  // 모든 판단을 쓰기 전에 끝낸다. install-shared는 링크·설정을 먼저 쓰고 뒤에서 실패할 수 있어,
+  // 여기서 놓친 차단 항목은 일부만 설치된 상태를 남긴다. 이 단계는 전부 읽기 전용이다.
+  const conflicts = judgeBeforeWrite(repoRoot);
   if (conflicts.length > 0) {
     console.log("");
     console.log("중단: 이 저장소가 관리하지 않는 기존 항목과 충돌했습니다. 아무 것도 바꾸지 않았습니다.");
@@ -43,14 +50,15 @@ function install(repoRoot) {
   console.log("");
   console.log("=== oh-my-ai install: 2/3 공용 지침·CLI·훅 연결 (install-shared) ===");
   const shared = runSetup(repoRoot, "--install-shared");
-  if (shared.status !== 0) {
+  const sharedBlocked = blockingLines(shared.out);
+  if (shared.status !== 0 || sharedBlocked.length > 0) {
     return failWith("install-shared가 완료되지 않았습니다", shared.out);
   }
 
   console.log("");
   console.log("=== oh-my-ai install: 3/3 Core Skill 연결 (Claude + Codex) ===");
   const core = runSetup(repoRoot, "--install-core");
-  if (core.status !== 0) {
+  if (core.status !== 0 || blockingLines(core.out).length > 0) {
     return failWith("install-core가 완료되지 않았습니다", core.out);
   }
 
@@ -58,9 +66,62 @@ function install(repoRoot) {
   return 0;
 }
 
+// 쓰기 전 점검. 전부 읽기 전용이다.
+//  - setup.sh doctor 출력 (경로 상태·런타임 준비 상태)
+//  - install-shared --dry-run / install-core --dry-run: 실제 설치와 같은 setup.sh 판단 경로를 쓰기 없이 돈다
+//  - 관리 Hook 병합 가능 여부 (merge-runtime-hooks --mode check)
+function judgeBeforeWrite(repoRoot) {
+  return [
+    ...doctorConflicts(repoRoot),
+    ...planConflicts(repoRoot, "--install-shared", "install-shared"),
+    ...planConflicts(repoRoot, "--install-core", "install-core"),
+    ...managedHookConflicts(repoRoot),
+  ];
+}
+
+function doctorConflicts(repoRoot) {
+  const conflicts = [];
+  for (const mode of ["--doctor", "--doctor-dev-main-flow"]) {
+    // doctor 모드는 종료 코드로 실패를 주지 않으므로 출력 줄만 본다 (dev-main-flow doctor는 미설치면 1을 반환할 수 있음).
+    conflicts.push(...blockingLines(runSetup(repoRoot, mode).out));
+  }
+  return conflicts;
+}
+
+// 설치 모드의 --dry-run 계획 출력에서 차단 줄을 모은다. 실패인데 차단 줄이 없으면 계획 실패 자체를 보고한다.
+function planConflicts(repoRoot, mode, label) {
+  const plan = runSetup(repoRoot, mode, "--dry-run");
+  const conflicts = blockingLines(plan.out);
+  if (plan.status !== 0 && conflicts.length === 0) conflicts.push(`${label} 계획 실패 (exit ${plan.status})`);
+  return conflicts;
+}
+
+// 관리 Hook 병합 대상(settings.json, hooks.json)이 손상됐거나 모호하면 쓰기 전에 알린다. --mode check 는 읽기 전용이다.
+function managedHookConflicts(repoRoot) {
+  const home = os.homedir();
+  const targets = [
+    { runtime: "claude", source: "claude/settings.json", target: path.join(process.env.CLAUDE_DIR || path.join(home, ".claude"), "settings.json") },
+    { runtime: "codex", source: "codex/hooks.json", target: path.join(process.env.CODEX_DIR || path.join(home, ".codex"), "hooks.json") },
+  ];
+  const conflicts = [];
+  for (const t of targets) {
+    const result = spawnSync(process.execPath, [
+      path.join(repoRoot, "scripts", "merge-runtime-hooks.mjs"),
+      "--mode", "check", "--runtime", t.runtime,
+      "--source", path.join(repoRoot, t.source),
+      "--target", t.target,
+    ], { encoding: "utf8", env: process.env });
+    const out = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
+    if (result.error || result.status !== 0 || /conflict/.test(out)) {
+      conflicts.push(`${t.runtime} managed hooks: ${t.target} (${out.split("\n").pop() || "check failed"})`);
+    }
+  }
+  return conflicts;
+}
+
 // setup.sh 한 모드를 실행하고 출력을 모아 돌려준다. 실패 시 호출자가 출력을 보여준다.
-function runSetup(repoRoot, mode) {
-  const result = spawnSync("bash", [path.join(repoRoot, "setup.sh"), mode], {
+function runSetup(repoRoot, ...args) {
+  const result = spawnSync("bash", [path.join(repoRoot, "setup.sh"), ...args], {
     cwd: repoRoot,
     encoding: "utf8",
     env: process.env,
