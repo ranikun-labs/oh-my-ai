@@ -162,19 +162,28 @@ export function createF4AutoContinue(deps) {
 
   // `allowRedispatch` is false on the automatic chain: a settled Attempt (FAILED, BLOCKED) is then an Owner/operator
   // decision and is never overridden by a new observation. Only an explicit dispatch may retry it.
-  async function dispatch(taskId, checkpoint, link = null, { allowRedispatch = true } = {}) {
-    return locked(taskId, () => dispatchLocked(taskId, checkpoint, link, allowRedispatch));
+  // `guard` (explicit dispatch only) is an async check that returns a STOPPED result or null. It runs before an Attempt
+  // is created and again right before a settled Attempt is replaced, because the approval wait in between can let the
+  // stored order change (S2). The automatic chain passes no guard: its order is set by the stored Checkpoint's next READY.
+  async function dispatch(taskId, checkpoint, link = null, { allowRedispatch = true, guard = null } = {}) {
+    return locked(taskId, () => dispatchLocked(taskId, checkpoint, link, allowRedispatch, guard));
   }
 
   // `link(next)` records the next taskId/attemptId on the predecessor event. It must succeed before the runner runs,
   // so a resume can find the Attempt that was started.
-  async function dispatchLocked(taskId, checkpoint, link, allowRedispatch) {
+  async function dispatchLocked(taskId, checkpoint, link, allowRedispatch, guard) {
     const row = checkpoint.inventory.find(item => item.id === taskId && item.scopeMember);
     if (!row || row.status !== "READY") return { status: "STOPPED", code: "NOT_APPROVED_READY", taskId };
     const attemptId = newAttemptId();
     // STARTING is written before the runner. A crash from here on leaves STARTING, which is never re-run.
     const record = { taskId, attemptId, sourceRevision: row.sourceRevision, state: "STARTING" };
     const settle = (state, extra = {}) => ledger.updateAttempt(taskId, record, { ...record, state, ...extra });
+    // A task's own STARTING Attempt is never re-run and never reaches the runner, so it is reported as
+    // RECOVERY_REQUIRED without the order check. Every other path re-checks the order before writing an Attempt.
+    if (guard && ledger.readAttempt(taskId)?.state !== "STARTING") {
+      const block = await guard();
+      if (block) return block;
+    }
     if (!ledger.createAttempt(taskId, record)) {
       const prior = ledger.readAttempt(taskId);
       if (prior?.state === "STARTING") {
@@ -189,8 +198,17 @@ export function createF4AutoContinue(deps) {
           ? await approvalRevisionChanged(taskId, prior.approvalRevision ?? null)
           : RETRYABLE.has(prior.state) && prior.sourceRevision !== row.sourceRevision;
       }
-      if (!prior || !redispatchable || !ledger.updateAttempt(taskId, prior, record)) {
+      if (!prior || !redispatchable) {
         return { status: "STOPPED", code: "ALREADY_DISPATCHED", taskId, attemptId: prior?.attemptId ?? null };
+      }
+      // The approval read above is an await: the order may have changed while this call waited for the task lock
+      // and the approval reader. Re-check it against the stored Checkpoint before replacing the settled Attempt.
+      if (guard) {
+        const block = await guard();
+        if (block) return block;
+      }
+      if (!ledger.updateAttempt(taskId, prior, record)) {
+        return { status: "STOPPED", code: "ALREADY_DISPATCHED", taskId, attemptId: prior.attemptId ?? null };
       }
     }
     if (link && !link({ taskId, attemptId })) return { status: "STOPPED", code: "EVENT_LINK_FAILED", taskId, attemptId };
@@ -465,17 +483,42 @@ export function createF4AutoContinue(deps) {
     return locked(`scope:${objectiveId}`, () => explicitDispatchLocked(taskId, checkpoint));
   }
 
-  async function explicitDispatchLocked(taskId, checkpoint) {
-    // A task's own STARTING Attempt (crash before/inside its runner) is reported by dispatch as RECOVERY_REQUIRED.
-    // dispatch never reaches the runner on that path, so it is safe before the ordering rules below.
-    if (ledger.readAttempt(taskId)?.state === "STARTING") return dispatch(taskId, checkpoint);
-    if (checkpoint.nextReadyId !== taskId) {
-      return { status: "STOPPED", code: "NOT_AFTER_COMPLETION", taskId, blockingTaskId: checkpoint.nextReadyId ?? null };
+  // S1: the caller's checkpoint is used only for its revision. Every decision (next READY, row READY, order) reads the
+  // STORED Checkpoint, so a caller copy with a changed nextReadyId cannot select the task. A revision mismatch is
+  // fail-closed (CHECKPOINT_STALE) rather than silently re-anchored.
+  async function explicitDispatchLocked(taskId, callerCheckpoint) {
+    const stored = await readStored();
+    if (!stored.ok) return { status: "STOPPED", code: "CHECKPOINT_UNAVAILABLE", taskId };
+    if (callerCheckpoint?.checkpointRevision !== stored.value?.checkpointRevision) {
+      return { status: "STOPPED", code: "CHECKPOINT_STALE", taskId, storedRevision: stored.value?.checkpointRevision ?? null };
     }
+    // Only the sourceRevision label of this task's row comes from the caller (the "new READY observation" that allows a
+    // FAILED/BLOCKED re-dispatch). Order, nextReadyId and READY status come from the stored Checkpoint. Residual: the
+    // label itself is not checked against the trusted reader (see the report; test 5 requires the caller label).
+    const callerRow = callerCheckpoint?.inventory?.find(item => item.id === taskId);
+    const view = { ...stored.value, inventory: stored.value.inventory.map(item => (item.id === taskId
+      && typeof callerRow?.sourceRevision === "string" ? { ...item, sourceRevision: callerRow.sourceRevision } : item)) };
+    // The guard is re-run by dispatch after any wait, right before an Attempt is created or replaced (S2).
+    return dispatch(taskId, view, null, { guard: () => explicitOrderBlock(taskId) });
+  }
+
+  // The explicit-dispatch ordering rule, decided from the STORED Checkpoint at the moment it is called. Returns a
+  // STOPPED result to refuse, or null to proceed. A task's own STARTING Attempt never reaches this check: dispatchLocked
+  // returns RECOVERY_REQUIRED for it first, and it never reaches the runner.
+  async function explicitOrderBlock(taskId) {
+    const stored = await readStored();
+    if (!stored.ok) return { status: "STOPPED", code: "CHECKPOINT_UNAVAILABLE", taskId };
+    const current = stored.value;
+    const nextReadyId = current?.nextReadyId ?? null;
+    if (nextReadyId !== taskId) {
+      return { status: "STOPPED", code: "NOT_AFTER_COMPLETION", taskId, blockingTaskId: nextReadyId };
+    }
+    const row = current.inventory?.find(item => item.id === taskId && item.scopeMember);
+    if (!row || row.status !== "READY") return { status: "STOPPED", code: "NOT_APPROVED_READY", taskId };
     const blocking = approvedScope.items.map(item => item.id)
       .find(id => id !== taskId && OPEN_ATTEMPT_STATES.has(ledger.readAttempt(id)?.state));
     if (blocking !== undefined) return { status: "STOPPED", code: "NOT_AFTER_COMPLETION", taskId, blockingTaskId: blocking };
-    return dispatch(taskId, checkpoint);
+    return null;
   }
 
   return Object.freeze({ dispatch: explicitDispatch, onCompletion, resume, inspect });

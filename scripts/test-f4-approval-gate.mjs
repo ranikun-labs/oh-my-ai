@@ -338,6 +338,55 @@ await test("G3b 승인 조회 순서 [유효, 철회]: 첫 확인은 통과하�
   assert.equal(h.calls.length, 1, "runner not called for B");
 });
 
+// S1: the explicit dispatch decides from the STORED Checkpoint. A caller copy whose nextReadyId was changed to B (same
+// revision) must not start B while the stored nextReadyId is A.
+await test("S1 저장된 Checkpoint 기준: caller가 nextReadyId를 B로 바꾼 사본(같은 revision)을 넘겨도 저장된 다음 업무는 A이므로 B는 실행되지 않는다", async () => {
+  const h = build({ statuses: statusesAB });
+  assert.equal(h.store.value.nextReadyId, "A", "precondition: stored next READY is A");
+  const forged = { ...h.store.value, nextReadyId: "B" };
+  const res = await h.engine.dispatch("B", forged);
+  assert.equal(res.status, "STOPPED", `got ${JSON.stringify(res)}`);
+  assert.equal(res.code, "NOT_AFTER_COMPLETION");
+  assert.equal(h.calls.length, 0, "runner not called for B");
+  assert.equal(h.ledger.readAttempt("B"), null, "no Attempt is created for B");
+});
+
+// S2: B's own STARTING attempt makes the explicit dispatch wait for B's task lock. While it waits, B's attempt becomes
+// retryable (BLOCKED by a stale approval, then the Owner records a new revision) and the stored next READY becomes A.
+// The order rule must be re-checked after the wait, so B's runner is not called.
+await test("S2 대기 후 순서 재검사: B의 STARTING 시도를 기다리는 동안 B가 재시도 가능(BLOCKED, 승인 revision 변경)이 되고 다음 업무가 A가 되면 B는 실행되지 않는다", async () => {
+  const h = build({ statuses: statusesAB });
+  const completionA = await startA(h);
+  h.head.value = HEAD1; // B's approval (HEAD0) is stale against HEAD1, so the automatic chain's B attempt is BLOCKED
+  let release;
+  const released = new Promise(resolve => { release = resolve; });
+  let signalEntered;
+  const entered = new Promise(resolve => { signalEntered = resolve; });
+  let hangOnce = true;
+  h.head.onRead = async () => { if (hangOnce) { hangOnce = false; signalEntered(); await released; } };
+
+  const holder = h.engine.onCompletion(completionA); // automatic chain: A COMPLETED, B attempt STARTING, gate hangs
+  await entered;
+  assert.equal(h.ledger.readAttempt("B").state, "STARTING", "precondition: B's own attempt is STARTING");
+
+  // While B waits: the Owner records the post-A revision, and the stored Checkpoint's next READY is A again.
+  h.approvals.B = approvalFor("B", HEAD1);
+  const current = h.store.value;
+  const reopened = { ...current, checkpointRevision: current.checkpointRevision + 1, nextReadyId: "A",
+    inventory: current.inventory.map(row => (row.id === "A" ? { ...row, status: "READY" } : row)) };
+  h.store.value = reopened;
+
+  const waiter = h.engine.dispatch("B", reopened); // own STARTING path: waits on B's task lock
+  await new Promise(resolve => setImmediate(resolve));
+  release();
+  const [holderRes, waiterRes] = await Promise.all([holder, waiter]);
+  assert.equal(holderRes.steps[0].dispatched.code, "OWNER_APPROVAL_STALE", "holder settles B as BLOCKED");
+  assert.equal(h.ledger.readAttempt("B").state, "BLOCKED");
+  assert.equal(waiterRes.status, "STOPPED", `got ${JSON.stringify(waiterRes)}`);
+  assert.equal(waiterRes.code, "NOT_AFTER_COMPLETION");
+  assert.equal(h.calls.length, 1, "runner not called for B after the wait: only A ran");
+});
+
 process.stdout.write(`\n${count} passed, ${failed} failed\n`);
 fs.rmSync(root, { recursive: true, force: true });
 process.exitCode = failed === 0 ? 0 : 1;
