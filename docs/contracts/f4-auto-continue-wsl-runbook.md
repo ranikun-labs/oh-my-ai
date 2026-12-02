@@ -24,12 +24,12 @@
 
 | 확인 항목 | 저장소에서 확인된 내용 | 의미 |
 |---|---|---|
-| `turn/completed`를 F4 이벤트로 바꾸는 코드 | `scripts/lib/f4-app-server-completion.mjs`의 `createAppServerCompletionAdapter` (이 어댑터 PR에서 추가). 필드 경로는 `TURN_COMPLETED_FIELDS`에 모아 두었고 **turn/completed payload 필드명은 미확인** | 어댑터는 알림을 `{source:"app-server", ...}`로 바꿔 `onCompletion()`에 넘긴다. 이 어댑터를 구동하는 주체(JSON-RPC 읽기 루프)는 여전히 저장소 밖이다 |
+| `turn/completed`를 F4 이벤트로 바꾸는 코드 | `scripts/lib/f4-app-server-completion.mjs`의 `createAppServerCompletionAdapter` (이 어댑터 PR에서 추가). 필드 경로는 `TURN_COMPLETED_FIELDS`에 모아 두었고, 필드명은 스키마와 실제 캡처(11.2)로 확인했다 | 어댑터는 알림을 `{source:"app-server", ...}`로 바꿔 `onCompletion()`에 넘긴다. 이 어댑터를 구동하는 주체(JSON-RPC 읽기 루프)는 여전히 저장소 밖이다 |
 | 이 모듈을 구동하는 CLI/서비스 | 없음. `scripts/cross-runtime-codex-run.mjs`는 Writer 실행과 `--release-writer-lock`만 제공 | 체인 전체를 돌리는 실행 주체는 운영자가 레포 밖에서 만들어야 한다 |
 | `runCodexRequest`의 App Server 사용 | `cross-runtime-codex-runner.mjs` 208행에서 `app-server`를 띄워 `initialize`(id 1), `initialized`, `account/rateLimits/read`(id 2)만 보낸다 | 실제 작업 실행은 `codex exec`이며 App Server `turn/*`는 쓰지 않는다. `turn/completed`는 현재 코드 어디에서도 읽지 않는다 |
 | 동기 CLI completion | `dispatch()`는 runner가 `SUCCEEDED`를 반환하면 `cli-runner` completion을 돌려주고, `onCompletion()`은 SUCCEEDED인 cli completion을 같은 호출 안에서 자동으로 이어 처리한다 | 운영 경로에서는 App Server 이벤트가 없어도 A→B가 진행된다. "App Server 이벤트가 체인을 구동한다"는 상황을 만들려면 **cli completion을 일부러 넘기지 않아야** 한다 (S5) |
 
-**게이트 판정 (S0)**: 어댑터 파일 `scripts/lib/f4-app-server-completion.mjs`가 있어야 T-06을 시도할 수 있다. 어댑터가 있어도 `turn/completed`의 실제 payload 필드(`TURN_COMPLETED_FIELDS`: threadId, turn.id, turn.status)는 미확인이므로, WSL에서 실제 알림 한 건을 캡처해 필드 경로가 맞는지 확인하기 전에는 T-06을 **NOT_RUN**으로 기록한다. 필드가 다르면 `TURN_COMPLETED_FIELDS`만 고친다. 나머지 Writer·Checkpoint·잠금 검증은 드라이버(S5~S8)로 수행할 수 있다. 실행 기록에는 어댑터 PR의 SHA와 파일 경로를 남긴다.
+**게이트 판정 (S0)**: 어댑터 파일 `scripts/lib/f4-app-server-completion.mjs`가 있어야 T-06을 시도할 수 있다. 어댑터가 있어도 실제 알림의 필드 경로(`TURN_COMPLETED_FIELDS`: `params.threadId`, `params.turn.id`, `params.turn.status`)가 실행 환경의 캡처와 맞는지 먼저 확인한다. 기준 형태는 11.2의 캡처 원문이며 `scripts/test-f4-app-server-completion.mjs`의 `CAPTURED`에 고정돼 있다. 캡처가 이 경로와 다르면 T-06을 **NOT_RUN**으로 기록하고 `TURN_COMPLETED_FIELDS`만 고친다. 나머지 Writer·Checkpoint·잠금 검증은 드라이버(S5~S8)로 수행할 수 있다. 실행 기록에는 어댑터 PR의 SHA와 파일 경로를 남긴다.
 
 ---
 
@@ -132,8 +132,8 @@ grep -rln 'source: "app-server"' scripts
 ```
 
 - 기대 (어댑터 PR 이후): `turn/completed`는 `scripts/lib/f4-app-server-completion.mjs`에 나온다. `source: "app-server"`는 그 어댑터가 만든다. 두 grep 결과에 이 파일이 보여야 한다.
-- 판정: 어댑터 파일이 없으면 T-06(App Server 구동) = **NOT_RUN**. 드라이버 기반 검증(S1~S8)은 계속 진행한다. 어댑터가 있어도 실제 payload 확인 전에는 T-06을 PASS로 바꾸지 않는다.
-- 어댑터 단위 검증: `make test-f4-app-server-completion` (fake 알림으로 필드 매핑·중복·거부만 확인한다. 실제 App Server 증거가 아니다).
+- 판정: 어댑터 파일이 없으면 T-06(App Server 구동) = **NOT_RUN**. 드라이버 기반 검증(S1~S8)은 계속 진행한다. 어댑터가 있어도 실제 App Server 알림이 체인을 구동하기 전에는 T-06을 PASS로 바꾸지 않는다. 조립한 알림으로 돌린 결과는 **조립 이벤트 PASS**(fixture PASS)로 적는다.
+- 어댑터 단위 검증: `make test-f4-app-server-completion` (조립 알림과 11.2 캡처 원문 픽스처로 필드 매핑·중복·거부만 확인한다. 실제 App Server 구동 증거가 아니다).
 - 어댑터 파일 경로와 SHA를 `env.txt`에 추가한다.
 
 ### S1. 전제 확인
@@ -146,7 +146,7 @@ node -e "import('$REPO/scripts/lib/f4-auto-continue.mjs').then(m => console.log(
 node -e "import('$REPO/scripts/lib/cross-runtime-codex-runner.mjs').then(m => console.log(Object.keys(m)))"
 ```
 
-- 기대: 첫 두 줄 SHA 일치. 모듈 import 결과에 `createContinuationLedger`, `createF4AutoContinue`, `runCodexRequest`, `releaseWriterLock`, `ownerApprovalDigest`가 있다.
+- 기대: 첫 두 줄 SHA 일치. `f4-auto-continue.mjs` import 결과에 `createContinuationLedger`, `createF4AutoContinue`가, `cross-runtime-codex-runner.mjs` import 결과에 `runCodexRequest`, `releaseWriterLock`, `ownerApprovalDigest`가 있다.
 - import 실패 시 중단 (환경 문제이므로 재시도하지 않고 기록).
 
 ### S2. 사전 시험 (회귀 확인)
@@ -243,21 +243,21 @@ const out = {};
 // S5: A를 Writer로 dispatch. 반환된 cli-runner completion은 일부러 넘기지 않는다 (App Server 경로 시험).
 out.S5 = await engine.dispatch("A", checkpoint);
 out.S5_runnerCalls = runnerCalls.length;
-// 실제 threadId는 Codex 실행 결과에서 얻는다 (미확인). 여기서 dispatch 시점에 매핑을 기록한다.
+// threadId와 turn.id는 Codex 실행 결과에서 얻는다 (실행 시 확인). 여기서 dispatch 시점에 매핑을 기록한다.
 const threadMap = new Map([[NATIVE_THREAD_A, { taskId: "A", attemptId: out.S5.attemptId,
-  sourceRevision: out.S5.sourceRevision, turnId: NATIVE_TURN_A }]]); // NATIVE_THREAD_A / NATIVE_TURN_A: 미확인 — 실행 기록에서 가져온다. turnId 없으면 UNKNOWN_TURN
+  sourceRevision: out.S5.sourceRevision, turnId: NATIVE_TURN_A }]]); // NATIVE_THREAD_A = params.threadId, NATIVE_TURN_A = params.turn.id (실행 기록에서 가져온다). turnId가 없으면 UNKNOWN_TURN
 
 // S6: App Server turn/completed 알림을 어댑터로 넘긴다. 필드 경로는 미확인 (TURN_COMPLETED_FIELDS 참고).
 // lookupAttempt는 S5 dispatch 직후 기록한 threadId -> {taskId, attemptId, sourceRevision, turnId} 매핑을 읽어야 한다. turnId가 다른 turn/completed는 TURN_MISMATCH로 거부된다.
 const adapter = createAppServerCompletionAdapter({ autoContinue: engine,
   lookupAttempt: async ({ threadId }) => threadMap.get(threadId) ?? null });
-const notification = JSON.parse(capturedTurnCompletedLine); // WSL에서 캡처한 실제 알림 한 줄 (미확인 payload)
+const notification = { method: "turn/completed", params: { threadId: NATIVE_THREAD_A, turn: { id: NATIVE_TURN_A, status: "completed" } } }; // 조립 알림. 필드 형태는 11.2 캡처와 같다. status는 exec 결과로 정하고, 결과는 조립 이벤트 PASS로 기록한다
 out.S6 = await adapter.handleNotification(notification);
 out.S6_runnerCalls = runnerCalls.length;
 
-// S7: 같은 이벤트 재전달 → DUPLICATE_EVENT 기대, runner 호출 증가 없어야 함.
+// S7: 같은 이벤트 재전달 → out.S7_dup.status=FORWARDED, out.S7_dup.result.steps[0]은 { status: "IGNORED", code: "DUPLICATE_EVENT" }. runner 호출 증가 없어야 함.
 out.S7_dup = await adapter.handleNotification(notification);
-// S7b: 동기 cli completion을 뒤늦게 넘김 → Attempt A는 이미 COMPLETED → STALE_CALLBACK 기대.
+// S7b: 동기 cli completion을 뒤늦게 넘김 → Attempt A는 이미 COMPLETED → out.S7b_cli.steps[0]은 { status: "REJECTED", code: "STALE_CALLBACK" } 기대.
 out.S7b_cli = out.S5.completion ? await engine.onCompletion(out.S5.completion) : null;
 out.runnerCallsFinal = runnerCalls.length;
 
@@ -265,18 +265,20 @@ fs.writeFileSync(`${RUN_DIR}/driver-out.json`, JSON.stringify(out, null, 2));
 console.log(JSON.stringify(out, null, 2));
 ```
 
-- 주의: 이 드라이버는 **S5에서 A를 Codex로 한 번 실행**한다. 실행 전 `prompt-A.txt`, `approvals.json`(A·B 승인)을 준비한다. B의 revision은 4.4 설계 주의에 따라 A 결과 뒤에 채운다.
-- `out.S6`의 `steps` 중 두 번째 단계가 B 디스패치다. B의 cli completion은 같은 호출 안에서 자동 처리된다 (`onCompletion`의 루프). 그래서 B의 App Server 이벤트가 따로 오지 않아도 체인이 끝난다.
+- 주의: 이 드라이버는 **S5에서 A를 Codex로 한 번 실행**한다. 실행 전 `prompt-A.txt`, `approvals.json`(A 승인만)을 준비한다. B 승인은 4.4에 따라 A 결과 뒤에 Owner가 추가하며, 추가 전에는 B가 `OWNER_APPROVAL_REQUIRED`로 멈춘다.
+- 결과 경로: `out.S6`은 어댑터 결과(`status`, `eventId`, `taskId`, `attemptId`, `result`)이고, 엔진 결과는 `out.S6.result.steps`다. B 디스패치 결과는 `out.S6.result.steps[0].dispatched`에 있다. approval-B가 없으면 `dispatched`는 `{ status: "STOPPED", code: "OWNER_APPROVAL_REQUIRED" }`이고 steps는 1개다. B가 `SUCCEEDED`로 끝났을 때만 `chainFrom`이 B의 cli completion을 같은 호출 안에서 처리해 `steps[1]`이 생긴다.
 
 ### S6. 실행 순서 요약
 
 | 순서 | 명령 | 기대 결과 | 기대 runner 누적 호출 |
 |---|---|---|---|
 | 6-1 | `WT=$WT RUN_DIR=$RUN_DIR APPROVALS=$RUN_DIR/approvals.json XDG_STATE_HOME=$XDG_STATE_HOME node "$HOME/f4-wsl-run/drive.mjs"` | S5: `status=DISPATCHED`, A `attemptId` 존재 | 1 |
-| 6-2 | (같은 실행 안) S6 | `status=CONTINUED`, 내부 `dispatched.status=DISPATCHED`(B). steps 끝에 B cli completion 처리 결과가 있다 | 2 |
-| 6-3 | (같은 실행 안) S7 | `DUPLICATE_EVENT` | 2 (변화 없음) |
-| 6-4 | (같은 실행 안) S7b | `STALE_CALLBACK` | 2 (변화 없음) |
+| 6-2 | (같은 실행 안) S6, approval-B 미기록 | 어댑터 `status=FORWARDED`, `result.steps[0].status=CONTINUED`, `result.steps[0].dispatched` = `{ status: "STOPPED", code: "OWNER_APPROVAL_REQUIRED" }`. B Attempt는 `BLOCKED`(code `OWNER_APPROVAL_REQUIRED`) | 1 (B는 Codex 호출 전 멈춤) |
+| 6-3 | (같은 실행 안) S7 | 어댑터 `status=FORWARDED`, `result.steps[0]` = `{ status: "IGNORED", code: "DUPLICATE_EVENT" }` | 변화 없음 |
+| 6-4 | (같은 실행 안) S7b | `steps[0]` = `{ status: "REJECTED", code: "STALE_CALLBACK" }` | 변화 없음 |
+| 6-5 | 6-2 뒤 Owner가 approval-B 기록 → S6b (아래) | `dispatch("B")` = `DISPATCHED`. B cli completion을 `onCompletion`에 넘기면 `steps[1]`이 `GOAL_DONE` 또는 `STOPPED`+code | 2 |
 
+- S6b (6-5): approval-B를 Owner가 기록한 뒤 같은 엔진 인스턴스에서 `engine.dispatch("B", checkpoint)`를 호출한다. `checkpoint`는 `checkpointStore.readCheckpoint({ objectiveId })`의 `value`다. 반환된 `completion`(`source: "cli-runner"`, `eventId` = `cli:<attemptId>`)을 `engine.onCompletion(completion)`에 넘긴다. 이 두 호출은 드라이버에 추가해야 한다. 자동 체인이 아니라 Owner 승인 뒤의 명시 호출이며, A가 `COMPLETED`이므로 `NOT_AFTER_COMPLETION` 검사는 통과한다.
 - 실행 명령 예:
 
 ```bash
@@ -291,8 +293,9 @@ echo "exit=${PIPESTATUS[0]}"
 
 B의 App Server `turn/completed`가 뒤늦게 도착한 상황을 가정한다. 드라이버에서 S6의 결과를 이용해 다음을 한 번 더 실행한다.
 
-- 기대: B의 Attempt는 이미 `COMPLETED`이므로 `STALE_CALLBACK`. runner 호출 증가 없음.
-- 이 단계가 `CONTINUED`를 내면 이중 진행이므로 **즉시 중단**한다 (5장).
+- 실행 시점: B가 6-5에서 `COMPLETED`가 된 뒤에 실행한다.
+- 기대: 어댑터 `status=FORWARDED`, `result.steps[0]` = `{ status: "REJECTED", code: "STALE_CALLBACK" }`. runner 호출 증가 없음. 이 검증에는 B의 `threadId`·`turn.id`가 `threadMap`에 기록돼 있어야 한다. 기록이 없으면 `UNKNOWN_THREAD`로 거부되어 STALE_CALLBACK 검증이 되지 않는다.
+- 이 단계가 `result.steps[0].status`로 `CONTINUED`를 내면 이중 진행이므로 **즉시 중단**한다 (5장).
 
 ### S8. 정리 전 최종 상태 수집 (읽기 전용)
 
@@ -312,11 +315,11 @@ cat "$XDG_STATE_HOME/oh-my-ai/f4-continue/attempt-B.json"; echo
 ```
 
 - 기대:
-  - `attempt-A.json`: `state: "COMPLETED"`, `sourceRevision`이 S5 값과 같음
-  - `attempt-B.json`: `state: "COMPLETED"` (cli completion 자동 처리). 드라이버가 B를 `SUCCEEDED`로 받았을 때만
+  - `attempt-A.json`: `state: "COMPLETED"`, `sourceRevision`이 S5 값과 같고, App Server 경로로 완료했다면 `completedBy`가 `app-server:<threadId>:<turnId>`다
+  - `attempt-B.json`: `state: "COMPLETED"` (6-5의 B cli completion을 `onCompletion`으로 처리했을 때). B가 `SUCCEEDED`로 받았을 때만
   - `writer-locks/`: `task-A.lock`, `task-B.lock`, `worktree-*.lock`이 **없다**. `audit.log`도 없어야 한다 (수동 해제를 하지 않았다는 뜻)
   - 원격 ref 불변, 메인 체크아웃 HEAD = `RUN_SHA`
-- 이벤트 파일 이름 확인: `printf '%s' 'app-server:turn-A-1' | sha256sum`으로 key의 해시를 구해 `event-<해시>.json`이 있는지 본다. 기대: `state`가 `CONTINUED`, 중복 키(`app-server:turn-A-1`)는 한 파일만 있다.
+- 이벤트 파일 이름 확인: key는 `app-server:<threadId>:<turnId>`다 (어댑터의 `eventId`가 `${threadId}:${turnId}`이고, 원장 key는 `${source}:${eventId}`). 예: `printf '%s' 'app-server:<threadId>:<turnId>' | sha256sum`으로 해시를 구해 `event-<해시>.json`이 있는지 본다. 기대: `state`가 `CONTINUED`이고 `next`에 B의 `taskId`·`attemptId`가 있다. 같은 key의 중복 전달은 새 파일을 만들지 않는다.
 - `cli-runner:cli:<A attemptId>` 키 파일은 S7b의 `REJECTED_STALE`로 남는다.
 
 ### S9. 결과 기록
@@ -329,8 +332,8 @@ cat "$XDG_STATE_HOME/oh-my-ai/f4-continue/attempt-B.json"; echo
 
 | 증거 | 위치 | 기대 값 | 판정에 쓰는 방식 |
 |---|---|---|---|
-| 이벤트 원장 | `$XDG_STATE_HOME/oh-my-ai/f4-continue/event-<sha256(key)>.json` | `app-server:turn-A-1` → `CONTINUED`, 동일 key 재전달은 새 파일 없음 | 파일 수와 `state` |
-| Attempt A | `.../f4-continue/attempt-A.json` | `COMPLETED`, sourceRevision = S5 | 상태 전이 |
+| 이벤트 원장 | `$XDG_STATE_HOME/oh-my-ai/f4-continue/event-<sha256(key)>.json` | `app-server:<threadId>:<turnId>` → `CONTINUED`, 동일 key 재전달은 새 파일 없음 | 파일 수와 `state` |
+| Attempt A | `.../f4-continue/attempt-A.json` | `COMPLETED`, sourceRevision = S5, App Server 완료면 `completedBy` = App Server key | 상태 전이 |
 | Attempt B | `.../f4-continue/attempt-B.json` | `COMPLETED` (또는 runner 결과에 따른 `FAILED`/`BLOCKED`) | 상태 전이 |
 | Checkpoint revision | checkpointStore readback (미확인 — 실행 시 확인) | `REV_0` → `REV_0 + 1` (A 저장 1회). B 저장은 cli completion 처리로 1회 더 가능 | 저장 횟수 = revision 증가 횟수 |
 | Writer 잠금 | `$XDG_STATE_HOME/oh-my-ai/writer-locks/` | 실행 후 `task-*.lock`, `worktree-*.lock` 없음. `audit.log` 없음 | `ls` 결과 |
@@ -356,15 +359,15 @@ cat "$XDG_STATE_HOME/oh-my-ai/f4-continue/attempt-B.json"; echo
 
 ### 4.3 체크포인트 저장 순서
 
-`advance()`는 Checkpoint를 저장한 뒤에야 B를 디스패치한다. 저장 후 디스패치 전 프로세스가 죽으면 B는 `DISPATCHED`로 남지 않고 시작되지 않은 상태가 된다. 이 경우 `resume()`이 B를 복구하지 않으므로 사람이 확인해야 한다 (계약 118~121행).
+`advance()`는 Checkpoint를 저장한 뒤에야 B를 디스패치한다. 저장 후 디스패치 전에 프로세스가 죽으면 A의 event 원장은 `SAVED`로 남고 B Attempt는 아직 없다. 이때 같은 event로 `resume()`을 호출하면 `resumeLocked`가 `SAVED` 상태를 이어받아 B를 디스패치한다. B Attempt가 이미 `STARTING`이면 `RECOVERY_REQUIRED`로 멈춘다. 따라서 이 복구는 자동으로 일어나지 않고 operator가 `resume()`을 호출해야 한다 (계약 118~121행 확인은 실행 전 필요).
 
 ### 4.4 B 승인 revision과 Owner 승인의 바인딩 (중요)
 
-`runCodexWriter`는 `preHead === ownerApproval.revision`을 요구한다. B를 실행하려면 B 승인의 revision이 **A 실행 뒤의 HEAD**여야 한다. 그런데 `buildRequest`는 드라이버가 채우는 함수이고, 모듈은 revision이 Owner가 승인한 값인지 검사하지 않는다. 따라서 드라이버가 현재 HEAD를 그대로 넣으면 Owner 승인 없이 B가 실행된다.
+`runCodexWriter`는 `preHead === ownerApproval.revision`을 요구한다. B를 실행하려면 B 승인의 revision이 **A 실행 뒤의 HEAD**여야 한다. 그런데 모듈은 `readOwnerApproval`이 돌려준 기록만 근거로 쓰고(`buildRequest`가 만든 승인은 `OWNER_APPROVAL_MISMATCH`로 거부), 그 기록의 revision이 현재 worktree HEAD와 다르면 `OWNER_APPROVAL_STALE`로 막는다. 모듈은 기록을 누가 썼는지는 검증하지 않는다. 따라서 approval-B를 현재 HEAD 값으로 자동 생성하는 스크립트가 있으면 Owner 승인 없이 B가 실행된다.
 
 - 이 런북의 규칙: B의 `approval-B.json`은 A 결과를 본 뒤 Owner(또는 Owner가 지정한 주체)가 revision을 확인하고 승인한 파일만 쓴다. 드라이버가 HEAD에서 자동으로 만들지 않는다.
 - 실행 결과에 "B의 revision이 Owner 승인 값과 같은가"를 별도 항목으로 기록한다.
-- 이 불일치를 설계 결함으로 보고할지는 Owner가 결정한다 (추천: `buildRequest`에서 승인 revision과 현재 HEAD가 다르면 `STOPPED`로 막는 검사를 후속 PR로 추가).
+- revision과 HEAD의 불일치 검사는 현재 코드에 있다(`OWNER_APPROVAL_STALE`). 남은 위험은 승인 기록의 작성자 검증이다. 이를 설계 결함으로 볼지는 Owner가 결정한다 (추천: 승인 기록을 Owner가 직접 남기는 절차를 계약에 명시하고, 기록 주체를 남기는 후속 PR을 검토).
 
 ### 4.5 A 커밋 여부
 
@@ -391,7 +394,7 @@ Writer는 실행 전 worktree가 깨끗해야 하고(`WRITER_WORKTREE_DIRTY`), B
 | `REVISION_MISMATCH`, `WRITER_WORKTREE_DIRTY` | `runCodexWriter` | 전제 미충족. 기록 후 중단 |
 | `OWNER_APPROVAL_MISMATCH` | `runCodexWriter` | 승인 파일 변경 또는 digest 오류. 승인부터 다시 |
 | `USAGE_UNKNOWN`, 사용량 게이트 BLOCKED | `runCodex` | 자동 재시도 금지 |
-| `FAILED`, `BLOCKED`(기타 코드) | `dispatch` | Attempt 기록 후 `STOPPED`. 같은 revision으로 재dispatch하지 않는다 |
+| runner `FAILED` → `RUNNER_FAILED`, runner `BLOCKED`(승인·Writer 충돌 외) → `RUNNER_BLOCKED`(`runnerCode` 보존) | `dispatch` | Attempt를 `FAILED`/`BLOCKED`로 기록 후 `STOPPED`. 자동 체인은 재dispatch하지 않는다. 명시 dispatch도 같은 `sourceRevision`이면 재시도하지 않는다 |
 | runner 호출 수 ≠ 2 (S6 이후 기준) | 드라이버 | 즉시 중단. 예상 밖 호출 원인 기록 |
 | B가 `CONTINUED` 결과를 두 번 이상 냄 | S7/S7b | 이중 진행. 즉시 중단 |
 | 메인 체크아웃 HEAD 또는 status 변화 | S8 | 즉시 중단. 이 런북 밖의 변경이므로 원인 확인 |
@@ -419,19 +422,19 @@ runner 호출 수:        <>
 | T-03 | 임시 worktree가 linked이고 detached HEAD = RUN_SHA | 두 git-dir 경로 다름 | | |
 | T-04 | A 실행 (`dispatch`), Writer 성공, 커밋 생성 | `attempt-A` DISPATCHED, runner 1회, 커밋 있음 | | |
 | T-05 | A의 cli completion 미전달 상태에서 대기 | `attempt-A`가 DISPATCHED로 유지 | | |
-| T-06 | App Server `turn/completed` 이벤트로 A 완료 (**어댑터 필요, S0 게이트**) | `CONTINUED`, B 디스패치 | | NOT_RUN 가능 |
+| T-06 | App Server `turn/completed` 이벤트로 A 완료 (**어댑터 필요, S0 게이트**) | `steps[0].status=CONTINUED`, B dispatch 결과 기록 (승인 전이면 `OWNER_APPROVAL_REQUIRED`) | | NOT_RUN 가능. 조립 이벤트면 판정은 `조립 이벤트 PASS` |
 | T-07 | B 승인 revision = A 결과 뒤 HEAD (Owner 승인) | 일치, 승인 기록 있음 | | |
 | T-08 | B 자동 실행 및 B cli completion 자동 처리 | `attempt-B` COMPLETED, runner 누적 2회 | | |
 | T-09 | Checkpoint revision 1회 증가 (A 저장) | `REV_0 + 1` 이상 (B 저장 포함 시 최종 기록) | | 미확인 — store 구현 |
-| T-10 | 같은 App Server 이벤트 재전달 | DUPLICATE_EVENT, runner 증가 없음 | | |
-| T-11 | 동기 cli completion 뒤늦게 전달 | STALE_CALLBACK, runner 증가 없음 | | |
-| T-12 | B의 늦은 App Server 이벤트 | STALE_CALLBACK | | |
+| T-10 | 같은 App Server 이벤트 재전달 | 어댑터 `status=FORWARDED`, `result.steps[0]` = IGNORED / DUPLICATE_EVENT, runner 증가 없음 | | |
+| T-11 | 동기 cli completion 뒤늦게 전달 | `steps[0]` = REJECTED / STALE_CALLBACK, runner 증가 없음 | | |
+| T-12 | B의 늦은 App Server 이벤트 (B의 `threadId`·`turn.id`를 기록한 뒤) | `result.steps[0]` = REJECTED / STALE_CALLBACK | | |
 | T-13 | writer-locks 해제 상태 | task/worktree lock 없음, audit.log 없음 | | |
 | T-14 | 원격 ref 불변 | remote-before = remote-after | | NOT_RUN 가능 (네트워크) |
 | T-15 | scope 밖 파일 없음 | diff 파일이 scope 안 | | |
 | T-16 | 메인 체크아웃 불변 | HEAD = RUN_SHA | | |
 
-- 판정 규칙: 기대 결과와 일치하면 PASS, 다르면 FAIL, 실행하지 못했거나 증거를 얻지 못하면 NOT_RUN. 전제 미충족(예: A 미커밋으로 B 차단)은 FAIL이 아니라 "전제 미충족"으로 따로 적는다. UNKNOWN은 PASS로 바꾸지 않는다.
+- 판정 규칙: 기대 결과와 일치하면 PASS, 다르면 FAIL, 실행하지 못했거나 증거를 얻지 못하면 NOT_RUN. (조립 이벤트·수동 resume·수동 기록 승인으로 얻은 결과는 PASS가 아니라 '조립 이벤트 PASS', '수동 resume PASS', '수동 기록 승인 PASS'처럼 경로를 붙여 적는다. '실제 연속 실행 PASS'는 실제 App Server 알림이 사람의 개입 없이 체인을 구동한 경우에만 쓴다.) 전제 미충족(예: A 미커밋으로 B 차단)은 FAIL이 아니라 "전제 미충족"으로 따로 적는다. UNKNOWN은 PASS로 바꾸지 않는다.
 - 최종 요약 한 줄: `완료 N건 / 실패 N건 / 미실행 N건 / Owner 결정 필요 N건`을 쓰고, FAIL과 NOT_RUN 항목은 근거와 함께 적는다.
 
 ---
@@ -441,7 +444,7 @@ runner 호출 수:        <>
 | # | 항목 | 확인 방법 |
 |---|---|---|
 | U-1 | App Server `turn/completed`를 F4 이벤트로 바꾸는 어댑터는 `scripts/lib/f4-app-server-completion.mjs`로 추가됐다. 아직 미확인: 이를 구동하는 JSON-RPC 읽기 루프(저장소 밖), 그리고 threadId→Attempt 매핑을 dispatch 때 기록하는 주체 | S0 grep. 구동 주체가 없으면 T-06 NOT_RUN |
-| U-2 | `turn/completed` **형태는 스키마로 확인**(codex-cli 0.172.0, `codex app-server generate-json-schema` → `v2/TurnCompletedNotification.json`): `params.threadId`(필수), `params.turn.id`(필수), `params.turn.status` ∈ `completed`/`interrupted`/`failed`/`inProgress`. 어댑터는 `inProgress`·미지 값을 완료로 보지 않는다. **실제 캡처 원문은 미확인**(11장, 키 반영 실패) | WSL 또는 키가 반영된 클라우드에서 `turn/completed` 한 건을 캡처해 스키마와 대조 |
+| U-2 | `turn/completed` **형태는 스키마로 확인**(codex-cli 0.172.0, `codex app-server generate-json-schema` → `v2/TurnCompletedNotification.json`): `params.threadId`(필수), `params.turn.id`(필수), `params.turn.status` ∈ `completed`/`interrupted`/`failed`/`inProgress`. 어댑터는 `inProgress`·미지 값을 완료로 보지 않는다. 실제 캡처는 11.2에서 `completed`·`failed` 2건을 확보했다(`interrupted` 미캡처). | `interrupted` 알림을 캡처해 스키마·어댑터 처리와 대조 |
 | U-3 | `codex login status` READY 판정 문자열 (`classifyLoginStatus`) | `scripts/lib/cross-runtime-codex-exec.mjs`에서 확인 후 기록 |
 | U-4 | 실행 Codex 버전과 저장소 문서 버전(0.142.0~0.159.2) 호환성 | `codex --version` 기록만. 호환성 판단은 미확인 |
 | U-5 | `CODEX_HOME` 격리 가능 여부 (Writer 기본값은 `~/.codex`) | 실행 전 설정 방법 확인 |
@@ -584,7 +587,7 @@ git -C "$REPO" worktree list                  # 기대: $WT 없음
 | 3. `make test-f4-auto-continue / source-observer / approval-gate / app-server-completion` | PASS | 7 / 15 / 6 / 9 passed (`test-cross-runtime-codex-writer` 39 passed) |
 
 설계상 확인된 사항 (실행 전 판단, 다음 실행에 반영):
-- A의 App Server 알림은 실제로 생기지 않는다. Writer는 `codex exec`로 돌기 때문에 `turn/completed`가 나오지 않는다. 드라이버는 A의 실제 exec 결과(threadId, turnId)를 캡처한 알림 형태에 넣어 조립한다. 따라서 T-06은 "형태는 실제, 이벤트는 조립"으로 기록하고, 완전한 PASS로 적지 않는다.
+- A의 App Server 알림은 실제로 생기지 않는다. Writer는 `codex exec`로 돌기 때문에 `turn/completed`가 나오지 않는다. 드라이버는 A의 실제 exec 결과(threadId, turnId)를 캡처한 알림 형태에 넣어 조립한다. 따라서 T-06은 "조립 이벤트 PASS (fixture PASS)"로 기록한다. 형태는 실제 캡처와 같지만 실제 App Server 알림이 구동한 것이 아니다.
 - B 승인(`approval-B.json`)은 A 실행 후 HEAD가 정해져야 만들 수 있다. 드라이버는 1단계(A → 알림 → B는 `OWNER_APPROVAL_REQUIRED` 기대)와 2단계(승인 기록 → B dispatch)로 나뉜다.
 - 더미 reader: Jira 대신 worktree HEAD에 `f4-sandbox/<id>.txt`가 커밋됐는지로 DONE을 판정한다. URI는 Jira 형식 라벨만 사용한다.
 
@@ -592,7 +595,7 @@ git -C "$REPO" worktree list                  # 기대: $WT 없음
 
 ### 11.3 상한 예외 승인 후 실제 A→B (2026-12-02, 3회차)
 
-결론: **A와 B가 실제 Codex Writer로 실행됐고, A 완료 알림 → B 선택 → Owner 승인 게이트 → B 실행 → 목표 완료(`GOAL_DONE`)까지 엔진이 설계대로 이어졌다.** 다만 Writer는 샌드박스 제약으로 커밋을 만들지 못한다. 그래서 각 단계 사이에 Main이 변경을 확인하고 임시 worktree에만 커밋한 뒤 `resume`으로 이어 갔다. 자동으로 끝까지 이어진 것은 아니다.
+결론: **A와 B는 실제 Codex Writer로 실행됐다. 그러나 A 완료 알림은 실제 exec 결과로 조립한 `turn/completed`이고(조립 이벤트), Writer는 샌드박스 제약으로 커밋을 만들지 못했다. 그래서 Main이 A와 B 사이에 임시 worktree에 커밋하고 `resume`과 승인 기록을 수동으로 처리했다. 목표 완료(`GOAL_DONE`)도 이 수동 경로로 도달했다. 엔진의 A→B 전이·중복 거부·stale 거부가 설계대로 동작했다는 조립 이벤트·수동 resume 수준의 증거이며, 실제 App Server 알림이 무인으로 A→B를 이어 간 증거가 아니다.**
 
 - Owner가 이번 시험에 한해 사용량 상한 예외(`ownerUsageException`)를 승인했다(주간 88%). 모델 `gpt-5.6-luna`, effort `low`
 - Codex 호출: A 1회, B 1회, 총 2회. 각 약 88.8k 입력 토큰(캐시 약 76k), 출력 약 590 토큰
@@ -601,13 +604,13 @@ git -C "$REPO" worktree list                  # 기대: $WT 없음
 |---|---|---|---|
 | T-04 | A 실행 | `SUCCEEDED`, 파일 생성. **커밋 실패**: linked worktree의 외부 git 디렉터리(`index.lock`)가 샌드박스에서 읽기 전용. preHead = postHead = `ce5f362` | 전제 미충족 (예상, 4.5) |
 | T-05 | cli completion 미전달 | attempt-A가 `DISPATCHED`로 유지됨 | PASS |
-| T-06 | App Server 알림으로 A 완료 | 조립한 `turn/completed`(실제 threadId·turnId) → attempt-A `COMPLETED`. 미커밋이라 `COMPLETION_NOT_CONFIRMED_BY_SOURCE`로 멈춤. Main 커밋(`b3d4573`) 뒤 `resume` → `CONTINUED`, next=B | PASS (이벤트는 조립) |
-| T-07 | B 승인 게이트 | 승인 없음 → `OWNER_APPROVAL_REQUIRED`, Codex 호출 증가 없음. `approval-B.json`(revision `b3d4573`, 시험 지시를 위임 근거로 Main이 기록) 뒤 재dispatch 허용 | PASS |
-| T-08 | B 실행 | `SUCCEEDED`, 커밋 실패(A와 같은 원인). Main 커밋(`306b744`) 뒤 cli completion을 `resume` → `GOAL_DONE`. attempt-B `COMPLETED` | PASS (Main 커밋 개입) |
-| T-09 | 체크포인트 revision | 1 → 2 (A) → 3 (B). 최종 inventory A:DONE, B:DONE, `goalDoneEligible: true` | PASS |
-| T-10 | 같은 A 알림 재전달 | `DUPLICATE_EVENT`, 호출 증가 없음 | PASS |
-| T-11 | 늦은 A cli completion | `STALE_CALLBACK` (`REJECTED_STALE`) | PASS |
-| T-12 | 늦은 B App Server 알림 | `STALE_CALLBACK` (`REJECTED_STALE`) | PASS |
+| T-06 | App Server 알림으로 A 완료 | 조립한 `turn/completed`(실제 threadId·turnId) → attempt-A `COMPLETED`. 미커밋이라 `COMPLETION_NOT_CONFIRMED_BY_SOURCE`로 멈춤. Main 커밋(`b3d4573`) 뒤 수동 `resume` → `CONTINUED`, next=B | 조립 이벤트 PASS (fixture PASS). 실제 App Server 알림이 구동하지 않음 |
+| T-07 | B 승인 게이트 | 승인 없음 → `OWNER_APPROVAL_REQUIRED`, Codex 호출 증가 없음. `approval-B.json`(revision `b3d4573`, 시험 지시를 위임 근거로 Main이 기록) 뒤 재dispatch 허용 | 수동 기록 승인 PASS (Owner 아닌 Main 기록) |
+| T-08 | B 실행 | `SUCCEEDED`, 커밋 실패(A와 같은 원인). Main 커밋(`306b744`) 뒤 cli completion을 `resume` → `GOAL_DONE`. attempt-B `COMPLETED` | 수동 resume PASS (Main 커밋·resume 개입) |
+| T-09 | 체크포인트 revision | 1 → 2 (A) → 3 (B). 최종 inventory A:DONE, B:DONE, `goalDoneEligible: true` | PASS (수동 resume 경로 포함) |
+| T-10 | 같은 A 알림 재전달 | `DUPLICATE_EVENT`, 호출 증가 없음 | 조립 이벤트 PASS (fixture PASS) |
+| T-11 | 늦은 A cli completion | `STALE_CALLBACK` (`REJECTED_STALE`) | 조립 이벤트 PASS (fixture PASS) |
+| T-12 | 늦은 B App Server 알림 | `STALE_CALLBACK` (`REJECTED_STALE`) | 조립 이벤트 PASS (fixture PASS) |
 | T-13 | writer-locks | 실행 후 비어 있음, `audit.log` 없음 | PASS |
 | T-14 | 원격 ref | Writer 자체의 실행 전후 원격 비교 통과(`WRITER_REMOTE_CHANGED` 없음). 시험 커밋 `b3d4573`·`306b744`는 원격에 없음. 하루 전 기준선과의 전체 diff는 다른 세션의 push가 섞여 판정에 쓰지 않음 | PASS |
 | T-15 | scope | 변경 파일: `f4-sandbox/A.txt`, `f4-sandbox/B.txt`만 | PASS |
