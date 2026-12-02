@@ -180,6 +180,19 @@ test("fallback model",
     outcome({ effective: extractEffectiveSettings(fixture("rollout-sol-fallback.jsonl")) }), "MODEL_MISMATCH"));
 test("windows cwd normalization", () => assert.equal(outcome({ platform: "win32", requested: { ...requested,
   cwd: "C:\\Work\\Repo\\" }, effective: { ...effective, cwd: "c:/work/repo" } }).status, "SUCCEEDED"));
+test("malformed rollout cannot establish success", () => expectIndeterminate(outcome({
+  effective: extractEffectiveSettings(fixture("rollout-terra-low.jsonl") + "\n{broken"),
+}), "MALFORMED_OUTPUT"));
+test("terminal before thread is not success", () => expectIndeterminate(outcome({
+  events: summarizeExecEvents([completed, started].join("\n")),
+}), "NO_TERMINAL_EVENT"));
+test("error conflicting with completion is not success", () => expectIndeterminate(outcome({
+  events: summarizeExecEvents([started, JSON.stringify({type: "error", message: "failed"}), completed].join("\n")),
+}), "NO_TERMINAL_EVENT"));
+test("posix backslash is a literal path character", () => expectIndeterminate(outcome({
+  platform: "linux", requested: { ...requested, cwd: "/synthetic/worktree" },
+  effective: { ...effective, cwd: "/synthetic\\worktree" },
+}), "CWD_MISMATCH"));
 test("missing events", () => expectIndeterminate(outcome({ events: undefined }), "NO_TERMINAL_EVENT"));
 test("timeout", () => expectIndeterminate(outcome({ timedOut: true }), "TIMEOUT"));
 test("unknown exit", () => expectIndeterminate(outcome({ exitCode: null }), "EXIT_UNKNOWN"));
