@@ -1,0 +1,43 @@
+name: Baseline all tests
+
+# RPL-200: 경로 필터 없이 모든 PR과 master push에서 scripts/test-* 전체를 실행한다.
+# 새 재현 테스트가 workflow 등록 누락으로 영영 돌지 않는 상태를 막는다.
+# 제외는 scripts/ci/test-exclusions.txt 에만 사유와 함께 기록한다.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: baseline-all-tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  run-all-tests:
+    name: All scripts/test-* on Node 22
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out the exact source head
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Install ripgrep used by jira and skill fixtures
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep && rg --version | head -1
+      - name: Install the pinned YAML parser used by fixtures
+        run: npm ci --prefix .github/ci/yaml --ignore-scripts --no-audit --no-fund
+      - name: Run runner self-test and every discovered test
+        env:
+          # test-f4-rpl95 requires the RPL-95 storage module path (same wiring as f4-native-runtime-node22.yml).
+          F4_RPL95_USER_LOCAL_STATE_MODULE: ${{ github.workspace }}/scripts/lib/user-local-state.mjs
+        run: node scripts/ci/run-all-tests.mjs --timeout 300
