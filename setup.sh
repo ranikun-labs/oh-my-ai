@@ -285,11 +285,13 @@ install_runtime_hooks() {
   fi
 }
 
-install_work_start_skill() {
-  runtime="$1"
-  dest="$2"
-  source="$(resolve_skill_source work-start 2>/dev/null)" || source=""
-  label="$runtime work-start skill"
+# 저장소 Skill 하나를 런타임 Skill 경로에 개별 링크한다(work-start, work-assignment 공용). 기존 파일은 덮어쓰지 않는다.
+install_repo_skill_link() {
+  skill="$1"
+  runtime="$2"
+  dest="$3"
+  source="$(resolve_skill_source "$skill" 2>/dev/null)" || source=""
+  label="$runtime $skill skill"
   if [ ! -f "$source/SKILL.md" ]; then
     say "incomplete: $label source missing or not resolvable by skill-discovery"
     INSTALL_FAILURE=1
@@ -299,7 +301,7 @@ install_work_start_skill() {
     say "ok: $label already managed"
     return 0
   fi
-  if is_stale_source_link "$dest" work-start "$source"; then
+  if is_stale_source_link "$dest" "$skill" "$source"; then
     say "stale-source: $label was $(readlink "$dest") (old flat path; skill now at $source)"
     say "      preserving it; remove the old link intentionally, then re-run install"
     INSTALL_FAILURE=1
@@ -631,8 +633,10 @@ install_shared() {
   safe_link "$REPO/scripts/harness-event.mjs" "$LOCAL_BIN/harness-event" "harness-event"
   install_runtime_hooks claude "$REPO/claude/settings.json" "$CLAUDE_DIR/settings.json" "Claude managed hooks"
   install_runtime_hooks codex "$REPO/codex/hooks.json" "$CODEX_DIR/hooks.json" "Codex managed hooks"
-  install_work_start_skill Claude "$CLAUDE_DIR/skills/work-start"
-  install_work_start_skill Codex "$AGENT_DIR/skills/work-start"
+  install_repo_skill_link work-start Claude "$CLAUDE_DIR/skills/work-start"
+  install_repo_skill_link work-start Codex "$AGENT_DIR/skills/work-start"
+  install_repo_skill_link work-assignment Claude "$CLAUDE_DIR/skills/work-assignment"
+  install_repo_skill_link work-assignment Codex "$AGENT_DIR/skills/work-assignment"
   safe_link "$REPO/claude/agents" "$CLAUDE_DIR/agents" "Claude shared agents"
   install_git_hook
 
