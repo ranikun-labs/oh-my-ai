@@ -74,7 +74,7 @@ function build({ statuses, plan = {} }) {
   const forged = {};
   const throwOn = new Set();
   const beforeStart = {}; // per task: hook run right before the Writer's last check (simulates a racing change)
-  const head = { value: HEAD0, queue: [], throws: false };
+  const head = { value: HEAD0, queue: [], throws: false, onRead: null };
   const calls = [];
   let attempts = 0;
   const runner = async request => {
@@ -95,7 +95,11 @@ function build({ statuses, plan = {} }) {
   };
   const readWorktreeHead = async () => {
     if (head.throws) throw new Error("git unavailable");
-    return head.queue.length > 0 ? head.queue.shift() : head.value;
+    const value = head.queue.length > 0 ? head.queue.shift() : head.value;
+    // Models the async HEAD lookup: the test hook runs while the read is in flight, then the read resolves.
+    if (head.onRead) await head.onRead();
+    await new Promise(resolve => setImmediate(resolve));
+    return value;
   };
   const engine = createF4AutoContinue({
     ledger, checkpointStore: store, approvedScope, observeSource: source.observe,
@@ -278,6 +282,60 @@ await test("9 명시 dispatch: A가 아직 DISPATCHED(미완료)인 동안 승�
   assert.equal(explicit.code, "NOT_AFTER_COMPLETION");
   assert.equal(h.calls.length, 1, "runner called for A only; B never reaches the runner");
   assert.equal(h.ledger.readAttempt("B"), null, "no Attempt is created for B");
+});
+
+// G1: two explicit dispatches for different tasks in the same scope must not both start (the predecessor check and
+// the Attempt creation are one scope-wide step, not per-task).
+await test("G1 동시 명시 dispatch: 같은 scope의 A, B를 Promise.all로 동시에 dispatch해도 runner는 한 번만 호출되고 다른 쪽은 NOT_AFTER_COMPLETION", async () => {
+  const h = build({ statuses: statusesAB });
+  const [ra, rb] = await Promise.all([h.engine.dispatch("A", h.store.value), h.engine.dispatch("B", h.store.value)]);
+  const started = [ra, rb].filter(result => result.status === "DISPATCHED");
+  assert.equal(started.length, 1, `exactly one dispatch starts, got ${JSON.stringify([ra, rb])}`);
+  assert.equal(h.calls.length, 1, "runner called exactly once");
+  assert.equal(h.calls[0].taskId, "A", "A is the next READY task");
+  const other = ra.status === "DISPATCHED" ? rb : ra;
+  assert.equal(other.status, "STOPPED");
+  assert.equal(other.code, "NOT_AFTER_COMPLETION");
+});
+
+// G2: explicit dispatch is only for the next READY task of the checkpoint; a non-next task never starts on a fresh ledger.
+await test("G2 비-다음 task 명시 dispatch: nextReadyId가 A인 fresh ledger에서 dispatch(B)는 runner를 부르지 않고 NOT_AFTER_COMPLETION", async () => {
+  const h = build({ statuses: statusesAB });
+  assert.equal(h.store.value.nextReadyId, "A", "precondition: A is the next READY task");
+  const b = await h.engine.dispatch("B", h.store.value);
+  assert.equal(b.status, "STOPPED");
+  assert.equal(b.code, "NOT_AFTER_COMPLETION");
+  assert.equal(h.calls.length, 0, "runner not called for B");
+  assert.equal(h.ledger.readAttempt("B"), null, "no Attempt is created for B");
+  const a = await h.engine.dispatch("A", h.store.value);
+  assert.equal(a.status, "DISPATCHED", "dispatch(A), the next READY task, still works");
+  assert.equal(h.calls.length, 1);
+});
+
+// G3: approval → HEAD → approval within one check. A revocation that lands during the HEAD read of the last check
+// (the one right before the Writer) must stop the run.
+await test("G3 HEAD 조회 중 승인 철회: 실행 직전 check의 HEAD await 중 승인이 철회되면 B의 runner/Writer를 시작하지 않는다", async () => {
+  const h = build({ statuses: statusesAB });
+  const completionA = await startA(h);
+  let reads = 0;
+  h.head.onRead = () => { reads += 1; if (reads === 3) h.approvals.B = null; }; // 1,2: engine checks; 3: preStartCheck
+  const res = await h.engine.onCompletion(completionA);
+  assert.equal(reads, 3, "the revocation happens during the last check's HEAD read");
+  const stopped = res.steps[0].dispatched;
+  assert.equal(stopped.status, "STOPPED");
+  assert.match(stopped.code, /^OWNER_APPROVAL_/);
+  assert.equal(h.calls.length, 1, "B's Writer is not started: only A ran");
+  assert.equal(h.ledger.readAttempt("B").state, "BLOCKED");
+});
+
+await test("G3b 승인 조회 순서 [유효, 철회]: 첫 확인은 통과하고 두 번째 확인에서 철회되면 B는 실행되지 않는다", async () => {
+  const h = build({ statuses: statusesAB });
+  const completionA = await startA(h);
+  h.approvalReads.B = [approvalFor("B", HEAD0), null];
+  h.head.queue = [HEAD0, HEAD0, HEAD0];
+  const res = await h.engine.onCompletion(completionA);
+  assert.match(res.steps[0].dispatched.code, /^OWNER_APPROVAL_/);
+  assert.equal(h.calls.length, 1, "runner not called for B");
 });
 
 process.stdout.write(`\n${count} passed, ${failed} failed\n`);

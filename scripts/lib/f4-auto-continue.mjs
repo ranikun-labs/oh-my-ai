@@ -99,6 +99,12 @@ export function createF4AutoContinue(deps) {
       return { code: "OWNER_APPROVAL_REQUIRED", revision };
     }
     if (head !== approval.revision) return { code: "OWNER_APPROVAL_STALE", revision };
+    // G3: the HEAD read is async. Re-read the approval after it, so a revocation or change during the await is seen
+    // here (approval -> HEAD -> approval, all equal). The first read alone would miss it.
+    let again;
+    try { again = await readOwnerApproval({ taskId }); } catch { return { code: "OWNER_APPROVAL_REQUIRED", revision }; }
+    if (!again || typeof again !== "object") return { code: "OWNER_APPROVAL_REQUIRED", revision };
+    if (ownerApprovalDigest(again) !== ownerApprovalDigest(approval)) return { code: "OWNER_APPROVAL_MISMATCH", revision };
     return { code: null, revision };
   }
 
@@ -451,10 +457,22 @@ export function createF4AutoContinue(deps) {
   // Explicit dispatch (Owner/operator). A task may start only after the other approved tasks' Attempts have settled:
   // while one is STARTING, DISPATCHED or UNKNOWN, the explicit dispatch refuses with NOT_AFTER_COMPLETION and
   // the runner is not called. The automatic chain never goes through this wrapper (see continueFrom).
-  async function explicitDispatch(taskId, checkpoint) {
+  // G2: only the checkpoint's next READY task may be dispatched explicitly, so a task never starts ahead of an
+  // earlier READY task that has no Attempt yet.
+  // G1: the check and the Attempt creation run under one scope-wide lock. A per-task lock alone lets two explicit
+  // dispatches for different tasks both pass the check before either creates its Attempt.
+  function explicitDispatch(taskId, checkpoint) {
+    return locked(`scope:${objectiveId}`, () => explicitDispatchLocked(taskId, checkpoint));
+  }
+
+  async function explicitDispatchLocked(taskId, checkpoint) {
     // A task's own STARTING Attempt (crash before/inside its runner) is reported by dispatch as RECOVERY_REQUIRED.
-    const ownStarting = ledger.readAttempt(taskId)?.state === "STARTING";
-    const blocking = ownStarting ? undefined : approvedScope.items.map(item => item.id)
+    // dispatch never reaches the runner on that path, so it is safe before the ordering rules below.
+    if (ledger.readAttempt(taskId)?.state === "STARTING") return dispatch(taskId, checkpoint);
+    if (checkpoint.nextReadyId !== taskId) {
+      return { status: "STOPPED", code: "NOT_AFTER_COMPLETION", taskId, blockingTaskId: checkpoint.nextReadyId ?? null };
+    }
+    const blocking = approvedScope.items.map(item => item.id)
       .find(id => id !== taskId && OPEN_ATTEMPT_STATES.has(ledger.readAttempt(id)?.state));
     if (blocking !== undefined) return { status: "STOPPED", code: "NOT_AFTER_COMPLETION", taskId, blockingTaskId: blocking };
     return dispatch(taskId, checkpoint);
