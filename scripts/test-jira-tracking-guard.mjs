@@ -64,7 +64,7 @@ const cases = [
   ["eval push blocked", bash("eval \"git push origin feat/x\""), noRplBranch, true],
   ["env wrapper push blocked", bash("env FOO=1 /usr/bin/env git push origin feat/x"), noRplBranch, true],
   ["brace group push blocked", bash("{ make test; git push origin feat/x; }"), noRplBranch, true],
-  ["subshell push blocked", bash("(cd . && git push origin feat/x)"), noRplBranch, true],
+  ["subshell push blocked", bash("(make test; git push origin feat/x)"), noRplBranch, true],
   ["gh -R pr create allowed with key in body", bash("gh -R o/r pr create --title 'RPL-166 guard' --body b"), noRplBranch, false],
   ["bash -c push with key allowed", bash("bash -c 'git push origin RPL-166'"), noRplBranch, false],
   // Non-blocking negatives: data, not commands.
