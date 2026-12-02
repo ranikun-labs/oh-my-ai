@@ -20,6 +20,8 @@ const CREATE_REQUEST = {
 const CREATE_GATE_PROOF = {
   jira_connection: { site_origin: SITE, cloud_id: CLOUD },
   allowed: true, evidence_ref: "synthetic:verified-metadata",
+  evidence_checked_at: new Date(Date.now() - 1000).toISOString(),
+  evidence_expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
   approval_not_before: new Date(Date.now() - 60 * 1000).toISOString(),
   approval_expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
   issue_type_binding: { canonical_issue_type: "Task", issue_type_id: "10010",
@@ -562,6 +564,43 @@ async function approvalWindowEnforcedBeforeJiraCall() {
   assert.equal(calls, 1, "an approval inside its validity window must reach Jira exactly once");
 }
 
+async function timeBoundEvidenceRechecksAfterSessionConfirmation() {
+  // Reproduction (MAJOR 2): evidence expiry and max-age captured when the gate
+  // proof was issued must be re-checked after session confirmation, right before Jira.
+  const slowSession = (ms) => async input => {
+    if (input.capability === "jira.create") await new Promise(resolve => setTimeout(resolve, ms));
+    return { ...validProof(input), checked_at: new Date().toISOString() };
+  };
+  let calls = 0;
+  const invokeTool = async () => { calls += 1; return { structuredContent: jiraIssue({ summary: CREATE_REQUEST.summary }) }; };
+  const jira = await createG3JiraConnector({ invokeTool, verifySession: slowSession(150), session: SESSION,
+    siteOrigin: SITE, cloudId: CLOUD });
+  const expiringEvidence = { ...CREATE_GATE_PROOF, evidence_checked_at: new Date().toISOString(),
+    evidence_expires_at: new Date(Date.now() + 50).toISOString() };
+  await assert.rejects(jira.create(CREATE_REQUEST, expiringEvidence), error =>
+    error.tool_call_count === 0 && error.mutation_status === "not_started" && /evidence/.test(error.message));
+  assert.equal(calls, 0, "evidence that expired during session confirmation must not reach Jira");
+
+  const staleJira = await createG3JiraConnector({ invokeTool, verifySession: slowSession(150), session: SESSION,
+    siteOrigin: SITE, cloudId: CLOUD, maxProofAgeMs: 200 });
+  const agingEvidence = { ...CREATE_GATE_PROOF, evidence_checked_at: new Date(Date.now() - 100).toISOString(),
+    evidence_expires_at: new Date(Date.now() + 60_000).toISOString() };
+  await assert.rejects(staleJira.create(CREATE_REQUEST, agingEvidence), error =>
+    error.tool_call_count === 0 && /evidence/.test(error.message));
+  assert.equal(calls, 0, "evidence older than max-age after session confirmation must not reach Jira");
+
+  const { evidence_expires_at: _omitted, ...withoutExpiry } = CREATE_GATE_PROOF;
+  await assert.rejects(jira.create(CREATE_REQUEST, withoutExpiry), error => error.tool_call_count === 0);
+  assert.equal(calls, 0, "a gate proof without evidence expiry must fail closed");
+
+  // Positive control: fresh evidence inside both bounds reaches Jira exactly once.
+  const fresh = await createG3JiraConnector({ invokeTool, verifySession: slowSession(0), session: SESSION,
+    siteOrigin: SITE, cloudId: CLOUD });
+  await fresh.create(CREATE_REQUEST, { ...CREATE_GATE_PROOF, evidence_checked_at: new Date().toISOString(),
+    evidence_expires_at: new Date(Date.now() + 60_000).toISOString() });
+  assert.equal(calls, 1, "fresh evidence inside its bounds must reach Jira exactly once");
+}
+
 async function supervisedWorkflowIntegration(rovoEnvelope = false) {
   const toolCalls = [];
   const jira = await connector(async (name, args) => {
@@ -624,7 +663,9 @@ async function supervisedWorkflowIntegration(rovoEnvelope = false) {
           localized_issue_type_name: "작업", metadata_sha256: "b".repeat(64) } } : {}),
       ...(stage === "create" ? { jira_connection: { site_origin: SITE, cloud_id: CLOUD },
         approval_not_before: new Date(Date.now() - 60 * 1000).toISOString(),
-        approval_expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(), issue_type_binding: { canonical_issue_type: "Task",
+        approval_expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+        evidence_checked_at: new Date(Date.now() - 1000).toISOString(),
+        evidence_expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(), issue_type_binding: { canonical_issue_type: "Task",
         issue_type_id: "10010", localized_issue_type_name: "작업", metadata_sha256: "b".repeat(64) } } : {}) }),
     siteOrigin: SITE,
     capabilityEvidence,
@@ -760,6 +801,7 @@ await authScopeAndGetValidation();
 await readOnlyCapabilityBoundary();
 await approvalExpiredDuringSessionConfirmation();
 await approvalWindowEnforcedBeforeJiraCall();
+await timeBoundEvidenceRechecksAfterSessionConfirmation();
 await supervisedWorkflowIntegration();
 await supervisedWorkflowIntegration(true);
 process.stdout.write("Synthetic G3 Jira connector checks passed.\n");

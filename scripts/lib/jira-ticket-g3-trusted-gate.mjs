@@ -65,6 +65,18 @@ function pinKeys(trustedKeys) {
 }
 
 /** Verify a signed, time-bounded JSON envelope using an independently pinned Ed25519 key. */
+// Earliest moment at which any evidence verified for a Create call stops being valid:
+// envelope expiry, envelope max-age from issuance, and live Jira metadata freshness.
+function createEvidenceDeadlineMs(records, approvalEnvelope, maxEvidenceAgeMs) {
+  const ageLimit = Math.min(maxEvidenceAgeMs, records.policy.max_metadata_age_ms ?? maxEvidenceAgeMs);
+  const deadlines = [timestamp(records.metadata.observed_at, "metadata observed_at") + ageLimit];
+  for (const envelope of [records.activationEnvelope, records.policyEnvelope, records.metadataEnvelope, approvalEnvelope]) {
+    deadlines.push(timestamp(envelope.payload.expires_at, "evidence expires_at"),
+      timestamp(envelope.payload.issued_at, "evidence issued_at") + maxEvidenceAgeMs);
+  }
+  return Math.min(...deadlines);
+}
+
 export function verifyG3SignedEvidence(envelope, trustedKeys, { now = Date.now(), maxAgeMs = 5 * 60_000 } = {}) {
   if (!Number.isFinite(now) || !(maxAgeMs >= 0)) throw new Error("invalid G3 evidence verification clock");
   if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)
@@ -755,6 +767,8 @@ export function createG3TrustedGate({ source, trustedKeys, now = Date.now, maxEv
       ...(stage === "create" ? { issue_type_binding: records.issue_type_binding,
         jira_connection: context.jira_connection,
         approval_not_before: new Date(Date.parse(approval.issued_at)).toISOString(),
-        approval_expires_at: new Date(Date.parse(approval.expires_at)).toISOString() } : {}) };
+        approval_expires_at: new Date(Date.parse(approval.expires_at)).toISOString(),
+        evidence_checked_at: new Date(records.time).toISOString(),
+        evidence_expires_at: new Date(createEvidenceDeadlineMs(records, binding.approvalEnvelope, maxEvidenceAgeMs)).toISOString() } : {}) };
   };
 }

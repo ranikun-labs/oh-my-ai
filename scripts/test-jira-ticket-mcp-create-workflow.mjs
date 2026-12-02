@@ -270,4 +270,21 @@ const REJECTED_BEFORE_CALL = { tool_call_count: 0, mutation_status: "not_started
   console.log("passed: target-out-of-stage-rejection-quarantines");
 }
 
+// Reproduction 4 (MAJOR 1): a late-arriving rejection or timeout after an applied Create must not erase the verified Issue or downgrade applied.
+{
+  const state = stateAwaitingCreate();
+  const created = { kind: "created", tool_call_count: 1, key: "RPL-101", url: "https://jira.example/browse/RPL-101",
+    project: "RPL", summary: contract.Summary };
+  const applied = jiraWorkflow.applyJiraCreateResult(state, created).report;
+  assert.equal(applied.mutation_status, "applied", "precondition: verified Create is applied");
+  for (const late of [{ kind: "rejected_before_call", ...REJECTED_BEFORE_CALL }, { kind: "timeout", tool_call_count: 1 }]) {
+    const report = jiraWorkflow.applyJiraCreateResult(state, late).report;
+    assert.equal(report.actual_issue_key, "RPL-101", `late ${late.kind} must not erase Issue Key`);
+    assert.equal(report.actual_issue_url, "https://jira.example/browse/RPL-101", `late ${late.kind} must not erase Issue URL`);
+    assert.equal(report.mutation_status, "applied", `late ${late.kind} must not downgrade applied`);
+    assert.ok(report.write_evidence.some((line) => /conflict/i.test(line)), `late ${late.kind} must be recorded as a conflict`);
+  }
+  console.log("passed: late-create-conflict-keeps-verified-issue");
+}
+
 console.log("jira-ticket MCP-backed Create Workflow fixtures passed");

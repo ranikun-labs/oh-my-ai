@@ -390,6 +390,20 @@ function assertApprovalWindow(gateProof, nowMs) {
     throw createError("Owner approval expired before Jira Create; the call was not made", { toolCallCount: 0 });
 }
 
+// Session confirmation can outlast the signed evidence the gate verified (activation,
+// policy, live metadata, Owner approval, replay claim). The gate reports the earliest
+// expiry and the verification time; re-check both right before the Jira call.
+function assertEvidenceWindow(gateProof, nowMs, maxProofAgeMs) {
+  const checked = Date.parse(gateProof?.evidence_checked_at);
+  const expires = Date.parse(gateProof?.evidence_expires_at);
+  if (!Number.isFinite(checked) || !Number.isFinite(expires) || checked > nowMs)
+    throw createError("G3 evidence verification time is missing or invalid before Jira Create; the call was not made", { toolCallCount: 0 });
+  if (nowMs - checked > maxProofAgeMs)
+    throw createError("G3 evidence is older than the max age before Jira Create; the call was not made", { toolCallCount: 0 });
+  if (expires <= nowMs)
+    throw createError("G3 evidence expired before Jira Create; the call was not made", { toolCallCount: 0 });
+}
+
 function createError(message, { toolCallCount = 0, possibleApplied = false, cause } = {}) {
   const error = new Error(message, cause ? { cause } : undefined);
   error.code = possibleApplied ? "JIRA_CREATE_POSSIBLY_APPLIED" : "JIRA_CONNECTOR_ERROR";
@@ -461,6 +475,7 @@ async function createG3JiraConnectorWithMode({ invokeTool, verifySession, sessio
       const args = createArgs(request, siteOrigin, cloudId, gateProof);
       await authorize("create");
       assertApprovalWindow(gateProof, now());
+      assertEvidenceWindow(gateProof, now(), maxProofAgeMs);
       let response;
       try { response = await invokeTool(TOOL.create, args); }
       catch (cause) {
