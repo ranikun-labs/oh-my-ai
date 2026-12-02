@@ -123,13 +123,75 @@ async function startA(h, threadId = "thr-A") {
   return a;
 }
 
-// turn/completed in the TurnCompletedNotification shape of codex-cli 0.172.0 (generate-json-schema):
-// params = { threadId, turn: { id, items, status, error, startedAt, completedAt, durationMs } }.
+// turn/completed in the shape captured from codex-cli 0.172.0 (see CAPTURED below): no "jsonrpc" key,
+// params = { threadId, turn: { id, rootTurnId, items, itemsView, status, error, ... } }, emittedAtMs.
 // Pass status: null to omit the field (a default parameter would turn undefined into "completed").
 const turnCompleted = ({ threadId = "thr-A", turnId = "turn-A-1", status = "completed" } = {}) => ({
-  jsonrpc: "2.0", method: "turn/completed",
-  params: { threadId, turn: { id: turnId, items: [], ...(status === null ? {} : { status }),
-    error: null, startedAt: 1764579000, completedAt: 1764579004, durationMs: 4000 } },
+  method: "turn/completed",
+  params: { threadId, turn: { id: turnId, rootTurnId: turnId, items: [], itemsView: "summary",
+    ...(status === null ? {} : { status }), error: null, startedAt: 1796169530, completedAt: 1796169532,
+    durationMs: 2224 } },
+  emittedAtMs: 1796169532781,
+});
+
+
+// Verbatim turn/completed notifications captured from `codex app-server` (codex-cli 0.172.0, 2026-12-01,
+// cloud container, ChatGPT login). Only the agent message id was replaced; nothing else was edited.
+const CAPTURED = Object.freeze({
+  "completed": {
+    "method": "turn/completed",
+    "params": {
+      "threadId": "01a2340b-fc5c-78b1-8c7c-597b1c4d9819",
+      "turn": {
+        "id": "01a2340b-fcba-7250-9c61-203b003aeefb",
+        "rootTurnId": "01a2340b-fcba-7250-9c61-203b003aeefb",
+        "items": [
+          {
+            "type": "agentMessage",
+            "moderation": null,
+            "id": "msg_captured",
+            "text": "PONG",
+            "phase": "final_answer",
+            "memoryCitation": null,
+            "delivery": null,
+            "questions": null,
+            "startedAtMs": 1796169532730,
+            "completedAtMs": 1796169532774
+          }
+        ],
+        "itemsView": "summary",
+        "status": "completed",
+        "error": null,
+        "startedAt": 1796169530,
+        "completedAt": 1796169532,
+        "durationMs": 2224
+      }
+    },
+    "emittedAtMs": 1796169532781
+  },
+  "failed": {
+    "method": "turn/completed",
+    "params": {
+      "threadId": "01a2340b-e0e9-7a21-bdbc-8b305882a3d3",
+      "turn": {
+        "id": "01a2340b-e154-78d1-9996-426de07987e7",
+        "rootTurnId": "01a2340b-e154-78d1-9996-426de07987e7",
+        "items": [],
+        "itemsView": "notLoaded",
+        "status": "failed",
+        "error": {
+          "message": "The 'gpt-5.4-mini' model is not supported when using Codex with a ChatGPT account.",
+          "codexErrorInfo": "modelNotFound",
+          "additionalDetails": null,
+          "misalignment": null
+        },
+        "startedAt": 1796169523,
+        "completedAt": 1796169526,
+        "durationMs": 2489
+      }
+    },
+    "emittedAtMs": 1796169526037
+  }
 });
 
 await test("1 A 완료: turn/completed가 A의 completion이 되어 B가 정확히 한 번 dispatch된다", async () => {
@@ -251,6 +313,24 @@ await test("8 잘못된 입력: null, 빈 threadId, 비정상 객체도 throw �
     assert.deepEqual([res.status, res.code], ["REJECTED", "EVENT_INVALID"], JSON.stringify(bad));
   }
   assert.equal(h.calls.length, 1, "malformed input makes no runner call");
+});
+
+await test("9 실제 캡처: completed 원문은 B를 dispatch하고 failed 원문은 A를 FAILED로 남긴다", async () => {
+  const ok = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  await startA(ok, CAPTURED.completed.params.threadId);
+  const done = await ok.adapter.handleNotification(structuredClone(CAPTURED.completed));
+  assert.equal(done.status, "FORWARDED");
+  assert.equal(done.eventId, `${CAPTURED.completed.params.threadId}:${CAPTURED.completed.params.turn.id}`);
+  assert.equal(done.result.steps[0].status, "CONTINUED");
+  assert.equal(ok.calls.length, 2, "captured completed turn dispatches B once");
+  assert.equal(ok.calls[1].taskId, "B");
+
+  const bad = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  await startA(bad, CAPTURED.failed.params.threadId);
+  const failedRes = await bad.adapter.handleNotification(structuredClone(CAPTURED.failed));
+  assert.equal(failedRes.result.steps[0].code, "PREDECESSOR_NOT_SUCCEEDED");
+  assert.equal(bad.calls.length, 1, "captured failed turn dispatches nothing");
+  assert.equal(bad.ledger.readAttempt("A").state, "FAILED");
 });
 
 process.stdout.write(`\n${count} passed, ${failed} failed\n`);
