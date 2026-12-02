@@ -45,12 +45,15 @@ function statusOf(raw) {
 
 const validAttempt = attempt => isPlainObject(attempt) && nonEmpty(attempt.taskId) && nonEmpty(attempt.attemptId) &&
   (attempt.sourceRevision === null || nonEmpty(attempt.sourceRevision));
+// turnId is the turn started for this attempt, recorded at dispatch. Without it the attempt cannot be bound to a turn.
+const hasTurnId = attempt => nonEmpty(attempt.turnId);
 
 /**
  * deps:
  *   autoContinue   createF4AutoContinue(...) — only onCompletion(event) is used
- *   lookupAttempt  async ({threadId}) => {taskId, attemptId, sourceRevision} | null
+ *   lookupAttempt  async ({threadId}) => {taskId, attemptId, sourceRevision, turnId} | null
  *                  the Thread -> Attempt record written at dispatch. Unknown thread -> null (never guessed).
+ *                  turnId is the turn started for that attempt; a turn/completed for any other turn is refused.
  */
 export function createAppServerCompletionAdapter({ autoContinue, lookupAttempt } = {}) {
   if (!autoContinue || typeof autoContinue.onCompletion !== "function") {
@@ -76,6 +79,9 @@ export function createAppServerCompletionAdapter({ autoContinue, lookupAttempt }
     let attempt;
     try { attempt = await lookupAttempt({ threadId }); } catch { attempt = null; }
     if (!validAttempt(attempt)) return { status: "REJECTED", code: "UNKNOWN_THREAD", threadId };
+    // Never forward a completion whose turn is not the one recorded for this attempt.
+    if (!hasTurnId(attempt)) return { status: "REJECTED", code: "UNKNOWN_TURN", threadId, turnId };
+    if (attempt.turnId !== turnId) return { status: "REJECTED", code: "TURN_MISMATCH", threadId, turnId };
 
     const event = {
       source: "app-server",
