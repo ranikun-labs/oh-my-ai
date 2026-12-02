@@ -173,7 +173,7 @@ assert.match(searchOnly.report.allowed_next_step, /Create capability/);
 console.log("passed: search-only-reuses-search-before-create-block");
 for (const [name, status, duplicate] of [["search-only-exact", "exact_duplicate", "exact"], ["search-only-similar", "similar", "similar"]]) {
   let result = beginJiraTicketCreateWorkflow({ runtime: "claude", contract, metadata, capabilities: { "jira.search": { available: true, connection_verified: true }, "jira.create": { available: false, connection_verified: false } }, runtime_evidence: runtimeEvidence });
-  result = applyJiraSearchResult(result.state, { status, tool_call_count: 1, issue: { key: "RPL-20", url: "https://jira.example/browse/RPL-20" } });
+  result = applyJiraSearchResult(result.state, { status, tool_call_count: 1, issue: { key: "RPL-20", parent: null, url: "https://jira.example/browse/RPL-20" } });
   assert.equal(result.report.duplicate_status, duplicate, name);
   assert.equal(result.report.create_call_count, 0, name);
   console.log(`passed: ${name}`);

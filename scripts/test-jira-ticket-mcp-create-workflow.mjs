@@ -1,8 +1,13 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { createFakeJiraMcpAdapter } from "./lib/jira-ticket-fake-mcp-adapter.mjs";
 import { CONTRACT_FIELDS, applyJiraPreviewApproval, applyJiraSearchResult, beginJiraTicketCreateWorkflow, runJiraTicketCreateWorkflow } from "./lib/jira-ticket-create-workflow.mjs";
+
+// 레거시 소비 원장을 테스트 전용 임시 디렉터리로 돌린다(사용자 state 디렉터리에 기록하지 않음).
+process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR ??= fs.mkdtempSync(path.join(os.tmpdir(), "jira-preview-ledger-"));
 
 const fixture = JSON.parse(fs.readFileSync(new URL("../fixtures/jira-ticket/mcp-create-workflow-fixtures.json", import.meta.url), "utf8"));
 const contract = Object.fromEntries(CONTRACT_FIELDS.map((field) => [field, field === "Summary" ? "MCP-backed Jira Create Workflow" : `Verified ${field}`]));
@@ -147,6 +152,8 @@ for (const scenario of fixture.scenarios) {
   };
   const first = previewState();
   const approval = { status: "approved", preview_id: first.state.preview_id };
+  // 승인 전(발행된 상태)을 저장해 둔 사본. 나중에 이 사본을 다시 불러와 승인하는 재적재 시나리오에 쓴다.
+  const savedBeforeApproval = JSON.parse(JSON.stringify(first.state));
   const consumed = applyJiraPreviewApproval(first.state, approval);
   assert.equal(consumed.required_action?.type, "jira.create_required", "첫 승인은 Create 1회를 허가한다");
 
@@ -161,6 +168,12 @@ for (const scenario of fixture.scenarios) {
   const unpublished = beginJiraTicketCreateWorkflow({ runtime: "codex", contract, metadata, capabilities: legacyAdapterCaps, runtime_evidence: runtimeEvidence });
   const earlyApproval = applyJiraPreviewApproval(unpublished.state, { status: "approved", preview_id: "forged" });
   assert.equal(earlyApproval.required_action, null, "발행되지 않은 Preview 승인은 Create를 허가하지 않는다");
+
+  // 회귀(MAJOR, OPEN): 레거시 CLI가 승인 전 저장본을 다시 불러와 승인하면 Create가 두 번 허가되면 안 된다.
+  // 소비 표지가 상태 JSON 안에만 있으면 저장본 재적재로 되돌아가므로, 소비 기록은 상태 밖(원장)에 남아야 한다.
+  const replayedFromSaved = applyJiraPreviewApproval(savedBeforeApproval, approval);
+  assert.equal(replayedFromSaved.required_action, null, "승인 전 저장본을 다시 불러와도 같은 Preview로 Create를 두 번 허가하면 안 된다");
+  assert.equal(replayedFromSaved.report.approval_status, "blocked", "재적재 재승인은 blocked로 기록돼야 한다");
 
   console.log("passed: legacy preview is consumed once and never reused");
 }
