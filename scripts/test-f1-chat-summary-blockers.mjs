@@ -69,6 +69,38 @@ const cli = spawnSync(process.execPath, [path.join(scriptsDir, "f1-report-adviso
 assert.equal(cli.status, 1, `CLI must reject hidden blocker under 없음: ${cli.stdout}${cli.stderr}`);
 fs.rmSync(tmp, { recursive: true, force: true });
 
+// (a) 🔴 "없음"인데 🟡 표에 CI 실패가 있으면 실패해야 한다(BLOCKED 표지 없이 "실패"만 쓴 경우).
+const ciFailureUnderNone = cleanNone.replace(
+  "| 2 | 로컬 검증 재실행 | PASS · Main 직접 확인 |",
+  "| 2 | Required CI | CI 실패 · 재실행 필요 |",
+);
+// (b) "PASS · 차단 없음"처럼 차단이 없다는 서술은 막힘으로 보지 않아야 한다(오탐 금지).
+const negatedBlockerWording = cleanNone.replace(
+  "| 2 | 로컬 검증 재실행 | PASS · Main 직접 확인 |",
+  "| 2 | 로컬 검증 재실행 | PASS · 차단 없음 |",
+);
+const cases2 = [
+  { name: "회귀(a): 🔴 없음인데 🟡 표에 CI 실패", md: ciFailureUnderNone, valid: false, errorIncludes: "🔴" },
+  { name: "회귀(b): PASS·차단 없음은 통과", md: negatedBlockerWording, valid: true },
+];
+for (const c of cases2) {
+  const result = validateChatSummary(c.md);
+  assert.equal(result.valid, c.valid, `${c.name}: ${JSON.stringify(result.errors)}`);
+  if (!c.valid) {
+    assert.ok(result.errors.some((e) => e.includes(c.errorIncludes)), `${c.name}: error must point at 🔴 (${JSON.stringify(result.errors)})`);
+  }
+}
+
+// (c) 채팅 요약 모드와 다른 검사 옵션을 섞으면 검사를 건너뛰지 말고 인자 오류(exit 2)로 거부해야 한다.
+const mixedDir = fs.mkdtempSync(path.join(process.env.TMPDIR || "/tmp", "f1-mixed-"));
+const mixedFile = path.join(mixedDir, "clean.md");
+fs.writeFileSync(mixedFile, cleanNone);
+for (const extra of [["--ai-status-only"], ["--require-ai-status"], ["--observation-coverage", "complete"], ["--usage-observation-json", mixedFile]]) {
+  const mixed = spawnSync(process.execPath, [path.join(scriptsDir, "f1-report-advisory.mjs"), "--chat-summary", ...extra, mixedFile], { encoding: "utf8" });
+  assert.equal(mixed.status, 2, `--chat-summary with ${extra[0]} must be rejected, not silently skip checks: ${mixed.stdout}${mixed.stderr}`);
+}
+fs.rmSync(mixedDir, { recursive: true, force: true });
+
 // 정본 예시가 아니라 채팅 예시 파일도 같은 규칙을 통과해야 한다.
 const example = path.join(repoRoot, "docs", "examples", "f1-human-summary-rpl119.md");
 assert.equal(validateChatSummary(fs.readFileSync(example, "utf8")).valid, true, "chat example must pass the chat summary check");
@@ -89,4 +121,4 @@ for (const line of mergeLines) {
   assert.ok(/끝난 뒤|이후/u.test(line), `Source Merge line must state it waits for Required CI and independent Review: ${line}`);
 }
 
-console.log(`f1-chat-summary-blockers: PASS (${cases.length} fixture + CLI + example)`);
+console.log(`f1-chat-summary-blockers: PASS (${cases.length + cases2.length} fixture + mixed-option CLI + example)`);
