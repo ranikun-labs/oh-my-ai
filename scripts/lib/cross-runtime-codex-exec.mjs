@@ -3,6 +3,7 @@
 // neither enforces sandboxing nor decides writer authority. attemptBoundary
 // NOT_ACQUIRED/NOT_RUN means this module acquired and executed nothing.
 import path from "node:path";
+import { EFFORT_LEVELS, resolveModelSelection } from "./model-policy.mjs";
 
 export const RUNNER_PRECONDITIONS = Object.freeze([
   "realpath_executable_outside_worktree",
@@ -19,7 +20,6 @@ export const RUNNER_PRECONDITIONS = Object.freeze([
 ]);
 
 const ATTEMPT_BOUNDARY = { claim_status: "NOT_ACQUIRED", dispatch_status: "NOT_RUN" };
-const EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const ALLOWED_ENV = new Set([
   "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "USERPROFILE",
   "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "HOMEDRIVE", "HOMEPATH",
@@ -37,7 +37,7 @@ function nonempty(value) {
 
 export function buildCodexExecArgs(request, platform = process.platform) {
   const { mode, resumeThreadId, model, effort, sandbox, cwd, outputLastMessagePath } = request;
-  if (!nonempty(model) || !/^[A-Za-z0-9][\w.:-]*$/.test(model) || !EFFORTS.has(effort)) {
+  if (!nonempty(model) || !/^[A-Za-z0-9][\w.:-]*$/.test(model) || !EFFORT_LEVELS.includes(effort)) {
     return blocked("MODEL_OR_EFFORT_MISSING");
   }
   const paths = platform === "win32" ? path.win32 : path.posix;
@@ -60,6 +60,23 @@ export function buildCodexExecArgs(request, platform = process.platform) {
       outputLastMessagePath, "-"];
   }
   return { status: "READY", argv, spawnCwd: cwd };
+}
+
+// Only a trusted dispatcher can supply the active policy and runtime evidence.
+// The dispatcher still owns authorization and must bind provider and mode to the actual launch.
+export function buildPolicyCheckedCodexExecArgs(request, {
+  policy, role, provider, mode, runtimeCapabilities, platform,
+} = {}) {
+  const invocationRequest = { ...request };
+  const invocation = buildCodexExecArgs(invocationRequest, platform);
+  if (invocation.status !== "READY") return invocation;
+  const verdict = resolveModelSelection({
+    policy,
+    role,
+    requested: { provider, model: invocationRequest.model, effort: invocationRequest.effort, mode },
+    runtimeCapabilities,
+  });
+  return verdict.status === "ALLOW" ? invocation : blocked(verdict.code);
 }
 
 function normalizeExecutablePath(value, paths, platform) {
