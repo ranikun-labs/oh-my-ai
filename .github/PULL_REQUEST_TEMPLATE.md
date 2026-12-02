@@ -63,7 +63,7 @@
 
 ## 머지 계획
 - [ ] draft / ready 전환 필요
-- [ ] self-merge 예정 (squash/merge)
+- [ ] self-merge 예정 (rebase merge, 커밋 이력 보존)
 
 ## 남은 것 / 방향 결정 필요
 <!-- 이번 PR 밖으로 미룬 것 -->
