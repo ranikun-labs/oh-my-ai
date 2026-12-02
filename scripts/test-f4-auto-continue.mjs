@@ -8,6 +8,7 @@ import path from "node:path";
 import { createContinuationLedger, createF4AutoContinue } from "./lib/f4-auto-continue.mjs";
 import { createF4ScopePreservingCheckpoint } from "./lib/f4-scope-preservation-checkpoint.mjs";
 import { createF4SourceObserver } from "./lib/f4-source-observer.mjs";
+import { ownerApprovalDigest } from "./lib/cross-runtime-codex-runner.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "f4-auto-continue-tests-"));
 const ISSUE_URI = "https://ranikunlabs.atlassian.net/rest/api/3/search";
@@ -23,6 +24,9 @@ const approvedScope = {
   ],
 };
 const succeed = () => ({ status: "SUCCEEDED" });
+const WT = "/nonexistent/wt";
+const HEAD0 = "a".repeat(40);
+const approvalFor = (taskId, revision) => ({ taskId, worktreePath: WT, revision, scope: ["scripts/"] });
 
 let count = 0;
 let failed = 0;
@@ -43,6 +47,9 @@ const observationsOf = statuses => Object.keys(statuses).map(id => ({ id, status
 // A SUCCEEDED runner run also marks its task DONE in the source, as a real completed Writer would.
 function build({ statuses, plan = {} }) {
   const ledger = createContinuationLedger(fs.mkdtempSync(path.join(root, "state-")));
+  // Owner-recorded approvals, all at the current HEAD (the approval gate passes unless a test changes these).
+  const head = { value: HEAD0 };
+  const approvals = Object.fromEntries(Object.keys(statuses).map(id => [id, approvalFor(id, HEAD0)]));
   const store = {
     value: null,
     saves: [],
@@ -89,9 +96,14 @@ function build({ statuses, plan = {} }) {
   };
   const makeEngine = runner => createF4AutoContinue({
     ledger, checkpointStore: store, approvedScope, observeSource: source.observe,
-    buildRequest: ({ taskId, attemptId, sourceRevision, checkpoint }) => ({
-      taskId, attemptId, sourceRevision, checkpointRevision: checkpoint.checkpointRevision,
-      writerLease: { taskId, attemptId, worktreePath: "/nonexistent/wt" }, promptText: "stub" }),
+    buildRequest: ({ taskId, attemptId, sourceRevision, checkpoint }) => {
+      const ownerApproval = approvals[taskId];
+      return { taskId, attemptId, sourceRevision, checkpointRevision: checkpoint.checkpointRevision,
+        writerLease: { taskId, attemptId, worktreePath: WT, ownerApproval,
+          ownerApprovalRef: ownerApprovalDigest(ownerApproval) }, promptText: "stub" };
+    },
+    readOwnerApproval: async ({ taskId }) => approvals[taskId] ?? null,
+    readWorktreeHead: async () => head.value,
     runner,
     newAttemptId: () => `attempt-${++attempts}`,
     writer: "codex-writer",
@@ -111,7 +123,7 @@ function build({ statuses, plan = {} }) {
   });
   assert.equal(seed.ok, true);
   store.value = seed.checkpoint;
-  return { engine, ledger, store, source, calls, reboot };
+  return { engine, ledger, store, source, calls, reboot, approvals, head };
 }
 
 // Dispatch A from the seeded checkpoint and return the CLI Runner completion event for A.
@@ -514,10 +526,15 @@ await test("R3 pre-write save failure: 실제 source observer(in-memory expected
   const ledger = createContinuationLedger(fs.mkdtempSync(path.join(root, "state-r3-")));
   const calls = [];
   let attempts = 0;
+  // Owner approvals at the current HEAD for every task (the approval gate passes; it is not what this test covers).
+  const approvals = Object.fromEntries(Object.keys(statuses).map(id => [id, approvalFor(id, HEAD0)]));
   const engine = createF4AutoContinue({ ledger, checkpointStore: store, approvedScope, observeSource: observer,
     buildRequest: ({ taskId, attemptId, sourceRevision, checkpoint }) => ({ taskId, attemptId, sourceRevision,
       checkpointRevision: checkpoint.checkpointRevision,
-      writerLease: { taskId, attemptId, worktreePath: "/nonexistent/wt" }, promptText: "stub" }),
+      writerLease: { taskId, attemptId, worktreePath: WT, ownerApproval: approvals[taskId],
+        ownerApprovalRef: ownerApprovalDigest(approvals[taskId]) }, promptText: "stub" }),
+    readOwnerApproval: async ({ taskId }) => approvals[taskId] ?? null,
+    readWorktreeHead: async () => HEAD0,
     runner: async request => { calls.push(request.taskId); statuses[request.taskId] = "DONE"; return succeed(); },
     newAttemptId: () => `r3-attempt-${++attempts}`,
     writer: "codex-writer",

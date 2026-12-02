@@ -154,6 +154,7 @@ export async function runCodexReadOnly(request, deps = {}) {
 // Shared exec pipeline. Callers choose the sandbox; only runCodexReadOnly and runCodexWriter may call it.
 // report.processTreeUnconfirmed is set when any spawned process tree could not be proven gone.
 // extraEnv is merged after the allowlist; only the Writer uses it (push guard).
+// hooks.beforeExecAsync (Writer only) is awaited after the async prep (login, usage, rollout), and a falsy result blocks the run.
 // hooks.beforeExecSync (Writer only) runs synchronously right before the exec spawn; a non-null result blocks the run.
 async function runCodex(request, deps, sandbox, report = {}, extraEnv = {}, hooks = {}) {
   const fs = deps.fs || fsDefault, spawn = deps.spawn || spawnDefault, env = deps.env || process.env;
@@ -236,6 +237,9 @@ async function runCodex(request, deps, sandbox, report = {}, extraEnv = {}, hook
     if (fs.existsSync(outputLastMessagePath)) return blocked("OUTPUT_PATH_EXISTS");
     const args = buildCodexExecArgs({ ...request, sandbox, outputLastMessagePath }, platform);
     if (args.status !== "READY") return args;
+    // Writer only: the Owner approval is re-read after the whole async prep (login, app-server, rollout), since a
+    // revocation during those awaits must stop the spawn. After this point nothing awaits before the spawn.
+    if (hooks.beforeExecAsync && !(await hooks.beforeExecAsync())) return blocked("OWNER_APPROVAL_CHANGED");
     // Order matters: the HEAD re-check shells out to git, so the executable identity check must run after it.
     // The async prep above (login, app-server, rollout) is where HEAD can move, so the Writer re-checks it here.
     const gate = hooks.beforeExecSync ? hooks.beforeExecSync() : null;
@@ -494,6 +498,12 @@ export async function runCodexWriter(request, deps = {}) {
     if (spawnHead !== ownerApproval.revision) return blocked("REVISION_MISMATCH");
 
     const roots = Array.isArray(request.worktreeRoots) ? request.worktreeRoots : [];
+    // Owner approval re-check, awaited by runCodex after its async prep and right before the exec spawn.
+    // Falsy or throwing means not approved. preStartCheck is called exactly once per run, at that point.
+    const beforeExecAsync = async () => {
+      if (!request.preStartCheck) return true;
+      try { return (await request.preStartCheck()) === true; } catch { return false; }
+    };
     // Synchronous HEAD gate run by runCodex immediately before the exec spawn (see runCodex).
     const beforeExecSync = () => {
       let current;
@@ -501,7 +511,7 @@ export async function runCodexWriter(request, deps = {}) {
       return current === ownerApproval.revision ? null : blocked("REVISION_MISMATCH");
     };
     const result = await runCodex({ ...request, cwd: worktree, worktreeRoots: [worktreePath, ...roots] },
-      deps, "workspace-write", report, guardEnv, { beforeExecSync });
+      deps, "workspace-write", report, guardEnv, { beforeExecAsync, beforeExecSync });
     let postHead = null;
     try { postHead = head(); } catch {}
     const outcome = { ...result, writer: { taskId, attemptId, worktreePath, preHead, postHead } };

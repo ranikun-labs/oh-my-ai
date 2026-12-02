@@ -1,0 +1,285 @@
+#!/usr/bin/env node
+// F4 Owner approval gate tests (before the runner is called for B and later tasks). Uses a real continuation
+// ledger (temp dir), the in-memory Checkpoint store with revision CAS, and fake source/runner/approval/HEAD doubles.
+// No Codex binary, git repository or network is used.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createContinuationLedger, createF4AutoContinue } from "./lib/f4-auto-continue.mjs";
+import { createF4ScopePreservingCheckpoint } from "./lib/f4-scope-preservation-checkpoint.mjs";
+import { ownerApprovalDigest } from "./lib/cross-runtime-codex-runner.mjs";
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "f4-approval-gate-tests-"));
+const ISSUE_URI = "https://ranikunlabs.atlassian.net/rest/api/3/search";
+const WT = "/nonexistent/wt";
+const HEAD0 = "a".repeat(40); // HEAD when the Owner approved B (before A ran)
+const HEAD1 = "b".repeat(40); // HEAD after A's Writer commit
+const HEAD2 = "c".repeat(40);
+const approvedScope = {
+  objectiveId: "RPL-112",
+  scopeRevision: "RPL-112/comment/10729",
+  source: { uri: "https://ranikunlabs.atlassian.net/browse/RPL-112", revision: "RPL-112/comment/10729", coverage: "COMPLETE" },
+  requiredSources: [{ uri: ISSUE_URI }],
+  items: [
+    { id: "A", primaryJira: "A", owner: "A" },
+    { id: "B", primaryJira: "B", owner: "B" },
+    { id: "C", primaryJira: "C", owner: "C" },
+  ],
+};
+const approvalFor = (taskId, revision) => ({ taskId, worktreePath: WT, revision, scope: ["scripts/"] });
+const succeed = () => ({ status: "SUCCEEDED" });
+const observationsOf = statuses => Object.keys(statuses).map(id => ({ id, status: statuses[id] }));
+
+let count = 0;
+let failed = 0;
+async function test(name, fn) {
+  try {
+    await fn();
+    count += 1;
+    process.stdout.write(`PASS ${name}\n`);
+  } catch (error) {
+    failed += 1;
+    process.stderr.write(`FAIL ${name}\n${error.stack ?? error}\n`);
+  }
+}
+
+// approvals: Owner-recorded approval per task (null = none). approvalReads: per-task queue of values returned by the
+// next reads (used to change the approval between buildRequest and the runner). forged: per-task approval the
+// buildRequest puts in the lease instead of the recorded one. headQueue: HEAD values returned before head.value.
+function build({ statuses, plan = {} }) {
+  const ledger = createContinuationLedger(fs.mkdtempSync(path.join(root, "state-")));
+  const store = {
+    value: null,
+    saves: [],
+    async readCheckpoint() { return { ok: true, value: store.value }; },
+    async compareAndSetCheckpoint({ expectedRevision, checkpoint }) {
+      if ((store.value?.checkpointRevision ?? null) !== expectedRevision) return { ok: false };
+      store.value = checkpoint;
+      store.saves.push(checkpoint);
+      return { ok: true };
+    },
+  };
+  const source = {
+    statuses: { ...statuses },
+    async observe() {
+      return { sourceUri: ISSUE_URI, sourceRevision: "jira-snapshot/rev-1", expectedPriorRevision:
+        store.value?.sourceCoverage.find(row => row.uri === ISSUE_URI)?.revision ?? null,
+      refreshScope: "FULL_SOURCE", coverage: "COMPLETE", partialReasons: [],
+      observations: observationsOf(source.statuses) };
+    },
+  };
+  const approvals = Object.fromEntries(Object.keys(statuses).map(id => [id, approvalFor(id, HEAD0)]));
+  const approvalReads = {};
+  const forged = {};
+  const throwOn = new Set();
+  const beforeStart = {}; // per task: hook run right before the Writer's last check (simulates a racing change)
+  const head = { value: HEAD0, queue: [], throws: false };
+  const calls = [];
+  let attempts = 0;
+  const runner = async request => {
+    // Models the Writer's last check: a failed preStartCheck means the Writer never starts (no call is logged).
+    if (beforeStart[request.taskId]) beforeStart[request.taskId]();
+    if (request.preStartCheck && !(await request.preStartCheck())) {
+      return { status: "BLOCKED", code: "OWNER_APPROVAL_CHANGED" };
+    }
+    calls.push(request);
+    const outcome = (plan[request.taskId] ?? succeed)(request);
+    if (outcome.status === "SUCCEEDED") source.statuses[request.taskId] = "DONE";
+    return outcome;
+  };
+  const readOwnerApproval = async ({ taskId }) => {
+    if (throwOn.has(taskId)) throw new Error("approval store unavailable");
+    if (approvalReads[taskId]?.length) return approvalReads[taskId].shift();
+    return approvals[taskId] ?? null;
+  };
+  const readWorktreeHead = async () => {
+    if (head.throws) throw new Error("git unavailable");
+    return head.queue.length > 0 ? head.queue.shift() : head.value;
+  };
+  const engine = createF4AutoContinue({
+    ledger, checkpointStore: store, approvedScope, observeSource: source.observe,
+    buildRequest: ({ taskId, attemptId, sourceRevision, checkpoint }) => {
+      const ownerApproval = forged[taskId] ?? approvals[taskId];
+      return { taskId, attemptId, sourceRevision, checkpointRevision: checkpoint.checkpointRevision,
+        writerLease: { taskId, attemptId, worktreePath: WT, ownerApproval,
+          ownerApprovalRef: ownerApprovalDigest(ownerApproval) }, promptText: "stub" };
+    },
+    readOwnerApproval, readWorktreeHead, runner,
+    newAttemptId: () => `attempt-${++attempts}`,
+    writer: "codex-writer",
+  });
+  const seed = createF4ScopePreservingCheckpoint({
+    approvedScope, currentCheckpoint: null, expectedCheckpointRevision: null,
+    refresh: { sourceUri: ISSUE_URI, sourceRevision: "jira-snapshot/rev-0", expectedPriorRevision: null,
+      refreshScope: "FULL_SOURCE", coverage: "COMPLETE", partialReasons: [],
+      observations: observationsOf(statuses) },
+    recentExecution: null, nextReadyId: null, stopReason: null,
+  });
+  assert.equal(seed.ok, true);
+  store.value = seed.checkpoint;
+  return { engine, ledger, store, calls, approvals, approvalReads, forged, throwOn, head, beforeStart };
+}
+
+// Dispatch A (approved at HEAD0) and return its CLI Runner completion event.
+async function startA(h) {
+  const a = await h.engine.dispatch("A", h.store.value);
+  assert.equal(a.status, "DISPATCHED");
+  return a.completion;
+}
+
+const statusesAB = { A: "READY", B: "READY", C: "WAITING" };
+
+await test("1 승인 stale: 승인이 A 이전 revision(HEAD0)에 기록되어 있으면 B는 실행되지 않고 OWNER_APPROVAL_STALE로 멈춘다", async () => {
+  const h = build({ statuses: statusesAB });
+  const completionA = await startA(h);
+  h.head.value = HEAD1; // A's Writer commit moves HEAD; B's approval still points at HEAD0
+  const res = await h.engine.onCompletion(completionA);
+  const stopped = res.steps[0].dispatched;
+  assert.equal(stopped.status, "STOPPED");
+  assert.equal(stopped.code, "OWNER_APPROVAL_STALE");
+  assert.equal(stopped.taskId, "B");
+  assert.equal(h.calls.length, 1, "runner calls unchanged: only A");
+  const attemptB = h.ledger.readAttempt("B");
+  assert.equal(attemptB.state, "BLOCKED");
+  assert.equal(attemptB.code, "OWNER_APPROVAL_STALE");
+  assert.equal(attemptB.approvalRevision, HEAD0);
+});
+
+await test("2 재dispatch: Owner가 HEAD1 승인을 새로 기록하면 같은 BLOCKED B가 정확히 한 번 실행된다", async () => {
+  const h = build({ statuses: statusesAB });
+  const completionA = await startA(h);
+  h.head.value = HEAD1;
+  await h.engine.onCompletion(completionA);
+  assert.equal(h.calls.length, 1);
+
+  const sameApproval = await h.engine.dispatch("B", h.store.value);
+  assert.equal(sameApproval.code, "ALREADY_DISPATCHED", "the same recorded revision does not re-dispatch");
+  assert.equal(h.calls.length, 1);
+
+  h.approvals.B = approvalFor("B", HEAD1); // Owner records approval for the post-A HEAD
+  const again = await h.engine.dispatch("B", h.store.value);
+  assert.equal(again.status, "DISPATCHED");
+  assert.equal(h.calls.length, 2, "runner calls: A + B once");
+  assert.equal(h.calls[1].taskId, "B");
+  await h.engine.onCompletion(again.completion);
+  assert.equal(h.ledger.readAttempt("B").state, "COMPLETED");
+});
+
+await test("3 승인 변경: buildRequest 후 승인이 바뀌면(두 번째 읽기 상이) 실행하지 않는다", async () => {
+  const variants = {
+    "scope changed between reads": [approvalFor("B", HEAD0), { ...approvalFor("B", HEAD0), scope: ["other/"] }],
+    "approval revoked between reads": [approvalFor("B", HEAD0), null],
+  };
+  for (const [label, reads] of Object.entries(variants)) {
+    const h = build({ statuses: statusesAB });
+    const completionA = await startA(h);
+    h.approvalReads.B = [...reads];
+    const res = await h.engine.onCompletion(completionA);
+    const expected = reads[1] === null ? "OWNER_APPROVAL_REQUIRED" : "OWNER_APPROVAL_MISMATCH";
+    assert.equal(res.steps[0].dispatched.code, expected, label);
+    assert.equal(h.calls.length, 1, `${label}: runner not called for B`);
+    assert.equal(h.ledger.readAttempt("B").state, "BLOCKED", label);
+  }
+});
+
+await test("4 위조: buildRequest가 현재 HEAD로 승인을 위조하면 기록된 승인과 달라 OWNER_APPROVAL_MISMATCH로 멈춘다", async () => {
+  const h = build({ statuses: statusesAB });
+  const completionA = await startA(h);
+  h.head.value = HEAD1;
+  h.forged.B = approvalFor("B", HEAD1); // digest matches the forged object, but the recorded approval is HEAD0
+  const res = await h.engine.onCompletion(completionA);
+  assert.equal(res.steps[0].dispatched.code, "OWNER_APPROVAL_MISMATCH");
+  assert.equal(h.calls.length, 1, "forged request is not run");
+  assert.equal(h.ledger.readAttempt("B").state, "BLOCKED");
+});
+
+await test("5 승인 없음 또는 reader 실패: OWNER_APPROVAL_REQUIRED로 멈춘다 (fail closed)", async () => {
+  const variants = {
+    "approval missing": h => { h.approvals.B = null; },
+    "approval reader throws": h => { h.throwOn.add("B"); },
+    "worktree head reader throws": h => { h.head.throws = true; },
+  };
+  for (const [label, setup] of Object.entries(variants)) {
+    const h = build({ statuses: statusesAB });
+    const completionA = await startA(h);
+    setup(h);
+    const res = await h.engine.onCompletion(completionA);
+    assert.equal(res.steps[0].dispatched.status, "STOPPED", label);
+    assert.equal(res.steps[0].dispatched.code, "OWNER_APPROVAL_REQUIRED", label);
+    assert.equal(h.calls.length, 1, `${label}: runner not called`);
+  }
+});
+
+await test("6 HEAD 이동: 승인 후 HEAD가 움직이면 OWNER_APPROVAL_STALE이고, 실행 직전 재확인에서도 막힌다", async () => {
+  // 6a: approval recorded at HEAD1, then HEAD moves on to HEAD2 before the run.
+  const a = build({ statuses: statusesAB });
+  const completionA = await startA(a);
+  a.head.value = HEAD1;
+  a.approvals.B = approvalFor("B", HEAD1);
+  a.head.value = HEAD2;
+  const resA = await a.engine.onCompletion(completionA);
+  assert.equal(resA.steps[0].dispatched.code, "OWNER_APPROVAL_STALE");
+  assert.equal(a.calls.length, 1, "6a: runner not called");
+
+  // 6b: HEAD matches the approval on the first check, then moves before the re-check right before the runner.
+  const b = build({ statuses: statusesAB });
+  const completionB = await startA(b);
+  b.head.queue = [HEAD0, HEAD1]; // first check: HEAD0 == approval; re-check: HEAD1
+  const resB = await b.engine.onCompletion(completionB);
+  assert.equal(resB.steps[0].dispatched.code, "OWNER_APPROVAL_STALE");
+  assert.equal(b.calls.length, 1, "6b: runner not called after HEAD moved between checks");
+  assert.equal(b.ledger.readAttempt("B").state, "BLOCKED");
+});
+
+await test("7 Writer 직전 승인 철회: 엔진 확인 후 preStartCheck가 false면 Writer를 띄우지 않고 OWNER_APPROVAL_MISMATCH로 BLOCKED", async () => {
+  const h = build({ statuses: statusesAB });
+  const completionA = await startA(h);
+  h.beforeStart.B = () => { h.approvals.B = null; }; // revoked after the engine's two checks, before the Writer check
+  const res = await h.engine.onCompletion(completionA);
+  const stopped = res.steps[0].dispatched;
+  assert.equal(stopped.status, "STOPPED");
+  assert.equal(stopped.code, "OWNER_APPROVAL_MISMATCH");
+  assert.equal(h.calls.length, 1, "B's Writer is not started: only A ran");
+  const attemptB = h.ledger.readAttempt("B");
+  assert.equal(attemptB.state, "BLOCKED");
+  assert.equal(attemptB.code, "OWNER_APPROVAL_MISMATCH");
+  assert.equal(attemptB.approvalRevision, HEAD0);
+});
+
+await test("8 소스 변경만으로는 OWNER_APPROVAL_STALE 차단이 풀리지 않는다 (승인 revision이 그대로면 ALREADY_DISPATCHED)", async () => {
+  const h = build({ statuses: statusesAB });
+  const completionA = await startA(h);
+  h.head.value = HEAD1;
+  await h.engine.onCompletion(completionA);
+  assert.equal(h.ledger.readAttempt("B").code, "OWNER_APPROVAL_STALE");
+
+  // A new source observation: B's sourceRevision changes, but the Owner approval (HEAD0) is unchanged.
+  const observed = h.store.value;
+  const newer = { ...observed, inventory: observed.inventory.map(row => row.id === "B"
+    ? { ...row, sourceRevision: "jira-snapshot/rev-new" } : row) };
+  const retry = await h.engine.dispatch("B", newer);
+  assert.equal(retry.status, "STOPPED");
+  assert.equal(retry.code, "ALREADY_DISPATCHED");
+  assert.equal(h.calls.length, 1, "runner not called for B");
+  const attemptB = h.ledger.readAttempt("B");
+  assert.equal(attemptB.state, "BLOCKED");
+  assert.equal(attemptB.code, "OWNER_APPROVAL_STALE");
+});
+
+await test("9 명시 dispatch: A가 아직 DISPATCHED(미완료)인 동안 승인된 B를 명시 dispatch해도 NOT_AFTER_COMPLETION으로 멈추고 runner를 부르지 않는다", async () => {
+  const h = build({ statuses: statusesAB });
+  const a = await h.engine.dispatch("A", h.store.value);
+  assert.equal(a.status, "DISPATCHED", "the initial dispatch of A (no other open Attempt) still works");
+  assert.equal(h.ledger.readAttempt("A").state, "DISPATCHED");
+  // B has a valid Owner approval at the current HEAD, so only the ordering rule can stop it.
+  const explicit = await h.engine.dispatch("B", h.store.value);
+  assert.equal(explicit.status, "STOPPED");
+  assert.equal(explicit.code, "NOT_AFTER_COMPLETION");
+  assert.equal(h.calls.length, 1, "runner called for A only; B never reaches the runner");
+  assert.equal(h.ledger.readAttempt("B"), null, "no Attempt is created for B");
+});
+
+process.stdout.write(`\n${count} passed, ${failed} failed\n`);
+fs.rmSync(root, { recursive: true, force: true });
+process.exitCode = failed === 0 ? 0 : 1;

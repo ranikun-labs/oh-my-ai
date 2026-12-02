@@ -196,12 +196,15 @@ console.log(ownerApprovalDigest(approval));
 // 레포 밖 시험 드라이버. 레포에 커밋하지 않는다. 미확인 항목은 실행 전에 채운다.
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { createContinuationLedger, createF4AutoContinue } from "<REPO>/scripts/lib/f4-auto-continue.mjs";
 import { runCodexRequest, ownerApprovalDigest } from "<REPO>/scripts/lib/cross-runtime-codex-runner.mjs";
 
 const WT = process.env.WT;
 const RUN_DIR = process.env.RUN_DIR;
-const approvals = JSON.parse(fs.readFileSync(process.env.APPROVALS, "utf8")); // {A: {...}, B: {...}}
+// Owner-recorded approvals {A: {...}, B: {...}}, re-read on every call. The driver never writes this file.
+// B's entry is written by the Owner after A's result, with B's revision = the HEAD that A produced (see 4.4).
+const readApprovals = () => JSON.parse(fs.readFileSync(process.env.APPROVALS, "utf8"));
 const runnerCalls = [];
 
 const engine = createF4AutoContinue({
@@ -209,17 +212,23 @@ const engine = createF4AutoContinue({
   checkpointStore: null,   // 미확인 — 실행 시 확인: RPL-120 store 구현 (readCheckpoint / compareAndSetCheckpoint)
   approvedScope: null,     // 미확인 — 실행 시 확인: { objectiveId, items: [{ id, primaryJira, ... }] }
   observeSource: null,     // 미확인 — 실행 시 확인: 신뢰된 reader. null이면 DONE을 확인할 수 없어 진행하지 않는다
-  buildRequest: ({ taskId, attemptId }) => ({
-    model: "<정책 허용값>", effort: "<정책 허용값>",   // model-policy 허용 조합만 (허용 값은 미확인)
-    mode: "NEW", cwd: WT, worktreeRoots: [WT],
-    timeoutMs: 900000, usageCeilingPercent: 80,
-    promptText: fs.readFileSync(`${RUN_DIR}/prompt-${taskId}.txt`, "utf8"),
-    writerLease: {
-      taskId, attemptId, worktreePath: WT,
-      ownerApprovalRef: ownerApprovalDigest(approvals[taskId]),
-      ownerApproval: approvals[taskId],
-    },
-  }),
+  readOwnerApproval: async ({ taskId }) => readApprovals()[taskId] ?? null,
+  readWorktreeHead: async ({ worktreePath }) => execFileSync("git", ["-C", worktreePath, "rev-parse", "HEAD"],
+    { encoding: "utf8" }).trim(),
+  buildRequest: ({ taskId, attemptId }) => {
+    const ownerApproval = readApprovals()[taskId];   // 드라이버가 HEAD에서 만들지 않는다. 기록된 승인만 쓴다
+    return {
+      model: "<정책 허용값>", effort: "<정책 허용값>",   // model-policy 허용 조합만 (허용 값은 미확인)
+      mode: "NEW", cwd: WT, worktreeRoots: [WT],
+      timeoutMs: 900000, usageCeilingPercent: 80,
+      promptText: fs.readFileSync(`${RUN_DIR}/prompt-${taskId}.txt`, "utf8"),
+      writerLease: {
+        taskId, attemptId, worktreePath: WT,
+        ownerApprovalRef: ownerApprovalDigest(ownerApproval),
+        ownerApproval,
+      },
+    };
+  },
   runner: async request => { runnerCalls.push(request.writerLease.taskId); return runCodexRequest(request); },
   newAttemptId: () => randomUUID(),
   writer: "codex-writer",

@@ -260,6 +260,30 @@ try {
   });
 
   // D. Scope, dirty tree, push guard
+  await test("preStartCheck false: Writer is blocked as OWNER_APPROVAL_CHANGED, codex never spawns, locks released", async () => {
+    const f = fixture();
+    let checked = 0;
+    f.request.preStartCheck = async () => { checked += 1; return false; };
+    const result = await run(f);
+    assert.equal(checked, 1, "checked once, right before the Writer starts");
+    assert.equal(result.status, "BLOCKED");
+    assert.equal(result.code, "OWNER_APPROVAL_CHANGED");
+    assert.equal(f.calls.some(call => call.args.includes("exec")), false, "codex exec was not spawned");
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("preStartCheck throwing is treated as not approved (blocked, no spawn)", async () => {
+    const f = fixture();
+    f.request.preStartCheck = async () => { throw new Error("approval store unavailable"); };
+    assert.equal((await run(f)).code, "OWNER_APPROVAL_CHANGED");
+    assert.equal(f.calls.some(call => call.args.includes("exec")), false, "codex exec was not spawned");
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("preStartCheck true: the run proceeds as before", async () => {
+    const f = fixture();
+    f.request.preStartCheck = async () => true;
+    assert.equal((await run(f)).status, "SUCCEEDED");
+    assert.deepEqual(lockFiles(f), []);
+  });
   await test("a dirty worktree is refused before spawn and leaves no record behind", async () => {
     const f = fixture();
     fs.writeFileSync(path.join(f.repo.wt, "src", "untracked.txt"), "x\n");
@@ -653,6 +677,26 @@ try {
     assert.equal(swapped, true, "the swap must run during the late HEAD re-check");
     assert.equal(result.code, "EXECUTABLE_CHANGED", JSON.stringify(result));
     assert.equal(f.calls.some(call => call.args.includes("exec")), false, "no exec child may spawn after a swap");
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("approval revoked during runCodex's async prep (login child) blocks the exec spawn", async () => {
+    const f = fixture();
+    const baseSpawn = f.deps.spawn;
+    let revoked = false;
+    f.deps.spawn = (exe, args, options) => {
+      // The Owner revokes the approval while runCodex's login child runs (after the runner's pre-run checks).
+      if (!revoked && args[0] === "login") revoked = true;
+      return baseSpawn(exe, args, options);
+    };
+    let checked = 0;
+    // Approved at the time of the first check; revoked by the time the Writer is about to start.
+    f.request.preStartCheck = async () => { checked += 1; return !revoked; };
+    const result = await run(f);
+    assert.equal(revoked, true, "the login child must run and revoke the approval");
+    assert.equal(result.status, "BLOCKED", JSON.stringify(result));
+    assert.equal(result.code, "OWNER_APPROVAL_CHANGED", JSON.stringify(result));
+    assert.equal(f.calls.some(call => call.args.includes("exec")), false, "no exec child may spawn after revocation");
+    assert.equal(checked, 1, "preStartCheck is called once, right before the Writer starts");
     assert.deepEqual(lockFiles(f), []);
   });
 
