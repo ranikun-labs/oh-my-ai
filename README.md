@@ -630,6 +630,18 @@ harness-event report --since-days 30
 
 ### AI 설치 가이드
 
+**가장 짧은 설치 (권장)**
+
+```bash
+git clone https://github.com/ranikun-labs/oh-my-ai && cd oh-my-ai && ./install
+```
+
+- `./install`은 읽기 전용 점검 → 공용 지침·CLI·훅 연결 → Core Skill(Claude·Codex) 연결을 순서대로 실행한다. 기존 파일과 충돌하면 아무것도 바꾸지 않고 멈추며 충돌 경로를 보여준다.
+- 설치 후 최신화는 같은 저장소에서 `oh-my-ai update`로 변경 내용을 먼저 확인하고, `oh-my-ai update --apply`로 적용한다. 적용은 clean fast-forward만 하며 render·Core 링크·doctor까지 이어진다. `oh-my-ai install`은 기본 dry-run이고 `--apply`를 붙여야 적용된다.
+- 마지막에 Codex에서 `/hooks`를 한 번 열어 훅을 신뢰(trust)로 승인해야 한다. 자동 승인되지 않는다.
+- `oh-my-ai`가 PATH에 없다고 나오면 셸 설정에 `export PATH="$HOME/.local/bin:$PATH"` 한 줄을 추가한다.
+
+**고급: 단계별 make 타겟** (아래 절차는 같은 일을 단계별로 하거나 특정 단계만 다시 실행할 때 쓴다)
 AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따르는 절차다. 아래 명령은 모두 이 레포에 이미 있는 Makefile 타겟이다.
 
 **공통 순서**
@@ -638,6 +650,7 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
 2. 읽기 전용 점검: `make doctor`. 기존 스킬·설정·훅을 바꾸지 않는다. 충돌(`conflict`), 손상(`incomplete`), 기존 로컬 Skill 이름 충돌을 먼저 확인한다.
 3. 승인: 2단계의 점검 결과(충돌·손상·기존 Skill 이름 충돌 포함)를 사용자에게 보여주고 설치 승인을 받는다. 승인 전에는 `~/.claude`, `~/.codex`, `~/.agents`, `~/.local/bin`의 설정·Hook·Skill을 수정하는 명령을 실행하지 않는다.
 4. 설치(승인 후에만): `make install-shared`. 승인 후에는 추가 입력 없이 끝난다. 관리 Hook만 기존 settings/hooks에 additive merge하고 `work-start`만 개별 링크한다.
+   Codex용 workflow Skill 3개(`dev-main-flow`, `adaptive-goal-closure`, `engineering-communication-ko`)를 `~/.agents/skills`에 따로 연결하려면 `make install-dev-main-flow`를 추가로 실행한다(옵트인). 먼저 `make doctor-dev-main-flow`(읽기 전용)나 `make install-dev-main-flow DRY_RUN=1`로 확인할 수 있다.
 5. 검증: `make doctor-strict`(실패 시 nonzero 종료), 아래 "검증" 절.
 6. (선택, 로컬 전용) 세션 시작 시 자동 최신화: 셸 프로필에 `export OH_MY_AI_AUTO_UPDATE=1`을 둔다. 기본값은 꺼짐이다.
    켜지면 세션 시작 시 기본 브랜치가 깨끗하고 origin에서 ff-only로만 앞서 나갈 수 있을 때 `git fetch` + `git merge --ff-only`를 실행하며, 6시간에 한 번만 시도한다. 실패·오프라인·분기 시에는 조용히 건너뛴다.

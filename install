@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# oh-my-ai 최초 설치 부트스트랩. CLI(~/.local/bin/oh-my-ai)가 아직 PATH에 없어도 실행된다.
+# 실제 설치 로직은 scripts/lib/one-command-install.mjs (읽기 전용 점검 → install-shared → Core 링크). 여기서는 node로 넘길 뿐이다.
+set -euo pipefail
+
+src="${BASH_SOURCE[0]}"
+while [ -L "$src" ]; do
+  dir="$(cd -P "$(dirname "$src")" && pwd)"
+  src="$(readlink "$src")"
+  case "$src" in /*) ;; *) src="$dir/$src" ;; esac
+done
+REPO="$(cd -P "$(dirname "$src")" && pwd)"
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "중단: node가 필요합니다 (Node.js 18 이상). 설치 후 ./install 을 다시 실행하세요." >&2
+  exit 1
+fi
+
+exec node "$REPO/scripts/lib/one-command-install.mjs"

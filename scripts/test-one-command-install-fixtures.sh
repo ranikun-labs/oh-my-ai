@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# oh-my-ai 한 줄 설치(./install, oh-my-ai install/update) 픽스처. install은 ./install 부트스트랩, update는 master CLI 규칙을 검증한다.
+# 모든 실행은 임시 HOME에서 env -i로 격리하고, 실제 ~/.claude·~/.local/bin 은 건드리지 않는다.
+set -euo pipefail
+
+REPO="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/oh-my-ai-one-command.XXXXXX")"
+cleanup() {
+  [ "${KEEP_ONE_COMMAND_ARTIFACTS:-}" = "1" ] || rm -rf -- "$TEMP_ROOT"
+}
+trap cleanup EXIT
+
+NODE_BIN="$(command -v node)" || { echo "node is required" >&2; exit 1; }
+NODE_DIR="$(dirname "$NODE_BIN")"
+CORE_SKILLS="dev-main-flow adaptive-goal-closure senior f1 project-context engineering-communication-ko"
+
+fail() {
+  echo "fixture failure: $*" >&2
+  exit 1
+}
+
+# 임시 HOME 안에서 명령을 실행한다. PATH에는 ~/.local/bin을 넣지 않는 것이 기본이다.
+run_isolated() {
+  local home_dir="$1"
+  local path_prefix="$2"
+  shift 2
+  env -i HOME="$home_dir" PATH="${path_prefix:+$path_prefix:}$NODE_DIR:/usr/bin:/bin" TMPDIR="$TEMP_ROOT" "$@"
+}
+
+# 현재 작업 트리를 임시 저장소로 복제하고 커밋해 깨끗한 상태로 만든다 (실행 파일 모드 보존).
+make_clone() {
+  local name="$1"
+  local clone="$TEMP_ROOT/$name/repo"
+  mkdir -p "$(dirname "$clone")"
+  git clone --quiet --local --no-hardlinks "$REPO" "$clone"
+  if ! git diff --quiet HEAD --; then
+    git diff --binary HEAD -- | git -C "$clone" apply
+  fi
+  git ls-files --others --exclude-standard -z | while IFS= read -r -d '' file; do
+    mkdir -p "$clone/$(dirname "$file")"
+    cp -p "$REPO/$file" "$clone/$file"
+  done
+  git -C "$clone" add -A
+  if ! git -C "$clone" diff --cached --quiet; then
+    git -C "$clone" -c user.name=fixture -c user.email=fixture@example.invalid commit --quiet -m "fixture snapshot"
+  fi
+  printf '%s\n' "$clone"
+}
+
+assert_link() {
+  local path="$1"
+  local target="$2"
+  [ -L "$path" ] || fail "expected symlink: $path"
+  [ "$(readlink "$path")" = "$target" ] || fail "unexpected target for $path: $(readlink "$path")"
+  [ -e "$path" ] || fail "dangling symlink: $path"
+}
+
+assert_contains() {
+  local text="$1"
+  local file="$2"
+  grep -q -F -- "$text" "$file" || { cat "$file" >&2; fail "missing text in output: $text"; }
+}
+
+assert_not_contains() {
+  local text="$1"
+  local file="$2"
+  if grep -q -F -- "$text" "$file"; then cat "$file" >&2; fail "unexpected text in output: $text"; fi
+}
+
+snapshot() {
+  # 링크 대상과 파일 내용 체크섬으로 HOME 상태를 비교한다 (mtime 제외).
+  local home_dir="$1"
+  { find "$home_dir" -type l -printf '%p -> %l\n'
+    find "$home_dir" -type f -exec cksum {} +
+  } | sort
+}
+
+echo "== A. fresh ./install"
+clone="$(make_clone fresh)"
+home_a="$TEMP_ROOT/fresh-home"
+mkdir -p "$home_a"
+run_isolated "$home_a" "" "$clone/install" > "$TEMP_ROOT/fresh-1.out" 2>&1 \
+  || { cat "$TEMP_ROOT/fresh-1.out" >&2; fail "fresh ./install exited nonzero"; }
+assert_link "$home_a/.claude/CLAUDE.md" "$clone/claude/CLAUDE.md"
+assert_link "$home_a/.codex/AGENTS.md" "$clone/AGENTS.md"
+assert_link "$home_a/.local/bin/oh-my-ai" "$clone/scripts/oh-my-ai.mjs"
+assert_link "$home_a/.local/bin/harness-event" "$clone/scripts/harness-event.mjs"
+for skill in $CORE_SKILLS; do
+  [ -L "$home_a/.claude/skills/$skill" ] || fail "missing Claude core skill link: $skill"
+  [ -L "$home_a/.agents/skills/$skill" ] || fail "missing Codex core skill link: $skill"
+  [ -e "$home_a/.claude/skills/$skill/SKILL.md" ] || fail "dangling Claude core skill: $skill"
+  [ -e "$home_a/.agents/skills/$skill/SKILL.md" ] || fail "dangling Codex core skill: $skill"
+done
+assert_contains "=== oh-my-ai 설치 완료" "$TEMP_ROOT/fresh-1.out"
+assert_contains "/hooks" "$TEMP_ROOT/fresh-1.out"
+# ~/.local/bin 이 PATH에 없으면 한 줄 안내가 나와야 한다.
+assert_contains 'export PATH="$HOME/.local/bin:$PATH"' "$TEMP_ROOT/fresh-1.out"
+echo "ok: fresh install links (CLAUDE.md, AGENTS.md, CLI, 6 core skills x 2 runtimes) and PATH hint"
+
+echo "== A2. CLI on PATH after install"
+run_isolated "$home_a" "$home_a/.local/bin" oh-my-ai > "$TEMP_ROOT/cli-help.out" 2>&1 || true
+assert_contains "oh-my-ai install" "$TEMP_ROOT/cli-help.out"
+assert_contains "oh-my-ai update" "$TEMP_ROOT/cli-help.out"
+echo "ok: ~/.local/bin/oh-my-ai resolves and lists install/update"
+
+echo "== B. second run is idempotent"
+before="$(snapshot "$home_a")"
+run_isolated "$home_a" "$home_a/.local/bin" "$clone/install" > "$TEMP_ROOT/fresh-2.out" 2>&1 \
+  || { cat "$TEMP_ROOT/fresh-2.out" >&2; fail "second ./install exited nonzero"; }
+after="$(snapshot "$home_a")"
+[ "$before" = "$after" ] || { diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") >&2 || true; fail "second run changed HOME state"; }
+assert_not_contains "linked: " "$TEMP_ROOT/fresh-2.out"
+assert_not_contains "PATH" "$TEMP_ROOT/fresh-2.out"
+assert_contains "=== oh-my-ai 설치 완료" "$TEMP_ROOT/fresh-2.out"
+echo "ok: second run exits 0, changes nothing, and no PATH hint when ~/.local/bin is on PATH"
+
+echo "== C. conflict stops before any change"
+clone_c="$(make_clone conflict)"
+home_c="$TEMP_ROOT/conflict-home"
+mkdir -p "$home_c/.claude" "$home_c/.local/bin"
+printf 'USER-OWN-INSTRUCTIONS\n' > "$home_c/.claude/CLAUDE.md"
+other_cli="$TEMP_ROOT/other-cli.mjs"
+printf '// another checkout\n' > "$other_cli"
+ln -s "$other_cli" "$home_c/.local/bin/oh-my-ai"
+if run_isolated "$home_c" "" "$clone_c/install" > "$TEMP_ROOT/conflict.out" 2>&1; then
+  cat "$TEMP_ROOT/conflict.out" >&2
+  fail "conflicting install unexpectedly exited 0"
+fi
+assert_contains "중단" "$TEMP_ROOT/conflict.out"
+assert_contains "exists-local" "$TEMP_ROOT/conflict.out"
+assert_contains "exists-symlink" "$TEMP_ROOT/conflict.out"
+[ -f "$home_c/.claude/CLAUDE.md" ] && [ ! -L "$home_c/.claude/CLAUDE.md" ] || fail "user CLAUDE.md was replaced"
+[ "$(cat "$home_c/.claude/CLAUDE.md")" = "USER-OWN-INSTRUCTIONS" ] || fail "user CLAUDE.md content changed"
+[ "$(readlink "$home_c/.local/bin/oh-my-ai")" = "$other_cli" ] || fail "existing CLI symlink was repointed"
+[ ! -e "$home_c/.codex/AGENTS.md" ] || fail "install wrote Codex files despite conflict"
+[ ! -e "$home_c/.agents/skills/dev-main-flow" ] || fail "install wrote skills despite conflict"
+echo "ok: conflicts stop the install, nothing is overwritten or created"
+
+echo "== C2. existing user skill directory is preserved"
+home_s="$TEMP_ROOT/skill-conflict-home"
+mkdir -p "$home_s/.agents/skills/senior"
+printf 'USER-SKILL\n' > "$home_s/.agents/skills/senior/SKILL.md"
+if run_isolated "$home_s" "" "$clone_c/install" > "$TEMP_ROOT/skill-conflict.out" 2>&1; then
+  cat "$TEMP_ROOT/skill-conflict.out" >&2
+  fail "skill conflict install unexpectedly exited 0"
+fi
+assert_contains "senior: conflict" "$TEMP_ROOT/skill-conflict.out"
+[ "$(cat "$home_s/.agents/skills/senior/SKILL.md")" = "USER-SKILL" ] || fail "user skill directory was modified"
+[ ! -L "$home_s/.agents/skills/senior" ] || fail "user skill directory was replaced by a symlink"
+echo "ok: existing user skill directory is reported as conflict and preserved"
+
+echo "== D. oh-my-ai update --apply refuses a dirty tree"
+# update의 안전 규칙은 scripts/lib/oh-my-ai-facade.mjs(master)가 정본이다. 여기서는 그 규칙이 설치 경로와 함께 유지되는지만 확인한다.
+clone_u="$(make_clone update)"
+home_u="$TEMP_ROOT/update-home"
+mkdir -p "$home_u"
+git -C "$clone_u" checkout -q -B master
+head_before="$(git -C "$clone_u" rev-parse HEAD)"
+printf 'local edit\n' >> "$clone_u/README.md"
+if run_isolated "$home_u" "" "$NODE_BIN" "$clone_u/scripts/oh-my-ai.mjs" update --apply > "$TEMP_ROOT/update-dirty.out" 2>&1; then
+  cat "$TEMP_ROOT/update-dirty.out" >&2
+  fail "update --apply on dirty tree exited 0"
+fi
+assert_contains "working tree is dirty" "$TEMP_ROOT/update-dirty.out"
+[ "$(git -C "$clone_u" rev-parse HEAD)" = "$head_before" ] || fail "update moved HEAD on dirty tree"
+[ ! -e "$home_u/.local/bin/oh-my-ai" ] || fail "update linked CLI on dirty tree"
+echo "ok: update --apply refuses a dirty tree without moving HEAD or linking anything"
+
+echo "== E. oh-my-ai update (check only) is read-only"
+git -C "$clone_u" checkout -q -- README.md
+snap_before="$(snapshot "$home_u")"
+run_isolated "$home_u" "" "$NODE_BIN" "$clone_u/scripts/oh-my-ai.mjs" update > "$TEMP_ROOT/update-check.out" 2>&1 \
+  || { cat "$TEMP_ROOT/update-check.out" >&2; fail "update check exited nonzero"; }
+assert_contains "update check" "$TEMP_ROOT/update-check.out"
+[ "$(snapshot "$home_u")" = "$snap_before" ] || fail "update check changed HOME"
+[ "$(git -C "$clone_u" rev-parse HEAD)" = "$head_before" ] || fail "update check moved HEAD"
+echo "ok: update without --apply only reports and changes nothing"
+
+echo "PASS: one-command install/update fixtures"
