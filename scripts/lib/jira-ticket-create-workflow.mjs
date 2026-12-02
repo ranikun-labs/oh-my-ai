@@ -1,4 +1,7 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, mkdirSync, openSync, writeSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 const CONTRACT_FIELDS = [
   "Summary", "Context", "Goal", "Source of Truth", "In Scope", "Out of Scope",
@@ -243,6 +246,31 @@ function previewId(payload) {
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 }
 
+// 소비 원장 위치: 명시 환경변수 우선, 없으면 사용자 state 디렉터리. 시도(attempt)마다 파일 하나를 'wx'로 만든다.
+function legacyConsumptionDir() {
+  if (process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR) return process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR;
+  return join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "oh-my-ai", "jira-preview-consumed");
+}
+
+/** Returns "claimed" once per (preview, attempt). Any reload of the same attempt sees "consumed". Fails closed on I/O errors. */
+function claimLegacyConsumption(state, previewIdValue) {
+  if (typeof state.attempt_id !== "string" || !state.attempt_id) return "missing_attempt";
+  try {
+    const dir = legacyConsumptionDir();
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = join(dir, createHash("sha256").update(`${previewIdValue}\n${state.attempt_id}`).digest("hex") + ".json");
+    const fd = openSync(file, "wx", 0o600);
+    try {
+      writeSync(fd, JSON.stringify({ preview_id: previewIdValue, attempt_id: state.attempt_id, consumed_at: new Date().toISOString() }) + "\n");
+    } finally {
+      closeSync(fd);
+    }
+    return "claimed";
+  } catch (error) {
+    return error?.code === "EEXIST" ? "consumed" : "ledger_error";
+  }
+}
+
 function createDescription(snapshot) {
   const header = [
     `Product: ${snapshot.product}`, `Primary Repository: ${snapshot.primary_repository}`, `Area: ${snapshot.area}`,
@@ -303,6 +331,8 @@ export function beginJiraTicketCreateWorkflow(input) {
     capabilities: input.capabilities ?? {},
     runtime_evidence: input.runtime_evidence ?? {},
     report: baseReport(),
+    // 시도(attempt) 식별자. 저장본 재적재로 같은 시도가 되살아나는지 원장으로 가린다.
+    attempt_id: randomUUID(),
   };
   state.report.preview_evidence.push(`Runtime: ${state.runtime ?? "unknown"}`);
   state.target_mode = state.metadata?.target_create != null;
@@ -367,7 +397,9 @@ export function applyJiraSearchResult(state, search) {
   state.report.preview_evidence.push(`Search result: ${search.status ?? "unknown"}`, `Search tool calls: ${search.tool_call_count}`);
   if (search.status === "exact_duplicate") {
     // 같은 제목이어도 상위 이슈가 같다는 근거(issue.parent)가 있어야 재사용 후보가 된다. 불일치·미확인은 사람이 결정한다.
-    const sameParent = (search.issue?.parent ?? null) === (state.metadata?.parent ?? null);
+    // parent 필드가 없으면 미확인이다. 미확인을 null(확인된 최상위)로 읽으면 최상위 요청이 잘못 exact가 된다.
+    const candidateParentVerified = search.issue !== undefined && search.issue !== null && Object.hasOwn(search.issue, "parent") && search.issue.parent !== undefined;
+    const sameParent = candidateParentVerified && (search.issue.parent ?? null) === (state.metadata?.parent ?? null);
     if (!sameParent) return terminal(state, {
       duplicate_status: "similar", approval_status: "decision_required", reuse_candidate: search.issue ?? null,
       allowed_next_step: "같은 제목이지만 상위 이슈가 다르거나 확인되지 않는다. Owner가 재사용 또는 새 Create를 결정한다",
@@ -431,6 +463,16 @@ export function applyJiraPreviewApproval(state, approval) {
   if (approval?.status !== "approved" || !approval.preview_id || approval.preview_id !== state.preview_id || approval.preview_id !== currentPreviewId || storedPreviewId !== currentPreviewId) {
     return terminal(state, {
       approval_status: "stale_or_missing", verification_status: "not_verifiable", allowed_next_step: "현재 Preview를 다시 승인",
+    });
+  }
+  // 레거시 경로: 소비 표지는 상태 JSON 안에만 두면 저장본 재적재로 되돌아간다. 소비 기록을 상태 밖 원장에 원자적으로 남긴다.
+  if (!state.target_mode) {
+    const claim = claimLegacyConsumption(state, state.preview_id);
+    if (claim !== "claimed") return terminal(state, {
+      approval_status: "blocked", verification_status: "not_verifiable",
+      allowed_next_step: claim === "consumed"
+        ? "이미 Create 허가에 쓰인 Preview다(소비 원장 기록). 저장본을 다시 불러와 재승인하지 않는다. 새 작업 요청으로 새 Preview를 만든다"
+        : "소비 원장을 확인할 수 없어 Create를 허가하지 않는다(fail-closed). 원장 경로와 권한을 확인한다",
     });
   }
   state.report.approval_status = "approved";

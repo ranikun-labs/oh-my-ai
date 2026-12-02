@@ -5,8 +5,14 @@
 // (2) 중복 검색은 상위 이슈(parent)를 비교해야 한다. 같은 제목이라도 다른 상위 아래의 이슈는 재사용 대상이 아니다.
 
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { CONTRACT_FIELDS } from "./lib/jira-ticket-create-workflow.mjs";
 import { handleJiraTicketRuntimeInput } from "./lib/jira-ticket-runtime-entry.mjs";
+
+// 레거시 소비 원장을 테스트 전용 임시 디렉터리로 돌린다(사용자 state 디렉터리에 기록하지 않음).
+process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR ??= mkdtempSync(join(tmpdir(), "jira-preview-ledger-"));
 
 const contract = Object.fromEntries(CONTRACT_FIELDS.map((field) => [field, field === "Summary" ? "Duplicate guard ticket" : `Verified ${field}`]));
 const metadata = { project: "RPL", issue_type: "Task", assignee: "Park", priority: "High", product: "Dev Harness", repository: "aixion1506/oh-my-ai", area: "Jira Workflow", branch: "feat/RPL-21", pr: "#75", current_head: "4a6f967" };
@@ -48,5 +54,21 @@ assert.equal(exactSameParent.report.duplicate_status, "exact", "same title under
 const exactWithoutParent = handle({ event: "search_result", state: step.state, result: { status: "exact_duplicate", tool_call_count: 1, issue: { key: "RPL-78" } } });
 assert.notEqual(exactWithoutParent.report.duplicate_status, "exact", "missing parent evidence must not count as the same parent");
 console.log("passed: duplicate-detection-compares-parent");
+
+// (3) 회귀(MAJOR): 최상위 요청(상위 없음)에서 검색 결과의 상위 이슈가 "미확인"(parent 필드 없음)이면 exact가 아니다.
+// 기존 구현은 미확인을 null(확인된 최상위)로 취급해 같은 제목이면 바로 재사용(exact)으로 판정했다.
+const topMetadata = { ...metadata };
+step = handle({ event: "start", runtime: "codex", contract, metadata: topMetadata, capabilities, runtime_evidence });
+assert.equal(step.required_action?.type, "jira.search_required", "fixture: top-level request searches first");
+const unverifiedTopParent = handle({ event: "search_result", state: step.state, result: { status: "exact_duplicate", tool_call_count: 1, issue: { key: "RPL-79" } } });
+assert.notEqual(unverifiedTopParent.report.duplicate_status, "exact", "unverified parent of a same-title issue must not count as a verified top-level match");
+assert.equal(unverifiedTopParent.required_action, null, "unverified parent must not produce a Preview or Create request");
+assert.equal(unverifiedTopParent.report.approval_status, "decision_required", "unverified parent is a human decision, not automatic reuse");
+
+// 확인된 최상위(parent: null 명시)는 같은 제목이면 재사용 후보가 된다.
+step = handle({ event: "start", runtime: "codex", contract, metadata: topMetadata, capabilities, runtime_evidence });
+const verifiedTopParent = handle({ event: "search_result", state: step.state, result: { status: "exact_duplicate", tool_call_count: 1, issue: { key: "RPL-80", parent: null } } });
+assert.equal(verifiedTopParent.report.duplicate_status, "exact", "a verified top-level parent (explicit null) with the same title is an exact duplicate");
+console.log("passed: unverified-top-level-parent-is-not-exact");
 
 console.log("jira-ticket duplicate guard regression passed");
