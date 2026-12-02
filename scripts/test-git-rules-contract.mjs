@@ -40,6 +40,24 @@ check("later update rule present", text.includes("이후 갱신"));
 check("push-time re-read rule removed", !text.includes("push 직전 확인한 원격 SHA"));
 check("pre-rewrite recorded SHA rule present", text.includes("재작성(rebase·amend) 시작 전에 기록한 원격 SHA"));
 
+// Rule 4: promotion paths differ by stage. Work branch -> dev integrates with
+// rebase merge; dev -> main promotion uses a merge commit (no rebase) so the
+// SHAs recorded in review/apply records stay valid. main is reached by PR only.
+const lines = text.split("\n");
+const findLine = (...needles) => lines.find((l) => needles.every((n) => l.includes(n))) ?? "";
+
+check("work→dev rebase merge rule present", findLine("작업 브랜치 → dev", "rebase merge") !== "");
+
+const promotionLine = findLine("dev → main", "merge commit");
+check("dev→main merge commit rule present", promotionLine !== "");
+check("dev→main has no rebase at promotion step", promotionLine.includes("rebase") && promotionLine.includes("하지 않"));
+check("dev→main is PR-only", promotionLine.includes("PR"));
+check("main direct push is forbidden", findLine("main", "직접", "push", "금지") !== "");
+
+// Rule 5: current scope (master only) and the release transition are both stated.
+check("current master-only scope stated", text.includes("master만 사용") && text.includes("rebase 규칙만 적용"));
+check("release transition (master becomes dev, new main) stated", text.includes("master가 dev") && text.includes("새 main"));
+
 if (failures.length > 0) {
   console.error("test-git-rules-contract failed:");
   for (const f of failures) console.error(`  - ${f}`);
