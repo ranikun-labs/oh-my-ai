@@ -51,6 +51,9 @@ jobs:
           const skill = fs.readFileSync(skillPath, 'utf8');
           const match = skill.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
           assert.ok(match, 'SKILL.md must have frontmatter');
+          // provenance(metadata.source·summary)와 routing 부재는 암묵 호출 계약과 무관하게 항상 검사한다.
+          const { validateDevMainFlowProvenance, validateExplicitOnlyAgentMetadata } = require(path.join(root, 'scripts', 'lib', 'skill-frontmatter-validation.cjs'));
+          validateDevMainFlowProvenance(match[1]);
           // 계약: 사용자 명시 호출 + AI 제안 호출. 오발동 방지를 위해 description이 개발 착수·재개로 범위를 좁히는지 확인한다.
           assert.ok(!/^disable-model-invocation:\s*true/m.test(match[1]), 'dev-main-flow must allow AI-proposed invocation');
           assert.ok(/^description:.*Use only for development start or resume requests/m.test(match[1]), 'description must restrict to development start/resume');
@@ -61,6 +64,8 @@ jobs:
           // 명시적 boolean false 만 통과(키 누락·"false" 문자열 불가). Owner decision 2026-12-02.
           const { explicitInvocationOnly } = require(path.join(root, 'scripts', 'lib', 'skill-invocation-policy.cjs'));
           assert.ok(explicitInvocationOnly(agentMetadata), 'Codex metadata must set policy.allow_implicit_invocation to boolean false (Owner decision 2026-12-02)');
+          // launcher default_prompt 는 'Use $dev-main-flow' 를 포함해야 하며 정책 값도 함께 확인한다.
+          validateExplicitOnlyAgentMetadata(agentMetadata);
 
           const linkPath = path.join(root, '.agents', 'skills', 'dev-main-flow');
           assert.ok(fs.lstatSync(linkPath).isSymbolicLink(), 'Repository Skill link must be a symlink');
@@ -78,6 +83,10 @@ jobs:
 
       - name: Validate invocation policy helper against comment-trap fixtures
         run: node scripts/test-skill-invocation-policy.mjs
+
+      - name: Reproduce that the Skill metadata step rejects removed contract fields
+        run: node scripts/test-validate-dev-main-flow-ci-step.mjs
+        timeout-minutes: 2
 
       - name: Validate .claude/skills and .agents/skills exposure links
         env:
