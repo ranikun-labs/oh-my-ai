@@ -553,6 +553,12 @@ function normalizeCreateOutcome(report, created) {
 
 /** Validates a runtime-normalized Create result without constructing a Jira URL or Key. */
 export function applyJiraCreateResult(state, rawCreated) {
+  // A verified Issue is already on record: a late rejection or timeout must not
+  // erase its Key/URL or downgrade applied. Record the conflict and keep the evidence.
+  if (state.report.mutation_status === "applied" && state.report.actual_issue_key && state.report.actual_issue_url) {
+    state.report.write_evidence.push(`Late conflicting Create result recorded (${rawCreated?.kind ?? "unknown"}); verified Issue kept`);
+    return terminal(state, {});
+  }
   // Read prior evidence before anything below writes to the report.
   const created = normalizeCreateOutcome(state.report, rawCreated);
   state.report.create_attempted = true;

@@ -269,6 +269,11 @@ assert.ok(Date.parse(createProof.approval_not_before) <= Date.now(), "approval n
 assert.ok(Date.parse(createProof.approval_not_before) < Date.parse(createProof.approval_expires_at),
   "approval window must be non-empty");
 assert.ok(Date.parse(createProof.approval_expires_at) > Date.now(), "approval expiry must be in the future");
+// Time-bounded evidence (activation, policy, metadata, approval) must expose its earliest deadline and verification time.
+assert.ok(Date.parse(createProof.evidence_checked_at) <= Date.now(), "evidence verification time must not be in the future");
+assert.ok(Date.parse(createProof.evidence_expires_at) > Date.now(), "evidence expiry must be in the future");
+assert.ok(Date.parse(createProof.evidence_expires_at) <= Date.parse(createProof.approval_expires_at),
+  "evidence deadline must not outlive the Owner approval window");
 await signedFlow.verifyGate({ stage: "read", context: {
   key: "RPL-901", fields: ["issuetype", "customfield_10108", "customfield_10109", "customfield_10110"],
   create_request_id: requestId,
