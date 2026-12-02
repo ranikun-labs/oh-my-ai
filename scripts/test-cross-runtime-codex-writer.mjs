@@ -623,6 +623,39 @@ try {
     assert.deepEqual(lockFiles(f), []);
   });
 
+  await test("executable swapped during the late HEAD re-check blocks the exec spawn", async () => {
+    const f = fixture();
+    // A stub executable whose identity can be changed; the shim runs the fake Codex in its place.
+    const stub = path.join(root, `codex-stub-${++seq}`);
+    fs.writeFileSync(stub, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const exe = fs.realpathSync.native(stub);
+    f.request.configuredExecutablePath = exe;
+    const shimmed = f.deps.spawn;
+    f.deps.spawn = (file, args, options) => shimmed(file === exe ? node : file, args, options);
+    let appServerRan = false, swapped = false;
+    f.deps.git = (cwd, args) => {
+      // The first HEAD read after app-server (the usage probe) is runCodex's beforeExecSync re-check.
+      // Replace the executable at that point via rename so its inode, and therefore its identity, changes.
+      if (appServerRan && !swapped && args.join(" ") === "rev-parse HEAD") {
+        swapped = true;
+        const next = `${exe}.next`;
+        fs.writeFileSync(next, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+        fs.renameSync(next, exe);
+      }
+      return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    };
+    const baseSpawn = f.deps.spawn;
+    f.deps.spawn = (file, args, options) => {
+      if (args[0] === "app-server") appServerRan = true;
+      return baseSpawn(file, args, options);
+    };
+    const result = await run(f);
+    assert.equal(swapped, true, "the swap must run during the late HEAD re-check");
+    assert.equal(result.code, "EXECUTABLE_CHANGED", JSON.stringify(result));
+    assert.equal(f.calls.some(call => call.args.includes("exec")), false, "no exec child may spawn after a swap");
+    assert.deepEqual(lockFiles(f), []);
+  });
+
   console.log(`cross-runtime writer tests passed: ${count}`);
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

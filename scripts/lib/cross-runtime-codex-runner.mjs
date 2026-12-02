@@ -236,11 +236,13 @@ async function runCodex(request, deps, sandbox, report = {}, extraEnv = {}, hook
     if (fs.existsSync(outputLastMessagePath)) return blocked("OUTPUT_PATH_EXISTS");
     const args = buildCodexExecArgs({ ...request, sandbox, outputLastMessagePath }, platform);
     if (args.status !== "READY") return args;
-    if (identity(fs.statSync(executable)) !== initial) return blocked("EXECUTABLE_CHANGED");
-    // No await between this gate and the spawn inside track(): the async prep above (login, app-server, rollout)
-    // is where HEAD can move, so the Writer re-checks it here. A TOCTOU window remains between the OS spawn and exec.
+    // Order matters: the HEAD re-check shells out to git, so the executable identity check must run after it.
+    // The async prep above (login, app-server, rollout) is where HEAD can move, so the Writer re-checks it here.
     const gate = hooks.beforeExecSync ? hooks.beforeExecSync() : null;
     if (gate) return gate;
+    if (identity(fs.statSync(executable)) !== initial) return blocked("EXECUTABLE_CHANGED");
+    // No await and no external call between the identity check and the spawn inside track().
+    // A TOCTOU window still remains between the OS spawn and exec.
     dispatched = true;
     const execution = await track(spawnFn, executable, args.argv, { ...options, cwd: args.spawnCwd },
       request.timeoutMs, platform, spawnEnv, request.promptText, false, deps.killTree);
