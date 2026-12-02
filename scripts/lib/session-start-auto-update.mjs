@@ -29,22 +29,26 @@ const INHERITED_GIT_REPO_ENV = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "G
 const NONE = Object.freeze({ applied: false, message: "" });
 
 /**
- * @param {{env?: Record<string,string|undefined>, now?: number, gitTimeoutMs?: number}} [options]
+ * `canonicalOrigin` 은 정식 원격 주소다. 기본값은 oh-my-ai 정식 저장소이며, 픽스처가 로컬 bare 저장소로 대체할 때만 바꾼다.
+ * 세션 훅은 이 옵션을 넘기지 않는다.
+ *
+ * @param {{env?: Record<string,string|undefined>, now?: number, gitTimeoutMs?: number, canonicalOrigin?: string}} [options]
  * @returns {{applied: boolean, message: string}}
  */
 export function runSessionStartAutoUpdate({
   env = process.env,
   now = Date.now(),
   gitTimeoutMs = AUTO_UPDATE_GIT_TIMEOUT_MS,
+  canonicalOrigin = CANONICAL_ORIGIN,
 } = {}) {
   try {
-    return attemptAutoUpdate(env, now, gitTimeoutMs);
+    return attemptAutoUpdate(env, now, gitTimeoutMs, canonicalOrigin);
   } catch {
     return NONE;
   }
 }
 
-function attemptAutoUpdate(env, now, timeoutMs) {
+function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin) {
   if (env[AUTO_UPDATE_ENV] !== "1") return NONE;
   if (CI_ENV_NAMES.some((name) => env[name])) return NONE;
 
@@ -59,14 +63,16 @@ function attemptAutoUpdate(env, now, timeoutMs) {
     if (elapsed >= 0 && elapsed < AUTO_UPDATE_THROTTLE_MS) return NONE;
   }
 
-  const repo = resolveRepo(home, env, timeoutMs);
-  if (!repo || !isEligible(repo, env, timeoutMs)) return NONE;
+  const target = resolveRepo(home, env, timeoutMs, canonicalOrigin);
+  if (!target || !isEligible(target.dir, env, timeoutMs)) return NONE;
+  const repo = target.dir;
 
   // 시도 자체를 기록해 오프라인·실패 상태에서 매 세션 fetch하지 않게 한다.
   if (!writeStamp(stampPath, now)) return NONE;
 
   const before = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
-  const fetched = git(repo, ["fetch", "--quiet", "--no-tags", "origin"], env, timeoutMs);
+  // 정체성을 확인한 바로 그 주소(target.fetchUrl)로 fetch한다. "origin" 이름으로 다시 풀면 확인한 값과 달라질 수 있다.
+  const fetched = git(repo, ["fetch", "--quiet", "--no-tags", target.fetchUrl, "+refs/heads/*:refs/remotes/origin/*"], env, timeoutMs);
   if (!fetched.ok) return NONE;
   const merged = git(repo, ["merge", "--ff-only", "--quiet", "@{u}"], env, timeoutMs);
   if (!merged.ok) return NONE;
@@ -85,8 +91,10 @@ function attemptAutoUpdate(env, now, timeoutMs) {
 // 링크 위치만으로는 대상을 정하지 않는다. 세 조건을 모두 만족해야 한다.
 //   1) 링크 대상이 <repo>/claude/CLAUDE.md 이고, 그 저장소의 최상위가 <repo> 자신이다.
 //   2) 저장소 루트 마커 파일이 모두 있다 (1차 조건: 파일 이름만 같은 저장소를 걸러낸다).
-//   3) origin 원격 주소를 정규화한 값이 CANONICAL_REMOTE 와 같다 (2차 조건: 마커가 우연히 같은 포크·복제본을 걸러낸다).
+//   3) 실제로 fetch 할 주소(insteadOf 적용 후, 한 개뿐인 값)를 정규화한 값이 정식 원격과 같다 (2차 조건).
+//      설정 파일에 보이는 주소가 아니라 fetch 주소로 판단해야 한다. 두 값이 다르면 보이는 것과 다른 저장소에서 받기 때문이다.
 const IDENTITY_MARKERS = ["setup.sh", "scripts/oh-my-ai.mjs", "instructions/harness.md"];
+const CANONICAL_ORIGIN = "https://github.com/ranikun-labs/oh-my-ai.git";
 export const CANONICAL_REMOTE = "github.com/ranikun-labs/oh-my-ai";
 
 /**
@@ -110,13 +118,27 @@ export function normalizeRemoteUrl(raw) {
   return value.replace(/\/+$/, "").replace(/\.git$/i, "").toLowerCase();
 }
 
-function hasCanonicalOrigin(repo, env, timeoutMs) {
-  // 치환(insteadOf)을 거치지 않은 설정값을 본다. 실제 fetch 주소가 아니라 이 체크아웃이 표시하는 원격 주소로 판단한다.
-  const origin = git(repo, ["config", "--get", "remote.origin.url"], env, timeoutMs);
-  return origin.ok && normalizeRemoteUrl(origin.stdout) === CANONICAL_REMOTE;
+// 실제 fetch 주소를 한 번만 정한다. 결과 문자열 하나를 정체성 확인과 fetch 양쪽에 그대로 쓴다.
+// - remote.origin.url 이 여러 개면 git fetch 가 어느 주소를 쓸지 모호하므로 거부한다 (git config --get 은 마지막 값만 보여준다).
+// - insteadOf 치환은 `git remote get-url`이 적용한 결과를 쓴다.
+// - 치환 결과가 다시 다른 insteadOf 규칙에 걸리는 체인은 fetch 주소를 확정할 수 없으므로 거부한다.
+function resolveFetchUrl(repo, env, timeoutMs) {
+  const all = git(repo, ["remote", "get-url", "--all", "origin"], env, timeoutMs);
+  if (!all.ok) return null;
+  const urls = all.stdout.split("\n").filter(Boolean);
+  if (urls.length !== 1) return null;
+  const [url] = urls;
+
+  const rules = git(repo, ["config", "--get-regexp", "^url\\..+\\.insteadof$"], env, timeoutMs);
+  if (!rules.ok && rules.status !== 1) return null; // 1 = 규칙 없음
+  for (const line of rules.stdout.split("\n").filter(Boolean)) {
+    const pattern = line.slice(line.indexOf(" ") + 1);
+    if (pattern && url.startsWith(pattern)) return null;
+  }
+  return url;
 }
 
-function resolveRepo(home, env, timeoutMs) {
+function resolveRepo(home, env, timeoutMs, canonicalOrigin) {
   const link = path.join(home, ".claude", "CLAUDE.md");
   try {
     if (!fs.lstatSync(link).isSymbolicLink()) return null;
@@ -126,8 +148,11 @@ function resolveRepo(home, env, timeoutMs) {
     const top = git(repo, ["rev-parse", "--show-toplevel"], env, timeoutMs);
     if (!top.ok || fs.realpathSync(top.stdout) !== fs.realpathSync(repo)) return null;
     if (!IDENTITY_MARKERS.every((marker) => fs.existsSync(path.join(repo, marker)))) return null;
-    if (!hasCanonicalOrigin(repo, env, timeoutMs)) return null;
-    return fs.realpathSync(repo);
+    const fetchUrl = resolveFetchUrl(repo, env, timeoutMs);
+    if (!fetchUrl) return null;
+    const identity = normalizeRemoteUrl(fetchUrl);
+    if (!identity || identity !== normalizeRemoteUrl(canonicalOrigin)) return null;
+    return { dir: fs.realpathSync(repo), fetchUrl };
   } catch {
     return null;
   }
@@ -164,7 +189,7 @@ function git(cwd, args, env, timeoutMs) {
     timeout: timeoutMs,
     stdio: ["ignore", "pipe", "pipe"],
   });
-  return { ok: !result.error && result.status === 0, stdout: (result.stdout || "").trim() };
+  return { ok: !result.error && result.status === 0, status: result.status, stdout: (result.stdout || "").trim() };
 }
 
 function ensureWritableDir(dir) {
