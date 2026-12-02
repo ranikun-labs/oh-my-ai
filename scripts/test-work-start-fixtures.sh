@@ -10,8 +10,13 @@ export OH_MY_AI_STATE_ROOT="$STATE_ROOT"
 cleanup_paths=()
 cleanup_files=()
 cleanup_dirs=()
+CONCURRENT_DIAG_SANDBOX=""
 
 cleanup() {
+  local rc=$?
+  if [ "$rc" != 0 ] && [ -n "$CONCURRENT_DIAG_SANDBOX" ] && [ -d "$CONCURRENT_DIAG_SANDBOX" ]; then
+    print_concurrent_diagnostics "$CONCURRENT_DIAG_SANDBOX"
+  fi
   if [ "${KEEP_WORK_START_FIXTURE_ARTIFACTS:-}" = "1" ]; then
     return 0
   fi
@@ -548,42 +553,102 @@ parse_artifact_from_output() {
   sed -n 's/^work-start artifact created: //p' | tail -1
 }
 
+print_concurrent_diagnostics() {
+  # Diagnostic output only: never changes pass/fail. Called from cleanup on failure.
+  local sandbox="$1"
+  local root="$sandbox/product/.oh-my-ai/work-start"
+  local report="$sandbox/diagnostics.txt"
+  local dest="${RUNNER_TEMP:-}/work-start-diagnostics"
+  set +e
+  {
+    printf '===== [RPL-212] concurrent Work-start diagnostics (diagnostic only) =====\n'
+    printf '\n----- [exit-codes] %s -----\n' "$sandbox/exit-codes.txt"
+    cat "$sandbox/exit-codes.txt" 2>/dev/null || printf '(not written: runs did not reach wait)\n'
+    printf '\n----- [first.out] run A (first task) output -----\n'
+    cat "$sandbox/first.out" 2>/dev/null || printf '(missing)\n'
+    printf '\n----- [second.out] run B (second task) output -----\n'
+    cat "$sandbox/second.out" 2>/dev/null || printf '(missing)\n'
+    printf '\n----- [barrier] %s (ready.* = mkdir barrier arrivals) -----\n' "$sandbox"
+    ls -la --full-time "$sandbox" 2>&1
+    printf '\n----- [artifact-root] recursive listing of %s (hidden tmp files included) -----\n' "$root"
+    ls -laR --full-time "$root" 2>&1 || printf '(artifact root missing)\n'
+    printf '\n----- [diag-log] %s -----\n' "$sandbox/diag.log"
+    cat "$sandbox/diag.log" 2>/dev/null || printf '(no diag log)\n'
+  } > "$report" 2>&1
+  cat "$report" >&2
+  if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${RUNNER_TEMP:-}" ]; then
+    if mkdir -p "$dest" 2>/dev/null && cp -- "$report" "$sandbox/first.out" "$sandbox/second.out" "$sandbox/diag.log" "$dest"/ 2>/dev/null; then
+      echo "[RPL-212] diagnostics copied to $dest" >&2
+    else
+      echo "[RPL-212] diagnostics not copied: $dest not writable (optional)" >&2
+    fi
+  fi
+  return 0
+}
+
 check_concurrent_work_start() {
   local sandbox="$STATE_ROOT/concurrent-work-start"
   local first_task="첫 번째 작업 요청" second_task="두 번째 작업 요청"
   local first_path=".oh-my-ai/work-start/20261119T000000Z-task"
-  local first_pid second_pid first_status=0 second_status=0 path_a path_b artifact real_mkdir
+  local first_pid second_pid first_status=0 second_status=0 path_a path_b artifact real_mkdir real_date
   mkdir -p "$sandbox/bin" "$sandbox/product"
+  CONCURRENT_DIAG_SANDBOX="$sandbox"
   git -C "$sandbox/product" init -q
-  printf '%s\n' '#!/usr/bin/env bash' "printf '%s\\n' 20261119T000000Z" > "$sandbox/bin/date"
+  real_date="$(command -v date)"
+  real_mkdir="$(command -v mkdir)"
+  # Each wrapper appends one line per call to diag.log (ns timestamp from the real date binary).
+  # Pass-through behavior is unchanged: the date wrapper still prints the fixed timestamp.
+  cat > "$sandbox/bin/date" <<'BASH'
+#!/usr/bin/env bash
+printf 'ts=%s pid=%s component=date args=%s\n' "$("$WORK_START_REAL_DATE" +%s%N)" "$$" "$*" >> "$WORK_START_DIAG_LOG" 2>/dev/null || true
+printf '%s\n' 20261119T000000Z
+BASH
   # Both runs reach mkdir for the same base name before either can create it.
   cat > "$sandbox/bin/mkdir" <<'BASH'
 #!/usr/bin/env bash
+diag() { printf 'ts=%s pid=%s component=mkdir %s\n' "$("$WORK_START_REAL_DATE" +%s%N)" "$$" "$*" >> "$WORK_START_DIAG_LOG" 2>/dev/null || true; }
+run_mkdir() {
+  # Runs the real mkdir with the same args and exit code; records pre-existence and stderr for diagnosis.
+  local last="${!#}" pre=no err rc info
+  [ -e "$last" ] && pre=yes
+  err="$("$WORK_START_REAL_MKDIR" "$@" 2>&1)"
+  rc=$?
+  [ -n "$err" ] && printf '%s\n' "$err" >&2
+  info="$(stat -c 'dev=%d ino=%i' "$last" 2>/dev/null || printf none)"
+  diag "real-mkdir-exit rc=$rc pre_exists=$pre post=$info cwd=$PWD stderr=${err//$'\n'/ | } args=$*"
+  return "$rc"
+}
 if [ "${!#}" = "$WORK_START_FIRST_PATH" ]; then
   : > "$WORK_START_BARRIER/ready.$$"
+  diag "barrier-enter args=$*"
   for ((attempt=0; attempt<500; attempt++)); do
     ready=("$WORK_START_BARRIER"/ready.*)
     if [ "${#ready[@]}" -ge 2 ]; then
-      exec "$WORK_START_REAL_MKDIR" "$@"
+      diag "barrier-released ready_count=${#ready[@]} attempts=$attempt"
+      run_mkdir "$@"
+      exit "$?"
     fi
     sleep 0.01
   done
+  diag "barrier-TIMEOUT ready_count=${#ready[@]} args=$*"
   exit 1
 fi
-exec "$WORK_START_REAL_MKDIR" "$@"
+run_mkdir "$@"
+exit "$?"
 BASH
   chmod +x "$sandbox/bin/date" "$sandbox/bin/mkdir"
-  real_mkdir="$(command -v mkdir)"
   (
     cd "$sandbox/product"
     export OH_MY_AI_HOME="$REPO" PATH="$sandbox/bin:$PATH"
     export WORK_START_FIRST_PATH="$first_path" WORK_START_BARRIER="$sandbox" WORK_START_REAL_MKDIR="$real_mkdir"
+    export WORK_START_REAL_DATE="$real_date" WORK_START_DIAG_LOG="$sandbox/diag.log"
     node "$REPO/scripts/oh-my-ai.mjs" work-start -- "$first_task" > "$sandbox/first.out" 2>&1 &
     first_pid=$!
     node "$REPO/scripts/oh-my-ai.mjs" work-start -- "$second_task" > "$sandbox/second.out" 2>&1 &
     second_pid=$!
     wait "$first_pid" || first_status=$?
     wait "$second_pid" || second_status=$?
+    printf 'run_a_exit=%s\nrun_b_exit=%s\n' "$first_status" "$second_status" > "$sandbox/exit-codes.txt"
     if [ "$first_status" != 0 ] || [ "$second_status" != 0 ]; then
       cat "$sandbox/first.out" "$sandbox/second.out" >&2
       fail "concurrent Work-start failed: $first_status/$second_status"
@@ -605,6 +670,7 @@ BASH
       fail "concurrent Work-start left scratch files in $artifact"
     fi
   done
+  CONCURRENT_DIAG_SANDBOX=""
   echo "passed: concurrent Work-start preserves separate Candidates and handoff references"
 }
 
