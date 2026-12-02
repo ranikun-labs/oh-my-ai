@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // RPL-196 Tech Hive publish gate.
 //   check    --draft <file> [--original <file>] [--json]   exit 0 PASS, 1 BLOCK, 2 usage
-//   register --original <file> (--content-id <id> | --parent-id <id>) [--title <t>] [--ttl-hours <n>]
+//   register --original <file> (--content-id <id> | --parent-id <id> --title <t>) [--ttl-hours <n>]
 //   hook     Claude PreToolUse: reads the hook JSON on stdin.
 // Hook contract: deny only a Tech Hive publish that is declared (registered
 // manifest, or target IDs from ~/.config/oh-my-ai/tech-hive.json or
@@ -30,7 +30,7 @@ function option(args, name) {
 function usage(message) {
   if (message) process.stderr.write(`${message}\n`);
   process.stderr.write("usage: tech-hive-publish-check.mjs check --draft <file> [--original <file>] [--json]\n"
-    + "       tech-hive-publish-check.mjs register --original <file> (--content-id <id> | --parent-id <id>) [--title <t>] [--ttl-hours <n>]\n"
+    + "       tech-hive-publish-check.mjs register --original <file> (--content-id <id> | --parent-id <id> --title <t>) [--ttl-hours <n>]\n"
     + "       tech-hive-publish-check.mjs hook < claude-pre-tool-use.json\n");
   process.exit(2);
 }
@@ -51,6 +51,8 @@ function cmdRegister(args) {
   const contentId = option(args, "--content-id");
   const parentId = option(args, "--parent-id");
   if (!originalPath || (!contentId && !parentId)) usage("--original and --content-id or --parent-id are required");
+  // A parent alone would also match every sibling created under it.
+  if (!contentId && !String(option(args, "--title") || "").trim()) usage("--parent-id requires --title of the page being created");
   const ttlHours = Number(option(args, "--ttl-hours") ?? 24);
   if (!Number.isFinite(ttlHours) || ttlHours < 0) usage("--ttl-hours must be a non-negative number");
   const original = fs.readFileSync(originalPath, "utf8");
@@ -71,7 +73,8 @@ function cmdRegister(args) {
     created_at: new Date().toISOString(),
     expires_at: new Date(Date.now() + ttlHours * 3600 * 1000).toISOString(),
   };
-  const file = path.join(dir, `${contentId ? `content-${contentId}` : `parent-${parentId}`}.json`);
+  const titleKey = crypto.createHash("sha256").update(normTitle(option(args, "--title") || "")).digest("hex").slice(0, 12);
+  const file = path.join(dir, `${contentId ? `content-${contentId}` : `parent-${parentId}-${titleKey}`}.json`);
   fs.writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
   process.stdout.write(`registered: ${file}\n`);
 }
@@ -81,11 +84,14 @@ function idFromUrl(url) {
   return match ? match[1] : null;
 }
 
+const normTitle = (title) => String(title).normalize("NFC").replace(/\s+/g, " ").trim().toLowerCase();
+
 function targetOf(input) {
   const parent = input.parent && typeof input.parent === "object" ? input.parent : {};
   return {
     contentId: String(input.contentId ?? input.pageId ?? idFromUrl(input.contentUrl) ?? "") || null,
     parentId: String(parent.parentContentId ?? input.parentId ?? idFromUrl(parent.parentContentUrl) ?? "") || null,
+    title: typeof input.title === "string" ? normTitle(input.title) : null,
   };
 }
 
@@ -115,7 +121,8 @@ function findManifest(target, env) {
     }
     if (!manifest || manifest.schema !== 1 || !(Date.parse(manifest.expires_at) > now)) continue;
     if ((target.contentId && manifest.content_id === target.contentId)
-      || (target.parentId && manifest.parent_id === target.parentId)) return manifest;
+      || (target.parentId && manifest.parent_id === target.parentId
+        && typeof manifest.title === "string" && target.title === normTitle(manifest.title))) return manifest;
   }
   return null;
 }

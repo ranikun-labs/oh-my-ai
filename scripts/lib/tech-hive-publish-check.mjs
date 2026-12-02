@@ -142,18 +142,18 @@ export function extractUnits(text) {
   const tables = [...markdownTables(prose), ...htmlTables(prose)];
   for (const rows of tables) {
     const cells = rows.flat().filter((cell) => cell && /[\p{L}\p{N}]/u.test(cell));
-    units.push({ kind: "table", label: `표: ${rows[0].filter(Boolean).slice(0, 4).join(" / ")}`, needles: cells });
+    units.push({ kind: "table", label: `표: ${rows[0].filter(Boolean).slice(0, 4).join(" / ")}`, needles: cells, match: "cell" });
   }
   for (const block of [...fences, ...macros.filter((m) => ["code", "mermaid", "mathblock", "math", "plantuml"].includes(m.macro))]) {
     const lines = block.body.split("\n").map((line) => line.trim()).filter(Boolean);
     if (DIAGRAM_LANGS.has(block.lang) || block.macro === "mermaid" || block.macro === "plantuml") {
-      units.push({ kind: "diagram", label: `구조도(${block.lang || block.macro})`, needles: diagramLabels(block.body), source: block.body });
+      units.push({ kind: "diagram", label: `구조도(${block.lang || block.macro})`, needles: diagramLabels(block.body), source: block.body, match: "label" });
     } else if (MATH_LANGS.has(block.lang) || block.macro === "mathblock" || block.macro === "math") {
       units.push({ kind: "formula", label: `수식: ${lines[0] || ""}`.slice(0, 80), needles: [block.body], squash: true });
     } else if (BOX_DRAWING.test(block.body)) {
-      units.push({ kind: "ui", label: `UI 예시: ${plainText(lines[0] || "").slice(0, 40)}`, needles: lines });
+      units.push({ kind: "ui", label: `UI 예시: ${plainText(lines[0] || "").slice(0, 40)}`, needles: lines, match: "line" });
     } else {
-      units.push({ kind: "code", label: `코드(${block.lang || "plain"}): ${(lines[0] || "").slice(0, 60)}`, needles: lines });
+      units.push({ kind: "code", label: `코드(${block.lang || "plain"}): ${(lines[0] || "").slice(0, 60)}`, needles: lines, match: "line" });
     }
   }
   for (const expr of mathExpressions(prose)) {
@@ -161,7 +161,7 @@ export function extractUnits(text) {
   }
   const proseText = plainText(prose.replace(/\$\$[\s\S]+?\$\$/g, " "));
   for (const token of new Set(proseText.match(NUMBER_TOKEN) || [])) {
-    units.push({ kind: "number", label: token.trim(), needles: [token.trim()], squash: true });
+    units.push({ kind: "number", label: token.trim(), needles: [token.trim()], match: "number" });
   }
   for (const url of new Set(source.match(URL_TOKEN) || [])) units.push({ kind: "link", label: url, needles: [url] });
   const sentences = proseSentences(prose);
@@ -169,12 +169,35 @@ export function extractUnits(text) {
   return units;
 }
 
+const normCell = (text) => plainText(text).replace(/\s+/g, " ").trim();
+const normNumber = (token) => token.replace(/\s+/g, "");
+
+function codeLinesOf(raw) {
+  const blocks = [...fencedBlocks(raw), ...htmlMacroBlocks(raw).filter((m) => m.macro === "code")];
+  return {
+    count: blocks.length,
+    lines: new Set(blocks.flatMap((block) => block.body.split("\n").map(normCell).filter(Boolean))),
+    diagramLabels: new Set(blocks.filter((b) => DIAGRAM_LANGS.has(b.lang)).flatMap((b) => diagramLabels(b.body).map(normCell))),
+  };
+}
+
 function draftFacts(draft) {
   const raw = String(draft);
+  const fences = fencedBlocks(raw);
+  const macros = htmlMacroBlocks(raw);
+  const prose = withoutRanges(raw, [...fences, ...macros]);
+  const code = codeLinesOf(raw);
+  const plain = plainText(raw);
   return {
     raw,
-    plain: plainText(raw),
+    plain,
     squashed: squash(raw),
+    // Value-level views: a changed value must not hide inside a longer string.
+    cells: new Set([...markdownTables(prose), ...htmlTables(prose)].flat(2).map(normCell).filter(Boolean)),
+    codeLines: code.lines,
+    codeBlockCount: code.count,
+    diagramLabels: code.diagramLabels,
+    numbers: new Set((plain.match(NUMBER_TOKEN) || []).map(normNumber)),
     hasTable: markdownTables(raw).length > 0 || /<table[\s>]/i.test(raw),
     hasDiagramSource: /```\s*(mermaid|plantuml|dot|graphviz)\b/i.test(raw) || /ac:name="(mermaid[^"]*|plantuml|drawio|gliffy|inc-drawio)"/i.test(raw),
     hasVisual: /<svg[\s>]/i.test(raw) || /ac:name="(drawio|gliffy|inc-drawio|mermaid[^"]*)"/i.test(raw) || /<ac:image[\s>]/i.test(raw),
@@ -182,10 +205,40 @@ function draftFacts(draft) {
   };
 }
 
-function present(needle, facts, useSquash) {
-  if (useSquash) return facts.squashed.includes(squash(needle));
-  const value = plainText(needle);
-  return value === "" || facts.plain.includes(value) || facts.squashed.includes(squash(value));
+// Substring match that refuses to see "250ms" inside "1250ms" or "35%" inside "-35%".
+function boundedIncludes(haystack, needle) {
+  if (!needle) return true;
+  const startsDigit = /^\d/.test(needle);
+  const endsDigit = /\d$/.test(needle);
+  for (let at = haystack.indexOf(needle); at !== -1; at = haystack.indexOf(needle, at + 1)) {
+    const prev = haystack[at - 1] ?? "";
+    const next = haystack[at + needle.length] ?? "";
+    if (/[A-Za-z0-9_]/.test(prev) || (startsDigit && /[-+.,]/.test(prev))) continue;
+    if (/[A-Za-z0-9_]/.test(next) || (endsDigit && /^[.,%]/.test(next) && /\d/.test(haystack[at + needle.length + 1] ?? ""))) continue;
+    if (endsDigit && /\d/.test(next)) continue;
+    return true;
+  }
+  return false;
+}
+
+function present(needle, facts, unit) {
+  const value = normCell(needle);
+  if (value === "") return true;
+  switch (unit.match) {
+    case "number":
+      return facts.numbers.has(normNumber(value));
+    case "cell":
+      // Cells compare cell-to-cell while the draft keeps tables; text fallback only if all tables became text.
+      return facts.cells.has(value) || (!facts.hasTable && boundedIncludes(facts.plain, value));
+    case "label":
+      return facts.diagramLabels.has(value) || facts.cells.has(value)
+        || (!facts.hasDiagramSource && boundedIncludes(facts.plain, value));
+    case "line":
+      return facts.codeLines.has(value) || (facts.codeBlockCount === 0 && boundedIncludes(facts.plain, value));
+    default:
+      if (unit.squash) return boundedIncludes(facts.squashed, squash(needle));
+      return boundedIncludes(facts.plain, value);
+  }
 }
 
 export function baselineFacts(draft) {
@@ -213,7 +266,7 @@ export function checkPublishDraft(draft, { original } = {}) {
 
   if (typeof original === "string" && original.trim()) {
     for (const unit of extractUnits(original)) {
-      const absent = unit.needles.filter((needle) => !present(needle, facts, unit.squash));
+      const absent = unit.needles.filter((needle) => !present(needle, facts, unit));
       if (unit.tolerance !== undefined && absent.length > 0 && absent.length <= Math.max(1, Math.floor(unit.needles.length * unit.tolerance))) {
         formatChanged.push({ kind: unit.kind, label: `${unit.label} 일부 수정`, detail: `${absent.length}/${unit.needles.length}문장` });
         continue;
@@ -229,7 +282,7 @@ export function checkPublishDraft(draft, { original } = {}) {
         const sameNotation = /\$\$/.test(facts.raw) && facts.raw.includes(unit.needles[0]);
         if (!sameNotation) formatChanged.push({ kind: "formula", label: unit.label, detail: facts.hasMath ? "LaTeX → Confluence 수식 매크로" : "수식 → 일반 텍스트" });
         renderUnverified.push({ kind: "formula", label: unit.label });
-      } else if (unit.kind === "table" && !facts.hasTable) {
+      } else if (unit.kind === "table" && !unit.needles.every((cell) => facts.cells.has(normCell(cell)))) {
         formatChanged.push({ kind: "table", label: unit.label, detail: "표 → 일반 텍스트(셀 내용 보존)" });
       } else if (unit.kind === "ui") {
         renderUnverified.push({ kind: "ui", label: unit.label });
