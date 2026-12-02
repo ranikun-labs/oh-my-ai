@@ -103,13 +103,15 @@ export function createF4AutoContinue(deps) {
       && value.recentExecution?.prHead === headOf(event);
   }
 
-  async function dispatch(taskId, checkpoint, link = null) {
-    return locked(taskId, () => dispatchLocked(taskId, checkpoint, link));
+  // `allowRedispatch` is false on the automatic chain: a settled Attempt (FAILED, BLOCKED) is then an Owner/operator
+  // decision and is never overridden by a new observation. Only an explicit dispatch may retry it.
+  async function dispatch(taskId, checkpoint, link = null, { allowRedispatch = true } = {}) {
+    return locked(taskId, () => dispatchLocked(taskId, checkpoint, link, allowRedispatch));
   }
 
   // `link(next)` records the next taskId/attemptId on the predecessor event. It must succeed before the runner runs,
   // so a resume can find the Attempt that was started.
-  async function dispatchLocked(taskId, checkpoint, link) {
+  async function dispatchLocked(taskId, checkpoint, link, allowRedispatch) {
     const row = checkpoint.inventory.find(item => item.id === taskId && item.scopeMember);
     if (!row || row.status !== "READY") return { status: "STOPPED", code: "NOT_APPROVED_READY", taskId };
     const attemptId = newAttemptId();
@@ -120,9 +122,10 @@ export function createF4AutoContinue(deps) {
       if (prior?.state === "STARTING") {
         return { status: "STOPPED", code: "RECOVERY_REQUIRED", taskId, attemptId: prior.attemptId };
       }
-      // Re-dispatch is allowed only after a new READY observation (a different sourceRevision).
+      // Re-dispatch is allowed only after a new READY observation (a different sourceRevision), and never automatically.
       const newObservation = prior !== null && prior.sourceRevision !== row.sourceRevision;
-      if (!prior || !RETRYABLE.has(prior.state) || !newObservation || !ledger.updateAttempt(taskId, prior, record)) {
+      if (!allowRedispatch || !prior || !RETRYABLE.has(prior.state) || !newObservation
+        || !ledger.updateAttempt(taskId, prior, record)) {
         return { status: "STOPPED", code: "ALREADY_DISPATCHED", taskId, attemptId: prior?.attemptId ?? null };
       }
     }
@@ -166,19 +169,22 @@ export function createF4AutoContinue(deps) {
   // lost response or a thrown save can be reconciled from the stored Checkpoint on the next call.
   async function advance(cursor) {
     const { event } = cursor.record;
-    const refresh = await observeSource({ taskId: event.taskId });
+    const observed = await observeSource({ taskId: event.taskId });
     const stored = await readStored();
     if (!stored.ok) return { status: "STOPPED", code: "CHECKPOINT_UNAVAILABLE" };
     const current = stored.value;
     const currentRevision = current?.checkpointRevision ?? null;
     let checkpoint = null;
+    let refresh = observed;
     if (SAVE_STATES.has(cursor.record.state)) {
       // The write may already have landed: continue from the stored Checkpoint without projecting again.
       if (savedBy(current, cursor.record)) checkpoint = current;
       else if (cursor.record.state === "SAVED" || currentRevision !== cursor.record.expectedRevision) {
         return { status: "STOPPED", code: "CHECKPOINT_CONFLICT", taskId: event.taskId };
+      } else {
+        // SAVING and the write did not land: save once more at the same revision, anchored on the stored revision.
+        refresh = rebaseOnStored(observed, current);
       }
-      // SAVING and the write did not land: fall through and save once more at the same revision.
     }
     if (checkpoint === null) {
       const projected = createF4ScopePreservingCheckpoint({ approvedScope, currentCheckpoint: current,
@@ -229,7 +235,8 @@ export function createF4AutoContinue(deps) {
       return { status: advanced.status, code: advanced.code ?? null, taskId: event.taskId };
     }
     const link = next => move(cursor, "CONTINUED", { next });
-    const dispatched = await dispatch(advanced.checkpoint.nextReadyId, advanced.checkpoint, link);
+    const dispatched = await dispatch(advanced.checkpoint.nextReadyId, advanced.checkpoint, link,
+      { allowRedispatch: false });
     return { status: "CONTINUED", taskId: event.taskId, checkpointRevision: advanced.checkpoint.checkpointRevision,
       dispatched };
   }
@@ -256,7 +263,9 @@ export function createF4AutoContinue(deps) {
       return { status: "REJECTED", code: "STALE_CALLBACK", taskId: event.taskId };
     }
     const finalState = event.status === "SUCCEEDED" ? "COMPLETED" : "FAILED";
-    if (!ledger.updateAttempt(event.taskId, attempt, { ...attempt, state: finalState })) {
+    // completedBy names the one event allowed to finish this Attempt's Checkpoint save on resume (see resumeLocked).
+    const completed = finalState === "COMPLETED" ? { ...attempt, state: finalState, completedBy: key } : { ...attempt, state: finalState };
+    if (!ledger.updateAttempt(event.taskId, attempt, completed)) {
       return { status: "REJECTED", code: "STALE_CALLBACK", taskId: event.taskId };
     }
     if (finalState !== "COMPLETED") {
@@ -319,6 +328,12 @@ export function createF4AutoContinue(deps) {
       // Crash after the event was claimed but before the Attempt was marked COMPLETED: the outcome is unknown.
       return { step: { status: "STOPPED", code: "RECOVERY_REQUIRED", taskId: event.taskId } };
     }
+    // A second source for an already COMPLETED Attempt that was claimed but never rejected: it must not finish the
+    // save with its own prHead. Only the event that completed the Attempt may continue it.
+    if (sameAttempt && attempt.state === "COMPLETED" && attempt.completedBy !== key && recorded.state === "RECEIVED") {
+      ledger.updateEvent(key, recorded, { ...recorded, state: "REJECTED_STALE" });
+      return { step: { status: "REJECTED", code: "STALE_CALLBACK", taskId: event.taskId } };
+    }
     // The predecessor Attempt is COMPLETED, so only the Checkpoint save and the dispatch remain.
     if (sameAttempt && attempt.state === "COMPLETED" && (recorded.state === "RECEIVED" || SAVE_STATES.has(recorded.state))) {
       return { continued: true, step: await continueFrom({ key, record: recorded }) };
@@ -346,6 +361,16 @@ export function createF4AutoContinue(deps) {
   }
 
   return Object.freeze({ dispatch, onCompletion, resume, inspect });
+}
+
+// A SAVING retry projects onto the stored Checkpoint, whose revision advance() has just checked. An in-memory source
+// observer (createF4SourceObserver) still expects the revision of the save that never landed, so the projection
+// would refuse with INVENTORY_SOURCE_REVISION_CONFLICT forever. Re-anchor the expectation on the stored revision.
+// Valid only for FULL_SOURCE: that refresh replaces the whole source and does not depend on the prior revision.
+function rebaseOnStored(observed, stored) {
+  if (observed.refreshScope !== "FULL_SOURCE") return observed;
+  const row = stored?.sourceCoverage?.find(entry => entry.uri === observed.sourceUri);
+  return { ...observed, expectedPriorRevision: row?.revision ?? null };
 }
 
 // The chain continues only from a synchronous CLI Runner completion that SUCCEEDED.

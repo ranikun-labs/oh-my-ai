@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { createContinuationLedger, createF4AutoContinue } from "./lib/f4-auto-continue.mjs";
 import { createF4ScopePreservingCheckpoint } from "./lib/f4-scope-preservation-checkpoint.mjs";
+import { createF4SourceObserver } from "./lib/f4-source-observer.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "f4-auto-continue-tests-"));
 const ISSUE_URI = "https://ranikunlabs.atlassian.net/rest/api/3/search";
@@ -413,6 +414,109 @@ await test("12 동시 이벤트: 같은 attempt의 app-server와 cli-runner 완�
   assert.equal(h.calls.filter(call => call.taskId === "B").length, 1, "runner called for B once");
   assert.equal(h.calls.length, 2, "runner calls: A (seed) + B");
   assert.equal(h.store.saves.filter(cp => cp.recentExecution?.primaryJira === "A").length, 1, "A saved once");
+});
+
+await test("R1 operator BLOCKED: save 응답 유실 후 resume해도 operator가 BLOCKED로 둔 B는 자동으로 다시 dispatch되지 않는다", async () => {
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  const completionA = await startA(h);
+  h.store.saveFaults.push("after-unreadable"); // write landed, response lost, re-read fails: A stays SAVING
+  const stopped = await h.engine.onCompletion(completionA);
+  assert.equal(stopped.steps[0].code, "CHECKPOINT_CONFLICT");
+  assert.equal(h.ledger.readEvent(KEY_CLI_A).state, "SAVING");
+  // The operator records B as BLOCKED against an older observation (rev-0) while A is still SAVING.
+  assert.ok(h.ledger.createAttempt("B", { taskId: "B", attemptId: "attempt-ops-block",
+    sourceRevision: "jira-snapshot/rev-0", state: "BLOCKED" }));
+
+  const resumed = await h.engine.resume(completionA);
+  assert.equal(h.calls.length, 1, "runner must not be called for B after an operator BLOCKED record");
+  assert.equal(resumed.dispatched?.status, "STOPPED", "B dispatch is refused");
+  assert.equal(resumed.dispatched?.code, "ALREADY_DISPATCHED");
+  assert.equal(h.ledger.readAttempt("B").state, "BLOCKED", "operator decision left as found");
+  assert.equal(h.ledger.readAttempt("B").attemptId, "attempt-ops-block");
+});
+
+await test("R2 second source: 같은 attempt의 cli 완료가 claim만 되고 멈춘 뒤 resume해도 A는 한 번만 저장되고 PR HEAD를 덮어쓰지 않는다", async () => {
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  const cli = await startA(h);
+  const app = { source: "app-server", eventId: "turn-a-1", taskId: "A", attemptId: cli.attemptId,
+    sourceRevision: cli.sourceRevision, status: "SUCCEEDED", prHead: "a".repeat(40) };
+  h.store.failReads = 1; // app-server completion completes the Attempt, then stops before the save
+  const stopped = await h.engine.onCompletion(app);
+  assert.equal(stopped.steps[0].code, "CHECKPOINT_UNAVAILABLE");
+  assert.equal(h.ledger.readAttempt("A").state, "COMPLETED");
+  // The cli-runner completion of the same Attempt was claimed (RECEIVED) and the process stopped before rejecting it.
+  h.ledger.claimEvent(KEY_CLI_A, { key: KEY_CLI_A, taskId: "A", attemptId: cli.attemptId, state: "RECEIVED", event: cli });
+
+  const second = await h.engine.resume(cli);
+  assert.equal(second.status, "REJECTED", "a stale second source must not continue the chain");
+  assert.equal(second.code, "STALE_CALLBACK");
+  assert.equal(h.store.saves.length, 0, "the second source saves no checkpoint");
+  assert.equal(h.calls.length, 1, "no runner call for B from the second source");
+
+  const resumed = await h.engine.resume(app);
+  assert.equal(resumed.status, "CONTINUED");
+  const savesA = h.store.saves.filter(cp => cp.recentExecution?.primaryJira === "A");
+  assert.equal(savesA.length, 1, "A saved exactly once");
+  assert.equal(savesA[0].recentExecution.prHead, "a".repeat(40), "PR HEAD is the app-server event's, not null from cli");
+  assert.equal(h.calls.length, 2, "B dispatched once");
+});
+
+await test("R3 pre-write save failure: 실제 source observer(in-memory expectedPriorRevision)에서도 resume이 INVENTORY_SOURCE_REVISION_CONFLICT에 갇히지 않는다", async () => {
+  const statuses = { A: "READY", B: "READY", C: "WAITING" };
+  const observer = createF4SourceObserver({
+    approvedScope,
+    readJiraIssue: async key => ({ fields: { updated: `t-${statuses[key]}`,
+      status: { statusCategory: { key: statuses[key] === "DONE" ? "done" : "new" } } } }),
+    readJiraComments: async key => ({ comments: statuses[key] === "WAITING" ? [] : [{ id: `c-${key}`,
+      author: { accountId: "owner" }, body: "APPROVED" }] }),
+    prForTask: async id => ({ number: id.charCodeAt(0) }),
+    readGitHubPull: async number => {
+      const merged = statuses[String.fromCharCode(number)] === "DONE";
+      return { state: merged ? "closed" : "open", merged, head: { sha: "a".repeat(40) } };
+    },
+    readGitHubChecks: async () => ({ check_runs: [{ name: "ci", status: "completed", conclusion: "success" }] }),
+    ownerAccountId: "owner",
+    approvalPattern: /APPROVED/,
+  });
+  const seed = createF4ScopePreservingCheckpoint({ approvedScope, currentCheckpoint: null, expectedCheckpointRevision: null,
+    refresh: await observer(), recentExecution: null, nextReadyId: null, stopReason: null });
+  assert.equal(seed.ok, true);
+  const store = {
+    value: seed.checkpoint, saves: [], saveFaults: [],
+    async readCheckpoint() { return { ok: true, value: store.value }; },
+    async compareAndSetCheckpoint({ expectedRevision, checkpoint }) {
+      const fault = store.saveFaults.shift() ?? null;
+      if (fault === "before") throw new Error("save lost before the write");
+      if ((store.value?.checkpointRevision ?? null) !== expectedRevision) return { ok: false };
+      store.value = checkpoint;
+      store.saves.push(checkpoint);
+      return { ok: true };
+    },
+  };
+  const ledger = createContinuationLedger(fs.mkdtempSync(path.join(root, "state-r3-")));
+  const calls = [];
+  let attempts = 0;
+  const engine = createF4AutoContinue({ ledger, checkpointStore: store, approvedScope, observeSource: observer,
+    buildRequest: ({ taskId, attemptId, sourceRevision, checkpoint }) => ({ taskId, attemptId, sourceRevision,
+      checkpointRevision: checkpoint.checkpointRevision,
+      writerLease: { taskId, attemptId, worktreePath: "/nonexistent/wt" }, promptText: "stub" }),
+    runner: async request => { calls.push(request.taskId); statuses[request.taskId] = "DONE"; return succeed(); },
+    newAttemptId: () => `r3-attempt-${++attempts}`,
+    writer: "codex-writer",
+  });
+  const started = await engine.dispatch("A", store.value);
+  assert.equal(started.status, "DISPATCHED");
+  const completion = started.completion;
+
+  store.saveFaults.push("before"); // nothing written; the event stays SAVING
+  const lost = await engine.onCompletion(completion);
+  assert.equal(lost.steps[0].code, "CHECKPOINT_CONFLICT");
+  assert.equal(store.saves.length, 0, "nothing written");
+
+  const resumed = await engine.resume(completion);
+  assert.equal(resumed.status, "CONTINUED", `resume must proceed, got ${resumed.code ?? resumed.status}`);
+  assert.equal(store.saves.length, 2, "A and B each saved once");
+  assert.deepEqual(calls, ["A", "B"], "B dispatched once after resume");
 });
 
 process.stdout.write(`\n${count} passed, ${failed} failed\n`);
