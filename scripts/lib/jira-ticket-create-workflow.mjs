@@ -259,7 +259,9 @@ function searchRequest(contract, metadata) {
     repository: metadata.repository, area: metadata.area, related_pr: metadata.pr ?? null,
     branch: metadata.branch ?? null, decision: metadata.decision ?? null,
     existing_issue_key: metadata.existing_issue_key ?? null, created_after: metadata.created_after ?? null,
-    contract_fingerprint_candidate: `${contract.Summary}|${metadata.product}|${metadata.repository}|${metadata.area}`,
+    // 상위 이슈(parent)가 다르면 같은 제목이어도 다른 작업이므로 지문에도 넣는다.
+    parent: metadata.parent ?? null,
+    contract_fingerprint_candidate: `${contract.Summary}|${metadata.product}|${metadata.repository}|${metadata.area}|${metadata.parent ?? "no-parent"}`,
   };
 }
 
@@ -345,6 +347,11 @@ export function beginJiraTicketCreateWorkflow(input) {
 
 /** Accepts a runtime-normalized result after exactly one Jira search tool call. */
 export function applyJiraSearchResult(state, search) {
+  // 이미 승인돼 Create 허가에 쓰였거나 승인 단계에 들어간 Preview는 검색 결과로 되살리지 않는다(중복 Create 방지).
+  if (state.preview_status === "consumed" || state.approved_snapshot || state.stage) return terminal(state, {
+    approval_status: "blocked", verification_status: "not_verifiable",
+    allowed_next_step: "이미 Create 허가에 쓰였거나 승인 단계인 Preview는 다시 검색·발행하지 않는다. 새 작업 요청으로 새 Preview를 만든다",
+  });
   if (state.target_mode) {
     const problem = targetCreateError(state.metadata?.target_create, state.metadata);
     if (problem) return terminal(state, {
@@ -358,9 +365,17 @@ export function applyJiraSearchResult(state, search) {
   state.search = search;
   state.report.search_result = search.status ?? "unclear";
   state.report.preview_evidence.push(`Search result: ${search.status ?? "unknown"}`, `Search tool calls: ${search.tool_call_count}`);
-  if (search.status === "exact_duplicate") return terminal(state, {
-    duplicate_status: "exact", reuse_candidate: search.issue ?? null, allowed_next_step: "Reuse the existing Jira Issue",
-  });
+  if (search.status === "exact_duplicate") {
+    // 같은 제목이어도 상위 이슈가 같다는 근거(issue.parent)가 있어야 재사용 후보가 된다. 불일치·미확인은 사람이 결정한다.
+    const sameParent = (search.issue?.parent ?? null) === (state.metadata?.parent ?? null);
+    if (!sameParent) return terminal(state, {
+      duplicate_status: "similar", approval_status: "decision_required", reuse_candidate: search.issue ?? null,
+      allowed_next_step: "같은 제목이지만 상위 이슈가 다르거나 확인되지 않는다. Owner가 재사용 또는 새 Create를 결정한다",
+    });
+    return terminal(state, {
+      duplicate_status: "exact", reuse_candidate: search.issue ?? null, allowed_next_step: "Reuse the existing Jira Issue",
+    });
+  }
   if (search.status === "similar") return terminal(state, {
     duplicate_status: "similar", approval_status: "decision_required", reuse_candidate: search.issue ?? null, allowed_next_step: "Ask a human whether to reuse or create a Jira Issue",
   });
