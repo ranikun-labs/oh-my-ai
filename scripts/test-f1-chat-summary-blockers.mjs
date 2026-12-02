@@ -147,4 +147,32 @@ for (const line of mergeLines) {
   assert.ok(/끝난 뒤|이후/u.test(line), `Source Merge line must state it waits for Required CI and independent Review: ${line}`);
 }
 
-console.log(`f1-chat-summary-blockers: PASS (${cases.length + cases2.length} fixture + mixed-option CLI + example)`);
+// (f) 회귀(MAJOR): 🔴 본문이 굵은 **없음**이고 "0개" 안내 줄이 함께 있어도 "없음"으로 읽어야 한다.
+// 기존 구현은 본문 모든 줄이 "없음"일 때만 없음으로 봐서, 안내 줄 하나로 검사가 꺼져 🟡의 CI 실패가 통과했다.
+const boldNoneWithGuidanceAndCiFailure = cleanNone
+  .replace("## 🔴 1. 막힌 것/Owner 결정: 없음\n지금 정하실 것은 0개입니다.\n", "## 🔴 1. 막힌 것/Owner 결정\n**없음**\n지금 정하실 것은 0개입니다.\n")
+  .replace("| 2 | 로컬 검증 재실행 | PASS · Main 직접 확인 |", "| 2 | Required CI | CI 실패 · 재실행 필요 |");
+// (g) 회귀(MAJOR): "PASS 미확인 · 재실행 필요"는 검증이 끝나지 않은 막힘이므로 🔴 "없음"과 함께 실패해야 한다.
+const unverifiedPassWording = cleanNone.replace(
+  "| 2 | 로컬 검증 재실행 | PASS · Main 직접 확인 |",
+  "| 2 | 로컬 검증 재실행 | PASS 미확인 · 재실행 필요 |",
+);
+// (h) 오탐 금지: "미확인 없음"처럼 미확인이 없다고 쓴 서술은 통과해야 한다.
+const negatedUnverifiedWording = cleanNone.replace(
+  "| 2 | 로컬 검증 재실행 | PASS · Main 직접 확인 |",
+  "| 2 | 로컬 검증 재실행 | PASS · 미확인 없음 |",
+);
+const cases4 = [
+  { name: "회귀(f): 🔴 **없음** + 0개 안내 줄 + 🟡 CI 실패", md: boldNoneWithGuidanceAndCiFailure, valid: false, errorIncludes: "🔴" },
+  { name: "회귀(g): PASS 미확인 · 재실행 필요", md: unverifiedPassWording, valid: false, errorIncludes: "🔴" },
+  { name: "정상(h): PASS · 미확인 없음은 통과", md: negatedUnverifiedWording, valid: true },
+];
+for (const c of cases4) {
+  const result = validateChatSummary(c.md);
+  assert.equal(result.valid, c.valid, `${c.name}: ${JSON.stringify(result.errors)}`);
+  if (!c.valid) {
+    assert.ok(result.errors.some((e) => e.includes(c.errorIncludes)), `${c.name}: error must point at 🔴 (${JSON.stringify(result.errors)})`);
+  }
+}
+
+console.log(`f1-chat-summary-blockers: PASS (${cases.length + cases2.length} fixture + mixed-option CLI + example + 회귀(f)(g)(h))`);
