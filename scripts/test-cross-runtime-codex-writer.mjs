@@ -533,6 +533,21 @@ try {
     }
   });
 
+  await test("manual release refuses when the worktree lock belongs to another owner and removes nothing", async () => {
+    const f = fixture();
+    const wtReal = fs.realpathSync.native(f.repo.wt);
+    seedLock(f.taskLock, { taskId, attemptId: "attempt-X", worktree: wtReal, pid: deadPid(), acquiredAt: 1 });
+    seedLock(f.worktreeLock, { taskId, attemptId: "attempt-Y", worktree: wtReal, pid: deadPid(), acquiredAt: 2 });
+    const taskBefore = fs.readFileSync(f.taskLock, "utf8");
+    const worktreeBefore = fs.readFileSync(f.worktreeLock, "utf8");
+    const result = releaseWriterLock(taskId, { by: "owner-test", reason: "mismatch", stateRoot: f.stateRoot });
+    assert.equal(result.status, "BLOCKED", JSON.stringify(result));
+    assert.equal(result.code, "LOCK_OWNER_MISMATCH", JSON.stringify(result));
+    assert.equal(fs.readFileSync(f.taskLock, "utf8"), taskBefore, "task lock must survive a refused release");
+    assert.equal(fs.readFileSync(f.worktreeLock, "utf8"), worktreeBefore, "another owner's worktree lock must survive");
+    assert.equal(fs.existsSync(path.join(f.lockDir, "audit.log")), false, "refused release is not audited");
+  });
+
   // D. Review follow-ups (MAJOR): compare-and-delete on release, and HEAD re-check right before spawn.
   // The rival simulates another owner writing the task lock in the window between this runner's check and its
   // delete. It fires only on the release path: a rename or unlink whose source is the task lock itself.
@@ -585,6 +600,26 @@ try {
     assert.equal(moved, true, "the hook must fire");
     assert.equal(result.code, "REVISION_MISMATCH", JSON.stringify(result));
     assert.equal(f.calls.length, 0, "no child may spawn when HEAD moved");
+    assert.deepEqual(lockFiles(f), []);
+  });
+
+  await test("HEAD moved during runCodex's async prep (login child) blocks the exec spawn", async () => {
+    const f = fixture();
+    const baseSpawn = f.deps.spawn;
+    let moved = false;
+    f.deps.spawn = (exe, args, options) => {
+      // login status runs after the runner's pre-run HEAD check and before the exec child.
+      if (!moved && args[0] === "login") {
+        moved = true;
+        execFileSync("git", ["-C", f.repo.wt, "commit", "-q", "--allow-empty", "-m", "moved during login"],
+          { stdio: "ignore" });
+      }
+      return baseSpawn(exe, args, options);
+    };
+    const result = await run(f);
+    assert.equal(moved, true, "the login child must run");
+    assert.equal(result.code, "REVISION_MISMATCH", JSON.stringify(result));
+    assert.equal(f.calls.some(call => call.args.includes("exec")), false, "no exec child may spawn when HEAD moved");
     assert.deepEqual(lockFiles(f), []);
   });
 
