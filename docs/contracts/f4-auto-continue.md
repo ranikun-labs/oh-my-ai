@@ -47,10 +47,11 @@
 - `createAppServerCompletionAdapter({ autoContinue, lookupAttempt })`의 `handleNotification(message)`만 노출한다. 상태를 갖지 않고, 알림 한 건을 `autoContinue.onCompletion()` 한 번으로 넘긴다.
 - `method !== "turn/completed"`이면 `IGNORED / NOT_TURN_COMPLETED`. 객체가 아니면 `REJECTED / EVENT_INVALID`. 예외는 던지지 않는다 (`REJECTED / HANDLER_ERROR`).
 - 필드 경로는 `TURN_COMPLETED_FIELDS` 한 곳에 모아 두었다. **모두 미확인**이며 WSL에서 실제 알림으로 확인한다 (`threadId`만 `thread/tokenUsage/updated` 알림 params에서 쓰임이 확인됨).
-- `lookupAttempt({threadId})`는 dispatch 때 기록한 `{taskId, attemptId, sourceRevision}`을 돌려준다. 알 수 없는 thread면 `REJECTED / UNKNOWN_THREAD`이고 추측하지 않는다.
+- `lookupAttempt({threadId})`는 dispatch 때 기록한 `{taskId, attemptId, sourceRevision, turnId}`을 돌려준다. `turnId`는 그 attempt에 대해 시작된 turn이다. 알 수 없는 thread면 `REJECTED / UNKNOWN_THREAD`이고 추측하지 않는다.
+- turn 바인딩: 기록에 `turnId`가 없거나 빈 값이면 `REJECTED / UNKNOWN_TURN`. 같은 thread라도 `turn/completed`의 `turn.id`가 기록된 `turnId`와 다르면 `REJECTED / TURN_MISMATCH`. 두 경우 모두 `onCompletion`을 부르지 않고 원장에 이벤트를 남기지 않는다.
 - `eventId = <threadId>:<turnId>`. 같은 알림은 원장의 `app-server:<eventId>` 키로 중복 판정된다.
-- status: `completed` → `SUCCEEDED`, 그 밖의 값(`failed`, `interrupted` 등) → `FAILED`, 없음 → `REJECTED / STATUS_UNKNOWN` (onCompletion을 부르지 않는다).
-- 위험: "그 밖의 값 → FAILED"라서 turn이 아직 진행 중인 상태(예: `inProgress`)가 `turn/completed`에 실려 오면 Attempt가 FAILED가 된다. 이 경우 B는 시작하지 않고 재dispatch에는 새 READY 관측이 필요하다. 실제 enum을 확인한 뒤 매핑을 다시 본다.
+- status: `completed` → `SUCCEEDED`, `failed`·`interrupted` → `FAILED`, 그 밖의 값(`inProgress`, 미지 값)이나 없음 → `REJECTED / STATUS_UNKNOWN` (onCompletion을 부르지 않는다). 진행 중 상태를 완료로 보지 않으려는 처리다.
+- `interrupted`는 스키마 근거만 있고 실제 캡처는 없다(미확인).
 - `prHead`는 항상 `null`이다. turn/completed에 PR head가 있는지 확인되지 않았다.
 
 ## 처리 순서 (`processOne`)

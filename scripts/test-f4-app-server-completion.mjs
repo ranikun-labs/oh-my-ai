@@ -115,11 +115,12 @@ function build({ statuses, plan = {} }) {
 }
 
 // Dispatch A directly (as the app-server path does) and record the Thread -> Attempt mapping that the
-// dispatch step would write. The CLI completion returned by dispatch() is deliberately not forwarded.
-async function startA(h, threadId = "thr-A") {
+// dispatch step would write, including the turn started for this attempt. The CLI completion returned by
+// dispatch() is deliberately not forwarded.
+async function startA(h, threadId = "thr-A", turnId = "turn-A-1") {
   const a = await h.engine.dispatch("A", h.store.value);
   assert.equal(a.status, "DISPATCHED");
-  h.threads.set(threadId, { taskId: "A", attemptId: a.attemptId, sourceRevision: a.sourceRevision });
+  h.threads.set(threadId, { taskId: "A", attemptId: a.attemptId, sourceRevision: a.sourceRevision, turnId });
   return a;
 }
 
@@ -288,7 +289,7 @@ await test("6 status 없음·비종료: turn.status가 없거나 inProgress면 o
 await test("7 이전 attempt: 기록된 attemptId와 다른 turn/completed는 STALE_CALLBACK이다", async () => {
   const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
   const a = await startA(h);
-  h.threads.set("thr-old", { taskId: "A", attemptId: "attempt-0", sourceRevision: a.sourceRevision });
+  h.threads.set("thr-old", { taskId: "A", attemptId: "attempt-0", sourceRevision: a.sourceRevision, turnId: "turn-old-1" });
   const old = await h.adapter.handleNotification(turnCompleted({ threadId: "thr-old", turnId: "turn-old-1" }));
   assert.equal(old.status, "FORWARDED");
   assert.equal(old.result.steps[0].status, "REJECTED");
@@ -296,10 +297,10 @@ await test("7 이전 attempt: 기록된 attemptId와 다른 turn/completed는 ST
   assert.equal(h.calls.length, 1, "no runner call from an old attempt");
   assert.equal(h.ledger.readAttempt("A").state, "DISPATCHED", "the current A attempt is still open");
 
-  // After A completed, a late turn/completed on the same thread is also refused.
+  // After A completed, a late turn/completed on the same thread for another turn is refused at the adapter.
   await h.adapter.handleNotification(turnCompleted());
   const late = await h.adapter.handleNotification(turnCompleted({ turnId: "turn-A-late" }));
-  assert.equal(late.result.steps[0].code, "STALE_CALLBACK");
+  assert.deepEqual([late.status, late.code], ["REJECTED", "TURN_MISMATCH"]);
   assert.equal(h.calls.length, 2, "late callback adds no runner call");
 });
 
@@ -317,7 +318,7 @@ await test("8 잘못된 입력: null, 빈 threadId, 비정상 객체도 throw �
 
 await test("9 실제 캡처: completed 원문은 B를 dispatch하고 failed 원문은 A를 FAILED로 남긴다", async () => {
   const ok = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
-  await startA(ok, CAPTURED.completed.params.threadId);
+  await startA(ok, CAPTURED.completed.params.threadId, CAPTURED.completed.params.turn.id);
   const done = await ok.adapter.handleNotification(structuredClone(CAPTURED.completed));
   assert.equal(done.status, "FORWARDED");
   assert.equal(done.eventId, `${CAPTURED.completed.params.threadId}:${CAPTURED.completed.params.turn.id}`);
@@ -326,11 +327,46 @@ await test("9 실제 캡처: completed 원문은 B를 dispatch하고 failed 원�
   assert.equal(ok.calls[1].taskId, "B");
 
   const bad = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
-  await startA(bad, CAPTURED.failed.params.threadId);
+  await startA(bad, CAPTURED.failed.params.threadId, CAPTURED.failed.params.turn.id);
   const failedRes = await bad.adapter.handleNotification(structuredClone(CAPTURED.failed));
   assert.equal(failedRes.result.steps[0].code, "PREDECESSOR_NOT_SUCCEEDED");
   assert.equal(bad.calls.length, 1, "captured failed turn dispatches nothing");
   assert.equal(bad.ledger.readAttempt("A").state, "FAILED");
+});
+
+await test("10 turn 불일치: 같은 thread라도 attempt에 기록된 turnId와 다른 turn/completed는 TURN_MISMATCH로 거부하고 runner를 부르지 않는다", async () => {
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  await startA(h);
+  const other = await h.adapter.handleNotification(turnCompleted({ turnId: "turn-A-2" }));
+  assert.deepEqual([other.status, other.code], ["REJECTED", "TURN_MISMATCH"]);
+  assert.equal(other.turnId, "turn-A-2");
+  assert.equal(h.calls.length, 1, "different turn id on the same thread: runner not called");
+  assert.equal(h.ledger.readEvent("app-server:thr-A:turn-A-2"), null, "no event claimed for the other turn");
+  assert.equal(h.ledger.readAttempt("A").state, "DISPATCHED", "A stays open");
+
+  // The recorded turn still completes A normally.
+  const right = await h.adapter.handleNotification(turnCompleted());
+  assert.equal(right.result.steps[0].status, "CONTINUED");
+  assert.equal(h.calls.length, 2);
+});
+
+await test("11 turnId 없음: lookup 결과에 turnId가 없으면 UNKNOWN_TURN으로 거부하고 runner를 부르지 않는다", async () => {
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  const a = await h.engine.dispatch("A", h.store.value);
+  assert.equal(a.status, "DISPATCHED");
+  // Thread recorded at dispatch without a turn id (for example, the turn id was not captured).
+  h.threads.set("thr-A", { taskId: "A", attemptId: a.attemptId, sourceRevision: a.sourceRevision });
+  const res = await h.adapter.handleNotification(turnCompleted());
+  assert.deepEqual([res.status, res.code], ["REJECTED", "UNKNOWN_TURN"]);
+  assert.equal(h.calls.length, 1, "no runner call without a recorded turn id");
+  assert.equal(h.ledger.readEvent("app-server:thr-A:turn-A-1"), null, "no event claimed");
+  assert.equal(h.ledger.readAttempt("A").state, "DISPATCHED", "A stays open");
+
+  // An empty turn id in the record is treated the same way.
+  h.threads.set("thr-A", { taskId: "A", attemptId: a.attemptId, sourceRevision: a.sourceRevision, turnId: "" });
+  const empty = await h.adapter.handleNotification(turnCompleted());
+  assert.deepEqual([empty.status, empty.code], ["REJECTED", "UNKNOWN_TURN"]);
+  assert.equal(h.calls.length, 1);
 });
 
 process.stdout.write(`\n${count} passed, ${failed} failed\n`);
