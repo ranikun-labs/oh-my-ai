@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { createFakeJiraMcpAdapter } from "./lib/jira-ticket-fake-mcp-adapter.mjs";
-import { CONTRACT_FIELDS, runJiraTicketCreateWorkflow } from "./lib/jira-ticket-create-workflow.mjs";
+import { CONTRACT_FIELDS, applyJiraPreviewApproval, applyJiraSearchResult, beginJiraTicketCreateWorkflow, runJiraTicketCreateWorkflow } from "./lib/jira-ticket-create-workflow.mjs";
 
 const fixture = JSON.parse(fs.readFileSync(new URL("../fixtures/jira-ticket/mcp-create-workflow-fixtures.json", import.meta.url), "utf8"));
 const contract = Object.fromEntries(CONTRACT_FIELDS.map((field) => [field, field === "Summary" ? "MCP-backed Jira Create Workflow" : `Verified ${field}`]));
@@ -108,6 +108,61 @@ for (const scenario of fixture.scenarios) {
   assert.equal(badParent.report.verification_status, "not_verifiable");
 
   console.log("passed: parent key is passed to Create only when valid");
+}
+
+// 하위 작업(sub-issue)은 상위 이슈 키가 필수다. 없으면 Search·Create 전에 멈춰 고아 이슈(새 최상위 이슈)를 막는다.
+{
+  const subMetadataVariants = [
+    ["sub_issue 플래그", { sub_issue: true }],
+    ["하위 작업 issue type", { issue_type: "하위 작업" }],
+  ];
+  for (const [name, overrides] of subMetadataVariants) {
+    let searchCalls = 0;
+    let createCalls = 0;
+    const adapter = createFakeJiraMcpAdapter({
+      runtime: "codex",
+      capabilities: readyCapabilities,
+      runtime_evidence: { jira_site_origin: "https://jira.example" },
+      search: () => { searchCalls += 1; return { status: "none" }; },
+      create: () => { createCalls += 1; return { kind: "created", key: "RPL-40", url: "https://jira.example/browse/RPL-40", project: "RPL", summary: "MCP-backed Jira Create Workflow" }; },
+    });
+    const report = await runJiraTicketCreateWorkflow({
+      adapter, contract, metadata: { ...metadata, ...overrides }, approval: { status: "approved", current: true },
+    });
+    assert.equal(createCalls, 0, `${name}: 상위 이슈 없이 하위 작업을 Create하면 안 된다`);
+    assert.equal(searchCalls, 0, `${name}: 상위 이슈 누락은 Search 전에 멈춰야 한다`);
+    assert.equal(report.verification_status, "not_verifiable", `${name}: not_verifiable`);
+    assert.match(report.allowed_next_step, /상위 이슈/u, `${name}: 다음 행동이 상위 이슈 확인이어야 한다`);
+  }
+  console.log("passed: sub-issue without parent stops before Search and Create");
+}
+
+// 레거시 Preview 승인은 한 번만 Create를 허가한다. 발행된 Preview를 두 번 소비하거나 발행 전 승인을 받으면 안 된다.
+{
+  const legacyAdapterCaps = readyCapabilities;
+  const runtimeEvidence = { jira_site_origin: "https://jira.example" };
+  const previewState = () => {
+    const begun = beginJiraTicketCreateWorkflow({ runtime: "codex", contract, metadata, capabilities: legacyAdapterCaps, runtime_evidence: runtimeEvidence });
+    return applyJiraSearchResult(begun.state, { status: "none", tool_call_count: 1 });
+  };
+  const first = previewState();
+  const approval = { status: "approved", preview_id: first.state.preview_id };
+  const consumed = applyJiraPreviewApproval(first.state, approval);
+  assert.equal(consumed.required_action?.type, "jira.create_required", "첫 승인은 Create 1회를 허가한다");
+
+  const reused = applyJiraPreviewApproval(consumed.state, approval);
+  assert.equal(reused.required_action, null, "같은 Preview를 두 번 소비하면 Create를 허가하지 않는다");
+  assert.equal(reused.report.approval_status, "blocked", "재사용 승인은 blocked로 기록돼야 한다");
+
+  const roundTripped = JSON.parse(JSON.stringify(consumed.state));
+  const reusedAfterJson = applyJiraPreviewApproval(roundTripped, approval);
+  assert.equal(reusedAfterJson.required_action, null, "JSON 경계를 거쳐도 소비된 Preview는 재사용되지 않는다");
+
+  const unpublished = beginJiraTicketCreateWorkflow({ runtime: "codex", contract, metadata, capabilities: legacyAdapterCaps, runtime_evidence: runtimeEvidence });
+  const earlyApproval = applyJiraPreviewApproval(unpublished.state, { status: "approved", preview_id: "forged" });
+  assert.equal(earlyApproval.required_action, null, "발행되지 않은 Preview 승인은 Create를 허가하지 않는다");
+
+  console.log("passed: legacy preview is consumed once and never reused");
 }
 
 console.log("jira-ticket MCP-backed Create Workflow fixtures passed");

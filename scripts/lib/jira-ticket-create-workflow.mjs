@@ -49,6 +49,12 @@ function missingCreateMetadata(contract, metadata) {
   return required.filter(([, value]) => !normalizedText(value) || isBlocking(value)).map(([field]) => field);
 }
 
+// 하위 작업(work-assignment: 기존 상위 이슈 밑에 만든다)은 상위 이슈 키가 있어야 한다.
+const SUB_ISSUE_TYPES = new Set(["Sub-task", "Subtask", "하위 작업"]);
+function isSubIssue(metadata) {
+  return metadata?.sub_issue === true || SUB_ISSUE_TYPES.has(metadata?.issue_type);
+}
+
 function hasCapability(state, capability) {
   const record = state.capabilities?.[capability];
   return record?.available === true && record?.connection_verified === true;
@@ -326,6 +332,10 @@ export function beginJiraTicketCreateWorkflow(input) {
       verification_status: "not_verifiable", allowed_next_step: "상위 이슈 키를 RPL-<번호> 형식으로 확인 (추측 전달 금지)",
     });
   }
+  if (isSubIssue(state.metadata) && state.metadata.parent == null) return terminal(state, {
+    verification_status: "not_verifiable",
+    allowed_next_step: "하위 작업은 상위 이슈 키(RPL-<번호>)가 필요하다. 상위 없이 최상위 이슈를 만들지 말고 Owner에게 상위 이슈를 확인",
+  });
   if (!hasCapability(state, "jira.search")) return terminal(state, {
     allowed_next_step: "Connect Jira MCP/Plugin or review the Ticket Contract manually",
   });
@@ -364,6 +374,8 @@ export function applyJiraSearchResult(state, search) {
   state.preview = previewPayload(state, search);
   state.preview_id = previewId(state.preview);
   state.report.preview_id = state.preview_id;
+  // 레거시 Preview 상태: published(사용자에게 보임) → consumed(Create 1회 허가에 사용됨). 재사용 금지.
+  if (!state.target_mode) state.preview_status = "published";
   if (!hasCapability(state, "jira.create")) return terminal(state, {
     allowed_next_step: "Connect Jira Create capability before approving a Create Preview",
   });
@@ -387,6 +399,14 @@ export function applyJiraPreviewApproval(state, approval) {
   // It proves that the displayed Preview is still current, but never supplies
   // data for the Jira mutation request.
   const storedPreviewId = state.preview ? previewId(state.preview) : null;
+  if (!state.target_mode && state.preview_status === "consumed") return terminal(state, {
+    approval_status: "blocked", verification_status: "not_verifiable",
+    allowed_next_step: "이미 Create에 사용된 Preview는 재사용하지 않는다. 새 Preview를 만들어 다시 승인",
+  });
+  if (!state.target_mode && state.preview_status !== "published") return terminal(state, {
+    approval_status: "stale_or_missing", verification_status: "not_verifiable",
+    allowed_next_step: "발행되지 않은 Preview는 승인할 수 없다. Preview를 먼저 보여준다",
+  });
   if (approval?.status === "pending") return terminal(state, {
     approval_status: "pending", allowed_next_step: "Obtain explicit approval for this Create Preview",
   });
@@ -414,6 +434,7 @@ export function applyJiraPreviewApproval(state, approval) {
         fields: targetCreateFields(state.approved_snapshot) },
     } };
   }
+  state.preview_status = "consumed";
   return { state, report: state.report, required_action: { type: "jira.create_required", request: createRequest(state.approved_snapshot), preview_id: state.preview_id } };
 }
 
