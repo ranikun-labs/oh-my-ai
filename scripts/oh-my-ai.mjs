@@ -391,8 +391,10 @@ function runContextCheckpoint(args) {
   } else {
     writeContextCheckpointText(action, result);
   }
-  process.exit(result.availability === "available" &&
-    result.source_evidence?.status !== "NOT_REUSABLE" ? 0 : 1);
+  // "Not recorded" is an advisory allow (nothing to reuse), so it must not exit as a failure.
+  const sourceRefused = result.source_evidence?.status === "NOT_REUSABLE"
+    && result.source_evidence?.reason_code !== "checkpoint_source_not_recorded";
+  process.exit(result.availability === "available" && !sourceRefused ? 0 : 1);
 }
 
 function onlyOptions(values, allowed) {

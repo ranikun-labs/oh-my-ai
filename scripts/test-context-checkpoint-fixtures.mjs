@@ -391,7 +391,46 @@ try {
   assert.equal(unrecordedOutput.reuse_eligible, false);
   assert.equal(unrecordedOutput.allow_handoff, true);
   assert.equal(unrecordedOutput.hard_block, false);
+  // Advisory handoff with nothing to reuse is an allowed handoff: exit 0, not a false failure.
+  assert.equal(unrecorded.status, 0, unrecorded.stdout);
+  const unrecordedText = runEntry(unrecordedRepo, fixtureEnv,
+    ["context-checkpoint", "handoff-preflight", "--recorded-source", "--base-ref", "refs/heads/main"]);
+  assert.equal(unrecordedText.status, 0, unrecordedText.stdout);
+  assert.match(unrecordedText.stdout, /handoff: allowed/u);
+  pass("RPL-154 unrecorded source: handoff-preflight allows the advisory handoff with exit 0");
   pass("RPL-154 documented preflight compares against the recorded checkpoint source (head and base moves refused)");
+
+  // The default recording procedure must record source evidence. Without it, a later
+  // handoff-preflight --recorded-source has nothing to compare against and never reuses.
+  const projectContextSkill = fs.readFileSync(path.join(productRoot, "skills", "project-context", "SKILL.md"), "utf8");
+  const recordingBlock = [...projectContextSkill.matchAll(/```bash\n([\s\S]*?)```/gu)]
+    .map((match) => match[1])
+    .find((block) => block.includes("resolve checkpointed"));
+  assert.ok(recordingBlock, "project-context must document the checkpointed resolution");
+  assert.match(recordingBlock, /resolve checkpointed[\s\S]*--evidence-stdin[\s\S]*--base-ref/u,
+    "default recording procedure must record source evidence");
+  const recordingRepo = makeRepository("project-context-recording");
+  runGit(recordingRepo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  runGit(recordingRepo, ["commit", "--allow-empty", "-qm", "checkpointed work"]);
+  const recordingActivity = recordCheckpointActivity({
+    cwd: recordingRepo,
+    runtime: "claude",
+    sessionId: "project-context-recording-session",
+    eventId: "project-context-recording-event",
+    signalKind: "file_mutation",
+    env: fixtureEnv,
+  });
+  assert.equal(recordingActivity.checkpoint_state, "review_needed");
+  const documentedRecording = recordingBlock
+    .replaceAll("oh-my-ai context-checkpoint", `${JSON.stringify(process.execPath)} ${JSON.stringify(publicEntry)} context-checkpoint`)
+    .replaceAll("<YYYYMMDD>-<short-slug>", "20261202-fixture");
+  const recorded = spawnSync("bash", ["-c", documentedRecording], { cwd: recordingRepo, env: fixtureEnv, encoding: "utf8" });
+  assert.equal(recorded.status, 0, recorded.stdout + recorded.stderr);
+  const laterReuse = runEntry(recordingRepo, fixtureEnv,
+    ["context-checkpoint", "handoff-preflight", "--recorded-source", "--base-ref", "refs/remotes/origin/master", "--json"]);
+  assert.equal(laterReuse.status, 0, laterReuse.stdout);
+  assert.equal(JSON.parse(laterReuse.stdout).source_evidence.status, "LOCAL_SOURCE_MATCH");
+  pass("RPL-154 project-context default recording procedure records source evidence for later reuse checks");
 
   const noActivity = checkpointStatus({ cwd: primary, env: fixtureEnv });
   assert.equal(noActivity.availability, "available");

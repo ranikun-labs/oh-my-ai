@@ -176,8 +176,12 @@ branch: <현재 브랜치>
 7. Durable Context 저장이 성공한 뒤에만 Guard 상태를 해결:
 
 ```bash
-oh-my-ai context-checkpoint resolve checkpointed \
-  --promotion-source context-checkpoint-<YYYYMMDD>-<short-slug>
+BASE_REF=refs/remotes/origin/master
+printf '{"base":"%s","head":"%s","tree":"%s"}\n' \
+  "$(git rev-parse "$BASE_REF")" "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" \
+  | oh-my-ai context-checkpoint resolve checkpointed \
+    --promotion-source context-checkpoint-<YYYYMMDD>-<short-slug> \
+    --evidence-stdin --base-ref "$BASE_REF"
 ```
 
 `promotion-source`는 절대 경로, URL, Secret·Token·Credential이 아닌 opaque local identifier
