@@ -57,8 +57,9 @@ jobs:
           assert.ok(/^description:.*Not for questions/m.test(match[1]), 'description must exclude questions/status/quotes');
           const agentMetadata = fs.readFileSync(path.join(skillDir, 'agents', 'openai.yaml'), 'utf8');
           // 원문 정규식은 주석 속 'allow_implicit_invocation: true' 에 속으므로 YAML 파싱 결과로 판정한다.
+          // Owner 승인(2026-12-02): Codex 암묵 호출 금지, 긴 실행은 명시 호출만.
           const { implicitInvocationAllowed } = require(path.join(root, 'scripts', 'lib', 'skill-invocation-policy.cjs'));
-          assert.ok(implicitInvocationAllowed(agentMetadata), 'Codex metadata must match Claude invocation contract');
+          assert.ok(!implicitInvocationAllowed(agentMetadata), 'Codex metadata must be explicit-only (Owner decision 2026-12-02)');
 
           const linkPath = path.join(root, '.agents', 'skills', 'dev-main-flow');
           assert.ok(fs.lstatSync(linkPath).isSymbolicLink(), 'Repository Skill link must be a symlink');
