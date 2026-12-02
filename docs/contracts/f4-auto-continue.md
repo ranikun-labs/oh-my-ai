@@ -105,7 +105,8 @@
 | 이벤트 기록 없음 | 처음부터 처리 (`onCompletion`) |
 | 이벤트 `CONTINUED`이고 `next` Attempt가 복구 필요 상태 (또는 없음) | `STOPPED / RECOVERY_REQUIRED`. runner를 다시 부르지 않는다 |
 | 이벤트 `RECEIVED`, Attempt `DISPATCHED`, attemptId 일치 (COMPLETED 쓰기 전 crash) | `STOPPED / RECOVERY_REQUIRED`. runner를 다시 부르지 않는다 |
-| 이벤트 `RECEIVED`/`SAVING`/`SAVED`, Attempt `COMPLETED`, attemptId 일치 | `continueFrom` 재실행. `SAVING`이면 저장이 됐는지 재조회로 확인하고 안 됐으면 한 번 재저장, `SAVED`면 저장을 건너뛴다. 동기 CLI completion이 SUCCEEDED면 `onCompletion`으로 이어 간다. 결과 `steps`에 모두 포함 |
+| 이벤트 `RECEIVED`/`SAVING`/`SAVED`, Attempt `COMPLETED`이지만 `completedBy`가 없는 이전 버전 기록, attemptId 일치 | `STOPPED / RECOVERY_REQUIRED`. 이벤트 기록을 `REJECTED_STALE`로 바꾸지 않고 그대로 둔다. 사람이 완료 주체를 확인한다 |
+| 이벤트 `RECEIVED`/`SAVING`/`SAVED`, Attempt `COMPLETED`, attemptId 일치 | `continueFrom` 재실행. `SAVING`이면 저장이 됐는지 재조회로 확인하고 안 됐으면 한 번 재저장, `SAVED`면 저장을 건너뛴다. 저장된 Checkpoint의 다음 READY는 이번 호출의 source 관측에서 다시 READY여야 dispatch하고, 아니면 `STOPPED / NEXT_NOT_READY`. 동기 CLI completion이 SUCCEEDED면 `onCompletion`으로 이어 간다. 결과 `steps`에 모두 포함 |
 | 그 밖 (`CONTINUED` 정상, `STOPPED`, `REJECTED_*`) | `IGNORED / ALREADY_PROCESSED` |
 
 `CONTINUED` 이벤트의 `next` Attempt가 `DISPATCHED`(결과 있음)이고 completion이 아직 처리되지 않았다면, 호출자는 그 completion (`eventId = cli:<attemptId>`)을 `onCompletion()`에 넘긴다. runner는 다시 부르지 않는다.
