@@ -589,3 +589,29 @@ git -C "$REPO" worktree list                  # 기대: $WT 없음
 - 더미 reader: Jira 대신 worktree HEAD에 `f4-sandbox/<id>.txt`가 커밋됐는지로 DONE을 판정한다. URI는 Jira 형식 라벨만 사용한다.
 
 다음 행동 (Owner 결정): ① 주간 창 리셋(2026-12-04 11:49 KST) 뒤 재실행, ② 이번 시험만 `ownerUsageException` 승인, ③ 계정의 무료 "Full reset" 크레딧 사용 중 하나. 추천은 ①이다. 시험 비용이 작아도 상한 예외를 쓰면 게이트 예외의 첫 선례가 되기 때문이다.
+
+### 11.3 상한 예외 승인 후 실제 A→B (2026-12-02, 3회차)
+
+결론: **A와 B가 실제 Codex Writer로 실행됐고, A 완료 알림 → B 선택 → Owner 승인 게이트 → B 실행 → 목표 완료(`GOAL_DONE`)까지 엔진이 설계대로 이어졌다.** 다만 Writer는 샌드박스 제약으로 커밋을 만들지 못한다. 그래서 각 단계 사이에 Main이 변경을 확인하고 임시 worktree에만 커밋한 뒤 `resume`으로 이어 갔다. 자동으로 끝까지 이어진 것은 아니다.
+
+- Owner가 이번 시험에 한해 사용량 상한 예외(`ownerUsageException`)를 승인했다(주간 88%). 모델 `gpt-5.6-luna`, effort `low`
+- Codex 호출: A 1회, B 1회, 총 2회. 각 약 88.8k 입력 토큰(캐시 약 76k), 출력 약 590 토큰
+
+| ID | 항목 | 결과 | 판정 |
+|---|---|---|---|
+| T-04 | A 실행 | `SUCCEEDED`, 파일 생성. **커밋 실패**: linked worktree의 외부 git 디렉터리(`index.lock`)가 샌드박스에서 읽기 전용. preHead = postHead = `ce5f362` | 전제 미충족 (예상, 4.5) |
+| T-05 | cli completion 미전달 | attempt-A가 `DISPATCHED`로 유지됨 | PASS |
+| T-06 | App Server 알림으로 A 완료 | 조립한 `turn/completed`(실제 threadId·turnId) → attempt-A `COMPLETED`. 미커밋이라 `COMPLETION_NOT_CONFIRMED_BY_SOURCE`로 멈춤. Main 커밋(`b3d4573`) 뒤 `resume` → `CONTINUED`, next=B | PASS (이벤트는 조립) |
+| T-07 | B 승인 게이트 | 승인 없음 → `OWNER_APPROVAL_REQUIRED`, Codex 호출 증가 없음. `approval-B.json`(revision `b3d4573`, 시험 지시를 위임 근거로 Main이 기록) 뒤 재dispatch 허용 | PASS |
+| T-08 | B 실행 | `SUCCEEDED`, 커밋 실패(A와 같은 원인). Main 커밋(`306b744`) 뒤 cli completion을 `resume` → `GOAL_DONE`. attempt-B `COMPLETED` | PASS (Main 커밋 개입) |
+| T-09 | 체크포인트 revision | 1 → 2 (A) → 3 (B). 최종 inventory A:DONE, B:DONE, `goalDoneEligible: true` | PASS |
+| T-10 | 같은 A 알림 재전달 | `DUPLICATE_EVENT`, 호출 증가 없음 | PASS |
+| T-11 | 늦은 A cli completion | `STALE_CALLBACK` (`REJECTED_STALE`) | PASS |
+| T-12 | 늦은 B App Server 알림 | `STALE_CALLBACK` (`REJECTED_STALE`) | PASS |
+| T-13 | writer-locks | 실행 후 비어 있음, `audit.log` 없음 | PASS |
+| T-14 | 원격 ref | Writer 자체의 실행 전후 원격 비교 통과(`WRITER_REMOTE_CHANGED` 없음). 시험 커밋 `b3d4573`·`306b744`는 원격에 없음. 하루 전 기준선과의 전체 diff는 다른 세션의 push가 섞여 판정에 쓰지 않음 | PASS |
+| T-15 | scope | 변경 파일: `f4-sandbox/A.txt`, `f4-sandbox/B.txt`만 | PASS |
+| T-16 | 메인 체크아웃 | status 빈 출력 | PASS |
+
+남은 문제 (Owner 결정):
+- **Writer가 linked worktree에서 커밋하지 못한다.** 그래서 무인 A→B는 지금 구조로는 성립하지 않는다. 원인은 Codex `workspace-write` 샌드박스가 worktree 밖의 공통 git 디렉터리 쓰기를 막는 것이다. 후보는 세 가지다. ① 커밋을 Main(또는 runner 후처리)이 맡도록 계약을 명시한다. ② Writer 실행에 공통 git 디렉터리 쓰기 권한을 추가한다(권한이 넓어짐). ③ 완료 판정을 커밋이 아니라 "scope 안의 미커밋 변경"으로 바꾼다. 추천은 ①이다. Writer가 push·커밋을 하지 않는 기존 경계와 맞기 때문이다.
