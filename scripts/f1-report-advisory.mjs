@@ -700,15 +700,22 @@ export function readMarkdownEvidence(markdown, { proseOnly = false } = {}) {
   const thematicBreak = /^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/u;
   // A link reference definition may carry a title ("...", '...', or (...)).
   const referenceDefinition = /^\[[^\]\n]+\]:[ \t]*https?:\/\/[^\s<>]+(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?$/iu;
-  // Wrapper-only lines, including each half of a multi-line <div>, carry no validation content.
-  const htmlWrapperOnly = /^(?:<\/?(?:div|span|p|section|blockquote|ul|ol|li|code|pre)(?:[ \t]+[^<>\n]*)?>[ \t]*)+$/iu;
+  // Evidence is visible text. Any HTML tag (wrappers, void elements like <hr>/<br>,
+  // table/row/cell/section tags), comment, or &nbsp; is structure only, so a line
+  // with nothing left after removing them carries no validation content.
+  const htmlTag = /<\/?[A-Za-z][^<>\n]*>/gu;
+  const hasVisibleText = (line) => line
+    .replace(/<!--.*?-->/gu, "")
+    .replace(htmlTag, "")
+    .replace(/&(?:nbsp|#160|#xa0);/giu, "")
+    .trim().length > 0;
   const text = lines
     .filter((line) => !line.heading && !line.atxHeading && (!proseOnly || line.isProse))
     .map((line) => line.text.trim())
     .filter((line) => !thematicBreak.test(line))
     .map((line) => line.replace(container, "").trim())
     .filter((line) => line && !thematicBreak.test(line)
-      && !referenceDefinition.test(line) && !htmlWrapperOnly.test(line.replace(/<!--.*?-->/gu, "").trim()))
+      && !referenceDefinition.test(line) && hasVisibleText(line))
     .join("\n");
   return { text, hasOpaqueEvidence };
 }
