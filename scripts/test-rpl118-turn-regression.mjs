@@ -19,4 +19,11 @@ assert.equal(judge(parse([meta, context('other'), context('new'), done('new')]))
 assert.equal(judge(parse([meta, context('old'), context('new'), context('third'), done('third')])).code, 'TURN_COUNT_UNEXPECTED');
 assert.equal(judge(parse([meta, context('old'), context('old'), done('old')])).code, 'STALE_TURN');
 assert.equal(judge(parse([meta, context('old'), context(undefined), context('new'), done('new')])).code, 'MALFORMED_OUTPUT');
+const completedWithWrongModel = [meta, context('old'), context('new', 'different'), done('new')];
+assert.equal(judge(parse([...completedWithWrongModel, context('new')])).status, 'INDETERMINATE',
+  'a context after completion cannot replace the model observed before completion');
+const completedWithRightModel = [meta, context('old'), context('new'), done('new')];
+assert.equal(judge(parse([...completedWithRightModel, context('new', 'different'), context('new')])).status,
+  'INDETERMINATE', 'a later matching context cannot hide a conflicting post-completion model');
+assert.equal(judge(parse([...completedWithRightModel, context('new')])).status, 'SUCCEEDED');
 console.log('duplicate contexts, latest settings, baseline preservation, stale, extra and invalid turns PASS');
