@@ -39,7 +39,9 @@ let fixtureCount = 0;
  * temp bare remote + seed(작성용) + clone(설치본) + 임시 HOME.
  * HOME/.claude/CLAUDE.md 는 clone/claude/CLAUDE.md 를 가리키는 심볼릭 링크다.
  */
-function makeFixture(label) {
+const CANONICAL_ORIGIN = "https://github.com/ranikun-labs/oh-my-ai.git";
+
+function makeFixture(label, { markers = true, origin = CANONICAL_ORIGIN } = {}) {
   const root = path.join(tempRoot, `${++fixtureCount}-${label}`);
   const remote = path.join(root, "remote.git");
   const seed = path.join(root, "seed");
@@ -49,6 +51,13 @@ function makeFixture(label) {
   fs.mkdirSync(path.join(seed, "claude"), { recursive: true });
   fs.writeFileSync(path.join(seed, "claude", "CLAUDE.md"), "v1\n");
   fs.writeFileSync(path.join(seed, "VERSION"), "1.0.0\n");
+  if (markers) {
+    // oh-my-ai 체크아웃의 식별 마커. 없는 저장소는 자동 최신화 대상이 아니다.
+    for (const file of ["setup.sh", "scripts/oh-my-ai.mjs", "instructions/harness.md"]) {
+      fs.mkdirSync(path.dirname(path.join(seed, file)), { recursive: true });
+      fs.writeFileSync(path.join(seed, file), "marker\n");
+    }
+  }
   git(root, ["init", "-q", "-b", "main", seed]);
   git(root, ["init", "-q", "--bare", "-b", "main", remote]);
   git(seed, ["add", "."]);
@@ -56,6 +65,11 @@ function makeFixture(label) {
   git(seed, ["remote", "add", "origin", remote]);
   git(seed, ["push", "-q", "origin", "main"]);
   git(root, ["clone", "-q", remote, clone]);
+  if (origin) {
+    // 원격 표시 주소(origin URL)는 그대로 두고, 실제 fetch만 로컬 bare 저장소로 우회한다.
+    git(clone, ["config", "remote.origin.url", origin]);
+    git(clone, ["config", `url.${remote}.insteadOf`, origin]);
+  }
   fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
   fs.symlinkSync(path.join(clone, "claude", "CLAUDE.md"), path.join(home, ".claude", "CLAUDE.md"));
   return {
@@ -89,6 +103,61 @@ function test(name, fn) {
     throw error;
   }
 }
+
+test("unrelated repository behind its remote: never fetched or updated", () => {
+  // ~/.claude/CLAUDE.md 가 oh-my-ai가 아닌 다른 저장소의 claude/CLAUDE.md 를 가리키는 경우
+  const f = makeFixture("unrelated", { markers: false });
+  advanceRemote(f);
+  const before = head(f);
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
+  assert.equal(out.applied, false);
+  assert.equal(out.message, "");
+  assert.equal(head(f), before);
+  assert.equal(fs.existsSync(f.stamp), false);
+});
+
+test("same marker files but another GitHub remote: never fetched or updated", () => {
+  // 마커 파일만 같은 다른 저장소(포크·사내 복제)가 ~/.claude/CLAUDE.md 로 연결된 경우
+  const f = makeFixture("other-remote", { origin: "https://github.com/someone-else/oh-my-ai.git" });
+  advanceRemote(f);
+  const before = head(f);
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
+  assert.equal(out.applied, false);
+  assert.equal(out.message, "");
+  assert.equal(head(f), before);
+  assert.equal(fs.existsSync(f.stamp), false);
+});
+
+test("canonical origin in other spellings (credentials, ssh, case, no .git): still updates", () => {
+  for (const [name, origin] of [
+    ["token", "https://x-access-token:secret@github.com/ranikun-labs/oh-my-ai.git"],
+    ["ssh-scp", "git@github.com:ranikun-labs/oh-my-ai.git"],
+    ["ssh-url", "ssh://git@github.com/ranikun-labs/oh-my-ai"],
+    ["case", "https://GitHub.com/RaniKun-Labs/OH-MY-AI/"],
+  ]) {
+    const f = makeFixture(`origin-${name}`, { origin });
+    const target = advanceRemote(f);
+    const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
+    assert.equal(out.applied, true, `origin spelling ${name} should be accepted`);
+    assert.equal(head(f), target);
+  }
+});
+
+test("look-alike origins (fork, suffix, other host, other owner): never updated", () => {
+  for (const [name, origin] of [
+    ["suffix", "https://github.com/ranikun-labs/oh-my-ai-fork.git"],
+    ["other-owner", "https://github.com/ranikun-labs-old/oh-my-ai.git"],
+    ["other-host", "https://gitlab.com/ranikun-labs/oh-my-ai.git"],
+    ["subpath", "https://github.com/ranikun-labs/oh-my-ai/tree/main"],
+  ]) {
+    const f = makeFixture(`lookalike-${name}`, { origin });
+    advanceRemote(f);
+    const before = head(f);
+    const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
+    assert.equal(out.applied, false, `origin ${name} must not be treated as oh-my-ai`);
+    assert.equal(head(f), before);
+  }
+});
 
 test("behind and clean: fast-forwards and reports one line", () => {
   const f = makeFixture("behind");
@@ -186,7 +255,9 @@ test("throttle: second attempt within 6h skipped, allowed after window", () => {
 test("offline remote: silent skip, no throw, throttle still recorded", () => {
   const f = makeFixture("offline");
   advanceRemote(f);
-  git(f.clone, ["remote", "set-url", "origin", path.join(f.root, "does-not-exist.git")]);
+  // 원격 표시 주소(정체성)는 그대로 두고, fetch 대상만 존재하지 않는 경로로 바꾼다.
+  git(f.clone, ["config", "--unset", `url.${f.remote}.insteadOf`]);
+  git(f.clone, ["config", `url.${path.join(f.root, "does-not-exist.git")}.insteadOf`, CANONICAL_ORIGIN]);
   const before = head(f);
   const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
   assert.deepEqual(out, { applied: false, message: "" });
