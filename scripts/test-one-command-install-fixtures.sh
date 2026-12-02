@@ -149,6 +149,53 @@ assert_contains "senior: conflict" "$TEMP_ROOT/skill-conflict.out"
 [ ! -L "$home_s/.agents/skills/senior" ] || fail "user skill directory was replaced by a symlink"
 echo "ok: existing user skill directory is reported as conflict and preserved"
 
+echo "== C3. Core skill root conflict (found only by install-core) stops before any write"
+home_r="$TEMP_ROOT/core-root-home"
+mkdir -p "$home_r/.claude"
+printf 'USER-FILE\n' > "$home_r/.claude/skills"
+if run_isolated "$home_r" "" "$clone_c/install" > "$TEMP_ROOT/core-root.out" 2>&1; then
+  cat "$TEMP_ROOT/core-root.out" >&2
+  fail "core skill root conflict unexpectedly exited 0"
+fi
+assert_contains "중단" "$TEMP_ROOT/core-root.out"
+[ "$(cat "$home_r/.claude/skills")" = "USER-FILE" ] || fail "user skills file was modified"
+for written in .claude/CLAUDE.md .codex/AGENTS.md .codex/hooks.json .local/bin/oh-my-ai .local/bin/harness-event .agents; do
+  [ ! -e "$home_r/$written" ] && [ ! -L "$home_r/$written" ] || fail "install wrote $written despite a conflict found by install-core"
+done
+echo "ok: core-root conflict is detected before any HOME write"
+
+echo "== C4. conflict found only by install-shared (work-start skill) stops before any write"
+home_w="$TEMP_ROOT/work-start-conflict-home"
+mkdir -p "$home_w/.claude/skills/work-start"
+printf 'USER-WORK-START\n' > "$home_w/.claude/skills/work-start/SKILL.md"
+if run_isolated "$home_w" "" "$clone_c/install" > "$TEMP_ROOT/work-start-conflict.out" 2>&1; then
+  cat "$TEMP_ROOT/work-start-conflict.out" >&2
+  fail "work-start skill conflict unexpectedly exited 0"
+fi
+assert_contains "중단" "$TEMP_ROOT/work-start-conflict.out"
+assert_contains "work-start" "$TEMP_ROOT/work-start-conflict.out"
+[ "$(cat "$home_w/.claude/skills/work-start/SKILL.md")" = "USER-WORK-START" ] || fail "user work-start skill was modified"
+for written in .claude/CLAUDE.md .claude/settings.json .codex/AGENTS.md .codex/hooks.json .local/bin/oh-my-ai .local/bin/ohmyai .local/bin/harness-event .agents; do
+  [ ! -e "$home_w/$written" ] && [ ! -L "$home_w/$written" ] || fail "install wrote $written despite a conflict found by install-shared"
+done
+echo "ok: install-shared-only conflict is detected before any HOME write"
+
+echo "== C5. Claude hooks disabled by user settings (found only after install-shared writes) stops before any write"
+home_d="$TEMP_ROOT/hooks-disabled-home"
+mkdir -p "$home_d/.claude"
+printf '{"disableAllHooks": true}\n' > "$home_d/.claude/settings.json"
+if run_isolated "$home_d" "" "$clone_c/install" > "$TEMP_ROOT/hooks-disabled.out" 2>&1; then
+  cat "$TEMP_ROOT/hooks-disabled.out" >&2
+  fail "disabled-hooks install unexpectedly exited 0"
+fi
+assert_contains "중단" "$TEMP_ROOT/hooks-disabled.out"
+assert_contains "disableAllHooks" "$TEMP_ROOT/hooks-disabled.out"
+[ "$(cat "$home_d/.claude/settings.json")" = '{"disableAllHooks": true}' ] || fail "user settings.json was modified"
+for written in .claude/CLAUDE.md .codex/AGENTS.md .codex/hooks.json .local/bin/oh-my-ai .local/bin/ohmyai .local/bin/harness-event .agents .claude/skills; do
+  [ ! -e "$home_d/$written" ] && [ ! -L "$home_d/$written" ] || fail "install wrote $written although Claude hooks are disabled"
+done
+echo "ok: disabled Claude hooks are reported before any HOME write"
+
 echo "== D. oh-my-ai update --apply refuses a dirty tree"
 # update의 안전 규칙은 scripts/lib/oh-my-ai-facade.mjs(master)가 정본이다. 여기서는 그 규칙이 설치 경로와 함께 유지되는지만 확인한다.
 clone_u="$(make_clone update)"
