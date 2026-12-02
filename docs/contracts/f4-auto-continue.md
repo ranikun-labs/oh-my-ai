@@ -38,33 +38,39 @@
 - `status`가 `SUCCEEDED`일 때만 COMPLETED로 기록하고, 그 밖은 FAILED로 기록한다.
 - 중복 판정 키는 `<source>:<eventId>`다.
 - `cli-runner` completion은 `dispatch()`가 동기로 만들어 반환한다 (`eventId = cli:<attemptId>`). 호출자가 이를 `onCompletion()`에 넘겨야 Attempt가 정리된다.
+- 처리 시작 시 정규화된 이벤트 전체(`source, eventId, taskId, attemptId, sourceRevision, status, prHead`)를 event 기록의 `event` 필드에 저장한다. `resume()`은 이 저장본을 기준으로 한다 (아래 재개 절).
 
 ## 처리 순서 (`processOne`)
 
 1. 형태 검증 실패 → `REJECTED / EVENT_INVALID`
 2. `claimEvent(key)` 실패 (이미 기록됨) → `IGNORED / DUPLICATE_EVENT`
 3. taskId의 Attempt를 읽어 대조 → attemptId/sourceRevision 불일치 또는 Attempt 없음이면 `REJECTED / STALE_CALLBACK` (이벤트는 `REJECTED_STALE`)
-3a. Attempt가 `UNKNOWN`이면 `REJECTED / RECOVERY_REQUIRED` (이벤트는 `REJECTED_RECOVERY`). 늦게 온 callback으로 체인을 이어 가지 않는다.
+3a. Attempt가 복구 필요 상태 (`STARTING`, `UNKNOWN`, 또는 runner 결과 없는 `DISPATCHED`)이면 `REJECTED / RECOVERY_REQUIRED` (이벤트는 `REJECTED_RECOVERY`). 늦게 온 callback으로 체인을 이어 가지 않는다.
 3b. Attempt가 `DISPATCHED`가 아니면 (`COMPLETED`, `FAILED`, `BLOCKED`: 두 번째 source 또는 재전달) `REJECTED / STALE_CALLBACK`. Checkpoint와 runner를 건드리지 않는다.
 4. Attempt를 `COMPLETED` 또는 `FAILED`로 compare-and-replace. FAILED면 `STOPPED / PREDECESSOR_NOT_SUCCEEDED`
 5. `observeSource({taskId})` → Checkpoint 읽기 → `createF4ScopePreservingCheckpoint`로 투영 (`primaryJira`, `writer`, 형식이 맞는 `prHead` 기록). `primaryJira`는 approvedScope 항목의 `primaryJira`를 쓰고, 없으면 taskId를 쓴다.
 6. 투영 결과에서 taskId가 DONE이 아니면 `STOPPED / COMPLETION_NOT_CONFIRMED_BY_SOURCE`. 저장하지 않는다.
-7. `compareAndSetCheckpoint` (expectedRevision = 읽어 온 revision). 실패 시 `CHECKPOINT_CONFLICT`
-8. `nextReadyId`가 null이면 `GOAL_DONE` (goalDoneEligible) 또는 `STOPPED(stopReason)`. GOAL_DONE만 이벤트를 `CONTINUED`로 기록하고, 나머지 STOPPED는 `RECEIVED`로 남겨 `resume()` 대상이 되게 한다.
-9. `nextReadyId`가 있으면 `dispatch()`를 호출하고 이벤트를 `CONTINUED` (next = 다음 taskId)로 기록한다.
+7. **저장 의도 기록**: 이벤트를 `SAVING` (`expectedRevision` = 읽어 온 revision)으로 compare-and-replace한 뒤 `compareAndSetCheckpoint`를 호출한다.
+   - 성공 → 이벤트 `SAVED`.
+   - 실패(CAS 거부 또는 throw) → Checkpoint를 다시 읽는다. `checkpointRevision === expectedRevision + 1`이고, task 행이 DONE이고, `recentExecution`(primaryJira, writer, prHead)이 이 이벤트와 같으면 **저장된 것으로 인정**하고 계속한다 (중복 저장 없음). 그 밖이면 `STOPPED / CHECKPOINT_CONFLICT`. 이벤트는 `SAVING`으로 남아 `resume()`이 처리한다.
+8. `nextReadyId`가 null이면 `GOAL_DONE` (goalDoneEligible) 또는 `STOPPED(stopReason)`. GOAL_DONE만 이벤트를 `CONTINUED`로 기록하고, 나머지 STOPPED는 `SAVED`로 남겨 `resume()` 대상이 되게 한다.
+9. `nextReadyId`가 있으면 `dispatch()`를 호출한다. dispatch가 runner를 부르기 전에 이벤트를 `CONTINUED` (`next = {taskId, attemptId}`)로 기록한다.
 10. 동기 CLI 결과가 `SUCCEEDED`이면 그 completion을 같은 순서로 반복한다. 반복 상한은 `approvedScope.items.length`다.
 
 `dispatch(taskId)`:
 
 - Checkpoint inventory에서 `scopeMember`이고 `READY`인 행만 허용한다. 아니면 `STOPPED / NOT_APPROVED_READY`.
-- Attempt를 `DISPATCHED`로 O_EXCL 생성한다. 기존 Attempt가 `FAILED` 또는 `BLOCKED`이고 **sourceRevision이 달라진 새 READY 관측이 있을 때만** compare-and-replace로 덮어쓴다. 그 밖이면 `STOPPED / ALREADY_DISPATCHED`.
+- Attempt를 `STARTING`으로 O_EXCL 생성한다 (runner 호출 전). 기존 Attempt가 `STARTING`이면 `STOPPED / RECOVERY_REQUIRED` (runner를 부르지 않는다). 기존 Attempt가 `FAILED` 또는 `BLOCKED`이고 **sourceRevision이 달라진 새 READY 관측이 있을 때만** compare-and-replace로 덮어쓴다. 그 밖이면 `STOPPED / ALREADY_DISPATCHED`.
+- 호출자가 준 `link`로 이벤트에 `next = {taskId, attemptId}`를 기록한다. 실패하면 runner를 부르지 않고 `STOPPED / EVENT_LINK_FAILED`.
 - `runner(buildRequest(...))`를 호출한다. 예외, null, `INDETERMINATE`는 `UNKNOWN`으로 남기고 `RESULT_UNKNOWN`으로 멈춘다.
 - runner 결과가 `FAILED`면 Attempt를 즉시 `FAILED`로 기록하고 `STOPPED / RUNNER_FAILED`로 멈춘다. 같은 sourceRevision으로는 재dispatch되지 않는다.
 - `BLOCKED`는 `BLOCKED`로 기록한다. 코드가 `WRITER_LEASE_HELD | WRITER_WORKTREE_HELD | WRITER_TASK_BOUND_ELSEWHERE`이면 `WRITER_CONFLICT`, 그 밖이면 `RUNNER_BLOCKED`로 멈춘다.
+- 그 밖의 결과는 runner 상태(`runnerStatus`)와 함께 `DISPATCHED`로 기록한다. `DISPATCHED`는 결과가 있을 때만 존재한다.
 
 ## 중복 방지
 
 - **이벤트**: `<stateRoot>/f4-continue/event-<sha256(key)>.json`을 `wx`(O_EXCL)로 만든다. 먼저 쓴 쪽이 이기고, 재전달은 `DUPLICATE_EVENT`가 된다.
+- **프로세스 안의 직렬화**: taskId별 promise chain(`locked`)으로 processOne·resume·dispatch의 장부 전환을 한 줄로 세운다. 같은 프로세스에서 같은 Attempt에 app-server와 cli-runner 이벤트가 동시에 와도 하나만 이어 간다. 단, 이 장치는 프로세스 간 잠금이 아니다 (한계 절 참고).
 - **Attempt**: `attempt-<taskId>.json`은 task당 하나다. 생성은 O_EXCL, 변경은 "읽은 값과 같을 때만 임시 파일 후 rename"하는 compare-and-replace다. 임시 파일명은 `<file>.<pid>.<uuid>.tmp`로 호출마다 유일하다.
 - **Writer 잠금**: `buildRequest`가 만든 요청에 #239 writerLease를 싣고, `runCodexRequest`가 잠금 여부를 판정한다. 잠금 충돌은 `WRITER_CONFLICT`로 멈추고 자동 재시도하지 않는다.
 
@@ -78,25 +84,31 @@
 - Attempt 상태가 `DISPATCHED`가 아니다 (이미 COMPLETED, FAILED, BLOCKED 등). 이 경우 `STALE_CALLBACK`이다.
 - compare-and-replace가 실패했다 (읽은 뒤 상태가 바뀌었다).
 
-`UNKNOWN` Attempt에 대한 callback은 `STALE_CALLBACK`이 아니라 `RECOVERY_REQUIRED`로 거부한다 (아래 응답 유실 절).
+`UNKNOWN`, `STARTING`, runner 결과 없는 `DISPATCHED` Attempt에 대한 callback은 `STALE_CALLBACK`이 아니라 `RECOVERY_REQUIRED`로 거부한다 (아래 응답 유실 절).
 
 ## 응답 유실과 UNKNOWN
 
 - runner가 예외를 던지거나 결과가 `INDETERMINATE`/null이면 Attempt를 `UNKNOWN`으로 남기고 `RESULT_UNKNOWN`으로 멈춘다.
 - `UNKNOWN` 상태에서 자동 재dispatch하지 않는다.
 - `UNKNOWN` Attempt에 대한 callback (`onCompletion`, `resume` 모두)은 `RECOVERY_REQUIRED`로 거부하고 체인을 잇지 않는다. 사람이 실제 실행 여부를 확인해야 한다.
+- `STARTING` Attempt는 runner 호출 전후 어디서 죽었는지 알 수 없다. 자동 재실행하지 않고 `RECOVERY_REQUIRED`로 멈춘다 (`dispatch`, `resume`, `inspect` 모두).
+- `inspect(taskId)`는 Attempt 상태를 읽기 전용으로 보여 준다. `RECOVERY_REQUIRED`면 사람이 실행 여부를 확인해야 한다.
 
 ## 재개 (`resume`)
 
-프로세스 재시작 후 같은 이벤트로 `resume()`을 호출한다. 이미 실행된 dispatch는 다시 실행하지 않고, 중간에 멈춘 단계만 이어 간다.
+프로세스 재시작 후 같은 이벤트로 `resume()`을 호출한다. 이미 실행된 dispatch는 다시 실행하지 않고, 중간에 멈춘 단계만 이어 간다. 호출자의 이벤트 사본은 검증용이고, 이어 가기는 저장된 이벤트로 한다.
 
 | 조건 | 결과 |
 |------|------|
-| Attempt가 `UNKNOWN`이고 attemptId 일치 | `STOPPED / RECOVERY_REQUIRED` |
+| 저장된 이벤트와 호출자 이벤트의 필드 (`source, eventId, taskId, attemptId, sourceRevision, status, prHead`) 중 하나라도 다름 | `REJECTED / EVENT_MISMATCH`. 기록과 runner를 건드리지 않는다 |
+| Attempt가 복구 필요 상태(`UNKNOWN`, `STARTING`, 결과 없는 `DISPATCHED`)이고 attemptId 일치 | `STOPPED / RECOVERY_REQUIRED` |
 | 이벤트 기록 없음 | 처음부터 처리 (`onCompletion`) |
+| 이벤트 `CONTINUED`이고 `next` Attempt가 복구 필요 상태 (또는 없음) | `STOPPED / RECOVERY_REQUIRED`. runner를 다시 부르지 않는다 |
 | 이벤트 `RECEIVED`, Attempt `DISPATCHED`, attemptId 일치 (COMPLETED 쓰기 전 crash) | `STOPPED / RECOVERY_REQUIRED`. runner를 다시 부르지 않는다 |
-| 이벤트 `RECEIVED`, Attempt `COMPLETED`, attemptId 일치 | `continueFrom`을 재실행하고, 동기 CLI completion이 SUCCEEDED면 `onCompletion`으로 이어 간다. 결과 `steps`에 모두 포함 |
-| 그 밖 | `IGNORED / ALREADY_PROCESSED` |
+| 이벤트 `RECEIVED`/`SAVING`/`SAVED`, Attempt `COMPLETED`, attemptId 일치 | `continueFrom` 재실행. `SAVING`이면 저장이 됐는지 재조회로 확인하고 안 됐으면 한 번 재저장, `SAVED`면 저장을 건너뛴다. 동기 CLI completion이 SUCCEEDED면 `onCompletion`으로 이어 간다. 결과 `steps`에 모두 포함 |
+| 그 밖 (`CONTINUED` 정상, `STOPPED`, `REJECTED_*`) | `IGNORED / ALREADY_PROCESSED` |
+
+`CONTINUED` 이벤트의 `next` Attempt가 `DISPATCHED`(결과 있음)이고 completion이 아직 처리되지 않았다면, 호출자는 그 completion (`eventId = cli:<attemptId>`)을 `onCompletion()`에 넘긴다. runner는 다시 부르지 않는다.
 
 ## 재사용 계약
 
@@ -110,16 +122,33 @@
 - 쓰기: `<file>.<pid>.<uuid>.tmp`에 쓴 뒤 rename.
 - Checkpoint는 `checkpointStore`(RPL-120 store)가 저장한다. 이 모듈은 Checkpoint 파일을 직접 쓰지 않는다.
 
+### Attempt 상태
+
+| 상태 | 의미 |
+|------|------|
+| `STARTING` | createAttempt 후 runner 호출 전 (runner 결과 없음). 복구 필요 |
+| `DISPATCHED` | runner가 결과(`runnerStatus`)를 돌려줌. completion 대기 |
+| `COMPLETED` / `FAILED` | completion 확인 후 정리됨 |
+| `BLOCKED` | Writer 잠금 등으로 runner가 막힘 |
+| `UNKNOWN` | runner 결과가 유실되거나 불명확함. 복구 필요 |
+
+### Event 상태
+
+`RECEIVED` → `SAVING` (expectedRevision 기록) → `SAVED` → `CONTINUED` (`next = {taskId, attemptId}`).
+`REJECTED_STALE`, `REJECTED_RECOVERY`, `STOPPED`는 종결 기록이다.
+
 ## 한계와 미검증 항목
 
 - **실행 검증 없음**: 실제 Codex App Server 연동은 WSL 기기에서 미검증이다. 상태: NOT_RUN.
 - **신뢰된 reader 필수**: `observeSource`에 신뢰된 Jira/GitHub reader를 주입해야 한다. 없으면 DONE을 확인할 수 없어 진행하지 않는다 (fail closed).
-- **Attempt 쓰기는 프로세스 간 원자적 CAS가 아니다**: 읽기 → 비교 → rename 순서라 두 프로세스가 같은 Attempt를 동시에 바꾸면 경쟁할 수 있다. 임시 파일명은 pid + randomUUID로 호출마다 유일하므로 같은 프로세스의 동시 호출이 임시 파일을 공유하지는 않는다. 다만 비교-교체 자체는 원자적이지 않으므로 단일 Main orchestrator를 전제한다. 추천 후속: RPL-95 atomic record provider로 옮긴다.
-- **dispatch 후 중단**: Attempt가 `DISPATCHED`로 남고 이벤트가 없으면 `resume()`이 복구하지 않는다. 다음 dispatch는 `ALREADY_DISPATCHED`로 막힌다. 안전하지만 사람이 확인해야 한다.
+- **프로세스 간 원자성은 보장하지 않는다 (알려진 한계)**: 직렬화는 프로세스 안의 taskId별 promise chain만 한다. Attempt 쓰기는 읽기 → 비교 → rename 순서라, 두 orchestrator 프로세스가 같은 Attempt나 Checkpoint를 동시에 바꾸면 경쟁할 수 있다. 임시 파일명은 pid + randomUUID로 유일하므로 임시 파일 충돌은 없다. 다만 비교-교체 자체는 원자적이지 않으므로 단일 Main orchestrator를 전제한다. 추천 후속: RPL-95 atomic record provider로 옮긴다.
+- **Checkpoint 저장 응답 유실**: 저장 후 응답이 유실되면 재조회로 저장 여부를 확인한다 (처리 순서 7). 재조회도 실패하면 이벤트가 `SAVING`으로 남고, `resume()`이 저장 여부를 다시 판정한다. 저장 전 실패였다면 한 번 재저장한다.
+- **dispatch 후 중단**: runner가 돌기 전에 죽으면 Attempt는 `STARTING`으로 남는다. `resume()`과 `dispatch()` 모두 `RECOVERY_REQUIRED`로 멈추고 runner를 다시 부르지 않는다. 사람이 실행 여부를 확인해야 한다.
+- **runner 결과 기록 전 중단**: runner가 결과를 준 뒤 Attempt를 `DISPATCHED`로 기록하기 전에 죽으면 `STARTING`으로 남는다. 위와 같이 복구 필요로 멈춘다.
 - **이벤트 기록 후 중단**: 이벤트가 `RECEIVED`이고 Attempt가 `DISPATCHED`(COMPLETED 쓰기 전 중단)이면 `resume()`이 `RECOVERY_REQUIRED`로 멈춘다. runner 결과를 알 수 없으므로 자동으로 이어 가지 않는다.
 - **늦은 callback 거부**: `UNKNOWN` Attempt에 도착한 callback은 authoritative 결과로 인정하지 않고 `RECOVERY_REQUIRED`로 거부한다. 결과 유실 뒤 실제로 성공했는지는 사람이 확인해야 하며, 이를 callback으로 정하는 정책은 Owner 결정이 필요하다.
 - **재dispatch 기준**: `FAILED`/`BLOCKED` Attempt의 재dispatch는 checkpoint row의 sourceRevision이 바뀐 새 READY 관측이 있을 때만 허용한다. 같은 관측으로는 재시도하지 않는다. 이 규칙은 단위 테스트(test 5)로 확인했다.
-- **CLI completion 전달 누락**: `dispatch()`가 돌려준 CLI completion을 호출자가 `onCompletion()`에 넘기지 않으면 Attempt는 `DISPATCHED`로 남는다.
+- **CLI completion 전달 누락**: `dispatch()`가 돌려준 CLI completion을 호출자가 `onCompletion()`에 넘기지 않으면 Attempt는 `DISPATCHED`로 남는다. 이 경우 `resume(completion)`으로 저장된 결과를 처리할 수 있고, runner는 다시 부르지 않는다.
 - 위 규칙의 단위 검증은 `scripts/test-f4-auto-continue.mjs`(fake runner/source, 실제 ledger 파일)로 한다. 실제 App Server 연동은 여전히 NOT_RUN이다.
 
 ## RPL-164 대응 관계

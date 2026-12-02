@@ -12,6 +12,8 @@ import { createF4ScopePreservingCheckpoint } from "./f4-scope-preservation-check
 const SOURCES = new Set(["app-server", "cli-runner"]);
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const RETRYABLE = new Set(["FAILED", "BLOCKED"]);
+const EVENT_FIELDS = ["source", "eventId", "taskId", "attemptId", "sourceRevision", "status", "prHead"];
+const SAVE_STATES = new Set(["SAVING", "SAVED"]);
 
 const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
 const sha = value => createHash("sha256").update(value).digest("hex");
@@ -63,24 +65,73 @@ export function createF4AutoContinue(deps) {
   const writer = deps.writer || "codex-writer";
   const maxSteps = approvedScope.items.length;
 
-  async function dispatch(taskId, checkpoint) {
+  // In-process serialization: one promise chain per taskId. Ledger transitions and runner dispatch for a task
+  // never interleave inside this process. This is NOT a cross-process lock (see the contract's known limits).
+  const chains = new Map();
+  function locked(taskId, fn) {
+    const run = (chains.get(taskId) ?? Promise.resolve()).then(fn);
+    const tail = run.then(() => undefined, () => undefined);
+    chains.set(taskId, tail);
+    tail.then(() => { if (chains.get(taskId) === tail) chains.delete(taskId); });
+    return run;
+  }
+
+  // Compare-and-replace the event record from the cursor's last known content.
+  function move(cursor, state, extra = {}) {
+    const next = { ...cursor.record, state, ...extra };
+    if (!ledger.updateEvent(cursor.key, cursor.record, next)) return false;
+    cursor.record = next;
+    return true;
+  }
+
+  async function readStored() {
+    try {
+      const stored = await checkpointStore.readCheckpoint({ objectiveId });
+      return stored?.ok ? { ok: true, value: stored.value } : { ok: false };
+    } catch { return { ok: false }; }
+  }
+
+  // True when the stored Checkpoint is the one this event's save would have written.
+  function savedBy(value, record) {
+    const { event } = record;
+    const row = value?.inventory?.find(item => item.id === event.taskId);
+    const expected = record.expectedRevision === null ? 1 : record.expectedRevision + 1;
+    return value?.checkpointRevision === expected
+      && row?.status === "DONE"
+      && value.recentExecution?.primaryJira === primaryJiraOf(event.taskId)
+      && value.recentExecution?.writer === writer
+      && value.recentExecution?.prHead === headOf(event);
+  }
+
+  async function dispatch(taskId, checkpoint, link = null) {
+    return locked(taskId, () => dispatchLocked(taskId, checkpoint, link));
+  }
+
+  // `link(next)` records the next taskId/attemptId on the predecessor event. It must succeed before the runner runs,
+  // so a resume can find the Attempt that was started.
+  async function dispatchLocked(taskId, checkpoint, link) {
     const row = checkpoint.inventory.find(item => item.id === taskId && item.scopeMember);
     if (!row || row.status !== "READY") return { status: "STOPPED", code: "NOT_APPROVED_READY", taskId };
     const attemptId = newAttemptId();
-    const record = { taskId, attemptId, sourceRevision: row.sourceRevision, state: "DISPATCHED" };
+    // STARTING is written before the runner. A crash from here on leaves STARTING, which is never re-run.
+    const record = { taskId, attemptId, sourceRevision: row.sourceRevision, state: "STARTING" };
     if (!ledger.createAttempt(taskId, record)) {
       const prior = ledger.readAttempt(taskId);
+      if (prior?.state === "STARTING") {
+        return { status: "STOPPED", code: "RECOVERY_REQUIRED", taskId, attemptId: prior.attemptId };
+      }
       // Re-dispatch is allowed only after a new READY observation (a different sourceRevision).
       const newObservation = prior !== null && prior.sourceRevision !== row.sourceRevision;
       if (!prior || !RETRYABLE.has(prior.state) || !newObservation || !ledger.updateAttempt(taskId, prior, record)) {
         return { status: "STOPPED", code: "ALREADY_DISPATCHED", taskId, attemptId: prior?.attemptId ?? null };
       }
     }
+    if (link && !link({ taskId, attemptId })) return { status: "STOPPED", code: "EVENT_LINK_FAILED", taskId, attemptId };
     let result;
     try {
       result = await runner(buildRequest({ taskId, attemptId, sourceRevision: row.sourceRevision, checkpoint }));
     } catch { result = null; }
-    const settle = state => ledger.updateAttempt(taskId, record, { ...record, state });
+    const settle = (state, extra = {}) => ledger.updateAttempt(taskId, record, { ...record, state, ...extra });
     if (!result || result.status === "INDETERMINATE") {
       // Response lost or unclear: keep the attempt, require recovery, never retry here.
       settle("UNKNOWN");
@@ -96,7 +147,11 @@ export function createF4AutoContinue(deps) {
       return { status: "STOPPED", code: writerConflict ? "WRITER_CONFLICT" : "RUNNER_BLOCKED",
         runnerCode: result.code, taskId, attemptId };
     }
+    // DISPATCHED is written only together with the runner's status, so it never means "dispatched, no result".
     // The CLI Runner returns synchronously: its result is the completion event for this attempt.
+    if (!settle("DISPATCHED", { runnerStatus: result.status })) {
+      return { status: "STOPPED", code: "ATTEMPT_STATE_CHANGED", taskId, attemptId };
+    }
     return { status: "DISPATCHED", taskId, attemptId, sourceRevision: row.sourceRevision,
       completion: { source: "cli-runner", eventId: `cli:${attemptId}`, taskId, attemptId,
         sourceRevision: row.sourceRevision, status: result.status, prHead: result.writer?.postHead ?? null } };
@@ -107,23 +162,54 @@ export function createF4AutoContinue(deps) {
     return nonEmpty(item?.primaryJira) ? item.primaryJira : taskId;
   }
 
-  async function advance(event) {
+  // Save and recovery steps. The save intent (SAVING, expectedRevision) is recorded before the write, so a
+  // lost response or a thrown save can be reconciled from the stored Checkpoint on the next call.
+  async function advance(cursor) {
+    const { event } = cursor.record;
     const refresh = await observeSource({ taskId: event.taskId });
-    const stored = await checkpointStore.readCheckpoint({ objectiveId });
-    if (!stored?.ok) return { status: "STOPPED", code: "CHECKPOINT_UNAVAILABLE" };
+    const stored = await readStored();
+    if (!stored.ok) return { status: "STOPPED", code: "CHECKPOINT_UNAVAILABLE" };
     const current = stored.value;
-    const projected = createF4ScopePreservingCheckpoint({ approvedScope, currentCheckpoint: current,
-      expectedCheckpointRevision: current?.checkpointRevision ?? null, refresh,
-      recentExecution: { primaryJira: primaryJiraOf(event.taskId), writer,
-        prHead: /^[0-9a-f]{40}$/i.test(event.prHead ?? "") ? event.prHead : null },
-      nextReadyId: null, stopReason: null });
-    if (!projected.ok) return { status: "STOPPED", code: projected.reason ?? "CHECKPOINT_REJECTED" };
-    const done = projected.checkpoint.inventory.find(item => item.id === event.taskId)?.status === "DONE";
-    if (!done) return { status: "STOPPED", code: "COMPLETION_NOT_CONFIRMED_BY_SOURCE", taskId: event.taskId };
-    const saved = await checkpointStore.compareAndSetCheckpoint({ objectiveId,
-      expectedRevision: current?.checkpointRevision ?? null, checkpoint: projected.checkpoint });
-    if (!saved?.ok) return { status: "STOPPED", code: "CHECKPOINT_CONFLICT" };
-    const checkpoint = projected.checkpoint;
+    const currentRevision = current?.checkpointRevision ?? null;
+    let checkpoint = null;
+    if (SAVE_STATES.has(cursor.record.state)) {
+      // The write may already have landed: continue from the stored Checkpoint without projecting again.
+      if (savedBy(current, cursor.record)) checkpoint = current;
+      else if (cursor.record.state === "SAVED" || currentRevision !== cursor.record.expectedRevision) {
+        return { status: "STOPPED", code: "CHECKPOINT_CONFLICT", taskId: event.taskId };
+      }
+      // SAVING and the write did not land: fall through and save once more at the same revision.
+    }
+    if (checkpoint === null) {
+      const projected = createF4ScopePreservingCheckpoint({ approvedScope, currentCheckpoint: current,
+        expectedCheckpointRevision: currentRevision, refresh,
+        recentExecution: { primaryJira: primaryJiraOf(event.taskId), writer, prHead: headOf(event) },
+        nextReadyId: null, stopReason: null });
+      if (!projected.ok) return { status: "STOPPED", code: projected.reason ?? "CHECKPOINT_REJECTED" };
+      const done = projected.checkpoint.inventory.find(item => item.id === event.taskId)?.status === "DONE";
+      if (!done) return { status: "STOPPED", code: "COMPLETION_NOT_CONFIRMED_BY_SOURCE", taskId: event.taskId };
+      if (cursor.record.state === "RECEIVED"
+        && !move(cursor, "SAVING", { expectedRevision: currentRevision })) {
+        return { status: "STOPPED", code: "EVENT_STATE_CHANGED", taskId: event.taskId };
+      }
+      let landed = false;
+      try {
+        landed = (await checkpointStore.compareAndSetCheckpoint({ objectiveId, expectedRevision: currentRevision,
+          checkpoint: projected.checkpoint }))?.ok === true;
+      } catch { landed = false; }
+      if (landed) {
+        checkpoint = projected.checkpoint;
+      } else {
+        // A conflict or a thrown save may still have written. Only a re-read that matches this event proves it.
+        // If it did not, the event stays SAVING: resume re-checks the revision and retries the save once.
+        const reread = await readStored();
+        if (!reread.ok || !savedBy(reread.value, cursor.record)) {
+          return { status: "STOPPED", code: "CHECKPOINT_CONFLICT", taskId: event.taskId };
+        }
+        checkpoint = reread.value;
+      }
+    }
+    if (cursor.record.state !== "SAVED") move(cursor, "SAVED");
     // A partial source read must not start new work, even if one row looks READY.
     if (checkpoint.scopeCoverage !== "COMPLETE") {
       return { status: "STOPPED", code: "PARTIAL_DISCOVERY", checkpointRevision: checkpoint.checkpointRevision };
@@ -135,37 +221,38 @@ export function createF4AutoContinue(deps) {
     return { status: "NEXT", checkpoint };
   }
 
-  // Process one completion event, then keep going while each next READY task completes synchronously.
-  async function onCompletion(event) {
-    const steps = [];
-    let next = event;
-    for (let i = 0; next && i <= maxSteps; i++) {
-      const step = await processOne(next);
-      steps.push(step);
-      next = completionOf(step);
+  async function continueFrom(cursor) {
+    const { event } = cursor.record;
+    const advanced = await advance(cursor);
+    if (advanced.status !== "NEXT") {
+      if (advanced.status === "GOAL_DONE") move(cursor, "CONTINUED", { next: null });
+      return { status: advanced.status, code: advanced.code ?? null, taskId: event.taskId };
     }
-    return { steps, last: steps.at(-1) };
+    const link = next => move(cursor, "CONTINUED", { next });
+    const dispatched = await dispatch(advanced.checkpoint.nextReadyId, advanced.checkpoint, link);
+    return { status: "CONTINUED", taskId: event.taskId, checkpointRevision: advanced.checkpoint.checkpointRevision,
+      dispatched };
   }
 
-  async function processOne(event) {
-    if (!validEvent(event)) return { status: "REJECTED", code: "EVENT_INVALID" };
-    const key = `${event.source}:${event.eventId}`;
-    const received = { key, taskId: event.taskId, attemptId: event.attemptId, state: "RECEIVED" };
+  // Process one event under the task lock. Runs the ledger transitions for that event only.
+  async function processLocked(event) {
+    const key = eventKeyOf(event);
+    const received = { key, taskId: event.taskId, attemptId: event.attemptId, state: "RECEIVED", event };
     if (!ledger.claimEvent(key, received)) return { status: "IGNORED", code: "DUPLICATE_EVENT", eventId: event.eventId };
-
+    const cursor = { key, record: received };
     const attempt = ledger.readAttempt(event.taskId);
     if (!attempt || attempt.attemptId !== event.attemptId || attempt.sourceRevision !== event.sourceRevision) {
-      ledger.updateEvent(key, received, { ...received, state: "REJECTED_STALE" });
+      move(cursor, "REJECTED_STALE");
       return { status: "REJECTED", code: "STALE_CALLBACK", taskId: event.taskId };
     }
-    // A lost result stays UNKNOWN until a human checks it; a late callback must not continue the chain.
-    if (attempt.state === "UNKNOWN") {
-      ledger.updateEvent(key, received, { ...received, state: "REJECTED_RECOVERY" });
+    // A lost, starting or unproven result stays open for a human; a late callback must not continue the chain.
+    if (needsRecovery(attempt)) {
+      move(cursor, "REJECTED_RECOVERY");
       return { status: "REJECTED", code: "RECOVERY_REQUIRED", taskId: event.taskId };
     }
     // Only an open Attempt accepts a completion; COMPLETED, FAILED, BLOCKED mean a second source or a replay.
     if (attempt.state !== "DISPATCHED") {
-      ledger.updateEvent(key, received, { ...received, state: "REJECTED_STALE" });
+      move(cursor, "REJECTED_STALE");
       return { status: "REJECTED", code: "STALE_CALLBACK", taskId: event.taskId };
     }
     const finalState = event.status === "SUCCEEDED" ? "COMPLETED" : "FAILED";
@@ -173,54 +260,122 @@ export function createF4AutoContinue(deps) {
       return { status: "REJECTED", code: "STALE_CALLBACK", taskId: event.taskId };
     }
     if (finalState !== "COMPLETED") {
-      ledger.updateEvent(key, received, { ...received, state: "STOPPED" });
+      move(cursor, "STOPPED");
       return { status: "STOPPED", code: "PREDECESSOR_NOT_SUCCEEDED", taskId: event.taskId };
     }
-    return continueFrom(key, received, event);
+    return continueFrom(cursor);
   }
 
-  async function continueFrom(key, received, event) {
-    const advanced = await advance(event);
-    if (advanced.status !== "NEXT") {
-      if (advanced.status === "GOAL_DONE") ledger.updateEvent(key, received, { ...received, state: "CONTINUED" });
-      return { status: advanced.status, code: advanced.code ?? null, taskId: event.taskId };
+  async function processOne(event) {
+    if (!validEvent(event)) return { status: "REJECTED", code: "EVENT_INVALID" };
+    const normalized = normalizeEvent(event);
+    return locked(normalized.taskId, () => processLocked(normalized));
+  }
+
+  // Continue from a synchronous CLI completion while each next READY task completes synchronously.
+  async function chainFrom(first) {
+    const steps = [first];
+    let next = completionOf(first);
+    for (let i = 0; next && i < maxSteps; i++) {
+      const step = await processOne(next);
+      steps.push(step);
+      next = completionOf(step);
     }
-    const dispatched = await dispatch(advanced.checkpoint.nextReadyId, advanced.checkpoint);
-    ledger.updateEvent(key, received, { ...received, state: "CONTINUED", next: dispatched.taskId ?? null });
-    return { status: "CONTINUED", taskId: event.taskId, checkpointRevision: advanced.checkpoint.checkpointRevision,
-      dispatched };
+    return steps;
+  }
+
+  // Process one completion event, then keep going while each next READY task completes synchronously.
+  async function onCompletion(event) {
+    const steps = await chainFrom(await processOne(event));
+    return { steps, last: steps.at(-1) };
+  }
+
+  // Decides what a resume does for one event, under the task lock. `fresh` means "never seen: process it".
+  async function resumeLocked(event) {
+    const key = eventKeyOf(event);
+    const recorded = ledger.readEvent(key);
+    // The stored event is authoritative: a caller copy with any different field is refused.
+    if (recorded !== null && !sameEvent(recorded.event, event)) {
+      return { step: { status: "REJECTED", code: "EVENT_MISMATCH", taskId: event.taskId } };
+    }
+    const attempt = ledger.readAttempt(event.taskId);
+    const sameAttempt = attempt?.attemptId === event.attemptId;
+    if (sameAttempt && needsRecovery(attempt)) {
+      return { step: { status: "STOPPED", code: "RECOVERY_REQUIRED", taskId: event.taskId } };
+    }
+    if (recorded === null) return { fresh: true };
+    if (recorded.state === "CONTINUED" && recorded.next) {
+      // The next Attempt was linked before its runner ran: a STARTING or unproven one is never re-run.
+      const nextAttempt = ledger.readAttempt(recorded.next.taskId);
+      if (!nextAttempt || (nextAttempt.attemptId === recorded.next.attemptId && needsRecovery(nextAttempt))) {
+        return { step: { status: "STOPPED", code: "RECOVERY_REQUIRED", taskId: recorded.next.taskId,
+          attemptId: recorded.next.attemptId } };
+      }
+    }
+    if (recorded.state === "CONTINUED") {
+      return { step: { status: "IGNORED", code: "ALREADY_PROCESSED", state: recorded.state } };
+    }
+    if (sameAttempt && recorded.state === "RECEIVED" && attempt.state === "DISPATCHED") {
+      // Crash after the event was claimed but before the Attempt was marked COMPLETED: the outcome is unknown.
+      return { step: { status: "STOPPED", code: "RECOVERY_REQUIRED", taskId: event.taskId } };
+    }
+    // The predecessor Attempt is COMPLETED, so only the Checkpoint save and the dispatch remain.
+    if (sameAttempt && attempt.state === "COMPLETED" && (recorded.state === "RECEIVED" || SAVE_STATES.has(recorded.state))) {
+      return { continued: true, step: await continueFrom({ key, record: recorded }) };
+    }
+    return { step: { status: "IGNORED", code: "ALREADY_PROCESSED", state: recorded.state } };
   }
 
   // Resume after a crash or restart. Never re-runs a dispatched attempt; only finishes an interrupted step.
   async function resume(event) {
-    const key = `${event.source}:${event.eventId}`;
-    const recorded = ledger.readEvent(key);
-    const attempt = ledger.readAttempt(event.taskId);
-    const sameAttempt = attempt?.attemptId === event.attemptId;
-    if (sameAttempt && attempt.state === "UNKNOWN") {
-      return { status: "STOPPED", code: "RECOVERY_REQUIRED", taskId: event.taskId };
-    }
-    if (recorded === null) return onCompletion(event);
-    // Crash after the event was claimed but before the Attempt was marked COMPLETED: the Runner outcome is unknown.
-    if (recorded.state === "RECEIVED" && sameAttempt && attempt.state === "DISPATCHED") {
-      return { status: "STOPPED", code: "RECOVERY_REQUIRED", taskId: event.taskId };
-    }
-    if (recorded.state === "RECEIVED" && sameAttempt && attempt.state === "COMPLETED") {
-      const first = await continueFrom(key, recorded, event);
-      const next = completionOf(first);
-      const rest = next ? await onCompletion(next) : null;
-      return { ...first, steps: [first, ...(rest?.steps ?? [])] };
-    }
-    return { status: "IGNORED", code: "ALREADY_PROCESSED", state: recorded.state };
+    if (!validEvent(event)) return { status: "REJECTED", code: "EVENT_INVALID" };
+    const normalized = normalizeEvent(event);
+    const decided = await locked(normalized.taskId, () => resumeLocked(normalized));
+    if (decided.fresh) return onCompletion(normalized);
+    if (!decided.continued) return decided.step;
+    return { ...decided.step, steps: await chainFrom(decided.step) };
   }
 
-  return Object.freeze({ dispatch, onCompletion, resume });
+  // Read-only view of a task's Attempt. RECOVERY_REQUIRED means a human must confirm what the runner did.
+  function inspect(taskId) {
+    const attempt = ledger.readAttempt(taskId);
+    if (attempt === null) return { status: "NONE", taskId };
+    return needsRecovery(attempt)
+      ? { status: "RECOVERY_REQUIRED", taskId, attemptId: attempt.attemptId, state: attempt.state }
+      : { status: "OK", taskId, attemptId: attempt.attemptId, state: attempt.state };
+  }
+
+  return Object.freeze({ dispatch, onCompletion, resume, inspect });
 }
 
 // The chain continues only from a synchronous CLI Runner completion that SUCCEEDED.
 function completionOf(step) {
   return step.dispatched?.status === "DISPATCHED" && step.dispatched.completion.status === "SUCCEEDED"
     ? step.dispatched.completion : null;
+}
+
+// An Attempt whose runner outcome cannot be proven: STARTING (crash before or inside the runner), UNKNOWN (lost
+// result), or DISPATCHED without the runner status.
+function needsRecovery(attempt) {
+  return attempt.state === "STARTING" || attempt.state === "UNKNOWN"
+    || (attempt.state === "DISPATCHED" && typeof attempt.runnerStatus !== "string");
+}
+
+function eventKeyOf(event) {
+  return `${event.source}:${event.eventId}`;
+}
+
+function normalizeEvent(event) {
+  return { source: event.source, eventId: event.eventId, taskId: event.taskId, attemptId: event.attemptId,
+    sourceRevision: event.sourceRevision ?? null, status: event.status, prHead: event.prHead ?? null };
+}
+
+function sameEvent(stored, event) {
+  return stored !== undefined && stored !== null && EVENT_FIELDS.every(field => stored[field] === event[field]);
+}
+
+function headOf(event) {
+  return /^[0-9a-f]{40}$/i.test(event.prHead ?? "") ? event.prHead : null;
 }
 
 function validEvent(event) {
