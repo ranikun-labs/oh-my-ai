@@ -549,26 +549,39 @@ parse_artifact_from_output() {
 }
 
 check_concurrent_work_start() {
-  local sandbox="$STATE_ROOT/concurrent-work-start"
+  # $1: strict (mkdir reports EEXIST correctly) or lying (mkdir exits 0 when the
+  # directory already exists, as the uutils coreutils 0.10.0 mkdir on the GitHub
+  # runner does; RPL-199). The claim must hold in both modes.
+  local mkdir_mode="${1:-strict}" sandbox_name="${2:-concurrent-work-start}"
+  local sandbox="$STATE_ROOT/$sandbox_name"
   local first_task="첫 번째 작업 요청" second_task="두 번째 작업 요청"
   local first_path=".oh-my-ai/work-start/20261119T000000Z-task"
   local first_pid second_pid first_status=0 second_status=0 path_a path_b artifact real_mkdir
   mkdir -p "$sandbox/bin" "$sandbox/product"
   git -C "$sandbox/product" init -q
   printf '%s\n' '#!/usr/bin/env bash' "printf '%s\\n' 20261119T000000Z" > "$sandbox/bin/date"
-  # Both runs reach mkdir for the same base name before either can create it.
+  # Both runs reach the artifact-root mkdir together, then race for the same
+  # base name, so the claim for $first_path is contended by two live processes.
   cat > "$sandbox/bin/mkdir" <<'BASH'
 #!/usr/bin/env bash
-if [ "${!#}" = "$WORK_START_FIRST_PATH" ]; then
+if [ "${!#}" = "$WORK_START_BARRIER_PATH" ]; then
   : > "$WORK_START_BARRIER/ready.$$"
   for ((attempt=0; attempt<500; attempt++)); do
     ready=("$WORK_START_BARRIER"/ready.*)
     if [ "${#ready[@]}" -ge 2 ]; then
-      exec "$WORK_START_REAL_MKDIR" "$@"
+      break
     fi
     sleep 0.01
   done
-  exit 1
+  [ "${#ready[@]}" -ge 2 ] || exit 1
+fi
+if [ "$WORK_START_MKDIR_MODE" = lying ]; then
+  "$WORK_START_REAL_MKDIR" "$@" 2>/dev/null
+  status=$?
+  if [ "$status" != 0 ] && [ -d "${!#}" ]; then
+    exit 0
+  fi
+  exit "$status"
 fi
 exec "$WORK_START_REAL_MKDIR" "$@"
 BASH
@@ -577,7 +590,8 @@ BASH
   (
     cd "$sandbox/product"
     export OH_MY_AI_HOME="$REPO" PATH="$sandbox/bin:$PATH"
-    export WORK_START_FIRST_PATH="$first_path" WORK_START_BARRIER="$sandbox" WORK_START_REAL_MKDIR="$real_mkdir"
+    export WORK_START_BARRIER_PATH=".oh-my-ai/work-start" WORK_START_BARRIER="$sandbox"
+    export WORK_START_MKDIR_MODE="$mkdir_mode" WORK_START_REAL_MKDIR="$real_mkdir"
     node "$REPO/scripts/oh-my-ai.mjs" work-start -- "$first_task" > "$sandbox/first.out" 2>&1 &
     first_pid=$!
     node "$REPO/scripts/oh-my-ai.mjs" work-start -- "$second_task" > "$sandbox/second.out" 2>&1 &
@@ -586,14 +600,14 @@ BASH
     wait "$second_pid" || second_status=$?
     if [ "$first_status" != 0 ] || [ "$second_status" != 0 ]; then
       cat "$sandbox/first.out" "$sandbox/second.out" >&2
-      fail "concurrent Work-start failed: $first_status/$second_status"
+      fail "concurrent Work-start ($mkdir_mode mkdir) failed: $first_status/$second_status"
     fi
   )
   path_a="$(parse_artifact_from_output < "$sandbox/first.out")"
   path_b="$(parse_artifact_from_output < "$sandbox/second.out")"
   case "$path_a $path_b" in
     "$first_path $first_path-2"|"$first_path-2 $first_path") ;;
-    *) fail "concurrent Work-start returned unexpected artifact paths: $path_a / $path_b" ;;
+    *) fail "concurrent Work-start ($mkdir_mode mkdir) returned unexpected artifact paths: $path_a / $path_b" ;;
   esac
   require_fixed "$first_task" "$sandbox/product/$path_a/handoff-candidate.md"
   require_fixed "$second_task" "$sandbox/product/$path_b/handoff-candidate.md"
@@ -605,7 +619,7 @@ BASH
       fail "concurrent Work-start left scratch files in $artifact"
     fi
   done
-  echo "passed: concurrent Work-start preserves separate Candidates and handoff references"
+  echo "passed: concurrent Work-start ($mkdir_mode mkdir) preserves separate Candidates and handoff references"
 }
 
 check_codex_runtime_entry_argument_normalization() {
@@ -830,7 +844,8 @@ check_search_backend_degradation() {
 
 require_file "skills/work-start/SKILL.md"
 
-check_concurrent_work_start
+check_concurrent_work_start strict
+check_concurrent_work_start lying concurrent-work-start-lying-mkdir
 run_fixture "$FIXTURE_ROOT/FX-WSH-001-positive-doc-task"
 run_fixture "$FIXTURE_ROOT/FX-WSH-010-ambiguous-deploy-task"
 run_fixture "$FIXTURE_ROOT/FX-WSH-020-multi-scope-task"
