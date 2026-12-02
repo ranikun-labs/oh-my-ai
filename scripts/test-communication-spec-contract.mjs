@@ -1,0 +1,68 @@
+// RPL-206 소통 규격 구조 계약. 문서·링크 구조만 본다. 모델·Agent·Runtime이 규칙대로 말하는지는 증명하지 않는다.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+
+const read = path => fs.readFileSync(new URL("../" + path, import.meta.url), "utf8");
+const SPEC = "docs/harness/communication-spec.md";
+const spec = read(SPEC);
+
+// 1. 소통 규격 필수 절과 핵심 규칙
+for (const heading of [
+  "## 1. 대화 규칙 3가지",
+  "### 1.1 쉬운 말로 보고한다",
+  "### 1.2 결정은 질문 박스로 묻는다",
+  "### 1.3 필요한 Jira 티켓은 먼저 제안한다",
+  "## 2. 보고 부품",
+  "## 3. 세션 만들기 규칙",
+  "## 4. 티켓 카드 형식",
+]) assert.ok(spec.includes(heading), `spec must contain heading: ${heading}`);
+
+for (const [label, phrase] of [
+  ["one decision per question", "질문 하나에 결정 하나"],
+  ["context inside question", "질문 안에 맥락을 넣는다"],
+  ["explain first", "텍스트로 먼저 설명한다"],
+  ["recommended marker", "`(추천)`"],
+  ["ticket request table", "### 🎫 티켓 요청 표"],
+  ["link format", "`[번호 · 한 줄 설명](링크)`"],
+  ["session single repo", "`create_session`"],
+  ["session add_repo", "`add_repo`"],
+  ["session first check repos", "필요한 저장소가 모두 붙었나"],
+  ["session first check skills", "Core 스킬이 실제로 호출되나"],
+  ["card idea", "💡 한 줄"],
+  ["card done", "✨ 끝나면"],
+  ["card now", "🚦 지금"],
+  ["card owner", "🙋 Owner 할 일"],
+  ["card task list", "- [ ] <확인 가능한 결과>"],
+  ["card details", "<details><summary>배경</summary>"],
+  ["F1 contract unchanged", "바꾸지 않는 것"],
+  ["no authority", "권한을 주지 않는다"],
+]) assert.ok(spec.includes(phrase), `spec must keep ${label}: ${phrase}`);
+
+// 2. 상시 지침과 세 스킬은 규격을 링크한다
+const linkers = [
+  "instructions/harness.md",
+  "skills/f1/SKILL.md",
+  "skills/batch-report/SKILL.md",
+  "skills/engineering-communication-ko/SKILL.md",
+];
+for (const path of linkers) {
+  assert.ok(read(path).includes(SPEC), `${path} must link ${SPEC}`);
+}
+const harness = read("instructions/harness.md");
+assert.ok(harness.includes("## 대화 규칙 (모든 세션 공통)"), "harness.md must carry the short conversation rule section");
+
+// 3. 규칙은 복사하지 않고 링크한다: 규격 전용 상세 문구가 스킬에 다시 나오면 안 된다
+for (const path of linkers.slice(1)) {
+  const text = read(path);
+  for (const phrase of ["### 🎫 티켓 요청 표", "| 제안 제목 |", "선택지는 짧게 2~4개", "💡 한 줄"]) {
+    assert.ok(!text.includes(phrase), `${path} must link the spec instead of copying: ${phrase}`);
+  }
+}
+
+// 4. 기존 F1 계약 정본은 그대로 유지된다
+const comm = read("skills/engineering-communication-ko/SKILL.md");
+for (const phrase of ["## 채팅 기본 F1 — 30초 안에 파악", "## 서비스별 필수 필드", "## 증거 표현"]) {
+  assert.ok(comm.includes(phrase), `F1 contract section must remain: ${phrase}`);
+}
+
+console.log("communication spec contract: PASS");
