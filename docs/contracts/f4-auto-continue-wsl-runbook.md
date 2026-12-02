@@ -218,7 +218,7 @@ const engine = createF4AutoContinue({
   readWorktreeHead: async ({ worktreePath }) => execFileSync("git", ["-C", worktreePath, "rev-parse", "HEAD"],
     { encoding: "utf8" }).trim(),
   buildRequest: ({ taskId, attemptId }) => {
-    const ownerApproval = readApprovals()[taskId];   // 드라이버가 HEAD에서 만들지 않는다. 기록된 승인만 쓴다
+    const ownerApproval = readApprovals()[taskId] ?? null;   // 드라이버가 HEAD에서 만들지 않는다. 기록된 승인만 쓴다 (없으면 null)
     return {
       configuredExecutablePath: "<codex 네이티브 바이너리 절대 경로>", // Linux에서 필수. 없으면 ENVIRONMENT_UNIDENTIFIED (11.2)
       model: "<정책 허용값>", effort: "<정책 허용값>",   // model-policy 허용 조합만 (허용 값은 미확인)
@@ -227,7 +227,8 @@ const engine = createF4AutoContinue({
       promptText: fs.readFileSync(`${RUN_DIR}/prompt-${taskId}.txt`, "utf8"),
       writerLease: {
         taskId, attemptId, worktreePath: WT,
-        ownerApprovalRef: ownerApprovalDigest(ownerApproval),
+        // 승인 기록이 없으면 digest를 계산하지 않는다. null이면 gate가 OWNER_APPROVAL_REQUIRED로 Codex 호출 전에 멈춘다.
+        ownerApprovalRef: ownerApproval ? ownerApprovalDigest(ownerApproval) : null,
         ownerApproval,
       },
     };
@@ -265,7 +266,7 @@ fs.writeFileSync(`${RUN_DIR}/driver-out.json`, JSON.stringify(out, null, 2));
 console.log(JSON.stringify(out, null, 2));
 ```
 
-- 주의: 이 드라이버는 **S5에서 A를 Codex로 한 번 실행**한다. 실행 전 `prompt-A.txt`, `approvals.json`(A 승인만)을 준비한다. B 승인은 4.4에 따라 A 결과 뒤에 Owner가 추가하며, 추가 전에는 B가 `OWNER_APPROVAL_REQUIRED`로 멈춘다.
+- 주의: 이 드라이버는 **S5에서 A를 Codex로 한 번 실행**한다. 실행 전 `prompt-A.txt`, `approvals.json`(A 승인만)을 준비한다. B 승인은 4.4에 따라 A 결과 뒤에 Owner가 추가하며, 추가 전에는 B가 `OWNER_APPROVAL_REQUIRED`로 멈춘다. B 승인 기록이 없을 때 `ownerApprovalDigest(undefined)`를 호출하면 TypeError가 나고, `buildRequest` 예외는 runner 결과 `null`로 잡혀 `RESULT_UNKNOWN`(Attempt `UNKNOWN`)이 된다. 즉 `OWNER_APPROVAL_REQUIRED`와 다른 판정이므로 위 코드처럼 digest 계산을 승인 기록이 있을 때만 한다.
 - 결과 경로: `out.S6`은 어댑터 결과(`status`, `eventId`, `taskId`, `attemptId`, `result`)이고, 엔진 결과는 `out.S6.result.steps`다. B 디스패치 결과는 `out.S6.result.steps[0].dispatched`에 있다. approval-B가 없으면 `dispatched`는 `{ status: "STOPPED", code: "OWNER_APPROVAL_REQUIRED" }`이고 steps는 1개다. B가 `SUCCEEDED`로 끝났을 때만 `chainFrom`이 B의 cli completion을 같은 호출 안에서 처리해 `steps[1]`이 생긴다.
 
 ### S6. 실행 순서 요약
@@ -276,9 +277,11 @@ console.log(JSON.stringify(out, null, 2));
 | 6-2 | (같은 실행 안) S6, approval-B 미기록 | 어댑터 `status=FORWARDED`, `result.steps[0].status=CONTINUED`, `result.steps[0].dispatched` = `{ status: "STOPPED", code: "OWNER_APPROVAL_REQUIRED" }`. B Attempt는 `BLOCKED`(code `OWNER_APPROVAL_REQUIRED`) | 1 (B는 Codex 호출 전 멈춤) |
 | 6-3 | (같은 실행 안) S7 | 어댑터 `status=FORWARDED`, `result.steps[0]` = `{ status: "IGNORED", code: "DUPLICATE_EVENT" }` | 변화 없음 |
 | 6-4 | (같은 실행 안) S7b | `steps[0]` = `{ status: "REJECTED", code: "STALE_CALLBACK" }` | 변화 없음 |
-| 6-5 | 6-2 뒤 Owner가 approval-B 기록 → S6b (아래) | `dispatch("B")` = `DISPATCHED`. B cli completion을 `onCompletion`에 넘기면 `steps[1]`이 `GOAL_DONE` 또는 `STOPPED`+code | 2 |
+| 6-5 | 6-2 뒤 Owner가 approval-B 기록 → S6b (아래) | `out.S6b.status` = `DISPATCHED` (최상위 필드, steps 아님). `onCompletion(out.S6b.completion)`의 `steps[0]`이 `GOAL_DONE` 또는 `STOPPED`+code | 2 |
 
 - S6b (6-5): approval-B를 Owner가 기록한 뒤 같은 엔진 인스턴스에서 `engine.dispatch("B", checkpoint)`를 호출한다. `checkpoint`는 `checkpointStore.readCheckpoint({ objectiveId })`의 `value`다. 반환된 `completion`(`source: "cli-runner"`, `eventId` = `cli:<attemptId>`)을 `engine.onCompletion(completion)`에 넘긴다. 이 두 호출은 드라이버에 추가해야 한다. 자동 체인이 아니라 Owner 승인 뒤의 명시 호출이며, A가 `COMPLETED`이므로 `NOT_AFTER_COMPLETION` 검사는 통과한다.
+  - 결과 위치: `dispatch`(명시 호출)는 `{status, taskId, attemptId, sourceRevision, completion}`을 최상위로 반환한다. `steps` 배열이 아니다 (`out.S6b`). `onCompletion`은 `{steps, last}`를 반환하며 B의 처리 결과는 `steps[0]`이다 (`out.S6b_done.steps[0]`). B 처리 step에는 `dispatched`가 없으므로 체인이 더 이어지지 않아 `steps[1]`은 생기지 않는다.
+  - `out.S6b.status`가 `DISPATCHED`가 아니면 `completion`이 없으므로 `onCompletion`을 호출하지 않는다.
 - 실행 명령 예:
 
 ```bash
@@ -395,7 +398,7 @@ Writer는 실행 전 worktree가 깨끗해야 하고(`WRITER_WORKTREE_DIRTY`), B
 | `OWNER_APPROVAL_MISMATCH` | `runCodexWriter` | 승인 파일 변경 또는 digest 오류. 승인부터 다시 |
 | `USAGE_UNKNOWN`, 사용량 게이트 BLOCKED | `runCodex` | 자동 재시도 금지 |
 | runner `FAILED` → `RUNNER_FAILED`, runner `BLOCKED`(승인·Writer 충돌 외) → `RUNNER_BLOCKED`(`runnerCode` 보존) | `dispatch` | Attempt를 `FAILED`/`BLOCKED`로 기록 후 `STOPPED`. 자동 체인은 재dispatch하지 않는다. 명시 dispatch도 같은 `sourceRevision`이면 재시도하지 않는다 |
-| runner 호출 수 ≠ 2 (S6 이후 기준) | 드라이버 | 즉시 중단. 예상 밖 호출 원인 기록 |
+| runner 호출 수 ≠ 기대치 | 드라이버 | 기대치: S5 직후 1회(A), 6-5 뒤 2회(A + B). S7·S7b·늦은 B 이벤트는 호출을 늘리지 않으므로 최종(S8 전)에도 정확히 2회다. S6 직후 1회는 정상이다. 2회를 넘기거나 중간에 늘면 즉시 중단하고 예상 밖 호출 원인 기록 |
 | B가 `CONTINUED` 결과를 두 번 이상 냄 | S7/S7b | 이중 진행. 즉시 중단 |
 | 메인 체크아웃 HEAD 또는 status 변화 | S8 | 즉시 중단. 이 런북 밖의 변경이므로 원인 확인 |
 | `ls-remote` 실패 | S8 | 원격 확인 NOT_RUN으로 기록. 이후 원격 관련 판정은 보류 |
