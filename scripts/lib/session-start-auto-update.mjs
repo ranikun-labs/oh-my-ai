@@ -81,13 +81,52 @@ function attemptAutoUpdate(env, now, timeoutMs) {
   };
 }
 
+// 이 체크아웃이 oh-my-ai 자신인지 식별한다. ~/.claude/CLAUDE.md 링크는 임의 저장소를 가리킬 수 있으므로
+// 링크 위치만으로는 대상을 정하지 않는다. 세 조건을 모두 만족해야 한다.
+//   1) 링크 대상이 <repo>/claude/CLAUDE.md 이고, 그 저장소의 최상위가 <repo> 자신이다.
+//   2) 저장소 루트 마커 파일이 모두 있다 (1차 조건: 파일 이름만 같은 저장소를 걸러낸다).
+//   3) origin 원격 주소를 정규화한 값이 CANONICAL_REMOTE 와 같다 (2차 조건: 마커가 우연히 같은 포크·복제본을 걸러낸다).
+const IDENTITY_MARKERS = ["setup.sh", "scripts/oh-my-ai.mjs", "instructions/harness.md"];
+export const CANONICAL_REMOTE = "github.com/ranikun-labs/oh-my-ai";
+
+/**
+ * 원격 주소를 `host/owner/repo` 형태로 정규화한다.
+ * 스킴, 사용자 정보(토큰 포함), 포트, 끝의 `/`와 `.git`을 제거한다. scp 형식(git@host:owner/repo)도 같은 형태로 본다.
+ * GitHub 소유자·저장소 이름은 대소문자를 구분하지 않으므로 소문자로 맞춘다. 해석할 수 없으면 빈 문자열.
+ */
+export function normalizeRemoteUrl(raw) {
+  let value = String(raw ?? "").trim();
+  if (!value) return "";
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
+    value = value.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+    value = value.replace(/^[^/]*@/, "");
+    value = value.replace(/^([^/:]+):\d+(?=\/)/, "$1");
+  } else {
+    // scp 형식: [user@]host:path
+    const scp = /^(?:[^@/\s]+@)?([^:/\s]+):(.+)$/.exec(value);
+    if (!scp) return "";
+    value = `${scp[1]}/${scp[2]}`;
+  }
+  return value.replace(/\/+$/, "").replace(/\.git$/i, "").toLowerCase();
+}
+
+function hasCanonicalOrigin(repo, env, timeoutMs) {
+  // 치환(insteadOf)을 거치지 않은 설정값을 본다. 실제 fetch 주소가 아니라 이 체크아웃이 표시하는 원격 주소로 판단한다.
+  const origin = git(repo, ["config", "--get", "remote.origin.url"], env, timeoutMs);
+  return origin.ok && normalizeRemoteUrl(origin.stdout) === CANONICAL_REMOTE;
+}
+
 function resolveRepo(home, env, timeoutMs) {
   const link = path.join(home, ".claude", "CLAUDE.md");
   try {
     if (!fs.lstatSync(link).isSymbolicLink()) return null;
-    const repo = path.dirname(path.dirname(fs.realpathSync(link)));
+    const target = fs.realpathSync(link);
+    const repo = path.dirname(path.dirname(target));
+    if (path.join(repo, "claude", "CLAUDE.md") !== target) return null;
     const top = git(repo, ["rev-parse", "--show-toplevel"], env, timeoutMs);
     if (!top.ok || fs.realpathSync(top.stdout) !== fs.realpathSync(repo)) return null;
+    if (!IDENTITY_MARKERS.every((marker) => fs.existsSync(path.join(repo, marker)))) return null;
+    if (!hasCanonicalOrigin(repo, env, timeoutMs)) return null;
     return fs.realpathSync(repo);
   } catch {
     return null;
