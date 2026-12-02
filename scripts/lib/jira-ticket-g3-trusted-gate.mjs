@@ -753,6 +753,7 @@ export function createG3TrustedGate({ source, trustedKeys, now = Date.now, maxEv
     return { allowed: true, evidence_ref: signedRef([records.activationEnvelope, records.policyEnvelope,
       records.metadataEnvelope, binding.approvalEnvelope]), cutover_approval_ref: binding.approval_ref,
       ...(stage === "create" ? { issue_type_binding: records.issue_type_binding,
-        jira_connection: context.jira_connection } : {}) };
+        jira_connection: context.jira_connection,
+        approval_expires_at: new Date(Date.parse(approval.expires_at)).toISOString() } : {}) };
   };
 }

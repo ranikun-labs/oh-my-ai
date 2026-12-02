@@ -20,6 +20,7 @@ const CREATE_REQUEST = {
 const CREATE_GATE_PROOF = {
   jira_connection: { site_origin: SITE, cloud_id: CLOUD },
   allowed: true, evidence_ref: "synthetic:verified-metadata",
+  approval_expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
   issue_type_binding: { canonical_issue_type: "Task", issue_type_id: "10010",
     localized_issue_type_name: "Task", metadata_sha256: "a".repeat(64) },
 };
@@ -514,6 +515,27 @@ async function authScopeAndGetValidation() {
   }), /canonical HTTPS origin/);
 }
 
+async function approvalExpiredDuringSessionConfirmation() {
+  // Reproduction: the Owner approval is valid when the gate proof is issued but
+  // expires while the connector waits for create session confirmation.
+  let calls = 0;
+  const jira = await createG3JiraConnector({
+    invokeTool: async () => { calls += 1; return { structuredContent: jiraIssue({ summary: CREATE_REQUEST.summary }) }; },
+    verifySession: async input => {
+      if (input.capability === "jira.create") await new Promise(resolve => setTimeout(resolve, 150));
+      return validProof(input);
+    },
+    session: SESSION, siteOrigin: SITE, cloudId: CLOUD,
+  });
+  const expiringApproval = { ...CREATE_GATE_PROOF, approval_expires_at: new Date(Date.now() + 50).toISOString() };
+  await assert.rejects(jira.create(CREATE_REQUEST, expiringApproval), error =>
+    error.tool_call_count === 0 && error.mutation_status === "not_started" && /approval expired/.test(error.message));
+  assert.equal(calls, 0, "an approval that expired during session confirmation must not reach Jira");
+  const { approval_expires_at: _omitted, ...withoutExpiry } = CREATE_GATE_PROOF;
+  await assert.rejects(jira.create(CREATE_REQUEST, withoutExpiry), error => error.tool_call_count === 0);
+  assert.equal(calls, 0, "a gate proof without an approval expiry must fail closed");
+}
+
 async function supervisedWorkflowIntegration(rovoEnvelope = false) {
   const toolCalls = [];
   const jira = await connector(async (name, args) => {
@@ -574,7 +596,8 @@ async function supervisedWorkflowIntegration(rovoEnvelope = false) {
       ...(stage === "intent" ? { cutover_approval_ref: "synthetic:approval",
         issue_type_binding: { canonical_issue_type: "Task", issue_type_id: "10010",
           localized_issue_type_name: "작업", metadata_sha256: "b".repeat(64) } } : {}),
-      ...(stage === "create" ? { jira_connection: { site_origin: SITE, cloud_id: CLOUD }, issue_type_binding: { canonical_issue_type: "Task",
+      ...(stage === "create" ? { jira_connection: { site_origin: SITE, cloud_id: CLOUD },
+        approval_expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(), issue_type_binding: { canonical_issue_type: "Task",
         issue_type_id: "10010", localized_issue_type_name: "작업", metadata_sha256: "b".repeat(64) } } : {}) }),
     siteOrigin: SITE,
     capabilityEvidence,
@@ -708,6 +731,7 @@ await searchFailuresAndPagination();
 await createAmbiguityAndNoRetry();
 await authScopeAndGetValidation();
 await readOnlyCapabilityBoundary();
+await approvalExpiredDuringSessionConfirmation();
 await supervisedWorkflowIntegration();
 await supervisedWorkflowIntegration(true);
 process.stdout.write("Synthetic G3 Jira connector checks passed.\n");
