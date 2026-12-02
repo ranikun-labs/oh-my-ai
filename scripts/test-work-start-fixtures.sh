@@ -11,6 +11,9 @@ cleanup_paths=()
 cleanup_files=()
 cleanup_dirs=()
 CONCURRENT_DIAG_SANDBOX=""
+CONCURRENT_DIAG_PATH=""
+CONCURRENT_DIAG_REAL_MKDIR=""
+CONCURRENT_DIAG_STRACE=""
 
 cleanup() {
   local rc=$?
@@ -574,11 +577,44 @@ print_concurrent_diagnostics() {
     ls -laR --full-time "$root" 2>&1 || printf '(artifact root missing)\n'
     printf '\n----- [diag-log] %s -----\n' "$sandbox/diag.log"
     cat "$sandbox/diag.log" 2>/dev/null || printf '(no diag log)\n'
+    printf '\n----- [strace] mkdir trace of the contested path (run A/B; EEXIST = kernel refused the second mkdir) -----\n'
+    if [ -n "$CONCURRENT_DIAG_STRACE" ]; then
+      printf 'strace: %s\n' "$CONCURRENT_DIAG_STRACE"
+      for trace in "$sandbox"/strace.*.log; do
+        [ -f "$trace" ] || continue
+        printf -- '--- %s\n' "$trace"
+        cat "$trace"
+      done
+    else
+      printf 'strace unavailable (not on PATH when the check started)\n'
+    fi
+    printf '\n----- [env] filesystem and mount of the sandbox, state dir and product dir -----\n'
+    for target in "$sandbox" "$STATE_ROOT" "$sandbox/product"; do
+      printf 'stat -f -c %%T %s: ' "$target"
+      stat -f -c %T "$target" 2>&1
+      if command -v findmnt >/dev/null 2>&1; then
+        findmnt -T "$target" 2>&1
+      else
+        printf 'findmnt unavailable\n'
+      fi
+    done
+    printf '\n----- [env] kernel -----\n'
+    uname -a 2>&1
+    printf '\n----- [env] mkdir resolution (shim PATH) -----\n'
+    if [ -n "$CONCURRENT_DIAG_REAL_MKDIR" ]; then
+      printf 'real mkdir: %s -> %s\n' "$CONCURRENT_DIAG_REAL_MKDIR" "$(readlink -f "$CONCURRENT_DIAG_REAL_MKDIR" 2>&1)"
+      "$CONCURRENT_DIAG_REAL_MKDIR" --version 2>&1 | head -n 1
+    else
+      printf '(real mkdir not resolved yet)\n'
+    fi
+    printf 'type -a mkdir under the subshell PATH:\n'
+    env PATH="${CONCURRENT_DIAG_PATH:-$PATH}" bash -c 'type -a mkdir' 2>&1 || printf '(type failed)\n'
   } > "$report" 2>&1
   cat "$report" >&2
   if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${RUNNER_TEMP:-}" ]; then
     if mkdir -p "$dest" 2>/dev/null && cp -- "$report" "$sandbox/first.out" "$sandbox/second.out" "$sandbox/diag.log" "$dest"/ 2>/dev/null; then
       echo "[RPL-212] diagnostics copied to $dest" >&2
+      cp -- "$sandbox"/strace.*.log "$dest"/ 2>/dev/null || true
     else
       echo "[RPL-212] diagnostics not copied: $dest not writable (optional)" >&2
     fi
@@ -596,6 +632,10 @@ check_concurrent_work_start() {
   git -C "$sandbox/product" init -q
   real_date="$(command -v date)"
   real_mkdir="$(command -v mkdir)"
+  # Diagnostics only: strace is optional on runners; an empty value means the wrapper runs mkdir without tracing.
+  CONCURRENT_DIAG_REAL_MKDIR="$real_mkdir"
+  CONCURRENT_DIAG_STRACE="$(command -v strace 2>/dev/null || true)"
+  CONCURRENT_DIAG_PATH="$sandbox/bin:$PATH"
   # Each wrapper appends one line per call to diag.log (ns timestamp from the real date binary).
   # Pass-through behavior is unchanged: the date wrapper still prints the fixed timestamp.
   cat > "$sandbox/bin/date" <<'BASH'
@@ -609,13 +649,19 @@ BASH
 diag() { printf 'ts=%s pid=%s component=mkdir %s\n' "$("$WORK_START_REAL_DATE" +%s%N)" "$$" "$*" >> "$WORK_START_DIAG_LOG" 2>/dev/null || true; }
 run_mkdir() {
   # Runs the real mkdir with the same args and exit code; records pre-existence and stderr for diagnosis.
-  local last="${!#}" pre=no err rc info
+  # For the contested path only, the real mkdir runs under strace (if present) and its exit code is kept.
+  local last="${!#}" pre=no err rc info trace_note=""
   [ -e "$last" ] && pre=yes
-  err="$("$WORK_START_REAL_MKDIR" "$@" 2>&1)"
+  if [ "$last" = "$WORK_START_FIRST_PATH" ] && [ -n "${WORK_START_STRACE:-}" ]; then
+    trace_note=" strace=$WORK_START_BARRIER/strace.$$.log"
+    err="$("$WORK_START_STRACE" -f -e trace=mkdir,mkdirat -o "$WORK_START_BARRIER/strace.$$.log" "$WORK_START_REAL_MKDIR" "$@" 2>&1)"
+  else
+    err="$("$WORK_START_REAL_MKDIR" "$@" 2>&1)"
+  fi
   rc=$?
   [ -n "$err" ] && printf '%s\n' "$err" >&2
   info="$(stat -c 'dev=%d ino=%i' "$last" 2>/dev/null || printf none)"
-  diag "real-mkdir-exit rc=$rc pre_exists=$pre post=$info cwd=$PWD stderr=${err//$'\n'/ | } args=$*"
+  diag "real-mkdir-exit rc=$rc pre_exists=$pre post=$info cwd=$PWD stderr=${err//$'\n'/ | } args=$*$trace_note"
   return "$rc"
 }
 if [ "${!#}" = "$WORK_START_FIRST_PATH" ]; then
@@ -642,6 +688,7 @@ BASH
     export OH_MY_AI_HOME="$REPO" PATH="$sandbox/bin:$PATH"
     export WORK_START_FIRST_PATH="$first_path" WORK_START_BARRIER="$sandbox" WORK_START_REAL_MKDIR="$real_mkdir"
     export WORK_START_REAL_DATE="$real_date" WORK_START_DIAG_LOG="$sandbox/diag.log"
+    export WORK_START_STRACE="$CONCURRENT_DIAG_STRACE"
     node "$REPO/scripts/oh-my-ai.mjs" work-start -- "$first_task" > "$sandbox/first.out" 2>&1 &
     first_pid=$!
     node "$REPO/scripts/oh-my-ai.mjs" work-start -- "$second_task" > "$sandbox/second.out" 2>&1 &
