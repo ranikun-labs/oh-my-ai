@@ -10,6 +10,8 @@ export function summarizeExecEvents(jsonlText) {
   let threadId = null;
   let usage;
   let malformed = false;
+  let sawError = false;
+  const order = [];
   for (const line of jsonlText.split(/\r?\n/)) {
     if (!line.trim()) continue;
     let event;
@@ -24,6 +26,8 @@ export function summarizeExecEvents(jsonlText) {
       continue;
     }
     events[event.type] = (events[event.type] || 0) + 1;
+    if (event.type === "thread.started" || event.type === "turn.completed" || event.type === "turn.failed") order.push(event.type);
+    if (event.type === "error") sawError = true;
     if (event.type === "thread.started") {
       if (typeof event.thread_id !== "string") malformed = true;
       else threadId = event.thread_id;
@@ -33,7 +37,8 @@ export function summarizeExecEvents(jsonlText) {
       if (event.type === "turn.completed") usage = event.usage;
     }
   }
-  const terminal = events["thread.started"] === 1 && terminals.length === 1
+  const terminal = events["thread.started"] === 1 && terminals.length === 1 &&
+    order[0] === "thread.started" && !(sawError && terminals[0] === "turn.completed")
     ? terminals[0].slice(5) : "none";
   // On resume, turn.completed.usage is thread-cumulative; never sum attempts.
   return { threadId, terminal, events, usage, usageBasis: "THREAD_CUMULATIVE", malformed };
@@ -71,10 +76,15 @@ export function extractEffectiveSettings(rolloutJsonlText) {
   let turnContextCount = 0;
   const turnIds = [];
   const completedTurnIds = [];
+  let malformed = false;
   for (const line of rolloutJsonlText.split(/\r?\n/)) {
     if (!line.trim()) continue;
     try {
       const event = JSON.parse(line);
+      if (!event || typeof event !== "object" || Array.isArray(event) || typeof event.type !== "string") {
+        malformed = true;
+        continue;
+      }
       if (event.type === "turn_context") {
         context = event.payload ?? {};
         if (typeof context.turn_id !== "string" || !context.turn_id || !turnIds.includes(context.turn_id)) {
@@ -88,10 +98,11 @@ export function extractEffectiveSettings(rolloutJsonlText) {
       }
       if (event.type === "session_meta") meta = event.payload ?? {};
     } catch {
-      // An unreadable line cannot provide settings.
+      malformed = true;
     }
   }
   return {
+    ...(malformed ? { malformed: true } : {}),
     sessionId: meta.session_id ?? meta.id,
     turnId: context.turn_id,
     completedTurnId,
@@ -114,7 +125,8 @@ export function normalizeSandbox(value) {
 
 function normalizePath(value, platform) {
   const paths = platform === "win32" ? path.win32 : path.posix;
-  let normalized = paths.normalize(value.replaceAll("\\", "/")).replaceAll("\\", "/");
+  let normalized = paths.normalize(platform === "win32" ? value.replaceAll("\\", "/") : value);
+  if (platform === "win32") normalized = normalized.replaceAll("\\", "/");
   if (normalized.length > 1 && normalized.endsWith("/")) normalized = normalized.slice(0, -1);
   return platform === "win32" ? normalized.toLowerCase() : normalized;
 }
@@ -123,7 +135,7 @@ export function evaluateExecOutcome({ requested, exitCode, timedOut, events, eff
   platform = process.platform }) {
   const indeterminate = code => ({ status: "INDETERMINATE", code, retryAllowed: false });
   if (timedOut) return indeterminate("TIMEOUT");
-  if (events?.malformed) return indeterminate("MALFORMED_OUTPUT");
+  if (events?.malformed || effective?.malformed) return indeterminate("MALFORMED_OUTPUT");
   if (!events || !["completed", "failed"].includes(events.terminal)) return indeterminate("NO_TERMINAL_EVENT");
   if (typeof events.threadId !== "string" || !events.threadId ||
       typeof effective?.sessionId !== "string" || !effective.sessionId) return indeterminate("THREAD_BINDING_UNKNOWN");
