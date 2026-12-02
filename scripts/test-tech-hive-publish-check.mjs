@@ -1,0 +1,200 @@
+#!/usr/bin/env node
+// RPL-196: Tech Hive publish gate. Offline fixtures only; never calls Confluence.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const fx = (name) => path.join(root, "fixtures", "tech-hive-publish", name);
+const read = (name) => fs.readFileSync(fx(name), "utf8");
+const gate = path.join(root, "scripts", "tech-hive-publish-check.mjs");
+const { checkPublishDraft } = await import(path.join(root, "scripts", "lib", "tech-hive-publish-check.mjs"));
+
+const original = read("approved-original.md");
+const kinds = (items) => [...new Set(items.map((item) => item.kind))].sort();
+let passed = 0;
+function ok(id, fn) {
+  fn();
+  passed += 1;
+  console.log(`passed: ${id}`);
+}
+
+ok("TH-PC-001 faithful Confluence HTML keeps every content unit", () => {
+  const report = checkPublishDraft(read("faithful-confluence.html"), { original });
+  assert.equal(report.verdict, "PASS", JSON.stringify(report.missing));
+  assert.deepEqual(report.missing, []);
+  // Mermaid became a native table, LaTeX became a math macro: format-only changes.
+  assert.deepEqual(kinds(report.format_changed), ["diagram", "formula"]);
+  assert.ok(kinds(report.render_unverified).includes("diagram"));
+  assert.ok(kinds(report.render_unverified).includes("formula"));
+});
+
+ok("TH-PC-002 summarised publish (Finance Quant regression) is blocked per unit", () => {
+  const report = checkPublishDraft(read("lossy-publish.md"), { original });
+  assert.equal(report.verdict, "BLOCK");
+  for (const kind of ["table", "diagram", "formula", "code", "ui", "number", "link", "heading", "prose"]) {
+    assert.ok(kinds(report.missing).includes(kind), `expected missing ${kind}: ${JSON.stringify(kinds(report.missing))}`);
+  }
+  const labels = report.missing.map((item) => `${item.label} ${item.detail || ""}`).join("\n");
+  assert.match(labels, /EventCore/);
+  assert.match(labels, /250ms/);
+  assert.match(labels, /-35%/);
+  assert.match(labels, /eventcore\/architecture/);
+});
+
+ok("TH-PC-003 shallow draft without source or structure is blocked without an original", () => {
+  const report = checkPublishDraft(read("shallow-no-source.md"));
+  assert.equal(report.verdict, "BLOCK");
+  assert.equal(report.compared_against_original, false);
+  assert.equal(report.baseline.source_evidence, false);
+  assert.equal(report.baseline.structure, false);
+});
+
+ok("TH-PC-004 publishing the approved original as-is passes", () => {
+  const report = checkPublishDraft(original, { original });
+  assert.equal(report.verdict, "PASS");
+  assert.deepEqual(report.missing, []);
+  assert.deepEqual(report.format_changed, []);
+});
+
+// ---- Claude PreToolUse hook ----
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "th-publish-"));
+process.on("exit", () => fs.rmSync(tmp, { recursive: true, force: true }));
+const baseEnv = { ...process.env, XDG_STATE_HOME: path.join(tmp, "state"), OH_MY_AI_TECH_HIVE_TARGET_IDS: "" };
+const TOOL_CREATE = "mcp__atlassian__createConfluenceContent";
+const TOOL_UPDATE = "mcp__fc35cd8f-3a25-4341-b9aa-6de968784e9f__updateConfluenceContent";
+
+function hook(input, env = baseEnv, viaWrapper = false) {
+  const args = viaWrapper
+    ? [path.join(root, "scripts", "oh-my-ai.mjs"), "hook", "claude", "PreToolUse"]
+    : [gate, "hook"];
+  const result = spawnSync(process.execPath, args, {
+    input: typeof input === "string" ? input : JSON.stringify(input),
+    encoding: "utf8",
+    env,
+  });
+  const out = result.stdout.trim();
+  return { status: result.status, out, json: out ? JSON.parse(out) : null, stderr: result.stderr };
+}
+const decision = (res) => res.json?.hookSpecificOutput?.permissionDecision ?? null;
+function register(args, env = baseEnv) {
+  const result = spawnSync(process.execPath, [gate, "register", ...args], { encoding: "utf8", env });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout;
+}
+const createInput = (body, parentContentId = "900001", format = "markdown") => ({
+  tool_name: TOOL_CREATE,
+  tool_input: { cloudId: "x", contentType: "page", title: "Example Quant", parent: { parentContentId }, body: { format, value: body } },
+});
+
+ok("TH-PC-005 a light prose edit is a format change, a re-summary is missing", () => {
+  const edited = original.replace("샤프 지수는 초과수익을 변동성으로 나눈 값이다.", "샤프 지수는 초과수익을 변동성으로 나눈 지표다.");
+  let report = checkPublishDraft(edited, { original });
+  assert.equal(report.verdict, "PASS", JSON.stringify(report.missing));
+  assert.ok(kinds(report.format_changed).includes("prose"));
+  const resummarised = original
+    .replace("샤프 지수는 초과수익을 변동성으로 나눈 값이다.", "샤프 지수를 쓴다.")
+    .replace("동일 수익률 12.5%라도 최대 낙폭(MDD)이 -35%인 전략과 -8%인 전략은 위험이 다르다.", "12.5% -35% -8% 비교.");
+  report = checkPublishDraft(resummarised, { original });
+  assert.equal(report.verdict, "BLOCK");
+  assert.ok(kinds(report.missing).includes("prose"));
+});
+
+ok("TH-PC-010 non-Confluence tools and unrelated Confluence writes are untouched", () => {
+  let res = hook({ tool_name: "Bash", tool_input: { command: "ls" } });
+  assert.equal(res.status, 0);
+  assert.equal(res.out, "");
+  res = hook(createInput(read("shallow-no-source.md"), "123"));
+  assert.equal(res.status, 0);
+  assert.equal(decision(res), null);
+});
+
+ok("TH-PC-011 registered Tech Hive publish with a lossy body is denied with reasons", () => {
+  register(["--original", fx("approved-original.md"), "--parent-id", "900001"]);
+  const res = hook(createInput(read("lossy-publish.md")));
+  assert.equal(res.status, 0);
+  assert.equal(decision(res), "deny");
+  const reason = res.json.hookSpecificOutput.permissionDecisionReason;
+  assert.match(reason, /실제 누락/);
+  assert.match(reason, /EventCore/);
+});
+
+ok("TH-PC-012 faithful body passes without granting permission (no allow decision)", () => {
+  const res = hook(createInput(read("faithful-confluence.html"), "900001", "html"));
+  assert.equal(res.status, 0);
+  assert.notEqual(decision(res), "deny");
+  assert.notEqual(decision(res), "allow"); // never bypasses the normal permission prompt
+});
+
+ok("TH-PC-013 the gate also runs through the managed oh-my-ai wrapper", () => {
+  const res = hook(createInput(read("lossy-publish.md")), baseEnv, true);
+  assert.equal(res.status, 0);
+  assert.equal(decision(res), "deny");
+});
+
+ok("TH-PC-014 update by contentId, and granular edits cannot be verified", () => {
+  register(["--original", fx("approved-original.md"), "--content-id", "900777"]);
+  let res = hook({ tool_name: TOOL_UPDATE, tool_input: { cloudId: "x", contentId: "900777", body: { format: "markdown", value: read("lossy-publish.md") } } });
+  assert.equal(decision(res), "deny");
+  res = hook({ tool_name: TOOL_UPDATE, tool_input: { cloudId: "x", contentUrl: "https://e.atlassian.net/wiki/spaces/S/pages/900777/T", edits: [{ name: "deleteNode", localId: "a" }] } });
+  assert.equal(decision(res), "deny");
+  assert.match(res.json.hookSpecificOutput.permissionDecisionReason, /전체 본문/);
+});
+
+ok("TH-PC-015 checker errors fail open (other Confluence work is never blocked)", () => {
+  const env = { ...baseEnv, XDG_STATE_HOME: path.join(tmp, "state-broken") };
+  const dir = path.join(env.XDG_STATE_HOME, "oh-my-ai", "tech-hive", "publish-manifests");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "bad.json"), "{not json");
+  fs.writeFileSync(path.join(dir, "missing.json"), JSON.stringify({ schema: 1, parent_id: "900001", original_path: path.join(tmp, "gone.md"), expires_at: "2999-01-01T00:00:00Z" }));
+  let res = hook(createInput(read("lossy-publish.md")), env);
+  assert.equal(res.status, 0);
+  assert.equal(decision(res), null);
+  res = hook("{malformed", env);
+  assert.equal(res.status, 0);
+  assert.equal(res.out, "");
+});
+
+ok("TH-PC-016 expired manifests are ignored; database/csv bodies are not checked", () => {
+  const env = { ...baseEnv, XDG_STATE_HOME: path.join(tmp, "state-expired") };
+  register(["--original", fx("approved-original.md"), "--parent-id", "900001", "--ttl-hours", "0"], env);
+  let res = hook(createInput(read("lossy-publish.md")), env);
+  assert.equal(decision(res), null);
+  res = hook(createInput("a,b\n1,2", "900001", "csv"));
+  assert.equal(decision(res), null);
+});
+
+ok("TH-PC-017 configured Tech Hive target without an original enforces the baseline", () => {
+  const env = { ...baseEnv, XDG_STATE_HOME: path.join(tmp, "state-binding"), OH_MY_AI_TECH_HIVE_TARGET_IDS: "38305794, 555" };
+  let res = hook(createInput(read("shallow-no-source.md"), "38305794"), env);
+  assert.equal(decision(res), "deny");
+  assert.match(res.json.hookSpecificOutput.permissionDecisionReason, /원문/);
+  res = hook(createInput(read("faithful-confluence.html"), "38305794", "html"), env);
+  assert.equal(decision(res), null);
+  assert.match(res.json?.hookSpecificOutput?.additionalContext || "", /NOT_RUN/);
+});
+
+ok("TH-PC-018 CLI check reports the three categories", () => {
+  const result = spawnSync(process.execPath, [gate, "check", "--draft", fx("faithful-confluence.html"), "--original", fx("approved-original.md")], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /실제 누락: 0/);
+  assert.match(result.stdout, /표현 형식만 변경: 2/);
+  assert.match(result.stdout, /렌더링 미확인/);
+  const blocked = spawnSync(process.execPath, [gate, "check", "--draft", fx("lossy-publish.md"), "--original", fx("approved-original.md")], { encoding: "utf8" });
+  assert.equal(blocked.status, 1);
+});
+
+ok("TH-PC-019 managed Claude settings route Confluence writes to the gate", () => {
+  const settings = JSON.parse(fs.readFileSync(path.join(root, "claude", "settings.json"), "utf8"));
+  const groups = settings.hooks.PreToolUse || [];
+  const group = groups.find((g) => new RegExp(g.matcher).test(TOOL_UPDATE));
+  assert.ok(group, "PreToolUse matcher must cover Confluence updates");
+  assert.ok(new RegExp(group.matcher).test(TOOL_CREATE));
+  assert.ok(!new RegExp(group.matcher).test("mcp__atlassian__getConfluenceContent"));
+  assert.match(group.hooks[0].command, /hook claude PreToolUse/);
+});
+
+console.log(`tech-hive publish check: ${passed} PASS (offline fixtures; real Confluence write and rendering NOT_RUN)`);
