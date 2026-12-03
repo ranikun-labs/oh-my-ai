@@ -25,7 +25,7 @@ metadata:
 | Prompt Preflight | 위임·붙여넣기 작업 프롬프트를 실행 전에 한 번 보정 | 없음 (보정 결과는 프롬프트 문안에만 반영) |
 
 - Preflight 판정: `READY` / `CHANGES_REQUIRED` / `BLOCKED` (Prompt Preflight도 같은 판정을 쓴다)
-- Review 심각도: `BLOCKER` / `MAJOR` / `MINOR` / `NOTE`. 심각도를 매기기 전에 산출물 위험 등급(게이트 / advisory·개인 스크립트)을 `instructions/harness.md`의 "린 개발 기본값"에 따라 먼저 분류하고, advisory·개인 등급의 우회 시나리오 지적은 실제 데이터 손실이나 잘못된 병합이 아니면 MINOR로 상한한다.
+- Review 심각도: `BLOCKER` / `MAJOR` / `MINOR` / `NOTE`. 심각도를 매기기 전에 변경의 실제 영향(안전 경계 여부)으로 검수 등급을 `instructions/harness.md`의 "린 개발 기본값"에 따라 먼저 정한다. 파일 종류로 정하지 않는다. 도달 가능한 안전 경계 우회는 등급과 무관하게 MAJOR 이상이고, MINOR 상한은 안전 경계를 넘지 않는 advisory·개인 도구 대상 적대적 시나리오에만 적용한다.
 - Delta 판정: Finding별 `CLOSED` / `OPEN` / `UNKNOWN`
 
 ## Prompt Preflight — 작업 프롬프트 1회 보정
