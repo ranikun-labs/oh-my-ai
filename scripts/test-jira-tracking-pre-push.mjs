@@ -1,0 +1,223 @@
+#!/usr/bin/env node
+// RPL-166 real-git tests for the Jira tracking check on the native pre-push path.
+// Uses the same wiring as the git-identity suite: core.hooksPath (repo-local) points at hooks/git-identity, whose
+// pre-push runs the identity guard and then the Jira tracking check on the same stdin. Remotes are mapped ssh aliases
+// served by a fake ssh transport to a local bare repository. No network, no global git config, no real keys.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const HOOKS_DIR = path.join(ROOT, "hooks", "git-identity");
+const WORK_EMAIL = "work@example.invalid";
+const MAPPED_REMOTE = "git@github-work:acme-work/repo.git";
+const MARKER_REL = path.join(".oh-my-ai", "jira-tracking.enabled");
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rpl166-prepush-"));
+const home = path.join(tmp, "home");
+const xdg = path.join(tmp, "xdg");
+const bareParent = path.join(tmp, "bare");
+const bareFor = dir => path.join(bareParent, `${path.basename(dir)}.git`);
+fs.mkdirSync(home, { recursive: true });
+fs.mkdirSync(path.join(xdg, "oh-my-ai"), { recursive: true });
+fs.mkdirSync(bareParent, { recursive: true });
+fs.writeFileSync(path.join(tmp, "gitconfig-global"), "");
+fs.writeFileSync(
+  path.join(xdg, "oh-my-ai", "git-identity.json"),
+  JSON.stringify({
+    schema_version: 1,
+    rules: [{ match: "github.com/acme-work/*", author_email: WORK_EMAIL, author_name: "Work Example", github_user: "work-example", ssh_host_alias: "github-work" }],
+  }),
+);
+const fakeSsh = path.join(tmp, "fake-ssh.sh");
+fs.writeFileSync(
+  fakeSsh,
+  `#!/bin/sh\nfor last; do :; done\ncase "$last" in\n  *receive-pack*) exec git receive-pack "$FAKE_SSH_BARE" ;;\n  *upload-pack*) exec git upload-pack "$FAKE_SSH_BARE" ;;\n  *) echo "fake-ssh: unexpected command" >&2; exit 1 ;;\nesac\n`,
+);
+fs.chmodSync(fakeSsh, 0o755);
+
+const baseEnv = () => ({
+  PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH ?? ""}`,
+  HOME: home,
+  XDG_CONFIG_HOME: xdg,
+  GIT_CONFIG_GLOBAL: path.join(tmp, "gitconfig-global"),
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_SSH_COMMAND: fakeSsh,
+});
+
+function git(cwd, args, extraEnv = {}) {
+  return spawnSync("git", args, { cwd, env: { ...baseEnv(), FAKE_SSH_BARE: bareFor(cwd), ...extraEnv }, encoding: "utf8", detached: true });
+}
+function gitOk(cwd, args, extraEnv = {}) {
+  const r = git(cwd, args, extraEnv);
+  assert.equal(r.status, 0, `git ${args.join(" ")} failed: ${r.stderr}`);
+  return r.stdout.trim();
+}
+
+const results = [];
+function test(name, fn) {
+  results.push({ name, fn });
+}
+
+// Mapped-remote repository. The opt-in marker is optional and is toggled per case (checked at push time).
+function newRepo(name, { optedIn = true } = {}) {
+  const dir = path.join(tmp, name);
+  fs.mkdirSync(dir, { recursive: true });
+  gitOk(tmp, ["init", "-q", "--bare", "-b", "main", bareFor(dir)]);
+  gitOk(dir, ["init", "-q", "-b", "main"]);
+  gitOk(dir, ["config", "user.name", "Work Example"]);
+  gitOk(dir, ["config", "user.email", WORK_EMAIL]);
+  gitOk(dir, ["config", "core.hooksPath", HOOKS_DIR]);
+  gitOk(dir, ["remote", "add", "origin", MAPPED_REMOTE]);
+  if (optedIn) setOptIn(dir, true);
+  return dir;
+}
+function setOptIn(dir, on) {
+  const file = path.join(dir, MARKER_REL);
+  if (on) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "");
+  } else {
+    fs.rmSync(file, { force: true });
+  }
+}
+
+let fileCounter = 0;
+// Commits one file with the given message. Returns the new HEAD sha.
+function commit(dir, message) {
+  fileCounter += 1;
+  const name = `f-${fileCounter}.txt`;
+  fs.writeFileSync(path.join(dir, name), name);
+  gitOk(dir, ["add", name]);
+  gitOk(dir, ["commit", "-q", "-m", message]);
+  return gitOk(dir, ["rev-parse", "HEAD"]);
+}
+// Remote refs as "<sha> <ref>" lines, read from the bare repository behind the mapped alias.
+function remoteRefs(dir) {
+  return gitOk(bareFor(dir), ["for-each-ref", "--format=%(objectname) %(refname)"]);
+}
+function remoteSha(dir, ref) {
+  const line = remoteRefs(dir).split("\n").find(l => l.endsWith(` ${ref}`));
+  return line ? line.split(" ")[0] : null;
+}
+// Pushes must fail (blocked) and leave the remote ref unchanged. Returns the push result.
+function expectBlocked(dir, args, ref, label) {
+  const before = remoteSha(dir, ref);
+  const r = git(dir, ["push", ...args]);
+  assert.notEqual(r.status, 0, `${label}: push should be blocked\n${r.stdout}${r.stderr}`);
+  assert.equal(remoteSha(dir, ref), before, `${label}: remote ref must not move`);
+  assert.match(r.stderr, /RPL-166/, `${label}: block must come from the Jira check\n${r.stderr}`);
+  return r;
+}
+function expectAllowed(dir, args, ref, label) {
+  const r = git(dir, ["push", ...args]);
+  assert.equal(r.status, 0, `${label}: push should be allowed\n${r.stdout}${r.stderr}`);
+  assert.notEqual(remoteSha(dir, ref), null, `${label}: remote ref missing`);
+  return r;
+}
+
+// ---------- branch name and commit message rules (real pushes) ----------
+
+test("push: keyless branch with keyless commit is blocked by pre-push (no ref written)", () => {
+  const dir = newRepo("pp-keyless");
+  commit(dir, "work without key");
+  expectBlocked(dir, ["origin", "main"], "refs/heads/main", "main keyless");
+});
+
+test("push: keyed branch name allows keyless commits", () => {
+  const dir = newRepo("pp-branch-key");
+  commit(dir, "work without key");
+  gitOk(dir, ["checkout", "-q", "-b", "feat/rpl-166-ok"]);
+  commit(dir, "more work");
+  expectAllowed(dir, ["origin", "feat/rpl-166-ok"], "refs/heads/feat/rpl-166-ok", "branch key");
+});
+
+test("push: keyless branch allowed when every new commit carries a key", () => {
+  const dir = newRepo("pp-commit-key");
+  commit(dir, "RPL-9 first");
+  commit(dir, "RPL-9 second");
+  expectAllowed(dir, ["origin", "main"], "refs/heads/main", "commit keys");
+});
+
+test("push: one keyless commit among keyed commits blocks the ref", () => {
+  const dir = newRepo("pp-mixed");
+  commit(dir, "RPL-9 keyed");
+  commit(dir, "no key here");
+  expectBlocked(dir, ["origin", "main"], "refs/heads/main", "mixed commits");
+});
+
+test("push: not opted-in repository is not guarded", () => {
+  const dir = newRepo("pp-unopted", { optedIn: false });
+  commit(dir, "work without key");
+  expectAllowed(dir, ["origin", "main"], "refs/heads/main", "unopted");
+});
+
+// ---------- forms the PreToolUse string parser cannot see (RPL-166 9차 review list) ----------
+
+test("push origin : (matching) of a keyless branch is blocked", () => {
+  const dir = newRepo("pp-colon-matching");
+  commit(dir, "RPL-1 base");
+  gitOk(dir, ["push", "-q", "origin", "main"], {});
+  gitOk(dir, ["checkout", "-q", "-b", "feat/no-ticket"]);
+  commit(dir, "RPL-1 base on branch");
+  gitOk(dir, ["push", "-q", "origin", "feat/no-ticket"]);
+  setOptIn(dir, true);
+  commit(dir, "keyless follow-up");
+  gitOk(dir, ["config", "push.default", "matching"]);
+  expectBlocked(dir, ["origin", ":"], "refs/heads/feat/no-ticket", "push origin :");
+});
+
+test("push.default=matching with a keyless matching branch is blocked", () => {
+  const dir = newRepo("pp-default-matching");
+  commit(dir, "RPL-1 base");
+  gitOk(dir, ["push", "-q", "origin", "main"]);
+  gitOk(dir, ["checkout", "-q", "-b", "feat/no-ticket"]);
+  commit(dir, "RPL-1 base on branch");
+  gitOk(dir, ["push", "-q", "origin", "feat/no-ticket"]);
+  commit(dir, "keyless follow-up");
+  gitOk(dir, ["config", "push.default", "matching"]);
+  expectBlocked(dir, ["origin"], "refs/heads/feat/no-ticket", "push.default=matching");
+});
+
+test("remote.origin.push=refs/heads/* with a keyless branch is blocked", () => {
+  const dir = newRepo("pp-remote-push-config");
+  commit(dir, "RPL-1 base");
+  gitOk(dir, ["checkout", "-q", "-b", "feat/no-ticket"]);
+  commit(dir, "keyless work");
+  gitOk(dir, ["config", "remote.origin.push", "refs/heads/*:refs/heads/*"]);
+  const r = git(dir, ["push", "origin"]);
+  assert.notEqual(r.status, 0, `remote.origin.push: keyless branch must be blocked\n${r.stderr}`);
+  assert.match(r.stderr, /feat\/no-ticket/, "block names the keyless branch");
+  assert.equal(remoteSha(dir, "refs/heads/feat/no-ticket"), null, "keyless branch must not be created on the remote");
+});
+
+test("push origin : deleting a remote branch is allowed (documented decision)", () => {
+  const dir = newRepo("pp-delete");
+  commit(dir, "RPL-1 base");
+  gitOk(dir, ["checkout", "-q", "-b", "feat/old"]);
+  commit(dir, "RPL-1 old");
+  gitOk(dir, ["push", "-q", "origin", "feat/old"]);
+  gitOk(dir, ["checkout", "-q", "main"]);
+  const r = git(dir, ["push", "origin", ":feat/old"]);
+  assert.equal(r.status, 0, `delete should be allowed: ${r.stderr}`);
+  assert.equal(remoteSha(dir, "refs/heads/feat/old"), null, "remote branch removed");
+});
+
+const failures = [];
+for (const { name, fn } of results) {
+  try {
+    fn();
+    console.log(`PASS ${name}`);
+  } catch (error) {
+    failures.push(name);
+    console.log(`FAIL ${name}`);
+    console.log(`     ${(error.message ?? String(error)).split("\n").slice(0, 8).join("\n     ")}`);
+  }
+}
+
+fs.rmSync(tmp, { recursive: true, force: true });
+console.log(`${results.length - failures.length}/${results.length} passed`);
+process.exitCode = failures.length === 0 ? 0 : 1;

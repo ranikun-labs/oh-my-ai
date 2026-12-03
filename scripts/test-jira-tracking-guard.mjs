@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { evaluatePostToolUse, evaluatePreToolUse, jiraPreToolUsePayload, jiraPostToolUseFields, guardedActions, isJiraCreateTool, isAtlassianExecuteWriteTool, PRE_TOOL_USE_MATCHER, CREATE_SESSION_TOOL, OPT_IN_MARKER, isJiraTrackingOptedIn } from "./lib/jira-tracking-guard.mjs";
 
@@ -562,5 +562,65 @@ if (createdReported(existsPost("https://github.com/ranikun-labs/oh-my-ai/pull/23
 if (createdReported({ tool_name: "Bash", tool_input: { command: "gh pr view 230" }, cwd: prRepo, tool_response: { stdout: "https://github.com/ranikun-labs/oh-my-ai/pull/230\n", stderr: "", is_error: false } })) eightFailures.push("[M2b control] omitted create (gh pr view) reported as created");
 
 assert.deepEqual(eightFailures, [], `RPL-166 8차 Codex review cases:\n  ${eightFailures.join("\n  ")}`);
+
+// RPL-166 9차 review MAJOR repros. Each block fails on the code before its fix and passes after it.
+const nineFailures = [];
+const nineCheck = (label, ok) => { if (!ok) nineFailures.push(label); };
+const nineParent = mkdtempSync(path.join(os.tmpdir(), "guard-9th-"));
+function repoIn(parent, name, branch, { optedIn = true, origin = null } = {}) {
+  const dir = path.join(parent, name);
+  mkdirSync(dir, { recursive: true });
+  const git = (...args) => {
+    const r = spawnSync("git", ["-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: dir, encoding: "utf8" });
+    assert.equal(r.status, 0, `${args.join(" ")}: ${r.stderr}`);
+  };
+  git("init", "-q", "-b", branch);
+  git("commit", "-q", "--allow-empty", "-m", "init");
+  if (origin) git("remote", "add", "origin", origin);
+  if (optedIn) {
+    mkdirSync(path.join(dir, ".oh-my-ai"), { recursive: true });
+    writeFileSync(path.join(dir, OPT_IN_MARKER), "");
+  }
+  return dir;
+}
+
+// (1) GH_REPO names an opted-in checkout beside a non-opted cwd: the target's marker and branch must decide.
+const ghEnvPlain = repoIn(nineParent, "gh-env-plain", "feat/no-ticket", { optedIn: false, origin: "https://github.com/ranikun-labs/gh-env-plain.git" });
+repoIn(nineParent, "gh-env-target", "feat/no-ticket", { optedIn: true, origin: "https://github.com/ranikun-labs/gh-env-target.git" });
+nineCheck("[9th GH_REPO] GH_REPO=<opted-in repo> from non-opted cwd denied", denied(evaluatePreToolUse(
+  inRepo(ghEnvPlain, "GH_REPO=ranikun-labs/gh-env-target gh pr create --title t --body b"), realOptions)));
+
+// (2) More than 64 siblings: the opted-in checkout must be found even when it is not among the first 64 entries.
+const manyParent = path.join(nineParent, "many");
+mkdirSync(manyParent, { recursive: true });
+const manyPlain = repoIn(manyParent, "many-plain", "feat/no-ticket", { optedIn: false, origin: "https://github.com/ranikun-labs/many-plain.git" });
+repoIn(manyParent, "zz-many-target", "feat/no-ticket", { optedIn: true, origin: "https://github.com/ranikun-labs/zz-many-target.git" });
+for (let pad = 0; pad < 500 && readdirSync(manyParent).indexOf("zz-many-target") < 64; pad += 1) {
+  mkdirSync(path.join(manyParent, `pad-${String(pad).padStart(3, "0")}`));
+}
+const manyIndex = readdirSync(manyParent).indexOf("zz-many-target");
+nineCheck(`[9th siblings] fixture places the target at index ${manyIndex} (>= 64)`, manyIndex >= 64);
+nineCheck("[9th siblings] opted-in checkout beyond 64 entries denied", denied(evaluatePreToolUse(
+  inRepo(manyPlain, "gh -R ranikun-labs/zz-many-target pr create --title t --body b"), realOptions)));
+
+// (3) PR success is reported only when GitHub confirms the PR. An echoed URL after `false &&` is not a created PR.
+const prFalse = { tool_name: "Bash", tool_input: { command: "false && gh pr create --title RPL-166; echo https://github.com/ranikun-labs/oh-my-ai/pull/230" }, cwd: prRepo, tool_response: { stdout: "https://github.com/ranikun-labs/oh-my-ai/pull/230\n", stderr: "", is_error: false } };
+const noPulls = { ...keyedOptions, lookupPulls: () => [] };
+nineCheck("[9th PR echo] echoed URL after `false &&` is not recorded as created", !/PR 생성 성공/u.test(evaluatePostToolUse(prFalse, noPulls)?.additionalContext ?? ""));
+// (4) `|| cat .pr-url` prints a URL from a file the create never wrote to.
+const prFallback = { tool_name: "Bash", tool_input: { command: "gh pr create --title RPL-166 || cat .pr-url" }, cwd: prRepo, tool_response: { stdout: "https://github.com/ranikun-labs/oh-my-ai/pull/230\n", stderr: "", is_error: false } };
+nineCheck("[9th PR fallback] `|| cat .pr-url` output is not recorded as created", !/PR 생성 성공/u.test(evaluatePostToolUse(prFallback, noPulls)?.additionalContext ?? ""));
+// Control: GitHub lists the PR for this branch with the printed URL and a fresh created_at, so it is recorded.
+const livePull = { html_url: "https://github.com/ranikun-labs/oh-my-ai/pull/230", number: 230, created_at: new Date().toISOString() };
+const prOkApi = { tool_name: "Bash", tool_input: { command: "gh pr create --title RPL-166" }, cwd: prRepo, tool_response: { stdout: "https://github.com/ranikun-labs/oh-my-ai/pull/230\n", stderr: "", is_error: false } };
+nineCheck("[9th PR control] API-confirmed PR is recorded", /PR 생성 성공/u.test(evaluatePostToolUse(prOkApi, { ...keyedOptions, lookupPulls: () => [livePull] })?.additionalContext ?? ""));
+
+// (5) Empty values inside arrays are not filled fields.
+for (const value of [[{}], [{ id: "" }], [""]]) {
+  const event = { tool_name: CREATE_JIRA_TOOL, tool_input: { ...goodJira.tool_input, additional_fields: { customfield_10108: value, customfield_10109: { id: "10032" } } } };
+  nineCheck(`[9th empty] Product ${JSON.stringify(value)} denied`, denied(evaluatePreToolUse(event, noRplBranch)));
+}
+
+assert.deepEqual(nineFailures, [], `RPL-166 9th review repros:\n  ${nineFailures.join("\n  ")}`);
 
 console.log(`passed: Jira tracking guard (${cases.length} PreToolUse cases, PostToolUse PR advisory, CLI hook path)`);
