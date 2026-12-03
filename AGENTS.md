@@ -75,7 +75,7 @@ This file is generated from the shared oh-my-ai instruction source.
   - **검수와 HEAD.** 검수 결과는 정확한 HEAD SHA에 고정한다. 검수 후 HEAD가 바뀌면 변경 범위만 대상으로 가벼운 독립 Delta 재검수를 요청한다. 확인 항목은 지적이 닫혔는지, 회귀가 새로 생겼는지뿐이다. 전체 재검수는 하지 않는다.
     - FAIL→PASS 회귀 테스트는 Writer가 Delta 재검수에 내는 근거이지, 재검수를 대체하지 않는다.
     - 검수 생략은 HEAD가 바뀌지 않았고 필수 검수 조건이 이미 충족된 경우에만 허용한다.
-  - **재검수 범위.** 재검수는 실제로 도달 가능한 BLOCKER(또는 게이트의 MAJOR)가 남을 때만 한다. MINOR는 PR의 알려진 한계로 기록하고 병합한다.
+  - **추가 수정 기준.** 병합 전에 고쳐야 하는 지적은 BLOCKER와 게이트의 MAJOR뿐이다. MINOR는 PR의 알려진 한계로 기록하고 병합한다. 이는 추가 수정 사이클의 기준이며, HEAD가 바뀌면 "검수와 HEAD"의 Delta 재검수는 그대로 적용된다.
   - **동시 진행 PR 상한.** 한 워크스트림에서 열린 PR은 3개 이하로 둔다. 이 상한은 "같은 공유 파일을 고치는 PR은 동시에 1개" 규칙과 함께 적용된다. 다른 PR 위에 쌓는 PR(stacked)은 피하고, 머지 후 다음을 연다.
 - 여러 하위 세션을 조정할 때는 (a) 위임은 이미 승인된 범위 안에서만 하고, (b) `batch-report`는 `final` 모드로 최종 종합 때 한 번만 쓴다. `start`와 필수 `checkpoint`는 `skills/adaptive-goal-closure/SKILL.md`의 병렬 결과 보고 절을 따른다. 즉시 보고 대상은 `docs/harness/batch-report-composition.md`의 즉시 보고 경계를 따르며 묶음을 기다리지 않는다.
 - **F4·역할 격리** (정본: adaptive-goal-closure, #225/RPL-149): 승인된 목표의 연속 실행은 명시 호출·승인 범위 안에서만. 불명확한 결과 자동 재시도 금지. Main은 위임된 Writer의 구현·수정·테스트·CI를 인수하지 않는다. Writer 종료 시 Resume 또는 승인된 승계, 불가하면 해당 범위 BLOCKED. 승인 없는 고비용 모델·높은 추론 강도로 대체하지 않는다. 명시 승인된 단일 Writer 실행과 한정된 Owner 역할 변경은 예외. 필수 독립 Review·Merge Gate 유지. 단순 질문엔 Agent를 만들지 않는다.
