@@ -539,6 +539,29 @@ async function approvalExpiredDuringSessionConfirmation() {
   assert.equal(calls, 0, "a gate proof without an approval expiry must fail closed");
 }
 
+async function approvedParentReachesCreatePayload() {
+  // Reproduction (Codex MAJOR 2): the Owner-approved request carries parent RPL-1, but the Jira
+  // payload dropped it, so Create made an orphan issue and reported success. The approved parent
+  // must be the one Jira receives, and the pre-call payload check must reject any payload without it.
+  const calls = [];
+  const invokeTool = async (name, args) => { calls.push(args); return { structuredContent: jiraIssue({ summary: SUMMARY }) }; };
+  const jira = await createG3JiraConnector({ invokeTool, verifySession: async input => validProof(input),
+    session: SESSION, siteOrigin: SITE, cloudId: CLOUD });
+  const approved = { ...CREATE_REQUEST, parent: "RPL-1" };
+  const created = await jira.create(approved, CREATE_GATE_PROOF);
+  assert.equal(calls.length, 1, "approved request with parent must reach Create exactly once");
+  assert.deepEqual(calls[0].additional_fields.parent, { key: "RPL-1" }, "signed parent must reach the Jira Create payload");
+  assert.equal(created.key, "RPL-42");
+  // Guard: a payload that lacks the approved parent (or any other approved field) is a mismatch.
+  const { buildG3JiraCreateToolPayload, g3PayloadMismatch } = await import("./lib/jira-ticket-g3-create-payload.mjs");
+  const faithful = buildG3JiraCreateToolPayload(approved, "Task");
+  assert.equal(g3PayloadMismatch(approved, faithful), null, "faithful payload must pass the pre-call check");
+  const { parent: _droppedParent, ...withoutParent } = faithful.additional_fields;
+  assert.equal(g3PayloadMismatch(approved, { ...faithful, additional_fields: withoutParent }), "parent",
+    "payload without the approved parent must be blocked before Create");
+  assert.equal(g3PayloadMismatch(approved, { ...faithful, summary: "changed" }), "summary");
+}
+
 async function approvalWindowEnforcedBeforeJiraCall() {
   // Reproduction: an Owner approval whose validity window has not started yet
   // (not-before in the future) must never reach Jira and must report a pre-call rejection.
@@ -800,6 +823,7 @@ await createAmbiguityAndNoRetry();
 await authScopeAndGetValidation();
 await readOnlyCapabilityBoundary();
 await approvalExpiredDuringSessionConfirmation();
+await approvedParentReachesCreatePayload();
 await approvalWindowEnforcedBeforeJiraCall();
 await timeBoundEvidenceRechecksAfterSessionConfirmation();
 await supervisedWorkflowIntegration();

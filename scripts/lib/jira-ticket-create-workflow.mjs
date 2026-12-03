@@ -319,9 +319,37 @@ function searchRequest(contract, metadata) {
   return request;
 }
 
+const MUTATION_RANK = { "0": 0, not_started: 0, possibly_applied: 1, applied: 2 };
+
+/**
+ * The single write path for the report. Once a Jira Issue Key is on record, its Key, URL,
+ * mutation status and create-call count are append-only: any later result (rejection, timeout,
+ * error) may add a status or evidence line, but it cannot erase or downgrade the Issue evidence.
+ */
+function commitReport(state, patch) {
+  const report = state.report;
+  const evidenced = Boolean(report.actual_issue_key);
+  for (const [field, value] of Object.entries(patch)) {
+    if (evidenced && (field === "actual_issue_key" || field === "actual_issue_url")) {
+      if (value != null && value !== report[field])
+        report.write_evidence.push(`Conflicting ${field} refused; recorded ${report[field]} kept`);
+      continue;
+    }
+    if (evidenced && field === "mutation_status") {
+      if ((MUTATION_RANK[value] ?? 0) >= (MUTATION_RANK[report.mutation_status] ?? 0)) report.mutation_status = value;
+      continue;
+    }
+    if (evidenced && field === "create_call_count") {
+      report.create_call_count = Math.max(report.create_call_count ?? 0, value ?? 0);
+      continue;
+    }
+    report[field] = value;
+  }
+  return { state, report, required_action: null };
+}
+
 function terminal(state, patch) {
-  Object.assign(state.report, patch);
-  return { state, report: state.report, required_action: null };
+  return commitReport(state, patch);
 }
 
 /** Pure Core payload builder shared with offline previews; it grants no authorization. */
@@ -553,10 +581,11 @@ function normalizeCreateOutcome(report, created) {
 
 /** Validates a runtime-normalized Create result without constructing a Jira URL or Key. */
 export function applyJiraCreateResult(state, rawCreated) {
-  // A verified Issue is already on record: a late rejection or timeout must not
-  // erase its Key/URL or downgrade applied. Record the conflict and keep the evidence.
-  if (state.report.mutation_status === "applied" && state.report.actual_issue_key && state.report.actual_issue_url) {
-    state.report.write_evidence.push(`Late conflicting Create result recorded (${rawCreated?.kind ?? "unknown"}); verified Issue kept`);
+  // An Issue is already on record: a second Create result is a late conflict. It is recorded as
+  // evidence and cannot replace the Key/URL. Target mode stops in quarantine rather than continuing.
+  if (state.report.actual_issue_key) {
+    state.report.write_evidence.push(`Late conflicting Create result recorded (${rawCreated?.kind ?? "unknown"}); recorded Issue kept`);
+    if (state.target_mode && state.stage !== "completed") return targetQuarantine(state, "Late Create result after an Issue was recorded");
     return terminal(state, {});
   }
   // Read prior evidence before anything below writes to the report.
@@ -578,10 +607,12 @@ export function applyJiraCreateResult(state, rawCreated) {
   }
   // A Jira Create result may already represent a real mutation. Until both GET
   // and durable Origin registration pass it is never safe to report 0 writes.
-  if (targetExpected) state.report.mutation_status = "possibly_applied";
-  state.report.create_call_count = created?.tool_call_count ?? 0;
-  state.report.actual_issue_key = created?.key ?? null;
-  state.report.actual_issue_url = created?.url ?? null;
+  commitReport(state, {
+    ...(targetExpected ? { mutation_status: "possibly_applied" } : {}),
+    create_call_count: created?.tool_call_count ?? 0,
+    actual_issue_key: created?.key ?? null,
+    actual_issue_url: created?.url ?? null,
+  });
   state.report.write_evidence.push(`Create tool calls: ${created?.tool_call_count ?? 0}`);
   if (created?.key) state.report.write_evidence.push(`Returned Issue Key: ${created.key}`);
   if (created?.url) state.report.write_evidence.push(`Returned Issue URL: ${created.url}`);

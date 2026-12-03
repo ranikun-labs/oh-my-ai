@@ -1,4 +1,4 @@
-import { buildG3JiraCreateToolPayload } from "./jira-ticket-g3-create-payload.mjs";
+import { buildG3JiraCreateToolPayload, g3PayloadMismatch } from "./jira-ticket-g3-create-payload.mjs";
 
 const TOOL = Object.freeze({
   search: "mcp__codex_apps__atlassian_rovo__legacy__atlassian_rovo_legacy_searchjiraissuesusingjql",
@@ -373,7 +373,12 @@ function createArgs(request, siteOrigin, cloudId, gateProof) {
     || !nonEmpty(binding.localized_issue_type_name)
     || !/^[a-f0-9]{64}$/.test(binding.metadata_sha256 ?? ""))
     throw createError("Jira Create requires the current verified issue type binding", { toolCallCount: 0 });
-  return { cloudId, ...buildG3JiraCreateToolPayload(request, binding.localized_issue_type_name) };
+  const payload = buildG3JiraCreateToolPayload(request, binding.localized_issue_type_name);
+  // Block before any Jira call when the payload would not carry an approved field (e.g. parent).
+  const mismatch = g3PayloadMismatch(request, payload);
+  if (mismatch)
+    throw createError(`Jira Create payload does not carry the approved ${mismatch}; the call was not made`, { toolCallCount: 0 });
+  return { cloudId, ...payload };
 }
 
 // The gate proves the Owner approval window when it issues the proof, but session

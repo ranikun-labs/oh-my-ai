@@ -120,6 +120,37 @@ try {
   if (!preview?.state) throw new Error("synthetic preview did not materialize");
   const approved = applyJiraPreviewApproval(preview.state, { status: "approved", preview_id: preview.state.preview_id });
   assert.equal(approved.required_action.type, "jira.intent_persist_required");
+  // Reproduction (Codex MAJOR 1): once Create succeeds, a later timeout or rejection in the Create,
+  // GET or Origin wait must not erase the verified Issue Key/URL or downgrade what was applied.
+  {
+    const t = approved.state.approved_snapshot.target_create;
+    const site = approved.state.approved_snapshot.runtime_evidence.jira_site_origin;
+    const summary = approved.state.approved_snapshot.contract.Summary;
+    const fresh = () => JSON.parse(JSON.stringify(approved.state));
+    const intentOk = { status: "persisted", durable: true, tool_call_count: 1, create_request_id: t.request_id,
+      ledger_ref: t.ledger_ref, approved_preview_id: approved.state.preview_id,
+      activation_ref: t.cutover.activation_ref, created_new: true, prior_issue_key: null };
+    const createdOk = { kind: "created", key: "RPL-42", url: `${site}/browse/RPL-42`, project: "RPL", summary, tool_call_count: 1 };
+    const afterCreate = () => applyJiraCreateResult(applyJiraIntentResult(fresh(), intentOk).state, createdOk);
+    const keeps = (report, label) => {
+      assert.equal(report.actual_issue_key, "RPL-42", `${label}: Issue Key must survive`);
+      assert.equal(report.actual_issue_url, createdOk.url, `${label}: Issue URL must survive`);
+      assert.notEqual(report.verification_status, "verified", `${label}: must not report verified`);
+    };
+    // (a) a late timeout on the Create result after success
+    keeps(applyJiraCreateResult(afterCreate().state, { kind: "timeout", tool_call_count: 1 }).report, "late Create timeout");
+    // (b) a late GET failure
+    keeps(applyJiraReadResult(afterCreate().state, null).report, "late GET failure");
+    // (c) a late Origin save failure after a matching GET
+    const sel = t.selection;
+    const readOk = { tool_call_count: 1, key: "RPL-42", issue_type_id: t.create_metadata.issue_type_id,
+      fields: { customfield_10108: { id: sel.product.id }, customfield_10109: { id: sel.component.id },
+        customfield_10110: sel.concerns.map(v => ({ id: v.id })) } };
+    const readed = applyJiraReadResult(afterCreate().state, readOk);
+    assert.equal(readed.required_action?.type, "jira.origin_persist_required", "matching GET must reach Origin save");
+    keeps(applyJiraOriginResult(readed.state, null).report, "late Origin failure");
+    console.log("PASS: verified Issue Key and URL survive late Create, GET and Origin failures");
+  }
   const intent = approved.required_action.request, snapshot = approved.state.approved_snapshot;
   const expectedCreate = { project: snapshot.project, issue_type: snapshot.issue_type,
     summary: snapshot.contract.Summary, description: createDescription(snapshot), fields: intent.fields };
