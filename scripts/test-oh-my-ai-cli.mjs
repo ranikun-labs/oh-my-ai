@@ -363,6 +363,8 @@ test("internal subcommands stay compatible (smoke)", () => {
 
 test("context.inject=off: advisory hints and backlog skipped, Jira-first kept", () => {
   const sb = makeFixture("inject-off");
+  fs.mkdirSync(path.join(sb.clone, ".oh-my-ai"), { recursive: true });
+  fs.writeFileSync(path.join(sb.clone, ".oh-my-ai", "jira-tracking.enabled"), ""); // RPL-166: Jira-first hint needs an opted-in repo
   fs.writeFileSync(path.join(sb.clone, "automation-backlog.md"), "BACKLOG-MARKER\n");
   const stdin = JSON.stringify({
     prompt: "이 기능 Jira 티켓 확인하고 구현해줘. 매번 같은 수동 작업이라 자동화하고 싶어",
@@ -447,6 +449,8 @@ test("context.preload: long summary is clipped with an ellipsis and the skill is
 
 test("config read failure: defaults stay on, hook exits 0, SessionStart warns once", () => {
   const sb = makeFixture("config-broken");
+  fs.mkdirSync(path.join(sb.clone, ".oh-my-ai"), { recursive: true });
+  fs.writeFileSync(path.join(sb.clone, ".oh-my-ai", "jira-tracking.enabled"), ""); // RPL-166: Jira-first hint needs an opted-in repo
   fs.mkdirSync(path.join(sb.cfg, "oh-my-ai"), { recursive: true });
   const file = path.join(sb.cfg, "oh-my-ai", "config.json");
   fs.writeFileSync(file, "{not json");

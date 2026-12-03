@@ -20,6 +20,7 @@ const files = [
   "scripts/lib/oh-my-ai-config.mjs",
   "scripts/lib/skill-discovery.mjs",
   "scripts/lib/jira-first-development-intent.mjs",
+  "scripts/lib/jira-tracking-guard.mjs",
   "scripts/lib/work-start-execution-state.mjs",
   "scripts/lib/user-local-state.mjs",
 ];
@@ -130,6 +131,9 @@ try {
     const init = spawnSync("git", ["init", "-q"], { cwd, env, encoding: "utf8" });
     assert.equal(init.status, 0, init.stderr || init.error?.message);
   }
+  // RPL-166: the Jira-first hint is shown only in opted-in repositories, so the product checkout opts in.
+  fs.mkdirSync(path.join(product, ".oh-my-ai"), { recursive: true });
+  fs.writeFileSync(path.join(product, ".oh-my-ai", "jira-tracking.enabled"), "");
   for (const file of files) {
     const target = path.join(harness, file);
     fs.mkdirSync(path.dirname(target), { recursive: true });
