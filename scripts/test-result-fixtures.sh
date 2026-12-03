@@ -169,19 +169,18 @@ fx_validation_structure_only() {
 
 # --- 1c. Validation Performed invisible decoded content is not evidence -----
 
-# Whitespace, format characters, and unknown named entities decode to nothing visible.
+# Whitespace and format characters decode to nothing visible.
 fx_validation_invisible_decoded() {
   local src="$FIXTURE_ROOT/FX-RS-good-complete-validation-performed.md"
   local bullet="- \`bash -n README.md\` is not applicable to Markdown; visually diffed the single-line change against the surrounding install steps."
   local d out name repl
 
-  for name in hex-space-entity decimal-zwsp-entity literal-zwsp zwnj-name unknown-named-entity; do
+  for name in hex-space-entity decimal-zwsp-entity literal-zwsp zwnj-name; do
     case "$name" in
       hex-space-entity) repl='- &#x2003;' ;;
       decimal-zwsp-entity) repl='- &#8203;' ;;
       literal-zwsp) repl=$'- \xe2\x80\x8b' ;; # UTF-8 bytes of U+200B, independent of the shell locale
       zwnj-name) repl='- &zwnj;' ;;
-      unknown-named-entity) repl='- &foobar;' ;;
     esac
     sandbox d
     out="$d/$name.md"
@@ -194,7 +193,50 @@ fx_validation_invisible_decoded() {
   out="$d/escaped-autolink.md"
   mutate_result "$src" "$out" "$bullet" '- &lt;https://example.com/x&gt;'
   expect_valid "$out" "Validation-Invisible-decoded-positive-escaped-autolink"
+  # An unknown named entity stays literal text (not rejected); a known entity decodes to a visible symbol.
+  sandbox d
+  out="$d/unknown-named-entity.md"
+  mutate_result "$src" "$out" "$bullet" '- &foobar;'
+  expect_valid "$out" "Validation-Invisible-decoded-positive-unknown-named-entity"
+  sandbox d
+  out="$d/check-entity.md"
+  mutate_result "$src" "$out" "$bullet" '- &check;'
+  expect_valid "$out" "Validation-Invisible-decoded-positive-check-entity"
   echo "passed: FX-RS-validation-invisible-decoded"
+}
+
+# --- 1d. Validation Performed counts only visible text (RPL-219) -----------
+
+# Hidden elements, HTML attribute values, comments with blank lines, and empty <pre> blocks are not evidence.
+fx_validation_visible_only() {
+  local src="$FIXTURE_ROOT/FX-RS-good-complete-validation-performed.md"
+  local bullet="- \`bash -n README.md\` is not applicable to Markdown; visually diffed the single-line change against the surrounding install steps."
+  local d out name repl
+
+  for name in hidden-span display-none-div empty-pre-br comment-blank-line-only attribute-only; do
+    case "$name" in
+      hidden-span) repl='- <span hidden>15 passed</span>' ;;
+      display-none-div) repl='<div style="display:none">15 passed</div>' ;;
+      empty-pre-br) repl=$'<pre><br></pre>' ;;
+      comment-blank-line-only) repl=$'<div>\n<!--\n\n15 passed\n-->\n</div>' ;;
+      attribute-only) repl='<span title="15 passed"></span>' ;;
+    esac
+    sandbox d
+    out="$d/$name.md"
+    mutate_result "$src" "$out" "$bullet" "$repl"
+    expect_invalid "$out" "Validation-Visible-only-$name" "requires at least one entry under Validation Performed"
+  done
+
+  # Positive controls: visible text next to hidden text, and text after a multi-line comment, still counts.
+  sandbox d
+  out="$d/visible-beside-hidden.md"
+  mutate_result "$src" "$out" "$bullet" '- 15 passed <span hidden>PASS 99/99</span>'
+  expect_valid "$out" "Validation-Visible-only-positive-visible-beside-hidden"
+  sandbox d
+  out="$d/text-after-comment-div.md"
+  mutate_result "$src" "$out" "$bullet" $'<div>\n15 passed <!-- note -->\nmore visible\n</div>'
+  expect_valid "$out" "Validation-Visible-only-positive-text-after-comment"
+  echo "passed: FX-RS-validation-visible-only"
 }
 
 # --- 2. Validation Not Performed --------------------------------------------
@@ -865,6 +907,7 @@ done
 fx_validation_performed
 fx_validation_structure_only
 fx_validation_invisible_decoded
+fx_validation_visible_only
 fx_validation_not_performed
 fx_files_read_changed_separation
 fx_scope_deviation

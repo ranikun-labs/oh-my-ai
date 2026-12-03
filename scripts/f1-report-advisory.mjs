@@ -305,11 +305,14 @@ function findClosingBacktickRun(lines, startLine, startColumn, runLength, listIn
 
 function findHtmlPreCloseOutsideComment(line, insideHtmlComment) {
   let cursor = 0;
-  let hasContent = false;
+  // Raw pre text outside comments and wrapper tags. Only its visible text counts,
+  // so "<pre><br></pre>" is structure and not evidence.
+  let content = "";
+  const hasContent = () => isVisibleCharacter(visibleTextOf(content));
   while (cursor < line.length) {
     if (insideHtmlComment) {
       const closeComment = line.indexOf("-->", cursor);
-      if (closeComment === -1) return { end: null, insideHtmlComment: true, hasContent };
+      if (closeComment === -1) return { end: null, insideHtmlComment: true, hasContent: hasContent() };
       insideHtmlComment = false;
       cursor = closeComment + 3;
       continue;
@@ -322,17 +325,17 @@ function findHtmlPreCloseOutsideComment(line, insideHtmlComment) {
     }
 
     const closePre = /^<\/pre\s*>/i.exec(line.slice(cursor));
-    if (closePre) return { end: cursor + closePre[0].length, insideHtmlComment: false, hasContent };
+    if (closePre) return { end: cursor + closePre[0].length, insideHtmlComment: false, hasContent: hasContent() };
     // <pre>/<code> wrapper tags carry no evidence by themselves.
     const wrapperTag = /^<(?:pre|\/?code)(?:[ \t]+[^<>\n]*)?>/iu.exec(line.slice(cursor));
     if (wrapperTag) {
       cursor += wrapperTag[0].length;
       continue;
     }
-    if (!hasContent && /\S/u.test(line[cursor])) hasContent = true;
+    content += line[cursor];
     cursor += 1;
   }
-  return { end: null, insideHtmlComment, hasContent };
+  return { end: null, insideHtmlComment, hasContent: hasContent() };
 }
 
 function visibleMarkdownLines(markdown, statusEvidenceOnly = false, onOpaqueEvidence, classifyProse = false, linkReferences) {
@@ -380,13 +383,11 @@ function visibleMarkdownLines(markdown, statusEvidenceOnly = false, onOpaqueEvid
         continue;
       } else if (hasContent) {
         // Evidence reader only: a plain HTML block body is visible text, so
-        // "<div>\nTests passed\n</div>" is evidence. Comment markers hide the rest
-        // of the block, and heading lines stay non-evidence.
+        // "<div>\nTests passed\n</div>" is evidence. Comments and hidden elements are
+        // removed by visibleTextOf over the whole block, so text after a comment stays
+        // visible. Heading lines stay non-evidence.
         if (onOpaqueEvidence) {
-          if (/<!--|-->/u.test(line)) rawHtmlBlock.hideBody = true;
-          if (!rawHtmlBlock.hideBody) {
-            visibleLines.push({ text: line, lineIndex, atxHeading: isAtxHeadingLine(line) });
-          }
+          visibleLines.push({ text: line, lineIndex, atxHeading: isAtxHeadingLine(line) });
         }
         continue;
       } else {
@@ -707,59 +708,123 @@ export function readMarkdownEvidence(markdown, { proseOnly = false } = {}) {
     .map((line) => line.text.trim())
     .filter((line) => !thematicBreak.test(line))
     .map((line) => line.replace(container, "").trim());
+  // Evidence text is the normalized visible text, not the raw markup.
   const visible = visibleTextByLine(candidates);
-  const text = candidates
-    .filter((line, index) => line && !thematicBreak.test(line)
-      && !referenceDefinition.test(line) && hasVisibleText(visible[index]))
+  const text = visible
+    .map((line, index) => ({ line: line.trim(), source: candidates[index] }))
+    .filter(({ line, source }) => source && !thematicBreak.test(source)
+      && !referenceDefinition.test(source) && isVisibleCharacter(line))
+    .map(({ line }) => line)
     .join("\n");
   return { text, hasOpaqueEvidence };
 }
 
-// The single definition of "visible text". Callers remove HTML tags and comments first
-// (see stripHtmlTokens). Every character reference is then decoded, and the text is visible
-// only if a decoded character is a letter, number, symbol, or punctuation mark. Whitespace,
-// format characters (ZWSP, ZWNJ, BOM), controls, and unknown named entities are invisible.
-function hasVisibleText(text) {
-  return /[\p{L}\p{N}\p{S}\p{P}]/u.test(decodeHtmlCharacterReferences(text));
+// The single definition of "visible text" for evidence (advisory, not a security boundary).
+// visibleTextOf normalizes HTML: comments, then hidden elements, then tags (text kept, attribute
+// values never counted), then character references. Only the text that remains can be evidence.
+// A character counts as visible if it is a letter, number, symbol, or punctuation mark.
+// Whitespace, format characters (ZWSP, ZWNJ, BOM), and controls are invisible.
+function isVisibleCharacter(text) {
+  return /[\p{L}\p{N}\p{S}\p{P}]/u.test(text);
 }
 
-// Named references the evidence checks can meet. Any other name decodes to nothing, so an
-// unknown entity never counts as visible text.
+function hasVisibleText(text) {
+  return isVisibleCharacter(visibleTextOf(text));
+}
+
+// Comments and hidden elements are replaced by their newlines, so line counts never change.
+// Inline code spans are literal Markdown text, so "`<reason ...>`" is not an HTML tag. Each span
+// is protected while HTML is normalized, then restored unchanged (its line breaks become spaces).
+const INLINE_CODE_SPAN = /(`+)([\s\S]*?[^`])\1(?!`)/gu;
+const PROTECTED_SPAN = /(\d+)/gu;
+
+function visibleTextOf(html) {
+  const spans = [];
+  const protectedHtml = String(html).replace(INLINE_CODE_SPAN, (span) => {
+    spans.push(span.replace(/\n/gu, " "));
+    return `${spans.length - 1}${keepLineBreaks(span)}`;
+  });
+  const withoutComments = protectedHtml.replace(/<!--[\s\S]*?-->/gu, keepLineBreaks);
+  const withoutHidden = removeHiddenElements(withoutComments);
+  const normalized = decodeHtmlCharacterReferences(stripHtmlTokens(withoutHidden));
+  return normalized.replace(PROTECTED_SPAN, (marker, index) => spans[Number(index)]);
+}
+
+function keepLineBreaks(token) {
+  return token.replace(/[^\n]/gu, "");
+}
+
+// Named references the evidence checks can meet. An unknown name is not decoded: it stays
+// literal text, so it is not rejected and counts as visible text.
 const NAMED_CHARACTER_REFERENCES = new Map([
   ["amp", "&"], ["lt", "<"], ["gt", ">"], ["quot", "\""], ["apos", "'"],
   ["nbsp", "\u00A0"], ["ensp", "\u2002"], ["emsp", "\u2003"], ["thinsp", "\u2009"],
   ["zwnj", "\u200C"], ["zwj", "\u200D"],
+  ["copy", "\u00A9"], ["reg", "\u00AE"], ["trade", "\u2122"], ["check", "\u2713"], ["cross", "\u2717"],
+  ["times", "\u00D7"], ["middot", "\u00B7"], ["bull", "\u2022"], ["hellip", "\u2026"],
+  ["ndash", "\u2013"], ["mdash", "\u2014"], ["lsquo", "\u2018"], ["rsquo", "\u2019"],
+  ["ldquo", "\u201C"], ["rdquo", "\u201D"], ["larr", "\u2190"], ["rarr", "\u2192"],
 ]);
 
 // Decodes named, decimal, and hex references in one pass, so "&amp;#x2003;" stays literal text.
-// A reference needs its ';' (CommonMark). Code points outside Unicode scalar values decode to nothing.
+// A reference needs its ';' (CommonMark). Numeric code points outside Unicode scalar values decode
+// to nothing. A decoded line break becomes a space so line counts stay aligned.
 function decodeHtmlCharacterReferences(text) {
   return text.replace(/&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([A-Za-z][A-Za-z0-9]*));/gu, (match, decimal, hex, name) => {
-    if (name !== undefined) return NAMED_CHARACTER_REFERENCES.get(name) ?? "";
+    if (name !== undefined) return NAMED_CHARACTER_REFERENCES.get(name) ?? match;
     const codePoint = decimal !== undefined ? Number.parseInt(decimal, 10) : Number.parseInt(hex, 16);
     const isScalarValue = codePoint > 0 && codePoint <= 0x10FFFF && (codePoint < 0xD800 || codePoint > 0xDFFF);
-    return isScalarValue ? String.fromCodePoint(codePoint) : "";
+    if (!isScalarValue) return "";
+    const decoded = String.fromCodePoint(codePoint);
+    return /[\r\n]/u.test(decoded) ? " " : decoded;
   });
 }
 
-// Removes HTML tags and comments from each paragraph-sized run of lines and returns the
-// remaining text per line. A tag or comment that spans lines is removed as one token;
-// line count is preserved so the caller can check each original line.
-function visibleTextByLine(lines) {
-  const visible = new Array(lines.length).fill("");
-  let start = 0;
-  while (start < lines.length) {
-    if (!lines[start].trim()) {
-      start += 1;
+// Hidden elements: the `hidden` attribute, or inline style display:none / visibility:hidden.
+// Their content is removed too. The match is non-greedy to the first closing tag of the same
+// name, so nested same-name tags are out of scope for this advisory checker. A hidden tag with
+// no closing tag removes only itself.
+const HIDDEN_CANDIDATE_TAG = /<([A-Za-z][A-Za-z0-9-]*)((?:\s+[^\s"'<>\/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*)\s*\/?>/gu;
+const HTML_ATTRIBUTE_PAIR = /\s+([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/gu;
+
+function isHiddenAttributes(attributes) {
+  for (const [, rawName, doubleQuoted, singleQuoted, unquoted] of attributes.matchAll(HTML_ATTRIBUTE_PAIR)) {
+    const name = rawName.toLowerCase();
+    if (name === "hidden") return true;
+    const value = doubleQuoted ?? singleQuoted ?? unquoted ?? "";
+    if (name === "style" && /(?:display\s*:\s*none|visibility\s*:\s*hidden)/iu.test(value)) return true;
+  }
+  return false;
+}
+
+function removeHiddenElements(html) {
+  let out = html;
+  let cursor = 0;
+  for (;;) {
+    HIDDEN_CANDIDATE_TAG.lastIndex = cursor;
+    const open = HIDDEN_CANDIDATE_TAG.exec(out);
+    if (!open) return out;
+    const [openTag, name, attributes] = open;
+    const afterOpen = open.index + openTag.length;
+    if (!isHiddenAttributes(attributes)) {
+      cursor = afterOpen;
       continue;
     }
-    let end = start;
-    while (end < lines.length && lines[end].trim()) end += 1;
-    stripHtmlTokens(lines.slice(start, end).join("\n")).split("\n")
-      .forEach((line, offset) => { visible[start + offset] = line; });
-    start = end;
+    const closing = new RegExp(`</${name}\\s*>`, "giu");
+    closing.lastIndex = afterOpen;
+    const close = closing.exec(out);
+    const end = close ? close.index + close[0].length : afterOpen;
+    const removed = keepLineBreaks(out.slice(open.index, end));
+    out = out.slice(0, open.index) + removed + out.slice(end);
+    cursor = open.index + removed.length;
   }
-  return visible;
+}
+
+// Normalizes the whole block at once, so a comment or hidden element can span blank lines.
+// Line count is preserved so the caller can check each original line.
+function visibleTextByLine(lines) {
+  if (lines.length === 0) return [];
+  return visibleTextOf(lines.join("\n")).split("\n");
 }
 
 // A small scanner, not a regex: quoted attribute values may contain '>' and newlines.
@@ -1238,7 +1303,9 @@ function parseStatusLines(lines) {
     "i"
   );
   const statusPattern = /^(\*{1,3}|_{1,3}|`+)?([A-Z_]+)\1(?:[ \t]*[—-][ \t]*(.*))?[ \t]*$/i;
-  for (const { statusText: line, nestedReportEvidence, referenceLabels } of lines) {
+  for (const { statusText: rawLine, nestedReportEvidence, referenceLabels } of lines) {
+    // Only visible text can carry status or evidence: HTML attributes and hidden elements do not count.
+    const line = visibleTextOf(rawLine);
     const item = MARKDOWN_LIST_ITEM.exec(line);
     // A nested report-field list item can expose a contradiction, but is not
     // standalone evidence for a required status.
