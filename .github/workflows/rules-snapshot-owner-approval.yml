@@ -1,14 +1,23 @@
 name: Rules snapshot owner approval
 
-# Fails when the git rules snapshot changes without an Owner APPROVED review on the PR head.
-# Setup for Owners: set the repository variable RULES_OWNER_LOGINS (comma-separated logins).
+# Fails when a protected path (rules snapshot, this check and its workflow, the contract test)
+# changes without an Owner APPROVED review on the PR head.
+#
+# Security: pull_request_target runs the workflow file from the BASE branch, and the checkout
+# below is the base branch too. No PR code is checked out or executed. The script only reads
+# PR metadata through the GitHub API.
+#
+# No pull_request_review trigger: that event runs the workflow file from the PR head, which
+# would let a PR rewrite these steps. After an Owner approves, re-run this job from the
+# Actions UI (or push a commit) to refresh the check.
+#
+# Owner setup: set the repository variable RULES_OWNER_LOGINS (comma-separated logins).
 # Without it the check fails closed. Branch protection should require this check where available.
+# Until this file is on master, pull_request_target has no such workflow and nothing runs.
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, synchronize, reopened]
-  pull_request_review:
-    types: [submitted, dismissed]
 
 permissions:
   contents: read
@@ -20,10 +29,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Checkout exact PR head
+      - name: Checkout base branch (default for pull_request_target, no PR code)
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - name: Node 22
         uses: actions/setup-node@v4
@@ -31,7 +39,7 @@ jobs:
           node-version: '22'
       - name: Run offline approval-gate self-test
         run: node scripts/test-rules-snapshot-approval.mjs
-      - name: Check Owner approval for a changed rules snapshot
+      - name: Check Owner approval for protected rule files
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
