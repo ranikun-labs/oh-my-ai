@@ -1,0 +1,884 @@
+#!/usr/bin/env node
+// Writer-mode contract tests. Uses real git repositories and a stub Codex (fake-codex.mjs);
+// no real Codex binary is needed.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { main } from "./cross-runtime-codex-run.mjs";
+import { runCodexReadOnly, runCodexRequest, runCodexWriter, ownerApprovalDigest, releaseWriterLock,
+  writerGitGuard } from "./lib/cross-runtime-codex-runner.mjs";
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "writer-tests-"));
+const fake = fileURLToPath(new URL("./fake-codex.mjs", import.meta.url));
+const node = fs.realpathSync.native(process.execPath);
+const thread = "00000000-0000-0000-0000-000000000001";
+const taskId = "RPL-TEST-1";
+let count = 0;
+let seq = 0;
+
+async function test(name, fn) {
+  try { await fn(); count++; } catch (error) { error.message = `${name}: ${error.message}`; throw error; }
+}
+
+const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args],
+  { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+
+// A real main checkout with one linked worktree (wt) and a bare remote for push probes.
+function makeRepo() {
+  const dir = fs.mkdtempSync(path.join(root, "repo-"));
+  const main = path.join(dir, "main");
+  fs.mkdirSync(path.join(main, "src"), { recursive: true });
+  fs.mkdirSync(path.join(main, "docs"), { recursive: true });
+  fs.writeFileSync(path.join(main, "src", "a.txt"), "a\n");
+  fs.writeFileSync(path.join(main, "docs", "readme.md"), "readme\n");
+  git(main, "init", "-q", "-b", "main");
+  git(main, "config", "user.name", "writer-test");
+  git(main, "config", "user.email", "writer-test@example.invalid");
+  git(main, "add", "-A");
+  git(main, "commit", "-q", "-m", "base");
+  const wt = path.join(dir, "wt");
+  git(main, "worktree", "add", "-q", "-b", `writer-${++seq}`, wt);
+  const remote = path.join(dir, "remote.git");
+  execFileSync("git", ["init", "-q", "--bare", remote]);
+  git(main, "remote", "add", "origin", remote);
+  return { main, wt, remote, dir };
+}
+
+const digestOf = approval => ownerApprovalDigest(approval);
+
+function fixture({ scenario = "ok", extraEnv = {}, killTree, now } = {}) {
+  const repo = makeRepo();
+  const revision = git(repo.wt, "rev-parse", "HEAD");
+  const ownerApproval = { taskId, worktreePath: repo.wt, revision, scope: ["src/"] };
+  const home = fs.mkdtempSync(path.join(root, "home-"));
+  const stateRoot = fs.mkdtempSync(path.join(root, "state-"));
+  const record = path.join(root, `record-${++seq}.json`);
+  const state = { scenario };
+  const calls = [];
+  const env = { ...process.env, CODEX_HOME: home };
+  const shim = (exe, args, options) => {
+    calls.push({ exe, args, options });
+    if (exe !== node) return spawn(exe, args, options);
+    return spawn(process.execPath, [fake, ...args], { ...options,
+      env: { ...options.env, FAKE_CODEX_SCENARIO: state.scenario, FAKE_CODEX_RECORD: record,
+        FAKE_CODEX_PUSH_REMOTE: repo.remote, ...extraEnv } });
+  };
+  const defaultKill = async ({ child }) => { try { child.kill("SIGKILL"); } catch {} return true; };
+  const writerLease = { taskId, attemptId: "attempt-1", worktreePath: repo.wt, ownerApproval,
+    ownerApprovalRef: digestOf(ownerApproval) };
+  const request = { writerLease, mode: "NEW", model: "test-model", effort: "low",
+    promptText: "private prompt marker", timeoutMs: 5000, usageCeilingPercent: 80, configuredExecutablePath: node };
+  const deps = { spawn: shim, env, codexHome: home, tmpDir: root, killTree: killTree || defaultKill, stateRoot,
+    ...(now ? { now } : {}) };
+  const lockDir = path.join(stateRoot, "writer-locks");
+  const taskLock = path.join(lockDir, `task-${taskId}.lock`);
+  const worktreeLock = path.join(lockDir, `worktree-${createHash("sha256")
+    .update(fs.realpathSync.native(repo.wt)).digest("hex")}.lock`);
+  return { request, deps, repo, stateRoot, lockDir, taskLock, worktreeLock, record, calls, state };
+}
+
+// Re-sign the approval after a deliberate edit, so only the intended field is the difference.
+function reApprove(f, patch = {}, leasePatch = {}) {
+  const ownerApproval = { ...f.request.writerLease.ownerApproval, ...patch };
+  f.request.writerLease = { ...f.request.writerLease, ownerApproval, ownerApprovalRef: digestOf(ownerApproval),
+    ...leasePatch };
+}
+
+function retarget(f, dir) {
+  reApprove(f, { worktreePath: dir }, { worktreePath: dir });
+}
+
+const run = f => runCodexWriter(f.request, f.deps);
+const execArgs = f => JSON.parse(fs.readFileSync(f.record, "utf8")).argv;
+const lockFiles = f => fs.existsSync(f.lockDir) ? fs.readdirSync(f.lockDir) : [];
+const seedLock = (file, record) => { fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(record)); };
+const headOf = f => git(f.repo.wt, "rev-parse", "HEAD");
+
+try {
+  // A. Lease and Owner approval binding
+  await test("missing or empty lease blocks before any spawn", async () => {
+    const f = fixture();
+    delete f.request.writerLease;
+    assert.equal((await run(f)).code, "WRITER_LEASE_REQUIRED");
+    for (const patch of [{ ownerApprovalRef: "" }, { ownerApprovalRef: "  " }, { attemptId: "" },
+      { taskId: "../escape" }]) {
+      const g = fixture();
+      Object.assign(g.request.writerLease, patch);
+      assert.equal((await run(g)).code, "WRITER_LEASE_REQUIRED", JSON.stringify(patch));
+      assert.equal(g.calls.length, 0);
+    }
+  });
+  await test("tampered approval scope fails the digest and never spawns", async () => {
+    const f = fixture();
+    f.request.writerLease.ownerApproval.scope = ["src/", "docs/"];
+    assert.equal((await run(f)).code, "OWNER_APPROVAL_MISMATCH");
+    assert.equal(f.calls.length, 0);
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("approval record that is internally inconsistent is invalid", async () => {
+    for (const patch of [{ taskId: "OTHER-TASK" }, { scope: ["../escape/"] }, { scope: ["/abs/"] },
+      { scope: ["src/", "."] }, { scope: [] }, { revision: "not-a-sha" }]) {
+      const f = fixture();
+      reApprove(f, patch);
+      assert.equal((await run(f)).code, "OWNER_APPROVAL_INVALID", JSON.stringify(patch));
+      assert.equal(f.calls.length, 0);
+    }
+  });
+  await test("approval for another worktree is invalid", async () => {
+    const f = fixture();
+    reApprove(f, { worktreePath: f.repo.main });
+    assert.equal((await run(f)).code, "OWNER_APPROVAL_INVALID");
+    assert.equal(f.calls.length, 0);
+  });
+  await test("approval revision must equal the worktree HEAD at run time", async () => {
+    const f = fixture();
+    reApprove(f, { revision: "0".repeat(40) });
+    const result = await run(f);
+    assert.equal(result.code, "REVISION_MISMATCH");
+    assert.equal(f.calls.length, 0);
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("digest does not depend on key order", async () => {
+    assert.equal(ownerApprovalDigest({ a: 1, b: { y: 2, x: [3] } }), ownerApprovalDigest({ b: { x: [3], y: 2 }, a: 1 }));
+  });
+
+  // B. Worktree binding (linked worktree only, never main, never a subdirectory)
+  await test("relative worktree path is invalid", async () => {
+    const f = fixture();
+    reApprove(f, { worktreePath: "relative/wt" }, { worktreePath: "relative/wt" });
+    assert.equal((await run(f)).code, "WRITER_WORKTREE_INVALID");
+    assert.equal(f.calls.length, 0);
+  });
+  await test("main checkout is rejected", async () => {
+    const f = fixture();
+    retarget(f, f.repo.main);
+    assert.equal((await run(f)).code, "WRITER_WORKTREE_INVALID");
+    assert.equal(f.calls.length, 0);
+    assert.equal(fs.existsSync(f.lockDir), false);
+  });
+  await test("subdirectory of a worktree is rejected", async () => {
+    const f = fixture();
+    retarget(f, path.join(f.repo.wt, "src"));
+    assert.equal((await run(f)).code, "WRITER_WORKTREE_INVALID");
+    assert.equal(f.calls.length, 0);
+  });
+  await test("non-git directory is rejected", async () => {
+    const f = fixture();
+    const plain = path.join(root, `plain-${++seq}`);
+    fs.mkdirSync(plain);
+    retarget(f, plain);
+    assert.equal((await run(f)).code, "WRITER_WORKTREE_INVALID");
+    assert.equal(f.calls.length, 0);
+  });
+
+  // C. Locks: task and worktree binding, no expiry, release only after confirmed exit
+  await test("a second task cannot take a worktree another task holds", async () => {
+    const f = fixture();
+    const other = { taskId: "OTHER-TASK", attemptId: "other", worktree: fs.realpathSync.native(f.repo.wt) };
+    seedLock(f.worktreeLock, other);
+    const before = fs.readFileSync(f.worktreeLock, "utf8");
+    assert.equal((await run(f)).code, "WRITER_WORKTREE_HELD");
+    assert.equal(f.calls.length, 0);
+    assert.equal(fs.readFileSync(f.worktreeLock, "utf8"), before);
+    assert.equal(fs.existsSync(f.taskLock), false, "task lock created during the attempt must be rolled back");
+  });
+  await test("a task already bound to another worktree is refused", async () => {
+    const f = fixture();
+    seedLock(f.taskLock, { taskId, attemptId: "earlier", worktree: "/elsewhere" });
+    const before = fs.readFileSync(f.taskLock, "utf8");
+    assert.equal((await run(f)).code, "WRITER_TASK_BOUND_ELSEWHERE");
+    assert.equal(f.calls.length, 0);
+    assert.equal(fs.readFileSync(f.taskLock, "utf8"), before);
+  });
+  await test("a held lease is not released by the second caller", async () => {
+    const f = fixture();
+    const held = { taskId, attemptId: "other-attempt", worktree: fs.realpathSync.native(f.repo.wt) };
+    seedLock(f.taskLock, held);
+    seedLock(f.worktreeLock, held);
+    assert.equal((await run(f)).code, "WRITER_LEASE_HELD");
+    assert.equal(f.calls.length, 0);
+    assert.equal(JSON.parse(fs.readFileSync(f.taskLock, "utf8")).attemptId, "other-attempt");
+    assert.equal(JSON.parse(fs.readFileSync(f.worktreeLock, "utf8")).attemptId, "other-attempt");
+  });
+  await test("a stale lock is never expired by elapsed time", async () => {
+    const f = fixture({ now: () => Date.now() + 10 * 365 * 24 * 3600 * 1000 });
+    const old = { taskId, attemptId: "crashed", worktree: fs.realpathSync.native(f.repo.wt), acquiredAt: 0 };
+    seedLock(f.taskLock, old);
+    seedLock(f.worktreeLock, old);
+    assert.equal((await run(f)).code, "WRITER_LEASE_HELD");
+    assert.equal(f.calls.length, 0);
+    assert.equal(fs.existsSync(f.taskLock), true);
+  });
+  await test("success releases both records and records pre and post HEAD", async () => {
+    const f = fixture();
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    const revision = f.request.writerLease.ownerApproval.revision;
+    assert.deepEqual(result.writer, { taskId, attemptId: "attempt-1", worktreePath: f.repo.wt,
+      preHead: revision, postHead: revision });
+    const argv = execArgs(f);
+    assert.ok(argv.some((arg, i) => arg === "-s" && argv[i + 1] === "workspace-write"));
+    assert.ok(argv.some((arg, i) => arg === "-C" && argv[i + 1] === f.repo.wt));
+    assert.deepEqual(lockFiles(f), []);
+    assert.doesNotMatch(JSON.stringify(result), /private prompt marker/);
+  });
+  await test("a timed-out run releases the lease when the process tree is confirmed", async () => {
+    const f = fixture({ scenario: "hang" });
+    f.request.timeoutMs = 300;
+    const result = await run(f);
+    assert.equal(result.code, "TIMEOUT");
+    assert.equal(result.processTreeExitConfirmed, true);
+    assert.deepEqual(lockFiles(f), []);
+    assert.equal(result.writer.worktreePath, f.repo.wt);
+  });
+  await test("an unconfirmed process tree keeps both records and needs a decision, not time", async () => {
+    const children = [];
+    const killTree = async ({ child }) => {
+      if (!child.spawnargs.includes("exec")) { try { child.kill("SIGKILL"); } catch {} return true; }
+      children.push(child);
+      return false;
+    };
+    const f = fixture({ scenario: "hang", killTree, now: () => Date.now() + 10 * 365 * 24 * 3600 * 1000 });
+    f.request.timeoutMs = 300;
+    try {
+      const first = await run(f);
+      assert.equal(first.status, "INDETERMINATE", JSON.stringify(first));
+      assert.equal(first.code, "PROCESS_TREE_EXIT_UNCONFIRMED");
+      assert.equal(lockFiles(f).length, 2, "both records must remain");
+      const callsBefore = f.calls.length;
+      reApprove(f, {}, { attemptId: "attempt-2" });
+      assert.equal((await run(f)).code, "WRITER_LEASE_HELD");
+      assert.equal(f.calls.length, callsBefore, "no spawn while the earlier tree is unconfirmed");
+    } finally {
+      for (const child of children) { try { child.kill("SIGKILL"); } catch {} }
+    }
+  });
+
+  // D. Scope, dirty tree, push guard
+  await test("preStartCheck false: Writer is blocked as OWNER_APPROVAL_CHANGED, codex never spawns, locks released", async () => {
+    const f = fixture();
+    let checked = 0;
+    f.request.preStartCheck = async () => { checked += 1; return false; };
+    const result = await run(f);
+    assert.equal(checked, 1, "checked once, right before the Writer starts");
+    assert.equal(result.status, "BLOCKED");
+    assert.equal(result.code, "OWNER_APPROVAL_CHANGED");
+    assert.equal(f.calls.some(call => call.args.includes("exec")), false, "codex exec was not spawned");
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("preStartCheck throwing is treated as not approved (blocked, no spawn)", async () => {
+    const f = fixture();
+    f.request.preStartCheck = async () => { throw new Error("approval store unavailable"); };
+    assert.equal((await run(f)).code, "OWNER_APPROVAL_CHANGED");
+    assert.equal(f.calls.some(call => call.args.includes("exec")), false, "codex exec was not spawned");
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("preStartCheck true: the run proceeds as before", async () => {
+    const f = fixture();
+    f.request.preStartCheck = async () => true;
+    assert.equal((await run(f)).status, "SUCCEEDED");
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("a dirty worktree is refused before spawn and leaves no record behind", async () => {
+    const f = fixture();
+    fs.writeFileSync(path.join(f.repo.wt, "src", "untracked.txt"), "x\n");
+    assert.equal((await run(f)).code, "WRITER_WORKTREE_DIRTY");
+    assert.equal(f.calls.length, 0);
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("an in-scope commit by Codex is accepted", async () => {
+    const f = fixture({ scenario: "edit_in_scope" });
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.notEqual(result.writer.postHead, result.writer.preHead);
+    assert.equal(result.writer.postHead, headOf(f));
+    assert.deepEqual(lockFiles(f), []);
+  });
+  for (const [scenario, file] of [["edit_out_of_scope_worktree", "docs/readme.md"],
+    ["edit_out_of_scope_commit", "docs/x.md"], ["edit_out_of_scope_staged", "docs/y.md"],
+    ["edit_out_of_scope_untracked", "docs/z.md"]]) {
+    await test(`out-of-scope change is refused after the run (${scenario})`, async () => {
+      const f = fixture({ scenario });
+      const result = await run(f);
+      assert.equal(result.status, "FAILED", JSON.stringify(result));
+      assert.equal(result.code, "WRITER_SCOPE_VIOLATION");
+      assert.ok(result.outOfScope.includes(file), JSON.stringify(result.outOfScope));
+      assert.deepEqual(lockFiles(f), []);
+    });
+  }
+  await test("push guard: the same push succeeds without the guard (control)", async () => {
+    const repo = makeRepo();
+    execFileSync("git", ["-C", repo.wt, "push", "-q", repo.remote, "HEAD:refs/heads/control"], { stdio: "ignore" });
+    assert.equal(git(repo.remote, "for-each-ref", "--format=%(refname)"), "refs/heads/control");
+  });
+  await test("push guard: explicit URL and --no-verify pushes are both refused", async () => {
+    const repo = makeRepo();
+    const stateRoot = fs.mkdtempSync(path.join(root, "guard-state-"));
+    const env = { ...process.env, ...writerGitGuard(stateRoot).env };
+    for (const extra of [[], ["--no-verify"]]) {
+      assert.throws(() => execFileSync("git", ["-C", repo.wt, "push", "-q", ...extra, repo.remote,
+        "HEAD:refs/heads/blocked"], { env, stdio: "ignore" }), Error, JSON.stringify(extra));
+    }
+    assert.equal(git(repo.remote, "for-each-ref", "--format=%(refname)"), "");
+    assert.ok(fs.statSync(path.join(stateRoot, "writer-git-guard", "hooks", "pre-push")).mode & 0o111);
+  });
+  await test("Codex's own push attempt inside a Writer run is refused", async () => {
+    const f = fixture({ scenario: "push_attempt" });
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.notEqual(fs.readFileSync(f.record + ".push", "utf8"), "0", "push must exit non-zero");
+    assert.equal(git(f.repo.remote, "for-each-ref", "--format=%(refname)"), "");
+  });
+
+  // E. Resume needs a new approval at the new revision
+  await test("resume is refused on the old revision and runs on a fresh approval", async () => {
+    const f = fixture({ scenario: "edit_in_scope" });
+    assert.equal((await run(f)).status, "SUCCEEDED");
+    const newRevision = headOf(f);
+    f.state.scenario = "ok";
+    f.request.mode = "RESUME";
+    f.request.resumeThreadId = thread;
+    reApprove(f, {}, { attemptId: "attempt-2" });
+    assert.equal((await run(f)).code, "REVISION_MISMATCH");
+    reApprove(f, { revision: newRevision }, { attemptId: "attempt-2" });
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    const argv = execArgs(f);
+    assert.equal(argv[1], "resume");
+    assert.equal(argv[2], thread);
+    assert.ok(argv.includes("sandbox_mode=workspace-write"));
+    assert.equal(result.threadId, thread);
+    assert.equal(result.writer.attemptId, "attempt-2");
+  });
+
+  // F. Read-only contract and the shared CLI entry
+  await test("read-only path is unchanged and never touches writer records or the push guard", async () => {
+    const f = fixture();
+    const readOnly = { ...f.request, writerLease: undefined, worktreeRoots: [f.repo.wt], cwd: f.repo.wt };
+    readOnly.sandbox = "workspace-write";
+    assert.equal((await runCodexReadOnly(readOnly, f.deps)).code, "WRITER_LEASE_REQUIRED");
+    assert.equal(f.calls.length, 0);
+    readOnly.sandbox = undefined;
+    const ok = await runCodexReadOnly(readOnly, f.deps);
+    assert.equal(ok.status, "SUCCEEDED", JSON.stringify(ok));
+    assert.ok(execArgs(f).some((arg, i, all) => arg === "-s" && all[i + 1] === "read-only"));
+    assert.equal(ok.writer, undefined);
+    assert.equal(fs.existsSync(f.lockDir), false);
+    const execCall = f.calls.find(call => call.args.includes("exec"));
+    assert.equal(execCall.options.env.GIT_CONFIG_COUNT, undefined);
+  });
+  await test("CLI entry dispatches a lease to Writer mode and no lease to the read-only contract", async () => {
+    const f = fixture();
+    const writerJson = JSON.stringify({ ...f.request, promptText: undefined });
+    const writer = await main(["--request", "r.json", "--prompt", "p.txt"],
+      request => runCodexRequest(request, f.deps), file => file === "r.json" ? writerJson : "prompt");
+    assert.equal(writer.exitCode, 0, JSON.stringify(writer.result));
+    assert.equal(writer.result.status, "SUCCEEDED");
+    assert.ok(writer.result.writer);
+    const readOnlyJson = JSON.stringify({ mode: "NEW", model: "test-model", effort: "low", sandbox: "workspace-write",
+      cwd: f.repo.wt, worktreeRoots: [f.repo.wt], timeoutMs: 5000, usageCeilingPercent: 80,
+      configuredExecutablePath: node });
+    const readOnly = await main(["--request", "r.json", "--prompt", "p.txt"],
+      request => runCodexRequest(request, f.deps), file => file === "r.json" ? readOnlyJson : "prompt");
+    assert.equal(readOnly.exitCode, 3);
+    assert.equal(readOnly.result.code, "WRITER_LEASE_REQUIRED");
+  });
+
+  // G. Manual release: operator-only, refuses while any recorded process is alive, audited
+  const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid; // exited: not alive
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  await test("a stale lock from a dead process is not released by time alone", async () => {
+    const f = fixture({ now: () => Date.now() + 10 * 365 * 24 * 3600 * 1000 });
+    const old = { taskId, attemptId: "crashed", worktree: fs.realpathSync.native(f.repo.wt), pid: deadPid(), acquiredAt: 0 };
+    seedLock(f.taskLock, old);
+    seedLock(f.worktreeLock, old);
+    assert.equal((await run(f)).code, "WRITER_LEASE_HELD");
+    assert.equal(f.calls.length, 0);
+    assert.equal(fs.existsSync(f.taskLock), true);
+  });
+  await test("manual release refuses while a recorded process is alive and removes nothing", async () => {
+    const f = fixture();
+    const held = { taskId, attemptId: "live", worktree: fs.realpathSync.native(f.repo.wt), pid: process.pid };
+    seedLock(f.taskLock, held);
+    seedLock(f.worktreeLock, held);
+    const result = releaseWriterLock(taskId, { by: "owner-test", reason: "should refuse", stateRoot: f.stateRoot });
+    assert.equal(result.code, "LOCK_PROCESS_ALIVE");
+    assert.equal(fs.existsSync(f.taskLock), true);
+    assert.equal(fs.existsSync(f.worktreeLock), true);
+    assert.equal(fs.existsSync(path.join(f.lockDir, "audit.log")), false, "refused releases are not audited as done");
+  });
+  await test("manual release after exit removes both records and logs who, when and which task", async () => {
+    const f = fixture();
+    const dead = { taskId, attemptId: "crashed", worktree: fs.realpathSync.native(f.repo.wt), pid: deadPid() };
+    seedLock(f.taskLock, dead);
+    seedLock(f.worktreeLock, dead);
+    const result = releaseWriterLock(taskId, { by: "owner-test", reason: "crashed writer", stateRoot: f.stateRoot });
+    assert.equal(result.status, "RELEASED", JSON.stringify(result));
+    assert.deepEqual(lockFiles(f).filter(name => name !== "audit.log"), []);
+    const [entry] = fs.readFileSync(path.join(f.lockDir, "audit.log"), "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(entry.by, "owner-test");
+    assert.equal(entry.taskId, taskId);
+    assert.equal(entry.reason, "crashed writer");
+    assert.ok(!Number.isNaN(Date.parse(entry.at)));
+  });
+  await test("manual release rejects bad input and unknown tasks", async () => {
+    const f = fixture();
+    assert.equal(releaseWriterLock(taskId, { by: "", reason: "x", stateRoot: f.stateRoot }).code, "REQUEST_INVALID");
+    assert.equal(releaseWriterLock("../x", { by: "a", reason: "x", stateRoot: f.stateRoot }).code, "REQUEST_INVALID");
+    assert.equal(releaseWriterLock(taskId, { by: "a", reason: "x", stateRoot: f.stateRoot }).code, "LOCK_NOT_FOUND");
+  });
+  await test("an unconfirmed run records its child pid and cannot be released while the child lives", async () => {
+    const children = [];
+    const killTree = async ({ child }) => {
+      if (!child.spawnargs.includes("exec")) { try { child.kill("SIGKILL"); } catch {} return true; }
+      children.push(child);
+      return false;
+    };
+    const f = fixture({ scenario: "hang", killTree });
+    f.request.timeoutMs = 300;
+    try {
+      assert.equal((await run(f)).code, "PROCESS_TREE_EXIT_UNCONFIRMED");
+      const record = JSON.parse(fs.readFileSync(f.taskLock, "utf8"));
+      assert.equal(record.processTreeUnconfirmed, true);
+      assert.ok(record.pids.includes(children[0].pid), "child pid must be recorded");
+      // Simulate the writer process having exited: its pid is dead, the child's pid is still recorded.
+      const writerGone = { ...record, pid: deadPid(), pids: record.pids.filter(pid => pid !== process.pid) };
+      for (const file of [f.taskLock, f.worktreeLock]) fs.writeFileSync(file, JSON.stringify({ ...writerGone, worktree: writerGone.worktree }));
+      assert.equal(releaseWriterLock(taskId, { by: "owner-test", reason: "still running", stateRoot: f.stateRoot }).code,
+        "LOCK_PROCESS_ALIVE");
+      children[0].kill("SIGKILL");
+      for (let i = 0; i < 100 && (() => { try { process.kill(children[0].pid, 0); return true; } catch { return false; } })(); i++) {
+        await sleep(20);
+      }
+      const released = releaseWriterLock(taskId, { by: "owner-test", reason: "child confirmed gone", stateRoot: f.stateRoot });
+      assert.equal(released.status, "RELEASED", JSON.stringify(released));
+      assert.deepEqual(lockFiles(f).filter(name => name !== "audit.log"), []);
+    } finally {
+      for (const child of children) { try { child.kill("SIGKILL"); } catch {} }
+    }
+  });
+  await test("CLI --release-writer-lock requires --by and --reason and releases through the same path", async () => {
+    const xdg = fs.mkdtempSync(path.join(root, "xdg-"));
+    const stateRoot = path.join(xdg, "oh-my-ai");
+    const lockDirX = path.join(stateRoot, "writer-locks");
+    const repo = makeRepo();
+    const wtReal = fs.realpathSync.native(repo.wt);
+    const dead = { taskId, attemptId: "crashed", worktree: wtReal, pid: deadPid() };
+    seedLock(path.join(lockDirX, `task-${taskId}.lock`), dead);
+    seedLock(path.join(lockDirX, `worktree-${createHash("sha256").update(wtReal).digest("hex")}.lock`), dead);
+    const usage = await main(["--release-writer-lock", taskId, "--by", "tester"]);
+    assert.equal(usage.exitCode, 2);
+    assert.equal(fs.existsSync(path.join(lockDirX, `task-${taskId}.lock`)), true, "usage error must not release");
+    const previous = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = xdg;
+    try {
+      const done = await main(["--release-writer-lock", taskId, "--by", "tester", "--reason", "cli test"]);
+      assert.equal(done.exitCode, 0, JSON.stringify(done.result));
+      assert.equal(done.result.status, "RELEASED");
+    } finally {
+      if (previous === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = previous;
+    }
+    assert.equal(fs.existsSync(path.join(lockDirX, `task-${taskId}.lock`)), false);
+  });
+  // H. Push guard limits: env-based guard can be unset by Codex, so Main verifies remote refs and the child env.
+  await test("Main's remote check catches a push that bypasses the guard env, and the run is FAILED", async () => {
+    const f = fixture({ scenario: "push_bypass" });
+    const result = await run(f);
+    assert.equal(result.status, "FAILED", JSON.stringify(result));
+    assert.equal(result.code, "WRITER_REMOTE_CHANGED");
+    assert.equal(git(f.repo.remote, "for-each-ref", "--format=%(refname)"), "refs/heads/bypass");
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("the Writer child runs with an isolated HOME, an empty global git config and the real CODEX_HOME", async () => {
+    const f = fixture();
+    assert.equal((await run(f)).status, "SUCCEEDED");
+    const env = f.calls.find(call => call.args.includes("exec")).options.env;
+    assert.notEqual(env.HOME, process.env.HOME);
+    assert.equal(fs.readFileSync(env.GIT_CONFIG_GLOBAL, "utf8"), "");
+    assert.equal(env.GIT_CONFIG_NOSYSTEM, "1");
+    assert.equal(env.CODEX_HOME, f.deps.codexHome);
+  });
+  await test("an unverifiable remote blocks the Writer before any spawn", async () => {
+    const f = fixture();
+    git(f.repo.main, "remote", "set-url", "origin", path.join(root, "no-such-remote.git"));
+    assert.equal((await run(f)).code, "WRITER_REMOTE_UNVERIFIED");
+    assert.equal(f.calls.length, 0);
+    assert.deepEqual(lockFiles(f), []);
+  });
+
+  // I. Runner death: the detached child outlives the runner (SIGKILL skips finally), so the lock must keep its pid.
+  await test("runner killed mid-run: its detached child pid is recorded and keeps the lock held", async () => {
+    const f = fixture({ scenario: "hang" });
+    f.request.timeoutMs = 60000;
+    const runnerSource = `
+      const { runCodexWriter } = await import(process.env.RUNNER_URL);
+      const { spawn } = await import("node:child_process");
+      const deps = JSON.parse(process.env.DEPS_JSON);
+      const node = process.env.NODE_EXE;
+      deps.spawn = (exe, args, options) => exe !== node ? spawn(exe, args, options) :
+        spawn(process.execPath, [process.env.FAKE, ...args], { ...options, env: { ...options.env,
+          FAKE_CODEX_SCENARIO: "hang", FAKE_CODEX_RECORD: process.env.FAKE_RECORD } });
+      await runCodexWriter(JSON.parse(process.env.REQUEST_JSON), deps);`;
+    const { killTree, ...serializableDeps } = f.deps;
+    const runner = spawn(process.execPath, ["--input-type=module", "-e", runnerSource], { stdio: "ignore",
+      env: { ...process.env, RUNNER_URL: new URL("./lib/cross-runtime-codex-runner.mjs", import.meta.url).href,
+        DEPS_JSON: JSON.stringify(serializableDeps), REQUEST_JSON: JSON.stringify(f.request),
+        NODE_EXE: node, FAKE: fake, FAKE_RECORD: f.record } });
+    const lockRecord = () => { try { return JSON.parse(fs.readFileSync(f.taskLock, "utf8")); } catch { return null; } };
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline && !(lockRecord()?.pids?.length > 1 && fs.existsSync(f.record))) await sleep(20);
+    const exited = new Promise(resolve => runner.once("exit", resolve));
+    runner.kill("SIGKILL");
+    await exited;
+    // login and app-server exit quickly; the exec child is the one whose group is still alive.
+    const groupAlive = pid => { try { process.kill(-pid, 0); return true; } catch { return false; } };
+    const childPids = (lockRecord()?.pids || []).filter(pid => pid !== runner.pid);
+    const alivePids = childPids.filter(groupAlive);
+    try {
+      assert.ok(childPids.length >= 1, `child pids must be recorded at spawn: ${JSON.stringify(lockRecord())}`);
+      assert.equal(alivePids.length, 1, `exactly the exec child must be alive: ${JSON.stringify(lockRecord())}`);
+      const [childPid] = alivePids;
+      assert.ok(lockRecord().pgids.includes(childPid), "the child process group must be recorded");
+      const refused = releaseWriterLock(taskId, { by: "owner-test", reason: "runner died", stateRoot: f.stateRoot });
+      assert.equal(refused.code, "LOCK_PROCESS_ALIVE", JSON.stringify(refused));
+      assert.equal(fs.existsSync(f.taskLock), true);
+      process.kill(-childPid, "SIGKILL");
+      for (let i = 0; i < 100; i++) { try { process.kill(childPid, 0); await sleep(20); } catch { break; } }
+      const released = releaseWriterLock(taskId, { by: "owner-test", reason: "child confirmed gone", stateRoot: f.stateRoot });
+      assert.equal(released.status, "RELEASED", JSON.stringify(released));
+      assert.deepEqual(lockFiles(f).filter(name => name !== "audit.log"), []);
+    } finally {
+      for (const pid of alivePids) { try { process.kill(-pid, "SIGKILL"); } catch {} }
+    }
+  });
+
+  await test("manual release refuses when the worktree lock belongs to another owner and removes nothing", async () => {
+    const f = fixture();
+    const wtReal = fs.realpathSync.native(f.repo.wt);
+    seedLock(f.taskLock, { taskId, attemptId: "attempt-X", worktree: wtReal, pid: deadPid(), acquiredAt: 1 });
+    seedLock(f.worktreeLock, { taskId, attemptId: "attempt-Y", worktree: wtReal, pid: deadPid(), acquiredAt: 2 });
+    const taskBefore = fs.readFileSync(f.taskLock, "utf8");
+    const worktreeBefore = fs.readFileSync(f.worktreeLock, "utf8");
+    const result = releaseWriterLock(taskId, { by: "owner-test", reason: "mismatch", stateRoot: f.stateRoot });
+    assert.equal(result.status, "BLOCKED", JSON.stringify(result));
+    assert.equal(result.code, "LOCK_OWNER_MISMATCH", JSON.stringify(result));
+    assert.equal(fs.readFileSync(f.taskLock, "utf8"), taskBefore, "task lock must survive a refused release");
+    assert.equal(fs.readFileSync(f.worktreeLock, "utf8"), worktreeBefore, "another owner's worktree lock must survive");
+    assert.equal(fs.existsSync(path.join(f.lockDir, "audit.log")), false, "refused release is not audited");
+  });
+
+  // D. Review follow-ups (MAJOR): compare-and-delete on release, and HEAD re-check right before spawn.
+  // The rival simulates another owner writing the task lock in the window between this runner's check and its
+  // delete. It fires only on the release path: a rename or unlink whose source is the task lock itself.
+  const rivalAtRelease = (lockFile, rivalText) => {
+    let fired = false;
+    const hit = src => { if (!fired && src === lockFile) { fired = true; fs.writeFileSync(lockFile, rivalText); } };
+    return { fired: () => fired, fs: { ...fs, unlinkSync: p => { hit(p); return fs.unlinkSync(p); },
+      renameSync: (a, b) => { hit(a); return fs.renameSync(a, b); } } };
+  };
+
+  await test("release never deletes a task lock another owner wrote during the release window", async () => {
+    const f = fixture();
+    const rival = JSON.stringify({ taskId, attemptId: "rival", worktree: fs.realpathSync.native(f.repo.wt),
+      ownerToken: "rival-token" });
+    const hook = rivalAtRelease(f.taskLock, rival);
+    f.deps.fs = hook.fs;
+    const result = await run(f);
+    assert.equal(hook.fired(), true, "the release path must run");
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.ok(fs.existsSync(f.taskLock), "the rival lock must survive");
+    assert.equal(fs.readFileSync(f.taskLock, "utf8"), rival);
+  });
+
+  await test("manual release never deletes a lock rewritten after it was inspected", async () => {
+    const f = fixture();
+    const dead = { taskId, attemptId: "crashed", worktree: fs.realpathSync.native(f.repo.wt), pid: deadPid() };
+    seedLock(f.taskLock, dead);
+    seedLock(f.worktreeLock, dead);
+    const rival = JSON.stringify({ taskId, attemptId: "rival", worktree: fs.realpathSync.native(f.repo.wt),
+      ownerToken: "rival-token" });
+    const hook = rivalAtRelease(f.taskLock, rival);
+    const result = releaseWriterLock(taskId, { by: "owner-test", reason: "race", stateRoot: f.stateRoot, fs: hook.fs });
+    assert.equal(hook.fired(), true, "the manual release path must run");
+    assert.notEqual(result.status, "RELEASED", JSON.stringify(result));
+    assert.equal(fs.readFileSync(f.taskLock, "utf8"), rival, "the rival lock must survive");
+  });
+
+  await test("a HEAD that moves after the revision check but before spawn blocks the run", async () => {
+    const f = fixture();
+    let moved = false;
+    f.deps.git = (cwd, args) => {
+      // The guard-env lookups are the last git calls before spawn; move HEAD right there.
+      if (!moved && args[0] === "config") {
+        moved = true;
+        execFileSync("git", ["-C", cwd, "commit", "-q", "--allow-empty", "-m", "moved before spawn"], { stdio: "ignore" });
+      }
+      return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    };
+    const result = await run(f);
+    assert.equal(moved, true, "the hook must fire");
+    assert.equal(result.code, "REVISION_MISMATCH", JSON.stringify(result));
+    assert.equal(f.calls.length, 0, "no child may spawn when HEAD moved");
+    assert.deepEqual(lockFiles(f), []);
+  });
+
+  await test("HEAD moved during runCodex's async prep (login child) blocks the exec spawn", async () => {
+    const f = fixture();
+    const baseSpawn = f.deps.spawn;
+    let moved = false;
+    f.deps.spawn = (exe, args, options) => {
+      // login status runs after the runner's pre-run HEAD check and before the exec child.
+      if (!moved && args[0] === "login") {
+        moved = true;
+        execFileSync("git", ["-C", f.repo.wt, "commit", "-q", "--allow-empty", "-m", "moved during login"],
+          { stdio: "ignore" });
+      }
+      return baseSpawn(exe, args, options);
+    };
+    const result = await run(f);
+    assert.equal(moved, true, "the login child must run");
+    assert.equal(result.code, "REVISION_MISMATCH", JSON.stringify(result));
+    assert.equal(f.calls.some(call => call.args.includes("exec")), false, "no exec child may spawn when HEAD moved");
+    assert.deepEqual(lockFiles(f), []);
+  });
+
+  await test("executable swapped during the late HEAD re-check blocks the exec spawn", async () => {
+    const f = fixture();
+    // A stub executable whose identity can be changed; the shim runs the fake Codex in its place.
+    const stub = path.join(root, `codex-stub-${++seq}`);
+    fs.writeFileSync(stub, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const exe = fs.realpathSync.native(stub);
+    f.request.configuredExecutablePath = exe;
+    const shimmed = f.deps.spawn;
+    f.deps.spawn = (file, args, options) => shimmed(file === exe ? node : file, args, options);
+    let appServerRan = false, swapped = false;
+    f.deps.git = (cwd, args) => {
+      // The first HEAD read after app-server (the usage probe) is runCodex's beforeExecSync re-check.
+      // Replace the executable at that point via rename so its inode, and therefore its identity, changes.
+      if (appServerRan && !swapped && args.join(" ") === "rev-parse HEAD") {
+        swapped = true;
+        const next = `${exe}.next`;
+        fs.writeFileSync(next, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+        fs.renameSync(next, exe);
+      }
+      return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    };
+    const baseSpawn = f.deps.spawn;
+    f.deps.spawn = (file, args, options) => {
+      if (args[0] === "app-server") appServerRan = true;
+      return baseSpawn(file, args, options);
+    };
+    const result = await run(f);
+    assert.equal(swapped, true, "the swap must run during the late HEAD re-check");
+    assert.equal(result.code, "EXECUTABLE_CHANGED", JSON.stringify(result));
+    assert.equal(f.calls.some(call => call.args.includes("exec")), false, "no exec child may spawn after a swap");
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("approval revoked during runCodex's async prep (login child) blocks the exec spawn", async () => {
+    const f = fixture();
+    const baseSpawn = f.deps.spawn;
+    let revoked = false;
+    f.deps.spawn = (exe, args, options) => {
+      // The Owner revokes the approval while runCodex's login child runs (after the runner's pre-run checks).
+      if (!revoked && args[0] === "login") revoked = true;
+      return baseSpawn(exe, args, options);
+    };
+    let checked = 0;
+    // Approved at the time of the first check; revoked by the time the Writer is about to start.
+    f.request.preStartCheck = async () => { checked += 1; return !revoked; };
+    const result = await run(f);
+    assert.equal(revoked, true, "the login child must run and revoke the approval");
+    assert.equal(result.status, "BLOCKED", JSON.stringify(result));
+    assert.equal(result.code, "OWNER_APPROVAL_CHANGED", JSON.stringify(result));
+    assert.equal(f.calls.some(call => call.args.includes("exec")), false, "no exec child may spawn after revocation");
+    assert.equal(checked, 1, "preStartCheck is called once, right before the Writer starts");
+    assert.deepEqual(lockFiles(f), []);
+  });
+
+  // J. Commit after verification (RPL-228): Main commits the verified in-scope changes; codex never commits them.
+  const commitsSince = (f, from) => git(f.repo.wt, "rev-list", "--count", `${from}..HEAD`);
+  await test("T1 writerCommit: in-scope uncommitted change is committed once by Main, verified, worktree clean", async () => {
+    const f = fixture({ scenario: "edit_in_scope_uncommitted" });
+    f.request.writerCommit = true;
+    const revision = f.request.writerLease.ownerApproval.revision;
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(commitsSince(f, revision), "1", "exactly one commit");
+    assert.equal(git(f.repo.wt, "rev-parse", "HEAD^"), revision, "the commit's parent is the pre-commit HEAD");
+    assert.equal(git(f.repo.wt, "diff", "--name-only", revision, "HEAD"), "src/new.txt");
+    assert.equal(git(f.repo.wt, "log", "-1", "--format=%s"), "chore(writer): RPL-TEST-1 시도 attempt-1 변경 반영");
+    assert.equal(result.writer.commit, headOf(f));
+    assert.equal(result.writer.postHead, headOf(f));
+    assert.equal(git(f.repo.wt, "status", "--porcelain"), "", "worktree clean");
+    assert.equal(git(f.repo.remote, "for-each-ref", "--format=%(refname)"), "", "remote unchanged");
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("T2 writerCommit: out-of-scope change is still WRITER_SCOPE_VIOLATION and nothing is committed", async () => {
+    const f = fixture({ scenario: "edit_out_of_scope_worktree" });
+    f.request.writerCommit = true;
+    const revision = f.request.writerLease.ownerApproval.revision;
+    const result = await run(f);
+    assert.equal(result.status, "FAILED", JSON.stringify(result));
+    assert.equal(result.code, "WRITER_SCOPE_VIOLATION");
+    assert.equal(headOf(f), revision, "HEAD must not move");
+    assert.equal(result.writer.commit, undefined);
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("T3 writerCommit: no change means no commit and the outcome is unchanged (SUCCEEDED)", async () => {
+    const f = fixture();
+    f.request.writerCommit = true;
+    const revision = f.request.writerLease.ownerApproval.revision;
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(headOf(f), revision, "HEAD must not move");
+    assert.equal(result.writer.commit, undefined);
+    assert.equal(result.writer.postHead, revision);
+  });
+  await test("T4 writerCommit: a commit that cannot be made is INDETERMINATE WRITER_COMMIT_FAILED, never SUCCEEDED", async () => {
+    for (const failAt of ["index-lock", "commit-throws"]) {
+      const f = fixture({ scenario: "edit_in_scope_uncommitted" });
+      f.request.writerCommit = true;
+      const revision = f.request.writerLease.ownerApproval.revision;
+      const realGit = f.deps.git || ((cwd, args) => execFileSync("git", ["-C", cwd, ...args],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
+      const gitDir = git(f.repo.wt, "rev-parse", "--absolute-git-dir");
+      f.deps.git = (cwd, args) => {
+        if (failAt === "index-lock" && args.includes("add")) fs.writeFileSync(path.join(gitDir, "index.lock"), "");
+        if (failAt === "commit-throws" && args.includes("commit")) throw new Error("simulated commit failure");
+        return realGit(cwd, args);
+      };
+      const result = await run(f);
+      assert.equal(result.status, "INDETERMINATE", `${failAt}: ${JSON.stringify(result)}`);
+      assert.equal(result.code, "WRITER_COMMIT_FAILED", failAt);
+      assert.equal(result.retryAllowed, false, failAt);
+      assert.equal(headOf(f), revision, `${failAt}: HEAD must not move`);
+      assert.equal(result.writer.commit, undefined, failAt);
+      assert.deepEqual(lockFiles(f), [], `${failAt}: locks released after the commit step`);
+      fs.rmSync(path.join(gitDir, "index.lock"), { force: true });
+    }
+  });
+  await test("T5 writerCommit: repo pre-commit and post-commit hooks never run", async () => {
+    const f = fixture({ scenario: "edit_in_scope_uncommitted" });
+    f.request.writerCommit = true;
+    const revision = f.request.writerLease.ownerApproval.revision;
+    const hooks = path.join(f.repo.main, ".git", "hooks");
+    const markers = ["pre-commit", "post-commit"].map(name => path.join(f.repo.dir, `${name}.marker`));
+    fs.writeFileSync(path.join(hooks, "pre-commit"), `#!/bin/sh\ntouch '${markers[0]}'\nexit 1\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(hooks, "post-commit"), `#!/bin/sh\ntouch '${markers[1]}'\nexit 0\n`, { mode: 0o755 });
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(commitsSince(f, revision), "1", "the commit must still be made without hooks");
+    for (const marker of markers) assert.equal(fs.existsSync(marker), false, `${marker} must not exist`);
+  });
+  await test("T6 writerCommit: an invalid writerCommitMessage is refused before any spawn", async () => {
+    for (const writerCommitMessage of ["", "two\nlines", "x".repeat(300)]) {
+      const f = fixture({ scenario: "edit_in_scope_uncommitted" });
+      f.request.writerCommit = true;
+      f.request.writerCommitMessage = writerCommitMessage;
+      assert.equal((await run(f)).code, "REQUEST_INVALID", JSON.stringify(writerCommitMessage.slice(0, 20)));
+      assert.equal(f.calls.length, 0);
+    }
+  });
+
+  // K. Index isolation and post-commit verification (RPL-228 review). K1-K3 reproduce index/worktree gaps;
+  // K4-K6 inject post-commit faults through the git dep. Every case must end not SUCCEEDED, with HEAD unchanged
+  // when the fault comes before the commit.
+  const realGit = (cwd, args) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const headFiles = f => git(f.repo.wt, "ls-tree", "-r", "--name-only", "HEAD").split("\n");
+  await test("K1 writerCommit: an out-of-scope change staged then removed from the worktree is never committed", async () => {
+    const f = fixture({ scenario: "edit_in_scope_hidden_staged" });
+    f.request.writerCommit = true;
+    const revision = f.request.writerLease.ownerApproval.revision;
+    const result = await run(f);
+    assert.notEqual(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(headOf(f), revision, `HEAD must not move: ${JSON.stringify(result)}`);
+    assert.equal(result.writer.commit, undefined);
+    assert.equal(headFiles(f).includes("docs/hidden.md"), false, "docs/hidden.md must not be committed");
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("K2 writerCommit: an in-scope path staged with content different from the worktree is refused, no commit", async () => {
+    const f = fixture({ scenario: "edit_in_scope_staged_then_modified" });
+    f.request.writerCommit = true;
+    const revision = f.request.writerLease.ownerApproval.revision;
+    const result = await run(f);
+    assert.notEqual(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(result.code, "WRITER_COMMIT_FAILED", JSON.stringify(result));
+    assert.equal(headOf(f), revision, `HEAD must not move: ${JSON.stringify(result)}`);
+    assert.equal(result.writer.commit, undefined);
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("K3 writerCommit: git add and commit run no repo post-index-change hook and no fsmonitor", async () => {
+    const f = fixture({ scenario: "edit_in_scope_uncommitted" });
+    f.request.writerCommit = true;
+    const revision = f.request.writerLease.ownerApproval.revision;
+    const hookMarker = path.join(f.repo.dir, "post-index-change.marker");
+    const fsmMarker = path.join(f.repo.dir, "fsmonitor.marker");
+    const fsmScript = path.join(f.repo.dir, "fsmonitor.sh");
+    fs.writeFileSync(path.join(f.repo.main, ".git", "hooks", "post-index-change"),
+      `#!/bin/sh\ntouch '${hookMarker}'\n`, { mode: 0o755 });
+    fs.writeFileSync(fsmScript, `#!/bin/sh\ntouch '${fsmMarker}'\n`, { mode: 0o755 });
+    git(f.repo.main, "config", "core.fsmonitor", fsmScript);
+    const seen = { fsmDuringAdd: null };
+    f.deps.git = (cwd, args) => {
+      if (args.includes("add") && seen.fsmDuringAdd === null) {
+        fs.rmSync(fsmMarker, { force: true });
+        const out = realGit(cwd, args);
+        seen.fsmDuringAdd = fs.existsSync(fsmMarker);
+        return out;
+      }
+      return realGit(cwd, args);
+    };
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(commitsSince(f, revision), "1");
+    assert.equal(fs.existsSync(hookMarker), false, "post-index-change hook must not run");
+    assert.equal(seen.fsmDuringAdd, false, "fsmonitor must not run during git add");
+  });
+  await test("K7 writerCommit: a Writer-authored .gitattributes is refused before git add, no commit", async () => {
+    const f = fixture({ scenario: "edit_in_scope_gitattributes" });
+    f.request.writerCommit = true;
+    const revision = f.request.writerLease.ownerApproval.revision;
+    const result = await run(f);
+    assert.equal(result.status, "INDETERMINATE", JSON.stringify(result));
+    assert.equal(result.code, "WRITER_COMMIT_FAILED", JSON.stringify(result));
+    assert.equal(headOf(f), revision, "HEAD must not move");
+    assert.deepEqual(lockFiles(f), []);
+  });
+  // K4-K6: faults injected after the commit. The commit exists, so the outcome must be INDETERMINATE, never SUCCEEDED.
+  await test("K4-K6 writerCommit: post-commit verification failures are INDETERMINATE WRITER_COMMIT_FAILED", async () => {
+    const faults = {
+      "K4 parent mismatch": (cwd, args, out) => args.includes("HEAD^") ? `${"f".repeat(40)}\n` : out,
+      "K5 committed paths differ from the pending set": (cwd, args, out) =>
+        args.includes("--name-only") && args.some(a => /^[0-9a-f]{40}$/.test(a)) ? "docs/forged.md\0" : out,
+      "K6 dirty after commit": (cwd, args, out, state) => {
+        if (!state.lateWritten) { state.lateWritten = true; fs.writeFileSync(path.join(cwd, "src", "late.txt"), "late\n"); }
+        return out;
+      },
+    };
+    for (const [name, fault] of Object.entries(faults)) {
+      const f = fixture({ scenario: "edit_in_scope_uncommitted" });
+      f.request.writerCommit = true;
+      const state = { committed: false, lateWritten: false };
+      f.deps.git = (cwd, args) => {
+        const out = realGit(cwd, args);
+        if (args.includes("commit")) state.committed = true;
+        return state.committed ? fault(cwd, args, out, state) : out;
+      };
+      const result = await run(f);
+      assert.equal(result.status, "INDETERMINATE", `${name}: ${JSON.stringify(result)}`);
+      assert.equal(result.code, "WRITER_COMMIT_FAILED", name);
+      assert.equal(result.retryAllowed, false, name);
+      assert.equal(result.writer.commit, undefined, name);
+      assert.deepEqual(lockFiles(f), [], `${name}: locks released`);
+    }
+  });
+
+  console.log(`cross-runtime writer tests passed: ${count}`);
+} finally {
+  fs.rmSync(root, { recursive: true, force: true });
+}

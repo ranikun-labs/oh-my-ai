@@ -65,8 +65,8 @@
     {
       "name": "cross-runtime-delegate",
       "path": "skills/cross-runtime-delegate/SKILL.md",
-      "description": "Use when an Owner explicitly approves a specific read-only Codex worker delegation from Claude Code, including model and effort.",
-      "summary": "Owner-approved read-only Codex worker delegation for RPL-118",
+      "description": "Use when an Owner explicitly approves a specific Codex worker delegation from Claude Code, read-only by default or a single Writer in an isolated worktree with an Owner approval ref, including model and effort.",
+      "summary": "Owner-approved Codex worker delegation (read-only default, single approved Writer in linked worktree) for RPL-118",
       "routing": {
         "visibility": "contextual",
         "risk_level": "low",
@@ -85,7 +85,7 @@
           "A Claude Code session has explicit Owner approval for a specific read-only Codex delegation"
         ],
         "do_not_use_when": [
-          "The request requires workspace writes or lacks specific Owner approval"
+          "The request needs workspace writes without a writer lease and Owner approval ref, or lacks specific Owner approval"
         ],
         "requires": [
           "specific_owner_approval"

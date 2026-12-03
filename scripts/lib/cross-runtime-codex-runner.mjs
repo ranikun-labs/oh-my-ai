@@ -1,7 +1,8 @@
 import fsDefault from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn as spawnDefault } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { spawn as spawnDefault, execFileSync } from "node:child_process";
 import { buildCodexExecArgs, resolveCodexExecutable, buildSpawnEnv, classifyLoginStatus,
   classifyUsage } from "./cross-runtime-codex-exec.mjs";
 import { summarizeExecEvents, extractEffectiveSettings, evaluateExecOutcome,
@@ -87,7 +88,8 @@ function runProcess(spawn, exe, args, options, timeout, platform, env, input, rp
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ exitCode, stdout, stderr, timedOut, overflow, exited, treeConfirmed: confirmed && exited });
+      resolve({ exitCode, stdout, stderr, timedOut, overflow, exited, treeConfirmed: confirmed && exited,
+        pid: child ? child.pid : undefined });
     };
     const cleanup = async () => {
       if (cleanupStarted) return;
@@ -145,20 +147,29 @@ function runProcess(spawn, exe, args, options, timeout, platform, env, input, rp
 }
 
 export async function runCodexReadOnly(request, deps = {}) {
+  if (request?.sandbox !== undefined && request.sandbox !== "read-only") return blocked("WRITER_LEASE_REQUIRED");
+  return runCodex(request, deps, "read-only");
+}
+
+// Shared exec pipeline. Callers choose the sandbox; only runCodexReadOnly and runCodexWriter may call it.
+// report.processTreeUnconfirmed is set when any spawned process tree could not be proven gone.
+// extraEnv is merged after the allowlist; only the Writer uses it (push guard).
+// hooks.beforeExecAsync (Writer only) is awaited after the async prep (login, usage, rollout), and a falsy result blocks the run.
+// hooks.beforeExecSync (Writer only) runs synchronously right before the exec spawn; a non-null result blocks the run.
+async function runCodex(request, deps, sandbox, report = {}, extraEnv = {}, hooks = {}) {
   const fs = deps.fs || fsDefault, spawn = deps.spawn || spawnDefault, env = deps.env || process.env;
   const platform = deps.platform || process.platform, now = deps.now || Date.now;
   const start = now();
   let dispatched = false, dir;
-  const requested = { model: request?.model, effort: request?.effort, sandbox: "read-only",
+  const requested = { model: request?.model, effort: request?.effort, sandbox,
     cwd: request?.cwd, mode: request?.mode, modelProvider: "openai" };
   try {
-    if (request?.sandbox !== undefined && request.sandbox !== "read-only") return blocked("WRITER_LEASE_REQUIRED");
     if (!Array.isArray(request.worktreeRoots)) return blocked("WORKTREE_ROOT_INVALID");
     if (!Number.isInteger(request.timeoutMs) || request.timeoutMs < 1 || request.timeoutMs > 2147483647 ||
         !Number.isFinite(request.usageCeilingPercent) || request.usageCeilingPercent < 0 ||
         request.usageCeilingPercent > 100 || typeof request.promptText !== "string") return blocked("REQUEST_INVALID");
     const paths = platform === "win32" ? path.win32 : path.posix;
-    const validation = buildCodexExecArgs({ ...request, sandbox: "read-only",
+    const validation = buildCodexExecArgs({ ...request, sandbox,
       outputLastMessagePath: paths.join(paths.parse(request.cwd || "").root || paths.sep, "message.txt") }, platform);
     if (validation.status !== "READY") return validation;
     if (request.worktreeRoots.some(root => typeof root !== "string" || !paths.isAbsolute(root))) {
@@ -179,15 +190,24 @@ export async function runCodexReadOnly(request, deps = {}) {
     const initial = identity(fs.statSync(executable));
     const clean = buildSpawnEnv(env, platform);
     if (clean.status !== "READY") return clean;
-    const options = { env: clean.env, cwd: os.tmpdir() };
+    const spawnEnv = { ...clean.env, ...extraEnv };
+    const options = { env: spawnEnv, cwd: os.tmpdir() };
     if (identity(fs.statSync(executable)) !== initial) return blocked("EXECUTABLE_CHANGED");
-    const login = await runProcess(spawn, executable, ["login", "status"], options, 10000, platform,
-      clean.env, null, false, deps.killTree);
+    // Writer only: report.onChild runs right after each spawn, before the child can do work, so its pid is recorded.
+    const spawnFn = report.onChild ? (...args) => { const child = spawn(...args); report.onChild(child); return child; }
+      : spawn;
+    const track = (...args) => runProcess(...args).then(result => {
+      if (Number.isInteger(result.pid)) (report.pids ||= []).push(result.pid);
+      if (!result.treeConfirmed) report.processTreeUnconfirmed = true;
+      return result;
+    });
+    const login = await track(spawnFn, executable, ["login", "status"], options, 10000, platform,
+      spawnEnv, null, false, deps.killTree);
     if (!login.treeConfirmed) return blocked("PROCESS_TREE_EXIT_UNCONFIRMED");
     const auth = classifyLoginStatus(login);
     if (auth.status !== "READY") return auth;
     if (identity(fs.statSync(executable)) !== initial) return blocked("EXECUTABLE_CHANGED");
-    const usageProcess = await runProcess(spawn, executable, ["app-server"], options, 15000, platform, clean.env,
+    const usageProcess = await track(spawnFn, executable, ["app-server"], options, 15000, platform, spawnEnv,
       null, true, deps.killTree);
     if (!usageProcess.treeConfirmed) return blocked("PROCESS_TREE_EXIT_UNCONFIRMED");
     if (usageProcess.timedOut) return blocked("USAGE_UNKNOWN");
@@ -215,13 +235,21 @@ export async function runCodexReadOnly(request, deps = {}) {
     dir = fs.mkdtempSync(path.join(deps.tmpDir || os.tmpdir(), "codex-runner-"));
     const outputLastMessagePath = path.join(dir, "message.txt");
     if (fs.existsSync(outputLastMessagePath)) return blocked("OUTPUT_PATH_EXISTS");
-    const args = buildCodexExecArgs({ ...request, sandbox: "read-only", outputLastMessagePath }, platform);
+    const args = buildCodexExecArgs({ ...request, sandbox, outputLastMessagePath }, platform);
     if (args.status !== "READY") return args;
+    // Writer only: the Owner approval is re-read after the whole async prep (login, app-server, rollout), since a
+    // revocation during those awaits must stop the spawn. After this point nothing awaits before the spawn.
+    if (hooks.beforeExecAsync && !(await hooks.beforeExecAsync())) return blocked("OWNER_APPROVAL_CHANGED");
+    // Order matters: the HEAD re-check shells out to git, so the executable identity check must run after it.
+    // The async prep above (login, app-server, rollout) is where HEAD can move, so the Writer re-checks it here.
+    const gate = hooks.beforeExecSync ? hooks.beforeExecSync() : null;
+    if (gate) return gate;
     if (identity(fs.statSync(executable)) !== initial) return blocked("EXECUTABLE_CHANGED");
-    // A TOCTOU window remains between this final identity check and the OS spawn.
+    // No await and no external call between the identity check and the spawn inside track().
+    // A TOCTOU window still remains between the OS spawn and exec.
     dispatched = true;
-    const execution = await runProcess(spawn, executable, args.argv, { ...options, cwd: args.spawnCwd },
-      request.timeoutMs, platform, clean.env, request.promptText, false, deps.killTree);
+    const execution = await track(spawnFn, executable, args.argv, { ...options, cwd: args.spawnCwd },
+      request.timeoutMs, platform, spawnEnv, request.promptText, false, deps.killTree);
     const events = summarizeExecEvents(execution.stdout);
     const threadId = request.mode === "RESUME" ? request.resumeThreadId : events.threadId;
     const file = rollout(fs, home, threadId);
@@ -256,9 +284,397 @@ export async function runCodexReadOnly(request, deps = {}) {
       usageBasis: events.usageBasis, finalMessage, durationMs: now() - start,
       processTreeExitConfirmed: execution.treeConfirmed, retryAllowed: outcome.status === "SUCCEEDED" };
   } catch {
+    // After dispatch we cannot prove the child is gone, so the Writer lease must stay held.
+    if (dispatched) report.processTreeUnconfirmed = true;
     return dispatched ? { status: "INDETERMINATE", code: "RUNNER_ERROR", retryAllowed: false,
       processTreeExitConfirmed: false, durationMs: now() - start } : blocked("RUNNER_ERROR");
   } finally {
     if (dir) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} }
   }
+}
+
+// Writer mode: Owner-approved, one Writer per task and per worktree, confined to one linked worktree.
+// Codex never pushes; Claude Main reviews the diff and performs any push.
+const taskIdPattern = /^[A-Za-z0-9][\w.-]{0,127}$/;
+const revisionPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
+const PUSH_DENIED_BASE = "oh-my-ai-writer-push-denied://";
+
+// Raw stdout: callers trim single-value output themselves; -z lists must not be trimmed.
+function defaultGit(cwd, args) {
+  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+    timeout: 60000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+}
+
+// Advertised refs of every configured remote. Read-only. A remote that cannot be read throws.
+function remoteState(git, cwd) {
+  return git(cwd, ["remote"]).split(/\r?\n/).filter(Boolean).sort()
+    .map(name => `${name}\n${git(cwd, ["ls-remote", "--refs", name])}`).join("\0");
+}
+
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
+  }
+  return value;
+}
+
+// Digest of the whole Owner approval record. The lease carries this digest as ownerApprovalRef,
+// so editing target, scope or revision after approval changes the digest and the run is refused.
+export function ownerApprovalDigest(approval) {
+  return createHash("sha256").update(JSON.stringify(canonical(approval))).digest("hex");
+}
+
+// Scope entries: "dir/" covers every path under dir; "file" covers exactly that path.
+function validScope(scope) {
+  return Array.isArray(scope) && scope.length > 0 && scope.length <= 256 && scope.every(entry =>
+    typeof entry === "string" && entry.length > 0 && entry.length <= 512 && !entry.startsWith("/") &&
+    !/[\\\0]|^[A-Za-z]:/.test(entry) && !entry.split("/").some(segment => segment === "." || segment === ".."));
+}
+
+const inScope = (file, scope) => scope.some(entry => entry.endsWith("/") ? file.startsWith(entry) : file === entry);
+const splitZ = text => text.split("\0").filter(Boolean);
+
+// `pre` holds leading git options (e.g. -c flags) so the Writer commit path can isolate hooks and fsmonitor.
+// The index is listed on its own: `git diff HEAD` cannot see a path that was staged and then reverted in the
+// worktree, and a bare `git commit` would still commit that staged change.
+const cachedPaths = (git, cwd, pre = []) =>
+  splitZ(git(cwd, [...pre, "diff", "--cached", "--no-ext-diff", "-z", "--name-only", "--no-renames", "HEAD"]));
+// Worktree against HEAD, plus untracked non-ignored files.
+const worktreePaths = (git, cwd, pre = []) =>
+  [...splitZ(git(cwd, [...pre, "diff", "--no-ext-diff", "-z", "--name-only", "--no-renames", "HEAD"])),
+    ...splitZ(git(cwd, [...pre, "ls-files", "-z", "--others", "--exclude-standard"]))];
+// Index and worktree together: everything `git status` reports as changed relative to HEAD.
+const dirtyPaths = (git, cwd, pre = []) => [...cachedPaths(git, cwd, pre), ...worktreePaths(git, cwd, pre)];
+
+const commitPaths = (git, cwd, from, to) =>
+  splitZ(git(cwd, ["diff", "--no-ext-diff", "-z", "--name-only", "--no-renames", from, to]));
+
+// Push guard for the Codex child env, a best-effort layer. pushInsteadOf "" rewrites every push URL to a helper
+// that does not exist, so `git push` fails even with an explicit URL or --no-verify. core.hooksPath adds a
+// pre-push hook that also refuses. Both are GIT_CONFIG_* env vars, so a child that unsets them (`env -u`) and
+// pushes is NOT stopped here. The real checks are in runCodexWriter: Main compares remote refs before and after
+// the run, and the child gets an isolated HOME and an empty global git config, so ~/.gitconfig, ~/.git-credentials,
+// ~/.ssh and gh credentials under HOME are not visible. System-level credential helpers are not covered.
+export function writerGitGuard(stateRoot, { fs = fsDefault, platform = process.platform } = {}) {
+  const paths = platform === "win32" ? path.win32 : path.posix;
+  const guardDir = paths.join(stateRoot, "writer-git-guard");
+  const hooksDir = paths.join(guardDir, "hooks");
+  const home = paths.join(guardDir, "home");
+  const globalConfig = paths.join(guardDir, "empty.gitconfig");
+  fs.mkdirSync(hooksDir, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(globalConfig, "");
+  const hook = paths.join(hooksDir, "pre-push");
+  fs.writeFileSync(hook, "#!/bin/sh\necho 'oh-my-ai writer: git push is blocked; Claude Main pushes after review.' >&2\nexit 1\n");
+  fs.chmodSync(hook, 0o755);
+  return { env: { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: home, GIT_CONFIG_GLOBAL: globalConfig,
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: hooksDir,
+    GIT_CONFIG_KEY_1: `url.${PUSH_DENIED_BASE}.pushInsteadOf`, GIT_CONFIG_VALUE_1: "" } };
+}
+
+// Compare-and-delete. Node has no unlink-if-equal, so the file is first moved aside and only the moved bytes are
+// compared: a record written after our check cannot be deleted by us. A mismatch is put back with link(), which
+// fails instead of overwriting a lock created meanwhile; in that case the moved copy is kept for the operator.
+// Returns "RELEASED", "MISSING", "CHANGED" (restored) or "CHANGED_KEPT_ASIDE".
+function releaseIfUnchanged(fs, file, expected) {
+  const aside = `${file}.release-${randomUUID()}`;
+  try { fs.renameSync(file, aside); } catch (error) { return error?.code === "ENOENT" ? "MISSING" : "CHANGED"; }
+  let seen = null;
+  try { seen = fs.readFileSync(aside, "utf8"); } catch {}
+  if (seen === expected) { try { fs.unlinkSync(aside); } catch {} return "RELEASED"; }
+  try { fs.linkSync(aside, file); } catch { return "CHANGED_KEPT_ASIDE"; }
+  try { fs.unlinkSync(aside); } catch {}
+  return "CHANGED";
+}
+
+export async function runCodexWriter(request, deps = {}) {
+  const fs = deps.fs || fsDefault, git = deps.git || defaultGit, env = deps.env || process.env;
+  const platform = deps.platform || process.platform, now = deps.now || Date.now;
+  const paths = platform === "win32" ? path.win32 : path.posix;
+  const lease = request?.writerLease;
+  if (!lease || typeof lease !== "object" || !nonEmpty(lease.attemptId) || !nonEmpty(lease.ownerApprovalRef) ||
+      typeof lease.taskId !== "string" || !taskIdPattern.test(lease.taskId)) {
+    return blocked("WRITER_LEASE_REQUIRED");
+  }
+  const { taskId, attemptId, worktreePath, ownerApproval } = lease;
+  if (request.sandbox !== undefined && request.sandbox !== "workspace-write") return blocked("SANDBOX_NOT_ALLOWED");
+  if (typeof worktreePath !== "string" || !paths.isAbsolute(worktreePath)) return blocked("WRITER_WORKTREE_INVALID");
+  if (request.cwd !== undefined && (typeof request.cwd !== "string" ||
+      paths.resolve(request.cwd) !== paths.resolve(worktreePath))) return blocked("WRITER_WORKTREE_INVALID");
+  // Opt-in commit after verification (RPL-228). Validated here so a bad message is refused before any spawn or lock.
+  if (request.writerCommit !== undefined && typeof request.writerCommit !== "boolean") return blocked("REQUEST_INVALID");
+  const commitMessage = request.writerCommitMessage ?? `chore(writer): ${taskId} 시도 ${attemptId} 변경 반영`;
+  if (request.writerCommit === true && (typeof commitMessage !== "string" || !nonEmpty(commitMessage) ||
+      commitMessage.length > 200 || /[\r\n\0]/.test(commitMessage))) return blocked("REQUEST_INVALID");
+
+  // The Owner approval binds one task, one worktree, a scope and one revision.
+  if (!ownerApproval || typeof ownerApproval !== "object" || ownerApproval.taskId !== taskId ||
+      typeof ownerApproval.worktreePath !== "string" ||
+      paths.resolve(ownerApproval.worktreePath) !== paths.resolve(worktreePath) ||
+      typeof ownerApproval.revision !== "string" || !revisionPattern.test(ownerApproval.revision) ||
+      !validScope(ownerApproval.scope)) return blocked("OWNER_APPROVAL_INVALID");
+  if (ownerApprovalDigest(ownerApproval) !== lease.ownerApprovalRef) return blocked("OWNER_APPROVAL_MISMATCH");
+
+  // Must be a linked worktree whose top level is the given path, never the main checkout.
+  let worktree;
+  try {
+    const [gitDir, commonDir, top] = git(worktreePath, ["rev-parse", "--path-format=absolute",
+      "--git-dir", "--git-common-dir", "--show-toplevel"]).trim().split(/\r?\n/);
+    worktree = fs.realpathSync.native(worktreePath);
+    if (fs.realpathSync.native(top) !== worktree) return blocked("WRITER_WORKTREE_INVALID");
+    if (paths.resolve(gitDir) === paths.resolve(commonDir)) return blocked("WRITER_WORKTREE_INVALID");
+  } catch { return blocked("WRITER_WORKTREE_INVALID"); }
+
+  // Two O_EXCL records, neither with an expiry: one per task (binds task to its worktree) and one per
+  // worktree (binds the worktree to its task). A record leaves only through release() below.
+  const stateRoot = deps.stateRoot || paths.join(env.XDG_STATE_HOME || paths.join(os.homedir(), ".local", "state"),
+    "oh-my-ai");
+  const lockDir = paths.join(stateRoot, "writer-locks");
+  const taskLock = paths.join(lockDir, `task-${taskId}.lock`);
+  const worktreeLock = paths.join(lockDir, `worktree-${createHash("sha256").update(worktree).digest("hex")}.lock`);
+  // ownerToken is random per acquire, so two runners with the same attemptId, worktree and clock never write equal records.
+  const token = JSON.stringify({ taskId, attemptId, worktree, pid: process.pid, acquiredAt: now(),
+    ownerToken: randomUUID() });
+  const held = [];
+  // The record text grows as children spawn, so release and rewrite compare against the current text.
+  let current = token;
+  const release = () => {
+    for (const file of held.splice(0)) releaseIfUnchanged(fs, file, current);
+  };
+  const readRecord = file => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
+  // Atomic replace (temp file + rename). Failure throws on purpose: a record without the child pids could be
+  // released while a child still runs, so a mismatch leaves the lock held and needs the manual release.
+  const rewrite = extra => {
+    const next = JSON.stringify({ ...JSON.parse(token), ...extra });
+    for (const file of held) {
+      if (fs.readFileSync(file, "utf8") !== current) throw new Error("lock record changed underneath the writer");
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, next);
+      fs.renameSync(tmp, file);
+    }
+    current = next;
+  };
+  // pgid of a detached child equals its pid; releaseWriterLock probes both the pid and the group.
+  const processRecord = () => ({ pids: [...new Set([process.pid, ...report.pids])],
+    pgids: platform === "win32" ? [] : [...new Set(report.pids)] });
+  const takeLock = (file, heldCode) => {
+    try { fs.mkdirSync(lockDir, { recursive: true }); fs.writeFileSync(file, token, { flag: "wx" }); held.push(file); return null; }
+    catch (error) {
+      if (error?.code !== "EEXIST") return blocked("WRITER_LEASE_UNAVAILABLE");
+      return blocked(heldCode(readRecord(file)));
+    }
+  };
+  const blockedAtLock = takeLock(taskLock, record => record && record.worktree !== worktree
+    ? "WRITER_TASK_BOUND_ELSEWHERE" : "WRITER_LEASE_HELD")
+    || takeLock(worktreeLock, record => record && record.taskId !== taskId ? "WRITER_WORKTREE_HELD" : "WRITER_LEASE_HELD");
+  if (blockedAtLock) { release(); return blockedAtLock; }
+
+  // Released only when no process can still be running. An unconfirmed process tree keeps both records.
+  // onChild runs right after every spawn and records the child pid and group in the lock before it can act.
+  // If the write fails, the child is killed here, because nothing would otherwise keep track of it.
+  const report = { processTreeUnconfirmed: false, pids: [], onChild: child => {
+    if (!Number.isInteger(child.pid)) throw new Error("spawned child has no pid");
+    report.pids.push(child.pid);
+    try { rewrite(processRecord()); }
+    catch (error) {
+      try { process.kill(platform === "win32" ? child.pid : -child.pid, "SIGKILL"); } catch {}
+      throw error;
+    }
+  } };
+  const head = () => git(worktree, ["rev-parse", "HEAD"]).trim();
+  // Every git call that can run after Codex (index refresh, add, commit) gets these flags. The empty hooks dir
+  // stops post-index-change and post-commit (--no-verify does not skip post-commit); core.fsmonitor=false stops the
+  // fsmonitor command, which git runs on index refresh. Writer content is untrusted, so no repo hook or fsmonitor
+  // runs under the Main identity.
+  const noHooks = paths.join(stateRoot, "writer-git-guard", "no-hooks");
+  const iso = ["-c", `core.hooksPath=${noHooks}`, "-c", "core.fsmonitor=false"];
+  // Writer commit (RPL-228, opt-in, runs only after every verification pass). Main commits the verified in-scope
+  // changes; the sandboxed child cannot write the common git dir, so it never commits them itself.
+  // Every check that can refuse runs BEFORE `git add`/`commit`. After the commit, the result is re-verified, and a
+  // failure there is INDETERMINATE: a half-done commit is never reported as success.
+  const commitVerified = (outcome, scope) => {
+    const failed = () => {
+      let current = null;
+      try { current = head(); } catch {}
+      return { ...outcome, status: "INDETERMINATE", code: "WRITER_COMMIT_FAILED", retryAllowed: false,
+        writer: { ...outcome.writer, postHead: current ?? outcome.writer.postHead } };
+    };
+    try {
+      if (head() !== outcome.writer.postHead) return failed();
+      // The index must equal HEAD before Main stages anything. A pre-staged or hidden change would otherwise be
+      // committed by `git commit` even though the verification never looked at it.
+      if (cachedPaths(git, worktree, iso).length > 0) return failed();
+      const pending = [...new Set(worktreePaths(git, worktree, iso))].sort();
+      if (pending.length === 0) return outcome;
+      if (pending.some(file => !inScope(file, scope))) return failed();
+      // A committed .gitattributes can name a clean filter; the driver comes from Main's config and would run on
+      // `git add`. A Writer-authored one is refused. Filters are a residual risk for attributes already in HEAD.
+      if (pending.some(file => path.posix.basename(file) === ".gitattributes")) return failed();
+      const configValue = key => git(worktree, ["config", "--get", key]).trim();
+      if (!configValue("user.name") || !configValue("user.email")) return failed();
+      git(worktree, [...iso, "add", "--", ...pending]);
+      // After staging: the index must hold exactly the pending paths, and must match the worktree for each of them.
+      const staged = [...new Set(cachedPaths(git, worktree, iso))].sort();
+      if (staged.join("\0") !== pending.join("\0")) return failed();
+      if (splitZ(git(worktree, [...iso, "diff", "--no-ext-diff", "-z", "--name-only", "--no-renames"])).length > 0) {
+        return failed();
+      }
+      if (splitZ(git(worktree, [...iso, "ls-files", "-z", "--others", "--exclude-standard"])).length > 0) return failed();
+      git(worktree, [...iso, "commit", "--no-verify", "-q", "-m", commitMessage]);
+      const newHead = head();
+      const postHead = outcome.writer.postHead;
+      if (newHead === postHead || git(worktree, ["rev-parse", "HEAD^"]).trim() !== postHead) return failed();
+      const committed = [...new Set(commitPaths(git, worktree, postHead, newHead))].sort();
+      if (committed.join("\0") !== pending.join("\0") || committed.some(file => !inScope(file, scope))) return failed();
+      if (dirtyPaths(git, worktree, iso).length > 0) return failed();
+      return { ...outcome, writer: { ...outcome.writer, commit: newHead, postHead: newHead } };
+    } catch {
+      return failed();
+    }
+  };
+  try {
+    let preHead;
+    try { preHead = head(); } catch { return blocked("WRITER_WORKTREE_INVALID"); }
+    if (preHead !== ownerApproval.revision) return blocked("REVISION_MISMATCH");
+    try { fs.mkdirSync(noHooks, { recursive: true }); } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
+    if (dirtyPaths(git, worktree, iso).length > 0) return blocked("WRITER_WORKTREE_DIRTY");
+    let remoteBefore;
+    try { remoteBefore = remoteState(git, worktree); } catch { return blocked("WRITER_REMOTE_UNVERIFIED"); }
+    let guardEnv;
+    try {
+      const configured = key => { try { return git(worktree, ["config", "--get", key]).trim() || null; } catch { return null; } };
+      // HOME is isolated, so the child cannot read the Owner's git identity. Commit identity comes from Main instead.
+      const name = configured("user.name"), email = configured("user.email");
+      guardEnv = { ...writerGitGuard(stateRoot, { fs, platform }).env,
+        CODEX_HOME: deps.codexHome || env.CODEX_HOME || path.join(os.homedir(), ".codex"),
+        ...(name ? { GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name } : {}),
+        ...(email ? { GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email } : {}) };
+    } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
+
+    // The revision check above ran before the guard setup. Re-check right before spawn so a HEAD that moved
+    // in between never runs. This narrows the window; it cannot close it, because git has no lock here.
+    let spawnHead;
+    try { spawnHead = head(); } catch { return blocked("WRITER_WORKTREE_INVALID"); }
+    if (spawnHead !== ownerApproval.revision) return blocked("REVISION_MISMATCH");
+
+    const roots = Array.isArray(request.worktreeRoots) ? request.worktreeRoots : [];
+    // Owner approval re-check, awaited by runCodex after its async prep and right before the exec spawn.
+    // Falsy or throwing means not approved. preStartCheck is called exactly once per run, at that point.
+    const beforeExecAsync = async () => {
+      if (!request.preStartCheck) return true;
+      try { return (await request.preStartCheck()) === true; } catch { return false; }
+    };
+    // Synchronous HEAD gate run by runCodex immediately before the exec spawn (see runCodex).
+    const beforeExecSync = () => {
+      let current;
+      try { current = head(); } catch { return blocked("WRITER_WORKTREE_INVALID"); }
+      return current === ownerApproval.revision ? null : blocked("REVISION_MISMATCH");
+    };
+    const result = await runCodex({ ...request, cwd: worktree, worktreeRoots: [worktreePath, ...roots] },
+      deps, "workspace-write", report, guardEnv, { beforeExecAsync, beforeExecSync });
+    let postHead = null;
+    try { postHead = head(); } catch {}
+    const outcome = { ...result, writer: { taskId, attemptId, worktreePath, preHead, postHead } };
+    if (report.processTreeUnconfirmed) return outcome;
+
+    // Main verifies that no ref moved on any remote. This catches pushes that bypassed the env guard.
+    let remoteAfter = null;
+    try { remoteAfter = remoteState(git, worktree); } catch {}
+    if (remoteAfter === null) return { ...outcome, status: "INDETERMINATE", code: "WRITER_REMOTE_UNVERIFIED", retryAllowed: false };
+    if (remoteAfter !== remoteBefore) {
+      return { ...outcome, status: "FAILED", priorCode: outcome.code ?? null, code: "WRITER_REMOTE_CHANGED",
+        retryAllowed: false };
+    }
+
+    // Scope covers committed range preHead..postHead, staged/unstaged changes and untracked files.
+    let changed = null;
+    if (postHead !== null) {
+      try {
+        changed = [...new Set([...commitPaths(git, worktree, preHead, postHead), ...dirtyPaths(git, worktree, iso)])];
+      } catch { changed = null; }
+    }
+    if (changed === null) return { ...outcome, status: "INDETERMINATE", code: "WRITER_SCOPE_UNVERIFIED", retryAllowed: false };
+    const outOfScope = changed.filter(file => !inScope(file, ownerApproval.scope));
+    if (outOfScope.length > 0) {
+      return { ...outcome, status: "FAILED", priorCode: outcome.code ?? null, code: "WRITER_SCOPE_VIOLATION",
+        retryAllowed: false, outOfScope: outOfScope.slice(0, 50), changedCount: changed.length };
+    }
+    if (request.writerCommit === true && outcome.status === "SUCCEEDED") {
+      return commitVerified(outcome, ownerApproval.scope);
+    }
+    return outcome;
+  } finally {
+    if (report.processTreeUnconfirmed) rewrite({ ...processRecord(), processTreeUnconfirmed: true }); else release();
+  }
+}
+
+export function defaultWriterStateRoot(env = process.env) {
+  return path.join(env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "oh-my-ai");
+}
+
+// True when the pid or its process group still exists. EPERM means it exists but is not ours: alive.
+function liveProcess(pid, kill) {
+  const probe = target => { try { kill(target, 0); return true; } catch (error) { return error.code === "EPERM"; } };
+  return probe(pid) || probe(-pid);
+}
+
+// Owner identity of a lock record. Null when unreadable, so an unreadable record never matches another one.
+function ownerOf(raw) {
+  try {
+    const record = JSON.parse(raw);
+    return JSON.stringify([record.taskId, record.attemptId, record.pid, record.acquiredAt, record.ownerToken]);
+  } catch { return null; }
+}
+
+// Operator-only manual release. No time-based release exists; this command is the only way to clear a
+// record. It refuses while any recorded process is alive, and every release is appended to audit.log.
+export function releaseWriterLock(taskId, { by, reason, stateRoot = defaultWriterStateRoot(), fs = fsDefault,
+  kill = process.kill.bind(process), now = Date.now, platform = process.platform } = {}) {
+  const reject = code => ({ status: "BLOCKED", code, taskId: typeof taskId === "string" ? taskId : null });
+  if (typeof taskId !== "string" || !taskIdPattern.test(taskId) || !nonEmpty(by) || !nonEmpty(reason)) {
+    return reject("REQUEST_INVALID");
+  }
+  if (platform === "win32") return reject("LOCK_STATE_UNKNOWN");
+  const lockDir = path.join(stateRoot, "writer-locks");
+  const taskLock = path.join(lockDir, `task-${taskId}.lock`);
+  let taskRaw;
+  try { taskRaw = fs.readFileSync(taskLock, "utf8"); } catch { return reject("LOCK_NOT_FOUND"); }
+  let record;
+  try { record = JSON.parse(taskRaw); } catch { return reject("LOCK_STATE_UNKNOWN"); }
+  if (typeof record?.worktree !== "string" || !Number.isInteger(record.pid) || record.pid <= 0) {
+    return reject("LOCK_STATE_UNKNOWN");
+  }
+  const listed = [...(Array.isArray(record.pids) ? record.pids : []),
+    ...(Array.isArray(record.pgids) ? record.pgids : [])];
+  if (record.processTreeUnconfirmed === true && listed.length === 0) return reject("LOCK_STATE_UNKNOWN");
+  const pids = [...new Set([record.pid, ...listed])];
+  if (pids.some(pid => !Number.isInteger(pid) || pid <= 0)) return reject("LOCK_STATE_UNKNOWN");
+  if (pids.some(pid => liveProcess(pid, kill))) return { ...reject("LOCK_PROCESS_ALIVE"), pids };
+
+  const worktreeLock = path.join(lockDir, `worktree-${createHash("sha256").update(record.worktree).digest("hex")}.lock`);
+  const worktreeRaw = (() => { try { return fs.readFileSync(worktreeLock, "utf8"); } catch { return null; } })();
+  // Both records must name the same owner. A worktree record written by another owner is not ours to drop, so
+  // nothing is removed (fail-closed). A missing worktree record is fine: only the task record is released.
+  if (worktreeRaw !== null && ownerOf(worktreeRaw) !== ownerOf(taskRaw)) {
+    return { ...reject("LOCK_OWNER_MISMATCH"), pids, worktreeRecordPresent: true };
+  }
+  const at = new Date(now()).toISOString();
+  fs.mkdirSync(lockDir, { recursive: true });
+  // Compare-and-delete on what was inspected. If the task lock changed since inspection, another owner took it:
+  // nothing is removed and the release is refused. A worktree record that changed is kept; it is not ours to drop.
+  const taskOutcome = releaseIfUnchanged(fs, taskLock, taskRaw);
+  if (taskOutcome !== "RELEASED") return { ...reject("LOCK_CHANGED_DURING_RELEASE"), pids, taskOutcome };
+  const worktreeOutcome = worktreeRaw === null ? "MISSING" : releaseIfUnchanged(fs, worktreeLock, worktreeRaw);
+  fs.appendFileSync(path.join(lockDir, "audit.log"), JSON.stringify({ at, by, reason, taskId,
+    worktree: record.worktree, pids, lockRecord: record, worktreeRecordPresent: worktreeRaw !== null,
+    worktreeOutcome }) + "\n");
+  const removed = [path.basename(taskLock), ...(worktreeOutcome === "RELEASED" ? [path.basename(worktreeLock)] : [])];
+  return { status: "RELEASED", taskId, by, at, released: removed };
+}
+
+// Single dispatch for the existing CLI entry: a writerLease selects Writer mode, otherwise the read-only contract.
+export function runCodexRequest(request, deps = {}) {
+  return request?.writerLease !== undefined ? runCodexWriter(request, deps) : runCodexReadOnly(request, deps);
 }

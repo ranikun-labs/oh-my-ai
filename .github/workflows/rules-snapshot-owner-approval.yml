@@ -1,0 +1,53 @@
+name: Rules snapshot owner approval
+
+# Fails when a protected path (rules snapshot, this check and its workflow, the contract test)
+# changes without an Owner APPROVED review on the PR head.
+#
+# Security: pull_request_target runs the workflow file from the BASE branch, and the checkout
+# below is the base branch too. No PR code is checked out or executed. The script only reads
+# PR metadata through the GitHub API.
+#
+# No pull_request_review trigger: that event runs the workflow file from the PR head, which
+# would let a PR rewrite these steps. After an Owner approves, re-run this job from the
+# Actions UI (or push a commit) to refresh the check.
+#
+# Owner setup: set the repository variable RULES_OWNER_LOGINS (comma-separated logins).
+# Without it the check fails closed. Branch protection should require this check where available.
+# Until this file is on master, pull_request_target has no such workflow and nothing runs.
+#
+# Known limitations (by design):
+# - No pull_request_review trigger. It would run head YAML and open a bypass.
+# - A revoked approval does not flip this check red. The pre-merge re-check in the git rules
+#   (instructions/harness.md, "Git / GitHub 작업 원칙") covers that gap before merge.
+# - A valid approval needs a re-run of this job to turn green.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  rules-snapshot-owner-approval:
+    name: rules-snapshot-owner-approval
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout base branch (default for pull_request_target, no PR code)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run offline approval-gate self-test
+        run: node scripts/test-rules-snapshot-approval.mjs
+      - name: Check Owner approval for protected rule files
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RULES_OWNER_LOGINS: ${{ vars.RULES_OWNER_LOGINS }}
+        run: node scripts/ci/check-rules-snapshot-approval.mjs
