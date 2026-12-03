@@ -712,7 +712,7 @@ for (const cell of ["<https://ci.example.invalid/run/42>", "&lt;https://ci.examp
 console.log(`f1 empty-cell tokenizer fixtures passed: ${emptyCellFixtures.length} empty + ${filledCellFixtures.length} filled + 2 CI autolink reports`);
 // Visibility is decided after decoding every character reference: a cell is filled only when
 // some decoded character is a letter, number, symbol, or punctuation mark. Whitespace, format
-// characters (ZWSP, ZWNJ, BOM) and unknown named entities are invisible.
+// characters (ZWSP, ZWNJ, BOM) are invisible. An unknown named entity stays literal text, so it is visible.
 const invisibleDecodedCells = [
   ["hex space entity", "&#x2003;"],
   ["decimal space entity", "&#8195;"],
@@ -721,7 +721,6 @@ const invisibleDecodedCells = [
   ["hex ideographic space entity", "&#x3000;"],
   ["zero-width non-joiner name", "&zwnj;"],
   ["BOM entity inside empty span", "<span>&#xFEFF;</span>"],
-  ["unknown named entity", "&foobar;"],
 ];
 for (const [label, cell] of invisibleDecodedCells) {
   for (const options of [{}, { proseOnly: true }]) {
@@ -740,6 +739,55 @@ for (const [label, cell] of visibleDecodedCells) {
   }
 }
 console.log(`f1 decoded-visibility fixtures passed: ${invisibleDecodedCells.length} invisible + ${visibleDecodedCells.length} visible`);
+
+// Visible-only evidence (RPL-219 review fixes). Hidden text, HTML attribute values, and comments
+// never count; the evidence text is the visible text. Advisory scope: nested same-name tags and
+// multi-line hidden elements inside <pre> are not normalized.
+const hiddenEvidenceCases = [
+  ["hidden span", "npm test passed <span hidden>PASS 5/5</span>", "npm test passed", "PASS 5/5"],
+  ["display:none style", 'shown <span style="display:none">PASS 5/5</span>', "shown", "PASS 5/5"],
+  ["visibility:hidden style", 'shown <div style="visibility: hidden">PASS 5/5</div>', "shown", "PASS 5/5"],
+  ["attribute value is not text", '<span title="npm test 5/5">npm</span>', "npm", "5/5"],
+  ["comment with blank line", "<div>\n<!--\n\nPASS 5/5\n-->\nnpm test passed\n</div>", "npm test passed", "PASS 5/5"],
+  ["empty pre with break", "<pre><br></pre>", "", undefined],
+];
+for (const [label, cell, expectedText, forbidden] of hiddenEvidenceCases) {
+  const { text } = readMarkdownEvidence(cell);
+  assert.equal(text, expectedText, `visible evidence text: ${label}`);
+  if (forbidden !== undefined) assert.ok(!text.includes(forbidden), `hidden text must not count: ${label}`);
+}
+const decodedEvidenceCases = [
+  ["copy entity", "&copy; npm test passed", "© npm test passed"],
+  ["check entity alone", "&check;", "✓"],
+  ["unknown named entity stays literal", "&foobar;", "&foobar;"],
+  ["comment inside multi-line div keeps later text", "<div>\nnpm test passed <!-- hidden -->\nmore visible\n</div>", "npm test passed\nmore visible"],
+  ["Korean evidence", "한국어 검증 통과", "한국어 검증 통과"],
+  ["emoji evidence", "✅ npm test passed", "✅ npm test passed"],
+  ["autolink evidence", "<https://example.com/run>", "<https://example.com/run>"],
+];
+for (const [label, cell, expectedText] of decodedEvidenceCases) {
+  assert.equal(readMarkdownEvidence(cell).text, expectedText, `decoded visible evidence: ${label}`);
+}
+// CI rows: a URL counts only as visible text or link text, never from an HTML attribute or hidden element.
+const hiddenCiUrlRows = [
+  ["hidden span URL", "<span hidden>https://github.com/ranikun-labs/oh-my-ai/actions/runs/1</span>", "CI PASS requires a run URL"],
+  ["attribute-only URL", '<a href="https://github.com/ranikun-labs/oh-my-ai/actions/runs/1">run</a>', "CI PASS requires a run URL"],
+  ["display:none URL", '<span style="display:none">https://github.com/ranikun-labs/oh-my-ai/actions/runs/1</span>', "CI PASS requires a run URL"],
+];
+for (const [label, cell, message] of hiddenCiUrlRows) {
+  expectInvalid(`CI ${label}`, validReport.replace(/^- CI: NOT_RUN.*$/mu, `- CI: PASS — ${cell}`), message);
+}
+const visibleCiUrlRows = [
+  ["link text URL", '<a href="https://github.com/x/y/actions/runs/1">https://github.com/x/y/actions/runs/1</a>'],
+  ["autolink", "<https://github.com/x/y/actions/runs/1>"],
+  ["entity before URL", "&check; https://github.com/x/y/actions/runs/1"],
+  ["Hangul tag before URL", '<가 title="x">한</가> https://github.com/x/y/actions/runs/1'],
+];
+for (const [label, cell] of visibleCiUrlRows) {
+  const result = validateF1Report(validReport.replace(/^- CI: NOT_RUN.*$/mu, `- CI: PASS — ${cell}`));
+  assert.equal(result.valid, true, `visible CI URL accepted: ${label}: ${result.errors.join("; ")}`);
+}
+console.log(`f1 visible-only evidence fixtures passed: ${hiddenEvidenceCases.length} hidden + ${decodedEvidenceCases.length} decoded + ${hiddenCiUrlRows.length + visibleCiUrlRows.length} CI rows`);
 const ownerGateLine = "- Owner Gate: PENDING — Source Merge 승인은 별도다.";
 const visibleConflictingGateLines = [
   "- owner gate: BLOCKED — another decision",
@@ -1544,7 +1592,7 @@ try {
   const cliCases = [
     ["invisible hex space entity", "&#x2003;", 1],
     ["invisible literal zero-width space", "\u200B", 1],
-    ["invisible unknown named entity", "&foobar;", 1],
+    ["unknown named entity stays literal text", "&foobar; https://github.com/x/y/actions/runs/1", 0],
     ["visible autolink", "<https://example.com/x>", 0],
   ];
   for (const [index, [label, cell, expectedStatus]] of cliCases.entries()) {
