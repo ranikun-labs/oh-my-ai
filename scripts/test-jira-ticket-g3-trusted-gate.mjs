@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { g3EvidenceSha256, createG3TrustedGate } from "./lib/jira-ticket-g3-trusted-gate.mjs";
 import { createG3SupervisedAdapter } from "./lib/jira-ticket-g3-supervised-adapter.mjs";
+import { createG3JiraConnector } from "./lib/jira-ticket-g3-jira-connector.mjs";
 
 const keyId = "offline-fixture-owner-key";
 const { privateKey, publicKey } = generateKeyPairSync("ed25519");
@@ -680,4 +681,57 @@ clock += 6 * 60_000;
 const expiredActivation = fixtureGate({ activationExpiryMs: -1 });
 await assert.rejects(() => expiredActivation.verifyGate({ stage: "search", context: searchContext() }), /expired/i);
 console.log("PASS: expired signed Activation cannot authorize a new search");
+
+// Reproduction (Codex MAJOR, RPL-122): the signed Activation end (effective_to) can pass
+// while session confirmation waits after the gate issued its Create proof. The proof's
+// evidence_expires_at must not outlive that end, and the Jira Create must not be sent.
+{
+  const start = clock;
+  const createResponse = () => ({ structuredContent: { id: "10042", key: "RPL-42",
+    self: `${jiraConnection.site_origin}/rest/api/3/issue/10042`,
+    fields: { project: { key: "RPL" }, issuetype: { id: "10010" }, summary: createRequest.summary } } });
+  // Session confirmation for jira.create advances the injected clock by the armed wait, once.
+  // Construction-time confirmations run before arming, so only the Create-time wait is simulated.
+  const pending = { waitMs: 0 };
+  const sessionFor = () => async ({ capability, session, siteOrigin, cloudId }) => {
+    if (capability === "jira.create" && pending.waitMs) { clock += pending.waitMs; pending.waitMs = 0; }
+    return { allowed: true, capability, session_id: session.id, site_origin: siteOrigin, cloud_id: cloudId,
+      evidence_ref: `synthetic:${capability}`, checked_at: new Date(clock).toISOString(),
+      expires_at: new Date(clock + 60_000).toISOString() };
+  };
+  async function issueCreateProof(activationEffectiveMs) {
+    const gate = fixtureGate({ metadataAgeMs: 1_000, activationPatch: { effective_to: iso(clock + activationEffectiveMs) } });
+    await gate.verifyGate({ stage: "intent", context: intent() });
+    const proof = await gate.verifyGate({ stage: "create", context: {
+      request: createRequest, create_request_id: requestId, activation_ref: activationRef } });
+    return { proof, effectiveTo: gate.payloads.activation.effective_to };
+  }
+  async function connectorFor(waitMs) {
+    const calls = { create: 0 };
+    const jira = await createG3JiraConnector({
+      invokeTool: async () => { calls.create += 1; return createResponse(); },
+      verifySession: sessionFor(), session: { id: "trusted-session-1" },
+      siteOrigin: jiraConnection.site_origin, cloudId: jiraConnection.cloud_id, now: () => clock });
+    pending.waitMs = waitMs;
+    return { calls, jira };
+  }
+
+  // Positive control: activation still open when Jira is called, so the create reaches Jira once.
+  const control = await issueCreateProof(60_000);
+  const positive = await connectorFor(0);
+  const controlResult = await positive.jira.create(createRequest, control.proof);
+  assert.equal(positive.calls.create, 1, "positive control must reach Jira exactly once");
+  assert.equal(controlResult.key, "RPL-42");
+
+  // Reproduction: activation ends 30s after the proof; session confirmation waits 45s.
+  const expired = await issueCreateProof(30_000);
+  const waiting = await connectorFor(45_000);
+  await assert.rejects(waiting.jira.create(createRequest, expired.proof), error =>
+    error.tool_call_count === 0 && error.mutation_status === "not_started");
+  assert.equal(waiting.calls.create, 0, "Create must not reach Jira after the Activation ended during confirmation");
+  assert.ok(Date.parse(expired.proof.evidence_expires_at) <= Date.parse(expired.effectiveTo),
+    `gate proof must expire no later than the Activation end (${expired.proof.evidence_expires_at} > ${expired.effectiveTo})`);
+  clock = start;
+  console.log("PASS: Activation end during session confirmation blocks Jira Create before the call");
+}
 console.log("G3 trusted gate offline fixtures passed");
