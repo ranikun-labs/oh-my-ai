@@ -69,7 +69,9 @@ function pinKeys(trustedKeys) {
 // envelope expiry, envelope max-age from issuance, and live Jira metadata freshness.
 function createEvidenceDeadlineMs(records, approvalEnvelope, maxEvidenceAgeMs) {
   const ageLimit = Math.min(maxEvidenceAgeMs, records.policy.max_metadata_age_ms ?? maxEvidenceAgeMs);
-  const deadlines = [timestamp(records.metadata.observed_at, "metadata observed_at") + ageLimit];
+  const deadlines = [timestamp(records.metadata.observed_at, "metadata observed_at") + ageLimit,
+    // The Activation window end (effective_to) can be earlier than its envelope expiry.
+    timestamp(records.activation.effective_to, "Activation effective_to")];
   for (const envelope of [records.activationEnvelope, records.policyEnvelope, records.metadataEnvelope, approvalEnvelope]) {
     deadlines.push(timestamp(envelope.payload.expires_at, "evidence expires_at"),
       timestamp(envelope.payload.issued_at, "evidence issued_at") + maxEvidenceAgeMs);
