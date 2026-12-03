@@ -37,7 +37,7 @@ Prefer a short request containing `Workstream / Objective / Primary Jira / Repo 
 
 These are invariants of every authorized F4 execution, including direct invocation, wrapper composition, resumed work, and Finding closure. They are not model-selection preferences.
 
-**Terms.** A **Slice** is one READY task executed as one `dev-main-flow` **batch**: one Writer implements and tests the whole batch, and one independent Review covers its fixed HEAD. Do not split Review per file or sub-step. Severity labels BLOCKER/MAJOR/MINOR/NOTE (심각도 정의: skills/senior/SKILL.md).
+**Terms.** A **Slice** is one READY task executed as one `dev-main-flow` **batch**: one Writer implements and tests the whole batch, and one independent Review covers its fixed HEAD (low-risk default; this is not an upper bound, and risk-based extra reviews and dev-main-flow high-risk gates still apply). Do not split Review per file or sub-step. Severity labels BLOCKER/MAJOR/MINOR/NOTE (심각도 정의: skills/senior/SKILL.md).
 
 - **Main / Lead (when assigned):** decide goals and scope, coordinate and delegate, reconcile custody, check evidence/HEAD/CI identity proportionately, perform fan-in, and select the next approved READY. Do not implement source or take over Writer verification, including through another coordinating actor.
 - **Authorized Writer:** own the approved Slice end to end: implementation, final edits, test authoring, builds, self-tests, failure investigation and fixes, affected regression tests, required CI follow-through and evidence. An intermediate patch or pending required CI is not a completed Writer result. An explicitly authorized integration Writer may perform integration tests under the same custody rules.
@@ -58,7 +58,7 @@ These are invariants of every authorized F4 execution, including direct invocati
 ```text
 Objective + Gate check
   -> READY selection (critical path first)
-  -> one Slice = one dev-main-flow batch (authorized Writer; one independent Review; Findings to the same Writer; Delta review; procedure in skills/dev-main-flow/SKILL.md)
+  -> one Slice = one dev-main-flow batch (authorized Writer; one independent Review as the low-risk default, plus any risk-based extra Review and dev-main-flow high-risk gates; Findings to the same Writer; Delta review; procedure in skills/dev-main-flow/SKILL.md)
   -> Fan-in (real diff, CI, review, role compliance, unresolved gates)
   -> close this approved Slice -> next READY in the SAME Objective
   -> stop, hand off or checkpoint if no safe READY remains
