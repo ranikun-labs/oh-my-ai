@@ -175,12 +175,14 @@ fx_validation_invisible_decoded() {
   local bullet="- \`bash -n README.md\` is not applicable to Markdown; visually diffed the single-line change against the surrounding install steps."
   local d out name repl
 
-  for name in hex-space-entity decimal-zwsp-entity literal-zwsp zwnj-name; do
+  for name in hex-space-entity decimal-zwsp-entity literal-zwsp zwnj-name named-zwsp-entity named-nbsp-entity; do
     case "$name" in
       hex-space-entity) repl='- &#x2003;' ;;
       decimal-zwsp-entity) repl='- &#8203;' ;;
       literal-zwsp) repl=$'- \xe2\x80\x8b' ;; # UTF-8 bytes of U+200B, independent of the shell locale
       zwnj-name) repl='- &zwnj;' ;;
+      named-zwsp-entity) repl='- &ZeroWidthSpace;' ;;
+      named-nbsp-entity) repl='- &nbsp;' ;;
     esac
     sandbox d
     out="$d/$name.md"

@@ -721,6 +721,10 @@ const invisibleDecodedCells = [
   ["hex ideographic space entity", "&#x3000;"],
   ["zero-width non-joiner name", "&zwnj;"],
   ["BOM entity inside empty span", "<span>&#xFEFF;</span>"],
+  ["named ZeroWidthSpace", "&ZeroWidthSpace;"],
+  ["named nbsp", "&nbsp;"],
+  ["named NoBreak and InvisibleTimes", "&NoBreak;&InvisibleTimes;"],
+  ["raw U+2060 and U+00AD", "⁠­"],
 ];
 for (const [label, cell] of invisibleDecodedCells) {
   for (const options of [{}, { proseOnly: true }]) {
@@ -1591,8 +1595,7 @@ const decodedVisibilityDir = fs.mkdtempSync(path.join(os.tmpdir(), "f1-decoded-v
 try {
   const cliCases = [
     ["invisible hex space entity", "&#x2003;", 1],
-    ["invisible literal zero-width space", "\u200B", 1],
-    ["unknown named entity stays literal text", "&foobar; https://github.com/x/y/actions/runs/1", 0],
+    ["invisible literal zero-width space", "\u200B", 1],    ["unknown named entity stays literal text", "&foobar; https://github.com/x/y/actions/runs/1", 0],
     ["visible autolink", "<https://example.com/x>", 0],
   ];
   for (const [index, [label, cell, expectedStatus]] of cliCases.entries()) {
