@@ -703,21 +703,112 @@ export function readMarkdownEvidence(markdown, { proseOnly = false } = {}) {
   // Evidence is visible text. Any HTML tag (wrappers, void elements like <hr>/<br>,
   // table/row/cell/section tags), comment, or &nbsp; is structure only, so a line
   // with nothing left after removing them carries no validation content.
-  const htmlTag = /<\/?[A-Za-z][^<>\n]*>/gu;
   const hasVisibleText = (line) => line
-    .replace(/<!--.*?-->/gu, "")
-    .replace(htmlTag, "")
     .replace(/&(?:nbsp|#160|#xa0);/giu, "")
     .trim().length > 0;
-  const text = lines
+  const candidates = lines
     .filter((line) => !line.heading && !line.atxHeading && (!proseOnly || line.isProse))
     .map((line) => line.text.trim())
     .filter((line) => !thematicBreak.test(line))
-    .map((line) => line.replace(container, "").trim())
-    .filter((line) => line && !thematicBreak.test(line)
-      && !referenceDefinition.test(line) && hasVisibleText(line))
+    .map((line) => line.replace(container, "").trim());
+  const visible = visibleTextByLine(candidates);
+  const text = candidates
+    .filter((line, index) => line && !thematicBreak.test(line)
+      && !referenceDefinition.test(line) && hasVisibleText(visible[index]))
     .join("\n");
   return { text, hasOpaqueEvidence };
+}
+
+// Removes HTML tags and comments from each paragraph-sized run of lines and returns the
+// remaining text per line. A tag or comment that spans lines is removed as one token;
+// line count is preserved so the caller can check each original line.
+function visibleTextByLine(lines) {
+  const visible = new Array(lines.length).fill("");
+  let start = 0;
+  while (start < lines.length) {
+    if (!lines[start].trim()) {
+      start += 1;
+      continue;
+    }
+    let end = start;
+    while (end < lines.length && lines[end].trim()) end += 1;
+    stripHtmlTokens(lines.slice(start, end).join("\n")).split("\n")
+      .forEach((line, offset) => { visible[start + offset] = line; });
+    start = end;
+  }
+  return visible;
+}
+
+// A small scanner, not a regex: quoted attribute values may contain '>' and newlines.
+// Token text is replaced by its newlines so line numbers stay aligned.
+function stripHtmlTokens(source) {
+  let out = "";
+  let index = 0;
+  while (index < source.length) {
+    const end = source[index] === "<" ? readHtmlTokenEnd(source, index) : -1;
+    if (end < 0) {
+      out += source[index];
+      index += 1;
+    } else {
+      out += source.slice(index, end).replace(/[^\n]/gu, "");
+      index = end;
+    }
+  }
+  return out;
+}
+
+const HTML_NAME_AT = /[A-Za-z][A-Za-z0-9-]*/yu;
+const HTML_ATTRIBUTE_NAME_AT = /[A-Za-z_:][A-Za-z0-9_.:-]*/yu;
+const HTML_UNQUOTED_VALUE_AT = /[^\s"'=<>`]+/yu;
+const HTML_AUTOLINK_AT = /<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>/yu;
+const HTML_CLOSING_TAG_AT = /<\/[A-Za-z][A-Za-z0-9-]*[ \t\n\r\f]*>/yu;
+
+function matchAt(pattern, source, index) {
+  pattern.lastIndex = index;
+  const match = pattern.exec(source);
+  return match ? index + match[0].length : -1;
+}
+
+// Returns the index just past an HTML tag or comment starting at `start`, or -1 when the
+// text at `start` is literal text. Incomplete tags are literal, as in CommonMark.
+function readHtmlTokenEnd(source, start) {
+  if (source.startsWith("<!--", start)) {
+    const close = source.indexOf("-->", start + 4);
+    return close < 0 ? -1 : close + 3;
+  }
+  // <scheme:...> is an autolink, which is text, not a tag.
+  if (matchAt(HTML_AUTOLINK_AT, source, start) >= 0) return -1;
+  const closing = matchAt(HTML_CLOSING_TAG_AT, source, start);
+  if (closing >= 0) return closing;
+  let index = matchAt(HTML_NAME_AT, source, start + 1);
+  if (index < 0) return -1;
+  const skipSpace = (position) => {
+    let next = position;
+    while (next < source.length && /[ \t\n\r\f]/u.test(source[next])) next += 1;
+    return next;
+  };
+  for (;;) {
+    const afterSpace = skipSpace(index);
+    if (source[afterSpace] === ">") return afterSpace + 1;
+    if (source[afterSpace] === "/" && source[afterSpace + 1] === ">") return afterSpace + 2;
+    // Attributes need whitespace before them.
+    if (afterSpace === index) return -1;
+    const nameEnd = matchAt(HTML_ATTRIBUTE_NAME_AT, source, afterSpace);
+    if (nameEnd < 0) return -1;
+    index = nameEnd;
+    const equals = skipSpace(index);
+    if (source[equals] !== "=") continue;
+    const valueStart = skipSpace(equals + 1);
+    const quote = source[valueStart];
+    if (quote === "\"" || quote === "'") {
+      const close = source.indexOf(quote, valueStart + 1);
+      if (close < 0) return -1;
+      index = close + 1;
+    } else {
+      index = matchAt(HTML_UNQUOTED_VALUE_AT, source, valueStart);
+      if (index < 0) return -1;
+    }
+  }
 }
 
 export function readTopLevelSectionHeadings(markdown) {

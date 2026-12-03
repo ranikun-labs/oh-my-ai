@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { formatUsageObservationForF1, validateAiStatus, validateF1Report } from "./f1-report-advisory.mjs";
+import { formatUsageObservationForF1, readMarkdownEvidence, validateAiStatus, validateF1Report } from "./f1-report-advisory.mjs";
 import { matchSkillCandidatesWithStatus } from "./lib/routing-status.mjs";
 
 const validReport = `# F1 보고 구조 검사기
@@ -664,6 +664,34 @@ for (const definition of [
 const linkedSource = validateF1Report(withSourceSection(`- ${referenceUsage}\n\n${referenceDefinition}`));
 assert.equal(linkedSource.valid, true, linkedSource.errors.join("; "));
 console.log("f1 reference-style URL evidence fixtures passed");
+
+// Verification cells: emptiness is decided by visible text nodes after tokenizing HTML tags,
+// so quoted '>' inside attributes, multi-line tags, and autolinks are handled correctly.
+const emptyCellFixtures = [
+  ["quoted > in attribute of empty tag", '<span title="a>b"></span>'],
+  ["entity in attribute of empty tag", '<span title="a&gt;b"></span>'],
+  ["single-quoted > in attribute of empty tag", "<span title='a>b'></span>"],
+  ["multi-line opening tag without text", '<span\n  title="x">\n</span>'],
+  ["multi-line opening tag with > in quoted attribute", '<span\n  title="a>\nb"></span>'],
+  ["nbsp and void tags only", "<br>&nbsp;<hr>"],
+];
+for (const [label, cell] of emptyCellFixtures) {
+  assert.equal(readMarkdownEvidence(cell).text, "", `empty cell must stay empty: ${label}`);
+}
+const filledCellFixtures = [
+  ["text after quoted > in attribute", '<span title="a>b">x</span>'],
+  ["text after multi-line tag", '<span\n  title="x">\nevidence\n</span>'],
+  ["entity-escaped autolink", "&lt;https://ci.example.invalid/run/42&gt;"],
+  ["bare autolink", "<https://ci.example.invalid/run/42>"],
+];
+for (const [label, cell] of filledCellFixtures) {
+  assert.notEqual(readMarkdownEvidence(cell).text, "", `filled cell must count as evidence: ${label}`);
+}
+for (const cell of ["<https://ci.example.invalid/run/42>", "&lt;https://ci.example.invalid/run/42&gt;"]) {
+  const result = validateF1Report(validReport.replace(/CI: NOT_RUN[^\n]*/, `CI: PASS — ${cell}`));
+  assert.equal(result.valid, true, `autolink-only CI cell must be accepted: ${cell}: ${result.errors.join("; ")}`);
+}
+console.log(`f1 empty-cell tokenizer fixtures passed: ${emptyCellFixtures.length} empty + ${filledCellFixtures.length} filled + 2 CI autolink reports`);
 const ownerGateLine = "- Owner Gate: PENDING — Source Merge 승인은 별도다.";
 const visibleConflictingGateLines = [
   "- owner gate: BLOCKED — another decision",
