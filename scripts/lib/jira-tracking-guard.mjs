@@ -2,7 +2,7 @@
 // Pure decision functions. scripts/oh-my-ai.mjs wires them into `hook claude PreToolUse|PostToolUse`.
 // Scope: blocks untracked git push / gh pr create / create_session and incomplete Jira creates.
 // Not a Jira writer: hooks cannot call MCP tools, so PR links are handed back as an instruction.
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 
@@ -32,10 +32,11 @@ export const PRODUCT_FIELD_ID = "customfield_10108";
 export const COMPONENT_FIELD_ID = "customfield_10109";
 
 const DESCRIPTION_FACTS = [
-  ["Product", /\bProduct\s*[:：]\s*\S/iu],
-  ["Primary Repository", /\bPrimary\s+Repository\s*[:：]\s*\S/iu],
-  ["Area", /\bArea\s*[:：]\s*\S/iu],
-  ["AC", /(?:\bAC\b|Acceptance\s+Criteria)\s*[:：]\s*\S/iu],
+  // RPL-166 8차: the value must start on the same line. `\s*` let "Product:" + the next line satisfy the fact.
+  ["Product", /\bProduct[ \t]*[:：][ \t]*\S/iu],
+  ["Primary Repository", /\bPrimary[ \t]+Repository[ \t]*[:：][ \t]*\S/iu],
+  ["Area", /\bArea[ \t]*[:：][ \t]*\S/iu],
+  ["AC", /(?:\bAC\b|Acceptance[ \t]+Criteria)[ \t]*[:：][ \t]*\S/iu],
 ];
 
 const TICKET_CHOICE_HINT = "AskUserQuestion으로 티켓 선택을 물어라 (기존 RPL 이슈에 연결하거나 새 티켓 생성 중 하나를 사용자가 고르게 한다).";
@@ -166,6 +167,8 @@ function isAssignment(token) {
 }
 
 const HEAD_REF = "HEAD";
+// Marks "every local branch" in a target's branch list (push --all / --mirror).
+const ALL_BRANCHES = "*";
 // `git` global options that move the target repository. `-C` paths are relative to the previous `-C`.
 // `--git-dir` / `--work-tree` also resolve against the current target directory.
 // `git push` options that take a separate value: that value is not a remote or refspec.
@@ -186,14 +189,19 @@ function shellScript(args) {
 }
 
 // Branches a push writes: the destination of each refspec ("+src:dst", "dst", "refs/heads/dst"), or HEAD when none is named.
+// RPL-166 8차: `--all`, `--branches`, `--mirror` push every local branch, not only HEAD. Each is judged on its own.
+const PUSH_ALL_FLAGS = new Set(["--all", "--branches", "--mirror"]);
 function pushBranches(args) {
   const positional = [];
+  let all = false;
   for (let k = 0; k < args.length; k += 1) {
     const token = args[k];
     if (PUSH_OPTS_WITH_VALUE.has(token)) { k += 1; continue; }
+    if (PUSH_ALL_FLAGS.has(token)) { all = true; continue; }
     if (token.startsWith("-")) continue;
     positional.push(token);
   }
+  if (all) return [ALL_BRANCHES];
   const refspecs = positional.slice(1); // positional[0] is the remote
   if (!refspecs.length) return [HEAD_REF];
   return refspecs.map(spec => {
@@ -272,7 +280,8 @@ function ghPrCreateHead(args) {
     if (token.startsWith("-")) continue;
     positional.push(token);
   }
-  if (positional[0] !== "pr" || positional[1] !== "create") return null;
+  // `gh pr new` is gh's alias of `gh pr create` (RPL-166 8차).
+  if (positional[0] !== "pr" || (positional[1] !== "create" && positional[1] !== "new")) return null;
   return {
     head: head ? head.slice(head.lastIndexOf(":") + 1) : null, // "owner:branch" -> "branch"
     repo,
@@ -503,7 +512,33 @@ export function resolveGuardContext(target, options = {}) {
   const optedIn = typeof options.optedIn === "boolean"
     ? options.optedIn
     : (bare ? true : isJiraTrackingOptedIn(where));
-  return { where, optedIn, headBranch, originSlug };
+  const wantsAll = Array.isArray(target.branches) && target.branches.includes(ALL_BRANCHES);
+  const listed = wantsAll && gitDir ? gitQuery([...gitDirArg, "for-each-ref", "--format=%(refname:short)", "refs/heads"], where) : null;
+  const localBranches = listed === null ? null : listed.split(/\r?\n/u).map(name => name.trim()).filter(Boolean);
+  return { where, optedIn, headBranch, originSlug, localBranches };
+}
+
+// RPL-166 8차 (Codex review): `gh -R <owner/repo>` naming another repository is judged by that repository's own marker when its
+// local checkout sits beside the cwd repository. The branch context stays the cwd's (the branch gh pushes).
+function findCheckoutBySlug(slug, repoRoot) {
+  const parent = path.dirname(repoRoot);
+  let siblings = [];
+  try { siblings = readdirSync(parent).slice(0, 64).map(name => path.join(parent, name)); } catch { siblings = []; }
+  for (const dir of [repoRoot, ...siblings]) {
+    if (!existsSync(path.join(dir, ".git"))) continue;
+    if (slugFromRemoteUrl(gitQuery(["-C", dir, "remote", "get-url", "origin"], dir)) === slug) return dir;
+  }
+  return null;
+}
+
+function resolveCallContext(target, options = {}) {
+  const ctx = resolveGuardContext(target, options);
+  if (typeof options.optedIn === "boolean" || target.action !== "gh pr create" || target.repo === null) return ctx;
+  const slug = slugFromGhRepoFlag(target.repo);
+  if (!slug || sameRepo(slug, ctx.originSlug)) return ctx;
+  const checkout = findCheckoutBySlug(slug, ctx.where);
+  if (checkout === null) return ctx; // not found beside the cwd: the cwd's own marker decides (residual, see PR body)
+  return { ...ctx, optedIn: resolveGuardContext({ cwd: checkout, gitDir: null, workTree: null }, {}).optedIn };
 }
 
 // Two repository identities are the same only when both are known and equal. An unresolved side never matches anything,
@@ -521,7 +556,11 @@ function contextBranches(ctx, target) {
     const foreign = target.repo !== null && !sameRepo(slugFromGhRepoFlag(target.repo), ctx.originSlug);
     return [foreign ? "" : ctx.headBranch];
   }
-  return target.branches.map(branch => (branch === HEAD_REF ? ctx.headBranch : branch));
+  return target.branches.flatMap(branch => {
+    // Unknown branch list (no local refs readable) is "" so the call is blocked rather than passed.
+    if (branch === ALL_BRANCHES) return ctx.localBranches?.length ? ctx.localBranches : [""];
+    return [branch === HEAD_REF ? ctx.headBranch : branch];
+  });
 }
 
 function deny(reason) {
@@ -536,8 +575,9 @@ function deny(reason) {
 
 function isFilled(value) {
   if (Array.isArray(value)) return value.length > 0;
-  if (typeof value === "number") return true;
-  if (value && typeof value === "object") return isFilled(value.id) || isFilled(value.value);
+  if (typeof value === "number") return Number.isFinite(value);
+  // RPL-166 8차: a select field is satisfied by its option id only; a label alone (value) is not a filled field.
+  if (value && typeof value === "object") return isFilled(value.id);
   return typeof value === "string" && value.trim().length > 0;
 }
 
@@ -548,6 +588,9 @@ export function evaluateJiraCreateArgs(args) {
   const hasField = fieldId => isFilled(fields[fieldId]);
   if (!hasField(PRODUCT_FIELD_ID)) missing.push(`Product(Target) 필드(${PRODUCT_FIELD_ID})`);
   if (!hasField(COMPONENT_FIELD_ID)) missing.push(`Component(Target) 필드(${COMPONENT_FIELD_ID})`);
+  for (const [name, value] of [["summary", args?.summary], ["projectKey", args?.projectKey], ["issueType", args?.issueType]]) {
+    if (!isFilled(value)) missing.push(`${name} 값`);
+  }
   const description = String(args?.description ?? "");
   for (const [label, pattern] of DESCRIPTION_FACTS) {
     if (!pattern.test(description)) missing.push(`Description의 "${label}"`);
@@ -586,8 +629,10 @@ export function evaluatePreToolUse(event, options = {}) {
 
 // A key written in the command text can be attributed to a guarded call only when the command line has exactly one.
 // With several, the text may name another call's branch or repository, so each call must carry its own key in its branch.
+// RPL-166 8차: a command-line key also cannot clear `--all`/`--mirror` or a multi-refspec push (several refs, one key).
 function attributableCommandKeys(command, targets) {
-  return targets.length === 1 ? findRplKeys(command) : new Set();
+  const single = targets.length === 1 && targets[0].branches.length === 1 && targets[0].branches[0] !== ALL_BRANCHES;
+  return single ? findRplKeys(command) : new Set();
 }
 
 // RPL-166 review: each guarded call is judged in the repository it targets (its marker, its branch and its key), not the hook cwd.
@@ -606,7 +651,7 @@ function evaluateBashCommand(event, input, options) {
       const cause = target.reason ?? "GIT_DIR·GIT_WORK_TREE·-C·--git-dir 값이 셸 확장(`$`, `~`)이거나, export·source로 같은 명령 줄에서 환경이 바뀌었거나, 추적 대상이 아닌 GIT_* 변수가 지정됨";
       return deny(`대상 저장소를 확인할 수 없어 차단합니다 (RPL-166): ${target.action}. 원인: ${cause}. 대상을 확정할 수 있게 리터럴 경로로 다시 실행하세요. 예) \`git -C <절대경로> push origin <브랜치>\` 또는 \`gh -R <owner/repo> pr create ...\` (cd·pushd·subshell 대신 -C, 명령 이름과 서브커맨드는 리터럴로).`);
     }
-    const ctx = resolveGuardContext(target, options);
+    const ctx = resolveCallContext(target, options);
     if (!ctx.optedIn) continue;
     if (commandKeys.size) continue;
     const missing = contextBranches(ctx, target).filter(branch => !findRplKeys(branch).size);
@@ -684,11 +729,16 @@ export function evaluatePostToolUse(event, options = {}) {
       additionalContext: "[HARNESS:jira-tracking] PR 생성 대상 저장소를 확정할 수 없어(셸 확장·환경변수 변경) 이번 PR을 기록하지 않았습니다. 추측하지 말고 gh pr view로 생성 저장소를 확인한 뒤 Jira에 기록하세요.",
     };
   }
-  const ctx = resolveGuardContext(target, options);
+  const ctx = resolveCallContext(target, options);
   if (!ctx.optedIn) return null;
   const response = event.tool_response && typeof event.tool_response === "object" ? event.tool_response : {};
   if (response.is_error === true || response.interrupted === true) return null;
   const stdout = typeof event.tool_response === "string" ? event.tool_response : String(response.stdout ?? "");
+  const stderr = typeof response.stderr === "string" ? response.stderr : "";
+  // RPL-166 8차: gh reports an existing PR with "already exists"; its URL is not one this call created.
+  if (/already exists/iu.test(`${stdout}\n${stderr}`)) {
+    return { additionalContext: "[HARNESS:jira-tracking] gh가 이미 존재하는 PR을 안내했습니다(already exists). 이번 호출이 만든 PR이 아니므로 기록하지 않았습니다. gh pr view로 확인하세요." };
+  }
   const prUrl = createdPrUrl(stdout);
   if (!prUrl) return null;
 
