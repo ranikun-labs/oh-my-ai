@@ -96,9 +96,13 @@ await ok("TH-PL-002 an unconfirmed catalog is not re-sent by a plain rerun; afte
   summary = await publish(file, subject, connector);
   assert.equal(connector.calls.detail, 0, "the detail page is never re-created");
   assert.equal(connector.calls.catalog, 1, "exactly one approved rewrite");
+  assert.equal(summary.status, "UNVERIFIED", "a rewritten step is not DONE before its settled audit (RPL-197 round 9)");
+  assert.match(summary.text, /재작성 승인 기록: catalog/);
+  const settleAfter = Date.parse(ledger.loadRun(file, subject).steps.catalog.settle_after);
+  await ledger.reconcileStep(file, subject, "catalog", { connector, now: settleAfter + 1 });
+  summary = ledger.summarize(ledger.loadRun(file, subject));
   assert.equal(summary.status, "DONE");
   assert.deepEqual(summary.failed, []);
-  assert.match(summary.text, /재작성 승인 기록: catalog/);
 });
 
 await ok("TH-PL-003 ambiguous write is dispatched_unconfirmed; reconcile by marker, never a blind retry", async () => {
@@ -119,17 +123,20 @@ await ok("TH-PL-003 ambiguous write is dispatched_unconfirmed; reconcile by mark
 await ok("TH-PL-004 a second, different detail id for the same subject is refused", () => {
   const file = path.join(tmp, "c.json");
   ledger.loadRun(file, subject, { steps: ["detail", "catalog"] });
-  ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001" });
-  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "done", ref: "910002" }), /duplicate/i);
-  ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001" }); // idempotent same id
+  ledger.claimStep(file, subject, "detail", { owner: "x" });
+  ledger.recordStep(file, subject, "detail", { epoch: 1, owner: "x", status: "done", ref: "910001", verified: true });
+  assert.throws(() => ledger.recordStep(file, subject, "detail", { epoch: 1, status: "done", ref: "910002" }), /duplicate/i);
+  ledger.recordStep(file, subject, "detail", { epoch: 1, status: "done", ref: "910001" }); // idempotent same id
 });
 
 await ok("TH-PL-005 optional steps can be skipped; skipped is not a failure", () => {
   const file = path.join(tmp, "d.json");
   ledger.loadRun(file, subject, { steps: ["detail", "catalog", "jira_link"] });
-  ledger.recordStep(file, subject, "detail", { status: "done", ref: "1", verified: true });
-  ledger.recordStep(file, subject, "catalog", { status: "done", ref: "2", verified: true });
-  ledger.recordStep(file, subject, "jira_link", { status: "skipped", note: "no existing Primary issue" });
+  ledger.claimStep(file, subject, "detail", { owner: "x" });
+  ledger.recordStep(file, subject, "detail", { epoch: 1, owner: "x", status: "done", ref: "1", verified: true });
+  ledger.claimStep(file, subject, "catalog", { owner: "x" });
+  ledger.recordStep(file, subject, "catalog", { epoch: 1, owner: "x", status: "done", ref: "2", verified: true });
+  ledger.recordStep(file, subject, "jira_link", { epoch: 0, status: "skipped", note: "no existing Primary issue" });
   assert.equal(ledger.summarize(ledger.loadRun(file, subject)).status, "DONE");
 });
 
@@ -137,8 +144,10 @@ await ok("TH-PL-006 CLI records, plans and reports with exit codes", () => {
   const env = { ...process.env, XDG_STATE_HOME: path.join(tmp, "state") };
   const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", env });
   assert.equal(run("begin", "--subject", subject, "--steps", "detail,catalog").status, 0);
-  assert.equal(run("record", "--subject", subject, "--step", "detail", "--status", "done", "--ref", "910001", "--verified").status, 0);
-  assert.equal(run("record", "--subject", subject, "--step", "catalog", "--status", "failed", "--error", "timeout").status, 0);
+  assert.equal(run("claim", "--subject", subject, "--step", "detail", "--owner", "cli").status, 0);
+  assert.equal(run("record", "--subject", subject, "--step", "detail", "--epoch", "1", "--status", "done", "--ref", "910001", "--verified", "--owner", "cli").status, 0);
+  assert.equal(run("claim", "--subject", subject, "--step", "catalog", "--owner", "cli").status, 0);
+  assert.equal(run("record", "--subject", subject, "--step", "catalog", "--epoch", "1", "--status", "failed", "--error", "timeout", "--owner", "cli").status, 0);
   let res = run("plan", "--subject", subject);
   assert.equal(res.status, 0);
   assert.match(res.stdout, /catalog/);
@@ -147,7 +156,7 @@ await ok("TH-PL-006 CLI records, plans and reports with exit codes", () => {
   assert.equal(res.status, 3); // PARTIAL
   assert.match(res.stdout, /PARTIAL/);
   assert.match(res.stdout, /실패 단계: catalog/);
-  res = run("record", "--subject", subject, "--step", "detail", "--status", "done", "--ref", "999");
+  res = run("record", "--subject", subject, "--step", "detail", "--epoch", "1", "--status", "done", "--ref", "999");
   assert.notEqual(res.status, 0);
   res = run("claim", "--subject", subject, "--step", "catalog", "--owner", "cli");
   assert.equal(res.status, 0);
@@ -155,7 +164,7 @@ await ok("TH-PL-006 CLI records, plans and reports with exit codes", () => {
   assert.match(res.stdout, /write deadline: /);
   assert.equal(run("heartbeat", "--subject", subject, "--step", "catalog", "--owner", "cli").status, 0);
   assert.notEqual(run("heartbeat", "--subject", subject, "--step", "catalog", "--owner", "other").status, 0);
-  assert.equal(run("record", "--subject", subject, "--step", "catalog", "--status", "done", "--ref", "row-1", "--verified", "--owner", "cli").status, 0);
+  assert.equal(run("record", "--subject", subject, "--step", "catalog", "--epoch", "2", "--status", "done", "--ref", "row-1", "--verified", "--owner", "cli").status, 0);
   assert.equal(run("report", "--subject", subject).status, 0);
 });
 
@@ -168,9 +177,11 @@ await ok("TH-PL-007 corrupt ledger is reported, never silently reset to a fresh 
 await ok("TH-PL-008 a new run starts only after the previous one is DONE", () => {
   const file = path.join(tmp, "f.json");
   ledger.loadRun(file, subject, { steps: ["detail", "catalog"] });
-  ledger.recordStep(file, subject, "detail", { status: "done", ref: "1", verified: true });
+  ledger.claimStep(file, subject, "detail", { owner: "x" });
+  ledger.recordStep(file, subject, "detail", { epoch: 1, owner: "x", status: "done", ref: "1", verified: true });
   assert.throws(() => ledger.loadRun(file, subject, { steps: ["detail", "catalog"], fresh: true }), /resume/);
-  ledger.recordStep(file, subject, "catalog", { status: "done", ref: "2", verified: true });
+  ledger.claimStep(file, subject, "catalog", { owner: "x" });
+  ledger.recordStep(file, subject, "catalog", { epoch: 1, owner: "x", status: "done", ref: "2", verified: true });
   const next = ledger.loadRun(file, subject, { steps: ["detail"], fresh: true });
   assert.equal(next.steps.detail.status, "pending");
 });
@@ -179,18 +190,19 @@ await ok("TH-PL-009 crash after a successful remote write never re-creates the d
   const file = path.join(tmp, "g.json");
   ledger.loadRun(file, subject, { steps: ["detail", "catalog"] });
   const sessionA = fakeRemote();
-  const { key } = ledger.claimStep(file, subject, "detail", { owner: "session-a" }); // durable intent before the write
+  const { key, epoch } = ledger.claimStep(file, subject, "detail", { owner: "session-a" }); // durable intent before the write
+  ledger.dispatchStep(file, subject, "detail", { epoch, owner: "session-a" }); // the write is dispatched before it is sent
   await sessionA.write(key); // remote success ...
-  // ... process dies here, before recordStep.
+  // ... process dies here, before the result is recorded.
   const rerun = fakeRemote();
   await publish(file, subject, rerun);
-  assert.equal(rerun.calls.detail, 0, "an interrupted claimed write must be reconciled, not repeated");
+  assert.equal(rerun.calls.detail, 0, "an interrupted dispatched write must be reconciled, not repeated");
   assert.equal(ledger.nextSteps(ledger.loadRun(file, subject))[0].action, "reconcile");
-  // While session-a's claim is live, nobody else may record it, even with evidence.
-  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001", owner: "session-b", reconciled: "reread found 910001" }), /live claim/);
-  const afterLease = Date.now() + 2 * ledger.CLAIM_LEASE_MS;
-  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001", owner: "session-b", now: afterLease }), /reread|reconcil/);
-  ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001", owner: "session-b", reconciled: "reread by title found 910001", now: afterLease });
+  assert.throws(() => ledger.claimStep(file, subject, "detail", { owner: "session-b" }), /dispatched/, "a dispatched write is never reclaimed");
+  // Reconcile by marker finds session-a's page: the step becomes done and verified, and nothing is written again.
+  const reconciled = await ledger.reconcileStep(file, subject, "detail", { connector: sessionA });
+  assert.equal(reconciled.status, "done");
+  assert.equal(reconciled.verified, true);
   assert.equal(ledger.nextSteps(ledger.loadRun(file, subject))[0].name, "catalog");
 });
 
@@ -216,9 +228,9 @@ await ok("TH-PL-011 an unconfirmed write reopens only by a human-approved rewrit
   const hanging = { findByMarker: async () => [], write: () => new Promise(() => {}) };
   const a = await ledger.publishStep(file, subject, "detail", { owner: "x", connector: hanging, writeTimeoutMs: 50, marginMs: 50 });
   assert.equal(a.status, "dispatched_unconfirmed");
-  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "failed", error: "retry" }), /dispatched_unconfirmed|reconcil|rewrite/i);
+  assert.throws(() => ledger.recordStep(file, subject, "detail", { epoch: 1, status: "failed", error: "retry" }), /dispatched_unconfirmed|reconcil|rewrite/i);
   assert.throws(() => ledger.claimStep(file, subject, "detail", { owner: "x" }), /rewrite/);
-  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "failed", reconciled: "reread by title: no page exists" }), /rewrite|reconcil/i);
+  assert.throws(() => ledger.recordStep(file, subject, "detail", { epoch: 1, status: "failed", reconciled: "reread by title: no page exists" }), /rewrite|reconcil/i);
   const r = await ledger.reconcileStep(file, subject, "detail", { connector: { findByMarker: async () => [] } });
   assert.equal(r.status, "dispatched_unconfirmed", "a stale or empty reread never reopens a dispatched write");
   assert.throws(() => ledger.claimStep(file, subject, "detail", { owner: "x" }), /rewrite/);
@@ -230,9 +242,10 @@ await ok("TH-PL-011 an unconfirmed write reopens only by a human-approved rewrit
 await ok("TH-PL-012 an empty ref never erases a recorded id; done needs an id (Codex MAJOR)", () => {
   const file = path.join(tmp, "i.json");
   ledger.loadRun(file, subject, { steps: ["detail"] });
-  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "done", ref: "" }), /ref/i);
-  ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001" });
-  ledger.recordStep(file, subject, "detail", { status: "done", ref: "" });
+  ledger.claimStep(file, subject, "detail", { owner: "x" });
+  assert.throws(() => ledger.recordStep(file, subject, "detail", { epoch: 1, owner: "x", status: "done", ref: "" }), /ref/i);
+  ledger.recordStep(file, subject, "detail", { epoch: 1, owner: "x", status: "done", ref: "910001", verified: true });
+  ledger.recordStep(file, subject, "detail", { epoch: 1, status: "done", ref: "" });
   assert.equal(ledger.loadRun(file, subject).steps.detail.ref, "910001");
 });
 
@@ -245,12 +258,13 @@ await ok("TH-PL-013 a live claim cannot be reopened by another session, whatever
   const { key } = ledger.claimStep(file, subject, "detail", { owner: "A", now: t0 }); // A claims, then pauses before writing
   // B rereads the remote side, finds nothing yet, and tries to reopen and take the step.
   assert.throws(
-    () => ledger.recordStep(file, subject, "detail", { status: "failed", owner: "B", reconciled: "reread: no page", now: t0 + 60_000 }),
+    () => ledger.recordStep(file, subject, "detail", { epoch: 1, status: "failed", owner: "B", reconciled: "reread: no page", now: t0 + 60_000 }),
     /live claim|active/i,
   );
   assert.throws(() => ledger.claimStep(file, subject, "detail", { owner: "B", now: t0 + 60_000 }), /claimed by A/);
-  await a.write(key); // A resumes and writes
-  ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001", owner: "A", now: t0 + 90_000 });
+  ledger.dispatchStep(file, subject, "detail", { epoch: 1, owner: "A", now: t0 + 80_000 }); // A resumes, dispatches, writes
+  await a.write(key);
+  ledger.recordStep(file, subject, "detail", { epoch: 1, status: "done", ref: "910001", owner: "A", now: t0 + 90_000 });
   assert.equal(a.calls.detail + b.calls.detail, 1, "only one detail page may be created");
 });
 
@@ -261,13 +275,13 @@ await ok("TH-PL-014 a heartbeat keeps the claim alive; only a proven-expired cla
   ledger.loadRun(file, subject, { steps: ["detail"] });
   ledger.claimStep(file, subject, "detail", { owner: "A", now: t0 });
   ledger.heartbeat(file, subject, "detail", { owner: "A", now: t0 + lease - 1000 }); // still writing
-  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "failed", owner: "B", reconciled: "reread: no page", now: t0 + lease + 1000 }), /live claim|active/i);
+  assert.throws(() => ledger.recordStep(file, subject, "detail", { epoch: 1, status: "failed", owner: "B", reconciled: "reread: no page", now: t0 + lease + 1000 }), /live claim|active/i);
   const expired = t0 + 2 * lease + 1000;
-  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "failed", owner: "B", now: expired }), /reread|reconcil/i);
-  ledger.recordStep(file, subject, "detail", { status: "failed", owner: "B", reconciled: "reread by title: no page", now: expired });
+  assert.throws(() => ledger.recordStep(file, subject, "detail", { epoch: 1, status: "failed", owner: "B", now: expired }), /reread|reconcil/i);
+  ledger.recordStep(file, subject, "detail", { epoch: 1, status: "failed", owner: "B", reconciled: "reread by title: no page", now: expired });
   ledger.claimStep(file, subject, "detail", { owner: "B", now: expired + 1000 });
   // A wakes up late: its claim was lost, so it must not record over B.
-  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "done", ref: "910009", owner: "A", now: expired + 2000 }), /claim/i);
+  assert.throws(() => ledger.recordStep(file, subject, "detail", { epoch: 1, status: "done", ref: "910009", verified: true, owner: "A", now: expired + 2000 }), /claim/i);
   assert.throws(() => ledger.heartbeat(file, subject, "detail", { owner: "A", now: expired + 2000 }), /claim/i);
 });
 
@@ -361,21 +375,26 @@ await ok("TH-PL-017 timing invariant: writeTimeoutMs + margin must stay below th
 await ok("TH-PL-018 a done step without readback verification is UNVERIFIED, not DONE; CLI report exits 6", () => {
   const file = path.join(tmp, "p18.json");
   ledger.loadRun(file, subject, { steps: ["detail"] });
-  ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001" });
+  ledger.claimStep(file, subject, "detail", { owner: "x" });
+  ledger.dispatchStep(file, subject, "detail", { epoch: 1, owner: "x" });
+  ledger.recordStep(file, subject, "detail", { epoch: 1, owner: "x", status: "done", ref: "910001" });
   let summary = ledger.summarize(ledger.loadRun(file, subject));
   assert.equal(summary.status, "UNVERIFIED");
   assert.deepEqual(summary.unverified, ["detail"]);
-  ledger.recordStep(file, subject, "detail", { status: "done", ref: "910001", verified: true });
+  // Readback by marker is the audit of the done step: exactly its page verifies it.
+  ledger.reconcileWithLookup(file, subject, "detail", { epoch: 1, ids: ["910001"] });
   assert.equal(ledger.summarize(ledger.loadRun(file, subject)).status, "DONE");
 
   const env = { ...process.env, XDG_STATE_HOME: path.join(tmp, "state-18") };
   const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", env });
   assert.equal(run("begin", "--subject", subject, "--steps", "detail").status, 0);
-  assert.equal(run("record", "--subject", subject, "--step", "detail", "--status", "done", "--ref", "910001").status, 0);
+  assert.equal(run("claim", "--subject", subject, "--step", "detail", "--owner", "cli").status, 0);
+  assert.equal(run("dispatch", "--subject", subject, "--step", "detail", "--epoch", "1", "--owner", "cli").status, 0);
+  assert.equal(run("record", "--subject", subject, "--step", "detail", "--epoch", "1", "--status", "done", "--ref", "910001", "--owner", "cli").status, 0);
   const res = run("report", "--subject", subject);
   assert.equal(res.status, 6);
   assert.match(res.stdout, /UNVERIFIED/);
-  assert.equal(run("record", "--subject", subject, "--step", "detail", "--status", "done", "--ref", "910001", "--verified").status, 0);
+  assert.equal(run("reconcile", "--subject", subject, "--step", "detail", "--epoch", "1", "--found", "910001").status, 0);
   assert.equal(run("report", "--subject", subject).status, 0);
 });
 
@@ -541,6 +560,110 @@ await ok("TH-PL-019 CLI: a stale reconcile is refused, a two-page lookup reports
   assert.equal(report.status, 7);
   assert.match(report.stdout, /DUPLICATE/);
   assert.match(report.stdout, /910001, 910002/);
+});
+
+// --- RPL-197 round 9: the CLI goes through the same transitions as the library (C1–C5) ---
+// Every call spawns the real CLI; OH_MY_AI_LEDGER_NOW_MS moves its clock past the 15-minute lease.
+const T9 = Date.parse("2026-12-02T00:00:00Z");
+const MIN = 60 * 1000;
+const cliAt = (state) => (ms, ...args) => spawnSync(process.execPath, [cli, ...args], {
+  encoding: "utf8",
+  env: { ...process.env, XDG_STATE_HOME: state, OH_MY_AI_LEDGER_NOW_MS: String(ms) },
+});
+
+await ok("C1 Codex scenario: a stalled claim that wakes after another run published cannot dispatch; a late page is DUPLICATE, never DONE", () => {
+  const S = cliAt(path.join(tmp, "state-c1"));
+  assert.equal(S(T9, "begin", "--subject", subject, "--steps", "detail").status, 0);
+  const a = S(T9, "claim", "--subject", subject, "--step", "detail", "--owner", "A");
+  assert.equal(a.status, 0);
+  assert.match(a.stdout, /epoch: 1/);
+  const late = T9 + 16 * MIN; // A's lease has run out; A is stalled
+  assert.equal(S(late, "reconcile", "--subject", subject, "--step", "detail", "--epoch", "1", "--found", "none").status, 0, "expired claim, nothing found: reopenable");
+  const b = S(late, "claim", "--subject", subject, "--step", "detail", "--owner", "B");
+  assert.equal(b.status, 0);
+  assert.match(b.stdout, /epoch: 2/);
+  assert.equal(S(late, "dispatch", "--subject", subject, "--step", "detail", "--epoch", "2", "--owner", "B").status, 0, "B may write (P2)");
+  assert.equal(S(late, "record", "--subject", subject, "--step", "detail", "--epoch", "2", "--status", "done", "--ref", "P2", "--verified", "--owner", "B").status, 0);
+  const aLate = S(late + 1000, "dispatch", "--subject", subject, "--step", "detail", "--epoch", "1", "--owner", "A");
+  assert.notEqual(aLate.status, 0, "A's stale epoch must not dispatch, so A must not write");
+  assert.match(aLate.stderr, /STALE/);
+  // A misbehaves and writes P1 anyway; the audit by marker sees both pages.
+  assert.equal(S(late + 2000, "reconcile", "--subject", subject, "--step", "detail", "--epoch", "2", "--found", "P1,P2").status, 0);
+  const report = S(late + 3000, "report", "--subject", subject);
+  assert.equal(report.status, 7, report.stdout);
+  assert.match(report.stdout, /DUPLICATE/);
+  assert.match(report.stdout, /P1, P2/);
+  assert.doesNotMatch(report.stdout, /Tech Hive 게시 결과: DONE/);
+});
+
+await ok("C2 record needs --epoch (exit 2); a stale epoch is refused (exit 1) and changes nothing", () => {
+  const S = cliAt(path.join(tmp, "state-c2"));
+  S(T9, "begin", "--subject", subject, "--steps", "detail");
+  S(T9, "claim", "--subject", subject, "--step", "detail", "--owner", "A");
+  const noEpoch = S(T9, "record", "--subject", subject, "--step", "detail", "--status", "failed", "--owner", "A");
+  assert.equal(noEpoch.status, 2, "record without --epoch is a usage error");
+  const stale = S(T9, "record", "--subject", subject, "--step", "detail", "--epoch", "5", "--status", "failed", "--owner", "A");
+  assert.equal(stale.status, 1);
+  assert.match(stale.stderr, /STALE/);
+  const report = S(T9, "report", "--subject", subject);
+  assert.match(report.stdout, /detail: claimed epoch 1 owner A/, "the claim is untouched");
+});
+
+await ok("C3 after dispatch neither another owner nor time reopens the step; only a human-approved rewrite does", () => {
+  const S = cliAt(path.join(tmp, "state-c3"));
+  S(T9, "begin", "--subject", subject, "--steps", "detail");
+  assert.equal(S(T9, "claim", "--subject", subject, "--step", "detail", "--owner", "A").status, 0);
+  assert.equal(S(T9, "dispatch", "--subject", subject, "--step", "detail", "--epoch", "1", "--owner", "A").status, 0);
+  const hour = T9 + 60 * MIN;
+  assert.notEqual(S(hour, "claim", "--subject", subject, "--step", "detail", "--owner", "B").status, 0, "dispatched is never claimable by time");
+  assert.equal(S(hour, "reconcile", "--subject", subject, "--step", "detail", "--epoch", "1", "--found", "none").status, 0);
+  assert.notEqual(S(hour, "claim", "--subject", subject, "--step", "detail", "--owner", "B").status, 0, "dispatched_unconfirmed is not claimable either");
+  assert.equal(S(hour, "rewrite", "--subject", subject, "--step", "detail", "--evidence", "reread: no page", "--approved-by", "owner").status, 0);
+  const reopened = S(hour, "claim", "--subject", subject, "--step", "detail", "--owner", "B");
+  assert.equal(reopened.status, 0);
+  assert.match(reopened.stdout, /epoch: 3/, "the rewrite bumps the epoch once and the new claim once more");
+});
+
+await ok("C4 (F2) a rewritten step is UNVERIFIED until a settled audit; a late original page then makes DUPLICATE", () => {
+  const settle = T9 + 10 * MIN; // dispatched_at (T9) + write timeout (5 min) + margin (5 min)
+  const prepare = (state) => {
+    const S = cliAt(state);
+    S(T9, "begin", "--subject", subject, "--steps", "detail");
+    S(T9, "claim", "--subject", subject, "--step", "detail", "--owner", "A");
+    S(T9, "dispatch", "--subject", subject, "--step", "detail", "--epoch", "1", "--owner", "A");
+    assert.equal(S(T9, "record", "--subject", subject, "--step", "detail", "--epoch", "1", "--status", "unconfirmed", "--owner", "A").status, 0);
+    assert.equal(S(T9 + 1000, "rewrite", "--subject", subject, "--step", "detail", "--evidence", "reread: no page", "--approved-by", "owner").status, 0);
+    const claimB = S(T9 + MIN, "claim", "--subject", subject, "--step", "detail", "--owner", "B");
+    assert.equal(claimB.status, 0);
+    const epoch = Number(/epoch: (\d+)/.exec(claimB.stdout)[1]); // rewrite bumped once, this claim once more
+    assert.equal(S(T9 + MIN, "dispatch", "--subject", subject, "--step", "detail", "--epoch", String(epoch), "--owner", "B").status, 0);
+    assert.equal(S(T9 + MIN + 1000, "record", "--subject", subject, "--step", "detail", "--epoch", String(epoch), "--status", "done", "--ref", "P2", "--verified", "--owner", "B").status, 0);
+    return { S, epoch: String(epoch) };
+  };
+  const { S: S1, epoch: e1 } = prepare(path.join(tmp, "state-c4a"));
+  const early = S1(T9 + 2 * MIN, "report", "--subject", subject);
+  assert.equal(early.status, 6, "rewritten and not yet settled: UNVERIFIED, not DONE");
+  assert.match(early.stdout, /재작성 승인 기록: detail/);
+  assert.equal(S1(settle + MIN, "reconcile", "--subject", subject, "--step", "detail", "--epoch", e1, "--found", "P1,P2").status, 0);
+  assert.equal(S1(settle + MIN, "report", "--subject", subject).status, 7, "the late original page is a DUPLICATE");
+
+  const { S: S2, epoch: e2 } = prepare(path.join(tmp, "state-c4b"));
+  assert.equal(S2(T9 + 2 * MIN, "reconcile", "--subject", subject, "--step", "detail", "--epoch", e2, "--found", "P2").status, 0);
+  assert.equal(S2(T9 + 2 * MIN, "report", "--subject", subject).status, 6, "an audit before settle_after does not settle");
+  assert.equal(S2(settle + MIN, "reconcile", "--subject", subject, "--step", "detail", "--epoch", e2, "--found", "P2").status, 0);
+  assert.equal(S2(settle + MIN, "report", "--subject", subject).status, 0, "settled audit with exactly one page is DONE");
+});
+
+await ok("C5 a dispatched write can never be recorded as failed (exit 1, nothing changes)", () => {
+  const S = cliAt(path.join(tmp, "state-c5"));
+  S(T9, "begin", "--subject", subject, "--steps", "detail");
+  S(T9, "claim", "--subject", subject, "--step", "detail", "--owner", "A");
+  S(T9, "dispatch", "--subject", subject, "--step", "detail", "--epoch", "1", "--owner", "A");
+  const res = S(T9, "record", "--subject", subject, "--step", "detail", "--epoch", "1", "--status", "failed", "--error", "timeout", "--owner", "A");
+  assert.equal(res.status, 1);
+  const report = S(T9, "report", "--subject", subject);
+  assert.equal(report.status, 6, "still dispatched, so UNVERIFIED");
+  assert.doesNotMatch(report.stdout, /실패 단계/);
 });
 
 console.log(`tech-hive publish ledger: ${passed} PASS (fake connector; real Confluence/Jira writes NOT_RUN)`);

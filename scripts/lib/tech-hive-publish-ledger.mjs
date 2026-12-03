@@ -1,10 +1,13 @@
-// RPL-197: per-subject step ledger for Tech Hive publication (round 8 model).
+// RPL-197: per-subject step ledger for Tech Hive publication (round 9 model).
 // Invariants:
 //  D1  at most ONE automatic remote write per idempotency key. Once a write is
 //      dispatched, no code path here writes that key again; resume = marker lookup.
-//  D2  per-step epoch fencing. Every claim bumps the epoch; every result of remote I/O
-//      is a compare-and-set on the epoch it started with. A stale result is discarded (STALE).
+//  D2  per-step epoch fencing. Every claim bumps the epoch; every change that follows remote I/O
+//      (dispatch, record, reconcile, audit) is a compare-and-set on the epoch the caller holds.
+//      A stale epoch changes nothing and is reported as STALE.
 //  D3  success is decided only by a marker lookup that returns exactly the recorded page.
+//  T   one transition table (RULES for remote-result transitions, MANUAL for the CLI `record`).
+//      publishStep and the CLI both change a step only through advance(), so neither can skip it.
 // Remote writes go through a connector passed in by the caller (findByMarker / write);
 // this module never calls Confluence or Jira itself.
 import crypto from "node:crypto";
@@ -13,7 +16,6 @@ import path from "node:path";
 
 const MODEL = 2; // runs with this model carry epochs; older runs are refused for claims
 export const STATUSES = new Set(["pending", "claimed", "dispatched", "dispatched_unconfirmed", "done", "duplicate", "failed", "skipped"]);
-const MANUAL_STATUSES = new Set(["pending", "done", "failed", "skipped"]); // what `record` may set by hand
 const LEGACY_STATUS = { in_progress: "claimed", unknown: "dispatched_unconfirmed" };
 const UNCONFIRMED = ["dispatched", "dispatched_unconfirmed"];
 const UNRESOLVED = ["claimed", "dispatched", "dispatched_unconfirmed"];
@@ -25,6 +27,28 @@ export const CLAIM_LEASE_MS = 15 * 60 * 1000;
 export const WRITE_TIMEOUT_MS = 5 * 60 * 1000;
 export const LEASE_SAFETY_MARGIN_MS = 5 * 60 * 1000;
 
+// Target status -> the statuses a compare-and-set may start from. Used by publishStep, dispatch
+// and reconcile/audit. `done` from `done` is the audit path only (reconcile), never a record.
+export const RULES = {
+  dispatched: { from: ["claimed"] },
+  done: { from: ["claimed", "dispatched", "dispatched_unconfirmed", "done"] }, // unconfirmed -> done: a reconcile by marker found its page
+  dispatched_unconfirmed: { from: ["dispatched", "dispatched_unconfirmed", "done"] },
+  duplicate: { from: ["claimed", "dispatched", "dispatched_unconfirmed", "done"] },
+  failed: { from: ["claimed"] },
+  skipped: { from: ["pending", "claimed"] },
+};
+// What the manual `record` (CLI) may do. Narrower than RULES: no reopen, no audit, no downgrade.
+const MANUAL = {
+  done: ["claimed", "dispatched"], // claimed only with --verified (a pre-write lookup found exactly that page)
+  dispatched_unconfirmed: ["dispatched"],
+  failed: ["claimed"],
+  skipped: ["pending", "claimed"],
+};
+const MANUAL_TARGET = { done: "done", unconfirmed: "dispatched_unconfirmed", failed: "failed", skipped: "skipped" };
+// Fields every transition keeps: the epoch, the key, the rewrite trail and the settle window.
+const CARRIED = ["rewrites", "approved_by", "settle_after", "settled_at", "dispatched_at"];
+
+// Test clock (CLI only, via OH_MY_AI_LEDGER_NOW_MS) is passed in as `now`; the library takes `now` too.
 // Cross-process mutual exclusion for read-modify-write. A stale lock is
 // reported, never broken automatically: breaking it could admit a second writer.
 function withLock(file, fn) {
@@ -150,10 +174,9 @@ function commit(data, name, next, { event, at, owner, detail }) {
   data.updated_at = entry.at;
 }
 
-// Fields every transition keeps: the epoch, the key and the rewrite trail.
 function carry(current) {
   const keep = { epoch: current.epoch, key: current.key };
-  for (const field of ["rewrites", "approved_by"]) if (current[field] !== undefined) keep[field] = current[field];
+  for (const field of CARRIED) if (current[field] !== undefined) keep[field] = current[field];
   return keep;
 }
 
@@ -163,29 +186,54 @@ function claimLive(step, now) {
   return !Number.isFinite(until) || now < until;
 }
 
+const needsAudit = (step) => step.status === "done"
+  && (step.verified !== true || ((step.rewrites ?? 0) > 0 && !step.settled_at));
+
+const staleResult = (name, epoch, current, reason) => ({
+  stale: true,
+  name,
+  status: "STALE",
+  epoch,
+  current_status: current.status,
+  current_epoch: current.epoch,
+  reason: reason ?? `epoch ${epoch} is no longer current (${current.epoch}, ${current.status}): the claim was lost`,
+});
+
 /**
- * Compare-and-set on the epoch (D2). Applies only when the step still has the epoch the
- * caller started with and one of the allowed statuses. Otherwise nothing is written and
- * the result is STALE. `fields` may be a function of the current step (it can refuse by throwing).
+ * The one compare-and-set (D2). Applies only when the step still has `epoch` and its status is in
+ * `from`. An epoch mismatch returns a stale result and writes nothing; a disallowed source status
+ * throws. `changes` may be a function of the current step (it may throw to refuse).
  */
-function casRecord(file, subject, name, { epoch, allowed, now, owner, event, detail, liveAt }, fields) {
+function advance(data, name, { epoch, to, from, now, owner, event, detail, liveAt, changes }) {
+  const current = data.steps[name];
+  if (!current) throw new Error(`step ${name} is not part of this run (${data.order.join(", ")})`);
+  if (current.epoch !== epoch) return staleResult(name, epoch, current);
+  if (!from.includes(current.status)) {
+    const hint = UNCONFIRMED.includes(current.status) ? " — only reconcile by marker or a person-approved rewrite may change it" : "";
+    throw new Error(`refused: step ${name} is ${current.status} (epoch ${current.epoch}); ${to} needs ${from.join(" or ")}${hint}`);
+  }
+  if (liveAt !== undefined && current.status === "claimed" && !claimLive(current, liveAt)) {
+    return staleResult(name, epoch, current, "lease expired before dispatch: nothing may be written under this claim");
+  }
+  const extra = (typeof changes === "function" ? changes(current) : changes) ?? {};
+  const next = { ...carry(current), status: to, ...extra, epoch: current.epoch };
+  commit(data, name, next, { event, at: now, owner: owner ?? current.owner, detail: extra.error ?? extra.reconciled ?? detail });
+  return { stale: false, name, status: next.status, ref: next.ref ?? null, refs: next.refs, verified: next.verified === true, epoch: next.epoch };
+}
+
+// Runs one read-modify-write under the lock. Only a change is written; a stale or refused result never is.
+function mutate(file, subject, fn) {
   return withLock(file, () => {
     const data = loadRun(file, subject);
-    const current = data.steps[name];
-    if (!current) throw new Error(`step ${name} is not part of this run (${data.order.join(", ")})`);
-    if (current.epoch !== epoch || !allowed.includes(current.status)) {
-      return { stale: true, name, status: "STALE", current_status: current.status, current_epoch: current.epoch, epoch };
-    }
-    if (liveAt !== undefined && current.status === "claimed" && !claimLive(current, liveAt)) {
-      return { stale: true, name, status: "STALE", current_status: current.status, current_epoch: current.epoch, epoch, reason: "lease expired before dispatch" };
-    }
-    const changes = typeof fields === "function" ? fields(current) : fields;
-    const next = { ...carry(current), ...changes, epoch: current.epoch };
-    commit(data, name, next, { event, at: now, owner: owner ?? current.owner, detail: changes.error ?? changes.reconciled ?? detail });
-    writeLedger(file, data);
-    return { stale: false, name, status: next.status, ref: next.ref ?? null, refs: next.refs, verified: next.verified === true, epoch: next.epoch };
+    const result = fn(data);
+    if (!result.stale && !result.noop) writeLedger(file, data);
+    return result;
   });
 }
+
+const view = (name, result) => (result.stale
+  ? { name, status: "STALE", epoch: result.epoch, current_status: result.current_status, current_epoch: result.current_epoch, reason: result.reason }
+  : { name, status: result.status, epoch: result.epoch, ref: result.ref, refs: result.refs, verified: result.verified });
 
 /**
  * Durable intent before a remote write. Exactly one session wins. The returned epoch is the
@@ -246,25 +294,52 @@ export function heartbeat(file, subject, name, { owner, now = Date.now() } = {})
   });
 }
 
-/** Manual bookkeeping (CLI `record`). Cannot touch a dispatched write, a duplicate, or a live claim. */
-export function recordStep(file, subject, name, { status, ref, version, error, note, owner, reconciled, verified, now = Date.now() } = {}) {
-  if (!STATUSES.has(status)) throw new Error(`unknown status: ${status}`);
-  if (!MANUAL_STATUSES.has(status)) throw new Error(`status ${status} is set only by claim, publish or reconcile, not by record`);
-  return withLock(file, () => {
-    const data = loadRun(file, subject);
+/**
+ * Dispatch (D1/D2): the moment before a write is sent. Only a live claim at its epoch, held by
+ * `owner`, may dispatch. Returns a stale result (no write) when the claim is no longer ours.
+ * Callers must not send the write unless the result is not stale.
+ */
+export function dispatchStep(file, subject, name, { epoch, owner, now = Date.now() } = {}) {
+  if (!Number.isInteger(epoch)) throw new Error("dispatch needs --epoch (the epoch that claim printed)");
+  if (blank(owner)) throw new Error("dispatch needs --owner (the session that holds the claim)");
+  return mutate(file, subject, (data) => advance(data, name, {
+    epoch,
+    to: "dispatched",
+    from: RULES.dispatched.from,
+    now,
+    owner,
+    liveAt: now,
+    event: "dispatched",
+    changes: (current) => {
+      if (String(owner) !== current.owner) throw new Error(`refused: the claim on ${name} belongs to ${current.owner}, not ${owner}`);
+      return { dispatched_epoch: epoch, dispatched_at: iso(now) };
+    },
+  }));
+}
+
+/**
+ * Manual bookkeeping (CLI `record`), a compare-and-set on the epoch. Throws on refusal and on STALE.
+ * `done` needs the stored id; from a claim it also needs --verified (a pre-write lookup found it).
+ * A done step can only be re-recorded as itself; verifying it is the audit (reconcileWithLookup).
+ */
+export function recordStep(file, subject, name, { epoch, status, ref, version, error, note, owner, reconciled, verified, now = Date.now() } = {}) {
+  const to = MANUAL_TARGET[status];
+  if (!to) throw new Error(`status ${status} cannot be recorded by hand: use done|failed|skipped|unconfirmed (claim, dispatch, reconcile and rewrite set the rest)`);
+  if (!Number.isInteger(epoch)) throw new Error("record needs --epoch (the epoch that claim or report printed); nothing was changed");
+  const newRef = blank(ref) ? undefined : String(ref);
+  const result = mutate(file, subject, (data) => {
     const current = data.steps[name];
     if (!current) throw new Error(`step ${name} is not part of this run (${data.order.join(", ")})`);
-    if (UNCONFIRMED.includes(current.status) || current.status === "duplicate") {
-      throw new Error(`step ${name} is ${current.status} (epoch ${current.epoch}): only reconcile by marker or a person-approved rewrite may change it`);
+    if (current.epoch !== epoch) return staleResult(name, epoch, current);
+    if (to === "done" && current.status === "done") {
+      if (newRef && newRef !== current.ref) throw new Error(`duplicate ${name}: already done as ${current.ref}; refusing a second record ${newRef}`);
+      if (verified === true && current.verified !== true) throw new Error(`${name} is already done as ${current.ref}; verify it by readback with reconcile --found, not by record --verified`);
+      return { noop: true, ...view(name, { stale: false, status: "done", epoch, ref: current.ref, refs: current.refs, verified: current.verified === true }) };
     }
-    const newRef = blank(ref) ? undefined : String(ref); // an empty ref never erases a recorded id
-    if (current.status === "done" && current.ref && newRef && current.ref !== newRef) {
-      throw new Error(`duplicate ${name}: already done as ${current.ref}; refusing a second record ${newRef}`);
+    if (to === "done" && !newRef) throw new Error(`done ${name} needs the stored id (--ref) from the write or reread`);
+    if (to === "done" && current.status === "claimed" && verified !== true) {
+      throw new Error(`claimed ${name} can become done only with --verified, after a pre-write marker lookup found exactly ${newRef}`);
     }
-    if (current.status === "done" && status !== "done") {
-      throw new Error(`step ${name} is already done as ${current.ref ?? "(no ref)"}; refusing to downgrade to ${status}`);
-    }
-    if (status === "done" && !newRef && !current.ref) throw new Error(`done ${name} needs the stored id (--ref) from the write or reread`);
     const hasEvidence = !blank(reconciled);
     if (current.status === "claimed" && String(owner ?? "") !== current.owner) {
       // Fencing: a live claim belongs to its owner even if a reread finds nothing yet.
@@ -275,29 +350,34 @@ export function recordStep(file, subject, name, { status, ref, version, error, n
         throw new Error(`step ${name}: claim of ${current.owner} expired; reread the remote side and pass the evidence (--reconciled) before recording ${status}`);
       }
     }
-    // Verified means a readback by marker confirmed the page; a later plain record of the same id keeps it.
-    const keepVerified = status === "done" && current.status === "done" && current.verified === true && (!newRef || newRef === current.ref);
-    const next = {
-      ...carry(current),
-      status,
-      ...(newRef ? { ref: newRef } : current.status === "done" && current.ref ? { ref: current.ref } : {}),
-      ...(status === "done" && (verified === true || keepVerified) ? { verified: true } : {}),
-      ...(version !== undefined ? { version } : {}),
-      ...(error ? { error: String(error).slice(0, 500) } : {}),
-      ...(note ? { note: String(note).slice(0, 500) } : {}),
-      ...(hasEvidence ? { reconciled: String(reconciled).slice(0, 500) } : {}),
-    };
-    commit(data, name, next, { event: `recorded_${status}`, at: now, owner });
-    writeLedger(file, data);
-    return data;
+    return advance(data, name, {
+      epoch,
+      to,
+      from: MANUAL[to],
+      now,
+      owner,
+      event: `recorded_${to}`,
+      changes: {
+        ...(newRef ? { ref: newRef } : {}),
+        ...(to === "done" ? { verified: verified === true } : {}),
+        ...(version !== undefined ? { version } : {}),
+        ...(error ? { error: String(error).slice(0, 500) } : {}),
+        ...(note ? { note: String(note).slice(0, 500) } : {}),
+        ...(hasEvidence ? { reconciled: String(reconciled).slice(0, 500) } : {}),
+      },
+    });
   });
+  if (result.noop) return result;
+  if (result.stale) throw new Error(`STALE: ${name} is at epoch ${result.current_epoch} (${result.current_status}), not ${epoch}: the claim was lost; result discarded`);
+  return result;
 }
 
 /**
  * Human-approved rewrite (D1 override): the only way to write an unconfirmed key again.
- * Bumps the epoch so any late result of the earlier write is fenced off.
+ * Bumps the epoch so any late result of the earlier write is fenced off, and opens the settle
+ * window: the step stays UNVERIFIED until an audit at or after settle_after finds exactly its page.
  */
-export function allowRewrite(file, subject, name, { evidence, approvedBy, now = Date.now() } = {}) {
+export function allowRewrite(file, subject, name, { evidence, approvedBy, now = Date.now(), writeTimeoutMs = WRITE_TIMEOUT_MS, marginMs = LEASE_SAFETY_MARGIN_MS } = {}) {
   if (blank(evidence)) throw new Error("rewrite needs the reread evidence (--evidence)");
   if (blank(approvedBy)) throw new Error("rewrite needs a person as --approved-by");
   return withLock(file, () => {
@@ -307,29 +387,28 @@ export function allowRewrite(file, subject, name, { evidence, approvedBy, now = 
     if (current.status !== "dispatched_unconfirmed") {
       throw new Error(`step ${name} is ${current.status}; a rewrite is allowed only for dispatched_unconfirmed`);
     }
+    const dispatchedAt = Date.parse(current.dispatched_at ?? "");
+    const base = Number.isFinite(dispatchedAt) ? dispatchedAt : now;
     const next = {
       status: "pending",
       epoch: current.epoch + 1,
       key: current.key,
       rewrites: (current.rewrites ?? 0) + 1,
       approved_by: String(approvedBy),
+      settle_after: iso(base + writeTimeoutMs + marginMs),
     };
     commit(data, name, next, { event: "rewrite_approved", at: now, owner: approvedBy, detail: evidence });
     writeLedger(file, data);
-    return data;
+    return { name, status: "pending", epoch: next.epoch, settle_after: next.settle_after };
   });
 }
 
 const TIMED_OUT = Object.freeze({ timedOut: true });
 
-const view = (name, result) => (result.stale
-  ? { name, status: "STALE", epoch: result.epoch, current_status: result.current_status, current_epoch: result.current_epoch, reason: result.reason }
-  : { name, status: result.status, epoch: result.epoch, ref: result.ref, refs: result.refs, verified: result.verified });
-
 /**
  * One step publish. Claim, pre-write lookup, dispatch (CAS on epoch + live lease),
  * write under a hard timeout, readback. DONE only when readback returns exactly this write's id.
- * Returns { name, epoch, status, ref } where status is what was recorded, or STALE.
+ * Returns { name, epoch, status, ref, key } where status is what was recorded, or STALE.
  */
 export async function publishStep(file, subject, name, {
   owner,
@@ -344,7 +423,9 @@ export async function publishStep(file, subject, name, {
     throw new Error("publishStep needs a connector with findByMarker(key) and write(key)");
   }
   const { key, epoch } = claimStep(file, subject, name, { owner, now, leaseMs, writeTimeoutMs, marginMs });
-  const cas = (allowed, fields, extra = {}) => casRecord(file, subject, name, { epoch, allowed, now, owner, ...extra }, fields);
+  const step = (to, changes, event) => mutate(file, subject, (data) => advance(data, name, {
+    epoch, to, from: RULES[to].from, now, owner, event, changes,
+  }));
   const finish = (result) => ({ ...view(name, result), key });
 
   let found;
@@ -352,17 +433,17 @@ export async function publishStep(file, subject, name, {
     found = (await connector.findByMarker(key)).map(String);
   } catch (error) {
     // Nothing was dispatched in this claim, so a failed lookup is a safe failure.
-    return finish(cas(["claimed"], { status: "failed", error: `marker lookup failed before dispatch; nothing written: ${error.message}` }, { event: "lookup_failed" }));
+    return finish(step("failed", { error: `marker lookup failed before dispatch; nothing written: ${error.message}` }, "lookup_failed"));
   }
   if (found.length === 1) {
-    return finish(cas(["claimed"], { status: "done", ref: found[0], verified: true, note: "found by marker before dispatch; not rewritten" }, { event: "found_before_dispatch" }));
+    return finish(step("done", { ref: found[0], verified: true, note: "found by marker before dispatch; not rewritten" }, "found_before_dispatch"));
   }
   if (found.length > 1) {
-    return finish(cas(["claimed"], { status: "duplicate", refs: found, error: `duplicate remote pages: ${found.join(", ")}` }, { event: "duplicate_before_dispatch" }));
+    return finish(step("duplicate", { refs: found, error: `duplicate remote pages: ${found.join(", ")}` }, "duplicate_before_dispatch"));
   }
 
   // Dispatch (D1/D2): after this CAS the key may reach the remote, and it is never written again automatically.
-  const dispatched = cas(["claimed"], { status: "dispatched", dispatched_epoch: epoch, dispatched_at: iso(now) }, { event: "dispatched", liveAt: now });
+  const dispatched = dispatchStep(file, subject, name, { epoch, owner, now });
   if (dispatched.stale) return finish(dispatched);
 
   let timer;
@@ -376,55 +457,82 @@ export async function publishStep(file, subject, name, {
       : error?.definite === true
         ? `write rejected (${error.message}); nothing confirmed, reconcile by marker, no automatic rewrite`
         : `write outcome ambiguous (${error?.message ?? error}); reconcile by marker`;
-    return finish(cas(UNCONFIRMED, { status: "dispatched_unconfirmed", error: why }, { event: "unconfirmed" }));
+    return finish(step("dispatched_unconfirmed", { error: why }, "unconfirmed"));
   } finally {
     clearTimeout(timer);
   }
 
   const id = written && !blank(written.id) ? String(written.id) : undefined;
-  if (!id) return finish(cas(UNCONFIRMED, { status: "dispatched_unconfirmed", error: "write returned no id; reconcile by marker" }, { event: "unconfirmed" }));
+  if (!id) return finish(step("dispatched_unconfirmed", { error: "write returned no id; reconcile by marker" }, "unconfirmed"));
   let after;
   try {
     after = (await connector.findByMarker(key)).map(String);
   } catch (error) {
-    return finish(cas(UNCONFIRMED, { status: "dispatched_unconfirmed", ref: id, error: `read-back failed after write (${error.message}); reconcile by marker` }, { event: "readback_failed" }));
+    return finish(step("dispatched_unconfirmed", { ref: id, error: `read-back failed after write (${error.message}); reconcile by marker` }, "readback_failed"));
   }
-  if (after.length === 1 && after[0] === id) return finish(cas(UNCONFIRMED, { status: "done", ref: id, verified: true }, { event: "verified" }));
-  if (after.length > 1) return finish(cas(UNCONFIRMED, { status: "duplicate", refs: after, error: `duplicate remote pages: ${after.join(", ")}` }, { event: "duplicate_after_write" }));
-  return finish(cas(UNCONFIRMED, { status: "dispatched_unconfirmed", ref: id, error: `read-back found ${after.length} page(s) for the marker: ${after.join(", ") || "none"}` }, { event: "readback_mismatch" }));
+  if (after.length === 1 && after[0] === id) return finish(step("done", { ref: id, verified: true }, "verified"));
+  if (after.length > 1) return finish(step("duplicate", { refs: after, error: `duplicate remote pages: ${after.join(", ")}` }, "duplicate_after_write"));
+  return finish(step("dispatched_unconfirmed", { ref: id, error: `read-back found ${after.length} page(s) for the marker: ${after.join(", ") || "none"}` }, "readback_mismatch"));
 }
 
 /**
- * Applies a marker lookup result under the epoch the lookup started with (D2/D3).
- * 1 id -> done (verified); >1 -> duplicate; 0 -> failed only for a never-dispatched claim,
- * otherwise the step stays dispatched_unconfirmed (no rewrite).
+ * Applies a marker lookup result under the epoch the lookup started with (D2/D3). Used by the CLI
+ * `reconcile` and by reconcileStep. Target status comes from the lookup (see reconcileTarget).
+ * Also the post-hoc audit of a done step: exactly its page keeps it done (verified); two or more
+ * pages make it DUPLICATE; none (or a different single page) makes it UNVERIFIED.
  */
 export function reconcileWithLookup(file, subject, name, { epoch, ids, now = Date.now(), owner } = {}) {
   const found = ids.map(String);
   const reconciled = `marker lookup found ${found.length ? found.join(", ") : "none"}`;
-  return casRecord(file, subject, name, { epoch, allowed: UNRESOLVED, now, owner, event: "reconciled", liveAt: undefined }, (current) => {
-    if (found.length === 1) return { status: "done", ref: found[0], verified: true, reconciled };
-    if (found.length > 1) return { status: "duplicate", refs: found, error: `duplicate remote pages: ${found.join(", ")}`, reconciled };
-    if (current.status === "claimed") {
-      if (claimLive(current, now)) throw new Error(`step ${name}: claim of ${current.owner} is still live until ${current.lease_expires_at}; reconcile after it expires`);
-      return { status: "failed", reconciled };
-    }
-    return { status: "dispatched_unconfirmed", reconciled };
+  return mutate(file, subject, (data) => {
+    const current = data.steps[name];
+    if (!current) throw new Error(`step ${name} is not part of this run (${data.order.join(", ")})`);
+    if (current.epoch !== epoch) return staleResult(name, epoch, current);
+    const to = reconcileTarget(name, current, found, now);
+    // Audit after the settle window of a rewritten step: exactly its page settles it (F2).
+    const settled = to === "done" && current.status === "done" && (current.rewrites ?? 0) > 0
+      && current.settle_after !== undefined && now >= Date.parse(current.settle_after);
+    return advance(data, name, {
+      epoch,
+      to,
+      from: RULES[to].from,
+      now,
+      owner,
+      event: "reconciled",
+      detail: reconciled,
+      changes: () => {
+        if (to === "done") return { ref: found[0], verified: true, reconciled, ...(settled ? { settled_at: iso(now) } : {}) };
+        if (to === "duplicate") return { refs: found, error: `duplicate remote pages: ${found.join(", ")}`, reconciled };
+        if (to === "failed") return { reconciled };
+        return { ...(current.ref ? { ref: current.ref } : {}), reconciled };
+      },
+    });
   });
 }
 
+function reconcileTarget(name, current, found, now) {
+  if (found.length > 1) return "duplicate";
+  if (found.length === 1) return current.status === "done" && found[0] !== current.ref ? "dispatched_unconfirmed" : "done";
+  if (current.status === "claimed") {
+    if (claimLive(current, now)) throw new Error(`step ${name}: claim of ${current.owner} is still live until ${current.lease_expires_at}; reconcile after it expires`);
+    return "failed";
+  }
+  // Nothing found: a dispatched write is never reopened by time, so it stays unconfirmed (no rewrite).
+  return "dispatched_unconfirmed";
+}
+
 /**
- * Resolves an interrupted or unconfirmed step by its marker. A dispatched write is never
- * reopened by time, so reconcile of one that finds nothing stays unconfirmed.
+ * Resolves an interrupted or unconfirmed step by its marker, or audits a done step.
+ * A dispatched write is never reopened by time, so reconcile of one that finds nothing stays unconfirmed.
  */
 export async function reconcileStep(file, subject, name, { connector, now = Date.now() } = {}) {
   if (typeof connector?.findByMarker !== "function") throw new Error("reconcileStep needs a connector with findByMarker(key)");
   const data = loadRun(file, subject);
   const current = data.steps[name];
   if (!current) throw new Error(`step ${name} is not part of this run (${data.order.join(", ")})`);
-  if (current.status === "done" || current.status === "skipped") return { name, status: current.status, ref: current.ref ?? null, verified: current.verified === true };
+  if (current.status === "skipped") return { name, status: current.status, ref: null, verified: false };
   if (current.status === "duplicate") throw new Error(`step ${name} is DUPLICATE (${(current.refs ?? []).join(", ")}); a person must decide`);
-  if (!UNRESOLVED.includes(current.status)) throw new Error(`step ${name} is ${current.status}; only claimed or unconfirmed writes are reconciled`);
+  if (current.status !== "done" && !UNRESOLVED.includes(current.status)) throw new Error(`step ${name} is ${current.status}; only claimed, unconfirmed or done (audit) steps are reconciled`);
   if (current.status === "claimed" && claimLive(current, now)) {
     throw new Error(`step ${name}: claim of ${current.owner ?? "unknown owner"} is still live until ${current.lease_expires_at ?? "unknown"}; reconcile after it expires`);
   }
@@ -432,13 +540,15 @@ export async function reconcileStep(file, subject, name, { connector, now = Date
   return view(name, reconcileWithLookup(file, subject, name, { epoch: current.epoch, ids, now }));
 }
 
-/** Steps still to execute, in order. Anything unresolved blocks later steps. */
+/** Steps still to execute, in order. Anything unresolved or unaudited blocks later steps. */
 export function nextSteps(data) {
   const plan = [];
   for (const name of data.order) {
     const step = data.steps[name];
-    if (step.status === "done" || step.status === "skipped") continue;
+    if (step.status === "skipped") continue;
     if (step.status === "duplicate") return [{ name, action: "decide", previous: step.status }];
+    if (needsAudit(step)) return [{ name, action: "reconcile", previous: step.status }];
+    if (step.status === "done") continue;
     // Claimed but never dispatched, or dispatched without confirmation: reconcile by marker first.
     if (UNRESOLVED.includes(step.status)) return [{ name, action: "reconcile", previous: step.status }];
     plan.push({ name, action: "run", previous: step.status });
@@ -454,8 +564,8 @@ export function summarize(data) {
   const duplicate = pick("duplicate");
   const pending = pick("pending", "claimed");
   const skipped = pick("skipped");
-  // A done step counts only when a readback by marker verified it (or a human passed --verified).
-  const unverified = done.filter((name) => data.steps[name].verified !== true);
+  // A done step counts only when a readback by marker verified it, and a rewritten one only after its settled audit.
+  const unverified = done.filter((name) => needsAudit(data.steps[name]));
   const rewritten = data.order.filter((name) => (data.steps[name].rewrites ?? 0) > 0);
   const incomplete = failed.length + pending.length;
   let status;
@@ -477,8 +587,8 @@ export function summarize(data) {
     ...(duplicate.length ? [`중복 원격 페이지(duplicate) 단계: ${duplicate.join(", ")} — 자동 재시도·재작성 금지, 사람이 정리 여부를 결정한다`] : []),
     ...(unconfirmed.length ? [`결과 미확인 단계: ${unconfirmed.join(", ")} — 재조회(reconcile)로 확인 전 재작성 금지, 재작성은 사람 승인(rewrite)만`] : []),
     ...(failed.length ? [`실패 단계: ${failed.join(", ")}`] : []),
-    ...(unverified.length ? [`재조회 미확인 완료 단계: ${unverified.join(", ")} — DONE으로 보고하지 않는다`] : []),
-    ...(rewritten.length ? [`재작성 승인 기록: ${rewritten.map((n) => `${n} (승인자 ${data.steps[n].approved_by ?? "unknown"}, rewrites ${data.steps[n].rewrites})`).join(", ")} — 이후 중복이 보이면 DUPLICATE로 보고된다`] : []),
+    ...(unverified.length ? [`재조회 미확인 완료 단계: ${unverified.join(", ")} — DONE으로 보고하지 않는다 (readback 또는 정산 재조회 필요)`] : []),
+    ...(rewritten.length ? [`재작성 승인 기록: ${rewritten.map((n) => `${n} (승인자 ${data.steps[n].approved_by ?? "unknown"}, rewrites ${data.steps[n].rewrites}, 정산 시점 ${data.steps[n].settle_after ?? "unknown"})`).join(", ")} — 정산 시점 이후 재조회에서 2개 이상이 보이면 DUPLICATE로 보고된다`] : []),
     ...data.order.map(line),
     next.length ? `다음: ${next.map((s) => `${s.action}: ${s.name}`).join(" → ")}` : "다음: 없음",
   ].join("\n");
