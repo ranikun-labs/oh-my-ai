@@ -5,7 +5,8 @@ import { mkdtemp, mkdir, open, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { CONTRACT_FIELDS, beginJiraTicketCreateWorkflow, applyJiraSearchResult,
-  applyJiraPreviewApproval, createDescription, runJiraTicketCreateWorkflow } from "./lib/jira-ticket-create-workflow.mjs";
+  applyJiraPreviewApproval, applyJiraIntentResult, applyJiraCreateResult, applyJiraReadResult, applyJiraOriginResult,
+  createDescription, runJiraTicketCreateWorkflow } from "./lib/jira-ticket-create-workflow.mjs";
 import { createG3FileLedger, g3FileOriginRef } from "./lib/jira-ticket-g3-file-ledger.mjs";
 import { createG3SupervisedAdapter } from "./lib/jira-ticket-g3-supervised-adapter.mjs";
 import { createG3JiraConnector, G3_JIRA_TOOL_NAMES } from "./lib/jira-ticket-g3-jira-connector.mjs";
@@ -226,7 +227,15 @@ try {
   } }), /site and cloud ID/);
   assert.deepEqual(await readdir(root), []);
   console.log("PASS: signed metadata site and Cloud ID mismatch stop before Jira and replay claim");
-  const report = await runJiraTicketCreateWorkflow({ adapter, contract, metadata, approval: { current: true } });
+  // Since #245 binds each Preview to its attempt, a fresh runner run mints a new preview that the
+  // pre-signed evidence does not cover. Drive the same approved attempt through the runner's tail steps.
+  let step = applyJiraIntentResult(approved.state, await adapter.persistIntent(approved.required_action.request));
+  step = applyJiraCreateResult(step.state, await adapter.create(step.required_action.request));
+  if (step.required_action?.type === "jira.read_required")
+    step = applyJiraReadResult(step.state, await adapter.read(step.required_action.request));
+  if (step.required_action?.type === "jira.origin_persist_required")
+    step = applyJiraOriginResult(step.state, await adapter.persistOrigin(step.required_action.request));
+  const report = step.report;
   assert.equal(report.verification_status, "verified", JSON.stringify(report));
   assert.equal(report.read_authority, "target"); assert.equal(calls.create, 1);
   const reader = createG3AuthorityReader({ targetReader: adapter, jira,
