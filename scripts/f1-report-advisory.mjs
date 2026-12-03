@@ -41,10 +41,9 @@ const OBSERVATION_COVERAGES = new Set(["complete", "partial", "unknown"]);
 const HTML_PRE_OPEN = /^<pre(?=[ \t/>])[^>]*>/iu;
 const HTML_BLOCK_TAG = /^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|source|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=[ \t/>]|$)/iu;
 const HTML_TAG_NAME = "[A-Za-z][A-Za-z0-9-]*";
-const HTML_ATTRIBUTE = "[ \\t]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \\t]*=[ \\t]*(?:\"[^\"]*\"|'[^']*'|[^ \\t\"'=<>`]+))?";
+const HTML_ATTRIBUTE = "[ \\t]+[^\\s\"'<>/=]+(?:[ \\t]*=[ \\t]*(?:\"[^\"]*\"|'[^']*'|[^ \\t\"'=<>`]+))?";
 const HTML_TAG = `(?:</${HTML_TAG_NAME}[ \\t]*>|<${HTML_TAG_NAME}(?:${HTML_ATTRIBUTE})*[ \\t]*/?>)`;
 const STANDALONE_HTML_TAG = new RegExp(`^ {0,3}${HTML_TAG}[ \\t]*$`, "u");
-const HTML_TAGS_WITHOUT_TEXT = new RegExp(`^(?:${HTML_TAG}[ \\t]*)+$`, "u");
 const THEMATIC_BREAK = /^ {0,3}(?:\*(?:[ \t]*\*){2,}|-(?:[ \t]*-){2,}|_(?:[ \t]*_){2,})[ \t]*$/u;
 const SETEXT_UNDERLINE = /^ {0,3}(=+|-+)[ \t]*$/u;
 const BLOCK_QUOTE_MARKER = /^ {0,3}>[ \t]?/u;
@@ -652,7 +651,7 @@ function visibleMarkdownLines(markdown, statusEvidenceOnly = false, onOpaqueEvid
       const visibleItem = listItem && readListContext(visibleBlock, listIndent, true, sourceLines[lineIndex + 1]);
       const visibleLeaf = readContainerLeaf(visibleBlock, listIndent, visibleItem, sourceLines[lineIndex + 1]).text.trim();
       quoteParagraphOpen = isQuoted && !blankOrBlock && !startsComment && !inQuotedHtmlBlock && visibleLeaf.length > 0;
-      isProse = !blankOrBlock && !isQuoted && visibleLeaf.length > 0 && !HTML_TAGS_WITHOUT_TEXT.test(visibleLeaf);
+      isProse = !blankOrBlock && !isQuoted && visibleLeaf.length > 0 && hasVisibleText(stripHtmlTokens(visibleLeaf));
     }
     const hasTopLevelParagraphText = !blankOrBlock && !listItem && listIndent === 0
       && line === sourceLine && quoteDepth === 0 && !insideHtmlComment && htmlPreListIndent === null;
@@ -703,9 +702,6 @@ export function readMarkdownEvidence(markdown, { proseOnly = false } = {}) {
   // Evidence is visible text. Any HTML tag (wrappers, void elements like <hr>/<br>,
   // table/row/cell/section tags), comment, or &nbsp; is structure only, so a line
   // with nothing left after removing them carries no validation content.
-  const hasVisibleText = (line) => line
-    .replace(/&(?:nbsp|#160|#xa0);/giu, "")
-    .trim().length > 0;
   const candidates = lines
     .filter((line) => !line.heading && !line.atxHeading && (!proseOnly || line.isProse))
     .map((line) => line.text.trim())
@@ -717,6 +713,12 @@ export function readMarkdownEvidence(markdown, { proseOnly = false } = {}) {
       && !referenceDefinition.test(line) && hasVisibleText(visible[index]))
     .join("\n");
   return { text, hasOpaqueEvidence };
+}
+
+// The single definition of "visible text": non-whitespace left after HTML tokens are
+// removed (see stripHtmlTokens) and whitespace entities are treated as spaces.
+function hasVisibleText(text) {
+  return text.replace(/&(?:nbsp|ensp|emsp|thinsp|#160|#xa0|#32|#x20);/giu, " ").trim().length > 0;
 }
 
 // Removes HTML tags and comments from each paragraph-sized run of lines and returns the
@@ -758,7 +760,8 @@ function stripHtmlTokens(source) {
 }
 
 const HTML_NAME_AT = /[A-Za-z][A-Za-z0-9-]*/yu;
-const HTML_ATTRIBUTE_NAME_AT = /[A-Za-z_:][A-Za-z0-9_.:-]*/yu;
+// Attribute names are any run up to whitespace, '/', '=', quotes, '<' or '>' (non-ASCII included).
+const HTML_ATTRIBUTE_NAME_AT = /[^\s"'<>/=]+/yu;
 const HTML_UNQUOTED_VALUE_AT = /[^\s"'=<>`]+/yu;
 const HTML_AUTOLINK_AT = /<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>/yu;
 const HTML_CLOSING_TAG_AT = /<\/[A-Za-z][A-Za-z0-9-]*[ \t\n\r\f]*>/yu;

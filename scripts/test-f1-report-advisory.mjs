@@ -687,6 +687,24 @@ const filledCellFixtures = [
 for (const [label, cell] of filledCellFixtures) {
   assert.notEqual(readMarkdownEvidence(cell).text, "", `filled cell must count as evidence: ${label}`);
 }
+// Attribute names are not limited to ASCII: any name up to '=', whitespace, '/' or '>' is a tag.
+const unusualAttributeEmptyFixtures = [
+  ["non-ASCII attribute name", '<div données="sample"></div>'],
+  ["Hangul attribute name", '<span 데이터="x"></span>'],
+  ["non-ASCII attribute name with quoted >", "<i data-ü='a>b'></i>"],
+];
+for (const [label, cell] of unusualAttributeEmptyFixtures) {
+  for (const options of [{}, { proseOnly: true }]) {
+    assert.equal(readMarkdownEvidence(cell, options).text, "", `empty tag must not be evidence (${JSON.stringify(options)}): ${label}`);
+  }
+}
+for (const options of [{}, { proseOnly: true }]) {
+  assert.notEqual(
+    readMarkdownEvidence('<span données="sample">evidence</span>', options).text,
+    "",
+    `visible text after non-ASCII attribute must be evidence (${JSON.stringify(options)})`
+  );
+}
 for (const cell of ["<https://ci.example.invalid/run/42>", "&lt;https://ci.example.invalid/run/42&gt;"]) {
   const result = validateF1Report(validReport.replace(/CI: NOT_RUN[^\n]*/, `CI: PASS — ${cell}`));
   assert.equal(result.valid, true, `autolink-only CI cell must be accepted: ${cell}: ${result.errors.join("; ")}`);
