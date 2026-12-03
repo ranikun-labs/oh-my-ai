@@ -48,8 +48,8 @@ This file is generated from the shared oh-my-ai instruction source.
 - **Jira-first**: 착수 전 기존 Primary 이슈를 확인한다(hook advisory 재사용).
 - **착수 전 분담 트리거**: 개발·운영 작업을 시작하거나 위임하기 전 담당 세션·실행 방식·티켓이 정해지지 않았으면 `work-assignment` 스킬로 먼저 정한다.
 - **senior**: 위험에 비례해 설계·계약·리스크를 검토한다.
-- **린 개발 기본값**: 승인된 batch 전체를 Writer가 구현하고 테스트·CI까지 자체 검증한 뒤 독립 검수를 1회 받는다. 수정 후에는 영향 범위만 Delta 재검수하고, 새 개선은 범위에 자동 추가하지 않는다. 절차는 `dev-main-flow`, 심각도 정의는 `senior`.
-- 여러 하위 세션을 조정할 때도 실행 작업은 위임하고 결과는 `batch-report`로 한 번에 종합한다.
+- **린 개발 기본값(저위험)**: 승인된 batch 전체를 Writer가 구현하고 테스트·CI까지 자체 검증한 뒤 독립 검수를 1회 받는 것이 저위험 기본값이다. 이는 상한이 아니다. 위험 기반 추가 검수와 dev-main-flow 고위험 게이트(보안·권한·인증, DB 마이그레이션, 운영 변경)는 그대로 적용된다. 수정 후에는 영향 범위만 Delta 재검수하고, 새 개선은 범위에 자동 추가하지 않는다. 절차는 `dev-main-flow`, 심각도 정의는 `senior`.
+- 여러 하위 세션을 조정할 때는 (a) 위임은 이미 승인된 범위 안에서만 하고, (b) `batch-report`는 최종 종합 때 한 번만 쓴다. 긴급 실패·BLOCKER/MAJOR Finding·보안 문제·Owner Gate 항목·blocker·handoff·recovery·필수 checkpoint는 묶음을 기다리지 않고 즉시 보고한다.
 - **F4·역할 격리** (정본: adaptive-goal-closure, #225/RPL-149): 승인된 목표의 연속 실행은 명시 호출·승인 범위 안에서만. 불명확한 결과 자동 재시도 금지. Main은 위임된 Writer의 구현·수정·테스트·CI를 인수하지 않는다. Writer 종료 시 Resume 또는 승인된 승계, 불가하면 해당 범위 BLOCKED. 승인 없는 고비용 모델·높은 추론 강도로 대체하지 않는다. 명시 승인된 단일 Writer 실행과 한정된 Owner 역할 변경은 예외. 필수 독립 Review·Merge Gate 유지. 단순 질문엔 Agent를 만들지 않는다.
 - **모델 정책**: 모델·추론 강도·모드 선택은 활성 모델 정책(개인 정책 파일)을 따른다. 정책에 없는 조합은 쓰지 않는다.
 - **batch-report**: 에이전트·하위 세션 결과가 2개 이상이면 모두 모인 뒤 근거를 보존해 한 장으로 종합한다. 명시 호출 또는 AI 선제안 후 실행.
