@@ -184,6 +184,9 @@ Git remote는 credential을 제거한 `host/owner/repo`로 정규화되어 저�
   - 공식 릴리즈 시 master가 dev가 되고 새 main이 만들어진다. 그 시점부터 승격 규칙이 적용된다.
 - 최신화는 master(스택이면 부모 브랜치) 위로 rebase한 뒤 push하며, master·main에는 force push하지 않는다. 첫 push(원격 브랜치가 아직 없을 때)는 `git push -u origin HEAD:<자기 브랜치>`로 하고, 이후 갱신(원격 브랜치가 있을 때)은 기대 SHA를 명시한 `git push --force-with-lease=<branch>:<expected-sha> origin HEAD:<branch>`만 쓴다. `<expected-sha>`는 **재작성(rebase·amend) 시작 전에 기록한 원격 SHA**다. push 직전에 다시 읽어 그 값을 넣으면, 작업 중 다른 세션이 올린 커밋을 lease가 통과시켜 덮어쓸 수 있으므로 금지한다. 거부되면 우회하지 않고 로컬 SHA와 명령을 보고한다. "merge master"·"fix test" 같은 잡음 커밋은 push 전에 의미 단위로 정리하고, 커밋마다 단독으로 설명 가능한 한국어 메시지를 쓴다.
 - 순서는 수정 → 커밋 정리 → push → CI → 검수 요청이다. 검수 결과는 검수 대상 HEAD SHA에 고정한다. 검수 후 rebase·amend 등 어떤 재작성이든 SHA가 바뀌면 재검수한다. 내용이 같아 보인다는 이유로 검수 결과를 옮기지 않는다. 같은 공유 파일을 고치는 PR은 동시에 1개만 열고, 완료는 merge 또는 사유를 남긴 닫기로 본다.
+- 보호 대상 규칙 파일(정본 스냅샷, 승인 검사 스크립트·워크플로, 계약 테스트)을 바꾼 PR은 병합 직전에 Owner 승인을 다시 확인한다. 병합 실행자는 Owner별 최신 확정 리뷰로 승인을 재평가해 통과할 때만 병합한다. 승인 철회 전에 찍힌 초록 검사는 근거가 되지 않는다.
+  - 재평가는 둘 중 하나로 한다: (a) base 브랜치의 게이트 워크플로를 정확한 head SHA에서 다시 실행해 성공을 확인한다, (b) base 브랜치(master)에서 가져온 신뢰된 평가기를 실행한다.
+  - (b)의 병합 직전 명령(master 체크아웃에서 실행, PR head 코드는 실행하지 않는다. GitHub 읽기 API만 호출한다): `GITHUB_TOKEN="$(gh auth token)" GITHUB_REPOSITORY=ranikun-labs/oh-my-ai PR_NUMBER=<번호> RULES_OWNER_LOGINS=<Owner 로그인> node scripts/ci/check-rules-snapshot-approval.mjs`
 - shared instruction은 특정 GitHub 계정, 계정 전환 스크립트, 개인 push guard를 전제하지 않는다.
 - 개인별 GitHub 계정 정책, 커밋 자동화, push guard는 `profiles/local/` 또는 레포 밖 private script로 분리한다.
 - shared 설치는 보수적 opt-in이다. 기존 `~/.claude/skills`, `~/.agents/skills`, settings, hooks, agents를 자동으로 덮어쓰지 않는다. 먼저 `make doctor`로 충돌 가능성을 확인한다.

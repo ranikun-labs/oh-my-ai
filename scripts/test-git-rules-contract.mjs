@@ -140,17 +140,55 @@ export function checkRoot(root) {
   return checkSection(harness, snapshot);
 }
 
+// Pre-merge Owner re-check rule (instructions/harness.md) and the gate workflow shape.
+// Kept out of checkRoot: the reproduction roots have no workflow file.
+const PRE_MERGE_RULE_PHRASES = ["병합 직전에 Owner 승인을 다시 확인한다", "승인 철회 전에 찍힌 초록 검사는 근거가 되지 않는다"];
+const GATE_WORKFLOW_REL = path.join(".github", "workflows", "rules-snapshot-owner-approval.yml");
+
+export function checkPreMergeRules(root) {
+  let harness;
+  let workflow;
+  try {
+    harness = readFileSync(path.join(root, "instructions", "harness.md"), "utf8");
+    workflow = readFileSync(path.join(root, GATE_WORKFLOW_REL), "utf8");
+  } catch (e) {
+    return [`사전 병합 규칙 검사 입력을 읽을 수 없다: ${e.message}`];
+  }
+  const problems = [];
+  if (!PRE_MERGE_RULE_PHRASES.every((p) => harness.includes(p))) {
+    problems.push("병합 직전 Owner 승인 재확인 규칙이 instructions/harness.md에 없다.");
+  }
+  // Only the `on:` block counts: the header comment mentions pull_request_review on purpose.
+  const lines = workflow.split("\n");
+  const onStart = lines.indexOf("on:");
+  if (onStart === -1) {
+    problems.push(`워크플로(${GATE_WORKFLOW_REL})에 on: 블록이 없다.`);
+  } else {
+    let end = onStart + 1;
+    while (end < lines.length && (lines[end] === "" || /^\s/.test(lines[end]))) end++;
+    const onBlock = lines.slice(onStart, end).join("\n");
+    if (/pull_request_review/.test(onBlock)) {
+      problems.push(`게이트 워크플로 on: 블록에 pull_request_review 트리거가 있다 (PR head YAML로 우회되는 경로).`);
+    }
+  }
+  return problems;
+}
+
 // ---- Reproduction tests: run this checker in a child process on temp copies. ----
 // Read only in self-test mode; a <root> run checks just that root.
 const REAL_HARNESS = SELF_TEST ? readFileSync(path.join(repo, "instructions", "harness.md"), "utf8") : "";
 const REAL_SNAPSHOT = SELF_TEST ? readFileSync(path.join(repo, SNAPSHOT_REL), "utf8") : "";
+const REAL_WORKFLOW = SELF_TEST ? readFileSync(path.join(repo, GATE_WORKFLOW_REL), "utf8") : "";
 
 function makeRoot(harnessText, snapshotText) {
   const root = mkdtempSync(path.join(os.tmpdir(), "git-rules-contract-"));
   mkdirSync(path.join(root, "instructions"), { recursive: true });
   mkdirSync(path.dirname(path.join(root, SNAPSHOT_REL)), { recursive: true });
+  mkdirSync(path.dirname(path.join(root, GATE_WORKFLOW_REL)), { recursive: true });
   writeFileSync(path.join(root, "instructions", "harness.md"), harnessText);
   writeFileSync(path.join(root, SNAPSHOT_REL), snapshotText);
+  // The pre-merge rule check reads the gate workflow too; reproduction roots get the real one.
+  writeFileSync(path.join(root, GATE_WORKFLOW_REL), REAL_WORKFLOW);
   return root;
 }
 
@@ -250,7 +288,7 @@ function reproduce() {
 }
 
 if (!SELF_TEST) {
-  const problems = checkRoot(repo);
+  const problems = [...checkRoot(repo), ...checkPreMergeRules(repo)];
   if (problems.length > 0) {
     console.error("test-git-rules-contract failed:");
     for (const p of problems) console.error(p);
@@ -260,7 +298,11 @@ if (!SELF_TEST) {
   process.exit(0);
 }
 
-const failures = [...checkRoot(repo).map((p) => `real rule section: ${p}`), ...reproduce()];
+const failures = [
+  ...checkRoot(repo).map((p) => `real rule section: ${p}`),
+  ...checkPreMergeRules(repo).map((p) => `pre-merge rule: ${p}`),
+  ...reproduce(),
+];
 if (failures.length > 0) {
   console.error("test-git-rules-contract failed:");
   for (const f of failures) console.error(`  - ${f}`);

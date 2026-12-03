@@ -14,6 +14,12 @@ name: Rules snapshot owner approval
 # Owner setup: set the repository variable RULES_OWNER_LOGINS (comma-separated logins).
 # Without it the check fails closed. Branch protection should require this check where available.
 # Until this file is on master, pull_request_target has no such workflow and nothing runs.
+#
+# Known limitations (by design):
+# - No pull_request_review trigger. It would run head YAML and open a bypass.
+# - A revoked approval does not flip this check red. The pre-merge re-check in the git rules
+#   (instructions/harness.md, "Git / GitHub 작업 원칙") covers that gap before merge.
+# - A valid approval needs a re-run of this job to turn green.
 
 on:
   pull_request_target:
