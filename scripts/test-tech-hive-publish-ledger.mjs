@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { fork, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -57,7 +58,13 @@ function fixture(t, remote = new Connector(), targetsForRun = targets) {
     if (decision.action === 'write') remote.create(step);
     return read('observe', step);
   }
-  return { dir, call, remote, run, read, publish, report: () => read('report', 'detail') };
+  function report() {
+    const { steps } = call('plan');
+    const lookups = Object.fromEntries(Object.entries(steps).map(([step, { key }]) =>
+      [step, remote.lookup(key, step)]));
+    return call('report', '--lookup', JSON.stringify(lookups));
+  }
+  return { dir, call, remote, run, read, publish, report };
 }
 
 if (process.argv[2] === '--publisher') {
@@ -67,6 +74,9 @@ if (process.argv[2] === '--publisher') {
   const lookup = { key: steps.detail.key, ids: [], complete: true };
   const permit = call('prepare', '--step', 'detail', '--lookup', JSON.stringify(lookup));
   process.send({ action: permit.action, title });
+  const [observation] = await once(process, 'message');
+  call('observe', '--step', 'detail', '--lookup', JSON.stringify(observation));
+  process.send('observed');
   const [reply] = await once(process, 'message');
   process.send(call('report', '--lookup', JSON.stringify(reply)));
   process.disconnect();
@@ -92,6 +102,26 @@ if (process.argv[2] === '--publisher') {
     solo.publish('detail');
     assert.equal(solo.report().exit, 0);
     assert.equal(solo.call('report').exit, 6);
+  });
+
+  test('R1 old detail-only report cannot certify removed links', t => {
+    const f = fixture(t);
+    for (const step of Object.keys(f.run.steps)) f.publish(step);
+    const saved = f.remote.rows.catalog;
+    f.remote.rows.catalog = [];
+    f.remote.rows.jira_link = [];
+    const detail = f.remote.lookup(f.run.steps.detail.key, 'detail');
+    assert.equal(f.call('report', '--lookup', JSON.stringify(detail)).exit, 6);
+    const result = f.report();
+    assert.equal(result.exit, 6);
+    assert.equal(result.steps.catalog.status, 'UNVERIFIED');
+    assert.equal(result.steps.jira_link.status, 'UNVERIFIED');
+    f.remote.rows.catalog = ['replacement'];
+    f.remote.rows.jira_link = [f.call('plan').steps.jira_link.id];
+    const mismatch = f.report();
+    assert.equal(mismatch.exit, 6);
+    assert.equal(mismatch.steps.catalog.id, saved[0]);
+    assert.equal(mismatch.steps.catalog.status, 'UNVERIFIED');
   });
 
   test('S2 only catalog is written again on resume', t => {
@@ -172,7 +202,8 @@ if (process.argv[2] === '--publisher') {
     f.remote.rows.detail = ['different'];
     const conflict = f.report();
     assert.equal(conflict.steps.detail.id, original);
-    assert.equal(conflict.exit, 7);
+    assert.equal(conflict.exit, 6); // the current singleton does not match the pinned ID
+    assert.equal(f.call('plan').steps.detail.status, 'DUPLICATE');
     f.remote.rows.detail = [original];
     assert.equal(f.report().exit, 7);
   });
@@ -188,12 +219,19 @@ if (process.argv[2] === '--publisher') {
       assert.deepEqual(requests.map(r => r.action), ['write', 'write']);
       remote.create('detail');
       // The first device reads while the other write can still land.
-      const replies = workers.map(w => once(w, 'message').then(([msg]) => msg));
       const key = devices[0].run.steps.detail.key;
-      workers[0].send(remote.lookup(key, 'detail'));
+      async function verify(worker) {
+        const observed = once(worker, 'message');
+        worker.send(remote.lookup(key, 'detail'));
+        const [message] = await observed;
+        assert.equal(message, 'observed');
+        const reported = once(worker, 'message');
+        worker.send(remote.lookup(key, 'detail'));
+        return (await reported)[0];
+      }
+      const first = await verify(workers[0]);
       remote.create('detail');
-      workers[1].send(remote.lookup(key, 'detail'));
-      const results = await Promise.all(replies);
+      const results = [first, await verify(workers[1])];
       assert.deepEqual(results.map(r => r.exit), unique ? [0, 0] : [6, 7]);
       assert.equal(remote.rows.detail.length, unique ? 1 : 2);
       assert.equal(devices[0].report().exit, unique ? 0 : 7);
@@ -212,6 +250,20 @@ if (process.argv[2] === '--publisher') {
     }
   });
 
+  test('R2 legacy fragmented subject blocks its normalized URL', t => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'th-publish-legacy-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const legacyDir = path.join(dir, 'oh-my-ai', 'tech-hive', 'publish-runs');
+    mkdirSync(legacyDir, { recursive: true });
+    const subject = 'https://example.org/topic#section';
+    const file = path.join(legacyDir, createHash('sha256').update(subject).digest('hex').slice(0, 24) + '.json');
+    const bytes = JSON.stringify({ schema: 1, model: 2, subject, order: ['detail'], steps: { detail: { status: 'done', epoch: 1, history: [] } } });
+    writeFileSync(file, bytes);
+    assert.equal(caller(dir)('begin', ...targets).exit, 2);
+    assert.equal(readFileSync(file, 'utf8'), bytes);
+    assert.equal(readdirSync(path.dirname(legacyDir)).includes('publish-v2'), false);
+  });
+
   test('S9 elapsed time never changes state or authorizes another write', t => {
     t.mock.timers.enable({ apis: ['Date'], now: 0 });
     const f = fixture(t, new Connector(false), []);
@@ -222,5 +274,24 @@ if (process.argv[2] === '--publisher') {
     assert.equal(f.call('report').exit, 6);
     assert.equal(f.read('prepare', 'detail').action, 'stop');
     assert.deepEqual(f.remote.calls, []);
+  });
+
+  test('R3 read-only uncertainty permits a first write but never an unapproved retry', t => {
+    const f = fixture(t, new Connector(false), []);
+    const key = f.run.steps.detail.key;
+    const incomplete = { key, ids: [], complete: false };
+    assert.equal(f.call('observe', '--step', 'detail', '--lookup', JSON.stringify(incomplete)).steps.detail.status, 'UNVERIFIED');
+    assert.equal(f.report().exit, 6);
+    assert.equal(f.read('prepare', 'detail').action, 'write');
+    assert.equal(f.read('prepare', 'detail').action, 'stop');
+    f.remote.create('detail');
+    assert.equal(f.read('observe', 'detail').steps.detail.status, 'DONE');
+
+    const pending = fixture(t, new Connector(false), []);
+    assert.equal(pending.read('prepare', 'detail').action, 'write');
+    const retry = pending.read('prepare', 'detail', '--retry-approved');
+    assert.equal(retry.action, 'write');
+    pending.call('rejected', '--step', 'detail', '--ticket', retry.ticket);
+    assert.equal(pending.read('prepare', 'detail').action, 'stop');
   });
 }

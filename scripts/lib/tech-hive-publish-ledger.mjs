@@ -1,6 +1,6 @@
 // The connector (and its existing approval gates) remains outside the ledger.
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -47,11 +47,11 @@ function validate(run) {
   }
 }
 
-function summarize(steps, freshDetail) {
+function summarize(steps, freshAll) {
   const statuses = Object.values(steps).map(step => step.status);
   if (statuses.includes('DUPLICATE')) return 'DUPLICATE';
   if (statuses.includes('UNVERIFIED')) return 'UNVERIFIED';
-  if (statuses.every(s => s === 'DONE')) return freshDetail ? 'DONE' : 'UNVERIFIED';
+  if (statuses.every(s => s === 'DONE')) return freshAll ? 'DONE' : 'UNVERIFIED';
   if (statuses.includes('DONE')) return 'PARTIAL';
   return statuses.includes('FAILED') ? 'FAILED' : 'NOT_STARTED';
 }
@@ -74,18 +74,40 @@ function inspect(step, lookup, key) {
   return complete && ids.length === 0;
 }
 
-export function execute(command, a) {
-  if (!validId(a.space)) throw Error('Expected site-qualified space');
-  const url = new URL(a.source);
-  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw Error('Expected canonical public HTTP(S) source');
+function canonicalSource(source) {
+  if (!URL.canParse(source)) return null;
+  const url = new URL(source);
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return null;
   url.hash = '';
-  const title = `TH-${hash(url.href)}`;
-  const identity = hash(JSON.stringify([a.space, title]));
-  const root = path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local/state'), 'oh-my-ai/tech-hive');
-  for (const source of new Set([a.source, url.href])) {
-    if (existsSync(path.join(root, 'publish-runs', hash(source).slice(0, 24) + '.json')))
+  return url.href;
+}
+
+function checkLegacyDirectory(dir, source) {
+  let names;
+  try {
+    names = readdirSync(dir);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  // v1 hashed the raw subject. Its fragment cannot be recovered from the filename.
+  for (const name of names.filter(n => /^[0-9a-f]{24}\.json$/.test(n))) {
+    const { subject } = JSON.parse(readFileSync(path.join(dir, name), 'utf8'));
+    if (typeof subject !== 'string' || name !== hash(subject).slice(0, 24) + '.json')
+      throw Error('Unidentifiable legacy publication. Reconcile its evidence before starting v2.');
+    if (canonicalSource(subject) === source)
       throw Error('Legacy publication exists. Reconcile its evidence before starting v2.');
   }
+}
+
+export function execute(command, a) {
+  if (!validId(a.space)) throw Error('Expected site-qualified space');
+  const source = canonicalSource(a.source);
+  if (!source) throw Error('Expected canonical public HTTP(S) source');
+  const title = `TH-${hash(source)}`;
+  const identity = hash(JSON.stringify([a.space, title]));
+  const root = path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local/state'), 'oh-my-ai/tech-hive');
+  checkLegacyDirectory(path.join(root, 'publish-runs'), source);
   const dir = path.join(root, 'publish-v2');
   const file = path.join(dir, identity + '.sqlite');
   if (!existsSync(file)) {
@@ -107,7 +129,8 @@ export function execute(command, a) {
     }
     const name = command === 'report' ? 'detail' : a.step;
     const step = Object.hasOwn(run.steps, name) ? run.steps[name] : null;
-    let action = 'stop', ticket, freshDetail = false;
+    let action = 'stop', ticket, freshAll = false;
+    const mismatched = new Set();
     if (command === 'begin') {
       if ((a.catalog ?? null) !== run.catalog || (a.issue ?? null) !== run.issue)
         throw Error('Existing ledger has different targets');
@@ -116,22 +139,48 @@ export function execute(command, a) {
       // A rejected retry says nothing about the original request.
       if (step.status === 'UNVERIFIED' && !step.id && !step.retried) step.status = 'FAILED';
       step.ticket = null;
-    } else if (command === 'observe' || command === 'prepare' || (command === 'report' && a.lookup !== undefined)) {
-      if (!step || (command === 'report' && a.step && a.step !== 'detail')) throw Error('Unknown step for this operation');
+    } else if (command === 'report' && a.lookup !== undefined) {
+      if (a.step && a.step !== 'detail') throw Error('Unknown step for this operation');
+      let lookup;
+      try { lookup = JSON.parse(a.lookup); } catch { /* unreadable evidence is UNVERIFIED */ }
+      const byStep = lookup && typeof lookup === 'object' && !Array.isArray(lookup) &&
+        !Object.hasOwn(lookup, 'key') ? lookup : { detail: lookup };
+      const verified = new Set();
+      for (const [n, current] of Object.entries(run.steps)) {
+        if (!Object.hasOwn(byStep, n)) continue;
+        const evidence = byStep[n];
+        const key = keyFor(n);
+        const pinned = current.id;
+        // A definitive rejection stays retryable when the row is still absent.
+        if (current.status === 'FAILED' && evidence?.key === key && evidence.complete === true &&
+            Array.isArray(evidence.ids) && evidence.ids.length === 0) continue;
+        inspect(current, evidence, key);
+        // Quarantine the ID conflict on disk; this singleton did not verify the pinned ID.
+        if (pinned && evidence?.key === key && evidence.complete === true && Array.isArray(evidence.ids) &&
+            evidence.ids.length === 1 && validId(evidence.ids[0]) && evidence.ids[0] !== pinned) mismatched.add(n);
+        if (current.status !== 'UNVERIFIED' || current.id) current.ticket = null;
+        if (pinned && current.status === 'DONE') verified.add(n);
+      }
+      freshAll = Object.keys(run.steps).every(n => verified.has(n));
+    } else if (command === 'observe' || command === 'prepare') {
+      if (!step) throw Error('Unknown step for this operation');
       if (name !== 'detail' && run.steps.detail.status !== 'DONE') throw Error('Verify detail before its links');
       const prior = step.status;
+      // A ticket records a granted write; retried remains set if a later retry
+      // was rejected while the original write could still arrive.
+      const unwritten = !step.id && !step.ticket && !step.retried;
       let lookup;
       try { lookup = JSON.parse(a.lookup); } catch { /* unreadable evidence is UNVERIFIED */ }
       const absent = inspect(step, lookup, keyFor(name));
       if (step.status !== 'UNVERIFIED' || step.id) step.ticket = null;
-      const eligible = prior === 'READY' || prior === 'FAILED' || (prior === 'UNVERIFIED' && a['retry-approved']);
+      const eligible = prior === 'READY' || prior === 'FAILED' ||
+        (prior === 'UNVERIFIED' && (unwritten || a['retry-approved']));
       if (command === 'prepare' && absent && eligible && !step.id) {
-        step.retried ||= prior === 'UNVERIFIED';
+        step.retried ||= prior === 'UNVERIFIED' && !unwritten;
         ticket = randomUUID();
         step.ticket = ticket;
         action = 'write';
       }
-      freshDetail = command === 'report' && step.status === 'DONE';
     } else if (command !== 'report' && command !== 'plan') {
       throw Error('Unknown command');
     }
@@ -140,8 +189,8 @@ export function execute(command, a) {
     if (state !== row.state) db.prepare('UPDATE publication SET state = ? WHERE id = ?').run(state, identity);
     db.exec('COMMIT');
     const steps = Object.fromEntries(Object.entries(run.steps).map(([n, s]) =>
-      [n, { key: keyFor(n), status: s.status, id: s.id }]));
-    const status = summarize(steps, freshDetail);
+      [n, { key: keyFor(n), status: mismatched.has(n) ? 'UNVERIFIED' : s.status, id: s.id }]));
+    const status = summarize(steps, freshAll);
     return { title, catalog: run.catalog, issue: run.issue, steps, action, ticket, status, exit: command === 'report' ? codes[status] :
       command === 'prepare' && action !== 'write' ? 1 : 0 };
   } finally { db.close(); }
