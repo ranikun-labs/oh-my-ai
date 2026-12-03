@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import { needsJiraFirstDevelopmentPreflight } from "./lib/jira-first-development-intent.mjs";
+import { OPT_IN_MARKER } from "./lib/jira-tracking-guard.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cases = [
@@ -383,6 +386,23 @@ for (const [prompt, expected] of cases) {
   assert.equal(needsJiraFirstDevelopmentPreflight(prompt), expected, prompt);
 }
 
+// Hook runs in an opted-in checkout (marker present) for the intent fixtures below. RPL-166 MINOR: the hint is
+// shown only in opted-in repositories; a plain checkout gets no Jira-first hint.
+const hookOptedDir = mkdtempSync(path.join(os.tmpdir(), "jira-first-opted-"));
+mkdirSync(path.join(hookOptedDir, ".oh-my-ai"), { recursive: true });
+writeFileSync(path.join(hookOptedDir, OPT_IN_MARKER), "");
+const hookPlainDir = mkdtempSync(path.join(os.tmpdir(), "jira-first-plain-"));
+{
+  const plain = spawnSync(process.execPath, [path.join(root, "scripts/prompt-routing-hook.mjs"), "--format=text"], {
+    cwd: hookPlainDir,
+    input: JSON.stringify({ prompt: "RPL-113 진행시켜", cwd: hookPlainDir }),
+    encoding: "utf8",
+    timeout: 10000,
+  });
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.ok(!plain.stdout.includes("Jira-first development preflight (advisory only)"), `non-opted repo must not show the Jira-first hint: ${plain.stdout}`);
+}
+
 for (const [prompt, expected] of [
   ["Carelog OAuth 개선 시작하자", true],
   ["RPL-113 기존 이슈 확인하고 이어서 개발해", true],
@@ -456,9 +476,9 @@ for (const [prompt, expected] of [
   ...resumeClosureCases,
   ...englishImperativeCases,
 ]) {
-  const result = spawnSync(process.execPath, ["scripts/prompt-routing-hook.mjs", "--format=text"], {
-    cwd: root,
-    input: JSON.stringify({ prompt }),
+  const result = spawnSync(process.execPath, [path.join(root, "scripts/prompt-routing-hook.mjs"), "--format=text"], {
+    cwd: hookOptedDir,
+    input: JSON.stringify({ prompt, cwd: hookOptedDir }),
     encoding: "utf8",
     timeout: 10000,
   });

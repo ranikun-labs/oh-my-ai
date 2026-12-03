@@ -505,4 +505,62 @@ const postOk = jiraPostToolUseFields(prOk, { options: rplBranch });
 assert.match(postOk.additionalContext, /pull\/230/u);
 assert.equal(postOk.systemMessage, undefined, "normal post has no warning");
 
+// RPL-166 8차 (Codex review): reproduction cases. `[M*]` expectations fail on the 7차 code; `control` cases pass before and after.
+const eightFailures = [];
+const expectDeny = (label, event, options = realOptions) => {
+  if (!denied(evaluatePreToolUse(event, options))) eightFailures.push(`${label}: expected deny, got allow`);
+};
+const expectAllow = (label, event, options = realOptions) => {
+  const decision = evaluatePreToolUse(event, options);
+  if (denied(decision)) eightFailures.push(`${label}: expected allow, got deny: ${JSON.stringify(decision)}`);
+};
+const gitIn = (dir, ...args) => {
+  const r = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8" });
+  assert.equal(r.status, 0, `git ${args.join(" ")}: ${r.stderr}`);
+};
+
+// MAJOR 1a: `gh pr new` is the alias of `gh pr create` and must be guarded the same way.
+expectDeny("[M1a] gh pr new (alias of create) from opted repo denied", inRepo(repoCwdNoKey, "gh pr new --title t --body b"));
+expectAllow("[M1a control] gh pr view is not guarded", inRepo(repoCwdNoKey, "gh pr view 12"));
+
+// MAJOR 1b: `gh -R <owner/repo>` naming an opted-in checkout beside a non-opted cwd is judged by that checkout's marker.
+const crossTarget = makeRepo("cross-target-8", "feat/no-ticket");
+const crossPlain = makeRepo("cross-plain-8", "feat/no-ticket", { optedIn: false });
+const crossCwd = makeRepo("cross-cwd-8", "feat/no-ticket", { optedIn: false });
+gitIn(crossTarget, "remote", "add", "origin", "https://github.com/acme-labs/target-8.git");
+gitIn(crossPlain, "remote", "add", "origin", "https://github.com/acme-labs/plain-8.git");
+gitIn(crossCwd, "remote", "add", "origin", "https://github.com/acme-labs/cwd-8.git");
+expectDeny("[M1b] gh -R opted-in repo from non-opted cwd (no key) denied", inRepo(crossCwd, "gh -R acme-labs/target-8 pr create --title t --body b"));
+expectAllow("[M1b control] gh -R non-opted repo from non-opted cwd allowed", inRepo(crossCwd, "gh -R acme-labs/plain-8 pr create --title t --body b"));
+expectAllow("[M1b control] gh -R opted-in repo with key in command allowed", inRepo(crossCwd, "gh -R acme-labs/target-8 pr create --title 'RPL-166 x' --body b"));
+expectAllow("[M1b control] gh -R opted-in repo with keyed --head allowed", inRepo(crossCwd, "gh -R acme-labs/target-8 pr create --head feat/rpl-166-x --title t --body b"));
+
+// MAJOR 1c: `--all` / `--mirror` push every local branch, and each pushed ref is judged on its own.
+const mixedRepo = makeRepo("push-all-mixed-8", "feat/rpl-166-main");
+gitIn(mixedRepo, "branch", "feat/no-ticket-x");
+const keyedRepo = makeRepo("push-all-keyed-8", "feat/rpl-166-a");
+gitIn(keyedRepo, "branch", "feat/rpl-9-b");
+expectDeny("[M1c] git push origin --all with a keyless branch denied (cwd keyed)", inRepo(repoCwdRpl, `git -C ${mixedRepo} push origin --all`));
+expectDeny("[M1c] git push --mirror with a keyless branch denied (cwd keyed)", inRepo(repoCwdRpl, `git -C ${mixedRepo} push --mirror origin`));
+expectDeny("[M1c] multiple refspecs: keyless second branch denied even with command key", inRepo(repoCwdRpl, `git -C ${mixedRepo} push origin feat/rpl-166-main feat/no-ticket-x # RPL-166`));
+expectAllow("[M1c control] push --all with every branch keyed allowed", inRepo(repoCwdNoKey, `git -C ${keyedRepo} push origin --all`));
+expectAllow("[M1c control] single keyed branch allowed", inRepo(repoCwdNoKey, `git -C ${mixedRepo} push origin feat/rpl-166-main`));
+
+// MAJOR 2a: required Jira fields must carry a value; an empty option id or empty Description value is not satisfied.
+const jiraWith = (patch) => ({ tool_name: CREATE_JIRA_TOOL, tool_input: { ...goodJira.tool_input, ...patch } });
+expectDeny("[M2a] empty Product option id denied", jiraWith({ additional_fields: { customfield_10108: { id: "", value: "Oh My AI" }, customfield_10109: { id: "10032" } } }), noRplBranch);
+expectDeny("[M2a] blank summary denied", jiraWith({ summary: "   " }), noRplBranch);
+expectDeny("[M2a] Description 'Product:' with empty value (value on next line) denied", jiraWith({ description: goodDescription.replace("Product: Oh My AI", "Product:") }), noRplBranch);
+expectAllow("[M2a control] complete create allowed", goodJira, noRplBranch);
+
+// MAJOR 2b: a PR URL is reported as created only when this call created it. "already exists" means an existing PR.
+const existsPost = (stdout, stderr) => ({ tool_name: "Bash", tool_input: { command: "gh pr create --title RPL-166" }, cwd: prRepo, tool_response: { stdout, stderr, is_error: false } });
+const createdReported = (event) => /PR 생성 성공/u.test(evaluatePostToolUse(event, realOptions)?.additionalContext ?? "");
+if (createdReported(existsPost("a pull request already exists:\nhttps://github.com/ranikun-labs/oh-my-ai/pull/230\n", ""))) eightFailures.push("[M2b] existing PR URL printed with 'already exists' (stdout) reported as created");
+if (createdReported(existsPost("https://github.com/ranikun-labs/oh-my-ai/pull/230\n", "a pull request for branch already exists"))) eightFailures.push("[M2b] existing PR URL with 'already exists' (stderr) reported as created");
+// Control (passes before the fix too): omitted create, an existing PR URL from gh pr view is never reported as created.
+if (createdReported({ tool_name: "Bash", tool_input: { command: "gh pr view 230" }, cwd: prRepo, tool_response: { stdout: "https://github.com/ranikun-labs/oh-my-ai/pull/230\n", stderr: "", is_error: false } })) eightFailures.push("[M2b control] omitted create (gh pr view) reported as created");
+
+assert.deepEqual(eightFailures, [], `RPL-166 8차 Codex review cases:\n  ${eightFailures.join("\n  ")}`);
+
 console.log(`passed: Jira tracking guard (${cases.length} PreToolUse cases, PostToolUse PR advisory, CLI hook path)`);
