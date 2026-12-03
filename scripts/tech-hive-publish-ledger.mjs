@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // RPL-197 Tech Hive publish step ledger CLI (no remote calls).
 //   begin  --subject <canonical-url-or-id> --steps detail,catalog[,jira_link] [--new]   (--new only after a DONE run)
-//   claim  --subject <s> --step <name> --owner <session-id>   atomically, BEFORE the remote write (exit 1 if not claimable)
+//   claim  --subject <s> --step <name> --owner <session-id>   atomically, BEFORE the remote write (exit 1 if not claimable);
+//          prints the idempotency key the page must carry as its marker, and the write deadline (5 min)
 //   heartbeat --subject <s> --step <name> --owner <session-id> extend the 15-minute claim lease during a slow write
 //   record --subject <s> --step <name> --status done|failed|unknown|skipped|pending [--owner <id>] [--ref <id>]
-//          [--version <n>] [--error <msg>] [--note <msg>] [--reconciled <reread evidence>]
+//          [--version <n>] [--error <msg>] [--note <msg>] [--reconciled <reread evidence>] [--verified]
+//          (--verified only after a readback by marker confirmed the page)
 //   plan   --subject <s>      prints the steps to run next (done steps are never repeated)
-//   report --subject <s>      exit 0 DONE, 3 PARTIAL, 4 FAILED, 5 NOT_STARTED
+//   report --subject <s>      exit 0 DONE, 3 PARTIAL, 4 FAILED, 5 NOT_STARTED, 6 UNVERIFIED (done but not readback-verified)
 import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
@@ -43,8 +45,8 @@ try {
   } else if (command === "claim") {
     const step = option(args, "--step");
     if (!step) fail("--step is required");
-    claimStep(file, subject, step, { owner: option(args, "--owner") });
-    process.stdout.write(`claimed: ${step}\n`);
+    const claim = claimStep(file, subject, step, { owner: option(args, "--owner") });
+    process.stdout.write(`claimed: ${step}\nidempotency key: ${claim.key}\nwrite deadline: ${claim.write_deadline}\n`);
   } else if (command === "heartbeat") {
     const step = option(args, "--step");
     if (!step) fail("--step is required");
@@ -62,6 +64,7 @@ try {
       note: option(args, "--note"),
       owner: option(args, "--owner"),
       reconciled: option(args, "--reconciled"),
+      verified: args.includes("--verified"),
     });
     process.stdout.write(`recorded: ${step}\n`);
   } else if (command === "plan") {
@@ -70,7 +73,7 @@ try {
   } else if (command === "report") {
     const summary = summarize(loadRun(file, subject));
     process.stdout.write(`${summary.text}\n`);
-    process.exit({ DONE: 0, PARTIAL: 3, FAILED: 4, NOT_STARTED: 5 }[summary.status]);
+    process.exit({ DONE: 0, PARTIAL: 3, FAILED: 4, NOT_STARTED: 5, UNVERIFIED: 6 }[summary.status]);
   } else {
     fail(`unknown command: ${command}`);
   }
