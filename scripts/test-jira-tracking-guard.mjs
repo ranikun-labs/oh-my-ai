@@ -13,8 +13,10 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CREATE_JIRA_TOOL = "mcp__Atlassian_MCP__createJiraIssue";
 const EXECUTE_WRITE_TOOL = "mcp__Atlassian_MCP__executeWrite";
 // Every guard case runs in an opted-in repository unless it says otherwise (RPL-166 scope change).
-const noRplBranch = { branch: "feat/no-ticket", optedIn: true };
-const rplBranch = { branch: "feat/rpl-166-jira-tracking-guard", optedIn: true };
+// RPL-166 9차: PR success is confirmed through GitHub. This fixture stands in for GitHub and lists every pull as created now.
+const apiListsEveryPull = slug => Array.from({ length: 999 }, (_, i) => ({ html_url: `https://github.com/${slug}/pull/${i + 1}`, number: i + 1, created_at: new Date().toISOString() }));
+const noRplBranch = { branch: "feat/no-ticket", optedIn: true, lookupPulls: apiListsEveryPull };
+const rplBranch = { branch: "feat/rpl-166-jira-tracking-guard", optedIn: true, lookupPulls: apiListsEveryPull };
 const notOptedIn = { branch: "feat/no-ticket", optedIn: false };
 const bash = (command) => ({ tool_name: "Bash", tool_input: { command }, cwd: root });
 const denied = (decision) => decision?.hookSpecificOutput?.permissionDecision === "deny";
@@ -157,7 +159,7 @@ const repoTargetNoKey = makeRepo("target-nokey", "feat/no-ticket");
 const repoTargetRpl = makeRepo("target-rpl", "feat/rpl-166-target");
 const repoTargetUnopted = makeRepo("target-unopted", "feat/no-ticket", { optedIn: false });
 const inRepo = (cwd, command) => ({ tool_name: "Bash", tool_input: { command }, cwd });
-const realOptions = {};
+const realOptions = { lookupPulls: apiListsEveryPull };
 const targetCases = [
   ["git -C other repo (no key) denied even though cwd branch has key", inRepo(repoCwdRpl, `git -C ${repoTargetNoKey} push origin feat/no-ticket`), realOptions, true],
   ["git -C other repo (key in its HEAD) allowed though cwd branch lacks key", inRepo(repoCwdNoKey, `git -C ${repoTargetRpl} push`), realOptions, false],
@@ -453,7 +455,7 @@ assert.match(mixedCtx, /연결된 RPL 키를 찾지 못했습니다/u, "PR witho
 // RPL-166 review MAJOR 2: the PR URL must belong to this call's resolved target repository (gh -R, else cwd origin).
 // Otherwise the URL is not recorded and the user is told why.
 const ghPost = (command, cwd, stdout) => ({ tool_name: "Bash", tool_input: { command }, cwd, tool_response: { stdout, is_error: false } });
-const keyedOptions = { optedIn: true, branch: "feat/rpl-166-pr" };
+const keyedOptions = { optedIn: true, branch: "feat/rpl-166-pr", lookupPulls: apiListsEveryPull };
 const recorded = (event) => /PR 생성 성공/u.test(evaluatePostToolUse(event, keyedOptions)?.additionalContext ?? "");
 assert.ok(!recorded(ghPost("gh -R other/fork pr create --title RPL-166", prRepo, `${prUrl(230)}\n`)), "URL of a repo other than gh -R target is not recorded");
 assert.ok(!recorded(ghPost("gh pr create --title RPL-166", prRepo, "https://github.com/other/fork/pull/5\n")), "URL of a repo other than cwd origin is not recorded");

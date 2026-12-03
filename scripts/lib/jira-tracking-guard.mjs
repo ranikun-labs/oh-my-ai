@@ -362,6 +362,23 @@ function gitAliasPush(target, subcommand, depth) {
 }
 
 // `inheritedCwd`: an earlier statement in the line changed the directory (see changesCwd).
+// RPL-166 9차: gh takes its target repository from -R/--repo, else from GH_REPO. The inline assignment (`GH_REPO=… gh`)
+// and the hook process environment both count. An empty or shell-expanded value, a value that names no repository, or
+// a disagreement between the two is unverified (fail closed) rather than guessed.
+function ghTargetRepo(flagValue, env) {
+  const envValue = Object.prototype.hasOwnProperty.call(env, "GH_REPO") ? env.GH_REPO : (process.env.GH_REPO ?? null);
+  if (envValue === null) return { value: flagValue, unverified: false, reason: null };
+  if (envValue === "" || envValue.includes(DYN)) {
+    return { value: flagValue, unverified: true, reason: "GH_REPO 값이 비어 있거나 셸 치환이라 대상 저장소를 확정할 수 없음" };
+  }
+  const envSlug = slugFromGhRepoFlag(envValue);
+  if (envSlug === null) return { value: flagValue, unverified: true, reason: "GH_REPO 값이 owner/repo 형식이 아님" };
+  if (flagValue !== null && slugFromGhRepoFlag(flagValue) !== envSlug) {
+    return { value: flagValue, unverified: true, reason: "GH_REPO와 -R이 서로 다른 저장소를 가리킴" };
+  }
+  return { value: flagValue ?? envValue, unverified: false, reason: null };
+}
+
 function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = false) {
   const env = {};
   const collect = token => {
@@ -416,7 +433,8 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
     const create = ghPrCreateHead(args);
     if (!create) return [{ program, action: null }];
     const { target } = parseGitGlobals([], cwd, env, cwdChanged);
-    return [{ program, action: "gh pr create", ...target, unverified: inheritedUnverified || target.unverified, branches: [create.head || HEAD_REF], repo: create.repo }];
+    const repo = ghTargetRepo(create.repo, env);
+    return [{ program, action: "gh pr create", ...target, unverified: inheritedUnverified || target.unverified || repo.unverified, reason: repo.reason ?? target.reason, branches: [create.head || HEAD_REF], repo: repo.value }];
   }
   if (SHELLS.has(program)) {
     const script = shellScript(args);
@@ -523,7 +541,7 @@ export function resolveGuardContext(target, options = {}) {
 function findCheckoutBySlug(slug, repoRoot) {
   const parent = path.dirname(repoRoot);
   let siblings = [];
-  try { siblings = readdirSync(parent).slice(0, 64).map(name => path.join(parent, name)); } catch { siblings = []; }
+  try { siblings = readdirSync(parent).map(name => path.join(parent, name)); } catch { siblings = []; }
   for (const dir of [repoRoot, ...siblings]) {
     if (!existsSync(path.join(dir, ".git"))) continue;
     if (slugFromRemoteUrl(gitQuery(["-C", dir, "remote", "get-url", "origin"], dir)) === slug) return dir;
@@ -574,7 +592,8 @@ function deny(reason) {
 }
 
 function isFilled(value) {
-  if (Array.isArray(value)) return value.length > 0;
+  // RPL-166 9차: every element must be filled; `[{}]`, `[{"id":""}]` and `[""]` are empty.
+  if (Array.isArray(value)) return value.length > 0 && value.every(isFilled);
   if (typeof value === "number") return Number.isFinite(value);
   // RPL-166 8차: a select field is satisfied by its option id only; a label alone (value) is not a filled field.
   if (value && typeof value === "object") return isFilled(value.id);
@@ -714,6 +733,27 @@ function slugFromGhRepoFlag(value) {
   return slug.length === 2 ? `${slug[0]}/${slug[1]}`.toLowerCase() : null;
 }
 
+// RPL-166 9차: a PR counts as created only when GitHub lists it as open for the branch it was created from, with the URL
+// printed by this call and a created_at inside the window. The lookup is injectable (options.lookupPulls) for tests.
+export const PR_CREATE_WINDOW_MS = 30 * 60 * 1000;
+export function defaultLookupPulls(slug, branch) {
+  const owner = slug.split("/")[0];
+  const head = encodeURIComponent(`${owner}:${branch}`);
+  const result = spawnSync("gh", ["api", `repos/${slug}/pulls?head=${head}&state=open`], { encoding: "utf8", timeout: 8000 });
+  if (result.status !== 0) return null;
+  try {
+    const parsed = JSON.parse(result.stdout);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+function listsCreatedPull(pulls, prUrl, now) {
+  const wanted = prUrl.toLowerCase();
+  return pulls.some(pr => pr && String(pr.html_url ?? "").toLowerCase() === wanted
+    && Date.parse(pr.created_at) >= now - PR_CREATE_WINDOW_MS);
+}
+
 // Returns extra context only; never blocks. A PR created without a linked key is reported, not guessed.
 export function evaluatePostToolUse(event, options = {}) {
   if (event?.tool_name !== "Bash") return null;
@@ -755,6 +795,15 @@ export function evaluatePostToolUse(event, options = {}) {
   if (!expectedRepo || slugFromPrUrl(prUrl) !== expectedRepo) {
     return {
       additionalContext: `[HARNESS:jira-tracking] PR 링크(${prUrl})가 이번 gh 호출의 대상 저장소(${expectedRepo ?? "확인 불가"})와 일치하지 않아 기록하지 않았습니다. 추측하지 말고 gh pr view로 실제 생성 저장소를 확인한 뒤 Jira에 기록하세요.`,
+    };
+  }
+
+  // RPL-166 9차: the output URL alone is not proof. GitHub must list this PR for the branch the call was judged on.
+  const branch = contextBranches(ctx, target)[0] ?? "";
+  const pulls = branch ? (options.lookupPulls ?? defaultLookupPulls)(expectedRepo, branch) : null;
+  if (!Array.isArray(pulls) || !listsCreatedPull(pulls, prUrl, Date.now())) {
+    return {
+      additionalContext: `[HARNESS:jira-tracking] PR 링크(${prUrl})를 GitHub에서 이번 호출의 PR로 확인하지 못해 기록하지 않았습니다. 출력 문자열만으로는 생성 여부를 판단하지 않습니다. gh pr view로 확인한 뒤 Jira에 기록하세요.`,
     };
   }
 
