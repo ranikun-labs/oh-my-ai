@@ -20,10 +20,13 @@ const returnContractTerms = ['fixed full HEAD SHA', 'required CI', 'CI run link 
 
 // F4 bullet: 제한 정의로 디스패치, 미제한 Writer 재개 금지, 런타임 미증명 시 NOT_RUN/UNKNOWN.
 const f4Bullet = [
-  '**Restricted Writer dispatch and resume.**',
+  '**Restricted Writer dispatch and resume (fail-closed).**',
   'tool-restricted Writer definition',
   '.claude/agents/harness-writer.md',
-  'must not be resumed for further Writer work',
+  'do not dispatch or resume an unrestricted Writer',
+  'mark that Lane BLOCKED with the exact resume condition',
+  'unless the Owner explicitly approves a bounded exception for that Lane',
+  'Never substitute Main or a more expensive model',
   'NOT_RUN or UNKNOWN',
   'a static check is never reported as runtime enforcement',
 ];
@@ -99,9 +102,19 @@ assert.throws(
   'negative check did not fail: required CI removed',
 );
 assert.throws(
-  () => checkRoleRules(f4.replace('must not be resumed for further Writer work', ''), devFlow),
+  () => checkRoleRules(f4.replace('do not dispatch or resume an unrestricted Writer', ''), devFlow),
   undefined,
-  'negative check did not fail: no-resume sentence removed',
+  'negative check did not fail: fail-closed no-dispatch sentence removed',
+);
+assert.throws(
+  () => checkRoleRules(f4.replace('mark that Lane BLOCKED with the exact resume condition', ''), devFlow),
+  undefined,
+  'negative check did not fail: BLOCKED wording removed',
+);
+assert.throws(
+  () => checkRoleRules(f4.replace('(fail-closed)', ''), devFlow),
+  undefined,
+  'negative check did not fail: fail-closed heading removed',
 );
 assert.throws(
   () => checkRoleRules(f4.replace('.claude/agents/harness-writer.md', ''), devFlow),
@@ -114,4 +127,4 @@ assert.throws(
   'negative check did not fail: dev-main-flow reference removed',
 );
 
-console.log('Writer agent contract: frontmatter, exact allowlist, denylist, return contract, adaptive restricted-dispatch rule and dev-main-flow reference PASS; 7 negative mutations FAIL as expected. Runtime tool hiding and runtime restricted dispatch NOT_RUN (requires agent reload and a live F4 run).');
+console.log('Writer agent contract: frontmatter, exact allowlist, denylist, return contract, fail-closed adaptive restricted-dispatch rule and dev-main-flow reference PASS; 9 negative mutations FAIL as expected. Runtime tool hiding and runtime restricted dispatch NOT_RUN (requires agent reload and a live F4 run).');
