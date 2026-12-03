@@ -724,8 +724,11 @@ export function readMarkdownEvidence(markdown, { proseOnly = false } = {}) {
 // values never counted), then character references. Only the text that remains can be evidence.
 // A character counts as visible if it is a letter, number, symbol, or punctuation mark.
 // Whitespace, format characters (ZWSP, ZWNJ, BOM), and controls are invisible.
+// Whitespace and invisible format characters are removed before the check, so entities that decode
+// to them (ZeroWidthSpace, nbsp, ...) leave nothing visible.
+const INVISIBLE_CHARACTERS = /[\s ­​-‍⁠﻿⁢-⁤]/gu;
 function isVisibleCharacter(text) {
-  return /[\p{L}\p{N}\p{S}\p{P}]/u.test(text);
+  return /[\p{L}\p{N}\p{S}\p{P}]/u.test(text.replace(INVISIBLE_CHARACTERS, ""));
 }
 
 function hasVisibleText(text) {
@@ -760,6 +763,11 @@ const NAMED_CHARACTER_REFERENCES = new Map([
   ["amp", "&"], ["lt", "<"], ["gt", ">"], ["quot", "\""], ["apos", "'"],
   ["nbsp", "\u00A0"], ["ensp", "\u2002"], ["emsp", "\u2003"], ["thinsp", "\u2009"],
   ["zwnj", "\u200C"], ["zwj", "\u200D"],
+  ["ZeroWidthSpace", "\u200B"], ["ZeroWidthNonJoiner", "\u200C"], ["ZeroWidthJoiner", "\u200D"],
+  ["NoBreak", "\u2060"], ["NonBreakingSpace", "\u00A0"], ["shy", "\u00AD"],
+  ["InvisibleTimes", "\u2062"], ["InvisibleComma", "\u2063"], ["InvisiblePlus", "\u2064"],
+  ["ThinSpace", "\u2009"], ["hairsp", "\u200A"], ["MediumSpace", "\u205F"],
+  ["Tab", "\t"], ["NewLine", "\n"],
   ["copy", "\u00A9"], ["reg", "\u00AE"], ["trade", "\u2122"], ["check", "\u2713"], ["cross", "\u2717"],
   ["times", "\u00D7"], ["middot", "\u00B7"], ["bull", "\u2022"], ["hellip", "\u2026"],
   ["ndash", "\u2013"], ["mdash", "\u2014"], ["lsquo", "\u2018"], ["rsquo", "\u2019"],
@@ -771,7 +779,10 @@ const NAMED_CHARACTER_REFERENCES = new Map([
 // to nothing. A decoded line break becomes a space so line counts stay aligned.
 function decodeHtmlCharacterReferences(text) {
   return text.replace(/&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([A-Za-z][A-Za-z0-9]*));/gu, (match, decimal, hex, name) => {
-    if (name !== undefined) return NAMED_CHARACTER_REFERENCES.get(name) ?? match;
+    if (name !== undefined) {
+      const named = NAMED_CHARACTER_REFERENCES.get(name);
+      return named === undefined ? match : named.replace(/[\r\n]/gu, " ");
+    }
     const codePoint = decimal !== undefined ? Number.parseInt(decimal, 10) : Number.parseInt(hex, 16);
     const isScalarValue = codePoint > 0 && codePoint <= 0x10FFFF && (codePoint < 0xD800 || codePoint > 0xDFFF);
     if (!isScalarValue) return "";
