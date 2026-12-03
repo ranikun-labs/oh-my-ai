@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { matchSkillCandidatesWithStatus } from "./lib/routing-status.mjs";
 import { loadContextConfig } from "./lib/oh-my-ai-context.mjs";
 import { needsJiraFirstDevelopmentPreflight } from "./lib/jira-first-development-intent.mjs";
+import { isJiraTrackingOptedIn } from "./lib/jira-tracking-guard.mjs";
 import { extractRoutingPrompt } from "./lib/routing-prompt-source.mjs";
 import {
   appendAutomationCandidate,
@@ -42,7 +43,9 @@ process.stdin.on("end", () => {
   const sessionId = String(event.session_id || event.sessionId || "");
   // context.inject=off 는 advisory 주입만 끈다. 설정 실패는 기본값(on)으로 돌아간다.
   const inject = loadContextConfig(process.env).inject !== "off";
-  const payload = buildPromptRoutingPayload(prompt, { runtime, sessionId, inject, originalPrompt });
+  // RPL-166 MINOR: the Jira-first hint is shown only in repositories that opted in to the Jira tracking guard.
+  const jiraOptedIn = isJiraTrackingOptedIn(String(event.cwd || process.cwd()));
+  const payload = buildPromptRoutingPayload(prompt, { runtime, sessionId, inject, originalPrompt, jiraOptedIn });
 
   if (format === "routing-json") {
     process.stdout.write(`${JSON.stringify(payload.routing, null, 2)}\n`);
@@ -94,7 +97,7 @@ function buildPromptRoutingPayload(prompt, options = {}) {
   const runtime = options.runtime;
   const sessionId = options.sessionId;
   // inject=false: 스킬 후보·toil/handoff/project-context 힌트·work-start 제안 같은 advisory 문구만 뺀다.
-  // Jira-first 힌트는 항상 켠다: Jira Create/Update 승인 경계와 중복 이슈 방지를 알리는 안전 문구라서 주입 설정으로 끄지 않는다.
+  // Jira-first 힌트는 injection 설정과 무관하게 opt-in 저장소에서만 켠다 (RPL-166): 비-opt-in 저장소에는 Jira 힌트를 보내지 않는다.
   // state 쓰기(toil 후보 기록)·실패 진단 문구·라우팅 경고도 계속 남긴다 (telemetry/진단은 설정과 무관).
   const inject = options.inject !== false;
   const explicitWorkStart = hasExplicitWorkStartInvocation(prompt, runtime);
@@ -126,7 +129,7 @@ function buildPromptRoutingPayload(prompt, options = {}) {
 
   let workStartSuggestion = null;
 
-  if (needsJiraFirstDevelopmentPreflight(prompt)) {
+  if (options.jiraOptedIn === true && needsJiraFirstDevelopmentPreflight(prompt)) {
     notes.push("- Jira-first development preflight (advisory only): for trackable new work or an existing approved development objective, use the connected read-only Jira search capability before implementation; reuse a verified matching Primary Issue. If the search succeeds completely with no suitable Issue, prepare the existing Ticket Contract and Create Preview candidate for human approval; a failed, partial, or unavailable search is not evidence of no Issue. Similar or ambiguous matches require resolution, not creation. Inspect applicable Skill contracts; do not implicitly invoke jira-work or work-start. This hint never approves Jira Create/Update or Git Write.");
   }
 
