@@ -710,6 +710,36 @@ for (const cell of ["<https://ci.example.invalid/run/42>", "&lt;https://ci.examp
   assert.equal(result.valid, true, `autolink-only CI cell must be accepted: ${cell}: ${result.errors.join("; ")}`);
 }
 console.log(`f1 empty-cell tokenizer fixtures passed: ${emptyCellFixtures.length} empty + ${filledCellFixtures.length} filled + 2 CI autolink reports`);
+// Visibility is decided after decoding every character reference: a cell is filled only when
+// some decoded character is a letter, number, symbol, or punctuation mark. Whitespace, format
+// characters (ZWSP, ZWNJ, BOM) and unknown named entities are invisible.
+const invisibleDecodedCells = [
+  ["hex space entity", "&#x2003;"],
+  ["decimal space entity", "&#8195;"],
+  ["decimal zero-width space entity", "&#8203;"],
+  ["literal zero-width space", "\u200B"],
+  ["hex ideographic space entity", "&#x3000;"],
+  ["zero-width non-joiner name", "&zwnj;"],
+  ["BOM entity inside empty span", "<span>&#xFEFF;</span>"],
+  ["unknown named entity", "&foobar;"],
+];
+for (const [label, cell] of invisibleDecodedCells) {
+  for (const options of [{}, { proseOnly: true }]) {
+    assert.equal(readMarkdownEvidence(cell, options).text, "", `invisible decoded content must stay empty (${JSON.stringify(options)}): ${label}`);
+  }
+}
+const visibleDecodedCells = [
+  ["plain report text", "15 passed"],
+  ["bare autolink", "<https://example.com/x>"],
+  ["escaped autolink", "&lt;https://example.com/x&gt;"],
+  ["visible text after non-ASCII attribute", '<span données="x">15 passed</span>'],
+];
+for (const [label, cell] of visibleDecodedCells) {
+  for (const options of [{}, { proseOnly: true }]) {
+    assert.notEqual(readMarkdownEvidence(cell, options).text, "", `visible decoded content must be evidence (${JSON.stringify(options)}): ${label}`);
+  }
+}
+console.log(`f1 decoded-visibility fixtures passed: ${invisibleDecodedCells.length} invisible + ${visibleDecodedCells.length} visible`);
 const ownerGateLine = "- Owner Gate: PENDING — Source Merge 승인은 별도다.";
 const visibleConflictingGateLines = [
   "- owner gate: BLOCKED — another decision",
@@ -1505,4 +1535,30 @@ try {
   }
 } finally {
   fs.rmSync(usageFixtureDir, { recursive: true, force: true });
+}
+
+// CLI exit codes for decoded visibility: an invisible CI cell makes the report invalid (exit 1),
+// a visible autolink keeps it valid (exit 0).
+const decodedVisibilityDir = fs.mkdtempSync(path.join(os.tmpdir(), "f1-decoded-visibility-"));
+try {
+  const cliCases = [
+    ["invisible hex space entity", "&#x2003;", 1],
+    ["invisible literal zero-width space", "\u200B", 1],
+    ["invisible unknown named entity", "&foobar;", 1],
+    ["visible autolink", "<https://example.com/x>", 0],
+  ];
+  for (const [index, [label, cell, expectedStatus]] of cliCases.entries()) {
+    const reportPath = path.join(decodedVisibilityDir, `case-${index}.md`);
+    fs.writeFileSync(reportPath, validReport.replace(/^- CI: NOT_RUN.*$/mu, `- CI: PASS — ${cell}`));
+    const cli = spawnSync(process.execPath, [checkerPath, reportPath], { cwd: os.tmpdir(), encoding: "utf8", timeout: 5000 });
+    if (cli.error?.code === "EPERM") {
+      console.log("f1 decoded-visibility CLI fixtures NOT_RUN: sandbox spawnSync EPERM");
+      break;
+    }
+    assert.equal(cli.error, undefined, cli.error?.message);
+    assert.equal(cli.status, expectedStatus, `${label}: exit ${cli.status}\n${cli.stdout}\n${cli.stderr}`);
+  }
+  console.log(`f1 decoded-visibility CLI fixtures passed: ${cliCases.length} cases`);
+} finally {
+  fs.rmSync(decodedVisibilityDir, { recursive: true, force: true });
 }
