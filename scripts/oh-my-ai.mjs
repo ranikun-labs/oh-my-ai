@@ -16,6 +16,7 @@ import {
 } from "./lib/context-checkpoint-state.mjs";
 import { rememberWorkStartExecution } from "./lib/work-start-execution-state.mjs";
 import { appendHookFailure } from "./lib/hook-failure-state.mjs";
+import { evaluateJiraCreateGuard } from "./lib/jira-create-field-guard.mjs";
 import { handleJiraTicketRuntimeInput } from "./lib/jira-ticket-runtime-entry.mjs";
 import { formatWorkStateObservationView } from "./lib/work-state-observation-view.mjs";
 import { formatWorkTree } from "./lib/work-tree-view.mjs";
@@ -184,6 +185,13 @@ function runHook(args) {
   }
 
   if (runtime === "claude" && eventName === "PreToolUse") {
+    // RPL-161: direct Jira create guard. Runs in-process; errors fail open with one stderr warning.
+    const jiraGuard = evaluateJiraCreateGuard(input, process.env);
+    if (jiraGuard.warning) process.stderr.write(`${jiraGuard.warning}\n`);
+    if (jiraGuard.output) {
+      process.stdout.write(`${JSON.stringify(jiraGuard.output)}\n`);
+      process.exit(0);
+    }
     // RPL-196: Tech Hive publish gate. Child failure or timeout fails open.
     const gateScript = path.join(findRepoRoot(), "scripts", "tech-hive-publish-check.mjs");
     if (fs.existsSync(gateScript)) {
