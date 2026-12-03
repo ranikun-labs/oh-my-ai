@@ -328,6 +328,52 @@ for (const [label, command, cwd, expectBlock] of policyCases) {
 }
 assert.deepEqual(policyFailures, [], `RPL-166 6차 unknown-target policy cases:\n  ${policyFailures.join("\n  ")}`);
 
+// RPL-166 7차 (Owner decision): the "unknown target -> block" rule applies only when the hook's own repository (cwd) is
+// opted in. From a non-opted cwd, unresolvable targets are allowed. Opted-in cwd keeps blocking exactly as before.
+// `allow` cases from a non-opted cwd are reproduction cases: the 6차 code blocks them (FAIL before the fix).
+const unoptedDefault = makeRepo("cwd-unopted-7", "feat/no-ticket", { optedIn: false });
+const optedAlias = makeRepo("alias-opted-7", "feat/no-ticket");
+const unoptedAlias = makeRepo("alias-unopted-7", "feat/no-ticket", { optedIn: false });
+for (const dir of [optedAlias, unoptedAlias]) {
+  const r = spawnSync("git", ["-C", dir, "config", "alias.shell-push", "!git push origin"], { encoding: "utf8" });
+  assert.equal(r.status, 0, `git config alias.shell-push: ${r.stderr}`);
+}
+const unknownTargetForms = [
+  ["cd <no-key> && git push", `cd ${repoTargetNoKey} && git push origin feat/no-ticket`],
+  ["pushd <no-key> && git push", `pushd ${repoTargetNoKey} && git push origin feat/no-ticket`],
+  ["(cd <no-key> && git push)", `(cd ${repoTargetNoKey} && git push origin feat/no-ticket)`],
+  ["env -C <no-key> git push", `env -C ${repoTargetNoKey} git push origin feat/no-ticket`],
+  ["$CMD push (CMD=git)", "CMD=git; $CMD push origin feat/no-ticket"],
+  ["$GIT push (unset variable)", "$GIT push origin feat/no-ticket"],
+  ["git \"$SUB\" (subcommand variable)", 'git "$SUB" origin feat/no-ticket'],
+  ["git $(echo push)", "git $(echo push) origin feat/no-ticket"],
+  ["bash -c \"$X\"", 'bash -c "$X"'],
+  ["eval \"$X\"", 'eval "$X"'],
+  ["export GIT_DIR then push", `export GIT_DIR=${bareNoKey}; git push`],
+  ["source then push", "source ./env.sh && git push"],
+  ["GIT_DIR from substitution", `GIT_DIR=$(echo ${bareNoKey}) git push`],
+  ["git -C \"$REPO\"", 'git -C "$REPO" push origin feat/no-ticket'],
+  ["GIT_CONFIG_COUNT leading assignment", "GIT_CONFIG_COUNT=1 git push origin feat/rpl-166-cwd"],
+  ["git <shell alias> (!alias)", "git shell-push", optedAlias, unoptedAlias],
+];
+const unknownFailures = [];
+const checkUnknown = (label, event, expectBlock) => {
+  const decision = evaluatePreToolUse(event, realOptions);
+  if (denied(decision) !== expectBlock) unknownFailures.push(`${label}: expected ${expectBlock ? "deny" : "allow"}, got ${denied(decision) ? "deny" : "allow"}`);
+  else if (expectBlock && !/\(RPL-166\)/u.test(decision.hookSpecificOutput.permissionDecisionReason)) unknownFailures.push(`${label}: deny reason lacks RPL-166 explanation`);
+};
+for (const [label, command, optedCwd = repoCwdNoKey, unoptedCwd = unoptedDefault] of unknownTargetForms) {
+  checkUnknown(`[opted cwd] ${label}`, { tool_name: "Bash", tool_input: { command }, cwd: optedCwd }, true);
+  checkUnknown(`[non-opted cwd] ${label}`, { tool_name: "Bash", tool_input: { command }, cwd: unoptedCwd }, false);
+}
+// Known residual (Owner-accepted): from a non-opted cwd, `cd <opted-in repo> && git push` is not blocked, because the
+// hook cannot know the cd target's opt-in state. Kept visible by the "cd <no-key> && git push" non-opted case above.
+// PostToolUse: an unresolved gh pr create target is advisory only in an opted-in cwd; silent elsewhere.
+const unknownPrPost = (cwd) => ({ tool_name: "Bash", tool_input: { command: `cd ${repoTargetNoKey} && gh pr create --title t` }, cwd, tool_response: { stdout: "https://github.com/ranikun-labs/oh-my-ai/pull/230\n", is_error: false } });
+if (evaluatePostToolUse(unknownPrPost(unoptedDefault), realOptions) !== null) unknownFailures.push("[non-opted cwd] PostToolUse unresolved PR target: expected silent, got advisory");
+if (!/대상 저장소를 확정할 수 없어/u.test(evaluatePostToolUse(unknownPrPost(repoCwdNoKey), realOptions)?.additionalContext ?? "")) unknownFailures.push("[opted cwd] PostToolUse unresolved PR target: expected advisory");
+assert.deepEqual(unknownFailures, [], `RPL-166 7차 opt-in scoped unknown-target cases:\n  ${unknownFailures.join("\n  ")}`);
+
 // Matcher: Claude Code tests the matcher as an unanchored JS regex against the full tool name (mcp__server__tool).
 const matcherRe = new RegExp(PRE_TOOL_USE_MATCHER, "u");
 for (const name of ["Bash", CREATE_SESSION_TOOL, CREATE_JIRA_TOOL, EXECUTE_WRITE_TOOL, "mcp__atlassian__createJiraIssue"]) {
