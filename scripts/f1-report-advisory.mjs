@@ -715,10 +715,31 @@ export function readMarkdownEvidence(markdown, { proseOnly = false } = {}) {
   return { text, hasOpaqueEvidence };
 }
 
-// The single definition of "visible text": non-whitespace left after HTML tokens are
-// removed (see stripHtmlTokens) and whitespace entities are treated as spaces.
+// The single definition of "visible text". Callers remove HTML tags and comments first
+// (see stripHtmlTokens). Every character reference is then decoded, and the text is visible
+// only if a decoded character is a letter, number, symbol, or punctuation mark. Whitespace,
+// format characters (ZWSP, ZWNJ, BOM), controls, and unknown named entities are invisible.
 function hasVisibleText(text) {
-  return text.replace(/&(?:nbsp|ensp|emsp|thinsp|#160|#xa0|#32|#x20);/giu, " ").trim().length > 0;
+  return /[\p{L}\p{N}\p{S}\p{P}]/u.test(decodeHtmlCharacterReferences(text));
+}
+
+// Named references the evidence checks can meet. Any other name decodes to nothing, so an
+// unknown entity never counts as visible text.
+const NAMED_CHARACTER_REFERENCES = new Map([
+  ["amp", "&"], ["lt", "<"], ["gt", ">"], ["quot", "\""], ["apos", "'"],
+  ["nbsp", "\u00A0"], ["ensp", "\u2002"], ["emsp", "\u2003"], ["thinsp", "\u2009"],
+  ["zwnj", "\u200C"], ["zwj", "\u200D"],
+]);
+
+// Decodes named, decimal, and hex references in one pass, so "&amp;#x2003;" stays literal text.
+// A reference needs its ';' (CommonMark). Code points outside Unicode scalar values decode to nothing.
+function decodeHtmlCharacterReferences(text) {
+  return text.replace(/&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([A-Za-z][A-Za-z0-9]*));/gu, (match, decimal, hex, name) => {
+    if (name !== undefined) return NAMED_CHARACTER_REFERENCES.get(name) ?? "";
+    const codePoint = decimal !== undefined ? Number.parseInt(decimal, 10) : Number.parseInt(hex, 16);
+    const isScalarValue = codePoint > 0 && codePoint <= 0x10FFFF && (codePoint < 0xD800 || codePoint > 0xDFFF);
+    return isScalarValue ? String.fromCodePoint(codePoint) : "";
+  });
 }
 
 // Removes HTML tags and comments from each paragraph-sized run of lines and returns the
