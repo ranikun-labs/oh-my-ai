@@ -49,10 +49,16 @@ function checkMissingFieldBlocked(evaluate) {
 }
 
 let passed = 0;
+const failures = [];
 function ok(id, fn) {
-  fn();
-  passed += 1;
-  console.log(`passed: ${id}`);
+  try {
+    fn();
+    passed += 1;
+    console.log(`passed: ${id}`);
+  } catch (error) {
+    failures.push(id);
+    console.log(`FAILED: ${id}: ${String(error.message).split("\n")[0]}`);
+  }
 }
 
 ok("JG-001 no config file is a no-op allow", () => {
@@ -68,7 +74,8 @@ ok("JG-002 unconfigured project is allowed", () => {
 ok("JG-003 sub-task is exempt", () => {
   assert.deepEqual(evaluateJiraCreateGuard(input({ issueTypeName: "하위 작업" }), ENV), {});
   assert.deepEqual(evaluateJiraCreateGuard(input({ issueTypeName: "Sub-task" }), ENV), {});
-  assert.deepEqual(evaluateJiraCreateGuard(input({ issueType: "Subtask" }), ENV), {});
+  // The helper defaults issueTypeName to "Task"; drop it so issueType is the only key present.
+  assert.deepEqual(evaluateJiraCreateGuard(input({ issueTypeName: undefined, issueType: "Subtask" }), ENV), {});
 });
 
 ok("JG-004 both fields present by id are allowed", () => {
@@ -90,7 +97,7 @@ ok("JG-006 one missing field is denied and named", () => {
 });
 
 ok("JG-007 empty values are denied (object, string, null, array, blank)", () => {
-  const empties = [{}, "", "   ", null, [], { id: "" }, { name: "only-name" }];
+  const empties = [{}, "", "   ", null, [], { id: "" }, [""], [{}], [{ id: " " }], { id: "", value: " ", name: "" }];
   for (const empty of empties) {
     const res = evaluateJiraCreateGuard(input({
       additional_fields: { [PRODUCT.id]: empty, [COMPONENT.id]: { id: "1" } },
@@ -172,4 +179,76 @@ ok("JG-016 negative self-check: allow-all guard fails the missing-field case", (
   assert.ok(failed, "missing-field assertion must fail when the guard allows everything");
 });
 
+ok("JG-017 conflicting issue types are not exempt, in either key order", () => {
+  const sub = evaluateJiraCreateGuard(input({ issueTypeName: "Sub-task", issueType: "Task" }), ENV);
+  assert.ok(denied(sub), "Sub-task + Task must not be exempt");
+  assert.match(reasonOf(sub), /Product/);
+  const reversed = evaluateJiraCreateGuard(input({ issueTypeName: "Task", issueType: "Subtask" }), ENV);
+  assert.ok(denied(reversed), "Task + Subtask must not be exempt");
+});
+
+ok("JG-018 exempt only when all present issue types are one exempt type", () => {
+  // Two different spellings of exempt types are two different values: not exempt.
+  assert.ok(denied(evaluateJiraCreateGuard(input({ issueTypeName: "하위 작업", issueType: "Sub-task" }), ENV)));
+  // The same exempt type on both keys (case-insensitive) stays exempt.
+  assert.deepEqual(evaluateJiraCreateGuard(input({ issueTypeName: "sub-task", issueType: "SUB-TASK" }), ENV), {});
+  // A blank key is not present, so the remaining exempt type decides.
+  assert.deepEqual(evaluateJiraCreateGuard(input({ issueTypeName: "Subtask", issueType: "  " }), ENV), {});
+});
+
+ok("JG-019 containers without a valid entry are empty", () => {
+  const emptyContainers = [{}, [], [{}], [""], [{ id: " " }], [null], [[]]];
+  for (const container of emptyContainers) {
+    const res = evaluateJiraCreateGuard(input({
+      additional_fields: { [PRODUCT.id]: container, [COMPONENT.id]: { id: "1" } },
+    }), ENV);
+    assert.ok(denied(res), `container ${JSON.stringify(container)} must be denied`);
+    assert.match(reasonOf(res), /Product/);
+  }
+});
+
+ok("JG-020 a valid entry in name, value, or an array counts as filled", () => {
+  const filled = [{ name: "Core" }, { value: "Core" }, ["Core"], [{}, { id: "10100" }], [{ id: "", name: "Core" }], 10100];
+  for (const product of filled) {
+    const res = evaluateJiraCreateGuard(input({
+      additional_fields: { [PRODUCT.id]: product, [COMPONENT.id]: { id: "1" } },
+    }), ENV);
+    assert.deepEqual(res, {}, `product ${JSON.stringify(product)} must be allowed`);
+  }
+});
+
+ok("JG-021 a bad project entry is skipped alone; other projects stay guarded", () => {
+  const env = ENV_WITH_CONFIG("cfg-per-project", {
+    projects: {
+      RPL: CONFIG.projects.RPL,
+      BADREQ: { required: "Product" },
+      BADEXEMPT: { required: [PRODUCT], exempt_issue_types: "Sub-task" },
+      BADFIELD: { required: [{}] },
+    },
+  });
+  const rpl = evaluateJiraCreateGuard(input({ additional_fields: { [PRODUCT.id]: { id: "1" } } }), env);
+  assert.ok(denied(rpl), "valid RPL with a missing Component must still be denied");
+  assert.match(reasonOf(rpl), /Component/);
+  for (const key of ["BADREQ", "BADEXEMPT", "BADFIELD"]) {
+    assert.match(rpl.warning, new RegExp(key), `warning must name ${key}`);
+  }
+  const bad = evaluateJiraCreateGuard(input({ projectKey: "BADREQ" }), env);
+  assert.equal(bad.output, undefined, "the bad project itself is skipped");
+  assert.match(bad.warning, /BADREQ/);
+  const complete = evaluateJiraCreateGuard(input({
+    additional_fields: { [PRODUCT.id]: { id: "1" }, [COMPONENT.id]: { id: "2" } },
+  }), env);
+  assert.equal(complete.output, undefined);
+  assert.match(complete.warning, /BADREQ/);
+  // A file-level shape error still fails open for every project.
+  const whole = ENV_WITH_CONFIG("cfg-whole", { projects: [] });
+  const wholeRes = evaluateJiraCreateGuard(input(), whole);
+  assert.equal(wholeRes.output, undefined);
+  assert.match(wholeRes.warning, /fail-open/);
+});
+
+if (failures.length > 0) {
+  console.error(`jira create field guard: ${failures.length} FAILED: ${failures.join(", ")}`);
+  process.exit(1);
+}
 console.log(`jira create field guard: ${passed} PASS (offline fixtures; live Claude hook firing and real Jira create NOT_RUN)`);
