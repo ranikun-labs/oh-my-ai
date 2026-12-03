@@ -17,7 +17,33 @@
 - Check actual connected capabilities for page/catalog reads and intended writes, current permissions and concurrency/version tokens. Follow connector authoring guidance. For existing pages use `../../work-record-sync/SKILL.md` from this reference directory via authorized source resolution, retaining its scoped approval/readback rules. Do not bypass the creation workflow for new records. No global permission or preapproved tool grant is added by this skill.
 - Reread before mutation; if version/identity/approved content materially changes, stop and reconcile. Preserve unrelated body, fields, views, and existing formatting. Use conditional updates when supported. If the connector lacks a safe update or required workflow, return a draft with the exact blocker.
 - For an authorized new detail, create it once under the verified parent and read it back before linking the catalog. For existing detail, update only the authorized delta and read it back. Append or update only the verified catalog entry and fields; do not replace the entire catalog or alter schema/view settings. Catalog-only requests do not force detail creation.
-- If a write response is ambiguous, do not retry blindly; reread by exact ID or canonical identity. If a detail write succeeds but catalog linkage fails, preserve the detail ID and current version, report PARTIAL, and resume only the missing authorized link after rechecking duplicates. If catalog write succeeds but verification is inaccessible, mark UNKNOWN rather than success. No automatic rollback, deletion, or duplicate creation.
+- If a write response is ambiguous, do not retry blindly; reread by exact ID or canonical identity. If a detail write succeeds but catalog linkage fails, preserve the detail ID and current version, report PARTIAL, and resume only the missing authorized link after rechecking duplicates. If catalog verification is inaccessible, report UNVERIFIED. No automatic rollback, deletion, or duplicate creation.
+
+## Resume a new-detail publication (RPL-197)
+
+Use the Node 22.13+ ledger on the actual connector path, from the repository root. Start before registering the approved draft. Bind the site-qualified Space, verified canonical source URL and only the authorized link targets. Supply the same targets to resume. The title is `TH-<full SHA-256 of normalized canonical URL>`. Fragments are dropped, query parameters are retained. Use the returned title verbatim for registration, creation and lookup across devices. Keep the human-readable technology name in the detail body. For pre-existing differently titled details and catalog-only edits, keep the existing update procedure above.
+
+```sh
+ledger() { node scripts/tech-hive-publish-ledger.mjs "$@" --space "$CLOUD_ID/$SPACE_ID" --source "$CANONICAL_URL"; }
+ledger begin --catalog "$CATALOG_ID" --issue "$EXISTING_ISSUE_KEY"
+ledger plan
+ledger prepare --step detail --lookup "$(cat detail-before.json)"
+# Send exactly one approved create only if exit 0 AND action is "write".
+# Use the returned title. Keep the ticket for a definitive no-write rejection.
+ledger observe --step detail --lookup "$(cat detail-after.json)"
+ledger prepare --step catalog --lookup "$(cat catalog-before.json)"
+# If permitted, write only the approved entry. Then verify its stored link.
+ledger observe --step catalog --lookup "$(cat catalog-after.json)"
+ledger prepare --step jira_link --lookup "$(cat jira-before.json)"
+# If permitted, link the verified existing issue, then read back that exact link.
+ledger observe --step jira_link --lookup "$(cat jira-after.json)"
+ledger report --lookup "$(cat detail-final.json)"
+```
+
+- Each JSON file represents a **fresh connector read** for that command. Bind the query to the step's current `key` from `plan` before reading. Supply `{"key":"<query key>","complete":true,"ids":["<stored ID>"],"basis":"unknown"}`. For detail, enumerate the exact title across the entire specified Space, all result pages and relevant page types. Verify canonical identity, parent and approved body before accepting a singleton. For catalog and Jira, enumerate exact entries/links to the pinned detail on the approved target. Use distinct stable entry/link identities to expose duplicate rows. If the connector cannot distinguish them, visibility is incomplete, content differs, or pagination/readback fails, pass `complete:false` or `null`. Supply an empty list only for a verified absence.
+- A singleton is conclusive with `basis:"server-unique"` only when the target enforces uniqueness for that operation. Use `"single-publisher"` only with evidence that this one retained ledger accounts for **every** possible write to that identity, including in-flight requests. The ledger remembers if a person authorized an overlapping retry. A singleton after that retry stays UNVERIFIED under single-publisher evidence. For independent devices or an unknown writer history use `"unknown"` unless server enforcement is established. Permission to retry supplies no evidence of uniqueness. Keep supporting evidence with the readback. The CLI trusts the operator's connector observations.
+- On a title-exists rejection, immediately look up the exact title and `observe` the result. On timeout or lost receipt, stop with UNVERIFIED. A human-requested lookup yielding one verified match reuses its ID. A human-approved repeat requires a fresh, complete empty lookup and `prepare --step detail --retry-approved --lookup "$(cat detail-retry.json)"`. Apply the same rules to missing catalog/Jira links. A definite no-effect failure uses `ledger rejected --step catalog --ticket "$TICKET"`. Never classify a generic 400, timeout or conflict as a definite no-write failure. Repeat only failed or explicitly approved steps. Stop at DUPLICATE for human reconciliation, preserve the first confirmed ID and the connector evidence.
+- `plan` shows last observations. For the final report always refresh the detail title query. Exit 0 requires all selected steps verified and the fresh detail singleton. Other report exits are PARTIAL 3, FAILED 4, NOT_STARTED 5, UNVERIFIED 6 and DUPLICATE 7. Invalid commands or unreadable ledgers stop with exit 2. Keep the private XDG state directory on a local filesystem. A v1 ledger for the source requires manual reconciliation.
 
 ## Readback and reporting
 Verify exact stored page ID, title, parent, body/delta, catalog entry identity, detail link, and unchanged unrelated fields where observable. Distinguish connector receipt, persisted readback and rendered UI validation. Record the actual source and verification time. Report NOT_RUN for rendering or E2E not executed. No fabricated Jira key, document link, or implementation status.
