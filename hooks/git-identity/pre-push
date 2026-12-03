@@ -1,7 +1,8 @@
 #!/bin/sh
-# oh-my-ai git-identity guard (opt-in): pre-push wrapper. Not wired by setup.sh.
-# git passes: $1 = remote name, $2 = remote URL; stdin = pre-push ref lines.
-set -eu
+# oh-my-ai git-identity guard (opt-in): pre-push entrypoint. Not wired by setup.sh.
+# Runs the identity check, then the Jira tracking check (RPL-166). Both read the same ref lines, so stdin is saved once
+# and replayed to each check. git passes: $1 = remote name, $2 = remote URL; stdin = pre-push ref lines.
+set -u
 
 src="$0"
 while [ -h "$src" ]; do
@@ -15,4 +16,11 @@ done
 here="$(cd "$(dirname "$src")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 
-exec node "$repo/scripts/git-identity-guard.mjs" pre-push "$@"
+tmp="$(mktemp)" || exit 1
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp" || exit 1
+
+status=0
+node "$repo/scripts/git-identity-guard.mjs" pre-push "$@" < "$tmp" || status=1
+node "$repo/scripts/jira-tracking-pre-push.mjs" "$@" < "$tmp" || status=1
+exit "$status"
