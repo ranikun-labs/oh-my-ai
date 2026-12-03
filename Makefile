@@ -26,6 +26,10 @@ doctor-strict:
 work-start:
 	./scripts/work-start.sh
 
+.PHONY: test-tech-hive-publish-ledger
+test-tech-hive-publish-ledger:
+	node ./scripts/test-tech-hive-publish-ledger.mjs
+
 test-tech-hive-publish-check:
 	node ./scripts/test-tech-hive-publish-check.mjs
 

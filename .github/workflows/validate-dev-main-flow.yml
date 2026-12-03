@@ -31,6 +31,9 @@ jobs:
       - name: Run Tech Hive publish gate fixtures (offline)
         run: node scripts/test-tech-hive-publish-check.mjs
 
+      - name: Run Tech Hive partial publication fixtures (offline)
+        run: make test-tech-hive-publish-ledger
+
       - name: Validate Jira closure draft source contract
         run: node scripts/test-dev-main-flow-jira-closure-contract.mjs
 
