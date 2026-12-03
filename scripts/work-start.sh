@@ -118,6 +118,11 @@ claim_artifact_dir() {
   if [ -e "$OUT_DIR" ] || [ -L "$OUT_DIR" ]; then
     return 1
   fi
+  # Any existing claim path (including a FIFO or symlink) means the name is taken.
+  # Do not open it: opening a FIFO with noclobber blocks until a reader appears.
+  if [ -e "$claim" ] || [ -L "$claim" ]; then
+    return 1
+  fi
   if ! ( set -C; : > "$claim" ) 2>/dev/null; then
     if [ -e "$claim" ] || [ -L "$claim" ]; then
       return 1
@@ -131,7 +136,17 @@ claim_artifact_dir() {
     rm -f -- "$claim"
     return 1
   fi
-  mkdir "$OUT_DIR" 2>/dev/null || true
+  # A non-zero mkdir means another run (including an old-version `until mkdir`
+  # loop that takes no claim) got the name first: release and try the next suffix.
+  # Success is still confirmed below, because some mkdir builds exit 0 on EEXIST.
+  if ! mkdir "$OUT_DIR" 2>/dev/null; then
+    rm -f -- "$claim"
+    if [ -e "$OUT_DIR" ] || [ -L "$OUT_DIR" ]; then
+      return 1
+    fi
+    printf 'Work-start could not create artifact directory: %s\n' "$OUT_DIR" >&2
+    exit 1
+  fi
   rm -f -- "$claim"
   if [ ! -d "$OUT_DIR" ] || [ -L "$OUT_DIR" ]; then
     printf 'Work-start could not create artifact directory: %s\n' "$OUT_DIR" >&2
