@@ -1,0 +1,39 @@
+name: Rules snapshot owner approval
+
+# Fails when the git rules snapshot changes without an Owner APPROVED review on the PR head.
+# Setup for Owners: set the repository variable RULES_OWNER_LOGINS (comma-separated logins).
+# Without it the check fails closed. Branch protection should require this check where available.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  rules-snapshot-owner-approval:
+    name: rules-snapshot-owner-approval
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout exact PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run offline approval-gate self-test
+        run: node scripts/test-rules-snapshot-approval.mjs
+      - name: Check Owner approval for a changed rules snapshot
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RULES_OWNER_LOGINS: ${{ vars.RULES_OWNER_LOGINS }}
+        run: node scripts/ci/check-rules-snapshot-approval.mjs
