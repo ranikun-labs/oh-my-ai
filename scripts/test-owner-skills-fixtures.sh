@@ -23,6 +23,8 @@ run_setup() {
   local extra=()
   [ -n "${CONTINUE_ON_CONFLICT:-}" ] && extra+=("CONTINUE_ON_CONFLICT=$CONTINUE_ON_CONFLICT")
   [ -n "${OWNER_SKILLS_ALLOW_OUTSIDE_HOME:-}" ] && extra+=("OWNER_SKILLS_ALLOW_OUTSIDE_HOME=$OWNER_SKILLS_ALLOW_OUTSIDE_HOME")
+  # 상속된 원자성 캐시 변수 시뮬레이션용: env -i 가 지우지 않도록 명시적으로 전달한다.
+  [ -n "${OWNER_ATOMIC_OK:-}" ] && extra+=("OWNER_ATOMIC_OK=$OWNER_ATOMIC_OK")
   # TEST_SHIM_PATH 는 테스트 전용: PATH 앞에 래퍼 디렉터리를 끼워 넣는다(setup.sh 에는 테스트 훅이 없다).
   env -i PATH="${TEST_SHIM_PATH:-$PATH}" HOME="$home_dir" \
     CLAUDE_DIR="$home_dir/.claude" \
@@ -328,5 +330,30 @@ set -e
 [ "$(cat "$H19/.agents/skills/senior/SKILL.md")" = "user-owned" ] || fail "user directory content changed"
 grep -q "CONFLICT: Codex senior appeared" <<< "$out" || fail "non-atomic race not reported as CONFLICT: $out"
 echo "ok: non-atomic platform: link-into-directory race is CONFLICT, nothing left inside"
+
+# 20) '..' 이 섞인 미존재 경로가 HOME 안의 심링크를 거쳐 밖으로 나가는 경우(실제 설치 모드): 만들지 않고 거부한다.
+H20="$(new_home dotdot-symlink-escape)"
+mkdir -p "$TEMP_ROOT/dotdot-outside-target"
+ln -s "$TEMP_ROOT/dotdot-outside-target" "$H20/link"
+set +e
+out="$(env -i PATH="$PATH" HOME="$H20" CLAUDE_DIR="$H20/missing/../link/claude" CODEX_DIR="$H20/.codex" AGENT_DIR="$H20/.agents" LOCAL_BIN="$H20/.local/bin" "$REPO/setup.sh" --install-owner-skills 2>&1)"; rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "'..' + symlink escape must exit 1 (rc=$rc): $out"
+grep -q "FAIL: Claude skills root contains '..' under a missing directory" <<< "$out" || fail "'..' escape not reported as FAIL: $out"
+[ -z "$(ls -A "$TEMP_ROOT/dotdot-outside-target")" ] || fail "'..' + symlink escape linked outside HOME"
+[ ! -e "$TEMP_ROOT/dotdot-outside-target/claude" ] || fail "'..' + symlink escape created a directory outside HOME"
+echo "ok: '..' under a missing directory that escapes HOME through a symlink is refused, nothing created outside"
+
+# 21) 상속된 OWNER_ATOMIC_OK=1 은 무시된다: 원자 rename 이 없는 환경에서 FORCE 는 여전히 CONFLICT 로 보고한다.
+H21="$(new_home inherited-atomic-cache)"
+mkdir -p "$H21/.agents/skills" "$TEMP_ROOT/inherited-foreign"
+ln -s "$TEMP_ROOT/inherited-foreign" "$H21/.agents/skills/senior"
+set +e
+out="$(OWNER_ATOMIC_OK=1 TEST_SHIM_PATH="$NG:$PATH" run_setup "$H21" --install-owner-skills --force)"; rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "inherited OWNER_ATOMIC_OK=1 must not bypass the atomic probe (rc=$rc): $out"
+grep -q "CONFLICT: Codex senior FORCE unsupported on this platform (no atomic rename)" <<< "$out" || fail "inherited OWNER_ATOMIC_OK=1 not ignored: $out"
+[ "$(readlink "$H21/.agents/skills/senior")" = "$TEMP_ROOT/inherited-foreign" ] || fail "inherited OWNER_ATOMIC_OK=1 replaced the symlink"
+echo "ok: inherited OWNER_ATOMIC_OK=1 is ignored; FORCE on a non-atomic platform stays CONFLICT"
 
 echo "owner-skills fixtures: all passed (skills=$EXPECTED_COUNT)"

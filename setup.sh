@@ -6,6 +6,8 @@ CLAUDE_DIR="${CLAUDE_DIR:-$HOME/.claude}"
 CODEX_DIR="${CODEX_DIR:-$HOME/.codex}"
 AGENT_DIR="${AGENT_DIR:-$HOME/.agents}"
 LOCAL_BIN="${LOCAL_BIN:-$HOME/.local/bin}"
+# 원자성 probe 캐시(내부 전용). 상속된 환경변수를 믿지 않도록 비공개 이름을 쓰고 시작 시 항상 초기화한다.
+_owner_atomic_cache=""
 MODE="install-shared"
 PROFILE_NAME="${PROFILE:-}"
 DRY_RUN=0
@@ -1029,19 +1031,19 @@ install_dev_main_flow() {
 
 # 원자적 rename(mv -T)과 ln -T 가 실제로 동작하는지 한 번 확인한다(OS 이름으로 추측하지 않는다). 결과는 캐시한다.
 owner_atomic_ok() {
-  if [ -z "${OWNER_ATOMIC_OK:-}" ]; then
-    OWNER_ATOMIC_OK=0
+  if [ -z "$_owner_atomic_cache" ]; then
+    _owner_atomic_cache=0
     pd="$(mktemp -d "${TMPDIR:-/tmp}/oh-my-ai-probe.XXXXXX" 2>/dev/null)" || pd=""
     if [ -n "$pd" ]; then
       : > "$pd/a"
       if mv -T "$pd/a" "$pd/b" 2>/dev/null && ln -sT "$pd/b" "$pd/c" 2>/dev/null; then
-        OWNER_ATOMIC_OK=1
+        _owner_atomic_cache=1
       fi
       rm -f -- "$pd/a" "$pd/b" "$pd/c"
       rmdir -- "$pd" 2>/dev/null || true
     fi
   fi
-  [ "$OWNER_ATOMIC_OK" = "1" ]
+  [ "$_owner_atomic_cache" = "1" ]
 }
 
 # 없던 이름(dest)에 심링크를 만든다. 기존 dest 는 따라가지 않는다(원자 지원: ln -sT, 그 밖: ln -sn 후 owner_create_link 가 검증).
@@ -1195,6 +1197,15 @@ owner_root_path_check() {
         ;;
     esac
   fi
+  # 없는 경로에 '..' 이 있으면 문자열 정리 결과가 mkdir 후 커널 해석과 달라질 수 있다(뒤의 심링크를 건너뜀). 그런 경로는 만들지 않고 거부한다.
+  case "$root" in
+    */../*|*/..|../*|..)
+      if [ ! -e "$root" ]; then
+        say "FAIL: $label skills root contains '..' under a missing directory ($root); refusing (use a path without '..')"
+        return 1
+      fi
+      ;;
+  esac
   return 0
 }
 
@@ -1230,8 +1241,13 @@ owner_link_one() {
         OWNER_PLANNED=$((OWNER_PLANNED + 1))
         say "plan: $runtime $skill_id  $dest -> $source_dir"
       else
+        # root 를 만든 뒤 실제 경로(cd -P)를 다시 풀고 HOME 경계를 재검사한다. 검사한 실제 경로에만 링크를 만든다.
         st=0
-        mkdir -p "$root" && owner_create_link "$source_dir" "$dest" || st=$?
+        if mkdir -p "$root" && real_root="$(cd -P "$root" && pwd -P)" && owner_root_path_check "$runtime" "$real_root"; then
+          owner_create_link "$source_dir" "$real_root/$skill_id" || st=$?
+        else
+          st=1
+        fi
         case "$st" in
           0)
             OWNER_LINKED=$((OWNER_LINKED + 1))
