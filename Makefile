@@ -20,6 +20,16 @@ install-dev-main-flow:
 	$(if $(or $(filter-out 0 1,$(or $(DRY_RUN),0)),$(filter-out 1,$(words $(or $(DRY_RUN),0))),$(filter-out 0 1,$(or $(WITH_HANDOFF),0)),$(filter-out 1,$(words $(or $(WITH_HANDOFF),0))),$(filter-out 0 1,$(or $(WITH_RECORD_SYNC),0)),$(filter-out 1,$(words $(or $(WITH_RECORD_SYNC),0))),$(filter-out 0 1,$(or $(WITH_SPEC),0)),$(filter-out 1,$(words $(or $(WITH_SPEC),0)))),$(error DRY_RUN, WITH_HANDOFF, WITH_RECORD_SYNC, and WITH_SPEC must each be 0 or 1),)
 	./setup.sh --install-dev-main-flow $(if $(filter 1,$(WITH_HANDOFF)),--with-handoff) $(if $(filter 1,$(WITH_RECORD_SYNC)),--with-record-sync) $(if $(filter 1,$(WITH_SPEC)),--with-spec) $(if $(filter 1,$(DRY_RUN)),--dry-run)
 
+# Owner 프로필 (RPL-205): 명시 옵트인 전용. make install / install-shared 에서 호출되지 않는다.
+install-owner-skills:
+	./setup.sh --install-owner-skills $(if $(filter 1,$(DRY_RUN)),--dry-run) $(if $(filter 1,$(FORCE)),--force)
+
+doctor-owner-skills:
+	./setup.sh --doctor-owner-skills $(if $(filter 1,$(STRICT)),--strict)
+
+test-owner-skills-fixtures:
+	./scripts/test-owner-skills-fixtures.sh
+
 doctor-strict:
 	./setup.sh --doctor --strict
 
@@ -268,6 +278,6 @@ test-f4-source-observer:
 test-f4-approval-gate:
 	node ./scripts/test-f4-approval-gate.mjs
 
-.PHONY: test-f4-app-server-completion
+.PHONY: install-owner-skills doctor-owner-skills test-owner-skills-fixtures test-f4-app-server-completion
 test-f4-app-server-completion:
 	node ./scripts/test-f4-app-server-completion.mjs
