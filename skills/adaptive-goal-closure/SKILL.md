@@ -37,6 +37,8 @@ Prefer a short request containing `Workstream / Objective / Primary Jira / Repo 
 
 These are invariants of every authorized F4 execution, including direct invocation, wrapper composition, resumed work, and Finding closure. They are not model-selection preferences.
 
+**Terms.** A **Slice** is one READY task executed as one `dev-main-flow` **batch**: one Writer implements and tests the whole batch, and one independent Review covers its fixed HEAD. Do not split Review per file or sub-step. Severity labels BLOCKER/MAJOR/MINOR/NOTE (심각도 정의: skills/senior/SKILL.md).
+
 - **Main / Lead (when assigned):** decide goals and scope, coordinate and delegate, reconcile custody, check evidence/HEAD/CI identity proportionately, perform fan-in, and select the next approved READY. Do not implement source or take over Writer verification, including through another coordinating actor.
 - **Authorized Writer:** own the approved Slice end to end: implementation, final edits, test authoring, builds, self-tests, failure investigation and fixes, affected regression tests, required CI follow-through and evidence. An intermediate patch or pending required CI is not a completed Writer result. An explicitly authorized integration Writer may perform integration tests under the same custody rules.
 - **Independent Reviewer:** inspect the fixed HEAD or immutable patch and perform risk-proportionate independent verification; return Findings to the Writer. Never fix the reviewed source or represent a Writer self-check as independent review.
@@ -54,17 +56,15 @@ These are invariants of every authorized F4 execution, including direct invocati
 ```text
 Objective + Gate check
   -> READY selection (critical path first)
-  -> assigned Writer implements, fixes, tests and follows through required CI within authorized scope
-  -> Writer returns fixed HEAD / immutable patch and evidence
-  -> separate Reviewer on a fixed HEAD or immutable patch
-  -> Finding? existing Writer fixes -> targeted retest -> Delta review
+  -> one Slice = one dev-main-flow batch (authorized Writer; one independent Review; Findings to the same Writer; Delta review; procedure in skills/dev-main-flow/SKILL.md)
   -> Fan-in (real diff, CI, review, role compliance, unresolved gates)
   -> close this approved Slice -> next READY in the SAME Objective
   -> stop, hand off or checkpoint if no safe READY remains
 ```
 
-- **Adaptive fan-out:** start with the fewest Workers. Increase only for independent READY items with confirmed owners, no mutable-file/contract collisions, supported Runner, and a measurable benefit. Independent tasks may run in parallel; each task's Writer→Reviewer dependency is sequential.
+- **Adaptive fan-out:** start with the fewest Workers. Increase only for independent READY items with confirmed owners, no mutable-file/contract collisions, supported Runner, and a measurable benefit. Independent Slices may run in parallel; each Slice's Writer→Review order stays sequential.
 - **Adaptive reuse/scale-down:** prefer existing session/context and valid test evidence. Return the slot when done or blocked; do not repeatedly spawn an Agent to solve an unchanged gate.
+- **New improvements:** improvements found during execution are never added to the approved Scope automatically. Classify them with the senior severity definitions; NOTE goes to the backlog only.
 - **Review:** a Writer's self-check, a CI PASS, and a policy-compliant independent Reviewer are separate outcomes. A Reviewer does not fix source. Treat requested model/reasoning/Fast and effective attested values as separate; unknown remains `UNKNOWN`.
 - **Failure:** distinguish code defect, environment failure, missing authority, response loss, duplicate execution, stale callback, and unavailable Runner. Do not retry ambiguous remote writes automatically. Avoid the same failing investigation loop.
 - **Stop:** isolate unsafe work or a required Owner decision to the affected Lane and continue other independent approved READY work. Stop the Goal when the approved Objective is complete, the budget or Runtime limit is reached, or bounded coverage shows no other safe approved READY remains. Do not expand into a different Objective or create more work just to keep the loop alive. No promise of background or timed execution without actual Runtime support.
