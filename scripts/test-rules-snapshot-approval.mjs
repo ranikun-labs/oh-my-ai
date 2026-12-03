@@ -37,12 +37,68 @@ const env = (owners) => ({ GITHUB_REPOSITORY: REPO, PR_NUMBER: String(PR), ...(o
 const CHANGED = [file("instructions/harness.md"), file(SNAPSHOT)];
 const UNCHANGED = [file("instructions/harness.md")];
 
+const CHECK_SCRIPT = "scripts/ci/check-rules-snapshot-approval.mjs";
+const WORKFLOW = ".github/workflows/rules-snapshot-owner-approval.yml";
+const CONTRACT_TEST = "scripts/test-git-rules-contract.mjs";
+
 const cases = [
   {
     name: "snapshot unchanged -> pass",
     api: { files: UNCHANGED },
     env: env(""),
     expectOk: true,
+  },
+  {
+    name: "only instructions/harness.md changed (not protected) -> pass",
+    api: { files: [file("instructions/harness.md"), file("README.md")] },
+    env: env(OWNER),
+    expectOk: true,
+  },
+  {
+    name: "check script changed, no approval -> fail",
+    api: { files: [file(CHECK_SCRIPT)] },
+    env: env(OWNER),
+    expectOk: false,
+    mustMention: CHECK_SCRIPT,
+  },
+  {
+    name: "check script changed, owner approval on head -> pass",
+    api: { files: [file(CHECK_SCRIPT)], reviews: [review(OWNER, "APPROVED")] },
+    env: env(OWNER),
+    expectOk: true,
+  },
+  {
+    name: "workflow changed, no approval -> fail",
+    api: { files: [file(WORKFLOW)] },
+    env: env(OWNER),
+    expectOk: false,
+    mustMention: WORKFLOW,
+  },
+  {
+    name: "contract test changed, no approval -> fail",
+    api: { files: [file(CONTRACT_TEST)] },
+    env: env(OWNER),
+    expectOk: false,
+    mustMention: CONTRACT_TEST,
+  },
+  {
+    name: "contract test changed, owner approval on head -> pass",
+    api: { files: [file(CONTRACT_TEST)], reviews: [review(OWNER, "APPROVED")] },
+    env: env(OWNER),
+    expectOk: true,
+  },
+  {
+    name: "contract test renamed away from its path -> fail without approval",
+    api: { files: [{ filename: "scripts/x.mjs", previous_filename: CONTRACT_TEST, status: "renamed" }] },
+    env: env(OWNER),
+    expectOk: false,
+  },
+  {
+    name: "protected path changed and RULES_OWNER_LOGINS unset -> fail (fail-closed)",
+    api: { files: [file(WORKFLOW)], reviews: [review(OWNER, "APPROVED")] },
+    env: env(undefined),
+    expectOk: false,
+    mustMention: "RULES_OWNER_LOGINS",
   },
   {
     name: "snapshot changed, no review -> fail",
