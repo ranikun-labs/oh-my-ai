@@ -599,6 +599,9 @@ function evaluateBashCommand(event, input, options) {
     // RPL-166 5차: a target the hook cannot resolve (shell-expanded or tilde values, GIT_* redirects, export/source of
     // GIT_DIR in the same line) is not verified, so the call is blocked rather than judged in a guessed repository.
     if (target.unverified) {
+      // RPL-166 7차 (Owner decision): the block applies only when the repository the command runs in (hook cwd) is opted in.
+      // Outside opted-in repositories the guard stays silent, so an unresolved target is not blocked there.
+      if (!optedIn(event, options)) continue;
       // Fail closed: an unknown target is never judged in the hook's cwd or a guessed repository (RPL-166 policy).
       const cause = target.reason ?? "GIT_DIR·GIT_WORK_TREE·-C·--git-dir 값이 셸 확장(`$`, `~`)이거나, export·source로 같은 명령 줄에서 환경이 바뀌었거나, 추적 대상이 아닌 GIT_* 변수가 지정됨";
       return deny(`대상 저장소를 확인할 수 없어 차단합니다 (RPL-166): ${target.action}. 원인: ${cause}. 대상을 확정할 수 있게 리터럴 경로로 다시 실행하세요. 예) \`git -C <절대경로> push origin <브랜치>\` 또는 \`gh -R <owner/repo> pr create ...\` (cd·pushd·subshell 대신 -C, 명령 이름과 서브커맨드는 리터럴로).`);
@@ -675,6 +678,8 @@ export function evaluatePostToolUse(event, options = {}) {
   if (!creates.length) return null;
   const target = creates[0];
   if (target.unverified) {
+    // RPL-166 7차: same opt-in scope as PreToolUse. Outside opted-in repositories this advisory stays silent.
+    if (!optedIn(event, options)) return null;
     return {
       additionalContext: "[HARNESS:jira-tracking] PR 생성 대상 저장소를 확정할 수 없어(셸 확장·환경변수 변경) 이번 PR을 기록하지 않았습니다. 추측하지 말고 gh pr view로 생성 저장소를 확인한 뒤 Jira에 기록하세요.",
     };
