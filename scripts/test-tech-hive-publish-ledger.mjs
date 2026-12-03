@@ -14,8 +14,15 @@ const ledger = await import(path.join(root, "scripts", "lib", "tech-hive-publish
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "th-ledger-"));
 process.on("exit", () => fs.rmSync(tmp, { recursive: true, force: true }));
 let passed = 0;
+const failed = [];
 async function ok(id, fn) {
-  await fn();
+  try {
+    await fn();
+  } catch (error) {
+    failed.push(id);
+    console.log(`failed: ${id}\n  ${error.message.split("\n").slice(0, 3).join("\n  ")}`);
+    return;
+  }
   passed += 1;
   console.log(`passed: ${id}`);
 }
@@ -58,7 +65,7 @@ function fakeRemote({ catalog = "ok" } = {}) {
 async function publish(file, subject, connector) {
   const state = ledger.loadRun(file, subject, { steps: ["detail", "catalog", "jira_link"] });
   for (const step of ledger.nextSteps(state)) {
-    if (step.action === "reconcile") break; // UNKNOWN or interrupted: reconcile by marker before any retry
+    if (step.action !== "run") break; // unconfirmed, interrupted or duplicate: reconcile or decide before any retry
     const result = await ledger.publishStep(file, subject, step.name, { owner: "test", connector });
     if (result.status !== "done") break;
   }
@@ -67,37 +74,45 @@ async function publish(file, subject, connector) {
 
 const subject = "https://example.org/vectorlab";
 
-await ok("TH-PL-001 catalog failure reports PARTIAL with the failed step name", async () => {
+await ok("TH-PL-001 a rejected catalog write is UNVERIFIED (dispatched, unconfirmed), never a silent retry", async () => {
   const file = path.join(tmp, "a.json");
   const summary = await publish(file, subject, fakeRemote({ catalog: "fail" }));
-  assert.equal(summary.status, "PARTIAL");
-  assert.deepEqual(summary.failed, ["catalog"]);
+  assert.equal(summary.status, "UNVERIFIED");
+  assert.deepEqual(summary.unconfirmed, ["catalog"]);
   assert.deepEqual(summary.done, ["detail"]);
-  assert.match(summary.text, /PARTIAL/);
+  assert.match(summary.text, /UNVERIFIED/);
   assert.match(summary.text, /catalog/);
   assert.match(summary.text, /910001/); // keep the created detail id for resume
 });
 
-await ok("TH-PL-002 rerun resumes only the failed step and never re-creates the detail page", async () => {
+await ok("TH-PL-002 an unconfirmed catalog is not re-sent by a plain rerun; after an approved rewrite only catalog is written", async () => {
   const file = path.join(tmp, "a.json");
   const connector = fakeRemote();
-  const summary = await publish(file, subject, connector);
-  assert.equal(connector.calls.detail, 0);
-  assert.equal(connector.calls.catalog, 1);
+  const reconciled = await ledger.reconcileStep(file, subject, "catalog", { connector });
+  assert.equal(reconciled.status, "dispatched_unconfirmed");
+  let summary = await publish(file, subject, connector);
+  assert.equal(connector.calls.catalog, 0, "a plain rerun must not write an unconfirmed step");
+  ledger.allowRewrite(file, subject, "catalog", { evidence: "reread by marker: no catalog row", approvedBy: "owner" });
+  summary = await publish(file, subject, connector);
+  assert.equal(connector.calls.detail, 0, "the detail page is never re-created");
+  assert.equal(connector.calls.catalog, 1, "exactly one approved rewrite");
   assert.equal(summary.status, "DONE");
   assert.deepEqual(summary.failed, []);
+  assert.match(summary.text, /재작성 승인 기록: catalog/);
 });
 
-await ok("TH-PL-003 ambiguous write is UNKNOWN and requires reconcile, not a blind retry", async () => {
+await ok("TH-PL-003 ambiguous write is dispatched_unconfirmed; reconcile by marker, never a blind retry", async () => {
   const file = path.join(tmp, "b.json");
-  let summary = await publish(file, subject, fakeRemote({ catalog: "ambiguous" }));
-  assert.equal(summary.status, "PARTIAL");
-  assert.deepEqual(summary.unknown, ["catalog"]);
-  const connector = fakeRemote();
-  summary = await publish(file, subject, connector);
-  assert.equal(connector.calls.catalog, 0, "must not retry an UNKNOWN step before reconcile");
+  const remote = fakeRemote({ catalog: "ambiguous" }); // the row lands although the response is lost
+  let summary = await publish(file, subject, remote);
+  assert.equal(summary.status, "UNVERIFIED");
+  assert.deepEqual(summary.unconfirmed, ["catalog"]);
+  summary = await publish(file, subject, remote);
+  assert.equal(remote.calls.catalog, 1, "must not retry an unconfirmed step before reconcile");
   assert.equal(ledger.nextSteps(ledger.loadRun(file, subject))[0].action, "reconcile");
-  ledger.recordStep(file, subject, "catalog", { status: "done", ref: "row-42", note: "reread confirmed", verified: true });
+  const reconciled = await ledger.reconcileStep(file, subject, "catalog", { connector: remote });
+  assert.equal(reconciled.status, "done");
+  assert.equal(reconciled.verified, true);
   assert.equal(ledger.summarize(ledger.loadRun(file, subject)).status, "PARTIAL"); // jira_link still pending
 });
 
@@ -195,13 +210,20 @@ await ok("TH-PL-010 concurrent sessions: exactly one claim wins (Codex MAJOR)", 
   assert.equal(codes.filter((code) => code === 0).length, 1, `claim exit codes: ${codes}`);
 });
 
-await ok("TH-PL-011 unknown or interrupted steps reopen only with reread evidence (Codex MAJOR)", () => {
+await ok("TH-PL-011 an unconfirmed write reopens only by a human-approved rewrite, never by reread or a plain record (Codex MAJOR)", async () => {
   const file = path.join(tmp, "h.json");
   ledger.loadRun(file, subject, { steps: ["detail"] });
-  ledger.recordStep(file, subject, "detail", { status: "unknown", error: "timeout" });
-  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "failed", error: "retry" }), /reread|reconcil/i);
-  assert.throws(() => ledger.claimStep(file, subject, "detail", { owner: "x" }), /reconcil/i);
-  ledger.recordStep(file, subject, "detail", { status: "failed", reconciled: "reread by title: no page exists" });
+  const hanging = { findByMarker: async () => [], write: () => new Promise(() => {}) };
+  const a = await ledger.publishStep(file, subject, "detail", { owner: "x", connector: hanging, writeTimeoutMs: 50, marginMs: 50 });
+  assert.equal(a.status, "dispatched_unconfirmed");
+  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "failed", error: "retry" }), /dispatched_unconfirmed|reconcil|rewrite/i);
+  assert.throws(() => ledger.claimStep(file, subject, "detail", { owner: "x" }), /rewrite/);
+  assert.throws(() => ledger.recordStep(file, subject, "detail", { status: "failed", reconciled: "reread by title: no page exists" }), /rewrite|reconcil/i);
+  const r = await ledger.reconcileStep(file, subject, "detail", { connector: { findByMarker: async () => [] } });
+  assert.equal(r.status, "dispatched_unconfirmed", "a stale or empty reread never reopens a dispatched write");
+  assert.throws(() => ledger.claimStep(file, subject, "detail", { owner: "x" }), /rewrite/);
+  assert.throws(() => ledger.allowRewrite(file, subject, "detail", { evidence: "reread: no page", approvedBy: "" }), /approved/);
+  ledger.allowRewrite(file, subject, "detail", { evidence: "reread: no page", approvedBy: "owner" });
   ledger.claimStep(file, subject, "detail", { owner: "x" });
 });
 
@@ -266,7 +288,7 @@ await ok("TH-PL-015 Codex scenario: a slow write that lands before the lease end
     },
   };
   const a = await ledger.publishStep(file, subject, "detail", { owner: "A", connector: slowA, now: t0, ...timing });
-  assert.equal(a.status, "unknown", "A gave up waiting, so it must not claim DONE");
+  assert.equal(a.status, "dispatched_unconfirmed", "A gave up waiting, so it must not claim DONE");
   await new Promise((resolve) => setTimeout(resolve, 200)); // A's page lands
   assert.equal(remote.pages.length, 1);
   // B resumes 1 ms after the lease expired: reconcile by marker, then publish only what is missing.
@@ -282,7 +304,7 @@ await ok("TH-PL-015 Codex scenario: a slow write that lands before the lease end
   assert.equal(ledger.summarize(state).status, "DONE");
 });
 
-await ok("TH-PL-016 a late page that lands after B wrote is surfaced as a duplicate, never hidden as DONE", async () => {
+await ok("TH-PL-016 a late page after an approved rewrite is surfaced as DUPLICATE, never hidden as DONE", async () => {
   const file = path.join(tmp, "p16.json");
   const remote = fakeRemote();
   const t0 = Date.parse("2026-12-02T00:00:00Z");
@@ -294,9 +316,14 @@ await ok("TH-PL-016 a late page that lands after B wrote is surfaced as a duplic
     write: (key) => new Promise((resolve) => { landLate = () => resolve({ id: remote.place(key) }); }),
   };
   const a = await ledger.publishStep(file, subject, "detail", { owner: "A", connector: slowA, now: t0, ...timing });
-  assert.equal(a.status, "unknown");
-  // B reconciles after the lease (A's request has not landed yet), then writes.
-  // A's late request lands right after B's write, before B reads back: beyond the margin.
+  assert.equal(a.status, "dispatched_unconfirmed");
+  const expired = t0 + timing.leaseMs + 1;
+  const reconciled = await ledger.reconcileStep(file, subject, "detail", { connector: remote, now: expired });
+  assert.equal(reconciled.status, "dispatched_unconfirmed", "a dispatched write is never reopened as failed");
+  await assert.rejects(ledger.publishStep(file, subject, "detail", { owner: "B", connector: remote, now: expired, ...timing }));
+  assert.equal(remote.pages.length, 0, "B did not write without approval");
+  ledger.allowRewrite(file, subject, "detail", { evidence: "reread by title: no page", approvedBy: "owner", now: expired });
+  // A's late request lands during B's write, before B reads back.
   const connectorB = {
     findByMarker: remote.findByMarker,
     write: async (key) => {
@@ -305,18 +332,15 @@ await ok("TH-PL-016 a late page that lands after B wrote is surfaced as a duplic
       return written;
     },
   };
-  const expired = t0 + timing.leaseMs + 1;
-  const reconciled = await ledger.reconcileStep(file, subject, "detail", { connector: remote, now: expired });
-  assert.equal(reconciled.status, "failed");
   const b = await ledger.publishStep(file, subject, "detail", { owner: "B", connector: connectorB, now: expired, ...timing });
-  assert.equal(b.status, "unknown");
+  assert.equal(b.status, "duplicate");
   const ids = remote.pages.map((page) => page.id);
   assert.equal(ids.length, 2, "the duplicate really exists remotely");
   const summary = ledger.summarize(ledger.loadRun(file, subject));
-  assert.notEqual(summary.status, "DONE");
-  assert.deepEqual(summary.unknown, ["detail"]);
+  assert.equal(summary.status, "DUPLICATE");
+  assert.deepEqual(summary.duplicate, ["detail"]);
   for (const id of ids) assert.match(summary.text, new RegExp(id));
-  assert.match(summary.text, /duplicate|2 page/);
+  assert.match(summary.text, /duplicate/);
 });
 
 await ok("TH-PL-017 timing invariant: writeTimeoutMs + margin must stay below the lease", async () => {
@@ -355,4 +379,172 @@ await ok("TH-PL-018 a done step without readback verification is UNVERIFIED, not
   assert.equal(run("report", "--subject", subject).status, 0);
 });
 
+// --- RPL-197 round 8: one automatic write per key, epoch fencing, marker decides (R1–R5) ---
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function deferred() {
+  let resolve;
+  const promise = new Promise((res) => { resolve = res; });
+  return { promise, resolve };
+}
+const T0 = Date.parse("2026-12-02T00:00:00Z");
+const TIMING = { leaseMs: 300, writeTimeoutMs: 100, marginMs: 100 };
+
+await ok("R1 late lookup: an undispatched claim whose lookup lands after a newer publish cannot write (D2)", async () => {
+  const file = path.join(tmp, "r1.json");
+  const remote = fakeRemote();
+  ledger.loadRun(file, subject, { steps: ["detail"] });
+  const gate = deferred();
+  const connA = { findByMarker: async () => { const seen = []; await gate.promise; return seen; }, write: remote.write };
+  const aPending = ledger.publishStep(file, subject, "detail", { owner: "A", connector: connA, now: T0, ...TIMING });
+  await tick();
+  const expired = T0 + TIMING.leaseMs + 1; // A's claim lease ends while its lookup is in flight
+  await ledger.reconcileStep(file, subject, "detail", { connector: remote, now: expired });
+  const b = await ledger.publishStep(file, subject, "detail", { owner: "B", connector: remote, now: expired, ...TIMING });
+  assert.equal(b.status, "done");
+  gate.resolve(); // A's stale "0 found" arrives now
+  const a = await aPending.catch((error) => ({ status: `threw: ${error.message}` }));
+  assert.equal(remote.pages.length, 1, "exactly one remote page");
+  assert.equal(remote.calls.detail, 1, "A must never write");
+  assert.equal(a.status, "STALE");
+  const state = ledger.loadRun(file, subject);
+  assert.equal(state.steps.detail.status, "done");
+  assert.equal(state.steps.detail.verified, true);
+  assert.equal(ledger.summarize(state).status, "DONE");
+});
+
+await ok("R2 stale lookup cannot overwrite a newer claim's state (D2)", async () => {
+  const file = path.join(tmp, "r2.json");
+  const remote = fakeRemote();
+  ledger.loadRun(file, subject, { steps: ["detail"] });
+  ledger.claimStep(file, subject, "detail", { owner: "A", now: T0, ...TIMING });
+  const gate = deferred();
+  const connA = { findByMarker: async () => { const seen = []; await gate.promise; return seen; }, write: remote.write };
+  const expired = T0 + TIMING.leaseMs + 1;
+  const aPending = ledger.reconcileStep(file, subject, "detail", { connector: connA, now: expired });
+  await tick();
+  await ledger.reconcileStep(file, subject, "detail", { connector: remote, now: expired });
+  const b = await ledger.publishStep(file, subject, "detail", { owner: "B", connector: remote, now: expired, ...TIMING });
+  assert.equal(b.status, "done");
+  gate.resolve();
+  const a = await aPending.catch((error) => ({ status: `threw: ${error.message}` }));
+  assert.equal(remote.pages.length, 1, "exactly one remote page");
+  assert.equal(a.status, "STALE");
+  const state = ledger.loadRun(file, subject);
+  assert.equal(state.steps.detail.status, "done", "B's state must not be reset by A's old lookup");
+  assert.equal(state.steps.detail.ref, remote.pages[0].id);
+  assert.equal(state.steps.detail.verified, true);
+});
+
+await ok("R3 a slow first write is never re-issued by a resume; DONE waits for the page (D1, D3)", async () => {
+  const file = path.join(tmp, "r3.json");
+  const remote = fakeRemote();
+  ledger.loadRun(file, subject, { steps: ["detail"] });
+  let landA;
+  const slowA = {
+    findByMarker: remote.findByMarker,
+    write: (key) => { remote.calls.detail += 1; return new Promise((resolve) => { landA = () => resolve({ id: remote.place(key) }); }); },
+  };
+  const a = await ledger.publishStep(file, subject, "detail", { owner: "A", connector: slowA, now: T0, ...TIMING });
+  assert.notEqual(a.status, "done", "A gave up waiting, so it must not claim DONE");
+  const expired = T0 + TIMING.leaseMs + 1;
+  const b1 = await ledger.reconcileStep(file, subject, "detail", { connector: remote, now: expired });
+  assert.equal(b1.status, "dispatched_unconfirmed", "a dispatched write is never reopened as failed");
+  await assert.rejects(ledger.publishStep(file, subject, "detail", { owner: "B", connector: remote, now: expired, ...TIMING }));
+  assert.equal(remote.calls.detail, 1, "B must not write");
+  assert.notEqual(ledger.summarize(ledger.loadRun(file, subject)).status, "DONE", "no DONE before the page exists");
+  landA();
+  await tick();
+  assert.equal(remote.pages.length, 1);
+  const b2 = await ledger.reconcileStep(file, subject, "detail", { connector: remote, now: expired + 1 });
+  assert.equal(b2.status, "done");
+  assert.equal(remote.pages.length, 1, "exactly one remote page");
+  assert.equal(ledger.summarize(ledger.loadRun(file, subject)).status, "DONE");
+});
+
+await ok("R4 instant connector: a write that lands while a resume's lookup is in flight never yields a second page or DONE early (D1, D3)", async () => {
+  const file = path.join(tmp, "r4.json");
+  const remote = fakeRemote();
+  ledger.loadRun(file, subject, { steps: ["detail"] });
+  const instantA = {
+    findByMarker: remote.findByMarker,
+    write: (key) => { remote.calls.detail += 1; return new Promise((resolve) => setTimeout(() => resolve({ id: remote.place(key) }), TIMING.writeTimeoutMs + 1)); },
+  };
+  const a = await ledger.publishStep(file, subject, "detail", { owner: "A", connector: instantA, now: T0, ...TIMING });
+  assert.notEqual(a.status, "done");
+  const gate = deferred();
+  const connB = { findByMarker: async () => { const seen = []; await gate.promise; return seen; }, write: remote.write };
+  const expired = T0 + TIMING.leaseMs + 1;
+  const bPending = ledger.reconcileStep(file, subject, "detail", { connector: connB, now: expired });
+  await sleep(TIMING.writeTimeoutMs + 50); // A's page lands while B's lookup (taken before it) is still pending
+  assert.equal(remote.pages.length, 1);
+  gate.resolve();
+  const b1 = await bPending;
+  assert.equal(b1.status, "dispatched_unconfirmed", "stale 0 keeps the step unconfirmed, not failed");
+  await assert.rejects(ledger.publishStep(file, subject, "detail", { owner: "B", connector: remote, now: expired, ...TIMING }));
+  assert.equal(remote.pages.length, 1, "exactly one remote page");
+  const b2 = await ledger.reconcileStep(file, subject, "detail", { connector: remote, now: expired + 1 });
+  assert.equal(b2.status, "done");
+  assert.equal(remote.pages.length, 1);
+  assert.equal(ledger.summarize(ledger.loadRun(file, subject)).status, "DONE");
+});
+
+await ok("R5 human rewrite: refused without evidence and approver; with both, exactly one new write; a late second page becomes DUPLICATE (D1 override)", async () => {
+  const file = path.join(tmp, "r5.json");
+  const remote = fakeRemote();
+  ledger.loadRun(file, subject, { steps: ["detail"] });
+  let landA;
+  const hangA = {
+    findByMarker: remote.findByMarker,
+    write: (key) => new Promise((resolve) => { landA = () => resolve({ id: remote.place(key) }); }),
+  };
+  await ledger.publishStep(file, subject, "detail", { owner: "A", connector: hangA, now: T0, ...TIMING });
+  const expired = T0 + TIMING.leaseMs + 1;
+  const before = ledger.loadRun(file, subject).steps.detail.epoch;
+  assert.throws(() => ledger.allowRewrite(file, subject, "detail", { evidence: "", approvedBy: "owner", now: expired }), /evidence/i);
+  assert.throws(() => ledger.allowRewrite(file, subject, "detail", { evidence: "reread: no page", approvedBy: "", now: expired }), /approved/i);
+  assert.equal(ledger.loadRun(file, subject).steps.detail.status, "dispatched_unconfirmed", "refusals change nothing");
+  await ledger.allowRewrite(file, subject, "detail", { evidence: "reread by title: no page", approvedBy: "owner", now: expired });
+  const afterEpoch = ledger.loadRun(file, subject).steps.detail.epoch;
+  assert.ok(afterEpoch > before, "rewrite bumps the epoch");
+  let bWrites = 0;
+  // B's rewrite lands late (after its own timeout), so it is unconfirmed like A's first write.
+  const slowB = {
+    findByMarker: remote.findByMarker,
+    write: (key) => { bWrites += 1; return new Promise((resolve) => setTimeout(() => resolve({ id: remote.place(key) }), TIMING.writeTimeoutMs + 50)); },
+  };
+  const b = await ledger.publishStep(file, subject, "detail", { owner: "B", connector: slowB, now: expired, ...TIMING });
+  assert.equal(bWrites, 1, "exactly one new write after the approved rewrite");
+  assert.equal(b.status, "dispatched_unconfirmed");
+  landA();
+  await sleep(TIMING.writeTimeoutMs + 100);
+  assert.equal(remote.pages.length, 2, "both pages now exist remotely");
+  const c = await ledger.reconcileStep(file, subject, "detail", { connector: remote, now: expired + 1000 });
+  assert.equal(c.status, "duplicate");
+  const summary = ledger.summarize(ledger.loadRun(file, subject));
+  assert.equal(summary.status, "DUPLICATE");
+  for (const page of remote.pages) assert.match(summary.text, new RegExp(page.id));
+});
+
+await ok("TH-PL-019 CLI: a stale reconcile is refused, a two-page lookup reports DUPLICATE (exit 7), rewrite needs a person", () => {
+  const env = { ...process.env, XDG_STATE_HOME: path.join(tmp, "state-19") };
+  const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", env });
+  assert.equal(run("begin", "--subject", subject, "--steps", "detail").status, 0);
+  const claim = run("claim", "--subject", subject, "--step", "detail", "--owner", "cli");
+  assert.equal(claim.status, 0);
+  assert.match(claim.stdout, /epoch: 1/);
+  assert.notEqual(run("reconcile", "--subject", subject, "--step", "detail", "--epoch", "7", "--found", "none").status, 0, "a stale epoch is discarded");
+  assert.notEqual(run("rewrite", "--subject", subject, "--step", "detail", "--evidence", "x", "--approved-by", "owner").status, 0, "rewrite needs a dispatched_unconfirmed step");
+  assert.equal(run("reconcile", "--subject", subject, "--step", "detail", "--epoch", "1", "--found", "910001,910002").status, 0);
+  const report = run("report", "--subject", subject);
+  assert.equal(report.status, 7);
+  assert.match(report.stdout, /DUPLICATE/);
+  assert.match(report.stdout, /910001, 910002/);
+});
+
 console.log(`tech-hive publish ledger: ${passed} PASS (fake connector; real Confluence/Jira writes NOT_RUN)`);
+if (failed.length) {
+  console.log(`tech-hive publish ledger: ${failed.length} FAIL: ${failed.join(" | ")}`);
+  process.exit(1);
+}
