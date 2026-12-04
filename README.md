@@ -652,6 +652,17 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
 4. 설치(승인 후에만): `make install-shared`. 승인 후에는 추가 입력 없이 끝난다. 관리 Hook만 기존 settings/hooks에 additive merge하고 `work-start`만 개별 링크한다.
    Codex용 workflow Skill 3개(`dev-main-flow`, `adaptive-goal-closure`, `engineering-communication-ko`)를 `~/.agents/skills`에 따로 연결하려면 `make install-dev-main-flow`를 추가로 실행한다(옵트인). 먼저 `make doctor-dev-main-flow`(읽기 전용)나 `make install-dev-main-flow DRY_RUN=1`로 확인할 수 있다.
 5. 검증: `make doctor-strict`(실패 시 nonzero 종료), 아래 "검증" 절.
+5a. (선택, Owner 프로필 옵트인) `skills/`의 **모든** Skill을 Claude(`~/.claude/skills`)와 Codex(`~/.agents/skills`)에 심링크로 연결한다. `make install`·`make install-shared`에는 포함되지 않는다. 목적: 다른 저장소의 Claude 세션과 Codex에서 `f1`, `senior`, `dev-main-flow`, `jira-ticket` 등이 보이지 않는 문제를 없앤다.
+   - 기존 실제 디렉터리·파일은 절대 바꾸지 않고 `CONFLICT`로 보고한다. 다른 대상의 심링크도 기본은 보존하며, `FORCE=1`을 줄 때만 심링크를 교체한다(실제 디렉터리·파일은 교체하지 않는다).
+   - 필수 Skill(`dev-main-flow`, `adaptive-goal-closure`, `senior`, `f1`, `work-start`, `engineering-communication-ko`, `project-context`, `handoff-prompt`, `jira-ticket`) 점검: `make doctor-owner-skills`(경고만), `make doctor-owner-skills STRICT=1`(빠지면 nonzero).
+   - 명령(먼저 `DRY_RUN=1`로 계획만 확인한 뒤 실행):
+     - 로컬 WSL·macOS: `make install-owner-skills DRY_RUN=1` → `make install-owner-skills` → `make doctor-owner-skills STRICT=1`
+     - 클라우드 컨테이너: 같은 순서. 단, 클라우드 세션 설정 스크립트에 넣는 일은 별도 Owner 승인 단계다.
+     - Codex만 확인: 위 명령의 `~/.agents/skills` 줄을 본다(`AGENT_DIR=<경로>`로 대상 경로를 바꿀 수 있다). 실제 Codex 로딩은 확인되지 않는다(NOT_RUN).
+   - 종료 코드: 충돌(`CONFLICT`)이나 실패가 하나라도 있으면 1로 끝나며, 나머지 Skill 링크는 계속 처리된다.
+   - 클라우드 setup script에서 충돌을 성공으로 넘기려면 `CONTINUE_ON_CONFLICT=1`을 준다. 이때 충돌만 있으면 exit 0이고 `CONFLICT` 줄은 그대로 출력된다. 실패(`FAIL`, 예: 루트가 심링크)는 여전히 1이다.
+   - 경로 가드: 실제 경로(심링크를 푼 뒤)가 `/`·`/skills`이거나 HOME 밖이면 링크하지 않는다. HOME 밖 설치는 `OWNER_SKILLS_ALLOW_OUTSIDE_HOME=1`을 명시할 때만 허용한다.
+   - 교체 보장: `FORCE=1` 교체는 원자적 rename(`mv -T`, `ln -T`)을 실제로 지원하는 환경에서만 한다. 지원하지 않으면(예: macOS 기본 `mv`) 교체하지 않고 `FORCE unsupported on this platform`으로 `CONFLICT` 보고한다. 실제 파일은 지우지 않는다.
 6. (선택, 로컬 전용) 세션 시작 시 자동 최신화: 셸 프로필에 `export OH_MY_AI_AUTO_UPDATE=1`을 둔다. 기본값은 꺼짐이다.
    켜지면 세션 시작 시 기본 브랜치가 깨끗하고 origin에서 ff-only로만 앞서 나갈 수 있을 때 `git fetch` + `git merge --ff-only`를 실행하며, 6시간에 한 번만 시도한다. 실패·오프라인·분기 시에는 조용히 건너뛴다.
    origin 원격 주소가 `github.com/ranikun-labs/oh-my-ai`인 체크아웃에서만 동작한다. CI, 작업 중 변경이 있는 체크아웃, 기본 브랜치가 아닌 체크아웃에서는 동작하지 않는다. 적용되면 `oh-my-ai updated a→b` 한 줄이 나온다. 새 Core Skill이 추가됐다면 `make install-dev-main-flow`를 다시 실행한다.

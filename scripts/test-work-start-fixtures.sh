@@ -549,26 +549,39 @@ parse_artifact_from_output() {
 }
 
 check_concurrent_work_start() {
-  local sandbox="$STATE_ROOT/concurrent-work-start"
+  # $1: strict (mkdir reports EEXIST correctly) or lying (mkdir exits 0 when the
+  # directory already exists, as the uutils coreutils 0.10.0 mkdir on the GitHub
+  # runner does; RPL-199). The claim must hold in both modes.
+  local mkdir_mode="${1:-strict}" sandbox_name="${2:-concurrent-work-start}"
+  local sandbox="$STATE_ROOT/$sandbox_name"
   local first_task="첫 번째 작업 요청" second_task="두 번째 작업 요청"
   local first_path=".oh-my-ai/work-start/20261119T000000Z-task"
   local first_pid second_pid first_status=0 second_status=0 path_a path_b artifact real_mkdir
   mkdir -p "$sandbox/bin" "$sandbox/product"
   git -C "$sandbox/product" init -q
   printf '%s\n' '#!/usr/bin/env bash' "printf '%s\\n' 20261119T000000Z" > "$sandbox/bin/date"
-  # Both runs reach mkdir for the same base name before either can create it.
+  # Both runs reach the artifact-root mkdir together, then race for the same
+  # base name, so the claim for $first_path is contended by two live processes.
   cat > "$sandbox/bin/mkdir" <<'BASH'
 #!/usr/bin/env bash
-if [ "${!#}" = "$WORK_START_FIRST_PATH" ]; then
+if [ "${!#}" = "$WORK_START_BARRIER_PATH" ]; then
   : > "$WORK_START_BARRIER/ready.$$"
   for ((attempt=0; attempt<500; attempt++)); do
     ready=("$WORK_START_BARRIER"/ready.*)
     if [ "${#ready[@]}" -ge 2 ]; then
-      exec "$WORK_START_REAL_MKDIR" "$@"
+      break
     fi
     sleep 0.01
   done
-  exit 1
+  [ "${#ready[@]}" -ge 2 ] || exit 1
+fi
+if [ "$WORK_START_MKDIR_MODE" = lying ]; then
+  "$WORK_START_REAL_MKDIR" "$@" 2>/dev/null
+  status=$?
+  if [ "$status" != 0 ] && [ -d "${!#}" ]; then
+    exit 0
+  fi
+  exit "$status"
 fi
 exec "$WORK_START_REAL_MKDIR" "$@"
 BASH
@@ -577,7 +590,8 @@ BASH
   (
     cd "$sandbox/product"
     export OH_MY_AI_HOME="$REPO" PATH="$sandbox/bin:$PATH"
-    export WORK_START_FIRST_PATH="$first_path" WORK_START_BARRIER="$sandbox" WORK_START_REAL_MKDIR="$real_mkdir"
+    export WORK_START_BARRIER_PATH=".oh-my-ai/work-start" WORK_START_BARRIER="$sandbox"
+    export WORK_START_MKDIR_MODE="$mkdir_mode" WORK_START_REAL_MKDIR="$real_mkdir"
     node "$REPO/scripts/oh-my-ai.mjs" work-start -- "$first_task" > "$sandbox/first.out" 2>&1 &
     first_pid=$!
     node "$REPO/scripts/oh-my-ai.mjs" work-start -- "$second_task" > "$sandbox/second.out" 2>&1 &
@@ -586,22 +600,123 @@ BASH
     wait "$second_pid" || second_status=$?
     if [ "$first_status" != 0 ] || [ "$second_status" != 0 ]; then
       cat "$sandbox/first.out" "$sandbox/second.out" >&2
-      fail "concurrent Work-start failed: $first_status/$second_status"
+      fail "concurrent Work-start ($mkdir_mode mkdir) failed: $first_status/$second_status"
     fi
   )
   path_a="$(parse_artifact_from_output < "$sandbox/first.out")"
   path_b="$(parse_artifact_from_output < "$sandbox/second.out")"
   case "$path_a $path_b" in
     "$first_path $first_path-2"|"$first_path-2 $first_path") ;;
-    *) fail "concurrent Work-start returned unexpected artifact paths: $path_a / $path_b" ;;
+    *) fail "concurrent Work-start ($mkdir_mode mkdir) returned unexpected artifact paths: $path_a / $path_b" ;;
   esac
   require_fixed "$first_task" "$sandbox/product/$path_a/handoff-candidate.md"
   require_fixed "$second_task" "$sandbox/product/$path_b/handoff-candidate.md"
   for artifact in "$path_a" "$path_b"; do
     [ "$(sed -n 's/^- handoff_ref: //p' "$sandbox/product/$artifact/handoff-candidate.md")" = "handoff-${artifact##*/}" ] \
       || fail "concurrent Work-start produced an unexpected handoff_ref for $artifact"
+    # Scratch files must not leak into the Candidate directory (no fixed-name .tmp or .head leftovers).
+    if find "$sandbox/product/$artifact" -maxdepth 1 \( -name '.*.tmp*' -o -name '*.head' \) | grep -q .; then
+      fail "concurrent Work-start left scratch files in $artifact"
+    fi
   done
-  echo "passed: concurrent Work-start preserves separate Candidates and handoff references"
+  echo "passed: concurrent Work-start ($mkdir_mode mkdir) preserves separate Candidates and handoff references"
+}
+
+check_mixed_version_work_start() {
+  # RPL-199 MAJOR: an old-version reservation (plain `until mkdir`, no claim)
+  # running while the new run holds the claim must not share the artifact dir.
+  # The new run is paused right before its artifact-dir mkdir (i.e. after the
+  # claim), the old-style reservation takes the same name, then the new run resumes.
+  local sandbox="$STATE_ROOT/mixed-work-start"
+  local task="새 버전 작업 요청" old_marker="OLD-VERSION-OWNER"
+  local first_path=".oh-my-ai/work-start/20261119T000000Z-task"
+  local pid new_status=0 old_dir base idx path_new real_mkdir waited
+  mkdir -p "$sandbox/bin" "$sandbox/product" "$sandbox/pause"
+  git -C "$sandbox/product" init -q
+  printf '%s\n' '#!/usr/bin/env bash' "printf '%s\\n' 20261119T000000Z" > "$sandbox/bin/date"
+  cat > "$sandbox/bin/mkdir" <<'BASH'
+#!/usr/bin/env bash
+case "${!#}" in
+  *20261119T000000Z-task)
+    if [ ! -e "$MIXED_PAUSE_DIR/paused" ]; then
+      : > "$MIXED_PAUSE_DIR/paused"
+      for ((attempt=0; attempt<1000; attempt++)); do
+        [ -e "$MIXED_PAUSE_DIR/release" ] && break
+        sleep 0.01
+      done
+    fi
+    ;;
+esac
+exec "$MIXED_REAL_MKDIR" "$@"
+BASH
+  chmod +x "$sandbox/bin/date" "$sandbox/bin/mkdir"
+  real_mkdir="$(command -v mkdir)"
+  (
+    cd "$sandbox/product"
+    export OH_MY_AI_HOME="$REPO" PATH="$sandbox/bin:$PATH"
+    export MIXED_PAUSE_DIR="$sandbox/pause" MIXED_REAL_MKDIR="$real_mkdir"
+    node "$REPO/scripts/oh-my-ai.mjs" work-start -- "$task" > "$sandbox/new.out" 2>&1 &
+    pid=$!
+    waited=0
+    until [ -e "$sandbox/pause/paused" ] || [ "$waited" -ge 1000 ]; do
+      sleep 0.01
+      waited=$((waited + 1))
+    done
+    [ -e "$sandbox/pause/paused" ] || fail "mixed: new Work-start never reached the artifact-dir mkdir"
+
+    # Old-version reservation: plain `until mkdir` loop, no claim file.
+    base="$first_path"
+    old_dir="$base"
+    idx=2
+    until "$real_mkdir" "$old_dir" 2>/dev/null; do
+      old_dir="$base-$idx"
+      idx=$((idx + 1))
+    done
+    printf '%s\n' "$old_marker" > "$old_dir/old-owner.txt"
+    : > "$sandbox/pause/release"
+
+    wait "$pid" || new_status=$?
+    if [ "$new_status" != 0 ]; then
+      cat "$sandbox/new.out" >&2
+      fail "mixed Work-start (new run) failed: $new_status"
+    fi
+  )
+  path_new="$(parse_artifact_from_output < "$sandbox/new.out")"
+  [ -n "$path_new" ] || fail "mixed: could not parse new Work-start artifact path"
+  [ "$path_new" != "$first_path" ] \
+    || fail "mixed: new Work-start shared the artifact dir with the old-version reservation ($path_new)"
+  [ "$path_new" = "$first_path-2" ] \
+    || fail "mixed: new Work-start returned unexpected artifact path: $path_new"
+  [ "$(cat "$sandbox/product/$first_path/old-owner.txt")" = "$old_marker" ] \
+    || fail "mixed: old-version reservation was overwritten by the new Work-start"
+  require_fixed "$task" "$sandbox/product/$path_new/handoff-candidate.md"
+  if grep -q -F -- "$task" "$sandbox/product/$first_path/handoff-candidate.md" 2>/dev/null; then
+    fail "mixed: new Work-start wrote its Candidate into the old-version reservation"
+  fi
+  echo "passed: mixed-version Work-start (old until-mkdir reservation) keeps separate artifact directories"
+}
+
+check_claim_fifo_work_start() {
+  # RPL-199 MINOR: a non-regular `.claim` path (FIFO) must be skipped, not opened.
+  # Opening a FIFO with noclobber blocks until a reader appears, hanging the run.
+  local sandbox="$STATE_ROOT/fifo-claim-work-start"
+  local first_path=".oh-my-ai/work-start/20261119T000000Z-task"
+  local status=0 path
+  mkdir -p "$sandbox/bin" "$sandbox/product/.oh-my-ai/work-start"
+  git -C "$sandbox/product" init -q
+  printf '%s\n' '#!/usr/bin/env bash' "printf '%s\\n' 20261119T000000Z" > "$sandbox/bin/date"
+  chmod +x "$sandbox/bin/date"
+  mkfifo "$sandbox/product/$first_path.claim"
+  (
+    cd "$sandbox/product"
+    export OH_MY_AI_HOME="$REPO" PATH="$sandbox/bin:$PATH"
+    timeout --kill-after=2 20 node "$REPO/scripts/oh-my-ai.mjs" work-start -- "task" > "$sandbox/out.txt" 2>&1
+  ) || status=$?
+  [ "$status" = 0 ] || fail "FIFO .claim blocked or failed Work-start (exit $status)"
+  path="$(parse_artifact_from_output < "$sandbox/out.txt")"
+  [ "$path" = "$first_path-2" ] || fail "FIFO .claim: expected suffixed artifact $first_path-2, got: $path"
+  [ -f "$sandbox/product/$path/handoff-candidate.md" ] || fail "FIFO .claim: suffixed artifact has no handoff-candidate.md"
+  echo "passed: Work-start skips a non-regular .claim path (FIFO) and uses a suffixed directory"
 }
 
 check_codex_runtime_entry_argument_normalization() {
@@ -729,7 +844,7 @@ make_isolated_bin() {
   done
 }
 
-WORK_START_BASE_TOOLS=(bash date sed awk find cut sort head wc tr mkdir mv rm cat basename dirname readlink git xargs uname)
+WORK_START_BASE_TOOLS=(bash date sed awk find cut sort head wc tr mkdir mktemp mv rm cat basename dirname readlink git xargs uname)
 
 manifest_field() {
   local field="$1"
@@ -826,7 +941,10 @@ check_search_backend_degradation() {
 
 require_file "skills/work-start/SKILL.md"
 
-check_concurrent_work_start
+check_concurrent_work_start strict
+check_concurrent_work_start lying concurrent-work-start-lying-mkdir
+check_mixed_version_work_start
+check_claim_fifo_work_start
 run_fixture "$FIXTURE_ROOT/FX-WSH-001-positive-doc-task"
 run_fixture "$FIXTURE_ROOT/FX-WSH-010-ambiguous-deploy-task"
 run_fixture "$FIXTURE_ROOT/FX-WSH-020-multi-scope-task"

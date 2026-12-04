@@ -5,7 +5,7 @@ PROFILE ?=
 #   make install-completion-notify PYTHON=/opt/homebrew/bin/python3.11
 PYTHON  ?= python3
 
-.PHONY: install install-shared install-dev-main-flow doctor-dev-main-flow install-completion-notify completion-notify-status test-completion-notify doctor-completion-notify uninstall-completion-notify init-profile install-profile doctor doctor-strict instructions update work-start test-install-fixtures test-user-local-state-fixtures test-dev-main-flow-install-fixtures test-completion-notify-fixtures test-routing-fixtures test-work-start-fixtures test-notice-fixtures test-capability-fixtures test-result-fixtures test-truthfulness-fixtures test-jira-ticket-fixtures test-jira-work-fixtures test-git-work-preflight-fixtures test-context-checkpoint-codex-fixtures test-context-checkpoint-fixtures test-pending-handoff-core-fixtures test-pending-handoff-identity-fixtures test-pending-handoff-secret-provider-fixtures test-pending-handoff-identity-composition-fixtures test-pending-handoff-candidate-fixtures test-pending-handoff-store-fixtures test-pending-handoff-integrity-fixtures test-pending-handoff-revision-cas-fixtures test-pending-handoff-claim-lease-fixtures test-pending-handoff-delivery-consumption-fixtures test-pending-handoff-session-resolution-fixtures test-pending-handoff-manual-resume-fixtures test-pending-handoff-codex-runtime-adapter-fixtures test-pending-handoff-claude-runtime-adapter-fixtures test-pending-handoff-manual-resume-attempt-outcome-fixtures test-pending-handoff-manual-resume-attempt-outcome-store-adapter-fixtures test-pending-handoff-manual-resume-runtime-composition-fixtures test-portfolio-briefing-fixtures test-portfolio-briefing-mcp-adapter-fixtures test-v1-fixtures test-v1x-fixtures test-agent-manifest-fixtures test-git-identity-guard test-skill-discovery test-oh-my-ai-cli test-model-policy test-one-command-install-fixtures test-session-start-auto-update-fixtures
+.PHONY: install install-shared install-dev-main-flow doctor-dev-main-flow install-completion-notify completion-notify-status test-completion-notify doctor-completion-notify uninstall-completion-notify init-profile install-profile doctor doctor-strict instructions update work-start test-install-fixtures test-user-local-state-fixtures test-dev-main-flow-install-fixtures test-completion-notify-fixtures test-routing-fixtures test-work-start-fixtures test-notice-fixtures test-capability-fixtures test-result-fixtures test-truthfulness-fixtures test-jira-ticket-fixtures test-jira-work-fixtures test-git-work-preflight-fixtures test-context-checkpoint-codex-fixtures test-context-checkpoint-fixtures test-pending-handoff-core-fixtures test-pending-handoff-identity-fixtures test-pending-handoff-secret-provider-fixtures test-pending-handoff-identity-composition-fixtures test-pending-handoff-candidate-fixtures test-pending-handoff-store-fixtures test-pending-handoff-integrity-fixtures test-pending-handoff-revision-cas-fixtures test-pending-handoff-claim-lease-fixtures test-pending-handoff-delivery-consumption-fixtures test-pending-handoff-session-resolution-fixtures test-pending-handoff-manual-resume-fixtures test-pending-handoff-codex-runtime-adapter-fixtures test-pending-handoff-claude-runtime-adapter-fixtures test-pending-handoff-manual-resume-attempt-outcome-fixtures test-pending-handoff-manual-resume-attempt-outcome-store-adapter-fixtures test-pending-handoff-manual-resume-runtime-composition-fixtures test-portfolio-briefing-fixtures test-portfolio-briefing-mcp-adapter-fixtures test-v1-fixtures test-v1x-fixtures test-agent-manifest-fixtures test-git-identity-guard test-skill-discovery test-oh-my-ai-cli test-model-policy test-one-command-install-fixtures test-session-start-auto-update-fixtures test-git-rules-contract test-rules-snapshot-approval
 
 instructions:
 	./scripts/render-instructions.sh
@@ -20,11 +20,31 @@ install-dev-main-flow:
 	$(if $(or $(filter-out 0 1,$(or $(DRY_RUN),0)),$(filter-out 1,$(words $(or $(DRY_RUN),0))),$(filter-out 0 1,$(or $(WITH_HANDOFF),0)),$(filter-out 1,$(words $(or $(WITH_HANDOFF),0))),$(filter-out 0 1,$(or $(WITH_RECORD_SYNC),0)),$(filter-out 1,$(words $(or $(WITH_RECORD_SYNC),0))),$(filter-out 0 1,$(or $(WITH_SPEC),0)),$(filter-out 1,$(words $(or $(WITH_SPEC),0)))),$(error DRY_RUN, WITH_HANDOFF, WITH_RECORD_SYNC, and WITH_SPEC must each be 0 or 1),)
 	./setup.sh --install-dev-main-flow $(if $(filter 1,$(WITH_HANDOFF)),--with-handoff) $(if $(filter 1,$(WITH_RECORD_SYNC)),--with-record-sync) $(if $(filter 1,$(WITH_SPEC)),--with-spec) $(if $(filter 1,$(DRY_RUN)),--dry-run)
 
+# Owner 프로필 (RPL-205): 명시 옵트인 전용. make install / install-shared 에서 호출되지 않는다.
+install-owner-skills:
+	./setup.sh --install-owner-skills $(if $(filter 1,$(DRY_RUN)),--dry-run) $(if $(filter 1,$(FORCE)),--force)
+
+doctor-owner-skills:
+	./setup.sh --doctor-owner-skills $(if $(filter 1,$(STRICT)),--strict)
+
+test-owner-skills-fixtures:
+	./scripts/test-owner-skills-fixtures.sh
+
 doctor-strict:
 	./setup.sh --doctor --strict
 
 work-start:
 	./scripts/work-start.sh
+
+.PHONY: test-tech-hive-publish-ledger
+test-tech-hive-publish-ledger:
+	node ./scripts/test-tech-hive-publish-ledger.mjs
+
+test-tech-hive-publish-check:
+	node ./scripts/test-tech-hive-publish-check.mjs
+
+test-jira-create-field-guard:
+	node ./scripts/test-jira-create-field-guard.mjs
 
 test-routing-fixtures:
 	./scripts/test-routing-fixtures.sh
@@ -36,6 +56,11 @@ test-routing-fixtures:
 	node ./skills/research/evals/check-routing.mjs
 	node ./skills/research/evals/check-routing.mjs ./skills/tech-hive/evals/cases.json
 	node ./skills/research/evals/check-delegation.mjs
+	node ./scripts/test-writer-agent-tools.mjs
+
+.PHONY: test-communication-spec
+test-communication-spec:
+	node ./scripts/test-communication-spec-contract.mjs
 
 # BASE_SHA: PR 기준 커밋. 주면 그 커밋의 노출 링크가 모두 남아 있어야 PASS (링크 유실 검출). 없으면 SKIP 사유를 찍고 구조만 검사.
 test-skill-discovery:
@@ -62,6 +87,12 @@ test-capability-fixtures:
 
 test-agent-manifest-fixtures:
 	node ./scripts/test-agent-manifest-fixtures.mjs
+
+test-git-rules-contract:
+	node ./scripts/test-git-rules-contract.mjs
+
+test-rules-snapshot-approval:
+	node ./scripts/test-rules-snapshot-approval.mjs
 
 test-git-identity-guard:
 	node ./scripts/test-git-identity-guard.mjs
@@ -232,3 +263,21 @@ test-cross-runtime-codex-exec:
 .PHONY: test-cross-runtime-codex-runner
 test-cross-runtime-codex-runner:
 	node ./scripts/test-cross-runtime-codex-runner.mjs
+.PHONY: test-cross-runtime-codex-writer
+test-cross-runtime-codex-writer:
+	node ./scripts/test-cross-runtime-codex-writer.mjs
+.PHONY: test-f4-auto-continue
+test-f4-auto-continue:
+	node ./scripts/test-f4-auto-continue.mjs
+
+.PHONY: test-f4-source-observer
+test-f4-source-observer:
+	node ./scripts/test-f4-source-observer.mjs
+
+.PHONY: test-f4-approval-gate
+test-f4-approval-gate:
+	node ./scripts/test-f4-approval-gate.mjs
+
+.PHONY: install-owner-skills doctor-owner-skills test-owner-skills-fixtures test-f4-app-server-completion
+test-f4-app-server-completion:
+	node ./scripts/test-f4-app-server-completion.mjs

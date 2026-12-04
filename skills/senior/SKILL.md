@@ -25,7 +25,7 @@ metadata:
 | Prompt Preflight | 위임·붙여넣기 작업 프롬프트를 실행 전에 한 번 보정 | 없음 (보정 결과는 프롬프트 문안에만 반영) |
 
 - Preflight 판정: `READY` / `CHANGES_REQUIRED` / `BLOCKED` (Prompt Preflight도 같은 판정을 쓴다)
-- Review 심각도: `BLOCKER` / `MAJOR` / `MINOR` / `NOTE`
+- Review 심각도: `BLOCKER` / `MAJOR` / `MINOR` / `NOTE`. 심각도를 매기기 전에 변경의 실제 영향(안전 경계 여부)으로 검수 등급을 `instructions/harness.md`의 "린 개발 기본값"에 따라 먼저 정한다. 파일 종류로 정하지 않는다. 도달 가능한 안전 경계 우회는 등급과 무관하게 MAJOR 이상이고, MINOR 상한은 안전 경계를 넘지 않는 advisory·개인 도구 대상 적대적 시나리오에만 적용한다.
 - Delta 판정: Finding별 `CLOSED` / `OPEN` / `UNKNOWN`
 
 ## Prompt Preflight — 작업 프롬프트 1회 보정
@@ -57,6 +57,16 @@ metadata:
 - 제외한 과설계·중복
 - 남은 Owner 결정
 - 착수 판정: `READY` / `CHANGES_REQUIRED` / `BLOCKED`
+
+## 심각도·Finding 처리 규칙 (단일 원본 — 다른 Skill은 여기를 참조)
+
+- **BLOCKER**: 진행·병합 자체가 불가능 (예: 빌드 파손, 승인된 게이트 위반).
+- **MAJOR**: 다음 4가지만 해당. 안전 경계 우회 / 데이터 손실·덮어쓰기 / 중복 실행·중복 생성 / 거짓 성공(일어나지 않은 일을 성공·PASS로 보고).
+- **MINOR**: 그 밖의 실제 결함. 판정·병합을 막지 않는다. PR의 `알려진 한계 / Known limitations`에 기록하고 후속 티켓을 제안한다.
+- **NOTE**: 선택적 개선. 백로그만 기록하며 현재 범위에 자동으로 추가하지 않는다.
+- MAJOR 수정에는 수정 전 실패·수정 후 통과하는 재현 테스트를 반드시 붙인다.
+- Delta 재검토 범위는 이전 BLOCKER/MAJOR의 종결 여부와, 이번 변경이 일으키거나 새로 노출하는 회귀다. 변경되지 않은 경로라도 이번 변경의 영향을 받으면 회귀 검토에 포함한다. 이번 변경과 무관한 기존 결함만 범위 밖 관찰로 기록하며 판정에 영향을 주지 않는다.
+- 같은 유형의 Finding이 두 차례 검토 라운드에서 반복되면 건별 패치를 멈추고 테스트 또는 설계 접근을 바꾼다.
 
 ## 원칙
 - 검토 기준(트레이드오프와 추천 1개, 실패 모드 우선, 증거 없는 단언 금지, 숨은 비용 명시)은 `instructions/harness.md`의 "품질 기준 — 네카라 시니어 실무급"을 따른다. 이 Skill에 복사하지 않는다.

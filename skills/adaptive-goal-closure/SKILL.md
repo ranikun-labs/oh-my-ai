@@ -37,6 +37,8 @@ Prefer a short request containing `Workstream / Objective / Primary Jira / Repo 
 
 These are invariants of every authorized F4 execution, including direct invocation, wrapper composition, resumed work, and Finding closure. They are not model-selection preferences.
 
+**Terms.** A **Slice** is one READY task executed as one `dev-main-flow` **batch**: one Writer implements and tests the whole batch, and one independent Review covers its fixed HEAD (low-risk default; this is not an upper bound, and risk-based extra reviews and dev-main-flow high-risk gates still apply). Do not split Review per file or sub-step. Severity labels BLOCKER/MAJOR/MINOR/NOTE (심각도 정의: skills/senior/SKILL.md).
+
 - **Main / Lead (when assigned):** decide goals and scope, coordinate and delegate, reconcile custody, check evidence/HEAD/CI identity proportionately, perform fan-in, and select the next approved READY. Do not implement source or take over Writer verification, including through another coordinating actor.
 - **Authorized Writer:** own the approved Slice end to end: implementation, final edits, test authoring, builds, self-tests, failure investigation and fixes, affected regression tests, required CI follow-through and evidence. An intermediate patch or pending required CI is not a completed Writer result. An explicitly authorized integration Writer may perform integration tests under the same custody rules.
 - **Independent Reviewer:** inspect the fixed HEAD or immutable patch and perform risk-proportionate independent verification; return Findings to the Writer. Never fix the reviewed source or represent a Writer self-check as independent review.
@@ -44,6 +46,10 @@ These are invariants of every authorized F4 execution, including direct invocati
 **No Main takeover.** Neither Main nor Lead may perform Writer work merely because it is small, only one edit or test remains, a Writer finished early, delegation failed, a budget was exhausted, or the assigned model is unavailable. This applies to work not yet delegated as well as work already delegated. Resume the current Writer after verifying identity, ownership, scope and current evidence. If unavailable, use only an authorized succession or handoff after reconciling prior attempts and custody; otherwise checkpoint the affected Lane as BLOCKED and continue independent approved READY. Never silently promote a coordinating actor to Writer. Only an explicit Owner assignment to change that actor's role for a bounded scope permits Writer execution; record the assignment, verify custody and policy, and preserve any required independent Review and Merge gates. It does not authorize concurrent Writers, self-approval, or an exception for future work.
 
 **No silent model escalation.** Before dispatch, resume or succession, use the approved role-specific model, reasoning and speed/service-tier policy and verified Runtime capability. Do not replace the Writer with a more expensive Main, Reviewer, or alternative model merely to finish. If the policy cannot be satisfied or mandatory settings cannot be attested under the existing policy, stop that Lane and preserve the checkpoint. Keep requested and effective settings separate; mark unobserved values UNKNOWN. An approved role or model change is not proof of effective application.
+
+**Restricted Writer definition (default, not a gate).** On runtimes that support project agent definitions, dispatch an authorized Writer with a tool-restricted Writer definition when one is available (this repository provides `.claude/agents/harness-writer.md`). Runtimes without agent definitions (for example Codex or a separate cloud session) rely on their existing guards — sandbox, Writer lease and runtime permission checks — and are not blocked for lacking one. Record whether a restriction was actually observed as NOT_RUN or UNKNOWN unless verified; a static check is never reported as runtime enforcement. Never substitute Main or a more expensive model.
+
+**Two-failure stop.** If the same Writer task fails twice (same Slice, same failure class), stop that lane, do not substitute a more expensive model or Main, and report the blocker with the exact resume condition; unaffected READY Slices continue.
 
 **Evidence reuse, not duplicate execution.** Main/Lead may read bounded evidence to verify the approved scope, fixed HEAD, CI status, acceptance and approval facts; they must not redo the Writer's full code investigation, build or regression suite as a substitute for valid evidence. If the evidence is stale, incomplete or conflicting, request only the relevant additional work from the Writer or independent verification from the Reviewer. Preserve risk-required verification; this is not a reason to skip required tests on changed code.
 
@@ -54,17 +60,15 @@ These are invariants of every authorized F4 execution, including direct invocati
 ```text
 Objective + Gate check
   -> READY selection (critical path first)
-  -> assigned Writer implements, fixes, tests and follows through required CI within authorized scope
-  -> Writer returns fixed HEAD / immutable patch and evidence
-  -> separate Reviewer on a fixed HEAD or immutable patch
-  -> Finding? existing Writer fixes -> targeted retest -> Delta review
+  -> one Slice = one dev-main-flow batch (authorized Writer; one independent Review as the low-risk default, plus any risk-based extra Review and dev-main-flow high-risk gates; Findings to the same Writer; Delta review; procedure in skills/dev-main-flow/SKILL.md)
   -> Fan-in (real diff, CI, review, role compliance, unresolved gates)
   -> close this approved Slice -> next READY in the SAME Objective
   -> stop, hand off or checkpoint if no safe READY remains
 ```
 
-- **Adaptive fan-out:** start with the fewest Workers. Increase only for independent READY items with confirmed owners, no mutable-file/contract collisions, supported Runner, and a measurable benefit. Independent tasks may run in parallel; each task's Writer→Reviewer dependency is sequential.
+- **Adaptive fan-out:** start with the fewest Workers. Increase only for independent READY items with confirmed owners, no mutable-file/contract collisions, supported Runner, and a measurable benefit. Independent Slices may run in parallel; each Slice's Writer→Review order stays sequential.
 - **Adaptive reuse/scale-down:** prefer existing session/context and valid test evidence. Return the slot when done or blocked; do not repeatedly spawn an Agent to solve an unchanged gate.
+- **New improvements:** improvements found during execution are never added to the approved Scope automatically. Classify them with the senior severity definitions; NOTE goes to the backlog only.
 - **Review:** a Writer's self-check, a CI PASS, and a policy-compliant independent Reviewer are separate outcomes. A Reviewer does not fix source. Treat requested model/reasoning/Fast and effective attested values as separate; unknown remains `UNKNOWN`.
 - **Failure:** distinguish code defect, environment failure, missing authority, response loss, duplicate execution, stale callback, and unavailable Runner. Do not retry ambiguous remote writes automatically. Avoid the same failing investigation loop.
 - **Stop:** isolate unsafe work or a required Owner decision to the affected Lane and continue other independent approved READY work. Stop the Goal when the approved Objective is complete, the budget or Runtime limit is reached, or bounded coverage shows no other safe approved READY remains. Do not expand into a different Objective or create more work just to keep the loop alive. No promise of background or timed execution without actual Runtime support.

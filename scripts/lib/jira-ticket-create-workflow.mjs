@@ -1,4 +1,7 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, mkdirSync, openSync, writeSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 const CONTRACT_FIELDS = [
   "Summary", "Context", "Goal", "Source of Truth", "In Scope", "Out of Scope",
@@ -36,8 +39,16 @@ function isBlocking(value) {
   return BLOCKING_SENTINELS.has(normalizedText(value).toLowerCase());
 }
 
+export function isValidJiraTicketWorkflowText(value) {
+  return normalizedText(value).length > 0 && !isBlocking(value);
+}
+
+export function isValidJiraTicketContract(contract) {
+  return CONTRACT_FIELDS.every((field) => isValidJiraTicketWorkflowText(contract?.[field]));
+}
+
 function hasValidContract(contract) {
-  return CONTRACT_FIELDS.every((field) => normalizedText(contract?.[field]) && !isBlocking(contract[field]));
+  return isValidJiraTicketContract(contract);
 }
 
 function missingCreateMetadata(contract, metadata) {
@@ -46,7 +57,13 @@ function missingCreateMetadata(contract, metadata) {
     ["Assignee", metadata?.assignee], ["Priority", metadata?.priority], ["Product", metadata?.product],
     ["Primary Repository", metadata?.repository], ["Area", metadata?.area],
   ];
-  return required.filter(([, value]) => !normalizedText(value) || isBlocking(value)).map(([field]) => field);
+  return required.filter(([, value]) => !isValidJiraTicketWorkflowText(value)).map(([field]) => field);
+}
+
+// 하위 작업(work-assignment: 기존 상위 이슈 밑에 만든다)은 상위 이슈 키가 있어야 한다.
+const SUB_ISSUE_TYPES = new Set(["Sub-task", "Subtask", "하위 작업"]);
+function isSubIssue(metadata) {
+  return metadata?.sub_issue === true || SUB_ISSUE_TYPES.has(metadata?.issue_type);
 }
 
 function hasCapability(state, capability) {
@@ -115,10 +132,15 @@ function targetCreateError(target, metadata) {
     || live.issue_type !== metadata.issue_type
     || live.issue_type_id !== supportedTypeId) return "Jira Issue Type·실제 Create Metadata 불일치";
   const fields = live.fields;
-  if (!fields || LEGACY_CLASSIFICATION_FIELDS.some(k =>
-    !fields[k] || fields[k].required !== false || fields[k].hasDefaultValue !== false
-      || (fields[k].defaultValue != null
-        && !(Array.isArray(fields[k].defaultValue) && fields[k].defaultValue.length === 0))))
+  const allowMissingLegacy = metadata.project === "RPL" && supportedTypeId === "10010"
+    && live.issue_type === "Task" && live.issue_type_id === "10010";
+  if (!fields || typeof fields !== "object" || Array.isArray(fields)
+    || LEGACY_CLASSIFICATION_FIELDS.some(k => {
+      if (!Object.hasOwn(fields, k)) return !allowMissingLegacy;
+      return !fields[k] || fields[k].required !== false || fields[k].hasDefaultValue !== false
+        || (fields[k].defaultValue != null
+          && !(Array.isArray(fields[k].defaultValue) && fields[k].defaultValue.length === 0));
+    }))
     return "Legacy 필수/기본값 해제 미검증";
   if (fields[TARGET_FIELDS.product]?.required !== true || fields[TARGET_FIELDS.component]?.required !== true
     || fields[TARGET_FIELDS.concern]?.required !== false) return "Target 필수/선택 계약 미검증";
@@ -222,17 +244,46 @@ function previewPayload(state, search) {
     branch: state.metadata.branch ?? null,
     pr: state.metadata.pr ?? null,
     current_head: state.metadata.current_head ?? null,
+    // 부모 이슈는 승인된 Preview에 포함돼야 승인 뒤 바뀌지 않는다. 없으면 키 자체를 만들지 않는다.
+    ...(state.metadata.parent != null ? { parent: state.metadata.parent } : {}),
     ...(state.target_mode ? { target_create: state.metadata.target_create } : {}),
     duplicate_search: search,
     reuse_candidate: search.issue ?? null,
     runtime: state.runtime,
     capability_evidence: state.capabilities,
     runtime_evidence: state.runtime_evidence,
+    // 시도(attempt)를 해시 재료에 넣어 preview_id가 시도마다 달라지게 한다. 같은 내용이어도 시도 A의 승인은 시도 B에 쓰이지 않는다.
+    attempt_id: state.attempt_id ?? null,
   });
 }
 
 function previewId(payload) {
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+}
+
+// 소비 원장 위치: 명시 환경변수 우선, 없으면 사용자 state 디렉터리. 시도(attempt)마다 파일 하나를 'wx'로 만든다.
+function legacyConsumptionDir() {
+  if (process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR) return process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR;
+  return join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "oh-my-ai", "jira-preview-consumed");
+}
+
+/** Returns "claimed" once per (preview, attempt). Any reload of the same attempt sees "consumed". Fails closed on I/O errors. */
+function claimLegacyConsumption(state, previewIdValue) {
+  if (typeof state.attempt_id !== "string" || !state.attempt_id) return "missing_attempt";
+  try {
+    const dir = legacyConsumptionDir();
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = join(dir, createHash("sha256").update(`${previewIdValue}\n${state.attempt_id}`).digest("hex") + ".json");
+    const fd = openSync(file, "wx", 0o600);
+    try {
+      writeSync(fd, JSON.stringify({ preview_id: previewIdValue, attempt_id: state.attempt_id, consumed_at: new Date().toISOString() }) + "\n");
+    } finally {
+      closeSync(fd);
+    }
+    return "claimed";
+  } catch (error) {
+    return error?.code === "EEXIST" ? "consumed" : "ledger_error";
+  }
 }
 
 function createDescription(snapshot) {
@@ -246,25 +297,75 @@ function createDescription(snapshot) {
 }
 
 function searchRequest(contract, metadata) {
-  return {
+  const request = {
     project: "RPL", summary_keywords: contract.Summary, product: metadata.product,
     repository: metadata.repository, area: metadata.area, related_pr: metadata.pr ?? null,
     branch: metadata.branch ?? null, decision: metadata.decision ?? null,
     existing_issue_key: metadata.existing_issue_key ?? null, created_after: metadata.created_after ?? null,
-    contract_fingerprint_candidate: `${contract.Summary}|${metadata.product}|${metadata.repository}|${metadata.area}`,
+    // 상위 이슈(parent)가 다르면 같은 제목이어도 다른 작업이므로 지문에도 넣는다.
+    parent: metadata.parent ?? null,
+    contract_fingerprint_candidate: `${contract.Summary}|${metadata.product}|${metadata.repository}|${metadata.area}|${metadata.parent ?? "no-parent"}`,
   };
+  if (metadata.target_create) {
+    request.create_preflight = buildJiraTicketCreateRequest({
+      project: metadata.project, issue_type: metadata.issue_type, contract,
+      assignee: metadata.assignee, priority: metadata.priority,
+      labels: canonicalLabels(metadata.labels), product: metadata.product,
+      primary_repository: metadata.repository, area: metadata.area,
+      branch: metadata.branch ?? null, pr: metadata.pr ?? null,
+      current_head: metadata.current_head ?? null, target_create: metadata.target_create,
+    });
+  }
+  return request;
+}
+
+const MUTATION_RANK = { "0": 0, not_started: 0, possibly_applied: 1, applied: 2 };
+
+/**
+ * The single write path for the report. Once a Jira Issue Key is on record, its Key, URL,
+ * mutation status and create-call count are append-only: any later result (rejection, timeout,
+ * error) may add a status or evidence line, but it cannot erase or downgrade the Issue evidence.
+ */
+function commitReport(state, patch) {
+  const report = state.report;
+  const evidenced = Boolean(report.actual_issue_key);
+  for (const [field, value] of Object.entries(patch)) {
+    if (evidenced && (field === "actual_issue_key" || field === "actual_issue_url")) {
+      if (value != null && value !== report[field])
+        report.write_evidence.push(`Conflicting ${field} refused; recorded ${report[field]} kept`);
+      continue;
+    }
+    if (evidenced && field === "mutation_status") {
+      if ((MUTATION_RANK[value] ?? 0) >= (MUTATION_RANK[report.mutation_status] ?? 0)) report.mutation_status = value;
+      continue;
+    }
+    if (evidenced && field === "create_call_count") {
+      report.create_call_count = Math.max(report.create_call_count ?? 0, value ?? 0);
+      continue;
+    }
+    report[field] = value;
+  }
+  return { state, report, required_action: null };
 }
 
 function terminal(state, patch) {
-  Object.assign(state.report, patch);
-  return { state, report: state.report, required_action: null };
+  return commitReport(state, patch);
 }
 
-function createRequest(snapshot) {
+/** Pure Core payload builder shared with offline previews; it grants no authorization. */
+export function buildJiraTicketCreateRequest(snapshot) {
+  const metadata = snapshot.target_create?.create_metadata;
+  const usesTaskMetadata = snapshot.project === "RPL" && snapshot.issue_type === "Task"
+    && metadata?.issue_type_id === "10010" && metadata.fields != null;
+  const wrappers = Object.fromEntries(["assignee", "priority", "labels"]
+    .filter(field => !usesTaskMetadata || Object.hasOwn(metadata.fields, field))
+    .map(field => [field, snapshot[field]]));
   return {
     project: snapshot.project, issue_type: snapshot.issue_type, summary: snapshot.contract.Summary,
-    description: createDescription(snapshot), assignee: snapshot.assignee,
-    priority: snapshot.priority, labels: snapshot.labels,
+    description: createDescription(snapshot),
+    ...wrappers,
+    // 하위 작업은 상위 이슈 키를 실어야 상위 밑에 생긴다(work-assignment: 기존 상위 이슈 밑에 만든다).
+    ...(snapshot.parent != null ? { parent: snapshot.parent } : {}),
     ...(snapshot.target_create ? { fields: targetCreateFields(snapshot) } : {}),
   };
 }
@@ -291,6 +392,8 @@ export function beginJiraTicketCreateWorkflow(input) {
     capabilities: input.capabilities ?? {},
     runtime_evidence: input.runtime_evidence ?? {},
     report: baseReport(),
+    // 시도(attempt) 식별자. 저장본 재적재로 같은 시도가 되살아나는지 원장으로 가린다.
+    attempt_id: randomUUID(),
   };
   state.report.preview_evidence.push(`Runtime: ${state.runtime ?? "unknown"}`);
   state.target_mode = state.metadata?.target_create != null;
@@ -317,6 +420,15 @@ export function beginJiraTicketCreateWorkflow(input) {
   if (state.metadata.project !== "RPL") return terminal(state, {
     verification_status: "not_verifiable", allowed_next_step: "Project를 RPL로 수정",
   });
+  if (state.metadata.parent != null && !(typeof state.metadata.parent === "string" && /^RPL-[0-9]+$/.test(state.metadata.parent))) {
+    return terminal(state, {
+      verification_status: "not_verifiable", allowed_next_step: "상위 이슈 키를 RPL-<번호> 형식으로 확인 (추측 전달 금지)",
+    });
+  }
+  if (isSubIssue(state.metadata) && state.metadata.parent == null) return terminal(state, {
+    verification_status: "not_verifiable",
+    allowed_next_step: "하위 작업은 상위 이슈 키(RPL-<번호>)가 필요하다. 상위 없이 최상위 이슈를 만들지 말고 Owner에게 상위 이슈를 확인",
+  });
   if (!hasCapability(state, "jira.search")) return terminal(state, {
     allowed_next_step: "Connect Jira MCP/Plugin or review the Ticket Contract manually",
   });
@@ -326,6 +438,11 @@ export function beginJiraTicketCreateWorkflow(input) {
 
 /** Accepts a runtime-normalized result after exactly one Jira search tool call. */
 export function applyJiraSearchResult(state, search) {
+  // 이미 승인돼 Create 허가에 쓰였거나 승인 단계에 들어간 Preview는 검색 결과로 되살리지 않는다(중복 Create 방지).
+  if (state.preview_status === "consumed" || state.approved_snapshot || state.stage) return terminal(state, {
+    approval_status: "blocked", verification_status: "not_verifiable",
+    allowed_next_step: "이미 Create 허가에 쓰였거나 승인 단계인 Preview는 다시 검색·발행하지 않는다. 새 작업 요청으로 새 Preview를 만든다",
+  });
   if (state.target_mode) {
     const problem = targetCreateError(state.metadata?.target_create, state.metadata);
     if (problem) return terminal(state, {
@@ -339,9 +456,19 @@ export function applyJiraSearchResult(state, search) {
   state.search = search;
   state.report.search_result = search.status ?? "unclear";
   state.report.preview_evidence.push(`Search result: ${search.status ?? "unknown"}`, `Search tool calls: ${search.tool_call_count}`);
-  if (search.status === "exact_duplicate") return terminal(state, {
-    duplicate_status: "exact", reuse_candidate: search.issue ?? null, allowed_next_step: "Reuse the existing Jira Issue",
-  });
+  if (search.status === "exact_duplicate") {
+    // 같은 제목이어도 상위 이슈가 같다는 근거(issue.parent)가 있어야 재사용 후보가 된다. 불일치·미확인은 사람이 결정한다.
+    // parent 필드가 없으면 미확인이다. 미확인을 null(확인된 최상위)로 읽으면 최상위 요청이 잘못 exact가 된다.
+    const candidateParentVerified = search.issue !== undefined && search.issue !== null && Object.hasOwn(search.issue, "parent") && search.issue.parent !== undefined;
+    const sameParent = candidateParentVerified && (search.issue.parent ?? null) === (state.metadata?.parent ?? null);
+    if (!sameParent) return terminal(state, {
+      duplicate_status: "similar", approval_status: "decision_required", reuse_candidate: search.issue ?? null,
+      allowed_next_step: "같은 제목이지만 상위 이슈가 다르거나 확인되지 않는다. Owner가 재사용 또는 새 Create를 결정한다",
+    });
+    return terminal(state, {
+      duplicate_status: "exact", reuse_candidate: search.issue ?? null, allowed_next_step: "Reuse the existing Jira Issue",
+    });
+  }
   if (search.status === "similar") return terminal(state, {
     duplicate_status: "similar", approval_status: "decision_required", reuse_candidate: search.issue ?? null, allowed_next_step: "Ask a human whether to reuse or create a Jira Issue",
   });
@@ -355,6 +482,8 @@ export function applyJiraSearchResult(state, search) {
   state.preview = previewPayload(state, search);
   state.preview_id = previewId(state.preview);
   state.report.preview_id = state.preview_id;
+  // 레거시 Preview 상태: published(사용자에게 보임) → consumed(Create 1회 허가에 사용됨). 재사용 금지.
+  if (!state.target_mode) state.preview_status = "published";
   if (!hasCapability(state, "jira.create")) return terminal(state, {
     allowed_next_step: "Connect Jira Create capability before approving a Create Preview",
   });
@@ -378,6 +507,14 @@ export function applyJiraPreviewApproval(state, approval) {
   // It proves that the displayed Preview is still current, but never supplies
   // data for the Jira mutation request.
   const storedPreviewId = state.preview ? previewId(state.preview) : null;
+  if (!state.target_mode && state.preview_status === "consumed") return terminal(state, {
+    approval_status: "blocked", verification_status: "not_verifiable",
+    allowed_next_step: "이미 Create에 사용된 Preview는 재사용하지 않는다. 새 Preview를 만들어 다시 승인",
+  });
+  if (!state.target_mode && state.preview_status !== "published") return terminal(state, {
+    approval_status: "stale_or_missing", verification_status: "not_verifiable",
+    allowed_next_step: "발행되지 않은 Preview는 승인할 수 없다. Preview를 먼저 보여준다",
+  });
   if (approval?.status === "pending") return terminal(state, {
     approval_status: "pending", allowed_next_step: "Obtain explicit approval for this Create Preview",
   });
@@ -387,6 +524,16 @@ export function applyJiraPreviewApproval(state, approval) {
   if (approval?.status !== "approved" || !approval.preview_id || approval.preview_id !== state.preview_id || approval.preview_id !== currentPreviewId || storedPreviewId !== currentPreviewId) {
     return terminal(state, {
       approval_status: "stale_or_missing", verification_status: "not_verifiable", allowed_next_step: "현재 Preview를 다시 승인",
+    });
+  }
+  // 레거시 경로: 소비 표지는 상태 JSON 안에만 두면 저장본 재적재로 되돌아간다. 소비 기록을 상태 밖 원장에 원자적으로 남긴다.
+  if (!state.target_mode) {
+    const claim = claimLegacyConsumption(state, state.preview_id);
+    if (claim !== "claimed") return terminal(state, {
+      approval_status: "blocked", verification_status: "not_verifiable",
+      allowed_next_step: claim === "consumed"
+        ? "이미 Create 허가에 쓰인 Preview다(소비 원장 기록). 저장본을 다시 불러와 재승인하지 않는다. 새 작업 요청으로 새 Preview를 만든다"
+        : "소비 원장을 확인할 수 없어 Create를 허가하지 않는다(fail-closed). 원장 경로와 권한을 확인한다",
     });
   }
   state.report.approval_status = "approved";
@@ -402,22 +549,70 @@ export function applyJiraPreviewApproval(state, approval) {
       request: { create_request_id: target.request_id, ledger_ref: target.ledger_ref,
         activation_ref: target.cutover.activation_ref, status: "pending",
         approved_preview_id: state.preview_id, issue_type: state.approved_snapshot.issue_type,
-        fields: targetCreateFields(state.approved_snapshot) },
+        fields: targetCreateFields(state.approved_snapshot),
+        create_request: buildJiraTicketCreateRequest(state.approved_snapshot) },
     } };
   }
-  return { state, report: state.report, required_action: { type: "jira.create_required", request: createRequest(state.approved_snapshot), preview_id: state.preview_id } };
+  state.preview_status = "consumed";
+  return { state, report: state.report, required_action: { type: "jira.create_required", request: buildJiraTicketCreateRequest(state.approved_snapshot), preview_id: state.preview_id } };
+}
+
+/** Only an explicit pre-call rejection (no Jira tool invoked) may record zero writes; any other throw stays ambiguous. */
+function createCallFailure(error) {
+  if (error?.tool_call_count === 0 && error?.mutation_status === "not_started")
+    return { kind: "rejected_before_call", tool_call_count: 0, mutation_status: "not_started" };
+  return { kind: "timeout", tool_call_count: 1 };
+}
+
+function hasPriorCreateCallEvidence(report) {
+  return (report.create_call_count ?? 0) !== 0 || report.actual_issue_key != null
+    || report.write_evidence.some((line) => /^Create tool calls: [1-9]/.test(line));
+}
+
+// Zero writes is only claimed when the connector proved "not_started" with
+// tool_call_count 0 and no earlier Create call is on record. Anything else is
+// treated as a call that may have happened.
+function normalizeCreateOutcome(report, created) {
+  if (created?.kind !== "rejected_before_call") return created;
+  const proven = created.tool_call_count === 0 && created.mutation_status === "not_started"
+    && !hasPriorCreateCallEvidence(report);
+  return proven ? created : { kind: "timeout", tool_call_count: 1 };
 }
 
 /** Validates a runtime-normalized Create result without constructing a Jira URL or Key. */
-export function applyJiraCreateResult(state, created) {
+export function applyJiraCreateResult(state, rawCreated) {
+  // An Issue is already on record: a second Create result is a late conflict. It is recorded as
+  // evidence and cannot replace the Key/URL. Target mode stops in quarantine rather than continuing.
+  if (state.report.actual_issue_key) {
+    state.report.write_evidence.push(`Late conflicting Create result recorded (${rawCreated?.kind ?? "unknown"}); recorded Issue kept`);
+    if (state.target_mode && state.stage !== "completed") return targetQuarantine(state, "Late Create result after an Issue was recorded");
+    return terminal(state, {});
+  }
+  // Read prior evidence before anything below writes to the report.
+  const created = normalizeCreateOutcome(state.report, rawCreated);
   state.report.create_attempted = true;
+  const targetExpected = Boolean(state?.approved_snapshot?.target_create || state?.metadata?.target_create || state?.preview?.target_create);
+  if (created.kind === "rejected_before_call") {
+    // Only a proven pre-call rejection may end here, and only at the stage where Create was allowed.
+    if (targetExpected && state.target_mode !== true)
+      return targetQuarantine(state, "Target classification stage flag tampered");
+    if (state.target_mode && (state.stage !== "await_create" || approvedTargetSnapshotError(state)))
+      return targetQuarantine(state, "Rejected Create outside the approved Create stage");
+    state.report.create_call_count = 0;
+    state.report.write_evidence.push("Create tool calls: 0 (rejected before the Jira call)");
+    return terminal(state, {
+      mutation_status: "0", verification_status: "not_verifiable", automatic_retry: false,
+      allowed_next_step: "Jira Create was not called; obtain a fresh approved Preview before any retry",
+    });
+  }
   // A Jira Create result may already represent a real mutation. Until both GET
   // and durable Origin registration pass it is never safe to report 0 writes.
-  const targetExpected = Boolean(state?.approved_snapshot?.target_create || state?.metadata?.target_create || state?.preview?.target_create);
-  if (targetExpected) state.report.mutation_status = "possibly_applied";
-  state.report.create_call_count = created?.tool_call_count ?? 0;
-  state.report.actual_issue_key = created?.key ?? null;
-  state.report.actual_issue_url = created?.url ?? null;
+  commitReport(state, {
+    ...(targetExpected ? { mutation_status: "possibly_applied" } : {}),
+    create_call_count: created?.tool_call_count ?? 0,
+    actual_issue_key: created?.key ?? null,
+    actual_issue_url: created?.url ?? null,
+  });
   state.report.write_evidence.push(`Create tool calls: ${created?.tool_call_count ?? 0}`);
   if (created?.key) state.report.write_evidence.push(`Returned Issue Key: ${created.key}`);
   if (created?.url) state.report.write_evidence.push(`Returned Issue URL: ${created.url}`);
@@ -473,7 +668,7 @@ export function applyJiraIntentResult(state, result) {
   state.stage = "await_create";
   return { state, report: state.report, required_action: {
     type: "jira.create_required", preview_id: state.preview_id,
-    request: createRequest(state.approved_snapshot),
+    request: buildJiraTicketCreateRequest(state.approved_snapshot),
   } };
 }
 
@@ -551,7 +746,7 @@ export async function runJiraTicketCreateWorkflow({ adapter, contract, metadata,
   }
   if (step.required_action?.type !== "jira.create_required") return step.report;
   let created;
-  try { created = await adapter.create(step.required_action.request); } catch { created = { kind: "timeout", tool_call_count: 1 }; }
+  try { created = await adapter.create(step.required_action.request); } catch (error) { created = createCallFailure(error); }
   step = applyJiraCreateResult(step.state, created);
   if (step.required_action?.type === "jira.read_required") {
     let read;

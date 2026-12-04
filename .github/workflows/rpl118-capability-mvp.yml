@@ -15,6 +15,7 @@ on:
       - "scripts/lib/cross-runtime-codex-runner.mjs"
       - "scripts/cross-runtime-codex-run.mjs"
       - "scripts/test-cross-runtime-codex-runner.mjs"
+      - "scripts/test-cross-runtime-codex-writer.mjs"
       - "skills/cross-runtime-delegate/SKILL.md"
       - "scripts/fake-codex.mjs"
       - "scripts/test-cross-runtime-codex-exec.mjs"
@@ -66,6 +67,14 @@ jobs:
 
       - name: Run read-only runner fixtures
         run: node scripts/test-cross-runtime-codex-runner.mjs
+
+      - name: Check Writer fixture syntax
+        run: |
+          node --check scripts/test-cross-runtime-codex-writer.mjs
+          node --check scripts/fake-codex.mjs
+
+      - name: Run Writer-mode fixtures (POSIX process groups and git; not run on Windows)
+        run: node scripts/test-cross-runtime-codex-writer.mjs
 
       - name: Run cross-runtime Codex fixtures
         run: node scripts/test-cross-runtime-codex-exec.mjs

@@ -1,0 +1,226 @@
+# F4 Auto-Continue Contract
+
+> RPL-168 후보 계약. 승인된 업무 A가 완료되면 F4 Checkpoint를 갱신하고, 승인된 다음 READY 업무를 기존 Runner로 한 번 실행한다. 새 스케줄러가 아니라 한 단계씩 이어 가는 연결 고리다. 실제 Codex App Server 연동은 아직 검증되지 않았다 (NOT_RUN).
+>
+> 구현: [`scripts/lib/f4-auto-continue.mjs`](../../scripts/lib/f4-auto-continue.mjs). Checkpoint 투영 규칙은 [F4 Execution Capability](f4-execution-capability.md)의 RPL-120 계약을 따른다.
+
+## 목적
+
+`/dev-main-flow`는 승인된 범위 안에서도 업무 하나가 끝나면 멈춘다. 사람이 다음 업무를 다시 지시해야 하므로 승인 범위 안의 연속 진행이 끊긴다. 이 모듈은 완료 근거가 확인된 뒤에만 다음 단계를 여는 최소 단위다.
+
+- 입력: 업무 A의 완료 근거 (App Server `turn/completed` 또는 CLI Runner 결과)
+- 처리: 신뢰된 소스로 A가 DONE인지 확인 → Checkpoint 저장 → 다음 READY 업무 dispatch
+- 출력: `CONTINUED` / `GOAL_DONE` / `STOPPED` 등 단계 결과
+
+## 비목표
+
+- Coordinator, Scheduler, Queue, Registry를 만들지 않는다. 다음 업무는 Checkpoint의 `nextReadyId`가 정한다.
+- 실패·유실된 결과를 자동 재시도하지 않는다.
+- PR 생성, 병합(merge), Jira 상태 변경을 하지 않는다. DONE 판정은 `observeSource`가 주입하는 신뢰된 Jira/GitHub reader만 내린다.
+- Owner 승인을 만들지 않는다. 승인된 `approvedScope`를 입력으로 받을 뿐이다.
+
+## 입력 이벤트
+
+호출자가 아래 형태로 정규화해 넘긴다. App Server `turn/completed`를 이 형태로 바꾸는 어댑터는 [`scripts/lib/f4-app-server-completion.mjs`](../../scripts/lib/f4-app-server-completion.mjs)에 있다 (아래 "App Server 어댑터" 절). 이 모듈은 어댑터를 모른다.
+
+```json
+{
+  "source": "app-server | cli-runner",
+  "eventId": "비어 있지 않은 문자열",
+  "taskId": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+  "attemptId": "비어 있지 않은 문자열",
+  "sourceRevision": "문자열 또는 null",
+  "status": "SUCCEEDED | 그 밖의 값 (FAILED 등)",
+  "prHead": "40자리 hex 또는 생략"
+}
+```
+
+- `status`가 `SUCCEEDED`일 때만 COMPLETED로 기록하고, 그 밖은 FAILED로 기록한다.
+- 중복 판정 키는 `<source>:<eventId>`다.
+- `cli-runner` completion은 `dispatch()`가 동기로 만들어 반환한다 (`eventId = cli:<attemptId>`). 호출자가 이를 `onCompletion()`에 넘겨야 Attempt가 정리된다.
+- 처리 시작 시 정규화된 이벤트 전체(`source, eventId, taskId, attemptId, sourceRevision, status, prHead`)를 event 기록의 `event` 필드에 저장한다. `resume()`은 이 저장본을 기준으로 한다 (아래 재개 절).
+
+## App Server 어댑터 (`turn/completed` → 입력 이벤트)
+
+구현: [`scripts/lib/f4-app-server-completion.mjs`](../../scripts/lib/f4-app-server-completion.mjs). 단위 검증: `make test-f4-app-server-completion`.
+
+- `createAppServerCompletionAdapter({ autoContinue, lookupAttempt })`의 `handleNotification(message)`만 노출한다. 상태를 갖지 않고, 알림 한 건을 `autoContinue.onCompletion()` 한 번으로 넘긴다.
+- `method !== "turn/completed"`이면 `IGNORED / NOT_TURN_COMPLETED`. 객체가 아니면 `REJECTED / EVENT_INVALID`. 예외는 던지지 않는다 (`REJECTED / HANDLER_ERROR`).
+- 필드 경로는 `TURN_COMPLETED_FIELDS` 한 곳에 모아 두었다. **모두 미확인**이며 WSL에서 실제 알림으로 확인한다 (`threadId`만 `thread/tokenUsage/updated` 알림 params에서 쓰임이 확인됨).
+- `lookupAttempt({threadId})`는 dispatch 때 기록한 `{taskId, attemptId, sourceRevision, turnId}`을 돌려준다. `turnId`는 그 attempt에 대해 시작된 turn이다. 알 수 없는 thread면 `REJECTED / UNKNOWN_THREAD`이고 추측하지 않는다.
+- turn 바인딩: 기록에 `turnId`가 없거나 빈 값이면 `REJECTED / UNKNOWN_TURN`. 같은 thread라도 `turn/completed`의 `turn.id`가 기록된 `turnId`와 다르면 `REJECTED / TURN_MISMATCH`. 두 경우 모두 `onCompletion`을 부르지 않고 원장에 이벤트를 남기지 않는다.
+- `eventId = <threadId>:<turnId>`. 같은 알림은 원장의 `app-server:<eventId>` 키로 중복 판정된다.
+- status: `completed` → `SUCCEEDED`, `failed`·`interrupted` → `FAILED`, 그 밖의 값(`inProgress`, 미지 값)이나 없음 → `REJECTED / STATUS_UNKNOWN` (onCompletion을 부르지 않는다). 진행 중 상태를 완료로 보지 않으려는 처리다.
+- `interrupted`는 스키마 근거만 있고 실제 캡처는 없다(미확인).
+- `prHead`는 항상 `null`이다. turn/completed에 PR head가 있는지 확인되지 않았다.
+
+## 처리 순서 (`processOne`)
+
+1. 형태 검증 실패 → `REJECTED / EVENT_INVALID`
+2. `claimEvent(key)` 실패 (이미 기록됨) → `IGNORED / DUPLICATE_EVENT`
+3. taskId의 Attempt를 읽어 대조 → attemptId/sourceRevision 불일치 또는 Attempt 없음이면 `REJECTED / STALE_CALLBACK` (이벤트는 `REJECTED_STALE`)
+3a. Attempt가 복구 필요 상태 (`STARTING`, `UNKNOWN`, 또는 runner 결과 없는 `DISPATCHED`)이면 `REJECTED / RECOVERY_REQUIRED` (이벤트는 `REJECTED_RECOVERY`). 늦게 온 callback으로 체인을 이어 가지 않는다.
+3b. Attempt가 `DISPATCHED`가 아니면 (`COMPLETED`, `FAILED`, `BLOCKED`: 두 번째 source 또는 재전달) `REJECTED / STALE_CALLBACK`. Checkpoint와 runner를 건드리지 않는다.
+4. Attempt를 `COMPLETED` 또는 `FAILED`로 compare-and-replace. FAILED면 `STOPPED / PREDECESSOR_NOT_SUCCEEDED`
+5. `observeSource({taskId})` → Checkpoint 읽기 → `createF4ScopePreservingCheckpoint`로 투영 (`primaryJira`, `writer`, 형식이 맞는 `prHead` 기록). `primaryJira`는 approvedScope 항목의 `primaryJira`를 쓰고, 없으면 taskId를 쓴다.
+6. 투영 결과에서 taskId가 DONE이 아니면 `STOPPED / COMPLETION_NOT_CONFIRMED_BY_SOURCE`. 저장하지 않는다.
+7. **저장 의도 기록**: 이벤트를 `SAVING` (`expectedRevision` = 읽어 온 revision)으로 compare-and-replace한 뒤 `compareAndSetCheckpoint`를 호출한다.
+   - 성공 → 이벤트 `SAVED`.
+   - 실패(CAS 거부 또는 throw) → Checkpoint를 다시 읽는다. `checkpointRevision === expectedRevision + 1`이고, task 행이 DONE이고, `recentExecution`(primaryJira, writer, prHead)이 이 이벤트와 같으면 **저장된 것으로 인정**하고 계속한다 (중복 저장 없음). 그 밖이면 `STOPPED / CHECKPOINT_CONFLICT`. 이벤트는 `SAVING`으로 남아 `resume()`이 처리한다.
+8. `nextReadyId`가 null이면 `GOAL_DONE` (goalDoneEligible) 또는 `STOPPED(stopReason)`. GOAL_DONE만 이벤트를 `CONTINUED`로 기록하고, 나머지 STOPPED는 `SAVED`로 남겨 `resume()` 대상이 되게 한다.
+9. `nextReadyId`가 있으면 `dispatch()`를 호출한다. dispatch가 runner를 부르기 전에 이벤트를 `CONTINUED` (`next = {taskId, attemptId}`)로 기록한다.
+10. 동기 CLI 결과가 `SUCCEEDED`이면 그 completion을 같은 순서로 반복한다. 반복 상한은 `approvedScope.items.length`다.
+
+`dispatch(taskId)`:
+
+- Checkpoint inventory에서 `scopeMember`이고 `READY`인 행만 허용한다. 아니면 `STOPPED / NOT_APPROVED_READY`.
+- Attempt를 `STARTING`으로 O_EXCL 생성한다 (runner 호출 전). 기존 Attempt가 `STARTING`이면 `STOPPED / RECOVERY_REQUIRED` (runner를 부르지 않는다). 기존 Attempt가 `FAILED` 또는 `BLOCKED`이고 **sourceRevision이 달라진 새 READY 관측이 있을 때만** compare-and-replace로 덮어쓴다. 그 밖이면 `STOPPED / ALREADY_DISPATCHED`.
+- 호출자가 준 `link`로 이벤트에 `next = {taskId, attemptId}`를 기록한다. 실패하면 runner를 부르지 않고 `STOPPED / EVENT_LINK_FAILED`.
+- `runner(buildRequest(...))`를 호출한다. 예외, null, `INDETERMINATE`는 `UNKNOWN`으로 남기고 `RESULT_UNKNOWN`으로 멈춘다.
+- runner 결과가 `FAILED`면 Attempt를 즉시 `FAILED`로 기록하고 `STOPPED / RUNNER_FAILED`로 멈춘다. 같은 sourceRevision으로는 재dispatch되지 않는다.
+- `BLOCKED`는 `BLOCKED`로 기록한다. 코드가 `WRITER_LEASE_HELD | WRITER_WORKTREE_HELD | WRITER_TASK_BOUND_ELSEWHERE`이면 `WRITER_CONFLICT`, 그 밖이면 `RUNNER_BLOCKED`로 멈춘다.
+- 그 밖의 결과는 runner 상태(`runnerStatus`)와 함께 `DISPATCHED`로 기록한다. `DISPATCHED`는 결과가 있을 때만 존재한다.
+- **명시 dispatch 순서 규칙**: 외부(Owner/운영자)가 부르는 `dispatch()`는 승인된 다른 업무의 Attempt가 `STARTING`·`DISPATCHED`·`UNKNOWN`(미정산)이면 `STOPPED / NOT_AFTER_COMPLETION`으로 멈추고 runner를 부르지 않는다 (Attempt도 만들지 않는다). 단, 그 업무 자기 Attempt가 `STARTING`이면 dispatch가 `RECOVERY_REQUIRED`를 낸다. 자동 연쇄(`onCompletion`/`resume`)는 선행 Attempt가 `COMPLETED`인 상태에서만 진행하므로 이 검사를 거치지 않는다.
+
+## 중복 방지
+
+- **이벤트**: `<stateRoot>/f4-continue/event-<sha256(key)>.json`을 `wx`(O_EXCL)로 만든다. 먼저 쓴 쪽이 이기고, 재전달은 `DUPLICATE_EVENT`가 된다.
+- **프로세스 안의 직렬화**: taskId별 promise chain(`locked`)으로 processOne·resume·dispatch의 장부 전환을 한 줄로 세운다. 같은 프로세스에서 같은 Attempt에 app-server와 cli-runner 이벤트가 동시에 와도 하나만 이어 간다. 단, 이 장치는 프로세스 간 잠금이 아니다 (한계 절 참고).
+- **Attempt**: `attempt-<taskId>.json`은 task당 하나다. 생성은 O_EXCL, 변경은 "읽은 값과 같을 때만 임시 파일 후 rename"하는 compare-and-replace다. 임시 파일명은 `<file>.<pid>.<uuid>.tmp`로 호출마다 유일하다.
+- **Writer 잠금**: `buildRequest`가 만든 요청에 #239 writerLease를 싣고, `runCodexRequest`가 잠금 여부를 판정한다. 잠금 충돌은 `WRITER_CONFLICT`로 멈추고 자동 재시도하지 않는다.
+
+## Stale callback 거부 조건
+
+다음 중 하나면 `STALE_CALLBACK`으로 거부한다.
+
+- taskId의 Attempt 기록이 없다.
+- `attemptId`가 기록된 Attempt와 다르다 (이전 Attempt의 callback).
+- `sourceRevision`이 기록된 Attempt와 다르다.
+- Attempt 상태가 `DISPATCHED`가 아니다 (이미 COMPLETED, FAILED, BLOCKED 등). 이 경우 `STALE_CALLBACK`이다.
+- compare-and-replace가 실패했다 (읽은 뒤 상태가 바뀌었다).
+
+`UNKNOWN`, `STARTING`, runner 결과 없는 `DISPATCHED` Attempt에 대한 callback은 `STALE_CALLBACK`이 아니라 `RECOVERY_REQUIRED`로 거부한다 (아래 응답 유실 절).
+
+## 응답 유실과 UNKNOWN
+
+- runner가 예외를 던지거나 결과가 `INDETERMINATE`/null이면 Attempt를 `UNKNOWN`으로 남기고 `RESULT_UNKNOWN`으로 멈춘다.
+- `UNKNOWN` 상태에서 자동 재dispatch하지 않는다.
+- `UNKNOWN` Attempt에 대한 callback (`onCompletion`, `resume` 모두)은 `RECOVERY_REQUIRED`로 거부하고 체인을 잇지 않는다. 사람이 실제 실행 여부를 확인해야 한다.
+- `STARTING` Attempt는 runner 호출 전후 어디서 죽었는지 알 수 없다. 자동 재실행하지 않고 `RECOVERY_REQUIRED`로 멈춘다 (`dispatch`, `resume`, `inspect` 모두).
+- `inspect(taskId)`는 Attempt 상태를 읽기 전용으로 보여 준다. `RECOVERY_REQUIRED`면 사람이 실행 여부를 확인해야 한다.
+
+## 재개 (`resume`)
+
+프로세스 재시작 후 같은 이벤트로 `resume()`을 호출한다. 이미 실행된 dispatch는 다시 실행하지 않고, 중간에 멈춘 단계만 이어 간다. 호출자의 이벤트 사본은 검증용이고, 이어 가기는 저장된 이벤트로 한다.
+
+| 조건 | 결과 |
+|------|------|
+| 저장된 이벤트와 호출자 이벤트의 필드 (`source, eventId, taskId, attemptId, sourceRevision, status, prHead`) 중 하나라도 다름 | `REJECTED / EVENT_MISMATCH`. 기록과 runner를 건드리지 않는다 |
+| Attempt가 복구 필요 상태(`UNKNOWN`, `STARTING`, 결과 없는 `DISPATCHED`)이고 attemptId 일치 | `STOPPED / RECOVERY_REQUIRED` |
+| 이벤트 기록 없음 | 처음부터 처리 (`onCompletion`) |
+| 이벤트 `CONTINUED`이고 `next` Attempt가 복구 필요 상태 (또는 없음) | `STOPPED / RECOVERY_REQUIRED`. runner를 다시 부르지 않는다 |
+| 이벤트 `RECEIVED`, Attempt `DISPATCHED`, attemptId 일치 (COMPLETED 쓰기 전 crash) | `STOPPED / RECOVERY_REQUIRED`. runner를 다시 부르지 않는다 |
+| 이벤트 `RECEIVED`/`SAVING`/`SAVED`, Attempt `COMPLETED`이지만 `completedBy`가 없는 이전 버전 기록, attemptId 일치 | `STOPPED / RECOVERY_REQUIRED`. 이벤트 기록을 `REJECTED_STALE`로 바꾸지 않고 그대로 둔다. 사람이 완료 주체를 확인한다 |
+| 이벤트 `RECEIVED`/`SAVING`/`SAVED`, Attempt `COMPLETED`, attemptId 일치 | `continueFrom` 재실행. `SAVING`이면 저장이 됐는지 재조회로 확인하고 안 됐으면 한 번 재저장, `SAVED`면 저장을 건너뛴다. 저장된 Checkpoint의 다음 READY는 이번 호출의 source 관측에서 다시 READY여야 dispatch하고, 아니면 `STOPPED / NEXT_NOT_READY`. 동기 CLI completion이 SUCCEEDED면 `onCompletion`으로 이어 간다. 결과 `steps`에 모두 포함 |
+| 그 밖 (`CONTINUED` 정상, `STOPPED`, `REJECTED_*`) | `IGNORED / ALREADY_PROCESSED` |
+
+`CONTINUED` 이벤트의 `next` Attempt가 `DISPATCHED`(결과 있음)이고 completion이 아직 처리되지 않았다면, 호출자는 그 completion (`eventId = cli:<attemptId>`)을 `onCompletion()`에 넘긴다. runner는 다시 부르지 않는다.
+
+## B 실행 전 승인 확인
+
+`dispatch()`는 runner를 부르기 전에 Owner 승인을 확인한다. 승인 기록(`readOwnerApproval`)이 유일한 기준이며, `buildRequest`가 만든 승인 값은 믿지 않는다.
+
+- 기록된 승인이 없거나 읽기가 throw하면 `OWNER_APPROVAL_REQUIRED` (fail closed).
+- 요청의 `writerLease.ownerApproval`이 기록된 승인 (`taskId`, `worktreePath`, `revision`, `scope`)과 다르거나, `ownerApprovalRef`가 `ownerApprovalDigest(기록된 승인)`과 다르면 `OWNER_APPROVAL_MISMATCH`.
+- 기록된 `revision`이 worktree HEAD (`readWorktreeHead`)와 다르면 `OWNER_APPROVAL_STALE`. 승인이 A 이전 HEAD에 기록된 경우가 여기 해당한다.
+- 확인은 `buildRequest` 직후와 runner 호출 직전에 두 번 한다. 두 번째 확인에서 실패하면 runner를 부르지 않는다.
+- Writer 프로세스를 띄우기 직전(두 Writer lock 획득 뒤, HEAD·dirty 검사 뒤)에 `request.preStartCheck`로 승인·HEAD를 한 번 더 확인한다. 실패하거나 throw하면 `runCodexWriter`가 `OWNER_APPROVAL_CHANGED`로 BLOCKED하고 Codex를 띄우지 않으며 lock을 푼다. 엔진은 이를 `OWNER_APPROVAL_MISMATCH`로 Attempt에 기록한다.
+- 실패하면 Attempt를 `BLOCKED`로 기록하고 `code`와 `approvalRevision`(본 승인 revision)을 남긴다. `STOPPED`로 멈추며 `UNKNOWN`이 아니므로 `resume()` 대상이 아니다.
+- `OWNER_APPROVAL_*`로 `BLOCKED`된 Attempt는 **기록된 승인 revision이 저장된 `approvalRevision`과 달라졌을 때만** 재dispatch된다. 같은 revision으로는 재시도하지 않는다. 이 규칙은 `FAILED`/`BLOCKED`의 sourceRevision 규칙과 별도로 동작한다.
+
+단위 검증: `scripts/test-f4-approval-gate.mjs` (`make test-f4-approval-gate`).
+
+## Writer 커밋: 검사 후 커밋 (RPL-228)
+
+배경: Codex `workspace-write` 샌드박스는 linked worktree 밖의 공통 git 디렉터리(`index.lock`, objects)에 쓰지 못해 Writer가 커밋을 만들지 못했다(`f4-auto-continue-wsl-runbook.md` 11.3). 그래서 Main이 A와 B 사이에 손으로 커밋했고, 무인 A→B가 막혔다. 이 단계는 `runCodexWriter`가 Codex 실행 뒤 Main 프로세스에서 변경을 커밋해 이 수작업을 없앤다. 샌드박스 안의 자식 프로세스는 여전히 커밋하지 않는다.
+
+- **옵트인**: `request.writerCommit === true`일 때만 동작한다. 기본값은 `false`이며 기존 동작은 바뀌지 않는다. 옵션이 boolean이 아니면 `REQUEST_INVALID`로 spawn 전에 막는다.
+- **메시지**: `request.writerCommitMessage`, 기본값 `chore(writer): <taskId> 시도 <attemptId> 변경 반영`. 한 줄, 200자 이하, 빈 문자열 금지. 잘못되면 spawn 전에 `REQUEST_INVALID`.
+- **실행 조건**: 기존 검사를 모두 통과한 뒤에만 실행한다. 원격 ref 불변, scope 통과(변경 파일이 전부 `scope` 안), `processTreeUnconfirmed` 아님, `SUCCEEDED`, 미커밋 변경(tracked·staged·untracked)이 1개 이상. 변경이 없으면 커밋하지 않고 결과는 그대로 둔다.
+- **커밋 전 검사(add 이전)**: 아래를 모두 통과해야만 `git add`를 실행한다. 하나라도 실패하면 아무것도 stage·커밋하지 않는다.
+  - HEAD가 실행 후 HEAD(`postHead`)와 같다.
+  - index가 HEAD와 같다(`git diff --cached` 비어 있음). 이미 stage된 변경(Writer가 stage했거나, 다른 곳에서 남긴 변경)이 있으면 실패한다. 이 검사가 없으면 `git commit`이 index 전체를 커밋해 검사하지 않은 변경이 들어간다.
+  - 변경 파일(worktree 기준, untracked 포함)이 전부 `scope` 안이고, `.gitattributes`가 아니다.
+  - identity(`user.name`·`user.email`)가 설정되어 있다.
+- **커밋 방식**: 변경 파일 전체를 `git add -- <경로...>`로 한 번에 stage한다(`git add -A` 금지). `git add` 뒤 index의 경로 집합이 변경 파일 집합과 같고, 각 경로의 index 내용이 worktree와 같아야 한다(`git diff` 비어 있음, untracked 없음). 그다음 `git commit --no-verify -m <메시지>`를 실행한다. identity는 worktree의 `user.name`·`user.email`을 쓴다. push는 하지 않는다.
+- **훅·fsmonitor를 실행하지 않는 이유**: Writer가 만든 내용은 신뢰하지 않는 입력이다. Main identity로 레포 훅이나 fsmonitor 명령이 돌면 안 된다. 실측으로 `git add`는 `post-index-change` 훅과 `core.fsmonitor` 명령을 실행한다(git 2.43). 그래서 Writer 커밋 경로의 모든 git 호출(index 검사·add·commit·커밋 뒤 검사)에 `-c core.hooksPath=<빈 디렉터리> -c core.fsmonitor=false`를 준다. `--no-verify`는 pre-commit과 commit-msg만 건너뛰고 post-commit은 건너뛰지 않으므로 빈 `core.hooksPath`가 필요하다.
+- **커밋 뒤 재검증**: 새 HEAD의 부모가 `postHead`와 같아야 하고, 커밋된 경로 집합이 커밋 전 변경 집합과 같아야 하며(모두 scope 안), 커밋 뒤 worktree가 깨끗해야 한다. 통과하면 `outcome.writer.commit`에 새 SHA를, `outcome.writer.postHead`에 새 HEAD를 기록한다. 커밋 뒤 검사가 실패하면 커밋은 이미 만들어진 뒤이므로 `INDETERMINATE`로 닫힌다.
+- **실패**: 커밋 실패나 재검증 실패는 모두 `INDETERMINATE`, `WRITER_COMMIT_FAILED`, `retryAllowed: false`다. 성공으로 기록하지 않는다. `git add`가 일부만 stage한 채 실패했다면 그 worktree는 dirty라서 다음 실행이 `WRITER_WORKTREE_DIRTY`로 막힌다. 사람이 확인한 뒤 정리한다.
+- **잠금**: 커밋은 `finally`의 잠금 해제 전에 끝난다. 잠금 해제 규칙은 바뀌지 않는다.
+- **한계**: worktree의 git 설정(예: `commit.gpgsign`)은 그대로 적용된다. 서명이 필요한 레포에서는 커밋이 실패하고 `WRITER_COMMIT_FAILED`로 닫힌다. 변경 파일이 아주 많으면 argv 길이 제한에 걸릴 수 있으며, 이 경우에도 `WRITER_COMMIT_FAILED`다. F4 `buildRequest`가 `writerCommit: true`를 설정하도록 바꾸는 일은 이 단계에 포함하지 않는다(후속).
+- **잔여 위험 (clean filter)**: `git add`는 `.gitattributes`가 가리키는 clean filter를 실행한다. 드라이버 정의는 Main의 git 설정에 있다. Writer가 새로 만든 `.gitattributes`는 거부하지만, HEAD에 이미 커밋된 `.gitattributes`의 filter(예: git-lfs)는 Main identity로 실행된다. git 2.43에는 `add --no-filters`가 없어서 이 경로는 막지 못했다. 이 위험은 수용한 잔여 위험이다.
+- **잔여 위험 (읽기 전용 git 호출)**: 커밋 전후의 `git diff`·`ls-files` 같은 조회도 fsmonitor 설정을 따른다. 다만 이 설정은 Main 레포 설정(공통 git dir)에 있어 Writer가 바꿀 수 없다.
+
+단위 검증: `scripts/test-cross-runtime-codex-writer.mjs` 섹션 J (T1–T6), 섹션 K (K1–K7).
+- K1 숨은 staged 변경(worktree에서 되돌린 out-of-scope 파일)이 커밋되지 않는다.
+- K2 staged 내용이 worktree와 다른 in-scope 파일은 `WRITER_COMMIT_FAILED`로 거부된다.
+- K3 `git add`·`commit`이 `post-index-change` 훅과 fsmonitor를 실행하지 않는다.
+- K4–K6 커밋 뒤 부모 불일치·경로 집합 불일치·커밋 뒤 dirty는 모두 `INDETERMINATE`, `WRITER_COMMIT_FAILED`다.
+- K7 Writer가 만든 `.gitattributes`는 add 이전에 거부된다.
+
+## 재사용 계약
+
+- **Checkpoint**: RPL-120 `createF4ScopePreservingCheckpoint` 투영과 revision CAS store (`readCheckpoint`, `compareAndSetCheckpoint`). 새 Checkpoint 스키마를 만들지 않는다.
+- **Writer**: #239 `runCodexRequest`와 writerLease. 새 잠금을 만들지 않는다.
+- **완료 근거**: App Server `turn/completed` 또는 CLI Runner 결과. 완료 판정 자체는 `observeSource`의 신뢰된 소스가 한다.
+
+## 상태 저장
+
+- 위치: `<stateRoot>/f4-continue/` (`event-<sha256>.json`, `attempt-<taskId>.json`)
+- 쓰기: `<file>.<pid>.<uuid>.tmp`에 쓴 뒤 rename.
+- Checkpoint는 `checkpointStore`(RPL-120 store)가 저장한다. 이 모듈은 Checkpoint 파일을 직접 쓰지 않는다.
+
+### Attempt 상태
+
+| 상태 | 의미 |
+|------|------|
+| `STARTING` | createAttempt 후 runner 호출 전 (runner 결과 없음). 복구 필요 |
+| `DISPATCHED` | runner가 결과(`runnerStatus`)를 돌려줌. completion 대기 |
+| `COMPLETED` / `FAILED` | completion 확인 후 정리됨 |
+| `BLOCKED` | Writer 잠금 등으로 runner가 막힘 |
+| `UNKNOWN` | runner 결과가 유실되거나 불명확함. 복구 필요 |
+
+### Event 상태
+
+`RECEIVED` → `SAVING` (expectedRevision 기록) → `SAVED` → `CONTINUED` (`next = {taskId, attemptId}`).
+`REJECTED_STALE`, `REJECTED_RECOVERY`, `STOPPED`는 종결 기록이다.
+
+## 한계와 미검증 항목
+
+- **실행 검증 없음**: 실제 Codex App Server 연동은 WSL 기기에서 미검증이다. 상태: NOT_RUN.
+- **신뢰된 reader 필수**: `observeSource`에 신뢰된 Jira/GitHub reader를 주입해야 한다. 없으면 DONE을 확인할 수 없어 진행하지 않는다 (fail closed).
+- **프로세스 간 원자성은 보장하지 않는다 (알려진 한계)**: 직렬화는 프로세스 안의 taskId별 promise chain만 한다. Attempt 쓰기는 읽기 → 비교 → rename 순서라, 두 orchestrator 프로세스가 같은 Attempt나 Checkpoint를 동시에 바꾸면 경쟁할 수 있다. 임시 파일명은 pid + randomUUID로 유일하므로 임시 파일 충돌은 없다. 다만 비교-교체 자체는 원자적이지 않으므로 단일 Main orchestrator를 전제한다. 추천 후속: RPL-95 atomic record provider로 옮긴다.
+- **Checkpoint 저장 응답 유실**: 저장 후 응답이 유실되면 재조회로 저장 여부를 확인한다 (처리 순서 7). 재조회도 실패하면 이벤트가 `SAVING`으로 남고, `resume()`이 저장 여부를 다시 판정한다. 저장 전 실패였다면 한 번 재저장한다.
+- **dispatch 후 중단**: runner가 돌기 전에 죽으면 Attempt는 `STARTING`으로 남는다. `resume()`과 `dispatch()` 모두 `RECOVERY_REQUIRED`로 멈추고 runner를 다시 부르지 않는다. 사람이 실행 여부를 확인해야 한다.
+- **runner 결과 기록 전 중단**: runner가 결과를 준 뒤 Attempt를 `DISPATCHED`로 기록하기 전에 죽으면 `STARTING`으로 남는다. 위와 같이 복구 필요로 멈춘다.
+- **이벤트 기록 후 중단**: 이벤트가 `RECEIVED`이고 Attempt가 `DISPATCHED`(COMPLETED 쓰기 전 중단)이면 `resume()`이 `RECOVERY_REQUIRED`로 멈춘다. runner 결과를 알 수 없으므로 자동으로 이어 가지 않는다.
+- **늦은 callback 거부**: `UNKNOWN` Attempt에 도착한 callback은 authoritative 결과로 인정하지 않고 `RECOVERY_REQUIRED`로 거부한다. 결과 유실 뒤 실제로 성공했는지는 사람이 확인해야 하며, 이를 callback으로 정하는 정책은 Owner 결정이 필요하다.
+- **재dispatch 기준**: `FAILED`/`BLOCKED` Attempt의 재dispatch는 checkpoint row의 sourceRevision이 바뀐 새 READY 관측이 있을 때만 허용한다. 같은 관측으로는 재시도하지 않는다. 이 규칙은 단위 테스트(test 5)로 확인했다. 재dispatch 판정의 sourceRevision은 **저장된 Checkpoint row**에서만 읽으며, 호출자가 넘긴 사본의 row sourceRevision은 무시한다 (위조 revision으로 재실행 불가, 테스트 V1).
+- **CLI completion 전달 누락**: `dispatch()`가 돌려준 CLI completion을 호출자가 `onCompletion()`에 넘기지 않으면 Attempt는 `DISPATCHED`로 남는다. 이 경우 `resume(completion)`으로 저장된 결과를 처리할 수 있고, runner는 다시 부르지 않는다.
+- 위 규칙의 단위 검증은 `scripts/test-f4-auto-continue.mjs`(fake runner/source, 실제 ledger 파일)로 한다. 실제 App Server 연동은 여전히 NOT_RUN이다.
+
+## RPL-164 대응 관계
+
+[RPL-164](https://ranikunlabs.atlassian.net/browse/RPL-164)의 목표는 승인된 Goal의 사전 점검, 다음 업무 실행, 최종 보고를 사용자가 매번 다시 요청하지 않아도 이어지게 하는 것입니다. 이 문서가 다루는 범위는 그중 F3·F4의 "완료 뒤 다음 승인 READY 선택"입니다.
+
+| RPL-164 항목 | 이 PR(RPL-168) | 상태 |
+|---|---|---|
+| 사전 점검 1회 (F2·F5, Prompt Preflight #217) | 연결하지 않음 | 남은 범위 |
+| 일반 질문·인용·에이전트 반환에는 실행하지 않음 | 처리하는 입력은 완료 이벤트(app-server, cli-runner)뿐 | 부분 |
+| 기존 실행기·승인·체크포인트 재사용 | RPL-120 Checkpoint와 CAS, #239 Runner·Writer 잠금 재사용 | 충족(대역 시험) |
+| 완료 뒤 다음 승인 READY 선택 | `onCompletion` → `advance` → `dispatch` | 충족(대역 시험) |
+| 막힌 작업을 분리하고 독립 작업 계속 | 막히면(WRITER_CONFLICT, RESULT_UNKNOWN 등) 멈춤. 다른 READY로 우회하지 않음 | 남은 범위 |
+| 테스트·독립 검수·인수/병합·기록 확인 | 하지 않음. merge 금지는 유지 | 남은 범위 |
+| 중요 차단 즉시 전달, 최종 F1 1회 (F1·F6) | 차단은 STOPPED 결과로 반환만 함. F1 취합 연결 없음 | 남은 범위 |
+| 별도 실행기·Coordinator 추가 금지 | 추가 없음 | 충족 |
+| 실제 환경 승인 Goal 한 건 관측 | 실제 Codex App Server에서 확인 안 함 | NOT_RUN(WSL 기기 필요) |

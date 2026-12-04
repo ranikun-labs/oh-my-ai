@@ -77,7 +77,7 @@ metadata:
 
 ## Publish, only on explicit authorized request
 - Read [publishing procedure](references/publishing.md). Resolve the configured private workspace bindings and original writing guide/template; never infer them from public data or copy them into this public skill.
-- Synthesize all relevant prior research, adoption findings and user corrections. Do not publish only the last answer. Verify duplicate identity and current records, plan the smallest valid mutation, apply only approved scope and reread the stored result. Preserve successful partial writes and reconcile before retrying.
+- Synthesize all relevant prior research, adoption findings and user corrections. Do not publish only the last answer. An Owner-approved detailed draft is published as approved, not re-summarised; run the publish check against it before and after the write (see the procedure). Verify duplicate identity and current records, plan the smallest valid mutation, apply only approved scope and reread the stored result. Preserve successful partial writes and reconcile before retrying.
 - If publication is not authorized or a connector/target is unavailable, return a ready-to-publish draft and exact blocker; do not claim publication. Do not perform Jira creation, source merge, deployment or policy promotion as a side effect.
 
 ## Report
