@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oh-my-ai.local/contracts/model-policy.schema.json",
+  "title": "model_policy 도구 계약 (tool_schema_version 1)",
+  "description": "연결 계약 docs/architecture/remote-harness-model-policy-contract.md §5.2(input)·§5.3(output)의 기계 판독 사본. 계약 문서가 정본이며 이 파일은 그 복사본이다.",
+  "tool_name": "model_policy",
+  "tool_schema_version": 1,
+  "input": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["operation", "role", "runtime", "risk"],
+    "properties": {
+      "operation": { "type": "string", "enum": ["default", "check"] },
+      "role": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$" },
+      "runtime": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$" },
+      "risk": { "type": "string", "enum": ["low", "medium", "high"] },
+      "requested": { "$ref": "#/$defs/tuple" },
+      "substitute": { "$ref": "#/$defs/tuple" }
+    },
+    "$defs": {
+      "tuple": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["provider", "model", "effort", "mode"],
+        "properties": {
+          "provider": { "type": "string", "minLength": 1 },
+          "model": { "type": "string", "minLength": 1 },
+          "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
+          "mode": { "type": "string", "enum": ["standard", "fast"] }
+        }
+      }
+    },
+    "if": { "properties": { "operation": { "const": "check" } }, "required": ["operation"] },
+    "then": { "required": ["requested"] }
+  },
+  "output": {
+    "type": "object",
+    "required": ["schema_version", "tool_schema_version", "policy_version", "source", "decision"],
+    "properties": {
+      "schema_version": { "const": 1 },
+      "tool_schema_version": { "const": 1 },
+      "policy_version": { "type": ["string", "null"] },
+      "source": { "type": "string", "enum": ["server", "local"] },
+      "decision": {
+        "type": "object",
+        "required": ["status", "code", "reasons"],
+        "properties": {
+          "status": { "type": "string", "enum": ["SELECTED", "ALLOW", "DENY"] },
+          "code": {
+            "type": ["string", "null"],
+            "enum": [
+              "DEFAULT_SELECTED", "NO_DEFAULT", "POLICY_MISSING", "POLICY_INVALID", "POLICY_NOT_APPROVED",
+              "UNKNOWN_MODEL", "MODEL_DISABLED", "EFFORT_DISABLED", "MODE_DISABLED", "ROLE_NOT_ALLOWED",
+              "RUNTIME_UNSUPPORTED", "SUBSTITUTION_NOT_APPROVED", null
+            ]
+          },
+          "reasons": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "role": { "type": ["string", "null"] },
+      "runtime": { "type": ["string", "null"] },
+      "risk": { "type": ["string", "null"] },
+      "rule": {
+        "type": ["object", "null"],
+        "properties": { "runtime": { "type": "string" }, "risk": { "type": "string" } }
+      },
+      "selection": { "$ref": "#/$defs/tuple_or_null" },
+      "substituted_for": { "$ref": "#/$defs/tuple_or_null" },
+      "local_fallback": {
+        "type": ["object", "null"],
+        "properties": {
+          "reason": { "type": "string", "enum": ["TIMEOUT", "UNREACHABLE", "HTTP_ERROR", "INVALID_RESPONSE"] }
+        }
+      }
+    },
+    "$defs": {
+      "tuple": {
+        "type": "object",
+        "required": ["provider", "model", "effort", "mode"],
+        "properties": {
+          "provider": { "type": "string" },
+          "model": { "type": "string" },
+          "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
+          "mode": { "type": "string", "enum": ["standard", "fast"] }
+        }
+      },
+      "tuple_or_null": {
+        "anyOf": [{ "$ref": "#/$defs/tuple" }, { "type": "null" }]
+      }
+    }
+  }
+}

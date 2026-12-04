@@ -1,0 +1,73 @@
+// MCP 서버 생성과 도구 등록. 전송(HTTP)과 분리된 순수 핸들러다.
+// 3·4단계 람다 어댑터는 이 파일의 createMcpServer를 그대로 재사용한다 (전송만 바꾼다).
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { SERVER_RUNTIME_CAPABILITIES } from "./runtime-capabilities.mjs";
+import {
+  TOOL_NAME, loadToolContract, outputErrors, runModelPolicy, validateToolInput,
+} from "./tools/model-policy.mjs";
+
+export const SERVER_NAME = "oh-my-ai-remote-harness";
+export const SERVER_VERSION = "0.1.0";
+
+/** 등록된 도구 목록. 각 항목은 전송과 무관한 순수 정의다. */
+export function buildTools({ env = process.env, runtimeCapabilities = SERVER_RUNTIME_CAPABILITIES } = {}) {
+  const contract = loadToolContract();
+  return [
+    {
+      name: TOOL_NAME,
+      description: "승인된 모델 정책으로 역할·위험도에 맞는 기본 모델을 고르거나(default), 요청한 모델 조합이 허용되는지 확인한다(check). 읽기 전용이며 파일을 쓰지 않는다.",
+      inputSchema: contract.input,
+      outputSchema: contract.output,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      run: args => runModelPolicy(args, { env, runtimeCapabilities }),
+      validateInput: validateToolInput,
+      validateOutput: outputErrors,
+    },
+  ];
+}
+
+function errorResult(text) {
+  return { isError: true, content: [{ type: "text", text }] };
+}
+
+/**
+ * 요청 한 건마다 새로 만든다 (stateless). 상태를 들고 있지 않으므로 같은 인스턴스를 재사용하지 않는다.
+ */
+export function createMcpServer(options = {}) {
+  const tools = buildTools(options);
+  const byName = new Map(tools.map(tool => [tool.name, tool]));
+  const server = new Server(
+    { name: SERVER_NAME, version: SERVER_VERSION },
+    { capabilities: { tools: {} } },
+  );
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: tools.map(({ name, description, inputSchema, outputSchema, annotations }) => ({
+      name, description, inputSchema, outputSchema, annotations,
+    })),
+  }));
+
+  server.setRequestHandler(CallToolRequestSchema, async request => {
+    const name = request.params.name;
+    const tool = byName.get(name);
+    if (!tool) return errorResult(`알 수 없는 도구: ${name}`);
+    const args = request.params.arguments ?? {};
+    const inputErrors = tool.validateInput(args);
+    if (inputErrors.length > 0) {
+      // 입력 값은 오류 메시지에 되돌려 쓰지 않는다 (규칙 경로만).
+      return errorResult(`입력이 계약(tool_schema_version 1)과 맞지 않습니다: ${inputErrors.join("; ")}`);
+    }
+    let output;
+    try {
+      output = tool.run(args);
+    } catch {
+      return errorResult("도구 실행 중 내부 오류가 났습니다.");
+    }
+    const outErrors = tool.validateOutput(output);
+    if (outErrors.length > 0) return errorResult("응답이 출력 계약과 맞지 않아 전달하지 않았습니다.");
+    return { content: [{ type: "text", text: JSON.stringify(output) }], structuredContent: output };
+  });
+
+  return server;
+}
