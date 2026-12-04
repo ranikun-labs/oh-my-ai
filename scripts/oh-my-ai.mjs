@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { handleClaudeCheckpointHook } from "./lib/context-checkpoint-claude.mjs";
 import { handleCodexCheckpointHook } from "./lib/context-checkpoint-codex.mjs";
 import { evaluatePromptPreflightHook } from "./prompt-preflight-hook.mjs";
+import { evaluateModelEscalationHook } from "./lib/model-escalation-advisory.mjs";
 import {
   checkpointHandoffPreflight,
   checkpointStatus,
@@ -188,6 +189,13 @@ function runHook(args) {
   }
 
   if (runtime === "claude" && eventName === "PreToolUse") {
+    // RPL-262: Agent 모델 승격·메모리 정책 기록 advisory. 차단하지 않는다.
+    // 자기 도구(Agent·Write·Edit·MultiEdit)만 처리하고 종료한다. Jira·Tech Hive 게이트는 이 도구들에 해당하지 않는다.
+    const escalation = evaluateModelEscalationHook(input, process.env);
+    if (escalation.handled) {
+      if (escalation.output) process.stdout.write(`${JSON.stringify(escalation.output)}\n`);
+      process.exit(0);
+    }
     // RPL-161: direct Jira create guard. Runs in-process; errors fail open with one stderr warning.
     const jiraGuard = evaluateJiraCreateGuard(input, process.env);
     if (jiraGuard.warning) process.stderr.write(`${jiraGuard.warning}\n`);

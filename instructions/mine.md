@@ -26,6 +26,7 @@
 - `scripts/oh-my-ai.mjs` — 공유 설정 파일 위치에 의존하지 않는 런타임 훅 진입점
 - `scripts/harness-event.mjs` + XDG state — Claude/Codex SkillStart를 Git 저장소 단위로 기록·집계 (월간 prune용)
 - `scripts/prompt-routing-hook.mjs` — UserPromptSubmit에서 toil·handoff·project-context 신호를 결정적으로 보강
+- `scripts/lib/model-escalation-advisory.mjs` — PreToolUse(Agent·Write·Edit·MultiEdit)에서 상위 모델 승격·메모리 정책 기록을 경고만 한다 (차단 없음, fail-open)
 - `profiles/example/PROFILE.md` — 개인 profile 분리 예시 템플릿
 - `profiles/example/commit-helper.sh.example` — 개인 커밋 helper 예시 템플릿
 - `profiles/example/push-guard.sh.example` — 개인 push guard 예시 템플릿

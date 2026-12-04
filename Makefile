@@ -86,6 +86,10 @@ test-notice-fixtures:
 test-prompt-preflight-hook-fixtures:
 	node ./scripts/test-prompt-preflight-hook-fixtures.mjs
 
+.PHONY: test-model-escalation-advisory
+test-model-escalation-advisory:
+	node ./scripts/test-model-escalation-advisory.mjs
+
 test-capability-fixtures:
 	./scripts/test-capability-fixtures.sh
 
