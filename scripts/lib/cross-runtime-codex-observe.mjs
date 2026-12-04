@@ -12,6 +12,17 @@ function sessionIdOf(payload) {
   return payload?.session_id ?? payload?.id;
 }
 
+// Fields that must stay identical across every session_meta of one rollout.
+// A conflict means the evidence is damaged; the first observed value is kept and never replaced.
+const SESSION_IDENTITY_FIELDS = {
+  sessionId: payload => sessionIdOf(payload),
+  modelProvider: payload => payload?.model_provider,
+};
+
+function readSessionIdentity(payload) {
+  return Object.fromEntries(Object.entries(SESSION_IDENTITY_FIELDS).map(([key, read]) => [key, read(payload)]));
+}
+
 export function summarizeExecEvents(jsonlText) {
   const events = {};
   const terminals = [];
@@ -96,7 +107,7 @@ export function extractEffectiveSettings(rolloutJsonlText) {
   const turnIds = [];
   const completedTurnIds = [];
   const completedContexts = new Map();
-  let sessionMetaSeen = false;
+  let sessionIdentity = null;
   let malformed = false;
   for (const line of rolloutJsonlText.split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -144,10 +155,15 @@ export function extractEffectiveSettings(rolloutJsonlText) {
         }
       }
       if (event.type === "session_meta") {
-        // Conflicting session ids in one rollout leave the binding unknown; never let the last id win.
-        if (sessionMetaSeen && sessionIdOf(event.payload) !== sessionIdOf(meta)) malformed = true;
-        meta = event.payload ?? {};
-        sessionMetaSeen = true;
+        // Any identity field that changes between session_meta events leaves the binding unknown.
+        const next = readSessionIdentity(event.payload);
+        if (sessionIdentity && Object.keys(SESSION_IDENTITY_FIELDS).some(key => sessionIdentity[key] !== next[key])) {
+          malformed = true;
+        }
+        if (!sessionIdentity) {
+          sessionIdentity = next;
+          meta = event.payload ?? {};
+        }
       }
     } catch {
       malformed = true;
