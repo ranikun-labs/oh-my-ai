@@ -3,11 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn as spawnDefault, execFileSync } from "node:child_process";
-import { buildCodexExecArgs, resolveCodexExecutable, buildSpawnEnv, classifyLoginStatus,
-  classifyUsage } from "./cross-runtime-codex-exec.mjs";
+import { buildCodexExecArgs, buildPolicyCheckedCodexExecArgs, resolveCodexExecutable, buildSpawnEnv,
+  classifyLoginStatus, classifyUsage } from "./cross-runtime-codex-exec.mjs";
 import { summarizeExecEvents, extractEffectiveSettings, evaluateExecOutcome,
   normalizeSandbox, isValidUsage } from "./cross-runtime-codex-observe.mjs";
+import { loadExecutionPolicy } from "./model-policy.mjs";
 
+// Provider key used by the model policy and runtime capability evidence for Codex exec.
+const MODEL_PROVIDER = "openai";
 const boundary = { claim_status: "NOT_ACQUIRED", dispatch_status: "NOT_RUN" };
 const blocked = code => ({ status: "BLOCKED", code, attemptBoundary: { ...boundary } });
 const limit = 64 * 1024 * 1024;
@@ -162,16 +165,29 @@ async function runCodex(request, deps, sandbox, report = {}, extraEnv = {}, hook
   const start = now();
   let dispatched = false, dir;
   const requested = { model: request?.model, effort: request?.effort, sandbox,
-    cwd: request?.cwd, mode: request?.mode, modelProvider: "openai" };
+    cwd: request?.cwd, mode: request?.mode, modelProvider: MODEL_PROVIDER };
   try {
     if (!Array.isArray(request.worktreeRoots)) return blocked("WORKTREE_ROOT_INVALID");
     if (!Number.isInteger(request.timeoutMs) || request.timeoutMs < 1 || request.timeoutMs > 2147483647 ||
         !Number.isFinite(request.usageCeilingPercent) || request.usageCeilingPercent < 0 ||
         request.usageCeilingPercent > 100 || typeof request.promptText !== "string") return blocked("REQUEST_INVALID");
     const paths = platform === "win32" ? path.win32 : path.posix;
-    const validation = buildCodexExecArgs({ ...request, sandbox,
-      outputLastMessagePath: paths.join(paths.parse(request.cwd || "").root || paths.sep, "message.txt") }, platform);
+    const probe = { ...request, sandbox,
+      outputLastMessagePath: paths.join(paths.parse(request.cwd || "").root || paths.sep, "message.txt") };
+    const validation = buildCodexExecArgs(probe, platform);
     if (validation.status !== "READY") return validation;
+    // Model policy gate (RPL-224), shared by read-only and Writer, before any process is started.
+    // Fail-closed: a missing, corrupt or non-ACTIVE execution policy returns its status (POLICY_MISSING,
+    // POLICY_INVALID, POLICY_NOT_APPROVED). Missing runtime evidence gives RUNTIME_UNSUPPORTED from the resolver.
+    // The dispatcher supplies role and runtimeCapabilities in deps. The Codex exec argv has no fast-mode flag,
+    // so the mode is always standard.
+    const policy = loadExecutionPolicy(env);
+    if (policy.status !== "VALID") return blocked(policy.status);
+    const modelGate = buildPolicyCheckedCodexExecArgs(probe, {
+      policy: policy.policy, role: deps.modelPolicyRole, provider: MODEL_PROVIDER, mode: "standard",
+      runtimeCapabilities: deps.runtimeCapabilities, platform,
+    });
+    if (modelGate.status !== "READY") return modelGate;
     if (request.worktreeRoots.some(root => typeof root !== "string" || !paths.isAbsolute(root))) {
       return blocked("WORKTREE_ROOT_INVALID");
     }

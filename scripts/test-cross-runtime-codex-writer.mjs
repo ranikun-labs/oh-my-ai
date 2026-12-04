@@ -20,6 +20,29 @@ const taskId = "RPL-TEST-1";
 let count = 0;
 let seq = 0;
 
+// Trusted dispatcher inputs (RPL-224). The execution policy lives in an isolated XDG dir; content null = no file.
+const tuple = effort => ({ provider: "openai", model: "test-model", effort, mode: "standard" });
+function activePolicy(overrides = {}) {
+  return { schema_version: 1, policy_version: "test-v1", previous_version: null, status: "ACTIVE",
+    approved_by: "test-owner", approved_at: "2026-12-04T00:00:00Z",
+    models: [{ provider: "openai", family: "test-family", version: "1", id: "test-model", enabled: true,
+      efforts: { low: true, medium: true, high: true, xhigh: false, max: false },
+      modes: { standard: true, fast: false } }],
+    roles: { reader: { allowed: [tuple("low")], default: [] }, writer: { allowed: [tuple("low")], default: [] } },
+    ...overrides };
+}
+const runtimeEvidence = () => ({ openai: { models: ["test-model"], efforts: ["low", "medium", "high"],
+  modes: ["standard"], by_model: { "test-model": { efforts: ["low", "medium", "high"], modes: ["standard"] } } } });
+function policyFixture(dir, content = activePolicy()) {
+  const xdg = fs.mkdtempSync(path.join(dir, "xdg-"));
+  fs.mkdirSync(path.join(xdg, "oh-my-ai"));
+  if (content !== null) {
+    fs.writeFileSync(path.join(xdg, "oh-my-ai", "model-policy.json"),
+      typeof content === "string" ? content : JSON.stringify(content));
+  }
+  return xdg;
+}
+
 async function test(name, fn) {
   try { await fn(); count++; } catch (error) { error.message = `${name}: ${error.message}`; throw error; }
 }
@@ -59,7 +82,7 @@ function fixture({ scenario = "ok", extraEnv = {}, killTree, now } = {}) {
   const record = path.join(root, `record-${++seq}.json`);
   const state = { scenario };
   const calls = [];
-  const env = { ...process.env, CODEX_HOME: home };
+  const env = { ...process.env, CODEX_HOME: home, XDG_CONFIG_HOME: policyFixture(root) };
   const shim = (exe, args, options) => {
     calls.push({ exe, args, options });
     if (exe !== node) return spawn(exe, args, options);
@@ -73,7 +96,7 @@ function fixture({ scenario = "ok", extraEnv = {}, killTree, now } = {}) {
   const request = { writerLease, mode: "NEW", model: "test-model", effort: "low",
     promptText: "private prompt marker", timeoutMs: 5000, usageCeilingPercent: 80, configuredExecutablePath: node };
   const deps = { spawn: shim, env, codexHome: home, tmpDir: root, killTree: killTree || defaultKill, stateRoot,
-    ...(now ? { now } : {}) };
+    modelPolicyRole: "writer", runtimeCapabilities: runtimeEvidence(), ...(now ? { now } : {}) };
   const lockDir = path.join(stateRoot, "writer-locks");
   const taskLock = path.join(lockDir, `task-${taskId}.lock`);
   const worktreeLock = path.join(lockDir, `worktree-${createHash("sha256")
@@ -878,6 +901,27 @@ try {
     }
   });
 
+  // Model policy gate (RPL-224) on the Writer path: refusals happen before any process starts.
+  await test("policy (a) writer: tuple outside the policy is refused, nothing spawned", async () => {
+    const f = fixture(); f.request.effort = "xhigh";
+    const result = await run(f);
+    assert.equal(result.status, "BLOCKED"); assert.equal(result.code, "EFFORT_DISABLED");
+    assert.equal(f.calls.length, 0);
+    assert.equal(fs.existsSync(f.taskLock), false, "lease must not be left behind");
+    assert.equal(fs.existsSync(f.worktreeLock), false, "lease must not be left behind");
+  });
+  await test("policy (b) writer: missing policy fails closed, nothing spawned", async () => {
+    const f = fixture(); f.deps.env = { ...f.deps.env, XDG_CONFIG_HOME: policyFixture(root, null) };
+    const result = await run(f);
+    assert.equal(result.status, "BLOCKED"); assert.equal(result.code, "POLICY_MISSING");
+    assert.equal(f.calls.length, 0);
+  });
+  await test("policy (c) writer: allowed tuple still runs", async () => {
+    const f = fixture();
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.ok(f.calls.some(call => call.args.includes("exec")));
+  });
   console.log(`cross-runtime writer tests passed: ${count}`);
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
