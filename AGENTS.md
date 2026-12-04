@@ -63,7 +63,8 @@ This file is generated from the shared oh-my-ai instruction source.
 
 ## Core 플랫폼 계약
 - **대표 개발 흐름**: 개발 요청(신규·재개)의 기준은 `dev-main-flow`다. 자연어 요청에선 원칙만 적용하고, 상세 절차가 필요하면 `/dev-main-flow`(Claude)·`$dev-main-flow`(Codex) 호출을 1회 권유한다. 권유는 실행 승인이 아니다.
-- **Prompt Preflight**: 착수·위임 직전 프롬프트를 1회 점검한다(전제·중복·안전조건). 승인 범위 확장 금지. 상세 체크리스트는 `/senior`(명시 호출).
+- **Prompt Preflight**: 착수·위임 직전 프롬프트를 1회 점검한다(전제·중복·안전조건). 승인 범위 확장 금지. 상세 체크리스트는 `/senior`(명시 호출). Codex·하위 세션·Agent에 주는 프롬프트와 오너가 다른 AI에 붙여 넣을 프롬프트도 위임이므로, 건네기 전 `/senior` Prompt Preflight를 사용자 호출 없이 1회 자동 실행하고 `Preflight: senior 1회 완료` 줄을 남긴다. 프롬프트에 "병렬 분할", "테스트는 1회", "시간 제한(목표·중단 시점)"을 넣는다.
+  - 오케스트레이션: 메인(고비용 모델)은 계획·분배·종합·보고만 한다. 서로 독립된 작은 작업은 Claude 하이쿠·미디엄 Agent, Codex 테라로우로 병렬 처리한다. 모델·강도는 활성 모델 정책이 우선하며, 정책에 없는 조합은 쓰지 않는다.
 - **Jira-first**: 착수 전 기존 Primary 이슈를 확인한다(hook advisory 재사용).
 - **착수 전 분담 트리거**: 개발·운영 작업을 시작하거나 위임하기 전 담당 세션·실행 방식·티켓이 정해지지 않았으면 `work-assignment` 스킬로 먼저 정한다.
 - **senior**: 위험에 비례해 설계·계약·리스크를 검토한다.

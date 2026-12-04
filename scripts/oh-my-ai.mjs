@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { handleClaudeCheckpointHook } from "./lib/context-checkpoint-claude.mjs";
 import { handleCodexCheckpointHook } from "./lib/context-checkpoint-codex.mjs";
+import { evaluatePromptPreflightHook } from "./prompt-preflight-hook.mjs";
 import {
   checkpointHandoffPreflight,
   checkpointStatus,
@@ -177,7 +178,9 @@ function runHook(args) {
     runtime === "claude"
     && ["PostToolUse", "SessionEnd", "SessionStart"].includes(eventName)
   ) {
-    const output = handleClaudeCheckpointHook(eventName, input, { env: process.env });
+    let output = handleClaudeCheckpointHook(eventName, input, { env: process.env });
+    // RPL-261: 위임 프롬프트 advisory는 PostToolUse에서만 덧붙인다. 차단하지 않는다.
+    if (eventName === "PostToolUse") output = mergePromptPreflightAdvisory(output, input);
     if (eventName === "SessionStart") applySessionStartContext("claude", output);
     if (eventName === "SessionStart") appendAutoUpdateNote(output);
     writeClaudeHookOutput(eventName, output);
@@ -213,6 +216,8 @@ function runHook(args) {
     && ["PostToolUse", "SessionEnd", "SessionStart", "UserPromptSubmit"].includes(eventName)
   ) {
     codexCheckpointOutput = handleCodexCheckpointHook(eventName, input, { env: process.env });
+    // RPL-261: Codex apply_patch 결과의 위임 프롬프트 advisory. 차단하지 않는다.
+    if (eventName === "PostToolUse") codexCheckpointOutput = mergePromptPreflightAdvisory(codexCheckpointOutput, input);
     if (eventName === "SessionStart") appendAutoUpdateNote(codexCheckpointOutput);
     if (eventName !== "UserPromptSubmit") {
       if (eventName === "SessionStart") applySessionStartContext("codex", codexCheckpointOutput);
@@ -316,6 +321,19 @@ function sessionStartBacklog() {
     logHookFailure({ runtime: "claude", eventName: "SessionStart", errorCode: "hook_backlog_read_failed" });
     return "";
   }
+}
+
+// RPL-261: 프롬프트 advisory 문구를 기존 PostToolUse additionalContext 뒤에 붙인다. 실패하면 기존 출력만 낸다(fail-open).
+function mergePromptPreflightAdvisory(output, input) {
+  let advisory = "";
+  try {
+    advisory = evaluatePromptPreflightHook(input)?.hookSpecificOutput?.additionalContext || "";
+  } catch {
+    advisory = "";
+  }
+  if (!advisory) return output;
+  const base = output && typeof output === "object" ? output : {};
+  return { ...base, additionalContext: [base.additionalContext, advisory].filter(Boolean).join("\n") };
 }
 
 function writeClaudeHookOutput(eventName, output) {
