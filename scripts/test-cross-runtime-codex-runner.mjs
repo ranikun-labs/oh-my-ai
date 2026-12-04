@@ -17,9 +17,31 @@ let count = 0;
 async function test(name, fn) {
   try { await fn(); count++; } catch (error) { error.message = `${name}: ${error.message}`; throw error; }
 }
+// Trusted dispatcher inputs. The execution policy lives in an isolated XDG dir; content null = no file.
+const tuple = effort => ({ provider: "openai", model: "test-model", effort, mode: "standard" });
+function activePolicy(overrides = {}) {
+  return { schema_version: 1, policy_version: "test-v1", previous_version: null, status: "ACTIVE",
+    approved_by: "test-owner", approved_at: "2026-12-04T00:00:00Z",
+    models: [{ provider: "openai", family: "test-family", version: "1", id: "test-model", enabled: true,
+      efforts: { low: true, medium: true, high: true, xhigh: false, max: false },
+      modes: { standard: true, fast: false } }],
+    roles: { reader: { allowed: [tuple("low")], default: [] }, writer: { allowed: [tuple("low")], default: [] } },
+    ...overrides };
+}
+const runtimeEvidence = () => ({ openai: { models: ["test-model"], efforts: ["low", "medium", "high"],
+  modes: ["standard"], by_model: { "test-model": { efforts: ["low", "medium", "high"], modes: ["standard"] } } } });
+function policyFixture(dir, content = activePolicy()) {
+  const xdg = fs.mkdtempSync(path.join(dir, "xdg-"));
+  fs.mkdirSync(path.join(xdg, "oh-my-ai"));
+  if (content !== null) {
+    fs.writeFileSync(path.join(xdg, "oh-my-ai", "model-policy.json"),
+      typeof content === "string" ? content : JSON.stringify(content));
+  }
+  return xdg;
+}
 function fixture(scenario = "ok", extraEnv = {}, extra = {}) {
   const home = fs.mkdtempSync(path.join(root, "home-"));
-  const env = { ...process.env, CODEX_HOME: home, ...extraEnv };
+  const env = { ...process.env, CODEX_HOME: home, XDG_CONFIG_HOME: policyFixture(root), ...extraEnv };
   const calls = [];
   const shim = (exe, args, options) => {
     calls.push({ exe, args, options });
@@ -31,7 +53,8 @@ function fixture(scenario = "ok", extraEnv = {}, extra = {}) {
   return { request: { mode: "NEW", model: "test-model", effort: "low", cwd: root,
     promptText: "private prompt marker", timeoutMs: 5000, usageCeilingPercent: 80,
     configuredExecutablePath: node, worktreeRoots: [root] },
-  deps: { spawn: shim, env, codexHome: home, tmpDir: root, killTree, ...extra }, home, calls };
+  deps: { spawn: shim, env, codexHome: home, tmpDir: root, killTree, modelPolicyRole: "reader",
+    runtimeCapabilities: runtimeEvidence(), ...extra }, home, calls };
 }
 async function run(f) { return runCodexReadOnly(f.request, f.deps); }
 function wrapFs(overrides) { return { ...fs, ...overrides }; }
@@ -62,7 +85,7 @@ try {
   });
   await test("ambiguous environment", async () => {
     const f = fixture();
-    f.deps.platform = "win32"; f.deps.env = { PATH: "a", Path: "b" };
+    f.deps.platform = "win32"; f.deps.env = { PATH: "a", Path: "b", XDG_CONFIG_HOME: policyFixture(root) };
     f.deps.fs = wrapFs({ existsSync: () => true, realpathSync: { native: file => file },
       lstatSync: () => ({ isSymbolicLink: () => false }), statSync: () => ({}) });
     f.request.configuredExecutablePath = "C:\\codex.exe"; f.request.worktreeRoots = ["C:\\work"];
@@ -234,6 +257,40 @@ try {
     assert.equal(result.processTreeExitConfirmed, true, JSON.stringify(result));
     const pid = Number(fs.readFileSync(pidFile, "utf8"));
     assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  });
+  // Model policy gate (RPL-224). Refusals must happen before any process is started.
+  await test("policy (a): tuple outside the policy is refused, nothing spawned", async () => {
+    const effort = fixture(); effort.request.effort = "xhigh";
+    const refused = await run(effort);
+    assert.equal(refused.status, "BLOCKED"); assert.equal(refused.code, "EFFORT_DISABLED");
+    assert.equal(effort.calls.length, 0);
+    const model = fixture(); model.request.model = "other-model";
+    assert.equal((await run(model)).code, "UNKNOWN_MODEL"); assert.equal(model.calls.length, 0);
+    const role = fixture(); role.deps.modelPolicyRole = "unknown-role";
+    assert.equal((await run(role)).code, "ROLE_NOT_ALLOWED"); assert.equal(role.calls.length, 0);
+  });
+  await test("policy (b): missing, corrupt, draft policy or missing runtime evidence fail closed", async () => {
+    const cases = [
+      [policyFixture(root, null), undefined, "POLICY_MISSING"],
+      [policyFixture(root, "{not json"), undefined, "POLICY_INVALID"],
+      [policyFixture(root, activePolicy({ status: "DRAFT", approved_by: null, approved_at: null })), undefined,
+        "POLICY_NOT_APPROVED"],
+      [policyFixture(root), "absent", "RUNTIME_UNSUPPORTED"],
+    ];
+    for (const [xdg, evidence, code] of cases) {
+      const f = fixture(); f.deps.env = { ...f.deps.env, XDG_CONFIG_HOME: xdg };
+      if (evidence === "absent") delete f.deps.runtimeCapabilities;
+      const result = await run(f);
+      assert.equal(result.status, "BLOCKED", `${code}: ${JSON.stringify(result)}`);
+      assert.equal(result.code, code);
+      assert.equal(f.calls.length, 0, `${code}: a process was started`);
+    }
+  });
+  await test("policy (c): allowed tuple still runs", async () => {
+    const f = fixture();
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.ok(f.calls.some(call => call.args.includes("exec")));
   });
   console.log(`cross-runtime runner tests passed: ${count}`);
 } finally { fs.rmSync(root, { recursive: true, force: true }); }
