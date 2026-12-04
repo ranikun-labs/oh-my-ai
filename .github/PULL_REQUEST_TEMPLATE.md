@@ -63,7 +63,7 @@
 
 ## 머지 계획
 - [ ] draft / ready 전환 필요
-- [ ] self-merge 예정 (squash/merge)
+- [ ] self-merge 예정 (작업 브랜치 → dev: rebase merge / dev → main 승격: merge commit, PR로만)
 
 ## 남은 것 / 방향 결정 필요
 <!-- 이번 PR 밖으로 미룬 것 -->

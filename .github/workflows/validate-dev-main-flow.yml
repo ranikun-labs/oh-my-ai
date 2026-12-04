@@ -28,11 +28,22 @@ jobs:
       - name: Run Skill frontmatter YAML fixtures
         run: node scripts/test-skill-frontmatter-validation.cjs
 
+      - name: Run Tech Hive publish gate fixtures (offline)
+        run: node scripts/test-tech-hive-publish-check.mjs
+
+      - name: Run Tech Hive partial publication fixtures (offline)
+        run: make test-tech-hive-publish-ledger
+
       - name: Validate Jira closure draft source contract
         run: node scripts/test-dev-main-flow-jira-closure-contract.mjs
 
       - name: Validate batch-report composition source contract
         run: node scripts/test-batch-report-composition-contract.mjs
+
+      - name: Validate communication spec links (RPL-206)
+        run: node scripts/test-communication-spec-contract.mjs
+      - name: Validate PR update rules contract (force-with-lease and re-review)
+        run: node scripts/test-git-rules-contract.mjs
 
       - name: Validate explicit-only Skill metadata and source link
         run: |
