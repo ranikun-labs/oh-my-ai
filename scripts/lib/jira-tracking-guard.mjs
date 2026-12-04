@@ -12,9 +12,11 @@ const ATLASSIAN_SERVER = "mcp__.*[Aa]tlassian.*__";
 const CREATE_JIRA_OP = "createJiraIssue";
 const EXECUTE_WRITE_OP = "executeWrite";
 export const CREATE_SESSION_TOOL = "mcp__claude-code-remote__create_session";
+// RPL-166 11차: one dispatcher group for the PreToolUse hook. The last alternative is the generic createJiraIssue matcher the
+// field guard needs for any MCP server (jira-create-field-guard.mjs); it was a second group before, so the hook ran twice.
 // Must equal the PreToolUse matcher in claude/settings.json and the claude.jira-tracking-guard spec in
 // scripts/merge-runtime-hooks.mjs (the merge compares strings exactly). scripts/test-jira-tracking-guard.mjs enforces this.
-export const PRE_TOOL_USE_MATCHER = `^(Bash|${CREATE_SESSION_TOOL}|${ATLASSIAN_SERVER}(${CREATE_JIRA_OP}|${EXECUTE_WRITE_OP}))$`;
+export const PRE_TOOL_USE_MATCHER = `^(Bash|${CREATE_SESSION_TOOL}|${ATLASSIAN_SERVER}(${CREATE_JIRA_OP}|${EXECUTE_WRITE_OP})|mcp__.+__${CREATE_JIRA_OP})$`;
 const CREATE_JIRA_RE = new RegExp(`^${ATLASSIAN_SERVER}${CREATE_JIRA_OP}$`, "u");
 const EXECUTE_WRITE_RE = new RegExp(`^${ATLASSIAN_SERVER}${EXECUTE_WRITE_OP}$`, "u");
 export const isJiraCreateTool = toolName => CREATE_JIRA_RE.test(String(toolName ?? ""));
@@ -137,12 +139,16 @@ export function parseShellCommands(input) {
       while (i < s.length && s[i] !== "\n") i += 1;
       continue;
     }
+    // RPL-166 11차: backslash-newline is a line continuation, not a word character or a separator.
+    if (c === "\\" && s[i + 1] === "\n") { i += 2; continue; }
+    if (c === "\\" && s[i + 1] === "\r" && s[i + 2] === "\n") { i += 3; continue; }
     if (c === "\\") { word = (word ?? "") + (s[i + 1] ?? ""); i += 2; continue; }
     if (c === "'") { const q = readSingleQuoted(s, i + 1); word = (word ?? "") + q.text; i = q.end; continue; }
     if (c === "\"") {
       let j = i + 1;
       let buf = "";
       while (j < s.length && s[j] !== "\"") {
+        if (s[j] === "\\" && s[j + 1] === "\n") { j += 2; continue; } // line continuation inside double quotes
         if (s[j] === "\\") { buf += s[j + 1] ?? ""; j += 2; continue; }
         if (s[j] === "$" && s[j + 1] === "(") { const r = readSubstitution(s, j + 2); bodies.push(r.body); buf += DYN; j = r.end; continue; }
         if (s[j] === "`") { const r = readBacktick(s, j + 1); bodies.push(r.body); buf += DYN; j = r.end; continue; }
@@ -727,28 +733,7 @@ function createdPrUrl(stdout) {
   return lines[lines.length - 1] ?? null;
 }
 
-// RPL-166 10차: PostToolUse carries no exit code, so a zero exit must be argued from the line's shape. The create must be the
-// final statement, every statement before it must join with `&&` (so a zero exit means each one, the create included, succeeded),
-// and it must be a plain `gh` call. `||`, `;`, `|`, `&`, `(`, a substitution, or a wrapper (env, sh -c) leaves no such evidence.
-const SHELL_FLOW = new Set(["exit", "return", "exec", "break", "continue"]); // exit 0 here ends the line before the create runs
-function createIsLineExit(command) {
-  const { commands, bodies, terminators } = parseShellCommands(command);
-  if (bodies.length || commands.length === 0) return false;
-  const last = terminators[terminators.length - 1];
-  if (last !== "end" && last !== "\n") return false;
-  if (!terminators.slice(0, -1).every(op => op === "&&")) return false;
-  const headOf = words => words[words.findIndex(token => !isAssignment(token))] ?? "";
-  if (commands.slice(0, -1).some(words => SHELL_FLOW.has(baseName(headOf(words))))) return false;
-  const words = commands[commands.length - 1];
-  const at = words.findIndex(token => !isAssignment(token));
-  return at !== -1 && baseName(words[at]) === "gh" && ghPrCreateHead(words.slice(at + 1)) !== null;
-}
-
-// owner in lower case of "owner/repo", or null.
-function ownerOf(slug) {
-  return slug ? slug.split("/")[0] : null;
-}
-
+// RPL-166 11차: owner/repo helpers. A PR URL names the repository it belongs to; the check is about the URL, not the create.
 // owner/repo in lower case (GitHub names are case-insensitive). Null when the value does not name a GitHub repository.
 function slugFromPrUrl(url) {
   const m = /^https:\/\/github\.com\/([^\s/]+)\/([^\s/]+)\/pull\/\d+$/u.exec(url);
@@ -762,28 +747,9 @@ function slugFromGhRepoFlag(value) {
   return slug.length === 2 ? `${slug[0]}/${slug[1]}`.toLowerCase() : null;
 }
 
-// RPL-166 9차: a PR counts as created only when GitHub lists it as open for the branch it was created from, with the URL
-// printed by this call and a created_at inside the window. The lookup is injectable (options.lookupPulls) for tests.
-export const PR_CREATE_WINDOW_MS = 30 * 60 * 1000;
-// `headRef` is "owner:branch", where owner owns the head branch (the fork's owner for a fork PR), not the base repository.
-export function defaultLookupPulls(slug, headRef) {
-  const head = encodeURIComponent(headRef);
-  const result = spawnSync("gh", ["api", `repos/${slug}/pulls?head=${head}&state=open`], { encoding: "utf8", timeout: 8000 });
-  if (result.status !== 0) return null;
-  try {
-    const parsed = JSON.parse(result.stdout);
-    return Array.isArray(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-function listsCreatedPull(pulls, prUrl, now) {
-  const wanted = prUrl.toLowerCase();
-  return pulls.some(pr => pr && String(pr.html_url ?? "").toLowerCase() === wanted
-    && Date.parse(pr.created_at) >= now - PR_CREATE_WINDOW_MS);
-}
-
-// Returns extra context only; never blocks. A PR created without a linked key is reported, not guessed.
+// RPL-166 11차: PostToolUse reports only the facts it can see: the PR link printed in the output. It never says that this
+// call created the PR, never judges success from the shape of the shell line, and never asks GitHub. Returns extra context
+// only; never blocks.
 export function evaluatePostToolUse(event, options = {}) {
   if (event?.tool_name !== "Bash") return null;
   const command = String(event.tool_input?.command ?? "");
@@ -795,7 +761,7 @@ export function evaluatePostToolUse(event, options = {}) {
     // RPL-166 7차: same opt-in scope as PreToolUse. Outside opted-in repositories this advisory stays silent.
     if (!optedIn(event, options)) return null;
     return {
-      additionalContext: "[HARNESS:jira-tracking] PR 생성 대상 저장소를 확정할 수 없어(셸 확장·환경변수 변경) 이번 PR을 기록하지 않았습니다. 추측하지 말고 gh pr view로 생성 저장소를 확인한 뒤 Jira에 기록하세요.",
+      additionalContext: "[HARNESS:jira-tracking] PR 생성 대상 저장소를 확정할 수 없어(셸 확장·환경변수 변경) PR 링크를 안내하지 않았습니다. 추측하지 말고 gh pr view로 대상 저장소를 확인한 뒤 Jira에 기록하세요.",
     };
   }
   const ctx = resolveCallContext(target, options);
@@ -803,54 +769,35 @@ export function evaluatePostToolUse(event, options = {}) {
   const response = event.tool_response && typeof event.tool_response === "object" ? event.tool_response : {};
   if (response.is_error === true || response.interrupted === true) return null;
   const stdout = typeof event.tool_response === "string" ? event.tool_response : String(response.stdout ?? "");
-  const stderr = typeof response.stderr === "string" ? response.stderr : "";
-  // RPL-166 8차: gh reports an existing PR with "already exists"; its URL is not one this call created.
-  if (/already exists/iu.test(`${stdout}\n${stderr}`)) {
-    return { additionalContext: "[HARNESS:jira-tracking] gh가 이미 존재하는 PR을 안내했습니다(already exists). 이번 호출이 만든 PR이 아니므로 기록하지 않았습니다. gh pr view로 확인하세요." };
-  }
   const prUrl = createdPrUrl(stdout);
   if (!prUrl) return null;
-  if (!createIsLineExit(command)) {
-    return { additionalContext: "[HARNESS:jira-tracking] PR 생성 명령이 성공으로 끝났다는 근거가 없어(조건·파이프·세미콜론 등으로 건너뛰었을 수 있음) 이번 PR 생성은 확인 불가입니다. 기록하지 않았습니다. 추측하지 말고 gh pr view로 확인한 뒤 Jira에 기록하세요." };
-  }
 
-  // Another gh call in the same command line, or a second create, makes the output ambiguous: no URL is named.
+  // Another gh call in the same command line makes it unclear which PR the printed link belongs to: no link is named.
   const ghCalls = events.filter(item => item.program === "gh").length;
   if (creates.length !== 1 || ghCalls !== 1) {
     return {
-      additionalContext: "[HARNESS:jira-tracking] PR 생성 명령이 다른 gh 호출과 섞여 이번 PR 링크를 특정하지 못했습니다(추측해 기록하지 않음). gh pr view로 생성된 PR을 확인한 뒤 Jira에 기록하세요.",
+      additionalContext: "[HARNESS:jira-tracking] 명령에 gh 호출이 여러 개라 출력된 PR 링크를 이 명령의 PR과 특정하지 못했습니다(추측해 안내하지 않음). gh pr view로 확인한 뒤 Jira에 기록하세요.",
     };
   }
 
-  // MAJOR 2: the URL must name this call's resolved repository (gh -R, else origin). Otherwise it is not this call's PR.
+  // The URL must name this call's resolved repository (gh -R, else origin). Otherwise it is not this call's repository's PR.
   const expectedRepo = target.repo === null ? ctx.originSlug : slugFromGhRepoFlag(target.repo);
   if (!expectedRepo || slugFromPrUrl(prUrl) !== expectedRepo) {
     return {
-      additionalContext: `[HARNESS:jira-tracking] PR 링크(${prUrl})가 이번 gh 호출의 대상 저장소(${expectedRepo ?? "확인 불가"})와 일치하지 않아 기록하지 않았습니다. 추측하지 말고 gh pr view로 실제 생성 저장소를 확인한 뒤 Jira에 기록하세요.`,
+      additionalContext: `[HARNESS:jira-tracking] 출력된 PR 링크(${prUrl})가 이번 gh 호출의 대상 저장소(${expectedRepo ?? "확인 불가"})와 일치하지 않아 안내하지 않았습니다. 추측하지 말고 gh pr view로 확인한 뒤 Jira에 기록하세요.`,
     };
   }
 
-  // RPL-166 9차: the output URL alone is not proof. GitHub must list this PR for the branch the call was judged on.
-  // RPL-166 10차: head filter is "owner:branch" with the branch's own owner (--head owner:, else the cwd origin's owner).
-  const branch = contextBranches(ctx, target)[0] ?? "";
-  const headOwner = target.headOwner ?? ownerOf(ctx.originSlug ?? expectedRepo);
-  const pulls = branch && headOwner ? (options.lookupPulls ?? defaultLookupPulls)(expectedRepo, `${headOwner}:${branch}`) : null;
-  if (!Array.isArray(pulls) || !listsCreatedPull(pulls, prUrl, Date.now())) {
-    return {
-      additionalContext: `[HARNESS:jira-tracking] PR 링크(${prUrl})를 GitHub에서 이번 호출의 PR로 확인하지 못해 기록하지 않았습니다. 출력 문자열만으로는 생성 여부를 판단하지 않습니다. gh pr view로 확인한 뒤 Jira에 기록하세요.`,
-    };
-  }
-
-  // MAJOR 1: the key must come from this call's own target, the same as the PreToolUse check.
+  // The key must come from this call's own target, the same as the PreToolUse check.
   const allowedCalls = events.filter(item => item.action);
   const keys = [...attributableCommandKeys(command, allowedCalls), ...contextBranches(ctx, target).flatMap(branch => [...findRplKeys(branch)])];
   if (!keys.length) {
     return {
-      additionalContext: `[HARNESS:jira-tracking] PR이 생성됐지만(${prUrl}) 연결된 RPL 키를 찾지 못했습니다. 추측하지 말고 ${TICKET_CHOICE_HINT} 그 뒤 Jira에 PR 링크를 기록하세요.`,
+      additionalContext: `[HARNESS:jira-tracking] PR 링크 확인됨: ${prUrl}. 연결된 RPL 키를 찾지 못했습니다. 추측하지 말고 ${TICKET_CHOICE_HINT} 그 뒤 Jira에 이 PR 링크를 기록하세요.`,
     };
   }
   const key = keys[0];
   return {
-    additionalContext: `[HARNESS:jira-tracking] PR 생성 성공: ${prUrl}. Hook은 Jira를 직접 쓸 수 없으니 이 세션에서 ${key}에 PR 링크를 기록하세요(addOrEditJiraIssueComment 등). 기록이 실패해도 PR은 되돌리지 않고 실패만 보고하세요.`,
+    additionalContext: `[HARNESS:jira-tracking] PR 링크 확인됨: ${prUrl} — ${key} Jira 티켓에 이 링크를 남기세요. Hook은 Jira를 직접 쓸 수 없으니 이 세션에서 기록하고, 실패하면 실패만 보고하세요.`,
   };
 }
