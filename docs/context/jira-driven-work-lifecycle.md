@@ -112,16 +112,17 @@ Digest and durable machine-verifiable evidence handoff remain out of scope.
 
 The requested work-item structure and current Jira limitation are documented in
 [FX Jira Work-item Hierarchy](../architecture/jira-work-item-hierarchy.md).
-The target is an Epic with an optional Story grouping and independently
-trackable Features; a Feature may sit directly under the Epic when a Story
-adds no useful grouping. This clarification does not change the existing
-explicit Jira-write approval or make ticket creation automatic.
+The target follows governance v1.4 (§3.8): Epic → Story or Feature (same
+layer, never Parent-linked to each other) → Sub-task only when a separate
+execution owner, completion condition, or handoff is needed. Story and Feature
+are distinguished by the outcome they describe, not by size. This clarification
+does not change the existing explicit Jira-write approval or make ticket
+creation automatic.
 
-The RPL Issue Type metadata reports Story and Feature at the same default
-hierarchy level, but this does not establish the Project's Work Type Scheme
-parent order. Atlassian documents scheme ordering as a way to define parent
-relationships between work types. RPL's assigned scheme and exact order have
-not been inspected, so Story-to-Feature support is currently UNKNOWN. The
+The RPL Issue Type metadata reports Epic at level 1, Story and Feature at level
+0, and Sub-task at level -1. Whether Jira saves Parent links from Epic to
+Story/Feature has not been verified by this document, so it remains UNKNOWN; the
+Work Type Scheme order and RPL's assigned scheme are not confirmed here. The
 design document records this verification gap; Jira configuration and Runtime
 implementation remain separate work.
 
