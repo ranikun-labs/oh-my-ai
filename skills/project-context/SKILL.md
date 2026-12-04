@@ -150,13 +150,14 @@ branch: <현재 브랜치>
 세션 중 아키텍처·설계 결정을 내렸을 때.
 
 1. 기존 파일 Read
-2. `핵심 결정 로그` 테이블에 행 추가:
+2. 결정 원문은 연결된 docs 레포의 Owner 결정 기록에 한 번만 적는다(ADR-0008 §4). 연결 docs 레포가 불확실하면 원문을 쓰지 말고 Owner에게 묻는다.
+3. `핵심 결정 로그` 테이블에 행 추가:
    - 날짜: 오늘
-   - 결정: 결정 내용 (무엇을 선택했나)
-   - 이유: 선택하지 않은 대안 포함한 근거
-3. `현재 상태` 표 상태 변경 있으면 업데이트
-4. Risk·Blocker 또는 구현·검증 상태 변경이 있으면 관련 섹션 갱신
-5. 사용자 확인 후 반영하고 `last_updated` 갱신
+   - 결정: 결정 제목 + docs 레포 기록 링크 (원문 복사 금지)
+   - 이유: 근거 링크 (근거 원문 복사 금지)
+4. `현재 상태` 표 상태 변경 있으면 업데이트
+5. Risk·Blocker 또는 구현·검증 상태 변경이 있으면 관련 섹션 갱신
+6. 사용자 확인 후 반영하고 `last_updated` 갱신
 
 ---
 
@@ -171,9 +172,10 @@ branch: <현재 브랜치>
    - 사용자가 확인한 현재 상태와 주요 결정
    - 장기 보존해야 하는 Risk·Blocker
    - Promotion Source
-5. `last_updated` 갱신
-6. 사용자 확인 후 Durable Context로 저장
-7. Durable Context 저장이 성공한 뒤에만 Guard 상태를 해결:
+5. docs 레포에 기록되지 않은 Owner 결정 목록을 사용자에게 보여준다(없으면 "없음"). 목록만 보여주고 결정 원문은 여기 적지 않는다(ADR-0008 §3.5).
+6. `last_updated` 갱신
+7. 사용자 확인 후 Durable Context로 저장
+8. Durable Context 저장이 성공한 뒤에만 Guard 상태를 해결:
 
 ```bash
 BASE_REF=refs/remotes/origin/master

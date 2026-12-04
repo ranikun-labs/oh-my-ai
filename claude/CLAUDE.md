@@ -77,6 +77,21 @@ This file is generated from the shared oh-my-ai instruction source.
   - `handoff-prompt` — 인계 프롬프트 — 자동
 - **Library**: 기술·도메인 Skill은 필요할 때만 로드하고 본문을 미리 읽지 않는다.
 
+## spec·결정·세션 — 원칙
+- 계약(API·이벤트·DB·권한)을 바꿀 때는 연결된 docs 레포 spec을 먼저 고치고 코드는 그 다음에 바꾼다. docs 짝을 확신할 수 없으면 docs 갱신을 보류하고 Owner에게 묻는다.
+- Owner 결정은 확정 즉시 그 제품 docs 레포의 결정 기록에 한 줄(날짜·결정·근거 링크·Jira 키)을 추가한다. Jira·`docs/context/`에는 링크만 둔다.
+- AI는 새 세션을 직접 만들지 않는다. 프롬프트·붙일 저장소 목록·모델을 Owner에게 준다. 예외: Owner가 명시 요청했고 대상이 저장소 1개일 때.
+- 브랜치·커밋·PR 제목에 Jira 키를 넣는다.
+- 어디에 적나:
+
+| 상황 | 위치 |
+|---|---|
+| 계약 변경 | 연결 docs 레포 spec (코드보다 먼저) |
+| Owner 결정 확정 | 연결 docs 레포 결정 기록 1줄 + context 링크 |
+| PR 생성 | PR 본문에 `Spec: <링크>` 또는 `영향 없음` 사유 + Jira 키 |
+
+- 정본: shared-ai-architecture `docs/adr/ADR-0008-docs-repo-orchestration.md`. 규칙 세부는 거기서 보고 여기서는 복사하지 않는다.
+
 ## 설치 상태 — 트리거
 - oh-my-ai 스킬·훅이 현재 런타임에 연결되지 않은 것으로 보이면(예: Core 스킬이 설치 Skill 목록에 없음) → 세션당 1회 README `AI 설치 가이드`에 따른 설치를 한 줄로 권유한다. 권유는 실행 승인이 아니므로 승인 전엔 설치하지 않는다.
 
