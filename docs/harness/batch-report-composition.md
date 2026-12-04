@@ -79,7 +79,7 @@
 |---|---|---|
 | `.claude/skills/batch-report` | 상대 심볼릭 링크 `../../skills/batch-report` | 확인 (아래 명령 결과 참조) |
 | `.agents/skills/batch-report` | 상대 심볼릭 링크 `../../skills/batch-report` | 확인 |
-| `skills/batch-report/SKILL.md` frontmatter | `disable-model-invocation: true` | 확인 |
+| `skills/batch-report/SKILL.md` frontmatter | `disable-model-invocation` 없음 (AI 선제안 허용, 명시 호출도 가능) | 확인 |
 | `skills/batch-report/agents/openai.yaml` | `policy.allow_implicit_invocation: false` | 확인 |
 
 정적 확인은 "링크와 설정이 맞게 되어 있다"만 증명한다. Claude의 `/batch-report` 호출 성공이나 Codex의 `$batch-report` 활성화는 증명하지 않는다. 그 부분은 아래 라이브 항목이며 **NOT_RUN**이다.
@@ -92,7 +92,7 @@ Claude Code
 
 1. 레포 루트에서 새 세션으로 `claude`를 실행한다.
 2. 입력창에 `/batch-report 테스트 결과 2건 종합` 을 입력한다. 관측 기대값: batch-report 본문이 로드되고, 입력 envelope을 요구하거나 종합을 시작한다.
-3. 새 세션에서 슬래시 없이 `병렬 에이전트 결과 2개 종합해줘` 라고 입력한다. 관측 기대값: 대화 기록에 batch-report Skill 호출이 나타나지 않는다(`disable-model-invocation: true`).
+3. 새 세션에서 슬래시 없이 `병렬 에이전트 결과 2개 종합해줘` 라고 입력한다. 관측 기대값: Main이 batch-report 사용을 먼저 제안하고, 결과가 모두 모인 뒤 한 장으로 종합한다.
 4. 레포 밖 디렉터리(예: 홈의 임시 디렉터리)에서 `claude`를 실행하고 `/batch-report` 를 입력한다. 관측 기대값: 레포 로컬 링크가 없으므로 해당 명령을 찾지 못한다. 이는 노출이 레포 로컬뿐이라는 설계 확인이다.
 
 Codex

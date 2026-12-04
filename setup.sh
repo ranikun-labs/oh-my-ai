@@ -6,6 +6,8 @@ CLAUDE_DIR="${CLAUDE_DIR:-$HOME/.claude}"
 CODEX_DIR="${CODEX_DIR:-$HOME/.codex}"
 AGENT_DIR="${AGENT_DIR:-$HOME/.agents}"
 LOCAL_BIN="${LOCAL_BIN:-$HOME/.local/bin}"
+# 원자성 probe 캐시(내부 전용). 상속된 환경변수를 믿지 않도록 비공개 이름을 쓰고 시작 시 항상 초기화한다.
+_owner_atomic_cache=""
 MODE="install-shared"
 PROFILE_NAME="${PROFILE:-}"
 DRY_RUN=0
@@ -21,6 +23,16 @@ CORE_LINKED=0
 CORE_READY=0
 CORE_PLANNED=0
 CORE_SKIPPED=0
+FORCE=0
+OWNER_LINKED=0
+OWNER_FORCED=0
+OWNER_UNCHANGED=0
+OWNER_CONFLICT=0
+OWNER_SKIPPED=0
+OWNER_FAILED=0
+OWNER_PLANNED=0
+# Owner 프로필(RPL-205)이 Claude·Codex 양쪽에 반드시 있어야 하는 Skill. 기준: instructions/harness.md Core + rule-bearing jira-ticket.
+OWNER_REQUIRED_SKILLS="dev-main-flow adaptive-goal-closure senior f1 work-start engineering-communication-ko project-context handoff-prompt jira-ticket"
 
 usage() {
   cat <<'EOF'
@@ -30,6 +42,8 @@ usage:
   setup.sh --install-shared [--dry-run]
   setup.sh --install-core [--with <skill-id>]... [--dry-run]
   setup.sh --install-dev-main-flow [--with-handoff] [--with-record-sync] [--with-spec] [--dry-run]
+  setup.sh --install-owner-skills [--dry-run] [--force]   (opt-in: links every skills/ Skill into Claude and Codex)
+  setup.sh --doctor-owner-skills [--strict]              (read-only: required Owner Skills in both roots)
   setup.sh --init-profile --profile <name> [--dry-run]
   setup.sh --install-profile --profile <name> [--dry-run]
 
@@ -62,6 +76,9 @@ while [ "$#" -gt 0 ]; do
 "
       ;;
     --install-dev-main-flow) MODE="install-dev-main-flow" ;;
+    --install-owner-skills) MODE="install-owner-skills" ;;
+    --doctor-owner-skills) MODE="doctor-owner-skills" ;;
+    --force) FORCE=1 ;;
     --with-handoff) DEV_MAIN_WITH_HANDOFF=1 ;;
     --with-record-sync) DEV_MAIN_WITH_RECORD_SYNC=1 ;;
     --with-spec) DEV_MAIN_WITH_SPEC=1 ;;
@@ -96,6 +113,33 @@ run() {
 
 same_link() {
   [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ]
+}
+
+# 절대 경로로 정규화한다(디렉터리 부분만 cd -P로 해석, 마지막 이름은 그대로). 상대 링크 비교용.
+abs_path_norm() {
+  case "$1" in
+    /*) abs="$1" ;;
+    *) abs="$PWD/$1" ;;
+  esac
+  d="$(cd -P "$(dirname "$abs")" 2>/dev/null && pwd -P)" || return 1
+  printf '%s/%s\n' "${d%/}" "$(basename "$abs")"
+}
+
+# 심링크 $1 이 가리키는 대상을 절대 경로로 낸다(상대 링크는 링크 위치 기준으로 푼다).
+link_target_abs() {
+  t="$(readlink "$1")" || return 1
+  case "$t" in
+    /*) abs_path_norm "$t" ;;
+    *) abs_path_norm "$(dirname "$1")/$t" ;;
+  esac
+}
+
+# $1 이 심링크이고 절대 경로 기준으로 $2 와 같은 대상을 가리키는지. 같은 Source를 가리키는 상대 링크도 참이다.
+same_link_target() {
+  [ -L "$1" ] || return 1
+  a="$(link_target_abs "$1")" || return 1
+  b="$(abs_path_norm "$2")" || return 1
+  [ "$a" = "$b" ]
 }
 
 same_managed_path() {
@@ -285,11 +329,13 @@ install_runtime_hooks() {
   fi
 }
 
-install_work_start_skill() {
-  runtime="$1"
-  dest="$2"
-  source="$(resolve_skill_source work-start 2>/dev/null)" || source=""
-  label="$runtime work-start skill"
+# 저장소 Skill 하나를 런타임 Skill 경로에 개별 링크한다(work-start, work-assignment 공용). 기존 파일은 덮어쓰지 않는다.
+install_repo_skill_link() {
+  skill="$1"
+  runtime="$2"
+  dest="$3"
+  source="$(resolve_skill_source "$skill" 2>/dev/null)" || source=""
+  label="$runtime $skill skill"
   if [ ! -f "$source/SKILL.md" ]; then
     say "incomplete: $label source missing or not resolvable by skill-discovery"
     INSTALL_FAILURE=1
@@ -299,7 +345,7 @@ install_work_start_skill() {
     say "ok: $label already managed"
     return 0
   fi
-  if is_stale_source_link "$dest" work-start "$source"; then
+  if is_stale_source_link "$dest" "$skill" "$source"; then
     say "stale-source: $label was $(readlink "$dest") (old flat path; skill now at $source)"
     say "      preserving it; remove the old link intentionally, then re-run install"
     INSTALL_FAILURE=1
@@ -517,7 +563,7 @@ skill_link_state() {
   skill_id="$2"
   source="$3"
   if [ -L "$dest" ]; then
-    if [ -n "$source" ] && [ "$(readlink "$dest")" = "$source" ]; then
+    if [ -n "$source" ] && same_link_target "$dest" "$source"; then
       printf '%s\n' "ready"
     elif is_stale_source_link "$dest" "$skill_id" "$source"; then
       printf '%s\n' "stale-source"
@@ -631,8 +677,10 @@ install_shared() {
   safe_link "$REPO/scripts/harness-event.mjs" "$LOCAL_BIN/harness-event" "harness-event"
   install_runtime_hooks claude "$REPO/claude/settings.json" "$CLAUDE_DIR/settings.json" "Claude managed hooks"
   install_runtime_hooks codex "$REPO/codex/hooks.json" "$CODEX_DIR/hooks.json" "Codex managed hooks"
-  install_work_start_skill Claude "$CLAUDE_DIR/skills/work-start"
-  install_work_start_skill Codex "$AGENT_DIR/skills/work-start"
+  install_repo_skill_link work-start Claude "$CLAUDE_DIR/skills/work-start"
+  install_repo_skill_link work-start Codex "$AGENT_DIR/skills/work-start"
+  install_repo_skill_link work-assignment Claude "$CLAUDE_DIR/skills/work-assignment"
+  install_repo_skill_link work-assignment Codex "$AGENT_DIR/skills/work-assignment"
   safe_link "$REPO/claude/agents" "$CLAUDE_DIR/agents" "Claude shared agents"
   install_git_hook
 
@@ -976,12 +1024,391 @@ install_dev_main_flow() {
   fi
 }
 
+# ---- Owner 프로필 (RPL-205): 명시 옵트인 전용 ----
+# 기본 install-shared 경로는 이 함수들을 호출하지 않는다. 기존 사용자 경로는 기본적으로 건드리지 않는다.
+# 규칙: absent만 새로 링크. 같은 Source 심링크는 unchanged. 그 밖(실제 디렉터리·파일·다른 심링크)은 CONFLICT로 보고하고 보존.
+#       FORCE=1 은 "심링크"만 교체한다(실제 디렉터리·파일은 절대 지우지 않는다).
+
+# 원자적 rename(mv -T)과 ln -T 가 실제로 동작하는지 한 번 확인한다(OS 이름으로 추측하지 않는다). 결과는 캐시한다.
+owner_atomic_ok() {
+  if [ -z "$_owner_atomic_cache" ]; then
+    _owner_atomic_cache=0
+    pd="$(mktemp -d "${TMPDIR:-/tmp}/oh-my-ai-probe.XXXXXX" 2>/dev/null)" || pd=""
+    if [ -n "$pd" ]; then
+      : > "$pd/a"
+      if mv -T "$pd/a" "$pd/b" 2>/dev/null && ln -sT "$pd/b" "$pd/c" 2>/dev/null; then
+        _owner_atomic_cache=1
+      fi
+      rm -f -- "$pd/a" "$pd/b" "$pd/c"
+      rmdir -- "$pd" 2>/dev/null || true
+    fi
+  fi
+  [ "$_owner_atomic_cache" = "1" ]
+}
+
+# 없던 이름(dest)에 심링크를 만든다. 기존 dest 는 따라가지 않는다(원자 지원: ln -sT, 그 밖: ln -sn 후 owner_create_link 가 검증).
+owner_ln_new() {
+  if owner_atomic_ok; then
+    ln -sT "$1" "$2" 2>/dev/null
+  else
+    ln -sn "$1" "$2" 2>/dev/null
+  fi
+}
+
+# 없던 dest 에 링크를 만든 뒤 dest 자체가 기대 대상을 가리키는지 확인한다.
+# rc 0: 성공 · rc 2: 그 사이 dest 에 다른 것이 생겨 보존(CONFLICT) · rc 1: 실패
+owner_create_link() {
+  src="$1"
+  dest="$2"
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    return 2
+  fi
+  if ! owner_ln_new "$src" "$dest"; then
+    if [ -e "$dest" ] || [ -L "$dest" ]; then return 2; fi
+    return 1
+  fi
+  if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$src" ]; then
+    return 0
+  fi
+  # dest 가 디렉터리로 끼어들어 링크가 그 안에 생긴 경우: 우리가 만든 링크만 지운다(심링크 검증 후).
+  stray="$dest/$(basename "$src")"
+  if [ -d "$dest" ] && [ ! -L "$dest" ] && [ -L "$stray" ] && [ "$(readlink "$stray")" = "$src" ]; then
+    rm -- "$stray"
+  fi
+  return 2
+}
+
+# 기존 심링크를 교체한다(FORCE). 실제 파일·디렉터리는 지우지 않는다.
+# 원자적 rename(mv -T)을 쓸 수 없는 환경이면 교체하지 않는다(rc 3). ln -sfn 같은 비원자 대체는 쓰지 않는다.
+# 지원 환경: 새 링크를 임시 이름으로 만들고, dest 를 bak 으로 rename(옮기기만 함)한다.
+#      bak 이 심링크였으면 tmp 를 dest 로 no-clobber rename 하고 bak(옛 심링크)만 지운다.
+#      bak 이 심링크가 아니었으면(점검 후 실제 파일이 끼어든 경쟁) 제자리로 되돌리고 tmp 만 지운다.
+# rc 0: 교체 성공 · rc 2: 보존(CONFLICT) · rc 3: 이 환경에서 FORCE 미지원 · rc 1: 실패
+owner_replace_symlink() {
+  src="$1"
+  dest="$2"
+  if ! owner_atomic_ok; then
+    return 3
+  fi
+  tmp="$dest.tmp.$$"
+  bak="$dest.bak.$$"
+  owner_ln_new "$src" "$tmp" || return 1
+  if ! mv -T "$dest" "$bak" 2>/dev/null; then
+    rm -- "$tmp"
+    return 2
+  fi
+  if [ -L "$bak" ]; then
+    if mv -nT "$tmp" "$dest" 2>/dev/null && [ -L "$dest" ] && [ "$(readlink "$dest")" = "$src" ]; then
+      rm -- "$bak"
+      return 0
+    fi
+    rm -- "$tmp"
+    say "  previous symlink kept at $bak (dest changed during replacement)"
+    return 2
+  fi
+  # 점검 후 실제 파일·디렉터리가 끼어든 경쟁: 덮어쓰지 않고 제자리로 되돌린다.
+  if ! mv -nT "$bak" "$dest" 2>/dev/null; then
+    say "  replaced content kept at $bak (dest reappeared during replacement)"
+  fi
+  rm -- "$tmp"
+  return 2
+}
+
+owner_root_check() {
+  label="$1"
+  root="$2"
+  if [ -L "$root" ]; then
+    say "FAIL: $label skills root is a symlink ($root -> $(readlink "$root")); not linked (remove that link yourself, then re-run)"
+    return 1
+  fi
+  if [ -e "$root" ] && [ ! -d "$root" ]; then
+    say "FAIL: $label skills root is not a directory ($root)"
+    return 1
+  fi
+  owner_root_path_check "$label" "$root" || return 1
+  return 0
+}
+
+# 절대 경로의 . 과 .. 을 문자열로 정리한다. 존재하지 않는 구간에는 심링크가 없어 문자열 정리가 커널 해석과 같다.
+owner_lexical_path() {
+  p="$1"
+  case "$p" in
+    /*) ;;
+    *) p="$PWD/$p" ;;
+  esac
+  out=""
+  old_ifs="$IFS"
+  IFS=/
+  set -f
+  for seg in $p; do
+    case "$seg" in
+      ""|.) ;;
+      ..) out="${out%/*}" ;;
+      *) out="$out/$seg" ;;
+    esac
+  done
+  set +f
+  IFS="$old_ifs"
+  [ -n "$out" ] || out="/"
+  printf '%s\n' "$out"
+}
+
+# 실제 경로: 원본 경로에서 존재하는 가장 가까운 디렉터리를 cd -P 로 풀고(커널과 같은 심링크 해석), 나머지는 정리해 붙인다.
+owner_realpath() {
+  p="$1"
+  case "$p" in
+    /*) ;;
+    *) p="$PWD/$p" ;;
+  esac
+  rest=""
+  while [ ! -d "$p" ] && [ "$p" != "/" ]; do
+    rest="/$(basename "$p")$rest"
+    p="$(dirname "$p")"
+  done
+  base="$(cd -P "$p" 2>/dev/null && pwd -P)" || return 1
+  full="${base%/}$rest"
+  [ -n "$full" ] || full="/"
+  owner_lexical_path "$full"
+}
+
+# 실제 경로 기준 가드(설치·DRY_RUN 공통). 부모 심링크 탈출과 / 프로필 경로를 막는다.
+# 거부: 실제 경로가 / 또는 /skills, 또는 실제 HOME 밖. HOME 밖은 OWNER_SKILLS_ALLOW_OUTSIDE_HOME=1 일 때만 허용한다.
+owner_root_path_check() {
+  label="$1"
+  root="$2"
+  real="$(owner_realpath "$root")" || { say "FAIL: $label skills root cannot be resolved ($root)"; return 1; }
+  case "$real" in
+    /|/skills)
+      say "FAIL: $label skills root resolves to $real; refusing (check CLAUDE_DIR/AGENT_DIR)"
+      return 1
+      ;;
+  esac
+  if [ "${OWNER_SKILLS_ALLOW_OUTSIDE_HOME:-0}" != "1" ]; then
+    home_real="$(owner_realpath "$HOME")" || home_real=""
+    if [ -z "$home_real" ] || [ "$home_real" = "/" ]; then
+      say "FAIL: HOME resolves to '${home_real:-?}'; refusing to link Owner skills"
+      return 1
+    fi
+    case "$real" in
+      "$home_real"/*) ;;
+      *)
+        say "FAIL: $label skills root resolves outside HOME ($real); refusing (set OWNER_SKILLS_ALLOW_OUTSIDE_HOME=1 to allow)"
+        return 1
+        ;;
+    esac
+  fi
+  # 없는 경로에 '..' 이 있으면 문자열 정리 결과가 mkdir 후 커널 해석과 달라질 수 있다(뒤의 심링크를 건너뜀). 그런 경로는 만들지 않고 거부한다.
+  case "$root" in
+    */../*|*/..|../*|..)
+      if [ ! -e "$root" ]; then
+        say "FAIL: $label skills root contains '..' under a missing directory ($root); refusing (use a path without '..')"
+        return 1
+      fi
+      ;;
+  esac
+  return 0
+}
+
+owner_link_one() {
+  runtime="$1"
+  root="$2"
+  skill_id="$3"
+  dest="$root/$skill_id"
+  source_dir="$(resolve_skill_source "$skill_id" 2>/dev/null)" || source_dir=""
+  if [ -z "$source_dir" ] || [ ! -f "$source_dir/SKILL.md" ]; then
+    say "FAIL: $runtime $skill_id source is not resolvable (run: node scripts/lib/skill-discovery.mjs --check)"
+    OWNER_FAILED=$((OWNER_FAILED + 1))
+    return 0
+  fi
+  state="$(skill_link_state "$dest" "$skill_id" "$source_dir")"
+  if [ "$runtime" = "Codex" ] && codex_policy_gap "$source_dir"; then
+    if [ "$state" = "absent" ]; then
+      OWNER_SKIPPED=$((OWNER_SKIPPED + 1))
+      say "skip: Codex $skill_id not linked (disable-model-invocation without agents/openai.yaml allow_implicit_invocation: false; Codex would invoke it implicitly)"
+    else
+      OWNER_FAILED=$((OWNER_FAILED + 1))
+      say "FAIL: Codex $skill_id has $state at $dest and lacks an explicit-only policy file (preserved)"
+    fi
+    return 0
+  fi
+  case "$state" in
+    ready)
+      OWNER_UNCHANGED=$((OWNER_UNCHANGED + 1))
+      say "unchanged: $runtime $skill_id already linked"
+      ;;
+    absent)
+      if [ "$DRY_RUN" -eq 1 ]; then
+        OWNER_PLANNED=$((OWNER_PLANNED + 1))
+        say "plan: $runtime $skill_id  $dest -> $source_dir"
+      else
+        # root 를 만든 뒤 실제 경로(cd -P)를 다시 풀고 HOME 경계를 재검사한다. 검사한 실제 경로에만 링크를 만든다.
+        st=0
+        if mkdir -p "$root" && real_root="$(cd -P "$root" && pwd -P)" && owner_root_path_check "$runtime" "$real_root"; then
+          owner_create_link "$source_dir" "$real_root/$skill_id" || st=$?
+        else
+          st=1
+        fi
+        case "$st" in
+          0)
+            OWNER_LINKED=$((OWNER_LINKED + 1))
+            say "linked: $runtime $skill_id -> $source_dir"
+            ;;
+          2)
+            OWNER_CONFLICT=$((OWNER_CONFLICT + 1))
+            say "CONFLICT: $runtime $skill_id appeared at $dest during install; preserved (never replaced)"
+            ;;
+          *)
+            OWNER_FAILED=$((OWNER_FAILED + 1))
+            say "FAIL: $runtime $skill_id link could not be created or verified ($dest)"
+            ;;
+        esac
+      fi
+      ;;
+    *)
+      if [ -L "$dest" ] && [ "$FORCE" -eq 1 ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+          OWNER_PLANNED=$((OWNER_PLANNED + 1))
+          say "plan: $runtime $skill_id replace symlink $(readlink "$dest") -> $source_dir (FORCE=1)"
+        else
+            st=0
+          owner_replace_symlink "$source_dir" "$dest" || st=$?
+          case "$st" in
+            0)
+              OWNER_LINKED=$((OWNER_LINKED + 1))
+              OWNER_FORCED=$((OWNER_FORCED + 1))
+              say "linked (forced): $runtime $skill_id -> $source_dir (replaced symlink)"
+              ;;
+            2)
+              OWNER_CONFLICT=$((OWNER_CONFLICT + 1))
+              say "CONFLICT: $runtime $skill_id changed to a non-symlink during replacement at $dest; preserved"
+              ;;
+            3)
+              OWNER_CONFLICT=$((OWNER_CONFLICT + 1))
+              say "CONFLICT: $runtime $skill_id FORCE unsupported on this platform (no atomic rename); symlink at $dest preserved"
+              ;;
+            *)
+              OWNER_FAILED=$((OWNER_FAILED + 1))
+              say "FAIL: $runtime $skill_id could not replace symlink at $dest"
+              ;;
+          esac
+        fi
+      elif [ -L "$dest" ]; then
+        OWNER_CONFLICT=$((OWNER_CONFLICT + 1))
+        say "CONFLICT: $runtime $skill_id is a symlink to $(readlink "$dest") ($state); preserved. Re-run with --force (FORCE=1) to replace symlinks only"
+      else
+        OWNER_CONFLICT=$((OWNER_CONFLICT + 1))
+        say "CONFLICT: $runtime $skill_id exists as a real $( [ -d "$dest" ] && echo directory || echo file ) at $dest; preserved (never replaced)"
+      fi
+      ;;
+  esac
+  return 0
+}
+
+install_owner_skills() {
+  say "=== oh-my-ai install-owner-skills (Owner profile, explicit opt-in; links only) ==="
+  say "Targets: Claude $CLAUDE_DIR/skills, Codex $AGENT_DIR/skills"
+  say "Existing real directories/files are never overwritten. FORCE=1 (--force) replaces conflicting symlinks only."
+  if ! skill_names="$(repo_skill_names 2>/dev/null)" || [ -z "$skill_names" ]; then
+    say "FAIL: skill discovery failed or found no skills (run: node scripts/lib/skill-discovery.mjs --check)"
+    return 1
+  fi
+  claude_root="$CLAUDE_DIR/skills"
+  codex_root="$AGENT_DIR/skills"
+  claude_blocked=0
+  codex_blocked=0
+  owner_root_check Claude "$claude_root" || claude_blocked=1
+  owner_root_check Codex "$codex_root" || codex_blocked=1
+  count=0
+  while IFS= read -r skill_id; do
+    [ -n "$skill_id" ] || continue
+    count=$((count + 1))
+    if [ "$claude_blocked" -eq 0 ]; then owner_link_one Claude "$claude_root" "$skill_id"; fi
+    if [ "$codex_blocked" -eq 0 ]; then owner_link_one Codex "$codex_root" "$skill_id"; fi
+  done <<OWNER_IDS
+$skill_names
+OWNER_IDS
+  if [ "$claude_blocked" -eq 1 ] || [ "$codex_blocked" -eq 1 ]; then
+    OWNER_FAILED=$((OWNER_FAILED + 1))
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    say "OWNER-SKILL-LINKS (dry-run): skills=$count planned=$OWNER_PLANNED unchanged=$OWNER_UNCHANGED conflict=$OWNER_CONFLICT skipped=$OWNER_SKIPPED failed=$OWNER_FAILED"
+    say "=== dry-run complete: no directories or links were created ==="
+  else
+    say "OWNER-SKILL-LINKS: skills=$count linked=$OWNER_LINKED (forced=$OWNER_FORCED) unchanged=$OWNER_UNCHANGED conflict=$OWNER_CONFLICT skipped=$OWNER_SKIPPED failed=$OWNER_FAILED"
+  fi
+  say "Native Skill loading/invocation: NOT_RUN (filesystem links do not prove runtime discovery or execution)"
+  if [ "$OWNER_CONFLICT" -gt 0 ] || [ "$OWNER_FAILED" -gt 0 ]; then
+    # CONTINUE_ON_CONFLICT=1: 충돌만 있을 때 exit 0 (클라우드 setup script용). CONFLICT 줄은 그대로 출력한다. FAIL 이 있으면 항상 1.
+    if [ "$OWNER_FAILED" -eq 0 ] && [ "${CONTINUE_ON_CONFLICT:-0}" = "1" ]; then
+      say "=== conflicts preserved; CONTINUE_ON_CONFLICT=1 so exit 0 (review the CONFLICT lines above) ==="
+      return 0
+    fi
+    say "=== incomplete: conflicting paths were preserved; all other links were processed ==="
+    return 1
+  fi
+  return 0
+}
+
+# 읽기 전용. Owner 필수 Skill이 Claude·Codex 양쪽에 Source 그대로 연결돼 있는지 본다.
+# 기본은 경고만(exit 0). --strict 이면 하나라도 빠지면 exit 1.
+doctor_owner_skills() {
+  owner_missing=0
+  owner_ready=0
+  owner_total=0
+  say "=== owner skill links (read-only) ==="
+  for runtime_pair in "Claude:$CLAUDE_DIR/skills" "Codex:$AGENT_DIR/skills"; do
+    runtime="${runtime_pair%%:*}"
+    root="${runtime_pair#*:}"
+    say "$runtime root: $root"
+    for skill_id in $OWNER_REQUIRED_SKILLS; do
+      owner_total=$((owner_total + 1))
+      source_dir="$(resolve_skill_source "$skill_id" 2>/dev/null)" || source_dir=""
+      if [ -z "$source_dir" ] || [ ! -f "$source_dir/SKILL.md" ]; then
+        owner_missing=$((owner_missing + 1))
+        say "  MISSING-SOURCE: $runtime $skill_id (not in skills/; restore it from the repo)"
+        continue
+      fi
+      state="$(skill_link_state "$root/$skill_id" "$skill_id" "$source_dir")"
+      if [ "$state" = "ready" ]; then
+        owner_ready=$((owner_ready + 1))
+        say "  ok: $runtime $skill_id"
+      elif [ "$state" = "absent" ]; then
+        owner_missing=$((owner_missing + 1))
+        say "  MISSING: $runtime $skill_id (run: make install-owner-skills)"
+      else
+        owner_missing=$((owner_missing + 1))
+        say "  NOT-READY: $runtime $skill_id ($state at $root/$skill_id; preserved)"
+      fi
+    done
+  done
+  say "OWNER-SKILL-DOCTOR: required=$owner_total ready=$owner_ready not-ready=$owner_missing"
+  if [ "$owner_missing" -gt 0 ]; then
+    if [ "$STRICT" -eq 1 ]; then
+      say "FAIL: required Owner skills are missing or not ready (--strict)"
+      return 1
+    fi
+    say "WARN: required Owner skills are missing or not ready (exit 0 without --strict)"
+  fi
+  return 0
+}
+
+# PROFILE 이름은 profiles/ 아래의 평범한 이름이어야 한다. "/", ".", "..", 경로 조각은 DRY_RUN 에서도 거부한다.
+validate_profile_name() {
+  case "$1" in
+    ""|.|..|*/*)
+      echo "invalid PROFILE name: '$1' (use a plain name without '/', not '.' or '..')" >&2
+      exit 2
+      ;;
+  esac
+}
+
 init_profile() {
   if [ -z "$PROFILE_NAME" ]; then
     echo "PROFILE is required for init-profile" >&2
     usage >&2
     exit 2
   fi
+  validate_profile_name "$PROFILE_NAME"
   dest_dir="$REPO/profiles/local/$PROFILE_NAME"
   if [ -d "$dest_dir" ]; then
     say "skip: profiles/local/$PROFILE_NAME already exists — not overwriting"
@@ -1040,6 +1467,7 @@ install_profile() {
     usage >&2
     exit 2
   fi
+  validate_profile_name "$PROFILE_NAME"
   profile_dir="$REPO/profiles/local/$PROFILE_NAME"
   if [ ! -d "$profile_dir" ]; then
     profile_dir="$REPO/profiles/$PROFILE_NAME"
@@ -1091,6 +1519,8 @@ case "$MODE" in
   install-shared) install_shared ;;
   install-core) install_core_skills ;;
   install-dev-main-flow) install_dev_main_flow ;;
+  install-owner-skills) install_owner_skills ;;
+  doctor-owner-skills) doctor_owner_skills ;;
   init-profile) init_profile ;;
   install-profile) install_profile ;;
   *) echo "invalid mode: $MODE" >&2; exit 2 ;;

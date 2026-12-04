@@ -176,8 +176,12 @@ branch: <현재 브랜치>
 7. Durable Context 저장이 성공한 뒤에만 Guard 상태를 해결:
 
 ```bash
-oh-my-ai context-checkpoint resolve checkpointed \
-  --promotion-source context-checkpoint-<YYYYMMDD>-<short-slug>
+BASE_REF=refs/remotes/origin/master
+printf '{"base":"%s","head":"%s","tree":"%s"}\n' \
+  "$(git rev-parse "$BASE_REF")" "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" \
+  | oh-my-ai context-checkpoint resolve checkpointed \
+    --promotion-source context-checkpoint-<YYYYMMDD>-<short-slug> \
+    --evidence-stdin --base-ref "$BASE_REF"
 ```
 
 `promotion-source`는 절대 경로, URL, Secret·Token·Credential이 아닌 opaque local identifier
@@ -187,6 +191,20 @@ Guard 상태를 unresolved로 유지한다.
 `CONTEXT CHECKPOINT`는 장기 맥락 갱신이며 Worker 실행 지시문이 아니다. 현재 Task를 다음 Worker Session에 전달해야 하면 최신 Context를 준비한 뒤 `handoff-prompt`로 Structured Handoff Candidate를 별도 생성한다.
 
 세션 간 전달 시에는 결정·현재 상태·다음 행동에 각각 원본 경로와 revision 또는 관측 시각을 연결한다. 다음 세션은 원본과 현재 업무 상태를 확인해 내용을 이어받는다. 결정의 소유자나 적용 범위를 확인하지 못한 항목은 미확인으로 표시한다. 유효한 기록이 상충하면 선택한 값으로 덮지 말고 근거와 새 판단이 필요한 지점을 남긴다.
+
+고정 Git 근거를 재사용하기 전 기존 체크포인트의 `base`, `head`, `tree` 전체 SHA를 담은 JSON을 다음 읽기 전용 사전 점검에 전달할 수 있다. `--base-ref`에는 현재 목적에 맞는 로컬 브랜치 또는 원격 추적 ref를 지정한다.
+
+```bash
+oh-my-ai context-checkpoint handoff-preflight --recorded-source --base-ref refs/remotes/origin/master --json
+```
+
+`LOCAL_SOURCE_MATCH`일 때만 `reuse_eligible: true`다. `NOT_REUSABLE`이면 `reuse_eligible: false`, `allow_handoff: false`, `hard_block: true`가 되어 Handoff가 막히고 해당 근거는 재사용하지 않는다. 재사용 판정(`handoff-preflight`)의 기준값은 마지막 해결 때 기록된 source다. 현재 Git 상태로 기준을 다시 만들지 않는다. `--evidence-stdin`은 호출자의 주장일 뿐이며 기록된 값과 같아야 한다(`evidence_mismatch`). 기록이 없으면 `checkpoint_source_not_recorded`로 재사용을 주장하지 않고 Handoff는 advisory로 유지된다. Source 기록은 `resolve checkpointed|no-update --evidence-stdin --base-ref <local-ref>`로 한다. 근거가 `NOT_REUSABLE`이면 상태 기록 전에 해결을 거부한다(`reason_code: source_evidence_not_reusable`). 근거 옵션을 생략한 해결은 source를 기록하지 않는다.
+
+Git이 일부 경로의 변경을 숨길 수 있는 index 설정(`assume-unchanged`, `skip-worktree`)은 확인 불가로 거부한다. Git 명령이 시간 초과되면 `git_timeout`, 출력 한도를 넘으면 `git_output_limit`, 그 밖의 실패는 `git_unavailable`·`git_failed`로 구분해 보고하며 모두 거부한다. 출력 한도는 64 MiB다.
+
+**검사 범위 밖**: `.gitignore`로 제외된 경로(ignored path)의 변경은 `git status --untracked-files=all`이 보고하지 않으므로 이 검사가 판정하지 않는다. 생성물·캐시처럼 ignore된 파일이 근거 판단에 필요하면 별도로 확인한다.
+
+승인 효력은 항상 `NOT_VERIFIED`이며, 원격 ref의 최신 여부·Writer 소유권·Native Resume/Compact는 별도 확인한다.
 
 예를 들어 승인된 Git 설계의 새 revision에서 완료 기준이 바뀌었지만 Confluence 요약의 최신 읽기 버전에 이전 기준이 남아 있다면, 두 원본의 경로와 revision/버전, 달라진 조건, 담당 Owner를 함께 남긴다. 다음 세션에서는 이를 갱신 후보로 읽는다. 실제 문서 갱신은 대상 문서와 승인 범위를 확인한 뒤 `work-record-sync`의 쓰기 전 재조회와 변경 후 검증 절차를 따른다.
 

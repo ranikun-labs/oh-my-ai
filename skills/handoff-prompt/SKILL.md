@@ -111,8 +111,26 @@ Structured Handoff Candidate를 만들기 전에 Durable Context의 존재와 �
 
 위 Preflight에 따라 Durable Context를 확인한 뒤 CLI로 현재 상태를 직접 확인한다.
 
+재사용 판정은 마지막 Context Checkpoint 해결 때 **기록된** source(base/head/tree)와 현재 Git 상태를 비교한다.
+현재 HEAD나 base로 기준값을 다시 만들어 넣지 않는다. 그렇게 하면 항상 자기 자신과 일치해 판정이 무의미해진다.
+기록된 source가 없으면 `checkpoint_source_not_recorded`로 재사용을 주장하지 않는다(Handoff 자체는 advisory로 계속).
+`BASE_REF`는 이번 Handoff의 실제 base(PR base 등)로 바꾼다. 근거가 재사용 불가면 exit 1이다.
+
 ```bash
-oh-my-ai context-checkpoint handoff-preflight
+BASE_REF=refs/remotes/origin/master
+oh-my-ai context-checkpoint handoff-preflight --recorded-source --base-ref "$BASE_REF"
+```
+
+Source를 기록하는 시점은 사람이 Checkpoint를 해결할 때다. 그 시점의 clean 상태를 검증하고 저장한다.
+
+```bash
+BASE_REF=refs/remotes/origin/master
+printf '{"base":"%s","head":"%s","tree":"%s"}\n' \
+  "$(git rev-parse "$BASE_REF")" "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" \
+  | oh-my-ai context-checkpoint resolve no-update --evidence-stdin --base-ref "$BASE_REF"
+```
+
+```bash
 git remote -v         # remote 확인 (credential 제거)
 git branch            # 현재 브랜치
 git status            # worktree 상태
@@ -134,11 +152,8 @@ Context checkpoint: review_needed / unresolved
 ```
 
 `review_needed` 또는 `unavailable`을 Context 최신·Review 완료로 표현하지 않는다.
-`no_update`는 사용자가 직접 확인한 뒤 다음 명령으로만 해결한다.
-
-```bash
-oh-my-ai context-checkpoint resolve no-update
-```
+`no_update`는 사용자가 직접 확인한 뒤 위의 Source 기록 명령으로만 해결한다. Source 근거 없이 해결하면
+source가 기록되지 않아 이후 Handoff 재사용 판정은 `checkpoint_source_not_recorded`가 된다.
 
 ### 2. 사람이 직접 확인해야 할 항목
 

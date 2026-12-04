@@ -41,10 +41,9 @@ const OBSERVATION_COVERAGES = new Set(["complete", "partial", "unknown"]);
 const HTML_PRE_OPEN = /^<pre(?=[ \t/>])[^>]*>/iu;
 const HTML_BLOCK_TAG = /^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|source|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=[ \t/>]|$)/iu;
 const HTML_TAG_NAME = "[A-Za-z][A-Za-z0-9-]*";
-const HTML_ATTRIBUTE = "[ \\t]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \\t]*=[ \\t]*(?:\"[^\"]*\"|'[^']*'|[^ \\t\"'=<>`]+))?";
+const HTML_ATTRIBUTE = "[ \\t]+[^\\s\"'<>/=]+(?:[ \\t]*=[ \\t]*(?:\"[^\"]*\"|'[^']*'|[^ \\t\"'=<>`]+))?";
 const HTML_TAG = `(?:</${HTML_TAG_NAME}[ \\t]*>|<${HTML_TAG_NAME}(?:${HTML_ATTRIBUTE})*[ \\t]*/?>)`;
 const STANDALONE_HTML_TAG = new RegExp(`^ {0,3}${HTML_TAG}[ \\t]*$`, "u");
-const HTML_TAGS_WITHOUT_TEXT = new RegExp(`^(?:${HTML_TAG}[ \\t]*)+$`, "u");
 const THEMATIC_BREAK = /^ {0,3}(?:\*(?:[ \t]*\*){2,}|-(?:[ \t]*-){2,}|_(?:[ \t]*_){2,})[ \t]*$/u;
 const SETEXT_UNDERLINE = /^ {0,3}(=+|-+)[ \t]*$/u;
 const BLOCK_QUOTE_MARKER = /^ {0,3}>[ \t]?/u;
@@ -306,11 +305,14 @@ function findClosingBacktickRun(lines, startLine, startColumn, runLength, listIn
 
 function findHtmlPreCloseOutsideComment(line, insideHtmlComment) {
   let cursor = 0;
-  let hasContent = false;
+  // Raw pre text outside comments and wrapper tags. Only its visible text counts,
+  // so "<pre><br></pre>" is structure and not evidence.
+  let content = "";
+  const hasContent = () => isVisibleCharacter(visibleTextOf(content));
   while (cursor < line.length) {
     if (insideHtmlComment) {
       const closeComment = line.indexOf("-->", cursor);
-      if (closeComment === -1) return { end: null, insideHtmlComment: true, hasContent };
+      if (closeComment === -1) return { end: null, insideHtmlComment: true, hasContent: hasContent() };
       insideHtmlComment = false;
       cursor = closeComment + 3;
       continue;
@@ -323,11 +325,17 @@ function findHtmlPreCloseOutsideComment(line, insideHtmlComment) {
     }
 
     const closePre = /^<\/pre\s*>/i.exec(line.slice(cursor));
-    if (closePre) return { end: cursor + closePre[0].length, insideHtmlComment: false, hasContent };
-    if (!hasContent && /\S/u.test(line[cursor])) hasContent = true;
+    if (closePre) return { end: cursor + closePre[0].length, insideHtmlComment: false, hasContent: hasContent() };
+    // <pre>/<code> wrapper tags carry no evidence by themselves.
+    const wrapperTag = /^<(?:pre|\/?code)(?:[ \t]+[^<>\n]*)?>/iu.exec(line.slice(cursor));
+    if (wrapperTag) {
+      cursor += wrapperTag[0].length;
+      continue;
+    }
+    content += line[cursor];
     cursor += 1;
   }
-  return { end: null, insideHtmlComment, hasContent };
+  return { end: null, insideHtmlComment, hasContent: hasContent() };
 }
 
 function visibleMarkdownLines(markdown, statusEvidenceOnly = false, onOpaqueEvidence, classifyProse = false, linkReferences) {
@@ -374,6 +382,13 @@ function visibleMarkdownLines(markdown, statusEvidenceOnly = false, onOpaqueEvid
         if (rawHtmlBlock.endPattern.test(line)) rawHtmlBlock = null;
         continue;
       } else if (hasContent) {
+        // Evidence reader only: a plain HTML block body is visible text, so
+        // "<div>\nTests passed\n</div>" is evidence. Comments and hidden elements are
+        // removed by visibleTextOf over the whole block, so text after a comment stays
+        // visible. Heading lines stay non-evidence.
+        if (onOpaqueEvidence) {
+          visibleLines.push({ text: line, lineIndex, atxHeading: isAtxHeadingLine(line) });
+        }
         continue;
       } else {
         rawHtmlBlock = null;
@@ -637,7 +652,7 @@ function visibleMarkdownLines(markdown, statusEvidenceOnly = false, onOpaqueEvid
       const visibleItem = listItem && readListContext(visibleBlock, listIndent, true, sourceLines[lineIndex + 1]);
       const visibleLeaf = readContainerLeaf(visibleBlock, listIndent, visibleItem, sourceLines[lineIndex + 1]).text.trim();
       quoteParagraphOpen = isQuoted && !blankOrBlock && !startsComment && !inQuotedHtmlBlock && visibleLeaf.length > 0;
-      isProse = !blankOrBlock && !isQuoted && visibleLeaf.length > 0 && !HTML_TAGS_WITHOUT_TEXT.test(visibleLeaf);
+      isProse = !blankOrBlock && !isQuoted && visibleLeaf.length > 0 && hasVisibleText(stripHtmlTokens(visibleLeaf));
     }
     const hasTopLevelParagraphText = !blankOrBlock && !listItem && listIndent === 0
       && line === sourceLine && quoteDepth === 0 && !insideHtmlComment && htmlPreListIndent === null;
@@ -680,13 +695,220 @@ function visibleMarkdownLines(markdown, statusEvidenceOnly = false, onOpaqueEvid
 export function readMarkdownEvidence(markdown, { proseOnly = false } = {}) {
   let hasOpaqueEvidence = false;
   const lines = visibleMarkdownLines(markdown, true, () => { hasOpaqueEvidence = true; }, proseOnly);
-  const emptyContainer = /^(?:>[ \t]*|(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$))*$/u;
-  const text = lines
-    .filter((line) => !line.heading && !line.atxHeading && !emptyContainer.test(line.text.trim())
-      && (!proseOnly || line.isProse))
-    .map((line) => line.text)
+  // Strip list/quote markers so an empty container or bare rule is not evidence.
+  const container = /^(?:(?:>[ \t]*|(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)))+/u;
+  const thematicBreak = /^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/u;
+  // A link reference definition may carry a title ("...", '...', or (...)).
+  const referenceDefinition = /^\[[^\]\n]+\]:[ \t]*https?:\/\/[^\s<>]+(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?$/iu;
+  // Evidence is visible text. Any HTML tag (wrappers, void elements like <hr>/<br>,
+  // table/row/cell/section tags), comment, or &nbsp; is structure only, so a line
+  // with nothing left after removing them carries no validation content.
+  const candidates = lines
+    .filter((line) => !line.heading && !line.atxHeading && (!proseOnly || line.isProse))
+    .map((line) => line.text.trim())
+    .filter((line) => !thematicBreak.test(line))
+    .map((line) => line.replace(container, "").trim());
+  // Evidence text is the normalized visible text, not the raw markup.
+  const visible = visibleTextByLine(candidates);
+  const text = visible
+    .map((line, index) => ({ line: line.trim(), source: candidates[index] }))
+    .filter(({ line, source }) => source && !thematicBreak.test(source)
+      && !referenceDefinition.test(source) && isVisibleCharacter(line))
+    .map(({ line }) => line)
     .join("\n");
   return { text, hasOpaqueEvidence };
+}
+
+// The single definition of "visible text" for evidence (advisory, not a security boundary).
+// visibleTextOf normalizes HTML: comments, then hidden elements, then tags (text kept, attribute
+// values never counted), then character references. Only the text that remains can be evidence.
+// A character counts as visible if it is a letter, number, symbol, or punctuation mark.
+// Whitespace, format characters (ZWSP, ZWNJ, BOM), and controls are invisible.
+// Whitespace and invisible format characters are removed before the check, so entities that decode
+// to them (ZeroWidthSpace, nbsp, ...) leave nothing visible.
+const INVISIBLE_CHARACTERS = /[\s ­​-‍⁠﻿⁢-⁤]/gu;
+function isVisibleCharacter(text) {
+  return /[\p{L}\p{N}\p{S}\p{P}]/u.test(text.replace(INVISIBLE_CHARACTERS, ""));
+}
+
+function hasVisibleText(text) {
+  return isVisibleCharacter(visibleTextOf(text));
+}
+
+// Comments and hidden elements are replaced by their newlines, so line counts never change.
+// Inline code spans are literal Markdown text, so "`<reason ...>`" is not an HTML tag. Each span
+// is protected while HTML is normalized, then restored unchanged (its line breaks become spaces).
+const INLINE_CODE_SPAN = /(`+)([\s\S]*?[^`])\1(?!`)/gu;
+const PROTECTED_SPAN = /(\d+)/gu;
+
+function visibleTextOf(html) {
+  const spans = [];
+  const protectedHtml = String(html).replace(INLINE_CODE_SPAN, (span) => {
+    spans.push(span.replace(/\n/gu, " "));
+    return `${spans.length - 1}${keepLineBreaks(span)}`;
+  });
+  const withoutComments = protectedHtml.replace(/<!--[\s\S]*?-->/gu, keepLineBreaks);
+  const withoutHidden = removeHiddenElements(withoutComments);
+  const normalized = decodeHtmlCharacterReferences(stripHtmlTokens(withoutHidden));
+  return normalized.replace(PROTECTED_SPAN, (marker, index) => spans[Number(index)]);
+}
+
+function keepLineBreaks(token) {
+  return token.replace(/[^\n]/gu, "");
+}
+
+// Named references the evidence checks can meet. An unknown name is not decoded: it stays
+// literal text, so it is not rejected and counts as visible text.
+const NAMED_CHARACTER_REFERENCES = new Map([
+  ["amp", "&"], ["lt", "<"], ["gt", ">"], ["quot", "\""], ["apos", "'"],
+  ["nbsp", "\u00A0"], ["ensp", "\u2002"], ["emsp", "\u2003"], ["thinsp", "\u2009"],
+  ["zwnj", "\u200C"], ["zwj", "\u200D"],
+  ["ZeroWidthSpace", "\u200B"], ["ZeroWidthNonJoiner", "\u200C"], ["ZeroWidthJoiner", "\u200D"],
+  ["NoBreak", "\u2060"], ["NonBreakingSpace", "\u00A0"], ["shy", "\u00AD"],
+  ["InvisibleTimes", "\u2062"], ["InvisibleComma", "\u2063"], ["InvisiblePlus", "\u2064"],
+  ["ThinSpace", "\u2009"], ["hairsp", "\u200A"], ["MediumSpace", "\u205F"],
+  ["Tab", "\t"], ["NewLine", "\n"],
+  ["copy", "\u00A9"], ["reg", "\u00AE"], ["trade", "\u2122"], ["check", "\u2713"], ["cross", "\u2717"],
+  ["times", "\u00D7"], ["middot", "\u00B7"], ["bull", "\u2022"], ["hellip", "\u2026"],
+  ["ndash", "\u2013"], ["mdash", "\u2014"], ["lsquo", "\u2018"], ["rsquo", "\u2019"],
+  ["ldquo", "\u201C"], ["rdquo", "\u201D"], ["larr", "\u2190"], ["rarr", "\u2192"],
+]);
+
+// Decodes named, decimal, and hex references in one pass, so "&amp;#x2003;" stays literal text.
+// A reference needs its ';' (CommonMark). Numeric code points outside Unicode scalar values decode
+// to nothing. A decoded line break becomes a space so line counts stay aligned.
+function decodeHtmlCharacterReferences(text) {
+  return text.replace(/&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([A-Za-z][A-Za-z0-9]*));/gu, (match, decimal, hex, name) => {
+    if (name !== undefined) {
+      const named = NAMED_CHARACTER_REFERENCES.get(name);
+      return named === undefined ? match : named.replace(/[\r\n]/gu, " ");
+    }
+    const codePoint = decimal !== undefined ? Number.parseInt(decimal, 10) : Number.parseInt(hex, 16);
+    const isScalarValue = codePoint > 0 && codePoint <= 0x10FFFF && (codePoint < 0xD800 || codePoint > 0xDFFF);
+    if (!isScalarValue) return "";
+    const decoded = String.fromCodePoint(codePoint);
+    return /[\r\n]/u.test(decoded) ? " " : decoded;
+  });
+}
+
+// Hidden elements: the `hidden` attribute, or inline style display:none / visibility:hidden.
+// Their content is removed too. The match is non-greedy to the first closing tag of the same
+// name, so nested same-name tags are out of scope for this advisory checker. A hidden tag with
+// no closing tag removes only itself.
+const HIDDEN_CANDIDATE_TAG = /<([A-Za-z][A-Za-z0-9-]*)((?:\s+[^\s"'<>\/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*)\s*\/?>/gu;
+const HTML_ATTRIBUTE_PAIR = /\s+([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/gu;
+
+function isHiddenAttributes(attributes) {
+  for (const [, rawName, doubleQuoted, singleQuoted, unquoted] of attributes.matchAll(HTML_ATTRIBUTE_PAIR)) {
+    const name = rawName.toLowerCase();
+    if (name === "hidden") return true;
+    const value = doubleQuoted ?? singleQuoted ?? unquoted ?? "";
+    if (name === "style" && /(?:display\s*:\s*none|visibility\s*:\s*hidden)/iu.test(value)) return true;
+  }
+  return false;
+}
+
+function removeHiddenElements(html) {
+  let out = html;
+  let cursor = 0;
+  for (;;) {
+    HIDDEN_CANDIDATE_TAG.lastIndex = cursor;
+    const open = HIDDEN_CANDIDATE_TAG.exec(out);
+    if (!open) return out;
+    const [openTag, name, attributes] = open;
+    const afterOpen = open.index + openTag.length;
+    if (!isHiddenAttributes(attributes)) {
+      cursor = afterOpen;
+      continue;
+    }
+    const closing = new RegExp(`</${name}\\s*>`, "giu");
+    closing.lastIndex = afterOpen;
+    const close = closing.exec(out);
+    const end = close ? close.index + close[0].length : afterOpen;
+    const removed = keepLineBreaks(out.slice(open.index, end));
+    out = out.slice(0, open.index) + removed + out.slice(end);
+    cursor = open.index + removed.length;
+  }
+}
+
+// Normalizes the whole block at once, so a comment or hidden element can span blank lines.
+// Line count is preserved so the caller can check each original line.
+function visibleTextByLine(lines) {
+  if (lines.length === 0) return [];
+  return visibleTextOf(lines.join("\n")).split("\n");
+}
+
+// A small scanner, not a regex: quoted attribute values may contain '>' and newlines.
+// Token text is replaced by its newlines so line numbers stay aligned.
+function stripHtmlTokens(source) {
+  let out = "";
+  let index = 0;
+  while (index < source.length) {
+    const end = source[index] === "<" ? readHtmlTokenEnd(source, index) : -1;
+    if (end < 0) {
+      out += source[index];
+      index += 1;
+    } else {
+      out += source.slice(index, end).replace(/[^\n]/gu, "");
+      index = end;
+    }
+  }
+  return out;
+}
+
+const HTML_NAME_AT = /[A-Za-z][A-Za-z0-9-]*/yu;
+// Attribute names are any run up to whitespace, '/', '=', quotes, '<' or '>' (non-ASCII included).
+const HTML_ATTRIBUTE_NAME_AT = /[^\s"'<>/=]+/yu;
+const HTML_UNQUOTED_VALUE_AT = /[^\s"'=<>`]+/yu;
+const HTML_AUTOLINK_AT = /<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>/yu;
+const HTML_CLOSING_TAG_AT = /<\/[A-Za-z][A-Za-z0-9-]*[ \t\n\r\f]*>/yu;
+
+function matchAt(pattern, source, index) {
+  pattern.lastIndex = index;
+  const match = pattern.exec(source);
+  return match ? index + match[0].length : -1;
+}
+
+// Returns the index just past an HTML tag or comment starting at `start`, or -1 when the
+// text at `start` is literal text. Incomplete tags are literal, as in CommonMark.
+function readHtmlTokenEnd(source, start) {
+  if (source.startsWith("<!--", start)) {
+    const close = source.indexOf("-->", start + 4);
+    return close < 0 ? -1 : close + 3;
+  }
+  // <scheme:...> is an autolink, which is text, not a tag.
+  if (matchAt(HTML_AUTOLINK_AT, source, start) >= 0) return -1;
+  const closing = matchAt(HTML_CLOSING_TAG_AT, source, start);
+  if (closing >= 0) return closing;
+  let index = matchAt(HTML_NAME_AT, source, start + 1);
+  if (index < 0) return -1;
+  const skipSpace = (position) => {
+    let next = position;
+    while (next < source.length && /[ \t\n\r\f]/u.test(source[next])) next += 1;
+    return next;
+  };
+  for (;;) {
+    const afterSpace = skipSpace(index);
+    if (source[afterSpace] === ">") return afterSpace + 1;
+    if (source[afterSpace] === "/" && source[afterSpace + 1] === ">") return afterSpace + 2;
+    // Attributes need whitespace before them.
+    if (afterSpace === index) return -1;
+    const nameEnd = matchAt(HTML_ATTRIBUTE_NAME_AT, source, afterSpace);
+    if (nameEnd < 0) return -1;
+    index = nameEnd;
+    const equals = skipSpace(index);
+    if (source[equals] !== "=") continue;
+    const valueStart = skipSpace(equals + 1);
+    const quote = source[valueStart];
+    if (quote === "\"" || quote === "'") {
+      const close = source.indexOf(quote, valueStart + 1);
+      if (close < 0) return -1;
+      index = close + 1;
+    } else {
+      index = matchAt(HTML_UNQUOTED_VALUE_AT, source, valueStart);
+      if (index < 0) return -1;
+    }
+  }
 }
 
 export function readTopLevelSectionHeadings(markdown) {
@@ -1092,7 +1314,9 @@ function parseStatusLines(lines) {
     "i"
   );
   const statusPattern = /^(\*{1,3}|_{1,3}|`+)?([A-Z_]+)\1(?:[ \t]*[—-][ \t]*(.*))?[ \t]*$/i;
-  for (const { statusText: line, nestedReportEvidence, referenceLabels } of lines) {
+  for (const { statusText: rawLine, nestedReportEvidence, referenceLabels } of lines) {
+    // Only visible text can carry status or evidence: HTML attributes and hidden elements do not count.
+    const line = visibleTextOf(rawLine);
     const item = MARKDOWN_LIST_ITEM.exec(line);
     // A nested report-field list item can expose a contradiction, but is not
     // standalone evidence for a required status.
@@ -1381,11 +1605,74 @@ function readBoundedUsageInput(filename) {
   return Buffer.concat(chunks, totalBytes).toString("utf8");
 }
 
+// 채팅 F1(30초 안에 파악) 요약 검사: 🔴 막힌 것/Owner 결정이 "없음"이면 막힌 표지가 🔴 밖에 없어야 한다.
+// 막힌 항목을 🟡·⚪에 숨긴 채 "없음"을 쓰는 오표기를 잡는다. 구조 검사일 뿐 사실 진위는 보지 않는다.
+const CHAT_RED_HEADING = /^##[ \t]+🔴/u;
+// "미확인 · 재실행 필요"는 검증이 끝나지 않은 막힘이다(PASS가 붙어도 막힘으로 본다).
+const CHAT_BLOCKER_MARKER = /\bBLOCKED\b|\bblocker\b|블로커|막힘|막힌|\bFAIL(?:ED|URE|S)?\b|\bfail(?:ed|ure)?\b|실패|차단|중단|미확인|재실행\s*필요/iu;
+// "차단 없음", "FAIL 0건", "막힘 없습니다"처럼 막힘이 없다고 쓴 서술은 표지에서 먼저 지운다(오탐 방지).
+const CHAT_NEGATED_BLOCKER = /(?:\bBLOCKED\b|\bblocker\b|블로커|막힘|막힌|\bFAIL(?:ED|URE|S)?\b|\bfail(?:ed|ure)?\b|실패|차단|중단|미확인|재실행\s*필요)\s*(?:은|는|이|가|도)?\s*(?:없음|없다|없습니다|없고|없이|아님|아니다|0\s*건|0개|없는|없어요)/giu;
+
+// "CI 실패 원인 수정 완료 · PASS"처럼 실패를 해결했다는 근거(PASS)가 같은 줄에 있을 때만 해결된 실패로 본다.
+const CHAT_RESOLVED_FAILURE = /(?:\bCI\s*)?(?:실패|FAIL(?:ED|URE|S)?)\s*(?:원인\s*)?(?:은|는|이|가)?\s*(?:수정|해결|복구)\s*(?:완료|됨|했습니다|함)/giu;
+// 굵게·기울임·코드 표시를 걷어낸 뒤 "없음"/"none"인지 본다(예: **없음**).
+const stripChatEmphasis = (text) => String(text).replace(/[*_`]/gu, "").trim();
+// 줄에 막힘 표지가 남는지: 막힘 없음 서술은 먼저 걷고, PASS 근거가 붙은 "수정 완료"만 해결된 실패로 본다.
+function blockerIn(line) {
+  let scanned = String(line).replace(CHAT_NEGATED_BLOCKER, " ");
+  if (/\bPASS\b/u.test(line)) scanned = scanned.replace(CHAT_RESOLVED_FAILURE, " ");
+  return CHAT_BLOCKER_MARKER.test(scanned);
+}
+
+function validateChatSummary(markdown) {
+  const errors = [];
+  const lines = String(markdown).split(/\r?\n/u);
+  const redIndex = lines.findIndex((line) => CHAT_RED_HEADING.test(line));
+  if (redIndex === -1) {
+    errors.push("chat summary must have a 🔴 section (막힌 것/Owner 결정)");
+    return { valid: false, errors, scope: "CHAT_SUMMARY_BLOCKERS" };
+  }
+  let redEnd = lines.length;
+  for (let index = redIndex + 1; index < lines.length; index += 1) {
+    if (/^##[ \t]/u.test(lines[index])) {
+      redEnd = index;
+      break;
+    }
+  }
+  const redBody = lines.slice(redIndex, redEnd);
+  const redHeading = stripChatEmphasis(redBody[0]);
+  const bodyLines = redBody.slice(1);
+  // 🔴을 "없음"이라고 주장하는 신호: 제목이 ": 없음", 본문에 "없음" 한 줄, 또는 본문이 전부 "0개/0건" 안내뿐.
+  // 안내 줄 하나 때문에 주장 자체를 끄면 굵은 **없음**과 CI 실패가 함께 있어도 통과하므로(우회) 신호를 이렇게 넓게 잡는다.
+  const isNoneLine = (line) => /^(?:[-*]\s*)?(?:없음|none)\.?$/iu.test(stripChatEmphasis(line));
+  const isZeroGuidance = (line) => /0\s*(?:개|건)/u.test(line) && !blockerIn(line);
+  const claimsNone =
+    /:\s*(?:없음|none)\s*$/iu.test(redHeading) ||
+    bodyLines.some((line) => isNoneLine(line)) ||
+    bodyLines.every((line) => !stripChatEmphasis(line) || isZeroGuidance(stripChatEmphasis(line)));
+  if (claimsNone) {
+    bodyLines.forEach((line, offset) => {
+      if (blockerIn(line)) {
+        errors.push(`🔴 is 없음 but a blocker sits inside 🔴 (line ${redIndex + 2 + offset}): ${line.trim()} — 없음 표기를 지우고 막힌 항목을 1줄씩 적는다`);
+      }
+    });
+    lines.forEach((line, index) => {
+      if (index >= redIndex && index < redEnd) return;
+      if (blockerIn(line)) {
+        errors.push(`🔴 is 없음 but a blocker is outside 🔴 (line ${index + 1}): ${line.trim()} — 막힌 항목은 🔴에 1줄로 올린다`);
+      }
+    });
+  }
+  return { valid: errors.length === 0, errors, scope: "CHAT_SUMMARY_BLOCKERS" };
+}
+
 function parseCliArguments(args) {
-  const parsed = { file: null, options: {}, aiStatusOnly: false, usageObservation: null };
+  const parsed = { file: null, options: {}, aiStatusOnly: false, chatSummary: false, usageObservation: null };
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
-    if (argument === "--require-ai-status") {
+    if (argument === "--chat-summary") {
+      parsed.chatSummary = true;
+    } else if (argument === "--require-ai-status") {
       parsed.options.requireAiStatus = true;
     } else if (argument === "--ai-status-only") {
       parsed.aiStatusOnly = true;
@@ -1422,6 +1709,13 @@ function parseCliArguments(args) {
   if ((parsed.options.observedParticipants !== undefined || parsed.options.observationCoverage !== undefined)
     && !parsed.options.requireAiStatus) {
     throw new Error("participant options require --require-ai-status or --ai-status-only");
+  }
+  if (parsed.chatSummary) {
+    // 채팅 요약은 전용 검사다. 다른 검사 옵션과 섞으면 일부 검사가 조용히 건너뛰므로 거부한다.
+    if (parsed.aiStatusOnly || parsed.options.requireAiStatus || parsed.options.observedParticipants !== undefined
+      || parsed.options.observationCoverage !== undefined || parsed.usageObservation !== null) {
+      throw new Error("--chat-summary cannot be combined with other check options (--require-ai-status, --ai-status-only, participant options, usage observation)");
+    }
   }
   if (parsed.usageObservation !== null) {
     if (parsed.file !== null || parsed.aiStatusOnly || parsed.options.requireAiStatus
@@ -1475,6 +1769,17 @@ function main() {
   }
 
   const markdown = fs.readFileSync(file, "utf8");
+  if (parsed.chatSummary) {
+    const chat = validateChatSummary(markdown);
+    if (!chat.valid) {
+      for (const error of chat.errors) console.error(`invalid: ${error}`);
+      console.error("advisory_only: chat summary structure only; facts, URLs, SHAs, and review independence are not verified");
+      process.exit(1);
+    }
+    console.log(`f1_chat_summary_blockers_valid: ${file}`);
+    console.log("advisory_only: chat summary structure only; this does not mean the eight-section F1 is valid");
+    return;
+  }
   const result = parsed.aiStatusOnly
     ? validateAiStatus(markdown, parsed.options)
     : validateF1Report(markdown, parsed.options);
@@ -1496,4 +1801,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   main();
 }
 
-export { AI_STATUS_SECTION, REQUIRED_SECTIONS, validateAiStatus, validateF1Report, splitSections };
+export { AI_STATUS_SECTION, REQUIRED_SECTIONS, validateAiStatus, validateF1Report, validateChatSummary, splitSections };

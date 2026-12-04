@@ -1,7 +1,6 @@
 ---
 name: dev-main-flow
-description: When discovered or loaded, a direct bare $dev-main-flow or clear work-with-this-Skill request resumes the caller's existing approved Objective and Checkpoint with existing F4 intent after its gates. Status, design, explanation, and quoted mentions remain read-only.
-disable-model-invocation: true
+description: Use only for development start or resume requests (implementing, modifying, or opening or continuing a PR for an approved Objective). Not for questions, explanations, review-only requests, status checks, docs Q&A, quoted mentions of this Skill, or implementation requests without an approved Objective; those stay read-only. Loading it is not approval to start a long run. Implicit (AI-proposed) invocation is propose-only, asking the Owner first; a long run starts only on explicit invocation. A bare $dev-main-flow resumes the existing approved Checkpoint.
 metadata:
   source: born-here
   summary: 기존 개발 기능·승인·실행·범용 인계·서비스별 보고를 연결하는 임시 진입 안내
@@ -30,6 +29,12 @@ The continuation request does not create or infer a new Goal, Objective, Accepta
 ## Full-wrapper workflow
 
 Apply this ordered workflow only for the direct bare invocation or clear continuation request defined above; status/design/explanation-only requests and quoted mentions remain read-only. Use the Owner's explicit run budget when supplied and 60 minutes by default. Record the selected budget, the actual UTC start and the calculated UTC deadline. Use the time for safe approved work and checkpoint at the deadline unless an earlier stop condition in section 5 applies. Never imply background execution, an automatic restart, or control over another Cloud session.
+
+### 0. Prompt Preflight and approval gate
+
+- Run Prompt Preflight once before any write or delegation: check the premise, duplicate work, and safety conditions of the request.
+- If the Objective, scope, or permissions are not already stated in the current order or the existing approved Checkpoint, ask once: "이대로 진행할까요?" and wait for the answer. Do not infer approval from loading this Skill, from the Skill's own description, or from an earlier summary.
+- Loading this Skill is not approval to start a long continuous run. Continuous execution stays under explicit `adaptive-goal-closure` (F4) invocation.
 
 ### 1. Resume the real workstream and establish current truth
 
@@ -92,7 +97,9 @@ Make one bounded custody check using the relevant Jira, PR and accessible execut
 
 For a small approved low-risk scope, the authorized Writer completes the whole approved batch and its related tests/required CI before one independent review of a fixed HEAD. Do not request review per word, file, or draft, or spawn High by default. Group findings for the same Writer; after a fix, rerun affected tests and review only the delta, including CI newly required by the new HEAD, before fan-in and the next independent approved READY. For an approved isolated Draft mutation, do not add a prepublication independent review followed by a repeated postpublication Source review: the final Reviewer checks the exact published HEAD and CI once, or the immutable patch if remote publication is not authorized. Main's postpublication blob/HEAD/CI identity checks are not another full review; a Source/HEAD diff invalidates the pass and requires the appropriate delta review. Keep Writer, Test/CI, Reviewer, and Owner decisions distinct; retain existing Writer ownership, F4 next-READY, Independent Merge, and Production Guard gates. Use only safe bounded parallelism and evidence reuse; do not repeat an unchanged blocked diagnosis or duplicate the F4 engine contract.
 
-Main coordinates ordinary conversation, goal selection, and existing Owner approval decisions. For approved development execution, the default operating preference is Main → internal order/execution Subagent (lead) → current authorized Writer (approved batch implementation, self-tests, and required CI) → separate independent Reviewer → lead → Main. Within the existing F4 playbook and approved scope, the lead coordinates task breakdown, work instructions, verification plans, ordering, repeated-finding handoff, and next READY; in-scope execution choices do not require a new Main approval each time. Product-contract changes, additional authority, and unresolved risks return to Main in the existing decision bundle. At whole approval-bundle closure, the Reviewer checks the original approved Objective, Scope, and Acceptance Criteria, the authorized order, and the actual fixed HEAD plus test/CI evidence, rather than relying only on the lead summary. Findings return to the same Writer for affected tests and delta review; Main does not add a full code review by default.
+A Slice in `adaptive-goal-closure` is one READY task run as one batch. Each batch's Writer return must state: fixed HEAD (full SHA) or immutable patch; changed files; test and CI commands run with results (CI run link or ID); impact check; root causes fixed; NOT_RUN items with reason. Writer self-verification and CI PASS are separate from the independent Review and do not replace it.
+
+Main coordinates ordinary conversation, goal selection, and existing Owner approval decisions. For approved development execution, the default operating preference is Main → internal order/execution Subagent (lead) → current authorized Writer (approved batch implementation, self-tests, and required CI) → separate independent Reviewer → lead → Main. Within the existing F4 playbook and approved scope, the lead coordinates task breakdown, work instructions, verification plans, ordering, repeated-finding handoff, and next READY; in-scope execution choices do not require a new Main approval each time. Product-contract changes, additional authority, and unresolved risks return to Main in the existing decision bundle. At whole approval-bundle closure, the Reviewer checks the original approved Objective, Scope, and Acceptance Criteria, the authorized order, and the actual fixed HEAD plus test/CI evidence, rather than relying only on the lead summary. Findings return to the same Writer for affected tests and delta review; Main does not add a full code review by default. Prefer the restricted Writer definition described in `adaptive-goal-closure` (Mandatory execution-role isolation); its absence does not block dispatch.
 
 Before coordinating execution, the lead accepts the exact Objective, Scope, Acceptance Criteria revision, current Writer/Task custody, Reviewer role, allowed verification, and return conditions. The lead owns the bounded execution loop and returns its observed participant IDs, participation and spawn/resume/continue events, and observation coverage with the final evidence. Main owns final user-facing F1 and marks any missing participant coverage `UNKNOWN`; roles are not Agent counts.
 
@@ -195,6 +202,8 @@ For each service/function, report these facts in this order:
 3. Implementation, test/verification and CI, review, Merge, documentation, and deployment states separately, using the existing F1 contract's status rules and evidence.
 4. Functions unavailable or unverified and the specific reason. Distinguish source prepared from source merged, Native-loaded/applied, usable in the supported Runtime, and deployed.
 5. Next user goal, first action, responsible Lane, and required conditions/prerequisites. Keep the recommended next goal separate from executable approved READY work; include relevant coverage labels, remaining `UNKNOWN`, and the factual stop reason.
+
+Show the required F1 fields for each service/function in one table, one row per service/function, with these columns: 기능명, 사용 가능 범위 (what users can use now and where), Gate 상태 (the existing five Gate states), 다음 목표. Keep the detailed facts above the table; the table does not replace them.
 
 Always state the current Merge status and, if unmerged, why and what Owner decision or action is needed next. If merged, provide the verified target branch and merge SHA.
 

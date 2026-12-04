@@ -1,4 +1,6 @@
 import {
+  SESSION_END_GIT_BUDGET_MS,
+  hookGitBudgetMs,
   checkpointStatus,
   notifyUnresolvedCheckpoint,
   recordCheckpointActivity,
@@ -30,6 +32,7 @@ export function handleCodexCheckpointHook(eventName, rawInput, options = {}) {
     checkpointStatus({
       cwd: event.cwd,
       env: options.env,
+      gitBudgetMs: SESSION_END_GIT_BUDGET_MS,
     });
     return {};
   }
@@ -40,6 +43,7 @@ export function handleCodexCheckpointHook(eventName, rawInput, options = {}) {
       sessionId: event.session_id,
       boundaryKind: "SessionStart",
       env: options.env,
+      gitBudgetMs: hookGitBudgetMs(options.env),
     });
     if (notification.availability !== "available") {
       return unavailableOutput(eventName, notification.reason_code);
@@ -63,6 +67,7 @@ function handlePostToolUse(event, options) {
     eventId: event.tool_use_id,
     signalKind,
     env: options.env,
+    gitBudgetMs: hookGitBudgetMs(options.env),
   });
   return result.availability === "available"
     ? {}
@@ -77,6 +82,7 @@ function handleUserPromptSubmit(event, options) {
     eventId: event.turn_id,
     signalKind: "explicit_handoff_boundary",
     env: options.env,
+    gitBudgetMs: hookGitBudgetMs(options.env),
   });
   return result.availability === "available"
     ? {}

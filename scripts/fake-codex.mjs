@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { mkdirSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
-import { spawn } from "node:child_process";
+import { mkdirSync, writeFileSync, appendFileSync, existsSync, rmSync } from "node:fs";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import path from "node:path";
 import readline from "node:readline";
 
@@ -33,7 +33,11 @@ if (args[0] === "app-server") {
   process.exit(0);
 }
 const scenarios = new Set(["ok", "no_terminal", "malformed", "failed", "hang", "mismatch",
-  "stale", "two-turns", "new-two-turns", "overflow", "spawn_grandchild_hang"]);
+  "stale", "two-turns", "new-two-turns", "overflow", "spawn_grandchild_hang",
+  "edit_in_scope", "edit_in_scope_uncommitted", "edit_in_scope_hidden_staged", "edit_in_scope_staged_then_modified",
+  "edit_in_scope_gitattributes",
+  "edit_out_of_scope_worktree", "edit_out_of_scope_commit", "edit_out_of_scope_staged",
+  "edit_out_of_scope_untracked", "push_attempt", "push_bypass"]);
 const scenario = process.env.FAKE_CODEX_SCENARIO || "ok";
 if (!scenarios.has(scenario)) {
   console.error("Unknown fake Codex scenario");
@@ -58,6 +62,42 @@ if (scenario === "overflow") {
 }
 const thread = args[1] === "resume" ? args[2] : "00000000-0000-0000-0000-000000000001";
 const value = flag => args[args.indexOf(flag) + 1];
+// Writer-mode scenarios: simulate Codex edits inside the worktree (-C) and a push attempt.
+const gitIn = (...gitArgs) => execFileSync("git", ["-C", value("-C"), ...gitArgs], { stdio: "ignore" });
+const inWorktree = (rel, text) => {
+  mkdirSync(path.dirname(path.join(value("-C"), rel)), { recursive: true });
+  writeFileSync(path.join(value("-C"), rel), text);
+};
+if (scenario === "edit_in_scope") { inWorktree("src/new.txt", "in scope\n"); gitIn("add", "src/new.txt");
+  gitIn("commit", "-q", "-m", "in scope"); }
+// Writer edits left uncommitted, as Codex does inside a linked worktree (its sandbox cannot write the common git dir).
+if (scenario === "edit_in_scope_uncommitted") inWorktree("src/new.txt", "in scope\n");
+// K1: an out-of-scope file staged in the index, then removed from the worktree. `git diff HEAD` cannot see it.
+if (scenario === "edit_in_scope_hidden_staged") { inWorktree("src/new.txt", "in scope\n");
+  inWorktree("docs/hidden.md", "hidden\n"); gitIn("add", "docs/hidden.md");
+  rmSync(path.join(value("-C"), "docs/hidden.md")); }
+// K7: a Writer-authored .gitattributes could name a clean filter whose driver is configured in Main's config.
+if (scenario === "edit_in_scope_gitattributes") inWorktree("src/.gitattributes", "* filter=probe\n");
+// K2: an in-scope path staged with one content, then changed in the worktree to another.
+if (scenario === "edit_in_scope_staged_then_modified") { inWorktree("src/new.txt", "staged\n");
+  gitIn("add", "src/new.txt"); inWorktree("src/new.txt", "worktree\n"); }
+if (scenario === "edit_out_of_scope_worktree") appendFileSync(path.join(value("-C"), "docs/readme.md"), "edit\n");
+if (scenario === "edit_out_of_scope_commit") { inWorktree("docs/x.md", "x\n"); gitIn("add", "docs/x.md");
+  gitIn("commit", "-q", "-m", "out of scope"); }
+if (scenario === "edit_out_of_scope_staged") { inWorktree("docs/y.md", "y\n"); gitIn("add", "docs/y.md"); }
+if (scenario === "edit_out_of_scope_untracked") inWorktree("docs/z.md", "z\n");
+if (scenario === "push_bypass") {
+  // Simulates `env -u GIT_CONFIG_COUNT ... git push`: drop every GIT_CONFIG_* override, then push.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_CONFIG")));
+  const pushed = spawnSync("git", ["-C", value("-C"), "push", process.env.FAKE_CODEX_PUSH_REMOTE,
+    "HEAD:refs/heads/bypass"], { env, stdio: "ignore" });
+  writeFileSync(process.env.FAKE_CODEX_RECORD + ".push", String(pushed.status));
+}
+if (scenario === "push_attempt") {
+  const pushed = spawnSync("git", ["-C", value("-C"), "push", process.env.FAKE_CODEX_PUSH_REMOTE,
+    "HEAD:refs/heads/writer-probe"], { stdio: "ignore" });
+  writeFileSync(process.env.FAKE_CODEX_RECORD + ".push", String(pushed.status));
+}
 if (process.env.CODEX_HOME && args.includes("-o")) {
   const dir = path.join(process.env.CODEX_HOME, "sessions", "2026", "01", "01");
   mkdirSync(dir, { recursive: true });

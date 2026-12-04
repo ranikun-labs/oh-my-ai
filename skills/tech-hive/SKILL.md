@@ -1,6 +1,6 @@
 ---
 name: tech-hive
-description: Deep technical research for a Tech Hive knowledge workflow, with follow-up adoption advice and explicit authorized knowledge publication. Use for /tech-hive, $tech-hive, TechHive 기준 F1 핵심정리, 테크하이브 스킬 사용, or a request to research, refine, retrieve or register technology in Tech Hive. Do not use for generic F1 questions, quoted commands or prohibited actions. Initial research is deep and read-only.
+description: Deep technical research for a Tech Hive knowledge workflow, with follow-up adoption advice and explicit authorized knowledge publication. Use for /tech-hive, $tech-hive, TechHive 기준 F1 핵심정리, everyday phrasing such as 테크하이브 스킬 써서 정리해줘 or 이 기술 테크하이브에 정리, a link plus 정리해줘 while the conversation is already on a Tech Hive subject, or a request to research, refine, retrieve or register technology in Tech Hive. Do not use for generic F1 questions, a bare link in an unrelated conversation, quoted commands or prohibited actions. Initial research is deep and read-only.
 metadata:
   source: born-here
   summary: 초기 심층 기술 조사·요청 기반 적용 검토·지식 등록
@@ -25,19 +25,34 @@ metadata:
           - 테크 하이브에 등록
           - 테크하이브에 정리
           - 테크 하이브에 정리
+          - 테크하이브 스킬
+          - 테크 하이브 스킬
+          - techhive 스킬
+          - tech hive 스킬
+          - tech-hive 스킬
+          - techhive skill
+          - tech hive skill
+          - tech hive 기준
+          - tech hive에 등록
+          - tech hive에 정리
+          - 테크하이브로 정리
+          - 테크 하이브로 정리
       - kind: intent
         values:
           - research_technology_for_knowledge_hub
           - publish_approved_technology_knowledge
     use_when:
       - Tech Hive 기술 조사 또는 이미 시작한 연구의 후속 적용 검토·등록 요청
+      - 테크하이브 스킬 써서 정리해줘 같은 평소 말투로 명령어 없이 Tech Hive를 지목한 요청
     do_not_use_when:
       - 일반 F1 요청·인용·금지된 조사 또는 게시
+      - Tech Hive 맥락이 없는 대화에서 링크·사진만 주고 정리해 달라는 요청
 ---
 
 # Tech Hive — research, adoption and publication
 
 ## Intent and continuity
+- Natural phrasing such as "테크하이브 스킬 써서 정리해줘" or "이 기술 테크하이브에 정리" is a Tech Hive request; the user need not remember `/tech-hive`. When the active conversation is already a Tech Hive subject, a follow-up link plus "정리해줘" continues that research. Without that context, a bare link or image is not routed here. "정리" means research and organize, not publication approval.
 - Select actions from the actual request and active research subject, not a required subcommand. A routing match, quoted text, or a question about this skill is not an action request. A bare skill invocation starts read-only research if a subject is established; otherwise identify the missing subject. It never grants write permission.
 - For a new technical subject, perform deep initial research by default. Respect an explicitly lightweight capture-only request: a concise catalog candidate is sufficient; do not force a detailed document or Jira issue. For a follow-up, reuse the active subject, evidence, open questions, decisions, known record identities and user corrections. A new subject starts a separate context. Do not assume persistence across sessions; recover from authorized handoff or catalog only when available.
 - Determine independent action intents: initial/refined research, adoption evaluation, rediscovery, publication. A request may combine them. Adoption is done when requested; publication requires explicit action intent and authorization for the exact target and delta. If both are requested, complete research first and preserve all existing gates.
@@ -62,7 +77,7 @@ metadata:
 
 ## Publish, only on explicit authorized request
 - Read [publishing procedure](references/publishing.md). Resolve the configured private workspace bindings and original writing guide/template; never infer them from public data or copy them into this public skill.
-- Synthesize all relevant prior research, adoption findings and user corrections. Do not publish only the last answer. Verify duplicate identity and current records, plan the smallest valid mutation, apply only approved scope and reread the stored result. Preserve successful partial writes and reconcile before retrying.
+- Synthesize all relevant prior research, adoption findings and user corrections. Do not publish only the last answer. An Owner-approved detailed draft is published as approved, not re-summarised; run the publish check against it before and after the write (see the procedure). Verify duplicate identity and current records, plan the smallest valid mutation, apply only approved scope and reread the stored result. Preserve successful partial writes and reconcile before retrying.
 - If publication is not authorized or a connector/target is unavailable, return a ready-to-publish draft and exact blocker; do not claim publication. Do not perform Jira creation, source merge, deployment or policy promotion as a side effect.
 
 ## Report

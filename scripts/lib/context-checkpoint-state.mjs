@@ -13,7 +13,48 @@ const MAX_EVENT_HASHES = 64;
 const LOCK_ATTEMPTS = 20;
 const LOCK_WAIT_MS = 5;
 
-export function checkpointStatus(options = {}) {
+// Every git-touching entry point runs under one total deadline. Git calls inside
+// it share the remaining budget, so a hook's time limit bounds the whole run,
+// not each call. Nested entry points reuse the active deadline.
+export const SESSION_END_GIT_BUDGET_MS = 400;
+const DEFAULT_GIT_BUDGET_MS = 3000;
+const GIT_BUDGET_MAX_MS = 60000;
+// PostToolUse and SessionStart hooks have a 5 s limit. The git budget must leave room
+// for node startup and state I/O, so it is capped here whatever the env override says.
+export const HOOK_GIT_BUDGET_MS = 3000;
+let gitDeadlineAt = null;
+
+export function hookGitBudgetMs(env = process.env) {
+  return Math.min(gitTimeoutMs(env), HOOK_GIT_BUDGET_MS);
+}
+
+function budgeted(impl) {
+  return (options = {}, ...rest) => {
+    if (gitDeadlineAt !== null) return impl(options, ...rest);
+    gitDeadlineAt = Date.now() + gitBudgetFor(options);
+    try {
+      return impl(options, ...rest);
+    } finally {
+      gitDeadlineAt = null;
+    }
+  };
+}
+
+function gitBudgetFor(options) {
+  const explicit = options?.gitBudgetMs;
+  if (Number.isInteger(explicit) && explicit >= 1 && explicit <= GIT_BUDGET_MAX_MS) return explicit;
+  return gitTimeoutMs(options?.env || process.env);
+}
+
+export const checkpointStatus = budgeted(checkpointStatusImpl);
+export const recordCheckpointActivity = budgeted(recordCheckpointActivityImpl);
+export const notifyUnresolvedCheckpoint = budgeted(notifyUnresolvedCheckpointImpl);
+export const resolveCheckpoint = budgeted(resolveCheckpointImpl);
+export const checkpointHandoffPreflight = budgeted(checkpointHandoffPreflightImpl);
+export const verifyCheckpointSource = budgeted(verifyCheckpointSourceImpl);
+export const verifyRecordedCheckpointSource = budgeted(verifyRecordedCheckpointSourceImpl);
+
+function checkpointStatusImpl(options = {}) {
   const scope = resolveScope(options);
   if (!scope.ok) return unavailable(scope.reason);
 
@@ -25,7 +66,7 @@ export function checkpointStatus(options = {}) {
   return publicState(state, { changed: false });
 }
 
-export function recordCheckpointActivity(options = {}) {
+function recordCheckpointActivityImpl(options = {}) {
   const runtime = normalizeRuntime(options.runtime);
   if (!runtime) return unavailable("unsupported_runtime");
   const sessionId = normalizeIdentifier(options.sessionId);
@@ -89,7 +130,7 @@ export function recordCheckpointActivity(options = {}) {
   });
 }
 
-export function notifyUnresolvedCheckpoint(options = {}) {
+function notifyUnresolvedCheckpointImpl(options = {}) {
   const runtime = normalizeRuntime(options.runtime);
   if (!runtime) return unavailableNotification("unsupported_runtime");
   const sessionId = normalizeIdentifier(options.sessionId);
@@ -159,7 +200,7 @@ export function notifyUnresolvedCheckpoint(options = {}) {
   return { ...result, notify: Boolean(result.notify) };
 }
 
-export function resolveCheckpoint(options = {}) {
+function resolveCheckpointImpl(options = {}) {
   const resolution = String(options.resolution || "").trim().replace("-", "_");
   if (!SUPPORTED_RESOLUTIONS.has(resolution)) return unavailable("unsupported_resolution");
 
@@ -173,7 +214,20 @@ export function resolveCheckpoint(options = {}) {
 
   const scope = resolveScope(options);
   if (!scope.ok) return unavailable(scope.reason);
+  // Reuse is refused before any state write when the Git source evidence is not verified.
+  if (options.sourceEvidence && options.sourceEvidence.status !== "LOCAL_SOURCE_MATCH") {
+    return {
+      ...unavailable("source_evidence_not_reusable", scope),
+      reuse_eligible: false,
+      allow_handoff: false,
+      hard_block: true,
+      source_evidence: options.sourceEvidence,
+    };
+  }
   const timestamp = nowIso(options);
+  const sourceIdentity = options.sourceEvidence?.status === "LOCAL_SOURCE_MATCH"
+    ? pickIdentity(options.sourceEvidence.identity)
+    : null;
 
   return mutateState(scope, options, (state) => {
     if (state.unresolved_epochs.length === 0) {
@@ -210,13 +264,31 @@ export function resolveCheckpoint(options = {}) {
           resolution,
           resolved_at: timestamp,
           promotion_source_ref: promotionSourceRef.value,
+          // Only a verified source is recorded; a resolution without one leaves nothing to reuse.
+          source_identity: sourceIdentity,
         },
       },
     };
   });
 }
 
-export function checkpointHandoffPreflight(options = {}) {
+// Without --evidence-stdin no source identity is verified, so the result must
+// never claim reuse. Handoff stays advisory here; the evidence-bound path is the
+// only one that can block (see withSourceEvidence).
+function checkpointHandoffPreflightImpl(options = {}) {
+  return {
+    ...checkpointPreflightState(options),
+    source_evidence: {
+      status: "NOT_PROVIDED",
+      reason_code: "source_evidence_not_provided",
+      approval_validity: "NOT_VERIFIED",
+      reuse_eligible: false,
+    },
+    reuse_eligible: false,
+  };
+}
+
+function checkpointPreflightState(options) {
   const status = checkpointStatus(options);
   if (status.availability !== "available") {
     return {
@@ -251,6 +323,138 @@ export function checkpointHandoffPreflight(options = {}) {
     hard_block: false,
     manual_checkpoint_required: false,
     choices: [],
+  };
+}
+
+// Record mode (resolve --evidence-stdin): the evidence must match the current Git state.
+// The verified identity is what the checkpoint stores, so later reuse checks compare against it.
+function verifyCheckpointSourceImpl({ cwd, baseRef, evidence }) {
+  if (!identityShapeOk(evidence)) return sourceResult("NOT_REUSABLE", "invalid_source_identity");
+  const reason = verifyCurrentSource({ cwd, baseRef, identity: evidence });
+  if (reason) return sourceResult("NOT_REUSABLE", reason);
+  return sourceResult("LOCAL_SOURCE_MATCH", null, { identity: pickIdentity(evidence) });
+}
+
+// Reuse mode (handoff preflight): the reference is the identity recorded by the last
+// checkpoint resolution, never a value rebuilt from the current Git state. Caller evidence
+// is an assertion only: null means none was given, anything else must equal the record.
+function verifyRecordedCheckpointSourceImpl({ cwd, baseRef, recorded, evidence }) {
+  if (!identityShapeOk(recorded)) return sourceResult("NOT_REUSABLE", "checkpoint_source_not_recorded");
+  if (evidence !== null) {
+    if (!identityShapeOk(evidence)) return sourceResult("NOT_REUSABLE", "invalid_source_identity");
+    if (!sameIdentity(evidence, recorded)) return sourceResult("NOT_REUSABLE", "evidence_mismatch");
+  }
+  const reason = verifyCurrentSource({ cwd, baseRef, identity: recorded });
+  if (reason) return sourceResult("NOT_REUSABLE", reason);
+  return sourceResult("LOCAL_SOURCE_MATCH", null, { identity: pickIdentity(recorded) });
+}
+
+// Compares the current Git state with one identity. Returns a reason code, or null when it matches.
+function verifyCurrentSource({ cwd, baseRef, identity }) {
+  if (typeof baseRef !== "string" || !/^refs\/(heads|remotes)\/.+$/u.test(baseRef)) {
+    return "invalid_base_ref";
+  }
+  const headTree = gitCommandOutcome(cwd, ["rev-parse", "HEAD", "HEAD^{tree}"]);
+  if (!headTree.ok) return headTree.reason === "budget_exhausted" ? "budget_exhausted" : "git_unavailable";
+  const [head, tree] = headTree.stdout.split(/\r?\n/u);
+  if (head !== identity.head || tree !== identity.tree) return "head_or_tree_changed";
+
+  const base = gitCommandOutcome(cwd, ["show-ref", "--verify", "--hash", baseRef]);
+  if (!base.ok && base.reason === "budget_exhausted") return "budget_exhausted";
+  const ancestor = gitCommandOutcome(cwd, ["merge-base", "--is-ancestor", identity.base, head]);
+  if (!ancestor.ok && ancestor.reason === "budget_exhausted") return "budget_exhausted";
+  if (!base.ok || !ancestor.ok) return "base_not_verified";
+  if (base.stdout !== identity.base) return "base_changed";
+
+  const root = gitCommandOutcome(cwd, ["rev-parse", "--show-toplevel"]);
+  if (!root.ok) return root.reason === "budget_exhausted" ? "budget_exhausted" : "git_unavailable";
+  const visibility = worktreeVisibilityReason(root.stdout);
+  if (visibility) return visibility;
+
+  const dirty = gitCommandOutcome(cwd, ["--no-optional-locks", "-c", "core.fsmonitor=false",
+    "status", "--porcelain=v1",
+    "--untracked-files=all", "--ignore-submodules=none"]);
+  if (!dirty.ok) return dirty.reason;
+  if (dirty.stdout) return "worktree_dirty";
+  return null;
+}
+
+function sourceResult(status, reasonCode, extra = {}) {
+  return {
+    status,
+    ...(reasonCode ? { reason_code: reasonCode } : {}),
+    approval_validity: "NOT_VERIFIED",
+    reuse_eligible: status === "LOCAL_SOURCE_MATCH",
+    ...extra,
+  };
+}
+
+const SHA_PATTERN = /^[a-f0-9]{40}$/u;
+
+function identityShapeOk(value) {
+  return Boolean(value) && typeof value === "object"
+    && [value.base, value.head, value.tree].every(item => typeof item === "string" && SHA_PATTERN.test(item));
+}
+
+function pickIdentity(value) {
+  return { base: value.base, head: value.head, tree: value.tree };
+}
+
+function sameIdentity(left, right) {
+  return left.base === right.base && left.head === right.head && left.tree === right.tree;
+}
+
+// git status and ls-files -v hide paths marked assume-unchanged or skip-worktree. That
+// applies to the superproject and to every submodule, whose index is separate. Each
+// initialized submodule is therefore checked on its own index, recursively. Returns a
+// reason code when visibility is not verified, otherwise null.
+const HIDDEN_INDEX_FLAG = /(?:^|\0)[a-zS] /u;
+// One index listing gives the hidden-flag tag, the mode (160000 = gitlink, i.e. a submodule),
+// the stage (>0 = unmerged) and the exact path. `-z` keeps paths with spaces, tabs or
+// parentheses verbatim, so `git submodule status` output (and its "(describe)" suffix) is
+// never parsed. gitCommandOutcome trims stdout, which is safe: every entry ends with NUL.
+const INDEX_ENTRY = /^([^ \0]+) (\d{6}) [0-9a-f]+ ([0-3])\t/u;
+
+function worktreeVisibilityReason(root) {
+  const entries = gitCommandOutcome(root, ["ls-files", "-v", "-s", "-z"]);
+  if (!entries.ok) return entries.reason;
+  if (HIDDEN_INDEX_FLAG.test(entries.stdout)) return "worktree_visibility_unverified";
+
+  const submodulePaths = new Set();
+  for (const entry of entries.stdout.split("\0")) {
+    const match = INDEX_ENTRY.exec(entry);
+    if (!match) continue;
+    if (match[3] !== "0") return "worktree_dirty";
+    if (match[2] === "160000") submodulePaths.add(entry.slice(entry.indexOf("\t") + 1));
+  }
+
+  for (const relative of submodulePaths) {
+    // An initialized submodule has its own .git pointer. Without one it is inactive (never
+    // initialized or deinitialized): its content is not inspected, so it cannot be verified
+    // as clean. Reported explicitly, never skipped silently.
+    if (!fs.existsSync(path.join(root, relative, ".git"))) return "submodule_inactive_unverified";
+    const nested = worktreeVisibilityReason(path.join(root, relative));
+    if (nested) return nested;
+  }
+  return null;
+}
+
+// Applies a source verdict to a handoff preflight. NOT_REUSABLE refuses the reuse claim and
+// blocks the handoff, except when no checkpoint source was recorded: then there is nothing
+// to reuse, and the handoff stays advisory as it was before evidence existed.
+export function withSourceEvidence(preflight, sourceEvidence) {
+  const reuseEligible = sourceEvidence.status === "LOCAL_SOURCE_MATCH";
+  const notRecorded = sourceEvidence.reason_code === "checkpoint_source_not_recorded";
+  return {
+    ...preflight,
+    source_evidence: sourceEvidence,
+    reuse_eligible: reuseEligible,
+    allow_handoff: notRecorded
+      ? preflight.allow_handoff === true
+      : reuseEligible && preflight.allow_handoff === true,
+    hard_block: notRecorded
+      ? preflight.hard_block === true
+      : !reuseEligible || preflight.hard_block === true,
   };
 }
 
@@ -292,10 +496,22 @@ function mutateState(scope, options, transform) {
 function resolveScope(options) {
   if (options.faults?.identity) return { ok: false, reason: "repository_identity_unavailable" };
   const cwd = String(options.cwd || process.cwd());
-  const worktree = gitPath(cwd, ["rev-parse", "--show-toplevel"]);
+  const worktreeOutcome = gitCommandOutcome(cwd, ["rev-parse", "--show-toplevel"]);
+  if (!worktreeOutcome.ok) {
+    return { ok: false, reason: worktreeOutcome.reason === "budget_exhausted"
+      ? "budget_exhausted"
+      : "worktree_identity_unavailable" };
+  }
+  const worktree = worktreeOutcome.stdout;
   if (!worktree) return { ok: false, reason: "worktree_identity_unavailable" };
-  const commonDirRaw = gitPath(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
-    || gitPath(cwd, ["rev-parse", "--git-common-dir"]);
+  const commonDirOutcome = gitCommandOutcome(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  if (!commonDirOutcome.ok && commonDirOutcome.reason === "budget_exhausted") {
+    return { ok: false, reason: "budget_exhausted" };
+  }
+  // --path-format needs Git 2.31+; older Git falls back to the relative form.
+  const commonDirRaw = commonDirOutcome.ok
+    ? commonDirOutcome.stdout
+    : gitPath(cwd, ["rev-parse", "--git-common-dir"]);
   if (!commonDirRaw) return { ok: false, reason: "repository_identity_unavailable" };
 
   try {
@@ -315,16 +531,66 @@ function resolveScope(options) {
 }
 
 function gitPath(cwd, args) {
+  return gitCommand(cwd, args) ?? "";
+}
+
+function gitCommand(cwd, args) {
+  const outcome = gitCommandOutcome(cwd, args);
+  return outcome.ok ? outcome.stdout : null;
+}
+
+// maxBuffer must cover full-index listings: Node's 1 MiB default fails on ~60k paths.
+const GIT_MAX_BUFFER = 64 * 1024 * 1024;
+
+// Total git budget per checkpoint operation. 1000 ms rejected valid checkpoints on
+// a 60k-file repository. Hooks have 5 s (SessionEnd: 1 s) limits, so the default
+// stays at 3 s and SessionEnd passes SESSION_END_GIT_BUDGET_MS. Override with
+// OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS (1..60000); invalid values fall back.
+export function gitTimeoutMs(env = process.env) {
+  const raw = env.OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS;
+  if (typeof raw !== "string" || !/^[1-9][0-9]*$/u.test(raw)) return DEFAULT_GIT_BUDGET_MS;
+  const value = Number(raw);
+  return value <= GIT_BUDGET_MAX_MS ? value : DEFAULT_GIT_BUDGET_MS;
+}
+
+// Per-call timeout is capped by the remaining shared deadline.
+function gitCallTimeout(requested) {
+  const base = Number.isFinite(requested) ? requested : gitTimeoutMs();
+  if (gitDeadlineAt === null) return Math.floor(base);
+  return Math.floor(Math.min(base, gitDeadlineAt - Date.now()));
+}
+
+// A timeout caused by the shared deadline is reported as budget_exhausted, not as a
+// per-call git_timeout, so the caller can tell the budget ran out.
+function budgetLimited(requested) {
+  if (gitDeadlineAt === null) return false;
+  const base = Number.isFinite(requested) ? requested : gitTimeoutMs();
+  return gitDeadlineAt - Date.now() <= base;
+}
+
+export function gitCommandOutcome(cwd, args, { timeout, maxBuffer = GIT_MAX_BUFFER } = {}) {
+  const limit = gitCallTimeout(timeout);
+  if (limit < 1) {
+    return { ok: false, reason: gitDeadlineAt === null ? "git_timeout" : "budget_exhausted" };
+  }
+  const exhausted = budgetLimited(timeout);
   try {
     const result = spawnSync("git", args, {
       cwd,
       encoding: "utf8",
-      timeout: 1000,
+      timeout: limit,
+      maxBuffer,
       stdio: ["ignore", "pipe", "ignore"],
     });
-    return result.status === 0 ? result.stdout.trim() : "";
+    if (result.error?.code === "ETIMEDOUT") {
+      return { ok: false, reason: exhausted ? "budget_exhausted" : "git_timeout" };
+    }
+    if (result.error?.code === "ENOBUFS") return { ok: false, reason: "git_output_limit" };
+    if (result.error) return { ok: false, reason: "git_unavailable" };
+    if (result.status !== 0) return { ok: false, reason: "git_failed" };
+    return { ok: true, stdout: result.stdout.trim() };
   } catch {
-    return "";
+    return { ok: false, reason: "git_unavailable" };
   }
 }
 
@@ -476,6 +742,7 @@ function validLastResolution(resolution) {
     && (resolution.epoch_id === null || isOpaqueEpochId(resolution.epoch_id))
     && SUPPORTED_RESOLUTIONS.has(resolution.resolution)
     && typeof resolution.resolved_at === "string"
+    && (resolution.source_identity == null || identityShapeOk(resolution.source_identity))
     && (
       resolution.promotion_source_ref === null
       || isSanitizedReference(resolution.promotion_source_ref)
@@ -692,6 +959,7 @@ function publicState(state, extras = {}) {
     resolution: state.last_resolution?.resolution || null,
     resolved_at: state.last_resolution?.resolved_at || null,
     promotion_source_ref: state.last_resolution?.promotion_source_ref || null,
+    source_identity: state.last_resolution?.source_identity ?? null,
     availability: state.availability,
     manual_checkpoint_required: false,
     ...publicExtras,

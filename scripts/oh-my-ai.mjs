@@ -10,9 +10,13 @@ import {
   checkpointHandoffPreflight,
   checkpointStatus,
   resolveCheckpoint,
+  verifyCheckpointSource,
+  verifyRecordedCheckpointSource,
+  withSourceEvidence,
 } from "./lib/context-checkpoint-state.mjs";
 import { rememberWorkStartExecution } from "./lib/work-start-execution-state.mjs";
 import { appendHookFailure } from "./lib/hook-failure-state.mjs";
+import { evaluateJiraCreateGuard } from "./lib/jira-create-field-guard.mjs";
 import { handleJiraTicketRuntimeInput } from "./lib/jira-ticket-runtime-entry.mjs";
 import { formatWorkStateObservationView } from "./lib/work-state-observation-view.mjs";
 import { formatWorkTree } from "./lib/work-tree-view.mjs";
@@ -21,6 +25,7 @@ import { FACADE_COMMANDS, runFacade } from "./lib/oh-my-ai-facade.mjs";
 import { buildPreloadBlock, loadContextConfig } from "./lib/oh-my-ai-context.mjs";
 
 const CONFIG_FALLBACK_MESSAGE = "[oh-my-ai] config.json을 읽지 못해 기본값(context.inject=on, preload 없음)으로 동작합니다. `ohmyai config list`로 확인하세요.";
+import { runSessionStartAutoUpdate } from "./lib/session-start-auto-update.mjs";
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -73,7 +78,7 @@ function runWorkView(args) {
 
   let input;
   try {
-    input = JSON.parse(readWorkViewStdin());
+    input = JSON.parse(readBoundedStdin(8 * 1024 * 1024));
   } catch (error) {
     if (error.code === "WORK_VIEW_INPUT_TOO_LARGE") {
       process.stderr.write("work-view input exceeds 8388608 bytes\n");
@@ -87,7 +92,13 @@ function runWorkView(args) {
   try {
     if (args[1] === "--jira-observations") {
       const normalized = jiraObservations(input.issues, input.observed_at);
-      view = `조회 범위: PARTIAL — 수동 제공 관찰이며 Jira 자동 조회가 아닙니다.\n입력 범위 밖의 지원 관계(Parent·Blocks·Relates) 관찰: ${normalized.omitted_relation_observations}건; 표시하지 않은 기타 링크 관찰: ${normalized.unsupported_link_observations}건. 관찰 횟수이며 고유 관계 건수나 미조회 데이터 전체가 아닙니다.\n\n${formatWorkTree({items: normalized.items, relations: normalized.relations})}`;
+      const observationNote = normalized.observation_time === null
+        ? "확인 시각: UNKNOWN — 입력에서 유효한 시각을 확인할 수 없습니다."
+        : "";
+      const chronologyNote = normalized.source_updates_after_observation > 0
+        ? `시간 불일치: 이슈 수정 시각이 확인 시각보다 늦은 ${normalized.source_updates_after_observation}건의 수정 시각을 UNKNOWN으로 표시했습니다.`
+        : "";
+      view = `조회 범위: PARTIAL — 수동 제공 관찰이며 Jira 자동 조회가 아닙니다.\n입력 범위 밖의 지원 관계(Parent·Blocks·Relates) 관찰: ${normalized.omitted_relation_observations}건; 표시하지 않은 기타 링크 관찰: ${normalized.unsupported_link_observations}건. 관찰 횟수이며 고유 관계 건수나 미조회 데이터 전체가 아닙니다.\n${[observationNote, chronologyNote].filter(Boolean).map(note => `${note}\n`).join("")}\n${formatWorkTree({items: normalized.items, relations: normalized.relations})}`;
     } else view = args.length === 2 ? formatWorkTree(input) : formatWorkStateObservationView(input);
   } catch (error) {
     process.stderr.write(`work-view input invalid: ${error.message}\n`);
@@ -168,7 +179,31 @@ function runHook(args) {
   ) {
     const output = handleClaudeCheckpointHook(eventName, input, { env: process.env });
     if (eventName === "SessionStart") applySessionStartContext("claude", output);
+    if (eventName === "SessionStart") appendAutoUpdateNote(output);
     writeClaudeHookOutput(eventName, output);
+    process.exit(0);
+  }
+
+  if (runtime === "claude" && eventName === "PreToolUse") {
+    // RPL-161: direct Jira create guard. Runs in-process; errors fail open with one stderr warning.
+    const jiraGuard = evaluateJiraCreateGuard(input, process.env);
+    if (jiraGuard.warning) process.stderr.write(`${jiraGuard.warning}\n`);
+    if (jiraGuard.output) {
+      process.stdout.write(`${JSON.stringify(jiraGuard.output)}\n`);
+      process.exit(0);
+    }
+    // RPL-196: Tech Hive publish gate. Child failure or timeout fails open.
+    const gateScript = path.join(findRepoRoot(), "scripts", "tech-hive-publish-check.mjs");
+    if (fs.existsSync(gateScript)) {
+      const gate = spawnSync(process.execPath, [gateScript, "hook"], {
+        input,
+        encoding: "utf8",
+        maxBuffer: 1024 * 1024,
+        timeout: 4000,
+      });
+      if (gate.status === 0 && gate.stdout) process.stdout.write(gate.stdout);
+      else if (gate.status !== 0 || gate.error) logHookFailure({ runtime, eventName, errorCode: childHookFailureCode(gate) });
+    }
     process.exit(0);
   }
 
@@ -178,6 +213,7 @@ function runHook(args) {
     && ["PostToolUse", "SessionEnd", "SessionStart", "UserPromptSubmit"].includes(eventName)
   ) {
     codexCheckpointOutput = handleCodexCheckpointHook(eventName, input, { env: process.env });
+    if (eventName === "SessionStart") appendAutoUpdateNote(codexCheckpointOutput);
     if (eventName !== "UserPromptSubmit") {
       if (eventName === "SessionStart") applySessionStartContext("codex", codexCheckpointOutput);
       writeHookOutput(eventName, codexCheckpointOutput);
@@ -258,6 +294,19 @@ function applySessionStartContext(runtime, output) {
   return output;
 }
 
+// 자동 최신화는 opt-in(OH_MY_AI_AUTO_UPDATE=1)이며, 실패해도 세션 시작을 막지 않는다.
+// 적용된 경우에만 안내 한 줄을 systemMessage에 붙인다.
+function appendAutoUpdateNote(output) {
+  try {
+    const { applied, message } = runSessionStartAutoUpdate({ env: process.env });
+    if (applied) {
+      output.systemMessage = [output.systemMessage, message].filter(Boolean).join("\n");
+    }
+  } catch {
+    // 자동 최신화 실패는 세션 시작에 영향을 주지 않는다.
+  }
+}
+
 function sessionStartBacklog() {
   const repoRoot = findRepoRoot();
   const backlog = path.join(repoRoot, "automation-backlog.md");
@@ -319,28 +368,64 @@ function runContextCheckpoint(args) {
     && onlyOptions(args.slice(1), ["--json"])
   ) {
     result = checkpointHandoffPreflight({ cwd: process.cwd(), env: process.env });
+  } else if (action === "handoff-preflight" &&
+      ["--evidence-stdin", "--recorded-source"].includes(args[1]) &&
+      args[2] === "--base-ref" && args[3] &&
+      (args.length === 4 || (args.length === 5 && args[4] === "--json"))) {
+    // The reference is the source recorded by the last checkpoint resolution. Stdin
+    // evidence is only an assertion and must equal that record.
+    let evidence = null;
+    if (args[1] === "--evidence-stdin") {
+      try {
+        const parsed = JSON.parse(readBoundedStdin(64 * 1024));
+        // JSON null must not read as "no evidence": it fails closed like malformed input.
+        evidence = parsed === null ? undefined : parsed;
+      } catch {
+        evidence = undefined;
+      }
+    }
+    const cwd = process.cwd();
+    const recorded = checkpointStatus({ cwd, env: process.env }).source_identity ?? null;
+    const sourceEvidence = verifyRecordedCheckpointSource({ cwd, baseRef: args[3], recorded, evidence });
+    result = withSourceEvidence(checkpointHandoffPreflight({ cwd, env: process.env }), sourceEvidence);
   } else if (action === "resolve") {
     const resolution = args[1] || "";
     const sourceIndex = args.indexOf("--promotion-source");
     const promotionSourceRef = sourceIndex === -1 ? "" : args[sourceIndex + 1] || "";
     const epochIndex = args.indexOf("--epoch");
     const epochId = epochIndex === -1 ? "" : args[epochIndex + 1] || "";
+    const evidenceRequested = args.includes("--evidence-stdin");
+    const baseRefIndex = args.indexOf("--base-ref");
+    const baseRef = baseRefIndex === -1 ? "" : args[baseRefIndex + 1] || "";
     const allowed = resolution.replace("-", "_") === "checkpointed"
-      ? ["--json", "--promotion-source", promotionSourceRef, "--epoch", epochId]
-      : ["--json", "--epoch", epochId];
+      ? ["--json", "--promotion-source", promotionSourceRef, "--epoch", epochId, "--evidence-stdin", "--base-ref", baseRef]
+      : ["--json", "--epoch", epochId, "--evidence-stdin", "--base-ref", baseRef];
     if (
       !["checkpointed", "no-update", "no_update"].includes(resolution)
       || !onlyOptions(args.slice(2), allowed)
       || (sourceIndex !== -1 && !promotionSourceRef)
       || (epochIndex !== -1 && !epochId)
+      || evidenceRequested !== (baseRefIndex !== -1)
+      || (baseRefIndex !== -1 && !baseRef)
     ) {
       contextCheckpointUsage();
+    }
+    let sourceEvidence;
+    if (evidenceRequested) {
+      let evidence;
+      try {
+        evidence = JSON.parse(readBoundedStdin(64 * 1024));
+      } catch {
+        // Missing, malformed or oversized evidence must not be reused.
+      }
+      sourceEvidence = verifyCheckpointSource({ cwd: process.cwd(), baseRef, evidence });
     }
     result = resolveCheckpoint({
       cwd: process.cwd(),
       resolution,
       promotionSourceRef,
       epochId,
+      sourceEvidence,
       env: process.env,
     });
   } else {
@@ -352,7 +437,10 @@ function runContextCheckpoint(args) {
   } else {
     writeContextCheckpointText(action, result);
   }
-  process.exit(result.availability === "available" ? 0 : 1);
+  // "Not recorded" is an advisory allow (nothing to reuse), so it must not exit as a failure.
+  const sourceRefused = result.source_evidence?.status === "NOT_REUSABLE"
+    && result.source_evidence?.reason_code !== "checkpoint_source_not_recorded";
+  process.exit(result.availability === "available" && !sourceRefused ? 0 : 1);
 }
 
 function onlyOptions(values, allowed) {
@@ -360,7 +448,7 @@ function onlyOptions(values, allowed) {
   for (let index = 0; index < values.length; index += 1) {
     const value = values[index];
     if (!allowedSet.has(value)) return false;
-    if (value === "--promotion-source" || value === "--epoch") index += 1;
+    if (value === "--promotion-source" || value === "--epoch" || value === "--base-ref") index += 1;
   }
   return true;
 }
@@ -379,10 +467,18 @@ function writeContextCheckpointText(action, result) {
   if (result.resolution) process.stdout.write(`resolution: ${result.resolution}\n`);
   if (action === "handoff-preflight") {
     process.stdout.write(`context_checkpoint: ${result.context_checkpoint}\n`);
-    process.stdout.write("handoff: allowed (advisory; not a hard block)\n");
+    process.stdout.write(result.allow_handoff === false
+      ? "handoff: blocked (source evidence not reusable)\n"
+      : "handoff: allowed (advisory; not a hard block)\n");
     if (result.checkpoint_state === "review_needed") {
       process.stdout.write("choices: checkpoint | no_update | continue_unresolved\n");
     }
+  }
+  if (result.source_evidence) {
+    const { status, reason_code, approval_validity } = result.source_evidence;
+    process.stdout.write(`source_evidence: ${status}${reason_code ? ` (${reason_code})` : ""}\n`);
+    process.stdout.write(`approval_validity: ${approval_validity}\n`);
+    process.stdout.write(`reuse_eligible: ${result.source_evidence.reuse_eligible}\n`);
   }
   if (result.manual_checkpoint_required) {
     process.stdout.write("manual_action: run a Manual Context Checkpoint review\n");
@@ -391,14 +487,13 @@ function writeContextCheckpointText(action, result) {
 
 function contextCheckpointUsage() {
   process.stderr.write("usage: oh-my-ai context-checkpoint status [--json]\n");
-  process.stderr.write("       oh-my-ai context-checkpoint handoff-preflight [--json]\n");
-  process.stderr.write("       oh-my-ai context-checkpoint resolve checkpointed --promotion-source <sanitized-ref> [--epoch <opaque-epoch-id>] [--json]\n");
-  process.stderr.write("       oh-my-ai context-checkpoint resolve no-update [--epoch <opaque-epoch-id>] [--json]\n");
+  process.stderr.write("       oh-my-ai context-checkpoint handoff-preflight [--recorded-source | --evidence-stdin] --base-ref <local-ref> [--json]\n");
+  process.stderr.write("       oh-my-ai context-checkpoint resolve checkpointed --promotion-source <sanitized-ref> [--epoch <opaque-epoch-id>] [--evidence-stdin --base-ref <local-ref>] [--json]\n");
+  process.stderr.write("       oh-my-ai context-checkpoint resolve no-update [--epoch <opaque-epoch-id>] [--evidence-stdin --base-ref <local-ref>] [--json]\n");
   process.exit(2);
 }
 
-function readWorkViewStdin() {
-  const limit = 8 * 1024 * 1024;
+function readBoundedStdin(limit) {
   const buffer = Buffer.allocUnsafe(limit + 1);
   let total = 0;
   while (true) {
@@ -465,5 +560,7 @@ function usage(error) {
   process.stderr.write("       oh-my-ai work-start -- <task>\n");
   process.stderr.write("       oh-my-ai jira-ticket --json <runtime-protocol-json>\n");
   process.stderr.write("       oh-my-ai work-view --stdin-json [--relations|--jira-observations]\n");
+  process.stderr.write("       oh-my-ai install   (doctor → install-shared → install-dev-main-flow; 충돌 시 중단)\n");
+  process.stderr.write("       oh-my-ai update    (clean + tracking branch → git pull --ff-only → install)\n");
   process.exit(error ? 2 : 0);
 }

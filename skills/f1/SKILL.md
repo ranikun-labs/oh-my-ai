@@ -1,7 +1,6 @@
 ---
 name: f1
-description: Explicit-only Korean F1 summary and development reporting. Choose a concise answer for questions, design or research and preserve the existing report and advisory contract for development outcomes. Invoke only when the user types /f1.
-disable-model-invocation: true
+description: Formal Korean F1 development and goal report, with its structure check. Use when a development or goal outcome needs an F1 report; propose it first rather than applying it to ordinary questions, design, or research answers. Also runs on an explicit /f1.
 metadata:
   source: born-here
   summary: 일반 질문·설계·연구의 핵심정리와 개발 F1 보고를 구분하고 정식 보고서의 구조 검사를 유지
@@ -9,7 +8,7 @@ metadata:
 
 # /f1 — 목표 중심 핵심정리와 개발 결과 보고
 
-명시 호출(`/f1`) 전용이다. 질문 의도와 요청한 산출물에 맞게 출력 형태를 선택한다. 별도의 실행·위임·원격 쓰기 권한을 부여하지 않는다.
+사용자는 `/f1`로 언제든 호출할 수 있다. AI는 개발·목표 결과의 정식 보고가 필요할 때 "/f1로 정식 보고할까요?"라고 먼저 제안하고, 승인된 오더면 바로 실행한다. 질문 의도와 요청한 산출물에 맞게 출력 형태를 선택한다. 별도의 실행·위임·원격 쓰기 권한을 부여하지 않는다.
 
 ## 절차
 1. `skills/engineering-communication-ko/SKILL.md`의 공통 작성 원칙과 출력 선택 기준을 읽고 적용한다. F1 계약은 여기서 중복 정의하지 않는다.
@@ -20,7 +19,9 @@ metadata:
    - 옵션과 사용법은 스크립트 헤더와 `docs/examples/f1-report-rpl119.md`를 따른다.
    - 스크립트, 예시, 원본 보고서는 수정하지 않는다. 구조 오류가 있는 정식 보고서를 일반 핵심정리로 재분류하여 검사 실패를 피하지 않는다.
    - 일반 연구·설계·질문 자료 파일이라는 이유만으로 정식 개발 F1 검사기를 실행하지 않는다. 기존 정식 보고 및 검사 상태는 그대로 기록한다.
-5. 결과를 자연스러운 한국어로 전달한다. 필요한 배경과 실제 의미를 먼저, 검증 근거는 보존하여 뒤에 둔다.
+5. 채팅 응답의 기본 형식은 `engineering-communication-ko`의 "채팅 기본 F1 — 30초 안에 파악" 구조다(🔴 지금 정하실 것, 결정마다 1줄 → 🟡 다음 순서 표 → ⚪ 나중에 → 결정 개수 한 줄). 정식 여덟 절 보고서는 파일 보고나 "자세히" 요청에만 쓴다. 제목 아래 한 줄로 전체 목표 속 의미를 먼저 두고, 검증 근거는 표 안에 짧게 보존한다.
+
+6. 결론 줄·결정 질문 박스·티켓 요청 표 등 대화 부품은 `docs/harness/communication-spec.md`(소통 규격)를 따른다. 규칙을 이 Skill에 복사하지 않는다.
 
 ## 한계
 - advisory는 **구조 검사일 뿐**이다. 독자의 이해도·URL·SHA·테스트 결과의 진실성, 독립 검토, Native Runtime 증명은 검증하지 않는다.

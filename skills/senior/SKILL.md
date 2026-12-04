@@ -1,7 +1,6 @@
 ---
 name: senior
-description: Explicit-only senior design, contract, and risk review in three modes (Preflight, fixed-base read-only Review, Delta Closure) plus a one-pass Prompt Preflight that corrects a delegated or pasted work prompt before execution. Invoke only when the user types /senior.
-disable-model-invocation: true
+description: Senior design, contract, and risk review in three modes (Preflight, fixed-base read-only Review, Delta Closure) plus a one-pass Prompt Preflight that corrects a delegated or pasted work prompt before execution. Run Preflight right before an approved development start or delegation; for other design or risk questions, propose invoking it first instead of running it. A self-check by the agent that writes the change is not an independent Review. Also runs on an explicit /senior.
 metadata:
   source: born-here
   summary: 시니어 수준 설계·계약·위험을 Preflight·독립 Review·Delta Closure 3모드와 작업 프롬프트 1회 사전 보정(Prompt Preflight)으로 검토
@@ -9,7 +8,7 @@ metadata:
 
 # /senior — 시니어 설계·위험 검토
 
-명시 호출(`/senior`) 전용이다. 모델이 자율적으로 호출하지 않는다.
+사용자는 `/senior`로 언제든 호출할 수 있다. AI는 승인된 개발 착수·위임 직전의 Preflight만 바로 실행한다. 그 밖의 설계·위험 검토는 "/senior로 검토할까요?"라고 먼저 제안하고 승인 후 실행한다. AI가 스스로 실행한 검토는 독립 Review로 세지 않는다.
 
 ## 입력
 - 대상 Repository와 PR 번호 또는 작업 설명
@@ -26,7 +25,7 @@ metadata:
 | Prompt Preflight | 위임·붙여넣기 작업 프롬프트를 실행 전에 한 번 보정 | 없음 (보정 결과는 프롬프트 문안에만 반영) |
 
 - Preflight 판정: `READY` / `CHANGES_REQUIRED` / `BLOCKED` (Prompt Preflight도 같은 판정을 쓴다)
-- Review 심각도: `BLOCKER` / `MAJOR` / `MINOR` / `NOTE`
+- Review 심각도: `BLOCKER` / `MAJOR` / `MINOR` / `NOTE`. 심각도를 매기기 전에 변경의 실제 영향(안전 경계 여부)으로 검수 등급을 `instructions/harness.md`의 "린 개발 기본값"에 따라 먼저 정한다. 파일 종류로 정하지 않는다. 도달 가능한 안전 경계 우회는 등급과 무관하게 MAJOR 이상이고, MINOR 상한은 안전 경계를 넘지 않는 advisory·개인 도구 대상 적대적 시나리오에만 적용한다.
 - Delta 판정: Finding별 `CLOSED` / `OPEN` / `UNKNOWN`
 
 ## Prompt Preflight — 작업 프롬프트 1회 보정
@@ -59,9 +58,21 @@ metadata:
 - 남은 Owner 결정
 - 착수 판정: `READY` / `CHANGES_REQUIRED` / `BLOCKED`
 
+## 심각도·Finding 처리 규칙 (단일 원본 — 다른 Skill은 여기를 참조)
+
+- **BLOCKER**: 진행·병합 자체가 불가능 (예: 빌드 파손, 승인된 게이트 위반).
+- **MAJOR**: 다음 4가지만 해당. 안전 경계 우회 / 데이터 손실·덮어쓰기 / 중복 실행·중복 생성 / 거짓 성공(일어나지 않은 일을 성공·PASS로 보고).
+- **MINOR**: 그 밖의 실제 결함. 판정·병합을 막지 않는다. PR의 `알려진 한계 / Known limitations`에 기록하고 후속 티켓을 제안한다.
+- **NOTE**: 선택적 개선. 백로그만 기록하며 현재 범위에 자동으로 추가하지 않는다.
+- MAJOR 수정에는 수정 전 실패·수정 후 통과하는 재현 테스트를 반드시 붙인다.
+- Delta 재검토 범위는 이전 BLOCKER/MAJOR의 종결 여부와, 이번 변경이 일으키거나 새로 노출하는 회귀다. 변경되지 않은 경로라도 이번 변경의 영향을 받으면 회귀 검토에 포함한다. 이번 변경과 무관한 기존 결함만 범위 밖 관찰로 기록하며 판정에 영향을 주지 않는다.
+- 같은 유형의 Finding이 두 차례 검토 라운드에서 반복되면 건별 패치를 멈추고 테스트 또는 설계 접근을 바꾼다.
+
 ## 원칙
 - 검토 기준(트레이드오프와 추천 1개, 실패 모드 우선, 증거 없는 단언 금지, 숨은 비용 명시)은 `instructions/harness.md`의 "품질 기준 — 네카라 시니어 실무급"을 따른다. 이 Skill에 복사하지 않는다.
 - 이 Skill의 호출 시점과 위치는 상위 Workflow가 정한다. 이 Skill은 특정 Workflow를 전제하지 않는다.
+- Preflight에서는 승인된 완료 기준을 충족하는 최소 변경과 위험에 비례하는 검증을 정한다. 근거를 재사용할 때는 대상 변경, 검증 조건, 필수 Gate에 여전히 적용되는지 확인하고 영향받은 근거만 갱신한다. 근거의 대상 HEAD SHA가 현재 대상 HEAD SHA와 같을 때만 재사용하고, 다르면 해당 근거를 재검증한다.
+- 반복 집계나 상태 확인은 기존 스크립트·CLI로 처리한다. 필수 검증과 승인까지 충족하면 종결하고, 수락에 영향을 주지 않는 개선은 기존 백로그 후보로 남긴다.
 - 같은 세션에서 Writer와 Reviewer를 겸하면 독립 Review를 충족하지 않은 것으로 명시한다. `UNKNOWN`은 실제 세션 분리를 확인할 수 없을 때만 쓴다.
 
 ## 출력

@@ -8,9 +8,13 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   checkpointHandoffPreflight,
   checkpointStatus,
+  gitCommandOutcome,
+  SESSION_END_GIT_BUDGET_MS,
+  gitTimeoutMs,
   notifyUnresolvedCheckpoint,
   recordCheckpointActivity,
   resolveCheckpoint,
+  verifyCheckpointSource,
 } from "./lib/context-checkpoint-state.mjs";
 
 const productRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
@@ -27,6 +31,406 @@ try {
     HOME: path.join(sandbox, "home"),
     XDG_STATE_HOME: stateHome,
   };
+
+  const evidenceRepo = makeRepository("checkpoint-source");
+  const gitValue = (...args) => {
+    const result = spawnSync("git", args, { cwd: evidenceRepo, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const base = gitValue("rev-parse", "HEAD");
+  runGit(evidenceRepo, ["branch", "evidence-base"]);
+  runGit(evidenceRepo, ["commit", "--allow-empty", "-qm", "candidate"]);
+  const evidence = { base, head: gitValue("rev-parse", "HEAD"), tree: gitValue("rev-parse", "HEAD^{tree}") };
+  const baseRef = "refs/heads/evidence-base";
+  // Reuse is judged against the source a checkpoint resolution recorded, so record it first.
+  recordCheckpointActivity({
+    cwd: evidenceRepo,
+    runtime: "claude",
+    sessionId: "evidence-session",
+    eventId: "evidence-event",
+    signalKind: "file_mutation",
+    env: fixtureEnv,
+  });
+  const evidenceRecord = resolveCheckpoint({
+    cwd: evidenceRepo,
+    resolution: "no_update",
+    sourceEvidence: verifyCheckpointSource({ cwd: evidenceRepo, baseRef, evidence }),
+    env: fixtureEnv,
+  });
+  assert.equal(evidenceRecord.availability, "available", JSON.stringify(evidenceRecord));
+  assert.deepEqual(evidenceRecord.source_identity, evidence);
+  // Without evidence the recorded source alone is checked. JSON null is not "no evidence".
+  const recordedOnly = runEntry(evidenceRepo, fixtureEnv,
+    ["context-checkpoint", "handoff-preflight", "--recorded-source", "--base-ref", baseRef, "--json"]);
+  assert.equal(recordedOnly.status, 0, recordedOnly.stderr);
+  assert.equal(JSON.parse(recordedOnly.stdout).source_evidence.status, "LOCAL_SOURCE_MATCH");
+  const nullEvidence = runEntry(evidenceRepo, fixtureEnv,
+    ["context-checkpoint", "handoff-preflight", "--evidence-stdin", "--base-ref", baseRef, "--json"], "null");
+  assert.equal(nullEvidence.status, 1);
+  assert.equal(JSON.parse(nullEvidence.stdout).source_evidence.reason_code, "invalid_source_identity");
+  const observeEvidence = (payload, expected, reason, ref = baseRef) => {
+    const result = runEntry(evidenceRepo, fixtureEnv,
+      ["context-checkpoint", "handoff-preflight", "--evidence-stdin", "--base-ref", ref, "--json"],
+      payload);
+    assert.equal(result.status, expected === "LOCAL_SOURCE_MATCH" ? 0 : 1, result.stderr);
+    const output = JSON.parse(result.stdout);
+    assert.equal(output.source_evidence.status, expected);
+    assert.equal(output.source_evidence.reason_code, reason);
+    assert.equal(output.source_evidence.approval_validity, "NOT_VERIFIED");
+    const eligible = expected === "LOCAL_SOURCE_MATCH";
+    assert.equal(output.reuse_eligible, eligible);
+    assert.equal(output.allow_handoff, eligible);
+    assert.equal(output.hard_block, !eligible);
+    assert.equal(output.checkpoint_state, "clean");
+  };
+  const observeDenied = (payload, reason, ref) => observeEvidence(payload, "NOT_REUSABLE", reason, ref);
+  observeEvidence({ ...evidence, approval: "must not become authoritative" }, "LOCAL_SOURCE_MATCH");
+  // Caller evidence must equal the recorded source; it can no longer stand in for the reference.
+  observeDenied({ ...evidence, head: "0".repeat(40) }, "evidence_mismatch");
+  observeDenied({ ...evidence, tree: "0".repeat(40) }, "evidence_mismatch");
+  observeDenied({ ...evidence, base: "0".repeat(40) }, "evidence_mismatch");
+  observeDenied({ ...evidence, base: "HEAD" }, "invalid_source_identity");
+  observeDenied("", "invalid_source_identity");
+  observeDenied("x".repeat(65537), "invalid_source_identity");
+  observeDenied(evidence, "base_not_verified", "refs/heads/nonexistent");
+  runGit(evidenceRepo, ["branch", "-f", "evidence-base", "HEAD"]);
+  observeDenied(evidence, "base_changed");
+  runGit(evidenceRepo, ["branch", "-f", "evidence-base", base]);
+
+  const tracked = path.join(evidenceRepo, "README.md");
+  const original = fs.readFileSync(tracked);
+  fs.appendFileSync(tracked, "changed");
+  observeDenied(evidence, "worktree_dirty");
+  runGit(evidenceRepo, ["add", "README.md"]);
+  observeDenied(evidence, "worktree_dirty");
+  fs.writeFileSync(tracked, original);
+  runGit(evidenceRepo, ["add", "README.md"]);
+  for (const flag of ["assume-unchanged", "skip-worktree"]) {
+    runGit(evidenceRepo, ["update-index", `--${flag}`, "README.md"]);
+    fs.appendFileSync(tracked, "hidden change");
+    observeDenied(evidence, "worktree_visibility_unverified");
+    runGit(evidenceRepo, ["update-index", `--no-${flag}`, "README.md"]);
+    fs.writeFileSync(tracked, original);
+  }
+  fs.writeFileSync(path.join(evidenceRepo, "untracked.txt"), "fixture");
+  observeDenied(evidence, "worktree_dirty");
+  // Denied evidence must also be refused by the reuse path (resolve), before any state write.
+  const deniedResolve = runEntry(evidenceRepo, fixtureEnv,
+    ["context-checkpoint", "resolve", "checkpointed", "--promotion-source", "context-checkpoint-fixture",
+      "--evidence-stdin", "--base-ref", baseRef, "--json"],
+    { ...evidence, head: "0".repeat(40) });
+  assert.equal(deniedResolve.status, 1, deniedResolve.stderr);
+  const deniedResolveOutput = JSON.parse(deniedResolve.stdout);
+  assert.equal(deniedResolveOutput.reuse_eligible, false);
+  assert.equal(deniedResolveOutput.allow_handoff, false);
+  assert.equal(deniedResolveOutput.reason_code, "source_evidence_not_reusable");
+  assert.equal(deniedResolveOutput.changed, false);
+  fs.rmSync(path.join(evidenceRepo, "untracked.txt"));
+  pass("RPL-154 source evidence via handoff-preflight and resolve (16 cases)");
+
+  // Default path (no evidence) must never claim reuse.
+  const docRepo = makeRepository("documented-preflight");
+  runGit(docRepo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  runGit(docRepo, ["commit", "--allow-empty", "-qm", "candidate"]);
+  const withoutEvidence = runEntry(docRepo, fixtureEnv, ["context-checkpoint", "handoff-preflight", "--json"]);
+  assert.equal(withoutEvidence.status, 0, withoutEvidence.stderr);
+  const withoutEvidenceOutput = JSON.parse(withoutEvidence.stdout);
+  assert.equal(withoutEvidenceOutput.reuse_eligible, false);
+  assert.equal(withoutEvidenceOutput.source_evidence.status, "NOT_PROVIDED");
+  assert.equal(withoutEvidenceOutput.allow_handoff, true);
+
+  recordCheckpointActivity({
+    cwd: docRepo,
+    runtime: "claude",
+    sessionId: "documented-session",
+    eventId: "documented-event",
+    signalKind: "file_mutation",
+    env: fixtureEnv,
+  });
+  const docRecord = resolveCheckpoint({
+    cwd: docRepo,
+    resolution: "no_update",
+    sourceEvidence: verifyCheckpointSource({ cwd: docRepo, baseRef: "refs/remotes/origin/master", evidence: currentEvidence(docRepo) }),
+    env: fixtureEnv,
+  });
+  assert.equal(docRecord.availability, "available", JSON.stringify(docRecord));
+  // The invocation documented in handoff-prompt must apply the source check, clean and dirty.
+  const handoffSkill = fs.readFileSync(path.join(productRoot, "skills", "handoff-prompt", "SKILL.md"), "utf8");
+  const documentedBlock = [...handoffSkill.matchAll(/```bash\n([\s\S]*?)```/gu)]
+    .map((match) => match[1])
+    .find((block) => block.includes("handoff-preflight --recorded-source"));
+  assert.ok(documentedBlock, "handoff-prompt must document the evidence-bound preflight");
+  const documentedCommand = documentedBlock.replaceAll(
+    "oh-my-ai context-checkpoint",
+    `${JSON.stringify(process.execPath)} ${JSON.stringify(publicEntry)} context-checkpoint`,
+  );
+  const runDocumented = () => spawnSync("bash", ["-c", documentedCommand], {
+    cwd: docRepo,
+    env: fixtureEnv,
+    encoding: "utf8",
+  });
+  const documentedClean = runDocumented();
+  assert.equal(documentedClean.status, 0, documentedClean.stderr);
+  assert.match(documentedClean.stdout, /source_evidence: LOCAL_SOURCE_MATCH/u);
+  assert.match(documentedClean.stdout, /reuse_eligible: true/u);
+  fs.writeFileSync(path.join(docRepo, "untracked.txt"), "fixture");
+  const documentedDirty = runDocumented();
+  assert.equal(documentedDirty.status, 1, documentedDirty.stdout);
+  assert.match(documentedDirty.stdout, /source_evidence: NOT_REUSABLE \(worktree_dirty\)/u);
+  assert.match(documentedDirty.stdout, /reuse_eligible: false/u);
+  assert.doesNotMatch(documentedDirty.stdout, /NOT_PROVIDED/u);
+  pass("RPL-154 handoff-prompt documented preflight applies the source check; default path never reuses");
+
+  // Scale: Git output for 60k paths exceeds Node's 1 MiB spawnSync default; the verdict must still be computed.
+  const scaleRepo = path.join(sandbox, "scale-60k");
+  fs.mkdirSync(scaleRepo, { recursive: true });
+  runGit(scaleRepo, ["init", "-q"]);
+  runGit(scaleRepo, ["config", "user.email", "fixture@example.invalid"]);
+  runGit(scaleRepo, ["config", "user.name", "Fixture"]);
+  const scaleFiles = 60000;
+  for (let index = 0; index < scaleFiles; index += 1) {
+    const directory = path.join(scaleRepo, `pkg-${String(index % 100).padStart(3, "0")}`, "generated-fixture-tree");
+    if (index < 100) fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(directory, `module-file-${index}.txt`), `${index}\n`);
+  }
+  runGit(scaleRepo, ["add", "-A"]);
+  runGit(scaleRepo, ["commit", "-qm", "scale fixture"]);
+  const scaleHead = spawnSync("git", ["rev-parse", "HEAD", "HEAD^{tree}"], { cwd: scaleRepo, encoding: "utf8" }).stdout.trim().split("\n");
+  runGit(scaleRepo, ["branch", "scale-base"]);
+  const scaleEvidence = { base: scaleHead[0], head: scaleHead[0], tree: scaleHead[1] };
+  const scaleOutcome = gitCommandOutcome(scaleRepo, ["ls-files", "-v", "-z"], { timeout: 1 });
+  assert.equal(scaleOutcome.reason, "git_timeout");
+  // The env var sets the shared git budget per checkpoint operation (default 3000 ms).
+  const savedTimeoutEnv = process.env.OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS;
+  try {
+    assert.equal(gitTimeoutMs({}), 3000);
+    assert.equal(gitTimeoutMs({ OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS: "20000" }), 20000);
+    for (const invalid of ["", "0", "-5", "1.5", "abc", "60001"]) {
+      assert.equal(gitTimeoutMs({ OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS: invalid }), 3000, invalid);
+    }
+    assert.ok(SESSION_END_GIT_BUDGET_MS <= 500, "SessionEnd budget must fit a 1 s hook limit with node startup");
+    process.env.OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS = "1";
+    assert.equal(gitCommandOutcome(scaleRepo, ["ls-files", "-v", "-z"]).reason, "git_timeout");
+    process.env.OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS = "not-a-number";
+    assert.equal(gitCommandOutcome(scaleRepo, ["ls-files", "-v", "-z"]).ok, true);
+  } finally {
+    if (savedTimeoutEnv === undefined) delete process.env.OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS;
+    else process.env.OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS = savedTimeoutEnv;
+  }
+  // Shared budget: a 1 ms total cannot cover the 60k-file ls-files plus the other git calls, so it must fail closed.
+  const budgetDenied = verifyCheckpointSource({ cwd: scaleRepo, baseRef: "refs/heads/scale-base", evidence: scaleEvidence, gitBudgetMs: 1 });
+  assert.equal(budgetDenied.reuse_eligible, false);
+  assert.equal(budgetDenied.status, "NOT_REUSABLE");
+  // Hook path: SessionEnd (1 s hook limit) finishes with an empty result on a normal repository.
+  const budgetSessionEnd = runEntry(primary, fixtureEnv, ["hook", "claude", "SessionEnd"],
+    { session_id: "budget-session", cwd: primary, hook_event_name: "SessionEnd" });
+  assert.equal(budgetSessionEnd.status, 0, budgetSessionEnd.stderr);
+  const scaleLimit = gitCommandOutcome(scaleRepo, ["ls-files", "-v", "-z"], { maxBuffer: 1024 });
+  assert.equal(scaleLimit.reason, "git_output_limit");
+  const scaleStart = Date.now();
+  const scaleClean = verifyCheckpointSource({ cwd: scaleRepo, baseRef: "refs/heads/scale-base", evidence: scaleEvidence });
+  const scaleElapsedMs = Date.now() - scaleStart;
+  assert.equal(scaleClean.status, "LOCAL_SOURCE_MATCH");
+  assert.equal(scaleClean.reuse_eligible, true);
+  fs.writeFileSync(path.join(scaleRepo, "pkg-000", "generated-fixture-tree", "module-file-0.txt"), "changed\n");
+  const scaleDirty = verifyCheckpointSource({ cwd: scaleRepo, baseRef: "refs/heads/scale-base", evidence: scaleEvidence });
+  assert.deepEqual([scaleDirty.status, scaleDirty.reason_code], ["NOT_REUSABLE", "worktree_dirty"]);
+  pass(`RPL-154 60k-file scale evidence (clean and dirty verdicts, ${scaleElapsedMs} ms clean)`);
+
+  // Submodule content hidden by the submodule's own index is invisible to the superproject's
+  // git status and ls-files check, so the verdict must inspect inside each initialized submodule.
+  const submoduleSource = makeRepository("submodule-source");
+  const submoduleRepo = makeRepository("superproject-with-submodule");
+  runGit(submoduleRepo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", submoduleSource, "vendor"]);
+  runGit(submoduleRepo, ["commit", "-qm", "add vendor submodule"]);
+  runGit(submoduleRepo, ["branch", "submodule-base"]);
+  const submoduleHead = spawnSync("git", ["rev-parse", "HEAD", "HEAD^{tree}"], { cwd: submoduleRepo, encoding: "utf8" })
+    .stdout.trim().split("\n");
+  const submoduleEvidence = {
+    base: spawnSync("git", ["rev-parse", "refs/heads/submodule-base"], { cwd: submoduleRepo, encoding: "utf8" }).stdout.trim(),
+    head: submoduleHead[0],
+    tree: submoduleHead[1],
+  };
+  const submoduleClean = verifyCheckpointSource({ cwd: submoduleRepo, baseRef: "refs/heads/submodule-base", evidence: submoduleEvidence });
+  assert.equal(submoduleClean.status, "LOCAL_SOURCE_MATCH", JSON.stringify(submoduleClean));
+  const vendorDirectory = path.join(submoduleRepo, "vendor");
+  for (const flag of ["assume-unchanged", "skip-worktree"]) {
+    runGit(vendorDirectory, ["update-index", `--${flag}`, "README.md"]);
+    fs.appendFileSync(path.join(vendorDirectory, "README.md"), "hidden submodule change\n");
+    // Precondition: the superproject itself reports nothing, so only a submodule-aware check can see the change.
+    assert.equal(spawnSync("git", ["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"],
+      { cwd: submoduleRepo, encoding: "utf8" }).stdout, "", `${flag}: superproject status must be blind to this change`);
+    const hiddenSubmoduleChange = verifyCheckpointSource({ cwd: submoduleRepo, baseRef: "refs/heads/submodule-base", evidence: submoduleEvidence });
+    assert.deepEqual([hiddenSubmoduleChange.status, hiddenSubmoduleChange.reason_code],
+      ["NOT_REUSABLE", "worktree_visibility_unverified"], `${flag} submodule change must not be reusable`);
+    runGit(vendorDirectory, ["update-index", `--no-${flag}`, "README.md"]);
+    runGit(vendorDirectory, ["checkout", "--", "README.md"]);
+  }
+  const submoduleRestored = verifyCheckpointSource({ cwd: submoduleRepo, baseRef: "refs/heads/submodule-base", evidence: submoduleEvidence });
+  assert.equal(submoduleRestored.status, "LOCAL_SOURCE_MATCH");
+  pass("RPL-154 hidden submodule content (assume-unchanged/skip-worktree inside submodule) is not reusable");
+
+  // Codex review (PR #234 MAJOR): git submodule status marks an inactive submodule with "-" and
+  // a path containing parentheses carries a "(describe)" lookalike suffix. The verdict must not
+  // skip the inactive submodule silently, and the path must be read without parsing that suffix.
+  const edgeSource = makeRepository("submodule-edge-source");
+  const edgeRepo = makeRepository("superproject-with-edge-submodules");
+  runGit(edgeRepo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", edgeSource, "vendor (beta)"]);
+  runGit(edgeRepo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", edgeSource, "deinit-me"]);
+  runGit(edgeRepo, ["commit", "-qm", "add edge submodules"]);
+  runGit(edgeRepo, ["branch", "edge-base"]);
+  const edgeHead = spawnSync("git", ["rev-parse", "HEAD", "HEAD^{tree}"], { cwd: edgeRepo, encoding: "utf8" })
+    .stdout.trim().split("\n");
+  const edgeEvidence = {
+    base: spawnSync("git", ["rev-parse", "refs/heads/edge-base"], { cwd: edgeRepo, encoding: "utf8" }).stdout.trim(),
+    head: edgeHead[0],
+    tree: edgeHead[1],
+  };
+  const edgeClean = verifyCheckpointSource({ cwd: edgeRepo, baseRef: "refs/heads/edge-base", evidence: edgeEvidence });
+  assert.equal(edgeClean.status, "LOCAL_SOURCE_MATCH", `parenthesized submodule path must verify clean: ${JSON.stringify(edgeClean)}`);
+  const parenDirectory = path.join(edgeRepo, "vendor (beta)");
+  runGit(parenDirectory, ["update-index", "--assume-unchanged", "README.md"]);
+  fs.appendFileSync(path.join(parenDirectory, "README.md"), "hidden change in parenthesized path\n");
+  const parenHidden = verifyCheckpointSource({ cwd: edgeRepo, baseRef: "refs/heads/edge-base", evidence: edgeEvidence });
+  assert.deepEqual([parenHidden.status, parenHidden.reason_code],
+    ["NOT_REUSABLE", "worktree_visibility_unverified"], "hidden change under a parenthesized submodule path must block reuse");
+  runGit(parenDirectory, ["update-index", "--no-assume-unchanged", "README.md"]);
+  runGit(parenDirectory, ["checkout", "--", "README.md"]);
+  pass("RPL-154 submodule path with parentheses is read verbatim and its hidden change is still blocked");
+
+  runGit(edgeRepo, ["submodule", "deinit", "-q", "-f", "deinit-me"]);
+  const inactive = verifyCheckpointSource({ cwd: edgeRepo, baseRef: "refs/heads/edge-base", evidence: edgeEvidence });
+  assert.deepEqual([inactive.status, inactive.reason_code],
+    ["NOT_REUSABLE", "submodule_inactive_unverified"], "deinitialized submodule must be reported unverified, not clean");
+  assert.equal(inactive.reuse_eligible, false);
+  runGit(edgeRepo, ["-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init", "deinit-me"]);
+  const reinitialized = verifyCheckpointSource({ cwd: edgeRepo, baseRef: "refs/heads/edge-base", evidence: edgeEvidence });
+  assert.equal(reinitialized.status, "LOCAL_SOURCE_MATCH", JSON.stringify(reinitialized));
+  pass("RPL-154 inactive (deinitialized) submodule is reported unverified and clears after init");
+
+  // A hung git call must not outlive the hook's own time limit (PostToolUse/SessionStart: 5 s).
+  // With the largest allowed override, the hook must still answer explicitly within its budget.
+  const hangingGitBin = path.join(sandbox, "hanging-git-bin");
+  fs.mkdirSync(hangingGitBin, { recursive: true });
+  fs.writeFileSync(path.join(hangingGitBin, "git"), "#!/bin/sh\nexec sleep 30\n", { mode: 0o755 });
+  const hookStart = Date.now();
+  const hung = spawnSync(process.execPath, [publicEntry, "hook", "claude", "PostToolUse"], {
+    cwd: primary,
+    env: {
+      ...fixtureEnv,
+      PATH: `${hangingGitBin}${path.delimiter}${process.env.PATH}`,
+      OH_MY_AI_CHECKPOINT_GIT_TIMEOUT_MS: "60000",
+    },
+    input: JSON.stringify({
+      session_id: "hung-git-session",
+      cwd: primary,
+      hook_event_name: "PostToolUse",
+      tool_name: "Write",
+      tool_use_id: "hung-git-tool",
+    }),
+    encoding: "utf8",
+    timeout: 9000,
+  });
+  const hungElapsedMs = Date.now() - hookStart;
+  assert.equal(hung.error, undefined, `hook must not be killed by its time limit (${hung.error?.code})`);
+  assert.equal(hung.status, 0, hung.stderr);
+  assert.match(hung.stdout, /availability: unavailable \(budget_exhausted\)/u, hung.stdout);
+  assert.ok(hungElapsedMs < 5000, `hook must finish inside 5 s (took ${hungElapsedMs} ms)`);
+  pass(`RPL-154 hung git inside the 5 s hook answers explicitly (budget_exhausted, ${hungElapsedMs} ms)`);
+
+  // Reuse must be judged against the source the checkpoint recorded. Rebuilding base/head/tree
+  // from the current Git state always matches itself, so the documented preflight would never refuse.
+  const recordedRepo = makeRepository("recorded-source-reuse");
+  runGit(recordedRepo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  runGit(recordedRepo, ["commit", "--allow-empty", "-qm", "checkpointed work"]);
+  const recordedActivity = recordCheckpointActivity({
+    cwd: recordedRepo,
+    runtime: "claude",
+    sessionId: "recorded-source-session",
+    eventId: "recorded-source-event",
+    signalKind: "file_mutation",
+    env: fixtureEnv,
+  });
+  assert.equal(recordedActivity.checkpoint_state, "review_needed");
+  const recordedResolution = resolveCheckpoint({
+    cwd: recordedRepo,
+    resolution: "checkpointed",
+    promotionSourceRef: "context-checkpoint-recorded-source",
+    sourceEvidence: verifyCheckpointSource({
+      cwd: recordedRepo,
+      baseRef: "refs/remotes/origin/master",
+      evidence: currentEvidence(recordedRepo),
+    }),
+    env: fixtureEnv,
+  });
+  assert.equal(recordedResolution.availability, "available", JSON.stringify(recordedResolution));
+  const runDocumentedIn = (cwd) => spawnSync("bash", ["-c", documentedCommand], {
+    cwd,
+    env: fixtureEnv,
+    encoding: "utf8",
+  });
+  const recordedClean = runDocumentedIn(recordedRepo);
+  assert.equal(recordedClean.status, 0, recordedClean.stdout + recordedClean.stderr);
+  assert.match(recordedClean.stdout, /source_evidence: LOCAL_SOURCE_MATCH/u);
+  runGit(recordedRepo, ["commit", "--allow-empty", "-qm", "work after checkpoint"]);
+  const movedHead = runDocumentedIn(recordedRepo);
+  assert.equal(movedHead.status, 1, movedHead.stdout);
+  assert.match(movedHead.stdout, /source_evidence: NOT_REUSABLE \(head_or_tree_changed\)/u);
+  runGit(recordedRepo, ["reset", "-q", "--hard", "HEAD~1"]);
+  runGit(recordedRepo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  const movedBase = runDocumentedIn(recordedRepo);
+  assert.equal(movedBase.status, 1, movedBase.stdout);
+  assert.match(movedBase.stdout, /source_evidence: NOT_REUSABLE \(base_changed\)/u);
+  // No recorded source: reuse is not claimed, but the advisory handoff is not hard-blocked.
+  const unrecordedRepo = makeRepository("unrecorded-source");
+  const unrecorded = runEntry(unrecordedRepo, fixtureEnv,
+    ["context-checkpoint", "handoff-preflight", "--recorded-source", "--base-ref", "refs/heads/main", "--json"]);
+  const unrecordedOutput = JSON.parse(unrecorded.stdout);
+  assert.equal(unrecordedOutput.source_evidence.reason_code, "checkpoint_source_not_recorded");
+  assert.equal(unrecordedOutput.reuse_eligible, false);
+  assert.equal(unrecordedOutput.allow_handoff, true);
+  assert.equal(unrecordedOutput.hard_block, false);
+  // Advisory handoff with nothing to reuse is an allowed handoff: exit 0, not a false failure.
+  assert.equal(unrecorded.status, 0, unrecorded.stdout);
+  const unrecordedText = runEntry(unrecordedRepo, fixtureEnv,
+    ["context-checkpoint", "handoff-preflight", "--recorded-source", "--base-ref", "refs/heads/main"]);
+  assert.equal(unrecordedText.status, 0, unrecordedText.stdout);
+  assert.match(unrecordedText.stdout, /handoff: allowed/u);
+  pass("RPL-154 unrecorded source: handoff-preflight allows the advisory handoff with exit 0");
+  pass("RPL-154 documented preflight compares against the recorded checkpoint source (head and base moves refused)");
+
+  // The default recording procedure must record source evidence. Without it, a later
+  // handoff-preflight --recorded-source has nothing to compare against and never reuses.
+  const projectContextSkill = fs.readFileSync(path.join(productRoot, "skills", "project-context", "SKILL.md"), "utf8");
+  const recordingBlock = [...projectContextSkill.matchAll(/```bash\n([\s\S]*?)```/gu)]
+    .map((match) => match[1])
+    .find((block) => block.includes("resolve checkpointed"));
+  assert.ok(recordingBlock, "project-context must document the checkpointed resolution");
+  assert.match(recordingBlock, /resolve checkpointed[\s\S]*--evidence-stdin[\s\S]*--base-ref/u,
+    "default recording procedure must record source evidence");
+  const recordingRepo = makeRepository("project-context-recording");
+  runGit(recordingRepo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  runGit(recordingRepo, ["commit", "--allow-empty", "-qm", "checkpointed work"]);
+  const recordingActivity = recordCheckpointActivity({
+    cwd: recordingRepo,
+    runtime: "claude",
+    sessionId: "project-context-recording-session",
+    eventId: "project-context-recording-event",
+    signalKind: "file_mutation",
+    env: fixtureEnv,
+  });
+  assert.equal(recordingActivity.checkpoint_state, "review_needed");
+  const documentedRecording = recordingBlock
+    .replaceAll("oh-my-ai context-checkpoint", `${JSON.stringify(process.execPath)} ${JSON.stringify(publicEntry)} context-checkpoint`)
+    .replaceAll("<YYYYMMDD>-<short-slug>", "20261202-fixture");
+  const recorded = spawnSync("bash", ["-c", documentedRecording], { cwd: recordingRepo, env: fixtureEnv, encoding: "utf8" });
+  assert.equal(recorded.status, 0, recorded.stdout + recorded.stderr);
+  const laterReuse = runEntry(recordingRepo, fixtureEnv,
+    ["context-checkpoint", "handoff-preflight", "--recorded-source", "--base-ref", "refs/remotes/origin/master", "--json"]);
+  assert.equal(laterReuse.status, 0, laterReuse.stdout);
+  assert.equal(JSON.parse(laterReuse.stdout).source_evidence.status, "LOCAL_SOURCE_MATCH");
+  pass("RPL-154 project-context default recording procedure records source evidence for later reuse checks");
 
   const noActivity = checkpointStatus({ cwd: primary, env: fixtureEnv });
   assert.equal(noActivity.availability, "available");
@@ -250,7 +654,8 @@ try {
   assert.equal(checkpointStatus({ cwd: linkedWorktree, env: fixtureEnv }).checkpoint_state, "clean");
   pass("FX-CCG-011 같은 Repository의 다른 Worktree 상태 격리");
 
-  const stateFile = findOnlyStateFile(stateHome);
+  const primaryRepositoryHash = checkpointStatus({ cwd: primary, env: fixtureEnv }).repository_hash;
+  const stateFile = findStateFileForHash(stateHome, primaryRepositoryHash);
   fs.writeFileSync(stateFile, "{ corrupt json\n", "utf8");
   const corrupt = checkpointStatus({ cwd: primary, env: fixtureEnv });
   assert.equal(corrupt.availability, "unavailable");
@@ -947,6 +1352,10 @@ function makeLinkedWorktree(repository) {
   return directory;
 }
 
+function currentEvidence(cwd, baseRef = "refs/remotes/origin/master") {
+  const value = (...args) => spawnSync("git", args, { cwd, encoding: "utf8" }).stdout.trim();
+  return { base: value("rev-parse", baseRef), head: value("rev-parse", "HEAD"), tree: value("rev-parse", "HEAD^{tree}") };
+}
 function runGit(cwd, args) {
   const result = spawnSync("git", args, { cwd, encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr || result.stdout);
@@ -1116,11 +1525,6 @@ function readStoredActivityState(stateFile) {
   };
 }
 
-function findOnlyStateFile(root) {
-  const files = allFiles(root).filter(file => file.endsWith(".json"));
-  assert.ok(files.length >= 1, "expected at least one state file");
-  return files[0];
-}
 
 function findStateFileForHash(root, repositoryHash) {
   const file = allFiles(root).find(candidate => candidate.includes(repositoryHash) && candidate.endsWith(".json"));

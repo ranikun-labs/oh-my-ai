@@ -5,8 +5,8 @@ This is a source-evidence snapshot of Codex Local and Codex Cloud readiness. It 
 ## Verified Source
 
 - Canonical repository: `ranikun-labs/oh-my-ai`, default branch `master`, verified at commit [`bc307f07939ab5f676e30cbbeae983f07eeb8a10`](https://github.com/ranikun-labs/oh-my-ai/commit/bc307f07939ab5f676e30cbbeae983f07eeb8a10), tree `a9077a0f8f0a13f5d1fd0a00a61ab0da105f4eba`.
-- `skills/dev-main-flow/SKILL.md` is present at blob `a76e92fb8757d08b4d256e945f5d6076041e8e41`; its frontmatter retains `disable-model-invocation: true`.
-- `skills/dev-main-flow/agents/openai.yaml` is present at blob `de84c46575a1f85d1a34339b55291babab9d637a`; its policy retains `allow_implicit_invocation: false`.
+- `skills/dev-main-flow/SKILL.md` is present at blob `a76e92fb8757d08b4d256e945f5d6076041e8e41`; its frontmatter no longer sets `disable-model-invocation` (Claude may propose it; the user can still type it).
+- `skills/dev-main-flow/agents/openai.yaml` is present at blob `de84c46575a1f85d1a34339b55291babab9d637a`; its policy is `allow_implicit_invocation: false` (Owner-approved 2026-12-02: Codex must not invoke this Skill implicitly; a long run starts only on explicit invocation). The earlier `true` value (set in `d1f9b60`) is superseded.
 - `.agents/skills/dev-main-flow` is a tracked repository symlink to `../../skills/dev-main-flow` (blob `58c5312d31d6f085f533c59ac5bc2ad6d3f5be19`). A repo-local discovery link is source evidence only; it does not establish a user-machine installation or call.
 
 ## Client Readiness Matrix
@@ -21,8 +21,8 @@ This is a source-evidence snapshot of Codex Local and Codex Cloud readiness. It 
 
 ## Client Boundaries
 
-- Keep Claude's existing `disable-model-invocation: true` in the canonical Skill Source.
-- Keep the OpenAI/Codex descriptor's `policy.allow_implicit_invocation: false` unchanged.
+- Claude's Skill Source no longer sets `disable-model-invocation`. Do not restore it to match this descriptor; the Claude and Codex invocation policies are set separately.
+- The OpenAI/Codex descriptor's `policy.allow_implicit_invocation` is `false` for this Skill. Recorded decision: Owner-approved on 2026-12-02 (Owner, via the order session): Codex must NOT implicitly invoke `dev-main-flow`, and long runs are explicit-only. Do not change it without a new separate approved decision; `senior`, `f1` and `batch-report` keep `false` (proposal only).
 - Do not infer that one client's metadata controls another client's loader or invocation policy. The Skill frontmatter, repo-local link, and descriptor express Source intent; they are not evidence of installation, registration, client enforcement, or a successful call.
 - Do not infer Codex Local or Codex Cloud UI behavior from another client's Skill-selection flow. The target UI and invocation affordances remain unverified.
 
