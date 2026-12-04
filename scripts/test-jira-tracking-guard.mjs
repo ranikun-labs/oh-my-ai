@@ -625,4 +625,31 @@ for (const value of [[{}], [{ id: "" }], [""]]) {
 
 assert.deepEqual(nineFailures, [], `RPL-166 9th review repros:\n  ${nineFailures.join("\n  ")}`);
 
+// RPL-166 10차 (1): an omitted or failed `gh pr create` is not a created PR, even when GitHub lists an open PR for the branch
+// with a fresh created_at. Without evidence that the create itself exited successfully, the report is "확인 불가", not success.
+const tenFailures = [];
+const tenCheck = (label, ok) => { if (!ok) tenFailures.push(label); };
+const reportedCreated = (event, options) => /PR 생성 성공/u.test(evaluatePostToolUse(event, options)?.additionalContext ?? "");
+const listedOpenPr = { ...keyedOptions, lookupPulls: () => [livePull] };
+for (const command of [
+  "false && gh pr create --title RPL-166; true",
+  "gh pr create --title RPL-166 || cat .pr-url",
+  "gh pr create --title RPL-166; true",
+  "gh pr create --title RPL-166 | cat",
+]) {
+  const event = { tool_name: "Bash", tool_input: { command }, cwd: prRepo, tool_response: { stdout: `${prUrl(230)}\n`, stderr: "", is_error: false } };
+  tenCheck(`[10th create-evidence] not reported as created: ${command}`, !reportedCreated(event, listedOpenPr));
+}
+const soleCreate = { tool_name: "Bash", tool_input: { command: "gh pr create --title RPL-166" }, cwd: prRepo, tool_response: { stdout: `${prUrl(230)}\n`, stderr: "", is_error: false } };
+tenCheck("[10th control] sole create with listed PR is reported", reportedCreated(soleCreate, listedOpenPr));
+tenCheck("[10th control] && chain ending in the create is reported", reportedCreated({ ...soleCreate, tool_input: { command: "true && gh pr create --title RPL-166" } }, listedOpenPr));
+
+// RPL-166 10차 (2): a fork PR is looked up by "forkowner:branch" (the head owner), not by the base repository's owner.
+const forkCwd = repoIn(nineParent, "fork-10-head", "feat/rpl-166-fork", { origin: "https://github.com/forkuser/oh-my-ai.git" });
+const forkPull = { html_url: prUrl(231), number: 231, created_at: new Date().toISOString() };
+const forkOptions = { optedIn: true, lookupPulls: (_slug, headRef) => (headRef === "forkuser:feat/rpl-166-fork" ? [forkPull] : []) };
+const forkEvent = { tool_name: "Bash", tool_input: { command: "gh -R ranikun-labs/oh-my-ai pr create --head forkuser:feat/rpl-166-fork --title RPL-166" }, cwd: forkCwd, tool_response: { stdout: `${prUrl(231)}\n`, stderr: "", is_error: false } };
+tenCheck("[10th fork head] fork PR is reported with the fork owner in the head filter", reportedCreated(forkEvent, forkOptions));
+assert.deepEqual(tenFailures, [], `RPL-166 10th review repros:\n  ${tenFailures.join("\n  ")}`);
+
 console.log(`passed: Jira tracking guard (${cases.length} PreToolUse cases, PostToolUse PR advisory, CLI hook path)`);
