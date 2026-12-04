@@ -229,6 +229,23 @@ Run these in order. Each step has an owner check; do not skip ahead.
 - Where a stronger boundary is needed, it must come from outside this code, for example filesystem ownership of the execution directory, or a signed approval. Neither is implemented here.
 9. **Runtime 회귀**: run the guard path with a real runtime adapter for the new selection. The runtime must report the effective model, effort and mode. Compare them with `compareEffective`. A `MISMATCH` or `UNKNOWN` result (reported as `UNVERIFIED_CONFIG`) blocks the change from being treated as verified. Roll back with `model-policy.mjs rollback` if regression fails.
 
+## Escalation: one task, one upper-model run
+
+A default model that fails the same task twice may be escalated. This is a per-task exception, never a change to the default.
+
+| Rule | Meaning |
+| --- | --- |
+| Trigger | The same task failed on the role's default model **N times** (public default N=2; the Owner's private policy may set N). |
+| Scope | One upper-tier model, **one run**, for **that task only**. |
+| Return | Automatic. Once the task ends, the next task starts on the default again. No sticky state. |
+| Who | Implementation agents only (Writer and similar). The session that plans, dispatches, and reports does not escalate through this path. |
+| Report | Every escalation states the reason (the two failure points) and the target task. |
+| Not a fallback | Escalation does not bypass the policy check. The upper model still goes through `resolveModelSelection`; a DENY stays DENY. |
+
+- Model names and the N value live in the private policy file, never in this public document.
+- Escalation does not change `roles[role].default`. Making it the default is a policy change: a draft, Owner approval, and `apply`.
+- Hooks warn on escalation (advisory only, fail-open). They do not block.
+
 ## Effective settings comparison
 
 `compareEffective({ requested, effective })` in `agent-manifest-guard.mjs` compares `model`, `effort`, and `mode` (`standard|fast`):

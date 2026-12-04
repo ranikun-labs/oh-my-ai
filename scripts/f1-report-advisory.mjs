@@ -18,6 +18,8 @@ const REQUIRED_SECTIONS = [
   "다음 행동",
   "근거",
 ];
+// 실행 구조 변경을 가리키는 말(모델·추론 강도·Writer 수). 문서 이름에 "모델"이 나오는 경우도 걸리므로 advisory로만 쓴다.
+const EXECUTION_STRUCTURE_CHANGE = /모델|model|강도|reasoning|effort|Writer/iu;
 const AI_STATUS_SECTION = "AI 실행 현황";
 const AI_STATUS_HEADERS = [
   "agent id",
@@ -1372,6 +1374,14 @@ function validateF1Report(markdown, options = {}) {
   }
 
   errors.push(...validateRequiredReportFields(sectionScan));
+
+  // RPL-262: 실행 구조(모델·강도·Writer 수)가 바뀌었는데 사용자에게 달라지는 점에 빠지면 잡는다.
+  // 구조 변경은 비용·품질·책임 경계를 바꾸므로 사용자 관점 요약에도 한 줄 있어야 한다.
+  const executionChange = sections.get("이번 변경") ?? "";
+  const userVisibleChange = sections.get("사용자에게 달라지는 점") ?? "";
+  if (EXECUTION_STRUCTURE_CHANGE.test(executionChange) && !EXECUTION_STRUCTURE_CHANGE.test(userVisibleChange)) {
+    errors.push("이번 변경 changes the execution structure (model, 강도, or Writer count) but 사용자에게 달라지는 점 does not mention it");
+  }
 
   const statusSections = splitSections(markdown, true, linkReferences).fieldSections;
   const statusLines = parseStatusLines(statusSections.get("검증") ?? []);

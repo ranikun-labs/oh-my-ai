@@ -16,6 +16,7 @@ mkdirSync(cwd);
 
 const COMPLETE = [
   "Preflight: senior 1회 완료",
+  "역할: 구현은 에이전트 병렬, 세션은 계획·종합.",
   "병렬 분할: 독립 파일 3개를 나눠 처리한다.",
   "테스트는 1회만 실행한다.",
   "시간 제한: 15분 안에 끝내고 15분에 중단한다.",
@@ -53,6 +54,38 @@ try {
   assert.match(partialWarn, /시간 제한/u);
   assert.doesNotMatch(partialWarn, /Preflight: senior 표시|병렬 분할 지시/u);
   console.log("PASS 일부만 빠지면 빠진 항목만 경고한다");
+
+  // RPL-262 (a) 4번째 필수 줄: 역할 줄(구현은 에이전트 병렬, 세션은 계획·종합) 누락 경고, 있으면 통과
+  const withoutRole = writeFile("codex-no-role.md", COMPLETE.replace(/^역할:.*\n/mu, ""));
+  assert.match(contextOf(evaluatePromptPreflightHook(writeInput(withoutRole))), /역할 줄/u, "missing role line must warn");
+  assert.equal(evaluatePromptPreflightHook(writeInput(writeFile("codex-role-ok.md", COMPLETE))), null);
+  console.log("PASS RPL-262 역할 줄 누락은 경고하고, 있으면 통과한다");
+
+  // RPL-262 (b) 테스트 1회 누락 경고
+  const withoutOnce = writeFile("codex-no-once.md", COMPLETE.replace(/^테스트는 1회만.*\n/mu, ""));
+  assert.match(contextOf(evaluatePromptPreflightHook(writeInput(withoutOnce))), /테스트 1회/u, "missing 테스트 1회 must warn");
+  console.log("PASS RPL-262 테스트 1회 누락은 경고한다");
+
+  // RPL-262 (c) 시간 판정: "1시간"은 시간 제한으로 인정, 단독 "중단하지 말고"는 시간 제한이 아니다
+  const hourLimit = writeFile("codex-hour.md", COMPLETE.replace(/^시간 제한:.*$/mu, "시간 제한: 1시간 안에 끝낸다."));
+  assert.equal(evaluatePromptPreflightHook(writeInput(hourLimit)), null, "1시간 must count as a time limit");
+  const stopNotLimit = writeFile("codex-stop-not-limit.md", COMPLETE.replace(/^시간 제한:.*$/mu, "중단하지 말고 계속 진행한다."));
+  assert.match(contextOf(evaluatePromptPreflightHook(writeInput(stopNotLimit))), /시간 제한/u, "bare 중단 must not count as a time limit");
+  console.log("PASS RPL-262 1시간은 인정하고, '중단하지 말고'는 시간 제한으로 세지 않는다");
+
+  // RPL-262 (d) 단일 작업이면 병렬 분할을 강제하지 않는다
+  const singleTask = writeFile("codex-single.md", COMPLETE.replace(/^병렬 분할:.*$/mu, "단일 작업이므로 병렬 분할 없음."));
+  assert.equal(evaluatePromptPreflightHook(writeInput(singleTask)), null, "단일 작업 must satisfy the parallel line");
+  console.log("PASS RPL-262 단일 작업은 병렬 분할 없이 통과한다");
+
+  // RPL-262 (e) MultiEdit도 같은 규칙으로 검사한다
+  writeFileSync(path.join(cwd, "codex-multi-bare.md"), MISSING_ALL);
+  const multiBare = JSON.stringify({ tool_name: "MultiEdit", tool_input: { file_path: path.join(cwd, "codex-multi-bare.md"), edits: [] }, cwd });
+  assert.match(contextOf(evaluatePromptPreflightHook(multiBare)), /codex-multi-bare\.md/u);
+  writeFileSync(path.join(cwd, "codex-multi-ok.md"), COMPLETE);
+  const multiOk = JSON.stringify({ tool_name: "MultiEdit", tool_input: { file_path: path.join(cwd, "codex-multi-ok.md"), edits: [] }, cwd });
+  assert.equal(evaluatePromptPreflightHook(multiOk), null);
+  console.log("PASS RPL-262 MultiEdit 경로도 같은 규칙으로 검사한다");
 
   // 4) 무관한 파일(.mjs, README.md, 이름이 맞지 않는 .md) → 아무것도 하지 않는다
   for (const name of ["helper.mjs", "README.md", "notes.md"]) {
@@ -134,7 +167,7 @@ try {
   assert.equal(quiet.status, 0, "broken input must not fail the dispatcher");
   console.log("PASS 디스패처 end-to-end: Claude·Codex 경고 출력, 깨진 입력은 종료 코드 0");
 
-  console.log("prompt-preflight-hook fixtures: 7/7 PASS");
+  console.log("prompt-preflight-hook fixtures: 12/12 PASS");
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

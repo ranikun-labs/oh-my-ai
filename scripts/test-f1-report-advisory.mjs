@@ -1613,3 +1613,21 @@ try {
 } finally {
   fs.rmSync(decodedVisibilityDir, { recursive: true, force: true });
 }
+
+// RPL-262: 실행 구조(모델·강도·Writer) 변경이 "사용자에게 달라지는 점"에 빠지면 잡는다.
+{
+  const changedStructure = validReport.replace(" - 실제 변경: 한국어", " - 실제 변경: 구현 모델을 상위 모델로 올리고 강도를 high로 바꿨다. 한국어");
+  const missing = validateF1Report(changedStructure);
+  assert.equal(missing.valid, false, "execution-structure change missing from user section must be invalid");
+  assert.ok(missing.errors.some((error) => error.includes("execution structure")), missing.errors.join("\n"));
+
+  const mentioned = changedStructure.replace(
+    "## 사용자에게 달라지는 점\n검사기가 보고서에 변경 효과와 각 검증 상태가 따로 기록됐는지 알려 준다.",
+    "## 사용자에게 달라지는 점\n구현 모델이 상위 모델로 바뀌고 강도가 high로 올라간다.",
+  );
+  assert.equal(validateF1Report(mentioned).errors.some((error) => error.includes("execution structure")), false,
+    "execution-structure change stated in user section must not be flagged");
+  assert.equal(validateF1Report(validReport).errors.some((error) => error.includes("execution structure")), false,
+    "report without a structure change must not be flagged");
+  console.log("f1 RPL-262 execution-structure fixtures passed: 3 cases");
+}
