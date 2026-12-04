@@ -424,7 +424,14 @@ function releaseIfUnchanged(fs, file, expected) {
   return "CHANGED";
 }
 
-export async function runCodexWriter(request, deps = {}) {
+export async function runCodexWriter(input, deps = {}) {
+  // Single synchronous deep copy (frozen) of the whole request at entry, writerLease.ownerApproval included.
+  // Every later check, including those after awaits (spawn, scope, commit), reads only this copy, so a caller
+  // that widens scope or changes revision while the run is in flight cannot change what is verified.
+  let request;
+  try { request = snapshotRequest(input); } catch { return blocked("REQUEST_INVALID"); }
+  // Function callbacks are captured once at entry, not re-read from the caller.
+  const preStartCheck = request && typeof request === "object" ? request.preStartCheck : undefined;
   const fs = deps.fs || fsDefault, git = deps.git || defaultGit, env = deps.env || process.env;
   const platform = deps.platform || process.platform, now = deps.now || Date.now;
   const paths = platform === "win32" ? path.win32 : path.posix;
@@ -598,8 +605,8 @@ export async function runCodexWriter(request, deps = {}) {
     // Owner approval re-check, awaited by runCodex after its async prep and right before the exec spawn.
     // Falsy or throwing means not approved. preStartCheck is called exactly once per run, at that point.
     const beforeExecAsync = async () => {
-      if (!request.preStartCheck) return true;
-      try { return (await request.preStartCheck()) === true; } catch { return false; }
+      if (!preStartCheck) return true;
+      try { return (await preStartCheck.call(request)) === true; } catch { return false; }
     };
     // Synchronous HEAD gate run by runCodex immediately before the exec spawn (see runCodex).
     const beforeExecSync = () => {
