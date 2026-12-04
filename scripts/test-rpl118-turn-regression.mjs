@@ -26,4 +26,13 @@ const completedWithRightModel = [meta, context('old'), context('new'), done('new
 assert.equal(judge(parse([...completedWithRightModel, context('new', 'different'), context('new')])).status,
   'INDETERMINATE', 'a later matching context cannot hide a conflicting post-completion model');
 assert.equal(judge(parse([...completedWithRightModel, context('new')])).status, 'SUCCEEDED');
+const sessionMeta = (session_id, model_provider) => JSON.stringify({ type: 'session_meta', payload: { session_id, model_provider } });
+const providerSwapped = parse([sessionMeta('thread', 'openai'), sessionMeta('thread', 'other'), context('old'), context('new'), done('new')]);
+assert.equal(judge(providerSwapped).code, 'MALFORMED_OUTPUT', 'provider changing within one session is damaged evidence, not the last value');
+const providerSwappedBack = parse([sessionMeta('thread', 'other'), sessionMeta('thread', 'openai'), context('old'), context('new'), done('new')]);
+assert.equal(judge(providerSwappedBack).code, 'MALFORMED_OUTPUT', 'provider conflict is detected in either order');
+const sessionSwapped = parse([sessionMeta('thread', 'openai'), sessionMeta('other', 'openai'), context('old'), context('new'), done('new')]);
+assert.equal(judge(sessionSwapped).code, 'MALFORMED_OUTPUT', 'session id conflict stays damaged evidence');
+const repeatedIdentity = parse([sessionMeta('thread', 'openai'), sessionMeta('thread', 'openai'), context('old'), context('new'), done('new')]);
+assert.equal(judge(repeatedIdentity).status, 'SUCCEEDED', 'repeated identical session metadata is not a conflict');
 console.log('duplicate contexts, latest settings, baseline preservation, stale, extra and invalid turns PASS');
