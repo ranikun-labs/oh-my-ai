@@ -49,3 +49,6 @@ docs/roadmap-private/
 .jikji_agent_map.md.tmp
 .jikji/*.sqlite
 .jikji/**/*.sqlite
+
+# ====== 원격 하네스 로컬 MCP 서버 의존성 (npm ci로 재생성) ======
+server/node_modules/
