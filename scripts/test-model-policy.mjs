@@ -297,6 +297,17 @@ check("FX-MP-010 evaluation_ref never changes a decision", () => {
   }
 });
 
+check("FX-MP-010b missing role and missing runtime evidence are named separately, codes unchanged", () => {
+  const policy = basePolicy();
+  const noRole = resolveModelSelection({ policy, role: undefined, requested: SMALL_HIGH, runtimeCapabilities: RUNTIME });
+  assert.equal(noRole.code, "ROLE_NOT_ALLOWED");
+  assert.match(noRole.reasons.join(" "), /역할 정보 없음/);
+  assert.doesNotMatch(noRole.reasons.join(" "), /실행 환경 정보 없음/);
+  const noEnv = resolveModelSelection({ policy, role: "writer", requested: SMALL_HIGH });
+  assert.equal(noEnv.code, "RUNTIME_UNSUPPORTED");
+  assert.match(noEnv.reasons.join(" "), /실행 환경 정보 없음/);
+  assert.doesNotMatch(noEnv.reasons.join(" "), /역할 정보 없음/);
+});
 check("FX-MP-011 runtime capability is checked separately, fails closed, and supports per-model narrowing", () => {
   const policy = basePolicy();
   const noRuntime = resolveModelSelection({ policy, role: "writer", requested: req("example-small", "high", "standard") });

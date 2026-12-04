@@ -159,11 +159,22 @@ export async function runCodexReadOnly(request, deps = {}) {
 // extraEnv is merged after the allowlist; only the Writer uses it (push guard).
 // hooks.beforeExecAsync (Writer only) is awaited after the async prep (login, usage, rollout), and a falsy result blocks the run.
 // hooks.beforeExecSync (Writer only) runs synchronously right before the exec spawn; a non-null result blocks the run.
-async function runCodex(request, deps, sandbox, report = {}, extraEnv = {}, hooks = {}) {
+// Deep copy and freeze of plain request data. Every check and the spawn argv read only this copy, so a caller
+// that mutates its own request object after the policy check cannot change what runs.
+function snapshotRequest(value) {
+  if (Array.isArray(value)) return Object.freeze(value.map(snapshotRequest));
+  if (value && typeof value === "object") {
+    return Object.freeze(Object.fromEntries(Object.keys(value).map(key => [key, snapshotRequest(value[key])])));
+  }
+  return value;
+}
+
+async function runCodex(input, deps, sandbox, report = {}, extraEnv = {}, hooks = {}) {
   const fs = deps.fs || fsDefault, spawn = deps.spawn || spawnDefault, env = deps.env || process.env;
   const platform = deps.platform || process.platform, now = deps.now || Date.now;
   const start = now();
-  let dispatched = false, dir;
+  let dispatched = false, dir, request;
+  try { request = snapshotRequest(input); } catch { return blocked("REQUEST_INVALID"); }
   const requested = { model: request?.model, effort: request?.effort, sandbox,
     cwd: request?.cwd, mode: request?.mode, modelProvider: MODEL_PROVIDER };
   try {
@@ -261,6 +272,14 @@ async function runCodex(request, deps, sandbox, report = {}, extraEnv = {}, hook
     const gate = hooks.beforeExecSync ? hooks.beforeExecSync() : null;
     if (gate) return gate;
     if (identity(fs.statSync(executable)) !== initial) return blocked("EXECUTABLE_CHANGED");
+    // The argv that will run must carry the model, effort and sandbox that the policy gate verified (same snapshot).
+    const modelAt = args.argv.indexOf("-m");
+    const sandboxArgOk = request.mode === "RESUME" ? args.argv.includes(`sandbox_mode=${sandbox}`)
+      : args.argv[args.argv.indexOf("-s") + 1] === sandbox;
+    if (modelAt < 0 || args.argv[modelAt + 1] !== request.model ||
+        !args.argv.includes(`model_reasoning_effort=${request.effort}`) || !sandboxArgOk) {
+      return blocked("SPAWN_ARGS_MISMATCH");
+    }
     // No await and no external call between the identity check and the spawn inside track().
     // A TOCTOU window still remains between the OS spawn and exec.
     dispatched = true;

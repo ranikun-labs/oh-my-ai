@@ -251,11 +251,18 @@ function evaluate(policy, role, requested, runtimeCapabilities, requireModelEvid
   if (!hasOwn(model.modes, requested.mode) || model.modes[requested.mode] !== true) {
     return decision("DENY", "MODE_DISABLED", [`mode ${requested.mode} is off for this model`]);
   }
+  // Missing inputs are named separately so the cause is visible: role (역할 정보 없음) and runtime (실행 환경 정보 없음).
+  if (typeof role !== "string" || role.length === 0) {
+    return decision("DENY", "ROLE_NOT_ALLOWED", ["역할 정보 없음: role not supplied (fail-closed)"]);
+  }
   const entry = hasOwn(policy.roles, role) ? policy.roles[role] : undefined;
   if (!isRecord(entry) || !list(entry.allowed).some(item => sameTuple(item, requested))) {
     return decision("DENY", "ROLE_NOT_ALLOWED", [`role ${role} is not allowed this selection`]);
   }
-  const runtime = isRecord(runtimeCapabilities) && hasOwn(runtimeCapabilities, requested.provider) ? runtimeCapabilities[requested.provider] : undefined;
+  if (!isRecord(runtimeCapabilities)) {
+    return decision("DENY", "RUNTIME_UNSUPPORTED", ["실행 환경 정보 없음: runtimeCapabilities not supplied (fail-closed)"]);
+  }
+  const runtime = hasOwn(runtimeCapabilities, requested.provider) ? runtimeCapabilities[requested.provider] : undefined;
   if (!isRecord(runtime)) {
     return decision("DENY", "RUNTIME_UNSUPPORTED", [`no runtime capability supplied for provider ${requested.provider} (fail-closed)`]);
   }
