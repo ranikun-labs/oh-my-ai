@@ -1,0 +1,50 @@
+# 원격 하네스 로컬 MCP 서버 (2단계 뼈대)
+
+읽기 전용 도구 `model_policy` 하나를 MCP로 내보내는 로컬 서버다. 기존 로컬 판정 함수(`scripts/lib/model-policy.mjs`)를 그대로 호출하므로 같은 입력에 같은 답을 낸다.
+
+- 전송: Streamable HTTP, `POST /mcp`, stateless, JSON 응답
+- 주소: `127.0.0.1:8787` (`OH_MY_AI_MCP_PORT`로 포트만 바꿀 수 있다. 호스트는 고정)
+- 계약: `docs/architecture/remote-harness-model-policy-contract.md` §5 (입출력 사본은 `contracts/model-policy.schema.json`)
+
+## 실행
+
+```bash
+cd server
+npm ci
+npm start
+```
+
+정책 파일은 서버 쪽 로컬 경로에서 읽는다. 기본 위치는 `${XDG_CONFIG_HOME}/oh-my-ai/model-policy.json`(없으면 `~/.config/oh-my-ai/model-policy.json`)이고, 실행 경로 해석 규칙을 그대로 따른다.
+
+## 테스트
+
+```bash
+make test-remote-harness-server
+```
+
+`node --test server/test`와 경계 검사(`scripts/ci/check-server-boundary.mjs`, server/ 밖 코드가 server/를 import하면 실패)를 함께 돌린다.
+
+## 연결 예시 (확인 전)
+
+Claude Code:
+
+```bash
+claude mcp add --transport http model-policy http://127.0.0.1:8787/mcp
+```
+
+Codex (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.model_policy]
+url = "http://127.0.0.1:8787/mcp"
+```
+
+위 두 예시는 문서 작성 시점의 설정 형태다. 실제 Claude Code·Codex에 붙여 `tools/list`·`tools/call`이 도는지는 아직 확인하지 않았다 (구현됨 ≠ 실제 연결 확인).
+
+## 현재 한계
+
+- 로그인·토큰 검사가 없다. 로컬 루프백에서만 받는다 (Host 헤더가 루프백이 아니면 403).
+- 서버가 가진 실행 환경 능력 표(`src/runtime-capabilities.mjs`)는 빈 표다. 그래서 `check`는 항상 `RUNTIME_UNSUPPORTED`로 거부된다 (계약 C-B1 미해결). `default`는 이 표를 보지 않으므로 영향이 없다.
+- 응답 크기 64 KB 제한과 잘라내기(`truncated`)는 구현하지 않았다. 정책 검증 오류 목록이 아주 길면 응답이 커질 수 있다.
+- 요청 본문 256 KB를 넘으면 413을 보내려 하지만 연결을 먼저 끊으므로 클라이언트가 본문 오류를 못 받을 수 있다.
+- AWS·DynamoDB·람다 배포는 없다 (3~4단계 범위).

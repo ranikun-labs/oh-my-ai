@@ -106,6 +106,13 @@ test-git-identity-guard:
 test-model-policy:
 	node ./scripts/test-model-policy.mjs
 
+# 원격 하네스 2단계 로컬 MCP 뼈대. server/ 의존성 설치(npm ci)가 필요하다.
+.PHONY: test-remote-harness-server
+test-remote-harness-server:
+	cd server && npm ci
+	cd server && node --test test/model-policy.test.mjs
+	node ./scripts/ci/check-server-boundary.mjs
+
 test-result-fixtures:
 	./scripts/test-result-fixtures.sh
 
