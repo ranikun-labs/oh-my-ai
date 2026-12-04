@@ -108,24 +108,30 @@ function readBacktick(s, start) {
   return { body: s.slice(start, j), end: j + 1 };
 }
 
-// Returns { commands: string[][], bodies: string[] }. Words are dequoted.
+// Returns { commands: string[][], bodies: string[], terminators: string[] }. Words are dequoted.
+// terminators[k] is the operator that ended commands[k]: "&&", "||", ";", "|", "&", "(", ")", "\n", or "end" for the last.
 export function parseShellCommands(input) {
   const s = String(input ?? "");
   const commands = [];
+  const terminators = [];
   const bodies = [];
   let words = [];
   let word = null;
   const endWord = () => { if (word !== null) { words.push(word); word = null; } };
-  const endCommand = () => { endWord(); if (words.length) commands.push(words); words = []; };
+  const endCommand = (how = "end") => { endWord(); if (words.length) { commands.push(words); terminators.push(how); } words = []; };
   let i = 0;
   while (i < s.length) {
     const c = s[i];
     if (c === " " || c === "\t" || c === "\r") { endWord(); i += 1; continue; }
-    if (c === "\n" || c === ";" || c === "|" || c === "(" || c === ")") { endCommand(); i += 1; continue; }
+    if (c === "\n" || c === ";" || c === "|" || c === "(" || c === ")") {
+      const how = c === "|" && s[i + 1] === "|" ? "||" : c;
+      endCommand(how); i += how.length; continue;
+    }
     if (c === "&") {
       // "&>", ">&", "<&" are redirections, not command separators.
       if (s[i + 1] === ">" || s[i - 1] === ">" || s[i - 1] === "<") { word = (word ?? "") + c; i += 1; continue; }
-      endCommand(); i += 1; continue;
+      const how = s[i + 1] === "&" ? "&&" : "&";
+      endCommand(how); i += how.length; continue;
     }
     if (c === "#" && word === null) { // comment to end of line
       while (i < s.length && s[i] !== "\n") i += 1;
@@ -155,7 +161,7 @@ export function parseShellCommands(input) {
     i += 1;
   }
   endCommand();
-  return { commands, bodies };
+  return { commands, bodies, terminators };
 }
 
 function baseName(token) {
@@ -284,6 +290,7 @@ function ghPrCreateHead(args) {
   if (positional[0] !== "pr" || (positional[1] !== "create" && positional[1] !== "new")) return null;
   return {
     head: head ? head.slice(head.lastIndexOf(":") + 1) : null, // "owner:branch" -> "branch"
+    headOwner: head && head.includes(":") ? head.slice(0, head.lastIndexOf(":")) : null, // RPL-166 10차: the fork owner
     repo,
   };
 }
@@ -434,7 +441,7 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
     if (!create) return [{ program, action: null }];
     const { target } = parseGitGlobals([], cwd, env, cwdChanged);
     const repo = ghTargetRepo(create.repo, env);
-    return [{ program, action: "gh pr create", ...target, unverified: inheritedUnverified || target.unverified || repo.unverified, reason: repo.reason ?? target.reason, branches: [create.head || HEAD_REF], repo: repo.value }];
+    return [{ program, action: "gh pr create", ...target, unverified: inheritedUnverified || target.unverified || repo.unverified, reason: repo.reason ?? target.reason, branches: [create.head || HEAD_REF], headOwner: create.headOwner, repo: repo.value }];
   }
   if (SHELLS.has(program)) {
     const script = shellScript(args);
@@ -720,6 +727,28 @@ function createdPrUrl(stdout) {
   return lines[lines.length - 1] ?? null;
 }
 
+// RPL-166 10차: PostToolUse carries no exit code, so a zero exit must be argued from the line's shape. The create must be the
+// final statement, every statement before it must join with `&&` (so a zero exit means each one, the create included, succeeded),
+// and it must be a plain `gh` call. `||`, `;`, `|`, `&`, `(`, a substitution, or a wrapper (env, sh -c) leaves no such evidence.
+const SHELL_FLOW = new Set(["exit", "return", "exec", "break", "continue"]); // exit 0 here ends the line before the create runs
+function createIsLineExit(command) {
+  const { commands, bodies, terminators } = parseShellCommands(command);
+  if (bodies.length || commands.length === 0) return false;
+  const last = terminators[terminators.length - 1];
+  if (last !== "end" && last !== "\n") return false;
+  if (!terminators.slice(0, -1).every(op => op === "&&")) return false;
+  const headOf = words => words[words.findIndex(token => !isAssignment(token))] ?? "";
+  if (commands.slice(0, -1).some(words => SHELL_FLOW.has(baseName(headOf(words))))) return false;
+  const words = commands[commands.length - 1];
+  const at = words.findIndex(token => !isAssignment(token));
+  return at !== -1 && baseName(words[at]) === "gh" && ghPrCreateHead(words.slice(at + 1)) !== null;
+}
+
+// owner in lower case of "owner/repo", or null.
+function ownerOf(slug) {
+  return slug ? slug.split("/")[0] : null;
+}
+
 // owner/repo in lower case (GitHub names are case-insensitive). Null when the value does not name a GitHub repository.
 function slugFromPrUrl(url) {
   const m = /^https:\/\/github\.com\/([^\s/]+)\/([^\s/]+)\/pull\/\d+$/u.exec(url);
@@ -736,9 +765,9 @@ function slugFromGhRepoFlag(value) {
 // RPL-166 9차: a PR counts as created only when GitHub lists it as open for the branch it was created from, with the URL
 // printed by this call and a created_at inside the window. The lookup is injectable (options.lookupPulls) for tests.
 export const PR_CREATE_WINDOW_MS = 30 * 60 * 1000;
-export function defaultLookupPulls(slug, branch) {
-  const owner = slug.split("/")[0];
-  const head = encodeURIComponent(`${owner}:${branch}`);
+// `headRef` is "owner:branch", where owner owns the head branch (the fork's owner for a fork PR), not the base repository.
+export function defaultLookupPulls(slug, headRef) {
+  const head = encodeURIComponent(headRef);
   const result = spawnSync("gh", ["api", `repos/${slug}/pulls?head=${head}&state=open`], { encoding: "utf8", timeout: 8000 });
   if (result.status !== 0) return null;
   try {
@@ -781,6 +810,9 @@ export function evaluatePostToolUse(event, options = {}) {
   }
   const prUrl = createdPrUrl(stdout);
   if (!prUrl) return null;
+  if (!createIsLineExit(command)) {
+    return { additionalContext: "[HARNESS:jira-tracking] PR 생성 명령이 성공으로 끝났다는 근거가 없어(조건·파이프·세미콜론 등으로 건너뛰었을 수 있음) 이번 PR 생성은 확인 불가입니다. 기록하지 않았습니다. 추측하지 말고 gh pr view로 확인한 뒤 Jira에 기록하세요." };
+  }
 
   // Another gh call in the same command line, or a second create, makes the output ambiguous: no URL is named.
   const ghCalls = events.filter(item => item.program === "gh").length;
@@ -799,8 +831,10 @@ export function evaluatePostToolUse(event, options = {}) {
   }
 
   // RPL-166 9차: the output URL alone is not proof. GitHub must list this PR for the branch the call was judged on.
+  // RPL-166 10차: head filter is "owner:branch" with the branch's own owner (--head owner:, else the cwd origin's owner).
   const branch = contextBranches(ctx, target)[0] ?? "";
-  const pulls = branch ? (options.lookupPulls ?? defaultLookupPulls)(expectedRepo, branch) : null;
+  const headOwner = target.headOwner ?? ownerOf(ctx.originSlug ?? expectedRepo);
+  const pulls = branch && headOwner ? (options.lookupPulls ?? defaultLookupPulls)(expectedRepo, `${headOwner}:${branch}`) : null;
   if (!Array.isArray(pulls) || !listsCreatedPull(pulls, prUrl, Date.now())) {
     return {
       additionalContext: `[HARNESS:jira-tracking] PR 링크(${prUrl})를 GitHub에서 이번 호출의 PR로 확인하지 못해 기록하지 않았습니다. 출력 문자열만으로는 생성 여부를 판단하지 않습니다. gh pr view로 확인한 뒤 Jira에 기록하세요.`,
