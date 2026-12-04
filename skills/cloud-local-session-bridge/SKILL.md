@@ -1,6 +1,6 @@
 ---
 name: cloud-local-session-bridge
-description: Use first — before telling the user to paste anything — when a Claude Code cloud session must reach the owner's own computer (Mac mini, Windows, WSL2) or a local/Remote Control session on it — to hand off work, send a prompt, or receive results — or when such a connection "doesn't work". Prefers create_session on the device's bridge environment (user approval still required); diagnoses which direction is blocked (folder attach, session listing, message send) and the owner approval each needs, instead of retrying blindly or falling back to copy-paste too early.
+description: Use first — before telling the user to paste anything — when a Claude Code cloud session must reach the owner's own computer (Mac mini, Windows, WSL2) or a local/Remote Control session on it — to hand off work, send a prompt, or receive results — or when such a connection "doesn't work". By default gives the prompt, bridge environment and model to the owner; uses create_session on the device's bridge environment only when the owner explicitly asks (user approval still required); diagnoses which direction is blocked (folder attach, session listing, message send) and the owner approval each needs, instead of retrying blindly or falling back to copy-paste too early.
 metadata:
   source: born-here
   summary: 클라우드 세션과 로컬(Mac·Windows) 세션 사이 연결이 막힐 때 막힌 방향을 진단하고 필요한 승인만 받아 인계하는 플레이북
@@ -47,7 +47,7 @@ metadata:
 
 # Cloud ↔ Local session bridge
 
-> **먼저 할 것:** 클라우드에서 로컬 기기(Mac·Windows)로 일을 넘길 때는 기존 세션에 메시지를 보내기 전에 **`create_session(environment_id=<bridge 환경>)`로 그 기기에 새 세션을 만드는 경로**를 먼저 검토한다. 세션 생성은 사용자 승인 범위 안에서만 진행한다(prompt가 승인 없이 실행된다는 동작은 이 절차에서 검증되지 않았다). 기존 세션은 이미 작업 중이거나 대기 중일 때만 이어 쓴다. 사용자에게 "직접 붙여 넣으세요"라고 안내하는 건 이 경로가 막혔을 때만 한다.
+> **먼저 할 것:** 클라우드에서 로컬 기기(Mac·Windows)로 일을 넘길 때 AI가 세션을 직접 만들지 않는다. `create_session(environment_id=<bridge 환경>)`은 Owner가 명시적으로 요청한 경우에만 쓴다. 그 외에는 프롬프트·환경·모델을 Owner에게 주고 Owner가 만든다(ADR-0008 §3.3, communication-spec §3). 세션 생성은 사용자 승인 범위 안에서만 진행한다(prompt가 승인 없이 실행된다는 동작은 이 절차에서 검증되지 않았다). 기존 세션은 이미 작업 중이거나 대기 중일 때만 이어 쓴다. 기본 경로는 프롬프트를 Owner에게 주고 Owner가 붙여 넣거나 실행하는 것이다. 자동 세션 생성(create_session)은 Owner가 명시 요청한 경우에만 쓴다.
 
 클라우드 세션(claude.ai/code)과 사용자의 컴퓨터(Mac mini, Windows 등)에서 도는 로컬 세션 사이에 일을 넘기거나 결과를 받을 때 쓰는 플레이북이다.
 
@@ -61,7 +61,9 @@ metadata:
 
 카페인·tmux는 Mac을 깨워 두고 프로세스를 유지할 뿐이다. A·C의 권한 문제는 해결하지 않는다.
 
-## 가장 확실한 길: 로컬 기기에 새 세션을 만든다 (create_session)
+## 새 세션을 만드는 길: 로컬 기기에 새 세션을 만든다 (create_session, Owner 명시 요청 시에만)
+
+실행 조건: Owner가 명시적으로 요청한 경우에만 아래 절차를 쓴다. 그 외에는 prompt와 bridge 환경·모델을 Owner에게 주고 Owner가 앱에서 만든다.
 
 기존 로컬 세션에 메시지를 보내면, 받는 쪽은 그 메시지를 동료 세션의 데이터로만 취급하며, 그 세션에서 추가 승인이 필요할 수 있다.
 `create_session`으로 그 기기에 **새 세션**을 만드는 경로는 다르게 동작할 수 있다. 다만 prompt가 첫 작업으로 실행되는지와 결과 회신 경로는 이 절차에서 검증되지 않았으므로 확인 후에만 의존한다.
