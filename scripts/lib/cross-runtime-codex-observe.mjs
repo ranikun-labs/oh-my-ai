@@ -8,6 +8,10 @@ function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function sessionIdOf(payload) {
+  return payload?.session_id ?? payload?.id;
+}
+
 export function summarizeExecEvents(jsonlText) {
   const events = {};
   const terminals = [];
@@ -37,6 +41,10 @@ export function summarizeExecEvents(jsonlText) {
       malformed = true;
     }
     if (event.type === "error" && typeof event.message !== "string") malformed = true;
+    // item.completed without a typed item is a broken record; it must not count as evidence of success.
+    if (event.type === "item.completed" && (!isObject(event.item) || typeof event.item.type !== "string")) {
+      malformed = true;
+    }
     if (event.type === "error") sawError = true;
     if (event.type === "thread.started") {
       if (typeof event.thread_id !== "string") malformed = true;
@@ -88,6 +96,7 @@ export function extractEffectiveSettings(rolloutJsonlText) {
   const turnIds = [];
   const completedTurnIds = [];
   const completedContexts = new Map();
+  let sessionMetaSeen = false;
   let malformed = false;
   for (const line of rolloutJsonlText.split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -134,7 +143,12 @@ export function extractEffectiveSettings(rolloutJsonlText) {
           completedContexts.set(completedTurnId, context.turn_id === completedTurnId ? context : undefined);
         }
       }
-      if (event.type === "session_meta") meta = event.payload ?? {};
+      if (event.type === "session_meta") {
+        // Conflicting session ids in one rollout leave the binding unknown; never let the last id win.
+        if (sessionMetaSeen && sessionIdOf(event.payload) !== sessionIdOf(meta)) malformed = true;
+        meta = event.payload ?? {};
+        sessionMetaSeen = true;
+      }
     } catch {
       malformed = true;
     }

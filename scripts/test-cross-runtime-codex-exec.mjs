@@ -234,6 +234,20 @@ for (const [text, code] of [
 ]) {
   test("bad events", () => expectIndeterminate(outcome({ events: summarizeExecEvents(text) }), code));
 }
+const otherSessionMeta = JSON.stringify({ type: "session_meta",
+  payload: { session_id: "00000000-0000-0000-0000-0000000000ff", model_provider: "openai" } });
+test("conflicting session ids are malformed even when the last id matches the thread", () =>
+  expectIndeterminate(outcome({
+    effective: extractEffectiveSettings(otherSessionMeta + "\n" + fixture("rollout-terra-low.jsonl")),
+  }), "MALFORMED_OUTPUT"));
+test("item.completed without item is malformed, not success", () => {
+  const withoutItem = summarizeExecEvents([started, turnStarted, JSON.stringify({ type: "item.completed" }),
+    completed].join("\n"));
+  expectIndeterminate(outcome({ events: withoutItem }), "MALFORMED_OUTPUT");
+  const withItem = summarizeExecEvents([started, turnStarted, JSON.stringify({ type: "item.completed",
+    item: { type: "agent_message", text: "done" } }), completed].join("\n"));
+  assert.deepEqual(outcome({ events: withItem }), { status: "SUCCEEDED" });
+});
 
 
 for (const changes of [{ cwd: "-x" }, { cwd: "relative" }, { outputLastMessagePath: "-o" },
