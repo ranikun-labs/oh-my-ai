@@ -286,6 +286,24 @@ try {
       assert.equal(f.calls.length, 0, `${code}: a process was started`);
     }
   });
+  await test("policy (d): request changed after the policy check does not change the spawned argv", async () => {
+    const f = fixture();
+    const shim = f.deps.spawn;
+    let mutated = false;
+    // The login spawn runs after the policy check and before the exec argv is built. Mutate the caller's object there.
+    f.deps.spawn = (exe, args, options) => {
+      if (!mutated && args.includes("login")) { mutated = true; f.request.model = "other-model"; f.request.effort = "high"; }
+      return shim(exe, args, options);
+    };
+    const result = await run(f);
+    assert.equal(mutated, true);
+    const exec = f.calls.find(call => call.args.includes("exec"));
+    assert.ok(exec, JSON.stringify(result));
+    assert.equal(exec.args[exec.args.indexOf("-m") + 1], "test-model");
+    assert.ok(exec.args.includes("model_reasoning_effort=low"));
+    assert.ok(!f.calls.some(call => call.args.includes("other-model")), "a mutated model reached a spawn");
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+  });
   await test("policy (c): allowed tuple still runs", async () => {
     const f = fixture();
     const result = await run(f);
