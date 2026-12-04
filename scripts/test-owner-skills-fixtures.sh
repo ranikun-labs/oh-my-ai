@@ -10,6 +10,16 @@ trap cleanup EXIT
 
 fail() { echo "owner-skills fixture failure: $*" >&2; exit 1; }
 
+# 임시 저장소 사본을 만든다(skills/ 를 바꾸는 사례용). $1 = 이름. 경로를 stdout 으로 낸다. 실제 저장소는 건드리지 않는다.
+new_repo_copy() {
+  local d="$TEMP_ROOT/$1/repo"
+  mkdir -p "$d/scripts"
+  cp -R "$REPO/skills" "$d/skills"
+  cp -R "$REPO/scripts/lib" "$d/scripts/lib"
+  cp "$REPO/setup.sh" "$d/setup.sh"
+  printf '%s\n' "$d"
+}
+
 # 임시 홈 하나를 만든다. $1 = 이름. 경로를 stdout 으로 낸다.
 new_home() {
   local h="$TEMP_ROOT/$1"
@@ -32,7 +42,7 @@ run_setup() {
     AGENT_DIR="$home_dir/.agents" \
     LOCAL_BIN="$home_dir/.local/bin" \
     ${extra[@]+"${extra[@]}"} \
-    "$REPO/setup.sh" "$@"
+    "${FIXTURE_REPO:-$REPO}/setup.sh" "$@"
 }
 
 # 테스트 전용 PATH 래퍼. make_shim DIR TOOL TRIGGER ACTION:
@@ -355,5 +365,70 @@ set -e
 grep -q "CONFLICT: Codex senior FORCE unsupported on this platform (no atomic rename)" <<< "$out" || fail "inherited OWNER_ATOMIC_OK=1 not ignored: $out"
 [ "$(readlink "$H21/.agents/skills/senior")" = "$TEMP_ROOT/inherited-foreign" ] || fail "inherited OWNER_ATOMIC_OK=1 replaced the symlink"
 echo "ok: inherited OWNER_ATOMIC_OK=1 is ignored; FORCE on a non-atomic platform stays CONFLICT"
+
+# 22) 사례 1: skills/synced/ 처럼 SKILL.md 없는 폴더가 있으면 원인과 옮기는 명령을 안내한다.
+#     안내대로 저장소 밖으로 옮기면 재실행이 성공한다. 설치기는 그 폴더를 지우거나 옮기지 않는다.
+R22="$(new_repo_copy synced-guidance)"
+mkdir -p "$R22/skills/synced"
+echo "desktop sync leftover" > "$R22/skills/synced/notes.txt"
+H22="$(new_home synced-guidance)"
+set +e
+out="$(FIXTURE_REPO="$R22" run_setup "$H22" --install-owner-skills)"; rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "synced dir must fail (rc=$rc): $out"
+grep -q "원인: skills/synced/: directory has no SKILL.md" <<< "$out" || fail "synced cause not printed: $out"
+grep -q "mv skills/synced ~/oh-my-ai-synced-backup" <<< "$out" || fail "synced move command not printed: $out"
+[ -f "$R22/skills/synced/notes.txt" ] || fail "installer moved or deleted skills/synced"
+mv "$R22/skills/synced" "$H22/oh-my-ai-synced-backup"
+out="$(FIXTURE_REPO="$R22" run_setup "$H22" --install-owner-skills)" || fail "rerun after moving synced failed: $out"
+grep -q "OWNER-SKILL-LINKS: skills=$EXPECTED_COUNT " <<< "$out" || fail "rerun summary mismatch after moving synced: $out"
+echo "ok: skills/synced without SKILL.md prints cause and move command; rerun after the move succeeds"
+
+# 23) 사례 2: ~/.claude/skills 가 저장소 skills/ 전체를 가리키는 심링크면 조치 명령(rm, mkdir -p, 재실행)을 출력한다.
+H23="$(new_home root-symlink-guidance)"
+mkdir -p "$H23/.claude"
+ln -s "$REPO/skills" "$H23/.claude/skills"
+set +e
+out="$(run_setup "$H23" --install-owner-skills)"; rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "symlinked root must exit 1 (rc=$rc): $out"
+grep -q "FAIL: Claude skills root is a symlink" <<< "$out" || fail "symlinked root FAIL line missing: $out"
+grep -q "rm $H23/.claude/skills" <<< "$out" || fail "rm command for the root link not printed: $out"
+grep -q "mkdir -p $H23/.claude/skills" <<< "$out" || fail "mkdir -p command for the root not printed: $out"
+grep -q "make install-owner-skills" <<< "$out" || fail "rerun instruction not printed: $out"
+grep -q "데스크톱 동기화 폴더" <<< "$out" || fail "desktop sync leftover note not printed: $out"
+[ -L "$H23/.claude/skills" ] && [ "$(readlink "$H23/.claude/skills")" = "$REPO/skills" ] || fail "root symlink was changed by the installer"
+rm "$H23/.claude/skills"
+mkdir -p "$H23/.claude/skills"
+out="$(run_setup "$H23" --install-owner-skills)" || fail "rerun after rm + mkdir -p failed: $out"
+[ -L "$H23/.claude/skills/f1" ] || fail "f1 not linked after following the guidance"
+echo "ok: symlinked skills root prints rm / mkdir -p / rerun guidance and the desktop sync note; following it succeeds"
+
+# 24) 사례 3: CONFLICT 분류. 같은 이름(SKILL.md name 일치) 실제 폴더는 "예전 복사본"으로 백업 후 재실행을 안내하고,
+#     이름이 다르면 "외부 스킬"로 보고 CONTINUE_ON_CONFLICT=1 을 안내한다.
+H24="$(new_home conflict-kinds)"
+mkdir -p "$H24/.claude/skills/f1" "$H24/.agents/skills/senior"
+cp -R "$REPO/skills/f1/." "$H24/.claude/skills/f1/"
+printf -- '---\nname: my-own-senior\ndescription: external\n---\n' > "$H24/.agents/skills/senior/SKILL.md"
+set +e
+out="$(run_setup "$H24" --install-owner-skills)"; rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "two conflicts must exit 1 (rc=$rc): $out"
+grep -q "CONFLICT: Claude f1 exists as a real directory" <<< "$out" || fail "same-name conflict line missing: $out"
+grep -q "예전 복사본일 수 있습니다" <<< "$out" || fail "same-name conflict not classified as old copy: $out"
+grep -q "내용도 저장소와 같음" <<< "$out" || fail "identical content not noted: $out"
+grep -q "mv $H24/.claude/skills/f1 ~/oh-my-ai-claude-f1-backup" <<< "$out" || fail "backup move for old copy not printed: $out"
+grep -q "CONFLICT: Codex senior exists as a real directory" <<< "$out" || fail "external conflict line missing: $out"
+grep -q "외부 스킬로 보입니다" <<< "$out" || fail "external conflict not classified as external: $out"
+grep -q "CONTINUE_ON_CONFLICT=1 make install-owner-skills" <<< "$out" || fail "CONTINUE_ON_CONFLICT guidance not printed: $out"
+[ -f "$H24/.agents/skills/senior/SKILL.md" ] && [ ! -L "$H24/.agents/skills/senior" ] || fail "external conflict dir was changed"
+out="$(CONTINUE_ON_CONFLICT=1 run_setup "$H24" --install-owner-skills)" || fail "CONTINUE_ON_CONFLICT=1 with conflicts only must exit 0: $out"
+mv "$H24/.claude/skills/f1" "$H24/oh-my-ai-claude-f1-backup"
+set +e
+out="$(run_setup "$H24" --install-owner-skills)"; rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "external conflict must keep exit 1 without CONTINUE_ON_CONFLICT (rc=$rc)"
+grep -q "linked: Claude f1" <<< "$out" || fail "f1 not linked after moving the old copy: $out"
+echo "ok: same-name real dir is classified as an old copy (backup guidance); other-name dir as external (CONTINUE_ON_CONFLICT guidance)"
 
 echo "owner-skills fixtures: all passed (skills=$EXPECTED_COUNT)"

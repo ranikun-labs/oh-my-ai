@@ -1114,11 +1114,82 @@ owner_replace_symlink() {
   return 2
 }
 
+# 설치 실패·충돌 시 원인과 조치를 안내한다(출력만 한다. 실제 파일·폴더·링크는 지우거나 옮기지 않는다).
+
+# SKILL.md frontmatter 의 name 값을 출력한다(없으면 빈 출력). 기준 파일이 첫 줄 '---' 로 시작해야 한다.
+owner_skill_md_name() {
+  awk '
+    NR == 1 && /^---[ \t]*$/ { infm = 1; next }
+    infm && /^---[ \t]*$/ { exit }
+    infm && /^name:/ { sub(/^name:[ \t]*/, ""); gsub(/[ \t\r"]/, ""); print; exit }
+  ' "$1" 2>/dev/null
+}
+
+# discovery(--check)가 낸 error 줄을 원인별 조치로 바꿔 보여준다.
+# 설치기는 discovery 의 stderr 를 버리므로(2>/dev/null) 여기서 다시 읽어 원인을 드러낸다.
+owner_discovery_guidance() {
+  command -v node >/dev/null 2>&1 || { say "  원인: node 를 찾을 수 없어 Skill 목록을 읽지 못했습니다. node 를 설치한 뒤 재실행하세요."; return 0; }
+  disc_out="$(node "$REPO/scripts/lib/skill-discovery.mjs" --check --root "$REPO" 2>&1 >/dev/null)" || true
+  printf '%s\n' "$disc_out" | while IFS= read -r line; do
+    case "$line" in
+      "error: "*)
+        msg="${line#error: }"
+        case "$msg" in
+          *": directory has no SKILL.md"*)
+            # SKILL.md 없는 폴더(예: Claude 데스크톱 동기화 폴더 skills/synced). 옮기는 명령만 안내하고 직접 옮기지 않는다.
+            path="${msg%%: directory has no SKILL.md*}"
+            path="${path%/}"
+            name="${path##*/}"
+            say "  원인: $path/: directory has no SKILL.md"
+            say "  조치: 이 폴더를 저장소 밖으로 옮기세요 (저장소 루트에서): mv $path ~/oh-my-ai-$name-backup"
+            if [ "$name" = "synced" ]; then
+              say "  참고: skills/synced 는 Claude 데스크톱이 동기화한 폴더로 보입니다. Skill 이 아니므로 저장소 안에 두지 마세요."
+            fi
+            ;;
+          *)
+            say "  원인: ${msg%% (*}"
+            say "  조치: 위 파일을 고친 뒤 재실행하세요 (확인: node scripts/lib/skill-discovery.mjs --check)"
+            ;;
+        esac
+        ;;
+    esac
+  done
+}
+
+# CONFLICT(실제 폴더·파일) 원인 분류. 기준은 단순하게 둔다:
+#   - 실제 폴더이고 SKILL.md 의 name 이 저장소 Skill ID 와 같으면 "예전 복사본"(백업 후 재실행).
+#   - 그 밖(name 이 다르거나 SKILL.md 없음)이면 "외부 스킬"(그대로 두려면 CONTINUE_ON_CONFLICT=1).
+# 내용이 저장소와 같은지(diff)는 설명에만 쓰고 분류 기준으로 쓰지 않는다.
+owner_conflict_guidance() {
+  # 호출자(owner_link_one)의 변수와 겹치지 않도록 전용 이름을 쓴다.
+  cg_runtime="$1"
+  cg_id="$2"
+  cg_dest="$3"
+  cg_src="$4"
+  cg_backup="~/oh-my-ai-$(printf '%s' "$cg_runtime" | tr '[:upper:]' '[:lower:]')-$cg_id-backup"
+  cg_name=""
+  if [ -d "$cg_dest" ] && [ ! -L "$cg_dest" ] && [ -f "$cg_dest/SKILL.md" ]; then
+    cg_name="$(owner_skill_md_name "$cg_dest/SKILL.md")"
+  fi
+  if [ -d "$cg_dest" ] && [ ! -L "$cg_dest" ] && [ "$cg_name" = "$cg_id" ]; then
+    if diff -rq "$cg_dest" "$cg_src" >/dev/null 2>&1; then cg_same="내용도 저장소와 같음"; else cg_same="내용은 저장소와 다름"; fi
+    say "  원인: 하네스 스킬과 이름이 같은 실제 폴더입니다 ($cg_same). 예전 복사본일 수 있습니다."
+    say "  조치: 백업 폴더로 옮긴 뒤 재실행하세요: mv $cg_dest $cg_backup  →  make install-owner-skills"
+  else
+    say "  원인: 외부 스킬로 보입니다(SKILL.md 의 name 이 '$cg_id' 와 다르거나 SKILL.md 가 없습니다)."
+    say "  조치: 그대로 두려면 CONTINUE_ON_CONFLICT=1 make install-owner-skills (충돌만 남기고 exit 0). 옮기려면: mv $cg_dest $cg_backup 후 재실행."
+  fi
+}
+
 owner_root_check() {
   label="$1"
   root="$2"
   if [ -L "$root" ]; then
     say "FAIL: $label skills root is a symlink ($root -> $(readlink "$root")); not linked (remove that link yourself, then re-run)"
+    say "  조치 1 (링크만 지우기, 끝에 / 를 붙이지 마세요): rm $root"
+    say "  조치 2: mkdir -p $root"
+    say "  조치 3: make install-owner-skills (재실행)"
+    say "  참고: 이 링크 때문에 Claude 데스크톱 동기화 폴더가 저장소 skills/ 안에 쌓였을 수 있습니다. 확인: ls skills/ (SKILL.md 없는 폴더는 옮기세요)."
     return 1
   fi
   if [ -e "$root" ] && [ ! -d "$root" ]; then
@@ -1298,6 +1369,7 @@ owner_link_one() {
       else
         OWNER_CONFLICT=$((OWNER_CONFLICT + 1))
         say "CONFLICT: $runtime $skill_id exists as a real $( [ -d "$dest" ] && echo directory || echo file ) at $dest; preserved (never replaced)"
+        owner_conflict_guidance "$runtime" "$skill_id" "$dest" "$source_dir"
       fi
       ;;
   esac
@@ -1310,6 +1382,7 @@ install_owner_skills() {
   say "Existing real directories/files are never overwritten. FORCE=1 (--force) replaces conflicting symlinks only."
   if ! skill_names="$(repo_skill_names 2>/dev/null)" || [ -z "$skill_names" ]; then
     say "FAIL: skill discovery failed or found no skills (run: node scripts/lib/skill-discovery.mjs --check)"
+    owner_discovery_guidance
     return 1
   fi
   claude_root="$CLAUDE_DIR/skills"

@@ -660,6 +660,7 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
      - 클라우드 컨테이너: 같은 순서. 단, 클라우드 세션 설정 스크립트에 넣는 일은 별도 Owner 승인 단계다.
      - Codex만 확인: 위 명령의 `~/.agents/skills` 줄을 본다(`AGENT_DIR=<경로>`로 대상 경로를 바꿀 수 있다). 실제 Codex 로딩은 확인되지 않는다(NOT_RUN).
    - 종료 코드: 충돌(`CONFLICT`)이나 실패가 하나라도 있으면 1로 끝나며, 나머지 Skill 링크는 계속 처리된다.
+   - 실패·충돌 줄 아래의 `원인`·`조치`를 따른다. 설치기는 파일·폴더·링크를 직접 지우거나 옮기지 않는다. 예전 설치 흔적(`skills/synced` 같은 SKILL.md 없는 폴더, 루트 심링크, 예전 복사본)은 안내된 `mv`·`rm` 명령으로 직접 치운 뒤 재실행한다.
    - 클라우드 setup script에서 충돌을 성공으로 넘기려면 `CONTINUE_ON_CONFLICT=1`을 준다. 이때 충돌만 있으면 exit 0이고 `CONFLICT` 줄은 그대로 출력된다. 실패(`FAIL`, 예: 루트가 심링크)는 여전히 1이다.
    - 경로 가드: 실제 경로(심링크를 푼 뒤)가 `/`·`/skills`이거나 HOME 밖이면 링크하지 않는다. HOME 밖 설치는 `OWNER_SKILLS_ALLOW_OUTSIDE_HOME=1`을 명시할 때만 허용한다.
    - 교체 보장: `FORCE=1` 교체는 원자적 rename(`mv -T`, `ln -T`)을 실제로 지원하는 환경에서만 한다. 지원하지 않으면(예: macOS 기본 `mv`) 교체하지 않고 `FORCE unsupported on this platform`으로 `CONFLICT` 보고한다. 실제 파일은 지우지 않는다.
