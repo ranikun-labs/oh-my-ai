@@ -1,0 +1,17 @@
+const t0 = performance.now();
+await import("/home/user/oh-my-ai/scripts/lib/context-checkpoint-claude.mjs");
+await import("/home/user/oh-my-ai/scripts/lib/context-checkpoint-codex.mjs");
+await import("/home/user/oh-my-ai/scripts/lib/context-checkpoint-state.mjs");
+await import("/home/user/oh-my-ai/scripts/lib/hook-failure-state.mjs");
+await import("/home/user/oh-my-ai/scripts/lib/jira-create-field-guard.mjs");
+await import("/home/user/oh-my-ai/scripts/lib/jira-observations.mjs");
+await import("/home/user/oh-my-ai/scripts/lib/jira-ticket-runtime-entry.mjs");
+await import("/home/user/oh-my-ai/scripts/lib/jira-tracking-guard.mjs");
+await import("/home/user/oh-my-ai/scripts/lib/oh-my-ai-context.mjs");
+await import("/home/user/oh-my-ai/scripts/lib/oh-my-ai-facade.mjs");
+await import("/home/user/oh-my-ai/scripts/lib/session-start-auto-update.mjs");
+await import("/home/user/oh-my-ai/scripts/lib/work-start-execution-state.mjs");
+await import("/home/user/oh-my-ai/scripts/lib/work-state-observation-view.mjs");
+await import("/home/user/oh-my-ai/scripts/lib/work-tree-view.mjs");
+await import("/home/user/oh-my-ai/scripts/prompt-preflight-hook.mjs");
+process.exit(0);

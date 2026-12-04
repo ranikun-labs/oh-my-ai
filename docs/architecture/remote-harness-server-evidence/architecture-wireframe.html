@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>원격 하네스 서버 — 목표 아키텍처 (Draft)</title>
+<style>
+  :root { --local:#2f7d4f; --local-bg:#e8f4ec; --server:#2a5fb0; --server-bg:#e7eefa;
+          --core:#7a4fb0; --core-bg:#f1eafa; --ext:#8a6d1f; --ext-bg:#faf3e0;
+          --ink:#1d2330; --muted:#5b6475; --line:#d9dee7; --bg:#f7f8fb; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,"Apple SD Gothic Neo","Noto Sans KR","Segoe UI",sans-serif;
+         color:var(--ink); background:var(--bg); line-height:1.55; }
+  main { max-width:1080px; margin:0 auto; padding:28px 20px 60px; }
+  header h1 { font-size:24px; margin:0 0 6px; }
+  header p { margin:0; color:var(--muted); }
+  section { margin-top:28px; }
+  section h2 { font-size:19px; margin:0 0 6px; }
+  section > p { margin:0 0 12px; color:var(--muted); }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin:12px 0; }
+  .card h3 { margin:0 0 6px; font-size:15px; }
+  .grid2, .grid3 { display:grid; gap:12px; margin:12px 0; }
+  .grid2 { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .grid3 { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  @media (max-width:760px){ .grid2,.grid3{ grid-template-columns:1fr; } }
+  .box { border:1.5px solid var(--line); border-radius:8px; padding:10px 12px; background:#fff; }
+  .box.local { border-color:var(--local); background:var(--local-bg); }
+  .box.server { border-color:var(--server); background:var(--server-bg); }
+  .box.core { border-color:var(--core); background:var(--core-bg); }
+  .box.ext { border-color:var(--ext); background:var(--ext-bg); }
+  .tag { display:inline-block; font-size:12px; padding:1px 8px; border-radius:99px; border:1px solid var(--line); background:#fff; }
+  .tag.local { color:var(--local); border-color:var(--local); }
+  .tag.server { color:var(--server); border-color:var(--server); }
+  .note { border-left:4px solid #c0862b; background:#fff8ec; padding:10px 14px; border-radius:6px; margin:12px 0; }
+  .muted { color:var(--muted); font-size:13px; }
+  table.t { width:100%; border-collapse:collapse; background:#fff; border:1px solid var(--line); border-radius:8px; overflow:hidden; margin:12px 0; font-size:14px; }
+  table.t th, table.t td { padding:8px 10px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top; }
+  table.t th { background:#eef1f6; font-weight:600; }
+  .steps { display:flex; gap:10px; flex-wrap:wrap; margin:12px 0; }
+  .step { flex:1 1 180px; background:#fff; border:1px solid var(--line); border-top:4px solid var(--line); border-radius:8px; padding:10px 12px; font-size:14px; }
+  .step.now { border-top-color:var(--local); }
+  svg { width:100%; height:auto; display:block; background:#fff; border:1px solid var(--line); border-radius:10px; }
+  .legend span { margin-right:12px; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>원격 하네스 서버 — 목표 아키텍처</h1>
+  <p>Draft · 2026-12-04 · 정본: oh-my-ai PR #282 <code>docs/architecture/remote-harness-server.md</code> · 설계 단계, 동작 확인 전</p>
+  <p class="legend muted"><span class="tag local">로컬</span><span class="tag server">우리 서버(AWS)</span><span class="tag" style="color:var(--core);border-color:var(--core)">코어 Identity</span><span class="tag" style="color:var(--ext);border-color:var(--ext)">외부 서비스</span></p>
+</header>
+<section id="flow">
+<h2>1. 목표 구조 — 무엇이 어디서 도나</h2>
+<p><strong>판단과 상태는 서버, 집행은 로컬. 서버가 꺼져도 로컬 기본 모드로 계속 일한다.</strong></p>
+
+<svg viewBox="0 0 1000 620" width="100%" role="img" aria-label="원격 하네스 목표 아키텍처 다이어그램" style="font-family:inherit">
+  <defs>
+    <marker id="flow-arr" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#555"/>
+    </marker>
+  </defs>
+
+  <!-- 열 머리말 -->
+  <text x="160" y="36" text-anchor="middle" font-size="15" font-weight="bold" fill="#333">사용자 쪽</text>
+  <text x="500" y="60" text-anchor="middle" font-size="14" font-weight="bold" fill="#2a5fb0">우리 서버 (AWS 서울)</text>
+  <text x="850" y="128" text-anchor="middle" font-size="14" font-weight="bold" fill="#333">코어 · 외부 서비스</text>
+
+  <!-- 사용자 쪽: 앱 -->
+  <rect x="20" y="50" width="280" height="80" rx="8" fill="#ffffff" stroke="#555" stroke-width="1.5"/>
+  <text x="160" y="82" text-anchor="middle" font-size="14" fill="#222">Claude 앱 / Claude Code / Codex</text>
+  <text x="160" y="106" text-anchor="middle" font-size="13" fill="#555">(로컬·클라우드 세션)</text>
+
+  <!-- 사용자 쪽: 로컬 얇은 클라이언트 -->
+  <rect x="20" y="170" width="280" height="270" rx="8" fill="#e8f4ec" stroke="#2f7d4f" stroke-width="2"/>
+  <text x="160" y="192" text-anchor="middle" font-size="14" font-weight="bold" fill="#2f7d4f">로컬 얇은 클라이언트 (oh-my-ai)</text>
+  <rect x="40" y="206" width="240" height="36" rx="5" fill="#ffffff" stroke="#2f7d4f"/>
+  <text x="160" y="229" text-anchor="middle" font-size="13" fill="#222">훅: 도구 호출 차단·기록</text>
+  <rect x="40" y="252" width="240" height="36" rx="5" fill="#ffffff" stroke="#2f7d4f"/>
+  <text x="160" y="275" text-anchor="middle" font-size="13" fill="#222">정책 캐시 (서명 확인)</text>
+  <rect x="40" y="298" width="240" height="36" rx="5" fill="#ffffff" stroke="#2f7d4f"/>
+  <text x="160" y="321" text-anchor="middle" font-size="12" fill="#222">기본 스킬·대화 기록·토큰 (로컬 보관)</text>
+  <text x="160" y="362" text-anchor="middle" font-size="12" fill="#2f7d4f">훅은 네트워크 화살표 없이</text>
+  <text x="160" y="380" text-anchor="middle" font-size="12" fill="#2f7d4f">이 박스 안에서 끝난다 (턴당 약 20회)</text>
+  <text x="160" y="400" text-anchor="middle" font-size="13" font-weight="bold" fill="#2f7d4f">네트워크 안 탐, 50~120ms</text>
+
+  <!-- 우리 서버 영역 -->
+  <rect x="350" y="40" width="300" height="440" rx="10" fill="#f4f8fd" stroke="#2a5fb0" stroke-width="1.5" stroke-dasharray="6 4"/>
+
+  <rect x="380" y="80" width="240" height="70" rx="6" fill="#e7eefa" stroke="#2a5fb0" stroke-width="2"/>
+  <text x="500" y="106" text-anchor="middle" font-size="14" font-weight="bold" fill="#2a5fb0">CloudFront + S3</text>
+  <text x="500" y="128" text-anchor="middle" font-size="12" fill="#222">서명된 정책 묶음(정적 파일)</text>
+
+  <rect x="380" y="240" width="240" height="120" rx="6" fill="#e7eefa" stroke="#2a5fb0" stroke-width="2"/>
+  <text x="500" y="266" text-anchor="middle" font-size="14" font-weight="bold" fill="#2a5fb0">람다 MCP 서버</text>
+  <text x="500" y="286" text-anchor="middle" font-size="12" fill="#222">(함수 URL, Node/TS, ARM)</text>
+  <text x="500" y="306" text-anchor="middle" font-size="12" fill="#222">2층 판단 툴</text>
+  <text x="500" y="326" text-anchor="middle" font-size="11" fill="#555">토큰은 공개키로 스스로 검사</text>
+  <text x="500" y="344" text-anchor="middle" font-size="11" fill="#555">Identity 호출 없음</text>
+
+  <rect x="380" y="400" width="240" height="70" rx="6" fill="#e7eefa" stroke="#2a5fb0" stroke-width="2"/>
+  <text x="500" y="428" text-anchor="middle" font-size="14" font-weight="bold" fill="#2a5fb0">DynamoDB</text>
+  <text x="500" y="450" text-anchor="middle" font-size="12" fill="#222">체크포인트·인계 기록·사용량</text>
+
+  <!-- 코어 Identity -->
+  <rect x="720" y="146" width="260" height="100" rx="8" fill="#f1eafa" stroke="#7a4fb0" stroke-width="2"/>
+  <text x="850" y="176" text-anchor="middle" font-size="14" font-weight="bold" fill="#7a4fb0">코어 Identity</text>
+  <text x="850" y="196" text-anchor="middle" font-size="12" fill="#222">(platform-services)</text>
+  <text x="850" y="222" text-anchor="middle" font-size="12" fill="#222">로그인·토큰 발급 (OAuth 인가 서버)</text>
+
+  <!-- 외부 서비스 -->
+  <rect x="720" y="400" width="260" height="70" rx="8" fill="#faf3e0" stroke="#8a6d1f" stroke-width="2"/>
+  <text x="850" y="440" text-anchor="middle" font-size="14" font-weight="bold" fill="#8a6d1f">Jira / GitHub</text>
+
+  <!-- 화살표 ①: 로그인 -->
+  <line x1="300" y1="196" x2="720" y2="196" stroke="#555" stroke-width="2" marker-end="url(#flow-arr)"/>
+  <text x="600" y="152" text-anchor="middle" font-size="12" fill="#333">로그인 (처음 1번)</text>
+  <circle cx="600" cy="180" r="12" fill="#ffffff" stroke="#333"/>
+  <text x="600" y="185" text-anchor="middle" font-size="14" fill="#333">①</text>
+
+  <!-- 화살표 ②: 정책 받기 -->
+  <line x1="300" y1="180" x2="380" y2="115" stroke="#555" stroke-width="2" marker-end="url(#flow-arr)"/>
+  <circle cx="340" cy="148" r="12" fill="#ffffff" stroke="#333"/>
+  <text x="340" y="153" text-anchor="middle" font-size="14" fill="#333">②</text>
+
+  <!-- 화살표 ③: 판단 툴 호출 -->
+  <line x1="300" y1="286" x2="380" y2="262" stroke="#555" stroke-width="2" marker-end="url(#flow-arr)"/>
+  <line x1="460" y1="360" x2="460" y2="400" stroke="#555" stroke-width="2" marker-end="url(#flow-arr)"/>
+  <circle cx="340" cy="274" r="12" fill="#ffffff" stroke="#333"/>
+  <text x="340" y="279" text-anchor="middle" font-size="14" fill="#333">③</text>
+
+  <!-- 화살표 ④: 사용량 업로드 -->
+  <line x1="300" y1="330" x2="380" y2="308" stroke="#555" stroke-width="2" marker-end="url(#flow-arr)"/>
+  <line x1="520" y1="360" x2="520" y2="400" stroke="#555" stroke-width="2" marker-end="url(#flow-arr)"/>
+  <circle cx="340" cy="319" r="12" fill="#ffffff" stroke="#333"/>
+  <text x="340" y="324" text-anchor="middle" font-size="14" fill="#333">④</text>
+</svg>
+
+<ul class="muted">
+  <li>① 로그인 (처음 1번): 클라이언트 → Identity → 토큰</li>
+  <li>② 정책 받기 (세션 시작 + 1시간마다): 클라이언트 → CloudFront/S3, 실패하면 마지막 캐시 사용</li>
+  <li>③ 판단 툴 호출 (작업당 몇 번): 클라이언트 → 람다 → DynamoDB. 토큰은 람다가 공개키로 검사하므로 Identity를 부르지 않는다</li>
+  <li>④ 사용량 업로드 (세션 끝날 때 묶어서): 클라이언트 → 람다 → DynamoDB</li>
+</ul>
+
+<h3>층별 위치</h3>
+<table class="t">
+  <thead>
+    <tr><th>층</th><th>무엇</th><th>빈도</th><th>허용 지연</th><th>위치</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>0</td><td>도구 호출 차단·기록 훅</td><td>턴당 약 20회</td><td>수십 ms</td><td><span class="tag local">로컬</span> 서버가 서명한 규칙을 캐시해 집행</td></tr>
+    <tr><td>1</td><td>프롬프트 라우팅, 세션 시작 맥락</td><td>턴당 1회</td><td>수백 ms 이하</td><td><span class="tag local">로컬</span> + 정책 캐시</td></tr>
+    <tr><td>2</td><td>모델 정책·연속 실행·Jira 생성 판정, 체크포인트</td><td>작업당 몇 회</td><td>수 초 (Codex 60초, Claude 앱 240초 제한)</td><td><span class="tag server">서버</span> 람다 (보호 대상)</td></tr>
+    <tr><td>3</td><td>사용량 업로드·집계</td><td>세션 종료 시</td><td>상관없음</td><td><span class="tag server">서버</span> 조회할 때 집계</td></tr>
+  </tbody>
+</table>
+
+<div class="grid2">
+  <div class="card">
+    <h3>서버가 꺼지면</h3>
+    <ul>
+      <li>기본 모드로 계속 일한다. 훅·기본 스킬·캐시된 정책을 쓴다.</li>
+      <li>판단 툴(람다)만 빠진다.</li>
+      <li>판단이 필요한 동작은 막거나 사람에게 묻는다.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3>서버로 보내지 않는 것</h3>
+    <ul>
+      <li>프롬프트·코드 원문</li>
+      <li>대화 기록</li>
+      <li>로그인 토큰</li>
+    </ul>
+    <p class="muted">보내는 것은 메타데이터(SHA·상태·횟수·결정 기록)뿐이다.</p>
+  </div>
+</div>
+
+<div class="note">설계 단계 그림이다. 아직 아무것도 만들지 않았고 동작 확인 전이다.</div>
+</section>
+<section id="code">
+<h2>2. 코드는 어디로 가나 — 2만 줄이 전부 람다에 가지 않는다</h2>
+
+<table class="t">
+<caption>지금 코드 크기와 갈 곳</caption>
+<thead>
+<tr><th>영역</th><th>줄 수</th><th>갈 곳</th></tr>
+</thead>
+<tbody>
+<tr><td>세션 인계 상태(pending-handoff)</td><td>9,622</td><td>판단·상태 전이는 서버, 파일 잠금·저장은 로컬</td></tr>
+<tr><td>Jira 생성 판정</td><td>3,424</td><td>판정은 서버, 실제 Jira 호출은 클라이언트 커넥터</td></tr>
+<tr><td>연속 실행 판정(F4)</td><td>3,023</td><td>판정·체크포인트는 서버, 실행·잠금은 로컬</td></tr>
+<tr><td>모델 정책</td><td>660</td><td>판정은 서버, 정책 파일 읽기는 로컬</td></tr>
+<tr><td>사용량 집계</td><td>348</td><td>서버</td></tr>
+<tr><td>scripts/lib 전체 80개 파일</td><td>28,245</td><td>위 서버 후보 약 17,000줄, 나머지(훅·git·설치·검사)는 로컬</td></tr>
+<tr><td>스킬 문안</td><td>9,820</td><td>로컬 (AI 컨텍스트로 들어가므로 보호 불가)</td></tr>
+</tbody>
+</table>
+
+<p class="muted">흐름: 레포 → 묶기 → 배포 파일 → 람다. 색: 초록=로컬, 파랑=서버, 노랑=외부.</p>
+
+<svg viewBox="0 0 1000 300" width="100%" role="img" aria-label="코드 배포 흐름: 레포에서 람다까지">
+  <defs>
+    <marker id="code-arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#555"/>
+    </marker>
+  </defs>
+
+  <!-- 1. 레포 (로컬) -->
+  <rect x="10" y="40" width="220" height="90" rx="10" fill="#e8f4ec" stroke="#2f7d4f" stroke-width="2"/>
+  <text x="120" y="78" text-anchor="middle" font-size="15" font-weight="bold" fill="#222">레포 (TS 소스)</text>
+  <text x="120" y="102" text-anchor="middle" font-size="12" fill="#222">로컬 저장소</text>
+
+  <!-- 2. esbuild (로컬) -->
+  <rect x="258" y="40" width="220" height="90" rx="10" fill="#e8f4ec" stroke="#2f7d4f" stroke-width="2"/>
+  <text x="368" y="78" text-anchor="middle" font-size="15" font-weight="bold" fill="#222">esbuild로 묶기</text>
+  <text x="368" y="102" text-anchor="middle" font-size="12" fill="#222">(안 쓰는 코드 제거)</text>
+
+  <!-- 3. JS 파일 + zip (서버) -->
+  <rect x="506" y="40" width="220" height="90" rx="10" fill="#e7eefa" stroke="#2a5fb0" stroke-width="2"/>
+  <text x="616" y="78" text-anchor="middle" font-size="15" font-weight="bold" fill="#222">JS 파일 1개 + zip</text>
+  <text x="616" y="102" text-anchor="middle" font-size="12" fill="#222">(수백 KB~수 MB 추정)</text>
+
+  <!-- 4. 람다 함수 (서버) -->
+  <rect x="754" y="40" width="220" height="90" rx="10" fill="#e7eefa" stroke="#2a5fb0" stroke-width="2"/>
+  <text x="864" y="78" text-anchor="middle" font-size="15" font-weight="bold" fill="#222">람다 함수 1개</text>
+  <text x="864" y="102" text-anchor="middle" font-size="12" fill="#222">(/mcp 주소 하나로 모든 툴)</text>
+
+  <!-- 화살표 -->
+  <line x1="230" y1="85" x2="256" y2="85" stroke="#555" stroke-width="2" marker-end="url(#code-arrow)"/>
+  <line x1="478" y1="85" x2="504" y2="85" stroke="#555" stroke-width="2" marker-end="url(#code-arrow)"/>
+  <line x1="726" y1="85" x2="752" y2="85" stroke="#555" stroke-width="2" marker-end="url(#code-arrow)"/>
+
+  <!-- 옆 박스: 정책 묶음 (우리 서버: S3) -->
+  <line x1="616" y1="130" x2="616" y2="180" stroke="#555" stroke-width="2" stroke-dasharray="6 4"/>
+  <rect x="10" y="184" width="440" height="56" rx="10" fill="#e7eefa" stroke="#2a5fb0" stroke-width="2"/>
+  <text x="230" y="208" text-anchor="middle" font-size="14" font-weight="bold" fill="#222">정책 묶음 JSON → 서명 → S3</text>
+  <text x="230" y="228" text-anchor="middle" font-size="12" fill="#222">(별도 경로로 배포되는 정책 데이터)</text>
+
+  <!-- 결론 -->
+  <text x="500" y="282" text-anchor="middle" font-size="14" fill="#222">컨테이너 이미지 안 씀 (zip 한도 안이면 충분)</text>
+</svg>
+
+<div class="grid2">
+  <div class="card">
+    <h3>패키지 나누기 (안)</h3>
+    <p><span class="tag local">공개</span> <strong>packages/policy</strong> — 규칙 묶음 형식·검증, 로컬과 서버 공용</p>
+    <p><span class="tag server">비공개 예정</span> <strong>packages/server</strong> — 2층 판단 툴</p>
+    <p><span class="tag local">공개</span> <strong>packages/client</strong> — 훅·캐시·MCP 연결</p>
+    <p class="note">보호할 판단 코드는 공개 클라이언트 패키지에 넣지 않는다.</p>
+  </div>
+  <div class="card">
+    <h3>언어</h3>
+    <p>서버 새 코드는 TypeScript다. 실행은 같은 JS이고, 이득은 고칠 때 깨지는 곳을 미리 아는 것이다.</p>
+    <p>기존 JS는 한꺼번에 바꾸지 않는다. 서버로 옮기는 모듈만 TS로 바꾼다.</p>
+    <p>로컬 훅은 JS를 유지한다(시작 시간 때문).</p>
+    <p>Rust는 측정으로 필요가 확인될 때만 쓴다.</p>
+  </div>
+</div>
+</section>
+
+<section id="roadmap">
+<h2>3. 단계별 로드맵 + 콜드 스타트</h2>
+
+<div class="steps">
+  <div class="step now">
+    <strong>0 지금: 설계·측정 정리</strong>
+    <p>PR #282 Draft</p>
+    <span class="tag">완료</span>
+  </div>
+  <div class="step">
+    <strong>1 로컬 MCP 뼈대</strong>
+    <p>TS + 공식 SDK로 "모델 정책 조회" 툴 1개를 내 컴퓨터에서 붙여 봄</p>
+    <span class="tag local">인프라 0원 · 승인 대기</span>
+  </div>
+  <div class="step">
+    <strong>2 람다 시범</strong>
+    <p>같은 코드를 람다(함수 URL)에 올리고 콜드 스타트 실측, 동시 실행 상한·예산 알람</p>
+    <span class="tag server">Owner 승인 필요</span>
+  </div>
+  <div class="step">
+    <strong>3 로그인 연결</strong>
+    <p>코어 Identity를 OAuth 인가 서버로 확장, Claude 앱·Codex에서 로그인 후 툴 호출</p>
+    <span class="tag">설계됨(§11) · 구현 전</span>
+  </div>
+  <div class="step">
+    <strong>4 옮기기 확대</strong>
+    <p>정책 묶음 배포(S3), 체크포인트·인계 기록(DynamoDB), 로컬 훅이 정책 캐시를 읽도록</p>
+    <span class="tag">이후</span>
+  </div>
+</div>
+
+<div class="card">
+  <h3>서버와 무관하게 지금 가능</h3>
+  <p>훅 자식 프로세스 합치기 (프롬프트 훅 약 119ms → 60ms대 추정)</p>
+</div>
+
+<div class="card">
+  <h3>콜드 스타트란?</h3>
+  <p>람다가 한동안 요청이 없으면 쉬고, 그다음 첫 요청에서 다시 켜지는 지연이 생긴다.</p>
+  <p>작은 Node 번들이면 수백 ms 수준으로 추정한다(측정 전, 2단계에서 실측).</p>
+  <p>툴 호출 허용이 60~240초라 문제 되지 않는다.</p>
+  <p>없애려면 '프로비저닝된 동시성'을 쓰는데, 상시 비용이 발생한다. 지금은 안 쓴다.</p>
+  <p>그 뒤 요청은 켜진 상태로 바로 처리된다.</p>
+</div>
+
+<h3>비용 감각 (서울, AWS 가격 API 단가)</h3>
+<table class="t">
+<thead>
+<tr><th>월 요청</th><th>람다</th><th>상시 컨테이너(Fargate 최소)</th></tr>
+</thead>
+<tbody>
+<tr><td>5천 건 (Owner 혼자 예상)</td><td>0원 (무료 구간)</td><td>약 $12</td></tr>
+<tr><td>100만 건</td><td>0원</td><td>약 $12</td></tr>
+<tr><td>약 2,300만 건</td><td>약 $12 (같아지는 지점)</td><td>약 $12</td></tr>
+</tbody>
+</table>
+<p class="muted">람다 ARM 256MB·1회 100ms 가정, 무료 구간은 AWS 프리 티어 공지 기준(가격 API로는 미확인). DynamoDB·CloudFront 비용 미포함.</p>
+
+<p class="note">로드맵 1단계 이후는 각각 Owner 승인 후 진행한다.</p>
+</section>
+
+<p class="muted" style="margin-top:32px">근거: 훅 실측(클라우드 컨테이너), AWS 가격 API 서울 단가, Claude Code·Codex 공식 문서. 동작 확인·독립 검수 전.</p>
+</main>
+</body>
+</html>
