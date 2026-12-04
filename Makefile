@@ -82,6 +82,10 @@ test-work-start-fixtures:
 test-notice-fixtures:
 	./scripts/test-notice-fixtures.sh
 
+.PHONY: test-prompt-preflight-hook-fixtures
+test-prompt-preflight-hook-fixtures:
+	node ./scripts/test-prompt-preflight-hook-fixtures.mjs
+
 test-capability-fixtures:
 	./scripts/test-capability-fixtures.sh
 

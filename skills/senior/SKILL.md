@@ -1,6 +1,6 @@
 ---
 name: senior
-description: Senior design, contract, and risk review in three modes (Preflight, fixed-base read-only Review, Delta Closure) plus a one-pass Prompt Preflight that corrects a delegated or pasted work prompt before execution. Run Preflight right before an approved development start or delegation; for other design or risk questions, propose invoking it first instead of running it. A self-check by the agent that writes the change is not an independent Review. Also runs on an explicit /senior.
+description: Senior design, contract, and risk review in three modes (Preflight, fixed-base read-only Review, Delta Closure) plus a one-pass Prompt Preflight that corrects a delegated or pasted work prompt before execution. The AI runs Prompt Preflight automatically once before handing a prompt to Codex, a sub-session, or an Agent, without an explicit call. Run Preflight right before an approved development start or delegation; for other design or risk questions, propose invoking it first instead of running it. A self-check by the agent that writes the change is not an independent Review. Also runs on an explicit /senior.
 metadata:
   source: born-here
   summary: 시니어 수준 설계·계약·위험을 Preflight·독립 Review·Delta Closure 3모드와 작업 프롬프트 1회 사전 보정(Prompt Preflight)으로 검토
@@ -8,7 +8,7 @@ metadata:
 
 # /senior — 시니어 설계·위험 검토
 
-사용자는 `/senior`로 언제든 호출할 수 있다. AI는 승인된 개발 착수·위임 직전의 Preflight만 바로 실행한다. 그 밖의 설계·위험 검토는 "/senior로 검토할까요?"라고 먼저 제안하고 승인 후 실행한다. AI가 스스로 실행한 검토는 독립 Review로 세지 않는다.
+사용자는 `/senior`로 언제든 호출할 수 있다. AI는 승인된 개발 착수·위임 직전의 Preflight와, 위임 프롬프트의 Prompt Preflight(명시 호출 없이 건네기 전 1회)만 바로 실행한다. 그 밖의 설계·위험 검토는 "/senior로 검토할까요?"라고 먼저 제안하고 승인 후 실행한다. AI가 스스로 실행한 검토는 독립 Review로 세지 않는다.
 
 ## 입력
 - 대상 Repository와 PR 번호 또는 작업 설명
@@ -30,7 +30,7 @@ metadata:
 
 ## Prompt Preflight — 작업 프롬프트 1회 보정
 
-적용 대상: 다른 세션·Worker에 위임하려는 프롬프트나 사용자가 붙여넣은 작업 지시문. `/senior`로 명시 호출했을 때만 수행한다.
+적용 대상: 다른 세션·Worker·Codex·Agent에 위임하려는 프롬프트, 그리고 오너가 다른 AI에 붙여 넣도록 건네는 작업 지시문. AI는 건네기 전에 명시 호출 없이 1회 자동으로 수행한다. 사용자가 `/senior`로 호출해도 같은 절차다. 점검을 마친 프롬프트에는 `Preflight: senior 1회 완료` 줄을 남긴다.
 
 **원칙**
 - 1회만 본다. 전체 재조사, 반복 Review, 같은 질문 반복을 하지 않는다. 깊이는 프롬프트 크기와 위험에 비례한다. 사소한 프롬프트는 한 줄 판정으로 끝낸다.
@@ -45,6 +45,7 @@ metadata:
 5. 과설계 방지: 더 단순하고 유지보수하기 쉬운 대안이 있는가. 있으면 추천 1개와 버리는 것을 적는다.
 6. 완료 조건: "구현됨"과 "실제로 사용 가능함"을 구분하는 기준이 있는가.
 7. AI 실행 효율: 반복 조사, 중복 Review, 불필요한 모델 호출과 컨텍스트를 줄였는가.
+8. 병렬 분할·테스트 1회·시간 제한 지시가 있는가: 서로 독립된 작은 작업은 병렬로 나누고, 테스트는 1회만 돌리며, 목표와 중단 시점(시간 제한)을 프롬프트에 적었는가. 없으면 추가한다.
 
 **보정 권한**
 - 승인 범위 안의 저위험 공백(검증 조건, 용어, 경로 확인 순서 등)은 메인 세션이 문안에 직접 반영하고 이유를 한 줄 남긴다.
