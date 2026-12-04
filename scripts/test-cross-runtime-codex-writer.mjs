@@ -725,6 +725,45 @@ try {
 
   // J. Commit after verification (RPL-228): Main commits the verified in-scope changes; codex never commits them.
   const commitsSince = (f, from) => git(f.repo.wt, "rev-list", "--count", `${from}..HEAD`);
+  // K. Entry snapshot: mutating the caller's request while the run is in flight changes nothing.
+  const mutateOnFirstSpawn = (f, mutate) => {
+    const inner = f.deps.spawn; let done = false;
+    f.deps.spawn = (...a) => { if (!done) { done = true; mutate(); } return inner(...a); };
+  };
+  await test("entry snapshot: swapping request.preStartCheck mid-run does not bypass the entry-time check", async () => {
+    const f = fixture();
+    f.request.preStartCheck = async () => false;
+    mutateOnFirstSpawn(f, () => { f.request.preStartCheck = async () => true; });
+    const result = await run(f);
+    assert.equal(result.code, "OWNER_APPROVAL_CHANGED", JSON.stringify(result));
+    assert.equal(f.calls.some(call => call.args.includes("exec")), false, "codex exec was not spawned");
+  });
+  await test("entry snapshot: flipping request.writerCommit mid-run does not change the commit decision", async () => {
+    const f = fixture({ scenario: "edit_in_scope_uncommitted" });
+    f.request.writerCommit = true;
+    const revision = f.request.writerLease.ownerApproval.revision;
+    mutateOnFirstSpawn(f, () => { f.request.writerCommit = false; });
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(commitsSince(f, revision), "1", "commit still made from the entry-time value");
+  });
+  await test("entry snapshot: widening ownerApproval.scope mid-run does not let an out-of-scope change pass", async () => {
+    const f = fixture({ scenario: "edit_out_of_scope_worktree" });
+    f.request.writerCommit = true;
+    const revision = f.request.writerLease.ownerApproval.revision;
+    mutateOnFirstSpawn(f, () => { f.request.writerLease.ownerApproval.scope.push("docs/"); });
+    const result = await run(f);
+    assert.equal(result.code, "WRITER_SCOPE_VIOLATION", JSON.stringify(result));
+    assert.ok(result.outOfScope.includes("docs/readme.md"), JSON.stringify(result.outOfScope));
+    assert.equal(commitsSince(f, revision), "0", "nothing committed");
+  });
+  await test("entry snapshot: changing ownerApproval.revision mid-run does not change the HEAD gate", async () => {
+    const f = fixture({ scenario: "edit_in_scope_uncommitted" });
+    mutateOnFirstSpawn(f, () => { f.request.writerLease.ownerApproval.revision = "0".repeat(40); });
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+  });
+
   await test("T1 writerCommit: in-scope uncommitted change is committed once by Main, verified, worktree clean", async () => {
     const f = fixture({ scenario: "edit_in_scope_uncommitted" });
     f.request.writerCommit = true;
