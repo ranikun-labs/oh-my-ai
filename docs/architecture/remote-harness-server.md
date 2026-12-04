@@ -78,8 +78,27 @@ Claude 앱 / Claude Code / Codex
 |---|---|---|
 | D1 | oh-my-ai는 지금 공개를 유지한다. 상품화 시점에 비공개로 전환한다(GitHub 비공개 고급 기능 비용 회피). | Owner 결정 2026-12-04 |
 | D2 | 상품화할 때 레포를 분리한다. oh-my-ai는 비공개(서버·핵심 로직)로 두고, 얇은 클라이언트는 새 공개 레포로 둔다. 지금은 분리하지 않는다. | 방향 합의, 시점 미정 |
-| D3 | 서버 스택은 Spring Boot + Spring AI MCP Server(WebMVC, Stateless)로 하고, 기존 Spring·AWS 운영 자산을 재사용한다. TypeScript SDK는 쓰지 않는다. | 추천, Owner 확인 필요 |
-| D4 | 서버 위치. public인 `platform-services` 안에 모듈로 넣는 안은 코드 보호와 충돌하므로 보류한다. 비공개 위치(전환 후의 oh-my-ai 또는 별도 비공개 레포)에 별도 앱으로 두고, Identity와는 연동만 한다. 참고: 인가 서버(§11)는 보호 대상 로직이 아니므로 public인 `platform-services` Identity에 두어도 D4와 충돌하지 않는다. | 추천, Owner 확인 필요 |
+| D3 | 서버 형태(스택). 처음 추천은 Spring Boot + Spring AI MCP Server(WebMVC, Stateless)였으나 **철회**했다. 옮길 로직이 이미 JS라 Java로 다시 써야 하기 때문이다(§6.1). | **재검토 중** — Owner 고민 중(2026-12-04), §6.1 비교 |
+| D4 | 서버 위치. 공개 레포인 `platform-services`의 공용 코어 서버에 넣지 않는다(보호 목표와 충돌, 제품 서비스와 장애 범위 혼합). 로그인(인가 서버, §11)은 보호 대상이 아니므로 코어 Identity에 둔다. 하네스 로직의 위치는 D3와 한 결정으로 묶는다. | 코어에 넣지 않는 것만 추천. 나머지는 D3와 함께 **재검토 중** |
+
+### 6.1 D3·D4 재검토: 서버 형태 비교 (결정 전)
+
+공통 전제: 로그인은 코어 Identity가 맡는다(§11). Identity는 **로그인할 때만** 호출된다. 하네스 서버는 툴을 호출할 때마다 공개키(JWKS)로 토큰을 스스로 검증한다. 요청마다 코어를 거치지 않는다.
+
+확인한 사실 (2026-12-04, 코드 읽기):
+- 서버 이전 1순위 로직은 이미 JavaScript다. `scripts/lib/model-policy.mjs`, `f4-auto-continue.mjs`, `pending-handoff-core.mjs`, `jira-ticket-create-workflow.mjs`, `role-usage-summary.mjs` 5개만 약 2,600줄이다.
+- `platform-infra`는 ECS, 트래픽이 없으면 0대로 줄이는 모듈(`modules/idle-scale-to-zero`), 람다와 함수 URL(`environments/dev/ecs-wake/main.tf`)을 이미 운영한다.
+
+| 안 | 장점 | 비용·위험 | 메모 |
+|---|---|---|---|
+| A. 공용 코어 서버(`platform-services`)에 MVC로 추가 | 배포 단위가 늘지 않는다 | 공개 레포라 보호 목표와 충돌한다. 제품 서비스와 배포·장애 범위가 섞인다 | 비추천 |
+| B. 별도 Spring 앱(MSA) | 기존 Spring 운영 방식과 같다 | JS 로직을 Java로 다시 써야 하고, 옮기는 동안 두 벌을 관리한다. 상시 실행 비용과 운영 부담이 있다 | 처음 D3 추천안 |
+| C. 별도 Node(TypeScript) 람다 | 기존 JS 재사용. 사용량이 적고 몰릴 때만 몰리며 요청끼리 상태를 공유하지 않는 형태에 맞다. 람다 운영 경험이 있다 | 커스텀 도메인에 CloudFront 필요. 상태 저장소(DynamoDB 또는 Postgres) 결정 필요. 서버가 먼저 요청하는 기능 불가(B의 Stateless도 같다) | MCP 처리 코드를 람다 전용으로 묶지 않으면 ECS(0대 축소)로 옮길 수 있다 |
+
+결정 전에 확인할 것 (확인 못 함, UNKNOWN):
+- Claude 커넥터·Codex의 요청 시간 제한
+- 공식 TypeScript MCP SDK의 Stateless(세션 없음) Streamable HTTP 응답 방식(JSON 응답 가능 여부)
+- 상태 저장소 선택 기준(체크포인트·인계 기록의 동시 갱신 처리 방식)
 
 ## 7. 위험과 숨은 비용
 
@@ -105,7 +124,7 @@ Claude 앱 / Claude Code / Codex
 |---|---|---|
 | 1 | 서버로 옮길 목록 만들기 | **분류됨(§10).** 1순위: 모델 정책 판정, 사용량 집계, F4 연속 실행 판정, Jira 생성 판정, 핸드오프 상태 원장 |
 | 2 | Identity 인가 서버 설계 | **설계됨(§11).** 동작 확인 없음 |
-| 3 | 시범: MCP 툴 1개(체크포인트 조회 또는 모델 정책 조회) + OAuth(DCR) + Claude 커넥터 연결. 완료 조건: Claude 앱과 Codex에서 로그인한 뒤 툴 호출 성공 | 미착수. Owner 승인 필요. 착수 전 §8의 시범 전 UNKNOWN을 먼저 푼다 |
+| 3 | 시범(D3·D4 결정 후): MCP 툴 1개(체크포인트 조회 또는 모델 정책 조회) + OAuth(DCR) + Claude 커넥터 연결. 완료 조건: Claude 앱과 Codex에서 로그인한 뒤 툴 호출 성공 | 미착수. Owner 승인 필요. 착수 전 §8의 시범 전 UNKNOWN을 먼저 푼다 |
 | 4 | 상품화 시점 레포 분리 절차(D2) | 미착수 |
 
 시범 순서 제안: 첫 툴은 **모델 정책 조회**(`scripts/lib/model-policy.mjs`의 순수 판정)를 추천한다. I/O가 없어 서버 이전 비용이 가장 낮고, 상태 저장소 없이 인가 흐름만 검증할 수 있다. 체크포인트 조회는 저장소 설계가 함께 필요하므로 두 번째로 둔다.
