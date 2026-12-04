@@ -21,6 +21,20 @@ oh-my-ai(Dev AI 하네스)는 지금 모든 로직이 각 사용자 컴퓨터에
 - **원격 MCP 서버**: 인터넷에 있는 MCP 서버다. Claude에서는 "커스텀 커넥터"로 등록하고, Codex에서는 `url`로 등록한다. 서버는 우리가 직접 만들고 호스팅한다. Claude가 대신 돌려주지 않는다.
 - **역할 분리**: 서버는 무엇을, 어떤 순서로, 어떤 모델로 할지 판단하고 그 결과와 상태를 기록하는 **두뇌**다. 코드 읽기, 수정, 테스트 실행은 여전히 사용자 쪽 Claude나 Codex가 맡는 **손발**이다.
 
+### 용어 (처음 읽는 사람용)
+
+| 부르는 말 | 뜻 (이 문서에서) |
+|---|---|
+| 호스트 / 클라이언트 | Claude 앱, Claude Code, Codex. MCP 기능을 쓰는 쪽 |
+| MCP 서버 | 원격 하네스 서버. 기능을 제공하는 쪽 |
+| 툴(tool) | 서버가 AI에게 주는 함수. 예: 모델 정책 조회 |
+| 전송(transport) | 연결 방식. 로컬은 stdio, 원격은 Streamable HTTP |
+| 커넥터 | Claude에서 원격 MCP 서버를 등록하는 이름 |
+| 인가 서버 / 리소스 서버 | 로그인 후 토큰을 주는 곳(Identity) / 토큰을 검사하고 기능을 주는 곳(하네스 서버) |
+| 하네스(agent harness) | AI 주변의 규칙·훅·스킬·상태 전체 |
+| 콜드 스타트 | 람다가 쉬다가 첫 요청에 생기는 지연 |
+| 기본값(defaults) / 강제 요구(requirements) | 사용자가 바꿀 수 있는 시작 설정 / 사용자가 덮어쓸 수 없는 제약 (Codex 용어, §6.3) |
+
 ### 지킬 수 있는 것과 없는 것
 
 | 서버에 둠 (보호 가능) | 로컬에 둠 (공개돼도 됨) |
@@ -111,7 +125,7 @@ Claude 앱 / Claude Code / Codex
 |---|---|---|
 | 사용자 규모 | 당분간 Owner 혼자 | 규모보다 비용·운영 단순함이 기준. 쓰지 않을 때 비용이 0에 가까워야 한다 |
 | 서버 장애 시 | 기능은 계속 돌아야 함 | D5 기본/고급 모드 |
-| 차단 규칙 위치 | 판단 보류. 다른 도구가 어디에 두는지 보고 정하기로 함 | 아래 "층 분류"의 0층 참고. 다른 도구의 사례는 공식 문서로 다시 확인할 것(확인 못 함, UNKNOWN) |
+| 차단 규칙 위치 | 판단 보류. 다른 도구가 어디에 두는지 보고 정하기로 함 | Claude Code·Codex 모두 "서버가 정하고 로컬이 집행"(§6.3). 아래 0층 참고 |
 | 서버로 보낼 데이터 | 최대한 적게 | 메타데이터(SHA, 상태값, 횟수, 결정 기록)만. 프롬프트·코드 원문은 보내지 않는다 |
 | 사용량 집계 | 실시간 불필요 | 원본 이벤트만 쌓고 조회할 때 집계한다. 로컬은 세션 종료 시 묶어서 보낸다 |
 
@@ -152,7 +166,40 @@ Claude 앱 / Claude Code / Codex
 - 서버(2·3층)의 지연은 네트워크 왕복과 콜드 스타트가 대부분이다. 언어 차이는 작다. 기존 JS 재사용 측면에서 TypeScript가 유력하다.
 - 모델은 서버가 아니라 사용자 쪽 Claude·Codex가 돌린다. 그래서 "AI 기능이면 Python"은 해당하지 않는다.
 - 람다를 고르면 API Gateway(30초)가 아니라 함수 URL로 받는다. VPC 밖 람다 + DynamoDB면 NAT Gateway 비용이 없다. VPC 안 Postgres를 고르면 람다도 VPC 안에 들어가 외부 호출에 NAT나 엔드포인트가 필요하다.
-- 아직 확인 못 한 것(UNKNOWN): Owner Mac 실측 호출 빈도, 함수 URL 자체 요청 제한, 커넥터 동시 연결 수, 다른 도구의 정책 배포·집행 사례 원문
+- 아직 확인 못 한 것(UNKNOWN): Owner Mac 실측 호출 빈도, 함수 URL 자체 요청 제한, 커넥터 동시 연결 수
+
+### 6.3 참고 설계: Claude Code와 Codex는 무엇을 어디에 두나 (2026-12-04 조사)
+
+근거 수준: 공식 문서를 읽어 확인했다. 수집은 에이전트 2개가 했고, 아래 ★ 항목은 Main이 원문 사본으로 다시 대조했다. 코드 실행·동작 확인은 하지 않았다.
+
+| 기능 | Claude Code | Codex | 집행 위치 |
+|---|---|---|---|
+| 훅·차단 | 명령 훅은 로컬 프로세스, exit 2로 차단 | hooks/notify 로컬 | 로컬 |
+| 샌드박스 | macOS Seatbelt, Linux bubblewrap | macOS Seatbelt, Linux bwrap+seccomp, Windows 네이티브 | 로컬 (OS 기능) |
+| 조직 정책 | 서버 관리형 설정을 **시작 시 받고 세션 중 1시간마다 갱신**, 받은 설정을 캐시해 다음 성공 전까지 유지 ★ | requirements를 클라우드 번들·`/etc/codex/requirements.toml`·MDM에서 받아 **로컬 클라이언트가 강제, 사용자 덮어쓰기 불가** ★. 번들도 캐시도 없으면 시작하지 않고 오류 ★ | **서버가 정하고 로컬이 집행** |
+| 기본값과 강제 구분 | (관리형 설정 우선순위) | defaults는 사용자가 바꿀 수 있고 requirements는 못 바꿈 ★. 자체 HTTPS 엔드포인트로 배포 가능 | 서버가 정하고 로컬이 집행 |
+| 보호된 서버 판단 | 자동 모드의 서버 분류기가 동작을 판정하고, **판정이 없으면 Claude Code가 그 동작을 거부** ★ | — | 서버 판단 + 로컬 집행, 동작 단위 fail-closed |
+| 원격 MCP 토큰 | 로컬에 저장(정확한 위치 확인 못 함) | `~/.codex/auth.json` 또는 OS 키링 | 로컬 |
+| 대화 기록 | 로컬 `~/.claude/projects` (원격 제어 중에는 서버에도) | 로컬 세션 기록 | 로컬 |
+| 클라우드 실행 | Anthropic 관리 VM, 프록시가 GitHub 자격 증명·네트워크 secret 주입 | OpenAI 관리 컨테이너, 설치 단계만 네트워크, secret은 프록시 치환 | 서버 (제품 회사가 운영) |
+| 사용량 | OpenTelemetry를 로컬에서 내보냄 | OTel 지원 | 로컬 수집 → 지정 목적지 |
+| 로컬 클라이언트 언어 | — | Rust. 선택 이유의 공식 근거는 찾지 못함. musl 정적 바이너리 배포, bwrap 내장은 사실 | — |
+
+출처: https://code.claude.com/docs/en/server-managed-settings.md , https://code.claude.com/docs/en/permission-modes.md , https://code.claude.com/docs/en/hooks.md , https://code.claude.com/docs/en/sandboxing.md , https://code.claude.com/docs/en/cloud-environments.md , https://learn.chatgpt.com/docs/enterprise/managed-configuration.md , https://learn.chatgpt.com/docs/config-file/config-reference.md , https://raw.githubusercontent.com/openai/codex/main/README.md
+
+**우리가 가져올 것 (추천)**
+
+1. **정책 묶음 = 기본값 + 강제 요구.** 서버는 규칙 묶음을 두 종류로 나눠 서명해 내려보낸다. 기본값(모델 정책 기본, 라우팅 안내)은 사용자가 바꿀 수 있다. 강제 요구(Jira 추적, git 계정 가드 등 게이트)는 로컬이 강제한다. §6.2 0·1층이 이 구조다.
+2. **받기·캐시 주기는 Claude 방식.** 세션 시작 시 받고 1시간마다 갱신한다. 실패하면 마지막 캐시를 쓴다. 한 번도 받은 적이 없으면 레포에 든 공개 기본 묶음으로 시작한다(D5 기본 모드). Codex처럼 "번들 없으면 시작 거부"는 D5와 맞지 않아 쓰지 않는다.
+3. **보호할 판단은 Claude 자동 모드 분류기 방식.** 서버가 판정하고 로컬이 집행한다. 판정을 못 받으면 **그 동작만** 막거나 사람에게 묻는다(예: Jira 생성 승인 판정). 클라이언트 전체를 멈추지 않는다. §6.2 2층이 이 구조다.
+4. **정책 배포에는 서버 연산이 필요 없다.** Codex도 "자체 HTTPS 엔드포인트"에서 정적 파일을 받는다. 정책 묶음은 서명된 정적 JSON(S3 + CloudFront)으로 두고, 람다는 2층 판단에만 쓴다. 비용과 장애 범위가 같이 준다.
+5. **대화 기록·토큰은 로컬에 둔다.** 두 제품 모두 그렇다. 서버로는 메타데이터만 보낸다(§6.2 Owner 답변과 일치).
+6. **클라우드 실행 환경은 만들지 않는다.** 코드 실행은 Claude·Codex 클라우드가 이미 한다. 우리 서버는 판단과 상태만 맡는다.
+7. 사용량은 OpenTelemetry를 받는 방안을 후보로 둔다. 자체 JSONL 업로드와 비교는 시범 뒤로 미룬다.
+
+**가져오지 않거나 보류할 것**
+- 로컬 클라이언트 Rust 전환: Codex의 공식 이유를 찾지 못했고, 우리 측정상 훅 비용의 대부분은 Node 시작 고정비(약 52ms)다. 먼저 자식 프로세스를 합쳐 줄이고, 설치 불편이나 지연이 실제 문제로 확인되면 다시 본다.
+- 확인 못 한 것(UNKNOWN): Claude Code의 MCP OAuth 토큰 정확한 저장 위치, HTTP 훅 호출 주체, Codex 서버 장애 시 CLI 동작, 문서 개정 이력
 
 ## 7. 위험과 숨은 비용
 
