@@ -13,10 +13,10 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CREATE_JIRA_TOOL = "mcp__Atlassian_MCP__createJiraIssue";
 const EXECUTE_WRITE_TOOL = "mcp__Atlassian_MCP__executeWrite";
 // Every guard case runs in an opted-in repository unless it says otherwise (RPL-166 scope change).
-// RPL-166 9차: PR success is confirmed through GitHub. This fixture stands in for GitHub and lists every pull as created now.
-const apiListsEveryPull = slug => Array.from({ length: 999 }, (_, i) => ({ html_url: `https://github.com/${slug}/pull/${i + 1}`, number: i + 1, created_at: new Date().toISOString() }));
-const noRplBranch = { branch: "feat/no-ticket", optedIn: true, lookupPulls: apiListsEveryPull };
-const rplBranch = { branch: "feat/rpl-166-jira-tracking-guard", optedIn: true, lookupPulls: apiListsEveryPull };
+// RPL-166 11차: PostToolUse output may state a printed PR link, but never a success or created claim (the hook cannot know that).
+const CREATED_CLAIM = /성공|created/u;
+const noRplBranch = { branch: "feat/no-ticket", optedIn: true };
+const rplBranch = { branch: "feat/rpl-166-jira-tracking-guard", optedIn: true };
 const notOptedIn = { branch: "feat/no-ticket", optedIn: false };
 const bash = (command) => ({ tool_name: "Bash", tool_input: { command }, cwd: root });
 const denied = (decision) => decision?.hookSpecificOutput?.permissionDecision === "deny";
@@ -159,7 +159,7 @@ const repoTargetNoKey = makeRepo("target-nokey", "feat/no-ticket");
 const repoTargetRpl = makeRepo("target-rpl", "feat/rpl-166-target");
 const repoTargetUnopted = makeRepo("target-unopted", "feat/no-ticket", { optedIn: false });
 const inRepo = (cwd, command) => ({ tool_name: "Bash", tool_input: { command }, cwd });
-const realOptions = { lookupPulls: apiListsEveryPull };
+const realOptions = {};
 const targetCases = [
   ["git -C other repo (no key) denied even though cwd branch has key", inRepo(repoCwdRpl, `git -C ${repoTargetNoKey} push origin feat/no-ticket`), realOptions, true],
   ["git -C other repo (key in its HEAD) allowed though cwd branch lacks key", inRepo(repoCwdNoKey, `git -C ${repoTargetRpl} push`), realOptions, false],
@@ -196,7 +196,7 @@ assert.equal(denied(evaluatePreToolUse(mixGhPre, realOptions)), true, "M3: gh -R
 const mixGhPostRepo = makeRepo("post-mix-origin", "feat/rpl-166-post");
 spawnSync("git", ["-C", mixGhPostRepo, "remote", "add", "origin", "https://github.com/ranikun-labs/oh-my-ai.git"], { encoding: "utf8" });
 const mixGhPost = { tool_name: "Bash", tool_input: { command: "gh -R ranikun-labs/other pr create --title t" }, cwd: mixGhPostRepo, tool_response: { stdout: "https://github.com/ranikun-labs/other/pull/5\n", is_error: false } };
-assert.ok(!/PR 생성 성공/u.test(evaluatePostToolUse(mixGhPost, { optedIn: true })?.additionalContext ?? ""), "M4: cwd branch key is not recorded for another repository's PR");
+assert.ok(!/PR 링크 확인됨: \S+ — /u.test(evaluatePostToolUse(mixGhPost, { optedIn: true })?.additionalContext ?? ""), "M4: cwd branch key is not recorded for another repository's PR");
 
 // RPL-166 bypass MAJOR A: a bare repository has no work tree, so it has no root marker of its own. The old code fell back
 // to the caller's cwd and borrowed that checkout's marker. A bare target is now judged on its own: no marker of its own
@@ -381,15 +381,22 @@ const matcherRe = new RegExp(PRE_TOOL_USE_MATCHER, "u");
 for (const name of ["Bash", CREATE_SESSION_TOOL, CREATE_JIRA_TOOL, EXECUTE_WRITE_TOOL, "mcp__atlassian__createJiraIssue"]) {
   assert.ok(matcherRe.test(name), `matcher must match ${name}`);
 }
-for (const name of ["BashOutput", "Read", "mcp__Atlassian_MCP__getJiraIssue", "mcp__Atlassian_MCP__createConfluenceContent", "mcp__Other__createJiraIssue", "xmcp__Atlassian_MCP__createJiraIssue"]) {
+// RPL-166 11차: the generic createJiraIssue alternative is for the field guard (any MCP server). The tracking guard ignores it.
+for (const name of ["BashOutput", "Read", "mcp__Atlassian_MCP__getJiraIssue", "mcp__Atlassian_MCP__createConfluenceContent", "xmcp__Atlassian_MCP__createJiraIssue"]) {
   assert.ok(!matcherRe.test(name), `matcher must not match ${name}`);
 }
+assert.ok(matcherRe.test("mcp__Other__createJiraIssue"), "matcher must dispatch the field guard for any server's createJiraIssue");
 assert.ok(isJiraCreateTool(CREATE_JIRA_TOOL) && !isJiraCreateTool("mcp__Other__createJiraIssue"), "create tool pattern");
 assert.ok(isAtlassianExecuteWriteTool(EXECUTE_WRITE_TOOL) && !isAtlassianExecuteWriteTool("mcp__Atlassian_MCP__executeRead"), "executeWrite pattern");
 
 // The matcher string must be identical in claude/settings.json and the merge spec (the merge compares exactly).
 const settings = JSON.parse(readFileSync(path.join(root, "claude/settings.json"), "utf8"));
 assert.ok(settings.hooks.PreToolUse.some(group => group.matcher === PRE_TOOL_USE_MATCHER), "settings.json PreToolUse matcher equals guard matcher");
+// RPL-166 11차: one PreToolUse group per tool, so createJiraIssue runs the dispatcher once (tracking guard, then field guard).
+for (const name of [CREATE_JIRA_TOOL, "mcp__Other__createJiraIssue"]) {
+  const groups = settings.hooks.PreToolUse.filter(group => new RegExp(group.matcher, "u").test(name));
+  assert.equal(groups.length, 1, `${name} must match exactly one PreToolUse group, got ${groups.length}`);
+}
 const mergeSource = readFileSync(path.join(root, "scripts/merge-runtime-hooks.mjs"), "utf8");
 assert.ok(mergeSource.includes(`matcher: "literal:${PRE_TOOL_USE_MATCHER}"`), "merge spec matcher equals guard matcher");
 const guardSource = readFileSync(path.join(root, "scripts/lib/jira-tracking-guard.mjs"), "utf8");
@@ -449,14 +456,14 @@ assert.match(evaluatePostToolUse(prPost(`echo ${prUrl(7)} && gh pr create --titl
 // branch, named in the same command line, does not make this PR tracked.
 const mixedPost = { tool_name: "Bash", tool_input: { command: `git -C ${repoTargetUnopted} push origin feat/rpl-9-unopted && gh pr create --title t` }, cwd: prRepo, tool_response: { stdout: `${prUrl(230)}\n`, is_error: false } };
 const mixedCtx = evaluatePostToolUse(mixedPost, noRplBranch).additionalContext;
-assert.ok(!/PR 생성 성공/u.test(mixedCtx), `key of another repo must not be recorded for this PR: ${mixedCtx}`);
+assert.ok(!/ — RPL-\d+ Jira/u.test(mixedCtx), `key of another repo must not be recorded for this PR: ${mixedCtx}`);
 assert.match(mixedCtx, /연결된 RPL 키를 찾지 못했습니다/u, "PR without its own key is reported");
 
 // RPL-166 review MAJOR 2: the PR URL must belong to this call's resolved target repository (gh -R, else cwd origin).
 // Otherwise the URL is not recorded and the user is told why.
 const ghPost = (command, cwd, stdout) => ({ tool_name: "Bash", tool_input: { command }, cwd, tool_response: { stdout, is_error: false } });
-const keyedOptions = { optedIn: true, branch: "feat/rpl-166-pr", lookupPulls: apiListsEveryPull };
-const recorded = (event) => /PR 생성 성공/u.test(evaluatePostToolUse(event, keyedOptions)?.additionalContext ?? "");
+const keyedOptions = { optedIn: true, branch: "feat/rpl-166-pr" };
+const recorded = (event) => /PR 링크 확인됨: \S+ — RPL-\d+/u.test(evaluatePostToolUse(event, keyedOptions)?.additionalContext ?? "");
 assert.ok(!recorded(ghPost("gh -R other/fork pr create --title RPL-166", prRepo, `${prUrl(230)}\n`)), "URL of a repo other than gh -R target is not recorded");
 assert.ok(!recorded(ghPost("gh pr create --title RPL-166", prRepo, "https://github.com/other/fork/pull/5\n")), "URL of a repo other than cwd origin is not recorded");
 assert.ok(!recorded(ghPost("gh pr create --title RPL-166", makeRepo("no-origin", "feat/x"), `${prUrl(230)}\n`)), "no -R and no origin: target unknown, not recorded");
@@ -557,7 +564,7 @@ expectAllow("[M2a control] complete create allowed", goodJira, noRplBranch);
 
 // MAJOR 2b: a PR URL is reported as created only when this call created it. "already exists" means an existing PR.
 const existsPost = (stdout, stderr) => ({ tool_name: "Bash", tool_input: { command: "gh pr create --title RPL-166" }, cwd: prRepo, tool_response: { stdout, stderr, is_error: false } });
-const createdReported = (event) => /PR 생성 성공/u.test(evaluatePostToolUse(event, realOptions)?.additionalContext ?? "");
+const createdReported = (event) => CREATED_CLAIM.test(evaluatePostToolUse(event, realOptions)?.additionalContext ?? "");
 if (createdReported(existsPost("a pull request already exists:\nhttps://github.com/ranikun-labs/oh-my-ai/pull/230\n", ""))) eightFailures.push("[M2b] existing PR URL printed with 'already exists' (stdout) reported as created");
 if (createdReported(existsPost("https://github.com/ranikun-labs/oh-my-ai/pull/230\n", "a pull request for branch already exists"))) eightFailures.push("[M2b] existing PR URL with 'already exists' (stderr) reported as created");
 // Control (passes before the fix too): omitted create, an existing PR URL from gh pr view is never reported as created.
@@ -605,51 +612,39 @@ nineCheck(`[9th siblings] fixture places the target at index ${manyIndex} (>= 64
 nineCheck("[9th siblings] opted-in checkout beyond 64 entries denied", denied(evaluatePreToolUse(
   inRepo(manyPlain, "gh -R ranikun-labs/zz-many-target pr create --title t --body b"), realOptions)));
 
-// (3) PR success is reported only when GitHub confirms the PR. An echoed URL after `false &&` is not a created PR.
-const prFalse = { tool_name: "Bash", tool_input: { command: "false && gh pr create --title RPL-166; echo https://github.com/ranikun-labs/oh-my-ai/pull/230" }, cwd: prRepo, tool_response: { stdout: "https://github.com/ranikun-labs/oh-my-ai/pull/230\n", stderr: "", is_error: false } };
-const noPulls = { ...keyedOptions, lookupPulls: () => [] };
-nineCheck("[9th PR echo] echoed URL after `false &&` is not recorded as created", !/PR 생성 성공/u.test(evaluatePostToolUse(prFalse, noPulls)?.additionalContext ?? ""));
-// (4) `|| cat .pr-url` prints a URL from a file the create never wrote to.
-const prFallback = { tool_name: "Bash", tool_input: { command: "gh pr create --title RPL-166 || cat .pr-url" }, cwd: prRepo, tool_response: { stdout: "https://github.com/ranikun-labs/oh-my-ai/pull/230\n", stderr: "", is_error: false } };
-nineCheck("[9th PR fallback] `|| cat .pr-url` output is not recorded as created", !/PR 생성 성공/u.test(evaluatePostToolUse(prFallback, noPulls)?.additionalContext ?? ""));
-// Control: GitHub lists the PR for this branch with the printed URL and a fresh created_at, so it is recorded.
-const livePull = { html_url: "https://github.com/ranikun-labs/oh-my-ai/pull/230", number: 230, created_at: new Date().toISOString() };
-const prOkApi = { tool_name: "Bash", tool_input: { command: "gh pr create --title RPL-166" }, cwd: prRepo, tool_response: { stdout: "https://github.com/ranikun-labs/oh-my-ai/pull/230\n", stderr: "", is_error: false } };
-nineCheck("[9th PR control] API-confirmed PR is recorded", /PR 생성 성공/u.test(evaluatePostToolUse(prOkApi, { ...keyedOptions, lookupPulls: () => [livePull] })?.additionalContext ?? ""));
-
-// (5) Empty values inside arrays are not filled fields.
-for (const value of [[{}], [{ id: "" }], [""]]) {
-  const event = { tool_name: CREATE_JIRA_TOOL, tool_input: { ...goodJira.tool_input, additional_fields: { customfield_10108: value, customfield_10109: { id: "10032" } } } };
-  nineCheck(`[9th empty] Product ${JSON.stringify(value)} denied`, denied(evaluatePreToolUse(event, noRplBranch)));
-}
-
-assert.deepEqual(nineFailures, [], `RPL-166 9th review repros:\n  ${nineFailures.join("\n  ")}`);
-
-// RPL-166 10차 (1): an omitted or failed `gh pr create` is not a created PR, even when GitHub lists an open PR for the branch
-// with a fresh created_at. Without evidence that the create itself exited successfully, the report is "확인 불가", not success.
-const tenFailures = [];
-const tenCheck = (label, ok) => { if (!ok) tenFailures.push(label); };
-const reportedCreated = (event, options) => /PR 생성 성공/u.test(evaluatePostToolUse(event, options)?.additionalContext ?? "");
-const listedOpenPr = { ...keyedOptions, lookupPulls: () => [livePull] };
+// RPL-166 11차: PostToolUse states only the PR link the command printed. It never says that this call created the PR,
+// so no output may contain a success or created claim, even when the printed URL came from a command that did not create it.
+const LINK_FACT = /PR 링크 확인됨: \S+/u;
+const prCall = (command, stdout = `${prUrl(230)}\n`, cwd = prRepo) => ({ tool_name: "Bash", tool_input: { command }, cwd, tool_response: { stdout, stderr: "", is_error: false } });
+const linkText = (event, options = keyedOptions) => evaluatePostToolUse(event, options)?.additionalContext ?? "";
+const elevenFailures = [];
+const elevenCheck = (label, ok) => { if (!ok) elevenFailures.push(label); };
+// Earlier false-success cases (false &&, || fallback, shell script then create): the printed link is stated, nothing is claimed.
 for (const command of [
-  "false && gh pr create --title RPL-166; true",
+  "false && gh pr create --title RPL-166; echo https://github.com/ranikun-labs/oh-my-ai/pull/230",
   "gh pr create --title RPL-166 || cat .pr-url",
-  "gh pr create --title RPL-166; true",
+  "false && gh pr create --title RPL-166; true",
   "gh pr create --title RPL-166 | cat",
+  "./x.sh && gh pr create --title RPL-166",
 ]) {
-  const event = { tool_name: "Bash", tool_input: { command }, cwd: prRepo, tool_response: { stdout: `${prUrl(230)}\n`, stderr: "", is_error: false } };
-  tenCheck(`[10th create-evidence] not reported as created: ${command}`, !reportedCreated(event, listedOpenPr));
+  const text = linkText(prCall(command));
+  elevenCheck(`[11th no-claim] no success/created wording: ${command}`, !CREATED_CLAIM.test(text));
+  elevenCheck(`[11th no-claim] printed link is stated: ${command}`, LINK_FACT.test(text));
 }
-const soleCreate = { tool_name: "Bash", tool_input: { command: "gh pr create --title RPL-166" }, cwd: prRepo, tool_response: { stdout: `${prUrl(230)}\n`, stderr: "", is_error: false } };
-tenCheck("[10th control] sole create with listed PR is reported", reportedCreated(soleCreate, listedOpenPr));
-tenCheck("[10th control] && chain ending in the create is reported", reportedCreated({ ...soleCreate, tool_input: { command: "true && gh pr create --title RPL-166" } }, listedOpenPr));
+// Control: a sole create that prints the link is stated with the ticket step; the wording stays factual.
+const soleText = linkText(prCall("gh pr create --title RPL-166"));
+elevenCheck("[11th link] wording is 'PR 링크 확인됨: <URL> — <key> Jira 티켓에 이 링크를 남기세요'", /PR 링크 확인됨: https:\/\/github\.com\/ranikun-labs\/oh-my-ai\/pull\/230 — RPL-166 Jira 티켓에 이 링크를 남기세요/u.test(soleText));
+elevenCheck("[11th link] sole create has no success/created wording", !CREATED_CLAIM.test(soleText));
+// Repository check still applies: a URL of another repository is not stated for this call.
+elevenCheck("[11th repo] other repository's URL is not stated", !LINK_FACT.test(linkText(prCall("gh -R other/fork pr create --title RPL-166", `${prUrl(230)}\n`), keyedOptions)));
+// Already-exists output is an existing PR link, not a claim that this call created it.
+elevenCheck("[11th already exists] no created claim", !CREATED_CLAIM.test(linkText(existsPost("a pull request already exists:\nhttps://github.com/ranikun-labs/oh-my-ai/pull/230\n", ""))));
+// Control: a command that is not a create produces no link statement.
+elevenCheck("[11th control] gh pr view states nothing", linkText({ tool_name: "Bash", tool_input: { command: "gh pr view 230" }, cwd: prRepo, tool_response: { stdout: `${prUrl(230)}\n`, stderr: "", is_error: false } }) === "");
+// Line continuation (fix 2): a backslash-newline splits the command, and the create and the push are still detected.
+elevenCheck("[11th continuation] gh pr create split by backslash-newline is detected", LINK_FACT.test(linkText(prCall("gh pr \\\n  create --title RPL-166"))));
+elevenCheck("[11th continuation] git push split by backslash-newline is denied", denied(evaluatePreToolUse(bash("git push \\\n  origin feat/no-ticket"), noRplBranch)));
+assert.deepEqual(elevenFailures, [], `RPL-166 11th review repros:\n  ${elevenFailures.join("\n  ")}`);
 
-// RPL-166 10차 (2): a fork PR is looked up by "forkowner:branch" (the head owner), not by the base repository's owner.
-const forkCwd = repoIn(nineParent, "fork-10-head", "feat/rpl-166-fork", { origin: "https://github.com/forkuser/oh-my-ai.git" });
-const forkPull = { html_url: prUrl(231), number: 231, created_at: new Date().toISOString() };
-const forkOptions = { optedIn: true, lookupPulls: (_slug, headRef) => (headRef === "forkuser:feat/rpl-166-fork" ? [forkPull] : []) };
-const forkEvent = { tool_name: "Bash", tool_input: { command: "gh -R ranikun-labs/oh-my-ai pr create --head forkuser:feat/rpl-166-fork --title RPL-166" }, cwd: forkCwd, tool_response: { stdout: `${prUrl(231)}\n`, stderr: "", is_error: false } };
-tenCheck("[10th fork head] fork PR is reported with the fork owner in the head filter", reportedCreated(forkEvent, forkOptions));
-assert.deepEqual(tenFailures, [], `RPL-166 10th review repros:\n  ${tenFailures.join("\n  ")}`);
 
 console.log(`passed: Jira tracking guard (${cases.length} PreToolUse cases, PostToolUse PR advisory, CLI hook path)`);

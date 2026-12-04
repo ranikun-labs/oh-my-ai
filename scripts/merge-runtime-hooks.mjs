@@ -187,7 +187,7 @@ const operationSpecs = [
     id: "claude.jira-tracking-guard",
     runtime: "claude",
     event: "PreToolUse",
-    matcher: "literal:^(Bash|mcp__claude-code-remote__create_session|mcp__.*[Aa]tlassian.*__(createJiraIssue|executeWrite))$",
+    matcher: "literal:^(Bash|mcp__claude-code-remote__create_session|mcp__.*[Aa]tlassian.*__(createJiraIssue|executeWrite)|mcp__.+__createJiraIssue)$",
     matches: (hook) => hook?.type === "command" && isWrapperOperation(hook.command, "claude", "PreToolUse"),
   },
   {
