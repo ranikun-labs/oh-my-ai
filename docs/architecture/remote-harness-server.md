@@ -285,7 +285,7 @@ MCP는 AI가 툴을 부르는 통로다. 가입·결제 화면을 그리는 규�
 - 토큰 passthrough 금지와 서버 audience 검증 요건의 스펙 원문
 - 게이트웨이·LB 시간 제한 기준값
 - 현재 Codex에서 원격 OAuth를 쓸 때 플래그가 필요한지
-- 인가 서버 설계 UNKNOWN 15개는 §11.14에 따로 둔다. 시범 전에 꼭 풀어야 할 것: U2(CIMD 지원), U3(`resource` 처리), U6(Codex 공유 CIMD redirect_uri), U8(Gateway의 Redis 장애 시 폐기 목록 동작), U10(토큰 TTL 값). 독립 검토 후 U6은 해소됐고, U2·U8은 시범을 막지 않는 것으로 정정했다(아래 상태 표)
+- 인가 서버 설계 UNKNOWN 15개는 §11.14에 따로 둔다. 시범 전에 꼭 풀어야 할 것: U3(`resource` 처리), U10(시범용 토큰 TTL 값). 독립 검토 후 정정한 상태는 아래 표를 참고한다.
 - 분류 UNKNOWN은 §10.4에 둔다(pending-handoff CAS 구현 위치, 대형 스크립트의 S/L 비율 근사치)
 
 ### 8.1 독립 검토 후 상태 (2026-12-04, 기준 16f7f7c)
@@ -720,7 +720,7 @@ MCP 서버 쪽 검증 (스펙 원문 인용, [URL-MCP-AUTH] Token Handling / Sec
 | U3 | SAS의 RFC 8707 `resource` 처리 (없으면 자체 구현) | 샘플 확인 |
 | U4 | 실제 채택 버전(Boot 4.1.1이 관리하는 Security 버전)의 refresh 재사용 탐지 기본 동작 (1.5.8 표기에서 정정) | 소스 확인 |
 | U5 | RFC 9207(`iss` 응답 파라미터) 본문 | RFC 9207 원문 fetch (이번엔 시도하지 않음) |
-| U6 | Codex 공유 CIMD의 정확한 redirect_uri 목록 | chatgpt.com 문서 본문 또는 실제 `codex mcp add` 출력 |
+| U6 | Codex 공유 CIMD의 정확한 redirect_uri 목록 | 해소: `http://127.0.0.1/callback`, `http://localhost/callback` 확인 |
 | U7 | Codex `mcp_oauth_callback_url` 사용자 지정 시 허용 정책 | Owner 결정 |
 | U8 | Gateway의 Redis 장애 시 blacklist 처리 동작 | `JwtGlobalFilter.kt` 오류 경로 읽기 |
 | U9 | Gateway·MCP 경로 사이 HTTP 응답 시간 제한 | 게이트웨이 설정 |
