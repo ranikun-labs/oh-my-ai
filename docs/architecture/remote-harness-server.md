@@ -2,6 +2,7 @@
 
 - 상태: **Draft — 조사·방향 초안.** 구현 승인, 배포 승인, 레포 분리 승인이 아니다.
 - 작성: 2026-12-04, Design Main 세션
+- 갱신: 2026-12-04, 원격 하네스 설계 세션 — §10 서버 이전 후보 분류, §11 Identity 인가 서버 설계안 추가, §8·§9 갱신
 - 근거 수준: 공식 문서와 레포 코드를 읽어서 확인했다. 실제로 만들거나 실행해 보지는 않았다.
 - 범위: 기술 구조만 다룬다. 가격·사업 판단은 이 공개 레포에 두지 않는다(`instructions/harness.md` 문서 산출물 추적 정책).
 
@@ -62,6 +63,7 @@ Claude 앱 / Claude Code / Codex
 | 전송 보안 | HTTP 서버는 Origin 헤더를 검증해야 하고, 실패하면 403 (DNS rebinding 방지) | https://modelcontextprotocol.io/specification/2025-11-25/basic/transports.md |
 | Spring 보안 | MCP HTTP 엔드포인트는 기본이 무인증이다. `spring-ai-community/mcp-security`는 커뮤니티 WIP이고, resource server는 WebMVC에서만 동작한다 | https://spring.io/blog/2025/09/30/spring-ai-mcp-server-security/ , https://github.com/spring-ai-community/mcp-security |
 | Claude 커넥터 | Streamable HTTP가 기본이다. OAuth callback은 `https://claude.ai/api/mcp/auth_callback`이고, Claude Code는 loopback을 쓴다. 공개 인터넷에서 접근할 수 있어야 한다. PRM의 `resource`는 사용자가 입력한 URL과 정확히 일치해야 한다 | https://claude.com/docs/connectors/custom/add-unlisted.md , https://claude.com/docs/connectors/building.md |
+| Spring Security 7 AS | Boot 4 계열에서 인가 서버는 Spring Security 7.x 안의 `spring-security-oauth2-authorization-server`(문서 표기 7.2.0)다. OAuth2 Client Registration 엔드포인트(DCR)가 있다. resource server 쪽에는 Protected Resource Metadata 설정자가 있다 | https://docs.spring.io/spring-security/reference/servlet/oauth2/authorization-server/protocol-endpoints.html , https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/protected-resource-metadata.html |
 | Codex | `url`, `bearer_token_env_var`, `http_headers`를 지원한다. OAuth는 `codex mcp login` | https://developers.openai.com/codex/mcp.md |
 
 ## 5. 내부 현황과 공백
@@ -77,7 +79,7 @@ Claude 앱 / Claude Code / Codex
 | D1 | oh-my-ai는 지금 공개를 유지한다. 상품화 시점에 비공개로 전환한다(GitHub 비공개 고급 기능 비용 회피). | Owner 결정 2026-12-04 |
 | D2 | 상품화할 때 레포를 분리한다. oh-my-ai는 비공개(서버·핵심 로직)로 두고, 얇은 클라이언트는 새 공개 레포로 둔다. 지금은 분리하지 않는다. | 방향 합의, 시점 미정 |
 | D3 | 서버 스택은 Spring Boot + Spring AI MCP Server(WebMVC, Stateless)로 하고, 기존 Spring·AWS 운영 자산을 재사용한다. TypeScript SDK는 쓰지 않는다. | 추천, Owner 확인 필요 |
-| D4 | 서버 위치. public인 `platform-services` 안에 모듈로 넣는 안은 코드 보호와 충돌하므로 보류한다. 비공개 위치(전환 후의 oh-my-ai 또는 별도 비공개 레포)에 별도 앱으로 두고, Identity와는 연동만 한다. | 추천, Owner 확인 필요 |
+| D4 | 서버 위치. public인 `platform-services` 안에 모듈로 넣는 안은 코드 보호와 충돌하므로 보류한다. 비공개 위치(전환 후의 oh-my-ai 또는 별도 비공개 레포)에 별도 앱으로 두고, Identity와는 연동만 한다. 참고: 인가 서버(§11)는 보호 대상 로직이 아니므로 public인 `platform-services` Identity에 두어도 D4와 충돌하지 않는다. | 추천, Owner 확인 필요 |
 
 ## 7. 위험과 숨은 비용
 
@@ -87,17 +89,398 @@ Claude 앱 / Claude Code / Codex
 - **라이브러리 성숙도**: Spring MCP 보안 라이브러리는 커뮤니티 WIP다. 직접 구현을 일부 감수해야 할 수 있다.
 - **게이트웨이**: Streamable HTTP의 응답 시간 제한값을 정해야 한다(UNKNOWN).
 
-## 8. UNKNOWN
+## 8. 확인 못 한 것 (UNKNOWN)
 
 - Stateless 모드에서 `@McpTool`이 동작하는지, 기본 엔드포인트 경로
 - 기존 MVC 앱에 MCP를 같은 프로세스로 넣는 공식 예제
 - 토큰 passthrough 금지와 서버 audience 검증 요건의 스펙 원문
 - 게이트웨이·LB 시간 제한 기준값
 - 현재 Codex에서 원격 OAuth를 쓸 때 플래그가 필요한지
+- 인가 서버 설계 UNKNOWN 15개는 §11.14에 따로 둔다. 시범 전에 꼭 풀어야 할 것: U2(CIMD 지원), U3(`resource` 처리), U6(Codex 공유 CIMD redirect_uri), U8(Gateway의 Redis 장애 시 폐기 목록 동작), U10(토큰 TTL 값)
+- 분류 UNKNOWN은 §10.4에 둔다(pending-handoff CAS 구현 위치, 대형 스크립트의 S/L 비율 근사치)
 
 ## 9. 다음 단계 (제안, 승인 전)
 
-1. 어떤 로직을 서버로 옮길지 목록을 만든다. 현재 스킬·훅·스크립트를 "서버 판단 / 로컬 실행 / 문안"으로 분류한다.
-2. Identity 인가 서버를 확장하는 설계안을 만든다(§5 공백).
-3. 시범을 만든다. MCP 툴 1개(체크포인트 조회) + OAuth + Claude 커넥터 연결까지 한다. 완료 조건은 Claude 앱과 Codex에서 로그인한 뒤 툴 호출에 성공하는 것이다.
-4. 상품화 시점에 레포를 분리하는 절차(D2)를 정한다.
+| # | 단계 | 상태 |
+|---|---|---|
+| 1 | 서버로 옮길 목록 만들기 | **분류됨(§10).** 1순위: 모델 정책 판정, 사용량 집계, F4 연속 실행 판정, Jira 생성 판정, 핸드오프 상태 원장 |
+| 2 | Identity 인가 서버 설계 | **설계됨(§11).** 동작 확인 없음 |
+| 3 | 시범: MCP 툴 1개(체크포인트 조회 또는 모델 정책 조회) + OAuth(DCR) + Claude 커넥터 연결. 완료 조건: Claude 앱과 Codex에서 로그인한 뒤 툴 호출 성공 | 미착수. Owner 승인 필요. 착수 전 §8의 시범 전 UNKNOWN을 먼저 푼다 |
+| 4 | 상품화 시점 레포 분리 절차(D2) | 미착수 |
+
+시범 순서 제안: 첫 툴은 **모델 정책 조회**(`scripts/lib/model-policy.mjs`의 순수 판정)를 추천한다. I/O가 없어 서버 이전 비용이 가장 낮고, 상태 저장소 없이 인가 흐름만 검증할 수 있다. 체크포인트 조회는 저장소 설계가 함께 필요하므로 두 번째로 둔다.
+
+## 10. 서버 이전 후보 분류 (Draft)
+
+> 상태: **분류됨 / 코드 읽기 수준.** 파일 앞부분과 frontmatter를 읽고 판정했다. 옮겨 보거나 실행하지 않았다.
+
+기준 커밋: 739de35 (읽기 전용 분석, 레포 수정·커밋 없음)
+분류: **S** 서버 판단 후보 / **L** 로컬 실행 / **T** 문안(클라이언트 컨텍스트로 들어가므로 보호 불가)
+복합 항목은 `S+L`처럼 쓰고, 어느 부분이 어디인지 비고에 적었다.
+범위 정정: `skills/` 아래 스킬 디렉터리는 49개가 아니라 **48개**이고, `skill-index.json`은 파일이다.
+
+### 10.1 요약
+
+- 분류 행 수: S 15행 / L 29행 / T 2행 / 복합 32행 (총 78행, 스킬 29개를 묶은 T 행 포함). 스킬 48개는 S+T 8, S+L 4, L+S+T 1, L 2, L+T 4, T 29개다.
+- 서버 이전 1순위 후보 (판단·상태가 레포 밖 기록과 맞물림):
+  1. 모델 정책 판정 `scripts/lib/model-policy.mjs` (`resolveModelSelection`, `validateModelPolicy`, `selectDefault`). 순수 판정 함수라 I/O 없이 옮기기 쉽고, 아키텍처 문서 §2의 "모델·추론 강도 정책"과 정확히 일치한다.
+  2. 사용량 집계 `scripts/lib/role-usage-summary.mjs`, `scripts/lib/usage-f1.mjs`, `scripts/role-usage.mjs`, `scripts/lib/app-server-usage*.mjs`. 로컬은 원시 JSONL만 올리고 집계·비교는 서버가 맡으면 여러 기기 데이터를 모을 수 있다.
+  3. F4 연속 실행 판정 `scripts/lib/f4-auto-continue.mjs`, `f4-scope-preservation-checkpoint.mjs`, `f4-execution-capability.mjs`. 체크포인트 상태와 승인 게이트가 핵심인데, 현재는 로컬 파일 저장이라 기기 간 공유가 안 된다.
+  4. Jira 생성 판정 `scripts/lib/jira-ticket-create-workflow.mjs`, `jira-ticket-pure-preview.mjs`, `jira-ticket-g3-trusted-gate.mjs`. 중복 검색·승인 확인·1회 Create 결정은 서버 연동 판단의 대표 사례다. 실제 Jira 호출은 클라이언트 MCP가 계속 맡는다.
+  5. 핸드오프 상태 전이 `scripts/lib/pending-handoff-core.mjs`, `pending-handoff-integrity.mjs`, `pending-handoff-manual-resume.mjs`, `pending-handoff-claim-lease.mjs`. 상태 전이와 무결성 판정은 서버 원장으로 옮기면 중복 Claim을 한 곳에서 막을 수 있다.
+- 옮기면 안 되는 것: 훅(결정적 차단), git 조작, 로컬 secret, 저장소 파일 본문. 경계 주의에 자세히 적었다.
+
+### 10.2 분류표
+
+| 항목 | 분류 | 서버로 옮길 부분(있으면) | 근거 경로 |
+|---|---|---|---|
+| adaptive-goal-closure (스킬) | S+T | 승인 범위 내 READY/BLOCKED 판정, 재개 조건 (본문 문안은 T) | skills/adaptive-goal-closure/SKILL.md, scripts/lib/f4-auto-continue.mjs |
+| batch-report (스킬) | S+T | 여러 결과 취합 상태 판정 (보고 문안은 T) | skills/batch-report/SKILL.md |
+| dev-main-flow (스킬) | S+T | 승인 게이트·진입 판정 (진입 안내 문안은 T) | skills/dev-main-flow/SKILL.md |
+| jira-work (스킬) | S+T | 실행 준비 게이트 판정 (templates/*.md는 T) | skills/jira-work/SKILL.md, skills/jira-work/templates/ticket-gate-report.md |
+| senior (스킬) | S+T | 설계·위험 검토 판정, Prompt Preflight 판정 (체크리스트 문안은 T) | skills/senior/SKILL.md |
+| spec-to-implementation (스킬) | S+T | 명세 승인·독립 검수 단계 판정 | skills/spec-to-implementation/SKILL.md |
+| tech-hive (스킬) | S+T | 발행 게이트·지식 등록 판정 (연구 문안은 T) | skills/tech-hive/SKILL.md, scripts/tech-hive-publish-check.mjs |
+| work-assignment (스킬) | S+T | 담당 세션·실행 방식·티켓 배분 판정 (evals/evals.json은 T) | skills/work-assignment/SKILL.md, skills/work-assignment/evals/evals.json |
+| cross-runtime-delegate (스킬) | S+L | S: 승인 ref·모델·강도 판정 / L: Codex worktree 실행 | skills/cross-runtime-delegate/SKILL.md, scripts/cross-runtime-codex-run.mjs |
+| jira-ticket (스킬) | S+L | S: 중복·미리보기·승인 판정 / L: Jira MCP 호출(클라이언트 커넥터) | skills/jira-ticket/SKILL.md, scripts/lib/jira-ticket-create-workflow.mjs |
+| project-context (스킬) | S+L | S: 체크포인트 저장 목적지·판정 / L: docs/context/ 파일 쓰기 | skills/project-context/SKILL.md, scripts/lib/context-checkpoint-state.mjs |
+| work-record-sync (스킬) | S+L | S: 갱신 범위 승인 판정 / L: 기존 Jira·Confluence 읽기·쓰기 | skills/work-record-sync/SKILL.md |
+| work-start (스킬) | L+S+T | L: repo 컨텍스트 수집 (scripts/work-start.sh) / S: 실행 상태 저장 (scripts/lib/work-start-execution-state.mjs) / T: 플레이북 | skills/work-start/SKILL.md, scripts/work-start.sh |
+| completion-notify (스킬) | L | 없음 (macOS 알림, 로컬 전용) | skills/completion-notify/SKILL.md, scripts/completion-notify-macos.sh |
+| git-work-preflight (스킬) | L | 없음 (git 읽기 점검, 로컬 저장소 필요) | skills/git-work-preflight/SKILL.md, scripts/git-work-preflight.sh |
+| cloud-local-session-bridge (스킬) | T+L | 없음 (로컬 Remote Control 연결은 클라이언트) | skills/cloud-local-session-bridge/SKILL.md |
+| f1 (스킬) | T+L | 없음 (구조 검사 advisory는 로컬 실행) | skills/f1/SKILL.md, scripts/f1-report-advisory.mjs |
+| local-search (스킬) | L+T | 없음 (rg/find 로컬 탐색) | skills/local-search/SKILL.md |
+| springboot-verification (스킬) | L+T | 없음 (빌드·테스트 실행은 로컬) | skills/springboot-verification/SKILL.md |
+| daily-report, database-migration, engineering-communication-ko, execution-recovery, find-skills, golang-dependency-injection, golang-error-handling, golang-grpc, handoff-prompt, harness-automation, healthcare-emr-patterns, healthcare-phi-compliance, hipaa-compliance, jpa-patterns, kotlin-coroutines-flows, kotlin-ktor-patterns, kotlin-patterns, kotlin-testing, kubernetes-skill, legacy-modernizer, postgres, redis-development, release-note, research, springboot-patterns, springboot-security, springboot-tdd, worklog-note, 한글화 (스킬 29개, 묶음) | T | 없음. 기술·도메인 문안이며 클라이언트 컨텍스트로 들어간다. kubernetes-skill은 외부 프로젝트 전체가 vendored되어 있다(provenance 메타데이터 없음). research/evals/*.mjs는 L(테스트) | skills/*/SKILL.md, skills/kubernetes-skill/, skills/research/evals/check-routing.mjs |
+| skills/skill-index.json | T | 없음. 라우팅 메타데이터에서 생성되는 파생 산출물 (생성기는 L) | skills/skill-index.json, scripts/render-skill-index.mjs |
+| hooks/pre-commit | L | 없음 (git hook, make instructions 재실행) | hooks/pre-commit |
+| hooks/git-identity/pre-commit, pre-push | L | 없음 (git 입력은 로컬. pre-push는 Jira 추적 검사를 호출) | hooks/git-identity/pre-push |
+| install (설치 부트스트랩) | L | 없음 | install, scripts/lib/one-command-install.mjs, scripts/merge-runtime-hooks.mjs |
+| capabilities/runtime-capabilities.json | S | 런타임 기능 선언은 공개 데이터이므로 서버 판단 입력으로 옮기기 쉽다 | capabilities/runtime-capabilities.json, scripts/validate-capabilities.mjs |
+| profiles/example/ | L+S | S: model-policy.json.example (정책 값 원본) / L: push-guard.sh, commit-helper.sh, claude-settings*.json (계정·경로 의존) | profiles/example/PROFILE.md, profiles/example/model-policy.json.example |
+| scripts/model-policy.mjs, scripts/lib/model-policy.mjs | S+L | S: validate/resolve/selectDefault (판정) / L: 정책 파일 읽기·apply·rollback | scripts/model-policy.mjs, scripts/lib/model-policy.mjs |
+| scripts/role-usage.mjs, scripts/lib/role-usage-summary.mjs, scripts/lib/usage-f1.mjs | S | 사용량 집계·F1 셀 생성. 입력은 기기별 JSONL이라 서버 집계가 맞다 | scripts/role-usage.mjs, scripts/lib/role-usage-summary.mjs, scripts/lib/usage-f1.mjs |
+| scripts/app-server-usage-jsonl.mjs, scripts/lib/app-server-usage.mjs, app-server-usage-segments.mjs, app-server-turn-usage.mjs | S+L | S: 구간 합산·판정 / L: App Server 알림 수신 | scripts/app-server-usage-jsonl.mjs, scripts/lib/app-server-usage-segments.mjs |
+| scripts/lib/f4-auto-continue.mjs | S+L | S: 다음 READY 작업 선택, 중복 이벤트 거부, 자동 재시도 금지 판정 / L: Writer lease와 Runner 호출 | scripts/lib/f4-auto-continue.mjs |
+| scripts/lib/f4-execution-capability.mjs | S | 작업 요구 능력과 관찰값 비교 판정 | scripts/lib/f4-execution-capability.mjs |
+| scripts/lib/f4-scope-preservation-checkpoint.mjs | S | Checkpoint 투영·검증 | scripts/lib/f4-scope-preservation-checkpoint.mjs |
+| scripts/lib/f4-source-observer.mjs | S | Jira/GitHub 상태를 refresh 형태로 정규화 (조회 자체는 호출자) | scripts/lib/f4-source-observer.mjs |
+| scripts/lib/f4-scope-preservation-checkpoint-user-local-store.mjs, f4-physical-state-binding.mjs | L | 없음. 로컬 물리 저장소 경로와 바인딩 | scripts/lib/f4-physical-state-binding.mjs |
+| scripts/lib/f4-native-runtime-composition.mjs, f4-app-server-completion.mjs | S+L | S: 조립 규칙 / L: App Server turn/completed 수신 | scripts/lib/f4-app-server-completion.mjs |
+| scripts/lib/pending-handoff-core.mjs, candidate.mjs, integrity.mjs, claim-lease.mjs, manual-resume.mjs, manual-resume-attempt-outcome.mjs, delivery-consumption.mjs, identity.mjs | S | 상태 전이·무결성·Claim 판정. 중복 Claim 방지는 중앙 원장이 있어야 성립 | scripts/lib/pending-handoff-core.mjs, scripts/lib/pending-handoff-claim-lease.mjs |
+| scripts/lib/pending-handoff-store.mjs, identity-composition.mjs, session-resolution.mjs, runtime-composition 계열, user-local-provider.mjs, store-adapter.mjs, claude-runtime-adapter.mjs, codex-runtime-adapter.mjs | L | 로컬 파일 원장(lock 디렉터리)과 세션 식별. 서버 원장으로 바꾸려면 이 저장소 경계만 교체 | scripts/lib/pending-handoff-store.mjs, scripts/lib/pending-handoff-session-resolution.mjs |
+| scripts/lib/pending-handoff-secret-provider.mjs | L | 없음. 서명 키 공급 경계이므로 옮기지 않는다 | scripts/lib/pending-handoff-secret-provider.mjs |
+| scripts/lib/jira-ticket-create-workflow.mjs | S+L | S: 중복 검색 결과 판정, 미리보기·승인 확인, 1회 Create 결정 / L: MCP 호출 | scripts/lib/jira-ticket-create-workflow.mjs |
+| scripts/lib/jira-ticket-pure-preview.mjs, jira-ticket-preview-contract.mjs, jira-ticket-g3-create-payload.mjs | S | 순수 미리보기·승인 경계 파싱·payload 구성 | scripts/lib/jira-ticket-pure-preview.mjs |
+| scripts/lib/jira-ticket-g3-trusted-gate.mjs | S | 서명 envelope 검증 게이트. 검증 키는 서버에, 로컬에는 공개키만 둔다 | scripts/lib/jira-ticket-g3-trusted-gate.mjs |
+| scripts/lib/jira-ticket-g3-authority-reader.mjs | S | 읽기 전용 권한·Board/Filter 해석 | scripts/lib/jira-ticket-g3-authority-reader.mjs |
+| scripts/lib/jira-ticket-g3-supervised-adapter.mjs | S+L | S: 어댑터 판정 / L: 의존성 결선 | scripts/lib/jira-ticket-g3-supervised-adapter.mjs |
+| scripts/lib/jira-ticket-g3-jira-connector.mjs, jira-ticket-g3-read-only-runtime.mjs, jira-ticket-runtime-entry.mjs, jira-ticket-runtime-normalization.mjs, jira-ticket-g3-file-ledger.mjs, jira-ticket-g3-ledger-recovery.mjs, jira-ticket-fake-mcp-adapter.mjs | L | 없음 (커넥터 브리지·파일 원장·복구는 클라이언트에 남는다) | scripts/lib/jira-ticket-g3-file-ledger.mjs, scripts/lib/jira-ticket-runtime-entry.mjs |
+| scripts/jira-ticket-g3-read-only-runtime.mjs, scripts/jira-ticket-g3-task-pilot-dry-run.mjs | L | 없음 (로컬 파일 읽기·dry-run) | scripts/jira-ticket-g3-task-pilot-dry-run.mjs |
+| scripts/lib/jira-observations.mjs, source-observation-timestamp.mjs, work-tree-view.mjs, work-state-observation-view.mjs | S | 입력 관찰값 정규화·뷰 생성 | scripts/lib/jira-observations.mjs, scripts/lib/work-tree-view.mjs |
+| scripts/lib/jira-tracking-guard.mjs, scripts/jira-tracking-pre-push.mjs | L | 없음. PreToolUse·pre-push 결정적 차단은 로컬이어야 한다 (서버 조회 지연·오프라인 시 우회 위험) | scripts/lib/jira-tracking-guard.mjs, scripts/jira-tracking-pre-push.mjs |
+| scripts/lib/jira-create-field-guard.mjs | L | 없음. PreToolUse 필드 검사 | scripts/lib/jira-create-field-guard.mjs |
+| scripts/lib/jira-first-development-intent.mjs | L | 없음 (훅 입력 의도 감지, advisory) | scripts/lib/jira-first-development-intent.mjs |
+| scripts/prompt-routing-hook.mjs, scripts/lib/routing-status.mjs, routing-prompt-source.mjs | L+S | L: UserPromptSubmit 주입 / S: 라우팅 규칙 판정 후보 | scripts/prompt-routing-hook.mjs, scripts/lib/routing-status.mjs |
+| scripts/prompt-preflight-hook.mjs | L | 없음 (위임 프롬프트 advisory 훅) | scripts/prompt-preflight-hook.mjs |
+| scripts/lib/portfolio-briefing-snapshot.mjs, portfolio-briefing-mcp-adapter.mjs | S | F6 브리핑 정규화 (MCP 결과 수신은 클라이언트) | scripts/lib/portfolio-briefing-snapshot.mjs |
+| scripts/lib/rpl-118-capability-preflight-mvp.mjs | S+L | S: 능력 판정 / L: 실제 프로브 | scripts/lib/rpl-118-capability-preflight-mvp.mjs |
+| scripts/cross-runtime-codex-run.mjs, scripts/lib/cross-runtime-codex-exec.mjs, cross-runtime-codex-observe.mjs | L | 없음. 프로세스 spawn·worktree·PID 확인 | scripts/lib/cross-runtime-codex-exec.mjs |
+| scripts/lib/cross-runtime-codex-runner.mjs | S+L | S: 모델 정책 게이트 (거절은 spawn 전) / L: spawn·락 | scripts/lib/cross-runtime-codex-runner.mjs |
+| scripts/codex-app-server-f1.mjs, scripts/lib/app-server-live-f1.mjs | L | 없음. 실시간 App Server 관찰 | scripts/codex-app-server-f1.mjs |
+| scripts/compare-pilot-observations.mjs | S | 근거 재사용 판정 (SHA 일치 여부) | scripts/compare-pilot-observations.mjs |
+| scripts/lib/agent-manifest-guard.mjs, scripts/validate-agent-manifest.mjs | S | 위임 dispatch 승인 계약 판정 (fail-closed) | scripts/lib/agent-manifest-guard.mjs |
+| scripts/validate-capabilities.mjs, validate-result-basic.mjs, validate-truthfulness.mjs | S+L | S: 규격 판정 규칙 / L: 로컬·CI CLI 실행 | scripts/validate-truthfulness.mjs |
+| scripts/ci/check-rules-snapshot-approval.mjs | S | GitHub 승인 판정 (이미 CI에서 base 브랜치 기준으로 실행됨) | scripts/ci/check-rules-snapshot-approval.mjs |
+| scripts/work-start.sh, scripts/codex-work-start-entry.sh | L | 없음. repo 파일 수집 엔진 | scripts/work-start.sh |
+| scripts/lib/work-start-execution-state.mjs, scripts/work-start-skill-match.mjs | S | 작업 시작 상태 저장·스킬 매칭 판단 | scripts/lib/work-start-execution-state.mjs, scripts/work-start-skill-match.mjs |
+| scripts/lib/context-checkpoint-state.mjs | S+L | S: 체크포인트 상태 판정·저장 / L: git 조회 (훅 5초 예산) | scripts/lib/context-checkpoint-state.mjs |
+| scripts/lib/context-checkpoint-claude.mjs, context-checkpoint-codex.mjs | L | 없음 (훅 어댑터) | scripts/lib/context-checkpoint-codex.mjs |
+| scripts/notice.mjs | S+L | S: 활성 공지 선택 / L: 렌더·로컬 lock·dismiss | scripts/notice.mjs |
+| scripts/harness-event.mjs | L | 로컬 사용 로그 기록. 서버 업로드 후 집계는 S | scripts/harness-event.mjs |
+| scripts/tech-hive-publish-check.mjs, scripts/lib/tech-hive-publish-check.mjs | S+L | S: 발행 게이트 판정 / L: 초안·원본 파일 읽기 | scripts/tech-hive-publish-check.mjs |
+| scripts/tech-hive-publish-ledger.mjs | S+L | S: 발행 원장 기록 / L: 로컬 DB 파일 | scripts/tech-hive-publish-ledger.mjs |
+| scripts/lib/hook-failure-state.mjs, scripts/lib/user-local-state.mjs | L | 없음 (로컬 상태 물리 계층) | scripts/lib/user-local-state.mjs |
+| scripts/oh-my-ai.mjs, scripts/lib/oh-my-ai-facade.mjs, oh-my-ai-config.mjs, oh-my-ai-context.mjs | L | 없음 (CLI 파사드·설정 파일·훅 연결) | scripts/oh-my-ai.mjs, scripts/lib/oh-my-ai-facade.mjs |
+| scripts/lib/session-start-auto-update.mjs | L | 없음 (git fetch/merge) | scripts/lib/session-start-auto-update.mjs |
+| scripts/git-identity-guard.mjs, git-identity-runtime-guard.mjs, scripts/lib/git-identity-policy.mjs | L | 없음 (git 설정·훅, mistake blocker) | scripts/git-identity-runtime-guard.mjs |
+| scripts/git-work-preflight.sh, scripts/lib/git-work-preflight-tree.mjs | L | 없음 (git 읽기 점검) | scripts/lib/git-work-preflight-tree.mjs |
+| scripts/render-instructions.sh, render-skill-index.mjs, check-skill-exposure-links.mjs, check-skill-source-boundary.mjs, skill-pilot-check.mjs, check-work-start-runtime-contract.mjs, cascade-check.sh, fix-plugin-install-paths.sh, scripts/lib/skill-discovery.mjs, skill-frontmatter-validation.cjs, skill-invocation-policy.cjs, yaml-dependency.mjs | L | 없음 (로컬 파일 렌더·검사) | scripts/render-instructions.sh, scripts/lib/skill-discovery.mjs |
+| scripts/completion-notify-*.sh, scripts/completion-notify.py | L | 없음 (OS 알림) | scripts/completion-notify-dispatcher.sh |
+| scripts/communication-term-advisory.mjs, scripts/f1-report-advisory.mjs | L | 없음 (문서 advisory 검사. 규칙 본문은 T) | scripts/f1-report-advisory.mjs |
+| scripts/ci/run-all-tests.mjs, test-exclusions.txt, test-timeouts.txt | L | 없음 | scripts/ci/run-all-tests.mjs |
+| scripts/test-*.mjs, test-*.sh (111개), scripts/fake-codex.mjs, scripts/fixtures/ | L | 없음. 서버 판정 테스트는 서버 측 계약 테스트로 따로 옮긴다 | scripts/test-model-policy.mjs, scripts/fixtures/git-rules-section.snapshot.md (T) |
+
+### 10.3 경계 주의: 서버로 옮기면 안 되는 것
+
+- **훅과 결정적 차단 (L).** `jira-tracking-guard`, `jira-create-field-guard`, `git-identity-runtime-guard`, `context-checkpoint-state`는 도구 호출 직전·직후에 돈다. 서버 왕복이 끼면 지연되고, 오프라인이면 차단이 풀린다. `context-checkpoint-state.mjs`는 훅 5초 예산을 쓴다. `git-identity-guard`는 스스로 "mistake blocker, not bypass-proof"라고 밝힌다. 서버화해도 이 한계는 없어지지 않는다.
+- **secret과 서명 키.** `pending-handoff-secret-provider.mjs`(키 공급), `profiles/example/push-guard.sh`·`claude-settings*.json`(계정·경로)은 로컬에 둔다. `jira-ticket-g3-trusted-gate.mjs`의 검증 키는 서버 측 신뢰 앵커로 두고, 클라이언트에는 공개키만 둔다. 키를 기록하거나 옮기면 안 된다.
+- **저장소 파일 본문.** git 조작, worktree, PID, 락, `docs/context/` 쓰기, `work-start.sh`의 repo 수집은 로컬이다. 서버에는 본문이 아니라 판정용 요약·SHA·관찰값만 보낸다. 본문까지 올리면 프라이버시와 비용이 함께 커진다.
+- **클라이언트 MCP 호출.** Jira/GitHub 실제 호출은 클라이언트 세션의 커넥터가 한다. 서버는 "무엇을 호출할지"와 "결과가 승인 조건을 만족하는지"만 판단한다. 호출 결과를 서버가 직접 신뢰하면 위조 가능성이 생긴다. 관찰값에 서명이나 출처 기록을 붙여야 한다.
+- **문안은 보호되지 않는다 (T).** 스킬 본문, `skill-index.json`, `instructions/`, `fixtures/git-rules-section.snapshot.md`는 세션 컨텍스트로 들어가므로 추출할 수 있다. 보호 대상은 판정 로직과 누적 데이터다.
+- **승인 경계.** `scripts/ci/check-rules-snapshot-approval.mjs`와 `agent-manifest-guard.mjs`는 승인 판정이다. 서버로 옮기면 "승인 철회 전 초록 검사" 규칙(Git 원칙)을 재평가하는 경로도 같이 옮겨야 한다. 그렇지 않으면 기존 CI 게이트가 빈 껍데기가 된다.
+- **로컬 상태 물리 계층.** `user-local-state.mjs`, `pending-handoff-store.mjs`는 lock 디렉터리와 atomic write에 의존한다. 서버 원장으로 교체할 땐 CAS·Claim 의미(중복 Claim 방지, revision 비교)를 그대로 보존해야 한다. 아니면 이전 버그가 되살아난다.
+
+### 10.4 분류에서 확인 못 한 것 (UNKNOWN)
+
+- `scripts/lib/pending-handoff-*` 중 `pending-handoff-revision-cas`에 해당하는 lib 파일이 없다. 테스트 `scripts/test-pending-handoff-revision-cas-fixtures.mjs`는 있으므로 구현 위치가 다른 모듈에 있을 가능성이 있다. 확인하지 않았다.
+- `skills/kubernetes-skill/`은 외부 프로젝트 전체가 들어 있다. 문서·CI·마켓플레이스 파일이 포함돼 있어 원 출처가 맞는지 frontmatter 메타데이터만으로는 확인되지 않는다(`metadata.source` 없음).
+- `scripts/validate-*.mjs` 세 개와 `scripts/f1-report-advisory.mjs`(약 1800줄)는 머리 주석만 읽었다. 규칙 본문을 정독하지 않았으므로 S/L 비율은 근사치다.
+- `scripts/lib/oh-my-ai-facade.mjs`(1232줄), `scripts/lib/pending-handoff-*`의 세부 함수는 머리 주석과 import만 보고 판단했다.
+- 이번 분석 범위 밖: `instructions/`, `docs/`, `Makefile`, `.github/` 워크플로. 필요하면 별도로 본다.
+- 스킬 목록의 `notion-feat`는 이 레포 `skills/`에 디렉터리가 없어 분류에서 뺐다.
+
+## 11. Identity 인가 서버 설계안 (Draft)
+
+> 상태: **설계됨 / 문서 확인 수준.** 이 절의 어떤 항목도 실행·연결로 확인하지 않았다. 내부 사실은 코드 읽기로, 외부 사실은 공식 스펙·문서 원문으로 확인했다. 구현 승인, 배포 승인이 아니다.
+> 확인 날짜: 2026-12-04. 표기: `[내부 파일:줄]`은 `platform-services` 레포 기준, `[URL]`은 원문 확인, `UNKNOWN`은 미확인.
+
+### 11.1 결론과 추천
+
+| 항목 | 내용 |
+|---|---|
+| 해결할 문제 | Claude 앱·Claude Code·Codex가 하네스 MCP 서버에 로그인하려면 Identity가 OAuth 2.1 **인가 서버(AS)** 역할을 해야 한다. 지금 Identity는 Kakao의 OAuth **클라이언트**만 한다. |
+| 추천 | **Identity 앱 안에 Spring Authorization Server(SAS)를 별도 `SecurityFilterChain`으로 붙이고** (Boot 4.1 계열에선 Spring Security 7.x에 포함된 `org.springframework.security:spring-security-oauth2-authorization-server` 아티팩트, 문서 표기 7.2.0 [URL-SEC7-AS]), MCP 토큰의 서명 키·issuer·audience·refresh 저장소를 제품 토큰과 전부 분리한다. Kakao는 "사용자 신원 확인"을 맡는 상류(upstream) 로그인으로 둔다. |
+| 이유 | 사용자·계정 모델과 Kakao 연동 코드가 이미 Identity에 있다. 새 배포 단위를 늘리지 않는다. SAS는 RFC 8414 메타데이터, PKCE, 등록 엔드포인트, 토큰 폐기·내성(introspection)을 공식 문서에 명시한다 [URL-SAS]. |
+| 트레이드오프 | Identity 앱 장애 범위가 넓어진다(제품 로그인과 MCP 로그인이 같은 프로세스·DB 풀을 쓴다). Spring Boot 4.1 호환과 CIMD 지원은 문서로 확인하지 못했다(UNKNOWN). |
+| 버리는 것 | (a) 별도 AS 앱: 운영 주체·배포·키 관리가 하나 더 생긴다. 지금 규모에선 과하다. 나중에 분리 가능하도록 AS 경계(포트·설정 프리픽스)만 분리해 둔다. (b) 외부 IdP(Auth0·Keycloak·Cognito) 위임: Kakao를 페더레이션해야 하고 벤더·데이터 위치 의존이 생긴다. (c) 직접 구현: 스펙 항목이 많아 실수 위험이 가장 크다. |
+| 숨은 비용 | SAS 설정이 제품 `jwt.*`(HS256) 키와 섞이면 제품 토큰 경계가 무너진다(11.8). |
+
+### 11.2 엔드포인트와 제공 주체
+
+| 엔드포인트 | 제공 | 비고 |
+|---|---|---|
+| `GET /.well-known/oauth-protected-resource[/mcp]` (PRM, RFC 9728) | **MCP 서버** | `authorization_servers`에 Identity 주소 1개. MCP 스펙이 MUST로 요구 [URL-MCP-AUTH] |
+| `GET /.well-known/oauth-authorization-server` (RFC 8414) | **Identity(AS)** | 클라이언트 탐색 순서는 스펙이 정한 대로 (아래 표 아래 참고) [URL-MCP-AUTH] |
+| `GET /.well-known/openid-configuration` (OIDC Discovery) | **Identity(AS)** | 위와 같은 메타데이터를 같이 노출. 스펙이 둘 다 시도하도록 요구 [URL-MCP-AUTH] |
+| `GET /oauth/jwks` (JWKS) | **Identity(AS)** | 공개키만. `kid` 기반 다중 키 (11.11) |
+| `GET /oauth/authorize` | **Identity(AS)** | 클라이언트 검증 → Kakao 로그인으로 우회 → 인가 코드 발급 |
+| `POST /oauth/token` | **Identity(AS)** | `authorization_code`, `refresh_token` 두 grant만 허용. client credentials 불가 [URL-CLAUDE-AUTH] |
+| `POST /oauth/register` (DCR, RFC 7591) | **Identity(AS)** | MVP 등록 경로 (11.4). 속도 제한 필수 |
+| 클라이언트 메타데이터 문서 (CIMD) | **클라이언트가 호스팅**, Identity는 **fetch** | 목표 등록 방식 (11.4) |
+| `/mcp` (Streamable HTTP) | **MCP 서버** | 토큰 검증은 JWKS로 로컬에서. Identity 호출 없음 |
+
+MCP 서버 탐색 순서 요약(스펙 MUST): 401의 `WWW-Authenticate: Bearer resource_metadata="..."`를 먼저 쓰고, 없으면 `/.well-known/oauth-protected-resource/<mcp-path>` → `/.well-known/oauth-protected-resource` 순서로 조회한다 [URL-MCP-AUTH][URL-RFC9728].
+Authorization Server 메타데이터는 issuer에 path가 없으면 `oauth-authorization-server` → `openid-configuration` 순서다 [URL-MCP-AUTH].
+Claude는 PRM의 `authorization_servers` 중 **첫 항목만** 쓴다 [URL-CLAUDE-AUTH].
+
+#### 흐름 (시퀀스 텍스트)
+
+1. 클라이언트 → MCP `/mcp` (토큰 없음) → 401 + `WWW-Authenticate: Bearer resource_metadata=".../.well-known/oauth-protected-resource/mcp"`
+2. 클라이언트 → PRM 조회 → `authorization_servers=[Identity]` 확인
+3. 클라이언트 → Identity AS 메타데이터 조회 → `authorization_endpoint`, `token_endpoint`, `jwks_uri`, `registration_endpoint`(DCR일 때) 확인
+4. 클라이언트 → (CIMD면 `client_id` URL을 Identity가 fetch / DCR이면 `POST /oauth/register`로 등록)
+5. 클라이언트 → 브라우저 → `GET /oauth/authorize?response_type=code&client_id&redirect_uri&code_challenge&code_challenge_method=S256&resource=<MCP URI>&state&scope`
+6. Identity: client·redirect_uri·PKCE·resource 검증 실패 시 **리다이렉트하지 않고** 오류 페이지 표시 (11.12 오픈 리다이렉트)
+7. Identity: 승인 요청 전체를 Redis에 저장(키 `mcp:authreq:<id>`, TTL 5분 — 기존 `oauth.state.ttl` 기본 5m과 맞춤 [내부 OAuthAuthorizationService.java:87-89])
+8. Identity 로그인 세션 없음 → Kakao로 우회. 기존 `OAuthAuthorizationService.startAuthorization`를 재사용해 Kakao state·redirect를 만든다 [내부 OAuthAuthorizationService.java:49-79]. `returnTo`는 `/oauth/authorize/resume?req=<id>` 같은 상대 경로만 쓴다 [내부 ReturnToValidator.java:31-37]
+9. Kakao → 기존 Kakao 콜백 → Identity가 계정을 확인하고(기존 로직) 인증 결과를 기록
+10. Identity: 인가 코드 발급(32바이트 난수, Redis `GETDEL` 1회 사용, TTL 60초, 코드에 client_id·redirect_uri·code_challenge·resource·account_id 바인딩)
+11. Identity → `redirect_uri?code=...&state=<클라이언트 state>&iss=<AS issuer>` (iss는 RFC 9207 — 11.11)
+12. 클라이언트 → `POST /oauth/token` (`code`, `code_verifier`, `redirect_uri`, `client_id`, `resource`) → access token(aud=resource) + refresh token(family 발급)
+13. 클라이언트 → `/mcp` `Authorization: Bearer ...` → MCP 서버가 JWKS로 서명·iss·aud·만료 검증
+
+Kakao는 **신원 확인 1회**만 맡는다. 토큰 발급·갱신은 Kakao를 호출하지 않는다. 그래서 Kakao 장애는 신규 로그인만 막는다(11.9).
+
+### 11.3 PKCE
+
+| 항목 | 결정 | 근거 |
+|---|---|---|
+| 방식 | `S256`만 허용. `plain`은 요청 자체를 `invalid_request`로 거부 | MCP는 S256 사용을 MUST로 정함 [URL-MCP-AUTH] |
+| 필수 여부 | 모든 `/oauth/authorize`에 `code_challenge` 필수 | Claude도 모든 요청에 S256을 보냄 [URL-CLAUDE-AUTH] |
+| 메타데이터 | `code_challenge_methods_supported: ["S256"]` 광고 | 광고가 없으면 MCP 클라이언트가 진행을 거부한다 [URL-MCP-AUTH] |
+| 검증 | 토큰 요청에서 `SHA256(code_verifier)`를 저장된 challenge와 비교, 불일치 시 `invalid_grant` | OAuth 2.1 표준 |
+| Kakao 구간 | Kakao는 PKCE 미지원 — `supportsPkce=false` [내부 KakaoOAuthProviderAdapter.java:41-43]. Kakao 구간은 서버 저장 state(GETDEL)로만 보호 [내부 RedisOAuthStateStore.java:43] | 클라이언트 구간(Claude/Codex↔Identity)과 Kakao 구간을 분리해서 본다 |
+
+### 11.4 클라이언트 등록: CIMD 우선, DCR은 MVP 대체
+
+| 방식 | 스펙 | 추천 | 이유 |
+|---|---|---|---|
+| CIMD (Client ID Metadata Document) | MCP SHOULD [URL-MCP-AUTH][URL-CIMD] | **목표** | 등록 호출이 없다. 클라이언트 수가 늘어도 AS에 레코드가 쌓이지 않는다. Claude는 "고객 수가 많으면 CIMD를 권장"한다고 명시 [URL-CLAUDE-AUTH] |
+| DCR (RFC 7591) | MCP MAY [URL-MCP-AUTH] | **MVP 대체** | SAS 1.5.x 문서에 OIDC 등록 엔드포인트가 있다고 명시 [URL-SAS]. CIMD 지원은 문서에서 확인하지 못했다(UNKNOWN). |
+
+- 조건부 선택: Claude는 AS 메타데이터가 `client_id_metadata_document_supported: true`와 `token_endpoint_auth_methods_supported`의 `none`을 **둘 다** 광고할 때만 CIMD를 쓰고, 아니면 DCR로 간다 [URL-CLAUDE-AUTH]. Codex도 같은 두 값을 보고 CIMD를 고른다 [URL-CODEX-MCP]. 따라서 MVP에서 CIMD를 광고하지 않으면 두 클라이언트 모두 DCR로 간다.
+- 권장 순서: (1) MVP는 DCR로 열고 등록 속도 제한을 건다. (2) SAS가 CIMD를 지원하는지 확인한다. 미지원이면 CIMD fetch를 자체 구현한다.
+- 자체 CIMD fetch의 위험(SSRF): 공개 URL을 서버가 가져오므로 (a) `https`만, (b) 사설·루프백·링크로컬 IP 차단(DNS 재해석 포함), (c) 타임아웃·응답 크기 제한, (d) `client_id`와 문서 내 `client_id` 일치 검사(스펙 MUST) [URL-MCP-AUTH], (e) 초기에는 허용 호스트 목록으로 제한(Claude 문서 URL, Codex용 `chatgpt.com/oauth/codex/...`)을 둔다.
+
+### 11.5 허용 redirect_uri 정책
+
+| 클라이언트 | redirect_uri | 확인 상태 |
+|---|---|---|
+| Claude 앱·웹·데스크톱 | `https://claude.ai/api/mcp/auth_callback` (정확히 일치) | **확인됨** [URL-CLAUDE-AUTH] |
+| Claude Code | `http://localhost/callback`, `http://127.0.0.1/callback`을 자기 CIMD에 선언. 포트는 세션마다 달라지므로 **포트를 무시하고** 호스트·경로만 맞춘다 (RFC 8252 §7.3) | **확인됨** [URL-CLAUDE-AUTH][URL-RFC8252] |
+| Codex | `http://127.0.0.1/callback/<callback_id>`. 포트는 로그인 때 고른 값을 넣는다. `callback_id`는 MCP 서버 URL에서 파생. 경로는 **정확히** 맞춘다 (`/callback/` 접두 매칭 금지) | **확인됨** [URL-CODEX-MCP] |
+| Codex 공유 CIMD | `https://chatgpt.com/oauth/codex/client.json`의 `/callback` 경로 | 정확한 등록 URI는 UNKNOWN (추정만 가능) |
+| Codex 사용자 지정 `mcp_oauth_callback_url` | 사용자 설정값 (예: `https://<host>/callback`) | UNKNOWN — 정책 밖. 기본 거부하고 필요 시 Owner 승인 후 한 개씩 추가 |
+| 그 외 | 전부 거부 | — |
+
+정책: (1) 문자열 **정확 일치**(호스트·경로·스킴). 접두·와일드카드 금지. (2) 루프백만 포트 무시. `localhost`와 `127.0.0.1`은 별개로 등록한다. (3) `http`는 루프백 호스트에만 허용. (4) 프래그먼트·userinfo가 있으면 거부. (5) 등록(CIMD/DCR) 문서에 없는 URI는 그 클라이언트에서 거부.
+동의 화면: Claude 문서는 AS 동의 화면에 redirect_uri 호스트를 분명히 보이라고 요구한다 [URL-CLAUDE-AUTH]. MCP 스펙도 루프백 리다이렉트 위험 경고를 권장한다 [URL-MCP-AUTH].
+
+### 11.6 resource indicator (RFC 8707)
+
+- `resource` 파라미터: `/oauth/authorize`와 `/oauth/token` **둘 다 필수**. 없으면 `invalid_request` [URL-MCP-AUTH]. 값은 절대 URI, 프래그먼트 없음 [URL-RFC8707].
+- 정규형: `https://<host>/mcp`(트레일링 슬래시 없이 — 스펙이 일관성을 권장) [URL-MCP-AUTH]. 스킴·호스트는 소문자로 정규화.
+- 허용 목록: 설정에 정확한 URI 목록만 둔다. MVP는 1개(MCP 엔드포인트). 목록에 없으면 `invalid_target` [URL-RFC8707].
+- 발급: access token의 `aud`에 `resource` 값을 정확히 넣는다. 여러 resource를 한 토큰에 넣지 않는다.
+- 갱신: refresh 요청에도 `resource`를 받아 같은 값인지 확인한다(다르면 거부). 원래 family의 resource와 다르면 `invalid_target`.
+- 위험: `resource` 생략을 허용하면 MCP 서버 aud 검사가 우회될 수 있다. 생략은 거부한다.
+
+### 11.7 Protected Resource Metadata (RFC 9728)와 MCP 서버 쪽 검증
+
+PRM 문서(MCP 서버가 제공):
+
+```json
+{
+  "resource": "https://<host>/mcp",
+  "authorization_servers": ["https://<identity-host>"],
+  "scopes_supported": ["mcp:tools"],
+  "bearer_methods_supported": ["header"]
+}
+```
+
+- `resource` 값은 **사용자가 커넥터에 입력한 URL과 정확히 일치**해야 한다 [URL-RFC9728][URL-CLAUDE-AUTH]. 그래서 입력 URL을 정규형으로 바꾸면 안 된다. 커넥터 URL 정책(트레일링 슬래시 등)은 11.14 UNKNOWN U12으로 남긴다.
+- 401 응답: `WWW-Authenticate: Bearer resource_metadata="https://<host>/.well-known/oauth-protected-resource/mcp", scope="mcp:tools"`. 스펙은 scope를 권장한다 [URL-MCP-AUTH].
+
+MCP 서버 쪽 검증 (스펙 원문 인용, [URL-MCP-AUTH] Token Handling / Security):
+
+> "MCP servers **MUST** validate that access tokens were issued specifically for them as the intended audience"
+> "MCP servers **MUST NOT** accept or transit any other tokens."
+> "The MCP server **MUST NOT** pass through the token it received from the MCP client."
+
+검증 순서: (1) 서명 — JWKS의 `kid`로 공개키 선택, 알고리즘 허용 목록(예: `RS256`/`ES256`만, `none`·HS256 거부). (2) `iss`가 Identity AS issuer와 같은지. (3) `aud`가 **자기 resource URI와 정확히 같은지**. (4) `exp`/`nbf`(시계 오차 60초 이내). (5) `scope`로 도구별 권한 판단. (6) 실패는 401(+ `WWW-Authenticate: Bearer error="invalid_token"`) [URL-MCP-AUTH].
+- 토큰 passthrough 금지: MCP 서버가 Jira·GitHub 같은 하류 API를 호출할 때 받은 토큰을 그대로 넘기지 않는다. 하류 호출은 서버가 따로 가진 자격증명을 쓴다 [URL-MCP-AUTH].
+
+### 11.8 기존 제품 토큰과 MCP 토큰 분리
+
+현재 제품 토큰의 실제 상태 (내부 확인):
+
+| 항목 | 현재 값 | 근거 |
+|---|---|---|
+| 서명 | HMAC-SHA(HS256) 대칭키, 문자열 설정에서 생성 | `identity/.../adapter/token/JwtTokenProvider.java:40`, `IdentityJwtProperties.java:12` |
+| 액세스 토큰 클레임 | `sub`, `organizationId`, `role`, `publicId`, `iat`, `exp`. **`iss`·`aud` 없음** | `JwtTokenProvider.java:47-58` |
+| 리프레시 토큰 | `sub`, `jti`(난수), `iat`, `exp`. `aud` 없음 | `JwtTokenProvider.java:61-70` |
+| 검증 | 서명 + UUID 클레임 형식만 확인. `iss`·`aud` 검사 없음 | `JwtTokenProvider.java:98-109`, `IdentityBearerAuthenticationFilter.java:45` |
+| Gateway 검증 | **같은 대칭키**로 서명만 확인. `iss`·`aud` 검사 없음 | `gateway-app/.../filter/JwtVerifier.kt:18-20`, `GatewayConfig.kt:14` |
+| 키 최소 길이 | Gateway는 32바이트 이상 요구 | `GatewayJwtKeyFactory.kt:24` |
+
+이 상태에서 MCP 토큰을 같은 키로 발급하면 **Gateway와 Identity가 MCP 토큰을 제품 토큰으로 받아들인다.** 그러므로 분리는 필수다.
+
+설계 규칙:
+
+| 구분 | 제품 토큰 (기존) | MCP 토큰 (신규) |
+|---|---|---|
+| 발급자 | Identity 제품 경로 | Identity AS (`/oauth`) |
+| iss | 없음 (유지) | `urn:ranikunlabs:identity:mcp` 또는 AS issuer URL (확정은 UNKNOWN 해소 후) |
+| aud | 없음 (유지) | MCP resource URI (예: `https://<host>/mcp`) |
+| 서명 키 | HS256 공유 대칭키 | **비대칭 키 전용**(RS256 또는 ES256), 개인키는 AS만 보유 |
+| 검증 주체 | Gateway·Identity (같은 대칭키 보유) | MCP 서버는 **공개키(JWKS)만** 보유 |
+| 저장소 | `refresh_token` 테이블 (계정당 1행) | 별도 테이블 `mcp_refresh_family` / `mcp_refresh_token` |
+| 폐기 목록 | Redis `blacklist:<원문 토큰>` | 별도 prefix `mcp:revoked:jti:<jti>` (Gateway 키와 섞지 않음) |
+| 검증 실패 시 | 기존 로직 | 다른 발급자 토큰은 MCP 서버에서 거부 |
+
+- 선례: Finance reference 토큰은 이미 별도 키·issuer·audience를 쓴다 [내부 FinanceReferenceJwtAccessTokenIssuer.java:25,38-39][내부 FinanceReferenceProfileGuard.kt:20-21]. MCP도 같은 패턴을 따른다.
+- 금지 사항: (1) MCP 토큰으로 `/api/v1/auth/**`나 제품 API 호출 허용 금지. (2) 제품 HS256 키를 MCP 서명에 재사용 금지. (3) Gateway가 MCP 토큰을 통과시키도록 설정 변경 금지 — MCP 토큰은 Gateway 키로 검증되지 않으므로 Gateway에서 거부되는 것이 정상이다.
+- 장기 과제(범위 밖): 제품 토큰에도 `aud`를 넣으면 혼동이 줄어든다. 하지만 기존 클라이언트와 Gateway 변경이 필요하므로 이번 설계에 넣지 않는다(숨은 비용: 제품 토큰 마이그레이션 기간 동안 두 형식이 공존).
+
+### 11.9 장애 처리
+
+| 장애 | MCP 서버 동작 | Identity/AS 동작 | 근거·비고 |
+|---|---|---|---|
+| AS 다운 | 캐시된 JWKS로 **만료 전 토큰을 계속 검증** | 신규 로그인·갱신만 실패 | 토큰 검증에 AS 호출이 없다. JWKS는 `Cache-Control` 존중, 최대 캐시 시간 설정(UNKNOWN 값) |
+| JWKS 캐시 만료 + AS 다운 | 마지막으로 성공한 JWKS 유지 (fail-closed 아님) | — | 알 수 없는 `kid`가 와도 JWKS 재조회는 **1회·속도 제한** 후 실패 처리 (무한 재조회 방지) |
+| Redis 다운 (AS state·code) | — | 로그인·코드 교환 실패 (fail-closed) | `RedisOAuthStateStore`가 `OAuthStateStoreUnavailableException`으로 바꿈 [내부 RedisOAuthStateStore.java:33-37] |
+| Redis 다운 (폐기 목록) | 폐기 확인 불가 → **정책 결정 필요** | — | Gateway의 blacklist 조회가 Redis 실패 시 어떻게 되는지 확인하지 못함 [내부 JwtGlobalFilter.kt:96-116] (UNKNOWN). MCP는 기본 fail-closed를 추천 |
+| Kakao 다운 | 영향 없음 | 신규 로그인 실패, 기존 refresh는 계속 동작 (Kakao 미호출) | 11.2 흐름 8-9 |
+| 액세스 토큰 폐기(즉시) | 폐기 목록 조회 시 거부 | 가능 | JWT는 로컬 검증이므로 TTL을 짧게(10~15분 권장, 값은 Owner 결정) |
+
+### 11.10 Refresh token 회전과 재사용 탐지
+
+- 회전 필수: public client는 refresh token을 회전해야 한다(MUST) [URL-MCP-AUTH]. 갱신 때마다 새 refresh를 발급하고 이전 값은 `used`로 표시한다.
+- family: 최초 발급 때 `family_id`를 만든다. 모든 회전이 같은 family를 잇는다.
+- 재사용 탐지: `used` 표시된 토큰이 다시 오면 **그 family 전체를 폐기**하고 `invalid_grant`를 반환한다. Claude는 무효 refresh에 `invalid_grant`를 기대한다 [URL-CLAUDE-AUTH].
+- 현재 제품 경로의 한계: 계정당 refresh 1행이고 회전 시 값을 **덮어쓴다**. 옛 토큰은 조회가 안 될 뿐이고 family 개념이 없어 탐지·일괄 폐기가 불가능하다 [내부 TokenSessionJpaAdapter.java:37-41, 51-57]. 또 **로그인 때마다 계정의 모든 세션을 교체**한다 [내부 AuthTokenIssuanceService.java:24, 35-39]. MCP를 제품 테이블에 넣으면 Claude 로그인이 앱 세션을 끊는다. 그래서 MCP는 별도 테이블을 쓴다.
+- 토큰 저장: MCP refresh는 **해시(SHA-256) 저장**. 제품 경로는 조회가 원문 값으로 이뤄져 원문 저장으로 보인다 [내부 TokenSessionJpaAdapter.java:46-47] — 이 기존 방식은 이번 범위 밖이며 별도 점검 대상으로 남긴다.
+- 숨은 비용: family 테이블 증가와 정리 배치가 필요하다. 만료된 family는 TTL 삭제.
+
+### 11.11 키 교체
+
+| 항목 | 설계 |
+|---|---|
+| 키 형식 | 비대칭(RS256 또는 ES256). 알고리즘은 구현 전 SAS 기본값과 MCP 서버 검증 라이브러리 지원 확인 (UNKNOWN) |
+| JWKS | 여러 키 동시 노출. 각 키에 `kid`. 토큰 헤더의 `kid`로 선택 |
+| 평시 교체 | (1) 새 키 생성·JWKS 추가 → (2) 새 키로 서명 시작 → (3) 옛 키는 **겹침 기간** 동안 JWKS 유지 → (4) 겹침 기간 = 최대 access TTL + JWKS 캐시 시간 + 시계 오차 여유 → (5) 옛 키 제거 |
+| 긴급 폐기 | JWKS에서 즉시 제거 → 해당 키로 서명된 모든 토큰은 MCP 서버에서 즉시 실패. 해당 키로 발급된 refresh family 일괄 폐기 |
+| 개인키 보관 | AS 런타임 시크릿 저장소(환경변수 또는 KMS, 선택은 UNKNOWN). 레포·로그·응답에 노출 금지 |
+| 주의 | JWKS 캐시가 길면 긴급 폐기가 늦어진다. 긴급 폐기 때는 MCP 서버 캐시 강제 무효화 경로가 필요하다 (숨은 비용: 운영 절차 추가) |
+
+### 11.12 보안 위험 상위 목록
+
+| # | 위험 | 대응 |
+|---|---|---|
+| 1 | 오픈 리다이렉트 (`/oauth/authorize`가 미등록 `redirect_uri`로 보냄) | 정확 일치, 실패 시 리다이렉트 없이 오류 페이지 (11.5) |
+| 2 | mix-up (여러 AS 사이에서 코드가 바뀜) | 응답에 `iss` 포함(RFC 9207 — 스펙 본문은 미확인, Codex 문서가 `authorization_response_iss_parameter_supported` 언급 [URL-CODEX-MCP]). 클라이언트별 코드 바인딩 |
+| 3 | audience 혼동 (다른 resource용 토큰을 MCP가 수락) | `aud` 정확 검사, 발급 시 resource 허용 목록 (11.6, 11.7) |
+| 4 | 토큰 passthrough (MCP가 받은 토큰을 하류 API에 전달) | 금지 규칙, 하류는 별도 자격증명 (11.7) |
+| 5 | 제품 토큰과 MCP 토큰 혼용 (같은 키) | 키·iss·aud·저장소 분리 (11.8) |
+| 6 | CSRF / state 재사용 (Kakao 콜백) | Redis GETDEL 1회 사용 state [내부 RedisOAuthStateStore.java:43]. 클라이언트 `state`는 그대로 되돌려주고 AS가 해석하지 않음 |
+| 7 | 인가 코드 재사용·가로채기 | 1회 사용(GETDEL), TTL 60초, PKCE 필수 |
+| 8 | DCR 등록 폭주 | 속도 제한, 미사용 클라이언트 정리 |
+| 9 | CIMD fetch SSRF | 11.4 (a)~(e) |
+| 10 | Origin 미검증 (DNS rebinding) | MCP 전송 스펙이 Origin 검증을 요구하고 실패 시 403 [URL-MCP-TRANSPORT] (background 문서 §4 인용) |
+| 11 | 루프백 리다이렉트 가장 (같은 머신의 다른 프로세스가 코드를 받음) | PKCE 필수로 코드 단독 사용 불가. 동의 화면에 호스트 표시 [URL-CLAUDE-AUTH] |
+| 12 | 로그 누출 (토큰·code·refresh 원문) | 로그에 `jti` 또는 해시만. `IdentityJwtProperties.toString()`의 REDACTED 패턴 유지 [내부 IdentityJwtProperties.java:17-21] |
+
+### 11.13 "설계됨"과 "동작 확인됨"
+
+| 구분 | 이번 범위 상태 |
+|---|---|
+| 설계됨 | 11.1~11.12 전부 |
+| 문서 확인됨 | 외부 스펙 인용 항목 (MCP 인가, Claude 커넥터 문서, Codex MCP 문서, RFC 8707·9728·8252 본문, SAS 1.5.8 기능 목록) |
+| 코드 읽기로 확인됨 | 11.8 표의 내부 사실, 11.9·11.10의 현재 제품 경로 동작 |
+| **동작 확인됨** | **없음.** 실제 AS 기동, 토큰 발급, Claude 또는 Codex 연결, MCP 검증 어느 것도 실행하지 않았다 |
+
+### 11.14 확인 못 한 것 (UNKNOWN)
+
+| # | 항목 | 확인 방법 |
+|---|---|---|
+| U1 | ~~SAS 1.5.8의 Boot 4.1.1 호환~~ → 부분 해소: Spring Security 7.2 문서에 AS 아티팩트·OAuth2 Client Registration 엔드포인트(DCR)가 있다 [URL-SEC7-AS]. Boot 4.1.1이 관리하는 정확한 Security 버전과 실제 기동은 미확인 | `platform-core` 의존성 트리, 샘플 기동 |
+| U2 | Spring Security 7.2 AS의 CIMD(`client_id_metadata_document_supported`) 지원 여부 — 프로토콜 엔드포인트 문서에서 찾지 못함 | 소스·이슈 확인 |
+| U3 | SAS의 RFC 8707 `resource` 처리 (없으면 자체 구현) | 샘플 확인 |
+| U4 | SAS 1.5.8의 refresh 재사용 탐지 기본 동작 | 소스 확인 |
+| U5 | RFC 9207(`iss` 응답 파라미터) 본문 | RFC 9207 원문 fetch (이번엔 시도하지 않음) |
+| U6 | Codex 공유 CIMD의 정확한 redirect_uri 목록 | chatgpt.com 문서 본문 또는 실제 `codex mcp add` 출력 |
+| U7 | Codex `mcp_oauth_callback_url` 사용자 지정 시 허용 정책 | Owner 결정 |
+| U8 | Gateway의 Redis 장애 시 blacklist 처리 동작 | `JwtGlobalFilter.kt` 오류 경로 읽기 |
+| U9 | Gateway·MCP 경로 사이 HTTP 응답 시간 제한 | 게이트웨이 설정 |
+| U10 | 액세스 토큰 TTL, JWKS 캐시 시간, 코드 TTL의 최종 값 | Owner 결정 + 부하 기준 |
+| U11 | 개인키 보관 방식(환경변수 vs KMS) | 인프라 결정 |
+| U12 | PRM의 커넥터 URL 정규형(트레일링 슬래시 등) 처리 | Claude 커넥터 등록 실험 |
+| U13 | Kakao 기존 콜백 경로와 Identity 로그인 세션 방식(SAS 전용 체인의 세션 정책) | 기존 콜백 컨트롤러 읽기 + 설계 |
+| U14 | 제품 경로 refresh 원문 저장 여부 (RefreshTokenEntity 컬럼 확인 필요) | 엔티티·DDL 확인 |
+| U15 | Claude Code가 CIMD에 선언하는 URI 목록의 최신 값 | 원문 `https://claude.ai/oauth/claude-code-client-metadata` fetch (이번엔 미시도) |
+
+UNKNOWN 합계: 15개.
+
+### 11.15 확인에 쓴 외부 출처
+
+- [URL-MCP-AUTH] https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization.md
+- [URL-MCP-TRANSPORT] https://modelcontextprotocol.io/specification/2025-11-25/basic/transports.md (background 문서 §4 인용)
+- [URL-CLAUDE-AUTH] https://claude.com/docs/connectors/building/authentication.md
+- [URL-CODEX-MCP] https://developers.openai.com/codex/mcp.md
+- [URL-SAS] https://docs.spring.io/spring-authorization-server/reference/ (1.5.8 표시 페이지, 기능 목록)
+- [URL-SEC7-AS] https://docs.spring.io/spring-security/reference/servlet/oauth2/authorization-server/getting-started.html , .../protocol-endpoints.html (7.2.0, Main 세션이 curl로 확인)
+- [URL-SEC7-PRM] https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/protected-resource-metadata.html (`ProtectedResourceMetadataConfigurer`, Main 세션 확인)
+- [URL-RFC8707] https://www.rfc-editor.org/rfc/rfc8707.txt
+- [URL-RFC9728] https://www.rfc-editor.org/rfc/rfc9728.txt
+- [URL-RFC8252] https://www.rfc-editor.org/rfc/rfc8252.txt
+- [URL-CIMD] https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/ (Active Internet-Draft, 만료 2027-05-06 표기)
+
+### 11.16 내부 출처 (파일:줄)
+
+- 모두 `platform-services` 기준. 본문 각 표에 파일:줄을 인라인으로 적었다.
+- Identity: `platform-core/identity/src/main/java/com/ranikunlabs/platform/identity/` 아래 `adapter/token/JwtTokenProvider.java`, `application/AuthTokenIssuanceService.java`, `adapter/persistence/TokenSessionJpaAdapter.java`, `adapter/redis/RedisOAuthStateStore.java`, `application/oauth/OAuthAuthorizationService.java`
+- Gateway: `gateway-app/src/main/kotlin/com/ranikunlabs/platform/gateway/` 아래 `filter/JwtVerifier.kt`, `filter/JwtGlobalFilter.kt`, `config/GatewayConfig.kt`
+- 빌드: `platform-core/identity/build.gradle.kts:21-29`, `platform-core/gradle/libs.versions.toml:2`
