@@ -52,6 +52,7 @@ const cases = [
   ["chained push without key blocked", bash("make test && git push origin feat/x"), noRplBranch, true],
   // Allowed: key in branch or in command.
   // RPL-166 review finding 1: a named refspec branch is judged; the cwd branch only when no refspec is given.
+  ["RPL-329 push on RPL-0 branch denied", bash("git push -u origin"), { branch: "feat/rpl-0-x", optedIn: true }, true],
   ["push with no refspec and key in cwd branch allowed", bash("git push -u origin"), rplBranch, false],
   ["push of keyless refspec denied even with key in cwd branch", bash("git push -u origin feat/x"), rplBranch, true],
   ["pr create with key in body allowed", bash("gh pr create --title 'RPL-166 guard' --body 'Jira: https://ranikunlabs.atlassian.net/browse/RPL-166'"), noRplBranch, false],
@@ -756,6 +757,10 @@ const cloudCases = [
   ["[cloud] REST head key is not enough", restPulls('-f title=x -f head=rpl-123-x'), cloudUnmarked, true],
   ["[cloud] REST title missing denied", restPulls("-f head=claude/x -f base=master"), cloudUnmarked, true],
   ["[cloud] REST issue conversion denied", restPulls("-F issue=12 -f head=claude/x"), cloudUnmarked, true],
+  ["[cloud] REST title plus issue denied even with key", restPulls('-f title="x RPL-123" -F issue=12 -f head=claude/x'), cloudUnmarked, true],
+  ["[cloud] RPL-0 title key denied", 'gh pr create --title "x (RPL-0)"', cloudUnmarked, true],
+  ["[cloud] RPL-01 title key denied", 'gh pr create --title "x (RPL-01)"', cloudUnmarked, true],
+  ["[cloud] RPL-10 title key allowed", 'gh pr create --title "x (RPL-10)"', cloudUnmarked, false],
   ["[cloud] REST -F title=@file denied", restPulls("-F title=@t.txt"), cloudUnmarked, true],
   ["[cloud] REST -F title=@- denied", restPulls("-F title=@-"), cloudUnmarked, true],
   ["[cloud] REST --input denied", restPulls("--input body.json"), cloudUnmarked, true],

@@ -22,7 +22,8 @@ const EXECUTE_WRITE_RE = new RegExp(`^${ATLASSIAN_SERVER}${EXECUTE_WRITE_OP}$`, 
 export const isJiraCreateTool = toolName => CREATE_JIRA_RE.test(String(toolName ?? ""));
 export const isAtlassianExecuteWriteTool = toolName => EXECUTE_WRITE_RE.test(String(toolName ?? ""));
 
-const RPL_KEY = /\bRPL-\d+\b/giu;
+// RPL-329: a key number starts at 1 (RPL-0 is not a ticket).
+const RPL_KEY = /\bRPL-[1-9][0-9]*\b/giu;
 // Opt-in marker: the guard acts only in repositories that contain this local file (".oh-my-ai/" is gitignored).
 // Ordinary repositories and sessions stay silent.
 export const OPT_IN_MARKER = path.join(".oh-my-ai", "jira-tracking.enabled");
@@ -433,6 +434,8 @@ function ghApiPrCreate(args) {
 function restTitleCheck(fields, hasInput) {
   if (hasInput) return titleVerdict(null, null, "gh api 본문이 --input(파일·stdin)이라 PR 제목을 확인할 수 없음");
   const field = fields.get("title");
+  // RPL-329: GitHub converts `issue` into a PR and may ignore `title`, so the title shown here is not trustworthy.
+  if (field && fields.has("issue")) return titleVerdict(null, null, "title과 issue 필드가 함께 있어 GitHub가 title을 무시할 수 있으므로 PR 제목을 확인할 수 없음");
   if (field?.typed && field.value.startsWith("@")) return titleVerdict(null, null, "title 필드가 파일·stdin(@)이라 PR 제목을 확인할 수 없음");
   return titleVerdict(field ? field.value : null, null);
 }
