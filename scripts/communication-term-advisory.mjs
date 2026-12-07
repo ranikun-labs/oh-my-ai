@@ -24,20 +24,35 @@ const stripParenthesized = line => line.replace(/\([^()]*\)|（[^（）]*）/gu,
 // 예: ````(4개) 블록 안의 ```(3개) 줄은 닫는 줄이 아니다.
 // 백틱 여는 줄의 info string에는 백틱이 올 수 없다: "```PASS``` 결과"는 펜스가 아니다(검수 MAJOR).
 // 틸드 여는 줄은 info string 제약을 그대로 둔다.
-const OPEN_FENCE = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/;
-const CLOSE_FENCE = /^ {0,3}(`{3,}|~{3,})\s*$/;
+const FENCE_RUN = /(`{3,}(?=[^`]*$)|~{3,})/;
+const OPEN_FENCE = new RegExp(`^ {0,3}${FENCE_RUN.source}`);
+// 목록 항목 안 펜스: "- ```", "1. ```js" 처럼 목록 마커 뒤에서 열린 펜스.
+// 닫는 줄은 목록 내용 들여쓰기(마커 폭)까지 허용한다. 최상위 펜스 규칙은 그대로 둔다.
+const LIST_ITEM_FENCE = new RegExp(`^( {0,3}(?:[-*+]|\\d{1,9}[.)])\\s+)${FENCE_RUN.source}`);
 
-export function findTermWarnings(text) {
+const closeFenceRe = maxIndent => new RegExp(`^ {0,${maxIndent}}(\`{3,}|~{3,})\\s*$`);
+
+// 여는 줄을 해석한다. 펜스가 아니면 null, 펜스면 { char, length, maxIndent }.
+function matchOpenFence(raw) {
+  const top = raw.match(OPEN_FENCE);
+  if (top) return { char: top[1][0], length: top[1].length, maxIndent: 3 };
+  const item = raw.match(LIST_ITEM_FENCE);
+  if (item) return { char: item[2][0], length: item[2].length, maxIndent: item[1].length };
+  return null;
+}
+
+// 한 번의 스캔으로 경고와 "문서 끝까지 닫히지 않은 펜스"를 함께 구한다.
+function scanFences(text) {
   const warnings = [];
-  let fence = null; // { char, length } while inside a fenced block
+  let fence = null; // { char, length, maxIndent, line } while inside a fenced block
   text.split(/\r?\n/).forEach((raw, index) => {
     if (fence) {
-      const close = raw.match(CLOSE_FENCE);
+      const close = raw.match(closeFenceRe(fence.maxIndent));
       if (close && close[1][0] === fence.char && close[1].length >= fence.length) fence = null;
       return;
     }
-    const open = raw.match(OPEN_FENCE);
-    if (open) { fence = { char: open[1][0], length: open[1].length }; return; }
+    const open = matchOpenFence(raw);
+    if (open) { fence = { ...open, line: index + 1 }; return; }
     const line = stripParenthesized(raw);
     for (const [term, plain] of TERMS) {
       // 앞이 영문자·밑줄이 아니면 잡는다: PASSED·FAILURE 같은 합성어도 원어 노출이다.
@@ -48,7 +63,16 @@ export function findTermWarnings(text) {
       }
     }
   });
-  return warnings;
+  return { warnings, unclosed: fence ? { line: fence.line } : null };
+}
+
+export function findTermWarnings(text) {
+  return scanFences(text).warnings;
+}
+
+// 문서 끝까지 닫히지 않은 코드 블록의 여는 줄 { line } 또는 null. CLI 안내용.
+export function findUnclosedFence(text) {
+  return scanFences(text).unclosed;
 }
 
 const isMain = import.meta.url === new URL(`file://${process.argv[1]}`).href;
@@ -66,6 +90,10 @@ if (isMain) {
   const warnings = findTermWarnings(text);
   for (const w of warnings) {
     console.log(`경고 ${file}:${w.line}: "${w.term}" → "${w.plain} (${w.term})"처럼 쉬운 말로 쓰고 원어는 괄호에 두세요 | ${w.text}`);
+  }
+  const unclosed = findUnclosedFence(text);
+  if (unclosed) {
+    console.log(`안내: ${file}:${unclosed.line}에서 시작한 코드 블록이 닫히지 않아 그 뒤 본문은 검사하지 않았습니다`);
   }
   console.log(warnings.length ? `안내: 금지 용어 ${warnings.length}건 (막지 않음)` : "안내: 금지 용어 없음");
   process.exit(0);
