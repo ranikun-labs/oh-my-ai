@@ -1,0 +1,17 @@
+{
+  "REV_0": 1,
+  "S5": {
+    "status": "STOPPED",
+    "code": "RUNNER_BLOCKED",
+    "runnerCode": "ENVIRONMENT_UNIDENTIFIED",
+    "taskId": "A",
+    "attemptId": "53c6695c-4adb-4370-b6de-11eabc524c0a"
+  },
+  "S5_calls": 1,
+  "attemptA_afterDispatch": {
+    "taskId": "A",
+    "attemptId": "53c6695c-4adb-4370-b6de-11eabc524c0a",
+    "sourceRevision": "git-head/ce5f3623f1120d2f1e501e95442eed575a2cb276",
+    "state": "BLOCKED"
+  }
+}

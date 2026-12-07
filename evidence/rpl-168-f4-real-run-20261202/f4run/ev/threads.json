@@ -1,0 +1,12 @@
+{
+  "01a23423-4074-7f52-bd80-7b0e6ffb5bb5": {
+    "taskId": "A",
+    "attemptId": "aaa9c7de-52d9-4d28-b137-4f0a75789d5d",
+    "sourceRevision": "git-head/ce5f3623f1120d2f1e501e95442eed575a2cb276"
+  },
+  "01a23424-1447-7cf1-99b1-6f0a214c0c3d": {
+    "taskId": "B",
+    "attemptId": "86245f26-0321-4a7a-9893-b02f63650877",
+    "sourceRevision": "git-head/b3d457371d975d15c7556e070de08d0a38d95ecc"
+  }
+}

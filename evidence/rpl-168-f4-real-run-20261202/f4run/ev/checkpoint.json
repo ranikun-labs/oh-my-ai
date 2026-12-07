@@ -1,0 +1,64 @@
+{
+  "objectiveId": "RPL-168",
+  "scopeRevision": "RPL-168/f4-cloud-run-r1",
+  "scopeSource": {
+    "uri": "https://jira.example.invalid/browse/RPL-168",
+    "revision": "RPL-168/f4-cloud-run-r1",
+    "coverage": "COMPLETE"
+  },
+  "requiredSources": [
+    {
+      "uri": "https://jira.example.invalid/rest/api/3/search"
+    }
+  ],
+  "sourceCoverage": [
+    {
+      "uri": "https://jira.example.invalid/browse/RPL-168",
+      "revision": "RPL-168/f4-cloud-run-r1",
+      "coverage": "COMPLETE"
+    },
+    {
+      "uri": "https://jira.example.invalid/rest/api/3/search",
+      "revision": "git-head/306b744985bbb9399f5640494606698a245fd43e",
+      "coverage": "COMPLETE"
+    }
+  ],
+  "inventory": [
+    {
+      "id": "A",
+      "primaryJira": "A",
+      "owner": "A",
+      "status": "DONE",
+      "scopeMember": true,
+      "sourceUri": "https://jira.example.invalid/rest/api/3/search",
+      "sourceRevision": "git-head/306b744985bbb9399f5640494606698a245fd43e"
+    },
+    {
+      "id": "B",
+      "primaryJira": "B",
+      "owner": "B",
+      "status": "DONE",
+      "scopeMember": true,
+      "sourceUri": "https://jira.example.invalid/rest/api/3/search",
+      "sourceRevision": "git-head/306b744985bbb9399f5640494606698a245fd43e"
+    }
+  ],
+  "statusSummary": {
+    "READY": 0,
+    "BLOCKED": 0,
+    "WAITING": 0,
+    "DONE": 2
+  },
+  "scopeCoverage": "COMPLETE",
+  "recentExecution": {
+    "primaryJira": "B",
+    "writer": "codex-writer",
+    "prHead": "b3d457371d975d15c7556e070de08d0a38d95ecc"
+  },
+  "unverifiedDiscoveryRanges": [],
+  "unverifiedDiscoveries": [],
+  "nextReadyId": null,
+  "stopReason": null,
+  "goalDoneEligible": true,
+  "checkpointRevision": 3
+}

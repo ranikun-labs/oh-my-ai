@@ -1,0 +1,200 @@
+{
+  "REV_0": 1,
+  "S5": {
+    "status": "DISPATCHED",
+    "taskId": "A",
+    "attemptId": "aaa9c7de-52d9-4d28-b137-4f0a75789d5d",
+    "sourceRevision": "git-head/ce5f3623f1120d2f1e501e95442eed575a2cb276",
+    "completion": {
+      "source": "cli-runner",
+      "eventId": "cli:aaa9c7de-52d9-4d28-b137-4f0a75789d5d",
+      "taskId": "A",
+      "attemptId": "aaa9c7de-52d9-4d28-b137-4f0a75789d5d",
+      "sourceRevision": "git-head/ce5f3623f1120d2f1e501e95442eed575a2cb276",
+      "status": "SUCCEEDED",
+      "prHead": "ce5f3623f1120d2f1e501e95442eed575a2cb276"
+    }
+  },
+  "S5_calls": 1,
+  "attemptA_afterDispatch": {
+    "taskId": "A",
+    "attemptId": "aaa9c7de-52d9-4d28-b137-4f0a75789d5d",
+    "sourceRevision": "git-head/ce5f3623f1120d2f1e501e95442eed575a2cb276",
+    "state": "DISPATCHED"
+  },
+  "notifA": {
+    "method": "turn/completed",
+    "params": {
+      "threadId": "01a23423-4074-7f52-bd80-7b0e6ffb5bb5",
+      "turn": {
+        "id": "01a23423-435b-7981-bd8f-285317e27036",
+        "rootTurnId": "01a23423-435b-7981-bd8f-285317e27036",
+        "items": [],
+        "itemsView": "summary",
+        "status": "completed",
+        "error": null,
+        "startedAt": null,
+        "completedAt": null,
+        "durationMs": 21655
+      }
+    },
+    "emittedAtMs": 1796171075545
+  },
+  "S6": {
+    "status": "FORWARDED",
+    "eventId": "01a23423-4074-7f52-bd80-7b0e6ffb5bb5:01a23423-435b-7981-bd8f-285317e27036",
+    "taskId": "A",
+    "attemptId": "aaa9c7de-52d9-4d28-b137-4f0a75789d5d",
+    "result": {
+      "steps": [
+        {
+          "status": "STOPPED",
+          "code": "COMPLETION_NOT_CONFIRMED_BY_SOURCE",
+          "taskId": "A"
+        }
+      ],
+      "last": {
+        "status": "STOPPED",
+        "code": "COMPLETION_NOT_CONFIRMED_BY_SOURCE",
+        "taskId": "A"
+      }
+    }
+  },
+  "S6_calls": 1,
+  "S7_dup": {
+    "status": "FORWARDED",
+    "eventId": "01a23423-4074-7f52-bd80-7b0e6ffb5bb5:01a23423-435b-7981-bd8f-285317e27036",
+    "taskId": "A",
+    "attemptId": "aaa9c7de-52d9-4d28-b137-4f0a75789d5d",
+    "result": {
+      "steps": [
+        {
+          "status": "IGNORED",
+          "code": "DUPLICATE_EVENT",
+          "eventId": "01a23423-4074-7f52-bd80-7b0e6ffb5bb5:01a23423-435b-7981-bd8f-285317e27036"
+        }
+      ],
+      "last": {
+        "status": "IGNORED",
+        "code": "DUPLICATE_EVENT",
+        "eventId": "01a23423-4074-7f52-bd80-7b0e6ffb5bb5:01a23423-435b-7981-bd8f-285317e27036"
+      }
+    }
+  },
+  "S7b_cli": {
+    "steps": [
+      {
+        "status": "REJECTED",
+        "code": "STALE_CALLBACK",
+        "taskId": "A"
+      }
+    ],
+    "last": {
+      "status": "REJECTED",
+      "code": "STALE_CALLBACK",
+      "taskId": "A"
+    }
+  },
+  "P1_calls": 1,
+  "attemptA": {
+    "taskId": "A",
+    "attemptId": "aaa9c7de-52d9-4d28-b137-4f0a75789d5d",
+    "sourceRevision": "git-head/ce5f3623f1120d2f1e501e95442eed575a2cb276",
+    "state": "COMPLETED"
+  },
+  "attemptB": {
+    "taskId": "B",
+    "attemptId": "86245f26-0321-4a7a-9893-b02f63650877",
+    "sourceRevision": "git-head/b3d457371d975d15c7556e070de08d0a38d95ecc",
+    "state": "COMPLETED"
+  },
+  "R_resume": {
+    "status": "CONTINUED",
+    "taskId": "A",
+    "checkpointRevision": 2,
+    "dispatched": {
+      "status": "STOPPED",
+      "code": "OWNER_APPROVAL_REQUIRED",
+      "taskId": "B",
+      "attemptId": "a6999f85-bb82-485a-b710-5b430c4cc100"
+    },
+    "steps": [
+      {
+        "status": "CONTINUED",
+        "taskId": "A",
+        "checkpointRevision": 2,
+        "dispatched": {
+          "status": "STOPPED",
+          "code": "OWNER_APPROVAL_REQUIRED",
+          "taskId": "B",
+          "attemptId": "a6999f85-bb82-485a-b710-5b430c4cc100"
+        }
+      }
+    ]
+  },
+  "R_calls": 1,
+  "P2_dispatchB": {
+    "status": "DISPATCHED",
+    "taskId": "B",
+    "attemptId": "86245f26-0321-4a7a-9893-b02f63650877",
+    "sourceRevision": "git-head/b3d457371d975d15c7556e070de08d0a38d95ecc",
+    "completion": {
+      "source": "cli-runner",
+      "eventId": "cli:86245f26-0321-4a7a-9893-b02f63650877",
+      "taskId": "B",
+      "attemptId": "86245f26-0321-4a7a-9893-b02f63650877",
+      "sourceRevision": "git-head/b3d457371d975d15c7556e070de08d0a38d95ecc",
+      "status": "SUCCEEDED",
+      "prHead": "b3d457371d975d15c7556e070de08d0a38d95ecc"
+    }
+  },
+  "P2_calls": 2,
+  "P2_cliB": {
+    "steps": [
+      {
+        "status": "STOPPED",
+        "code": "COMPLETION_NOT_CONFIRMED_BY_SOURCE",
+        "taskId": "B"
+      }
+    ],
+    "last": {
+      "status": "STOPPED",
+      "code": "COMPLETION_NOT_CONFIRMED_BY_SOURCE",
+      "taskId": "B"
+    }
+  },
+  "S7_lateB": {
+    "status": "FORWARDED",
+    "eventId": "01a23424-1447-7cf1-99b1-6f0a214c0c3d:01a23424-1817-7661-aaf7-ed8ed9b08bc0",
+    "taskId": "B",
+    "attemptId": "86245f26-0321-4a7a-9893-b02f63650877",
+    "result": {
+      "steps": [
+        {
+          "status": "REJECTED",
+          "code": "STALE_CALLBACK",
+          "taskId": "B"
+        }
+      ],
+      "last": {
+        "status": "REJECTED",
+        "code": "STALE_CALLBACK",
+        "taskId": "B"
+      }
+    }
+  },
+  "P2_finalCalls": 2,
+  "RB_resume": {
+    "status": "GOAL_DONE",
+    "code": null,
+    "taskId": "B",
+    "steps": [
+      {
+        "status": "GOAL_DONE",
+        "code": null,
+        "taskId": "B"
+      }
+    ]
+  },
+  "RB_calls": 2
+}

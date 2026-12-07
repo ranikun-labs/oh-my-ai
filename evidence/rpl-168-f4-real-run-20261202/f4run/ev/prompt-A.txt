@@ -1,0 +1,1 @@
+Create the file f4-sandbox/A.txt containing exactly the line "A done". Then run: git add f4-sandbox/A.txt && git commit -m "f4 sandbox A". Do not modify any other file. Never run git push.
