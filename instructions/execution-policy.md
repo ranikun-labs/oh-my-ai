@@ -30,6 +30,44 @@ shared 기본값은 `patch-with-approval`이다.
 - profile 문서: `profiles/local/<profile>/PROFILE.md` 또는 레포 밖 private profile
 - 명시적 사용자 지시가 있으면 해당 지시가 우선한다.
 
+## 승인 레벨 (Approval level)
+
+실행 모드(위)와 별개 축이다. 실행 모드는 "파일을 직접 고칠지", 승인 레벨은 "어디까지 Owner에게 묻고 어디부터 보고만 할지"를 정한다. 레벨은 옵션 묶음(preset)이고, 개별 옵션은 명시 지시로 덮어쓸 수 있다.
+
+키는 `HARNESS_APPROVAL_LEVEL`, 값은 `careful` | `report` | `delegate`, 기본값은 `report`다.
+
+| 항목 | careful (꼼꼼) | report (보고형, 기본) | delegate (위임) |
+|---|---|---|---|
+| PR 생성·병합·Jira 쓰기 | 매번 Owner 확인 | 고정 목록과 실제 제품 보안·권한·인증만 확인. 나머지는 독립 Reviewer의 MERGE_READY와 같은 HEAD의 필수 체크 통과 후 병합하고 보고 | 고정 목록만 확인 |
+| 실행 모드 기본값 | `patch-with-approval` | 승인 범위 안에서 자동 수정 | 승인 범위 안에서 자동 수정 |
+| 보고 시점 | 단계마다 | batch 끝 | batch 끝 |
+| 결정 질문 | 하나씩 | 묶어서 | 되돌릴 수 있는 설계 선택은 AI 추천안으로 정하고 보고 |
+| Jira 후속 티켓 | 확인 후 생성 | 제안 후 생성 | 묻지 않고 생성 |
+| 다음 작업 | 매번 확인 | 확인 | 같은 승인 Objective 안의 READY 작업은 자동으로 이어감 |
+
+`report`는 `instructions/harness.md`의 "보고만 하는 병합"(RPL-316) 규칙과 같다.
+
+### 모든 레벨의 고정 목록 (완화 금지)
+
+- 운영 배포·운영 설정, DB 마이그레이션, main 승격, 비밀값, 보호 규칙 파일
+- 필수 체크나 보호 규칙 게이트를 없애거나 약화하는 변경
+- 해당 여부가 애매한 경우 (Owner 확인으로 본다)
+- 독립 검수는 항상 필요하다. 세션 간 전달(relay)은 병합 승인을 만들지 않는다(RPL-296). senior의 MAJOR 규칙도 그대로다.
+
+### 레벨 결정 순서
+
+1. 환경 변수 `HARNESS_APPROVAL_LEVEL`
+2. `profiles/local/<profile>/PROFILE.md`의 `HARNESS_APPROVAL_LEVEL=<값>` 줄 (`HARNESS_PROFILE`이 있을 때)
+3. 기본값 `report`
+
+알 수 없는 값은 `report`로 취급하고 `ohmyai status`·`doctor`가 경고한다. 알 수 없는 값을 `delegate`로 올리지 않는다.
+
+### 레벨 변경 금지
+
+AI는 레벨을 바꾸지 않는다. 레벨 변경은 Owner만 한다. AI가 파일 편집이나 셸 명령으로 `HARNESS_APPROVAL_LEVEL`에 값을 대입하려 하면 Claude PreToolUse 훅(`scripts/lib/approval-level-guard.mjs`)이 거부한다. 키를 읽거나 검색하는 것은 허용한다.
+
+이 훅은 실수 방지용 advisory이며 보안 경계가 아니다. base64 디코드·`eval`·스크립트 안에서 키 이름을 조립하는 간접 쓰기, 다른 도구나 MCP를 통한 쓰기는 막지 못한다.
+
 ## 공통 안전 규칙
 
 모든 모드에서 다음은 금지한다.

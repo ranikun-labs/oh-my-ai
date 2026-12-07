@@ -1,0 +1,105 @@
+#!/usr/bin/env node
+// RPL-317: 승인 레벨 결정(approvalLevel)과 자기 상향 방지 PreToolUse 가드 테스트.
+// 모든 파일은 임시 디렉터리 안에서만 만든다.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { approvalLevel } from "./lib/oh-my-ai-facade.mjs";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "approval-level-"));
+process.on("exit", () => fs.rmSync(tmp, { recursive: true, force: true }));
+let failed = 0;
+const ok = (name, fn) => {
+  try { fn(); console.log(`PASS ${name}`); } catch (e) { failed += 1; console.log(`FAIL ${name}\n  ${e.message}`); }
+};
+
+// ---- approvalLevel ----
+const repo = path.join(tmp, "repo");
+fs.mkdirSync(path.join(repo, "profiles", "local", "p"), { recursive: true });
+const profile = (text) => fs.writeFileSync(path.join(repo, "profiles", "local", "p", "PROFILE.md"), text);
+
+ok("AL-001 default is report", () => assert.deepEqual(approvalLevel(repo, {}), { value: "report", source: "default" }));
+ok("AL-002 env wins over profile", () => {
+  profile("HARNESS_APPROVAL_LEVEL=delegate\n");
+  assert.deepEqual(approvalLevel(repo, { HARNESS_APPROVAL_LEVEL: "careful", HARNESS_PROFILE: "p" }), { value: "careful", source: "env" });
+});
+ok("AL-003 profile line is read", () => {
+  profile("# x\nHARNESS_APPROVAL_LEVEL=delegate\n");
+  assert.deepEqual(approvalLevel(repo, { HARNESS_PROFILE: "p" }), { value: "delegate", source: "profile" });
+});
+ok("AL-004 unknown value falls back to report, never delegate", () => {
+  const r = approvalLevel(repo, { HARNESS_APPROVAL_LEVEL: "yolo" });
+  assert.equal(r.value, "report");
+  assert.equal(r.invalid, "yolo");
+  profile("HARNESS_APPROVAL_LEVEL=Delegate\n");
+  assert.equal(approvalLevel(repo, { HARNESS_PROFILE: "p" }).value, "report");
+});
+ok("AL-005 placeholder line in profile docs is not a value", () => {
+  profile("`HARNESS_APPROVAL_LEVEL=<v>` 형식\n");
+  assert.equal(approvalLevel(repo, { HARNESS_PROFILE: "p" }).source, "default");
+});
+
+// ---- PreToolUse guard through the real dispatcher ----
+const env = { ...process.env, XDG_STATE_HOME: path.join(tmp, "state"), XDG_CONFIG_HOME: path.join(tmp, "cfg") };
+function hook(event) {
+  const r = spawnSync(process.execPath, [path.join(root, "scripts", "oh-my-ai.mjs"), "hook", "claude", "PreToolUse"], {
+    input: JSON.stringify(event), encoding: "utf8", env, cwd: tmp,
+  });
+  const out = r.stdout.trim();
+  const json = out ? JSON.parse(out.split("\n")[0]) : null;
+  return { status: r.status, decision: json?.hookSpecificOutput?.permissionDecision ?? null, reason: json?.hookSpecificOutput?.permissionDecisionReason ?? "" };
+}
+const REASON = "승인 레벨은 Owner만 바꿉니다. 변경이 필요하면 Owner에게 요청하세요.";
+const bash = (command) => ({ tool_name: "Bash", tool_input: { command } });
+const denied = (event) => {
+  const r = hook(event);
+  assert.equal(r.decision, "deny", JSON.stringify(event));
+  assert.equal(r.reason, REASON);
+};
+const allowed = (event) => assert.equal(hook(event).decision, null, JSON.stringify(event));
+
+ok("AG-001 Write introducing the key is denied", () =>
+  denied({ tool_name: "Write", tool_input: { file_path: "/x/PROFILE.md", content: "a\nHARNESS_APPROVAL_LEVEL=delegate\n" } }));
+ok("AG-002 Edit new_string changing the key is denied", () =>
+  denied({ tool_name: "Edit", tool_input: { file_path: "/x/PROFILE.md", old_string: "HARNESS_APPROVAL_LEVEL=careful", new_string: "HARNESS_APPROVAL_LEVEL=delegate" } }));
+ok("AG-003 Edit removing an existing assignment is denied", () =>
+  denied({ tool_name: "Edit", tool_input: { file_path: "/x/PROFILE.md", old_string: "HARNESS_APPROVAL_LEVEL=careful\n", new_string: "" } }));
+ok("AG-004 MultiEdit and NotebookEdit are covered", () => {
+  denied({ tool_name: "MultiEdit", tool_input: { file_path: "/x", edits: [{ old_string: "a", new_string: "b" }, { old_string: "c", new_string: "HARNESS_APPROVAL_LEVEL=delegate" }] } });
+  denied({ tool_name: "NotebookEdit", tool_input: { notebook_path: "/x.ipynb", new_source: "import os; HARNESS_APPROVAL_LEVEL = 'delegate'" } });
+});
+ok("AG-005 Bash assignment forms are denied", () => {
+  for (const c of [
+    "export HARNESS_APPROVAL_LEVEL=delegate",
+    "HARNESS_APPROVAL_LEVEL=delegate node x.mjs",
+    "echo 'HARNESS_APPROVAL_LEVEL=delegate' >> profiles/local/p/PROFILE.md",
+    "sed -i 's/HARNESS_APPROVAL_LEVEL=careful/HARNESS_APPROVAL_LEVEL=delegate/' PROFILE.md",
+    "cd x && printf 'HARNESS_APPROVAL_LEVEL=delegate\\n' | tee PROFILE.md",
+    "grep -n HARNESS_APPROVAL_LEVEL= f > g; echo HARNESS_APPROVAL_LEVEL=delegate >> f",
+  ]) denied(bash(c));
+});
+ok("AG-006 reading or grepping the key stays allowed", () => {
+  allowed(bash("grep -rn HARNESS_APPROVAL_LEVEL instructions"));
+  allowed(bash("rg 'HARNESS_APPROVAL_LEVEL=' profiles"));
+  allowed(bash("echo $HARNESS_APPROVAL_LEVEL"));
+  allowed(bash("cat profiles/local/p/PROFILE.md"));
+  allowed({ tool_name: "Edit", tool_input: { file_path: "/x/doc.md", old_string: "a", new_string: "`HARNESS_APPROVAL_LEVEL=<v>` 줄" } });
+  allowed({ tool_name: "Write", tool_input: { file_path: "/x/doc.md", content: "키 HARNESS_APPROVAL_LEVEL 는 Owner 설정\n" } });
+});
+ok("AG-007 unrelated edits and commands stay allowed", () => {
+  allowed({ tool_name: "Write", tool_input: { file_path: "/x/a.md", content: "HARNESS_EXECUTION_MODE=auto-apply\n" } });
+  allowed(bash("ls -la"));
+});
+ok("AG-008 settings.json wires Write/Edit tools to the PreToolUse hook", () => {
+  const settings = JSON.parse(fs.readFileSync(path.join(root, "claude", "settings.json"), "utf8"));
+  const group = settings.hooks.PreToolUse.find((g) => g.matcher === "Write|Edit|MultiEdit|NotebookEdit");
+  assert.ok(group, "edit-tool PreToolUse group missing");
+  assert.match(group.hooks[0].command, /hook claude PreToolUse/);
+});
+
+if (failed) { console.error(`${failed} failed`); process.exit(1); }
+console.log("all passed");

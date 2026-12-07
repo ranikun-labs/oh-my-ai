@@ -25,6 +25,7 @@ import { jiraObservations } from "./lib/jira-observations.mjs";
 import { FACADE_COMMANDS, runFacade } from "./lib/oh-my-ai-facade.mjs";
 import { runUsageCommand } from "./lib/claude-session-usage.mjs";
 import { buildPreloadBlock, loadContextConfig } from "./lib/oh-my-ai-context.mjs";
+import { evaluateApprovalLevelGuard } from "./lib/approval-level-guard.mjs";
 import { JIRA_GUARD_FAILURE_ERROR_CODE, jiraPostToolUseFields, jiraPreToolUsePayload } from "./lib/jira-tracking-guard.mjs";
 
 const CONFIG_FALLBACK_MESSAGE = "[oh-my-ai] config.json을 읽지 못해 기본값(context.inject=on, preload 없음)으로 동작합니다. `ohmyai config list`로 확인하세요.";
@@ -186,6 +187,16 @@ function runHook(args) {
   const input = readStdin();
 
   if (runtime === "claude" && eventName === "PreToolUse") {
+    // RPL-317: 승인 레벨 자기 상향 방지. 가드 오류는 fail-open 이다(advisory).
+    try {
+      const approvalDeny = evaluateApprovalLevelGuard(parseHookEvent(input));
+      if (approvalDeny) {
+        process.stdout.write(`${JSON.stringify(approvalDeny)}\n`);
+        process.exit(0);
+      }
+    } catch {
+      // advisory 가드는 실패해도 도구 호출을 막지 않는다.
+    }
     // Jira guard decides first; when it emits a decision, skip the Tech Hive gate so only one JSON answer is written.
     if (runJiraTrackingPreToolUse(input)) process.exit(0);
   }

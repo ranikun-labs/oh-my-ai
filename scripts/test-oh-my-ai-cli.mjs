@@ -167,6 +167,7 @@ test("status --json: required fields, read-only, drift detection", () => {
   }
   assert.equal(s.instructions.state, "clean");
   assert.equal(s.execution_mode.value, "patch-with-approval");
+  assert.deepEqual(s.approval_level, { value: "report", source: "default" });
   assert.equal(s.config["update.policy"], "CHECK");
   assert.equal(s.config["context.inject"], "on");
   assert.deepEqual(s.config["context.preload"], []);
