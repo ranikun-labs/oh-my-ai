@@ -24,6 +24,7 @@ const SHA_RE = /^[0-9a-f]{40}$/;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const NO_CHECK_GRACE_SEC = 120; // 체크가 하나도 없을 때 나타나길 기다리는 시간
 const MERGEABLE_RETRIES = 5;
+const MAX_PAGES = 20;
 
 class Stop extends Error {
   constructor(reason, message) {
@@ -98,8 +99,19 @@ export async function finishPr(opts, deps = {}) {
 
     let elapsed = 0;
     for (;;) {
-      const cr = getJson(`repos/${repo}/commits/${sha}/check-runs?per_page=100`);
-      const runs = cr.check_runs ?? [];
+      const runs = [];
+      let totalCount = null;
+      for (let page = 1; page <= MAX_PAGES; page++) {
+        const cr = getJson(`repos/${repo}/commits/${sha}/check-runs?per_page=100&page=${page}`);
+        totalCount = cr.total_count ?? (cr.check_runs ?? []).length;
+        const got = cr.check_runs ?? [];
+        runs.push(...got);
+        if (runs.length >= totalCount || got.length === 0) break;
+      }
+      // fail-closed: 일부 페이지를 못 읽었으면 실패 체크를 놓칠 수 있으므로 병합하지 않는다.
+      if (runs.length !== totalCount) {
+        throw new Stop("api_error", `check-runs를 모두 읽지 못했습니다(${runs.length}/${totalCount})`);
+      }
       const st = getJson(`repos/${repo}/commits/${sha}/status`);
       const statuses = st.statuses ?? [];
       result.checks = [
@@ -109,13 +121,17 @@ export async function finishPr(opts, deps = {}) {
       const bad = [
         ...runs.filter((c) => c.status === "completed" && !OK_CONCLUSIONS.has(c.conclusion)),
         ...statuses.filter((s) => s.state === "failure" || s.state === "error"),
+        ...(statuses.length > 0 && (st.state === "failure" || st.state === "error") && !statuses.some((s) => s.state === "failure" || s.state === "error")
+          ? [{ name: "combined-status" }]
+          : []),
       ];
       if (bad.length) {
         throw new Stop("check_failed", `체크 실패: ${bad.map((b) => b.name ?? b.context).join(", ")}`);
       }
       const total = runs.length + statuses.length;
       const pending =
-        runs.some((c) => c.status !== "completed") || statuses.some((s) => s.state === "pending");
+        runs.some((c) => c.status !== "completed") || statuses.some((s) => s.state === "pending") ||
+        (statuses.length > 0 && st.state !== "success");
       if (total > 0 && !pending) break;
       if (total === 0 && elapsed >= NO_CHECK_GRACE_SEC) {
         throw new Stop("no_checks", "체크가 하나도 나타나지 않아 중단합니다");
