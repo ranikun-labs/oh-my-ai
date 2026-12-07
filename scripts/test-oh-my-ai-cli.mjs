@@ -925,6 +925,27 @@ test("models: status line shows version, approval and validation result for each
   assert.match(cli(sb, ["status"]).stdout, /model policy  not configured \(UNREADABLE\)/);
 });
 
+test("pr-finish (RPL-334): 인자 오류는 exit 2, 어느 cwd 에서나 pr-finish.mjs 로 전달, help 에 노출", () => {
+  const sb = makeFixture("pr-finish");
+  const elsewhere = fs.mkdtempSync(path.join(sb.base, "elsewhere-"));
+  // 잘못된 인자: 네트워크 호출 전에 사용법 오류로 끝나야 한다.
+  const bad = cli(sb, ["pr-finish", "--repo", "bad", "--pr", "1", "--sha", "x"], {}, { cwd: elsewhere });
+  assert.equal(bad.status, 2, bad.stderr);
+  assert.match(bad.stderr, /사용법: node scripts\/pr-finish\.mjs/);
+  const unknown = cli(sb, ["pr-finish", "--nope"], {}, { cwd: elsewhere });
+  assert.equal(unknown.status, 2);
+  assert.match(unknown.stderr, /알 수 없는 옵션/);
+  // 심링크로 불러도(설치된 ~/.local/bin/oh-my-ai 형태) 같은 결과여야 한다.
+  fs.mkdirSync(sb.bin, { recursive: true });
+  const link = path.join(sb.bin, "oh-my-ai");
+  fs.symlinkSync(path.join(sb.clone, "scripts", "oh-my-ai.mjs"), link);
+  const viaLink = spawnSync(process.execPath, [link, "pr-finish", "--pr", "0"], { cwd: elsewhere, env: envFor(sb), encoding: "utf8" });
+  assert.equal(viaLink.status, 2, viaLink.stderr);
+  assert.match(viaLink.stderr, /--repo <owner\/repo> 가 필요합니다/);
+  assert.match(cli(sb, ["help"]).stdout, /pr-finish --repo/);
+  assert.match(cli(sb, ["bogus"]).stderr, /oh-my-ai pr-finish --repo/);
+});
+
 // ---------------- report ----------------
 
 let failed = 0;

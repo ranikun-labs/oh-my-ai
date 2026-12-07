@@ -1262,6 +1262,7 @@ function cmdHelp({ out }) {
   out("  skills [--core|--library|--all] [--json]   Skill 목록, 출처, explicit-only, 노출 상태");
   out("  models status|validate|diff|check|apply|rollback   model policy (scripts/model-policy.mjs 위임, 없으면 not available). apply/rollback은 --apply 필요. status --show-approver: 승인자 전체 표시(passthrough)");
   out("  knowledge init|manifest|check <docs-repo> [--apply]   docs 레포 지식 구조(4칸·머리말·knowledge-manifest.json). init/manifest 기본 dry-run");
+  out("  pr-finish --repo <o/r> --pr <n> --sha <40-hex> [--dry-run] [--json]   CI 완료를 기다린 뒤 검수 SHA에 고정해 rebase merge (--dry-run은 대기만)");
   out("  help                         이 도움말 (--help, -h 동일)");
   out("");
   out("내부 명령 (hook, context-checkpoint, work-start, jira-ticket, work-view)은 기존과 동일하게 동작합니다.");

@@ -1,0 +1,4 @@
+interface:
+  display_name: "CI Watch"
+  short_description: "push·PR 뒤 CI를 백그라운드로 기다리고 안전하게 마무리"
+  default_prompt: "Use $ci-watch right after a push or PR create to wait for CI with `oh-my-ai pr-finish` in the background. It never decides merge permission."

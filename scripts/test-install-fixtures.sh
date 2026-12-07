@@ -1610,7 +1610,11 @@ check_default_shared_install_links_work_assignment() {
   assert_link "$home_dir/.claude/skills/work-assignment" "$clone/skills/work-assignment"
   assert_link "$home_dir/.agents/skills/work-assignment" "$clone/skills/work-assignment"
 
-  echo "passed: default shared install links work-assignment for Claude and Codex"
+  # RPL-334: CI 대기 스킬(ci-watch)도 기본 설치로 새 세션에 노출돼야 한다.
+  assert_link "$home_dir/.claude/skills/ci-watch" "$clone/skills/ci-watch"
+  assert_link "$home_dir/.agents/skills/ci-watch" "$clone/skills/ci-watch"
+
+  echo "passed: default shared install links work-assignment and ci-watch for Claude and Codex"
 }
 
 check_default_core_install_includes_work_assignment() {
