@@ -73,6 +73,14 @@ check("skill: 병합 조건에 보호 규칙 재평가·같은 HEAD 조건 명�
   const skill = fs.readFileSync(path.join(root, "skills", "ci-watch", "SKILL.md"), "utf8");
   assert.match(skill, /보호 규칙 파일\(정본 스냅샷, 승인 검사 스크립트·워크플로, 계약 테스트\)을 바꾼 PR은 병합 직전 Owner 승인 재평가\(rules-snapshot 승인 검사\)를 통과한 뒤에만 실제 병합한다/);
   assert.match(skill, /필수 체크와 저장소 규칙을 검수한 같은 HEAD에서 충족해야 한다/);
+  // 두 조건은 "둘 중 하나" 선택지가 아니라 항상 적용되는 AND 조건이어야 한다: 별도 4번 항목 아래에 있어야 한다.
+  const iEither = skill.indexOf("둘 중 하나가 이미 있을 때만");
+  const iAll = skill.indexOf("\n4. 병합까지 쓰는 경우 3번과 별개로, 아래를 모두 충족해야 한다");
+  const iProt = skill.indexOf("보호 규칙 파일(정본 스냅샷");
+  const iHead = skill.indexOf("필수 체크와 저장소 규칙을 검수한 같은 HEAD");
+  const iEnd = skill.indexOf("\n## 종료 코드별 행동");
+  assert.ok(iEither >= 0 && iAll > iEither, "AND 조건 항목(4번)이 선택지(3번) 뒤에 있어야 한다");
+  assert.ok(iProt > iAll && iHead > iAll && iProt < iEnd && iHead < iEnd, "두 조건은 4번 항목 아래에 있어야 한다");
 });
 
 fs.rmSync(home, { recursive: true, force: true });
