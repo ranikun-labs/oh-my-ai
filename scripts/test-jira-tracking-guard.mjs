@@ -40,6 +40,7 @@ const goodJira = {
 const gqlLiteral = head => `mutation { createPullRequest(input: {repositoryId: "R", baseRefName: "master", headRefName: "${head}", title: "t"}) { pullRequest { url } } }`;
 const gqlVariable = "mutation($branch: String!) { createPullRequest(input: {repositoryId: \"R\", baseRefName: \"master\", headRefName: $branch, title: \"t\"}) { pullRequest { url } } }";
 
+const bashC = `bash -c "gh api graphql -f query='${gqlLiteral("feat/x").replaceAll('"', '\\"')}'"`;
 const cases = [
   // Blocked: git push / gh pr create without any RPL key.
   ["push without key blocked", bash("git push -u origin feat/x"), noRplBranch, true],
@@ -156,18 +157,6 @@ const cases = [
   ["RPL-303 gh api GET full URL pulls silent", bash("gh api https://api.github.com/repos/o/r/pulls?state=open"), noRplBranch, false],
   ["RPL-303 gh api pulls not opted in silent", bash("gh api repos/{owner}/{repo}/pulls -f title=t -f head=feat/x"), notOptedIn, false],
   // RPL-310: PR creation through `gh api graphql` (createPullRequest mutation) is judged like `gh pr create`.
-  ["RPL-310 graphql literal head without key blocked", bash(`gh api graphql -f query='${gqlLiteral("feat/x")}'`), noRplBranch, true],
-  ["RPL-310 graphql literal head with key allowed", bash(`gh api graphql -f query='${gqlLiteral("feat/rpl-310-x")}'`), noRplBranch, false],
-  ["RPL-310 graphql literal head keyless, key in cwd branch, blocked", bash(`gh api graphql -f query='${gqlLiteral("feat/x")}'`), rplBranch, true],
-  ["RPL-310 graphql literal head with spaces around colon", bash(`gh api graphql -f query='mutation { createPullRequest(input: {headRefName  :  "feat/x"}) { clientMutationId } }'`), noRplBranch, true],
-  ["RPL-310 graphql --raw-field / -F query without key blocked", bash(`gh api graphql --raw-field query='${gqlLiteral("feat/x")}'`), noRplBranch, true],
-  ["RPL-310 graphql -F query literal with key allowed", bash(`gh api graphql -F query='${gqlLiteral("feat/rpl-310-x")}'`), noRplBranch, false],
-  ["RPL-310 graphql variable head without key blocked", bash(`gh api graphql -f query='${gqlVariable}' -f branch=feat/x`), noRplBranch, true],
-  ["RPL-310 graphql variable head with key allowed", bash(`gh api graphql -f query='${gqlVariable}' -F branch=feat/rpl-310-x`), noRplBranch, false],
-  ["RPL-310 graphql full URL without key blocked", bash(`gh api https://api.github.com/graphql -f query='${gqlLiteral("feat/x")}'`), noRplBranch, true],
-  ["RPL-310 graphql GHES /api/graphql URL without key blocked", bash(`gh api https://ghe.example.com/api/graphql -f query='${gqlLiteral("feat/x")}'`), noRplBranch, true],
-  ["RPL-310 graphql full URL with key allowed", bash(`gh api https://api.github.com/graphql -f query='${gqlLiteral("feat/rpl-310-x")}'`), noRplBranch, false],
-  ["RPL-310 bash -c graphql without key blocked", bash(`bash -c "gh api graphql -f query='${gqlLiteral("feat/x").replaceAll('"', '\\"')}'"`), noRplBranch, true],
   ["RPL-310 graphql read query is not a PR create", bash("gh api graphql -f query='{ viewer { login } }'"), noRplBranch, false],
   ["RPL-310 graphql other mutation is not a PR create", bash("gh api graphql -f query='mutation { addStar(input: {starrableId: \"X\"}) { clientMutationId } }'"), noRplBranch, false],
   ["RPL-310 graphql updatePullRequest is not a PR create", bash("gh api graphql -f query='mutation { updatePullRequest(input: {pullRequestId: \"X\", title: \"t\"}) { clientMutationId } }'"), noRplBranch, false],
@@ -411,18 +400,25 @@ const unknownTargetForms = [
   ["RPL-303 gh api \"$P\" POST (path variable)", 'gh api "$P" -f title=t -f head=feat/no-ticket'],
   ["RPL-303 gh api -X \"$M\" pulls (method variable)", 'gh api -X "$M" repos/{owner}/{repo}/pulls -f title=t'],
   ["RPL-303 $GH api pulls (program variable)", "$GH api repos/{owner}/{repo}/pulls -f title=t"],
-  ["RPL-310 graphql variable head missing", `gh api graphql -f query='${gqlVariable}'`],
+  ["RPL-310 graphql literal head with key (still unverifiable)", `gh api graphql -f query='${gqlLiteral("feat/rpl-310-x")}'`],
+  ["RPL-310 graphql literal head without key", `gh api graphql -f query='${gqlLiteral("feat/x")}'`],
+  ["RPL-310 graphql -F query literal", `gh api graphql -F query='${gqlLiteral("feat/rpl-310-x")}'`],
+  ["RPL-310 graphql --raw-field query literal", `gh api graphql --raw-field query='${gqlLiteral("feat/x")}'`],
+  ["RPL-310 graphql variable head", `gh api graphql -f query='${gqlVariable}' -F branch=feat/rpl-310-x`],
   ["RPL-310 graphql createPullRequest without head", "gh api graphql -f query='mutation { createPullRequest(input: {title: \"t\"}) { clientMutationId } }'"],
+  ["RPL-310 graphql full URL", `gh api https://api.github.com/graphql -f query='${gqlLiteral("feat/rpl-310-x")}'`],
+  ["RPL-310 graphql GHES /api/graphql URL", `gh api https://ghe.example.com/api/graphql -f query='${gqlLiteral("feat/x")}'`],
+  ["RPL-310 bash -c graphql", bashC],
   ["RPL-310 graphql query from @file", "gh api graphql -F query=@pr.graphql"],
   ["RPL-310 graphql query @- stdin", "gh api graphql -F query=@-"],
   ["RPL-310 graphql --input", "gh api graphql --input body.json"],
   ["RPL-310 graphql query from shell variable", "gh api graphql -f query=\"$Q\""],
+  ["RPL-310 graphql fields without query", "gh api graphql -f foo=bar"],
   ["RPL-310 graphql two createPullRequest mutations (decoy key first)", `gh api graphql -f query='mutation{a:createPullRequest(input:{repositoryId:"R",baseRefName:"master",headRefName:"RPL-310-x",title:"t"}){pullRequest{url}} b:createPullRequest(input:{repositoryId:"R",baseRefName:"master",headRefName:"feat-x",title:"t"}){pullRequest{url}}}'`],
-  ["RPL-310 graphql # comment decoy before real head", `gh api graphql -f query='mutation{
-# headRefName: "RPL-310-x"
-createPullRequest(input:{repositoryId:"R",baseRefName:"master",headRefName:"feat-x",title:"t"}){pullRequest{url}}}'`],
+  ["RPL-310 graphql # comment decoy before real head", `gh api graphql -f query='mutation{\n# headRefName: "RPL-310-x"\ncreatePullRequest(input:{repositoryId:"R",baseRefName:"master",headRefName:"feat-x",title:"t"}){pullRequest{url}}}'`],
   ["RPL-310 graphql decoy headRefName inside title string", `gh api graphql -f query='mutation{createPullRequest(input:{repositoryId:"R",baseRefName:"master",title:"headRefName:\\"RPL-310-x\\"",headRefName:"feat-x"}){pullRequest{url}}}'`],
-  ["RPL-310 graphql createPullRequest with variable head from shell", `gh api graphql -f query='${gqlVariable}' -f branch="$B"`],
+  ["RPL-310 graphql repro1 nested -F i[headRefName] + decoy in after:", `gh api graphql -f k=RPL-310-x -F 'i[repositoryId]=R' -F 'i[headRefName]=feat-x' -f query='mutation($i:CreatePullRequestInput!){createPullRequest(input:$i){pullRequest{comments(first:1,after:"headRefName:$k"){totalCount}}}}'`],
+  ["RPL-310 graphql repro2 nested -F i[headRefName] + block-string decoy", `gh api graphql -F 'i[headRefName]=feat-x' -f query='mutation($i:CreatePullRequestInput!){createPullRequest(input:$i){pullRequest{comments(first:1,after:"""headRefName:"RPL-310-x" """){totalCount}}}}'`],
   ["git <shell alias> (!alias)", "git shell-push", optedAlias, unoptedAlias],
 ];
 const unknownFailures = [];
