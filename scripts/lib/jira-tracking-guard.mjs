@@ -299,7 +299,54 @@ function ghPrCreateHead(args) {
     head: head ? head.slice(head.lastIndexOf(":") + 1) : null, // "owner:branch" -> "branch"
     headOwner: head && head.includes(":") ? head.slice(0, head.lastIndexOf(":")) : null, // RPL-166 10차: the fork owner
     repo,
+    titleCheck: ghPrCreateTitle(args), // RPL-311
   };
+}
+
+// RPL-311: the `--title` of `gh pr create`, read independently of the head/repo parse above. `problem` is non-null when the
+// title cannot be trusted as written (missing, filled from commits/template/web, or produced by shell expansion).
+// Short options follow pflag: in a cluster such as `-dt "x"` the first value option takes the rest (or the next word).
+const GH_PR_CREATE_SHORT_VALUE = new Set(["t", "T", "b", "B", "H", "l", "a", "r", "m", "F", "R", "p"]);
+const GH_PR_CREATE_LONG_VALUE = new Set(["--title", "--template", "--body", "--base", "--head", "--label", "--assignee", "--reviewer", "--milestone", "--project", "--body-file", "--repo", "--recover"]);
+const GH_PR_CREATE_FILL_LONG = new Set(["--fill", "--fill-first", "--fill-verbose", "--web", "--template"]);
+function ghPrCreateTitle(args) {
+  let title = null;
+  let fill = null;
+  for (let k = 0; k < args.length; k += 1) {
+    const token = args[k];
+    if (token.startsWith("--")) {
+      const eq = token.indexOf("=");
+      const name = eq > 0 ? token.slice(0, eq) : token;
+      if (GH_PR_CREATE_FILL_LONG.has(name)) fill = name;
+      if (GH_PR_CREATE_LONG_VALUE.has(name)) {
+        let value = eq > 0 ? token.slice(eq + 1) : null;
+        if (value === null) { value = args[k + 1] ?? null; k += 1; }
+        if (name === "--title") title = value;
+      }
+      continue;
+    }
+    if (!/^-[A-Za-z]/u.test(token)) continue;
+    for (let c = 1; c < token.length; c += 1) {
+      const ch = token[c];
+      if (ch === "f" || ch === "w") fill = `-${ch}`;
+      if (!GH_PR_CREATE_SHORT_VALUE.has(ch)) continue;
+      let value = token.slice(c + 1);
+      if (value === "") { value = args[k + 1] ?? null; k += 1; }
+      if (ch === "T") fill = "-T";
+      if (ch === "t") title = value;
+      break;
+    }
+  }
+  return titleVerdict(title, fill);
+}
+
+// Shared by gh pr create and REST pulls. `fill` names an option that lets gh pick or complete the title itself.
+function titleVerdict(title, fill, extraProblem = null) {
+  if (extraProblem) return { title: null, problem: extraProblem };
+  if (fill) return { title: null, problem: `${fill} 옵션은 제목을 gh가 채우므로 제목의 RPL 키를 확인할 수 없음` };
+  if (title === null || title.trim() === "") return { title: null, problem: "PR 제목(--title)이 없어 RPL 키를 확인할 수 없음" };
+  if (title.includes(DYN) && !findRplKeys(title).size) return { title, problem: "PR 제목이 셸 변수·치환이라 RPL 키를 확인할 수 없음" };
+  return { title, problem: null };
 }
 
 // RPL-303: `gh api` options that take a separate value. -H is a header here, not --head.
@@ -377,7 +424,17 @@ function ghApiPrCreate(args) {
     head: head ? head.slice(head.lastIndexOf(":") + 1) : null,
     headOwner: head && head.includes(":") ? head.slice(0, head.lastIndexOf(":")) : null,
     repo: placeholder ? null : `${match[1]}/${match[2]}`,
+    titleCheck: restTitleCheck(fields, hasInput), // RPL-311
   };
+}
+
+// RPL-311: REST pulls title from `-f/-F title=<v>`. --input bodies, `-F title=@file|@-` and a missing title (`-F issue=<n>`
+// converts an issue to a PR and carries none) cannot be read, so they are unverifiable.
+function restTitleCheck(fields, hasInput) {
+  if (hasInput) return titleVerdict(null, null, "gh api 본문이 --input(파일·stdin)이라 PR 제목을 확인할 수 없음");
+  const field = fields.get("title");
+  if (field?.typed && field.value.startsWith("@")) return titleVerdict(null, null, "title 필드가 파일·stdin(@)이라 PR 제목을 확인할 수 없음");
+  return titleVerdict(field ? field.value : null, null);
 }
 
 // One event per git/gh invocation the command line runs (including nested shells and substitutions).
@@ -526,7 +583,7 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
     if (!create) return [{ program, action: null }];
     const { target } = parseGitGlobals([], cwd, env, cwdChanged);
     const repo = ghTargetRepo(create.repo, env);
-    return [{ program, action: "gh pr create", ...target, unverified: inheritedUnverified || target.unverified || repo.unverified || Boolean(create.unverified), reason: create.reason ?? repo.reason ?? target.reason, branches: [create.head || HEAD_REF], headOwner: create.headOwner, repo: repo.value }];
+    return [{ program, action: "gh pr create", ...target, unverified: inheritedUnverified || target.unverified || repo.unverified || Boolean(create.unverified), reason: create.reason ?? repo.reason ?? target.reason, branches: [create.head || HEAD_REF], headOwner: create.headOwner, repo: repo.value, createUnverified: Boolean(create.unverified), createReason: create.reason ?? null, titleCheck: create.titleCheck ?? null }];
   }
   if (SHELLS.has(program)) {
     const script = shellScript(args);
@@ -717,6 +774,26 @@ function optedIn(event, options) {
   return typeof options.optedIn === "boolean" ? options.optedIn : isJiraTrackingOptedIn(event?.cwd);
 }
 
+// RPL-311 (Owner decision 2026-12-07): Claude Code cloud sessions force branch names like `claude/<name>` and have no opt-in
+// marker, so there the PR *title* carries the Jira key. Cloud mode is `CLAUDE_CODE_REMOTE=true`, injectable as options.cloud.
+// Scope choice: cloud mode changes only PR-create events (gh pr create, REST pulls, GraphQL createPullRequest): each needs an
+// RPL key in the title, whether or not the marker exists, and ignores the branch name. Every other action (git push,
+// create_session, Jira create, dynamic `$CMD` events) keeps its marker-gated behavior, so a cloud checkout without the
+// marker never blocks `git push` of a forced `claude/*` branch.
+export function isCloudSession(options = {}) {
+  return typeof options.cloud === "boolean" ? options.cloud : process.env.CLAUDE_CODE_REMOTE === "true";
+}
+
+function cloudPrCreateDenial(target) {
+  const how = "`gh pr create --title \"... (RPL-123)\"` 처럼 제목에 RPL 키를 리터럴로 넣으세요 (REST는 `-f title=\"... (RPL-123)\"`)";
+  const problem = target.createUnverified ? target.createReason : (target.titleCheck?.problem ?? null);
+  if (problem) return deny(`클라우드 세션 PR 생성 차단 (RPL-311): ${problem}. ${how}. ${TICKET_CHOICE_HINT}`);
+  if (!findRplKeys(target.titleCheck?.title).size) {
+    return deny(`클라우드 세션에서는 PR 제목에 RPL 키가 있어야 PR 생성을 허용합니다 (RPL-311, 브랜치명은 검사하지 않음). ${how}. ${TICKET_CHOICE_HINT}`);
+  }
+  return null;
+}
+
 export function evaluatePreToolUse(event, options = {}) {
   const toolName = event?.tool_name;
   const input = event?.tool_input && typeof event.tool_input === "object" ? event.tool_input : {};
@@ -751,7 +828,13 @@ function evaluateBashCommand(event, input, options) {
   const command = String(input.command ?? "");
   const targets = guardedTargets(command, event?.cwd || process.cwd());
   const commandKeys = attributableCommandKeys(command, targets);
+  const cloud = isCloudSession(options);
   for (const target of targets) {
+    if (cloud && target.action === "gh pr create") {
+      const denial = cloudPrCreateDenial(target);
+      if (denial) return denial;
+      continue;
+    }
     // RPL-166 5차: a target the hook cannot resolve (shell-expanded or tilde values, GIT_* redirects, export/source of
     // GIT_DIR in the same line) is not verified, so the call is blocked rather than judged in a guessed repository.
     if (target.unverified) {

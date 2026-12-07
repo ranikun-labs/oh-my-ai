@@ -8,6 +8,10 @@ import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from
 import os from "node:os";
 import { evaluatePostToolUse, evaluatePreToolUse, jiraPreToolUsePayload, jiraPostToolUseFields, guardedActions, isJiraCreateTool, isAtlassianExecuteWriteTool, PRE_TOOL_USE_MATCHER, CREATE_SESSION_TOOL, OPT_IN_MARKER, isJiraTrackingOptedIn } from "./lib/jira-tracking-guard.mjs";
 
+// RPL-311: this process may run inside a cloud session (CLAUDE_CODE_REMOTE=true). Tests pick the mode through options.cloud,
+// and the CLI path below inherits this env, so clear it for determinism.
+delete process.env.CLAUDE_CODE_REMOTE;
+
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Connector server name is "Atlassian_MCP" here; the guard matches by server-name pattern, not by a UUID.
 const CREATE_JIRA_TOOL = "mcp__Atlassian_MCP__createJiraIssue";
@@ -710,4 +714,102 @@ elevenCheck("[11th continuation] git push split by backslash-newline is denied",
 assert.deepEqual(elevenFailures, [], `RPL-166 11th review repros:\n  ${elevenFailures.join("\n  ")}`);
 
 
-console.log(`passed: Jira tracking guard (${cases.length} PreToolUse cases, PostToolUse PR advisory, CLI hook path)`);
+// RPL-311: cloud sessions check the PR title for an RPL key (the platform forces `claude/*` branch names).
+const cloudUnmarked = { branch: "claude/affectionate-darwin-abc", optedIn: false, cloud: true };
+const cloudMarked = { ...cloudUnmarked, optedIn: true };
+const localKeyBranch = { branch: "feat/rpl-311-x", optedIn: true, cloud: false };
+const restPulls = fields => `gh api repos/ranikun-labs/oh-my-ai/pulls ${fields}`;
+const cloudCases = [
+  // label, command, options, expectBlock
+  ["[cloud] title without key denied", 'gh pr create --title "feat: no key" --body b', cloudUnmarked, true],
+  ["[cloud] title with key allowed on claude/* branch", 'gh pr create --title "feat: x (RPL-123)" --body b', cloudUnmarked, false],
+  ["[cloud] title with key allowed, marker present", 'gh pr create --title "feat: x (RPL-123)"', cloudMarked, false],
+  ["[cloud] title without key denied, marker present", 'gh pr create --title "feat: x"', cloudMarked, true],
+  ["[cloud] --title=value form", 'gh pr create --title="feat: x (RPL-123)"', cloudUnmarked, false],
+  ["[cloud] -t value form", 'gh pr create -t "x RPL-123"', cloudUnmarked, false],
+  ["[cloud] attached -tvalue form", "gh pr create -tRPL-123", cloudUnmarked, false],
+  ["[cloud] cluster -dt form", 'gh pr create -dt "x RPL-123"', cloudUnmarked, false],
+  ["[cloud] key only in body is not enough", 'gh pr create --title "x" --body "RPL-123"', cloudUnmarked, true],
+  ["[cloud] key only in head branch is not enough", 'gh pr create --title "x" --head rpl-123-x', cloudUnmarked, true],
+  ["[cloud] last --title wins (no key)", 'gh pr create --title "RPL-123" --title "x"', cloudUnmarked, true],
+  ["[cloud] gh pr new alias checked", 'gh pr new --title "x"', cloudUnmarked, true],
+  ["[cloud] -R other repo still checks title", 'gh -R o/r pr create --title x', cloudUnmarked, true],
+  ["[cloud] --fill denied even with key", 'gh pr create --fill --title "RPL-123"', cloudUnmarked, true],
+  ["[cloud] --fill-first denied", "gh pr create --fill-first", cloudUnmarked, true],
+  ["[cloud] --fill-verbose denied", "gh pr create --fill-verbose", cloudUnmarked, true],
+  ["[cloud] -f denied", 'gh pr create -f --title "RPL-123"', cloudUnmarked, true],
+  ["[cloud] --web denied", 'gh pr create --web --title "RPL-123"', cloudUnmarked, true],
+  ["[cloud] --template denied", 'gh pr create --template t.md --title "RPL-123"', cloudUnmarked, true],
+  ["[cloud] title missing denied", "gh pr create --body b", cloudUnmarked, true],
+  ["[cloud] --body-file only denied", "gh pr create --body-file b.md", cloudUnmarked, true],
+  ["[cloud] empty title denied", 'gh pr create --title ""', cloudUnmarked, true],
+  ["[cloud] title from variable denied", 'gh pr create --title "$T"', cloudUnmarked, true],
+  ["[cloud] title from substitution denied", 'gh pr create --title "$(git log -1 --format=%s)"', cloudUnmarked, true],
+  ["[cloud] literal key plus variable allowed", 'gh pr create --title "RPL-123 $T"', cloudUnmarked, false],
+  ["[cloud] single-quoted $ is literal text", "gh pr create --title 'RPL-123 costs $5'", cloudUnmarked, false],
+  ["[cloud] nested bash -c checked", `bash -c 'gh pr create --title "x"'`, cloudUnmarked, true],
+  ["[cloud] REST title with key allowed", restPulls('-f title="x (RPL-123)" -f head=claude/x -f base=master'), cloudUnmarked, false],
+  ["[cloud] REST title without key denied", restPulls('-f title="x" -f head=claude/x -f base=master'), cloudUnmarked, true],
+  ["[cloud] REST -F title with key allowed", restPulls('-F title="x RPL-123" -f head=claude/x'), cloudUnmarked, false],
+  ["[cloud] REST --raw-field form", restPulls('--raw-field title="x RPL-123"'), cloudUnmarked, false],
+  ["[cloud] REST --field= form", restPulls("--field=title='x RPL-123'"), cloudUnmarked, false],
+  ["[cloud] REST head key is not enough", restPulls('-f title=x -f head=rpl-123-x'), cloudUnmarked, true],
+  ["[cloud] REST title missing denied", restPulls("-f head=claude/x -f base=master"), cloudUnmarked, true],
+  ["[cloud] REST issue conversion denied", restPulls("-F issue=12 -f head=claude/x"), cloudUnmarked, true],
+  ["[cloud] REST -F title=@file denied", restPulls("-F title=@t.txt"), cloudUnmarked, true],
+  ["[cloud] REST -F title=@- denied", restPulls("-F title=@-"), cloudUnmarked, true],
+  ["[cloud] REST --input denied", restPulls("--input body.json"), cloudUnmarked, true],
+  ["[cloud] REST title from variable denied", restPulls('-f title="$T"'), cloudUnmarked, true],
+  ["[cloud] REST dynamic path denied", 'gh api "repos/$R/pulls" -f title="RPL-123"', cloudUnmarked, true],
+  ["[cloud] REST GET list is not a PR create", "gh api repos/ranikun-labs/oh-my-ai/pulls", cloudUnmarked, false],
+  ["[cloud] GraphQL createPullRequest denied even with key", `gh api graphql -f query='${gqlLiteral("claude/x").replace('title: "t"', 'title: "RPL-123"')}'`, cloudUnmarked, true],
+  ["[cloud] git push on claude/* branch not blocked (no marker)", "git push -u origin claude/x", cloudUnmarked, false],
+  ["[cloud] git push on claude/* branch keeps marker rule (marker)", "git push -u origin claude/x", cloudMarked, true],
+  ["[cloud] unrelated command allowed", "git status", cloudUnmarked, false],
+  ["[local] keyless branch push blocked", "git push -u origin feat/x", { branch: "feat/x", optedIn: true, cloud: false }, true],
+  ["[local] pr create keyless title allowed when head branch has key", 'gh pr create --title "x" --head feat/rpl-311-x', localKeyBranch, false],
+  ["[local] pr create keyless everything blocked", 'gh pr create --title "x"', { branch: "feat/x", optedIn: true, cloud: false }, true],
+  ["[local] not opted in stays silent (even keyless title)", 'gh pr create --title "x"', { branch: "claude/x", optedIn: false, cloud: false }, false],
+  ["[local] REST pulls keyless head blocked", restPulls("-f title=x -f head=claude/x"), { branch: "claude/x", optedIn: true, cloud: false }, true],
+  ["[local] GraphQL createPullRequest blocked", `gh api graphql -f query='${gqlLiteral("claude/x")}'`, { branch: "claude/x", optedIn: true, cloud: false }, true],
+];
+for (const [label, command, options, expectBlock] of cloudCases) {
+  assert.equal(denied(evaluatePreToolUse(bash(command), options)), expectBlock, `${label}: ${command}`);
+}
+// Denial reasons are actionable Korean text naming the title fix.
+for (const command of ['gh pr create --title "x"', "gh pr create --fill", restPulls("-f title=x")]) {
+  const reason = evaluatePreToolUse(bash(command), cloudUnmarked).hookSpecificOutput.permissionDecisionReason;
+  assert.match(reason, /RPL-311/u, command);
+  assert.match(reason, /--title "\.\.\. \(RPL-123\)"/u, command);
+}
+// Env detection: CLAUDE_CODE_REMOTE=true turns cloud mode on, anything else is local; options.cloud overrides the env.
+const withEnv = (value, fn) => {
+  const before = process.env.CLAUDE_CODE_REMOTE;
+  if (value === undefined) delete process.env.CLAUDE_CODE_REMOTE; else process.env.CLAUDE_CODE_REMOTE = value;
+  try { return fn(); } finally { if (before === undefined) delete process.env.CLAUDE_CODE_REMOTE; else process.env.CLAUDE_CODE_REMOTE = before; }
+};
+const unmarked = { branch: "claude/x", optedIn: false };
+assert.equal(denied(withEnv("true", () => evaluatePreToolUse(bash('gh pr create --title "x"'), unmarked))), true, "env true: keyless title denied without marker");
+assert.equal(denied(withEnv("true", () => evaluatePreToolUse(bash('gh pr create --title "x RPL-1"'), unmarked))), false, "env true: keyed title allowed");
+assert.equal(denied(withEnv("true", () => evaluatePreToolUse(bash("git push -u origin claude/x"), unmarked))), false, "env true: push not blocked without marker");
+for (const value of [undefined, "", "false", "1", "TRUE"]) {
+  assert.equal(denied(withEnv(value, () => evaluatePreToolUse(bash('gh pr create --title "x"'), unmarked))), false, `env ${JSON.stringify(value)}: local, not opted in, silent`);
+}
+assert.equal(denied(withEnv("true", () => evaluatePreToolUse(bash('gh pr create --title "x"'), { ...unmarked, cloud: false }))), false, "options.cloud=false overrides env true");
+// CLI path: the hook process sees CLAUDE_CODE_REMOTE and denies a keyless title in an unmarked checkout.
+{
+  const dir = mkdtempSync(path.join(os.tmpdir(), "rpl-311-cloud-"));
+  spawnSync("git", ["init", "-q", dir], { encoding: "utf8" });
+  const run = (envValue, command) => {
+    const env = { ...process.env };
+    if (envValue === undefined) delete env.CLAUDE_CODE_REMOTE; else env.CLAUDE_CODE_REMOTE = envValue;
+    const r = spawnSync(process.execPath, [path.join(root, "scripts/oh-my-ai.mjs"), "hook", "claude", "PreToolUse"], { input: JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd: dir }), encoding: "utf8", timeout: 10000, env });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  assert.match(run("true", 'gh pr create --title "x"'), /"permissionDecision":"deny"/u, "cloud CLI: keyless title denied");
+  assert.equal(run("true", 'gh pr create --title "x RPL-311"'), "", "cloud CLI: keyed title silent");
+  assert.equal(run(undefined, 'gh pr create --title "x"'), "", "local CLI: unmarked checkout stays silent");
+}
+
+console.log(`passed: Jira tracking guard (${cases.length} PreToolUse cases, ${cloudCases.length} cloud-title cases, PostToolUse PR advisory, CLI hook path)`);
