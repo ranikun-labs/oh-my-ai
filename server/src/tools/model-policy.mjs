@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   readPolicyFile, resolveExecutionPolicyPath, resolveModelSelection, selectDefault,
 } from "../../../scripts/lib/model-policy.mjs";
+import { schemaErrors } from "./json-schema-lite.mjs";
 
 export const TOOL_NAME = "model_policy";
 export const TOOL_SCHEMA_VERSION = 1;
@@ -17,65 +18,10 @@ export function loadToolContract() {
   return cachedContract;
 }
 
-// ---------- 최소 JSON Schema 검사기 (계약 파일이 쓰는 부분집합만) ----------
-// 오류 메시지에는 입력 값을 넣지 않는다 (경로와 규칙 이름만).
-const jsType = value => {
-  if (value === null) return "null";
-  if (Array.isArray(value)) return "array";
-  return typeof value;
-};
-
-function resolveRef(ref, root) {
-  if (!ref.startsWith("#/")) throw new Error(`unsupported $ref: ${ref}`);
-  return ref.slice(2).split("/").reduce((node, key) => node[key], root);
-}
-
-function check(value, schema, root, where, errors) {
-  if (schema.$ref !== undefined) return check(value, resolveRef(schema.$ref, root), root, where, errors);
-  if (schema.type !== undefined) {
-    const types = Array.isArray(schema.type) ? schema.type : [schema.type];
-    const actual = jsType(value);
-    const ok = types.some(t => t === actual || (t === "number" && actual === "number"));
-    if (!ok) { errors.push(`${where}: type`); return; }
-  }
-  if (schema.const !== undefined && value !== schema.const) errors.push(`${where}: const`);
-  if (schema.enum !== undefined && !schema.enum.includes(value)) errors.push(`${where}: enum`);
-  if (typeof value === "string") {
-    if (schema.minLength !== undefined && value.length < schema.minLength) errors.push(`${where}: minLength`);
-    if (schema.maxLength !== undefined && value.length > schema.maxLength) errors.push(`${where}: maxLength`);
-    if (schema.pattern !== undefined && !new RegExp(schema.pattern, "u").test(value)) errors.push(`${where}: pattern`);
-  }
-  if (schema.anyOf !== undefined) {
-    const hits = schema.anyOf.filter(s => collect(value, s, root, where).length === 0).length;
-    if (hits === 0) errors.push(`${where}: anyOf`);
-  }
-  if (jsType(value) === "object") {
-    const props = schema.properties ?? {};
-    for (const key of schema.required ?? []) {
-      if (!Object.prototype.hasOwnProperty.call(value, key)) errors.push(`${where}.${key}: required`);
-    }
-    if (schema.additionalProperties === false) {
-      for (const key of Object.keys(value)) if (!Object.prototype.hasOwnProperty.call(props, key)) errors.push(`${where}.${key}: additional`);
-    }
-    for (const [key, sub] of Object.entries(props)) {
-      if (Object.prototype.hasOwnProperty.call(value, key)) check(value[key], sub, root, `${where}.${key}`, errors);
-    }
-    if (schema.if !== undefined && collect(value, schema.if, root, where).length === 0) {
-      if (schema.then !== undefined) check(value, schema.then, root, where, errors);
-    }
-  }
-}
-
-function collect(value, schema, root, where) {
-  const errors = [];
-  check(value, schema, root, where, errors);
-  return errors;
-}
-
 /** 입력 검사. 반환: 오류 문자열 배열 (빈 배열이면 통과). */
 export function validateToolInput(args) {
   const contract = loadToolContract();
-  return collect(args, contract.input, contract.input, "input");
+  return schemaErrors(args, contract.input, contract.input, "input");
 }
 
 // ---------- 판정 ----------
@@ -137,5 +83,5 @@ export function toToolOutput(decision, args, fallbackPolicyVersion) {
 
 export function outputErrors(output) {
   const contract = loadToolContract();
-  return collect(output, contract.output, contract.output, "output");
+  return schemaErrors(output, contract.output, contract.output, "output");
 }
