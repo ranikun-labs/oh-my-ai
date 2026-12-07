@@ -602,6 +602,7 @@ const ownerPendingLine = "Owner Gate: PENDING — Source Merge 승인은 별도�
 assert.equal(validateF1Report(validReport.replace(ownerPendingLine, "Owner Gate: 승인됨(APPROVED) — https://example.invalid/approval")).valid, true, "plain APPROVED with URL must pass");
 assert.equal(validateF1Report(validReport.replace(ownerPendingLine, "Owner Gate: **승인됨(APPROVED)** — https://example.invalid/approval")).valid, true, "bold plain APPROVED with URL must pass");
 expectInvalid("plain APPROVED without evidence", validReport.replace(ownerPendingLine, "Owner Gate: 승인됨(APPROVED) — owner approved"), "linked issue, comment, or approval URL");
+expectInvalid("Owner Gate APPROVED rejects RPL-0 as evidence", validReport.replace(ownerPendingLine, "Owner Gate: APPROVED — RPL-0"), "linked issue, comment, or approval URL");
 expectInvalid("plain APPROVED without detail", validReport.replace(ownerPendingLine, "Owner Gate: 승인됨(APPROVED)"), "Owner Gate APPROVED requires an approval evidence reference");
 const urlEvidenceCases = [
   ["CI PASS", /CI: NOT_RUN[^\n]*/, "CI: PASS — ", "CI PASS requires a run URL"],

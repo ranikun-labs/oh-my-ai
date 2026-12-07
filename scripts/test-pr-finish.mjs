@@ -17,7 +17,7 @@ function fake({ prs, runs, statuses = [[]] }) {
     const path = args[args.length - 1];
     if (args[1] === "-X") return JSON.stringify({ merged: true, sha: "c".repeat(40) });
     if (path.endsWith(`/pulls/7`)) return JSON.stringify(pick(prs, pi++));
-    if (path.includes("/check-runs")) return JSON.stringify({ check_runs: pick(runs, ri++) });
+    if (path.includes("/check-runs")) { const cr = pick(runs, ri++); return JSON.stringify({ total_count: cr.length, check_runs: cr }); }
     if (path.endsWith("/status")) return JSON.stringify({ statuses: pick(statuses, si++) });
     throw new Error(`unexpected ${args}`);
   };
@@ -168,6 +168,24 @@ await t("total_count와 읽은 개수가 다르면 병합하지 않는다", asyn
   const r = await finishPr(base, f);
   assert.equal(r.stopped_reason, "api_error");
   assert.equal(merges(f).length, 0);
+});
+
+await t("total_count가 유한한 숫자가 아니면 병합하지 않는다", async () => {
+  for (const bad of ["omit", null, "1", NaN, Infinity]) {
+    const f = pagedFake(many(1), bad);
+    if (bad === "omit") {
+      const inner = f.gh;
+      f.gh = (args) => {
+        const out = inner(args);
+        const o = JSON.parse(out);
+        if ("total_count" in o) delete o.total_count;
+        return JSON.stringify(o);
+      };
+    }
+    const r = await finishPr(base, f);
+    assert.equal(r.stopped_reason, "api_error", String(bad));
+    assert.equal(merges(f).length, 0);
+  }
 });
 
 await t("combined status가 pending이면 대기, failure면 중단", async () => {

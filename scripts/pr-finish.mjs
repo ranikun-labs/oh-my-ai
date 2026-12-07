@@ -103,7 +103,11 @@ export async function finishPr(opts, deps = {}) {
       let totalCount = null;
       for (let page = 1; page <= MAX_PAGES; page++) {
         const cr = getJson(`repos/${repo}/commits/${sha}/check-runs?per_page=100&page=${page}`);
-        totalCount = cr.total_count ?? (cr.check_runs ?? []).length;
+        // fail-closed: total_count가 유한한 숫자가 아니면 전체 체크 수를 알 수 없으므로 병합하지 않는다.
+        if (typeof cr.total_count !== "number" || !Number.isFinite(cr.total_count)) {
+          throw new Stop("api_error", "check-runs total_count가 유한한 숫자가 아닙니다");
+        }
+        totalCount = cr.total_count;
         const got = cr.check_runs ?? [];
         runs.push(...got);
         if (runs.length >= totalCount || got.length === 0) break;

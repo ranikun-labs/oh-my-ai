@@ -66,6 +66,8 @@ const cases = [
   ["로그인 API 만들어 주실래요?", true],
   ["로그인 API 만들어 주실 수 있나요?", true],
   ["RPL-113 진행하지 마", false],
+  ["RPL-0 진행시켜", false],
+  ["RPL-0123 진행시켜", false],
   ["로그인 API 기능 만들지 말고 OAuth 오류 수정해줘", true],
   ["RPL-113 진행시키지 말고 Finance API 오류 수정해줘", true],
   ["로그인 API 기능 만들어줘, 다른 건 만들지 마", true],

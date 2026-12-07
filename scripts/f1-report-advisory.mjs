@@ -956,7 +956,7 @@ function splitSections(markdown, statusEvidenceOnly = false, linkReferences) {
 function isReferenceOnly(value) {
   const remainder = String(value)
     .replace(/https?:\/\/\S+/giu, " ")
-    .replace(/\bRPL-\d+\b/giu, " ")
+    .replace(/\bRPL-[1-9][0-9]*\b/giu, " ")
     .replace(/\bPR\s*#?\s*\d+\b/giu, " ")
     .replace(/\b[a-f0-9]{7,40}\b/giu, " ")
     .replace(/\b(?:jira|issue|commit|sha(?:1|256)?|hash|url|link)\b/giu, " ")
@@ -1425,7 +1425,7 @@ function validateF1Report(markdown, options = {}) {
     if (label === "Owner Gate" && status === "APPROVED" && detail.length === 0) {
       errors.push("Owner Gate APPROVED requires an approval evidence reference");
     }
-    if (label === "Owner Gate" && status === "APPROVED" && !hasEvidenceUrl && !/(?:\bRPL-\d+\b|comment\s*#\d+)/i.test(detail)) {
+    if (label === "Owner Gate" && status === "APPROVED" && !hasEvidenceUrl && !/(?:\bRPL-[1-9][0-9]*\b|comment\s*#\d+)/i.test(detail)) {
       errors.push("Owner Gate APPROVED requires a linked issue, comment, or approval URL");
     }
     if (label === "Independent Review" && status === "PASS") {
