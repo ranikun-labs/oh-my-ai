@@ -254,8 +254,8 @@ export function buildManifest(rootInput) {
     d.superseded_by.sort();
     const recorded = d._recorded_superseded_by;
     delete d._recorded_superseded_by;
-    // 문서에 적힌 superseded_by 는 비어 있지 않을 때만 계산값과 비교한다(빈 배열은 "미기록"과 같다).
-    if (recorded && recorded.length > 0 && recorded.join("\0") !== d.superseded_by.join("\0")) {
+    // 머리말에 superseded_by 키가 있으면(빈 [] 포함) 계산값과 같아야 한다. 키가 없을 때(null)만 비교하지 않는다.
+    if (recorded !== null && recorded.join("\0") !== d.superseded_by.join("\0")) {
       errors.push(`${d.path}: recorded superseded_by [${recorded.join(", ")}] != computed [${d.superseded_by.join(", ")}]`);
     }
   }
