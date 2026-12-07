@@ -1,6 +1,6 @@
 ---
 name: agent-review
-description: Claude Code에서 고정 HEAD PR 또는 patch를 별도 서브에이전트(independent-reviewer)로 독립 검수(R1 또는 Delta)할 때 쓴다. Codex 독립 검수를 쓸 수 없을 때의 Claude 대체 경로다. 명시 호출(/agent-review)과 AI 제안으로만 실행한다. 질문·설명·단순 조회에는 쓰지 않는다.
+description: Claude Code에서 고정 HEAD PR 또는 patch를 별도 서브에이전트(independent-reviewer)로 독립 검수(첫 검수 R1 또는 Delta 재검수)할 때 쓴다. Codex 독립 검수를 쓸 수 없을 때의 Claude 대체 경로다. 명시 호출(/agent-review)과 AI 제안으로만 실행한다. 질문·설명·단순 조회에는 쓰지 않는다.
 metadata:
   source: born-here
   summary: Codex 없이 Claude 서브에이전트(independent-reviewer)로 고정 HEAD 독립 검수를 senior 기준에 맞춰 디스패치하고 결과를 받는다
@@ -12,21 +12,22 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
 이 Skill은 **디스패치 전략**만 소유한다. 누가 띄우는지, 프롬프트를 어떻게 만드는지, 결과를 어떻게 받는지다.
 
 ## 경계 (정본 참조, 복사 금지)
-- 검수 기준(R1·Delta 정의, 심각도, MAJOR 4유형, Delta 판정, 재검수 범위)은 `skills/senior/SKILL.md`가 정본이다. 여기나 템플릿에 기준을 다시 쓰지 않고 참조만 한다.
-- merge 판단(저위험 병합, RPL-290)은 `skills/dev-main-flow/SKILL.md`의 Review·Merge 계약과 `instructions/harness.md`의 "저위험 병합"이 정본이다. 이 Skill은 병합을 판단하거나 실행하지 않는다.
+- 검수 기준은 `skills/senior/SKILL.md`가 정본이다. 여기서 "R1"은 첫 검수(senior Review 모드)를 뜻한다. 심각도, MAJOR 4유형, Finding 판정(CLOSED / OPEN / UNKNOWN), 재검수 범위가 senior 소관이다.
+- 판정 어휘(`MERGE_READY` / `CHANGES_REQUIRED` / `BLOCKED`)와 저위험 병합 조건(RPL-290)은 `instructions/harness.md`의 "저위험 병합" 절과 `skills/dev-main-flow/SKILL.md`의 Review·Merge 계약이 정본이다. 이 Skill은 병합을 판단하거나 실행하지 않는다.
+- 여기나 템플릿에 기준을 다시 쓰지 않고 참조만 한다.
 
 ## 언제
 - Writer 결과가 고정 HEAD(전체 SHA)이고 필수 CI가 그 HEAD에서 통과했을 때.
 - Codex 독립 검수를 쓸 수 없는 경로의 대체다. Codex 검수가 가능하면 기존 경로를 우선한다.
-- 사소한 문서 PR은 R1 1회로 끝낸다.
+- 사소한 문서 PR은 첫 검수 1회로 끝낸다.
 
 ## Main 절차
 1. HEAD 고정: `gh api repos/<owner>/<repo>/pulls/<n>`로 `head.sha`(전체 SHA)와 `base.sha`·`base.ref`를 읽고, `gh api repos/<owner>/<repo>/commits/<sha>/check-runs`로 CI를 읽는다. Writer가 보고한 SHA와 다르면 디스패치하지 않고 BLOCKED로 보고한다.
-2. 프롬프트 작성: `references/review-prompt-template.md`의 R1 또는 Delta 템플릿에 자리표시자를 채운다. 건네기 전 `senior` Prompt Preflight를 1회 실행하고 `Preflight: senior 1회 완료` 줄을 남긴다.
+2. 프롬프트 작성: `references/review-prompt-template.md`의 첫 검수 또는 Delta 템플릿에 자리표시자를 채운다. 건네기 전 `senior` Prompt Preflight를 1회 실행하고 `Preflight: senior 1회 완료` 줄을 남긴다.
 3. 디스패치: `independent-reviewer` 에이전트를 백그라운드로 띄운다. PR이 여러 개면 PR당 1개씩 병렬로 띄운다. 같은 HEAD에 대해 중복 디스패치하지 않는다.
-4. 결과 수신: 결과가 2개 이상이면 `batch-report`(final)로 한 장에 종합한다. 1개면 F1 형식으로 보고한다. Reviewer가 낸 판정·Finding·미확인 항목을 바꾸지 않는다.
+4. 결과 수신: 결과가 2개 이상이면 `batch-report`(final)로 한 장에 종합한다. 1개면 F1 형식으로 보고한다. Reviewer가 낸 판정·위험 등급·Finding·미확인 항목을 바꾸지 않는다.
 5. Finding 처리: Finding은 같은 Writer에게 돌려보낸다. Reviewer는 고치지 않는다. 수정 후 HEAD가 바뀌면 바뀐 범위만 Delta로 1회 디스패치한다.
-6. merge: 판단은 `dev-main-flow` 계약에 맡긴다. 이 Skill의 결과는 입력일 뿐 병합 권한이 아니다.
+6. merge: 판단은 `harness.md` 저위험 병합 절과 `dev-main-flow` 계약에 맡긴다. 이 Skill의 결과는 입력일 뿐 병합 권한이 아니다.
 
 ## 검수 프롬프트 필수 요소
 템플릿에 이미 들어 있으며, 빠뜨리면 디스패치하지 않는다.
@@ -34,19 +35,20 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
 - 역할, 병렬 분할, 테스트 1회, 시간 제한.
 - 읽기 전용 범위: `git fetch`, `git diff`, `git show`, `git log`, `gh api` GET만. 체크아웃으로 작업 트리를 바꾸거나 커밋·push·코멘트·merge·쓰기 메서드를 쓰지 않는다.
 - HEAD 전체 SHA 고정. 실제 HEAD가 다르면 BLOCKED.
-- 모드: R1, 또는 Delta R<n>(이전 HEAD와 이전 Finding 목록 포함).
+- 모드: 첫 검수(R1), 또는 Delta R<n>(이전 HEAD와 이전 Finding 목록 포함).
+- 판정 줄: `MERGE_READY` / `CHANGES_REQUIRED` / `BLOCKED` 중 하나와, `위험 등급: 저위험/고위험` (`harness.md` 고위험 목록 기준, 애매하면 고위험).
 - Writer 주장은 믿지 않고 diff로 확인한다.
-- 출력 순서: 판정 → (Delta) Finding별 CLOSED/OPEN/UNKNOWN 표 → 신규 Findings(심각도·파일:줄·문제·반례·수정안) → 통합표(PR | HEAD | 판정 | MAJOR | MINOR | 미확인).
+- 출력 순서: 판정·위험 등급 → (Delta) Finding별 CLOSED/OPEN/UNKNOWN 표 → 신규 Findings(심각도·파일:줄·문제·반례·수정안) → 통합표(PR | HEAD | 판정 | 위험 등급 | MAJOR | MINOR | 미확인).
 
 ## 독립성
-- 별도 서브에이전트 컨텍스트에서 고정 HEAD를 직접 읽은 검수만 독립 검수로 센다.
-- 판단 근거: 서브에이전트는 Writer의 대화 이력 없이 소스와 diff만 읽으므로 Writer 자기 점검과 구분된다. 같은 Claude 모델 계열이라 공통 편향이 남는다. 이 한계 때문에 Codex 검수나 사람 검수를 대체하지 않는다. 고위험 변경에서는 독립 근거로 충분하지 않다고 보고 `dev-main-flow`의 고위험 게이트를 그대로 적용한다.
-- Main 자기 점검과 Writer 자기 점검은 독립 검수가 아니다.
+- 별도 서브에이전트 컨텍스트에서 고정 HEAD를 직접 읽은 검수만 독립 검수로 센다. Main 자기 점검과 Writer 자기 점검은 독립 검수가 아니다.
+- 판단 근거: 서브에이전트는 Writer의 대화 이력 없이 소스와 diff만 읽으므로 Writer 자기 점검과 구분된다. 같은 Claude 모델 계열이라 공통 편향이 남는다.
+- agent-review 결과는 `harness.md` 저위험 병합 절의 독립 Reviewer 판정으로 인정한다. 고위험 변경은 기존 게이트대로 Owner 명시 승인이 필요하며, agent-review 판정은 그 입력일 뿐 승인을 대신하지 않는다. 같은 모델 계열 편향이 우려되는 고위험 변경은 Owner가 Codex·사람 검수 추가를 요구할 수 있다.
 
 ## 비용
 - Delta는 바뀐 범위와 이번 변경의 회귀만 본다(범위 규칙은 `senior` 정본).
 - 같은 HEAD 재검수 금지.
-- 사소한 문서 PR은 R1 1회.
+- 사소한 문서 PR은 첫 검수 1회.
 
 ## 한계
 - 읽기 전용은 지시 수준의 통제다. Reviewer는 git fetch와 gh api GET을 위해 Bash가 필요해서 도구 목록만으로 쓰기를 막을 수 없다. `disallowedTools`로 Write·Edit·NotebookEdit를 막고, Bash를 통한 쓰기 금지는 에이전트 지시와 이 Skill의 프롬프트에 의존한다.

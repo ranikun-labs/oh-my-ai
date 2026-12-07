@@ -1,13 +1,15 @@
 # 검수 프롬프트 템플릿
 
 이 파일은 `independent-reviewer`에 넘길 프롬프트 본문이다. Main이 자리표시자를 채우고, 건네기 전 `senior` Prompt Preflight를 1회 거친다.
-기준(R1·Delta 정의, 심각도, MAJOR 4유형, 판정 규칙)은 `skills/senior/SKILL.md`가 정본이다. 이 템플릿은 기준을 복사하지 않고 참조만 한다.
+"R1"은 첫 검수(senior Review 모드)를 뜻한다.
+기준(R1·Delta 정의, 심각도, MAJOR 4유형, Finding 판정 CLOSED/OPEN/UNKNOWN, 재검수 범위)은 `skills/senior/SKILL.md`가 정본이다.
+판정 어휘(`MERGE_READY` / `CHANGES_REQUIRED` / `BLOCKED`)와 저위험 병합 조건은 `instructions/harness.md` 저위험 병합 절과 `skills/dev-main-flow/SKILL.md`가 정본이다. 이 템플릿은 기준을 복사하지 않고 참조만 한다.
 
 자리표시자: `{PR}` `{HEAD}` `{BASE}` `{PREV_HEAD}` `{PREV_FINDINGS}` `{CHECKS}` `{PREFLIGHT_SUMMARY}` `{SCOPE}`
 
 ---
 
-## R1 (첫 검수)
+## R1 (첫 검수, senior Review 모드)
 
 Preflight: senior 1회 완료
 {PREFLIGHT_SUMMARY}
@@ -34,9 +36,10 @@ Preflight: senior 1회 완료
 검수 기준: `skills/senior/SKILL.md`의 Review 모드와 심각도·Finding 처리 규칙을 따른다. MAJOR는 그 정본의 4유형에 해당할 때만 쓴다.
 
 출력 순서
-1. 판정 (PASS / CHANGES_REQUIRED / BLOCKED, 근거 한 줄)
-2. 신규 Findings: 심각도, 파일:줄, 문제, 반례, 수정안
-3. 통합표: PR | HEAD | 판정 | MAJOR | MINOR | 미확인
+1. 판정: `MERGE_READY` / `CHANGES_REQUIRED` / `BLOCKED` 중 하나와 근거 한 줄.
+2. 위험 등급: `저위험` 또는 `고위험` (`harness.md` 고위험 목록 기준, 애매하면 고위험).
+3. 신규 Findings: 심각도, 파일:줄, 문제, 반례, 수정안
+4. 통합표: PR | HEAD | 판정 | 위험 등급 | MAJOR | MINOR | 미확인
 
 ---
 
@@ -61,12 +64,13 @@ Preflight: senior 1회 완료
 이전 Finding 목록 (이전 HEAD 기준)
 {PREV_FINDINGS}
 
-읽기 전용 규칙과 HEAD 불일치 처리는 R1과 같다.
+읽기 전용 규칙과 HEAD 불일치 처리는 첫 검수(R1)와 같다.
 
 검수 범위: `skills/senior/SKILL.md`의 Delta Closure 기준을 따른다. 이전 Finding별 종결 여부와, 이번 변경이 일으키거나 노출하는 회귀만 본다.
 
 출력 순서
-1. 판정 (PASS / CHANGES_REQUIRED / BLOCKED, 근거 한 줄)
-2. Finding별 표: ID | 이전 심각도 | 판정(CLOSED / OPEN / UNKNOWN) | 근거(파일:줄)
-3. 신규 Findings: 심각도, 파일:줄, 문제, 반례, 수정안
-4. 통합표: PR | HEAD | 판정 | MAJOR | MINOR | 미확인
+1. 판정: `MERGE_READY` / `CHANGES_REQUIRED` / `BLOCKED` 중 하나와 근거 한 줄.
+2. 위험 등급: `저위험` 또는 `고위험` (`harness.md` 고위험 목록 기준, 애매하면 고위험).
+3. Finding별 표: ID | 이전 심각도 | 판정(CLOSED / OPEN / UNKNOWN) | 근거(파일:줄)
+4. 신규 Findings: 심각도, 파일:줄, 문제, 반례, 수정안
+5. 통합표: PR | HEAD | 판정 | 위험 등급 | MAJOR | MINOR | 미확인
