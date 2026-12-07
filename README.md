@@ -694,6 +694,7 @@ fi
 
 - 링크·상태: `make doctor` 출력에서 `linked`/`managed`/`ok` 항목과 `hook activation` 줄을 확인한다.
 - Skill 목록: `node scripts/lib/skill-discovery.mjs --list --format names --root "$PWD"`가 Core Skill(`dev-main-flow`, `f1`, `senior`, `project-context`, `handoff-prompt` 등)을 출력하는지 본다. 세션의 설치 Skill 목록에도 같은 이름이 보여야 한다.
+- 한국어 보고 가드(RPL-337): Claude `Stop` 훅이 마지막 응답이 영어 위주(영문 200자 이상, 한글 비율 30% 미만)면 한 번 한국어로 다시 쓰게 한다. 코드·경로·URL·식별자는 세지 않는다. 끄기: `HARNESS_REPORT_LANG=any`. 오류는 통과(fail-open)한다.
 - 훅 동작: 새 세션에서 Core Skill 하나를 명시 호출한 뒤 `harness-event report`(`~/.local/bin/harness-event`)에 해당 Skill 기록이 남는지 본다. 기록되면 PostToolUse 훅이 동작한 것이다. 기록이 없으면 훅 미연결로 보고한다.
 - 통과 기준: `make doctor-strict` 종료 코드 0, Skill 목록 확인, 훅 기록 확인. 세 가지 중 하나라도 확인하지 못하면 "미검증"으로 남긴다.
 
