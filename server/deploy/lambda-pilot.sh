@@ -176,10 +176,17 @@ url_exists() { exists_by aws_cli lambda get-function-url-config --function-name 
 role_exists() { exists_by aws_cli iam get-role --role-name "$ROLE"; }
 budget_exists() { exists_by aws_budgets describe-budget --account-id "$ACCOUNT" --budget-name "$1"; }
 
+# 명령 치환 안의 aws_probe 중단은 부모 셸을 멈추지 않는다. 그래서 rc를 받아 부모에서 판단한다.
+# if 조건 안에서는 set -e가 꺼지므로, 여기서 빠뜨리면 조회 실패가 '없음'으로 바뀐다.
 log_group_exists() {
-  local found
+  local found rc=0
   found="$(aws_probe aws_cli logs describe-log-groups --log-group-name-prefix "$LOG_GROUP" \
-    --query "logGroups[?logGroupName=='$LOG_GROUP'].logGroupName" --output text)"
+    --query "logGroups[?logGroupName=='$LOG_GROUP'].logGroupName" --output text)" || rc=$?
+  case "$rc" in
+    0) ;;
+    3) return 1 ;;
+    *) die "로그 그룹을 조회하지 못했습니다. 아무것도 바꾸지 않았습니다." ;;
+  esac
   [ -n "$found" ] && [ "$found" != "None" ]
 }
 
@@ -575,7 +582,8 @@ cmd_status() {
   fi
   if log_group_exists; then
     retention="$(aws_probe aws_cli logs describe-log-groups --log-group-name-prefix "$LOG_GROUP" \
-      --query "logGroups[?logGroupName=='$LOG_GROUP'].retentionInDays" --output text)"
+      --query "logGroups[?logGroupName=='$LOG_GROUP'].retentionInDays" --output text)" \
+      || die "로그 보관 기간을 읽지 못했습니다."
     log "로그 보관 기간(일): $retention"
   else
     log "로그 그룹: 없음"
