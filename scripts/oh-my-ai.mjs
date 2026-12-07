@@ -23,6 +23,7 @@ import { formatWorkStateObservationView } from "./lib/work-state-observation-vie
 import { formatWorkTree } from "./lib/work-tree-view.mjs";
 import { jiraObservations } from "./lib/jira-observations.mjs";
 import { FACADE_COMMANDS, runFacade } from "./lib/oh-my-ai-facade.mjs";
+import { runUsageCommand } from "./lib/claude-session-usage.mjs";
 import { buildPreloadBlock, loadContextConfig } from "./lib/oh-my-ai-context.mjs";
 import { JIRA_GUARD_FAILURE_ERROR_CODE, jiraPostToolUseFields, jiraPreToolUsePayload } from "./lib/jira-tracking-guard.mjs";
 
@@ -42,10 +43,17 @@ if (command === "hook") {
   runJiraTicket(args.slice(1));
 } else if (command === "work-view") {
   runWorkView(args.slice(1));
+} else if (command === "usage") {
+  process.exit(runUsage(args.slice(1)));
 } else if (FACADE_COMMANDS.includes(command)) {
   process.exit(runFacade(command, args.slice(1), { repoRoot: findRepoRoot(), env: process.env }));
 } else {
   usage(command ? `unknown command: ${command}` : "");
+}
+
+// usage today: Claude 세션 JSONL 기반 부분 합계(Codex 미포함). 반환값은 종료 코드.
+function runUsage(args) {
+  return runUsageCommand(args, { env: process.env, stdout: process.stdout, stderr: process.stderr });
 }
 
 function runJiraTicket(args) {
@@ -621,6 +629,7 @@ function usage(error) {
   process.stderr.write("       oh-my-ai work-start -- <task>\n");
   process.stderr.write("       oh-my-ai jira-ticket --json <runtime-protocol-json>\n");
   process.stderr.write("       oh-my-ai work-view --stdin-json [--relations|--jira-observations]\n");
+  process.stderr.write("       oh-my-ai usage today [--group-by model] [--json] [--root <dir>]\n");
   process.stderr.write("       oh-my-ai install   (doctor → install-shared → install-dev-main-flow; 충돌 시 중단)\n");
   process.stderr.write("       oh-my-ai update    (clean + tracking branch → git pull --ff-only → install)\n");
   process.exit(error ? 2 : 0);
