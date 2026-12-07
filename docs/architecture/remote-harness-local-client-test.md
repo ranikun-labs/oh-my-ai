@@ -401,3 +401,56 @@ Codex TUI 안에서 `/mcp`로 목록을 보는 방법은 (공식 문서로 확�
 ## 부록: 람다 파일럿 배포 (별도 문서)
 
 함수 URL로 올리는 절차(준비, 배포, verify, 긴급 중지, 비용 주의)는 `docs/architecture/remote-harness-lambda-pilot-runbook.md`를 따른다. 이 문서의 로컬 시험과 별개다. 배포는 Owner 승인 사항이며 아직 실행하지 않았다 (NOT_RUN).
+
+## 13. 배포 후 (AWS Lambda Function URL, 시범)
+
+이 절은 `server/deploy/lambda-pilot.sh deploy`로 시범 서버를 올린 뒤의 연결 절차다. 배포 명령과 긴급 정지 절차는 `server/deploy/README.md`에 있다.
+상태: 이 절의 명령은 아직 실제 계정에서 실행하지 않았다 (NOT_RUN). 실행 결과는 Main 검수 뒤에 기록한다.
+
+### 13-1. 주소를 Function URL로 바꾼다
+
+- 로컬 주소 `http://127.0.0.1:8787/mcp` 대신 배포 결과의 Function URL을 쓴다. 형식은 `https://<호스트>/mcp`다.
+- 호스트는 AWS가 정한다. 주소를 문서나 저장소에 적지 않는다.
+- 이 URL은 공개 주소다. 토큰 없이는 401이다(13-3).
+
+### 13-2. 토큰 파일을 만든다
+
+```bash
+server/deploy/lambda-pilot.sh fetch-token --account <계정 ID> --region ap-northeast-2
+```
+
+- `~/.config/remote-harness/pilot-token`에 권한 600으로 저장된다. stdout에는 아무것도 나오지 않는다.
+- 셸 변수로 옮기지 않아도 된다. 아래처럼 파일 내용을 바로 헤더에 넣는다.
+
+### 13-3. 토큰 없이 호출하면 401인지 확인한다
+
+```bash
+curl -i -X POST "https://<호스트>/mcp" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+```
+
+- 기대 결과: 상태 코드 `401`, `WWW-Authenticate: Bearer realm="oh-my-ai"`, 본문 오류 코드 -32001.
+- 403이 나오면 서버 코드가 아니라 AWS가 막은 것이다. 공개 호출 권한이 부족할 수 있다 (`server/deploy/README.md`의 UNKNOWN 항목). 이 경우 Main에 보고하고 진행하지 않는다.
+- 500이 나오면 허용 호스트가 비어 있거나 설정이 잘못된 것이다. `status`로 확인한다.
+
+### 13-4. 토큰을 넣고 도구 목록을 본다
+
+```bash
+curl -i -X POST "https://<호스트>/mcp" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H "Authorization: Bearer $(cat ~/.config/remote-harness/pilot-token)" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+```
+
+- 기대 결과: 상태 코드 `200`, 도구 2개(`model_policy`, `tech_hive_check_draft`).
+- 응답 헤더와 본문을 기록할 때 `Authorization` 줄은 가리고 적는다.
+- 로컬 클라이언트 등록(5절, 6절)은 주소만 바꿔 같은 절차로 한다. 등록에 쓰는 토큰은 값을 직접 넣지 않고 파일에서 읽는다.
+
+### 13-5. 정리
+
+- 시험이 끝나면 9절 정리를 먼저 하고, 그다음 `server/deploy/README.md`의 긴급 정지 절차(stop → delete-url → destroy)를 따른다.
+- 정지 뒤에는 `status`로 동시 실행 0, URL 없음을 확인한다.
+- 비용은 `status`의 Budgets 항목으로 확인한다. 알림은 실시간이 아니다.
