@@ -20,7 +20,8 @@
       "mcp__Atlassian_MCP__getJiraIssue",
       "mcp__Atlassian_MCP__createJiraIssue",
       "mcp__Atlassian_MCP__editJiraIssue",
-      "mcp__Atlassian_MCP__addOrEditJiraIssueComment"
+      "mcp__Atlassian_MCP__addOrEditJiraIssueComment",
+      "Bash(gh api -X PUT repos/ranikun-labs/oh-my-ai/pulls/*/merge -f merge_method=rebase -f sha=*)"
     ],
     "deny": [
       "Bash(git push --force origin *)",
@@ -33,8 +34,7 @@
       "Bash(git push origin main*)",
       "Bash(git push *:master*)",
       "Bash(git push *:main*)",
-      "Bash(git push origin +*)",
-      "Bash(gh api -X PUT repos/ranikun-labs/oh-my-ai/pulls/*/merge*)"
+      "Bash(git push origin +*)"
     ]
   },
   "hooks": {
