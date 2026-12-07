@@ -52,6 +52,7 @@
     - 위험 등급은 독립 Reviewer가 고정 HEAD 검수 결과에 명시한 것만 인정한다. Writer·Main의 자기 판정은 인정하지 않는다. 고위험 목록 해당 여부가 애매하면 고위험으로 본다.
     - 독립 Reviewer의 고정 HEAD 판정이 MERGE_READY이고, 같은 HEAD에서 필수 체크가 모두 성공하고 저장소 규칙을 충족한다.
     - 병합 방식이 rebase merge다.
+    - API로 병합할 때는 `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/merge`에 `merge_method=rebase`와 `sha=<검수 고정 HEAD 전체 SHA>`를 항상 함께 넘긴다. `merge_method`를 생략하면 GitHub 기본값인 merge commit이 생긴다.
     - 저위험 변경이다. 아래 고위험 목록에 해당하면 저위험이 아니다.
     - 고위험(보안·권한·인증, DB 마이그레이션, 운영·배포 설정, main 승격, 보호 규칙 파일, 배포 순서 의존, 승인·권한 경계를 바꾸는 하네스 변경, CI·필수 체크 워크플로·계약 테스트 변경)은 계속 Owner 확인을 받는다.
 - 여러 하위 세션을 조정할 때는 (a) 위임은 이미 승인된 범위 안에서만 하고, (b) `batch-report`는 `final` 모드로 최종 종합 때 한 번만 쓴다. `start`와 필수 `checkpoint`는 `skills/adaptive-goal-closure/SKILL.md`의 병렬 결과 보고 절을 따른다. 즉시 보고 대상은 `docs/harness/batch-report-composition.md`의 즉시 보고 경계를 따르며 묶음을 기다리지 않는다.
