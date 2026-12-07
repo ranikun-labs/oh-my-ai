@@ -259,6 +259,96 @@ test("table status without an English first word: unmapped warning and status_ra
   assert.equal(d.status_raw, "승인됨");
 });
 
+// RPL-318: 범위 필드(superseded_scope·remaining_valid_scope). 문자열은 [문자열], 목록은 목록, 키 없으면 생략.
+test("scope fields: string becomes one-item list, list stays list, table cell is read, missing key omitted", () => {
+  const dir = fixture("scope-fields", {
+    "adr/ADR-0010-str.md": "---\nid: ADR-0010\ntype: adr\nstatus: superseded\nsuperseded_scope: 결제 승인 경로\nremaining_valid_scope: [환불, 정산]\n---\n# s\n",
+    "adr/ADR-0011-table.md": ADR_TABLE([["status", "Accepted"], ["remaining_valid_scope", "조회 API"]]),
+    "adr/ADR-0012-none.md": "---\nid: ADR-0012\ntype: adr\nstatus: accepted\n---\n# n\n",
+  });
+  const r = cli(["manifest", dir]);
+  assert.equal(r.code, 0, r.err);
+  const byId = Object.fromEntries(JSON.parse(r.out).documents.map(d => [d.id, d]));
+  assert.deepEqual(byId["ADR-0010"].superseded_scope, ["결제 승인 경로"]);
+  assert.deepEqual(byId["ADR-0010"].remaining_valid_scope, ["환불", "정산"]);
+  assert.deepEqual(byId["ADR-0011"].remaining_valid_scope, ["조회 API"]);
+  assert.equal("superseded_scope" in byId["ADR-0011"], false);
+  assert.equal("superseded_scope" in byId["ADR-0012"], false);
+  assert.equal("remaining_valid_scope" in byId["ADR-0012"], false);
+});
+
+// RPL-318: 키 없는 문서의 출력 키 집합은 기존과 같다(바이트 단위 불변은 기준선 비교로도 확인한다).
+test("documents without scope/note keys keep the original field set", () => {
+  const dir = fixture("no-new-keys", {
+    "adr/ADR-0013-plain.md": "---\nid: ADR-0013\ntype: adr\nstatus: accepted\nowner: product\nsupersedes: [ADR-0001]\n---\n",
+    "adr/ADR-0001-old.md": "---\nid: ADR-0001\ntype: adr\nstatus: superseded\n---\n",
+  });
+  const r = cli(["manifest", dir]);
+  assert.equal(r.code, 0, r.err);
+  const byId = Object.fromEntries(JSON.parse(r.out).documents.map(d => [d.id, d]));
+  assert.deepEqual(Object.keys(byId["ADR-0013"]), ["id", "type", "status", "owner", "supersedes", "superseded_by", "path", "id_source"]);
+  assert.deepEqual(Object.keys(byId["ADR-0001"]), ["id", "type", "status", "owner", "supersedes", "superseded_by", "path", "id_source"]);
+});
+
+// RPL-318: partial 부가 설명은 별도 필드로 보존하고, id 대조(계산값·drift)는 기존 그대로 유지한다.
+test("partial notes preserved in *_notes fields; id matching unchanged", () => {
+  const dir = fixture("partial-notes", {
+    "adr/ADR-0017-old.md": "---\nid: ADR-0017\ntype: adr\nstatus: superseded\nsuperseded_by: [\"ADR-0018 (partial: 결제 일부)\"]\n---\n",
+    "adr/ADR-0018-new.md": "---\nid: ADR-0018\ntype: adr\nstatus: accepted\nsupersedes: [\"ADR-0017 (partial: 결제 일부)\", ADR-0016]\n---\n",
+    "adr/ADR-0016-older.md": "---\nid: ADR-0016\ntype: adr\nstatus: superseded\nsuperseded_by: [ADR-0018]\n---\n",
+  });
+  const r = cli(["manifest", dir, "--apply"]);
+  assert.equal(r.code, 0, r.err);
+  const byId = Object.fromEntries(readManifest(dir).documents.map(d => [d.id, d]));
+  assert.deepEqual(byId["ADR-0017"].superseded_by, ["ADR-0018"]);
+  assert.deepEqual(byId["ADR-0017"].superseded_by_notes, { "ADR-0018": "partial: 결제 일부" });
+  assert.deepEqual(byId["ADR-0018"].supersedes, ["ADR-0016", "ADR-0017"]);
+  assert.deepEqual(byId["ADR-0018"].supersedes_notes, { "ADR-0017": "partial: 결제 일부" });
+  assert.equal("superseded_by_notes" in byId["ADR-0016"], false);
+  assert.equal("supersedes_notes" in byId["ADR-0016"], false);
+  assert.equal(cli(["check", dir]).code, 0);
+
+  // 부가 설명이 있어도 id 가 다르면 기존처럼 불일치로 실패한다.
+  const bad = fixture("partial-notes-mismatch", {
+    "adr/ADR-0017-old.md": "---\nid: ADR-0017\ntype: adr\nstatus: superseded\nsuperseded_by: [\"ADR-0019 (partial: 결제 일부)\"]\n---\n",
+    "adr/ADR-0018-new.md": "---\nid: ADR-0018\ntype: adr\nstatus: accepted\nsupersedes: [ADR-0017]\n---\n",
+  });
+  const m = cli(["manifest", bad]);
+  assert.equal(m.code, 1);
+  assert.match(m.err, /recorded superseded_by \[ADR-0019\] != computed \[ADR-0018\]/);
+});
+
+// RPL-318: 순환 supersedes 는 구조 오류(exit 1), 메시지에 순환 경로.
+test("supersedes 2-cycle is a structural error with the cycle path", () => {
+  const dir = fixture("cycle-2", {
+    "adr/ADR-0001-a.md": "---\nid: ADR-0001\ntype: adr\nstatus: accepted\nsupersedes: [ADR-0002]\n---\n",
+    "adr/ADR-0002-b.md": "---\nid: ADR-0002\ntype: adr\nstatus: accepted\nsupersedes: [ADR-0001]\n---\n",
+  });
+  const r = cli(["manifest", dir]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /supersedes cycle: ADR-0001 -> ADR-0002 -> ADR-0001/);
+  assert.equal(cli(["check", dir]).code, 1);
+});
+
+test("supersedes 3-cycle is a structural error; a linear chain is not", () => {
+  const cyc = fixture("cycle-3", {
+    "adr/ADR-0001-a.md": "---\nid: ADR-0001\ntype: adr\nstatus: accepted\nsupersedes: [ADR-0002]\n---\n",
+    "adr/ADR-0002-b.md": "---\nid: ADR-0002\ntype: adr\nstatus: accepted\nsupersedes: [ADR-0003]\n---\n",
+    "adr/ADR-0003-c.md": "---\nid: ADR-0003\ntype: adr\nstatus: accepted\nsupersedes: [ADR-0001]\n---\n",
+  });
+  const r = cli(["manifest", cyc]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /supersedes cycle: ADR-0001 -> ADR-0002 -> ADR-0003 -> ADR-0001/);
+  assert.equal(r.err.match(/supersedes cycle/g).length, 1, "same cycle reported once");
+
+  const chain = fixture("chain-3", {
+    "adr/ADR-0001-a.md": "---\nid: ADR-0001\ntype: adr\nstatus: superseded\n---\n",
+    "adr/ADR-0002-b.md": "---\nid: ADR-0002\ntype: adr\nstatus: superseded\nsupersedes: [ADR-0001]\n---\n",
+    "adr/ADR-0003-c.md": "---\nid: ADR-0003\ntype: adr\nstatus: accepted\nsupersedes: [ADR-0002]\n---\n",
+  });
+  assert.equal(cli(["manifest", chain]).code, 0);
+});
+
 fs.rmSync(root, { recursive: true, force: true });
 if (failed) {
   console.log(`${failed} test(s) failed`);

@@ -105,6 +105,29 @@ function refsOf(v) {
   return [...new Set(listOf(v).map(x => /^[A-Za-z0-9][A-Za-z0-9._-]*/.exec(String(x).trim())?.[0]).filter(Boolean))].sort();
 }
 
+// 부가 설명 보존 (RPL-318): "ADR-0018 (partial: …)" → { "ADR-0018": "partial: …" }. 설명 없는 항목은 넣지 않는다.
+// id 대조는 refsOf 그대로이므로 설명 유무가 계산·대조 결과를 바꾸지 않는다. 키는 정렬해 출력을 결정적으로 만든다.
+function notesOf(v) {
+  const out = {};
+  for (const x of listOf(v)) {
+    const s = String(x).trim();
+    const m = /^([A-Za-z0-9][A-Za-z0-9._-]*)(.*)$/.exec(s);
+    if (!m) continue;
+    let rest = m[2].trim();
+    if (rest.startsWith("(") && rest.endsWith(")")) rest = rest.slice(1, -1).trim();
+    if (rest && !Object.hasOwn(out, m[1])) out[m[1]] = rest;
+  }
+  return Object.fromEntries(Object.entries(out).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+}
+
+// 범위 필드 (RPL-318): 문자열은 [문자열], 목록은 목록, 키가 없으면 undefined(필드 생략). 빈 값은 [].
+function scopeOf(v) {
+  if (v === undefined) return undefined;
+  if (Array.isArray(v)) return v.filter(x => x && x !== "null").map(String);
+  if (typeof v === "string" && v !== "" && v !== "null" && v !== "~") return [v];
+  return [];
+}
+
 // ---------- 제목 아래 메타데이터 표 (RPL-306) ----------
 // ADR 관례: "# 제목" 아래 "| 항목 | 값 |" 표에 "| status | Accepted |" 식으로 적는다.
 // 머리말 값이 있으면 머리말을 우선한다. 같은 별칭 묶음의 값이 머리말에 없을 때만 표 값을 쓴다.
@@ -117,6 +140,8 @@ const TABLE_KEY_GROUPS = Object.freeze([
   ["owner"],
   ["supersedes"],
   ["superseded_by"],
+  ["superseded_scope"],
+  ["remaining_valid_scope"],
 ]);
 const LIST_KEYS = new Set(["supersedes", "superseded_by"]);
 // 표에서 "값 없음"으로 보는 셀. superseded_by 를 "없음"으로 적으면 계산값 []과 대조된다.
@@ -307,6 +332,38 @@ function normalizeType(data, rel, recordType, warnings) {
   return recordType ?? "spec";
 }
 
+// supersedes 그래프(d → 대상)의 순환을 찾는다. 각 순환은 최소 id부터 돌린 형태로 한 번만 보고한다.
+// 반환: [[A, B, A], ...] (마지막 원소는 처음 원소와 같다).
+function findSupersedesCycles(docs, byId) {
+  const state = new Map(); // 1: 현재 DFS 경로 위, 2: 방문 완료
+  const stack = [];
+  const seen = new Set();
+  const out = [];
+  const visit = id => {
+    state.set(id, 1);
+    stack.push(id);
+    for (const t of byId.get(id).supersedes) {
+      if (!byId.has(t)) continue; // 없는 대상은 기존 "not in the manifest" 오류가 맡는다.
+      if (state.get(t) === 1) {
+        const cyc = stack.slice(stack.indexOf(t));
+        const start = cyc.indexOf(cyc.reduce((a, b) => (a < b ? a : b)));
+        const rotated = [...cyc.slice(start), ...cyc.slice(0, start)];
+        const key = rotated.join("\0");
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push([...rotated, rotated[0]]);
+        }
+      } else if (!state.get(t)) {
+        visit(t);
+      }
+    }
+    stack.pop();
+    state.set(id, 2);
+  };
+  for (const d of docs) if (!state.get(d.id)) visit(d.id);
+  return out;
+}
+
 // 반환: { manifest, errors, warnings, coverage }
 export function buildManifest(rootInput) {
   const root = path.resolve(rootInput);
@@ -346,6 +403,14 @@ export function buildManifest(rootInput) {
       warnings.push(`${rel}: id "${id}" does not match ${ID_PATTERN}; not listed`);
       continue;
     }
+    // 키가 있는 문서만 새 필드를 싣는다(키 없는 문서의 출력은 기존과 바이트 단위로 같아야 한다).
+    const supNotes = notesOf(data.supersedes);
+    const sbNotes = notesOf(data.superseded_by);
+    const scope = {};
+    const supersededScope = scopeOf(data.superseded_scope);
+    const remainingScope = scopeOf(data.remaining_valid_scope);
+    if (supersededScope !== undefined) scope.superseded_scope = supersededScope;
+    if (remainingScope !== undefined) scope.remaining_valid_scope = remainingScope;
     const entry = {
       id,
       type: normalizeType(data, rel, recordType, warnings),
@@ -353,6 +418,9 @@ export function buildManifest(rootInput) {
       owner: firstScalar(data, ["owner"]),
       supersedes: refsOf(data.supersedes),
       superseded_by: [],
+      ...(Object.keys(supNotes).length ? { supersedes_notes: supNotes } : {}),
+      ...(Object.keys(sbNotes).length ? { superseded_by_notes: sbNotes } : {}),
+      ...scope,
       path: rel,
       id_source: idSource,
     };
@@ -385,6 +453,8 @@ export function buildManifest(rootInput) {
     }
   }
   docs.sort((a, b) => a.id.localeCompare(b.id) || a.path.localeCompare(b.path));
+  // 순환 supersedes(A→B→A, 더 긴 순환 포함, 자기 자신 포함)는 구조 오류다. 경로를 메시지에 싣는다(RPL-318).
+  for (const cyc of findSupersedesCycles(docs, byId)) errors.push(`supersedes cycle: ${cyc.join(" -> ")}`);
 
   const manifest = {
     schema_version: 1,
