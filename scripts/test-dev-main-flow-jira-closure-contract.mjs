@@ -209,6 +209,8 @@ const rpl290Requirements = [
   ["harness omitted merge_method is merge commit", harnessText, "`merge_method`를 생략하면 GitHub 기본값인 merge commit이 생긴다"],
   ["dev-main-flow API merge_method=rebase and sha", flow, "always pass `merge_method=rebase` and `sha=<reviewed full HEAD SHA>`"],
   ["dev-main-flow omitted merge_method is merge commit", flow, "omitting `merge_method` makes GitHub create a merge commit"],
+  ["harness dev-to-main promotion uses merge_method=merge", harnessText, "dev → main 승격은 `merge_method=merge`(merge commit)로 하며"],
+  ["dev-main-flow dev-to-main promotion excluded from rebase exception", flow, "A dev-to-main promotion is not covered by this exception: it uses `merge_method=merge` (merge commit)"],
   ["dev-main-flow reviewer-owned risk grade", flow, "independent Reviewer's fixed-HEAD verdict"],
   ["dev-main-flow ambiguous means high-risk", flow, "ambiguous high-risk items are high-risk"],
   ["dev-main-flow CI/workflow/contract-test high-risk", flow, "CI, required-check workflow, or contract-test change"],
