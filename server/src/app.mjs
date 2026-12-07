@@ -9,13 +9,16 @@ import {
 import {
   TOOL_NAME as TECH_HIVE_TOOL_NAME, loadToolContract as loadTechHiveContract, outputErrors as techHiveOutputErrors,
   runTechHiveCheck, summaryLine as techHiveSummaryLine, validateToolInput as validateTechHiveInput,
+  ToolTimeoutError,
 } from "./tools/tech-hive-check.mjs";
 
 export const SERVER_NAME = "oh-my-ai-remote-harness";
 export const SERVER_VERSION = "0.1.0";
 
 /** 등록된 도구 목록. 각 항목은 전송과 무관한 순수 정의다. */
-export function buildTools({ env = process.env, runtimeCapabilities = SERVER_RUNTIME_CAPABILITIES } = {}) {
+export function buildTools({
+  env = process.env, runtimeCapabilities = SERVER_RUNTIME_CAPABILITIES, techHiveTimeoutMs,
+} = {}) {
   const contract = loadToolContract();
   return [
     {
@@ -34,7 +37,7 @@ export function buildTools({ env = process.env, runtimeCapabilities = SERVER_RUN
       inputSchema: loadTechHiveContract().input,
       outputSchema: loadTechHiveContract().output,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-      run: args => runTechHiveCheck(args),
+      run: args => runTechHiveCheck(args, techHiveTimeoutMs === undefined ? {} : { timeoutMs: techHiveTimeoutMs }),
       // content 텍스트는 한 줄 요약만 준다 (전체 판정은 structuredContent). 본문은 어디에도 다시 싣지 않는다.
       summarize: techHiveSummaryLine,
       validateInput: validateTechHiveInput,
@@ -76,8 +79,10 @@ export function createMcpServer(options = {}) {
     }
     let output;
     try {
-      output = tool.run(args);
-    } catch {
+      output = await tool.run(args);
+    } catch (error) {
+      // 시간 초과만 고정 문구로 알린다. 그 밖의 오류는 내용을 전하지 않는다.
+      if (error instanceof ToolTimeoutError) return errorResult(error.message);
       return errorResult("도구 실행 중 내부 오류가 났습니다.");
     }
     const outErrors = tool.validateOutput(output);
