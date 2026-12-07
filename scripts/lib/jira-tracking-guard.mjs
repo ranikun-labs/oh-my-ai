@@ -336,7 +336,8 @@ function ghApiPrCreate(args) {
     if (token.startsWith("-")) continue;
     positional.push(token);
   }
-  const endpoint = positional[1] ?? "";
+  // Review MINOR-1/2: drop a full-URL host (and GHES /api/v3) prefix and any ?query/#fragment before matching the path.
+  const endpoint = (positional[1] ?? "").replace(/^https?:\/\/[^/]+(?:\/api\/v3)?(?=\/)/u, "").replace(/[?#].*$/su, "");
   const effective = method === null ? (hasBody ? "POST" : "GET") : method.toUpperCase();
   if (endpoint.includes(DYN) || effective.includes(DYN)) {
     const maybeCreate = (endpoint.includes(DYN) || GH_API_PULLS_PATH.test(endpoint)) && (effective.includes(DYN) || effective === "POST");
