@@ -101,8 +101,18 @@ function listOf(v) {
 }
 
 // 참조 값의 앞 id 토큰만 쓴다. 예: "ADR-0017 (partial; ...)" → "ADR-0017" (foundation 관례: 부분 대체 주석).
+// "없음" 표기 항목(RPL-318): "None; 설명", "해당 없음" 처럼 첫 토큰이 없음 표기면 참조가 아니다.
+// 첫 토큰 뒤에는 공백·; , : ( 또는 끝만 올 수 있다. 대시는 항목 전체가 대시일 때만 없음으로 본다(목록 기호 "- ADR-…" 보호).
+const NONE_WORD = /^(?:none|n\/a|na|null|없음|해당 없음)(?=$|[\s;,:(（])/i;
+const NONE_DASH = /^(?:-+|—|–)$/;
+function isNoneItem(x) {
+  const s = String(x).trim();
+  return NONE_DASH.test(s) || NONE_WORD.test(s);
+}
+
+// 참조 목록: 없음 항목을 뺀 뒤 앞 id 토큰만 쓴다.
 function refsOf(v) {
-  return [...new Set(listOf(v).map(x => /^[A-Za-z0-9][A-Za-z0-9._-]*/.exec(String(x).trim())?.[0]).filter(Boolean))].sort();
+  return [...new Set(listOf(v).filter(x => !isNoneItem(x)).map(x => /^[A-Za-z0-9][A-Za-z0-9._-]*/.exec(String(x).trim())?.[0]).filter(Boolean))].sort();
 }
 
 // 부가 설명 보존 (RPL-318): "ADR-0018 (partial: …)" → { "ADR-0018": "partial: …" }. 설명 없는 항목은 넣지 않는다.
@@ -110,6 +120,7 @@ function refsOf(v) {
 function notesOf(v) {
   const out = {};
   for (const x of listOf(v)) {
+    if (isNoneItem(x)) continue;
     const s = String(x).trim();
     const m = /^([A-Za-z0-9][A-Za-z0-9._-]*)(.*)$/.exec(s);
     if (!m) continue;

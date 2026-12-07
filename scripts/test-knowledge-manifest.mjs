@@ -349,6 +349,29 @@ test("supersedes 3-cycle is a structural error; a linear chain is not", () => {
   assert.equal(cli(["manifest", chain]).code, 0);
 });
 
+// RPL-318 후속: 표의 "None; 설명" 은 참조가 아니라 없음이다(carelog ADR-C01~C03 회귀). id 형태 항목은 그대로 읽는다.
+test("table supersedes 'None; 설명' means no reference: check exit 0; ADR-0001 (partial: x) still a reference", () => {
+  const none = fixture("table-none", {
+    "adr/ADR-0001-first.md": ADR_TABLE([["status", "Accepted"], ["supersedes", "None; 최초 결정이라 대체 대상 없음"], ["superseded_by", "없음"]]),
+  });
+  assert.equal(cli(["manifest", none, "--apply"]).code, 0, cli(["manifest", none]).err);
+  const d0 = readManifest(none).documents[0];
+  assert.deepEqual(d0.supersedes, []);
+  assert.deepEqual(d0.superseded_by, []);
+  assert.equal("supersedes_notes" in d0, false);
+  assert.equal(cli(["check", none]).code, 0);
+
+  const partial = fixture("table-partial-ref", {
+    "adr/ADR-0001-old.md": ADR_TABLE([["status", "Superseded"], ["superseded_by", "ADR-0002"]]),
+    "adr/ADR-0002-new.md": ADR_TABLE([["status", "Accepted"], ["supersedes", "ADR-0001 (partial: x)"]]),
+  });
+  assert.equal(cli(["manifest", partial, "--apply"]).code, 0);
+  const byId = Object.fromEntries(readManifest(partial).documents.map(d => [d.id, d]));
+  assert.deepEqual(byId["ADR-0002"].supersedes, ["ADR-0001"]);
+  assert.deepEqual(byId["ADR-0002"].supersedes_notes, { "ADR-0001": "partial: x" });
+  assert.equal(cli(["check", partial]).code, 0);
+});
+
 fs.rmSync(root, { recursive: true, force: true });
 if (failed) {
   console.log(`${failed} test(s) failed`);
