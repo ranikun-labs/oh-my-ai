@@ -36,14 +36,14 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
 - 읽기 전용 범위: `git fetch`, `git diff`, `git show`, `git log`, `gh api` GET만. 체크아웃으로 작업 트리를 바꾸거나 커밋·push·코멘트·merge·쓰기 메서드를 쓰지 않는다.
 - HEAD 전체 SHA 고정. 실제 HEAD가 다르면 BLOCKED.
 - 모드: 첫 검수(R1), 또는 Delta R<n>(이전 HEAD와 이전 Finding 목록 포함).
-- 판정 줄: `MERGE_READY` / `CHANGES_REQUIRED` / `BLOCKED` 중 하나와, `위험 등급: 저위험/고위험` (`harness.md` 고위험 목록 기준, 애매하면 고위험).
+- 판정 줄: `MERGE_READY` / `CHANGES_REQUIRED` / `BLOCKED` 중 하나와, `위험 등급: 보고만/Owner 확인` (`harness.md` Owner 확인 대상 목록 기준, 애매하면 Owner 확인).
 - Writer 주장은 믿지 않고 diff로 확인한다.
 - 출력 순서: 판정·위험 등급 → (Delta) Finding별 CLOSED/OPEN/UNKNOWN 표 → 신규 Findings(심각도·파일:줄·문제·반례·수정안) → 통합표(PR | HEAD | 판정 | 위험 등급 | MAJOR | MINOR | 미확인).
 
 ## 독립성
 - 별도 서브에이전트 컨텍스트에서 고정 HEAD를 직접 읽은 검수만 독립 검수로 센다. Main 자기 점검과 Writer 자기 점검은 독립 검수가 아니다.
 - 판단 근거: 서브에이전트는 Writer의 대화 이력 없이 소스와 diff만 읽으므로 Writer 자기 점검과 구분된다. 같은 Claude 모델 계열이라 공통 편향이 남는다.
-- agent-review 결과는 `harness.md` 저위험 병합 절의 독립 Reviewer 판정으로 인정한다. 고위험 변경은 기존 게이트대로 Owner 명시 승인이 필요하며, agent-review 판정은 그 입력일 뿐 승인을 대신하지 않는다. 같은 모델 계열 편향이 우려되는 고위험 변경은 Owner가 Codex·사람 검수 추가를 요구할 수 있다.
+- agent-review 결과는 `harness.md` 저위험 병합 절의 독립 Reviewer 판정으로 인정한다. Owner 확인 대상 변경은 기존 게이트대로 Owner 명시 승인이 필요하며, agent-review 판정은 그 입력일 뿐 승인을 대신하지 않는다. 같은 모델 계열 편향이 우려되는 Owner 확인 대상 변경은 Owner가 Codex·사람 검수 추가를 요구할 수 있다.
 
 ## 비용
 - Delta는 바뀐 범위와 이번 변경의 회귀만 본다(범위 규칙은 `senior` 정본).

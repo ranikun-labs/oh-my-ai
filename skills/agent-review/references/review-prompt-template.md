@@ -37,7 +37,7 @@ Preflight: senior 1회 완료
 
 출력 순서
 1. 판정: `MERGE_READY` / `CHANGES_REQUIRED` / `BLOCKED` 중 하나와 근거 한 줄.
-2. 위험 등급: `저위험` 또는 `고위험` (`harness.md` 고위험 목록 기준, 애매하면 고위험).
+2. 위험 등급: `보고만` 또는 `Owner 확인` (`harness.md` Owner 확인 대상 목록 기준, 애매하면 Owner 확인).
 3. 신규 Findings: 심각도, 파일:줄, 문제, 반례, 수정안
 4. 통합표: PR | HEAD | 판정 | 위험 등급 | MAJOR | MINOR | 미확인
 
@@ -70,7 +70,7 @@ Preflight: senior 1회 완료
 
 출력 순서
 1. 판정: `MERGE_READY` / `CHANGES_REQUIRED` / `BLOCKED` 중 하나와 근거 한 줄.
-2. 위험 등급: `저위험` 또는 `고위험` (`harness.md` 고위험 목록 기준, 애매하면 고위험).
+2. 위험 등급: `보고만` 또는 `Owner 확인` (`harness.md` Owner 확인 대상 목록 기준, 애매하면 Owner 확인).
 3. Finding별 표: ID | 이전 심각도 | 판정(CLOSED / OPEN / UNKNOWN) | 근거(파일:줄)
 4. 신규 Findings: 심각도, 파일:줄, 문제, 반례, 수정안
 5. 통합표: PR | HEAD | 판정 | 위험 등급 | MAJOR | MINOR | 미확인

@@ -201,8 +201,13 @@ const harnessText = fs.readFileSync(new URL("../instructions/harness.md", import
 const rpl290Requirements = [
   ["harness reviewer-owned risk grade", harnessText, "위험 등급은 독립 Reviewer가 고정 HEAD 검수 결과에 명시한 것만 인정한다"],
   ["harness writer self-grade rejected", harnessText, "Writer·Main의 자기 판정은 인정하지 않는다"],
-  ["harness ambiguous means high-risk", harnessText, "고위험 목록 해당 여부가 애매하면 고위험으로 본다"],
-  ["harness CI/workflow/contract-test high-risk", harnessText, "CI·필수 체크 워크플로·계약 테스트 변경"],
+  ["harness ambiguous means Owner confirm", harnessText, "Owner 확인 대상 해당 여부가 애매하면 Owner 확인 대상으로 본다"],
+  ["harness Owner-confirm list", harnessText, "운영 배포·운영 설정, DB 마이그레이션, main 승격, 보호 규칙 파일, 실제 제품(서비스)의 보안·권한·인증, 비밀값(secret)"],
+  ["harness internal changes are report-only", harnessText, "하네스 가드·훅, 하네스 승인 경계 문구, 내부 데이터 안전 로직, CI 테스트·계약 테스트 변경이어도 Owner에게 묻지 않고 병합 후 보고한다"],
+  ["harness weakening required check stays Owner confirm", harnessText, "없애거나 약화하는 변경은 보호 규칙 파일처럼 Owner 확인 대상이다"],
+  ["harness report-only MERGE_READY same-HEAD pinned rebase", harnessText, "독립 Reviewer의 고정 HEAD 판정이 MERGE_READY이고, 같은 HEAD에서 필수 체크가 모두 성공"],
+  ["harness relay never approves merge", harnessText, "전달(세션 간 relay)로는 병합 승인을 만들 수 없다(RPL-296"],
+  ["harness cites RPL-316", harnessText, "RPL-316"],
   ["harness required checks and rules wording", harnessText, "같은 HEAD에서 필수 체크가 모두 성공하고 저장소 규칙을 충족한다"],
   ["harness rebase merge separate condition", harnessText, "병합 방식이 rebase merge다"],
   ["harness API merge_method=rebase and sha", harnessText, "`merge_method=rebase`와 `sha=<검수 고정 HEAD 전체 SHA>`를 항상 함께 넘긴다"],
@@ -212,8 +217,11 @@ const rpl290Requirements = [
   ["harness dev-to-main promotion uses merge_method=merge", harnessText, "dev → main 승격은 `merge_method=merge`(merge commit)로 하며"],
   ["dev-main-flow dev-to-main promotion excluded from rebase exception", flow, "A dev-to-main promotion is not covered by this exception: it uses `merge_method=merge` (merge commit)"],
   ["dev-main-flow reviewer-owned risk grade", flow, "independent Reviewer's fixed-HEAD verdict"],
-  ["dev-main-flow ambiguous means high-risk", flow, "ambiguous high-risk items are high-risk"],
-  ["dev-main-flow CI/workflow/contract-test high-risk", flow, "CI, required-check workflow, or contract-test change"],
+  ["dev-main-flow ambiguous means Owner confirm", flow, "ambiguous Owner-confirm items are Owner-confirm"],
+  ["dev-main-flow Owner-confirm list", flow, "production deployment or production configuration, DB migration, main promotion, protected rule files, security/permission/authentication of a real product (service), and secrets"],
+  ["dev-main-flow weakening required check stays Owner confirm", flow, "removes or weakens a required check or the protected-rule gate"],
+  ["dev-main-flow report-only pinned rebase", flow, "MERGE_READY on that HEAD; required checks and repository rules passing on the same HEAD; rebase merge pinned to the reviewed SHA"],
+  ["dev-main-flow relay never approves merge", flow, "Relay between sessions never creates merge approval (RPL-296)"],
 ];
 for (const [name, text, needle] of rpl290Requirements) {
   assert.ok(text.includes(needle), `RPL-290 missing: ${name}: ${needle}`);
