@@ -100,6 +100,14 @@ assert.deepEqual(
   ["FAIL"],
   "a ~~~ block with a ``` line must close only on ~~~, so the term after it must warn",
 );
+assert.ok(
+  findTermWarnings("```PASS``` 결과\nPASS 확인\n").some(w => w.term === "PASS" && w.line === 2),
+  "a backtick line with a backtick in its info string is not a fence, so PASS on the next line must warn",
+);
+assert.ok(
+  findTermWarnings("``` a`b\nNOT_RUN 실행\n```\n").some(w => w.term === "NOT_RUN" && w.line === 2),
+  "a backtick opener whose info string contains a backtick is not a fence, so NOT_RUN on line 2 must warn",
+);
 assert.equal(findTermWarnings("PASSED 그리고 FAILURE").length, 2, "compound raw terms must warn");
 assert.equal(findTermWarnings("COMPASS·BYPASS 단어").length, 0, "terms inside other words must not warn");
 assert.equal(findTermWarnings("검사: node scripts/f1-report-advisory.mjs, scripts/communication-term-advisory.mjs").length, 0, "file paths must not warn");

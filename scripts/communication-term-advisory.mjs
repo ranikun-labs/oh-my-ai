@@ -22,7 +22,9 @@ const stripParenthesized = line => line.replace(/\([^()]*\)|（[^（）]*）/gu,
 // CommonMark 펜스 규칙: 여는 줄은 들여쓰기 0~3칸 뒤에 백틱 3개 이상 또는 틸드 3개 이상.
 // 닫는 줄은 같은 문자이고 길이가 여는 줄 이상이며, 뒤에 공백만 올 수 있다.
 // 예: ````(4개) 블록 안의 ```(3개) 줄은 닫는 줄이 아니다.
-const OPEN_FENCE = /^ {0,3}(`{3,}|~{3,})/;
+// 백틱 여는 줄의 info string에는 백틱이 올 수 없다: "```PASS``` 결과"는 펜스가 아니다(검수 MAJOR).
+// 틸드 여는 줄은 info string 제약을 그대로 둔다.
+const OPEN_FENCE = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/;
 const CLOSE_FENCE = /^ {0,3}(`{3,}|~{3,})\s*$/;
 
 export function findTermWarnings(text) {
