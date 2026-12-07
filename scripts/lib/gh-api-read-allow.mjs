@@ -18,9 +18,23 @@
 const BARE_DENY = new Set([";", "&", "|", "`", "$", "(", ")", "<", ">", "\n", "\r", "\\", "*", "?", "[", "]", "{", "}", "~", "!"]);
 
 const LONG_BOOL = new Set(["--paginate", "--slurp", "--include", "--silent", "--verbose"]);
-const LONG_VALUE = new Set(["--method", "--jq", "--template", "--hostname"]);
+// --hostname 은 허용하지 않는다: 요청 대상 호스트를 바꿔 토큰이 외부로 나갈 수 있다 (RPL-309 F2).
+const LONG_VALUE = new Set(["--method", "--jq", "--template"]);
 const SHORT_BOOL = new Set(["-i"]);
 const SHORT_VALUE = new Set(["-X", "-q", "-t"]);
+
+// gojq 필터는 `env`와 `$ENV`로 환경변수(토큰 포함)를 읽을 수 있다 (RPL-309 F1).
+// `$`가 있거나 `env` 단어가 있으면 판단하지 않는다. `.environment`처럼 단어 일부는 통과시킨다.
+function isUnsafeJqFilter(filter) {
+  return filter.includes("$") || /\benv\b/.test(filter);
+}
+
+// endpoint 는 상대 경로만 허용한다. 스킴·호스트·userinfo가 들어가면 외부 호스트로 나갈 수 있다 (RPL-309 F2).
+function isRelativeEndpoint(endpoint) {
+  if (endpoint.includes("@") || endpoint.includes("://") || endpoint.startsWith("//")) return false;
+  const path = endpoint.split("?")[0];
+  return /^\/?[A-Za-z0-9._\-/]+$/.test(path);
+}
 
 // 셸 토큰화. 해석할 수 없으면 null. 따옴표 밖 금지 문자나 닫히지 않은 따옴표도 null.
 export function tokenizeShellWords(command) {
@@ -74,6 +88,7 @@ export function decideGhApiRead(command) {
         const value = eq !== -1 ? t.slice(eq + 1) : tokens[++i];
         if (value === undefined) return null;
         if (name === "--method" && value !== "GET") return null;
+        if (name === "--jq" && isUnsafeJqFilter(value)) return null;
         continue;
       }
       return null; // --field, --raw-field, --input, --header 등 포함, 모르는 옵션은 전부 거부
@@ -85,6 +100,7 @@ export function decideGhApiRead(command) {
         const value = tokens[++i];
         if (value === undefined) return null;
         if (t === "-X" && value !== "GET") return null;
+        if (t === "-q" && isUnsafeJqFilter(value)) return null;
         continue;
       }
       return null; // -f, -F, -fbody=x, -XPOST 등 거부
@@ -94,6 +110,7 @@ export function decideGhApiRead(command) {
 
   if (positional.length !== 1) return null;
   const endpoint = positional[0];
+  if (!isRelativeEndpoint(endpoint)) return null;
   if (/graphql/i.test(endpoint)) return null;
   return { endpoint, method: "GET" };
 }
