@@ -325,6 +325,11 @@ function ghApiGraphqlPrCreate(fields, hasInput) {
     if (query.value.includes(DYN)) return unverified("gh api graphql query가 셸 변수·치환이라 PR 생성 여부를 확인할 수 없음");
     return null;
   }
+  // Review MAJOR-1: the first headRefName in raw text may be a decoy (2nd mutation, `#` comment, text inside a string value).
+  const occurrences = word => query.value.split(word).length - 1;
+  if (occurrences("createPullRequest") > 1 || occurrences("headRefName") > 1 || query.value.includes("#")) {
+    return unverified("gh api graphql query에 createPullRequest·headRefName이 여러 번 있거나 # 주석이 있어 head 브랜치를 확정할 수 없음");
+  }
   const ref = GRAPHQL_HEAD_REF.exec(query.value);
   let head = null;
   if (ref?.[1] !== undefined) head = ref[1];
