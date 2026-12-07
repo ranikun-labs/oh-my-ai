@@ -81,6 +81,24 @@ url = "http://127.0.0.1:8787/mcp"
 
 위 두 예시는 문서 작성 시점의 설정 형태다. 실제 Claude Code·Codex에 붙여 `tools/list`·`tools/call`이 도는지는 아직 확인하지 않았다 (구현됨 ≠ 실제 연결 확인).
 
+## 람다 연결부 (RPL-292 4단계 준비)
+
+`src/lambda.mjs`는 같은 검사(`request-guard.mjs`)와 같은 MCP 서버(`app.mjs`)를 람다 함수 URL 이벤트에서 실행하는 연결부다. 바뀌는 것은 전송뿐이다 (Node `http` 대신 Web 표준 `WebStandardStreamableHTTPServerTransport`).
+
+- handler: `src/lambda.mjs`의 `handler`. 모듈 로드 시 `process.env`로 한 번만 만든다. 테스트용으로 `createLambdaHandler(env, options)`를 export한다.
+- 입력: 함수 URL 이벤트 (payload format 2.0). 출력: `{statusCode, headers, body}`.
+- 환경변수:
+  - `REMOTE_HARNESS_PILOT_TOKEN`: 고정 토큰
+  - `REMOTE_HARNESS_ALLOWED_HOSTS`: 쉼표로 구분한 허용 호스트명 (함수 URL 호스트). 루프백만 있으면 거부한다.
+- fail closed: 토큰이 없거나 빈 값이거나, 허용 호스트가 없거나 루프백뿐이거나, 항목이 잘못됐으면 모든 요청에 `500`과 고정 문구를 준다. 모듈 로드는 던지지 않는다. 람다가 init 실패를 요청마다 다시 시도하면 비용과 로그가 늘기 때문이다. 응답과 로그에 설정값은 없다.
+- 요청 순서: 검사(Host·Origin·경로·메서드·Content-Length·토큰·한도) → 본문 디코딩 → 실제 바이트가 256 KB를 넘으면 413 → JSON 파싱 실패면 400 → MCP 처리. 검사에서 거부되면 본문을 읽지 않는다.
+- 한도(전체 분당 30회, IP별 분당 20회)는 인스턴스 메모리에만 있다. 인스턴스마다 따로 센다.
+- 로컬 검증: `cd server && npm test`. `test/lambda.test.mjs`는 이벤트 객체로 handler를 직접 부르고, 같은 요청을 로컬 HTTP 서버에 보낸 결과와 JSON-RPC `result`를 비교한다.
+
+한계:
+- 실제 함수 URL에서는 검증하지 않았다 (NOT_RUN). 배포는 Owner 승인 사항이다.
+- zip 패키징 방법은 다음 단계다. 이 변경은 의존성과 빌드 스크립트를 추가하지 않는다.
+
 ## 현재 한계
 
 - 로그인이 없다. 고정 토큰(시범)과 Host 허용 목록으로만 막는다. 토큰은 5단계 로그인이 붙으면 폐기한다.
