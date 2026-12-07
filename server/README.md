@@ -1,10 +1,20 @@
 # 원격 하네스 로컬 MCP 서버 (2단계 뼈대)
 
-읽기 전용 도구 `model_policy` 하나를 MCP로 내보내는 로컬 서버다. 기존 로컬 판정 함수(`scripts/lib/model-policy.mjs`)를 그대로 호출하므로 같은 입력에 같은 답을 낸다.
+읽기 전용 도구 두 개를 MCP로 내보내는 로컬 서버다. `model_policy`는 기존 로컬 판정 함수(`scripts/lib/model-policy.mjs`)를, `tech_hive_check_draft`는 Tech Hive 게시 전 검사(`scripts/lib/tech-hive-publish-check.mjs`의 `checkPublishDraft`)를 그대로 호출하므로 같은 입력에 같은 답을 낸다.
 
 - 전송: Streamable HTTP, `POST /mcp`, stateless, JSON 응답
 - 주소: `127.0.0.1:8787` (`OH_MY_AI_MCP_PORT`로 포트만 바꿀 수 있다. 호스트는 고정)
-- 계약: `docs/architecture/remote-harness-model-policy-contract.md` §5 (입출력 사본은 `contracts/model-policy.schema.json`)
+- 계약: `docs/architecture/remote-harness-model-policy-contract.md` §5 (입출력 사본은 `contracts/model-policy.schema.json`, `contracts/tech-hive-check.schema.json`)
+
+## 도구: tech_hive_check_draft (Tech Hive 게시 전 검사)
+
+로컬에서 CLI나 훅을 실행할 수 없는 클라이언트(예: ChatGPT Web)가 원본 보존 검사를 쓰도록 만든 읽기 전용 도구다.
+Claude Code·Codex는 로컬 CLI·훅을 그대로 쓰고, 이 도구는 로컬 실행이 불가한 클라이언트용이다.
+
+- 입력: `draft`(초안, 비어 있지 않은 문자열), `original`(승인 원본, 선택). 알 수 없는 필드는 입력 오류다.
+- 출력: `verdict`(PASS 또는 BLOCK)과 누락·형식 변경·렌더링 미확인 목록. 판정 로직은 CLI와 같은 함수다.
+- 본문 전송 예외 (Owner 승인, RPL-292): 이 도구만 초안과 원본 본문을 서버로 보낸다. 서버는 본문을 저장하지 않고 로그에도 남기지 않으며, 판정만 돌려준다. 누락 항목의 `detail`에는 원본 문장의 짧은 인용이 들어갈 수 있다 (기존 검사 동작).
+- 로컬 `model_policy`와 달리 본문이 네트워크를 거치므로, 이 서버를 루프백 밖에 노출하지 않는다.
 
 ## 실행
 
@@ -46,5 +56,5 @@ url = "http://127.0.0.1:8787/mcp"
 - 로그인·토큰 검사가 없다. 로컬 루프백에서만 받는다 (Host 헤더가 루프백이 아니면 403).
 - 서버가 가진 실행 환경 능력 표(`src/runtime-capabilities.mjs`)는 빈 표다. 그래서 `check`는 항상 `RUNTIME_UNSUPPORTED`로 거부된다 (계약 C-B1 미해결). `default`는 이 표를 보지 않으므로 영향이 없다.
 - 응답 크기 64 KB 제한과 잘라내기(`truncated`)는 구현하지 않았다. 정책 검증 오류 목록이 아주 길면 응답이 커질 수 있다.
-- 요청 본문 256 KB를 넘으면 413을 보내려 하지만 연결을 먼저 끊으므로 클라이언트가 본문 오류를 못 받을 수 있다.
+- 요청 본문이 256 KB를 넘으면 413을 보내고 응답 뒤 연결을 닫는다. 넘친 뒤의 본문은 더 읽지 않는다.
 - AWS·DynamoDB·람다 배포는 없다 (3~4단계 범위).

@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oh-my-ai.local/contracts/tech-hive-check.schema.json",
+  "title": "tech_hive_check_draft 도구 계약 (tool_schema_version 1)",
+  "description": "원격 클라이언트용 Tech Hive 게시 전 검사 도구의 입출력 기계 판독 사본. 판정은 scripts/lib/tech-hive-publish-check.mjs의 checkPublishDraft 결과를 그대로 돌려준다. 예외: 이 도구만 초안과 원본 본문을 서버로 보낸다 (Owner 승인, RPL-292). 서버는 본문을 저장하지 않고 로그에도 남기지 않는다.",
+  "tool_name": "tech_hive_check_draft",
+  "tool_schema_version": 1,
+  "input": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["draft"],
+    "properties": {
+      "draft": { "type": "string", "minLength": 1 },
+      "original": { "type": "string" }
+    }
+  },
+  "output": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["verdict", "compared_against_original", "baseline", "missing", "format_changed", "render_unverified"],
+    "properties": {
+      "verdict": { "type": "string", "enum": ["PASS", "BLOCK"] },
+      "compared_against_original": { "type": "boolean" },
+      "baseline": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source_evidence", "structure"],
+        "properties": {
+          "source_evidence": { "type": "boolean" },
+          "structure": { "type": "boolean" }
+        }
+      },
+      "missing": { "type": "array", "items": { "$ref": "#/$defs/finding" } },
+      "format_changed": { "type": "array", "items": { "$ref": "#/$defs/finding" } },
+      "render_unverified": { "type": "array", "items": { "$ref": "#/$defs/finding" } }
+    },
+    "$defs": {
+      "finding": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "label"],
+        "properties": {
+          "kind": { "type": "string" },
+          "label": { "type": "string" },
+          "detail": { "type": "string" }
+        }
+      }
+    }
+  }
+}

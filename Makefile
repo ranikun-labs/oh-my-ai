@@ -110,7 +110,7 @@ test-model-policy:
 .PHONY: test-remote-harness-server
 test-remote-harness-server:
 	cd server && npm ci
-	cd server && node --test test/model-policy.test.mjs
+	cd server && npm test
 	node ./scripts/ci/check-server-boundary.mjs
 
 test-result-fixtures:

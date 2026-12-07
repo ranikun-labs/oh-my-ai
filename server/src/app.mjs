@@ -6,6 +6,10 @@ import { SERVER_RUNTIME_CAPABILITIES } from "./runtime-capabilities.mjs";
 import {
   TOOL_NAME, loadToolContract, outputErrors, runModelPolicy, validateToolInput,
 } from "./tools/model-policy.mjs";
+import {
+  TOOL_NAME as TECH_HIVE_TOOL_NAME, loadToolContract as loadTechHiveContract, outputErrors as techHiveOutputErrors,
+  runTechHiveCheck, summaryLine as techHiveSummaryLine, validateToolInput as validateTechHiveInput,
+} from "./tools/tech-hive-check.mjs";
 
 export const SERVER_NAME = "oh-my-ai-remote-harness";
 export const SERVER_VERSION = "0.1.0";
@@ -23,6 +27,18 @@ export function buildTools({ env = process.env, runtimeCapabilities = SERVER_RUN
       run: args => runModelPolicy(args, { env, runtimeCapabilities }),
       validateInput: validateToolInput,
       validateOutput: outputErrors,
+    },
+    {
+      name: TECH_HIVE_TOOL_NAME,
+      description: "Tech Hive 게시 전 검사. 초안(draft)과 승인 원본(original)을 비교해 PASS 또는 BLOCK을 돌려준다. 읽기 전용. 이 도구만 본문을 서버로 받는 예외이며, 본문은 저장하지 않고 로그에도 남기지 않는다. 로컬에서 실행할 수 없는 클라이언트용이고, Claude Code·Codex는 로컬 CLI를 쓴다.",
+      inputSchema: loadTechHiveContract().input,
+      outputSchema: loadTechHiveContract().output,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      run: args => runTechHiveCheck(args),
+      // content 텍스트는 한 줄 요약만 준다 (전체 판정은 structuredContent). 본문은 어디에도 다시 싣지 않는다.
+      summarize: techHiveSummaryLine,
+      validateInput: validateTechHiveInput,
+      validateOutput: techHiveOutputErrors,
     },
   ];
 }
@@ -66,7 +82,8 @@ export function createMcpServer(options = {}) {
     }
     const outErrors = tool.validateOutput(output);
     if (outErrors.length > 0) return errorResult("응답이 출력 계약과 맞지 않아 전달하지 않았습니다.");
-    return { content: [{ type: "text", text: JSON.stringify(output) }], structuredContent: output };
+    const text = tool.summarize ? tool.summarize(output) : JSON.stringify(output);
+    return { content: [{ type: "text", text }], structuredContent: output };
   });
 
   return server;
