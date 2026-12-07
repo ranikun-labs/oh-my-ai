@@ -1,0 +1,389 @@
+// Claude Code 세션 JSONL(~/.claude/projects/<slug>/<sessionId>.jsonl)에서 오늘 토큰 사용량을 집계한다.
+// 순수 함수 위주다. 파일 읽기는 collectClaudeUsage 한 곳뿐이다.
+//
+// 원칙
+// - 허용 목록 필드만 읽는다. message.content, last-prompt, attachment 등 원문은 어떤 경로로도 복사하지 않는다.
+// - 한 API 요청은 여러 줄로 기록되므로 requestId(없으면 message.id) 기준으로 한 번만 센다.
+// - 없거나 정수가 아닌 값은 0이 아니라 null(UNKNOWN)이다. 합계에서는 제외하고 미확인 건수로 따로 보여준다.
+// - 파일 경로(슬러그에 cwd가 들어간다)는 결과에 넣지 않는다.
+
+import fs from "node:fs";
+import path from "node:path";
+
+export const USAGE_SCHEMA = "oh-my-ai.usage-today.v1";
+export const SOURCES_MISSING = Object.freeze(["codex", "claude-otel"]);
+export const PARTIAL_NOTICE = "부분 합계: Claude JSONL만, Codex 미포함";
+export const TOKEN_FIELDS = Object.freeze(["input", "output", "thinking", "cacheRead", "cacheWrite1h", "cacheWrite5m"]);
+const TOKEN_LABELS = Object.freeze({
+  input: "입력",
+  output: "출력",
+  thinking: "추론(참고, 합계 미포함)",
+  cacheRead: "캐시 읽기",
+  cacheWrite1h: "캐시 쓰기 1h",
+  cacheWrite5m: "캐시 쓰기 5m",
+});
+function asInt(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function asStr(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (trimmed === "" || trimmed.length > 256 || /[\u0000-\u001f\u007f]/u.test(trimmed)) return null;
+  return trimmed;
+}
+
+function asObj(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+// 로컬 시간대 기준 "오늘" 구간. 날짜 문자열도 로컬 기준이다.
+export function todayWindow(now = new Date()) {
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  const pad = (n) => String(n).padStart(2, "0");
+  const date = `${start.getFullYear()}-${pad(start.getMonth() + 1)}-${pad(start.getDate())}`;
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UNKNOWN";
+  return { date, timezone, startMs: start.getTime(), endMs: end.getTime() };
+}
+
+// text 한 덩어리를 요청 단위 record 배열로 바꾼다. 같은 파일 안의 중복 행은 여기서 제거한다.
+// file 인자는 진단용으로만 받고 결과에는 저장하지 않는다(경로에 cwd가 들어간다).
+export function parseClaudeSessionJsonl(text, { file = null, surface = "UNKNOWN" } = {}) {
+  const stats = { linesRead: 0, malformedLines: 0, requestsSeen: 0, duplicateRowsRemoved: 0, unkeyedRows: 0 };
+  const records = [];
+  const seen = new Set();
+
+  for (const line of String(text ?? "").split("\n")) {
+    if (line.trim() === "") continue;
+    stats.linesRead += 1;
+
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      stats.malformedLines += 1;
+      continue;
+    }
+    const top = asObj(row);
+    if (!top) {
+      stats.malformedLines += 1;
+      continue;
+    }
+    if (top.type !== "assistant") continue;
+
+    const message = asObj(top.message);
+    const usage = asObj(message?.usage);
+    if (!usage) continue;
+
+    const requestId = asStr(top.requestId);
+    const messageId = asStr(message.id);
+    const key = requestId ?? messageId;
+    if (key === null) {
+      stats.unkeyedRows += 1;
+      continue;
+    }
+    stats.requestsSeen += 1;
+    if (seen.has(key)) {
+      stats.duplicateRowsRemoved += 1;
+      continue;
+    }
+    seen.add(key);
+
+    const details = asObj(usage.output_tokens_details);
+    const cacheCreation = asObj(usage.cache_creation);
+    records.push({
+      source: { runtime: "claude", surface, collector: "jsonl" },
+      scope: {
+        sessionId: asStr(top.sessionId),
+        turnIndex: null,
+        agent: top.isSidechain === true ? "sidechain" : "main",
+        agentId: asStr(top.agentId),
+        repo: null,
+        workRef: null,
+      },
+      identity: {
+        requestId: requestId ?? messageId,
+        messageId,
+        model: asStr(message.model),
+        requestedModel: asStr(top.requestedModel) ?? asStr(message.requestedModel),
+        effort: asStr(top.effort),
+        ts: asStr(top.timestamp),
+      },
+      usage: {
+        input: asInt(usage.input_tokens),
+        output: asInt(usage.output_tokens),
+        thinking: asInt(details?.thinking_tokens),
+        cacheRead: asInt(usage.cache_read_input_tokens),
+        cacheWrite1h: asInt(cacheCreation?.ephemeral_1h_input_tokens),
+        cacheWrite5m: asInt(cacheCreation?.ephemeral_5m_input_tokens),
+      },
+      accuracy: { usage: "observed", identity: "observed", scope: "observed" },
+    });
+  }
+
+  return { records, stats };
+}
+
+// 여러 파일의 record를 합친다. 같은 requestId는 처음 나온 것 하나만 남긴다.
+export function mergeRecords(recordGroups) {
+  const seen = new Set();
+  const merged = [];
+  let removed = 0;
+  for (const group of recordGroups) {
+    for (const record of group) {
+      const key = record.identity.requestId;
+      if (seen.has(key)) {
+        removed += 1;
+        continue;
+      }
+      seen.add(key);
+      merged.push(record);
+    }
+  }
+  return { records: merged, duplicatesRemoved: removed };
+}
+
+function sumField(records, field) {
+  let total = null;
+  let unknown = 0;
+  for (const record of records) {
+    const value = record.usage[field];
+    if (value === null) {
+      unknown += 1;
+      continue;
+    }
+    total = (total ?? 0) + value;
+  }
+  return { total, unknown };
+}
+
+function summarizeGroup(records) {
+  const tokens = {};
+  const unknown = {};
+  for (const field of TOKEN_FIELDS) {
+    const { total, unknown: count } = sumField(records, field);
+    tokens[field] = total;
+    unknown[field] = count;
+  }
+  return { requests: records.length, tokens, unknown };
+}
+
+// window가 있으면 그 구간의 record만 센다. 시각이 없거나 깨진 record는 집계에서 빼고 건수만 보고한다.
+export function summarizeUsage(records, { groupBy = null, window = null, coverage = null } = {}) {
+  const inWindow = [];
+  let excludedOutsideWindow = 0;
+  let excludedNoTimestamp = 0;
+  for (const record of records) {
+    if (!window) {
+      inWindow.push(record);
+      continue;
+    }
+    const ms = record.identity.ts === null ? NaN : Date.parse(record.identity.ts);
+    if (!Number.isFinite(ms)) {
+      excludedNoTimestamp += 1;
+      continue;
+    }
+    if (ms < window.startMs || ms >= window.endMs) {
+      excludedOutsideWindow += 1;
+      continue;
+    }
+    inWindow.push(record);
+  }
+
+  const summary = {
+    schema: USAGE_SCHEMA,
+    period: window ? { date: window.date, timezone: window.timezone } : null,
+    scope: { runtime: "claude", surface: "UNKNOWN", partial: true, notice: PARTIAL_NOTICE, sourcesMissing: [...SOURCES_MISSING] },
+    coverage: coverage ? { ...coverage } : null,
+    excluded: { outsideWindow: excludedOutsideWindow, noTimestamp: excludedNoTimestamp },
+    totals: summarizeGroup(inWindow),
+    groups: null,
+    records: inWindow,
+  };
+
+  if (groupBy === "model") {
+    const byModel = new Map();
+    for (const record of inWindow) {
+      const key = record.identity.model ?? "UNKNOWN";
+      if (!byModel.has(key)) byModel.set(key, []);
+      byModel.get(key).push(record);
+    }
+    summary.groups = [...byModel.keys()].sort().map((model) => ({ model, ...summarizeGroup(byModel.get(model)) }));
+  }
+  return summary;
+}
+
+function listJsonlFiles(root) {
+  const out = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && entry.name.endsWith(".jsonl")) out.push(full);
+    }
+  };
+  walk(root);
+  return out;
+}
+
+// 디렉터리를 훑어 record를 모은다. window.startMs 이전에 수정된 파일은 열지 않는다.
+// (오늘 기록이 있는 파일은 오늘 수정되므로 이 생략은 결과를 바꾸지 않는다.)
+export function collectClaudeUsage({ root, window }) {
+  const coverage = {
+    rootFound: false,
+    files: 0,
+    filesSkippedBeforeWindow: 0,
+    filesUnreadable: 0,
+    linesRead: 0,
+    malformedLines: 0,
+    requestsSeen: 0,
+    requestsDeduped: 0,
+    duplicateRowsRemoved: 0,
+    unkeyedRows: 0,
+    sourcesMissing: [...SOURCES_MISSING],
+  };
+  let stat;
+  try {
+    stat = fs.statSync(root);
+  } catch {
+    stat = null;
+  }
+  if (!stat || !stat.isDirectory()) return { records: [], coverage };
+  coverage.rootFound = true;
+
+  const groups = [];
+  for (const file of listJsonlFiles(root)) {
+    let mtimeMs;
+    try {
+      mtimeMs = fs.statSync(file).mtimeMs;
+    } catch {
+      coverage.filesUnreadable += 1;
+      continue;
+    }
+    if (window && mtimeMs < window.startMs) {
+      coverage.filesSkippedBeforeWindow += 1;
+      continue;
+    }
+    let text;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch {
+      coverage.filesUnreadable += 1;
+      continue;
+    }
+    coverage.files += 1;
+    const { records, stats } = parseClaudeSessionJsonl(text, { file });
+    coverage.linesRead += stats.linesRead;
+    coverage.malformedLines += stats.malformedLines;
+    coverage.requestsSeen += stats.requestsSeen;
+    coverage.duplicateRowsRemoved += stats.duplicateRowsRemoved;
+    coverage.unkeyedRows += stats.unkeyedRows;
+    groups.push(records);
+  }
+
+  const merged = mergeRecords(groups);
+  coverage.requestsDeduped = merged.records.length;
+  coverage.duplicateRowsRemoved += merged.duplicatesRemoved;
+  return { records: merged.records, coverage };
+}
+
+// 사람이 읽는 한국어 출력. 미확인(null)은 0이 아니라 UNKNOWN으로 쓴다.
+export function renderUsageText(summary) {
+  const fmt = (v) => (v === null ? "UNKNOWN" : v.toLocaleString("en-US"));
+  const lines = [];
+  const period = summary.period ? `${summary.period.date} (로컬 시간대 ${summary.period.timezone})` : "UNKNOWN";
+  lines.push(`Claude 사용량 · 오늘 ${period}`);
+  lines.push(PARTIAL_NOTICE);
+  lines.push(`미수집 소스: ${summary.scope.sourcesMissing.join(", ")}`);
+  if (summary.coverage && !summary.coverage.rootFound) {
+    lines.push("Claude 세션 기록 폴더를 찾지 못했습니다. --root 로 지정할 수 있습니다.");
+  }
+
+  const block = (title, data) => {
+    lines.push(title);
+    lines.push(`  요청 ${data.requests}건`);
+    for (const field of TOKEN_FIELDS) {
+      lines.push(`  ${TOKEN_LABELS[field]} ${fmt(data.tokens[field])}`);
+    }
+    const unknownParts = TOKEN_FIELDS.filter((f) => data.unknown[f] > 0).map((f) => `${TOKEN_LABELS[f]} ${data.unknown[f]}건`);
+    if (unknownParts.length > 0) lines.push(`  미확인으로 제외(UNKNOWN): ${unknownParts.join(" / ")}`);
+  };
+
+  block("합계", summary.totals);
+  if (summary.groups) {
+    if (summary.groups.length === 0) lines.push("모델별: 오늘 기록 없음");
+    for (const group of summary.groups) block(`모델 ${group.model}`, group);
+  }
+
+  if (summary.coverage) {
+    const c = summary.coverage;
+    lines.push(
+      `읽은 파일 ${c.files}개 기준(오늘 아닌 파일은 열지 않음): 줄 ${c.linesRead} · 잘못된 줄 ${c.malformedLines} · 요청 행 ${c.requestsSeen} → 중복 제거 후 요청 ${c.requestsDeduped}건 · 중복 행 제외 ${c.duplicateRowsRemoved} · 요청 키 없는 행 ${c.unkeyedRows}`,
+    );
+  }
+  lines.push(`기간 밖 제외 ${summary.excluded.outsideWindow}건 · 시각 없는 행 제외 ${summary.excluded.noTimestamp}건`);
+  lines.push("추론 토큰은 출력과 겹칠 수 있어 별도 표시만 하고 합계에 넣지 않았습니다(겹침 여부 미확인).");
+  return `${lines.join("\n")}\n`;
+}
+
+const USAGE_TEXT = [
+  "usage: oh-my-ai usage today [--group-by model] [--json] [--root <dir>]",
+];
+
+// CLI 인자 처리. 반환값은 종료 코드다. 잘못된 인자는 2.
+export function runUsageCommand(argv, { env = process.env, now = new Date(), stdout, stderr } = {}) {
+  const fail = (message) => {
+    stderr.write(`${message}\n`);
+    for (const line of USAGE_TEXT) stderr.write(`${line}\n`);
+    return 2;
+  };
+
+  if (argv[0] !== "today") return fail(argv[0] ? `unknown usage subcommand: ${argv[0]}` : "usage subcommand required: today");
+
+  let groupBy = null;
+  let json = false;
+  let root = null;
+  const rest = argv.slice(1);
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === "--json") {
+      if (json) return fail("--json given more than once");
+      json = true;
+    } else if (arg === "--group-by") {
+      if (groupBy !== null) return fail("--group-by given more than once");
+      const value = rest[i + 1];
+      if (value !== "model") return fail(`--group-by supports only "model" (got: ${value ?? "nothing"})`);
+      groupBy = value;
+      i += 1;
+    } else if (arg === "--root") {
+      if (root !== null) return fail("--root given more than once");
+      const value = rest[i + 1];
+      if (typeof value !== "string" || value === "" || value.startsWith("--")) return fail("--root requires a directory");
+      root = value;
+      i += 1;
+    } else {
+      return fail(`unknown argument: ${arg}`);
+    }
+  }
+
+  const home = env.HOME || "";
+  const resolvedRoot = root ?? path.join(home, ".claude", "projects");
+  const window = todayWindow(now);
+  const { records, coverage } = collectClaudeUsage({ root: resolvedRoot, window });
+  const summary = summarizeUsage(records, { groupBy, window, coverage });
+
+  if (json) {
+    stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+  } else {
+    stdout.write(renderUsageText(summary));
+  }
+  return 0;
+}
