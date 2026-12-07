@@ -1,6 +1,6 @@
 ---
 name: cloud-local-session-bridge
-description: Use first — before telling the user to paste anything — when a Claude Code cloud session must reach the owner's own computer (Mac mini, Windows, WSL2) or a local/Remote Control session on it — to hand off work, send a prompt, or receive results — or when such a connection "doesn't work". By default gives the prompt, bridge environment and model to the owner; uses create_session on the device's bridge environment only when the owner explicitly asks (user approval still required); diagnoses which direction is blocked (folder attach, session listing, message send) and the owner approval each needs, instead of retrying blindly or falling back to copy-paste too early.
+description: Use first — before telling the user to paste anything — when a Claude Code cloud session must reach the owner's own computer (Mac mini, Windows, WSL2) or a local/Remote Control session on it — to hand off work, send a prompt, or receive results — or when such a connection "doesn't work". By default gives the prompt, bridge environment and model to the owner; uses create_session on the device's bridge environment only when the owner explicitly asks and exactly one repository is attached (user approval still required); diagnoses which direction is blocked (folder attach, session listing, message send) and the owner approval each needs, instead of retrying blindly or falling back to copy-paste too early.
 metadata:
   source: born-here
   summary: 클라우드 세션과 로컬(Mac·Windows) 세션 사이 연결이 막힐 때 막힌 방향을 진단하고 필요한 승인만 받아 인계하는 플레이북
@@ -47,7 +47,7 @@ metadata:
 
 # Cloud ↔ Local session bridge
 
-> **먼저 할 것:** 클라우드에서 로컬 기기(Mac·Windows)로 일을 넘길 때 AI가 세션을 직접 만들지 않는다. `create_session(environment_id=<bridge 환경>)`은 Owner가 명시적으로 요청한 경우에만 쓴다. 그 외에는 프롬프트·환경·모델을 Owner에게 주고 Owner가 만든다(ADR-0008 §3.3, communication-spec §3). 세션 생성은 사용자 승인 범위 안에서만 진행한다(prompt가 승인 없이 실행된다는 동작은 이 절차에서 검증되지 않았다). 기존 세션은 이미 작업 중이거나 대기 중일 때만 이어 쓴다. 기본 경로는 프롬프트를 Owner에게 주고 Owner가 붙여 넣거나 실행하는 것이다. 자동 세션 생성(create_session)은 Owner가 명시 요청한 경우에만 쓴다.
+> **먼저 할 것:** 클라우드에서 로컬 기기(Mac·Windows)로 일을 넘길 때 AI가 세션을 직접 만들지 않는다. `create_session`은 Owner가 명시적으로 요청했고 붙일 저장소가 정확히 1개인 경우에만 쓴다. 그 외에는 프롬프트·환경·모델을 Owner에게 주고 Owner가 만든다(ADR-0008 §3.3, communication-spec §3). 세션 생성은 사용자 승인 범위 안에서만 진행한다(prompt가 승인 없이 실행된다는 동작은 이 절차에서 검증되지 않았다). 기존 세션은 이미 작업 중이거나 대기 중일 때만 이어 쓴다. 기본 경로는 프롬프트를 Owner에게 주고 Owner가 붙여 넣거나 실행하는 것이다. 자동 세션 생성(create_session)은 Owner가 명시 요청한 경우에만 쓴다.
 
 클라우드 세션(claude.ai/code)과 사용자의 컴퓨터(Mac mini, Windows 등)에서 도는 로컬 세션 사이에 일을 넘기거나 결과를 받을 때 쓰는 플레이북이다.
 
@@ -63,17 +63,18 @@ metadata:
 
 ## 새 세션을 만드는 길: 로컬 기기에 새 세션을 만든다 (create_session, Owner 명시 요청 시에만)
 
-실행 조건: Owner가 명시적으로 요청한 경우에만 아래 절차를 쓴다. 그 외에는 prompt와 bridge 환경·모델을 Owner에게 주고 Owner가 앱에서 만든다.
+실행 조건(둘 다 충족해야 한다): (1) Owner가 명시적으로 요청했고, (2) 붙일 저장소가 정확히 1개다. 하나라도 아니면 세션을 만들지 않고 prompt·저장소 목록·모델을 Owner에게 준다(ADR-0008 §3.3).
 
 기존 로컬 세션에 메시지를 보내면, 받는 쪽은 그 메시지를 동료 세션의 데이터로만 취급하며, 그 세션에서 추가 승인이 필요할 수 있다.
 `create_session`으로 그 기기에 **새 세션**을 만드는 경로는 다르게 동작할 수 있다. 다만 prompt가 첫 작업으로 실행되는지와 결과 회신 경로는 이 절차에서 검증되지 않았으므로 확인 후에만 의존한다.
 
 1. `list_sessions`에서 `environment_kind: "bridge"`인 로컬 세션을 찾고, `get_session`으로 그 세션의 `environment_id`(예: Mac mini bridge 환경)를 얻는다.
 2. 처음 한 번은 `confirm_repository_trust`로 신뢰 승인을 받는다(아래 '절차' 3번 C와 같은 절차).
-3. `create_session(environment_id=<bridge 환경>, model, title, prompt=<할 일 전체와 회신 방법>)`을 호출한다. 생성된 세션은 `parent_session_id`로 부모에 묶인다.
-4. 그 기기에서 Claude 앱이나 `claude remote-control`이 켜져 있어야 한다. 꺼져 있으면 세션이 "연결 대기"로 남는다.
-5. 폴더 직접 연결(`request_computer_folder`, 폴더가 `not_available`)과는 다른 경로다. 폴더가 막혀 있어도 bridge 환경으로 세션 생성과 메시지는 동작한다.
-6. 키 입력, 실제 모델 호출, 배포처럼 사람이 확인할 단계는 prompt 안에 "그 시점에 사용자를 불러라"로 명시한다.
+3. 호출 전에 붙일 저장소가 정확히 1개인지 확인한다. 0개이거나 2개 이상이면 `create_session`을 호출하지 않고 prompt·저장소 목록·모델을 Owner에게 준다.
+4. `create_session(environment_id=<bridge 환경>, source_url=<저장소 1개 URL>, model, title, prompt=<할 일 전체와 회신 방법>)`을 호출한다. 생성된 세션은 `parent_session_id`로 부모에 묶인다.
+5. 그 기기에서 Claude 앱이나 `claude remote-control`이 켜져 있어야 한다. 꺼져 있으면 세션이 "연결 대기"로 남는다.
+6. 폴더 직접 연결(`request_computer_folder`, 폴더가 `not_available`)과는 다른 경로다. 폴더가 막혀 있어도 bridge 환경으로 세션 생성과 메시지는 동작한다.
+7. 키 입력, 실제 모델 호출, 배포처럼 사람이 확인할 단계는 prompt 안에 "그 시점에 사용자를 불러라"로 명시한다.
 
 이미 진행 중인 로컬 세션(작업트리, 대기 상태 보유)이 있으면 새로 만들지 말고 그 세션을 이어 쓴다. 중복 세션은 같은 작업을 두 번 실행할 위험이 있다.
 
