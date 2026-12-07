@@ -1,0 +1,520 @@
+// RPL-295 docs 레포 AI 지식 구조 도구 (ohmyai knowledge init|manifest|check).
+// 근거: shared-ai-architecture ADR-0008 §3.2 (docs 레포 4칸: 정본·adr/·decisions/·history/).
+// 안전 경계:
+//  - init 은 기본 계획만 출력한다. --apply 일 때만 "없는" 파일을 만든다(wx 플래그, 덮어쓰기 0건).
+//  - manifest 는 기본 stdout 출력. --apply 일 때만 <root>/knowledge-manifest.json 을 쓴다.
+//  - check 는 읽기 전용. 구조 오류 또는 목록 drift 면 exit 1.
+//  - 상태값처럼 기존 관례와 어긋나는 값은 경고(warning)이며 실패시키지 않는다(Owner 결정, RPL-295).
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+
+export const MANIFEST_FILE = "knowledge-manifest.json";
+export const TEMPLATE_FILE = "templates/knowledge-frontmatter.md";
+export const TYPES = Object.freeze(["spec", "adr", "decision", "history"]);
+export const STATUSES = Object.freeze(["draft", "accepted", "superseded", "deprecated"]);
+
+// 기록 칸 폴더 이름 → type. 경로 중 어느 깊이에 있어도 인정한다(기존 관례 우선).
+const RECORD_DIRS = Object.freeze({ adr: "adr", decisions: "decision", history: "history" });
+// 단일 파일 기록 관례(finance 계열). 폴더가 아니어도 decisions 칸으로 인정한다.
+const RECORD_FILES = Object.freeze({ "decision-log.md": "decision" });
+// 정본 후보에서 빼는 디렉터리: 원문 입력·템플릿·도구 디렉터리.
+const SKIP_DIRS = new Set([".git", "node_modules", "source-inputs", "templates", ".github"]);
+
+// 기존 레포 상태값 → 4종. 여기 없는 값은 경고 + status_raw 보존.
+const STATUS_MAP = Object.freeze({
+  draft: "draft",
+  proposed: "draft",
+  candidate: "draft",
+  accepted: "accepted",
+  active: "accepted",
+  effective: "accepted",
+  superseded: "superseded",
+  deprecated: "deprecated",
+  retired: "deprecated",
+});
+// 별칭: 앞쪽이 우선. 기존 문서는 수정하지 않고 그대로 읽는다.
+const ID_KEYS = ["id", "adr_id", "decision_id", "document_id"];
+const STATUS_KEYS = ["status", "document_status", "lifecycle_status"];
+const ARTIFACT_TYPE_MAP = Object.freeze({ "architecture-decision": "adr", adr: "adr", decision: "decision" });
+const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const FILENAME_ID = /^([A-Z][A-Z0-9]*-\d+)(?:[-_.].*)?$/;
+
+// ---------- frontmatter ----------
+
+// 최소 YAML 머리말 파서: 최상위 스칼라, [] / [a, b] 인라인 배열, "- item" 블록 배열만 읽는다.
+// 중첩 매핑은 무시한다. "- key: value" 항목은 value 를 취한다(finance supersedes 표기 대응).
+export function parseFrontmatter(text) {
+  const lines = text.split(/\r?\n/);
+  if (lines[0] !== "---") return null;
+  const end = lines.indexOf("---", 1);
+  if (end < 0) return null;
+  const data = {};
+  let listKey = null;
+  for (const raw of lines.slice(1, end)) {
+    if (!raw.trim() || raw.trimStart().startsWith("#")) continue;
+    const top = /^([A-Za-z_][A-Za-z0-9_-]*):(?:\s+(.*))?$/.exec(raw);
+    if (top) {
+      const [, key, rest = ""] = top;
+      const value = rest.trim();
+      listKey = null;
+      if (value === "") {
+        data[key] = [];
+        listKey = key;
+      } else if (value.startsWith("[") && value.endsWith("]")) {
+        const inner = value.slice(1, -1).trim();
+        data[key] = inner ? inner.split(",").map(v => unquote(v.trim())).filter(Boolean) : [];
+      } else {
+        data[key] = unquote(value);
+      }
+      continue;
+    }
+    const item = /^\s+-\s+(.*)$/.exec(raw);
+    if (item && listKey && Array.isArray(data[listKey])) {
+      let v = item[1].trim();
+      const kv = /^[A-Za-z_][A-Za-z0-9_-]*:\s+(.*)$/.exec(v);
+      if (kv) v = kv[1].trim();
+      data[listKey].push(unquote(v));
+    }
+  }
+  // 블록 배열도 아니고 값도 없던 키(중첩 매핑 등)는 빈 배열로 남는다. 스칼라가 필요한 칸은 호출부에서 거른다.
+  return data;
+}
+
+function unquote(v) {
+  if (v.length >= 2 && ((v[0] === '"' && v.at(-1) === '"') || (v[0] === "'" && v.at(-1) === "'"))) return v.slice(1, -1);
+  return v;
+}
+
+function firstScalar(data, keys) {
+  for (const k of keys) {
+    const v = data?.[k];
+    if (typeof v === "string" && v !== "" && v !== "null" && v !== "~") return v;
+  }
+  return null;
+}
+
+function listOf(v) {
+  if (Array.isArray(v)) return v.filter(x => x && x !== "null");
+  if (typeof v === "string" && v && v !== "null" && v !== "~") return [v];
+  return [];
+}
+
+// 참조 값의 앞 id 토큰만 쓴다. 예: "ADR-0017 (partial; ...)" → "ADR-0017" (foundation 관례: 부분 대체 주석).
+function refsOf(v) {
+  return [...new Set(listOf(v).map(x => /^[A-Za-z0-9][A-Za-z0-9._-]*/.exec(String(x).trim())?.[0]).filter(Boolean))].sort();
+}
+
+// ---------- scan ----------
+
+function walkMarkdown(root) {
+  const out = [];
+  const stack = [""];
+  while (stack.length) {
+    const rel = stack.pop();
+    const abs = path.join(root, rel);
+    let entries;
+    try {
+      entries = fs.readdirSync(abs, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      const childRel = rel ? `${rel}/${e.name}` : e.name;
+      // 심볼릭 링크는 따라가지 않는다(레포 밖 문서 유입 방지).
+      if (e.isSymbolicLink()) continue;
+      if (e.isDirectory()) {
+        if (!SKIP_DIRS.has(e.name)) stack.push(childRel);
+      } else if (e.isFile() && e.name.toLowerCase().endsWith(".md")) {
+        out.push(childRel);
+      }
+    }
+  }
+  return out.sort();
+}
+
+// git 이 무시하는 경로를 거른다. git 레포가 아니면 거르지 않고 경고만 남긴다.
+function gitIgnored(root, rels, warnings) {
+  if (rels.length === 0) return new Set();
+  const inside = spawnSync("git", ["-C", root, "rev-parse", "--is-inside-work-tree"], { encoding: "utf8" });
+  if (inside.status !== 0) {
+    warnings.push("not a git work tree: .gitignore filtering skipped");
+    return new Set();
+  }
+  const r = spawnSync("git", ["-C", root, "check-ignore", "--stdin", "-z"], { input: rels.join("\0"), encoding: "utf8" });
+  // exit 0: 일부 무시됨, 1: 무시 없음, 그 밖: 오류
+  if (r.status !== 0 && r.status !== 1) {
+    warnings.push(`git check-ignore failed (exit ${r.status}): .gitignore filtering skipped`);
+    return new Set();
+  }
+  return new Set(r.stdout.split("\0").filter(Boolean));
+}
+
+function recordTypeOf(rel) {
+  const parts = rel.split("/");
+  const base = parts.at(-1);
+  if (RECORD_FILES[base]) return RECORD_FILES[base];
+  for (const dir of parts.slice(0, -1).reverse()) {
+    if (RECORD_DIRS[dir]) return RECORD_DIRS[dir];
+  }
+  return null;
+}
+
+function idFromFilename(rel) {
+  const stem = path.posix.basename(rel).replace(/\.md$/i, "");
+  const m = FILENAME_ID.exec(stem);
+  return m ? m[1] : stem;
+}
+
+function normalizeStatus(raw, rel, warnings) {
+  if (raw == null) return { status: null };
+  const mapped = STATUS_MAP[String(raw).trim().toLowerCase()];
+  if (!mapped) {
+    warnings.push(`${rel}: status "${raw}" has no mapping to ${STATUSES.join("|")}; kept as status_raw`);
+    return { status: null, status_raw: raw };
+  }
+  return mapped === raw ? { status: mapped } : { status: mapped, status_raw: raw };
+}
+
+function normalizeType(data, rel, recordType, warnings) {
+  const explicit = firstScalar(data, ["type"]);
+  if (explicit) {
+    if (TYPES.includes(explicit)) return explicit;
+    warnings.push(`${rel}: type "${explicit}" is not one of ${TYPES.join("|")}; inferred from folder`);
+  } else {
+    const artifact = firstScalar(data, ["artifact_type"]);
+    if (artifact) return ARTIFACT_TYPE_MAP[artifact] ?? "spec";
+  }
+  return recordType ?? "spec";
+}
+
+// 반환: { manifest, errors, warnings, coverage }
+export function buildManifest(rootInput) {
+  const root = path.resolve(rootInput);
+  const errors = [];
+  const warnings = [];
+  const all = walkMarkdown(root);
+  const ignored = gitIgnored(root, all, warnings);
+  const candidates = all.filter(rel => !ignored.has(rel));
+  const docs = [];
+  let fromFrontmatter = 0;
+  let fromFilename = 0;
+  let internal = 0;
+
+  for (const rel of candidates) {
+    const text = fs.readFileSync(path.join(root, rel), "utf8");
+    const data = parseFrontmatter(text) ?? {};
+    if (/^(true|yes)$/i.test(firstScalar(data, ["internal"]) ?? "")) {
+      internal += 1;
+      continue;
+    }
+    const recordType = recordTypeOf(rel);
+    let id = firstScalar(data, ID_KEYS);
+    let idSource = "frontmatter";
+    if (!id) {
+      // 머리말 id 가 없으면 기록 칸(adr/·decisions/·history/·decision-log.md)에 있을 때만 파일명에서 추론한다.
+      // 각 칸의 README 는 색인 문서라 기록으로 보지 않는다.
+      if (!recordType || /^readme\.md$/i.test(path.posix.basename(rel))) continue;
+      id = idFromFilename(rel);
+      idSource = "filename";
+    }
+    if (!ID_PATTERN.test(id)) {
+      warnings.push(`${rel}: id "${id}" does not match ${ID_PATTERN}; not listed`);
+      continue;
+    }
+    const entry = {
+      id,
+      type: normalizeType(data, rel, recordType, warnings),
+      ...normalizeStatus(firstScalar(data, STATUS_KEYS), rel, warnings),
+      owner: firstScalar(data, ["owner"]),
+      supersedes: refsOf(data.supersedes),
+      superseded_by: [],
+      path: rel,
+      id_source: idSource,
+    };
+    entry._recorded_superseded_by = data.superseded_by === undefined ? null : refsOf(data.superseded_by);
+    docs.push(entry);
+    if (idSource === "frontmatter") fromFrontmatter += 1;
+    else fromFilename += 1;
+  }
+
+  const byId = new Map();
+  for (const d of docs) {
+    if (byId.has(d.id)) errors.push(`duplicate id "${d.id}": ${byId.get(d.id).path}, ${d.path}`);
+    else byId.set(d.id, d);
+  }
+  for (const d of docs) {
+    for (const target of d.supersedes) {
+      const t = byId.get(target);
+      if (!t) errors.push(`${d.path}: supersedes "${target}" which is not in the manifest`);
+      else if (!t.superseded_by.includes(d.id)) t.superseded_by.push(d.id);
+    }
+  }
+  for (const d of docs) {
+    d.superseded_by.sort();
+    const recorded = d._recorded_superseded_by;
+    delete d._recorded_superseded_by;
+    // 문서에 적힌 superseded_by 는 비어 있지 않을 때만 계산값과 비교한다(빈 배열은 "미기록"과 같다).
+    if (recorded && recorded.length > 0 && recorded.join("\0") !== d.superseded_by.join("\0")) {
+      errors.push(`${d.path}: recorded superseded_by [${recorded.join(", ")}] != computed [${d.superseded_by.join(", ")}]`);
+    }
+  }
+  docs.sort((a, b) => a.id.localeCompare(b.id) || a.path.localeCompare(b.path));
+
+  const manifest = {
+    schema_version: 1,
+    source: "frontmatter id (id|adr_id|decision_id|document_id) + record-folder filenames (adr/, decisions/, history/, decision-log.md)",
+    documents: docs,
+  };
+  const coverage = {
+    candidates: candidates.length - internal,
+    listed: docs.length,
+    from_frontmatter: fromFrontmatter,
+    from_filename: fromFilename,
+    ignored: ignored.size,
+    internal,
+  };
+  return { manifest, errors, warnings, coverage };
+}
+
+export function serializeManifest(manifest) {
+  return `${JSON.stringify(manifest, null, 2)}\n`;
+}
+
+export function coverageLine(c) {
+  return `coverage: 정본 후보 ${c.candidates}개 중 ${c.listed}개 목록화 (머리말 ${c.from_frontmatter}, 파일명 추론 ${c.from_filename}; gitignore 제외 ${c.ignored}, internal 제외 ${c.internal})`;
+}
+
+// ---------- init ----------
+
+function findDir(root, name) {
+  for (const base of ["", "docs"]) {
+    const rel = base ? `${base}/${name}` : name;
+    const st = safeLstat(path.join(root, rel));
+    if (st?.isDirectory()) return rel;
+  }
+  return null;
+}
+
+function findFile(root, name) {
+  for (const base of ["", "docs"]) {
+    const rel = base ? `${base}/${name}` : name;
+    if (safeLstat(path.join(root, rel))?.isFile()) return rel;
+  }
+  return null;
+}
+
+function safeLstat(p) {
+  try {
+    return fs.lstatSync(p);
+  } catch {
+    return null;
+  }
+}
+
+const SLOT_README = {
+  adr: "# ADR\n\n설계 결정 기록. 확정 후 본문은 바꾸지 않는다. 바꿀 땐 새 ADR을 쓰고 기존 ADR은 `status: superseded`, 새 ADR은 `supersedes: [<기존 id>]`.\n",
+  decisions: "# Decisions\n\nOwner 의사결정 로그. 추가만 한다. 한 줄 형식: 날짜 · 결정 · 근거 링크 · Jira 키.\n",
+  history: "# History\n\n폐기안·조사 기록. 추가만 한다.\n",
+};
+
+export const FRONTMATTER_TEMPLATE = `---
+id: <레포 안에서 유일. 예: ADR-0001, DEC-0001, spec.auth-token>
+type: <spec | adr | decision | history>
+status: <draft | accepted | superseded | deprecated>
+owner: <책임 역할 또는 팀>
+supersedes: []
+---
+
+<!--
+oh-my-ai knowledge 머리말 템플릿 (RPL-295).
+- id 가 있는 문서만 knowledge-manifest.json 에 들어간다. adr/·decisions/·history/ 의 문서는 id 가 없으면 파일명에서 추론한다.
+- 기존 키도 그대로 읽는다: adr_id·decision_id·document_id → id, document_status·lifecycle_status → status, artifact_type → type.
+- superseded_by 는 적지 않는다. 목록 생성 때 supersedes 로부터 계산한다.
+- 목록 갱신: ohmyai knowledge manifest <docs-repo> --apply / 검사: ohmyai knowledge check <docs-repo>
+-->
+`;
+
+const README_FIRST_LINE = /^이 레포는 .+의 정본 spec이다\.?$/;
+
+// 반환: { root, actions: [{kind:"create"|"exists"|"manual", path, note, content?}], errors, warnings }
+export function planInit(rootInput) {
+  const root = path.resolve(rootInput);
+  const actions = [];
+  const st = safeLstat(root);
+  if (!st?.isDirectory()) return { root, actions, errors: [`not a directory: ${rootInput}`], warnings: [] };
+  const base = safeLstat(path.join(root, "docs"))?.isDirectory() ? "docs" : "";
+  const at = name => (base ? `${base}/${name}` : name);
+
+  actions.push({ kind: "exists", path: ".", note: "정본: 현재 위치 유지 (이동하지 않음)" });
+  for (const slot of ["adr", "decisions", "history"]) {
+    const dir = findDir(root, slot);
+    if (dir) {
+      actions.push({ kind: "exists", path: `${dir}/`, note: `${slot} 칸: 기존 폴더 사용` });
+      continue;
+    }
+    if (slot === "decisions") {
+      const log = findFile(root, "decision-log.md");
+      if (log) {
+        actions.push({ kind: "exists", path: log, note: "decisions 칸: 기존 decision-log.md 사용" });
+        continue;
+      }
+    }
+    actions.push({ kind: "create", path: `${at(slot)}/README.md`, note: `${slot} 칸 신설`, content: SLOT_README[slot] });
+  }
+
+  const readme = safeLstat(path.join(root, "README.md"));
+  const repoName = path.basename(root);
+  if (!readme) {
+    actions.push({
+      kind: "create",
+      path: "README.md",
+      note: "README 첫 줄 안내",
+      content: `이 레포는 ${repoName}의 정본 spec이다.\n\n# ${repoName}\n\n문서 머리말 형식: \`${TEMPLATE_FILE}\`. 문서 목록: \`${MANIFEST_FILE}\`.\n`,
+    });
+  } else {
+    const first = fs.readFileSync(path.join(root, "README.md"), "utf8").split(/\r?\n/).find(l => l.trim()) ?? "";
+    if (README_FIRST_LINE.test(first.trim())) actions.push({ kind: "exists", path: "README.md", note: "README 첫 줄 안내 있음" });
+    else actions.push({ kind: "manual", path: "README.md", note: `첫 줄에 "이 레포는 <제품>의 정본 spec이다." 추가 필요 (덮어쓰지 않음)` });
+  }
+
+  if (safeLstat(path.join(root, TEMPLATE_FILE))) actions.push({ kind: "exists", path: TEMPLATE_FILE, note: "머리말 템플릿 있음" });
+  else actions.push({ kind: "create", path: TEMPLATE_FILE, note: "머리말 템플릿", content: FRONTMATTER_TEMPLATE });
+
+  const built = buildManifest(root);
+  if (safeLstat(path.join(root, MANIFEST_FILE))) {
+    actions.push({ kind: "exists", path: MANIFEST_FILE, note: "문서 목록 있음 (갱신은 knowledge manifest --apply)" });
+  } else if (built.errors.length > 0) {
+    actions.push({ kind: "manual", path: MANIFEST_FILE, note: `구조 오류 ${built.errors.length}건으로 목록 생성 보류 (knowledge check 참고)` });
+  } else {
+    actions.push({ kind: "create", path: MANIFEST_FILE, note: `문서 목록 (${built.manifest.documents.length}건)`, content: serializeManifest(built.manifest) });
+  }
+  return { root, actions, errors: [], warnings: built.warnings, coverage: built.coverage };
+}
+
+// 없는 파일만 만든다. 쓰기 전에 모든 대상의 부모 경로가 레포 안인지 먼저 확인한다(심볼릭 링크로 밖으로 나가면 전부 거부, 부분 쓰기 없음).
+function nearestExisting(p) {
+  let cur = p;
+  while (!safeLstat(cur)) cur = path.dirname(cur);
+  return fs.realpathSync(cur);
+}
+
+export function applyInit(plan) {
+  const realRoot = fs.realpathSync(plan.root);
+  const creates = plan.actions.filter(a => a.kind === "create");
+  for (const a of creates) {
+    const real = nearestExisting(path.dirname(path.join(plan.root, a.path)));
+    if (real !== realRoot && !real.startsWith(`${realRoot}${path.sep}`)) {
+      throw new Error(`refusing to write outside repository: ${a.path}`);
+    }
+  }
+  const written = [];
+  for (const a of creates) {
+    const target = path.join(plan.root, a.path);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    try {
+      fs.writeFileSync(target, a.content, { encoding: "utf8", flag: "wx" });
+      written.push(a.path);
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+    }
+  }
+  return written;
+}
+
+// ---------- CLI ----------
+
+const USAGE = [
+  "usage: ohmyai knowledge init <docs-repo> [--apply]       4칸 구조 계획 (기본 dry-run). --apply: 없는 파일만 생성",
+  "       ohmyai knowledge manifest <docs-repo> [--apply]   문서 목록 JSON 출력. --apply: knowledge-manifest.json 쓰기",
+  "       ohmyai knowledge check <docs-repo>                목록이 원본과 다르거나 구조 오류면 exit 1",
+];
+
+export function runKnowledge(args, { out, err, cwd = process.cwd() }) {
+  const [sub, ...rest] = args;
+  let apply = false;
+  const positional = [];
+  for (const a of rest) {
+    if (a === "--apply") apply = true;
+    else if (a.startsWith("-")) {
+      err(`unknown argument: ${a}`);
+      USAGE.forEach(l => out(l));
+      return 2;
+    } else positional.push(a);
+  }
+  if (!["init", "manifest", "check"].includes(sub) || positional.length !== 1 || (sub === "check" && apply)) {
+    if (sub && !["init", "manifest", "check", "help", "--help", "-h"].includes(sub)) err(`unknown knowledge command: ${sub}`);
+    USAGE.forEach(l => out(l));
+    return sub === "help" || sub === "--help" || sub === "-h" ? 0 : 2;
+  }
+  const target = path.resolve(cwd, positional[0]);
+  if (!safeLstat(target)?.isDirectory()) {
+    err(`not a directory: ${positional[0]}`);
+    return 2;
+  }
+
+  if (sub === "init") {
+    const plan = planInit(target);
+    for (const w of plan.warnings) err(`warning: ${w}`);
+    out(`knowledge init ${apply ? "(apply)" : "(dry-run)"}: ${target}`);
+    for (const a of plan.actions) out(`  ${a.kind.padEnd(6)} ${a.path}  — ${a.note}`);
+    out(coverageLine(plan.coverage));
+    if (!apply) {
+      const n = plan.actions.filter(a => a.kind === "create").length;
+      out(n ? `dry-run: ${n}개 파일 생성 예정. 쓰려면 --apply` : "변경 없음");
+      return 0;
+    }
+    let written;
+    try {
+      written = applyInit(plan);
+    } catch (e) {
+      err(`error: ${e.message}`);
+      return 1;
+    }
+    out(written.length ? `written: ${written.length}개` : "변경 없음");
+    return 0;
+  }
+
+  const built = buildManifest(target);
+  for (const w of built.warnings) err(`warning: ${w}`);
+  for (const e of built.errors) err(`error: ${e}`);
+  const json = serializeManifest(built.manifest);
+  const manifestPath = path.join(target, MANIFEST_FILE);
+
+  if (sub === "manifest") {
+    if (built.errors.length > 0) {
+      err(`${built.errors.length} structural error(s); manifest not written`);
+      err(coverageLine(built.coverage));
+      return 1;
+    }
+    if (!apply) {
+      process.stdout.write(json);
+      err(coverageLine(built.coverage));
+      return 0;
+    }
+    const prev = safeLstat(manifestPath);
+    if (prev && !prev.isFile()) {
+      err(`refusing to write: ${MANIFEST_FILE} is not a regular file`);
+      return 1;
+    }
+    const same = prev && fs.readFileSync(manifestPath, "utf8") === json;
+    if (!same) fs.writeFileSync(manifestPath, json, "utf8");
+    out(same ? `${MANIFEST_FILE}: 변경 없음` : `${MANIFEST_FILE}: written (${built.manifest.documents.length}건)`);
+    out(coverageLine(built.coverage));
+    return 0;
+  }
+
+  // check
+  out(coverageLine(built.coverage));
+  let fail = built.errors.length > 0;
+  const cur = safeLstat(manifestPath)?.isFile() ? fs.readFileSync(manifestPath, "utf8") : null;
+  if (cur === null) {
+    err(`drift: ${MANIFEST_FILE} missing (run: ohmyai knowledge manifest <docs-repo> --apply)`);
+    fail = true;
+  } else if (cur !== json) {
+    err(`drift: ${MANIFEST_FILE} differs from sources (run: ohmyai knowledge manifest <docs-repo> --apply)`);
+    fail = true;
+  }
+  out(fail ? "knowledge check: FAIL" : "knowledge check: PASS");
+  return fail ? 1 : 0;
+}

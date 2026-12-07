@@ -1,0 +1,32 @@
+# oh-my-ai knowledge check 예시 워크플로 (RPL-295). 템플릿일 뿐이며 oh-my-ai 가 자동 설치하지 않는다.
+# 사용: docs 레포의 .github/workflows/knowledge-check.yml 로 복사한다.
+# 실패 조건: id 중복, 없는 supersedes 대상, 기록된 superseded_by 불일치, knowledge-manifest.json drift.
+# 고치는 법: 로컬에서 `ohmyai knowledge manifest . --apply` 후 커밋.
+name: knowledge-check
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  knowledge-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: docs-repo
+      - uses: actions/checkout@v4
+        with:
+          repository: ranikun-labs/oh-my-ai
+          # 재현성을 위해 검증된 태그나 커밋 SHA로 고정하는 것을 권장한다.
+          ref: master
+          path: oh-my-ai
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: knowledge check
+        run: node oh-my-ai/scripts/oh-my-ai.mjs knowledge check docs-repo
