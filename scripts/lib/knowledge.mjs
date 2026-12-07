@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { runKnowledgeResolve } from "./knowledge-resolve.mjs";
 
 export const MANIFEST_FILE = "knowledge-manifest.json";
 export const TEMPLATE_FILE = "templates/knowledge-frontmatter.md";
@@ -671,12 +672,15 @@ export function applyInit(plan) {
 
 const USAGE = [
   "usage: ohmyai knowledge init <docs-repo> [--apply]       4칸 구조 계획 (기본 dry-run). --apply: 없는 파일만 생성",
+  "       ohmyai knowledge resolve [--topic \"text\"] [--repos a,b] [--format json|text]   작업 주제의 현재 유효 docs 문서 선택 (ADR-0009)",
   "       ohmyai knowledge manifest <docs-repo> [--apply]   문서 목록 JSON 출력. --apply: knowledge-manifest.json 쓰기",
   "       ohmyai knowledge check <docs-repo>                목록이 원본과 다르거나 구조 오류면 exit 1",
 ];
 
 export function runKnowledge(args, { out, err, cwd = process.cwd() }) {
   const [sub, ...rest] = args;
+  // RPL-319: resolve 는 docs 레포 positional 이 없고 설정 파일의 레포 목록을 읽는다. 로직은 knowledge-resolve.mjs.
+  if (sub === "resolve") return runKnowledgeResolve(rest, { out, err, cwd });
   let apply = false;
   const positional = [];
   for (const a of rest) {
@@ -688,7 +692,7 @@ export function runKnowledge(args, { out, err, cwd = process.cwd() }) {
     } else positional.push(a);
   }
   if (!["init", "manifest", "check"].includes(sub) || positional.length !== 1 || (sub === "check" && apply)) {
-    if (sub && !["init", "manifest", "check", "help", "--help", "-h"].includes(sub)) err(`unknown knowledge command: ${sub}`);
+    if (sub && !["init", "manifest", "check", "resolve", "help", "--help", "-h"].includes(sub)) err(`unknown knowledge command: ${sub}`);
     USAGE.forEach(l => out(l));
     return sub === "help" || sub === "--help" || sub === "-h" ? 0 : 2;
   }
