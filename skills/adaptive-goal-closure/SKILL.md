@@ -88,6 +88,7 @@ Only within an explicitly authorized F4 execution (direct or via dev-main-flow),
 ## Remote mutation and completion gates
 
 - Explicit Skill invocation is **not** permission to Create/Update Jira, spawn Cloud Workers, install globally, modify private policy, merge/rebase/force/clean Git, deploy, or execute DB cutovers.
+- Exception (RPL-290): a low-risk merge that meets every condition in `instructions/harness.md` 린 개발 기본값 is covered by that standing Owner approval, not by this invocation; high-risk merges still need explicit Owner approval.
 - For Jira writes read effective governance and actual field/role permissions first. For Git writes confirm canonical Repo/Base/HEAD, Author/Writer scope and the existing PR template. No implicit task reassignment.
 - A safe isolated patch with tests may be `TECHNICAL_CANDIDATE`; it is **not** a verified remote PR fix. PR CI PASS is not Runtime E2E PASS, and a Draft PR is not Source Merge authorization.
 - Only say `DONE` when the approved Slice Acceptance Criteria have executable evidence and required Review/Owner gates. Otherwise state `PARTIAL`, `BLOCKED`, or `NOT_RUN` precisely.
