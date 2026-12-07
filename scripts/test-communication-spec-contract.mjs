@@ -45,6 +45,15 @@ for (const [label, phrase] of [
   ["term advisory link", "scripts/communication-term-advisory.mjs"],
 ]) assert.ok(spec.includes(phrase), `spec must keep ${label}: ${phrase}`);
 
+// 1-1. Jira 본문 수정은 승인 게이트(work-record-sync 절차)를 거쳐야 한다는 문장이 남아 있어야 한다
+{
+  const scopeLine = spec.split("\n").find(line => line.includes("범위나 결정이 바뀌면"));
+  assert.ok(scopeLine, "spec must state the Jira scope/decision change rule");
+  assert.ok(scopeLine.includes("work-record-sync"), "Jira body edit rule must route through work-record-sync");
+  assert.ok(scopeLine.includes("승인"), "Jira body edit rule must require approval");
+  assert.ok(scopeLine.includes("변경 이력"), "Jira body edit rule must keep the change-history line");
+}
+
 // 2. 상시 지침과 세 스킬은 규격을 링크한다
 const linkers = [
   "instructions/harness.md",
