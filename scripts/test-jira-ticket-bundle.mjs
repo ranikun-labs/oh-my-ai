@@ -140,3 +140,30 @@ console.log("passed: bundle-missing-required-stops-before-search");
 const single = run({ event: "start", runtime: "codex", contract: mkContract("Single"), metadata: mkItem("Single").metadata, capabilities, runtime_evidence });
 assert.equal(single.required_action.type, "jira.search_required");
 console.log("passed: single-path-unchanged");
+
+// 7. Create 단계 예전 상태 재적재 → 같은 자식 Create 요청을 다시 내지 않는다(Create 0)
+s = toPreview(items);
+s = run({ event: "bundle_approval", state: s.state, approval: { status: "approved", preview_id: s.state.preview_id } });
+const atChild0 = JSON.parse(JSON.stringify(s.state));
+s = run({ event: "bundle_create_result", state: s.state, result: created(0, "Bundle A") });
+assert.equal(s.required_action.bundle_index, 1);
+const replay = run({ event: "bundle_create_result", state: atChild0, result: created(0, "Bundle A") });
+assert.equal(replay.required_action, null, "replayed old state must not re-emit child 1 Create");
+assert.equal(replay.report.items[1].status, "not_attempted");
+assert.match(replay.report.allowed_next_step, /소비 원장/);
+// 정상 진행은 그대로 child 1 결과를 받아 child 2를 낸다
+s = run({ event: "bundle_create_result", state: s.state, result: created(1, "Bundle B") });
+assert.equal(s.required_action.bundle_index, 2);
+// 원장 오류는 fail-closed
+s = toPreview(items);
+s = run({ event: "bundle_approval", state: s.state, approval: { status: "approved", preview_id: s.state.preview_id } });
+const ledgerOk = process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR;
+const blocker = path.join(os.tmpdir(), `bundle-ledger-file-${process.pid}`);
+fs.writeFileSync(blocker, "not a dir");
+process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR = path.join(blocker, "sub"); // ENOTDIR → 원장 오류
+r = run({ event: "bundle_create_result", state: s.state, result: created(0, "Bundle A") });
+assert.equal(r.required_action, null);
+assert.match(r.report.allowed_next_step, /fail-closed/);
+process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR = ledgerOk;
+fs.rmSync(blocker, { force: true });
+console.log("passed: bundle-create-stage-replay-fail-closed");
