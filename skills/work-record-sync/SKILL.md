@@ -56,6 +56,10 @@ For Confluence, use the page's purpose, audience, owner, and hierarchy to choose
 
 If the approved workflow includes linking an issue to an existing record, use the exact issue key verified by the [Jira creation workflow](../jira-ticket/SKILL.md) and the existing target record ID. Check current links first and propose only the missing relation. Linking requires its own approval, conflict check, and readback under sections 2–4. If Jira creation is confirmed but linking fails, keep the verified key and resume at link reconciliation. If creation is ambiguous, reconcile it under the Jira creation workflow before proposing a link.
 
+### Body versus comment for Jira scope and decisions
+
+The Jira description is the current baseline: problem, goal, scope, done criteria, and confirmed decisions. A comment is a dated record of progress, PR/SHA, review results, blockers, and the reason for a change. If any baseline item changes, a comment alone is not enough: revise the description within the approval, concurrency, and scope gates below, then add one line to its `변경 이력` section (date, what changed, and the evidence comment or decision). Test: could a new reader know the exact current scope from the description alone? If not, update the description. Do not widen the approved scope while revising it.
+
 ## 2. Prepare an exact proposal
 
 Show the target and each proposed field change as current value → proposed value, with the reason and source evidence. Include the live target version and separate verified facts from assumptions. Propose only fields within the existing approved scope. Do not update unspecified fields or silently turn a Confluence projection into a product decision.
