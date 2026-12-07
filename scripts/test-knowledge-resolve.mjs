@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { judge } from "./lib/knowledge-resolve.mjs";
+import { judge, normalizeRemote, redactText } from "./lib/knowledge-resolve.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = path.join(repoRoot, "scripts", "oh-my-ai.mjs");
@@ -25,12 +25,29 @@ function git(cwd, args) {
   return r.stdout.trim();
 }
 
+// 레포 설정(config)은 실제 config/knowledge-repos.json 대신 루트마다 만든 임시 파일을 쓴다.
+// 고정 원격(https://github.com/...)은 로컬 bare 원격과 달라 remote 검사에서 걸리므로, 테스트 config 의 remote 를 fixture 경로로 준다.
+const configFor = root => `${root}.repos.json`;
+function writeConfig(root, entries) {
+  fs.writeFileSync(configFor(root), JSON.stringify({ repos: entries.map(([id, remote]) => ({ id, remote, branch: "main" })) }));
+}
+function readConfig(root) {
+  return fs.existsSync(configFor(root)) ? JSON.parse(fs.readFileSync(configFor(root), "utf8")).repos.map(r => [r.id, r.remote]) : [];
+}
+
 function cli(args, { env = {} } = {}) {
+  const ri = args.indexOf("--root");
+  const root = ri >= 0 ? args[ri + 1] : (env.OHMYAI_DOCS_ROOT || "");
+  const cfg = root ? { OHMYAI_KNOWLEDGE_REPO_CONFIG: configFor(root) } : {};
   const r = spawnSync(process.execPath, [CLI, "knowledge", ...args], {
     encoding: "utf8",
-    env: { ...process.env, TMPDIR: tmpDir, OHMYAI_DOCS_ROOT: "", ...env },
+    env: { ...process.env, TMPDIR: tmpDir, OHMYAI_DOCS_ROOT: "", ...cfg, ...env },
   });
   return { code: r.status, out: r.stdout, err: r.stderr };
+}
+
+function setOrigin(clone, url) {
+  git(clone, ["remote", "set-url", "origin", url]);
 }
 
 function resolveJson(args) {
@@ -69,6 +86,7 @@ function makeRepo(root, id, files, { manifest = true } = {}) {
   git(work, ["remote", "add", "origin", bare]);
   git(work, ["push", "-q", "origin", "main"]);
   fs.mkdirSync(root, { recursive: true });
+  writeConfig(root, [...readConfig(root).filter(([x]) => x !== id), [id, bare]]);
   const clone = path.join(root, id);
   spawnSync("git", ["clone", "-q", bare, clone]);
   return { work, bare, clone };
@@ -139,7 +157,9 @@ test("규칙 1~11 전체: 판정 결과와 제외 사유가 기대와 일치하�
   assert.equal(rulesOut.results.find(r => r.id === "ADR-R7a").reason, "multiple_superseders");
   assert.equal(rulesOut.results.find(r => r.id === "ADR-R4").reason, "unmapped_status");
   assert.equal(rulesOut.results.find(r => r.id === "ADR-R10a").reason, "scope_field_conflict");
-  assert.equal(rulesOut.coverage[ID].state, "ok");
+  // 기존 기대값 변경: 이 테스트는 --offline 이므로 state 는 ok 가 아니라 offline 이다(RPL-339).
+  assert.equal(rulesOut.coverage[ID].state, "offline");
+  assert.ok(rulesOut.results.length > 0 && rulesOut.results.every(x => x.verified === false), "offline 결과가 verified=false 가 아니다");
   assert.match(rulesOut.note, /결과 없음 ≠ 문서 없음/);
   assert.equal(fs.readdirSync(tmpDir).length, 0, "임시 트리 정리 실패");
 });
@@ -205,6 +225,7 @@ test("manifest 없음: 파일명 스캔으로 대신하지 않고 manifest_missi
 test("클론 없음: unreachable 로 표시하고 레포를 제외한다 (exit 0)", () => {
   const root = path.join(base, "root-empty");
   fs.mkdirSync(root, { recursive: true });
+  writeConfig(root, [["harness-foundation-docs", "https://github.com/ranikun-labs/harness-foundation-docs"]]);
   const r = cli(["resolve", "--offline", "--format", "json", "--root", root, "--repos", "harness-foundation-docs"]);
   assert.equal(r.code, 0);
   const j = JSON.parse(r.out);
@@ -212,16 +233,151 @@ test("클론 없음: unreachable 로 표시하고 레포를 제외한다 (exit 0
   assert.equal(j.results.length, 0);
 });
 
-test("fetch 실패: stale_clone 으로 표시하고 로컬 origin 결과를 포함하되 경고를 남긴다", () => {
+test("fetch 실패: stale_clone 으로 표시하고 로컬 origin 결과를 verified=false 로 포함하며 note 가 이를 설명한다", () => {
   const root = path.join(base, "root-stale");
   const repo = makeRepo(root, ID, { "docs/adr/ADR-S1.md": doc({ id: "ADR-S1", status: "accepted" }, "Stale One") });
-  git(repo.clone, ["remote", "set-url", "origin", path.join(base, "no-such-remote.git")]);
+  // origin URL 은 그대로 두고 원격 저장소만 치워 fetch 를 실패시킨다(remote 검사는 통과해야 한다).
+  fs.renameSync(repo.bare, `${repo.bare}.gone`);
   const r = cli(["resolve", "--format", "json", "--root", root, "--repos", ID]);
   assert.equal(r.code, 0);
   const j = JSON.parse(r.out);
   assert.equal(j.coverage[ID].state, "stale_clone");
-  assert.ok(j.results.some(x => x.id === "ADR-S1"));
+  const hit = j.results.find(x => x.id === "ADR-S1");
+  assert.ok(hit, "stale 레포 결과가 빠졌다");
+  assert.equal(hit.verified, false);
   assert.ok(j.warnings.some(w => w.code === "stale_clone"));
+  assert.match(j.note, /offline·stale_clone 레포 결과는 최신 원격과 대조되지 않았다\(verified=false\)/);
+  assert.match(j.note, /drift·structure_error·manifest_missing·unreachable·remote_mismatch는 결과에서 빠졌고/);
+});
+
+test("offline: coverage.state 는 offline, 결과는 verified=false, warnings 에 offline 코드", () => {
+  const root = path.join(base, "root-offline");
+  makeRepo(root, ID, { "docs/adr/ADR-O1.md": doc({ id: "ADR-O1", status: "accepted" }, "Offline One") });
+  const j = resolveJson(["--root", root, "--repos", ID]);
+  assert.equal(j.coverage[ID].state, "offline");
+  assert.equal(j.coverage[ID].manifest_sha.length, 40);
+  assert.equal(j.results.find(x => x.id === "ADR-O1").verified, false);
+  assert.ok(j.warnings.some(w => w.code === "offline" && w.repo === ID));
+});
+
+test("fetch 성공 결과만 verified=true 다", () => {
+  const root = path.join(base, "root-verified");
+  makeRepo(root, ID, { "docs/adr/ADR-V1.md": doc({ id: "ADR-V1", status: "accepted" }, "Verified One") });
+  const j = JSON.parse(cli(["resolve", "--format", "json", "--root", root, "--repos", ID]).out);
+  assert.equal(j.coverage[ID].state, "ok");
+  assert.equal(j.results.find(x => x.id === "ADR-V1").verified, true);
+});
+
+test("remote 정규화: https·ssh·scp·.git·/·대소문자·토큰·쿼리 변형은 같은 레포, 다른 host·repo 는 다른 레포", () => {
+  const want = normalizeRemote("git@github.com:ranikun-labs/shared-ai-architecture.git");
+  for (const v of [
+    "https://github.com/ranikun-labs/shared-ai-architecture",
+    "https://github.com/Ranikun-Labs/Shared-AI-Architecture.git/",
+    "ssh://git@github.com/ranikun-labs/shared-ai-architecture.git",
+    "https://x-token:SECRET@github.com/ranikun-labs/shared-ai-architecture.git",
+    "https://github.com/ranikun-labs/shared-ai-architecture?token=SECRET",
+  ]) assert.equal(normalizeRemote(v), want, v);
+  assert.notEqual(normalizeRemote("https://github.com/ranikun-labs/other-repo"), want);
+  assert.notEqual(normalizeRemote("https://gitlab.com/ranikun-labs/shared-ai-architecture"), want);
+});
+
+test("remote 일치: 변형 origin(https·ssh·.git·토큰)은 config 와 같은 레포로 통과한다 (offline 이라 fetch 없음)", () => {
+  const root = path.join(base, "root-variant");
+  const repo = makeRepo(root, ID, { "docs/adr/ADR-M1.md": doc({ id: "ADR-M1", status: "accepted" }, "Variant One") });
+  writeConfig(root, [[ID, "git@github.com:ranikun-labs/shared-ai-architecture.git"]]);
+  for (const v of [
+    "https://github.com/ranikun-labs/shared-ai-architecture",
+    "ssh://git@github.com/ranikun-labs/shared-ai-architecture.git",
+    "https://x-token:SECRET@github.com/Ranikun-Labs/shared-ai-architecture.git/",
+  ]) {
+    setOrigin(repo.clone, v);
+    const j = JSON.parse(cli(["resolve", "--offline", "--format", "json", "--root", root, "--repos", ID]).out);
+    assert.equal(j.coverage[ID].state, "offline", `${v} 가 remote_mismatch 로 잘못 제외됐다`);
+  }
+});
+
+test("excluded 항목도 verified 를 가진다: offline·stale_clone 은 false, 정상 fetch 는 true, text 는 (미확인) 표시", () => {
+  const docs = {
+    "docs/adr/ADR-E1.md": doc({ id: "ADR-E1", status: "deprecated" }, "Excluded One"), // deprecated → excluded
+    "docs/adr/ADR-E2.md": doc({ id: "ADR-E2", status: "accepted" }, "Effective Two"),
+  };
+  const rootOk = path.join(base, "root-excl-ok");
+  makeRepo(rootOk, ID, docs);
+  const ok = JSON.parse(cli(["resolve", "--format", "json", "--root", rootOk, "--repos", ID]).out);
+  assert.equal(ok.coverage[ID].state, "ok");
+  assert.equal(ok.excluded.find(x => x.id === "ADR-E1").verified, true);
+
+  const rootOff = path.join(base, "root-excl-off");
+  makeRepo(rootOff, ID, docs);
+  const off = resolveJson(["--root", rootOff, "--repos", ID]);
+  assert.equal(off.excluded.find(x => x.id === "ADR-E1").verified, false);
+
+  const rootStale = path.join(base, "root-excl-stale");
+  const st = makeRepo(rootStale, ID, docs);
+  fs.renameSync(st.bare, `${st.bare}.gone`);
+  const stale = JSON.parse(cli(["resolve", "--format", "json", "--root", rootStale, "--repos", ID]).out);
+  assert.equal(stale.coverage[ID].state, "stale_clone");
+  assert.equal(stale.excluded.find(x => x.id === "ADR-E1").verified, false);
+
+  const text = cli(["resolve", "--offline", "--format", "text", "--root", rootOff, "--repos", ID]).out;
+  assert.match(text, /ADR-E1 \(미확인\) — deprecated/);
+});
+
+test("클론 경로가 레포 최상위가 아니면(상위 레포의 하위 디렉터리) unreachable 로 제외하고 상위 origin 을 읽지 않는다", () => {
+  const root = path.join(base, "root-subdir");
+  fs.mkdirSync(path.join(root, ID), { recursive: true }); // 클론 경로 = root/<id>, 상위(root)가 다른 레포다
+  git(root, ["init", "-q", "-b", "main"]);
+  writeConfig(root, [[ID, "git@github.com:ranikun-labs/shared-ai-architecture.git"]]);
+  const r = resolveJson(["--root", root, "--repos", ID]);
+  assert.equal(r.coverage[ID].state, "unreachable");
+  assert.equal(r.results.length, 0);
+  assert.ok(r.warnings.some(w => w.code === "unreachable" && /최상위가 아님/.test(w.message)));
+});
+
+test("fetch 실패 stderr 의 자격 정보가 경고에 남지 않는다 (redactText 단위 + 실제 fetch 실패 경로)", () => {
+  const sample = "fatal: unable to access 'https://x-token:SECRET@github.com/o/r.git/?token=SECRET2': Failed\nerror: https://u:PW@h/x";
+  const red = redactText(sample);
+  assert.ok(!red.includes("SECRET") && !red.includes("PW@") && !red.includes("SECRET2"), red);
+  assert.match(red, /https:\/\/github\.com\/o\/r\.git\//);
+
+  const root = path.join(base, "root-fetchcred");
+  const repo = makeRepo(root, ID, { "docs/adr/ADR-C1.md": doc({ id: "ADR-C1", status: "accepted" }, "Cred One") });
+  // 같은 host/path 로 정규화되는 자격 정보 포함 origin. 연결이 거부되는 로컬 포트라 외부 네트워크를 쓰지 않는다.
+  const credUrl = "https://x-token:SECRET@127.0.0.1:1/ranikun-labs/shared-ai-architecture.git?token=SECRET2";
+  writeConfig(root, [[ID, credUrl]]);
+  setOrigin(repo.clone, credUrl);
+  const r = cli(["resolve", "--format", "json", "--root", root, "--repos", ID]);
+  assert.equal(r.code, 0);
+  assert.ok(!r.out.includes("SECRET"), "fetch 실패 경고에 자격 정보가 남았다");
+  const j = JSON.parse(r.out);
+  assert.equal(j.coverage[ID].state, "stale_clone");
+});
+
+test("remote 불일치: 다른 레포를 가리키는 클론은 remote_mismatch 로 제외하고, 경고에 기대·실제값을 자격 정보 없이 남긴다", () => {
+  const root = path.join(base, "root-mismatch");
+  const repo = makeRepo(root, ID, { "docs/adr/ADR-X1.md": doc({ id: "ADR-X1", status: "accepted" }, "Mismatch One") });
+  writeConfig(root, [[ID, "git@github.com:ranikun-labs/shared-ai-architecture.git"]]);
+  setOrigin(repo.clone, "https://x-token:SECRET@github.com/ranikun-labs/other-repo");
+  const r = cli(["resolve", "--offline", "--format", "json", "--root", root, "--repos", ID]);
+  assert.equal(r.code, 0);
+  assert.ok(!r.out.includes("SECRET") && !r.err.includes("SECRET"), "자격 정보가 출력에 남았다");
+  const j = JSON.parse(r.out);
+  assert.equal(j.coverage[ID].state, "remote_mismatch");
+  assert.equal(j.results.length, 0);
+  const w = j.warnings.find(x => x.code === "remote_mismatch");
+  assert.ok(w, "remote_mismatch 경고가 없다");
+  assert.match(w.message, /git@github\.com:ranikun-labs\/shared-ai-architecture\.git/);
+  assert.match(w.message, /https:\/\/github\.com\/ranikun-labs\/other-repo/);
+});
+
+test("origin 없음: remote_mismatch 로 제외한다 (fail-closed)", () => {
+  const root = path.join(base, "root-noorigin");
+  const repo = makeRepo(root, ID, { "docs/adr/ADR-N1.md": doc({ id: "ADR-N1", status: "accepted" }, "No Origin") });
+  git(repo.clone, ["remote", "remove", "origin"]);
+  const j = resolveJson(["--root", root, "--repos", ID]);
+  assert.equal(j.coverage[ID].state, "remote_mismatch");
+  assert.equal(j.results.length, 0);
+  assert.ok(j.warnings.some(w => w.code === "remote_mismatch" && /실제: 없음/.test(w.message)));
 });
 
 test("fetch 성공: origin 의 새 커밋을 기준으로 삼고 manifest_sha 를 그 커밋으로 표시한다", () => {
@@ -238,6 +394,7 @@ test("fetch 성공: origin 의 새 커밋을 기준으로 삼고 manifest_sha �
   assert.equal(j.coverage[ID].fetched, true);
   assert.equal(j.coverage[ID].manifest_sha, head);
   assert.ok(j.results.some(x => x.id === "ADR-F2"));
+  assert.ok(j.results.every(x => x.verified === true));
 });
 
 test("구조 오류(중복 id): structure_error 로 레포를 제외한다", () => {
@@ -257,6 +414,7 @@ test("OHMYAI_DOCS_ROOT 환경변수가 --root 없을 때 쓰인다, text 형식�
   assert.match(r.out, /coverage:/);
   assert.match(r.out, /ADR-R11a/);
   assert.match(r.out, /note: 결과 없음/);
+  assert.match(r.out, /ADR-R11a \(미확인\)/);
 });
 
 test("사용 오류 exit 2: --repos 목록 밖 id, 잘못된 --format, --types 값, 위치 인자", () => {
