@@ -145,6 +145,8 @@ export function mergeRecords(recordGroups) {
 }
 
 function sumField(records, field) {
+  // 기록이 0건이면 관측된 미확인 값도 없으므로 0이다.
+  if (records.length === 0) return { total: 0, unknown: 0 };
   let total = null;
   let unknown = 0;
   for (const record of records) {
@@ -318,6 +320,7 @@ export function renderUsageText(summary) {
   };
 
   block("합계", summary.totals);
+  if (summary.totals.requests === 0) lines.push("오늘 기록된 요청이 없습니다.");
   if (summary.groups) {
     if (summary.groups.length === 0) lines.push("모델별: 오늘 기록 없음");
     for (const group of summary.groups) block(`모델 ${group.model}`, group);

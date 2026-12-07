@@ -230,6 +230,47 @@ check("runUsageCommand: 인자 오류는 stdout 없이 2", () => {
   assert.ok(err.includes("unknown argument"));
 });
 
+check("CLI --json 을 실제 파이프로 보내도 64KB 넘는 출력이 잘리지 않는다", () => {
+  const bigRoot = path.join(root, "big", "projects", "synth-big");
+  fs.mkdirSync(bigRoot, { recursive: true });
+  const rows = [];
+  for (let i = 0; i < 600; i += 1) {
+    rows.push(JSON.stringify({
+      type: "assistant",
+      sessionId: "synth-big-session",
+      requestId: `big-req-${i}`,
+      timestamp: new Date(window.startMs + 9 * HOUR + i * 1000).toISOString(),
+      message: { id: `big-msg-${i}`, model: "claude-synth-big", usage: { input_tokens: i, output_tokens: 1 } },
+    }));
+  }
+  fs.writeFileSync(path.join(bigRoot, "big.jsonl"), `${rows.join("\n")}\n`);
+  const q = (s) => `'${s.replaceAll("'", "'\\''")}'`;
+  const command = `${q(process.execPath)} ${q(cli)} usage today --json --root ${q(path.join(root, "big", "projects"))} | cat`;
+  const run = spawnSync("sh", ["-c", command], { env: { PATH: process.env.PATH, HOME: home }, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  assert.equal(run.status, 0, run.stderr);
+  assert.ok(Buffer.byteLength(run.stdout) > 64 * 1024, `output ${Buffer.byteLength(run.stdout)} bytes should exceed 64KB`);
+  const json = JSON.parse(run.stdout);
+  assert.equal(json.totals.requests, 600);
+  assert.equal(json.records.length, 600);
+});
+
+check("0건: 토큰 합계는 UNKNOWN 이 아니라 0이고 기록 없음을 밝힌다", () => {
+  const emptyRoot = path.join(root, "empty", "projects", "synth-empty");
+  fs.mkdirSync(emptyRoot, { recursive: true });
+  fs.writeFileSync(path.join(emptyRoot, "empty.jsonl"), `${JSON.stringify({ type: "user", timestamp: placeholders.__TODAY_10__ })}\n`);
+  const emptyBase = path.join(root, "empty", "projects");
+  const { records, coverage } = collectClaudeUsage({ root: emptyBase, window });
+  const s = summarizeUsage(records, { groupBy: "model", window, coverage });
+  assert.equal(s.totals.requests, 0);
+  for (const field of ["input", "output", "thinking", "cacheRead", "cacheWrite1h", "cacheWrite5m"]) {
+    assert.equal(s.totals.tokens[field], 0, field);
+    assert.equal(s.totals.unknown[field], 0, field);
+  }
+  const text = renderUsageText(s);
+  assert.ok(text.includes("오늘 기록된 요청이 없습니다."));
+  assert.equal(text.includes("UNKNOWN"), false);
+});
+
 fs.rmSync(root, { recursive: true, force: true });
 
 let failed = 0;

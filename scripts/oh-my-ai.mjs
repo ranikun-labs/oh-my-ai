@@ -44,7 +44,9 @@ if (command === "hook") {
 } else if (command === "work-view") {
   runWorkView(args.slice(1));
 } else if (command === "usage") {
-  process.exit(runUsage(args.slice(1)));
+  // process.exit 를 쓰면 파이프 stdout 이 비동기로 flush 되기 전에 끊겨 큰 --json 출력이 잘린다.
+  // exitCode 만 정하고 이벤트 루프가 자연 종료되게 둔다.
+  process.exitCode = runUsage(args.slice(1));
 } else if (FACADE_COMMANDS.includes(command)) {
   process.exit(runFacade(command, args.slice(1), { repoRoot: findRepoRoot(), env: process.env }));
 } else {
