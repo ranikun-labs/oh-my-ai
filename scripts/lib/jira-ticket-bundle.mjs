@@ -151,6 +151,24 @@ function nextCreate(state) {
     r.allowed_next_step = "Report created keys and skipped items, then stop";
     return { state, report: r, required_action: null };
   }
+  // Create 요청을 낼 때마다 (preview_id, attempt_id, bundle_index) 원장 기록을 배타 생성한다.
+  // 예전 상태를 다시 넣어 같은 자식의 Create를 또 내는 경로를 막는다(fail-closed).
+  const claim = claimLegacyConsumption(state, `${state.preview_id}#bundle-child-${i}`);
+  if (claim !== "claimed") {
+    const r = state.report;
+    snap.forEach((x, j) => {
+      if (j >= i && x.action === "create" && r.items[j].status === "pending") {
+        r.items[j].status = "not_attempted";
+        r.not_attempted.push({ index: j, summary: r.items[j].summary });
+      }
+    });
+    state.stage = "stopped";
+    r.verification_status = "not_verifiable";
+    r.allowed_next_step = claim === "consumed"
+      ? "이 자식의 Create 요청은 이미 나갔다(소비 원장). 재적재·재실행으로 다시 만들지 않는다. 중복 검색부터 새로 시작"
+      : "소비 원장을 확인할 수 없어 Create를 내지 않는다(fail-closed). 원장 경로와 권한 확인 후 중복 검색부터 새로 시작";
+    return { state, report: r, required_action: null };
+  }
   state.cursor = i;
   return { state, report: state.report, required_action: {
     type: "jira.create_required", bundle_index: i, preview_id: state.preview_id,
@@ -191,8 +209,10 @@ export function applyJiraBundleCreateResult(state, raw) {
     r.write_evidence.push(`#${i} Create tool calls: 0 (rejected before the Jira call)`);
     return stopAfterFailure(state, { status: "failed", reason: "Jira 호출 전 거부(변경 0)", mutation: "0" }, "failed");
   }
-  r.create_call_count += raw?.tool_call_count === 1 ? 1 : (Number.isInteger(raw?.tool_call_count) && raw.tool_call_count > 0 ? raw.tool_call_count : 1);
-  r.write_evidence.push(`#${i} Create tool calls: ${raw?.tool_call_count ?? 0}`);
+  // 호출이 있었을 수 있으므로 최소 1회로 센다. 증거 문자열에도 같은 값을 쓴다.
+  const counted = Number.isInteger(raw?.tool_call_count) && raw.tool_call_count > 0 ? raw.tool_call_count : 1;
+  r.create_call_count += counted;
+  r.write_evidence.push(`#${i} Create tool calls: ${counted}`);
   const payload = snap.payload;
   const verified = raw?.kind === "created" && raw.tool_call_count === 1 && /^RPL-[1-9][0-9]*$/.test(raw.key ?? "")
     && raw.project === "RPL" && raw.summary === payload.contract.Summary
