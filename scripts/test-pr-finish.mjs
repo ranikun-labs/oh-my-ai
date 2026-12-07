@@ -135,4 +135,50 @@ await t("짧은/대문자 SHA와 잘못된 인자는 거부", async () => {
   assert.throws(() => parseArgs([...ok, "--force"]), /알 수 없는/);
 });
 
+// 페이지네이션 가짜: 100개씩 쪼개 응답한다.
+function pagedFake(all, totalCount = all.length, statusBody = { statuses: [] }) {
+  const calls = [];
+  const gh = (args) => {
+    calls.push(args);
+    const path = args[args.length - 1];
+    if (args[1] === "-X") return JSON.stringify({ merged: true, sha: "c".repeat(40) });
+    if (path.endsWith("/pulls/7")) return JSON.stringify(pr());
+    const m = path.match(/check-runs\?per_page=100&page=(\d+)/);
+    if (m) return JSON.stringify({ total_count: totalCount, check_runs: all.slice((m[1] - 1) * 100, m[1] * 100) });
+    if (path.endsWith("/status")) return JSON.stringify(statusBody);
+    throw new Error(`unexpected ${args}`);
+  };
+  return { gh, calls, sleep: async () => {} };
+}
+const many = (n, failAt = -1) => Array.from({ length: n }, (_, i) => run(`c${i}`, "completed", i === failAt ? "failure" : "success"));
+
+await t("2페이지의 실패 체크도 잡아 병합하지 않는다", async () => {
+  const f = pagedFake(many(150, 120));
+  assert.equal((await finishPr(base, f)).stopped_reason, "check_failed");
+  assert.equal(merges(f).length, 0);
+});
+
+await t("101개 이상 전부 성공이면 병합", async () => {
+  const f = pagedFake(many(150));
+  assert.equal((await finishPr(base, f)).merged, true);
+});
+
+await t("total_count와 읽은 개수가 다르면 병합하지 않는다", async () => {
+  const f = pagedFake(many(100), 150);
+  const r = await finishPr(base, f);
+  assert.equal(r.stopped_reason, "api_error");
+  assert.equal(merges(f).length, 0);
+});
+
+await t("combined status가 pending이면 대기, failure면 중단", async () => {
+  const st = (state) => ({ state, statuses: [{ context: "x", state: "success" }] });
+  const f1 = pagedFake(many(1), 1, st("pending"));
+  assert.equal((await finishPr(base, f1)).stopped_reason, "timeout");
+  assert.equal(merges(f1).length, 0);
+  const f2 = pagedFake(many(1), 1, st("failure"));
+  assert.equal((await finishPr(base, f2)).stopped_reason, "check_failed");
+  assert.equal(merges(f2).length, 0);
+  assert.equal((await finishPr(base, pagedFake(many(1), 1, st("success")))).merged, true);
+});
+
 console.log(`pr-finish: ${n} tests passed`);
