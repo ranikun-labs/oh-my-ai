@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // RPL-330: pr-finish 테스트. 가짜 gh만 사용하며 실제 GitHub에는 접근하지 않는다.
 import assert from "node:assert/strict";
-import { finishPr, parseArgs, exitCodeFor, EXIT } from "./pr-finish.mjs";
+import { finishPr, parseArgs, exitCodeFor, renderText, EXIT } from "./pr-finish.mjs";
 
 const SHA = "a".repeat(40);
 const OTHER = "b".repeat(40);
@@ -197,6 +197,33 @@ await t("combined status가 pending이면 대기, failure면 중단", async () =
   assert.equal((await finishPr(base, f2)).stopped_reason, "check_failed");
   assert.equal(merges(f2).length, 0);
   assert.equal((await finishPr(base, pagedFake(many(1), 1, st("success")))).merged, true);
+});
+
+await t("RPL-342: 제목에 Jira 키가 있으면 병합 결과에 후속 안내가 붙는다", async () => {
+  const f = fake({ prs: [pr({ title: "fix(x): 설명 RPL-342" })], runs: [[run("ci", "completed", "success")]] });
+  const r = await finishPr(base, f);
+  assert.equal(r.merged, true);
+  assert.deepEqual(r.jira_followup, { key: "RPL-342", action: "transition_to_done_required" });
+  assert.match(renderText(r), /Jira 후속: RPL-342/);
+  assert.equal(exitCodeFor(r), 0);
+  assert.equal(merges(f).length, 1);
+  assert.ok(f.calls.every((c) => !/jira/i.test(c.join(" "))), "Jira를 호출하지 않는다");
+});
+
+await t("RPL-342: 제목에 키가 없으면 필드가 없다", async () => {
+  const f = fake({ prs: [pr({ title: "chore: 키 없음" })], runs: [[run("ci", "completed", "success")]] });
+  const r = await finishPr(base, f);
+  assert.equal(r.merged, true);
+  assert.equal("jira_followup" in r, false);
+  assert.doesNotMatch(renderText(r), /Jira 후속/);
+});
+
+await t("RPL-342: 병합 실패 경로에는 후속 안내가 없고 종료 코드는 그대로다", async () => {
+  const f = fake({ prs: [pr({ title: "x RPL-342" })], runs: [[run("ci", "completed", "failure")]] });
+  const r = await finishPr(base, f);
+  assert.equal(r.stopped_reason, "check_failed");
+  assert.equal("jira_followup" in r, false);
+  assert.equal(exitCodeFor(r), EXIT.check_failed);
 });
 
 console.log(`pr-finish: ${n} tests passed`);

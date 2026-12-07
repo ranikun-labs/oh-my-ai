@@ -20,6 +20,7 @@ export const EXIT = {
 };
 
 const OK_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);
+const JIRA_KEY_RE = /\bRPL-[1-9][0-9]*\b/iu; // scripts/lib/jira-tracking-guard.mjs 와 같은 키 형식
 const SHA_RE = /^[0-9a-f]{40}$/;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const NO_CHECK_GRACE_SEC = 120; // 체크가 하나도 없을 때 나타나길 기다리는 시간
@@ -174,6 +175,9 @@ export async function finishPr(opts, deps = {}) {
     if (out.merged !== true) throw new Stop("merge_failed", `병합되지 않았습니다: ${out.message ?? "응답 없음"}`);
     result.merged = true;
     result.merge_sha = out.sha ?? null;
+    // RPL-342: Jira는 쓰지 않는다. 병합 후 상태 전환이 필요하다는 안내만 결과에 남긴다.
+    const key = typeof p.title === "string" ? p.title.match(JIRA_KEY_RE)?.[0].toUpperCase() : undefined;
+    if (key) result.jira_followup = { key, action: "transition_to_done_required" };
     return result;
   } catch (e) {
     if (e instanceof Stop) {
@@ -193,7 +197,10 @@ export function exitCodeFor(result) {
 export function renderText(result) {
   const lines = [];
   for (const c of result.checks) lines.push(`- 체크 ${c.name}: ${c.conclusion}`);
-  if (result.merged) lines.push(`병합 완료: PR #${result.pr} (검수 SHA ${result.reviewed_sha}, 결과 SHA ${result.merge_sha})`);
+  if (result.merged) {
+    lines.push(`병합 완료: PR #${result.pr} (검수 SHA ${result.reviewed_sha}, 결과 SHA ${result.merge_sha})`);
+    if (result.jira_followup) lines.push(`Jira 후속: ${result.jira_followup.key} 상태를 완료로 전환해야 합니다(자동 전환 안 함)`);
+  }
   else if (result.dry_run) lines.push(`dry-run: PR #${result.pr} 병합 준비 완료(실제 병합은 하지 않음)`);
   else lines.push(`병합 안 함: PR #${result.pr} - ${result.stopped_reason}${result.message ? ` (${result.message})` : ""}`);
   return lines.join("\n");
