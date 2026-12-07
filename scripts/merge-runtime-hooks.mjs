@@ -114,6 +114,9 @@ function looksLikeCustomisedManagedOperation(operation, command) {
   if (operation.id.endsWith("context-checkpoint-session-end")) {
     return value.includes(`<oh-my-ai> hook ${operation.runtime} SessionEnd`);
   }
+  if (operation.id.endsWith("korean-report-guard")) {
+    return value.includes("<oh-my-ai> hook claude Stop");
+  }
   if (operation.id.endsWith("jira-tracking-guard")) {
     return value.includes(`<oh-my-ai> hook ${operation.runtime} PreToolUse`);
   }
@@ -189,6 +192,13 @@ const operationSpecs = [
     event: "PreToolUse",
     matcher: "literal:^(Bash|mcp__claude-code-remote__create_session|mcp__.*[Aa]tlassian.*__(createJiraIssue|executeWrite)|mcp__.+__createJiraIssue)$",
     matches: (hook) => hook?.type === "command" && isWrapperOperation(hook.command, "claude", "PreToolUse"),
+  },
+  {
+    id: "claude.korean-report-guard",
+    runtime: "claude",
+    event: "Stop",
+    matcher: "no_matcher",
+    matches: (hook) => hook?.type === "command" && isWrapperOperation(hook.command, "claude", "Stop"),
   },
   {
     id: "claude.context-checkpoint-session-end",

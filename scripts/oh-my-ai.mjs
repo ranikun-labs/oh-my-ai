@@ -16,6 +16,7 @@ import {
   withSourceEvidence,
 } from "./lib/context-checkpoint-state.mjs";
 import { rememberWorkStartExecution } from "./lib/work-start-execution-state.mjs";
+import { evaluateKoreanReportGuard } from "./lib/korean-report-guard.mjs";
 import { appendHookFailure } from "./lib/hook-failure-state.mjs";
 import { evaluateJiraCreateGuard } from "./lib/jira-create-field-guard.mjs";
 import { handleJiraTicketRuntimeInput } from "./lib/jira-ticket-runtime-entry.mjs";
@@ -214,6 +215,13 @@ function runHook(args) {
     }
     // Jira guard decides first; when it emits a decision, skip the Tech Hive gate so only one JSON answer is written.
     if (runJiraTrackingPreToolUse(input)) process.exit(0);
+  }
+
+  if (runtime === "claude" && eventName === "Stop") {
+    // RPL-337: 영어 위주 보고는 한 번 한국어로 다시 쓰게 한다. 오류는 fail-open, 끄기: HARNESS_REPORT_LANG=any.
+    const block = evaluateKoreanReportGuard(input, process.env);
+    if (block) process.stdout.write(`${JSON.stringify(block)}\n`);
+    process.exit(0);
   }
 
   if (
