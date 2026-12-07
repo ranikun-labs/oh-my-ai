@@ -4,7 +4,7 @@ import fs from "node:fs";
 
 export const DEFAULT_MIN_LATIN = 200;
 export const DEFAULT_MAX_HANGUL_RATIO = 0.3;
-export const BLOCK_REASON = "보고는 한국어로 다시 쓰세요 (RPL-326). 코드·식별자는 그대로 두고 설명 문장만 한국어로.";
+export const BLOCK_REASON = "보고는 한국어로 다시 쓰세요 (RPL-326). 코드·식별자는 그대로 두고 설명 문장만 한국어로. 로그·원문 인용은 코드 블록으로 감싸세요.";
 
 const TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
 
@@ -15,6 +15,7 @@ export function stripNonProse(text) {
     .replace(/`[^`\n]*`/g, " ")
     .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, " ")
     .replace(/^\s*\|.*\|\s*$/gm, " ")
+    .replace(/^[ \t]*>.*$/gm, " ")
     .replace(/[|*#>_~=-]{2,}/g, " ")
     // 경로·식별자류 토큰: 구분자(/ . : _ @ #)나 숫자를 품은 토큰, camelCase, 대문자 약어, 16진 SHA
     .replace(/\S*[\\/_@#:]\S*/g, " ")
@@ -69,7 +70,8 @@ export function lastAssistantTextFromTranscript(transcriptPath) {
       if (text) parts.unshift(text);
       continue;
     }
-    // tool_result 같은 user 항목은 건너뛰고, 실제 user 입력을 만나면 이 턴의 assistant 텍스트 수집을 끝낸다.
+    // 뒤에서부터 읽으며 assistant text 를 모으다가 user 항목(실제 입력이든 tool_result든)을 만나면 멈춘다.
+    // 즉 마지막 user/tool_result 이후의 assistant text 만 평가한다. 모은 텍스트가 없을 때만 user 항목을 건너뛴다.
     if (role === "user" && parts.length) break;
   }
   return parts.join("\n");

@@ -479,6 +479,7 @@ check_existing_claude_settings_merge() {
       hooks: {
         SessionStart: [{ hooks: [{ type: "command", command: "user-session-hook" }] }],
         UserPromptSubmit: [{ hooks: [{ type: "command", command: "user-prompt-hook" }] }],
+        Stop: [{ hooks: [{ type: "command", command: "user-completion-notify-stop-hook" }] }],
       },
     };
     fs.writeFileSync(process.argv[1], `${JSON.stringify(settings, null, 2)}\n`);
@@ -502,6 +503,15 @@ check_existing_claude_settings_merge() {
   require_fixed '"theme": "user-theme"' "$(cat "$home_dir/.claude/settings.json")"
   require_fixed "user-session-hook" "$(cat "$home_dir/.claude/settings.json")"
   require_fixed "user-prompt-hook" "$(cat "$home_dir/.claude/settings.json")"
+  # RPL-340: 사용자 Stop 훅은 보존하고 oh-my-ai Stop 훅은 재설치해도 정확히 1개여야 한다(temp HOME 한정).
+  run_setup "$clone" "$home_dir" --install-shared >/dev/null
+  node -e '
+    const settings = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    const cmds = (settings.hooks.Stop || []).flatMap((g) => g.hooks || []).map((h) => String(h.command));
+    const user = cmds.filter((c) => c === "user-completion-notify-stop-hook").length;
+    const ours = cmds.filter((c) => /hook claude Stop/.test(c)).length;
+    if (user !== 1 || ours !== 1) { console.error(`Stop hooks user=${user} oh-my-ai=${ours}`); process.exit(1); }
+  ' "$home_dir/.claude/settings.json" || fail "Stop hook merge not idempotent or user Stop hook lost"
   require_fixed '"userSetting": "preserved"' "$(cat "$home_dir/.codex/hooks.json")"
   require_fixed "user-codex-session-hook" "$(cat "$home_dir/.codex/hooks.json")"
   require_fixed "user-codex-post-tool-hook" "$(cat "$home_dir/.codex/hooks.json")"

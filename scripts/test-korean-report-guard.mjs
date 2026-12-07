@@ -66,5 +66,17 @@ test("last_assistant_message 가 transcript 보다 우선한다", () => {
   assert.equal(run({ transcript_path: file, last_assistant_message: korean }), "");
 });
 
+test("blockquote(>) 로 인용한 영어 로그는 세지 않는다", () => {
+  const log = "> ERROR the build failed because the dependency resolver could not find a compatible version of the package\n".repeat(6);
+  assert.ok(log.length > 300);
+  const shortKo = "빌드가 실패했습니다. 원인 로그는 아래와 같습니다.";
+  assert.equal(run({ last_assistant_message: `${shortKo}\n\n${log}` }), "");
+  blocked(run({ last_assistant_message: `${shortKo}\n\n${log.replace(/^> /gm, "")}` }));
+  blocked(run({ last_assistant_message: english }));
+});
+test("차단 사유에 코드 블록 안내가 들어 있다", () => {
+  assert.match(JSON.parse(run({ last_assistant_message: english })).reason, /코드 블록으로 감싸세요/);
+});
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`${passed} passed`);
