@@ -634,7 +634,7 @@ doctor_core_skill_exposure() {
 $core_names
 CORE_NAMES
   if [ -n "$missing" ]; then
-    say "  FAIL: Claude Core skills not reachable from new sessions:$missing"
+    say "  missing: Claude Core skills not reachable from new sessions:$missing"
     say "      fix: setup.sh --install-core (or make install-shared); existing files are never overwritten"
     DOCTOR_FAIL_COUNT=$((DOCTOR_FAIL_COUNT + 1))
   else
