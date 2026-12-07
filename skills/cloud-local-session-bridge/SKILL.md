@@ -105,11 +105,12 @@ metadata:
 - 고정 SHA·tree, 범위, 금지사항, 회신 형식(한국어 F1)을 메시지 하나에 담는다.
 - 비밀값, 키, 질문·답변 원문은 넣지 않는다. 키가 필요하면 로컬 터미널 숨김 입력(`read -rs`)으로 받는다.
 - 전송 결과가 `delivered`여도 상대가 읽었다는 뜻은 아니다. "전달됨, 읽음 미확인"으로 보고한다.
+- 본문에 적은 보낸 세션은 안내일 뿐 확인 근거가 아니다. Owner 승인 전달·하위 세션 수락 조건·결과 회수는 `docs/harness/communication-spec.md` 6장을 따른다.
 
 ## 하지 말 것
 
 - 거절된 호출을 같은 방식으로 반복하지 않는다(`execution-recovery`와 같은 원칙).
-- 권한 승인을 다른 세션에 대신 받게 하지 않는다(permission laundering).
+- 권한 승인을 다른 세션에 대신 받게 하지 않는다(permission laundering). Order가 Owner 원문 승인을 범위 안에서 전달하는 것은 `docs/harness/communication-spec.md` 6장 조건에서만 허용되며, 런타임 권한 승인은 대신하지 않는다.
 - 막혔다고 로컬 결과를 추정하거나 지어내지 않는다.
 - 다른 세션의 기록 읽기(`list_events`)가 거절되면, 사용자가 신뢰된 기기에서 그 세션을 열도록 안내한다.
 
