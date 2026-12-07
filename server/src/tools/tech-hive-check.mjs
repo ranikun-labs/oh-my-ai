@@ -19,6 +19,7 @@ export const TECH_HIVE_MAX_CONCURRENT = 2;
 /**
  * Worker 메모리 상한 (MB). 정상 256KB 본문 테스트가 이 값에서 통과하는 것을 확인했다.
  * 한도를 넘으면 Worker만 죽고 "검사 실행 실패"로 처리된다 (서버 프로세스는 산다).
+ * 이는 Node 문서상 동작이며, 이 환경에서 메모리 초과를 재현해 확인하지는 못했다.
  */
 export const TECH_HIVE_RESOURCE_LIMITS = Object.freeze({ maxOldGenerationSizeMb: 64, maxYoungGenerationSizeMb: 16 });
 const WORKER_PATH = fileURLToPath(new URL("./tech-hive-check-worker.mjs", import.meta.url));
