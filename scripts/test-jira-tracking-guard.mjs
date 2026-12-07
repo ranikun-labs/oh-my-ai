@@ -140,6 +140,16 @@ const cases = [
   ["RPL-303 gh api POST comments allowed", bash("gh api repos/{owner}/{repo}/pulls/12/comments -f body=x"), noRplBranch, false],
   ["RPL-303 gh api POST issue comment allowed", bash("gh api repos/{owner}/{repo}/issues/12/comments -f body=x"), noRplBranch, false],
   ["RPL-303 gh api PATCH pull allowed", bash("gh api --method PATCH repos/{owner}/{repo}/pulls/12 -f title=t"), noRplBranch, false],
+  // RPL-303 review MINOR-1/2: query/fragment suffixes and full-URL (incl. GHES /api/v3) paths are the same endpoint.
+  ["RPL-303 gh api pulls?query POST without key blocked", bash("gh api 'repos/o/r/pulls?x=1' -f title=t -f head=feat/x"), noRplBranch, true],
+  ["RPL-303 gh api pulls?a -X POST without key blocked", bash("gh api repos/o/r/pulls?a -X POST"), noRplBranch, true],
+  ["RPL-303 gh api pulls#frag POST without key blocked", bash("gh api 'repos/o/r/pulls#x' -f title=t"), noRplBranch, true],
+  ["RPL-303 gh api full URL pulls without key blocked", bash("gh api https://api.github.com/repos/o/r/pulls -f title=t -f head=feat/x"), noRplBranch, true],
+  ["RPL-303 gh api GHES /api/v3 URL pulls without key blocked", bash("gh api https://ghe.example.com/api/v3/repos/o/r/pulls -f title=t -f head=feat/x"), noRplBranch, true],
+  ["RPL-303 gh api pulls?query with key allowed", bash("gh api 'repos/o/r/pulls?x=1' -f title=t -f head=feat/rpl-303-x"), noRplBranch, false],
+  ["RPL-303 gh api full URL pulls with key allowed", bash("gh api https://api.github.com/repos/o/r/pulls -f 'title=RPL-303 t' -f head=feat/x"), noRplBranch, false],
+  ["RPL-303 gh api GET pulls?query silent", bash("gh api 'repos/o/r/pulls?state=open'"), noRplBranch, false],
+  ["RPL-303 gh api GET full URL pulls silent", bash("gh api https://api.github.com/repos/o/r/pulls?state=open"), noRplBranch, false],
   ["RPL-303 gh api pulls not opted in silent", bash("gh api repos/{owner}/{repo}/pulls -f title=t -f head=feat/x"), notOptedIn, false],
   ["unrelated tool ignored", { tool_name: "Read", tool_input: { file_path: "/x" } }, noRplBranch, false],
   // Sub-agents (Agent/Task) are intentionally outside the guard (Owner decision).
