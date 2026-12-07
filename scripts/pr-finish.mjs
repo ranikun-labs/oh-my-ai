@@ -1,0 +1,196 @@
+#!/usr/bin/env node
+// RPL-330: 이미 승인된 PR을 마무리하는 실행 보조 도구.
+// CI 완료를 기다린 뒤, 검수한 SHA에 고정해 rebase merge 한다.
+// 병합 "허용 여부"(검수 등급, Owner 확인 대상)는 판단하지 않는다. 그 판단은 기존 규칙의 몫이다.
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+export const EXIT = {
+  merged: 0,
+  usage: 2,
+  sha_mismatch: 10,
+  check_failed: 11,
+  timeout: 12,
+  not_mergeable: 13,
+  refused_base: 14,
+  pr_not_open: 15,
+  merge_failed: 16,
+  no_checks: 17,
+  api_error: 18,
+};
+
+const OK_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);
+const SHA_RE = /^[0-9a-f]{40}$/;
+const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const NO_CHECK_GRACE_SEC = 120; // 체크가 하나도 없을 때 나타나길 기다리는 시간
+const MERGEABLE_RETRIES = 5;
+
+class Stop extends Error {
+  constructor(reason, message) {
+    super(message);
+    this.reason = reason;
+  }
+}
+
+export function parseArgs(argv) {
+  const o = { timeoutMin: 25, intervalSec: 30, json: false, dryRun: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const val = () => {
+      if (i + 1 >= argv.length) throw new Error(`${a} 값이 필요합니다`);
+      return argv[++i];
+    };
+    if (a === "--repo") o.repo = val();
+    else if (a === "--pr") o.pr = val();
+    else if (a === "--sha") o.sha = val();
+    else if (a === "--timeout-min") o.timeoutMin = Number(val());
+    else if (a === "--interval-sec") o.intervalSec = Number(val());
+    else if (a === "--json") o.json = true;
+    else if (a === "--dry-run") o.dryRun = true;
+    else throw new Error(`알 수 없는 옵션: ${a}`);
+  }
+  if (!o.repo || !REPO_RE.test(o.repo)) throw new Error("--repo <owner/repo> 가 필요합니다");
+  if (!/^[1-9][0-9]*$/.test(String(o.pr ?? ""))) throw new Error("--pr <번호> 는 양의 정수여야 합니다");
+  o.pr = Number(o.pr);
+  if (!SHA_RE.test(o.sha ?? "")) throw new Error("--sha 는 40자리 소문자 hex 전체 SHA여야 합니다");
+  if (!(o.timeoutMin > 0) || !(o.intervalSec > 0)) throw new Error("--timeout-min/--interval-sec 는 0보다 커야 합니다");
+  return o;
+}
+
+// 기본 gh 실행기. args 배열을 받아 stdout 문자열을 돌려주고, 실패하면 throw 한다.
+export function realGh(args) {
+  const r = spawnSync("gh", args, { encoding: "utf8" });
+  if (r.error) throw r.error;
+  if (r.status !== 0) throw new Error((r.stderr || r.stdout || `gh exit ${r.status}`).trim());
+  return r.stdout;
+}
+
+const realSleep = (ms) => new Promise((res) => setTimeout(res, ms));
+
+export async function finishPr(opts, deps = {}) {
+  const gh = deps.gh ?? realGh;
+  const sleep = deps.sleep ?? realSleep;
+  const { repo, pr, sha } = opts;
+  const timeoutSec = opts.timeoutMin * 60;
+  const intervalSec = opts.intervalSec;
+  const result = { pr, reviewed_sha: sha, checks: [], merged: false, merge_sha: null, stopped_reason: null };
+  const getJson = (path) => {
+    try {
+      return JSON.parse(gh(["api", path]));
+    } catch (e) {
+      throw new Stop("api_error", `GitHub API 호출 실패(${path}): ${e.message}`);
+    }
+  };
+  const log = deps.log ?? (() => {});
+
+  const checkPr = () => {
+    const p = getJson(`repos/${repo}/pulls/${pr}`);
+    if (p.state !== "open" || p.merged === true) throw new Stop("pr_not_open", "PR이 열려 있지 않습니다");
+    if (p.base?.ref === "main") throw new Stop("refused_base", "main 대상 병합은 거부합니다(승격은 Owner 확인 필요)");
+    if (p.head?.sha !== sha) {
+      throw new Stop("sha_mismatch", `SHA 불일치: 검수 ${sha} / 현재 ${p.head?.sha}`);
+    }
+    return p;
+  };
+
+  try {
+    checkPr();
+
+    let elapsed = 0;
+    for (;;) {
+      const cr = getJson(`repos/${repo}/commits/${sha}/check-runs?per_page=100`);
+      const runs = cr.check_runs ?? [];
+      const st = getJson(`repos/${repo}/commits/${sha}/status`);
+      const statuses = st.statuses ?? [];
+      result.checks = [
+        ...runs.map((c) => ({ name: c.name, conclusion: c.status === "completed" ? c.conclusion : c.status })),
+        ...statuses.map((s) => ({ name: s.context, conclusion: s.state === "pending" ? "pending" : s.state })),
+      ];
+      const bad = [
+        ...runs.filter((c) => c.status === "completed" && !OK_CONCLUSIONS.has(c.conclusion)),
+        ...statuses.filter((s) => s.state === "failure" || s.state === "error"),
+      ];
+      if (bad.length) {
+        throw new Stop("check_failed", `체크 실패: ${bad.map((b) => b.name ?? b.context).join(", ")}`);
+      }
+      const total = runs.length + statuses.length;
+      const pending =
+        runs.some((c) => c.status !== "completed") || statuses.some((s) => s.state === "pending");
+      if (total > 0 && !pending) break;
+      if (total === 0 && elapsed >= NO_CHECK_GRACE_SEC) {
+        throw new Stop("no_checks", "체크가 하나도 나타나지 않아 중단합니다");
+      }
+      if (elapsed + intervalSec > timeoutSec) {
+        throw new Stop("timeout", `${opts.timeoutMin}분 안에 체크가 끝나지 않았습니다`);
+      }
+      log(total === 0 ? "체크 대기 중(아직 없음)" : "체크 진행 중");
+      await sleep(intervalSec * 1000);
+      elapsed += intervalSec;
+    }
+
+    // 병합 직전 재검증: head SHA가 그대로인지, 병합 가능한지.
+    let p = checkPr();
+    for (let i = 0; p.mergeable === null || p.mergeable === undefined; i++) {
+      if (i >= MERGEABLE_RETRIES) throw new Stop("not_mergeable", "mergeable 상태가 계산되지 않았습니다");
+      await sleep(Math.min(intervalSec, 5) * 1000);
+      p = checkPr();
+    }
+    if (p.mergeable !== true) throw new Stop("not_mergeable", "병합할 수 없는 상태입니다(충돌 등)");
+
+    if (opts.dryRun) {
+      result.stopped_reason = null;
+      result.dry_run = true;
+      return result;
+    }
+
+    let out;
+    try {
+      out = JSON.parse(
+        gh(["api", "-X", "PUT", `repos/${repo}/pulls/${pr}/merge`, "-f", "merge_method=rebase", "-f", `sha=${sha}`]),
+      );
+    } catch (e) {
+      throw new Stop("merge_failed", `병합 요청 실패: ${e.message}`);
+    }
+    if (out.merged !== true) throw new Stop("merge_failed", `병합되지 않았습니다: ${out.message ?? "응답 없음"}`);
+    result.merged = true;
+    result.merge_sha = out.sha ?? null;
+    return result;
+  } catch (e) {
+    if (e instanceof Stop) {
+      result.stopped_reason = e.reason;
+      result.message = e.message;
+      return result;
+    }
+    throw e;
+  }
+}
+
+export function exitCodeFor(result) {
+  if (result.merged || result.dry_run) return EXIT.merged;
+  return EXIT[result.stopped_reason] ?? EXIT.api_error;
+}
+
+export function renderText(result) {
+  const lines = [];
+  for (const c of result.checks) lines.push(`- 체크 ${c.name}: ${c.conclusion}`);
+  if (result.merged) lines.push(`병합 완료: PR #${result.pr} (검수 SHA ${result.reviewed_sha}, 결과 SHA ${result.merge_sha})`);
+  else if (result.dry_run) lines.push(`dry-run: PR #${result.pr} 병합 준비 완료(실제 병합은 하지 않음)`);
+  else lines.push(`병합 안 함: PR #${result.pr} - ${result.stopped_reason}${result.message ? ` (${result.message})` : ""}`);
+  return lines.join("\n");
+}
+
+async function main() {
+  let opts;
+  try {
+    opts = parseArgs(process.argv.slice(2));
+  } catch (e) {
+    console.error(`${e.message}\n사용법: node scripts/pr-finish.mjs --repo <owner/repo> --pr <n> --sha <40-hex> [--timeout-min 25] [--interval-sec 30] [--json] [--dry-run]`);
+    process.exit(EXIT.usage);
+  }
+  const result = await finishPr(opts, { log: opts.json ? undefined : (m) => console.error(m) });
+  const { message, dry_run, ...rest } = result;
+  console.log(opts.json ? JSON.stringify({ ...rest, ...(dry_run ? { dry_run } : {}) }, null, 2) : renderText(result));
+  process.exit(exitCodeFor(result));
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) await main();

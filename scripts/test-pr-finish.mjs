@@ -1,0 +1,138 @@
+#!/usr/bin/env node
+// RPL-330: pr-finish 테스트. 가짜 gh만 사용하며 실제 GitHub에는 접근하지 않는다.
+import assert from "node:assert/strict";
+import { finishPr, parseArgs, exitCodeFor, EXIT } from "./pr-finish.mjs";
+
+const SHA = "a".repeat(40);
+const OTHER = "b".repeat(40);
+const base = { repo: "o/r", pr: 7, sha: SHA, timeoutMin: 1, intervalSec: 30, dryRun: false };
+
+// 시나리오: prs(PR GET 응답 배열, 마지막 값 반복), runs(check-runs 응답 배열), statuses
+function fake({ prs, runs, statuses = [[]] }) {
+  const calls = [];
+  let pi = 0, ri = 0, si = 0;
+  const pick = (arr, i) => arr[Math.min(i, arr.length - 1)];
+  const gh = (args) => {
+    calls.push(args);
+    const path = args[args.length - 1];
+    if (args[1] === "-X") return JSON.stringify({ merged: true, sha: "c".repeat(40) });
+    if (path.endsWith(`/pulls/7`)) return JSON.stringify(pick(prs, pi++));
+    if (path.includes("/check-runs")) return JSON.stringify({ check_runs: pick(runs, ri++) });
+    if (path.endsWith("/status")) return JSON.stringify({ statuses: pick(statuses, si++) });
+    throw new Error(`unexpected ${args}`);
+  };
+  let slept = 0;
+  return { gh, calls, sleep: async () => { slept++; }, slept: () => slept };
+}
+const pr = (o = {}) => ({ state: "open", base: { ref: "master" }, head: { sha: SHA }, mergeable: true, ...o });
+const run = (name, status, conclusion = null) => ({ name, status, conclusion });
+const merges = (f) => f.calls.filter((c) => c[1] === "-X");
+let n = 0;
+const t = async (name, fn) => { await fn(); n++; console.log(`ok - ${name}`); };
+
+await t("시작 시 SHA 불일치는 병합하지 않는다", async () => {
+  const f = fake({ prs: [pr({ head: { sha: OTHER } })], runs: [[]] });
+  const r = await finishPr(base, f);
+  assert.equal(r.stopped_reason, "sha_mismatch");
+  assert.equal(merges(f).length, 0);
+  assert.equal(exitCodeFor(r), EXIT.sha_mismatch);
+});
+
+await t("병합 직전 SHA가 바뀌면 병합하지 않는다", async () => {
+  const f = fake({ prs: [pr(), pr({ head: { sha: OTHER } })], runs: [[run("ci", "completed", "success")]] });
+  const r = await finishPr(base, f);
+  assert.equal(r.stopped_reason, "sha_mismatch");
+  assert.equal(merges(f).length, 0);
+});
+
+await t("체크 실패는 병합하지 않는다", async () => {
+  const f = fake({ prs: [pr()], runs: [[run("ci", "completed", "failure")]] });
+  const r = await finishPr(base, f);
+  assert.equal(r.stopped_reason, "check_failed");
+  assert.equal(exitCodeFor(r), EXIT.check_failed);
+  assert.equal(merges(f).length, 0);
+});
+
+await t("cancelled 체크도 실패로 본다", async () => {
+  const f = fake({ prs: [pr()], runs: [[run("a", "completed", "success"), run("b", "completed", "cancelled")]] });
+  assert.equal((await finishPr(base, f)).stopped_reason, "check_failed");
+  assert.equal(merges(f).length, 0);
+});
+
+await t("commit status 실패도 막는다", async () => {
+  const f = fake({ prs: [pr()], runs: [[run("a", "completed", "success")]], statuses: [[{ context: "x", state: "failure" }]] });
+  assert.equal((await finishPr(base, f)).stopped_reason, "check_failed");
+});
+
+await t("진행 중 -> 성공 후 정확한 인자로 rebase 병합", async () => {
+  const f = fake({ prs: [pr()], runs: [[run("ci", "in_progress")], [run("ci", "queued")], [run("ci", "completed", "success"), run("s", "completed", "skipped")]] });
+  const r = await finishPr(base, f);
+  assert.equal(r.merged, true);
+  assert.equal(r.merge_sha, "c".repeat(40));
+  assert.equal(f.slept(), 2);
+  assert.equal(merges(f).length, 1);
+  assert.deepEqual(merges(f)[0], ["api", "-X", "PUT", "repos/o/r/pulls/7/merge", "-f", "merge_method=rebase", "-f", `sha=${SHA}`]);
+  assert.equal(exitCodeFor(r), 0);
+});
+
+await t("타임아웃이면 병합하지 않는다", async () => {
+  const f = fake({ prs: [pr()], runs: [[run("ci", "in_progress")]] });
+  const r = await finishPr(base, f);
+  assert.equal(r.stopped_reason, "timeout");
+  assert.equal(exitCodeFor(r), EXIT.timeout);
+  assert.equal(merges(f).length, 0);
+});
+
+await t("체크가 처음엔 0개였다가 나타나면 기다렸다 병합", async () => {
+  const f = fake({ prs: [pr()], runs: [[], [], [run("ci", "completed", "success")]] });
+  const r = await finishPr(base, f);
+  assert.equal(r.merged, true);
+});
+
+await t("체크가 끝내 없으면 병합하지 않는다", async () => {
+  const f = fake({ prs: [pr()], runs: [[]] });
+  const r = await finishPr({ ...base, timeoutMin: 10 }, f);
+  assert.equal(r.stopped_reason, "no_checks");
+  assert.equal(merges(f).length, 0);
+});
+
+await t("mergeable false는 병합하지 않는다", async () => {
+  const f = fake({ prs: [pr({ mergeable: false })], runs: [[run("ci", "completed", "success")]] });
+  const r = await finishPr(base, f);
+  assert.equal(r.stopped_reason, "not_mergeable");
+  assert.equal(exitCodeFor(r), EXIT.not_mergeable);
+  assert.equal(merges(f).length, 0);
+});
+
+await t("mergeable null은 재조회 후 true면 병합", async () => {
+  const f = fake({ prs: [pr(), pr({ mergeable: null }), pr({ mergeable: true })], runs: [[run("ci", "completed", "success")]] });
+  assert.equal((await finishPr(base, f)).merged, true);
+});
+
+await t("base가 main이면 거부", async () => {
+  const f = fake({ prs: [pr({ base: { ref: "main" } })], runs: [[run("ci", "completed", "success")]] });
+  const r = await finishPr(base, f);
+  assert.equal(r.stopped_reason, "refused_base");
+  assert.equal(exitCodeFor(r), EXIT.refused_base);
+  assert.equal(merges(f).length, 0);
+});
+
+await t("dry-run은 병합하지 않고 0으로 끝난다", async () => {
+  const f = fake({ prs: [pr()], runs: [[run("ci", "completed", "success")]] });
+  const r = await finishPr({ ...base, dryRun: true }, f);
+  assert.equal(r.merged, false);
+  assert.equal(r.stopped_reason, null);
+  assert.equal(exitCodeFor(r), 0);
+  assert.equal(merges(f).length, 0);
+});
+
+await t("짧은/대문자 SHA와 잘못된 인자는 거부", async () => {
+  const ok = ["--repo", "o/r", "--pr", "7", "--sha", SHA];
+  assert.equal(parseArgs(ok).pr, 7);
+  assert.throws(() => parseArgs(["--repo", "o/r", "--pr", "7", "--sha", "abc1234"]), /40/);
+  assert.throws(() => parseArgs(["--repo", "o/r", "--pr", "7", "--sha", "A".repeat(40)]), /40/);
+  assert.throws(() => parseArgs(["--repo", "o/r", "--pr", "x", "--sha", SHA]), /--pr/);
+  assert.throws(() => parseArgs([...ok, "--force"]), /알 수 없는/);
+});
+
+console.log(`pr-finish: ${n} tests passed`);
