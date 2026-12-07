@@ -7,10 +7,16 @@ import {
   applyJiraSearchResult,
   beginJiraTicketCreateWorkflow,
 } from "./jira-ticket-create-workflow.mjs";
+import { handleJiraTicketBundleInput } from "./jira-ticket-bundle.mjs";
 
 /** Canonical runtime bridge: JSON in/out, semantic Jira actions only. */
 export function handleJiraTicketRuntimeInput(input) {
   switch (input?.event) {
+    case "bundle_start":
+    case "bundle_search_result":
+    case "bundle_approval":
+    case "bundle_create_result":
+      return handleJiraTicketBundleInput(input);
     case "start":
       return beginJiraTicketCreateWorkflow(input);
     case "search_result":

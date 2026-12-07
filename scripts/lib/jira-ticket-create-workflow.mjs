@@ -761,4 +761,4 @@ export async function runJiraTicketCreateWorkflow({ adapter, contract, metadata,
   return step.report;
 }
 
-export { BLOCKING_SENTINELS, CONTRACT_FIELDS, canonicalLabels, createDescription, missingCreateMetadata, previewId, searchRequest };
+export { BLOCKING_SENTINELS, CONTRACT_FIELDS, canonicalLabels, claimLegacyConsumption, createDescription, hasCapability, hasValidContract, isSubIssue, issueUrlMatches, missingCreateMetadata, previewId, previewPayload, searchRequest, validSiteOrigin };

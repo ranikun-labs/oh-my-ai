@@ -1,0 +1,142 @@
+#!/usr/bin/env node
+// RPL-286: 묶음 생성(bundle) 프로토콜. 실제 Jira는 호출하지 않는다(런타임 결과는 전부 가짜 입력).
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { CONTRACT_FIELDS } from "./lib/jira-ticket-create-workflow.mjs";
+
+process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-ledger-"));
+const origin = "https://jira.example";
+const capabilities = { "jira.search": { available: true, connection_verified: true }, "jira.create": { available: true, connection_verified: true } };
+const runtime_evidence = { jira_site_origin: origin, adapter: "codex" };
+const mkContract = (s) => Object.fromEntries(CONTRACT_FIELDS.map((f) => [f, f === "Summary" ? s : `Verified ${f}`]));
+const mkItem = (s, extra = {}) => ({ contract: mkContract(s), metadata: { project: "RPL", issue_type: "Task", assignee: "Park", priority: "High", product: "Dev Harness", repository: "ranikun-labs/oh-my-ai", area: "Jira Workflow", parent: "RPL-286", ...extra } });
+const run = (input) => {
+  const cli = spawnSync(process.execPath, ["scripts/oh-my-ai.mjs", "jira-ticket", "--json", JSON.stringify(input)], { encoding: "utf8" });
+  assert.equal(cli.status, 0, cli.stderr);
+  return JSON.parse(cli.stdout);
+};
+const none = (n) => ({ tool_call_count: 1, results: Array.from({ length: n }, (_, index) => ({ index, status: "none" })) });
+const created = (i, s) => ({ kind: "created", tool_call_count: 1, key: `RPL-${100 + i}`, url: `${origin}/browse/RPL-${100 + i}`, project: "RPL", summary: s });
+function toPreview(items, search) {
+  let s = run({ event: "bundle_start", runtime: "codex", items, capabilities, runtime_evidence });
+  assert.equal(s.required_action.type, "jira.bundle_search_required");
+  assert.equal(s.required_action.request.items.length, items.length, "one search covers all children");
+  s = run({ event: "bundle_search_result", state: s.state, result: search ?? none(items.length) });
+  return s;
+}
+const items = [mkItem("Bundle A"), mkItem("Bundle B"), mkItem("Bundle C")];
+
+// 1. happy path: N creates, sequential, keys listed
+let s = toPreview(items);
+assert.equal(s.required_action.type, "bundle_preview_required");
+assert.match(s.required_action.preview_id, /^[0-9a-f]{64}$/);
+assert.equal(s.required_action.preview.items.length, 3);
+s = run({ event: "bundle_approval", state: s.state, approval: { status: "approved", preview_id: s.state.preview_id } });
+for (let i = 0; i < 3; i++) {
+  assert.equal(s.required_action.type, "jira.create_required");
+  assert.equal(s.required_action.bundle_index, i);
+  assert.equal(s.required_action.request.summary, items[i].contract.Summary);
+  assert.equal(s.required_action.request.parent, "RPL-286");
+  s = run({ event: "bundle_create_result", state: s.state, result: created(i, items[i].contract.Summary) });
+}
+assert.equal(s.required_action, null);
+assert.deepEqual(s.report.created.map((c) => c.key), ["RPL-100", "RPL-101", "RPL-102"]);
+assert.equal(s.report.create_call_count, 3);
+assert.equal(s.report.verification_status, "verified");
+assert.equal(s.report.automatic_retry, false);
+// 완료 뒤 늦은 결과는 무시
+const late = run({ event: "bundle_create_result", state: s.state, result: created(9, "Bundle A") });
+assert.equal(late.report.created.length, 3);
+assert.equal(late.report.create_call_count, 3);
+console.log("passed: bundle-happy-path-n-creates");
+
+// 2. stale approval: 승인 뒤 어떤 자식이든 바뀌면 거부, 다른 ID도 거부, Create 0
+s = toPreview(items);
+const approval = { status: "approved", preview_id: s.state.preview_id };
+s.state.items[1].metadata.priority = "Low";
+let r = run({ event: "bundle_approval", state: s.state, approval });
+assert.equal(r.required_action, null);
+assert.equal(r.report.approval_status, "stale_or_missing");
+assert.equal(r.report.create_call_count, 0);
+s = toPreview(items);
+r = run({ event: "bundle_approval", state: s.state, approval: { status: "approved", preview_id: "0".repeat(64) } });
+assert.equal(r.required_action, null);
+assert.equal(r.report.approval_status, "stale_or_missing");
+// 소비된 Preview 재적재 후 재승인 거부
+s = toPreview(items);
+const saved = JSON.parse(JSON.stringify(s.state));
+run({ event: "bundle_approval", state: s.state, approval: { status: "approved", preview_id: s.state.preview_id } });
+r = run({ event: "bundle_approval", state: saved, approval: { status: "approved", preview_id: saved.preview_id } });
+assert.equal(r.required_action, null);
+assert.equal(r.report.approval_status, "blocked");
+console.log("passed: bundle-stale-or-replayed-approval-rejected");
+
+// 3. duplicate child skipped (similar/unclear/exact) — others still created
+const mixed = { tool_call_count: 1, results: [
+  { index: 0, status: "none" },
+  { index: 1, status: "similar", issue: { key: "RPL-50", parent: "RPL-286" } },
+  { index: 2, status: "exact_duplicate", issue: { key: "RPL-51", parent: "RPL-286" } },
+  { index: 3, status: "failed" },
+] };
+const four = [mkItem("D0"), mkItem("D1"), mkItem("D2"), mkItem("D3")];
+s = toPreview(four, mixed);
+assert.deepEqual(s.required_action.preview.items.map((x) => x.action), ["create", "needs_decision", "skip_reuse", "needs_decision"]);
+s = run({ event: "bundle_approval", state: s.state, approval: { status: "approved", preview_id: s.state.preview_id } });
+assert.equal(s.required_action.bundle_index, 0);
+s = run({ event: "bundle_create_result", state: s.state, result: created(0, "D0") });
+assert.equal(s.required_action, null, "only one child is creatable");
+assert.equal(s.report.create_call_count, 1);
+assert.deepEqual(s.report.skipped.map((x) => x.status), ["needs_human_decision", "skipped_exact_duplicate", "needs_human_decision"]);
+// 전부 중복이면 Create 0
+s = toPreview([mkItem("X")], { tool_call_count: 1, results: [{ index: 0, status: "similar" }] });
+assert.equal(s.required_action, null);
+assert.equal(s.report.create_call_count, 0);
+// 검색 결과 개수 불일치(증거 불충분)는 Create 0
+s = toPreview(four, none(2));
+assert.equal(s.required_action, null);
+console.log("passed: bundle-duplicate-child-skipped");
+
+// 4. partial failure: no retry, created vs possibly_applied vs not_attempted separated
+s = toPreview(items);
+s = run({ event: "bundle_approval", state: s.state, approval: { status: "approved", preview_id: s.state.preview_id } });
+s = run({ event: "bundle_create_result", state: s.state, result: created(0, "Bundle A") });
+assert.equal(s.required_action.bundle_index, 1);
+s = run({ event: "bundle_create_result", state: s.state, result: { kind: "timeout", tool_call_count: 1 } });
+assert.equal(s.required_action, null, "no automatic retry and no further Create");
+assert.deepEqual(s.report.created.map((c) => c.key), ["RPL-100"]);
+assert.equal(s.report.possibly_applied.length, 1);
+assert.equal(s.report.possibly_applied[0].index, 1);
+assert.deepEqual(s.report.not_attempted.map((x) => x.index), [2]);
+assert.equal(s.report.create_call_count, 2);
+assert.equal(s.report.mutation_status, "possibly_applied");
+assert.equal(s.report.automatic_retry, false);
+assert.match(s.report.allowed_next_step, /중복 검색/);
+const afterStop = run({ event: "bundle_create_result", state: s.state, result: created(1, "Bundle B") });
+assert.equal(afterStop.report.created.length, 1, "late result cannot revive a stopped bundle");
+// 호출 전 거부(400류)는 failed로 분리
+s = toPreview(items);
+s = run({ event: "bundle_approval", state: s.state, approval: { status: "approved", preview_id: s.state.preview_id } });
+s = run({ event: "bundle_create_result", state: s.state, result: { kind: "rejected_before_call", tool_call_count: 0, mutation_status: "not_started" } });
+assert.equal(s.report.failed.length, 1);
+assert.equal(s.report.not_attempted.length, 2);
+assert.equal(s.report.create_call_count, 0);
+console.log("passed: bundle-partial-failure-no-retry");
+
+// 5. 필수 필드 누락은 검색 전에 중단
+const bad = mkItem("Missing", { product: "" });
+s = run({ event: "bundle_start", runtime: "codex", items: [mkItem("OK"), bad], capabilities, runtime_evidence });
+assert.equal(s.required_action, null);
+assert.equal(s.report.search_attempted, false);
+assert.equal(s.report.item_problems[0].index, 1);
+// 묶음 안 중복 Summary·Parent, Target Create는 중단
+s = run({ event: "bundle_start", runtime: "codex", items: [mkItem("Same"), mkItem("Same")], capabilities, runtime_evidence });
+assert.equal(s.required_action, null);
+console.log("passed: bundle-missing-required-stops-before-search");
+
+// 6. 단건 경로 불변: 기존 start는 그대로 단건 search action
+const single = run({ event: "start", runtime: "codex", contract: mkContract("Single"), metadata: mkItem("Single").metadata, capabilities, runtime_evidence });
+assert.equal(single.required_action.type, "jira.search_required");
+console.log("passed: single-path-unchanged");
