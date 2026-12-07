@@ -267,3 +267,52 @@ describe("(d) 경계 검사", () => {
     assert.deepEqual(checkServerBoundary({ root: repoRoot }), []);
   });
 });
+
+describe("(e) Origin 검사 (허용 목록 밖 Origin은 403)", () => {
+  const ALLOWED = "https://allowed.example";
+  let originServer;
+  let originPort;
+
+  // fetch는 Origin 헤더를 바꿀 수 없을 수 있으므로 node:http로 직접 보낸다.
+  function postWithOrigin(origin) {
+    const headers = { ...mcpHeaders };
+    if (origin !== undefined) headers.Origin = origin;
+    return new Promise((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port: originPort, path: "/mcp", method: "POST", headers }, res => {
+        let text = "";
+        res.on("data", chunk => { text += chunk; });
+        res.on("end", () => resolve({ status: res.statusCode, text }));
+      });
+      req.on("error", reject);
+      req.end(JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/list", params: {} }));
+    });
+  }
+
+  before(async () => {
+    originServer = createHttpServer({ env, runtimeCapabilities: CAPS, allowedOrigins: [ALLOWED] });
+    await new Promise(resolve => originServer.listen(0, "127.0.0.1", resolve));
+    originPort = originServer.address().port;
+  });
+
+  after(async () => {
+    await new Promise(resolve => originServer.close(resolve));
+  });
+
+  test("허용 목록에 없는 Origin이면 403", async () => {
+    const out = await postWithOrigin("https://evil.example");
+    assert.equal(out.status, 403);
+    assert.equal(JSON.parse(out.text).error.code, -32000);
+  });
+
+  test("Origin 헤더가 없으면 기존처럼 정상 응답한다", async () => {
+    const out = await postWithOrigin(undefined);
+    assert.equal(out.status, 200);
+    assert.ok(JSON.parse(out.text).result.tools);
+  });
+
+  test("allowedOrigins에 있는 Origin이면 통과한다", async () => {
+    const out = await postWithOrigin(ALLOWED);
+    assert.equal(out.status, 200);
+    assert.ok(JSON.parse(out.text).result.tools);
+  });
+});
