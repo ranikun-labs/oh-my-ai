@@ -5,6 +5,7 @@ import http from "node:http";
 import { pathToFileURL } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createMcpServer } from "./app.mjs";
+import { createTechHiveGate } from "./tools/tech-hive-check.mjs";
 
 export const DEFAULT_HOST = "127.0.0.1";
 export const DEFAULT_PORT = 8787;
@@ -66,11 +67,15 @@ function readBody(req) {
 
 /**
  * 서버 인스턴스를 만든다 (listen 하지 않는다). 테스트와 람다 어댑터 비교용으로 export.
- * options: { env, runtimeCapabilities } 는 createMcpServer와 같다.
+ * options: { env, runtimeCapabilities, techHiveTimeoutMs, techHiveMaxConcurrent, techHiveResourceLimits } 는 createMcpServer와 같다.
+ * techHiveMaxConcurrent(기본 2): Tech Hive 검사 Worker 동시 상한. 넘치면 대기 없이 거부한다. 상한은 서버 인스턴스 하나가 공유한다 (요청마다 새로 만드는 MCP 서버와 무관하게 유지).
  * allowedOrigins: 허용할 Origin 문자열 배열. 기본값 []이면 Origin이 붙은 요청은 모두 거부한다.
  */
 export function createHttpServer(options = {}) {
   const allowedOrigins = new Set(options.allowedOrigins ?? []);
+  // 슬롯 계수기는 서버 인스턴스마다 한 개다. 요청마다 만들면 상한이 무의미해진다 (RPL-292 2차).
+  const techHiveGate = options.techHiveGate ?? createTechHiveGate(options.techHiveMaxConcurrent);
+  const serverOptions = { ...options, techHiveGate };
   return http.createServer(async (req, res) => {
     try {
       if (!hostIsLoopback(req)) {
@@ -110,7 +115,7 @@ export function createHttpServer(options = {}) {
         return;
       }
 
-      const server = createMcpServer(options);
+      const server = createMcpServer(serverOptions);
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined, // stateless: Mcp-Session-Id를 발급하지 않는다
         enableJsonResponse: true,      // SSE 대신 JSON 한 번 응답

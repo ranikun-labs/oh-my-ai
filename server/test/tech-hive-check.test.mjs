@@ -4,6 +4,8 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { checkPublishDraft } from "../../scripts/lib/tech-hive-publish-check.mjs";
 import { createHttpServer, MAX_BODY_BYTES } from "../src/http.mjs";
+import { createTechHiveGate, runTechHiveCheck } from "../src/tools/tech-hive-check.mjs";
+import { fileURLToPath } from "node:url";
 
 const mcpHeaders = { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18" };
 
@@ -222,5 +224,108 @@ describe("(f) 병적 입력은 시간 제한 안에 끊기고, 그동안 다른 
     assert.equal(body.result.content[0].text, TIMEOUT_TEXT);
     assert.ok(!JSON.stringify(body).includes(DRAFT_MARKER), "시간 초과 응답에 본문이 있다");
     assert.ok(!captured.join("\n").includes(DRAFT_MARKER), "시간 초과 때 본문이 로그에 남았다");
+  });
+});
+
+// (g)~(i) 동시 상한·메모리 상한 (RPL-292 2차). 상한은 createHttpServer 옵션으로 주입한다.
+// 슬롯 누수 검사 전제: (g)(a)는 구현 전에 FAIL이어야 한다 (상한이 없으면 두 번째 요청이 기다렸다가 성공한다).
+const BUSY_TEXT = "검사 요청이 많아 잠시 후 다시 시도해 주세요.";
+const SLOW_TIMEOUT_TEXT = "검사 시간이 제한을 넘었습니다.";
+
+async function postToolCall(url, args, id = 1) {
+  const res = await fetch(`${url}/mcp`, {
+    method: "POST",
+    headers: mcpHeaders,
+    body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "tech_hive_check_draft", arguments: args } }),
+  });
+  return (await res.json()).result;
+}
+
+const sleepMs = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+describe("(g) 동시 실행 상한 (기본 2, 대기열 없음)", () => {
+  // 느린 입력: 짧은 시간 제한과 함께 써서 테스트 시간을 짧게 둔다.
+  const PATHOLOGICAL_SLOW = `${DRAFT_MARKER}${"<table".repeat(34000)}`;
+  const LIMIT_MS = 500;
+  let gatedServer;
+  let gatedUrl;
+
+  before(async () => {
+    gatedServer = createHttpServer({ env: { HOME: "/nonexistent-rpl292-home" }, techHiveTimeoutMs: LIMIT_MS, techHiveMaxConcurrent: 1 });
+    await new Promise(resolve => gatedServer.listen(0, "127.0.0.1", resolve));
+    gatedUrl = `http://127.0.0.1:${gatedServer.address().port}`;
+  });
+
+  after(async () => {
+    await new Promise(resolve => gatedServer.close(resolve));
+  });
+
+  test("(a) 상한 1에서 느린 입력이 처리 중이면 두 번째 요청은 즉시 ToolBusyError 고정 문구로 거부된다", async () => {
+    const slow = postToolCall(gatedUrl, { draft: PATHOLOGICAL_SLOW }, 8);
+    await sleepMs(50);
+    const t0 = Date.now();
+    const second = await postToolCall(gatedUrl, { draft: DRAFT_PASS }, 9);
+    const busyMs = Date.now() - t0;
+    assert.equal(second.isError, true, "두 번째 요청이 거부되지 않았다");
+    assert.equal(second.content[0].text, BUSY_TEXT);
+    assert.ok(busyMs < LIMIT_MS / 2, `거부까지 ${busyMs}ms 걸렸다 (시간 제한 ${LIMIT_MS}ms, 대기하면 안 된다)`);
+    const first = await slow;
+    assert.equal(first.content[0].text, SLOW_TIMEOUT_TEXT);
+  });
+
+  test("(b) 시간 초과 뒤 슬롯이 돌아와 다음 정상 요청이 성공한다", async () => {
+    const timedOut = await postToolCall(gatedUrl, { draft: PATHOLOGICAL_SLOW }, 10);
+    assert.equal(timedOut.content[0].text, SLOW_TIMEOUT_TEXT);
+    const next = await postToolCall(gatedUrl, { draft: DRAFT_PASS, original: ORIGINAL }, 11);
+    assert.equal(next.isError, undefined, `슬롯이 새었다: ${next.content?.[0]?.text}`);
+    assert.equal(next.structuredContent.verdict, "PASS");
+  });
+
+  test("(b) 정상 완료 뒤 슬롯이 돌아와 연속 정상 요청이 모두 성공한다", async () => {
+    for (let i = 0; i < 3; i += 1) {
+      const ok = await postToolCall(gatedUrl, { draft: DRAFT_PASS, original: ORIGINAL }, 20 + i);
+      assert.equal(ok.isError, undefined, `${i + 1}번째 정상 요청이 실패했다: ${ok.content?.[0]?.text}`);
+    }
+  });
+});
+
+describe("(b) Worker 오류 뒤에도 슬롯이 돌아온다", () => {
+  const OOM_WORKER = fileURLToPath(new URL("./fixtures/oom-worker.mjs", import.meta.url));
+  
+
+  test("상한 1에서 Worker가 오류로 끝나도 다음 요청은 거부가 아니라 실행으로 간다 (슬롯 누수 없음)", async () => {
+    const gate = createTechHiveGate(1);
+    for (let i = 0; i < 2; i += 1) {
+      await assert.rejects(
+        runTechHiveCheck({ draft: DRAFT_PASS }, { gate, workerPath: OOM_WORKER }),
+        { message: "검사 실행 실패" },
+        `${i + 1}번째 실패 요청이 검사 실행 실패가 아니다`,
+      );
+      assert.equal(gate.active, 0, `${i + 1}번째 실패 뒤 슬롯이 남았다`);
+    }
+    const ok = await runTechHiveCheck({ draft: DRAFT_PASS, original: ORIGINAL }, { gate });
+    assert.equal(ok.verdict, "PASS");
+    assert.equal(gate.active, 0);
+  });
+});
+
+describe("(h) Worker 실패 경로: 검사 실행 실패로 거부되고 프로세스는 계속 응답한다", () => {
+  test("Worker가 오류로 끝나면 검사 실행 실패로 거부되고, 이후 정상 검사는 계속 된다", async () => {
+    const OOM_WORKER = fileURLToPath(new URL("./fixtures/oom-worker.mjs", import.meta.url));
+    await assert.rejects(
+      runTechHiveCheck({ draft: DRAFT_PASS, original: ORIGINAL }, { workerPath: OOM_WORKER }),
+      { message: "검사 실행 실패" },
+    );
+    const after = await runTechHiveCheck({ draft: DRAFT_PASS, original: ORIGINAL });
+    assert.equal(after.verdict, "PASS");
+  });
+
+  test("기본 메모리 한도에서 256KB 정상 본문은 통과한다", async () => {
+    const paragraph = "응답 시간은 250ms 이하로 유지한다. 자세한 내용은 https://example.org/spec 을 본다.\n\n";
+    const big = "# 결론\n\n" + paragraph.repeat(Math.floor((MAX_BODY_BYTES - 4096) / Buffer.byteLength(paragraph)));
+    assert.ok(Buffer.byteLength(big) <= MAX_BODY_BYTES);
+    const direct = checkPublishDraft(big, { original: big });
+    const result = await runTechHiveCheck({ draft: big, original: big });
+    assert.deepEqual(result, direct);
   });
 });

@@ -11,6 +11,16 @@ export const TOOL_NAME = "tech_hive_check_draft";
 export const TOOL_SCHEMA_VERSION = 1;
 /** 판정 한 번의 시간 제한 (ms). 병적 입력은 이 시간에 끊는다 (RPL-292). */
 export const TECH_HIVE_TIMEOUT_MS = 2000;
+/**
+ * 동시에 살아 있는 Worker 수 상한 (RPL-292 2차). 서버 전체 예약 동시성 2와 맞춘다.
+ * 근거: Lambda 1개 인스턴스 안에서 CPU 폭주를 막는다. 대기열은 두지 않는다 (넘치면 즉시 거부).
+ */
+export const TECH_HIVE_MAX_CONCURRENT = 2;
+/**
+ * Worker 메모리 상한 (MB). 정상 256KB 본문 테스트가 이 값에서 통과하는 것을 확인했다.
+ * 한도를 넘으면 Worker만 죽고 "검사 실행 실패"로 처리된다 (서버 프로세스는 산다).
+ */
+export const TECH_HIVE_RESOURCE_LIMITS = Object.freeze({ maxOldGenerationSizeMb: 64, maxYoungGenerationSizeMb: 16 });
 const WORKER_PATH = fileURLToPath(new URL("./tech-hive-check-worker.mjs", import.meta.url));
 
 /** 시간 제한 초과. 메시지는 고정 문구다 (본문을 넣지 않는다). */
@@ -20,6 +30,36 @@ export class ToolTimeoutError extends Error {
     this.name = "ToolTimeoutError";
   }
 }
+
+/** 동시 실행 상한을 넘김. 대기하지 않고 즉시 거부한다. 메시지는 고정 문구다. */
+export class ToolBusyError extends Error {
+  constructor() {
+    super("검사 요청이 많아 잠시 후 다시 시도해 주세요.");
+    this.name = "ToolBusyError";
+  }
+}
+
+/**
+ * 슬롯 계수기. tryAcquire는 자리가 있으면 1을 잡고 true, 없으면 false를 돌려준다 (대기하지 않는다).
+ * release는 호출자(runTechHiveCheck)가 슬롯마다 한 번만 부르도록 보장한다. 이중 반납을 막는 것은 호출자 몫이다.
+ */
+export function createTechHiveGate(max = TECH_HIVE_MAX_CONCURRENT) {
+  if (!Number.isInteger(max) || max < 1) throw new RangeError("techHiveMaxConcurrent는 1 이상의 정수여야 합니다.");
+  let active = 0;
+  return {
+    max,
+    get active() { return active; },
+    tryAcquire() {
+      if (active >= max) return false;
+      active += 1;
+      return true;
+    },
+    release() {
+      if (active > 0) active -= 1;
+    },
+  };
+}
+const defaultGate = createTechHiveGate(TECH_HIVE_MAX_CONCURRENT);
 
 const CONTRACT_PATH = fileURLToPath(new URL("../../../contracts/tech-hive-check.schema.json", import.meta.url));
 let cachedContract = null;
@@ -46,18 +86,43 @@ export function outputErrors(output) {
  * 본문을 로그·파일·캐시에 남기지 않는다. 이유: 이 도구는 본문을 서버로 받는 예외라서, 로그에 남기면 저장과 같아진다.
  * 반환은 checkPublishDraft 결과 그대로다 (draft·original 본문을 다시 담지 않는다).
  */
-export function runTechHiveCheck(args, { timeoutMs = TECH_HIVE_TIMEOUT_MS } = {}) {
+export function runTechHiveCheck(args, {
+  timeoutMs = TECH_HIVE_TIMEOUT_MS,
+  gate = defaultGate,
+  resourceLimits = TECH_HIVE_RESOURCE_LIMITS,
+  workerPath = WORKER_PATH, // 테스트 전용 주입점 (메모리 한도 초과 경로 검증). 운영 경로는 기본값을 쓴다.
+} = {}) {
   return new Promise((resolve, reject) => {
-    const worker = new Worker(WORKER_PATH, { workerData: { draft: args.draft, original: args.original } });
+    // 슬롯은 여기서 한 번 잡고, finish에서 한 번만 돌려준다 (RPL-292 2차). 대기열 없이 넘치면 즉시 거부한다.
+    if (!gate.tryAcquire()) {
+      reject(new ToolBusyError());
+      return;
+    }
+    let held = true;
     let settled = false;
     let timer = null;
+    let worker = null;
     const finish = (fn, value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      worker.terminate().catch(() => {});
+      // 슬롯 반납: 성공·오류·exit·시간 초과 어느 경로로 끝나도 여기서 정확히 한 번만 한다.
+      if (held) {
+        held = false;
+        gate.release();
+      }
+      if (worker) worker.terminate().catch(() => {});
       fn(value);
     };
+    try {
+      worker = new Worker(workerPath, {
+        workerData: { draft: args.draft, original: args.original },
+        resourceLimits,
+      });
+    } catch {
+      finish(reject, new Error("검사 실행 실패"));
+      return;
+    }
     timer = setTimeout(() => finish(reject, new ToolTimeoutError()), timeoutMs);
     worker.once("message", msg => (msg && msg.ok === true
       ? finish(resolve, msg.report)
