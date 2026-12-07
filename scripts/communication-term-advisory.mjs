@@ -19,12 +19,23 @@ export const TERMS = [
 // 괄호 안 내용을 지운다. 반괄호·전각괄호 모두. 중첩은 한 단계만 본다.
 const stripParenthesized = line => line.replace(/\([^()]*\)|（[^（）]*）/gu, " ");
 
+// CommonMark 펜스 규칙: 여는 줄은 들여쓰기 0~3칸 뒤에 백틱 3개 이상 또는 틸드 3개 이상.
+// 닫는 줄은 같은 문자이고 길이가 여는 줄 이상이며, 뒤에 공백만 올 수 있다.
+// 예: ````(4개) 블록 안의 ```(3개) 줄은 닫는 줄이 아니다.
+const OPEN_FENCE = /^ {0,3}(`{3,}|~{3,})/;
+const CLOSE_FENCE = /^ {0,3}(`{3,}|~{3,})\s*$/;
+
 export function findTermWarnings(text) {
   const warnings = [];
-  let inFence = false;
+  let fence = null; // { char, length } while inside a fenced block
   text.split(/\r?\n/).forEach((raw, index) => {
-    if (/^\s*(```|~~~)/.test(raw)) { inFence = !inFence; return; }
-    if (inFence) return;
+    if (fence) {
+      const close = raw.match(CLOSE_FENCE);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.length) fence = null;
+      return;
+    }
+    const open = raw.match(OPEN_FENCE);
+    if (open) { fence = { char: open[1][0], length: open[1].length }; return; }
     const line = stripParenthesized(raw);
     for (const [term, plain] of TERMS) {
       // 앞이 영문자·밑줄이 아니면 잡는다: PASSED·FAILURE 같은 합성어도 원어 노출이다.

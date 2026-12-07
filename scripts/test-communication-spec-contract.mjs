@@ -90,6 +90,16 @@ const bad = findTermWarnings("advisory PASS, Runtime E2E NOT_RUN, MERGE_READY.")
 assert.deepEqual(bad.map(w => w.term).sort(), ["MERGE_READY", "NOT_RUN", "PASS", "advisory"].sort(), "raw terms must warn");
 assert.equal(findTermWarnings("안내만 하는 검사(advisory)는 통과(PASS), 실행 안 함（NOT_RUN）").length, 0, "parenthesized originals must not warn");
 assert.equal(findTermWarnings("```\nNOT_RUN FAIL\n```\n쉬운 말").length, 0, "fenced code must not warn");
+assert.deepEqual(
+  findTermWarnings("````md\n```js\n````\nNOT_RUN 결과\n").map(w => w.term),
+  ["NOT_RUN"],
+  "4-backtick block must close only on a 4-backtick line, so the term after it must warn",
+);
+assert.deepEqual(
+  findTermWarnings("~~~\n```\n~~~\nFAIL 결과\n").map(w => w.term),
+  ["FAIL"],
+  "a ~~~ block with a ``` line must close only on ~~~, so the term after it must warn",
+);
 assert.equal(findTermWarnings("PASSED 그리고 FAILURE").length, 2, "compound raw terms must warn");
 assert.equal(findTermWarnings("COMPASS·BYPASS 단어").length, 0, "terms inside other words must not warn");
 assert.equal(findTermWarnings("검사: node scripts/f1-report-advisory.mjs, scripts/communication-term-advisory.mjs").length, 0, "file paths must not warn");
