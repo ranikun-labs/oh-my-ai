@@ -178,9 +178,8 @@ test("table-only ADR: status accepted from table, id from filename", () => {
   assert.equal(d.status, "accepted");
   // 원문 "Accepted" 를 그대로 보존한다(머리말 "Accepted" 와 같은 동작: 소문자 매핑값과 다르면 status_raw).
   assert.equal(d.status_raw, "Accepted");
-  // 표 출처가 0건이면 coverage 줄에서 "표" 항목을 뺀다(기존 출력 형식 유지).
-  assert.match(r.err, /머리말 0, 파일명 추론 1;/);
-  assert.doesNotMatch(r.err, /표 \d/);
+  // status 를 표에서 읽은 문서는 "표" 집계에 든다(표에서 어떤 키라도 읽은 문서 수).
+  assert.match(r.err, /머리말 0, 표 1, 파일명 추론 1;/);
 });
 
 test("table status with explanation: first word maps, full text kept in status_raw, no warning", () => {
@@ -233,6 +232,31 @@ test("table supersedes/superseded_by: backlink computed; missing target is struc
   const missing = cli(["manifest", dangling]);
   assert.equal(missing.code, 1);
   assert.match(missing.err, /supersedes "ADR-0999" which is not in the manifest/);
+});
+
+// RPL-306 검수 MAJOR-1 (#293 회귀): 머리말 superseded_by: [] 는 표 행으로 덮어쓰면 안 된다. 불일치는 exit 1.
+test("frontmatter superseded_by: [] is authoritative over table row; mismatch stays exit 1", () => {
+  const dir = fixture("fm-empty-sb-vs-table", {
+    "adr/ADR-0005-old.md": "---\nid: ADR-0005\nstatus: Superseded\nsuperseded_by: []\n---\n# old\n\n| 항목 | 값 |\n| --- | --- |\n| superseded_by | ADR-0006 |\n\n본문\n",
+    "adr/ADR-0006-new.md": "---\nid: ADR-0006\nstatus: Accepted\nsupersedes: [ADR-0005]\n---\n# new\n\n본문\n",
+  });
+  const r = cli(["manifest", dir]);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /adr\/ADR-0005-old\.md: recorded superseded_by \[\] != computed \[ADR-0006\]/);
+  assert.equal(cli(["check", dir]).code, 1);
+});
+
+// RPL-306 검수 MINOR-2: 영문 첫 단어가 없는 표 상태(승인됨)는 빈 값이 아니라 미매핑 경고 + status_raw 로 남는다.
+test("table status without an English first word: unmapped warning and status_raw kept", () => {
+  const dir = fixture("table-status-korean", {
+    "adr/ADR-0009-korean.md": ADR_TABLE([["status", "승인됨"]]),
+  });
+  const r = cli(["manifest", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /warning: adr\/ADR-0009-korean\.md: status "승인됨" has no mapping/);
+  const d = JSON.parse(r.out).documents[0];
+  assert.equal(d.status, null);
+  assert.equal(d.status_raw, "승인됨");
 });
 
 fs.rmSync(root, { recursive: true, force: true });
