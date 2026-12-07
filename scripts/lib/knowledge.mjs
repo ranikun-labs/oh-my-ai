@@ -199,7 +199,11 @@ export function readMeta(text) {
   const fromTable = new Set();
   let statusRaw;
   for (const group of TABLE_KEY_GROUPS) {
-    if (group.some(k => hasValue(fm[k]))) continue;
+    // 목록형(supersedes·superseded_by)은 머리말에 키가 있기만 하면 머리말이 권위다. 빈 [] 도 기록된 값이라
+    // 표 행으로 덮어쓰면 계산값과의 불일치(#293)가 숨는다. 스칼라 키는 값이 있을 때만 머리말을 우선한다.
+    const listGroup = group.some(k => LIST_KEYS.has(k));
+    const present = listGroup ? group.some(k => fm[k] !== undefined) : group.some(k => hasValue(fm[k]));
+    if (present) continue;
     const key = group.find(k => table[k] !== undefined);
     if (!key) continue;
     const cell = table[key];
@@ -208,7 +212,8 @@ export function readMeta(text) {
     } else if (STATUS_KEYS.includes(key)) {
       statusRaw = EMPTY_CELL.test(cell) ? undefined : cell;
       // "Accepted — effective 2026-08-26; …" → 상태값은 첫 단어 Accepted. 원문은 status_raw 로 보존.
-      data[key] = /^[A-Za-z_]+/.exec(cell)?.[0] ?? "";
+      // 영문 첫 단어가 없으면(예: "승인됨") 원문 셀을 넘겨 미매핑 경고 + status_raw 경로를 탄다.
+      data[key] = /^[A-Za-z_]+/.exec(cell)?.[0] ?? (EMPTY_CELL.test(cell) ? "" : cell);
     } else {
       data[key] = EMPTY_CELL.test(cell) ? "" : cell;
     }
@@ -335,6 +340,8 @@ export function buildManifest(rootInput) {
     } else if (ID_KEYS.some(k => fromTable.has(k) && data[k] === id)) {
       idSource = "table";
     }
+    // 표 출처 집계: id 뿐 아니라 표에서 어떤 키라도 읽은 문서 수(표 N). id 출처 집계와 겹칠 수 있다.
+    const readFromTable = fromTable.size > 0;
     if (!ID_PATTERN.test(id)) {
       warnings.push(`${rel}: id "${id}" does not match ${ID_PATTERN}; not listed`);
       continue;
@@ -352,8 +359,8 @@ export function buildManifest(rootInput) {
     entry._recorded_superseded_by = data.superseded_by === undefined ? null : refsOf(data.superseded_by);
     docs.push(entry);
     if (idSource === "frontmatter") fromFrontmatter += 1;
-    else if (idSource === "table") fromMetaTable += 1;
-    else fromFilename += 1;
+    else if (idSource === "filename") fromFilename += 1;
+    if (readFromTable) fromMetaTable += 1;
   }
 
   const byId = new Map();
