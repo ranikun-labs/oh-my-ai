@@ -290,14 +290,14 @@ describe("(g) 동시 실행 상한 (기본 2, 대기열 없음)", () => {
 });
 
 describe("(b) Worker 오류 뒤에도 슬롯이 돌아온다", () => {
-  const OOM_WORKER = fileURLToPath(new URL("./fixtures/oom-worker.mjs", import.meta.url));
-  
+  const THROWING_WORKER = fileURLToPath(new URL("./fixtures/throwing-worker.mjs", import.meta.url));
+
 
   test("상한 1에서 Worker가 오류로 끝나도 다음 요청은 거부가 아니라 실행으로 간다 (슬롯 누수 없음)", async () => {
     const gate = createTechHiveGate(1);
     for (let i = 0; i < 2; i += 1) {
       await assert.rejects(
-        runTechHiveCheck({ draft: DRAFT_PASS }, { gate, workerPath: OOM_WORKER }),
+        runTechHiveCheck({ draft: DRAFT_PASS }, { gate, workerPath: THROWING_WORKER }),
         { message: "검사 실행 실패" },
         `${i + 1}번째 실패 요청이 검사 실행 실패가 아니다`,
       );
@@ -311,9 +311,9 @@ describe("(b) Worker 오류 뒤에도 슬롯이 돌아온다", () => {
 
 describe("(h) Worker 실패 경로: 검사 실행 실패로 거부되고 프로세스는 계속 응답한다", () => {
   test("Worker가 오류로 끝나면 검사 실행 실패로 거부되고, 이후 정상 검사는 계속 된다", async () => {
-    const OOM_WORKER = fileURLToPath(new URL("./fixtures/oom-worker.mjs", import.meta.url));
+    const THROWING_WORKER = fileURLToPath(new URL("./fixtures/throwing-worker.mjs", import.meta.url));
     await assert.rejects(
-      runTechHiveCheck({ draft: DRAFT_PASS, original: ORIGINAL }, { workerPath: OOM_WORKER }),
+      runTechHiveCheck({ draft: DRAFT_PASS, original: ORIGINAL }, { workerPath: THROWING_WORKER }),
       { message: "검사 실행 실패" },
     );
     const after = await runTechHiveCheck({ draft: DRAFT_PASS, original: ORIGINAL });
