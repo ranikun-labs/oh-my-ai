@@ -1,6 +1,6 @@
 // RPL-166: Jira tracking guard for Claude Code hooks.
 // Pure decision functions. scripts/oh-my-ai.mjs wires them into `hook claude PreToolUse|PostToolUse`.
-// Scope: blocks untracked git push / gh pr create / create_session and incomplete Jira creates.
+// Scope: blocks untracked git push / gh pr create (incl. `gh api .../pulls` POST, RPL-303) / create_session and incomplete Jira creates.
 // Not a Jira writer: hooks cannot call MCP tools, so PR links are handed back as an instruction.
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -292,12 +292,64 @@ function ghPrCreateHead(args) {
     if (token.startsWith("-")) continue;
     positional.push(token);
   }
+  if (positional[0] === "api") return ghApiPrCreate(args);
   // `gh pr new` is gh's alias of `gh pr create` (RPL-166 8차).
   if (positional[0] !== "pr" || (positional[1] !== "create" && positional[1] !== "new")) return null;
   return {
     head: head ? head.slice(head.lastIndexOf(":") + 1) : null, // "owner:branch" -> "branch"
     headOwner: head && head.includes(":") ? head.slice(0, head.lastIndexOf(":")) : null, // RPL-166 10차: the fork owner
     repo,
+  };
+}
+
+// RPL-303: `gh api` options that take a separate value. -H is a header here, not --head.
+const GH_API_FIELD_OPTS = new Set(["-f", "--raw-field", "-F", "--field"]);
+const GH_API_VALUE_OPTS = new Set(["-X", "--method", "--input", "-H", "--header", "-q", "--jq", "-t", "--template", "--cache", "-p", "--preview", "--hostname", ...GH_API_FIELD_OPTS]);
+// `[/]repos/<owner>/<repo>/pulls` exactly; `{owner}`/`{repo}` placeholders mean the current repository.
+const GH_API_PULLS_PATH = /^\/?repos\/([^/\s]+)\/([^/\s]+)\/pulls\/?$/u;
+
+// RPL-303: cloud sessions create PRs with `gh api repos/{o}/{r}/pulls -f title=… -f head=…`. That call is a
+// `gh pr create`: same result shape as ghPrCreateHead. gh api defaults to GET but switches to POST when a field or
+// --input is given without -X/--method. A shell-expanded path or method that may be a PR create is unverified (fail closed).
+function ghApiPrCreate(args) {
+  let method = null;
+  let hasBody = false;
+  let head = null;
+  const positional = [];
+  for (let k = 0; k < args.length; k += 1) {
+    const token = args[k];
+    let opt = token;
+    let value;
+    const eq = token.startsWith("--") ? token.indexOf("=") : -1;
+    if (eq > 0) { opt = token.slice(0, eq); value = token.slice(eq + 1); }
+    else if (/^-[XfFHqtp]./u.test(token)) { opt = token.slice(0, 2); value = token.slice(2); }
+    if (GH_API_VALUE_OPTS.has(opt)) {
+      if (value === undefined) { value = args[k + 1] ?? ""; k += 1; }
+      if (opt === "-X" || opt === "--method") method = value;
+      if (opt === "--input") hasBody = true;
+      if (GH_API_FIELD_OPTS.has(opt)) {
+        hasBody = true;
+        if (value.startsWith("head=")) head = value.slice("head=".length);
+      }
+      continue;
+    }
+    if (token.startsWith("-")) continue;
+    positional.push(token);
+  }
+  const endpoint = positional[1] ?? "";
+  const effective = method === null ? (hasBody ? "POST" : "GET") : method.toUpperCase();
+  if (endpoint.includes(DYN) || effective.includes(DYN)) {
+    const maybeCreate = (endpoint.includes(DYN) || GH_API_PULLS_PATH.test(endpoint)) && (effective.includes(DYN) || effective === "POST");
+    if (!maybeCreate) return null;
+    return { head: null, headOwner: null, repo: null, unverified: true, reason: "gh api 경로 또는 메서드가 셸 변수·치환이라 PR 생성 여부를 확인할 수 없음" };
+  }
+  const match = GH_API_PULLS_PATH.exec(endpoint);
+  if (!match || effective !== "POST") return null;
+  const placeholder = match[1] === "{owner}" || match[2] === "{repo}";
+  return {
+    head: head ? head.slice(head.lastIndexOf(":") + 1) : null,
+    headOwner: head && head.includes(":") ? head.slice(0, head.lastIndexOf(":")) : null,
+    repo: placeholder ? null : `${match[1]}/${match[2]}`,
   };
 }
 
@@ -424,7 +476,7 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
   const args = words.slice(i + 1);
   // A program name produced by expansion (`$CMD push`, `$GIT`) could be git: unknown unless it names no push or PR.
   if (words[i].includes(DYN)) {
-    const risky = args.some(token => token.includes(DYN) || token === "push" || token === "pr");
+    const risky = args.some(token => token.includes(DYN) || token === "push" || token === "pr" || token === "api");
     if (depth > 0 || risky) return unknownEvent(words.slice(i), cwd, "실행할 명령 이름이 셸 변수·치환이라 git push·gh pr create 여부를 확인할 수 없음");
     return [];
   }
@@ -447,7 +499,7 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
     if (!create) return [{ program, action: null }];
     const { target } = parseGitGlobals([], cwd, env, cwdChanged);
     const repo = ghTargetRepo(create.repo, env);
-    return [{ program, action: "gh pr create", ...target, unverified: inheritedUnverified || target.unverified || repo.unverified, reason: repo.reason ?? target.reason, branches: [create.head || HEAD_REF], headOwner: create.headOwner, repo: repo.value }];
+    return [{ program, action: "gh pr create", ...target, unverified: inheritedUnverified || target.unverified || repo.unverified || Boolean(create.unverified), reason: create.reason ?? repo.reason ?? target.reason, branches: [create.head || HEAD_REF], headOwner: create.headOwner, repo: repo.value }];
   }
   if (SHELLS.has(program)) {
     const script = shellScript(args);
