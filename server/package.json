@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node src/http.mjs",
-    "test": "node --test test/model-policy.test.mjs test/tech-hive-check.test.mjs"
+    "test": "node --test test/model-policy.test.mjs test/tech-hive-check.test.mjs test/pilot-auth.test.mjs test/request-guard.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2"

@@ -1,17 +1,18 @@
 #!/usr/bin/env node
 // Node 기본 http로 POST /mcp (Streamable HTTP, stateless, JSON 응답)를 연다.
-// 기본 주소 127.0.0.1:8787. 로그인·토큰 검사 없음 (로컬 전용, 계약 §2.3·§2.4).
+// 기본 주소 127.0.0.1:8787. 요청 앞단 검사(Host·Origin·경로·메서드·크기·고정 토큰·한도)는 request-guard.mjs가 맡는다.
+// 토큰은 REMOTE_HARNESS_PILOT_TOKEN 환경변수에서만 읽는다. 값은 로그·오류 문구에 넣지 않는다.
 import http from "node:http";
 import { pathToFileURL } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createMcpServer } from "./app.mjs";
 import { createTechHiveGate } from "./tools/tech-hive-check.mjs";
+import { createRequestGuard, MAX_BODY_BYTES, MCP_PATH } from "./request-guard.mjs";
 
 export const DEFAULT_HOST = "127.0.0.1";
 export const DEFAULT_PORT = 8787;
-export const MAX_BODY_BYTES = 256 * 1024; // 계약 §2.5 요청 본문 최대 256 KB
-const MCP_PATH = "/mcp";
-const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+export { MAX_BODY_BYTES };
+export const PILOT_TOKEN_ENV = "REMOTE_HARNESS_PILOT_TOKEN";
 
 function sendJson(res, status, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
@@ -19,31 +20,15 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.end(body);
 }
 
-function jsonRpcError(res, status, code, message) {
-  sendJson(res, status, { jsonrpc: "2.0", error: { code, message }, id: null });
+function jsonRpcError(res, status, code, message, extraHeaders = {}) {
+  sendJson(res, status, { jsonrpc: "2.0", error: { code, message }, id: null }, extraHeaders);
 }
 
-/** DNS 재바인딩 방어: Host 헤더 호스트명이 루프백일 때만 처리한다. */
-function hostIsLoopback(req) {
-  const host = req.headers.host;
-  if (typeof host !== "string") return false;
-  let hostname;
-  try {
-    hostname = new URL(`http://${host}`).hostname;
-  } catch {
-    return false;
-  }
-  return LOOPBACK_HOSTNAMES.has(hostname);
-}
-
-/**
- * Origin 검사: Origin 헤더가 없으면 통과(네이티브 클라이언트). 있으면 허용 목록과 정확히 일치해야 한다.
- * 대소문자 무시·와일드카드·"null"은 허용하지 않는다. 중복 헤더는 ", "로 합쳐져 일치하지 않는다.
- */
-function originAllowed(req, allowed) {
-  const origin = req.headers.origin;
-  if (origin === undefined) return true;
-  return allowed.has(origin);
+/** Content-Length 헤더를 정수로 바꾼다. 없거나 숫자가 아니면 undefined (스트리밍 제한이 맡는다). */
+function contentLengthOf(req) {
+  const raw = req.headers["content-length"];
+  if (typeof raw !== "string" || !/^\d+$/.test(raw)) return undefined;
+  return Number(raw);
 }
 
 function readBody(req) {
@@ -70,34 +55,40 @@ function readBody(req) {
  * options: { env, runtimeCapabilities, techHiveTimeoutMs, techHiveMaxConcurrent, techHiveResourceLimits } 는 createMcpServer와 같다.
  * techHiveMaxConcurrent(기본 2): Tech Hive 검사 Worker 동시 상한. 넘치면 대기 없이 거부한다. 상한은 서버 인스턴스 하나가 공유한다 (요청마다 새로 만드는 MCP 서버와 무관하게 유지).
  * allowedOrigins: 허용할 Origin 문자열 배열. 기본값 []이면 Origin이 붙은 요청은 모두 거부한다.
+ * allowedHosts: 루프백 밖에 추가로 허용할 Host 호스트명 배열. 루프백은 항상 허용한다.
+ * pilotToken: 고정 토큰. 있으면 Authorization: Bearer 검사를 한다. 루프백 밖 호스트를 허용하면 필수다 (없으면 생성 시 던진다).
+ * exemptTokenPaths: 토큰 검사에서 뺄 경로 목록 (기본 []). 5단계 PRM 경로용 자리다.
+ * requestLimit: { serverPerMinute, ipPerMinute, now } 또는 false. 생략하면 pilotToken이 있을 때만 켠다 (기본 전체 30회, IP 20회).
+ *   한도는 인증 뒤에 센다. 인증 실패 요청은 카운터를 소진하지 않는다.
+ * 생성된 검사기의 실패·한도 카운터는 반환 서버의 guardStats(authFailed, rateLimited)로 읽는다.
  */
 export function createHttpServer(options = {}) {
-  const allowedOrigins = new Set(options.allowedOrigins ?? []);
+  // 검사기는 생성 시점에 만든다. 설정이 안전하지 않으면 여기서 던진다 (fail closed).
+  const guard = createRequestGuard({
+    allowedHosts: options.allowedHosts,
+    pilotToken: options.pilotToken,
+    allowedOrigins: options.allowedOrigins,
+    exemptTokenPaths: options.exemptTokenPaths,
+    requestLimit: options.requestLimit,
+  });
   // 슬롯 계수기는 서버 인스턴스마다 한 개다. 요청마다 만들면 상한이 무의미해진다 (RPL-292 2차).
   const techHiveGate = options.techHiveGate ?? createTechHiveGate(options.techHiveMaxConcurrent);
   const serverOptions = { ...options, techHiveGate };
-  return http.createServer(async (req, res) => {
+  const httpServer = http.createServer(async (req, res) => {
     try {
-      if (!hostIsLoopback(req)) {
-        jsonRpcError(res, 403, -32000, "Host 헤더가 루프백이 아니어서 거부합니다.");
-        return;
-      }
-      if (!originAllowed(req, allowedOrigins)) {
-        jsonRpcError(res, 403, -32000, "허용되지 않은 Origin이어서 거부합니다.");
-        return;
-      }
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
-      if (url.pathname !== MCP_PATH) {
-        jsonRpcError(res, 404, -32000, "경로가 없습니다. 엔드포인트는 POST /mcp 입니다.");
-        return;
-      }
-      if (req.method === "GET" || req.method === "DELETE") {
-        // 서버가 먼저 보내는 기능과 세션이 없다 (계약 §2.3).
-        jsonRpcError(res, 405, -32000, "이 엔드포인트는 POST만 받습니다.");
-        return;
-      }
-      if (req.method !== "POST") {
-        jsonRpcError(res, 405, -32000, "허용되지 않는 메서드입니다.");
+      const verdict = guard.check({
+        host: req.headers.host,
+        origin: req.headers.origin,
+        authorization: req.headers.authorization,
+        contentLength: contentLengthOf(req),
+        sourceIp: req.socket.remoteAddress,
+        path: url.pathname,
+        method: req.method,
+      });
+      if (!verdict.ok) {
+        // 거부된 요청은 본문을 읽지 않는다. 연결을 닫아 남은 본문을 흘려보내지 않는다.
+        jsonRpcError(res, verdict.status, verdict.code, verdict.message, { Connection: "close", ...verdict.headers });
         return;
       }
 
@@ -132,11 +123,18 @@ export function createHttpServer(options = {}) {
       else res.end();
     }
   });
+  httpServer.guardStats = guard.stats;
+  return httpServer;
 }
 
-/** CLI 진입점. 호스트는 항상 127.0.0.1로 고정한다 (외부 노출 옵션 없음). */
+/** CLI 진입점. 호스트는 항상 127.0.0.1로 고정한다 (외부 노출 옵션 없음). 토큰은 환경변수에서만 읽는다. */
 export function start({ port = DEFAULT_PORT, env = process.env } = {}) {
-  const httpServer = createHttpServer({ env });
+  let httpServer;
+  try {
+    httpServer = createHttpServer({ env, pilotToken: env[PILOT_TOKEN_ENV] });
+  } catch (error) {
+    return Promise.reject(error);
+  }
   return new Promise((resolve, reject) => {
     httpServer.once("error", reject);
     httpServer.listen(port, DEFAULT_HOST, () => resolve(httpServer));
