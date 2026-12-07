@@ -408,12 +408,14 @@ check("usage session --json: 스키마·세션 모델별 묶음, 텍스트에 �
   assert.equal(json.totals.requests, 7);
   assert.equal(json.byModel[0].model, "claude-synth-a");
   assert.equal(run.stdout.includes("SYNTH_SECRET_DESC"), false);
+  assert.equal(run.stdout.includes("synth-session-c"), false, "--json 출력에 세션 id 문자열 없음");
 });
 
 check("usage session 기본: 세션 id 머리줄 뒤에 같은 블록", () => {
   const run = runSession(["--root", sessionRoot]);
   assert.equal(run.status, 0, run.stderr);
-  assert.equal(run.stdout, `세션 synth-session-c (메인 + 하위 에이전트)\n${EXPECTED_BLOCK}`);
+  assert.equal(run.stdout, `세션 기준 (메인 + 하위 에이전트)\n${EXPECTED_BLOCK}`);
+  assert.equal(run.stdout.includes("synth-session-c"), false, "기본 텍스트에 세션 id 없음");
 });
 
 check("usage session 기본 세션: 가장 최근 수정된 메인 세션을 고른다", () => {
@@ -422,7 +424,7 @@ check("usage session 기본 세션: 가장 최근 수정된 메인 세션을 고
   const newDir = path.join(defaultRoot, "slug-new");
   fs.mkdirSync(oldDir, { recursive: true });
   fs.mkdirSync(newDir, { recursive: true });
-  const row = (sid, input) => `{"type":"assistant","sessionId":"${sid}","requestId":"r-${sid}","timestamp":"${new Date(window.startMs).toISOString()}","message":{"id":"m-${sid}","model":"claude-synth-d","usage":{"input_tokens":${input},"output_tokens":1}}}\n`;
+  const row = (sid, input) => `{"type":"assistant","sessionId":"${sid}","requestId":"r-${input}","timestamp":"${new Date(window.startMs).toISOString()}","message":{"id":"m-${input}","model":"claude-synth-d","usage":{"input_tokens":${input},"output_tokens":1}}}\n`;
   const oldFile = path.join(oldDir, "sess-old.jsonl");
   const newFile = path.join(newDir, "sess-new.jsonl");
   fs.writeFileSync(oldFile, row("sess-old", 111));
@@ -434,9 +436,12 @@ check("usage session 기본 세션: 가장 최근 수정된 메인 세션을 고
   assert.equal(run.status, 0, run.stderr);
   const json = JSON.parse(run.stdout);
   assert.equal(json.totals.tokens.input, 222);
-  assert.ok(json.records.every((r) => r.scope.sessionId === "sess-new"));
+  assert.ok(json.records.every((r) => r.scope.sessionId === null), "세션 id 는 출력 records 에서 제거");
   const text = runSession(["--root", defaultRoot]);
-  assert.ok(text.stdout.startsWith("세션 sess-new "));
+  assert.ok(text.stdout.startsWith("세션 기준 (메인 + 하위 에이전트)\n"));
+  assert.equal(text.stdout.includes("sess-new"), false, "기본 텍스트에 세션 id 없음");
+  assert.equal(json.records.some((r) => r.scope.sessionId !== null), false, "--json records 에 세션 id 없음");
+  assert.equal(run.stdout.includes("sess-new"), false, "--json 출력에 세션 id 문자열 없음");
 });
 
 check("usage session: 잘못된 세션 id·인자는 종료 코드 2, stdout 없음", () => {
