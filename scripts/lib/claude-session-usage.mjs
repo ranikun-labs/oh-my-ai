@@ -416,6 +416,7 @@ export function renderUsageText(summary) {
 
 const USAGE_TEXT = [
   "usage: oh-my-ai usage today [--group-by model|agent] [--json] [--root <dir>]",
+  "usage: oh-my-ai usage session [--session <id>] [--f1] [--json] [--root <dir>]",
 ];
 
 function agentGroupLabel(group) {
@@ -431,7 +432,8 @@ export function runUsageCommand(argv, { env = process.env, now = new Date(), std
     return 2;
   };
 
-  if (argv[0] !== "today") return fail(argv[0] ? `unknown usage subcommand: ${argv[0]}` : "usage subcommand required: today");
+  if (argv[0] === "session") return runUsageSessionCommand(argv.slice(1), { env, stdout, stderr });
+  if (argv[0] !== "today") return fail(argv[0] ? `unknown usage subcommand: ${argv[0]}` : "usage subcommand required: today|session");
 
   let groupBy = null;
   let json = false;
@@ -469,6 +471,250 @@ export function runUsageCommand(argv, { env = process.env, now = new Date(), std
     stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
   } else {
     stdout.write(renderUsageText(summary));
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// usage session (RPL-141): 세션 하나(메인 + 하위 에이전트)의 전체 기간 사용량.
+// 레이아웃: <root>/<slug>/<sessionId>.jsonl 과 <root>/<slug>/<sessionId>/subagents/agent-<id>.jsonl(+ .meta.json).
+// ---------------------------------------------------------------------------
+
+export const SESSION_USAGE_SCHEMA = "oh-my-ai.usage-session.v1";
+export const SESSION_ID_RE = /^[A-Za-z0-9-]{1,64}$/u;
+const SESSION_SCOPE_NOTICE = "범위: 이 세션만 · Codex·다른 세션 미포함 · 추론 토큰은 출력과 겹칠 수 있어 별도";
+
+function readDirSafe(dir) {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+}
+
+// 메인 세션 파일만 나열한다(<root>/<slug>/<id>.jsonl). 심링크와 하위 디렉터리는 제외한다.
+function listMainSessions(root) {
+  const out = [];
+  for (const slug of readDirSafe(root)) {
+    if (!slug.isDirectory()) continue;
+    const slugDir = path.join(root, slug.name);
+    for (const entry of readDirSafe(slugDir)) {
+      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+      const sessionId = entry.name.slice(0, -".jsonl".length);
+      if (!SESSION_ID_RE.test(sessionId)) continue;
+      const file = path.join(slugDir, entry.name);
+      let mtimeMs;
+      try {
+        mtimeMs = fs.statSync(file).mtimeMs;
+      } catch {
+        continue;
+      }
+      out.push({ sessionId, slugDir, file, mtimeMs });
+    }
+  }
+  // 최신 수정 시각이 앞. 같은 시각이면 세션 id 순(결정적 선택).
+  return out.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0));
+}
+
+// 기본 세션: 가장 최근에 수정된 메인 세션 id. 없으면 null.
+export function findLatestMainSession(root) {
+  return listMainSessions(root)[0] ?? null;
+}
+
+// 세션 하나를 메인 파일과 subagents/*.jsonl 전체 기간으로 모은다. 같은 requestId는 한 번만 센다.
+// 하위 에이전트 파일의 행은 isSidechain 값과 무관하게 sidechain 으로 취급하고 meta.json 의 agentType 으로 묶는다.
+export function collectClaudeSessionUsage({ root, sessionId }) {
+  const coverage = {
+    rootFound: false,
+    sessionFound: false,
+    files: 0,
+    subagentFiles: 0,
+    filesUnreadable: 0,
+    linesRead: 0,
+    malformedLines: 0,
+    requestsSeen: 0,
+    requestsDeduped: 0,
+    duplicateRowsRemoved: 0,
+    unkeyedRows: 0,
+    agentMeta: { read: 0, missing: 0, invalid: 0 },
+    sourcesMissing: [...SOURCES_MISSING],
+  };
+  let stat;
+  try {
+    stat = fs.statSync(root);
+  } catch {
+    stat = null;
+  }
+  if (!stat || !stat.isDirectory()) return { records: [], coverage };
+  coverage.rootFound = true;
+  if (!SESSION_ID_RE.test(sessionId)) return { records: [], coverage };
+
+  const main = listMainSessions(root).find((candidate) => candidate.sessionId === sessionId);
+  if (!main) return { records: [], coverage };
+  coverage.sessionFound = true;
+
+  const subDir = path.join(main.slugDir, sessionId, "subagents");
+  const sources = [{ file: main.file, subagent: false }];
+  for (const entry of readDirSafe(subDir)) {
+    if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+    sources.push({ file: path.join(subDir, entry.name), subagent: true });
+    coverage.subagentFiles += 1;
+  }
+
+  const agentTypeCache = new Map();
+  const groups = [];
+  for (const { file, subagent } of sources) {
+    let text;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch {
+      coverage.filesUnreadable += 1;
+      continue;
+    }
+    coverage.files += 1;
+    const { records, stats } = parseClaudeSessionJsonl(text, { file });
+    coverage.linesRead += stats.linesRead;
+    coverage.malformedLines += stats.malformedLines;
+    coverage.requestsSeen += stats.requestsSeen;
+    coverage.duplicateRowsRemoved += stats.duplicateRowsRemoved;
+    coverage.unkeyedRows += stats.unkeyedRows;
+    for (const record of records) {
+      if (subagent) record.scope.agent = "sidechain";
+      if (record.scope.agent !== "sidechain") continue;
+      record.scope.agentType = resolveAgentType(subDir, record.scope.agentId, agentTypeCache, coverage.agentMeta);
+    }
+    groups.push(records);
+  }
+
+  const merged = mergeRecords(groups);
+  coverage.requestsDeduped = merged.records.length;
+  coverage.duplicateRowsRemoved += merged.duplicatesRemoved;
+  return { records: merged.records, coverage };
+}
+
+// 캐시 쓰기 = 1h + 5m. 한쪽이라도 없는 요청은 합산에서 빼고 미확인 건수로 센다(부분 합을 전체처럼 보이지 않게).
+function cacheWriteOf(records) {
+  if (records.length === 0) return { total: 0, unknown: 0 };
+  let total = null;
+  let unknown = 0;
+  for (const record of records) {
+    const a = record.usage.cacheWrite1h;
+    const b = record.usage.cacheWrite5m;
+    if (a === null || b === null) {
+      unknown += 1;
+      continue;
+    }
+    total = (total ?? 0) + a + b;
+  }
+  return { total, unknown };
+}
+
+function formatPartial(total, unknown) {
+  if (total === null) return "UNKNOWN";
+  const value = total.toLocaleString("en-US");
+  return unknown > 0 ? `${value} (미확인 ${unknown}건 제외)` : value;
+}
+
+function f1RoleLabel(group) {
+  if (group.agentType === "main") return "main";
+  if (group.agentType === "UNKNOWN") return "UNKNOWN";
+  return group.distinctAgents > 0 ? `${group.agentType}(에이전트 ${group.distinctAgents}개)` : group.agentType;
+}
+
+// F1 보고에 붙이는 한국어 사용량 블록. summary 는 summarizeUsage(records, {groupBy:"agent"}) 결과여야 한다.
+// 관측되지 않은 값은 0이 아니라 UNKNOWN 으로 쓴다. 기록이 0건인 세션만 0이 나온다.
+// 출력에는 프롬프트·내용·description·파일 경로·세션 id 를 넣지 않는다.
+export function claudeSessionUsageF1Block(summary) {
+  const records = summary.records ?? [];
+  const totals = summary.totals;
+  const cacheWrite = cacheWriteOf(records);
+  const lines = [];
+  lines.push("사용량 (Claude 세션 기록 관측값, 공식 청구 아님 · 비용 UNKNOWN)");
+  lines.push(
+    `- 합계: 요청 ${totals.requests}건 · 입력 ${formatPartial(totals.tokens.input, totals.unknown.input)} · 출력 ${formatPartial(totals.tokens.output, totals.unknown.output)} · 캐시 읽기 ${formatPartial(totals.tokens.cacheRead, totals.unknown.cacheRead)} · 캐시 쓰기 ${formatPartial(cacheWrite.total, cacheWrite.unknown)}`,
+  );
+
+  const groupPart = (label, group) => `${label} ${group.requests}건 출력 ${formatPartial(group.tokens.output, group.unknown.output)}`;
+  const roleGroups = summary.groupBy === "agent" ? (summary.groups ?? []) : summarizeUsage(records, { groupBy: "agent" }).groups;
+  lines.push(
+    roleGroups.length === 0
+      ? "- 역할별: 기록 없음"
+      : `- 역할별: ${roleGroups.map((g) => groupPart(f1RoleLabel(g), g)).join(" / ")}`,
+  );
+  const modelGroups = summarizeUsage(records, { groupBy: "model" }).groups;
+  lines.push(
+    modelGroups.length === 0
+      ? "- 모델별: 기록 없음"
+      : `- 모델별: ${modelGroups.map((g) => groupPart(g.model, g)).join(" / ")}`,
+  );
+  lines.push(`- ${SESSION_SCOPE_NOTICE}`);
+  return `${lines.join("\n")}\n`;
+}
+
+// usage session 인자 처리. 반환값은 종료 코드: 잘못된 인자 2, 세션을 찾지 못함 1, 성공 0.
+export function runUsageSessionCommand(rest, { env = process.env, stdout, stderr } = {}) {
+  const fail = (message) => {
+    stderr.write(`${message}\n`);
+    for (const line of USAGE_TEXT) stderr.write(`${line}\n`);
+    return 2;
+  };
+
+  let sessionId = null;
+  let f1 = false;
+  let json = false;
+  let root = null;
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === "--session") {
+      if (sessionId !== null) return fail("--session given more than once");
+      const value = rest[i + 1];
+      if (typeof value !== "string" || value.startsWith("--")) return fail("--session requires a session id");
+      // 값을 메시지에 되돌려 쓰지 않는다(임의 문자열이 출력에 섞이지 않게).
+      if (!SESSION_ID_RE.test(value)) return fail("invalid session id: 영문·숫자·하이픈 1~64자여야 합니다");
+      sessionId = value;
+      i += 1;
+    } else if (arg === "--f1") {
+      if (f1) return fail("--f1 given more than once");
+      f1 = true;
+    } else if (arg === "--json") {
+      if (json) return fail("--json given more than once");
+      json = true;
+    } else if (arg === "--root") {
+      if (root !== null) return fail("--root given more than once");
+      const value = rest[i + 1];
+      if (typeof value !== "string" || value === "" || value.startsWith("--")) return fail("--root requires a directory");
+      root = value;
+      i += 1;
+    } else {
+      return fail(`unknown argument: ${arg}`);
+    }
+  }
+  if (f1 && json) return fail("--f1 and --json cannot be combined");
+
+  const resolvedRoot = root ?? path.join(env.HOME || "", ".claude", "projects");
+  if (sessionId === null) {
+    const latest = findLatestMainSession(resolvedRoot);
+    if (!latest) {
+      stderr.write("Claude 세션 기록을 찾지 못했습니다. --root 로 지정할 수 있습니다.\n");
+      return 1;
+    }
+    sessionId = latest.sessionId;
+  }
+
+  const { records, coverage } = collectClaudeSessionUsage({ root: resolvedRoot, sessionId });
+  if (!coverage.sessionFound) {
+    stderr.write("세션을 찾지 못했습니다. --session 값을 확인하거나 --root 로 지정하세요.\n");
+    return 1;
+  }
+  const summary = summarizeUsage(records, { groupBy: "agent", window: null, coverage });
+
+  if (json) {
+    const byModel = summarizeUsage(records, { groupBy: "model" }).groups;
+    stdout.write(`${JSON.stringify({ ...summary, schema: SESSION_USAGE_SCHEMA, byModel }, null, 2)}\n`);
+  } else if (f1) {
+    stdout.write(claudeSessionUsageF1Block(summary));
+  } else {
+    stdout.write(`세션 ${sessionId} (메인 + 하위 에이전트)\n${claudeSessionUsageF1Block(summary)}`);
   }
   return 0;
 }
