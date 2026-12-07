@@ -17,7 +17,7 @@
 - 함수 URL은 공개(AuthType NONE)다. 공개 호출 권한은 두 개 추가한다(`lambda:InvokeFunctionUrl`과 `lambda:InvokeFunction --invoked-via-function-url`). 둘 다 delete-url과 destroy에서 지운다. 인증은 서버 코드의 고정 토큰(Bearer)이 맡는다. 토큰이 새면 누구나 도구를 호출할 수 있으므로, 토큰은 Lambda 환경변수와 Owner 로컬 파일 외 어디에도 두지 않는다.
 - `deploy`는 동시 실행을 2로 다시 맞춘다. 그래서 `stop` 뒤에 `deploy`를 다시 돌리면 정지가 풀린다. 정지를 유지하려면 `deploy` 대신 `stop`을 다시 실행한다.
 - 함수 URL 호스트는 만든 뒤에야 정해진다. 그 전까지 허용 호스트가 비어 있어 서버는 모든 요청에 고정 500을 돌려준다(fail closed). 배포 마지막 단계에서 호스트를 넣으면 정상 응답한다.
-- Lambda 함수 URL의 공개 호출 권한은 `lambda:InvokeFunctionUrl`(조건 `FunctionUrlAuthType NONE`)만 추가한다. 실제 호출이 403이면 AWS가 추가 권한(`lambda:InvokeFunction`)을 요구하는 경우다 (UNKNOWN: 실행 전 공식 문서 확인 필요. 런북 13절의 401 확인으로 판별한다).
+- 함수 URL 공개 호출 권한은 위 목록의 두 개(`lambda:InvokeFunctionUrl`, `lambda:InvokeFunction --invoked-via-function-url`)를 모두 추가한다. 두 권한 중 하나라도 빠지면 호출이 403이 될 수 있다 (UNKNOWN: 두 권한만으로 충분한지 실행 전 공식 문서 확인 필요. 런북 13절의 401 확인으로 판별한다).
 - 신규 계정은 계정 동시 실행 한도가 낮아 reserved concurrency 설정이 실패할 수 있다 (UNKNOWN: 실제 계정 한도는 실행 전 확인 필요). 실패하면 스크립트는 중단하고 이미 만든 리소스 목록을 보여준다. 다시 `deploy`하면 이어서 맞춘다.
 
 ## 긴급 정지 절차

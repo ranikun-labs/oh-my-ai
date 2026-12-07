@@ -448,6 +448,29 @@ test("M2: 배포는 공개 권한 2개(URL 호출, --invoked-via-function-url)�
   assert.equal(fs.existsSync(stateFile(ctx, "perm-pilot-invoke-via-url")), false);
 });
 
+test("N1 FAIL→PASS: 로그 그룹 조회가 권한 오류로 실패하면 destroy가 '없음'으로 넘기지 않고 아무것도 지우지 않는다", () => {
+  const ctx = setup();
+  seed(ctx, ["role", "rolepolicy", "lg", "url", `budget-${BUDGET_LOW}`, `budget-${BUDGET_HIGH}`]);
+  const r = run(ctx, ["destroy", "--account", ACCOUNT, "--yes"], {
+    fnExists: 1,
+    extraEnv: { FAKE_ERROR_ON: "logs:describe-log-groups", FAKE_ERROR_TEXT: "AccessDeniedException: not authorized" },
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /찾을 수 없음이 아닌 오류/);
+  assert.doesNotMatch(r.calls, deleteCalls);
+});
+
+test("N1 FAIL→PASS: 로그 그룹 조회가 권한 오류로 실패하면 deploy가 역할·함수를 만들거나 바꾸지 않고 중단한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], {
+    fnExists: 0,
+    extraEnv: { FAKE_ERROR_ON: "logs:describe-log-groups", FAKE_ERROR_TEXT: "AccessDeniedException: not authorized" },
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /찾을 수 없음이 아닌 오류/);
+  assert.doesNotMatch(r.calls, /CALL .* (create-function|update-function-code|create-role|put-role-policy|create-log-group|create-budget|update-budget|add-permission|create-function-url-config)/);
+});
+
 // ---- M3·M5: 패키지는 HEAD의 추적 파일만, 커밋되지 않은 입력이면 배포하지 않는다 ----
 
 test("M5: 패키지 입력에 추적되지 않은 파일이 있으면 배포하지 않고, 정상일 때 묶인 파일은 전부 추적 파일이다", () => {
