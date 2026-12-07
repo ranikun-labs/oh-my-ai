@@ -163,6 +163,78 @@ test("gitignored and internal:true documents are excluded; coverage line reports
   assert.match(r.err, /coverage: 정본 후보 1개 중 1개 목록화 \(머리말 1, 파일명 추론 0; gitignore 제외 1, internal 제외 1\)/);
 });
 
+// RPL-306: 제목 아래 메타데이터 표 (ADR 관례). 머리말이 없어도 표에서 status 를 읽는다.
+const ADR_TABLE = (rows, title = "# 결정 제목") => `${title}\n\n| 항목 | 값 |\n| --- | --- |\n${rows.map(([k, v]) => `| ${k} | ${v} |`).join("\n")}\n\n---\n\n## 1. Status\n본문\n`;
+
+test("table-only ADR: status accepted from table, id from filename", () => {
+  const dir = fixture("table-only", {
+    "adr/ADR-0003-table-only.md": ADR_TABLE([["status", "Accepted"]]),
+  });
+  const r = cli(["manifest", dir]);
+  assert.equal(r.code, 0, r.err);
+  const d = JSON.parse(r.out).documents[0];
+  assert.equal(d.id, "ADR-0003");
+  assert.equal(d.id_source, "filename");
+  assert.equal(d.status, "accepted");
+  // 원문 "Accepted" 를 그대로 보존한다(머리말 "Accepted" 와 같은 동작: 소문자 매핑값과 다르면 status_raw).
+  assert.equal(d.status_raw, "Accepted");
+  // 표 출처가 0건이면 coverage 줄에서 "표" 항목을 뺀다(기존 출력 형식 유지).
+  assert.match(r.err, /머리말 0, 파일명 추론 1;/);
+  assert.doesNotMatch(r.err, /표 \d/);
+});
+
+test("table status with explanation: first word maps, full text kept in status_raw, no warning", () => {
+  const dir = fixture("table-status-raw", {
+    "adr/ADR-0004-effective.md": ADR_TABLE([["status", "Accepted — effective 2026-08-26; 승인 (Owner)"]]),
+  });
+  const r = cli(["manifest", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.doesNotMatch(r.err, /warning/);
+  const d = JSON.parse(r.out).documents[0];
+  assert.equal(d.status, "accepted");
+  assert.equal(d.status_raw, "Accepted — effective 2026-08-26; 승인 (Owner)");
+});
+
+test("frontmatter wins over table; table fills only missing alias groups", () => {
+  const dir = fixture("fm-vs-table", {
+    "adr/ADR-0005-both.md": `---\nid: ADR-0005\nstatus: draft\n---\n${ADR_TABLE([["id", "ADR-0099"], ["status", "Accepted"], ["owner", "product"]])}`,
+  });
+  const r = cli(["manifest", dir]);
+  assert.equal(r.code, 0, r.err);
+  const d = JSON.parse(r.out).documents[0];
+  assert.equal(d.id, "ADR-0005");
+  assert.equal(d.status, "draft");
+  assert.equal(d.owner, "product", "owner missing in frontmatter is filled from table");
+});
+
+test("table supersedes/superseded_by: backlink computed; missing target is structural error exit 1", () => {
+  const old = ADR_TABLE([["status", "Superseded"], ["superseded_by", "ADR-0006"]]);
+  const newer = ADR_TABLE([["status", "Accepted"], ["supersedes", "ADR-0005 (partial, 범위 일부)"]]);
+  const ok = fixture("table-links-ok", { "adr/ADR-0005-old.md": old, "adr/ADR-0006-new.md": newer });
+  const r = cli(["manifest", ok, "--apply"]);
+  assert.equal(r.code, 0, r.err);
+  const m = readManifest(ok);
+  const byId = Object.fromEntries(m.documents.map(d => [d.id, d]));
+  assert.deepEqual(byId["ADR-0005"].superseded_by, ["ADR-0006"]);
+  assert.deepEqual(byId["ADR-0006"].supersedes, ["ADR-0005"]);
+  assert.equal(cli(["check", ok]).code, 0);
+
+  const mismatch = fixture("table-links-mismatch", {
+    "adr/ADR-0005-old.md": ADR_TABLE([["status", "Superseded"], ["superseded_by", "ADR-0009"]]),
+    "adr/ADR-0006-new.md": newer,
+  });
+  const bad = cli(["manifest", mismatch]);
+  assert.equal(bad.code, 1);
+  assert.match(bad.err, /recorded superseded_by \[ADR-0009\] != computed \[ADR-0006\]/);
+
+  const dangling = fixture("table-supersedes-missing", {
+    "adr/ADR-0007-new.md": ADR_TABLE([["status", "Accepted"], ["supersedes", "ADR-0999"]]),
+  });
+  const missing = cli(["manifest", dangling]);
+  assert.equal(missing.code, 1);
+  assert.match(missing.err, /supersedes "ADR-0999" which is not in the manifest/);
+});
+
 fs.rmSync(root, { recursive: true, force: true });
 if (failed) {
   console.log(`${failed} test(s) failed`);

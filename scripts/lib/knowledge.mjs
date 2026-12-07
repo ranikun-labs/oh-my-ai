@@ -105,6 +105,118 @@ function refsOf(v) {
   return [...new Set(listOf(v).map(x => /^[A-Za-z0-9][A-Za-z0-9._-]*/.exec(String(x).trim())?.[0]).filter(Boolean))].sort();
 }
 
+// ---------- 제목 아래 메타데이터 표 (RPL-306) ----------
+// ADR 관례: "# 제목" 아래 "| 항목 | 값 |" 표에 "| status | Accepted |" 식으로 적는다.
+// 머리말 값이 있으면 머리말을 우선한다. 같은 별칭 묶음의 값이 머리말에 없을 때만 표 값을 쓴다.
+
+const TABLE_KEY_GROUPS = Object.freeze([
+  ID_KEYS,
+  STATUS_KEYS,
+  ["type"],
+  ["artifact_type"],
+  ["owner"],
+  ["supersedes"],
+  ["superseded_by"],
+]);
+const LIST_KEYS = new Set(["supersedes", "superseded_by"]);
+// 표에서 "값 없음"으로 보는 셀. superseded_by 를 "없음"으로 적으면 계산값 []과 대조된다.
+const EMPTY_CELL = /^(?:-+|—|–|none|null|없음|n\/a|~)?$/i;
+const SEPARATOR_CELL = /^:?-+:?$/;
+
+function hasValue(v) {
+  if (typeof v === "string") return v !== "" && v !== "null" && v !== "~";
+  if (Array.isArray(v)) return v.some(x => x && x !== "null");
+  return false;
+}
+
+// 머리말(맨 앞 --- ... ---) 뒤의 줄들. 머리말이 없거나 닫히지 않았으면 전체 줄.
+function bodyAfterFrontmatter(text) {
+  const lines = text.split(/\r?\n/);
+  if (lines[0] === "---") {
+    const end = lines.indexOf("---", 1);
+    if (end >= 0) return lines.slice(end + 1);
+  }
+  return lines;
+}
+
+// 표 셀: 마크다운 링크는 글자만 남기고 강조 기호·백틱은 뺀다.
+function cleanCell(s) {
+  return s.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[`*]/g, "").trim();
+}
+
+// 쉼표 구분 목록. 괄호 안 쉼표는 나누지 않는다("ADR-0001 (partial, 일부)" 한 항목). 항목 값은 refsOf 가 앞 id 토큰만 쓴다.
+function splitListCell(s) {
+  const inner = s.startsWith("[") && s.endsWith("]") ? s.slice(1, -1) : s;
+  const out = [];
+  let depth = 0;
+  let cur = "";
+  for (const ch of inner) {
+    if (ch === "(") depth += 1;
+    else if (ch === ")" && depth > 0) depth -= 1;
+    if (ch === "," && depth === 0) {
+      out.push(cur);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur);
+  return out.map(x => x.trim()).filter(x => x && !EMPTY_CELL.test(x));
+}
+
+// 제목(첫 H1) 뒤, 첫 "## " 제목 또는 "---" 구분선 전까지 본문에서 첫 2열 표를 { 정규화 키: 셀 값 } 으로 돌려준다.
+// 헤더 행("항목 | 값")은 별칭과 맞지 않아 자연히 무시되고, 구분 행(---)은 명시적으로 건너뛴다.
+function parseMetaTable(text) {
+  const lines = bodyAfterFrontmatter(text);
+  const h1 = lines.findIndex(l => /^# /.test(l));
+  if (h1 < 0) return null;
+  for (let i = h1 + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^## /.test(line) || /^\s*---\s*$/.test(line)) return null;
+    if (!line.trim().startsWith("|")) continue;
+    const block = [];
+    while (i < lines.length && lines[i].trim().startsWith("|")) block.push(lines[i++]);
+    i -= 1;
+    const rows = block.map(l => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(cleanCell));
+    if (rows.some(cells => cells.length !== 2)) continue; // 2열이 아닌 표는 메타데이터 표로 보지 않는다.
+    const data = Object.create(null);
+    for (const [rawKey, value] of rows) {
+      if (SEPARATOR_CELL.test(rawKey)) continue;
+      const key = rawKey.toLowerCase().replace(/[\s-]+/g, "_");
+      if (!(key in data)) data[key] = value;
+    }
+    return data;
+  }
+  return null;
+}
+
+// 머리말 + 표를 합친 메타데이터. 반환: { data, statusRaw, fromTable(Set) }.
+// statusRaw 는 표 상태 셀의 원문(첫 단어 이외 설명 포함). 머리말 상태일 땐 undefined.
+export function readMeta(text) {
+  const fm = parseFrontmatter(text) ?? {};
+  const table = parseMetaTable(text) ?? Object.create(null);
+  const data = { ...fm };
+  const fromTable = new Set();
+  let statusRaw;
+  for (const group of TABLE_KEY_GROUPS) {
+    if (group.some(k => hasValue(fm[k]))) continue;
+    const key = group.find(k => table[k] !== undefined);
+    if (!key) continue;
+    const cell = table[key];
+    if (LIST_KEYS.has(key)) {
+      data[key] = splitListCell(cell);
+    } else if (STATUS_KEYS.includes(key)) {
+      statusRaw = EMPTY_CELL.test(cell) ? undefined : cell;
+      // "Accepted — effective 2026-08-26; …" → 상태값은 첫 단어 Accepted. 원문은 status_raw 로 보존.
+      data[key] = /^[A-Za-z_]+/.exec(cell)?.[0] ?? "";
+    } else {
+      data[key] = EMPTY_CELL.test(cell) ? "" : cell;
+    }
+    fromTable.add(key);
+  }
+  return { data, statusRaw, fromTable };
+}
+
 // ---------- scan ----------
 
 function walkMarkdown(root) {
@@ -166,14 +278,16 @@ function idFromFilename(rel) {
   return m ? m[1] : stem;
 }
 
-function normalizeStatus(raw, rel, warnings) {
+// fullRaw: 표 상태 셀 원문(있으면 status_raw 와 경고에 원문을 쓴다). 머리말 상태는 fullRaw 없이 기존 동작 그대로.
+function normalizeStatus(raw, rel, warnings, fullRaw) {
   if (raw == null) return { status: null };
+  const shown = fullRaw ?? String(raw);
   const mapped = STATUS_MAP[String(raw).trim().toLowerCase()];
   if (!mapped) {
-    warnings.push(`${rel}: status "${raw}" has no mapping to ${STATUSES.join("|")}; kept as status_raw`);
-    return { status: null, status_raw: raw };
+    warnings.push(`${rel}: status "${shown}" has no mapping to ${STATUSES.join("|")}; kept as status_raw`);
+    return { status: null, status_raw: shown };
   }
-  return mapped === raw ? { status: mapped } : { status: mapped, status_raw: raw };
+  return mapped === shown ? { status: mapped } : { status: mapped, status_raw: shown };
 }
 
 function normalizeType(data, rel, recordType, warnings) {
@@ -198,12 +312,13 @@ export function buildManifest(rootInput) {
   const candidates = all.filter(rel => !ignored.has(rel));
   const docs = [];
   let fromFrontmatter = 0;
+  let fromMetaTable = 0;
   let fromFilename = 0;
   let internal = 0;
 
   for (const rel of candidates) {
     const text = fs.readFileSync(path.join(root, rel), "utf8");
-    const data = parseFrontmatter(text) ?? {};
+    const { data, statusRaw, fromTable } = readMeta(text);
     if (/^(true|yes)$/i.test(firstScalar(data, ["internal"]) ?? "")) {
       internal += 1;
       continue;
@@ -217,6 +332,8 @@ export function buildManifest(rootInput) {
       if (!recordType || /^readme\.md$/i.test(path.posix.basename(rel))) continue;
       id = idFromFilename(rel);
       idSource = "filename";
+    } else if (ID_KEYS.some(k => fromTable.has(k) && data[k] === id)) {
+      idSource = "table";
     }
     if (!ID_PATTERN.test(id)) {
       warnings.push(`${rel}: id "${id}" does not match ${ID_PATTERN}; not listed`);
@@ -225,7 +342,7 @@ export function buildManifest(rootInput) {
     const entry = {
       id,
       type: normalizeType(data, rel, recordType, warnings),
-      ...normalizeStatus(firstScalar(data, STATUS_KEYS), rel, warnings),
+      ...normalizeStatus(firstScalar(data, STATUS_KEYS), rel, warnings, statusRaw),
       owner: firstScalar(data, ["owner"]),
       supersedes: refsOf(data.supersedes),
       superseded_by: [],
@@ -235,6 +352,7 @@ export function buildManifest(rootInput) {
     entry._recorded_superseded_by = data.superseded_by === undefined ? null : refsOf(data.superseded_by);
     docs.push(entry);
     if (idSource === "frontmatter") fromFrontmatter += 1;
+    else if (idSource === "table") fromMetaTable += 1;
     else fromFilename += 1;
   }
 
@@ -270,6 +388,7 @@ export function buildManifest(rootInput) {
     candidates: candidates.length - internal,
     listed: docs.length,
     from_frontmatter: fromFrontmatter,
+    from_meta_table: fromMetaTable,
     from_filename: fromFilename,
     ignored: ignored.size,
     internal,
@@ -282,7 +401,9 @@ export function serializeManifest(manifest) {
 }
 
 export function coverageLine(c) {
-  return `coverage: 정본 후보 ${c.candidates}개 중 ${c.listed}개 목록화 (머리말 ${c.from_frontmatter}, 파일명 추론 ${c.from_filename}; gitignore 제외 ${c.ignored}, internal 제외 ${c.internal})`;
+  // 표 출처는 0건이면 줄에서 뺀다(기존 출력 형식 유지).
+  const table = c.from_meta_table ? `표 ${c.from_meta_table}, ` : "";
+  return `coverage: 정본 후보 ${c.candidates}개 중 ${c.listed}개 목록화 (머리말 ${c.from_frontmatter}, ${table}파일명 추론 ${c.from_filename}; gitignore 제외 ${c.ignored}, internal 제외 ${c.internal})`;
 }
 
 // ---------- init ----------
@@ -373,7 +494,8 @@ export function planInit(rootInput) {
       content: `이 레포는 ${repoName}의 정본 spec이다.\n\n# ${repoName}\n\n문서 머리말 형식: \`${TEMPLATE_FILE}\`. 문서 목록: \`${MANIFEST_FILE}\`.\n`,
     });
   } else {
-    const first = fs.readFileSync(path.join(root, "README.md"), "utf8").split(/\r?\n/).find(l => l.trim()) ?? "";
+    // 맨 앞 YAML 머리말을 건너뛴 뒤 첫 비어 있지 않은 줄로 판단한다(RPL-306).
+    const first = bodyAfterFrontmatter(fs.readFileSync(path.join(root, "README.md"), "utf8")).find(l => l.trim()) ?? "";
     if (README_FIRST_LINE.test(first.trim())) actions.push({ kind: "exists", path: "README.md", note: "README 첫 줄 안내 있음" });
     else actions.push({ kind: "manual", path: "README.md", note: `첫 줄에 "이 레포는 <제품>의 정본 spec이다." 추가 필요 (덮어쓰지 않음)` });
   }

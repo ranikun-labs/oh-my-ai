@@ -121,6 +121,28 @@ test("usage errors exit 2", () => {
   assert.equal(cli(["init", path.join(root, "nope")]).code, 2);
 });
 
+test("README with YAML frontmatter before the guidance line is treated as exists (no manual action)", () => {
+  const dir = fixture("readme-frontmatter", {
+    "README.md": "---\ntitle: Docs\nowner: product\n---\n\n이 레포는 Carelog의 정본 spec이다.\n\n# Docs\n",
+  });
+  const before = snapshot(dir);
+  const dry = cli(["init", dir]);
+  assert.equal(dry.code, 0, dry.err);
+  assert.match(dry.out, /exists\s+README\.md\s+— README 첫 줄 안내 있음/);
+  assert.doesNotMatch(dry.out, /manual\s+README\.md/);
+  const applied = cli(["init", dir, "--apply"]);
+  assert.equal(applied.code, 0, applied.err);
+  assert.deepEqual(snapshot(dir)["README.md"], before["README.md"], "README must not be overwritten");
+});
+
+test("README with frontmatter but no guidance line stays manual", () => {
+  const dir = fixture("readme-frontmatter-bad", {
+    "README.md": "---\ntitle: Docs\n---\n\n그냥 설명\n",
+  });
+  const dry = cli(["init", dir]);
+  assert.match(dry.out, /manual\s+README\.md/);
+});
+
 fs.rmSync(root, { recursive: true, force: true });
 if (failed) {
   console.log(`${failed} test(s) failed`);
