@@ -59,6 +59,7 @@ This file is generated from the shared oh-my-ai instruction source.
     - 검수 생략은 HEAD가 바뀌지 않았고 필수 검수 조건이 이미 충족된 경우에만 허용한다.
   - **추가 수정 기준.** 병합 전에 고쳐야 하는 지적은 BLOCKER와 게이트의 MAJOR뿐이다. MINOR는 PR의 알려진 한계로 기록하고 병합한다. 이는 추가 수정 사이클의 기준이며, HEAD가 바뀌면 "검수와 HEAD"의 Delta 재검수는 그대로 적용된다.
   - **동시 진행 PR 상한.** 한 워크스트림에서 열린 PR은 3개 이하로 둔다. 이 상한은 "같은 공유 파일을 고치는 PR은 동시에 1개" 규칙과 함께 적용된다. 다른 PR 위에 쌓는 PR(stacked)은 피하고, 머지 후 다음을 연다.
+  - **승인 레벨 (RPL-317).** 승인 레벨(`careful`·`report`·`delegate`)에 따라 확인 범위가 달라진다. 정의는 `instructions/execution-policy.md` 승인 레벨. 고정 목록은 모든 레벨에서 Owner 확인.
   - **보고만 하는 병합 (RPL-290, RPL-316, standing Owner approval).** Owner 확인 대상(아래 목록)이 아니고 아래 조건을 모두 충족하면 Owner에게 묻지 않고 병합한 뒤 결과만 보고한다. 정본: Jira RPL-290 코멘트 11107·11108, RPL-316(2026-12-07 Owner 결정: 되돌리기 어려운 것만 확인).
     - 대상이 dev 통합 브랜치다. oh-my-ai는 dev가 없어 master가 dev 역할을 하므로 master 대상 PR도 포함한다.
     - 위험 등급은 독립 Reviewer가 고정 HEAD 검수 결과에 명시한 것만 인정한다. Writer·Main의 자기 판정은 인정하지 않는다. Owner 확인 대상 해당 여부가 애매하면 Owner 확인 대상으로 본다.

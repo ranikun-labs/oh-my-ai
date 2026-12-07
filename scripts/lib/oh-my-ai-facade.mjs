@@ -40,6 +40,9 @@ const MODEL_SUBCOMMANDS = Object.freeze({
 const BIN = "ohmyai";
 const ALIAS = "oh-my-ai";
 const EXECUTION_MODES = ["suggest-only", "patch-with-approval", "auto-apply"];
+// RPL-317: 승인 레벨은 실행 모드와 별개 축이다. 정의는 instructions/execution-policy.md.
+export const APPROVAL_LEVELS = ["careful", "report", "delegate"];
+const DEFAULT_APPROVAL_LEVEL = "report";
 const GENERATED_FILES = ["CLAUDE.md", "claude/CLAUDE.md", "AGENTS.md", "MINE.md", "skills/skill-index.json"];
 
 // ---------- entry ----------
@@ -326,6 +329,30 @@ function executionMode(repoRoot, env) {
   return { value: "patch-with-approval", source: "default" };
 }
 
+// 알 수 없는 값은 report 로 취급하고 invalid 로 표시한다. delegate 로 올리지 않는다.
+export function approvalLevel(repoRoot, env) {
+  let raw = null;
+  let source = "default";
+  if (env.HARNESS_APPROVAL_LEVEL) {
+    raw = env.HARNESS_APPROVAL_LEVEL;
+    source = "env";
+  } else if (env.HARNESS_PROFILE) {
+    const file = path.join(repoRoot, "profiles", "local", env.HARNESS_PROFILE, "PROFILE.md");
+    try {
+      const m = fs.readFileSync(file, "utf8").match(/^[ \t]*HARNESS_APPROVAL_LEVEL=([\w-]+)/m);
+      if (m) {
+        raw = m[1];
+        source = "profile";
+      }
+    } catch {
+      // 프로필 파일이 없으면 기본값
+    }
+  }
+  if (raw === null) return { value: DEFAULT_APPROVAL_LEVEL, source };
+  if (APPROVAL_LEVELS.includes(raw)) return { value: raw, source };
+  return { value: DEFAULT_APPROVAL_LEVEL, source, invalid: raw };
+}
+
 const DEFAULT_BRANCH = "master";
 
 function realpathOr(p) {
@@ -458,6 +485,7 @@ function collectStatus(repoRoot, env) {
   const git = gitState(repoRoot);
   const drift = instructionDrift(repoRoot);
   const mode = executionMode(repoRoot, env);
+  const approval = approvalLevel(repoRoot, env);
   const hooks = hookReport(repoRoot, env);
   const config = safeConfig(env);
   const index = discoveryIndex(repoRoot);
@@ -506,6 +534,9 @@ function collectStatus(repoRoot, env) {
 
   if (!EXECUTION_MODES.includes(mode.value)) add("WARN", "policy", `알 수 없는 실행 모드: ${mode.value}`);
   else add("OK", "policy", `execution=${mode.value} (${mode.source})`);
+
+  if (approval.invalid !== undefined) add("WARN", "policy", `알 수 없는 승인 레벨: ${approval.invalid} → ${approval.value} 로 취급`);
+  else add("OK", "policy", `approval=${approval.value} (${approval.source})`);
 
   if (config.error) add("FAIL", "config", config.error);
   else add("OK", "config", `update.policy=${config.values["update.policy"]} context.inject=${config.values["context.inject"]}`);
@@ -587,6 +618,7 @@ function collectStatus(repoRoot, env) {
     source: { path: repoRoot, branch: git.branch ?? null, head: git.head ?? null, dirty: git.dirty ?? null, dirty_files: git.dirtyFiles ?? null },
     instructions: drift,
     execution_mode: mode,
+    approval_level: approval,
     runtimes,
     core_skills: core,
     hooks,
@@ -641,6 +673,7 @@ function cmdStatus(repoRoot, env, args, { out }) {
     `  source        ${s.source.path}  branch=${s.source.branch ?? "-"}  dirty=${s.source.dirty === null ? "-" : s.source.dirty ? "yes" : "no"}`,
     `  instructions  ${instr}`,
     `  policy        execution=${s.execution_mode.value} (${s.execution_mode.source})`,
+    `  policy        approval=${s.approval_level.value} (${s.approval_level.source})${s.approval_level.invalid !== undefined ? ` [알 수 없는 값 ${s.approval_level.invalid} → report]` : ""}`,
     `  runtimes      ${runtimeLine}`,
     `  core skills   ${coreLine} (ready/total)`,
     `  hooks         ${hookLine} (configured/enabled)`,
