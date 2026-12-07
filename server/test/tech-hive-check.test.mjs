@@ -157,3 +157,70 @@ describe("(e) 256KB를 넘는 본문은 413", () => {
     assert.equal(res.status, 413);
   });
 });
+
+// (f) 병적 입력: 닫는 태그 없는 "<table" 반복은 판정 라이브러리 정규식이 O(n²)로 돈다.
+// 서버는 Worker 시간 제한으로 끊고, 그 동안 다른 요청(model_policy)은 응답해야 한다 (RPL-292 지적 사항).
+describe("(f) 병적 입력은 시간 제한 안에 끊기고, 그동안 다른 요청은 응답한다", () => {
+  const LIMIT_MS = 500;
+  const TIMEOUT_TEXT = "검사 시간이 제한을 넘었습니다.";
+  // 약 204KB (256KB 이하라서 413이 아니라 검사까지 간다).
+  const PATHOLOGICAL = `${DRAFT_MARKER}${"<table".repeat(34000)}`;
+  let slowServer;
+  let slowUrl;
+
+  async function postRpc(url, method, params, id = 1) {
+    const res = await fetch(`${url}/mcp`, {
+      method: "POST",
+      headers: mcpHeaders,
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+    });
+    return res.status === 202 ? null : res.json();
+  }
+
+  before(async () => {
+    const env = { HOME: "/nonexistent-rpl292-home", XDG_CONFIG_HOME: "/nonexistent-rpl292-xdg" };
+    slowServer = createHttpServer({ env, techHiveTimeoutMs: LIMIT_MS });
+    await new Promise(resolve => slowServer.listen(0, "127.0.0.1", resolve));
+    slowUrl = `http://127.0.0.1:${slowServer.address().port}`;
+  });
+
+  after(async () => {
+    await new Promise(resolve => slowServer.close(resolve));
+  });
+
+  test("병적 입력은 제한 시간 안에 고정 문구의 isError로 끝나고, 동시 model_policy 요청은 먼저 응답한다", async () => {
+    const t0 = Date.now();
+    const techPromise = postRpc(slowUrl, "tools/call", { name: "tech_hive_check_draft", arguments: { draft: PATHOLOGICAL } }, 5)
+      .then(body => ({ body, elapsedMs: Date.now() - t0 }));
+    await new Promise(resolve => setTimeout(resolve, 50));
+    const policyStart = Date.now();
+    const policy = await postRpc(slowUrl, "tools/call", {
+      name: "model_policy",
+      arguments: { operation: "default", role: "review", runtime: "codex", risk: "high" },
+    }, 6);
+    const policyMs = Date.now() - policyStart;
+    const tech = await techPromise;
+
+    assert.equal(tech.body.result.isError, true, "시간 제한 안에 isError로 끝나지 않았다");
+    assert.equal(tech.body.result.content[0].text, TIMEOUT_TEXT);
+    assert.ok(tech.elapsedMs < LIMIT_MS + 3000, `검사가 ${tech.elapsedMs}ms 걸렸다 (제한 ${LIMIT_MS}ms)`);
+    assert.ok(policy.result.structuredContent, "동시 model_policy 요청이 응답하지 않았다");
+    assert.ok(policyMs < 1000, `동시 요청이 ${policyMs}ms 걸렸다 (이벤트 루프가 막힘)`);
+  });
+
+  test("시간 초과 응답과 로그에 본문 고유 문자열이 없다", async () => {
+    const captured = [];
+    const methods = ["log", "error", "warn", "info", "debug"];
+    const originals = Object.fromEntries(methods.map(m => [m, console[m]]));
+    for (const m of methods) console[m] = (...args) => captured.push(args.map(String).join(" "));
+    let body;
+    try {
+      body = await postRpc(slowUrl, "tools/call", { name: "tech_hive_check_draft", arguments: { draft: PATHOLOGICAL } }, 7);
+    } finally {
+      for (const m of methods) console[m] = originals[m];
+    }
+    assert.equal(body.result.content[0].text, TIMEOUT_TEXT);
+    assert.ok(!JSON.stringify(body).includes(DRAFT_MARKER), "시간 초과 응답에 본문이 있다");
+    assert.ok(!captured.join("\n").includes(DRAFT_MARKER), "시간 초과 때 본문이 로그에 남았다");
+  });
+});
