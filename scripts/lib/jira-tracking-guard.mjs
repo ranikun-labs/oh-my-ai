@@ -308,6 +308,32 @@ const GH_API_VALUE_OPTS = new Set(["-X", "--method", "--input", "-H", "--header"
 // `[/]repos/<owner>/<repo>/pulls` exactly; `{owner}`/`{repo}` placeholders mean the current repository.
 const GH_API_PULLS_PATH = /^\/?repos\/([^/\s]+)\/([^/\s]+)\/pulls\/?$/u;
 
+// RPL-310: `gh api graphql` (github.com `/graphql`, GHES `/api/graphql`) is always a POST.
+const GH_API_GRAPHQL_PATH = /^\/?(?:api\/)?graphql\/?$/u;
+const GRAPHQL_HEAD_REF = /headRefName\s*:\s*(?:"((?:[^"\\]|\\.)*)"|\$([A-Za-z_][A-Za-z0-9_]*))/u;
+
+// RPL-310: the `createPullRequest` mutation creates a PR just like `gh pr create`. The query text decides: a query or
+// another mutation is not a PR create; a query the hook cannot read (@file, stdin --input, shell expansion) is unverified.
+// The repository is a GraphQL node id that cannot be resolved locally, so repo stays null (cwd / -R context applies).
+function ghApiGraphqlPrCreate(fields, hasInput) {
+  const unverified = reason => ({ head: null, headOwner: null, repo: null, unverified: true, reason });
+  const query = fields.get("query");
+  if (hasInput) return unverified("gh api graphql 본문이 --input(파일·stdin)이라 PR 생성 여부를 확인할 수 없음");
+  if (!query) return null;
+  if (query.typed && query.value.startsWith("@")) return unverified("gh api graphql query가 파일·stdin(@)이라 PR 생성 여부를 확인할 수 없음");
+  if (!query.value.includes("createPullRequest")) {
+    if (query.value.includes(DYN)) return unverified("gh api graphql query가 셸 변수·치환이라 PR 생성 여부를 확인할 수 없음");
+    return null;
+  }
+  const ref = GRAPHQL_HEAD_REF.exec(query.value);
+  let head = null;
+  if (ref?.[1] !== undefined) head = ref[1];
+  else if (ref?.[2] !== undefined) head = fields.get(ref[2])?.value ?? null;
+  else head = fields.get("headRefName")?.value ?? null;
+  if (!head || head.includes(DYN)) return unverified("gh api graphql createPullRequest의 headRefName을 확인할 수 없음");
+  return { head: head.slice(head.lastIndexOf(":") + 1), headOwner: head.includes(":") ? head.slice(0, head.lastIndexOf(":")) : null, repo: null };
+}
+
 // RPL-303: cloud sessions create PRs with `gh api repos/{o}/{r}/pulls -f title=… -f head=…`. That call is a
 // `gh pr create`: same result shape as ghPrCreateHead. gh api defaults to GET but switches to POST when a field or
 // --input is given without -X/--method. A shell-expanded path or method that may be a PR create is unverified (fail closed).
@@ -315,6 +341,8 @@ function ghApiPrCreate(args) {
   let method = null;
   let hasBody = false;
   let head = null;
+  let hasInput = false;
+  const fields = new Map(); // RPL-310: field name -> { value, typed }; the last duplicate wins, as in gh
   const positional = [];
   for (let k = 0; k < args.length; k += 1) {
     const token = args[k];
@@ -326,9 +354,11 @@ function ghApiPrCreate(args) {
     if (GH_API_VALUE_OPTS.has(opt)) {
       if (value === undefined) { value = args[k + 1] ?? ""; k += 1; }
       if (opt === "-X" || opt === "--method") method = value;
-      if (opt === "--input") hasBody = true;
+      if (opt === "--input") { hasBody = true; hasInput = true; }
       if (GH_API_FIELD_OPTS.has(opt)) {
         hasBody = true;
+        const sep = value.indexOf("=");
+        if (sep > 0) fields.set(value.slice(0, sep), { value: value.slice(sep + 1), typed: opt === "-F" || opt === "--field" });
         if (value.startsWith("head=")) head = value.slice("head=".length);
       }
       continue;
@@ -338,6 +368,7 @@ function ghApiPrCreate(args) {
   }
   // Review MINOR-1/2: drop a full-URL host (and GHES /api/v3) prefix and any ?query/#fragment before matching the path.
   const endpoint = (positional[1] ?? "").replace(/^https?:\/\/[^/]+(?:\/api\/v3)?(?=\/)/u, "").replace(/[?#].*$/su, "");
+  if (GH_API_GRAPHQL_PATH.test(endpoint)) return ghApiGraphqlPrCreate(fields, hasInput);
   const effective = method === null ? (hasBody ? "POST" : "GET") : method.toUpperCase();
   if (endpoint.includes(DYN) || effective.includes(DYN)) {
     const maybeCreate = (endpoint.includes(DYN) || GH_API_PULLS_PATH.test(endpoint)) && (effective.includes(DYN) || effective === "POST");
