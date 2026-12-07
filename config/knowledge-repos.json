@@ -1,0 +1,8 @@
+{
+  "repos": [
+    {"id": "harness-foundation-docs", "remote": "https://github.com/ranikun-labs/harness-foundation-docs", "branch": "main"},
+    {"id": "carelog-architecture", "remote": "https://github.com/ranikun-labs/carelog-architecture", "branch": "main"},
+    {"id": "finance-harness-architecture", "remote": "https://github.com/ranikun-labs/finance-harness-architecture", "branch": "main"},
+    {"id": "shared-ai-architecture", "remote": "https://github.com/ranikun-labs/shared-ai-architecture", "branch": "main"}
+  ]
+}
