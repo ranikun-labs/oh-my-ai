@@ -616,12 +616,39 @@ SKILL_NAMES
   say "  installed: $installed_count, not installed: $absent_count (optional)"
 }
 
+# RPL-205: Claude 새 세션에서 Core Skill이 처음부터 보이려면 ~/.claude/skills 에 링크가 있어야 한다.
+# 하나라도 없으면(absent) 정상이 아니라 실패로 센다. 상태가 absent 가 아닌 항목은 doctor_skill_links 가 이미 판정한다.
+doctor_core_skill_exposure() {
+  root="$1"
+  is_legacy_dir_link "$root" && return 0
+  command -v node >/dev/null 2>&1 || return 0
+  core_names="$(node "$REPO/scripts/lib/skill-discovery.mjs" --list --tier core --format names --root "$REPO" 2>/dev/null)" || return 0
+  missing=""
+  while IFS= read -r skill_id; do
+    [ -n "$skill_id" ] || continue
+    source_dir="$(resolve_skill_source "$skill_id" 2>/dev/null)" || source_dir=""
+    if [ "$(skill_link_state "$root/$skill_id" "$skill_id" "$source_dir")" = "absent" ]; then
+      missing="$missing $skill_id"
+    fi
+  done <<CORE_NAMES
+$core_names
+CORE_NAMES
+  if [ -n "$missing" ]; then
+    say "  FAIL: Claude Core skills not reachable from new sessions:$missing"
+    say "      fix: setup.sh --install-core (or make install-shared); existing files are never overwritten"
+    DOCTOR_FAIL_COUNT=$((DOCTOR_FAIL_COUNT + 1))
+  else
+    say "  core: all Core skills reachable from Claude"
+  fi
+}
+
 doctor() {
   say "=== oh-my-ai doctor (read-only) ==="
   path_state "$CLAUDE_DIR/CLAUDE.md" "$REPO/claude/CLAUDE.md"
   path_state "$CLAUDE_DIR/agents" "$REPO/claude/agents"
   path_state "$CODEX_DIR/AGENTS.md" "$REPO/AGENTS.md"
   doctor_skill_links "Claude" "$CLAUDE_DIR/skills"
+  doctor_core_skill_exposure "$CLAUDE_DIR/skills"
   doctor_skill_links "Codex" "$AGENT_DIR/skills"
   path_state "$LOCAL_BIN/oh-my-ai" "$REPO/scripts/oh-my-ai.mjs"
   path_state "$LOCAL_BIN/ohmyai" "$REPO/scripts/oh-my-ai.mjs"
@@ -665,6 +692,14 @@ doctor() {
   fi
 }
 
+install_shared_core_skills() {
+  if install_core_skills; then
+    return 0
+  fi
+  INSTALL_FAILURE=1
+  return 0
+}
+
 install_shared() {
   say "=== oh-my-ai install-shared (non-destructive) ==="
   run "$REPO/scripts/render-instructions.sh"
@@ -684,6 +719,8 @@ install_shared() {
   install_repo_skill_link ci-watch Claude "$CLAUDE_DIR/skills/ci-watch"
   install_repo_skill_link ci-watch Codex "$AGENT_DIR/skills/ci-watch"
   safe_link "$REPO/claude/agents" "$CLAUDE_DIR/agents" "Claude shared agents"
+  # RPL-205: 어떤 저장소에서 새 세션을 열어도 Core Skill이 보이도록 ~/.claude/skills 에도 링크한다(충돌은 보존하고 보고).
+  install_shared_core_skills
   install_git_hook
 
   if [ "$DRY_RUN" -eq 1 ]; then

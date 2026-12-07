@@ -31,6 +31,7 @@ import { ciWatchNotice } from "./lib/ci-watch-notice.mjs";
 import { JIRA_GUARD_FAILURE_ERROR_CODE, jiraPostToolUseFields, jiraPreToolUsePayload } from "./lib/jira-tracking-guard.mjs";
 
 const CONFIG_FALLBACK_MESSAGE = "[oh-my-ai] config.json을 읽지 못해 기본값(context.inject=on, preload 없음)으로 동작합니다. `ohmyai config list`로 확인하세요.";
+import { coreSkillNotice } from "./lib/core-skill-exposure.mjs";
 import { runSessionStartAutoUpdate } from "./lib/session-start-auto-update.mjs";
 
 const args = process.argv.slice(2);
@@ -233,6 +234,7 @@ function runHook(args) {
     if (eventName === "PostToolUse") output = mergePromptPreflightAdvisory(output, input);
     if (eventName === "SessionStart") applySessionStartContext("claude", output);
     if (eventName === "SessionStart") appendAutoUpdateNote(output);
+    if (eventName === "SessionStart") appendCoreSkillNotice(output);
     if (eventName === "PostToolUse") {
       // Jira tracking is advisory and fail-open: a guard error never blocks the tool result, but is shown to the user.
       const tracking = jiraPostToolUseFields(parseHookEvent(input), { onFailure: () => logJiraGuardFailure(runtime, eventName) });
@@ -369,6 +371,17 @@ function appendAutoUpdateNote(output) {
     }
   } catch {
     // 자동 최신화 실패는 세션 시작에 영향을 주지 않는다.
+  }
+}
+
+// RPL-205: ~/.claude/skills 에 Core Skill 링크가 빠졌으면 한 줄만 알린다. 실패해도 세션 시작을 막지 않는다(fail-open).
+function appendCoreSkillNotice(output) {
+  try {
+    const claudeDir = process.env.CLAUDE_DIR || path.join(process.env.HOME || "", ".claude");
+    const notice = coreSkillNotice({ claudeDir });
+    if (notice) output.systemMessage = [output.systemMessage, notice].filter(Boolean).join("\n");
+  } catch {
+    // 안내 실패는 무시한다.
   }
 }
 
