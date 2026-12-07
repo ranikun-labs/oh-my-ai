@@ -577,6 +577,32 @@ assert.equal(plainNotationResult.valid, true, `plain notation must pass: ${plain
 expectInvalid("plain word mismatches status", validReport.replace("CI: NOT_RUN", "CI: 통과(FAIL)"), "CI must have exactly one explicit status line");
 expectInvalid("unknown plain word", validReport.replace("Native Test: PASS", "Native Test: 좋음(PASS)"), "Native Test must have exactly one explicit status line");
 assert.equal(validateF1Report(validReport).valid, true, "bare status form must keep passing");
+// RPL-322: emphasis/code wrappers around the plain "쉬운 말(STATUS)" token behave like the bare status.
+const nativePassLine = "- Native Test: PASS — ";
+assert.ok(validReport.includes(nativePassLine), "fixture must contain the Native Test PASS prefix");
+const wrappedPlainCases = [
+  ["bold plain", "- Native Test: **통과(PASS)** — "],
+  ["italic plain", "- Native Test: *통과(PASS)* — "],
+  ["underscore plain", "- Native Test: _통과(PASS)_ — "],
+  ["code plain", "- Native Test: `통과(PASS)` — "],
+  ["full-width parens", "- Native Test: 통과（PASS） — "],
+  ["no space before dash", "- Native Test: 통과(PASS)—"],
+  ["bold no space before dash", "- Native Test: **통과(PASS)**—"],
+];
+for (const [name, prefix] of wrappedPlainCases) {
+  const report = validReport.replace(nativePassLine, prefix);
+  const result = validateF1Report(report);
+  assert.equal(result.valid, true, `${name} must behave like bare PASS: ${result.errors.join("; ")}`);
+}
+expectInvalid("bold plain mismatches status", validReport.replace(nativePassLine, "- Native Test: **통과(FAIL)** — "), "Native Test must have exactly one explicit status line");
+expectInvalid("code plain mismatches status", validReport.replace(nativePassLine, "- Native Test: `실패(PASS)` — "), "Native Test must have exactly one explicit status line");
+expectInvalid("unbalanced emphasis plain", validReport.replace(nativePassLine, "- Native Test: **통과(PASS) — "), "Native Test must have exactly one explicit status line");
+// Owner Gate with the plain word needs the same approval evidence as bare APPROVED.
+const ownerPendingLine = "Owner Gate: PENDING — Source Merge 승인은 별도다.";
+assert.equal(validateF1Report(validReport.replace(ownerPendingLine, "Owner Gate: 승인됨(APPROVED) — https://example.invalid/approval")).valid, true, "plain APPROVED with URL must pass");
+assert.equal(validateF1Report(validReport.replace(ownerPendingLine, "Owner Gate: **승인됨(APPROVED)** — https://example.invalid/approval")).valid, true, "bold plain APPROVED with URL must pass");
+expectInvalid("plain APPROVED without evidence", validReport.replace(ownerPendingLine, "Owner Gate: 승인됨(APPROVED) — owner approved"), "linked issue, comment, or approval URL");
+expectInvalid("plain APPROVED without detail", validReport.replace(ownerPendingLine, "Owner Gate: 승인됨(APPROVED)"), "Owner Gate APPROVED requires an approval evidence reference");
 const urlEvidenceCases = [
   ["CI PASS", /CI: NOT_RUN[^\n]*/, "CI: PASS — ", "CI PASS requires a run URL"],
   ["Runtime E2E PASS", /Runtime E2E: NOT_RUN[^\n]*/, "Runtime E2E: PASS — runtime=Codex ", "requires an evidence URL or SHA", ["deadbeef"]],

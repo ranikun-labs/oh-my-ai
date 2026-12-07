@@ -1318,12 +1318,13 @@ const PLAIN_STATUS_WORDS = new Map([
   ["APPROVED", "승인됨"],
   ["NOT_REQUIRED", "필요 없음"],
 ]);
-const PLAIN_STATUS_PATTERN = /^(.+?)[ \t]*[(（]([A-Z_]+)[)）](?=[ \t—-]|$)/u;
+// Optional emphasis/code wrapper (same markers the bare form accepts) must open and close with the same marker.
+const PLAIN_STATUS_PATTERN = /^(\*{1,3}|_{1,3}|`+)?(.+?)[ \t]*[(（]([A-Z_]+)[)）]\1(?=[ \t—-]|$)/u;
 
 function unwrapPlainStatus(statusText) {
   const match = PLAIN_STATUS_PATTERN.exec(statusText);
   if (!match) return statusText;
-  const [whole, plain, status] = match;
+  const [whole, , plain, status] = match;
   if (PLAIN_STATUS_WORDS.get(status) !== plain.trim()) return statusText;
   return status + statusText.slice(whole.length);
 }
