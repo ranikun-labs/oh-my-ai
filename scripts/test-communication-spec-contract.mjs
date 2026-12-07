@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
 import { execFileSync } from "node:child_process";
-import { findTermWarnings } from "./communication-term-advisory.mjs";
+import { findTermWarnings, findUnclosedFence } from "./communication-term-advisory.mjs";
 
 const read = path => fs.readFileSync(new URL("../" + path, import.meta.url), "utf8");
 const SPEC = "docs/harness/communication-spec.md";
@@ -119,6 +119,26 @@ try {
   assert.match(out, /경고 .*"NOT_RUN"/, "CLI must print a warning");
   assert.match(out, /막지 않음/, "CLI must state it does not block");
 } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
+
+// 6-1. 문서 끝까지 열린 코드 블록은 안내 한 줄로 알리고, CLI는 종료 코드 0을 유지한다
+assert.deepEqual(findUnclosedFence("```\ncode\n\nNOT_RUN 본문"), { line: 1 }, "unclosed fence must report its opener line");
+assert.equal(findUnclosedFence("```\ncode\n```\n"), null, "closed fence must not be reported as unclosed");
+const unclosedDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "comm-term-unclosed-"));
+const unclosedFile = nodePath.join(unclosedDir, "report.md");
+fs.writeFileSync(unclosedFile, "```\ncode\n\nNOT_RUN 본문");
+try {
+  const out = execFileSync(process.execPath, [new URL("./communication-term-advisory.mjs", import.meta.url).pathname, unclosedFile], { encoding: "utf8" });
+  assert.match(out, /안내: .*:1에서 시작한 코드 블록이 닫히지 않아/, "CLI must print the unclosed fence notice");
+  assert.doesNotMatch(out, /경고 /, "body after an unclosed fence must not be warned");
+} finally { fs.rmSync(unclosedDir, { recursive: true, force: true }); }
+
+// 6-2. 목록 항목 안 코드 블록은 코드로 보고, 목록 밖 본문은 그대로 경고한다
+assert.deepEqual(
+  findTermWarnings("- ```\n  PASS\n  ```\nFAIL\n").map(w => [w.term, w.line]),
+  [["FAIL", 4]],
+  "fence after a list marker must be a code block; the term after it must still warn",
+);
+assert.equal(findTermWarnings("1. ```js\n   NOT_RUN\n   ```\n").length, 0, "numbered list fence must not warn inside");
 
 // 7. RPL-296 세션 간 승인 전달·결과 회수 핵심 문장
 assert.ok(spec.includes("## 6. 세션 간 승인 전달과 결과 회수"), "spec must contain relay section");
