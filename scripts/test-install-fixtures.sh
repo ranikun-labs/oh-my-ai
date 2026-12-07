@@ -36,6 +36,12 @@ require_fixed() {
   printf '%s\n' "$value" | grep -q -F -- "$text" || fail "missing text '$text'"
 }
 
+require_not_fixed() {
+  local text="$1"
+  local value="$2"
+  if printf '%s\n' "$value" | grep -q -F -- "$text"; then fail "unexpected text '$text'"; fi
+}
+
 clone_fixture_repo() {
   local name="$1"
   local clone="$TEMP_ROOT/$name/repo"
@@ -1641,9 +1647,63 @@ check_default_core_install_includes_work_assignment() {
   echo "passed: default Core install links work-assignment for Claude and Codex"
 }
 
+check_shared_install_exposes_core_skills_to_claude() {
+  local clone home_dir output id core_ids user_dir
+
+  clone="$(clone_fixture_repo shared-core-exposure)"
+  home_dir="$TEMP_ROOT/shared-core-exposure/home"
+  core_ids="$(node "$clone/scripts/lib/skill-discovery.mjs" --list --tier core --format names --root "$clone")"
+  # RPL-205: 사용자가 같은 이름의 Skill을 이미 갖고 있으면 덮어쓰지 않고 보존해야 한다.
+  user_dir="$home_dir/.claude/skills/f1"
+  mkdir -p "$user_dir"
+  printf 'user skill\n' >"$user_dir/SKILL.md"
+
+  output="$(run_setup "$clone" "$home_dir" --install-shared 2>&1 || true)"
+  for id in $core_ids; do
+    [ "$id" = "f1" ] && continue
+    [ -f "$home_dir/.claude/skills/$id/SKILL.md" ] || fail "Core skill $id is not reachable in ~/.claude/skills after install-shared"
+  done
+  [ ! -L "$user_dir" ] && grep -q 'user skill' "$user_dir/SKILL.md" || fail "existing user f1 skill was not preserved"
+  require_fixed "FAIL: Claude f1" "$output"
+
+  # 멱등: 두 번째 실행에서 새로 링크하거나 기존 링크를 바꾸지 않는다.
+  output="$(run_setup "$clone" "$home_dir" --install-shared 2>&1 || true)"
+  if printf '%s\n' "$output" | grep -q '^linked: Claude \(dev-main-flow\|senior\|batch-report\)'; then
+    fail "second install-shared relinked Core skills (not idempotent)"
+  fi
+  [ ! -L "$user_dir" ] || fail "user f1 skill replaced on re-run"
+
+  echo "passed: install-shared links Core skills into ~/.claude/skills, preserves user skill, idempotent"
+}
+
+check_doctor_flags_missing_core_skill() {
+  local clone home_dir output status
+
+  clone="$(clone_fixture_repo doctor-core-missing)"
+  home_dir="$TEMP_ROOT/doctor-core-missing/home"
+  run_setup "$clone" "$home_dir" --install-shared >/dev/null 2>&1 || true
+  output="$(run_setup "$clone" "$home_dir" --doctor --strict 2>&1 || true)"
+  require_not_fixed "Claude Core skills not reachable" "$output"
+  rm -f "$home_dir/.claude/skills/senior"
+  status=0
+  output="$(run_setup "$clone" "$home_dir" --doctor --strict 2>&1)" || status=$?
+  require_fixed "Claude Core skills not reachable from new sessions: senior" "$output"
+  [ "$status" -ne 0 ] || fail "doctor --strict must fail when a Core skill is missing"
+
+  # SessionStart 안내: 빠진 Core Skill이 있으면 한 줄 알림, 없으면 조용하다.
+  output="$(HOME="$home_dir" CLAUDE_DIR="$home_dir/.claude" node -e '
+    import(process.argv[1]).then((m) => { process.stdout.write(m.coreSkillNotice({ repoRoot: process.argv[2], claudeDir: process.argv[3] })); });
+  ' "$clone/scripts/lib/core-skill-exposure.mjs" "$clone" "$home_dir/.claude")"
+  require_fixed "senior" "$output"
+
+  echo "passed: doctor reports a missing Core skill as failure and session notice names it"
+}
+
 run_isolated_check check_skill_doctor_per_skill
 run_isolated_check check_legacy_dir_link_warning
 run_isolated_check check_default_core_install_includes_work_assignment
 run_isolated_check check_default_shared_install_links_work_assignment
+run_isolated_check check_shared_install_exposes_core_skills_to_claude
+run_isolated_check check_doctor_flags_missing_core_skill
 
 echo "all install fixtures passed"
