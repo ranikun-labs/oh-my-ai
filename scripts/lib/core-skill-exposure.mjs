@@ -15,7 +15,7 @@ export function coreSkillNotice(options = {}) {
   try {
     const missing = missingCoreSkills(options);
     if (missing.length === 0) return "";
-    return `[oh-my-ai] Core Skill ${missing.length}개가 ~/.claude/skills 에 없습니다(${missing.slice(0, 4).join(", ")}${missing.length > 4 ? " …" : ""}). setup.sh --install-core 를 실행하세요.`;
+    return `[oh-my-ai] Core Skill ${missing.length}개가 ~/.claude/skills 에 없습니다(${missing.slice(0, 4).join(", ")}${missing.length > 4 ? " …" : ""}). setup.sh --install-shared 를 실행하세요.`;
   } catch {
     return "";
   }

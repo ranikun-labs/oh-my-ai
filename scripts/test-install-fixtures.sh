@@ -1648,7 +1648,7 @@ check_default_core_install_includes_work_assignment() {
 }
 
 check_shared_install_exposes_core_skills_to_claude() {
-  local clone home_dir output id core_ids user_dir
+  local clone home_dir output id core_ids user_dir status
 
   clone="$(clone_fixture_repo shared-core-exposure)"
   home_dir="$TEMP_ROOT/shared-core-exposure/home"
@@ -1658,16 +1658,25 @@ check_shared_install_exposes_core_skills_to_claude() {
   mkdir -p "$user_dir"
   printf 'user skill\n' >"$user_dir/SKILL.md"
 
-  output="$(run_setup "$clone" "$home_dir" --install-shared 2>&1 || true)"
+  status=0
+  output="$(run_setup "$clone" "$home_dir" --install-shared 2>&1)" || status=$?
+  # 사용자 스킬 충돌은 경고로만 남기고 install-shared 는 성공(exit 0)해야 한다(클라우드 setup script 보호).
+  [ "$status" -eq 0 ] || fail "install-shared exited $status with a conflicting user skill: $output"
   for id in $core_ids; do
     [ "$id" = "f1" ] && continue
     [ -f "$home_dir/.claude/skills/$id/SKILL.md" ] || fail "Core skill $id is not reachable in ~/.claude/skills after install-shared"
   done
   [ ! -L "$user_dir" ] && grep -q 'user skill' "$user_dir/SKILL.md" || fail "existing user f1 skill was not preserved"
-  require_fixed "FAIL: Claude f1" "$output"
+  require_fixed "warn: Claude f1" "$output"
+  # 범위: Claude 쪽만 링크한다. Codex(~/.agents/skills)에는 install-shared 가 새 Core 링크를 만들지 않는다.
+  for id in f1 senior dev-main-flow batch-report project-context handoff-prompt; do
+    [ ! -e "$home_dir/.agents/skills/$id" ] && [ ! -L "$home_dir/.agents/skills/$id" ] || fail "install-shared linked $id into ~/.agents/skills"
+  done
 
   # 멱등: 두 번째 실행에서 새로 링크하거나 기존 링크를 바꾸지 않는다.
-  output="$(run_setup "$clone" "$home_dir" --install-shared 2>&1 || true)"
+  status=0
+  output="$(run_setup "$clone" "$home_dir" --install-shared 2>&1)" || status=$?
+  [ "$status" -eq 0 ] || fail "second install-shared exited $status"
   if printf '%s\n' "$output" | grep -q '^linked: Claude \(dev-main-flow\|senior\|batch-report\)'; then
     fail "second install-shared relinked Core skills (not idempotent)"
   fi
@@ -1681,8 +1690,10 @@ check_doctor_flags_missing_core_skill() {
 
   clone="$(clone_fixture_repo doctor-core-missing)"
   home_dir="$TEMP_ROOT/doctor-core-missing/home"
-  run_setup "$clone" "$home_dir" --install-shared >/dev/null 2>&1 || true
-  output="$(run_setup "$clone" "$home_dir" --doctor --strict 2>&1 || true)"
+  run_setup "$clone" "$home_dir" --install-shared >/dev/null 2>&1 || fail "install-shared failed in doctor fixture"
+  status=0
+  output="$(run_setup "$clone" "$home_dir" --doctor --strict 2>&1)" || status=$?
+  [ "$status" -eq 0 ] || fail "doctor --strict failed on a healthy install: $output"
   require_not_fixed "Claude Core skills not reachable" "$output"
   rm -f "$home_dir/.claude/skills/senior"
   status=0
