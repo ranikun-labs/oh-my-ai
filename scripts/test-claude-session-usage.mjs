@@ -9,10 +9,12 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  claudeSessionUsageF1Block,
   collectClaudeUsage,
   parseClaudeSessionJsonl,
   renderUsageText,
   runUsageCommand,
+  SESSION_USAGE_SCHEMA,
   summarizeUsage,
   todayWindow,
   USAGE_SCHEMA,
@@ -364,6 +366,130 @@ check("group-by: model 은 그대로 동작하고 agent 와 한 번에 둘 다 �
   });
   assert.equal(bogus.status, 2);
   assert.ok(bogus.stderr.includes('"model" or "agent"'));
+});
+
+// usage session (RPL-141): 세션 하나(메인 + 하위 에이전트) 전체 기간, --f1 블록.
+// 기대값(합성 fixture synth-session-c): 요청 7건 · 입력 1,530 · 출력 161 · 캐시 읽기/쓰기 UNKNOWN(필드 없음).
+// 역할: main 2건(출력 11) / synth-reviewer 3건(에이전트 2명, 출력 60) / UNKNOWN 2건(메타 없음 1 + 잘못됨 1, 출력 90).
+const sessionRoot = path.join(root, "session-root", "projects");
+copyTree(path.join(fixtureDir, "agents"), path.join(sessionRoot, "synth-agents"));
+const sessionHome = path.join(root, "session-home");
+fs.mkdirSync(sessionHome, { recursive: true });
+const runSession = (argv, env = {}) => spawnSync(process.execPath, [cli, "usage", "session", ...argv], {
+  env: { PATH: process.env.PATH, HOME: sessionHome, ...env },
+  encoding: "utf8",
+});
+const EXPECTED_BLOCK = [
+  "사용량 (Claude 세션 기록 관측값, 공식 청구 아님 · 비용 UNKNOWN)",
+  "- 합계: 요청 7건 · 입력 1,530 · 출력 161 · 캐시 읽기 UNKNOWN · 캐시 쓰기 UNKNOWN",
+  "- 역할별: main 2건 출력 11 / synth-reviewer(에이전트 2개) 3건 출력 60 / UNKNOWN 2건 출력 90",
+  "- 모델별: claude-synth-a 7건 출력 161",
+  "- 범위: 이 세션만 · Codex·다른 세션 미포함 · 추론 토큰은 출력과 겹칠 수 있어 별도",
+].join("\n") + "\n";
+
+check("usage session --f1: 합계·역할·모델·범위 줄과 UNKNOWN, 정확한 블록", () => {
+  const run = runSession(["--session", "synth-session-c", "--f1", "--root", sessionRoot]);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, EXPECTED_BLOCK);
+});
+
+check("usage session --f1: 프롬프트·description·agentType 원문·경로·세션 id 가 출력에 없다", () => {
+  const run = runSession(["--session", "synth-session-c", "--f1", "--root", sessionRoot]);
+  for (const bad of [SECRET_MARKER, "SYNTH_SECRET_DESC", "agent one", "../synth-bad", "synth-slug", "synth-agents", ".jsonl", "/root", "projects", "synth-session-c"]) {
+    assert.equal(run.stdout.includes(bad), false, `leak: ${bad}`);
+  }
+});
+
+check("usage session --json: 스키마·세션 모델별 묶음, 텍스트에 원문 없음", () => {
+  const run = runSession(["--session", "synth-session-c", "--json", "--root", sessionRoot]);
+  assert.equal(run.status, 0, run.stderr);
+  const json = JSON.parse(run.stdout);
+  assert.equal(json.schema, SESSION_USAGE_SCHEMA);
+  assert.equal(json.totals.requests, 7);
+  assert.equal(json.byModel[0].model, "claude-synth-a");
+  assert.equal(run.stdout.includes("SYNTH_SECRET_DESC"), false);
+});
+
+check("usage session 기본: 세션 id 머리줄 뒤에 같은 블록", () => {
+  const run = runSession(["--root", sessionRoot]);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, `세션 synth-session-c (메인 + 하위 에이전트)\n${EXPECTED_BLOCK}`);
+});
+
+check("usage session 기본 세션: 가장 최근 수정된 메인 세션을 고른다", () => {
+  const defaultRoot = path.join(root, "default-root", "projects");
+  const oldDir = path.join(defaultRoot, "slug-old");
+  const newDir = path.join(defaultRoot, "slug-new");
+  fs.mkdirSync(oldDir, { recursive: true });
+  fs.mkdirSync(newDir, { recursive: true });
+  const row = (sid, input) => `{"type":"assistant","sessionId":"${sid}","requestId":"r-${sid}","timestamp":"${new Date(window.startMs).toISOString()}","message":{"id":"m-${sid}","model":"claude-synth-d","usage":{"input_tokens":${input},"output_tokens":1}}}\n`;
+  const oldFile = path.join(oldDir, "sess-old.jsonl");
+  const newFile = path.join(newDir, "sess-new.jsonl");
+  fs.writeFileSync(oldFile, row("sess-old", 111));
+  fs.writeFileSync(newFile, row("sess-new", 222));
+  const hourAgo = (Date.now() - 3600e3) / 1000;
+  fs.utimesSync(oldFile, hourAgo, hourAgo);
+  fs.utimesSync(newFile, Date.now() / 1000, Date.now() / 1000);
+  const run = runSession(["--root", defaultRoot, "--json"]);
+  assert.equal(run.status, 0, run.stderr);
+  const json = JSON.parse(run.stdout);
+  assert.equal(json.totals.tokens.input, 222);
+  assert.ok(json.records.every((r) => r.scope.sessionId === "sess-new"));
+  const text = runSession(["--root", defaultRoot]);
+  assert.ok(text.stdout.startsWith("세션 sess-new "));
+});
+
+check("usage session: 잘못된 세션 id·인자는 종료 코드 2, stdout 없음", () => {
+  const cases = [
+    ["--session", "../x"],
+    ["--session", "a".repeat(65)],
+    ["--session", ""],
+    ["--session", "bad_id"],
+    ["--session", "a b"],
+    ["--session", "--f1"],
+    ["--session"],
+    ["--session", "ok-1", "--session", "ok-2"],
+    ["--f1", "--json"],
+    ["--bogus"],
+    ["--root"],
+  ];
+  for (const argv of cases) {
+    const run = runSession([...argv, "--root", sessionRoot]);
+    assert.equal(run.status, 2, `exit for ${JSON.stringify(argv)}`);
+    assert.equal(run.stdout, "", `stdout for ${JSON.stringify(argv)}`);
+    assert.ok(run.stderr.includes("usage: oh-my-ai usage session"), `usage line for ${JSON.stringify(argv)}`);
+  }
+});
+
+check("usage session: 없는 세션·기록 없는 root 는 종료 코드 1", () => {
+  const missing = runSession(["--session", "no-such-session", "--f1", "--root", sessionRoot]);
+  assert.equal(missing.status, 1);
+  assert.equal(missing.stdout, "");
+  const empty = runSession(["--f1", "--root", path.join(root, "nothing-here")]);
+  assert.equal(empty.status, 1);
+  assert.ok(empty.stderr.includes("찾지 못했습니다"));
+});
+
+check("claudeSessionUsageF1Block: 0건 세션은 0을 쓰고 기록 없음을 밝힌다", () => {
+  const block = claudeSessionUsageF1Block(summarizeUsage([], { groupBy: "agent" }));
+  assert.ok(block.includes("- 합계: 요청 0건 · 입력 0 · 출력 0 · 캐시 읽기 0 · 캐시 쓰기 0"));
+  assert.ok(block.includes("- 역할별: 기록 없음"));
+  assert.ok(block.includes("- 모델별: 기록 없음"));
+  // 첫 줄 헤더의 "비용 UNKNOWN" 은 고정 문구이므로 값 줄만 검사한다.
+  assert.equal(block.split("\n").slice(1).join("\n").includes("UNKNOWN"), false);
+});
+
+check("claudeSessionUsageF1Block: 일부 행만 값이 없으면 부분 합계로 표시하고 0으로 넣지 않는다", () => {
+  const text = [
+    '{"type":"assistant","requestId":"r1","message":{"id":"m1","model":"claude-synth-x","usage":{"input_tokens":3,"output_tokens":5,"cache_read_input_tokens":2,"cache_creation":{"ephemeral_1h_input_tokens":1,"ephemeral_5m_input_tokens":4}}}}',
+    '{"type":"assistant","requestId":"r2","message":{"id":"m2","model":"claude-synth-x","usage":{"input_tokens":7}}}',
+  ].join("\n");
+  const { records } = parseClaudeSessionJsonl(text);
+  const block = claudeSessionUsageF1Block(summarizeUsage(records, { groupBy: "agent" }));
+  assert.ok(block.includes("- 합계: 요청 2건 · 입력 10 · 출력 5 (미확인 1건 제외) · 캐시 읽기 2 (미확인 1건 제외) · 캐시 쓰기 5 (미확인 1건 제외)"), block);
+  assert.ok(block.includes("- 역할별: main 2건 출력 5 (미확인 1건 제외)"), block);
+  assert.ok(block.includes("- 모델별: claude-synth-x 2건 출력 5 (미확인 1건 제외)"), block);
+  assert.equal(block.includes("출력 0"), false);
 });
 
 fs.rmSync(root, { recursive: true, force: true });
