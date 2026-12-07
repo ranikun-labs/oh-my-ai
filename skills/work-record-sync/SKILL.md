@@ -58,7 +58,7 @@ If the approved workflow includes linking an issue to an existing record, use th
 
 ### Body versus comment for Jira scope and decisions
 
-The Jira description is the current baseline: problem, goal, scope, done criteria, and confirmed decisions. A comment is a dated record of progress, PR/SHA, review results, blockers, and the reason for a change. If any baseline item changes, a comment alone is not enough: revise the description within the approval, concurrency, and scope gates below, then add one line to its `변경 이력` section (date, what changed, and the evidence comment or decision). Test: could a new reader know the exact current scope from the description alone? If not, update the description. Do not widen the approved scope while revising it.
+The Jira description is the current baseline: problem, goal, scope, done criteria, and confirmed decisions. A comment is a dated record of progress, PR/SHA, review results, blockers, and the reason for a change. If any baseline item changes, a comment alone is not enough: revise the description within the approval, concurrency, and scope gates below, then add one line to its `변경 이력` section (date, what changed, and the evidence comment or decision). If the description has no `변경 이력` section yet, include adding that section in the same proposal for approval. Test: could a new reader know the exact current scope from the description alone? If not, update the description. Do not widen the approved scope while revising it.
 
 ## 2. Prepare an exact proposal
 
