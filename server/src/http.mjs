@@ -35,6 +35,16 @@ function hostIsLoopback(req) {
   return LOOPBACK_HOSTNAMES.has(hostname);
 }
 
+/**
+ * Origin 검사: Origin 헤더가 없으면 통과(네이티브 클라이언트). 있으면 허용 목록과 정확히 일치해야 한다.
+ * 대소문자 무시·와일드카드·"null"은 허용하지 않는다. 중복 헤더는 ", "로 합쳐져 일치하지 않는다.
+ */
+function originAllowed(req, allowed) {
+  const origin = req.headers.origin;
+  if (origin === undefined) return true;
+  return allowed.has(origin);
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let size = 0;
@@ -56,12 +66,18 @@ function readBody(req) {
 /**
  * 서버 인스턴스를 만든다 (listen 하지 않는다). 테스트와 람다 어댑터 비교용으로 export.
  * options: { env, runtimeCapabilities } 는 createMcpServer와 같다.
+ * allowedOrigins: 허용할 Origin 문자열 배열. 기본값 []이면 Origin이 붙은 요청은 모두 거부한다.
  */
 export function createHttpServer(options = {}) {
+  const allowedOrigins = new Set(options.allowedOrigins ?? []);
   return http.createServer(async (req, res) => {
     try {
       if (!hostIsLoopback(req)) {
         jsonRpcError(res, 403, -32000, "Host 헤더가 루프백이 아니어서 거부합니다.");
+        return;
+      }
+      if (!originAllowed(req, allowedOrigins)) {
+        jsonRpcError(res, 403, -32000, "허용되지 않은 Origin이어서 거부합니다.");
         return;
       }
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
