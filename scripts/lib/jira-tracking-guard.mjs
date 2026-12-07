@@ -310,33 +310,23 @@ const GH_API_PULLS_PATH = /^\/?repos\/([^/\s]+)\/([^/\s]+)\/pulls\/?$/u;
 
 // RPL-310: `gh api graphql` (github.com `/graphql`, GHES `/api/graphql`) is always a POST.
 const GH_API_GRAPHQL_PATH = /^\/?(?:api\/)?graphql\/?$/u;
-const GRAPHQL_HEAD_REF = /headRefName\s*:\s*(?:"((?:[^"\\]|\\.)*)"|\$([A-Za-z_][A-Za-z0-9_]*))/u;
 
-// RPL-310: the `createPullRequest` mutation creates a PR just like `gh pr create`. The query text decides: a query or
-// another mutation is not a PR create; a query the hook cannot read (@file, stdin --input, shell expansion) is unverified.
-// The repository is a GraphQL node id that cannot be resolved locally, so repo stays null (cwd / -R context applies).
+// RPL-310: a `createPullRequest` mutation creates a PR, but its head branch cannot be read safely: the head may come from
+// the query literal, a variable, a nested `-F i[headRefName]=` input, and raw-text extraction is bypassable (decoy
+// comments, strings, second mutations). So any GraphQL PR create is an unverifiable PR create (fail closed) and the
+// caller is pointed at `gh pr create` / REST pulls. A readable query without the literal name is not a PR create;
+// an unreadable query (@file, stdin, --input, shell expansion) or fields without any query could carry one.
 function ghApiGraphqlPrCreate(fields, hasInput) {
   const unverified = reason => ({ head: null, headOwner: null, repo: null, unverified: true, reason });
   const query = fields.get("query");
   if (hasInput) return unverified("gh api graphql 본문이 --input(파일·stdin)이라 PR 생성 여부를 확인할 수 없음");
-  if (!query) return null;
+  if (!query) return fields.size ? unverified("gh api graphql에 query 필드가 없고 다른 필드만 있어 PR 생성 여부를 확인할 수 없음") : null;
   if (query.typed && query.value.startsWith("@")) return unverified("gh api graphql query가 파일·stdin(@)이라 PR 생성 여부를 확인할 수 없음");
-  if (!query.value.includes("createPullRequest")) {
-    if (query.value.includes(DYN)) return unverified("gh api graphql query가 셸 변수·치환이라 PR 생성 여부를 확인할 수 없음");
-    return null;
+  if (query.value.includes("createPullRequest")) {
+    return unverified("GraphQL PR 생성은 head 브랜치를 안전하게 확인할 수 없어 막습니다. `gh pr create --head <RPL 키 브랜치>` 또는 REST `gh api repos/<o>/<r>/pulls`를 쓰세요");
   }
-  // Review MAJOR-1: the first headRefName in raw text may be a decoy (2nd mutation, `#` comment, text inside a string value).
-  const occurrences = word => query.value.split(word).length - 1;
-  if (occurrences("createPullRequest") > 1 || occurrences("headRefName") > 1 || query.value.includes("#")) {
-    return unverified("gh api graphql query에 createPullRequest·headRefName이 여러 번 있거나 # 주석이 있어 head 브랜치를 확정할 수 없음");
-  }
-  const ref = GRAPHQL_HEAD_REF.exec(query.value);
-  let head = null;
-  if (ref?.[1] !== undefined) head = ref[1];
-  else if (ref?.[2] !== undefined) head = fields.get(ref[2])?.value ?? null;
-  else head = fields.get("headRefName")?.value ?? null;
-  if (!head || head.includes(DYN)) return unverified("gh api graphql createPullRequest의 headRefName을 확인할 수 없음");
-  return { head: head.slice(head.lastIndexOf(":") + 1), headOwner: head.includes(":") ? head.slice(0, head.lastIndexOf(":")) : null, repo: null };
+  if (query.value.includes(DYN)) return unverified("gh api graphql query가 셸 변수·치환이라 PR 생성 여부를 확인할 수 없음");
+  return null;
 }
 
 // RPL-303: cloud sessions create PRs with `gh api repos/{o}/{r}/pulls -f title=… -f head=…`. That call is a
