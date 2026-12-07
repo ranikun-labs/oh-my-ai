@@ -101,5 +101,12 @@ ok("AG-008 settings.json wires Write/Edit tools to the PreToolUse hook", () => {
   assert.match(group.hooks[0].command, /hook claude PreToolUse/);
 });
 
+ok("AP-001 fixed floor in execution-policy includes product security/permission/auth at all levels", () => {
+  const doc = fs.readFileSync(path.join(root, "instructions", "execution-policy.md"), "utf8");
+  const floor = doc.split("### 모든 레벨의 고정 목록")[1]?.split("###")[0] ?? "";
+  assert.match(floor, /실제 제품\(서비스\)의 보안·권한·인증/);
+  assert.doesNotMatch(doc, /\| 실행 모드 기본값 \|/, "execution mode must not be a level row");
+});
+
 if (failed) { console.error(`${failed} failed`); process.exit(1); }
 console.log("all passed");
