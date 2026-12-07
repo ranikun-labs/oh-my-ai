@@ -52,8 +52,9 @@ function readBody(req) {
     req.on("data", chunk => {
       size += chunk.length;
       if (size > MAX_BODY_BYTES) {
+        // 413을 읽을 수 있도록 소켓을 바로 끊지 않는다. 더 받지 않고 응답 뒤 연결을 닫는다.
+        req.pause();
         reject(Object.assign(new Error("body too large"), { code: "TOO_LARGE" }));
-        req.destroy();
         return;
       }
       chunks.push(chunk);
@@ -101,6 +102,7 @@ export function createHttpServer(options = {}) {
         parsed = JSON.parse(raw);
       } catch (error) {
         if (error && error.code === "TOO_LARGE") {
+          res.setHeader("Connection", "close");
           jsonRpcError(res, 413, -32600, "요청 본문이 256 KB를 넘습니다.");
         } else {
           jsonRpcError(res, 400, -32700, "JSON을 읽을 수 없습니다.");
