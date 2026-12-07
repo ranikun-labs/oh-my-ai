@@ -109,6 +109,15 @@ run_plain() { # stdin을 파이프로 준다 (터미널 아님)
 OUT="$SCRATCH/out.txt"
 rc=0
 
+# 설정 갱신(update-function-code·update-function-configuration) 뒤에는 다음 갱신 전에 wait가 있어야 한다.
+waits_between_updates() {
+  awk '
+    /lambda (update-function-code|update-function-configuration)/ { if (pending) bad = 1; pending = 1 }
+    /lambda wait function-updated-v2/ { pending = 0 }
+    END { exit (bad || pending) ? 1 : 0 }
+  ' "$1"
+}
+
 # ---- T0: 문법과 정적 검사 ----
 check "bash -n 통과" bash -n "$SCRIPT"
 if command -v shellcheck >/dev/null 2>&1; then
@@ -144,6 +153,7 @@ check "토큰이 스크립트 출력(stdout·stderr)에 없음" bash -c "! grep 
 check "토큰이 호출 기록(명령줄 인자)에 없음" bash -c "! grep -Fq '$TOKEN' '$CALLS'"
 check "환경변수는 --cli-input-json 파일로 넘김" grep -q "update-function-configuration --cli-input-json file://" "$CALLS"
 check "예약 동시성 2 설정" grep -q "put-function-concurrency.*--reserved-concurrent-executions 2" "$CALLS"
+check "함수 URL 공개 호출 권한 2개 (InvokeFunctionUrl + InvokeFunction 경유)" bash -c "grep -q FunctionURLAllowPublicAccess '$CALLS' && grep -q FunctionURLInvokeAllowPublicAccess '$CALLS' && [[ \$(grep -c add-permission '$CALLS') -eq 2 ]]"
 check "예산 생성 2회 (1·5 USD)" bash -c "[[ \$(grep -c 'create-budget' '$CALLS') -eq 2 ]]"
 check "IAM 역할은 기본 실행 정책 1개만 연결" bash -c "grep -q 'attach-role-policy.*AWSLambdaBasicExecutionRole' '$CALLS' && [[ \$(grep -c 'attach-role-policy' '$CALLS') -eq 1 ]]"
 check "함수 생성은 arm64 지정" grep -q -- "--architectures arm64" "$CALLS"
@@ -153,8 +163,10 @@ check "패키지 zip에 test/ 없음" bash -c "! unzip -Z1 '$LAMBDA_PACKAGE_PATH
 
 # ---- T4: 재배포는 토큰을 유지한다 ----
 cp "$TOKEN_FILE" "$SCRATCH/token.before"
+: >"$CALLS"
 rc=0; run_pty "yes" deploy || rc=$?
 check "재배포 성공 (멱등)" test "$rc" -eq 0
+check "재배포: 설정 갱신마다 다음 갱신 전에 wait 호출" waits_between_updates "$CALLS"
 check "재배포 후 토큰 값 그대로" cmp -s "$TOKEN_FILE" "$SCRATCH/token.before"
 check "재배포 출력에 예산 건너뜀 표시" grep -q "이미 있어 건너뜁니다" "$OUT"
 check "재배포 출력에 토큰 값 없음" bash -c "! grep -Fq '$TOKEN' '$OUT'"

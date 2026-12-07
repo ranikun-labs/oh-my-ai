@@ -33,6 +33,8 @@ AWS_REGION=ap-northeast-2 BUDGET_EMAIL=<알림 이메일> scripts/remote-harness
 AWS_REGION=ap-northeast-2 scripts/remote-harness/lambda-pilot.sh verify
 ```
 
+- verify가 401이 아니라 403을 내면 공개 호출 권한 누락을 먼저 의심한다. 권한은 `lambda:InvokeFunctionUrl`과 `lambda:InvokeFunction`(함수 URL 경유) 두 개가 필요하다.
+
 - `deploy`는 다시 실행해도 된다. 코드와 설정을 갱신하고, 이미 있는 리소스는 건너뛴다.
 - 배포 중 토큰을 새로 만든다 (`~/.config/oh-my-ai/remote-harness-pilot.token`, 권한 600). 값은 화면에 나오지 않는다.
 - 재배포는 기존 토큰을 유지한다. 토큰을 바꾸는 것은 `rotate-token`뿐이다.
@@ -75,6 +77,7 @@ AWS_REGION=ap-northeast-2 scripts/remote-harness/lambda-pilot.sh rotate-token
 
 - 예약 동시성은 속도 상한(rate cap)이다. 비용 상한(cost cap)이 아니다. 동시 실행 수만 막고, 요청 수나 실행 시간 합계는 막지 않는다.
 - 예산 알림은 실시간이 아니다. 비용 집계 지연이 있어서 한도를 넘은 뒤 알림이 올 수 있다.
+- 예산 알림은 실제 비용이 100%를 넘을 때(초과) 보낸다. 100%에 정확히 도달했을 때는 보내지 않는다.
 - 예산은 계정 전체 비용 기준이다. 이 함수만 따로 세지 않는다. 같은 계정의 다른 비용도 포함된다.
 - 함수 URL은 인증 없이 열리므로, 토큰이 틀린 요청도 함수 호출 비용과 동시성 슬롯을 쓴다 (`server/README.md` 한계 항목 참고).
 - 로그 보존은 7일이다. 그 이상 보관이 필요하면 별도 결정이 필요하다.
@@ -83,7 +86,7 @@ AWS_REGION=ap-northeast-2 scripts/remote-harness/lambda-pilot.sh rotate-token
 
 아래는 이 문서를 쓴 시점에 실계정에서 확인하지 않았다.
 
-- 함수 URL 공개 호출에 `lambda:InvokeFunctionUrl` 권한만으로 충분한지. 공식 문서로 확인 필요. 막히면 `verify`가 401이 아닌 다른 코드를 돌려준다. 권한을 더 넓히는 결정은 Owner 승인 사항이다.
+- 함수 URL 공개 호출 권한은 두 개(`lambda:InvokeFunctionUrl`, `lambda:InvokeFunction` 함수 URL 경유)를 AWS 문서(urls-auth) 기준으로 설정한다. 실계정에서 두 권한으로 401이 나오는지는 아직 확인하지 않았다 (NOT_RUN).
 - Budgets API의 엔드포인트 리전(스크립트는 `us-east-1`을 쓴다). 실계정 확인 전이다.
 - 패키지는 저장소 상대 경로(`server/src`, `scripts/lib`, `contracts`)를 그대로 담는다. `server/src/tools`가 이 경로를 상대로 읽기 때문이다. 람다 핸들러는 `server/src/lambda.handler`다.
 
@@ -92,3 +95,6 @@ AWS_REGION=ap-northeast-2 scripts/remote-harness/lambda-pilot.sh rotate-token
 - 실제 배포와 함수 URL 검증은 하지 않았다 (NOT_RUN).
 - 테스트 스크립트(`scripts/remote-harness/test-lambda-pilot.sh`)는 AWS·curl·npm을 stub으로 바꿔 실행한다. `scripts/test-*` 자동 탐지 대상이 아니므로 CI에서는 돌지 않는다.
 - 토큰은 Lambda 환경변수에 들어간다. 함수 설정을 읽을 수 있는 IAM 주체는 토큰을 읽을 수 있다. 로그인 도입(5단계) 전까지의 시범용 구성이다.
+- 예산은 계정 전체 비용 기준이라 이 함수만 세지 않는다. 같은 계정의 다른 비용이 알림을 울릴 수 있다.
+- destroy는 예산을 고정 이름(`<함수명>-cost-1usd`, `<함수명>-cost-5usd`)으로만 찾아 지운다. FUNCTION_NAME을 바꿔 만든 예산은 자동으로 지워지지 않는다.
+- verify의 401은 서버가 인증을 막는다는 뜻일 뿐이다. 토큰 값이 맞는지는 증명하지 않는다. 200 경로(토큰 있는 호출)는 로컬 클라이언트 연결 시험 문서의 단계로 확인한다.

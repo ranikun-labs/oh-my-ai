@@ -139,10 +139,10 @@ print_deploy_preview() {
 계정 ID: $ACCOUNT_ID
 리전: $AWS_REGION
 Lambda 함수: $FUNCTION_NAME (런타임 $RUNTIME, arm64, 256MB, 제한 시간 10초, 예약 동시성 $CONCURRENCY)
-함수 URL: 인증 NONE, 공개 호출 권한 1개 (lambda:InvokeFunctionUrl, 대상 *)
+함수 URL: 인증 NONE, 공개 호출 권한 2개 (lambda:InvokeFunctionUrl + lambda:InvokeFunction 함수 URL 경유, 대상 *)
 IAM 역할: $ROLE_NAME (AWSLambdaBasicExecutionRole만 연결)
 로그 그룹: $LOG_GROUP (보존 7일)
-예산 2개: $BUDGET_1_NAME (월 1 USD), $BUDGET_5_NAME (월 5 USD), 실제 비용 100% 도달 시 이메일 (값은 표시하지 않음)
+예산 2개: $BUDGET_1_NAME (월 1 USD), $BUDGET_5_NAME (월 5 USD), 실제 비용이 100%를 넘으면 이메일 (값은 표시하지 않음)
 환경변수: REMOTE_HARNESS_ALLOWED_HOSTS (함수 URL 호스트), REMOTE_HARNESS_PILOT_TOKEN (값 표시 안 함)
 토큰 파일: $TOKEN_FILE (없으면 새로 만들고, 있으면 유지)
 주의: 예산은 계정 전체 비용 기준이다. 이 함수만 세지 않는다.
@@ -197,14 +197,16 @@ ensure_function() {
     aws_r lambda update-function-configuration --function-name "$FUNCTION_NAME" --runtime "$RUNTIME" \
       --role "$ROLE_ARN" --handler "$HANDLER" --memory-size 256 --timeout 10 >/dev/null 2>"$WORK/err" \
       || { show_err; die "함수 설정 갱신 실패"; }
+    aws_r lambda wait function-updated-v2 --function-name "$FUNCTION_NAME"
   elif err_has ResourceNotFoundException; then
     echo "함수를 새로 만듭니다: $FUNCTION_NAME"
     create_function
+    aws_r lambda wait function-active-v2 --function-name "$FUNCTION_NAME"
+    aws_r lambda wait function-updated-v2 --function-name "$FUNCTION_NAME"
   else
     show_err
     die "함수 확인 실패"
   fi
-  aws_r lambda wait function-active-v2 --function-name "$FUNCTION_NAME"
 }
 
 ensure_concurrency() {
@@ -218,11 +220,15 @@ ensure_function_url() {
     aws_r lambda create-function-url-config --function-name "$FUNCTION_NAME" --auth-type NONE >/dev/null 2>"$WORK/err" \
       || { show_err; die "함수 URL 생성 실패"; }
   fi
-  # 공개 호출 권한. 이미 있으면 ResourceConflictException이므로 무시한다.
-  # 주의: 공식 문서로 확인 필요 — 신규 계정에서 InvokeFunction 권한도 요구되는지는 실계정 검증 전이다.
+  # NONE 인증 함수 URL은 권한 2개가 모두 필요하다 (AWS 문서 urls-auth, 2025-10 이후).
+  # 둘 중 하나라도 없으면 공개 호출이 403으로 막힌다. 이미 있으면 ResourceConflictException이므로 무시한다.
   if ! aws_r lambda add-permission --function-name "$FUNCTION_NAME" --statement-id FunctionURLAllowPublicAccess \
     --action lambda:InvokeFunctionUrl --principal "*" --function-url-auth-type NONE >/dev/null 2>"$WORK/err"; then
-    err_has ResourceConflictException || { show_err; die "공개 호출 권한 설정 실패"; }
+    err_has ResourceConflictException || { show_err; die "공개 호출 권한(1/2) 설정 실패"; }
+  fi
+  if ! aws_r lambda add-permission --function-name "$FUNCTION_NAME" --statement-id FunctionURLInvokeAllowPublicAccess \
+    --action lambda:InvokeFunction --principal "*" --invoked-via-function-url >/dev/null 2>"$WORK/err"; then
+    err_has ResourceConflictException || { show_err; die "공개 호출 권한(2/2) 설정 실패"; }
   fi
 }
 
