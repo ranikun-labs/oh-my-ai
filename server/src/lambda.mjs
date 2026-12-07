@@ -1,0 +1,155 @@
+// 람다 함수 URL 연결부 (RPL-292 4단계 준비). 전송만 바꾼다. 검사는 request-guard.mjs, MCP 서버는 app.mjs를 그대로 쓴다.
+//
+// 입력: 함수 URL 이벤트 (payload format 2.0). 헤더 키는 소문자이고, 같은 헤더가 여러 개면 쉼표로 합쳐져 온다.
+// 출력: { statusCode, headers, body } (body는 문자열).
+// 배포는 하지 않는다. 이 파일은 로컬 테스트로만 검증한다 (실제 함수 URL 검증은 NOT_RUN).
+//
+// 설정 (환경변수, 모듈 로드 시 한 번 읽는다):
+//   REMOTE_HARNESS_PILOT_TOKEN: 고정 토큰 (Bearer)
+//   REMOTE_HARNESS_ALLOWED_HOSTS: 쉼표로 구분한 허용 호스트명 (함수 URL 호스트)
+//
+// fail closed 판단 (throw 하지 않는다):
+//   설정이 불완전하면(토큰 없음·빈 값, 허용 호스트 없음·빈 값, 루프백만 허용, 잘못된 항목) 모듈 로드를 던져 실패시키지 않는다.
+//   람다는 init 실패를 요청마다 다시 시도하므로 비용과 로그가 늘어난다. 대신 handler가 모든 요청에 고정 500을 돌려준다.
+//   설정값은 응답·로그에 넣지 않는다. 루프백만 허용한 구성은 함수 URL에서 의미가 없으므로 거부한다.
+//
+// 인스턴스 상태: guard(한도 카운터)와 techHiveGate(동시 실행 슬롯)는 인스턴스마다 하나씩 만든다. 요청마다 새로 만들지 않는다.
+// MCP 서버와 transport는 요청마다 새로 만들고 끝나면 닫는다 (stateless, http.mjs와 같다).
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { createMcpServer } from "./app.mjs";
+import { createTechHiveGate } from "./tools/tech-hive-check.mjs";
+import { createRequestGuard, LOOPBACK_HOSTNAMES, MAX_BODY_BYTES, MCP_PATH } from "./request-guard.mjs";
+
+export const TOKEN_ENV = "REMOTE_HARNESS_PILOT_TOKEN";
+export const ALLOWED_HOSTS_ENV = "REMOTE_HARNESS_ALLOWED_HOSTS";
+const MISCONFIGURED_MESSAGE = "서버 설정이 올바르지 않습니다.";
+const INTERNAL_MESSAGE = "서버 내부 오류";
+// Web transport가 읽는 요청 헤더만 옮긴다. authorization은 transport가 쓰지 않으므로 넘기지 않는다.
+const FORWARDED_REQUEST_HEADERS = ["content-type", "accept", "mcp-protocol-version", "mcp-session-id", "last-event-id"];
+
+function jsonResponse(statusCode, payload, extraHeaders = {}) {
+  return {
+    statusCode,
+    headers: { "Content-Type": "application/json", ...extraHeaders, "Cache-Control": "no-store" },
+    body: JSON.stringify(payload),
+  };
+}
+
+function rpcError(statusCode, code, message, extraHeaders = {}) {
+  return jsonResponse(statusCode, { jsonrpc: "2.0", error: { code, message }, id: null }, extraHeaders);
+}
+
+/** 쉼표 목록을 호스트명 배열로 바꾼다. 빈 항목은 버린다. 값이 없으면 []. */
+function parseAllowedHosts(raw) {
+  if (typeof raw !== "string") return [];
+  return raw.split(",").map(entry => entry.trim()).filter(entry => entry.length > 0);
+}
+
+/** 설정이 안전하면 검사기를, 아니면 null을 돌려준다. 어떤 설정값도 밖으로 내보내지 않는다. */
+function buildGuard(env, requestLimit) {
+  const token = env[TOKEN_ENV];
+  const hosts = parseAllowedHosts(env[ALLOWED_HOSTS_ENV]);
+  const nonLoopbackHosts = hosts.filter(name => !LOOPBACK_HOSTNAMES.has(name.toLowerCase()));
+  if (typeof token !== "string" || token.length === 0) return null;
+  if (nonLoopbackHosts.length === 0) return null;
+  try {
+    return createRequestGuard({ allowedHosts: hosts, pilotToken: token, requestLimit });
+  } catch {
+    return null; // 잘못된 항목(포트·경로 포함 등)도 fail closed
+  }
+}
+
+/** Content-Length를 정수로 바꾼다. 숫자가 아니면 undefined (실제 바이트 검사가 맡는다). */
+function contentLengthOf(headers) {
+  const raw = headers["content-length"];
+  if (typeof raw !== "string" || !/^\d+$/.test(raw)) return undefined;
+  return Number(raw);
+}
+
+/** 본문을 바이트로 디코딩한다. 실제 크기는 이 바이트 길이로 잰다. */
+function decodeBody(event) {
+  const body = typeof event.body === "string" ? event.body : "";
+  return event.isBase64Encoded === true ? Buffer.from(body, "base64") : Buffer.from(body, "utf8");
+}
+
+function responseHeadersOf(headers) {
+  const out = {};
+  headers.forEach((value, key) => { out[key] = value; }); // 여러 값은 쉼표로 합쳐진다 (함수 URL 형식과 같다)
+  return out;
+}
+
+async function handleEvent(event, guard, serverOptions) {
+  const headers = event.headers ?? {};
+  const http = event.requestContext?.http ?? {};
+  const verdict = guard.check({
+    host: headers.host,
+    origin: headers.origin,
+    authorization: headers.authorization,
+    contentLength: contentLengthOf(headers),
+    sourceIp: http.sourceIp,
+    path: event.rawPath,
+    method: http.method,
+  });
+  if (!verdict.ok) return rpcError(verdict.status, verdict.code, verdict.message, verdict.headers);
+
+  // 검사를 통과한 요청만 본문을 디코딩한다.
+  const bodyBytes = decodeBody(event);
+  if (bodyBytes.length > MAX_BODY_BYTES) return rpcError(413, -32600, "요청 본문이 256 KB를 넘습니다.");
+
+  let parsed;
+  try {
+    parsed = JSON.parse(bodyBytes.toString("utf8"));
+  } catch {
+    return rpcError(400, -32700, "JSON을 읽을 수 없습니다.");
+  }
+
+  const forwarded = {};
+  for (const name of FORWARDED_REQUEST_HEADERS) {
+    if (headers[name] !== undefined) forwarded[name] = headers[name];
+  }
+  const query = event.rawQueryString ? `?${event.rawQueryString}` : "";
+  const request = new Request(new URL(`${MCP_PATH}${query}`, "http://localhost"), {
+    method: "POST",
+    headers: forwarded,
+    body: bodyBytes,
+  });
+
+  const server = createMcpServer(serverOptions);
+  const transport = new WebStandardStreamableHTTPServerTransport({
+    sessionIdGenerator: undefined, // stateless: Mcp-Session-Id를 발급하지 않는다
+    enableJsonResponse: true,      // SSE 대신 JSON 한 번 응답
+  });
+  try {
+    await server.connect(transport);
+    const response = await transport.handleRequest(request, { parsedBody: parsed });
+    const text = await response.text();
+    return { statusCode: response.status, headers: { ...responseHeadersOf(response.headers), "Cache-Control": "no-store" }, body: text };
+  } finally {
+    await transport.close().catch(() => {});
+    await server.close().catch(() => {});
+  }
+}
+
+/**
+ * 람다 handler를 만든다. env는 설정 환경변수 객체다 (테스트에서 주입한다).
+ * options.requestLimit: 테스트용 한도 주입 (guard의 requestLimit과 같다). 생략하면 기본 한도다.
+ */
+export function createLambdaHandler(env = {}, options = {}) {
+  const guard = buildGuard(env, options.requestLimit);
+  if (guard === null) {
+    // fail closed: 설정이 안전하지 않으면 모든 이벤트에 고정 500을 준다.
+    return async () => rpcError(500, -32603, MISCONFIGURED_MESSAGE);
+  }
+  const serverOptions = { env, techHiveGate: createTechHiveGate() };
+  return async function lambdaHandler(event) {
+    try {
+      return await handleEvent(event ?? {}, guard, serverOptions);
+    } catch {
+      // 예외 내용과 요청 본문·토큰은 응답에 넣지 않는다.
+      return rpcError(500, -32603, INTERNAL_MESSAGE);
+    }
+  };
+}
+
+/** 람다 진입점. 모듈 로드 시 process.env로 한 번만 만든다. */
+export const handler = createLambdaHandler(process.env);
