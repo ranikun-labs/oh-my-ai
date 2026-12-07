@@ -18,9 +18,10 @@ import {
   readConfigFile,
   writeConfigFile,
 } from "./oh-my-ai-config.mjs";
+import { runKnowledge } from "./knowledge.mjs";
 
 export const FACADE_COMMANDS = Object.freeze([
-  "version", "--version", "status", "doctor", "install", "update", "config", "skills", "models", "help", "--help", "-h",
+  "version", "--version", "status", "doctor", "install", "update", "config", "skills", "models", "knowledge", "help", "--help", "-h",
 ]);
 
 // model policy 는 scripts/model-policy.mjs (PR #227) 에 있다. 이 파사드는 정책 로직을 갖지 않고 그대로 넘긴다.
@@ -67,6 +68,9 @@ export function runFacade(command, args, ctx) {
       return cmdSkills(repoRoot, env, args, io);
     case "models":
       return cmdModels(repoRoot, env, args, io);
+    case "knowledge":
+      // RPL-295: 대상은 oh-my-ai 가 아니라 인자로 받은 docs 레포다. 로직은 knowledge.mjs 에 있다.
+      return runKnowledge(args, io);
     case "help":
     case "--help":
     case "-h":
@@ -1224,6 +1228,7 @@ function cmdHelp({ out }) {
   out("  config list|get|set         ~/.config/oh-my-ai/config.json (update.policy, context.inject, context.preload)");
   out("  skills [--core|--library|--all] [--json]   Skill 목록, 출처, explicit-only, 노출 상태");
   out("  models status|validate|diff|check|apply|rollback   model policy (scripts/model-policy.mjs 위임, 없으면 not available). apply/rollback은 --apply 필요. status --show-approver: 승인자 전체 표시(passthrough)");
+  out("  knowledge init|manifest|check <docs-repo> [--apply]   docs 레포 지식 구조(4칸·머리말·knowledge-manifest.json). init/manifest 기본 dry-run");
   out("  help                         이 도움말 (--help, -h 동일)");
   out("");
   out("내부 명령 (hook, context-checkpoint, work-start, jira-ticket, work-view)은 기존과 동일하게 동작합니다.");
