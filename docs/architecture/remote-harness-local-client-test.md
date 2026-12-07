@@ -187,14 +187,14 @@ PASS 판정 값을 보려면 `original`에 같은 문장을 넣고 `draft`와 �
 
 근거
 - 명령 형식: 이 환경의 `claude mcp add --help` 출력 (Claude Code 2.1.337, 확인됨). `--transport http`, `--header`(`-H`) 옵션이 있고, 도움말 예시는 `claude mcp add --transport http <이름> <URL> --header "Authorization: Bearer ..."` 형태다.
-- 레포 근거: `server/README.md`의 `claude mcp add --transport http model-policy http://127.0.0.1:8787/mcp` (헤더 없는 형태, 문서 작성 시점의 예시이며 실제 연결은 확인하지 않았다고 README에 적혀 있다).
+- 레포 근거: `server/README.md`의 `claude mcp add --transport http model-policy http://127.0.0.1:8787/mcp` (헤더 없는 형태, 문서 작성 시점의 예시이며 실제 연결은 확인하지 않았다고 README에 적혀 있다). README 예시의 이름은 `model-policy`이지만, 이 문서는 Codex와 같은 `model_policy`로 통일한다. 등록·확인·제거 명령 모두 같은 이름을 써야 한다.
 
 ### 5-1. 등록
 
 토큰 있음 모드:
 
 ```bash
-claude mcp add --transport http model-policy http://127.0.0.1:8787/mcp --header "Authorization: Bearer $REMOTE_HARNESS_PILOT_TOKEN"
+claude mcp add --transport http model_policy http://127.0.0.1:8787/mcp --header "Authorization: Bearer $REMOTE_HARNESS_PILOT_TOKEN"
 ```
 
 토큰 없음 모드: `--header ...` 부분을 빼고 등록한다.
@@ -205,7 +205,8 @@ claude mcp add --transport http model-policy http://127.0.0.1:8787/mcp --header 
 
 ### 5-2. 연결 확인
 
-- 터미널: `claude mcp list`에 `model-policy`가 나오고 연결 상태가 표시된다 (확인됨: `claude mcp --help`의 `list` 명령). 상태 표시 문구의 의미는 (공식 문서로 확인 필요).
+- 터미널: `claude mcp list`에 `model_policy`가 나오고 연결 상태가 표시된다 (확인됨: `claude mcp --help`의 `list` 명령). 상태 표시 문구의 의미는 (공식 문서로 확인 필요).
+- 등록 내용 확인: `claude mcp get model_policy` (확인됨: `claude mcp --help`의 `get` 명령).
 - Claude Code 세션 안: `/mcp` 명령으로 목록을 본다 (근거 없음, 공식 문서로 확인 필요).
 
 ### 5-3. 도구 2개 호출
@@ -338,10 +339,12 @@ Codex TUI 안에서 `/mcp`로 목록을 보는 방법은 (공식 문서로 확�
 ## 9. 정리
 
 1. 서버 종료: 서버를 띄운 터미널에서 Ctrl+C.
-2. Claude Code 설정 제거: `claude mcp remove model_policy`. `claude mcp list`에 `model-policy`가 없는지 확인한다.
-3. Codex 설정 제거: `codex mcp remove model_policy`. `~/.codex/config.toml`에 `[mcp_servers.model_policy]` 블록이 남지 않았는지 직접 본다.
-4. 토큰 폐기: `unset REMOTE_HARNESS_PILOT_TOKEN`. 이 값은 셸 변수로만 존재했고 서버에 저장되지 않으므로, 셸과 클라이언트 설정에서 지우면 폐기된다. 이 토큰은 다시 쓰지 않는다.
-5. 임시 정책 파일을 만들어 시험했다면 그 파일을 삭제한다.
+2. Claude Code 설정 제거: `claude mcp remove model_policy`.
+3. Claude Code 제거 확인: `claude mcp list`와 `claude mcp get model_policy`에 `model_policy`가 나오지 않아야 한다. 아직 나오면 제거가 실패한 것이므로 토큰을 폐기하지 않고 제거를 다시 한다.
+4. Codex 설정 제거: `codex mcp remove model_policy`.
+5. Codex 제거 확인: `codex mcp list`와 `codex mcp get model_policy`에 `model_policy`가 나오지 않아야 한다. 그리고 `~/.codex/config.toml`에 `[mcp_servers.model_policy]` 블록이 남지 않았는지 직접 본다.
+6. 토큰 폐기: 2~5단계의 확인이 모두 끝난 뒤에만 토큰을 폐기된 것으로 본다. `unset REMOTE_HARNESS_PILOT_TOKEN`으로 셸 변수를 지우고, 이 토큰은 다시 쓰지 않는다. Claude Code는 `--header`로 넣은 값이 설정 파일에 평문으로 남을 수 있으므로(5-1 참고), 제거 확인 전에는 폐기로 보지 않는다.
+7. 임시 정책 파일을 만들어 시험했다면 그 파일을 삭제한다.
 
 ---
 
