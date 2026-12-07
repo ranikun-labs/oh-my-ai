@@ -710,11 +710,13 @@ export function runUsageSessionCommand(rest, { env = process.env, stdout, stderr
 
   if (json) {
     const byModel = summarizeUsage(records, { groupBy: "model" }).groups;
-    stdout.write(`${JSON.stringify({ ...summary, schema: SESSION_USAGE_SCHEMA, byModel }, null, 2)}\n`);
+    // 세션 id 는 출력하지 않는다(F1 블록과 같은 노출 기준). 세션 단위 records 에서 scope.sessionId 만 뺀다.
+    const safeRecords = summary.records.map((record) => ({ ...record, scope: { ...record.scope, sessionId: null } }));
+    stdout.write(`${JSON.stringify({ ...summary, records: safeRecords, schema: SESSION_USAGE_SCHEMA, byModel }, null, 2)}\n`);
   } else if (f1) {
     stdout.write(claudeSessionUsageF1Block(summary));
   } else {
-    stdout.write(`세션 ${sessionId} (메인 + 하위 에이전트)\n${claudeSessionUsageF1Block(summary)}`);
+    stdout.write(`세션 기준 (메인 + 하위 에이전트)\n${claudeSessionUsageF1Block(summary)}`);
   }
   return 0;
 }
