@@ -1,0 +1,52 @@
+name: Rules snapshot owner approval (pull_request)
+
+# 목적: 기존 pull_request_target 워크플로(rules-snapshot-owner-approval.yml)는 저장소/조직 설정 때문에
+# job 시작 전에 startup_failure로 끝난다(RPL-335). 같은 검사를 일반 pull_request 트리거로 실제 실행해
+# 보호 규칙 파일 변경에 Owner 승인이 없으면 PR에서 바로 빨갛게 보이도록 하는 추가(additive) 워크플로다.
+# 기존 워크플로·검사 스크립트는 건드리지 않는다.
+#
+# 한계(중요): pull_request / pull_request_review 이벤트는 워크플로 파일을 PR head에서 가져온다.
+# 따라서 이 파일을 고치는 PR은 자기 검사를 바꿀 수 있다. 이 검사는 "조기 신호"일 뿐이며,
+# 진짜 게이트는 병합 직전 base 브랜치(master)의 신뢰된 평가기를 실행하는 재평가
+# (instructions/harness.md, "Git / GitHub 작업 원칙", 옵션 b)다.
+#
+# 보안: 체크아웃은 항상 base 커밋(github.event.pull_request.base.sha)이고, 스크립트도 base 것만 실행한다.
+# PR head 코드는 체크아웃·실행하지 않는다. 스크립트는 GitHub API로 PR 메타데이터만 읽는다.
+# 권한은 읽기 전용이다. persist-credentials: false.
+#
+# pull_request_review(submitted, dismissed)를 두어 Owner 승인·철회 직후 검사가 자동 갱신된다.
+# Owner 설정: 저장소 변수 RULES_OWNER_LOGINS(쉼표 구분 로그인). 비어 있으면 fail-closed.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  rules-snapshot-owner-approval-pr:
+    name: rules-snapshot-owner-approval-pr
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout BASE commit (never PR head)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run offline approval-gate self-test (base copy)
+        run: node scripts/test-rules-snapshot-approval.mjs
+      - name: Check Owner approval for protected rule files
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RULES_OWNER_LOGINS: ${{ vars.RULES_OWNER_LOGINS }}
+        run: node scripts/ci/check-rules-snapshot-approval.mjs
