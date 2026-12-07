@@ -11,41 +11,70 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const SCRIPT = path.resolve(here, "..", "server", "deploy", "lambda-pilot.sh");
+const ROOT = path.resolve(here, "..");
+const SCRIPT = path.join(ROOT, "server", "deploy", "lambda-pilot.sh");
 const NAME = "ranikun-remote-harness-pilot";
+const REGION = "ap-northeast-2";
+const ROLE = `${NAME}-${REGION}-exec`;
+const BUDGET_LOW = `${NAME}-${REGION}-budget-low`;
+const BUDGET_HIGH = `${NAME}-${REGION}-budget-high`;
 const ACCOUNT = "123456789012"; // 시험용 예시 계정 ID
 const TOKEN = "TESTTOKEN-existing-0123456789abcdef";
 const NEW_TOKEN = "TESTTOKEN-new-fedcba9876543210";
 const EMAIL = "pilot-alert@example.invalid";
 
-// 가짜 aws: 인자 줄을 기록하고, 상태는 $FAKE_STATE 파일로 흉내 낸다. 환경변수 값 응답은 실제 AWS처럼 토큰을 돌려준다.
+// 가짜 aws. 호출 줄을 기록하고, 상태는 $FAKE_STATE 아래 표식 파일로 흉내 낸다.
+// 주의: 이 문자열은 JS 템플릿이므로 중괄호와 백틱을 쓰지 않는다.
 const FAKE_AWS = `#!/usr/bin/env bash
 S="$FAKE_STATE"
 echo "CALL $*" >> "$FAKE_LOG"
 for a in "$@"; do
   case "$a" in
     file://*)
-      f="\${a#file://}"
+      f=$(printf '%s' "$a" | sed 's|^file://||')
       if [ -f "$f" ]; then
         echo "FILE $(basename "$f") $(stat -c %a "$f")" >> "$FAKE_LOG"
-        if grep -q REMOTE_HARNESS_PILOT_TOKEN "$f"; then echo "ENV_HAS_TOKEN" >> "$FAKE_LOG"; fi
+        if grep -q REMOTE_HARNESS_PILOT_TOKEN "$f"; then echo ENV_HAS_TOKEN >> "$FAKE_LOG"; fi
       fi ;;
   esac
 done
-fail() { echo "$1" >&2; exit 254; }
-while [ "$1" = "--profile" ] || [ "$1" = "--region" ]; do shift 2; done
+REG=""
+while [ "$1" = "--profile" ] || [ "$1" = "--region" ]; do
+  if [ "$1" = "--region" ]; then REG="$2"; fi
+  shift 2
+done
 SVC="$1"; SUB="$2"
-if [ "\${FAKE_FAIL_CMD:-}" = "$SUB" ]; then echo "InjectedFailure" >&2; exit 1; fi
-fn_exists() { [ "\${FAKE_FN_EXISTS:-0}" = 1 ] || [ -f "$S/fn" ]; }
+fail() { echo "$1" >&2; exit 254; }
+if [ -n "$FAKE_ERROR_ON" ] && [ "$SVC:$SUB" = "$FAKE_ERROR_ON" ]; then echo "$FAKE_ERROR_TEXT" >&2; exit 254; fi
+if [ -n "$FAKE_FAIL_CMD" ] && [ "$SUB" = "$FAKE_FAIL_CMD" ]; then echo InjectedFailure >&2; exit 1; fi
+SID=""; BN=""; prev=""
+for a in "$@"; do
+  if [ "$prev" = "--statement-id" ]; then SID="$a"; fi
+  if [ "$prev" = "--budget-name" ]; then BN="$a"; fi
+  prev="$a"
+done
+fn_exists() {
+  if [ -n "$FAKE_FN_REGION" ] && [ "$REG" != "$FAKE_FN_REGION" ]; then return 1; fi
+  if [ -f "$S/fn_deleted" ]; then return 1; fi
+  if [ "$FAKE_FN_EXISTS" = "1" ] || [ -f "$S/fn" ]; then return 0; fi
+  return 1
+}
+if [ "$SVC" = sts ]; then echo "$FAKE_ACCOUNT"; exit 0; fi
 case "$SVC" in
-  sts) echo "$FAKE_ACCOUNT" ;;
   iam)
     case "$SUB" in
       get-role)
-        if [ -f "$S/role" ]; then
-          case "$*" in *Role.Arn*) echo "arn:aws:iam::123456789012:role/$NAME-exec" ;; esac
-        else fail "NoSuchEntity"; fi ;;
+        if [ ! -f "$S/role" ]; then fail NoSuchEntity; fi
+        case "$*" in *Role.Arn*) echo "arn:aws:iam::123456789012:role/x" ;; esac ;;
       create-role) touch "$S/role" ;;
+      list-role-tags)
+        case "$*" in
+          *ManagedBy*) echo "$FAKE_TAG_MANAGED" ;;
+          *) echo "$FAKE_TAG_PROJECT" ;;
+        esac ;;
+      list-role-policies) if [ -f "$S/rolepolicy" ]; then echo logs-write; else echo None; fi ;;
+      put-role-policy) touch "$S/rolepolicy" ;;
+      delete-role-policy) rm -f "$S/rolepolicy" ;;
       delete-role) rm -f "$S/role" ;;
     esac ;;
   logs)
@@ -53,39 +82,60 @@ case "$SVC" in
       describe-log-groups) if [ -f "$S/lg" ]; then echo "/aws/lambda/$NAME"; fi ;;
       create-log-group) touch "$S/lg" ;;
       delete-log-group) rm -f "$S/lg" ;;
+      put-retention-policy) : ;;
+      list-tags-for-resource)
+        case "$*" in
+          *tags.ManagedBy*) echo "$FAKE_TAG_MANAGED" ;;
+          *) echo "$FAKE_TAG_PROJECT" ;;
+        esac ;;
     esac ;;
   lambda)
     case "$SUB" in
       get-function-configuration)
-        fn_exists || fail "ResourceNotFoundException"
+        if ! fn_exists; then fail ResourceNotFoundException; fi
         case "$*" in
           *Environment.Variables.REMOTE_HARNESS_PILOT_TOKEN*) echo "$FAKE_TOKEN" ;;
           *Environment.Variables.REMOTE_HARNESS_ALLOWED_HOSTS*) echo "$FAKE_HOSTS" ;;
           *FunctionArn*) echo "arn:aws:lambda:ap-northeast-2:123456789012:function:$NAME" ;;
           *--query*) echo "Active Successful nodejs22.x arm64 256 10 src/lambda.handler" ;;
-          *) echo "{\\"Environment\\":{\\"Variables\\":{\\"REMOTE_HARNESS_PILOT_TOKEN\\":\\"$FAKE_TOKEN\\"}}}" ;;
+          *) echo '{"Environment":{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"'"$FAKE_TOKEN"'"}}}' ;;
         esac ;;
       create-function)
         touch "$S/fn"
-        echo "{\\"Environment\\":{\\"Variables\\":{\\"REMOTE_HARNESS_PILOT_TOKEN\\":\\"$FAKE_NEW_TOKEN\\"}}}" ;;
+        echo '{"Environment":{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"'"$FAKE_NEW_TOKEN"'"}}}' ;;
       update-function-code|update-function-configuration)
-        echo "{\\"Environment\\":{\\"Variables\\":{\\"REMOTE_HARNESS_PILOT_TOKEN\\":\\"$FAKE_NEW_TOKEN\\"}}}" ;;
-      put-function-concurrency) echo "\${@: -1}" > "$S/conc" ;;
+        echo '{"Environment":{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"'"$FAKE_NEW_TOKEN"'"}}}' ;;
+      list-tags)
+        case "$*" in
+          *Tags.ManagedBy*) echo "$FAKE_TAG_MANAGED" ;;
+          *) echo "$FAKE_TAG_PROJECT" ;;
+        esac ;;
+      put-function-concurrency)
+        for last in "$@"; do :; done
+        echo "$last" > "$S/conc" ;;
       get-function-concurrency) if [ -f "$S/conc" ]; then cat "$S/conc"; else echo None; fi ;;
+      wait) : ;;
       get-function-url-config)
-        [ -f "$S/url" ] || fail "ResourceNotFoundException"
+        if [ ! -f "$S/url" ]; then fail ResourceNotFoundException; fi
         echo "https://abc123.lambda-url.ap-northeast-2.on.aws/" ;;
-      create-function-url-config) touch "$S/url"; echo "{}" ;;
+      create-function-url-config) touch "$S/url"; echo '{}' ;;
       delete-function-url-config) rm -f "$S/url" ;;
       add-permission)
-        if [ -f "$S/perm" ]; then echo "ResourceConflictException" >&2; exit 254; fi
-        touch "$S/perm" ;;
-      remove-permission) rm -f "$S/perm" ;;
-      delete-function) rm -f "$S/fn" ;;
+        if [ -f "$S/perm-$SID" ]; then echo ResourceConflictException >&2; exit 254; fi
+        touch "$S/perm-$SID" ;;
+      remove-permission)
+        if [ ! -f "$S/perm-$SID" ]; then fail ResourceNotFoundException; fi
+        rm -f "$S/perm-$SID" ;;
+      delete-function)
+        if [ "$FAKE_NO_DELETE" != "1" ]; then touch "$S/fn_deleted"; fi ;;
     esac ;;
   budgets)
     case "$SUB" in
-      describe-budget) fail "NotFoundException" ;;
+      describe-budget)
+        if [ ! -f "$S/budget-$BN" ]; then fail NotFoundException; fi
+        case "$*" in *CostFilters*) echo "$FAKE_BUDGET_FILTER" ;; esac ;;
+      create-budget|update-budget) touch "$S/budget-$FAKE_BUDGET_NAME_LOW" "$S/budget-$FAKE_BUDGET_NAME_HIGH" ;;
+      delete-budget) rm -f "$S/budget-$BN" ;;
     esac ;;
   *) echo "unknown service $SVC" >&2; exit 2 ;;
 esac
@@ -97,12 +147,16 @@ echo "NPM $*" >> "$FAKE_LOG"
 mkdir -p node_modules/@modelcontextprotocol/sdk
 `;
 
-// 출력 파일 경로는 첫 번째 옵션이 아닌 인자다 (zip -qr -X <out> server scripts).
+// 출력 파일은 첫 번째 옵션이 아닌 인자다 (zip -qr -X <out> server scripts contracts).
+// 묶인 파일 목록을 기록해 추적 파일 여부를 시험할 수 있게 한다.
 const FAKE_ZIP = `#!/usr/bin/env bash
 echo "ZIP $*" >> "$FAKE_LOG"
+out=""
 for a in "$@"; do
-  case "$a" in -*) ;; *) echo fake-zip > "$a"; break ;; esac
+  case "$a" in -*) ;; *) if [ -z "$out" ]; then out="$a"; fi ;; esac
 done
+echo fake-zip > "$out"
+find . -type f | sed 's|^\\./||' | while read -r f; do echo "ZIPFILE $f" >> "$FAKE_LOG"; done
 `;
 
 const FAKE_OPENSSL = `#!/usr/bin/env bash
@@ -122,7 +176,12 @@ function setup() {
   return { dir, bin, state, log: path.join(dir, "calls.log") };
 }
 
-function run(ctx, args, { account = ACCOUNT, fnExists = 0, stdin = "", extraEnv = {} } = {}) {
+/** 상태 표식 파일을 만든다. 예: seed(ctx, ["fn", "role"]) */
+function seed(ctx, marks) {
+  for (const mark of marks) fs.writeFileSync(path.join(ctx.state, mark), "");
+}
+
+function run(ctx, args, { account = ACCOUNT, fnExists = 0, stdin = "", extraEnv = {}, script = SCRIPT } = {}) {
   const env = {
     PATH: `${ctx.bin}:${process.env.PATH}`,
     HOME: ctx.dir,
@@ -134,13 +193,29 @@ function run(ctx, args, { account = ACCOUNT, fnExists = 0, stdin = "", extraEnv 
     FAKE_NEW_TOKEN: NEW_TOKEN,
     FAKE_HOSTS: "abc123.lambda-url.ap-northeast-2.on.aws",
     FAKE_FN_EXISTS: String(fnExists),
+    FAKE_TAG_PROJECT: "remote-harness-pilot",
+    FAKE_TAG_MANAGED: "script",
+    FAKE_BUDGET_FILTER: "user:Project$remote-harness-pilot",
+    FAKE_BUDGET_NAME_LOW: BUDGET_LOW,
+    FAKE_BUDGET_NAME_HIGH: BUDGET_HIGH,
+    FAKE_FN_REGION: "",
+    FAKE_ERROR_ON: "",
+    FAKE_ERROR_TEXT: "",
+    FAKE_FAIL_CMD: "",
+    FAKE_NO_DELETE: "0",
     LAMBDA_PILOT_SKIP_SMOKE: "1",
     LAMBDA_PILOT_RETRY_SLEEP: "0",
     ...extraEnv,
   };
-  const result = spawnSync("bash", [SCRIPT, ...args], { env, input: stdin, encoding: "utf8" });
+  const result = spawnSync("bash", [script, ...args], { env, input: stdin, encoding: "utf8" });
   const calls = fs.existsSync(ctx.log) ? fs.readFileSync(ctx.log, "utf8") : "";
   return { status: result.status, stdout: result.stdout, stderr: result.stderr, calls };
+}
+
+const deleteCalls = /CALL .* (delete-function|delete-role|delete-log-group|delete-budget|delete-function-url-config|remove-permission)/;
+
+function stateFile(ctx, mark) {
+  return path.join(ctx.state, mark);
 }
 
 test("계정이 다르면 중단하고 변경 호출을 하지 않는다", () => {
@@ -151,25 +226,29 @@ test("계정이 다르면 중단하고 변경 호출을 하지 않는다", () =>
   assert.doesNotMatch(r.calls, /put-function-concurrency/);
 });
 
-test("stop은 동시 실행을 0으로, resume은 2로 바꾼다", () => {
+test("stop은 동시 실행을 0으로, resume은 2로 바꾸고 값을 다시 확인한다", () => {
   const ctx = setup();
   const stop = run(ctx, ["stop", "--account", ACCOUNT], { fnExists: 1 });
   assert.equal(stop.status, 0, stop.stderr);
   assert.match(stop.calls, /put-function-concurrency .*--reserved-concurrent-executions 0/);
-  assert.equal(fs.readFileSync(path.join(ctx.state, "conc"), "utf8").trim(), "0");
+  assert.equal(fs.readFileSync(stateFile(ctx, "conc"), "utf8").trim(), "0");
   const resume = run(ctx, ["resume", "--account", ACCOUNT], { fnExists: 1 });
   assert.equal(resume.status, 0, resume.stderr);
-  assert.equal(fs.readFileSync(path.join(ctx.state, "conc"), "utf8").trim(), "2");
+  assert.equal(fs.readFileSync(stateFile(ctx, "conc"), "utf8").trim(), "2");
 });
 
-test("destroy는 확인 문구 없이 실행되지 않고, --yes면 삭제한다", () => {
+test("destroy는 확인 문구 없이 실행되지 않고, --yes면 함수를 지운 뒤 역할을 지운다", () => {
   const ctx = setup();
+  seed(ctx, ["role", "lg", "rolepolicy", `budget-${BUDGET_LOW}`, `budget-${BUDGET_HIGH}`]);
   const refused = run(ctx, ["destroy", "--account", ACCOUNT], { fnExists: 1, stdin: "" });
   assert.notEqual(refused.status, 0);
-  assert.doesNotMatch(refused.calls, /delete-function|delete-log-group|delete-role/);
+  assert.doesNotMatch(refused.calls, /delete-function|delete-role|delete-log-group|delete-budget/);
   const yes = run(ctx, ["destroy", "--account", ACCOUNT, "--yes"], { fnExists: 1 });
   assert.equal(yes.status, 0, yes.stderr);
-  assert.match(yes.calls, /lambda delete-function/);
+  const fnAt = yes.calls.indexOf("lambda delete-function");
+  const roleAt = yes.calls.indexOf("iam delete-role --");
+  assert.ok(fnAt >= 0 && roleAt > fnAt, "함수 삭제 확인 뒤에 역할을 지운다");
+  assert.match(yes.stderr, /함수 삭제 확인/);
 });
 
 test("Budgets 이메일이 없으면 Budgets 단계를 건너뛰고 경고한다", () => {
@@ -191,7 +270,6 @@ test("새 배포: 토큰은 stdout·stderr·호출 인자 어디에도 나오지
   assert.match(r.calls, /FILE env\.json 600/);
   assert.match(r.calls, /ENV_HAS_TOKEN/);
   assert.doesNotMatch(r.stdout + r.stderr, new RegExp(EMAIL));
-  // Budgets는 Owner가 정한 이메일로만 만들고, 비용 호출은 us-east-1 Budgets 리전을 쓴다.
   assert.match(r.calls, /--region us-east-1 budgets create-budget/);
   assert.match(r.calls, /FILE notif-.*\.json 600/);
 });
@@ -202,7 +280,7 @@ test("재배포: 함수가 있으면 create 대신 update를 쓰고 기존 토�
   assert.equal(r.status, 0, r.stderr);
   assert.doesNotMatch(r.calls, /lambda create-function /);
   assert.match(r.calls, /update-function-code/);
-  assert.doesNotMatch(r.calls, /OPENSSL/); // 새 토큰을 만들지 않았다
+  assert.doesNotMatch(r.calls, /OPENSSL/);
   assert.match(r.calls, /ENV_HAS_TOKEN/);
   for (const text of [r.stdout, r.stderr, r.calls]) {
     assert.equal(text.includes(TOKEN), false);
@@ -222,22 +300,202 @@ test("fetch-token은 stdout에 쓰지 않고 600 파일에 토큰을 쓴다", ()
 
 test("배포 중간 실패 시 이번 실행에서 만든 리소스 목록을 보여주고 토큰은 노출하지 않는다", () => {
   const ctx = setup();
-  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 0, extraEnv: { FAKE_FAIL_CMD: "put-function-concurrency" } });
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { extraEnv: { FAKE_FAIL_CMD: "put-function-concurrency" } });
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /이번 실행에서 만든 리소스/);
   assert.match(r.stderr, /Lambda 함수/);
   assert.equal(r.stderr.includes(NEW_TOKEN), false);
 });
 
-test("잘못된 Budgets 이메일이면 배포 호출 전에 중단한다", () => {
+test("잘못된 Budgets 이메일이면 AWS를 한 번도 부르지 않고 시작 직후 중단한다", () => {
   const ctx = setup();
-  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--budget-email", "not-an-email"]);
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--budget-email", "a b@x.invalid"]);
   assert.notEqual(r.status, 0);
-  assert.doesNotMatch(r.calls, /lambda create-function/);
+  assert.equal(r.calls, "");
 });
 
 test("스크립트에 xtrace(set -x)가 없다", () => {
   const text = fs.readFileSync(SCRIPT, "utf8");
   assert.doesNotMatch(text, /^\s*set -[a-z]*x/m);
   assert.doesNotMatch(text, /xtrace/);
+});
+
+// ---- F1: 찾을 수 없음과 그 밖의 오류 구분, 리전 확인 ----
+
+test("F1 FAIL→PASS: 권한 오류(AccessDenied)면 destroy가 중단하고 역할·로그·Budgets를 건드리지 않는다", () => {
+  const ctx = setup();
+  seed(ctx, ["role", "lg", "rolepolicy", `budget-${BUDGET_LOW}`, `budget-${BUDGET_HIGH}`]);
+  const r = run(ctx, ["destroy", "--account", ACCOUNT, "--yes"], {
+    fnExists: 1,
+    extraEnv: { FAKE_ERROR_ON: "lambda:get-function-configuration", FAKE_ERROR_TEXT: "AccessDeniedException: not authorized" },
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /찾을 수 없음이 아닌 오류/);
+  assert.doesNotMatch(r.calls, deleteCalls);
+});
+
+test("F1 FAIL→PASS: 다른 리전이면(함수 없음) destroy가 0이 아닌 값으로 끝나고 역할·Budgets를 지우지 않는다", () => {
+  const ctx = setup();
+  seed(ctx, ["role", "lg", `budget-${BUDGET_LOW}`]);
+  const r = run(ctx, ["destroy", "--account", ACCOUNT, "--yes"], {
+    fnExists: 1,
+    extraEnv: { FAKE_FN_REGION: "us-east-1" },
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /리전을 확인하세요/);
+  assert.doesNotMatch(r.calls, deleteCalls);
+});
+
+test("F1 FAIL→PASS: 함수 삭제 뒤에도 보이면 역할·로그 그룹·Budgets를 지우지 않는다", () => {
+  const ctx = setup();
+  seed(ctx, ["role", "lg", `budget-${BUDGET_LOW}`]);
+  const r = run(ctx, ["destroy", "--account", ACCOUNT, "--yes"], {
+    fnExists: 1,
+    extraEnv: { FAKE_NO_DELETE: "1" },
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /함수 삭제 후에도 남아 있습니다/);
+  assert.doesNotMatch(r.calls, /delete-role|delete-log-group|delete-budget/);
+});
+
+test("F1: delete-url도 함수가 없는 리전이면 0이 아닌 값으로 끝나고 아무것도 지우지 않는다", () => {
+  const ctx = setup();
+  seed(ctx, ["url"]);
+  const r = run(ctx, ["delete-url", "--account", ACCOUNT], { fnExists: 1, extraEnv: { FAKE_FN_REGION: "us-east-1" } });
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, deleteCalls);
+});
+
+// ---- F2: 소유 태그와 필터 확인 ----
+
+test("F2 FAIL→PASS: 함수 소유 태그가 다르면 deploy가 update·역할 생성 전에 중단한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], {
+    fnExists: 1,
+    extraEnv: { FAKE_TAG_PROJECT: "someone-else" },
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /건드리지 않았습니다/);
+  assert.doesNotMatch(r.calls, /update-function-code|update-function-configuration|create-role|put-role-policy|create-function/);
+});
+
+test("F2 FAIL→PASS: 함수 소유 태그가 다르면 destroy가 아무것도 지우지 않는다", () => {
+  const ctx = setup();
+  seed(ctx, ["role", "lg"]);
+  const r = run(ctx, ["destroy", "--account", ACCOUNT, "--yes"], {
+    fnExists: 1,
+    extraEnv: { FAKE_TAG_MANAGED: "manual" },
+  });
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, deleteCalls);
+});
+
+test("F2 FAIL→PASS: 역할 소유 태그가 없으면 deploy가 역할 정책을 덮어쓰지 않는다", () => {
+  const ctx = setup();
+  seed(ctx, ["role"]);
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 0, extraEnv: { FAKE_TAG_PROJECT: "" } });
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, /put-role-policy|create-function /);
+});
+
+test("F2 FAIL→PASS: Budgets 필터가 다르면 deploy가 update·create를 호출하지 않는다", () => {
+  const ctx = setup();
+  seed(ctx, [`budget-${BUDGET_LOW}`, `budget-${BUDGET_HIGH}`]);
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--budget-email", EMAIL], {
+    extraEnv: { FAKE_BUDGET_FILTER: "user:Project$someone-else" },
+  });
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, /update-budget|create-budget/);
+});
+
+test("F2 FAIL→PASS: Budgets 필터가 다르면 destroy가 Budgets를 지우지 않는다", () => {
+  const ctx = setup();
+  seed(ctx, ["role", `budget-${BUDGET_LOW}`]);
+  const r = run(ctx, ["destroy", "--account", ACCOUNT, "--yes"], {
+    fnExists: 1,
+    extraEnv: { FAKE_BUDGET_FILTER: "user:Project$someone-else" },
+  });
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, /delete-budget|delete-role|delete-function /);
+});
+
+// ---- M1: 조회 오류를 삼키지 않는다 ----
+
+test("M1 FAIL→PASS: status에서 환경변수 조회가 실패하면 '없음'이 아니라 오류로 끝난다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["status", "--account", ACCOUNT], {
+    fnExists: 1,
+    extraEnv: { FAKE_ERROR_ON: "lambda:get-function-configuration", FAKE_ERROR_TEXT: "ThrottlingException: rate exceeded" },
+  });
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.stdout + r.stderr, /함수: 없음/);
+});
+
+// ---- M2: 공개 호출 권한 2개 ----
+
+test("M2: 배포는 공개 권한 2개(URL 호출, --invoked-via-function-url)를 추가하고, delete-url과 destroy는 둘 다 지운다", () => {
+  const ctx = setup();
+  const deployed = run(ctx, ["deploy", "--account", ACCOUNT]);
+  assert.equal(deployed.status, 0, deployed.stderr);
+  assert.match(deployed.calls, /add-permission .*--statement-id pilot-public-url .*--function-url-auth-type NONE/);
+  assert.match(deployed.calls, /add-permission .*--statement-id pilot-invoke-via-url .*--invoked-via-function-url/);
+
+  seed(ctx, ["url", "perm-pilot-public-url", "perm-pilot-invoke-via-url", "fn"]);
+  const urlOnly = run(ctx, ["delete-url", "--account", ACCOUNT], { fnExists: 1 });
+  assert.equal(urlOnly.status, 0, urlOnly.stderr);
+  assert.match(urlOnly.calls, /remove-permission .*--statement-id pilot-public-url/);
+  assert.match(urlOnly.calls, /remove-permission .*--statement-id pilot-invoke-via-url/);
+  assert.equal(fs.existsSync(stateFile(ctx, "perm-pilot-invoke-via-url")), false);
+});
+
+// ---- M3·M5: 패키지는 HEAD의 추적 파일만, 커밋되지 않은 입력이면 배포하지 않는다 ----
+
+test("M5: 패키지 입력에 추적되지 않은 파일이 있으면 배포하지 않고, 정상일 때 묶인 파일은 전부 추적 파일이다", () => {
+  const ctx = setup();
+  const repo = path.join(ctx.dir, "repo");
+  fs.mkdirSync(path.join(repo, "server", "deploy"), { recursive: true });
+  fs.mkdirSync(path.join(repo, "contracts"), { recursive: true });
+  fs.cpSync(path.join(ROOT, "server", "src"), path.join(repo, "server", "src"), { recursive: true });
+  fs.cpSync(path.join(ROOT, "scripts", "lib"), path.join(repo, "scripts", "lib"), { recursive: true });
+  for (const f of ["package.json", "package-lock.json"]) fs.copyFileSync(path.join(ROOT, "server", f), path.join(repo, "server", f));
+  for (const f of ["model-policy.schema.json", "tech-hive-check.schema.json"]) {
+    fs.copyFileSync(path.join(ROOT, "contracts", f), path.join(repo, "contracts", f));
+  }
+  const repoScript = path.join(repo, "server", "deploy", "lambda-pilot.sh");
+  fs.copyFileSync(SCRIPT, repoScript);
+
+  // 훅이 돌지 않도록 plumbing 명령으로 커밋을 만든다.
+  const git = (args, input) => spawnSync("git", args, { cwd: repo, encoding: "utf8", input });
+  const env = { GIT_AUTHOR_NAME: "fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
+  const commitAll = () => {
+    spawnSync("git", ["init", "-q"], { cwd: repo });
+    spawnSync("git", ["add", "-A", "server/src", "server/package.json", "server/package-lock.json", "scripts/lib", "contracts"], { cwd: repo });
+    const tree = spawnSync("git", ["write-tree"], { cwd: repo, encoding: "utf8" }).stdout.trim();
+    const commit = spawnSync("git", ["commit-tree", "-m", "fixture", tree], { cwd: repo, encoding: "utf8", env: { ...process.env, ...env } }).stdout.trim();
+    spawnSync("git", ["update-ref", "HEAD", commit], { cwd: repo });
+  };
+  commitAll();
+  assert.equal(git(["status", "--porcelain", "--", "server/src", "server/package.json", "server/package-lock.json", "scripts/lib", "contracts"]).stdout, "");
+
+  // 추적되지 않은 파일이 있으면 배포하지 않는다.
+  fs.writeFileSync(path.join(repo, "server", "src", "stray-untracked.mjs"), "export {};\n");
+  const dirty = run(ctx, ["deploy", "--account", ACCOUNT], { script: repoScript });
+  assert.notEqual(dirty.status, 0);
+  assert.match(dirty.stderr, /커밋되지 않은 변경이나 추적되지 않은 파일/);
+  assert.doesNotMatch(dirty.calls, /create-function|update-function-code/);
+
+  // 깨끗하면 배포하고, 패키지에 묶인 파일은 전부 추적 파일이다.
+  fs.rmSync(path.join(repo, "server", "src", "stray-untracked.mjs"));
+  const clean = run(ctx, ["deploy", "--account", ACCOUNT], { script: repoScript });
+  assert.equal(clean.status, 0, clean.stderr);
+  const tracked = new Set(git(["ls-files"]).stdout.split("\n").filter(Boolean));
+  const zipped = clean.calls
+    .split("\n")
+    .filter(line => line.startsWith("ZIPFILE "))
+    .map(line => line.slice("ZIPFILE ".length))
+    .filter(name => !name.startsWith("server/node_modules/"));
+  assert.ok(zipped.length > 0, "패키지 목록을 읽었다");
+  const untracked = zipped.filter(name => !tracked.has(name));
+  assert.deepEqual(untracked, [], "추적되지 않은 파일이 패키지에 없다");
+  assert.equal(zipped.some(name => name.includes("stray-untracked")), false);
 });

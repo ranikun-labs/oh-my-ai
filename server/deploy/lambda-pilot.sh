@@ -6,6 +6,13 @@
 # 계정·리전·프로필·이름은 옵션 또는 환경변수(LAMBDA_PILOT_ACCOUNT, LAMBDA_PILOT_REGION,
 # LAMBDA_PILOT_PROFILE, LAMBDA_PILOT_NAME)로 준다. 계정 ID는 저장소에 적지 않는다.
 #
+# 안전 규칙
+# - AWS 조회 오류는 "찾을 수 없음"(ResourceNotFound·NoSuchEntity·NotFound)일 때만 없음으로 본다. 그 밖의 오류는 중단한다.
+# - 기존 리소스는 소유 태그(Project=remote-harness-pilot, ManagedBy=script)가 맞을 때만 고치거나 지운다.
+#   배포·삭제는 바꾸기 전에 필요한 소유 확인을 전부 끝낸다.
+# - 역할·Budgets 이름에는 리전을 넣는다. 리전이 다른 배포가 서로의 정책을 덮어쓰지 않게 하기 위해서다.
+# - 패키지는 git HEAD에 있는 파일만 담는다. 패키지 입력에 커밋되지 않은 변경이 있으면 배포하지 않는다.
+#
 # 비밀 취급: 토큰은 Lambda 환경변수에만 있다. 이 스크립트는 토큰을 stdout·stderr·명령행 인자에 쓰지 않는다.
 # 환경변수 값은 umask 077 임시 파일(file://)로 AWS CLI에 넘기고, 종료 시 trap으로 지운다.
 # Lambda의 create/update 응답은 환경변수 값을 돌려주므로 그 출력은 버린다.
@@ -16,7 +23,8 @@ REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SERVER_DIR="$REPO_DIR/server"
 
 TAG_PROJECT="remote-harness-pilot"
-RESERVED_CONCURRENCY=2     # 동시 실행 상한. 비용 상한이 아니다 (런북 참고).
+TAG_MANAGED="script"
+RESERVED_CONCURRENCY=2     # 동시 실행 상한. 비용 상한이 아니다 (README 참고).
 LOG_RETENTION_DAYS=7
 FUNCTION_TIMEOUT=10        # 초. 근거: Tech Hive 검사 Worker 시간 제한 2초 + 콜드 스타트·직렬화 여유 (런북 §13)
 FUNCTION_MEMORY=256        # MB
@@ -24,8 +32,11 @@ RUNTIME="nodejs22.x"
 ARCHITECTURE="arm64"
 # 패키지 루트 기준. server/src/tools 가 ../../../scripts/lib 를 import하므로 zip 안에서도 같은 상대 위치를 유지한다.
 HANDLER="server/src/lambda.handler"
-PERMISSION_SID="pilot-public-url"
+PERMISSION_SID="pilot-public-url"          # lambda:InvokeFunctionUrl (FunctionUrlAuthType NONE)
+PERMISSION_SID_INVOKE="pilot-invoke-via-url" # lambda:InvokeFunction (--invoked-via-function-url)
 BUDGET_REGION="us-east-1"  # Budgets API 호출 리전 (실행 전 확인 필요: UNKNOWN)
+PACKAGE_PATHS=(server/src server/package.json server/package-lock.json scripts/lib \
+  contracts/model-policy.schema.json contracts/tech-hive-check.schema.json)
 
 # 옵션·환경 기본값
 ACCOUNT="${LAMBDA_PILOT_ACCOUNT:-}"
@@ -38,7 +49,7 @@ BUDGET_HIGH_USD="5"
 TOKEN_FILE="${HOME}/.config/remote-harness/pilot-token"
 ASSUME_YES=0
 
-# 실행 중 상태
+# 실행 중 상태 (set_names가 리전 포함 이름을 채운다)
 COMMAND=""
 TMP_DIR=""
 TOKEN_TMP=""
@@ -47,6 +58,8 @@ ENV_FILE=""
 ROLE=""
 ROLE_ARN=""
 LOG_GROUP=""
+BUDGET_LOW_NAME=""
+BUDGET_HIGH_NAME=""
 TOKEN=""
 CUR_HOSTS=""
 URL_HOST=""
@@ -59,11 +72,11 @@ usage() {
 
 명령
   deploy        배포 (여러 번 실행해도 같은 상태. 동시 실행을 2로 설정하므로 정지를 해제한다)
-  status        함수·URL·동시 실행·로그 보관·Budgets 상태 (토큰 값은 가린다)
+  status        함수·URL·동시 실행·로그 보관·역할·Budgets 상태 (토큰 값은 가린다)
   stop          긴급 정지: 동시 실행 0 (확인 없이 바로 실행)
   resume        정지 해제: 동시 실행 2
-  delete-url    Function URL과 공개 호출 권한 제거
-  destroy       함수·URL·역할·로그 그룹·Budgets 삭제 (확인 문구 또는 --yes 필요)
+  delete-url    Function URL과 공개 호출 권한 2개 제거
+  destroy       함수·URL·로그 그룹·역할·Budgets 삭제 (확인 문구 또는 --yes 필요)
   fetch-token   Lambda 환경변수의 토큰을 로컬 파일에 쓴다 (stdout에는 아무것도 쓰지 않는다)
 
 옵션
@@ -121,6 +134,33 @@ aws_budgets() {
   fi
 }
 
+# 조회 실행. 성공하면 결과를 stdout으로 낸다.
+# 반환 3: 찾을 수 없음(ResourceNotFound·NoSuchEntity·NotFound)만. 그 밖의 모든 오류는 즉시 중단한다.
+aws_probe() {
+  local err="$TMP_DIR/probe-err.txt" out rc=0
+  out="$("$@" 2>"$err")" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    printf '%s' "$out"
+    return 0
+  fi
+  if grep -Eq 'ResourceNotFoundException|NoSuchEntity|NotFoundException' "$err"; then
+    return 3
+  fi
+  cat "$err" >&2
+  die "AWS 조회가 실패했습니다 (찾을 수 없음이 아닌 오류). 권한·리전·네트워크를 확인하세요. 아무것도 바꾸지 않았습니다."
+}
+
+# 존재 확인: 0=있음, 1=없음. 그 밖의 오류는 aws_probe가 중단한다.
+exists_by() {
+  local rc=0
+  aws_probe "$@" >/dev/null || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    3) return 1 ;;
+    *) exit "$rc" ;;
+  esac
+}
+
 check_account() {
   local actual
   actual="$(aws_cli sts get-caller-identity --query Account --output text)" \
@@ -131,15 +171,68 @@ check_account() {
   log "계정 확인: 일치 (리전 $REGION)"
 }
 
-function_exists() {
-  aws_cli lambda get-function-configuration --function-name "$NAME" >/dev/null 2>&1
+function_exists() { exists_by aws_cli lambda get-function-configuration --function-name "$NAME" --query FunctionArn --output text; }
+url_exists() { exists_by aws_cli lambda get-function-url-config --function-name "$NAME" --query FunctionUrl --output text; }
+role_exists() { exists_by aws_cli iam get-role --role-name "$ROLE"; }
+budget_exists() { exists_by aws_budgets describe-budget --account-id "$ACCOUNT" --budget-name "$1"; }
+
+log_group_exists() {
+  local found
+  found="$(aws_probe aws_cli logs describe-log-groups --log-group-name-prefix "$LOG_GROUP" \
+    --query "logGroups[?logGroupName=='$LOG_GROUP'].logGroupName" --output text)"
+  [ -n "$found" ] && [ "$found" != "None" ]
 }
 
-# 함수 환경변수 한 개를 읽는다. 값은 호출한 쪽 변수로만 간다. 없으면 빈 문자열.
+# 소유 확인: 0=소유 태그 일치, 1=불일치. 조회 오류는 중단한다.
+function_owned() {
+  local arn p m
+  arn="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" --query FunctionArn --output text)" \
+    || die "함수 ARN을 읽지 못했습니다."
+  p="$(aws_probe aws_cli lambda list-tags --resource "$arn" --query Tags.Project --output text)" || die "함수 태그를 읽지 못했습니다."
+  m="$(aws_probe aws_cli lambda list-tags --resource "$arn" --query Tags.ManagedBy --output text)" || die "함수 태그를 읽지 못했습니다."
+  [ "$p" = "$TAG_PROJECT" ] && [ "$m" = "$TAG_MANAGED" ]
+}
+
+role_owned() {
+  local p m
+  p="$(aws_probe aws_cli iam list-role-tags --role-name "$ROLE" --query "Tags[?Key=='Project'].Value | [0]" --output text)" || die "역할 태그를 읽지 못했습니다."
+  m="$(aws_probe aws_cli iam list-role-tags --role-name "$ROLE" --query "Tags[?Key=='ManagedBy'].Value | [0]" --output text)" || die "역할 태그를 읽지 못했습니다."
+  [ "$p" = "$TAG_PROJECT" ] && [ "$m" = "$TAG_MANAGED" ]
+}
+
+log_group_owned() {
+  local arn p m
+  arn="arn:aws:logs:$REGION:$ACCOUNT:log-group:$LOG_GROUP"
+  p="$(aws_probe aws_cli logs list-tags-for-resource --resource-arn "$arn" --query tags.Project --output text)" || die "로그 그룹 태그를 읽지 못했습니다."
+  m="$(aws_probe aws_cli logs list-tags-for-resource --resource-arn "$arn" --query tags.ManagedBy --output text)" || die "로그 그룹 태그를 읽지 못했습니다."
+  [ "$p" = "$TAG_PROJECT" ] && [ "$m" = "$TAG_MANAGED" ]
+}
+
+# Budgets는 이름과 필터(TagKeyValue)가 모두 맞아야 소유로 본다.
+budget_owned() {
+  local filter
+  filter="$(aws_probe aws_budgets describe-budget --account-id "$ACCOUNT" --budget-name "$1" \
+    --query Budget.CostFilters.TagKeyValue --output text)" || die "Budgets 필터를 읽지 못했습니다."
+  case "$filter" in
+    *"user:Project\$$TAG_PROJECT"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+owned_fail() {
+  die "$1: 이 스크립트가 만든 리소스가 아닙니다 (소유 태그 또는 필터 불일치). 건드리지 않았습니다."
+}
+
+assert_function_owned() { function_owned || owned_fail "함수 $NAME"; }
+assert_role_owned() { role_owned || owned_fail "역할 $ROLE"; }
+assert_log_group_owned() { log_group_owned || owned_fail "로그 그룹 $LOG_GROUP"; }
+assert_budget_owned() { budget_owned "$1" || owned_fail "Budgets $1"; }
+
+# 함수 환경변수 한 개를 읽는다. 조회 오류는 중단한다 (토큰을 조용히 새로 만들지 않는다). 없으면 빈 문자열.
 existing_var() {
   local v
-  v="$(aws_cli lambda get-function-configuration --function-name "$NAME" \
-    --query "Environment.Variables.$1" --output text)"
+  v="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" \
+    --query "Environment.Variables.$1" --output text)" || die "함수 환경변수를 읽지 못했습니다 ($1). 중단합니다."
   if [ "$v" = "None" ]; then v=""; fi
   printf '%s' "$v"
 }
@@ -155,20 +248,26 @@ write_env_file() {
   )
 }
 
+# 패키지 입력에 커밋되지 않은 변경이나 추적되지 않은 파일이 있으면 배포하지 않는다 (패키지는 HEAD 기준).
+check_package_inputs_clean() {
+  local dirty
+  dirty="$(git -C "$REPO_DIR" status --porcelain -- "${PACKAGE_PATHS[@]}")" \
+    || die "git 상태를 확인하지 못했습니다. 저장소 안에서 실행하세요."
+  if [ -n "$dirty" ]; then
+    printf '%s\n' "$dirty" >&2
+    die "패키지 입력에 커밋되지 않은 변경이나 추적되지 않은 파일이 있어 배포하지 않습니다. 커밋하거나 치운 뒤 다시 실행하세요."
+  fi
+}
+
 build_package() {
   local stage="$TMP_DIR/stage"
   PKG_ZIP="$TMP_DIR/lambda.zip"
-  mkdir -p "$stage/server" "$stage/scripts"
-  cp -R "$SERVER_DIR/src" "$stage/server/src"
-  cp "$SERVER_DIR/package.json" "$SERVER_DIR/package-lock.json" "$stage/server/"
-  # server/src/tools 는 ../../../scripts/lib 를 import한다. 같은 상대 위치로 함께 넣는다.
-  cp -R "$REPO_DIR/scripts/lib" "$stage/scripts/lib"
-  # 도구 계약 스키마는 런타임에 ../../../contracts 로 읽는다. 없으면 도구 호출이 모두 500이 된다.
-  mkdir -p "$stage/contracts"
-  cp "$REPO_DIR/contracts/model-policy.schema.json" "$REPO_DIR/contracts/tech-hive-check.schema.json" "$stage/contracts/"
+  mkdir -p "$stage"
+  # 추적 중인 파일만 HEAD에서 꺼낸다. 작업 트리를 복사하지 않으므로 untracked 파일이 섞이지 않는다.
+  git -C "$REPO_DIR" archive --format=tar HEAD "${PACKAGE_PATHS[@]}" | tar -x -C "$stage"
   ( cd "$stage/server" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund >&2 )
   ( cd "$stage" && zip -qr -X "$PKG_ZIP" server scripts contracts )
-  log "패키지 생성 완료 (운영 의존성만 포함)"
+  log "패키지 생성 완료 (HEAD 기준, 운영 의존성만 포함)"
 }
 
 # 올리기 전에 같은 패키지로 핸들러를 한 번 돌린다. 모듈 누락·계약 파일 누락이면 배포하지 않는다.
@@ -215,36 +314,46 @@ SMOKE_JS
   log "패키지 실행 점검 통과 (tools/list, tech_hive_check_draft, model_policy)"
 }
 
+# 배포 전 소유 확인. 기존 리소스가 하나라도 남의 것이면 아무것도 만들거나 바꾸지 않는다.
+preflight_deploy_ownership() {
+  if function_exists; then assert_function_owned; fi
+  if role_exists; then assert_role_owned; fi
+  if log_group_exists; then assert_log_group_owned; fi
+  if [ -n "$BUDGET_EMAIL" ]; then
+    local b
+    for b in "$BUDGET_LOW_NAME" "$BUDGET_HIGH_NAME"; do
+      if budget_exists "$b"; then assert_budget_owned "$b"; fi
+    done
+  fi
+}
+
 ensure_role() {
   local trust="$TMP_DIR/trust.json" policy="$TMP_DIR/role-policy.json"
-  ROLE="$NAME-exec"
-  LOG_GROUP="/aws/lambda/$NAME"
   cat > "$trust" <<'EOF'
 {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}
 EOF
   cat > "$policy" <<EOF
 {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["logs:CreateLogStream","logs:PutLogEvents"],"Resource":"arn:aws:logs:$REGION:$ACCOUNT:log-group:$LOG_GROUP:*"}]}
 EOF
-  if aws_cli iam get-role --role-name "$ROLE" >/dev/null 2>&1; then
-    log "실행 역할 존재: $ROLE"
+  if role_exists; then
+    log "실행 역할 존재: $ROLE (소유 확인 통과)"
   else
     aws_cli iam create-role --role-name "$ROLE" --assume-role-policy-document "file://$trust" \
-      --tags "Key=Project,Value=$TAG_PROJECT" "Key=ManagedBy,Value=script" >/dev/null
+      --tags "Key=Project,Value=$TAG_PROJECT" "Key=ManagedBy,Value=$TAG_MANAGED" >/dev/null
     record "IAM 역할 $ROLE"
   fi
-  # 인라인 정책은 덮어쓰기라서 여러 번 실행해도 같은 결과다. 권한은 이 로그 그룹으로 한정한다.
+  # 인라인 정책은 덮어쓰기라서 여러 번 실행해도 같은 결과다. 역할 이름에 리전이 들어 있어 다른 리전과 섞이지 않는다.
   aws_cli iam put-role-policy --role-name "$ROLE" --policy-name logs-write \
     --policy-document "file://$policy" >/dev/null
   ROLE_ARN="$(aws_cli iam get-role --role-name "$ROLE" --query Role.Arn --output text)"
 }
 
 ensure_log_group() {
-  local found
-  found="$(aws_cli logs describe-log-groups --log-group-name-prefix "$LOG_GROUP" \
-    --query "logGroups[?logGroupName=='$LOG_GROUP'].logGroupName" --output text)"
-  if [ -z "$found" ] || [ "$found" = "None" ]; then
+  if log_group_exists; then
+    log "로그 그룹 존재: $LOG_GROUP (소유 확인 통과)"
+  else
     aws_cli logs create-log-group --log-group-name "$LOG_GROUP" \
-      --tags "Project=$TAG_PROJECT,ManagedBy=script"
+      --tags "Project=$TAG_PROJECT,ManagedBy=$TAG_MANAGED"
     record "로그 그룹 $LOG_GROUP"
   fi
   aws_cli logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$LOG_RETENTION_DAYS"
@@ -266,7 +375,7 @@ create_function() {
       --role "$ROLE_ARN" --runtime "$RUNTIME" --handler "$HANDLER" \
       --architectures "$ARCHITECTURE" --memory-size "$FUNCTION_MEMORY" --timeout "$FUNCTION_TIMEOUT" \
       --zip-file "fileb://$PKG_ZIP" --environment "file://$ENV_FILE" \
-      --tags "Project=$TAG_PROJECT,ManagedBy=script" >/dev/null 2>"$err"; do
+      --tags "Project=$TAG_PROJECT,ManagedBy=$TAG_MANAGED" >/dev/null 2>"$err"; do
     if grep -q "cannot be assumed" "$err" && [ "$attempt" -lt "$max" ]; then
       attempt=$((attempt + 1))
       sleep "$RETRY_SLEEP"
@@ -291,17 +400,18 @@ set_concurrency() {
 }
 
 read_concurrency() {
-  aws_cli lambda get-function-concurrency --function-name "$NAME" \
+  aws_probe aws_cli lambda get-function-concurrency --function-name "$NAME" \
     --query ReservedConcurrentExecutions --output text
 }
 
 ensure_url() {
-  if ! aws_cli lambda get-function-url-config --function-name "$NAME" >/dev/null 2>&1; then
+  if ! url_exists; then
     aws_cli lambda create-function-url-config --function-name "$NAME" --auth-type NONE >/dev/null
     record "Function URL"
   fi
   local url
-  url="$(aws_cli lambda get-function-url-config --function-name "$NAME" --query FunctionUrl --output text)"
+  url="$(aws_probe aws_cli lambda get-function-url-config --function-name "$NAME" --query FunctionUrl --output text)" \
+    || die "Function URL을 읽지 못했습니다."
   url="${url#https://}"
   url="${url%/}"
   case "$url" in
@@ -310,27 +420,40 @@ ensure_url() {
   URL_HOST="$url"
 }
 
-ensure_url_permission() {
-  local out
-  if out="$(aws_cli lambda add-permission --function-name "$NAME" --statement-id "$PERMISSION_SID" \
-      --action lambda:InvokeFunctionUrl --principal '*' --function-url-auth-type NONE 2>&1)"; then
-    record "공개 호출 권한 ($PERMISSION_SID)"
+# 공개 호출 권한 1개를 추가한다. 이미 있으면(ResourceConflictException) 그대로 둔다.
+add_permission_once() {
+  local sid="$1" out
+  shift
+  if out="$(aws_cli lambda add-permission --function-name "$NAME" --statement-id "$sid" "$@" 2>&1)"; then
+    record "공개 호출 권한 $sid"
   else
     case "$out" in
-      *ResourceConflictException*) ;; # 이미 있음
-      *) printf '%s\n' "$out" >&2; die "공개 호출 권한 추가 실패" ;;
+      *ResourceConflictException*) ;;
+      *) printf '%s\n' "$out" >&2; die "공개 호출 권한 추가 실패 ($sid)" ;;
     esac
   fi
 }
 
+ensure_url_permission() {
+  add_permission_once "$PERMISSION_SID" --action lambda:InvokeFunctionUrl --principal '*' --function-url-auth-type NONE
+  add_permission_once "$PERMISSION_SID_INVOKE" --action lambda:InvokeFunction --principal '*' --invoked-via-function-url
+}
+
+# 권한 1개를 지운다. 없으면(ResourceNotFound) 건너뛰고, 그 밖의 오류는 중단한다.
+remove_permission_if_any() {
+  local sid="$1" rc=0
+  aws_probe aws_cli lambda remove-permission --function-name "$NAME" --statement-id "$sid" >/dev/null || rc=$?
+  case "$rc" in
+    0) log "공개 호출 권한 삭제: $sid" ;;
+    3) log "공개 호출 권한 없음: $sid (건너뜀)" ;;
+    *) exit "$rc" ;;
+  esac
+}
+
+# 메일 형식을 리소스를 만들기 전에 검사한다 (시작 직후 validate_common에서 호출).
 validate_email() {
-  case "$1" in
-    *" "*|*@*.*) ;;
-    *) die "--budget-email 형식이 올바르지 않습니다." ;;
-  esac
-  case "$1" in
-    *@) die "--budget-email 형식이 올바르지 않습니다." ;;
-  esac
+  local re='^[^[:space:]"@]+@[^[:space:]"@]+\.[^[:space:]"@]+$'
+  [[ "$1" =~ $re ]] || die "--budget-email 형식이 올바르지 않습니다."
 }
 
 write_budget() {
@@ -343,7 +466,8 @@ write_budget() {
     printf '[{"Notification":{"NotificationType":"ACTUAL","ComparisonOperator":"GREATER_THAN","Threshold":100,"ThresholdType":"PERCENTAGE"},"Subscribers":[{"SubscriptionType":"EMAIL","Address":"%s"}]}]' \
       "$BUDGET_EMAIL" > "$notif_file"
   )
-  if aws_budgets describe-budget --account-id "$ACCOUNT" --budget-name "$budget_name" >/dev/null 2>&1; then
+  if budget_exists "$budget_name"; then
+    assert_budget_owned "$budget_name"
     aws_budgets update-budget --account-id "$ACCOUNT" --new-budget "file://$budget_file" >/dev/null
     log "Budgets 갱신: $budget_name (구독자 이메일은 바뀌지 않는다)"
   else
@@ -358,16 +482,17 @@ ensure_budgets() {
     warn "--budget-email이 없어 Budgets 비용 알림을 만들지 않았다. 지금 배포는 비용 알림 없이 돌아간다."
     return 0
   fi
-  write_budget "$NAME-budget-low" "$BUDGET_LOW_USD"
-  write_budget "$NAME-budget-high" "$BUDGET_HIGH_USD"
+  write_budget "$BUDGET_LOW_NAME" "$BUDGET_LOW_USD"
+  write_budget "$BUDGET_HIGH_NAME" "$BUDGET_HIGH_USD"
   warn "Budgets 태그 필터는 비용 할당 태그 'Project' 활성화가 있어야 동작한다 (Billing 콘솔에서 켜야 하고 반영까지 최대 24시간)."
 }
 
 print_deploy_summary() {
   local arn conc
-  arn="$(aws_cli lambda get-function-configuration --function-name "$NAME" --query FunctionArn --output text)"
+  arn="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" --query FunctionArn --output text)" \
+    || die "함수 ARN을 읽지 못했습니다."
   conc="$(read_concurrency)"
-  log "배포 결과"
+  log "배포 결과 (리전 $REGION)"
   log "  함수 ARN: $arn"
   log "  Function URL: https://$URL_HOST/"
   log "  동시 실행 상한(reserved): $conc"
@@ -377,10 +502,9 @@ print_deploy_summary() {
 
 cmd_deploy() {
   check_account
-  require_cmd aws zip npm node openssl
-  if [ -n "$BUDGET_EMAIL" ]; then validate_email "$BUDGET_EMAIL"; fi
-  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lambda-pilot.XXXXXX")"
-
+  require_cmd aws zip npm node openssl git tar
+  check_package_inputs_clean
+  preflight_deploy_ownership
   build_package
   smoke_check_package
   ensure_role
@@ -392,13 +516,11 @@ cmd_deploy() {
     exists=1
     TOKEN="$(existing_var REMOTE_HARNESS_PILOT_TOKEN)"
     CUR_HOSTS="$(existing_var REMOTE_HARNESS_ALLOWED_HOSTS)"
+    cur_host="$CUR_HOSTS"
   fi
   if [ -z "$TOKEN" ]; then
     TOKEN="$(openssl rand -hex 32)"
     log "새 토큰을 만들었다 (값은 출력하지 않는다)"
-  fi
-  if [ "$exists" -eq 1 ]; then
-    cur_host="$CUR_HOSTS"
   fi
 
   write_env_file "$cur_host"
@@ -426,38 +548,48 @@ cmd_deploy() {
 
 cmd_status() {
   check_account
-  local cfg conc url tok hosts retention budget
-  cfg="$(aws_cli lambda get-function-configuration --function-name "$NAME" \
-    --query '[State,LastUpdateStatus,Runtime,Architectures[0],MemorySize,Timeout,Handler]' --output text 2>/dev/null || true)"
-  if [ -z "$cfg" ] || [ "$cfg" = "None" ]; then
-    log "함수: 없음 ($NAME)"
-  else
-    log "함수: $NAME"
+  local cfg conc tok hosts retention b
+  if function_exists; then
+    cfg="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" \
+      --query '[State,LastUpdateStatus,Runtime,Architectures[0],MemorySize,Timeout,Handler]' --output text)" \
+      || die "함수 설정을 읽지 못했습니다."
+    log "함수: $NAME (리전 $REGION)"
     log "  상태·갱신 상태·런타임·아키텍처·메모리·timeout·핸들러: $cfg"
+    if function_owned; then log "  소유 태그: 일치"; else log "  소유 태그: 불일치 (이 스크립트 소유가 아님)"; fi
     tok="$(existing_var REMOTE_HARNESS_PILOT_TOKEN)"
     if [ -n "$tok" ]; then log "  토큰: 설정됨 (값은 가린다)"; else log "  토큰: 없음"; fi
     hosts="$(existing_var REMOTE_HARNESS_ALLOWED_HOSTS)"
     log "  허용 호스트: ${hosts:-없음}"
-    conc="$(read_concurrency 2>/dev/null || echo "조회 실패")"
-    log "  동시 실행 상한(reserved): ${conc:-없음}"
+    conc="$(read_concurrency)"
+    log "  동시 실행 상한(reserved): $conc"
+  else
+    log "함수: 없음 ($NAME, 리전 $REGION). 리전이 맞는지 확인하세요."
   fi
-  url="$(aws_cli lambda get-function-url-config --function-name "$NAME" --query FunctionUrl --output text 2>/dev/null || true)"
-  log "Function URL: ${url:-없음}"
-  retention="$(aws_cli logs describe-log-groups --log-group-name-prefix "/aws/lambda/$NAME" \
-    --query "logGroups[?logGroupName=='/aws/lambda/$NAME'].retentionInDays" --output text 2>/dev/null || true)"
-  log "로그 보관 기간(일): ${retention:-없음}"
-  for budget in "$NAME-budget-low" "$NAME-budget-high"; do
-    if aws_budgets describe-budget --account-id "$ACCOUNT" --budget-name "$budget" >/dev/null 2>&1; then
-      log "Budgets $budget: 있음"
-    else
-      log "Budgets $budget: 없음"
-    fi
+  if url_exists; then
+    local url_now
+    url_now="$(aws_probe aws_cli lambda get-function-url-config --function-name "$NAME" --query FunctionUrl --output text)" \
+      || die "Function URL을 읽지 못했습니다."
+    log "Function URL: $url_now"
+  else
+    log "Function URL: 없음"
+  fi
+  if log_group_exists; then
+    retention="$(aws_probe aws_cli logs describe-log-groups --log-group-name-prefix "$LOG_GROUP" \
+      --query "logGroups[?logGroupName=='$LOG_GROUP'].retentionInDays" --output text)"
+    log "로그 보관 기간(일): $retention"
+  else
+    log "로그 그룹: 없음"
+  fi
+  if role_exists; then log "실행 역할 $ROLE: 있음"; else log "실행 역할 $ROLE: 없음"; fi
+  for b in "$BUDGET_LOW_NAME" "$BUDGET_HIGH_NAME"; do
+    if budget_exists "$b"; then log "Budgets $b: 있음"; else log "Budgets $b: 없음"; fi
   done
 }
 
 cmd_stop() {
   check_account
-  function_exists || die "함수가 없습니다: $NAME"
+  function_exists || die "리전 $REGION에 함수 $NAME이(가) 없습니다. 리전을 확인하세요."
+  assert_function_owned
   set_concurrency 0
   local conc
   conc="$(read_concurrency)"
@@ -467,7 +599,8 @@ cmd_stop() {
 
 cmd_resume() {
   check_account
-  function_exists || die "함수가 없습니다: $NAME"
+  function_exists || die "리전 $REGION에 함수 $NAME이(가) 없습니다. 리전을 확인하세요."
+  assert_function_owned
   set_concurrency "$RESERVED_CONCURRENCY"
   local conc
   conc="$(read_concurrency)"
@@ -475,28 +608,31 @@ cmd_resume() {
   log "정지 해제 완료: 동시 실행 $RESERVED_CONCURRENCY"
 }
 
-delete_url_quietly() {
-  if aws_cli lambda get-function-url-config --function-name "$NAME" >/dev/null 2>&1; then
+# URL과 공개 권한 2개를 지운다. 호출 전에 함수 존재와 소유를 확인해야 한다.
+delete_url() {
+  if url_exists; then
     aws_cli lambda delete-function-url-config --function-name "$NAME" >/dev/null
     log "Function URL 삭제"
   else
     log "Function URL 없음 (건너뜀)"
   fi
-  if aws_cli lambda remove-permission --function-name "$NAME" --statement-id "$PERMISSION_SID" >/dev/null 2>&1; then
-    log "공개 호출 권한 삭제"
-  fi
+  remove_permission_if_any "$PERMISSION_SID"
+  remove_permission_if_any "$PERMISSION_SID_INVOKE"
+  if url_exists; then die "Function URL 삭제 후에도 남아 있습니다."; fi
 }
 
 cmd_delete_url() {
   check_account
-  delete_url_quietly
+  function_exists || die "리전 $REGION에 함수 $NAME이(가) 없습니다. 리전을 확인하세요. 아무것도 지우지 않았습니다."
+  assert_function_owned
+  delete_url
   log "URL 삭제 완료. 함수와 토큰은 남아 있다 (완전 삭제는 destroy)."
 }
 
 confirm_destroy() {
-  local expected="DESTROY $NAME" answer=""
+  local expected="DESTROY $NAME $REGION" answer=""
   if [ "$ASSUME_YES" -eq 1 ]; then return 0; fi
-  log "destroy는 함수·URL·실행 역할·로그 그룹(로그 포함)·Budgets를 지운다. 되돌릴 수 없다."
+  log "destroy는 함수·URL·로그 그룹(로그 포함)·실행 역할·Budgets를 지운다. 되돌릴 수 없다."
   log "계속하려면 다음 문구를 정확히 입력하세요: $expected"
   read -r answer || true
   [ "$answer" = "$expected" ] || die "확인 문구가 맞지 않아 중단했다. 아무것도 지우지 않았다."
@@ -504,41 +640,51 @@ confirm_destroy() {
 
 cmd_destroy() {
   check_account
+  function_exists || die "리전 $REGION에 함수 $NAME이(가) 없습니다. 리전을 확인하세요. 아무것도 지우지 않았습니다."
   confirm_destroy
-  ROLE="$NAME-exec"
-  LOG_GROUP="/aws/lambda/$NAME"
-  delete_url_quietly
-  if function_exists; then
-    aws_cli lambda delete-function --function-name "$NAME" >/dev/null
-    log "함수 삭제"
-  else
-    log "함수 없음 (건너뜀)"
-  fi
-  local found_group
-  found_group="$(aws_cli logs describe-log-groups --log-group-name-prefix "$LOG_GROUP" \
-    --query "logGroups[?logGroupName=='$LOG_GROUP'].logGroupName" --output text 2>/dev/null || true)"
-  if [ -n "$found_group" ] && [ "$found_group" != "None" ]; then
+  # 지우기 전에 소유를 전부 확인한다. 일부만 지워진 상태를 막는다.
+  assert_function_owned
+  if role_exists; then assert_role_owned; fi
+  if log_group_exists; then assert_log_group_owned; fi
+  local b
+  for b in "$BUDGET_LOW_NAME" "$BUDGET_HIGH_NAME"; do
+    if budget_exists "$b"; then assert_budget_owned "$b"; fi
+  done
+
+  delete_url
+  aws_cli lambda delete-function --function-name "$NAME" >/dev/null
+  if function_exists; then die "함수 삭제 후에도 남아 있습니다. 역할·로그 그룹·Budgets는 건드리지 않았습니다."; fi
+  log "함수 삭제 확인 (조회 시 없음)"
+
+  # 전역에 가까운 리소스(역할·Budgets)는 함수 삭제를 확인한 뒤에만 지운다.
+  if log_group_exists; then
     aws_cli logs delete-log-group --log-group-name "$LOG_GROUP"
     log "로그 그룹 삭제"
   fi
-  if aws_cli iam get-role --role-name "$ROLE" >/dev/null 2>&1; then
-    aws_cli iam delete-role-policy --role-name "$ROLE" --policy-name logs-write >/dev/null 2>&1 || true
-    aws_cli iam delete-role --role-name "$ROLE" >/dev/null
+  if role_exists; then
+    local policies
+    policies="$(aws_cli iam list-role-policies --role-name "$ROLE" --query PolicyNames --output text)"
+    case "$policies" in
+      *logs-write*) aws_cli iam delete-role-policy --role-name "$ROLE" --policy-name logs-write ;;
+    esac
+    aws_cli iam delete-role --role-name "$ROLE"
+    if role_exists; then die "역할 삭제 후에도 남아 있습니다."; fi
     log "실행 역할 삭제"
   fi
-  local budget
-  for budget in "$NAME-budget-low" "$NAME-budget-high"; do
-    if aws_budgets describe-budget --account-id "$ACCOUNT" --budget-name "$budget" >/dev/null 2>&1; then
-      aws_budgets delete-budget --account-id "$ACCOUNT" --budget-name "$budget"
-      log "Budgets 삭제: $budget"
+  for b in "$BUDGET_LOW_NAME" "$BUDGET_HIGH_NAME"; do
+    if budget_exists "$b"; then
+      aws_budgets delete-budget --account-id "$ACCOUNT" --budget-name "$b"
+      if budget_exists "$b"; then die "Budgets 삭제 후에도 남아 있습니다: $b"; fi
+      log "Budgets 삭제: $b"
     fi
   done
-  log "destroy 완료. status로 남은 것이 없는지 확인하세요."
+  log "destroy 완료 (리전 $REGION). status로 남은 것이 없는지 확인하세요."
 }
 
 cmd_fetch_token() {
   check_account
-  function_exists || die "함수가 없습니다. 먼저 deploy를 실행하세요."
+  function_exists || die "리전 $REGION에 함수 $NAME이(가) 없습니다. 먼저 deploy를 실행하세요."
+  assert_function_owned
   local token dir
   token="$(existing_var REMOTE_HARNESS_PILOT_TOKEN)"
   [ -n "$token" ] || die "함수에 토큰이 없습니다. deploy를 실행하세요."
@@ -579,13 +725,24 @@ parse_options() {
   done
 }
 
+# AWS를 부르기 전에 입력을 검사한다.
 validate_common() {
   [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || die "--account(또는 LAMBDA_PILOT_ACCOUNT)는 12자리 계정 ID여야 합니다."
   [[ "$REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || die "리전 형식이 올바르지 않습니다: $REGION"
   [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,39}$ ]] || die "--name은 영문·숫자·하이픈 40자 이내여야 합니다."
   [[ "$BUDGET_LOW_USD" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--budget-low는 금액(숫자)이어야 합니다."
   [[ "$BUDGET_HIGH_USD" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--budget-high는 금액(숫자)이어야 합니다."
+  if [ -n "$BUDGET_EMAIL" ]; then validate_email "$BUDGET_EMAIL"; fi
   require_cmd aws
+}
+
+# 리전을 넣은 이름. 역할과 Budgets가 리전끼리 서로 덮어쓰지 않게 한다.
+set_names() {
+  ROLE="$NAME-$REGION-exec"
+  LOG_GROUP="/aws/lambda/$NAME"
+  BUDGET_LOW_NAME="$NAME-$REGION-budget-low"
+  BUDGET_HIGH_NAME="$NAME-$REGION-budget-high"
+  [ "${#ROLE}" -le 64 ] || die "--name이 너무 깁니다 (역할 이름 64자 제한)."
 }
 
 main() {
@@ -597,6 +754,8 @@ main() {
   shift
   parse_options "$@"
   validate_common
+  set_names
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lambda-pilot.XXXXXX")"
   case "$COMMAND" in
     deploy) cmd_deploy ;;
     status) cmd_status ;;
