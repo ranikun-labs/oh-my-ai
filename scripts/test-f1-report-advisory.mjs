@@ -565,6 +565,18 @@ expectInvalid("runtime not run without reason", validReport.replace("Runtime E2E
 expectInvalid("runtime pass without runtime evidence", validReport.replace("Runtime E2E: NOT_RUN — 자동 Skill 호출은 시험하지 않았다.", "Runtime E2E: PASS — 완료"), "Runtime E2E PASS requires the runtime name");
 expectInvalid("owner approval unsupported", validReport.replace("Owner Gate: PENDING — Source Merge 승인은 별도다.", "Owner Gate: PASS — owner said yes"), "unsupported status");
 expectInvalid("approval without reference", validReport.replace("Owner Gate: PENDING — Source Merge 승인은 별도다.", "Owner Gate: APPROVED — owner approved"), "linked issue, comment, or approval URL");
+// RPL-312: 쉬운 말(원어) notation is accepted only when the plain word matches the status.
+const plainNotationReport = validReport
+  .replace(/^- Native Test: PASS/mu, "- Native Test: 통과(PASS)")
+  .replace(/^- CI: NOT_RUN/mu, "- CI: 실행 안 함(NOT_RUN)")
+  .replace(/^- Independent Review: BLOCKED/mu, "- Independent Review: 막힘 (BLOCKED)")
+  .replace(/^- Runtime E2E: NOT_RUN/mu, "- Runtime E2E: 실행 안 함(NOT_RUN)")
+  .replace(/^- Owner Gate: PENDING/mu, "- Owner Gate: 대기 중（PENDING）");
+const plainNotationResult = validateF1Report(plainNotationReport);
+assert.equal(plainNotationResult.valid, true, `plain notation must pass: ${plainNotationResult.errors.join("; ")}`);
+expectInvalid("plain word mismatches status", validReport.replace("CI: NOT_RUN", "CI: 통과(FAIL)"), "CI must have exactly one explicit status line");
+expectInvalid("unknown plain word", validReport.replace("Native Test: PASS", "Native Test: 좋음(PASS)"), "Native Test must have exactly one explicit status line");
+assert.equal(validateF1Report(validReport).valid, true, "bare status form must keep passing");
 const urlEvidenceCases = [
   ["CI PASS", /CI: NOT_RUN[^\n]*/, "CI: PASS — ", "CI PASS requires a run URL"],
   ["Runtime E2E PASS", /Runtime E2E: NOT_RUN[^\n]*/, "Runtime E2E: PASS — runtime=Codex ", "requires an evidence URL or SHA", ["deadbeef"]],

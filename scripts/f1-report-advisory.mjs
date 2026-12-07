@@ -1306,6 +1306,28 @@ function hasLinkedReferenceUrl(labels, references) {
   });
 }
 
+// communication-spec notation "쉬운 말(STATUS)": accepted only when the plain word is the
+// matching entry for that exact status. Anything else is left as-is so it stays invalid.
+const PLAIN_STATUS_WORDS = new Map([
+  ["PASS", "통과"],
+  ["FAIL", "실패"],
+  ["NOT_RUN", "실행 안 함"],
+  ["UNKNOWN", "확인 못 함"],
+  ["BLOCKED", "막힘"],
+  ["PENDING", "대기 중"],
+  ["APPROVED", "승인됨"],
+  ["NOT_REQUIRED", "필요 없음"],
+]);
+const PLAIN_STATUS_PATTERN = /^(.+?)[ \t]*[(（]([A-Z_]+)[)）](?=[ \t—-]|$)/u;
+
+function unwrapPlainStatus(statusText) {
+  const match = PLAIN_STATUS_PATTERN.exec(statusText);
+  if (!match) return statusText;
+  const [whole, plain, status] = match;
+  if (PLAIN_STATUS_WORDS.get(status) !== plain.trim()) return statusText;
+  return status + statusText.slice(whole.length);
+}
+
 function parseStatusLines(lines) {
   const found = new Map();
   const canonicalLabels = new Map(STATUS_LABELS.map((label) => [label.toLowerCase(), label]));
@@ -1334,7 +1356,7 @@ function parseStatusLines(lines) {
       if (!closer.test(statusText) && emphasis !== "*") continue;
       statusText = statusText.replace(closer, "").trimStart();
     }
-    const value = statusPattern.exec(statusText);
+    const value = statusPattern.exec(unwrapPlainStatus(statusText));
     // A label followed by ordinary explanation is not an explicit status.
     if (!value) continue;
     const label = canonicalLabels.get(rawLabel.toLowerCase());
