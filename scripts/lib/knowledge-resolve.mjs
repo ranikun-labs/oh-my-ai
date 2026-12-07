@@ -16,7 +16,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_CONFIG = path.resolve(here, "..", "..", "config", "knowledge-repos.json");
 // 기본 docs 루트 = oh-my-ai 레포 루트의 부모 디렉터리.
 const DEFAULT_ROOT = path.resolve(here, "..", "..", "..");
-const NOTE = "결과 없음 ≠ 문서 없음. coverage.state가 ok가 아닌 레포의 문서는 확인되지 않았다.";
+const NOTE = "결과 없음 ≠ 문서 없음. coverage.state가 ok가 아닌 레포 중 drift·structure_error·manifest_missing·unreachable·remote_mismatch는 결과에서 빠졌고, offline·stale_clone 레포 결과는 최신 원격과 대조되지 않았다(verified=false).";
 const ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const DEFAULT_TYPES = ["spec", "adr", "decision"];
@@ -72,6 +72,43 @@ function git(cwd, args, env) {
 }
 
 const firstLine = s => String(s ?? "").split("\n").find(Boolean) ?? "";
+
+// 원격 주소를 비교용으로 정규화한다. 프로토콜(https/ssh/git@)·끝 `.git`·`/`·대소문자·쿼리는 무시하고
+// host/path 만 본다. 사용자정보(토큰 포함)는 host 앞 부분이라 버려진다. 로컬 경로는 host 가 빈 값이다.
+export function normalizeRemote(raw) {
+  const s = String(raw ?? "").trim();
+  let host = "";
+  let p = s;
+  const scheme = /^[a-z][a-z0-9+.-]*:\/\/(.*)$/i.exec(s);
+  if (scheme) {
+    const rest = scheme[1].replace(/^[^@/]*@/, "");
+    const slash = rest.indexOf("/");
+    host = slash < 0 ? rest : rest.slice(0, slash);
+    p = slash < 0 ? "" : rest.slice(slash);
+  } else {
+    const scp = /^(?:[^@/]+@)?([^:/]+):(.*)$/.exec(s);
+    if (scp) {
+      host = scp[1];
+      p = scp[2];
+    }
+  }
+  p = p.replace(/[?#].*$/, "").toLowerCase().replace(/\/+$/, "").replace(/\.git$/, "").replace(/\/+$/, "").replace(/^\/+/, "");
+  return `${host.toLowerCase()}/${p}`;
+}
+
+// 로그·경고에 남기기 전에 사용자정보(토큰·비밀번호)와 쿼리를 지운다.
+export function sanitizeUrl(raw) {
+  return String(raw ?? "").trim()
+    .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^@/]*@/i, "$1")
+    .replace(/[?#].*$/, "");
+}
+
+// git stderr 같은 자유 문장 안의 URL 에서 사용자정보와 쿼리를 지운다(문장 중간 URL 도 대상).
+export function redactText(raw) {
+  return String(raw ?? "")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^@\s/'"]*@/gi, "$1")
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s'"?#]*)[?#][^\s'"]*/gi, "$1");
+}
 
 function readTitle(text) {
   const m = /^#\s+(.+?)\s*$/m.exec(text);
@@ -203,13 +240,28 @@ function processRepo(repo, root, opts, keys) {
   };
 
   if (!fs.existsSync(clone)) return stop("unreachable", `클론 없음: ${clone}`);
-  if (git(clone, ["rev-parse", "--git-dir"]).status !== 0) return stop("unreachable", `git 클론이 아님: ${clone}`);
+  // 클론 경로의 최상위가 그 경로 자체인지 확인한다. 하위 디렉터리면 상위 레포의 origin 을 읽게 되므로 제외한다(fail-closed).
+  const top = git(clone, ["rev-parse", "--show-toplevel"]);
+  if (top.status !== 0) return stop("unreachable", `git 클론이 아님: ${clone}`);
+  if (fs.realpathSync(top.stdout.trim()) !== fs.realpathSync(clone)) {
+    return stop("unreachable", `클론 경로가 레포 최상위가 아님(상위 레포를 가리킬 수 있어 제외): ${clone}`);
+  }
+
+  // fetch 전에 origin 이 config 의 레포인지 확인한다(fail-closed). 다른 레포를 가리키는 클론을 읽지 않는다.
+  const origin = git(clone, ["remote", "get-url", "origin"]);
+  if (origin.status !== 0) {
+    return stop("remote_mismatch", `origin 조회 실패 (기대: ${sanitizeUrl(repo.remote)} / 실제: 없음). 제외`);
+  }
+  const actualRemote = origin.stdout.trim();
+  if (normalizeRemote(actualRemote) !== normalizeRemote(repo.remote)) {
+    return stop("remote_mismatch", `origin 이 config 의 레포와 다르다 (기대: ${sanitizeUrl(repo.remote)} / 실제: ${sanitizeUrl(actualRemote)}). 제외`);
+  }
 
   let fetchErr = null;
   if (!opts.offline) {
     const f = git(clone, ["fetch", "origin", repo.branch]);
     if (f.status === 0) coverage.fetched = true;
-    else fetchErr = firstLine(f.stderr) || `exit ${f.status}`;
+    else fetchErr = redactText(firstLine(f.stderr)) || `exit ${f.status}`;
   }
   const sha = git(clone, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
   if (sha.status !== 0) return stop("unreachable", `${ref} 없음${fetchErr ? ` (fetch 실패: ${fetchErr})` : ""}`);
@@ -218,6 +270,7 @@ function processRepo(repo, root, opts, keys) {
     coverage.state = "stale_clone";
     warnings.push({ repo: repo.id, code: "stale_clone", message: `fetch 실패, 로컬 ${ref}(${coverage.manifest_sha.slice(0, 7)}) 기준. 최신이 아닐 수 있다: ${fetchErr}` });
   } else if (opts.offline) {
+    coverage.state = "offline";
     warnings.push({ repo: repo.id, code: "offline", message: `--offline: fetch 없이 로컬 ${ref}(${coverage.manifest_sha.slice(0, 7)}) 기준. 최신이 아닐 수 있다` });
   }
 
@@ -272,7 +325,8 @@ function renderText(doc) {
       if (r.status_raw !== undefined) extra.push(`문서 상태: ${r.status_raw}`);
       if (r.eligibility === "partial") extra.push(`남은 범위: ${r.effective_scope.join("; ")}`);
       if (r.reason && r.eligibility === "uncertain") extra.push(`사유: ${r.reason}`);
-      lines.push(`  ${r.repo} ${r.id}${extra.length ? ` — ${extra.join(" / ")}` : ""}`);
+      const mark = r.verified ? "" : " (미확인)";
+      lines.push(`  ${r.repo} ${r.id}${mark}${extra.length ? ` — ${extra.join(" / ")}` : ""}`);
     }
   };
   group("effective", r => r.eligibility === "effective");
@@ -280,7 +334,10 @@ function renderText(doc) {
   group("uncertain", r => r.eligibility === "uncertain");
   if (doc.query.include.draft) group("draft", r => r.eligibility === "draft");
   lines.push(`excluded (${doc.excluded.length}):`);
-  for (const e of doc.excluded) lines.push(`  ${e.repo} ${e.id} — ${e.reason}${e.superseded_by?.length ? ` (대체자: ${e.superseded_by.join(", ")})` : ""}`);
+  for (const e of doc.excluded) {
+    const mark = e.verified ? "" : " (미확인)";
+    lines.push(`  ${e.repo} ${e.id}${mark} — ${e.reason}${e.superseded_by?.length ? ` (대체자: ${e.superseded_by.join(", ")})` : ""}`);
+  }
   lines.push(`warnings (${doc.warnings.length}):`);
   for (const w of doc.warnings) lines.push(`  [${w.repo ?? "-"}] ${w.code}: ${w.message}`);
   lines.push(`note: ${doc.note}`);
@@ -292,7 +349,8 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
   let repos;
   try {
     opts = parseArgs(args);
-    repos = loadRepoConfig();
+    // 테스트 전용 설정 경로 재정의. 검사 자체(remote 일치)는 끄지 않는다.
+    repos = loadRepoConfig(env.OHMYAI_KNOWLEDGE_REPO_CONFIG ? path.resolve(cwd, env.OHMYAI_KNOWLEDGE_REPO_CONFIG) : REPO_CONFIG);
   } catch (e) {
     if (e instanceof UsageError) {
       err(`error: ${e.message}`);
@@ -324,8 +382,10 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
     coverage[repo.id] = r.coverage;
     warnings.push(...r.warnings);
     if (r.judged) {
-      results.push(...r.judged.results);
-      excluded.push(...r.judged.excluded);
+      // verified: 이번 실행에서 origin 을 fetch 해 최신 원격과 대조한 결과만 true.
+      const verified = r.coverage.state === "ok";
+      results.push(...r.judged.results.map(x => ({ ...x, verified })));
+      excluded.push(...r.judged.excluded.map(x => ({ ...x, verified })));
     }
   }
 
