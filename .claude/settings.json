@@ -36,5 +36,19 @@
       "Bash(git push origin +*)",
       "Bash(gh api -X PUT repos/ranikun-labs/oh-my-ai/pulls/*/merge*)"
     ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^Bash$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PROJECT_DIR}/scripts/gh-api-read-allow-hook.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
   }
 }
