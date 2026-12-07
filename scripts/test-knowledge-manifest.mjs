@@ -119,6 +119,18 @@ test("recorded superseded_by mismatch fails; matching value passes; annotated su
   assert.equal(cli(["check", okDir]).code, 0);
 });
 
+test("empty recorded superseded_by ([]) that disagrees with computed value fails; absent key passes", () => {
+  const newer = "---\nid: ADR-0002\ntype: adr\nstatus: accepted\nsupersedes: [ADR-0001]\n---\n";
+  const emptyKey = "---\nid: ADR-0001\ntype: adr\nstatus: superseded\nsuperseded_by: []\n---\n";
+  const bad = cli(["manifest", fixture("sb-empty", { "adr/ADR-0001-old.md": emptyKey, "adr/ADR-0002-new.md": newer })]);
+  assert.equal(bad.code, 1);
+  assert.match(bad.err, /adr\/ADR-0001-old\.md: recorded superseded_by \[\] != computed \[ADR-0002\]/);
+
+  const noKey = "---\nid: ADR-0001\ntype: adr\nstatus: superseded\n---\n";
+  const ok = cli(["manifest", fixture("sb-nokey", { "adr/ADR-0001-old.md": noKey, "adr/ADR-0002-new.md": newer })]);
+  assert.equal(ok.code, 0, ok.err);
+});
+
 test("unmapped status: exit 0 with warning and status_raw kept; EFFECTIVE maps to accepted", () => {
   const dir = fixture("status", {
     "docs/spec-a.md": "---\nid: spec.a\nstatus: in_review\n---\n",
