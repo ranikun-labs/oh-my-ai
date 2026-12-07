@@ -1,0 +1,2 @@
+{"type":"assistant","sessionId":"synth-session-c","requestId":"req-s1","timestamp":"__TODAY_11__","isSidechain":true,"agentId":"synth-a1","message":{"id":"msg-s1","model":"claude-synth-a","usage":{"input_tokens":100,"output_tokens":10}}}
+{"type":"assistant","sessionId":"synth-session-c","requestId":"req-s2","timestamp":"__TODAY_13__","isSidechain":true,"agentId":"synth-a1","message":{"id":"msg-s2","model":"claude-synth-a","usage":{"input_tokens":200,"output_tokens":20}}}

@@ -1,0 +1,1 @@
+{"type":"assistant","sessionId":"synth-session-c","requestId":"req-s4","timestamp":"__TODAY_11__","isSidechain":true,"agentId":"synth-a3","message":{"id":"msg-s4","model":"claude-synth-a","usage":{"input_tokens":400,"output_tokens":40}}}

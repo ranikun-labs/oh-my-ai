@@ -642,7 +642,7 @@ function usage(error) {
   process.stderr.write("       oh-my-ai work-start -- <task>\n");
   process.stderr.write("       oh-my-ai jira-ticket --json <runtime-protocol-json>\n");
   process.stderr.write("       oh-my-ai work-view --stdin-json [--relations|--jira-observations]\n");
-  process.stderr.write("       oh-my-ai usage today [--group-by model] [--json] [--root <dir>]\n");
+  process.stderr.write("       oh-my-ai usage today [--group-by model|agent] [--json] [--root <dir>]\n");
   process.stderr.write("       oh-my-ai install   (doctor → install-shared → install-dev-main-flow; 충돌 시 중단)\n");
   process.stderr.write("       oh-my-ai update    (clean + tracking branch → git pull --ff-only → install)\n");
   process.exit(error ? 2 : 0);

@@ -271,6 +271,101 @@ check("0건: 토큰 합계는 UNKNOWN 이 아니라 0이고 기록 없음을 밝
   assert.equal(text.includes("UNKNOWN"), false);
 });
 
+// --group-by agent: 합성 fixture(agents/)만 쓴다. 기존 projects 트리와 섞이지 않도록 별도 root 를 쓴다.
+// 기대값: main 2건(입력 30) / synth-reviewer 3건(입력 600, 에이전트 2명) / UNKNOWN 2건(입력 900, 에이전트 2명: 메타 없음 1 + 잘못된 agentType 1).
+const agentRoot = path.join(root, "agents-root", "projects", "synth-agents");
+const copyTree = (from, to) => {
+  fs.mkdirSync(to, { recursive: true });
+  for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+    const src = path.join(from, entry.name);
+    const dst = path.join(to, entry.name);
+    if (entry.isDirectory()) copyTree(src, dst);
+    else if (entry.name.endsWith(".jsonl")) fs.writeFileSync(dst, fill(fs.readFileSync(src, "utf8")));
+    else fs.copyFileSync(src, dst);
+  }
+};
+copyTree(path.join(fixtureDir, "agents"), agentRoot);
+
+check("agent: 메인은 main, 같은 타입 두 에이전트는 한 그룹으로 합산", () => {
+  const { records, coverage } = collectClaudeUsage({ root: path.join(root, "agents-root", "projects"), window });
+  const s = summarizeUsage(records, { groupBy: "agent", window, coverage });
+  assert.equal(s.groupBy, "agent");
+  assert.deepEqual(s.groups.map((g) => g.agentType), ["main", "synth-reviewer", "UNKNOWN"]);
+  const main = s.groups[0];
+  assert.equal(main.requests, 2);
+  assert.equal(main.tokens.input, 30);
+  assert.equal(main.distinctAgents, null);
+  const reviewer = s.groups[1];
+  assert.equal(reviewer.requests, 3);
+  assert.equal(reviewer.tokens.input, 600);
+  assert.equal(reviewer.tokens.output, 60);
+  assert.equal(reviewer.distinctAgents, 2);
+  const unknown = s.groups[2];
+  assert.equal(unknown.requests, 2);
+  assert.equal(unknown.tokens.input, 900);
+  assert.equal(unknown.distinctAgents, 2, "메타 없음 1명 + 잘못된 agentType 1명");
+  assert.equal(s.totals.requests, 7);
+  assert.equal(s.totals.tokens.input, 1530);
+});
+
+check("agent: meta 건수는 읽음 2 · 없음 1 · 잘못됨 1 로 센다", () => {
+  const { coverage } = collectClaudeUsage({ root: path.join(root, "agents-root", "projects"), window });
+  assert.deepEqual(coverage.agentMeta, { read: 2, missing: 1, invalid: 1 });
+});
+
+check("agent: 텍스트 라벨은 agentType 과 에이전트 개수, UNKNOWN 은 따로 설명", () => {
+  const { records, coverage } = collectClaudeUsage({ root: path.join(root, "agents-root", "projects"), window });
+  const text = renderUsageText(summarizeUsage(records, { groupBy: "agent", window, coverage }));
+  assert.ok(text.includes("synth-reviewer (에이전트 2개)"), text);
+  assert.ok(text.includes("UNKNOWN (에이전트 2개)"), text);
+  assert.ok(text.includes("\nmain\n"), text);
+  assert.ok(text.includes("하위 에이전트 meta.json: 읽음 2 · 없음 1 · 잘못됨 1"));
+});
+
+check("agent CLI: 텍스트·--json 어디에도 description 과 잘못된 agentType 값이 없다", () => {
+  const agentProjects = path.join(root, "agents-root", "projects");
+  const text = spawnSync(process.execPath, [cli, "usage", "today", "--group-by", "agent", "--root", agentProjects], {
+    env: { PATH: process.env.PATH, HOME: home },
+    encoding: "utf8",
+  });
+  assert.equal(text.status, 0, text.stderr);
+  const json = spawnSync(process.execPath, [cli, "usage", "today", "--group-by", "agent", "--json", "--root", agentProjects], {
+    env: { PATH: process.env.PATH, HOME: home },
+    encoding: "utf8",
+  });
+  assert.equal(json.status, 0, json.stderr);
+  for (const out of [text.stdout, json.stdout]) {
+    assert.equal(out.includes("SYNTH_SECRET_DESC"), false, "meta description must not leak");
+    assert.equal(out.includes("SYNTH_SECRET_PROMPT_MARKER"), false);
+    assert.equal(out.includes("../synth-bad"), false, "invalid agentType must not leak");
+    assert.equal(out.includes(agentRoot), false, "file path must not leak");
+  }
+  const parsed = JSON.parse(json.stdout);
+  assert.equal(parsed.groupBy, "agent");
+  assert.equal(parsed.groups.find((g) => g.agentType === "synth-reviewer").distinctAgents, 2);
+  assert.equal(JSON.stringify(parsed).includes('"description"'), false);
+});
+
+check("group-by: model 은 그대로 동작하고 agent 와 한 번에 둘 다 받지 않는다", () => {
+  const model = spawnSync(process.execPath, [cli, "usage", "today", "--group-by", "model", "--root", path.join(root, "projects")], {
+    env: { PATH: process.env.PATH, HOME: home },
+    encoding: "utf8",
+  });
+  assert.equal(model.status, 0, model.stderr);
+  assert.ok(model.stdout.includes("모델 claude-synth-a"));
+  const twice = spawnSync(process.execPath, [cli, "usage", "today", "--group-by", "agent", "--group-by", "model"], {
+    env: { PATH: process.env.PATH, HOME: home },
+    encoding: "utf8",
+  });
+  assert.equal(twice.status, 2);
+  const bogus = spawnSync(process.execPath, [cli, "usage", "today", "--group-by", "tool"], {
+    env: { PATH: process.env.PATH, HOME: home },
+    encoding: "utf8",
+  });
+  assert.equal(bogus.status, 2);
+  assert.ok(bogus.stderr.includes('"model" or "agent"'));
+});
+
 fs.rmSync(root, { recursive: true, force: true });
 
 let failed = 0;
