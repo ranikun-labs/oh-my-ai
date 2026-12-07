@@ -20,8 +20,7 @@
       "mcp__Atlassian_MCP__getJiraIssue",
       "mcp__Atlassian_MCP__createJiraIssue",
       "mcp__Atlassian_MCP__editJiraIssue",
-      "mcp__Atlassian_MCP__addOrEditJiraIssueComment",
-      "Bash(gh api -X PUT repos/ranikun-labs/oh-my-ai/pulls/*/merge -f merge_method=rebase -f sha=*)"
+      "mcp__Atlassian_MCP__addOrEditJiraIssueComment"
     ],
     "deny": [
       "Bash(git push --force origin *)",
@@ -34,7 +33,9 @@
       "Bash(git push origin main*)",
       "Bash(git push *:master*)",
       "Bash(git push *:main*)",
-      "Bash(git push origin +*)"
+      "Bash(git push origin +*)",
+      "Bash(gh api -X PUT repos/ranikun-labs/oh-my-ai/pulls/*/merge -f merge_method=merge*)",
+      "Bash(gh api -X PUT repos/ranikun-labs/oh-my-ai/pulls/*/merge -f merge_method=squash*)"
     ]
   },
   "hooks": {
@@ -45,6 +46,11 @@
           {
             "type": "command",
             "command": "node \"${CLAUDE_PROJECT_DIR}/scripts/gh-api-read-allow-hook.mjs\"",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PROJECT_DIR}/scripts/gh-merge-allow-hook.mjs\"",
             "timeout": 5
           }
         ]
