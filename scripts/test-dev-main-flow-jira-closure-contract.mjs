@@ -194,3 +194,22 @@ const flow = fs.readFileSync(new URL("../skills/dev-main-flow/SKILL.md", import.
 const sync = fs.readFileSync(new URL("../skills/work-record-sync/SKILL.md", import.meta.url), "utf8");
 const count = runContractChecks(flow, sync, assert.ok);
 console.log("passed: Jira closure draft source contract and " + count + " deletion/mutation regressions (structural only)");
+
+// RPL-290 low-risk merge exception: the risk grade, ambiguity default and
+// protected-workflow high-risk items must be stated in harness.md and dev-main-flow.
+const harnessText = fs.readFileSync(new URL("../instructions/harness.md", import.meta.url), "utf8");
+const rpl290Requirements = [
+  ["harness reviewer-owned risk grade", harnessText, "위험 등급은 독립 Reviewer가 고정 HEAD 검수 결과에 명시한 것만 인정한다"],
+  ["harness writer self-grade rejected", harnessText, "Writer·Main의 자기 판정은 인정하지 않는다"],
+  ["harness ambiguous means high-risk", harnessText, "고위험 목록 해당 여부가 애매하면 고위험으로 본다"],
+  ["harness CI/workflow/contract-test high-risk", harnessText, "CI·필수 체크 워크플로·계약 테스트 변경"],
+  ["harness required checks and rules wording", harnessText, "같은 HEAD에서 필수 체크가 모두 성공하고 저장소 규칙을 충족한다"],
+  ["harness rebase merge separate condition", harnessText, "병합 방식이 rebase merge다"],
+  ["dev-main-flow reviewer-owned risk grade", flow, "independent Reviewer's fixed-HEAD verdict"],
+  ["dev-main-flow ambiguous means high-risk", flow, "ambiguous high-risk items are high-risk"],
+  ["dev-main-flow CI/workflow/contract-test high-risk", flow, "CI, required-check workflow, or contract-test change"],
+];
+for (const [name, text, needle] of rpl290Requirements) {
+  assert.ok(text.includes(needle), `RPL-290 missing: ${name}: ${needle}`);
+}
+console.log("passed: RPL-290 low-risk merge exception wording (" + rpl290Requirements.length + " assertions)");

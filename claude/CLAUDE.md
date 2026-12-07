@@ -59,11 +59,13 @@ This file is generated from the shared oh-my-ai instruction source.
     - 검수 생략은 HEAD가 바뀌지 않았고 필수 검수 조건이 이미 충족된 경우에만 허용한다.
   - **추가 수정 기준.** 병합 전에 고쳐야 하는 지적은 BLOCKER와 게이트의 MAJOR뿐이다. MINOR는 PR의 알려진 한계로 기록하고 병합한다. 이는 추가 수정 사이클의 기준이며, HEAD가 바뀌면 "검수와 HEAD"의 Delta 재검수는 그대로 적용된다.
   - **동시 진행 PR 상한.** 한 워크스트림에서 열린 PR은 3개 이하로 둔다. 이 상한은 "같은 공유 파일을 고치는 PR은 동시에 1개" 규칙과 함께 적용된다. 다른 PR 위에 쌓는 PR(stacked)은 피하고, 머지 후 다음을 연다.
-  - **저위험 병합 (RPL-290, standing Owner approval).** 아래 조건을 모두 충족하면 Owner에게 묻지 않고 rebase merge한 뒤 결과만 보고한다. 정본: Jira RPL-290 코멘트 11107·11108.
+  - **저위험 병합 (RPL-290, standing Owner approval).** 아래 조건을 모두 충족하면 Owner에게 묻지 않고 병합한 뒤 결과만 보고한다. 정본: Jira RPL-290 코멘트 11107·11108.
     - 대상이 dev 통합 브랜치다. oh-my-ai는 dev가 없어 master가 dev 역할을 하므로 master 대상 PR도 포함한다.
-    - 고정 HEAD 독립 검수 판정이 MERGE_READY이고, 검수 HEAD가 CI 통과 HEAD와 같다.
-    - 저위험 변경이다(아래 고위험 목록 제외).
-    - 고위험(보안·권한·인증, DB 마이그레이션, 운영·배포 설정, main 승격, 보호 규칙 파일, 배포 순서 의존, 승인·권한 경계를 바꾸는 하네스 변경)은 계속 Owner 확인을 받는다.
+    - 위험 등급은 독립 Reviewer가 고정 HEAD 검수 결과에 명시한 것만 인정한다. Writer·Main의 자기 판정은 인정하지 않는다. 고위험 목록 해당 여부가 애매하면 고위험으로 본다.
+    - 독립 Reviewer의 고정 HEAD 판정이 MERGE_READY이고, 같은 HEAD에서 필수 체크가 모두 성공하고 저장소 규칙을 충족한다.
+    - 병합 방식이 rebase merge다.
+    - 저위험 변경이다. 아래 고위험 목록에 해당하면 저위험이 아니다.
+    - 고위험(보안·권한·인증, DB 마이그레이션, 운영·배포 설정, main 승격, 보호 규칙 파일, 배포 순서 의존, 승인·권한 경계를 바꾸는 하네스 변경, CI·필수 체크 워크플로·계약 테스트 변경)은 계속 Owner 확인을 받는다.
 - 여러 하위 세션을 조정할 때는 (a) 위임은 이미 승인된 범위 안에서만 하고, (b) `batch-report`는 `final` 모드로 최종 종합 때 한 번만 쓴다. `start`와 필수 `checkpoint`는 `skills/adaptive-goal-closure/SKILL.md`의 병렬 결과 보고 절을 따른다. 즉시 보고 대상은 `docs/harness/batch-report-composition.md`의 즉시 보고 경계를 따르며 묶음을 기다리지 않는다.
 - **F4·역할 격리** (정본: adaptive-goal-closure, #225/RPL-149): 승인된 목표의 연속 실행은 명시 호출·승인 범위 안에서만. 불명확한 결과 자동 재시도 금지. Main은 위임된 Writer의 구현·수정·테스트·CI를 인수하지 않는다. Writer 종료 시 Resume 또는 승인된 승계, 불가하면 해당 범위 BLOCKED. 승인 없는 고비용 모델·높은 추론 강도로 대체하지 않는다. 명시 승인된 단일 Writer 실행과 한정된 Owner 역할 변경은 예외. 필수 독립 Review·Merge Gate 유지. 단순 질문엔 Agent를 만들지 않는다.
 - **모델 정책**: 모델·추론 강도·모드 선택은 활성 모델 정책(개인 정책 파일)을 따른다. 정책에 없는 조합은 쓰지 않는다.
