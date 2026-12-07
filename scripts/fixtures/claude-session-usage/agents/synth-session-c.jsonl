@@ -1,0 +1,3 @@
+{"type":"user","sessionId":"synth-session-c","timestamp":"__TODAY_10__","isSidechain":false,"message":{"role":"user","content":"SYNTH_SECRET_PROMPT_MARKER"}}
+{"type":"assistant","sessionId":"synth-session-c","requestId":"req-m1","timestamp":"__TODAY_10__","isSidechain":false,"agentId":null,"message":{"id":"msg-m1","model":"claude-synth-a","usage":{"input_tokens":10,"output_tokens":5}}}
+{"type":"assistant","sessionId":"synth-session-c","requestId":"req-m2","timestamp":"__TODAY_11__","isSidechain":false,"agentId":null,"message":{"id":"msg-m2","model":"claude-synth-a","usage":{"input_tokens":20,"output_tokens":6}}}

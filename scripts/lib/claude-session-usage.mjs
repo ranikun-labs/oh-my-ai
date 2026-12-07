@@ -14,6 +14,12 @@ export const USAGE_SCHEMA = "oh-my-ai.usage-today.v1";
 export const SOURCES_MISSING = Object.freeze(["codex", "claude-otel"]);
 export const PARTIAL_NOTICE = "부분 합계: Claude JSONL만, Codex 미포함";
 export const TOKEN_FIELDS = Object.freeze(["input", "output", "thinking", "cacheRead", "cacheWrite1h", "cacheWrite5m"]);
+export const GROUP_BY_VALUES = Object.freeze(["model", "agent"]);
+// 하위 에이전트 meta.json 은 agentType 한 필드만 읽는다. description 등 자유 텍스트 필드는 읽지도 출력하지도 않는다.
+const AGENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/u;
+const AGENT_TYPE_RE = /^[A-Za-z0-9_-]{1,64}$/u;
+const AGENT_META_MAX_BYTES = 64 * 1024;
+const RESERVED_AGENT_TYPES = Object.freeze(["main", "UNKNOWN"]);
 const TOKEN_LABELS = Object.freeze({
   input: "입력",
   output: "출력",
@@ -99,6 +105,7 @@ export function parseClaudeSessionJsonl(text, { file = null, surface = "UNKNOWN"
         turnIndex: null,
         agent: top.isSidechain === true ? "sidechain" : "main",
         agentId: asStr(top.agentId),
+        agentType: null,
         repo: null,
         workRef: null,
       },
@@ -195,6 +202,7 @@ export function summarizeUsage(records, { groupBy = null, window = null, coverag
 
   const summary = {
     schema: USAGE_SCHEMA,
+    groupBy,
     period: window ? { date: window.date, timezone: window.timezone } : null,
     scope: { runtime: "claude", surface: "UNKNOWN", partial: true, notice: PARTIAL_NOTICE, sourcesMissing: [...SOURCES_MISSING] },
     coverage: coverage ? { ...coverage } : null,
@@ -212,6 +220,25 @@ export function summarizeUsage(records, { groupBy = null, window = null, coverag
       byModel.get(key).push(record);
     }
     summary.groups = [...byModel.keys()].sort().map((model) => ({ model, ...summarizeGroup(byModel.get(model)) }));
+  }
+
+  if (groupBy === "agent") {
+    // main 이 맨 앞, UNKNOWN 이 맨 뒤, 나머지는 이름순. 메인 세션은 에이전트 개수를 세지 않는다.
+    const byAgent = new Map();
+    for (const record of inWindow) {
+      const key = record.scope.agent === "main" ? "main" : (record.scope.agentType ?? "UNKNOWN");
+      if (!byAgent.has(key)) byAgent.set(key, []);
+      byAgent.get(key).push(record);
+    }
+    const rank = (name) => (name === "main" ? 0 : name === "UNKNOWN" ? 2 : 1);
+    const keys = [...byAgent.keys()].sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0));
+    summary.groups = keys.map((agentType) => {
+      const records = byAgent.get(agentType);
+      const distinctAgents = agentType === "main"
+        ? null
+        : new Set(records.map((r) => r.scope.agentId).filter((id) => id !== null)).size;
+      return { agentType, distinctAgents, ...summarizeGroup(records) };
+    });
   }
   return summary;
 }
@@ -236,6 +263,42 @@ function listJsonlFiles(root) {
   return out;
 }
 
+// 하위 에이전트 한 명의 meta.json(agent-<agentId>.meta.json)에서 agentType만 꺼낸다.
+// 파싱 오류 메시지는 버린다(JSON.parse 메시지에는 원문 조각이 들어갈 수 있다). 파일 경로는 반환하지 않는다.
+function readAgentMeta(dir, agentId) {
+  const invalid = { status: "invalid", agentType: "UNKNOWN" };
+  if (!AGENT_ID_RE.test(agentId)) return invalid; // 경로 조립 전에 막는다(../ 방지).
+  const file = path.join(dir, `agent-${agentId}.meta.json`);
+  let stat;
+  try {
+    stat = fs.lstatSync(file);
+  } catch (error) {
+    return error?.code === "ENOENT" ? { status: "missing", agentType: "UNKNOWN" } : invalid;
+  }
+  if (!stat.isFile() || stat.size > AGENT_META_MAX_BYTES) return invalid;
+  let meta;
+  try {
+    meta = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return invalid;
+  }
+  const agentType = asObj(meta)?.agentType;
+  if (typeof agentType !== "string" || !AGENT_TYPE_RE.test(agentType) || RESERVED_AGENT_TYPES.includes(agentType)) return invalid;
+  return { status: "read", agentType };
+}
+
+// agentId 가 없는 하위 행은 meta 를 찾을 수 없으므로 UNKNOWN 으로 두고 meta 건수에 넣지 않는다.
+function resolveAgentType(dir, agentId, cache, agentMeta) {
+  if (agentId === null) return "UNKNOWN";
+  const key = `${dir}\u0000${agentId}`;
+  if (!cache.has(key)) {
+    const { status, agentType } = readAgentMeta(dir, agentId);
+    agentMeta[status] += 1;
+    cache.set(key, agentType);
+  }
+  return cache.get(key);
+}
+
 // 디렉터리를 훑어 record를 모은다. window.startMs 이전에 수정된 파일은 열지 않는다.
 // (오늘 기록이 있는 파일은 오늘 수정되므로 이 생략은 결과를 바꾸지 않는다.)
 export function collectClaudeUsage({ root, window }) {
@@ -250,8 +313,10 @@ export function collectClaudeUsage({ root, window }) {
     requestsDeduped: 0,
     duplicateRowsRemoved: 0,
     unkeyedRows: 0,
+    agentMeta: { read: 0, missing: 0, invalid: 0 },
     sourcesMissing: [...SOURCES_MISSING],
   };
+  const agentTypeCache = new Map();
   let stat;
   try {
     stat = fs.statSync(root);
@@ -288,6 +353,11 @@ export function collectClaudeUsage({ root, window }) {
     coverage.requestsSeen += stats.requestsSeen;
     coverage.duplicateRowsRemoved += stats.duplicateRowsRemoved;
     coverage.unkeyedRows += stats.unkeyedRows;
+    const dir = path.dirname(file);
+    for (const record of records) {
+      if (record.scope.agent !== "sidechain") continue;
+      record.scope.agentType = resolveAgentType(dir, record.scope.agentId, agentTypeCache, coverage.agentMeta);
+    }
     groups.push(records);
   }
 
@@ -322,8 +392,12 @@ export function renderUsageText(summary) {
   block("합계", summary.totals);
   if (summary.totals.requests === 0) lines.push("오늘 기록된 요청이 없습니다.");
   if (summary.groups) {
-    if (summary.groups.length === 0) lines.push("모델별: 오늘 기록 없음");
-    for (const group of summary.groups) block(`모델 ${group.model}`, group);
+    const byAgent = summary.groupBy === "agent";
+    if (summary.groups.length === 0) lines.push(byAgent ? "에이전트별: 오늘 기록 없음" : "모델별: 오늘 기록 없음");
+    for (const group of summary.groups) block(byAgent ? agentGroupLabel(group) : `모델 ${group.model}`, group);
+    if (byAgent && summary.groups.some((g) => g.agentType === "UNKNOWN")) {
+      lines.push("UNKNOWN: meta.json 이 없거나 잘못됐거나, agentId 가 없는 하위 에이전트 행입니다.");
+    }
   }
 
   if (summary.coverage) {
@@ -331,6 +405,9 @@ export function renderUsageText(summary) {
     lines.push(
       `읽은 파일 ${c.files}개 기준(오늘 아닌 파일은 열지 않음): 줄 ${c.linesRead} · 잘못된 줄 ${c.malformedLines} · 요청 행 ${c.requestsSeen} → 중복 제거 후 요청 ${c.requestsDeduped}건 · 중복 행 제외 ${c.duplicateRowsRemoved} · 요청 키 없는 행 ${c.unkeyedRows}`,
     );
+    if (summary.groupBy === "agent" && c.agentMeta) {
+      lines.push(`하위 에이전트 meta.json: 읽음 ${c.agentMeta.read} · 없음 ${c.agentMeta.missing} · 잘못됨 ${c.agentMeta.invalid} (agentType 필드만 사용)`);
+    }
   }
   lines.push(`기간 밖 제외 ${summary.excluded.outsideWindow}건 · 시각 없는 행 제외 ${summary.excluded.noTimestamp}건`);
   lines.push("추론 토큰은 출력과 겹칠 수 있어 별도 표시만 하고 합계에 넣지 않았습니다(겹침 여부 미확인).");
@@ -338,8 +415,13 @@ export function renderUsageText(summary) {
 }
 
 const USAGE_TEXT = [
-  "usage: oh-my-ai usage today [--group-by model] [--json] [--root <dir>]",
+  "usage: oh-my-ai usage today [--group-by model|agent] [--json] [--root <dir>]",
 ];
+
+function agentGroupLabel(group) {
+  if (group.agentType === "main") return "main";
+  return group.distinctAgents > 0 ? `${group.agentType} (에이전트 ${group.distinctAgents}개)` : group.agentType;
+}
 
 // CLI 인자 처리. 반환값은 종료 코드다. 잘못된 인자는 2.
 export function runUsageCommand(argv, { env = process.env, now = new Date(), stdout, stderr } = {}) {
@@ -363,7 +445,7 @@ export function runUsageCommand(argv, { env = process.env, now = new Date(), std
     } else if (arg === "--group-by") {
       if (groupBy !== null) return fail("--group-by given more than once");
       const value = rest[i + 1];
-      if (value !== "model") return fail(`--group-by supports only "model" (got: ${value ?? "nothing"})`);
+      if (!GROUP_BY_VALUES.includes(value)) return fail(`--group-by supports only "model" or "agent" (got: ${value ?? "nothing"})`);
       groupBy = value;
       i += 1;
     } else if (arg === "--root") {
