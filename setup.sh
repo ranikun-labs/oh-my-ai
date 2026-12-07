@@ -692,11 +692,24 @@ doctor() {
   fi
 }
 
+# install-shared 전용: Claude(~/.claude/skills)만 링크하고, 충돌·실패는 경고로만 남긴다(종료코드·INSTALL_FAILURE 불변).
+# 사용자 파일은 보존한다. --install-core 의 동작과 종료코드는 바꾸지 않는다.
 install_shared_core_skills() {
-  if install_core_skills; then
-    return 0
-  fi
-  INSTALL_FAILURE=1
+  command -v node >/dev/null 2>&1 || { say "warn: node is missing; Core skills were not linked into $CLAUDE_DIR/skills"; return 0; }
+  core_names="$(node "$REPO/scripts/lib/skill-discovery.mjs" --list --tier core --format names --root "$REPO" 2>/dev/null)" \
+    || { say "warn: skill discovery failed; Core skills were not linked (run: node scripts/lib/skill-discovery.mjs --check)"; return 0; }
+  root="$CLAUDE_DIR/skills"
+  # 파이프라인은 subshell 이므로 CORE_FAIL 등 부모 상태를 바꾸지 않는다. FAIL 줄만 warn 으로 낮춘다.
+  {
+    if core_root_check Claude "$root"; then
+      while IFS= read -r skill_id; do
+        [ -n "$skill_id" ] || continue
+        core_link_one Claude "$root" "$skill_id"
+      done <<CORE_IDS
+$core_names
+CORE_IDS
+    fi
+  } 2>&1 | sed 's/^FAIL:/warn:/'
   return 0
 }
 
