@@ -681,6 +681,8 @@ install_shared() {
   install_repo_skill_link work-start Codex "$AGENT_DIR/skills/work-start"
   install_repo_skill_link work-assignment Claude "$CLAUDE_DIR/skills/work-assignment"
   install_repo_skill_link work-assignment Codex "$AGENT_DIR/skills/work-assignment"
+  install_repo_skill_link ci-watch Claude "$CLAUDE_DIR/skills/ci-watch"
+  install_repo_skill_link ci-watch Codex "$AGENT_DIR/skills/ci-watch"
   safe_link "$REPO/claude/agents" "$CLAUDE_DIR/agents" "Claude shared agents"
   install_git_hook
 

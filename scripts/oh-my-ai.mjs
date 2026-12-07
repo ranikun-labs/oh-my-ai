@@ -26,6 +26,7 @@ import { FACADE_COMMANDS, runFacade } from "./lib/oh-my-ai-facade.mjs";
 import { runUsageCommand } from "./lib/claude-session-usage.mjs";
 import { buildPreloadBlock, loadContextConfig } from "./lib/oh-my-ai-context.mjs";
 import { evaluateApprovalLevelGuard } from "./lib/approval-level-guard.mjs";
+import { ciWatchNotice } from "./lib/ci-watch-notice.mjs";
 import { JIRA_GUARD_FAILURE_ERROR_CODE, jiraPostToolUseFields, jiraPreToolUsePayload } from "./lib/jira-tracking-guard.mjs";
 
 const CONFIG_FALLBACK_MESSAGE = "[oh-my-ai] config.json을 읽지 못해 기본값(context.inject=on, preload 없음)으로 동작합니다. `ohmyai config list`로 확인하세요.";
@@ -48,10 +49,24 @@ if (command === "hook") {
   // process.exit 를 쓰면 파이프 stdout 이 비동기로 flush 되기 전에 끊겨 큰 --json 출력이 잘린다.
   // exitCode 만 정하고 이벤트 루프가 자연 종료되게 둔다.
   process.exitCode = runUsage(args.slice(1));
+} else if (command === "pr-finish") {
+  runPrFinish(args.slice(1));
 } else if (FACADE_COMMANDS.includes(command)) {
   process.exit(runFacade(command, args.slice(1), { repoRoot: findRepoRoot(), env: process.env }));
 } else {
   usage(command ? `unknown command: ${command}` : "");
+}
+
+// RPL-334: scripts/pr-finish.mjs 로 인자를 그대로 넘기고 종료 코드·stdout·stderr 를 보존한다.
+// 스크립트 위치는 심링크를 푼 이 파일 기준(findRepoRoot)이라 어느 cwd 에서 불러도 같다.
+function runPrFinish(args) {
+  const script = path.join(findRepoRoot(), "scripts", "pr-finish.mjs");
+  const result = spawnSync(process.execPath, [script, ...args], { stdio: "inherit" });
+  if (result.error) {
+    process.stderr.write(`pr-finish 실행 실패: ${result.error.message}\n`);
+    process.exit(1);
+  }
+  process.exit(result.status ?? 1);
 }
 
 // usage today: Claude 세션 JSONL 기반 부분 합계(Codex 미포함). 반환값은 종료 코드.
@@ -216,7 +231,7 @@ function runHook(args) {
       const systemMessage = [output.systemMessage, tracking.systemMessage].filter(Boolean).join("\n");
       writeClaudeHookOutput(eventName, {
         systemMessage: systemMessage || undefined,
-        additionalContext: [output.additionalContext, tracking.additionalContext].filter(Boolean).join("\n\n"),
+        additionalContext: [output.additionalContext, tracking.additionalContext, safeCiWatchNotice(parseHookEvent(input))].filter(Boolean).join("\n\n"),
       });
     } else {
       writeClaudeHookOutput(eventName, output);
@@ -371,6 +386,15 @@ function mergePromptPreflightAdvisory(output, input) {
   if (!advisory) return output;
   const base = output && typeof output === "object" ? output : {};
   return { ...base, additionalContext: [base.additionalContext, advisory].filter(Boolean).join("\n") };
+}
+
+// RPL-334: push/PR 생성 뒤 CI 대기 안내. 알림 전용이며 실패하면 조용히 생략한다(fail-open).
+function safeCiWatchNotice(event) {
+  try {
+    return ciWatchNotice(event);
+  } catch {
+    return "";
+  }
 }
 
 function parseHookEvent(input) {
@@ -643,6 +667,7 @@ function usage(error) {
   process.stderr.write("       oh-my-ai jira-ticket --json <runtime-protocol-json>\n");
   process.stderr.write("       oh-my-ai work-view --stdin-json [--relations|--jira-observations]\n");
   process.stderr.write("       oh-my-ai usage today [--group-by model|agent] [--json] [--root <dir>]\n");
+  process.stderr.write("       oh-my-ai pr-finish --repo <owner/repo> --pr <n> --sha <40-hex> [--dry-run] [--json]\n");
   process.stderr.write("       oh-my-ai install   (doctor → install-shared → install-dev-main-flow; 충돌 시 중단)\n");
   process.stderr.write("       oh-my-ai update    (clean + tracking branch → git pull --ff-only → install)\n");
   process.exit(error ? 2 : 0);
