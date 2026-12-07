@@ -16,6 +16,34 @@ Claude Code·Codex는 로컬 CLI·훅을 그대로 쓰고, 이 도구는 로컬 
 - 본문 전송 예외 (Owner 승인, RPL-292): 이 도구만 초안과 원본 본문을 서버로 보낸다. 서버는 본문을 저장하지 않고 로그에도 남기지 않으며, 판정만 돌려준다. 누락 항목의 `detail`에는 원본 문장의 짧은 인용이 들어갈 수 있다 (기존 검사 동작).
 - 로컬 `model_policy`와 달리 본문이 네트워크를 거치므로, 이 서버를 루프백 밖에 노출하지 않는다.
 
+## 요청 앞단 검사 (시범, RPL-292)
+
+검사 로직은 `src/request-guard.mjs`의 순수 함수다. 입력은 요청 메타데이터(host, origin, authorization, contentLength, sourceIp, path, method)이고, 출력은 통과 또는 `{status, code, message, headers}`다. Node 서버(`src/http.mjs`)와 이후 람다 어댑터가 같은 함수를 쓴다.
+
+검사 순서 (계약 `remote-harness-model-policy-contract.md` §3.6):
+
+1. Host: 루프백(`127.0.0.1`, `localhost`, `::1`)과 `allowedHosts`에 있는 호스트명만 허용한다. 소문자로 비교하고 포트는 무시한다. 밖이면 403.
+2. Origin: `allowedOrigins`와 정확히 일치해야 한다. Origin이 없으면 통과한다.
+3. 경로·메서드: `POST /mcp`만 받는다. 그 밖은 404 또는 405.
+4. 크기: Content-Length가 256 KB를 넘으면 토큰 검사 전에 413. 스트리밍 256 KB 제한은 그대로 둔다.
+5. 고정 토큰: `pilotToken`이 설정되어 있으면 `Authorization: Bearer <토큰>`을 확인한다. 두 값을 sha256으로 같은 길이로 만든 뒤 `crypto.timingSafeEqual`로 비교한다. 없거나 틀리거나 다른 스킴(Basic 등)이면 401, `WWW-Authenticate: Bearer realm="oh-my-ai"`, 본문은 고정 JSON-RPC 오류다. 이때 본문을 읽지 않고 로그도 남기지 않는다. 실패 횟수만 `httpServer.guardStats.authFailed`로 센다.
+6. 요청 한도: 고정 1분 창 메모리 카운터다. 서버 전체 30회, IP당 20회를 넘으면 429와 `Retry-After`(창이 끝날 때까지 남은 초)를 보낸다. IP는 `req.socket.remoteAddress`를 쓴다. `X-Forwarded-For`는 믿지 않는다. 창이 바뀌면 카운터와 IP 맵을 비운다. 한도는 인증 뒤에 세므로 토큰이 틀린 요청은 카운터를 건드리지 않는다.
+7. 본문 파싱과 MCP 처리.
+
+토큰 면제 경로 목록(`exemptTokenPaths`)은 기본값이 빈 목록이다. 5단계 PRM 경로가 생기면 여기에 넣는다. 지금은 없는 경로를 만들지 않는다.
+
+옵션 (`createHttpServer`):
+
+| 옵션 | 기본값 | 뜻 |
+|---|---|---|
+| `allowedHosts` | `[]` | 루프백 밖에 추가로 허용할 호스트명. 비-루프백이 있으면 `pilotToken`이 필수다 (없거나 빈 문자열이면 생성 시 던진다) |
+| `pilotToken` | 없음 | 고정 토큰. 없으면 토큰 검사를 하지 않는다 (로컬 루프백 개발 호환) |
+| `allowedOrigins` | `[]` | 허용할 Origin 문자열 |
+| `exemptTokenPaths` | `[]` | 토큰 검사에서 뺄 경로 |
+| `requestLimit` | `pilotToken`이 있으면 `{serverPerMinute: 30, ipPerMinute: 20}`, 없으면 끔 | `false`로 끌 수 있다. `now`(시계 주입, 테스트용)를 받을 수 있다 |
+
+환경변수: CLI(`npm start`)는 `REMOTE_HARNESS_PILOT_TOKEN`에서 토큰을 읽는다. 값이 빈 문자열이면 시작하지 않는다. 토큰 값은 코드, 로그, 오류 문구, 문서에 쓰지 않는다. CLI는 `127.0.0.1`에만 연다.
+
 ## 실행
 
 ```bash
@@ -23,6 +51,8 @@ cd server
 npm ci
 npm start
 ```
+
+시범 토큰을 켜려면 `REMOTE_HARNESS_PILOT_TOKEN`을 설정하고 시작한다. 토큰 없이 시작하면 기존 로컬 동작이다.
 
 정책 파일은 서버 쪽 로컬 경로에서 읽는다. 기본 위치는 `${XDG_CONFIG_HOME}/oh-my-ai/model-policy.json`(없으면 `~/.config/oh-my-ai/model-policy.json`)이고, 실행 경로 해석 규칙을 그대로 따른다.
 
@@ -53,7 +83,10 @@ url = "http://127.0.0.1:8787/mcp"
 
 ## 현재 한계
 
-- 로그인·토큰 검사가 없다. 로컬 루프백에서만 받는다 (Host 헤더가 루프백이 아니면 403).
+- 로그인이 없다. 고정 토큰(시범)과 Host 허용 목록으로만 막는다. 토큰은 5단계 로그인이 붙으면 폐기한다.
+- 한도는 인스턴스마다 따로 센다. 여러 인스턴스 합계를 보장하지 않으며, 인스턴스 재기동 시 카운터는 0이 된다. 사용자별 한도는 로그인(5단계)부터 적용한다.
+- 인증 실패 요청도 함수 호출이므로 예약 동시성 슬롯을 차지할 수 있다. 공격이 계속되면 Owner 요청이 throttle될 수 있다. 완화책은 조기 401이고, 계속되면 긴급 차단 절차(계약 §3.6)를 쓴다.
+- 토큰이 틀린 요청은 한도 대상이 아니다. 따라서 공격 상한은 예약 동시성 × 10 RPS다.
 - 서버가 가진 실행 환경 능력 표(`src/runtime-capabilities.mjs`)는 빈 표다. 그래서 `check`는 항상 `RUNTIME_UNSUPPORTED`로 거부된다 (계약 C-B1 미해결). `default`는 이 표를 보지 않으므로 영향이 없다.
 - 응답 크기 64 KB 제한과 잘라내기(`truncated`)는 구현하지 않았다. 정책 검증 오류 목록이 아주 길면 응답이 커질 수 있다.
 - 요청 본문이 256 KB를 넘으면 413을 보내고 응답 뒤 연결을 닫는다. 넘친 뒤의 본문은 더 읽지 않는다.
