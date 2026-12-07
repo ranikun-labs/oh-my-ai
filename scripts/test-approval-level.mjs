@@ -108,5 +108,31 @@ ok("AP-001 fixed floor in execution-policy includes product security/permission/
   assert.doesNotMatch(doc, /\| 실행 모드 기본값 \|/, "execution mode must not be a level row");
 });
 
+ok("AP-002 RPL-326 common rules in harness.md", () => {
+  const h = fs.readFileSync(path.join(root, "instructions", "harness.md"), "utf8");
+  const conv = h.split("## 대화 규칙")[1]?.split("\n## ")[0] ?? "";
+  assert.match(conv, /항상 한국어로 쓴다/);
+  assert.match(conv, /더 높은 등급\(Owner 확인\)을 적용한다/);
+  assert.match(conv, /같은 Writer에게 전달한다/);
+});
+
+ok("AP-003 RPL-326 level rows exist and fixed floor is unchanged", () => {
+  const doc = fs.readFileSync(path.join(root, "instructions", "execution-policy.md"), "utf8");
+  assert.match(doc, /\| MINOR 후속 티켓 \| 건별 질문 \| 묶어서 1회 질문 \| 자동 생성 후 보고 \|/);
+  assert.match(doc, /\| 진행 보고 빈도 \| 단계마다 \| 묶음 끝에 1회 \| 묶음 끝에 1회 \|/);
+  assert.match(doc, /\| Writer·검수 모델 \|[^\n]*활성 모델 정책/);
+  assert.match(doc, /즉시 보고 경계/);
+  assert.match(doc, /새 세션 생성은 모든 레벨에서 Owner만/);
+  const floor = doc.split("### 모든 레벨의 고정 목록")[1]?.split("###")[0] ?? "";
+  const expected = [
+    "- 운영 배포·운영 설정, DB 마이그레이션, main 승격, 비밀값, 보호 규칙 파일, 실제 제품(서비스)의 보안·권한·인증",
+    "- 필수 체크나 보호 규칙 게이트를 없애거나 약화하는 변경",
+    "- 해당 여부가 애매한 경우 (Owner 확인으로 본다)",
+    "- 독립 검수는 항상 필요하다. 세션 간 전달(relay)은 병합 승인을 만들지 않는다(RPL-296). senior의 MAJOR 규칙도 그대로다.",
+  ];
+  const lines = floor.split("\n").map((l) => l.trim()).filter((l) => l.startsWith("- "));
+  assert.deepEqual(lines, expected);
+});
+
 if (failed) { console.error(`${failed} failed`); process.exit(1); }
 console.log("all passed");
