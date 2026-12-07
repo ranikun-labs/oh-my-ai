@@ -133,16 +133,16 @@ test("empty recorded superseded_by ([]) that disagrees with computed value fails
 
 test("unmapped status: exit 0 with warning and status_raw kept; EFFECTIVE maps to accepted", () => {
   const dir = fixture("status", {
-    "docs/spec-a.md": "---\nid: spec.a\nstatus: in_review\n---\n",
+    "docs/spec-a.md": "---\nid: spec.a\nstatus: On-Hold-Forever\n---\n",
     "docs/spec-b.md": "---\nid: spec.b\ndocument_status: EFFECTIVE\n---\n",
   });
   const r = cli(["manifest", dir]);
   assert.equal(r.code, 0, r.err);
-  assert.match(r.err, /warning: docs\/spec-a\.md: status "in_review" has no mapping/);
+  assert.match(r.err, /warning: docs\/spec-a\.md: status "On-Hold-Forever" has no mapping/);
   const m = JSON.parse(r.out);
   const byId = Object.fromEntries(m.documents.map(d => [d.id, d]));
   assert.equal(byId["spec.a"].status, null);
-  assert.equal(byId["spec.a"].status_raw, "in_review");
+  assert.equal(byId["spec.a"].status_raw, "On-Hold-Forever");
   assert.equal(byId["spec.b"].status, "accepted");
   assert.equal(byId["spec.b"].status_raw, "EFFECTIVE");
 });
@@ -370,6 +370,99 @@ test("table supersedes 'None; 설명' means no reference: check exit 0; ADR-0001
   assert.deepEqual(byId["ADR-0002"].supersedes, ["ADR-0001"]);
   assert.deepEqual(byId["ADR-0002"].supersedes_notes, { "ADR-0001": "partial: x" });
   assert.equal(cli(["check", partial]).code, 0);
+});
+
+// RPL-320: 본문 첫머리 "Status: <값>" 줄. H1 다음 ~ 첫 "## " 또는 "---" 전 범위에서만 읽는다.
+const statusLineDoc = (line, title = "# 결정 제목") => `${title}\n\n${line}\n\n## 1. 배경\n본문\n`;
+
+test("Status line (ADR-001 style) is read when no frontmatter or table status exists; no warning", () => {
+  const dir = fixture("status-line", {
+    "adr/ADR-0021-line.md": statusLineDoc("Status: Accepted"),
+  });
+  const r = cli(["manifest", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.doesNotMatch(r.err, /warning/);
+  const d = JSON.parse(r.out).documents[0];
+  assert.equal(d.id, "ADR-0021");
+  assert.equal(d.status, "accepted");
+  // 표 경로와 같은 계약: 원문 "Accepted" 를 status_raw 로 보존한다.
+  assert.equal(d.status_raw, "Accepted");
+});
+
+test("Status line: case-insensitive key, bold forms, unmapped value keeps status_raw with warning", () => {
+  const dir = fixture("status-line-forms", {
+    "adr/ADR-0022-bold-colon.md": statusLineDoc("**Status:** Accepted"),
+    "adr/ADR-0023-bold-key.md": statusLineDoc("**Status**: Superseded"),
+    "adr/ADR-0024-lower.md": statusLineDoc("status: proposed"),
+    "adr/ADR-0025-odd.md": statusLineDoc("Status: Pending-Legal"),
+  });
+  const r = cli(["manifest", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /warning: adr\/ADR-0025-odd\.md: status "Pending-Legal" has no mapping/);
+  const byId = Object.fromEntries(JSON.parse(r.out).documents.map(d => [d.id, d]));
+  assert.equal(byId["ADR-0022"].status, "accepted");
+  assert.equal(byId["ADR-0023"].status, "superseded");
+  assert.equal(byId["ADR-0024"].status, "draft");
+  assert.equal(byId["ADR-0024"].status_raw, "proposed");
+  assert.equal(byId["ADR-0025"].status, null);
+  assert.equal(byId["ADR-0025"].status_raw, "Pending-Legal");
+});
+
+test("status priority: frontmatter > table > Status line", () => {
+  const dir = fixture("status-priority", {
+    // 머리말 deprecated 가 표(Accepted)와 줄(Draft)을 모두 이긴다.
+    "adr/ADR-0030-fm.md": `---\nstatus: deprecated\n---\n${ADR_TABLE([["status", "Accepted"]])}\nStatus: Draft\n`,
+    // 표(Accepted)가 줄(Draft)을 이긴다.
+    "adr/ADR-0031-table.md": `${ADR_TABLE([["status", "Accepted"]])}\nStatus: Draft\n`,
+    // 줄만 있으면 줄을 쓴다.
+    "adr/ADR-0032-line.md": statusLineDoc("Status: Draft"),
+    // 머리말 값이 비어 있으면 표로 넘어간다.
+    "adr/ADR-0033-empty-fm.md": `---\nstatus:\n---\n${ADR_TABLE([["status", "Superseded"]])}`,
+  });
+  const r = cli(["manifest", dir]);
+  assert.equal(r.code, 0, r.err);
+  const byId = Object.fromEntries(JSON.parse(r.out).documents.map(d => [d.id, d]));
+  assert.equal(byId["ADR-0030"].status, "deprecated");
+  assert.equal(byId["ADR-0031"].status, "accepted");
+  assert.equal(byId["ADR-0032"].status, "draft");
+  assert.equal(byId["ADR-0033"].status, "superseded");
+});
+
+test("Status line outside the H1..first '## '/'---' range is ignored", () => {
+  const dir = fixture("status-range", {
+    "adr/ADR-0040-after-section.md": "# 제목\n\n## 1. 배경\n\nStatus: Accepted\n",
+    "adr/ADR-0041-after-rule.md": "# 제목\n\n---\n\nStatus: Accepted\n",
+    "adr/ADR-0042-no-h1.md": "본문만 있음\nStatus: Accepted\n",
+  });
+  const r = cli(["manifest", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.doesNotMatch(r.err, /warning/);
+  // 상태를 못 읽으면 기존 계약대로 status: null (미매핑 경고 없이).
+  for (const d of JSON.parse(r.out).documents) assert.equal(d.status, null, `${d.id} status should be null`);
+});
+
+test("in_review / in-review / in review map to draft; status_raw keeps the original text (table and line)", () => {
+  const dir = fixture("in-review", {
+    "adr/ADR-0050-u.md": ADR_TABLE([["status", "in_review"]]),
+    "adr/ADR-0051-h.md": ADR_TABLE([["status", "in-review"]]),
+    "adr/ADR-0052-s.md": ADR_TABLE([["status", "In review"]]),
+    "adr/ADR-0053-line.md": statusLineDoc("Status: in-review"),
+    "adr/ADR-0054-expl.md": ADR_TABLE([["status", "In review — 2026-12 검토 중"]]),
+  });
+  const r = cli(["manifest", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.doesNotMatch(r.err, /warning/, "in_review 계열은 미매핑 경고가 없어야 한다");
+  const byId = Object.fromEntries(JSON.parse(r.out).documents.map(d => [d.id, d]));
+  assert.equal(byId["ADR-0050"].status, "draft");
+  assert.equal(byId["ADR-0050"].status_raw, "in_review");
+  assert.equal(byId["ADR-0051"].status, "draft");
+  assert.equal(byId["ADR-0051"].status_raw, "in-review");
+  assert.equal(byId["ADR-0052"].status, "draft");
+  assert.equal(byId["ADR-0052"].status_raw, "In review");
+  assert.equal(byId["ADR-0053"].status, "draft");
+  assert.equal(byId["ADR-0053"].status_raw, "in-review");
+  assert.equal(byId["ADR-0054"].status, "draft");
+  assert.equal(byId["ADR-0054"].status_raw, "In review — 2026-12 검토 중");
 });
 
 fs.rmSync(root, { recursive: true, force: true });

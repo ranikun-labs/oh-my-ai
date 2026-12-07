@@ -26,6 +26,9 @@ const STATUS_MAP = Object.freeze({
   draft: "draft",
   proposed: "draft",
   candidate: "draft",
+  in_review: "draft",
+  "in-review": "draft",
+  "in review": "draft",
   accepted: "accepted",
   active: "accepted",
   effective: "accepted",
@@ -226,8 +229,32 @@ function parseMetaTable(text) {
   return null;
 }
 
+// 본문 첫머리 "Status: <값>" 줄 (RPL-320). 범위는 표와 같다: H1 다음 ~ 첫 "## " 또는 "---" 전.
+// 대소문자 무시 키, 볼드(**Status:** / **Status**:) 허용. 값이 없으면 "" , 줄이 없으면 null.
+function parseStatusLine(text) {
+  const lines = bodyAfterFrontmatter(text);
+  const h1 = lines.findIndex(l => /^# /.test(l));
+  if (h1 < 0) return null;
+  for (let i = h1 + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^## /.test(line) || /^\s*---\s*$/.test(line)) return null;
+    const m = /^\s*\*{0,2}status\*{0,2}\s*:\*{0,2}\s*(.*)$/i.exec(line);
+    if (m) return cleanCell(m[1].trim());
+  }
+  return null;
+}
+
+// 상태 셀의 앞부분 상태값. "in-review"·"in review" 같은 두 단어 상태를 살리고, 그 외에는 첫 영문 단어만 쓴다.
+// "Accepted — effective 2026-08-26" → "Accepted". 원문은 호출측이 status_raw 로 보존한다.
+function leadingStatusWord(cell) {
+  const two = /^[A-Za-z_]+[ -][A-Za-z_]+/.exec(cell)?.[0];
+  if (two && STATUS_MAP[two.toLowerCase()]) return two;
+  return /^[A-Za-z_]+/.exec(cell)?.[0];
+}
+
 // 머리말 + 표를 합친 메타데이터. 반환: { data, statusRaw, fromTable(Set) }.
 // statusRaw 는 표 상태 셀의 원문(첫 단어 이외 설명 포함). 머리말 상태일 땐 undefined.
+// 상태 우선순위: 머리말 > 표 > 본문 Status 줄(RPL-320). 표 행이 있으면 값이 비어 있어도 표가 이긴다.
 export function readMeta(text) {
   const fm = parseFrontmatter(text) ?? {};
   const table = parseMetaTable(text) ?? Object.create(null);
@@ -249,11 +276,19 @@ export function readMeta(text) {
       statusRaw = EMPTY_CELL.test(cell) ? undefined : cell;
       // "Accepted — effective 2026-08-26; …" → 상태값은 첫 단어 Accepted. 원문은 status_raw 로 보존.
       // 영문 첫 단어가 없으면(예: "승인됨") 원문 셀을 넘겨 미매핑 경고 + status_raw 경로를 탄다.
-      data[key] = /^[A-Za-z_]+/.exec(cell)?.[0] ?? (EMPTY_CELL.test(cell) ? "" : cell);
+      data[key] = leadingStatusWord(cell) ?? (EMPTY_CELL.test(cell) ? "" : cell);
     } else {
       data[key] = EMPTY_CELL.test(cell) ? "" : cell;
     }
     fromTable.add(key);
+  }
+  // 머리말·표 모두 상태가 없을 때만 본문 Status 줄을 쓴다. 표 출처 집계(fromTable)에는 넣지 않는다(표가 아니므로).
+  const statusLine = parseStatusLine(text);
+  const statusFromFm = STATUS_KEYS.some(k => hasValue(fm[k]));
+  const statusFromTable = STATUS_KEYS.some(k => fromTable.has(k));
+  if (statusLine !== null && !statusFromFm && !statusFromTable) {
+    statusRaw = EMPTY_CELL.test(statusLine) ? undefined : statusLine;
+    data.status = leadingStatusWord(statusLine) ?? (EMPTY_CELL.test(statusLine) ? "" : statusLine);
   }
   return { data, statusRaw, fromTable };
 }
