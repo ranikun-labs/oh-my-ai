@@ -5,6 +5,8 @@
 //   source.exists(rel): boolean              파일 존재 여부
 //   source.isIgnored(rel, report): boolean   .gitignore 대상 여부. 실패는 예외로 던진다(서버 fail-closed).
 //                                            report(path|null, message) 로 경고를 남길 수 있다(CLI 어댑터 fail-open 경고용).
+// 호출 순서 계약: buildManifestFromSource 는 listMarkdown → isIgnored(목록 전체) → readFile(무시되지 않은 후보) 순으로 부른다.
+//   즉 무시 판정은 내용을 읽기 전에 끝나고, 무시된 파일은 readFile 을 받지 않는다. 원천은 이 순서를 전제로 구현해도 된다.
 // 기능 불변: 같은 입력이면 기존 knowledge.mjs·knowledge-resolve.mjs 와 같은 결과(목록·경고·오류·스냅샷 판정)를 낸다.
 // "/" 구분 상대경로의 마지막 조각(path.posix.basename 과 같은 결과, path 모듈 없이).
 const baseName = rel => rel.split("/").at(-1);
