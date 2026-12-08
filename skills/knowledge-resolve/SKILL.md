@@ -26,7 +26,12 @@ ohmyai knowledge resolve --topic "배포" --offline --format text   # 네트워�
 
 - `--topic`: 공백·쉼표로 나눈 키워드 중 하나라도 id·경로·제목·범위(부분 일치)나 본문 소제목(H1~H3, 코드 펜스 제외)에 맞으면 올라온다. 소제목의 영문·숫자 키워드는 단어 경계에서만 맞는다(`resolve`는 `resolver`에 맞고, `auth`는 소제목 `Authority`에 안 맞는다).
 - 짧은 약어(`auth` 등)보다 구체 키워드(`authentication`·`authorization`)를 쓴다. 약어는 소제목에서 놓치기 쉽다.
-- 읽는 범위: 응답의 `id`·`title`·`effective_scope`에 키워드가 맞으면 문서 전문을 읽는다. 소제목에만 맞으면 그 소제목 절만 읽는다.
+- 읽는 범위(순서대로 본다. 응답 스키마는 그대로다):
+  1. 키워드가 응답의 `id`·`path`·`title`·`effective_scope`에 있으면 문서 전문을 읽는다.
+  2. 없으면 문서 머리말의 `superseded_scope`·`remaining_valid_scope`를 본다. 거기 맞으면 전문을 읽는다(이 두 필드는 응답에 없다).
+  3. 그래도 없고 단어 경계로 맞는 소제목이 있으면 그 절을 읽는다.
+  4. 위치를 구분할 수 없으면 전문을 읽는다. 누락보다 과독이 낫다.
+  - `partial` 문서는 `effective_scope`(남은 유효 범위)만 현재 내용으로 인용한다. 대체된 범위는 인용하지 않는다.
 - `--format text`로 사람이 읽고, 기본(json)은 도구 처리용이다.
 - 기타 옵션: `--include-draft`, `--no-partial`, `--types spec,adr,decision`, `--repos a,b`.
 
@@ -42,7 +47,7 @@ coverage 상태(레포별, `ok`가 정상):
 
 - `effective`: 유효. 근거로 인용 가능(단, `(미확인)`이면 확인 표시).
 - `partial`: 일부만 유효. `남은 범위`만 근거로 쓴다.
-- `uncertain`: 불확실(`사유`: cycle·unparsed_relation·unmapped_status·multiple_superseders·scope_field_conflict). 단정하지 않고 Owner나 docs 레포에 확인한다. `unparsed_relation`은 `superseded_by` 표기를 읽지 못했다는 뜻이다. 원문은 manifest 경고(`manifest_warning`)에 있다.
+- `uncertain`: 불확실(`사유`: cycle·unparsed_relation·unmapped_status·multiple_superseders·scope_field_conflict). 단정하지 않고 Owner나 docs 레포에 확인한다. `unparsed_relation`은 `superseded_by` 표기를 읽지 못했다는 뜻이다. 원문은 manifest 경고(`manifest_warning`)에 있다. 관계 값은 한 줄이면 따옴표로 감싼다(`superseded_by: "[[ADR-0013]]"`). 따옴표 없는 `[[ID]]`는 해석에 실패한다.
 - `draft`: 초안. `--include-draft`일 때만 나온다. 확정 결정으로 인용하지 않는다.
 - `excluded`: 제외(deprecated·superseded 등). 현재 근거가 아니다. 대체자가 있으면 그 문서를 본다.
 
