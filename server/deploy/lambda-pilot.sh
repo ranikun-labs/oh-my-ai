@@ -36,7 +36,8 @@ PERMISSION_SID="pilot-public-url"          # lambda:InvokeFunctionUrl (FunctionU
 PERMISSION_SID_INVOKE="pilot-invoke-via-url" # lambda:InvokeFunction (--invoked-via-function-url)
 BUDGET_REGION="us-east-1"  # Budgets API 호출 리전 (실행 전 확인 필요: UNKNOWN)
 PACKAGE_PATHS=(server/src server/package.json server/package-lock.json scripts/lib \
-  contracts/model-policy.schema.json contracts/tech-hive-check.schema.json)
+  contracts/model-policy.schema.json contracts/tech-hive-check.schema.json contracts/knowledge-resolve.schema.json \
+  config/knowledge-repos.json)
 
 # 옵션·환경 기본값
 ACCOUNT="${LAMBDA_PILOT_ACCOUNT:-}"
@@ -301,7 +302,7 @@ build_package() {
   # 추적 중인 파일만 HEAD에서 꺼낸다. 작업 트리를 복사하지 않으므로 untracked 파일이 섞이지 않는다.
   git -C "$REPO_DIR" archive --format=tar HEAD "${PACKAGE_PATHS[@]}" | tar -x -C "$stage"
   ( cd "$stage/server" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund >&2 )
-  ( cd "$stage" && zip -qr -X "$PKG_ZIP" server scripts contracts )
+  ( cd "$stage" && zip -qr -X "$PKG_ZIP" server scripts contracts config )
   log "패키지 생성 완료 (HEAD 기준, 운영 의존성만 포함)"
 }
 
@@ -336,7 +337,9 @@ const check = await post({ jsonrpc: "2.0", id: 2, method: "tools/call",
   params: { name: "tech_hive_check_draft", arguments: { draft: "점검 초안" } } });
 const policy = await post({ jsonrpc: "2.0", id: 3, method: "tools/call",
   params: { name: "model_policy", arguments: {} } });
+// knowledge_resolve가 빠지면 도구는 조용히 등록에서 빠진다(격리). 패키지 누락을 여기서 잡는다.
 const ok = list.statusCode === 200 && check.statusCode === 200 && check.body.includes("verdict")
+  && list.body.includes('"knowledge_resolve"')
   && !check.body.includes('"isError":true') && policy.statusCode === 200;
 if (!ok) {
   console.error("smoke failed: " + [list.statusCode, check.statusCode, policy.statusCode].join(" "));
