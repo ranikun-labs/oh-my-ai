@@ -1,78 +1,101 @@
 // RPL-366: PreToolUse(Bash) 판정 — PR 병합 명령이면 같은 PR·같은 HEAD의 유효 검수 영수증을 요구한다.
 //
-// 대상 명령:
-//   - gh api -X PUT repos/<o>/<r>/pulls/<n>/merge ... -f sha=<40hex>   (sha 인자가 없으면 차단)
-//   - gh pr merge <n> [-R <o/r>] --match-head-commit <40hex>           (SHA 고정 인자가 없으면 차단)
-// 우회 형태도 같은 기준으로 본다: 환경변수 접두사, env/command/xargs 래퍼, 절대경로 gh,
-// bash/sh -c 안의 명령, 줄 이어쓰기, 쿼리 문자열, 따옴표로 쪼갠 단어, 셸 변수 치환.
+// 판정 방식은 허용 목록(allowlist)이다. 형태별 차단 목록은 우회가 반복돼 쓰지 않는다.
+//  (a) 통과: 리터럴 명령 위치의 병합과 무관한 호출. gh pr view/list/create/checks/diff/status/comment, gh run,
+//      gh issue, gh search, gh status, gh repo view, gh auth status, PUT 이 아니거나 pulls/merge 가 아닌 gh api,
+//      그 밖의 리터럴 비-gh 명령. 따옴표 안의 글자는 명령으로 보지 않는다.
+//  (b) 영수증 검증으로 가는 병합 형태만: `gh api -X PUT repos/<o>/<r>/pulls/<n>/merge ... -f sha=<40hex>`(--input 없음)
+//      또는 `gh pr merge <n> ... --match-head-commit <40hex>`. 저장소는 -R, GH_REPO, git origin 순으로 해석한다.
+//  (c) 그 밖에 gh를 실행할 수 있는 구간은 모두 차단한다(알 수 없는 하위 명령, 변수·치환, 하위 명령 앞 플래그,
+//      alias·extension, xargs·parallel 뒤 gh 등). 명령 위치가 변수·치환인 구간은 병합 신호(merge·pulls·pr·gh·api 등)가
+//      있을 때만 차단한다(일반 `$CC build` 같은 오탐 방지).
 //
-// 원칙: 이 모듈은 "차단"만 낸다. 영수증이 통과하면 null을 돌려줘 기존 권한 판정에 맡긴다.
-// 병합 대상을 확정할 수 없으면 차단한다(fail-closed). 병합과 무관한 gh 호출(조회·라벨 PUT 등)은 통과시킨다.
-//
-// 알려진 한계: 이 훅은 Claude PreToolUse(Bash)에만 연결된다. Codex 경로는 pr-finish를 거칠 때만 확인된다.
-// curl PUT 같은 gh 밖의 호출은 잡지 못한다. 영수증 자체도 로컬 파일이라 서명이 없다.
+// 원칙: 판정 불가는 차단(fail-closed). 이 모듈은 차단 또는 null(기존 판정에 맡김)만 돌려준다.
+// 알려진 한계: Claude PreToolUse(Bash)에만 연결된다(Codex는 pr-finish 경로만). node·python 등 다른 인터프리터 안에서
+// 실행되는 gh는 보지 않는다. 영수증은 서명 없는 로컬 파일이다.
 import { execFileSync } from "node:child_process";
 import { isValidRepo, verifyReviewReceipt } from "./review-receipt.mjs";
 
-const ENDPOINT_RE = /^(?:https?:\/\/[^/]+\/)?\/?repos\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pulls\/([0-9]+)\/merge$/;
-const API_VALUE_FLAGS = new Set(["-H", "--header", "-q", "--jq", "-p", "--preview", "--input", "-t", "--template", "--cache", "--hostname"]);
-const PR_VALUE_FLAGS = new Set(["-b", "--body", "-F", "--body-file", "-t", "--subject", "-A", "--author-email"]);
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
+const WRAPPERS = new Set(["env", "command", "exec", "nohup", "time", "sudo", "nice", "stdbuf", "timeout", "builtin", "xargs", "parallel"]);
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const SIGNAL_RE = /merge|pulls|\bpr\b|\bgh\b|\bapi\b|alias|extension|\bPUT\b|sha=|xargs|parallel|\beval\b/i;
+const GH_TOP_PASS = new Set(["run", "issue", "search", "status"]);
+const GH_PR_PASS = new Set(["view", "list", "create", "checks", "diff", "status", "comment"]);
+const API_VALUE_FLAGS = new Set(["-H", "--header", "-q", "--jq", "-p", "--preview", "-t", "--template", "--cache", "--hostname"]);
+const PR_VALUE_FLAGS = new Set(["-b", "--body", "-F", "--body-file", "-t", "--subject", "-A", "--author-email"]);
+const MERGE_BOOL_SKIP = new Set(["--rebase", "--squash", "--merge", "--auto", "--delete-branch", "--admin", "-d", "-m", "-r", "-s"]);
+const MAX_DEPTH = 4;
 const GIT_TIMEOUT_MS = 3000;
-const MAX_DEPTH = 3;
 
-const unknown = (problem, extra = {}) => ({ repo: null, pr: null, sha: null, problem, ...extra });
+const basename = (v) => v.slice(v.lastIndexOf("/") + 1);
+const isSha = (v) => typeof v === "string" && /^[0-9a-f]{40}$/.test(v);
+const block = (problem, extra = {}) => [{ repo: null, pr: null, sha: null, problem, ...extra }];
 
-// 판정 전 정규화: 줄 이어쓰기 제거, 백슬래시·따옴표 제거(쪼갠 단어 복원), 괄호·백틱·중괄호는 공백으로.
-export function normalizeCommand(command) {
-  return command
-    .replace(/\\\r?\n/g, " ")
-    .replace(/[\\"']/g, "")
-    .replace(/[()`{}]/g, " ");
-}
-
-// 단순 연결 단위로 자른다. 줄바꿈·&&·||·;·|·& 가 경계다.
-export function segmentsOf(text) {
-  return text.split(/&&|\|\||[;|&\n\r]/).map((s) => s.trim()).filter(Boolean);
-}
-
-const basename = (t) => t.slice(t.lastIndexOf("/") + 1);
-const hasVar = (t) => t.includes("$");
-
-function parseApi(sub) {
-  let method = null;
-  let endpoint = null;
-  const fields = [];
-  for (let i = 2; i < sub.length; i++) {
-    const t = sub[i];
-    if (t === "-X" || t === "--method") method = sub[++i] ?? "";
-    else if (t.startsWith("--method=")) method = t.slice("--method=".length);
-    else if (/^-X./.test(t)) method = t.slice(2);
-    else if (t === "-f" || t === "-F" || t === "--field" || t === "--raw-field") fields.push(sub[++i] ?? "");
-    else if (t.startsWith("--field=")) fields.push(t.slice("--field=".length));
-    else if (t.startsWith("--raw-field=")) fields.push(t.slice("--raw-field=".length));
-    else if (/^-[fF]./.test(t)) fields.push(t.slice(2));
-    else if (API_VALUE_FLAGS.has(t)) i++;
-    else if (!t.startsWith("-") && endpoint === null) endpoint = t;
-  }
-  if (method === null) return [];
-  // GET 등 다른 메서드는 조회·생성이다. 메서드가 변수면 PUT일 수 있으므로 확정 불가로 본다.
-  if (method.toUpperCase() !== "PUT" && !hasVar(method)) return [];
-  const clean = (endpoint ?? "").split(/[?#]/)[0].replace(/\/+$/, "");
-  const m = ENDPOINT_RE.exec(clean);
-  if (!m || !isValidRepo(m[1])) {
-    // 병합 대상으로 보이는데 확정 못 하면 차단한다. 라벨 PUT 같은 무관한 경로는 통과시킨다.
-    if (hasVar(method) || clean === "" || /pulls|merge|\$/.test(clean)) {
-      return [unknown("PUT 요청의 병합 대상 경로를 확정할 수 없습니다")];
+// 따옴표·백슬래시 규칙을 지키며 토큰화한다. 구분자(; & | 개행 괄호)에서 구간을 나눈다.
+// 토큰: { v, dyn }. dyn 은 작은따옴표 밖의 $ 또는 백틱 포함 여부다.
+export function tokenize(text) {
+  const segments = [];
+  let seg = [];
+  let cur = null;
+  let state = "none"; // none | single | double
+  const add = (ch, dyn) => { cur = { v: (cur?.v ?? "") + ch, dyn: (cur?.dyn ?? false) || dyn }; };
+  const endTok = () => { if (cur !== null) { seg.push(cur); cur = null; } };
+  const endSeg = () => { endTok(); if (seg.length) segments.push(seg); seg = []; };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (state === "single") {
+      if (ch === "'") state = "none";
+      else add(ch, false);
+      continue;
     }
-    return [];
+    if (state === "double") {
+      if (ch === '"') { state = "none"; continue; }
+      if (ch === "\\" && i + 1 < text.length) { i++; add(text[i], false); continue; }
+      add(ch, ch === "$" || ch === "`");
+      continue;
+    }
+    if (ch === "\\" && text[i + 1] === "\n") { i++; continue; }
+    if (ch === "\\" && i + 1 < text.length) { i++; add(text[i], false); continue; }
+    if (ch === "'") { state = "single"; cur = cur ?? { v: "", dyn: false }; continue; }
+    if (ch === '"') { state = "double"; cur = cur ?? { v: "", dyn: false }; continue; }
+    if (ch === " " || ch === "\t") { endTok(); continue; }
+    if (ch === "\n" || ch === "\r" || ch === ";" || ch === "&" || ch === "|" || ch === "(" || ch === ")") { endSeg(); continue; }
+    add(ch, ch === "$" || ch === "`");
   }
-  const shas = fields.filter((f) => f.startsWith("sha=")).map((f) => f.slice("sha=".length));
-  if (shas.length > 1) {
-    return [{ repo: m[1], pr: Number(m[2]), sha: null, problem: "sha 인자가 여러 개라 병합 HEAD를 고정할 수 없습니다" }];
+  endSeg();
+  return segments;
+}
+
+// $(...) 와 `...` 치환을 떼어 재귀 판정 대상으로 돌려주고, 원문에는 $SUB 자리표시자를 남긴다.
+function extractSubstitutions(text) {
+  const inner = [];
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "$" && text[i + 1] === "(") {
+      let depth = 0;
+      let j = i + 1;
+      for (; j < text.length; j++) {
+        if (text[j] === "(") depth++;
+        else if (text[j] === ")") { depth--; if (depth === 0) break; }
+      }
+      inner.push(text.slice(i + 2, j));
+      out += "$SUB";
+      i = j;
+      continue;
+    }
+    if (text[i] === "`") {
+      const j = text.indexOf("`", i + 1);
+      if (j > i) {
+        inner.push(text.slice(i + 1, j));
+        out += "$SUB";
+        i = j;
+        continue;
+      }
+    }
+    out += text[i];
   }
-  return [{ repo: m[1], pr: Number(m[2]), sha: shas[0] ?? null, problem: null }];
+  return { text: out, inner };
 }
 
 function repoFromOrigin(cwd) {
@@ -87,88 +110,194 @@ function repoFromOrigin(cwd) {
   }
 }
 
-function parsePrMerge(sub, envAssign, cwd) {
-  let repo = null;
+// 저장소 해석: 명시 -R, 명령 앞 GH_REPO, 프로세스 GH_REPO, git origin 순. 실패하면 null.
+function resolveRepo(explicit, ctx) {
+  const r = explicit ?? ctx.env.GH_REPO ?? ctx.processEnv.GH_REPO ?? repoFromOrigin(ctx.cwd);
+  return r && isValidRepo(r) ? r : null;
+}
+
+// gh api 판정. args 는 "api" 다음 토큰들.
+function analyzeApi(args, ctx) {
+  let method = null;
+  let methodCount = 0;
+  let endpoint = null;
+  let hasInput = false;
+  let explicitRepo = null;
+  const fields = [];
+  for (let i = 0; i < args.length; i++) {
+    const t = args[i].v;
+    const mX = /^-X=?(.+)$/.exec(t);
+    if (t === "-X" || t === "--method") { method = args[++i]?.v ?? ""; methodCount++; continue; }
+    if (mX) { method = mX[1]; methodCount++; continue; }
+    if (t.startsWith("--method=")) { method = t.slice("--method=".length); methodCount++; continue; }
+    if (t === "-f" || t === "-F" || t === "--field" || t === "--raw-field") { fields.push(args[++i]?.v ?? ""); continue; }
+    if (t.startsWith("--field=")) { fields.push(t.slice("--field=".length)); continue; }
+    if (t.startsWith("--raw-field=")) { fields.push(t.slice("--raw-field=".length)); continue; }
+    const mf = /^-[fF](.+)$/.exec(t);
+    if (mf) { fields.push(mf[1]); continue; }
+    if (t === "--input") { hasInput = true; i++; continue; }
+    if (t.startsWith("--input=")) { hasInput = true; continue; }
+    if (t === "-R" || t === "--repo") { explicitRepo = args[++i]?.v ?? null; continue; }
+    if (t.startsWith("--repo=")) { explicitRepo = t.slice("--repo=".length); continue; }
+    if (API_VALUE_FLAGS.has(t)) { i++; continue; }
+    if (!t.startsWith("-") && endpoint === null) endpoint = t;
+  }
+  if (methodCount > 1) return block("gh api 메서드 지정이 여러 번이라 병합 여부를 확정할 수 없습니다");
+  if (method === null || method.toUpperCase() !== "PUT") return []; // PUT 이 아닌 호출은 병합이 아니다.
+  if (endpoint === null) return block("PUT 요청의 대상 경로가 없어 병합 여부를 확정할 수 없습니다");
+  if (/[*?[%]/.test(endpoint)) return block("PUT 요청 경로에 글롭·인코딩이 있어 병합 여부를 확정할 수 없습니다");
+  const clean = endpoint.replace(/^https?:\/\/[^/]+\//, "").replace(/^\/+/, "").split(/[?#]/)[0].replace(/\/+$/, "");
+  if (!/pulls|merge/.test(clean)) return []; // 병합과 무관한 PUT(라벨 등)은 통과시킨다.
+  const pm = /^repos\/([^/]+)\/([^/]+)\/pulls\/([0-9]+)\/merge$/.exec(clean);
+  if (!pm) return block("PUT 요청 경로가 병합 형식(repos/<o>/<r>/pulls/<n>/merge)이 아니라 확정할 수 없습니다");
+  if (hasInput) return block("--input 으로 본문을 주는 병합은 SHA 고정을 확인할 수 없어 차단합니다");
+  // {owner}/{repo} 자리표시자는 -R, GH_REPO, origin 으로 채운다. 리터럴 부분은 그대로 쓴다(GitHub가 쓰는 값과 같다).
+  let owner = pm[1];
+  let name = pm[2];
+  if (owner === "{owner}" || name === "{repo}") {
+    const resolved = resolveRepo(explicitRepo, ctx);
+    if (!resolved) return block("저장소를 확정할 수 없습니다(GH_REPO 또는 -R 로 명시하세요)");
+    const [ro, rn] = resolved.split("/");
+    if (owner === "{owner}") owner = ro;
+    if (name === "{repo}") name = rn;
+  }
+  const repo = `${owner}/${name}`;
+  if (!isValidRepo(repo)) return block("저장소 이름이 올바르지 않아 병합 대상을 확정할 수 없습니다");
+  const shas = fields.filter((f) => f.startsWith("sha=")).map((f) => f.slice(4));
+  if (shas.length > 1) return [{ repo, pr: Number(pm[3]), sha: null, problem: "sha 인자가 여러 개라 병합 HEAD를 고정할 수 없습니다" }];
+  return [{ repo, pr: Number(pm[3]), sha: shas[0] ?? null, problem: null }];
+}
+
+// gh pr merge 판정. args 는 "merge" 다음 토큰들.
+function analyzePrMerge(args, ctx) {
+  let explicitRepo = null;
   let sha = null;
-  let rawTarget = null;
-  for (let i = 3; i < sub.length; i++) {
-    const t = sub[i];
-    if (t === "-R" || t === "--repo") repo = sub[++i] ?? null;
-    else if (t.startsWith("--repo=")) repo = t.slice("--repo=".length);
-    else if (t === "--match-head-commit") sha = sub[++i] ?? null;
-    else if (t.startsWith("--match-head-commit=")) sha = t.slice("--match-head-commit=".length);
-    else if (PR_VALUE_FLAGS.has(t)) i++;
-    else if (!t.startsWith("-") && rawTarget === null) rawTarget = t;
+  let target = null;
+  for (let i = 0; i < args.length; i++) {
+    const t = args[i].v;
+    if (t === "-R" || t === "--repo") { explicitRepo = args[++i]?.v ?? null; continue; }
+    if (t.startsWith("--repo=")) { explicitRepo = t.slice("--repo=".length); continue; }
+    if (t === "--match-head-commit") { sha = args[++i]?.v ?? null; continue; }
+    if (t.startsWith("--match-head-commit=")) { sha = t.slice("--match-head-commit=".length); continue; }
+    if (PR_VALUE_FLAGS.has(t)) { i++; continue; }
+    if (MERGE_BOOL_SKIP.has(t) || t.startsWith("-")) continue;
+    if (target === null) target = t;
   }
   let pr = null;
-  if (rawTarget !== null) {
-    const full = /github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([0-9]+)/.exec(rawTarget);
-    const pathOnly = /\/pulls\/([0-9]+)/.exec(rawTarget);
-    if (full) {
-      pr = Number(full[2]);
-      repo = repo ?? full[1];
-    } else if (pathOnly) {
-      pr = Number(pathOnly[1]);
-    } else if (/^[0-9]+$/.test(rawTarget)) {
-      pr = Number(rawTarget);
-    }
+  let urlRepo = null;
+  if (target !== null) {
+    const full = /github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([0-9]+)/.exec(target);
+    if (full) { urlRepo = full[1]; pr = Number(full[2]); }
+    else if (/^[0-9]+$/.test(target)) pr = Number(target);
   }
-  if (pr === null) return [unknown("PR 번호를 확정할 수 없습니다(번호 또는 URL을 명시하세요)", { sha })];
-  repo = repo ?? envAssign.get("GH_REPO") ?? repoFromOrigin(cwd);
-  if (!repo || !isValidRepo(repo)) return [unknown("저장소를 확정할 수 없습니다(-R owner/repo 를 명시하세요)", { pr, sha })];
+  if (pr === null) return block("PR 번호를 확정할 수 없습니다(번호 또는 URL을 명시하세요)", { sha });
+  const repo = resolveRepo(explicitRepo ?? urlRepo, ctx);
+  if (!repo) return block("저장소를 확정할 수 없습니다(-R owner/repo 또는 GH_REPO 를 명시하세요)", { pr, sha });
   return [{ repo, pr, sha, problem: null }];
 }
 
-// 명령 세그먼트 하나를 판정한다. 병합이 아니면 빈 배열.
-function analyzeSegment(segment, cwd, depth) {
-  if (depth > MAX_DEPTH) return [unknown("셸 중첩이 너무 깊어 판정할 수 없습니다")];
-  const tokens = segment.split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) return [];
-
-  // bash/sh -c "<문자열>": 안쪽 문자열을 같은 기준으로 다시 판정한다.
-  const shellAt = tokens.findIndex((t) => SHELLS.has(basename(t)));
-  if (shellAt >= 0) {
-    const cAt = tokens.indexOf("-c", shellAt);
-    if (cAt > shellAt) return analyzeText(tokens.slice(cAt + 1).join(" "), cwd, depth + 1);
+// gh 호출 하나의 판정. args 는 "gh" 다음 토큰들.
+function analyzeGh(args, ctx) {
+  if (args.length === 0) return [];
+  const a0 = args[0];
+  if (a0.dyn) return block("gh 하위 명령이 변수·치환이라 병합 여부를 판정할 수 없습니다");
+  const sub = a0.v;
+  if (sub.startsWith("-")) return block(`gh 앞쪽 플래그(${sub})는 허용하지 않습니다`);
+  if (sub === "api") {
+    if (args.slice(1).some((a) => a.dyn)) return block("gh api 인자에 변수·치환이 있어 판정할 수 없습니다");
+    return analyzeApi(args.slice(1), ctx);
   }
-
-  const ghAt = tokens.findIndex((t) => basename(t) === "gh");
-  if (ghAt < 0) {
-    // gh 없이 병합 경로나 pr merge 가 보이면 확정 불가로 차단한다(변수로 gh를 가린 경우).
-    const joined = tokens.join(" ");
-    if (/pulls\/\S*(merge|\$)/.test(joined) || /\bpr\s+mer/.test(joined)) {
-      return [unknown("gh 호출을 확인할 수 없어 병합 여부를 판정할 수 없습니다")];
+  if (sub === "pr") {
+    const a1 = args[1];
+    if (!a1) return [];
+    if (a1.dyn) return block("gh pr 하위 명령이 변수·치환이라 병합 여부를 판정할 수 없습니다");
+    if (a1.v.startsWith("-")) return block(`gh pr 하위 명령 앞 플래그(${a1.v})는 허용하지 않습니다`);
+    if (a1.v === "merge") {
+      if (args.slice(2).some((a) => a.dyn)) return block("gh pr merge 인자에 변수·치환이 있어 판정할 수 없습니다");
+      return analyzePrMerge(args.slice(2), ctx);
     }
-    return [];
+    if (GH_PR_PASS.has(a1.v)) return [];
+    return block(`gh pr ${a1.v} 는 허용 목록에 없어 차단합니다(병합 가능성 확인 불가)`);
   }
-  // 앞쪽 VAR=val 은 환경 설정이다(GH_REPO 등). 래퍼(env, command, xargs, timeout 등)는 건너뛴다.
-  const envAssign = new Map();
-  for (const t of tokens.slice(0, ghAt)) {
-    if (ENV_ASSIGN_RE.test(t)) {
-      const eq = t.indexOf("=");
-      envAssign.set(t.slice(0, eq), t.slice(eq + 1));
+  if (sub === "alias" || sub === "extension") return block(`gh ${sub} 는 명령 우회에 쓰일 수 있어 차단합니다`);
+  if (GH_TOP_PASS.has(sub)) return [];
+  if (sub === "repo" && args[1]?.v === "view") return [];
+  if (sub === "auth" && args[1]?.v === "status") return [];
+  return block(`gh ${sub} 는 허용 목록에 없어 차단합니다`);
+}
+
+// 명령 시작 위치들: 앞쪽 VAR=val 과 래퍼를 건너뛴 첫 명령, xargs·parallel·find -exec 뒤의 명령.
+function commandStarts(tokens) {
+  const starts = new Set();
+  let i = 0;
+  while (i < tokens.length) {
+    const { v, dyn } = tokens[i];
+    if (!dyn && ENV_ASSIGN_RE.test(v)) { i++; continue; }
+    if (!dyn && WRAPPERS.has(basename(v))) {
+      i++;
+      while (i < tokens.length && (tokens[i].v.startsWith("-") || /^[0-9.]+[smhd]?$/.test(tokens[i].v))) i++;
+      continue;
+    }
+    break;
+  }
+  if (i < tokens.length) starts.add(i);
+  for (let j = 0; j < tokens.length; j++) {
+    const v = tokens[j].v;
+    if (basename(v) === "xargs" || basename(v) === "parallel" || v === "-exec" || v === "-execdir" || v === "-ok") {
+      let k = j + 1;
+      while (k < tokens.length && (tokens[k].v.startsWith("-") || /^[0-9]+$/.test(tokens[k].v) || tokens[k].v === "{}")) k++;
+      if (k < tokens.length) starts.add(k);
     }
   }
-  const sub = tokens.slice(ghAt);
-  if (sub[1] === "api") return parseApi(sub);
-  if (sub[1] !== undefined && hasVar(sub[1])) {
-    return [unknown("gh 하위 명령이 변수라 병합 여부를 판정할 수 없습니다")];
+  return [...starts];
+}
+
+function analyzeCommandAt(tokens, start, ctx, depth) {
+  const cmd = tokens[start];
+  const args = tokens.slice(start + 1);
+  if (cmd.dyn) {
+    // 명령 위치가 변수·치환이면 gh 여부를 알 수 없다. 병합 신호가 구간에 있을 때만 차단한다.
+    return SIGNAL_RE.test(ctx.segmentText) ? block("명령 위치가 변수·치환이라 gh 여부를 확인할 수 없습니다") : [];
   }
-  if (sub[1] === "pr" && sub[2] !== undefined && sub[2].length >= 3 && "merge".startsWith(sub[2])) {
-    return parsePrMerge(sub, envAssign, cwd);
+  const base = basename(cmd.v);
+  if (SHELLS.has(base) || base === "eval") {
+    const cAt = base === "eval" ? -1 : args.findIndex((a) => a.v === "-c");
+    if (cAt >= 0) return analyzeText(args.slice(cAt + 1).map((a) => a.v).join(" "), ctx.cwd, ctx.env, ctx.processEnv, depth + 1);
+    if (base === "eval") return analyzeText(args.map((a) => a.v).join(" "), ctx.cwd, ctx.env, ctx.processEnv, depth + 1);
+    // -c 없이 셸을 띄우면 표준 입력의 명령을 실행할 수 있다. 병합 신호가 있으면 차단한다.
+    return /gh|merge|pulls/.test(ctx.segmentText) ? block("셸로 넘어간 명령을 확인할 수 없어 차단합니다") : [];
+  }
+  if (base === "gh") {
+    // xargs·parallel·find -exec 뒤의 gh 는 인자가 어디서 오는지 알 수 없으므로 허용하지 않는다.
+    const viaWrapper = tokens.slice(0, start).some((t) => ["xargs", "parallel", "-exec", "-execdir", "-ok"].includes(basename(t.v)) || ["-exec", "-execdir", "-ok"].includes(t.v));
+    if (viaWrapper) return block("xargs·parallel·find -exec 뒤의 gh는 허용하지 않습니다");
+    return analyzeGh(args, ctx);
   }
   return [];
 }
 
-function analyzeText(text, cwd, depth) {
+function analyzeText(text, cwd, env, processEnv, depth) {
+  if (depth > MAX_DEPTH) return block("명령 중첩이 너무 깊어 판정할 수 없습니다");
+  const sub = extractSubstitutions(text);
   const out = [];
-  for (const segment of segmentsOf(text)) out.push(...analyzeSegment(segment, cwd, depth));
+  for (const innerText of sub.inner) out.push(...analyzeText(innerText, cwd, env, processEnv, depth + 1));
+  for (const tokens of tokenize(sub.text)) {
+    const segmentText = tokens.map((t) => t.v).join(" ");
+    const segEnv = {};
+    for (const t of tokens) {
+      if (t.dyn || !ENV_ASSIGN_RE.test(t.v)) break;
+      const eq = t.v.indexOf("=");
+      segEnv[t.v.slice(0, eq)] = t.v.slice(eq + 1);
+    }
+    const ctx = { cwd, segmentText, env: { ...env, ...segEnv }, processEnv };
+    for (const start of commandStarts(tokens)) out.push(...analyzeCommandAt(tokens, start, ctx, depth));
+  }
   return out;
 }
 
-// 명령 전체에서 병합 대상 목록을 만든다. 병합이 아니면 빈 배열.
-export function mergeTargets(command, cwd) {
-  return analyzeText(normalizeCommand(command), cwd, 0);
+// 명령 전체에서 병합 대상 목록을 만든다. 병합 형태가 아니면 빈 배열.
+export function mergeTargets(command, cwd, processEnv = process.env) {
+  return analyzeText(command, cwd, {}, processEnv, 0);
 }
 
 function denyOutput(reason) {
@@ -185,19 +314,19 @@ function denyOutput(reason) {
 export function evaluateMergeReceiptGuard(hookInput, env = process.env) {
   if (!hookInput || typeof hookInput !== "object" || hookInput.tool_name !== "Bash") return null;
   const command = hookInput.tool_input?.command;
-  if (typeof command !== "string" || !/gh|pulls|merge|\$/.test(command)) return null;
+  if (typeof command !== "string" || command === "") return null;
   const cwd = typeof hookInput.cwd === "string" && hookInput.cwd !== "" ? hookInput.cwd : process.cwd();
   try {
-    for (const t of mergeTargets(command, cwd)) {
+    for (const t of mergeTargets(command, cwd, env)) {
       if (t.problem) return denyOutput(t.problem);
-      if (!t.sha) return denyOutput("sha 인자가 없어 병합할 HEAD를 고정할 수 없습니다(SHA 고정 병합 규칙 위반)");
+      if (!isSha(t.sha)) return denyOutput("sha 인자가 없거나 40자리 소문자 hex가 아니어서 병합할 HEAD를 고정할 수 없습니다(SHA 고정 병합 규칙 위반)");
       const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env });
       if (!v.ok) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}]`);
     }
     return null;
   } catch {
-    // fail-closed: 병합 형태가 의심되는데 판정이 실패했으면 차단한다.
-    if (/gh|pulls|merge/.test(command)) return denyOutput("검수 영수증 판정 중 오류가 나서 병합을 막았습니다");
+    // fail-closed: 병합 신호가 보이는데 판정이 실패했으면 차단한다.
+    if (SIGNAL_RE.test(command)) return denyOutput("검수 영수증 판정 중 오류가 나서 병합을 막았습니다");
     return null;
   }
 }
