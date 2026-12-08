@@ -293,4 +293,18 @@ ok("TH-PC-025 normal heading and diagram labels keep the same units", () => {
   assert.deepEqual(diagram.needles, ["시작", "끝"]);
 });
 
+// RPL-373 F1: 서로게이트 쌍(이모지) 뒤의 제목이 누락되면 누락 검사가 PASS로 뒤집힌다. UTF-16 인덱스로 맞춘다.
+ok("TH-PC-026 emoji (surrogate pair) before a heading keeps the heading after it", () => {
+  assert.deepEqual(extractUnits("😀\n## Title A\n").filter((u) => u.kind === "heading").map((u) => u.label), ["Title A"]);
+  assert.deepEqual(
+    extractUnits("## 🚀 배포 결과\n\n본문입니다.\n\n## 두번째 제목\n").filter((u) => u.kind === "heading").map((u) => u.label),
+    ["🚀 배포 결과", "두번째 제목"],
+  );
+  const original = "## 🚀 배포 결과\n\n## 09. Trade-off\n\n본문 문장입니다 충분히 길게 씁니다.\n";
+  const draft = "## 🚀 배포 결과\n\n본문 문장입니다 충분히 길게 씁니다.\n";
+  const report = checkPublishDraft(draft, { original });
+  assert.equal(report.verdict, "BLOCK", "빠진 제목이 PASS로 뒤집혔다");
+  assert.ok(report.missing.some((item) => item.kind === "heading" && item.label === "09. Trade-off"));
+});
+
 console.log(`tech-hive publish check: ${passed} PASS (offline fixtures; real Confluence write and rendering NOT_RUN)`);
