@@ -182,4 +182,80 @@ for (const [label, phrase] of [
   ["report korean F1", "보고는 한국어 F1 형식으로 쓴다"],
 ]) assert.ok(spec.includes(phrase), `spec must keep ${label}: ${phrase}`);
 
+// 9. RPL-390 승인 전달 필수 필드(전달 ID·만료), 재수신·만료 규칙, [수신] 줄 (§6.1·§6.2·§6.3)
+for (const [label, phrase] of [
+  ["relay id line with timestamp", "- 전달 ID: <YYYYMMDD-HHMM>-<짧은 slug>"],
+  ["relay expiry line", "- 만료: <YYYY-MM-DD HH:MM 시간대>"],
+  ["expired relay not approved", "만료가 지난 전달은 승인으로 보지 않는다"],
+  ["replayed or late older relay ignored", "같은 전달 ID를 다시 받거나 이미 처리한 것보다 옛 전달 ID가 늦게 도착하면 무시한다"],
+  ["no reversal of received approval", "이미 받은 승인을 뒤집지 않는다"],
+  ["receipt first line", "마지막 답변의 첫 줄은 `[수신] <전달 ID> 수락|거부|미확인`이다"],
+  ["order checks receipt via list_events", "Order는 `list_events`로 [수신] 줄을 확인한다"],
+  ["premise trusted device", "Order 세션은 신뢰된 기기 보호 세션이다"],
+  ["premise untrusted error", "`elevated_session_untrusted_device`"],
+  ["direct send only via trust card", "`confirm_repository_trust` 카드로 승인한 세션만 직접 보낼 수 있다"],
+  ["direct send irreversible", "영구 제한되며 되돌릴 수 없다"],
+  ["trust never auto changed", "신뢰 설정은 Order나 이 스킬이 자동으로 바꾸지 않는다"],
+]) assert.ok(spec.includes(phrase), `spec must keep ${label}: ${phrase}`);
+
+for (const path of ["skills/work-assignment/SKILL.md", "skills/handoff-prompt/SKILL.md"]) {
+  const text = read(path);
+  for (const [label, phrase] of [
+    ["communication block heading", "## 오더 세션과의 통신"],
+    ["owner-typed order session id", "- Order 세션 ID: <id>"],
+    ["relay format", "[승인 전달]"],
+    ["relay id", "전달 ID: <YYYYMMDD-HHMM>-<짧은 slug>"],
+    ["relay expiry", "만료: <YYYY-MM-DD HH:MM 시간대>"],
+    ["one-time relay", "1회용"],
+    ["non-relayable actions", "병합, master·main push, 보호 대상 규칙 파일 수정, 운영 배포"],
+    ["receipt line", "[수신] <전달 ID> 수락|거부|미확인"],
+    ["result report block", "[오더 보고]"],
+    ["order reads with list_events", "`list_events`"],
+    ["pull default path", "마지막 답변이다(§6.3)"],
+    ["untrusted device error", "`elevated_session_untrusted_device`"],
+    ["trust card condition", "`confirm_repository_trust`"],
+    ["spec link", "docs/harness/communication-spec.md"],
+  ]) assert.ok(text.includes(phrase), `${path} must include ${label}: ${phrase}`);
+}
+
+// 10. RPL-390 확장: 공통 보고 형식·event_uuid 식별 (§6.6), 전달 실패 복구 (§6.5)
+for (const [label, phrase] of [
+  ["failure recovery heading", "### 6.5 전달 실패 복구"],
+  ["policy reject is policy", "`elevated_session_untrusted_device`는 플랫폼 정책 거부다."],
+  ["zero auto retry", "자동 재시도는 0회다."],
+  ["recorded as delivery failure", "결과를 \"전달 실패\"로 기록한다. \"전달됨\"으로 쓰지 않는다."],
+  ["switch to last-answer report", "보내려던 세션은 마지막 답변 보고(6.3)로 전환한다."],
+  ["no trust change or bypass", "신뢰 설정을 바꾸거나 우회하지 않는다."],
+  ["trust card owner request only", "Owner가 명시 요청한 세션에만 제시한다"],
+  ["trust card irreversible in 6.5", "승인하면 영구 제한되며 되돌릴 수 없다."],
+  ["report format heading", "### 6.6 공통 보고 형식과 식별"],
+  ["report applies to both kinds", "Order가 만든 하위 세션과 Owner가 만든 독립 세션 모두."],
+  ["report field 1 session", "- 출발 세션: <세션 ID> → 대상: <Order 또는 Owner>"],
+  ["report field 2 jira", "- 관련 Jira: <RPL-000 · 한 줄 설명>"],
+  ["report field 3 time validity", "- 작성 시각: <YYYY-MM-DD HH:MM 시간대> / 유효기간: <YYYY-MM-DD HH:MM 시간대>"],
+  ["report field 4 result", "- 결과·근거: <한 줄 + SHA·링크>"],
+  ["report field 5 blocked", "- 미완료·차단: <없으면 없음>"],
+  ["report field 6 next", "- 다음 행동 제안: <제안 한 줄, 실행 아님>"],
+  ["report field 7 not approval", "- 승인 아님: 이 보고는 Owner 승인이 아니다."],
+  ["event uuid identity", "런타임 event_uuid(`list_events`·`get_event`)"],
+  ["uuid once", "같은 uuid는 1회만 처리한다."],
+  ["latest event wins", "가장 늦은 이벤트를 최신으로 본다."],
+  ["expired or cancelled ignored", "유효기간이 지났거나 `[취소] <이전 보고>` 줄이 있으면 무시한다."],
+  ["list_sessions mine", "`list_sessions` mine"],
+  ["no owner handoff fallback", "조회할 수 없으면 Owner에게 직접 인계를 요청한다."],
+  ["receipt not approval", "수신 확인은 승인이 아니다."],
+  ["read-only no write", "보고를 읽은 것만으로 구현·배포·원격 쓰기를 하지 않는다."],
+  ["direct send success unknown", "직접 전송이 성공한 조건은 UNKNOWN(확인 안 됨)이다."],
+]) assert.ok(spec.includes(phrase), `spec must keep ${label}: ${phrase}`);
+
+for (const path of ["skills/work-assignment/SKILL.md", "skills/handoff-prompt/SKILL.md"]) {
+  const text = read(path);
+  for (const phrase of ["docs/harness/communication-spec.md` §6.6", "docs/harness/communication-spec.md` §6.5"]) {
+    assert.ok(text.includes(phrase), `${path} must link spec section: ${phrase}`);
+  }
+}
+for (const path of ["skills/execution-recovery/SKILL.md", "skills/cloud-local-session-bridge/SKILL.md"]) {
+  assert.ok(read(path).includes("docs/harness/communication-spec.md` §6.5"), `${path} must link §6.5 for relay refusal`);
+}
+
 console.log("communication spec contract: PASS");
