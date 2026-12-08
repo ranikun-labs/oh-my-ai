@@ -1315,11 +1315,16 @@ try {
   const managedSettings = JSON.parse(
     fs.readFileSync(path.join(productRoot, "claude", "settings.json"), "utf8"),
   );
+  // RPL-389: AskUserQuestion matcher는 결정 로그 대기 큐 기록용 의도된 PostToolUse 항목이므로 activity 집계에서 분리해 검증한다.
   const activityHooks = managedSettings.hooks.PostToolUse
-    .filter(group => group.matcher !== "Skill")
+    .filter(group => group.matcher !== "Skill" && group.matcher !== "AskUserQuestion")
     .flatMap(group => group.hooks);
   assert.equal(activityHooks.length, 1);
   assert.match(activityHooks[0].command, /hook claude PostToolUse/);
+  const decisionQueueGroups = managedSettings.hooks.PostToolUse.filter(group => group.matcher === "AskUserQuestion");
+  assert.equal(decisionQueueGroups.length, 1);
+  assert.equal(decisionQueueGroups[0].hooks.length, 1);
+  assert.match(decisionQueueGroups[0].hooks[0].command, /hook claude PostToolUse/);
   assert.equal(managedSettings.hooks.SessionEnd.length, 1);
   assert.match(managedSettings.hooks.SessionEnd[0].hooks[0].command, /hook claude SessionEnd/);
 } finally {
