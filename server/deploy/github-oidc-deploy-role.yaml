@@ -3,9 +3,10 @@ Description: >-
   GitHub Actions OIDC deploy role for the remote-harness Lambda pilot (RPL-292).
   Owner가 AWS 콘솔에서 한 번만 만든다. 장기 액세스 키 없이 environment lambda-pilot 실행만 이 역할을 맡을 수 있다.
   destroy / delete-url 권한은 일부러 넣지 않는다 (파괴적 작업은 Owner 로컬 전용).
-  실행 역할(<FunctionName>-<Region>-exec)은 이 스택이 미리 만든다. 배포 역할은 IAM 쓰기 권한이 없다
+  실행 역할(<FunctionName>-<Region>-exec)은 기본으로 이 스택이 미리 만든다(CreateExecRole=true).
+  로컬 스크립트로 이미 배포해 역할이 있으면 CreateExecRole=false 로 기존 역할을 재사용한다. 배포 역할은 IAM 쓰기 권한이 없다
   (배포 역할이 실행 역할 정책을 바꾸면 공개 URL과 합쳐져 계정 권한 상승이 되기 때문).
-  실행 역할을 지우려면 이 스택을 삭제한다 (lambda-pilot.sh destroy는 CloudFormation 관리 역할을 지우지 않는다).
+  스택이 만든 실행 역할을 지우려면 이 스택을 삭제한다 (lambda-pilot.sh destroy는 CloudFormation 관리 역할을 지우지 않는다).
 
 Parameters:
   FunctionName:
@@ -30,8 +31,17 @@ Parameters:
     Default: ""
     Description: CreateOidcProvider=false 일 때 기존 GitHub OIDC 공급자 ARN.
 
+  CreateExecRole:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      true 면 이 스택이 실행 역할을 만든다. 로컬 lambda-pilot.sh 로 이미 배포해 역할이 있으면 false 로 하고 기존 역할을 재사용한다.
+      재사용하려면 기존 역할의 소유 태그(Project=remote-harness-pilot, ManagedBy=script)가 맞아야 한다.
+
 Conditions:
   CreateProvider: !Equals [!Ref CreateOidcProvider, "true"]
+  CreateExec: !Equals [!Ref CreateExecRole, "true"]
 
 Rules:
   ExistingProviderArnRequired:
@@ -51,8 +61,10 @@ Resources:
 
   # Lambda 실행 역할. lambda-pilot.sh 가 쓰는 것과 같은 신뢰 정책·인라인 정책(logs-write)·소유 태그.
   # 배포 시 스크립트는 --skip-role-write 로 이 역할을 읽기만 한다.
+  # CreateExecRole=false 면 만들지 않는다. 배포 역할 정책은 ExecRole 리소스를 참조하지 않고 파라미터로 만든 ARN을 쓰므로 두 모드에서 같다.
   ExecRole:
     Type: AWS::IAM::Role
+    Condition: CreateExec
     Properties:
       RoleName: !Sub ${FunctionName}-${Region}-exec
       AssumeRolePolicyDocument:
@@ -129,11 +141,11 @@ Resources:
                 Action:
                   - iam:GetRole
                   - iam:ListRoleTags
-                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/${FunctionName}-${Region}-exec
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${FunctionName}-${Region}-exec
               - Sid: PassExecRoleToLambdaOnly
                 Effect: Allow
                 Action: iam:PassRole
-                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/${FunctionName}-${Region}-exec
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${FunctionName}-${Region}-exec
                 Condition:
                   StringEquals:
                     iam:PassedToService: lambda.amazonaws.com

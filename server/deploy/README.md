@@ -41,7 +41,7 @@ Owner가 장기 AWS 키 없이, 승인 버튼을 거쳐 `.github/workflows/remot
 
 ### 처음 한 번만 (Owner)
 
-1. AWS 콘솔 CloudFormation에서 `github-oidc-deploy-role.yaml`로 스택을 만든다. 파라미터는 `FunctionName`(기본 `ranikun-remote-harness-pilot`), `Region`(기본 `ap-northeast-2`), `CreateOidcProvider`다. 계정에 GitHub OIDC 공급자가 이미 있으면 `false`로 하고 `ExistingOidcProviderArn`을 채운다. IAM 리소스 생성 확인란을 체크한다.
+1. AWS 콘솔 CloudFormation에서 `github-oidc-deploy-role.yaml`로 스택을 만든다. 파라미터는 `FunctionName`(기본 `ranikun-remote-harness-pilot`), `Region`(기본 `ap-northeast-2`), `CreateOidcProvider`, `CreateExecRole`(기본 `true`, 5번 참고)다. 계정에 GitHub OIDC 공급자가 이미 있으면 `false`로 하고 `ExistingOidcProviderArn`을 채운다. IAM 리소스 생성 확인란을 체크한다.
 2. 스택 출력 `DeployRoleArn`을 복사한다.
 3. GitHub 저장소 Settings → Environments → `lambda-pilot`을 만들고 아래를 설정한다.
    - Required reviewers: Owner. "Prevent self-review"는 **꺼 둔다** (켜면 Owner가 자기 배포를 승인할 수 없다).
@@ -49,6 +49,8 @@ Owner가 장기 AWS 키 없이, 승인 버튼을 거쳐 `.github/workflows/remot
    - Environment variables(secrets가 아니다): `AWS_DEPLOY_ROLE_ARN`, `AWS_REGION`, `AWS_ACCOUNT_ID`
 4. 이 역할은 `repo:ranikun-labs/oh-my-ai:environment:lambda-pilot` 실행만 맡을 수 있다. 다른 environment와 fork PR은 sub 값이 달라 거부된다. 같은 environment를 쓰는 다른 브랜치는 sub로 구분되지 않으므로 위의 배포 브랜치 규칙이 막는다. 후속 강화 후보(미구현): OIDC sub에 `job_workflow_ref`를 넣는 sub 커스터마이징 (https://docs.github.com/en/actions/security-for-github-actions/security-hardening-your-deployments/about-security-hardening-with-openid-connect#customizing-the-token-claims).
 5. 실행 역할(`<이름>-<리전>-exec`)은 이 스택이 만든다. 배포 역할은 IAM 쓰기 권한이 없고, workflow는 `lambda-pilot.sh deploy --skip-role-write`로 이 역할을 읽기만 한다. 역할이 없거나 소유 태그가 다르면 아무것도 바꾸기 전에 중단한다. 스택이 만든 역할은 `destroy`가 지우지 않는다. 지우려면 스택을 삭제한다.
+   - 이미 로컬 `lambda-pilot.sh deploy`로 배포해 이 역할이 있으면 `CreateExecRole=false`로 스택을 만든다. 같은 이름의 역할을 스택이 또 만들려 하면 AlreadyExists로 실패하기 때문이다. 기존 역할은 소유 태그(`Project=remote-harness-pilot`, `ManagedBy=script`)가 이미 맞으므로 그대로 쓸 수 있고, `--skip-role-write`가 그 역할을 읽기만 한다. 배포 역할 권한은 두 모드에서 같다.
+   - `destroy` 동작은 모드마다 다르다. 로컬에서 만든 역할(`CreateExecRole=false`)은 로컬 `destroy`가 지운다. 스택이 만든 역할(`true`)은 `destroy`가 건너뛰고, 스택을 삭제해야 지워진다.
 6. Budgets(비용 알림)는 CI가 만들지 않는다(`--budget-email`을 주지 않는다). 필요하면 Owner가 로컬에서 `deploy --budget-email <주소>`를 한 번 실행한다.
 
 ### 실행
