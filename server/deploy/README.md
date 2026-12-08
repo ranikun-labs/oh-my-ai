@@ -36,7 +36,7 @@
 
 ## GitHub Actions 배포
 
-Owner가 장기 AWS 키 없이, 승인 버튼을 거쳐 `.github/workflows/remote-harness-lambda-deploy.yml`로 배포·정지할 수 있다. 배포 로직은 `lambda-pilot.sh` 하나만 쓴다.
+Owner가 장기 AWS 키 없이 `.github/workflows/remote-harness-lambda-deploy.yml`로 배포·정지할 수 있다. 승인 버튼(Required reviewers)은 없다. master 병합이 배포 승인을 대신하며, 배포 로직은 `lambda-pilot.sh` 하나만 쓴다.
 **`destroy`와 `delete-url`은 이 workflow에 없다.** 파괴적 작업은 계속 Owner 로컬에서만 한다. 배포 역할에도 삭제 권한이 없다.
 
 ### 처음 한 번만 (Owner)
@@ -44,8 +44,8 @@ Owner가 장기 AWS 키 없이, 승인 버튼을 거쳐 `.github/workflows/remot
 1. AWS 콘솔 CloudFormation에서 `github-oidc-deploy-role.yaml`로 스택을 만든다. 파라미터는 `FunctionName`(기본 `ranikun-remote-harness-pilot`), `Region`(기본 `ap-northeast-2`), `CreateOidcProvider`, `CreateExecRole`(기본 `true`, 5번 참고)다. 계정에 GitHub OIDC 공급자가 이미 있으면 `false`로 하고 `ExistingOidcProviderArn`을 채운다. IAM 리소스 생성 확인란을 체크한다.
 2. 스택 출력 `DeployRoleArn`을 복사한다.
 3. GitHub 저장소 Settings → Environments → `lambda-pilot`을 만들고 아래를 설정한다.
-   - Required reviewers: Owner. "Prevent self-review"는 **꺼 둔다** (켜면 Owner가 자기 배포를 승인할 수 없다).
-   - Deployment branches: master만 (Selected branches). **필수다.** 다른 브랜치가 이 environment로 실행되는 것을 막는 것은 이 규칙이다.
+   - Required reviewers: **설정하지 않는다** (승인 버튼 없음). Owner 승인은 master 병합으로 이뤄지고, 병합 후 배포는 자동으로 실행된다.
+   - Deployment branches: master만 (Selected branches). **필수다.** 다른 브랜치가 이 environment로 실행되는 것을 막는 것은 이 규칙이다. workflow의 `master` 조건만으로는 막을 수 없다. 다른 브랜치가 workflow 파일을 고쳐 그 조건을 빼면 environment 토큰을 받을 수 있으므로, 이 규칙이 실제 차단선이다.
    - Environment variables(secrets가 아니다): `AWS_DEPLOY_ROLE_ARN`, `AWS_REGION`, `AWS_ACCOUNT_ID`
 4. 이 역할은 `repo:ranikun-labs/oh-my-ai:environment:lambda-pilot` 실행만 맡을 수 있다. 다른 environment와 fork PR은 sub 값이 달라 거부된다. 같은 environment를 쓰는 다른 브랜치는 sub로 구분되지 않으므로 위의 배포 브랜치 규칙이 막는다. 후속 강화 후보(미구현): OIDC sub에 `job_workflow_ref`를 넣는 sub 커스터마이징 (https://docs.github.com/en/actions/security-for-github-actions/security-hardening-your-deployments/about-security-hardening-with-openid-connect#customizing-the-token-claims).
 5. 실행 역할(`<이름>-<리전>-exec`)은 이 스택이 만든다. 배포 역할은 IAM 쓰기 권한이 없고, workflow는 `lambda-pilot.sh deploy --skip-role-write`로 이 역할을 읽기만 한다. 역할이 없거나 소유 태그가 다르면 아무것도 바꾸기 전에 중단한다. 스택이 만든 역할은 `destroy`가 지우지 않는다. 지우려면 스택을 삭제한다.
@@ -55,7 +55,8 @@ Owner가 장기 AWS 키 없이, 승인 버튼을 거쳐 `.github/workflows/remot
 
 ### 실행
 
-Actions 탭 → "Remote harness Lambda pilot deploy" → Run workflow(master) → `action` 선택 → Owner가 승인한다.
+Actions 탭 → "Remote harness Lambda pilot deploy" → Run workflow(master) → `action` 선택. 승인 버튼 없이 바로 실행된다.
+`status`·`stop`·`resume`·`deploy`는 수동 실행 시 즉시 돈다.
 
 | action | 하는 일 |
 |---|---|
@@ -64,7 +65,7 @@ Actions 탭 → "Remote harness Lambda pilot deploy" → Run workflow(master) �
 | `stop` | 긴급 정지(동시 실행 0). 가장 빠른 길이다. 로컬 `lambda-pilot.sh stop`도 같다 |
 | `resume` | 정지 해제(동시 실행 2) |
 
-master에 `server/**`, `contracts/**`, `scripts/lib/**`, 이 workflow 파일 변경이 병합되면 `deploy`가 자동으로 대기하고, 같은 승인 버튼을 거쳐야 실행된다.
+master에 `server/**`, `contracts/**`, `scripts/lib/**`, 이 workflow 파일 변경이 병합되면 `deploy`가 자동으로 실행된 뒤 같은 방식으로 검증한다(토큰 없는 `POST /mcp` 401, 동시 실행 2). 실패하면 job이 실패로 끝난다.
 `deploy`는 동시 실행을 2로 다시 맞추므로 정지(`stop`) 상태가 풀린다.
 
 ### 토큰
@@ -76,7 +77,11 @@ master에 `server/**`, `contracts/**`, `scripts/lib/**`, 이 workflow 파일 변
 
 ### 알려진 한계
 
-- 배포 역할은 함수 코드와 환경변수를 올리고 읽을 수 있다. 실행 역할은 로그 쓰기만 가능하지만, 배포 승인(Owner)이 이 경계의 마지막 방어선이다.
+- 배포 역할은 함수 코드와 환경변수를 올리고 읽을 수 있다. 이 경계의 방어선은 다음 세 가지다.
+  1. Owner가 승인한 master 병합만 배포로 이어진다.
+  2. 배포 브랜치는 master만 허용하고, OIDC 신뢰 정책은 environment `lambda-pilot`의 정확한 subject로 제한한다.
+  3. 배포 역할에는 IAM 쓰기·삭제 권한이 없다. 그래서 피해 범위는 이 함수와 그 토큰으로 한정된다.
+- 알려진 한계: 승인 버튼(reviewer)이 없으므로, 위 경로(`server/**`, `contracts/**`, `scripts/lib/**`, workflow)를 건드려 master에 도달한 커밋은 두 번째 확인 없이 배포된다. 병합 리뷰가 유일한 검사다.
 - 토큰을 Secrets Manager 등으로 옮겨 배포 역할이 값을 읽지 못하게 하는 것은 이번 범위 밖이다 (후속 후보).
 
 ## 명령 요약
