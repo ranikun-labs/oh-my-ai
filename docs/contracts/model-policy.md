@@ -299,30 +299,40 @@ Tests: FX-MP-032 to FX-MP-053 in `scripts/test-model-policy.mjs` (fixture git re
 
 - `efforts` values come from `low/medium/high/xhigh/max`; `modes` values from `standard/fast`. Anything else is invalid.
 - Every `by_model` key must also appear in `models`. A model with no `by_model` entry is treated as unsupported (fail-closed), same as the library rule above.
+- **Installed file is strict (fail-closed).** The installed file (read by `check`/`status`) and the committed file (read by `install-approved`) must carry `by_model`, with an entry for every model listed in that provider's `models`. A missing `by_model`, or a listed model without an entry, is invalid: `RUNTIME_CAPABILITIES_INVALID`.
+- **Explicit flag keeps the legacy rule.** `--runtime-capabilities FILE` (`check`, `validate`) is a tooling input, not the installed approval. It still accepts a provider-level entry without `by_model` (provider `efforts`/`modes` apply), as described in "Validation and runtime support".
 - Unknown keys inside a provider entry are invalid.
 
 **Where it comes from.** Only from the trusted policy source, as a file committed on the same approved commit as the policy. The default repo path is `policy/runtime-capabilities.json`. `install-approved --capabilities-file REL` overrides it. The same checks apply as for the policy: committed as a regular blob on `refs/remotes/origin/<branch>`, working copy byte-identical with no local change, clean relative path, no symlink. The policy and the capabilities are both read from one resolved commit SHA, never from two separate ref reads.
 
 **Install behavior (`install-approved`).**
 - Both files are validated before anything is written. A failing capabilities check denies the whole install and nothing is written.
-- The capabilities file is absent from the approved commit and absent from the working copy: the policy is installed alone and the result reports `capabilities: "absent"`. No failure. Any previously installed capabilities file is removed, so a stale declaration never stays next to a newer policy (fail-closed).
+- Default path (`--capabilities-file` not given): the capabilities file is absent from the approved commit and absent from the working copy. The policy is installed alone and the result reports `capabilities: "absent"`. No failure. Any previously installed capabilities file is removed, so a stale declaration never stays next to a newer policy (fail-closed).
+- Explicit path (`--capabilities-file REL` given) and REL is not committed on the approved commit: `DENY INSTALL_NOT_COMMITTED`, nothing written. An explicitly named file that is missing is a refusal, not `absent`.
 - The capabilities file is present in the working copy but not committed on the approved commit: `DENY INSTALL_NOT_COMMITTED`, nothing written.
+- The capabilities file is committed but fails the strict schema (see "Installed file is strict"): `DENY RUNTIME_CAPABILITIES_INVALID`, nothing written.
 - The capabilities file is committed and valid: installed with the policy. The result reports `capabilities: "installed"`, or `"already_installed"` when the installed bytes are identical.
 - Installation is idempotent. Re-running with identical policy and capabilities returns `ALREADY_INSTALLED`.
 
 **Check and status.** When `check` gets no `--runtime-capabilities` flag, it reads the installed file:
 - Absent: `runtimeCapabilities` is undefined, so the decision is `RUNTIME_UNSUPPORTED` (unchanged fail-closed).
 - Present and valid: used as the runtime input for the normal policy and runtime checks.
-- Present but unreadable, not JSON, or schema-invalid: `DENY RUNTIME_CAPABILITIES_INVALID` (exit 1), with the reasons. Nothing is inferred.
+- Present but unreadable, not JSON, schema-invalid, or missing `by_model` / a listed model's entry (strict rule above): `DENY RUNTIME_CAPABILITIES_INVALID` (exit 1), with the reasons. Nothing is inferred.
 - An explicit `--runtime-capabilities FILE` still overrides the installed file.
 
 **What this proves and what it does not.** This file is an **Owner declaration** of what the runtime supports, approved by the same trusted-source path as the policy. It is not runtime proof. A declared model is not evidence that a live session actually ran that model at that effort. Effective-model evidence comes from usage observation (RPL-419), not from this file. A wrong declaration is caught only by that observation, so the Owner review of the file is the approval step and usage observation is the later check.
 
 **Limits.** Installation writes two files one after another, each by atomic rename, and rolls back the first if the second fails. A crash between the two renames can still leave a mismatched pair (policy from one version, capabilities from another). Re-running `install-approved` repairs it. The install does not run the `validate --runtime-capabilities` rule (every enabled policy model declared by the capabilities); the resolver's runtime check still fails closed for anything undeclared.
 
-**Decision code.** `RUNTIME_CAPABILITIES_INVALID` (DENY) is returned only by `check` when the installed file is present and fails the schema. It is not part of `resolveModelSelection`.
+`apply` and `rollback` do not change the capabilities file. After either one, the installed capabilities stay as they were. To realign them with a policy version, re-run `install-approved` from the trusted commit that carries the matching capabilities file.
 
-Tests: FX-MP-054 to FX-MP-067 in `scripts/test-model-policy.mjs`. The install refusals use the codes in the list above, plus `RUNTIME_CAPABILITIES_INVALID` for a committed capabilities file that fails the schema (nothing is written). When the policy is already installed and only the capabilities changed, only the capabilities file is replaced (no archive). When a capabilities removal happens, the result carries `capabilities_removed: true`.
+**Decision code.** `RUNTIME_CAPABILITIES_INVALID` (DENY) is returned by:
+- `check` (and `status` reports the state) when the installed file is present and fails the strict schema;
+- `install-approved` when the committed capabilities file fails the strict schema.
+
+It is not part of `resolveModelSelection`.
+
+Tests: FX-MP-054 to FX-MP-070 in `scripts/test-model-policy.mjs` (FX-MP-068 strict `by_model`, FX-MP-069 explicit missing file denied, FX-MP-070 review_grades provider). The install refusals use the codes in the list above, plus `RUNTIME_CAPABILITIES_INVALID` for a committed capabilities file that fails the schema (nothing is written). When the policy is already installed and only the capabilities changed, only the capabilities file is replaced (no archive). When a capabilities removal happens, the result carries `capabilities_removed: true`.
 
 ## 신모델 대응 절차 (new model onboarding)
 
@@ -375,6 +385,7 @@ never names the models; the names live only here, in the private file.
 - Grades, low to high: `low`, `standard`, `high`, `gate`, `expert`. The public criteria are in `config/review-policy.json`.
 - Shape: `review_grades: { <grade>: [ { provider, model, effort }, ... ] }`. Keys are optional. An absent key means the feature is not in use.
 - Validation (`validateModelPolicy`): every tuple must name a model in the same policy, that model must be `enabled`, and the effort must be `true` for that model. Unknown grade keys, duplicates inside one grade, and non-object values are rejected. The `mode` is not part of a reviewer tuple.
+- Provider (RPL-436): a tuple's `provider` must be `anthropic` or `openai`. Any other value is a validation error. The receipt's `claude`/`codex` names are mapped to these two in `scripts/lib/review-receipt.mjs` (RPL-421).
 - `resolveReviewGrade(policy, {provider, model, effort})` returns the highest grade whose list contains the tuple, or `null`. Use it only on a policy that passed validation (`loadExecutionPolicy`).
 - `reviewerDefaults(policy, grade)` returns a copy of that grade's tuples (`[]` when absent). An unknown grade name throws.
 - Only an ACTIVE policy counts. A DRAFT file that carries `review_grades` is ignored for execution (`POLICY_NOT_APPROVED`).
