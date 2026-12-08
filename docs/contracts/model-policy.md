@@ -276,6 +276,8 @@ Delta receipts (RPL-395 Delta, `config/review-policy.json` `delta`): `--review-k
 - A delta is accepted only on top of a stored full receipt for the same PR at `base_sha` (its verdict is MERGE_READY or CHANGES_REQUIRED, its grade is at least the PR grade, and its reviewer still passes the current policy).
 - The delta reviewer must satisfy `delta_grade` (same private or legacy rules).
 - `delta_grade` below the PR grade is allowed only when `git diff --no-renames --name-only base_sha head_sha` (run in the guard's working directory) touches no boundary path. A boundary path is any `delta.boundary_paths` glob or any path containing `delta.boundary_path_keywords`. If the changed files cannot be determined (no git, unknown SHA), the delta cannot go below the PR grade (fail-closed).
+- The PR grade of a delta is the base full receipt's grade. A delta whose recorded `grade` differs is denied. A delta on the same SHA as its base is denied.
+- While the base has unresolved findings (verdict not MERGE_READY, or BLOCKER or MAJOR above 0), `delta_grade` must be at least the base grade.
 - Full receipts are also kept per SHA (`pr-<n>.full-<sha>.json`). A later delta overwrites only the latest receipt (`pr-<n>.json`), never the full history. The merge still pins the latest receipt's SHA.
 - Known limit: the guard checks the diff of the SHAs it is given. It does not check what the delta reviewer actually read.
 
