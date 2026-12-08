@@ -79,7 +79,7 @@ const cases = [
   ["env wrapper push blocked", bash("env FOO=1 /usr/bin/env git push origin feat/x"), noRplBranch, true],
   ["brace group push blocked", bash("{ make test; git push origin feat/x; }"), noRplBranch, true],
   ["subshell push blocked", bash("(make test; git push origin feat/x)"), noRplBranch, true],
-  ["gh -R pr create allowed with key in body", bash("gh -R o/r pr create --title 'RPL-166 guard' --body b"), namedBranch, false],
+  ["gh -R pr create without --head: head unknown, denied (RPL-392 fail-closed)", bash("gh -R o/r pr create --title 'RPL-166 guard' --body b"), namedBranch, true],
   ["bash -c push of a compliant branch allowed", bash("bash -c 'git push origin feat/RPL-166-x'"), noRplBranch, false],
   ["bash -c push of a keyless name denied by naming (RPL-392)", bash("bash -c 'git push origin RPL-166'"), noRplBranch, true],
   // Non-blocking negatives: data, not commands.
@@ -180,7 +180,7 @@ for (const [label, event, options, expectBlock] of cases) {
   const decision = evaluatePreToolUse(event, options);
   assert.equal(denied(decision), expectBlock, `${label}: ${JSON.stringify(decision)}`);
   if (expectBlock && event.tool_name === "Bash") {
-    assert.match(decision.hookSpecificOutput.permissionDecisionReason, /AskUserQuestion으로 티켓 선택을 물어라|브랜치 이름 규칙 위반 \(RPL-392\)/, label);
+    assert.match(decision.hookSpecificOutput.permissionDecisionReason, /AskUserQuestion으로 티켓 선택을 물어라|브랜치 이름 규칙 위반 \(RPL-392\)|브랜치 이름을 알 수 없어/, label);
   }
 }
 
@@ -613,7 +613,7 @@ gitIn(crossPlain, "remote", "add", "origin", "https://github.com/acme-labs/plain
 gitIn(crossCwd, "remote", "add", "origin", "https://github.com/acme-labs/cwd-8.git");
 expectDeny("[M1b] gh -R opted-in repo from non-opted cwd (no key) denied", inRepo(crossCwd, "gh -R acme-labs/target-8 pr create --title t --body b"));
 expectAllow("[M1b control] gh -R non-opted repo from non-opted cwd allowed", inRepo(crossCwd, "gh -R acme-labs/plain-8 pr create --title t --body b"));
-expectAllow("[M1b control] gh -R opted-in repo with key in command allowed", inRepo(crossCwd, "gh -R acme-labs/target-8 pr create --title 'RPL-166 x' --body b"));
+expectDeny("[M1b control] gh -R other repo without --head denied: head branch unknown (RPL-392 fail-closed)", inRepo(crossCwd, "gh -R acme-labs/target-8 pr create --title 'RPL-166 x' --body b"));
 expectAllow("[M1b control] gh -R opted-in repo with keyed --head allowed", inRepo(crossCwd, "gh -R acme-labs/target-8 pr create --head feat/RPL-166-x --title t --body b"));
 
 // MAJOR 1c: `--all` / `--mirror` push every local branch, and each pushed ref is judged on its own.
@@ -808,7 +808,9 @@ assert.equal(denied(withEnv("true", () => evaluatePreToolUse(bash('gh pr create 
 // CLI path: the hook process sees CLAUDE_CODE_REMOTE and denies a keyless title in an unmarked checkout.
 {
   const dir = mkdtempSync(path.join(os.tmpdir(), "rpl-311-cloud-"));
-  spawnSync("git", ["init", "-q", dir], { encoding: "utf8" });
+  spawnSync("git", ["init", "-q", "-b", "feat/RPL-311-cloud", dir], { encoding: "utf8" });
+  // RPL-392 review: an unborn checkout has no readable branch, which now fails closed. Give it a commit and a named branch.
+  spawnSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init"], { encoding: "utf8" });
   const run = (envValue, command) => {
     const env = { ...process.env };
     if (envValue === undefined) delete env.CLAUDE_CODE_REMOTE; else env.CLAUDE_CODE_REMOTE = envValue;
@@ -835,6 +837,8 @@ assert.equal(denied(withEnv("true", () => evaluatePreToolUse(bash('gh pr create 
   };
   const r371Cwd = makeRepo("rpl371-cwd", "feat/no-ticket");
   const r371CwdKeyed = makeRepo("rpl371-cwd-keyed", "feat/RPL-371-cwd");
+  // RPL-392 review: positive controls need a compliant branch; r371Cwd stays keyless for the bypass denials.
+  const r371Named = makeRepo("rpl371-named", "feat/RPL-371-cwd");
   const r371Target = makeRepo("rpl371-target", "feat/no-ticket");
   const inR = (cwd, command) => ({ tool_name: "Bash", tool_input: { command }, cwd });
   // 1) commit message only
@@ -863,17 +867,18 @@ assert.equal(denied(withEnv("true", () => evaluatePreToolUse(bash('gh pr create 
   denyCase("[RPL-371 6] --base and --milestone consume --title=RPL-1", inR(r371Cwd, "gh pr create --title t --body b --base master --milestone --title=RPL-1"));
   denyCase("[RPL-371 6] short -l consumes --body=RPL-1 (control, already denied)", inR(r371Cwd, "gh pr create --title t --body b -l --body=RPL-1"));
   // Controls: the legitimate positions keep passing.
-  denyCase("[RPL-371 ctl] --body-file - then --body key denied by naming (RPL-392)", inR(r371Cwd, "gh pr create --title t --body-file - --body 'RPL-1'"));
-  denyCase("[RPL-371 ctl] --title with key and --body-file - denied by naming (RPL-392)", inR(r371Cwd, "gh pr create --title 'RPL-1 x' --body-file - --label x"));
-  denyCase("[RPL-371 ctl] --title=RPL-1 form denied by naming (RPL-392)", inR(r371Cwd, "gh pr create --title=RPL-1 --body b"));
-  denyCase("[RPL-371 ctl] -tRPL-1 cluster denied by naming (RPL-392)", inR(r371Cwd, "gh pr create -tRPL-1 -b b"));
+  denyCase("[RPL-392] key in PR title does not clear a keyless non-matching branch", inR(r371Cwd, "gh pr create --title 'RPL-1 x' --body b"));
+  allowCase("[RPL-371 ctl] --body-file - then --body key", inR(r371Named, "gh pr create --title t --body-file - --body 'RPL-1'"));
+  allowCase("[RPL-371 ctl] --title with key and --body-file -", inR(r371Named, "gh pr create --title 'RPL-1 x' --body-file - --label x"));
+  allowCase("[RPL-371 ctl] --title=RPL-1 form", inR(r371Named, "gh pr create --title=RPL-1 --body b"));
+  allowCase("[RPL-371 ctl] -tRPL-1 cluster", inR(r371Named, "gh pr create -tRPL-1 -b b"));
   allowCase("[RPL-371 ctl] key in pushed branch name allowed", inR(r371Cwd, "git push origin feat/RPL-371-x"));
-  denyCase("[RPL-371 ctl] key in gh pr create --title denied by naming (RPL-392)", inR(r371Cwd, "gh pr create --title 'RPL-1 x' --body b"));
-  denyCase("[RPL-371 ctl] key in gh pr create --body denied by naming (RPL-392)", inR(r371Cwd, "gh pr create --title t --body 'Jira: RPL-1'"));
-  denyCase("[RPL-371 ctl] key in gh pr create -b denied by naming (RPL-392)", inR(r371Cwd, "gh pr create --title t -b 'RPL-7'"));
-  denyCase("[RPL-371 ctl] key in gh pr create --body=value denied by naming (RPL-392)", inR(r371Cwd, "gh pr create --title t --body=RPL-7"));
-  denyCase("[RPL-371 ctl] key in REST pulls body field denied by naming (RPL-392)", inR(r371Cwd, "gh api repos/{owner}/{repo}/pulls -f title=t -f body='RPL-1' -f head=feat/x"));
-  denyCase("[RPL-371 ctl] key in REST pulls title field denied by naming (RPL-392)", inR(r371Cwd, "gh api repos/{owner}/{repo}/pulls -f 'title=RPL-303 guard' -f head=feat/x -f base=master"));
+  allowCase("[RPL-371 ctl] key in gh pr create --title", inR(r371Named, "gh pr create --title 'RPL-1 x' --body b"));
+  allowCase("[RPL-371 ctl] key in gh pr create --body", inR(r371Named, "gh pr create --title t --body 'Jira: RPL-1'"));
+  allowCase("[RPL-371 ctl] key in gh pr create -b", inR(r371Named, "gh pr create --title t -b 'RPL-7'"));
+  allowCase("[RPL-371 ctl] key in gh pr create --body=value", inR(r371Named, "gh pr create --title t --body=RPL-7"));
+  allowCase("[RPL-371 ctl] key in REST pulls body field", inR(r371Named, "gh api repos/{owner}/{repo}/pulls -f title=t -f body='RPL-1' -f head=feat/RPL-303-x"));
+  allowCase("[RPL-371 ctl] key in REST pulls title field", inR(r371Named, "gh api repos/{owner}/{repo}/pulls -f 'title=RPL-303 guard' -f head=feat/RPL-303-x -f base=master"));
   allowCase("[RPL-371 ctl] keyed cwd branch with keyless title/body PR allowed", inR(r371CwdKeyed, "gh pr create --title t --body b"));
   denyCase("[RPL-371 ctl] PR title key clears its own call (naming still denies) in a chained command", inR(r371Cwd, "git commit -m 'x' && gh pr create --title 'RPL-1 x' --body b"));
   if (rpl371.length) assert.fail(`RPL-371 bypass cases:\n  ${rpl371.join("\n  ")}`);
@@ -882,7 +887,7 @@ assert.equal(denied(withEnv("true", () => evaluatePreToolUse(bash('gh pr create 
 
 // RPL-392: branch-name rule. Names are judged by the pure verdict, then through the PreToolUse path (new branch and PR create).
 const nameFixtures = [
-  ["feat/RPL-1-a", "pass"], ["fix/RPL-22-a-b", "pass"], ["dev", "pass"], ["main", "pass"], ["master", "pass"], ["develop", "pass"],
+  ["feat/RPL-1-a", "pass"], ["fix/RPL-22-a-b", "pass"], ["perf/RPL-1-a", "pass"], ["build/RPL-1-a", "pass"], ["revert/RPL-1-a", "pass"], ["style/RPL-1-a", "pass"], ["dev", "pass"], ["main", "pass"], ["master", "pass"], ["develop", "pass"],
   ["claude/foo", "warn"],
   ["RPL-387-x", "deny"], ["feature/RPL-1-a", "deny"], ["feat/rpl-1-a", "deny"], ["feat/RPL-1-A_b", "deny"], ["review/x", "deny"],
 ];
@@ -904,6 +909,67 @@ for (const [label, event, options, expected] of namePathCases) {
   const decision = evaluatePreToolUse(event, options);
   const actual = denied(decision) ? "deny" : decision?.systemMessage ? "warn" : "pass";
   if (actual !== expected) nameFailures.push(`${label}: expected ${expected}, got ${actual} ${JSON.stringify(decision)}`);
+}
+// RPL-392 review regressions: exact remote-tracking match, tag targets, deletions, fail-closed unknown names.
+const gitRx = (dir, ...args) => spawnSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { encoding: "utf8" });
+const regressionFailures = [];
+const suffixRepo = makeRepo("rpl392-suffix", "feat/RPL-392-suffix");
+gitRx(suffixRepo, "update-ref", "refs/remotes/origin/release/hotfix-RPL-392", "HEAD");
+{
+  // A remote branch `release/hotfix` must not make a new `hotfix` count as existing.
+  const decision = evaluatePreToolUse(inRepo(suffixRepo, "git push origin hotfix-RPL-392"), realOptions);
+  if (!denied(decision) || !/브랜치 이름 규칙 위반 \(RPL-392\)/u.test(decision.hookSpecificOutput.permissionDecisionReason)) {
+    regressionFailures.push(`suffix bypass: expected RPL-392 naming deny, got ${JSON.stringify(decision)}`);
+  }
+}
+const exactRepo = makeRepo("rpl392-exact", "feat/RPL-392-exact");
+gitRx(exactRepo, "update-ref", "refs/remotes/origin/hotfix-RPL-392", "HEAD");
+{
+  // Exact existing remote branch with a non-matching name: warned, not denied.
+  const decision = evaluatePreToolUse(inRepo(exactRepo, "git push origin hotfix-RPL-392"), realOptions);
+  if (denied(decision) || !/기존 원격 브랜치 갱신 경고/u.test(decision?.systemMessage ?? "")) {
+    regressionFailures.push(`exact update: expected warning only, got ${JSON.stringify(decision)}`);
+  }
+}
+{
+  // Same name on a remote other than the push target does not count as existing.
+  gitRx(exactRepo, "update-ref", "refs/remotes/upstream/other-RPL-392", "HEAD");
+  const decision = evaluatePreToolUse(inRepo(exactRepo, "git push origin other-RPL-392"), realOptions);
+  if (!denied(decision) || !/브랜치 이름 규칙 위반 \(RPL-392\)/u.test(decision.hookSpecificOutput.permissionDecisionReason)) {
+    regressionFailures.push(`other remote: expected new-branch naming deny, got ${JSON.stringify(decision)}`);
+  }
+}
+const tagRepo = makeRepo("rpl392-tag", "feat/RPL-392-tag");
+gitRx(tagRepo, "tag", "RPL-392-v1");
+gitRx(tagRepo, "tag", "v1.0");
+{
+  const keyed = evaluatePreToolUse(inRepo(tagRepo, "git push origin RPL-392-v1"), realOptions);
+  if (denied(keyed)) regressionFailures.push(`tag with key denied: ${JSON.stringify(keyed)}`);
+  const plain = evaluatePreToolUse(inRepo(tagRepo, "git push origin v1.0"), realOptions);
+  if (/브랜치 이름 규칙 위반/u.test(plain?.hookSpecificOutput?.permissionDecisionReason ?? "")) {
+    regressionFailures.push(`tag v1.0 named as branch: ${JSON.stringify(plain)}`);
+  }
+  const refForm = evaluatePreToolUse(inRepo(tagRepo, "git push origin refs/tags/v1.0"), realOptions);
+  if (/브랜치 이름 규칙 위반/u.test(refForm?.hookSpecificOutput?.permissionDecisionReason ?? "")) {
+    regressionFailures.push(`refs/tags/ form named as branch: ${JSON.stringify(refForm)}`);
+  }
+}
+{
+  // Deleting a remote branch carries no new name, so the naming rule does not apply to it.
+  const decision = evaluatePreToolUse(inRepo(exactRepo, "git push origin :review-old-RPL-392"), realOptions);
+  if (/브랜치 이름 규칙 위반/u.test(decision?.hookSpecificOutput?.permissionDecisionReason ?? "")) {
+    regressionFailures.push(`deletion named as new branch: ${JSON.stringify(decision)}`);
+  }
+}
+const detachedRepo = makeRepo("rpl392-detached", "feat/RPL-392-detached");
+gitRx(detachedRepo, "checkout", "--detach", "-q");
+{
+  // Unreadable branch name (detached HEAD) fails closed.
+  const decision = evaluatePreToolUse(inRepo(detachedRepo, "git push origin"), realOptions);
+  if (!denied(decision)) regressionFailures.push(`detached HEAD push passed: ${JSON.stringify(decision)}`);
+}
+if (regressionFailures.length) {
+  throw new Error(`RPL-392 regression cases:\n  ${regressionFailures.join("\n  ")}`);
 }
 if (nameFailures.length) {
   throw new Error(`RPL-392 branch-name cases:\n  ${nameFailures.join("\n  ")}`);
