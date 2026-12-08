@@ -18,7 +18,10 @@ import {
   createPendingHandoffManualResumeAttemptOutcomeService,
 } from "./lib/pending-handoff-manual-resume-attempt-outcome.mjs";
 
-const rpl95ModulePath = process.env.F4_RPL95_USER_LOCAL_STATE_MODULE;
+// CI는 이 변수로 모듈 경로를 명시한다. 로컬 실행(변수 없음)에서는 저장소 안의 같은 모듈을 기본값으로 쓴다.
+// 변수가 있으면 그 값을, 없으면 기본값을 쓰며, 두 경우 모두 절대 경로여야 한다(아래 assert).
+const rpl95ModulePath = process.env.F4_RPL95_USER_LOCAL_STATE_MODULE
+  || fileURLToPath(new URL("./lib/user-local-state.mjs", import.meta.url));
 const repositoryCwd = process.env.F4_TEST_REPOSITORY_CWD ?? process.cwd();
 assert.equal(typeof rpl95ModulePath, "string", "pin the RPL-95 source module path");
 assert.equal(path.isAbsolute(rpl95ModulePath), true, "the RPL-95 source module path must be absolute");
