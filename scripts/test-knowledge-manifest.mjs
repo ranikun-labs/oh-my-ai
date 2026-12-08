@@ -465,6 +465,137 @@ test("in_review / in-review / in review map to draft; status_raw keeps the origi
   assert.equal(byId["ADR-0054"].status_raw, "In review — 2026-12 검토 중");
 });
 
+// ---------- RPL-348: 목록 밖 문서 보고 (check 출력·annotation·step summary) ----------
+// 환경변수를 명시적으로 고른다. 테스트 러너 자신이 GitHub Actions 에서 돌아도 기본값은 "환경변수 없음"이다.
+function cliEnv(args, extra = {}) {
+  const env = { ...process.env };
+  for (const k of ["GITHUB_ACTIONS", "GITHUB_WORKSPACE", "GITHUB_STEP_SUMMARY"]) delete env[k];
+  Object.assign(env, extra);
+  const r = spawnSync(process.execPath, [CLI, "knowledge", ...args], { encoding: "utf8", env });
+  return { code: r.status, out: r.stdout, err: r.stderr };
+}
+
+const MIXED_FILES = {
+  "adr/ADR-0001-listed.md": "# 목록 결정\n\n| 항목 | 값 |\n| --- | --- |\n| id | ADR-0001 |\n| status | Accepted |\n",
+  "notes.md": "# 메모\n머리말 id 없음, 기록 칸 밖\n",
+  "adr/README.md": "# ADR\n색인\n",
+  "internal-plan.md": "---\ninternal: true\n---\n# 내부 계획\n",
+  "scratch.md": "# 임시\n",
+  ".gitignore": "scratch.md\n",
+  "bad-id.md": "---\nid: bad id!\nstatus: accepted\n---\n# 잘못된 id\n",
+};
+
+test("check: 목록에 없는 문서를 사유별로 세고 경로를 보여 주며 종료 코드 0(PASS)을 유지한다", () => {
+  const dir = fixture("unlisted-text", MIXED_FILES);
+  assert.equal(cli(["manifest", dir, "--apply"]).code, 0);
+  const r = cliEnv(["check", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /목록에 없는 문서 5개 \(id 없음·기록 칸 밖 1, 기록 칸 README 1, internal 1, gitignore 1, id 형식 불일치 1\)/);
+  assert.match(r.out, /  - notes\.md \(id 없음·기록 칸 밖\)/);
+  assert.match(r.out, /  - bad-id\.md \(id 형식 불일치\)/);
+  assert.doesNotMatch(r.out, /adr\/README\.md \(/, "기록 칸 README 는 경로 목록이 아니라 개수에만 든다");
+  assert.match(r.out, /knowledge check: PASS/);
+  assert.doesNotMatch(r.out, /::warning/, "GITHUB_ACTIONS 가 없으면 annotation 은 없다");
+});
+
+test("check: 경로 목록은 최대 20개이고 넘으면 '외 N개'", () => {
+  const files = {};
+  for (let i = 0; i < 23; i++) files[`loose-${String(i).padStart(2, "0")}.md`] = "# 머리말 없음\n";
+  const dir = fixture("unlisted-cap", files);
+  assert.equal(cli(["manifest", dir, "--apply"]).code, 0);
+  const r = cliEnv(["check", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /목록에 없는 문서 23개 \(id 없음·기록 칸 밖 23/);
+  assert.equal(r.out.split("\n").filter(l => /^  - loose-/.test(l)).length, 20);
+  assert.match(r.out, /^ {2}외 3개$/m);
+});
+
+test("GITHUB_ACTIONS=true: annotation 은 file= 상대경로로 나가고 상한 50개 뒤 '외 N개' 1줄", () => {
+  const files = {};
+  for (let i = 0; i < 55; i++) files[`bad-${String(i).padStart(2, "0")}.md`] = `---\nid: bad id ${i}\n---\n# x\n`;
+  const ws = fixture("gha-ws", {});
+  const dir = path.join(ws, "docs-repo");
+  for (const [rel, c] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), c);
+  }
+  spawnSync("git", ["init", "-q", dir]);
+  assert.equal(cli(["manifest", dir, "--apply"]).code, 0);
+  const r = cliEnv(["check", dir], { GITHUB_ACTIONS: "true", GITHUB_WORKSPACE: ws });
+  assert.equal(r.code, 0, r.err);
+  const ann = r.out.split("\n").filter(l => l.startsWith("::warning"));
+  assert.equal(ann.length, 50);
+  assert.match(ann[0], /^::warning file=docs-repo\/bad-00\.md::/);
+  assert.match(r.out, /^외 5개$/m);
+  assert.match(r.out, /knowledge check: PASS/);
+});
+
+test("annotation 이스케이프: %, CR, LF 는 %25 %0D %0A, 속성의 : , 는 %3A %2C 로 바뀐다", async () => {
+  const mod = await import(path.join(repoRoot, "scripts", "lib", "knowledge.mjs"));
+  assert.equal(mod.ghEscapeMessage("100% a\rb\nc"), "100%25 a%0Db%0Ac");
+  assert.equal(mod.ghEscapeProperty("a:b,c%\n"), "a%3Ab%2Cc%25%0A");
+  const dir = fixture("gha-escape", {
+    "adr/ADR-0001-x.md": "# 결정\n\n| 항목 | 값 |\n| --- | --- |\n| id | ADR-0001 |\n| status | 100%완료 |\n",
+  });
+  assert.equal(cli(["manifest", dir, "--apply"]).code, 0);
+  const r = cliEnv(["check", dir], { GITHUB_ACTIONS: "true", GITHUB_WORKSPACE: path.dirname(dir) });
+  assert.equal(r.code, 0, r.err);
+  const line = r.out.split("\n").find(l => l.startsWith("::warning"));
+  assert.ok(line, r.out);
+  assert.match(line, /^::warning file=gha-escape\/adr\/ADR-0001-x\.md::/);
+  assert.doesNotMatch(line.split("::").slice(2).join("::"), /(^|[^%])%(?!25|0D|0A)/, "메시지의 % 는 모두 이스케이프");
+  assert.match(line, /100%25완료/);
+});
+
+test("GITHUB_WORKSPACE 밖이면 file= 없이 annotation 을 낸다", () => {
+  const dir = fixture("gha-outside", { "notes.md": "# 머리말 없음\n" });
+  assert.equal(cli(["manifest", dir, "--apply"]).code, 0);
+  const other = fixture("gha-elsewhere", {});
+  const r = cliEnv(["check", dir], { GITHUB_ACTIONS: "true", GITHUB_WORKSPACE: other });
+  assert.equal(r.code, 0, r.err);
+  const ann = r.out.split("\n").filter(l => l.startsWith("::warning"));
+  assert.equal(ann.length, 1);
+  assert.equal(ann[0].startsWith("::warning::"), true, ann[0]);
+});
+
+test("GITHUB_STEP_SUMMARY: 요약 markdown 을 append 하고, 쓰기 실패해도 결과(exit 0)는 그대로다", () => {
+  const dir = fixture("summary", MIXED_FILES);
+  assert.equal(cli(["manifest", dir, "--apply"]).code, 0);
+  const summary = path.join(root, "summary-out.md");
+  fs.writeFileSync(summary, "기존 내용\n");
+  const r = cliEnv(["check", dir], { GITHUB_STEP_SUMMARY: summary, GITHUB_WORKSPACE: root });
+  assert.equal(r.code, 0, r.err);
+  const text = fs.readFileSync(summary, "utf8");
+  assert.match(text, /^기존 내용\n/, "기존 내용을 지우지 않고 append 한다");
+  assert.match(text, /## knowledge check: PASS/);
+  assert.match(text, /\| 목록에 없는 문서 \| 5 \|/);
+  assert.match(text, /목록에 없는 문서 사유: id 없음·기록 칸 밖 1, 기록 칸 README 1, internal 1, gitignore 1, id 형식 불일치 1/);
+  assert.match(text, /`summary\/notes\.md`/);
+  const dirAsFile = path.join(root, "summary-is-dir");
+  fs.mkdirSync(dirAsFile, { recursive: true });
+  const r2 = cliEnv(["check", dir], { GITHUB_STEP_SUMMARY: dirAsFile, GITHUB_WORKSPACE: root });
+  assert.equal(r2.code, 0, r2.err);
+  assert.match(r2.out, /knowledge check: PASS/);
+});
+
+test("종료 코드 불변: 구조 오류(중복 id)는 여전히 exit 1, annotation 에도 나온다", () => {
+  const dir = fixture("structural", {
+    "adr/ADR-0001-a.md": "# a\n",
+    "adr/ADR-0001-b.md": "# b\n",
+  });
+  const r = cliEnv(["check", dir], { GITHUB_ACTIONS: "true", GITHUB_WORKSPACE: root });
+  assert.equal(r.code, 1);
+  assert.match(r.out, /knowledge check: FAIL/);
+});
+
+test("manifest JSON 은 목록 밖 집계를 싣지 않는다(바이트 불변 근거: 키는 기존 3개뿐)", () => {
+  const dir = fixture("manifest-shape", MIXED_FILES);
+  const r = cli(["manifest", dir]);
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(Object.keys(JSON.parse(r.out)), ["schema_version", "source", "documents"]);
+  assert.doesNotMatch(r.out, /unlisted|internal|gitignore/);
+});
+
 fs.rmSync(root, { recursive: true, force: true });
 if (failed) {
   console.log(`${failed} test(s) failed`);
