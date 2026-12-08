@@ -9,6 +9,15 @@ Description: >-
   스택이 만든 실행 역할을 지우려면 이 스택을 삭제한다 (lambda-pilot.sh destroy는 CloudFormation 관리 역할을 지우지 않는다).
 
 Parameters:
+  GitHubOidcSubject:
+    Type: String
+    Default: "repo:ranikun-labs@211108135/oh-my-ai@1253020391:environment:lambda-pilot"
+    AllowedPattern: "^repo:[^:*?]+:environment:lambda-pilot$"
+    Description: >-
+      OIDC 토큰 sub 클레임과 정확히 같아야 한다 (와일드카드 불가). 이 조직은 불변 ID 형식
+      repo:<owner>@<owner_id>/<repo>@<repo_id>:environment:<env> 로 sub를 발급한다.
+      조직·저장소가 기본 클레임을 쓰면 repo:ranikun-labs/oh-my-ai:environment:lambda-pilot 형태다.
+      실제 값은 실패한 실행의 CloudTrail AssumeRoleWithWebIdentity 이벤트 또는 sub 클레임 조회로 확인한다.
   FunctionName:
     Type: String
     Default: ranikun-remote-harness-pilot
@@ -108,9 +117,10 @@ Resources:
             Condition:
               # 정확히 이 저장소의 lambda-pilot environment 실행만 허용한다. 와일드카드 없음.
               # fork PR, 다른 브랜치·environment의 토큰은 sub가 달라 거부된다.
+              # sub 형식은 조직 설정에 따라 다르다(GitHubOidcSubject 파라미터 설명 참고). 불일치하면 AssumeRoleWithWebIdentity가 거부된다.
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                token.actions.githubusercontent.com:sub: repo:ranikun-labs/oh-my-ai:environment:lambda-pilot
+                token.actions.githubusercontent.com:sub: !Ref GitHubOidcSubject
       Policies:
         - PolicyName: remote-harness-lambda-pilot-deploy
           PolicyDocument:
