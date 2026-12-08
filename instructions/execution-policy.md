@@ -72,6 +72,43 @@ AI는 레벨을 바꾸지 않는다. 레벨 변경은 Owner만 한다. AI가 파
 
 이 훅은 실수 방지용 advisory이며 보안 경계가 아니다. base64 디코드·`eval`·스크립트 안에서 키 이름을 조립하는 간접 쓰기, 다른 도구나 MCP를 통한 쓰기는 막지 못한다.
 
+## 진행 방식 (Run mode)
+
+실행 모드·승인 레벨과 별개 축이다. 정하는 것은 "언제 멈추고, 언제 검수하고, 언제 보고하는지"다.
+
+키는 `HARNESS_RUN_MODE`, 값은 `step` | `goal`, 기본값은 `goal`이다 (RPL-349, Owner 결정 2026-12-08).
+
+- `goal`: 승인된 Objective 안의 일을 끝까지 구현하고 검수는 마지막에 한 번만 받는다.
+  - 구현을 모두 먼저 하고, 독립 작업은 병렬로 한다.
+  - Writer가 테스트와 CI까지 확인한다.
+  - 독립 검수는 마지막에 1번, 그 목표의 모든 PR과 고정 HEAD를 묶어서 받는다.
+  - BLOCKER나 게이트 MAJOR가 나오면 같은 Writer가 고치고, 바뀐 부분만 Delta 검수를 1번 받는다.
+  - 병합은 승인 레벨 규칙을 따른다.
+  - 보고는 목표 단위로 1번 한다.
+  - 중간에 멈추는 경우는 셋뿐이다: 고정 목록의 Owner 확인 대상, 실제 차단, 같은 작업 2회 실패.
+- `step`: 지금 방식이다. 작업 단위로 검수·보고하고, 다음 작업으로 넘어갈 때 확인한다.
+
+한 번만 덮어쓰기: `/dev-main-flow goal`·`/dev-main-flow step` (Codex는 `$dev-main-flow goal|step`). 그 실행에만 적용한다.
+
+### 진행 방식 결정 순서
+
+1. 환경 변수 `HARNESS_RUN_MODE`
+2. `profiles/local/<profile>/PROFILE.md`의 `HARNESS_RUN_MODE=<값>` 줄 (`HARNESS_PROFILE`이 있을 때)
+3. 기본값 `goal`
+
+알 수 없는 값은 `step`으로 취급한다. 더 조심하는 쪽이다. `ohmyai status`·`doctor`가 경고한다.
+
+### 다른 설정과의 관계
+
+- 진행 방식은 승인 범위를 넓히지 않는다.
+- 승인 레벨이 `careful`이면 단계마다 확인한다. 두 설정이 부딪히면 더 자주 멈추는 쪽을 따른다.
+- 위 고정 목록, 즉시 보고 경계(`docs/harness/batch-report-composition.md`), 독립 검수 필수, senior MAJOR 규칙, 세션 간 전달(relay) 규칙은 모든 값에서 그대로다.
+- 알려진 비용: 검수를 끝에 몰면 앞 작업의 결함을 늦게 발견해 재작업이 커질 수 있다. 서로 의존하는 작업이 많으면 Owner가 `step`을 고를 수 있다.
+
+### 진행 방식 변경 금지
+
+AI는 이 값을 바꾸지 않는다. 승인 레벨 가드(`scripts/lib/approval-level-guard.mjs`)가 `HARNESS_RUN_MODE` 대입도 같은 방식으로 거부하고, 읽기·검색은 허용한다. 이 훅도 advisory이며 보안 경계가 아니다.
+
 ## 공통 안전 규칙
 
 모든 모드에서 다음은 금지한다.

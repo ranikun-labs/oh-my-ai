@@ -43,6 +43,8 @@ const EXECUTION_MODES = ["suggest-only", "patch-with-approval", "auto-apply"];
 // RPL-317: 승인 레벨은 실행 모드와 별개 축이다. 정의는 instructions/execution-policy.md.
 export const APPROVAL_LEVELS = ["careful", "report", "delegate"];
 const DEFAULT_APPROVAL_LEVEL = "report";
+export const RUN_MODES = ["step", "goal"];
+const DEFAULT_RUN_MODE = "goal";
 const GENERATED_FILES = ["CLAUDE.md", "claude/CLAUDE.md", "AGENTS.md", "MINE.md", "skills/skill-index.json"];
 
 // ---------- entry ----------
@@ -353,6 +355,30 @@ export function approvalLevel(repoRoot, env) {
   return { value: DEFAULT_APPROVAL_LEVEL, source, invalid: raw };
 }
 
+// RPL-349: 진행 방식. 기본 goal. 알 수 없는 값은 더 조심하는 step 으로 취급하고 invalid 로 표시한다.
+export function runMode(repoRoot, env) {
+  let raw = null;
+  let source = "default";
+  if (env.HARNESS_RUN_MODE) {
+    raw = env.HARNESS_RUN_MODE;
+    source = "env";
+  } else if (env.HARNESS_PROFILE) {
+    const file = path.join(repoRoot, "profiles", "local", env.HARNESS_PROFILE, "PROFILE.md");
+    try {
+      const m = fs.readFileSync(file, "utf8").match(/^[ \t]*HARNESS_RUN_MODE=([\w-]+)/m);
+      if (m) {
+        raw = m[1];
+        source = "profile";
+      }
+    } catch {
+      // 프로필 파일이 없으면 기본값
+    }
+  }
+  if (raw === null) return { value: DEFAULT_RUN_MODE, source };
+  if (RUN_MODES.includes(raw)) return { value: raw, source };
+  return { value: "step", source, invalid: raw };
+}
+
 const DEFAULT_BRANCH = "master";
 
 function realpathOr(p) {
@@ -486,6 +512,7 @@ function collectStatus(repoRoot, env) {
   const drift = instructionDrift(repoRoot);
   const mode = executionMode(repoRoot, env);
   const approval = approvalLevel(repoRoot, env);
+  const run = runMode(repoRoot, env);
   const hooks = hookReport(repoRoot, env);
   const config = safeConfig(env);
   const index = discoveryIndex(repoRoot);
@@ -537,6 +564,9 @@ function collectStatus(repoRoot, env) {
 
   if (approval.invalid !== undefined) add("WARN", "policy", `알 수 없는 승인 레벨: ${approval.invalid} → ${approval.value} 로 취급`);
   else add("OK", "policy", `approval=${approval.value} (${approval.source})`);
+
+  if (run.invalid !== undefined) add("WARN", "policy", `알 수 없는 진행 방식: ${run.invalid} → ${run.value} 로 취급`);
+  else add("OK", "policy", `run_mode=${run.value} (${run.source})`);
 
   if (config.error) add("FAIL", "config", config.error);
   else add("OK", "config", `update.policy=${config.values["update.policy"]} context.inject=${config.values["context.inject"]}`);
@@ -619,6 +649,7 @@ function collectStatus(repoRoot, env) {
     instructions: drift,
     execution_mode: mode,
     approval_level: approval,
+    run_mode: run,
     runtimes,
     core_skills: core,
     hooks,
@@ -674,6 +705,7 @@ function cmdStatus(repoRoot, env, args, { out }) {
     `  instructions  ${instr}`,
     `  policy        execution=${s.execution_mode.value} (${s.execution_mode.source})`,
     `  policy        approval=${s.approval_level.value} (${s.approval_level.source})${s.approval_level.invalid !== undefined ? ` [알 수 없는 값 ${s.approval_level.invalid} → report]` : ""}`,
+    `  policy        run_mode=${s.run_mode.value} (${s.run_mode.source})${s.run_mode.invalid !== undefined ? ` [알 수 없는 값 ${s.run_mode.invalid} → step]` : ""}`,
     `  runtimes      ${runtimeLine}`,
     `  core skills   ${coreLine} (ready/total)`,
     `  hooks         ${hookLine} (configured/enabled)`,
