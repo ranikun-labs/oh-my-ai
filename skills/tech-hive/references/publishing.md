@@ -52,30 +52,33 @@ Owner decision 2026-12-08: approved research may publish through the connector a
 
 Runtime order:
 1. Local Node: run `register`, `check` and the ledger exactly as in the default path.
-2. Remote `tech_hive_check_draft`: use only when it is actually reachable in this runtime. Record its result as returned. Do not assume reachability.
+2. Remote `tech_hive_check_draft`: use only when it is actually reachable in this runtime. Run it before and after the write. Record each verdict exactly as returned. Do not assume reachability.
 3. Connector-only: this variant, when neither 1 nor 2 can run.
 
 Connector-only steps:
 1. Gate: verify approval, exact target and bindings as in "Mutate only if permitted". Save the approved original to a local file so it can be compared later. No `register` is run, so no hook or ledger state is recorded.
+   - Node evidence is required first: run `node --version` and record its output, or the exact error. Without this evidence the variant must not be used. If Node 22.13+ runs, use the default ledger path instead, even when the connector is available.
 2. Duplicate search before any write. It must be complete:
    - Exact title `TH-<full SHA-256 of normalized canonical URL>`, using the same normalization as the ledger (fragments dropped, query parameters kept).
    - Source URL match across the specified Space and relevant page types.
    - Read every result page. Incomplete pagination, or completeness that cannot be established, means UNVERIFIED: stop. Only a complete empty result is a verified absence.
    - Any match means BLOCK (DUPLICATE) for human reconciliation. Do not create.
-3. Create once, and only after a verified absence and an approved exact body.
-4. Ambiguous, timed-out or lost response: never retry. Re-read by exact title, then by page ID if known. A title-exists rejection is re-read the same way and treated as existing-page state, not as a new create. If identity still cannot be verified, stop as UNVERIFIED.
-5. Readback: read the stored body and compare content units (headings, table cells, numbers with units, links, code, formulas, diagram labels, prose sentences) against the approved original. This manual comparison is not the checker. Report omission, format-only change and rendering unverified separately. Restore an omission only through a further approved update of the same page, after re-reading. Never mark it as done silently.
-6. Catalog/DB link: exactly one catalog row must link the page ID. Zero or multiple rows give PARTIAL with the page ID and row IDs preserved. Do not auto-delete, roll back or create a second page. Resume only the missing link after rerunning the duplicate search. An inaccessible catalog gives UNVERIFIED.
+3. Pre-create unit comparison: compare the outgoing body by hand against the approved original, unit by unit (headings, table cells, numbers with units, links, code, formulas, diagram labels, prose sentences). Any omission means do not create. Report the omission and stop.
+4. Create once, and only after a verified absence, a passing unit comparison and an approved exact body.
+5. Ambiguous, timed-out or lost response: never retry. Re-read by exact title, then by page ID if known. If a create is rejected with "title already exists", or any create response indicates an existing page, treat it as a possible concurrent publisher: stop as DUPLICATE/UNVERIFIED. Do not treat it as existing-page state, and do not link the catalog to that page. If identity still cannot be verified, stop as UNVERIFIED.
+6. Readback: read the stored body and compare content units (headings, table cells, numbers with units, links, code, formulas, diagram labels, prose sentences) against the approved original. This manual comparison is not the checker. Report omission, format-only change and rendering unverified separately. Restore an omission only through a further approved update of the same page, after re-reading. Never mark it as done silently.
+7. Catalog/DB link: exactly one catalog row must link the page ID. Zero or multiple rows give PARTIAL with the page ID and row IDs preserved. Do not auto-delete, roll back or create a second page. Resume only the missing link after rerunning the duplicate search. An inaccessible catalog gives UNVERIFIED.
 
 Required report fields for this variant:
-- Checker: NOT_RUN (or the remote result, if step 2 actually ran).
-- Ledger: UNVERIFIED. Without Node there is no ledger evidence, and a singleton is not conclusive without server-unique evidence.
+- Node evidence: the `node --version` output or its error. Without it, this variant is not used.
+- Checker: NOT_RUN when no remote checker ran. If the remote checker ran, record its verdict before and after the write exactly as returned.
+- Ledger: UNVERIFIED. Without Node there is no ledger evidence, and a singleton is not conclusive without server-unique evidence. Never PASS.
 - Hook enforcement: NOT_RUN when Node is absent, because the managed PreToolUse hook needs Node.
-- Render: NOT_RUN until viewed.
+- Render: NOT_RUN until viewed. Never PASS.
 - Unit comparison: the three groups above, from a manual comparison.
-- Never write PASS for checker, ledger or render in this variant.
+- Final status: UNVERIFIED even when the create and readback succeed, because the ledger is UNVERIFIED. Never DONE.
 
-Still BLOCK in every runtime: a checker BLOCK when it runs, any duplicate, permission or storage error, an incomplete search, or an unresolved ambiguous write. The single-publisher-per-source rule still applies. Without ledger evidence, an outcome is UNVERIFIED, not DONE.
+Still BLOCK in every runtime: a checker BLOCK when it runs, any duplicate, a create rejected as "title already exists" or any existing-page response, a pre-create unit omission, permission or storage error, an incomplete search, or an unresolved ambiguous write. The single-publisher-per-source rule still applies.
 
 ## Readback and reporting
 Verify exact stored page ID, title, parent, body/delta, catalog entry identity, detail link, and unchanged unrelated fields where observable. Distinguish connector receipt, persisted readback and rendered UI validation. Record the actual source and verification time. Report NOT_RUN for rendering or E2E not executed. No fabricated Jira key, document link, or implementation status.
