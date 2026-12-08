@@ -243,6 +243,17 @@ test("RPL-392 compliant, integration and claude/ names", () => {
   assert.equal(r.blocked.length, 0);
   assert.equal(r.warnings.length, 1, "claude/ is warned, not blocked");
 });
+test("RPL-392 tag pushes are outside the branch-name rule", () => {
+  const r = evaluatePrePushBranchNames([`refs/tags/v1.0 ${S1} refs/tags/v1.0 ${Z}`, `refs/tags/RPL-392-v1 ${S1} refs/tags/RPL-392-v1 ${Z}`]);
+  assert.equal(r.blocked.length, 0);
+  assert.equal(r.warnings.length, 0);
+});
+test("RPL-392 perf/build/revert/style types pass", () => {
+  const lines = ["perf", "build", "revert", "style"].map(t => `refs/heads/${t}/RPL-1-a ${S1} refs/heads/${t}/RPL-1-a ${Z}`);
+  const r = evaluatePrePushBranchNames(lines);
+  assert.equal(r.blocked.length, 0);
+  assert.equal(r.warnings.length, 0);
+});
 test("RPL-392 new branch named review/x is blocked; a delete line is ignored", () => {
   const r = evaluatePrePushBranchNames([
     `refs/heads/review/x ${S1} refs/heads/review/x ${Z}`,

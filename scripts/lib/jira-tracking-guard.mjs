@@ -204,25 +204,32 @@ function shellScript(args) {
 // Branches a push writes: the destination of each refspec ("+src:dst", "dst", "refs/heads/dst"), or HEAD when none is named.
 // RPL-166 8차: `--all`, `--branches`, `--mirror` push every local branch, not only HEAD. Each is judged on its own.
 const PUSH_ALL_FLAGS = new Set(["--all", "--branches", "--mirror"]);
-function pushBranches(args) {
+function pushTarget(args) {
   const positional = [];
   let all = false;
+  let deleteFlag = false;
   for (let k = 0; k < args.length; k += 1) {
     const token = args[k];
     if (PUSH_OPTS_WITH_VALUE.has(token)) { k += 1; continue; }
     if (PUSH_ALL_FLAGS.has(token)) { all = true; continue; }
+    if (token === "-d" || token === "--delete") { deleteFlag = true; continue; }
     if (token.startsWith("-")) continue;
     positional.push(token);
   }
-  if (all) return [ALL_BRANCHES];
+  const remote = positional[0] ?? null; // RPL-392: the remote name, for the remote-tracking check
+  if (all) return { remote, branches: [ALL_BRANCHES], deleted: [] };
   const refspecs = positional.slice(1); // positional[0] is the remote
-  if (!refspecs.length) return [HEAD_REF];
-  return refspecs.map(spec => {
+  if (!refspecs.length) return { remote, branches: [HEAD_REF], deleted: [] };
+  const branches = [];
+  const deleted = []; // RPL-392: a deletion carries no new branch name, so the naming rule skips it
+  for (const spec of refspecs) {
     const bare = spec.replace(/^\+/u, "");
     const dst = bare.slice(bare.lastIndexOf(":") + 1);
-    if (!dst || dst === HEAD_REF) return HEAD_REF;
-    return dst.replace(/^refs\/heads\//u, "");
-  });
+    const name = !dst || dst === HEAD_REF ? HEAD_REF : dst.replace(/^refs\/heads\//u, "");
+    branches.push(name);
+    if (deleteFlag || spec.startsWith(":") || spec.startsWith("+:")) deleted.push(name);
+  }
+  return { remote, branches, deleted };
 }
 
 // `git [global options] <subcommand> ...`: returns the subcommand, the target repository and the remaining args.
@@ -606,9 +613,9 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
       const alias = gitAliasPush(target, subcommand, 0);
       if (alias === null) return [];
       if (alias.unverified) return unknownEvent(words.slice(i), cwd, "git alias가 셸 명령(`!`)이라 실행 내용을 확인할 수 없음");
-      return [{ program, action: "git push", ...target, unverified: inheritedUnverified, branches: pushBranches([...alias.rest, ...rest]), via: subcommand }];
+      return [{ program, action: "git push", ...target, unverified: inheritedUnverified, ...pushTarget([...alias.rest, ...rest]), via: subcommand }];
     }
-    return [{ program, action: "git push", ...target, unverified: inheritedUnverified || target.unverified, branches: pushBranches(rest) }];
+    return [{ program, action: "git push", ...target, unverified: inheritedUnverified || target.unverified, ...pushTarget(rest) }];
   }
   if (program === "gh") {
     const create = ghPrCreateHead(args);
@@ -822,7 +829,7 @@ export function isCloudSession(options = {}) {
 // `<type>/RPL-<번호>-<설명>`, so the name alone shows the purpose and ticket. Integration branches are excluded. `claude/*` is
 // the cloud session's forced name: allowed with a warning only. The rule is a naming check, not a key check: a key elsewhere
 // (title, body, commit) does not clear a non-matching name.
-const BRANCH_NAME_RE = /^(feat|fix|refactor|docs|test|ci|chore|ops)\/RPL-[0-9]+-[a-z0-9]+(-[a-z0-9]+)*$/u;
+const BRANCH_NAME_RE = /^(feat|fix|refactor|docs|test|ci|chore|ops|perf|build|revert|style)\/RPL-[0-9]+-[a-z0-9]+(-[a-z0-9]+)*$/u;
 const BRANCH_NAME_EXCLUDED = new Set(["dev", "main", "master", "develop"]);
 const BRANCH_NAME_EXAMPLE = "예: `feat/RPL-387-migration-pr-checks`, `fix/RPL-381-server-copy`";
 const BRANCH_RULE_ACTIONS = new Set(["git push", "gh pr create"]);
@@ -838,9 +845,23 @@ export function branchNameVerdict(branch) {
 
 // Whether the remote already has the branch, judged from local remote-tracking refs (no network call). Approximation: a
 // branch never fetched here reads as new. The pre-push hook, which sees the remote sha, decides exactly.
-function remoteHasBranch(branch, where) {
+function remoteHasBranch(branch, remote, where) {
+  // RPL-392 review: exact match on refs/remotes/<remote>/<branch>. A suffix match let `release/hotfix` stand in for `hotfix`.
+  const effective = remote ?? gitQuery(["config", "--get", "remote.pushDefault"], where) ?? "origin";
   const refs = gitQuery(["for-each-ref", "--format=%(refname)", "refs/remotes"], where) ?? "";
-  return refs.split(/\r?\n/u).some(ref => ref.endsWith(`/${branch}`));
+  const prefix = "refs/remotes/";
+  return refs.split(/\r?\n/u).some(ref => {
+    if (!ref.startsWith(prefix)) return false;
+    const rest = ref.slice(prefix.length);
+    const slash = rest.indexOf("/");
+    return slash !== -1 && rest.slice(0, slash) === effective && rest.slice(slash + 1) === branch;
+  });
+}
+
+// RPL-392 review: a tag target (refs/tags/... or a local tag name) is not a branch and is outside the naming rule.
+function isTagTarget(name, where) {
+  if (name.startsWith("refs/tags/")) return true;
+  return gitQuery(["show-ref", "--verify", "--quiet", `refs/tags/${name}`], where) !== null;
 }
 
 // Name verdicts for one guarded call. A push to a branch the remote already has is only warned: an open PR's branch cannot be
@@ -848,9 +869,15 @@ function remoteHasBranch(branch, where) {
 function branchNameVerdicts(target, ctx) {
   const out = [];
   for (const name of contextBranches(ctx, target)) {
+    // RPL-392 review (fail closed): a name the guard cannot read is blocked, never passed.
+    if (!name) {
+      out.push({ deny: `${target.action} 대상 브랜치 이름을 알 수 없어 차단합니다 (RPL-392). 리터럴 브랜치 이름으로 다시 실행하세요 (예: \`git push -u origin <type>/RPL-<번호>-<설명>\`).` });
+      continue;
+    }
+    if (target.deleted?.includes(name) || isTagTarget(name, ctx.where)) continue;
     const verdict = branchNameVerdict(name);
     if (!verdict) continue;
-    if (verdict.deny && target.action === "git push" && remoteHasBranch(name, ctx.where)) {
+    if (verdict.deny && target.action === "git push" && remoteHasBranch(name, target.remote ?? null, ctx.where)) {
       out.push({ warn: `기존 원격 브랜치 갱신 경고 (RPL-392): \`${name}\`은 이름 규칙에 맞지 않지만 이미 원격에 있어 이번 push는 허용합니다. 새 작업은 \`<type>/RPL-<번호>-<설명>\`으로 만드세요.` });
     } else {
       out.push(verdict);
