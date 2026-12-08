@@ -92,7 +92,19 @@
       ".github/workflows/**",
       "scripts/ci/**",
       "config/review-policy.json",
-      "contracts/**"
+      "contracts/**",
+      "scripts/lib/review-receipt*.mjs",
+      "scripts/review-receipt*.mjs",
+      "scripts/oh-my-ai.mjs",
+      "scripts/*hook*.mjs",
+      "scripts/lib/*guard*.mjs",
+      "codex/hooks.json",
+      "scripts/merge-runtime-hooks.mjs",
+      "instructions/**",
+      "skills/agent-review/**",
+      "skills/dev-main-flow/**",
+      "skills/senior/**",
+      "skills/adaptive-goal-closure/**"
     ],
     "boundary_path_keywords": [
       "auth",

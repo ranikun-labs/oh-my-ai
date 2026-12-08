@@ -152,10 +152,11 @@ export function isBoundaryPath(file, delta) {
 export function changedPathsBetween(cwd, base, head) {
   if (!SHA_RE.test(base) || !SHA_RE.test(head)) return null;
   try {
-    const out = execFileSync("git", ["diff", "--no-renames", "--name-only", base, head], {
+    // N4: -z 로 NUL 구분 + quotePath=false 로 non-ASCII 경로를 있는 그대로 받는다(인용된 경로가 경계 glob 을 빠져나가지 않게).
+    const out = execFileSync("git", ["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "-z", base, head], {
       cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS,
     });
-    return out.split("\n").map((s) => s.trim()).filter(Boolean);
+    return out.split("\0").filter(Boolean);
   } catch {
     return null;
   }
@@ -219,9 +220,13 @@ function reviewerCovers(tuple, grade, policy, privatePolicy) {
   return { ok: true };
 }
 
-// delta 전용 판정. 기준 full 영수증 존재·일치·등급, 그리고 경계 경로에 따른 등급 하한.
+// delta 전용 판정(RPL-395 Delta). PR 등급은 기준 full 영수증의 등급으로 고정한다(recorder 가 쓴 grade 는 믿지 않는다).
 function deltaChecks(receipt, deltaCtx, policy, privatePolicy) {
   const fail = (reason, message) => ({ ok: false, reason, message });
+  // N3: 같은 SHA의 delta 는 기준 지적을 닫았다고 볼 수 없다(기준과 다른 HEAD여야 한다).
+  if (receipt.base_sha === receipt.head_sha) {
+    return fail(RECEIPT_REASON.rejected, "delta 기준 SHA가 검수 HEAD와 같습니다. 같은 SHA의 delta로는 지적을 닫을 수 없습니다. full 검수를 받으세요");
+  }
   if (!deltaCtx || !deltaCtx.base) {
     return fail(RECEIPT_REASON.insufficient, `delta 검수의 기준 full 영수증(base_sha ${receipt.base_sha.slice(0, 12)})이 없습니다. 이 PR의 이전 SHA에 full 검수 영수증이 먼저 있어야 합니다`);
   }
@@ -235,8 +240,9 @@ function deltaChecks(receipt, deltaCtx, policy, privatePolicy) {
   if (!BASE_VERDICTS.includes(base.verdict)) {
     return fail(RECEIPT_REASON.rejected, `기준 full 영수증 판정이 ${BASE_VERDICTS.join("/")}가 아닙니다: ${base.verdict}`);
   }
-  if (GRADE_ORDER.indexOf(base.grade) < GRADE_ORDER.indexOf(receipt.grade)) {
-    return fail(RECEIPT_REASON.insufficient, `기준 full 영수증 등급 ${base.grade}이 PR 등급 ${receipt.grade}보다 낮습니다`);
+  // N1: PR 등급은 기준 full 영수증의 등급이다. recorder 가 준 grade 가 다르면 거부한다(등급 낮춰 기록하는 우회 차단).
+  if (receipt.grade !== base.grade) {
+    return fail(RECEIPT_REASON.insufficient, `delta의 PR 등급(${receipt.grade})은 기준 full 영수증 등급(${base.grade})과 같아야 합니다`);
   }
   // 기준 full 영수증의 검수자도 현재 정책에서 그 등급을 판정할 수 있어야 한다.
   const baseCover = reviewerCovers(
@@ -244,14 +250,20 @@ function deltaChecks(receipt, deltaCtx, policy, privatePolicy) {
     base.grade, policy, privatePolicy,
   );
   if (!baseCover.ok) return fail(RECEIPT_REASON.insufficient, `기준 full 영수증 검수자가 현재 정책을 통과하지 않습니다: ${baseCover.message}`);
-  const lower = GRADE_ORDER.indexOf(receipt.delta_grade) < GRADE_ORDER.indexOf(receipt.grade);
-  if (lower) {
+  const prGrade = base.grade;
+  const floorOk = (grade) => GRADE_ORDER.indexOf(grade) >= GRADE_ORDER.indexOf(prGrade);
+  // N3: 기준에 미해결 지적(MERGE_READY 아님 또는 BLOCKER·MAJOR>0)이 있으면 delta 로 등급을 낮출 수 없다.
+  const baseClean = base.verdict === "MERGE_READY" && base.findings.blocker === 0 && base.findings.major === 0;
+  if (!baseClean && !floorOk(receipt.delta_grade)) {
+    return fail(RECEIPT_REASON.insufficient, `기준 full 영수증에 미해결 지적(${base.verdict}, BLOCKER ${base.findings.blocker}·MAJOR ${base.findings.major})이 있어 delta 등급을 ${prGrade} 아래로 낮출 수 없습니다`);
+  }
+  if (!floorOk(receipt.delta_grade)) {
     if (deltaCtx.changedPaths === null) {
       return fail(RECEIPT_REASON.insufficient, "변경 파일을 확인할 수 없어(git 없음 또는 SHA 확인 실패) delta 등급을 PR 등급보다 낮출 수 없습니다(fail-closed). PR 전체 등급으로 검수하세요");
     }
     const hit = deltaCtx.changedPaths.filter((p) => isBoundaryPath(p, policy.delta));
     if (hit.length > 0) {
-      return fail(RECEIPT_REASON.insufficient, `경계 경로가 바뀌어 delta 등급을 낮출 수 없습니다(${hit.slice(0, 3).join(", ")}). PR 전체 등급 ${receipt.grade}으로 검수하세요`);
+      return fail(RECEIPT_REASON.insufficient, `경계 경로가 바뀌어 delta 등급을 낮출 수 없습니다(${hit.slice(0, 3).join(", ")}). PR 전체 등급 ${prGrade}으로 검수하세요`);
     }
   }
   return { ok: true };
