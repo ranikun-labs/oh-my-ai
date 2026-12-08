@@ -160,13 +160,14 @@ describe("(e) 256KB를 넘는 본문은 413", () => {
   });
 });
 
-// (f) 병적 입력: 닫는 태그 없는 "<table" 반복은 판정 라이브러리 정규식이 O(n²)로 돈다.
-// 서버는 Worker 시간 제한으로 끊고, 그 동안 다른 요청(model_policy)은 응답해야 한다 (RPL-292 지적 사항).
+// (f) 시간 제한 경로: 검사가 Worker 시간 제한(30ms)으로 끊기고, 검사가 도는 중에 보낸 다른 요청(model_policy)은
+// 검사 제한 시간이 끝나기 전에 응답해야 한다 (RPL-292 지적 사항, RPL-373 F2로 타이밍 재검증).
 describe("(f) 병적 입력은 시간 제한 안에 끊기고, 그동안 다른 요청은 응답한다", () => {
   const LIMIT_MS = 30;
   const TIMEOUT_TEXT = "검사 시간이 제한을 넘었습니다.";
   // RPL-373 이후 정규식은 선형이라 병적 입력도 빨리 끝난다. 시간 제한 경로를 계속 검증하려고
   // 선형이지만 무거운 약 240KB(JSON 인코딩 후) 입력(mermaid 블록 괄호 연속, 256KB 이하라 413이 아니다)을 쓰고 제한을 30ms로 둔다.
+  // 이 입력은 검사 자체가 제한보다 길다(약 70ms). model_policy는 검사 시작 5ms 뒤에 보낸다.
   const PATHOLOGICAL = `${DRAFT_MARKER}\n\`\`\`mermaid\n${"(a\"".repeat(60000)}\n\`\`\``;
   let slowServer;
   let slowUrl;
@@ -195,13 +196,14 @@ describe("(f) 병적 입력은 시간 제한 안에 끊기고, 그동안 다른 
     const t0 = Date.now();
     const techPromise = postRpc(slowUrl, "tools/call", { name: "tech_hive_check_draft", arguments: { draft: PATHOLOGICAL } }, 5)
       .then(body => ({ body, elapsedMs: Date.now() - t0 }));
-    await new Promise(resolve => setTimeout(resolve, 50));
+    await new Promise(resolve => setTimeout(resolve, 5));
     const policyStart = Date.now();
     const policy = await postRpc(slowUrl, "tools/call", {
       name: "model_policy",
       arguments: { operation: "default", role: "review", runtime: "codex", risk: "high" },
     }, 6);
     const policyMs = Date.now() - policyStart;
+    const policyAnsweredAt = Date.now() - t0;
     const tech = await techPromise;
 
     assert.equal(tech.body.result.isError, true, "시간 제한 안에 isError로 끝나지 않았다");
@@ -209,6 +211,8 @@ describe("(f) 병적 입력은 시간 제한 안에 끊기고, 그동안 다른 
     assert.ok(tech.elapsedMs < LIMIT_MS + 3000, `검사가 ${tech.elapsedMs}ms 걸렸다 (제한 ${LIMIT_MS}ms)`);
     assert.ok(policy.result.structuredContent, "동시 model_policy 요청이 응답하지 않았다");
     assert.ok(policyMs < 1000, `동시 요청이 ${policyMs}ms 걸렸다 (이벤트 루프가 막힘)`);
+    // 검사가 아직 도는 중(시간 제한 전)에 model_policy가 응답해야 동시성이 검증된다.
+    assert.ok(policyAnsweredAt < tech.elapsedMs, `model_policy가 검사 종료(${tech.elapsedMs}ms)보다 늦게(${policyAnsweredAt}ms) 응답했다`);
   });
 
   test("시간 초과 응답과 로그에 본문 고유 문자열이 없다", async () => {

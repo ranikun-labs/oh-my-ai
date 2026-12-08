@@ -356,8 +356,13 @@ function arrowLabels(text) {
 // 캡처는 `\s+`를 줄여 가며 가장 긴 것부터 시도한다. 제목 줄 사이의 \s 구간은 서로 겹치지 않는다.
 function headingCaptures(text) {
   const n = text.length;
-  const ws = Uint8Array.from(text, (ch) => (isWsChar(ch) ? 1 : 0));
-  const term = Uint8Array.from(text, (ch) => (isTerminatorChar(ch) ? 1 : 0));
+  // UTF-16 인덱스 기준으로 채운다. Uint8Array.from(text, …)은 코드 포인트로 순회해 서로게이트 쌍(이모지)에서 어긋난다 (RPL-373 F1).
+  const ws = new Uint8Array(n);
+  const term = new Uint8Array(n);
+  for (let z = 0; z < n; z++) {
+    ws[z] = isWsChar(text[z]) ? 1 : 0;
+    term[z] = isTerminatorChar(text[z]) ? 1 : 0;
+  }
   const wsEnd = wsRunEnds(text);
   const hashEnd = new Int32Array(n + 1);
   hashEnd[n] = n;
