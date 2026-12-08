@@ -177,6 +177,7 @@ Nothing is substituted automatically. A denied request stays denied. A substitut
 | `check --role R --model M --effort E --mode X [--provider P] [--runtime-capabilities F]` | Dry resolve against the dry path. Drafts give `POLICY_NOT_APPROVED`. |
 | `diff CANDIDATE` | Reads the dry-path active file and reports changes: `ON`/`OFF` for model enablement, effort and mode flags; `ADDED`/`REMOVED`/`CHANGED` for allowed tuples, role defaults, substitutions, cost_limits, and `review_grades` entries (`review_grades.<grade>[provider/model@effort]`). A removed reviewer shows as `REMOVED`, so weakening a gate list is visible. Works for drafts. |
 | `apply CANDIDATE` | Only a candidate with `status: ACTIVE` and approval fields. Its `previous_version` must equal the current active `policy_version` (or be `null` if none). **Requires an interactive TTY on stdin**: otherwise `DENY APPLY_REQUIRES_TTY` before anything is read or written. The operator then types the candidate's `policy_version` to confirm (anything else: `DENY APPLY_NOT_CONFIRMED`, nothing written). Steps after confirmation: copy the current active to `model-policy.<active version>.json` (refused if that archive differs), then replace the active file atomically with mode `0600`. Manual only. |
+| `install-approved --policy-repo DIR --file REL_PATH [--approved-ref REF]` | Non-interactive install of an approved file from a remote-tracking ref (default `origin/dev`). No TTY gate: every check below must pass, or it is `DENY` with a specific code and nothing is written. See "Non-interactive approved install". |
 | `rollback` | Manual only. Swaps the active file with the archived copy named by `previous_version`; the copy must be ACTIVE. Refuses with no change if anything is missing or invalid. **Same TTY gate as `apply`**: non-TTY stdin gives `DENY ROLLBACK_REQUIRES_TTY` before anything is read or written. On a TTY the operator types the target (`previous_version`) to confirm; anything else gives `DENY ROLLBACK_NOT_CONFIRMED` and nothing is written. |
 
 The resolver never reads evaluation data, and nothing calls `apply` or `rollback` automatically.
@@ -206,6 +207,39 @@ The resolver never reads evaluation data, and nothing calls `apply` or `rollback
 5. Before step 3 writes anything, the caller must pass the TTY gate (`ROLLBACK_REQUIRES_TTY`) and the operator must type the target version (`ROLLBACK_NOT_CONFIRMED` otherwise).
 
 Any failed precondition leaves the active file unchanged.
+
+## Non-interactive approved install (RPL-414)
+
+Cloud sessions have no TTY and start from a fresh container, so `apply` cannot run there. `install-approved` installs the same kind of file without a prompt, and only from an approved source.
+
+**What counts as approval:** the policy file is committed on a remote-tracking ref (`refs/remotes/<remote>/...`, default `origin/dev`) that the approved merge reached. Nothing else counts: not a local branch, not a tag, not a raw SHA, not a working-tree file, and not an untracked or ignored copy.
+
+**Checks (all must pass, in this order; the first failure wins):**
+
+| Order | Code | Condition |
+| --- | --- | --- |
+| 1 | `INSTALL_SOURCE_INVALID` | `--policy-repo` is the root of a git repo; `--file` is a clean relative path (no absolute path, no `..`, no empty segment); `--approved-ref` is a remote-tracking ref (not a local branch, tag, or SHA) that resolves to a commit; the remote for that ref has a URL. |
+| 2 | `INSTALL_NOT_COMMITTED` | The file is not in that commit's tree as a regular blob (mode 100644/100755; a symlink or tree is `INSTALL_SOURCE_INVALID`). |
+| 3 | `INSTALL_WORKTREE_MISMATCH` | The working-tree file is missing, a symlink, untracked or ignored (`ls-files --error-unmatch`), has staged or unstaged changes (`status` for that path), or its bytes differ from the approved blob. |
+| 4 | `POLICY_INVALID` | The file fails the existing validator (for example ACTIVE without `approved_by`, or `approved_at` that does not parse). |
+| 5 | `POLICY_NOT_APPROVED` | `status` is not `ACTIVE`. |
+| 6 | `ALREADY_INSTALLED` (ALLOW) | The active file is already byte-identical to the approved file. This is a no-op, so repeated session starts are safe. |
+| 7 | `POLICY_INVALID` | `previous_version` rule, same as `apply`: it must equal the active `policy_version` (or be `null` when no active exists), and the same version with different content is refused. |
+| 8 | `INSTALLED` (ALLOW) | The active version is archived to `model-policy.<previous>.json` (same as `apply`), then the file is replaced atomically at mode `0600`. |
+
+Steps 7 and 8 use the same write path as `apply` (`replaceActivePolicy` in `scripts/lib/model-policy.mjs`). Only the gate differs: `apply` requires a TTY and a typed confirmation; `install-approved` has no prompt.
+
+**Output and source record:** the JSON result carries `source` with `remote` (name), `remote_url` (credentials, query and fragment removed), `ref`, `commit` (the full SHA of the approved commit), and `file`. It also carries `approved_by` (the value declared in the file). Like `apply`, this is printed in the command result and is not stored in a separate audit file. The installed file itself is the approved blob.
+
+**Limits (not a security boundary):**
+- A local user who can write the policy repo, including its remote-tracking refs, can forge the approval. The same applies to receipts and to `apply`. Stopping this needs a control outside this code, such as signed commits or a protected remote read by the trusted checker.
+- The check trusts the local clone's view of `origin/dev`. `scripts/cloud-setup-model-policy.sh` fetches first, but if the fetch fails it skips and leaves the active policy unchanged.
+- `approved_by` remains a declaration. The code checks presence and format only.
+- `apply` and `rollback` are unchanged and still need a TTY. `install-approved` is the only non-interactive write path.
+
+**Cloud session start:** `scripts/cloud-setup-model-policy.sh` runs `git fetch origin dev` in the policy repo, then `install-approved` for `policy/model-policy.v5.3.json`. The policy repo defaults to the sibling `../ai-instructions` checkout and can be overridden with `AI_INSTRUCTIONS_DIR` (and the file with `AI_INSTRUCTIONS_POLICY_FILE`). If the repo is missing, not a git repo, or the fetch fails, it prints `skip` and exits 0. A denied install also exits 0 with the reason printed, so session start never fails because of the policy. Fail-closed still holds: without an installed ACTIVE policy the guard denies execution (`POLICY_MISSING`).
+
+Tests: FX-MP-032 to FX-MP-043 in `scripts/test-model-policy.mjs` (fixture git repos in temp dirs; no real `$HOME` or XDG config).
 
 ## 신모델 대응 절차 (new model onboarding)
 
@@ -286,4 +320,4 @@ Known limits: the receipt is an unsigned local file (a reminder device, not a se
 
 ## Verification
 
-`make test-model-policy` runs `scripts/test-model-policy.mjs` (44 fixtures: draft rejection, review_grades diff removal/addition (FX-MP-031), env path cannot unlock execution, unsupported option -> `POLICY_INVALID` at validate and `RUNTIME_UNSUPPORTED` at resolve, xhigh default OFF, fast independent, default specificity and `NO_DEFAULT`, diff, apply, rollback, compareEffective, cost_limits advisory, check provenance (FX-MP-026), apply TTY gate (FX-MP-027), rollback TTY gate (FX-MP-030), XDG `via` labels (FX-MP-028), `substitutions`-less policy DENY (FX-MP-029)). The apply tests pass an explicit in-process confirm seam; no test relies on a real terminal. Every test passes explicit temp `HOME` and `XDG_CONFIG_HOME`; none reads the real $HOME or XDG config. `profiles/example/model-policy.json.example` is a `DRAFT` placeholder template that must validate and must not execute.
+`make test-model-policy` runs `scripts/test-model-policy.mjs` (56 fixtures; FX-MP-032..043 cover non-interactive approved install, see above. Earlier: 44 fixtures: draft rejection, review_grades diff removal/addition (FX-MP-031), env path cannot unlock execution, unsupported option -> `POLICY_INVALID` at validate and `RUNTIME_UNSUPPORTED` at resolve, xhigh default OFF, fast independent, default specificity and `NO_DEFAULT`, diff, apply, rollback, compareEffective, cost_limits advisory, check provenance (FX-MP-026), apply TTY gate (FX-MP-027), rollback TTY gate (FX-MP-030), XDG `via` labels (FX-MP-028), `substitutions`-less policy DENY (FX-MP-029)). The apply tests pass an explicit in-process confirm seam; no test relies on a real terminal. Every test passes explicit temp `HOME` and `XDG_CONFIG_HOME`; none reads the real $HOME or XDG config. `profiles/example/model-policy.json.example` is a `DRAFT` placeholder template that must validate and must not execute.

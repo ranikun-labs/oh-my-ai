@@ -7,6 +7,7 @@
 //   model-policy.mjs diff CANDIDATE
 //   model-policy.mjs apply CANDIDATE
 //   model-policy.mjs rollback
+//   model-policy.mjs install-approved --policy-repo DIR --file REL_PATH [--approved-ref REF]   (non-interactive, RPL-414)
 // Path rules (docs/contracts/model-policy.md):
 //   validate / diff / check  -> OH_MY_AI_MODEL_POLICY if set, else the default location (dry, never execution)
 //   status / apply / rollback -> execution location (default; override only if the active file sets allow_path_override)
@@ -15,10 +16,10 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   applyPolicy, describeActivePolicy, diffPolicies, readPolicyFile, resolveDryPolicy, resolveDryPolicyPath,
-  resolveModelSelection, rollbackPolicy,
+  installApprovedPolicy, resolveModelSelection, rollbackPolicy,
 } from "./lib/model-policy.mjs";
 
-const USAGE = "usage: model-policy.mjs status [--show-approver] | validate [FILE] [--runtime-capabilities F] | check --role R --model M --effort E --mode X [--provider P] [--runtime-capabilities F] | diff CANDIDATE | apply CANDIDATE | rollback";
+const USAGE = "usage: model-policy.mjs status [--show-approver] | validate [FILE] [--runtime-capabilities F] | check --role R --model M --effort E --mode X [--provider P] [--runtime-capabilities F] | diff CANDIDATE | apply CANDIDATE | rollback | install-approved --policy-repo DIR --file REL_PATH [--approved-ref REF]";
 
 const BOOLEAN_FLAGS = new Set(["show-approver"]);
 
@@ -134,6 +135,17 @@ function main(argv, env = process.env) {
     const outcome = applyPolicy(env, positional[0], { isTTY: process.stdin.isTTY === true, confirm: ttyConfirm });
     print(outcome);
     return outcome.code === "APPLIED" ? 0 : 1;
+  }
+  if (command === "install-approved") {
+    // Non-interactive by design: no TTY gate. The approval is the committed file on a remote-tracking ref.
+    if (!flags["policy-repo"] || !flags.file) { process.stderr.write(USAGE + "\n"); return 2; }
+    const outcome = installApprovedPolicy(env, {
+      policyRepo: flags["policy-repo"],
+      file: flags.file,
+      approvedRef: flags["approved-ref"] ?? "origin/dev",
+    });
+    print(outcome);
+    return outcome.status === "ALLOW" ? 0 : 1;
   }
   if (command === "rollback") {
     const outcome = rollbackPolicy(env, {
