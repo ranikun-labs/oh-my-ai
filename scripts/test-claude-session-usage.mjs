@@ -497,6 +497,159 @@ check("claudeSessionUsageF1Block: 일부 행만 값이 없으면 부분 합계�
   assert.equal(block.includes("출력 0"), false);
 });
 
+// ---------------------------------------------------------------------------
+// RPL-419: 어드바이저(advisor) 사용량 관측 · 실험 arm 태그. 합성 fixture 만 쓴다.
+// ---------------------------------------------------------------------------
+const advisorRecords = parseClaudeSessionJsonl(fill(fs.readFileSync(path.join(fixtureDir, "advisor-session.jsonl"), "utf8")), { file: "ignored-for-output" });
+const advisorById = (id) => advisorRecords.records.find((r) => r.identity.requestId === id);
+
+check("advisor parse: iterations 의 advisor_message 건수·모델·토큰을 센다(중복 행은 첫 행 유지)", () => {
+  assert.equal(advisorRecords.stats.duplicateRowsRemoved, 1);
+  assert.equal(advisorRecords.records.length, 4);
+  assert.deepEqual(advisorById("adv-1").usage.advisor, {
+    models: ["claude-synth-advisor"],
+    calls: 2,
+    tokens: { input: 250, output: 50, cacheRead: 500, cacheWrite: 100 },
+  });
+  // 실행자(top-level) 토큰은 그대로이고 advisor 토큰과 섞이지 않는다.
+  assert.equal(advisorById("adv-1").usage.input, 100);
+  assert.equal(advisorById("adv-1").usage.output, 50);
+});
+
+check("advisor absent: 관측 근거가 없으면 null(UNKNOWN)이고 0으로 채우지 않는다", () => {
+  assert.equal(advisorById("adv-2").usage.advisor, null);
+  const fromSessionA = parseClaudeSessionJsonl(textA, { file: "ignored-for-output" });
+  for (const record of fromSessionA.records) assert.equal(record.usage.advisor, null, record.identity.requestId);
+});
+
+check("advisor partial: advisorModel 만 있으면 호출 수·토큰은 null, 모델만 알려진다", () => {
+  assert.deepEqual(advisorById("adv-3").usage.advisor, {
+    models: ["claude-synth-advisor"],
+    calls: null,
+    tokens: { input: null, output: null, cacheRead: null, cacheWrite: null },
+  });
+});
+
+check("advisor partial: 토큰 필드가 없는 advisor_message 가 있으면 그 필드만 null", () => {
+  assert.deepEqual(advisorById("adv-4").usage.advisor, {
+    models: ["claude-synth-advisor-2"],
+    calls: 1,
+    tokens: { input: 30, output: 5, cacheRead: 10, cacheWrite: null },
+  });
+});
+
+check("advisor summary: 관측 요청만 센 advisor 합계, 실행자 합계는 advisor 와 분리", () => {
+  const s = summarizeUsage(advisorRecords.records, { groupBy: "agent" });
+  // 실행자 합계: 100 + 9 + 4 + 6 (advisor 토큰 280 은 섞이지 않는다)
+  assert.equal(s.totals.tokens.input, 119);
+  assert.equal(s.totals.tokens.output, 56);
+  const a = s.totals.advisor;
+  assert.equal(a.observedRequests, 3);
+  assert.equal(a.calls, 3);
+  assert.equal(a.callsUnknownRequests, 1);
+  assert.deepEqual(a.models, ["claude-synth-advisor", "claude-synth-advisor-2"]);
+  assert.deepEqual(a.tokens, { input: 280, output: 55, cacheRead: 510, cacheWrite: 100 });
+  assert.deepEqual(a.unknown, { input: 1, output: 1, cacheRead: 1, cacheWrite: 2 });
+  assert.equal(s.groups[0].advisor.calls, 3, "그룹(main)도 같은 값");
+});
+
+check("advisor summary: 관측이 전혀 없는 세션은 observedRequests 0, calls null", () => {
+  const s = summarizeUsage(fromSessionAForAdvisor(), { groupBy: "agent" });
+  assert.equal(s.totals.advisor.observedRequests, 0);
+  assert.equal(s.totals.advisor.calls, null);
+  assert.deepEqual(s.totals.advisor.tokens, { input: null, output: null, cacheRead: null, cacheWrite: null });
+});
+
+function fromSessionAForAdvisor() {
+  return parseClaudeSessionJsonl(textA, { file: "ignored-for-output" }).records;
+}
+
+check("advisor text: 블록은 실행자 줄 뒤에 어드바이저 줄을 붙이고 원문은 없다", () => {
+  const text = renderUsageText(summarizeUsage(advisorRecords.records, { groupBy: "agent" }));
+  assert.ok(text.includes("어드바이저(advisor, 실행자 토큰과 별도) 모델 claude-synth-advisor, claude-synth-advisor-2 · 호출 3 (미확인 1건 제외) · 입력 280 (미확인 1건 제외) · 출력 55 (미확인 1건 제외) · 캐시 읽기 510 (미확인 1건 제외) · 캐시 쓰기 100 (미확인 2건 제외)"), text);
+  assert.equal(text.includes("SYNTH_SECRET_PROMPT_MARKER"), false);
+  assert.equal(text.includes("SYNTH_TOOL"), false);
+});
+
+check("advisor F1: 합계·역할 줄에 어드바이저가 붙고, 관측 없는 세션 블록은 바뀌지 않는다", () => {
+  const block = claudeSessionUsageF1Block(summarizeUsage(advisorRecords.records, { groupBy: "agent" }));
+  assert.ok(block.includes("- 어드바이저(advisor, 실행자 토큰과 별도) 모델 claude-synth-advisor, claude-synth-advisor-2 · 호출 3 (미확인 1건 제외)"), block);
+  assert.ok(block.includes("- 역할별: main 4건 출력 56 · 어드바이저 호출 3 (미확인 1건 제외)"), block);
+  assert.ok(block.includes("- 모델별: claude-synth-a 4건 출력 56 · 어드바이저 호출 3 (미확인 1건 제외)"), block);
+  assert.equal(block.includes(SECRET_MARKER), false);
+  const plain = claudeSessionUsageF1Block(summarizeUsage(fromSessionAForAdvisor(), { groupBy: "agent" }));
+  assert.equal(plain.includes("어드바이저"), false, "관측 없으면 어드바이저 줄을 쓰지 않는다");
+});
+
+check("advisor CLI: usage session --f1 에 advisor 세션을 넣어도 원문·세션 id 가 없다", () => {
+  const advisorRoot = path.join(root, "advisor-root", "projects", "synth-advisor-slug");
+  fs.mkdirSync(advisorRoot, { recursive: true });
+  fs.writeFileSync(path.join(advisorRoot, "synth-advisor.jsonl"), fill(fs.readFileSync(path.join(fixtureDir, "advisor-session.jsonl"), "utf8")));
+  const run = runSession(["--session", "synth-advisor", "--f1", "--root", path.join(root, "advisor-root", "projects")]);
+  assert.equal(run.status, 0, run.stderr);
+  assert.ok(run.stdout.includes("- 어드바이저(advisor, 실행자 토큰과 별도)"), run.stdout);
+  // 모델 id(claude-synth-advisor)에 세션 id 와 겹치는 부분 문자열이 있어 세션 id 는 파일 이름과 함께 검사한다.
+  for (const bad of [SECRET_MARKER, TOOL_MARKER, "synth-advisor-slug", "synth-advisor.jsonl", "sessionId", "amsg-1", "adv-1"]) {
+    assert.equal(run.stdout.includes(bad), false, `leak: ${bad}`);
+  }
+});
+
+const runToday = (argv, env = {}) => spawnSync(process.execPath, [cli, "usage", "today", "--root", path.join(root, "projects"), ...argv], {
+  env: { PATH: process.env.PATH, HOME: sessionHome, ...env },
+  encoding: "utf8",
+});
+
+check("arm: --arm 값이 --json 의 experiment.arm 으로 그대로 나온다", () => {
+  const run = runToday(["--json", "--arm", "pilot-1"]);
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout).experiment, { arm: "pilot-1" });
+});
+
+check("arm: 플래그가 없으면 HARNESS_EXPERIMENT_ARM 을 쓰고, 플래그가 env 보다 우선한다", () => {
+  const fromEnv = runToday(["--json"], { HARNESS_EXPERIMENT_ARM: "pilot-2" });
+  assert.equal(fromEnv.status, 0, fromEnv.stderr);
+  assert.deepEqual(JSON.parse(fromEnv.stdout).experiment, { arm: "pilot-2" });
+  const flagWins = runToday(["--json", "--arm", "pilot-3"], { HARNESS_EXPERIMENT_ARM: "pilot-2" });
+  assert.deepEqual(JSON.parse(flagWins.stdout).experiment, { arm: "pilot-3" });
+});
+
+check("arm: 둘 다 없으면 experiment 는 null(태그 없음)이고 빈 문자열 env 는 없는 것으로 본다", () => {
+  const none = runToday(["--json"]);
+  assert.equal(JSON.parse(none.stdout).experiment, null);
+  const empty = runToday(["--json"], { HARNESS_EXPERIMENT_ARM: "" });
+  assert.equal(empty.status, 0, empty.stderr);
+  assert.equal(JSON.parse(empty.stdout).experiment, null);
+});
+
+check("arm: 잘못된 이름(공백·기호·33자·env 포함)은 종료 코드 2, stdout 없음, 값을 되쓰지 않는다", () => {
+  const cases = [
+    [["--arm", "bad arm"], {}],
+    [["--arm", "x;rm"], {}],
+    [["--arm", "a".repeat(33)], {}],
+    [["--arm", "-lead"], {}],
+    [[], { HARNESS_EXPERIMENT_ARM: "bad arm!" }],
+    [["--arm"], {}],
+    [["--arm", "a", "--arm", "b"], {}],
+  ];
+  for (const [argv, env] of cases) {
+    const run = runToday(argv, env);
+    assert.equal(run.status, 2, JSON.stringify(argv));
+    assert.equal(run.stdout, "", JSON.stringify(argv));
+    assert.equal(run.stderr.includes("x;rm"), false);
+    assert.equal(run.stderr.includes("bad arm!"), false);
+  }
+});
+
+check("arm: usage session 텍스트 블록에 실험 arm 줄이 붙고, arm 이 없으면 기존 블록과 같다", () => {
+  const tagged = runSession(["--session", "synth-session-c", "--f1", "--arm", "pilot-1", "--root", sessionRoot]);
+  assert.equal(tagged.status, 0, tagged.stderr);
+  assert.ok(tagged.stdout.includes("- 실험 arm: pilot-1\n"), tagged.stdout);
+  const viaEnv = runSession(["--session", "synth-session-c", "--f1", "--root", sessionRoot], { HARNESS_EXPERIMENT_ARM: "pilot-4" });
+  assert.ok(viaEnv.stdout.includes("- 실험 arm: pilot-4\n"), viaEnv.stdout);
+  const untagged = runSession(["--session", "synth-session-c", "--f1", "--root", sessionRoot]);
+  assert.equal(untagged.stdout, EXPECTED_BLOCK);
+});
+
 fs.rmSync(root, { recursive: true, force: true });
 
 let failed = 0;
