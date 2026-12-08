@@ -98,6 +98,22 @@ EOF
 log() { printf '%s\n' "$*" >&2; }
 warn() { printf '경고: %s\n' "$*" >&2; }
 die() { printf '중단: %s\n' "$*" >&2; exit 1; }
+
+# 공개 저장소의 Actions 로그에 Function URL 호스트가 남지 않게, 호스트를 알게 된 즉시(로그보다 먼저)
+# 워크플로 명령 ::add-mask::를 stdout으로 낸다. workflow command는 stdout만 처리하므로 log()(stderr)를 쓰지 않는다.
+# GITHUB_ACTIONS=true일 때만 동작하고, 호스트 형식([a-z0-9.-])을 통과한 값에만 낸다. 쉼표 목록이면 각각 가린다.
+mask_host() {
+  [ "${GITHUB_ACTIONS:-}" = "true" ] || return 0
+  local h
+  while IFS= read -r h; do
+    case "$h" in
+      ""|*[!a-z0-9.-]*) continue ;;
+    esac
+    printf '::add-mask::%s\n' "$h"
+  done <<EOF_MASK
+$(printf '%s' "${1:-}" | tr ',' '\n')
+EOF_MASK
+}
 record() { CREATED_LIST="${CREATED_LIST}  - $*"$'\n'; }
 
 on_exit() {
@@ -448,6 +464,7 @@ ensure_url() {
   case "$url" in
     ""|*[!a-z0-9.-]*) die "Function URL 호스트 형식을 확인하지 못했습니다." ;;
   esac
+  mask_host "$url"
   URL_HOST="$url"
 }
 
@@ -590,6 +607,7 @@ cmd_status() {
     tok="$(existing_var REMOTE_HARNESS_PILOT_TOKEN)"
     if [ -n "$tok" ]; then log "  토큰: 설정됨 (값은 가린다)"; else log "  토큰: 없음"; fi
     hosts="$(existing_var REMOTE_HARNESS_ALLOWED_HOSTS)"
+    mask_host "$hosts"
     log "  허용 호스트: ${hosts:-없음}"
     conc="$(read_concurrency)"
     log "  동시 실행 상한(reserved): $conc"
@@ -600,6 +618,8 @@ cmd_status() {
     local url_now
     url_now="$(aws_probe aws_cli lambda get-function-url-config --function-name "$NAME" --query FunctionUrl --output text)" \
       || die "Function URL을 읽지 못했습니다."
+    local url_h="${url_now#https://}"
+    mask_host "${url_h%/}"
     log "Function URL: $url_now"
   else
     log "Function URL: 없음"

@@ -99,7 +99,7 @@ jobs:
           case "$host" in
             ""|*[!a-z0-9.-]*) echo "Function URL 호스트 형식이 올바르지 않습니다." >&2; exit 1 ;;
           esac
-          # 공개 저장소 로그에 URL 호스트가 남지 않게 가린다.
+          # 공개 저장소 로그에 URL 호스트가 남지 않게 가린다. (Run 단계는 스크립트가 직접 가린다.)
           echo "::add-mask::$host"
           # 토큰 없는 POST /mcp 는 401이어야 한다. 권한 전파 지연을 위해 몇 번 재시도한다.
           code=""

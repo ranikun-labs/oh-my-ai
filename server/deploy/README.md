@@ -74,7 +74,7 @@ master에 `server/**`, `contracts/**`, `scripts/lib/**`, 이 workflow 파일 변
 - workflow는 토큰을 출력하지 않고 `fetch-token`도 쓰지 않는다. 토큰은 첫 `deploy`에서 스크립트가 만들어 Lambda 환경변수에 둔다.
 - 다만 재배포 때 토큰을 유지하려고, 스크립트가 기존 환경변수를 CI job 안에서 메모리와 600 임시 파일로 읽는다. 배포 역할은 이 값을 읽고 바꿀 수 있다.
 - 토큰이 필요하면 Owner가 로컬에서 `lambda-pilot.sh fetch-token --account <ID>`를 실행하거나 Lambda 콘솔의 환경변수에서 본다.
-- 계정 ID는 저장소에 적지 않고 environment 변수로만 둔다. Job summary에는 함수 이름과 검증 결과만 나온다. URL 호스트는 로그에서 가린다.
+- 계정 ID는 저장소에 적지 않고 environment 변수로만 둔다. Job summary에는 함수 이름과 검증 결과만 나온다. URL 호스트는 로그에서 가린다. 스크립트가 호스트를 알게 된 즉시(출력 전) `::add-mask::`를 내고, 검증 단계도 한 번 더 가린다.
 
 ### 알려진 한계
 
@@ -84,7 +84,8 @@ master에 `server/**`, `contracts/**`, `scripts/lib/**`, 이 workflow 파일 변
   3. 배포 역할에는 IAM 쓰기·삭제 권한이 없다. 그래서 피해 범위는 이 함수와 그 토큰으로 한정된다.
 - 알려진 한계: 승인 버튼(reviewer)이 없으므로, master에 도달한 커밋은 두 번째 확인 없이 배포된다. 자동 실행은 위 경로 변경으로 시작되지만, 배포 대상은 경로 필터와 무관하게 실행 시점의 master 전체다 (checkout에 ref를 지정하지 않는다).
 - 알려진 한계: 수동 실행(`status`·`deploy`·`stop`·`resume`)은 저장소 쓰기 권한이 있으면 누구나 즉시 실행할 수 있다. 이 문서의 전제는 쓰기 권한이 Owner로 제한되어 있다는 것이다.
-- 토큰을 Secrets Manager 등으로 옮겨 배포 역할이 값을 읽지 못하게 하는 것은 이번 범위 밖이다 (후속 후보).
+- 알려진 한계: 이 수정(RPL-372) 이전 실행 로그에 찍힌 URL 호스트는 지워지지 않는다. 지우려면 Owner가 이전 run 로그를 삭제하거나, `delete-url` 후 `deploy`로 URL을 새로 발급해야 한다.
+- 토큰 노출 범위는 RPL-282 로그인으로 대체한다. 토큰·Secrets Manager 변경은 이 문서의 범위 밖이다.
 
 ## 명령 요약
 

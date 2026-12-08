@@ -182,7 +182,7 @@ function seed(ctx, marks) {
   for (const mark of marks) fs.writeFileSync(path.join(ctx.state, mark), "");
 }
 
-function run(ctx, args, { account = ACCOUNT, fnExists = 0, stdin = "", extraEnv = {}, script = SCRIPT } = {}) {
+function run(ctx, args, { account = ACCOUNT, fnExists = 0, stdin = "", extraEnv = {}, script = SCRIPT, merge = false } = {}) {
   const env = {
     PATH: `${ctx.bin}:${process.env.PATH}`,
     HOME: ctx.dir,
@@ -209,7 +209,10 @@ function run(ctx, args, { account = ACCOUNT, fnExists = 0, stdin = "", extraEnv 
     LAMBDA_PILOT_RETRY_SLEEP: "0",
     ...extraEnv,
   };
-  const result = spawnSync("bash", [script, ...args], { env, input: stdin, encoding: "utf8" });
+  // merge: stdout·stderr를 한 스트림으로 합쳐 줄 순서를 검증한다.
+  const result = merge
+    ? spawnSync("bash", ["-c", 'bash "$0" "$@" 2>&1', script, ...args], { env, input: stdin, encoding: "utf8" })
+    : spawnSync("bash", [script, ...args], { env, input: stdin, encoding: "utf8" });
   const calls = fs.existsSync(ctx.log) ? fs.readFileSync(ctx.log, "utf8") : "";
   return { status: result.status, stdout: result.stdout, stderr: result.stderr, calls };
 }
@@ -571,4 +574,47 @@ test("R5 FAIL→PASS: destroy는 CloudFormation이 관리하는 역할을 지우
   assert.match(r.calls, /lambda delete-function /);
   assert.match(r.stderr, /CloudFormation 스택 pilot-oidc/);
   assert.ok(fs.existsSync(stateFile(ctx, "role")));
+});
+
+// ---- RPL-372: 공개 Actions 로그에 Function URL 호스트가 먼저 찍히지 않게 한다 ----
+
+const URL_HOST_FAKE = "abc123.lambda-url.ap-northeast-2.on.aws";
+const MASK_LINE = `::add-mask::${URL_HOST_FAKE}`;
+
+function assertMaskedBeforeHost(output) {
+  const lines = output.split("\n");
+  const maskAt = lines.indexOf(MASK_LINE);
+  assert.notEqual(maskAt, -1, "mask 줄이 없다");
+  const firstHostAt = lines.findIndex((l) => l.includes(URL_HOST_FAKE) && !l.startsWith("::add-mask::"));
+  assert.notEqual(firstHostAt, -1, "호스트 출력이 없어 순서를 검증할 수 없다");
+  assert.ok(maskAt < firstHostAt, `mask(${maskAt})가 첫 호스트 출력(${firstHostAt})보다 먼저여야 한다`);
+}
+
+test("RPL-372 FAIL→PASS: GITHUB_ACTIONS=true면 deploy가 호스트 출력 전에 ::add-mask::를 stdout으로 낸다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--budget-email", EMAIL], { merge: true, extraEnv: { GITHUB_ACTIONS: "true" } });
+  assert.equal(r.status, 0, r.stdout);
+  assertMaskedBeforeHost(r.stdout);
+  const split = run(setup(), ["deploy", "--account", ACCOUNT, "--budget-email", EMAIL], { extraEnv: { GITHUB_ACTIONS: "true" } });
+  assert.ok(split.stdout.split("\n").includes(MASK_LINE), "mask 줄은 stdout에 있어야 한다");
+  assert.doesNotMatch(split.stdout.replace(MASK_LINE, ""), /\S/, "stdout에는 mask 줄만 있어야 한다");
+});
+
+test("RPL-372 FAIL→PASS: GITHUB_ACTIONS=true면 status가 호스트 출력 전에 ::add-mask::를 stdout으로 낸다", () => {
+  const ctx = setup();
+  seed(ctx, ["url"]);
+  const r = run(ctx, ["status", "--account", ACCOUNT], { fnExists: 1, merge: true, extraEnv: { GITHUB_ACTIONS: "true" } });
+  assert.equal(r.status, 0, r.stdout);
+  assertMaskedBeforeHost(r.stdout);
+});
+
+test("RPL-372: GITHUB_ACTIONS가 없으면 mask 줄을 내지 않는다", () => {
+  const ctx = setup();
+  const d = run(ctx, ["deploy", "--account", ACCOUNT, "--budget-email", EMAIL], { merge: true });
+  assert.equal(d.status, 0, d.stdout);
+  assert.doesNotMatch(d.stdout, /::add-mask::/);
+  const ctx2 = setup();
+  seed(ctx2, ["url"]);
+  const s = run(ctx2, ["status", "--account", ACCOUNT], { fnExists: 1, merge: true });
+  assert.doesNotMatch(s.stdout, /::add-mask::/);
 });
