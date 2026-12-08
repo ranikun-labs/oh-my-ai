@@ -139,6 +139,9 @@ test-git-work-preflight-fixtures:
 test-user-local-state-fixtures:
 	node ./scripts/test-user-local-state-fixtures.mjs
 
+test-automation-candidate-intent-fixtures:
+	node ./scripts/test-automation-candidate-intent-fixtures.mjs
+
 test-install-fixtures:
 	./scripts/test-install-fixtures.sh
 

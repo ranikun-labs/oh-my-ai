@@ -17,8 +17,19 @@ const EXECUTION_TTL_MS = 5 * 60 * 1000;
 const MAX_ENTRIES = 20;
 const MAX_SUGGESTIONS = 100;
 const MAX_CANDIDATES = 200;
+const MAX_INTENTS = 500;
+const INTENT_TOP_TOKENS = 8;
+const INTENT_KEY_VERSION = "intent-v1";
 const SUPPORTED_RUNTIMES = new Set(["claude", "codex"]);
 const HASH_PATTERN = /^[a-f0-9]{64}$/;
+// Intent normalization is lexical and deterministic (no model call). Filler,
+// toil trigger words and Korean case particles are removed so that paraphrases
+// differing only in those, plus ticket/path/URL/number values, share one key.
+const INTENT_STOPWORDS = new Set(["the", "a", "an", "to", "and", "or", "is", "please", "pls",
+  "좀", "그냥", "해줘", "해", "하고", "하는", "하네", "것", "거", "게", "다", "네", "요", "수", "때문", "이건"]);
+const INTENT_TRIGGER_PREFIXES = ["매번", "맨날", "귀찮", "반복", "자동", "automat", "repetit"];
+const INTENT_TRIGGER_TOKENS = new Set(["또", "스킬", "커맨드", "again", "every", "time"]);
+const KOREAN_CASE_SUFFIXES = ["으로", "에서", "을", "를", "은", "는", "이", "가", "에", "의", "도", "와", "과", "로"];
 
 /** Persist an Engine completion marker; failure never changes Engine success. */
 export function rememberWorkStartExecution(cwd, runtime, sessionId, task) {
@@ -140,17 +151,20 @@ export function appendAutomationCandidate(cwd, prompt, options = {}) {
       protectedRepositoryCwds: [productCwd],
     });
     const legacyPath = legacyPathFor(cwd, "automation-candidates.log");
+    const intentHash = intentKeyForPrompt(normalizedPrompt);
     return withPhysicalStateLock(location, () => {
       const composite = readCandidateState(location, legacyPath);
+      const now = new Date().toISOString();
       composite.state.candidates.unshift({
-        ts: new Date().toISOString(),
+        ts: now,
         source: "prompt-routing-hook",
         signal: "toil",
         prompt_hash: hash(normalizedPrompt),
       });
       composite.state.candidates = composite.state.candidates.slice(0, MAX_CANDIDATES);
+      const intent = intentHash ? recordIntent(composite.state, intentHash, now) : null;
       publishUserLocalStateAtomically(location, serializeState(composite.state));
-      return result(true, null);
+      return result(true, null, { intent });
     });
   } catch (error) {
     return result(false, errorCode(error, "state_write_failed"));
@@ -276,15 +290,18 @@ function readCandidateState(location, legacyPath) {
   }
   if (primary) return { state: primary };
   if (legacy) {
-    return {
-      state: {
-        version: 1,
-        candidates: legacy.candidates.slice(0, MAX_CANDIDATES),
-        legacy_snapshot_sha256: legacy.snapshotHash,
-      },
+    // Legacy raw prompts exist only in the old log; derive counts from them once,
+    // in chronological order, so pre-migration repetitions still count.
+    const state = {
+      version: 1,
+      candidates: legacy.candidates.slice(0, MAX_CANDIDATES),
+      intents: [],
+      legacy_snapshot_sha256: legacy.snapshotHash,
     };
+    for (const event of legacy.intentEvents) recordIntent(state, event.intent_hash, event.ts);
+    return { state };
   }
-  return { state: { version: 1, candidates: [] } };
+  return { state: { version: 1, candidates: [], intents: [] } };
 }
 
 function parseCandidateState(text, legacy) {
@@ -309,13 +326,88 @@ function parseCandidateState(text, legacy) {
       signal: "toil",
       prompt_hash: candidate.prompt_hash,
     })),
+    // Digest-only files written before RPL-383 have no `intents`; they read as empty.
+    intents: parseIntents(parsed.intents, legacy),
     ...legacyMarker(parsed),
   };
+}
+
+function parseIntents(value, legacy) {
+  const code = legacy ? "state_legacy_corrupt" : "state_primary_corrupt";
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new UserLocalStateError(code, "Automation intent state schema is invalid.");
+  }
+  return value.map(entry => {
+    if (!entry || typeof entry.intent_hash !== "string" || !HASH_PATTERN.test(entry.intent_hash)
+      || !Number.isInteger(entry.count) || entry.count < 1
+      || !Number.isFinite(Date.parse(entry.first_seen)) || !Number.isFinite(Date.parse(entry.last_seen))) {
+      throw new UserLocalStateError(code, "Automation intent state contains an invalid entry.");
+    }
+    return {
+      intent_hash: entry.intent_hash,
+      count: entry.count,
+      first_seen: new Date(Date.parse(entry.first_seen)).toISOString(),
+      last_seen: new Date(Date.parse(entry.last_seen)).toISOString(),
+    };
+  });
+}
+
+/** Count one occurrence of a normalized intent; returns only counters, never text. */
+function recordIntent(state, intentHash, ts) {
+  const existing = state.intents.find(entry => entry.intent_hash === intentHash);
+  const entry = existing
+    ? { ...existing, count: existing.count + 1, last_seen: ts }
+    : { intent_hash: intentHash, count: 1, first_seen: ts, last_seen: ts };
+  state.intents = [entry, ...state.intents.filter(item => item.intent_hash !== intentHash)].slice(0, MAX_INTENTS);
+  return { count: entry.count, first_seen: entry.first_seen, last_seen: entry.last_seen };
+}
+
+/**
+ * Deterministic intent key: normalize, drop placeholders/filler/triggers, keep the
+ * most frequent content tokens (top N), sort them, and hash. Only the hash is stored.
+ */
+function intentKeyForPrompt(prompt) {
+  const tokens = normalizeIntentTokens(prompt);
+  if (tokens.length === 0) return null;
+  return hash(`${INTENT_KEY_VERSION}\n${tokens.join(" ")}`);
+}
+
+function normalizeIntentTokens(prompt) {
+  const text = String(prompt || "").normalize("NFKC")
+    .replace(/https?:\/\/\S+/gi, " __url__ ")
+    .replace(/(?:^|\s)(?:\.{0,2}\/|~\/)?[\w.-]+(?:\/[\w.-]+)+/g, " __path__ ")
+    .replace(/\b[A-Za-z][A-Za-z0-9]*-\d+\b/g, " __ticket__ ")
+    .replace(/\d+(?:[.:/-]\d+)*/g, " __num__ ")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}_]+/gu, " ");
+  const counts = new Map();
+  for (const raw of text.split(" ")) {
+    if (!raw || raw.startsWith("__")) continue;
+    const token = stripKoreanCaseSuffix(raw);
+    if (INTENT_STOPWORDS.has(token) || INTENT_TRIGGER_TOKENS.has(token)) continue;
+    if (INTENT_TRIGGER_PREFIXES.some(prefix => token.startsWith(prefix))) continue;
+    counts.set(token, (counts.get(token) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort(([a, countA], [b, countB]) => countB - countA || (a < b ? -1 : a > b ? 1 : 0))
+    .slice(0, INTENT_TOP_TOKENS)
+    .map(([token]) => token)
+    .sort();
+}
+
+function stripKoreanCaseSuffix(token) {
+  if (!/\p{Script=Hangul}$/u.test(token)) return token;
+  for (const suffix of KOREAN_CASE_SUFFIXES) {
+    if (token.endsWith(suffix) && token.length - suffix.length >= 2) return token.slice(0, -suffix.length);
+  }
+  return token;
 }
 
 function parseLegacyCandidates(text) {
   const lines = text.split(/\r?\n/).filter(Boolean);
   const candidates = [];
+  const intentEvents = [];
   for (const line of lines) {
     let entry;
     try { entry = JSON.parse(line); } catch (error) {
@@ -325,14 +417,20 @@ function parseLegacyCandidates(text) {
       throw new UserLocalStateError("state_legacy_corrupt", "Legacy automation candidate log contains an invalid entry.");
     }
     const prompt = normalizeText(entry.prompt);
-    if (prompt) candidates.push({
-      ts: new Date(Date.parse(entry.ts)).toISOString(),
-      source: "prompt-routing-hook",
-      signal: typeof entry.signal === "string" ? entry.signal : "toil",
-      prompt_hash: hash(prompt),
-    });
+    if (prompt) {
+      const ts = new Date(Date.parse(entry.ts)).toISOString();
+      candidates.push({
+        ts,
+        source: "prompt-routing-hook",
+        signal: typeof entry.signal === "string" ? entry.signal : "toil",
+        prompt_hash: hash(prompt),
+      });
+      const intentHash = intentKeyForPrompt(prompt);
+      if (intentHash) intentEvents.push({ intent_hash: intentHash, ts });
+    }
   }
-  return { candidates, snapshotHash: hash(JSON.stringify(candidates)) };
+  // snapshotHash covers digests only, so migration markers stay valid for old files.
+  return { candidates, intentEvents, snapshotHash: hash(JSON.stringify(candidates)) };
 }
 
 function readLegacyText(filePath) {
