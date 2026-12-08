@@ -11,6 +11,7 @@ import {
   runTechHiveCheck, summaryLine as techHiveSummaryLine, validateToolInput as validateTechHiveInput,
   ToolTimeoutError, ToolBusyError,
 } from "./tools/tech-hive-check.mjs";
+import { buildKnowledgeToolDef } from "./tools/knowledge-resolve.mjs";
 
 export const SERVER_NAME = "oh-my-ai-remote-harness";
 export const SERVER_VERSION = "0.1.0";
@@ -18,9 +19,16 @@ export const SERVER_VERSION = "0.1.0";
 /** 등록된 도구 목록. 각 항목은 전송과 무관한 순수 정의다. */
 export function buildTools({
   env = process.env, runtimeCapabilities = SERVER_RUNTIME_CAPABILITIES, techHiveTimeoutMs,
-  techHiveGate, techHiveResourceLimits,
+  techHiveGate, techHiveResourceLimits, knowledgeRepos, knowledgeFetch, knowledgeReadOptions,
 } = {}) {
   const contract = loadToolContract();
+  // knowledge_resolve는 격리한다: 계약·허용 목록을 못 읽어도(예: 배포 패키지 누락) 다른 도구는 계속 등록된다.
+  let knowledgeTool = null;
+  try {
+    knowledgeTool = buildKnowledgeToolDef({ repos: knowledgeRepos, env, fetchImpl: knowledgeFetch, readOptions: knowledgeReadOptions });
+  } catch {
+    knowledgeTool = null;
+  }
   return [
     {
       name: TOOL_NAME,
@@ -46,6 +54,7 @@ export function buildTools({
       validateInput: validateTechHiveInput,
       validateOutput: techHiveOutputErrors,
     },
+    ...(knowledgeTool ? [knowledgeTool] : []),
   ];
 }
 
