@@ -851,7 +851,19 @@ assert.equal(denied(withEnv("true", () => evaluatePreToolUse(bash('gh pr create 
   denyCase("[RPL-371 5] HEAD:master push with comment key denied", inR(r371CwdKeyed, "git push origin HEAD:master # RPL-1"));
   denyCase("[RPL-371 5] master push after echo key denied (cwd keyed)", inR(r371CwdKeyed, "echo RPL-1 && git push origin HEAD:master"));
   denyCase("[RPL-371 5] git -C target master push with command key denied", inR(r371CwdKeyed, `git -C ${r371Target} push origin HEAD:master # RPL-1`));
+  // 6) MAJOR-1: a value option that takes the next word (even one starting with "-") must consume it, so that word is never
+  // read as a title/body key. Before the fix, the --body/--title words after such an option were counted as the call's text.
+  denyCase("[RPL-371 6] --body-file consumes --body=RPL-1 (echo prefix)", inR(r371Cwd, "echo hi > ./--body=RPL-1 && gh pr create --title t --body-file --body=RPL-1"));
+  denyCase("[RPL-371 6] --body-file consumes --title=RPL-1", inR(r371Cwd, "gh pr create --body b --body-file --title=RPL-1 --title t"));
+  denyCase("[RPL-371 6] --label consumes --body=RPL-1", inR(r371Cwd, "gh pr create --title t --body b --label --body=RPL-1"));
+  denyCase("[RPL-371 6] --reviewer consumes --body=RPL-1", inR(r371Cwd, "gh pr create --title t --body b --reviewer --body=RPL-1"));
+  denyCase("[RPL-371 6] --base and --milestone consume --title=RPL-1", inR(r371Cwd, "gh pr create --title t --body b --base master --milestone --title=RPL-1"));
+  denyCase("[RPL-371 6] short -l consumes --body=RPL-1 (control, already denied)", inR(r371Cwd, "gh pr create --title t --body b -l --body=RPL-1"));
   // Controls: the legitimate positions keep passing.
+  allowCase("[RPL-371 ctl] --body-file - then --body key allowed", inR(r371Cwd, "gh pr create --title t --body-file - --body 'RPL-1'"));
+  allowCase("[RPL-371 ctl] --title with key and --body-file - allowed", inR(r371Cwd, "gh pr create --title 'RPL-1 x' --body-file - --label x"));
+  allowCase("[RPL-371 ctl] --title=RPL-1 form allowed", inR(r371Cwd, "gh pr create --title=RPL-1 --body b"));
+  allowCase("[RPL-371 ctl] -tRPL-1 cluster allowed", inR(r371Cwd, "gh pr create -tRPL-1 -b b"));
   allowCase("[RPL-371 ctl] key in pushed branch name allowed", inR(r371Cwd, "git push origin feat/rpl-371-x"));
   allowCase("[RPL-371 ctl] key in gh pr create --title allowed", inR(r371Cwd, "gh pr create --title 'RPL-1 x' --body b"));
   allowCase("[RPL-371 ctl] key in gh pr create --body allowed", inR(r371Cwd, "gh pr create --title t --body 'Jira: RPL-1'"));

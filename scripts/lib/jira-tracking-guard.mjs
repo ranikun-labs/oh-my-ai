@@ -305,44 +305,17 @@ function ghPrCreateHead(args) {
   };
 }
 
-// RPL-371: the title and body arguments of `gh pr create`. `-F/--body-file` names a file the hook cannot read, so it
-// contributes nothing. Short clusters follow the same rule as ghPrCreateTitle: a value option takes the rest of the word
-// or the next word, and any other letter is a boolean flag.
-function ghPrCreateText(args) {
-  const texts = [];
-  for (let k = 0; k < args.length; k += 1) {
-    const token = args[k];
-    if (token.startsWith("--")) {
-      const eq = token.indexOf("=");
-      const name = eq > 0 ? token.slice(0, eq) : token;
-      if (name === "--title" || name === "--body") {
-        let value = eq > 0 ? token.slice(eq + 1) : null;
-        if (value === null) { value = args[k + 1] ?? ""; k += 1; }
-        texts.push(value);
-      }
-      continue;
-    }
-    if (!/^-[A-Za-z]/u.test(token)) continue;
-    for (let c = 1; c < token.length; c += 1) {
-      const ch = token[c];
-      if (!GH_PR_CREATE_SHORT_VALUE.has(ch) && ch !== "b") continue;
-      let value = token.slice(c + 1);
-      if (value === "") { value = args[k + 1] ?? ""; k += 1; }
-      if (ch === "t" || ch === "b") texts.push(value);
-      break;
-    }
-  }
-  return texts.join("\n");
-}
-
-// RPL-311: the `--title` of `gh pr create`, read independently of the head/repo parse above. `problem` is non-null when the
-// title cannot be trusted as written (missing, filled from commits/template/web, or produced by shell expansion).
-// Short options follow pflag: in a cluster such as `-dt "x"` the first value option takes the rest (or the next word).
+// RPL-371 / RPL-311: ONE parser for the title and body of `gh pr create`. The title check and the key text both read it, so the
+// two readings cannot drift apart (MAJOR-1: `--body-file --title=RPL-1` made the key text skip a value the title check consumed).
+// pflag rules: a value option takes its inline value or the next word (even one starting with "-"); a repeated option keeps
+// its last value; in a short cluster the first value letter takes the rest of the word or the next word; other letters are
+// boolean. `-F/--body-file` is consumed as a path and never counted as text.
 const GH_PR_CREATE_SHORT_VALUE = new Set(["t", "T", "b", "B", "H", "l", "a", "r", "m", "F", "R", "p"]);
 const GH_PR_CREATE_LONG_VALUE = new Set(["--title", "--template", "--body", "--base", "--head", "--label", "--assignee", "--reviewer", "--milestone", "--project", "--body-file", "--repo", "--recover"]);
 const GH_PR_CREATE_FILL_LONG = new Set(["--fill", "--fill-first", "--fill-verbose", "--web", "--template"]);
-function ghPrCreateTitle(args) {
+function parseGhPrCreateArgs(args) {
   let title = null;
+  let body = null;
   let fill = null;
   for (let k = 0; k < args.length; k += 1) {
     const token = args[k];
@@ -354,6 +327,7 @@ function ghPrCreateTitle(args) {
         let value = eq > 0 ? token.slice(eq + 1) : null;
         if (value === null) { value = args[k + 1] ?? null; k += 1; }
         if (name === "--title") title = value;
+        if (name === "--body") body = value;
       }
       continue;
     }
@@ -361,15 +335,29 @@ function ghPrCreateTitle(args) {
     for (let c = 1; c < token.length; c += 1) {
       const ch = token[c];
       if (ch === "f" || ch === "w") fill = `-${ch}`;
-      if (!GH_PR_CREATE_SHORT_VALUE.has(ch)) continue;
+      if (!GH_PR_CREATE_SHORT_VALUE.has(ch) && ch !== "b") continue;
       let value = token.slice(c + 1);
       if (value === "") { value = args[k + 1] ?? null; k += 1; }
       if (ch === "T") fill = "-T";
       if (ch === "t") title = value;
+      if (ch === "b") body = value;
       break;
     }
   }
-  return titleVerdict(title, fill);
+  return { title, body, fill };
+}
+
+// RPL-311: the `--title` of `gh pr create`, read independently of the head/repo parse above. `problem` is non-null when the
+// title cannot be trusted as written (missing, filled from commits/template/web, or produced by shell expansion).
+function ghPrCreateTitle(args) {
+  const parsed = parseGhPrCreateArgs(args);
+  return titleVerdict(parsed.title, parsed.fill);
+}
+
+// RPL-371: the text this call names as its own ticket position: the effective title and body (pflag last-wins).
+function ghPrCreateText(args) {
+  const { title, body } = parseGhPrCreateArgs(args);
+  return [title, body].filter(value => typeof value === "string").join("\n");
 }
 
 // Shared by gh pr create and REST pulls. `fill` names an option that lets gh pick or complete the title itself.
