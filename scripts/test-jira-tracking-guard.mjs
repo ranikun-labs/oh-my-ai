@@ -220,7 +220,8 @@ const targetCases = [
   // A key in an unopted repository's branch must not clear an opted-in repository's push.
   ["key in unopted repo branch does not clear opted-in push", inRepo(repoCwdNoKey, `git -C ${repoTargetNoKey} push origin feat/no-ticket && git -C ${repoTargetUnopted} push origin feat/rpl-9-unopted`), realOptions, true],
   ["command key with two guarded targets is not attributed to either", inRepo(repoCwdNoKey, `git -C ${repoTargetNoKey} push origin feat/no-ticket && git -C ${repoCwdNoKey} push origin feat/no-ticket # RPL-9`), realOptions, true],
-  ["command key with a single guarded target still allowed", inRepo(repoCwdNoKey, `git -C ${repoTargetNoKey} push origin feat/no-ticket # RPL-9`), realOptions, false],
+  // RPL-371: this used to be allowed (a command-line key cleared a single call). A trailing comment is not the ticket position.
+  ["command key with a single guarded target is not enough (RPL-371)", inRepo(repoCwdNoKey, `git -C ${repoTargetNoKey} push origin feat/no-ticket # RPL-9`), realOptions, true],
 ];
 for (const [label, event, options, expectBlock] of targetCases) {
   const decision = evaluatePreToolUse(event, options);
@@ -815,6 +816,52 @@ assert.equal(denied(withEnv("true", () => evaluatePreToolUse(bash('gh pr create 
   assert.match(run("true", 'gh pr create --title "x"'), /"permissionDecision":"deny"/u, "cloud CLI: keyless title denied");
   assert.equal(run("true", 'gh pr create --title "x RPL-311"'), "", "cloud CLI: keyed title silent");
   assert.equal(run(undefined, 'gh pr create --title "x"'), "", "local CLI: unmarked checkout stays silent");
+}
+
+// RPL-371: a key counts only where it names the guarded call itself: its branch, or the title/body argument of its own
+// gh pr create / gh api pulls. Commit messages, shell comments, echo arguments and other command text never clear a call.
+// Each case below is a bypass repro (FAIL before the fix) or a control that must keep passing.
+{
+  const rpl371 = [];
+  const denyCase = (label, event, options = realOptions) => {
+    if (!denied(evaluatePreToolUse(event, options))) rpl371.push(`${label}: expected deny, got allow`);
+  };
+  const allowCase = (label, event, options = realOptions) => {
+    const decision = evaluatePreToolUse(event, options);
+    if (denied(decision)) rpl371.push(`${label}: expected allow, got deny: ${JSON.stringify(decision)}`);
+  };
+  const r371Cwd = makeRepo("rpl371-cwd", "feat/no-ticket");
+  const r371CwdKeyed = makeRepo("rpl371-cwd-keyed", "feat/rpl-371-cwd");
+  const r371Target = makeRepo("rpl371-target", "feat/no-ticket");
+  const inR = (cwd, command) => ({ tool_name: "Bash", tool_input: { command }, cwd });
+  // 1) commit message only
+  denyCase("[RPL-371 1] commit message key does not clear push", inR(r371Cwd, "git commit -m 'RPL-1 fix' && git push origin feat/no-ticket"));
+  denyCase("[RPL-371 1] commit message key does not clear gh pr create", inR(r371Cwd, "git commit -m 'RPL-1' && gh pr create --title t --body b"));
+  // 2) trailing shell comment
+  denyCase("[RPL-371 2] trailing # RPL-1 does not clear push", inR(r371Cwd, "git push origin feat/no-ticket # RPL-1"));
+  denyCase("[RPL-371 2] trailing # RPL-1 does not clear gh pr create", inR(r371Cwd, "gh pr create --title t --body b # RPL-1"));
+  denyCase("[RPL-371 2] trailing # RPL-1 does not clear REST pulls", inR(r371Cwd, "gh api repos/{owner}/{repo}/pulls -f title=t -f head=feat/x # RPL-1"));
+  // 3) echo / prefix word
+  denyCase("[RPL-371 3] echo RPL-1; prefix does not clear push", inR(r371Cwd, "echo RPL-1; git push origin feat/no-ticket"));
+  denyCase("[RPL-371 3] echo RPL-1 && prefix does not clear push (cwd keyed)", inR(r371CwdKeyed, "echo RPL-1 && git push origin feat/no-ticket"));
+  // 4) nonexistent key number: the hook cannot confirm Jira existence, so only the position rule can stop it
+  denyCase("[RPL-371 4] RPL-99999 in comment does not clear push", inR(r371Cwd, "git push origin feat/no-ticket # RPL-99999"));
+  denyCase("[RPL-371 4] RPL-99999 in echo does not clear push", inR(r371Cwd, "echo RPL-99999; git push origin feat/no-ticket"));
+  // 5) push to master carrying a key outside the branch position
+  denyCase("[RPL-371 5] HEAD:master push with comment key denied", inR(r371CwdKeyed, "git push origin HEAD:master # RPL-1"));
+  denyCase("[RPL-371 5] master push after echo key denied (cwd keyed)", inR(r371CwdKeyed, "echo RPL-1 && git push origin HEAD:master"));
+  denyCase("[RPL-371 5] git -C target master push with command key denied", inR(r371CwdKeyed, `git -C ${r371Target} push origin HEAD:master # RPL-1`));
+  // Controls: the legitimate positions keep passing.
+  allowCase("[RPL-371 ctl] key in pushed branch name allowed", inR(r371Cwd, "git push origin feat/rpl-371-x"));
+  allowCase("[RPL-371 ctl] key in gh pr create --title allowed", inR(r371Cwd, "gh pr create --title 'RPL-1 x' --body b"));
+  allowCase("[RPL-371 ctl] key in gh pr create --body allowed", inR(r371Cwd, "gh pr create --title t --body 'Jira: RPL-1'"));
+  allowCase("[RPL-371 ctl] key in gh pr create -b allowed", inR(r371Cwd, "gh pr create --title t -b 'RPL-7'"));
+  allowCase("[RPL-371 ctl] key in gh pr create --body=value allowed", inR(r371Cwd, "gh pr create --title t --body=RPL-7"));
+  allowCase("[RPL-371 ctl] key in REST pulls body field allowed", inR(r371Cwd, "gh api repos/{owner}/{repo}/pulls -f title=t -f body='RPL-1' -f head=feat/x"));
+  allowCase("[RPL-371 ctl] key in REST pulls title field allowed", inR(r371Cwd, "gh api repos/{owner}/{repo}/pulls -f 'title=RPL-303 guard' -f head=feat/x -f base=master"));
+  allowCase("[RPL-371 ctl] keyed cwd branch with keyless title/body PR allowed", inR(r371CwdKeyed, "gh pr create --title t --body b"));
+  allowCase("[RPL-371 ctl] PR title key clears its own call in a chained command", inR(r371Cwd, "git commit -m 'x' && gh pr create --title 'RPL-1 x' --body b"));
+  if (rpl371.length) assert.fail(`RPL-371 bypass cases:\n  ${rpl371.join("\n  ")}`);
 }
 
 console.log(`passed: Jira tracking guard (${cases.length} PreToolUse cases, ${cloudCases.length} cloud-title cases, PostToolUse PR advisory, CLI hook path)`);

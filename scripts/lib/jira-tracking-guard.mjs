@@ -301,7 +301,38 @@ function ghPrCreateHead(args) {
     headOwner: head && head.includes(":") ? head.slice(0, head.lastIndexOf(":")) : null, // RPL-166 10차: the fork owner
     repo,
     titleCheck: ghPrCreateTitle(args), // RPL-311
+    prText: ghPrCreateText(args), // RPL-371: this call's own title and body, the only command text that may carry a key
   };
+}
+
+// RPL-371: the title and body arguments of `gh pr create`. `-F/--body-file` names a file the hook cannot read, so it
+// contributes nothing. Short clusters follow the same rule as ghPrCreateTitle: a value option takes the rest of the word
+// or the next word, and any other letter is a boolean flag.
+function ghPrCreateText(args) {
+  const texts = [];
+  for (let k = 0; k < args.length; k += 1) {
+    const token = args[k];
+    if (token.startsWith("--")) {
+      const eq = token.indexOf("=");
+      const name = eq > 0 ? token.slice(0, eq) : token;
+      if (name === "--title" || name === "--body") {
+        let value = eq > 0 ? token.slice(eq + 1) : null;
+        if (value === null) { value = args[k + 1] ?? ""; k += 1; }
+        texts.push(value);
+      }
+      continue;
+    }
+    if (!/^-[A-Za-z]/u.test(token)) continue;
+    for (let c = 1; c < token.length; c += 1) {
+      const ch = token[c];
+      if (!GH_PR_CREATE_SHORT_VALUE.has(ch) && ch !== "b") continue;
+      let value = token.slice(c + 1);
+      if (value === "") { value = args[k + 1] ?? ""; k += 1; }
+      if (ch === "t" || ch === "b") texts.push(value);
+      break;
+    }
+  }
+  return texts.join("\n");
 }
 
 // RPL-311: the `--title` of `gh pr create`, read independently of the head/repo parse above. `problem` is non-null when the
@@ -426,7 +457,17 @@ function ghApiPrCreate(args) {
     headOwner: head && head.includes(":") ? head.slice(0, head.lastIndexOf(":")) : null,
     repo: placeholder ? null : `${match[1]}/${match[2]}`,
     titleCheck: restTitleCheck(fields, hasInput), // RPL-311
+    prText: restText(fields, hasInput), // RPL-371
   };
+}
+
+// RPL-371: the title and body fields of a REST pulls call. A `--input` body or a `@file`/`@-` value is not readable here.
+function restText(fields, hasInput) {
+  if (hasInput) return "";
+  return ["title", "body"].map(name => {
+    const field = fields.get(name);
+    return field && !(field.typed && field.value.startsWith("@")) ? field.value : "";
+  }).join("\n");
 }
 
 // RPL-311: REST pulls title from `-f/-F title=<v>`. --input bodies, `-F title=@file|@-` and a missing title (`-F issue=<n>`
@@ -586,7 +627,7 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
     if (!create) return [{ program, action: null }];
     const { target } = parseGitGlobals([], cwd, env, cwdChanged);
     const repo = ghTargetRepo(create.repo, env);
-    return [{ program, action: "gh pr create", ...target, unverified: inheritedUnverified || target.unverified || repo.unverified || Boolean(create.unverified), reason: create.reason ?? repo.reason ?? target.reason, branches: [create.head || HEAD_REF], headOwner: create.headOwner, repo: repo.value, createUnverified: Boolean(create.unverified), createReason: create.reason ?? null, titleCheck: create.titleCheck ?? null }];
+    return [{ program, action: "gh pr create", ...target, unverified: inheritedUnverified || target.unverified || repo.unverified || Boolean(create.unverified), reason: create.reason ?? repo.reason ?? target.reason, branches: [create.head || HEAD_REF], headOwner: create.headOwner, repo: repo.value, createUnverified: Boolean(create.unverified), createReason: create.reason ?? null, titleCheck: create.titleCheck ?? null, prText: create.prText ?? "" }];
   }
   if (SHELLS.has(program)) {
     const script = shellScript(args);
@@ -818,19 +859,12 @@ export function evaluatePreToolUse(event, options = {}) {
   return null;
 }
 
-// A key written in the command text can be attributed to a guarded call only when the command line has exactly one.
-// With several, the text may name another call's branch or repository, so each call must carry its own key in its branch.
-// RPL-166 8차: a command-line key also cannot clear `--all`/`--mirror` or a multi-refspec push (several refs, one key).
-function attributableCommandKeys(command, targets) {
-  const single = targets.length === 1 && targets[0].branches.length === 1 && targets[0].branches[0] !== ALL_BRANCHES;
-  return single ? findRplKeys(command) : new Set();
-}
-
 // RPL-166 review: each guarded call is judged in the repository it targets (its marker, its branch and its key), not the hook cwd.
+// RPL-371: a key clears a call only from its branch or from its own PR title/body (target.prText). Command text outside
+// those positions (commit messages, `# comments`, `echo RPL-1;`, another call's arguments) never clears anything.
 function evaluateBashCommand(event, input, options) {
   const command = String(input.command ?? "");
   const targets = guardedTargets(command, event?.cwd || process.cwd());
-  const commandKeys = attributableCommandKeys(command, targets);
   const cloud = isCloudSession(options);
   for (const target of targets) {
     if (cloud && target.action === "gh pr create") {
@@ -850,7 +884,7 @@ function evaluateBashCommand(event, input, options) {
     }
     const ctx = resolveCallContext(target, options);
     if (!ctx.optedIn) continue;
-    if (commandKeys.size) continue;
+    if (findRplKeys(target.prText).size) continue; // RPL-371: the call's own title/body names the ticket
     const missing = contextBranches(ctx, target).filter(branch => !findRplKeys(branch).size);
     if (missing.length) {
       const shown = missing.map(branch => branch || "(확인 불가)").join(", ");
@@ -953,9 +987,8 @@ export function evaluatePostToolUse(event, options = {}) {
     };
   }
 
-  // The key must come from this call's own target, the same as the PreToolUse check.
-  const allowedCalls = events.filter(item => item.action);
-  const keys = [...attributableCommandKeys(command, allowedCalls), ...contextBranches(ctx, target).flatMap(branch => [...findRplKeys(branch)])];
+  // The key must come from this call's own title/body or branch, the same positions the PreToolUse check accepts (RPL-371).
+  const keys = [...findRplKeys(target.prText), ...contextBranches(ctx, target).flatMap(branch => [...findRplKeys(branch)])];
   if (!keys.length) {
     return {
       additionalContext: `[HARNESS:jira-tracking] PR 링크 확인됨: ${prUrl}. 연결된 RPL 키를 찾지 못했습니다. 추측하지 말고 ${TICKET_CHOICE_HINT} 그 뒤 Jira에 이 PR 링크를 기록하세요.`,
