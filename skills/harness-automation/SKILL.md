@@ -29,6 +29,8 @@ metadata:
 ## 구조화
 컨펌된 형태로 만든다. 스킬을 만들/고칠 땐 `writing-skills` 절차를 따른다. oh-my-ai 레포에 작성 후 커밋·푸시 전 현재 `remote`, `branch`, `author`, GitHub 인증 계정을 확인한다.
 
+**스킬 변경 Eval 프로토콜 (러너 없음, RPL-385 후속):** 스킬 SKILL.md를 바꾸면 그 스킬의 `evals/evals.json` 케이스를 변경 전 base와 변경 후 HEAD에 같은 조건으로 각각 돌려 품질(함정 회피), 정확도(정답 일치), 비용(호출 수·관측 가능한 토큰)을 비교한다. 두 결과를 PR 검증 칸에 적는다. 실행하지 않은 쪽은 NOT_RUN으로 적고, 표본이 적으면 개선으로 단정하지 않는다.
+
 **만든 직후 단일 원본 등록:** `SKILL.md` frontmatter에 날카로운 `description`, `metadata.source`, `metadata.summary`를 작성한다. 반드시 상시 발동해야 할 때만 `metadata.route`를 추가하고 `make instructions`를 실행한다. 라우팅 표와 `MINE.md`는 직접 편집하지 않는다.
 
 ## 수명 관리
@@ -41,5 +43,6 @@ metadata:
 - **형태 오선택** → 이 스킬의 **형태 선택 표**에 분별 기준 보강.
 
 규칙:
-- 미스는 즉석 수정 말고 민감 정보와 원문을 제외한 한 줄 회고로 정리한다. Prompt-routing state에는 prompt digest만 저장되며, 회고는 사용자 확인 후 `automation-backlog.md`로 수동 승격한다.
+- **회고 한 줄 형식:** `YYYY-MM-DD | 상황(원문·민감정보 제외) | 교정 | 재발 방지 위치`. 장기적으로 유효한 재발·구조 문제만 남기고, 일회성 취향은 세션 안에서 끝낸다. Prompt-routing state에는 prompt digest만 저장되며, 회고 후보는 사용자 확인 후 `automation-backlog.md`로 수동 승격한다.
+- **반복·구조 미스는 PR로 반영한다 (DEC-076).** 즉석 직접 수정은 하지 않는다. 작업 브랜치에서 고치고 테스트·독립 검수를 거쳐 병합하며, 병합 조건은 `instructions/harness.md`의 "보고만 하는 병합" 규칙을 따른다.
 - **비대화 금지.** 새 규칙을 넣으면 낡거나 겹치는 줄을 지워 분량을 일정하게 유지한다.
