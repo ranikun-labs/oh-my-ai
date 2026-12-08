@@ -17,6 +17,12 @@ export const REQUIRED_VERDICT = "MERGE_READY";
 // RPL-395: 등급 서열(낮은 → 높은). 영수증 등급은 이 중 하나여야 하고, 검수자는 같은 등급 이상이어야 한다.
 export const GRADE_ORDER = REVIEW_GRADES;
 export const REVIEWER_PROVIDERS = Object.freeze(["codex", "claude"]);
+// RPL-421: 영수증 provider(claude|codex)와 비공개 정책 review_grades 의 provider(anthropic|openai)는 이름 체계가 다르다.
+// 이 매핑은 비공개 정책 조회 직전(reviewerCovers)에만 쓴다. 목록에 없는 provider 는 null 이 되어 거부된다.
+const RECEIPT_TO_POLICY_PROVIDER = Object.freeze({ claude: "anthropic", codex: "openai" });
+export function policyProviderOf(receiptProvider) {
+  return Object.prototype.hasOwnProperty.call(RECEIPT_TO_POLICY_PROVIDER, receiptProvider) ? RECEIPT_TO_POLICY_PROVIDER[receiptProvider] : null;
+}
 // RPL-395 Delta: 영수증 종류. 없으면 full(하위 호환). delta 는 이전 full 영수증 위에서만 인정한다.
 export const REVIEW_KINDS = Object.freeze(["full", "delta"]);
 // delta 의 기준이 되는 full 영수증 판정. CHANGES_REQUIRED 도 허용한다(delta 가 그 지적을 닫는 경우).
@@ -228,13 +234,16 @@ export function buildCheckContext(receipt, { root, cwd }) {
 function reviewerCovers(tuple, grade, policy, privatePolicy) {
   const fail = (reason, message) => ({ ok: false, reason, message });
   const provider = tuple.provider ?? DEFAULT_PROVIDER;
-  const text = `${provider}/${tuple.model}@${tuple.effort}`;
   if (privatePolicy !== null) {
+    // RPL-421: 영수증 provider 를 정책 provider 로 바꿔 조회한다. 매핑이 없으면(알 수 없는 provider) 허용하지 않는다.
+    const policyProvider = policyProviderOf(provider);
+    if (policyProvider === null) return fail(RECEIPT_REASON.insufficient, `알 수 없는 검수자 provider ${provider}입니다(claude|codex만 판정)`);
+    const named = `${provider}(${policyProvider})/${tuple.model}@${tuple.effort}`;
     // 비공개 허용 목록: 검수자 조합이 목록에 있어야 하고, 그 조합의 가장 높은 등급이 요구 등급 이상이어야 한다(하향 금지).
-    const resolved = resolveReviewGrade(privatePolicy, { provider, model: tuple.model, effort: tuple.effort });
-    if (resolved === null) return fail(RECEIPT_REASON.insufficient, `검수자 ${text}는 비공개 정책의 검수 등급 허용 목록에 없습니다(알 수 없는 모델 또는 강도)`);
+    const resolved = resolveReviewGrade(privatePolicy, { provider: policyProvider, model: tuple.model, effort: tuple.effort });
+    if (resolved === null) return fail(RECEIPT_REASON.insufficient, `검수자 ${named}는 비공개 정책의 검수 등급 허용 목록에 없습니다(알 수 없는 모델 또는 강도)`);
     if (GRADE_ORDER.indexOf(resolved) < GRADE_ORDER.indexOf(grade)) {
-      return fail(RECEIPT_REASON.insufficient, `${grade} 등급 검수로 인정되지 않습니다. 검수자 ${text}는 ${resolved} 등급까지만 허용됩니다`);
+      return fail(RECEIPT_REASON.insufficient, `${grade} 등급 검수로 인정되지 않습니다. 검수자 ${named}는 ${resolved} 등급까지만 허용됩니다`);
     }
     return { ok: true };
   }
