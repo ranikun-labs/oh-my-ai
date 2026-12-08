@@ -231,6 +231,74 @@ t("PR 번호를 알 수 없는 gh pr merge(브랜치 이름)는 차단한다", (
   assert.equal(hook(`gh pr merge my-branch -R ${REPO} --match-head-commit ${SHA}`)?.hookSpecificOutput?.permissionDecision, "deny");
 });
 
+// ---- 2b. 우회 형태(RPL-366 F1): 병합인데 통과하면 안 되는 형태 ----
+{
+  const SHA_OK = SHA;
+  const api = `repos/${REPO}/pulls/${PR}/merge`;
+  const bypass = [
+    ["환경변수 접두사(API)", `GH_TOKEN=x gh api -X PUT ${api} -f sha=${SHA_OK}`],
+    ["환경변수 접두사(pr merge, GH_REPO)", `GH_REPO=${REPO} gh pr merge ${PR} --rebase --match-head-commit ${SHA_OK}`],
+    ["env 래퍼", `env gh api -X PUT ${api} -f sha=${SHA_OK}`],
+    ["command 래퍼", `command gh pr merge ${PR} -R ${REPO} --rebase --match-head-commit ${SHA_OK}`],
+    ["절대경로 gh", `/usr/bin/gh api -X PUT ${api} -f sha=${SHA_OK}`],
+    ["bash -c 큰따옴표(API)", `bash -c "gh api -X PUT ${api} -f sha=${SHA_OK}"`],
+    ["bash -c 작은따옴표(API)", `bash -c 'gh api -X PUT ${api} -f sha=${SHA_OK}'`],
+    ["bash -c(pr merge, sha 없음)", `bash -c "gh pr merge ${PR} -R ${REPO} --rebase"`],
+    ["줄 이어쓰기", `gh api -X PUT \\\n${api} -f sha=${SHA_OK}`],
+    ["쿼리 문자열", `gh api -X PUT 'repos/${REPO}/pulls/${PR}/merge?x=1' -f sha=${SHA_OK}`],
+    ["쪼갠 단어(API)", `gh api -X PUT repos/${REPO}/pulls/${PR}/mer"ge" -f sha=${SHA_OK}`],
+    ["쪼갠 단어(pr)", `gh pr mer"ge" ${PR} -R ${REPO} --match-head-commit ${SHA_OK}`],
+    ["변수 치환 경로", `M=merge; gh api -X PUT repos/${REPO}/pulls/${PR}/$M -f sha=${SHA_OK}`],
+    ["xargs 경유", `echo ${PR} | xargs gh pr merge -R ${REPO} --rebase`],
+    ["메서드 변수", `X=PUT; gh api -X $X ${api} -f sha=${SHA_OK}`],
+  ];
+  const results = bypass.map(([name, cmd]) => {
+    clearReceipts();
+    const out = hook(cmd);
+    return { name, ok: out?.hookSpecificOutput?.permissionDecision === "deny" };
+  });
+  const failed = results.filter((r) => !r.ok).map((r) => r.name);
+  for (const r of results) console.log(`${r.ok ? "ok  " : "FAIL"} - 우회 차단: ${r.name}`);
+  assert.deepEqual(failed, [], `우회 형태가 통과됨: ${failed.join(", ")}`);
+  n++;
+  console.log(`ok - 우회 형태 ${bypass.length}가지가 모두 영수증 없이 차단된다`);
+}
+{
+  // 영수증이 맞으면 정상 형태(환경변수 접두사 포함)는 통과해야 한다.
+  clearReceipts(); putReceipt();
+  assert.equal(hook(`GH_TOKEN=x gh api -X PUT repos/${REPO}/pulls/${PR}/merge -f merge_method=rebase -f sha=${SHA}`), null);
+  assert.equal(hook(`GH_REPO=${REPO} gh pr merge ${PR} --rebase --match-head-commit ${SHA}`), null);
+  assert.equal(hook(`bash -c "gh api -X PUT repos/${REPO}/pulls/${PR}/merge -f sha=${SHA}"`), null);
+  n++;
+  console.log("ok - 정상 형태(접두사·bash -c 포함)는 영수증이 맞으면 통과한다");
+}
+{
+  // 오탐 방지: 병합이 아닌 gh 호출은 막지 않는다.
+  clearReceipts();
+  assert.equal(hook(`gh api repos/${REPO}/pulls/${PR}`), null);
+  assert.equal(hook(`gh api -X PUT repos/${REPO}/issues/${PR}/labels -f labels=x`), null);
+  assert.equal(hook(`gh pr view ${PR} --json state`), null);
+  assert.equal(hook(`gh pr list`), null);
+  n++;
+  console.log("ok - 병합이 아닌 gh 호출(조회·라벨 PUT·pr view)은 막지 않는다");
+}
+{
+  // F2: 저장소 이름에 . 또는 .. 이 들어오면 검증·기록 모두 거부한다.
+  clearReceipts();
+  const r = verifyReviewReceipt({ repo: "../..", pr: PR, sha: SHA, env, root: ROOT });
+  assert.equal(r.ok, false);
+  assert.equal(r.stopped_reason, "review_receipt_invalid");
+  assert.throws(() => receiptFilePath(ROOT, "../..", PR));
+  assert.throws(() => receiptFilePath(ROOT, "a/..", PR));
+  const cli = spawnSync(process.execPath, [CLI, "record", "--repo", "../..", "--pr", String(PR), "--sha", SHA, "--verdict", "MERGE_READY", "--grade", "gate",
+    "--reviewer-model", "opus", "--reviewer-effort", "medium", "--round", "1", "--blocker", "0", "--major", "0", "--minor", "0", "--reviewer-id", "r", "--writer-id", "w"],
+  { encoding: "utf8", env });
+  assert.notEqual(cli.status, 0);
+  assert.equal(existsSync(join(stateHome, "review-receipts", "..", "..", "pr-7.json")), false);
+  n++;
+  console.log("ok - 저장소 이름 ../.. 은 검증·기록 모두 거부하고 저장소 밖에 쓰지 않는다");
+}
+
 // ---- 3. 디스패처 연결(실제 CLI 경로) ----
 const runHook = (command) => spawnSync(process.execPath, [HOOK, "hook", "claude", "PreToolUse"], {
   input: JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd: "/tmp" }),

@@ -7,10 +7,9 @@
 // 종료 코드: verify 통과 0, 거부 1, 사용법 오류 2.
 // 저장 위치: ${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/review-receipts/ (OH_MY_AI_STATE_ROOT 로 덮어쓸 수 있다).
 import { fileURLToPath } from "node:url";
-import { RECEIPT_REASON, ReceiptError, checkReceipt, loadReviewPolicy, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH } from "./lib/review-receipt.mjs";
+import { RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH } from "./lib/review-receipt.mjs";
 
 const SHA_RE = /^[0-9a-f]{40}$/;
-const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const USAGE = `사용법:
   node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard|gate> --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id>
   node scripts/review-receipt.mjs verify --repo <o/r> --pr <n> --sha <40hex>`;
@@ -32,7 +31,7 @@ export function parseCliArgs(argv) {
     if (i + 1 >= argv.length) throw new Error(`${argv[i]} 값이 필요합니다`);
     raw[key] = argv[++i];
   }
-  if (!REPO_RE.test(raw.repo ?? "")) throw new Error("--repo <owner/repo> 가 필요합니다");
+  if (!isValidRepo(raw.repo)) throw new Error("--repo <owner/repo> 가 필요합니다");
   if (!/^[1-9][0-9]*$/.test(raw.pr ?? "")) throw new Error("--pr <번호> 는 양의 정수여야 합니다");
   if (!SHA_RE.test(raw.sha ?? "")) throw new Error("--sha 는 40자리 소문자 hex 전체 SHA여야 합니다");
   const base = { cmd, repo: raw.repo, pr: Number(raw.pr), sha: raw.sha };
