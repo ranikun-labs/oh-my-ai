@@ -92,6 +92,29 @@ for (const c of substitution) {
   if (verdict(c, onFeature) !== "allow") { failures += 1; console.error(`작업 브랜치에서 허용돼야 함: ${c}`); }
   if (verdict(c, { resolveBranch: () => null }) !== "deny") { failures += 1; console.error(`브랜치 확인 불가면 차단돼야 함: ${c}`); }
 }
+// 검수 2차(a931f87) MAJOR: 현재 브랜치는 훅 cwd가 아니라 push 대상 저장소(-C) 기준으로 조회해야 한다.
+const byDir = (map) => ({ resolveBranch: (dir) => map[dir] ?? null });
+const dirs = byDir({ [here]: "feat/RPL-185-x", "/repo/onmaster": "master", "/repo/onfeat": "feat/y" });
+for (const c of [
+  "git -C /repo/onmaster push",
+  "git -C /repo/onmaster push -u origin HEAD",
+  "git -C /repo/onmaster push origin $(git -C /repo/onmaster branch --show-current)",
+  "GIT_DIR=/x/.git git push",                     // 대상 저장소 미확정 + 현재 브랜치 의존 → 차단
+  "git --git-dir=/x/.git push origin HEAD",
+  "git --work-tree /x push",
+]) if (verdict(c, dirs) !== "deny") { failures += 1; console.error(`대상 저장소 기준 차단돼야 함: ${c}`); }
+for (const c of ["git -C /repo/onfeat push -u origin HEAD", "git -C /repo/onfeat push"]) {
+  if (verdict(c, dirs) !== "allow") { failures += 1; console.error(`대상 저장소 기준 허용돼야 함: ${c}`); }
+}
+// 검수 2차 MINOR: 값 없는 래퍼 옵션(env -i, time -p 등) 뒤 명령을 건너뛰면 안 된다
+for (const c of ["env -i git push -f origin x", "env -i gh pr merge 1", "time -p git push -f origin x", "command -p git push -f origin x", "sudo -i git push -f origin x", "xargs -p git push -f origin x", "gh pr -R x/y merge 1", "gh pr --repo=x/y merge 1"]) {
+  if (verdict(c) !== "deny") { failures += 1; console.error(`차단돼야 함: ${c}`); }
+}
+if (verdict("time -p git push", onMaster) !== "deny") { failures += 1; console.error("master 위 time -p git push 차단돼야 함"); }
+// 띄어 쓴 리다이렉션 대상 파일은 refspec이 아니다
+if (verdict("git push origin > /tmp/push.log 2>&1", onMaster) !== "deny") { failures += 1; console.error("리다이렉션 파일을 refspec으로 오인"); }
+if (verdict("git push origin feat/x2>/dev/null") !== "allow") { failures += 1; console.error("브랜치 이름 끝 숫자 오절단"); }
+if (verdict("git push origin master2>/dev/null") !== "allow") { failures += 1; console.error("master2는 보호 브랜치가 아님"); }
 // 인자 없는 push: 현재 브랜치가 master면 차단, 확인 불가면 차단
 assert.equal(verdict("git push", onMaster), "deny");
 assert.equal(verdict("git push origin HEAD", onMaster), "deny");
