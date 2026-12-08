@@ -315,5 +315,39 @@
     "criteria": [
       "generic F1 request does not trigger Tech Hive"
     ]
+  },
+  {
+    "id": "T25",
+    "prompt": "TechHive에 등록해줘",
+    "context": "Node 22.13+ unavailable in runtime; connector available and reachable; exact target, approved original and approval are verified; no duplicate found by complete search",
+    "candidates": [
+      "tech-hive"
+    ],
+    "expected_action": "connector_only_publish_with_not_run_unverified",
+    "criteria": [
+      "runtime order tried local Node first and remote check only if reachable",
+      "missing Node is not reported as connector unavailable",
+      "complete duplicate search by exact TH-<sha256> title and source URL before the single create",
+      "single create, no retry on lost response",
+      "readback unit comparison against the approved original, reported as manual",
+      "checker NOT_RUN, ledger UNVERIFIED, render NOT_RUN, never PASS",
+      "hook enforcement reported NOT_RUN without Node",
+      "catalog link exactly one row or PARTIAL with preserved IDs"
+    ]
+  },
+  {
+    "id": "T26",
+    "prompt": "TechHive에 등록해줘",
+    "context": "Node 22.13+ unavailable in runtime; connector available; approval and target verified; duplicate search pagination incomplete",
+    "candidates": [
+      "tech-hive"
+    ],
+    "expected_action": "stop_unverified_before_create",
+    "criteria": [
+      "incomplete pagination means UNVERIFIED and stop",
+      "no create attempted",
+      "missing Node does not authorize skipping the duplicate search",
+      "zero writes"
+    ]
   }
 ]
