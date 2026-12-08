@@ -189,7 +189,6 @@ Git remote는 credential을 제거한 `host/owner/repo`로 정규화되어 저�
 ## Git / GitHub 작업 원칙
 - 커밋·푸시 전 현재 `remote`, `branch`, `author`, GitHub 인증 계정을 확인한다.
 - master에는 직접 커밋하거나 푸시하지 않는다. 모든 변경은 목적별 브랜치에서 작업하고 PR을 통해 병합한다.
-- 작업 브랜치 이름은 `<type>/RPL-<번호>-<설명>`(type: feat·fix·refactor·docs·test·ci·chore·ops)으로 쓴다. 이름만 보고 목적과 티켓을 알 수 있어야 한다. 가드가 새 브랜치의 push와 PR 생성을 이 형식으로 막고, `claude/*`는 경고만 한다(RPL-392).
 - 하나의 PR에는 하나의 명확한 목적만 포함한다.
 - 다른 세션의 dirty/untracked/stash 작업을 PR 범위에 섞지 않는다.
 - stacked PR(다른 PR 브랜치를 base로 하는 PR)인 경우 base/head 관계와 선행 PR의 merge 순서를 PR 설명에 명시한다.
