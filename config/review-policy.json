@@ -4,23 +4,30 @@
   "precedence": "저장소 기본값이다. 개인 모델 정책(profiles/local 등 활성 모델 정책)이 있으면 그쪽이 우선한다. 정책이 더 낮은 모델을 지정하면 이 최소치를 적용할 수 없으므로 검수를 맡기지 않고 Owner에게 보고한다.",
   "model_order": ["haiku", "sonnet", "opus"],
   "effort_order": ["low", "medium", "high", "xhigh", "max"],
+  "default_rule": "Main이 잠정 등급의 기본값으로 검수를 부른다. 기본값보다 높은 모델·강도는 위험 사유를 기록할 때만 쓴다. Reviewer는 등급을 올릴 수만 있고 내릴 수 없다. 등급이 올라가면 그 등급 기본값으로 다시 검수한다.",
   "grades": {
     "low": {
       "examples": "문서, advisory 검사기",
       "min_model": "sonnet",
       "min_effort": null,
+      "default_model": "sonnet",
+      "default_effort": null,
       "rounds": "1라운드"
     },
     "standard": {
       "examples": "일반 하네스 스크립트·스킬",
       "min_model": "opus",
       "min_effort": "low",
+      "default_model": "opus",
+      "default_effort": "low",
       "rounds": "1라운드, 수정 시 Delta 재검수"
     },
     "gate": {
       "examples": "병합·승인·권한·보안 경계",
       "min_model": "opus",
       "min_effort": "medium",
+      "default_model": "opus",
+      "default_effort": "medium",
       "rounds": "최종 라운드 MAJOR 0"
     }
   }

@@ -502,7 +502,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
 // 정책 파일이 실제로 읽히고 등급 기준이 Owner 표와 같은지 고정한다.
 {
   const policy = JSON.parse(await import("node:fs").then((m) => m.readFileSync(DEFAULT_POLICY_PATH, "utf8")));
-  assert.deepEqual(policy.grades.low, { examples: "문서, advisory 검사기", min_model: "sonnet", min_effort: null, rounds: "1라운드" });
+  assert.deepEqual(policy.grades.low, { examples: "문서, advisory 검사기", min_model: "sonnet", min_effort: null, default_model: "sonnet", default_effort: null, rounds: "1라운드" });
   assert.equal(policy.grades.standard.min_model, "opus");
   assert.equal(policy.grades.standard.min_effort, "low");
   assert.equal(policy.grades.gate.min_model, "opus");
