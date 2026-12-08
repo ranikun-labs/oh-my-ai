@@ -137,6 +137,21 @@ ok("RG-002 reading or grepping run mode stays allowed", () => {
   allowed({ tool_name: "Write", tool_input: { file_path: "/x/doc.md", content: "`HARNESS_RUN_MODE=<v>` 줄, HARNESS_RUN_MODE 는 Owner 설정\n" } });
 });
 
+ok("RM-005 goal stop conditions are a minimum list, not a closed one (RPL-349 review F1/F2)", () => {
+  const doc = fs.readFileSync(path.join(root, "instructions", "execution-policy.md"), "utf8");
+  const sec = doc.split("## 진행 방식 (Run mode)")[1]?.split("\n## ")[0] ?? "";
+  assert.doesNotMatch(sec, /셋뿐/);
+  assert.match(sec, /최소치/);
+  assert.match(sec, /Stop\/Block 조건/);
+  assert.match(sec, /careful/);
+  for (const k of ["고정 목록의 Owner 확인 대상", "승인·범위·담당이 없거나 모호", "Owner 결정이 필요한 새 범위나 설계 판단", "실제 차단", "예산·Runtime 한도", "같은 작업 2회 실패"]) assert.ok(sec.includes(k), k);
+  assert.match(sec, /결과가 불명확한 원격 쓰기는 자동으로 재시도하지 않는다/);
+  assert.match(sec, /암묵 호출\)은 여전히 제안만/);
+  assert.match(sec, /allow_implicit_invocation: false/);
+  const skill = fs.readFileSync(path.join(root, "skills", "dev-main-flow", "SKILL.md"), "utf8");
+  assert.match(skill.split("## Run mode")[1]?.split("\n## ")[0] ?? "", /approved Objective/);
+});
+
 ok("AP-001 fixed floor in execution-policy includes product security/permission/auth at all levels", () => {
   const doc = fs.readFileSync(path.join(root, "instructions", "execution-policy.md"), "utf8");
   const floor = doc.split("### 모든 레벨의 고정 목록")[1]?.split("###")[0] ?? "";

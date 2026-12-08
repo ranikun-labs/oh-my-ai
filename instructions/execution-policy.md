@@ -85,10 +85,19 @@ AI는 레벨을 바꾸지 않는다. 레벨 변경은 Owner만 한다. AI가 파
   - BLOCKER나 게이트 MAJOR가 나오면 같은 Writer가 고치고, 바뀐 부분만 Delta 검수를 1번 받는다.
   - 병합은 승인 레벨 규칙을 따른다.
   - 보고는 목표 단위로 1번 한다.
-  - 중간에 멈추는 경우는 셋뿐이다: 고정 목록의 Owner 확인 대상, 실제 차단, 같은 작업 2회 실패.
+  - 멈추는 조건은 아래 최소 목록이다. 이 목록은 최소치이며, dev-main-flow·adaptive-goal-closure의 Stop/Block 조건과 `careful` 레벨은 그대로 따른다. 반드시 멈추는 경우:
+    - 고정 목록의 Owner 확인 대상
+    - 승인·범위·담당이 없거나 모호할 때 (해당 범위만 BLOCKED로 두고, 독립된 나머지는 계속한다)
+    - 고정 목록 밖이지만 Owner 결정이 필요한 새 범위나 설계 판단 (티켓을 먼저 제안한다)
+    - 실제 차단
+    - 예산·Runtime 한도 도달
+    - 같은 작업 2회 실패
+  - 결과가 불명확한 원격 쓰기는 자동으로 재시도하지 않는다. 2회 실패 규칙은 재시도 허용이 아니라 멈추는 시점을 정할 뿐이다.
 - `step`: 지금 방식이다. 작업 단위로 검수·보고하고, 다음 작업으로 넘어갈 때 확인한다.
 
 한 번만 덮어쓰기: `/dev-main-flow goal`·`/dev-main-flow step` (Codex는 `$dev-main-flow goal|step`). 그 실행에만 적용한다.
+
+goal의 연속 실행은 Owner가 승인한 Objective에만 적용한다. 명시 호출이든 자연어 요청이든 같다(2026-12-08 Owner 결정, RPL-349). 승인된 Objective가 없거나 범위가 모호하면 실행하지 않고 묻는다. AI가 스스로 제안한 dev-main-flow 호출(암묵 호출)은 여전히 제안만 한다. Codex `allow_implicit_invocation: false`는 그대로다.
 
 ### 진행 방식 결정 순서
 
