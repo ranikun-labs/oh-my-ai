@@ -2,7 +2,8 @@ name: Remote harness Lambda pilot deploy
 
 # RPL-292: 원격 하네스 시범 서버를 GitHub Actions에서 배포·점검·정지·해제한다.
 # - 장기 AWS 키 없음: GitHub OIDC로 역할을 맡는다 (server/deploy/github-oidc-deploy-role.yaml).
-# - Owner 승인 버튼: environment lambda-pilot 의 필수 검토자(Required reviewers)가 승인해야 job이 시작된다.
+# - 승인 버튼 없음: environment lambda-pilot 에 필수 검토자(Required reviewers)를 두지 않는다.
+#   master 병합이 Owner 승인이며, 병합되면 deploy가 자동 실행된다. 배포 브랜치는 master만 허용하는 규칙이 필수다.
 # - 실제 배포 로직은 server/deploy/lambda-pilot.sh 하나만 쓴다. destroy·delete-url·fetch-token 은 이 workflow에 없다 (Owner 로컬 전용).
 # - 이 workflow는 토큰을 출력하지 않고 workflow 코드가 값을 다루지 않는다. 다만 deploy는 토큰을 유지하려고 스크립트가
 #   기존 Lambda 환경변수를 메모리·600 임시 파일로 읽고, 배포 역할은 그 값을 읽고 바꿀 수 있다 (README "알려진 한계").
