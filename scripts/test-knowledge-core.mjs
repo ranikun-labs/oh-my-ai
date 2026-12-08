@@ -99,6 +99,46 @@ test("judge: 상태별 판정 규칙(effective·draft·superseded·partial)", ()
   assert.equal(judge(mk("C-1", { status: "accepted" }), byId, new Set(["C-1"])).reason, "cycle");
 });
 
+// ADR-0009 개정(2026-12-08, RPL-357): 대체자 2건 이상일 때의 판정. 대체자별 partial 노트와 남은 범위로 가른다.
+function multiSupersederFixture({ remaining, notesFor = ["A-1", "B-1"] }) {
+  const byId = new Map();
+  const old = { id: "M-1", status: "accepted", supersedes: [], superseded_by: ["A-1", "B-1"], superseded_scope: ["auth", "billing"] };
+  if (remaining !== undefined) old.remaining_valid_scope = remaining;
+  byId.set("M-1", old);
+  for (const sid of ["A-1", "B-1"]) {
+    const supersedes_notes = notesFor.includes(sid) ? { "M-1": `partial: ${sid === "A-1" ? "auth" : "billing"}` } : undefined;
+    byId.set(sid, { id: sid, status: "accepted", supersedes: ["M-1"], superseded_by: [], ...(supersedes_notes ? { supersedes_notes } : {}) });
+  }
+  return { doc: old, byId };
+}
+
+test("judge: 다중 대체·전부 partial·남은 범위 있음 → partial(대체자별 노트를 evidence 에 싣는다)", () => {
+  const { doc, byId } = multiSupersederFixture({ remaining: ["reporting"] });
+  const j = judge(doc, byId, new Set());
+  assert.equal(j.eligibility, "partial");
+  assert.equal(j.reason, null);
+  assert.deepEqual(j.effective_scope, ["reporting"]);
+  assert.equal(j.evidence.partial_notes.length, 2);
+  assert.deepEqual(j.evidence.partial_notes.map(n => n.superseder), ["A-1", "B-1"]);
+  assert.match(j.evidence.partial_notes[0].note, /^partial/);
+});
+
+test("judge: 다중 대체·일부만 partial → uncertain(multiple_superseders)", () => {
+  const { doc, byId } = multiSupersederFixture({ remaining: ["reporting"], notesFor: ["A-1"] });
+  const j = judge(doc, byId, new Set());
+  assert.equal(j.eligibility, "uncertain");
+  assert.equal(j.reason, "multiple_superseders");
+});
+
+test("judge: 다중 대체·전부 partial·남은 범위 비어 있음 → uncertain(scope_field_conflict)", () => {
+  const empty = multiSupersederFixture({ remaining: [] });
+  assert.equal(judge(empty.doc, empty.byId, new Set()).reason, "scope_field_conflict");
+  const absent = multiSupersederFixture({});
+  const j = judge(absent.doc, absent.byId, new Set());
+  assert.equal(j.eligibility, "uncertain");
+  assert.equal(j.reason, "scope_field_conflict");
+});
+
 test("judgeSnapshot: 목록 파일 없음 → manifest_missing, judged 없음", () => {
   const src = fakeSource({ "adr/ADR-0001.md": ADR1 });
   const snap = judgeSnapshot({ repoId: "r1", ref: "origin/main", source: src, opts: { types: ["adr"] }, keys: [] });
