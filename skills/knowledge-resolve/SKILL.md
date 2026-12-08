@@ -44,6 +44,30 @@ coverage 상태(레포별, `ok`가 정상):
 - `draft`: 초안. `--include-draft`일 때만 나온다. 확정 결정으로 인용하지 않는다.
 - `excluded`: 제외(deprecated·superseded 등). 현재 근거가 아니다. 대체자가 있으면 그 문서를 본다.
 
+## 숨은 결과 보기 (draft·partial)
+
+- 기본 실행은 초안(`draft`)을 숨기고 부분 유효(`partial`)는 보여 준다.
+- 숨긴 항목은 `results`가 아니라 `excluded`에 `reason`으로 남는다.
+  - `draft_hidden`: 초안이라 숨김. `--include-draft`를 주면 `draft` 목록으로 나온다.
+  - `partial_hidden`: `--no-partial`로 숨김. 기본값은 보인다.
+- text 출력에서는 `excluded (N):` 아래 `— draft_hidden` 형태로 보인다. 숨김은 판정 결과가 아니라 필터다.
+- `excluded` 항목을 근거로 인용하지 않는다. 초안을 확인해야 하면 `--include-draft`로 다시 실행한다.
+
+## 다른 docs 경로: `--root`
+
+- `--root <dir>`: docs 레포 4개가 들어 있는 상위 디렉터리를 지정한다. 기본값은 oh-my-ai 레포의 부모 디렉터리다.
+- 환경 변수 `OHMYAI_DOCS_ROOT`도 같은 역할이다. `--root`가 있으면 그것을 우선한다.
+- 지정한 경로에 레포 클론이 없으면 그 레포는 `unreachable`(클론 없음)로 빠진다. 다른 레포 결과는 그대로 나온다.
+
+## 리졸버를 쓸 수 없을 때
+
+리졸버를 쓸 수 없는 경우는 다음과 같다: `ohmyai` 명령이 없거나 실행이 실패함, 또는 레포가 `unreachable`·`drift`·`structure_error`·`manifest_missing`으로 빠짐.
+
+1. 실패 사실을 그대로 보고한다. 명령, 종료 코드, `coverage` 상태, 빠진 레포를 적는다.
+2. 각 docs 레포의 `knowledge-manifest.json`과 ADR·spec 목록을 직접 읽어 후보를 찾는다.
+3. 직접 읽은 결과는 "리졸버 미사용, 현재 유효성 미확인"으로 표시한다. "현재 유효하다"고 쓰지 않는다.
+4. 실패를 "문서 없음"으로 결론 내리지 않는다. 계약을 바꾸는 결정 전에는 Owner에게 확인한다.
+
 ## 규칙
 
 - `(미확인)` 표시와 `excluded` 목록을 생략하지 않는다. 대체 관계를 보여 주는 정보다.
