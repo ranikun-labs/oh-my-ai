@@ -13,20 +13,23 @@ const policy = JSON.parse(readFileSync(POLICY_PATH, "utf8"));
 
 const GRADES = ["low", "standard", "high", "gate", "expert"];
 
-// DEC-077 표(legacy 블록 전용). 이 값이 바뀌면 결정 기록(DEC-077)을 먼저 고친 뒤 여기를 고친다.
+// DEC-077 표(legacy 블록 전용)를 이름 대신 정책의 순서 목록 위치로 적는다(이 테스트 파일에 모델 이름을 두지 않는다).
+// low = 두 번째 계열, standard·gate = 최상위 계열. 강도: standard = 가장 낮은 강도(low), gate = medium, low = 없음.
+const topFamily = policy.legacy.model_order[policy.legacy.model_order.length - 1];
+const secondFamily = policy.legacy.model_order[1];
 const DEC_077 = {
-  low: { default_model: "sonnet", default_effort: null },
-  standard: { default_model: "opus", default_effort: "low" },
-  gate: { default_model: "opus", default_effort: "medium" },
+  low: { default_model: secondFamily, default_effort: null },
+  standard: { default_model: topFamily, default_effort: policy.effort_order[0] },
+  gate: { default_model: topFamily, default_effort: policy.effort_order[1] },
 };
 
-// 실제 모델 이름 패턴. 공개 텍스트에 들어가면 안 된다(구체 이름은 비공개 정책의 review_grades에만 둔다).
-const MODEL_NAME_PATTERNS = [
-  /\b(haiku|sonnet|opus)\b/i,
-  /\b(terra|sol|astra|fable|luna)\b/i,
-  /\bgpt-/i,
-  /\bclaude-/i,
-];
+// 금지 이름: legacy 블록의 model_order(정책이 가진 계열 이름)에서 읽고, 일반 접두사(gpt-, claude-)만 더한다.
+// 구체 코드명을 이 테스트에 적지 않는다(공개 텍스트에 들어가면 안 되는 이름은 정책 파일에서만 온다).
+const escapeRe = (v) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const BANNED_WORDS = [...policy.legacy.model_order, "gpt-", "claude-"];
+const MODEL_NAME_PATTERNS = BANNED_WORDS.map((w) => (w.endsWith("-")
+  ? new RegExp(`\\b${escapeRe(w)}`, "i")
+  : new RegExp(`\\b${escapeRe(w)}\\b`, "i")));
 const hasModelName = (text) => MODEL_NAME_PATTERNS.some((re) => re.test(text));
 
 // 최소치(min)는 null이면 아무 값이나 허용한다. 기본값이 null이고 최소치가 있으면 실패한다.

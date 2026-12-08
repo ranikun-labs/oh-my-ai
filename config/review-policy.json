@@ -2,7 +2,13 @@
   "version": 2,
   "owner_confirmed": "2026-12-08",
   "precedence": "저장소 기본값이다. 구체적인 검수 모델·강도(등급별 허용 목록)는 비공개 모델 정책의 review_grades가 정본이다. 이 파일에는 모델 이름을 적지 않는다. 비공개 review_grades가 없으면 legacy 블록(DEC-077 이행용)을 쓴다.",
-  "effort_order": ["low", "medium", "high", "xhigh", "max"],
+  "effort_order": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+  ],
   "default_rule": "Main이 잠정 등급을 정하고 그 등급의 허용 검수자로 검수를 부른다. 허용 목록 밖이나 더 높은 검수자는 위험 사유를 기록할 때만 쓴다. Reviewer는 등급을 올릴 수만 있고 내릴 수 없다. 등급이 올라가면 새 등급의 허용 검수자로 다시 검수한다.",
   "rules": {
     "raise_only": "Reviewer는 등급을 올릴 수만 있고 내릴 수 없다. 올리면 새 등급의 허용 검수자로 다시 검수한다.",
@@ -40,7 +46,11 @@
   },
   "legacy": {
     "deprecated": "DEC-077 이행용. 비공개 review_grades가 설치·확인되면 제거",
-    "model_order": ["haiku", "sonnet", "opus"],
+    "model_order": [
+      "haiku",
+      "sonnet",
+      "opus"
+    ],
     "grades": {
       "low": {
         "min_model": "sonnet",
@@ -61,5 +71,34 @@
         "default_effort": "medium"
       }
     }
+  },
+  "delta": {
+    "rules": {
+      "unchanged_pass": "이전 HEAD가 PASS(MERGE_READY)이고 그 뒤 변경이 없으면 Reviewer를 다시 부르지 않는다. 기존 영수증이 그대로 유효하다.",
+      "grade_guide": "문서·표기 수정은 low(또는 정적 검증), 일반 기능 변경은 standard, 복잡한 기능 변경은 high.",
+      "keep_full_grade": "보안·권한·DB·병합 가드·Owner 확인 경로(boundary_paths, boundary_path_keywords)를 건드리거나, 미해결 지적이 그런 경계에 관한 것이면 PR의 전체 등급을 유지한다.",
+      "lower_only_if": "delta 등급을 PR 등급보다 낮추려면 모두 충족해야 한다: (1) 같은 PR의 이전 SHA에 PR 등급 이상의 full 영수증이 있다, (2) delta 검수자(독립)가 delta 등급을 판정에 명시했다, (3) delta가 boundary_paths·boundary_path_keywords 어느 것도 건드리지 않았다. 변경 파일을 확인할 수 없으면 낮추지 않는다.",
+      "main_writer_cannot_lower": "Main과 Writer는 delta 등급을 낮출 수 없다. 낮추는 판정은 독립 검수자만 한다."
+    },
+    "boundary_paths": [
+      "scripts/lib/review-receipt.mjs",
+      "scripts/review-receipt.mjs",
+      "scripts/lib/model-policy.mjs",
+      "scripts/pr-finish.mjs",
+      "scripts/lib/push-guard.mjs",
+      "scripts/push-guard-hook.mjs",
+      ".claude/settings.json",
+      "claude/settings.json",
+      ".github/workflows/**",
+      "scripts/ci/**",
+      "config/review-policy.json",
+      "contracts/**"
+    ],
+    "boundary_path_keywords": [
+      "auth",
+      "permission",
+      "migration",
+      "secret"
+    ]
   }
 }

@@ -2,13 +2,13 @@
 // RPL-366: 독립 검수 영수증 검증·병합 훅·pr-finish 연결 테스트.
 // 임시 XDG_STATE_HOME만 쓰며 실제 ~/.local·~/.claude 는 건드리지 않는다. 실제 GitHub 에는 접근하지 않는다(가짜 gh).
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { evaluateMergeReceiptGuard } from "./lib/review-receipt-merge-guard.mjs";
-import { verifyReviewReceipt, writeReviewReceipt, receiptRoot, receiptFilePath, isValidRepo, DEFAULT_POLICY_PATH } from "./lib/review-receipt.mjs";
+import { verifyReviewReceipt, writeReviewReceipt, receiptRoot, receiptFilePath, fullReceiptPath, isValidRepo, DEFAULT_POLICY_PATH } from "./lib/review-receipt.mjs";
 import { finishPr, EXIT, exitCodeFor } from "./pr-finish.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -669,6 +669,96 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
     "--reviewer-id", "r1", "--writer-id", "w1"], { encoding: "utf8", env: privEnv });
   assert.equal(badProv.status, 2);
   n++; console.log("ok - RPL-395: CLI 알 수 없는 --reviewer-provider 는 종료 2");
+  clearReceipts();
+}
+
+// ---- 8. RPL-395 Delta 영수증: 실제 임시 git 저장소(A → B → C)로 바뀐 파일 목록을 검사한다 ----
+{
+  clearReceipts();
+  const repoDir = join(stateHome, "delta-repo");
+  mkdirSync(join(repoDir, "docs"), { recursive: true });
+  mkdirSync(join(repoDir, "scripts", "lib"), { recursive: true });
+  const git = (...args) => execFileSync("git", ["-C", repoDir, "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git("init", "-q");
+  const commit = (rel, text, msg) => { writeFileSync(join(repoDir, rel), text); git("add", "-A"); git("commit", "-q", "-m", msg); return git("rev-parse", "HEAD"); };
+  const A = commit("docs/a.md", "a\n", "docs a");          // 기준 SHA: full 영수증이 있는 쪽
+  const B = commit("docs/b.md", "b\n", "docs b");          // 경계 아님
+  const C = commit("scripts/lib/review-receipt.mjs", "// changed\n", "guard change"); // 경계 경로 변경
+  const nogit = join(stateHome, "nogit");
+  mkdirSync(nogit, { recursive: true });
+  const dverify = (sha, cwd = repoDir) => verifyReviewReceipt({ repo: REPO, pr: PR, sha, env, root: ROOT, cwd });
+  const delta = (o) => good({ review_kind: "delta", base_sha: A, delta_grade: "low", reviewer_model: "sonnet", reviewer_effort: "low", reviewer_id: "reviewer-d", writer_id: "writer-b", ...o });
+
+  // 1. 기준 full(gate) 이 있고 경계 밖만 바뀌었으면 delta low 는 통과한다.
+  putReceipt(good({ head_sha: A, grade: "gate" }));
+  putReceipt(delta({ head_sha: B }));
+  assert.equal(dverify(B).ok, true, dverify(B).message);
+  n++; console.log("ok - RPL-395 Delta: 기준 full 이 있고 경계 밖 변경이면 delta low 가 통과한다");
+
+  // 2. 최신 영수증이 delta 로 덮여도 full 이력은 남는다.
+  assert.equal(existsSync(fullReceiptPath(ROOT, REPO, PR, A)), true);
+  n++; console.log("ok - RPL-395 Delta: delta 기록이 기준 full 영수증 이력을 지우지 않는다");
+
+  // 3. 경계 경로가 바뀌면 delta low 는 거부한다.
+  putReceipt(delta({ head_sha: C }));
+  const boundaryDeny = dverify(C);
+  assert.equal(boundaryDeny.ok, false);
+  assert.equal(boundaryDeny.stopped_reason, "review_receipt_insufficient");
+  assert.match(boundaryDeny.message, /경계 경로/);
+  n++; console.log("ok - RPL-395 Delta: 경계 경로(review-receipt.mjs)가 바뀌면 delta low 를 거부한다");
+
+  // 4. 경계가 바뀐 delta 도 PR 등급(gate)으로 검수하면 통과한다.
+  putReceipt(delta({ head_sha: C, delta_grade: "gate", reviewer_model: "claude-opus-4", reviewer_effort: "medium" }));
+  assert.equal(dverify(C).ok, true, dverify(C).message);
+  n++; console.log("ok - RPL-395 Delta: 경계가 바뀌면 PR 등급 delta 는 통과한다");
+
+  // 5. 기준 full 영수증이 없으면 delta 를 거부한다(B 에는 full 이 없다).
+  putReceipt(delta({ head_sha: C, base_sha: B }));
+  assert.equal(dverify(C).stopped_reason, "review_receipt_insufficient");
+  assert.match(dverify(C).message, /기준 full 영수증/);
+  n++; console.log("ok - RPL-395 Delta: 기준 full 영수증이 없으면 delta 를 거부한다");
+
+  // 6. 알 수 없는 base_sha 는 거부한다.
+  putReceipt(delta({ head_sha: B, base_sha: "f".repeat(40) }));
+  assert.equal(dverify(B).stopped_reason, "review_receipt_insufficient");
+  n++; console.log("ok - RPL-395 Delta: 알 수 없는 base_sha 는 거부한다");
+
+  // 7. git 을 쓸 수 없으면(변경 파일 확인 불가) delta low 를 낮추지 않는다(fail-closed).
+  putReceipt(delta({ head_sha: B }));
+  const noGit = dverify(B, nogit);
+  assert.equal(noGit.stopped_reason, "review_receipt_insufficient");
+  assert.match(noGit.message, /fail-closed/);
+  n++; console.log("ok - RPL-395 Delta: 변경 파일을 확인할 수 없으면 delta 등급을 낮추지 않는다(fail-closed)");
+
+  // 8. 기준 full 등급이 PR 등급보다 낮으면 거부한다.
+  clearReceipts();
+  putReceipt(good({ head_sha: A, grade: "standard", reviewer_model: "opus", reviewer_effort: "low" }));
+  putReceipt(delta({ head_sha: B, grade: "gate" }));
+  assert.equal(dverify(B).stopped_reason, "review_receipt_insufficient");
+  n++; console.log("ok - RPL-395 Delta: 기준 full 등급이 PR 등급보다 낮으면 거부한다");
+
+  // 9. delta 검수자가 delta 등급을 판정하지 못하면 거부한다(standard 는 opus 이상).
+  clearReceipts();
+  putReceipt(good({ head_sha: A, grade: "gate" }));
+  putReceipt(delta({ head_sha: B, delta_grade: "standard" }));
+  assert.equal(dverify(B).stopped_reason, "review_receipt_insufficient");
+  n++; console.log("ok - RPL-395 Delta: delta 검수자가 delta 등급 기준에 못 미치면 거부한다");
+
+  // 10. CLI: delta 기록은 --base-sha 와 --delta-grade 가 있어야 하고, 있으면 통과 가능으로 보고한다.
+  clearReceipts();
+  putReceipt(good({ head_sha: A, grade: "gate" }));
+  const cliBase = ["--repo", REPO, "--pr", String(PR), "--sha", B, "--verdict", "MERGE_READY", "--grade", "gate", "--reviewer-model", "sonnet", "--reviewer-effort", "low",
+    "--round", "1", "--blocker", "0", "--major", "0", "--minor", "0", "--reviewer-id", "r1", "--writer-id", "w1"];
+  const cliDelta = spawnSync(process.execPath, [CLI, "record", ...cliBase, "--review-kind", "delta", "--base-sha", A, "--delta-grade", "low"],
+    { encoding: "utf8", env, cwd: repoDir });
+  assert.equal(cliDelta.status, 0, cliDelta.stdout + cliDelta.stderr);
+  assert.match(cliDelta.stdout, /병합 검증 통과 가능/);
+  n++; console.log("ok - RPL-395 Delta: CLI --review-kind delta 기록이 기준 full 과 경계 판정을 거쳐 통과한다");
+
+  const cliNoBase = spawnSync(process.execPath, [CLI, "record", ...cliBase, "--review-kind", "delta", "--delta-grade", "low"], { encoding: "utf8", env, cwd: repoDir });
+  assert.equal(cliNoBase.status, 2);
+  n++; console.log("ok - RPL-395 Delta: CLI delta 기록에 --base-sha 가 없으면 사용법 오류(종료 2)다");
   clearReceipts();
 }
 
