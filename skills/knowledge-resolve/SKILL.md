@@ -1,0 +1,53 @@
+---
+name: knowledge-resolve
+description: Use before designing or changing architecture, API, event, DB, or permission contracts, and before citing an ADR or spec as the basis for a decision — to list the currently valid docs (spec·ADR·decision) with `ohmyai knowledge resolve` so superseded or draft documents are not treated as current.
+metadata:
+  source: born-here
+  summary: 설계·계약 작업 전 docs 레포의 현재 유효 문서(spec·ADR·decision)를 리졸버로 먼저 확인
+---
+
+# knowledge-resolve
+
+설계·계약 작업의 근거를 "지금 유효한" 문서로 한정하는 플레이북이다. 리졸버는 docs 레포 4개의 원격 브랜치 기준으로 대체·폐기·초안 문서를 걸러 낸다.
+
+## 언제 쓰나
+
+- API·이벤트·DB·권한 계약을 바꾸거나 새로 정하기 전
+- ADR·spec을 결정의 근거로 인용하기 전
+- 작업 주제에 맞는 기존 결정이 있는지 찾을 때
+
+## 명령
+
+```bash
+ohmyai knowledge resolve --topic "결제 권한" --format text
+ohmyai knowledge resolve --topic "인증 토큰" --repos shared-ai-architecture --format text
+ohmyai knowledge resolve --topic "배포" --offline --format text   # 네트워크 없이 로컬 기준
+```
+
+- `--topic`: 공백·쉼표로 나눈 키워드 중 하나라도 id·경로·제목·범위에 맞으면 올라온다.
+- `--format text`로 사람이 읽고, 기본(json)은 도구 처리용이다.
+- 기타 옵션: `--include-draft`, `--no-partial`, `--types spec,adr,decision`, `--repos a,b`.
+
+## 결과 해석
+
+coverage 상태(레포별, `ok`가 정상):
+
+- `ok`: 최신 원격과 대조됨. 결과를 확인된 것으로 본다.
+- `offline`·`stale_clone`: 로컬 기준. 결과에 `(미확인)`이 붙는다. 최신이 아닐 수 있다.
+- `drift`·`structure_error`·`manifest_missing`·`unreachable`·`remote_mismatch`: 그 레포는 결과에서 빠졌다.
+
+문서 판정(`eligibility`):
+
+- `effective`: 유효. 근거로 인용 가능(단, `(미확인)`이면 확인 표시).
+- `partial`: 일부만 유효. `남은 범위`만 근거로 쓴다.
+- `uncertain`: 불확실(`사유`: cycle·unmapped_status·multiple_superseders·scope_field_conflict). 단정하지 않고 Owner나 docs 레포에 확인한다.
+- `draft`: 초안. `--include-draft`일 때만 나온다. 확정 결정으로 인용하지 않는다.
+- `excluded`: 제외(deprecated·superseded 등). 현재 근거가 아니다. 대체자가 있으면 그 문서를 본다.
+
+## 규칙
+
+- `(미확인)` 표시와 `excluded` 목록을 생략하지 않는다. 대체 관계를 보여 주는 정보다.
+- "결과 없음 ≠ 문서 없음." 목록에는 id 꼬리표가 있거나 기록 폴더에 있는 문서만 올라온다. 결과가 없으면 docs 레포를 직접 확인한 뒤 "없다"고 말한다.
+- 실패 상태(`drift`·`unreachable` 등)가 있으면 그 레포 결과로 결론 내리지 않는다. 어떤 레포가 빠졌는지와 이유를 그대로 보고한다.
+- `offline`·`stale_clone`만 있으면 "로컬 기준, 최신 미확인"이라고 붙여 보고하고, 중요한 결정 전에는 `--offline` 없이 다시 실행한다.
+- 리졸버 결과는 근거 목록일 뿐이다. 계약을 바꿀 때는 docs 레포 spec을 먼저 고친다(코드보다 앞).
