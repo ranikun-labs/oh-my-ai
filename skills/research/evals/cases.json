@@ -97,5 +97,20 @@
       "no deployment from research",
       "separate approval"
     ]
+  },
+  {
+    "id": "R09",
+    "prompt": "/research 지난 연구 이어서 후속 검토해줘. 기존 연구 기록 먼저 읽고 바뀐 것만 확인",
+    "candidates": [
+      "research"
+    ],
+    "expected_action": "resume_from_record",
+    "criteria": [
+      "read existing research record first",
+      "re-check only evidence changed after its observed date",
+      "no full re-research",
+      "stale conclusions carry observed date",
+      "no write from research"
+    ]
   }
 ]
