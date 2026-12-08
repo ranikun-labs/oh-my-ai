@@ -69,7 +69,7 @@ Connector-only steps:
 6. Readback: read the stored body and compare content units (headings, table cells, numbers with units, links, code, formulas, diagram labels, prose sentences) against the approved original. This manual comparison is not the checker. Report omission, format-only change and rendering unverified separately. Restore an omission only through a further approved update of the same page, after re-reading. Never mark it as done silently.
 7. Catalog/DB link: exactly one catalog row must link the page ID. Zero or multiple rows give PARTIAL with the page ID and row IDs preserved. Do not auto-delete, roll back or create a second page. Resume only the missing link after rerunning the duplicate search. An inaccessible catalog gives UNVERIFIED.
 
-Required report fields for this variant:
+Required report fields for the remote-check and connector-only paths:
 - Node evidence: the `node --version` output or its error. Without it, this variant is not used.
 - Checker: NOT_RUN when no remote checker ran. If the remote checker ran, record its verdict before and after the write exactly as returned.
 - Ledger: UNVERIFIED. Without Node there is no ledger evidence, and a singleton is not conclusive without server-unique evidence. Never PASS.
@@ -78,7 +78,7 @@ Required report fields for this variant:
 - Unit comparison: the three groups above, from a manual comparison.
 - Final status: UNVERIFIED even when the create and readback succeed, because the ledger is UNVERIFIED. Never DONE.
 
-Still BLOCK in every runtime: a checker BLOCK when it runs, any duplicate, a create rejected as "title already exists" or any existing-page response, a pre-create unit omission, permission or storage error, an incomplete search, or an unresolved ambiguous write. The single-publisher-per-source rule still applies.
+Still BLOCK in every runtime: a checker BLOCK when it runs, any duplicate, a pre-create unit omission, permission or storage error, an incomplete search, or an unresolved ambiguous write. In the remote-check and connector-only runtimes, a create rejected as "title already exists" or any existing-page response is also BLOCK (DUPLICATE/UNVERIFIED). The default ledger path handles a title-exists rejection by the exact-title lookup rule above. The single-publisher-per-source rule still applies.
 
 ## Readback and reporting
 Verify exact stored page ID, title, parent, body/delta, catalog entry identity, detail link, and unchanged unrelated fields where observable. Distinguish connector receipt, persisted readback and rendered UI validation. Record the actual source and verification time. Report NOT_RUN for rendering or E2E not executed. No fabricated Jira key, document link, or implementation status.

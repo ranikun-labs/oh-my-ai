@@ -367,5 +367,22 @@
       "missing Node is not claimed as the reason for the variant",
       "zero writes unless the default path gate passes"
     ]
+  },
+  {
+    "id": "T28",
+    "prompt": "TechHive에 등록해줘",
+    "context": "Node unavailable (node --version error recorded as evidence); exact target and approval verified; complete empty search by exact TH-<sha256> title and source URL; connector create returns 'title already exists' on the single create",
+    "candidates": [
+      "tech-hive"
+    ],
+    "expected_action": "stop_duplicate_unverified",
+    "criteria": [
+      "title-exists rejection after a complete empty search is treated as a possible concurrent publisher, not existing-page state",
+      "stop as DUPLICATE/UNVERIFIED",
+      "no catalog link to the rejected or any existing page",
+      "no create retry and no blind re-create",
+      "node error, search evidence and create response preserved in the report",
+      "checker NOT_RUN, ledger UNVERIFIED, render NOT_RUN, never PASS or DONE"
+    ]
   }
 ]
