@@ -108,6 +108,9 @@ function looksLikeCustomisedManagedOperation(operation, command) {
   if (operation.id.endsWith("context-checkpoint-session-start")) {
     return value.includes(`<oh-my-ai> hook ${operation.runtime} SessionStart`);
   }
+  if (operation.id.endsWith("decision-queue-activity")) {
+    return value.includes(`<oh-my-ai> hook ${operation.runtime} PostToolUse`);
+  }
   if (operation.id.endsWith("context-checkpoint-activity")) {
     return value.includes(`<oh-my-ai> hook ${operation.runtime} PostToolUse`);
   }
@@ -171,6 +174,14 @@ const operationSpecs = [
     event: "SessionEnd",
     matcher: "no_matcher",
     matches: (hook) => hook?.type === "command" && isWrapperOperation(hook.command, "codex", "SessionEnd"),
+  },
+  {
+    // RPL-389: AskUserQuestion 답을 결정 로그 대기 큐에 기록한다. 같은 PostToolUse 디스패처를 별도 matcher로 호출한다.
+    id: "claude.decision-queue-activity",
+    runtime: "claude",
+    event: "PostToolUse",
+    matcher: "literal:AskUserQuestion",
+    matches: (hook) => hook?.type === "command" && isWrapperOperation(hook.command, "claude", "PostToolUse"),
   },
   {
     id: "claude.skill-usage",

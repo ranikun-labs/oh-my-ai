@@ -29,6 +29,7 @@ import { buildPreloadBlock, loadContextConfig } from "./lib/oh-my-ai-context.mjs
 import { evaluateApprovalLevelGuard } from "./lib/approval-level-guard.mjs";
 import { evaluateMergeReceiptGuard } from "./lib/review-receipt-merge-guard.mjs";
 import { ciWatchNotice } from "./lib/ci-watch-notice.mjs";
+import { clearOwnerDecisions, decisionQueuePostToolUse, formatDecisionNotice, pendingOwnerDecisions } from "./lib/owner-decision-queue.mjs";
 import { JIRA_GUARD_FAILURE_ERROR_CODE, jiraPostToolUseFields, jiraPreToolUsePayload } from "./lib/jira-tracking-guard.mjs";
 
 const CONFIG_FALLBACK_MESSAGE = "[oh-my-ai] config.json을 읽지 못해 기본값(context.inject=on, preload 없음)으로 동작합니다. `ohmyai config list`로 확인하세요.";
@@ -52,6 +53,8 @@ if (command === "hook") {
   // process.exit 를 쓰면 파이프 stdout 이 비동기로 flush 되기 전에 끊겨 큰 --json 출력이 잘린다.
   // exitCode 만 정하고 이벤트 루프가 자연 종료되게 둔다.
   process.exitCode = runUsage(args.slice(1));
+} else if (command === "decisions") {
+  process.exitCode = runDecisions(args.slice(1));
 } else if (command === "pr-finish") {
   runPrFinish(args.slice(1));
 } else if (FACADE_COMMANDS.includes(command)) {
@@ -99,6 +102,32 @@ function runJiraTicket(args) {
     process.stderr.write(`jira-ticket runtime protocol failed: ${error.message}\n`);
     process.exit(2);
   }
+}
+
+// RPL-389: 결정 로그 대기 큐 수동 명령. list는 대기 건수·헤더만, clear는 큐를 비운다(결정 로그 기록 확인 후에만 쓴다).
+function runDecisions(args) {
+  const action = args[0] || "";
+  if (action === "clear" && args.length === 1) {
+    const result = clearOwnerDecisions(process.cwd());
+    if (result.errorCode) {
+      process.stderr.write(`decision queue was not cleared: state_error_code=${result.errorCode}\n`);
+      return 1;
+    }
+    process.stdout.write("기록 안 된 Owner 결정 큐를 비웠습니다.\n");
+    return 0;
+  }
+  if (action === "list" && (args.length === 1 || (args.length === 2 && args[1] === "--json"))) {
+    const pending = pendingOwnerDecisions(process.cwd());
+    if (args.length === 2) {
+      process.stdout.write(`${JSON.stringify(pending)}\n`);
+    } else {
+      process.stdout.write(`기록 안 된 Owner 결정: ${pending.count}개\n`);
+      for (const item of pending.items) process.stdout.write(`- ${item.header || "(헤더 없음)"}: ${item.answer_label} (${item.recorded_at})\n`);
+    }
+    return pending.errorCode ? 1 : 0;
+  }
+  process.stderr.write("usage: oh-my-ai decisions <list [--json]|clear>\n");
+  return 2;
 }
 
 function runWorkView(args) {
@@ -232,7 +261,11 @@ function runHook(args) {
   if (runtime === "claude" && eventName === "Stop") {
     // RPL-337: 영어 위주 보고는 한 번 한국어로 다시 쓰게 한다. 오류는 fail-open, 끄기: HARNESS_REPORT_LANG=any.
     const block = evaluateKoreanReportGuard(input, process.env);
-    if (block) process.stdout.write(`${JSON.stringify(block)}\n`);
+    // RPL-389: 기록 안 된 Owner 결정 알림. Stop에서는 hookSpecificOutput을 쓰지 않고 systemMessage로만 보인다(advisory, 막지 않음).
+    const decisionNotice = decisionNoticeFor(input);
+    const stopOutput = { ...(block || {}) };
+    if (decisionNotice) stopOutput.systemMessage = [stopOutput.systemMessage, decisionNotice].filter(Boolean).join("\n");
+    if (Object.keys(stopOutput).length > 0) process.stdout.write(`${JSON.stringify(stopOutput)}\n`);
     process.exit(0);
   }
 
@@ -247,6 +280,12 @@ function runHook(args) {
     if (eventName === "SessionStart") appendAutoUpdateNote(output);
     if (eventName === "SessionStart") appendCoreSkillNotice(output);
     if (eventName === "PostToolUse") {
+      // RPL-389: AskUserQuestion 답 기록과 결정 로그 커밋 감지로 대기 큐를 갱신한다. 실패해도 도구 결과를 막지 않는다.
+      try {
+        decisionQueuePostToolUse(parseHookEvent(input));
+      } catch {
+        // fail-open
+      }
       // Jira tracking is advisory and fail-open: a guard error never blocks the tool result, but is shown to the user.
       const tracking = jiraPostToolUseFields(parseHookEvent(input), { onFailure: () => logJiraGuardFailure(runtime, eventName) });
       const systemMessage = [output.systemMessage, tracking.systemMessage].filter(Boolean).join("\n");
@@ -330,8 +369,9 @@ function runHook(args) {
 
   if (runtime === "codex") {
     writeMergedCodexPromptOutput(codexCheckpointOutput, result.stdout);
-  } else if (result.stdout) {
-    process.stdout.write(result.stdout);
+  } else {
+    // RPL-389: Claude는 훅 응답 JSON이 하나여야 하므로 routing 출력에 알림을 합친다.
+    process.stdout.write(mergeClaudeDecisionNotice(result.stdout, decisionNoticeFor(input)));
   }
   if (result.status !== 0 || result.error) {
     logHookFailure({
@@ -405,6 +445,36 @@ function sessionStartBacklog() {
     logHookFailure({ runtime: "claude", eventName: "SessionStart", errorCode: "hook_backlog_read_failed" });
     return "";
   }
+}
+
+// RPL-389: 기록 안 된 Owner 결정 알림 문구. 큐 읽기 실패는 알림 생략(fail-open).
+function decisionNoticeFor(input) {
+  try {
+    const cwd = parseHookEvent(input).cwd;
+    return formatDecisionNotice(pendingOwnerDecisions(typeof cwd === "string" && cwd ? cwd : process.cwd()));
+  } catch {
+    return "";
+  }
+}
+
+function mergeClaudeDecisionNotice(stdout, notice) {
+  if (!notice) return stdout || "";
+  let parsed = {};
+  if (stdout && stdout.trim()) {
+    try {
+      parsed = JSON.parse(stdout);
+    } catch {
+      return stdout;
+    }
+  }
+  const base = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  const existing = base.hookSpecificOutput?.additionalContext;
+  const hookSpecificOutput = {
+    hookEventName: "UserPromptSubmit",
+    ...(base.hookSpecificOutput || {}),
+    additionalContext: [existing, notice].filter(Boolean).join("\n\n"),
+  };
+  return `${JSON.stringify({ ...base, hookSpecificOutput })}\n`;
 }
 
 // RPL-261: 프롬프트 advisory 문구를 기존 PostToolUse additionalContext 뒤에 붙인다. 실패하면 기존 출력만 낸다(fail-open).
