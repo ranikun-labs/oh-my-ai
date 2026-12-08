@@ -13,7 +13,10 @@ export const DEFAULT_POLICY_PATH = path.resolve(HERE, "..", "..", "config", "rev
 export const RECEIPT_DIRECTORY = "review-receipts";
 export const REQUIRED_VERDICT = "MERGE_READY";
 
-const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+// owner/repo 각 부분은 . 또는 .. 이면 안 된다(경로 이탈 방지). CLI·훅·저장 경로가 모두 이 기준을 쓴다.
+const NAME_PART = "(?!\\.{1,2}$)[A-Za-z0-9_.-]+";
+export const REPO_RE = new RegExp(`^${NAME_PART}\\/${NAME_PART}$`);
+export const isValidRepo = (repo) => typeof repo === "string" && REPO_RE.test(repo);
 const SHA_RE = /^[0-9a-f]{40}$/;
 const FINDING_FIELDS = ["blocker", "major", "minor"];
 
@@ -67,10 +70,13 @@ export function receiptRoot(env = process.env) {
 }
 
 export function receiptFilePath(root, repo, pr) {
-  if (typeof repo !== "string" || !REPO_RE.test(repo)) throw new ReceiptError(RECEIPT_REASON.invalid, "repo 형식이 맞지 않습니다");
+  if (!isValidRepo(repo)) throw new ReceiptError(RECEIPT_REASON.invalid, "repo 형식이 맞지 않습니다");
   if (!Number.isInteger(pr) || pr < 1) throw new ReceiptError(RECEIPT_REASON.invalid, "pr 번호가 맞지 않습니다");
   const [owner, name] = repo.split("/");
-  return path.join(root, owner, name, `pr-${pr}.json`);
+  const file = path.resolve(root, owner, name, `pr-${pr}.json`);
+  // 2중 방어: 정규식을 통과해도 결과 경로가 root 아래가 아니면 거부한다.
+  if (!file.startsWith(path.resolve(root) + path.sep)) throw new ReceiptError(RECEIPT_REASON.invalid, "영수증 경로가 저장 루트를 벗어났습니다");
+  return file;
 }
 
 const isCount = (v) => Number.isInteger(v) && v >= 0;
@@ -78,7 +84,7 @@ const isCount = (v) => Number.isInteger(v) && v >= 0;
 // 저장 형식 검사. 문제가 있으면 사유 문자열, 없으면 null.
 export function receiptShapeProblem(r) {
   if (!r || typeof r !== "object" || Array.isArray(r)) return "객체가 아닙니다";
-  if (typeof r.repo !== "string" || !REPO_RE.test(r.repo)) return "repo 누락 또는 형식 오류";
+  if (!isValidRepo(r.repo)) return "repo 누락 또는 형식 오류";
   if (!Number.isInteger(r.pr) || r.pr < 1) return "pr 누락 또는 형식 오류";
   if (typeof r.head_sha !== "string" || !SHA_RE.test(r.head_sha)) return "head_sha는 40자리 소문자 hex여야 합니다";
   if (typeof r.verdict !== "string") return "verdict 누락";
