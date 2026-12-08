@@ -52,6 +52,7 @@ Owner가 장기 AWS 키 없이 `.github/workflows/remote-harness-lambda-deploy.y
    - 이미 로컬 `lambda-pilot.sh deploy`로 배포해 이 역할이 있으면 `CreateExecRole=false`로 스택을 만든다. 같은 이름의 역할을 스택이 또 만들려 하면 AlreadyExists로 실패하기 때문이다. 기존 역할은 소유 태그(`Project=remote-harness-pilot`, `ManagedBy=script`)가 이미 맞으므로 그대로 쓸 수 있고, `--skip-role-write`가 그 역할을 읽기만 한다. 배포 역할 권한은 두 모드에서 같다.
    - `destroy` 동작은 모드마다 다르다. 로컬에서 만든 역할(`CreateExecRole=false`)은 로컬 `destroy`가 지운다. 스택이 만든 역할(`true`)은 `destroy`가 건너뛰고, 스택을 삭제해야 지워진다.
 6. Budgets(비용 알림)는 CI가 만들지 않는다(`--budget-email`을 주지 않는다). 필요하면 Owner가 로컬에서 `deploy --budget-email <주소>`를 한 번 실행한다.
+7. (선택) master 브랜치 보호에 필수 리뷰를 걸면 병합 자체가 게이트가 된다. 그러면 아래 "알려진 한계"의 병합 경로가 리뷰로 막힌다. 설정 여부는 Owner가 정한다.
 
 ### 실행
 
@@ -77,11 +78,12 @@ master에 `server/**`, `contracts/**`, `scripts/lib/**`, 이 workflow 파일 변
 
 ### 알려진 한계
 
-- 배포 역할은 함수 코드와 환경변수를 올리고 읽을 수 있다. 이 경계의 방어선은 다음 세 가지다.
-  1. Owner가 승인한 master 병합만 배포로 이어진다.
+- 배포 역할은 함수 코드와 환경변수를 올리고 읽을 수 있다. 배포로 이어지는 경로는 두 가지뿐이다: master 병합(리뷰는 master 브랜치 보호 설정에 따른다) 또는 저장소 쓰기 권한자의 수동 실행(workflow_dispatch). 둘 다 추가 승인 없이 즉시 실행된다. 이 경계의 방어선은 다음과 같다.
+  1. master 병합 (리뷰 필수 여부는 브랜치 보호 설정에 달려 있다).
   2. 배포 브랜치는 master만 허용하고, OIDC 신뢰 정책은 environment `lambda-pilot`의 정확한 subject로 제한한다.
   3. 배포 역할에는 IAM 쓰기·삭제 권한이 없다. 그래서 피해 범위는 이 함수와 그 토큰으로 한정된다.
-- 알려진 한계: 승인 버튼(reviewer)이 없으므로, 위 경로(`server/**`, `contracts/**`, `scripts/lib/**`, workflow)를 건드려 master에 도달한 커밋은 두 번째 확인 없이 배포된다. 병합 리뷰가 유일한 검사다.
+- 알려진 한계: 승인 버튼(reviewer)이 없으므로, master에 도달한 커밋은 두 번째 확인 없이 배포된다. 자동 실행은 위 경로 변경으로 시작되지만, 배포 대상은 경로 필터와 무관하게 실행 시점의 master 전체다 (checkout에 ref를 지정하지 않는다).
+- 알려진 한계: 수동 실행(`status`·`deploy`·`stop`·`resume`)은 저장소 쓰기 권한이 있으면 누구나 즉시 실행할 수 있다. 이 문서의 전제는 쓰기 권한이 Owner로 제한되어 있다는 것이다.
 - 토큰을 Secrets Manager 등으로 옮겨 배포 역할이 값을 읽지 못하게 하는 것은 이번 범위 밖이다 (후속 후보).
 
 ## 명령 요약
