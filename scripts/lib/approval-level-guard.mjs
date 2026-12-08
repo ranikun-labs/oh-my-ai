@@ -1,5 +1,6 @@
 // RPL-317: AI 가 스스로 승인 레벨(HARNESS_APPROVAL_LEVEL)을 바꾸지 못하게 하는 PreToolUse advisory 가드.
 // RPL-349: 진행 방식(HARNESS_RUN_MODE)도 같은 방식으로 거부한다.
+// RPL-350: 기본값 묶음(HARNESS_PRESET)도 같은 방식으로 거부한다.
 // 정의: instructions/execution-policy.md "승인 레벨"·"진행 방식". 두 값 모두 Owner 만 바꾼다.
 //
 // MISTAKE BARRIER, NOT A SECURITY BOUNDARY. 명령/내용 문자열만 본다. 간접 쓰기(base64 디코드, eval, 스크립트 안에서
@@ -10,6 +11,9 @@ export const APPROVAL_LEVEL_DENY_REASON = "승인 레벨은 Owner만 바꿉니�
 
 export const RUN_MODE_DENY_REASON = "진행 방식(HARNESS_RUN_MODE)은 Owner만 바꿉니다. 변경이 필요하면 Owner에게 요청하세요.";
 
+export const PRESET_DENY_REASON = "기본값 묶음(HARNESS_PRESET)은 Owner만 바꿉니다. 변경이 필요하면 Owner에게 요청하세요.";
+
+const PRESET_KEY = "HARNESS_PRESET";
 const KEY = "HARNESS_APPROVAL_LEVEL";
 const RUN_KEY = "HARNESS_RUN_MODE";
 // 키에 값을 대입하는 형태. `=<v>` 같은 문서 자리표시자(`<`로 시작)와 값 없는 `=`(줄 끝·공백·백틱)는 대입이 아니다.
@@ -18,6 +22,7 @@ const commandRe = (key) => new RegExp(`${key}[ \\t]*=`);
 const GUARDED = [
   { content: contentRe(KEY), command: commandRe(KEY), reason: APPROVAL_LEVEL_DENY_REASON },
   { content: contentRe(RUN_KEY), command: commandRe(RUN_KEY), reason: RUN_MODE_DENY_REASON },
+  { content: contentRe(PRESET_KEY), command: commandRe(PRESET_KEY), reason: PRESET_DENY_REASON },
 ];
 const READ_ONLY_PROGRAMS = new Set(["grep", "egrep", "fgrep", "rg", "ag"]);
 const EDIT_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
