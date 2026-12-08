@@ -41,10 +41,41 @@ ledger report --lookup "$(jq -n --slurpfile d detail-final.json --slurpfile c ca
   '{detail:$d[0], catalog:$c[0], jira_link:$j[0]}')"
 ```
 
+- If Node 22.13+ cannot run, use the connector-only variant below instead of this ledger path.
 - Each JSON file represents a **fresh connector read** for that command. Bind the query to the step's current `key` from `plan` before reading. Supply `{"key":"<query key>","complete":true,"ids":["<stored ID>"],"basis":"unknown"}`. For detail, enumerate the exact title across the entire specified Space, all result pages and relevant page types. Verify canonical identity, parent and approved body before accepting a singleton. For catalog and Jira, enumerate exact entries/links to the pinned detail on the approved target. Use distinct stable entry/link identities to expose duplicate rows. If the connector cannot distinguish them, visibility is incomplete, content differs, or pagination/readback fails, pass `complete:false` or `null`. Supply an empty list only for a verified absence.
 - A singleton is conclusive with `basis:"server-unique"` only when the target enforces uniqueness for that operation. Use `"single-publisher"` only with evidence that this one retained ledger accounts for **every** possible write to that identity, including in-flight requests. The ledger remembers if a person authorized an overlapping retry. A singleton after that retry stays UNVERIFIED under single-publisher evidence. For independent devices or an unknown writer history use `"unknown"` unless server enforcement is established. Permission to retry supplies no evidence of uniqueness. Keep supporting evidence with the readback. The CLI trusts the operator's connector observations. 거짓 DONE은 막지만 서버 고유성이 확인되기 전에는 중복 게시가 가능하므로, 출처 하나당 게시자는 하나로 운영한다.
 - On a title-exists rejection, immediately look up the exact title and `observe` the result. On timeout or lost receipt, stop with UNVERIFIED. A human-requested lookup yielding one verified match reuses its ID. A human-approved repeat requires a fresh, complete empty lookup and `prepare --step detail --retry-approved --lookup "$(cat detail-retry.json)"`. Apply the same rules to missing catalog/Jira links. A definite no-effect failure uses `ledger rejected --step catalog --ticket "$TICKET"`. Never classify a generic 400, timeout or conflict as a definite no-write failure. Repeat only failed or explicitly approved steps. Stop at DUPLICATE for human reconciliation, preserve the first confirmed ID and the connector evidence.
 - `plan` shows last observations. For the final report, supply a fresh lookup keyed by each selected step. Exit 0 requires every lookup to return exactly its previously pinned ID. Other report exits are PARTIAL 3, FAILED 4, NOT_STARTED 5, UNVERIFIED 6 and DUPLICATE 7. Invalid commands or unreadable ledgers stop with exit 2. Keep the private XDG state directory on a local filesystem. A v1 ledger for the source requires manual reconciliation.
+
+## Runtime without Node (connector-only variant, RPL-428)
+Owner decision 2026-12-08: approved research may publish through the connector alone when Node 22.13+ cannot run. This is an alternate runtime path, not an exception. Approval, target, binding, permission and single-publisher rules are unchanged. Missing Node is not a connector or target outage.
+
+Runtime order:
+1. Local Node: run `register`, `check` and the ledger exactly as in the default path.
+2. Remote `tech_hive_check_draft`: use only when it is actually reachable in this runtime. Record its result as returned. Do not assume reachability.
+3. Connector-only: this variant, when neither 1 nor 2 can run.
+
+Connector-only steps:
+1. Gate: verify approval, exact target and bindings as in "Mutate only if permitted". Save the approved original to a local file so it can be compared later. No `register` is run, so no hook or ledger state is recorded.
+2. Duplicate search before any write. It must be complete:
+   - Exact title `TH-<full SHA-256 of normalized canonical URL>`, using the same normalization as the ledger (fragments dropped, query parameters kept).
+   - Source URL match across the specified Space and relevant page types.
+   - Read every result page. Incomplete pagination, or completeness that cannot be established, means UNVERIFIED: stop. Only a complete empty result is a verified absence.
+   - Any match means BLOCK (DUPLICATE) for human reconciliation. Do not create.
+3. Create once, and only after a verified absence and an approved exact body.
+4. Ambiguous, timed-out or lost response: never retry. Re-read by exact title, then by page ID if known. A title-exists rejection is re-read the same way and treated as existing-page state, not as a new create. If identity still cannot be verified, stop as UNVERIFIED.
+5. Readback: read the stored body and compare content units (headings, table cells, numbers with units, links, code, formulas, diagram labels, prose sentences) against the approved original. This manual comparison is not the checker. Report omission, format-only change and rendering unverified separately. Restore an omission only through a further approved update of the same page, after re-reading. Never mark it as done silently.
+6. Catalog/DB link: exactly one catalog row must link the page ID. Zero or multiple rows give PARTIAL with the page ID and row IDs preserved. Do not auto-delete, roll back or create a second page. Resume only the missing link after rerunning the duplicate search. An inaccessible catalog gives UNVERIFIED.
+
+Required report fields for this variant:
+- Checker: NOT_RUN (or the remote result, if step 2 actually ran).
+- Ledger: UNVERIFIED. Without Node there is no ledger evidence, and a singleton is not conclusive without server-unique evidence.
+- Hook enforcement: NOT_RUN when Node is absent, because the managed PreToolUse hook needs Node.
+- Render: NOT_RUN until viewed.
+- Unit comparison: the three groups above, from a manual comparison.
+- Never write PASS for checker, ledger or render in this variant.
+
+Still BLOCK in every runtime: a checker BLOCK when it runs, any duplicate, permission or storage error, an incomplete search, or an unresolved ambiguous write. The single-publisher-per-source rule still applies. Without ledger evidence, an outcome is UNVERIFIED, not DONE.
 
 ## Readback and reporting
 Verify exact stored page ID, title, parent, body/delta, catalog entry identity, detail link, and unchanged unrelated fields where observable. Distinguish connector receipt, persisted readback and rendered UI validation. Record the actual source and verification time. Report NOT_RUN for rendering or E2E not executed. No fabricated Jira key, document link, or implementation status.
