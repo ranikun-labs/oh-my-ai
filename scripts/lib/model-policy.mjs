@@ -9,6 +9,7 @@
  * Runtime capability (what a provider/runtime supports) is a separate input and is
  * checked after policy permission. Both must pass.
  */
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,6 +24,7 @@ export const DECISION_CODES = Object.freeze([
   "EFFORT_DISABLED", "MODE_DISABLED", "ROLE_NOT_ALLOWED", "RUNTIME_UNSUPPORTED",
   "SUBSTITUTION_NOT_APPROVED", "NO_DEFAULT", "DEFAULT_SELECTED", "APPLIED", "ROLLED_BACK",
   "APPLY_REQUIRES_TTY", "APPLY_NOT_CONFIRMED", "ROLLBACK_REQUIRES_TTY", "ROLLBACK_NOT_CONFIRMED",
+  "INSTALLED", "ALREADY_INSTALLED", "INSTALL_SOURCE_INVALID", "INSTALL_NOT_COMMITTED", "INSTALL_WORKTREE_MISMATCH",
 ]);
 
 const TOP_KEYS = [
@@ -630,6 +632,22 @@ export function applyPolicy(env = process.env, candidatePath, options = {}) {
   if (candidate.status !== "VALID") return decision("DENY", "POLICY_INVALID", ["candidate invalid or missing", ...candidate.errors]);
   if (candidate.policy.status !== "ACTIVE") return decision("DENY", "POLICY_NOT_APPROVED", [`candidate status ${candidate.policy.status} is not ACTIVE`]);
   const candidateText = fs.readFileSync(path.resolve(candidatePath), "utf8");
+  return replaceActivePolicy(env, {
+    candidateText,
+    candidate: candidate.policy,
+    confirm: options.confirm,
+    successCode: "APPLIED",
+    declineCode: "APPLY_NOT_CONFIRMED",
+  });
+}
+
+/**
+ * Shared write path for apply and install-approved (RPL-414). Runs after the caller has validated
+ * the candidate (VALID, ACTIVE) and passed its own gate. Checks the previous_version chain against
+ * the active file, asks confirm(summary) (decline -> declineCode, nothing written), archives the
+ * active copy, then replaces the active file atomically (0600). Target = execution location.
+ */
+function replaceActivePolicy(env, { candidateText, candidate, confirm, successCode, declineCode }) {
   const target = resolveExecutionPolicyPath(env).path;
   const activePath = fs.existsSync(target) ? fs.realpathSync(target) : target;
   let active = null;
@@ -638,11 +656,11 @@ export function applyPolicy(env = process.env, candidatePath, options = {}) {
     activeText = fs.readFileSync(activePath, "utf8");
     active = readPolicyFile(activePath);
     if (active.status !== "VALID") return decision("DENY", "POLICY_INVALID", ["active policy invalid; repair manually before apply", ...active.errors]);
-    if (candidate.policy.policy_version === active.policy.policy_version) return decision("DENY", "POLICY_INVALID", ["candidate policy_version equals active"]);
-    if (candidate.policy.previous_version !== active.policy.policy_version) {
+    if (candidate.policy_version === active.policy.policy_version) return decision("DENY", "POLICY_INVALID", ["candidate policy_version equals active"]);
+    if (candidate.previous_version !== active.policy.policy_version) {
       return decision("DENY", "POLICY_INVALID", ["candidate previous_version must equal the active policy_version"]);
     }
-  } else if (candidate.policy.previous_version !== null) {
+  } else if (candidate.previous_version !== null) {
     return decision("DENY", "POLICY_INVALID", ["no active policy: candidate previous_version must be null"]);
   }
   let archivePath = null;
@@ -654,22 +672,167 @@ export function applyPolicy(env = process.env, candidatePath, options = {}) {
   }
   const summary = {
     from_version: active ? active.policy.policy_version : null,
-    to_version: candidate.policy.policy_version,
+    to_version: candidate.policy_version,
     path: activePath,
-    approved_by: candidate.policy.approved_by,
+    approved_by: candidate.approved_by,
   };
-  if (options.confirm(summary) !== true) {
-    return decision("DENY", "APPLY_NOT_CONFIRMED", ["operator did not confirm; nothing was written"], summary);
+  if (confirm(summary) !== true) {
+    return decision("DENY", declineCode, ["operator did not confirm; nothing was written"], summary);
   }
   if (active && !fs.existsSync(archivePath)) writeFileAtomic(archivePath, activeText);
   fs.mkdirSync(path.dirname(activePath), { recursive: true, mode: 0o700 });
   writeFileAtomic(activePath, candidateText);
-  return decision("ALLOW", "APPLIED", [], {
+  return decision("ALLOW", successCode, [], {
     from_version: active ? active.policy.policy_version : null,
-    to_version: candidate.policy.policy_version,
+    to_version: candidate.policy_version,
     archived: archivePath,
     path: activePath,
   });
+}
+
+// ---------- non-interactive approved install (RPL-414) ----------
+
+/** Strip userinfo (user:password@), query and fragment so no credential reaches a record or output. */
+export function stripUrlCredentials(url) {
+  try {
+    const parsed = new URL(url);
+    parsed.username = "";
+    parsed.password = "";
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.toString();
+  } catch {
+    // scp-like form (user@host:path) or a local path: drop anything before "@" and any query/fragment.
+    return url.replace(/^[^@/]*@/, "").replace(/[?#].*$/, "");
+  }
+}
+
+const INSTALL_GIT_MAX_BUFFER = 4 * 1024 * 1024;
+const GIT_REDIRECT_VARS = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE"];
+
+// Runs git in dir with no inherited repository redirection. Never throws; returns {ok, buf}.
+function gitIn(dir, args) {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+  for (const name of GIT_REDIRECT_VARS) delete env[name];
+  try {
+    const buf = execFileSync("git", ["-C", dir, ...args], {
+      env, stdio: ["ignore", "pipe", "ignore"], maxBuffer: INSTALL_GIT_MAX_BUFFER,
+    });
+    return { ok: true, buf };
+  } catch {
+    return { ok: false, buf: Buffer.alloc(0) };
+  }
+}
+const gitText = (dir, args) => {
+  const r = gitIn(dir, args);
+  return { ok: r.ok, text: r.buf.toString("utf8").trim() };
+};
+
+/**
+ * Install the approved policy file from a remote-tracking ref, without a TTY. Install only when
+ * every check passes; every other outcome is a DENY with a specific code and nothing is written.
+ *
+ * Approval means: the file is committed on a remote-tracking ref (refs/remotes/<remote>/...) that
+ * the Owner-approved merge reached. Local branches, uncommitted files, local edits, and untracked
+ * or ignored copies are refused. The installed bytes are the blob bytes of that ref.
+ *
+ * Trust limit (same as receipts and apply): whoever can write the local policy repo, including
+ * its remote-tracking refs, can forge the approval. This is not a security boundary against a
+ * local attacker with write access.
+ */
+export function installApprovedPolicy(env = process.env, { policyRepo, file, approvedRef = "origin/dev" } = {}) {
+  const deny = (code, reason, extra = {}) => decision("DENY", code, [reason], extra);
+  if (!present(policyRepo) || !present(file) || !present(approvedRef)) {
+    return deny("INSTALL_SOURCE_INVALID", "policy repo, file and approved ref are required");
+  }
+  const repoDir = path.resolve(policyRepo);
+  const top = gitText(repoDir, ["rev-parse", "--show-toplevel"]);
+  let sameRoot = false;
+  try { sameRoot = top.ok && fs.realpathSync(top.text) === fs.realpathSync(repoDir); } catch { sameRoot = false; }
+  if (!sameRoot) return deny("INSTALL_SOURCE_INVALID", "policy repo must be the root of a git repository");
+
+  const segments = file.split("/");
+  if (path.isAbsolute(file) || file.includes("\\") || segments.some(s => s === "" || s === "." || s === "..")) {
+    return deny("INSTALL_SOURCE_INVALID", "file must be a clean relative path inside the policy repo");
+  }
+  if (approvedRef.startsWith("-")) return deny("INSTALL_SOURCE_INVALID", "approved ref must not start with '-'");
+
+  // The ref must resolve to a remote-tracking ref. A local branch, a tag, or a raw SHA is refused.
+  const symbolic = gitText(repoDir, ["rev-parse", "--verify", "--quiet", "--symbolic-full-name", approvedRef]);
+  const refName = symbolic.ok ? symbolic.text : "";
+  if (!refName.startsWith("refs/remotes/")) {
+    return deny("INSTALL_SOURCE_INVALID", `approved ref must be a remote-tracking ref (refs/remotes/...); got "${approvedRef}"`);
+  }
+  const commit = gitText(repoDir, ["rev-parse", "--verify", "--quiet", `${refName}^{commit}`]);
+  if (!commit.ok || !/^[0-9a-f]{40,64}$/.test(commit.text)) return deny("INSTALL_SOURCE_INVALID", "approved ref does not resolve to a commit");
+
+  const remotes = gitText(repoDir, ["remote"]).text.split("\n").filter(Boolean);
+  const remote = remotes.filter(name => refName.startsWith(`refs/remotes/${name}/`)).sort((a, b) => b.length - a.length)[0];
+  const remoteUrl = remote ? gitText(repoDir, ["config", "--get", `remote.${remote}.url`]) : { ok: false, text: "" };
+  if (!remoteUrl.ok || remoteUrl.text === "") return deny("INSTALL_SOURCE_INVALID", "remote URL for the approved ref is not configured");
+
+  // The file must be committed on the approved ref as a regular blob (not a symlink or tree).
+  const entries = gitIn(repoDir, ["ls-tree", "-z", refName, "--", file]).buf.toString("utf8").split("\0").filter(Boolean);
+  const entry = entries
+    .map(line => { const m = /^(\d{6}) (\w+) ([0-9a-f]+)\t([\s\S]*)$/.exec(line); return m ? { mode: m[1], sha: m[3], path: m[4] } : null; })
+    .find(e => e !== null && e.path === file);
+  if (!entry) return deny("INSTALL_NOT_COMMITTED", `file is not committed on ${approvedRef}`);
+  if (entry.mode !== "100644" && entry.mode !== "100755") return deny("INSTALL_SOURCE_INVALID", "approved path is not a regular file on the approved ref");
+  const blob = gitIn(repoDir, ["cat-file", "blob", entry.sha]);
+  if (!blob.ok) return deny("INSTALL_SOURCE_INVALID", "approved blob could not be read");
+  const approvedBytes = blob.buf;
+
+  // The working copy must be the same bytes and must have no local change, staged, unstaged or untracked.
+  const abs = path.join(repoDir, file);
+  let stat = null;
+  try { stat = fs.lstatSync(abs); } catch { stat = null; }
+  if (stat === null || !stat.isFile()) return deny("INSTALL_WORKTREE_MISMATCH", "working copy is missing, a symlink, or not a regular file");
+  if (!gitIn(repoDir, ["ls-files", "--error-unmatch", "--", file]).ok) {
+    return deny("INSTALL_WORKTREE_MISMATCH", "working copy file is not tracked by git (untracked or ignored)");
+  }
+  const status = gitIn(repoDir, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--", file]);
+  if (!status.ok || status.buf.toString("utf8").trim() !== "") {
+    return deny("INSTALL_WORKTREE_MISMATCH", "working copy has local changes for this file");
+  }
+  if (!fs.readFileSync(abs).equals(approvedBytes)) {
+    return deny("INSTALL_WORKTREE_MISMATCH", `working copy bytes differ from ${approvedRef}`);
+  }
+
+  // Same validator and approval rule as apply. Drafts and unapproved files never install.
+  const candidateText = approvedBytes.toString("utf8");
+  let policy = null;
+  try { policy = JSON.parse(candidateText); } catch { return deny("POLICY_INVALID", "approved file is not valid JSON"); }
+  const checked = validateModelPolicy(policy);
+  if (!checked.valid) return decision("DENY", "POLICY_INVALID", checked.errors);
+  if (policy.status !== "ACTIVE") return deny("POLICY_NOT_APPROVED", `status ${policy.status} is not ACTIVE`);
+  if (!present(policy.approved_by) || !present(policy.approved_at) || Number.isNaN(Date.parse(policy.approved_at))) {
+    return deny("POLICY_NOT_APPROVED", "approved_by and a parseable approved_at are required");
+  }
+
+  const source = {
+    remote,
+    remote_url: stripUrlCredentials(remoteUrl.text),
+    ref: refName,
+    commit: commit.text,
+    file,
+  };
+
+  // Idempotent no-op: the identical file is already the active policy (every cloud session start).
+  const target = resolveExecutionPolicyPath(env).path;
+  const activePath = fs.existsSync(target) ? fs.realpathSync(target) : target;
+  if (fs.existsSync(activePath) && fs.readFileSync(activePath).equals(approvedBytes)) {
+    return decision("ALLOW", "ALREADY_INSTALLED", [], { to_version: policy.policy_version, path: activePath, source, approved_by: policy.approved_by });
+  }
+
+  const outcome = replaceActivePolicy(env, {
+    candidateText,
+    candidate: policy,
+    confirm: () => true,
+    successCode: "INSTALLED",
+    declineCode: "APPLY_NOT_CONFIRMED",
+  });
+  return { ...outcome, source, approved_by: policy.approved_by };
 }
 
 /**
