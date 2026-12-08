@@ -37,6 +37,36 @@ const blocked = [
   "gh pr merge 1",
   "gh pr merge 1 --rebase",
   "git push origin 'HEAD:master",          // 따옴표 미종결 → fail-closed
+  // 검수 1차(05ed47c) MAJOR M1: 셸 제어 구문 안
+  "if gh pr checks 356; then gh pr merge 356 --squash; fi",
+  "if true; then git push -f origin x; fi",
+  "! git push -f origin x",
+  "{ git push -f origin x; }",
+  "while false; do git push --mirror origin; done",
+  "for b in x; do git push -f origin $b; done",
+  // M2: gh 전역 옵션 뒤 pr merge
+  "gh -R ranikun-labs/oh-my-ai pr merge 356 --squash",
+  "gh --repo x/y pr merge 1",
+  "gh --repo=x/y pr merge 1",
+  // MINOR 1: 값을 받는 래퍼 옵션
+  "timeout -s KILL 30 git push -f origin feat/x",
+  "env -u FOO git push --mirror origin",
+  "sudo -u me git push --all origin",
+  "env -u X gh pr merge 1",
+  // MINOR 2: matching·glob refspec(= --all)
+  "git push origin :",
+  "git push origin '*:*'",
+  "git push origin 'refs/heads/*:refs/heads/*'",
+  // MINOR 3: 붙여 쓴 리다이렉션
+  "git push origin master>/dev/null",
+  "git push origin master 2>/dev/null",
+];
+// M3: refspec 자리 셸 치환 → 현재 브랜치로 판정 (현재 브랜치가 master면 차단)
+const substitution = [
+  "git push -u origin $(git branch --show-current)",
+  "git push origin \"$(git rev-parse --abbrev-ref HEAD)\"",
+  "git push origin HEAD:$(git branch --show-current)",
+  "git push origin `git branch --show-current`",
 ];
 const allowed = [
   "git push -u origin feat/RPL-185-x",
@@ -46,12 +76,22 @@ const allowed = [
   "git status && git log -1",
   "echo 'git push origin master는 금지'",                 // 문자열 안 문구는 명령이 아님
   "gh pr view 1",
+  "gh -R x/y pr view 1",
+  // MINOR 4: 대상 브랜치가 명시된 작업 브랜치 push는 cd·저장소 불명이어도 허용
+  "cd /home/user/rpl185 && git push -u origin feat/x",
+  "cd /tmp && git push origin feat/x",
+  "if git diff --quiet; then git push -u origin feat/x; fi",
   "gh api -X PUT repos/ranikun-labs/oh-my-ai/pulls/1/merge -f merge_method=rebase -f sha=" + "a".repeat(40), // RPL-332/366 소관
 ];
 
 let failures = 0;
 for (const c of blocked) if (verdict(c) !== "deny") { failures += 1; console.error(`차단돼야 함: ${c}`); }
 for (const c of allowed) if (verdict(c) !== "allow") { failures += 1; console.error(`허용돼야 함: ${c}`); }
+for (const c of substitution) {
+  if (verdict(c, onMaster) !== "deny") { failures += 1; console.error(`master 위에서 차단돼야 함: ${c}`); }
+  if (verdict(c, onFeature) !== "allow") { failures += 1; console.error(`작업 브랜치에서 허용돼야 함: ${c}`); }
+  if (verdict(c, { resolveBranch: () => null }) !== "deny") { failures += 1; console.error(`브랜치 확인 불가면 차단돼야 함: ${c}`); }
+}
 // 인자 없는 push: 현재 브랜치가 master면 차단, 확인 불가면 차단
 assert.equal(verdict("git push", onMaster), "deny");
 assert.equal(verdict("git push origin HEAD", onMaster), "deny");
@@ -69,4 +109,4 @@ assert.equal(runHook(JSON.stringify(ev("git status"))).stdout, "");
 assert.equal(runHook("{not json").stdout, "");
 
 assert.equal(failures, 0, `${failures}건 실패`);
-console.log(`push-guard: PASS (차단 ${blocked.length + 3} · 허용 ${allowed.length} · 훅 진입점 3)`);
+console.log(`push-guard: PASS (차단 ${blocked.length + 3} · 허용 ${allowed.length} · 셸 치환 ${substitution.length}×3 · 훅 진입점 3)`);
