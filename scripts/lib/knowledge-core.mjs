@@ -110,9 +110,32 @@ function isNoneItem(x) {
   return NONE_DASH.test(s) || NONE_WORD.test(s);
 }
 
-// 참조 목록: 없음 항목을 뺀 뒤 앞 id 토큰만 쓴다.
-function refsOf(v) {
-  return [...new Set(listOf(v).filter(x => !isNoneItem(x)).map(x => /^[A-Za-z0-9][A-Za-z0-9._-]*/.exec(String(x).trim())?.[0]).filter(Boolean))].sort();
+// 관계 값 1개를 ID로 해석한다(ADR-0009 §3.6, RPL-418).
+// 지원: "ID", "ID (설명)", "[[ID]]", "\"[[ID]]\"", "[[ID]] (설명)". 반환: { id, note } 또는 { error: 사유 코드 }.
+// [[ID|별칭]]·[[ID#제목]] 같은 Obsidian 문법과 ID를 뽑지 못한 값은 error 다. 호출부가 경고로 남긴다.
+const WIKILINK = /^\[\[([^[\]]*)\]\](.*)$/;
+function parseRef(x) {
+  let s = String(x).trim();
+  if (s.length >= 2 && (s[0] === '"' || s[0] === "'") && s.at(-1) === s[0]) s = s.slice(1, -1).trim();
+  const w = WIKILINK.exec(s);
+  if (w) {
+    const inner = w[1].trim();
+    return ID_PATTERN.test(inner) ? { id: inner, note: w[2].trim() } : { error: "unsupported_wikilink" };
+  }
+  const m = /^([A-Za-z0-9][A-Za-z0-9._-]*)(.*)$/.exec(s);
+  return m ? { id: m[1], note: m[2].trim() } : { error: "no_id_token" };
+}
+
+// 참조 목록: 없음 항목을 뺀 뒤 ID만 쓴다. 해석하지 못한 항목은 onError(항목, 사유)로 보고하고 목록에서 뺀다.
+function refsOf(v, onError) {
+  const ids = new Set();
+  for (const x of listOf(v)) {
+    if (isNoneItem(x)) continue;
+    const r = parseRef(x);
+    if (r.error) onError?.(String(x).trim(), r.error);
+    else ids.add(r.id);
+  }
+  return [...ids].sort();
 }
 
 // 부가 설명 보존 (RPL-318): "ADR-0018 (partial: …)" → { "ADR-0018": "partial: …" }. 설명 없는 항목은 넣지 않는다.
@@ -121,12 +144,11 @@ function notesOf(v) {
   const out = {};
   for (const x of listOf(v)) {
     if (isNoneItem(x)) continue;
-    const s = String(x).trim();
-    const m = /^([A-Za-z0-9][A-Za-z0-9._-]*)(.*)$/.exec(s);
-    if (!m) continue;
-    let rest = m[2].trim();
+    const r = parseRef(x);
+    if (r.error) continue;
+    let rest = r.note;
     if (rest.startsWith("(") && rest.endsWith(")")) rest = rest.slice(1, -1).trim();
-    if (rest && !Object.hasOwn(out, m[1])) out[m[1]] = rest;
+    if (rest && !Object.hasOwn(out, r.id)) out[r.id] = rest;
   }
   return Object.fromEntries(Object.entries(out).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 }
@@ -426,12 +448,14 @@ export function buildManifestFromSource(source) {
     const remainingScope = scopeOf(data.remaining_valid_scope);
     if (supersededScope !== undefined) scope.superseded_scope = supersededScope;
     if (remainingScope !== undefined) scope.remaining_valid_scope = remainingScope;
+    // 해석하지 못한 관계 값은 조용히 버리지 않고 경고로 남긴다(RPL-418, ADR-0009 §3.6).
+    const onRefError = field => (item, reason) => warn(rel, `${rel}: ${field} 값 "${item}"은(는) 관계로 읽지 못해 제외했다 (${reason}). ID 또는 [[ID]] 형식만 쓴다`);
     const entry = {
       id,
       type: normalizeType(data, rel, recordType, warn),
       ...normalizeStatus(firstScalar(data, STATUS_KEYS), rel, warn, statusRaw),
       owner: firstScalar(data, ["owner"]),
-      supersedes: refsOf(data.supersedes),
+      supersedes: refsOf(data.supersedes, onRefError("supersedes")),
       superseded_by: [],
       ...(Object.keys(supNotes).length ? { supersedes_notes: supNotes } : {}),
       ...(Object.keys(sbNotes).length ? { superseded_by_notes: sbNotes } : {}),
@@ -439,7 +463,7 @@ export function buildManifestFromSource(source) {
       path: rel,
       id_source: idSource,
     };
-    entry._recorded_superseded_by = data.superseded_by === undefined ? null : refsOf(data.superseded_by);
+    entry._recorded_superseded_by = data.superseded_by === undefined ? null : refsOf(data.superseded_by, onRefError("superseded_by"));
     docs.push(entry);
     if (idSource === "frontmatter") fromFrontmatter += 1;
     else if (idSource === "filename") fromFilename += 1;
@@ -574,10 +598,37 @@ export function keywordsOf(topic) {
   return (topic ?? "").split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
 }
 
-// 키워드 대소문자 무시 부분 일치. 대상: id, path, 제목, 범위 항목.
+// 본문 H1~H3 소제목(코드 펜스 안 줄 제외). 매칭 전용이다. 응답·manifest에는 싣지 않는다(ADR-0009 §3.1, RPL-418).
+export function readHeadings(text) {
+  const out = [];
+  let fence = null;
+  for (const line of bodyAfterFrontmatter(text)) {
+    const f = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (f) {
+      if (fence === null) fence = f[1][0];
+      else if (f[1][0] === fence) fence = null;
+      continue;
+    }
+    if (fence !== null) continue;
+    const h = /^ {0,3}#{1,3}[ \t]+(.+?)[ \t]*$/.exec(line);
+    if (h) out.push(h[1]);
+  }
+  return out;
+}
+
+// ASCII 영숫자 키워드는 단어 경계에서만 일치한다. 영어 굴절 접미사(s·es·d·ed·r·er·ing)는 허용한다(resolve→resolver).
+// 비ASCII 키워드(한국어 등)는 조사가 붙으므로 부분 일치를 유지한다. 하이픈·점은 경계다(ADR ID 0013 일치).
+const WORD_SUFFIX = "(?:s|es|d|ed|r|er|ing)?";
+function keyMatches(field, key) {
+  if (!/^[\x00-\x7f]+$/.test(key) || !/[a-z0-9]/.test(key)) return field.includes(key);
+  const esc = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![a-z0-9])${esc}${WORD_SUFFIX}(?![a-z0-9])`).test(field);
+}
+
+// 키워드 대소문자 무시 일치. 대상: id, path, 제목, 범위 항목, 본문 H1~H3 소제목.
 function matchTopic(doc, keys) {
-  const fields = [doc.id, doc.path, doc.title ?? "", ...(doc.superseded_scope ?? []), ...(doc.remaining_valid_scope ?? [])].map(f => String(f).toLowerCase());
-  return keys.filter(k => fields.some(f => f.includes(k)));
+  const fields = [doc.id, doc.path, doc.title ?? "", ...(doc.superseded_scope ?? []), ...(doc.remaining_valid_scope ?? []), ...(doc.headings ?? [])].map(f => String(f).toLowerCase());
+  return keys.filter(k => fields.some(f => keyMatches(f, k)));
 }
 
 // 한 레포의 문서 목록을 판정한다. 그래프(대체 관계)는 타입 필터와 무관하게 전체 문서로 만든다.
@@ -640,7 +691,9 @@ export function judgeSnapshot({ repoId, ref, source, opts, keys }) {
       warnings.push({ code: "doc_missing", message: `${d.id}: ${d.path} 파일 없음 (제외)` });
       continue;
     }
-    docs.push({ ...d, title: readTitle(source.readFile(d.path)) });
+    // 본문은 제목을 읽으려고 이미 읽는다. 소제목도 같은 텍스트에서 뽑아 추가 읽기를 만들지 않는다.
+    const text = source.readFile(d.path);
+    docs.push({ ...d, title: readTitle(text), headings: readHeadings(text) });
   }
   // doc_missing 문서는 판정 대상에서만 빠진다. 대체 그래프는 나머지로 만든다.
   return { state: "ok", warnings, judged: judgeRepo(repoId, docs, opts, keys) };

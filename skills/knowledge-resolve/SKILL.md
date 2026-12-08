@@ -24,7 +24,8 @@ ohmyai knowledge resolve --topic "인증 토큰" --repos shared-ai-architecture 
 ohmyai knowledge resolve --topic "배포" --offline --format text   # 네트워크 없이 로컬 기준
 ```
 
-- `--topic`: 공백·쉼표로 나눈 키워드 중 하나라도 id·경로·제목·범위에 맞으면 올라온다.
+- `--topic`: 공백·쉼표로 나눈 키워드 중 하나라도 id·경로·제목·범위·본문 소제목(H1~H3, 코드 펜스 제외)에 맞으면 올라온다. 영문·숫자 키워드는 단어 경계에서만 맞는다(`auth`는 `Authority`에 안 맞고, `resolve`는 `resolver`에 맞는다).
+- 읽는 범위: 키워드가 id·경로·제목·범위에 있으면 문서 전문을 읽는다. 소제목에만 있으면 그 소제목 절만 읽는다. 응답에는 `title`이 없으므로 제목은 문서 첫 H1로 확인한다.
 - `--format text`로 사람이 읽고, 기본(json)은 도구 처리용이다.
 - 기타 옵션: `--include-draft`, `--no-partial`, `--types spec,adr,decision`, `--repos a,b`.
 
