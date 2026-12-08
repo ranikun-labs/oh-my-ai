@@ -394,6 +394,8 @@ export function buildManifestFromSource(source) {
     warnItems.push({ path: p, message });
   };
   const unlisted = [];
+  // 경로 → 해석하지 못한 superseded_by 값들. 판정(judgeSnapshot)만 쓰고 manifest 에는 싣지 않는다.
+  const unparsedSupersededBy = new Map();
   const all = source.listMarkdown();
   // 무시 판정은 원천이 한다. 원천의 예외는 가리지 않고 그대로 전파한다.
   const ignored = new Set();
@@ -449,7 +451,12 @@ export function buildManifestFromSource(source) {
     if (supersededScope !== undefined) scope.superseded_scope = supersededScope;
     if (remainingScope !== undefined) scope.remaining_valid_scope = remainingScope;
     // 해석하지 못한 관계 값은 조용히 버리지 않고 경고로 남긴다(RPL-418, ADR-0009 §3.6).
-    const onRefError = field => (item, reason) => warn(rel, `${rel}: ${field} 값 "${item}"은(는) 관계로 읽지 못해 제외했다 (${reason}). ID 또는 [[ID]] 형식만 쓴다`);
+    // superseded_by 의 해석 실패는 판정 입력이라 문서별로 기록한다(manifest 에는 싣지 않는다, 스키마 불변).
+    const unparsedSup = [];
+    const onRefError = field => (item, reason) => {
+      warn(rel, `${rel}: ${field} 값 "${item}"은(는) 관계로 읽지 못해 제외했다 (${reason}). ID 또는 [[ID]] 형식만 쓴다`);
+      if (field === "superseded_by") unparsedSup.push(item);
+    };
     const entry = {
       id,
       type: normalizeType(data, rel, recordType, warn),
@@ -464,6 +471,7 @@ export function buildManifestFromSource(source) {
       id_source: idSource,
     };
     entry._recorded_superseded_by = data.superseded_by === undefined ? null : refsOf(data.superseded_by, onRefError("superseded_by"));
+    if (unparsedSup.length) unparsedSupersededBy.set(rel, unparsedSup);
     docs.push(entry);
     if (idSource === "frontmatter") fromFrontmatter += 1;
     else if (idSource === "filename") fromFilename += 1;
@@ -512,7 +520,7 @@ export function buildManifestFromSource(source) {
     internal,
     unlisted: unlistedCounts,
   };
-  return { manifest, errors, warnings, warnItems, unlisted, coverage };
+  return { manifest, errors, warnings, warnItems, unlisted, coverage, unparsedSupersededBy };
 }
 export function serializeManifest(manifest) {
   return `${JSON.stringify(manifest, null, 2)}\n`;
@@ -568,6 +576,8 @@ export function judge(doc, byId, cyclic) {
   const evidence = { superseded_by: sb, superseded_scope: doc.superseded_scope ?? null, remaining_valid_scope: remaining ?? null };
 
   if (cyclic.has(doc.id)) return { eligibility: "uncertain", reason: "cycle", evidence };
+  // RPL-418 결정②: 해석하지 못한 superseded_by 값이 있으면 대체 관계를 알 수 없으므로 자동 인용하지 않는다. status보다 먼저 본다.
+  if (doc.unparsed_relation?.length) return { eligibility: "uncertain", reason: "unparsed_relation", evidence: { ...evidence, unparsed: doc.unparsed_relation } };
   if (doc.status === "deprecated") return { eligibility: "excluded", reason: "deprecated", evidence };
   if (doc.status === "superseded") return { eligibility: "excluded", reason: "superseded_status", evidence };
   if (doc.status == null) return { eligibility: "uncertain", reason: "unmapped_status", evidence };
@@ -625,10 +635,13 @@ function keyMatches(field, key) {
   return new RegExp(`(?<![a-z0-9])${esc}${WORD_SUFFIX}(?![a-z0-9])`).test(field);
 }
 
-// 키워드 대소문자 무시 일치. 대상: id, path, 제목, 범위 항목, 본문 H1~H3 소제목.
+// 키워드 매칭(ADR-0009 §3.1, RPL-418 Owner 결정 2026-12-08).
+// id·경로·제목·범위 항목은 V0 그대로 대소문자 무시 부분 일치다(회귀 0). 단어 경계는 소제목(H1~H3)에만 적용한다.
+// 소제목의 ASCII 키워드는 단어 경계 + 굴절 접미사만 일치한다. 비ASCII 키워드는 소제목도 부분 일치다.
 function matchTopic(doc, keys) {
-  const fields = [doc.id, doc.path, doc.title ?? "", ...(doc.superseded_scope ?? []), ...(doc.remaining_valid_scope ?? []), ...(doc.headings ?? [])].map(f => String(f).toLowerCase());
-  return keys.filter(k => fields.some(f => keyMatches(f, k)));
+  const plain = [doc.id, doc.path, doc.title ?? "", ...(doc.superseded_scope ?? []), ...(doc.remaining_valid_scope ?? [])].map(f => String(f).toLowerCase());
+  const heads = (doc.headings ?? []).map(h => String(h).toLowerCase());
+  return keys.filter(k => plain.some(f => f.includes(k)) || heads.some(h => keyMatches(h, k)));
 }
 
 // 한 레포의 문서 목록을 판정한다. 그래프(대체 관계)는 타입 필터와 무관하게 전체 문서로 만든다.
@@ -693,7 +706,8 @@ export function judgeSnapshot({ repoId, ref, source, opts, keys }) {
     }
     // 본문은 제목을 읽으려고 이미 읽는다. 소제목도 같은 텍스트에서 뽑아 추가 읽기를 만들지 않는다.
     const text = source.readFile(d.path);
-    docs.push({ ...d, title: readTitle(text), headings: readHeadings(text) });
+    const unparsed = built.unparsedSupersededBy.get(d.path);
+    docs.push({ ...d, title: readTitle(text), headings: readHeadings(text), ...(unparsed ? { unparsed_relation: unparsed } : {}) });
   }
   // doc_missing 문서는 판정 대상에서만 빠진다. 대체 그래프는 나머지로 만든다.
   return { state: "ok", warnings, judged: judgeRepo(repoId, docs, opts, keys) };
