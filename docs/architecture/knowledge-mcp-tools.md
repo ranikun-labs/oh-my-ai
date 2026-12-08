@@ -164,10 +164,10 @@ ADR-0009 §3.1 입력 계약은 `offline: bool`(기본 false, 로컬 `origin/*` 
 
 **단계별 현재 상태 (2026-12-08 기준)**
 
-- 1단계 (ADR-0009·ADR-0003 개정): 대기 — Owner 결정 필요(§8-6·7).
-- 2단계 (순수 코어 리팩터): 완료 — PR #349, commit `0b7e943`.
-- 3단계 (GitHub 읽기 어댑터 + `knowledge_resolve` 도구): 완료 — PR #353, commit `cf99591`. Lambda 배포 run `47992753284` 성공, smoke `tools/list` 통과.
-- 4단계 (Lambda 패키징·토큰): 배포 완료. 실제 호출 검증은 Owner 확인 대기(토큰이 Owner 로컬에만 있음).
+- 1단계 (ADR-0009 개정, ADR-0003 판정 의미 소유자 명시): 완료 — shared-ai-architecture PR #22, commit `e265c6c` (ADR-0009 §8, ADR-0003 §22).
+- 2단계 (순수 코어 분리 리팩터): 완료 — PR #349, commit `0b7e943`.
+- 3단계 (GitHub 읽기 어댑터 + `knowledge_resolve` 서버 도구): 완료 — PR #353, commit `cf99591`. Lambda 배포 run `47992753284` 성공, smoke `tools/list` 통과. 최신 배포 run: https://github.com/ranikun-labs/oh-my-ai/actions/runs/48023612819 (PR #366 이후).
+- 4단계 (람다에 연결하고 함수 URL에서 확인): 배포 완료. 최신 배포 run: https://github.com/ranikun-labs/oh-my-ai/actions/runs/48023612819 (PR #366 이후). 서버 호출은 성공했으나 GitHub 403(`github_forbidden`)로 4개 레포가 `unreachable`. 토큰의 조직 접근 설정 확인 대기(Owner).
 - 5–8단계: 미착수(외부 사용자 단계).
 
 ## 10. 미확인 항목 (UNKNOWN)
