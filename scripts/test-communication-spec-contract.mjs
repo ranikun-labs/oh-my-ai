@@ -188,7 +188,7 @@ for (const [label, phrase] of [
   ["relay expiry line", "- 만료: <YYYY-MM-DD HH:MM 시간대>"],
   ["expired relay not approved", "만료가 지난 전달은 승인으로 보지 않는다"],
   ["replayed or late older relay ignored", "같은 전달 ID를 다시 받거나 이미 처리한 것보다 옛 전달 ID가 늦게 도착하면 무시한다"],
-  ["no reversal of received approval", "이미 받은 승인을 뒤집지 않는다"],
+  ["no reversal of received approval", "옛 전달이 늦게 도착해도 이미 받은 승인을 바꾸지 않는다"],
   ["receipt first line", "마지막 답변의 첫 줄은 `[수신] <전달 ID> 수락|거부|미확인`이다"],
   ["order checks receipt via list_events", "Order는 `list_events`로 [수신] 줄을 확인한다"],
   ["premise trusted device", "Order 세션은 신뢰된 기기 보호 세션이다"],
@@ -239,8 +239,8 @@ for (const [label, phrase] of [
   ["report field 7 not approval", "- 승인 아님: 이 보고는 Owner 승인이 아니다."],
   ["event uuid identity", "런타임 event_uuid(`list_events`·`get_event`)"],
   ["uuid once", "같은 uuid는 1회만 처리한다."],
-  ["latest event wins", "가장 늦은 이벤트를 최신으로 본다."],
-  ["expired or cancelled ignored", "유효기간이 지났거나 `[취소] <이전 보고>` 줄이 있으면 무시한다."],
+  ["latest event wins", "가장 늦은 이벤트를 최신 후보로 본다."],
+  ["expired report invalid", "유효기간이 지난 보고는 무효다."],
   ["list_sessions mine", "`list_sessions` mine"],
   ["no owner handoff fallback", "조회할 수 없으면 Owner에게 직접 인계를 요청한다."],
   ["receipt not approval", "수신 확인은 승인이 아니다."],
@@ -257,5 +257,21 @@ for (const path of ["skills/work-assignment/SKILL.md", "skills/handoff-prompt/SK
 for (const path of ["skills/execution-recovery/SKILL.md", "skills/cloud-local-session-bridge/SKILL.md"]) {
   assert.ok(read(path).includes("docs/harness/communication-spec.md` §6.5"), `${path} must link §6.5 for relay refusal`);
 }
+
+// 11. RPL-390 검수 수정: [취소]는 지정한 이전 보고만 무효로 만들고, 무효·만료 뒤 옛 보고로 되돌아가지 않는다 (§6.6), 철회 문구는 승인 경계를 바꾸지 않는다 (§6.2)
+for (const [label, phrase] of [
+  ["cancel targets only named report", "`[취소] <이전 보고 event_uuid>` 줄이 있는 이벤트는 지정한 이전 보고만 무효로 만든다."],
+  ["cancel event with seven items is latest", "그 이벤트에 7항목이 모두 있으면 그것이 최신 보고다."],
+  ["cancel-only line is not a report", "`[취소]` 줄만 있고 7항목이 없으면 보고가 아니다."],
+  ["latest candidate by time", "같은 출발 세션·Jira의 보고 중 가장 늦은 이벤트를 최신 후보로 본다."],
+  ["expired report invalid", "유효기간이 지난 보고는 무효다."],
+  ["no fallback to older report", "무효이거나 만료된 최신 후보 때문에 더 옛 보고로 되돌아가지 않는다."],
+  ["no replacement means unfinished", "대체 보고가 없으면 결과 없음(미완료)으로 보고한다."],
+  ["withdrawal keeps approval rule", "옛 전달이 늦게 도착해도 이미 받은 승인을 바꾸지 않는다. Owner의 철회·축소는 항상 즉시 적용된다."],
+]) assert.ok(spec.includes(phrase), `spec must keep ${label}: ${phrase}`);
+for (const [label, phrase] of [
+  ["old no-reversal wording removed", "이미 받은 승인을 뒤집지 않는다."],
+  ["old cancel-ignore wording removed", "유효기간이 지났거나 `[취소] <이전 보고>` 줄이 있으면 무시한다."],
+]) assert.ok(!spec.includes(phrase), `spec must not contain (${label}): ${phrase}`);
 
 console.log("communication spec contract: PASS");
