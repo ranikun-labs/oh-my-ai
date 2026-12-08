@@ -10,12 +10,163 @@ const DIAGRAM_LANGS = new Set(["mermaid", "plantuml", "dot", "graphviz"]);
 const MATH_LANGS = new Set(["math", "latex", "tex", "katex"]);
 const BOX_DRAWING = /[┌┐└┘├┤│─╔╗╚╝║═▢▣]/;
 
+// ── 선형 시간 스캐너 (RPL-373) ─────────────────────────────────────────
+// 정규식 `열기[\s\S]*?닫기`는 닫는 토큰이 없을 때 열기마다 끝까지 다시 훑어 O(n²)가 되고,
+// `열기[^>]*href="…"[^>]*>`는 `>`가 없을 때 더 나빠진다(25KB에서 12초).
+// 아래 함수들은 같은 매칭 규칙을 indexOf·이진 탐색으로 구현한다. 닫는 토큰이 없으면
+// 뒤에 오는 열기도 매칭될 수 없으므로 즉시 멈춘다. 실패 시나리오마다 같은 결과를 내는지는
+// scripts/test-tech-hive-publish-check.mjs의 동등성 테스트로 확인한다.
+
+function replaceSpans(text, spans, replacement) {
+  let out = "";
+  let cursor = 0;
+  for (const span of spans) {
+    out += text.slice(cursor, span.start) + replacement(span);
+    cursor = span.end;
+  }
+  return out + text.slice(cursor);
+}
+
+// 정규식 `open(…)close` (lazy). open/close는 g 플래그 정규식. minBody는 `[\s\S]+?`의 최소 길이.
+// tagEnd이면 open 뒤 첫 `>`까지를 여는 태그로 보고 본문은 그 다음부터 시작한다 (`[^>]*>`).
+function pairSpans(text, { open, close, minBody = 0, tagEnd = false }) {
+  const spans = [];
+  open.lastIndex = 0;
+  let match;
+  while ((match = open.exec(text))) {
+    let bodyStart = match.index + match[0].length;
+    if (tagEnd) {
+      const gt = text.indexOf(">", bodyStart);
+      if (gt === -1) break;
+      bodyStart = gt + 1;
+    }
+    close.lastIndex = bodyStart + minBody;
+    const found = close.exec(text);
+    if (!found) break;
+    const end = found.index + found[0].length;
+    spans.push({ start: match.index, end, open: match, body: text.slice(bodyStart, found.index), full: text.slice(match.index, end) });
+    open.lastIndex = end;
+  }
+  return spans;
+}
+
+// 여러 열기 종류가 섞인 정규식 `A|B` (각 쌍의 본문은 minBody 이상). 정규식과 같이 왼쪽에서
+// 먼저 성공한 매칭을 취하고, 실패한 종류는 뒤에서도 실패하므로 그 종류를 버린다.
+function altPairSpans(text, kinds, minBody) {
+  const spans = [];
+  const next = kinds.map(() => undefined); // undefined: 다시 찾아야 함, null: 더 없음
+  let cursor = 0;
+  for (;;) {
+    let best = -1;
+    for (let k = 0; k < kinds.length; k++) {
+      if (next[k] === undefined || (next[k] && next[k].index < cursor)) {
+        kinds[k].open.lastIndex = cursor;
+        next[k] = kinds[k].open.exec(text) || null;
+      }
+      if (next[k] && (best < 0 || next[k].index < next[best].index)) best = k;
+    }
+    if (best < 0) break;
+    const match = next[best];
+    const bodyStart = match.index + match[0].length;
+    kinds[best].close.lastIndex = bodyStart + minBody;
+    const found = kinds[best].close.exec(text);
+    if (!found) {
+      next[best] = null;
+      continue;
+    }
+    const end = found.index + found[0].length;
+    spans.push({ start: match.index, end, body: text.slice(bodyStart, found.index) });
+    cursor = end;
+  }
+  return spans;
+}
+
+function lowerBound(sorted, value) {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sorted[mid] < value) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function indexesOf(text, re) {
+  const out = [];
+  const g = new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
+  let match;
+  while ((match = g.exec(text))) out.push({ at: match.index, len: match[0].length });
+  return out;
+}
+
+// 정규식 `열기[^>]*ATTR="([^"]*)"[^>]*>` (+ 선택적 `([\s\S]*?)닫기`).
+// ATTR 캡처는 `>`를 넘을 수 있다(정규식 그대로). 열기 i에 대해 `>` 앞의 ATTR 중 가장 뒤쪽 것이 이긴다.
+function attrSpans(text, { open, attr, nonEmpty = false, close = null }) {
+  const gts = indexesOf(text, />/g).map((x) => x.at);
+  const quotes = indexesOf(text, /"/g).map((x) => x.at);
+  const closes = close ? indexesOf(text, close) : [];
+  const closeAt = closes.map((x) => x.at);
+  const candidates = [];
+  for (const { at: p, len: attrLen } of indexesOf(text, attr)) {
+    const q = quotes[lowerBound(quotes, p + attrLen)];
+    if (q === undefined || (nonEmpty && q === p + attrLen)) continue;
+    const gt = gts[lowerBound(gts, q + 1)];
+    if (gt === undefined) continue;
+    let end = gt + 1;
+    let body;
+    if (close) {
+      const idx = lowerBound(closeAt, gt + 1);
+      if (idx >= closes.length) continue;
+      end = closes[idx].at + closes[idx].len;
+      body = text.slice(gt + 1, closes[idx].at);
+    }
+    candidates.push({ p, end, cap: text.slice(p + attrLen, q), body });
+  }
+  const candidateAt = candidates.map((c) => c.p);
+  const spans = [];
+  open.lastIndex = 0;
+  let match;
+  while ((match = open.exec(text))) {
+    const start = match.index;
+    const from = start + match[0].length;
+    const gt = gts[lowerBound(gts, from)];
+    if (gt === undefined) break;
+    const idx = lowerBound(candidateAt, gt) - 1;
+    if (idx >= 0 && candidates[idx].p >= from) {
+      const c = candidates[idx];
+      spans.push({ start, end: c.end, cap: c.cap, body: c.body });
+      open.lastIndex = c.end;
+    } else {
+      open.lastIndex = start + 1;
+    }
+  }
+  return spans;
+}
+
+// 정규식 `<[^>]+>` → " ". `<>`는 태그가 아니다.
+function stripTags(text) {
+  let out = "";
+  let cursor = 0;
+  const lt = /</g;
+  let match;
+  while ((match = lt.exec(text))) {
+    const gt = text.indexOf(">", match.index + 1);
+    if (gt === -1) break;
+    if (gt === match.index + 1) continue;
+    out += `${text.slice(cursor, match.index)} `;
+    cursor = gt + 1;
+    lt.lastIndex = cursor;
+  }
+  return out + text.slice(cursor);
+}
+
 export function plainText(text) {
-  return String(text)
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-    .replace(/<ac:parameter[^>]*>[\s\S]*?<\/ac:parameter>/g, " ")
-    .replace(/<a\s[^>]*href="([^"]*)"[^>]*>/gi, " $1 ")
-    .replace(/<[^>]+>/g, " ")
+  const raw = String(text);
+  const cdata = replaceSpans(raw, pairSpans(raw, { open: /<!\[CDATA\[/g, close: /\]\]>/g }), (span) => span.body);
+  const params = replaceSpans(cdata, pairSpans(cdata, { open: /<ac:parameter/g, close: /<\/ac:parameter>/g, tagEnd: true }), () => " ");
+  const anchors = replaceSpans(params, attrSpans(params, { open: /<a\s/gi, attr: /href="/gi }), (span) => ` ${span.cap} `);
+  return stripTags(anchors)
     .replace(/&nbsp;/g, " ")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -29,26 +180,23 @@ export function plainText(text) {
 const squash = (text) => plainText(text).replace(/\s+/g, "");
 
 function fencedBlocks(markdown) {
-  const blocks = [];
-  const re = /^```([^\n`]*)\n([\s\S]*?)^```\s*$/gm;
-  let match;
-  while ((match = re.exec(markdown))) {
-    blocks.push({ lang: match[1].trim().toLowerCase(), body: match[2], start: match.index, end: re.lastIndex });
-  }
-  return blocks;
+  return pairSpans(markdown, { open: /^```([^\n`]*)\n/gm, close: /^```\s*$/gm }).map((span) => ({
+    lang: span.open[1].trim().toLowerCase(),
+    body: span.body,
+    start: span.start,
+    end: span.end,
+  }));
 }
 
 function htmlMacroBlocks(html) {
-  const blocks = [];
-  const re = /<ac:structured-macro[^>]*ac:name="([^"]+)"[^>]*>([\s\S]*?)<\/ac:structured-macro>/g;
-  let match;
-  while ((match = re.exec(html))) {
-    const name = match[1].toLowerCase();
-    const lang = (match[2].match(/<ac:parameter ac:name="language">([^<]*)<\/ac:parameter>/) || [])[1] || "";
-    const body = (match[2].match(/<!\[CDATA\[([\s\S]*?)\]\]>/) || [])[1] || "";
-    blocks.push({ macro: name, lang: (name === "code" ? lang : name).toLowerCase(), body, start: match.index, end: re.lastIndex });
-  }
-  return blocks;
+  return attrSpans(html, { open: /<ac:structured-macro/g, attr: /ac:name="/g, nonEmpty: true, close: /<\/ac:structured-macro>/g }).map((span) => {
+    const name = span.cap.toLowerCase();
+    const inner = span.body;
+    const lang = (inner.match(/<ac:parameter ac:name="language">([^<]*)<\/ac:parameter>/) || [])[1] || "";
+    const cdata = pairSpans(inner, { open: /<!\[CDATA\[/g, close: /\]\]>/g })[0];
+    const body = cdata ? cdata.body : "";
+    return { macro: name, lang: (name === "code" ? lang : name).toLowerCase(), body, start: span.start, end: span.end };
+  });
 }
 
 function withoutRanges(text, ranges) {
@@ -80,34 +228,212 @@ function markdownTables(text) {
 
 function htmlTables(text) {
   const tables = [];
-  for (const table of text.match(/<table[\s\S]*?<\/table>/gi) || []) {
-    const rows = (table.match(/<tr[\s\S]*?<\/tr>/gi) || []).map((row) =>
-      (row.match(/<t[hd][^>]*>[\s\S]*?<\/t[hd]>/gi) || []).map((cell) => plainText(cell)));
+  for (const table of pairSpans(text, { open: /<table/gi, close: /<\/table>/gi }).map((span) => span.full)) {
+    const rows = pairSpans(table, { open: /<tr/gi, close: /<\/tr>/gi }).map((row) =>
+      pairSpans(row.full, { open: /<t[hd]/gi, close: /<\/t[hd]>/gi, tagEnd: true }).map((cell) => plainText(cell.full)));
     if (rows.length) tables.push(rows);
   }
   return tables;
 }
 
+// 정규식 `[[({]+\s*"?([^\])}"\n]+?)"?\s*[\])}]+` 과 `([A-Za-z가-힣][\w가-힣]*)\s*(?:-->|---|->|==>)`를
+// 같은 결과를 내는 선형 스캔으로 바꾼다 (RPL-373). 자세한 근거는 아래 각 함수 주석.
 function diagramLabels(source) {
   const labels = new Set();
-  for (const match of source.matchAll(/[[({]+\s*"?([^\])}"\n]+?)"?\s*[\])}]+/g)) labels.add(match[1].trim());
+  for (const label of bracketLabels(source)) labels.add(label.trim());
   if (labels.size === 0) {
-    for (const match of source.matchAll(/([A-Za-z가-힣][\w가-힣]*)\s*(?:-->|---|->|==>)/g)) labels.add(match[1]);
+    for (const label of arrowLabels(source)) labels.add(label);
   }
   return [...labels].filter(Boolean);
 }
 
+const isWsChar = (ch) => /\s/.test(ch);
+const isTerminatorChar = (ch) => ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
+
+// 정규식 `\s*`를 한 번에 건너뛰는 인덱스: wsEnd[i] = i부터 연속된 \s의 끝.
+function wsRunEnds(text) {
+  const n = text.length;
+  const ends = new Int32Array(n + 1);
+  ends[n] = n;
+  for (let i = n - 1; i >= 0; i--) ends[i] = isWsChar(text[i]) ? ends[i + 1] : i;
+  return ends;
+}
+
+// `[[({]+\s*"?(X+?)"?\s*[\])}]+` (X = `\]`, `)`, `}`, `"`, `\n`이 아닌 문자).
+// 같은 B 문자 run의 모든 시작 위치는 같은 결과이므로 run마다 첫 시작만 판정하면 된다.
+function bracketLabels(text) {
+  const n = text.length;
+  const isB = (ch) => ch === "[" || ch === "(" || ch === "{";
+  const isC = (ch) => ch === "]" || ch === ")" || ch === "}";
+  const isX = (ch) => !isC(ch) && ch !== '"' && ch !== "\n";
+  const wsEnd = wsRunEnds(text);
+  const nonX = new Int32Array(n + 2); // nonX[i]: i 이상에서 X가 아닌 첫 위치(없으면 n)
+  nonX[n] = n;
+  for (let i = n - 1; i >= 0; i--) nonX[i] = isX(text[i]) ? nonX[i + 1] : i;
+  const cRunEnd = new Int32Array(n + 1); // 닫는 괄호 연속 run의 끝
+  cRunEnd[n] = n;
+  for (let i = n - 1; i >= 0; i--) cRunEnd[i] = isC(text[i]) ? cRunEnd[i + 1] : i;
+  // 정규식 `"?\s*[\])}]+` 가 c에서 매칭되면 그 끝, 아니면 -1.
+  const tailEnd = (c) => {
+    if (c >= n) return -1;
+    const j = text[c] === '"' ? wsEnd[c + 1] : wsEnd[c];
+    return j < n && isC(text[j]) ? cRunEnd[j] : -1;
+  };
+  const INF = n + 2;
+  const nextTail = new Int32Array(n + 2);
+  nextTail[n] = INF;
+  nextTail[n + 1] = INF;
+  for (let x = n - 1; x >= 0; x--) nextTail[x] = tailEnd(x) >= 0 ? x : nextTail[x + 1];
+  // 그룹이 g0에서 시작할 수 있는지: 최소 c(>g0)의 꼬리가 X 구간 안에 있어야 한다.
+  const groupOk = (g0) => g0 < n && nonX[g0] > g0 && nextTail[g0 + 1] <= nonX[g0];
+  const labels = [];
+  let i = 0;
+  while (i < n) {
+    if (!isB(text[i])) {
+      i++;
+      continue;
+    }
+    const a = i;
+    let p = a;
+    while (p < n && isB(text[p])) p++;
+    let g0 = -1;
+    // B run 전체를 쓰는 경우(가장 긴 시도 먼저): 뒤따르는 \s*, 그다음 "?
+    for (let y = wsEnd[p]; y >= p; y--) {
+      const candidate = y < n && text[y] === '"' ? y + 1 : y;
+      if (groupOk(candidate)) {
+        g0 = candidate;
+        break;
+      }
+    }
+    // 그 외에는 B run을 일부만 쓰는 경우. 이때 그룹은 B 문자 바로 뒤에서 시작한다.
+    for (let q = p - 1; g0 < 0 && q > a; q--) if (groupOk(q)) g0 = q;
+    if (g0 < 0) {
+      i = p;
+      continue;
+    }
+    const c = nextTail[g0 + 1];
+    labels.push(text.slice(g0, c));
+    i = tailEnd(c);
+  }
+  return labels;
+}
+
+// `([A-Za-z가-힣][\w가-힣]*)\s*(?:-->|---|->|==>)`. 단어 run 안의 시작 위치는 결과가 같으므로
+// run의 첫 글자만 판정한다.
+function arrowLabels(text) {
+  const n = text.length;
+  const isWord = (ch) => /[\w가-힣]/.test(ch);
+  const isLetter = (ch) => /[A-Za-z가-힣]/.test(ch);
+  const labels = [];
+  let i = 0;
+  while (i < n) {
+    if (!isWord(text[i])) {
+      i++;
+      continue;
+    }
+    let r = i;
+    while (r < n && isWord(text[r])) r++;
+    let first = i;
+    while (first < r && !isLetter(text[first])) first++;
+    if (first < r) {
+      let e = r;
+      while (e < n && isWsChar(text[e])) e++;
+      const arrow = text.startsWith("-->", e) || text.startsWith("---", e) || text.startsWith("==>", e) ? 3
+        : text.startsWith("->", e) ? 2 : 0;
+      if (arrow) {
+        labels.push(text.slice(first, r));
+        i = e + arrow;
+        continue;
+      }
+    }
+    i = r;
+  }
+  return labels;
+}
+
+// 정규식 `^#{1,6}\s+(.+?)\s*#*\s*$`(m 플래그)를 선형으로 구현한다 (RPL-373).
+// 꼬리 `\s*#*\s*$`가 c에서 성공하는지와 그 끝(정규식의 우선순위 순서 결과)을 O(1)로 계산하고,
+// 캡처는 `\s+`를 줄여 가며 가장 긴 것부터 시도한다. 제목 줄 사이의 \s 구간은 서로 겹치지 않는다.
+function headingCaptures(text) {
+  const n = text.length;
+  const ws = Uint8Array.from(text, (ch) => (isWsChar(ch) ? 1 : 0));
+  const term = Uint8Array.from(text, (ch) => (isTerminatorChar(ch) ? 1 : 0));
+  const wsEnd = wsRunEnds(text);
+  const hashEnd = new Int32Array(n + 1);
+  hashEnd[n] = n;
+  for (let i = n - 1; i >= 0; i--) hashEnd[i] = text[i] === "#" ? hashEnd[i + 1] : i;
+  const termOrEnd = new Int32Array(n + 1); // i 이상에서 첫 줄바꿈 문자 또는 끝
+  termOrEnd[n] = n;
+  for (let i = n - 1; i >= 0; i--) termOrEnd[i] = term[i] ? i : termOrEnd[i + 1];
+  const prevTermOrEnd = new Int32Array(n + 1); // i 이하에서 마지막 줄바꿈 문자 또는 끝(없으면 -1)
+  let last = -1;
+  for (let i = 0; i <= n; i++) {
+    if (i === n || term[i]) last = i;
+    prevTermOrEnd[i] = last;
+  }
+  // 정규식 `\s*#*\s*$`가 c에서 매칭될 때의 끝. 실패하면 -1.
+  const tailEnd = (c) => {
+    const a = wsEnd[c];
+    const b = hashEnd[a];
+    if (b > a) {
+      const y3 = prevTermOrEnd[wsEnd[b]];
+      if (y3 >= b) return y3;
+    }
+    if (a === n) return n;
+    const q = prevTermOrEnd[a];
+    return q >= c ? q : -1;
+  };
+  const nextT = new Int32Array(n + 2);
+  nextT[n + 1] = n + 2;
+  nextT[n] = tailEnd(n) >= 0 ? n : n + 2;
+  for (let x = n - 1; x >= 0; x--) nextT[x] = tailEnd(x) >= 0 ? x : nextT[x + 1];
+  const captures = [];
+  let i = 0;
+  while (i < n) {
+    if (text[i] !== "#" || !(i === 0 || term[i - 1])) {
+      i++;
+      continue;
+    }
+    const k = hashEnd[i] - i;
+    const p0 = i + k;
+    if (k < 1 || k > 6 || p0 >= n || !ws[p0]) {
+      i++;
+      continue;
+    }
+    const w = wsEnd[p0];
+    let cap = null;
+    let c = -1;
+    for (let p = w; p > p0 && cap === null; p--) {
+      if (p >= n || term[p]) continue;
+      const cc = nextT[p + 1];
+      if (cc <= termOrEnd[p]) {
+        c = cc;
+        cap = text.slice(p, cc);
+      }
+    }
+    if (cap === null) {
+      i++;
+      continue;
+    }
+    captures.push(cap);
+    i = tailEnd(c);
+  }
+  return captures;
+}
+
 function headings(text) {
-  const found = [];
-  for (const match of text.matchAll(/^#{1,6}\s+(.+?)\s*#*\s*$/gm)) found.push(plainText(match[1]));
-  for (const match of text.matchAll(/<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/gi)) found.push(plainText(match[1]));
+  const found = headingCaptures(text).map((cap) => plainText(cap));
+  for (const span of pairSpans(text, { open: /<h[1-6]/gi, close: /<\/h[1-6]>/gi, tagEnd: true })) found.push(plainText(span.body));
   return found.filter(Boolean);
 }
 
 function mathExpressions(prose) {
-  const found = [];
-  for (const match of prose.matchAll(/\$\$([\s\S]+?)\$\$/g)) found.push(match[1]);
-  for (const match of prose.matchAll(/\\\(([\s\S]+?)\\\)|\\\[([\s\S]+?)\\\]/g)) found.push(match[1] || match[2]);
+  const found = pairSpans(prose, { open: /\$\$/g, close: /\$\$/g, minBody: 1 }).map((span) => span.body);
+  const parens = altPairSpans(prose, [
+    { open: /\\\(/g, close: /\\\)/g },
+    { open: /\\\[/g, close: /\\\]/g },
+  ], 1);
+  for (const span of parens) found.push(span.body);
   return found.map((expr) => expr.trim()).filter(Boolean);
 }
 
@@ -116,9 +442,13 @@ function mathExpressions(prose) {
 const PROSE_TOLERANCE = 0.2;
 
 function proseSentences(prose) {
-  const text = prose
-    .replace(/<table[\s\S]*?<\/table>/gi, "\n").replace(/<h[1-6][\s\S]*?<\/h[1-6]>/gi, "\n")
-    .replace(/<\/(p|li|div)>|<br\s*\/?>/gi, "\n").replace(/\$\$[\s\S]+?\$\$/g, "\n");
+  const noTables = replaceSpans(prose, pairSpans(prose, { open: /<table/gi, close: /<\/table>/gi }), () => "\n");
+  const noHeadings = replaceSpans(noTables, pairSpans(noTables, { open: /<h[1-6]/gi, close: /<\/h[1-6]>/gi }), () => "\n");
+  const text = replaceSpans(
+    noHeadings.replace(/<\/(p|li|div)>|<br\s*\/?>/gi, "\n"),
+    pairSpans(noHeadings.replace(/<\/(p|li|div)>|<br\s*\/?>/gi, "\n"), { open: /\$\$/g, close: /\$\$/g, minBody: 1 }),
+    () => "\n",
+  );
   const sentences = [];
   for (const line of text.split("\n")) {
     if (/^\s*(\||#)/.test(line)) continue;
@@ -159,7 +489,7 @@ export function extractUnits(text) {
   for (const expr of mathExpressions(prose)) {
     units.push({ kind: "formula", label: `수식: ${expr.split("\n")[0]}`.slice(0, 80), needles: [expr], squash: true });
   }
-  const proseText = plainText(prose.replace(/\$\$[\s\S]+?\$\$/g, " "));
+  const proseText = plainText(replaceSpans(prose, pairSpans(prose, { open: /\$\$/g, close: /\$\$/g, minBody: 1 }), () => " "));
   for (const token of new Set(proseText.match(NUMBER_TOKEN) || [])) {
     units.push({ kind: "number", label: token.trim(), needles: [token.trim()], match: "number" });
   }
@@ -201,7 +531,7 @@ function draftFacts(draft) {
     hasTable: markdownTables(raw).length > 0 || /<table[\s>]/i.test(raw),
     hasDiagramSource: /```\s*(mermaid|plantuml|dot|graphviz)\b/i.test(raw) || /ac:name="(mermaid[^"]*|plantuml|drawio|gliffy|inc-drawio)"/i.test(raw),
     hasVisual: /<svg[\s>]/i.test(raw) || /ac:name="(drawio|gliffy|inc-drawio|mermaid[^"]*)"/i.test(raw) || /<ac:image[\s>]/i.test(raw),
-    hasMath: /\$\$[\s\S]+?\$\$/.test(raw) || /ac:name="(mathblock|math|latex[^"]*|mathinline)"/i.test(raw),
+    hasMath: pairSpans(raw, { open: /\$\$/g, close: /\$\$/g, minBody: 1 }).length > 0 || /ac:name="(mathblock|math|latex[^"]*|mathinline)"/i.test(raw),
   };
 }
 
