@@ -53,5 +53,5 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
 
 ## 한계
 - 읽기 전용은 지시 수준의 통제다. Reviewer는 git fetch와 gh api GET을 위해 Bash가 필요해서 도구 목록만으로 쓰기를 막을 수 없다. `disallowedTools`로 Write·Edit·NotebookEdit를 막고, Bash를 통한 쓰기 금지는 에이전트 지시와 이 Skill의 프롬프트에 의존한다.
-- 영수증 병합 훅(RPL-366)은 Claude PreToolUse(Bash)에만 연결돼 있다. Codex에서는 `pr-finish`를 거칠 때만 영수증을 확인한다. gh 밖의 병합 호출(curl PUT 등)은 잡지 못한다.
+- 영수증 병합 훅(RPL-366)은 Claude PreToolUse(Bash)에만 연결돼 있다. Codex에서는 `pr-finish`를 거칠 때만 영수증을 확인한다. gh 밖의 병합 호출(curl PUT 등)은 잡지 못한다. 허용 목록 밖의 gh 하위 명령(예: `gh pr close`, `gh pr review`)은 병합과 무관해도 차단된다. 목록은 훅 모듈 주석이 정본이다.
 - 모델과 추론 강도는 활성 모델 정책을 따른다. `independent-reviewer`의 `model: opus`, `effort: medium`은 Owner가 지정한 기본값이며, 정책과 맞지 않으면 정책을 우선하고 에이전트 정의를 고친다.

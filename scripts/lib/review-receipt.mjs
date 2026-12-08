@@ -13,10 +13,9 @@ export const DEFAULT_POLICY_PATH = path.resolve(HERE, "..", "..", "config", "rev
 export const RECEIPT_DIRECTORY = "review-receipts";
 export const REQUIRED_VERDICT = "MERGE_READY";
 
-// owner/repo 각 부분은 . 또는 .. 이면 안 된다(경로 이탈 방지). CLI·훅·저장 경로가 모두 이 기준을 쓴다.
-const NAME_PART = "(?!\\.{1,2}$)[A-Za-z0-9_.-]+";
-export const REPO_RE = new RegExp(`^${NAME_PART}\\/${NAME_PART}$`);
-export const isValidRepo = (repo) => typeof repo === "string" && REPO_RE.test(repo);
+// owner/repo 각 부분은 . 또는 .. 등 점만으로 된 이름이면 안 된다(경로 이탈 방지). CLI·훅·저장 경로가 모두 이 기준을 쓴다.
+export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+export const isValidRepo = (repo) => typeof repo === "string" && REPO_RE.test(repo) && repo.split("/").every((part) => !/^\.+$/.test(part));
 const SHA_RE = /^[0-9a-f]{40}$/;
 const FINDING_FIELDS = ["blocker", "major", "minor"];
 

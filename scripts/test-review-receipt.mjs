@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { evaluateMergeReceiptGuard } from "./lib/review-receipt-merge-guard.mjs";
-import { verifyReviewReceipt, writeReviewReceipt, receiptRoot, receiptFilePath, DEFAULT_POLICY_PATH } from "./lib/review-receipt.mjs";
+import { verifyReviewReceipt, writeReviewReceipt, receiptRoot, receiptFilePath, isValidRepo, DEFAULT_POLICY_PATH } from "./lib/review-receipt.mjs";
 import { finishPr, EXIT, exitCodeFor } from "./pr-finish.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -184,7 +184,7 @@ t("sha 인자가 없는 API 병합 명령은 차단한다", () => {
   clearReceipts(); putReceipt();
   const out = hook(apiMerge());
   assert.equal(out?.hookSpecificOutput?.permissionDecision, "deny");
-  assert.match(reasonOf(out), /sha 인자가 없어/);
+  assert.match(reasonOf(out), /sha 인자가 없거나/);
 });
 
 t("병합이 아닌 gh api 조회는 통과시킨다", () => {
@@ -297,6 +297,74 @@ t("PR 번호를 알 수 없는 gh pr merge(브랜치 이름)는 차단한다", (
   assert.equal(existsSync(join(stateHome, "review-receipts", "..", "..", "pr-7.json")), false);
   n++;
   console.log("ok - 저장소 이름 ../.. 은 검증·기록 모두 거부하고 저장소 밖에 쓰지 않는다");
+}
+
+// ---- 2c. 허용 목록 방식 회귀(RPL-366 N1·N2·N3·N4) ----
+{
+  const api = `repos/${REPO}/pulls/${PR}/merge`;
+  const mustDeny = [
+    ["N1 정식 형태 {owner}/{repo}, 해석 불가", `gh api -X PUT repos/{owner}/{repo}/pulls/${PR}/merge -f merge_method=rebase -f sha=${SHA}`],
+    ["N2 하위 명령 변수", `X=merge; gh pr $X ${PR} -R ${REPO} --rebase`],
+    ["N2 하위 명령 치환 $()", `gh pr $(echo merge) ${PR} -R ${REPO}`],
+    ["N2 하위 명령 백틱", "gh pr `echo merge` " + PR + " -R " + REPO],
+    ["N2 명령 이름 변수", `G=gh; P=pr; $G $P merge ${PR} -R ${REPO}`],
+    ["N2 하위 명령 앞 플래그 -R", `gh pr -R ${REPO} merge ${PR}`],
+    ["N2 하위 명령 앞 플래그 --repo=", `gh pr --repo=${REPO} merge ${PR}`],
+    ["N2 메서드 -X=PUT", `gh api -X=PUT ${api} -f sha=${SHA}`],
+    ["N2 xargs 후행 래퍼", `echo merge ${PR} -R ${REPO} | xargs gh pr`],
+    ["N2 alias 설정", `gh alias set mm "pr merge"`],
+    ["N2 alias 실행", `gh mm ${PR} -R ${REPO}`],
+    ["N2 --input 본문으로 우회", `echo '{"merge_method":"rebase"}' | gh api -X PUT ${api} -f sha=${SHA} --input -`],
+    ["우회 env 접두사", `GH_TOKEN=x gh api -X PUT ${api} -f sha=${SHA}`],
+    ["우회 bash -c 큰따옴표", `bash -c "gh api -X PUT ${api} -f sha=${SHA}"`],
+    ["우회 줄 이어쓰기", `gh api -X PUT \\\n${api} -f sha=${SHA}`],
+    ["우회 쿼리 문자열", `gh api -X PUT 'repos/${REPO}/pulls/${PR}/merge?x=1' -f sha=${SHA}`],
+    ["우회 쪼갠 단어", `gh pr mer"ge" ${PR} -R ${REPO} --match-head-commit ${SHA}`],
+    ["우회 xargs", `echo ${PR} | xargs gh pr merge -R ${REPO} --rebase`],
+    ["N3 저장소 ../x", `gh pr merge ${PR} -R ../x --match-head-commit ${SHA}`],
+  ];
+  const mustPassNoReceipt = [
+    ["N4 grep 따옴표 텍스트", `grep -rn "pr merge" docs/`],
+    ["N4 rg 따옴표 텍스트", `rg "gh pr merge" skills/`],
+    ["N4 git commit 메시지", `git commit -m "docs: gh pr merge 사용법 정리"`],
+    ["회귀 GET 조회", `gh api repos/${REPO}/pulls/${PR}`],
+    ["회귀 GET 병합 상태 조회", `gh api repos/${REPO}/pulls/${PR}/merge`],
+    ["회귀 라벨 PUT", `gh api -X PUT repos/${REPO}/issues/${PR}/labels -f labels=x`],
+    ["회귀 pr view", `gh pr view ${PR} --json state`],
+    ["회귀 pr list", `gh pr list`],
+    ["회귀 변수 명령(병합 신호 없음)", `$CC build`],
+  ];
+  const mustPassWithReceipt = [
+    ["정상 API 병합(env 접두사)", `GH_TOKEN=x gh api -X PUT ${api} -f merge_method=rebase -f sha=${SHA}`],
+    ["정상 pr merge(GH_REPO)", `GH_REPO=${REPO} gh pr merge ${PR} --rebase --match-head-commit ${SHA}`],
+    ["정상 {owner}/{repo} 해석(GH_REPO)", `GH_REPO=${REPO} gh api -X PUT repos/{owner}/{repo}/pulls/${PR}/merge -f sha=${SHA}`],
+  ];
+  const cases = [
+    ...mustDeny.map(([name, cmd]) => ({ name, cmd, expect: "deny", receipt: false })),
+    ...mustPassNoReceipt.map(([name, cmd]) => ({ name, cmd, expect: "pass", receipt: false })),
+    ...mustPassWithReceipt.map(([name, cmd]) => ({ name, cmd, expect: "pass", receipt: true })),
+    { name: "N2 --input 있는 병합은 영수증이 맞아도 차단", cmd: `gh api -X PUT ${api} -f sha=${SHA} --input -`, expect: "deny", receipt: true },
+  ];
+  const results = cases.map((c) => {
+    clearReceipts();
+    if (c.receipt) putReceipt();
+    const out = hook(c.cmd);
+    const got = out?.hookSpecificOutput?.permissionDecision === "deny" ? "deny" : "pass";
+    return { ...c, got, ok: got === c.expect };
+  });
+  for (const r of results) console.log(`${r.ok ? "ok  " : "FAIL"} - ${r.name} (기대 ${r.expect}, 실제 ${r.got})`);
+  const failed = results.filter((r) => !r.ok).map((r) => r.name);
+  assert.deepEqual(failed, [], `기대와 다른 결과: ${failed.join(", ")}`);
+  n++;
+  console.log(`ok - 허용 목록 회귀 ${cases.length}건 전부 기대대로 판정`);
+}
+{
+  // N3: owner/repo 부분에 ../ 가 들어가도 저장소로 인정하지 않는다.
+  assert.equal(isValidRepo("../x"), false);
+  assert.equal(isValidRepo("x/../y"), false);
+  assert.equal(isValidRepo("ranikun-labs/oh-my-ai"), true);
+  n++;
+  console.log("ok - N3: ../x 형태 저장소 이름을 거부한다");
 }
 
 // ---- 3. 디스패처 연결(실제 CLI 경로) ----
