@@ -26,6 +26,7 @@ export const DECISION_CODES = Object.freeze([
   "APPLY_REQUIRES_TTY", "APPLY_NOT_CONFIRMED", "ROLLBACK_REQUIRES_TTY", "ROLLBACK_NOT_CONFIRMED",
   "INSTALLED", "ALREADY_INSTALLED", "INSTALL_SOURCE_INVALID", "INSTALL_NOT_COMMITTED", "INSTALL_WORKTREE_MISMATCH",
   "SOURCE_NOT_REGISTERED", "SOURCE_CONFLICT", "SOURCE_INVALID", "SOURCE_OK", "TRUSTED", "TRUST_REQUIRES_TTY", "TRUST_NOT_CONFIRMED",
+  "RUNTIME_CAPABILITIES_INVALID",
 ]);
 
 const TOP_KEYS = [
@@ -648,7 +649,7 @@ export function applyPolicy(env = process.env, candidatePath, options = {}) {
  * the active file, asks confirm(summary) (decline -> declineCode, nothing written), archives the
  * active copy, then replaces the active file atomically (0600). Target = execution location.
  */
-function replaceActivePolicy(env, { candidateText, candidate, confirm, successCode, declineCode }) {
+function replaceActivePolicy(env, { candidateText, candidate, confirm, successCode, declineCode, companion = null }) {
   const target = resolveExecutionPolicyPath(env).path;
   const activePath = fs.existsSync(target) ? fs.realpathSync(target) : target;
   let active = null;
@@ -682,7 +683,16 @@ function replaceActivePolicy(env, { candidateText, candidate, confirm, successCo
   }
   if (active && !fs.existsSync(archivePath)) writeFileAtomic(archivePath, activeText);
   fs.mkdirSync(path.dirname(activePath), { recursive: true, mode: 0o700 });
-  writeFileAtomic(activePath, candidateText);
+  // RPL-395: the companion (installed capabilities) is written before the policy and restored if the policy write fails,
+  // so a failure never leaves a new capabilities file next to the old policy.
+  const backup = companion ? readBytesOrNull(companion.path) : null;
+  if (companion) applyCompanion(companion.path, companion.bytes);
+  try {
+    writeFileAtomic(activePath, candidateText);
+  } catch (error) {
+    if (companion) applyCompanion(companion.path, backup);
+    throw error;
+  }
   return decision("ALLOW", successCode, [], {
     from_version: active ? active.policy.policy_version : null,
     to_version: candidate.policy_version,
@@ -854,31 +864,157 @@ export function checkTrustedSource(env = process.env, { policyRepo } = {}) {
   });
 }
 
+// ---------- runtime capabilities source (RPL-395) ----------
+// Installed next to the active policy; installed only by install-approved from the trusted source, on the same commit.
+// It is an Owner declaration of what the runtime supports, not runtime proof (docs/contracts/model-policy.md).
+export const CAPABILITIES_FILE = "runtime-capabilities.json";
+export const CAPABILITIES_DEFAULT_REL = "policy/runtime-capabilities.json";
+const CAPABILITY_PROVIDER_KEYS = ["models", "efforts", "modes", "by_model"];
+const CAPABILITY_SCOPED_KEYS = ["efforts", "modes"];
+
+const effortsOk = value => Array.isArray(value) && value.every(e => EFFORT_LEVELS.includes(e));
+const modesOk = value => Array.isArray(value) && value.every(m => MODES.includes(m));
+
+/** Schema check for the provider-keyed runtime input. Returns { valid, errors }. Never throws. */
+export function validateRuntimeCapabilities(caps) {
+  const errors = [];
+  if (!isRecord(caps)) return { valid: false, errors: ["runtime capabilities must be a JSON object keyed by provider"] };
+  for (const [provider, entry] of Object.entries(caps)) {
+    const where = `runtime capabilities ${provider}`;
+    if (!present(provider)) { errors.push("provider key must be a non-empty string"); continue; }
+    if (!isRecord(entry)) { errors.push(`${where} must be an object`); continue; }
+    for (const key of Object.keys(entry)) if (!CAPABILITY_PROVIDER_KEYS.includes(key)) errors.push(`${where}.${key} is not allowed`);
+    const models = entry.models;
+    if (!Array.isArray(models) || !models.every(m => present(m))) errors.push(`${where}.models must be an array of model ids`);
+    if (!effortsOk(entry.efforts)) errors.push(`${where}.efforts must be a subset of ${EFFORT_LEVELS.join("/")}`);
+    if (!modesOk(entry.modes)) errors.push(`${where}.modes must be a subset of ${MODES.join("/")}`);
+    if (entry.by_model === undefined) continue;
+    if (!isRecord(entry.by_model)) { errors.push(`${where}.by_model must be an object`); continue; }
+    for (const [id, scoped] of Object.entries(entry.by_model)) {
+      const at = `${where}.by_model.${id}`;
+      if (!Array.isArray(models) || !models.includes(id)) errors.push(`${at} is not listed in ${where}.models`);
+      if (!isRecord(scoped)) { errors.push(`${at} must be an object`); continue; }
+      for (const key of Object.keys(scoped)) if (!CAPABILITY_SCOPED_KEYS.includes(key)) errors.push(`${at}.${key} is not allowed`);
+      if (!effortsOk(scoped.efforts)) errors.push(`${at}.efforts must be a subset of ${EFFORT_LEVELS.join("/")}`);
+      if (!modesOk(scoped.modes)) errors.push(`${at}.modes must be a subset of ${MODES.join("/")}`);
+    }
+  }
+  return { valid: errors.length === 0, errors };
+}
+
+/** Installed capabilities path: the same directory as the active policy (execution location). */
+export function installedCapabilitiesPath(env = process.env) {
+  return path.join(path.dirname(resolveExecutionPolicyPath(env).path), CAPABILITIES_FILE);
+}
+
 /**
- * Install the approved policy file from the trusted branch, without a TTY. The ref is fixed to
- * refs/remotes/origin/<trusted branch>: no caller can choose another ref or remote. Install only when
- * every check passes; every other outcome is a DENY with a specific code and nothing is written.
- *
- * Approval means: the file is committed on that remote-tracking ref, which the Owner-approved merge
- * reached. Local branches, uncommitted files, local edits, and untracked or ignored copies are refused.
- * The installed bytes are the blob bytes of that ref.
- *
- * Trust limit (same as receipts and apply): whoever can write the local policy repo, its remote-tracking
- * refs, the environment or the trusted-source file can forge the approval. This is not a security
- * boundary against a local attacker with write access.
+ * Installed capabilities for check and status. state: "absent" (value undefined; the resolver then fails closed
+ * with RUNTIME_UNSUPPORTED), "valid" (value is the runtime input), or "invalid" (refused, with errors). Never throws.
  */
-export function installApprovedPolicy(env = process.env, { policyRepo, file } = {}) {
+export function readInstalledCapabilities(env = process.env) {
+  const file = installedCapabilitiesPath(env);
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if (error && error.code === "ENOENT") return { state: "absent", path: file, value: undefined, errors: [] };
+    return { state: "invalid", path: file, value: undefined, errors: ["unreadable: " + (error && error.code)] };
+  }
+  let value;
+  try { value = JSON.parse(text); } catch { return { state: "invalid", path: file, value: undefined, errors: ["not JSON"] }; }
+  const checked = validateRuntimeCapabilities(value);
+  if (!checked.valid) return { state: "invalid", path: file, value: undefined, errors: checked.errors };
+  return { state: "valid", path: file, value, errors: [] };
+}
+
+function readBytesOrNull(file) {
+  try {
+    return fs.readFileSync(file);
+  } catch (error) {
+    if (error && error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+// bytes === null removes the file (absent in the approved commit means no installed copy either).
+function applyCompanion(file, bytes) {
+  if (bytes === null) {
+    try { fs.unlinkSync(file); } catch (error) { if (error && error.code !== "ENOENT") throw error; }
+    return;
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  writeFileAtomic(file, bytes);
+}
+
+function cleanRelativePath(file) {
+  return !(path.isAbsolute(file) || file.includes("\\") || file.split("/").some(s => s === "" || s === "." || s === ".."));
+}
+
+function isMissing(file) {
+  try {
+    fs.lstatSync(file);
+    return false;
+  } catch (error) {
+    return Boolean(error && error.code === "ENOENT");
+  }
+}
+
+// One approved file read from the resolved commit (never from a moving ref): { bytes } | { absent: true } | { deny }.
+// Same rules for the policy and the capabilities file. allowAbsent is used only for the capabilities file: the file
+// must then be missing from the commit AND from the working copy. A working-copy-only file is still INSTALL_NOT_COMMITTED.
+function readApprovedFile(repoDir, commit, refName, file, { allowAbsent = false } = {}) {
+  const deny = (code, reason) => ({ deny: decision("DENY", code, [reason]) });
+  if (!cleanRelativePath(file)) return deny("INSTALL_SOURCE_INVALID", `${file} must be a clean relative path inside the policy repo`);
+  const entries = gitIn(repoDir, ["ls-tree", "-z", commit, "--", file]).buf.toString("utf8").split("\0").filter(Boolean);
+  const entry = entries
+    .map(line => { const m = /^(\d{6}) (\w+) ([0-9a-f]+)\t([\s\S]*)$/.exec(line); return m ? { mode: m[1], sha: m[3], path: m[4] } : null; })
+    .find(e => e !== null && e.path === file);
+  const abs = path.join(repoDir, file);
+  if (!entry) {
+    if (allowAbsent && isMissing(abs)) return { absent: true };
+    return deny("INSTALL_NOT_COMMITTED", `${file} is not committed on ${refName}`);
+  }
+  if (entry.mode !== "100644" && entry.mode !== "100755") return deny("INSTALL_SOURCE_INVALID", `${file} is not a regular file on the approved ref`);
+  const blob = gitIn(repoDir, ["cat-file", "blob", entry.sha]);
+  if (!blob.ok) return deny("INSTALL_SOURCE_INVALID", `${file} blob could not be read`);
+  let stat = null;
+  try { stat = fs.lstatSync(abs); } catch { stat = null; }
+  if (stat === null || !stat.isFile()) return deny("INSTALL_WORKTREE_MISMATCH", `${file} working copy is missing, a symlink, or not a regular file`);
+  if (!gitIn(repoDir, ["ls-files", "--error-unmatch", "--", file]).ok) {
+    return deny("INSTALL_WORKTREE_MISMATCH", `${file} working copy is not tracked by git (untracked or ignored)`);
+  }
+  const status = gitIn(repoDir, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--", file]);
+  if (!status.ok || status.buf.toString("utf8").trim() !== "") {
+    return deny("INSTALL_WORKTREE_MISMATCH", `${file} working copy has local changes`);
+  }
+  if (!fs.readFileSync(abs).equals(blob.buf)) return deny("INSTALL_WORKTREE_MISMATCH", `${file} working copy bytes differ from the approved blob`);
+  return { bytes: blob.buf };
+}
+
+/**
+ * Install the approved policy file (and the runtime capabilities file, RPL-395) from the trusted branch, without a TTY.
+ * The ref is fixed to refs/remotes/origin/<trusted branch>: no caller can choose another ref or remote. Both files are
+ * read from the same resolved commit and validated before anything is written; any refusal writes nothing.
+ *
+ * Approval means: the file is committed on that remote-tracking ref, which the Owner-approved merge reached. Local
+ * branches, uncommitted files, local edits, and untracked or ignored copies are refused. The installed bytes are the
+ * blob bytes of that commit. A capabilities file absent from both the commit and the working copy is not an error:
+ * the policy is installed alone, the result says capabilities: "absent", and any previously installed copy is removed.
+ *
+ * Trust limit (same as receipts and apply): whoever can write the local policy repo, its remote-tracking refs, the
+ * environment or the trusted-source file can forge the approval. This is not a security boundary against a local
+ * attacker with write access.
+ */
+export function installApprovedPolicy(env = process.env, { policyRepo, file, capabilitiesFile = CAPABILITIES_DEFAULT_REL } = {}) {
   const deny = (code, reason, extra = {}) => decision("DENY", code, [reason], extra);
-  if (!present(policyRepo) || !present(file)) {
+  if (!present(policyRepo) || !present(file) || !present(capabilitiesFile)) {
     return deny("INSTALL_SOURCE_INVALID", "policy repo and file are required");
   }
   const trusted = checkTrustedSource(env, { policyRepo });
   if (trusted.status !== "ALLOW") return trusted;
   const repoDir = path.resolve(policyRepo);
-
-  const segments = file.split("/");
-  if (path.isAbsolute(file) || file.includes("\\") || segments.some(s => s === "" || s === "." || s === "..")) {
-    return deny("INSTALL_SOURCE_INVALID", "file must be a clean relative path inside the policy repo");
+  if (!cleanRelativePath(file) || !cleanRelativePath(capabilitiesFile) || file === capabilitiesFile) {
+    return deny("INSTALL_SOURCE_INVALID", "file and capabilities-file must be different clean relative paths inside the policy repo");
   }
 
   // The trusted branch must have been fetched as its remote-tracking ref. The full ref name avoids any
@@ -889,32 +1025,9 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file } = 
     return deny("INSTALL_SOURCE_INVALID", `trusted branch ${trusted.branch} is not fetched as ${refName}`);
   }
 
-  // The file must be committed on the approved ref as a regular blob (not a symlink or tree).
-  const entries = gitIn(repoDir, ["ls-tree", "-z", refName, "--", file]).buf.toString("utf8").split("\0").filter(Boolean);
-  const entry = entries
-    .map(line => { const m = /^(\d{6}) (\w+) ([0-9a-f]+)\t([\s\S]*)$/.exec(line); return m ? { mode: m[1], sha: m[3], path: m[4] } : null; })
-    .find(e => e !== null && e.path === file);
-  if (!entry) return deny("INSTALL_NOT_COMMITTED", `file is not committed on ${refName}`);
-  if (entry.mode !== "100644" && entry.mode !== "100755") return deny("INSTALL_SOURCE_INVALID", "approved path is not a regular file on the approved ref");
-  const blob = gitIn(repoDir, ["cat-file", "blob", entry.sha]);
-  if (!blob.ok) return deny("INSTALL_SOURCE_INVALID", "approved blob could not be read");
-  const approvedBytes = blob.buf;
-
-  // The working copy must be the same bytes and must have no local change, staged, unstaged or untracked.
-  const abs = path.join(repoDir, file);
-  let stat = null;
-  try { stat = fs.lstatSync(abs); } catch { stat = null; }
-  if (stat === null || !stat.isFile()) return deny("INSTALL_WORKTREE_MISMATCH", "working copy is missing, a symlink, or not a regular file");
-  if (!gitIn(repoDir, ["ls-files", "--error-unmatch", "--", file]).ok) {
-    return deny("INSTALL_WORKTREE_MISMATCH", "working copy file is not tracked by git (untracked or ignored)");
-  }
-  const status = gitIn(repoDir, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--", file]);
-  if (!status.ok || status.buf.toString("utf8").trim() !== "") {
-    return deny("INSTALL_WORKTREE_MISMATCH", "working copy has local changes for this file");
-  }
-  if (!fs.readFileSync(abs).equals(approvedBytes)) {
-    return deny("INSTALL_WORKTREE_MISMATCH", `working copy bytes differ from ${refName}`);
-  }
+  const policyRead = readApprovedFile(repoDir, commit.text, refName, file);
+  if (policyRead.deny) return policyRead.deny;
+  const approvedBytes = policyRead.bytes;
 
   // Same validator and approval rule as apply. Drafts and unapproved files never install.
   const candidateText = approvedBytes.toString("utf8");
@@ -927,6 +1040,17 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file } = 
     return deny("POLICY_NOT_APPROVED", "approved_by and a parseable approved_at are required");
   }
 
+  // RPL-395: the capabilities file, same commit, same rules. Absent everywhere is a valid outcome (policy alone).
+  const capsRead = readApprovedFile(repoDir, commit.text, refName, capabilitiesFile, { allowAbsent: true });
+  if (capsRead.deny) return capsRead.deny;
+  const capsBytes = capsRead.absent ? null : capsRead.bytes;
+  if (capsBytes !== null) {
+    let caps = null;
+    try { caps = JSON.parse(capsBytes.toString("utf8")); } catch { return deny("RUNTIME_CAPABILITIES_INVALID", "approved capabilities file is not valid JSON"); }
+    const capsChecked = validateRuntimeCapabilities(caps);
+    if (!capsChecked.valid) return decision("DENY", "RUNTIME_CAPABILITIES_INVALID", capsChecked.errors);
+  }
+
   const source = {
     remote: "origin",
     remote_url: trusted.remote_url,
@@ -936,11 +1060,32 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file } = 
     kind: trusted.kind,
   };
 
-  // Idempotent no-op: the identical file is already the active policy (every cloud session start).
   const target = resolveExecutionPolicyPath(env).path;
   const activePath = fs.existsSync(target) ? fs.realpathSync(target) : target;
-  if (fs.existsSync(activePath) && fs.readFileSync(activePath).equals(approvedBytes)) {
-    return decision("ALLOW", "ALREADY_INSTALLED", [], { to_version: policy.policy_version, path: activePath, source, approved_by: policy.approved_by });
+  const capsPath = path.join(path.dirname(target), CAPABILITIES_FILE);
+  let capsCurrent = null;
+  try {
+    capsCurrent = readBytesOrNull(capsPath);
+  } catch {
+    return deny("INSTALL_SOURCE_INVALID", "installed capabilities file is unreadable; repair it manually");
+  }
+  const capsSame = capsBytes === null ? capsCurrent === null : (capsCurrent !== null && capsCurrent.equals(capsBytes));
+  const capsState = capsBytes === null ? "absent" : (capsSame ? "already_installed" : "installed");
+  const withCaps = fields => decision("ALLOW", fields.code, [], {
+    ...fields.body, source, approved_by: policy.approved_by, capabilities: capsState,
+    ...(capsBytes === null && capsCurrent !== null ? { capabilities_removed: true } : {}),
+  });
+
+  // Idempotent no-op: the identical policy and capabilities are already installed (every cloud session start).
+  const policyInstalled = fs.existsSync(activePath) && fs.readFileSync(activePath).equals(approvedBytes);
+  if (policyInstalled && capsSame) {
+    return withCaps({ code: "ALREADY_INSTALLED", body: { to_version: policy.policy_version, path: activePath } });
+  }
+  // The policy is already the approved one but the capabilities changed: replace only the capabilities file.
+  // No policy archive is made because the policy did not change.
+  if (policyInstalled) {
+    applyCompanion(capsPath, capsBytes);
+    return withCaps({ code: "INSTALLED", body: { to_version: policy.policy_version, path: activePath } });
   }
 
   const outcome = replaceActivePolicy(env, {
@@ -949,8 +1094,10 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file } = 
     confirm: () => true,
     successCode: "INSTALLED",
     declineCode: "APPLY_NOT_CONFIRMED",
+    companion: { path: capsPath, bytes: capsBytes },
   });
-  return { ...outcome, source, approved_by: policy.approved_by };
+  if (outcome.status !== "ALLOW") return { ...outcome, source, approved_by: policy.approved_by };
+  return withCaps({ code: outcome.code, body: outcome });
 }
 
 /**

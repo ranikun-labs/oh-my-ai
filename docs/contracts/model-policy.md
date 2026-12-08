@@ -322,7 +322,7 @@ Tests: FX-MP-032 to FX-MP-053 in `scripts/test-model-policy.mjs` (fixture git re
 
 **Decision code.** `RUNTIME_CAPABILITIES_INVALID` (DENY) is returned only by `check` when the installed file is present and fails the schema. It is not part of `resolveModelSelection`.
 
-Tests: FX-MP-054 to FX-MP-06x in `scripts/test-model-policy.mjs`.
+Tests: FX-MP-054 to FX-MP-067 in `scripts/test-model-policy.mjs`. The install refusals use the codes in the list above, plus `RUNTIME_CAPABILITIES_INVALID` for a committed capabilities file that fails the schema (nothing is written). When the policy is already installed and only the capabilities changed, only the capabilities file is replaced (no archive). When a capabilities removal happens, the result carries `capabilities_removed: true`.
 
 ## 신모델 대응 절차 (new model onboarding)
 

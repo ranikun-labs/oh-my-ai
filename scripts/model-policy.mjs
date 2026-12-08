@@ -9,7 +9,8 @@
 //   model-policy.mjs rollback
 //   model-policy.mjs trust-source --repo-url URL --branch B          (TTY-confirmed; registers the trusted policy source, RPL-414)
 //   model-policy.mjs trusted-source --policy-repo DIR [--field NAME] (prints the trusted branch when origin matches, RPL-414)
-//   model-policy.mjs install-approved --policy-repo DIR --file REL_PATH   (non-interactive; source = trusted source only, RPL-414)
+//   model-policy.mjs install-approved --policy-repo DIR --file REL_PATH [--capabilities-file REL] (non-interactive; source = trusted source only, RPL-414; capabilities RPL-395)
+// check without --runtime-capabilities reads the installed runtime-capabilities.json (RPL-395); absent -> RUNTIME_UNSUPPORTED.
 // Path rules (docs/contracts/model-policy.md):
 //   validate / diff / check  -> OH_MY_AI_MODEL_POLICY if set, else the default location (dry, never execution)
 //   status / apply / rollback -> execution location (default; override only if the active file sets allow_path_override)
@@ -18,10 +19,10 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   applyPolicy, describeActivePolicy, diffPolicies, readPolicyFile, resolveDryPolicy, resolveDryPolicyPath,
-  installApprovedPolicy, resolveModelSelection, rollbackPolicy, checkTrustedSource, trustSource,
+  installApprovedPolicy, resolveModelSelection, rollbackPolicy, checkTrustedSource, trustSource, readInstalledCapabilities,
 } from "./lib/model-policy.mjs";
 
-const USAGE = "usage: model-policy.mjs status [--show-approver] | validate [FILE] [--runtime-capabilities F] | check --role R --model M --effort E --mode X [--provider P] [--runtime-capabilities F] | diff CANDIDATE | apply CANDIDATE | rollback | install-approved --policy-repo DIR --file REL_PATH | trust-source --repo-url URL --branch B | trusted-source --policy-repo DIR [--field NAME]";
+const USAGE = "usage: model-policy.mjs status [--show-approver] | validate [FILE] [--runtime-capabilities F] | check --role R --model M --effort E --mode X [--provider P] [--runtime-capabilities F] | diff CANDIDATE | apply CANDIDATE | rollback | install-approved --policy-repo DIR --file REL_PATH [--capabilities-file REL] | trust-source --repo-url URL --branch B | trusted-source --policy-repo DIR [--field NAME]";
 
 const BOOLEAN_FLAGS = new Set(["show-approver"]);
 
@@ -106,11 +107,21 @@ function runCheck(flags, env) {
   }
   const runtime = loadRuntimeCapabilities(flags["runtime-capabilities"]);
   if (runtime.error) { process.stderr.write(runtime.error + "\n"); return 2; }
+  let runtimeValue = runtime.value;
+  if (flags["runtime-capabilities"] === undefined) {
+    // RPL-395: no explicit file -> the installed capabilities. Absent stays undefined (fail-closed RUNTIME_UNSUPPORTED).
+    const installed = readInstalledCapabilities(env);
+    if (installed.state === "invalid") {
+      print({ status: "DENY", code: "RUNTIME_CAPABILITIES_INVALID", reasons: installed.errors, capabilities_path: installed.path });
+      return 1;
+    }
+    runtimeValue = installed.value;
+  }
   const verdict = resolveModelSelection({
     policy: read.policy ?? undefined,
     role: flags.role,
     requested: { provider, model: flags.model, effort: flags.effort, mode: flags.mode },
-    runtimeCapabilities: runtime.value,
+    runtimeCapabilities: runtimeValue,
   });
   if (verdict.status !== "ALLOW" && read.status !== "VALID") verdict.reasons = [...read.errors, ...verdict.reasons];
   // Provenance: a dry check is never execution approval. dry_run marks an override result explicitly.
@@ -142,7 +153,9 @@ function main(argv, env = process.env) {
   const { positional, flags } = parsed;
   if (command === "status") {
     const summary = describeActivePolicy(env, { showApprover: flags["show-approver"] === true });
-    print(summary);
+    const installed = readInstalledCapabilities(env);
+    // The capabilities value is not printed; only its state and path (RPL-395).
+    print({ ...summary, runtime_capabilities: { state: installed.state, path: installed.path, errors: installed.errors } });
     return summary.status === "VALID" ? 0 : 1;
   }
   if (command === "validate") return runValidate(positional, flags, env);
@@ -156,11 +169,15 @@ function main(argv, env = process.env) {
   }
   if (command === "install-approved") {
     // Non-interactive by design: no TTY gate. The approval is the committed file on the trusted branch.
-    if (!flags["policy-repo"] || !flags.file || !onlyFlags(flags, ["policy-repo", "file"])) {
+    if (!flags["policy-repo"] || !flags.file || !onlyFlags(flags, ["policy-repo", "file", "capabilities-file"])) {
       process.stderr.write(USAGE + "\n");
       return 2;
     }
-    const outcome = installApprovedPolicy(env, { policyRepo: flags["policy-repo"], file: flags.file });
+    const outcome = installApprovedPolicy(env, {
+      policyRepo: flags["policy-repo"],
+      file: flags.file,
+      capabilitiesFile: flags["capabilities-file"],
+    });
     print(outcome);
     return outcome.status === "ALLOW" ? 0 : 1;
   }
