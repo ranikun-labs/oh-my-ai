@@ -1,13 +1,18 @@
 // RPL-357 3단계: knowledge_resolve 서버 도구 테스트 (node:test). 네트워크 없이 가짜 GitHub 픽스처만 쓴다.
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { beforeEach, describe, test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createMcpServer, buildTools } from "../src/app.mjs";
 import {
   MAX_RESULTS, loadKnowledgeRepos, outputErrors, runKnowledgeResolve, summaryLine, validateToolInput,
 } from "../src/tools/knowledge-resolve.mjs";
+import { DEFAULT_TOTAL_BUDGET_MS } from "../../scripts/lib/knowledge-github.mjs";
 import { buildRepoFixture, fakeGithub } from "./fixtures/fake-github.mjs";
+import { clearGithubSnapshotCache } from "../../scripts/lib/knowledge-github.mjs";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const REPOS = [
   { id: "docs-a", remote: "https://github.com/acme/docs-a", branch: "main" },
@@ -26,6 +31,45 @@ async function run(args, { repoFixtures, faults, env = {}, repos = REPOS } = {})
   const out = await runKnowledgeResolve(args, { repos, env, fetchImpl: gh.fetchImpl, readOptions: { timeoutMs: 200 } });
   return { out, record: gh.record };
 }
+
+beforeEach(() => clearGithubSnapshotCache());
+
+describe("호출 예산과 캐시 (람다 제한시간)", () => {
+  test("전체 예산을 다 쓴 레포는 timeout으로 남고, 응답은 그대로 돌아온다", async () => {
+    const { out } = await run({ topic: "retriever" }, {
+      repoFixtures: { "acme/docs-a": fixtureA(), "acme/docs-b": fixtureB() },
+      faults: {},
+    });
+    assert.equal(out.coverage["docs-a"].state, "ok");
+    const zero = await runKnowledgeResolve({ topic: "retriever" }, {
+      repos: REPOS, env: {}, fetchImpl: fakeGithub({ "acme/docs-a": fixtureA(), "acme/docs-b": fixtureB() }).fetchImpl,
+      readOptions: { totalBudgetMs: 0 },
+    });
+    assert.equal(zero.coverage["docs-a"].reason, "timeout");
+    assert.equal(zero.coverage["docs-b"].reason, "timeout");
+    assert.equal(zero.results.length, 0);
+    assert.equal(zero.counts.warnings, 2);
+    assert.deepEqual(outputErrors(zero), []);
+  });
+
+  test("같은 커밋으로 두 번 부르면 두 번째는 레포당 ref 조회 한 번만 한다", async () => {
+    const repoFixtures = { "acme/docs-a": fixtureA(), "acme/docs-b": fixtureB() };
+    const gh = fakeGithub(repoFixtures);
+    const args = { topic: "retriever", repos: ["docs-a"] };
+    await runKnowledgeResolve(args, { repos: REPOS, env: {}, fetchImpl: gh.fetchImpl, readOptions: {} });
+    const n1 = gh.record.length;
+    const second = await runKnowledgeResolve(args, { repos: REPOS, env: {}, fetchImpl: gh.fetchImpl, readOptions: {} });
+    assert.equal(gh.record.length - n1, 1);
+    assert.equal(second.coverage["docs-a"].state, "ok");
+    assert.equal(second.results.some(r => r.id === "ADR-0001"), true);
+  });
+
+  test("기본 전체 예산은 람다 FUNCTION_TIMEOUT 안에 있다(스크립트에서 읽어 비교)", () => {
+    const script = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "deploy", "lambda-pilot.sh"), "utf8");
+    const limit = Number(/^FUNCTION_TIMEOUT=(\d+)/m.exec(script)[1]) * 1000;
+    assert.ok(DEFAULT_TOTAL_BUDGET_MS < limit);
+  });
+});
 
 describe("입력 검사", () => {
   const ok = args => validateToolInput(args, { allowedRepoIds: ALLOWED });

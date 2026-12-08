@@ -2,10 +2,11 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { describe, test } from "node:test";
+import { beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  GithubReadError, compileGitignore, isGitignored, parseGithubRemote, readGithubSnapshot,
+  DEFAULT_MAX_REQUESTS, DEFAULT_TIMEOUT_MS, DEFAULT_TOTAL_BUDGET_MS, GithubReadError, clearGithubSnapshotCache,
+  compileGitignore, githubSnapshotCacheStats, isGitignored, parseGithubRemote, readGithubSnapshot,
 } from "../../scripts/lib/knowledge-github.mjs";
 import { MANIFEST_FILE } from "../../scripts/lib/knowledge-core.mjs";
 import { buildRepoFixture, fakeGithub } from "./fixtures/fake-github.mjs";
@@ -16,6 +17,9 @@ const BASE_FILES = {
   "README.md": "# docs\n",
   "adr/ADR-0001-x.md": "---\nid: ADR-0001\nstatus: accepted\n---\n# ADR-0001 x\n",
 };
+
+// 캐시는 모듈 범위라 테스트마다 비운다(같은 픽스처 SHA가 다른 테스트의 결과를 가리지 않도록).
+beforeEach(() => clearGithubSnapshotCache());
 
 async function expectFail(promise, reason) {
   await assert.rejects(promise, err => {
@@ -129,6 +133,20 @@ describe("실패 모드 (fail-closed)", () => {
     await expectFail(readGithubSnapshot(SPEC, { fetchImpl: gh.fetchImpl }), "too_large");
   });
 
+  test("크기를 모르는 .md 항목은 0으로 세지 않고 too_large (fail-closed)", async () => {
+    const fx = repoWith();
+    const entry = fx.tree.find(t => t.path === "README.md");
+    delete entry.size;
+    const gh = fakeGithub({ "acme/docs-a": fx });
+    await expectFail(readGithubSnapshot(SPEC, { fetchImpl: gh.fetchImpl }), "too_large");
+  });
+
+  test("호출당 GET 상한을 넘으면 too_large, 그 이상 GET은 보내지 않는다", async () => {
+    const gh = fakeGithub({ "acme/docs-a": repoWith() });
+    await expectFail(readGithubSnapshot(SPEC, { fetchImpl: gh.fetchImpl, maxRequests: 3 }), "too_large");
+    assert.equal(gh.record.length, 3);
+  });
+
   test("GitHub가 아닌 remote는 unsupported_remote (구조 오류, 요청 없음)", async () => {
     const gh = fakeGithub({});
     await expectFail(readGithubSnapshot({ ...SPEC, remote: "https://example.com/a/b" }, { fetchImpl: gh.fetchImpl }), "unsupported_remote");
@@ -194,7 +212,61 @@ describe("토큰·호출 제한", () => {
   });
 });
 
+describe("캐시와 호출 수 (같은 SHA)", () => {
+  test("같은 SHA 두 번째 호출은 ref 조회 1회만 하고 트리·blob은 다시 받지 않는다", async () => {
+    const fx = repoWith();
+    const gh = fakeGithub({ "acme/docs-a": fx });
+    const first = await readGithubSnapshot(SPEC, { fetchImpl: gh.fetchImpl });
+    const n1 = gh.record.length;
+    const second = await readGithubSnapshot(SPEC, { fetchImpl: gh.fetchImpl });
+    const later = gh.record.slice(n1);
+    assert.equal(first.cached, false);
+    assert.equal(second.cached, true);
+    assert.equal(second.sha, first.sha);
+    assert.equal(later.length, 1, `두 번째 호출 GET 수: ${later.length}`);
+    assert.ok(later[0].url.includes("/git/ref/heads/main"));
+    assert.equal(second.source.readFile("adr/ADR-0001-x.md"), BASE_FILES["adr/ADR-0001-x.md"]);
+    assert.ok(githubSnapshotCacheStats().entries >= 1);
+  });
+
+  test("커밋 SHA가 바뀌면 캐시를 쓰지 않고 다시 읽는다", async () => {
+    const gh1 = fakeGithub({ "acme/docs-a": repoWith() });
+    await readGithubSnapshot(SPEC, { fetchImpl: gh1.fetchImpl });
+    const gh2 = fakeGithub({ "acme/docs-a": repoWith({ branch: "main", files: { ...BASE_FILES, "README.md": "# changed\n" } }) });
+    const r = await readGithubSnapshot(SPEC, { fetchImpl: gh2.fetchImpl });
+    assert.equal(r.cached, false);
+    assert.ok(gh2.record.some(x => x.url.includes("/git/trees/")));
+  });
+
+  test("토큰 범위가 다르면 캐시를 공유하지 않는다", async () => {
+    const gh = fakeGithub({ "acme/docs-a": repoWith() });
+    await readGithubSnapshot(SPEC, { fetchImpl: gh.fetchImpl, token: "tok-one-aaaaaaaa" });
+    const n1 = gh.record.length;
+    const r = await readGithubSnapshot(SPEC, { fetchImpl: gh.fetchImpl, token: "tok-two-bbbbbbbb" });
+    assert.equal(r.cached, false);
+    assert.ok(gh.record.length - n1 > 1);
+  });
+});
+
+describe("기본 예산 (람다 제한시간 안에 들어가야 한다)", () => {
+  test("요청별 시간과 호출 전체 예산이 람다 FUNCTION_TIMEOUT 보다 작다", () => {
+    const script = fs.readFileSync(path.resolve(here, "..", "deploy", "lambda-pilot.sh"), "utf8");
+    const m = /^FUNCTION_TIMEOUT=(\d+)/m.exec(script);
+    assert.ok(m, "FUNCTION_TIMEOUT 을 스크립트에서 읽지 못했다");
+    const limitMs = Number(m[1]) * 1000;
+    assert.ok(DEFAULT_TOTAL_BUDGET_MS < limitMs, `예산 ${DEFAULT_TOTAL_BUDGET_MS} >= 제한 ${limitMs}`);
+    assert.ok(DEFAULT_TIMEOUT_MS < DEFAULT_TOTAL_BUDGET_MS);
+    assert.ok(DEFAULT_MAX_REQUESTS >= 141, "4개 레포 콜드 호출(실측 141회)이 상한에 걸린다");
+  });
+});
+
 describe("원격 주소 파싱", () => {
+  test("'.'·'..' 이름은 거부한다", () => {
+    assert.equal(parseGithubRemote("https://github.com/../docs"), null);
+    assert.equal(parseGithubRemote("https://github.com/acme/."), null);
+    assert.equal(parseGithubRemote("https://github.com/acme/.."), null);
+  });
+
   test("github.com owner/repo만 받는다", () => {
     assert.deepEqual(parseGithubRemote("https://github.com/acme/docs-a.git"), { owner: "acme", repo: "docs-a" });
     assert.equal(parseGithubRemote("git@github.com:acme/docs-a.git"), null);
