@@ -28,6 +28,7 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
 4. 결과 수신: 결과가 2개 이상이면 `batch-report`(final)로 한 장에 종합한다. 1개면 F1 형식으로 보고한다. Reviewer가 낸 판정·위험 등급·Finding·미확인 항목을 바꾸지 않는다.
 5. Finding 처리: Finding은 같은 Writer에게 돌려보낸다. Reviewer는 고치지 않는다. 수정 후 HEAD가 바뀌면 바뀐 범위만 Delta로 1회 디스패치한다.
 6. merge: 판단은 `harness.md` 저위험 병합 절과 `dev-main-flow` 계약에 맡긴다. 이 Skill의 결과는 입력일 뿐 병합 권한이 아니다.
+7. 영수증 기록(RPL-366): 변경 등급(low/standard/gate)의 최소 모델·강도는 `config/review-policy.json`이 정본이다. 그 기준을 맞춘 `independent-reviewer`로 검수한 뒤 결과를 `node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <HEAD> --verdict <V> --grade <g> --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id>`로 기록한다. 병합 시 `pr-finish`와 PreToolUse 훅이 이 영수증을 확인하며, 영수증이 없거나 맞지 않으면 병합을 막는다. 영수증은 로컬 파일이라 서명이 없다(깜빡 방지 장치, 보안 경계 아님). 개인 모델 정책이 더 높은 기준을 주면 그쪽이 우선한다.
 
 ## 검수 프롬프트 필수 요소
 템플릿에 이미 들어 있으며, 빠뜨리면 디스패치하지 않는다.

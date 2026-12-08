@@ -1,0 +1,190 @@
+// RPL-366: 독립 검수 영수증(review receipt) 기록·검증 모듈.
+// 병합 직전에 "등급에 맞는 독립 검수를 같은 HEAD에서 받았다"는 기록이 있는지 확인한다.
+//
+// 한계(정직하게): 영수증은 사용자 로컬 파일이라 서명이 없다. 같은 머신의 AI가 위조할 수 있다.
+// 보안 경계가 아니라 "깜빡 방지" 장치다. 기본 거부(fail-closed) 방향으로만 판정한다.
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { resolveUserLocalStateRoot } from "./user-local-state.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+export const DEFAULT_POLICY_PATH = path.resolve(HERE, "..", "..", "config", "review-policy.json");
+export const RECEIPT_DIRECTORY = "review-receipts";
+export const REQUIRED_VERDICT = "MERGE_READY";
+
+const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const SHA_RE = /^[0-9a-f]{40}$/;
+const FINDING_FIELDS = ["blocker", "major", "minor"];
+
+// 거부 사유 코드 → pr-finish stopped_reason 으로 그대로 쓴다.
+export const RECEIPT_REASON = {
+  missing: "review_receipt_missing",
+  invalid: "review_receipt_invalid",
+  mismatch: "review_receipt_mismatch",
+  rejected: "review_receipt_rejected",
+  insufficient: "review_receipt_insufficient",
+  policy: "review_receipt_policy_invalid",
+};
+
+export class ReceiptError extends Error {
+  constructor(reason, message) {
+    super(message);
+    this.reason = reason;
+  }
+}
+
+export function loadReviewPolicy(policyPath = DEFAULT_POLICY_PATH) {
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(policyPath, "utf8"));
+  } catch (e) {
+    throw new ReceiptError(RECEIPT_REASON.policy, `검수 등급 정책 파일을 읽지 못했습니다: ${e.message}`);
+  }
+  const ok =
+    Array.isArray(raw?.model_order) && raw.model_order.length > 0 &&
+    Array.isArray(raw?.effort_order) && raw.effort_order.length > 0 &&
+    raw.grades && typeof raw.grades === "object" &&
+    ["low", "standard", "gate"].every((g) => raw.grades[g] && typeof raw.grades[g] === "object");
+  if (!ok) throw new ReceiptError(RECEIPT_REASON.policy, "검수 등급 정책 파일 형식이 맞지 않습니다");
+  return raw;
+}
+
+// 모델 이름(예: "opus", "claude-opus-4")에서 계열을 찾아 서열 번호를 돌려준다. 못 찾으면 -1.
+export function modelRank(policy, model) {
+  if (typeof model !== "string") return -1;
+  const lower = model.toLowerCase();
+  return policy.model_order.findIndex((family) => new RegExp(`(^|[^a-z])${family}([^a-z]|$)`).test(lower));
+}
+
+export function effortRank(policy, effort) {
+  if (typeof effort !== "string") return -1;
+  return policy.effort_order.indexOf(effort.toLowerCase());
+}
+
+export function receiptRoot(env = process.env) {
+  return path.join(resolveUserLocalStateRoot({ env }), RECEIPT_DIRECTORY);
+}
+
+export function receiptFilePath(root, repo, pr) {
+  if (typeof repo !== "string" || !REPO_RE.test(repo)) throw new ReceiptError(RECEIPT_REASON.invalid, "repo 형식이 맞지 않습니다");
+  if (!Number.isInteger(pr) || pr < 1) throw new ReceiptError(RECEIPT_REASON.invalid, "pr 번호가 맞지 않습니다");
+  const [owner, name] = repo.split("/");
+  return path.join(root, owner, name, `pr-${pr}.json`);
+}
+
+const isCount = (v) => Number.isInteger(v) && v >= 0;
+
+// 저장 형식 검사. 문제가 있으면 사유 문자열, 없으면 null.
+export function receiptShapeProblem(r) {
+  if (!r || typeof r !== "object" || Array.isArray(r)) return "객체가 아닙니다";
+  if (typeof r.repo !== "string" || !REPO_RE.test(r.repo)) return "repo 누락 또는 형식 오류";
+  if (!Number.isInteger(r.pr) || r.pr < 1) return "pr 누락 또는 형식 오류";
+  if (typeof r.head_sha !== "string" || !SHA_RE.test(r.head_sha)) return "head_sha는 40자리 소문자 hex여야 합니다";
+  if (typeof r.verdict !== "string") return "verdict 누락";
+  if (!["low", "standard", "gate"].includes(r.grade)) return "grade는 low|standard|gate 중 하나여야 합니다";
+  if (typeof r.reviewer_model !== "string" || r.reviewer_model === "") return "reviewer_model 누락";
+  if (typeof r.reviewer_effort !== "string" || r.reviewer_effort === "") return "reviewer_effort 누락";
+  if (!Number.isInteger(r.round) || r.round < 1) return "round는 1 이상의 정수여야 합니다";
+  if (!r.findings || typeof r.findings !== "object") return "findings 누락";
+  for (const k of FINDING_FIELDS) if (!isCount(r.findings[k])) return `findings.${k}는 0 이상의 정수여야 합니다`;
+  if (typeof r.recorded_at !== "string" || Number.isNaN(Date.parse(r.recorded_at))) return "recorded_at 형식 오류";
+  return null;
+}
+
+// 영수증 판정. 통과면 { ok: true }, 아니면 { ok: false, reason, message }.
+// 순서: 형식 → 대상 일치(repo·PR·HEAD) → 판정·지적 → 등급 최소치 → 검수자 독립성.
+export function checkReceipt(receipt, expect, policy) {
+  const fail = (reason, message) => ({ ok: false, reason, message });
+  const shape = receiptShapeProblem(receipt);
+  if (shape) return fail(RECEIPT_REASON.invalid, `영수증 형식 오류: ${shape}`);
+  if (receipt.repo !== expect.repo || receipt.pr !== expect.pr) {
+    return fail(RECEIPT_REASON.mismatch, `영수증 대상 불일치: ${receipt.repo}#${receipt.pr} / 요청 ${expect.repo}#${expect.pr}`);
+  }
+  if (receipt.head_sha !== expect.sha) {
+    return fail(RECEIPT_REASON.mismatch, `검수 HEAD 불일치: 영수증 ${receipt.head_sha} / 병합 요청 ${expect.sha}`);
+  }
+  if (receipt.verdict !== REQUIRED_VERDICT) {
+    return fail(RECEIPT_REASON.rejected, `검수 판정이 ${REQUIRED_VERDICT}가 아닙니다: ${receipt.verdict}`);
+  }
+  if (receipt.findings.blocker > 0 || receipt.findings.major > 0) {
+    return fail(RECEIPT_REASON.rejected, `BLOCKER ${receipt.findings.blocker}건, MAJOR ${receipt.findings.major}건이 남아 있습니다`);
+  }
+  const rule = policy.grades[receipt.grade];
+  const modelRankNow = modelRank(policy, receipt.reviewer_model);
+  const minModelRank = policy.model_order.indexOf(rule.min_model);
+  if (modelRankNow < 0) {
+    return fail(RECEIPT_REASON.insufficient, `검수 모델을 등급 서열에서 찾지 못했습니다: ${receipt.reviewer_model}`);
+  }
+  if (modelRankNow < minModelRank) {
+    return fail(RECEIPT_REASON.insufficient, `${receipt.grade} 등급은 ${rule.min_model} 이상이 필요합니다(검수 모델 ${receipt.reviewer_model})`);
+  }
+  const effortNow = effortRank(policy, receipt.reviewer_effort);
+  if (effortNow < 0) {
+    return fail(RECEIPT_REASON.insufficient, `검수 강도를 등급 서열에서 찾지 못했습니다: ${receipt.reviewer_effort}`);
+  }
+  if (rule.min_effort !== null && effortNow < policy.effort_order.indexOf(rule.min_effort)) {
+    return fail(RECEIPT_REASON.insufficient, `${receipt.grade} 등급은 강도 ${rule.min_effort} 이상이 필요합니다(검수 강도 ${receipt.reviewer_effort})`);
+  }
+  if (typeof receipt.reviewer_id !== "string" || receipt.reviewer_id === "") {
+    return fail(RECEIPT_REASON.rejected, "reviewer_id가 없어 독립 검수인지 확인할 수 없습니다");
+  }
+  if (typeof receipt.writer_id !== "string" || receipt.writer_id === "") {
+    return fail(RECEIPT_REASON.rejected, "writer_id가 없어 독립 검수인지 확인할 수 없습니다");
+  }
+  if (receipt.reviewer_id === receipt.writer_id) {
+    return fail(RECEIPT_REASON.rejected, "검수자와 작성자가 같아 독립 검수로 인정하지 않습니다");
+  }
+  return { ok: true };
+}
+
+// 병합 직전 검증의 단일 진입점. 파일 읽기만 하며 네트워크를 쓰지 않는다.
+export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, root }) {
+  let policy;
+  try {
+    policy = loadReviewPolicy(policyPath);
+  } catch (e) {
+    return { ok: false, stopped_reason: e.reason ?? RECEIPT_REASON.policy, message: e.message };
+  }
+  let file;
+  try {
+    file = receiptFilePath(root ?? receiptRoot(env), repo, pr);
+  } catch (e) {
+    return { ok: false, stopped_reason: RECEIPT_REASON.invalid, message: e.message };
+  }
+  let text;
+  try {
+    const st = fs.lstatSync(file);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return { ok: false, stopped_reason: RECEIPT_REASON.invalid, message: "영수증 경로가 일반 파일이 아닙니다" };
+    }
+    text = fs.readFileSync(file, "utf8");
+  } catch (e) {
+    if (e.code === "ENOENT") {
+      return { ok: false, stopped_reason: RECEIPT_REASON.missing, message: `검수 영수증이 없습니다(PR #${pr}, HEAD ${sha.slice(0, 12)}). 등급에 맞는 독립 검수를 받고 record 하세요` };
+    }
+    return { ok: false, stopped_reason: RECEIPT_REASON.invalid, message: `영수증을 읽지 못했습니다: ${e.code ?? e.message}` };
+  }
+  let receipt;
+  try {
+    receipt = JSON.parse(text);
+  } catch {
+    return { ok: false, stopped_reason: RECEIPT_REASON.invalid, message: "영수증 JSON이 깨졌습니다" };
+  }
+  const result = checkReceipt(receipt, { repo, pr, sha }, policy);
+  if (!result.ok) return { ok: false, stopped_reason: result.reason, message: result.message };
+  return { ok: true, receipt };
+}
+
+// 영수증 기록. 형식이 맞으면 원자적으로 쓴다(임시 파일 → rename). 판정 통과 여부는 저장과 무관하다.
+export function writeReviewReceipt(receipt, { root }) {
+  const shape = receiptShapeProblem(receipt);
+  if (shape) throw new ReceiptError(RECEIPT_REASON.invalid, `영수증 형식 오류: ${shape}`);
+  const file = receiptFilePath(root, receipt.repo, receipt.pr);
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+  fs.renameSync(tmp, file);
+  return file;
+}
