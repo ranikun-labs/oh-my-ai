@@ -24,11 +24,12 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
 ## Main 절차
 1. HEAD 고정: `gh api repos/<owner>/<repo>/pulls/<n>`로 `head.sha`(전체 SHA)와 `base.sha`·`base.ref`를 읽고, `gh api repos/<owner>/<repo>/commits/<sha>/check-runs`로 CI를 읽는다. Writer가 보고한 SHA와 다르면 디스패치하지 않고 BLOCKED로 보고한다.
 2. 프롬프트 작성: `references/review-prompt-template.md`의 첫 검수 또는 Delta 템플릿에 자리표시자를 채운다. 건네기 전 `senior` Prompt Preflight를 1회 실행하고 `Preflight: senior 1회 완료` 줄을 남긴다.
-3. 디스패치: `independent-reviewer` 에이전트를 백그라운드로 띄운다. PR이 여러 개면 PR당 1개씩 병렬로 띄운다. 같은 HEAD에 대해 중복 디스패치하지 않는다.
-4. 결과 수신: 결과가 2개 이상이면 `batch-report`(final)로 한 장에 종합한다. 1개면 F1 형식으로 보고한다. Reviewer가 낸 판정·위험 등급·Finding·미확인 항목을 바꾸지 않는다.
-5. Finding 처리: Finding은 같은 Writer에게 돌려보낸다. Reviewer는 고치지 않는다. 수정 후 HEAD가 바뀌면 바뀐 범위만 Delta로 1회 디스패치한다.
-6. merge: 판단은 `harness.md` 저위험 병합 절과 `dev-main-flow` 계약에 맡긴다. 이 Skill의 결과는 입력일 뿐 병합 권한이 아니다.
-7. 영수증 기록(RPL-366): 변경 등급(low/standard/gate)의 최소 모델·강도는 `config/review-policy.json`이 정본이다. 그 기준을 맞춘 `independent-reviewer`로 검수한 뒤 결과를 `node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <HEAD> --verdict <V> --grade <g> --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id>`로 기록한다. 병합 시 `pr-finish`와 PreToolUse 훅이 이 영수증을 확인하며, 영수증이 없거나 맞지 않으면 병합을 막는다. 영수증은 로컬 파일이라 서명이 없다(깜빡 방지 장치, 보안 경계 아님). 개인 모델 정책이 더 높은 기준을 주면 그쪽이 우선한다.
+3. 등급과 모델 지정: 디스패치 전에 Main이 잠정 등급(low/standard/gate, `harness.md` 위험도별 검수 깊이 기준)을 정한다. 그 등급의 `default_model`·`default_effort`(`config/review-policy.json`)를 `independent-reviewer` 호출의 model·effort로 그대로 넘긴다. 기본값보다 높은 값은 위험 사유를 기록할 때만 쓴다. Reviewer는 등급을 올릴 수만 있고, 올리면 그 등급 기본값으로 다시 검수한다.
+4. 디스패치: `independent-reviewer` 에이전트를 백그라운드로 띄운다. PR이 여러 개면 PR당 1개씩 병렬로 띄운다. 같은 HEAD에 대해 중복 디스패치하지 않는다.
+5. 결과 수신: 결과가 2개 이상이면 `batch-report`(final)로 한 장에 종합한다. 1개면 F1 형식으로 보고한다. Reviewer가 낸 판정·위험 등급·Finding·미확인 항목을 바꾸지 않는다.
+6. Finding 처리: Finding은 같은 Writer에게 돌려보낸다. Reviewer는 고치지 않는다. 수정 후 HEAD가 바뀌면 바뀐 범위만 Delta로 1회 디스패치한다.
+7. merge: 판단은 `harness.md` 저위험 병합 절과 `dev-main-flow` 계약에 맡긴다. 이 Skill의 결과는 입력일 뿐 병합 권한이 아니다.
+8. 영수증 기록(RPL-366): 변경 등급(low/standard/gate)의 최소 모델·강도는 `config/review-policy.json`이 정본이다. 그 기준을 맞춘 `independent-reviewer`로 검수한 뒤 결과를 `node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <HEAD> --verdict <V> --grade <g> --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id>`로 기록한다. 병합 시 `pr-finish`와 PreToolUse 훅이 이 영수증을 확인하며, 영수증이 없거나 맞지 않으면 병합을 막는다. 영수증은 로컬 파일이라 서명이 없다(깜빡 방지 장치, 보안 경계 아님). 개인 모델 정책이 더 높은 기준을 주면 그쪽이 우선한다.
 
 ## 검수 프롬프트 필수 요소
 템플릿에 이미 들어 있으며, 빠뜨리면 디스패치하지 않는다.
@@ -60,4 +61,4 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
 - heredoc 본문 한 줄이 `gh pr merge`로 시작하면 명령으로 오인돼 차단된다(알려진 오탐).
 - 읽기 전용은 지시 수준의 통제다. Reviewer는 git fetch와 gh api GET을 위해 Bash가 필요해서 도구 목록만으로 쓰기를 막을 수 없다. `disallowedTools`로 Write·Edit·NotebookEdit를 막고, Bash를 통한 쓰기 금지는 에이전트 지시와 이 Skill의 프롬프트에 의존한다.
 - 영수증 병합 훅(RPL-366)은 Claude PreToolUse(Bash)에만 연결돼 있다. Codex에서는 `pr-finish`를 거칠 때만 영수증을 확인한다. gh 밖의 병합 호출(curl PUT 등)은 잡지 못한다. 허용 목록 밖의 gh 하위 명령(예: `gh pr close`, `gh pr review`)은 병합과 무관해도 차단된다. 목록은 훅 모듈 주석이 정본이다.
-- 모델과 추론 강도는 활성 모델 정책을 따른다. `independent-reviewer`의 `model: opus`, `effort: medium`은 Owner가 지정한 기본값이며, 정책과 맞지 않으면 정책을 우선하고 에이전트 정의를 고친다.
+- 모델과 추론 강도는 활성 모델 정책을 따른다. 등급별 검수 모델의 정본은 `config/review-policy.json`의 `default_model`·`default_effort`(DEC-077)다. `independent-reviewer`의 `model: opus`, `effort: medium`은 호출자가 아무것도 넘기지 않을 때만 쓰는 안전 기본값이다. 정책과 맞지 않으면 정책을 우선하고 에이전트 정의를 고친다.
