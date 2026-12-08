@@ -80,7 +80,9 @@ hash; the legacy file is left intact. If the old and new copies later diverge,
 the operation returns `state_legacy_conflict` and does not overwrite either
 copy. Corrupt primary or legacy data is preserved and returned as an explicit
 error. Work-start task text, session IDs, and prompt bodies are not persisted;
-execution correlation and toil candidates use SHA-256 digests.
+execution correlation uses SHA-256 digests. Toil candidates store a SHA-256
+digest per prompt plus per-intent counters (`intents[]`: hash, count,
+first_seen, last_seen) keyed by a normalized, lexical intent hash.
 Historical `hook-failures.log` files from the former XDG or repository-local
 locations are left untouched; new Hook failures use the versioned diagnostics
 state and do not persist stderr or free-form reasons.
@@ -121,7 +123,8 @@ Consumers should handle failures as follows:
 - Suggestion claim failures return `claimed: false`, `persisted: false`, and a
   sanitized `errorCode`; a caller may leave the suggestion available. Candidate
   persistence errors likewise do not block routing, and candidate files store
-  prompt hashes rather than prompt text.
+  prompt hashes and intent hashes rather than prompt text. `appendAutomationCandidate`
+  also returns `intent: { count, first_seen, last_seen }` for the normalized intent.
 
 ## Failure codes
 

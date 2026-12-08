@@ -16,7 +16,7 @@ metadata:
 2. **흐름이 안정**됐는가. 아직 바뀌는 중이면 보류 — 만들고 곧 4번 고칠 거면 이르다.
 3. **ROI > 유지비**인가.
 
-미달이면 현재 대화에서 일반화 가능한 아이디어만 요약한다. Prompt-routing hook은 원문 대신 SHA-256 digest만 Harness clone/worktree별 user-local state의 `automation/candidates.json`에 남기므로, digest에서 원래 요청을 복원하거나 후보 설명으로 취급하지 않는다. `automation-backlog.md`는 사용자가 확인한 항목만 수동 승격하는 tracked backlog로 둔다.
+미달이면 현재 대화에서 일반화 가능한 아이디어만 요약한다. Prompt-routing hook은 원문을 저장하지 않고, 요청을 정규화한 의도 해시별 count·first_seen·last_seen만 Harness clone/worktree별 user-local state의 `automation/candidates.json`에 세며(3회 이상이면 hook이 자동화 후보 안내를 붙인다), 해시에서 원래 요청을 복원하거나 후보 설명으로 취급하지 않는다. `automation-backlog.md`는 사용자가 확인한 항목만 수동 승격하는 tracked backlog로 둔다.
 
 ## 형태 선택 — 하나만 추천 (survey 금지)
 | 형태 | 언제 |

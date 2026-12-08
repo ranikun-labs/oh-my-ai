@@ -26,6 +26,7 @@ const format = args.has("--format=routing-json")
         ? "text"
         : "codex-json";
 const SKILL_CANDIDATE_LIMIT = 2;
+const AUTOMATION_REPEAT_THRESHOLD = 3;
 
 let input = "";
 process.stdin.setEncoding("utf8");
@@ -137,6 +138,11 @@ function buildPromptRoutingPayload(prompt, options = {}) {
     const candidateResult = appendAutomationCandidate(harnessRepositoryRoot, prompt, { productCwd: process.cwd() });
     if (candidateResult.persisted) {
       if (inject) notes.push("- Toil signal: a prompt digest was stored under the user-local oh-my-ai state root. Promote only user-confirmed items to `automation-backlog.md`; nudge only if the flow is recurring, stable, and worth automating. Do not create automation before user confirmation.");
+      // RPL-383: count is per normalized intent (hash only), so paraphrased repeats add up.
+      const repeatCount = candidateResult.intent?.count ?? 0;
+      if (inject && repeatCount >= AUTOMATION_REPEAT_THRESHOLD) {
+        notes.push(`- Automation candidate: the same request intent has been recorded ${repeatCount} times (rule of three: threshold ${AUTOMATION_REPEAT_THRESHOLD}; counted by normalized intent hash, no text stored). Propose automation to the user; do not create it before confirmation.`);
+      }
     } else {
       const errorCode = candidateResult.errorCode || "state_write_failed";
       const outcomeUncertain = ["state_publish_durability_unknown", "state_lock_release_failed"].includes(errorCode);
