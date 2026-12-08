@@ -4,7 +4,8 @@ name: Remote harness Lambda pilot deploy
 # - 장기 AWS 키 없음: GitHub OIDC로 역할을 맡는다 (server/deploy/github-oidc-deploy-role.yaml).
 # - Owner 승인 버튼: environment lambda-pilot 의 필수 검토자(Required reviewers)가 승인해야 job이 시작된다.
 # - 실제 배포 로직은 server/deploy/lambda-pilot.sh 하나만 쓴다. destroy·delete-url·fetch-token 은 이 workflow에 없다 (Owner 로컬 전용).
-# - 이 workflow는 토큰을 읽거나 출력하지 않는다. 토큰은 Lambda 환경변수에만 있다.
+# - 이 workflow는 토큰을 출력하지 않고 workflow 코드가 값을 다루지 않는다. 다만 deploy는 토큰을 유지하려고 스크립트가
+#   기존 Lambda 환경변수를 메모리·600 임시 파일로 읽고, 배포 역할은 그 값을 읽고 바꿀 수 있다 (README "알려진 한계").
 # 설정 절차는 server/deploy/README.md 의 "GitHub Actions 배포"를 본다.
 
 on:
@@ -84,7 +85,7 @@ jobs:
         run: |
           # --budget-email 을 주지 않는다: CI에서는 Budgets를 건드리지 않는다 (Owner가 로컬에서 한 번 만든다).
           bash server/deploy/lambda-pilot.sh "$PILOT_ACTION" \
-            --account "$AWS_ACCOUNT_ID" --region "$AWS_REGION" --name "$FUNCTION_NAME"
+            --account "$AWS_ACCOUNT_ID" --region "$AWS_REGION" --name "$FUNCTION_NAME" --skip-role-write
 
       - name: Verify deployment
         if: env.PILOT_ACTION == 'deploy'
@@ -97,6 +98,8 @@ jobs:
           case "$host" in
             ""|*[!a-z0-9.-]*) echo "Function URL 호스트 형식이 올바르지 않습니다." >&2; exit 1 ;;
           esac
+          # 공개 저장소 로그에 URL 호스트가 남지 않게 가린다.
+          echo "::add-mask::$host"
           # 토큰 없는 POST /mcp 는 401이어야 한다. 권한 전파 지연을 위해 몇 번 재시도한다.
           code=""
           for _ in 1 2 3 4 5; do
@@ -113,7 +116,6 @@ jobs:
           {
             echo "### Remote harness Lambda pilot"
             echo "- function: $FUNCTION_NAME"
-            echo "- url host: $host"
             echo "- no-token POST /mcp status: $code (expected 401)"
             echo "- reserved concurrency: $conc (expected 2)"
             echo "- verify: $result"

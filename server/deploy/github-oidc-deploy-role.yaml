@@ -3,6 +3,9 @@ Description: >-
   GitHub Actions OIDC deploy role for the remote-harness Lambda pilot (RPL-292).
   Owner가 AWS 콘솔에서 한 번만 만든다. 장기 액세스 키 없이 environment lambda-pilot 실행만 이 역할을 맡을 수 있다.
   destroy / delete-url 권한은 일부러 넣지 않는다 (파괴적 작업은 Owner 로컬 전용).
+  실행 역할(<FunctionName>-<Region>-exec)은 이 스택이 미리 만든다. 배포 역할은 IAM 쓰기 권한이 없다
+  (배포 역할이 실행 역할 정책을 바꾸면 공개 URL과 합쳐져 계정 권한 상승이 되기 때문).
+  실행 역할을 지우려면 이 스택을 삭제한다 (lambda-pilot.sh destroy는 CloudFormation 관리 역할을 지우지 않는다).
 
 Parameters:
   FunctionName:
@@ -45,6 +48,35 @@ Resources:
       Url: https://token.actions.githubusercontent.com
       ClientIdList:
         - sts.amazonaws.com
+
+  # Lambda 실행 역할. lambda-pilot.sh 가 쓰는 것과 같은 신뢰 정책·인라인 정책(logs-write)·소유 태그.
+  # 배포 시 스크립트는 --skip-role-write 로 이 역할을 읽기만 한다.
+  ExecRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${FunctionName}-${Region}-exec
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: logs-write
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:aws:logs:${Region}:${AWS::AccountId}:log-group:/aws/lambda/${FunctionName}:*
+      Tags:
+        - Key: Project
+          Value: remote-harness-pilot
+        - Key: ManagedBy
+          Value: script
 
   DeployRole:
     Type: AWS::IAM::Role
@@ -89,16 +121,14 @@ Resources:
                   - lambda:ListTags
                   - lambda:TagResource
                 Resource: !Sub arn:aws:lambda:${Region}:${AWS::AccountId}:function:${FunctionName}
-              # 실행 역할 <이름>-<리전>-exec 한 개만 읽고 쓴다. 삭제(DeleteRole, DeleteRolePolicy)는 없다.
-              # 알려진 한계: PutRolePolicy 로 이 한 역할의 인라인 정책을 바꿀 수 있다. 영향 범위는 이 역할을 쓰는 이 함수뿐이다.
-              - Sid: ExecRoleManage
+              # 실행 역할은 읽기만 한다 (소유 태그 확인). 생성·태그·정책 쓰기 권한은 없다.
+              # 이유: 쓰기가 있으면 CI가 실행 역할에 임의 정책을 넣고, 코드를 올려, 공개 URL로 실행해 계정 권한을 얻을 수 있다.
+              # 남는 한계: UpdateFunctionCode + 환경변수 읽기·쓰기가 가능하다 (README "알려진 한계" 참고).
+              - Sid: ExecRoleRead
                 Effect: Allow
                 Action:
                   - iam:GetRole
                   - iam:ListRoleTags
-                  - iam:CreateRole
-                  - iam:TagRole
-                  - iam:PutRolePolicy
                 Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/${FunctionName}-${Region}-exec
               - Sid: PassExecRoleToLambdaOnly
                 Effect: Allow

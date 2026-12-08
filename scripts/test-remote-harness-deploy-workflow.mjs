@@ -48,6 +48,9 @@ test("workflow는 토큰을 읽거나 출력하지 않고 secrets를 쓰지 않�
   assert.doesNotMatch(wf, /secrets\./);
   assert.doesNotMatch(wf, /REMOTE_HARNESS_PILOT_TOKEN/);
   assert.doesNotMatch(wf, /--budget-email/);
+  assert.match(wf, /lambda-pilot\.sh "\$PILOT_ACTION"[\s\S]*--skip-role-write/);
+  assert.match(wf, /::add-mask::\$host/);
+  assert.doesNotMatch(wf, /url host:/);
   assert.doesNotMatch(wf, /\bset -x\b|\bxtrace\b/);
 });
 
@@ -87,9 +90,18 @@ test("스크립트가 쓰는 Lambda·IAM API가 정책에 모두 있다", () => 
   for (const a of ["lambda:CreateFunction", "lambda:UpdateFunctionCode", "lambda:UpdateFunctionConfiguration",
     "lambda:PutFunctionConcurrency", "lambda:GetFunctionConcurrency", "lambda:GetFunctionConfiguration",
     "lambda:CreateFunctionUrlConfig", "lambda:GetFunctionUrlConfig", "lambda:AddPermission", "lambda:ListTags",
-    "iam:GetRole", "iam:CreateRole", "iam:PutRolePolicy", "iam:ListRoleTags", "iam:PassRole",
+    "iam:GetRole", "iam:ListRoleTags", "iam:PassRole",
     "logs:CreateLogGroup", "logs:PutRetentionPolicy", "logs:DescribeLogGroups", "logs:ListTagsForResource",
     "budgets:ViewBudget", "sts:GetCallerIdentity"]) {
     assert.ok(cf.includes(a), `누락: ${a}`);
   }
+});
+
+test("배포 역할에 IAM 쓰기 권한이 없고, 실행 역할은 템플릿이 만든다", () => {
+  assert.doesNotMatch(cf, /iam:(CreateRole|TagRole|PutRolePolicy|Attach\w*|Put\w*Policy|Update\w*|Delete\w*|Create\w*|AddRoleToInstanceProfile)/);
+  const iamActions = [...cf.matchAll(/^\s+- (iam:\w+)\s*$|Action: (iam:\w+)/gm)].map((m) => m[1] || m[2]).sort();
+  assert.deepEqual(iamActions, ["iam:GetRole", "iam:ListRoleTags", "iam:PassRole"]);
+  assert.match(cf, /ExecRole:\n\s+Type: AWS::IAM::Role/);
+  assert.match(cf, /Service: lambda\.amazonaws\.com\n\s+Action: sts:AssumeRole/);
+  assert.match(cf, /Key: Project\n\s+Value: remote-harness-pilot\n\s+- Key: ManagedBy\n\s+Value: script/);
 });
