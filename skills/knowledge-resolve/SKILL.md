@@ -58,13 +58,15 @@ coverage 상태(레포별, `ok`가 정상):
 - `--root <dir>`: docs 레포 4개가 들어 있는 상위 디렉터리를 지정한다. 기본값은 oh-my-ai 레포의 부모 디렉터리다.
 - 환경 변수 `OHMYAI_DOCS_ROOT`도 같은 역할이다. `--root`가 있으면 그것을 우선한다.
 - 지정한 경로에 레포 클론이 없으면 그 레포는 `unreachable`(클론 없음)로 빠진다. 다른 레포 결과는 그대로 나온다.
+- 클론 디렉터리는 정확히 `<root>/<repo id>`여야 하고, 그 경로가 git 레포의 최상위여야 한다. 하위 디렉터리거나 이름이 다르면 `unreachable`로 빠진다(상위 레포를 잘못 읽지 않도록 하는 장치다).
 
 ## 리졸버를 쓸 수 없을 때
 
-리졸버를 쓸 수 없는 경우는 다음과 같다: `ohmyai` 명령이 없거나 실행이 실패함, 또는 레포가 `unreachable`·`drift`·`structure_error`·`manifest_missing`으로 빠짐.
+리졸버를 쓸 수 없는 경우는 다음과 같다: `ohmyai` 명령이 없거나 실행이 실패함, 또는 레포가 `unreachable`·`drift`·`structure_error`·`manifest_missing`·`remote_mismatch`로 빠짐.
 
 1. 실패 사실을 그대로 보고한다. 명령, 종료 코드, `coverage` 상태, 빠진 레포를 적는다.
 2. 각 docs 레포의 `knowledge-manifest.json`과 ADR·spec 목록을 직접 읽어 후보를 찾는다.
+   - `drift`면 작업 트리의 `knowledge-manifest.json`도 낡았을 수 있다. 리졸버는 `origin/<branch>` 기준으로 판정하므로, `git fetch origin <branch>` 뒤 `git show origin/<branch>:knowledge-manifest.json`으로 읽는다(로컬 파일을 그대로 믿지 않는다).
 3. 직접 읽은 결과는 "리졸버 미사용, 현재 유효성 미확인"으로 표시한다. "현재 유효하다"고 쓰지 않는다.
 4. 실패를 "문서 없음"으로 결론 내리지 않는다. 계약을 바꾸는 결정 전에는 Owner에게 확인한다.
 
