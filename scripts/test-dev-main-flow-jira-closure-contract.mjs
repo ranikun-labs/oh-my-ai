@@ -202,7 +202,7 @@ const rpl290Requirements = [
   ["harness reviewer-owned risk grade", harnessText, "위험 등급은 독립 Reviewer가 고정 HEAD 검수 결과에 명시한 것만 인정한다"],
   ["harness writer self-grade rejected", harnessText, "Writer·Main의 자기 판정은 인정하지 않는다"],
   ["harness ambiguous means Owner confirm", harnessText, "Owner 확인 대상 해당 여부가 애매하면 Owner 확인 대상으로 본다"],
-  ["harness Owner-confirm list", harnessText, "운영 배포·운영 설정, DB 마이그레이션, main 승격, 보호 규칙 파일, 실제 제품(서비스)의 보안·권한·인증, 비밀값(secret)"],
+  ["harness Owner-confirm list", harnessText, "운영 배포·운영 설정, PROD DB 마이그레이션(DEV는 사전 검사 통과 시 CD 자동 적용, 파괴적 변경은 승인 주석 필수), main 승격, 보호 규칙 파일, 실제 제품(서비스)의 보안·권한·인증, 비밀값(secret)"],
   ["harness internal changes are report-only", harnessText, "하네스 가드·훅, 하네스 승인 경계 문구, 내부 데이터 안전 로직, CI 테스트·계약 테스트 변경이어도 Owner에게 묻지 않고 병합 후 보고한다"],
   ["harness weakening required check stays Owner confirm", harnessText, "없애거나 약화하는 변경은 보호 규칙 파일처럼 Owner 확인 대상이다"],
   ["harness report-only MERGE_READY same-HEAD pinned rebase", harnessText, "독립 Reviewer의 고정 HEAD 판정이 MERGE_READY이고, 같은 HEAD에서 필수 체크가 모두 성공"],
