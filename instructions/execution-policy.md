@@ -97,7 +97,7 @@ AI는 레벨을 바꾸지 않는다. 레벨 변경은 Owner만 한다. AI가 파
 
 한 번만 덮어쓰기: `/dev-main-flow goal`·`/dev-main-flow step` (Codex는 `$dev-main-flow goal|step`). 그 실행에만 적용한다.
 
-goal의 연속 실행은 Owner가 승인한 Objective에만 적용한다. 명시 호출이든 자연어 요청이든 같다(2026-12-08 Owner 결정, RPL-349). 승인된 Objective가 없거나 범위가 모호하면 실행하지 않고 묻는다. AI가 스스로 제안한 dev-main-flow 호출(암묵 호출)은 여전히 제안만 한다. Codex `allow_implicit_invocation: false`는 그대로다.
+goal의 연속 실행은 Owner가 승인한 Objective에만 적용한다. 명시 호출이든 자연어 요청이든 같다(2026-12-08 Owner 결정, RPL-349 Jira 코멘트 11182). 승인된 Objective가 없거나 범위가 모호하면 실행하지 않고 묻는다. AI가 스스로 제안한 dev-main-flow 호출(암묵 호출)은 여전히 제안만 한다. Codex `allow_implicit_invocation: false`는 그대로다.
 
 ### 진행 방식 결정 순서
 
