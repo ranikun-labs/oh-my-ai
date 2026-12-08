@@ -275,10 +275,11 @@ Receipts: `scripts/review-receipt.mjs record --reviewer-provider <codex|claude>`
 Delta receipts (RPL-395 Delta, `config/review-policy.json` `delta`): `--review-kind delta --base-sha <full SHA> --delta-grade <grade>`. The `grade` field stays the PR's full grade.
 - A delta is accepted only on top of a stored full receipt for the same PR at `base_sha` (its verdict is MERGE_READY or CHANGES_REQUIRED, its grade is at least the PR grade, and its reviewer still passes the current policy).
 - The delta reviewer must satisfy `delta_grade` (same private or legacy rules).
-- `delta_grade` below the PR grade is allowed only when `git diff --no-renames --name-only base_sha head_sha` (run in the guard's working directory) touches no boundary path. A boundary path is any `delta.boundary_paths` glob or any path containing `delta.boundary_path_keywords`. If the changed files cannot be determined (no git, unknown SHA), the delta cannot go below the PR grade (fail-closed).
-- The PR grade of a delta is the base full receipt's grade. A delta whose recorded `grade` differs is denied. A delta on the same SHA as its base is denied.
-- While the base has unresolved findings (verdict not MERGE_READY, or BLOCKER or MAJOR above 0), `delta_grade` must be at least the base grade.
-- Full receipts are also kept per SHA (`pr-<n>.full-<sha>.json`). A later delta overwrites only the latest receipt (`pr-<n>.json`), never the full history. The merge still pins the latest receipt's SHA.
+- `delta_grade` below the PR grade is allowed only when every changed file (`git -c core.quotePath=false diff --no-renames --name-only -z base_sha head_sha`, run in the guard's working directory) matches `delta.low_risk_paths` (docs, fixtures, skills) and matches no boundary path. Any other file is a boundary (fail-closed allowlist). If the changed files cannot be determined (no git, unknown SHA), the delta cannot go below the PR grade.
+- PR grade (D1): the maximum grade over all full receipts of the PR. A receipt or delta whose `grade` is not that maximum is denied. This blocks lowering a grade by re-recording.
+- The delta base must be the PR's latest full receipt (the last one appended). A base that is an older full, or a missing one, is denied. The base must be on the PR maximum grade, and a delta on the same SHA as its base is denied.
+- While the latest full has unresolved findings (verdict not MERGE_READY, or BLOCKER or MAJOR above 0), `delta_grade` must be at least the PR grade.
+- Full receipts are append-only per PR, in `pr-<n>.fulls/` (ordered by append index). A later record never overwrites an earlier one, including a record on the same SHA. The latest receipt (`pr-<n>.json`) is overwritten as before, and the merge still pins to its SHA. A delta does not change the full history.
 - Known limit: the guard checks the diff of the SHAs it is given. It does not check what the delta reviewer actually read.
 
 Known limits: the receipt is an unsigned local file (a reminder device, not a security boundary). The policy file is trusted the same way as the rest of the active policy (see "Approval trust model").
