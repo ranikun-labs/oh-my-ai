@@ -1,0 +1,123 @@
+// 배포 패키지 점검 (RPL-357 후속). AWS를 호출하지 않는다.
+// server/deploy/lambda-pilot.sh 의 PACKAGE_PATHS 와 zip 대상 디렉터리를 읽어, 서버가 런타임에 필요로 하는 파일이 빠지지 않았는지 확인한다.
+// 1) 필수 파일 목록이 PACKAGE_PATHS 에 있다. 2) lambda.mjs 에서 상대 import를 따라간 모든 파일이 패키지 안에 있다.
+// 3) 실제로 같은 목록을 임시 스테이지로 복사하고 zip 목록을 만든 뒤, 스테이지에서 buildTools 를 불러 세 도구가 모두 등록되는지 본다.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { after, describe, test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(here, "..", "..");
+const script = fs.readFileSync(path.join(repoRoot, "server", "deploy", "lambda-pilot.sh"), "utf8");
+
+const packageBlock = /PACKAGE_PATHS=\(([\s\S]*?)\)/.exec(script);
+const PACKAGE_PATHS = packageBlock ? packageBlock[1].replace(/\\\n/g, " ").split(/\s+/).filter(Boolean) : [];
+const zipBlock = /zip -qr -X "\$PKG_ZIP" ([a-z ]+?) \)/.exec(script);
+const ZIP_ROOTS = zipBlock ? zipBlock[1].trim().split(/\s+/) : [];
+
+// 런타임에 항상 필요한 파일. JSON 계약·설정은 import 로 드러나지 않으므로 목록으로 강제한다.
+const REQUIRED = [
+  "server/src",
+  "server/package.json",
+  "server/package-lock.json",
+  "scripts/lib",
+  "contracts/model-policy.schema.json",
+  "contracts/tech-hive-check.schema.json",
+  "contracts/knowledge-resolve.schema.json",
+  "config/knowledge-repos.json",
+];
+
+const covered = rel => PACKAGE_PATHS.some(p => rel === p || rel.startsWith(`${p}/`));
+const zipCovered = rel => ZIP_ROOTS.includes(rel.split("/")[0]);
+
+// 상대 import 를 따라가 도달 가능한 로컬 파일 집합을 만든다(node_modules 제외).
+function localClosure(entry) {
+  const seen = new Set();
+  const queue = [path.join(repoRoot, entry)];
+  const re = /(?:from\s+|import\s*\(\s*|import\s+)["'](\.{1,2}\/[^"']+)["']/g;
+  while (queue.length) {
+    const file = queue.pop();
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const text = fs.readFileSync(file, "utf8");
+    for (const m of text.matchAll(re)) {
+      const target = path.resolve(path.dirname(file), m[1]);
+      queue.push(target);
+    }
+  }
+  return [...seen].map(f => path.relative(repoRoot, f));
+}
+
+describe("배포 패키지 목록 (lambda-pilot.sh)", () => {
+  test("PACKAGE_PATHS와 zip 대상 디렉터리를 스크립트에서 읽을 수 있다", () => {
+    assert.ok(PACKAGE_PATHS.length > 0, "PACKAGE_PATHS 를 읽지 못했다");
+    assert.ok(ZIP_ROOTS.length > 0, "zip 대상 디렉터리를 읽지 못했다");
+  });
+
+  test("필수 파일(계약 3개·설정·서버 소스·scripts/lib)이 모두 PACKAGE_PATHS에 있고 저장소에 실제로 있다", () => {
+    for (const rel of REQUIRED) {
+      assert.ok(PACKAGE_PATHS.includes(rel), `PACKAGE_PATHS 에 없다: ${rel}`);
+      assert.ok(fs.existsSync(path.join(repoRoot, rel)), `저장소에 없다: ${rel}`);
+    }
+  });
+
+  test("lambda.mjs 에서 상대 import로 도달하는 모든 파일이 패키지와 zip 안에 있다", () => {
+    const files = localClosure("server/src/lambda.mjs");
+    assert.ok(files.includes(path.join("scripts", "lib", "knowledge-github.mjs")), "knowledge-github.mjs 가 import 경로에 없다(점검 방법 확인)");
+    const missing = files.filter(f => !covered(f) || !zipCovered(f));
+    assert.deepEqual(missing, [], "패키지에 빠진 import 대상");
+  });
+
+  test("zip 대상에 config 가 있다(허용 레포 목록은 config/ 아래에 있다)", () => {
+    assert.ok(ZIP_ROOTS.includes("config"));
+    assert.ok(ZIP_ROOTS.includes("contracts"));
+    assert.ok(ZIP_ROOTS.includes("scripts"));
+    assert.ok(ZIP_ROOTS.includes("server"));
+  });
+
+  test("배포 스모크 점검이 knowledge_resolve 등록을 확인한다(격리된 도구가 조용히 빠지는 것을 막는다)", () => {
+    assert.match(script, /list\.body\.includes\('"knowledge_resolve"'\)/);
+  });
+});
+
+describe("임시 스테이지에서 실제 등록 확인 (AWS 없음)", () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "pkg-check-"));
+  after(() => fs.rmSync(work, { recursive: true, force: true }));
+  const stage = path.join(work, "stage");
+
+  test("PACKAGE_PATHS 만 복사한 스테이지에서 zip 목록과 buildTools 등록이 맞다", async () => {
+    for (const rel of PACKAGE_PATHS) {
+      const src = path.join(repoRoot, rel);
+      const dst = path.join(stage, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.cpSync(src, dst, { recursive: true });
+    }
+
+    // zip 목록 (스크립트와 같은 대상). zip 이 없으면 이 단계만 건너뛴다.
+    const zipOut = path.join(work, "lambda.zip");
+    const zip = spawnSync("zip", ["-qr", "-X", zipOut, ...ZIP_ROOTS], { cwd: stage, encoding: "utf8" });
+    if (zip.error || zip.status !== 0) {
+      console.log(`zip 실행 불가, zip 목록 점검 생략: ${zip.error?.message ?? zip.stderr}`);
+    } else {
+      const list = spawnSync("unzip", ["-Z1", zipOut], { encoding: "utf8" }).stdout.split("\n");
+      for (const must of ["config/knowledge-repos.json", "contracts/knowledge-resolve.schema.json", "scripts/lib/knowledge-github.mjs", "server/src/lambda.mjs"]) {
+        assert.ok(list.includes(must), `zip 에 없다: ${must}`);
+      }
+    }
+
+    // 의존성: 저장소의 node_modules 를 스테이지에 연결해 @modelcontextprotocol/sdk 를 해석하게 한다(복사하지 않는다).
+    const nm = path.join(repoRoot, "server", "node_modules");
+    assert.ok(fs.existsSync(nm), "server/node_modules 가 없다(npm ci 필요)");
+    fs.symlinkSync(nm, path.join(stage, "server", "node_modules"), "dir");
+
+    const app = await import(pathToFileURL(path.join(stage, "server", "src", "app.mjs")).href);
+    const tools = app.buildTools({ env: {} }).map(t => t.name);
+    for (const name of ["model_policy", "tech_hive_check_draft", "knowledge_resolve"]) {
+      assert.ok(tools.includes(name), `스테이지에서 도구가 빠졌다: ${name} (목록: ${tools.join(", ")})`);
+    }
+  });
+});
