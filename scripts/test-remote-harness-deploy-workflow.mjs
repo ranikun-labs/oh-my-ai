@@ -126,6 +126,31 @@ test("스크립트가 쓰는 Lambda·IAM API가 정책에 모두 있다", () => 
   }
 });
 
+// RPL-357: 배포 workflow의 run 본문은 OHMYAI_GITHUB_TOKEN 값을 로그로 내보내면 안 된다.
+// 토큰은 step env로만 스크립트에 넘어간다. run 본문에서 참조하지 않는 것이 가장 단순한 보장이다.
+test("run 본문은 OHMYAI_GITHUB_TOKEN 을 참조하거나 출력하지 않는다", () => {
+  const lines = WF.split("\n");
+  const runBodies = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^(\s*)(?:-\s+)?run:\s*\|/.exec(lines[i]);
+    if (!m) continue;
+    const indent = m[1].length;
+    const body = [];
+    for (let j = i + 1; j < lines.length; j++) {
+      const l = lines[j];
+      if (l.trim() !== "" && l.search(/\S/) <= indent) break;
+      body.push(l);
+    }
+    runBodies.push(body.filter(l => !/^\s*#/.test(l)).join("\n"));
+  }
+  assert.ok(runBodies.length >= 3, "run 본문을 찾지 못했다(파서 점검 필요)");
+  for (const body of runBodies) {
+    assert.doesNotMatch(body, /OHMYAI_GITHUB_TOKEN/, "run 본문이 토큰 변수를 참조한다");
+    assert.doesNotMatch(body, /^\s*(env|printenv|export\s+-p|declare\s+-p)(\s|$)/m, "run 본문이 환경 변수를 덤프한다");
+    assert.doesNotMatch(body, /set\s+-[a-zA-Z]*x|xtrace/, "run 본문이 set -x 로 명령을 추적 출력한다");
+  }
+});
+
 test("배포 역할에 IAM 쓰기 권한이 없고, 실행 역할은 템플릿이 만든다", () => {
   assert.doesNotMatch(cf, /iam:(CreateRole|TagRole|PutRolePolicy|Attach\w*|Put\w*Policy|Update\w*|Delete\w*|Create\w*|AddRoleToInstanceProfile)/);
   const iamActions = [...cf.matchAll(/^\s+- (iam:\w+)\s*$|Action: (iam:\w+)/gm)].map((m) => m[1] || m[2]).sort();
