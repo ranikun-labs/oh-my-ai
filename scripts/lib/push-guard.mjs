@@ -18,10 +18,20 @@ import { commandEvents, parseShellCommands } from "./jira-tracking-guard.mjs";
 export const PROTECTED_BRANCHES = new Set(["master", "main"]);
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 const WRAPPERS = new Set(["env", "command", "exec", "nohup", "time", "builtin", "nice", "timeout", "sudo", "xargs", "stdbuf"]);
+// 셸 예약어: `if …; then git push …` 의 `then` 처럼 명령 앞에 붙는다(검수 M1).
+const RESERVED = new Set(["if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "{", "}", "case", "esac", "select"]);
+// 래퍼 옵션 중 다음 단어를 값으로 받는 것: `timeout -s KILL`, `env -u FOO`, `sudo -u me`, `nice -n 5` (검수 MINOR 1).
+const WRAPPER_VALUE_FLAGS = new Set(["-s", "-k", "-u", "-g", "-n", "-i", "-o", "-e", "-C", "-D", "-p", "-h", "-U", "-S", "--signal", "--kill-after", "--unset", "--user", "--group", "--chdir", "--adjustment"]);
+// gh 전역 옵션 중 값을 받는 것 (검수 M2).
+const GH_VALUE_FLAGS = new Set(["-R", "--repo", "--hostname"]);
+// parseShellCommands는 `$(...)`·백틱 치환 자리를 NUL로 남긴다.
+const SUBSTITUTION = "\u0000";
 const MAX_DEPTH = 8;
 
 const base = (t) => String(t).split("/").pop();
 const isAssignment = (t) => /^[A-Za-z_][A-Za-z0-9_]*=/u.test(t);
+// 붙여 쓴 리다이렉션(`master>/dev/null`)을 떼어낸다 (검수 MINOR 3).
+const stripRedirect = (t) => String(t).replace(/[0-9]*[<>].*$/u, "");
 
 function denyOutput(reason) {
   return {
@@ -38,10 +48,15 @@ function stripWrappers(words) {
   let i = 0;
   while (i < words.length) {
     const w = words[i];
-    if (isAssignment(w)) { i += 1; continue; }
+    if (isAssignment(w) || RESERVED.has(w)) { i += 1; continue; }
     if (WRAPPERS.has(base(w))) {
       i += 1;
-      while (i < words.length && (words[i].startsWith("-") || isAssignment(words[i]) || /^\d+[smhd]?$/u.test(words[i]))) i += 1;
+      while (i < words.length) {
+        const opt = words[i];
+        if (WRAPPER_VALUE_FLAGS.has(opt)) { i += 2; continue; }
+        if (opt.startsWith("-") || isAssignment(opt) || /^\d+(\.\d+)?[smhd]?$/u.test(opt)) { i += 1; continue; }
+        break;
+      }
       continue;
     }
     break;
@@ -95,16 +110,23 @@ export function analyzePush(args) {
     else if (a === "--all" || a === "--branches") flags.all = true;
     else if (/^-[a-zA-Z]+$/u.test(a) && a.includes("f")) flags.force = true; // 묶음 짧은 옵션(-uf 등)
     else if (a === "-o" || a === "--push-option" || a === "--repo" || a === "--receive-pack" || a === "--exec") i += 1;
-    else if (!a.startsWith("-")) positional.push(a);
+    else if (!a.startsWith("-")) {
+      const cleaned = stripRedirect(a);
+      if (cleaned) positional.push(cleaned);
+    }
   }
   const refspecs = positional.slice(1); // 첫 위치 인자는 원격
   const plusRefspec = refspecs.some((r) => r.startsWith("+"));
+  // `:`(matching)·glob refspec은 여러 브랜치를 한꺼번에 미므로 --all과 같다 (검수 MINOR 2).
+  const matching = refspecs.some((r) => r.replace(/^\+/u, "") === ":" || r.includes("*"));
+  // 치환 자리(`$(git branch --show-current)` 등)는 값을 알 수 없다 → "현재 브랜치"로 판정 (검수 M3).
   const destinations = refspecs.map((r) => {
     const s = r.replace(/^\+/u, "");
     const dst = s.includes(":") ? s.slice(s.indexOf(":") + 1) : s;
+    if (dst.includes(SUBSTITUTION)) return "HEAD";
     return dst.replace(/^refs\/heads\//u, "");
   });
-  return { flags, refspecs, plusRefspec, destinations };
+  return { flags, refspecs, plusRefspec, matching, destinations };
 }
 
 function currentBranch(cwd) {
@@ -129,34 +151,46 @@ export function evaluatePushGuard(event, { resolveBranch = currentBranch } = {})
     return denyOutput(`명령을 해석할 수 없어 차단합니다: ${String(error?.message ?? error).slice(0, 80)}`);
   }
 
+  // 대상 브랜치가 명시되지 않아 "어느 저장소의 어느 브랜치인가"에 기대는 push가 있었는지.
+  let needsRepo = false;
   for (const words of commands) {
     const prog = base(words[0]);
-    if (prog === "gh" && words[1] === "pr" && words[2] === "merge") {
-      return denyOutput("`gh pr merge`는 차단합니다. 병합은 검수 고정 HEAD의 rebase 병합 경로로만 합니다");
+    if (prog === "gh") {
+      // gh 전역 옵션(-R/--repo 값)을 건너뛰고 `pr merge`를 찾는다 (검수 M2).
+      let i = 1;
+      while (i < words.length && words[i].startsWith("-")) i += GH_VALUE_FLAGS.has(words[i]) ? 2 : 1;
+      if (words[i] === "pr" && words[i + 1] === "merge") {
+        return denyOutput("`gh pr merge`는 차단합니다. 병합은 검수 고정 HEAD의 rebase 병합 경로로만 합니다");
+      }
+      continue;
     }
     if (prog !== "git") continue;
     const sub = gitSubcommandIndex(words);
     if (sub < 0 || words[sub] !== "push") continue;
-    const { flags, refspecs, plusRefspec, destinations } = analyzePush(words.slice(sub + 1));
-    if (flags.mirror || flags.all) return denyOutput("`--mirror`·`--all` push는 보호 브랜치까지 덮어쓸 수 있어 차단합니다");
-    if (flags.force || plusRefspec) return denyOutput("강제 push(`--force`·`-f`·`+refspec`)는 차단합니다. 작업 브랜치는 `--force-with-lease`를 쓰세요");
-    let targets = destinations;
-    if (!refspecs.length) {
+    const { flags, refspecs, plusRefspec, matching, destinations } = analyzePush(words.slice(sub + 1));
+    if (flags.mirror || flags.all || matching) return denyOutput("`--mirror`·`--all`·`:`·glob refspec push는 보호 브랜치까지 덮어쓸 수 있어 차단합니다");
+    if (flags.force || plusRefspec) return denyOutput("강제 push(`--force`·`-f`·`+refspec`)는 차단합니다. 작업 브랜치는 `--force-with-lease`(가능하면 `--force-if-includes` 함께)를 쓰세요");
+    const targets = refspecs.length ? destinations : ["HEAD"];
+    if (targets.includes("HEAD")) {
+      // 인자 없는 push·`HEAD`·치환 자리는 현재 브랜치로 판정한다. 확인할 수 없으면 차단(fail-closed).
+      needsRepo = true;
       const branch = resolveBranch(cwd);
-      if (!branch) return denyOutput("인자 없는 push의 현재 브랜치를 확인할 수 없어 차단합니다. 대상 브랜치를 명시하세요");
-      targets = [branch];
+      if (!branch) return denyOutput("push 대상(현재 브랜치)을 확인할 수 없어 차단합니다. 대상 브랜치를 이름으로 명시하세요");
+      if (PROTECTED_BRANCHES.has(branch)) return denyOutput(`현재 브랜치(${branch})로 가는 보호 브랜치 직접 push는 차단합니다`);
     }
-    const hit = targets.find((t) => PROTECTED_BRANCHES.has(t) || t === "HEAD" && PROTECTED_BRANCHES.has(resolveBranch(cwd) ?? ""));
+    const hit = targets.find((t) => PROTECTED_BRANCHES.has(t));
     if (hit) {
       const what = flags.del || refspecs.some((r) => r.replace(/^\+/u, "").startsWith(":")) ? "보호 브랜치 원격 삭제" : "보호 브랜치 직접 push";
-      return denyOutput(`${what}(${hit === "HEAD" ? resolveBranch(cwd) : hit})는 차단합니다`);
+      return denyOutput(`${what}(${hit})는 차단합니다`);
     }
   }
 
-  // #244 파서가 대상 저장소를 확정하지 못한 push(GIT_DIR 셸 확장 등)는 fail-closed.
   for (const ev of events) {
-    if (ev.action === "git push" && ev.unverified) return denyOutput(`push 대상 저장소를 확인할 수 없어 차단합니다${ev.reason ? `: ${ev.reason}` : ""}`);
-    if (ev.action === "git push" && (ev.branches ?? []).some((b) => PROTECTED_BRANCHES.has(b))) return denyOutput("보호 브랜치 직접 push는 차단합니다");
+    if (ev.action !== "git push") continue;
+    if ((ev.branches ?? []).some((b) => PROTECTED_BRANCHES.has(b))) return denyOutput("보호 브랜치 직접 push는 차단합니다");
+    // 대상 저장소를 확정하지 못했을 때는 현재 브랜치에 기대는 push만 차단한다.
+    // 브랜치가 이름으로 명시됐고 보호 브랜치가 아니면 저장소를 몰라도 판정에 지장이 없다 (검수 MINOR 4).
+    if (ev.unverified && needsRepo) return denyOutput(`push 대상 저장소를 확인할 수 없어 차단합니다${ev.reason ? `: ${ev.reason}` : ""}`);
   }
   return null;
 }
