@@ -20,8 +20,16 @@ const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 const WRAPPERS = new Set(["env", "command", "exec", "nohup", "time", "builtin", "nice", "timeout", "sudo", "xargs", "stdbuf"]);
 // 셸 예약어: `if …; then git push …` 의 `then` 처럼 명령 앞에 붙는다(검수 M1).
 const RESERVED = new Set(["if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "{", "}", "case", "esac", "select"]);
-// 래퍼 옵션 중 다음 단어를 값으로 받는 것: `timeout -s KILL`, `env -u FOO`, `sudo -u me`, `nice -n 5` (검수 MINOR 1).
-const WRAPPER_VALUE_FLAGS = new Set(["-s", "-k", "-u", "-g", "-n", "-i", "-o", "-e", "-C", "-D", "-p", "-h", "-U", "-S", "--signal", "--kill-after", "--unset", "--user", "--group", "--chdir", "--adjustment"]);
+// 래퍼별로 다음 단어를 값으로 받는 옵션 (검수 1차 MINOR 1). 래퍼마다 다르게 둔다:
+// 공통 목록으로 두면 `env -i git …`·`time -p git …`처럼 값 없는 옵션 뒤 명령을 값으로 오인한다 (검수 2차 MINOR 1).
+const WRAPPER_VALUE_FLAGS = {
+  env: new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]),
+  timeout: new Set(["-s", "--signal", "-k", "--kill-after"]),
+  sudo: new Set(["-u", "--user", "-g", "--group", "-U", "--other-user", "-h", "--host", "-p", "--prompt", "-C", "--close-from", "-D", "--chdir", "-r", "--role", "-t", "--type", "-T", "--command-timeout"]),
+  nice: new Set(["-n", "--adjustment"]),
+  stdbuf: new Set(["-i", "-o", "-e"]),
+  xargs: new Set(["-n", "-L", "-s", "-P", "-I", "-E", "-d", "-a", "--max-args", "--max-lines", "--max-chars", "--max-procs", "--delimiter", "--arg-file"]),
+};
 // gh 전역 옵션 중 값을 받는 것 (검수 M2).
 const GH_VALUE_FLAGS = new Set(["-R", "--repo", "--hostname"]);
 // parseShellCommands는 `$(...)`·백틱 치환 자리를 NUL로 남긴다.
@@ -30,8 +38,12 @@ const MAX_DEPTH = 8;
 
 const base = (t) => String(t).split("/").pop();
 const isAssignment = (t) => /^[A-Za-z_][A-Za-z0-9_]*=/u.test(t);
-// 붙여 쓴 리다이렉션(`master>/dev/null`)을 떼어낸다 (검수 MINOR 3).
-const stripRedirect = (t) => String(t).replace(/[0-9]*[<>].*$/u, "");
+// 붙여 쓴 리다이렉션(`master>/dev/null`)을 떼어낸다 (검수 1차 MINOR 3).
+// bash는 단어 전체가 숫자일 때만 fd 번호로 읽으므로 `feat/x2>/dev/null`의 `2`는 브랜치 이름이다 (검수 2차 MINOR 4).
+const stripRedirect = (t) => (/^[0-9]*[<>]/u.test(t) ? "" : String(t).replace(/[<>].*$/u, ""));
+// 단독 리다이렉션 연산자(`>`, `2>`, `>>`, `<`)는 다음 단어(파일)를 함께 소비한다 (검수 2차 MINOR 3).
+const isBareRedirect = (t) => /^[0-9]*(>>?|<|>\|)$/u.test(t);
+const GIT_REPO_ENV = /^(GIT_DIR|GIT_WORK_TREE)=/u;
 
 function denyOutput(reason) {
   return {
@@ -46,14 +58,16 @@ function denyOutput(reason) {
 // 명령 단어 목록에서 래퍼·환경 대입을 걷어 실제 프로그램부터 시작하는 단어 목록을 돌려준다.
 function stripWrappers(words) {
   let i = 0;
+  const envRepo = words.some((w, k) => GIT_REPO_ENV.test(w) && k < words.findIndex((x) => base(x) === "git"));
   while (i < words.length) {
     const w = words[i];
     if (isAssignment(w) || RESERVED.has(w)) { i += 1; continue; }
     if (WRAPPERS.has(base(w))) {
+      const valueFlags = WRAPPER_VALUE_FLAGS[base(w)] ?? new Set();
       i += 1;
       while (i < words.length) {
         const opt = words[i];
-        if (WRAPPER_VALUE_FLAGS.has(opt)) { i += 2; continue; }
+        if (valueFlags.has(opt)) { i += 2; continue; }
         if (opt.startsWith("-") || isAssignment(opt) || /^\d+(\.\d+)?[smhd]?$/u.test(opt)) { i += 1; continue; }
         break;
       }
@@ -61,7 +75,9 @@ function stripWrappers(words) {
     }
     break;
   }
-  return words.slice(i);
+  const out = words.slice(i);
+  out.envRepo = envRepo;
+  return out;
 }
 
 // git 전역 옵션(-C, -c, --git-dir 등)을 건너뛰고 서브커맨드 위치를 찾는다.
@@ -74,6 +90,27 @@ function gitSubcommandIndex(words) {
     return i;
   }
   return -1;
+}
+
+// push 대상 저장소 위치: -C(누적, 상대경로는 cwd 기준). --git-dir·--work-tree·GIT_DIR 지정이나
+// 셸 확장(`$`·`~`)이 섞이면 위치를 확정할 수 없으므로 null(→ 현재 브랜치 의존 push는 차단) (검수 2차 MAJOR).
+function gitTargetDir(words, cwd) {
+  if (words.envRepo) return null;
+  let dir = cwd;
+  for (let i = 1; i < words.length; i += 1) {
+    const w = words[i];
+    if (w === "-C") {
+      const v = words[i + 1];
+      if (v === undefined || /[$~\u0000]/u.test(v)) return null;
+      dir = v.startsWith("/") ? v : `${dir}/${v}`;
+      i += 1;
+      continue;
+    }
+    if (w === "--git-dir" || w === "--work-tree" || w.startsWith("--git-dir=") || w.startsWith("--work-tree=")) return null;
+    if (w === "-c" || w === "--namespace") { i += 1; continue; }
+    if (!w.startsWith("-")) break;
+  }
+  return dir;
 }
 
 // 셸 문자열 안의 모든 단순 명령(단어 목록)을 재귀로 모은다. 해석 실패는 예외로 올린다.
@@ -102,7 +139,8 @@ export function analyzePush(args) {
   const positional = [];
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i];
-    if (a === "--") { positional.push(...args.slice(i + 1)); break; }
+    if (isBareRedirect(a)) { i += 1; continue; }
+    if (a === "--") { positional.push(...args.slice(i + 1).filter((x) => !isBareRedirect(x))); break; }
     if (a === "--force" || a === "-f") flags.force = true;
     else if (a.startsWith("--force-with-lease") || a === "--force-if-includes") flags.lease = true;
     else if (a === "--delete" || a === "-d") flags.del = true;
@@ -157,9 +195,13 @@ export function evaluatePushGuard(event, { resolveBranch = currentBranch } = {})
     const prog = base(words[0]);
     if (prog === "gh") {
       // gh 전역 옵션(-R/--repo 값)을 건너뛰고 `pr merge`를 찾는다 (검수 M2).
-      let i = 1;
-      while (i < words.length && words[i].startsWith("-")) i += GH_VALUE_FLAGS.has(words[i]) ? 2 : 1;
-      if (words[i] === "pr" && words[i + 1] === "merge") {
+      // `gh pr -R x merge`처럼 pr과 merge 사이에도 올 수 있다 (검수 2차 MINOR 2).
+      const rest = [];
+      for (let i = 1; i < words.length; i += 1) {
+        if (words[i].startsWith("-")) { if (GH_VALUE_FLAGS.has(words[i])) i += 1; continue; }
+        rest.push(words[i]);
+      }
+      if (rest[0] === "pr" && rest[1] === "merge") {
         return denyOutput("`gh pr merge`는 차단합니다. 병합은 검수 고정 HEAD의 rebase 병합 경로로만 합니다");
       }
       continue;
@@ -174,7 +216,9 @@ export function evaluatePushGuard(event, { resolveBranch = currentBranch } = {})
     if (targets.includes("HEAD")) {
       // 인자 없는 push·`HEAD`·치환 자리는 현재 브랜치로 판정한다. 확인할 수 없으면 차단(fail-closed).
       needsRepo = true;
-      const branch = resolveBranch(cwd);
+      const dir = gitTargetDir(words, cwd);
+      if (dir === null) return denyOutput("push 대상 저장소(--git-dir·--work-tree·GIT_DIR·셸 확장)를 확정할 수 없어 현재 브랜치를 판정할 수 없습니다. 대상 브랜치를 이름으로 명시하세요");
+      const branch = resolveBranch(dir);
       if (!branch) return denyOutput("push 대상(현재 브랜치)을 확인할 수 없어 차단합니다. 대상 브랜치를 이름으로 명시하세요");
       if (PROTECTED_BRANCHES.has(branch)) return denyOutput(`현재 브랜치(${branch})로 가는 보호 브랜치 직접 push는 차단합니다`);
     }
