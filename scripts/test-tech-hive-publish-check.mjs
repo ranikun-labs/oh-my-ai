@@ -367,4 +367,58 @@ ok("TH-PC-031 a sentence cut to its first half is an omission, not a light edit 
   assert.ok(proseFindings(report.missing).some((item) => item.detail.includes(sentences[6])));
 });
 
+// RPL-429 MAJOR-1 회귀: 초안 문장 하나가 near-duplicate 원본 여러 개를 동시에 만족하면 안 된다 (1:1 대응).
+ok("TH-PC-032 near-duplicate originals cannot share one draft sentence (1:1, RPL-429 MAJOR-1)", () => {
+  const pairs = Array.from({ length: 5 }, (_, i) => [
+    `구역${i} 클러스터는 세 개의 대기 노드를 유지하고 합의된 장애 조치 시간 안에 읽기 요청을 위해 승격한다.`,
+    `구역${i} 클러스터는 세 개의 대기 노드를 유지하고 합의된 장애 조치 시간 안에 쓰기 요청을 위해 승격한다.`,
+  ]);
+  const report = checkPublishDraft(synthDoc(pairs.map((p) => p[0])), { original: synthDoc(pairs.flat()) });
+  assert.equal(report.verdict, "BLOCK", "쌍의 한쪽만 남긴 초안(5/10 누락)이 PASS로 통과했다");
+  assert.equal(proseFindings(report.missing).length, 1);
+});
+
+// RPL-429 MAJOR-1 회귀: 근사 일치 초과분은 누락이다 (20% 상한, 최소 1).
+ok("TH-PC-033 approximate matches above the 20% cap are omissions (RPL-429 MAJOR-1)", () => {
+  // 단어 7개 중 1개만 바꾼 문장(0.86)은 근사 일치로 허용되지만, 10문장 중 3문장이면 상한(2)을 넘는다.
+  const sentences = Array.from({ length: 10 }, (_, i) => `항목${i + 1}은 고유값${(i + 1) * 7}을 기준으로 항상 같은 방식으로 검증한다.`);
+  const reworded = sentences.map((s, i) => (i < 3 ? s.replace("같은", "동일한") : s));
+  const report = checkPublishDraft(synthDoc(reworded), { original: synthDoc(sentences) });
+  assert.equal(report.verdict, "BLOCK", "10문장 중 3문장의 근사 일치가 상한(2)을 넘었는데 PASS");
+  assert.equal(proseFindings(report.missing).length, 1);
+});
+
+// RPL-429 MAJOR-1 회귀: 부정이 뒤집힌 문장은 근사 일치가 아니다 (영문·한글, 축약형 포함).
+ok("TH-PC-034 negation flips are omissions, EN and KO (RPL-429 MAJOR-1)", () => {
+  const en = Array.from({ length: 10 }, (_, i) => `Service${i} does not retry failed writes when the upstream queue ${i} is saturated.`);
+  const enFlipped = en.map((s, i) => (i < 3 ? s.replace("does not retry", "does retry") : s));
+  let report = checkPublishDraft(synthDoc(enFlipped), { original: synthDoc(en) });
+  assert.equal(report.verdict, "BLOCK", "EN 'not' 뒤집힘이 PASS");
+  const single = "The connection pool can't recover automatically when the primary database restarts.";
+  report = checkPublishDraft(synthDoc([single.replace("can't", "can")]), { original: synthDoc([single]) });
+  assert.equal(report.verdict, "BLOCK", "EN can't → can 이 PASS");
+  const ko = "이 방식은 장애 조치 중에 리전 간 강한 일관성을 보장하지 않는다 그래서 보상 트랜잭션이 필요하다.";
+  report = checkPublishDraft(synthDoc([ko.replace("보장하지 않는다", "보장한다")]), { original: synthDoc([ko]) });
+  assert.equal(report.verdict, "BLOCK", "KO 부정 뒤집힘이 PASS");
+});
+
+// RPL-429 MAJOR-1 회귀: 단위 없는 숫자 변경은 근사 일치로 넘기지 않는다.
+ok("TH-PC-035 unitless number changes are omissions (RPL-429 MAJOR-1)", () => {
+  const original = "We run 3 replicas behind the load balancer and route reads to the nearest healthy replica only.";
+  const report = checkPublishDraft(synthDoc([original.replace("3 replicas", "5 replicas")]), { original: synthDoc([original]) });
+  assert.equal(report.verdict, "BLOCK", "3 → 5 (단위 없음)가 PASS");
+});
+
+// RPL-429 MINOR-2 회귀: 문장에 링크를 추가해도 같은 문장이므로 PASS (URL은 제거 후 비교).
+ok("TH-PC-036 adding a link to an approved sentence passes (RPL-429 MINOR-2)", () => {
+  const sentence = "The scheduler drains the queue before it scales the worker pool down safely.";
+  const markdown = checkPublishDraft(synthDoc(["The scheduler drains the [queue](https://k8s.example/q) before it scales the worker pool down safely."]), { original: synthDoc([sentence]) });
+  assert.equal(markdown.verdict, "PASS", JSON.stringify(markdown.missing));
+  const xhtml = checkPublishDraft(
+    '<p>출처: <a href="https://example.org/research">research</a></p><ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA[seed=42]]></ac:plain-text-body></ac:structured-macro><p>The scheduler drains the <a href="https://k8s.example/q">queue</a> before it scales the worker pool down safely.</p>',
+    { original: synthDoc([sentence]) },
+  );
+  assert.equal(xhtml.verdict, "PASS", JSON.stringify(xhtml.missing));
+});
+
 console.log(`tech-hive publish check: ${passed} PASS (offline fixtures; real Confluence write and rendering NOT_RUN)`);
