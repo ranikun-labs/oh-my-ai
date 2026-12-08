@@ -7,11 +7,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveUserLocalStateRoot } from "./user-local-state.mjs";
+import { loadExecutionPolicy, resolveReviewGrade, REVIEW_GRADES } from "./model-policy.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_POLICY_PATH = path.resolve(HERE, "..", "..", "config", "review-policy.json");
 export const RECEIPT_DIRECTORY = "review-receipts";
 export const REQUIRED_VERDICT = "MERGE_READY";
+// RPL-395: 등급 서열(낮은 → 높은). 영수증 등급은 이 중 하나여야 하고, 검수자는 같은 등급 이상이어야 한다.
+export const GRADE_ORDER = REVIEW_GRADES;
+export const REVIEWER_PROVIDERS = Object.freeze(["codex", "claude"]);
+// 영수증에 provider가 없는 기존 영수증은 Claude로 본다(하위 호환).
+const DEFAULT_PROVIDER = "claude";
+// legacy(DEC-077) 판정은 Claude 모델 이름 서열만 안다. HIGH·EXPERT 는 비공개 review_grades 없이는 인정하지 않는다.
+const LEGACY_GRADES = ["low", "standard", "gate"];
 
 // owner/repo 각 부분은 . 또는 .. 등 점만으로 된 이름이면 안 된다(경로 이탈 방지). CLI·훅·저장 경로가 모두 이 기준을 쓴다.
 export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -43,20 +51,32 @@ export function loadReviewPolicy(policyPath = DEFAULT_POLICY_PATH) {
   } catch (e) {
     throw new ReceiptError(RECEIPT_REASON.policy, `검수 등급 정책 파일을 읽지 못했습니다: ${e.message}`);
   }
+  const legacy = raw?.legacy;
   const ok =
-    Array.isArray(raw?.model_order) && raw.model_order.length > 0 &&
-    Array.isArray(raw?.effort_order) && raw.effort_order.length > 0 &&
+    raw?.version === 2 &&
+    Array.isArray(raw.effort_order) && raw.effort_order.length > 0 &&
     raw.grades && typeof raw.grades === "object" &&
-    ["low", "standard", "gate"].every((g) => raw.grades[g] && typeof raw.grades[g] === "object");
+    GRADE_ORDER.every((g) => raw.grades[g] && typeof raw.grades[g] === "object") &&
+    legacy && typeof legacy === "object" &&
+    Array.isArray(legacy.model_order) && legacy.model_order.length > 0 &&
+    legacy.grades && typeof legacy.grades === "object" &&
+    LEGACY_GRADES.every((g) => legacy.grades[g] && typeof legacy.grades[g] === "object");
   if (!ok) throw new ReceiptError(RECEIPT_REASON.policy, "검수 등급 정책 파일 형식이 맞지 않습니다");
   return raw;
 }
 
-// 모델 이름(예: "opus", "claude-opus-4")에서 계열을 찾아 서열 번호를 돌려준다. 못 찾으면 -1.
+// 비공개 모델 정책(review_grades)을 읽는다. 활성(ACTIVE)·검증 통과·review_grades 존재일 때만 돌려주고, 아니면 null(legacy 판정).
+export function loadPrivateReviewGrades(env = process.env) {
+  const loaded = loadExecutionPolicy(env);
+  if (loaded.status !== "VALID" || loaded.policy?.review_grades === undefined) return null;
+  return loaded.policy;
+}
+
+// 모델 이름(예: "opus", "claude-opus-4")에서 계열을 찾아 서열 번호를 돌려준다. 못 찾으면 -1. legacy 판정 전용.
 export function modelRank(policy, model) {
   if (typeof model !== "string") return -1;
   const lower = model.toLowerCase();
-  return policy.model_order.findIndex((family) => new RegExp(`(^|[^a-z])${family}([^a-z]|$)`).test(lower));
+  return policy.legacy.model_order.findIndex((family) => new RegExp(`(^|[^a-z])${family}([^a-z]|$)`).test(lower));
 }
 
 export function effortRank(policy, effort) {
@@ -87,7 +107,8 @@ export function receiptShapeProblem(r) {
   if (!Number.isInteger(r.pr) || r.pr < 1) return "pr 누락 또는 형식 오류";
   if (typeof r.head_sha !== "string" || !SHA_RE.test(r.head_sha)) return "head_sha는 40자리 소문자 hex여야 합니다";
   if (typeof r.verdict !== "string") return "verdict 누락";
-  if (!["low", "standard", "gate"].includes(r.grade)) return "grade는 low|standard|gate 중 하나여야 합니다";
+  if (!GRADE_ORDER.includes(r.grade)) return `grade는 ${GRADE_ORDER.join("|")} 중 하나여야 합니다`;
+  if (r.reviewer_provider !== undefined && !REVIEWER_PROVIDERS.includes(r.reviewer_provider)) return `reviewer_provider는 ${REVIEWER_PROVIDERS.join("|")} 중 하나여야 합니다`;
   if (typeof r.reviewer_model !== "string" || r.reviewer_model === "") return "reviewer_model 누락";
   if (typeof r.reviewer_effort !== "string" || r.reviewer_effort === "") return "reviewer_effort 누락";
   if (!Number.isInteger(r.round) || r.round < 1) return "round는 1 이상의 정수여야 합니다";
@@ -98,8 +119,9 @@ export function receiptShapeProblem(r) {
 }
 
 // 영수증 판정. 통과면 { ok: true }, 아니면 { ok: false, reason, message }.
-// 순서: 형식 → 대상 일치(repo·PR·HEAD) → 판정·지적 → 등급 최소치 → 검수자 독립성.
-export function checkReceipt(receipt, expect, policy) {
+// 순서: 형식 → 대상 일치(repo·PR·HEAD) → 판정·지적 → 검수자 등급 → 검수자 독립성.
+// privatePolicy: 검증된 활성 비공개 정책(review_grades 있음)이면 그 허용 목록으로 판정한다. null이면 legacy(DEC-077) 판정.
+export function checkReceipt(receipt, expect, policy, privatePolicy = null) {
   const fail = (reason, message) => ({ ok: false, reason, message });
   const shape = receiptShapeProblem(receipt);
   if (shape) return fail(RECEIPT_REASON.invalid, `영수증 형식 오류: ${shape}`);
@@ -115,21 +137,40 @@ export function checkReceipt(receipt, expect, policy) {
   if (receipt.findings.blocker > 0 || receipt.findings.major > 0) {
     return fail(RECEIPT_REASON.rejected, `BLOCKER ${receipt.findings.blocker}건, MAJOR ${receipt.findings.major}건이 남아 있습니다`);
   }
-  const rule = policy.grades[receipt.grade];
-  const modelRankNow = modelRank(policy, receipt.reviewer_model);
-  const minModelRank = policy.model_order.indexOf(rule.min_model);
-  if (modelRankNow < 0) {
-    return fail(RECEIPT_REASON.insufficient, `검수 모델을 등급 서열에서 찾지 못했습니다: ${receipt.reviewer_model}`);
-  }
-  if (modelRankNow < minModelRank) {
-    return fail(RECEIPT_REASON.insufficient, `${receipt.grade} 등급은 ${rule.min_model} 이상이 필요합니다(검수 모델 ${receipt.reviewer_model})`);
-  }
-  const effortNow = effortRank(policy, receipt.reviewer_effort);
-  if (effortNow < 0) {
-    return fail(RECEIPT_REASON.insufficient, `검수 강도를 등급 서열에서 찾지 못했습니다: ${receipt.reviewer_effort}`);
-  }
-  if (rule.min_effort !== null && effortNow < policy.effort_order.indexOf(rule.min_effort)) {
-    return fail(RECEIPT_REASON.insufficient, `${receipt.grade} 등급은 강도 ${rule.min_effort} 이상이 필요합니다(검수 강도 ${receipt.reviewer_effort})`);
+  const provider = receipt.reviewer_provider ?? DEFAULT_PROVIDER;
+  const tuple = `${provider}/${receipt.reviewer_model}@${receipt.reviewer_effort}`;
+  if (privatePolicy !== null) {
+    // 비공개 허용 목록: 검수자 조합이 목록에 있어야 하고, 그 조합의 가장 높은 등급이 영수증 등급 이상이어야 한다(하향 금지).
+    const resolved = resolveReviewGrade(privatePolicy, { provider, model: receipt.reviewer_model, effort: receipt.reviewer_effort });
+    if (resolved === null) {
+      return fail(RECEIPT_REASON.insufficient, `검수자 ${tuple}는 비공개 정책의 검수 등급 허용 목록에 없습니다(알 수 없는 모델 또는 강도)`);
+    }
+    if (GRADE_ORDER.indexOf(resolved) < GRADE_ORDER.indexOf(receipt.grade)) {
+      return fail(RECEIPT_REASON.insufficient, `${receipt.grade} 등급 검수로 인정되지 않습니다. 검수자 ${tuple}는 ${resolved} 등급까지만 허용됩니다`);
+    }
+  } else {
+    if (!LEGACY_GRADES.includes(receipt.grade)) {
+      return fail(RECEIPT_REASON.insufficient, `HIGH/EXPERT 등급은 비공개 review_grades가 필요합니다(검수 등급 ${receipt.grade})`);
+    }
+    if (provider !== DEFAULT_PROVIDER) {
+      return fail(RECEIPT_REASON.insufficient, `${provider} 검수는 비공개 review_grades가 필요합니다(legacy 기준은 Claude 검수만 판정)`);
+    }
+    const rule = policy.legacy.grades[receipt.grade];
+    const modelRankNow = modelRank(policy, receipt.reviewer_model);
+    const minModelRank = policy.legacy.model_order.indexOf(rule.min_model);
+    if (modelRankNow < 0) {
+      return fail(RECEIPT_REASON.insufficient, `검수 모델을 등급 서열에서 찾지 못했습니다: ${receipt.reviewer_model}`);
+    }
+    if (modelRankNow < minModelRank) {
+      return fail(RECEIPT_REASON.insufficient, `${receipt.grade} 등급은 ${rule.min_model} 이상이 필요합니다(검수 모델 ${receipt.reviewer_model})`);
+    }
+    const effortNow = effortRank(policy, receipt.reviewer_effort);
+    if (effortNow < 0) {
+      return fail(RECEIPT_REASON.insufficient, `검수 강도를 등급 서열에서 찾지 못했습니다: ${receipt.reviewer_effort}`);
+    }
+    if (rule.min_effort !== null && effortNow < policy.effort_order.indexOf(rule.min_effort)) {
+      return fail(RECEIPT_REASON.insufficient, `${receipt.grade} 등급은 강도 ${rule.min_effort} 이상이 필요합니다(검수 강도 ${receipt.reviewer_effort})`);
+    }
   }
   if (typeof receipt.reviewer_id !== "string" || receipt.reviewer_id === "") {
     return fail(RECEIPT_REASON.rejected, "reviewer_id가 없어 독립 검수인지 확인할 수 없습니다");
@@ -176,7 +217,7 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   } catch {
     return { ok: false, stopped_reason: RECEIPT_REASON.invalid, message: "영수증 JSON이 깨졌습니다" };
   }
-  const result = checkReceipt(receipt, { repo, pr, sha }, policy);
+  const result = checkReceipt(receipt, { repo, pr, sha }, policy, loadPrivateReviewGrades(env));
   if (!result.ok) return { ok: false, stopped_reason: result.reason, message: result.message };
   return { ok: true, receipt };
 }

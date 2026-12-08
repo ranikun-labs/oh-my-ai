@@ -1,24 +1,24 @@
 #!/usr/bin/env node
 // RPL-366: 독립 검수 영수증 기록·검증 CLI.
-//   node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard|gate>
-//       --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n>
-//       --reviewer-id <id> --writer-id <id>
+//   node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard|high|gate|expert>
+//       --reviewer-provider <codex|claude> --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n>
+//       --reviewer-id <id> --writer-id <id>   (--reviewer-provider 생략 시 claude)
 //   node scripts/review-receipt.mjs verify --repo <o/r> --pr <n> --sha <40hex>
 // 종료 코드: verify 통과 0, 거부 1, 사용법 오류 2.
 // 저장 위치: ${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/review-receipts/ (OH_MY_AI_STATE_ROOT 로 덮어쓸 수 있다).
 import { fileURLToPath } from "node:url";
-import { RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH } from "./lib/review-receipt.mjs";
+import { RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS } from "./lib/review-receipt.mjs";
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 const USAGE = `사용법:
-  node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard|gate> --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id>
+  node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard|high|gate|expert> [--reviewer-provider <codex|claude>] --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id>
   node scripts/review-receipt.mjs verify --repo <o/r> --pr <n> --sha <40hex>`;
 
 const VALUE_FLAGS = {
   "--repo": "repo", "--pr": "pr", "--sha": "sha", "--verdict": "verdict", "--grade": "grade",
   "--reviewer-model": "reviewer_model", "--reviewer-effort": "reviewer_effort", "--round": "round",
   "--blocker": "blocker", "--major": "major", "--minor": "minor",
-  "--reviewer-id": "reviewer_id", "--writer-id": "writer_id",
+  "--reviewer-id": "reviewer_id", "--writer-id": "writer_id", "--reviewer-provider": "reviewer_provider",
 };
 
 export function parseCliArgs(argv) {
@@ -36,6 +36,9 @@ export function parseCliArgs(argv) {
   if (!SHA_RE.test(raw.sha ?? "")) throw new Error("--sha 는 40자리 소문자 hex 전체 SHA여야 합니다");
   const base = { cmd, repo: raw.repo, pr: Number(raw.pr), sha: raw.sha };
   if (cmd === "verify") return base;
+  if (raw.reviewer_provider !== undefined && !REVIEWER_PROVIDERS.includes(raw.reviewer_provider)) {
+    throw new Error(`--reviewer-provider 는 ${REVIEWER_PROVIDERS.join("|")} 중 하나여야 합니다`);
+  }
   const counts = {};
   for (const k of ["blocker", "major", "minor"]) {
     if (!/^[0-9]+$/.test(raw[k] ?? "")) throw new Error(`--${k} 는 0 이상의 정수여야 합니다`);
@@ -46,6 +49,7 @@ export function parseCliArgs(argv) {
     ...base,
     verdict: raw.verdict,
     grade: raw.grade,
+    reviewer_provider: raw.reviewer_provider ?? "claude",
     reviewer_model: raw.reviewer_model,
     reviewer_effort: raw.reviewer_effort,
     round: Number(raw.round),
@@ -62,6 +66,7 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
     head_sha: opts.sha,
     verdict: opts.verdict,
     grade: opts.grade,
+    reviewer_provider: opts.reviewer_provider,
     reviewer_model: opts.reviewer_model,
     reviewer_effort: opts.reviewer_effort,
     round: opts.round,
@@ -72,7 +77,7 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
   };
   const file = writeReviewReceipt(receipt, { root: receiptRoot(env) });
   // 저장은 기록일 뿐이다. 통과 여부는 같은 기준으로 바로 알려 준다(거부된 영수증도 감사용으로 남긴다).
-  const check = checkReceipt(receipt, { repo: opts.repo, pr: opts.pr, sha: opts.sha }, loadReviewPolicy(policyPath));
+  const check = checkReceipt(receipt, { repo: opts.repo, pr: opts.pr, sha: opts.sha }, loadReviewPolicy(policyPath), loadPrivateReviewGrades(env));
   return { file, ok: check.ok, message: check.ok ? "병합 검증 통과 가능" : `병합 검증 거부 예상: ${check.message}` };
 }
 

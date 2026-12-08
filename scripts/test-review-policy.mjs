@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// RPL-395: 검수 등급표(config/review-policy.json)의 기본 검수 모델·강도가 최소치(min_*)를 만족하고,
-// DEC-077 값과 일치하는지 검증한다. 실제 GitHub·네트워크에 접근하지 않는다.
+// RPL-395: 검수 등급표(config/review-policy.json v2)를 검증한다. 실제 GitHub·네트워크에 접근하지 않는다.
+// - 공개 텍스트(legacy 블록 밖)에 실제 모델 이름이 없어야 한다(Owner 결정 2026-12-08).
+// - legacy 블록(DEC-077 이행용)의 기본값은 최소치(min_*)를 만족하고 DEC-077 값과 일치해야 한다.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -10,12 +11,23 @@ const here = dirname(fileURLToPath(import.meta.url));
 const POLICY_PATH = resolve(here, "..", "config", "review-policy.json");
 const policy = JSON.parse(readFileSync(POLICY_PATH, "utf8"));
 
-// DEC-077 표. 이 값이 바뀌면 결정 기록(DEC-077)을 먼저 고친 뒤 여기를 고친다.
+const GRADES = ["low", "standard", "high", "gate", "expert"];
+
+// DEC-077 표(legacy 블록 전용). 이 값이 바뀌면 결정 기록(DEC-077)을 먼저 고친 뒤 여기를 고친다.
 const DEC_077 = {
   low: { default_model: "sonnet", default_effort: null },
   standard: { default_model: "opus", default_effort: "low" },
   gate: { default_model: "opus", default_effort: "medium" },
 };
+
+// 실제 모델 이름 패턴. 공개 텍스트에 들어가면 안 된다(구체 이름은 비공개 정책의 review_grades에만 둔다).
+const MODEL_NAME_PATTERNS = [
+  /\b(haiku|sonnet|opus)\b/i,
+  /\b(terra|sol|astra|fable|luna)\b/i,
+  /\bgpt-/i,
+  /\bclaude-/i,
+];
+const hasModelName = (text) => MODEL_NAME_PATTERNS.some((re) => re.test(text));
 
 // 최소치(min)는 null이면 아무 값이나 허용한다. 기본값이 null이고 최소치가 있으면 실패한다.
 function rankAtLeast(order, value, min, label) {
@@ -30,27 +42,69 @@ function rankAtLeast(order, value, min, label) {
 const t = (name, fn) => { fn(); console.log(`ok - ${name}`); };
 let n = 0;
 
-t("등급표에 low·standard·gate가 모두 있고 DEC-077 기본값과 일치한다", () => {
-  assert.deepEqual(Object.keys(policy.grades).sort(), Object.keys(DEC_077).sort());
+t("버전 2이고 등급이 low·standard·high·gate·expert 다섯 개다", () => {
+  assert.equal(policy.version, 2);
+  assert.deepEqual(Object.keys(policy.grades).sort(), [...GRADES].sort());
+  for (const grade of GRADES) {
+    assert.equal(typeof policy.grades[grade].examples, "string", `${grade}.examples`);
+    assert.equal(typeof policy.grades[grade].criteria, "string", `${grade}.criteria`);
+    assert.equal(typeof policy.grades[grade].rounds, "string", `${grade}.rounds`);
+  }
+  n++;
+});
+
+t("공개 텍스트(legacy 블록 밖)에 실제 모델 이름이 없다", () => {
+  const { legacy, ...publicPart } = policy;
+  assert.ok(legacy, "legacy 블록이 있어야 한다");
+  const text = JSON.stringify(publicPart);
+  const hits = MODEL_NAME_PATTERNS.filter((re) => re.test(text)).map(String);
+  assert.deepEqual(hits, [], `공개 텍스트에 모델 이름이 있다: ${hits.join(", ")}`);
+  n++;
+});
+
+t("검사 패턴이 실제로 동작한다(legacy에는 이름이 있고, 가짜 이름은 통과한다)", () => {
+  assert.equal(hasModelName(JSON.stringify(policy.legacy)), true, "legacy 블록에는 이름이 있어야 검사가 의미 있다");
+  assert.equal(hasModelName("prov-a-m1 prov-b-m2 example-small"), false);
+  assert.equal(hasModelName("gpt-x"), true);
+  n++;
+});
+
+t("legacy 블록에 deprecated 표시와 제거 조건이 있다", () => {
+  assert.match(policy.legacy.deprecated, /DEC-077 이행용/);
+  assert.match(policy.legacy.deprecated, /비공개 review_grades가 설치·확인되면 제거/);
+  n++;
+});
+
+t("legacy 기본값이 DEC-077 표와 일치한다", () => {
   for (const [grade, expected] of Object.entries(DEC_077)) {
-    const g = policy.grades[grade];
+    const g = policy.legacy.grades[grade];
     assert.equal(g.default_model, expected.default_model, `${grade}.default_model`);
     assert.equal(g.default_effort, expected.default_effort, `${grade}.default_effort`);
   }
+  assert.deepEqual(Object.keys(policy.legacy.grades).sort(), ["gate", "low", "standard"]);
   n++;
 });
 
-t("모든 등급의 default_model 순위가 min_model 이상이다", () => {
-  for (const [grade, g] of Object.entries(policy.grades)) {
-    rankAtLeast(policy.model_order, g.default_model, g.min_model, `${grade} model`);
+t("legacy 모든 등급의 default_model 순위가 min_model 이상이다", () => {
+  for (const [grade, g] of Object.entries(policy.legacy.grades)) {
+    rankAtLeast(policy.legacy.model_order, g.default_model, g.min_model, `${grade} model`);
   }
   n++;
 });
 
-t("모든 등급의 default_effort 순위가 min_effort 이상이다(min null이면 any)", () => {
-  for (const [grade, g] of Object.entries(policy.grades)) {
+t("legacy 모든 등급의 default_effort 순위가 min_effort 이상이다(min null이면 any)", () => {
+  for (const [grade, g] of Object.entries(policy.legacy.grades)) {
     rankAtLeast(policy.effort_order, g.default_effort, g.min_effort, `${grade} effort`);
   }
+  n++;
+});
+
+t("규칙(rules)에 상향 전용·병합≠GATE·같은 등급 대체·한도 오류 반복 금지가 있다", () => {
+  assert.match(policy.rules.raise_only, /올릴 수만/);
+  assert.match(policy.rules.merge_is_not_gate, /병합 자체는 등급을 올리는 사유가 아니다/);
+  assert.match(policy.rules.same_grade_substitution, /하향이 아니다/);
+  assert.match(policy.rules.same_grade_substitution, /같은 고정 HEAD/);
+  assert.match(policy.rules.usage_limit, /같은 호출을 반복하지 않는다/);
   n++;
 });
 
