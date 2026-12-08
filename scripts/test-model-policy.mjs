@@ -1278,6 +1278,230 @@ check("FX-MP-053 RPL-414 trusted-source query: prints the branch only when origi
   assert.equal(JSON.parse(missing.stdout).code, "SOURCE_NOT_REGISTERED");
 });
 
+// ---------- RPL-395: installed runtime capabilities (check/status read it; install-approved installs it) ----------
+// Fixture only: "anthropic" and claude-* ids are fixture labels for the reviewer role, not real runtime proof.
+const CAPS_REL = "policy/runtime-capabilities.json";
+const CAPS_NAME = "runtime-capabilities.json";
+const RV_OPUS = "claude-opus-5-5";
+const RV_HAIKU = "claude-haiku-5-5";
+const RV_PROVIDER = "anthropic";
+const RV_FLAGS = { low: true, medium: true, high: true, xhigh: false, max: false };
+const rvTuple = effort => ({ provider: RV_PROVIDER, model: RV_OPUS, effort, mode: "standard" });
+const runCli = (args, env) => spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env: { PATH: process.env.PATH, ...env } });
+const RV_CHECK = ["check", "--role", "reviewer", "--model", RV_OPUS, "--effort", "medium", "--mode", "standard"];
+
+function reviewerPolicy(version = "v1", previous = null) {
+  return {
+    schema_version: 1,
+    policy_version: version,
+    previous_version: previous,
+    ...APPROVAL,
+    models: [
+      { provider: RV_PROVIDER, family: "claude-5", version: "5-5", id: RV_OPUS, enabled: true, efforts: { ...RV_FLAGS }, modes: { standard: true, fast: false } },
+      { provider: RV_PROVIDER, family: "claude-5", version: "5-5", id: RV_HAIKU, enabled: true, efforts: { ...RV_FLAGS }, modes: { standard: true, fast: false } },
+    ],
+    roles: { reviewer: { allowed: [rvTuple("medium"), rvTuple("high")], default: [] } },
+  };
+}
+// Opus is declared for low and medium only; the policy allows high, so high is denied by the runtime, not the policy.
+const capsOk = () => ({
+  [RV_PROVIDER]: {
+    models: [RV_OPUS, RV_HAIKU],
+    efforts: [...EFFORTS],
+    modes: [...MODES],
+    by_model: {
+      [RV_OPUS]: { efforts: ["low", "medium"], modes: ["standard"] },
+      [RV_HAIKU]: { efforts: ["low", "medium", "high"], modes: ["standard"] },
+    },
+  },
+});
+
+// Fixture repo whose trusted branch carries both the policy and a capabilities file, committed in one place.
+function policyRepoWithCaps(name, policyText, capsText, capsRel = CAPS_REL) {
+  const fx = policyRepoFixture(name, policyText);
+  fs.mkdirSync(path.dirname(path.join(fx.repo, capsRel)), { recursive: true });
+  fs.writeFileSync(path.join(fx.repo, capsRel), capsText);
+  git(fx.repo, ["add", capsRel]);
+  git(fx.repo, ["commit", "-q", "-m", "fixture: runtime capabilities"]);
+  git(fx.repo, ["push", "-q", fx.origin, "dev"]);
+  git(fx.repo, ["fetch", "-q", "origin"]);
+  return fx;
+}
+
+check("FX-MP-054 RPL-395: installed capabilities + ACTIVE policy: check with no flag ALLOWs reviewer claude-opus-5-5 medium; status reports the source", () => {
+  const iso = isolatedEnv("rpl395-allow");
+  writeJson(iso.defaultFile, reviewerPolicy());
+  writeJson(path.join(iso.dir, CAPS_NAME), capsOk());
+  const r = runCli(RV_CHECK, iso.env);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(JSON.parse(r.stdout).code, "ALLOW");
+  const st = runCli(["status"], iso.env);
+  assert.equal(st.status, 0, st.stderr);
+  assert.equal(JSON.parse(st.stdout).runtime_capabilities.state, "valid");
+});
+
+check("FX-MP-055 RPL-395: installed capabilities deny reviewer claude-opus-5-5 high (policy allows it, runtime does not declare it)", () => {
+  const iso = isolatedEnv("rpl395-high");
+  writeJson(iso.defaultFile, reviewerPolicy());
+  writeJson(path.join(iso.dir, CAPS_NAME), capsOk());
+  const r = runCli(["check", "--role", "reviewer", "--model", RV_OPUS, "--effort", "high", "--mode", "standard"], iso.env);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(JSON.parse(r.stdout).code, "RUNTIME_UNSUPPORTED");
+});
+
+check("FX-MP-056 RPL-395: unknown model with installed capabilities is DENY UNKNOWN_MODEL", () => {
+  const iso = isolatedEnv("rpl395-unknown");
+  writeJson(iso.defaultFile, reviewerPolicy());
+  writeJson(path.join(iso.dir, CAPS_NAME), capsOk());
+  const r = runCli(["check", "--role", "reviewer", "--model", "claude-unknown-9", "--effort", "medium", "--mode", "standard"], iso.env);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(JSON.parse(r.stdout).code, "UNKNOWN_MODEL");
+});
+
+check("FX-MP-057 RPL-395: no installed capabilities file keeps the fail-closed RUNTIME_UNSUPPORTED", () => {
+  const iso = isolatedEnv("rpl395-absent");
+  writeJson(iso.defaultFile, reviewerPolicy());
+  const r = runCli(RV_CHECK, iso.env);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(JSON.parse(r.stdout).code, "RUNTIME_UNSUPPORTED");
+  assert.equal(JSON.parse(runCli(["status"], iso.env).stdout).runtime_capabilities.state, "absent");
+});
+
+check("FX-MP-058 RPL-395: invalid installed capabilities (not JSON, bad effort, by_model outside models, unknown key, missing modes) are DENY RUNTIME_CAPABILITIES_INVALID", () => {
+  const base = capsOk()[RV_PROVIDER];
+  const cases = [
+    ["not JSON", "{ not json"],
+    ["unknown effort", { [RV_PROVIDER]: { ...base, efforts: ["ultra"] } }],
+    ["by_model outside models", { [RV_PROVIDER]: { ...base, by_model: { "claude-ghost": { efforts: ["low"], modes: ["standard"] } } } }],
+    ["unknown provider key", { [RV_PROVIDER]: { ...base, extra: true } }],
+    ["missing modes", { [RV_PROVIDER]: { models: base.models, efforts: base.efforts } }],
+  ];
+  for (const [label, body] of cases) {
+    const iso = isolatedEnv(`rpl395-invalid-${label.replace(/\W+/g, "-")}`);
+    writeJson(iso.defaultFile, reviewerPolicy());
+    const text = typeof body === "string" ? body : jsonText(body);
+    fs.mkdirSync(iso.dir, { recursive: true });
+    fs.writeFileSync(path.join(iso.dir, CAPS_NAME), text);
+    const r = runCli(RV_CHECK, iso.env);
+    assert.equal(r.status, 1, `${label}: ${r.stdout}${r.stderr}`);
+    assert.equal(JSON.parse(r.stdout).code, "RUNTIME_CAPABILITIES_INVALID", label);
+  }
+});
+
+check("FX-MP-059 RPL-395: an explicit --runtime-capabilities file overrides the installed file", () => {
+  const iso = isolatedEnv("rpl395-override");
+  writeJson(iso.defaultFile, reviewerPolicy());
+  fs.mkdirSync(iso.dir, { recursive: true });
+  fs.writeFileSync(path.join(iso.dir, CAPS_NAME), "{ not json");
+  const explicit = path.join(path.dirname(iso.dir), "explicit-caps.json");
+  writeJson(explicit, capsOk());
+  const r = runCli([...RV_CHECK, "--runtime-capabilities", explicit], iso.env);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(JSON.parse(r.stdout).code, "ALLOW");
+});
+
+check("FX-MP-060 RPL-395: install-approved installs the policy and the capabilities from the same trusted commit; check then ALLOWs with no flag", () => {
+  const policyText = jsonText(reviewerPolicy());
+  const capsText = jsonText(capsOk());
+  const fx = policyRepoWithCaps("rpl395-install-both", policyText, capsText);
+  const iso = installIso("rpl395-install-both");
+  const r = installCli(fx, iso.env);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.json.code, "INSTALLED");
+  assert.equal(r.json.capabilities, "installed");
+  assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), policyText);
+  const capsInstalled = path.join(iso.dir, CAPS_NAME);
+  assert.equal(fs.readFileSync(capsInstalled, "utf8"), capsText, "installed capabilities bytes must equal the approved blob");
+  assert.equal(fs.statSync(capsInstalled).mode & 0o777, 0o600);
+  assert.equal(JSON.parse(runCli(RV_CHECK, iso.env).stdout).code, "ALLOW");
+});
+
+check("FX-MP-061 RPL-395: --capabilities-file overrides the default path; a path outside the repo or equal to --file is INSTALL_SOURCE_INVALID", () => {
+  const alt = "policy/alt/caps.json";
+  const fx = policyRepoWithCaps("rpl395-alt-path", jsonText(reviewerPolicy()), jsonText(capsOk()), alt);
+  const iso = installIso("rpl395-alt-path");
+  const r = installCli(fx, iso.env, { extra: ["--capabilities-file", alt] });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.json.capabilities, "installed");
+  const traversal = installCli(fx, installIso("rpl395-alt-traversal").env, { extra: ["--capabilities-file", "../x.json"] });
+  assert.equal(traversal.json.code, "INSTALL_SOURCE_INVALID");
+  const same = installCli(fx, installIso("rpl395-alt-same").env, { extra: ["--capabilities-file", REL] });
+  assert.equal(same.json.code, "INSTALL_SOURCE_INVALID");
+});
+
+check("FX-MP-062 RPL-395: capabilities present only in the working copy (not committed) deny the whole install; nothing is written", () => {
+  const fx = policyRepoFixture("rpl395-untracked", jsonText(reviewerPolicy()));
+  fs.mkdirSync(path.dirname(path.join(fx.repo, CAPS_REL)), { recursive: true });
+  fs.writeFileSync(path.join(fx.repo, CAPS_REL), jsonText(capsOk()));
+  const iso = installIso("rpl395-untracked");
+  const r = installCli(fx, iso.env);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(r.json.code, "INSTALL_NOT_COMMITTED");
+  assert.equal(fs.existsSync(iso.defaultFile), false, "policy must not be installed when capabilities are refused");
+  assert.equal(fs.existsSync(path.join(iso.dir, CAPS_NAME)), false);
+});
+
+check("FX-MP-063 RPL-395: capabilities absent everywhere install the policy alone (capabilities: absent) and remove a stale installed copy", () => {
+  const fx = policyRepoFixture("rpl395-caps-absent", jsonText(reviewerPolicy()));
+  const iso = installIso("rpl395-caps-absent");
+  writeJson(path.join(iso.dir, CAPS_NAME), capsOk());
+  const r = installCli(fx, iso.env);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.json.code, "INSTALLED");
+  assert.equal(r.json.capabilities, "absent");
+  assert.equal(fs.existsSync(path.join(iso.dir, CAPS_NAME)), false, "a stale capabilities copy must not stay next to a new policy");
+});
+
+check("FX-MP-064 RPL-395: committed but schema-invalid capabilities deny the install with RUNTIME_CAPABILITIES_INVALID; nothing written", () => {
+  const badCaps = { [RV_PROVIDER]: { ...capsOk()[RV_PROVIDER], efforts: ["ultra"] } };
+  const fx = policyRepoWithCaps("rpl395-caps-bad", jsonText(reviewerPolicy()), jsonText(badCaps));
+  const iso = installIso("rpl395-caps-bad");
+  const r = installCli(fx, iso.env);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(r.json.code, "RUNTIME_CAPABILITIES_INVALID");
+  assert.equal(fs.existsSync(iso.defaultFile), false);
+  assert.equal(fs.existsSync(path.join(iso.dir, CAPS_NAME)), false);
+});
+
+check("FX-MP-065 RPL-395: a working-copy edit of the approved capabilities is INSTALL_WORKTREE_MISMATCH; nothing written", () => {
+  const fx = policyRepoWithCaps("rpl395-caps-edited", jsonText(reviewerPolicy()), jsonText(capsOk()));
+  fs.writeFileSync(path.join(fx.repo, CAPS_REL), jsonText({ [RV_PROVIDER]: { ...capsOk()[RV_PROVIDER], efforts: ["low"] } }));
+  const iso = installIso("rpl395-caps-edited");
+  const r = installCli(fx, iso.env);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(r.json.code, "INSTALL_WORKTREE_MISMATCH");
+  assert.equal(fs.existsSync(iso.defaultFile), false);
+});
+
+check("FX-MP-066 RPL-395: re-running install with identical policy and capabilities is ALREADY_INSTALLED (idempotent)", () => {
+  const fx = policyRepoWithCaps("rpl395-idem", jsonText(reviewerPolicy()), jsonText(capsOk()));
+  const iso = installIso("rpl395-idem");
+  assert.equal(installCli(fx, iso.env).json.code, "INSTALLED");
+  const again = installCli(fx, iso.env);
+  assert.equal(again.status, 0, again.stdout + again.stderr);
+  assert.equal(again.json.code, "ALREADY_INSTALLED");
+  assert.equal(again.json.capabilities, "already_installed");
+});
+
+check("FX-MP-067 RPL-395: same policy with changed capabilities replaces only the capabilities file (no policy archive, policy bytes unchanged)", () => {
+  const policyText = jsonText(reviewerPolicy());
+  const fx = policyRepoWithCaps("rpl395-caps-only-change", policyText, jsonText(capsOk()));
+  const iso = installIso("rpl395-caps-only-change");
+  assert.equal(installCli(fx, iso.env).status, 0);
+  const narrowed = { [RV_PROVIDER]: { ...capsOk()[RV_PROVIDER], by_model: { [RV_OPUS]: { efforts: ["low"], modes: ["standard"] } } } };
+  fs.writeFileSync(path.join(fx.repo, CAPS_REL), jsonText(narrowed));
+  git(fx.repo, ["commit", "-q", "-am", "fixture: narrow capabilities"]);
+  git(fx.repo, ["push", "-q", fx.origin, "dev"]);
+  git(fx.repo, ["fetch", "-q", "origin"]);
+  const r = installCli(fx, iso.env);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.json.capabilities, "installed");
+  assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), policyText);
+  assert.equal(fs.readFileSync(path.join(iso.dir, CAPS_NAME), "utf8"), jsonText(narrowed));
+  assert.equal(fs.existsSync(path.join(iso.dir, "model-policy.v1.json")), false, "no archive when the policy did not change");
+  assert.equal(JSON.parse(runCli(RV_CHECK, iso.env).stdout).code, "RUNTIME_UNSUPPORTED", "narrowed capabilities take effect");
+});
+
 let passed = 0;
 const failures = [];
 for (const { name, fn } of cases) {
