@@ -331,6 +331,29 @@ test("RPL-418 결정②: supersedes 쪽 해석 실패는 대체당한 문서를 
   assert.equal(snap.judged.results.find(r => r.id === "ADR-0001").eligibility, "effective");
 });
 
+// ---------- RPL-418 MINOR-2: 한 줄 관계 표기 작성 규칙을 고정한다(파서 동작은 바꾸지 않는다) ----------
+test("RPL-418 작성 규칙: 한 줄 superseded_by \"[[ID]]\"(따옴표)는 같은 ID로 정규화된다", () => {
+  const a2 = "---\nid: ADR-0002\nstatus: accepted\nsuperseded_by: \"[[ADR-0003]]\"\n---\n# 두번째 결정\n";
+  const a3 = "---\nid: ADR-0003\nstatus: accepted\nsupersedes:\n  - ADR-0002\n---\n# 세번째 결정\n";
+  const built = buildManifestFromSource(fakeSource({ "adr/ADR-0002.md": a2, "adr/ADR-0003.md": a3 }));
+  assert.deepEqual(built.errors, []);
+  assert.deepEqual(built.warnings, []);
+  assert.deepEqual(built.manifest.documents.find(d => d.id === "ADR-0002").superseded_by, ["ADR-0003"]);
+});
+
+test("RPL-418 작성 규칙: 따옴표 없는 한 줄 superseded_by [[ID]]는 경고 + 해석 실패(uncertain, unparsed_relation)", () => {
+  const a2 = "---\nid: ADR-0002\nstatus: accepted\nsuperseded_by: [[ADR-0003]]\n---\n# 두번째 결정\n";
+  const built = buildManifestFromSource(fakeSource({ "adr/ADR-0002.md": a2 }));
+  assert.equal(built.warnings.length, 1);
+  assert.match(built.warnings[0], /superseded_by 값 "\[ADR-0003\]"/);
+  const files = { "adr/ADR-0002.md": a2 };
+  const src = fakeSource({ ...files, [MANIFEST_FILE]: serializeManifest(built.manifest) });
+  const snap = judgeSnapshot({ repoId: "r1", ref: "origin/main", source: src, opts: { types: ["adr"], includeDraft: false, noPartial: false }, keys: [] });
+  const r2 = snap.judged.results.find(r => r.id === "ADR-0002");
+  assert.equal(r2.eligibility, "uncertain");
+  assert.equal(r2.reason, "unparsed_relation");
+});
+
 if (failed) {
   console.log(`${failed} knowledge core test(s) failed`);
   process.exit(1);
