@@ -52,3 +52,18 @@ For a recurring condition that can be checked mechanically, first locate its own
 A hook is eligible only when the target runtime supports the event and exposes the required trustworthy context. A notification or SessionEnd event is neither Merge approval nor completion proof. If that connection is unavailable, record the integration gap and continue the approved manual subset; do not create a new background worker or install global configuration as a workaround.
 
 An improvement is code-enforced only after the actual supported path exercises the check, rejects the relevant failure case, and preserves the approved success case. Source presence, a static contract test and a manually inspected example cannot replace that evidence.
+
+## Verification 5단계 템플릿 (Launch / Doctor / Drive / Evidence / Cleanup)
+
+Use these five steps as the common shape for verifying an operating change. Project-specific commands go in the project's own verification document; a worked example is finance-harness-fe `docs/verification.md` (RPL-384).
+
+- **Launch**: start the real client or runtime path under test, and record the target HEAD SHA and environment.
+- **Doctor**: check preconditions (installation, dependencies, permissions, conflicting state). If Doctor fails, stop and record the cause; do not continue to Drive.
+- **Drive**: run the actual user operation or scenario. Do not relax expected values, skip steps, or mark a skipped step as PASS.
+- **Evidence**: keep immutable outputs (command, exit code, relevant log or screenshot) and a result per step: `PASS` / `FAIL` / `NOT_RUN`.
+- **Cleanup**: remove temporary state (worktrees, fixtures, local accounts). Evidence stays after cleanup.
+
+Rules:
+- A procedure that has not been run is a draft. Label it as a draft until one run has produced Evidence.
+- Making a check pass by weakening it (relaxed expectation, removed step, skip) is prohibited. Record the failure instead.
+- Evidence is retained after Cleanup, so a later reviewer can inspect what was actually run.
