@@ -453,12 +453,17 @@ function mathExpressions(prose) {
 //      허용하고, 2개 이상 빠지거나 바뀐 요약(0.67 이하)은 누락으로 보는 경계다.
 //      공유되지 않은 단어 중 "핵심 토큰"이 있으면 근사로 보지 않는다(isKeyToken, approximateScore 참고).
 //      - 숫자: 단위 없는 숫자(3 → 5, 1,000 → 1000)는 NUMBER_TOKEN이 잡지 못하므로 여기서 막는다.
-//        영문 수사(one…twenty·hundred·thousand), 한글 수사(한·두·세…열, 하나·둘·셋…, 단위 붙은 형태 포함).
+//        영문 수사(one…twenty·hundred·thousand·zero·once·twice·dozen·million·billion), 한글 수사(한·두·세…열, 하나·둘·셋…, 단위 붙은 형태 포함).
 //      - 부정: not·no·never·cannot(can't 포함)·without 등, 한글 않·못·없·아니, 독립 토큰 '안',
-//        금지형 '마라/말 것'(마·말 계열). 한쪽에만 있는 접두어 불·미·비는 나머지 단어가 반대쪽에 있을 때만 막는다
-//        (불가능↔가능, 미지원↔지원. 미국·비용처럼 대응 단어가 없으면 무시).
+//        금지형 '마라/말 것'(마·말 계열), RPL-442: 말아야/말아야지/말자/말지, 안된다/안되/안돼.
+//        '마음·말하다·말씀'은 정확히 일치하지 않으므로 부정이 아니다.
+//        한쪽에만 있는 접두어 불·미·비는 나머지 단어가 반대쪽에 있을 때만 막는다
+//        (불가능↔가능, 미지원↔지원). RPL-442: 영문 un·in·im·dis·non도 어근(3자 이상)이 반대쪽에 있을 때만
+//        막는다(unsupported↔supported, inactive↔active. interest·import·under·display는 어근이 없으면 무시).
+//        미국·비용처럼 대응 단어가 없으면 무시.
 //      - 조건어: only·first·unless·except·always·never, 한글 만(정확히 일치)·먼저·반드시·항상.
 //      - 어순: 공유 내용 토큰(2글자 이상)의 상대 순서가 뒤바뀌면(A…B ↔ B…A) 근사로 보지 않는다.
+//        RPL-442: 영문 기능어(the·in·for 등)는 순서 비교에서 뺀다. 구절 삽입은 어순 역전이 아니다.
 //      알려진 한계(미해결): 반의어(before/after, must/may, enabled/disabled, 증가/감소)는 단어 집합만으로
 //      구분할 수 없어 잡지 않는다. 반의어 한 단어 교체는 근사 일치로 PASS될 수 있으며, 사람 검토가 필요하다.
 //      근사 일치는 원본 문장 수의 20%(최소 1)까지만 허용한다. 넘는 문장은 누락이다.
@@ -470,9 +475,14 @@ const PROSE_NOISE = /[*_`~"'“”‘’「」『』!?;:。、…()[\]{}]|(?<!\d
 const NEGATION_EN = new Set(["not", "no", "never", "none", "nor", "cannot", "without", "neither", "nothing", "nobody", "nowhere", "unable"]);
 const NEGATION_KO = ["않", "못", "없", "아니"];
 // 독립 부정 토큰과 금지형 어미(하지 마라, 실행하지 말 것). '마'/'말' 계열은 정확히 이 형태만 본다. 마음·말하다는 제외.
-const NEGATION_KO_TOKEN = /^(?:안|마|말)(?:라|세요|십시오|시오|아라|아요|아|고|라고)?$/u;
+// RPL-442: 금지형 '말아야/말아야지/말자/말지'와 부착형 '안된다/안되/안돼'도 부정이다. 마음·말하다·말씀은 정확히 일치하지 않으므로 제외된다.
+const NEGATION_KO_TOKEN = /^(?:(?:안|마|말)(?:라|세요|십시오|시오|아라|아요|아|고|라고)?|안(?:된다|되|돼)|말(?:아야지?|자|지))$/u;
 const NEGATION_PREFIXES_KO = ["불", "미", "비"];
-const NUMBER_WORDS_EN = new Set(["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "hundred", "thousand"]);
+// RPL-442: 영문 부정 접두어. 어근이 3자 이상이고 반대 문장에 있을 때만 뒤집힘으로 본다 (interest·import·under·display 오탐 방지).
+const NEGATION_PREFIXES_EN = ["un", "in", "im", "dis", "non"];
+const NUMBER_WORDS_EN = new Set(["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "hundred", "thousand", "million", "billion", "once", "twice", "dozen"]);
+// RPL-442: 어순 비교에서 제외하는 영문 기능어. 구절 삽입(in every region)을 어순 역전으로 오판하지 않게 한다.
+const FUNCTION_WORDS_EN = new Set(["the", "a", "an", "in", "on", "of", "to", "for", "is", "are", "and", "or", "at", "by", "with", "from", "as", "be"]);
 // 한글 수사 단독, 또는 수사 + 단위(세개·두번) + 선택적 조사(세개의). 세대·한다는 매칭되지 않는다.
 const NUMBER_WORDS_KO = /^(?:한|두|세|네|다섯|여섯|일곱|여덟|아홉|열|하나|둘|셋|넷|스물|서른|백|천)(?:개|명|번|가지|건|곳|단계|회|배|시간|년|개월)?(?:의|은|는|이|가|을|를|에|도)?$/u;
 const CONDITION_EN = new Set(["only", "first", "unless", "except", "always", "never"]);
@@ -502,25 +512,27 @@ function tokenOverlap(a, b) {
   return shared / size;
 }
 
-// `from`에만 있는 단어 중 부정 접두어(불·미·비)를 뗀 나머지가 `to`에 있으면 true (불가능 vs 가능).
-function prefixFlipped(from, to) {
+// `from`에만 있는 단어에서 부정 접두어를 뗀 나머지가 `to`에 있으면 true (불가능 vs 가능, unsupported vs supported).
+// minRest: 나머지 어근의 최소 길이(글자 수). 한글은 2, 영문은 3 (interest→terest 같은 우연한 일치를 막는다).
+function prefixFlipped(from, to, prefixes, minRest) {
   for (const token of from) {
     if (to.has(token)) continue;
-    for (const prefix of NEGATION_PREFIXES_KO) {
+    for (const prefix of prefixes) {
       const rest = token.slice(prefix.length);
-      if (token.startsWith(prefix) && [...rest].length >= 2 && to.has(rest)) return true;
+      if (token.startsWith(prefix) && [...rest].length >= minRest && to.has(rest)) return true;
     }
   }
   return false;
 }
 
 // 공유 내용 토큰 쌍 중 원본 순서와 초안 순서가 뒤바뀐 쌍이 하나라도 있으면 true (A…B ↔ B…A).
+// 영문 기능어는 순서 비교에서 뺀다 (RPL-442).
 function orderSwapped(aList, bList, bSet) {
   const firstA = new Map();
   aList.forEach((token, i) => { if (!firstA.has(token)) firstA.set(token, i); });
   const firstB = new Map();
   bList.forEach((token, i) => { if (!firstB.has(token)) firstB.set(token, i); });
-  const shared = [...firstA.keys()].filter((token) => bSet.has(token) && isContentToken(token));
+  const shared = [...firstA.keys()].filter((token) => bSet.has(token) && isContentToken(token) && !FUNCTION_WORDS_EN.has(token));
   shared.sort((x, y) => firstA.get(x) - firstA.get(y));
   for (let i = 0; i < shared.length; i++) {
     for (let j = i + 1; j < shared.length; j++) {
@@ -536,7 +548,8 @@ function orderSwapped(aList, bList, bSet) {
 function approximateScore(a, b) {
   for (const token of a.set) if (!b.set.has(token) && isKeyToken(token)) return 0;
   for (const token of b.set) if (!a.set.has(token) && isKeyToken(token)) return 0;
-  if (prefixFlipped(a.set, b.set) || prefixFlipped(b.set, a.set)) return 0;
+  if (prefixFlipped(a.set, b.set, NEGATION_PREFIXES_KO, 2) || prefixFlipped(b.set, a.set, NEGATION_PREFIXES_KO, 2)) return 0;
+  if (prefixFlipped(a.set, b.set, NEGATION_PREFIXES_EN, 3) || prefixFlipped(b.set, a.set, NEGATION_PREFIXES_EN, 3)) return 0;
   const score = tokenOverlap(a.set, b.set);
   if (score >= PROSE_SIMILARITY && orderSwapped(a.list, b.list, b.set)) return 0;
   return score;
