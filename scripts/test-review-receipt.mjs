@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { evaluateMergeReceiptGuard } from "./lib/review-receipt-merge-guard.mjs";
-import { verifyReviewReceipt, writeReviewReceipt, receiptRoot, receiptFilePath, fullReceiptPath, isValidRepo, isBoundaryPath, DEFAULT_POLICY_PATH } from "./lib/review-receipt.mjs";
+import { verifyReviewReceipt, writeReviewReceipt, receiptRoot, receiptFilePath, loadPrHistory, isValidRepo, isBoundaryPath, DEFAULT_POLICY_PATH } from "./lib/review-receipt.mjs";
 import { finishPr, EXIT, exitCodeFor } from "./pr-finish.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -697,7 +697,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   n++; console.log("ok - RPL-395 Delta: 기준 full 이 있고 경계 밖 변경이면 delta low 가 통과한다");
 
   // 2. 최신 영수증이 delta 로 덮여도 full 이력은 남는다.
-  assert.equal(existsSync(fullReceiptPath(ROOT, REPO, PR, A)), true);
+  assert.equal(loadPrHistory(ROOT, REPO, PR).some((r) => r.head_sha === A), true);
   n++; console.log("ok - RPL-395 Delta: delta 기록이 기준 full 영수증 이력을 지우지 않는다");
 
   // 3. 경계 경로가 바뀌면 delta low 는 거부한다.
@@ -830,6 +830,70 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(n4.ok, false, "비 ASCII 경계 경로 변경 delta low 는 거부해야 한다");
   assert.match(n4.message, /경계 경로/);
   n++; console.log("ok - RPL-395 리뷰 N4: 비 ASCII 경로(scripts/ci/)도 경계로 판정해 delta low 를 거부한다");
+  // ---- 8c. RPL-395 D1: 기준 선택·같은 SHA 재기록(append-only) 회귀 ----
+  // Case 1: 과거의 깨끗한 full(A gate)을 기준으로 골라 뒤의 CHANGES_REQUIRED(B, MAJOR 2)를 건너뛸 수 없다.
+  clearReceipts();
+  putReceipt(good({ head_sha: A, grade: "gate" }));
+  putReceipt(good({ head_sha: B, grade: "gate", verdict: "CHANGES_REQUIRED", findings: { blocker: 0, major: 2, minor: 0 } }));
+  putReceipt(delta({ head_sha: C, base_sha: A, grade: "gate", delta_grade: "low" }));
+  const case1 = dverify(C);
+  assert.equal(case1.ok, false, "Case 1: 최신 full(B)이 아닌 A 기준의 low delta 는 거부해야 한다");
+  assert.equal(case1.stopped_reason, "review_receipt_insufficient");
+  assert.match(case1.message, /최신 full/);
+  n++; console.log("ok - RPL-395 D1 Case 1: 과거 깨끗한 full 기준의 low delta 는 최신 CHANGES_REQUIRED full 을 건너뛰므로 거부한다");
+
+  // Case 2: 낮은 full(A low) 기준의 delta 는 PR 최대 등급(B gate)을 우회할 수 없다.
+  clearReceipts();
+  putReceipt(good({ head_sha: A, grade: "low", reviewer_model: "sonnet", reviewer_effort: "low" }));
+  putReceipt(good({ head_sha: B, grade: "gate" }));
+  putReceipt(delta({ head_sha: E, base_sha: A, grade: "low", delta_grade: "low" }));
+  const case2 = dverify(E);
+  assert.equal(case2.ok, false, "Case 2: 가드 파일이 바뀐 A(low) 기준 delta 는 거부해야 한다");
+  assert.equal(case2.stopped_reason, "review_receipt_insufficient");
+  n++; console.log("ok - RPL-395 D1 Case 2: 낮은 과거 full 기준 delta 는 PR 최대 등급(gate)과 최신 기준 위반으로 거부한다");
+
+  // Case 3: 같은 SHA 를 낮은 등급으로 다시 기록해도 이력의 gate 는 지워지지 않고, 그 낮은 full 은 병합 영수증이 되지 못한다.
+  clearReceipts();
+  putReceipt(good({ head_sha: A, grade: "gate" }));
+  putReceipt(good({ head_sha: A, grade: "low", reviewer_model: "sonnet", reviewer_effort: "low" }));
+  const hist3 = loadPrHistory(ROOT, REPO, PR).filter((r) => r.head_sha === A).map((r) => r.grade).sort();
+  assert.deepEqual(hist3, ["gate", "low"], "같은 SHA 재기록은 덮어쓰지 않고 추가되어야 한다");
+  const case3a = dverify(A);
+  assert.equal(case3a.ok, false, "Case 3: 같은 SHA 를 낮은 등급으로 재기록한 full 은 병합 영수증이 아니다");
+  assert.equal(case3a.stopped_reason, "review_receipt_insufficient");
+  putReceipt(delta({ head_sha: B, base_sha: A, grade: "gate", delta_grade: "low" }));
+  const case3b = dverify(B);
+  assert.equal(case3b.ok, false, "Case 3: 등급을 낮춰 기록된 최신 full 은 delta 기준이 될 수 없다");
+  assert.match(case3b.message, /낮습니다/);
+  n++; console.log("ok - RPL-395 D1 Case 3: 같은 SHA 낮은 재기록은 gate 이력을 지우지 못하고 병합·delta 기준이 되지 못한다");
+
+  // ---- 8d. RPL-395 D2: fail-closed 허용 목록. 목록 밖 파일은 모두 경계(한 파일씩 격리 검사) ----
+  const D2_BOUNDARY = [
+    "scripts/lib/user-local-state.mjs", "scripts/gh-merge-allow.mjs", "scripts/gh-api-read-allow.mjs",
+    ".claude/agents/independent-reviewer.md", "scripts/git-identity-guard.mjs", "hooks/pre-commit",
+    "hooks/git-identity/check.sh", "scripts/model-policy.mjs", "bin/tool", "Makefile", "setup.sh",
+    "scripts/lib/oh-my-ai-dep.mjs", "docs/contracts/model-policy.md", "scripts/brand-new.mjs",
+  ];
+  for (const rel of D2_BOUNDARY) {
+    git("checkout", "-q", "--detach", B);
+    const X = commit(rel, "x\n", `d2 ${rel}`);
+    clearReceipts();
+    putReceipt(good({ head_sha: A, grade: "gate" }));
+    putReceipt(delta({ head_sha: X, grade: "gate", delta_grade: "low" }));
+    const r = dverify(X);
+    assert.equal(r.ok, false, `D2: ${rel} 는 저위험 허용 목록 밖이므로 delta low 를 거부해야 한다`);
+    assert.match(r.message, /경계 경로 또는 저위험/);
+    n++; console.log(`ok - RPL-395 D2: ${rel} 는 경계로 판정되어 delta low 를 거부한다`);
+  }
+  for (const rel of ["docs/notes.md", "skills/f1/SKILL.md"]) {
+    git("checkout", "-q", "--detach", B);
+    const X = commit(rel, "x\n", `d2 ok ${rel}`);
+    clearReceipts();
+    putReceipt(good({ head_sha: A, grade: "gate" }));
+    putReceipt(delta({ head_sha: X, grade: "gate", delta_grade: "low" }));
+    assert.equal(dverify(X).ok, true, `D2: ${rel} 는 저위험 허용 목록이므로 delta low 를 받는다`);
+    n++; console.log(`ok - RPL-395 D2: ${rel} 는 저위험으로 판정되어 delta low 를 받는다`);
+  }
   clearReceipts();
 }
 

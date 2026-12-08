@@ -106,10 +106,9 @@ export function receiptFilePath(root, repo, pr) {
   return file;
 }
 
-// RPL-395 Delta: 같은 PR의 full 영수증 이력 파일. 최신 영수증(pr-N.json)이 delta 로 덮여도 이 파일은 남는다.
-export function fullReceiptPath(root, repo, pr, sha) {
-  if (!SHA_RE.test(sha)) throw new ReceiptError(RECEIPT_REASON.invalid, "full 영수증 이력 경로의 SHA 형식이 맞지 않습니다");
-  return receiptFilePath(root, repo, pr).replace(/pr-(\d+)\.json$/, `pr-$1.full-${sha}.json`);
+// RPL-395 Delta(D1): 같은 PR의 full 영수증 이력 디렉터리(append-only). 최신 영수증(pr-N.json)과 별도로 모든 full 을 남긴다.
+export function fullsDirPath(root, repo, pr) {
+  return receiptFilePath(root, repo, pr).replace(/pr-(\d+)\.json$/, "pr-$1.fulls");
 }
 
 const isCount = (v) => Number.isInteger(v) && v >= 0;
@@ -148,6 +147,11 @@ export function isBoundaryPath(file, delta) {
   return delta.boundary_paths.some((glob) => globToRe(glob).test(file));
 }
 
+// 저위험 허용 목록(RPL-395 D2, fail-closed): 허용 목록에 맞고 경계가 아닌 파일만 저위험이다. 목록 밖의 파일은 전부 경계로 본다.
+export function isLowRiskPath(file, delta) {
+  return delta.low_risk_paths.some((glob) => globToRe(glob).test(file)) && !isBoundaryPath(file, delta);
+}
+
 // base..head 사이 바뀐 파일 목록. git 이 없거나 SHA를 찾지 못하면 null(호출자는 fail-closed 로 처리한다).
 export function changedPathsBetween(cwd, base, head) {
   if (!SHA_RE.test(base) || !SHA_RE.test(head)) return null;
@@ -172,19 +176,53 @@ function readJsonRegularFile(file) {
   }
 }
 
-// delta 영수증 판정에 필요한 맥락: 기준 full 영수증(없으면 null)과 바뀐 파일 목록(알 수 없으면 null).
-export function loadDeltaContext(receipt, { root, cwd }) {
-  if (receipt?.review_kind !== "delta") return null;
-  const ctx = { base: null, changedPaths: null };
-  let file;
+const RANK = (g) => GRADE_ORDER.indexOf(g);
+export function maxGrade(receipts) {
+  return receipts.reduce((m, r) => (RANK(r.grade) > RANK(m) ? r.grade : m), receipts.length ? receipts[0].grade : null);
+}
+
+function readJsonStrict(file) {
+  const st = fs.lstatSync(file);
+  if (st.isSymbolicLink() || !st.isFile()) throw new ReceiptError(RECEIPT_REASON.invalid, `영수증 이력 파일이 일반 파일이 아닙니다: ${path.basename(file)}`);
   try {
-    file = fullReceiptPath(root, receipt.repo, receipt.pr, receipt.base_sha);
+    return JSON.parse(fs.readFileSync(file, "utf8"));
   } catch {
-    return ctx;
+    throw new ReceiptError(RECEIPT_REASON.invalid, `영수증 이력 JSON이 깨졌습니다: ${path.basename(file)}`);
   }
-  ctx.base = readJsonRegularFile(file);
-  if (ctx.base !== null) ctx.changedPaths = changedPathsBetween(cwd, receipt.base_sha, receipt.head_sha);
-  return ctx;
+}
+
+// PR의 full 영수증 이력을 추가 순서대로 읽는다. 깨진 항목이 있으면 전체를 거부한다(fail-closed).
+export function loadPrHistory(root, repo, pr) {
+  const dir = fullsDirPath(root, repo, pr);
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch (e) {
+    if (e.code === "ENOENT") return [];
+    throw new ReceiptError(RECEIPT_REASON.invalid, `영수증 이력을 읽지 못했습니다: ${e.code ?? e.message}`);
+  }
+  return names.filter((n) => n.endsWith(".json")).sort().map((name) => {
+    const r = readJsonStrict(path.join(dir, name));
+    const shape = receiptShapeProblem(r);
+    if (shape || r.review_kind === "delta") throw new ReceiptError(RECEIPT_REASON.invalid, `영수증 이력 항목이 맞지 않습니다(${name}): ${shape ?? "delta는 이력에 들어갈 수 없습니다"}`);
+    return r;
+  });
+}
+
+// 검증 맥락: 이 PR의 full 이력(최신 pr-N.json 이 full 이면 포함) 과, delta 일 때 기준 SHA 이후 바뀐 파일 목록.
+export function buildCheckContext(receipt, { root, cwd }) {
+  const fulls = loadPrHistory(root, receipt.repo, receipt.pr);
+  const shapeOk = receiptShapeProblem(receipt) === null;
+  if (shapeOk && receipt.review_kind !== "delta") {
+    const same = JSON.stringify(receipt);
+    if (!fulls.some((f) => JSON.stringify(f) === same)) fulls.push(receipt);
+  }
+  let changedPaths = null;
+  if (shapeOk && receipt.review_kind === "delta") {
+    const latest = fulls[fulls.length - 1];
+    if (latest && latest.head_sha === receipt.base_sha) changedPaths = changedPathsBetween(cwd, receipt.base_sha, receipt.head_sha);
+  }
+  return { fulls, changedPaths };
 }
 
 // 검수자 한 명(provider·model·effort)이 주어진 등급을 판정할 수 있는지 본다. 판정 결과 { ok } 또는 { ok:false, reason, message }.
@@ -220,50 +258,50 @@ function reviewerCovers(tuple, grade, policy, privatePolicy) {
   return { ok: true };
 }
 
-// delta 전용 판정(RPL-395 Delta). PR 등급은 기준 full 영수증의 등급으로 고정한다(recorder 가 쓴 grade 는 믿지 않는다).
-function deltaChecks(receipt, deltaCtx, policy, privatePolicy) {
+// delta 전용 판정(RPL-395 Delta). PR 등급은 full 이력의 최대 등급이며, delta 는 그 이력의 최신 full 위에서만 인정한다.
+function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade) {
   const fail = (reason, message) => ({ ok: false, reason, message });
-  // N3: 같은 SHA의 delta 는 기준 지적을 닫았다고 볼 수 없다(기준과 다른 HEAD여야 한다).
+  // N3: 같은 SHA 의 delta 는 기준 지적을 닫았다고 볼 수 없다.
   if (receipt.base_sha === receipt.head_sha) {
     return fail(RECEIPT_REASON.rejected, "delta 기준 SHA가 검수 HEAD와 같습니다. 같은 SHA의 delta로는 지적을 닫을 수 없습니다. full 검수를 받으세요");
   }
-  if (!deltaCtx || !deltaCtx.base) {
+  if (!ctx.fulls.some((f) => f.head_sha === receipt.base_sha)) {
     return fail(RECEIPT_REASON.insufficient, `delta 검수의 기준 full 영수증(base_sha ${receipt.base_sha.slice(0, 12)})이 없습니다. 이 PR의 이전 SHA에 full 검수 영수증이 먼저 있어야 합니다`);
   }
-  const base = deltaCtx.base;
-  if (base.repo !== receipt.repo || base.pr !== receipt.pr || base.head_sha !== receipt.base_sha) {
-    return fail(RECEIPT_REASON.mismatch, "기준 full 영수증이 이 PR 또는 base_sha와 맞지 않습니다");
+  // D1(b): 기준은 반드시 이 PR의 최신 full 이다. 과거의 깨끗한 full 을 골라 뒤의 지적·상향 기록을 건너뛸 수 없다.
+  const base = ctx.fulls[ctx.fulls.length - 1];
+  if (base.head_sha !== receipt.base_sha) {
+    return fail(RECEIPT_REASON.insufficient, `기준 full 영수증은 이 PR의 최신 full이어야 합니다(최신 ${base.head_sha.slice(0, 12)}, 지정 ${receipt.base_sha.slice(0, 12)})`);
   }
-  if (receiptShapeProblem(base) !== null || (base.review_kind ?? "full") !== "full") {
-    return fail(RECEIPT_REASON.invalid, "기준 영수증 형식이 맞지 않거나 full 영수증이 아닙니다");
+  if (base.repo !== receipt.repo || base.pr !== receipt.pr) {
+    return fail(RECEIPT_REASON.mismatch, "기준 full 영수증이 이 PR과 맞지 않습니다");
   }
   if (!BASE_VERDICTS.includes(base.verdict)) {
     return fail(RECEIPT_REASON.rejected, `기준 full 영수증 판정이 ${BASE_VERDICTS.join("/")}가 아닙니다: ${base.verdict}`);
   }
-  // N1: PR 등급은 기준 full 영수증의 등급이다. recorder 가 준 grade 가 다르면 거부한다(등급 낮춰 기록하는 우회 차단).
-  if (receipt.grade !== base.grade) {
-    return fail(RECEIPT_REASON.insufficient, `delta의 PR 등급(${receipt.grade})은 기준 full 영수증 등급(${base.grade})과 같아야 합니다`);
+  // D1(c): 최신 full 의 등급도 PR 최대 등급이어야 한다(등급을 내려 기록한 full 은 기준이 될 수 없다).
+  if (base.grade !== prGrade) {
+    return fail(RECEIPT_REASON.insufficient, `기준 full 영수증 등급 ${base.grade}이 PR 최대 등급 ${prGrade}보다 낮습니다`);
   }
-  // 기준 full 영수증의 검수자도 현재 정책에서 그 등급을 판정할 수 있어야 한다.
-  const baseCover = reviewerCovers(
+  const cover = reviewerCovers(
     { provider: base.reviewer_provider, model: base.reviewer_model, effort: base.reviewer_effort },
     base.grade, policy, privatePolicy,
   );
-  if (!baseCover.ok) return fail(RECEIPT_REASON.insufficient, `기준 full 영수증 검수자가 현재 정책을 통과하지 않습니다: ${baseCover.message}`);
-  const prGrade = base.grade;
-  const floorOk = (grade) => GRADE_ORDER.indexOf(grade) >= GRADE_ORDER.indexOf(prGrade);
+  if (!cover.ok) return fail(RECEIPT_REASON.insufficient, `기준 full 영수증 검수자가 현재 정책을 통과하지 않습니다: ${cover.message}`);
+  const floorOk = (grade) => RANK(grade) >= RANK(prGrade);
   // N3: 기준에 미해결 지적(MERGE_READY 아님 또는 BLOCKER·MAJOR>0)이 있으면 delta 로 등급을 낮출 수 없다.
   const baseClean = base.verdict === "MERGE_READY" && base.findings.blocker === 0 && base.findings.major === 0;
   if (!baseClean && !floorOk(receipt.delta_grade)) {
     return fail(RECEIPT_REASON.insufficient, `기준 full 영수증에 미해결 지적(${base.verdict}, BLOCKER ${base.findings.blocker}·MAJOR ${base.findings.major})이 있어 delta 등급을 ${prGrade} 아래로 낮출 수 없습니다`);
   }
   if (!floorOk(receipt.delta_grade)) {
-    if (deltaCtx.changedPaths === null) {
+    // D2: 낮추려면 바뀐 모든 파일이 저위험 허용 목록에 있어야 한다. 확인 못 하면 낮추지 않는다(fail-closed).
+    if (ctx.changedPaths === null || ctx.changedPaths === undefined) {
       return fail(RECEIPT_REASON.insufficient, "변경 파일을 확인할 수 없어(git 없음 또는 SHA 확인 실패) delta 등급을 PR 등급보다 낮출 수 없습니다(fail-closed). PR 전체 등급으로 검수하세요");
     }
-    const hit = deltaCtx.changedPaths.filter((p) => isBoundaryPath(p, policy.delta));
-    if (hit.length > 0) {
-      return fail(RECEIPT_REASON.insufficient, `경계 경로가 바뀌어 delta 등급을 낮출 수 없습니다(${hit.slice(0, 3).join(", ")}). PR 전체 등급 ${prGrade}으로 검수하세요`);
+    const outside = ctx.changedPaths.filter((p) => !isLowRiskPath(p, policy.delta));
+    if (outside.length > 0) {
+      return fail(RECEIPT_REASON.insufficient, `경계 경로 또는 저위험 허용 목록 밖의 파일이 바뀌어 delta 등급을 낮출 수 없습니다(${outside.slice(0, 3).join(", ")}). PR 전체 등급 ${prGrade}으로 검수하세요`);
     }
   }
   return { ok: true };
@@ -272,8 +310,8 @@ function deltaChecks(receipt, deltaCtx, policy, privatePolicy) {
 // 영수증 판정. 통과면 { ok: true }, 아니면 { ok: false, reason, message }.
 // 순서: 형식 → 대상 일치(repo·PR·HEAD) → 판정·지적 → 검수자 등급 → delta 규칙 → 검수자 독립성.
 // privatePolicy: 검증된 활성 비공개 정책(review_grades 있음)이면 그 허용 목록으로 판정한다. null이면 legacy(DEC-077) 판정.
-// deltaCtx: delta 영수증일 때만 필요하다(loadDeltaContext). full 영수증이면 무시한다.
-export function checkReceipt(receipt, expect, policy, privatePolicy = null, deltaCtx = null) {
+// ctx: buildCheckContext 결과(PR full 이력과 delta 의 변경 파일). 없으면 영수증 자신만 이력으로 본다.
+export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx = null) {
   const fail = (reason, message) => ({ ok: false, reason, message });
   const shape = receiptShapeProblem(receipt);
   if (shape) return fail(RECEIPT_REASON.invalid, `영수증 형식 오류: ${shape}`);
@@ -290,7 +328,14 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, delt
     return fail(RECEIPT_REASON.rejected, `BLOCKER ${receipt.findings.blocker}건, MAJOR ${receipt.findings.major}건이 남아 있습니다`);
   }
   const isDelta = receipt.review_kind === "delta";
-  // delta 는 검수자가 delta 등급을 판정했는지 본다. PR 등급 자체는 기준 full 영수증이 증명한다.
+  // D1(c): 이 PR의 full 이력 최대 등급이 영수증 등급과 같아야 한다. 같은 SHA 재기록·하향 기록은 여기서 막힌다.
+  const fulls = ctx ? ctx.fulls : [receipt];
+  if (fulls.length === 0) return fail(RECEIPT_REASON.insufficient, "기준 full 영수증이 없습니다. 이 PR의 full 검수 영수증이 먼저 있어야 합니다");
+  const prGrade = maxGrade(fulls);
+  if (receipt.grade !== prGrade) {
+    return fail(RECEIPT_REASON.insufficient, `영수증 등급 ${receipt.grade}이 이 PR의 최대 등급 ${prGrade}과 다릅니다(등급 하향 기록 금지, 기준 full 영수증 등급 ${prGrade})`);
+  }
+  // delta 는 검수자가 delta 등급을 판정했는지 본다. PR 등급 자체는 full 이력이 증명한다.
   const grade = isDelta ? receipt.delta_grade : receipt.grade;
   const cover = reviewerCovers(
     { provider: receipt.reviewer_provider ?? DEFAULT_PROVIDER, model: receipt.reviewer_model, effort: receipt.reviewer_effort },
@@ -298,7 +343,7 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, delt
   );
   if (!cover.ok) return cover;
   if (isDelta) {
-    const d = deltaChecks(receipt, deltaCtx, policy, privatePolicy);
+    const d = deltaChecks(receipt, ctx, policy, privatePolicy, prGrade);
     if (!d.ok) return d;
   }
   if (typeof receipt.reviewer_id !== "string" || receipt.reviewer_id === "") {
@@ -348,8 +393,13 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   } catch {
     return { ok: false, stopped_reason: RECEIPT_REASON.invalid, message: "영수증 JSON이 깨졌습니다" };
   }
-  const deltaCtx = loadDeltaContext(receipt, { root: rootDir, cwd });
-  const result = checkReceipt(receipt, { repo, pr, sha }, policy, loadPrivateReviewGrades(env), deltaCtx);
+  let ctx;
+  try {
+    ctx = buildCheckContext(receipt, { root: rootDir, cwd });
+  } catch (e) {
+    return { ok: false, stopped_reason: e.reason ?? RECEIPT_REASON.invalid, message: e.message };
+  }
+  const result = checkReceipt(receipt, { repo, pr, sha }, policy, loadPrivateReviewGrades(env), ctx);
   if (!result.ok) return { ok: false, stopped_reason: result.reason, message: result.message };
   return { ok: true, receipt };
 }
@@ -363,14 +413,29 @@ function writeJsonAtomic(file, value) {
 }
 
 // 영수증 기록. 형식이 맞으면 원자적으로 쓴다(임시 파일 → rename). 판정 통과 여부는 저장과 무관하다.
-// 최신 영수증(pr-N.json)은 항상 덮어쓴다. full 영수증은 SHA별 이력 파일에도 남겨, 뒤의 delta 가 기준을 지우지 못하게 한다.
+// 최신 영수증(pr-N.json)은 덮어쓴다. full 영수증은 이력 디렉터리에 추가만 한다(같은 SHA 재기록도 덮어쓰지 않는다, D1).
 export function writeReviewReceipt(receipt, { root }) {
   const shape = receiptShapeProblem(receipt);
   if (shape) throw new ReceiptError(RECEIPT_REASON.invalid, `영수증 형식 오류: ${shape}`);
   const file = receiptFilePath(root, receipt.repo, receipt.pr);
   writeJsonAtomic(file, receipt);
-  if (receipt.review_kind !== "delta") {
-    writeJsonAtomic(fullReceiptPath(root, receipt.repo, receipt.pr, receipt.head_sha), receipt);
-  }
+  if (receipt.review_kind !== "delta") appendFullReceipt(root, receipt);
   return file;
+}
+
+function appendFullReceipt(root, receipt) {
+  const dir = fullsDirPath(root, receipt.repo, receipt.pr);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const names = fs.readdirSync(dir).filter((n) => /^\d{8}-/.test(n));
+    const next = names.reduce((m, n) => Math.max(m, Number(n.slice(0, 8))), 0) + 1;
+    const file = path.join(dir, `${String(next).padStart(8, "0")}-${receipt.head_sha}.json`);
+    try {
+      fs.writeFileSync(file, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+      return file;
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+    }
+  }
+  throw new ReceiptError(RECEIPT_REASON.invalid, "영수증 이력 파일 이름을 정하지 못했습니다");
 }

@@ -8,7 +8,7 @@
 // 종료 코드: verify 통과 0, 거부 1, 사용법 오류 2.
 // 저장 위치: ${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/review-receipts/ (OH_MY_AI_STATE_ROOT 로 덮어쓸 수 있다).
 import { fileURLToPath } from "node:url";
-import { RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, loadDeltaContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, REVIEW_KINDS, GRADE_ORDER } from "./lib/review-receipt.mjs";
+import { RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, REVIEW_KINDS, GRADE_ORDER } from "./lib/review-receipt.mjs";
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 const USAGE = `사용법:
@@ -94,8 +94,8 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
   };
   const file = writeReviewReceipt(receipt, { root: receiptRoot(env) });
   // 저장은 기록일 뿐이다. 통과 여부는 같은 기준으로 바로 알려 준다(거부된 영수증도 감사용으로 남긴다).
-  const deltaCtx = loadDeltaContext(receipt, { root: receiptRoot(env), cwd: process.cwd() });
-  const check = checkReceipt(receipt, { repo: opts.repo, pr: opts.pr, sha: opts.sha }, loadReviewPolicy(policyPath), loadPrivateReviewGrades(env), deltaCtx);
+  const ctx = buildCheckContext(receipt, { root: receiptRoot(env), cwd: process.cwd() });
+  const check = checkReceipt(receipt, { repo: opts.repo, pr: opts.pr, sha: opts.sha }, loadReviewPolicy(policyPath), loadPrivateReviewGrades(env), ctx);
   return { file, ok: check.ok, message: check.ok ? "병합 검증 통과 가능" : `병합 검증 거부 예상: ${check.message}` };
 }
 

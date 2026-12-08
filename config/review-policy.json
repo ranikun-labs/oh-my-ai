@@ -77,7 +77,7 @@
       "unchanged_pass": "이전 HEAD가 PASS(MERGE_READY)이고 그 뒤 변경이 없으면 Reviewer를 다시 부르지 않는다. 기존 영수증이 그대로 유효하다.",
       "grade_guide": "문서·표기 수정은 low(또는 정적 검증), 일반 기능 변경은 standard, 복잡한 기능 변경은 high.",
       "keep_full_grade": "보안·권한·DB·병합 가드·Owner 확인 경로(boundary_paths, boundary_path_keywords)를 건드리거나, 미해결 지적이 그런 경계에 관한 것이면 PR의 전체 등급을 유지한다.",
-      "lower_only_if": "delta 등급을 PR 등급보다 낮추려면 모두 충족해야 한다: (1) 같은 PR의 이전 SHA에 PR 등급 이상의 full 영수증이 있다, (2) delta 검수자(독립)가 delta 등급을 판정에 명시했다, (3) delta가 boundary_paths·boundary_path_keywords 어느 것도 건드리지 않았다. 변경 파일을 확인할 수 없으면 낮추지 않는다.",
+      "lower_only_if": "delta 등급을 PR 등급보다 낮추려면 모두 충족해야 한다: (1) 기준 영수증이 이 PR의 최신 full(이력의 최대 등급과 같은 등급)이다, (2) delta 검수자(독립)가 delta 등급을 판정에 명시했다, (3) 바뀐 모든 파일이 low_risk_paths(docs·fixtures·skills) 안에 있고 boundary_paths·boundary_path_keywords 어디에도 걸리지 않는다. 목록 밖의 파일은 모두 경계로 본다. 변경 파일을 확인할 수 없으면 낮추지 않는다.",
       "main_writer_cannot_lower": "Main과 Writer는 delta 등급을 낮출 수 없다. 낮추는 판정은 독립 검수자만 한다."
     },
     "boundary_paths": [
@@ -104,13 +104,19 @@
       "skills/agent-review/**",
       "skills/dev-main-flow/**",
       "skills/senior/**",
-      "skills/adaptive-goal-closure/**"
+      "skills/adaptive-goal-closure/**",
+      "docs/contracts/**"
     ],
     "boundary_path_keywords": [
       "auth",
       "permission",
       "migration",
       "secret"
+    ],
+    "low_risk_paths": [
+      "docs/**",
+      "fixtures/**",
+      "skills/**"
     ]
   }
 }
