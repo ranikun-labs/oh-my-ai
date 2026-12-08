@@ -105,3 +105,21 @@ test("배포 역할에 IAM 쓰기 권한이 없고, 실행 역할은 템플릿�
   assert.match(cf, /Service: lambda\.amazonaws\.com\n\s+Action: sts:AssumeRole/);
   assert.match(cf, /Key: Project\n\s+Value: remote-harness-pilot\n\s+- Key: ManagedBy\n\s+Value: script/);
 });
+
+test("CreateExecRole: 기존 실행 역할 재사용 옵션 (기본 true, ExecRole만 조건부)", () => {
+  assert.match(cf, /CreateExecRole:\n\s+Type: String\n\s+Default: "true"\n\s+AllowedValues: \["true", "false"\]/);
+  assert.match(cf, /CreateExec: !Equals \[!Ref CreateExecRole, "true"\]/);
+  assert.match(cf, /ExecRole:\n\s+Type: AWS::IAM::Role\n\s+Condition: CreateExec\n/);
+  // 배포 역할 정책은 두 모드에서 같아야 한다: ExecRole 리소스를 참조하지 않는다
+  assert.doesNotMatch(cf, /GetAtt ExecRole|!Ref ExecRole|Fn::GetAtt:\s*\[?\s*ExecRole/);
+  const deployPart = cf.slice(cf.indexOf("  DeployRole:"));
+  assert.doesNotMatch(deployPart, /ExecRole\./);
+  const arn = "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${FunctionName}-${Region}-exec";
+  const stmts = cf.split(/\n\s+- Sid: /).slice(1);
+  for (const sid of ["ExecRoleRead", "PassExecRoleToLambdaOnly"]) {
+    const s = stmts.find((x) => x.startsWith(sid));
+    assert.ok(s.split("\n").some((l) => l.trim() === `Resource: !Sub ${arn}`), `${sid}는 파라미터로 만든 ARN을 써야 한다`);
+  }
+  const iamActions = [...cf.matchAll(/^\s+- (iam:\w+)\s*$|Action: (iam:\w+)/gm)].map((m) => m[1] || m[2]).sort();
+  assert.deepEqual(iamActions, ["iam:GetRole", "iam:ListRoleTags", "iam:PassRole"]);
+});
