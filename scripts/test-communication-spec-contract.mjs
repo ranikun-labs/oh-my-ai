@@ -239,7 +239,7 @@ for (const [label, phrase] of [
   ["report field 7 not approval", "- 승인 아님: 이 보고는 Owner 승인이 아니다."],
   ["event uuid identity", "런타임 event_uuid(`list_events`·`get_event`)"],
   ["uuid once", "같은 uuid는 1회만 처리한다."],
-  ["latest event wins", "가장 늦은 이벤트를 최신 후보로 본다."],
+  ["latest event wins", "가장 늦은 것(형식 불문)을 본다."],
   ["expired report invalid", "유효기간이 지난 보고는 무효다."],
   ["list_sessions mine", "`list_sessions` mine"],
   ["no owner handoff fallback", "조회할 수 없으면 Owner에게 직접 인계를 요청한다."],
@@ -258,20 +258,22 @@ for (const path of ["skills/execution-recovery/SKILL.md", "skills/cloud-local-se
   assert.ok(read(path).includes("docs/harness/communication-spec.md` §6.5"), `${path} must link §6.5 for relay refusal`);
 }
 
-// 11. RPL-390 검수 수정: [취소]는 지정한 이전 보고만 무효로 만들고, 무효·만료 뒤 옛 보고로 되돌아가지 않는다 (§6.6), 철회 문구는 승인 경계를 바꾸지 않는다 (§6.2)
+// 11. RPL-390 N1 수정: 보고 식별은 fail-closed 원칙 하나로 고정한다 (§6.6). 형식이 불완전한 최신 이벤트도 결과 없음(미완료)이고, 옛 보고로 되돌아가지 않는다.
 for (const [label, phrase] of [
-  ["cancel targets only named report", "`[취소] <이전 보고 event_uuid>` 줄이 있는 이벤트는 지정한 이전 보고만 무효로 만든다."],
-  ["cancel event with seven items is latest", "그 이벤트에 7항목이 모두 있으면 그것이 최신 보고다."],
+  ["fail-closed principle", "같은 출발 세션·Jira의 이벤트 중 가장 늦은 것(형식 불문)을 본다. 그 이벤트가 7항목을 모두 갖춘 유효(미만료·미취소) 보고일 때만 결과로 쓴다. 그 밖의 경우는 결과 없음(미완료)이다. 이 경우 더 옛 보고로 되돌아가지 않는다."],
+  ["incomplete latest event is unfinished", "형식이 불완전한 최신 이벤트도 결과 없음(미완료)이다."],
+  ["cancel targets only named report", "`[취소] <이전 보고 event_uuid>` 줄은 지정한 이전 보고만 무효로 만든다."],
+  ["cancel event with seven items is latest", "그 이벤트 자체에 7항목이 모두 있으면 그것이 최신 보고다."],
   ["cancel-only line is not a report", "`[취소]` 줄만 있고 7항목이 없으면 보고가 아니다."],
-  ["latest candidate by time", "같은 출발 세션·Jira의 보고 중 가장 늦은 이벤트를 최신 후보로 본다."],
   ["expired report invalid", "유효기간이 지난 보고는 무효다."],
-  ["no fallback to older report", "무효이거나 만료된 최신 후보 때문에 더 옛 보고로 되돌아가지 않는다."],
-  ["no replacement means unfinished", "대체 보고가 없으면 결과 없음(미완료)으로 보고한다."],
+  ["event uuid identity line", "식별은 런타임 event_uuid(`list_events`·`get_event`)로 한다."],
+  ["uuid once line", "같은 uuid는 1회만 처리한다."],
   ["withdrawal keeps approval rule", "옛 전달이 늦게 도착해도 이미 받은 승인을 바꾸지 않는다. Owner의 철회·축소는 항상 즉시 적용된다."],
 ]) assert.ok(spec.includes(phrase), `spec must keep ${label}: ${phrase}`);
 for (const [label, phrase] of [
-  ["old no-reversal wording removed", "이미 받은 승인을 뒤집지 않는다."],
+  ["old multi-rule wording removed", "가장 늦은 이벤트를 최신 후보로 본다."],
   ["old cancel-ignore wording removed", "유효기간이 지났거나 `[취소] <이전 보고>` 줄이 있으면 무시한다."],
+  ["old no-reversal wording removed", "이미 받은 승인을 뒤집지 않는다."],
 ]) assert.ok(!spec.includes(phrase), `spec must not contain (${label}): ${phrase}`);
 
 console.log("communication spec contract: PASS");
