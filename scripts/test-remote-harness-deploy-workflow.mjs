@@ -128,26 +128,104 @@ test("스크립트가 쓰는 Lambda·IAM API가 정책에 모두 있다", () => 
 
 // RPL-357: 배포 workflow의 run 본문은 OHMYAI_GITHUB_TOKEN 값을 로그로 내보내면 안 된다.
 // 토큰은 step env로만 스크립트에 넘어간다. run 본문에서 참조하지 않는 것이 가장 단순한 보장이다.
-test("run 본문은 OHMYAI_GITHUB_TOKEN 을 참조하거나 출력하지 않는다", () => {
-  const lines = WF.split("\n");
-  const runBodies = [];
+
+// run 본문 추출: 블록 스칼라(`run: |`, `run: >-`, `run: |+` 등)와 한 줄 `run: <cmd>`(뒤따르는 더 들여쓴 이어 줄 포함)를 모두 본다.
+// run 키보다 얕거나 같은 들여쓰기 줄이 나오면 그 step이 끝난 것이다. 다음 step의 env 블록을 본문으로 끌어오지 않는다.
+function collectRunBodies(text) {
+  const lines = text.split("\n");
+  const bodies = [];
   for (let i = 0; i < lines.length; i++) {
-    const m = /^(\s*)(?:-\s+)?run:\s*\|/.exec(lines[i]);
+    const m = /^(\s*)((?:-\s+)?)run:[ \t]*(.*?)\s*$/.exec(lines[i]);
     if (!m) continue;
-    const indent = m[1].length;
-    const body = [];
+    const keyCol = m[1].length + m[2].length;
+    const value = m[3];
+    const isBlock = value === "" || /^[|>][-+0-9]*(\s+#.*)?$/.test(value);
+    const parts = isBlock ? [] : [value];
     for (let j = i + 1; j < lines.length; j++) {
       const l = lines[j];
-      if (l.trim() !== "" && l.search(/\S/) <= indent) break;
-      body.push(l);
+      if (l.trim() !== "" && l.search(/\S/) <= keyCol) break;
+      parts.push(l);
     }
-    runBodies.push(body.filter(l => !/^\s*#/.test(l)).join("\n"));
+    bodies.push(parts.filter((l) => !/^\s*#/.test(l)).join("\n"));
   }
+  return bodies;
+}
+
+// run 본문 위반 검사. 줄 시작뿐 아니라 명령 구분자(; && || | 괄호) 뒤의 env·printenv도 잡는다.
+// xtrace: set/bash/sh 옵션에 -x 계열(-x, -ex, -e -x 등)이나 xtrace가 있으면 명령을 추적 출력한다.
+const RUN_CHECKS = [
+  ["token", /OHMYAI_GITHUB_TOKEN/],
+  ["env-dump", /(?:^|[;&|(`])\s*(?:env|printenv|export\s+-p|declare\s+-p)(?=[\s;&|)`]|$)/m],
+  ["xtrace", /\b(?:set|bash|sh|zsh|ksh)\b[^\n;&|]*\s-[a-zA-Z]*x\b|xtrace/],
+];
+const violationsOf = (body) => RUN_CHECKS.filter(([, re]) => re.test(body)).map(([name]) => name);
+
+test("run 본문은 OHMYAI_GITHUB_TOKEN 을 참조하거나 출력하지 않는다", () => {
+  const runBodies = collectRunBodies(WF);
   assert.ok(runBodies.length >= 3, "run 본문을 찾지 못했다(파서 점검 필요)");
   for (const body of runBodies) {
-    assert.doesNotMatch(body, /OHMYAI_GITHUB_TOKEN/, "run 본문이 토큰 변수를 참조한다");
-    assert.doesNotMatch(body, /^\s*(env|printenv|export\s+-p|declare\s+-p)(\s|$)/m, "run 본문이 환경 변수를 덤프한다");
-    assert.doesNotMatch(body, /set\s+-[a-zA-Z]*x|xtrace/, "run 본문이 set -x 로 명령을 추적 출력한다");
+    assert.deepEqual(violationsOf(body), [], `run 본문 위반 (${violationsOf(body).join(", ")}): ${body.trim().split("\n")[0]}`);
+  }
+});
+
+// 파서와 검사기 자체의 자기 점검. 각 새 형식이 실제로 잡히는지, 정상 줄과 다음 step이 잘못 잡히지 않는지 확인한다.
+const RUN_SELF_TESTS = [
+  { name: "한 줄 run의 토큰 참조", want: ["token"], yaml: [
+    "      - name: p",
+    "        run: echo \"$OHMYAI_GITHUB_TOKEN\""] },
+  { name: "folded run(>)의 둘째 줄 토큰 참조", want: ["token"], yaml: [
+    "      - name: p",
+    "        run: >",
+    "          echo ok",
+    "          echo \"$OHMYAI_GITHUB_TOKEN\""] },
+  { name: "folded run(>-)의 env 덤프", want: ["env-dump"], yaml: [
+    "      - name: p",
+    "        run: >-",
+    "          echo ok",
+    "          env"] },
+  { name: "run(|-)의 파이프 뒤 printenv", want: ["env-dump"], yaml: [
+    "      - name: p",
+    "        run: |-",
+    "          echo x | printenv"] },
+  { name: "한 줄 run의 세미콜론 뒤 env", want: ["env-dump"], yaml: [
+    "      - name: p",
+    "        run: echo x; env"] },
+  { name: "한 줄 run의 && 뒤 env", want: ["env-dump"], yaml: [
+    "      - name: p",
+    "        run: true && env"] },
+  { name: "한 줄 run의 || 뒤 printenv", want: ["env-dump"], yaml: [
+    "      - name: p",
+    "        run: false || printenv"] },
+  { name: "한 줄 run 맨 앞 env 파이프", want: ["env-dump"], yaml: [
+    "      - name: p",
+    "        run: env | grep TOKEN"] },
+  { name: "bash -x 추적", want: ["xtrace"], yaml: [
+    "      - name: p",
+    "        run: bash -x ./deploy.sh"] },
+  { name: "sh -ex 추적", want: ["xtrace"], yaml: [
+    "      - name: p",
+    "        run: sh -ex ./deploy.sh"] },
+  { name: "set -e -x 추적(블록)", want: ["xtrace"], yaml: [
+    "      - name: p",
+    "        run: |",
+    "          set -e -x",
+    "          ./deploy.sh"] },
+  { name: "정상 줄은 잡히지 않음(set -euo, environment 문자열)", want: [], yaml: [
+    "      - name: p",
+    "        run: echo environment-ready; set -euo pipefail"] },
+  { name: "다음 step의 env 블록은 본문에 섞이지 않음", want: [], yaml: [
+    "      - name: p",
+    "        run: echo hi",
+    "        env:",
+    "          OHMYAI_GITHUB_TOKEN: ${{ secrets.OHMYAI_GITHUB_TOKEN }}"] },
+];
+
+test("run 파서·검사기 자기 점검: 새 형식이 잡히고 정상 입력은 잡히지 않는다", () => {
+  for (const s of RUN_SELF_TESTS) {
+    const yaml = ["jobs:", "  j:", "    steps:", ...s.yaml].join("\n");
+    const bodies = collectRunBodies(yaml);
+    assert.equal(bodies.length, 1, `${s.name}: run 본문은 1개여야 한다 (실제 ${bodies.length})`);
+    assert.deepEqual(violationsOf(bodies[0]), s.want, s.name);
   }
 });
 
