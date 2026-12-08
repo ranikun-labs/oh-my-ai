@@ -27,7 +27,7 @@ docs 레포 4개(`config/knowledge-repos.json`, 입력으로 바꿀 수 없음)�
 - 입력: `topic`(선택), `repos`(허용 4개 중 부분집합), `types`(기본 `spec,adr,decision`), `include_draft`(기본 false), `include_partial`(기본 true). `offline` 입력은 없다. 알 수 없는 필드와 허용 밖 repo는 거부한다.
 - 출력: `coverage[레포]` = `{state, reason, manifest_sha, verified}`, `results`, `excluded`, `warnings`, `truncated_results`, `counts`, `note`. 결과는 최대 50개씩이다(넘치면 `truncated_results`로 표시).
 - 실패는 레포 단위로 닫힌다(fail-closed). 결과에서 빠지고 `coverage.reason`에 이유가 남는다.
-  - `unreachable`: `github_forbidden`(403), `github_rate_limited`(429·403 한도), `github_not_found`(404), `github_unavailable`(5xx), `network_error`, `timeout`, `github_unexpected`
+  - `unreachable`: `github_unauthorized`(401), `github_forbidden`(403), `github_rate_limited`(429·403 한도), `github_not_found`(404), `github_unavailable`(5xx), `network_error`, `timeout`, `github_unexpected`
   - `structure_error`: `tree_truncated`, `gitignore_unsupported`, `nested_gitignore`, `too_large`, `internal_error`
   - `drift`, `manifest_missing`는 CLI와 같은 뜻이다.
 - `.gitignore`: 루트 파일의 단순 패턴만 해석한다. 부정(`!`), `**`, `[]`, `?`, 백슬래시는 해석하지 못하므로 그 레포를 제외한다. 하위 디렉터리 `.gitignore`가 있어도 제외한다. `.git/info/exclude`는 API로 볼 수 없어 반영하지 않는다.
