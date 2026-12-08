@@ -22,7 +22,8 @@ function fake({ prs, runs, statuses = [[]] }) {
     throw new Error(`unexpected ${args}`);
   };
   let slept = 0;
-  return { gh, calls, sleep: async () => { slept++; }, slept: () => slept };
+  // RPL-366: 영수증 검증은 test-review-receipt.mjs에서 따로 검증한다. 여기서는 CI·병합 로직만 본다.
+  return { gh, calls, sleep: async () => { slept++; }, slept: () => slept, verifyReceipt: () => ({ ok: true }) };
 }
 const pr = (o = {}) => ({ state: "open", base: { ref: "master" }, head: { sha: SHA }, mergeable: true, ...o });
 const run = (name, status, conclusion = null) => ({ name, status, conclusion });
@@ -148,7 +149,7 @@ function pagedFake(all, totalCount = all.length, statusBody = { statuses: [] }) 
     if (path.endsWith("/status")) return JSON.stringify(statusBody);
     throw new Error(`unexpected ${args}`);
   };
-  return { gh, calls, sleep: async () => {} };
+  return { gh, calls, sleep: async () => {}, verifyReceipt: () => ({ ok: true }) };
 }
 const many = (n, failAt = -1) => Array.from({ length: n }, (_, i) => run(`c${i}`, "completed", i === failAt ? "failure" : "success"));
 

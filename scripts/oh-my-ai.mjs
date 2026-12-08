@@ -27,6 +27,7 @@ import { FACADE_COMMANDS, runFacade } from "./lib/oh-my-ai-facade.mjs";
 import { runUsageCommand } from "./lib/claude-session-usage.mjs";
 import { buildPreloadBlock, loadContextConfig } from "./lib/oh-my-ai-context.mjs";
 import { evaluateApprovalLevelGuard } from "./lib/approval-level-guard.mjs";
+import { evaluateMergeReceiptGuard } from "./lib/review-receipt-merge-guard.mjs";
 import { ciWatchNotice } from "./lib/ci-watch-notice.mjs";
 import { JIRA_GUARD_FAILURE_ERROR_CODE, jiraPostToolUseFields, jiraPreToolUsePayload } from "./lib/jira-tracking-guard.mjs";
 
@@ -204,6 +205,16 @@ function runHook(args) {
   const input = readStdin();
 
   if (runtime === "claude" && eventName === "PreToolUse") {
+    // RPL-366: PR 병합 명령은 같은 PR·HEAD의 독립 검수 영수증이 있어야 통과한다. 가드 오류는 fail-open(병합 판정 실패는 가드 내부에서 차단).
+    try {
+      const mergeDeny = evaluateMergeReceiptGuard(parseHookEvent(input), process.env);
+      if (mergeDeny) {
+        process.stdout.write(`${JSON.stringify(mergeDeny)}\n`);
+        process.exit(0);
+      }
+    } catch {
+      // 훅 자체의 예외는 도구 호출을 막지 않는다.
+    }
     // RPL-317: 승인 레벨 자기 상향 방지. 가드 오류는 fail-open 이다(advisory).
     try {
       const approvalDeny = evaluateApprovalLevelGuard(parseHookEvent(input));

@@ -4,6 +4,7 @@
 // 병합 "허용 여부"(검수 등급, Owner 확인 대상)는 판단하지 않는다. 그 판단은 기존 규칙의 몫이다.
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { verifyReviewReceipt } from "./lib/review-receipt.mjs";
 
 export const EXIT = {
   merged: 0,
@@ -17,6 +18,13 @@ export const EXIT = {
   merge_failed: 16,
   no_checks: 17,
   api_error: 18,
+  // RPL-366: 독립 검수 영수증이 없거나 맞지 않으면 병합 API를 부르지 않는다.
+  review_receipt_missing: 19,
+  review_receipt_invalid: 20,
+  review_receipt_mismatch: 21,
+  review_receipt_rejected: 22,
+  review_receipt_insufficient: 23,
+  review_receipt_policy_invalid: 24,
 };
 
 const OK_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);
@@ -84,6 +92,7 @@ export async function finishPr(opts, deps = {}) {
     }
   };
   const log = deps.log ?? (() => {});
+  const verifyReceipt = deps.verifyReceipt ?? verifyReviewReceipt;
 
   const checkPr = () => {
     const p = getJson(`repos/${repo}/pulls/${pr}`);
@@ -97,6 +106,10 @@ export async function finishPr(opts, deps = {}) {
 
   try {
     checkPr();
+
+    // RPL-366: 체크를 기다리기 전에 검수 영수증부터 확인한다. 없거나 맞지 않으면 병합하지 않는다.
+    const receipt = verifyReceipt({ repo, pr, sha, env: deps.env ?? process.env });
+    if (!receipt.ok) throw new Stop(receipt.stopped_reason, receipt.message);
 
     let elapsed = 0;
     for (;;) {

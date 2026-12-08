@@ -1,0 +1,332 @@
+#!/usr/bin/env node
+// RPL-366: 독립 검수 영수증 검증·병합 훅·pr-finish 연결 테스트.
+// 임시 XDG_STATE_HOME만 쓰며 실제 ~/.local·~/.claude 는 건드리지 않는다. 실제 GitHub 에는 접근하지 않는다(가짜 gh).
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readdirSync, rmSync, existsSync, writeFileSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { evaluateMergeReceiptGuard } from "./lib/review-receipt-merge-guard.mjs";
+import { verifyReviewReceipt, writeReviewReceipt, receiptRoot, receiptFilePath, DEFAULT_POLICY_PATH } from "./lib/review-receipt.mjs";
+import { finishPr, EXIT, exitCodeFor } from "./pr-finish.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const CLI = resolve(here, "review-receipt.mjs");
+const HOOK = resolve(here, "oh-my-ai.mjs");
+const REPO = "ranikun-labs/oh-my-ai";
+const PR = 7;
+const SHA = "a".repeat(40);
+const OTHER = "b".repeat(40);
+const MERGE_SHA = "c".repeat(40);
+
+const stateHome = mkdtempSync(join(tmpdir(), "rpl366-state-"));
+const env = { ...process.env, XDG_STATE_HOME: stateHome };
+delete env.OH_MY_AI_STATE_ROOT;
+const ROOT = receiptRoot(env);
+
+const good = (o = {}) => ({
+  repo: REPO,
+  pr: PR,
+  head_sha: SHA,
+  verdict: "MERGE_READY",
+  grade: "gate",
+  reviewer_model: "claude-opus-4",
+  reviewer_effort: "medium",
+  round: 1,
+  findings: { blocker: 0, major: 0, minor: 1 },
+  reviewer_id: "reviewer-a",
+  writer_id: "writer-b",
+  recorded_at: new Date().toISOString(),
+  ...o,
+});
+const putReceipt = (o = {}) => writeReviewReceipt(good(o), { root: ROOT });
+const clearReceipts = () => rmSync(join(ROOT, REPO.split("/")[0]), { recursive: true, force: true });
+const verify = (sha = SHA, pr = PR) => verifyReviewReceipt({ repo: REPO, pr, sha, env, root: ROOT });
+
+let n = 0;
+const t = (name, fn) => { fn(); n++; console.log(`ok - ${name}`); };
+
+// ---- 1. 영수증 검증 ----
+t("영수증이 없으면 거부한다(review_receipt_missing)", () => {
+  clearReceipts();
+  const r = verify();
+  assert.equal(r.ok, false);
+  assert.equal(r.stopped_reason, "review_receipt_missing");
+});
+
+t("정상 gate 영수증은 통과한다", () => {
+  clearReceipts(); putReceipt();
+  assert.equal(verify().ok, true);
+});
+
+t("정상 low 영수증(sonnet)은 통과한다", () => {
+  clearReceipts(); putReceipt({ grade: "low", reviewer_model: "sonnet", reviewer_effort: "low" });
+  assert.equal(verify().ok, true);
+});
+
+t("정상 standard 영수증(opus, effort low)은 통과한다", () => {
+  clearReceipts(); putReceipt({ grade: "standard", reviewer_model: "opus", reviewer_effort: "low" });
+  assert.equal(verify().ok, true);
+});
+
+t("다른 SHA로 병합하려 하면 거부한다(review_receipt_mismatch)", () => {
+  clearReceipts(); putReceipt({ head_sha: SHA });
+  const r = verify(OTHER);
+  assert.equal(r.stopped_reason, "review_receipt_mismatch");
+});
+
+t("영수증 HEAD와 대상 PR이 다르면 거부한다(review_receipt_mismatch)", () => {
+  clearReceipts(); putReceipt({ pr: 8 });
+  // 파일 경로는 PR 번호로 나뉘므로 PR 7 파일 안에 PR 8 내용을 넣어 본다.
+  const file = receiptFilePath(ROOT, REPO, PR);
+  mkdirSync(join(file, ".."), { recursive: true });
+  writeFileSync(file, JSON.stringify(good({ pr: 8 })));
+  assert.equal(verify().stopped_reason, "review_receipt_mismatch");
+});
+
+t("판정이 CHANGES_REQUIRED면 거부한다(review_receipt_rejected)", () => {
+  clearReceipts(); putReceipt({ verdict: "CHANGES_REQUIRED" });
+  assert.equal(verify().stopped_reason, "review_receipt_rejected");
+});
+
+t("MAJOR가 1건 이상이면 거부한다(review_receipt_rejected)", () => {
+  clearReceipts(); putReceipt({ findings: { blocker: 0, major: 1, minor: 0 } });
+  assert.equal(verify().stopped_reason, "review_receipt_rejected");
+});
+
+t("BLOCKER가 1건 이상이면 거부한다(review_receipt_rejected)", () => {
+  clearReceipts(); putReceipt({ findings: { blocker: 1, major: 0, minor: 0 } });
+  assert.equal(verify().stopped_reason, "review_receipt_rejected");
+});
+
+t("gate 등급을 sonnet으로 검수하면 거부한다(review_receipt_insufficient)", () => {
+  clearReceipts(); putReceipt({ grade: "gate", reviewer_model: "sonnet", reviewer_effort: "high" });
+  assert.equal(verify().stopped_reason, "review_receipt_insufficient");
+});
+
+t("gate 등급을 opus effort low로 검수하면 거부한다(review_receipt_insufficient)", () => {
+  clearReceipts(); putReceipt({ grade: "gate", reviewer_model: "opus", reviewer_effort: "low" });
+  assert.equal(verify().stopped_reason, "review_receipt_insufficient");
+});
+
+t("standard 등급을 sonnet으로 검수하면 거부한다(review_receipt_insufficient)", () => {
+  clearReceipts(); putReceipt({ grade: "standard", reviewer_model: "sonnet", reviewer_effort: "high" });
+  assert.equal(verify().stopped_reason, "review_receipt_insufficient");
+});
+
+t("low 등급을 haiku로 검수하면 거부한다(review_receipt_insufficient)", () => {
+  clearReceipts(); putReceipt({ grade: "low", reviewer_model: "haiku", reviewer_effort: "low" });
+  assert.equal(verify().stopped_reason, "review_receipt_insufficient");
+});
+
+t("서열에 없는 모델 이름은 거부한다(review_receipt_insufficient)", () => {
+  clearReceipts(); putReceipt({ reviewer_model: "unknown-model-x" });
+  assert.equal(verify().stopped_reason, "review_receipt_insufficient");
+});
+
+t("검수자와 작성자가 같으면 거부한다(review_receipt_rejected)", () => {
+  clearReceipts(); putReceipt({ reviewer_id: "same", writer_id: "same" });
+  assert.equal(verify().stopped_reason, "review_receipt_rejected");
+});
+
+t("reviewer_id가 없으면 거부한다(review_receipt_rejected)", () => {
+  clearReceipts(); putReceipt({ reviewer_id: undefined });
+  assert.equal(verify().stopped_reason, "review_receipt_rejected");
+});
+
+t("깨진 JSON 영수증은 거부한다(review_receipt_invalid)", () => {
+  clearReceipts();
+  const file = receiptFilePath(ROOT, REPO, PR);
+  mkdirSync(join(file, ".."), { recursive: true });
+  writeFileSync(file, "{\"repo\": ");
+  assert.equal(verify().stopped_reason, "review_receipt_invalid");
+});
+
+t("필수 필드가 빠진 영수증은 거부한다(review_receipt_invalid)", () => {
+  clearReceipts();
+  const { round, ...rest } = good();
+  const file = receiptFilePath(ROOT, REPO, PR);
+  mkdirSync(join(file, ".."), { recursive: true });
+  writeFileSync(file, JSON.stringify(rest));
+  assert.equal(verify().stopped_reason, "review_receipt_invalid");
+});
+
+t("기록 시 원자적 쓰기 후 임시 파일을 남기지 않는다", () => {
+  clearReceipts(); putReceipt();
+  const dir = join(ROOT, REPO.split("/")[0], REPO.split("/")[1]);
+  assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith(".tmp")), []);
+});
+
+// ---- 2. 병합 훅 판정 ----
+const hook = (command, cwd = "/tmp") => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command }, cwd }, env);
+const reasonOf = (out) => out?.hookSpecificOutput?.permissionDecisionReason ?? "";
+const apiMerge = (sha) => `gh api -X PUT repos/${REPO}/pulls/${PR}/merge -f merge_method=rebase${sha === undefined ? "" : ` -f sha=${sha}`}`;
+
+t("영수증 없는 API 병합 명령은 차단한다", () => {
+  clearReceipts();
+  const out = hook(apiMerge(SHA));
+  assert.equal(out?.hookSpecificOutput?.permissionDecision, "deny");
+  assert.match(reasonOf(out), /review_receipt_missing/);
+});
+
+t("영수증이 맞으면 API 병합 명령을 막지 않는다(기존 판정에 맡김)", () => {
+  clearReceipts(); putReceipt();
+  assert.equal(hook(apiMerge(SHA)), null);
+});
+
+t("다른 HEAD를 가리키는 API 병합 명령은 차단한다", () => {
+  clearReceipts(); putReceipt();
+  assert.equal(hook(apiMerge(OTHER))?.hookSpecificOutput?.permissionDecision, "deny");
+});
+
+t("sha 인자가 없는 API 병합 명령은 차단한다", () => {
+  clearReceipts(); putReceipt();
+  const out = hook(apiMerge());
+  assert.equal(out?.hookSpecificOutput?.permissionDecision, "deny");
+  assert.match(reasonOf(out), /sha 인자가 없어/);
+});
+
+t("병합이 아닌 gh api 조회는 통과시킨다", () => {
+  clearReceipts();
+  assert.equal(hook(`gh api repos/${REPO}/pulls/${PR}`), null);
+  assert.equal(hook(`gh api repos/${REPO}/pulls/${PR}/merge`), null); // GET 으로 병합 상태만 조회
+});
+
+t("병합이 아닌 명령(merge 단어만 포함)은 통과시킨다", () => {
+  clearReceipts();
+  assert.equal(hook("git log --merge --oneline"), null);
+  assert.equal(hook("echo merge done"), null);
+});
+
+t("Bash가 아닌 도구 입력은 무시한다", () => {
+  assert.equal(evaluateMergeReceiptGuard({ tool_name: "Write", tool_input: { command: apiMerge(SHA) } }, env), null);
+  assert.equal(evaluateMergeReceiptGuard(null, env), null);
+});
+
+t("gh pr merge는 영수증이 없으면 차단한다", () => {
+  clearReceipts();
+  const out = hook(`gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA}`);
+  assert.equal(out?.hookSpecificOutput?.permissionDecision, "deny");
+});
+
+t("gh pr merge에 SHA 고정 인자가 없으면 차단한다", () => {
+  clearReceipts(); putReceipt();
+  assert.equal(hook(`gh pr merge ${PR} -R ${REPO}`)?.hookSpecificOutput?.permissionDecision, "deny");
+});
+
+t("gh pr merge에 영수증과 SHA가 맞으면 통과시킨다", () => {
+  clearReceipts(); putReceipt();
+  assert.equal(hook(`gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA}`), null);
+});
+
+t("체인된 명령 안의 병합도 차단한다", () => {
+  clearReceipts();
+  const out = hook(`cd /tmp && ${apiMerge(SHA)}`);
+  assert.equal(out?.hookSpecificOutput?.permissionDecision, "deny");
+});
+
+t("PR 번호를 알 수 없는 gh pr merge(브랜치 이름)는 차단한다", () => {
+  clearReceipts();
+  assert.equal(hook(`gh pr merge my-branch -R ${REPO} --match-head-commit ${SHA}`)?.hookSpecificOutput?.permissionDecision, "deny");
+});
+
+// ---- 3. 디스패처 연결(실제 CLI 경로) ----
+const runHook = (command) => spawnSync(process.execPath, [HOOK, "hook", "claude", "PreToolUse"], {
+  input: JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd: "/tmp" }),
+  encoding: "utf8",
+  env,
+  timeout: 20000,
+});
+{
+  clearReceipts();
+  const r = runHook(apiMerge(SHA));
+  assert.equal(r.status, 0);
+  const out = JSON.parse(r.stdout.trim().split("\n").pop());
+  assert.equal(out.hookSpecificOutput.permissionDecision, "deny");
+  n++;
+  console.log("ok - 디스패처(oh-my-ai hook claude PreToolUse)가 영수증 없는 병합을 deny 로 응답한다");
+}
+
+// ---- 4. pr-finish 연결: 영수증이 없으면 병합 API를 부르지 않는다 ----
+function fakeGh() {
+  const calls = [];
+  const gh = (args) => {
+    calls.push(args);
+    if (args[1] === "-X") return JSON.stringify({ merged: true, sha: MERGE_SHA });
+    const path = args[args.length - 1];
+    if (path.endsWith(`/pulls/${PR}`)) return JSON.stringify({ state: "open", base: { ref: "master" }, head: { sha: SHA }, mergeable: true, title: "fix" });
+    if (path.includes("/check-runs")) return JSON.stringify({ total_count: 1, check_runs: [{ name: "ci", status: "completed", conclusion: "success" }] });
+    if (path.endsWith("/status")) return JSON.stringify({ statuses: [] });
+    throw new Error(`unexpected ${args.join(" ")}`);
+  };
+  return { gh, calls, sleep: async () => {} };
+}
+const prOpts = { repo: REPO, pr: PR, sha: SHA, timeoutMin: 1, intervalSec: 30, dryRun: false };
+const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
+
+{
+  clearReceipts();
+  const f = fakeGh();
+  const r = await finishPr(prOpts, { ...f, env });
+  assert.equal(r.merged, false);
+  assert.equal(r.stopped_reason, "review_receipt_missing");
+  assert.equal(mergeCalls(f).length, 0, "영수증이 없으면 병합 API를 호출하지 않아야 한다");
+  assert.equal(exitCodeFor(r), EXIT.review_receipt_missing);
+  n++;
+  console.log("ok - pr-finish: 영수증이 없으면 병합 API를 호출하지 않고 review_receipt_missing 으로 멈춘다");
+}
+{
+  clearReceipts(); putReceipt({ head_sha: OTHER });
+  const f = fakeGh();
+  const r = await finishPr(prOpts, { ...f, env });
+  assert.equal(r.stopped_reason, "review_receipt_mismatch");
+  assert.equal(mergeCalls(f).length, 0);
+  n++;
+  console.log("ok - pr-finish: 영수증 HEAD가 다르면 병합하지 않는다");
+}
+{
+  clearReceipts(); putReceipt();
+  const f = fakeGh();
+  const r = await finishPr(prOpts, { ...f, env });
+  assert.equal(r.merged, true);
+  assert.equal(mergeCalls(f).length, 1);
+  n++;
+  console.log("ok - pr-finish: 영수증이 맞으면 기존 경로대로 병합한다");
+}
+
+// ---- 5. CLI record/verify 왕복 ----
+{
+  clearReceipts();
+  const base = ["--repo", REPO, "--pr", String(PR), "--sha", SHA];
+  const rec = spawnSync(process.execPath, [CLI, "record", ...base, "--verdict", "MERGE_READY", "--grade", "gate",
+    "--reviewer-model", "opus", "--reviewer-effort", "medium", "--round", "1",
+    "--blocker", "0", "--major", "0", "--minor", "0", "--reviewer-id", "r1", "--writer-id", "w1"],
+  { encoding: "utf8", env });
+  assert.equal(rec.status, 0, rec.stderr);
+  const ver = spawnSync(process.execPath, [CLI, "verify", ...base], { encoding: "utf8", env });
+  assert.equal(ver.status, 0, ver.stdout + ver.stderr);
+  const bad = spawnSync(process.execPath, [CLI, "verify", "--repo", REPO, "--pr", String(PR), "--sha", OTHER], { encoding: "utf8", env });
+  assert.equal(bad.status, 1);
+  assert.match(bad.stdout, /review_receipt_mismatch/);
+  const usage = spawnSync(process.execPath, [CLI, "verify", "--repo", "x"], { encoding: "utf8", env });
+  assert.equal(usage.status, 2);
+  n++;
+  console.log("ok - CLI record 후 verify 통과, 다른 SHA는 거부(종료 1), 잘못된 인자는 종료 2");
+}
+
+// 정책 파일이 실제로 읽히고 등급 기준이 Owner 표와 같은지 고정한다.
+{
+  const policy = JSON.parse(await import("node:fs").then((m) => m.readFileSync(DEFAULT_POLICY_PATH, "utf8")));
+  assert.deepEqual(policy.grades.low, { examples: "문서, advisory 검사기", min_model: "sonnet", min_effort: null, rounds: "1라운드" });
+  assert.equal(policy.grades.standard.min_model, "opus");
+  assert.equal(policy.grades.standard.min_effort, "low");
+  assert.equal(policy.grades.gate.min_model, "opus");
+  assert.equal(policy.grades.gate.min_effort, "medium");
+  n++;
+  console.log("ok - 정책 파일 등급 최소치가 Owner 확정 표와 같다");
+}
+
+rmSync(stateHome, { recursive: true, force: true });
+assert.equal(existsSync(stateHome), false);
+console.log(`test-review-receipt: ok (${n} tests)`);
