@@ -11,7 +11,7 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const fx = (name) => path.join(root, "fixtures", "tech-hive-publish", name);
 const read = (name) => fs.readFileSync(fx(name), "utf8");
 const gate = path.join(root, "scripts", "tech-hive-publish-check.mjs");
-const { checkPublishDraft } = await import(path.join(root, "scripts", "lib", "tech-hive-publish-check.mjs"));
+const { checkPublishDraft, extractUnits, plainText } = await import(path.join(root, "scripts", "lib", "tech-hive-publish-check.mjs"));
 
 const original = read("approved-original.md");
 const kinds = (items) => [...new Set(items.map((item) => item.kind))].sort();
@@ -246,6 +246,51 @@ ok("TH-PC-019 managed Claude settings route Confluence writes to the gate", () =
   assert.ok(new RegExp(group.matcher).test(TOOL_CREATE));
   assert.ok(!new RegExp(group.matcher).test("mcp__atlassian__getConfluenceContent"));
   assert.match(group.hooks[0].command, /hook claude PreToolUse/);
+});
+
+// RPL-373 (a): 닫는 태그·괄호·화살표가 없는 병적 입력은 250KB에서도 1초 안에 끝나야 한다.
+// 수정 전 정규식은 이 입력에서 수십 초 ~ 수 분이 걸린다 (회귀 방지).
+const PATHOLOGICAL_LIMIT_MS = 1000;
+const PATHOLOGICAL_INPUTS = {
+  "닫는 table 없음": "<table".repeat(34000),
+  "닫는 tr 없음": "<table><tr".repeat(17000),
+  "닫는 td 없음": "<table><tr><td".repeat(12000),
+  "href 뒤 > 없음(a)": '<a href="x" '.repeat(20000),
+  "닫는 ac:parameter 없음": "<ac:parameter ".repeat(17000),
+  "닫는 CDATA 없음": "<![CDATA[".repeat(25000),
+  "닫는 fence 없음": "```x\n".repeat(50000),
+  "닫는 structured-macro 없음": '<ac:structured-macro ac:name="code">'.repeat(6000),
+  "닫는 $$ 없음": "$$a".repeat(80000),
+  "닫는 \\( 없음": "\\(a".repeat(80000),
+  "긴 공백 제목": "# x" + " ".repeat(250000) + "y",
+  "닫는 괄호 없는 ( 연속": "(".repeat(250000),
+  "단어 화살표 없음": "a".repeat(125000) + "!-->",
+};
+ok("TH-PC-023 pathological unclosed input finishes within 1s (250KB)", () => {
+  for (const [name, doc] of Object.entries(PATHOLOGICAL_INPUTS)) {
+    assert.ok(doc.length <= 260000, `${name}: 입력이 250KB 초과 (${doc.length})`);
+    const wrapped = "```mermaid\n" + doc + "\n```";
+    const t0 = performance.now();
+    checkPublishDraft(doc, { original: doc });
+    checkPublishDraft(wrapped, { original: wrapped });
+    const ms = performance.now() - t0;
+    assert.ok(ms < PATHOLOGICAL_LIMIT_MS, `${name}: ${ms.toFixed(0)}ms (제한 ${PATHOLOGICAL_LIMIT_MS}ms)`);
+  }
+});
+
+// RPL-373 (b): 정상 입력의 결과는 바뀌지 않는다. 기대값은 수정 전 구현의 출력이다.
+ok("TH-PC-024 normal anchor, ac:parameter, CDATA and entity text keep the same plain text", () => {
+  assert.equal(
+    plainText('<a href="https://x.y/z?a=1">링크</a> <ac:parameter ac:name="k">제외</ac:parameter>본문 &amp; <![CDATA[a<b]]>'),
+    "https://x.y/z?a=1 링크 본문 & a<b",
+  );
+});
+
+ok("TH-PC-025 normal heading and diagram labels keep the same units", () => {
+  const units = extractUnits("## 개요 ##\n\n# 결론\n\n```mermaid\nflowchart LR\n  A[시작] --> B(끝)\n```\n\nfoo bar -->baz\n");
+  assert.deepEqual(units.filter((u) => u.kind === "heading").map((u) => u.label), ["개요", "결론"]);
+  const diagram = units.find((u) => u.kind === "diagram");
+  assert.deepEqual(diagram.needles, ["시작", "끝"]);
 });
 
 console.log(`tech-hive publish check: ${passed} PASS (offline fixtures; real Confluence write and rendering NOT_RUN)`);

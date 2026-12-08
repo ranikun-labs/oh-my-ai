@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { checkPublishDraft } from "../../scripts/lib/tech-hive-publish-check.mjs";
 import { createHttpServer, MAX_BODY_BYTES } from "../src/http.mjs";
-import { createTechHiveGate, runTechHiveCheck } from "../src/tools/tech-hive-check.mjs";
+import { createTechHiveGate, runTechHiveCheck, ToolBusyError, ToolTimeoutError } from "../src/tools/tech-hive-check.mjs";
 import { fileURLToPath } from "node:url";
 
 const mcpHeaders = { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18" };
@@ -163,10 +163,11 @@ describe("(e) 256KB를 넘는 본문은 413", () => {
 // (f) 병적 입력: 닫는 태그 없는 "<table" 반복은 판정 라이브러리 정규식이 O(n²)로 돈다.
 // 서버는 Worker 시간 제한으로 끊고, 그 동안 다른 요청(model_policy)은 응답해야 한다 (RPL-292 지적 사항).
 describe("(f) 병적 입력은 시간 제한 안에 끊기고, 그동안 다른 요청은 응답한다", () => {
-  const LIMIT_MS = 500;
+  const LIMIT_MS = 30;
   const TIMEOUT_TEXT = "검사 시간이 제한을 넘었습니다.";
-  // 약 204KB (256KB 이하라서 413이 아니라 검사까지 간다).
-  const PATHOLOGICAL = `${DRAFT_MARKER}${"<table".repeat(34000)}`;
+  // RPL-373 이후 정규식은 선형이라 병적 입력도 빨리 끝난다. 시간 제한 경로를 계속 검증하려고
+  // 선형이지만 무거운 약 240KB(JSON 인코딩 후) 입력(mermaid 블록 괄호 연속, 256KB 이하라 413이 아니다)을 쓰고 제한을 30ms로 둔다.
+  const PATHOLOGICAL = `${DRAFT_MARKER}\n\`\`\`mermaid\n${"(a\"".repeat(60000)}\n\`\`\``;
   let slowServer;
   let slowUrl;
 
@@ -229,8 +230,6 @@ describe("(f) 병적 입력은 시간 제한 안에 끊기고, 그동안 다른 
 
 // (g)~(i) 동시 상한·메모리 상한 (RPL-292 2차). 상한은 createHttpServer 옵션으로 주입한다.
 // 슬롯 누수 검사 전제: (g)(a)는 구현 전에 FAIL이어야 한다 (상한이 없으면 두 번째 요청이 기다렸다가 성공한다).
-const BUSY_TEXT = "검사 요청이 많아 잠시 후 다시 시도해 주세요.";
-const SLOW_TIMEOUT_TEXT = "검사 시간이 제한을 넘었습니다.";
 
 async function postToolCall(url, args, id = 1) {
   const res = await fetch(`${url}/mcp`, {
@@ -244,48 +243,38 @@ async function postToolCall(url, args, id = 1) {
 const sleepMs = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 describe("(g) 동시 실행 상한 (기본 2, 대기열 없음)", () => {
-  // 느린 입력: 짧은 시간 제한과 함께 써서 테스트 시간을 짧게 둔다.
-  const PATHOLOGICAL_SLOW = `${DRAFT_MARKER}${"<table".repeat(34000)}`;
-  const LIMIT_MS = 500;
-  let gatedServer;
-  let gatedUrl;
+  // RPL-373: 정규식이 선형이 되어 실제 입력으로는 "느린 검사"를 만들 수 없다. 슬롯 의미만 보려고
+  // 테스트 전용 느린 Worker를 runTechHiveCheck에 주입한다 (HTTP 경로의 시간 초과는 (f)에서 본다).
+  const SLOW_WORKER = fileURLToPath(new URL("./fixtures/slow-worker.mjs", import.meta.url));
+  const SLOW_LIMIT_MS = 300;
 
-  before(async () => {
-    gatedServer = createHttpServer({ env: { HOME: "/nonexistent-rpl292-home" }, techHiveTimeoutMs: LIMIT_MS, techHiveMaxConcurrent: 1 });
-    await new Promise(resolve => gatedServer.listen(0, "127.0.0.1", resolve));
-    gatedUrl = `http://127.0.0.1:${gatedServer.address().port}`;
-  });
-
-  after(async () => {
-    await new Promise(resolve => gatedServer.close(resolve));
-  });
-
-  test("(a) 상한 1에서 느린 입력이 처리 중이면 두 번째 요청은 즉시 ToolBusyError 고정 문구로 거부된다", async () => {
-    const slow = postToolCall(gatedUrl, { draft: PATHOLOGICAL_SLOW }, 8);
-    await sleepMs(50);
+  test("(a) 상한 1에서 느린 검사가 처리 중이면 두 번째 요청은 즉시 ToolBusyError로 거부된다", async () => {
+    const gate = createTechHiveGate(1);
+    const slow = runTechHiveCheck({ draft: DRAFT_PASS }, { gate, timeoutMs: SLOW_LIMIT_MS, workerPath: SLOW_WORKER });
+    await sleepMs(20);
     const t0 = Date.now();
-    const second = await postToolCall(gatedUrl, { draft: DRAFT_PASS }, 9);
+    await assert.rejects(runTechHiveCheck({ draft: DRAFT_PASS }, { gate }), ToolBusyError);
     const busyMs = Date.now() - t0;
-    assert.equal(second.isError, true, "두 번째 요청이 거부되지 않았다");
-    assert.equal(second.content[0].text, BUSY_TEXT);
-    assert.ok(busyMs < LIMIT_MS / 2, `거부까지 ${busyMs}ms 걸렸다 (시간 제한 ${LIMIT_MS}ms, 대기하면 안 된다)`);
-    const first = await slow;
-    assert.equal(first.content[0].text, SLOW_TIMEOUT_TEXT);
+    assert.ok(busyMs < SLOW_LIMIT_MS / 2, `거부까지 ${busyMs}ms 걸렸다 (대기하면 안 된다)`);
+    await assert.rejects(slow, ToolTimeoutError);
+    assert.equal(gate.active, 0);
   });
 
   test("(b) 시간 초과 뒤 슬롯이 돌아와 다음 정상 요청이 성공한다", async () => {
-    const timedOut = await postToolCall(gatedUrl, { draft: PATHOLOGICAL_SLOW }, 10);
-    assert.equal(timedOut.content[0].text, SLOW_TIMEOUT_TEXT);
-    const next = await postToolCall(gatedUrl, { draft: DRAFT_PASS, original: ORIGINAL }, 11);
-    assert.equal(next.isError, undefined, `슬롯이 새었다: ${next.content?.[0]?.text}`);
-    assert.equal(next.structuredContent.verdict, "PASS");
+    const gate = createTechHiveGate(1);
+    await assert.rejects(runTechHiveCheck({ draft: DRAFT_PASS }, { gate, timeoutMs: SLOW_LIMIT_MS, workerPath: SLOW_WORKER }), ToolTimeoutError);
+    const next = await runTechHiveCheck({ draft: DRAFT_PASS, original: ORIGINAL }, { gate });
+    assert.equal(next.verdict, "PASS");
+    assert.equal(gate.active, 0);
   });
 
   test("(b) 정상 완료 뒤 슬롯이 돌아와 연속 정상 요청이 모두 성공한다", async () => {
+    const gate = createTechHiveGate(1);
     for (let i = 0; i < 3; i += 1) {
-      const ok = await postToolCall(gatedUrl, { draft: DRAFT_PASS, original: ORIGINAL }, 20 + i);
-      assert.equal(ok.isError, undefined, `${i + 1}번째 정상 요청이 실패했다: ${ok.content?.[0]?.text}`);
+      const ok = await runTechHiveCheck({ draft: DRAFT_PASS, original: ORIGINAL }, { gate });
+      assert.equal(ok.verdict, "PASS", `${i + 1}번째 정상 요청이 실패했다`);
     }
+    assert.equal(gate.active, 0);
   });
 });
 

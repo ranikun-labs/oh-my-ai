@@ -127,9 +127,9 @@ url = "http://127.0.0.1:8787/mcp"
 - 서버가 가진 실행 환경 능력 표(`src/runtime-capabilities.mjs`)는 빈 표다. 그래서 `check`는 항상 `RUNTIME_UNSUPPORTED`로 거부된다 (계약 C-B1 미해결). `default`는 이 표를 보지 않으므로 영향이 없다.
 - 응답 크기 64 KB 제한과 잘라내기(`truncated`)는 구현하지 않았다. 정책 검증 오류 목록이 아주 길면 응답이 커질 수 있다.
 - 요청 본문이 256 KB를 넘으면 413을 보내고 응답 뒤 연결을 닫는다. 넘친 뒤의 본문은 더 읽지 않는다.
-- 판정 라이브러리 정규식 O(n²) — 서버는 Worker 시간 제한(기본 2초)으로 차단한다. 근본 정규식 수정은 별도 후속 티켓이다 (`scripts/lib/tech-hive-publish-check.mjs`, 이 변경 범위 밖).
+- 판정 라이브러리 정규식 O(n²)은 RPL-373에서 선형 스캐너로 근본 수정했다 (`scripts/lib/tech-hive-publish-check.mjs`). 닫는 태그·괄호가 없는 250KB 입력은 1초 안에 끝나며 회귀 테스트가 있다. Worker 시간 제한(기본 2초)은 이중 방어로 그대로 둔다.
 - Tech Hive 검사 동시 실행 상한은 기본 2다 (`techHiveMaxConcurrent`). 넘치면 대기하지 않고 "검사 요청이 많아 잠시 후 다시 시도해 주세요."로 거부한다. 슬롯 계수기는 서버 인스턴스 하나가 공유한다. 이 상한은 Lambda 한 인스턴스 안의 상한이며, 여러 인스턴스 전체 상한은 아니다.
   - 주의: 시간 초과 때 슬롯은 Worker를 끊으라고 요청한 시점에 돌아온다. Worker 스레드가 완전히 멈추기까지는 잠깐 더 CPU를 쓸 수 있다.
 - Worker 메모리 상한은 `maxOldGenerationSizeMb 64`, `maxYoungGenerationSizeMb 16`이다 (`techHiveResourceLimits`). 한도를 넘으면 Worker가 "검사 실행 실패"로 끝나고 서버는 계속 응답한다. 단, 이 한도가 실제로 메모리 초과를 일으키는지는 이 환경(Node 22.23.5)에서 재현하지 못해 검증하지 않았다. 정상 256KB 본문은 같은 한도에서 통과하는 것을 테스트로 확인했다.
-- CLI(`scripts/lib` 직접 호출)는 같은 정규식 영향이 남는다.
+- 선형 스캐너 전환 후에도 판정 결과는 원본 정규식과 같아야 한다. 무작위 입력 차분 검증으로 확인했고, 그 검증 도구는 레포에 넣지 않았다.
 - AWS·DynamoDB·람다 배포는 없다 (3~4단계 범위).
