@@ -812,8 +812,51 @@ function optedIn(event, options) {
 // RPL key in the title, whether or not the marker exists, and ignores the branch name. Every other action (git push,
 // create_session, Jira create, dynamic `$CMD` events) keeps its marker-gated behavior, so a cloud checkout without the
 // marker never blocks `git push` of a forced `claude/*` branch.
+// RPL-392 fact (2026-12-08): a cloud session also pushed and opened a PR for a non-`claude/` branch (`RPL-387-migration-pr-checks`),
+// so the branch-name rule below reads the branch in cloud sessions too.
 export function isCloudSession(options = {}) {
   return typeof options.cloud === "boolean" ? options.cloud : process.env.CLAUDE_CODE_REMOTE === "true";
+}
+
+// RPL-392 (Owner 2026-12-08: "feat/fix 프리픽스 제대로 표시해야 한다. 무조건."): a work branch name states its type and Jira key,
+// `<type>/RPL-<번호>-<설명>`, so the name alone shows the purpose and ticket. Integration branches are excluded. `claude/*` is
+// the cloud session's forced name: allowed with a warning only. The rule is a naming check, not a key check: a key elsewhere
+// (title, body, commit) does not clear a non-matching name.
+const BRANCH_NAME_RE = /^(feat|fix|refactor|docs|test|ci|chore|ops)\/RPL-[0-9]+-[a-z0-9]+(-[a-z0-9]+)*$/u;
+const BRANCH_NAME_EXCLUDED = new Set(["dev", "main", "master", "develop"]);
+const BRANCH_NAME_EXAMPLE = "예: `feat/RPL-387-migration-pr-checks`, `fix/RPL-381-server-copy`";
+const BRANCH_RULE_ACTIONS = new Set(["git push", "gh pr create"]);
+
+// Returns { deny } for a non-matching name, { warn } for a `claude/*` name, or null when the name passes or is excluded.
+export function branchNameVerdict(branch) {
+  if (typeof branch !== "string" || !branch || BRANCH_NAME_EXCLUDED.has(branch) || BRANCH_NAME_RE.test(branch)) return null;
+  if (branch.startsWith("claude/")) {
+    return { warn: `클라우드 세션 브랜치 경고 (RPL-392): \`${branch}\`. 작업용으로는 \`<type>/RPL-<번호>-<설명>\`을 쓰세요.` };
+  }
+  return { deny: `브랜치 이름 규칙 위반 (RPL-392): \`${branch}\`. \`<type>/RPL-<번호>-<설명>\` 형식으로 다시 만드세요 (${BRANCH_NAME_EXAMPLE}).` };
+}
+
+// Whether the remote already has the branch, judged from local remote-tracking refs (no network call). Approximation: a
+// branch never fetched here reads as new. The pre-push hook, which sees the remote sha, decides exactly.
+function remoteHasBranch(branch, where) {
+  const refs = gitQuery(["for-each-ref", "--format=%(refname)", "refs/remotes"], where) ?? "";
+  return refs.split(/\r?\n/u).some(ref => ref.endsWith(`/${branch}`));
+}
+
+// Name verdicts for one guarded call. A push to a branch the remote already has is only warned: an open PR's branch cannot be
+// renamed, so the rule applies to new branches and new PRs.
+function branchNameVerdicts(target, ctx) {
+  const out = [];
+  for (const name of contextBranches(ctx, target)) {
+    const verdict = branchNameVerdict(name);
+    if (!verdict) continue;
+    if (verdict.deny && target.action === "git push" && remoteHasBranch(name, ctx.where)) {
+      out.push({ warn: `기존 원격 브랜치 갱신 경고 (RPL-392): \`${name}\`은 이름 규칙에 맞지 않지만 이미 원격에 있어 이번 push는 허용합니다. 새 작업은 \`<type>/RPL-<번호>-<설명>\`으로 만드세요.` });
+    } else {
+      out.push(verdict);
+    }
+  }
+  return out;
 }
 
 function cloudPrCreateDenial(target) {
@@ -854,7 +897,16 @@ function evaluateBashCommand(event, input, options) {
   const command = String(input.command ?? "");
   const targets = guardedTargets(command, event?.cwd || process.cwd());
   const cloud = isCloudSession(options);
+  const warnings = [];
   for (const target of targets) {
+    // RPL-392: the branch-name rule runs first, in opted-in repositories and in cloud sessions (its gate), before the key checks.
+    const nameCtx = target.unverified ? null : resolveCallContext(target, options);
+    if (nameCtx && BRANCH_RULE_ACTIONS.has(target.action) && (nameCtx.optedIn || cloud)) {
+      for (const verdict of branchNameVerdicts(target, nameCtx)) {
+        if (verdict.deny) return deny(verdict.deny);
+        warnings.push(verdict.warn);
+      }
+    }
     if (cloud && target.action === "gh pr create") {
       const denial = cloudPrCreateDenial(target);
       if (denial) return denial;
@@ -870,7 +922,7 @@ function evaluateBashCommand(event, input, options) {
       const cause = target.reason ?? "GIT_DIR·GIT_WORK_TREE·-C·--git-dir 값이 셸 확장(`$`, `~`)이거나, export·source로 같은 명령 줄에서 환경이 바뀌었거나, 추적 대상이 아닌 GIT_* 변수가 지정됨";
       return deny(`대상 저장소를 확인할 수 없어 차단합니다 (RPL-166): ${target.action}. 원인: ${cause}. 대상을 확정할 수 있게 리터럴 경로로 다시 실행하세요. 예) \`git -C <절대경로> push origin <브랜치>\` 또는 \`gh -R <owner/repo> pr create ...\` (cd·pushd·subshell 대신 -C, 명령 이름과 서브커맨드는 리터럴로).`);
     }
-    const ctx = resolveCallContext(target, options);
+    const ctx = nameCtx ?? resolveCallContext(target, options);
     if (!ctx.optedIn) continue;
     if (findRplKeys(target.prText).size) continue; // RPL-371: the call's own title/body names the ticket
     const missing = contextBranches(ctx, target).filter(branch => !findRplKeys(branch).size);
@@ -879,7 +931,7 @@ function evaluateBashCommand(event, input, options) {
       return deny(`연결된 RPL 키가 없어 ${target.action}(대상 브랜치: ${shown})를 차단합니다 (RPL-166). 브랜치명 또는 명령(PR 제목·본문)에 RPL 키가 있어야 합니다. ${TICKET_CHOICE_HINT}`);
     }
   }
-  return null;
+  return warnings.length ? { systemMessage: warnings.join("\n") } : null;
 }
 
 // RPL-166 fail-open: an internal guard fault never blocks the tool call, but the user is told the check was skipped.

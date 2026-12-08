@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { evaluatePrePushBranchNames } from "./jira-tracking-pre-push.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOOKS_DIR = path.join(ROOT, "hooks", "git-identity");
@@ -130,9 +131,9 @@ test("push: keyless branch with keyless commit is blocked by pre-push (no ref wr
 test("push: keyed branch name allows keyless commits", () => {
   const dir = newRepo("pp-branch-key");
   commit(dir, "work without key");
-  gitOk(dir, ["checkout", "-q", "-b", "feat/rpl-166-ok"]);
+  gitOk(dir, ["checkout", "-q", "-b", "feat/RPL-166-ok"]);
   commit(dir, "more work");
-  expectAllowed(dir, ["origin", "feat/rpl-166-ok"], "refs/heads/feat/rpl-166-ok", "branch key");
+  expectAllowed(dir, ["origin", "feat/RPL-166-ok"], "refs/heads/feat/RPL-166-ok", "branch key");
 });
 
 test("push: keyless branch allowed when every new commit carries a key", () => {
@@ -163,7 +164,7 @@ test("push origin : (matching) of a keyless branch is blocked", () => {
   gitOk(dir, ["push", "-q", "origin", "main"], {});
   gitOk(dir, ["checkout", "-q", "-b", "feat/no-ticket"]);
   commit(dir, "RPL-1 base on branch");
-  gitOk(dir, ["push", "-q", "origin", "feat/no-ticket"]);
+  gitOk(dir, ["-c", "core.hooksPath=/dev/null", "push", "-q", "origin", "feat/no-ticket"]); // RPL-392 setup: seed the remote-side keyless branch without the hook
   setOptIn(dir, true);
   commit(dir, "keyless follow-up");
   gitOk(dir, ["config", "push.default", "matching"]);
@@ -176,7 +177,7 @@ test("push.default=matching with a keyless matching branch is blocked", () => {
   gitOk(dir, ["push", "-q", "origin", "main"]);
   gitOk(dir, ["checkout", "-q", "-b", "feat/no-ticket"]);
   commit(dir, "RPL-1 base on branch");
-  gitOk(dir, ["push", "-q", "origin", "feat/no-ticket"]);
+  gitOk(dir, ["-c", "core.hooksPath=/dev/null", "push", "-q", "origin", "feat/no-ticket"]); // RPL-392 setup: seed the remote-side keyless branch without the hook
   commit(dir, "keyless follow-up");
   gitOk(dir, ["config", "push.default", "matching"]);
   expectBlocked(dir, ["origin"], "refs/heads/feat/no-ticket", "push.default=matching");
@@ -197,13 +198,13 @@ test("remote.origin.push=refs/heads/* with a keyless branch is blocked", () => {
 test("push origin : deleting a remote branch is allowed (documented decision)", () => {
   const dir = newRepo("pp-delete");
   commit(dir, "RPL-1 base");
-  gitOk(dir, ["checkout", "-q", "-b", "feat/old"]);
+  gitOk(dir, ["checkout", "-q", "-b", "feat/RPL-901-old"]);
   commit(dir, "RPL-1 old");
-  gitOk(dir, ["push", "-q", "origin", "feat/old"]);
+  gitOk(dir, ["push", "-q", "origin", "feat/RPL-901-old"]);
   gitOk(dir, ["checkout", "-q", "main"]);
-  const r = git(dir, ["push", "origin", ":feat/old"]);
+  const r = git(dir, ["push", "origin", ":feat/RPL-901-old"]);
   assert.equal(r.status, 0, `delete should be allowed: ${r.stderr}`);
-  assert.equal(remoteSha(dir, "refs/heads/feat/old"), null, "remote branch removed");
+  assert.equal(remoteSha(dir, "refs/heads/feat/RPL-901-old"), null, "remote branch removed");
 });
 
 const failures = [];
@@ -217,6 +218,39 @@ for (const { name, fn } of results) {
     console.log(`     ${(error.message ?? String(error)).split("\n").slice(0, 8).join("\n     ")}`);
   }
 }
+
+// ---------- RPL-392 branch-name rule on refs (pure: the refs git would send) ----------
+const Z = "0".repeat(40);
+const S1 = "1".repeat(40);
+const S2 = "2".repeat(40);
+test("RPL-392 new remote branch with a non-matching name is blocked", () => {
+  const r = evaluatePrePushBranchNames([`refs/heads/feat/x ${S1} refs/heads/feat/x ${Z}`]);
+  assert.equal(r.blocked.length, 1);
+  assert.equal(r.blocked[0].ref, "refs/heads/feat/x");
+});
+test("RPL-392 update of an existing remote branch with a non-matching name is only warned", () => {
+  const r = evaluatePrePushBranchNames([`refs/heads/feat/x ${S1} refs/heads/feat/x ${S2}`]);
+  assert.equal(r.blocked.length, 0);
+  assert.equal(r.warnings.length, 1);
+});
+test("RPL-392 compliant, integration and claude/ names", () => {
+  const lines = [
+    `refs/heads/feat/RPL-1-a ${S1} refs/heads/feat/RPL-1-a ${Z}`,
+    `refs/heads/main ${S1} refs/heads/main ${S2}`,
+    `refs/heads/claude/foo ${S1} refs/heads/claude/foo ${Z}`,
+  ];
+  const r = evaluatePrePushBranchNames(lines);
+  assert.equal(r.blocked.length, 0);
+  assert.equal(r.warnings.length, 1, "claude/ is warned, not blocked");
+});
+test("RPL-392 new branch named review/x is blocked; a delete line is ignored", () => {
+  const r = evaluatePrePushBranchNames([
+    `refs/heads/review/x ${S1} refs/heads/review/x ${Z}`,
+    `(delete) ${Z} refs/heads/review/y ${S1}`,
+  ]);
+  assert.equal(r.blocked.length, 1);
+  assert.equal(r.blocked[0].ref, "refs/heads/review/x");
+});
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`${results.length - failures.length}/${results.length} passed`);
