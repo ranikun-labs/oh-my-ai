@@ -17,7 +17,20 @@ import { execFileSync } from "node:child_process";
 import { isValidRepo, verifyReviewReceipt } from "./review-receipt.mjs";
 
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
-const WRAPPERS = new Set(["env", "command", "exec", "nohup", "time", "sudo", "nice", "stdbuf", "timeout", "builtin", "xargs", "parallel"]);
+// 래퍼별로 값을 받는 옵션만 나눈다(sudo -n 은 값이 없다. 전역 집합으로 두면 gh 가 건너뛰어진다).
+const WRAPPER_VALUE_OPTS = {
+  env: new Set(["-u", "-C", "-S"]),
+  timeout: new Set(["-s", "-k"]),
+  nice: new Set(["-n"]),
+  stdbuf: new Set(["-i", "-o", "-e"]),
+  sudo: new Set(["-u", "-g", "-C", "-p", "-h", "-U", "-r", "-t", "-T"]),
+  watch: new Set(["-n"]),
+  xargs: new Set(["-n", "-P", "-I", "-L", "-d", "-s", "-E", "-a"]),
+  parallel: new Set(["-j", "-n", "-S"]),
+};
+const WRAPPERS = new Set(["env", "command", "exec", "nohup", "time", "sudo", "nice", "stdbuf", "timeout", "builtin", "xargs", "parallel", "watch", "coproc"]);
+// 셸 예약어는 명령이 아니므로 건너뛴다. 그 뒤의 단어가 실제 명령 위치다.
+const SHELL_RESERVED = new Set(["then", "do", "else", "elif", "if", "while", "until", "!", "{", "}", "for", "select", "coproc"]);
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const SIGNAL_RE = /merge|pulls|\bpr\b|\bgh\b|\bapi\b|alias|extension|\bPUT\b|sha=|xargs|parallel|\beval\b/i;
 const GH_TOP_PASS = new Set(["run", "issue", "search", "status"]);
@@ -27,7 +40,6 @@ const PR_VALUE_FLAGS = new Set(["-b", "--body", "-F", "--body-file", "-t", "--su
 const MERGE_BOOL_SKIP = new Set(["--rebase", "--squash", "--merge", "--auto", "--delete-branch", "--admin", "-d", "-m", "-r", "-s"]);
 const MAX_DEPTH = 4;
 const GIT_TIMEOUT_MS = 3000;
-const WRAPPER_VALUE_OPTS = new Set(["-u", "-C", "-S", "-s", "-n", "-k"]);
 const GH_WORD_RE = /^(?:.*\/)?gh$/;
 const GH_ANY_RE = /(?:^|[^A-Za-z0-9_-])gh(?![A-Za-z0-9_-])/;
 const MERGE_TEXT_RE = /merge|pulls\//;
@@ -244,11 +256,13 @@ function commandStarts(tokens) {
     const { v, dyn } = tokens[i];
     if (!dyn && ENV_ASSIGN_RE.test(v)) { i++; continue; }
     if (!dyn && REDIR_RE.test(v)) { i += REDIR_BARE_RE.test(v) ? 2 : 1; continue; }
+    if (!dyn && SHELL_RESERVED.has(v)) { i++; continue; }
     if (!dyn && WRAPPERS.has(basename(v))) {
+      const valueOpts = WRAPPER_VALUE_OPTS[basename(v)] ?? new Set();
       i++;
       while (i < tokens.length && (tokens[i].v.startsWith("-") || /^[0-9.]+[smhd]?$/.test(tokens[i].v))) {
         const opt = tokens[i].v;
-        i += WRAPPER_VALUE_OPTS.has(opt) ? 2 : 1;
+        i += valueOpts.has(opt) ? 2 : 1;
       }
       continue;
     }
@@ -339,7 +353,7 @@ function denyOutput(reason) {
 
 // hookInput: 훅 JSON 객체. 차단이면 hookSpecificOutput 객체, 그 밖이면 null.
 // 2단계 문자 기준(깜빡 방지 범위): 원문에 따옴표 밖 gh 단어가 있고 병합 텍스트(merge, pulls/)가 있는데
-// 허용 목록 분류기가 표준 병합 형태를 하나도 내지 못하고 gh 호출도 확정하지 못했으면 차단한다.
+// 따옴표 밖 gh 단어 수가 분류기가 확정한 gh 호출 수보다 많으면 판정 밖의 gh 호출이 있는 것이므로, 표준 병합이 함께 있어도 차단한다.
 export function evaluateMergeReceiptGuard(hookInput, env = process.env) {
   if (!hookInput || typeof hookInput !== "object" || hookInput.tool_name !== "Bash") return null;
   const command = hookInput.tool_input?.command;
@@ -354,7 +368,7 @@ export function evaluateMergeReceiptGuard(hookInput, env = process.env) {
       const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env });
       if (!v.ok) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}]`);
     }
-    if (targets.length === 0 && stats.unquotedGh > stats.analyzedGh && MERGE_TEXT_RE.test(command)) {
+    if (stats.unquotedGh > stats.analyzedGh && MERGE_TEXT_RE.test(command)) {
       return denyOutput(`gh 호출을 허용 목록으로 확정할 수 없는 병합 텍스트가 있습니다. ${STANDARD_FORM_HINT}`);
     }
     return null;
