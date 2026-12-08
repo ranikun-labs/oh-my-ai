@@ -21,7 +21,8 @@ export const DEFAULT_API_BASE = "https://api.github.com";
 export const DEFAULT_TIMEOUT_MS = 4000;
 // 호출 한 번(4개 레포 합계)의 시간 예산. 서버 람다 제한시간(lambda-pilot.sh FUNCTION_TIMEOUT=10초)보다 작아야 한다.
 export const DEFAULT_TOTAL_BUDGET_MS = 7000;
-// 호출 한 번의 GET 총합 상한. 실측(server/test/measure 참고): 4개 레포 콜드 호출은 약 141회가 필요해 120으로는 모자란다.
+// 호출 한 번의 GET 총합 상한. 4개 레포 콜드 호출은 약 141회가 필요해 120으로는 모자란다.
+// 141 수치는 손으로 기록한 값이다(측정 코드 없음). 이 상한이 141 이상인지는 server/test/knowledge-github.test.mjs 의 '기본 예산' 테스트가 검사한다.
 export const DEFAULT_MAX_REQUESTS = 200;
 export const MAX_MARKDOWN_FILES = 300;
 export const MAX_TOTAL_BYTES = 5 * 1024 * 1024;
@@ -38,6 +39,7 @@ const SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 // reason → 상태와 고정 문구. 응답·로그에는 이 문구만 나간다.
 export const GITHUB_REASONS = Object.freeze({
   unsupported_remote: { state: "structure_error", message: "레포 주소가 GitHub 형식이 아니다. 설정을 확인하라(제외)." },
+  github_unauthorized: { state: "unreachable", message: "GitHub 인증이 거부됐다(401). 토큰 설정을 확인하라. '문서 없음'이 아니다." },
   github_forbidden: { state: "unreachable", message: "GitHub 접근이 거부됐다(403). 권한 또는 레포 설정을 확인하라. '문서 없음'이 아니다." },
   github_rate_limited: { state: "unreachable", message: "GitHub 요청 한도에 걸렸다(429 또는 403). 잠시 후 다시 시도하라. '문서 없음'이 아니다." },
   github_not_found: { state: "unreachable", message: "레포 또는 브랜치를 찾지 못했다(404). 레포 설정 또는 권한을 확인하라. '문서 없음'이 아니다." },
@@ -146,6 +148,7 @@ export function isGitignored(rules, rel) {
 function statusError(res) {
   const h = name => res.headers?.get?.(name) ?? null;
   const s = res.status;
+  if (s === 401) return new GithubReadError("github_unauthorized");
   if (s === 404) return new GithubReadError("github_not_found");
   if (s === 429 || (s === 403 && (h("x-ratelimit-remaining") === "0" || h("retry-after") !== null))) {
     const reset = Number(h("x-ratelimit-reset"));

@@ -157,6 +157,7 @@ describe("정상 조회와 레포 격리", () => {
 describe("실패 모드별 coverage", () => {
   const ok = fixtureA();
   const cases = [
+    ["401", { "/repos/acme/docs-a/git/ref/": { status: 401 } }, "unreachable", "github_unauthorized"],
     ["403", { "/repos/acme/docs-a/git/ref/": { status: 403 } }, "unreachable", "github_forbidden"],
     ["429", { "/repos/acme/docs-a/git/ref/": { status: 429 } }, "unreachable", "github_rate_limited"],
     ["404", { "/repos/acme/docs-a/git/ref/": { status: 404 } }, "unreachable", "github_not_found"],

@@ -74,6 +74,19 @@ describe("실패 모드 (fail-closed)", () => {
     assert.match(err.message, /문서 없음.*아니다/);
   });
 
+  test("401 → github_unauthorized (unreachable, 토큰 설정 안내), 메시지·문자열에 토큰이 없다", async () => {
+    const token = "ghp_FAKE_TOKEN_VALUE_FOR_TEST_ONLY_0123456789";
+    const gh = fakeGithub({ "acme/docs-a": repoWith() }, { faults: { "/repos/acme/docs-a/git/ref/": { status: 401, body: "{}" } } });
+    const err = await readGithubSnapshot(SPEC, { fetchImpl: gh.fetchImpl, token }).catch(e => e);
+    assert.ok(err instanceof GithubReadError);
+    assert.equal(err.reason, "github_unauthorized");
+    assert.equal(err.state, "unreachable");
+    assert.match(err.message, /인증.*401/);
+    assert.equal(err.message.includes(token), false, "오류 메시지에 토큰이 들어갔다");
+    assert.equal(String(err).includes(token), false, "오류 문자열에 토큰이 들어갔다");
+    assert.equal(gh.record.filter(r => r.url.includes("/git/ref/")).length, 1, "401은 재시도하지 않는다");
+  });
+
   test("403 + x-ratelimit-remaining 0 → github_rate_limited, 재설정 시각 보존", async () => {
     const gh = fakeGithub({ "acme/docs-a": repoWith() }, {
       faults: { "/repos/acme/docs-a/git/ref/": { status: 403, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1800000000" } } },
