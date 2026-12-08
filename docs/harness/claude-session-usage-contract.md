@@ -7,14 +7,15 @@
 - 실행자(executor) 토큰은 Claude 세션 JSONL의 요청 `message.usage` 최상위 값이다. 합계와 F1 "출력·입력" 줄은 이 값만 쓴다.
 - 어드바이저(advisor) 토큰은 `message.usage.iterations[]` 중 `type: "advisor_message"` 항목에서 읽는다. 실행자 합계에는 더하지 않는다.
 - 어드바이저 모델 id는 행의 최상위 `advisorModel`과 advisor 항목의 `model`에서 모은다.
+- 실제 JSONL은 advisor를 쓰지 않은 요청에도 `iterations`(type `message` 등)를 남긴다. `iterations`가 있다는 사실만으로는 관측으로 치지 않는다.
 
 ## 값의 의미
 
 | 상황 | 표시 |
 |---|---|
-| advisor 관측 근거가 없음 (`advisorModel`·`iterations` 둘 다 없음) | 집계 제외, 줄 생략 |
-| `iterations` 있음 | 호출 수 = advisor 항목 수 (0건도 관측된 0) |
-| `advisorModel`만 있음 | 호출 수·토큰 UNKNOWN, 모델만 표시 |
+| 관측 근거 없음: `advisorModel` 없고 `advisor_message` 항목 0건 (`iterations`만 있는 일반 요청 포함) | 집계 제외, 줄 생략, 출력은 advisor 없는 기존 출력과 동일 |
+| 근거 있음 + `iterations` 있음 | 호출 수 = `advisor_message` 항목 수 (0건이면 관측된 0) |
+| `advisorModel`만 있음 (`iterations` 없음) | 호출 수·토큰 UNKNOWN, 모델만 표시 |
 | advisor 항목에 토큰 필드 누락 | 그 필드만 UNKNOWN, 나머지는 합산 |
 | 캐시 쓰기 | 1h + 5m. 한쪽이라도 없으면 UNKNOWN |
 
