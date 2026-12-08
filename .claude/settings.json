@@ -52,6 +52,11 @@
             "type": "command",
             "command": "node \"${CLAUDE_PROJECT_DIR}/scripts/gh-merge-allow-hook.mjs\"",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PROJECT_DIR}/scripts/push-guard-hook.mjs\"",
+            "timeout": 5
           }
         ]
       }
