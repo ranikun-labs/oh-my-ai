@@ -323,17 +323,17 @@ function walkMarkdown(root) {
 }
 
 // git 이 무시하는 경로를 거른다. git 레포가 아니면 거르지 않고 경고만 남긴다.
-function gitIgnored(root, rels, warnings) {
+function gitIgnored(root, rels, warn) {
   if (rels.length === 0) return new Set();
   const inside = spawnSync("git", ["-C", root, "rev-parse", "--is-inside-work-tree"], { encoding: "utf8" });
   if (inside.status !== 0) {
-    warnings.push("not a git work tree: .gitignore filtering skipped");
+    warn(null, "not a git work tree: .gitignore filtering skipped");
     return new Set();
   }
   const r = spawnSync("git", ["-C", root, "check-ignore", "--stdin", "-z"], { input: rels.join("\0"), encoding: "utf8" });
   // exit 0: 일부 무시됨, 1: 무시 없음, 그 밖: 오류
   if (r.status !== 0 && r.status !== 1) {
-    warnings.push(`git check-ignore failed (exit ${r.status}): .gitignore filtering skipped`);
+    warn(null, `git check-ignore failed (exit ${r.status}): .gitignore filtering skipped`);
     return new Set();
   }
   return new Set(r.stdout.split("\0").filter(Boolean));
@@ -356,22 +356,22 @@ function idFromFilename(rel) {
 }
 
 // fullRaw: 표 상태 셀 원문(있으면 status_raw 와 경고에 원문을 쓴다). 머리말 상태는 fullRaw 없이 기존 동작 그대로.
-function normalizeStatus(raw, rel, warnings, fullRaw) {
+function normalizeStatus(raw, rel, warn, fullRaw) {
   if (raw == null) return { status: null };
   const shown = fullRaw ?? String(raw);
   const mapped = STATUS_MAP[String(raw).trim().toLowerCase()];
   if (!mapped) {
-    warnings.push(`${rel}: status "${shown}" has no mapping to ${STATUSES.join("|")}; kept as status_raw`);
+    warn(rel, `${rel}: status "${shown}" has no mapping to ${STATUSES.join("|")}; kept as status_raw`);
     return { status: null, status_raw: shown };
   }
   return mapped === shown ? { status: mapped } : { status: mapped, status_raw: shown };
 }
 
-function normalizeType(data, rel, recordType, warnings) {
+function normalizeType(data, rel, recordType, warn) {
   const explicit = firstScalar(data, ["type"]);
   if (explicit) {
     if (TYPES.includes(explicit)) return explicit;
-    warnings.push(`${rel}: type "${explicit}" is not one of ${TYPES.join("|")}; inferred from folder`);
+    warn(rel, `${rel}: type "${explicit}" is not one of ${TYPES.join("|")}; inferred from folder`);
   } else {
     const artifact = firstScalar(data, ["artifact_type"]);
     if (artifact) return ARTIFACT_TYPE_MAP[artifact] ?? "spec";
@@ -411,13 +411,24 @@ function findSupersedesCycles(docs, byId) {
   return out;
 }
 
-// 반환: { manifest, errors, warnings, coverage }
+// 목록(manifest)에 못 올라간 .md 의 사유. 이 목록은 check 가 보여 주기만 한다(manifest JSON 에는 들어가지 않는다).
+// 반환: { manifest, errors, warnings, warnItems, unlisted, coverage }
+//  - warnItems: [{ path|null, message }] (warnings 와 같은 순서, path 는 GitHub annotation 용 문서 경로)
+//  - unlisted: [{ path, reason }] reason ∈ unlisted_no_id | index_readme | internal | ignored | invalid_id
+export const UNLISTED_REASONS = Object.freeze(["unlisted_no_id", "index_readme", "internal", "ignored", "invalid_id"]);
 export function buildManifest(rootInput) {
   const root = path.resolve(rootInput);
   const errors = [];
   const warnings = [];
+  const warnItems = [];
+  const warn = (p, message) => {
+    warnings.push(message);
+    warnItems.push({ path: p, message });
+  };
+  const unlisted = [];
   const all = walkMarkdown(root);
-  const ignored = gitIgnored(root, all, warnings);
+  const ignored = gitIgnored(root, all, warn);
+  for (const rel of all) if (ignored.has(rel)) unlisted.push({ path: rel, reason: "ignored" });
   const candidates = all.filter(rel => !ignored.has(rel));
   const docs = [];
   let fromFrontmatter = 0;
@@ -430,6 +441,7 @@ export function buildManifest(rootInput) {
     const { data, statusRaw, fromTable } = readMeta(text);
     if (/^(true|yes)$/i.test(firstScalar(data, ["internal"]) ?? "")) {
       internal += 1;
+      unlisted.push({ path: rel, reason: "internal" });
       continue;
     }
     const recordType = recordTypeOf(rel);
@@ -438,7 +450,14 @@ export function buildManifest(rootInput) {
     if (!id) {
       // 머리말 id 가 없으면 기록 칸(adr/·decisions/·history/·decision-log.md)에 있을 때만 파일명에서 추론한다.
       // 각 칸의 README 는 색인 문서라 기록으로 보지 않는다.
-      if (!recordType || /^readme\.md$/i.test(path.posix.basename(rel))) continue;
+      if (!recordType) {
+        unlisted.push({ path: rel, reason: "unlisted_no_id" });
+        continue;
+      }
+      if (/^readme\.md$/i.test(path.posix.basename(rel))) {
+        unlisted.push({ path: rel, reason: "index_readme" });
+        continue;
+      }
       id = idFromFilename(rel);
       idSource = "filename";
     } else if (ID_KEYS.some(k => fromTable.has(k) && data[k] === id)) {
@@ -447,7 +466,8 @@ export function buildManifest(rootInput) {
     // 표 출처 집계: id 뿐 아니라 표에서 어떤 키라도 읽은 문서 수(표 N). id 출처 집계와 겹칠 수 있다.
     const readFromTable = fromTable.size > 0;
     if (!ID_PATTERN.test(id)) {
-      warnings.push(`${rel}: id "${id}" does not match ${ID_PATTERN}; not listed`);
+      warn(rel, `${rel}: id "${id}" does not match ${ID_PATTERN}; not listed`);
+      unlisted.push({ path: rel, reason: "invalid_id" });
       continue;
     }
     // 키가 있는 문서만 새 필드를 싣는다(키 없는 문서의 출력은 기존과 바이트 단위로 같아야 한다).
@@ -460,8 +480,8 @@ export function buildManifest(rootInput) {
     if (remainingScope !== undefined) scope.remaining_valid_scope = remainingScope;
     const entry = {
       id,
-      type: normalizeType(data, rel, recordType, warnings),
-      ...normalizeStatus(firstScalar(data, STATUS_KEYS), rel, warnings, statusRaw),
+      type: normalizeType(data, rel, recordType, warn),
+      ...normalizeStatus(firstScalar(data, STATUS_KEYS), rel, warn, statusRaw),
       owner: firstScalar(data, ["owner"]),
       supersedes: refsOf(data.supersedes),
       superseded_by: [],
@@ -508,6 +528,8 @@ export function buildManifest(rootInput) {
     source: "frontmatter id (id|adr_id|decision_id|document_id) + record-folder filenames (adr/, decisions/, history/, decision-log.md)",
     documents: docs,
   };
+  const unlistedCounts = Object.fromEntries(UNLISTED_REASONS.map(r => [r, 0]));
+  for (const u of unlisted) unlistedCounts[u.reason] += 1;
   const coverage = {
     candidates: candidates.length - internal,
     listed: docs.length,
@@ -516,8 +538,9 @@ export function buildManifest(rootInput) {
     from_filename: fromFilename,
     ignored: ignored.size,
     internal,
+    unlisted: unlistedCounts,
   };
-  return { manifest, errors, warnings, coverage };
+  return { manifest, errors, warnings, warnItems, unlisted, coverage };
 }
 
 export function serializeManifest(manifest) {
@@ -668,6 +691,126 @@ export function applyInit(plan) {
   return written;
 }
 
+// ---------- check 보고 (RPL-348) ----------
+// 목록에 안 올라간 문서를 사람이 보게 한다. 병합은 막지 않는다(Owner 결정 2026-12-08 "A안 알려만 주기").
+const UNLISTED_LABEL = Object.freeze({
+  unlisted_no_id: "id 없음·기록 칸 밖",
+  index_readme: "기록 칸 README",
+  internal: "internal",
+  ignored: "gitignore",
+  invalid_id: "id 형식 불일치",
+});
+const TEXT_LIST_LIMIT = 20;
+const ANNOTATION_LIMIT = 50;
+// 목록 문제 경로로 보고 목록·요약·annotation 에 싣는 사유(경고 항목과 별도).
+const PROBLEM_REASONS = new Set(["unlisted_no_id", "invalid_id"]);
+
+// GitHub workflow command 이스케이프(메시지: % \r \n, 속성: 여기에 : , 추가).
+export function ghEscapeMessage(s) {
+  return String(s).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+}
+export function ghEscapeProperty(s) {
+  return ghEscapeMessage(s).replace(/:/g, "%3A").replace(/,/g, "%2C");
+}
+
+function unlistedSummaryText(c) {
+  return UNLISTED_REASONS.map(r => `${UNLISTED_LABEL[r]} ${c[r] ?? 0}`).join(", ");
+}
+
+// 텍스트 출력: "목록에 없는 문서 N개 (사유별 수)" + id 없음·형식 불일치 경로(최대 20개).
+export function printUnlisted(built, out) {
+  const total = built.unlisted.length;
+  out(`목록에 없는 문서 ${total}개 (${unlistedSummaryText(built.coverage.unlisted)})`);
+  const problems = built.unlisted.filter(u => PROBLEM_REASONS.has(u.reason));
+  for (const u of problems.slice(0, TEXT_LIST_LIMIT)) out(`  - ${u.path} (${UNLISTED_LABEL[u.reason]})`);
+  if (problems.length > TEXT_LIST_LIMIT) out(`  외 ${problems.length - TEXT_LIST_LIMIT}개`);
+}
+
+function realOrResolved(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+// GITHUB_WORKSPACE 기준 상대경로(슬래시). 워크스페이스 밖이거나 계산 불가면 null → file= 없이 낸다.
+export function workspaceRelative(abs, env = process.env) {
+  const ws = env.GITHUB_WORKSPACE;
+  if (!ws) return null;
+  const rel = path.relative(realOrResolved(ws), realOrResolved(abs));
+  if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
+  return rel.split(path.sep).join("/");
+}
+
+// annotation 목록: 경고(warnItems 순서) + unlisted_no_id. invalid_id 는 이미 경고가 있어 중복하지 않는다.
+export function annotationItems(built, target, env = process.env) {
+  const items = [];
+  for (const w of built.warnItems) {
+    const msg = w.path && w.message.startsWith(`${w.path}: `) ? w.message.slice(w.path.length + 2) : w.message;
+    items.push({ path: w.path, message: msg });
+  }
+  for (const u of built.unlisted) {
+    if (u.reason === "unlisted_no_id") {
+      items.push({ path: u.path, message: "목록에 없는 문서: id 없음·기록 칸 밖이라 knowledge 목록에서 빠진다 (머리말 id 추가 또는 기록 칸 이동)" });
+    }
+  }
+  return items.map(it => ({
+    file: it.path ? workspaceRelative(path.join(target, it.path), env) : null,
+    message: it.message,
+  }));
+}
+
+// GITHUB_ACTIONS=true 일 때만 annotation을 stdout에 낸다. 상한 초과분은 마지막 "외 N개" 1줄.
+export function emitAnnotations(items, out) {
+  for (const it of items.slice(0, ANNOTATION_LIMIT)) {
+    const prop = it.file ? ` file=${ghEscapeProperty(it.file)}` : "";
+    out(`::warning${prop}::${ghEscapeMessage(it.message)}`);
+  }
+  if (items.length > ANNOTATION_LIMIT) out(`외 ${items.length - ANNOTATION_LIMIT}개`);
+}
+
+// 실패해도 검사 결과에는 영향을 주지 않는다(쓰기 오류는 무시).
+export function buildStepSummary(built, { pass, drift, target, env = process.env }) {
+  const lines = [];
+  lines.push(`## knowledge check: ${pass ? "PASS" : "FAIL"}`, "");
+  lines.push("| 항목 | 값 |", "| --- | --- |");
+  lines.push(`| 목록 수 | ${built.manifest.documents.length} |`);
+  lines.push(`| 목록에 없는 문서 | ${built.unlisted.length} |`);
+  lines.push(`| 경고 수 | ${built.warnings.length} |`);
+  lines.push(`| 오류 수 | ${built.errors.length}${drift ? " (목록 drift 있음)" : ""} |`);
+  lines.push("", `목록에 없는 문서 사유: ${unlistedSummaryText(built.coverage.unlisted)}`, "");
+  const seen = new Map();
+  for (const it of annotationItems(built, target, env)) {
+    if (!it.file || seen.has(it.file)) continue;
+    seen.set(it.file, it.message);
+  }
+  for (const u of built.unlisted) {
+    if (!PROBLEM_REASONS.has(u.reason)) continue;
+    const file = workspaceRelative(path.join(target, u.path), env) ?? u.path;
+    if (!seen.has(file)) seen.set(file, UNLISTED_LABEL[u.reason]);
+  }
+  if (seen.size) {
+    lines.push("상위 경로 (최대 20개):");
+    for (const [file, msg] of [...seen].slice(0, TEXT_LIST_LIMIT)) {
+      lines.push(`- \`${file.replace(/`/g, "")}\`: ${String(msg).replace(/\|/g, "\\|").replace(/\r?\n/g, " ")}`);
+    }
+    if (seen.size > TEXT_LIST_LIMIT) lines.push(`- 외 ${seen.size - TEXT_LIST_LIMIT}개`);
+    lines.push("");
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function appendStepSummary(text, env = process.env) {
+  const file = env.GITHUB_STEP_SUMMARY;
+  if (!file) return;
+  try {
+    fs.appendFileSync(file, text, "utf8");
+  } catch {
+    // 요약 쓰기 실패는 검사 결과에 영향이 없다.
+  }
+}
+
 // ---------- CLI ----------
 
 const USAGE = [
@@ -756,14 +899,20 @@ export function runKnowledge(args, { out, err, cwd = process.cwd() }) {
   // check
   out(coverageLine(built.coverage));
   let fail = built.errors.length > 0;
+  let drift = false;
   const cur = safeLstat(manifestPath)?.isFile() ? fs.readFileSync(manifestPath, "utf8") : null;
   if (cur === null) {
     err(`drift: ${MANIFEST_FILE} missing (run: ohmyai knowledge manifest <docs-repo> --apply)`);
     fail = true;
+    drift = true;
   } else if (cur !== json) {
     err(`drift: ${MANIFEST_FILE} differs from sources (run: ohmyai knowledge manifest <docs-repo> --apply)`);
     fail = true;
+    drift = true;
   }
+  printUnlisted(built, out);
+  if (process.env.GITHUB_ACTIONS === "true") emitAnnotations(annotationItems(built, target), out);
+  appendStepSummary(buildStepSummary(built, { pass: !fail, drift, target }));
   out(fail ? "knowledge check: FAIL" : "knowledge check: PASS");
   return fail ? 1 : 0;
 }
