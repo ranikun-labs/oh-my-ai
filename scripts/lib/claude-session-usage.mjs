@@ -15,6 +15,12 @@ export const SOURCES_MISSING = Object.freeze(["codex", "claude-otel"]);
 export const PARTIAL_NOTICE = "부분 합계: Claude JSONL만, Codex 미포함";
 export const TOKEN_FIELDS = Object.freeze(["input", "output", "thinking", "cacheRead", "cacheWrite1h", "cacheWrite5m"]);
 export const GROUP_BY_VALUES = Object.freeze(["model", "agent"]);
+// 어드바이저(advisor) 사용량은 실행자 토큰(TOKEN_FIELDS)과 따로 센다. 실행자 합계에는 섞지 않는다.
+export const ADVISOR_TOKEN_FIELDS = Object.freeze(["input", "output", "cacheRead", "cacheWrite"]);
+const ADVISOR_ITERATION_TYPE = "advisor_message";
+// 실험 arm 이름. 저장소 밖으로 나가는 식별자라 자유 문자열을 막는다. 값은 요약 출력에만 그대로 쓴다.
+export const EXPERIMENT_ARM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/u;
+const EXPERIMENT_ARM_ENV = "HARNESS_EXPERIMENT_ARM";
 // 하위 에이전트 meta.json 은 agentType 한 필드만 읽는다. description 등 자유 텍스트 필드는 읽지도 출력하지도 않는다.
 const AGENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/u;
 const AGENT_TYPE_RE = /^[A-Za-z0-9_-]{1,64}$/u;
@@ -41,6 +47,49 @@ function asStr(value) {
 
 function asObj(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+// 어드바이저 사용량 한 요청 분. 관측 근거가 없으면 null(UNKNOWN)이다(0으로 채우지 않는다).
+// - top.advisorModel 또는 usage.iterations 중 하나라도 있으면 관측된 것으로 본다.
+// - iterations 가 있으면 type=advisor_message 항목 수가 호출 수다(0건도 관측된 0).
+// - iterations 가 없고 advisorModel 만 있으면 호출 수는 null(UNKNOWN), 모델만 알려진다.
+// - 토큰은 advisor_message 항목들의 합이다. 필드가 하나라도 없으면 그 필드는 null(부분 합을 전체처럼 쓰지 않는다).
+// - cacheWrite 는 1h + 5m 이고, 한쪽이라도 없으면 null이다.
+function parseAdvisor(top, rawUsage) {
+  const modelTop = asStr(top.advisorModel);
+  const iterations = Array.isArray(rawUsage.iterations) ? rawUsage.iterations : null;
+  if (iterations === null && modelTop === null) return null;
+
+  const models = new Set(modelTop === null ? [] : [modelTop]);
+  const sums = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const missing = new Set();
+  let calls = 0;
+  for (const item of iterations ?? []) {
+    const it = asObj(item);
+    if (it?.type !== ADVISOR_ITERATION_TYPE) continue;
+    calls += 1;
+    const itModel = asStr(it.model);
+    if (itModel !== null) models.add(itModel);
+    const cc = asObj(it.cache_creation);
+    const w1h = asInt(cc?.ephemeral_1h_input_tokens);
+    const w5m = asInt(cc?.ephemeral_5m_input_tokens);
+    const values = {
+      input: asInt(it.input_tokens),
+      output: asInt(it.output_tokens),
+      cacheRead: asInt(it.cache_read_input_tokens),
+      cacheWrite: w1h === null || w5m === null ? null : w1h + w5m,
+    };
+    for (const field of ADVISOR_TOKEN_FIELDS) {
+      if (values[field] === null) missing.add(field);
+      else sums[field] += values[field];
+    }
+  }
+
+  const tokens = {};
+  for (const field of ADVISOR_TOKEN_FIELDS) {
+    tokens[field] = iterations === null || missing.has(field) ? null : sums[field];
+  }
+  return { models: [...models].sort(), calls: iterations === null ? null : calls, tokens };
 }
 
 // 로컬 시간대 기준 "오늘" 구간. 날짜 문자열도 로컬 기준이다.
@@ -124,6 +173,7 @@ export function parseClaudeSessionJsonl(text, { file = null, surface = "UNKNOWN"
         cacheRead: asInt(usage.cache_read_input_tokens),
         cacheWrite1h: asInt(cacheCreation?.ephemeral_1h_input_tokens),
         cacheWrite5m: asInt(cacheCreation?.ephemeral_5m_input_tokens),
+        advisor: parseAdvisor(top, usage),
       },
       accuracy: { usage: "observed", identity: "observed", scope: "observed" },
     });
@@ -167,6 +217,47 @@ function sumField(records, field) {
   return { total, unknown };
 }
 
+// 어드바이저 관측이 없는 요청(advisor === null)은 세지 않는다. observedRequests 가 0이면 어드바이저 줄을 출력하지 않는다.
+function summarizeAdvisor(records) {
+  let observedRequests = 0;
+  let callsSum = 0;
+  let callsKnown = 0;
+  let callsUnknownRequests = 0;
+  const models = new Set();
+  const sums = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const known = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const unknown = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  for (const record of records) {
+    const advisor = record.usage.advisor;
+    if (advisor === null) continue;
+    observedRequests += 1;
+    for (const model of advisor.models) models.add(model);
+    if (advisor.calls === null) callsUnknownRequests += 1;
+    else {
+      callsSum += advisor.calls;
+      callsKnown += 1;
+    }
+    for (const field of ADVISOR_TOKEN_FIELDS) {
+      const value = advisor.tokens[field];
+      if (value === null) unknown[field] += 1;
+      else {
+        sums[field] += value;
+        known[field] += 1;
+      }
+    }
+  }
+  const tokens = {};
+  for (const field of ADVISOR_TOKEN_FIELDS) tokens[field] = known[field] > 0 ? sums[field] : null;
+  return {
+    observedRequests,
+    calls: callsKnown > 0 ? callsSum : null,
+    callsUnknownRequests,
+    models: [...models].sort(),
+    tokens,
+    unknown,
+  };
+}
+
 function summarizeGroup(records) {
   const tokens = {};
   const unknown = {};
@@ -175,11 +266,11 @@ function summarizeGroup(records) {
     tokens[field] = total;
     unknown[field] = count;
   }
-  return { requests: records.length, tokens, unknown };
+  return { requests: records.length, tokens, unknown, advisor: summarizeAdvisor(records) };
 }
 
 // window가 있으면 그 구간의 record만 센다. 시각이 없거나 깨진 record는 집계에서 빼고 건수만 보고한다.
-export function summarizeUsage(records, { groupBy = null, window = null, coverage = null } = {}) {
+export function summarizeUsage(records, { groupBy = null, window = null, coverage = null, experiment = null } = {}) {
   const inWindow = [];
   let excludedOutsideWindow = 0;
   let excludedNoTimestamp = 0;
@@ -206,6 +297,7 @@ export function summarizeUsage(records, { groupBy = null, window = null, coverag
     period: window ? { date: window.date, timezone: window.timezone } : null,
     scope: { runtime: "claude", surface: "UNKNOWN", partial: true, notice: PARTIAL_NOTICE, sourcesMissing: [...SOURCES_MISSING] },
     coverage: coverage ? { ...coverage } : null,
+    experiment: experiment ? { arm: experiment.arm } : null,
     excluded: { outsideWindow: excludedOutsideWindow, noTimestamp: excludedNoTimestamp },
     totals: summarizeGroup(inWindow),
     groups: null,
@@ -367,6 +459,15 @@ export function collectClaudeUsage({ root, window }) {
   return { records: merged.records, coverage };
 }
 
+// 어드바이저 줄. 관측이 없으면 null을 돌려 줄 자체를 빼므로 기존 출력은 그대로 남는다.
+function advisorLine(advisor) {
+  if (!advisor || advisor.observedRequests === 0) return null;
+  const models = advisor.models.length > 0 ? advisor.models.join(", ") : "UNKNOWN";
+  const t = advisor.tokens;
+  const u = advisor.unknown;
+  return `어드바이저(advisor, 실행자 토큰과 별도) 모델 ${models} · 호출 ${formatPartial(advisor.calls, advisor.callsUnknownRequests)} · 입력 ${formatPartial(t.input, u.input)} · 출력 ${formatPartial(t.output, u.output)} · 캐시 읽기 ${formatPartial(t.cacheRead, u.cacheRead)} · 캐시 쓰기 ${formatPartial(t.cacheWrite, u.cacheWrite)}`;
+}
+
 // 사람이 읽는 한국어 출력. 미확인(null)은 0이 아니라 UNKNOWN으로 쓴다.
 export function renderUsageText(summary) {
   const fmt = (v) => (v === null ? "UNKNOWN" : v.toLocaleString("en-US"));
@@ -375,6 +476,7 @@ export function renderUsageText(summary) {
   lines.push(`Claude 사용량 · 오늘 ${period}`);
   lines.push(PARTIAL_NOTICE);
   lines.push(`미수집 소스: ${summary.scope.sourcesMissing.join(", ")}`);
+  if (summary.experiment) lines.push(`실험 arm: ${summary.experiment.arm} (관측 태그만, 저장·비교 없음)`);
   if (summary.coverage && !summary.coverage.rootFound) {
     lines.push("Claude 세션 기록 폴더를 찾지 못했습니다. --root 로 지정할 수 있습니다.");
   }
@@ -387,6 +489,8 @@ export function renderUsageText(summary) {
     }
     const unknownParts = TOKEN_FIELDS.filter((f) => data.unknown[f] > 0).map((f) => `${TOKEN_LABELS[f]} ${data.unknown[f]}건`);
     if (unknownParts.length > 0) lines.push(`  미확인으로 제외(UNKNOWN): ${unknownParts.join(" / ")}`);
+    const advisor = advisorLine(data.advisor);
+    if (advisor) lines.push(`  ${advisor}`);
   };
 
   block("합계", summary.totals);
@@ -415,9 +519,19 @@ export function renderUsageText(summary) {
 }
 
 const USAGE_TEXT = [
-  "usage: oh-my-ai usage today [--group-by model|agent] [--json] [--root <dir>]",
-  "usage: oh-my-ai usage session [--session <id>] [--f1] [--json] [--root <dir>]",
+  "usage: oh-my-ai usage today [--group-by model|agent] [--json] [--root <dir>] [--arm <name>]",
+  "usage: oh-my-ai usage session [--session <id>] [--f1] [--json] [--root <dir>] [--arm <name>]",
 ];
+
+// --arm 값이 있으면 우선하고, 없으면 HARNESS_EXPERIMENT_ARM 을 쓴다. 둘 다 없으면 null(태그 없음).
+// 잘못된 값은 메시지에 되돌려 쓰지 않는다(임의 문자열이 출력에 섞이지 않게).
+function pickExperimentArm(flag, env) {
+  const raw = flag ?? (env[EXPERIMENT_ARM_ENV] || null);
+  if (raw === null) return { ok: true, experiment: null };
+  if (!EXPERIMENT_ARM_RE.test(raw)) return { ok: false };
+  return { ok: true, experiment: { arm: raw } };
+}
+const ARM_INVALID_MESSAGE = "invalid experiment arm: 영문·숫자로 시작하는 영문·숫자·._- 1~32자여야 합니다 (--arm 또는 HARNESS_EXPERIMENT_ARM)";
 
 function agentGroupLabel(group) {
   if (group.agentType === "main") return "main";
@@ -438,6 +552,7 @@ export function runUsageCommand(argv, { env = process.env, now = new Date(), std
   let groupBy = null;
   let json = false;
   let root = null;
+  let arm = null;
   const rest = argv.slice(1);
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i];
@@ -456,16 +571,24 @@ export function runUsageCommand(argv, { env = process.env, now = new Date(), std
       if (typeof value !== "string" || value === "" || value.startsWith("--")) return fail("--root requires a directory");
       root = value;
       i += 1;
+    } else if (arg === "--arm") {
+      if (arm !== null) return fail("--arm given more than once");
+      const value = rest[i + 1];
+      if (typeof value !== "string" || value === "" || value.startsWith("--")) return fail("--arm requires a name");
+      arm = value;
+      i += 1;
     } else {
       return fail(`unknown argument: ${arg}`);
     }
   }
+  const picked = pickExperimentArm(arm, env);
+  if (!picked.ok) return fail(ARM_INVALID_MESSAGE);
 
   const home = env.HOME || "";
   const resolvedRoot = root ?? path.join(home, ".claude", "projects");
   const window = todayWindow(now);
   const { records, coverage } = collectClaudeUsage({ root: resolvedRoot, window });
-  const summary = summarizeUsage(records, { groupBy, window, coverage });
+  const summary = summarizeUsage(records, { groupBy, window, coverage, experiment: picked.experiment });
 
   if (json) {
     stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
@@ -634,7 +757,13 @@ export function claudeSessionUsageF1Block(summary) {
     `- 합계: 요청 ${totals.requests}건 · 입력 ${formatPartial(totals.tokens.input, totals.unknown.input)} · 출력 ${formatPartial(totals.tokens.output, totals.unknown.output)} · 캐시 읽기 ${formatPartial(totals.tokens.cacheRead, totals.unknown.cacheRead)} · 캐시 쓰기 ${formatPartial(cacheWrite.total, cacheWrite.unknown)}`,
   );
 
-  const groupPart = (label, group) => `${label} ${group.requests}건 출력 ${formatPartial(group.tokens.output, group.unknown.output)}`;
+  const groupPart = (label, group) => {
+    const base = `${label} ${group.requests}건 출력 ${formatPartial(group.tokens.output, group.unknown.output)}`;
+    // 어드바이저 호출 수는 관측된 그룹에만 붙인다(없으면 기존 문구 그대로).
+    return group.advisor && group.advisor.observedRequests > 0
+      ? `${base} · 어드바이저 호출 ${formatPartial(group.advisor.calls, group.advisor.callsUnknownRequests)}`
+      : base;
+  };
   const roleGroups = summary.groupBy === "agent" ? (summary.groups ?? []) : summarizeUsage(records, { groupBy: "agent" }).groups;
   lines.push(
     roleGroups.length === 0
@@ -647,6 +776,9 @@ export function claudeSessionUsageF1Block(summary) {
       ? "- 모델별: 기록 없음"
       : `- 모델별: ${modelGroups.map((g) => groupPart(g.model, g)).join(" / ")}`,
   );
+  const advisor = advisorLine(totals.advisor);
+  if (advisor) lines.push(`- ${advisor}`);
+  if (summary.experiment) lines.push(`- 실험 arm: ${summary.experiment.arm}`);
   lines.push(`- ${SESSION_SCOPE_NOTICE}`);
   return `${lines.join("\n")}\n`;
 }
@@ -663,6 +795,7 @@ export function runUsageSessionCommand(rest, { env = process.env, stdout, stderr
   let f1 = false;
   let json = false;
   let root = null;
+  let arm = null;
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i];
     if (arg === "--session") {
@@ -685,11 +818,19 @@ export function runUsageSessionCommand(rest, { env = process.env, stdout, stderr
       if (typeof value !== "string" || value === "" || value.startsWith("--")) return fail("--root requires a directory");
       root = value;
       i += 1;
+    } else if (arg === "--arm") {
+      if (arm !== null) return fail("--arm given more than once");
+      const value = rest[i + 1];
+      if (typeof value !== "string" || value === "" || value.startsWith("--")) return fail("--arm requires a name");
+      arm = value;
+      i += 1;
     } else {
       return fail(`unknown argument: ${arg}`);
     }
   }
   if (f1 && json) return fail("--f1 and --json cannot be combined");
+  const picked = pickExperimentArm(arm, env);
+  if (!picked.ok) return fail(ARM_INVALID_MESSAGE);
 
   const resolvedRoot = root ?? path.join(env.HOME || "", ".claude", "projects");
   if (sessionId === null) {
@@ -706,7 +847,7 @@ export function runUsageSessionCommand(rest, { env = process.env, stdout, stderr
     stderr.write("세션을 찾지 못했습니다. --session 값을 확인하거나 --root 로 지정하세요.\n");
     return 1;
   }
-  const summary = summarizeUsage(records, { groupBy: "agent", window: null, coverage });
+  const summary = summarizeUsage(records, { groupBy: "agent", window: null, coverage, experiment: picked.experiment });
 
   if (json) {
     const byModel = summarizeUsage(records, { groupBy: "model" }).groups;
