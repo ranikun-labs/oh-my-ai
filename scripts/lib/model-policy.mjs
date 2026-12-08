@@ -25,6 +25,7 @@ export const DECISION_CODES = Object.freeze([
   "SUBSTITUTION_NOT_APPROVED", "NO_DEFAULT", "DEFAULT_SELECTED", "APPLIED", "ROLLED_BACK",
   "APPLY_REQUIRES_TTY", "APPLY_NOT_CONFIRMED", "ROLLBACK_REQUIRES_TTY", "ROLLBACK_NOT_CONFIRMED",
   "INSTALLED", "ALREADY_INSTALLED", "INSTALL_SOURCE_INVALID", "INSTALL_NOT_COMMITTED", "INSTALL_WORKTREE_MISMATCH",
+  "SOURCE_NOT_REGISTERED", "SOURCE_CONFLICT", "SOURCE_INVALID", "SOURCE_OK", "TRUSTED", "TRUST_REQUIRES_TTY", "TRUST_NOT_CONFIRMED",
 ]);
 
 const TOP_KEYS = [
@@ -729,55 +730,171 @@ const gitText = (dir, args) => {
   return { ok: r.ok, text: r.buf.toString("utf8").trim() };
 };
 
+// ---------- trusted policy source (RPL-414 F1/F3) ----------
+// The install may only read from a source the Owner registered. A source is {remote_url, branch}:
+// remote_url is the normalized "host/owner/repo" (lowercase, no credentials, no .git) and branch names the
+// single remote branch that carries the approved file. Registration: a TTY-confirmed `trust-source` command
+// writes policy-source.json next to the active file, or the environment sets OH_MY_AI_POLICY_TRUSTED_SOURCE.
+
+export const TRUSTED_SOURCE_ENV = "OH_MY_AI_POLICY_TRUSTED_SOURCE";
+export const TRUSTED_SOURCE_FILE = "policy-source.json";
+const jsonText = value => JSON.stringify(value, null, 2) + "\n";
+const SLUG_RE = /^[a-z0-9.-]+(?:\/[a-z0-9._-]+){2,}$/;
+const BRANCH_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
+
+function validBranch(branch) {
+  return typeof branch === "string" && branch.length <= 200 && BRANCH_RE.test(branch) && !branch.includes("..")
+    && !branch.endsWith(".lock") && branch.split("/").every(seg => !seg.startsWith("-") && !seg.startsWith("."));
+}
+
 /**
- * Install the approved policy file from a remote-tracking ref, without a TTY. Install only when
+ * "host/owner/repo" from a git remote URL. Credentials, query and fragment are removed first, then
+ * scheme, port, a trailing "/" and ".git" are dropped. Null for anything that is not a hosted URL
+ * (local paths, file://, too few path segments). Lowercased: hosted owner/repo names are case-insensitive.
+ */
+export function normalizeRemoteSlug(url) {
+  if (!present(url)) return null;
+  const clean = stripUrlCredentials(url.trim());
+  let host;
+  let repoPath;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(clean)) {
+    let parsed;
+    try { parsed = new URL(clean); } catch { return null; }
+    if (!["https:", "http:", "ssh:", "git:"].includes(parsed.protocol)) return null;
+    host = parsed.hostname;
+    repoPath = parsed.pathname;
+  } else {
+    const m = /^([^:/]+):(.+)$/.exec(clean); // scp-like form: host:owner/repo
+    if (!m) return null;
+    host = m[1];
+    repoPath = m[2];
+  }
+  const segments = repoPath.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "").split("/");
+  if (segments.some(s => s === "" || s === "." || s === "..")) return null;
+  const slug = `${host}/${segments.join("/")}`.toLowerCase();
+  return SLUG_RE.test(slug) ? slug : null;
+}
+
+function parseTrustedSourceValue(value) {
+  const text = value.trim();
+  const at = text.indexOf("@");
+  if (at < 0) return null;
+  const remoteUrl = text.slice(0, at).toLowerCase();
+  const branch = text.slice(at + 1);
+  if (!SLUG_RE.test(remoteUrl) || !validBranch(branch)) return null;
+  return { remote_url: remoteUrl, branch };
+}
+
+/** The file lives in the same directory as the default active policy (never the override path). */
+export function trustedSourceFilePath(env = process.env) {
+  return path.join(path.dirname(resolveDefaultLocation(env).path), TRUSTED_SOURCE_FILE);
+}
+
+function readTrustedSourceFile(file) {
+  if (!fs.existsSync(file)) return { state: "absent" };
+  let obj = null;
+  try { obj = JSON.parse(fs.readFileSync(file, "utf8")); } catch { return { state: "invalid" }; }
+  if (!isRecord(obj) || obj.schema_version !== 1 || typeof obj.remote_url !== "string"
+    || !SLUG_RE.test(obj.remote_url) || !validBranch(obj.branch)) {
+    return { state: "invalid" };
+  }
+  return { state: "ok", source: { remote_url: obj.remote_url, branch: obj.branch } };
+}
+
+/**
+ * Which trusted source applies. Env and file both present and different -> SOURCE_CONFLICT (never
+ * "the first one wins"). Only one present -> that one. None -> SOURCE_NOT_REGISTERED.
+ * Returns { source, kind } or { error: decision }.
+ */
+export function resolveTrustedSource(env = process.env) {
+  const deny = (code, reason) => ({ error: decision("DENY", code, [reason]) });
+  const envRaw = env[TRUSTED_SOURCE_ENV];
+  const fromEnv = present(envRaw) ? parseTrustedSourceValue(envRaw) : null;
+  if (present(envRaw) && fromEnv === null) return deny("SOURCE_INVALID", `${TRUSTED_SOURCE_ENV} must be host/owner/repo@branch`);
+  const file = readTrustedSourceFile(trustedSourceFilePath(env));
+  if (file.state === "invalid") return deny("SOURCE_INVALID", `${TRUSTED_SOURCE_FILE} is unreadable or invalid`);
+  const fromFile = file.state === "ok" ? file.source : null;
+  if (fromEnv && fromFile) {
+    if (fromEnv.remote_url !== fromFile.remote_url || fromEnv.branch !== fromFile.branch) {
+      return deny("SOURCE_CONFLICT", `env source ${fromEnv.remote_url}@${fromEnv.branch} differs from file source ${fromFile.remote_url}@${fromFile.branch}`);
+    }
+    return { source: fromEnv, kind: "env" };
+  }
+  if (fromEnv) return { source: fromEnv, kind: "env" };
+  if (fromFile) return { source: fromFile, kind: "file" };
+  return deny("SOURCE_NOT_REGISTERED", "no trusted policy source; register one with trust-source or set the environment source");
+}
+
+function isGitRepoRoot(repoDir) {
+  const top = gitText(repoDir, ["rev-parse", "--show-toplevel"]);
+  if (!top.ok) return false;
+  try { return fs.realpathSync(top.text) === fs.realpathSync(repoDir); } catch { return false; }
+}
+
+/**
+ * Trusted source for one policy repo: the source must resolve, the repo must be a git root, and its
+ * `origin` URL must normalize to the trusted remote_url. Runs before any fetch, so the setup script
+ * never fetches from a remote that is not the registered one. Result: ALLOW SOURCE_OK with
+ * {remote_url, branch, kind}, or a DENY decision.
+ */
+export function checkTrustedSource(env = process.env, { policyRepo } = {}) {
+  const deny = (code, reason) => decision("DENY", code, [reason]);
+  if (!present(policyRepo)) return deny("INSTALL_SOURCE_INVALID", "policy repo is required");
+  const resolved = resolveTrustedSource(env);
+  if (resolved.error) return resolved.error;
+  const repoDir = path.resolve(policyRepo);
+  if (!isGitRepoRoot(repoDir)) return deny("INSTALL_SOURCE_INVALID", "policy repo must be the root of a git repository");
+  const origin = gitText(repoDir, ["config", "--get", "remote.origin.url"]);
+  const originSlug = origin.ok ? normalizeRemoteSlug(origin.text) : null;
+  if (originSlug !== resolved.source.remote_url) {
+    return deny("INSTALL_SOURCE_INVALID", `origin URL does not match the trusted source ${resolved.source.remote_url}`);
+  }
+  return decision("ALLOW", "SOURCE_OK", [], {
+    remote_url: resolved.source.remote_url, branch: resolved.source.branch, kind: resolved.kind,
+  });
+}
+
+/**
+ * Install the approved policy file from the trusted branch, without a TTY. The ref is fixed to
+ * refs/remotes/origin/<trusted branch>: no caller can choose another ref or remote. Install only when
  * every check passes; every other outcome is a DENY with a specific code and nothing is written.
  *
- * Approval means: the file is committed on a remote-tracking ref (refs/remotes/<remote>/...) that
- * the Owner-approved merge reached. Local branches, uncommitted files, local edits, and untracked
- * or ignored copies are refused. The installed bytes are the blob bytes of that ref.
+ * Approval means: the file is committed on that remote-tracking ref, which the Owner-approved merge
+ * reached. Local branches, uncommitted files, local edits, and untracked or ignored copies are refused.
+ * The installed bytes are the blob bytes of that ref.
  *
- * Trust limit (same as receipts and apply): whoever can write the local policy repo, including
- * its remote-tracking refs, can forge the approval. This is not a security boundary against a
- * local attacker with write access.
+ * Trust limit (same as receipts and apply): whoever can write the local policy repo, its remote-tracking
+ * refs, the environment or the trusted-source file can forge the approval. This is not a security
+ * boundary against a local attacker with write access.
  */
-export function installApprovedPolicy(env = process.env, { policyRepo, file, approvedRef = "origin/dev" } = {}) {
+export function installApprovedPolicy(env = process.env, { policyRepo, file } = {}) {
   const deny = (code, reason, extra = {}) => decision("DENY", code, [reason], extra);
-  if (!present(policyRepo) || !present(file) || !present(approvedRef)) {
-    return deny("INSTALL_SOURCE_INVALID", "policy repo, file and approved ref are required");
+  if (!present(policyRepo) || !present(file)) {
+    return deny("INSTALL_SOURCE_INVALID", "policy repo and file are required");
   }
+  const trusted = checkTrustedSource(env, { policyRepo });
+  if (trusted.status !== "ALLOW") return trusted;
   const repoDir = path.resolve(policyRepo);
-  const top = gitText(repoDir, ["rev-parse", "--show-toplevel"]);
-  let sameRoot = false;
-  try { sameRoot = top.ok && fs.realpathSync(top.text) === fs.realpathSync(repoDir); } catch { sameRoot = false; }
-  if (!sameRoot) return deny("INSTALL_SOURCE_INVALID", "policy repo must be the root of a git repository");
 
   const segments = file.split("/");
   if (path.isAbsolute(file) || file.includes("\\") || segments.some(s => s === "" || s === "." || s === "..")) {
     return deny("INSTALL_SOURCE_INVALID", "file must be a clean relative path inside the policy repo");
   }
-  if (approvedRef.startsWith("-")) return deny("INSTALL_SOURCE_INVALID", "approved ref must not start with '-'");
 
-  // The ref must resolve to a remote-tracking ref. A local branch, a tag, or a raw SHA is refused.
-  const symbolic = gitText(repoDir, ["rev-parse", "--verify", "--quiet", "--symbolic-full-name", approvedRef]);
-  const refName = symbolic.ok ? symbolic.text : "";
-  if (!refName.startsWith("refs/remotes/")) {
-    return deny("INSTALL_SOURCE_INVALID", `approved ref must be a remote-tracking ref (refs/remotes/...); got "${approvedRef}"`);
-  }
+  // The trusted branch must have been fetched as its remote-tracking ref. The full ref name avoids any
+  // ambiguity with a local branch called origin/<branch>.
+  const refName = `refs/remotes/origin/${trusted.branch}`;
   const commit = gitText(repoDir, ["rev-parse", "--verify", "--quiet", `${refName}^{commit}`]);
-  if (!commit.ok || !/^[0-9a-f]{40,64}$/.test(commit.text)) return deny("INSTALL_SOURCE_INVALID", "approved ref does not resolve to a commit");
-
-  const remotes = gitText(repoDir, ["remote"]).text.split("\n").filter(Boolean);
-  const remote = remotes.filter(name => refName.startsWith(`refs/remotes/${name}/`)).sort((a, b) => b.length - a.length)[0];
-  const remoteUrl = remote ? gitText(repoDir, ["config", "--get", `remote.${remote}.url`]) : { ok: false, text: "" };
-  if (!remoteUrl.ok || remoteUrl.text === "") return deny("INSTALL_SOURCE_INVALID", "remote URL for the approved ref is not configured");
+  if (!commit.ok || !/^[0-9a-f]{40,64}$/.test(commit.text)) {
+    return deny("INSTALL_SOURCE_INVALID", `trusted branch ${trusted.branch} is not fetched as ${refName}`);
+  }
 
   // The file must be committed on the approved ref as a regular blob (not a symlink or tree).
   const entries = gitIn(repoDir, ["ls-tree", "-z", refName, "--", file]).buf.toString("utf8").split("\0").filter(Boolean);
   const entry = entries
     .map(line => { const m = /^(\d{6}) (\w+) ([0-9a-f]+)\t([\s\S]*)$/.exec(line); return m ? { mode: m[1], sha: m[3], path: m[4] } : null; })
     .find(e => e !== null && e.path === file);
-  if (!entry) return deny("INSTALL_NOT_COMMITTED", `file is not committed on ${approvedRef}`);
+  if (!entry) return deny("INSTALL_NOT_COMMITTED", `file is not committed on ${refName}`);
   if (entry.mode !== "100644" && entry.mode !== "100755") return deny("INSTALL_SOURCE_INVALID", "approved path is not a regular file on the approved ref");
   const blob = gitIn(repoDir, ["cat-file", "blob", entry.sha]);
   if (!blob.ok) return deny("INSTALL_SOURCE_INVALID", "approved blob could not be read");
@@ -796,7 +913,7 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file, app
     return deny("INSTALL_WORKTREE_MISMATCH", "working copy has local changes for this file");
   }
   if (!fs.readFileSync(abs).equals(approvedBytes)) {
-    return deny("INSTALL_WORKTREE_MISMATCH", `working copy bytes differ from ${approvedRef}`);
+    return deny("INSTALL_WORKTREE_MISMATCH", `working copy bytes differ from ${refName}`);
   }
 
   // Same validator and approval rule as apply. Drafts and unapproved files never install.
@@ -811,11 +928,12 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file, app
   }
 
   const source = {
-    remote,
-    remote_url: stripUrlCredentials(remoteUrl.text),
+    remote: "origin",
+    remote_url: trusted.remote_url,
     ref: refName,
     commit: commit.text,
     file,
+    kind: trusted.kind,
   };
 
   // Idempotent no-op: the identical file is already the active policy (every cloud session start).
@@ -833,6 +951,35 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file, app
     declineCode: "APPLY_NOT_CONFIRMED",
   });
   return { ...outcome, source, approved_by: policy.approved_by };
+}
+
+/**
+ * Register the trusted source (policy-source.json). Same human gate as apply: options.isTTY must be true
+ * and options.confirm(summary) must return true (the CLI makes the operator type "<remote_url>@<branch>").
+ * Refused before any write when the environment source would conflict with the new value.
+ * Mistake-guard, not a security boundary: whoever can write the config directory can register any source.
+ */
+export function trustSource(env = process.env, { remoteUrl, branch, isTTY, confirm } = {}) {
+  if (isTTY !== true || typeof confirm !== "function") {
+    return decision("DENY", "TRUST_REQUIRES_TTY", ["trust-source needs an interactive terminal confirmation (stdin is not a TTY)"]);
+  }
+  const remote = normalizeRemoteSlug(remoteUrl);
+  if (remote === null || !validBranch(branch)) {
+    return decision("DENY", "SOURCE_INVALID", ["remote URL must be a hosted repository URL and branch must be a valid branch name"]);
+  }
+  const envRaw = env[TRUSTED_SOURCE_ENV];
+  const fromEnv = present(envRaw) ? parseTrustedSourceValue(envRaw) : null;
+  if (fromEnv && (fromEnv.remote_url !== remote || fromEnv.branch !== branch)) {
+    return decision("DENY", "SOURCE_CONFLICT", [`environment source ${fromEnv.remote_url}@${fromEnv.branch} differs from the requested source`]);
+  }
+  const file = trustedSourceFilePath(env);
+  const summary = { remote_url: remote, branch, path: file };
+  if (confirm(summary) !== true) {
+    return decision("DENY", "TRUST_NOT_CONFIRMED", ["operator did not confirm; nothing was written"], summary);
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  writeFileAtomic(file, jsonText({ schema_version: 1, remote_url: remote, branch }));
+  return decision("ALLOW", "TRUSTED", [], summary);
 }
 
 /**

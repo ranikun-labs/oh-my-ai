@@ -880,7 +880,7 @@ check("FX-MP-031 review_grades 약화(gate: strong@high -> weak@low)가 diff 에
   assert.ok(report.summary.removed >= 1 && report.summary.added >= 1, JSON.stringify(report.summary));
 });
 
-// ---------- RPL-414: non-interactive approved install (install-approved) ----------
+// ---------- RPL-414: non-interactive approved install from a registered trusted source ----------
 // Fixture git repos only, under the sandbox. Git runs without global/system config and without inherited GIT_DIR.
 const FIXTURE_GIT_ENV = {
   PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0",
@@ -896,7 +896,16 @@ const REL = "policy/model-policy.v5.3.json";
 const jsonText = value => JSON.stringify(value, null, 2) + "\n";
 const draftOf = policy => { const d = { ...policy, status: "DRAFT" }; delete d.approved_by; delete d.approved_at; return d; };
 
+// The trusted source used by every install fixture: the origin URL the fixture repo reports.
+import * as libModelPolicy from "./lib/model-policy.mjs";
+const trustSource = (env, opts) => libModelPolicy.trustSource(env, opts);
+const FX_SLUG = "example.invalid/owner/policy";
+const FX_URL = `https://${FX_SLUG}.git`;
+const TRUSTED_ENV = "OH_MY_AI_POLICY_TRUSTED_SOURCE";
+const ENV_SOURCE = `${FX_SLUG}@dev`;
+
 // origin (bare) + clone "ai-instructions" on branch dev, with `text` committed and pushed to origin/dev.
+// The clone's origin URL is FX_URL; git rewrites it (insteadOf) to the local bare repo for fetch and push.
 function policyRepoFixture(name, text, rel = REL) {
   const base = path.join(sandbox, name);
   const origin = path.join(base, "origin.git");
@@ -911,6 +920,8 @@ function policyRepoFixture(name, text, rel = REL) {
   git(repo, ["add", rel]);
   git(repo, ["commit", "-q", "-m", "fixture: policy"]);
   git(repo, ["push", "-q", "origin", "dev"]);
+  git(repo, ["remote", "set-url", "origin", FX_URL]);
+  git(repo, ["config", `url.${origin}.insteadOf`, FX_URL]);
   git(repo, ["fetch", "-q", "origin"]);
   return { base, origin, repo, text, file: path.join(repo, rel) };
 }
@@ -926,37 +937,44 @@ function pushRemoteVersion(fx, text, rel = REL) {
   git(fx.repo, ["fetch", "-q", "origin"]);
 }
 
-function installCli(fx, env, { ref, file = REL, repo = fx.repo } = {}) {
-  const args = [CLI, "install-approved", "--policy-repo", repo, "--file", file];
-  if (ref !== undefined) args.push("--approved-ref", ref);
+// Isolated env for install tests. The env-based trusted source is set by default; pass source: null to omit it.
+function installIso(name, { source = ENV_SOURCE } = {}) {
+  const iso = isolatedEnv(name);
+  if (source !== null) iso.env[TRUSTED_ENV] = source;
+  return iso;
+}
+
+function installCli(fx, env, { file = REL, repo = fx.repo, extra = [] } = {}) {
+  const args = [CLI, "install-approved", "--policy-repo", repo, "--file", file, ...extra];
   const out = spawnSync(process.execPath, args, { encoding: "utf8", env: { PATH: process.env.PATH, ...env } });
   let json = null;
   try { json = JSON.parse(out.stdout); } catch { json = null; }
   return { status: out.status, json, stdout: out.stdout, stderr: out.stderr };
 }
 
-check("FX-MP-032 install-approved ALLOW: committed ACTIVE on origin/dev, source recorded, credentials stripped, 0600", () => {
+check("FX-MP-032 install-approved ALLOW: env trusted source matches origin, committed ACTIVE on origin/dev, source recorded, credentials stripped, 0600", () => {
   const text = jsonText(basePolicy({ policy_version: "v1", previous_version: null }));
   const fx = policyRepoFixture("install-ok", text);
   git(fx.repo, ["remote", "set-url", "origin", "https://tokenuser:fixture-secret@example.invalid/owner/policy.git"]);
-  const iso = isolatedEnv("install-ok");
+  const iso = installIso("install-ok");
   const r = installCli(fx, iso.env);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(r.json.code, "INSTALLED", JSON.stringify(r.json));
   assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), text, "installed bytes must equal the approved ref blob");
   assert.equal(fs.statSync(iso.defaultFile).mode & 0o777, 0o600);
   assert.equal(r.json.source.remote, "origin");
-  assert.equal(r.json.source.remote_url, "https://example.invalid/owner/policy.git");
+  assert.equal(r.json.source.remote_url, FX_SLUG, "remote_url is the normalized host/owner/repo, never a credentialed URL");
   assert.equal(r.json.source.ref, "refs/remotes/origin/dev");
   assert.equal(r.json.source.commit, git(fx.repo, ["rev-parse", "origin/dev"]));
   assert.equal(r.json.source.file, REL);
+  assert.equal(r.json.source.kind, "env");
   assert.equal(r.json.approved_by, "owner-fixture");
   assert.ok(!r.stdout.includes("fixture-secret") && !r.stdout.includes("tokenuser"), "credentials must not reach output");
 });
 
 check("FX-MP-033 install-approved is idempotent: identical ACTIVE already installed is ALREADY_INSTALLED ALLOW, no archive", () => {
   const fx = policyRepoFixture("install-idem", jsonText(basePolicy({ policy_version: "v1", previous_version: null })));
-  const iso = isolatedEnv("install-idem");
+  const iso = installIso("install-idem");
   assert.equal(installCli(fx, iso.env).json.code, "INSTALLED");
   const before = fs.readFileSync(iso.defaultFile, "utf8");
   const again = installCli(fx, iso.env);
@@ -968,7 +986,7 @@ check("FX-MP-033 install-approved is idempotent: identical ACTIVE already instal
 
 check("FX-MP-034 install-approved DENY: DRAFT committed to origin/dev is POLICY_NOT_APPROVED, nothing written", () => {
   const fx = policyRepoFixture("install-draft", jsonText(draftOf(basePolicy({ policy_version: "v1", previous_version: null }))));
-  const iso = isolatedEnv("install-draft");
+  const iso = installIso("install-draft");
   const r = installCli(fx, iso.env);
   assert.equal(r.status, 1, r.stdout + r.stderr);
   assert.equal(r.json.code, "POLICY_NOT_APPROVED");
@@ -981,7 +999,7 @@ check("FX-MP-035 install-approved DENY: ACTIVE without approved_by or with bad a
   const badAt = basePolicy({ policy_version: "v1", previous_version: null, approved_at: "not-a-date" });
   for (const [name, policy] of [["install-no-approver", noApprover], ["install-bad-at", badAt]]) {
     const fx = policyRepoFixture(name, jsonText(policy));
-    const iso = isolatedEnv(name);
+    const iso = installIso(name);
     const r = installCli(fx, iso.env);
     assert.equal(r.status, 1, name + ": " + r.stdout + r.stderr);
     assert.equal(r.json.code, "POLICY_INVALID", name);
@@ -993,34 +1011,31 @@ check("FX-MP-036 install-approved DENY: file present only in the working tree (u
   const fx = policyRepoFixture("install-untracked", jsonText(basePolicy({ policy_version: "v1", previous_version: null })));
   const untracked = "policy/model-policy.untracked.json";
   fs.writeFileSync(path.join(fx.repo, untracked), jsonText(basePolicy({ policy_version: "v9", previous_version: null })));
-  const iso = isolatedEnv("install-untracked");
+  const iso = installIso("install-untracked");
   const r = installCli(fx, iso.env, { file: untracked });
   assert.equal(r.status, 1, r.stdout + r.stderr);
   assert.equal(r.json.code, "INSTALL_NOT_COMMITTED");
   assert.equal(fs.existsSync(iso.defaultFile), false);
 });
 
-check("FX-MP-037 install-approved DENY: committed only on a local branch (ahead of origin) is not installable; local branch name is not a remote ref", () => {
+check("FX-MP-037 install-approved DENY: committed only on a local branch (ahead of origin) is INSTALL_NOT_COMMITTED", () => {
   const fx = policyRepoFixture("install-local", jsonText(basePolicy({ policy_version: "v1", previous_version: null })));
   const localOnly = "policy/model-policy.local-only.json";
   fs.mkdirSync(path.dirname(path.join(fx.repo, localOnly)), { recursive: true });
   fs.writeFileSync(path.join(fx.repo, localOnly), jsonText(basePolicy({ policy_version: "v5", previous_version: null })));
   git(fx.repo, ["add", localOnly]);
   git(fx.repo, ["commit", "-q", "-m", "fixture: local only"]);
-  const iso = isolatedEnv("install-local");
-  const notOnRemote = installCli(fx, iso.env, { file: localOnly, ref: "origin/dev" });
-  assert.equal(notOnRemote.status, 1);
-  assert.equal(notOnRemote.json.code, "INSTALL_NOT_COMMITTED");
-  const localRef = installCli(fx, iso.env, { file: REL, ref: "dev" });
-  assert.equal(localRef.status, 1);
-  assert.equal(localRef.json.code, "INSTALL_SOURCE_INVALID", "a local branch is not a remote-tracking ref");
+  const iso = installIso("install-local");
+  const r = installCli(fx, iso.env, { file: localOnly });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(r.json.code, "INSTALL_NOT_COMMITTED");
   assert.equal(fs.existsSync(iso.defaultFile), false);
 });
 
 check("FX-MP-038 install-approved DENY: working-tree edit of the approved file is INSTALL_WORKTREE_MISMATCH", () => {
   const fx = policyRepoFixture("install-edited", jsonText(basePolicy({ policy_version: "v1", previous_version: null })));
   fs.appendFileSync(path.join(fx.repo, REL), "\n");
-  const iso = isolatedEnv("install-edited");
+  const iso = installIso("install-edited");
   const r = installCli(fx, iso.env);
   assert.equal(r.status, 1, r.stdout + r.stderr);
   assert.equal(r.json.code, "INSTALL_WORKTREE_MISMATCH");
@@ -1028,7 +1043,7 @@ check("FX-MP-038 install-approved DENY: working-tree edit of the approved file i
 });
 
 check("FX-MP-039 install-approved previous_version rule: chained ALLOW archives the active; wrong chain POLICY_INVALID, unchanged", () => {
-  const iso = isolatedEnv("install-chain");
+  const iso = installIso("install-chain");
   writeJson(iso.defaultFile, basePolicy({ policy_version: "v1", previous_version: null }));
   const before = fs.readFileSync(iso.defaultFile, "utf8");
   const wrong = policyRepoFixture("install-chain-wrong", jsonText(basePolicy({ policy_version: "v3", previous_version: "v2" })));
@@ -1045,17 +1060,16 @@ check("FX-MP-039 install-approved previous_version rule: chained ALLOW archives 
   assert.equal(JSON.parse(fs.readFileSync(path.join(iso.dir, "model-policy.v1.json"), "utf8")).policy_version, "v1");
 });
 
-check("FX-MP-040 install-approved DENY: raw SHA, bad relative path, and a non-git directory are INSTALL_SOURCE_INVALID", () => {
+check("FX-MP-040 install-approved DENY: bad relative path, absolute path, and a non-git directory are INSTALL_SOURCE_INVALID", () => {
   const fx = policyRepoFixture("install-source", jsonText(basePolicy({ policy_version: "v1", previous_version: null })));
-  const iso = isolatedEnv("install-source");
-  const sha = git(fx.repo, ["rev-parse", "origin/dev"]);
+  const iso = installIso("install-source");
+  const plain = path.join(sandbox, "install-source", "plain");
+  fs.mkdirSync(plain, { recursive: true });
   for (const [label, r] of [
-    ["raw sha", installCli(fx, iso.env, { ref: sha })],
     ["path traversal", installCli(fx, iso.env, { file: "../policy/model-policy.v5.3.json" })],
     ["absolute path", installCli(fx, iso.env, { file: path.join(fx.repo, REL) })],
-    ["not a git repo", installCli(fx, iso.env, { repo: path.join(sandbox, "install-source", "plain") })],
+    ["not a git repo", installCli(fx, iso.env, { repo: plain })],
   ]) {
-    if (label === "not a git repo") fs.mkdirSync(path.join(sandbox, "install-source", "plain"), { recursive: true });
     assert.equal(r.status, 1, label + ": " + r.stdout + r.stderr);
     assert.equal(r.json.code, "INSTALL_SOURCE_INVALID", label);
   }
@@ -1063,7 +1077,7 @@ check("FX-MP-040 install-approved DENY: raw SHA, bad relative path, and a non-gi
 });
 
 check("FX-MP-041 install-approved DENY: same policy_version with different content is POLICY_INVALID, active kept", () => {
-  const iso = isolatedEnv("install-same-version");
+  const iso = installIso("install-same-version");
   const local = basePolicy({ policy_version: "v2", previous_version: "v1", evaluation_ref: "local-a" });
   writeJson(iso.defaultFile, local);
   const before = fs.readFileSync(iso.defaultFile, "utf8");
@@ -1086,28 +1100,182 @@ check("FX-MP-042 install-approved does not weaken apply: apply with piped stdin 
   assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), before);
 });
 
-check("FX-MP-043 cloud-setup-model-policy.sh: skip (exit 0) when the policy repo is missing or fetch fails; installs when fetch works", () => {
+check("FX-MP-043 cloud-setup-model-policy.sh: skip (exit 0) when repo missing, no trusted source, or fetch fails; installs when all pass", () => {
   const cloudScript = path.join(root, "scripts", "cloud-setup-model-policy.sh");
   const runCloud = (env) => spawnSync("bash", [cloudScript], { encoding: "utf8", env: { PATH: process.env.PATH, ...FIXTURE_GIT_ENV, ...env } });
-  const iso = isolatedEnv("cloud-missing");
-  const missing = runCloud({ HOME: iso.env.HOME, XDG_CONFIG_HOME: iso.env.XDG_CONFIG_HOME, AI_INSTRUCTIONS_DIR: path.join(sandbox, "cloud-missing", "nope") });
+  const iso = installIso("cloud-missing");
+  const missing = runCloud({ HOME: iso.env.HOME, XDG_CONFIG_HOME: iso.env.XDG_CONFIG_HOME, [TRUSTED_ENV]: ENV_SOURCE, AI_INSTRUCTIONS_DIR: path.join(sandbox, "cloud-missing", "nope") });
   assert.equal(missing.status, 0, missing.stdout + missing.stderr);
   assert.match(missing.stdout, /skip/);
   assert.equal(fs.existsSync(iso.defaultFile), false);
 
   const fx = policyRepoFixture("cloud-ok", jsonText(basePolicy({ policy_version: "v1", previous_version: null })));
-  const ok = runCloud({ HOME: iso.env.HOME, XDG_CONFIG_HOME: iso.env.XDG_CONFIG_HOME, AI_INSTRUCTIONS_DIR: fx.repo });
+  const noSource = runCloud({ HOME: iso.env.HOME, XDG_CONFIG_HOME: iso.env.XDG_CONFIG_HOME, AI_INSTRUCTIONS_DIR: fx.repo });
+  assert.equal(noSource.status, 0, noSource.stdout + noSource.stderr);
+  assert.match(noSource.stdout, /skip/);
+  assert.equal(fs.existsSync(iso.defaultFile), false, "no trusted source means nothing is installed");
+
+  const ok = runCloud({ HOME: iso.env.HOME, XDG_CONFIG_HOME: iso.env.XDG_CONFIG_HOME, [TRUSTED_ENV]: ENV_SOURCE, AI_INSTRUCTIONS_DIR: fx.repo });
   assert.equal(ok.status, 0, ok.stdout + ok.stderr);
   assert.match(ok.stdout, /INSTALLED/);
   assert.equal(JSON.parse(fs.readFileSync(iso.defaultFile, "utf8")).policy_version, "v1");
 
   const broken = policyRepoFixture("cloud-fetch-fail", jsonText(basePolicy({ policy_version: "v1", previous_version: null })));
-  git(broken.repo, ["remote", "set-url", "origin", path.join(sandbox, "cloud-fetch-fail", "no-such-remote.git")]);
-  const iso2 = isolatedEnv("cloud-fetch-fail");
-  const failed = runCloud({ HOME: iso2.env.HOME, XDG_CONFIG_HOME: iso2.env.XDG_CONFIG_HOME, AI_INSTRUCTIONS_DIR: broken.repo });
+  // Fetch must fail: the rewrite for the trusted URL points at a path that does not exist.
+  git(broken.repo, ["config", "--unset", `url.${broken.origin}.insteadOf`]);
+  git(broken.repo, ["config", `url.${path.join(sandbox, "cloud-fetch-fail", "no-such-remote.git")}.insteadOf`, FX_URL]);
+  const iso2 = installIso("cloud-fetch-fail");
+  const failed = runCloud({ HOME: iso2.env.HOME, XDG_CONFIG_HOME: iso2.env.XDG_CONFIG_HOME, [TRUSTED_ENV]: ENV_SOURCE, AI_INSTRUCTIONS_DIR: broken.repo });
   assert.equal(failed.status, 0, "session start must never fail on fetch errors");
   assert.match(failed.stdout, /skip/);
   assert.equal(fs.existsSync(iso2.defaultFile), false);
+});
+
+check("FX-MP-044 RPL-414 F1: another remote branch (origin/agent-feature) is never installed; the trusted branch alone is the ref", () => {
+  const fx = policyRepoFixture("install-other-branch", jsonText(basePolicy({ policy_version: "v1", previous_version: null })));
+  const featureFile = "policy/model-policy.feature.json";
+  git(fx.repo, ["checkout", "-q", "-b", "agent-feature"]);
+  fs.writeFileSync(path.join(fx.repo, featureFile), jsonText(basePolicy({ policy_version: "v7", previous_version: null })));
+  git(fx.repo, ["add", featureFile]);
+  git(fx.repo, ["commit", "-q", "-m", "fixture: feature"]);
+  git(fx.repo, ["push", "-q", "origin", "agent-feature"]);
+  git(fx.repo, ["checkout", "-q", "dev"]);
+  git(fx.repo, ["fetch", "-q", "origin"]);
+  const iso = installIso("install-other-branch");
+  const r = installCli(fx, iso.env, { file: featureFile });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(r.json.code, "INSTALL_NOT_COMMITTED", "origin/agent-feature must not be a source; ref is origin/dev");
+  assert.equal(fs.existsSync(iso.defaultFile), false);
+
+  // The trusted branch is what the trusted source names: with agent-feature registered, that branch is the source.
+  const isoFeature = installIso("install-other-branch-trusted", { source: `${FX_SLUG}@agent-feature` });
+  git(fx.repo, ["checkout", "-q", "agent-feature"]); // the working copy must hold the approved bytes
+  const ok = installCli(fx, isoFeature.env, { file: featureFile });
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  assert.equal(ok.json.source.ref, "refs/remotes/origin/agent-feature");
+});
+
+check("FX-MP-045 RPL-414 F1: --approved-ref (any value, including '@{upstream}') is removed: usage error, nothing written", () => {
+  const fx = policyRepoFixture("install-flag-removed", jsonText(basePolicy({ policy_version: "v1", previous_version: null })));
+  const iso = installIso("install-flag-removed");
+  for (const value of ["origin/agent-feature", "@{upstream}", "origin/dev"]) {
+    const r = installCli(fx, iso.env, { extra: ["--approved-ref", value] });
+    assert.equal(r.status, 2, value + ": " + r.stdout + r.stderr);
+    assert.equal(fs.existsSync(iso.defaultFile), false, value);
+  }
+});
+
+check("FX-MP-046 RPL-414 F1: origin URL that differs from the trusted remote is INSTALL_SOURCE_INVALID, nothing written", () => {
+  const fx = policyRepoFixture("install-other-url", jsonText(basePolicy({ policy_version: "v1", previous_version: null })));
+  git(fx.repo, ["remote", "set-url", "origin", "https://example.invalid/attacker/policy.git"]);
+  const iso = installIso("install-other-url");
+  const r = installCli(fx, iso.env);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(r.json.code, "INSTALL_SOURCE_INVALID");
+  assert.equal(fs.existsSync(iso.defaultFile), false);
+});
+
+check("FX-MP-047 RPL-414 F1: no trusted source (no env, no file) is SOURCE_NOT_REGISTERED, nothing written", () => {
+  const fx = policyRepoFixture("install-no-source", jsonText(basePolicy({ policy_version: "v1", previous_version: null })));
+  const iso = installIso("install-no-source", { source: null });
+  const r = installCli(fx, iso.env);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(r.json.code, "SOURCE_NOT_REGISTERED");
+  assert.equal(fs.existsSync(iso.defaultFile), false);
+});
+
+check("FX-MP-048 RPL-414: env source and file source that differ are SOURCE_CONFLICT; equal values are not a conflict", () => {
+  const fx = policyRepoFixture("install-conflict", jsonText(basePolicy({ policy_version: "v1", previous_version: null })));
+  const iso = installIso("install-conflict", { source: ENV_SOURCE });
+  writeJson(path.join(iso.dir, "policy-source.json"), { schema_version: 1, remote_url: "example.invalid/other/policy", branch: "dev" });
+  const conflict = installCli(fx, iso.env);
+  assert.equal(conflict.status, 1, conflict.stdout + conflict.stderr);
+  assert.equal(conflict.json.code, "SOURCE_CONFLICT");
+  assert.equal(fs.existsSync(iso.defaultFile), false);
+
+  writeJson(path.join(iso.dir, "policy-source.json"), { schema_version: 1, remote_url: FX_SLUG, branch: "dev" });
+  const same = installCli(fx, iso.env);
+  assert.equal(same.status, 0, same.stdout + same.stderr);
+  assert.equal(same.json.code, "INSTALLED");
+});
+
+check("FX-MP-049 RPL-414 F1: trust-source without a TTY is TRUST_REQUIRES_TTY, nothing written", () => {
+  const iso = isolatedEnv("trust-no-tty");
+  const cli = spawnSync(process.execPath, [CLI, "trust-source", "--repo-url", `https://${FX_SLUG}.git`, "--branch", "dev"],
+    { encoding: "utf8", input: `${FX_SLUG}@dev\n`, env: { PATH: process.env.PATH, ...iso.env } });
+  assert.equal(cli.status, 1, cli.stdout + cli.stderr);
+  assert.equal(JSON.parse(cli.stdout).code, "TRUST_REQUIRES_TTY");
+  assert.equal(fs.existsSync(path.join(iso.dir, "policy-source.json")), false);
+});
+
+check("FX-MP-050 RPL-414 F1: trustSource writes the file only after typed confirmation; a declined confirm writes nothing", () => {
+  const iso = isolatedEnv("trust-confirm");
+  const declined = trustSource(iso.env, { remoteUrl: `https://${FX_SLUG}.git`, branch: "dev", isTTY: true, confirm: () => false });
+  assert.equal(declined.code, "TRUST_NOT_CONFIRMED");
+  assert.equal(fs.existsSync(path.join(iso.dir, "policy-source.json")), false);
+
+  const seen = [];
+  const done = trustSource(iso.env, { remoteUrl: `https://tokenuser:fixture-secret@${FX_SLUG}.git?x=1`, branch: "dev", isTTY: true, confirm: s => { seen.push(s); return true; } });
+  assert.equal(done.status, "ALLOW", JSON.stringify(done));
+  assert.equal(done.code, "TRUSTED");
+  assert.deepEqual(seen[0].remote_url, FX_SLUG, "confirmation shows the normalized source, never credentials");
+  const stored = JSON.parse(fs.readFileSync(path.join(iso.dir, "policy-source.json"), "utf8"));
+  assert.deepEqual({ remote_url: stored.remote_url, branch: stored.branch }, { remote_url: FX_SLUG, branch: "dev" });
+  assert.equal(fs.statSync(path.join(iso.dir, "policy-source.json")).mode & 0o777, 0o600);
+  assert.ok(!fs.readFileSync(path.join(iso.dir, "policy-source.json"), "utf8").includes("fixture-secret"), "credentials must not be stored");
+});
+
+check("FX-MP-051 RPL-414 F1: file source (registered by trust-source) installs; env value that conflicts with the file is refused in trust-source", () => {
+  const fx = policyRepoFixture("install-file-source", jsonText(basePolicy({ policy_version: "v1", previous_version: null })));
+  const iso = installIso("install-file-source", { source: null });
+  assert.equal(trustSource(iso.env, { remoteUrl: FX_URL, branch: "dev", isTTY: true, confirm: () => true }).code, "TRUSTED");
+  const r = installCli(fx, iso.env);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.json.code, "INSTALLED");
+  assert.equal(r.json.source.kind, "file");
+
+  const conflicted = installIso("trust-env-conflict", { source: `${FX_SLUG}@main` });
+  const denied = trustSource(conflicted.env, { remoteUrl: FX_URL, branch: "dev", isTTY: true, confirm: () => true });
+  assert.equal(denied.code, "SOURCE_CONFLICT");
+  assert.equal(fs.existsSync(path.join(conflicted.dir, "policy-source.json")), false);
+});
+
+check("FX-MP-052 RPL-414 F1: malformed env source or malformed file is SOURCE_INVALID; no trust is inferred", () => {
+  const fx = policyRepoFixture("install-bad-source", jsonText(basePolicy({ policy_version: "v1", previous_version: null })));
+  const bad = installIso("install-bad-env", { source: "not-a-source" });
+  const r1 = installCli(fx, bad.env);
+  assert.equal(r1.status, 1, r1.stdout + r1.stderr);
+  assert.equal(r1.json.code, "SOURCE_INVALID");
+  const badBranch = installIso("install-bad-branch", { source: `${FX_SLUG}@../../etc` });
+  assert.equal(installCli(fx, badBranch.env).json.code, "SOURCE_INVALID");
+
+  const badFile = installIso("install-bad-file", { source: null });
+  fs.mkdirSync(badFile.dir, { recursive: true });
+  fs.writeFileSync(path.join(badFile.dir, "policy-source.json"), "{not json");
+  const r2 = installCli(fx, badFile.env);
+  assert.equal(r2.json.code, "SOURCE_INVALID");
+  assert.equal(fs.existsSync(badFile.defaultFile), false);
+});
+
+check("FX-MP-053 RPL-414 trusted-source query: prints the branch only when origin matches; mismatch and missing source deny before any fetch", () => {
+  const fx = policyRepoFixture("trusted-query", jsonText(basePolicy({ policy_version: "v1", previous_version: null })));
+  const iso = installIso("trusted-query");
+  const ok = spawnSync(process.execPath, [CLI, "trusted-source", "--policy-repo", fx.repo, "--field", "branch"],
+    { encoding: "utf8", env: { PATH: process.env.PATH, ...iso.env } });
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  assert.equal(ok.stdout.trim(), "dev");
+
+  git(fx.repo, ["remote", "set-url", "origin", "https://example.invalid/attacker/policy.git"]);
+  const mismatch = spawnSync(process.execPath, [CLI, "trusted-source", "--policy-repo", fx.repo, "--field", "branch"],
+    { encoding: "utf8", env: { PATH: process.env.PATH, ...iso.env } });
+  assert.equal(mismatch.status, 1);
+  assert.equal(JSON.parse(mismatch.stdout).code, "INSTALL_SOURCE_INVALID");
+
+  const none = installIso("trusted-query-none", { source: null });
+  const missing = spawnSync(process.execPath, [CLI, "trusted-source", "--policy-repo", fx.repo, "--field", "branch"],
+    { encoding: "utf8", env: { PATH: process.env.PATH, ...none.env } });
+  assert.equal(missing.status, 1);
+  assert.equal(JSON.parse(missing.stdout).code, "SOURCE_NOT_REGISTERED");
 });
 
 let passed = 0;

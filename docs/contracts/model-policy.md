@@ -177,7 +177,9 @@ Nothing is substituted automatically. A denied request stays denied. A substitut
 | `check --role R --model M --effort E --mode X [--provider P] [--runtime-capabilities F]` | Dry resolve against the dry path. Drafts give `POLICY_NOT_APPROVED`. |
 | `diff CANDIDATE` | Reads the dry-path active file and reports changes: `ON`/`OFF` for model enablement, effort and mode flags; `ADDED`/`REMOVED`/`CHANGED` for allowed tuples, role defaults, substitutions, cost_limits, and `review_grades` entries (`review_grades.<grade>[provider/model@effort]`). A removed reviewer shows as `REMOVED`, so weakening a gate list is visible. Works for drafts. |
 | `apply CANDIDATE` | Only a candidate with `status: ACTIVE` and approval fields. Its `previous_version` must equal the current active `policy_version` (or be `null` if none). **Requires an interactive TTY on stdin**: otherwise `DENY APPLY_REQUIRES_TTY` before anything is read or written. The operator then types the candidate's `policy_version` to confirm (anything else: `DENY APPLY_NOT_CONFIRMED`, nothing written). Steps after confirmation: copy the current active to `model-policy.<active version>.json` (refused if that archive differs), then replace the active file atomically with mode `0600`. Manual only. |
-| `install-approved --policy-repo DIR --file REL_PATH [--approved-ref REF]` | Non-interactive install of an approved file from a remote-tracking ref (default `origin/dev`). No TTY gate: every check below must pass, or it is `DENY` with a specific code and nothing is written. See "Non-interactive approved install". |
+| `trust-source --repo-url URL --branch B` | Registers the trusted policy source (`policy-source.json`). **TTY gate**: needs an interactive terminal; the operator types `<remote_url>@<branch>`. Refused on a conflict with the env source. See "Non-interactive approved install". |
+| `trusted-source --policy-repo DIR [--field NAME]` | Checks the trusted source and that `origin` matches it, without fetching. Prints the branch with `--field branch`. |
+| `install-approved --policy-repo DIR --file REL_PATH` | Non-interactive install of the approved file from the trusted branch's remote-tracking ref. No TTY gate: every check must pass, or it is `DENY` with a specific code and nothing is written. No ref or remote flag exists. See "Non-interactive approved install". |
 | `rollback` | Manual only. Swaps the active file with the archived copy named by `previous_version`; the copy must be ACTIVE. Refuses with no change if anything is missing or invalid. **Same TTY gate as `apply`**: non-TTY stdin gives `DENY ROLLBACK_REQUIRES_TTY` before anything is read or written. On a TTY the operator types the target (`previous_version`) to confirm; anything else gives `DENY ROLLBACK_NOT_CONFIRMED` and nothing is written. |
 
 The resolver never reads evaluation data, and nothing calls `apply` or `rollback` automatically.
@@ -210,36 +212,67 @@ Any failed precondition leaves the active file unchanged.
 
 ## Non-interactive approved install (RPL-414)
 
-Cloud sessions have no TTY and start from a fresh container, so `apply` cannot run there. `install-approved` installs the same kind of file without a prompt, and only from an approved source.
+Cloud sessions have no TTY and start from a fresh container, so `apply` cannot run there. `install-approved` installs the same kind of file without a prompt. It reads only from a **trusted policy source** that the Owner registered.
 
-**What counts as approval:** the policy file is committed on a remote-tracking ref (`refs/remotes/<remote>/...`, default `origin/dev`) that the approved merge reached. Nothing else counts: not a local branch, not a tag, not a raw SHA, not a working-tree file, and not an untracked or ignored copy.
+**Trusted policy source.** A source is `{remote_url, branch}`:
+- `remote_url`: the normalized `host/owner/repo` (lowercase, no credentials, no query, no `.git`). Example: `example.invalid/owner/policy`.
+- `branch`: the one remote branch that carries the approved file. Example: `dev`.
+
+A source is registered in one of two ways. Both are checked, and they must agree if both exist:
+
+| Where | How it is set | Who sets it |
+| --- | --- | --- |
+| `~/.config/oh-my-ai/policy-source.json` (same directory as `model-policy.json`, honors `XDG_CONFIG_HOME`) | `model-policy.mjs trust-source --repo-url URL --branch B`. Needs a TTY. The operator types `<remote_url>@<branch>` to confirm. Written atomically at mode `0600`. | Owner, on a local terminal |
+| env `OH_MY_AI_POLICY_TRUSTED_SOURCE="host/owner/repo@branch"` | Set in the cloud environment's Owner-approved settings | Owner, in the environment settings |
+
+Resolution rules:
+- Both present and different: `DENY SOURCE_CONFLICT`. Nothing is installed or fetched.
+- Only one present: that one is used (`source.kind` is `env` or `file`).
+- Neither present: `DENY SOURCE_NOT_REGISTERED`.
+- A malformed env value or an unreadable or invalid file: `DENY SOURCE_INVALID`.
+
+There is no flag for a ref or a remote. `install-approved --approved-ref ...` is a usage error (exit 2). The ref is always `refs/remotes/origin/<trusted branch>`.
+
+**What counts as approval:** the policy file is committed on that remote-tracking ref, which the Owner-approved merge reached. Nothing else counts: not another remote branch (for example `origin/agent-feature`), not a local branch, not a tag, not a raw SHA, not a working-tree file, and not an untracked or ignored copy. `@{upstream}` and other ref expressions are refused by the flag removal.
 
 **Checks (all must pass, in this order; the first failure wins):**
 
 | Order | Code | Condition |
 | --- | --- | --- |
-| 1 | `INSTALL_SOURCE_INVALID` | `--policy-repo` is the root of a git repo; `--file` is a clean relative path (no absolute path, no `..`, no empty segment); `--approved-ref` is a remote-tracking ref (not a local branch, tag, or SHA) that resolves to a commit; the remote for that ref has a URL. |
-| 2 | `INSTALL_NOT_COMMITTED` | The file is not in that commit's tree as a regular blob (mode 100644/100755; a symlink or tree is `INSTALL_SOURCE_INVALID`). |
-| 3 | `INSTALL_WORKTREE_MISMATCH` | The working-tree file is missing, a symlink, untracked or ignored (`ls-files --error-unmatch`), has staged or unstaged changes (`status` for that path), or its bytes differ from the approved blob. |
-| 4 | `POLICY_INVALID` | The file fails the existing validator (for example ACTIVE without `approved_by`, or `approved_at` that does not parse). |
-| 5 | `POLICY_NOT_APPROVED` | `status` is not `ACTIVE`. |
-| 6 | `ALREADY_INSTALLED` (ALLOW) | The active file is already byte-identical to the approved file. This is a no-op, so repeated session starts are safe. |
-| 7 | `POLICY_INVALID` | `previous_version` rule, same as `apply`: it must equal the active `policy_version` (or be `null` when no active exists), and the same version with different content is refused. |
-| 8 | `INSTALLED` (ALLOW) | The active version is archived to `model-policy.<previous>.json` (same as `apply`), then the file is replaced atomically at mode `0600`. |
+| 1 | `SOURCE_NOT_REGISTERED` / `SOURCE_CONFLICT` / `SOURCE_INVALID` | The trusted source resolves (see rules above). |
+| 2 | `INSTALL_SOURCE_INVALID` | `--policy-repo` is the root of a git repo; `remote.origin.url` normalizes to the trusted `remote_url` (any other origin is refused, and the setup script does not fetch in that case); the trusted branch exists as `refs/remotes/origin/<branch>`; `--file` is a clean relative path (no absolute path, no `..`, no empty segment). |
+| 3 | `INSTALL_NOT_COMMITTED` | The file is not in that commit's tree as a regular blob (mode 100644/100755; a symlink or tree is `INSTALL_SOURCE_INVALID`). |
+| 4 | `INSTALL_WORKTREE_MISMATCH` | The working-tree file is missing, a symlink, untracked or ignored (`ls-files --error-unmatch`), has staged or unstaged changes (`status` for that path), or its bytes differ from the approved blob. |
+| 5 | `POLICY_INVALID` | The file fails the existing validator (for example ACTIVE without `approved_by`, or `approved_at` that does not parse). |
+| 6 | `POLICY_NOT_APPROVED` | `status` is not `ACTIVE`. |
+| 7 | `ALREADY_INSTALLED` (ALLOW) | The active file is already byte-identical to the approved file. This is a no-op, so repeated session starts are safe. |
+| 8 | `POLICY_INVALID` | `previous_version` rule, same as `apply`: it must equal the active `policy_version` (or be `null` when no active exists), and the same version with different content is refused. |
+| 9 | `INSTALLED` (ALLOW) | The active version is archived to `model-policy.<previous>.json` (same as `apply`), then the file is replaced atomically at mode `0600`. |
 
-Steps 7 and 8 use the same write path as `apply` (`replaceActivePolicy` in `scripts/lib/model-policy.mjs`). Only the gate differs: `apply` requires a TTY and a typed confirmation; `install-approved` has no prompt.
+Steps 8 and 9 use the same write path as `apply` (`replaceActivePolicy` in `scripts/lib/model-policy.mjs`). Only the gate differs: `apply` requires a TTY and a typed confirmation; `install-approved` has no prompt.
 
-**Output and source record:** the JSON result carries `source` with `remote` (name), `remote_url` (credentials, query and fragment removed), `ref`, `commit` (the full SHA of the approved commit), and `file`. It also carries `approved_by` (the value declared in the file). Like `apply`, this is printed in the command result and is not stored in a separate audit file. The installed file itself is the approved blob.
+**Output and source record:** the JSON result carries `source` with `remote` (always `origin`), `remote_url` (the normalized trusted slug, never a credentialed URL), `ref` (`refs/remotes/origin/<branch>`), `commit` (the full SHA of the approved commit), `file`, and `kind` (`env` or `file`). It also carries `approved_by` (the value declared in the file). Like `apply`, this is printed in the command result and is not stored in a separate audit file. The installed file itself is the approved blob.
+
+**Trusted-source query.** `model-policy.mjs trusted-source --policy-repo DIR [--field branch]` runs checks 1 and 2 without fetching, and prints the branch on success. The setup script uses it so that the fetch uses the trusted branch and only after the origin check passes.
 
 **Limits (not a security boundary):**
-- A local user who can write the policy repo, including its remote-tracking refs, can forge the approval. The same applies to receipts and to `apply`. Stopping this needs a control outside this code, such as signed commits or a protected remote read by the trusted checker.
-- The check trusts the local clone's view of `origin/dev`. `scripts/cloud-setup-model-policy.sh` fetches first, but if the fetch fails it skips and leaves the active policy unchanged.
+- A local user who can write the policy repo (including its remote-tracking refs and `origin` config), the environment, or `~/.config/oh-my-ai/` can forge the approval, for example by editing the config or moving a remote-tracking ref. The same applies to receipts and to `apply`. Stopping this needs a control outside this code, such as signed commits, a protected remote read by the trusted checker, or a root-owned config.
+- The check trusts the local clone's view of `refs/remotes/origin/<branch>`. `scripts/cloud-setup-model-policy.sh` fetches that ref first. If the fetch fails, it skips and leaves the active policy unchanged.
+- **Cloud new-container only.** `scripts/cloud-setup-model-policy.sh` is meant for a cloud session that starts in a fresh container. Do not wire it to a local `SessionStart` hook. On a machine that stays up, a rollback can be undone by the next run: the install sees the newest approved file as missing from the active location and installs it again. Rollback on such a machine is only durable when the script is not run afterwards.
 - `approved_by` remains a declaration. The code checks presence and format only.
-- `apply` and `rollback` are unchanged and still need a TTY. `install-approved` is the only non-interactive write path.
+- `apply` and `rollback` are unchanged and still need a TTY. `install-approved` is the only non-interactive write path. `trust-source` is TTY-gated like `apply`.
 
-**Cloud session start:** `scripts/cloud-setup-model-policy.sh` runs `git fetch origin dev` in the policy repo, then `install-approved` for `policy/model-policy.v5.3.json`. The policy repo defaults to the sibling `../ai-instructions` checkout and can be overridden with `AI_INSTRUCTIONS_DIR` (and the file with `AI_INSTRUCTIONS_POLICY_FILE`). If the repo is missing, not a git repo, or the fetch fails, it prints `skip` and exits 0. A denied install also exits 0 with the reason printed, so session start never fails because of the policy. Fail-closed still holds: without an installed ACTIVE policy the guard denies execution (`POLICY_MISSING`).
+**Cloud session start:** `scripts/cloud-setup-model-policy.sh` runs `model-policy.mjs trusted-source --field branch`, then `git fetch origin +refs/heads/<branch>:refs/remotes/origin/<branch>` in the policy repo, then `install-approved` for `policy/model-policy.v5.3.json`. The policy repo defaults to the sibling `../ai-instructions` checkout and can be overridden with `AI_INSTRUCTIONS_DIR` (and the file with `AI_INSTRUCTIONS_POLICY_FILE`). With no trusted source, or if the repo is missing, not a git repo, origin does not match, or the fetch fails, it prints `skip` and exits 0. A denied install also exits 0 with the reason printed, so session start never fails because of the policy. Fail-closed still holds: without an installed ACTIVE policy the guard denies execution (`POLICY_MISSING`).
 
-Tests: FX-MP-032 to FX-MP-043 in `scripts/test-model-policy.mjs` (fixture git repos in temp dirs; no real `$HOME` or XDG config).
+Example registration (generic; use your own host, owner, repo and branch):
+
+```sh
+node scripts/model-policy.mjs trust-source --repo-url https://git.example.invalid/acme/policy.git --branch dev
+# or, for a cloud environment, in the Owner-approved environment settings:
+OH_MY_AI_POLICY_TRUSTED_SOURCE="git.example.invalid/acme/policy@dev"
+```
+
+Tests: FX-MP-032 to FX-MP-053 in `scripts/test-model-policy.mjs` (fixture git repos in temp dirs; no real `$HOME` or XDG config). The origin URL in fixtures is a fake hosted URL rewritten to a local bare repo with `url.<path>.insteadOf`.
 
 ## 신모델 대응 절차 (new model onboarding)
 
