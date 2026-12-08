@@ -532,4 +532,16 @@ ok("TH-PC-042 inserting a phrase with English function words is not a word-order
   assert.deepEqual(report.missing, []);
 });
 
+// RPL-442 MAJOR-1 회귀: 방향성 전치사(from·to·by·with·on·at)의 순서 역전은 어순 변경이므로 누락이다.
+ok("TH-PC-043 directional preposition swaps (from/to) are order changes and BLOCK (RPL-442 MAJOR-1)", () => {
+  const cases = [
+    ["The service copies the nightly data from staging cluster to production cluster every night.", "The service copies the nightly data to staging cluster from production cluster every night."],
+    ["The gateway forwards requests from clients to workers over the internal network today.", "The gateway forwards requests to clients from workers over the internal network today."],
+  ];
+  for (const [original, draft] of cases) {
+    const report = checkPublishDraft(synthDoc(withFiller(draft)), { original: synthDoc(withFiller(original)) });
+    assert.equal(report.verdict, "BLOCK", `방향 전치사 역전이 PASS됨: ${draft}`);
+  }
+});
+
 console.log(`tech-hive publish check: ${passed} PASS (offline fixtures; real Confluence write and rendering NOT_RUN)`);

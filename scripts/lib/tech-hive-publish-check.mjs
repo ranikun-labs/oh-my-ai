@@ -481,8 +481,10 @@ const NEGATION_PREFIXES_KO = ["불", "미", "비"];
 // RPL-442: 영문 부정 접두어. 어근이 3자 이상이고 반대 문장에 있을 때만 뒤집힘으로 본다 (interest·import·under·display 오탐 방지).
 const NEGATION_PREFIXES_EN = ["un", "in", "im", "dis", "non"];
 const NUMBER_WORDS_EN = new Set(["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "hundred", "thousand", "million", "billion", "once", "twice", "dozen"]);
-// RPL-442: 어순 비교에서 제외하는 영문 기능어. 구절 삽입(in every region)을 어순 역전으로 오판하지 않게 한다.
-const FUNCTION_WORDS_EN = new Set(["the", "a", "an", "in", "on", "of", "to", "for", "is", "are", "and", "or", "at", "by", "with", "from", "as", "be"]);
+// RPL-442: 어순 비교에서 제외하는 방향 없는 영문 기능어(관사·be동사·전치사 in/of/for, 접속사). 구절 삽입(in every region)을
+// 어순 역전으로 오판하지 않게 한다. 방향성 전치사(from·to·by·with·on·at)는 빼서 순서 비교에 남긴다
+// (from A to B ↔ to A from B 같은 방향 전치 역전을 BLOCK하기 위함).
+const FUNCTION_WORDS_EN = new Set(["the", "a", "an", "in", "of", "for", "is", "are", "be", "and", "or", "as"]);
 // 한글 수사 단독, 또는 수사 + 단위(세개·두번) + 선택적 조사(세개의). 세대·한다는 매칭되지 않는다.
 const NUMBER_WORDS_KO = /^(?:한|두|세|네|다섯|여섯|일곱|여덟|아홉|열|하나|둘|셋|넷|스물|서른|백|천)(?:개|명|번|가지|건|곳|단계|회|배|시간|년|개월)?(?:의|은|는|이|가|을|를|에|도)?$/u;
 const CONDITION_EN = new Set(["only", "first", "unless", "except", "always", "never"]);
