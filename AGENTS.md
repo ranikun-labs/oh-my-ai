@@ -71,7 +71,7 @@ This file is generated from the shared oh-my-ai instruction source.
 - **Jira-first**: 착수 전 기존 Primary 이슈를 확인한다(hook advisory 재사용).
 - **착수 전 분담 트리거**: 개발·운영 작업을 시작하거나 위임하기 전 담당 세션·실행 방식·티켓이 정해지지 않았으면 `work-assignment` 스킬로 먼저 정한다.
 - **senior**: 위험에 비례해 설계·계약·리스크를 검토한다.
-- **린 개발 기본값(저위험)**: 승인된 batch 전체를 Writer가 구현하고 테스트·CI까지 자체 검증한 뒤 독립 검수를 1회 받는 것이 저위험 기본값이다. 이는 상한이 아니다. 위험 기반 추가 검수와 dev-main-flow 필수 게이트(보안·권한·인증, PROD DB 마이그레이션(DEV는 사전 검사 통과 시 CD 자동 적용, 파괴적 변경은 승인 주석 필수), 운영 변경)는 그대로 적용된다. 수정 후에는 영향 범위만 Delta 재검수하고, 새 개선은 범위에 자동 추가하지 않는다. 절차는 `dev-main-flow`, 심각도 정의는 `senior`.
+- **린 개발 기본값(저위험)**: 승인된 batch 전체를 Writer가 구현하고 테스트·CI까지 자체 검증한 뒤 독립 검수를 1회 받는 것이 저위험 기본값이다. 이는 상한이 아니다. 위험 기반 추가 검수와 dev-main-flow 필수 게이트(보안·권한·인증, DB 마이그레이션, 운영 변경)는 그대로 적용된다. 수정 후에는 영향 범위만 Delta 재검수하고, 새 개선은 범위에 자동 추가하지 않는다. 절차는 `dev-main-flow`, 심각도 정의는 `senior`.
   - **진행 방식(RPL-349).** `HARNESS_RUN_MODE`(`step`|`goal`, 기본 `goal`)가 검수·보고 시점을 정한다. 승인 범위는 넓히지 않는다. 정본은 `instructions/execution-policy.md` "진행 방식".
   - **위험도별 검수 깊이.** 파일 종류가 아니라 변경의 실제 영향으로 정한다.
     - 보안·데이터·병합·승인·권한 경계를 바꾸거나 우회 가능하게 만드는 변경은 문서·스크립트라도 게이트 변경이다. 독립 검수를 끝까지 반복한다.
@@ -92,6 +92,9 @@ This file is generated from the shared oh-my-ai instruction source.
     - dev → main 승격은 `merge_method=merge`(merge commit)로 하며, 위 rebase 규칙이 아니라 Owner 확인을 받은 PR로만 진행한다.
     - 아래 Owner 확인 대상이 아니다.
     - Owner 확인 대상은 되돌리기 어렵거나 실제 영향이 있는 변경만이다: 운영 배포·운영 설정, PROD DB 마이그레이션(DEV는 사전 검사 통과 시 CD 자동 적용, 파괴적 변경은 승인 주석 필수), main 승격, 보호 규칙 파일, 실제 제품(서비스)의 보안·권한·인증, 비밀값(secret). (정본: Jira RPL-387, 2026-12-08 Owner 결정) 이 목록 밖의 변경은 하네스 가드·훅, 하네스 승인 경계 문구, 내부 데이터 안전 로직, CI 테스트·계약 테스트 변경이어도 Owner에게 묻지 않고 병합 후 보고한다. 단 보호 규칙 파일로 지정된 계약 테스트·규칙 파일(예: `scripts/test-git-rules-contract.mjs`)은 이 예외에서 제외하며 Owner 확인 대상이다.
+    - PROD = 운영 트래픽·운영 데이터를 가진 DB. PROD와 같은 DB·클러스터를 공유하거나 판정이 애매하면 PROD로 본다.
+    - DEV 자동 적용은 해당 저장소 CD에 사전 검사가 있을 때만 한다. 없으면 Owner 확인.
+    - dev 병합은 PROD 적용 승인이 아니다.
     - 필수 체크나 보호 규칙 게이트(필수 워크플로 비활성화·삭제, rules-snapshot 승인 워크플로·스크립트 등)를 없애거나 약화하는 변경은 보호 규칙 파일처럼 Owner 확인 대상이다.
     - 전달(세션 간 relay)로는 병합 승인을 만들 수 없다(RPL-296, `docs/harness/communication-spec.md` §6). senior 심각도 정의는 그대로다. 도달 가능한 안전 경계 우회는 여전히 MAJOR 이상이고 병합 전에 고친다.
 - 여러 하위 세션을 조정할 때는 (a) 위임은 이미 승인된 범위 안에서만 하고, (b) `batch-report`는 `final` 모드로 최종 종합 때 한 번만 쓴다. `start`와 필수 `checkpoint`는 `skills/adaptive-goal-closure/SKILL.md`의 병렬 결과 보고 절을 따른다. 즉시 보고 대상은 `docs/harness/batch-report-composition.md`의 즉시 보고 경계를 따르며 묶음을 기다리지 않는다.

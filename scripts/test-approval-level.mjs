@@ -268,6 +268,9 @@ ok("AP-003 RPL-326 level rows exist and fixed floor is unchanged", () => {
   const floor = doc.split("### 모든 레벨의 고정 목록")[1]?.split("###")[0] ?? "";
   const expected = [
     "- 운영 배포·운영 설정, PROD DB 마이그레이션(DEV는 사전 검사 통과 시 CD 자동 적용, 파괴적 변경은 승인 주석 필수), main 승격, 비밀값, 보호 규칙 파일, 실제 제품(서비스)의 보안·권한·인증",
+    "- PROD = 운영 트래픽·운영 데이터를 가진 DB. PROD와 같은 DB·클러스터를 공유하거나 판정이 애매하면 PROD로 본다.",
+    "- DEV 자동 적용은 해당 저장소 CD에 사전 검사가 있을 때만 한다. 없으면 Owner 확인.",
+    "- dev 병합은 PROD 적용 승인이 아니다.",
     "- 필수 체크나 보호 규칙 게이트를 없애거나 약화하는 변경",
     "- 해당 여부가 애매한 경우 (Owner 확인으로 본다)",
     "- 독립 검수는 항상 필요하다. 세션 간 전달(relay)은 병합 승인을 만들지 않는다(RPL-296). senior의 MAJOR 규칙도 그대로다.",
