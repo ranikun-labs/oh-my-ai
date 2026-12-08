@@ -287,8 +287,10 @@ function verifiedCommitCutoff(cwd, stdout) {
   if (committed === null) return null;
   const committedMs = Number(committed.trim()) * 1000;
   if (!Number.isFinite(committedMs) || Date.now() - committedMs > COMMIT_RECENT_SECONDS * 1000) return null;
-  const files = git(cwd, ["show", "--name-only", "--format=", "HEAD"]);
-  return files !== null && touchesDecisionLog(files.split("\n")) ? committedMs : null;
+  // 이 명령이 실제로 바꾼 파일만 본다. amend는 HEAD 커밋 전체가 아니라 HEAD@{1}→HEAD 차이로 판정한다.
+  // HEAD@{1}이 없거나 git이 실패하면 판정 불가이므로 null(비우지 않음).
+  const changed = git(cwd, ["diff", "--name-only", "HEAD@{1}", "HEAD"]);
+  return changed !== null && touchesDecisionLog(changed.split("\n")) ? committedMs : null;
 }
 
 // git push 인자는 플래그·원격·현재 브랜치 이름만 허용한다. 실패 출력이 있으면 비우지 않는다.
