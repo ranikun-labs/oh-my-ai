@@ -8,6 +8,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { MANIFEST_FILE, buildManifestFromSource, judge, judgeSnapshot, serializeManifest } from "./lib/knowledge-core.mjs";
+// 네임스페이스 import: 구현 전에는 readHeadings가 없어도 모듈 로드가 깨지지 않고 해당 케이스만 FAIL로 보인다(RPL-418).
+import * as core from "./lib/knowledge-core.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 let failed = 0;
@@ -193,6 +195,90 @@ test("코어 파일은 파일시스템·프로세스·경로 모듈을 import �
   const text = fs.readFileSync(path.join(here, "lib", "knowledge-core.mjs"), "utf8");
   const imports = text.split("\n").filter(l => /^\s*import\s/.test(l) || /require\(/.test(l));
   assert.deepEqual(imports, []);
+});
+
+// ---------- RPL-418: 관계 값 [[ID]] 정규화 · 단어 경계 · 소제목 매칭 ----------
+const ADR2_WIKI = "---\nid: ADR-0002\nstatus: accepted\nsupersedes:\n  - \"[[ADR-0001]]\"\n---\n# 두번째 결정\n";
+const ADR3_WIKI_PARTIAL = "---\nid: ADR-0003\nstatus: accepted\nsupersedes:\n  - [[ADR-0001]] (partial: 일부)\n---\n# 세번째 결정\n";
+
+test("RPL-418 관계 값: [[ID]]·\"[[ID]]\"·[[ID]] (부가 설명)을 같은 ID로 정규화한다", () => {
+  const built = buildManifestFromSource(fakeSource({ "adr/ADR-0001.md": ADR1, "adr/ADR-0002.md": ADR2_WIKI, "adr/ADR-0003.md": ADR3_WIKI_PARTIAL }));
+  assert.deepEqual(built.errors, []);
+  assert.deepEqual(built.warnings, []);
+  const a1 = built.manifest.documents.find(d => d.id === "ADR-0001");
+  assert.deepEqual(a1.superseded_by, ["ADR-0002", "ADR-0003"]);
+  const a3 = built.manifest.documents.find(d => d.id === "ADR-0003");
+  assert.deepEqual(a3.supersedes, ["ADR-0001"]);
+  assert.deepEqual(a3.supersedes_notes, { "ADR-0001": "partial: 일부" });
+});
+
+test("RPL-418 관계 값: 지원하지 않는 Obsidian 문법·형식 오류는 경고로 남기고 관계에서 뺀다", () => {
+  const bad = "---\nid: ADR-0002\nstatus: accepted\nsupersedes:\n  - [[ADR-0001|옛 제목]]\n  - [ADR-0001]\n---\n# 두번째 결정\n";
+  const built = buildManifestFromSource(fakeSource({ "adr/ADR-0001.md": ADR1, "adr/ADR-0002.md": bad }));
+  assert.deepEqual(built.errors, []);
+  assert.equal(built.warnings.length, 2);
+  assert.ok(built.warnings.every(w => /supersedes 값/.test(w)));
+  assert.match(built.warnings[0], /\[\[ADR-0001\|옛 제목\]\]/);
+  assert.match(built.warnings[1], /"\[ADR-0001\]"/);
+  assert.deepEqual(built.manifest.documents.find(d => d.id === "ADR-0002").supersedes, []);
+});
+
+test("RPL-418 관계 값: [[없는ID]]는 기존 'not in the manifest' 오류를 그대로 낸다", () => {
+  const dangling = "---\nid: ADR-0002\nstatus: accepted\nsupersedes:\n  - \"[[ADR-9999]]\"\n---\n# 두번째 결정\n";
+  const built = buildManifestFromSource(fakeSource({ "adr/ADR-0001.md": ADR1, "adr/ADR-0002.md": dangling }));
+  assert.ok(built.errors.some(e => /supersedes "ADR-9999" which is not in the manifest/.test(e)), JSON.stringify(built.errors));
+});
+
+test("RPL-418 단어 경계: auth는 Authority에 일치하지 않고, resolve는 resolver(굴절형)에 일치한다", () => {
+  const files = {
+    "adr/ADR-0001.md": "---\nid: ADR-0001\nstatus: accepted\n---\n# Authority model\n",
+    "adr/ADR-0002.md": "---\nid: ADR-0002\nstatus: accepted\n---\n# Resolver design\n",
+    "specs/auth.md": SPEC,
+  };
+  const built = buildManifestFromSource(fakeSource(files));
+  const src = fakeSource({ ...files, [MANIFEST_FILE]: serializeManifest(built.manifest) });
+  const opts = { types: ["adr", "spec"], includeDraft: false, noPartial: false };
+  const auth = judgeSnapshot({ repoId: "r1", ref: "origin/main", source: src, opts, keys: ["auth"] });
+  assert.deepEqual(auth.judged.results.map(r => r.id), ["spec.auth"]);
+  const resolve = judgeSnapshot({ repoId: "r1", ref: "origin/main", source: src, opts, keys: ["resolve"] });
+  assert.deepEqual(resolve.judged.results.map(r => r.id), ["ADR-0002"]);
+  assert.deepEqual(resolve.judged.results[0].matched, ["resolve"]);
+});
+
+test("RPL-418 단어 경계(회귀 가드): 한국어 키워드는 부분 일치, ADR ID는 0013 형태로도 일치한다", () => {
+  const files = { "specs/auth.md": SPEC, "adr/ADR-0013.md": "---\nid: ADR-0013\nstatus: accepted\n---\n# 인증 경계 결정\n" };
+  const built = buildManifestFromSource(fakeSource(files));
+  const src = fakeSource({ ...files, [MANIFEST_FILE]: serializeManifest(built.manifest) });
+  const opts = { types: ["adr", "spec"], includeDraft: false, noPartial: false };
+  const ko = judgeSnapshot({ repoId: "r1", ref: "origin/main", source: src, opts, keys: ["인증"] });
+  assert.deepEqual(ko.judged.results.map(r => r.id).sort(), ["ADR-0013", "spec.auth"]);
+  const num = judgeSnapshot({ repoId: "r1", ref: "origin/main", source: src, opts, keys: ["0013"] });
+  assert.deepEqual(num.judged.results.map(r => r.id), ["ADR-0013"]);
+});
+
+test("RPL-418 소제목 매칭: 본문 H1~H3 소제목으로 찾고 응답에는 싣지 않는다", () => {
+  const files = {
+    "adr/ADR-0001.md": "---\nid: ADR-0001\nstatus: accepted\n---\n# 첫 결정\n\n## 보존 기간 정책\n\n본문.\n",
+    "adr/ADR-0002.md": "---\nid: ADR-0002\nstatus: accepted\n---\n# 두번째\n\n본문만 있다.\n",
+  };
+  const built = buildManifestFromSource(fakeSource(files));
+  const src = fakeSource({ ...files, [MANIFEST_FILE]: serializeManifest(built.manifest) });
+  const opts = { types: ["adr"], includeDraft: false, noPartial: false };
+  const snap = judgeSnapshot({ repoId: "r1", ref: "origin/main", source: src, opts, keys: ["보존"] });
+  assert.deepEqual(snap.judged.results.map(r => r.id), ["ADR-0001"]);
+  assert.deepEqual(snap.judged.results[0].matched, ["보존"]);
+  assert.equal("headings" in snap.judged.results[0], false);
+});
+
+test("RPL-418 소제목 매칭: 코드 펜스 안의 # 줄은 무시하고 H4 이하는 읽지 않는다", () => {
+  const text = "---\nid: X\n---\n# 제목\n\n```md\n# 펜스 안 제목\n## 펜스 안 소제목\n```\n\n## 실제 소제목\n\n#### 네 번째 단계\n";
+  assert.deepEqual(core.readHeadings(text), ["제목", "실제 소제목"]);
+  const files = { "adr/ADR-0001.md": "---\nid: ADR-0001\nstatus: accepted\n---\n# 첫 결정\n\n```\n# 펜스안제목\n```\n" };
+  const built = buildManifestFromSource(fakeSource(files));
+  const src = fakeSource({ ...files, [MANIFEST_FILE]: serializeManifest(built.manifest) });
+  const opts = { types: ["adr"], includeDraft: false, noPartial: false };
+  const snap = judgeSnapshot({ repoId: "r1", ref: "origin/main", source: src, opts, keys: ["펜스안제목"] });
+  assert.deepEqual(snap.judged.results, []);
 });
 
 if (failed) {
