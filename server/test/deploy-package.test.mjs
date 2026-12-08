@@ -84,6 +84,53 @@ describe("배포 패키지 목록 (lambda-pilot.sh)", () => {
   });
 });
 
+describe("GitHub 읽기 토큰 전달 (정적 검사, 값은 다루지 않는다)", () => {
+  const lines = script.split("\n");
+  const tokenLines = lines.map((l, i) => [l, i]).filter(([l]) => /OHMYAI_GITHUB_TOKEN|GITHUB_TOKEN_VALUE/.test(l));
+  const workflow = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "remote-harness-lambda-deploy.yml"), "utf8");
+
+  test("스크립트가 OHMYAI_GITHUB_TOKEN을 함수 환경변수 갱신 파일에 넣는다", () => {
+    assert.match(script, /"OHMYAI_GITHUB_TOKEN":"%s"/);
+    assert.match(script, /resolve_github_token "\$exists"/);
+    assert.ok(script.indexOf("resolve_github_token") < script.indexOf("write_env_file \"$cur_host\""), "토큰 결정이 env 파일 쓰기보다 뒤에 있다");
+  });
+
+  test("토큰 값(변수 확장)을 출력하는 줄이 없다: echo·log·warn·die·record·>&2·xtrace", () => {
+    const expansion = /\$\{?(GITHUB_TOKEN_VALUE|OHMYAI_GITHUB_TOKEN)\b/;
+    const output = /\b(echo|log|warn|die|record|printf)\b.*(>&2|\bstdout\b)?|>&2/;
+    for (const l of lines) {
+      if (/^\s*#/.test(l)) continue;
+      if (!expansion.test(l)) continue;
+      // 값을 env 파일에 쓰는 printf 줄만 허용한다(> "$ENV_FILE"). 출력 명령은 어떤 줄에서도 값을 펼치지 않는다.
+      const writesOnlyToEnvFile = /printf\b/.test(l) && /"\$ENV_FILE"/.test(l);
+      // 출력 명령 뒤에 값 확장이 오면 출력이다. 조건문(앞)에서만 쓰는 줄은 허용한다.
+      const m = /\b(echo|log|warn|die|record|printf)\b|>&2/.exec(l);
+      const expIdx = l.search(expansion);
+      const isOutput = m !== null && expIdx > m.index && !writesOnlyToEnvFile;
+      assert.equal(isOutput, false, `값을 출력할 수 있는 줄: ${l.trim()}`);
+    }
+    assert.equal(/set -x|set -o xtrace/.test(script), false, "set -x 가 있다");
+  });
+
+  test("토큰 값을 env 파일 외의 파일이나 표준 출력으로 보내는 리다이렉션이 없다", () => {
+    for (const [l] of tokenLines) {
+      if (/GITHUB_TOKEN_VALUE|\$OHMYAI_GITHUB_TOKEN/.test(l) && /(>>|>)\s*(?!"\$ENV_FILE")\S/.test(l)) {
+        assert.fail(`토큰이 다른 대상으로 리다이렉션된다: ${l.trim()}`);
+      }
+    }
+  });
+
+  test("워크플로는 secret을 deploy 실행 단계 env에만 넘긴다", () => {
+    const runIdx = workflow.indexOf("- name: Run lambda-pilot.sh");
+    assert.ok(runIdx > 0);
+    const stepEnd = workflow.indexOf("\n      - name:", runIdx + 1);
+    const step = workflow.slice(runIdx, stepEnd < 0 ? undefined : stepEnd);
+    assert.ok(step.includes("OHMYAI_GITHUB_TOKEN: ${{ secrets.OHMYAI_GITHUB_TOKEN }}"));
+    assert.equal(workflow.split("secrets.OHMYAI_GITHUB_TOKEN").length - 1, 1, "secret 참조가 한 곳이 아니다");
+    assert.equal(/echo[^\n]*secrets\.OHMYAI_GITHUB_TOKEN/.test(workflow), false);
+  });
+});
+
 describe("임시 스테이지에서 실제 등록 확인 (AWS 없음)", () => {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "pkg-check-"));
   after(() => fs.rmSync(work, { recursive: true, force: true }));
