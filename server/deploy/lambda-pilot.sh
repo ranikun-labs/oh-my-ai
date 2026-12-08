@@ -63,6 +63,7 @@ LOG_GROUP=""
 BUDGET_LOW_NAME=""
 BUDGET_HIGH_NAME=""
 TOKEN=""
+GITHUB_TOKEN_VALUE=""   # 선택: knowledge_resolve 읽기 토큰(OHMYAI_GITHUB_TOKEN). 값은 출력하지 않는다.
 CUR_HOSTS=""
 URL_HOST=""
 CREATED_LIST=""
@@ -279,9 +280,31 @@ write_env_file() {
   ENV_FILE="$TMP_DIR/env.json"
   (
     umask 077
-    printf '{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"%s","REMOTE_HARNESS_ALLOWED_HOSTS":"%s"}}' \
-      "$TOKEN" "$hosts" > "$ENV_FILE"
+    if [ -n "$GITHUB_TOKEN_VALUE" ]; then
+      printf '{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"%s","REMOTE_HARNESS_ALLOWED_HOSTS":"%s","OHMYAI_GITHUB_TOKEN":"%s"}}' \
+        "$TOKEN" "$hosts" "$GITHUB_TOKEN_VALUE" > "$ENV_FILE"
+    else
+      printf '{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"%s","REMOTE_HARNESS_ALLOWED_HOSTS":"%s"}}' \
+        "$TOKEN" "$hosts" > "$ENV_FILE"
+    fi
   )
+}
+
+# GitHub 읽기 토큰 결정: 실행 환경에 값이 있으면 그 값, 없으면 함수에 이미 있는 값을 유지, 둘 다 없으면 넣지 않는다(비인증 동작).
+# $1: 함수가 이미 있으면 1. 값은 변수에만 두고 출력하지 않는다.
+resolve_github_token() {
+  GITHUB_TOKEN_VALUE=""
+  if [ -n "${OHMYAI_GITHUB_TOKEN:-}" ]; then
+    GITHUB_TOKEN_VALUE="$OHMYAI_GITHUB_TOKEN"
+  elif [ "$1" = "1" ]; then
+    GITHUB_TOKEN_VALUE="$(existing_var OHMYAI_GITHUB_TOKEN)"
+  fi
+  if [ -n "$GITHUB_TOKEN_VALUE" ]; then
+    [[ "$GITHUB_TOKEN_VALUE" =~ ^[A-Za-z0-9_]+$ ]] || die "함수에 있는 OHMYAI_GITHUB_TOKEN 형식이 올바르지 않습니다. 값은 출력하지 않았습니다. 확인 후 다시 실행하세요."
+    log "OHMYAI_GITHUB_TOKEN: 설정 유지 또는 갱신 (값은 출력하지 않는다)"
+  else
+    log "OHMYAI_GITHUB_TOKEN: 없음. knowledge_resolve는 비인증으로 동작한다"
+  fi
 }
 
 # 패키지 입력에 커밋되지 않은 변경이나 추적되지 않은 파일이 있으면 배포하지 않는다 (패키지는 HEAD 기준).
@@ -574,6 +597,7 @@ cmd_deploy() {
     log "새 토큰을 만들었다 (값은 출력하지 않는다)"
   fi
 
+  resolve_github_token "$exists"
   write_env_file "$cur_host"
   if [ "$exists" -eq 1 ]; then
     update_function
@@ -794,6 +818,10 @@ validate_common() {
   [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,39}$ ]] || die "--name은 영문·숫자·하이픈 40자 이내여야 합니다."
   [[ "$BUDGET_LOW_USD" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--budget-low는 금액(숫자)이어야 합니다."
   [[ "$BUDGET_HIGH_USD" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--budget-high는 금액(숫자)이어야 합니다."
+  # 값이 있을 때만 형식을 본다(영숫자·밑줄, 예: fine-grained PAT). 값은 오류 문구에 넣지 않는다.
+  if [ -n "${OHMYAI_GITHUB_TOKEN:-}" ] && ! [[ "$OHMYAI_GITHUB_TOKEN" =~ ^[A-Za-z0-9_]+$ ]]; then
+    die "OHMYAI_GITHUB_TOKEN 형식이 올바르지 않습니다(영숫자·밑줄만). 값은 출력하지 않았습니다."
+  fi
   if [ -n "$BUDGET_EMAIL" ]; then validate_email "$BUDGET_EMAIL"; fi
   require_cmd aws
 }

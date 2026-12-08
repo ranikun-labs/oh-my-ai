@@ -114,3 +114,15 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
 `scripts/test-lambda-pilot-script.mjs`가 가짜 `aws`·`npm`·`zip`·`openssl`을 PATH 앞에 두고 호출 인자를 기록해 검증한다. AWS를 실제로 호출하지 않는다.
 검증 항목: 토큰 비노출, 계정 불일치 시 중단, stop·resume 값, destroy 확인 문구, Budgets 이메일 없음 건너뜀, 재배포 시 토큰 유지, fetch-token 권한, 중간 실패 시 리소스 목록.
 실제 AWS 배포와 실제 URL 호출은 이 시험에 없다 (NOT_RUN: Main이 검수 후 dev 계정에서 실행한다).
+
+## GitHub 읽기 토큰 (선택, knowledge_resolve)
+
+- 시범 단계는 공개 레포 읽기 전용 fine-grained PAT를 쓴다(Owner 결정 2026-12-08). 외부 사용자 단계에서 GitHub App으로 바꾼다.
+- 저장소 secret 이름: `OHMYAI_GITHUB_TOKEN`. 등록 위치: GitHub 저장소 Settings → Secrets and variables → Actions → New repository secret. 값은 Owner가 직접 넣는다. 이 문서와 코드·로그에는 값을 쓰지 않는다.
+- PAT 권한: Resource owner는 대상 조직/계정, Repository access는 Public repositories, Permissions는 Contents: Read-only 하나만. 만료일을 짧게(예: 90일) 잡는다.
+- 전달 경로: 워크플로(`remote-harness-lambda-deploy.yml`)의 "Run lambda-pilot.sh" 단계 env → `lambda-pilot.sh deploy`가 함수 환경변수 `OHMYAI_GITHUB_TOKEN`으로 넣는다.
+  - 실행 환경에 값이 있으면 그 값으로 설정한다.
+  - 값이 없으면 함수에 이미 있는 값을 유지한다.
+  - 둘 다 없으면 넣지 않는다. 도구는 비인증으로 동작하고 공개 레포 한도(낮음)를 쓴다.
+  - 값은 600 권한의 임시 환경변수 파일로만 전달하고 stdout·stderr·로그에 쓰지 않는다. 형식이 영숫자·밑줄이 아니면 중단한다.
+- 회전: 새 PAT를 만든 뒤 같은 이름으로 secret을 덮어쓰고, deploy를 다시 실행한다. 옛 PAT는 GitHub에서 폐기한다. deploy가 함수 환경변수를 다시 쓰므로 Owner가 함수 값을 따로 고칠 필요는 없다.
