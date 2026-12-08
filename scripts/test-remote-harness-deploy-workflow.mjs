@@ -44,9 +44,27 @@ test("action 입력은 destroy·delete-url·fetch-token을 허용하지 않는�
   assert.doesNotMatch(wf, /run:[\s\S]{0,400}\$\{\{\s*(inputs|github\.event\.inputs)\./);
 });
 
-test("workflow는 토큰을 읽거나 출력하지 않고 secrets를 쓰지 않는다", () => {
-  assert.doesNotMatch(wf, /secrets\./);
+test("workflow의 secret은 OHMYAI_GITHUB_TOKEN 하나뿐이고 deploy 실행 단계 env에만 있다(출력·run 본문 삽입 없음)", () => {
+  // 모든 secrets 토큰을 센다(형식이 달라도 빠지지 않도록). 참조 형식은 정확히 한 가지만 허용한다.
+  const allSecrets = wf.match(/\bsecrets\b/g) ?? [];
+  const refs = [...wf.matchAll(/\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}/g)];
+  assert.equal(allSecrets.length, refs.length, "허용되지 않은 secrets 사용 형식이 있다");
+  assert.equal(refs.length, 1, `secret 참조 수: ${refs.length} (정확히 1이어야 한다)`);
+  assert.equal(refs[0][1], "OHMYAI_GITHUB_TOKEN", "허용되지 않은 secret 이름");
+  // 참조는 "Run lambda-pilot.sh" 단계의 env 블록 안에만 있다. run 본문에는 없다.
+  const start = wf.indexOf("- name: Run lambda-pilot.sh");
+  assert.ok(start > 0, "Run lambda-pilot.sh 단계가 없다");
+  const end = wf.indexOf("\n      - name:", start + 1);
+  const step = wf.slice(start, end < 0 ? undefined : end);
+  const runAt = step.indexOf("\n        run:");
+  assert.ok(runAt > 0, "run 블록을 찾지 못했다");
+  const envBlock = step.slice(0, runAt);
+  assert.match(envBlock, /\n        env:\n          OHMYAI_GITHUB_TOKEN: \$\{\{ secrets\.OHMYAI_GITHUB_TOKEN \}\}$/);
+  assert.equal(step.slice(runAt).includes("secrets"), false, "run 본문에 secret이 삽입됐다");
   assert.doesNotMatch(wf, /REMOTE_HARNESS_PILOT_TOKEN/);
+});
+
+test("workflow는 토큰을 출력하지 않는다", () => {
   assert.doesNotMatch(wf, /--budget-email/);
   assert.match(wf, /lambda-pilot\.sh "\$PILOT_ACTION"[\s\S]*--skip-role-write/);
   assert.match(wf, /::add-mask::\$host/);

@@ -35,6 +35,7 @@ for a in "$@"; do
       if [ -f "$f" ]; then
         echo "FILE $(basename "$f") $(stat -c %a "$f")" >> "$FAKE_LOG"
         if grep -q REMOTE_HARNESS_PILOT_TOKEN "$f"; then echo ENV_HAS_TOKEN >> "$FAKE_LOG"; fi
+        if grep -q OHMYAI_GITHUB_TOKEN "$f"; then echo ENV_HAS_GH_TOKEN >> "$FAKE_LOG"; fi
       fi ;;
   esac
 done
@@ -97,6 +98,7 @@ case "$SVC" in
         case "$*" in
           *Environment.Variables.REMOTE_HARNESS_PILOT_TOKEN*) echo "$FAKE_TOKEN" ;;
           *Environment.Variables.REMOTE_HARNESS_ALLOWED_HOSTS*) echo "$FAKE_HOSTS" ;;
+          *Environment.Variables.OHMYAI_GITHUB_TOKEN*) echo "$FAKE_GH_TOKEN" ;;
           *FunctionArn*) echo "arn:aws:lambda:ap-northeast-2:123456789012:function:$NAME" ;;
           *--query*) echo "Active Successful nodejs22.x arm64 256 10 src/lambda.handler" ;;
           *) echo '{"Environment":{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"'"$FAKE_TOKEN"'"}}}' ;;
@@ -192,6 +194,7 @@ function run(ctx, args, { account = ACCOUNT, fnExists = 0, stdin = "", extraEnv 
     FAKE_ACCOUNT: account,
     FAKE_TOKEN: TOKEN,
     FAKE_NEW_TOKEN: NEW_TOKEN,
+    FAKE_GH_TOKEN: "",
     FAKE_HOSTS: "abc123.lambda-url.ap-northeast-2.on.aws",
     FAKE_FN_EXISTS: String(fnExists),
     FAKE_TAG_PROJECT: "remote-harness-pilot",
@@ -290,6 +293,42 @@ test("재배포: 함수가 있으면 create 대신 update를 쓰고 기존 토�
   for (const text of [r.stdout, r.stderr, r.calls]) {
     assert.equal(text.includes(TOKEN), false);
   }
+});
+
+// ---- GitHub 읽기 토큰(OHMYAI_GITHUB_TOKEN): 실행 환경 > 기존 함수 값 > 없음. 값은 어디에도 나오지 않는다 ----
+const GH_VALUE = "github_pat_TESTGH0123456789abcdef";
+
+test("GH1: 실행 환경에 OHMYAI_GITHUB_TOKEN이 있으면 함수 환경변수에 넣고 값은 출력하지 않는다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { OHMYAI_GITHUB_TOKEN: GH_VALUE } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls, /ENV_HAS_GH_TOKEN/);
+  for (const text of [r.stdout, r.stderr, r.calls]) assert.equal(text.includes(GH_VALUE), false);
+});
+
+test("GH2: 실행 환경에 값이 없으면 함수에 이미 있는 값을 유지한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { FAKE_GH_TOKEN: GH_VALUE } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls, /ENV_HAS_GH_TOKEN/);
+  for (const text of [r.stdout, r.stderr, r.calls]) assert.equal(text.includes(GH_VALUE), false);
+});
+
+test("GH3: 둘 다 없으면 키를 넣지 않고 비인증으로 배포한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.calls, /ENV_HAS_GH_TOKEN/);
+  assert.match(r.stderr, /비인증으로 동작/);
+});
+
+test("GH4: 형식이 잘못된 값은 AWS를 바꾸기 전에 중단하고 값을 출력하지 않는다", () => {
+  const ctx = setup();
+  const bad = "bad value;$(id)";
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { OHMYAI_GITHUB_TOKEN: bad } });
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, /create-function|update-function-code|update-function-configuration/);
+  for (const text of [r.stdout, r.stderr, r.calls]) assert.equal(text.includes(bad), false);
 });
 
 test("fetch-token은 stdout에 쓰지 않고 600 파일에 토큰을 쓴다", () => {
@@ -478,16 +517,26 @@ test("N1 FAIL→PASS: 로그 그룹 조회가 권한 오류로 실패하면 depl
 
 // ---- M3·M5: 패키지는 HEAD의 추적 파일만, 커밋되지 않은 입력이면 배포하지 않는다 ----
 
+// 픽스처가 복사·추적할 패키지 경로는 스크립트의 PACKAGE_PATHS에서 읽는다(목록을 두 곳에 두면 다시 어긋난다).
+const PACKAGE_PATHS = (() => {
+  const m = /PACKAGE_PATHS=\(([\s\S]*?)\)/.exec(fs.readFileSync(SCRIPT, "utf8"));
+  assert.ok(m, "PACKAGE_PATHS 를 스크립트에서 읽지 못했다");
+  return m[1].replace(/\\\n/g, " ").split(/\s+/).filter(Boolean);
+})();
+
 test("M5: 패키지 입력에 추적되지 않은 파일이 있으면 배포하지 않고, 정상일 때 묶인 파일은 전부 추적 파일이다", () => {
   const ctx = setup();
   const repo = path.join(ctx.dir, "repo");
   fs.mkdirSync(path.join(repo, "server", "deploy"), { recursive: true });
-  fs.mkdirSync(path.join(repo, "contracts"), { recursive: true });
-  fs.cpSync(path.join(ROOT, "server", "src"), path.join(repo, "server", "src"), { recursive: true });
-  fs.cpSync(path.join(ROOT, "scripts", "lib"), path.join(repo, "scripts", "lib"), { recursive: true });
-  for (const f of ["package.json", "package-lock.json"]) fs.copyFileSync(path.join(ROOT, "server", f), path.join(repo, "server", f));
-  for (const f of ["model-policy.schema.json", "tech-hive-check.schema.json"]) {
-    fs.copyFileSync(path.join(ROOT, "contracts", f), path.join(repo, "contracts", f));
+  for (const rel of PACKAGE_PATHS) {
+    const src = path.join(ROOT, rel);
+    const dst = path.join(repo, rel);
+    if (fs.statSync(src).isDirectory()) {
+      fs.cpSync(src, dst, { recursive: true });
+    } else {
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(src, dst);
+    }
   }
   const repoScript = path.join(repo, "server", "deploy", "lambda-pilot.sh");
   fs.copyFileSync(SCRIPT, repoScript);
@@ -497,13 +546,13 @@ test("M5: 패키지 입력에 추적되지 않은 파일이 있으면 배포하�
   const env = { GIT_AUTHOR_NAME: "fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
   const commitAll = () => {
     spawnSync("git", ["init", "-q"], { cwd: repo });
-    spawnSync("git", ["add", "-A", "server/src", "server/package.json", "server/package-lock.json", "scripts/lib", "contracts"], { cwd: repo });
+    spawnSync("git", ["add", "-A", "--", ...PACKAGE_PATHS], { cwd: repo });
     const tree = spawnSync("git", ["write-tree"], { cwd: repo, encoding: "utf8" }).stdout.trim();
     const commit = spawnSync("git", ["commit-tree", "-m", "fixture", tree], { cwd: repo, encoding: "utf8", env: { ...process.env, ...env } }).stdout.trim();
     spawnSync("git", ["update-ref", "HEAD", commit], { cwd: repo });
   };
   commitAll();
-  assert.equal(git(["status", "--porcelain", "--", "server/src", "server/package.json", "server/package-lock.json", "scripts/lib", "contracts"]).stdout, "");
+  assert.equal(git(["status", "--porcelain", "--", ...PACKAGE_PATHS]).stdout, "");
 
   // 추적되지 않은 파일이 있으면 배포하지 않는다.
   fs.writeFileSync(path.join(repo, "server", "src", "stray-untracked.mjs"), "export {};\n");
