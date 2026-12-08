@@ -58,19 +58,19 @@ const t = (name, fn) => { fn(); n++; console.log(`ok - ${name}`); };
 
 // ---- 0. RPL-395 비공개 review_grades 판정 픽스처(가짜 모델 이름만 사용) ----
 const PRIV_MODELS = [
-  { provider: "codex", family: "fam-a", version: "1", id: "prov-a-m1", enabled: true,
+  { provider: "openai", family: "fam-a", version: "1", id: "prov-a-m1", enabled: true,
     efforts: { low: true, medium: true, high: true, xhigh: true, max: false }, modes: { standard: true, fast: false } },
-  { provider: "claude", family: "fam-b", version: "1", id: "prov-b-m2", enabled: true,
+  { provider: "anthropic", family: "fam-b", version: "1", id: "prov-b-m2", enabled: true,
     efforts: { low: true, medium: true, high: true, xhigh: false, max: false }, modes: { standard: true, fast: false } },
-  { provider: "claude", family: "fam-c", version: "1", id: "prov-c-m3", enabled: false,
+  { provider: "anthropic", family: "fam-c", version: "1", id: "prov-c-m3", enabled: false,
     efforts: { low: true, medium: true, high: true, xhigh: false, max: false }, modes: { standard: true, fast: false } },
 ];
 const PRIV_GRADES = {
-  low: [{ provider: "claude", model: "prov-b-m2", effort: "low" }],
-  standard: [{ provider: "codex", model: "prov-a-m1", effort: "low" }],
-  high: [{ provider: "codex", model: "prov-a-m1", effort: "medium" }],
-  gate: [{ provider: "codex", model: "prov-a-m1", effort: "high" }, { provider: "claude", model: "prov-b-m2", effort: "high" }],
-  expert: [{ provider: "codex", model: "prov-a-m1", effort: "xhigh" }],
+  low: [{ provider: "anthropic", model: "prov-b-m2", effort: "low" }],
+  standard: [{ provider: "openai", model: "prov-a-m1", effort: "low" }],
+  high: [{ provider: "openai", model: "prov-a-m1", effort: "medium" }],
+  gate: [{ provider: "openai", model: "prov-a-m1", effort: "high" }, { provider: "anthropic", model: "prov-b-m2", effort: "high" }],
+  expert: [{ provider: "openai", model: "prov-a-m1", effort: "xhigh" }],
 };
 const privPolicy = (o = {}) => ({
   schema_version: 1, policy_version: "priv-v1", previous_version: null,
@@ -87,6 +87,84 @@ function privEnvWith(policyObj, name) {
 const privEnv = privEnvWith(privPolicy(), "ok");
 const verifyIn = (e, sha = SHA) => verifyReviewReceipt({ repo: REPO, pr: PR, sha, env: e, root: ROOT });
 const codexGate = (o = {}) => good({ grade: "gate", reviewer_provider: "codex", reviewer_model: "prov-a-m1", reviewer_effort: "high", ...o });
+
+// ---- 0b. RPL-421: 영수증 provider(claude|codex) → 비공개 정책 provider(anthropic|openai) 매핑 ----
+// 실패를 세며 끝까지 돌린다(master 에서 FAIL→PASS 건수를 셀 수 있게). 마지막에 실패가 0이어야 통과한다.
+{
+  const rpl421Fail = [];
+  const check421 = (name, fn) => {
+    try { fn(); n++; console.log(`ok - ${name}`); }
+    catch (e) { rpl421Fail.push(name); console.log(`not ok - ${name}: ${String(e.message).split("\n")[0]}`); }
+  };
+  const efforts = { low: true, medium: true, high: true, xhigh: false, max: false };
+  const modes = { standard: true, fast: false };
+  // 가짜 ID(fx-*)만 쓴다. 실제 모델 이름은 공개 테스트에 넣지 않는다.
+  const R21_MODELS = [
+    { provider: "anthropic", family: "fx-opus", version: "5", id: "fx-opus-5", enabled: true, efforts, modes },
+    { provider: "openai", family: "fx-sol", version: "6", id: "fx-sol-6", enabled: true, efforts, modes },
+  ];
+  const R21_GRADES = {
+    high: [{ provider: "anthropic", model: "fx-opus-5", effort: "low" }],
+    gate: [{ provider: "anthropic", model: "fx-opus-5", effort: "medium" }, { provider: "openai", model: "fx-sol-6", effort: "medium" }],
+  };
+  // ACTIVE 비공개 정책 픽스처를 임시 설정 디렉터리에 쓴다(실제 ~/.config 는 건드리지 않는다).
+  const r21Env = (name) => {
+    const cfg = join(stateHome, `cfg-rpl421-${name}`);
+    mkdirSync(join(cfg, "oh-my-ai"), { recursive: true });
+    writeFileSync(join(cfg, "oh-my-ai", "model-policy.json"), JSON.stringify({
+      schema_version: 1, policy_version: "rpl421-v1", previous_version: null, status: "ACTIVE",
+      approved_by: "owner-fixture", approved_at: "2026-12-08T00:00:00Z", models: R21_MODELS, roles: {}, review_grades: R21_GRADES,
+    }));
+    return { ...env, XDG_CONFIG_HOME: cfg };
+  };
+  const r21 = r21Env("main");
+  const rec = (o) => { clearReceipts(); putReceipt(good(o)); return verifyIn(r21); };
+
+  check421("RPL-421 claude(anthropic) opus medium 은 gate 영수증을 통과한다", () => {
+    const r = rec({ grade: "gate", reviewer_provider: "claude", reviewer_model: "fx-opus-5", reviewer_effort: "medium" });
+    assert.equal(r.ok, true, r.message);
+  });
+  check421("RPL-421 claude(anthropic) opus low 은 high 는 통과하지만 gate 는 거부한다(하향 금지)", () => {
+    const hi = rec({ grade: "high", reviewer_provider: "claude", reviewer_model: "fx-opus-5", reviewer_effort: "low" });
+    assert.equal(hi.ok, true, hi.message);
+    const g = rec({ grade: "gate", reviewer_provider: "claude", reviewer_model: "fx-opus-5", reviewer_effort: "low" });
+    assert.equal(g.ok, false);
+    assert.equal(g.stopped_reason, "review_receipt_insufficient");
+    assert.match(g.message, /high 등급까지만 허용됩니다/);
+  });
+  check421("RPL-421 codex(openai) fx-sol-6 medium 은 gate 영수증을 통과한다", () => {
+    const r = rec({ grade: "gate", reviewer_provider: "codex", reviewer_model: "fx-sol-6", reviewer_effort: "medium" });
+    assert.equal(r.ok, true, r.message);
+  });
+  check421("RPL-421 정책에 없는 provider 조합은 거부한다(codex 라벨에 anthropic 모델을 섞을 수 없다)", () => {
+    const r = rec({ grade: "gate", reviewer_provider: "codex", reviewer_model: "fx-opus-5", reviewer_effort: "medium" });
+    assert.equal(r.ok, false);
+    assert.equal(r.stopped_reason, "review_receipt_insufficient");
+  });
+  check421("RPL-421 정책 provider 이름(anthropic·openai)은 영수증 provider 로 인정하지 않는다", () => {
+    // 쓰기 쪽 형식 검사가 먼저 막으므로 putRaw 로 깨진 영수증을 그대로 두고 읽기 쪽 판정을 시험한다.
+    const rawRec = (o) => { clearReceipts(); putRaw(good(o)); return verifyIn(r21); };
+    assert.equal(rawRec({ grade: "gate", reviewer_provider: "anthropic", reviewer_model: "fx-opus-5", reviewer_effort: "medium" }).stopped_reason, "review_receipt_invalid");
+    assert.equal(rawRec({ grade: "gate", reviewer_provider: "openai", reviewer_model: "fx-sol-6", reviewer_effort: "medium" }).stopped_reason, "review_receipt_invalid");
+  });
+  check421("RPL-421 목록에 없는 조합은 거부하고 메시지에 영수증 이름과 정책 이름이 함께 나온다", () => {
+    const miss = rec({ grade: "gate", reviewer_provider: "codex", reviewer_model: "fx-sol-6", reviewer_effort: "low" });
+    assert.equal(miss.stopped_reason, "review_receipt_insufficient");
+    assert.match(miss.message, /codex\(openai\)\/fx-sol-6@low/);
+    const claudeMiss = rec({ grade: "gate", reviewer_provider: "claude", reviewer_model: "fx-opus-5", reviewer_effort: "high" });
+    assert.match(claudeMiss.message, /claude\(anthropic\)\/fx-opus-5@high/);
+  });
+  check421("RPL-421 legacy(비공개 정책 없음)는 그대로다: Claude opus medium gate 통과, codex 는 거부", () => {
+    clearReceipts(); putReceipt(good({ grade: "gate", reviewer_provider: "claude", reviewer_model: "opus", reviewer_effort: "medium" }));
+    assert.equal(verifyIn(env).ok, true);
+    clearReceipts(); putReceipt(good({ grade: "gate", reviewer_provider: "codex", reviewer_model: "fx-sol-6", reviewer_effort: "medium" }));
+    const cx = verifyIn(env);
+    assert.equal(cx.stopped_reason, "review_receipt_insufficient");
+    assert.match(cx.message, /비공개 review_grades가 필요/);
+  });
+  clearReceipts();
+  assert.deepEqual(rpl421Fail, [], `RPL-421 실패 ${rpl421Fail.length}건`);
+}
 
 // ---- 1. 영수증 검증 ----
 t("영수증이 없으면 거부한다(review_receipt_missing)", () => {
@@ -627,7 +705,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   n++; console.log("ok - RPL-395: DRAFT 정책의 review_grades는 실행 판정에 쓰지 않는다");
 
   // 깨진 비공개 정책(비활성 모델 참조)은 검증 실패로 보고 legacy 로 판정한다(HIGH 거부 유지).
-  const brokenEnv = privEnvWith(privPolicy({ review_grades: { gate: [{ provider: "claude", model: "prov-c-m3", effort: "high" }] } }), "broken");
+  const brokenEnv = privEnvWith(privPolicy({ review_grades: { gate: [{ provider: "anthropic", model: "prov-c-m3", effort: "high" }] } }), "broken");
   clearReceipts(); putReceipt(codexGate({ grade: "high", reviewer_effort: "medium" }));
   assert.equal(verifyIn(brokenEnv).stopped_reason, "review_receipt_insufficient");
   n++; console.log("ok - RPL-395: 검증 실패한 비공개 정책은 판정에 쓰지 않고 legacy 로 간다(HIGH 거부 유지)");
