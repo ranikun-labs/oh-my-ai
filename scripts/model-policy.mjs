@@ -7,7 +7,9 @@
 //   model-policy.mjs diff CANDIDATE
 //   model-policy.mjs apply CANDIDATE
 //   model-policy.mjs rollback
-//   model-policy.mjs install-approved --policy-repo DIR --file REL_PATH [--approved-ref REF]   (non-interactive, RPL-414)
+//   model-policy.mjs trust-source --repo-url URL --branch B          (TTY-confirmed; registers the trusted policy source, RPL-414)
+//   model-policy.mjs trusted-source --policy-repo DIR [--field NAME] (prints the trusted branch when origin matches, RPL-414)
+//   model-policy.mjs install-approved --policy-repo DIR --file REL_PATH   (non-interactive; source = trusted source only, RPL-414)
 // Path rules (docs/contracts/model-policy.md):
 //   validate / diff / check  -> OH_MY_AI_MODEL_POLICY if set, else the default location (dry, never execution)
 //   status / apply / rollback -> execution location (default; override only if the active file sets allow_path_override)
@@ -16,12 +18,18 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   applyPolicy, describeActivePolicy, diffPolicies, readPolicyFile, resolveDryPolicy, resolveDryPolicyPath,
-  installApprovedPolicy, resolveModelSelection, rollbackPolicy,
+  installApprovedPolicy, resolveModelSelection, rollbackPolicy, checkTrustedSource, trustSource,
 } from "./lib/model-policy.mjs";
 
-const USAGE = "usage: model-policy.mjs status [--show-approver] | validate [FILE] [--runtime-capabilities F] | check --role R --model M --effort E --mode X [--provider P] [--runtime-capabilities F] | diff CANDIDATE | apply CANDIDATE | rollback | install-approved --policy-repo DIR --file REL_PATH [--approved-ref REF]";
+const USAGE = "usage: model-policy.mjs status [--show-approver] | validate [FILE] [--runtime-capabilities F] | check --role R --model M --effort E --mode X [--provider P] [--runtime-capabilities F] | diff CANDIDATE | apply CANDIDATE | rollback | install-approved --policy-repo DIR --file REL_PATH | trust-source --repo-url URL --branch B | trusted-source --policy-repo DIR [--field NAME]";
 
 const BOOLEAN_FLAGS = new Set(["show-approver"]);
+
+// A flag this command does not define is a usage error (exit 2), never silently ignored. RPL-414 F1:
+// install-approved has no ref or remote choice, so --approved-ref is refused rather than accepted.
+function onlyFlags(flags, allowed) {
+  return Object.keys(flags).every(name => allowed.includes(name));
+}
 
 function parseArgs(argv) {
   const positional = [];
@@ -62,6 +70,16 @@ function runValidate(positional, flags, env) {
   const out = { path: target, status: read.status, policy_status: read.policy ? read.policy.status : null, errors: read.errors };
   print(out);
   return read.status === "VALID" ? 0 : 1;
+}
+
+// Interactive confirmation for trust-source: the operator types the normalized "<remote_url>@<branch>".
+function trustConfirm(summary) {
+  const expected = `${summary.remote_url}@${summary.branch}`;
+  process.stderr.write(`trust policy source ${expected} (file ${summary.path})\nType ${expected} to confirm: `);
+  const buf = Buffer.alloc(256);
+  let n;
+  try { n = fs.readSync(0, buf, 0, buf.length, null); } catch { return false; }
+  return buf.toString("utf8", 0, n).trim() === expected;
 }
 
 // Interactive confirmation for apply and rollback. The operator must type the target policy_version.
@@ -137,15 +155,37 @@ function main(argv, env = process.env) {
     return outcome.code === "APPLIED" ? 0 : 1;
   }
   if (command === "install-approved") {
-    // Non-interactive by design: no TTY gate. The approval is the committed file on a remote-tracking ref.
-    if (!flags["policy-repo"] || !flags.file) { process.stderr.write(USAGE + "\n"); return 2; }
-    const outcome = installApprovedPolicy(env, {
-      policyRepo: flags["policy-repo"],
-      file: flags.file,
-      approvedRef: flags["approved-ref"] ?? "origin/dev",
-    });
+    // Non-interactive by design: no TTY gate. The approval is the committed file on the trusted branch.
+    if (!flags["policy-repo"] || !flags.file || !onlyFlags(flags, ["policy-repo", "file"])) {
+      process.stderr.write(USAGE + "\n");
+      return 2;
+    }
+    const outcome = installApprovedPolicy(env, { policyRepo: flags["policy-repo"], file: flags.file });
     print(outcome);
     return outcome.status === "ALLOW" ? 0 : 1;
+  }
+  if (command === "trusted-source") {
+    // --field prints one value on success (used by the cloud setup script); a DENY always prints JSON.
+    if (!flags["policy-repo"] || !onlyFlags(flags, ["policy-repo", "field"])) { process.stderr.write(USAGE + "\n"); return 2; }
+    const outcome = checkTrustedSource(env, { policyRepo: flags["policy-repo"] });
+    if (outcome.status === "ALLOW" && flags.field !== undefined) {
+      if (!Object.prototype.hasOwnProperty.call(outcome, flags.field)) { process.stderr.write(USAGE + "\n"); return 2; }
+      process.stdout.write(String(outcome[flags.field]) + "\n");
+      return 0;
+    }
+    print(outcome);
+    return outcome.status === "ALLOW" ? 0 : 1;
+  }
+  if (command === "trust-source") {
+    if (!flags["repo-url"] || !flags.branch || !onlyFlags(flags, ["repo-url", "branch"])) { process.stderr.write(USAGE + "\n"); return 2; }
+    const outcome = trustSource(env, {
+      remoteUrl: flags["repo-url"],
+      branch: flags.branch,
+      isTTY: process.stdin.isTTY === true,
+      confirm: trustConfirm,
+    });
+    print(outcome);
+    return outcome.code === "TRUSTED" ? 0 : 1;
   }
   if (command === "rollback") {
     const outcome = rollbackPolicy(env, {
