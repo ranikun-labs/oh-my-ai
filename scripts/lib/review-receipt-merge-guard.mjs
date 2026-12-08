@@ -27,19 +27,27 @@ const PR_VALUE_FLAGS = new Set(["-b", "--body", "-F", "--body-file", "-t", "--su
 const MERGE_BOOL_SKIP = new Set(["--rebase", "--squash", "--merge", "--auto", "--delete-branch", "--admin", "-d", "-m", "-r", "-s"]);
 const MAX_DEPTH = 4;
 const GIT_TIMEOUT_MS = 3000;
+const WRAPPER_VALUE_OPTS = new Set(["-u", "-C", "-S", "-s", "-n", "-k"]);
+const GH_WORD_RE = /^(?:.*\/)?gh$/;
+const GH_ANY_RE = /(?:^|[^A-Za-z0-9_-])gh(?![A-Za-z0-9_-])/;
+const MERGE_TEXT_RE = /merge|pulls\//;
+const GLOB_RE = /[*?[]/;
+const REDIR_RE = /^\d*[<>]/;
+const REDIR_BARE_RE = /^\d*[<>]+&?$/;
 
 const basename = (v) => v.slice(v.lastIndexOf("/") + 1);
 const isSha = (v) => typeof v === "string" && /^[0-9a-f]{40}$/.test(v);
 const block = (problem, extra = {}) => [{ repo: null, pr: null, sha: null, problem, ...extra }];
 
-// 따옴표·백슬래시 규칙을 지키며 토큰화한다. 구분자(; & | 개행 괄호)에서 구간을 나눈다.
-// 토큰: { v, dyn }. dyn 은 작은따옴표 밖의 $ 또는 백틱 포함 여부다.
+// 따옴표·백슬래시 규칙을 지키며 토큰화한다. 구분자(; & | 개행 괄호, 단독 중괄호)에서 구간을 나눈다.
+// 토큰: { v, dyn, q }. dyn 은 작은따옴표 밖의 $ 또는 백틱 포함 여부, q 는 따옴표가 섞인 토큰 여부다.
 export function tokenize(text) {
   const segments = [];
   let seg = [];
   let cur = null;
   let state = "none"; // none | single | double
-  const add = (ch, dyn) => { cur = { v: (cur?.v ?? "") + ch, dyn: (cur?.dyn ?? false) || dyn }; };
+  const add = (ch, dyn) => { cur = { v: (cur?.v ?? "") + ch, dyn: (cur?.dyn ?? false) || dyn, q: cur?.q ?? false }; };
+  const markQuoted = () => { cur = cur ?? { v: "", dyn: false, q: false }; cur.q = true; };
   const endTok = () => { if (cur !== null) { seg.push(cur); cur = null; } };
   const endSeg = () => { endTok(); if (seg.length) segments.push(seg); seg = []; };
   for (let i = 0; i < text.length; i++) {
@@ -57,10 +65,12 @@ export function tokenize(text) {
     }
     if (ch === "\\" && text[i + 1] === "\n") { i++; continue; }
     if (ch === "\\" && i + 1 < text.length) { i++; add(text[i], false); continue; }
-    if (ch === "'") { state = "single"; cur = cur ?? { v: "", dyn: false }; continue; }
-    if (ch === '"') { state = "double"; cur = cur ?? { v: "", dyn: false }; continue; }
+    if (ch === "'") { state = "single"; markQuoted(); continue; }
+    if (ch === '"') { state = "double"; markQuoted(); continue; }
     if (ch === " " || ch === "\t") { endTok(); continue; }
     if (ch === "\n" || ch === "\r" || ch === ";" || ch === "&" || ch === "|" || ch === "(" || ch === ")") { endSeg(); continue; }
+    // 단독 중괄호({ ... })는 명령 묶음이다. {owner}처럼 단어 일부인 중괄호는 리터럴이다.
+    if ((ch === "{" || ch === "}") && cur === null && (i + 1 >= text.length || /[\s;]/.test(text[i + 1]))) { endSeg(); continue; }
     add(ch, ch === "$" || ch === "`");
   }
   endSeg();
@@ -226,16 +236,20 @@ function analyzeGh(args, ctx) {
   return block(`gh ${sub} 는 허용 목록에 없어 차단합니다`);
 }
 
-// 명령 시작 위치들: 앞쪽 VAR=val 과 래퍼를 건너뛴 첫 명령, xargs·parallel·find -exec 뒤의 명령.
+// 명령 시작 위치들: 앞쪽 VAR=val, 리다이렉션, 래퍼(옵션·값 포함)를 건너뛴 첫 명령, xargs·parallel·find -exec 뒤의 명령.
 function commandStarts(tokens) {
   const starts = new Set();
   let i = 0;
   while (i < tokens.length) {
     const { v, dyn } = tokens[i];
     if (!dyn && ENV_ASSIGN_RE.test(v)) { i++; continue; }
+    if (!dyn && REDIR_RE.test(v)) { i += REDIR_BARE_RE.test(v) ? 2 : 1; continue; }
     if (!dyn && WRAPPERS.has(basename(v))) {
       i++;
-      while (i < tokens.length && (tokens[i].v.startsWith("-") || /^[0-9.]+[smhd]?$/.test(tokens[i].v))) i++;
+      while (i < tokens.length && (tokens[i].v.startsWith("-") || /^[0-9.]+[smhd]?$/.test(tokens[i].v))) {
+        const opt = tokens[i].v;
+        i += WRAPPER_VALUE_OPTS.has(opt) ? 2 : 1;
+      }
       continue;
     }
     break;
@@ -252,22 +266,31 @@ function commandStarts(tokens) {
   return [...starts];
 }
 
-function analyzeCommandAt(tokens, start, ctx, depth) {
+function analyzeCommandAt(tokens, start, ctx) {
   const cmd = tokens[start];
   const args = tokens.slice(start + 1);
-  if (cmd.dyn) {
-    // 명령 위치가 변수·치환이면 gh 여부를 알 수 없다. 병합 신호가 구간에 있을 때만 차단한다.
-    return SIGNAL_RE.test(ctx.segmentText) ? block("명령 위치가 변수·치환이라 gh 여부를 확인할 수 없습니다") : [];
+  if (cmd.dyn || GLOB_RE.test(cmd.v)) {
+    // 명령 위치가 변수·치환·글롭이면 실제 명령을 알 수 없다. 병합 신호가 구간에 있을 때만 차단한다.
+    return SIGNAL_RE.test(ctx.segmentText) ? block("명령 위치가 변수·치환·글롭이라 gh 여부를 확인할 수 없습니다") : [];
   }
   const base = basename(cmd.v);
-  if (SHELLS.has(base) || base === "eval") {
-    const cAt = base === "eval" ? -1 : args.findIndex((a) => a.v === "-c");
-    if (cAt >= 0) return analyzeText(args.slice(cAt + 1).map((a) => a.v).join(" "), ctx.cwd, ctx.env, ctx.processEnv, depth + 1);
-    if (base === "eval") return analyzeText(args.map((a) => a.v).join(" "), ctx.cwd, ctx.env, ctx.processEnv, depth + 1);
-    // -c 없이 셸을 띄우면 표준 입력의 명령을 실행할 수 있다. 병합 신호가 있으면 차단한다.
-    return /gh|merge|pulls/.test(ctx.segmentText) ? block("셸로 넘어간 명령을 확인할 수 없어 차단합니다") : [];
+  if (base === "eval") {
+    if (args.some((a) => a.dyn)) return block("eval 인자에 변수·치환이 있어 판정할 수 없습니다");
+    return analyzeText(args.map((a) => a.v).join(" "), ctx.cwd, ctx.env, ctx.processEnv, ctx.depth + 1, ctx.stats);
+  }
+  if (SHELLS.has(base)) {
+    const cAt = args.findIndex((a) => a.v === "-c");
+    if (cAt >= 0) {
+      const rest = args.slice(cAt + 1);
+      if (rest.some((a) => a.dyn)) return block("셸 -c 인자에 변수·치환이 있어 판정할 수 없습니다");
+      if (rest.length === 0) return [];
+      return analyzeText(rest.map((a) => a.v).join(" "), ctx.cwd, ctx.env, ctx.processEnv, ctx.depth + 1, ctx.stats);
+    }
+    // -c 없이 셸을 띄우면 표준 입력의 명령을 실행할 수 있다. 원문에 gh 나 병합 신호가 있으면 차단한다.
+    return GH_ANY_RE.test(ctx.stats.raw) || MERGE_TEXT_RE.test(ctx.stats.raw) ? block("셸로 넘어가는 명령을 확인할 수 없어 차단합니다") : [];
   }
   if (base === "gh") {
+    ctx.stats.analyzedGh++;
     // xargs·parallel·find -exec 뒤의 gh 는 인자가 어디서 오는지 알 수 없으므로 허용하지 않는다.
     const viaWrapper = tokens.slice(0, start).some((t) => ["xargs", "parallel", "-exec", "-execdir", "-ok"].includes(basename(t.v)) || ["-exec", "-execdir", "-ok"].includes(t.v));
     if (viaWrapper) return block("xargs·parallel·find -exec 뒤의 gh는 허용하지 않습니다");
@@ -276,12 +299,14 @@ function analyzeCommandAt(tokens, start, ctx, depth) {
   return [];
 }
 
-function analyzeText(text, cwd, env, processEnv, depth) {
+function analyzeText(text, cwd, env, processEnv, depth, stats) {
   if (depth > MAX_DEPTH) return block("명령 중첩이 너무 깊어 판정할 수 없습니다");
   const sub = extractSubstitutions(text);
   const out = [];
-  for (const innerText of sub.inner) out.push(...analyzeText(innerText, cwd, env, processEnv, depth + 1));
+  for (const innerText of sub.inner) out.push(...analyzeText(innerText, cwd, env, processEnv, depth + 1, stats));
   for (const tokens of tokenize(sub.text)) {
+    // 따옴표 밖에 나온 gh 단어 수. analyzeGh 까지 도달한 수와 비교해 판정 밖의 gh 호출을 찾는다.
+    stats.unquotedGh += tokens.filter((t) => !t.q && GH_WORD_RE.test(t.v)).length;
     const segmentText = tokens.map((t) => t.v).join(" ");
     const segEnv = {};
     for (const t of tokens) {
@@ -289,16 +314,18 @@ function analyzeText(text, cwd, env, processEnv, depth) {
       const eq = t.v.indexOf("=");
       segEnv[t.v.slice(0, eq)] = t.v.slice(eq + 1);
     }
-    const ctx = { cwd, segmentText, env: { ...env, ...segEnv }, processEnv };
-    for (const start of commandStarts(tokens)) out.push(...analyzeCommandAt(tokens, start, ctx, depth));
+    const ctx = { cwd, segmentText, env: { ...env, ...segEnv }, processEnv, depth, stats };
+    for (const start of commandStarts(tokens)) out.push(...analyzeCommandAt(tokens, start, ctx));
   }
   return out;
 }
 
 // 명령 전체에서 병합 대상 목록을 만든다. 병합 형태가 아니면 빈 배열.
 export function mergeTargets(command, cwd, processEnv = process.env) {
-  return analyzeText(command, cwd, {}, processEnv, 0);
+  return analyzeText(command, cwd, {}, processEnv, 0, { raw: command, unquotedGh: 0, analyzedGh: 0 });
 }
+
+const STANDARD_FORM_HINT = "표준 형태로 다시 쓰세요: gh api -X PUT repos/<o>/<r>/pulls/<n>/merge -f sha=<40hex> 또는 gh pr merge <n> -R <o/r> --match-head-commit <40hex>. 병합과 무관하면 gh 명령을 빼고 다시 실행하세요.";
 
 function denyOutput(reason) {
   return {
@@ -311,17 +338,24 @@ function denyOutput(reason) {
 }
 
 // hookInput: 훅 JSON 객체. 차단이면 hookSpecificOutput 객체, 그 밖이면 null.
+// 2단계 문자 기준(깜빡 방지 범위): 원문에 따옴표 밖 gh 단어가 있고 병합 텍스트(merge, pulls/)가 있는데
+// 허용 목록 분류기가 표준 병합 형태를 하나도 내지 못하고 gh 호출도 확정하지 못했으면 차단한다.
 export function evaluateMergeReceiptGuard(hookInput, env = process.env) {
   if (!hookInput || typeof hookInput !== "object" || hookInput.tool_name !== "Bash") return null;
   const command = hookInput.tool_input?.command;
   if (typeof command !== "string" || command === "") return null;
   const cwd = typeof hookInput.cwd === "string" && hookInput.cwd !== "" ? hookInput.cwd : process.cwd();
   try {
-    for (const t of mergeTargets(command, cwd, env)) {
+    const stats = { raw: command, unquotedGh: 0, analyzedGh: 0 };
+    const targets = analyzeText(command, cwd, {}, env, 0, stats);
+    for (const t of targets) {
       if (t.problem) return denyOutput(t.problem);
       if (!isSha(t.sha)) return denyOutput("sha 인자가 없거나 40자리 소문자 hex가 아니어서 병합할 HEAD를 고정할 수 없습니다(SHA 고정 병합 규칙 위반)");
       const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env });
       if (!v.ok) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}]`);
+    }
+    if (targets.length === 0 && stats.unquotedGh > stats.analyzedGh && MERGE_TEXT_RE.test(command)) {
+      return denyOutput(`gh 호출을 허용 목록으로 확정할 수 없는 병합 텍스트가 있습니다. ${STANDARD_FORM_HINT}`);
     }
     return null;
   } catch {
