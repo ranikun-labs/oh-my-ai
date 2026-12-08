@@ -6,7 +6,9 @@
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { judgeSnapshot, keywordsOf } from "../../../scripts/lib/knowledge-core.mjs";
-import { GithubReadError, readGithubSnapshot } from "../../../scripts/lib/knowledge-github.mjs";
+import {
+  DEFAULT_MAX_REQUESTS, DEFAULT_TOTAL_BUDGET_MS, GithubReadError, createCallBudget, readGithubSnapshot,
+} from "../../../scripts/lib/knowledge-github.mjs";
 import { loadRepoConfig } from "../../../scripts/lib/knowledge-resolve.mjs";
 import { schemaErrors } from "./json-schema-lite.mjs";
 
@@ -156,9 +158,17 @@ export async function runKnowledgeResolve(args, { repos, env = process.env, fetc
   const keys = keywordsOf(args.topic);
   const opts = { types, includeDraft, noPartial: !includePartial };
   const token = env[TOKEN_ENV] || null;
+  // 호출 한 번의 예산(시간·GET 횟수)은 레포들이 함께 쓴다. 람다 제한시간(10초)보다 짧게 잡는다.
+  const { totalBudgetMs, maxRequests, ...perRepoOptions } = readOptions;
+  const budget = createCallBudget({
+    totalMs: totalBudgetMs ?? DEFAULT_TOTAL_BUDGET_MS,
+    maxRequests: maxRequests ?? DEFAULT_MAX_REQUESTS,
+  });
 
   // 레포별 읽기는 독립이다. 실패한 레포는 coverage에 이유를 남기고 나머지는 계속한다.
-  const settled = await Promise.all(selected.map(repo => resolveOne(repo, { fetchImpl, token, opts, keys, readOptions })));
+  const settled = await Promise.all(selected.map(repo => resolveOne(repo, {
+    fetchImpl, token, opts, keys, readOptions: { ...perRepoOptions, budget },
+  })));
 
   const coverage = {};
   const allResults = [];

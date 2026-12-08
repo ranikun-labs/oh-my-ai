@@ -20,8 +20,10 @@ Claude Code·Codex는 로컬 CLI·훅을 그대로 쓰고, 이 도구는 로컬 
 
 docs 레포 4개(`config/knowledge-repos.json`, 입력으로 바꿀 수 없음)에서 주제에 맞는 현재 유효 문서를 고른다. 설계는 `docs/architecture/knowledge-mcp-tools.md` §5.1·§7·§9다.
 
-- 판정: `scripts/lib/knowledge-core.mjs`의 `judgeSnapshot`을 그대로 쓴다. 파일 읽기만 GitHub 어댑터(`scripts/lib/knowledge-github.mjs`)가 맡는다.
+- 판정: `scripts/lib/knowledge-core.mjs`의 `judgeSnapshot`을 그대로 쓴다. 파일 읽기만 GitHub 어댑터(`scripts/lib/knowledge-github.mjs`)가 맡는다. 판정 규칙은 CLI와 같고, 차이는 제외 방향으로만 난다(`.git/info/exclude` 미반영, 하위 `.gitignore` 시 레포 제외).
 - 고정 SHA: 요청마다 각 레포의 기본 브랜치 헤드 커밋을 한 번 고정하고, 그 커밋의 트리·blob만 읽는다.
+- 예산: 호출 한 번의 전체 시간 7초(4개 레포 합계), 요청 한 건 4초, GET 총합 200회를 넘지 않는다. 람다 제한시간은 10초다. 예산을 다 쓴 레포는 `timeout`으로 남는다.
+- 캐시: (레포, 커밋 SHA, 토큰 범위)별로 트리·blob 내용을 메모리에 둔다(최대 8개, 8 MiB, LRU). 같은 커밋이면 두 번째 호출은 ref 조회 1회만 한다. 실패한 결과는 캐시하지 않는다.
 - 입력: `topic`(선택), `repos`(허용 4개 중 부분집합), `types`(기본 `spec,adr,decision`), `include_draft`(기본 false), `include_partial`(기본 true). `offline` 입력은 없다. 알 수 없는 필드와 허용 밖 repo는 거부한다.
 - 출력: `coverage[레포]` = `{state, reason, manifest_sha, verified}`, `results`, `excluded`, `warnings`, `truncated_results`, `counts`, `note`. 결과는 최대 50개씩이다(넘치면 `truncated_results`로 표시).
 - 실패는 레포 단위로 닫힌다(fail-closed). 결과에서 빠지고 `coverage.reason`에 이유가 남는다.
