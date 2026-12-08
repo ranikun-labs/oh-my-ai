@@ -442,23 +442,35 @@ function mathExpressions(prose) {
   return found.map((expr) => expr.trim()).filter(Boolean);
 }
 
-// RPL-429: 승인 원본 문장은 개수와 무관하게 전부 초안에 남아야 한다. 허용 개수(예: 20%)는 없다.
-// 한 문장이라도 빠지면 실제 누락(BLOCK)이다. 문장은 아래 순서로만 "형식 변경"으로 낮춘다.
-//   1) 그대로 포함: 통과.
-//   2) 정규화 후 포함: 공백 전부·문장부호·따옴표·강조(*_`~) 제거, 소문자화 후 포함하면
+// RPL-429: 승인 원본 문장은 개수와 무관하게 전부 초안에 남아야 한다. 한 문장이라도 빠지면 누락(BLOCK)이다.
+// 문장은 아래 순서로만 "형식 변경"으로 낮춘다. 각 단계는 초안 문장 하나를 원본 문장 하나에만 대응시킨다(1:1).
+//   1) 그대로 포함: 통과. 이 문장을 담은 초안 문장은 이미 대응된 것으로 표시한다.
+//   2) 정규화 후 포함: 공백 전부·문장부호·따옴표·강조(*_`~)·URL 제거, 소문자화 후 포함하면
 //      "표기만 변경"(format_changed). 숫자 사이의 `.`·`,`는 소수점·천단위이므로 지우지 않는다.
-//      `-`는 부호일 수 있어 보존한다(부호가 바뀌면 숫자 검사가 막는다).
-//   3) 근사 일치: 단어 집합 A(원본 문장)와 B(초안 문장)에 대해 |A∩B| / max(|A|,|B|) ≥ 0.8인
-//      초안 문장이 있으면 "일부 수정"(format_changed). 0.8은 단어 6개 중 1개 교체(0.83)는 허용하고,
-//      2개 이상 빠지거나 바뀐 요약(0.67 이하)은 누락으로 보는 경계다. 숫자 변경은 숫자 단위가 따로 막는다.
+//      `-`는 부호일 수 있어 보존한다.
+//   3) 근사 일치: 단어 집합 A(원본 문장)와 B(아직 대응되지 않은 초안 문장)에 대해
+//      |A∩B| / max(|A|,|B|) ≥ 0.8인 문장 중 가장 높은 것을 고른다. 0.8은 단어 6개 중 1개 교체(0.83)는
+//      허용하고, 2개 이상 빠지거나 바뀐 요약(0.67 이하)은 누락으로 보는 경계다.
+//      서로 다른 단어에 숫자나 부정이 있으면 근사로 보지 않는다. 단위 없는 숫자(3 → 5, 1,000 → 1000)는
+//      NUMBER_TOKEN이 잡지 못하므로 여기서 막는다. 부정은 not·no·never·cannot(can't 포함)·without 등과 한글 않·못·없·아니.
+//      근사 일치는 원본 문장 수의 20%(최소 1)까지만 허용한다. 넘는 문장은 누락이다.
 //   4) 그 외: 누락(missing).
+// 1:1 대응이 없으면 초안 문장 하나가 near-duplicate 원본 여러 개를 동시에 만족해 누락이 PASS로 뒤집힌다.
 const PROSE_SIMILARITY = 0.8;
+const PROSE_SIMILAR_CAP = 0.2;
 const PROSE_NOISE = /[*_`~"'“”‘’「」『』!?;:。、…()[\]{}]|(?<!\d)[.,]|[.,](?!\d)/gu;
+const NEGATION_EN = new Set(["not", "no", "never", "none", "nor", "cannot", "without", "neither", "nothing", "nobody", "nowhere"]);
+const NEGATION_KO = ["않", "못", "없", "아니"];
 
-const normProse = (text) => text.normalize("NFC").replace(PROSE_NOISE, "").replace(/\s+/g, "").toLowerCase();
+const stripUrls = (text) => text.replace(URL_TOKEN, " ");
+const normProse = (text) => stripUrls(text).normalize("NFC").replace(PROSE_NOISE, "").replace(/\s+/g, "").toLowerCase();
+// 축약형은 부정이 드러나도록 먼저 펼친다: can't → cannot, don't/isn't → do not/is not.
+const expandContractions = (text) => text.replace(/\bcan['’]t\b/gi, "cannot").replace(/\b([A-Za-z]+)n['’]t\b/gi, "$1 not");
 const proseTokens = (text) => new Set(
-  text.normalize("NFC").replace(PROSE_NOISE, " ").split(/\s+/).filter(Boolean).map((token) => token.toLowerCase()),
+  expandContractions(stripUrls(text).normalize("NFC")).replace(PROSE_NOISE, " ").split(/\s+/).filter(Boolean).map((token) => token.toLowerCase()),
 );
+const isNegation = (token) => NEGATION_EN.has(token) || NEGATION_KO.some((mark) => token.includes(mark));
+const hasDigit = (token) => /\p{N}/u.test(token);
 
 function tokenOverlap(a, b) {
   const size = Math.max(a.size, b.size);
@@ -468,23 +480,61 @@ function tokenOverlap(a, b) {
   return shared / size;
 }
 
-// 문장 하나를 그대로/정규화/근사/누락 중 하나로 분류한다. 결과 순서는 원본 문장 순서를 따른다.
+// 근사 일치 점수. 서로 다른 단어에 숫자나 부정이 있으면 0(불일치)을 돌려준다.
+function approximateScore(a, b) {
+  for (const token of a) if (!b.has(token) && (hasDigit(token) || isNegation(token))) return 0;
+  for (const token of b) if (!a.has(token) && (hasDigit(token) || isNegation(token))) return 0;
+  return tokenOverlap(a, b);
+}
+
+// 문장 목록을 1:1로 분류한다. 결과 순서는 원본 문장 순서를 따른다.
 function classifyProse(needles, facts) {
   const result = { normalized: [], similar: [], gone: [] };
+  const claimed = new Set(); // 이미 어떤 원본 문장에 대응된 초안 문장 인덱스
+  const claimFirst = (value) => {
+    if (value === "") return;
+    const at = facts.sentenceNorm.findIndex((norm, i) => !claimed.has(i) && norm.includes(value));
+    if (at >= 0) claimed.add(at);
+  };
+  const approximate = [];
+  // 1차: 그대로·정규화 일치를 먼저 확정하고, 대응 초안 문장을 점유한다.
   for (const needle of needles) {
-    if (boundedIncludes(facts.plain, normCell(needle))) continue;
-    if (facts.proseNorm.includes(normProse(needle))) {
+    const value = normProse(needle);
+    if (boundedIncludes(facts.plain, normCell(needle))) {
+      claimFirst(value);
+    } else if (value !== "" && facts.proseNorm.includes(value)) {
       result.normalized.push(needle);
-      continue;
+      claimFirst(value);
+    } else {
+      approximate.push(needle);
     }
+  }
+  // 2차: 남은 문장을 근사 일치로 대응한다. 점유된 초안 문장은 다시 쓰지 않는다.
+  const cap = Math.max(1, Math.floor(needles.length * PROSE_SIMILAR_CAP));
+  for (const needle of approximate) {
     const tokens = proseTokens(needle);
-    if (facts.sentenceTokens.some((candidate) => tokenOverlap(tokens, candidate) >= PROSE_SIMILARITY)) result.similar.push(needle);
-    else result.gone.push(needle);
+    let best = -1;
+    let bestScore = 0;
+    facts.sentenceTokens.forEach((candidate, i) => {
+      if (claimed.has(i)) return;
+      const score = approximateScore(tokens, candidate);
+      if (score >= PROSE_SIMILARITY && score > bestScore) {
+        best = i;
+        bestScore = score;
+      }
+    });
+    if (best >= 0 && result.similar.length < cap) {
+      claimed.add(best);
+      result.similar.push(needle);
+    } else {
+      result.gone.push(needle);
+    }
   }
   return result;
 }
 
-function proseSentences(prose) {
+// keepLinks: 초안 쪽 후보는 URL이 든 문장도 포함한다(URL은 토큰·정규화 단계에서 제거). 원본 쪽은 기존처럼 제외한다.
+function proseSentences(prose, { keepLinks = false } = {}) {
   const noTables = replaceSpans(prose, pairSpans(prose, { open: /<table/gi, close: /<\/table>/gi }), () => "\n");
   const noHeadings = replaceSpans(noTables, pairSpans(noTables, { open: /<h[1-6]/gi, close: /<\/h[1-6]>/gi }), () => "\n");
   const text = replaceSpans(
@@ -498,7 +548,7 @@ function proseSentences(prose) {
     const plain = plainText(line.replace(/^\s*(?:[-*+]|\d+\.)\s+/, ""));
     for (const sentence of plain.split(/(?<=[.!?。])\s+/)) {
       const value = sentence.trim();
-      if (value.length >= 15 && !/https?:\/\//.test(value)) sentences.push(value);
+      if (value.length >= 15 && (keepLinks || !/https?:\/\//.test(value))) sentences.push(value);
     }
   }
   return [...new Set(sentences)];
@@ -561,13 +611,14 @@ function draftFacts(draft) {
   const prose = withoutRanges(raw, [...fences, ...macros]);
   const code = codeLinesOf(raw);
   const plain = plainText(raw);
-  const proseSentenceList = proseSentences(withoutRanges(raw, [...fences, ...macros]));
+  const draftSentences = proseSentences(withoutRanges(raw, [...fences, ...macros]), { keepLinks: true });
   return {
     raw,
     plain,
     squashed: squash(raw),
     proseNorm: normProse(plain),
-    sentenceTokens: proseSentenceList.map(proseTokens),
+    sentenceNorm: draftSentences.map(normProse),
+    sentenceTokens: draftSentences.map(proseTokens),
     // Value-level views: a changed value must not hide inside a longer string.
     cells: new Set([...markdownTables(prose), ...htmlTables(prose)].flat(2).map(normCell).filter(Boolean)),
     codeLines: code.lines,
