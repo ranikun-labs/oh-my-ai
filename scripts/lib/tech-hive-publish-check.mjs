@@ -451,26 +451,48 @@ function mathExpressions(prose) {
 //   3) 근사 일치: 단어 집합 A(원본 문장)와 B(아직 대응되지 않은 초안 문장)에 대해
 //      |A∩B| / max(|A|,|B|) ≥ 0.8인 문장 중 가장 높은 것을 고른다. 0.8은 단어 6개 중 1개 교체(0.83)는
 //      허용하고, 2개 이상 빠지거나 바뀐 요약(0.67 이하)은 누락으로 보는 경계다.
-//      서로 다른 단어에 숫자나 부정이 있으면 근사로 보지 않는다. 단위 없는 숫자(3 → 5, 1,000 → 1000)는
-//      NUMBER_TOKEN이 잡지 못하므로 여기서 막는다. 부정은 not·no·never·cannot(can't 포함)·without 등과 한글 않·못·없·아니.
+//      공유되지 않은 단어 중 "핵심 토큰"이 있으면 근사로 보지 않는다(isKeyToken, approximateScore 참고).
+//      - 숫자: 단위 없는 숫자(3 → 5, 1,000 → 1000)는 NUMBER_TOKEN이 잡지 못하므로 여기서 막는다.
+//        영문 수사(one…twenty·hundred·thousand), 한글 수사(한·두·세…열, 하나·둘·셋…, 단위 붙은 형태 포함).
+//      - 부정: not·no·never·cannot(can't 포함)·without 등, 한글 않·못·없·아니, 독립 토큰 '안',
+//        금지형 '마라/말 것'(마·말 계열). 한쪽에만 있는 접두어 불·미·비는 나머지 단어가 반대쪽에 있을 때만 막는다
+//        (불가능↔가능, 미지원↔지원. 미국·비용처럼 대응 단어가 없으면 무시).
+//      - 조건어: only·first·unless·except·always·never, 한글 만(정확히 일치)·먼저·반드시·항상.
+//      - 어순: 공유 내용 토큰(2글자 이상)의 상대 순서가 뒤바뀌면(A…B ↔ B…A) 근사로 보지 않는다.
+//      알려진 한계(미해결): 반의어(before/after, must/may, enabled/disabled, 증가/감소)는 단어 집합만으로
+//      구분할 수 없어 잡지 않는다. 반의어 한 단어 교체는 근사 일치로 PASS될 수 있으며, 사람 검토가 필요하다.
 //      근사 일치는 원본 문장 수의 20%(최소 1)까지만 허용한다. 넘는 문장은 누락이다.
 //   4) 그 외: 누락(missing).
 // 1:1 대응이 없으면 초안 문장 하나가 near-duplicate 원본 여러 개를 동시에 만족해 누락이 PASS로 뒤집힌다.
 const PROSE_SIMILARITY = 0.8;
 const PROSE_SIMILAR_CAP = 0.2;
 const PROSE_NOISE = /[*_`~"'“”‘’「」『』!?;:。、…()[\]{}]|(?<!\d)[.,]|[.,](?!\d)/gu;
-const NEGATION_EN = new Set(["not", "no", "never", "none", "nor", "cannot", "without", "neither", "nothing", "nobody", "nowhere"]);
+const NEGATION_EN = new Set(["not", "no", "never", "none", "nor", "cannot", "without", "neither", "nothing", "nobody", "nowhere", "unable"]);
 const NEGATION_KO = ["않", "못", "없", "아니"];
+// 독립 부정 토큰과 금지형 어미(하지 마라, 실행하지 말 것). '마'/'말' 계열은 정확히 이 형태만 본다. 마음·말하다는 제외.
+const NEGATION_KO_TOKEN = /^(?:안|마|말)(?:라|세요|십시오|시오|아라|아요|아|고|라고)?$/u;
+const NEGATION_PREFIXES_KO = ["불", "미", "비"];
+const NUMBER_WORDS_EN = new Set(["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "hundred", "thousand"]);
+// 한글 수사 단독, 또는 수사 + 단위(세개·두번) + 선택적 조사(세개의). 세대·한다는 매칭되지 않는다.
+const NUMBER_WORDS_KO = /^(?:한|두|세|네|다섯|여섯|일곱|여덟|아홉|열|하나|둘|셋|넷|스물|서른|백|천)(?:개|명|번|가지|건|곳|단계|회|배|시간|년|개월)?(?:의|은|는|이|가|을|를|에|도)?$/u;
+const CONDITION_EN = new Set(["only", "first", "unless", "except", "always", "never"]);
+const CONDITION_KO = /^(?:만|먼저|반드시|항상)$/u;
 
 const stripUrls = (text) => text.replace(URL_TOKEN, " ");
 const normProse = (text) => stripUrls(text).normalize("NFC").replace(PROSE_NOISE, "").replace(/\s+/g, "").toLowerCase();
 // 축약형은 부정이 드러나도록 먼저 펼친다: can't → cannot, don't/isn't → do not/is not.
 const expandContractions = (text) => text.replace(/\bcan['’]t\b/gi, "cannot").replace(/\b([A-Za-z]+)n['’]t\b/gi, "$1 not");
-const proseTokens = (text) => new Set(
-  expandContractions(stripUrls(text).normalize("NFC")).replace(PROSE_NOISE, " ").split(/\s+/).filter(Boolean).map((token) => token.toLowerCase()),
-);
-const isNegation = (token) => NEGATION_EN.has(token) || NEGATION_KO.some((mark) => token.includes(mark));
+// 어순을 보존한 토큰 목록. 집합은 proseTokenSet으로 만든다.
+const proseTokenList = (text) => expandContractions(stripUrls(text).normalize("NFC"))
+  .replace(PROSE_NOISE, " ").split(/\s+/).filter(Boolean).map((token) => token.toLowerCase());
+const toTokenSet = (list) => ({ list, set: new Set(list) });
+const isNegation = (token) => NEGATION_EN.has(token) || NEGATION_KO.some((mark) => token.includes(mark)) || NEGATION_KO_TOKEN.test(token);
 const hasDigit = (token) => /\p{N}/u.test(token);
+const isNumberWord = (token) => NUMBER_WORDS_EN.has(token) || NUMBER_WORDS_KO.test(token);
+const isConditionWord = (token) => CONDITION_EN.has(token) || CONDITION_KO.test(token);
+// 근사로 넘기면 안 되는 토큰. 공유되지 않은 단어에 이것이 있으면 의미가 바뀐 것이다.
+const isKeyToken = (token) => hasDigit(token) || isNegation(token) || isNumberWord(token) || isConditionWord(token);
+const isContentToken = (token) => [...token].length >= 2 && /[\p{L}\p{N}]/u.test(token);
 
 function tokenOverlap(a, b) {
   const size = Math.max(a.size, b.size);
@@ -480,11 +502,44 @@ function tokenOverlap(a, b) {
   return shared / size;
 }
 
-// 근사 일치 점수. 서로 다른 단어에 숫자나 부정이 있으면 0(불일치)을 돌려준다.
+// `from`에만 있는 단어 중 부정 접두어(불·미·비)를 뗀 나머지가 `to`에 있으면 true (불가능 vs 가능).
+function prefixFlipped(from, to) {
+  for (const token of from) {
+    if (to.has(token)) continue;
+    for (const prefix of NEGATION_PREFIXES_KO) {
+      const rest = token.slice(prefix.length);
+      if (token.startsWith(prefix) && [...rest].length >= 2 && to.has(rest)) return true;
+    }
+  }
+  return false;
+}
+
+// 공유 내용 토큰 쌍 중 원본 순서와 초안 순서가 뒤바뀐 쌍이 하나라도 있으면 true (A…B ↔ B…A).
+function orderSwapped(aList, bList, bSet) {
+  const firstA = new Map();
+  aList.forEach((token, i) => { if (!firstA.has(token)) firstA.set(token, i); });
+  const firstB = new Map();
+  bList.forEach((token, i) => { if (!firstB.has(token)) firstB.set(token, i); });
+  const shared = [...firstA.keys()].filter((token) => bSet.has(token) && isContentToken(token));
+  shared.sort((x, y) => firstA.get(x) - firstA.get(y));
+  for (let i = 0; i < shared.length; i++) {
+    for (let j = i + 1; j < shared.length; j++) {
+      if (firstB.get(shared[i]) > firstB.get(shared[j])) return true;
+    }
+  }
+  return false;
+}
+
+// 근사 일치 점수(a: 원본 문장, b: 초안 문장, 각각 {list, set}). 공유되지 않은 핵심 토큰, 접두어 반전,
+// 어순 역전이 있으면 0(불일치)을 돌려준다.
+// 알려진 한계: 반의어(before/after, must/may, enabled/disabled)는 판별하지 않는다. 단어 집합 비교로는 구분할 수 없다.
 function approximateScore(a, b) {
-  for (const token of a) if (!b.has(token) && (hasDigit(token) || isNegation(token))) return 0;
-  for (const token of b) if (!a.has(token) && (hasDigit(token) || isNegation(token))) return 0;
-  return tokenOverlap(a, b);
+  for (const token of a.set) if (!b.set.has(token) && isKeyToken(token)) return 0;
+  for (const token of b.set) if (!a.set.has(token) && isKeyToken(token)) return 0;
+  if (prefixFlipped(a.set, b.set) || prefixFlipped(b.set, a.set)) return 0;
+  const score = tokenOverlap(a.set, b.set);
+  if (score >= PROSE_SIMILARITY && orderSwapped(a.list, b.list, b.set)) return 0;
+  return score;
 }
 
 // 문장 목록을 1:1로 분류한다. 결과 순서는 원본 문장 순서를 따른다.
@@ -512,7 +567,7 @@ function classifyProse(needles, facts) {
   // 2차: 남은 문장을 근사 일치로 대응한다. 점유된 초안 문장은 다시 쓰지 않는다.
   const cap = Math.max(1, Math.floor(needles.length * PROSE_SIMILAR_CAP));
   for (const needle of approximate) {
-    const tokens = proseTokens(needle);
+    const tokens = toTokenSet(proseTokenList(needle));
     let best = -1;
     let bestScore = 0;
     facts.sentenceTokens.forEach((candidate, i) => {
@@ -618,7 +673,7 @@ function draftFacts(draft) {
     squashed: squash(raw),
     proseNorm: normProse(plain),
     sentenceNorm: draftSentences.map(normProse),
-    sentenceTokens: draftSentences.map(proseTokens),
+    sentenceTokens: draftSentences.map((sentence) => toTokenSet(proseTokenList(sentence))),
     // Value-level views: a changed value must not hide inside a longer string.
     cells: new Set([...markdownTables(prose), ...htmlTables(prose)].flat(2).map(normCell).filter(Boolean)),
     codeLines: code.lines,

@@ -421,4 +421,40 @@ ok("TH-PC-036 adding a link to an approved sentence passes (RPL-429 MINOR-2)", (
   assert.equal(xhtml.verdict, "PASS", JSON.stringify(xhtml.missing));
 });
 
+// RPL-435: 근사 일치가 의미 변경을 "일부 수정"으로 넘기면 안 된다. 9문장 보충을 붙여 한 문장만 바뀐 초안을 만든다
+// (1문장 원본이면 근사 상한이 1이라 바뀐 문장이 허용되므로, 상한에 걸리지 않는 조건에서 검사한다).
+const withFiller = (sentence) => [sentence, ...Array.from({ length: 9 }, (_, i) => `보충 문장 ${i}번은 주제${i}에 대해 충분히 자세하게 설명하는 내용이다.`)];
+ok("TH-PC-037 approximate matches reject meaning changes: KO/EN negation, prefix flips, number words, conditions, word order (RPL-435)", () => {
+  const cases = [
+    ["KO 독립 부정 '안' 삽입", "이 배치 작업은 장애 조치 중에도 리전 간 강한 일관성을 기본 설정에서 항상 보장한다 그래서 보상 트랜잭션이 필요하다.", "이 배치 작업은 장애 조치 중에도 리전 간 강한 일관성을 기본 설정에서 항상 안 보장한다 그래서 보상 트랜잭션이 필요하다."],
+    ["KO 금지형 '실행하지 마라'→'실행하라'", "운영 중인 프라이머리 데이터베이스에서 이 마이그레이션 스크립트를 업무 시간에 직접 실행하지 마라 반드시 복제본에서 먼저 검증한다.", "운영 중인 프라이머리 데이터베이스에서 이 마이그레이션 스크립트를 업무 시간에 직접 실행하라 반드시 복제본에서 먼저 검증한다."],
+    ["KO 불가능↔가능", "현재 버전의 게이트웨이는 멀티 리전 장애 조치 시나리오에서 세션 고정 라우팅이 불가능하다 그래서 별도 저장소가 필요하다.", "현재 버전의 게이트웨이는 멀티 리전 장애 조치 시나리오에서 세션 고정 라우팅이 가능하다 그래서 별도 저장소가 필요하다."],
+    ["KO 미지원↔지원", "현재 버전의 게이트웨이는 멀티 리전 장애 조치 시나리오에서 세션 고정 라우팅 기능을 미지원 상태로 둔다 그래서 별도 저장소가 필요하다.", "현재 버전의 게이트웨이는 멀티 리전 장애 조치 시나리오에서 세션 고정 라우팅 기능을 지원 상태로 둔다 그래서 별도 저장소가 필요하다."],
+    ["KO 수사 '세'→'다섯'", "운영 클러스터는 각 가용 영역마다 세 개의 대기 노드를 유지하고 합의된 장애 조치 시간 안에 하나를 승격한다.", "운영 클러스터는 각 가용 영역마다 다섯 개의 대기 노드를 유지하고 합의된 장애 조치 시간 안에 하나를 승격한다."],
+    ["EN 수사 three→five", "We keep three warm standby nodes in every availability zone and promote one within the agreed failover window.", "We keep five warm standby nodes in every availability zone and promote one within the agreed failover window."],
+    ["EN 조건어 only 삭제", "The gateway routes reads to the nearest healthy replica only during the regional failover window.", "The gateway routes reads to the nearest healthy replica during the regional failover window."],
+    ["KO 조건어 '항상' 삭제", "이 배치 작업은 기본 설정에서 항상 재시도 횟수를 세 번으로 제한하고 실패 내역을 감사 로그에 남긴다.", "이 배치 작업은 기본 설정에서 재시도 횟수를 세 번으로 제한하고 실패 내역을 감사 로그에 남긴다."],
+    ["EN 어순 역전(A…B ↔ B…A)", "The worker pool drains queued jobs before the gateway validates the new configuration.", "The gateway validates the new configuration before the worker pool drains queued jobs."],
+  ];
+  for (const [name, original, draft] of cases) {
+    const report = checkPublishDraft(synthDoc(withFiller(draft)), { original: synthDoc(withFiller(original)) });
+    assert.equal(report.verdict, "BLOCK", `${name}: 근사 일치로 PASS됨 (${JSON.stringify(report.format_changed)})`);
+  }
+});
+
+// RPL-435 guard: 핵심 토큰이 공유되거나 무관한 단어 교체는 근사 일치로 계속 PASS해야 한다 (오탐 BLOCK 방지).
+ok("TH-PC-038 no false BLOCK: shared 잘못된·미국·비용·말하다·nodes and unrelated word edits still pass (RPL-435)", () => {
+  const cases = [
+    ["KO '잘못된' 포함 문장에서 무관 단어 교체", "잘못된 설정 파일이 배포되면 게이트웨이는 이전 정상 설정으로 자동 복구하고 운영자에게 즉시 알림을 보낸다.", "잘못된 설정 파일이 배포되면 게이트웨이는 이전 정상 설정으로 자동 복구하고 운영자에게 바로 알림을 보낸다."],
+    ["KO '미국' 공유 + 무관 단어 교체", "미국 리전의 게이트웨이 노드는 매분 상태를 갱신하고 운영 대시보드에 반영한다.", "미국 리전의 게이트웨이 노드는 매분 상태를 갱신하고 운영 대시보드에 그대로 반영한다."],
+    ["KO '비용' 공유 + 무관 단어 교체", "비용 절감을 위해 저장 계층은 콜드 스토리지로 옮긴다 그리고 조회 지연은 감수한다.", "비용 절감을 위해 저장 계층은 콜드 스토리지로 옮긴다 그리고 조회 지연은 허용한다."],
+    ["KO '말하다' 공유 + 무관 단어 교체", "담당자는 장애 상황을 말하다 보면 원인을 잘 설명하게 된다 그래서 기록을 남긴다.", "담당자는 장애 상황을 말하다 보면 원인을 쉽게 설명하게 된다 그래서 기록을 남긴다."],
+    ["EN 'nodes' (no 부분 문자열) + 무관 단어 교체", "Note the nodes list is refreshed every minute by the controller in each cluster region.", "Note the nodes list is updated every minute by the controller in each cluster region."],
+  ];
+  for (const [name, original, draft] of cases) {
+    const report = checkPublishDraft(synthDoc(withFiller(draft)), { original: synthDoc(withFiller(original)) });
+    assert.equal(report.verdict, "PASS", `${name}: 오탐 BLOCK ${JSON.stringify(report.missing)}`);
+  }
+});
+
 console.log(`tech-hive publish check: ${passed} PASS (offline fixtures; real Confluence write and rendering NOT_RUN)`);
