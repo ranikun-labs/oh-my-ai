@@ -198,7 +198,7 @@ source가 기록되지 않아 이후 Handoff 재사용 판정은 `checkpoint_sou
 
 ## Scope
 - repository: <owner/repo 또는 local path>
-- branch: <branch>
+- branch: <branch>  (새 브랜치 형식: `<type>/RPL-<번호>-<설명>`, RPL-392)
 - in_scope:
   - <수정하거나 분석할 디렉터리/파일/기능>
 - out_of_scope:

@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { findRplKeys, resolveGuardContext } from "./lib/jira-tracking-guard.mjs";
+import { branchNameVerdict, findRplKeys, isCloudSession, resolveGuardContext } from "./lib/jira-tracking-guard.mjs";
 
 const ZERO_SHA = /^0+$/u;
 const LOG_CHUNK = 200;
@@ -68,20 +68,49 @@ export function evaluatePrePushLines(lines, { cwd, remoteName, run = git }) {
   return blocked;
 }
 
+// RPL-392: the branch-name rule on the refs git really sends. A new remote branch (remote sha all zeros) with a non-matching
+// name is blocked. An update of a branch the remote already has is only warned: an open PR's branch cannot be renamed.
+export function evaluatePrePushBranchNames(lines) {
+  const blocked = [];
+  const warnings = [];
+  for (const line of lines) {
+    const fields = line.trim().split(/\s+/u);
+    if (fields.length !== 4) continue; // malformed input is reported by evaluatePrePushLines (fail-closed)
+    const [, localSha, remoteRef, remoteSha] = fields;
+    if (ZERO_SHA.test(localSha) || localSha === remoteSha || !remoteRef.startsWith("refs/heads/")) continue;
+    const verdict = branchNameVerdict(remoteRef.slice("refs/heads/".length));
+    if (!verdict) continue;
+    if (verdict.warn) {
+      warnings.push(verdict.warn);
+    } else if (ZERO_SHA.test(remoteSha)) {
+      blocked.push({ ref: remoteRef, reason: verdict.deny });
+    } else {
+      warnings.push(`기존 원격 브랜치 갱신 경고 (RPL-392): \`${remoteRef}\`은 이름 규칙에 맞지 않지만 이미 원격에 있어 이번 push는 허용합니다.`);
+    }
+  }
+  return { blocked, warnings };
+}
+
 // Hook entry: returns the exit status and the message for stderr. Opt-in is decided from the repository git runs in.
+// The branch-name rule (RPL-392) also runs in cloud sessions; the RPL key check stays opt-in only (RPL-311).
 export function runPrePushCli(argv, stdinText, { cwd = process.cwd(), run = git } = {}) {
   const remoteName = argv[0] ?? "";
   const ctx = resolveGuardContext({ cwd, gitDir: null, workTree: null }, {});
-  if (!ctx.optedIn) return { status: 0, stderr: "" };
+  if (!ctx.optedIn && !isCloudSession()) return { status: 0, stderr: "" };
   try {
     const lines = String(stdinText ?? "").split("\n").filter(line => line.trim() !== "");
-    const blocked = evaluatePrePushLines(lines, { cwd, remoteName, run });
-    if (!blocked.length) return { status: 0, stderr: "" };
+    const names = evaluatePrePushBranchNames(lines);
+    const keyBlocked = ctx.optedIn ? evaluatePrePushLines(lines, { cwd, remoteName, run }) : [];
+    const seen = new Set(names.blocked.map(item => item.ref));
+    const blocked = [...names.blocked, ...keyBlocked.filter(item => !seen.has(item.ref))];
+    const warnings = names.warnings.map(text => `${text}\n`).join("");
+    if (!blocked.length) return { status: 0, stderr: warnings };
     const details = blocked.map(item => `  - ${item.ref}: ${item.reason}`).join("\n");
     return {
       status: 1,
-      stderr: `Jira 추적 키 없음으로 push를 차단합니다 (RPL-166 pre-push, 원격 ${remoteName || "(이름 없음)"}).\n${details}\n`
-        + "해결: 브랜치 이름이나 모든 새 커밋 메시지에 RPL-<번호> 키를 넣으세요. 기존 RPL 이슈에 연결할지 새 티켓을 만들지 사용자가 고르게 하세요.\n",
+      stderr: `Jira 추적 키 없음 또는 브랜치 이름 규칙 위반으로 push를 차단합니다 (RPL-166·RPL-392 pre-push, 원격 ${remoteName || "(이름 없음)"}).\n${details}\n`
+        + "해결: 브랜치를 `<type>/RPL-<번호>-<설명>`으로 만들고, 필요하면 모든 새 커밋 메시지에 RPL-<번호> 키를 넣으세요. 기존 RPL 이슈에 연결할지 새 티켓을 만들지 사용자가 고르게 하세요.\n"
+        + warnings,
     };
   } catch (error) {
     return { status: 1, stderr: `Jira 추적 검사 실패로 push를 차단합니다 (RPL-166 pre-push, fail-closed): ${error.message}\n` };

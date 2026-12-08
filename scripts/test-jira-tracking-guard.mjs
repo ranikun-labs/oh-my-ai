@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
-import { evaluatePostToolUse, evaluatePreToolUse, jiraPreToolUsePayload, jiraPostToolUseFields, guardedActions, isJiraCreateTool, isAtlassianExecuteWriteTool, PRE_TOOL_USE_MATCHER, CREATE_SESSION_TOOL, OPT_IN_MARKER, isJiraTrackingOptedIn } from "./lib/jira-tracking-guard.mjs";
+import { branchNameVerdict, evaluatePostToolUse, evaluatePreToolUse, jiraPreToolUsePayload, jiraPostToolUseFields, guardedActions, isJiraCreateTool, isAtlassianExecuteWriteTool, PRE_TOOL_USE_MATCHER, CREATE_SESSION_TOOL, OPT_IN_MARKER, isJiraTrackingOptedIn } from "./lib/jira-tracking-guard.mjs";
 
 // RPL-311: this process may run inside a cloud session (CLAUDE_CODE_REMOTE=true). Tests pick the mode through options.cloud,
 // and the CLI path below inherits this env, so clear it for determinism.
@@ -20,7 +20,9 @@ const EXECUTE_WRITE_TOOL = "mcp__Atlassian_MCP__executeWrite";
 // RPL-166 11차: PostToolUse output may state a printed PR link, but never a success or created claim (the hook cannot know that).
 const CREATED_CLAIM = /성공|created/u;
 const noRplBranch = { branch: "feat/no-ticket", optedIn: true };
-const rplBranch = { branch: "feat/rpl-166-jira-tracking-guard", optedIn: true };
+const rplBranch = { branch: "feat/RPL-166-jira-tracking-guard", optedIn: true };
+// RPL-392: a compliant name passes the naming rule, so it is used where a key-in-title/body case must reach the key check.
+const namedBranch = { branch: "feat/RPL-166-named", optedIn: true };
 const notOptedIn = { branch: "feat/no-ticket", optedIn: false };
 const bash = (command) => ({ tool_name: "Bash", tool_input: { command }, cwd: root });
 const denied = (decision) => decision?.hookSpecificOutput?.permissionDecision === "deny";
@@ -52,10 +54,10 @@ const cases = [
   ["chained push without key blocked", bash("make test && git push origin feat/x"), noRplBranch, true],
   // Allowed: key in branch or in command.
   // RPL-166 review finding 1: a named refspec branch is judged; the cwd branch only when no refspec is given.
-  ["RPL-329 push on RPL-0 branch denied", bash("git push -u origin"), { branch: "feat/rpl-0-x", optedIn: true }, true],
+  ["RPL-329 push on RPL-0 branch denied", bash("git push -u origin"), { branch: "feat/RPL-0-x", optedIn: true }, true],
   ["push with no refspec and key in cwd branch allowed", bash("git push -u origin"), rplBranch, false],
   ["push of keyless refspec denied even with key in cwd branch", bash("git push -u origin feat/x"), rplBranch, true],
-  ["pr create with key in body allowed", bash("gh pr create --title 'RPL-166 guard' --body 'Jira: https://ranikunlabs.atlassian.net/browse/RPL-166'"), noRplBranch, false],
+  ["pr create with key in body allowed", bash("gh pr create --title 'RPL-166 guard' --body 'Jira: https://ranikunlabs.atlassian.net/browse/RPL-166'"), namedBranch, false],
   // Command matching: absolute-path git is caught; quoted text is not.
   ["absolute-path git push blocked", bash("/usr/bin/git push origin feat/x"), noRplBranch, true],
   ["quoted echo of push ignored (single)", bash("echo 'git push later'"), noRplBranch, false],
@@ -77,15 +79,16 @@ const cases = [
   ["env wrapper push blocked", bash("env FOO=1 /usr/bin/env git push origin feat/x"), noRplBranch, true],
   ["brace group push blocked", bash("{ make test; git push origin feat/x; }"), noRplBranch, true],
   ["subshell push blocked", bash("(make test; git push origin feat/x)"), noRplBranch, true],
-  ["gh -R pr create allowed with key in body", bash("gh -R o/r pr create --title 'RPL-166 guard' --body b"), noRplBranch, false],
-  ["bash -c push with key allowed", bash("bash -c 'git push origin RPL-166'"), noRplBranch, false],
+  ["gh -R pr create allowed with key in body", bash("gh -R o/r pr create --title 'RPL-166 guard' --body b"), namedBranch, false],
+  ["bash -c push of a compliant branch allowed", bash("bash -c 'git push origin feat/RPL-166-x'"), noRplBranch, false],
+  ["bash -c push of a keyless name denied by naming (RPL-392)", bash("bash -c 'git push origin RPL-166'"), noRplBranch, true],
   // Non-blocking negatives: data, not commands.
   ["echo plain git push text ignored", bash("echo git push"), noRplBranch, false],
   ["bash -c echo of push ignored", bash("bash -c 'echo git push'"), noRplBranch, false],
   ["single-quoted command substitution ignored", bash("echo '$(git push origin feat/x)'"), noRplBranch, false],
   ["git log with push argument ignored", bash("git log --grep push"), noRplBranch, false],
   ["git -C with status ignored", bash("git -C . status"), noRplBranch, false],
-  ["gh pr view ignored", bash("gh -R o/r pr view 12"), noRplBranch, false],
+  ["gh pr view ignored", bash("gh -R o/r pr view 12"), namedBranch, false],
   ["heredoc-free commit message with push text ignored", bash("git commit -m \"note: git push later\""), noRplBranch, false],
   ["comment with push ignored", bash("make test # git push later"), noRplBranch, false],
   // Not guarded commands.
@@ -140,32 +143,32 @@ const cases = [
   ["RPL-303 gh api pulls -F body=@file without key blocked", bash("gh api repos/{owner}/{repo}/pulls -f title=t -F body=@body.md -f head=feat/x"), noRplBranch, true],
   ["RPL-303 bash -c gh api pulls without key blocked", bash("bash -c 'gh api repos/{owner}/{repo}/pulls -f title=t -f head=feat/x'"), noRplBranch, true],
   ["RPL-303 gh api pulls keyless head, key in cwd branch, blocked", bash("gh api repos/{owner}/{repo}/pulls -f title=t -f head=feat/x"), rplBranch, true],
-  ["RPL-303 gh api pulls with key in title allowed", bash("gh api repos/{owner}/{repo}/pulls -f 'title=RPL-303 guard' -f head=feat/x -f base=master"), noRplBranch, false],
-  ["RPL-303 gh api pulls with key in head allowed", bash("gh api repos/{owner}/{repo}/pulls -f title=t -f head=owner:feat/rpl-303-x"), noRplBranch, false],
+  ["RPL-303 gh api pulls with key in title allowed", bash("gh api repos/{owner}/{repo}/pulls -f 'title=RPL-303 guard' -f head=feat/RPL-303-x -f base=master"), namedBranch, false],
+  ["RPL-303 gh api pulls with key in head allowed", bash("gh api repos/{owner}/{repo}/pulls -f title=t -f head=owner:feat/RPL-303-x"), namedBranch, false],
   ["RPL-303 gh api pulls no head, key in cwd branch allowed", bash("gh api repos/{owner}/{repo}/pulls -f title=t"), rplBranch, false],
-  ["RPL-303 gh api GET pulls allowed", bash("gh api repos/{owner}/{repo}/pulls"), noRplBranch, false],
-  ["RPL-303 gh api GET pulls with -f query allowed", bash("gh api -X GET repos/{owner}/{repo}/pulls -f state=open"), noRplBranch, false],
-  ["RPL-303 gh api GET pull n allowed", bash("gh api repos/{owner}/{repo}/pulls/12"), noRplBranch, false],
-  ["RPL-303 gh api PUT merge allowed", bash("gh api -X PUT repos/{owner}/{repo}/pulls/12/merge -f merge_method=rebase"), noRplBranch, false],
-  ["RPL-303 gh api POST comments allowed", bash("gh api repos/{owner}/{repo}/pulls/12/comments -f body=x"), noRplBranch, false],
-  ["RPL-303 gh api POST issue comment allowed", bash("gh api repos/{owner}/{repo}/issues/12/comments -f body=x"), noRplBranch, false],
-  ["RPL-303 gh api PATCH pull allowed", bash("gh api --method PATCH repos/{owner}/{repo}/pulls/12 -f title=t"), noRplBranch, false],
+  ["RPL-303 gh api GET pulls allowed", bash("gh api repos/{owner}/{repo}/pulls"), namedBranch, false],
+  ["RPL-303 gh api GET pulls with -f query allowed", bash("gh api -X GET repos/{owner}/{repo}/pulls -f state=open"), namedBranch, false],
+  ["RPL-303 gh api GET pull n allowed", bash("gh api repos/{owner}/{repo}/pulls/12"), namedBranch, false],
+  ["RPL-303 gh api PUT merge allowed", bash("gh api -X PUT repos/{owner}/{repo}/pulls/12/merge -f merge_method=rebase"), namedBranch, false],
+  ["RPL-303 gh api POST comments allowed", bash("gh api repos/{owner}/{repo}/pulls/12/comments -f body=x"), namedBranch, false],
+  ["RPL-303 gh api POST issue comment allowed", bash("gh api repos/{owner}/{repo}/issues/12/comments -f body=x"), namedBranch, false],
+  ["RPL-303 gh api PATCH pull allowed", bash("gh api --method PATCH repos/{owner}/{repo}/pulls/12 -f title=t"), namedBranch, false],
   // RPL-303 review MINOR-1/2: query/fragment suffixes and full-URL (incl. GHES /api/v3) paths are the same endpoint.
   ["RPL-303 gh api pulls?query POST without key blocked", bash("gh api 'repos/o/r/pulls?x=1' -f title=t -f head=feat/x"), noRplBranch, true],
   ["RPL-303 gh api pulls?a -X POST without key blocked", bash("gh api repos/o/r/pulls?a -X POST"), noRplBranch, true],
   ["RPL-303 gh api pulls#frag POST without key blocked", bash("gh api 'repos/o/r/pulls#x' -f title=t"), noRplBranch, true],
   ["RPL-303 gh api full URL pulls without key blocked", bash("gh api https://api.github.com/repos/o/r/pulls -f title=t -f head=feat/x"), noRplBranch, true],
   ["RPL-303 gh api GHES /api/v3 URL pulls without key blocked", bash("gh api https://ghe.example.com/api/v3/repos/o/r/pulls -f title=t -f head=feat/x"), noRplBranch, true],
-  ["RPL-303 gh api pulls?query with key allowed", bash("gh api 'repos/o/r/pulls?x=1' -f title=t -f head=feat/rpl-303-x"), noRplBranch, false],
-  ["RPL-303 gh api full URL pulls with key allowed", bash("gh api https://api.github.com/repos/o/r/pulls -f 'title=RPL-303 t' -f head=feat/x"), noRplBranch, false],
-  ["RPL-303 gh api GET pulls?query silent", bash("gh api 'repos/o/r/pulls?state=open'"), noRplBranch, false],
-  ["RPL-303 gh api GET full URL pulls silent", bash("gh api https://api.github.com/repos/o/r/pulls?state=open"), noRplBranch, false],
+  ["RPL-303 gh api pulls?query with key allowed", bash("gh api 'repos/o/r/pulls?x=1' -f title=t -f head=feat/RPL-303-x"), namedBranch, false],
+  ["RPL-303 gh api full URL pulls with key allowed", bash("gh api https://api.github.com/repos/o/r/pulls -f 'title=RPL-303 t' -f head=feat/RPL-303-x"), namedBranch, false],
+  ["RPL-303 gh api GET pulls?query silent", bash("gh api 'repos/o/r/pulls?state=open'"), namedBranch, false],
+  ["RPL-303 gh api GET full URL pulls silent", bash("gh api https://api.github.com/repos/o/r/pulls?state=open"), namedBranch, false],
   ["RPL-303 gh api pulls not opted in silent", bash("gh api repos/{owner}/{repo}/pulls -f title=t -f head=feat/x"), notOptedIn, false],
   // RPL-310: PR creation through `gh api graphql` (createPullRequest mutation) is judged like `gh pr create`.
-  ["RPL-310 graphql read query is not a PR create", bash("gh api graphql -f query='{ viewer { login } }'"), noRplBranch, false],
-  ["RPL-310 graphql other mutation is not a PR create", bash("gh api graphql -f query='mutation { addStar(input: {starrableId: \"X\"}) { clientMutationId } }'"), noRplBranch, false],
-  ["RPL-310 graphql updatePullRequest is not a PR create", bash("gh api graphql -f query='mutation { updatePullRequest(input: {pullRequestId: \"X\", title: \"t\"}) { clientMutationId } }'"), noRplBranch, false],
-  ["RPL-310 graphql without query silent", bash("gh api graphql"), noRplBranch, false],
+  ["RPL-310 graphql read query is not a PR create", bash("gh api graphql -f query='{ viewer { login } }'"), namedBranch, false],
+  ["RPL-310 graphql other mutation is not a PR create", bash("gh api graphql -f query='mutation { addStar(input: {starrableId: \"X\"}) { clientMutationId } }'"), namedBranch, false],
+  ["RPL-310 graphql updatePullRequest is not a PR create", bash("gh api graphql -f query='mutation { updatePullRequest(input: {pullRequestId: \"X\", title: \"t\"}) { clientMutationId } }'"), namedBranch, false],
+  ["RPL-310 graphql without query silent", bash("gh api graphql"), namedBranch, false],
   ["RPL-310 graphql not opted in silent", bash(`gh api graphql -f query='${gqlLiteral("feat/x")}'`), notOptedIn, false],
   ["unrelated tool ignored", { tool_name: "Read", tool_input: { file_path: "/x" } }, noRplBranch, false],
   // Sub-agents (Agent/Task) are intentionally outside the guard (Owner decision).
@@ -177,7 +180,7 @@ for (const [label, event, options, expectBlock] of cases) {
   const decision = evaluatePreToolUse(event, options);
   assert.equal(denied(decision), expectBlock, `${label}: ${JSON.stringify(decision)}`);
   if (expectBlock && event.tool_name === "Bash") {
-    assert.match(decision.hookSpecificOutput.permissionDecisionReason, /AskUserQuestion으로 티켓 선택을 물어라/, label);
+    assert.match(decision.hookSpecificOutput.permissionDecisionReason, /AskUserQuestion으로 티켓 선택을 물어라|브랜치 이름 규칙 위반 \(RPL-392\)/, label);
   }
 }
 
@@ -199,10 +202,10 @@ function makeRepo(name, branch, { optedIn = true } = {}) {
   }
   return dir;
 }
-const repoCwdRpl = makeRepo("cwd-rpl", "feat/rpl-166-cwd");
+const repoCwdRpl = makeRepo("cwd-rpl", "feat/RPL-166-cwd");
 const repoCwdNoKey = makeRepo("cwd-nokey", "feat/no-ticket");
 const repoTargetNoKey = makeRepo("target-nokey", "feat/no-ticket");
-const repoTargetRpl = makeRepo("target-rpl", "feat/rpl-166-target");
+const repoTargetRpl = makeRepo("target-rpl", "feat/RPL-166-target");
 const repoTargetUnopted = makeRepo("target-unopted", "feat/no-ticket", { optedIn: false });
 const inRepo = (cwd, command) => ({ tool_name: "Bash", tool_input: { command }, cwd });
 const realOptions = {};
@@ -218,7 +221,7 @@ const targetCases = [
   ["nested bash -c with git -C judged by target", inRepo(repoCwdRpl, `bash -c 'git -C ${repoTargetNoKey} push origin feat/no-ticket'`), realOptions, true],
   // RPL-166 review MAJOR 1: the key that clears a guarded call must belong to that call's own target repository.
   // A key in an unopted repository's branch must not clear an opted-in repository's push.
-  ["key in unopted repo branch does not clear opted-in push", inRepo(repoCwdNoKey, `git -C ${repoTargetNoKey} push origin feat/no-ticket && git -C ${repoTargetUnopted} push origin feat/rpl-9-unopted`), realOptions, true],
+  ["key in unopted repo branch does not clear opted-in push", inRepo(repoCwdNoKey, `git -C ${repoTargetNoKey} push origin feat/no-ticket && git -C ${repoTargetUnopted} push origin feat/RPL-9-unopted`), realOptions, true],
   ["command key with two guarded targets is not attributed to either", inRepo(repoCwdNoKey, `git -C ${repoTargetNoKey} push origin feat/no-ticket && git -C ${repoCwdNoKey} push origin feat/no-ticket # RPL-9`), realOptions, true],
   // RPL-371: this used to be allowed (a command-line key cleared a single call). A trailing comment is not the ticket position.
   ["command key with a single guarded target is not enough (RPL-371)", inRepo(repoCwdNoKey, `git -C ${repoTargetNoKey} push origin feat/no-ticket # RPL-9`), realOptions, true],
@@ -240,7 +243,7 @@ assert.equal(denied(evaluatePreToolUse(mixGitDir, realOptions)), false, "M2: --g
 const mixGhPre = inRepo(repoCwdRpl, "gh -R other/fork pr create --title t --body b");
 assert.equal(denied(evaluatePreToolUse(mixGhPre, realOptions)), true, "M3: gh -R other repo does not borrow cwd branch key");
 // M4 (Post): gh -R names another repository whose PR URL is printed; the cwd branch's key must not be recorded for it.
-const mixGhPostRepo = makeRepo("post-mix-origin", "feat/rpl-166-post");
+const mixGhPostRepo = makeRepo("post-mix-origin", "feat/RPL-166-post");
 spawnSync("git", ["-C", mixGhPostRepo, "remote", "add", "origin", "https://github.com/ranikun-labs/oh-my-ai.git"], { encoding: "utf8" });
 const mixGhPost = { tool_name: "Bash", tool_input: { command: "gh -R ranikun-labs/other pr create --title t" }, cwd: mixGhPostRepo, tool_response: { stdout: "https://github.com/ranikun-labs/other/pull/5\n", is_error: false } };
 assert.ok(!/PR 링크 확인됨: \S+ — /u.test(evaluatePostToolUse(mixGhPost, { optedIn: true })?.additionalContext ?? ""), "M4: cwd branch key is not recorded for another repository's PR");
@@ -261,11 +264,11 @@ const bareCases = [
   ["bare -C target without key denied from unopted caller", inRepo(repoTargetUnopted, `git -C ${bareNoKey} push origin feat/no-ticket`), realOptions, true],
   ["bare push without refspec judged by bare HEAD (no key) denied", inRepo(repoTargetUnopted, `git --git-dir=${bareNoKey} push`), realOptions, true],
   // Negative control: the bare target carries its own key in its branch, so it is allowed.
-  ["bare target with key in its own branch allowed", inRepo(repoTargetUnopted, `git --git-dir=${bareRpl} push origin feat/rpl-166-target`), realOptions, false],
+  ["bare target with key in its own branch allowed", inRepo(repoTargetUnopted, `git --git-dir=${bareRpl} push origin feat/RPL-166-target`), realOptions, false],
 ];
 // RPL-166 bypass MAJOR B: two unresolved repositories must never compare equal. A gh -R value that names no GitHub repository
 // (unresolved) and a cwd without an origin (unresolved) were both null, so the cwd branch was borrowed for the call.
-const unresolvedRepo = makeRepo("unresolved-rpl", "feat/rpl-9-unresolved"); // branch carries a key, no origin
+const unresolvedRepo = makeRepo("unresolved-rpl", "feat/RPL-9-unresolved"); // branch carries a key, no origin
 bareCases.push(
   ["unresolved gh -R target does not borrow cwd branch key (both unresolved)", inRepo(unresolvedRepo, "gh -R not-a-repo pr create --title t --body b"), realOptions, true],
 );
@@ -278,7 +281,7 @@ for (const [label, event, options, expectBlock] of bareCases) {
 // target-selecting values all change the repository git pushes to. Each case runs from an opted-in cwd whose branch carries
 // a key, so the old code (which ignored these forms) allowed every `deny` case. `allow` cases are controls.
 // Unresolvable forms (dynamic, `~`, export/source) are unverified, so they block regardless of keys.
-const envCwd = repoCwdRpl; // opted in, branch feat/rpl-166-cwd (key present)
+const envCwd = repoCwdRpl; // opted in, branch feat/RPL-166-cwd (key present)
 const envCwdNoKey = repoCwdNoKey; // opted in, branch feat/no-ticket (no key)
 const envCases = [
   // Deny: leading assignment and env wrapper feed GIT_DIR / GIT_WORK_TREE into target resolution (same rules as --git-dir).
@@ -292,7 +295,7 @@ const envCases = [
   // Deny: export / declare in the same command line is not resolvable (earlier statement), so the push is unverified.
   ["export GIT_DIR then git push denied (unverified)", `export GIT_DIR=${bareNoKey}; git push`, envCwd, true],
   ["declare -x GIT_DIR then git push denied (unverified)", `declare -x GIT_DIR=${bareNoKey}; git push`, envCwd, true],
-  ["export GIT_DIR then keyed refspec still denied (unverified)", `export GIT_DIR=${bareNoKey}; git push origin feat/rpl-166-cwd`, envCwd, true],
+  ["export GIT_DIR then keyed refspec still denied (unverified)", `export GIT_DIR=${bareNoKey}; git push origin feat/RPL-166-cwd`, envCwd, true],
   ["eval exporting GIT_DIR then push denied (unverified)", `eval "export GIT_DIR=${bareNoKey}; git push"`, envCwd, true],
   ["bash -c exporting GIT_DIR then push denied (nested unverified)", `bash -c 'export GIT_DIR=${bareNoKey}; git push'`, envCwd, true],
   ["source before push denied (file contents unknown)", "source ./env.sh && git push", envCwd, true],
@@ -307,10 +310,10 @@ const envCases = [
   ["--git-dir option overrides GIT_DIR env (option target decides)", `GIT_DIR=${bareNoKey} git --git-dir=${repoCwdRpl}/.git push`, envCwd, false],
   ["GIT_DIR=.git relative to cwd allowed (cwd repo has key)", "GIT_DIR=.git git push", envCwd, false],
   ["plain leading assignment does not change target", "FOO=1 git push", envCwd, false],
-  ["GIT_TERMINAL_PROMPT=0 git push (unrelated env) allowed", "GIT_TERMINAL_PROMPT=0 git push origin feat/rpl-166-cwd", envCwd, false],
-  ["unrelated $ expansion does not make a keyed push unverified", "echo $HOME && git push origin feat/rpl-166-cwd", envCwd, false],
-  ["GIT_CONFIG_COUNT leading assignment denied (unmodelled target env)", "GIT_CONFIG_COUNT=1 git push origin feat/rpl-166-cwd", envCwd, true],
-  ["GIT_COMMON_DIR leading assignment denied (unmodelled target env)", `GIT_COMMON_DIR=${bareNoKey} git push origin feat/rpl-166-cwd`, envCwd, true],
+  ["GIT_TERMINAL_PROMPT=0 git push (unrelated env) allowed", "GIT_TERMINAL_PROMPT=0 git push origin feat/RPL-166-cwd", envCwd, false],
+  ["unrelated $ expansion does not make a keyed push unverified", "echo $HOME && git push origin feat/RPL-166-cwd", envCwd, false],
+  ["GIT_CONFIG_COUNT leading assignment denied (unmodelled target env)", "GIT_CONFIG_COUNT=1 git push origin feat/RPL-166-cwd", envCwd, true],
+  ["GIT_COMMON_DIR leading assignment denied (unmodelled target env)", `GIT_COMMON_DIR=${bareNoKey} git push origin feat/RPL-166-cwd`, envCwd, true],
   // Regression positives: equals and separate-value forms of --git-dir / --work-tree already resolved; they stay denied.
   ["git --git-dir=<bare> --work-tree=<cwd> push denied", `git --git-dir=${bareNoKey} --work-tree=${repoCwdRpl} push`, envCwd, true],
   ["git --git-dir <bare> push (separate value) denied", `git --git-dir ${bareNoKey} push`, envCwd, true],
@@ -360,7 +363,7 @@ const policyCases = [
   ["cd <other> && ls not blocked", `cd ${repoTargetNoKey} && ls`, repoCwdRpl, false],
   ["cd <dir> && echo not blocked", `cd ${repoTargetNoKey} && echo done`, repoCwdRpl, false],
   ["cd <no-key> then git -C <literal key repo> push allowed (absolute -C)", `cd ${repoTargetNoKey} && git -C ${repoTargetRpl} push`, repoCwdNoKey, false],
-  ["normal push in current repo with key allowed", "git push origin feat/rpl-166-cwd", repoCwdRpl, false],
+  ["normal push in current repo with key allowed", "git push origin feat/RPL-166-cwd", repoCwdRpl, false],
   ["normal push with key via -C literal allowed", `git -C ${repoTargetRpl} push`, repoCwdNoKey, false],
   ["CMD=git; $CMD status not blocked (no push/pr)", "CMD=git; $CMD status", repoCwdRpl, false],
   ["echo $HOME && git status not blocked", "echo $HOME && git status", repoCwdRpl, false],
@@ -373,7 +376,7 @@ for (const [label, command, cwd, expectBlock] of policyCases) {
   let decision;
   try { decision = evaluatePreToolUse(event, realOptions); } catch (error) { policyFailures.push(`${label}: threw ${error.message}`); continue; }
   if (denied(decision) !== expectBlock) policyFailures.push(`${label}: expected ${expectBlock ? "deny" : "allow"}, got ${denied(decision) ? "deny" : "allow"}`);
-  else if (expectBlock && !/\(RPL-166\)/u.test(decision.hookSpecificOutput.permissionDecisionReason)) policyFailures.push(`${label}: deny reason lacks RPL-166 explanation`);
+  else if (expectBlock && !/\(RPL-(166|392)\)/u.test(decision.hookSpecificOutput.permissionDecisionReason)) policyFailures.push(`${label}: deny reason lacks RPL-166 explanation`);
 }
 assert.deepEqual(policyFailures, [], `RPL-166 6차 unknown-target policy cases:\n  ${policyFailures.join("\n  ")}`);
 
@@ -402,17 +405,17 @@ const unknownTargetForms = [
   ["source then push", "source ./env.sh && git push"],
   ["GIT_DIR from substitution", `GIT_DIR=$(echo ${bareNoKey}) git push`],
   ["git -C \"$REPO\"", 'git -C "$REPO" push origin feat/no-ticket'],
-  ["GIT_CONFIG_COUNT leading assignment", "GIT_CONFIG_COUNT=1 git push origin feat/rpl-166-cwd"],
+  ["GIT_CONFIG_COUNT leading assignment", "GIT_CONFIG_COUNT=1 git push origin feat/RPL-166-cwd"],
   ["RPL-303 gh api \"$P\" POST (path variable)", 'gh api "$P" -f title=t -f head=feat/no-ticket'],
   ["RPL-303 gh api -X \"$M\" pulls (method variable)", 'gh api -X "$M" repos/{owner}/{repo}/pulls -f title=t'],
   ["RPL-303 $GH api pulls (program variable)", "$GH api repos/{owner}/{repo}/pulls -f title=t"],
-  ["RPL-310 graphql literal head with key (still unverifiable)", `gh api graphql -f query='${gqlLiteral("feat/rpl-310-x")}'`],
+  ["RPL-310 graphql literal head with key (still unverifiable)", `gh api graphql -f query='${gqlLiteral("feat/RPL-310-x")}'`],
   ["RPL-310 graphql literal head without key", `gh api graphql -f query='${gqlLiteral("feat/x")}'`],
-  ["RPL-310 graphql -F query literal", `gh api graphql -F query='${gqlLiteral("feat/rpl-310-x")}'`],
+  ["RPL-310 graphql -F query literal", `gh api graphql -F query='${gqlLiteral("feat/RPL-310-x")}'`],
   ["RPL-310 graphql --raw-field query literal", `gh api graphql --raw-field query='${gqlLiteral("feat/x")}'`],
-  ["RPL-310 graphql variable head", `gh api graphql -f query='${gqlVariable}' -F branch=feat/rpl-310-x`],
+  ["RPL-310 graphql variable head", `gh api graphql -f query='${gqlVariable}' -F branch=feat/RPL-310-x`],
   ["RPL-310 graphql createPullRequest without head", "gh api graphql -f query='mutation { createPullRequest(input: {title: \"t\"}) { clientMutationId } }'"],
-  ["RPL-310 graphql full URL", `gh api https://api.github.com/graphql -f query='${gqlLiteral("feat/rpl-310-x")}'`],
+  ["RPL-310 graphql full URL", `gh api https://api.github.com/graphql -f query='${gqlLiteral("feat/RPL-310-x")}'`],
   ["RPL-310 graphql GHES /api/graphql URL", `gh api https://ghe.example.com/api/graphql -f query='${gqlLiteral("feat/x")}'`],
   ["RPL-310 bash -c graphql", bashC],
   ["RPL-310 graphql query from @file", "gh api graphql -F query=@pr.graphql"],
@@ -431,7 +434,7 @@ const unknownFailures = [];
 const checkUnknown = (label, event, expectBlock) => {
   const decision = evaluatePreToolUse(event, realOptions);
   if (denied(decision) !== expectBlock) unknownFailures.push(`${label}: expected ${expectBlock ? "deny" : "allow"}, got ${denied(decision) ? "deny" : "allow"}`);
-  else if (expectBlock && !/\(RPL-166\)/u.test(decision.hookSpecificOutput.permissionDecisionReason)) unknownFailures.push(`${label}: deny reason lacks RPL-166 explanation`);
+  else if (expectBlock && !/\(RPL-(166|392)\)/u.test(decision.hookSpecificOutput.permissionDecisionReason)) unknownFailures.push(`${label}: deny reason lacks RPL-166 explanation`);
 };
 for (const [label, command, optedCwd = repoCwdNoKey, unoptedCwd = unoptedDefault] of unknownTargetForms) {
   checkUnknown(`[opted cwd] ${label}`, { tool_name: "Bash", tool_input: { command }, cwd: optedCwd }, true);
@@ -523,7 +526,7 @@ assert.match(evaluatePostToolUse(prPost(`echo ${prUrl(7)} && gh pr create --titl
 
 // RPL-166 review MAJOR 1 (PostToolUse): the key must come from this PR's own target. A key in another repository's
 // branch, named in the same command line, does not make this PR tracked.
-const mixedPost = { tool_name: "Bash", tool_input: { command: `git -C ${repoTargetUnopted} push origin feat/rpl-9-unopted && gh pr create --title t` }, cwd: prRepo, tool_response: { stdout: `${prUrl(230)}\n`, is_error: false } };
+const mixedPost = { tool_name: "Bash", tool_input: { command: `git -C ${repoTargetUnopted} push origin feat/RPL-9-unopted && gh pr create --title t` }, cwd: prRepo, tool_response: { stdout: `${prUrl(230)}\n`, is_error: false } };
 const mixedCtx = evaluatePostToolUse(mixedPost, noRplBranch).additionalContext;
 assert.ok(!/ — RPL-\d+ Jira/u.test(mixedCtx), `key of another repo must not be recorded for this PR: ${mixedCtx}`);
 assert.match(mixedCtx, /연결된 RPL 키를 찾지 못했습니다/u, "PR without its own key is reported");
@@ -531,7 +534,7 @@ assert.match(mixedCtx, /연결된 RPL 키를 찾지 못했습니다/u, "PR witho
 // RPL-166 review MAJOR 2: the PR URL must belong to this call's resolved target repository (gh -R, else cwd origin).
 // Otherwise the URL is not recorded and the user is told why.
 const ghPost = (command, cwd, stdout) => ({ tool_name: "Bash", tool_input: { command }, cwd, tool_response: { stdout, is_error: false } });
-const keyedOptions = { optedIn: true, branch: "feat/rpl-166-pr" };
+const keyedOptions = { optedIn: true, branch: "feat/RPL-166-pr" };
 const recorded = (event) => /PR 링크 확인됨: \S+ — RPL-\d+/u.test(evaluatePostToolUse(event, keyedOptions)?.additionalContext ?? "");
 assert.ok(!recorded(ghPost("gh -R other/fork pr create --title RPL-166", prRepo, `${prUrl(230)}\n`)), "URL of a repo other than gh -R target is not recorded");
 assert.ok(!recorded(ghPost("gh pr create --title RPL-166", prRepo, "https://github.com/other/fork/pull/5\n")), "URL of a repo other than cwd origin is not recorded");
@@ -611,18 +614,18 @@ gitIn(crossCwd, "remote", "add", "origin", "https://github.com/acme-labs/cwd-8.g
 expectDeny("[M1b] gh -R opted-in repo from non-opted cwd (no key) denied", inRepo(crossCwd, "gh -R acme-labs/target-8 pr create --title t --body b"));
 expectAllow("[M1b control] gh -R non-opted repo from non-opted cwd allowed", inRepo(crossCwd, "gh -R acme-labs/plain-8 pr create --title t --body b"));
 expectAllow("[M1b control] gh -R opted-in repo with key in command allowed", inRepo(crossCwd, "gh -R acme-labs/target-8 pr create --title 'RPL-166 x' --body b"));
-expectAllow("[M1b control] gh -R opted-in repo with keyed --head allowed", inRepo(crossCwd, "gh -R acme-labs/target-8 pr create --head feat/rpl-166-x --title t --body b"));
+expectAllow("[M1b control] gh -R opted-in repo with keyed --head allowed", inRepo(crossCwd, "gh -R acme-labs/target-8 pr create --head feat/RPL-166-x --title t --body b"));
 
 // MAJOR 1c: `--all` / `--mirror` push every local branch, and each pushed ref is judged on its own.
-const mixedRepo = makeRepo("push-all-mixed-8", "feat/rpl-166-main");
+const mixedRepo = makeRepo("push-all-mixed-8", "feat/RPL-166-main");
 gitIn(mixedRepo, "branch", "feat/no-ticket-x");
-const keyedRepo = makeRepo("push-all-keyed-8", "feat/rpl-166-a");
-gitIn(keyedRepo, "branch", "feat/rpl-9-b");
+const keyedRepo = makeRepo("push-all-keyed-8", "feat/RPL-166-a");
+gitIn(keyedRepo, "branch", "feat/RPL-9-b");
 expectDeny("[M1c] git push origin --all with a keyless branch denied (cwd keyed)", inRepo(repoCwdRpl, `git -C ${mixedRepo} push origin --all`));
 expectDeny("[M1c] git push --mirror with a keyless branch denied (cwd keyed)", inRepo(repoCwdRpl, `git -C ${mixedRepo} push --mirror origin`));
-expectDeny("[M1c] multiple refspecs: keyless second branch denied even with command key", inRepo(repoCwdRpl, `git -C ${mixedRepo} push origin feat/rpl-166-main feat/no-ticket-x # RPL-166`));
+expectDeny("[M1c] multiple refspecs: keyless second branch denied even with command key", inRepo(repoCwdRpl, `git -C ${mixedRepo} push origin feat/RPL-166-main feat/no-ticket-x # RPL-166`));
 expectAllow("[M1c control] push --all with every branch keyed allowed", inRepo(repoCwdNoKey, `git -C ${keyedRepo} push origin --all`));
-expectAllow("[M1c control] single keyed branch allowed", inRepo(repoCwdNoKey, `git -C ${mixedRepo} push origin feat/rpl-166-main`));
+expectAllow("[M1c control] single keyed branch allowed", inRepo(repoCwdNoKey, `git -C ${mixedRepo} push origin feat/RPL-166-main`));
 
 // MAJOR 2a: required Jira fields must carry a value; an empty option id or empty Description value is not satisfied.
 const jiraWith = (patch) => ({ tool_name: CREATE_JIRA_TOOL, tool_input: { ...goodJira.tool_input, ...patch } });
@@ -719,7 +722,7 @@ assert.deepEqual(elevenFailures, [], `RPL-166 11th review repros:\n  ${elevenFai
 // RPL-311: cloud sessions check the PR title for an RPL key (the platform forces `claude/*` branch names).
 const cloudUnmarked = { branch: "claude/affectionate-darwin-abc", optedIn: false, cloud: true };
 const cloudMarked = { ...cloudUnmarked, optedIn: true };
-const localKeyBranch = { branch: "feat/rpl-311-x", optedIn: true, cloud: false };
+const localKeyBranch = { branch: "feat/RPL-311-x", optedIn: true, cloud: false };
 const restPulls = fields => `gh api repos/ranikun-labs/oh-my-ai/pulls ${fields}`;
 const cloudCases = [
   // label, command, options, expectBlock
@@ -773,7 +776,7 @@ const cloudCases = [
   ["[cloud] git push on claude/* branch keeps marker rule (marker)", "git push -u origin claude/x", cloudMarked, true],
   ["[cloud] unrelated command allowed", "git status", cloudUnmarked, false],
   ["[local] keyless branch push blocked", "git push -u origin feat/x", { branch: "feat/x", optedIn: true, cloud: false }, true],
-  ["[local] pr create keyless title allowed when head branch has key", 'gh pr create --title "x" --head feat/rpl-311-x', localKeyBranch, false],
+  ["[local] pr create keyless title allowed when head branch has key", 'gh pr create --title "x" --head feat/RPL-311-x', localKeyBranch, false],
   ["[local] pr create keyless everything blocked", 'gh pr create --title "x"', { branch: "feat/x", optedIn: true, cloud: false }, true],
   ["[local] not opted in stays silent (even keyless title)", 'gh pr create --title "x"', { branch: "claude/x", optedIn: false, cloud: false }, false],
   ["[local] REST pulls keyless head blocked", restPulls("-f title=x -f head=claude/x"), { branch: "claude/x", optedIn: true, cloud: false }, true],
@@ -831,7 +834,7 @@ assert.equal(denied(withEnv("true", () => evaluatePreToolUse(bash('gh pr create 
     if (denied(decision)) rpl371.push(`${label}: expected allow, got deny: ${JSON.stringify(decision)}`);
   };
   const r371Cwd = makeRepo("rpl371-cwd", "feat/no-ticket");
-  const r371CwdKeyed = makeRepo("rpl371-cwd-keyed", "feat/rpl-371-cwd");
+  const r371CwdKeyed = makeRepo("rpl371-cwd-keyed", "feat/RPL-371-cwd");
   const r371Target = makeRepo("rpl371-target", "feat/no-ticket");
   const inR = (cwd, command) => ({ tool_name: "Bash", tool_input: { command }, cwd });
   // 1) commit message only
@@ -860,20 +863,49 @@ assert.equal(denied(withEnv("true", () => evaluatePreToolUse(bash('gh pr create 
   denyCase("[RPL-371 6] --base and --milestone consume --title=RPL-1", inR(r371Cwd, "gh pr create --title t --body b --base master --milestone --title=RPL-1"));
   denyCase("[RPL-371 6] short -l consumes --body=RPL-1 (control, already denied)", inR(r371Cwd, "gh pr create --title t --body b -l --body=RPL-1"));
   // Controls: the legitimate positions keep passing.
-  allowCase("[RPL-371 ctl] --body-file - then --body key allowed", inR(r371Cwd, "gh pr create --title t --body-file - --body 'RPL-1'"));
-  allowCase("[RPL-371 ctl] --title with key and --body-file - allowed", inR(r371Cwd, "gh pr create --title 'RPL-1 x' --body-file - --label x"));
-  allowCase("[RPL-371 ctl] --title=RPL-1 form allowed", inR(r371Cwd, "gh pr create --title=RPL-1 --body b"));
-  allowCase("[RPL-371 ctl] -tRPL-1 cluster allowed", inR(r371Cwd, "gh pr create -tRPL-1 -b b"));
-  allowCase("[RPL-371 ctl] key in pushed branch name allowed", inR(r371Cwd, "git push origin feat/rpl-371-x"));
-  allowCase("[RPL-371 ctl] key in gh pr create --title allowed", inR(r371Cwd, "gh pr create --title 'RPL-1 x' --body b"));
-  allowCase("[RPL-371 ctl] key in gh pr create --body allowed", inR(r371Cwd, "gh pr create --title t --body 'Jira: RPL-1'"));
-  allowCase("[RPL-371 ctl] key in gh pr create -b allowed", inR(r371Cwd, "gh pr create --title t -b 'RPL-7'"));
-  allowCase("[RPL-371 ctl] key in gh pr create --body=value allowed", inR(r371Cwd, "gh pr create --title t --body=RPL-7"));
-  allowCase("[RPL-371 ctl] key in REST pulls body field allowed", inR(r371Cwd, "gh api repos/{owner}/{repo}/pulls -f title=t -f body='RPL-1' -f head=feat/x"));
-  allowCase("[RPL-371 ctl] key in REST pulls title field allowed", inR(r371Cwd, "gh api repos/{owner}/{repo}/pulls -f 'title=RPL-303 guard' -f head=feat/x -f base=master"));
+  denyCase("[RPL-371 ctl] --body-file - then --body key denied by naming (RPL-392)", inR(r371Cwd, "gh pr create --title t --body-file - --body 'RPL-1'"));
+  denyCase("[RPL-371 ctl] --title with key and --body-file - denied by naming (RPL-392)", inR(r371Cwd, "gh pr create --title 'RPL-1 x' --body-file - --label x"));
+  denyCase("[RPL-371 ctl] --title=RPL-1 form denied by naming (RPL-392)", inR(r371Cwd, "gh pr create --title=RPL-1 --body b"));
+  denyCase("[RPL-371 ctl] -tRPL-1 cluster denied by naming (RPL-392)", inR(r371Cwd, "gh pr create -tRPL-1 -b b"));
+  allowCase("[RPL-371 ctl] key in pushed branch name allowed", inR(r371Cwd, "git push origin feat/RPL-371-x"));
+  denyCase("[RPL-371 ctl] key in gh pr create --title denied by naming (RPL-392)", inR(r371Cwd, "gh pr create --title 'RPL-1 x' --body b"));
+  denyCase("[RPL-371 ctl] key in gh pr create --body denied by naming (RPL-392)", inR(r371Cwd, "gh pr create --title t --body 'Jira: RPL-1'"));
+  denyCase("[RPL-371 ctl] key in gh pr create -b denied by naming (RPL-392)", inR(r371Cwd, "gh pr create --title t -b 'RPL-7'"));
+  denyCase("[RPL-371 ctl] key in gh pr create --body=value denied by naming (RPL-392)", inR(r371Cwd, "gh pr create --title t --body=RPL-7"));
+  denyCase("[RPL-371 ctl] key in REST pulls body field denied by naming (RPL-392)", inR(r371Cwd, "gh api repos/{owner}/{repo}/pulls -f title=t -f body='RPL-1' -f head=feat/x"));
+  denyCase("[RPL-371 ctl] key in REST pulls title field denied by naming (RPL-392)", inR(r371Cwd, "gh api repos/{owner}/{repo}/pulls -f 'title=RPL-303 guard' -f head=feat/x -f base=master"));
   allowCase("[RPL-371 ctl] keyed cwd branch with keyless title/body PR allowed", inR(r371CwdKeyed, "gh pr create --title t --body b"));
-  allowCase("[RPL-371 ctl] PR title key clears its own call in a chained command", inR(r371Cwd, "git commit -m 'x' && gh pr create --title 'RPL-1 x' --body b"));
+  denyCase("[RPL-371 ctl] PR title key clears its own call (naming still denies) in a chained command", inR(r371Cwd, "git commit -m 'x' && gh pr create --title 'RPL-1 x' --body b"));
   if (rpl371.length) assert.fail(`RPL-371 bypass cases:\n  ${rpl371.join("\n  ")}`);
 }
 
+
+// RPL-392: branch-name rule. Names are judged by the pure verdict, then through the PreToolUse path (new branch and PR create).
+const nameFixtures = [
+  ["feat/RPL-1-a", "pass"], ["fix/RPL-22-a-b", "pass"], ["dev", "pass"], ["main", "pass"], ["master", "pass"], ["develop", "pass"],
+  ["claude/foo", "warn"],
+  ["RPL-387-x", "deny"], ["feature/RPL-1-a", "deny"], ["feat/rpl-1-a", "deny"], ["feat/RPL-1-A_b", "deny"], ["review/x", "deny"],
+];
+const nameFailures = [];
+for (const [name, expected] of nameFixtures) {
+  const verdict = branchNameVerdict(name);
+  const actual = verdict === null ? "pass" : verdict.warn ? "warn" : "deny";
+  if (actual !== expected) nameFailures.push(`${name}: expected ${expected}, got ${actual}`);
+}
+// PreToolUse: a non-matching new branch is denied on push and PR create; a claude/ branch only gets a systemMessage warning.
+const namePathCases = [
+  ["push of keyless-name new branch denied", bash("git push -u origin feat/x"), { branch: "feat/RPL-166-ok", optedIn: true }, "deny"],
+  ["PR create from review/x denied", bash("gh pr create --title 'RPL-392 t' --body b --head review/x"), { branch: "review/x", optedIn: true }, "deny"],
+  ["claude/ PR create warns, not denied (cloud)", bash("gh pr create --title 'RPL-392 t' --body b"), { branch: "claude/foo", optedIn: true, cloud: true }, "warn"],
+  ["compliant PR create passes", bash("gh pr create --title 'RPL-392 t' --body b"), { branch: "feat/RPL-392-x", optedIn: true, cloud: false }, "pass"],
+  ["not opted in and not cloud: name rule silent", bash("gh pr create --title 'RPL-392 t' --body b"), { branch: "review/x", optedIn: false, cloud: false }, "pass"],
+];
+for (const [label, event, options, expected] of namePathCases) {
+  const decision = evaluatePreToolUse(event, options);
+  const actual = denied(decision) ? "deny" : decision?.systemMessage ? "warn" : "pass";
+  if (actual !== expected) nameFailures.push(`${label}: expected ${expected}, got ${actual} ${JSON.stringify(decision)}`);
+}
+if (nameFailures.length) {
+  throw new Error(`RPL-392 branch-name cases:\n  ${nameFailures.join("\n  ")}`);
+}
 console.log(`passed: Jira tracking guard (${cases.length} PreToolUse cases, ${cloudCases.length} cloud-title cases, PostToolUse PR advisory, CLI hook path)`);
