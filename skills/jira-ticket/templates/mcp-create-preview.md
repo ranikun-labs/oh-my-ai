@@ -28,6 +28,18 @@
 All Target values except Technical Labels are minimum Create input. Missing,
 whitespace-only, or `Not Verifiable` values stop with `Mutation: 0`.
 
+## Ticket Card (optional, RPL-198)
+
+Format source: `docs/harness/communication-spec.md` §4. Provide all four or none.
+
+- one_line (💡 한 줄):
+- when_done (✨ 끝나면):
+- now (🚦 지금):
+- owner_todo (🙋 Owner 할 일):
+
+Description order: card, then the metadata header, then the reading body, then
+the 14 Contract fields below (machine contract, folded when a card is present).
+
 ## Ticket Contract
 
 ### Summary

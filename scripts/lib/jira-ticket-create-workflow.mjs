@@ -57,8 +57,13 @@ function missingCreateMetadata(contract, metadata) {
     ["Assignee", metadata?.assignee], ["Priority", metadata?.priority], ["Product", metadata?.product],
     ["Primary Repository", metadata?.repository], ["Area", metadata?.area],
   ];
+  // RPL-198: 10초 카드는 선택이다. 주면 4줄이 모두 유효해야 하고, 일부만 있으면 Create 전에 멈춘다.
+  if (metadata?.card != null) for (const key of CARD_KEYS) required.push([`Card.${key}`, metadata.card?.[key]]);
   return required.filter(([, value]) => !isValidJiraTicketWorkflowText(value)).map(([field]) => field);
 }
+
+const CARD_KEYS = ["one_line", "when_done", "now", "owner_todo"];
+const CARD_LABELS = { one_line: "💡 한 줄", when_done: "✨ 끝나면", now: "🚦 지금", owner_todo: "🙋 Owner 할 일" };
 
 // 하위 작업(work-assignment: 기존 상위 이슈 밑에 만든다)은 상위 이슈 키가 있어야 한다.
 const SUB_ISSUE_TYPES = new Set(["Sub-task", "Subtask", "하위 작업"]);
@@ -244,6 +249,8 @@ function previewPayload(state, search) {
     branch: state.metadata.branch ?? null,
     pr: state.metadata.pr ?? null,
     current_head: state.metadata.current_head ?? null,
+    // 카드는 승인된 Preview에 포함돼야 승인 뒤 바뀌지 않는다. 없으면 키 자체를 만들지 않아 기존 해시가 그대로다.
+    ...(state.metadata.card != null ? { card: Object.fromEntries(CARD_KEYS.map((key) => [key, state.metadata.card[key]])) } : {}),
     // 부모 이슈는 승인된 Preview에 포함돼야 승인 뒤 바뀌지 않는다. 없으면 키 자체를 만들지 않는다.
     ...(state.metadata.parent != null ? { parent: state.metadata.parent } : {}),
     ...(state.target_mode ? { target_create: state.metadata.target_create } : {}),
@@ -286,6 +293,8 @@ function claimLegacyConsumption(state, previewIdValue) {
   }
 }
 
+// 사람이 읽는 순서(RPL-198): 카드 -> 기계 머리말 -> 읽기용 본문 -> 14개 계약 필드(접기).
+// 카드(snapshot.card)가 없으면 기존 모양(머리말 + 14개 필드)을 그대로 쓴다. 형식 정본은 docs/harness/communication-spec.md 4장.
 function createDescription(snapshot) {
   const header = [
     `Product: ${snapshot.product}`, `Primary Repository: ${snapshot.primary_repository}`, `Area: ${snapshot.area}`,
@@ -293,7 +302,17 @@ function createDescription(snapshot) {
     `Branch: ${normalizedText(snapshot.branch) || "Not Verifiable"}`,
     `PR: ${snapshot.pr ?? "Not created"}`, `Current HEAD: ${snapshot.current_head ?? "Not Verifiable"}`,
   ];
-  return [...header, "", ...CONTRACT_FIELDS.map((field) => `## ${field}\n${snapshot.contract[field]}`)].join("\n");
+  const fields = CONTRACT_FIELDS.map((field) => `## ${field}\n${snapshot.contract[field]}`);
+  if (snapshot.card == null) return [...header, "", ...fields].join("\n");
+  const card = CARD_KEYS.map((key) => `> **${CARD_LABELS[key]}** · ${snapshot.card[key]}`);
+  const bullets = (text) => String(text).split("\n").map((line) => line.replace(/^\s*(?:[-*]|\d+[.)])\s+/, "").trim()).filter(Boolean);
+  const body = [
+    "### 왜 하나", snapshot.contract.Context, "",
+    "### 무엇을 하나", snapshot.contract.Goal, "", snapshot.contract["In Scope"], "",
+    "### 끝났다고 보는 기준", ...bullets(snapshot.contract["Acceptance Criteria"]).map((line) => `- [ ] ${line}`), "",
+    "### 관련 티켓", snapshot.contract.Dependencies,
+  ];
+  return [...card, "", ...header, "", ...body, "", "### 상세 배경", "<details><summary>티켓 계약 14개 필드</summary>", "", ...fields, "", "</details>"].join("\n");
 }
 
 function searchRequest(contract, metadata) {

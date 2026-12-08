@@ -75,6 +75,59 @@ for (const scenario of fixture.scenarios) {
 }
 
 
+// RPL-198: 맨 위 10초 카드. 순서는 카드 -> 기계 머리말 -> 읽기용 본문 -> 14개 계약 필드(접기)다.
+// FAIL→PASS: 카드 기능 추가 전에는 description이 항상 "Product:"로 시작하고 카드·체크 목록·접기가 없었다.
+{
+  const card = { one_line: "처음 보는 사람도 티켓 목적을 바로 안다", when_done: "티켓 맨 위에서 무엇·왜·지금을 읽는다", now: "⚪ 대기 · 구현 전", owner_todo: "지금은 없음" };
+  const run = async (metadataOverrides) => {
+    let seen = null; let creates = 0; let searches = 0;
+    const adapter = createFakeJiraMcpAdapter({
+      runtime: "codex", capabilities: readyCapabilities, runtime_evidence: { jira_site_origin: "https://jira.example" },
+      search: () => { searches += 1; return { status: "none" }; },
+      create: (request) => { creates += 1; seen = request; return { kind: "created", key: "RPL-22", url: "https://jira.example/browse/RPL-22", project: "RPL", summary: "MCP-backed Jira Create Workflow" }; },
+    });
+    const report = await runJiraTicketCreateWorkflow({ adapter, contract: { ...contract, "Acceptance Criteria": "- 첫째 기준\n2. 둘째 기준" }, metadata: { ...metadata, ...metadataOverrides }, approval: { status: "approved", current: true } });
+    return { seen, creates, searches, report };
+  };
+  const withCard = await run({ card });
+  assert.equal(withCard.creates, 1, "카드가 있어도 Create는 정확히 1회");
+  const d = withCard.seen.description;
+  const at = (text) => { const i = d.indexOf(text); assert.ok(i >= 0, `description must contain: ${text}`); return i; };
+  const order = ["> **💡 한 줄** · " + card.one_line, "> **✨ 끝나면** · ", "> **🚦 지금** · ", "> **🙋 Owner 할 일** · ", "Product: Dev Harness", "Current HEAD:", "### 왜 하나", "### 무엇을 하나", "### 끝났다고 보는 기준", "- [ ] 첫째 기준", "- [ ] 둘째 기준", "### 관련 티켓", "### 상세 배경", "<details>", "## Summary"].map(at);
+  assert.deepEqual(order, [...order].sort((a, b) => a - b), "카드 -> 머리말 -> 본문 -> 접힌 계약 필드 순서");
+  assert.ok(d.startsWith("> **💡 한 줄**"), "카드가 맨 위");
+  for (const field of CONTRACT_FIELDS) assert.ok(d.includes(`## ${field}\n`), `14개 계약 필드 보존: ${field}`);
+  // 카드는 승인 Preview에 묶인다: 카드 내용이 다르면 preview_id도 다르다(승인 뒤 변경 불가).
+  // attempt_id가 해시에 섞이므로 시도와 무관한 payload 본문(attempt_id 제외)으로 비교한다.
+  const previewFor = (c) => { const st = beginJiraTicketCreateWorkflow({ runtime: "codex", contract, metadata: { ...metadata, ...(c ? { card: c } : {}) }, capabilities: readyCapabilities, runtime_evidence: { jira_site_origin: "https://jira.example" } }).state; const { attempt_id, ...rest } = jiraWorkflow.previewPayload(st, { status: "none" }); return JSON.stringify(rest); };
+  assert.notEqual(previewFor(card), previewFor({ ...card, now: "🟢 진행 중" }), "카드 변경은 Preview 해시를 바꾼다");
+  assert.notEqual(previewFor(card), previewFor(null), "카드 유무는 Preview 해시를 바꾼다");
+  // 카드가 일부만 있으면 Search·Create 전에 멈춘다.
+  const partial = await run({ card: { ...card, owner_todo: "  " } });
+  assert.equal(partial.creates, 0); assert.equal(partial.searches, 0);
+  // 카드 없는 기존 요청은 여전히 Product: 로 시작한다(회귀 없음).
+  const plain = await run({});
+  assert.equal(plain.creates, 1);
+  assert.ok(plain.seen.description.startsWith("Product: Dev Harness"), "카드 없으면 기존 모양 유지");
+  assert.ok(!plain.seen.description.includes("<details>"));
+  console.log("passed: ticket card Description order and gates");
+}
+
+// RPL-198: 스킬은 카드 형식 규칙을 복사하지 않고 정본(communication-spec 4장)만 가리킨다. Before/After는 서로 다른 유형 4건 이상.
+{
+  const skill = fs.readFileSync(new URL("../skills/jira-ticket/SKILL.md", import.meta.url), "utf8");
+  assert.ok(skill.includes("docs/harness/communication-spec.md"), "SKILL.md must link the card source");
+  assert.ok(!skill.includes("### 왜 하나\n"), "SKILL.md must not copy the card template");
+  assert.ok(skill.includes("Do not put\n  the Jira key in the title"), "title rule: no Jira key");
+  const examples = fs.readFileSync(new URL("../skills/jira-ticket/templates/ticket-card-examples.md", import.meta.url), "utf8");
+  const types = new Set([...examples.matchAll(/^- Type: (\w[\w ]*)/gm)].map((m) => m[1].trim()));
+  assert.ok(types.size >= 4, `need 4+ distinct types, got ${[...types]}`);
+  assert.equal([...examples.matchAll(/^- Before title:/gm)].length, [...examples.matchAll(/^- After title:/gm)].length);
+  for (const [, title] of examples.matchAll(/^- After title: `([^`]+)`/gm)) assert.ok(!/RPL-\d+/.test(title), "no Jira key in title");
+  assert.ok(!/atlassian\.net\/browse/.test(examples), "examples must not point at real issues");
+  console.log("passed: skill links card source; before/after examples cover 4+ types");
+}
+
 // 부모 이슈(parent) 전달 회귀: 하위 작업을 만들 때 Create 요청에 parent 키가 실제로 실려야 한다.
 // 회귀 배경: createRequest가 parent를 버려 상위 이슈 밑이 아닌 고아 이슈가 생길 수 있었다.
 {

@@ -222,7 +222,17 @@ are canonicalized as a trimmed, deduplicated, lexically sorted set, so their
 order is not meaningful but an addition, removal, or value change is stale.
 Call `jira.create` exactly once with Project `RPL`, Issue Type,
 Summary, Description, Assignee, Priority, and needed technical Labels. No
-custom field is created. Description starts with:
+custom field is created. Description order (human-readable first, machine
+contract last; card format source is `docs/harness/communication-spec.md` §4,
+not copied here):
+
+1. Optional top card from `metadata.card` (`one_line`, `when_done`, `now`,
+   `owner_todo`). Provide all four or none; a partial card is a hard stop
+   before Search/Create. The card is part of the approved Preview Snapshot.
+2. The metadata header below, directly under the card (first lines when no card):
+3. Reading body (왜 하나 / 무엇을 하나 / 끝났다고 보는 기준 as `- [ ]` / 관련 티켓),
+   rearranged from the Contract fields, never new content.
+4. All 14 Contract fields under a final `### 상세 배경` section, in a `<details>` block when a card is present. Fold and checkbox are not required: if the tool flattens `<details>` or `- [ ]` (verified on this site via editJiraIssue html: expand becomes plain text, task list becomes bullets), the bottom `### 상세 배경` section and plain lists are the accepted fallback.
 
 ```text
 Product:
@@ -238,6 +248,29 @@ Current HEAD:
 Product, Repository, and Area remain Description facts; generic Labels do not
 replace them. Append all 14 Contract fields to the Description. Record the
 actual invocation only in Write Evidence.
+
+## E.0 Ticket writing rules (RPL-198)
+
+Card format and body order: `docs/harness/communication-spec.md` §4 (the only
+source; do not copy it here). Common Korean wording: `engineering-communication-ko`.
+This section holds only Jira-specific rules. Before/After examples:
+`templates/ticket-card-examples.md`.
+
+- **Title (Summary):** one sentence that shows the result or purpose and the
+  reason. No title made only of an internal step name or a file name. Do not put
+  the Jira key in the title (it does not exist yet); branch, commit, and PR
+  titles do carry the key. No character-count rule; existing titles are not
+  rewritten.
+- **Depth by type:** Task/Tech Debt: card + short reason + checklist. Feature:
+  add user-visible change and scope. Bug: add current vs expected behavior and
+  reproduction. Research: add the question and what decision the answer feeds.
+  High-risk (security, data, approval, production): add impact, rollback, and
+  Owner decision lines. Depth is more fields filled, never fewer of the 14.
+- **Linked documents:** link only URLs actually opened in this session and add a
+  one-line description. A link-only ticket whose scope cannot be understood from
+  the Jira text itself is not ready; unread URLs stay `Not Verifiable`.
+- Card and body rearrange Contract content; they change no gate: Preview,
+  approval, one Create, duplicate guard, and no automatic retry stay as written.
 
 ## E.1 G3 Target Create — optional, activation-gated
 
