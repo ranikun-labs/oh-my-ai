@@ -61,7 +61,18 @@ test("배포 후 검증: 401과 동시 실행 2", () => {
 });
 
 test("신뢰 정책: 정확한 environment subject와 StringEquals", () => {
-  assert.match(cf, /StringEquals:\n\s+token\.actions\.githubusercontent\.com:aud: sts\.amazonaws\.com\n\s+token\.actions\.githubusercontent\.com:sub: repo:ranikun-labs\/oh-my-ai:environment:lambda-pilot\n/);
+  assert.match(cf, /StringEquals:\n\s+token\.actions\.githubusercontent\.com:aud: sts\.amazonaws\.com\n\s+token\.actions\.githubusercontent\.com:sub: !Ref GitHubOidcSubject\n/);
+  const param = cf.match(/\n  GitHubOidcSubject:\n([\s\S]*?)\n  FunctionName:/);
+  assert.ok(param, "GitHubOidcSubject 파라미터");
+  assert.match(param[1], /Default: "repo:ranikun-labs@211108135\/oh-my-ai@1253020391:environment:lambda-pilot"\n/);
+  const ap = param[1].match(/AllowedPattern: "([^"]+)"/);
+  assert.ok(ap, "AllowedPattern");
+  assert.equal(ap[1], "^repo:[^:*?]+:environment:lambda-pilot$");
+  const re = new RegExp(ap[1]);
+  assert.ok(!re.test("repo:ranikun-labs@1/oh-my-ai@2:environment:lambda-pilot*"));
+  assert.ok(!re.test("repo:*:environment:lambda-pilot"));
+  assert.ok(!re.test("repo:a?b:environment:lambda-pilot"));
+  assert.ok(re.test("repo:ranikun-labs@211108135/oh-my-ai@1253020391:environment:lambda-pilot"));
   assert.doesNotMatch(cf, /StringLike/);
   assert.doesNotMatch(cf, /:sub:.*\*/);
   assert.match(cf, /ClientIdList:\n\s+- sts\.amazonaws\.com/);
