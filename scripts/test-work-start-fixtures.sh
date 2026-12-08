@@ -836,10 +836,22 @@ require_file "skills/handoff-prompt/SKILL.md"
 make_isolated_bin() {
   local bin_dir="$1"
   shift
-  local cmd resolved
+  local cmd resolved dir candidate
   mkdir -p "$bin_dir"
   for cmd in "$@"; do
-    resolved="$(command -v "$cmd" 2>/dev/null)" || continue
+    # 호스트의 PATH 앞쪽에는 설치된 훅·rm 가드 shim(예: ~/.claude/rm-guard/...)이 있을 수 있다.
+    # 그 shim을 샌드박스에 링크하면 테스트 도구가 가드 거부로 실패하므로 시스템 디렉터리를 먼저 본다.
+    resolved=""
+    for dir in /usr/bin /bin /usr/local/bin; do
+      candidate="$dir/$cmd"
+      if [ -x "$candidate" ]; then resolved="$candidate"; break; fi
+    done
+    if [ -z "$resolved" ]; then
+      resolved="$(command -v "$cmd" 2>/dev/null)" || continue
+      case "$resolved" in
+        */rm-guard/*|*/.claude/*|*/.codex/*) continue ;;
+      esac
+    fi
     ln -sf "$resolved" "$bin_dir/$cmd"
   done
 }

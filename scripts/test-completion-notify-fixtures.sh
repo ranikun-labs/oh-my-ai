@@ -97,15 +97,30 @@ seed_settings() {
   chmod 600 "$CODEX_DIR/config.toml" "$CLAUDE_DIR/settings.json"
 }
 
+pid_is_gone() {
+  local pid="$1" state=""
+  kill -0 "$pid" 2>/dev/null || return 0
+  # 종료됐지만 부모가 아직 회수하지 않은 좀비 프로세스는 종료된 것으로 본다.
+  if [ -r "/proc/$pid/stat" ]; then
+    state="$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null || true)"
+    [ "$state" = "Z" ] && return 0
+  fi
+  return 1
+}
+
 assert_dead_pids() {
-  local file="$1" label="$2"
+  local file="$1" label="$2" pid=""
   [ -f "$file" ] || return 0
-  sleep 1
   while IFS= read -r pid; do
     [ -n "$pid" ] || continue
-    if kill -0 "$pid" 2>/dev/null; then
-      fail "$label $pid is still alive"
-    fi
+    # 고정 sleep 대신 조건을 폴링한다. 느린 컨테이너에서도 종료를 기다릴 수 있도록 pid마다 최대 10초 대기한다.
+    local deadline=$((SECONDS + 10))
+    while ! pid_is_gone "$pid"; do
+      if [ "$SECONDS" -ge "$deadline" ]; then
+        fail "$label $pid is still alive"
+      fi
+      sleep 0.1
+    done
   done <"$file"
 }
 
