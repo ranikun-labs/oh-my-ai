@@ -45,6 +45,15 @@ export const APPROVAL_LEVELS = ["careful", "report", "delegate"];
 const DEFAULT_APPROVAL_LEVEL = "report";
 export const RUN_MODES = ["step", "goal"];
 const DEFAULT_RUN_MODE = "goal";
+// RPL-350: 기본값 묶음(preset). 문서(instructions/execution-policy.md "기본값 묶음")의 표와 같은 값이어야 한다(테스트가 대조).
+// 고정 Owner 확인 목록·보호 파일 규칙은 어떤 preset으로도 바뀌지 않는다. preset은 아래 3개 키의 기본값만 정한다.
+export const PRESET_NAMES = ["careful", "standard", "delegate"];
+const DEFAULT_PRESET = "standard";
+export const PRESETS = {
+  careful: { HARNESS_EXECUTION_MODE: "patch-with-approval", HARNESS_APPROVAL_LEVEL: "careful", HARNESS_RUN_MODE: "step" },
+  standard: { HARNESS_EXECUTION_MODE: "patch-with-approval", HARNESS_APPROVAL_LEVEL: "report", HARNESS_RUN_MODE: "goal" },
+  delegate: { HARNESS_EXECUTION_MODE: "auto-apply", HARNESS_APPROVAL_LEVEL: "delegate", HARNESS_RUN_MODE: "goal" },
+};
 const GENERATED_FILES = ["CLAUDE.md", "claude/CLAUDE.md", "AGENTS.md", "MINE.md", "skills/skill-index.json"];
 
 // ---------- entry ----------
@@ -317,6 +326,37 @@ function instructionDrift(repoRoot) {
   }
 }
 
+// 결정 순서: 환경 변수 > 프로필 줄 > 기본값. 알 수 없는 값은 standard 로 두고 invalid 로 표시한다.
+export function harnessPreset(repoRoot, env) {
+  let raw = null;
+  let source = "default";
+  if (env.HARNESS_PRESET) {
+    raw = env.HARNESS_PRESET;
+    source = "env";
+  } else if (env.HARNESS_PROFILE) {
+    const file = path.join(repoRoot, "profiles", "local", env.HARNESS_PROFILE, "PROFILE.md");
+    try {
+      const m = fs.readFileSync(file, "utf8").match(/^[ \t]*HARNESS_PRESET=([\w-]+)/m);
+      if (m) {
+        raw = m[1];
+        source = "profile";
+      }
+    } catch {
+      // 프로필 파일이 없으면 기본값
+    }
+  }
+  if (raw === null) return { value: DEFAULT_PRESET, source };
+  if (PRESET_NAMES.includes(raw)) return { value: raw, source };
+  return { value: DEFAULT_PRESET, source: "default", invalid: raw };
+}
+
+// 개별 키가 없을 때의 값: 유효한 preset 이 명시돼 있으면 그 값(source=preset), 아니면 기본값.
+function presetFallback(repoRoot, env, key, dflt) {
+  const preset = harnessPreset(repoRoot, env);
+  if (preset.source === "default") return { value: dflt, source: "default" };
+  return { value: PRESETS[preset.value][key], source: "preset" };
+}
+
 function executionMode(repoRoot, env) {
   if (env.HARNESS_EXECUTION_MODE) return { value: env.HARNESS_EXECUTION_MODE, source: "env" };
   if (env.HARNESS_PROFILE) {
@@ -328,7 +368,7 @@ function executionMode(repoRoot, env) {
       // 프로필 파일이 없으면 기본값
     }
   }
-  return { value: "patch-with-approval", source: "default" };
+  return presetFallback(repoRoot, env, "HARNESS_EXECUTION_MODE", "patch-with-approval");
 }
 
 // 알 수 없는 값은 report 로 취급하고 invalid 로 표시한다. delegate 로 올리지 않는다.
@@ -350,7 +390,7 @@ export function approvalLevel(repoRoot, env) {
       // 프로필 파일이 없으면 기본값
     }
   }
-  if (raw === null) return { value: DEFAULT_APPROVAL_LEVEL, source };
+  if (raw === null) return presetFallback(repoRoot, env, "HARNESS_APPROVAL_LEVEL", DEFAULT_APPROVAL_LEVEL);
   if (APPROVAL_LEVELS.includes(raw)) return { value: raw, source };
   return { value: DEFAULT_APPROVAL_LEVEL, source, invalid: raw };
 }
@@ -374,7 +414,7 @@ export function runMode(repoRoot, env) {
       // 프로필 파일이 없으면 기본값
     }
   }
-  if (raw === null) return { value: DEFAULT_RUN_MODE, source };
+  if (raw === null) return presetFallback(repoRoot, env, "HARNESS_RUN_MODE", DEFAULT_RUN_MODE);
   if (RUN_MODES.includes(raw)) return { value: raw, source };
   return { value: "step", source, invalid: raw };
 }
@@ -513,6 +553,7 @@ function collectStatus(repoRoot, env) {
   const mode = executionMode(repoRoot, env);
   const approval = approvalLevel(repoRoot, env);
   const run = runMode(repoRoot, env);
+  const preset = harnessPreset(repoRoot, env);
   const hooks = hookReport(repoRoot, env);
   const config = safeConfig(env);
   const index = discoveryIndex(repoRoot);
@@ -567,6 +608,9 @@ function collectStatus(repoRoot, env) {
 
   if (run.invalid !== undefined) add("WARN", "policy", `알 수 없는 진행 방식: ${run.invalid} → ${run.value} 로 취급`);
   else add("OK", "policy", `run_mode=${run.value} (${run.source})`);
+
+  if (preset.invalid !== undefined) add("WARN", "policy", `알 수 없는 기본값 묶음: ${preset.invalid} → ${preset.value} 로 취급`);
+  else add("OK", "policy", `preset=${preset.value} (${preset.source})`);
 
   if (config.error) add("FAIL", "config", config.error);
   else add("OK", "config", `update.policy=${config.values["update.policy"]} context.inject=${config.values["context.inject"]}`);
@@ -650,6 +694,7 @@ function collectStatus(repoRoot, env) {
     execution_mode: mode,
     approval_level: approval,
     run_mode: run,
+    preset,
     runtimes,
     core_skills: core,
     hooks,
@@ -706,6 +751,7 @@ function cmdStatus(repoRoot, env, args, { out }) {
     `  policy        execution=${s.execution_mode.value} (${s.execution_mode.source})`,
     `  policy        approval=${s.approval_level.value} (${s.approval_level.source})${s.approval_level.invalid !== undefined ? ` [알 수 없는 값 ${s.approval_level.invalid} → report]` : ""}`,
     `  policy        run_mode=${s.run_mode.value} (${s.run_mode.source})${s.run_mode.invalid !== undefined ? ` [알 수 없는 값 ${s.run_mode.invalid} → step]` : ""}`,
+    `  policy        preset=${s.preset.value} (${s.preset.source})${s.preset.invalid !== undefined ? ` [알 수 없는 값 ${s.preset.invalid} → ${s.preset.value}]` : ""}`,
     `  runtimes      ${runtimeLine}`,
     `  core skills   ${coreLine} (ready/total)`,
     `  hooks         ${hookLine} (configured/enabled)`,
@@ -744,6 +790,17 @@ const FIX_HINTS = [
   [/incomplete/, "incomplete: 구성 요소가 덜 연결되었습니다. `ohmyai install --apply`를 다시 실행하세요."],
 ];
 
+// RPL-350: 설정 4개의 현재 값과 출처. 알 수 없는 값은 취급된 값과 함께 경고로 붙인다.
+function policyLines(repoRoot, env) {
+  const rows = [
+    ["HARNESS_PRESET", harnessPreset(repoRoot, env)],
+    ["HARNESS_EXECUTION_MODE", executionMode(repoRoot, env)],
+    ["HARNESS_APPROVAL_LEVEL", approvalLevel(repoRoot, env)],
+    ["HARNESS_RUN_MODE", runMode(repoRoot, env)],
+  ];
+  return rows.map(([key, r]) => `  ${key}=${r.value} (${r.source})${r.invalid !== undefined ? ` [알 수 없는 값 ${r.invalid} → ${r.value}]` : ""}`);
+}
+
 function cmdDoctor(repoRoot, env, args, { out, err }) {
   const strict = args.includes("--strict");
   if (args.some(a => a !== "--strict")) {
@@ -774,6 +831,9 @@ function cmdDoctor(repoRoot, env, args, { out, err }) {
     out("");
     out(bootstrapHint(localBin));
   }
+  out("");
+  out("=== policy (값 / 출처: env | profile | preset | default) ===");
+  for (const line of policyLines(repoRoot, env)) out(line);
   const failed = (first.status !== 0) || (second.status !== 0);
   out("");
   out(`doctor exit: setup --doctor=${first.status}, --doctor-dev-main-flow=${second.status}${strict ? " (strict)" : ""}`);

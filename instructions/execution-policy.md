@@ -2,9 +2,41 @@
 
 파일을 직접 수정할지 여부는 사용자별 `execution mode`로 제어한다. shared harness는 특정 사용자의 코드 작성 방식을 강제하지 않는다.
 
+## 설정 목록 (카탈로그)
+
+사람마다 바꿀 수 있는 설정을 한곳에 모은 요약표다. 상세는 아래 각 절에 둔다. **새 설정을 추가하면 이 표에 한 줄을 추가하는 것이 규칙이다.** 표는 요약이고 절이 상세다.
+
+| 키 | 값 (기본값) | 효과 | 바꾸는 법 |
+|---|---|---|---|
+| `HARNESS_PRESET` | `careful` \| `standard` \| `delegate` (`standard`) | 아래 3개 설정의 기본값을 한 번에 고르는 묶음 | 환경 변수 또는 프로필 줄 |
+| `HARNESS_EXECUTION_MODE` | `suggest-only` \| `patch-with-approval` \| `auto-apply` (`patch-with-approval`) | AI가 파일을 직접 고칠지, 승인 후 고칠지, 제안만 할지 | 환경 변수 또는 프로필 줄 |
+| `HARNESS_APPROVAL_LEVEL` | `careful` \| `report` \| `delegate` (`report`) | 어디까지 Owner에게 묻고 어디부터 보고만 할지 | 환경 변수 또는 프로필 줄 |
+| `HARNESS_RUN_MODE` | `goal` \| `step` (`goal`) | 끝까지 구현하고 검수는 마지막에 한 번 받을지, 작업 단위로 검수·확인할지 | 환경 변수 또는 프로필 줄 |
+
+- 환경 변수는 셸에서 `HARNESS_RUN_MODE=step` 식으로 지정한다. 프로필 줄은 `profiles/local/<profile>/PROFILE.md`에 같은 형식으로 적고 `HARNESS_PROFILE=<profile>`을 지정한다.
+- 현재 값과 출처(env | profile | preset | default)는 `ohmyai status`와 `ohmyai doctor`로 본다.
+- 결정 순서는 모든 키가 같다. 개별 키(환경 변수 > 프로필 줄) > 기본값 묶음(`HARNESS_PRESET`) > 기본값.
+
+## 기본값 묶음 (Preset)
+
+`HARNESS_PRESET`은 위 3개 설정의 기본값을 한 번에 정하는 묶음이다 (RPL-350). 값은 `careful` | `standard` | `delegate`, 기본값은 `standard`다. `standard`는 묶음을 쓰지 않을 때의 기본값과 같다.
+
+| 묶음 | HARNESS_EXECUTION_MODE | HARNESS_APPROVAL_LEVEL | HARNESS_RUN_MODE |
+|---|---|---|---|
+| careful (꼼꼼) | patch-with-approval | careful | step |
+| standard (기본) | patch-with-approval | report | goal |
+| delegate (위임) | auto-apply | delegate | goal |
+
+- `careful`의 실행 모드가 `suggest-only`가 아닌 이유: 묶음은 "자주 묻는" 쪽이지 "AI가 파일을 못 고치는" 쪽이 아니다. 파일을 아예 고치지 않게 하려면 `HARNESS_EXECUTION_MODE=suggest-only`를 따로 지정한다.
+- 개별 키를 지정하면 묶음보다 우선한다. 예: `HARNESS_PRESET=delegate`와 `HARNESS_RUN_MODE=step`을 함께 쓰면 진행 방식은 `step`이고 나머지는 `delegate` 묶음 값이다.
+- **어떤 묶음도 아래 승인 레벨 절의 고정 Owner 확인 목록, 보호 규칙 파일 규칙, 독립 검수 필수 규칙을 완화하지 않는다.** 묶음은 위 3개 키의 기본값만 정한다. 테스트(`scripts/test-approval-level.mjs`)가 이 사실과 표의 값이 코드(`PRESETS`)와 같음을 고정한다.
+- 알 수 없는 값은 `standard`로 취급하고 `ohmyai status`·`doctor`가 경고한다. 알 수 없는 값을 `delegate`로 올리지 않는다.
+- 묶음 결정 순서: 환경 변수 `HARNESS_PRESET` > 프로필의 `HARNESS_PRESET=<값>` 줄 > 기본값 `standard`.
+- 변경 금지: AI는 이 값을 바꾸지 않는다. 승인 레벨 가드(`scripts/lib/approval-level-guard.mjs`)가 `HARNESS_PRESET` 대입도 같은 방식으로 거부하고 읽기·검색은 허용한다. 이 훅도 advisory이며 보안 경계가 아니다.
+
 ## 기본값
 
-shared 기본값은 `patch-with-approval`이다.
+shared 기본값은 `patch-with-approval`이다. (`HARNESS_PRESET`을 쓰면 묶음의 값이 이 기본값을 대신한다. 위 "기본값 묶음" 참고.)
 
 ## 모드
 
@@ -29,6 +61,7 @@ shared 기본값은 `patch-with-approval`이다.
 - 환경 변수: `HARNESS_EXECUTION_MODE=suggest-only|patch-with-approval|auto-apply`
 - profile 문서: `profiles/local/<profile>/PROFILE.md` 또는 레포 밖 private profile
 - 명시적 사용자 지시가 있으면 해당 지시가 우선한다.
+- 결정 순서: 환경 변수 > 프로필 줄 > `HARNESS_PRESET` 묶음 값 > 기본값.
 
 ## 승인 레벨 (Approval level)
 
@@ -62,7 +95,8 @@ shared 기본값은 `patch-with-approval`이다.
 
 1. 환경 변수 `HARNESS_APPROVAL_LEVEL`
 2. `profiles/local/<profile>/PROFILE.md`의 `HARNESS_APPROVAL_LEVEL=<값>` 줄 (`HARNESS_PROFILE`이 있을 때)
-3. 기본값 `report`
+3. `HARNESS_PRESET` 묶음 값 (묶음을 명시했을 때)
+4. 기본값 `report`
 
 알 수 없는 값은 `report`로 취급하고 `ohmyai status`·`doctor`가 경고한다. 알 수 없는 값을 `delegate`로 올리지 않는다.
 
@@ -95,6 +129,8 @@ AI는 레벨을 바꾸지 않는다. 레벨 변경은 Owner만 한다. AI가 파
   - 결과가 불명확한 원격 쓰기는 자동으로 재시도하지 않는다. 2회 실패 규칙은 재시도 허용이 아니라 멈추는 시점을 정할 뿐이다.
 - `step`: 지금 방식이다. 작업 단위로 검수·보고하고, 다음 작업으로 넘어갈 때 확인한다.
 
+자연어 요청으로도 끝까지 진행하는 것은 Claude 기준이다. Codex는 Codex 정책대로 긴 실행은 명시 호출만 한다.
+
 한 번만 덮어쓰기: `/dev-main-flow goal`·`/dev-main-flow step` (Codex는 `$dev-main-flow goal|step`). 그 실행에만 적용한다.
 
 goal의 연속 실행은 Owner가 승인한 Objective에만 적용한다. 명시 호출이든 자연어 요청이든 같다(2026-12-08 Owner 결정, RPL-349 Jira 코멘트 11182). 승인된 Objective가 없거나 범위가 모호하면 실행하지 않고 묻는다. AI가 스스로 제안한 dev-main-flow 호출(암묵 호출)은 여전히 제안만 한다. Codex `allow_implicit_invocation: false`는 그대로다.
@@ -103,7 +139,8 @@ goal의 연속 실행은 Owner가 승인한 Objective에만 적용한다. 명시
 
 1. 환경 변수 `HARNESS_RUN_MODE`
 2. `profiles/local/<profile>/PROFILE.md`의 `HARNESS_RUN_MODE=<값>` 줄 (`HARNESS_PROFILE`이 있을 때)
-3. 기본값 `goal`
+3. `HARNESS_PRESET` 묶음 값 (묶음을 명시했을 때)
+4. 기본값 `goal`
 
 알 수 없는 값은 `step`으로 취급한다. 더 조심하는 쪽이다. `ohmyai status`·`doctor`가 경고한다.
 
@@ -117,6 +154,17 @@ goal의 연속 실행은 Owner가 승인한 Objective에만 적용한다. 명시
 ### 진행 방식 변경 금지
 
 AI는 이 값을 바꾸지 않는다. 승인 레벨 가드(`scripts/lib/approval-level-guard.mjs`)가 `HARNESS_RUN_MODE` 대입도 같은 방식으로 거부하고, 읽기·검색은 허용한다. 이 훅도 advisory이며 보안 경계가 아니다.
+
+## 새 설정 후보와 판단 (RPL-350, 조사만, 구현 없음)
+
+| 후보 | 판단 | 이유 |
+|---|---|---|
+| 보고 상세도 (짧게/자세히) | 보류 | `/f1` 기본 구조와 "자세히" 요청으로 요청 시점에 이미 고를 수 있다. 상시 설정으로 두면 보고 계약이 값마다 갈라진다. |
+| 검수 깊이 (1라운드/끝까지 반복) | 보류 | 위험도로 정해지는 안전 규칙이다. 사람이 낮출 수 있게 하면 게이트 약화에 가깝다. 읽기 전용 표시 정도만 검토한다. |
+| 언어 (한국어/영어) | 추가 후보 | 배포 대상이 넓어지면 필요하다. 다만 지금 정본 문서가 한국어라 번역 체계가 먼저 필요하다. 첫 외부 사용자 요청이 오면 추가한다. |
+| 진행 보고 빈도 (단계/묶음) | 보류 | 승인 레벨이 이미 정한다 (careful=단계마다, 그 외=묶음 끝). 별도 키는 두 설정이 부딪힐 때 해석만 늘린다. |
+
+추가로 결정되면 "설정 목록" 표에 한 줄을 넣고 해당 절을 만든다. 새 설정도 고정 Owner 확인 목록을 완화할 수 없다.
 
 ## 공통 안전 규칙
 

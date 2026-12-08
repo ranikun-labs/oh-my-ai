@@ -209,6 +209,39 @@ test("status: run mode shown with source, unknown value warns and falls back to 
   assert.match(text.stdout, /run_mode=step \(env\) \[알 수 없는 값 yolo → step\]/);
 });
 
+test("status: preset and the three keys show value and source (env | profile | preset | default) (RPL-350)", () => {
+  const sb = makeFixture("preset");
+  fs.mkdirSync(sb.claude, { recursive: true });
+  const base = JSON.parse(cli(sb, ["status", "--json"]).stdout);
+  assert.deepEqual(base.preset, { value: "standard", source: "default" });
+  assert.deepEqual(base.execution_mode, { value: "patch-with-approval", source: "default" });
+  const p = JSON.parse(cli(sb, ["status", "--json"], { HARNESS_PRESET: "delegate", HARNESS_RUN_MODE: "step" }).stdout);
+  assert.deepEqual(p.preset, { value: "delegate", source: "env" });
+  assert.deepEqual(p.execution_mode, { value: "auto-apply", source: "preset" });
+  assert.deepEqual(p.approval_level, { value: "delegate", source: "preset" });
+  assert.deepEqual(p.run_mode, { value: "step", source: "env" });
+  assert.ok(p.checks.some((c) => c.level === "OK" && /preset=delegate \(env\)/.test(c.message)), JSON.stringify(p.checks));
+  const bad = JSON.parse(cli(sb, ["status", "--json"], { HARNESS_PRESET: "yolo" }).stdout);
+  assert.deepEqual(bad.preset, { value: "standard", source: "default", invalid: "yolo" });
+  assert.equal(bad.approval_level.value, "report");
+  assert.ok(bad.checks.some((c) => c.level === "WARN" && /알 수 없는 기본값 묶음: yolo/.test(c.message)));
+  const text = cli(sb, ["status"], { HARNESS_PRESET: "careful" });
+  assert.match(text.stdout, /preset=careful \(env\)/);
+  assert.match(text.stdout, /approval=careful \(preset\)/);
+  assert.match(text.stdout, /run_mode=step \(preset\)/);
+});
+
+test("doctor: prints the four keys with current value and source (RPL-350)", () => {
+  const sb = makeFixture("doctor-policy");
+  fs.mkdirSync(sb.claude, { recursive: true });
+  const r = cli(sb, ["doctor"], { HARNESS_PRESET: "careful", HARNESS_RUN_MODE: "goal" });
+  assert.match(r.stdout, /=== policy/);
+  assert.match(r.stdout, /HARNESS_PRESET=careful \(env\)/);
+  assert.match(r.stdout, /HARNESS_EXECUTION_MODE=patch-with-approval \(preset\)/);
+  assert.match(r.stdout, /HARNESS_APPROVAL_LEVEL=careful \(preset\)/);
+  assert.match(r.stdout, /HARNESS_RUN_MODE=goal \(env\)/);
+});
+
 test("config: set/get/list, validation, file mode 0600, atomic", () => {
   const sb = makeFixture("config");
   assert.equal(cli(sb, ["config", "set", "update.policy", "AUTO"]).status, 0);
