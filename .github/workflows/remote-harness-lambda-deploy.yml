@@ -1,0 +1,134 @@
+name: Remote harness Lambda pilot deploy
+
+# RPL-292: 원격 하네스 시범 서버를 GitHub Actions에서 배포·점검·정지·해제한다.
+# - 장기 AWS 키 없음: GitHub OIDC로 역할을 맡는다 (server/deploy/github-oidc-deploy-role.yaml).
+# - Owner 승인 버튼: environment lambda-pilot 의 필수 검토자(Required reviewers)가 승인해야 job이 시작된다.
+# - 실제 배포 로직은 server/deploy/lambda-pilot.sh 하나만 쓴다. destroy·delete-url·fetch-token 은 이 workflow에 없다 (Owner 로컬 전용).
+# - 이 workflow는 토큰을 읽거나 출력하지 않는다. 토큰은 Lambda 환경변수에만 있다.
+# 설정 절차는 server/deploy/README.md 의 "GitHub Actions 배포"를 본다.
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "실행할 동작"
+        type: choice
+        options:
+          - status
+          - deploy
+          - stop
+          - resume
+        default: status
+  push:
+    branches:
+      - master
+    paths:
+      - "server/**"
+      - "contracts/**"
+      - "scripts/lib/**"
+      - ".github/workflows/remote-harness-lambda-deploy.yml"
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: remote-harness-lambda-pilot
+  cancel-in-progress: false
+
+jobs:
+  pilot:
+    name: Lambda pilot ${{ github.event_name == 'workflow_dispatch' && inputs.action || 'deploy' }}
+    if: github.repository == 'ranikun-labs/oh-my-ai' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: lambda-pilot
+    env:
+      PILOT_ACTION: ${{ github.event_name == 'workflow_dispatch' && inputs.action || 'deploy' }}
+      FUNCTION_NAME: ranikun-remote-harness-pilot
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+    steps:
+      - name: Validate inputs
+        run: |
+          case "$PILOT_ACTION" in
+            status|deploy|stop|resume) ;;
+            *) echo "허용되지 않는 action입니다." >&2; exit 1 ;;
+          esac
+          if [ -z "${AWS_ACCOUNT_ID}" ] || [ -z "${AWS_REGION}" ] || [ -z "${AWS_DEPLOY_ROLE_ARN}" ]; then
+            echo "environment 변수 AWS_DEPLOY_ROLE_ARN, AWS_REGION, AWS_ACCOUNT_ID 가 필요합니다." >&2
+            exit 1
+          fi
+          # 계정 ID가 로그에 나오지 않게 가린다 (스크립트 출력의 ARN 포함).
+          echo "::add-mask::${AWS_ACCOUNT_ID}"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-duration-seconds: 900
+
+      - name: Run lambda-pilot.sh
+        run: |
+          # --budget-email 을 주지 않는다: CI에서는 Budgets를 건드리지 않는다 (Owner가 로컬에서 한 번 만든다).
+          bash server/deploy/lambda-pilot.sh "$PILOT_ACTION" \
+            --account "$AWS_ACCOUNT_ID" --region "$AWS_REGION" --name "$FUNCTION_NAME"
+
+      - name: Verify deployment
+        if: env.PILOT_ACTION == 'deploy'
+        run: |
+          set -euo pipefail
+          url="$(aws lambda get-function-url-config --function-name "$FUNCTION_NAME" --query FunctionUrl --output text)"
+          conc="$(aws lambda get-function-concurrency --function-name "$FUNCTION_NAME" --query ReservedConcurrentExecutions --output text)"
+          host="${url#https://}"
+          host="${host%/}"
+          case "$host" in
+            ""|*[!a-z0-9.-]*) echo "Function URL 호스트 형식이 올바르지 않습니다." >&2; exit 1 ;;
+          esac
+          # 토큰 없는 POST /mcp 는 401이어야 한다. 권한 전파 지연을 위해 몇 번 재시도한다.
+          code=""
+          for _ in 1 2 3 4 5; do
+            code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 -X POST \
+              -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+              --data '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
+              "https://$host/mcp" || true)"
+            [ "$code" = "401" ] && break
+            sleep 5
+          done
+          result="PASS"
+          [ "$code" = "401" ] || result="FAIL"
+          [ "$conc" = "2" ] || result="FAIL"
+          {
+            echo "### Remote harness Lambda pilot"
+            echo "- function: $FUNCTION_NAME"
+            echo "- url host: $host"
+            echo "- no-token POST /mcp status: $code (expected 401)"
+            echo "- reserved concurrency: $conc (expected 2)"
+            echo "- verify: $result"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$result" != "PASS" ]; then
+            echo "검증 실패: 토큰 없는 요청 응답 $code, 동시 실행 $conc" >&2
+            exit 1
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Remote harness Lambda pilot"
+            echo "- action: $PILOT_ACTION"
+            echo "- function: $FUNCTION_NAME"
+            echo "- job status: ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"

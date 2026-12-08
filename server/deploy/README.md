@@ -34,6 +34,42 @@
 - 로컬 토큰 파일(`~/.config/remote-harness/pilot-token`)은 스크립트가 지우지 않는다. 정지 뒤에 직접 지운다.
 - 클라이언트 쪽 등록(`claude mcp remove`, `codex mcp remove`)은 런북 9절을 따른다. 스크립트 범위 밖이다.
 
+## GitHub Actions 배포
+
+Owner가 장기 AWS 키 없이, 승인 버튼을 거쳐 `.github/workflows/remote-harness-lambda-deploy.yml`로 배포·정지할 수 있다. 배포 로직은 `lambda-pilot.sh` 하나만 쓴다.
+**`destroy`와 `delete-url`은 이 workflow에 없다.** 파괴적 작업은 계속 Owner 로컬에서만 한다. 배포 역할에도 삭제 권한이 없다.
+
+### 처음 한 번만 (Owner)
+
+1. AWS 콘솔 CloudFormation에서 `github-oidc-deploy-role.yaml`로 스택을 만든다. 파라미터는 `FunctionName`(기본 `ranikun-remote-harness-pilot`), `Region`(기본 `ap-northeast-2`), `CreateOidcProvider`다. 계정에 GitHub OIDC 공급자가 이미 있으면 `false`로 하고 `ExistingOidcProviderArn`을 채운다. IAM 리소스 생성 확인란을 체크한다.
+2. 스택 출력 `DeployRoleArn`을 복사한다.
+3. GitHub 저장소 Settings → Environments → `lambda-pilot`을 만들고 아래를 설정한다.
+   - Required reviewers: Owner
+   - Deployment branches: master만 (Selected branches)
+   - Environment variables(secrets가 아니다): `AWS_DEPLOY_ROLE_ARN`, `AWS_REGION`, `AWS_ACCOUNT_ID`
+4. 이 역할은 `repo:ranikun-labs/oh-my-ai:environment:lambda-pilot` 실행만 맡을 수 있다. fork PR이나 다른 브랜치·environment는 거부된다.
+5. Budgets(비용 알림)는 CI가 만들지 않는다(`--budget-email`을 주지 않는다). 필요하면 Owner가 로컬에서 `deploy --budget-email <주소>`를 한 번 실행한다.
+
+### 실행
+
+Actions 탭 → "Remote harness Lambda pilot deploy" → Run workflow(master) → `action` 선택 → Owner가 승인한다.
+
+| action | 하는 일 |
+|---|---|
+| `status` (기본) | 상태 조회. 변경 없음 |
+| `deploy` | 배포. 끝나면 토큰 없는 `POST /mcp`가 401인지, 동시 실행이 2인지 확인하고 아니면 실패한다 |
+| `stop` | 긴급 정지(동시 실행 0). 가장 빠른 길이다. 로컬 `lambda-pilot.sh stop`도 같다 |
+| `resume` | 정지 해제(동시 실행 2) |
+
+master에 `server/**`, `contracts/**`, `scripts/lib/**`, 이 workflow 파일 변경이 병합되면 `deploy`가 자동으로 대기하고, 같은 승인 버튼을 거쳐야 실행된다.
+`deploy`는 동시 실행을 2로 다시 맞추므로 정지(`stop`) 상태가 풀린다.
+
+### 토큰
+
+- workflow는 토큰을 읽거나 출력하지 않는다. 토큰은 첫 `deploy`에서 스크립트가 만들어 Lambda 환경변수에만 둔다.
+- 토큰이 필요하면 Owner가 로컬에서 `lambda-pilot.sh fetch-token --account <ID>`를 실행하거나 Lambda 콘솔의 환경변수에서 본다.
+- 계정 ID는 저장소에 적지 않고 environment 변수로만 둔다. Job summary에는 함수 이름, URL 호스트, 검증 결과만 나온다.
+
 ## 명령 요약
 
 | 명령 | 동작 |

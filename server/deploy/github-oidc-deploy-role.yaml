@@ -1,0 +1,148 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  GitHub Actions OIDC deploy role for the remote-harness Lambda pilot (RPL-292).
+  Owner가 AWS 콘솔에서 한 번만 만든다. 장기 액세스 키 없이 environment lambda-pilot 실행만 이 역할을 맡을 수 있다.
+  destroy / delete-url 권한은 일부러 넣지 않는다 (파괴적 작업은 Owner 로컬 전용).
+
+Parameters:
+  FunctionName:
+    Type: String
+    Default: ranikun-remote-harness-pilot
+    AllowedPattern: "^[A-Za-z0-9][A-Za-z0-9-]{0,39}$"
+    Description: lambda-pilot.sh --name 과 같아야 한다.
+  Region:
+    Type: String
+    Default: ap-northeast-2
+    AllowedPattern: "^[a-z]{2}(-[a-z]+)+-[0-9]$"
+    Description: 시범 서버를 배포할 리전. lambda-pilot.sh --region 과 같아야 한다.
+  CreateOidcProvider:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      계정에는 token.actions.githubusercontent.com OIDC 공급자를 하나만 둘 수 있다.
+      이미 있으면 false로 하고 ExistingOidcProviderArn을 채운다.
+  ExistingOidcProviderArn:
+    Type: String
+    Default: ""
+    Description: CreateOidcProvider=false 일 때 기존 GitHub OIDC 공급자 ARN.
+
+Conditions:
+  CreateProvider: !Equals [!Ref CreateOidcProvider, "true"]
+
+Rules:
+  ExistingProviderArnRequired:
+    RuleCondition: !Equals [!Ref CreateOidcProvider, "false"]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ExistingOidcProviderArn, ""]]
+        AssertDescription: CreateOidcProvider=false 이면 ExistingOidcProviderArn이 필요하다.
+
+Resources:
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: GitHub Actions deploy role for remote-harness Lambda pilot (environment lambda-pilot only)
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - CreateProvider
+                - !Ref GitHubOidcProvider
+                - !Ref ExistingOidcProviderArn
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              # 정확히 이 저장소의 lambda-pilot environment 실행만 허용한다. 와일드카드 없음.
+              # fork PR, 다른 브랜치·environment의 토큰은 sub가 달라 거부된다.
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: repo:ranikun-labs/oh-my-ai:environment:lambda-pilot
+      Policies:
+        - PolicyName: remote-harness-lambda-pilot-deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # lambda-pilot.sh deploy/status/stop/resume 가 부르는 Lambda API만. 함수 한 개로 한정.
+              # 일부러 뺀 것: lambda:DeleteFunction, lambda:DeleteFunctionUrlConfig, lambda:RemovePermission (destroy/delete-url 전용).
+              - Sid: LambdaPilotFunction
+                Effect: Allow
+                Action:
+                  - lambda:CreateFunction
+                  - lambda:GetFunctionConfiguration
+                  - lambda:UpdateFunctionCode
+                  - lambda:UpdateFunctionConfiguration
+                  - lambda:PutFunctionConcurrency
+                  - lambda:GetFunctionConcurrency
+                  - lambda:CreateFunctionUrlConfig
+                  - lambda:GetFunctionUrlConfig
+                  - lambda:AddPermission
+                  - lambda:ListTags
+                  - lambda:TagResource
+                Resource: !Sub arn:aws:lambda:${Region}:${AWS::AccountId}:function:${FunctionName}
+              # 실행 역할 <이름>-<리전>-exec 한 개만 읽고 쓴다. 삭제(DeleteRole, DeleteRolePolicy)는 없다.
+              # 알려진 한계: PutRolePolicy 로 이 한 역할의 인라인 정책을 바꿀 수 있다. 영향 범위는 이 역할을 쓰는 이 함수뿐이다.
+              - Sid: ExecRoleManage
+                Effect: Allow
+                Action:
+                  - iam:GetRole
+                  - iam:ListRoleTags
+                  - iam:CreateRole
+                  - iam:TagRole
+                  - iam:PutRolePolicy
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/${FunctionName}-${Region}-exec
+              - Sid: PassExecRoleToLambdaOnly
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/${FunctionName}-${Region}-exec
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: lambda.amazonaws.com
+              # 로그 그룹 /aws/lambda/<이름> 한 개. DeleteLogGroup 은 없다.
+              - Sid: LogGroupManage
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:PutRetentionPolicy
+                  - logs:TagResource
+                  - logs:ListTagsForResource
+                Resource:
+                  - !Sub arn:aws:logs:${Region}:${AWS::AccountId}:log-group:/aws/lambda/${FunctionName}
+                  - !Sub arn:aws:logs:${Region}:${AWS::AccountId}:log-group:/aws/lambda/${FunctionName}:*
+              # describe-log-groups --log-group-name-prefix 는 로그 그룹 목록 조회라 리소스 ARN 형태가 특수하다.
+              # UNKNOWN: 실제 허용 ARN 형태를 AWS에서 확인하지 못했다. 아래 두 형태 중 하나로 안 되면 AccessDenied로 중단된다(조회 단계라 변경 없음).
+              # https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazoncloudwatchlogs.html
+              - Sid: LogGroupDescribe
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource:
+                  - !Sub arn:aws:logs:${Region}:${AWS::AccountId}:log-group:*
+                  - !Sub "arn:aws:logs:${Region}:${AWS::AccountId}:log-group::log-stream:"
+              # status 는 Budgets 존재 여부를 읽는다 (describe-budget). CI에서는 --budget-email 을 주지 않으므로 Budgets 쓰기 권한은 없다.
+              # Budgets 생성·수정은 Owner가 로컬에서 한 번만 한다.
+              - Sid: BudgetsRead
+                Effect: Allow
+                Action: budgets:ViewBudget
+                Resource:
+                  - !Sub arn:aws:budgets::${AWS::AccountId}:budget/${FunctionName}-${Region}-budget-low
+                  - !Sub arn:aws:budgets::${AWS::AccountId}:budget/${FunctionName}-${Region}-budget-high
+              # 예외(Resource "*"): sts:GetCallerIdentity 는 리소스 수준 권한이 없고 IAM 권한 없이도 호출된다.
+              # https://docs.aws.amazon.com/STS/latest/APIReference/API_GetCallerIdentity.html
+              - Sid: WhoAmI
+                Effect: Allow
+                Action: sts:GetCallerIdentity
+                Resource: "*"
+
+Outputs:
+  DeployRoleArn:
+    Description: GitHub environment lambda-pilot 의 변수 AWS_DEPLOY_ROLE_ARN 에 넣을 값
+    Value: !GetAtt DeployRole.Arn
