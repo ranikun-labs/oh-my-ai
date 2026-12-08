@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oh-my-ai.local/contracts/knowledge-resolve.schema.json",
+  "title": "knowledge_resolve 도구 계약 (tool_schema_version 1, 읽기 전용)",
+  "description": "설계 docs/architecture/knowledge-mcp-tools.md §5.1의 기계 판독 사본. 설계 문서가 정본이다. 배열의 중복·최소 개수·허용 repo id 목록은 서버 코드(server/src/tools/knowledge-resolve.mjs validateToolInput)가 따로 검사한다.",
+  "tool_name": "knowledge_resolve",
+  "tool_schema_version": 1,
+  "input": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "topic": { "type": "string", "minLength": 1, "maxLength": 200 },
+      "repos": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9][a-z0-9-]*$" } },
+      "types": { "type": "array", "items": { "type": "string", "enum": ["spec", "adr", "decision", "history"] } },
+      "include_draft": { "type": "boolean" },
+      "include_partial": { "type": "boolean" }
+    }
+  },
+  "output": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["schema_version", "tool_schema_version", "source", "query", "coverage", "results", "excluded", "warnings", "truncated_results", "counts", "note"],
+    "properties": {
+      "schema_version": { "type": "number", "const": 1 },
+      "tool_schema_version": { "type": "number", "const": 1 },
+      "source": { "type": "string", "const": "github" },
+      "query": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["topic", "repos", "types", "include_draft", "include_partial"],
+        "properties": {
+          "topic": { "type": ["string", "null"] },
+          "repos": { "type": "array", "items": { "type": "string" } },
+          "types": { "type": "array", "items": { "type": "string" } },
+          "include_draft": { "type": "boolean" },
+          "include_partial": { "type": "boolean" }
+        }
+      },
+      "coverage": { "type": "object" },
+      "results": { "type": "array", "items": { "$ref": "#/$defs/item" } },
+      "excluded": { "type": "array", "items": { "$ref": "#/$defs/item" } },
+      "warnings": { "type": "array", "items": { "$ref": "#/$defs/warning" } },
+      "truncated_results": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["results", "excluded", "warnings"],
+        "properties": {
+          "results": { "type": "boolean" },
+          "excluded": { "type": "boolean" },
+          "warnings": { "type": "boolean" }
+        }
+      },
+      "counts": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["results", "excluded", "warnings"],
+        "properties": {
+          "results": { "type": "number" },
+          "excluded": { "type": "number" },
+          "warnings": { "type": "number" }
+        }
+      },
+      "note": { "type": "string" }
+    },
+    "$defs": {
+      "item": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "id", "path", "type", "title", "status", "verified"],
+        "properties": {
+          "repo": { "type": "string" },
+          "id": { "type": "string" },
+          "path": { "type": "string" },
+          "type": { "type": "string", "enum": ["spec", "adr", "decision", "history"] },
+          "title": { "type": ["string", "null"] },
+          "status": { "type": ["string", "null"] },
+          "status_raw": { "type": "string" },
+          "eligibility": { "type": "string", "enum": ["effective", "partial", "uncertain", "draft"] },
+          "reason": { "type": ["string", "null"] },
+          "effective_scope": { "type": ["array", "null"], "items": { "type": "string" } },
+          "superseded_by": { "type": "array", "items": { "type": "string" } },
+          "matched": { "type": "array", "items": { "type": "string" } },
+          "verified": { "type": "boolean" }
+        }
+      },
+      "warning": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "code", "message"],
+        "properties": {
+          "repo": { "type": "string" },
+          "code": { "type": "string" },
+          "message": { "type": "string" }
+        }
+      }
+    }
+  }
+}

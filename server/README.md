@@ -1,6 +1,6 @@
 # 원격 하네스 로컬 MCP 서버 (2단계 뼈대)
 
-읽기 전용 도구 두 개를 MCP로 내보내는 로컬 서버다. `model_policy`는 기존 로컬 판정 함수(`scripts/lib/model-policy.mjs`)를, `tech_hive_check_draft`는 Tech Hive 게시 전 검사(`scripts/lib/tech-hive-publish-check.mjs`의 `checkPublishDraft`)를 그대로 호출하므로 같은 입력에 같은 답을 낸다.
+읽기 전용 도구 세 개(`model_policy`, `tech_hive_check_draft`, `knowledge_resolve`)를 MCP로 내보내는 서버다. `model_policy`는 기존 로컬 판정 함수(`scripts/lib/model-policy.mjs`)를, `tech_hive_check_draft`는 Tech Hive 게시 전 검사(`scripts/lib/tech-hive-publish-check.mjs`의 `checkPublishDraft`)를 그대로 호출하므로 같은 입력에 같은 답을 낸다.
 
 - 전송: Streamable HTTP, `POST /mcp`, stateless, JSON 응답
 - 주소: `127.0.0.1:8787` (`OH_MY_AI_MCP_PORT`로 포트만 바꿀 수 있다. 호스트는 고정)
@@ -15,6 +15,23 @@ Claude Code·Codex는 로컬 CLI·훅을 그대로 쓰고, 이 도구는 로컬 
 - 출력: `verdict`(PASS 또는 BLOCK)과 누락·형식 변경·렌더링 미확인 목록. 판정 로직은 CLI와 같은 함수다.
 - 본문 전송 예외 (Owner 승인, RPL-292): 이 도구만 초안과 원본 본문을 서버로 보낸다. 서버는 본문을 저장하지 않고 로그에도 남기지 않으며, 판정만 돌려준다. 누락 항목의 `detail`에는 원본 문장의 짧은 인용이 들어갈 수 있다 (기존 검사 동작).
 - 로컬 `model_policy`와 달리 본문이 네트워크를 거치므로, 이 서버를 루프백 밖에 노출하지 않는다.
+
+## 도구: knowledge_resolve (읽기 전용, RPL-357 3단계)
+
+docs 레포 4개(`config/knowledge-repos.json`, 입력으로 바꿀 수 없음)에서 주제에 맞는 현재 유효 문서를 고른다. 설계는 `docs/architecture/knowledge-mcp-tools.md` §5.1·§7·§9다.
+
+- 판정: `scripts/lib/knowledge-core.mjs`의 `judgeSnapshot`을 그대로 쓴다. 파일 읽기만 GitHub 어댑터(`scripts/lib/knowledge-github.mjs`)가 맡는다.
+- 고정 SHA: 요청마다 각 레포의 기본 브랜치 헤드 커밋을 한 번 고정하고, 그 커밋의 트리·blob만 읽는다.
+- 입력: `topic`(선택), `repos`(허용 4개 중 부분집합), `types`(기본 `spec,adr,decision`), `include_draft`(기본 false), `include_partial`(기본 true). `offline` 입력은 없다. 알 수 없는 필드와 허용 밖 repo는 거부한다.
+- 출력: `coverage[레포]` = `{state, reason, manifest_sha, verified}`, `results`, `excluded`, `warnings`, `truncated_results`, `counts`, `note`. 결과는 최대 50개씩이다(넘치면 `truncated_results`로 표시).
+- 실패는 레포 단위로 닫힌다(fail-closed). 결과에서 빠지고 `coverage.reason`에 이유가 남는다.
+  - `unreachable`: `github_forbidden`(403), `github_rate_limited`(429·403 한도), `github_not_found`(404), `github_unavailable`(5xx), `network_error`, `timeout`, `github_unexpected`
+  - `structure_error`: `tree_truncated`, `gitignore_unsupported`, `nested_gitignore`, `too_large`, `internal_error`
+  - `drift`, `manifest_missing`는 CLI와 같은 뜻이다.
+- `.gitignore`: 루트 파일의 단순 패턴만 해석한다. 부정(`!`), `**`, `[]`, `?`, 백슬래시는 해석하지 못하므로 그 레포를 제외한다. 하위 디렉터리 `.gitignore`가 있어도 제외한다. `.git/info/exclude`는 API로 볼 수 없어 반영하지 않는다.
+- 토큰: 환경변수 `OHMYAI_GITHUB_TOKEN`이 있으면 `Authorization: Bearer`로만 보낸다. 없으면 비인증(공개 레포 한도가 낮다). 토큰은 응답·오류·로그에 나오지 않는다.
+- 호출은 GET만 한다. 쓰기 경로(`knowledge_init`)는 구현하지 않았다.
+- 한계: 이 도구는 Lambda에서 실행하지 않았다(람다 배포·함수 URL 확인은 NOT_RUN, 4단계). 4개 실제 레포 조회도 실행하지 않았다(테스트는 모두 가짜 fetch).
 
 ## 요청 앞단 검사 (시범, RPL-292)
 
