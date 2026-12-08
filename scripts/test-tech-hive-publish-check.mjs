@@ -457,4 +457,79 @@ ok("TH-PC-038 no false BLOCK: shared 잘못된·미국·비용·말하다·nodes
   }
 });
 
+// RPL-442 1: 한글 금지형·부착형 부정(말아야/말아야지/말자/말지, 안된다/안되/안돼)이 바뀌면 누락이다.
+// 마음·말하다·말씀은 부정이 아니므로 바뀌어도 막지 않는다.
+ok("TH-PC-039 KO prohibitive and attached negation flips are omissions; 마음·말하다·말씀 are not negation (RPL-442)", () => {
+  const cases = [
+    ["이 배치 작업은 운영 클러스터에서 직접 실행 %s 반드시 복제본에서 먼저 검증한다 그래서 승인 기록을 남긴다.", "말아야", "해야"],
+    ["이 배치 작업은 운영 클러스터에서 직접 실행 %s 반드시 복제본에서 먼저 검증한다 그래서 승인 기록을 남긴다.", "말아야지", "해야지"],
+    ["이 배치 작업은 운영 클러스터에서 직접 실행 %s 반드시 복제본에서 먼저 검증한다 그래서 승인 기록을 남긴다.", "말자", "하자"],
+    ["이 배치 작업은 운영 클러스터에서 직접 실행 %s 반드시 복제본에서 먼저 검증한다 그래서 승인 기록을 남긴다.", "말지", "할지"],
+    ["이 설정은 운영 환경에서 자동 복구를 켜도 %s 그래서 수동 검증이 필요하다.", "안된다", "된다"],
+    ["이 설정은 운영 환경에서 자동 복구를 켜도 %s 그래서 수동 검증이 필요하다.", "안되", "되"],
+    ["이 설정은 운영 환경에서 자동 복구를 켜도 %s 그래서 수동 검증이 필요하다.", "안돼", "돼"],
+  ];
+  for (const [template, before, after] of cases) {
+    const original = template.replace("%s", before);
+    const draft = template.replace("%s", after);
+    const report = checkPublishDraft(synthDoc(withFiller(draft)), { original: synthDoc(withFiller(original)) });
+    assert.equal(report.verdict, "BLOCK", `'${before}' → '${after}' 근사 일치로 PASS됨`);
+  }
+  const guards = [
+    ["담당자는 환자 마음을 먼저 읽고 치료 계획을 세운다 그래서 기록을 남긴다.", "담당자는 환자 상태를 먼저 읽고 치료 계획을 세운다 그래서 기록을 남긴다."],
+    ["담당자는 환자 말씀을 듣고 치료 계획을 세운다 그래서 기록을 남긴다.", "담당자는 환자 말씀을 듣고 치료 계획을 바로 세운다 그래서 기록을 남긴다."],
+    ["담당자는 환자에게 치료 계획을 말하다 보면 기록을 놓친다 그래서 확인이 필요하다.", "담당자는 환자에게 치료 계획을 말하다 보면 기록을 자주 놓친다 그래서 확인이 필요하다."],
+  ];
+  for (const [original, draft] of guards) {
+    const report = checkPublishDraft(synthDoc(withFiller(draft)), { original: synthDoc(withFiller(original)) });
+    assert.equal(report.verdict, "PASS", `오탐 BLOCK: ${JSON.stringify(report.missing)}`);
+  }
+});
+
+// RPL-442 2: 영문 부정 접두어 뒤집힘(un/in/im/dis/non)은 나머지 어근이 반대 문장에 있을 때만 누락이다.
+ok("TH-PC-040 EN negation-prefix flips are omissions; interest/import/under/display are not (RPL-442)", () => {
+  const flips = [
+    ["The cache layer is unsupported on legacy nodes during the regional failover window.", "The cache layer is supported on legacy nodes during the regional failover window."],
+    ["Replication is impossible during the regional failover window for legacy nodes.", "Replication is possible during the regional failover window for legacy nodes."],
+    ["The standby replica stays inactive until the failover controller promotes it.", "The standby replica stays active until the failover controller promotes it."],
+  ];
+  for (const [original, draft] of flips) {
+    const report = checkPublishDraft(synthDoc(withFiller(draft)), { original: synthDoc(withFiller(original)) });
+    assert.equal(report.verdict, "BLOCK", `접두어 뒤집힘이 PASS됨: ${draft}`);
+  }
+  const guards = [
+    ["The dashboard shows the interest chart for every region after the nightly sync.", "The dashboard shows the chart for every region after the nightly sync."],
+    ["We import the nightly snapshot into the shared cluster before the audit window opens.", "We copy the nightly snapshot into the shared cluster before the audit window opens."],
+    ["Operators run the rollback under the approved change window only.", "Operators run the rollback over the approved change window only."],
+    ["The status page will display the rollback result to every on-call engineer.", "The status page will show the rollback result to every on-call engineer."],
+  ];
+  for (const [original, draft] of guards) {
+    const report = checkPublishDraft(synthDoc(withFiller(draft)), { original: synthDoc(withFiller(original)) });
+    assert.equal(report.verdict, "PASS", `오탐 BLOCK: ${draft} ${JSON.stringify(report.missing)}`);
+  }
+});
+
+// RPL-442 2: 영문 수사 zero/once/twice/dozen/million/billion 변경은 누락이다.
+ok("TH-PC-041 EN number words zero, once, twice, dozen, million, billion are key tokens (RPL-442)", () => {
+  const cases = [
+    ["The worker retries zero times before it marks the batch as failed in the audit log.", "The worker retries three times before it marks the batch as failed in the audit log."],
+    ["The worker retries once before it escalates the incident to the on-call engineer.", "The worker retries twice before it escalates the incident to the on-call engineer."],
+    ["The index holds one billion rows for each tenant in the shared cluster today.", "The index holds one million rows for each tenant in the shared cluster today."],
+    ["The queue keeps a dozen spare workers for every tenant in the shared cluster today.", "The queue keeps a hundred spare workers for every tenant in the shared cluster today."],
+  ];
+  for (const [original, draft] of cases) {
+    const report = checkPublishDraft(synthDoc(withFiller(draft)), { original: synthDoc(withFiller(original)) });
+    assert.equal(report.verdict, "BLOCK", `수사 변경이 PASS됨: ${draft}`);
+  }
+});
+
+// RPL-442 3: 어순 비교에서 영문 기능어는 제외한다. 구절 삽입(in every region)은 어순 역전이 아니다.
+ok("TH-PC-042 inserting a phrase with English function words is not a word-order swap (RPL-442)", () => {
+  const original = "The cache stores session data for each tenant in the shared cluster today.";
+  const draft = "The cache in every region stores session data for each tenant in the shared cluster today.";
+  const report = checkPublishDraft(synthDoc(withFiller(draft)), { original: synthDoc(withFiller(original)) });
+  assert.equal(report.verdict, "PASS", JSON.stringify(report.missing));
+  assert.deepEqual(report.missing, []);
+});
+
 console.log(`tech-hive publish check: ${passed} PASS (offline fixtures; real Confluence write and rendering NOT_RUN)`);
