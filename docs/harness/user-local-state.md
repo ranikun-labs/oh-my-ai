@@ -87,7 +87,7 @@ Historical `hook-failures.log` files from the former XDG or repository-local
 locations are left untouched; new Hook failures use the versioned diagnostics
 state and do not persist stderr or free-form reasons.
 
-`decisions/pending.json` (RPL-389) holds Owner question-box decisions not yet recorded in the decision log. It stores the header, a summary capped at 120 characters (a question of 120 characters or less is stored in full), a question SHA-256, the chosen option label, time and repository name. Free-text answers and secret-like strings are not stored.
+`decisions/pending.json` (RPL-389) holds Owner question-box decisions not yet recorded in the decision log. It stores the header, a summary capped at 120 characters (a question of 120 characters or less is stored in full), a question SHA-256, the chosen option label, time and repository name. Free-text answers and secret-like strings are not stored. A commit clears the queue only when that command itself changed `decision-log.md` (compared with `HEAD@{1}`→`HEAD`, so `--amend` on other files does not clear it); if the comparison cannot be made, the queue is kept.
 
 ## Consumer contract
 

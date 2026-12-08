@@ -270,6 +270,25 @@ ok("DQ-018 선택 라벨에 비밀값 형태가 있으면 라벨을 저장하지
   assert.equal(listDecisions().count, 1);
 });
 
+ok("DQ-019 decision-log 커밋 뒤 다른 파일만 amend하면 기록 안 된 결정을 비우지 않는다", () => {
+  spawnSync(process.execPath, [cli, "decisions", "clear"], { encoding: "utf8", env: baseEnv, cwd: repo });
+  fs.writeFileSync(path.join(repo, "decision-log.md"), "- 결정 3\n");
+  git(repo, ["add", "decision-log.md"]);
+  sleepMs(1100);
+  commit(repo, "docs: 결정 로그 3");
+  askPost("RPL-389 D2 amend 범위?", "D2", "A안");
+  assert.equal(listDecisions().count, 1);
+  sleepMs(1100);
+  fs.writeFileSync(path.join(repo, "other.md"), "o2\n");
+  git(repo, ["add", "other.md"]);
+  git(repo, ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--amend", "--no-edit"]);
+  const sha = git(repo, ["rev-parse", "--short", "HEAD"]).trim();
+  const branch = git(repo, ["rev-parse", "--abbrev-ref", "HEAD"]).trim();
+  const r = bashPost("git commit --amend --no-edit", repo, { stdout: `[${branch} ${sha}] docs: 결정 로그 3\n` });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(listDecisions().count, 1, "amend that did not write decision-log.md cleared the queue");
+});
+
 function findPendingFile() {
   const hits = [];
   const walk = (dir) => {
