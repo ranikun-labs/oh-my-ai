@@ -1,6 +1,7 @@
 // RPL-389: Owner가 질문 박스(AskUserQuestion)로 확정한 결정 중, 결정 로그에 아직 기록되지 않은 것을 user-local 큐에 모은다.
 // 훅(PostToolUse·UserPromptSubmit·Stop)은 큐가 비어 있지 않으면 알리기만 한다(advisory). 막지 않는다.
-// 저장하는 것: 질문 헤더, 요약(120자 이내), 질문 전문의 SHA-256, 선택 라벨, 시각, 저장소 이름. 질문 전문·자유 입력 메모·비밀값 형태 문자열은 저장하지 않는다.
+// 저장하는 것: 질문 헤더, 요약(최대 120자, 120자 이하 질문은 전문이 저장된다), 질문 전문의 SHA-256, 선택 라벨, 기록 시각, 저장소 이름.
+// 자유 입력 메모 전문과 비밀값 형태 문자열은 저장하지 않는다.
 import crypto from "node:crypto";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -18,12 +19,15 @@ const QUEUE_VERSION = 1;
 const MAX_ITEMS = 100;
 const SUMMARY_MAX = 120;
 const HEADER_MAX = 40;
+const LABEL_MAX = 60;
 const FREE_TEXT_LABEL = "(자유 입력)";
 const REDACTED_SUMMARY = "(비밀값처럼 보여 요약 생략)";
+const REDACTED_HEADER = "(생략)";
 const COMMIT_RECENT_SECONDS = 120;
 const GIT_TIMEOUT_MS = 1500;
-// 비밀값으로 보이는 패턴. 걸리면 요약·헤더를 저장하지 않는다(보수적으로 생략).
+// 비밀값으로 보이는 패턴. 걸리면 헤더·요약·라벨을 저장하지 않는다(보수적으로 생략).
 const SECRET_LIKE = /(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{12,}|xox[baprs]-|bearer\s+\S+|passw(or)?d|비밀번호|비밀값|secret|api[_-]?key|access[_-]?token|private[_-]?key)/i;
+const PUSH_FAILURE = /rejected|error:|failed|fatal:/i;
 
 /** Record answered AskUserQuestion items. Unanswered or unreadable items are skipped. Never throws. */
 export function recordOwnerDecisions(cwd, toolInput, toolResponse) {
@@ -67,17 +71,25 @@ export function pendingOwnerDecisions(cwd) {
   }
 }
 
-/** Empty the queue. Used by the manual command and by a verified decision-log commit or push. */
-export function clearOwnerDecisions(cwd) {
+/**
+ * Clear the queue. Without beforeMs it empties everything (manual command).
+ * With beforeMs it removes only items recorded strictly before that instant (verified commit or push).
+ * Known limit: a partial decision-log commit still clears every earlier item; per-decision matching is not done.
+ */
+export function clearOwnerDecisions(cwd, beforeMs) {
   try {
     const location = queueLocation(cwd);
     return withPhysicalStateLock(location, () => {
-      publishUserLocalStateAtomically(location, serialize({ version: QUEUE_VERSION, items: [] }));
-      return { cleared: true, errorCode: null };
+      const queue = readQueue(location);
+      const kept = typeof beforeMs === "number"
+        ? queue.items.filter(item => !(Date.parse(item.recorded_at) < beforeMs))
+        : [];
+      publishUserLocalStateAtomically(location, serialize({ version: QUEUE_VERSION, items: kept }));
+      return { cleared: true, remaining: kept.length, errorCode: null };
     });
   } catch (error) {
-    if (isNoRepository(error)) return { cleared: false, errorCode: null };
-    return { cleared: false, errorCode: errorCodeOf(error) };
+    if (isNoRepository(error)) return { cleared: false, remaining: 0, errorCode: null };
+    return { cleared: false, remaining: 0, errorCode: errorCodeOf(error) };
   }
 }
 
@@ -90,21 +102,27 @@ export function formatDecisionNotice(pending) {
 }
 
 /**
- * Decide whether a finished Bash command verifiably published decision-log.md.
- * Anything ambiguous (cd/-C redirection, extra refspecs, no reflog baseline,
- * interrupted, stale commit) returns false so the queue is not cleared.
+ * Return the cutoff instant (ms) when this finished Bash command verifiably published decision-log.md, else null.
+ * Commit: the output must print the new commit's short SHA, that SHA must be HEAD, the HEAD reflog entry must be a commit,
+ * and HEAD must touch decision-log.md. Cutoff = committer time of that commit.
+ * Push: the output must not show a failure, the upstream reflog's last entry must be "update by push", and the pushed range
+ * must touch decision-log.md. Cutoff = that push time.
+ * Anything ambiguous returns null so the queue is not cleared.
  */
 export function bashPublishedDecisionLog(input) {
   const command = typeof input?.tool_input?.command === "string" ? input.tool_input.command : "";
   const cwd = typeof input?.cwd === "string" && input.cwd ? input.cwd : process.cwd();
-  if (input?.tool_response?.interrupted === true) return false;
-  if (!/(^|[;&|\s])git\s+(commit|push)\b/.test(command)) return false;
+  const response = input?.tool_response && typeof input.tool_response === "object" ? input.tool_response : {};
+  const stdout = typeof response.stdout === "string" ? response.stdout : "";
+  const stderr = typeof response.stderr === "string" ? response.stderr : "";
+  if (response.interrupted === true) return null;
+  if (!/(^|[;&|\s])git\s+(commit|push)\b/.test(command)) return null;
   // Commands that may point git at another checkout are ambiguous: do not clear.
-  if (/(^|\s)cd\s|\s-C\s|--git-dir|--work-tree|\$\(|`/.test(command)) return false;
+  if (/(^|\s)cd\s|\s-C\s|--git-dir|--work-tree|\$\(|`/.test(command)) return null;
   const segment = command.match(/git\s+(commit|push)\b([^;&|\n]*)/);
-  if (!segment) return false;
-  if (segment[1] === "commit") return headCommitTouchesDecisionLog(cwd);
-  return pushedRangeTouchesDecisionLog(cwd, segment[2]);
+  if (!segment) return null;
+  if (segment[1] === "commit") return verifiedCommitCutoff(cwd, stdout);
+  return verifiedPushCutoff(cwd, segment[2], stderr);
 }
 
 /** Tool-level entry used by the hook dispatcher. Fail-open: returns a no-op on any unexpected error. */
@@ -115,8 +133,9 @@ export function decisionQueuePostToolUse(input) {
     recordOwnerDecisions(cwd, input.tool_input, input.tool_response);
     return {};
   }
-  if (toolName === "Bash" && bashPublishedDecisionLog(input)) {
-    clearOwnerDecisions(cwd);
+  if (toolName === "Bash") {
+    const cutoff = bashPublishedDecisionLog(input);
+    if (cutoff !== null) clearOwnerDecisions(cwd, cutoff);
   }
   return {};
 }
@@ -131,18 +150,34 @@ function answeredEntries(toolInput, toolResponse) {
     if (!item || typeof item.question !== "string") continue;
     const raw = answers.get(item.question);
     if (raw === undefined) continue;
-    const values = Array.isArray(raw) ? raw : [raw];
+    const values = Array.isArray(raw) ? raw.flatMap(value => splitAnswer(value, item.options)) : splitAnswer(raw, item.options);
     const labels = [...new Set(values.map(value => answerLabel(value, item.options)).filter(Boolean))];
     for (const label of labels) {
       entries.push({
-        header: safeText(item.header, HEADER_MAX),
-        summary: safeText(item.question, SUMMARY_MAX),
+        header: safeText(item.header, HEADER_MAX, REDACTED_HEADER),
+        summary: safeText(item.question, SUMMARY_MAX, REDACTED_SUMMARY),
         question_hash: sha256(normalizeSpace(item.question)),
         answer_label: label,
       });
     }
   }
   return entries;
+}
+
+// 여러 개를 고른 답이 "A, B" 한 문자열로 오면 선택지 라벨과 맞는지 먼저 보고, 맞지 않으면 ", "로 나눈다.
+function splitAnswer(value, options) {
+  if (typeof value !== "string") return [value];
+  const whole = normalizeSpace(value);
+  if (!whole) return [];
+  if (matchOption(whole, options)) return [whole];
+  return whole.split(/\s*,\s*/).filter(Boolean);
+}
+
+function matchOption(value, options) {
+  if (!Array.isArray(options)) return null;
+  const wanted = normalizeSpace(value).toLowerCase();
+  return options.find(candidate => candidate && typeof candidate.label === "string"
+    && normalizeSpace(candidate.label).toLowerCase() === wanted) || null;
 }
 
 function answerMap(toolResponse) {
@@ -167,16 +202,16 @@ function answerLabel(value, options) {
   if (typeof value !== "string") return null;
   const trimmed = normalizeSpace(value);
   if (!trimmed) return null;
-  const option = Array.isArray(options)
-    ? options.find(candidate => candidate && typeof candidate.label === "string" && normalizeSpace(candidate.label).toLowerCase() === trimmed.toLowerCase())
-    : null;
-  return option ? normalizeSpace(option.label).slice(0, 60) : FREE_TEXT_LABEL;
+  const option = matchOption(trimmed, options);
+  if (!option) return FREE_TEXT_LABEL;
+  const label = normalizeSpace(option.label);
+  return SECRET_LIKE.test(label) ? FREE_TEXT_LABEL : Array.from(label).slice(0, LABEL_MAX).join("");
 }
 
-function safeText(value, max) {
+function safeText(value, max, redacted) {
   const text = normalizeSpace(value);
   if (!text) return "";
-  if (SECRET_LIKE.test(text)) return max === HEADER_MAX ? "(생략)" : REDACTED_SUMMARY;
+  if (SECRET_LIKE.test(text)) return redacted;
   return Array.from(text).slice(0, max).join("");
 }
 
@@ -240,26 +275,39 @@ function touchesDecisionLog(paths) {
   return paths.some(file => path.posix.basename(file.trim()) === DECISION_LOG_BASENAME);
 }
 
-function headCommitTouchesDecisionLog(cwd) {
-  const time = git(cwd, ["log", "-1", "--format=%ct", "HEAD"]);
-  if (time === null) return false;
-  const ageSeconds = Date.now() / 1000 - Number(time.trim());
-  if (!Number.isFinite(ageSeconds) || ageSeconds < -5 || ageSeconds > COMMIT_RECENT_SECONDS) return false;
+// git commit 출력의 "[branch abc1234] 제목"에서 새 커밋 SHA를 얻는다. "nothing to commit"처럼 실패한 commit에는 이 줄이 없다.
+function verifiedCommitCutoff(cwd, stdout) {
+  const printed = /^\[[^\]\n]* ([0-9a-f]{7,40})\]/m.exec(stdout);
+  if (!printed) return null;
+  const head = git(cwd, ["rev-parse", "HEAD"])?.trim();
+  if (!head || !head.startsWith(printed[1])) return null;
+  const reflog = git(cwd, ["reflog", "show", "-1", "--date=unix", "HEAD"]);
+  if (!reflog || !head.startsWith(reflog.trim().split(" ")[0]) || !/HEAD@\{\d+\}: commit/.test(reflog)) return null;
+  const committed = git(cwd, ["log", "-1", "--format=%ct", "HEAD"]);
+  if (committed === null) return null;
+  const committedMs = Number(committed.trim()) * 1000;
+  if (!Number.isFinite(committedMs) || Date.now() - committedMs > COMMIT_RECENT_SECONDS * 1000) return null;
   const files = git(cwd, ["show", "--name-only", "--format=", "HEAD"]);
-  return files !== null && touchesDecisionLog(files.split("\n"));
+  return files !== null && touchesDecisionLog(files.split("\n")) ? committedMs : null;
 }
 
-// git push 인자는 플래그·원격·현재 브랜치 이름만 허용한다. 그 밖의 refspec은 판정 불가로 본다.
-function pushedRangeTouchesDecisionLog(cwd, args) {
+// git push 인자는 플래그·원격·현재 브랜치 이름만 허용한다. 실패 출력이 있으면 비우지 않는다.
+function verifiedPushCutoff(cwd, args, stderr) {
+  if (PUSH_FAILURE.test(stderr)) return null;
   const branch = git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])?.trim();
-  if (!branch || branch === "HEAD") return false;
+  if (!branch || branch === "HEAD") return null;
   const positional = args.trim().split(/\s+/).filter(token => token && !token.startsWith("-"));
   // 허용: 원격 이름, 현재 브랜치, HEAD, 같은 이름의 refspec(HEAD:<branch>, <branch>:<branch>). 다른 대상이면 판정하지 않는다.
   const allowedTokens = new Set(["origin", branch, "HEAD", `HEAD:${branch}`, `${branch}:${branch}`]);
-  if (!positional.every(token => allowedTokens.has(token))) return false;
+  if (!positional.every(token => allowedTokens.has(token))) return null;
   const before = git(cwd, ["rev-parse", "-q", "--verify", "@{u}@{1}"])?.trim();
   const after = git(cwd, ["rev-parse", "-q", "--verify", "@{u}"])?.trim();
-  if (!before || !after || before === after) return false;
+  if (!before || !after || before === after) return null;
+  const upstream = git(cwd, ["rev-parse", "--symbolic-full-name", "@{u}"])?.trim();
+  if (!upstream) return null;
+  const reflog = git(cwd, ["reflog", "show", "-1", "--date=unix", upstream]);
+  const pushed = reflog && /@\{(\d+)\}: update by push/.exec(reflog);
+  if (!pushed) return null;
   const files = git(cwd, ["diff", "--name-only", before, after]);
-  return files !== null && touchesDecisionLog(files.split("\n"));
+  return files !== null && touchesDecisionLog(files.split("\n")) ? Number(pushed[1]) * 1000 : null;
 }
