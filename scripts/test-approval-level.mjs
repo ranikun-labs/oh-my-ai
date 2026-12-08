@@ -149,6 +149,15 @@ ok("RM-005 goal stop conditions are a minimum list, not a closed one (RPL-349 re
   assert.match(sec, /암묵 호출\)은 여전히 제안만/);
   assert.match(sec, /allow_implicit_invocation: false/);
   const skill = fs.readFileSync(path.join(root, "skills", "dev-main-flow", "SKILL.md"), "utf8");
+  const h = fs.readFileSync(path.join(root, "instructions", "harness.md"), "utf8");
+  assert.match(sec, /RPL-349 Jira 코멘트 11182/);
+  assert.doesNotMatch(h, /`dev-main-flow` — 대표 진입[^\n]*긴 실행은 명시 호출만/);
+  assert.match(h, /`dev-main-flow` — 대표 진입[^\n]*승인된 Objective에 대한 Owner 요청/);
+  assert.match(h, /Owner가 승인한 Objective는 자연어 요청으로도 진행 방식/);
+  assert.match(h, /AI가 스스로 제안하는 호출은 제안만 한다/);
+  assert.match(skill, /a long run starts on explicit invocation or on an Owner request for an already-approved Objective/);
+  assert.doesNotMatch(skill, /a long run starts only on explicit invocation/);
+  assert.match(h, /Codex 정책: `dev-main-flow`는 2026-12-02 Owner 승인으로 `allow_implicit_invocation: false`\(Codex 암묵 호출 금지, 긴 실행은 명시 호출만\)/);
   assert.match(skill.split("## Run mode")[1]?.split("\n## ")[0] ?? "", /approved Objective/);
 });
 
