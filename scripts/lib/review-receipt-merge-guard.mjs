@@ -365,7 +365,7 @@ export function evaluateMergeReceiptGuard(hookInput, env = process.env) {
     for (const t of targets) {
       if (t.problem) return denyOutput(t.problem);
       if (!isSha(t.sha)) return denyOutput("sha 인자가 없거나 40자리 소문자 hex가 아니어서 병합할 HEAD를 고정할 수 없습니다(SHA 고정 병합 규칙 위반)");
-      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env });
+      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env, cwd });
       if (!v.ok) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}]`);
     }
     if (stats.unquotedGh > stats.analyzedGh && MERGE_TEXT_RE.test(command)) {

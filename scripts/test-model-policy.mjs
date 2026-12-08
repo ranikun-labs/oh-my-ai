@@ -869,6 +869,17 @@ check("RPL-395 reviewerDefaults 는 등급 튜플 복사본을 돌려주고 알 
   assert.throws(() => reviewerDefaults(p, "critical"), TypeError);
 });
 
+// FX-MP-031 (RPL-395 리뷰 Fix 1): 등급 허용 목록이 약해지면 diff 에 REMOVED·ADDED 로 드러나야 한다.
+check("FX-MP-031 review_grades 약화(gate: strong@high -> weak@low)가 diff 에 REMOVED 와 ADDED 로 나온다", () => {
+  const active = withGrades({ gate: [reviewTuple("example-large", "high")] });
+  const candidate = withGrades({ gate: [reviewTuple("example-small", "low")] });
+  const report = diffPolicies(active, candidate);
+  const byPath = new Map(report.changes.map(c => [c.path, c.change]));
+  assert.equal(byPath.get("review_grades.gate[example/example-large@high]"), "REMOVED");
+  assert.equal(byPath.get("review_grades.gate[example/example-small@low]"), "ADDED");
+  assert.ok(report.summary.removed >= 1 && report.summary.added >= 1, JSON.stringify(report.summary));
+});
+
 let passed = 0;
 const failures = [];
 for (const { name, fn } of cases) {

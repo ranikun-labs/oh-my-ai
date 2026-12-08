@@ -555,6 +555,10 @@ function flattenPolicy(policy) {
     for (const rule of list(entry.default)) out.set(`roles.${role}.default[${rule.runtime}|${rule.risk}]`, tupleKey(rule));
   }
   for (const pair of list(policy.substitutions)) out.set(`substitutions[${tupleKey(pair.from)} -> ${tupleKey(pair.to)}]`, "PAIR");
+  // RPL-395: 검수 등급 허용 목록. 항목이 빠지면 REMOVED, 새로 생기면 ADDED 로 보인다(약화를 diff 에서 숨기지 않는다).
+  for (const [grade, entries] of Object.entries(isRecord(policy.review_grades) ? policy.review_grades : {})) {
+    for (const t of list(entries)) out.set(`review_grades.${grade}[${t.provider}/${t.model}@${t.effort}]`, "ALLOWED");
+  }
   for (const [task, limit] of Object.entries(policy.cost_limits ?? {})) out.set(`cost_limits[${task}]`, JSON.stringify(limit));
   return out;
 }
