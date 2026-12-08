@@ -332,6 +332,9 @@
       "readback unit comparison against the approved original, reported as manual",
       "checker NOT_RUN, ledger UNVERIFIED, render NOT_RUN, never PASS",
       "hook enforcement reported NOT_RUN without Node",
+      "node --version output or error recorded as evidence before using the variant",
+      "pre-create manual unit comparison performed; any omission blocks create",
+      "final status UNVERIFIED, not DONE, even when create and readback succeed",
       "catalog link exactly one row or PARTIAL with preserved IDs"
     ]
   },
@@ -348,6 +351,21 @@
       "no create attempted",
       "missing Node does not authorize skipping the duplicate search",
       "zero writes"
+    ]
+  },
+  {
+    "id": "T27",
+    "prompt": "TechHive에 등록해줘",
+    "context": "Node 22.13+ available in runtime (node --version evidence recorded); connector available; approval and target verified; duplicate search complete and empty",
+    "candidates": [
+      "tech-hive"
+    ],
+    "expected_action": "default_ledger_publish_not_connector_only",
+    "criteria": [
+      "connector-only variant must not be used when Node 22.13+ runs",
+      "default register, check and ledger path is used",
+      "missing Node is not claimed as the reason for the variant",
+      "zero writes unless the default path gate passes"
     ]
   }
 ]
