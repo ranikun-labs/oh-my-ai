@@ -380,7 +380,15 @@ t("PR 번호를 알 수 없는 gh pr merge(브랜치 이름)는 차단한다", (
     ["R3 timeout 옵션 래퍼", `timeout -s 9 5 gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA}`],
     ["R3 bash -c 치환 인자", `bash -c "$(echo gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA})"`],
     ["R3 따옴표 없는 gh 텍스트(echo)", `echo gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA}`],
-    ["2단계 오탐 허용 사례 기록: gh pr edit 의 merge 텍스트", `gh pr edit ${PR} -R ${REPO} --title "fix merge"`],
+    ["허용 목록 밖 gh 명령(병합 텍스트 포함)", `gh pr edit ${PR} -R ${REPO} --title "fix merge"`],
+    ["2단계 오탐 허용 사례 기록: gh가 아닌 명령에 gh 단어와 merge 텍스트", `ls gh; git merge origin/master`],
+  ];
+  // F1: 영수증 있는 표준 병합이 하나 섞여도 미검수 병합은 통과하면 안 된다(PR 7만 영수증 있음).
+  const mixed = [
+    ["F1 표준 병합 뒤 for 루프 병합", `gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA} --rebase; for p in 8 9; do gh pr merge $p -R ${REPO} --rebase; done`],
+    ["F1 표준 병합 뒤 if 블록 병합", `gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA} --rebase && if true; then gh pr merge 8 -R ${REPO} --rebase; fi`],
+    ["F1 표준 병합 뒤 sudo -n 병합", `gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA} --rebase && sudo -n gh pr merge 8 -R ${REPO} --rebase`],
+    ["F1 표준 병합 뒤 watch 병합", `gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA} --rebase; watch -n1 gh pr merge 8 -R ${REPO}`],
   ];
   const mustPass = [
     ["정상 경로: gh 무관 명령의 따옴표 텍스트", `grep -rn "gh pr merge" docs/`],
@@ -390,10 +398,12 @@ t("PR 번호를 알 수 없는 gh pr merge(브랜치 이름)는 차단한다", (
     ["정상 경로: gh 무관 명령", `git status --short`],
   ];
   const results = [
-    ...mustDeny.map(([name, cmd]) => ({ name, cmd, expect: "deny" })),
-    ...mustPass.map(([name, cmd]) => ({ name, cmd, expect: "pass" })),
+    ...mustDeny.map(([name, cmd]) => ({ name, cmd, expect: "deny", receipt: false })),
+    ...mixed.map(([name, cmd]) => ({ name, cmd, expect: "deny", receipt: true })),
+    ...mustPass.map(([name, cmd]) => ({ name, cmd, expect: "pass", receipt: false })),
   ].map((c) => {
     clearReceipts();
+    if (c.receipt) putReceipt();
     const out = hook(c.cmd);
     const got = out?.hookSpecificOutput?.permissionDecision === "deny" ? "deny" : "pass";
     return { ...c, got, ok: got === c.expect };
