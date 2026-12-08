@@ -5,12 +5,17 @@
 // 로컬 작업 트리는 읽지 않는다. 커밋 트리를 임시 디렉터리에 풀어 manifest 를 재생성하고,
 // 커밋된 knowledge-manifest.json 과 다르면(drift) 그 레포는 제외한다(fail-closed).
 // 판정은 manifest 필드만 쓴다(superseded_scope·remaining_valid_scope·*_notes 포함, RPL-318).
+// RPL-357 2단계: 판정은 knowledge-core.mjs(judgeSnapshot), 로컬 파일 읽기는 knowledge-local.mjs 가 맡는다.
+// 이 파일에는 git 으로 원격·커밋을 확인하고 임시 트리를 만드는 로컬 어댑터와 조회 CLI 만 남는다.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { MANIFEST_FILE, TYPES, buildManifest, serializeManifest } from "./knowledge.mjs";
+import { TYPES, judgeSnapshot, keywordsOf } from "./knowledge-core.mjs";
+import { createLocalSource } from "./knowledge-local.mjs";
+
+export { judge } from "./knowledge-core.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_CONFIG = path.resolve(here, "..", "..", "config", "knowledge-repos.json");
@@ -110,11 +115,6 @@ export function redactText(raw) {
     .replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s'"?#]*)[?#][^\s'"]*/gi, "$1");
 }
 
-function readTitle(text) {
-  const m = /^#\s+(.+?)\s*$/m.exec(text);
-  return m ? m[1] : null;
-}
-
 // 커밋 트리를 임시 디렉터리에 푼다. 작업 트리·export-ignore 와 무관하게 index 의 blob 을 그대로 쓴다.
 function extractTree(clone, sha, tmp) {
   const idx = path.join(tmp, "..index");
@@ -128,103 +128,6 @@ function extractTree(clone, sha, tmp) {
   const init = git(tmp, ["init", "-q"]);
   if (init.status !== 0) return { ok: false, error: `임시 트리 init 실패: ${firstLine(init.stderr)}` };
   return { ok: true };
-}
-
-// supersedes 간선으로 자기 자신에 닿는 문서 id 집합(순환).
-function cyclicIds(docs, byId) {
-  const out = new Set();
-  for (const d of docs) {
-    const seen = new Set();
-    const stack = [...d.supersedes];
-    while (stack.length) {
-      const t = stack.pop();
-      if (t === d.id) {
-        out.add(d.id);
-        break;
-      }
-      if (seen.has(t) || !byId.has(t)) continue;
-      seen.add(t);
-      stack.push(...byId.get(t).supersedes);
-    }
-  }
-  return out;
-}
-
-// 대체 표기의 부분 여부(규칙 10): X.superseded_by_notes[대체자] 또는 대체자.supersedes_notes[X] 가 "partial" 로 시작.
-function partialNoteOf(doc, sid, byId) {
-  const own = doc.superseded_by_notes?.[sid];
-  if (own && /^partial/i.test(own)) return own;
-  const other = byId.get(sid)?.supersedes_notes?.[doc.id];
-  if (other && /^partial/i.test(other)) return other;
-  return null;
-}
-
-// §3.4 선택 규칙 1~11을 위에서 아래로 첫 일치로 판정한다.
-// 반환: { eligibility: effective|partial|uncertain|draft|excluded, reason, effective_scope, evidence }
-export function judge(doc, byId, cyclic) {
-  const sb = doc.superseded_by ?? [];
-  const remaining = doc.remaining_valid_scope;
-  const hasScopeField = doc.superseded_scope !== undefined || remaining !== undefined;
-  const remainingNonEmpty = Array.isArray(remaining) && remaining.length > 0;
-  const evidence = { superseded_by: sb, superseded_scope: doc.superseded_scope ?? null, remaining_valid_scope: remaining ?? null };
-
-  if (cyclic.has(doc.id)) return { eligibility: "uncertain", reason: "cycle", evidence };
-  if (doc.status === "deprecated") return { eligibility: "excluded", reason: "deprecated", evidence };
-  if (doc.status === "superseded") return { eligibility: "excluded", reason: "superseded_status", evidence };
-  if (doc.status == null) return { eligibility: "uncertain", reason: "unmapped_status", evidence };
-  if (doc.status === "draft") return { eligibility: "draft", reason: "draft", evidence };
-  if (sb.length === 0) return { eligibility: "effective", reason: null, evidence };
-  if (sb.length >= 2) return { eligibility: "uncertain", reason: "multiple_superseders", evidence };
-
-  const note = partialNoteOf(doc, sb[0], byId);
-  evidence.partial_note = note;
-  if (!hasScopeField) return { eligibility: "excluded", reason: "superseded_unscoped", evidence };
-  if (!remainingNonEmpty) {
-    if (note) return { eligibility: "uncertain", reason: "scope_field_conflict", evidence };
-    return { eligibility: "excluded", reason: "superseded_full", evidence };
-  }
-  return { eligibility: "partial", reason: null, effective_scope: remaining, evidence };
-}
-
-function keywordsOf(topic) {
-  return (topic ?? "").split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
-}
-
-// 키워드 대소문자 무시 부분 일치. 대상: id, path, 제목, 범위 항목.
-function matchTopic(doc, keys) {
-  const fields = [doc.id, doc.path, doc.title ?? "", ...(doc.superseded_scope ?? []), ...(doc.remaining_valid_scope ?? [])].map(f => String(f).toLowerCase());
-  return keys.filter(k => fields.some(f => f.includes(k)));
-}
-
-// 한 레포의 문서 목록을 판정한다. 그래프(대체 관계)는 타입 필터와 무관하게 전체 문서로 만든다.
-function judgeRepo(repoId, docs, opts, keys) {
-  const byId = new Map(docs.map(d => [d.id, d]));
-  const cyclic = cyclicIds(docs, byId);
-  const results = [];
-  const excluded = [];
-  for (const d of docs) {
-    if (!opts.types.includes(d.type)) continue;
-    const matched = keys.length ? matchTopic(d, keys) : [];
-    if (keys.length && matched.length === 0) continue;
-    const j = judge(d, byId, cyclic);
-    const base = { repo: repoId, id: d.id, path: d.path, type: d.type, title: d.title ?? null, status: d.status, ...(d.status_raw !== undefined ? { status_raw: d.status_raw } : {}) };
-    let eligibility = j.eligibility;
-    let reason = j.reason;
-    if (eligibility === "draft" && !opts.includeDraft) {
-      eligibility = "excluded";
-      reason = "draft_hidden";
-    }
-    if (eligibility === "partial" && opts.noPartial) {
-      eligibility = "excluded";
-      reason = "partial_hidden";
-    }
-    if (eligibility === "excluded") {
-      excluded.push({ ...base, reason, superseded_by: d.superseded_by, evidence: j.evidence });
-    } else {
-      results.push({ ...base, eligibility, ...(reason ? { reason } : {}), effective_scope: j.effective_scope ?? null, superseded_by: d.superseded_by, matched });
-    }
-  }
-  return { results, excluded };
 }
 
 // 레포 한 개를 조회한다. 반환: { coverage, warnings, judged: {results, excluded} | null }
@@ -273,36 +176,18 @@ function processRepo(repo, root, opts, keys) {
     coverage.state = "offline";
     warnings.push({ repo: repo.id, code: "offline", message: `--offline: fetch 없이 로컬 ${ref}(${coverage.manifest_sha.slice(0, 7)}) 기준. 최신이 아닐 수 있다` });
   }
-
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ohmyai-resolve-"));
   try {
     const ex = extractTree(clone, coverage.manifest_sha, tmp);
     if (!ex.ok) return stop("unreachable", ex.error);
-
-    const manifestPath = path.join(tmp, MANIFEST_FILE);
-    if (!fs.existsSync(manifestPath)) return stop("manifest_missing", `${MANIFEST_FILE} 없음 (${ref})`);
-    const committed = fs.readFileSync(manifestPath, "utf8");
-
-    const built = buildManifest(tmp);
-    for (const w of built.warnings) warnings.push({ repo: repo.id, code: "manifest_warning", message: w });
-    if (built.errors.length > 0) {
-      return stop("structure_error", `manifest 구조 오류 ${built.errors.length}건 (제외): ${built.errors[0]}`);
+    // 판정은 코어가 한다. 임시 트리를 로컬 원천으로 넘기고, 코어가 낸 경고·상태를 레포 id와 함께 옮긴다.
+    const snap = judgeSnapshot({ repoId: repo.id, ref, source: createLocalSource(tmp), opts, keys });
+    for (const w of snap.warnings) warnings.push({ repo: repo.id, ...w });
+    if (snap.state !== "ok") {
+      coverage.state = snap.state;
+      return { coverage, warnings, judged: null };
     }
-    if (serializeManifest(built.manifest) !== committed) {
-      return stop("drift", `${MANIFEST_FILE} 이 ${ref} 원본과 다르다 (제외). 생성: ohmyai knowledge manifest <docs-repo> --apply`);
-    }
-
-    const docs = [];
-    for (const d of built.manifest.documents) {
-      const abs = path.join(tmp, d.path);
-      if (!fs.existsSync(abs)) {
-        warnings.push({ repo: repo.id, code: "doc_missing", message: `${d.id}: ${d.path} 파일 없음 (제외)` });
-        continue;
-      }
-      docs.push({ ...d, title: readTitle(fs.readFileSync(abs, "utf8")) });
-    }
-    // doc_missing 문서는 판정 대상에서만 빠진다. 대체 그래프는 나머지로 만든다.
-    return { coverage, warnings, judged: judgeRepo(repo.id, docs, opts, keys) };
+    return { coverage, warnings, judged: snap.judged };
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
