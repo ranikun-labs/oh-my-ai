@@ -650,6 +650,21 @@ check("arm: usage session 텍스트 블록에 실험 arm 줄이 붙고, arm 이 
   assert.equal(untagged.stdout, EXPECTED_BLOCK);
 });
 
+check("advisor 회귀: iterations 만 있고 advisor 근거가 없는 일반 요청은 어드바이저 없는 출력과 byte 동일", () => {
+  // 실제 JSONL 은 advisor 를 안 쓴 요청에도 usage.iterations(type=message)를 남긴다.
+  const plain = '{"type":"assistant","sessionId":"synth-plain","requestId":"plain-1","timestamp":"__TODAY_10__","message":{"id":"pmsg-1","model":"claude-synth-a","usage":{"input_tokens":12,"output_tokens":7}}}';
+  const withIterations = '{"type":"assistant","sessionId":"synth-plain","requestId":"plain-1","timestamp":"__TODAY_10__","message":{"id":"pmsg-1","model":"claude-synth-a","usage":{"input_tokens":12,"output_tokens":7,"iterations":[{"type":"message","input_tokens":12,"output_tokens":7}]}}}';
+  const base = parseClaudeSessionJsonl(fill(plain)).records;
+  const variant = parseClaudeSessionJsonl(fill(withIterations)).records;
+  assert.equal(variant[0].usage.advisor, null, "advisor 근거 없으면 관측 없음");
+  const baseSummary = summarizeUsage(base, { groupBy: "agent", window });
+  const variantSummary = summarizeUsage(variant, { groupBy: "agent", window });
+  assert.equal(renderUsageText(variantSummary), renderUsageText(baseSummary));
+  assert.equal(claudeSessionUsageF1Block(variantSummary), claudeSessionUsageF1Block(baseSummary));
+  assert.equal(claudeSessionUsageF1Block(variantSummary).includes("어드바이저"), false);
+  assert.equal(renderUsageText(variantSummary).includes("어드바이저"), false);
+});
+
 fs.rmSync(root, { recursive: true, force: true });
 
 let failed = 0;

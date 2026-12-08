@@ -50,15 +50,16 @@ function asObj(value) {
 }
 
 // 어드바이저 사용량 한 요청 분. 관측 근거가 없으면 null(UNKNOWN)이다(0으로 채우지 않는다).
-// - top.advisorModel 또는 usage.iterations 중 하나라도 있으면 관측된 것으로 본다.
-// - iterations 가 있으면 type=advisor_message 항목 수가 호출 수다(0건도 관측된 0).
+// - 관측 근거는 top.advisorModel 이 있거나 type=advisor_message 항목이 1건 이상인 경우뿐이다.
+//   실제 JSONL 은 어드바이저를 쓰지 않은 일반 요청에도 usage.iterations(type 은 message 등)를 남기므로,
+//   iterations 가 있다는 사실만으로는 관측으로 보지 않는다.
+// - iterations 가 있고 근거가 있으면 advisor_message 항목 수가 호출 수다.
 // - iterations 가 없고 advisorModel 만 있으면 호출 수는 null(UNKNOWN), 모델만 알려진다.
 // - 토큰은 advisor_message 항목들의 합이다. 필드가 하나라도 없으면 그 필드는 null(부분 합을 전체처럼 쓰지 않는다).
 // - cacheWrite 는 1h + 5m 이고, 한쪽이라도 없으면 null이다.
 function parseAdvisor(top, rawUsage) {
   const modelTop = asStr(top.advisorModel);
   const iterations = Array.isArray(rawUsage.iterations) ? rawUsage.iterations : null;
-  if (iterations === null && modelTop === null) return null;
 
   const models = new Set(modelTop === null ? [] : [modelTop]);
   const sums = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -84,6 +85,9 @@ function parseAdvisor(top, rawUsage) {
       else sums[field] += values[field];
     }
   }
+
+  // 근거가 없으면(advisorModel 없음, advisor_message 0건) 관측 없음이다. iterations 존재만으로는 관측으로 보지 않는다.
+  if (modelTop === null && calls === 0) return null;
 
   const tokens = {};
   for (const field of ADVISOR_TOKEN_FIELDS) {
