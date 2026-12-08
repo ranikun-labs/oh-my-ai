@@ -1,0 +1,95 @@
+#!/usr/bin/env node
+// RPL-292: GitHub Actions 배포 workflow와 OIDC 역할 템플릿을 정적으로 검사한다. AWS·네트워크를 부르지 않는다.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const WF = fs.readFileSync(path.join(ROOT, ".github/workflows/remote-harness-lambda-deploy.yml"), "utf8");
+const CF = fs.readFileSync(path.join(ROOT, "server/deploy/github-oidc-deploy-role.yaml"), "utf8");
+
+// 주석 줄을 뺀 본문 (주석 속 설명이 금지어 검사에 걸리지 않게 한다)
+const strip = (t) => t.split("\n").filter((l) => !/^\s*#/.test(l)).map((l) => l.replace(/\s#\s.*$/, "")).join("\n");
+const wf = strip(WF);
+const cf = strip(CF);
+
+test("workflow permissions는 id-token write와 contents read뿐이다", () => {
+  const m = wf.match(/^permissions:\n((?:[ ]{2}\S.*\n)+)/m);
+  assert.ok(m, "top-level permissions 필요");
+  const lines = m[1].trim().split("\n").map((l) => l.trim()).sort();
+  assert.deepEqual(lines, ["contents: read", "id-token: write"]);
+  assert.equal((wf.match(/^[ ]+permissions:/gm) || []).length, 0, "job 수준 permissions 확장 금지");
+});
+
+test("environment lambda-pilot, concurrency, 저장소·브랜치 조건", () => {
+  assert.match(wf, /^\s+environment: lambda-pilot$/m);
+  assert.match(wf, /group: remote-harness-lambda-pilot\n\s+cancel-in-progress: false/);
+  assert.match(wf, /if: github\.repository == 'ranikun-labs\/oh-my-ai' && github\.ref == 'refs\/heads\/master'/);
+  assert.match(wf, /role-duration-seconds: 900/);
+  assert.match(wf, /role-to-assume: \$\{\{ vars\.AWS_DEPLOY_ROLE_ARN \}\}/);
+});
+
+test("모든 uses는 40자리 SHA로 고정", () => {
+  const uses = [...wf.matchAll(/^\s*(?:- )?uses:\s*(\S+)/gm)].map((m) => m[1]);
+  assert.ok(uses.length >= 3);
+  for (const u of uses) assert.match(u, /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/, `SHA 고정 아님: ${u}`);
+});
+
+test("action 입력은 destroy·delete-url·fetch-token을 허용하지 않는다", () => {
+  assert.doesNotMatch(wf, /destroy|delete-url|fetch-token/);
+  assert.match(wf, /status\|deploy\|stop\|resume\) ;;/);
+  // 입력을 run 스크립트에 직접 끼우지 않는다 (환경변수로만 전달)
+  assert.doesNotMatch(wf, /run:[\s\S]{0,400}\$\{\{\s*(inputs|github\.event\.inputs)\./);
+});
+
+test("workflow는 토큰을 읽거나 출력하지 않고 secrets를 쓰지 않는다", () => {
+  assert.doesNotMatch(wf, /secrets\./);
+  assert.doesNotMatch(wf, /REMOTE_HARNESS_PILOT_TOKEN/);
+  assert.doesNotMatch(wf, /--budget-email/);
+  assert.doesNotMatch(wf, /\bset -x\b|\bxtrace\b/);
+});
+
+test("배포 후 검증: 401과 동시 실행 2", () => {
+  assert.match(wf, /"\$code" = "401"/);
+  assert.match(wf, /"\$conc" = "2"/);
+  assert.match(wf, /exit 1/);
+});
+
+test("신뢰 정책: 정확한 environment subject와 StringEquals", () => {
+  assert.match(cf, /StringEquals:\n\s+token\.actions\.githubusercontent\.com:aud: sts\.amazonaws\.com\n\s+token\.actions\.githubusercontent\.com:sub: repo:ranikun-labs\/oh-my-ai:environment:lambda-pilot\n/);
+  assert.doesNotMatch(cf, /StringLike/);
+  assert.doesNotMatch(cf, /:sub:.*\*/);
+  assert.match(cf, /ClientIdList:\n\s+- sts\.amazonaws\.com/);
+  assert.equal((cf.match(/sts:AssumeRoleWithWebIdentity/g) || []).length, 1);
+});
+
+test("권한 정책: 와일드카드 Action 없음, 파괴적 Action 없음, * 리소스는 GetCallerIdentity뿐", () => {
+  assert.doesNotMatch(cf, /Action:\s*["']?\*|-\s*["']?\*["']?\s*$/m);
+  assert.doesNotMatch(cf, /(lambda|iam|logs|budgets|sts):\*/);
+  assert.doesNotMatch(cf, /lambda:Delete|iam:Delete|logs:Delete|budgets:Delete|DeleteFunctionUrlConfig|RemovePermission|iam:Attach|iam:CreatePolicy|iam:UpdateAssumeRolePolicy/);
+  const stmts = cf.split(/\n\s+- Sid: /).slice(1);
+  assert.ok(stmts.length >= 6);
+  for (const s of stmts) {
+    const sid = s.split("\n")[0].trim();
+    if (/Resource:\s*"\*"/.test(s)) {
+      assert.equal(sid, "WhoAmI");
+      assert.match(s, /Action: sts:GetCallerIdentity\n/);
+    }
+  }
+  assert.match(cf, /iam:PassedToService: lambda\.amazonaws\.com/);
+  const pass = stmts.find((s) => s.startsWith("PassExecRoleToLambdaOnly"));
+  assert.match(pass, /Action: iam:PassRole/);
+});
+
+test("스크립트가 쓰는 Lambda·IAM API가 정책에 모두 있다", () => {
+  for (const a of ["lambda:CreateFunction", "lambda:UpdateFunctionCode", "lambda:UpdateFunctionConfiguration",
+    "lambda:PutFunctionConcurrency", "lambda:GetFunctionConcurrency", "lambda:GetFunctionConfiguration",
+    "lambda:CreateFunctionUrlConfig", "lambda:GetFunctionUrlConfig", "lambda:AddPermission", "lambda:ListTags",
+    "iam:GetRole", "iam:CreateRole", "iam:PutRolePolicy", "iam:ListRoleTags", "iam:PassRole",
+    "logs:CreateLogGroup", "logs:PutRetentionPolicy", "logs:DescribeLogGroups", "logs:ListTagsForResource",
+    "budgets:ViewBudget", "sts:GetCallerIdentity"]) {
+    assert.ok(cf.includes(a), `누락: ${a}`);
+  }
+});
