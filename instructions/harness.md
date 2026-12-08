@@ -88,6 +88,7 @@
 - 설계·아키텍처·계약(API·이벤트·DB·권한) 작업을 시작하거나 ADR·spec을 근거로 삼기 전에는 `knowledge-resolve` 스킬로 `ohmyai knowledge resolve`를 먼저 실행해 현재 유효한 문서를 확인한다.
 - 계약(API·이벤트·DB·권한)을 바꿀 때는 연결된 docs 레포 spec을 먼저 고치고 코드는 그 다음에 바꾼다. docs 짝을 확신할 수 없으면 docs 갱신을 보류하고 Owner에게 묻는다.
 - Owner 결정은 확정 즉시 그 제품 docs 레포의 결정 기록에 한 줄(날짜·결정·근거 링크·Jira 키)을 추가한다. Jira·`docs/context/`에는 링크만 둔다. 비공개 결정(가격·사업 판단·내부 계획 등 문서 산출물 추적 정책 대상)은 공개 레포에 적지 않고 승인된 비공개 위치에만 기록한다.
+- GitHub 저장소 설정·environment 보호·OIDC·IAM 설정(신뢰·권한 정책 포함)은 운영 세션 한 곳만 바꾼다. 다른 세션은 직접 바꾸지 않고 운영 세션에 티켓으로 요청한다(정본: platform-infra Terraform, DEC-085, RPL-400).
 - 질문 박스로 확정된 Owner 결정은 훅이 기록 대기 큐에 넣고, 결정 로그 기록 커밋이 확인될 때까지 매 프롬프트·Stop마다 한 줄로 알린다(advisory, 막지 않음). 비우기: `oh-my-ai decisions clear`.
 - AI는 새 세션을 직접 만들지 않는다. 프롬프트·붙일 저장소 목록·모델을 Owner에게 준다. 예외: Owner가 명시 요청했고 대상이 저장소 1개일 때.
 - 브랜치·커밋·PR 제목에 Jira 키를 넣는다.
