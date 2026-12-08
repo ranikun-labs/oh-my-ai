@@ -3,7 +3,7 @@
 // 임시 XDG_STATE_HOME만 쓰며 실제 ~/.local·~/.claude 는 건드리지 않는다. 실제 GitHub 에는 접근하지 않는다(가짜 gh).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync, existsSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,8 +21,11 @@ const OTHER = "b".repeat(40);
 const MERGE_SHA = "c".repeat(40);
 
 const stateHome = mkdtempSync(join(tmpdir(), "rpl366-state-"));
-const env = { ...process.env, XDG_STATE_HOME: stateHome };
+// RPL-395: 실제 개인 모델 정책(XDG_CONFIG_HOME)을 읽지 않도록 빈 설정 디렉터리를 쓴다. 이 기본 env는 legacy 판정이다.
+const emptyConfig = join(stateHome, "no-policy-config");
+const env = { ...process.env, XDG_STATE_HOME: stateHome, XDG_CONFIG_HOME: emptyConfig, HOME: stateHome };
 delete env.OH_MY_AI_STATE_ROOT;
+delete env.OH_MY_AI_MODEL_POLICY;
 const ROOT = receiptRoot(env);
 
 const good = (o = {}) => ({
@@ -41,11 +44,49 @@ const good = (o = {}) => ({
   ...o,
 });
 const putReceipt = (o = {}) => writeReviewReceipt(good(o), { root: ROOT });
+// 쓰기 쪽 형식 검사를 우회해 깨진 영수증 파일을 그대로 둔다(읽기 쪽 검사를 시험하려는 용도).
+const putRaw = (o) => {
+  const file = receiptFilePath(ROOT, REPO, PR);
+  mkdirSync(join(file, ".."), { recursive: true });
+  writeFileSync(file, JSON.stringify(o));
+};
 const clearReceipts = () => rmSync(join(ROOT, REPO.split("/")[0]), { recursive: true, force: true });
 const verify = (sha = SHA, pr = PR) => verifyReviewReceipt({ repo: REPO, pr, sha, env, root: ROOT });
 
 let n = 0;
 const t = (name, fn) => { fn(); n++; console.log(`ok - ${name}`); };
+
+// ---- 0. RPL-395 비공개 review_grades 판정 픽스처(가짜 모델 이름만 사용) ----
+const PRIV_MODELS = [
+  { provider: "codex", family: "fam-a", version: "1", id: "prov-a-m1", enabled: true,
+    efforts: { low: true, medium: true, high: true, xhigh: true, max: false }, modes: { standard: true, fast: false } },
+  { provider: "claude", family: "fam-b", version: "1", id: "prov-b-m2", enabled: true,
+    efforts: { low: true, medium: true, high: true, xhigh: false, max: false }, modes: { standard: true, fast: false } },
+  { provider: "claude", family: "fam-c", version: "1", id: "prov-c-m3", enabled: false,
+    efforts: { low: true, medium: true, high: true, xhigh: false, max: false }, modes: { standard: true, fast: false } },
+];
+const PRIV_GRADES = {
+  low: [{ provider: "claude", model: "prov-b-m2", effort: "low" }],
+  standard: [{ provider: "codex", model: "prov-a-m1", effort: "low" }],
+  high: [{ provider: "codex", model: "prov-a-m1", effort: "medium" }],
+  gate: [{ provider: "codex", model: "prov-a-m1", effort: "high" }, { provider: "claude", model: "prov-b-m2", effort: "high" }],
+  expert: [{ provider: "codex", model: "prov-a-m1", effort: "xhigh" }],
+};
+const privPolicy = (o = {}) => ({
+  schema_version: 1, policy_version: "priv-v1", previous_version: null,
+  status: "ACTIVE", approved_by: "owner-fixture", approved_at: "2026-12-08T00:00:00Z",
+  models: PRIV_MODELS, roles: {}, review_grades: PRIV_GRADES, ...o,
+});
+// 픽스처 정책을 임시 설정 디렉터리에 쓰고, 그 설정을 읽는 env 를 돌려준다.
+function privEnvWith(policyObj, name) {
+  const cfg = join(stateHome, `cfg-${name}`);
+  mkdirSync(join(cfg, "oh-my-ai"), { recursive: true });
+  writeFileSync(join(cfg, "oh-my-ai", "model-policy.json"), JSON.stringify(policyObj));
+  return { ...env, XDG_CONFIG_HOME: cfg };
+}
+const privEnv = privEnvWith(privPolicy(), "ok");
+const verifyIn = (e, sha = SHA) => verifyReviewReceipt({ repo: REPO, pr: PR, sha, env: e, root: ROOT });
+const codexGate = (o = {}) => good({ grade: "gate", reviewer_provider: "codex", reviewer_model: "prov-a-m1", reviewer_effort: "high", ...o });
 
 // ---- 1. 영수증 검증 ----
 t("영수증이 없으면 거부한다(review_receipt_missing)", () => {
@@ -499,16 +540,136 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   console.log("ok - CLI record 후 verify 통과, 다른 SHA는 거부(종료 1), 잘못된 인자는 종료 2");
 }
 
-// 정책 파일이 실제로 읽히고 등급 기준이 Owner 표와 같은지 고정한다.
+// 정책 파일이 실제로 읽히고 legacy(DEC-077) 등급 기준이 Owner 확정 표와 같은지 고정한다.
 {
-  const policy = JSON.parse(await import("node:fs").then((m) => m.readFileSync(DEFAULT_POLICY_PATH, "utf8")));
-  assert.deepEqual(policy.grades.low, { examples: "문서, advisory 검사기", min_model: "sonnet", min_effort: null, default_model: "sonnet", default_effort: null, rounds: "1라운드" });
-  assert.equal(policy.grades.standard.min_model, "opus");
-  assert.equal(policy.grades.standard.min_effort, "low");
-  assert.equal(policy.grades.gate.min_model, "opus");
-  assert.equal(policy.grades.gate.min_effort, "medium");
+  const policy = JSON.parse(readFileSync(DEFAULT_POLICY_PATH, "utf8"));
+  assert.equal(policy.legacy.grades.low.min_model, "sonnet");
+  assert.equal(policy.legacy.grades.standard.min_model, "opus");
+  assert.equal(policy.legacy.grades.standard.min_effort, "low");
+  assert.equal(policy.legacy.grades.gate.min_model, "opus");
+  assert.equal(policy.legacy.grades.gate.min_effort, "medium");
   n++;
-  console.log("ok - 정책 파일 등급 최소치가 Owner 확정 표와 같다");
+  console.log("ok - 정책 파일 legacy 등급 최소치가 Owner 확정 표와 같다");
+}
+
+// ---- 6. RPL-395 등급 판정(비공개 review_grades 우선, legacy 는 기존 그대로) ----
+{
+  const reasonOf2 = (r) => r.stopped_reason;
+  // 허용 목록 조합이 등급과 맞으면 통과한다.
+  clearReceipts(); putReceipt(codexGate());
+  assert.equal(verifyIn(privEnv).ok, true, "codex 검수자 gate 영수증은 비공개 정책에서 통과해야 한다");
+  n++; console.log("ok - RPL-395: codex 검수자 gate는 비공개 정책 fixture에서 통과한다");
+
+  // 같은 등급 다른 Provider 대체(claude prov-b-m2@high 는 gate 목록에 있다)는 하향이 아니므로 통과한다.
+  clearReceipts(); putReceipt(good({ grade: "gate", reviewer_provider: "claude", reviewer_model: "prov-b-m2", reviewer_effort: "high" }));
+  assert.equal(verifyIn(privEnv).ok, true);
+  n++; console.log("ok - RPL-395: 같은 등급 다른 Provider 대체 검수자(claude)는 통과한다");
+
+  // 하향 거부: standard 로만 허용된 조합(codex prov-a-m1@low)으로 gate 영수증을 내면 거부한다.
+  clearReceipts(); putReceipt(codexGate({ reviewer_effort: "low" }));
+  assert.equal(reasonOf2(verifyIn(privEnv)), "review_receipt_insufficient");
+  n++; console.log("ok - RPL-395: 하위 등급으로만 허용된 검수자의 gate 영수증은 거부한다(하향 금지)");
+
+  // 강도 오류: 목록에 없는 강도(max)는 거부한다.
+  clearReceipts(); putReceipt(codexGate({ reviewer_effort: "max" }));
+  assert.equal(reasonOf2(verifyIn(privEnv)), "review_receipt_insufficient");
+  n++; console.log("ok - RPL-395: 허용 목록에 없는 강도는 거부한다");
+
+  // 알 수 없는 모델은 거부한다.
+  clearReceipts(); putReceipt(codexGate({ reviewer_model: "prov-z-m9" }));
+  assert.equal(reasonOf2(verifyIn(privEnv)), "review_receipt_insufficient");
+  n++; console.log("ok - RPL-395: 정책에 없는 모델은 거부한다");
+
+  // 비활성 모델(prov-c-m3)도 목록에 없으므로 거부한다.
+  clearReceipts(); putReceipt(good({ grade: "gate", reviewer_provider: "claude", reviewer_model: "prov-c-m3", reviewer_effort: "high" }));
+  assert.equal(reasonOf2(verifyIn(privEnv)), "review_receipt_insufficient");
+  n++; console.log("ok - RPL-395: 비활성 모델 조합은 거부한다");
+
+  // HIGH 는 비공개 정책 없이는 거부한다(메시지 고정).
+  clearReceipts(); putReceipt(good({ grade: "high", reviewer_model: "opus", reviewer_effort: "medium" }));
+  const highNoPriv = verifyIn(env);
+  assert.equal(highNoPriv.ok, false);
+  assert.equal(highNoPriv.stopped_reason, "review_receipt_insufficient");
+  assert.match(highNoPriv.message, /HIGH\/EXPERT 등급은 비공개 review_grades가 필요/);
+  n++; console.log("ok - RPL-395: 비공개 정책이 없으면 HIGH 영수증을 거부한다(메시지 포함)");
+
+  // EXPERT 도 같은 규칙이다.
+  clearReceipts(); putReceipt(good({ grade: "expert", reviewer_provider: "codex", reviewer_model: "prov-a-m1", reviewer_effort: "xhigh" }));
+  assert.equal(verifyIn(env).stopped_reason, "review_receipt_insufficient");
+  n++; console.log("ok - RPL-395: 비공개 정책이 없으면 EXPERT 영수증도 거부한다");
+
+  // HIGH 는 비공개 정책이 있으면 허용 목록대로 통과한다.
+  clearReceipts(); putReceipt(codexGate({ grade: "high", reviewer_effort: "medium" }));
+  assert.equal(verifyIn(privEnv).ok, true);
+  n++; console.log("ok - RPL-395: 비공개 정책이 있으면 HIGH 허용 조합은 통과한다");
+
+  // EXPERT 영수증을 gate 조합으로 내면 거부한다(상위 등급 승격 금지).
+  clearReceipts(); putReceipt(codexGate({ grade: "expert" }));
+  assert.equal(verifyIn(privEnv).stopped_reason, "review_receipt_insufficient");
+  n++; console.log("ok - RPL-395: gate 조합으로 expert 영수증을 내면 거부한다");
+
+  // legacy 경로는 Claude 검수만 판정한다(codex 는 비공개 정책이 필요).
+  clearReceipts(); putReceipt(codexGate());
+  const codexLegacy = verifyIn(env);
+  assert.equal(codexLegacy.stopped_reason, "review_receipt_insufficient");
+  assert.match(codexLegacy.message, /비공개 review_grades가 필요/);
+  n++; console.log("ok - RPL-395: 비공개 정책 없이 codex 검수 영수증은 거부한다");
+
+  // legacy 회귀: 비공개 정책이 없으면 기존 Claude 영수증 판정이 그대로다(gate opus medium 통과).
+  clearReceipts(); putReceipt();
+  assert.equal(verifyIn(env).ok, true);
+  n++; console.log("ok - RPL-395: 비공개 정책 없음 + Claude gate 영수증은 기존 legacy 기준대로 통과한다");
+
+  // 초안(DRAFT) 정책의 review_grades 는 실행 정책이 아니므로 legacy 로 판정한다(HIGH 는 여전히 거부).
+  const draftEnv = privEnvWith(privPolicy({ status: "DRAFT-1", approved_by: undefined, approved_at: undefined }), "draft");
+  clearReceipts(); putReceipt(codexGate());
+  assert.equal(verifyIn(draftEnv).stopped_reason, "review_receipt_insufficient");
+  n++; console.log("ok - RPL-395: DRAFT 정책의 review_grades는 실행 판정에 쓰지 않는다");
+
+  // 깨진 비공개 정책(비활성 모델 참조)은 검증 실패로 보고 legacy 로 판정한다(HIGH 거부 유지).
+  const brokenEnv = privEnvWith(privPolicy({ review_grades: { gate: [{ provider: "claude", model: "prov-c-m3", effort: "high" }] } }), "broken");
+  clearReceipts(); putReceipt(codexGate({ grade: "high", reviewer_effort: "medium" }));
+  assert.equal(verifyIn(brokenEnv).stopped_reason, "review_receipt_insufficient");
+  n++; console.log("ok - RPL-395: 검증 실패한 비공개 정책은 판정에 쓰지 않고 legacy 로 간다(HIGH 거부 유지)");
+
+  // 영수증 provider 필드 형식 검사: 허용되지 않은 값은 형식 오류로 거부한다.
+  clearReceipts(); putRaw(codexGate({ reviewer_provider: "bogus" }));
+  assert.equal(verifyIn(privEnv).stopped_reason, "review_receipt_invalid");
+  n++; console.log("ok - RPL-395: reviewer_provider 가 codex|claude 가 아니면 형식 오류다");
+
+  // 등급 값 검사: 다섯 등급 밖의 값은 형식 오류다.
+  clearReceipts(); putRaw(good({ grade: "critical" }));
+  assert.equal(verifyIn(privEnv).stopped_reason, "review_receipt_invalid");
+  n++; console.log("ok - RPL-395: 알 수 없는 등급 이름은 형식 오류다");
+
+  // CLI: --reviewer-provider 로 기록하면 provider 가 저장되고, 비공개 정책에서 통과한다.
+  clearReceipts();
+  const base = ["--repo", REPO, "--pr", String(PR), "--sha", SHA];
+  const recCodex = spawnSync(process.execPath, [CLI, "record", ...base, "--verdict", "MERGE_READY", "--grade", "gate", "--reviewer-provider", "codex",
+    "--reviewer-model", "prov-a-m1", "--reviewer-effort", "high", "--round", "1", "--blocker", "0", "--major", "0", "--minor", "0",
+    "--reviewer-id", "r1", "--writer-id", "w1"], { encoding: "utf8", env: privEnv });
+  assert.equal(recCodex.status, 0, recCodex.stderr + recCodex.stdout);
+  assert.match(recCodex.stdout, /병합 검증 통과 가능/);
+  const saved = JSON.parse(readFileSync(receiptFilePath(ROOT, REPO, PR), "utf8"));
+  assert.equal(saved.reviewer_provider, "codex");
+  n++; console.log("ok - RPL-395: CLI --reviewer-provider codex 기록이 저장되고 비공개 정책에서 통과한다");
+
+  // CLI: provider 생략 시 claude 로 저장된다(하위 호환).
+  clearReceipts();
+  const recDefault = spawnSync(process.execPath, [CLI, "record", ...base, "--verdict", "MERGE_READY", "--grade", "gate",
+    "--reviewer-model", "opus", "--reviewer-effort", "medium", "--round", "1", "--blocker", "0", "--major", "0", "--minor", "0",
+    "--reviewer-id", "r1", "--writer-id", "w1"], { encoding: "utf8", env });
+  assert.equal(recDefault.status, 0, recDefault.stderr);
+  assert.equal(JSON.parse(readFileSync(receiptFilePath(ROOT, REPO, PR), "utf8")).reviewer_provider, "claude");
+  n++; console.log("ok - RPL-395: CLI provider 생략 시 claude 로 저장된다");
+
+  // CLI: 알 수 없는 provider 는 사용법 오류(종료 2)다.
+  const badProv = spawnSync(process.execPath, [CLI, "record", ...base, "--verdict", "MERGE_READY", "--grade", "gate", "--reviewer-provider", "bogus",
+    "--reviewer-model", "prov-a-m1", "--reviewer-effort", "high", "--round", "1", "--blocker", "0", "--major", "0", "--minor", "0",
+    "--reviewer-id", "r1", "--writer-id", "w1"], { encoding: "utf8", env: privEnv });
+  assert.equal(badProv.status, 2);
+  n++; console.log("ok - RPL-395: CLI 알 수 없는 --reviewer-provider 는 종료 2");
+  clearReceipts();
 }
 
 rmSync(stateHome, { recursive: true, force: true });

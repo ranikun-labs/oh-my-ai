@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import {
   applyPolicy, describeActivePolicy, diffPolicies, loadExecutionPolicy, readPolicyFile, resolveDefaultLocation,
   resolveDryPolicyPath, resolveExecutionPolicyPath, resolveModelSelection, rollbackPolicy, selectDefault,
-  validateModelPolicy,
+  validateModelPolicy, resolveReviewGrade, reviewerDefaults,
 } from "./lib/model-policy.mjs";
 import { compareEffective, preflightDispatch } from "./lib/agent-manifest-guard.mjs";
 import { buildPolicyCheckedCodexExecArgs } from "./lib/cross-runtime-codex-exec.mjs";
@@ -786,6 +786,87 @@ check("FX-MP-029 substitute without a substitutions key is DENY SUBSTITUTION_NOT
   });
   assert.equal(verdict.status, "DENY");
   assert.equal(verdict.code, "SUBSTITUTION_NOT_APPROVED");
+});
+
+// ---- RPL-395: review_grades (비공개 검수 등급 허용 목록). 가짜 ID(example-*)만 쓴다. ----
+const withGrades = (review_grades, extra = {}) => ({ ...basePolicy(), review_grades, ...extra });
+const errorsOf = (policy) => validateModelPolicy(policy).errors.join(" | ");
+const reviewTuple = (model, effort, provider = "example") => ({ provider, model, effort });
+
+check("RPL-395 review_grades 없는 정책은 기존과 같이 유효하고 등급 판정은 null이다", () => {
+  const p = basePolicy();
+  assert.equal(validateModelPolicy(p).valid, true);
+  assert.equal(resolveReviewGrade(p, reviewTuple("example-small", "high")), null);
+  assert.deepEqual(reviewerDefaults(p, "gate"), []);
+});
+
+check("RPL-395 review_grades 정상 목록은 유효하다", () => {
+  const p = withGrades({ gate: [reviewTuple("example-large", "high")], standard: [reviewTuple("example-small", "high")] });
+  assert.equal(validateModelPolicy(p).valid, true, errorsOf(p));
+});
+
+check("RPL-395 review_grades 알 수 없는 등급 키는 거부한다", () => {
+  const p = withGrades({ critical: [reviewTuple("example-large", "high")] });
+  assert.equal(validateModelPolicy(p).valid, false);
+  assert.match(errorsOf(p), /review_grades\.critical is not a known grade/);
+});
+
+check("RPL-395 review_grades 없는 모델 참조는 거부한다", () => {
+  const p = withGrades({ gate: [reviewTuple("example-ghost", "high")] });
+  assert.equal(validateModelPolicy(p).valid, false);
+  assert.match(errorsOf(p), /unknown model example\/example-ghost/);
+});
+
+check("RPL-395 review_grades 비활성 모델 참조는 거부한다", () => {
+  const p = withGrades({ gate: [reviewTuple("example-large", "high")] });
+  p.models[1] = { ...p.models[1], enabled: false };
+  assert.equal(validateModelPolicy(p).valid, false);
+  assert.match(errorsOf(p), /disabled model example\/example-large/);
+});
+
+check("RPL-395 review_grades 꺼진 강도 참조는 거부한다", () => {
+  // example-small 은 xhigh 가 꺼져 있다(basePolicy).
+  const p = withGrades({ gate: [reviewTuple("example-small", "xhigh")] });
+  assert.equal(validateModelPolicy(p).valid, false);
+  assert.match(errorsOf(p), /selects an effort that is OFF/);
+});
+
+check("RPL-395 review_grades 같은 등급 안의 중복 항목은 거부한다", () => {
+  const p = withGrades({ gate: [reviewTuple("example-large", "high"), reviewTuple("example-large", "high")] });
+  assert.match(errorsOf(p), /duplicates example\/example-large@high in gate/);
+});
+
+check("RPL-395 review_grades 가 객체가 아니면 거부한다", () => {
+  assert.match(errorsOf(withGrades([])), /review_grades must be an object/);
+});
+
+check("RPL-395 resolveReviewGrade 는 허용 목록의 가장 높은 등급을 돌려준다(다른 Provider 대체 포함)", () => {
+  const p = withGrades({
+    standard: [reviewTuple("example-large", "high")],
+    gate: [reviewTuple("example-large", "high", "other")],
+  });
+  // 같은 모델·강도가 두 등급에 있으면 높은 쪽. provider 가 다르면 별개 조합이다.
+  const p2 = withGrades({ standard: [reviewTuple("example-large", "high")], gate: [reviewTuple("example-large", "high")] });
+  assert.equal(resolveReviewGrade(p2, reviewTuple("example-large", "high")), "gate");
+  assert.equal(resolveReviewGrade(p, reviewTuple("example-large", "high", "other")), "gate");
+  assert.equal(resolveReviewGrade(p, reviewTuple("example-large", "high")), "standard");
+});
+
+check("RPL-395 resolveReviewGrade 는 목록에 없는 강도·모델에 null을 돌려준다", () => {
+  const p = withGrades({ gate: [reviewTuple("example-large", "high")] });
+  assert.equal(resolveReviewGrade(p, reviewTuple("example-large", "max")), null);
+  assert.equal(resolveReviewGrade(p, reviewTuple("example-ghost", "high")), null);
+  assert.equal(resolveReviewGrade(p, null), null);
+});
+
+check("RPL-395 reviewerDefaults 는 등급 튜플 복사본을 돌려주고 알 수 없는 등급은 던진다", () => {
+  const p = withGrades({ gate: [reviewTuple("example-large", "high")] });
+  const list = reviewerDefaults(p, "gate");
+  assert.deepEqual(list, [reviewTuple("example-large", "high")]);
+  list.push(reviewTuple("example-small", "high"));
+  assert.equal(reviewerDefaults(p, "gate").length, 1, "반환값을 바꿔도 정책 원본은 바뀌지 않아야 한다");
+  assert.deepEqual(reviewerDefaults(p, "expert"), []);
+  assert.throws(() => reviewerDefaults(p, "critical"), TypeError);
 });
 
 let passed = 0;

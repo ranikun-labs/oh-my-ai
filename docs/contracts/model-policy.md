@@ -249,6 +249,31 @@ Run these in order. Each step has an owner check; do not skip ahead.
 
 The guard keeps its generic reasoning allowlist (`low|medium|high|max`) as a capability constraint. The policy does not widen it.
 
+## Review grades: `review_grades` (RPL-395)
+
+An optional top-level key of the private policy file. It answers one question: which reviewer
+(provider, model, effort) may approve a change of a given review grade. The public repository
+never names the models; the names live only here, in the private file.
+
+- Grades, low to high: `low`, `standard`, `high`, `gate`, `expert`. The public criteria are in `config/review-policy.json`.
+- Shape: `review_grades: { <grade>: [ { provider, model, effort }, ... ] }`. Keys are optional. An absent key means the feature is not in use.
+- Validation (`validateModelPolicy`): every tuple must name a model in the same policy, that model must be `enabled`, and the effort must be `true` for that model. Unknown grade keys, duplicates inside one grade, and non-object values are rejected. The `mode` is not part of a reviewer tuple.
+- `resolveReviewGrade(policy, {provider, model, effort})` returns the highest grade whose list contains the tuple, or `null`. Use it only on a policy that passed validation (`loadExecutionPolicy`).
+- `reviewerDefaults(policy, grade)` returns a copy of that grade's tuples (`[]` when absent). An unknown grade name throws.
+- Only an ACTIVE policy counts. A DRAFT file that carries `review_grades` is ignored for execution (`POLICY_NOT_APPROVED`).
+
+How the merge receipt uses it (`scripts/lib/review-receipt.mjs`):
+
+- If a valid ACTIVE policy with `review_grades` loads, the receipt's reviewer tuple (provider, model, effort) must resolve to a grade at or above the receipt grade. An unlisted tuple is denied (`review_receipt_insufficient`), and so is a tuple that is only listed at a lower grade (no downgrade).
+- If no such policy loads, the legacy block of `config/review-policy.json` (DEC-077) decides `low`, `standard`, and `gate` exactly as before. Legacy judges Claude reviewers only. `high` and `expert` are denied with "HIGH/EXPERT 등급은 비공개 review_grades가 필요합니다".
+- A policy file that exists but fails validation is not used for the decision. The receipt then falls back to legacy. Known edge: a broken private policy therefore lets `gate` fall back to the legacy Claude rule. Repair or remove the file to get the strict path back.
+
+Same-grade substitution: another provider's tuple listed at the same grade is not a downgrade. Conditions (also in `config/review-policy.json` `rules`): the active private policy allows it, the reviewer runs independently, the requested effort is applied, the reviewer is independent of Writer and Main, and it reviews the same pinned HEAD. On a usage-limit error, do not repeat the same call. Use one same-grade substitute; if none exists, mark that review lane BLOCKED.
+
+Receipts: `scripts/review-receipt.mjs record --reviewer-provider <codex|claude>` stores the provider. A receipt without the field is treated as `claude`.
+
+Known limits: the receipt is an unsigned local file (a reminder device, not a security boundary). The policy file is trusted the same way as the rest of the active policy (see "Approval trust model").
+
 ## Verification
 
 `make test-model-policy` runs `scripts/test-model-policy.mjs` (31 fixtures: draft rejection, env path cannot unlock execution, unsupported option -> `POLICY_INVALID` at validate and `RUNTIME_UNSUPPORTED` at resolve, xhigh default OFF, fast independent, default specificity and `NO_DEFAULT`, diff, apply, rollback, compareEffective, cost_limits advisory, check provenance (FX-MP-026), apply TTY gate (FX-MP-027), rollback TTY gate (FX-MP-030), XDG `via` labels (FX-MP-028), `substitutions`-less policy DENY (FX-MP-029)). The apply tests pass an explicit in-process confirm seam; no test relies on a real terminal. Every test passes explicit temp `HOME` and `XDG_CONFIG_HOME`; none reads the real $HOME or XDG config. `profiles/example/model-policy.json.example` is a `DRAFT` placeholder template that must validate and must not execute.

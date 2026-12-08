@@ -88,5 +88,23 @@
         "anyOf": [{ "$ref": "#/$defs/tuple" }, { "type": "null" }]
       }
     }
+  },
+  "review_grades": {
+    "description": "RPL-395: 비공개 정책 파일(model-policy.json)의 선택 키. 등급 → 허용 검수자 {provider, model, effort} 목록. 의미 검증(모델 존재·활성, 강도 켜짐, 중복)은 scripts/lib/model-policy.mjs validateModelPolicy가 정본이다.",
+    "type": "object",
+    "propertyNames": { "enum": ["low", "standard", "high", "gate", "expert"] },
+    "additionalProperties": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["provider", "model", "effort"],
+        "properties": {
+          "provider": { "type": "string", "minLength": 1 },
+          "model": { "type": "string", "minLength": 1 },
+          "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] }
+        }
+      }
+    }
   }
 }

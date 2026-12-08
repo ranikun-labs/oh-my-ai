@@ -27,13 +27,17 @@ export const DECISION_CODES = Object.freeze([
 
 const TOP_KEYS = [
   "schema_version", "policy_version", "previous_version", "status", "approved_by", "approved_at",
-  "allow_path_override", "models", "roles", "cost_limits", "substitutions", "evaluation_ref",
+  "allow_path_override", "models", "roles", "cost_limits", "substitutions", "evaluation_ref", "review_grades",
 ];
 const REQUIRED_TOP_KEYS = ["schema_version", "policy_version", "previous_version", "status", "models", "roles"];
 const MODEL_KEYS = ["provider", "family", "version", "id", "enabled", "efforts", "modes"];
 const ROLE_KEYS = ["allowed", "default"];
 const DEFAULT_KEYS = ["runtime", "risk", "provider", "model", "effort", "mode"];
 const TUPLE_KEYS = ["provider", "model", "effort", "mode"];
+// RPL-395: 검수 등급별 허용 검수자(review_grades). 높은 등급부터 확인해야 가장 높은 등급을 찾는다.
+export const REVIEW_GRADES = Object.freeze(["low", "standard", "high", "gate", "expert"]);
+const REVIEW_GRADES_DESC = Object.freeze([...REVIEW_GRADES].reverse());
+const REVIEW_TUPLE_KEYS = ["provider", "model", "effort"];
 const VERSION = /^[A-Za-z0-9._-]+$/;
 const hasOwn = (obj, key) => obj !== null && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key);
 const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -70,6 +74,36 @@ function statusErrors(policy) {
     for (const key of ["approved_by", "approved_at"]) {
       if (policy[key] !== undefined && policy[key] !== null) errors.push(`${status} policy must not carry ${key}`);
     }
+  }
+  return errors;
+}
+
+// review_grades: 등급 → 허용 검수자 {provider, model, effort} 목록. 모델은 같은 정책에 있고 enabled 여야 하며,
+// 강도는 그 모델에서 켜져 있어야 한다. 값이 없으면(키 없음) 이 기능을 쓰지 않는 정책이다.
+function reviewGradeErrors(grades, policy) {
+  if (!isRecord(grades)) return ["review_grades must be an object"];
+  const errors = [];
+  const models = Array.isArray(policy.models) ? policy.models : [];
+  for (const [grade, list] of Object.entries(grades)) {
+    if (!REVIEW_GRADES.includes(grade)) { errors.push(`review_grades.${grade} is not a known grade`); continue; }
+    if (!Array.isArray(list)) { errors.push(`review_grades.${grade} must be an array`); continue; }
+    const seen = new Set();
+    list.forEach((t, i) => {
+      const where = `review_grades.${grade}[${i}]`;
+      if (!isRecord(t)) { errors.push(where + " must be an object"); return; }
+      for (const key of Object.keys(t)) if (!REVIEW_TUPLE_KEYS.includes(key)) errors.push(`${where}.${key} is not allowed`);
+      if (!present(t.provider)) errors.push(where + ".provider missing");
+      if (!present(t.model)) errors.push(where + ".model missing");
+      if (!EFFORT_LEVELS.includes(t.effort)) errors.push(`${where}.effort must be one of ${EFFORT_LEVELS.join("/")}`);
+      if (!present(t.provider) || !present(t.model) || !EFFORT_LEVELS.includes(t.effort)) return;
+      const slot = JSON.stringify([t.provider, t.model, t.effort]);
+      if (seen.has(slot)) errors.push(`${where} duplicates ${t.provider}/${t.model}@${t.effort} in ${grade}`);
+      seen.add(slot);
+      const model = models.find(m => isRecord(m) && m.provider === t.provider && m.id === t.model);
+      if (!model) errors.push(`${where} references unknown model ${t.provider}/${t.model}`);
+      else if (model.enabled !== true) errors.push(`${where} references a disabled model ${t.provider}/${t.model}`);
+      else if (!(hasOwn(model.efforts, t.effort) && model.efforts[t.effort] === true)) errors.push(`${where} selects an effort that is OFF`);
+    });
   }
   return errors;
 }
@@ -181,6 +215,9 @@ export function validateModelPolicy(policy, options = {}) {
   }
   if (hasOwn(policy, "evaluation_ref") && policy.evaluation_ref !== null && typeof policy.evaluation_ref !== "string") {
     errors.push("evaluation_ref must be a string or null");
+  }
+  if (hasOwn(policy, "review_grades") && policy.review_grades !== undefined) {
+    errors.push(...reviewGradeErrors(policy.review_grades, policy));
   }
   if (options.runtimeCapabilities !== undefined && Array.isArray(policy.models)) {
     errors.push(...runtimeSupportErrors(policy.models, options.runtimeCapabilities));
@@ -327,6 +364,30 @@ export function selectDefault({ policy, role, runtime, risk } = {}) {
     rule: { runtime: best.runtime, risk: best.risk },
     selection: { provider: best.provider, model: best.model, effort: best.effort, mode: best.mode },
   });
+}
+
+// ---------- review grades (RPL-395) ----------
+
+/**
+ * Highest review grade whose allowed list contains {provider, model, effort}, or null.
+ * Expects a policy that passed validateModelPolicy (loadExecutionPolicy). No review_grades → null.
+ */
+export function resolveReviewGrade(policy, tuple) {
+  const grades = isRecord(policy) && isRecord(policy.review_grades) ? policy.review_grades : null;
+  if (grades === null || !isRecord(tuple)) return null;
+  for (const grade of REVIEW_GRADES_DESC) {
+    const list = Array.isArray(grades[grade]) ? grades[grade] : [];
+    if (list.some(t => t.provider === tuple.provider && t.model === tuple.model && t.effort === tuple.effort)) return grade;
+  }
+  return null;
+}
+
+/** Allowed reviewer tuples for one grade. No review_grades → []. Unknown grade name throws. */
+export function reviewerDefaults(policy, grade) {
+  if (!REVIEW_GRADES.includes(grade)) throw new TypeError(`unknown review grade: ${grade}`);
+  const grades = isRecord(policy) && isRecord(policy.review_grades) ? policy.review_grades : {};
+  const list = Array.isArray(grades[grade]) ? grades[grade] : [];
+  return list.map(t => ({ provider: t.provider, model: t.model, effort: t.effort }));
 }
 
 // ---------- paths ----------
