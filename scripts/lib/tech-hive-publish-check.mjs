@@ -442,9 +442,47 @@ function mathExpressions(prose) {
   return found.map((expr) => expr.trim()).filter(Boolean);
 }
 
-// Up to 20% (at least one) of approved prose sentences may be lightly edited (typo, link
-// text); more than that is a re-summary of approved research.
-const PROSE_TOLERANCE = 0.2;
+// RPL-429: 승인 원본 문장은 개수와 무관하게 전부 초안에 남아야 한다. 허용 개수(예: 20%)는 없다.
+// 한 문장이라도 빠지면 실제 누락(BLOCK)이다. 문장은 아래 순서로만 "형식 변경"으로 낮춘다.
+//   1) 그대로 포함: 통과.
+//   2) 정규화 후 포함: 공백 전부·문장부호·따옴표·강조(*_`~) 제거, 소문자화 후 포함하면
+//      "표기만 변경"(format_changed). 숫자 사이의 `.`·`,`는 소수점·천단위이므로 지우지 않는다.
+//      `-`는 부호일 수 있어 보존한다(부호가 바뀌면 숫자 검사가 막는다).
+//   3) 근사 일치: 단어 집합 A(원본 문장)와 B(초안 문장)에 대해 |A∩B| / max(|A|,|B|) ≥ 0.8인
+//      초안 문장이 있으면 "일부 수정"(format_changed). 0.8은 단어 6개 중 1개 교체(0.83)는 허용하고,
+//      2개 이상 빠지거나 바뀐 요약(0.67 이하)은 누락으로 보는 경계다. 숫자 변경은 숫자 단위가 따로 막는다.
+//   4) 그 외: 누락(missing).
+const PROSE_SIMILARITY = 0.8;
+const PROSE_NOISE = /[*_`~"'“”‘’「」『』!?;:。、…()[\]{}]|(?<!\d)[.,]|[.,](?!\d)/gu;
+
+const normProse = (text) => text.normalize("NFC").replace(PROSE_NOISE, "").replace(/\s+/g, "").toLowerCase();
+const proseTokens = (text) => new Set(
+  text.normalize("NFC").replace(PROSE_NOISE, " ").split(/\s+/).filter(Boolean).map((token) => token.toLowerCase()),
+);
+
+function tokenOverlap(a, b) {
+  const size = Math.max(a.size, b.size);
+  if (size === 0) return 0;
+  let shared = 0;
+  for (const token of a) if (b.has(token)) shared += 1;
+  return shared / size;
+}
+
+// 문장 하나를 그대로/정규화/근사/누락 중 하나로 분류한다. 결과 순서는 원본 문장 순서를 따른다.
+function classifyProse(needles, facts) {
+  const result = { normalized: [], similar: [], gone: [] };
+  for (const needle of needles) {
+    if (boundedIncludes(facts.plain, normCell(needle))) continue;
+    if (facts.proseNorm.includes(normProse(needle))) {
+      result.normalized.push(needle);
+      continue;
+    }
+    const tokens = proseTokens(needle);
+    if (facts.sentenceTokens.some((candidate) => tokenOverlap(tokens, candidate) >= PROSE_SIMILARITY)) result.similar.push(needle);
+    else result.gone.push(needle);
+  }
+  return result;
+}
 
 function proseSentences(prose) {
   const noTables = replaceSpans(prose, pairSpans(prose, { open: /<table/gi, close: /<\/table>/gi }), () => "\n");
@@ -500,7 +538,7 @@ export function extractUnits(text) {
   }
   for (const url of new Set(source.match(URL_TOKEN) || [])) units.push({ kind: "link", label: url, needles: [url] });
   const sentences = proseSentences(prose);
-  if (sentences.length > 0) units.push({ kind: "prose", label: "본문 문장", needles: sentences, tolerance: PROSE_TOLERANCE });
+  if (sentences.length > 0) units.push({ kind: "prose", label: "본문 문장", needles: sentences });
   return units;
 }
 
@@ -523,10 +561,13 @@ function draftFacts(draft) {
   const prose = withoutRanges(raw, [...fences, ...macros]);
   const code = codeLinesOf(raw);
   const plain = plainText(raw);
+  const proseSentenceList = proseSentences(withoutRanges(raw, [...fences, ...macros]));
   return {
     raw,
     plain,
     squashed: squash(raw),
+    proseNorm: normProse(plain),
+    sentenceTokens: proseSentenceList.map(proseTokens),
     // Value-level views: a changed value must not hide inside a longer string.
     cells: new Set([...markdownTables(prose), ...htmlTables(prose)].flat(2).map(normCell).filter(Boolean)),
     codeLines: code.lines,
@@ -601,11 +642,16 @@ export function checkPublishDraft(draft, { original } = {}) {
 
   if (typeof original === "string" && original.trim()) {
     for (const unit of extractUnits(original)) {
-      const absent = unit.needles.filter((needle) => !present(needle, facts, unit));
-      if (unit.tolerance !== undefined && absent.length > 0 && absent.length <= Math.max(1, Math.floor(unit.needles.length * unit.tolerance))) {
-        formatChanged.push({ kind: unit.kind, label: `${unit.label} 일부 수정`, detail: `${absent.length}/${unit.needles.length}문장` });
+      if (unit.kind === "prose") {
+        const { normalized, similar, gone } = classifyProse(unit.needles, facts);
+        if (normalized.length > 0) formatChanged.push({ kind: "prose", label: `${unit.label} 표기만 변경(문장부호·공백·강조)`, detail: `${normalized.length}/${unit.needles.length}문장` });
+        if (similar.length > 0) formatChanged.push({ kind: "prose", label: `${unit.label} 일부 수정`, detail: `${similar.length}/${unit.needles.length}문장` });
+        if (gone.length > 0) {
+          missing.push({ kind: "prose", label: unit.label, detail: gone.slice(0, 12).join(", ") + (gone.length > 12 ? ` 외 ${gone.length - 12}건` : "") });
+        }
         continue;
       }
+      const absent = unit.needles.filter((needle) => !present(needle, facts, unit));
       if (absent.length > 0) {
         missing.push({ kind: unit.kind, label: unit.label, detail: absent.slice(0, 12).join(", ") + (absent.length > 12 ? ` 외 ${absent.length - 12}건` : "") });
         continue;
