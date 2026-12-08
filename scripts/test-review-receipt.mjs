@@ -367,6 +367,44 @@ t("PR 번호를 알 수 없는 gh pr merge(브랜치 이름)는 차단한다", (
   console.log("ok - N3: ../x 형태 저장소 이름을 거부한다");
 }
 
+// ---- 2d. 깜빡 방지 범위(RPL-366 Owner 결정): 2단계 문자 기준 fail-closed ----
+{
+  const std = `${REPO} ${PR} --match-head-commit ${SHA}`;
+  const mustDeny = [
+    ["R3 함수 래퍼", `f(){ gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA}; }; f`],
+    ["R3 중괄호 묶음", `{ gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA}; }`],
+    ["R3 리다이렉션 앞", `>/dev/null gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA}`],
+    ["R3 글롭 절대경로", `/usr/bin/g[h] pr merge ${PR} -R ${REPO} --match-head-commit ${SHA}`],
+    ["R3 파이프로 셸 실행", `echo 'gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA}' | sh`],
+    ["R3 env -u 래퍼", `env -u X gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA}`],
+    ["R3 timeout 옵션 래퍼", `timeout -s 9 5 gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA}`],
+    ["R3 bash -c 치환 인자", `bash -c "$(echo gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA})"`],
+    ["R3 따옴표 없는 gh 텍스트(echo)", `echo gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA}`],
+    ["2단계 오탐 허용 사례 기록: gh pr edit 의 merge 텍스트", `gh pr edit ${PR} -R ${REPO} --title "fix merge"`],
+  ];
+  const mustPass = [
+    ["정상 경로: gh 무관 명령의 따옴표 텍스트", `grep -rn "gh pr merge" docs/`],
+    ["정상 경로: 따옴표 안 gh 텍스트(rg)", `rg "gh pr merge" skills/`],
+    ["정상 경로: 허용 목록 읽기(pr view)", `gh pr view ${PR} -R ${REPO}`],
+    ["정상 경로: 허용 목록 읽기(mergeable 필드, 허용 목록 판정)", `gh pr view ${PR} -R ${REPO} --json mergeable`],
+    ["정상 경로: gh 무관 명령", `git status --short`],
+  ];
+  const results = [
+    ...mustDeny.map(([name, cmd]) => ({ name, cmd, expect: "deny" })),
+    ...mustPass.map(([name, cmd]) => ({ name, cmd, expect: "pass" })),
+  ].map((c) => {
+    clearReceipts();
+    const out = hook(c.cmd);
+    const got = out?.hookSpecificOutput?.permissionDecision === "deny" ? "deny" : "pass";
+    return { ...c, got, ok: got === c.expect };
+  });
+  for (const r of results) console.log(`${r.ok ? "ok  " : "FAIL"} - ${r.name} (기대 ${r.expect}, 실제 ${r.got})`);
+  const failed = results.filter((r) => !r.ok).map((r) => r.name);
+  assert.deepEqual(failed, [], `기대와 다른 결과: ${failed.join(", ")}`);
+  n++;
+  console.log(`ok - 2단계 문자 기준 ${results.length}건 전부 기대대로 판정`);
+}
+
 // ---- 3. 디스패처 연결(실제 CLI 경로) ----
 const runHook = (command) => spawnSync(process.execPath, [HOOK, "hook", "claude", "PreToolUse"], {
   input: JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd: "/tmp" }),

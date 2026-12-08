@@ -52,6 +52,9 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
 - 사소한 문서 PR은 첫 검수 1회.
 
 ## 한계
+- 위협 모델(RPL-366, Owner 결정: 깜빡 방지 장치로 범위 확정): 대상은 협조적인 AI가 병합 전에 독립 검수를 깜빡하는 경우다. 이 훅과 `pr-finish` 확인은 그 실수를 막는 장치다.
+- 범위 밖: 의도적인 셸 우회와 영수증 위조. 같은 머신의 AI가 영수증 파일을 직접 만들 수 있고, 셸 우회는 허용 목록으로 막는 데 한계가 있다. 실제 강제는 서버 측 필수 체크(별도 티켓)로 한다.
+- 알려진 비용: 허용 목록 밖의 gh 명령이 병합 텍스트(merge, pulls/)를 포함하면 오탐으로 차단된다(예: `gh pr edit 1 --title "fix merge"`). Codex 실행 경로에는 이 훅이 연결되지 않아 `pr-finish`를 거칠 때만 확인된다.
 - 읽기 전용은 지시 수준의 통제다. Reviewer는 git fetch와 gh api GET을 위해 Bash가 필요해서 도구 목록만으로 쓰기를 막을 수 없다. `disallowedTools`로 Write·Edit·NotebookEdit를 막고, Bash를 통한 쓰기 금지는 에이전트 지시와 이 Skill의 프롬프트에 의존한다.
 - 영수증 병합 훅(RPL-366)은 Claude PreToolUse(Bash)에만 연결돼 있다. Codex에서는 `pr-finish`를 거칠 때만 영수증을 확인한다. gh 밖의 병합 호출(curl PUT 등)은 잡지 못한다. 허용 목록 밖의 gh 하위 명령(예: `gh pr close`, `gh pr review`)은 병합과 무관해도 차단된다. 목록은 훅 모듈 주석이 정본이다.
 - 모델과 추론 강도는 활성 모델 정책을 따른다. `independent-reviewer`의 `model: opus`, `effort: medium`은 Owner가 지정한 기본값이며, 정책과 맞지 않으면 정책을 우선하고 에이전트 정의를 고친다.
