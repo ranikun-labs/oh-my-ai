@@ -231,7 +231,8 @@ test("RPL-418 관계 값: [[없는ID]]는 기존 'not in the manifest' 오류를
 
 test("RPL-418 단어 경계: auth는 Authority에 일치하지 않고, resolve는 resolver(굴절형)에 일치한다", () => {
   const files = {
-    "adr/ADR-0001.md": "---\nid: ADR-0001\nstatus: accepted\n---\n# Authority model\n",
+    // Authority 는 소제목에만 둔다(RPL-418 결정①: 제목·범위는 부분 일치라 제목에 두면 일치한다).
+    "adr/ADR-0001.md": "---\nid: ADR-0001\nstatus: accepted\n---\n# 다른 제목\n\n## Authority model\n",
     "adr/ADR-0002.md": "---\nid: ADR-0002\nstatus: accepted\n---\n# Resolver design\n",
     "specs/auth.md": SPEC,
   };
@@ -279,6 +280,55 @@ test("RPL-418 소제목 매칭: 코드 펜스 안의 # 줄은 무시하고 H4 �
   const opts = { types: ["adr"], includeDraft: false, noPartial: false };
   const snap = judgeSnapshot({ repoId: "r1", ref: "origin/main", source: src, opts, keys: ["펜스안제목"] });
   assert.deepEqual(snap.judged.results, []);
+});
+
+// ---------- RPL-418 Owner 결정 반영(2026-12-08): 단어 경계는 소제목에만, 해석 불가 superseded_by는 uncertain ----------
+test("RPL-418 결정①: 범위 항목의 'auth'는 부분 일치로 잡는다(V0 회귀 방지, ADR-0015형)", () => {
+  const files = { "adr/ADR-0015.md": "---\nid: ADR-0015\nstatus: accepted\nremaining_valid_scope:\n  - \"trusted authentication context 경계\"\n---\n# 공통 통신 기준\n" };
+  const built = buildManifestFromSource(fakeSource(files));
+  const src = fakeSource({ ...files, [MANIFEST_FILE]: serializeManifest(built.manifest) });
+  const snap = judgeSnapshot({ repoId: "r1", ref: "origin/main", source: src, opts: { types: ["adr"], includeDraft: false, noPartial: false }, keys: ["auth"] });
+  assert.deepEqual(snap.judged.results.map(r => r.id), ["ADR-0015"]);
+  assert.deepEqual(snap.judged.results[0].matched, ["auth"]);
+});
+
+test("RPL-418 결정①: 제목의 'Authority'는 부분 일치로 잡는다(V0 그대로)", () => {
+  const files = { "adr/ADR-0001.md": "---\nid: ADR-0001\nstatus: accepted\n---\n# Authority model\n" };
+  const built = buildManifestFromSource(fakeSource(files));
+  const src = fakeSource({ ...files, [MANIFEST_FILE]: serializeManifest(built.manifest) });
+  const snap = judgeSnapshot({ repoId: "r1", ref: "origin/main", source: src, opts: { types: ["adr"], includeDraft: false, noPartial: false }, keys: ["auth"] });
+  assert.deepEqual(snap.judged.results.map(r => r.id), ["ADR-0001"]);
+});
+
+test("RPL-418 결정①(회귀 가드): 소제목 'Authority'에는 'auth'가 일치하지 않는다", () => {
+  const files = { "adr/ADR-0001.md": "---\nid: ADR-0001\nstatus: accepted\n---\n# 다른 제목\n\n## Authority Model\n" };
+  const built = buildManifestFromSource(fakeSource(files));
+  const src = fakeSource({ ...files, [MANIFEST_FILE]: serializeManifest(built.manifest) });
+  const snap = judgeSnapshot({ repoId: "r1", ref: "origin/main", source: src, opts: { types: ["adr"], includeDraft: false, noPartial: false }, keys: ["auth"] });
+  assert.deepEqual(snap.judged.results, []);
+});
+
+test("RPL-418 결정②: 해석 불가 superseded_by가 있으면 uncertain(unparsed_relation), 경고는 유지", () => {
+  const x = "---\nid: ADR-0002\nstatus: accepted\nsuperseded_by:\n  - \"[[ADR-0003|옛]]\"\n---\n# 두번째 결정\n";
+  const built = buildManifestFromSource(fakeSource({ "adr/ADR-0001.md": ADR1, "adr/ADR-0002.md": x }));
+  assert.equal(built.warnings.length, 1);
+  const files = { "adr/ADR-0001.md": ADR1, "adr/ADR-0002.md": x };
+  const src = fakeSource({ ...files, [MANIFEST_FILE]: serializeManifest(built.manifest) });
+  const snap = judgeSnapshot({ repoId: "r1", ref: "origin/main", source: src, opts: { types: ["adr"], includeDraft: false, noPartial: false }, keys: [] });
+  const r2 = snap.judged.results.find(r => r.id === "ADR-0002");
+  assert.equal(r2.eligibility, "uncertain");
+  assert.equal(r2.reason, "unparsed_relation");
+  assert.deepEqual(snap.warnings.map(w => w.code), ["manifest_warning"]);
+});
+
+test("RPL-418 결정②: supersedes 쪽 해석 실패는 대체당한 문서를 바꾸지 않고 경고만 남긴다(대상을 특정할 수 없음)", () => {
+  const b = "---\nid: ADR-0002\nstatus: accepted\nsupersedes:\n  - \"[[ADR-0001|옛]]\"\n---\n# 두번째 결정\n";
+  const built = buildManifestFromSource(fakeSource({ "adr/ADR-0001.md": ADR1, "adr/ADR-0002.md": b }));
+  assert.equal(built.warnings.length, 1);
+  const files = { "adr/ADR-0001.md": ADR1, "adr/ADR-0002.md": b };
+  const src = fakeSource({ ...files, [MANIFEST_FILE]: serializeManifest(built.manifest) });
+  const snap = judgeSnapshot({ repoId: "r1", ref: "origin/main", source: src, opts: { types: ["adr"], includeDraft: false, noPartial: false }, keys: [] });
+  assert.equal(snap.judged.results.find(r => r.id === "ADR-0001").eligibility, "effective");
 });
 
 if (failed) {
