@@ -168,6 +168,7 @@ test("status --json: required fields, read-only, drift detection", () => {
   assert.equal(s.instructions.state, "clean");
   assert.equal(s.execution_mode.value, "patch-with-approval");
   assert.deepEqual(s.approval_level, { value: "report", source: "default" });
+  assert.deepEqual(s.run_mode, { value: "goal", source: "default" });
   assert.equal(s.config["update.policy"], "CHECK");
   assert.equal(s.config["context.inject"], "on");
   assert.deepEqual(s.config["context.preload"], []);
@@ -192,6 +193,20 @@ test("status --json: required fields, read-only, drift detection", () => {
   assert.equal(text.status, 0);
   assert.match(text.stdout, /checks\s+OK \d+ · WARN \d+ · FAIL \d+/);
   assert.match(text.stdout, /ohmyai doctor/);
+});
+
+test("status: run mode shown with source, unknown value warns and falls back to step (RPL-349)", () => {
+  const sb = makeFixture("run-mode");
+  fs.mkdirSync(sb.claude, { recursive: true });
+  const ok = JSON.parse(cli(sb, ["status", "--json"], { HARNESS_RUN_MODE: "step" }).stdout);
+  assert.deepEqual(ok.run_mode, { value: "step", source: "env" });
+  assert.ok(ok.checks.some((c) => c.level === "OK" && /run_mode=step \(env\)/.test(c.message)), JSON.stringify(ok.checks));
+  const bad = cli(sb, ["status", "--json"], { HARNESS_RUN_MODE: "yolo" });
+  const b = JSON.parse(bad.stdout);
+  assert.deepEqual(b.run_mode, { value: "step", source: "env", invalid: "yolo" });
+  assert.ok(b.checks.some((c) => c.level === "WARN" && /알 수 없는 진행 방식: yolo/.test(c.message)), JSON.stringify(b.checks));
+  const text = cli(sb, ["status"], { HARNESS_RUN_MODE: "yolo" });
+  assert.match(text.stdout, /run_mode=step \(env\) \[알 수 없는 값 yolo → step\]/);
 });
 
 test("config: set/get/list, validation, file mode 0600, atomic", () => {

@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { approvalLevel } from "./lib/oh-my-ai-facade.mjs";
+import { approvalLevel, runMode } from "./lib/oh-my-ai-facade.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "approval-level-"));
@@ -41,6 +41,26 @@ ok("AL-004 unknown value falls back to report, never delegate", () => {
 ok("AL-005 placeholder line in profile docs is not a value", () => {
   profile("`HARNESS_APPROVAL_LEVEL=<v>` 형식\n");
   assert.equal(approvalLevel(repo, { HARNESS_PROFILE: "p" }).source, "default");
+});
+
+// ---- runMode (RPL-349) ----
+ok("RM-001 default is goal", () => assert.deepEqual(runMode(repo, {}), { value: "goal", source: "default" }));
+ok("RM-002 env wins over profile", () => {
+  profile("HARNESS_RUN_MODE=goal\n");
+  assert.deepEqual(runMode(repo, { HARNESS_RUN_MODE: "step", HARNESS_PROFILE: "p" }), { value: "step", source: "env" });
+});
+ok("RM-003 profile line is read, placeholder is not", () => {
+  profile("# x\nHARNESS_RUN_MODE=step\n");
+  assert.deepEqual(runMode(repo, { HARNESS_PROFILE: "p" }), { value: "step", source: "profile" });
+  profile("`HARNESS_RUN_MODE=<v>` 형식\n");
+  assert.equal(runMode(repo, { HARNESS_PROFILE: "p" }).source, "default");
+});
+ok("RM-004 unknown value becomes step (not goal) and is flagged", () => {
+  const r = runMode(repo, { HARNESS_RUN_MODE: "yolo" });
+  assert.equal(r.value, "step");
+  assert.equal(r.invalid, "yolo");
+  profile("HARNESS_RUN_MODE=Goal\n");
+  assert.equal(runMode(repo, { HARNESS_PROFILE: "p" }).value, "step");
 });
 
 // ---- PreToolUse guard through the real dispatcher ----
@@ -99,6 +119,22 @@ ok("AG-008 settings.json wires Write/Edit tools to the PreToolUse hook", () => {
   const group = settings.hooks.PreToolUse.find((g) => g.matcher === "Write|Edit|MultiEdit|NotebookEdit");
   assert.ok(group, "edit-tool PreToolUse group missing");
   assert.match(group.hooks[0].command, /hook claude PreToolUse/);
+});
+
+const RUN_REASON = "진행 방식(HARNESS_RUN_MODE)은 Owner만 바꿉니다. 변경이 필요하면 Owner에게 요청하세요.";
+ok("RG-001 run mode assignment is denied in every tool form", () => {
+  const d = (e) => { const r = hook(e); assert.equal(r.decision, "deny", JSON.stringify(e)); assert.equal(r.reason, RUN_REASON); };
+  d({ tool_name: "Write", tool_input: { file_path: "/x/PROFILE.md", content: "HARNESS_RUN_MODE=step\n" } });
+  d({ tool_name: "Edit", tool_input: { file_path: "/x", old_string: "HARNESS_RUN_MODE=step", new_string: "HARNESS_RUN_MODE=goal" } });
+  d({ tool_name: "Edit", tool_input: { file_path: "/x", old_string: "HARNESS_RUN_MODE=step\n", new_string: "" } });
+  d(bash("export HARNESS_RUN_MODE=goal"));
+  d(bash("echo HARNESS_RUN_MODE=step >> profiles/local/p/PROFILE.md"));
+});
+ok("RG-002 reading or grepping run mode stays allowed", () => {
+  allowed(bash("grep -rn HARNESS_RUN_MODE instructions"));
+  allowed(bash("rg 'HARNESS_RUN_MODE=' profiles"));
+  allowed(bash("echo $HARNESS_RUN_MODE"));
+  allowed({ tool_name: "Write", tool_input: { file_path: "/x/doc.md", content: "`HARNESS_RUN_MODE=<v>` 줄, HARNESS_RUN_MODE 는 Owner 설정\n" } });
 });
 
 ok("AP-001 fixed floor in execution-policy includes product security/permission/auth at all levels", () => {

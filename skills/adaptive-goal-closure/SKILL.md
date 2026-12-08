@@ -75,6 +75,8 @@ Objective + Gate check
 - **Failure:** distinguish code defect, environment failure, missing authority, response loss, duplicate execution, stale callback, and unavailable Runner. Do not retry ambiguous remote writes automatically. Avoid the same failing investigation loop.
 - **Stop:** isolate unsafe work or a required Owner decision to the affected Lane and continue other independent approved READY work. Stop the Goal when the approved Objective is complete, the budget or Runtime limit is reached, or bounded coverage shows no other safe approved READY remains. Do not expand into a different Objective or create more work just to keep the loop alive. No promise of background or timed execution without actual Runtime support.
 
+Review timing and report unit follow the run mode (`HARNESS_RUN_MODE`, `instructions/execution-policy.md` "진행 방식"): `goal` reviews once at the end and reports once per goal; `step` reviews and reports per task. The mode never widens approval scope.
+
 ## Parallel result reporting — compose the existing batch-report contract
 
 Only within an explicitly authorized F4 execution (direct or via dev-main-flow), when at least two independent agent tasks form a parallel batch, the existing Main or assigned Lead applies `skills/batch-report/SKILL.md` as a composed dependency. Read the actual source through supported discovery or an approved source reader and retain its revision; the explicit F4 invocation supplies this composition intent, not permission to dispatch or write. Do not activate it from quoted mentions, ordinary questions, or single-agent execution. Do not spawn a separate batch-report Agent.
