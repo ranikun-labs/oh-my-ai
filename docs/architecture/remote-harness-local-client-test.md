@@ -400,7 +400,7 @@ Codex TUI 안에서 `/mcp`로 목록을 보는 방법은 (공식 문서로 확�
 
 ## 부록: 람다 파일럿 배포 (별도 문서)
 
-함수 URL로 올리는 절차(준비, 배포, verify, 긴급 중지, 비용 주의)는 `docs/architecture/remote-harness-lambda-pilot-runbook.md`를 따른다. 이 문서의 로컬 시험과 별개다. 배포는 Owner 승인 사항이며 아직 실행하지 않았다 (NOT_RUN).
+함수 URL로 올리는 배포 명령과 긴급 정지 절차는 `server/deploy/README.md`(배포·긴급 정지 절차)를 따르고, 배포 후 연결 절차는 이 문서 13절을 따른다. 이 문서의 로컬 시험과 별개이며, 배포는 Owner 승인 사항이라 아직 실행하지 않았다 (NOT_RUN).
 
 ## 13. 배포 후 (AWS Lambda Function URL, 시범)
 
