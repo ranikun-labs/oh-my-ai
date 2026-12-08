@@ -42,6 +42,8 @@ const TUPLE_KEYS = ["provider", "model", "effort", "mode"];
 export const REVIEW_GRADES = Object.freeze(["low", "standard", "high", "gate", "expert"]);
 const REVIEW_GRADES_DESC = Object.freeze([...REVIEW_GRADES].reverse());
 const REVIEW_TUPLE_KEYS = ["provider", "model", "effort"];
+// RPL-436: reviewer provider names in the private policy. The receipt's claude/codex map to these (RPL-421).
+const REVIEW_PROVIDERS = Object.freeze(["anthropic", "openai"]);
 const VERSION = /^[A-Za-z0-9._-]+$/;
 const hasOwn = (obj, key) => obj !== null && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key);
 const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -97,6 +99,7 @@ function reviewGradeErrors(grades, policy) {
       if (!isRecord(t)) { errors.push(where + " must be an object"); return; }
       for (const key of Object.keys(t)) if (!REVIEW_TUPLE_KEYS.includes(key)) errors.push(`${where}.${key} is not allowed`);
       if (!present(t.provider)) errors.push(where + ".provider missing");
+      else if (!REVIEW_PROVIDERS.includes(t.provider)) errors.push(`${where}.provider must be anthropic or openai`);
       if (!present(t.model)) errors.push(where + ".model missing");
       if (!EFFORT_LEVELS.includes(t.effort)) errors.push(`${where}.effort must be one of ${EFFORT_LEVELS.join("/")}`);
       if (!present(t.provider) || !present(t.model) || !EFFORT_LEVELS.includes(t.effort)) return;
@@ -875,8 +878,12 @@ const CAPABILITY_SCOPED_KEYS = ["efforts", "modes"];
 const effortsOk = value => Array.isArray(value) && value.every(e => EFFORT_LEVELS.includes(e));
 const modesOk = value => Array.isArray(value) && value.every(m => MODES.includes(m));
 
-/** Schema check for the provider-keyed runtime input. Returns { valid, errors }. Never throws. */
-export function validateRuntimeCapabilities(caps) {
+/**
+ * Schema check for the provider-keyed runtime input. Returns { valid, errors }. Never throws.
+ * requireByModel (RPL-436): the installed and committed file must declare by_model with an entry for every listed
+ * model (fail-closed). The explicit --runtime-capabilities input keeps the provider-level rule (requireByModel false).
+ */
+export function validateRuntimeCapabilities(caps, { requireByModel = false } = {}) {
   const errors = [];
   if (!isRecord(caps)) return { valid: false, errors: ["runtime capabilities must be a JSON object keyed by provider"] };
   for (const [provider, entry] of Object.entries(caps)) {
@@ -888,8 +895,14 @@ export function validateRuntimeCapabilities(caps) {
     if (!Array.isArray(models) || !models.every(m => present(m))) errors.push(`${where}.models must be an array of model ids`);
     if (!effortsOk(entry.efforts)) errors.push(`${where}.efforts must be a subset of ${EFFORT_LEVELS.join("/")}`);
     if (!modesOk(entry.modes)) errors.push(`${where}.modes must be a subset of ${MODES.join("/")}`);
-    if (entry.by_model === undefined) continue;
+    if (entry.by_model === undefined) {
+      if (requireByModel && Array.isArray(models) && models.length > 0) errors.push(`${where}.by_model is required`);
+      continue;
+    }
     if (!isRecord(entry.by_model)) { errors.push(`${where}.by_model must be an object`); continue; }
+    if (requireByModel && Array.isArray(models)) {
+      for (const id of models) if (!hasOwn(entry.by_model, id)) errors.push(`${where}.by_model has no entry for ${id}`);
+    }
     for (const [id, scoped] of Object.entries(entry.by_model)) {
       const at = `${where}.by_model.${id}`;
       if (!Array.isArray(models) || !models.includes(id)) errors.push(`${at} is not listed in ${where}.models`);
@@ -922,7 +935,7 @@ export function readInstalledCapabilities(env = process.env) {
   }
   let value;
   try { value = JSON.parse(text); } catch { return { state: "invalid", path: file, value: undefined, errors: ["not JSON"] }; }
-  const checked = validateRuntimeCapabilities(value);
+  const checked = validateRuntimeCapabilities(value, { requireByModel: true });
   if (!checked.valid) return { state: "invalid", path: file, value: undefined, errors: checked.errors };
   return { state: "valid", path: file, value, errors: [] };
 }
@@ -1005,15 +1018,18 @@ function readApprovedFile(repoDir, commit, refName, file, { allowAbsent = false 
  * environment or the trusted-source file can forge the approval. This is not a security boundary against a local
  * attacker with write access.
  */
-export function installApprovedPolicy(env = process.env, { policyRepo, file, capabilitiesFile = CAPABILITIES_DEFAULT_REL } = {}) {
+export function installApprovedPolicy(env = process.env, { policyRepo, file, capabilitiesFile } = {}) {
   const deny = (code, reason, extra = {}) => decision("DENY", code, [reason], extra);
-  if (!present(policyRepo) || !present(file) || !present(capabilitiesFile)) {
+  // RPL-436: an explicit capabilitiesFile that is not committed is a refusal. Only the default path may be absent.
+  const capsExplicit = capabilitiesFile !== undefined;
+  const capsRel = capsExplicit ? capabilitiesFile : CAPABILITIES_DEFAULT_REL;
+  if (!present(policyRepo) || !present(file) || !present(capsRel)) {
     return deny("INSTALL_SOURCE_INVALID", "policy repo and file are required");
   }
   const trusted = checkTrustedSource(env, { policyRepo });
   if (trusted.status !== "ALLOW") return trusted;
   const repoDir = path.resolve(policyRepo);
-  if (!cleanRelativePath(file) || !cleanRelativePath(capabilitiesFile) || file === capabilitiesFile) {
+  if (!cleanRelativePath(file) || !cleanRelativePath(capsRel) || file === capsRel) {
     return deny("INSTALL_SOURCE_INVALID", "file and capabilities-file must be different clean relative paths inside the policy repo");
   }
 
@@ -1040,14 +1056,16 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file, cap
     return deny("POLICY_NOT_APPROVED", "approved_by and a parseable approved_at are required");
   }
 
-  // RPL-395: the capabilities file, same commit, same rules. Absent everywhere is a valid outcome (policy alone).
-  const capsRead = readApprovedFile(repoDir, commit.text, refName, capabilitiesFile, { allowAbsent: true });
+  // RPL-395: the capabilities file, same commit, same rules. Default path absent everywhere is a valid outcome
+  // (policy alone). An explicit path is never absent: readApprovedFile denies it with INSTALL_NOT_COMMITTED (RPL-436).
+  const capsRead = readApprovedFile(repoDir, commit.text, refName, capsRel, { allowAbsent: !capsExplicit });
   if (capsRead.deny) return capsRead.deny;
   const capsBytes = capsRead.absent ? null : capsRead.bytes;
   if (capsBytes !== null) {
     let caps = null;
     try { caps = JSON.parse(capsBytes.toString("utf8")); } catch { return deny("RUNTIME_CAPABILITIES_INVALID", "approved capabilities file is not valid JSON"); }
-    const capsChecked = validateRuntimeCapabilities(caps);
+    // RPL-436: the committed file must meet the same strict rule as the installed file (by_model for every model).
+    const capsChecked = validateRuntimeCapabilities(caps, { requireByModel: true });
     if (!capsChecked.valid) return decision("DENY", "RUNTIME_CAPABILITIES_INVALID", capsChecked.errors);
   }
 

@@ -789,9 +789,14 @@ check("FX-MP-029 substitute without a substitutions key is DENY SUBSTITUTION_NOT
 });
 
 // ---- RPL-395: review_grades (비공개 검수 등급 허용 목록). 가짜 ID(example-*)만 쓴다. ----
-const withGrades = (review_grades, extra = {}) => ({ ...basePolicy(), review_grades, ...extra });
+// RPL-436: review_grades provider 는 anthropic|openai 만 허용하므로, 이 섹션의 픽스처 모델도 anthropic 으로 둔다.
+// The whole base policy (models, roles, defaults) is re-labelled, so every tuple stays consistent with the models.
+const withGrades = (review_grades, extra = {}) => {
+  const base = JSON.parse(JSON.stringify(basePolicy()).replaceAll('"provider":"example"', '"provider":"anthropic"'));
+  return { ...base, review_grades, ...extra };
+};
 const errorsOf = (policy) => validateModelPolicy(policy).errors.join(" | ");
-const reviewTuple = (model, effort, provider = "example") => ({ provider, model, effort });
+const reviewTuple = (model, effort, provider = "anthropic") => ({ provider, model, effort });
 
 check("RPL-395 review_grades 없는 정책은 기존과 같이 유효하고 등급 판정은 null이다", () => {
   const p = basePolicy();
@@ -814,14 +819,14 @@ check("RPL-395 review_grades 알 수 없는 등급 키는 거부한다", () => {
 check("RPL-395 review_grades 없는 모델 참조는 거부한다", () => {
   const p = withGrades({ gate: [reviewTuple("example-ghost", "high")] });
   assert.equal(validateModelPolicy(p).valid, false);
-  assert.match(errorsOf(p), /unknown model example\/example-ghost/);
+  assert.match(errorsOf(p), /unknown model anthropic\/example-ghost/);
 });
 
 check("RPL-395 review_grades 비활성 모델 참조는 거부한다", () => {
   const p = withGrades({ gate: [reviewTuple("example-large", "high")] });
   p.models[1] = { ...p.models[1], enabled: false };
   assert.equal(validateModelPolicy(p).valid, false);
-  assert.match(errorsOf(p), /disabled model example\/example-large/);
+  assert.match(errorsOf(p), /disabled model anthropic\/example-large/);
 });
 
 check("RPL-395 review_grades 꺼진 강도 참조는 거부한다", () => {
@@ -833,22 +838,30 @@ check("RPL-395 review_grades 꺼진 강도 참조는 거부한다", () => {
 
 check("RPL-395 review_grades 같은 등급 안의 중복 항목은 거부한다", () => {
   const p = withGrades({ gate: [reviewTuple("example-large", "high"), reviewTuple("example-large", "high")] });
-  assert.match(errorsOf(p), /duplicates example\/example-large@high in gate/);
+  assert.match(errorsOf(p), /duplicates anthropic\/example-large@high in gate/);
 });
 
 check("RPL-395 review_grades 가 객체가 아니면 거부한다", () => {
   assert.match(errorsOf(withGrades([])), /review_grades must be an object/);
 });
 
+check("FX-MP-070 RPL-436: review_grades provider must be anthropic or openai; other values are a validation error", () => {
+  const bad = withGrades({ gate: [reviewTuple("example-large", "high", "example")] });
+  assert.equal(validateModelPolicy(bad).valid, false);
+  assert.match(errorsOf(bad), /review_grades\.gate\[0\]\.provider must be anthropic or openai/);
+  const good = withGrades({ gate: [reviewTuple("example-large", "high", "anthropic")] });
+  assert.equal(validateModelPolicy(good).valid, true, errorsOf(good));
+});
+
 check("RPL-395 resolveReviewGrade 는 허용 목록의 가장 높은 등급을 돌려준다(다른 Provider 대체 포함)", () => {
   const p = withGrades({
     standard: [reviewTuple("example-large", "high")],
-    gate: [reviewTuple("example-large", "high", "other")],
+    gate: [reviewTuple("example-large", "high", "openai")],
   });
   // 같은 모델·강도가 두 등급에 있으면 높은 쪽. provider 가 다르면 별개 조합이다.
   const p2 = withGrades({ standard: [reviewTuple("example-large", "high")], gate: [reviewTuple("example-large", "high")] });
   assert.equal(resolveReviewGrade(p2, reviewTuple("example-large", "high")), "gate");
-  assert.equal(resolveReviewGrade(p, reviewTuple("example-large", "high", "other")), "gate");
+  assert.equal(resolveReviewGrade(p, reviewTuple("example-large", "high", "openai")), "gate");
   assert.equal(resolveReviewGrade(p, reviewTuple("example-large", "high")), "standard");
 });
 
@@ -875,8 +888,8 @@ check("FX-MP-031 review_grades 약화(gate: strong@high -> weak@low)가 diff 에
   const candidate = withGrades({ gate: [reviewTuple("example-small", "low")] });
   const report = diffPolicies(active, candidate);
   const byPath = new Map(report.changes.map(c => [c.path, c.change]));
-  assert.equal(byPath.get("review_grades.gate[example/example-large@high]"), "REMOVED");
-  assert.equal(byPath.get("review_grades.gate[example/example-small@low]"), "ADDED");
+  assert.equal(byPath.get("review_grades.gate[anthropic/example-large@high]"), "REMOVED");
+  assert.equal(byPath.get("review_grades.gate[anthropic/example-small@low]"), "ADDED");
   assert.ok(report.summary.removed >= 1 && report.summary.added >= 1, JSON.stringify(report.summary));
 });
 
@@ -1488,7 +1501,11 @@ check("FX-MP-067 RPL-395: same policy with changed capabilities replaces only th
   const fx = policyRepoWithCaps("rpl395-caps-only-change", policyText, jsonText(capsOk()));
   const iso = installIso("rpl395-caps-only-change");
   assert.equal(installCli(fx, iso.env).status, 0);
-  const narrowed = { [RV_PROVIDER]: { ...capsOk()[RV_PROVIDER], by_model: { [RV_OPUS]: { efforts: ["low"], modes: ["standard"] } } } };
+  // RPL-436: the strict rule needs an entry for every listed model, so the haiku entry stays (narrowed to low only).
+  const narrowed = { [RV_PROVIDER]: { ...capsOk()[RV_PROVIDER], by_model: {
+    [RV_OPUS]: { efforts: ["low"], modes: ["standard"] },
+    [RV_HAIKU]: { efforts: ["low"], modes: ["standard"] },
+  } } };
   fs.writeFileSync(path.join(fx.repo, CAPS_REL), jsonText(narrowed));
   git(fx.repo, ["commit", "-q", "-am", "fixture: narrow capabilities"]);
   git(fx.repo, ["push", "-q", fx.origin, "dev"]);
@@ -1500,6 +1517,46 @@ check("FX-MP-067 RPL-395: same policy with changed capabilities replaces only th
   assert.equal(fs.readFileSync(path.join(iso.dir, CAPS_NAME), "utf8"), jsonText(narrowed));
   assert.equal(fs.existsSync(path.join(iso.dir, "model-policy.v1.json")), false, "no archive when the policy did not change");
   assert.equal(JSON.parse(runCli(RV_CHECK, iso.env).stdout).code, "RUNTIME_UNSUPPORTED", "narrowed capabilities take effect");
+});
+
+check("FX-MP-068 RPL-436: installed capabilities must declare by_model for every listed model; explicit flag keeps the provider-level rule", () => {
+  const base = capsOk()[RV_PROVIDER];
+  const legacy = { [RV_PROVIDER]: { models: base.models, efforts: base.efforts, modes: base.modes } };
+  const missingOne = { [RV_PROVIDER]: { ...base, by_model: { [RV_OPUS]: base.by_model[RV_OPUS] } } };
+  for (const [label, caps] of [["no by_model", legacy], ["listed model without entry", missingOne]]) {
+    const iso = isolatedEnv(`rpl436-strict-${label.replace(/\W+/g, "-")}`);
+    writeJson(iso.defaultFile, reviewerPolicy());
+    writeJson(path.join(iso.dir, CAPS_NAME), caps);
+    const r = runCli(RV_CHECK, iso.env);
+    assert.equal(r.status, 1, `${label}: ${r.stdout}${r.stderr}`);
+    assert.equal(JSON.parse(r.stdout).code, "RUNTIME_CAPABILITIES_INVALID", label);
+  }
+  // Explicit --runtime-capabilities keeps the legacy provider-level rule (tooling input, not installed approval).
+  const iso = isolatedEnv("rpl436-explicit-legacy");
+  writeJson(iso.defaultFile, reviewerPolicy());
+  const explicit = path.join(path.dirname(iso.dir), "rpl436-legacy-caps.json");
+  writeJson(explicit, legacy);
+  const e = runCli([...RV_CHECK, "--runtime-capabilities", explicit], iso.env);
+  assert.equal(e.status, 0, e.stdout + e.stderr);
+  assert.equal(JSON.parse(e.stdout).code, "ALLOW");
+  // install-approved: a committed legacy file is refused before anything is written.
+  const fx = policyRepoWithCaps("rpl436-committed-legacy", jsonText(reviewerPolicy()), jsonText(legacy));
+  const iso2 = installIso("rpl436-committed-legacy");
+  const r2 = installCli(fx, iso2.env);
+  assert.equal(r2.status, 1, r2.stdout + r2.stderr);
+  assert.equal(r2.json.code, "RUNTIME_CAPABILITIES_INVALID");
+  assert.equal(fs.existsSync(iso2.defaultFile), false);
+  assert.equal(fs.existsSync(path.join(iso2.dir, CAPS_NAME)), false);
+});
+
+check("FX-MP-069 RPL-436: an explicit --capabilities-file that is not committed is DENY INSTALL_NOT_COMMITTED (not absent); nothing written", () => {
+  const fx = policyRepoFixture("rpl436-explicit-missing", jsonText(reviewerPolicy()));
+  const iso = installIso("rpl436-explicit-missing");
+  const r = installCli(fx, iso.env, { extra: ["--capabilities-file", "policy/alt/missing.json"] });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(r.json.code, "INSTALL_NOT_COMMITTED");
+  assert.equal(fs.existsSync(iso.defaultFile), false);
+  assert.equal(fs.existsSync(path.join(iso.dir, CAPS_NAME)), false);
 });
 
 let passed = 0;
