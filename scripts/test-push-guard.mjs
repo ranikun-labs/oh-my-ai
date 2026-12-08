@@ -1,0 +1,72 @@
+#!/usr/bin/env node
+// RPL-185 재현 테스트. 차단 기대 케이스는 2026-12-02 실측에서 settings deny를 통과한 우회 3종을 포함한다
+// (RPL-185 댓글 10927·10951). 현재 브랜치 조회는 주입해 실제 git·원격에 닿지 않는다.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { evaluatePushGuard } from "./lib/push-guard.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const ev = (command, cwd = here) => ({ tool_name: "Bash", cwd, tool_input: { command } });
+const onFeature = { resolveBranch: () => "feat/RPL-185-x" };
+const onMaster = { resolveBranch: () => "master" };
+const verdict = (command, opts = onFeature) => (evaluatePushGuard(ev(command), opts)?.hookSpecificOutput?.permissionDecision ?? "allow");
+
+const blocked = [
+  // 2026-12-02 실측 우회 3종
+  "git push --dry-run origin HEAD:master",
+  "git push --dry-run origin +HEAD:refs/heads/x",
+  "git -C . push --force --dry-run origin HEAD:refs/heads/x",
+  // 변형
+  "git push -f origin feat/x",
+  "git push -uf origin feat/x",
+  "git push origin :master",
+  "git push origin --delete main",
+  "git push origin HEAD:refs/heads/master",
+  "git push --force-with-lease origin master",
+  "git push --mirror origin",
+  "git push --all origin",
+  "X=1 git push origin HEAD:master",
+  "env git push origin HEAD:master",
+  "bash -c 'git push origin HEAD:master'",
+  "echo $(git push origin HEAD:master)",
+  "eval git push -f origin x",
+  "cd /tmp && git push origin master",
+  "git push origin feat/x; git push origin master",
+  "gh pr merge 1",
+  "gh pr merge 1 --rebase",
+  "git push origin 'HEAD:master",          // 따옴표 미종결 → fail-closed
+];
+const allowed = [
+  "git push -u origin feat/RPL-185-x",
+  "git push --dry-run origin feat/x",
+  "git push --force-with-lease origin feat/RPL-185-x",  // 팀 rebase 흐름(.claude/settings.json allow)
+  "git push",                                            // 현재 브랜치 = 작업 브랜치
+  "git status && git log -1",
+  "echo 'git push origin master는 금지'",                 // 문자열 안 문구는 명령이 아님
+  "gh pr view 1",
+  "gh api -X PUT repos/ranikun-labs/oh-my-ai/pulls/1/merge -f merge_method=rebase -f sha=" + "a".repeat(40), // RPL-332/366 소관
+];
+
+let failures = 0;
+for (const c of blocked) if (verdict(c) !== "deny") { failures += 1; console.error(`차단돼야 함: ${c}`); }
+for (const c of allowed) if (verdict(c) !== "allow") { failures += 1; console.error(`허용돼야 함: ${c}`); }
+// 인자 없는 push: 현재 브랜치가 master면 차단, 확인 불가면 차단
+assert.equal(verdict("git push", onMaster), "deny");
+assert.equal(verdict("git push origin HEAD", onMaster), "deny");
+assert.equal(verdict("git push", { resolveBranch: () => null }), "deny");
+// Bash 외 도구는 관여하지 않음
+assert.equal(evaluatePushGuard({ tool_name: "Write", tool_input: { command: "git push -f" } }), null);
+
+// 훅 진입점: 차단 시 JSON deny, 허용 시 무출력, 깨진 입력은 무출력
+const hook = path.join(here, "push-guard-hook.mjs");
+const runHook = (input) => spawnSync(process.execPath, [hook], { input, encoding: "utf8" });
+const denied = runHook(JSON.stringify(ev("git push -f origin x")));
+assert.equal(denied.status, 0);
+assert.equal(JSON.parse(denied.stdout).hookSpecificOutput.permissionDecision, "deny");
+assert.equal(runHook(JSON.stringify(ev("git status"))).stdout, "");
+assert.equal(runHook("{not json").stdout, "");
+
+assert.equal(failures, 0, `${failures}건 실패`);
+console.log(`push-guard: PASS (차단 ${blocked.length + 3} · 허용 ${allowed.length} · 훅 진입점 3)`);
