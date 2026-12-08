@@ -48,6 +48,7 @@ BUDGET_LOW_USD="1"
 BUDGET_HIGH_USD="5"
 TOKEN_FILE="${HOME}/.config/remote-harness/pilot-token"
 ASSUME_YES=0
+SKIP_ROLE_WRITE=0
 
 # 실행 중 상태 (set_names가 리전 포함 이름을 채운다)
 COMMAND=""
@@ -88,6 +89,8 @@ usage() {
   --budget-low USD   낮은 기준 월 예산, 기본 1
   --budget-high USD  높은 기준 월 예산, 기본 5
   --token-file P     fetch-token 저장 경로, 기본 ~/.config/remote-harness/pilot-token
+  --skip-role-write  deploy가 실행 역할을 만들거나 고치지 않는다 (역할이 미리 있고 소유 태그가 맞아야 하며, 아니면 변경 전에 중단).
+                     CI처럼 IAM 쓰기 권한이 없는 배포용. 기본은 꺼짐.
   --yes              destroy 확인 문구를 생략한다
 EOF
 }
@@ -226,6 +229,15 @@ budget_owned() {
   esac
 }
 
+# CloudFormation이 만든 역할이면 스택 이름을 낸다. 아니면 빈 문자열. 조회 오류는 중단한다.
+role_cfn_stack() {
+  local v
+  v="$(aws_probe aws_cli iam list-role-tags --role-name "$ROLE" --query "Tags[?Key=='aws:cloudformation:stack-name'].Value | [0]" --output text)" \
+    || die "역할 태그를 읽지 못했습니다."
+  if [ "$v" = "None" ]; then v=""; fi
+  printf '%s' "$v"
+}
+
 owned_fail() {
   die "$1: 이 스크립트가 만든 리소스가 아닙니다 (소유 태그 또는 필터 불일치). 건드리지 않았습니다."
 }
@@ -324,7 +336,13 @@ SMOKE_JS
 # 배포 전 소유 확인. 기존 리소스가 하나라도 남의 것이면 아무것도 만들거나 바꾸지 않는다.
 preflight_deploy_ownership() {
   if function_exists; then assert_function_owned; fi
-  if role_exists; then assert_role_owned; fi
+  if [ "$SKIP_ROLE_WRITE" -eq 1 ]; then
+    # 역할을 만들지 않는 모드: 역할이 없거나 남의 것이면 아무것도 바꾸기 전에 중단한다.
+    role_exists || die "--skip-role-write: 실행 역할 $ROLE 이(가) 없습니다. 먼저 CloudFormation 스택으로 만드세요. 아무것도 바꾸지 않았습니다."
+    assert_role_owned
+  elif role_exists; then
+    assert_role_owned
+  fi
   if log_group_exists; then assert_log_group_owned; fi
   if [ -n "$BUDGET_EMAIL" ]; then
     local b
@@ -335,6 +353,12 @@ preflight_deploy_ownership() {
 }
 
 ensure_role() {
+  if [ "$SKIP_ROLE_WRITE" -eq 1 ]; then
+    # create-role·tag-role·put-role-policy를 부르지 않는다. 존재·소유는 preflight에서 확인했다.
+    ROLE_ARN="$(aws_cli iam get-role --role-name "$ROLE" --query Role.Arn --output text)"
+    log "실행 역할 사용(쓰기 생략): $ROLE"
+    return 0
+  fi
   local trust="$TMP_DIR/trust.json" policy="$TMP_DIR/role-policy.json"
   cat > "$trust" <<'EOF'
 {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}
@@ -670,14 +694,20 @@ cmd_destroy() {
     log "로그 그룹 삭제"
   fi
   if role_exists; then
-    local policies
-    policies="$(aws_cli iam list-role-policies --role-name "$ROLE" --query PolicyNames --output text)"
-    case "$policies" in
-      *logs-write*) aws_cli iam delete-role-policy --role-name "$ROLE" --policy-name logs-write ;;
-    esac
-    aws_cli iam delete-role --role-name "$ROLE"
-    if role_exists; then die "역할 삭제 후에도 남아 있습니다."; fi
-    log "실행 역할 삭제"
+    local cfn_stack
+    cfn_stack="$(role_cfn_stack)"
+    if [ -n "$cfn_stack" ]; then
+      log "실행 역할 $ROLE 은(는) CloudFormation 스택 $cfn_stack 이(가) 관리하므로 지우지 않는다. 지우려면 그 스택을 삭제하세요."
+    else
+      local policies
+      policies="$(aws_cli iam list-role-policies --role-name "$ROLE" --query PolicyNames --output text)"
+      case "$policies" in
+        *logs-write*) aws_cli iam delete-role-policy --role-name "$ROLE" --policy-name logs-write ;;
+      esac
+      aws_cli iam delete-role --role-name "$ROLE"
+      if role_exists; then die "역할 삭제 후에도 남아 있습니다."; fi
+      log "실행 역할 삭제"
+    fi
   fi
   for b in "$BUDGET_LOW_NAME" "$BUDGET_HIGH_NAME"; do
     if budget_exists "$b"; then
@@ -726,6 +756,7 @@ parse_options() {
       --budget-low) need_value "$@"; BUDGET_LOW_USD="$2"; shift 2 ;;
       --budget-high) need_value "$@"; BUDGET_HIGH_USD="$2"; shift 2 ;;
       --token-file) need_value "$@"; TOKEN_FILE="$2"; shift 2 ;;
+      --skip-role-write) SKIP_ROLE_WRITE=1; shift ;;
       --yes) ASSUME_YES=1; shift ;;
       -h|--help) usage; exit 0 ;;
       *) die "알 수 없는 옵션입니다 (값은 출력하지 않는다). 사용법은 -h로 확인하세요." ;;

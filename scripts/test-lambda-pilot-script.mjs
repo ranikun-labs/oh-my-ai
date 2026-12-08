@@ -69,6 +69,7 @@ case "$SVC" in
       create-role) touch "$S/role" ;;
       list-role-tags)
         case "$*" in
+          *aws:cloudformation:stack-name*) if [ -n "$FAKE_CFN_STACK" ]; then echo "$FAKE_CFN_STACK"; else echo None; fi ;;
           *ManagedBy*) echo "$FAKE_TAG_MANAGED" ;;
           *) echo "$FAKE_TAG_PROJECT" ;;
         esac ;;
@@ -203,6 +204,7 @@ function run(ctx, args, { account = ACCOUNT, fnExists = 0, stdin = "", extraEnv 
     FAKE_ERROR_TEXT: "",
     FAKE_FAIL_CMD: "",
     FAKE_NO_DELETE: "0",
+    FAKE_CFN_STACK: "",
     LAMBDA_PILOT_SKIP_SMOKE: "1",
     LAMBDA_PILOT_RETRY_SLEEP: "0",
     ...extraEnv,
@@ -521,4 +523,52 @@ test("M5: 패키지 입력에 추적되지 않은 파일이 있으면 배포하�
   const untracked = zipped.filter(name => !tracked.has(name));
   assert.deepEqual(untracked, [], "추적되지 않은 파일이 패키지에 없다");
   assert.equal(zipped.some(name => name.includes("stray-untracked")), false);
+});
+
+const iamWrite = /CALL .* iam (create-role|tag-role|put-role-policy|update-assume-role-policy|attach-role-policy)/;
+
+test("R1 FAIL→PASS: --skip-role-write 배포는 IAM 쓰기 호출을 하지 않는다 (역할이 있고 소유일 때)", () => {
+  const ctx = setup();
+  seed(ctx, ["role"]);
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--skip-role-write"], { fnExists: 0 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.calls, iamWrite);
+  assert.match(r.calls, /create-function /);
+});
+
+test("R2 FAIL→PASS: --skip-role-write인데 역할이 없으면 변경 호출 0건으로 중단한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--skip-role-write"], { fnExists: 0 });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /실행 역할 .* 없습니다/);
+  assert.doesNotMatch(r.calls, iamWrite);
+  assert.doesNotMatch(r.calls, /CALL .* (create-function|update-function-code|update-function-configuration|put-function-concurrency|create-log-group|put-retention-policy|create-function-url-config|add-permission) /);
+});
+
+test("R3 FAIL→PASS: --skip-role-write인데 역할 소유 태그가 다르면 변경 호출 0건으로 중단한다", () => {
+  const ctx = setup();
+  seed(ctx, ["role"]);
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--skip-role-write"], { fnExists: 0, extraEnv: { FAKE_TAG_PROJECT: "" } });
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, iamWrite);
+  assert.doesNotMatch(r.calls, /CALL .* (create-function|put-function-concurrency|create-log-group) /);
+});
+
+test("R4: 옵션이 없으면 기존처럼 역할을 만들고 정책을 쓴다 (기본 동작 유지)", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 0 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls, /iam create-role /);
+  assert.match(r.calls, /iam put-role-policy /);
+});
+
+test("R5 FAIL→PASS: destroy는 CloudFormation이 관리하는 역할을 지우지 않고 안내한다", () => {
+  const ctx = setup();
+  seed(ctx, ["role", "lg", "rolepolicy"]);
+  const r = run(ctx, ["destroy", "--account", ACCOUNT, "--yes"], { fnExists: 1, extraEnv: { FAKE_CFN_STACK: "pilot-oidc" } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.calls, /iam (delete-role|delete-role-policy)/);
+  assert.match(r.calls, /lambda delete-function /);
+  assert.match(r.stderr, /CloudFormation 스택 pilot-oidc/);
+  assert.ok(fs.existsSync(stateFile(ctx, "role")));
 });

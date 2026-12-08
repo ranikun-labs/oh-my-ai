@@ -44,11 +44,12 @@ Owner가 장기 AWS 키 없이, 승인 버튼을 거쳐 `.github/workflows/remot
 1. AWS 콘솔 CloudFormation에서 `github-oidc-deploy-role.yaml`로 스택을 만든다. 파라미터는 `FunctionName`(기본 `ranikun-remote-harness-pilot`), `Region`(기본 `ap-northeast-2`), `CreateOidcProvider`다. 계정에 GitHub OIDC 공급자가 이미 있으면 `false`로 하고 `ExistingOidcProviderArn`을 채운다. IAM 리소스 생성 확인란을 체크한다.
 2. 스택 출력 `DeployRoleArn`을 복사한다.
 3. GitHub 저장소 Settings → Environments → `lambda-pilot`을 만들고 아래를 설정한다.
-   - Required reviewers: Owner
-   - Deployment branches: master만 (Selected branches)
+   - Required reviewers: Owner. "Prevent self-review"는 **꺼 둔다** (켜면 Owner가 자기 배포를 승인할 수 없다).
+   - Deployment branches: master만 (Selected branches). **필수다.** 다른 브랜치가 이 environment로 실행되는 것을 막는 것은 이 규칙이다.
    - Environment variables(secrets가 아니다): `AWS_DEPLOY_ROLE_ARN`, `AWS_REGION`, `AWS_ACCOUNT_ID`
-4. 이 역할은 `repo:ranikun-labs/oh-my-ai:environment:lambda-pilot` 실행만 맡을 수 있다. fork PR이나 다른 브랜치·environment는 거부된다.
-5. Budgets(비용 알림)는 CI가 만들지 않는다(`--budget-email`을 주지 않는다). 필요하면 Owner가 로컬에서 `deploy --budget-email <주소>`를 한 번 실행한다.
+4. 이 역할은 `repo:ranikun-labs/oh-my-ai:environment:lambda-pilot` 실행만 맡을 수 있다. 다른 environment와 fork PR은 sub 값이 달라 거부된다. 같은 environment를 쓰는 다른 브랜치는 sub로 구분되지 않으므로 위의 배포 브랜치 규칙이 막는다. 후속 강화 후보(미구현): OIDC sub에 `job_workflow_ref`를 넣는 sub 커스터마이징 (https://docs.github.com/en/actions/security-for-github-actions/security-hardening-your-deployments/about-security-hardening-with-openid-connect#customizing-the-token-claims).
+5. 실행 역할(`<이름>-<리전>-exec`)은 이 스택이 만든다. 배포 역할은 IAM 쓰기 권한이 없고, workflow는 `lambda-pilot.sh deploy --skip-role-write`로 이 역할을 읽기만 한다. 역할이 없거나 소유 태그가 다르면 아무것도 바꾸기 전에 중단한다. 스택이 만든 역할은 `destroy`가 지우지 않는다. 지우려면 스택을 삭제한다.
+6. Budgets(비용 알림)는 CI가 만들지 않는다(`--budget-email`을 주지 않는다). 필요하면 Owner가 로컬에서 `deploy --budget-email <주소>`를 한 번 실행한다.
 
 ### 실행
 
@@ -66,9 +67,15 @@ master에 `server/**`, `contracts/**`, `scripts/lib/**`, 이 workflow 파일 변
 
 ### 토큰
 
-- workflow는 토큰을 읽거나 출력하지 않는다. 토큰은 첫 `deploy`에서 스크립트가 만들어 Lambda 환경변수에만 둔다.
+- workflow는 토큰을 출력하지 않고 `fetch-token`도 쓰지 않는다. 토큰은 첫 `deploy`에서 스크립트가 만들어 Lambda 환경변수에 둔다.
+- 다만 재배포 때 토큰을 유지하려고, 스크립트가 기존 환경변수를 CI job 안에서 메모리와 600 임시 파일로 읽는다. 배포 역할은 이 값을 읽고 바꿀 수 있다.
 - 토큰이 필요하면 Owner가 로컬에서 `lambda-pilot.sh fetch-token --account <ID>`를 실행하거나 Lambda 콘솔의 환경변수에서 본다.
-- 계정 ID는 저장소에 적지 않고 environment 변수로만 둔다. Job summary에는 함수 이름, URL 호스트, 검증 결과만 나온다.
+- 계정 ID는 저장소에 적지 않고 environment 변수로만 둔다. Job summary에는 함수 이름과 검증 결과만 나온다. URL 호스트는 로그에서 가린다.
+
+### 알려진 한계
+
+- 배포 역할은 함수 코드와 환경변수를 올리고 읽을 수 있다. 실행 역할은 로그 쓰기만 가능하지만, 배포 승인(Owner)이 이 경계의 마지막 방어선이다.
+- 토큰을 Secrets Manager 등으로 옮겨 배포 역할이 값을 읽지 못하게 하는 것은 이번 범위 밖이다 (후속 후보).
 
 ## 명령 요약
 
