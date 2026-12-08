@@ -307,4 +307,64 @@ ok("TH-PC-026 emoji (surrogate pair) before a heading keeps the heading after it
   assert.ok(report.missing.some((item) => item.kind === "heading" && item.label === "09. Trade-off"));
 });
 
+// RPL-429: 승인 원본 문장이 초안에서 빠지면 개수와 상관없이 실제 누락이다 (허용 개수 없음).
+// 문장은 서로 토큰이 거의 겹치지 않게 만들어, 근사 일치 규칙에 걸리지 않게 한다.
+const SYNTH_HEAD = "출처: https://example.org/research\n\n```text\nseed=42\n```";
+const synthSentences = (n) => Array.from({ length: n }, (_, i) => `항목${i + 1}은 고유값${(i + 1) * 7}을 기준으로 검증한다.`);
+const synthDoc = (sentences) => `${SYNTH_HEAD}\n\n${sentences.join("\n\n")}\n`;
+const proseFindings = (items) => items.filter((item) => item.kind === "prose");
+
+ok("TH-PC-027 dropping 1 of 10 approved sentences is an omission (RPL-429)", () => {
+  const sentences = synthSentences(10);
+  const dropped = sentences[4];
+  const draft = synthDoc(sentences.filter((s) => s !== dropped));
+  const report = checkPublishDraft(draft, { original: synthDoc(sentences) });
+  assert.equal(report.verdict, "BLOCK", "1문장 누락이 PASS로 통과했다");
+  const [finding] = proseFindings(report.missing);
+  assert.ok(finding, JSON.stringify(report.missing));
+  assert.ok(finding.detail.includes(dropped), finding.detail);
+  assert.deepEqual(proseFindings(report.format_changed), []);
+});
+
+ok("TH-PC-028 dropping 2 of 20 approved sentences is an omission (RPL-429)", () => {
+  const sentences = synthSentences(20);
+  const dropped = [sentences[3], sentences[11]];
+  const draft = synthDoc(sentences.filter((s) => !dropped.includes(s)));
+  const report = checkPublishDraft(draft, { original: synthDoc(sentences) });
+  assert.equal(report.verdict, "BLOCK", "2/20 누락이 PASS로 통과했다 (개수 허용 회귀)");
+  const [finding] = proseFindings(report.missing);
+  assert.ok(finding, JSON.stringify(report.missing));
+  for (const s of dropped) assert.ok(finding.detail.includes(s), s);
+});
+
+ok("TH-PC-029 punctuation, whitespace and emphasis-only changes pass as format-only (RPL-429)", () => {
+  const sentences = synthSentences(10);
+  const reformatted = sentences.map((s, i) => {
+    if (i % 4 === 0) return `**${s}**`;
+    if (i % 4 === 1) return s.replace(/\s+/g, "  ").replace(/\./g, "..");
+    if (i % 4 === 2) return s.replace("기준으로", "\"기준으로\"");
+    return `“${s.slice(0, -1)}”`;
+  });
+  const report = checkPublishDraft(synthDoc(reformatted), { original: synthDoc(sentences) });
+  assert.equal(report.verdict, "PASS", JSON.stringify(report.missing));
+  assert.deepEqual(report.missing, []);
+  assert.ok(proseFindings(report.format_changed).some((item) => /표기/.test(item.label)), JSON.stringify(report.format_changed));
+});
+
+ok("TH-PC-030 a sentence shorter than 15 characters is still not compared (RPL-429 unchanged)", () => {
+  const sentences = synthSentences(10);
+  const original = `${synthDoc(sentences)}\n짧은 문장이다.\n`;
+  const report = checkPublishDraft(synthDoc(sentences), { original });
+  assert.equal(report.verdict, "PASS", JSON.stringify(report.missing));
+  assert.deepEqual(report.missing, []);
+});
+
+ok("TH-PC-031 a sentence cut to its first half is an omission, not a light edit (RPL-429)", () => {
+  const sentences = synthSentences(10);
+  const cut = sentences.map((s, i) => (i === 6 ? "항목7은 고유값49을." : s));
+  const report = checkPublishDraft(synthDoc(cut), { original: synthDoc(sentences) });
+  assert.equal(report.verdict, "BLOCK", "절반으로 잘린 문장이 PASS로 통과했다");
+  assert.ok(proseFindings(report.missing).some((item) => item.detail.includes(sentences[6])));
+});
+
 console.log(`tech-hive publish check: ${passed} PASS (offline fixtures; real Confluence write and rendering NOT_RUN)`);
