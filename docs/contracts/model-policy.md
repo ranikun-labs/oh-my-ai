@@ -274,6 +274,56 @@ OH_MY_AI_POLICY_TRUSTED_SOURCE="git.example.invalid/acme/policy@dev"
 
 Tests: FX-MP-032 to FX-MP-053 in `scripts/test-model-policy.mjs` (fixture git repos in temp dirs; no real `$HOME` or XDG config). The origin URL in fixtures is a fake hosted URL rewritten to a local bare repo with `url.<path>.insteadOf`.
 
+## Runtime capabilities source (RPL-395)
+
+`check` and `status` need a runtime capability input (`runtimeCapabilities`, provider-keyed, see "Validation and runtime support"). Before this section, the CLI only received it from `--runtime-capabilities FILE`, so an ordinary `check` without that flag always denied with `RUNTIME_UNSUPPORTED`. This section defines the installed source for that input.
+
+**Installed file.** `<config dir>/runtime-capabilities.json`, in the same directory as the active `model-policy.json` (`~/.config/oh-my-ai/`, honors `XDG_CONFIG_HOME`). The path is the execution location's directory, so it is the same place `install-approved` writes the policy to.
+
+**Schema.** Provider-keyed. Each provider has `models`, `efforts`, `modes` (required) and an optional `by_model`. Example:
+
+```json
+{
+  "anthropic": {
+    "models": ["claude-opus-5-5", "claude-haiku-5-5"],
+    "efforts": ["low", "medium", "high", "xhigh", "max"],
+    "modes": ["standard", "fast"],
+    "by_model": {
+      "claude-opus-5-5": { "efforts": ["low", "medium"], "modes": ["standard"] },
+      "claude-haiku-5-5": { "efforts": ["low", "medium", "high"], "modes": ["standard"] }
+    }
+  },
+  "openai": { "models": [], "efforts": [], "modes": [] }
+}
+```
+
+- `efforts` values come from `low/medium/high/xhigh/max`; `modes` values from `standard/fast`. Anything else is invalid.
+- Every `by_model` key must also appear in `models`. A model with no `by_model` entry is treated as unsupported (fail-closed), same as the library rule above.
+- Unknown keys inside a provider entry are invalid.
+
+**Where it comes from.** Only from the trusted policy source, as a file committed on the same approved commit as the policy. The default repo path is `policy/runtime-capabilities.json`. `install-approved --capabilities-file REL` overrides it. The same checks apply as for the policy: committed as a regular blob on `refs/remotes/origin/<branch>`, working copy byte-identical with no local change, clean relative path, no symlink. The policy and the capabilities are both read from one resolved commit SHA, never from two separate ref reads.
+
+**Install behavior (`install-approved`).**
+- Both files are validated before anything is written. A failing capabilities check denies the whole install and nothing is written.
+- The capabilities file is absent from the approved commit and absent from the working copy: the policy is installed alone and the result reports `capabilities: "absent"`. No failure. Any previously installed capabilities file is removed, so a stale declaration never stays next to a newer policy (fail-closed).
+- The capabilities file is present in the working copy but not committed on the approved commit: `DENY INSTALL_NOT_COMMITTED`, nothing written.
+- The capabilities file is committed and valid: installed with the policy. The result reports `capabilities: "installed"`, or `"already_installed"` when the installed bytes are identical.
+- Installation is idempotent. Re-running with identical policy and capabilities returns `ALREADY_INSTALLED`.
+
+**Check and status.** When `check` gets no `--runtime-capabilities` flag, it reads the installed file:
+- Absent: `runtimeCapabilities` is undefined, so the decision is `RUNTIME_UNSUPPORTED` (unchanged fail-closed).
+- Present and valid: used as the runtime input for the normal policy and runtime checks.
+- Present but unreadable, not JSON, or schema-invalid: `DENY RUNTIME_CAPABILITIES_INVALID` (exit 1), with the reasons. Nothing is inferred.
+- An explicit `--runtime-capabilities FILE` still overrides the installed file.
+
+**What this proves and what it does not.** This file is an **Owner declaration** of what the runtime supports, approved by the same trusted-source path as the policy. It is not runtime proof. A declared model is not evidence that a live session actually ran that model at that effort. Effective-model evidence comes from usage observation (RPL-419), not from this file. A wrong declaration is caught only by that observation, so the Owner review of the file is the approval step and usage observation is the later check.
+
+**Limits.** Installation writes two files one after another, each by atomic rename, and rolls back the first if the second fails. A crash between the two renames can still leave a mismatched pair (policy from one version, capabilities from another). Re-running `install-approved` repairs it. The install does not run the `validate --runtime-capabilities` rule (every enabled policy model declared by the capabilities); the resolver's runtime check still fails closed for anything undeclared.
+
+**Decision code.** `RUNTIME_CAPABILITIES_INVALID` (DENY) is returned only by `check` when the installed file is present and fails the schema. It is not part of `resolveModelSelection`.
+
+Tests: FX-MP-054 to FX-MP-06x in `scripts/test-model-policy.mjs`.
+
 ## 신모델 대응 절차 (new model onboarding)
 
 Run these in order. Each step has an owner check; do not skip ahead.
