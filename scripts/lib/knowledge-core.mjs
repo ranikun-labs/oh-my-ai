@@ -525,7 +525,7 @@ function cyclicIds(docs, byId) {
   return out;
 }
 
-// 대체 표기의 부분 여부(규칙 10): X.superseded_by_notes[대체자] 또는 대체자.supersedes_notes[X] 가 "partial" 로 시작.
+// 대체 표기의 부분 여부(규칙 12): X.superseded_by_notes[대체자] 또는 대체자.supersedes_notes[X] 가 "partial" 로 시작.
 function partialNoteOf(doc, sid, byId) {
   const own = doc.superseded_by_notes?.[sid];
   if (own && /^partial/i.test(own)) return own;
@@ -534,7 +534,7 @@ function partialNoteOf(doc, sid, byId) {
   return null;
 }
 
-// §3.4 선택 규칙 1~11을 위에서 아래로 첫 일치로 판정한다.
+// §3.4 선택 규칙 1~13을 위에서 아래로 첫 일치로 판정한다.
 // 반환: { eligibility: effective|partial|uncertain|draft|excluded, reason, effective_scope, evidence }
 export function judge(doc, byId, cyclic) {
   const sb = doc.superseded_by ?? [];
@@ -549,7 +549,16 @@ export function judge(doc, byId, cyclic) {
   if (doc.status == null) return { eligibility: "uncertain", reason: "unmapped_status", evidence };
   if (doc.status === "draft") return { eligibility: "draft", reason: "draft", evidence };
   if (sb.length === 0) return { eligibility: "effective", reason: null, evidence };
-  if (sb.length >= 2) return { eligibility: "uncertain", reason: "multiple_superseders", evidence };
+  // ADR-0009 개정(2026-12-08, RPL-357): 대체자 2건 이상은 "모든" 대체자가 partial 이고 남은 범위가 있을 때만 partial 이다.
+  // 규칙 7(모두 partial + remaining 있음) → partial, 규칙 8(모두 partial, remaining 없음) → scope_field_conflict,
+  // 규칙 9(partial 아닌 대체자 존재) → multiple_superseders.
+  if (sb.length >= 2) {
+    const partialNotes = sb.map(sid => ({ superseder: sid, note: partialNoteOf(doc, sid, byId) }));
+    if (partialNotes.some(p => !p.note)) return { eligibility: "uncertain", reason: "multiple_superseders", evidence };
+    evidence.partial_notes = partialNotes;
+    if (!remainingNonEmpty) return { eligibility: "uncertain", reason: "scope_field_conflict", evidence };
+    return { eligibility: "partial", reason: null, effective_scope: remaining, evidence };
+  }
 
   const note = partialNoteOf(doc, sb[0], byId);
   evidence.partial_note = note;
