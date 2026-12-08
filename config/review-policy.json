@@ -114,9 +114,8 @@
       "secret"
     ],
     "low_risk_paths": [
-      "docs/**",
-      "fixtures/**",
-      "skills/**"
+      "docs/context/**",
+      "docs/examples/**"
     ]
   }
 }

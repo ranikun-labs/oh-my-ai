@@ -201,7 +201,7 @@ export function loadPrHistory(root, repo, pr) {
     if (e.code === "ENOENT") return [];
     throw new ReceiptError(RECEIPT_REASON.invalid, `영수증 이력을 읽지 못했습니다: ${e.code ?? e.message}`);
   }
-  return names.filter((n) => n.endsWith(".json")).sort().map((name) => {
+  return names.filter((n) => /^\d{8}-.*\.json$/.test(n)).sort().map((name) => {
     const r = readJsonStrict(path.join(dir, name));
     const shape = receiptShapeProblem(r);
     if (shape || r.review_kind === "delta") throw new ReceiptError(RECEIPT_REASON.invalid, `영수증 이력 항목이 맞지 않습니다(${name}): ${shape ?? "delta는 이력에 들어갈 수 없습니다"}`);
@@ -213,16 +213,15 @@ export function loadPrHistory(root, repo, pr) {
 export function buildCheckContext(receipt, { root, cwd }) {
   const fulls = loadPrHistory(root, receipt.repo, receipt.pr);
   const shapeOk = receiptShapeProblem(receipt) === null;
-  if (shapeOk && receipt.review_kind !== "delta") {
-    const same = JSON.stringify(receipt);
-    if (!fulls.some((f) => JSON.stringify(f) === same)) fulls.push(receipt);
-  }
+  // N2: full 영수증은 이력의 마지막 항목과 같아야 한다(이력 먼저 기록 → 최신 파일 기록 순서가 깨졌으면 거부).
+  const last = fulls[fulls.length - 1];
+  const tailMatches = last !== undefined && JSON.stringify(last) === JSON.stringify(receipt);
   let changedPaths = null;
   if (shapeOk && receipt.review_kind === "delta") {
     const latest = fulls[fulls.length - 1];
     if (latest && latest.head_sha === receipt.base_sha) changedPaths = changedPathsBetween(cwd, receipt.base_sha, receipt.head_sha);
   }
-  return { fulls, changedPaths };
+  return { fulls, changedPaths, tailMatches };
 }
 
 // 검수자 한 명(provider·model·effort)이 주어진 등급을 판정할 수 있는지 본다. 판정 결과 { ok } 또는 { ok:false, reason, message }.
@@ -321,6 +320,9 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   if (receipt.head_sha !== expect.sha) {
     return fail(RECEIPT_REASON.mismatch, `검수 HEAD 불일치: 영수증 ${receipt.head_sha} / 병합 요청 ${expect.sha}`);
   }
+  if (receipt.review_kind !== "delta" && ctx && ctx.tailMatches === false) {
+    return fail(RECEIPT_REASON.invalid, "영수증이 이 PR 이력의 마지막 full 항목과 다릅니다(기록 순서 불일치 또는 이력 누락). 다시 기록하세요");
+  }
   if (receipt.verdict !== REQUIRED_VERDICT) {
     return fail(RECEIPT_REASON.rejected, `검수 판정이 ${REQUIRED_VERDICT}가 아닙니다: ${receipt.verdict}`);
   }
@@ -418,8 +420,9 @@ export function writeReviewReceipt(receipt, { root }) {
   const shape = receiptShapeProblem(receipt);
   if (shape) throw new ReceiptError(RECEIPT_REASON.invalid, `영수증 형식 오류: ${shape}`);
   const file = receiptFilePath(root, receipt.repo, receipt.pr);
-  writeJsonAtomic(file, receipt);
+  // N2: full 은 이력에 먼저 추가하고 최신 파일을 나중에 쓴다. 중간에 끊겨도 최신이 이력보다 앞서지 않는다.
   if (receipt.review_kind !== "delta") appendFullReceipt(root, receipt);
+  writeJsonAtomic(file, receipt);
   return file;
 }
 

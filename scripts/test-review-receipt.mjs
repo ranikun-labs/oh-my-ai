@@ -683,7 +683,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   git("init", "-q");
   const commit = (rel, text, msg) => { mkdirSync(join(repoDir, rel, ".."), { recursive: true }); writeFileSync(join(repoDir, rel), text); git("add", "-A"); git("commit", "-q", "-m", msg); return git("rev-parse", "HEAD"); };
   const A = commit("docs/a.md", "a\n", "docs a");          // 기준 SHA: full 영수증이 있는 쪽
-  const B = commit("docs/b.md", "b\n", "docs b");          // 경계 아님
+  const B = commit("docs/context/b.md", "b\n", "docs b");          // 경계 아님
   const C = commit("scripts/lib/review-receipt.mjs", "// changed\n", "guard change"); // 경계 경로 변경
   const nogit = join(stateHome, "nogit");
   mkdirSync(nogit, { recursive: true });
@@ -885,7 +885,24 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
     assert.match(r.message, /경계 경로 또는 저위험/);
     n++; console.log(`ok - RPL-395 D2: ${rel} 는 경계로 판정되어 delta low 를 거부한다`);
   }
-  for (const rel of ["docs/notes.md", "skills/f1/SKILL.md"]) {
+  // N1: 넓은 디렉터리(docs/**, skills/**, fixtures/**)는 저위험이 아니다. 게이트 문서·스킬·픽스처는 PR 등급을 유지한다.
+  const N1_NOT_LOW = [
+    "docs/harness/communication-spec.md", "docs/harness/x.md", "skills/ci-watch/SKILL.md", "skills/git-work-preflight/SKILL.md",
+    "skills/work-assignment/SKILL.md", "skills/skill-index.json", "skills/new/SKILL.md", "fixtures/x.json",
+  ];
+  for (const rel of N1_NOT_LOW) {
+    git("checkout", "-q", "--detach", B);
+    const X = commit(rel, "x\n", `n1 ${rel}`);
+    clearReceipts();
+    putReceipt(good({ head_sha: A, grade: "gate" }));
+    putReceipt(delta({ head_sha: X, grade: "gate", delta_grade: "low" }));
+    const r = dverify(X);
+    assert.equal(r.ok, false, `N1: ${rel} 는 저위험이 아니므로 gate 문서 delta low 를 거부해야 한다`);
+    assert.match(r.message, /경계 경로 또는 저위험/);
+    n++; console.log(`ok - RPL-395 N1: ${rel} 는 저위험이 아니어서 delta low 를 거부한다`);
+  }
+  // 저위험 허용 목록(docs/context/**, docs/examples/**)만 낮출 수 있다.
+  for (const rel of ["docs/context/a.md", "docs/examples/a.md"]) {
     git("checkout", "-q", "--detach", B);
     const X = commit(rel, "x\n", `d2 ok ${rel}`);
     clearReceipts();
@@ -894,6 +911,18 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
     assert.equal(dverify(X).ok, true, `D2: ${rel} 는 저위험 허용 목록이므로 delta low 를 받는다`);
     n++; console.log(`ok - RPL-395 D2: ${rel} 는 저위험으로 판정되어 delta low 를 받는다`);
   }
+  // N2: 최신 파일이 이력보다 뒤처진 상태(이력 기록 후 최신 파일 기록 전 중단, 또는 순서 뒤집힘)는 거부한다.
+  clearReceipts();
+  const inOrder = [good({ head_sha: A, grade: "gate" }), good({ head_sha: B, grade: "gate" })];
+  writeReviewReceipt(inOrder[0], { root: ROOT });
+  writeReviewReceipt(inOrder[1], { root: ROOT });
+  assert.equal(dverify(B).ok, true, "N2: 순서대로 기록된 최신(B)은 통과한다");
+  writeFileSync(receiptFilePath(ROOT, REPO, PR), JSON.stringify(inOrder[0]));  // 최신 파일만 뒤처진 상태
+  const n2tail = dverify(A);
+  assert.equal(n2tail.ok, false, "N2: 최신 파일이 이력 마지막 항목과 다르면 거부해야 한다");
+  assert.equal(n2tail.stopped_reason, "review_receipt_invalid");
+  assert.match(n2tail.message, /마지막 full 항목/);
+  n++; console.log("ok - RPL-395 N2: 최신 파일이 이력보다 뒤처지면(기록 순서 불일치) 거부한다");
   clearReceipts();
 }
 
