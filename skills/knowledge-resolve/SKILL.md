@@ -3,6 +3,7 @@ name: knowledge-resolve
 description: Use before designing or changing architecture, API, event, DB, or permission contracts, before citing an ADR or spec as the basis for a decision, and whenever asked which document is the current valid canonical source (정본, 유효 문서, 대체 문서, 최신 ADR·spec, "X 정책의 정본이 뭐야", "무엇이 이것을 대체했나") — run `ohmyai knowledge resolve` to list currently valid docs (spec·ADR·decision) so superseded or draft documents are not treated as current; do not answer from grep alone.
 metadata:
   source: born-here
+  tier: core
   summary: 설계·계약 작업 전 docs 레포의 현재 유효 문서(spec·ADR·decision)를 리졸버로 먼저 확인
 ---
 
