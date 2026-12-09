@@ -12,7 +12,7 @@
   "default_rule": "Main이 잠정 등급을 정하고 그 등급의 허용 검수자로 검수를 부른다. 허용 목록 밖이나 더 높은 검수자는 위험 사유를 기록할 때만 쓴다. Reviewer는 등급을 올릴 수만 있고 내릴 수 없다. 등급이 올라가면 새 등급의 허용 검수자로 다시 검수한다.",
   "rules": {
     "raise_only": "Reviewer는 등급을 올릴 수만 있고 내릴 수 없다. 올리면 새 등급의 허용 검수자로 다시 검수한다.",
-    "effort_unknown_base": "RPL-495 (Owner 2026-12-09, dev만 완화): 강도 미확인(UNKNOWN) 영수증은 PR base가 dev·master(scripts/lib/review-receipt.mjs INTEGRATION_BASE_BRANCHES)일 때만 강도 판정을 생략해 허용한다. main(승격)과 base를 알 수 없을 때는 거부한다. MERGE_READY·필수 체크·rebase·SHA 고정은 그대로다.",
+    "effort_unknown_base": "RPL-495 (Owner 2026-12-09, dev만 완화): 강도 미확인(UNKNOWN) 영수증은 저장소별 통합 브랜치 대상 PR에서만 허용한다. 기본은 dev, ranikun-labs/oh-my-ai는 master만(scripts/lib/review-receipt.mjs DEFAULT_INTEGRATION_BASE_BRANCHES·INTEGRATION_BASE_BRANCHES_BY_REPO). 허용돼도 켜진 강도 중 가장 높은 강도로 모델 등급 상한을 확인한다. main(승격)·다른 저장소의 master·repo나 base를 알 수 없을 때는 거부한다. MERGE_READY·필수 체크·rebase·SHA 고정은 그대로다.",
     "merge_is_not_gate": "병합 자체는 등급을 올리는 사유가 아니다. 등급은 변경이 건드리는 위험(보안·권한·승인 경계·데이터·운영 안전장치)으로 정한다.",
     "same_grade_substitution": "같은 등급의 다른 Provider 허용 검수자는 하향이 아니다. 조건: (1) 활성 비공개 정책이 그 검수자를 허용, (2) 독립 실행 가능, (3) 요청 강도 적용, (4) Writer·Main과 독립, (5) 같은 고정 HEAD에서 검수.",
     "usage_limit": "검수자가 사용 한도(usage limit) 오류를 내면 같은 호출을 반복하지 않는다. 같은 등급의 대체 검수자가 있으면 그쪽으로 한 번 넘긴다. 대체가 없으면 그 검수 Lane만 BLOCKED로 보고한다.",

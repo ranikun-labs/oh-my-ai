@@ -1323,61 +1323,119 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   n++; console.log("ok - RPL-471 우회: 임의 이름에 계열 단어만 붙인 것과 계열 모호 이름은 legacy 에서 차단된다");
 }
 
-// ---- 12. RPL-495: 통합 브랜치(dev·master) 대상 PR 에서만 강도 미확인(UNKNOWN) 영수증을 허용한다 ----
-// 그 밖의 조건(고정 HEAD MERGE_READY, SHA 고정, 검수자 모델 판정)은 그대로다. main(승격)은 UNKNOWN 을 계속 거부한다.
+// ---- 12. RPL-495: 저장소별 통합 브랜치(oh-my-ai는 master, 그 밖은 dev)로 가는 PR 에서만 강도 미확인(UNKNOWN) 영수증을 허용한다 ----
+// 그 밖의 조건(고정 HEAD MERGE_READY, SHA 고정, 검수자 모델 판정)은 그대로다. main·다른 저장소의 master 승격은 UNKNOWN 을 거부한다.
 {
+  const OTHER_REPO = "ranikun-labs/finance-harness-fe";
   const unknownLegacy = (o = {}) => good({
     grade: "gate", reviewer_model: "claude-opus-4", reviewer_effort: "medium",
     reviewer_effort_requested: "medium", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only", ...o,
   });
-  const verifyWithBase = (base, sha = SHA) => {
-    const opts = { repo: REPO, pr: PR, sha, env, root: ROOT };
+  const verifyWithBase = (base, sha = SHA, repo = REPO) => {
+    const opts = { repo, pr: PR, sha, env, root: ROOT };
     if (base !== undefined) opts.base = base;
     return verifyReviewReceipt(opts);
   };
 
-  // (a) dev·master 대상이면 UNKNOWN 을 허용한다.
-  for (const base of ["dev", "master"]) {
-    clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
-    const r = verifyWithBase(base);
-    assert.equal(r.ok, true, `base ${base} 의 UNKNOWN 영수증은 통과해야 한다: ${r.message}`);
-  }
-  n++; console.log("ok - RPL-495 (a): base 가 dev·master 이면 강도 미확인(UNKNOWN) 영수증을 허용한다");
+  // (a) oh-my-ai(REPO)는 master 만 허용한다. 이 저장소에는 dev 가 없다.
+  clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
+  let r = verifyWithBase("master");
+  assert.equal(r.ok, true, `oh-my-ai master 대상 UNKNOWN 은 통과해야 한다: ${r.message}`);
+  n++; console.log("ok - RPL-495 (a): oh-my-ai 의 master 대상이면 강도 미확인(UNKNOWN) 영수증을 허용한다");
 
-  // (b) main(승격)이면 UNKNOWN 을 거부한다. base 를 알 수 없을 때도 거부한다(fail-closed).
+  // (a2) oh-my-ai 의 dev 대상은 허용하지 않는다(완화 목록은 저장소별이다).
+  clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
+  r = verifyWithBase("dev");
+  assert.equal(r.ok, false, "oh-my-ai 에 dev 는 없으므로 dev 대상 UNKNOWN 은 거부해야 한다");
+  assert.equal(r.stopped_reason, "review_receipt_evidence_insufficient", r.message);
+  n++; console.log("ok - RPL-495 (a2): oh-my-ai 는 dev 대상 UNKNOWN 을 거부한다");
+
+  // (b) main(승격)·그 밖의 브랜치·base 를 알 수 없음이면 거부한다(fail-closed).
   for (const base of ["main", "release", undefined]) {
     clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
-    const r = verifyWithBase(base);
+    r = verifyWithBase(base);
     assert.equal(r.ok, false, `base ${base} 의 UNKNOWN 영수증은 거부해야 한다`);
     assert.equal(r.stopped_reason, "review_receipt_evidence_insufficient", r.message);
   }
   n++; console.log("ok - RPL-495 (b): base 가 main·그 밖의 브랜치·알 수 없음이면 UNKNOWN 을 거부한다");
 
-  // (c) 고정 HEAD 가 MERGE_READY 가 아니면 base 가 dev 여도 거부한다.
+  // (c) 고정 HEAD 가 MERGE_READY 가 아니면 master 대상이어도 거부한다(사유는 rejected).
   clearReceipts(); writeReviewReceipt(unknownLegacy({ verdict: "CHANGES_REQUESTED", findings: { blocker: 0, major: 1, minor: 0 } }), { root: ROOT });
-  let r = verifyWithBase("dev");
+  r = verifyWithBase("master");
   assert.equal(r.ok, false, "MERGE_READY 가 아니면 UNKNOWN 이어도 거부해야 한다");
-  n++; console.log("ok - RPL-495 (c): MERGE_READY 가 아니면 dev 대상이어도 UNKNOWN 을 거부한다");
+  assert.equal(r.stopped_reason, "review_receipt_rejected", r.message);
+  n++; console.log("ok - RPL-495 (c): MERGE_READY 가 아니면 master 대상이어도 UNKNOWN 을 거부한다(사유 rejected)");
 
-  // (d) 검수 HEAD 와 병합 요청 SHA 가 다르면 dev 대상이어도 거부한다.
+  // (d) 검수 HEAD 와 병합 요청 SHA 가 다르면 master 대상이어도 거부한다.
   clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
-  r = verifyWithBase("dev", OTHER);
+  r = verifyWithBase("master", OTHER);
   assert.equal(r.ok, false, "SHA 가 다르면 UNKNOWN 이어도 거부해야 한다");
   assert.equal(r.stopped_reason, "review_receipt_mismatch", r.message);
-  n++; console.log("ok - RPL-495 (d): 검수 HEAD 와 SHA 가 다르면 dev 대상이어도 거부한다");
+  n++; console.log("ok - RPL-495 (d): 검수 HEAD 와 SHA 가 다르면 master 대상이어도 거부한다");
 
-  // (e) 훅: base 는 필요할 때만 조회하고, dev 면 통과, main 이면 병합을 막는다.
+  // (f) 다른 저장소: 그 저장소의 dev 는 허용, master 승격은 거부한다(oh-my-ai 의 master 완화가 번지지 않는다).
+  clearReceipts(); writeReviewReceipt(unknownLegacy({ repo: OTHER_REPO }), { root: ROOT });
+  r = verifyWithBase("master", SHA, OTHER_REPO);
+  assert.equal(r.ok, false, "다른 저장소의 master(승격) 대상 UNKNOWN 은 거부해야 한다");
+  assert.equal(r.stopped_reason, "review_receipt_evidence_insufficient", r.message);
+  clearReceipts(); writeReviewReceipt(unknownLegacy({ repo: OTHER_REPO }), { root: ROOT });
+  r = verifyWithBase("dev", SHA, OTHER_REPO);
+  assert.equal(r.ok, true, `다른 저장소의 dev 대상 UNKNOWN 은 허용해야 한다: ${r.message}`);
+  n++; console.log("ok - RPL-495 (f): 다른 저장소는 dev 대상만 허용하고 master 승격은 거부한다");
+
+  // (g) 훅: base 는 필요할 때만 조회한다. oh-my-ai 는 master 허용, main 차단, 조회 실패 차단.
   clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
   const hookWith = (resolveBase) => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command: apiMerge(SHA) }, cwd: "/tmp" }, env, { resolveBase });
-  assert.equal(hookWith(() => "dev"), null, "훅: dev 대상 UNKNOWN 은 허용");
+  assert.equal(hookWith(() => "master"), null, "훅: oh-my-ai master 대상 UNKNOWN 은 허용");
   assert.notEqual(hookWith(() => "main"), null, "훅: main 대상 UNKNOWN 은 차단");
   assert.notEqual(hookWith(() => null), null, "훅: base 조회 실패(null)면 차단");
-  // 확정 등급(강도 관측) 영수증은 base 를 조회하지 않는다.
+  // 확정 강도 영수증은 base 를 조회하지 않는다.
   clearReceipts(); writeReviewReceipt(good({ grade: "gate" }), { root: ROOT });
   let asked = false;
   assert.equal(hookWith(() => { asked = true; return "main"; }), null, "관측 강도 영수증은 base 와 무관하게 그대로 통과");
   assert.equal(asked, false, "관측 강도 영수증은 base 를 조회하지 않는다");
-  n++; console.log("ok - RPL-495 (e): 훅은 UNKNOWN 영수증일 때만 base 를 조회해 dev 허용·main 차단을 가른다");
+  n++; console.log("ok - RPL-495 (g): 훅은 UNKNOWN 영수증일 때만 base 를 조회해 master 허용·main 차단을 가른다");
+}
+
+// ---- 13. RPL-495 MAJOR-1: 완화(UNKNOWN)여도 비공개 정책의 모델 등급 상한을 넘을 수 없다 ----
+{
+  const CAP = { provider: "openai", family: "fam-cap", version: "1", id: "prov-cap-m9", enabled: true,
+    efforts: { low: true, medium: true, high: true, xhigh: true, max: true }, modes: { standard: true, fast: false } };
+  const OK = { provider: "openai", family: "fam-ok", version: "1", id: "prov-ok-m10", enabled: true,
+    efforts: { low: true, medium: true, high: true, xhigh: true, max: true }, modes: { standard: true, fast: false } };
+  const allEfforts = (model, grade) => ["low", "medium", "high", "xhigh", "max"].map((effort) => ({ provider: "openai", model, effort, _grade: grade }))
+    .map(({ _grade, ...t }) => t);
+  // prov-cap-m9 은 모든 강도에서 low 까지만 허용되는 상한 모델이다.
+  const grades = {
+    low: [...allEfforts("prov-cap-m9"), ...allEfforts("prov-ok-m10")],
+    gate: [...allEfforts("prov-ok-m10")],
+    expert: [...allEfforts("prov-ok-m10")],
+  };
+  const e = privEnvWith(privPolicy({ models: [...PRIV_MODELS, CAP, OK], review_grades: grades }), "rpl495-cap");
+  const unk = (model, grade) => good({
+    grade, reviewer_provider: "codex", reviewer_model: model, reviewer_effort: "high",
+    reviewer_effort_requested: "high", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only",
+  });
+  const verifyAt = (base, env2 = e) => verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env: env2, root: ROOT, base });
+
+  // (1) 상한 모델 + expert 영수증 + UNKNOWN + dev 계열(oh-my-ai는 master) → 거부. 완화가 등급 상한을 넘지 못한다.
+  clearReceipts(); writeReviewReceipt(unk("prov-cap-m9", "expert"), { root: ROOT });
+  let r = verifyAt("master");
+  assert.equal(r.ok, false, `상한 모델(low)로 expert 를 통과하면 안 된다: ${r.message}`);
+  assert.equal(r.stopped_reason, "review_receipt_evidence_insufficient", r.message);
+  n++; console.log("ok - RPL-495 MAJOR-1: 완화 상태에서도 모델 등급 상한(low)을 넘는 expert 영수증은 거부한다");
+
+  // (2) 같은 상한 모델이 low 영수증이면 통과한다(상한 이내).
+  clearReceipts(); writeReviewReceipt(unk("prov-cap-m9", "low"), { root: ROOT });
+  r = verifyAt("master");
+  assert.equal(r.ok, true, `상한 이내(low)의 UNKNOWN 은 통과해야 한다: ${r.message}`);
+  n++; console.log("ok - RPL-495 MAJOR-1: 상한 이내 등급(low)의 UNKNOWN 은 완화 대상에서 통과한다");
+
+  // (3) 상한 없는 모델이 expert 영수증이면 완화 대상에서 통과한다.
+  clearReceipts(); writeReviewReceipt(unk("prov-ok-m10", "expert"), { root: ROOT });
+  r = verifyAt("master");
+  assert.equal(r.ok, true, `상한 없는 모델의 expert UNKNOWN 은 통과해야 한다: ${r.message}`);
+  n++; console.log("ok - RPL-495 MAJOR-1: 상한 없는 모델의 expert UNKNOWN 은 master 대상에서 통과한다");
 }
 
 rmSync(stateHome, { recursive: true, force: true });
