@@ -422,7 +422,7 @@ MCP는 AI가 툴을 부르는 통로다. 가입·결제 화면을 그리는 규�
 | scripts/render-instructions.sh, render-skill-index.mjs, check-skill-exposure-links.mjs, check-skill-source-boundary.mjs, skill-pilot-check.mjs, check-work-start-runtime-contract.mjs, cascade-check.sh, fix-plugin-install-paths.sh, scripts/lib/skill-discovery.mjs, skill-frontmatter-validation.cjs, skill-invocation-policy.cjs, yaml-dependency.mjs | L | 없음 (로컬 파일 렌더·검사) | scripts/render-instructions.sh, scripts/lib/skill-discovery.mjs |
 | scripts/completion-notify-*.sh, scripts/completion-notify.py | L | 없음 (OS 알림) | scripts/completion-notify-dispatcher.sh |
 | scripts/communication-term-advisory.mjs, scripts/f1-report-advisory.mjs | L | 없음 (문서 advisory 검사. 규칙 본문은 T) | scripts/f1-report-advisory.mjs |
-| scripts/ci/run-all-tests.mjs, test-exclusions.txt, test-timeouts.txt, test-serial.txt | L | 없음 | scripts/ci/run-all-tests.mjs |
+| scripts/ci/run-all-tests.mjs, test-exclusions.txt, test-timeouts.txt, test-serial.txt, test-tail.txt | L | 없음 | scripts/ci/run-all-tests.mjs |
 | scripts/test-*.mjs, test-*.sh (111개), scripts/fake-codex.mjs, scripts/fixtures/ | L | 없음. 서버 판정 테스트는 서버 측 계약 테스트로 따로 옮긴다 | scripts/test-model-policy.mjs, scripts/fixtures/git-rules-section.snapshot.md (T) |
 
 ### 10.3 경계 주의: 서버로 옮기면 안 되는 것
