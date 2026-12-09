@@ -275,7 +275,8 @@ export function buildCheckContext(receipt, { root, cwd }) {
 // opts.skipReviewerPolicy === true 면 검수자 등급 판정을 생략한다(서버 측 검증 전용: 비공개 review_grades 를 읽을 수 없다).
 // 관측 강도(effective 값)가 있는 영수증의 판정은 옵션 없음일 때 기존 판정과 같다. UNKNOWN 만 RPL-460 규칙을 따른다.
 // RPL-460: 강도가 UNKNOWN 인 검수자(effective 미확인)는 어떤 강도로도 간주하지 않는다. 강도와 무관하게 그 등급을 낼 수 있을 때만 통과한다.
-// 비공개 정책: 정책이 아는 모든 강도가 이 모델에서 이 등급 이상으로 허용되어야 한다(하나라도 빠지면 차단).
+// 비공개 정책: 이 모델에서 켜진(efforts[level] === true) 모든 강도가 이 등급 이상으로 허용되어야 한다(하나라도 빠지면 차단).
+// 모델이 없거나 disabled 이거나 켜진 강도가 0개면 차단한다.
 // legacy 정책: 그 등급에 강도 조건(min_effort)이 없어야 한다(low). HIGH·EXPERT 는 legacy 규칙이 없으므로 통과시키지 않는다.
 function effortIndependentCover(tuple, grade, policy, privatePolicy) {
   const blocked = (message) => ({ ok: false, reason: RECEIPT_REASON.evidence, message: `${EVIDENCE_TAG}: ${message}` });
@@ -283,7 +284,18 @@ function effortIndependentCover(tuple, grade, policy, privatePolicy) {
   if (privatePolicy !== null) {
     const policyProvider = policyProviderOf(provider);
     if (policyProvider === null) return blocked(`알 수 없는 검수자 provider ${provider}라 강도를 확인하지 못했습니다(UNKNOWN)`);
-    const weakest = knownEffortLevels(policy).find((level) => {
+    // RPL-460 보완: 검사 대상은 이 모델에서 켜진 강도뿐이다. 꺼진 강도는 실행될 수 없으므로 판정에서 뺀다(완화가 아니라 실행 불가 단계 제외).
+    // 모델이 없거나 disabled 이거나 켜진 강도가 0개이면 판정할 근거가 없으므로 차단한다(fail-closed).
+    const models = Array.isArray(privatePolicy.models) ? privatePolicy.models : [];
+    const model = models.find((m) => m && m.provider === policyProvider && m.id === tuple.model);
+    if (!model || model.enabled !== true || !model.efforts || typeof model.efforts !== "object") {
+      return blocked(`검수자 ${provider}/${tuple.model}는 비공개 정책에서 켜진 모델로 확인되지 않아 강도를 판정하지 못했습니다(UNKNOWN)`);
+    }
+    const onLevels = knownEffortLevels(policy).filter((level) => model.efforts[level] === true);
+    if (onLevels.length === 0) {
+      return blocked(`검수자 ${provider}/${tuple.model}는 비공개 정책에서 켜진 강도가 없어 강도를 판정하지 못했습니다(UNKNOWN)`);
+    }
+    const weakest = onLevels.find((level) => {
       const resolved = resolveReviewGrade(privatePolicy, { provider: policyProvider, model: tuple.model, effort: level });
       return resolved === null || GRADE_ORDER.indexOf(resolved) < GRADE_ORDER.indexOf(grade);
     });
