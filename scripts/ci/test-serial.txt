@@ -1,4 +1,8 @@
-# RPL-472 직렬 전용 목록. 여기 적힌 테스트는 병렬 묶음이 모두 끝난 뒤 한 번에 하나씩 실행한다.
+# RPL-472 직렬 레인 목록. 이 목록은 한 번에 하나씩 돌아 레인끼리는 겹치지 않는다. 병렬 풀과는 동시에 돈다(격리되지 않음).
 # 형식: <test-file>  # <사유>   ← 사유 없으면 러너가 실패한다.
-# 허용 사유: 병렬 실행과 겹치면 검사가 흔들리는 공유 자원(저장소 원본 작업 트리, 고정 경로, 전역 설정)을 쓰는 테스트만.
-test-install-fixtures.sh  # 저장소 원본을 git clone --local 로 복제하고 원본 작업 트리 변경을 옮겨 쓰며, 원본 checkout의 .oh-my-ai/work-start 산출물 누출을 검사한다. 병렬 묶음 뒤 단독 실행(로컬 약 470초, 전체 대기 하한).
+# 허용 사유: 저장소 원본 작업 트리를 쓰거나, 원본 상태(git status·스냅샷)를 읽어 다른 테스트의 쓰기와 겹치면 깨지는 테스트.
+test-install-fixtures.sh  # 원본(REPO) 경로에 .oh-my-ai/work-start 가 없어야 한다고 단언하고, 원본 작업 트리를 임시 복제본으로 옮겨 쓴다. test-work-start-fixtures.sh 가 같은 경로에 쓰므로 레인에서 겹치지 않게 한다.
+test-work-start-fixtures.sh  # 원본(REPO)에서 work-start 엔트리를 실행해 REPO/.oh-my-ai/work-start 를 만든다(정리 후 삭제). test-install-fixtures.sh 의 원본 누출 단언과 겹치지 않게 한다.
+test-completion-notify-fixtures.sh  # 원본(REPO)에서 make install-* 를 실행하고 원본 git status 전후를 비교한다. 다른 테스트의 원본 쓰기가 섞이면 비교가 깨진다.
+test-one-command-install-fixtures.sh  # 원본(REPO) 작업 트리를 임시 복제본으로 복사한다. 원본 파일이 복사 도중 바뀌면 불일치가 나므로 레인에 둔다.
+test-git-work-preflight-fixtures.sh  # RPL-472 CI 실패(jira-association-conflicted-ancestor 가 CONFLICTED 대신 NOT_VERIFIABLE)의 원인을 로그로 확정하지 못했다. 확신이 없어 보수적으로 레인에 둔다.
