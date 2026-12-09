@@ -36,6 +36,10 @@ const GIT_TIMEOUT_MS = 5000;
 // effective 가 UNKNOWN 이면 어떤 강도로도 간주하지 않는다. effective 값은 evidence 가 runtime_observed 일 때만 인정한다.
 // 주의: CLI 는 관측을 스스로 증명하지 못한다(호출자가 --reviewer-effort-effective 로 관측값을 넘길 뿐이다).
 export const EFFORT_UNKNOWN = "UNKNOWN";
+// RPL-495: 통합 브랜치(oh-my-ai는 master, 다른 레포는 dev)로 가는 PR만 강도 미확인(UNKNOWN) 영수증을 허용한다.
+// main(승격)은 목록에 없어 계속 거부한다. 고정 HEAD MERGE_READY·필수 체크·rebase·SHA 고정은 그대로 요구한다.
+export const INTEGRATION_BASE_BRANCHES = Object.freeze(["dev", "master"]);
+export const unknownEffortAllowedFor = (base) => typeof base === "string" && INTEGRATION_BASE_BRANCHES.includes(base);
 export const EFFORT_EVIDENCE = Object.freeze(["runtime_observed", "requested_only"]);
 const EFFORT_EVIDENCE_KEYS = ["reviewer_effort_requested", "reviewer_effort_effective", "effort_evidence"];
 // 거부 사유(RECEIPT_REASON.evidence)는 검수 실패(rejected)와 구분된다. 메시지도 EVIDENCE_INSUFFICIENT 로 표시한다.
@@ -278,7 +282,8 @@ export function buildCheckContext(receipt, { root, cwd }) {
 // 비공개 정책: 이 모델에서 켜진(efforts[level] === true) 모든 강도가 이 등급 이상으로 허용되어야 한다(하나라도 빠지면 차단).
 // 모델이 없거나 disabled 이거나 켜진 강도가 0개면 차단한다.
 // legacy 정책: 그 등급에 강도 조건(min_effort)이 없어야 한다(low). HIGH·EXPERT 는 legacy 규칙이 없으므로 통과시키지 않는다.
-function effortIndependentCover(tuple, grade, policy, privatePolicy) {
+// relaxed(RPL-495): 통합 브랜치 대상이면 강도 판정만 생략한다. 모델 허용 여부·HIGH/EXPERT 의 비공개 정책 요구는 그대로 본다.
+function effortIndependentCover(tuple, grade, policy, privatePolicy, relaxed = false) {
   const blocked = (message) => ({ ok: false, reason: RECEIPT_REASON.evidence, message: `${EVIDENCE_TAG}: ${message}` });
   const provider = tuple.provider ?? DEFAULT_PROVIDER;
   if (privatePolicy !== null) {
@@ -291,6 +296,7 @@ function effortIndependentCover(tuple, grade, policy, privatePolicy) {
     if (!model || model.enabled !== true || !model.efforts || typeof model.efforts !== "object") {
       return blocked(`검수자 ${provider}/${tuple.model}는 비공개 정책에서 켜진 모델로 확인되지 않아 강도를 판정하지 못했습니다(UNKNOWN)`);
     }
+    if (relaxed) return { ok: true };
     const onLevels = knownEffortLevels(policy).filter((level) => model.efforts[level] === true);
     if (onLevels.length === 0) {
       return blocked(`검수자 ${provider}/${tuple.model}는 비공개 정책에서 켜진 강도가 없어 강도를 판정하지 못했습니다(UNKNOWN)`);
@@ -305,6 +311,7 @@ function effortIndependentCover(tuple, grade, policy, privatePolicy) {
     return { ok: true };
   }
   if (!LEGACY_GRADES.includes(grade)) return blocked(`${grade} 등급은 검수 강도를 확인하지 못하면(UNKNOWN) 인정되지 않습니다`);
+  if (relaxed) return { ok: true };
   const rule = policy?.legacy?.grades?.[grade];
   if (!rule || typeof rule !== "object") return blocked(`${grade} 등급의 강도 조건을 정책에서 찾지 못해 강도를 확인할 수 없습니다(UNKNOWN)`);
   const minEffort = rule.min_effort;
@@ -316,6 +323,7 @@ function effortIndependentCover(tuple, grade, policy, privatePolicy) {
 
 function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
   const unknownEffort = tuple.effort === EFFORT_UNKNOWN;
+  const relaxed = unknownEffortAllowedFor(opts.base);
   // 서버 측(skipReviewerPolicy): 모델·강도 등급 판정은 생략하되, 강도 미확인 영수증은 강도 무관 등급에서만 통과시킨다(비공개 정책 없이도 판정 가능).
   if (opts.skipReviewerPolicy === true) return unknownEffort ? effortIndependentCover(tuple, grade, policy, null) : { ok: true };
   const fail = (reason, message) => ({ ok: false, reason, message });
@@ -324,7 +332,7 @@ function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
     // RPL-421: 영수증 provider 를 정책 provider 로 바꿔 조회한다. 매핑이 없으면(알 수 없는 provider) 허용하지 않는다.
     const policyProvider = policyProviderOf(provider);
     if (policyProvider === null) return fail(RECEIPT_REASON.insufficient, `알 수 없는 검수자 provider ${provider}입니다(claude|codex만 판정)`);
-    if (unknownEffort) return effortIndependentCover(tuple, grade, policy, privatePolicy);
+    if (unknownEffort) return effortIndependentCover(tuple, grade, policy, privatePolicy, relaxed);
     const named = `${provider}(${policyProvider})/${tuple.model}@${tuple.effort}`;
     // 비공개 허용 목록: 검수자 조합이 목록에 있어야 하고, 그 조합의 가장 높은 등급이 요구 등급 이상이어야 한다(하향 금지).
     const resolved = resolveReviewGrade(privatePolicy, { provider: policyProvider, model: tuple.model, effort: tuple.effort });
@@ -335,7 +343,7 @@ function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
     return { ok: true };
   }
   // 강도 미확인(UNKNOWN)이 HIGH·EXPERT 에 걸리면 증거 부족으로 먼저 막는다(정책이 없어도 강도를 확인하지 못한 것이 원인이다).
-  if (unknownEffort && !LEGACY_GRADES.includes(grade)) return effortIndependentCover(tuple, grade, policy, null);
+  if (unknownEffort && !LEGACY_GRADES.includes(grade)) return effortIndependentCover(tuple, grade, policy, null, relaxed);
   if (!LEGACY_GRADES.includes(grade)) {
     return fail(RECEIPT_REASON.insufficient, `HIGH/EXPERT 등급은 비공개 review_grades가 필요합니다(검수 등급 ${grade})`);
   }
@@ -347,7 +355,7 @@ function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
   const minModelRank = policy.legacy.model_order.indexOf(rule.min_model);
   if (modelRankNow < 0) return fail(RECEIPT_REASON.insufficient, `검수 모델을 등급 서열에서 찾지 못했습니다: ${tuple.model}`);
   if (modelRankNow < minModelRank) return fail(RECEIPT_REASON.insufficient, `${grade} 등급은 ${rule.min_model} 이상이 필요합니다(검수 모델 ${tuple.model})`);
-  if (unknownEffort) return effortIndependentCover(tuple, grade, policy, null);
+  if (unknownEffort) return effortIndependentCover(tuple, grade, policy, null, relaxed);
   const effortNow = effortRank(policy, tuple.effort);
   if (effortNow < 0) return fail(RECEIPT_REASON.insufficient, `검수 강도를 등급 서열에서 찾지 못했습니다: ${tuple.effort}`);
   if (rule.min_effort !== null && effortNow < policy.effort_order.indexOf(rule.min_effort)) {
@@ -462,7 +470,7 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
 }
 
 // 병합 직전 검증의 단일 진입점. 파일 읽기와 로컬 git diff(delta 전용)만 쓰며 네트워크를 쓰지 않는다.
-export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, root, cwd = process.cwd() }) {
+export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, root, cwd = process.cwd(), base: baseRef, resolveBase }) {
   let policy;
   try {
     policy = loadReviewPolicy(policyPath);
@@ -502,7 +510,12 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   } catch (e) {
     return { ok: false, stopped_reason: e.reason ?? RECEIPT_REASON.invalid, message: e.message };
   }
-  const result = checkReceipt(receipt, { repo, pr, sha }, policy, loadPrivateReviewGrades(env), ctx);
+  // RPL-495: PR base 는 UNKNOWN 영수증일 때만 필요하다. 호출자가 주지 않으면 resolveBase 로 한 번만 조회한다(실패는 null = 완화 없음).
+  let base = baseRef;
+  if (base === undefined && typeof resolveBase === "function" && receipt && typeof receipt === "object" && effortFields(receipt).effective === EFFORT_UNKNOWN) {
+    base = resolveBase();
+  }
+  const result = checkReceipt(receipt, { repo, pr, sha }, policy, loadPrivateReviewGrades(env), ctx, { base });
   if (!result.ok) return { ok: false, stopped_reason: result.reason, message: result.message };
   return { ok: true, receipt };
 }
