@@ -16,10 +16,11 @@
 - 리전 이름: 역할(`<이름>-<리전>-exec`)과 Budgets 이름에 리전을 넣는다. 같은 이름의 역할 정책을 리전끼리 덮어쓰지 않게 하려는 것이다. Budgets는 계정 단위라서 필터(Project 태그)가 모든 리전의 시범 비용을 합산한다.
 - 함수 URL은 공개(AuthType NONE)다. 공개 호출 권한은 두 개 추가한다(`lambda:InvokeFunctionUrl`과 `lambda:InvokeFunction --invoked-via-function-url`). 둘 다 delete-url과 destroy에서 지운다. 인증은 서버 코드의 고정 토큰(Bearer)이 맡는다. 토큰이 새면 누구나 도구를 호출할 수 있으므로, 토큰은 Lambda 환경변수와 Owner 로컬 파일 외 어디에도 두지 않는다.
 - `deploy`는 동시 실행 값을 바꾸지 않는다. 기존 함수가 정지(0) 상태면 시작 전에 중단하고 코드를 올리지 않는다. 배포 도중 정지가 들어와도 끝에서 0을 그대로 두고 실패로 끝낸다. 정지를 풀려면 `resume`을 명시적으로 실행한 뒤 `deploy`를 다시 돌린다. 함수가 새로 만들어질 때만 동시 실행 2가 초기값으로 들어간다.
-- 배포 후 함수 Description이 `src=<배포한 git HEAD 전체 SHA>`인지 확인한다. 어느 커밋이 올라갔는지 함수에서 바로 본다.
+- 배포 후 함수 Description이 `src=<배포한 git HEAD 전체 SHA>`인지 확인한다. Description은 마지막으로 성공한 설정 갱신이 적은 기록이다. 코드 해시(CodeSha256) 대조는 다음 단계다.
 - 함수 URL 호스트는 만든 뒤에야 정해진다. 그 전까지 허용 호스트가 비어 있어 서버는 모든 요청에 고정 500을 돌려준다(fail closed). 배포 마지막 단계에서 호스트를 넣으면 정상 응답한다.
 - 함수 URL 공개 호출 권한은 위 목록의 두 개(`lambda:InvokeFunctionUrl`, `lambda:InvokeFunction --invoked-via-function-url`)를 모두 추가한다. 두 권한 중 하나라도 빠지면 호출이 403이 될 수 있다 (UNKNOWN: 두 권한만으로 충분한지 실행 전 공식 문서 확인 필요. 런북 13절의 401 확인으로 판별한다).
-- 신규 계정은 계정 동시 실행 한도가 낮아 reserved concurrency 설정이 실패할 수 있다 (UNKNOWN: 실제 계정 한도는 실행 전 확인 필요). 실패하면 스크립트는 중단하고 이미 만든 리소스 목록을 보여준다. 다시 `deploy`하면 이어서 맞춘다.
+- 신규 계정은 계정 동시 실행 한도가 낮아 reserved concurrency 설정이 실패할 수 있다 (UNKNOWN: 실제 계정 한도는 실행 전 확인 필요). 실패하면 스크립트는 중단하고 이미 만든 리소스 목록을 보여준다. resume 후 `deploy`하면 이어서 맞춘다.
+- 기존 함수의 동시 실행이 설정돼 있지 않으면(None) `deploy`는 중단한다. `resume`으로 2를 설정한 뒤 다시 `deploy`한다.
 
 ## 긴급 정지 절차
 

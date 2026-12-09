@@ -269,3 +269,36 @@ test("(g) workflow push paths가 패키지 입력(PACKAGE_PATHS)을 모두 덮�
   const missing = pkg.filter((p) => !patterns.some((pat) => covers(pat, p)));
   assert.deepEqual(missing, [], `workflow paths에 없는 패키지 입력: ${missing}`);
 });
+
+test("(h) 동시 실행이 설정돼 있지 않으면(None) resume 안내와 함께 중단한다", () => {
+  const ctx = setup();
+  seed(ctx, { conc: null, desc: "src=" + "1".repeat(40) });
+  const r = run(ctx, deployArgs);
+  assert.notEqual(r.status, 0);
+  assert.ok(r.out.includes("동시 실행이 설정돼 있지 않다") && r.out.includes("resume"), r.out);
+  assert.equal(calls(ctx).filter((x) => /update-function-code|update-function-configuration/.test(x)).length, 0);
+});
+
+test("(i) 패키지 archive는 DEPLOY_SHA 커밋으로 만든다 (실행 중 HEAD가 바뀌어도)", () => {
+  // git 래퍼: 두 번째 rev-parse HEAD부터 가짜 SHA를 돌려줘 'HEAD가 중간에 움직인' 상황을 흉내 낸다.
+  const ctx = setup();
+  const realGit = spawnSync("bash", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+  const shim = `#!/usr/bin/env bash
+if [ "$1" = "-C" ] && [ "$3" = "rev-parse" ] && [ "$4" = "HEAD" ]; then
+  n=$(cat "$FAKE_STATE/revparse" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$FAKE_STATE/revparse"
+  if [ "$n" -ge 2 ]; then echo ffffffffffffffffffffffffffffffffffffffff; exit 0; fi
+fi
+echo "GIT $*" >> "$FAKE_LOG"
+exec "${realGit}" "$@"
+`;
+  fs.writeFileSync(path.join(ctx.dir, "bin", "git"), shim, { mode: 0o755 });
+  seed(ctx, { conc: 2, desc: "src=" + "1".repeat(40) });
+  const r = run(ctx, deployArgs);
+  assert.equal(r.status, 0, r.out);
+  const arch = calls(ctx).filter((x) => x.startsWith("GIT ") && x.includes(" archive "));
+  assert.equal(arch.length, 1, `archive 호출 1회 기대: ${arch}`);
+  assert.ok(arch[0].includes(` ${SHA} `), `archive 인자가 DEPLOY_SHA가 아니다: ${arch[0]}`);
+  assert.ok(!/ archive --format=tar HEAD /.test(arch[0]), "archive가 HEAD 이름을 직접 쓰면 안 된다");
+  const upd = calls(ctx).filter((x) => x.includes("update-function-configuration"));
+  assert.ok(upd[0].includes(`--description src=${SHA}`));
+});

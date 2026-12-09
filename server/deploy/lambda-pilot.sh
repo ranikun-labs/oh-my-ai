@@ -124,7 +124,7 @@ on_exit() {
   if [ -n "$TOKEN_TMP" ]; then rm -f "$TOKEN_TMP"; fi
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then rm -rf "$TMP_DIR"; fi
   if [ "$rc" -ne 0 ] && [ -n "$CREATED_LIST" ]; then
-    printf '이번 실행에서 만든 리소스 (다시 deploy하면 이어서 맞춰진다. 정리하려면 status 확인 후 destroy):\n%s' "$CREATED_LIST" >&2
+    printf '이번 실행에서 만든 리소스 (resume 후 deploy하면 이어서 맞춰진다. 정리하려면 status 확인 후 destroy):\n%s' "$CREATED_LIST" >&2
   fi
   exit "$rc"
 }
@@ -323,8 +323,9 @@ build_package() {
   local stage="$TMP_DIR/stage"
   PKG_ZIP="$TMP_DIR/lambda.zip"
   mkdir -p "$stage"
-  # 추적 중인 파일만 HEAD에서 꺼낸다. 작업 트리를 복사하지 않으므로 untracked 파일이 섞이지 않는다.
-  git -C "$REPO_DIR" archive --format=tar HEAD "${PACKAGE_PATHS[@]}" | tar -x -C "$stage"
+  # 추적 중인 파일만 DEPLOY_SHA 커밋에서 꺼낸다. 작업 트리를 복사하지 않으므로 untracked 파일이 섞이지 않는다.
+  # DEPLOY_SHA를 패키지와 Description에 같이 쓴다. 실행 중 HEAD가 움직여도 두 값이 어긋나지 않게 한다.
+  git -C "$REPO_DIR" archive --format=tar "$DEPLOY_SHA" "${PACKAGE_PATHS[@]}" | tar -x -C "$stage"
   ( cd "$stage/server" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund >&2 )
   ( cd "$stage" && zip -qr -X "$PKG_ZIP" server scripts contracts config )
   log "패키지 생성 완료 (HEAD 기준, 운영 의존성만 포함)"
@@ -486,7 +487,10 @@ read_concurrency() {
 read_concurrency_strict() {
   local v
   v="$(read_concurrency)"
-  [[ "$v" =~ ^[0-9]+$ ]] || die "동시 실행 값을 확인하지 못했습니다 (값: ${v:-없음}). 아무것도 바꾸지 않았습니다."
+  if [ "$v" = "None" ] || [ -z "$v" ]; then
+    die "동시 실행이 설정돼 있지 않다. resume으로 설정한 뒤 다시 deploy하라. 아무것도 바꾸지 않았습니다."
+  fi
+  [[ "$v" =~ ^[0-9]+$ ]] || die "동시 실행 값을 확인하지 못했습니다 (값: $v). 아무것도 바꾸지 않았습니다."
   printf '%s' "$v"
 }
 
