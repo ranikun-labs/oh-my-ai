@@ -28,6 +28,7 @@ on:
       - "server/**"
       - "contracts/**"
       - "scripts/lib/**"
+      - "config/knowledge-repos.json"
       - ".github/workflows/remote-harness-lambda-deploy.yml"
 
 permissions:
@@ -87,8 +88,21 @@ jobs:
           OHMYAI_GITHUB_TOKEN: ${{ secrets.OHMYAI_GITHUB_TOKEN }}
         run: |
           # --budget-email 을 주지 않는다: CI에서는 Budgets를 건드리지 않는다 (Owner가 로컬에서 한 번 만든다).
+          # 스크립트가 중단하면(예: 긴급 정지 중) 사유 줄을 summary에 남기고 job을 실패로 끝낸다.
+          set +e
           bash server/deploy/lambda-pilot.sh "$PILOT_ACTION" \
-            --account "$AWS_ACCOUNT_ID" --region "$AWS_REGION" --name "$FUNCTION_NAME" --skip-role-write
+            --account "$AWS_ACCOUNT_ID" --region "$AWS_REGION" --name "$FUNCTION_NAME" --skip-role-write 2>&1 \
+            | tee "$RUNNER_TEMP/lambda-pilot.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            {
+              echo "### Remote harness Lambda pilot"
+              echo "- lambda-pilot $PILOT_ACTION exit: $rc"
+              grep -E '^중단:' "$RUNNER_TEMP/lambda-pilot.log" | sed 's/^/- reason: /' || true
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit "$rc"
+          fi
 
       - name: Verify deployment
         if: env.PILOT_ACTION == 'deploy'
@@ -96,6 +110,10 @@ jobs:
           set -euo pipefail
           url="$(aws lambda get-function-url-config --function-name "$FUNCTION_NAME" --query FunctionUrl --output text)"
           conc="$(aws lambda get-function-concurrency --function-name "$FUNCTION_NAME" --query ReservedConcurrentExecutions --output text)"
+          desc="$(aws lambda get-function-configuration --function-name "$FUNCTION_NAME" --query Description --output text)"
+          expected_sha="$(git rev-parse HEAD)"
+          sha_result="PASS"
+          [ "$desc" = "src=$expected_sha" ] || sha_result="FAIL"
           host="${url#https://}"
           host="${host%/}"
           case "$host" in
@@ -116,11 +134,13 @@ jobs:
           result="PASS"
           [ "$code" = "401" ] || result="FAIL"
           [ "$conc" = "2" ] || result="FAIL"
+          [ "$sha_result" = "PASS" ] || result="FAIL"
           {
             echo "### Remote harness Lambda pilot"
             echo "- function: $FUNCTION_NAME"
             echo "- no-token POST /mcp status: $code (expected 401)"
             echo "- reserved concurrency: $conc (expected 2)"
+            echo "- deploy SHA in function Description: $sha_result (expected src=<checkout HEAD>)"
             echo "- verify: $result"
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$result" != "PASS" ]; then

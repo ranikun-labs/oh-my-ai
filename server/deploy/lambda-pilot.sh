@@ -66,6 +66,7 @@ TOKEN=""
 GITHUB_TOKEN_VALUE=""   # 선택: knowledge_resolve 읽기 토큰(OHMYAI_GITHUB_TOKEN). 값은 출력하지 않는다.
 CUR_HOSTS=""
 URL_HOST=""
+DEPLOY_SHA=""           # deploy가 패키지로 만드는 git HEAD 전체 SHA. 함수 Description "src=<SHA>"로 남긴다
 CREATED_LIST=""
 RETRY_SLEEP="${LAMBDA_PILOT_RETRY_SLEEP:-5}"
 
@@ -74,7 +75,7 @@ usage() {
 사용법: lambda-pilot.sh <명령> --account <AWS 계정 ID> [옵션]
 
 명령
-  deploy        배포 (여러 번 실행해도 같은 상태. 동시 실행을 2로 설정하므로 정지를 해제한다)
+  deploy        배포 (여러 번 실행해도 같은 상태). 정지(동시 실행 0) 중이면 중단한다. 동시 실행 값은 바꾸지 않는다
   status        함수·URL·동시 실행·로그 보관·역할·Budgets 상태 (토큰 값은 가린다)
   stop          긴급 정지: 동시 실행 0 (확인 없이 바로 실행)
   resume        정지 해제: 동시 실행 2
@@ -437,6 +438,7 @@ apply_config() {
   aws_cli lambda update-function-configuration --function-name "$NAME" \
     --role "$ROLE_ARN" --runtime "$RUNTIME" --handler "$HANDLER" \
     --memory-size "$FUNCTION_MEMORY" --timeout "$FUNCTION_TIMEOUT" \
+    --description "src=$DEPLOY_SHA" \
     --environment "file://$ENV_FILE" >/dev/null
   aws_cli lambda wait function-updated --function-name "$NAME"
 }
@@ -447,7 +449,7 @@ create_function() {
   while ! aws_cli lambda create-function --function-name "$NAME" \
       --role "$ROLE_ARN" --runtime "$RUNTIME" --handler "$HANDLER" \
       --architectures "$ARCHITECTURE" --memory-size "$FUNCTION_MEMORY" --timeout "$FUNCTION_TIMEOUT" \
-      --zip-file "fileb://$PKG_ZIP" --environment "file://$ENV_FILE" \
+      --zip-file "fileb://$PKG_ZIP" --environment "file://$ENV_FILE" --description "src=$DEPLOY_SHA" \
       --tags "Project=$TAG_PROJECT,ManagedBy=$TAG_MANAGED" >/dev/null 2>"$err"; do
     if grep -q "cannot be assumed" "$err" && [ "$attempt" -lt "$max" ]; then
       attempt=$((attempt + 1))
@@ -467,6 +469,9 @@ update_function() {
   apply_config
 }
 
+# 동시 실행 쓰기 호출 지점은 이 함수 하나다. 호출처는 세 곳뿐이다:
+#   cmd_stop(0), cmd_resume(RESERVED_CONCURRENCY), cmd_deploy의 최초 생성 분기(RESERVED_CONCURRENCY).
+# deploy의 기존 함수 경로는 여기를 부르지 않는다. 그래서 정지 값을 양수로 되돌리지 않는다.
 set_concurrency() {
   aws_cli lambda put-function-concurrency --function-name "$NAME" \
     --reserved-concurrent-executions "$1" >/dev/null
@@ -475,6 +480,41 @@ set_concurrency() {
 read_concurrency() {
   aws_probe aws_cli lambda get-function-concurrency --function-name "$NAME" \
     --query ReservedConcurrentExecutions --output text
+}
+
+# 동시 실행을 정수로 읽는다. 값이 없거나(None) 숫자가 아니면 중단한다 (fail-closed).
+read_concurrency_strict() {
+  local v
+  v="$(read_concurrency)"
+  [[ "$v" =~ ^[0-9]+$ ]] || die "동시 실행 값을 확인하지 못했습니다 (값: ${v:-없음}). 아무것도 바꾸지 않았습니다."
+  printf '%s' "$v"
+}
+
+# 긴급 정지 보존: 기존 함수가 정지(0) 상태면 deploy를 시작하지 않는다. 정지를 풀지 않는다.
+guard_not_stopped() {
+  local conc
+  conc="$(read_concurrency_strict)"
+  if [ "$conc" = "0" ]; then
+    die "긴급 정지 중: deploy를 중단한다. resume을 명시적으로 실행한 뒤 다시 배포하라. 아무것도 바꾸지 않았습니다."
+  fi
+}
+
+# 배포 SHA는 패키지를 만든 git HEAD와 같아야 한다. 40자리 소문자 hex만 받는다.
+deploy_source_sha() {
+  local sha
+  sha="$(git -C "$REPO_DIR" rev-parse HEAD)" || die "git HEAD를 읽지 못했습니다."
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die "git HEAD SHA 형식이 올바르지 않습니다."
+  printf '%s' "$sha"
+}
+
+# 배포 후 확인: 함수 Description이 src=<이번 배포 SHA>인지 본다. 다르면 중단한다.
+verify_deploy_sha() {
+  local desc
+  desc="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" \
+    --query Description --output text)" || die "함수 Description을 읽지 못했습니다."
+  if [ "$desc" = "None" ]; then desc=""; fi
+  [ "$desc" = "src=$DEPLOY_SHA" ] || die "배포 SHA 확인 실패: 함수 Description이 src=$DEPLOY_SHA 와 다르다 (실제: ${desc:-없음})."
+  log "배포 SHA 확인 통과: src=$DEPLOY_SHA"
 }
 
 ensure_url() {
@@ -571,14 +611,17 @@ print_deploy_summary() {
   log "  Function URL: https://$URL_HOST/"
   log "  동시 실행 상한(reserved): $conc"
   log "  토큰: 출력하지 않는다. 로컬 파일은 fetch-token으로 만든다."
-  log "  주의: deploy는 동시 실행을 2로 맞추므로, 정지(stop) 상태였다면 이 실행으로 풀린다."
+  log "  배포 SHA: src=$DEPLOY_SHA"
+  log "  주의: deploy는 동시 실행 값을 바꾸지 않는다. 정지(stop) 상태면 시작 전에 중단한다 (resume으로 해제)."
 }
 
 cmd_deploy() {
   check_account
   require_cmd aws zip npm node openssl git tar
+  DEPLOY_SHA="$(deploy_source_sha)"
   check_package_inputs_clean
   preflight_deploy_ownership
+  if function_exists; then guard_not_stopped; fi
   build_package
   smoke_check_package
   ensure_role
@@ -603,9 +646,10 @@ cmd_deploy() {
     update_function
   else
     create_function
+    # 최초 생성 분기에서만 동시 실행 초기값을 둔다. 기존 함수의 동시 실행 값은 건드리지 않는다.
+    set_concurrency "$RESERVED_CONCURRENCY"
+    record "동시 실행 상한 $RESERVED_CONCURRENCY"
   fi
-  set_concurrency "$RESERVED_CONCURRENCY"
-  record "동시 실행 상한 $RESERVED_CONCURRENCY"
 
   ensure_url
   ensure_url_permission
@@ -618,6 +662,13 @@ cmd_deploy() {
   fi
 
   ensure_budgets
+  verify_deploy_sha
+  # 상태 역전 방지: 코드·설정 갱신 뒤 다시 읽는다. 배포 중 정지가 들어왔으면 0을 그대로 두고 중단한다.
+  local end_conc
+  end_conc="$(read_concurrency_strict)"
+  if [ "$end_conc" = "0" ]; then
+    die "배포 중 정지가 들어왔다. 동시 실행 0을 그대로 둔다 (deploy는 정지를 풀지 않는다). 새 코드는 올라갔다. 해제하려면 resume을 명시적으로 실행하라."
+  fi
   print_deploy_summary
 }
 
