@@ -8,7 +8,7 @@ import { loadSkillIndexWithStatus, matchSkillCandidatesWithStatus } from '../../
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const casesPath = process.argv[2] ? path.resolve(process.argv[2]) : fileURLToPath(new URL('cases.json', import.meta.url));
 const name = path.basename(path.dirname(path.dirname(casesPath)));
-assert.ok(['research', 'tech-hive'].includes(name), 'Expected Research or Tech Hive cases');
+assert.ok(['research', 'tech-hive', 'design'].includes(name), 'Expected Research, Tech Hive or Design cases');
 const index = loadSkillIndexWithStatus(path.join(root, 'skills/skill-index.json'));
 assert.equal(index.status, 'ok');
 assert.equal(index.skills.filter(skill => skill.name === name).length, 1);
@@ -22,7 +22,7 @@ const cases = JSON.parse(fs.readFileSync(casesPath, 'utf8'));
 for (const c of cases) {
   const result = matchSkillCandidatesWithStatus(c.prompt.toLowerCase().trim(), { indexResult: index });
   assert.notEqual(result.status, 'unavailable', c.id);
-  const actual = result.candidates.filter(x => ['research', 'tech-hive'].includes(x.name)).map(x => x.name).sort();
+  const actual = result.candidates.filter(x => ['research', 'tech-hive', 'design'].includes(x.name)).map(x => x.name).sort();
   assert.deepEqual(actual, [...c.candidates].sort(), c.id);
 }
 console.log(`${name}: ${cases.length}/${cases.length} candidate cases and 2 repo-local links PASS; semantic behavior and native execution NOT_RUN.`);

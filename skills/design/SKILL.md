@@ -1,0 +1,119 @@
+---
+name: design
+description: UI·화면·UX 카피·장식 그래픽·모션 작업을 만들거나 검수할 때 쓴다. 제작(탐색→레퍼런스→대안→제작→실제 화면 관찰→개선)과 검수(design-system 규칙 등급·검증 방법으로 위반 판정) 두 모드를 가진다. Use for /design, $design, UI 화면 디자인, UX 카피 검수, 장식 그래픽, 모션 검수 requests. Do not use for backend API questions, general explanations of design terms, or code-only changes without a visual or copy decision.
+metadata:
+  source: born-here
+  summary: UI·UX 카피·장식 그래픽·모션의 제작과 규칙 기반 검수를 한 진입점으로 묶는 디자인 플레이북
+  routing:
+    visibility: optional
+    risk_level: low
+    task_types:
+      - design_production
+      - design_review
+    triggers:
+      - kind: keyword
+        values:
+          - /design
+          - $design
+          - 디자인 스킬
+          - ui 화면 디자인
+          - 화면 디자인
+          - ux 카피 검수
+          - 카피 검수
+          - 장식 그래픽
+          - 모션 검수
+    use_when:
+      - UI 화면, UX 카피, 장식 그래픽, 모션을 새로 만들거나 기존 것을 규칙에 맞춰 검수하는 요청
+    do_not_use_when:
+      - 백엔드 API, 데이터 모델 질문
+      - 디자인 용어의 일반 설명
+---
+
+# Design — 제작과 규칙 검수
+
+이 Skill은 디자인 작업의 **언제·어떻게 쓸지**를 맡는다. 규범·토큰·자산의 정본은 design-system 저장소가 맡는다. 이 Skill은 규범을 복사하지 않고 경로만 가리킨다.
+
+## 1. 진입과 정본
+
+- 정본 저장소: `ranikun-labs/design-system`, 기준 `6dff3ab`(v1.1.8). 로컬 checkout을 쓸 때는 HEAD가 이 SHA인지 먼저 확인하고 다르면 보고한다.
+- 읽을 경로(필요한 것만, 작업 시작 시 읽는다):
+  - `docs/rules/README.md`: 규칙 목록, 등급(필수·권장·자유·비규범), 검증 방법(자동·수동·혼합). 읽는 순서와 충돌 우선순위도 여기를 따른다.
+  - `docs/06-qa-checklist.md`: 검수 항목 44개, 항목 ID 기준.
+  - 주제별 규칙: `docs/rules/ux-writing.md`, `docs/rules/decoration.md`, `docs/rules/motion.md`, `docs/rules/date-display.md`, `docs/rules/responsive-layout.md`, `docs/rules/wide-layout.md`, `docs/rules/save-outcome-and-next-action.md`.
+- design-system 저장소가 없거나 읽을 수 없으면 모든 판정을 `UNKNOWN`으로 두고 멈춘다. 기억이나 추측으로 판정하지 않는다.
+- 우선순위 상세는 design-system의 `docs/rules/README.md` "읽는 순서와 우선순위"를 따른다. 이 Skill에 다시 쓰지 않는다.
+
+## 2. 모드 선택
+
+| 요청 | 모드 |
+|------|------|
+| 화면·카피·그래픽·모션을 새로 만들거나 고쳐 달라 | 제작 |
+| 완성된 화면·문구·에셋이 규칙을 지키는지 봐 달라 | 검수 |
+| 만든 뒤 맞는지 확인까지 | 제작 후 검수 |
+
+## 3. 제작 모드
+
+1. 탐색: 제품 맥락, 사용자 상황, 기존 화면, 해당 주제 규칙을 확인한다. 기록은 `references/exploration-log.md` 틀을 쓴다.
+2. 레퍼런스: 외부 예시는 출처와 확인 날짜를 남긴다. 그대로 베끼지 않는다.
+3. 대안 2~3개: 각 대안의 장단점과 규칙 영향을 적는다. 추천은 1개만 한다.
+4. 제작: 기존 토큰과 컴포넌트를 먼저 쓴다. 새 값을 만들면 규칙 위반 여부를 먼저 본다.
+5. 실제 관찰: 렌더된 화면이나 스크린샷으로 확인한다. 확인하지 못하면 `NOT_RUN`으로 적고 이유를 쓴다. 코드만 보고 "잘 보일 것"이라고 단언하지 않는다.
+6. 개선: 관찰된 문제만 1라운드 고친다. 새 요구를 임의로 추가하지 않는다.
+
+## 4. 검수 모드
+
+1. 대상 고정: 화면 종류(빈 화면·온보딩·제품 소개·프로모션·업무 화면 등), 문구, 에셋, 확인 대상 폭과 모드를 적는다.
+2. 규칙 매핑: 각 점검을 `docs/06-qa-checklist.md`의 항목 ID와 `docs/rules/` 규칙 경로에 연결한다. 등급과 검증 방법(자동·수동·혼합)을 함께 적는다.
+3. 판정:
+   - 자동 항목은 검사 명령·테스트 결과로 판정한다.
+   - 수동 항목은 관찰 근거(스크린샷 위치, DOM 확인, 문구 원문)를 남기고 판정한다.
+   - 근거가 없으면 `UNKNOWN` 또는 `NOT_RUN`이다. 위반이나 통과로 추정하지 않는다.
+4. 출력: `references/verdict-format.md` 형식을 쓴다. 근거는 `references/evidence.md` 틀로 남긴다.
+
+### 과잉 지적 금지
+
+아래는 위반으로 올리지 않는다.
+
+- 비규범 후보(`비규범`으로 표시된 계획 절, `docs/drafts/`)를 위반으로 판정하는 것.
+- 취향 수준의 지적(색감이 "별로다", 여백이 "답답하다")을 필수 위반으로 올리는 것. 필요하면 `NOTE`나 권장으로만 적는다.
+- 등급이 `자유`인 항목을 지적하는 것. 그 선택은 제품이 정한다.
+- 검사가 아직 없다는 이유로 필수 규칙을 권장으로 낮추는 것. 등급은 규칙 문서가 정한 그대로 쓴다.
+- 한 화면의 문제를 근거 없이 다른 화면까지 일반화하는 것.
+
+아래는 과잉 지적이 아니라 실제 위반이다.
+
+- 업무 화면(분석·조회·입력·결과·설정·기록 상세)에 장식 그래픽이 있는 것. `docs/rules/decoration.md` §1 기준 필수 위반이다.
+- 장식 아이콘이나 카드 그림자·테두리가 있는 것(`docs/06-qa-checklist.md` D1). 자동 검사로 본다.
+- 필수 규칙 위반(금지어, 상태별 문구 틀 누락 등).
+
+## 5. 외부 design 플러그인 (실행 도구)
+
+아래 7개는 해당 작업에서 실행 도구로 쓸 수 있다. 본문 절차가 기준이고, 플러그인은 보조다.
+
+- `design:accessibility-review`, `design:design-critique`, `design:design-handoff`, `design:design-system`, `design:research-synthesis`, `design:user-research`, `design:ux-copy`
+
+가용성 처리:
+
+- Claude: 설치된 경우에만 쓴다. 설치 여부를 확인하지 못하면 본문 절차만 적용한다.
+- Codex: 가용 여부 `UNKNOWN`. 본문 절차만 적용한다.
+- 플러그인이 없거나 호출이 실패하면 이 본문의 제작·검수 절차만 적용하고, 어떤 플러그인을 대신 썼다고 말하지 않는다.
+
+## 6. 참고 출처
+
+- 토스 apps-in-toss-harness `91231e8` (BSD-3): 작업 판단 방법만 참고했다. 토스 브랜드와 TDS는 이 Skill과 산출물에 쓰지 않는다.
+
+## 7. references (필요할 때만 읽는다)
+
+미리 읽지 않는다. 해당 작업을 시작할 때 그 파일만 읽는다.
+
+- `references/ux-writing.md`: 화면 문구·카피 작업
+- `references/graphic.md`: 장식 그래픽·브랜드 그래픽 작업
+- `references/motion.md`: 모션·전환 작업
+- `references/media.md`: 미디어·영상 작업
+- `references/exploration-log.md`, `references/verdict-format.md`, `references/evidence.md`: 산출물을 쓸 때만
+
+## 8. 경계
+
+- 이 Skill은 절차와 판단 기준만 준다. 새 디자인 시스템·플랫폼을 만들지 않는다.
+- design-system 저장소에 쓰지 않는다. 규범·토큰 값을 복사하지 않는다.
+- 제품 정책·화면별 결정은 각 제품 docs 정본이 우선한다. 이 Skill로 바꾸지 않는다.

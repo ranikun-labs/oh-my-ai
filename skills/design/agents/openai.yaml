@@ -1,0 +1,6 @@
+interface:
+  display_name: Design
+  short_description: UI, UX copy, decoration, motion production and rule-based review
+  default_prompt: Use $design to explore, produce or review a UI screen, UX copy, decorative graphic or motion against the design-system rules. Cite the rule ID and grade for each verdict and mark unverified items NOT_RUN.
+policy:
+  allow_implicit_invocation: true

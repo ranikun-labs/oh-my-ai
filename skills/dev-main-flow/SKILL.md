@@ -147,6 +147,7 @@ For this Skill's own Source, use `https://github.com/ranikun-labs/oh-my-ai/blob/
 - Handoff: existing handoff-prompt SKILL.md and owning Handoff/Association contracts.
 - Korean results: existing engineering-communication-ko SKILL.md and its advisory checker.
 - Runtime/authority/cost: existing capability and private-policy contracts when available.
+- Design: UI·화면·UX 카피·장식 그래픽 작업이면 `skills/design/SKILL.md`.
 
 Do not implement a router, scheduler, claim store, handoff transport, report parser,
 or a duplicate dependency body here. Do not copy private policy into this public Skill.

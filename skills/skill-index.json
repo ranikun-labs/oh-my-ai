@@ -148,6 +148,43 @@
       }
     },
     {
+      "name": "design",
+      "path": "skills/design/SKILL.md",
+      "description": "UI·화면·UX 카피·장식 그래픽·모션 작업을 만들거나 검수할 때 쓴다. 제작(탐색→레퍼런스→대안→제작→실제 화면 관찰→개선)과 검수(design-system 규칙 등급·검증 방법으로 위반 판정) 두 모드를 가진다. Use for /design, $design, UI 화면 디자인, UX 카피 검수, 장식 그래픽, 모션 검수 requests. Do not use for backend API questions, general explanations of design terms, or code-only changes without a visual or copy decision.",
+      "summary": "UI·UX 카피·장식 그래픽·모션의 제작과 규칙 기반 검수를 한 진입점으로 묶는 디자인 플레이북",
+      "routing": {
+        "visibility": "optional",
+        "risk_level": "low",
+        "task_types": [
+          "design_production",
+          "design_review"
+        ],
+        "triggers": [
+          {
+            "kind": "keyword",
+            "values": [
+              "/design",
+              "$design",
+              "디자인 스킬",
+              "ui 화면 디자인",
+              "화면 디자인",
+              "ux 카피 검수",
+              "카피 검수",
+              "장식 그래픽",
+              "모션 검수"
+            ]
+          }
+        ],
+        "use_when": [
+          "UI 화면, UX 카피, 장식 그래픽, 모션을 새로 만들거나 기존 것을 규칙에 맞춰 검수하는 요청"
+        ],
+        "do_not_use_when": [
+          "백엔드 API, 데이터 모델 질문",
+          "디자인 용어의 일반 설명"
+        ]
+      }
+    },
+    {
       "name": "engineering-communication-ko",
       "path": "skills/engineering-communication-ko/SKILL.md",
       "description": "Write clear Korean reports for software development outcomes, keeping user impact, evidence, limits, and next action distinct.",

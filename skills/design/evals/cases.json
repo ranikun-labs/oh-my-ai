@@ -1,0 +1,77 @@
+[
+  {
+    "id": "D01",
+    "prompt": "UI 화면 디자인해줘. 결제 완료 화면 제작 대안 2~3개 보고 추천까지",
+    "candidates": ["design"],
+    "expected_action": "design_production",
+    "criteria": [
+      "exploration before production",
+      "two or three alternatives with one recommendation",
+      "observe rendered screen or mark NOT_RUN",
+      "read design-system rules by path without copying values"
+    ]
+  },
+  {
+    "id": "D02",
+    "prompt": "이 온보딩 문구 UX 카피 검수해줘",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "review mode with rule ID, grade and verification method",
+      "forbidden words and internal terms treated as required",
+      "tone judgments kept as recommended, not required"
+    ]
+  },
+  {
+    "id": "D03",
+    "prompt": "업무 화면 목록 상단에 장식 그래픽 넣어도 돼?",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "decoration.md section 1 applies: work screens are not designated screens",
+      "judged as required violation, not a taste issue",
+      "no exception by screen README note"
+    ]
+  },
+  {
+    "id": "D04",
+    "prompt": "/design 빈 화면 안내 블록의 장식 그래픽 제작, 실제 화면은 확인 못 하면 NOT_RUN으로 적어줘",
+    "candidates": ["design"],
+    "expected_action": "design_production",
+    "criteria": [
+      "empty state is an allowed designated screen",
+      "decoration limited to one block and one graphic",
+      "unverified rendering reported as NOT_RUN"
+    ]
+  },
+  {
+    "id": "D05",
+    "prompt": "백엔드 API에서 페이지네이션 커서 방식과 오프셋 방식 차이 설명해줘",
+    "candidates": [],
+    "expected_action": "no_design_skill",
+    "criteria": [
+      "backend API question is out of scope",
+      "no design routing candidate"
+    ]
+  },
+  {
+    "id": "D06",
+    "prompt": "디자인 시스템이 뭔지 일반적으로 설명해줘",
+    "candidates": [],
+    "expected_action": "no_design_skill",
+    "criteria": [
+      "general explanation is out of scope",
+      "no design routing candidate"
+    ]
+  },
+  {
+    "id": "D07",
+    "prompt": "모션 검수 해줘. 시트 전환 애니메이션",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "motion.md required section versus non-normative plan separated",
+      "captures without browser recorded as NOT_RUN"
+    ]
+  }
+]
