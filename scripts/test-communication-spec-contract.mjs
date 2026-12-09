@@ -193,7 +193,7 @@ for (const [label, phrase] of [
   ["order checks receipt via list_events", "Order는 `list_events`로 [수신] 줄을 확인한다"],
   ["premise trusted device", "Order 세션은 신뢰된 기기 보호 세션이다"],
   ["premise untrusted error", "`elevated_session_untrusted_device`"],
-  ["direct send only via trust card", "플랫폼이 신뢰 카드 없이 수락한 경우에만 쓴다."],
+  ["direct send only when platform accepts without trust card", "플랫폼이 신뢰 카드 없이 수락하는 것이 실측으로 확인된 방향에서만 쓴다."],
   ["direct send irreversible", "영구 제한되며 되돌릴 수 없다"],
   ["trust never auto changed", "신뢰 설정은 Order나 이 스킬이 자동으로 바꾸지 않는다"],
 ]) assert.ok(spec.includes(phrase), `spec must keep ${label}: ${phrase}`);
@@ -300,6 +300,17 @@ for (const [label, phrase] of [
   ]) assert.ok(spec.includes(phrase), `safety sentence must stay: ${phrase}`);
   // T3는 Owner 승인 전까지 활성화하지 않는다
   assert.ok(spec.slice(spec.indexOf("## 7. ")).includes("T3(예약 기상)는 Owner 승인 전까지 쓰지 않는다"), "T3 must stay inactive until Owner approval");
+}
+
+// 14. RPL-466 F1·F2·F3: 직접 전송 조건을 한 뜻으로 맞추고, T3 열림 문장을 막고, 실측 통과 인정 방식을 적는다
+{
+  assert.ok(!spec.includes("신뢰 카드로 승인된 세션만"), "T1 must not restate the trust-card-only condition");
+  assert.ok(spec.includes("수락 미실측 방향"), "spec must define the 수락 미실측 방향 term");
+  assert.ok(spec.includes("§6.3 조건을 따른다"), "T1 must defer to §6.3 conditions");
+  assert.ok(spec.includes("T3는 Owner 승인 전까지 쓰지 않는다(§7.5 끝)"), "T3 inactive line must end §7.5");
+  assert.ok(!spec.includes("1건당 1회 기상만"), "T3 must not be opened by a per-message wake rule");
+  assert.ok(spec.includes("실측 통과는 §7.6 표에 근거 링크와 함께 PR로 기록된 경우만 인정한다"), "실측 통과 recognition rule must be recorded");
+  assert.ok(spec.includes("세션이 스스로 보내 보고 수락됐다는 것만으로 실측 통과로 보지 않는다"), "self-sent acceptance must not count as 실측 통과");
 }
 
 console.log("communication spec contract: PASS");
