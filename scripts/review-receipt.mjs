@@ -139,7 +139,7 @@ async function main() {
       console.log(`검수 영수증 확인 통과: PR #${opts.pr} HEAD ${opts.sha.slice(0, 12)}`);
       process.exit(0);
     }
-    console.log(`검수 영수증 거부: ${r.stopped_reason} - ${r.message}`);
+    console.log(`검수 기록 거부: ${r.stopped_reason} - ${r.message}`);
     process.exit(1);
   } catch (e) {
     const reason = e instanceof ReceiptError ? e.reason : RECEIPT_REASON.invalid;
