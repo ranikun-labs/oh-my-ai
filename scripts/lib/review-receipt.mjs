@@ -231,7 +231,10 @@ export function buildCheckContext(receipt, { root, cwd }) {
 }
 
 // 검수자 한 명(provider·model·effort)이 주어진 등급을 판정할 수 있는지 본다. 판정 결과 { ok } 또는 { ok:false, reason, message }.
-function reviewerCovers(tuple, grade, policy, privatePolicy) {
+// opts.skipReviewerPolicy === true 면 검수자 등급 판정을 생략한다(서버 측 검증 전용: 비공개 review_grades 를 읽을 수 없다).
+// 기본값(옵션 없음)에서는 기존 판정과 완전히 같다.
+function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
+  if (opts.skipReviewerPolicy === true) return { ok: true };
   const fail = (reason, message) => ({ ok: false, reason, message });
   const provider = tuple.provider ?? DEFAULT_PROVIDER;
   if (privatePolicy !== null) {
@@ -267,7 +270,7 @@ function reviewerCovers(tuple, grade, policy, privatePolicy) {
 }
 
 // delta 전용 판정(RPL-395 Delta). PR 등급은 full 이력의 최대 등급이며, delta 는 그 이력의 최신 full 위에서만 인정한다.
-function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade) {
+function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
   const fail = (reason, message) => ({ ok: false, reason, message });
   // N3: 같은 SHA 의 delta 는 기준 지적을 닫았다고 볼 수 없다.
   if (receipt.base_sha === receipt.head_sha) {
@@ -293,7 +296,7 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade) {
   }
   const cover = reviewerCovers(
     { provider: base.reviewer_provider, model: base.reviewer_model, effort: base.reviewer_effort },
-    base.grade, policy, privatePolicy,
+    base.grade, policy, privatePolicy, opts,
   );
   if (!cover.ok) return fail(RECEIPT_REASON.insufficient, `기준 full 영수증 검수자가 현재 정책을 통과하지 않습니다: ${cover.message}`);
   const floorOk = (grade) => RANK(grade) >= RANK(prGrade);
@@ -319,7 +322,8 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade) {
 // 순서: 형식 → 대상 일치(repo·PR·HEAD) → 판정·지적 → 검수자 등급 → delta 규칙 → 검수자 독립성.
 // privatePolicy: 검증된 활성 비공개 정책(review_grades 있음)이면 그 허용 목록으로 판정한다. null이면 legacy(DEC-077) 판정.
 // ctx: buildCheckContext 결과(PR full 이력과 delta 의 변경 파일). 없으면 영수증 자신만 이력으로 본다.
-export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx = null) {
+// opts.skipReviewerPolicy: true 이면 검수자 등급 판정만 생략한다(서버 측 검증). 나머지 규칙은 모두 그대로 적용한다.
+export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx = null, opts = {}) {
   const fail = (reason, message) => ({ ok: false, reason, message });
   const shape = receiptShapeProblem(receipt);
   if (shape) return fail(RECEIPT_REASON.invalid, `영수증 형식 오류: ${shape}`);
@@ -350,11 +354,11 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   const grade = isDelta ? receipt.delta_grade : receipt.grade;
   const cover = reviewerCovers(
     { provider: receipt.reviewer_provider ?? DEFAULT_PROVIDER, model: receipt.reviewer_model, effort: receipt.reviewer_effort },
-    grade, policy, privatePolicy,
+    grade, policy, privatePolicy, opts,
   );
   if (!cover.ok) return cover;
   if (isDelta) {
-    const d = deltaChecks(receipt, ctx, policy, privatePolicy, prGrade);
+    const d = deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts);
     if (!d.ok) return d;
   }
   if (typeof receipt.reviewer_id !== "string" || receipt.reviewer_id === "") {
