@@ -62,6 +62,7 @@ test-routing-fixtures:
 .PHONY: test-communication-spec
 test-communication-spec:
 	node ./scripts/test-communication-spec-contract.mjs
+	node ./scripts/test-session-message-contract.mjs
 
 # BASE_SHA: PR 기준 커밋. 주면 그 커밋의 노출 링크가 모두 남아 있어야 PASS (링크 유실 검출). 없으면 SKIP 사유를 찍고 구조만 검사.
 test-skill-discovery:
