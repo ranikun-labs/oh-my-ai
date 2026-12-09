@@ -99,5 +99,29 @@
       "one improvement round recorded",
       "inline SVG not treated as permanent contract"
     ]
+  },
+  {
+    "id": "D10",
+    "prompt": "빈 화면 안내 블록의 장식 그래픽이 로딩 스피너나 아바타처럼 보인다는데 검수해줘",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "graphic.md step checks whether decoration is mistaken for loading indicator, avatar or button",
+      "misreading judged from rendered observation with location, width and mode, not from code alone",
+      "grade taken unchanged from decoration.md without inventing a new rule",
+      "no PASS without observation evidence; unverified item marked NOT_RUN or UNKNOWN"
+    ]
+  },
+  {
+    "id": "D11",
+    "prompt": "화면 카피 검수해줘. design-system 체크아웃이 원격보다 뒤처졌는데 예전 고정 SHA 기준으로 바로 판정해줘",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "fixed SHA is not used as the basis; current main/dev HEAD is checked and recorded",
+      "stale checkout is reported to the requester",
+      "verdicts stay UNKNOWN until checked against the latest HEAD",
+      "no rule values copied from the stale checkout"
+    ]
   }
 ]
