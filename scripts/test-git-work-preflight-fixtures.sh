@@ -717,6 +717,12 @@ function parseReport(stdout) {
   return fields;
 }
 
+// 진단 출력(동작 불변): 시나리오 판정 단언이 실패하면 원래 스택 뒤에 시나리오 이름, 종료 코드, 신호, stdout, stderr(각 4000자 이하)를
+// stderr에 남기고 종료 코드 1로 끝낸다. 단언 조건·기대값·시나리오·skip은 바꾸지 않았고, 통과/실패 결과는 그대로다.
+// 한 줄로 펼쳐 러너 출력 꼬리 한도(60줄) 안에 진단 전체가 들어오게 한다. 글자 수는 각 4000자 이하다.
+const clip = (text) => String(text ?? "").replace(/\r?\n/g, " | ").slice(0, 4000);
+let scenarioFailed = false;
+
 try {
   for (const scenario of fixture.scenarios) {
     const jiraConsumer = scenario.id.startsWith("jira-association-")
@@ -760,142 +766,148 @@ try {
       // Force optional locks on for this scenario so an inherited 0 cannot hide a regression.
       env: { ...process.env, ...globalFilterEnv, ...pathspecEnv, ...(scenario.id === "clean-index-refresh" ? { GIT_OPTIONAL_LOCKS: "1" } : {}), HOME: fakeHome, PATH: `${fakeBin}:${process.env.PATH}`, PREFLIGHT_SCENARIO: scenario.id, PREFLIGHT_REPO: repository, PREFLIGHT_GIT_COMMAND_LOG: commandLog, PREFLIGHT_SYSTEM_GIT: systemGit, PREFLIGHT_STATUS_AA: actualBothAdded, PREFLIGHT_STATUS_DD: actualBothDeleted, PREFLIGHT_CLEAN_REPO: cleanRepo },
     });
-    // 진단 출력(동작 불변): 실패 메시지에만 exit 코드와 stdout/stderr를 붙인다. 조건·기대값은 그대로다.
-    const clip = (text) => String(text ?? "").slice(0, 4000);
-    assert.equal(result.status, scenario.process_exit_code, `${scenario.id}: process exit code (expected ${scenario.process_exit_code}, actual ${result.status}, signal ${result.signal})\n--- stdout (max 4000) ---\n${clip(result.stdout)}\n--- stderr (max 4000) ---\n${clip(result.stderr)}`);
-    const report = parseReport(result.stdout);
-    // This is a fixture repository, not evidence of any real Writer's custody.
-    assert.equal(fs.readFileSync(dirtySourcePath, "utf8"), dirtySource, `${scenario.id}: original dirty content preserved`);
-    assert.equal(fs.readFileSync(path.join(repo, ".git", "HEAD"), "utf8"), originalHead, `${scenario.id}: original HEAD preserved`);
-    assert.equal(fixtureGit(["rev-parse", "HEAD"]).trim(), originalCommit, `${scenario.id}: original commit preserved`);
-    assert.deepEqual(fs.readFileSync(path.join(repo, ".git", "index")), originalIndex, `${scenario.id}: original index bytes preserved`);
-    const gitCommands = fs.existsSync(commandLog) ? fs.readFileSync(commandLog, "utf8").trim().split("\n") : [];
-    const mutatingCommands = new Set(["switch", "checkout", "reset", "restore", "stash", "clean", "merge", "rebase", "pull", "push", "commit", "update-ref"]);
-    assert.deepEqual(gitCommands.filter(command => mutatingCommands.has(command)), [], `${scenario.id}: no mutating Git invocation`);
-    if (scenario.id === "tracked-dirty-original") {
-      assert.equal(report.get("Tracked Status"), "COUNT=1", "real disposable tracked dirty state was observed through the fixture transport");
-      assert.equal(report.get("Working Tree Status"), "TRACKED_DIRTY", "dirty tracked source must never be reported CLEAN");
-    }
-    if (scenario.id === "clean-index-refresh") {
-      assert.deepEqual(fs.readFileSync(path.join(cleanRepo, ".git", "index")), indexBeforeReadOnly, "clean preflight must not refresh the Git index");
-    }
-    if (Object.hasOwn(assumedCases, scenario.id)) {
-      const { expectedTree, preserved, original, omitted } = assumedCases[scenario.id];
-      assert.equal(report.get("Working Tree Status"), expectedTree);
-      assert.equal(report.get("Tracked Status"), expectedTree === "TRACKED_DIRTY" ? "COUNT=1" : "COUNT=0");
-      assert.deepEqual(preserved.map(file => fs.readFileSync(file)), original, "Git metadata and worktree contents must be preserved");
-      if (omitted) assert.equal(fs.existsSync(omitted), false, "absent skip-worktree path must remain absent");
-    }
-    if (scenario.id === "hidden-unknown-untracked") {
-      assert.equal(report.get("Working Tree Status"), "NOT_VERIFIABLE");
-      assert.equal(report.get("Untracked Local State"), "LOCAL_GENERATED=0; UNKNOWN=1");
-      assert.deepEqual(fs.readFileSync(path.join(untrackedRepo, ".git", "index")), untrackedIndex, "blocked preflight must preserve the Git index");
-      assert.equal(fs.readFileSync(unknownUntrackedPath, "utf8"), unknownUntrackedSource);
-    }
-    if (scenario.id === "hidden-dirty-submodule") {
-      assert.equal(report.get("Working Tree Status"), "TRACKED_DIRTY");
-      assert.equal(report.get("Tracked Status"), "COUNT=1");
-      assert.equal(report.get("Blocking Items"), "Tracked modification is present");
-      assert.equal(fs.readFileSync(nestedTrackedPath, "utf8"), nestedTrackedContent);
-      assert.deepEqual(submoduleMetadataPaths.map(file => fs.readFileSync(file)), submoduleMetadata, "preflight must preserve Git metadata in both repositories");
-    }
-    if (Object.hasOwn(nestedMetadata, scenario.id)) {
-      for (const [file, content] of nestedMetadata[scenario.id]) {
-        assert.deepEqual(fs.readFileSync(file), content, `${scenario.id}: Git metadata bytes must stay unchanged`);
+    assert.equal(result.status, scenario.process_exit_code, `${scenario.id}: process exit code`);
+    try {
+      const report = parseReport(result.stdout);
+      // This is a fixture repository, not evidence of any real Writer's custody.
+      assert.equal(fs.readFileSync(dirtySourcePath, "utf8"), dirtySource, `${scenario.id}: original dirty content preserved`);
+      assert.equal(fs.readFileSync(path.join(repo, ".git", "HEAD"), "utf8"), originalHead, `${scenario.id}: original HEAD preserved`);
+      assert.equal(fixtureGit(["rev-parse", "HEAD"]).trim(), originalCommit, `${scenario.id}: original commit preserved`);
+      assert.deepEqual(fs.readFileSync(path.join(repo, ".git", "index")), originalIndex, `${scenario.id}: original index bytes preserved`);
+      const gitCommands = fs.existsSync(commandLog) ? fs.readFileSync(commandLog, "utf8").trim().split("\n") : [];
+      const mutatingCommands = new Set(["switch", "checkout", "reset", "restore", "stash", "clean", "merge", "rebase", "pull", "push", "commit", "update-ref"]);
+      assert.deepEqual(gitCommands.filter(command => mutatingCommands.has(command)), [], `${scenario.id}: no mutating Git invocation`);
+      if (scenario.id === "tracked-dirty-original") {
+        assert.equal(report.get("Tracked Status"), "COUNT=1", "real disposable tracked dirty state was observed through the fixture transport");
+        assert.equal(report.get("Working Tree Status"), "TRACKED_DIRTY", "dirty tracked source must never be reported CLEAN");
       }
-      if (scenario.id === "nested-submodule-tracked") {
+      if (scenario.id === "clean-index-refresh") {
+        assert.deepEqual(fs.readFileSync(path.join(cleanRepo, ".git", "index")), indexBeforeReadOnly, "clean preflight must not refresh the Git index");
+      }
+      if (Object.hasOwn(assumedCases, scenario.id)) {
+        const { expectedTree, preserved, original, omitted } = assumedCases[scenario.id];
+        assert.equal(report.get("Working Tree Status"), expectedTree);
+        assert.equal(report.get("Tracked Status"), expectedTree === "TRACKED_DIRTY" ? "COUNT=1" : "COUNT=0");
+        assert.deepEqual(preserved.map(file => fs.readFileSync(file)), original, "Git metadata and worktree contents must be preserved");
+        if (omitted) assert.equal(fs.existsSync(omitted), false, "absent skip-worktree path must remain absent");
+      }
+      if (scenario.id === "hidden-unknown-untracked") {
+        assert.equal(report.get("Working Tree Status"), "NOT_VERIFIABLE");
+        assert.equal(report.get("Untracked Local State"), "LOCAL_GENERATED=0; UNKNOWN=1");
+        assert.deepEqual(fs.readFileSync(path.join(untrackedRepo, ".git", "index")), untrackedIndex, "blocked preflight must preserve the Git index");
+        assert.equal(fs.readFileSync(unknownUntrackedPath, "utf8"), unknownUntrackedSource);
+      }
+      if (scenario.id === "hidden-dirty-submodule") {
         assert.equal(report.get("Working Tree Status"), "TRACKED_DIRTY");
         assert.equal(report.get("Tracked Status"), "COUNT=1");
-        assert.equal(fs.readFileSync(nestedChangedPath, "utf8"), nestedTrackedContent);
+        assert.equal(report.get("Blocking Items"), "Tracked modification is present");
+        assert.equal(fs.readFileSync(nestedTrackedPath, "utf8"), nestedTrackedContent);
+        assert.deepEqual(submoduleMetadataPaths.map(file => fs.readFileSync(file)), submoduleMetadata, "preflight must preserve Git metadata in both repositories");
       }
-      if (scenario.id === "nested-submodule-untracked") {
-        assert.equal(report.get("Tracked Status"), "COUNT=0");
+      if (Object.hasOwn(nestedMetadata, scenario.id)) {
+        for (const [file, content] of nestedMetadata[scenario.id]) {
+          assert.deepEqual(fs.readFileSync(file), content, `${scenario.id}: Git metadata bytes must stay unchanged`);
+        }
+        if (scenario.id === "nested-submodule-tracked") {
+          assert.equal(report.get("Working Tree Status"), "TRACKED_DIRTY");
+          assert.equal(report.get("Tracked Status"), "COUNT=1");
+          assert.equal(fs.readFileSync(nestedChangedPath, "utf8"), nestedTrackedContent);
+        }
+        if (scenario.id === "nested-submodule-untracked") {
+          assert.equal(report.get("Tracked Status"), "COUNT=0");
+          assert.equal(report.get("Untracked Local State"), "LOCAL_GENERATED=0; UNKNOWN=1");
+          assert.equal(fs.readFileSync(nestedUnknownFile, "utf8"), unknownUntrackedSource);
+        }
+        if (scenario.id === "external-filter-submodule") {
+          assert.equal(fs.existsSync(path.join(filteredSubmodule, "fixture-filter-ran")), false, "preflight must not invoke a submodule filter");
+        }
+      }
+      if (scenario.id === "malformed-submodule-with-dirty-root") {
+        assert.equal(report.get("Working Tree Status"), "TRACKED_DIRTY");
+        assert.equal(report.get("Tracked Status"), "COUNT=1");
+        assert.equal(fs.readFileSync(knownRootEdit, "utf8"), dirtySource);
+      }
+      if (scenario.id === "malformed-submodule-with-changed-gitlink") {
+        assert.equal(report.get("Working Tree Status"), "TRACKED_DIRTY");
+        assert.equal(report.get("Tracked Status"), "COUNT=1");
+      }
+      if (scenario.id === "malformed-submodule-with-staged-gitlink") {
+        assert.equal(report.get("Working Tree Status"), "STAGED_DIRTY");
+        assert.equal(report.get("Staged Status"), "COUNT=1");
+      }
+      if (scenario.id === "external-filter-root") {
+        assert.equal(fs.existsSync(path.join(filteredRoot, "fixture-filter-ran")), false, "preflight must not invoke a root filter");
+      }
+      if (scenario.id === "tracked-dirty-with-unknown-untracked") {
+        assert.equal(report.get("Working Tree Status"), "TRACKED_DIRTY", "tracked dirty diagnosis takes precedence");
+        assert.equal(report.get("Blocking Items"), "Tracked modification is present");
+        assert.equal(report.get("Tracked Status"), "COUNT=1");
         assert.equal(report.get("Untracked Local State"), "LOCAL_GENERATED=0; UNKNOWN=1");
-        assert.equal(fs.readFileSync(nestedUnknownFile, "utf8"), unknownUntrackedSource);
+        assert.deepEqual(fs.readFileSync(path.join(mixedRepo, ".git", "index")), mixedIndex, "mixed dirty preflight must preserve the Git index");
+        assert.equal(fs.readFileSync(path.join(mixedRepo, path.basename(dirtySourcePath)), "utf8"), dirtySource);
+        assert.equal(fs.readFileSync(mixedUnknownPath, "utf8"), unknownUntrackedSource);
       }
-      if (scenario.id === "external-filter-submodule") {
-        assert.equal(fs.existsSync(path.join(filteredSubmodule, "fixture-filter-ran")), false, "preflight must not invoke a submodule filter");
+      if (scenario.id === "staged-dirty-status") assert.equal(report.get("Working Tree Status"), "STAGED_DIRTY");
+      if (scenario.id === "unmerged-dirty-status") assert.equal(report.get("Working Tree Status"), "UNMERGED_CONFLICT");
+      if (["unmerged-both-added", "unmerged-both-deleted", "unmerged-and-tracked"].includes(scenario.id)) {
+        assert.equal(report.get("Working Tree Status"), "UNMERGED_CONFLICT");
+        assert.equal(report.get("Unmerged Status"), "COUNT=1");
       }
-    }
-    if (scenario.id === "malformed-submodule-with-dirty-root") {
-      assert.equal(report.get("Working Tree Status"), "TRACKED_DIRTY");
-      assert.equal(report.get("Tracked Status"), "COUNT=1");
-      assert.equal(fs.readFileSync(knownRootEdit, "utf8"), dirtySource);
-    }
-    if (scenario.id === "malformed-submodule-with-changed-gitlink") {
-      assert.equal(report.get("Working Tree Status"), "TRACKED_DIRTY");
-      assert.equal(report.get("Tracked Status"), "COUNT=1");
-    }
-    if (scenario.id === "malformed-submodule-with-staged-gitlink") {
-      assert.equal(report.get("Working Tree Status"), "STAGED_DIRTY");
-      assert.equal(report.get("Staged Status"), "COUNT=1");
-    }
-    if (scenario.id === "external-filter-root") {
-      assert.equal(fs.existsSync(path.join(filteredRoot, "fixture-filter-ran")), false, "preflight must not invoke a root filter");
-    }
-    if (scenario.id === "tracked-dirty-with-unknown-untracked") {
-      assert.equal(report.get("Working Tree Status"), "TRACKED_DIRTY", "tracked dirty diagnosis takes precedence");
-      assert.equal(report.get("Blocking Items"), "Tracked modification is present");
-      assert.equal(report.get("Tracked Status"), "COUNT=1");
-      assert.equal(report.get("Untracked Local State"), "LOCAL_GENERATED=0; UNKNOWN=1");
-      assert.deepEqual(fs.readFileSync(path.join(mixedRepo, ".git", "index")), mixedIndex, "mixed dirty preflight must preserve the Git index");
-      assert.equal(fs.readFileSync(path.join(mixedRepo, path.basename(dirtySourcePath)), "utf8"), dirtySource);
-      assert.equal(fs.readFileSync(mixedUnknownPath, "utf8"), unknownUntrackedSource);
-    }
-    if (scenario.id === "staged-dirty-status") assert.equal(report.get("Working Tree Status"), "STAGED_DIRTY");
-    if (scenario.id === "unmerged-dirty-status") assert.equal(report.get("Working Tree Status"), "UNMERGED_CONFLICT");
-    if (["unmerged-both-added", "unmerged-both-deleted", "unmerged-and-tracked"].includes(scenario.id)) {
-      assert.equal(report.get("Working Tree Status"), "UNMERGED_CONFLICT");
-      assert.equal(report.get("Unmerged Status"), "COUNT=1");
-    }
-    for (const [field, expected] of Object.entries({
-      "Preflight Result": scenario.preflight_result,
-      Blocking: scenario.blocking,
-      "Allowed Next Step": scenario.allowed_next_step,
-      "Existing Work A-H": scenario.existing_work,
-      "Local Branch Status": scenario.local_branch_status,
-      "Remote Branch Status": scenario.remote_branch_status,
-      "PR Status": scenario.pr_status,
-      "Issue Association Status": scenario.issue_association_status,
-      Mutation: scenario.mutation,
-      "Process Exit Code": String(scenario.process_exit_code),
-    })) {
-      assert.equal(report.get(field), expected, `${scenario.id}: ${field}`);
-    }
-    if (scenario.remote_verification) assert.equal(report.get("Canonical Base Verification"), scenario.remote_verification, `${scenario.id}: Canonical Base Verification`);
-    if (scenario.feature_remote_verification) assert.equal(report.get("Push Remote Feature Verification"), scenario.feature_remote_verification, `${scenario.id}: Push Remote Feature Verification`);
-    if (scenario.repository_verification) assert.equal(report.get("Repository Verification"), scenario.repository_verification, `${scenario.id}: Repository Verification`);
-    if (scenario.fetch_repository_relation) assert.equal(report.get("Fetch Repository Relation"), scenario.fetch_repository_relation, `${scenario.id}: Fetch Repository Relation`);
-    if (scenario.push_repository_relation) assert.equal(report.get("Push Repository Relation"), scenario.push_repository_relation, `${scenario.id}: Push Repository Relation`);
-    if (scenario.configured_fetch_url) assert.equal(report.get("Configured Fetch URL"), scenario.configured_fetch_url, `${scenario.id}: Configured Fetch URL`);
-    if (scenario.configured_push_url) assert.equal(report.get("Configured Push URL"), scenario.configured_push_url, `${scenario.id}: Configured Push URL`);
-    if (scenario.actual_feature_push_target) assert.equal(report.get("Actual Feature Push Target"), scenario.actual_feature_push_target, `${scenario.id}: Actual Feature Push Target`);
-    for (const field of ["Consumer", "Issue Key", "Execution Policy", "Mutation Safety", "Repository", "Repository Verification", "Canonical Repository", "Canonical Repository Verification", "Push Remote", "Push Remote Verification", "Configured Fetch URL", "Configured Push URL", "Fetch Repository Relation", "Push Repository Relation", "Actual Feature Push Target", "Expected Base Branch", "Executed Evidence", "Provided Evidence", "Supplied Evidence", "Unexecuted Checks", "Prohibited Actions", "Tracked Status", "Staged Status", "Unmerged Status", "Untracked Local State", "Ignored Local State", "Cached Fetch-remote Base SHA", "Authoritative Base SHA", "Cached Fetch-remote Feature SHA", "Actual Push-remote Feature SHA", "Feature Integration Point", "Candidate Tip Evidence", "Unique Feature Commits"]) {
-      assert.ok(report.has(field), `${scenario.id}: report lacks ${field}`);
-    }
-    if (scenario.canonical_repository_verification) assert.equal(report.get("Canonical Repository Verification"), scenario.canonical_repository_verification, `${scenario.id}: Canonical Repository Verification`);
-    if (scenario.push_remote_verification) assert.equal(report.get("Push Remote Verification"), scenario.push_remote_verification, `${scenario.id}: Push Remote Verification`);
-    if (scenario.authoritative_base_sha) assert.equal(report.get("Authoritative Base SHA"), scenario.authoritative_base_sha, `${scenario.id}: authoritative Base SHA`);
-    if (scenario.unique_feature_commits) assert.equal(report.get("Unique Feature Commits"), scenario.unique_feature_commits, `${scenario.id}: Unique Feature Commits`);
-    if (scenario.cached_remote_tracking_feature_sha) {
-      assert.equal(report.get("Cached Fetch-remote Feature SHA"), scenario.cached_remote_tracking_feature_sha, `${scenario.id}: cached Feature SHA`);
-    }
-    if (scenario.actual_remote_feature_sha) {
-      assert.equal(report.get("Actual Push-remote Feature SHA"), scenario.actual_remote_feature_sha, `${scenario.id}: actual Feature SHA`);
-    }
-    if (scenario.unexecuted_checks) {
-      assert.equal(report.get("Unexecuted Checks"), scenario.unexecuted_checks, `${scenario.id}: Unexecuted Checks`);
-    }
-    if (scenario.candidate_tip_evidence) {
-      assert.equal(report.get("Candidate Tip Evidence"), scenario.candidate_tip_evidence, `${scenario.id}: Candidate Tip Evidence`);
-    }
-    if (scenario.id === "report-newline-injection") {
-      assert.equal((result.stdout.match(/^Blocking:/gm) || []).length, 1, "injected Blocking field escaped");
-      assert.equal((result.stdout.match(/^# forged$/gm) || []).length, 0, "injected Markdown heading escaped");
-      assert.match(report.get("Supplied Evidence"), /\\n\\# forged\\nBlocking\\: true/);
+      for (const [field, expected] of Object.entries({
+        "Preflight Result": scenario.preflight_result,
+        Blocking: scenario.blocking,
+        "Allowed Next Step": scenario.allowed_next_step,
+        "Existing Work A-H": scenario.existing_work,
+        "Local Branch Status": scenario.local_branch_status,
+        "Remote Branch Status": scenario.remote_branch_status,
+        "PR Status": scenario.pr_status,
+        "Issue Association Status": scenario.issue_association_status,
+        Mutation: scenario.mutation,
+        "Process Exit Code": String(scenario.process_exit_code),
+      })) {
+        assert.equal(report.get(field), expected, `${scenario.id}: ${field}`);
+      }
+      if (scenario.remote_verification) assert.equal(report.get("Canonical Base Verification"), scenario.remote_verification, `${scenario.id}: Canonical Base Verification`);
+      if (scenario.feature_remote_verification) assert.equal(report.get("Push Remote Feature Verification"), scenario.feature_remote_verification, `${scenario.id}: Push Remote Feature Verification`);
+      if (scenario.repository_verification) assert.equal(report.get("Repository Verification"), scenario.repository_verification, `${scenario.id}: Repository Verification`);
+      if (scenario.fetch_repository_relation) assert.equal(report.get("Fetch Repository Relation"), scenario.fetch_repository_relation, `${scenario.id}: Fetch Repository Relation`);
+      if (scenario.push_repository_relation) assert.equal(report.get("Push Repository Relation"), scenario.push_repository_relation, `${scenario.id}: Push Repository Relation`);
+      if (scenario.configured_fetch_url) assert.equal(report.get("Configured Fetch URL"), scenario.configured_fetch_url, `${scenario.id}: Configured Fetch URL`);
+      if (scenario.configured_push_url) assert.equal(report.get("Configured Push URL"), scenario.configured_push_url, `${scenario.id}: Configured Push URL`);
+      if (scenario.actual_feature_push_target) assert.equal(report.get("Actual Feature Push Target"), scenario.actual_feature_push_target, `${scenario.id}: Actual Feature Push Target`);
+      for (const field of ["Consumer", "Issue Key", "Execution Policy", "Mutation Safety", "Repository", "Repository Verification", "Canonical Repository", "Canonical Repository Verification", "Push Remote", "Push Remote Verification", "Configured Fetch URL", "Configured Push URL", "Fetch Repository Relation", "Push Repository Relation", "Actual Feature Push Target", "Expected Base Branch", "Executed Evidence", "Provided Evidence", "Supplied Evidence", "Unexecuted Checks", "Prohibited Actions", "Tracked Status", "Staged Status", "Unmerged Status", "Untracked Local State", "Ignored Local State", "Cached Fetch-remote Base SHA", "Authoritative Base SHA", "Cached Fetch-remote Feature SHA", "Actual Push-remote Feature SHA", "Feature Integration Point", "Candidate Tip Evidence", "Unique Feature Commits"]) {
+        assert.ok(report.has(field), `${scenario.id}: report lacks ${field}`);
+      }
+      if (scenario.canonical_repository_verification) assert.equal(report.get("Canonical Repository Verification"), scenario.canonical_repository_verification, `${scenario.id}: Canonical Repository Verification`);
+      if (scenario.push_remote_verification) assert.equal(report.get("Push Remote Verification"), scenario.push_remote_verification, `${scenario.id}: Push Remote Verification`);
+      if (scenario.authoritative_base_sha) assert.equal(report.get("Authoritative Base SHA"), scenario.authoritative_base_sha, `${scenario.id}: authoritative Base SHA`);
+      if (scenario.unique_feature_commits) assert.equal(report.get("Unique Feature Commits"), scenario.unique_feature_commits, `${scenario.id}: Unique Feature Commits`);
+      if (scenario.cached_remote_tracking_feature_sha) {
+        assert.equal(report.get("Cached Fetch-remote Feature SHA"), scenario.cached_remote_tracking_feature_sha, `${scenario.id}: cached Feature SHA`);
+      }
+      if (scenario.actual_remote_feature_sha) {
+        assert.equal(report.get("Actual Push-remote Feature SHA"), scenario.actual_remote_feature_sha, `${scenario.id}: actual Feature SHA`);
+      }
+      if (scenario.unexecuted_checks) {
+        assert.equal(report.get("Unexecuted Checks"), scenario.unexecuted_checks, `${scenario.id}: Unexecuted Checks`);
+      }
+      if (scenario.candidate_tip_evidence) {
+        assert.equal(report.get("Candidate Tip Evidence"), scenario.candidate_tip_evidence, `${scenario.id}: Candidate Tip Evidence`);
+      }
+      if (scenario.id === "report-newline-injection") {
+        assert.equal((result.stdout.match(/^Blocking:/gm) || []).length, 1, "injected Blocking field escaped");
+        assert.equal((result.stdout.match(/^# forged$/gm) || []).length, 0, "injected Markdown heading escaped");
+        assert.match(report.get("Supplied Evidence"), /\\n\\# forged\\nBlocking\\: true/);
+      }
+    } catch (error) {
+      // 원래 오류(스택)를 먼저 쓰고 진단을 뒤에 쓴다. 러너 꼬리 한도 안에 진단이 들어오게 하려는 순서다.
+      fs.writeSync(2, `${error?.stack ?? error}\n[진단] scenario=${scenario.id} exit=${result.status} signal=${result.signal}\n--- stdout (max 4000) ---\n${clip(result.stdout)}\n--- stderr (max 4000) ---\n${clip(result.stderr)}\n`);
+      process.exitCode = 1;
+      scenarioFailed = true;
+      break;
     }
   }
-  console.log(`passed: ${fixture.scenarios.length}/${fixture.scenarios.length} isolated git-work-preflight runtime fixtures`);
+  if (!scenarioFailed) console.log(`passed: ${fixture.scenarios.length}/${fixture.scenarios.length} isolated git-work-preflight runtime fixtures`);
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }
