@@ -1,18 +1,24 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn as nodeSpawn, spawnSync } from "node:child_process";
 
 /**
  * 로컬 세션 시작 시 oh-my-ai 체크아웃을 안전하게 최신화한다.
  *
- * 조건을 모두 만족할 때만 `git fetch` + `git merge --ff-only @{u}`를 실행한다.
+ * 두 경로가 있다. 둘 다 opt-in(OH_MY_AI_AUTO_UPDATE=1)에서만 동작한다.
+ *  - 브랜치 경로(기존): 기본 브랜치를 체크아웃한 로컬 설치. `git fetch` + `git merge --ff-only @{u}`.
+ *  - detached 관리 체크아웃 경로(Cloud 개인 환경): HEAD가 분리(detached)된 체크아웃. 작업 트리가 깨끗하고
+ *    HEAD가 원격 master의 조상일 때만 `git checkout --detach origin/master`로 옮긴다(fast-forward와 같은 의미).
+ *    갱신 후에는 설치 명령을 백그라운드로 다시 실행한다(아래 runSetupInstall 참고).
  * 실패·타임아웃·오프라인은 모두 조용히 건너뛰고 세션을 막지 않는다.
  * 적용된 경우에만 한 줄 안내 메시지를 돌려준다.
  */
 export const AUTO_UPDATE_ENV = "OH_MY_AI_AUTO_UPDATE";
 export const AUTO_UPDATE_THROTTLE_MS = 6 * 60 * 60 * 1000;
 export const AUTO_UPDATE_GIT_TIMEOUT_MS = 3000;
+export const AUTO_UPDATE_TARGET_BRANCH = "master";
+export const AUTO_UPDATE_INSTALL_LOG = "auto-update-install.log";
 
 const STAMP_FILE = "auto-update-last-attempt";
 const CI_ENV_NAMES = ["CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "JENKINS_URL"];
@@ -32,7 +38,9 @@ const NONE = Object.freeze({ applied: false, message: "" });
  * `canonicalOrigin` 은 정식 원격 주소다. 기본값은 oh-my-ai 정식 저장소이며, 픽스처가 로컬 bare 저장소로 대체할 때만 바꾼다.
  * 세션 훅은 이 옵션을 넘기지 않는다.
  *
- * @param {{env?: Record<string,string|undefined>, now?: number, gitTimeoutMs?: number, canonicalOrigin?: string}} [options]
+ * @param {{env?: Record<string,string|undefined>, now?: number, gitTimeoutMs?: number, canonicalOrigin?: string,
+ *   targetBranch?: string, runInstall?: (ctx: {repo: string, env: Record<string,string|undefined>, steps: string[], logPath: string}) => string}} [options]
+ *   `targetBranch` 는 detached 경로가 따라갈 원격 브랜치(기본 master). `runInstall` 은 테스트가 설치 실행을 대체할 때만 넘긴다.
  * @returns {{applied: boolean, message: string}}
  */
 export function runSessionStartAutoUpdate({
@@ -40,15 +48,17 @@ export function runSessionStartAutoUpdate({
   now = Date.now(),
   gitTimeoutMs = AUTO_UPDATE_GIT_TIMEOUT_MS,
   canonicalOrigin = CANONICAL_ORIGIN,
+  targetBranch = AUTO_UPDATE_TARGET_BRANCH,
+  runInstall = runSetupInstall,
 } = {}) {
   try {
-    return attemptAutoUpdate(env, now, gitTimeoutMs, canonicalOrigin);
+    return attemptAutoUpdate(env, now, gitTimeoutMs, canonicalOrigin, targetBranch, runInstall);
   } catch {
     return NONE;
   }
 }
 
-function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin) {
+function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin, targetBranch, runInstall) {
   if (env[AUTO_UPDATE_ENV] !== "1") return NONE;
   if (CI_ENV_NAMES.some((name) => env[name])) return NONE;
 
@@ -65,12 +75,15 @@ function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin) {
 
   const target = resolveRepo(home, env, timeoutMs, canonicalOrigin);
   if (!target) return NONE;
-  const branch = eligibleBranch(target.dir, env, timeoutMs);
-  if (!branch) return NONE;
   const repo = target.dir;
+  const branch = eligibleBranch(repo, env, timeoutMs);
+  const detached = branch === "" && eligibleDetached(repo, env, timeoutMs);
+  if (!branch && !detached) return NONE;
 
   // 시도 자체를 기록해 오프라인·실패 상태에서 매 세션 fetch하지 않게 한다.
   if (!writeStamp(stampPath, now)) return NONE;
+
+  if (detached) return updateDetached({ repo, target, env, timeoutMs, targetBranch, home, stateDir, runInstall });
 
   const before = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
   // 정체성을 확인한 바로 그 주소(target.fetchUrl)로 fetch한다. "origin" 이름으로 다시 풀면 확인한 값과 달라질 수 있다.
@@ -89,6 +102,79 @@ function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin) {
     applied: true,
     message: `oh-my-ai updated ${from}→${to}; re-run make install-dev-main-flow if new skills were added`,
   };
+}
+
+// detached 관리 체크아웃 경로. 호출 전에 정체성(resolveRepo)과 stamp 확인이 끝나 있어야 한다.
+// 조상 판정 뒤 checkout 전에 작업 트리를 한 번 더 확인한다. fetch 는 수 초 걸릴 수 있어, 그 사이의 로컬 변경을 잡기 위해서다.
+function updateDetached({ repo, target, env, timeoutMs, targetBranch, home, stateDir, runInstall }) {
+  const ref = `refs/remotes/origin/${targetBranch}`;
+  const before = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
+  // 정체성을 확인한 주소(target.fetchUrl)로 대상 ref 하나만 받는다(브랜치 경로와 같은 이유).
+  const fetched = git(repo, ["fetch", "--quiet", "--no-tags", target.fetchUrl, `+refs/heads/${targetBranch}:${ref}`], env, timeoutMs);
+  if (!fetched.ok) return NONE;
+  const remote = git(repo, ["rev-parse", "--verify", "--quiet", ref], env, timeoutMs);
+  if (!before.ok || !remote.ok) return NONE;
+  // HEAD가 원격 tip의 조상이어야만 옮긴다. 로컬 커밋이 있으면(분기) 여기서 멈춘다.
+  const ancestor = git(repo, ["merge-base", "--is-ancestor", before.stdout, remote.stdout], env, timeoutMs);
+  if (!ancestor.ok) return NONE;
+  if (!workingTreeIdle(repo, env, timeoutMs)) return NONE;
+  const moved = git(repo, ["checkout", "--detach", "--quiet", remote.stdout], env, timeoutMs);
+  if (!moved.ok) return NONE;
+  const after = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
+  if (!after.ok || after.stdout === before.stdout) return NONE;
+
+  // 설치 재실행: 이미 설치된 구성만 다시 맞춘다. install-dev-main-flow 는 Codex 쪽 명시 옵트인이라
+  // 기존에 연결된 적이 있을 때만 돌린다.
+  const agentDir = env.AGENT_DIR || path.join(home, ".agents");
+  const steps = ["install-shared"];
+  if (exists(path.join(agentDir, "skills", "dev-main-flow"))) steps.push("install-dev-main-flow");
+  const logPath = path.join(stateDir, AUTO_UPDATE_INSTALL_LOG);
+  let installNote;
+  try {
+    installNote = runInstall({ repo, env, steps, logPath });
+  } catch {
+    installNote = "install not started";
+  }
+  return {
+    applied: true,
+    message: `oh-my-ai updated ${before.stdout.slice(0, 7)}→${after.stdout.slice(0, 7)}; ${installNote} (log: ${logPath}); session not blocked`,
+  };
+}
+
+// 설치 명령을 분리된 백그라운드 프로세스로 실행한다.
+// SessionStart 훅 제한(5초) 안에는 setup.sh 가 끝나지 않으므로 결과는 세션 출력이 아니라 로그 파일에 남긴다.
+// setup.sh 의 설치 경로는 settings 를 merge 모드로만 고친다(scripts/merge-runtime-hooks.mjs, 기존 키·사용자 훅 보존).
+// 실패해도 세션에는 영향이 없다. 실행 자체가 실패하면 "not started" 를 돌려준다.
+function runSetupInstall({ repo, env, steps, logPath }) {
+  const script =
+    'set +e; cd "$1" || exit 1; log="$2"; shift 2; for step in "$@"; do ' +
+    'echo "[$(date -u +%FT%TZ)] $step start"; bash ./setup.sh "--$step"; echo "[$(date -u +%FT%TZ)] $step exit=$?"; ' +
+    'done >>"$log" 2>&1';
+  const childEnv = { ...env };
+  for (const name of INHERITED_GIT_REPO_ENV) delete childEnv[name];
+  const child = spawnDetached(["bash", "-c", script, "oh-my-ai-auto-install", repo, logPath, ...steps], childEnv);
+  if (!child) return "install not started";
+  return `${steps.join(" + ")} running in background`;
+}
+
+function spawnDetached(argv, env) {
+  try {
+    const child = nodeSpawn(argv[0], argv.slice(1), { env, detached: true, stdio: "ignore" });
+    child.on("error", () => {});
+    child.unref();
+    return child;
+  } catch {
+    return null;
+  }
+}
+
+function exists(p) {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // 이 체크아웃이 oh-my-ai 자신인지 식별한다. ~/.claude/CLAUDE.md 링크는 임의 저장소를 가리킬 수 있으므로
@@ -173,14 +259,27 @@ function eligibleBranch(repo, env, timeoutMs) {
   const upstream = git(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], env, timeoutMs);
   if (!upstream.ok || upstream.stdout !== `origin/${branch.stdout}`) return "";
 
-  const status = git(repo, ["status", "--porcelain", "--untracked-files=normal"], env, timeoutMs);
-  if (!status.ok || status.stdout !== "") return "";
+  if (!workingTreeIdle(repo, env, timeoutMs)) return "";
+  return branch.stdout;
+}
 
+// detached HEAD(브랜치 없음)이고 작업 트리가 깨끗하며 진행 중 작업이 없을 때만 true.
+function eligibleDetached(repo, env, timeoutMs) {
+  const branch = git(repo, ["symbolic-ref", "--quiet", "HEAD"], env, timeoutMs);
+  // symbolic-ref 는 detached 상태에서 종료코드 1을 준다. 다른 실패는 판단 불가이므로 거부한다.
+  if (branch.ok || branch.status !== 1) return false;
+  return workingTreeIdle(repo, env, timeoutMs);
+}
+
+// 추적 파일·untracked 파일이 없고 merge/rebase/cherry-pick/revert/bisect 가 진행 중이 아니면 true.
+function workingTreeIdle(repo, env, timeoutMs) {
+  const status = git(repo, ["status", "--porcelain", "--untracked-files=normal"], env, timeoutMs);
+  if (!status.ok || status.stdout !== "") return false;
   for (const name of IN_PROGRESS_GIT_PATHS) {
     const gitPath = git(repo, ["rev-parse", "--git-path", name], env, timeoutMs);
-    if (!gitPath.ok || fs.existsSync(path.resolve(repo, gitPath.stdout))) return "";
+    if (!gitPath.ok || fs.existsSync(path.resolve(repo, gitPath.stdout))) return false;
   }
-  return branch.stdout;
+  return true;
 }
 
 function git(cwd, args, env, timeoutMs) {
