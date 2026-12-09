@@ -364,6 +364,36 @@ t("변수를 쓴 PATCH·PUT·POST·DELETE는 차단한다 (RPL-457)", () => {
   assert.equal(denied(`gh api -X PUT "repos/\${REPO}/pulls/\${PR}/merge" -f sha=${SHA}`), true);
 });
 
+// RPL-457 R1: gh 는 짧은 플래그를 묶어 읽는다(-iXPUT = -i -X PUT). 묶음 안의 메서드·본문을 풀 수 없으면 차단한다.
+t("묶음 짧은 플래그로 숨긴 PUT 병합은 변수 유무와 상관없이 차단한다 (RPL-457 R1)", () => {
+  clearReceipts();
+  assert.equal(denied(`gh api "repos/$REPO/pulls/1/merge" -iXPUT`), true);
+  assert.equal(denied(`gh api "repos/$REPO/pulls/1/merge" --silent -iXPUT`), true);
+  assert.equal(denied(`gh api -iX PUT "repos/$REPO/pulls/1/merge"`), true);
+  assert.equal(denied(`gh api -iXPUT repos/${REPO}/pulls/${PR}/merge`), true);
+  assert.equal(denied(`gh api -iX PUT repos/${REPO}/pulls/${PR}/merge`), true);
+  assert.equal(denied(`gh api -iXPUT repos/${REPO}/pulls/${PR}/merge -f sha=${SHA}`), true);
+});
+
+t("묶음 짧은 플래그 안의 본문 플래그(-ifbody=x)는 POST 가 될 수 있어 차단한다 (RPL-457 R1)", () => {
+  clearReceipts();
+  assert.equal(denied(`gh api "repos/$REPO/issues/1/comments" -ifbody=x`), true);
+  assert.equal(denied(`gh api -ifbody=x repos/${REPO}/issues/1/comments`), true);
+});
+
+t("단독 -i 와 값을 받는 짧은 플래그(-X·-f·-H 붙은 형태)는 변수 GET 을 막지 않는다 (RPL-457 R1)", () => {
+  clearReceipts();
+  assert.equal(hook(`gh api -i "repos/$REPO/pulls/$N"`), null);
+  assert.equal(hook(`gh api -X GET -i "repos/$REPO/pulls/$N" --jq .head.sha`), null);
+  assert.equal(hook(`gh api -XGET "repos/$REPO/pulls/$N"`), null);
+});
+
+t("-R 로 다른 저장소를 붙인 병합은 그 저장소 기준으로 영수증을 확인한다 (RPL-457 R1)", () => {
+  clearReceipts(); putReceipt();
+  // 영수증은 REPO 에만 있다. -Rother/repo 로 대상을 바꾸면 영수증이 없어 차단해야 한다.
+  assert.equal(denied(`gh api -Rother/repo -X PUT repos/{owner}/{repo}/pulls/${PR}/merge -f sha=${SHA}`), true);
+});
+
 t("메서드 없이 본문 플래그만 쓴 변수 경로(암묵 POST)는 차단한다 (RPL-457)", () => {
   clearReceipts();
   assert.equal(denied(`gh api "repos/$REPO/pulls/$N" -f title=x`), true);

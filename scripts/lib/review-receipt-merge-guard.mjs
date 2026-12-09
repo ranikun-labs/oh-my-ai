@@ -148,6 +148,10 @@ function resolveRepo(explicit, ctx) {
 //  - 엔드포인트가 graphql 이 아니다. 변수 엔드포인트는 repos/ 로 시작하고 .. · % · \ · 치환이 없어야 한다.
 //  - 메서드 변경 헤더(X-HTTP-Method-Override 등)가 없다. --input 은 본문을 외부에서 읽으므로 판정 밖이다.
 //  - 변수는 큰따옴표 안의 값으로만 나온다(경로·본문 필드 값). 비인용 변수, 플래그·메서드·헤더 위치 변수, $(...)·백틱은 차단한다.
+// RPL-457 R1: gh(pflag)는 짧은 플래그를 묶어 읽는다(-iXPUT = -i -X PUT, -ifbody=x = -i -f body=x).
+// 두 번째 글자가 값을 받는 짧은 플래그(X f F H p q t R)가 아니면서 길이 3 이상인 단일 대시 토큰은 묶음이다.
+// 묶음 안의 메서드·본문 플래그를 정확히 풀 수 없으므로 판정 불가로 보고 차단한다(fail-closed).
+const isBundledShort = (t) => /^-[^-]/.test(t) && t.length >= 3 && !/^-[XfFHpqtR]/.test(t);
 const READONLY_HEADER_RE = /method|override/i;
 const VAR_ENDPOINT_PREFIX_RE = /^(?:https?:\/\/[^/]+\/)?\/?repos\/$/;
 const varInDoubleQuotesOnly = (tok) => tok.dyn && !tok.udyn && !tok.v.includes("$SUB") && !tok.v.includes("`");
@@ -160,6 +164,7 @@ function isProvenReadOnlyApi(args) {
     const tok = args[i];
     const t = tok.v;
     if (tok.dyn && t.startsWith("-")) return false; // 플래그 자체가 변수면 무엇을 켜는지 알 수 없다.
+    if (isBundledShort(t)) return false; // 묶음 플래그(-iXPUT 등)는 안의 메서드·본문을 풀 수 없다.
     if (t === "-X" || t === "--method") {
       const m = args[++i];
       if (!m || m.dyn) return false;
@@ -221,6 +226,8 @@ function analyzeApi(args, ctx) {
   const fields = [];
   for (let i = 0; i < args.length; i++) {
     const t = args[i].v;
+    // RPL-457 R1: 묶음 플래그(-iXPUT 등)는 안에 숨은 메서드·본문을 풀 수 없으므로 판정 불가로 차단한다.
+    if (isBundledShort(t)) return block("짧은 플래그 묶음(예: -iXPUT)은 메서드를 확정할 수 없어 차단합니다");
     const mX = /^-X=?(.+)$/.exec(t);
     if (t === "-X" || t === "--method") { method = args[++i]?.v ?? ""; methodCount++; continue; }
     if (mX) { method = mX[1]; methodCount++; continue; }
@@ -234,6 +241,8 @@ function analyzeApi(args, ctx) {
     if (t.startsWith("--input=")) { hasInput = true; continue; }
     if (t === "-R" || t === "--repo") { explicitRepo = args[++i]?.v ?? null; continue; }
     if (t.startsWith("--repo=")) { explicitRepo = t.slice("--repo=".length); continue; }
+    // RPL-457 R1: -Rowner/repo 처럼 붙은 형태도 대상 저장소로 읽는다(무시하면 다른 repo 의 병합을 놓친다).
+    if (/^-R./.test(t)) { explicitRepo = t.slice(2).replace(/^=/, ""); continue; }
     if (API_VALUE_FLAGS.has(t)) { i++; continue; }
     if (!t.startsWith("-") && endpoint === null) endpoint = t;
   }
