@@ -61,7 +61,7 @@ export function extractReceiptFromBody(body) {
   if (typeof body !== "string" || !body.includes(MARKER_KEYWORD)) return null;
   // 마커는 정확히 한 번, 키워드도 그 마커 안에서만 한 번 나와야 한다(변형 마커·중복 마커는 모호하므로 거부).
   if (body.split(REMOTE_MARKER).length !== 2 || body.split(MARKER_KEYWORD).length !== 2) {
-    return { error: "영수증 마커는 한 코멘트에 정확히 한 번 있어야 합니다" };
+    return { error: "검수 기록 마커는 한 코멘트에 정확히 한 번 있어야 합니다" };
   }
   const after = body.slice(body.indexOf(REMOTE_MARKER) + REMOTE_MARKER.length);
   const blocks = [...after.matchAll(FENCE_RE)];
@@ -70,9 +70,9 @@ export function extractReceiptFromBody(body) {
   try {
     value = JSON.parse(blocks[0][1]);
   } catch {
-    return { error: "영수증 JSON이 깨졌습니다" };
+    return { error: "검수 기록 JSON이 깨졌습니다" };
   }
-  if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "영수증 JSON이 객체가 아닙니다" };
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "검수 기록 JSON이 객체가 아닙니다" };
   return { receipt: value };
 }
 
@@ -139,7 +139,7 @@ export function verifyRemoteReviewReceipts({ comments, repo, pr, headSha, change
   try {
     return verifyInner({ comments, repo, pr, headSha, changedFiles, policy, trustedLogins });
   } catch (e) {
-    return fail(RECEIPT_REASON.invalid, `영수증 검증 중 예상하지 못한 입력 오류가 났습니다: ${e.message}`);
+    return fail(RECEIPT_REASON.invalid, `검수 기록 검증 중 예상하지 못한 입력 오류가 났습니다: ${e.message}`);
   }
 }
 
@@ -148,7 +148,7 @@ export const REMOTE_TRUST_MISSING = "review_receipt_trust_missing";
 
 function verifyInner({ comments, repo, pr, headSha, changedFiles, policy, trustedLogins }) {
   if (!Array.isArray(trustedLogins) || trustedLogins.length === 0 || !trustedLogins.every((l) => typeof l === "string" && l.length > 0)) {
-    return { ok: false, stopped_reason: REMOTE_TRUST_MISSING, message: "신뢰 작성자 목록(trustedLogins)이 없거나 비어 있습니다. 영수증 작성자를 확인할 수 없어 거부합니다" };
+    return { ok: false, stopped_reason: REMOTE_TRUST_MISSING, message: "신뢰 작성자 목록(trustedLogins)이 없거나 비어 있습니다. 검수 기록 작성자를 확인할 수 없어 거부합니다" };
   }
   const trusted = new Set(trustedLogins);
   if (!isValidRepo(repo)) return fail(RECEIPT_REASON.invalid, "repo 형식이 맞지 않습니다");
@@ -173,21 +173,21 @@ function verifyInner({ comments, repo, pr, headSha, changedFiles, policy, truste
     const body = c.body ?? "";
     if (!body.includes(MARKER_KEYWORD)) continue;
     if (c.updated_at !== c.created_at) {
-      return fail(RECEIPT_REASON.invalid, `수정된 영수증 코멘트는 거부합니다(id ${key}). 영수증은 수정하지 말고 새로 기록하세요`);
+      return fail(RECEIPT_REASON.invalid, `수정된 검수 기록 코멘트는 거부합니다(id ${key}). 검수 기록은 수정하지 말고 새로 기록하세요`);
     }
     const extracted = extractReceiptFromBody(body);
-    if (!extracted || extracted.error) return fail(RECEIPT_REASON.invalid, `${extracted?.error ?? "영수증 추출 실패"}(id ${key})`);
+    if (!extracted || extracted.error) return fail(RECEIPT_REASON.invalid, `${extracted?.error ?? "검수 기록 추출 실패"}(id ${key})`);
     found.push({ key, at: Date.parse(c.created_at), receipt: extracted.receipt });
   }
   if (found.length === 0) {
-    return fail(RECEIPT_REASON.missing, `검수 영수증이 없습니다(PR #${pr}, HEAD ${headSha.slice(0, 12)}). 독립 검수 영수증을 PR 코멘트로 남기세요`);
+    return fail(RECEIPT_REASON.missing, `검수 기록이 없습니다(PR #${pr}, HEAD ${headSha.slice(0, 12)}). 독립 검수 기록을 PR 코멘트로 남기세요`);
   }
 
   // 2. 시각 순 정렬. 같은 시각의 영수증은 순서를 정할 수 없으므로 거부한다.
   found.sort((a, b) => a.at - b.at || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   for (let i = 1; i < found.length; i++) {
     if (found[i].at === found[i - 1].at) {
-      return fail(RECEIPT_REASON.invalid, "같은 시각에 남긴 영수증 두 개는 순서를 정할 수 없습니다");
+      return fail(RECEIPT_REASON.invalid, "같은 시각에 남긴 검수 기록 두 개는 순서를 정할 수 없습니다");
     }
   }
 
@@ -196,17 +196,17 @@ function verifyInner({ comments, repo, pr, headSha, changedFiles, policy, truste
   for (let i = 0; i < found.length; i++) {
     const r = found[i].receipt;
     const shape = receiptShapeProblem(r);
-    if (shape) return fail(RECEIPT_REASON.invalid, `영수증 형식 오류: ${shape}`);
+    if (shape) return fail(RECEIPT_REASON.invalid, `검수 기록 형식 오류: ${shape}`);
     if (r.repo !== repo || r.pr !== pr) {
-      return fail(RECEIPT_REASON.mismatch, `영수증 대상 불일치: ${r.repo}#${r.pr} / 요청 ${repo}#${pr}`);
+      return fail(RECEIPT_REASON.mismatch, `검수 기록 대상 불일치: ${r.repo}#${r.pr} / 요청 ${repo}#${pr}`);
     }
     const expectedPrev = i === 0 ? null : receiptChainHash(chain[i - 1]);
     if (r.prev_hash !== expectedPrev) {
       return fail(
         RECEIPT_REASON.invalid,
         i === 0
-          ? "첫 영수증의 prev_hash는 null이어야 합니다"
-          : `영수증 사슬이 끊겼습니다(${i + 1}번째 항목의 prev_hash 불일치: 중간 삭제 또는 변조 의심)`,
+          ? "첫 검수 기록의 prev_hash는 null이어야 합니다"
+          : `검수 기록 사슬이 끊겼습니다(${i + 1}번째 항목의 prev_hash 불일치: 중간 삭제 또는 변조 의심)`,
       );
     }
     chain.push(r);
@@ -217,7 +217,7 @@ function verifyInner({ comments, repo, pr, headSha, changedFiles, policy, truste
   if (last.head_sha !== headSha) {
     return fail(
       RECEIPT_REASON.mismatch,
-      `마지막 영수증의 검수 HEAD(${last.head_sha.slice(0, 12)})가 현재 HEAD(${headSha.slice(0, 12)})와 다릅니다. 현재 HEAD에 대해 다시 기록하세요`,
+      `마지막 검수 기록의 검수 HEAD(${last.head_sha.slice(0, 12)})가 현재 HEAD(${headSha.slice(0, 12)})와 다릅니다. 현재 HEAD에 대해 다시 기록하세요`,
     );
   }
 
@@ -226,7 +226,7 @@ function verifyInner({ comments, repo, pr, headSha, changedFiles, policy, truste
   if (!floor.ok) return fail(floor.reason, floor.message);
   const fulls = chain.filter((r) => r.review_kind !== "delta");
   if (fulls.length === 0) {
-    return fail(RECEIPT_REASON.insufficient, "기준 full 영수증이 없습니다. 이 PR의 full 검수 영수증이 먼저 있어야 합니다");
+    return fail(RECEIPT_REASON.insufficient, "기준 full 검수 기록이 없습니다. 이 PR의 full 검수 기록이 먼저 있어야 합니다");
   }
   const prGrade = maxGrade(fulls);
   const gradesToCheck = [prGrade, ...(last.review_kind === "delta" ? [last.delta_grade] : [])];
@@ -234,7 +234,7 @@ function verifyInner({ comments, repo, pr, headSha, changedFiles, policy, truste
   if (below !== undefined) {
     return fail(
       RECEIPT_REASON.insufficient,
-      `영수증 등급 ${below}이 하한 ${floor.grade}보다 낮습니다(${floor.why}). 하한 이상 등급으로 다시 검수하세요`,
+      `검수 기록 등급 ${below}이 하한 ${floor.grade}보다 낮습니다(${floor.why}). 하한 이상 등급으로 다시 검수하세요`,
     );
   }
 
@@ -246,5 +246,5 @@ function verifyInner({ comments, repo, pr, headSha, changedFiles, policy, truste
   };
   const verdict = checkReceipt(last, { repo, pr, sha: headSha }, policy, null, ctx, { skipReviewerPolicy: true });
   if (!verdict.ok) return fail(verdict.reason, verdict.message);
-  return result(true, null, `PR #${pr} 영수증 ${chain.length}건의 사슬과 HEAD ${headSha.slice(0, 12)} 판정이 통과했습니다(하한 ${floor.grade})`);
+  return result(true, null, `PR #${pr} 검수 기록 ${chain.length}건의 사슬과 HEAD ${headSha.slice(0, 12)} 판정이 통과했습니다(하한 ${floor.grade})`);
 }

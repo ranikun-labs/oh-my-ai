@@ -429,7 +429,7 @@ function denyOutput(reason) {
     hookSpecificOutput: {
       hookEventName: "PreToolUse",
       permissionDecision: "deny",
-      permissionDecisionReason: `[RPL-366] 병합 차단: ${reason}\n병합 전에 등급에 맞는 독립 검수를 받고 \`node scripts/review-receipt.mjs record ...\`로 영수증을 남기세요.`,
+      permissionDecisionReason: `[RPL-366] 병합 차단: ${reason}\n병합 전에 등급에 맞는 독립 검수를 받고 \`node scripts/review-receipt.mjs record ...\`로 검수 기록을 남기세요.`,
     },
   };
 }
@@ -457,7 +457,7 @@ export function evaluateMergeReceiptGuard(hookInput, env = process.env) {
     return null;
   } catch {
     // fail-closed: 병합 신호가 보이는데 판정이 실패했으면 차단한다.
-    if (SIGNAL_RE.test(command)) return denyOutput("검수 영수증 판정 중 오류가 나서 병합을 막았습니다");
+    if (SIGNAL_RE.test(command)) return denyOutput("검수 기록 판정 중 오류가 나서 병합을 막았습니다");
     return null;
   }
 }
