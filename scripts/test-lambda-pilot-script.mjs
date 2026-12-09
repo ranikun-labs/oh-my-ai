@@ -22,6 +22,8 @@ const ACCOUNT = "123456789012"; // 시험용 예시 계정 ID
 const TOKEN = "TESTTOKEN-existing-0123456789abcdef";
 const NEW_TOKEN = "TESTTOKEN-new-fedcba9876543210";
 const EMAIL = "pilot-alert@example.invalid";
+// RPL-459: deploy는 함수 Description에 src=<git HEAD>를 남기고 배포 후 그 값을 확인한다. 가짜 aws가 같은 값을 돌려준다.
+const HEAD_SHA = spawnSync("git", ["-C", path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
 
 // 가짜 aws. 호출 줄을 기록하고, 상태는 $FAKE_STATE 아래 표식 파일로 흉내 낸다.
 // 주의: 이 문자열은 JS 템플릿이므로 중괄호와 백틱을 쓰지 않는다.
@@ -54,6 +56,10 @@ for a in "$@"; do
   if [ "$prev" = "--budget-name" ]; then BN="$a"; fi
   prev="$a"
 done
+store_desc() {
+  prev=""
+  for a in "$@"; do if [ "$prev" = "--description" ]; then printf '%s' "$a" > "$S/desc"; fi; prev="$a"; done
+}
 fn_exists() {
   if [ -n "$FAKE_FN_REGION" ] && [ "$REG" != "$FAKE_FN_REGION" ]; then return 1; fi
   if [ -f "$S/fn_deleted" ]; then return 1; fi
@@ -100,14 +106,15 @@ case "$SVC" in
           *Environment.Variables.REMOTE_HARNESS_ALLOWED_HOSTS*) echo "$FAKE_HOSTS" ;;
           *Environment.Variables.OHMYAI_GITHUB_TOKEN*) echo "$FAKE_GH_TOKEN" ;;
           *FunctionArn*) echo "arn:aws:lambda:ap-northeast-2:123456789012:function:$NAME" ;;
+          *Description*) if [ -f "$S/desc" ]; then cat "$S/desc"; else echo "$FAKE_DESC"; fi ;;
           *--query*) echo "Active Successful nodejs22.x arm64 256 10 src/lambda.handler" ;;
           *) echo '{"Environment":{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"'"$FAKE_TOKEN"'"}}}' ;;
         esac ;;
       create-function)
-        touch "$S/fn"
+        touch "$S/fn"; store_desc "$@"
         echo '{"Environment":{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"'"$FAKE_NEW_TOKEN"'"}}}' ;;
       update-function-code|update-function-configuration)
-        echo '{"Environment":{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"'"$FAKE_NEW_TOKEN"'"}}}' ;;
+        store_desc "$@"; echo '{"Environment":{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"'"$FAKE_NEW_TOKEN"'"}}}' ;;
       list-tags)
         case "$*" in
           *Tags.ManagedBy*) echo "$FAKE_TAG_MANAGED" ;;
@@ -116,7 +123,7 @@ case "$SVC" in
       put-function-concurrency)
         for last in "$@"; do :; done
         echo "$last" > "$S/conc" ;;
-      get-function-concurrency) if [ -f "$S/conc" ]; then cat "$S/conc"; else echo None; fi ;;
+      get-function-concurrency) if [ -f "$S/conc" ]; then cat "$S/conc"; elif fn_exists; then echo 2; else echo None; fi ;;
       wait) : ;;
       get-function-url-config)
         if [ ! -f "$S/url" ]; then fail ResourceNotFoundException; fi
@@ -206,6 +213,7 @@ function run(ctx, args, { account = ACCOUNT, fnExists = 0, stdin = "", extraEnv 
     FAKE_ERROR_ON: "",
     FAKE_ERROR_TEXT: "",
     FAKE_FAIL_CMD: "",
+    FAKE_DESC: `src=${HEAD_SHA}`,
     FAKE_NO_DELETE: "0",
     FAKE_CFN_STACK: "",
     LAMBDA_PILOT_SKIP_SMOKE: "1",
