@@ -47,6 +47,8 @@ metadata:
 
 대화 규칙(쉬운 말 보고·결정은 질문 박스·티켓 먼저 제안)과 보고 부품(결론 줄·상태 표·링크 형식·티켓 카드)의 정본은 `docs/harness/communication-spec.md`(소통 규격)다. 이 Skill은 F1 보고 계약을 소유하고, 대화 규칙은 링크로만 따른다. Owner 결정은 아래 🔴 줄에 적고, 같은 결정을 소통 규격의 질문 박스로 묻는다.
 
+상세 산출물의 정보 충실도(게시·인계 시 요약본 방지)는 `docs/harness/communication-spec.md` §8을 따른다.
+
 ## 일반 핵심정리와 정식 개발 F1의 구분
 
 공통 표현 원칙의 정본은 `instructions/harness.md`의 표현 원칙이다. 일반 응답에 적용하기 위해 이 Skill을 매번 추가 호출할 필요는 없다.

@@ -22,6 +22,7 @@ metadata:
 5. 채팅 응답의 기본 형식은 `engineering-communication-ko`의 "채팅 기본 F1 — 30초 안에 파악" 구조다(🔴 지금 정하실 것, 결정마다 1줄 → 🟡 다음 순서 표 → ⚪ 나중에 → 결정 개수 한 줄). 정식 여덟 절 보고서는 파일 보고나 "자세히" 요청에만 쓴다. 제목 아래 한 줄로 전체 목표 속 의미를 먼저 두고, 검증 근거는 표 안에 짧게 보존한다.
 
 6. 결론 줄·결정 질문 박스·티켓 요청 표 등 대화 부품은 `docs/harness/communication-spec.md`(소통 규격)를 따른다. 규칙을 이 Skill에 복사하지 않는다.
+7. 상세 산출물의 정보 충실도(F1 간결성과 별개)는 `docs/harness/communication-spec.md` §8을 따른다.
 
 ## 한계
 - advisory는 **구조 검사일 뿐**이다. 독자의 이해도·URL·SHA·테스트 결과의 진실성, 독립 검토, Native Runtime 증명은 검증하지 않는다.
