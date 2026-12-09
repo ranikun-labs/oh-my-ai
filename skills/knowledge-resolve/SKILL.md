@@ -24,7 +24,12 @@ ohmyai knowledge resolve --topic "인증 토큰" --repos shared-ai-architecture 
 ohmyai knowledge resolve --topic "배포" --offline --format text   # 네트워크 없이 로컬 기준
 ```
 
-- `--topic`: 공백·쉼표로 나눈 키워드 중 하나라도 id·경로·제목·범위(부분 일치)나 본문 소제목(H1~H3, 코드 펜스 제외)에 맞으면 올라온다. 소제목의 영문·숫자 키워드는 단어 경계에서만 맞는다(`resolve`는 `resolver`에 맞고, `auth`는 소제목 `Authority`에 안 맞는다).
+- `--topic`: 공백·쉼표로 나눈 키워드가 id·경로·제목·범위(부분 일치)나 본문 소제목(H1~H3, 코드 펜스 제외)에 맞는 개수로 판정한다.
+  - 키워드 1~2개: 하나 이상 맞으면 올라온다.
+  - 키워드 3개 이상: 올림 절반 이상이 맞아야 올라온다(예: 3개면 2개 이상, 4개면 2개 이상).
+  - 키워드 중 하나가 문서 id나 경로와 정확히 같으면(예: `ADR-0013`) 개수와 무관하게 올라온다. `uncertain` 문서도 개수 기준으로 조용히 빠지지 않는다.
+  - 소제목의 영문·숫자 키워드는 단어 경계에서만 맞는다(`resolve`는 `resolver`에 맞고, `auth`는 소제목 `Authority`에 안 맞는다).
+  - 질문 전체 문장 대신 핵심 키워드 1~2개나 ID로 검색한다. 긴 문장은 맞는 키워드 수 기준에 걸려 문서를 놓치기 쉽다.
 - 짧은 약어(`auth` 등)보다 구체 키워드(`authentication`·`authorization`)를 쓴다. 약어는 소제목에서 놓치기 쉽다.
 - 읽는 범위(순서대로 본다. 응답 스키마는 그대로다):
   1. 키워드가 응답의 `id`·`path`·`title`·`effective_scope`에 있으면 문서 전문을 읽는다.

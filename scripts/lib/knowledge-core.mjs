@@ -661,8 +661,10 @@ export function judgeRepo(repoId, docs, opts, keys) {
     if (!opts.types.includes(d.type)) continue;
     const matched = keys.length ? matchTopic(d, keys) : [];
     if (keys.length && matched.length === 0) continue;
-    if (keys.length && new Set(matched).size < minKeywordMatches(new Set(keys).size)) continue;
     const j = judge(d, byId, cyclic);
+    // 정확한 ID·경로 키워드는 임계값과 무관하게 포함한다(RPL-487). uncertain 은 단정하지 않는 판정이라 임계값 미달로 조용히 사라지면 안 된다.
+    const exact = keys.some(k => k === String(d.id).toLowerCase() || k === String(d.path).toLowerCase());
+    if (keys.length && !exact && j.eligibility !== "uncertain" && new Set(matched).size < minKeywordMatches(new Set(keys).size)) continue;
     const base = { repo: repoId, id: d.id, path: d.path, type: d.type, title: d.title ?? null, status: d.status, ...(d.status_raw !== undefined ? { status_raw: d.status_raw } : {}) };
     let eligibility = j.eligibility;
     let reason = j.reason;
