@@ -5,6 +5,7 @@
 // 원칙 (fail-closed)
 // - 알 수 없는 입력, 필수 필드 누락, 해석할 수 없는 시각은 모두 거절한다.
 // - 이 모듈은 승인을 만들지 않는다. ok:true는 "봉투 형식과 거절 규칙을 통과했다"는 뜻일 뿐이다.
+// - withinApprovedScope·withinDelegatedScope는 호출자의 주장이다. 권한 증명이 아니므로, 호출자가 넘긴 값을 그대로 믿는 한계가 있다.
 // - 중복 판정은 호출자가 seen을 관리한다. 이 함수는 seen을 바꾸지 않는다. 처리한 msg_id를 seen에 넣는 것은 호출자 몫이다.
 
 export const MESSAGE_TYPES = Object.freeze([
@@ -98,6 +99,8 @@ export function validateEnvelope(env, options) {
     return fail("invalid_field:reply_by");
   }
   if (!AUTHORITY_CLASSES.includes(env.authority_class)) return fail("unknown_authority_class");
+  // decision_notice는 위임 결정이므로 decision 등급이어야 한다(RPL-466 F4).
+  if (env.type === "decision_notice" && env.authority_class !== "decision") return fail("type_class_mismatch");
 
   // 받는 세션은 이 세션이어야 한다. 자기 자신에게 보낸 메시지도 거절한다.
   if (env.to !== options.self) return fail("wrong_recipient");
@@ -140,7 +143,8 @@ export function validateEnvelope(env, options) {
 // 교착 판정: reply_by가 지났으면 대기를 끝내고 상위 세션 또는 Owner에게 올린다.
 // 반환값은 판정만 한다. 실제 상승 전송은 호출자가 한다(이 모듈은 I/O 없음).
 export function checkDeadlock(env, now) {
-  if (env && env.reply_by === null) return { escalate: false, reason: "no_reply_expected" };
+  // 답이 필요 없는 유형의 null만 교착 대상이 아니다. 답을 기다리는 유형의 null은 상위 보고로 올린다(RPL-466 F5).
+  if (env && NO_REPLY_TYPES.includes(env.type) && env.reply_by === null) return { escalate: false, reason: "no_reply_expected" };
   const nowMs = toMillis(now);
   const replyBy = toMillis(env && env.reply_by);
   if (!Number.isFinite(nowMs) || !Number.isFinite(replyBy)) {
