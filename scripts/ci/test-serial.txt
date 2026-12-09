@@ -5,4 +5,3 @@ test-install-fixtures.sh  # 원본(REPO) 작업 트리의 diff와 untracked 파�
 test-work-start-fixtures.sh  # 원본(REPO)에서 work-start 엔트리를 실행해 REPO/.oh-my-ai/work-start 를 만든다(gitignore 대상, 정리 후 삭제). 원본 작업 트리를 쓰므로 레인에 둔다.
 test-completion-notify-fixtures.sh  # 원본(REPO)에서 make install-* 를 실행하고 원본 git status 전후를 비교한다. 다른 테스트의 원본 쓰기가 섞이면 비교가 깨진다.
 test-one-command-install-fixtures.sh  # 원본(REPO) 작업 트리를 임시 복제본으로 복사한다. 원본 파일이 복사 도중 바뀌면 불일치가 나므로 레인에 둔다.
-test-git-work-preflight-fixtures.sh  # RPL-472 CI 실패(jira-association-conflicted-ancestor 가 CONFLICTED 대신 NOT_VERIFIABLE)의 원인을 로그로 확정하지 못했다. 확신이 없어 보수적으로 레인에 둔다.
