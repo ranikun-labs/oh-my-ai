@@ -3,7 +3,9 @@ name: Lambda package digest
 # RPL-459: Lambda 패키지를 같은 커밋에서 두 번 빌드해 sha256이 같은지(재현성) 확인하고, digest를 job summary에 남긴다.
 # - 배포 권한이 없다: permissions는 contents read 하나, environment·id-token·secrets 참조 없음. AWS를 부르지 않는다.
 # - 필수 체크가 아니다(정보용). 배포 단계는 이 digest를 아직 읽지 않는다.
-# - 빌드 로직은 server/deploy/build-package.sh 하나만 쓴다.
+# - 빌드 로직은 scripts/deploy/build-package.sh 하나만 쓴다.
+# - 이 파일과 빌드 스크립트는 배포 workflow(remote-harness-lambda-deploy.yml)의 push 경로(server/**, contracts/**,
+#   scripts/lib/**)와 겹치지 않는 scripts/deploy/ 아래에 둔다. 겹치면 병합 시 운영 배포가 자동 실행된다.
 
 on:
   pull_request:
@@ -11,6 +13,7 @@ on:
       - "server/**"
       - "contracts/**"
       - "scripts/lib/**"
+      - "scripts/deploy/**"
       - ".github/workflows/lambda-package-digest.yml"
 
 permissions:
@@ -25,6 +28,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          # PR HEAD를 명시한다. 기본 checkout은 병합 가상 커밋을 쓰므로 summary의 head가 PR HEAD와 달라진다.
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
 
       - name: Setup Node 22
@@ -34,12 +39,12 @@ jobs:
 
       - name: Build package (first)
         run: |
-          bash server/deploy/build-package.sh --smoke --out "$RUNNER_TEMP/pkg-1/lambda-package.zip" > "$RUNNER_TEMP/build-1.txt"
+          bash scripts/deploy/build-package.sh --smoke --out "$RUNNER_TEMP/pkg-1/lambda-package.zip" > "$RUNNER_TEMP/build-1.txt"
           cat "$RUNNER_TEMP/build-1.txt"
 
       - name: Build package (second, same commit)
         run: |
-          bash server/deploy/build-package.sh --smoke --out "$RUNNER_TEMP/pkg-2/lambda-package.zip" > "$RUNNER_TEMP/build-2.txt"
+          bash scripts/deploy/build-package.sh --smoke --out "$RUNNER_TEMP/pkg-2/lambda-package.zip" > "$RUNNER_TEMP/build-2.txt"
           cat "$RUNNER_TEMP/build-2.txt"
 
       - name: Compare digests
