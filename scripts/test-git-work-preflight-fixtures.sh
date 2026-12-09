@@ -760,7 +760,9 @@ try {
       // Force optional locks on for this scenario so an inherited 0 cannot hide a regression.
       env: { ...process.env, ...globalFilterEnv, ...pathspecEnv, ...(scenario.id === "clean-index-refresh" ? { GIT_OPTIONAL_LOCKS: "1" } : {}), HOME: fakeHome, PATH: `${fakeBin}:${process.env.PATH}`, PREFLIGHT_SCENARIO: scenario.id, PREFLIGHT_REPO: repository, PREFLIGHT_GIT_COMMAND_LOG: commandLog, PREFLIGHT_SYSTEM_GIT: systemGit, PREFLIGHT_STATUS_AA: actualBothAdded, PREFLIGHT_STATUS_DD: actualBothDeleted, PREFLIGHT_CLEAN_REPO: cleanRepo },
     });
-    assert.equal(result.status, scenario.process_exit_code, `${scenario.id}: process exit code`);
+    // 진단 출력(동작 불변): 실패 메시지에만 exit 코드와 stdout/stderr를 붙인다. 조건·기대값은 그대로다.
+    const clip = (text) => String(text ?? "").slice(0, 4000);
+    assert.equal(result.status, scenario.process_exit_code, `${scenario.id}: process exit code (expected ${scenario.process_exit_code}, actual ${result.status}, signal ${result.signal})\n--- stdout (max 4000) ---\n${clip(result.stdout)}\n--- stderr (max 4000) ---\n${clip(result.stderr)}`);
     const report = parseReport(result.stdout);
     // This is a fixture repository, not evidence of any real Writer's custody.
     assert.equal(fs.readFileSync(dirtySourcePath, "utf8"), dirtySource, `${scenario.id}: original dirty content preserved`);
