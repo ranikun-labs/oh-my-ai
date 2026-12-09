@@ -416,8 +416,9 @@ function applySessionStartContext(runtime, output) {
 // 적용된 경우에만 안내 한 줄을 systemMessage에 붙인다.
 function appendAutoUpdateNote(output) {
   try {
-    const { applied, message } = runSessionStartAutoUpdate({ env: process.env });
-    if (applied) {
+    const { message } = runSessionStartAutoUpdate({ env: process.env });
+    // 갱신 결과와 설치 상태(진행 중·실패·불명확)를 모두 보여 준다. 빈 메시지면 아무것도 붙이지 않는다.
+    if (message) {
       output.systemMessage = [output.systemMessage, message].filter(Boolean).join("\n");
     }
   } catch {
