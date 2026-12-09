@@ -1,5 +1,6 @@
 // RPL-462: 세션 간 질의·응답 메시지 봉투(envelope) 검증. 순수 함수만 둔다. 파일·네트워크·시계 접근 없음(now는 호출자가 주입).
 // 정본: docs/harness/communication-spec.md §7.
+// Lambda 런타임이 쓰지 않는다. 런타임 소비가 생기면 scripts/lib로 올리고, 그 PR은 운영 배포 트리거에 해당한다.
 //
 // 원칙 (fail-closed)
 // - 알 수 없는 입력, 필수 필드 누락, 해석할 수 없는 시각은 모두 거절한다.
