@@ -1,6 +1,6 @@
 ---
 name: design
-description: UI·화면·UX 카피·장식 그래픽·모션 작업을 만들거나 검수할 때 쓴다. 제작(탐색→레퍼런스→대안→제작→실제 화면 관찰→개선)과 검수(design-system 규칙 등급·검증 방법으로 위반 판정) 두 모드를 가진다. Use for /design, $design, UI 화면 디자인, UX 카피 검수, 장식 그래픽, 모션 검수 requests. Do not use for backend API questions, general explanations of design terms, or code-only changes without a visual or copy decision.
+description: UI·화면·UX 카피·장식 그래픽·모션 작업을 만들거나 검수할 때 쓴다. 제작(탐색→레퍼런스→대안→제작→실제 화면 관찰→개선)과 검수(design-system 규칙 등급·검증 방법으로 위반 판정) 두 모드를 가진다. Use for /design, $design, UI 화면 디자인, 화면 카피 검수, UX 카피 검수, UX 문구 검수, 장식 그래픽, 모션 검수 requests. Do not use for backend API questions, general explanations of design terms, code review, PR review, document or typo fixes, or code-only changes without a visual or copy decision.
 metadata:
   source: born-here
   summary: UI·UX 카피·장식 그래픽·모션의 제작과 규칙 기반 검수를 한 진입점으로 묶는 디자인 플레이북
@@ -18,8 +18,9 @@ metadata:
           - 디자인 스킬
           - ui 화면 디자인
           - 화면 디자인
+          - 화면 카피 검수
           - ux 카피 검수
-          - 카피 검수
+          - ux 문구 검수
           - 장식 그래픽
           - 모션 검수
     use_when:
@@ -27,6 +28,7 @@ metadata:
     do_not_use_when:
       - 백엔드 API, 데이터 모델 질문
       - 디자인 용어의 일반 설명
+      - 코드 리뷰, PR 검수, 문서 교정(오탈자)
 ---
 
 # Design — 제작과 규칙 검수
@@ -40,7 +42,7 @@ metadata:
   - `docs/rules/README.md`: 규칙 목록, 등급(필수·권장·자유·비규범), 검증 방법(자동·수동·혼합). 읽는 순서와 충돌 우선순위도 여기를 따른다.
   - `docs/06-qa-checklist.md`: 검수 항목 44개, 항목 ID 기준.
   - 주제별 규칙: `docs/rules/ux-writing.md`, `docs/rules/decoration.md`, `docs/rules/motion.md`, `docs/rules/date-display.md`, `docs/rules/responsive-layout.md`, `docs/rules/wide-layout.md`, `docs/rules/save-outcome-and-next-action.md`.
-- design-system 저장소가 없거나 읽을 수 없으면 모든 판정을 `UNKNOWN`으로 두고 멈춘다. 기억이나 추측으로 판정하지 않는다.
+- 정본을 읽을 수 없으면 검수 판정은 모두 `UNKNOWN`으로 두고 멈추며, 제작 모드에는 이 멈춤을 적용하지 않고 규칙 준수 주장만 `UNKNOWN`으로 두고 탐색·대안을 계속한다. 기억이나 추측으로 판정하지 않는다.
 - 우선순위 상세는 design-system의 `docs/rules/README.md` "읽는 순서와 우선순위"를 따른다. 이 Skill에 다시 쓰지 않는다.
 
 ## 2. 모드 선택
@@ -97,10 +99,12 @@ metadata:
 - Claude: 설치된 경우에만 쓴다. 설치 여부를 확인하지 못하면 본문 절차만 적용한다.
 - Codex: 가용 여부 `UNKNOWN`. 본문 절차만 적용한다.
 - 플러그인이 없거나 호출이 실패하면 이 본문의 제작·검수 절차만 적용하고, 어떤 플러그인을 대신 썼다고 말하지 않는다.
+- 외부 도구가 전혀 없어도 본문 §3·§4 절차는 그대로 실행한다. 대체 경로와 가용성은 `references/tools.md`를 본다.
 
 ## 6. 참고 출처
 
 - 토스 apps-in-toss-harness `91231e8` (BSD-3): 작업 판단 방법만 참고했다. 토스 브랜드와 TDS는 이 Skill과 산출물에 쓰지 않는다.
+- 토스 원본과의 문장·판정 비교는 수행하지 않았다. 이 비교 결과는 `UNKNOWN`으로 남긴다.
 
 ## 7. references (필요할 때만 읽는다)
 
@@ -110,6 +114,8 @@ metadata:
 - `references/graphic.md`: 장식 그래픽·브랜드 그래픽 작업
 - `references/motion.md`: 모션·전환 작업
 - `references/media.md`: 미디어·영상 작업
+- `references/pilot-io.md`: Finance 그래픽 시범(RPL-445) 입출력 계약. 시범 작업일 때만 읽는다.
+- `references/tools.md`: 도구 가용성과 대체 경로. 외부 도구를 쓰기 전에만 읽는다.
 - `references/exploration-log.md`, `references/verdict-format.md`, `references/evidence.md`: 산출물을 쓸 때만
 
 ## 8. 경계

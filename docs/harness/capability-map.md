@@ -17,6 +17,15 @@
 | Media & Video | 정본 규칙 문서 없음(UNKNOWN) | 없음 확인 | 없음 | `design` `references/media.md` (판정 UNKNOWN 처리) | 없음 | 미디어 규칙이 정본에 생기면 `references/media.md`를 정본 경로로 교체 |
 | Quality & Validation | 라우팅 검사와 항목 ID 기반 판정 틀 존재. 실제 화면 검수 실행 근거는 없음 | oh-my-ai (`skills/design/evals/cases.json`), `ranikun-labs/design-system` (검사 스크립트) | 없음 | `design` 검수 모드, `references/verdict-format.md`, `references/evidence.md` | `make test-routing-fixtures`의 design 케이스(후보 매칭). 의미 행동(semantic behavior)과 실제 실행은 NOT_RUN | 검수 1건을 `evidence.md` 형식으로 끝까지 남겨 판정 근거가 재현되는지 확인 |
 
+### 교차 하위 영역: AI UX
+
+Product & UX Design 아래에 걸쳐 있는 하위 영역이다. 8개 영역 구조에는 넣지 않는다.
+
+- 현재 수준: 제품 AI 계약 승인 근거 없음(UNKNOWN). 실제 화면 검증 근거 없음.
+- 연결 영역: Content & UX Writing(AI 응답·안내 문구 규칙), Quality & Validation(검수 근거 형식).
+- 활용 Skill: `design` 제작·검수 모드. AI 전용 절차는 아직 없다.
+- 독립 영역 승격 조건: 제품 AI 계약이 승인되고 실제 화면 1개 이상에서 검증된 경우.
+
 ## 경계
 
 - oh-my-ai는 "언제·어떻게 쓸지"를 맡는다(라우팅, 절차, 검수 형식).

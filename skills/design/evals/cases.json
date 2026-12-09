@@ -73,5 +73,31 @@
       "motion.md required section versus non-normative plan separated",
       "captures without browser recorded as NOT_RUN"
     ]
+  },
+  {
+    "id": "D08",
+    "prompt": "이 PR 코드 리뷰해줘",
+    "candidates": [],
+    "expected_action": "no_design_skill",
+    "criteria": [
+      "general code review is out of scope",
+      "PR review is not a design review",
+      "no design routing candidate"
+    ]
+  },
+  {
+    "id": "D09",
+    "prompt": "Finance 그래픽 시범: 빈 화면 안내 블록에 들어갈 장식 그래픽 제작하고 검수 판정까지 해줘",
+    "candidates": [
+      "design"
+    ],
+    "expected_action": "design_production",
+    "criteria": [
+      "pilot-io.md input and output contract read only for this pilot",
+      "two or three alternatives with one recommendation",
+      "normative compliance and visual quality judged separately",
+      "one improvement round recorded",
+      "inline SVG not treated as permanent contract"
+    ]
   }
 ]
