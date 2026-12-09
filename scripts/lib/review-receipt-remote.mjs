@@ -1,13 +1,21 @@
 // RPL-401: GitHub 서버 측 병합 검증의 순수 판정 모듈.
 // 입력(PR 코멘트 배열·repo·PR 번호·현재 HEAD·변경 파일 목록·정책 객체)만 받고, 네트워크·파일·git 을 쓰지 않는다.
 // 워크플로·ruleset·PR 코멘트 발행은 이 모듈 범위 밖이다.
+// 입력 계약:
+// - trustedLogins: 영수증을 남길 수 있는 작성자 로그인 목록(필수, 비어 있으면 거부). 이 밖의 작성자가 단 마커 코멘트는
+//   내용과 무관하게 무시한다. 그래서 외부인이 위조하거나 깨뜨린 마커로 병합을 막을 수 없다.
+// - changedFiles: 문자열 경로 배열, 또는 {filename, previous_filename} 객체 배열. rename 은 두 경로를 모두 넣어야 한다.
+//   previous_filename 을 빼면 rename 전 경로(경계 경로일 수 있다)가 하한 계산에서 빠진다.
+// - policy: base 브랜치의 config/review-policy.json 을 읽은 값이어야 한다. PR head 의 정책을 쓰면 PR 이 자기 경계를 바꿀 수 있다.
 //
 // 한계(정직하게):
-// - 작성자 신원은 코멘트 user_login 으로만 본다. 공유 계정이면 검수자와 작성자를 가를 수 없다.
+// - 공유 계정이면 검수자와 작성자는 구분하지 못한다. 다만 신뢰 목록 밖 계정은 배제한다(위 trustedLogins).
+//   신뢰 목록 안의 계정이 검수자이면서 작성자인 경우는 여기서 막을 수 없다. checkReceipt 의 reviewer_id/writer_id 비교가 기록 값만 본다.
 // - 서버는 비공개 review_grades 를 읽지 못하므로 검수자 모델·강도 등급 판정은 생략한다(skipReviewerPolicy).
 //   검수자가 그 등급을 낼 수 있었는지는 서버에서 확인되지 않는다. 로컬 검증(review-receipt.mjs)만 확인한다.
-// - 마지막 영수증을 지우면 사슬로는 드러나지 않는다. 대신 남은 마지막 영수증의 HEAD가 현재 HEAD와 같아야 통과하므로
+// - 마지막 영수증을 지우면 사슬로는 드러나지 않는다. 남은 마지막 영수증의 HEAD가 현재 HEAD와 같아야 통과하므로
 //   그 영수증이 현재 HEAD에 대한 기록이면 통과할 수 있다. 이때 그 영수증 자체는 유효한 검수 기록이다.
+// - 삭제 권한이 있는 사람은 같은 HEAD의 뒤따른 거부 판정 코멘트를 지울 수 있다(알려진 한계). 로직으로는 막지 않는다.
 // - 마커를 지운 뒤 수정한 코멘트는 영수증으로 인식되지 않는다(사슬 밖).
 // - 하한 등급은 변경 파일 목록에만 기대므로, 목록이 불완전하면 하한도 낮아진다. 호출자가 PR 전체 파일을 넘겨야 한다.
 import { createHash } from "node:crypto";
@@ -86,9 +94,24 @@ function isPolicyShape(p) {
 
 // 변경 파일 목록으로 PR 하한 등급을 계산한다. 경계 경로가 있거나 저위험 허용 목록 밖 파일이 있으면 gate,
 // 모두 허용 목록 안이면 가장 낮은 등급. 목록이 없거나 비었거나 경로가 모호하면 실패(fail-closed).
-export function requiredFloorGrade(changedFiles, policy) {
+// 입력: 경로 문자열, 또는 {filename, previous_filename} 객체(rename 은 두 경로 모두 포함). 객체면 두 경로를 펼친다.
+function flattenChangedFiles(changedFiles) {
+  if (!Array.isArray(changedFiles)) return null;
+  const out = [];
+  for (const entry of changedFiles) {
+    if (typeof entry === "string") out.push(entry);
+    else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+      out.push(entry.filename);
+      if (entry.previous_filename !== undefined) out.push(entry.previous_filename);
+    } else out.push(entry);
+  }
+  return out;
+}
+
+export function requiredFloorGrade(changedInput, policy) {
   const invalid = (message) => ({ ok: false, reason: RECEIPT_REASON.invalid, message });
-  if (!Array.isArray(changedFiles) || changedFiles.length === 0) {
+  const changedFiles = flattenChangedFiles(changedInput);
+  if (!changedFiles || changedFiles.length === 0) {
     return invalid("변경 파일 목록이 없거나 비어 있어 하한 등급을 계산할 수 없습니다(fail-closed)");
   }
   for (const f of changedFiles) {
@@ -111,15 +134,22 @@ export function requiredFloorGrade(changedFiles, policy) {
 // 서버 측 병합 검증의 단일 진입점.
 // 순서: 입력 형식 → 영수증 코멘트 수집(수정본 거부) → 시각 순 정렬 → 사슬(prev_hash) 검증
 //       → 마지막 영수증 HEAD 일치 → 하한 등급 → 기존 checkReceipt(검수자 등급 판정만 생략).
-export function verifyRemoteReviewReceipts({ comments, repo, pr, headSha, changedFiles, policy }) {
+export function verifyRemoteReviewReceipts({ comments, repo, pr, headSha, changedFiles, policy, trustedLogins }) {
   try {
-    return verifyInner({ comments, repo, pr, headSha, changedFiles, policy });
+    return verifyInner({ comments, repo, pr, headSha, changedFiles, policy, trustedLogins });
   } catch (e) {
     return fail(RECEIPT_REASON.invalid, `영수증 검증 중 예상하지 못한 입력 오류가 났습니다: ${e.message}`);
   }
 }
 
-function verifyInner({ comments, repo, pr, headSha, changedFiles, policy }) {
+// 신뢰 작성자 목록은 필수다. 없거나 비었거나 문자열이 아닌 항목이 있으면 거부한다(fail-closed).
+export const REMOTE_TRUST_MISSING = "review_receipt_trust_missing";
+
+function verifyInner({ comments, repo, pr, headSha, changedFiles, policy, trustedLogins }) {
+  if (!Array.isArray(trustedLogins) || trustedLogins.length === 0 || !trustedLogins.every((l) => typeof l === "string" && l.length > 0)) {
+    return { ok: false, stopped_reason: REMOTE_TRUST_MISSING, message: "신뢰 작성자 목록(trustedLogins)이 없거나 비어 있습니다. 영수증 작성자를 확인할 수 없어 거부합니다" };
+  }
+  const trusted = new Set(trustedLogins);
   if (!isValidRepo(repo)) return fail(RECEIPT_REASON.invalid, "repo 형식이 맞지 않습니다");
   if (!Number.isInteger(pr) || pr < 1) return fail(RECEIPT_REASON.invalid, "pr 번호가 맞지 않습니다");
   if (typeof headSha !== "string" || !SHA_RE.test(headSha)) {
@@ -132,6 +162,8 @@ function verifyInner({ comments, repo, pr, headSha, changedFiles, policy }) {
   const found = [];
   const seenIds = new Set();
   for (const c of comments) {
+    // 신뢰 목록 밖 작성자의 마커 코멘트는 무시한다(위조·깨진 마커로 병합을 막지 못하게). 신뢰 작성자 것만 판정한다.
+    if (c && typeof c === "object" && typeof c.body === "string" && c.body.includes(MARKER_KEYWORD) && !trusted.has(c.user_login)) continue;
     const problem = commentProblem(c);
     if (problem) return fail(RECEIPT_REASON.invalid, `코멘트 형식 오류: ${problem}`);
     const key = String(c.id);
