@@ -54,7 +54,8 @@ case "$SVC:$SUB" in
     [ -f "$S/fn" ] || fail ResourceNotFoundException
     case "$ALL" in
       *FunctionArn*) echo "arn:aws:lambda:ap-northeast-2:$FAKE_ACCOUNT:function:$NAME" ;;
-      *Description*) if [ -f "$S/desc" ]; then cat "$S/desc"; else echo None; fi ;;
+      *Description*) if [ "$FAKE_DESC_READ_FAIL" = "1" ]; then echo "AccessDeniedException: injected" >&2; exit 254; fi
+        if [ -f "$S/desc" ]; then cat "$S/desc"; else echo None; fi ;;
       *Environment.Variables.REMOTE_HARNESS_PILOT_TOKEN*) echo "$FAKE_TOKEN" ;;
       *Environment.Variables.REMOTE_HARNESS_ALLOWED_HOSTS*) echo "$FAKE_HOSTS" ;;
       *Environment.Variables.OHMYAI_GITHUB_TOKEN*) echo None ;;
@@ -143,6 +144,7 @@ function run(ctx, args, extraEnv = {}) {
     FAKE_WRONG_DESC: "0",
     FAKE_CONC_READ_FAIL: "0",
     FAKE_STOP_ON_READ: "",
+    FAKE_DESC_READ_FAIL: "0",
     LAMBDA_PILOT_SKIP_SMOKE: "1",
     LAMBDA_PILOT_RETRY_SLEEP: "0",
     ...extraEnv,
@@ -357,7 +359,7 @@ test("(j) 쓰기 전 실패는 '아무것도 바꾸지 않았다', 쓰기 후 �
   assert.ok(!rPost.out.includes("아무것도 바꾸지 않았습니다"), `쓰기 후 실패에 '아무것도 바꾸지 않았다'가 나오면 안 된다:\n${rPost.out}`);
 });
 
-test("(k) workflow 동시성 그룹: stop은 push·deploy 그룹과 다르고, 나머지는 기존 그룹을 쓴다 (식을 실제로 평가)", () => {
+test("(k) workflow 동시성 그룹: stop·resume은 같은 제어 그룹, push·deploy·status는 다른 그룹 (이벤트×action 표로 고정)", () => {
   const wf = fs.readFileSync(WORKFLOW, "utf8");
   const m = wf.match(/^concurrency:\n\s+group: \$\{\{ (.+) \}\}\n\s+cancel-in-progress: false/m);
   assert.ok(m, "concurrency group 식이 없다(정적 분리 필요)");
@@ -365,14 +367,26 @@ test("(k) workflow 동시성 그룹: stop은 push·deploy 그룹과 다르고, �
     const js = m[1].replace(/github\.event_name/g, JSON.stringify(event)).replace(/inputs\.action/g, JSON.stringify(action));
     return Function(`"use strict"; return (${js});`)();
   };
-  const pushG = group("push", "");
-  const deployG = group("workflow_dispatch", "deploy");
-  const stopG = group("workflow_dispatch", "stop");
-  assert.notEqual(stopG, pushG, "stop이 push 그룹과 같으면 대기 중인 stop이 취소될 수 있다");
-  assert.notEqual(stopG, deployG);
-  assert.equal(deployG, pushG);
-  assert.equal(group("workflow_dispatch", "resume"), pushG);
-  assert.equal(group("workflow_dispatch", "status"), pushG);
-  assert.equal(stopG, "remote-harness-lambda-stop");
+  // 고정 표: 이벤트·action 조합 → 기대 그룹. 한쪽만 바뀌어도 실패한다.
+  const table = [
+    ["push", "", "remote-harness-lambda-pilot"],
+    ["workflow_dispatch", "deploy", "remote-harness-lambda-pilot"],
+    ["workflow_dispatch", "status", "remote-harness-lambda-pilot"],
+    ["workflow_dispatch", "stop", "remote-harness-lambda-control"],
+    ["workflow_dispatch", "resume", "remote-harness-lambda-control"],
+  ];
+  for (const [event, action, want] of table) {
+    assert.equal(group(event, action), want, `${event}/${action}`);
+  }
   assert.ok(/cancel-in-progress: false/.test(wf));
+});
+
+test("(j2) 쓰기 뒤 Description 읽기 실패: '아무것도 바꾸지 않았다'와 status 안내가 함께 나오면 안 된다", () => {
+  const ctx = setup();
+  seed(ctx, { conc: 2, desc: "src=" + "1".repeat(40) });
+  const r = run(ctx, deployArgs, { FAKE_DESC_READ_FAIL: "1" });
+  assert.notEqual(r.status, 0);
+  assert.ok(r.out.includes("status로 확인"), r.out);
+  assert.ok(!r.out.includes("아무것도 바꾸지 않았습니다"), `모순 문구:\n${r.out}`);
+  assert.ok(calls(ctx).some((x) => x.includes("update-function-configuration")), "쓰기 뒤 실패여야 한다");
 });

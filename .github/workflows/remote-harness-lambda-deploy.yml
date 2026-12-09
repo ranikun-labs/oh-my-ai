@@ -35,10 +35,11 @@ permissions:
   id-token: write
   contents: read
 
-# stop은 별도 그룹을 쓴다. 같은 그룹이면 대기 중인 stop이 새 push의 deploy에 밀려 취소·지연될 수 있다.
-# 동시에 돌아도 정지는 유지된다: deploy는 시작 전과 코드 갱신 직전·끝에서 동시 실행을 다시 읽고 0이면 중단하거나 0을 그대로 둔다.
+# stop과 resume은 같은 제어 그룹을 써서 순서가 뒤집히지 않게 한다(늦게 도는 resume이 방금 건 stop을 되돌리는 것을 막는다).
+# 제어 그룹 안에서 대기 중인 실행은 가장 최근 것으로 대체된다(최근 의도 우선). push·deploy·status는 기존 그룹이다.
+# deploy와 resume이 겹쳐도 deploy는 기존 함수에 양수 동시 실행을 쓰지 않는다. 정지는 deploy의 시작·업로드 직전·끝 재확인으로 지켜진다.
 concurrency:
-  group: ${{ (github.event_name == 'workflow_dispatch' && inputs.action == 'stop') && 'remote-harness-lambda-stop' || 'remote-harness-lambda-pilot' }}
+  group: ${{ (github.event_name == 'workflow_dispatch' && (inputs.action == 'stop' || inputs.action == 'resume')) && 'remote-harness-lambda-control' || 'remote-harness-lambda-pilot' }}
   cancel-in-progress: false
 
 jobs:

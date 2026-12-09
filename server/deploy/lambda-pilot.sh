@@ -177,7 +177,7 @@ aws_probe() {
     return 3
   fi
   cat "$err" >&2
-  die "AWS 조회가 실패했습니다 (찾을 수 없음이 아닌 오류). 권한·리전·네트워크를 확인하세요. 아무것도 바꾸지 않았습니다."
+  die_safe "AWS 조회가 실패했습니다 (찾을 수 없음이 아닌 오류). 권한·리전·네트워크를 확인하세요."
 }
 
 # 존재 확인: 0=있음, 1=없음. 그 밖의 오류는 aws_probe가 중단한다.
@@ -527,7 +527,7 @@ deploy_source_sha() {
 verify_deploy_sha() {
   local desc
   desc="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" \
-    --query Description --output text)" || die "함수 Description을 읽지 못했습니다."
+    --query Description --output text)" || die_safe "함수 Description을 읽지 못했습니다."
   if [ "$desc" = "None" ]; then desc=""; fi
   [ "$desc" = "src=$DEPLOY_SHA" ] || die_safe "배포 SHA 확인 실패: 함수 Description이 src=$DEPLOY_SHA 와 다르다 (실제: ${desc:-없음})."
   log "배포 SHA 확인 통과: src=$DEPLOY_SHA"
