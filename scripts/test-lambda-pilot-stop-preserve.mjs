@@ -63,6 +63,8 @@ case "$SVC:$SUB" in
   lambda:list-tags)
     case "$ALL" in *Tags.ManagedBy*) echo script ;; *) echo remote-harness-pilot ;; esac; exit 0 ;;
   lambda:get-function-concurrency)
+    n=$(cat "$S/reads" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$S/reads"
+    if [ -n "$FAKE_STOP_ON_READ" ] && [ "$FAKE_STOP_ON_READ" = "$n" ]; then echo 0 > "$S/conc"; fi
     if [ "$FAKE_CONC_READ_FAIL" = "1" ]; then echo "AccessDeniedException: injected" >&2; exit 254; fi
     if [ "$FAKE_CONC_READ_FAIL" = "2" ]; then echo "ResourceNotFoundException: injected" >&2; exit 254; fi
     if [ -f "$S/conc" ]; then cat "$S/conc"; else echo None; fi; exit 0 ;;
@@ -140,6 +142,7 @@ function run(ctx, args, extraEnv = {}) {
     FAKE_STOP_DURING: "0",
     FAKE_WRONG_DESC: "0",
     FAKE_CONC_READ_FAIL: "0",
+    FAKE_STOP_ON_READ: "",
     LAMBDA_PILOT_SKIP_SMOKE: "1",
     LAMBDA_PILOT_RETRY_SLEEP: "0",
     ...extraEnv,
@@ -325,4 +328,51 @@ exec "${realGit}" "$@"
   assert.ok(!/ archive --format=tar HEAD /.test(arch[0]), "archive가 HEAD 이름을 직접 쓰면 안 된다");
   const upd = calls(ctx).filter((x) => x.includes("update-function-configuration"));
   assert.ok(upd[0].includes(`--description src=${SHA}`));
+});
+
+test("(l) 코드 업로드 직전에 정지가 들어오면 업로드하지 않고 중단한다 (읽기 2번째에 정지 주입)", () => {
+  const ctx = setup();
+  seed(ctx, { conc: 2, desc: "src=" + "1".repeat(40) });
+  const r = run(ctx, deployArgs, { FAKE_STOP_ON_READ: "2" });
+  assert.notEqual(r.status, 0);
+  assert.ok(r.out.includes(STOP_MSG), r.out);
+  assert.equal(calls(ctx).filter((x) => /update-function-code|update-function-configuration/.test(x)).length, 0, "업로드 전에 멈춰야 한다");
+  assert.equal(concFile(ctx), "0");
+});
+
+test("(j) 쓰기 전 실패는 '아무것도 바꾸지 않았다', 쓰기 후 실패는 status 확인 문구를 낸다", () => {
+  const pre = setup();
+  seed(pre, { conc: 2, desc: "src=" + "1".repeat(40) });
+  const rPre = run(pre, deployArgs, { FAKE_CONC_READ_FAIL: "1" });
+  assert.notEqual(rPre.status, 0);
+  assert.ok(rPre.out.includes("아무것도 바꾸지 않았습니다"), rPre.out);
+  assert.ok(!rPre.out.includes("status로 확인"), rPre.out);
+
+  const post = setup();
+  seed(post, { conc: 2, desc: "src=" + "1".repeat(40) });
+  const rPost = run(post, deployArgs, { FAKE_WRONG_DESC: "1" });
+  assert.notEqual(rPost.status, 0);
+  assert.ok(rPost.out.includes("배포 SHA 확인 실패"), rPost.out);
+  assert.ok(rPost.out.includes("status로 확인"), rPost.out);
+  assert.ok(!rPost.out.includes("아무것도 바꾸지 않았습니다"), `쓰기 후 실패에 '아무것도 바꾸지 않았다'가 나오면 안 된다:\n${rPost.out}`);
+});
+
+test("(k) workflow 동시성 그룹: stop은 push·deploy 그룹과 다르고, 나머지는 기존 그룹을 쓴다 (식을 실제로 평가)", () => {
+  const wf = fs.readFileSync(WORKFLOW, "utf8");
+  const m = wf.match(/^concurrency:\n\s+group: \$\{\{ (.+) \}\}\n\s+cancel-in-progress: false/m);
+  assert.ok(m, "concurrency group 식이 없다(정적 분리 필요)");
+  const group = (event, action) => {
+    const js = m[1].replace(/github\.event_name/g, JSON.stringify(event)).replace(/inputs\.action/g, JSON.stringify(action));
+    return Function(`"use strict"; return (${js});`)();
+  };
+  const pushG = group("push", "");
+  const deployG = group("workflow_dispatch", "deploy");
+  const stopG = group("workflow_dispatch", "stop");
+  assert.notEqual(stopG, pushG, "stop이 push 그룹과 같으면 대기 중인 stop이 취소될 수 있다");
+  assert.notEqual(stopG, deployG);
+  assert.equal(deployG, pushG);
+  assert.equal(group("workflow_dispatch", "resume"), pushG);
+  assert.equal(group("workflow_dispatch", "status"), pushG);
+  assert.equal(stopG, "remote-harness-lambda-stop");
+  assert.ok(/cancel-in-progress: false/.test(wf));
 });

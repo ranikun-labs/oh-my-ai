@@ -67,6 +67,7 @@ GITHUB_TOKEN_VALUE=""   # 선택: knowledge_resolve 읽기 토큰(OHMYAI_GITHUB_
 CUR_HOSTS=""
 URL_HOST=""
 DEPLOY_SHA=""           # deploy가 패키지로 만드는 git HEAD 전체 SHA. 함수 Description "src=<SHA>"로 남긴다
+WROTE_ANY=0             # 1이면 이번 실행이 AWS에 쓰기를 시작했다. 실패 문구를 쓰기 전·후로 나누는 데 쓴다
 CREATED_LIST=""
 RETRY_SLEEP="${LAMBDA_PILOT_RETRY_SLEEP:-5}"
 
@@ -101,6 +102,13 @@ EOF
 log() { printf '%s\n' "$*" >&2; }
 warn() { printf '경고: %s\n' "$*" >&2; }
 die() { printf '중단: %s\n' "$*" >&2; exit 1; }
+# 쓰기 전 실패는 "아무것도 바꾸지 않았다"고, 쓰기 후 실패는 "이미 갱신됐을 수 있으니 status로 확인"하라고 안내한다.
+die_safe() {
+  if [ "$WROTE_ANY" -eq 0 ]; then
+    die "$1 아무것도 바꾸지 않았습니다."
+  fi
+  die "$1 코드·설정은 이미 갱신됐을 수 있다. status로 확인하라."
+}
 
 # 공개 저장소의 Actions 로그에 Function URL 호스트가 남지 않게, 호스트를 알게 된 즉시(로그보다 먼저)
 # 워크플로 명령 ::add-mask::를 stdout으로 낸다. workflow command는 stdout만 처리하므로 log()(stderr)를 쓰지 않는다.
@@ -487,14 +495,14 @@ read_concurrency() {
 read_concurrency_strict() {
   local v
   # 읽기 실패(권한·조절·네트워크·NotFound)는 여기서 끝낸다. resume 안내를 내면 안 된다(정지 상태의 일시 오류에서 사람이 정지를 풀 수 있다).
-  v="$(read_concurrency)" || die "동시 실행 값을 읽지 못했다(권한·네트워크 확인). resume하지 말 것. 아무것도 바꾸지 않았습니다."
+  v="$(read_concurrency)" || die_safe "동시 실행 값을 읽지 못했다(권한·네트워크 확인). resume하지 말 것."
   if [ "$v" = "None" ]; then
-    die "동시 실행이 설정돼 있지 않다. resume으로 설정한 뒤 다시 deploy하라. 아무것도 바꾸지 않았습니다."
+    die_safe "동시 실행이 설정돼 있지 않다. resume으로 설정한 뒤 다시 deploy하라."
   fi
   if [ -z "$v" ]; then
-    die "동시 실행 값을 읽지 못했다(빈 응답). resume하지 말 것. 아무것도 바꾸지 않았습니다."
+    die_safe "동시 실행 값을 읽지 못했다(빈 응답). resume하지 말 것."
   fi
-  [[ "$v" =~ ^[0-9]+$ ]] || die "동시 실행 값을 확인하지 못했습니다 (값: $v). 아무것도 바꾸지 않았습니다."
+  [[ "$v" =~ ^[0-9]+$ ]] || die_safe "동시 실행 값을 확인하지 못했습니다 (값: $v)."
   printf '%s' "$v"
 }
 
@@ -503,7 +511,7 @@ guard_not_stopped() {
   local conc
   conc="$(read_concurrency_strict)"
   if [ "$conc" = "0" ]; then
-    die "긴급 정지 중: deploy를 중단한다. resume을 명시적으로 실행한 뒤 다시 배포하라. 아무것도 바꾸지 않았습니다."
+    die_safe "긴급 정지 중: deploy를 중단한다. resume을 명시적으로 실행한 뒤 다시 배포하라."
   fi
 }
 
@@ -521,7 +529,7 @@ verify_deploy_sha() {
   desc="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" \
     --query Description --output text)" || die "함수 Description을 읽지 못했습니다."
   if [ "$desc" = "None" ]; then desc=""; fi
-  [ "$desc" = "src=$DEPLOY_SHA" ] || die "배포 SHA 확인 실패: 함수 Description이 src=$DEPLOY_SHA 와 다르다 (실제: ${desc:-없음})."
+  [ "$desc" = "src=$DEPLOY_SHA" ] || die_safe "배포 SHA 확인 실패: 함수 Description이 src=$DEPLOY_SHA 와 다르다 (실제: ${desc:-없음})."
   log "배포 SHA 확인 통과: src=$DEPLOY_SHA"
 }
 
@@ -632,6 +640,7 @@ cmd_deploy() {
   if function_exists; then guard_not_stopped; fi
   build_package
   smoke_check_package
+  WROTE_ANY=1   # 역할·로그 그룹 쓰기가 시작된다. 이후 실패 문구는 "갱신됐을 수 있다"를 쓴다.
   ensure_role
   ensure_log_group
 
@@ -651,6 +660,8 @@ cmd_deploy() {
   resolve_github_token "$exists"
   write_env_file "$cur_host"
   if [ "$exists" -eq 1 ]; then
+    # 코드 업로드 직전 한 번 더 확인한다. 시작 확인 뒤 정지가 들어온 경쟁 구간을 줄인다.
+    guard_not_stopped
     update_function
   else
     create_function
@@ -675,7 +686,7 @@ cmd_deploy() {
   local end_conc
   end_conc="$(read_concurrency_strict)"
   if [ "$end_conc" = "0" ]; then
-    die "배포 중 정지가 들어왔다. 동시 실행 0을 그대로 둔다 (deploy는 정지를 풀지 않는다). 새 코드는 올라갔다. 해제하려면 resume을 명시적으로 실행하라."
+    die_safe "배포 중 정지가 들어왔다. 동시 실행 0을 그대로 둔다 (deploy는 정지를 풀지 않는다). 해제하려면 resume을 명시적으로 실행하라."
   fi
   print_deploy_summary
 }

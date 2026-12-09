@@ -65,11 +65,12 @@ Actions 탭 → "Remote harness Lambda pilot deploy" → Run workflow(master) �
 |---|---|
 | `status` (기본) | 상태 조회. 변경 없음 |
 | `deploy` | 배포. 끝나면 토큰 없는 `POST /mcp`가 401인지, 동시 실행이 2인지 확인하고 아니면 실패한다 |
-| `stop` | 긴급 정지(동시 실행 0). 가장 빠른 길이다. 로컬 `lambda-pilot.sh stop`도 같다 |
+| `stop` | 긴급 정지(동시 실행 0). 별도 동시성 그룹(`remote-harness-lambda-stop`)을 써서 대기 중인 `deploy`에 밀려 취소되지 않는다. 러너 대기 시간은 있다. 가장 빨리 거는 길은 로컬 `lambda-pilot.sh stop`이다 |
 | `resume` | 정지 해제(동시 실행 2) |
 
 master에 `server/**`, `contracts/**`, `scripts/lib/**`, `config/knowledge-repos.json`, 이 workflow 파일 변경이 병합되면 `deploy`가 자동으로 실행된 뒤 같은 방식으로 검증한다(토큰 없는 `POST /mcp` 401, 동시 실행 2, 함수 Description의 SHA). 정지 중이면 deploy가 중단하고 summary에 사유를 남기며, job은 실패로 끝난다.
-`deploy`는 정지(`stop`) 상태를 풀지 않고, 정지 중이면 중단한다. 정지를 풀려면 `resume`을 쓴다.
+`deploy`는 정지(`stop`) 상태를 풀지 않고, 정지 중이면 중단한다. 정지를 풀려면 `resume`을 쓴다. `stop`과 `deploy`가 겹쳐도 정지는 유지된다: `deploy`는 시작·코드 업로드 직전·끝에서 동시 실행을 다시 읽고, 0이면 중단하거나 0을 그대로 둔다.
+정지 해제 뒤에는 `resume` 후 `deploy`를 다시 실행해 401·동시 실행 2·Description SHA를 검증한다.
 
 ### 토큰
 
