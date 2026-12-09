@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { DEFAULT_POLICY_PATH, RECEIPT_REASON, checkReceipt, loadReviewPolicy } from "./lib/review-receipt.mjs";
 import {
   REMOTE_MARKER,
+  REMOTE_TRUST_MISSING,
   canonicalJson,
   extractReceiptFromBody,
   receiptChainHash,
@@ -63,8 +64,13 @@ function toComments(receipts, { editedIndex = -1 } = {}) {
   }));
 }
 
+const TRUSTED = ["fake-bot"];
 const verify = (comments, o = {}) =>
-  verifyRemoteReviewReceipts({ comments, repo: REPO, pr: PR, headSha: H1, changedFiles: ["src/app.ts"], policy, ...o });
+  verifyRemoteReviewReceipts({ comments, repo: REPO, pr: PR, headSha: H1, changedFiles: ["src/app.ts"], policy, trustedLogins: TRUSTED, ...o });
+
+// 신뢰 밖 작성자(가짜 이름)의 코멘트 한 개를 만든다.
+const outsiderComment = (body, id = 900) => ({ id, user_login: "fake-outsider", created_at: at(40), updated_at: at(40), body });
+const markerBody = (r) => [REMOTE_MARKER, "", `${FENCE}json`, JSON.stringify(r, null, 2), FENCE, ""].join("\n");
 
 const expectFail = (res, reason) => {
   assert.equal(res.ok, false, `ok 이어야 하는데 실패: ${res.message}`);
@@ -194,6 +200,46 @@ t("기존 checkReceipt 기본 동작 불변: 옵션 없으면 검수자 등급 �
     checkReceipt(rc({ findings: { blocker: 1, major: 0, minor: 0 } }), expect, policy, null, null, { skipReviewerPolicy: true }).reason,
     RECEIPT_REASON.rejected,
   );
+});
+
+t("신뢰 경계: 외부인이 쓴 gate 영수증(위조)만 있으면 거부한다(missing)", () => {
+  const forged = outsiderComment(markerBody(chainOf([rc()])[0]));
+  expectFail(verify([forged]), RECEIPT_REASON.missing);
+});
+
+t("신뢰 경계: 외부인이 깨뜨린 마커 코멘트는 무시하고, 신뢰 작성자의 정상 사슬은 그대로 통과한다", () => {
+  const broken = outsiderComment(`${REMOTE_MARKER}\n${FENCE}json\n{깨짐\n${FENCE}`);
+  const res = verify([...toComments(chainOf([rc()])), broken]);
+  assert.equal(res.ok, true, res.message);
+});
+
+t("신뢰 경계: 외부인이 끼워 넣은 영수증은 사슬에 들어가지 않아 신뢰 작성자의 정상 판정을 막지 못한다", () => {
+  const forgedMiddle = outsiderComment(markerBody(rc({ head_sha: H3, grade: "low" })), 901);
+  const res = verify([...toComments(chainOf([rc()])), forgedMiddle]);
+  assert.equal(res.ok, true, res.message);
+});
+
+t("신뢰 경계: trustedLogins 가 없으면 거부한다(trust_missing)", () => {
+  const res = verify(toComments(chainOf([rc()])), { trustedLogins: undefined });
+  assert.equal(res.ok, false);
+  assert.equal(res.stopped_reason, REMOTE_TRUST_MISSING, res.message);
+});
+
+t("신뢰 경계: trustedLogins 가 빈 배열이면 거부한다(trust_missing)", () => {
+  const res = verify(toComments(chainOf([rc()])), { trustedLogins: [] });
+  assert.equal(res.ok, false);
+  assert.equal(res.stopped_reason, REMOTE_TRUST_MISSING, res.message);
+});
+
+t("rename: previous_filename 의 경계 경로가 하한에 들어가 low 영수증이 거부된다", () => {
+  const files = [{ filename: "docs/context/new.md", previous_filename: "scripts/lib/review-receipt.mjs" }];
+  expectFail(verify(toComments(chainOf([rc({ grade: "low" })])), { changedFiles: files }), RECEIPT_REASON.insufficient);
+});
+
+t("rename: 두 경로가 모두 저위험 허용 목록 안이면 low 영수증이 통과한다", () => {
+  const files = [{ filename: "docs/context/new.md", previous_filename: "docs/examples/old.md" }];
+  const res = verify(toComments(chainOf([rc({ grade: "low" })])), { changedFiles: files });
+  assert.equal(res.ok, true, res.message);
 });
 
 t("보조 함수: 정규 JSON은 키 순서와 무관하고 해시가 같다", () => {
