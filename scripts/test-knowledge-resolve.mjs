@@ -424,6 +424,42 @@ test("사용 오류 exit 2: --repos 목록 밖 id, 잘못된 --format, --types �
   assert.equal(cli(["resolve", "--offline", "extra-positional"]).code, 2);
 });
 
+// RPL-487: 다중 단어 topic 은 키워드 절반 이상(올림)이 맞는 문서만 남긴다. 한 단어만 맞는 무관 문서가 effective 에 섞이지 않게 한다.
+// 1·2단어 topic 은 기존처럼 한 단어 이상이면 남는다(2단어 재현율 회귀 방지, 의도된 한계).
+const TOPIC_FILES = {
+  "docs/adr/ADR-T1-notice.md": doc({ id: "ADR-T1", status: "accepted" }, "Local Notice Refresh"), // refresh 한 단어(제목)
+  "docs/adr/ADR-T2-deploy.md": doc({ id: "ADR-T2", status: "accepted" }, "Deployment Boundary") + "\n## Policy Boundary\n\n본문\n", // policy 한 단어(소제목)
+  "docs/adr/ADR-T3-shared.md": doc({ id: "ADR-T3", status: "accepted" }, "Shared Store Schema") + "\n## 9. Refresh Session Policy\n\n본문\n", // 세 단어 모두(소제목)
+  "docs/adr/ADR-P1-comms.md": doc({ id: "ADR-P1", status: "accepted", superseded_scope: "옛 범위", remaining_valid_scope: ["남은 auth 범위"] }, "Platform Comms"), // auth 가 남은 범위에 있는 partial
+  "docs/adr/ADR-P2-next.md": doc({ id: "ADR-P2", status: "accepted", supersedes: ["ADR-P1"] }, "Platform Comms Next"),
+  "docs/adr/ADR-P3-interim.md": doc({ id: "ADR-P3", status: "accepted" }, "Interim auth"), // auth 제목 effective
+};
+
+test("topic 다중 단어(RPL-487): 세 단어 중 한 단어만 맞는 무관 문서는 빠지고 세 단어 소제목 문서만 남는다", () => {
+  const root = path.join(base, "root-topic-min");
+  makeRepo(root, ID, TOPIC_FILES);
+  const run = t => resolveJson(["--root", root, "--repos", ID, "--topic", t]);
+  const ids = t => run(t).results.map(r => r.id).sort();
+
+  const three = run("Refresh Session Policy");
+  assert.deepEqual(ids("Refresh Session Policy"), ["ADR-T3"], "무관 문서(한 단어만 맞음)가 결과에 섞였다");
+  assert.deepEqual(three.results.find(r => r.id === "ADR-T3").matched.slice().sort(), ["policy", "refresh", "session"]);
+  assert.equal(three.excluded.length, 0, "매칭 안 된 문서가 excluded 에 들어갔다");
+});
+
+test("topic 2단어·1단어 기준선(RPL-487): 2단어는 기존대로 한 단어 이상, 1단어 결과는 변하지 않는다", () => {
+  const root = path.join(base, "root-topic-base");
+  makeRepo(root, ID, TOPIC_FILES);
+  const ids = t => resolveJson(["--root", root, "--repos", ID, "--topic", t]).results.map(r => r.id).sort();
+  assert.deepEqual(ids("Refresh Policy"), ["ADR-T1", "ADR-T2", "ADR-T3"], "2단어 재현율이 바뀌었다");
+  assert.deepEqual(ids("refresh"), ["ADR-T1", "ADR-T3"]);
+  // ADR-0015 기준선 형태: auth 가 남은 범위에만 있는 partial 은 계속 partial 로 나온다. 단어 경계 밖 Authority 는 맞지 않는다.
+  const auth = resolveJson(["--root", root, "--repos", ID, "--topic", "auth"]);
+  assert.deepEqual(auth.results.map(r => r.id).sort(), ["ADR-P1", "ADR-P3"]);
+  assert.equal(auth.results.find(r => r.id === "ADR-P1").eligibility, "partial");
+  assert.equal(auth.results.find(r => r.id === "ADR-P3").eligibility, "effective");
+});
+
 fs.rmSync(base, { recursive: true, force: true });
 if (failed) {
   console.log(`${failed} test(s) failed`);
