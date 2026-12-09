@@ -88,6 +88,7 @@ This file is generated from the shared oh-my-ai instruction source.
   - `adaptive-goal-closure` — F4 — 명시 전용
   - `senior` — 리스크 검토 — 명시 + AI 제안(개발 착수·위임 직전 Preflight만 바로 실행, 그 밖은 제안 후 승인 시 실행)
   - `f1` — 한국어 핵심정리·정식 개발 보고 — 명시 + AI 제안(승인된 오더면 바로)
+  - `knowledge-resolve` — 설계·계약 작업 전 또는 정본·유효·대체 문서 질문 시 `ohmyai knowledge resolve`로 현재 유효 문서 확인 — 자동(정본 질문은 grep 대신 먼저 호출)
   - Codex 정책: `dev-main-flow`는 2026-12-02 Owner 승인으로 `allow_implicit_invocation: false`(Codex 암묵 호출 금지, 긴 실행은 명시 호출만). `senior`·`f1`·`batch-report`도 `false`라 Codex에서 제안만 하고 암묵 호출하지 않는다.
   - AI가 스스로 호출한 자기 점검(senior Preflight 포함)은 독립 Review로 세지 않는다.
   - `work-start` — 신규 범위 수집(호환 경로) — 명시 전용
