@@ -63,7 +63,7 @@ export function parseCliArgs(argv) {
   if (!REVIEW_KINDS.includes(kind)) throw new Error(`--review-kind 는 ${REVIEW_KINDS.join("|")} 중 하나여야 합니다`);
   const deltaFields = {};
   if (kind === "delta") {
-    if (!SHA_RE.test(raw.base_sha ?? "")) throw new Error("delta 기록은 --base-sha <40자리 SHA>(이전 full 영수증의 SHA)가 필요합니다");
+    if (!SHA_RE.test(raw.base_sha ?? "")) throw new Error("delta 기록은 --base-sha <40자리 SHA>(이전 full 검수 기록의 SHA)가 필요합니다");
     if (!GRADE_ORDER.includes(raw.delta_grade)) throw new Error(`delta 기록은 --delta-grade <${GRADE_ORDER.join("|")}>가 필요합니다`);
     deltaFields.base_sha = raw.base_sha;
     deltaFields.delta_grade = raw.delta_grade;
@@ -136,7 +136,7 @@ async function main() {
     }
     const r = runVerify(opts);
     if (r.ok) {
-      console.log(`검수 영수증 확인 통과: PR #${opts.pr} HEAD ${opts.sha.slice(0, 12)}`);
+      console.log(`검수 기록 확인 통과: PR #${opts.pr} HEAD ${opts.sha.slice(0, 12)}`);
       process.exit(0);
     }
     console.log(`검수 기록 거부: ${r.stopped_reason} - ${r.message}`);

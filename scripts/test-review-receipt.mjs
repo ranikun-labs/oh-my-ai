@@ -687,7 +687,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   const r = await finishPr(prOpts, { ...f, env });
   assert.equal(r.merged, false);
   assert.equal(r.stopped_reason, "review_receipt_missing");
-  assert.equal(mergeCalls(f).length, 0, "영수증이 없으면 병합 API를 호출하지 않아야 한다");
+  assert.equal(mergeCalls(f).length, 0, "검수 기록이 없으면 병합 API를 호출하지 않아야 한다");
   assert.equal(exitCodeFor(r), EXIT.review_receipt_missing);
   n++;
   console.log("ok - pr-finish: 영수증이 없으면 병합 API를 호출하지 않고 review_receipt_missing 으로 멈춘다");
@@ -748,7 +748,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   const reasonOf2 = (r) => r.stopped_reason;
   // 허용 목록 조합이 등급과 맞으면 통과한다.
   clearReceipts(); putReceipt(codexGate());
-  assert.equal(verifyIn(privEnv).ok, true, "codex 검수자 gate 영수증은 비공개 정책에서 통과해야 한다");
+  assert.equal(verifyIn(privEnv).ok, true, "codex 검수자 gate 검수 기록은 비공개 정책에서 통과해야 한다");
   n++; console.log("ok - RPL-395: codex 검수자 gate는 비공개 정책 fixture에서 통과한다");
 
   // 같은 등급 다른 Provider 대체(claude prov-b-m2@high 는 gate 목록에 있다)는 하향이 아니므로 통과한다.
@@ -907,7 +907,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   // 5. 기준 full 영수증이 없으면 delta 를 거부한다(B 에는 full 이 없다).
   putReceipt(delta({ head_sha: C, base_sha: B }));
   assert.equal(dverify(C).stopped_reason, "review_receipt_insufficient");
-  assert.match(dverify(C).message, /기준 full 영수증/);
+  assert.match(dverify(C).message, /기준 full 검수 기록/);
   n++; console.log("ok - RPL-395 Delta: 기준 full 영수증이 없으면 delta 를 거부한다");
 
   // 6. 알 수 없는 base_sha 는 거부한다.
@@ -958,7 +958,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   const n1 = dverify(C);
   assert.equal(n1.ok, false, "grade=low 로 기록한 delta 가 경계 변경을 우회하면 안 된다");
   assert.equal(n1.stopped_reason, "review_receipt_insufficient");
-  assert.match(n1.message, /기준 full 영수증 등급/);
+  assert.match(n1.message, /기준 full 검수 기록 등급/);
   n++; console.log("ok - RPL-395 리뷰 N1: grade=low 로 기록한 delta 는 기준 등급과 달라 거부한다(경계 우회 차단)");
 
   // N3(a): 같은 SHA 의 delta 는 거부한다.
@@ -1050,7 +1050,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   const hist3 = loadPrHistory(ROOT, REPO, PR).filter((r) => r.head_sha === A).map((r) => r.grade).sort();
   assert.deepEqual(hist3, ["gate", "low"], "같은 SHA 재기록은 덮어쓰지 않고 추가되어야 한다");
   const case3a = dverify(A);
-  assert.equal(case3a.ok, false, "Case 3: 같은 SHA 를 낮은 등급으로 재기록한 full 은 병합 영수증이 아니다");
+  assert.equal(case3a.ok, false, "Case 3: 같은 SHA 를 낮은 등급으로 재기록한 full 은 병합 검수 기록이 아니다");
   assert.equal(case3a.stopped_reason, "review_receipt_insufficient");
   putReceipt(delta({ head_sha: B, base_sha: A, grade: "gate", delta_grade: "low" }));
   const case3b = dverify(B);
@@ -1156,10 +1156,10 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   // (4) 옛 영수증(필드 1개) 읽기: 오류 없이 해석되고 UNKNOWN 규칙이 적용된다. 강도 조건 없는 low 는 통과, gate 는 차단.
   clearReceipts(); putLegacy(oldStyle({ grade: "low", reviewer_model: "sonnet", reviewer_effort: "low" }));
   r = verify();
-  assert.equal(r.ok, true, `옛 low 영수증은 강도 무관 등급이라 통과해야 한다: ${r.message}`);
+  assert.equal(r.ok, true, `옛 low 검수 기록은 강도 무관 등급이라 통과해야 한다: ${r.message}`);
   clearReceipts(); putLegacy(oldStyle({ grade: "gate", reviewer_model: "opus", reviewer_effort: "medium" }));
   r = verify();
-  assert.equal(r.ok, false, "옛 gate 영수증은 새 규칙에서 느슨하게 통과하면 안 된다");
+  assert.equal(r.ok, false, "옛 gate 검수 기록은 새 규칙에서 느슨하게 통과하면 안 된다");
   assert.equal(r.stopped_reason, EVIDENCE, r.message);
   n++; console.log("ok - RPL-460: 옛 영수증(필드 1개)은 오류 없이 읽히고, 강도 조건 있는 등급은 EVIDENCE_INSUFFICIENT 로 차단된다");
 
@@ -1201,7 +1201,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   for (const grade of ["standard", "gate", "high", "expert"]) {
     clearReceipts(); putLegacy(oldStyle({ grade, reviewer_model: "opus", reviewer_effort: "high" }));
     r = verify();
-    assert.equal(r.ok, false, `${grade}: 강도 미확인 영수증은 통과하면 안 된다`);
+    assert.equal(r.ok, false, `${grade}: 강도 미확인 검수 기록은 통과하면 안 된다`);
     assert.equal(r.stopped_reason, EVIDENCE, r.message);
   }
   n++; console.log("ok - RPL-460: 옛 standard·gate·high·expert 영수증(강도 미확인)은 로컬 검증에서 EVIDENCE_INSUFFICIENT 로 막힌다");
@@ -1229,7 +1229,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   clearReceipts();
   const recYes = runRecord(parseCliArgs([...cliBase, "--reviewer-effort-effective", "high"]), { env: privEnv });
   assert.equal(recYes.ok, true, recYes.message);
-  assert.equal(verifyPriv().ok, true, "기록된 관측 영수증은 병합 검증을 통과한다");
+  assert.equal(verifyPriv().ok, true, "기록된 관측 검수 기록은 병합 검증을 통과한다");
   n++; console.log("ok - RPL-460: CLI 기록 경로: 관측 강도 없이는 EVIDENCE_INSUFFICIENT, 관측 강도를 주면 통과");
 }
 
