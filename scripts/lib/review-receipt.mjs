@@ -36,10 +36,16 @@ const GIT_TIMEOUT_MS = 5000;
 // effective 가 UNKNOWN 이면 어떤 강도로도 간주하지 않는다. effective 값은 evidence 가 runtime_observed 일 때만 인정한다.
 // 주의: CLI 는 관측을 스스로 증명하지 못한다(호출자가 --reviewer-effort-effective 로 관측값을 넘길 뿐이다).
 export const EFFORT_UNKNOWN = "UNKNOWN";
-// RPL-495: 통합 브랜치(oh-my-ai는 master, 다른 레포는 dev)로 가는 PR만 강도 미확인(UNKNOWN) 영수증을 허용한다.
-// main(승격)은 목록에 없어 계속 거부한다. 고정 HEAD MERGE_READY·필수 체크·rebase·SHA 고정은 그대로 요구한다.
-export const INTEGRATION_BASE_BRANCHES = Object.freeze(["dev", "master"]);
-export const unknownEffortAllowedFor = (base) => typeof base === "string" && INTEGRATION_BASE_BRANCHES.includes(base);
+// RPL-495: 저장소별 통합 브랜치로 가는 PR 만 강도 미확인(UNKNOWN) 영수증을 허용한다.
+// 목록에 없는 저장소는 dev 만 허용한다. oh-my-ai 는 dev 가 없어 master 만 허용한다. 다른 저장소의 master(승격)는 허용하지 않는다.
+// repo 를 모르면 거부한다. 고정 HEAD MERGE_READY·필수 체크·rebase·SHA 고정은 그대로 요구한다.
+export const DEFAULT_INTEGRATION_BASE_BRANCHES = Object.freeze(["dev"]);
+export const INTEGRATION_BASE_BRANCHES_BY_REPO = Object.freeze({ "ranikun-labs/oh-my-ai": Object.freeze(["master"]) });
+export function unknownEffortAllowedFor(repo, base) {
+  if (typeof repo !== "string" || typeof base !== "string") return false;
+  const allowed = Object.hasOwn(INTEGRATION_BASE_BRANCHES_BY_REPO, repo) ? INTEGRATION_BASE_BRANCHES_BY_REPO[repo] : DEFAULT_INTEGRATION_BASE_BRANCHES;
+  return allowed.includes(base);
+}
 export const EFFORT_EVIDENCE = Object.freeze(["runtime_observed", "requested_only"]);
 const EFFORT_EVIDENCE_KEYS = ["reviewer_effort_requested", "reviewer_effort_effective", "effort_evidence"];
 // 거부 사유(RECEIPT_REASON.evidence)는 검수 실패(rejected)와 구분된다. 메시지도 EVIDENCE_INSUFFICIENT 로 표시한다.
@@ -282,7 +288,8 @@ export function buildCheckContext(receipt, { root, cwd }) {
 // 비공개 정책: 이 모델에서 켜진(efforts[level] === true) 모든 강도가 이 등급 이상으로 허용되어야 한다(하나라도 빠지면 차단).
 // 모델이 없거나 disabled 이거나 켜진 강도가 0개면 차단한다.
 // legacy 정책: 그 등급에 강도 조건(min_effort)이 없어야 한다(low). HIGH·EXPERT 는 legacy 규칙이 없으므로 통과시키지 않는다.
-// relaxed(RPL-495): 통합 브랜치 대상이면 강도 판정만 생략한다. 모델 허용 여부·HIGH/EXPERT 의 비공개 정책 요구는 그대로 본다.
+// relaxed(RPL-495): 허용 저장소·브랜치 대상이면 "최하위 강도까지 보장" 판정을 생략하고, 켜진 강도 중 가장 높은 강도로만 판정한다.
+// 모델 허용 여부·켜진 강도 1개 이상·모델 등급 상한(요구 등급 이상)·HIGH/EXPERT 의 비공개 정책 요구는 그대로 본다.
 function effortIndependentCover(tuple, grade, policy, privatePolicy, relaxed = false) {
   const blocked = (message) => ({ ok: false, reason: RECEIPT_REASON.evidence, message: `${EVIDENCE_TAG}: ${message}` });
   const provider = tuple.provider ?? DEFAULT_PROVIDER;
@@ -296,8 +303,17 @@ function effortIndependentCover(tuple, grade, policy, privatePolicy, relaxed = f
     if (!model || model.enabled !== true || !model.efforts || typeof model.efforts !== "object") {
       return blocked(`검수자 ${provider}/${tuple.model}는 비공개 정책에서 켜진 모델로 확인되지 않아 강도를 판정하지 못했습니다(UNKNOWN)`);
     }
-    if (relaxed) return { ok: true };
     const onLevels = knownEffortLevels(policy).filter((level) => model.efforts[level] === true);
+    if (relaxed && onLevels.length > 0) {
+      // RPL-495 MAJOR-1: 완화(강도 미확인)여도 모델의 등급 상한은 넘지 못한다. 켜진 강도 중 가장 높은 강도로 판정해
+      // 그 등급이 요구 등급 이상일 때만 통과한다. 낮은 강도 쪽은 확인하지 않는 것이 완화의 내용이다.
+      const top = onLevels.reduce((a, b) => (effortRank(policy, b) > effortRank(policy, a) ? b : a));
+      const resolvedTop = effortRank(policy, top) < 0 ? null : resolveReviewGrade(privatePolicy, { provider: policyProvider, model: tuple.model, effort: top });
+      if (resolvedTop === null || GRADE_ORDER.indexOf(resolvedTop) < GRADE_ORDER.indexOf(grade)) {
+        return blocked(`검수자 ${provider}/${tuple.model}는 비공개 정책에서 ${grade} 등급까지 허용되지 않아 강도 미확인(UNKNOWN) 영수증으로도 통과시키지 않습니다`);
+      }
+      return { ok: true };
+    }
     if (onLevels.length === 0) {
       return blocked(`검수자 ${provider}/${tuple.model}는 비공개 정책에서 켜진 강도가 없어 강도를 판정하지 못했습니다(UNKNOWN)`);
     }
@@ -323,7 +339,7 @@ function effortIndependentCover(tuple, grade, policy, privatePolicy, relaxed = f
 
 function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
   const unknownEffort = tuple.effort === EFFORT_UNKNOWN;
-  const relaxed = unknownEffortAllowedFor(opts.base);
+  const relaxed = unknownEffortAllowedFor(opts.repo, opts.base);
   // 서버 측(skipReviewerPolicy): 모델·강도 등급 판정은 생략하되, 강도 미확인 영수증은 강도 무관 등급에서만 통과시킨다(비공개 정책 없이도 판정 가능).
   if (opts.skipReviewerPolicy === true) return unknownEffort ? effortIndependentCover(tuple, grade, policy, null) : { ok: true };
   const fail = (reason, message) => ({ ok: false, reason, message });
@@ -515,7 +531,7 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   if (base === undefined && typeof resolveBase === "function" && receipt && typeof receipt === "object" && effortFields(receipt).effective === EFFORT_UNKNOWN) {
     base = resolveBase();
   }
-  const result = checkReceipt(receipt, { repo, pr, sha }, policy, loadPrivateReviewGrades(env), ctx, { base });
+  const result = checkReceipt(receipt, { repo, pr, sha }, policy, loadPrivateReviewGrades(env), ctx, { base, repo });
   if (!result.ok) return { ok: false, stopped_reason: result.reason, message: result.message };
   return { ok: true, receipt };
 }
