@@ -107,10 +107,11 @@ export async function finishPr(opts, deps = {}) {
   };
 
   try {
-    checkPr();
+    const prInfo = checkPr();
 
     // RPL-366: 체크를 기다리기 전에 검수 영수증부터 확인한다. 없거나 맞지 않으면 병합하지 않는다.
-    const receipt = verifyReceipt({ repo, pr, sha, env: deps.env ?? process.env });
+    // RPL-495: base 는 UNKNOWN 강도 영수증의 dev·master 완화 판정에만 쓴다(main 은 거부).
+    const receipt = verifyReceipt({ repo, pr, sha, env: deps.env ?? process.env, base: prInfo.base?.ref });
     if (!receipt.ok) throw new Stop(receipt.stopped_reason, receipt.message);
 
     let elapsed = 0;

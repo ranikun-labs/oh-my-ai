@@ -437,7 +437,20 @@ function denyOutput(reason) {
 // hookInput: 훅 JSON 객체. 차단이면 hookSpecificOutput 객체, 그 밖이면 null.
 // 2단계 문자 기준(깜빡 방지 범위): 원문에 따옴표 밖 gh 단어가 있고 병합 텍스트(merge, pulls/)가 있는데
 // 따옴표 밖 gh 단어 수가 분류기가 확정한 gh 호출 수보다 많으면 판정 밖의 gh 호출이 있는 것이므로, 표준 병합이 함께 있어도 차단한다.
-export function evaluateMergeReceiptGuard(hookInput, env = process.env) {
+// RPL-495: PR 의 base 브랜치 이름을 읽는다(읽기 전용 GitHub API). 실패하면 null 이고, null 이면 UNKNOWN 완화가 없다(fail-closed).
+export function prBaseRef(repo, pr, cwd, processEnv = process.env) {
+  try {
+    const out = execFileSync("gh", ["api", `repos/${repo}/pulls/${pr}`, "--jq", ".base.ref"], {
+      cwd, env: processEnv, encoding: "utf8", timeout: GIT_TIMEOUT_MS * 3, stdio: ["ignore", "pipe", "ignore"],
+    });
+    return out.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+// deps.resolveBase: 테스트용 주입점. 기본값은 prBaseRef 다(UNKNOWN 영수증일 때만 호출된다).
+export function evaluateMergeReceiptGuard(hookInput, env = process.env, deps = {}) {
   if (!hookInput || typeof hookInput !== "object" || hookInput.tool_name !== "Bash") return null;
   const command = hookInput.tool_input?.command;
   if (typeof command !== "string" || command === "") return null;
@@ -448,7 +461,8 @@ export function evaluateMergeReceiptGuard(hookInput, env = process.env) {
     for (const t of targets) {
       if (t.problem) return denyOutput(t.problem);
       if (!isSha(t.sha)) return denyOutput("sha 인자가 없거나 40자리 소문자 hex가 아니어서 병합할 HEAD를 고정할 수 없습니다(SHA 고정 병합 규칙 위반)");
-      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env, cwd });
+      const resolveBase = deps.resolveBase ?? (() => prBaseRef(t.repo, t.pr, cwd, env));
+      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env, cwd, resolveBase });
       if (!v.ok) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}]`);
     }
     if (stats.unquotedGh > stats.analyzedGh && MERGE_TEXT_RE.test(command)) {
