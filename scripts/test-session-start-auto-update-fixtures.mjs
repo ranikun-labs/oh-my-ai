@@ -387,6 +387,145 @@ test("hook entry point: opt-out keeps the session output unchanged", () => {
   assert.equal(head(f), before);
 });
 
+// ---- detached 관리 체크아웃 경로 (Cloud 개인 환경, RPL-481/RPL-205) ----
+// 픽스처 원격 기본 브랜치는 main 이므로 targetBranch 로 main 을 넘긴다(실제 기본값은 master).
+const DETACHED = { targetBranch: "main" };
+function detachedFixture(label, options) {
+  const f = makeFixture(label, options);
+  git(f.clone, ["checkout", "-q", "--detach"]);
+  return f;
+}
+function fakeInstall(calls) {
+  return (ctx) => {
+    calls.push(ctx.steps);
+    return `${ctx.steps.join(" + ")} running in background`;
+  };
+}
+
+test("detached + clean + ancestor: moves to origin tip, runs install once, reports one line", () => {
+  const f = detachedFixture("detached-clean");
+  const target = advanceRemote(f);
+  const before = head(f);
+  const calls = [];
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, ...DETACHED, runInstall: fakeInstall(calls) });
+  assert.equal(out.applied, true);
+  assert.equal(head(f), target);
+  assert.notEqual(head(f), before);
+  const symbolic = spawnSync("git", ["symbolic-ref", "-q", "HEAD"], { cwd: f.clone, encoding: "utf8" });
+  assert.notEqual(symbolic.status, 0, "must stay detached");
+  assert.deepEqual(calls, [["install-shared"]]);
+  assert.match(out.message, /^oh-my-ai updated [0-9a-f]{7}→[0-9a-f]{7}; install-shared running in background/);
+});
+
+test("detached + clean: installs dev-main-flow only when it was installed before", () => {
+  const f = detachedFixture("detached-devflow");
+  advanceRemote(f);
+  fs.mkdirSync(path.join(f.home, ".agents", "skills", "dev-main-flow"), { recursive: true });
+  const calls = [];
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, ...DETACHED, runInstall: fakeInstall(calls) });
+  assert.equal(out.applied, true);
+  assert.deepEqual(calls, [["install-shared", "install-dev-main-flow"]]);
+});
+
+test("detached + dirty tracked file: skipped without fetch or stamp", () => {
+  const f = detachedFixture("detached-dirty");
+  advanceRemote(f);
+  const before = head(f);
+  fs.writeFileSync(path.join(f.clone, "VERSION"), "local edit\n");
+  const calls = [];
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, ...DETACHED, runInstall: fakeInstall(calls) });
+  assert.deepEqual(out, { applied: false, message: "" });
+  assert.equal(head(f), before);
+  assert.equal(fs.existsSync(f.stamp), false);
+  assert.equal(calls.length, 0);
+});
+
+test("detached + untracked file: skipped", () => {
+  const f = detachedFixture("detached-untracked");
+  advanceRemote(f);
+  const before = head(f);
+  fs.writeFileSync(path.join(f.clone, "scratch.txt"), "x\n");
+  const calls = [];
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, ...DETACHED, runInstall: fakeInstall(calls) }).applied, false);
+  assert.equal(head(f), before);
+  assert.equal(calls.length, 0);
+});
+
+test("detached + local commit not in origin history: skipped, HEAD kept", () => {
+  const f = detachedFixture("detached-local-commit");
+  advanceRemote(f);
+  fs.writeFileSync(path.join(f.clone, "local.txt"), "local\n");
+  git(f.clone, ["add", "."]);
+  git(f.clone, ["commit", "-qm", "local commit"]);
+  const before = head(f);
+  const calls = [];
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, ...DETACHED, runInstall: fakeInstall(calls) });
+  assert.deepEqual(out, { applied: false, message: "" });
+  assert.equal(head(f), before);
+  assert.equal(calls.length, 0);
+});
+
+test("detached + merge in progress: skipped", () => {
+  const f = detachedFixture("detached-merging");
+  advanceRemote(f);
+  fs.writeFileSync(path.join(f.clone, ".git", "MERGE_HEAD"), `${head(f)}\n`);
+  const before = head(f);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, ...DETACHED, runInstall: fakeInstall([]) }).applied, false);
+  assert.equal(head(f), before);
+});
+
+test("detached + non-canonical origin: never fetched or moved", () => {
+  const f = detachedFixture("detached-other-remote", { origin: "https://github.com/someone-else/oh-my-ai.git" });
+  advanceRemote(f);
+  const before = head(f);
+  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, ...DETACHED, runInstall: fakeInstall([]) }).applied, false);
+  assert.equal(head(f), before);
+  assert.equal(fs.existsSync(f.stamp), false);
+});
+
+test("detached + not opted in (variable unset): nothing happens (Community default OFF)", () => {
+  const f = detachedFixture("detached-optout");
+  advanceRemote(f);
+  const before = head(f);
+  const calls = [];
+  const out = runSessionStartAutoUpdate({ env: f.env({ OH_MY_AI_AUTO_UPDATE: undefined }), now: NOW, canonicalOrigin: f.origin, ...DETACHED, runInstall: fakeInstall(calls) });
+  assert.deepEqual(out, { applied: false, message: "" });
+  assert.equal(head(f), before);
+  assert.equal(fs.existsSync(f.stamp), false);
+  assert.equal(calls.length, 0);
+});
+
+test("detached + install runner throws: update still applied, session not blocked", () => {
+  const f = detachedFixture("detached-install-throws");
+  const target = advanceRemote(f);
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, ...DETACHED, runInstall: () => { throw new Error("boom"); } });
+  assert.equal(out.applied, true);
+  assert.equal(head(f), target);
+});
+
+test("settings merge (install path): existing user keys and hooks survive merge-runtime-hooks", () => {
+  // 설치 명령이 settings 를 덮어쓰지 않는지 확인한다. setup.sh 설치는 merge 모드의 merge-runtime-hooks.mjs 만 호출한다.
+  const dir = fs.mkdtempSync(path.join(tempRoot, "settings-merge-"));
+  const target = path.join(dir, "settings.json");
+  const userSettings = {
+    theme: "dark",
+    hooks: { SessionStart: [{ hooks: [{ type: "command", command: "echo user-hook", timeout: 5 }] }] },
+  };
+  fs.writeFileSync(target, `${JSON.stringify(userSettings, null, 2)}\n`);
+  const result = spawnSync(process.execPath, [
+    path.join(repoRoot, "scripts", "merge-runtime-hooks.mjs"),
+    "--mode", "merge", "--runtime", "claude",
+    "--source", path.join(repoRoot, "claude", "settings.json"),
+    "--target", target,
+  ], { encoding: "utf8", timeout: 20000 });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const merged = JSON.parse(fs.readFileSync(target, "utf8"));
+  assert.equal(merged.theme, "dark", "unrelated user key must be kept");
+  const commands = merged.hooks.SessionStart.flatMap((entry) => entry.hooks.map((hook) => hook.command));
+  assert.ok(commands.includes("echo user-hook"), "user hook must be kept");
+  assert.ok(commands.length > 1, "managed hooks must be added");
+});
+
 cleanup();
 for (const line of results) console.log(line);
 console.log(`PASS session-start auto-update fixtures (${results.length} cases)`);
