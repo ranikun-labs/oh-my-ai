@@ -25,6 +25,9 @@ export const AUTHORITY_CLASSES = Object.freeze([
 
 export const MAX_HOPS = 3;
 
+// 답이 필요 없는 유형. 이 유형의 reply_by는 null이어야 하고, 그 밖의 유형은 시각이 있어야 한다(RPL-466).
+export const NO_REPLY_TYPES = Object.freeze(["report", "decision_notice"]);
+
 export const REQUIRED_FIELDS = Object.freeze([
   "msg_id",
   "corr_id",
@@ -83,12 +86,17 @@ export function validateEnvelope(env, options) {
   }
 
   // in_reply_to는 첫 질문에서 null이 정상이다. 나머지는 빈 문자열을 허용하지 않는다.
-  for (const field of ["msg_id", "corr_id", "from", "to", "sent_at", "expires", "reply_by", "body"]) {
+  for (const field of ["msg_id", "corr_id", "from", "to", "sent_at", "expires", "body"]) {
     if (!isNonEmptyString(env[field])) return fail(`invalid_field:${field}`);
   }
   if (env.in_reply_to !== null && !isNonEmptyString(env.in_reply_to)) return fail("invalid_field:in_reply_to");
 
   if (!MESSAGE_TYPES.includes(env.type)) return fail("unknown_type");
+  if (NO_REPLY_TYPES.includes(env.type)) {
+    if (env.reply_by !== null) return fail("invalid_field:reply_by");
+  } else if (!isNonEmptyString(env.reply_by)) {
+    return fail("invalid_field:reply_by");
+  }
   if (!AUTHORITY_CLASSES.includes(env.authority_class)) return fail("unknown_authority_class");
 
   // 받는 세션은 이 세션이어야 한다. 자기 자신에게 보낸 메시지도 거절한다.
@@ -101,9 +109,10 @@ export function validateEnvelope(env, options) {
   }
 
   const expires = toMillis(env.expires);
-  const replyBy = toMillis(env.reply_by);
+  const replyBy = env.reply_by === null ? NaN : toMillis(env.reply_by);
   const sentAt = toMillis(env.sent_at);
-  if (!Number.isFinite(expires) || !Number.isFinite(replyBy) || !Number.isFinite(sentAt)) {
+  const replyOk = env.reply_by === null || Number.isFinite(replyBy);
+  if (!Number.isFinite(expires) || !replyOk || !Number.isFinite(sentAt)) {
     return fail("invalid_time");
   }
   if (expires < now) return fail("expired");
@@ -121,6 +130,9 @@ export function validateEnvelope(env, options) {
   if (env.authority_class === "execution-request" && options.withinApprovedScope !== true) {
     return fail("execution_requires_owner_decision");
   }
+  if (env.authority_class === "decision" && options.withinDelegatedScope !== true) {
+    return fail("decision_requires_owner_decision");
+  }
 
   return pass();
 }
@@ -128,6 +140,7 @@ export function validateEnvelope(env, options) {
 // 교착 판정: reply_by가 지났으면 대기를 끝내고 상위 세션 또는 Owner에게 올린다.
 // 반환값은 판정만 한다. 실제 상승 전송은 호출자가 한다(이 모듈은 I/O 없음).
 export function checkDeadlock(env, now) {
+  if (env && env.reply_by === null) return { escalate: false, reason: "no_reply_expected" };
   const nowMs = toMillis(now);
   const replyBy = toMillis(env && env.reply_by);
   if (!Number.isFinite(nowMs) || !Number.isFinite(replyBy)) {
