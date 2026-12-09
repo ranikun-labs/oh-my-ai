@@ -7,15 +7,16 @@
 //
 // RPL-472: 테스트를 제한된 병렬(기본 4, RUN_ALL_TESTS_JOBS 또는 --jobs로 1~16)로 돌려 대기 시간을 줄인다.
 // - 판정(발견 규칙·제외·timeout·실패 집계)은 직렬 실행과 같다. 병렬은 실행 순서와 시간만 바꾼다.
-// - 공유 자원을 건드려 병렬에서 간섭하는 테스트는 scripts/ci/test-serial.txt 에 사유와 함께 적는다.
-//   직렬 전용 테스트는 병렬 묶음이 모두 끝난 뒤 한 번에 하나씩 실행한다.
+// - 저장소 원본 작업 트리를 쓰거나 원본 상태를 비교하는 테스트는 scripts/ci/test-serial.txt(직렬 레인)에 적는다.
+//   레인은 한 번에 하나만 돌아 레인끼리는 겹치지 않는다. 풀과는 동시에 돈다.
+// - 벽시계 시간 단언처럼 CPU 경쟁에 민감한 테스트는 scripts/ci/test-tail.txt 에 적는다. 모두 끝난 뒤 단독으로 돈다.
 // - 동시 실행 수가 1이면 전체를 발견 순서대로 직렬 실행한다(기존 동작과 같다).
 // - 끝에서 발견 수 = 실행 수 = 결과 수를 확인하고 어긋나면 실패로 종료한다.
 //
 // 사용법: node scripts/ci/run-all-tests.mjs [--scripts-dir DIR] [--exclusions FILE] [--timeouts FILE]
-//                                          [--serial FILE] [--timeout SEC] [--jobs N]
+//                                          [--serial-file FILE] [--tail-file FILE] [--timeout SEC] [--jobs N]
 import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync, readFileSync, readdirSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -40,7 +41,9 @@ function parseArgs(argv) {
     scriptsDir: join(repoRoot, 'scripts'),
     exclusions: join(here, 'test-exclusions.txt'),
     timeouts: join(here, 'test-timeouts.txt'),
-    serial: join(here, 'test-serial.txt'),
+    serialFile: join(here, 'test-serial.txt'),
+    serialExplicit: false,
+    tailFile: join(here, 'test-tail.txt'),
     timeoutSec: 300,
     jobs: envJobs === undefined || envJobs === '' ? DEFAULT_JOBS : parseJobs(envJobs, 'RUN_ALL_TESTS_JOBS'),
   };
@@ -50,7 +53,8 @@ function parseArgs(argv) {
     if (flag === '--scripts-dir') { opts.scriptsDir = resolve(value); i += 1; }
     else if (flag === '--exclusions') { opts.exclusions = resolve(value); i += 1; }
     else if (flag === '--timeouts') { opts.timeouts = resolve(value); i += 1; }
-    else if (flag === '--serial') { opts.serial = resolve(value); i += 1; }
+    else if (flag === '--serial-file') { opts.serialFile = resolve(value); opts.serialExplicit = true; i += 1; }
+    else if (flag === '--tail-file') { opts.tailFile = resolve(value); i += 1; }
     else if (flag === '--timeout') { opts.timeoutSec = Number(value); i += 1; }
     else if (flag === '--jobs') { opts.jobs = parseJobs(value, '--jobs'); i += 1; }
     else throw new Error(`unknown argument: ${flag}`);
@@ -193,8 +197,15 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const { items: excluded, errors } = readReasonList(opts.exclusions, 'exclusions');
   const { overrides, errors: timeoutErrors } = readTimeouts(opts.timeouts);
-  const { items: serial, errors: serialErrors } = readReasonList(opts.serial, 'serial');
-  errors.push(...timeoutErrors, ...serialErrors);
+  const serialRead = readReasonList(opts.serialFile, 'serial');
+  const tailRead = readReasonList(opts.tailFile, 'tail');
+  const serial = serialRead.items;
+  const tail = tailRead.items;
+  errors.push(...timeoutErrors, ...serialRead.errors, ...tailRead.errors);
+  // 기본 직렬 목록이 없으면 조용히 빈 목록으로 돌지 않고 실패한다. 다른 경로를 명시한 경우는 기존처럼 빈 목록으로 본다.
+  if (!opts.serialExplicit && !existsSync(opts.serialFile)) {
+    errors.push(`기본 직렬 전용 목록이 없다 (복구 필요): ${opts.serialFile}`);
+  }
   const discovered = discover(opts.scriptsDir);
   for (const name of excluded.keys()) {
     if (!discovered.includes(name)) errors.push(`exclusion이 존재하지 않는 테스트를 가리킴 (정리 필요): ${name}`);
@@ -206,6 +217,11 @@ async function main() {
     if (!discovered.includes(name)) errors.push(`serial 목록이 존재하지 않는 테스트를 가리킴 (정리 필요): ${name}`);
     else if (excluded.has(name)) errors.push(`serial 목록이 제외된 테스트를 가리킴 (정리 필요): ${name}`);
   }
+  for (const name of tail.keys()) {
+    if (!discovered.includes(name)) errors.push(`tail 목록이 존재하지 않는 테스트를 가리킴 (정리 필요): ${name}`);
+    else if (excluded.has(name)) errors.push(`tail 목록이 제외된 테스트를 가리킴 (정리 필요): ${name}`);
+    else if (serial.has(name)) errors.push(`같은 테스트가 직렬 전용과 tail 목록에 모두 있음: ${name}`);
+  }
   if (discovered.length === 0) errors.push(`no test files matched in ${opts.scriptsDir}`);
   if (errors.length > 0) {
     console.error(errors.map((e) => `::error::${e}`).join('\n'));
@@ -213,11 +229,17 @@ async function main() {
   }
 
   const toRun = discovered.filter((name) => !excluded.has(name));
-  // 동시 실행 1이면 직렬 전용 구분 없이 발견 순서대로 전부 돈다. 그 외에는 직렬 전용을 병렬 묶음 뒤로 뺀다.
-  const serialNames = opts.jobs === 1 ? [] : toRun.filter((name) => serial.has(name));
-  const parallelNames = opts.jobs === 1 ? toRun : toRun.filter((name) => !serial.has(name));
+  // 동시 실행 수 jobs는 직렬 레인을 포함한 전체 상한이다.
+  //  - jobs=1: 분할 없이 발견 순서대로 한 개씩 돈다.
+  //  - jobs>=2: 직렬 레인(serial 목록, 한 번에 하나) 1개가 병렬 풀(jobs-1개)과 동시에 돈다.
+  //    레인이 비어 있으면 풀이 jobs개를 쓴다. 레인과 풀은 서로 격리되지 않는다. 레인은 "레인끼리 겹치지 않음"만 보장한다.
+  //  - tail 목록은 레인·풀이 모두 끝난 뒤 한 번에 하나씩 돈다. 벽시계 시간 단언처럼 CPU 경쟁에 민감한 테스트용이다.
+  const serialLane = opts.jobs === 1 ? [] : toRun.filter((name) => serial.has(name));
+  const tailNames = opts.jobs === 1 ? [] : toRun.filter((name) => tail.has(name));
+  const poolNames = opts.jobs === 1 ? toRun : toRun.filter((name) => !serial.has(name) && !tail.has(name));
+  const poolWorkers = serialLane.length > 0 ? opts.jobs - 1 : opts.jobs;
   console.log(`discovered ${discovered.length} test file(s) in ${opts.scriptsDir}`);
-  console.log(`concurrency ${opts.jobs} (serial-only ${serialNames.length})`);
+  console.log(`concurrency ${opts.jobs} (serial-lane ${serialLane.length}, pool ${poolWorkers}, tail ${tailNames.length})`);
   for (const name of discovered.filter((n) => excluded.has(n))) {
     console.log(`[EXCLUDED] ${name} — ${excluded.get(name)}`);
   }
@@ -233,8 +255,8 @@ async function main() {
   };
 
   const wallStarted = Date.now();
-  await runPool(parallelNames, opts.jobs, exec);
-  await runPool(serialNames, 1, exec);
+  await Promise.all([runPool(poolNames, poolWorkers, exec), runPool(serialLane, 1, exec)]);
+  await runPool(tailNames, 1, exec);
   const wallSeconds = ((Date.now() - wallStarted) / 1000).toFixed(1);
 
   const coverage = coverageErrors(toRun, startedNames, results.map((r) => r.name));
@@ -249,7 +271,7 @@ async function main() {
     `run:        ${results.length}`,
     `passed:     ${passed.length}`,
     `failed:     ${failed.length} (timeout ${timeouts})`,
-    `concurrency: ${opts.jobs} (serial-only ${serialNames.length})`,
+    `concurrency: ${opts.jobs} (serial-lane ${serialLane.length}, pool ${poolWorkers}, tail ${tailNames.length})`,
     `wall-clock: ${wallSeconds}s (sum of test times ${testSeconds}s)`,
     `coverage:   ${coverage.length === 0 ? 'ok' : 'MISMATCH'}`,
   ];
@@ -268,7 +290,16 @@ async function main() {
 }
 
 // 다른 스크립트가 coverageErrors를 import할 때는 실행하지 않는다.
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// 심링크로 실행해도 같은 파일이면 실행한다(양쪽 모두 실제 경로로 비교한다).
+const isDirectRun = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+if (isDirectRun) {
   main().catch((error) => {
     console.error(error.stack ?? error);
     process.exit(1);
