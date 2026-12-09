@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { evaluateMergeReceiptGuard } from "./lib/review-receipt-merge-guard.mjs";
 import { verifyReviewReceipt, writeReviewReceipt, receiptRoot, receiptFilePath, loadPrHistory, isValidRepo, isBoundaryPath, DEFAULT_POLICY_PATH } from "./lib/review-receipt.mjs";
 import { finishPr, EXIT, exitCodeFor } from "./pr-finish.mjs";
+import { parseCliArgs, runRecord } from "./review-receipt.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const CLI = resolve(here, "review-receipt.mjs");
@@ -28,7 +29,10 @@ delete env.OH_MY_AI_STATE_ROOT;
 delete env.OH_MY_AI_MODEL_POLICY;
 const ROOT = receiptRoot(env);
 
-const good = (o = {}) => ({
+// RPL-460: 강도 증거 필드. 기본 픽스처는 "런타임이 요청 강도를 그대로 확인한" 영수증이다(effective=요청값, runtime_observed).
+// 증거 필드를 직접 지정하면(예: UNKNOWN) 그 값을 그대로 쓴다. 옛 영수증 모양은 oldStyle()로 만든다.
+const EFFORT_EVIDENCE_KEYS = ["reviewer_effort_requested", "reviewer_effort_effective", "effort_evidence"];
+const withBase = (o = {}) => ({
   repo: REPO,
   pr: PR,
   head_sha: SHA,
@@ -43,6 +47,19 @@ const good = (o = {}) => ({
   recorded_at: new Date().toISOString(),
   ...o,
 });
+const good = (o = {}) => {
+  const r = withBase(o);
+  if (EFFORT_EVIDENCE_KEYS.some((k) => k in o)) return r;
+  return { ...r, reviewer_effort_requested: r.reviewer_effort, reviewer_effort_effective: r.reviewer_effort, effort_evidence: "runtime_observed" };
+};
+// 옛 영수증 모양(필드 1개: reviewer_effort). 증거 필드를 모두 뺀다.
+const oldStyle = (o = {}) => {
+  const r = good(o);
+  for (const k of EFFORT_EVIDENCE_KEYS) delete r[k];
+  return r;
+};
+// oldStyle 결과를 그대로 저장한다(putReceipt 는 good()을 다시 씌우므로 옛 모양이 사라진다).
+const putLegacy = (r) => writeReviewReceipt(r, { root: ROOT });
 const putReceipt = (o = {}) => writeReviewReceipt(good(o), { root: ROOT });
 // 쓰기 쪽 형식 검사를 우회해 깨진 영수증 파일을 그대로 둔다(읽기 쪽 검사를 시험하려는 용도).
 const putRaw = (o) => {
@@ -699,7 +716,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   clearReceipts();
   const base = ["--repo", REPO, "--pr", String(PR), "--sha", SHA];
   const rec = spawnSync(process.execPath, [CLI, "record", ...base, "--verdict", "MERGE_READY", "--grade", "gate",
-    "--reviewer-model", "opus", "--reviewer-effort", "medium", "--round", "1",
+    "--reviewer-model", "opus", "--reviewer-effort", "medium", "--reviewer-effort-effective", "medium", "--round", "1",
     "--blocker", "0", "--major", "0", "--minor", "0", "--reviewer-id", "r1", "--writer-id", "w1"],
   { encoding: "utf8", env });
   assert.equal(rec.status, 0, rec.stderr);
@@ -820,7 +837,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   clearReceipts();
   const base = ["--repo", REPO, "--pr", String(PR), "--sha", SHA];
   const recCodex = spawnSync(process.execPath, [CLI, "record", ...base, "--verdict", "MERGE_READY", "--grade", "gate", "--reviewer-provider", "codex",
-    "--reviewer-model", "prov-a-m1", "--reviewer-effort", "high", "--round", "1", "--blocker", "0", "--major", "0", "--minor", "0",
+    "--reviewer-model", "prov-a-m1", "--reviewer-effort", "high", "--reviewer-effort-effective", "high", "--round", "1", "--blocker", "0", "--major", "0", "--minor", "0",
     "--reviewer-id", "r1", "--writer-id", "w1"], { encoding: "utf8", env: privEnv });
   assert.equal(recCodex.status, 0, recCodex.stderr + recCodex.stdout);
   assert.match(recCodex.stdout, /병합 검증 통과 가능/);
@@ -1129,6 +1146,123 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   }
   n++; console.log("ok - RPL-471 우회: 임의 이름에 계열 단어만 붙인 것과 계열 모호 이름은 legacy 에서 차단된다");
 }
+
+// ---- 9. RPL-460: 요청 강도(requested)와 관측 강도(effective)를 나눠 판정한다 ----
+// effective=UNKNOWN 은 어떤 강도로도 간주하지 않는다. 강도와 무관하게 허용되는 등급만 통과하고, 나머지는 EVIDENCE_INSUFFICIENT 로 막는다.
+{
+  const EVIDENCE = "review_receipt_evidence_insufficient";
+  const unknownGate = () => good({
+    grade: "gate", reviewer_provider: "codex", reviewer_model: "prov-a-m1", reviewer_effort: "high",
+    reviewer_effort_requested: "high", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only",
+  });
+  const observed = (effective) => good({
+    grade: "gate", reviewer_provider: "codex", reviewer_model: "prov-a-m1", reviewer_effort: "high",
+    reviewer_effort_requested: "high", reviewer_effort_effective: effective, effort_evidence: "runtime_observed",
+  });
+  const verifyPriv = (e = privEnv) => verifyIn(e);
+
+  // (1) requested=high, effective=UNKNOWN, high 를 요구하는 등급 → 통과가 아니라 EVIDENCE_INSUFFICIENT.
+  clearReceipts(); putReceipt(unknownGate());
+  let r = verifyPriv();
+  assert.equal(r.ok, false, "UNKNOWN 강도는 high 가 필요한 등급을 통과하면 안 된다");
+  assert.equal(r.stopped_reason, EVIDENCE, r.message);
+  assert.match(r.message, /EVIDENCE_INSUFFICIENT/);
+  n++; console.log("ok - RPL-460: requested=high, effective=UNKNOWN 은 gate 를 통과하지 못하고 EVIDENCE_INSUFFICIENT 로 막힌다");
+
+  // (2) effective=high 관측 → 통과.
+  clearReceipts(); putReceipt(observed("high"));
+  r = verifyPriv();
+  assert.equal(r.ok, true, r.message);
+  n++; console.log("ok - RPL-460: effective=high 를 런타임이 관측하면 gate 를 통과한다");
+
+  // (3) effective=medium 관측, high 요구 → 거부. 강도 부족이지 증거 부족 사유가 아니다.
+  clearReceipts(); putReceipt(observed("medium"));
+  r = verifyPriv();
+  assert.equal(r.ok, false);
+  assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message);
+  assert.doesNotMatch(r.message, /EVIDENCE_INSUFFICIENT/);
+  n++; console.log("ok - RPL-460: effective=medium 관측은 high 요구 등급을 거부한다(증거 부족과 구분)");
+
+  // (4) 옛 영수증(필드 1개) 읽기: 오류 없이 해석되고 UNKNOWN 규칙이 적용된다. 강도 조건 없는 low 는 통과, gate 는 차단.
+  clearReceipts(); putLegacy(oldStyle({ grade: "low", reviewer_model: "sonnet", reviewer_effort: "low" }));
+  r = verify();
+  assert.equal(r.ok, true, `옛 low 영수증은 강도 무관 등급이라 통과해야 한다: ${r.message}`);
+  clearReceipts(); putLegacy(oldStyle({ grade: "gate", reviewer_model: "opus", reviewer_effort: "medium" }));
+  r = verify();
+  assert.equal(r.ok, false, "옛 gate 영수증은 새 규칙에서 느슨하게 통과하면 안 된다");
+  assert.equal(r.stopped_reason, EVIDENCE, r.message);
+  n++; console.log("ok - RPL-460: 옛 영수증(필드 1개)은 오류 없이 읽히고, 강도 조건 있는 등급은 EVIDENCE_INSUFFICIENT 로 차단된다");
+
+  // (5) 강도 무관 허용: 정책이 아는 모든 강도가 이 모델에서 gate 이상으로 허용되면 UNKNOWN 도 통과한다. 하나라도 빠지면 차단.
+  const ALL = ["low", "medium", "high", "xhigh", "max"];
+  const FULL_MODEL = { provider: "openai", family: "fam-d", version: "1", id: "prov-d-m4", enabled: true,
+    efforts: { low: true, medium: true, high: true, xhigh: true, max: true }, modes: { standard: true, fast: false } };
+  const fullGrades = (levels) => ({ gate: levels.map((effort) => ({ provider: "openai", model: "prov-d-m4", effort })) });
+  const fullEnv = privEnvWith(privPolicy({ models: [...PRIV_MODELS, FULL_MODEL], review_grades: fullGrades(ALL) }), "rpl460-full");
+  const partialEnv = privEnvWith(privPolicy({ models: [...PRIV_MODELS, FULL_MODEL], review_grades: fullGrades(ALL.filter((e) => e !== "max")) }), "rpl460-partial");
+  const dUnknown = () => good({ grade: "gate", reviewer_provider: "codex", reviewer_model: "prov-d-m4", reviewer_effort: "high",
+    reviewer_effort_requested: "high", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only" });
+  clearReceipts(); putReceipt(dUnknown());
+  r = verifyPriv(fullEnv);
+  assert.equal(r.ok, true, `모든 강도가 gate 이상이면 UNKNOWN 도 통과해야 한다: ${r.message}`);
+  n++; console.log("ok - RPL-460: 정책이 아는 모든 강도가 gate 이상이면 effective=UNKNOWN 도 통과한다(강도 무관 허용)");
+  r = verifyPriv(partialEnv);
+  assert.equal(r.ok, false, "강도 하나(max)라도 빠지면 UNKNOWN 은 통과하지 못한다");
+  assert.equal(r.stopped_reason, EVIDENCE, r.message);
+  n++; console.log("ok - RPL-460: 강도 하나(max)라도 빠진 정책에서는 UNKNOWN 을 차단한다");
+
+  // (6) 강도 증거 필드가 서로 맞지 않으면 형식 오류로 거부한다.
+  const badShapes = [
+    good({ reviewer_effort_requested: "low", reviewer_effort_effective: "high", effort_evidence: "runtime_observed" }),
+    good({ reviewer_effort_requested: "medium", reviewer_effort_effective: "UNKNOWN", effort_evidence: "runtime_observed" }),
+    good({ reviewer_effort_requested: "medium", reviewer_effort_effective: "high", effort_evidence: "requested_only" }),
+    good({ reviewer_effort_requested: "medium", reviewer_effort_effective: "HIGH", effort_evidence: "runtime_observed" }),
+    good({ reviewer_effort_requested: "medium", reviewer_effort_effective: "medium", effort_evidence: "trusted" }),
+  ];
+  for (const bad of badShapes) {
+    clearReceipts(); putRaw(bad);
+    r = verifyPriv();
+    assert.equal(r.ok, false);
+    assert.equal(r.stopped_reason, "review_receipt_invalid", `형식 오류로 거부해야 한다: ${JSON.stringify(bad).slice(0, 160)} -> ${r.stopped_reason}`);
+  }
+  n++; console.log("ok - RPL-460: 강도 증거 필드가 서로 맞지 않으면 형식 오류로 거부한다");
+
+  // (7) UNKNOWN 을 high 로 보고하는 경로가 없다: 옛 standard·gate 영수증(강도 미확인)은 로컬 검증에서 막힌다.
+  for (const grade of ["standard", "gate", "high", "expert"]) {
+    clearReceipts(); putLegacy(oldStyle({ grade, reviewer_model: "opus", reviewer_effort: "high" }));
+    r = verify();
+    assert.equal(r.ok, false, `${grade}: 강도 미확인 영수증은 통과하면 안 된다`);
+    assert.equal(r.stopped_reason, EVIDENCE, r.message);
+  }
+  n++; console.log("ok - RPL-460: 옛 standard·gate·high·expert 영수증(강도 미확인)은 로컬 검증에서 EVIDENCE_INSUFFICIENT 로 막힌다");
+
+  // (8) CLI: --reviewer-effort 는 requested, --reviewer-effort-effective 를 줄 때만 관측 강도가 된다.
+  const cliBase = ["record", "--repo", REPO, "--pr", String(PR), "--sha", SHA, "--verdict", "MERGE_READY", "--grade", "gate",
+    "--reviewer-provider", "codex", "--reviewer-model", "prov-a-m1", "--reviewer-effort", "high", "--round", "1",
+    "--blocker", "0", "--major", "0", "--minor", "0", "--reviewer-id", "reviewer-a", "--writer-id", "writer-b"];
+  const noFlag = parseCliArgs(cliBase);
+  assert.equal(noFlag.reviewer_effort, "high");
+  assert.equal(noFlag.reviewer_effort_effective, "UNKNOWN");
+  assert.equal(noFlag.effort_evidence, "requested_only");
+  const withFlag = parseCliArgs([...cliBase, "--reviewer-effort-effective", "high"]);
+  assert.equal(withFlag.reviewer_effort_effective, "high");
+  assert.equal(withFlag.effort_evidence, "runtime_observed");
+  assert.throws(() => parseCliArgs([...cliBase, "--reviewer-effort-effective", "UNKNOWN"]), /reviewer-effort-effective/);
+  assert.throws(() => parseCliArgs([...cliBase, "--reviewer-effort-effective", "ultra"]), /reviewer-effort-effective/);
+  n++; console.log("ok - RPL-460: CLI 기본값은 UNKNOWN·requested_only, --reviewer-effort-effective 를 줄 때만 runtime_observed 가 된다");
+
+  // (9) CLI 기록 경로 end-to-end: 관측 강도 없이는 EVIDENCE_INSUFFICIENT, 관측 강도를 주면 통과한다.
+  clearReceipts();
+  const recNo = runRecord(parseCliArgs(cliBase), { env: privEnv });
+  assert.equal(recNo.ok, false, "관측 강도 없이 기록하면 gate 검증 예상은 거부여야 한다");
+  assert.match(recNo.message, /EVIDENCE_INSUFFICIENT/);
+  clearReceipts();
+  const recYes = runRecord(parseCliArgs([...cliBase, "--reviewer-effort-effective", "high"]), { env: privEnv });
+  assert.equal(recYes.ok, true, recYes.message);
+  assert.equal(verifyPriv().ok, true, "기록된 관측 영수증은 병합 검증을 통과한다");
+  n++; console.log("ok - RPL-460: CLI 기록 경로: 관측 강도 없이는 EVIDENCE_INSUFFICIENT, 관측 강도를 주면 통과");
+}
+
 
 rmSync(stateHome, { recursive: true, force: true });
 assert.equal(existsSync(stateHome), false);

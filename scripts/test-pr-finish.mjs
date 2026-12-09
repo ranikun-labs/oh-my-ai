@@ -227,4 +227,13 @@ await t("RPL-342: 병합 실패 경로에는 후속 안내가 없고 종료 코�
   assert.equal(exitCodeFor(r), EXIT.check_failed);
 });
 
+// RPL-460: 강도 증거 부족(EVIDENCE_INSUFFICIENT)은 일반 검수 거부(23)와 구분되는 전용 종료 코드로 보고된다. 알 수 없는 사유로 묻히지 않는다.
+{
+  const r = { pr: 7, reviewed_sha: SHA, merged: false, merge_sha: null, stopped_reason: "review_receipt_evidence_insufficient" };
+  assert.equal(exitCodeFor(r), EXIT.review_receipt_evidence_insufficient);
+  assert.equal(EXIT.review_receipt_evidence_insufficient, 25);
+  assert.notEqual(EXIT.review_receipt_evidence_insufficient, EXIT.review_receipt_insufficient);
+  n++; console.log("ok - RPL-460: 증거 부족 사유는 전용 종료 코드 25로 보고된다");
+}
+
 console.log(`pr-finish: ${n} tests passed`);

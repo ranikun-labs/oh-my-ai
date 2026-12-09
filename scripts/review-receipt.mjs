@@ -3,16 +3,19 @@
 //   node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard|high|gate|expert>
 //       --reviewer-provider <codex|claude> --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n>
 //       --reviewer-id <id> --writer-id <id>   (--reviewer-provider 생략 시 claude)
+//       [--reviewer-effort-effective <low|medium|high|xhigh|max>]   (RPL-460: 런타임이 실제로 확인한 강도. 생략 시 UNKNOWN)
+//       ※ CLI 는 관측을 스스로 증명하지 못한다. 호출자가 런타임에서 본 값을 넘기는 것이고, 넘긴 값의 진위는 여기서 확인하지 않는다.
 //       [--review-kind delta --base-sha <40hex> --delta-grade <g>]   (생략 시 full. delta 는 이전 full 영수증 위에서만 인정)
 //   node scripts/review-receipt.mjs verify --repo <o/r> --pr <n> --sha <40hex>
 // 종료 코드: verify 통과 0, 거부 1, 사용법 오류 2.
 // 저장 위치: ${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/review-receipts/ (OH_MY_AI_STATE_ROOT 로 덮어쓸 수 있다).
 import { fileURLToPath } from "node:url";
-import { RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, REVIEW_KINDS, GRADE_ORDER } from "./lib/review-receipt.mjs";
+import { RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN } from "./lib/review-receipt.mjs";
+import { EFFORT_LEVELS } from "./lib/model-policy.mjs";
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 const USAGE = `사용법:
-  node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard|high|gate|expert> [--reviewer-provider <codex|claude>] --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id> [--review-kind delta --base-sha <40hex> --delta-grade <g>]
+  node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard|high|gate|expert> [--reviewer-provider <codex|claude>] --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id> [--reviewer-effort-effective <${EFFORT_LEVELS.join("|")}>] [--review-kind delta --base-sha <40hex> --delta-grade <g>]
   node scripts/review-receipt.mjs verify --repo <o/r> --pr <n> --sha <40hex>`;
 
 const VALUE_FLAGS = {
@@ -21,6 +24,7 @@ const VALUE_FLAGS = {
   "--blocker": "blocker", "--major": "major", "--minor": "minor",
   "--reviewer-id": "reviewer_id", "--writer-id": "writer_id", "--reviewer-provider": "reviewer_provider",
   "--review-kind": "review_kind", "--base-sha": "base_sha", "--delta-grade": "delta_grade",
+  "--reviewer-effort-effective": "reviewer_effort_effective",
 };
 
 export function parseCliArgs(argv) {
@@ -47,6 +51,14 @@ export function parseCliArgs(argv) {
     counts[k] = Number(raw[k]);
   }
   if (!/^[1-9][0-9]*$/.test(raw.round ?? "")) throw new Error("--round 는 1 이상의 정수여야 합니다");
+  // RPL-460: --reviewer-effort-effective 는 관측 강도다. 줄 때만 effective 값이 되고 evidence 는 runtime_observed 가 된다.
+  // 생략하면 effective=UNKNOWN, evidence=requested_only 이다(요청 강도는 검수 강도로 인정되지 않는다).
+  if (raw.reviewer_effort_effective !== undefined && !EFFORT_LEVELS.includes(raw.reviewer_effort_effective)) {
+    throw new Error(`--reviewer-effort-effective 는 ${EFFORT_LEVELS.join("|")} 중 하나여야 합니다`);
+  }
+  const effort = raw.reviewer_effort_effective === undefined
+    ? { reviewer_effort_effective: EFFORT_UNKNOWN, effort_evidence: "requested_only" }
+    : { reviewer_effort_effective: raw.reviewer_effort_effective, effort_evidence: "runtime_observed" };
   const kind = raw.review_kind ?? "full";
   if (!REVIEW_KINDS.includes(kind)) throw new Error(`--review-kind 는 ${REVIEW_KINDS.join("|")} 중 하나여야 합니다`);
   const deltaFields = {};
@@ -67,6 +79,7 @@ export function parseCliArgs(argv) {
     reviewer_provider: raw.reviewer_provider ?? "claude",
     reviewer_model: raw.reviewer_model,
     reviewer_effort: raw.reviewer_effort,
+    ...effort,
     round: Number(raw.round),
     findings: counts,
     reviewer_id: raw.reviewer_id ?? null,
@@ -85,7 +98,11 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
     review_kind: opts.review_kind,
     ...(opts.review_kind === "delta" ? { base_sha: opts.base_sha, delta_grade: opts.delta_grade } : {}),
     reviewer_model: opts.reviewer_model,
+    // reviewer_effort 는 호환용이며 요청 강도(requested)와 같다. 강도 판정은 effective 와 evidence 로 한다.
     reviewer_effort: opts.reviewer_effort,
+    reviewer_effort_requested: opts.reviewer_effort,
+    reviewer_effort_effective: opts.reviewer_effort_effective,
+    effort_evidence: opts.effort_evidence,
     round: opts.round,
     findings: opts.findings,
     reviewer_id: opts.reviewer_id,
