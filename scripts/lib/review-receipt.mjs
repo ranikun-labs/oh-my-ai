@@ -87,10 +87,17 @@ export function loadPrivateReviewGrades(env = process.env) {
 }
 
 // 모델 이름(예: "opus", "claude-opus-4")에서 계열을 찾아 서열 번호를 돌려준다. 못 찾으면 -1. legacy 판정 전용.
+// RPL-471: 계열 단어는 구분자(공백 - _ . : /)로 나눈 토큰이 정확히 일치할 때만 본다(부분 문자열 금지).
+// 공식 형태만 인정한다: 이름이 계열 단어 하나("opus")이거나, 첫 토큰이 claude 이고 계열 토큰이 정확히 하나("claude-opus-4").
+// 임의 접두어 + 계열 단어("fake-opus"), 계열 단어 둘 이상(모호)은 -1 로 차단한다(fail-closed).
 export function modelRank(policy, model) {
   if (typeof model !== "string") return -1;
-  const lower = model.toLowerCase();
-  return policy.legacy.model_order.findIndex((family) => new RegExp(`(^|[^a-z])${family}([^a-z]|$)`).test(lower));
+  const tokens = model.toLowerCase().split(/[\s\-_.:/]+/).filter((t) => t !== "");
+  const families = policy.legacy.model_order;
+  const hits = families.filter((f) => tokens.includes(f));
+  if (hits.length !== 1) return -1;
+  if (!(tokens.length === 1 || tokens[0] === "claude")) return -1;
+  return families.indexOf(hits[0]);
 }
 
 export function effortRank(policy, effort) {
