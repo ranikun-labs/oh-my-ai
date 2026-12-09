@@ -90,6 +90,15 @@ export function validateEnvelope(env, options) {
   if (!MESSAGE_TYPES.includes(env.type)) return fail("unknown_type");
   if (!AUTHORITY_CLASSES.includes(env.authority_class)) return fail("unknown_authority_class");
 
+  // 받는 세션은 이 세션이어야 한다. 자기 자신에게 보낸 메시지도 거절한다.
+  if (env.to !== options.self) return fail("wrong_recipient");
+  if (env.from === options.self) return fail("self_message");
+
+  // 답(answer·info_response)은 무엇에 대한 답인지 적혀 있어야 한다.
+  if ((env.type === "answer" || env.type === "info_response") && env.in_reply_to === null) {
+    return fail("missing_in_reply_to");
+  }
+
   const expires = toMillis(env.expires);
   const replyBy = toMillis(env.reply_by);
   const sentAt = toMillis(env.sent_at);

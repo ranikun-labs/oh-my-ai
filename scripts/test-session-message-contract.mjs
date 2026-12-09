@@ -40,6 +40,17 @@ function check(env, extra = {}) {
 assert.deepEqual(check(envelope()), { ok: true, reason: null }, "valid envelope must pass");
 assert.deepEqual(check(envelope({ in_reply_to: "msg-0000", type: "answer" })), { ok: true, reason: null }, "answer with in_reply_to must pass");
 assert.deepEqual(check(envelope({ hops: MAX_HOPS })), { ok: true, reason: null }, "hops at the limit must pass");
+assert.deepEqual(check(envelope({ in_reply_to: "msg-0000", type: "info_response" })), { ok: true, reason: null }, "info_response with in_reply_to must pass");
+
+// 1-1. 받는 세션이 다르면 거절한다(F1). 자기 자신에게 보낸 메시지도 거절한다.
+assert.equal(check(envelope({ to: "session-other-example" })).reason, "wrong_recipient", "message for another session must reject");
+assert.equal(check(envelope({ from: SELF, to: SELF, wait_chain: [] })).reason, "self_message", "self-sent message must reject");
+assert.equal(check(envelope({ from: SELF })).reason, "self_message", "from equal to self must reject even when to matches");
+
+// 1-2. 답(answer·info_response)은 in_reply_to가 필수다(F1)
+assert.equal(check(envelope({ type: "answer", in_reply_to: null })).reason, "missing_in_reply_to", "answer without in_reply_to must reject");
+assert.equal(check(envelope({ type: "info_response", in_reply_to: null })).reason, "missing_in_reply_to", "info_response without in_reply_to must reject");
+assert.deepEqual(check(envelope({ type: "question", in_reply_to: null })), { ok: true, reason: null }, "question may start without in_reply_to");
 
 // 2. 필수 필드 누락은 필드별로 거절한다
 for (const field of REQUIRED_FIELDS) {
@@ -142,7 +153,12 @@ for (const [label, phrase] of [
   ["trust card still applies", "§6.3의 신뢰 카드 조건은 이 경로에도 그대로 적용된다"],
   ["platform policy not bypassed", "신뢰 기기 제한과 플랫폼 보안 정책은 우회하지 않는다."],
   ["protected recipient pull", "보호 수신자 방향은 pull+timer(T2+T3)가 정상 경로다."],
-  ["section 6 relay still recovery", "§6.3의 결과 회수는 실패 복구 경로로 유지한다"],
+  ["section 6 result pull is normal path", "§6.3의 마지막 답변 회수는 하위→Order 결과 회수의 정상 경로다"],
+  ["platform metadata sender check", "보낸 세션은 §6.2처럼 플랫폼 메타데이터로 확인하고, 본문 from으로 확인하지 않는다."],
+  ["relay non-approval list is full ref", "어떤 유형·authority_class도 §6.2 \"전달로 승인할 수 없는 것\"을 승인하지 못한다."],
+  ["section 6 wins conflicts", "§7이 §6과 부딪히면 §6이 우선한다."],
+  ["T1 not default without owner", "T1 직접 전송을 기본 경로로 바꾸는 것은 Owner 결정 전까지 적용하지 않는다."],
+  ["T3 no invented cap", "반복 횟수·간격 상한은 Owner 미확정이다. 결정 전에는 메시지 1건당 1회 기상만 한다."],
   ["reject list fail-closed", "fail-closed"],
 ]) assert.ok(sec7.includes(phrase), `section 7 must keep ${label}: ${phrase}`);
 
