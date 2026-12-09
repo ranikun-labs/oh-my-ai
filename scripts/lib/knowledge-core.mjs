@@ -608,13 +608,6 @@ export function keywordsOf(topic) {
   return (topic ?? "").split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
 }
 
-// 다중 단어 topic 의 최소 일치 키워드 수(RPL-487). 1·2개는 기존처럼 1개 이상이면 남는다(2단어 재현율 회귀 방지).
-// 3개 이상이면 올림 절반 이상이 맞아야 남는다. 한 단어(예: policy)만 맞는 무관 문서가 effective 에 섞이는 것을 막는다.
-// 숨은 비용: 2단어 topic 의 한 단어 노이즈는 그대로 남는다(의도된 한계, 테스트에 고정).
-export function minKeywordMatches(distinctKeyCount) {
-  return distinctKeyCount <= 2 ? 1 : Math.ceil(distinctKeyCount / 2);
-}
-
 // 본문 H1~H3 소제목(코드 펜스 안 줄 제외). 매칭 전용이다. 응답·manifest에는 싣지 않는다(ADR-0009 §3.1, RPL-418).
 export function readHeadings(text) {
   const out = [];
@@ -662,9 +655,6 @@ export function judgeRepo(repoId, docs, opts, keys) {
     const matched = keys.length ? matchTopic(d, keys) : [];
     if (keys.length && matched.length === 0) continue;
     const j = judge(d, byId, cyclic);
-    // 정확한 ID·경로 키워드는 임계값과 무관하게 포함한다(RPL-487). uncertain 은 단정하지 않는 판정이라 임계값 미달로 조용히 사라지면 안 된다.
-    const exact = keys.some(k => k === String(d.id).toLowerCase() || k === String(d.path).toLowerCase());
-    if (keys.length && !exact && j.eligibility !== "uncertain" && new Set(matched).size < minKeywordMatches(new Set(keys).size)) continue;
     const base = { repo: repoId, id: d.id, path: d.path, type: d.type, title: d.title ?? null, status: d.status, ...(d.status_raw !== undefined ? { status_raw: d.status_raw } : {}) };
     let eligibility = j.eligibility;
     let reason = j.reason;
