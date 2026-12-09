@@ -1264,6 +1264,66 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
 }
 
 
+// ---- 10. RPL-460 보완: UNKNOWN 판정은 비공개 정책에서 "켜진" 강도만 본다(꺼진 강도는 검사 대상이 아니다) ----
+{
+  const FX_PART = { provider: "openai", family: "fam-e", version: "1", id: "prov-e-m5", enabled: true,
+    efforts: { low: true, medium: true, high: true, xhigh: false, max: false }, modes: { standard: true, fast: false } };
+  const FX_DISABLED = { provider: "openai", family: "fam-f", version: "1", id: "prov-f-m6", enabled: false,
+    efforts: { low: true, medium: true, high: true, xhigh: true, max: true }, modes: { standard: true, fast: false } };
+  const FX_ALL_OFF = { provider: "openai", family: "fam-g", version: "1", id: "prov-g-m7", enabled: true,
+    efforts: { low: false, medium: false, high: false, xhigh: false, max: false }, modes: { standard: true, fast: false } };
+  const EVIDENCE = "review_receipt_evidence_insufficient";
+  const unk = (model) => good({
+    grade: "gate", reviewer_provider: "codex", reviewer_model: model, reviewer_effort: "high",
+    reviewer_effort_requested: "high", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only",
+  });
+  const runCase = (name, model, reviewGrades) => {
+    const e = privEnvWith(privPolicy({ models: [...PRIV_MODELS, FX_PART, FX_DISABLED, FX_ALL_OFF], review_grades: reviewGrades }), name);
+    clearReceipts(); putReceipt(unk(model));
+    return verifyIn(e);
+  };
+  const onLevelsOk = { gate: [
+    { provider: "openai", model: "prov-e-m5", effort: "low" },
+    { provider: "openai", model: "prov-e-m5", effort: "medium" },
+    { provider: "openai", model: "prov-e-m5", effort: "high" },
+  ] };
+
+  // (a) 켜진 강도 전부가 gate 이상이고 꺼진 강도(xhigh, max)는 목록에 없다 → 통과해야 한다(수정 전에는 꺼진 xhigh 때문에 차단).
+  let r = runCase("rpl460b-a", "prov-e-m5", onLevelsOk);
+  assert.equal(r.ok, true, `켜진 강도 전부 허용이면 꺼진 강도 미등록과 무관하게 통과해야 한다: ${r.message}`);
+  n++; console.log("ok - RPL-460 보완(a): 켜진 강도가 전부 gate 이상이면 꺼진 강도 미등록과 무관하게 UNKNOWN 을 통과한다");
+
+  // (b1) 켜진 강도 하나(medium)가 목록에 없다 → 차단.
+  r = runCase("rpl460b-b1", "prov-e-m5", { gate: onLevelsOk.gate.filter((t) => t.effort !== "medium") });
+  assert.equal(r.ok, false, "켜진 강도 하나라도 미등록이면 차단해야 한다");
+  assert.equal(r.stopped_reason, EVIDENCE, r.message);
+  n++; console.log("ok - RPL-460 보완(b1): 켜진 강도가 목록에 없으면 EVIDENCE_INSUFFICIENT 로 차단한다");
+
+  // (b2) 켜진 강도 high 가 gate 보다 낮은 등급(high)에만 있다 → 등급 미달로 차단.
+  r = runCase("rpl460b-b2", "prov-e-m5", { gate: onLevelsOk.gate.filter((t) => t.effort !== "high"), high: [{ provider: "openai", model: "prov-e-m5", effort: "high" }] });
+  assert.equal(r.ok, false, "켜진 강도가 요구 등급보다 낮으면 차단해야 한다");
+  assert.equal(r.stopped_reason, EVIDENCE, r.message);
+  n++; console.log("ok - RPL-460 보완(b2): 켜진 강도가 요구 등급 미달이면 차단한다");
+
+  // (c1) 모델이 정책에 없다 → 차단(완화 금지).
+  r = runCase("rpl460b-c1", "prov-h-m8", onLevelsOk);
+  assert.equal(r.ok, false, "정책에 없는 모델은 차단해야 한다");
+  assert.equal(r.stopped_reason, EVIDENCE, r.message);
+  n++; console.log("ok - RPL-460 보완(c1): 정책에 없는 모델은 EVIDENCE_INSUFFICIENT 로 차단한다");
+
+  // (c2) 모델이 disabled 다 → 차단.
+  r = runCase("rpl460b-c2", "prov-f-m6", onLevelsOk);
+  assert.equal(r.ok, false, "disabled 모델은 차단해야 한다");
+  assert.equal(r.stopped_reason, EVIDENCE, r.message);
+  n++; console.log("ok - RPL-460 보완(c2): disabled 모델은 EVIDENCE_INSUFFICIENT 로 차단한다");
+
+  // (c3) 모델은 켜져 있으나 켜진 강도가 0개 → 차단(검사할 강도가 없으면 통과시키지 않는다).
+  r = runCase("rpl460b-c3", "prov-g-m7", onLevelsOk);
+  assert.equal(r.ok, false, "켜진 강도가 0개인 모델은 차단해야 한다");
+  assert.equal(r.stopped_reason, EVIDENCE, r.message);
+  n++; console.log("ok - RPL-460 보완(c3): 켜진 강도가 0개인 모델은 EVIDENCE_INSUFFICIENT 로 차단한다");
+}
+
 rmSync(stateHome, { recursive: true, force: true });
 assert.equal(existsSync(stateHome), false);
 console.log(`test-review-receipt: ok (${n} tests)`);
