@@ -1117,36 +1117,6 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   clearReceipts();
 }
 
-// ---- 11. RPL-471: legacy 모델 계열 판정은 이름 부분 문자열이 아니라 공식 형태 토큰으로만 인정한다 ----
-// 우회 예: 임의 이름에 상위 계열 단어(opus)만 붙이면 gate 검수자로 통과했다. 비공개 정책이 없는 legacy 경로에서 도달한다.
-{
-  const legacyCheck = (grade, model) => {
-    clearReceipts();
-    putReceipt(good({ grade, reviewer_model: model, reviewer_effort: "high" }));
-    return verify();
-  };
-  // 인정돼야 하는 공식 형태(회귀): 계열 단어가 독립 토큰이고 이름이 공식 형태다.
-  const officialPass = [["gate", "opus"], ["gate", "claude-opus-4"], ["gate", "claude-3-opus-20240229"], ["gate", "Claude_Opus.4"],
-    ["low", "sonnet"], ["low", "claude-3-5-sonnet-20241022"], ["standard", "opus"]];
-  for (const [g, m] of officialPass) {
-    const r = legacyCheck(g, m);
-    assert.equal(r.ok, true, `공식 형태 ${m} 은 ${g} 에서 통과해야 한다: ${r.message}`);
-  }
-  n++; console.log("ok - RPL-471 회귀: 공식 형태 모델 이름(alias·claude-계열 토큰)은 기존대로 통과한다");
-
-  // 우회·모호 이름: 상위 계열 단어가 들어 있어도 공식 형태가 아니거나 계열이 모호하면 인정하지 않는다(insufficient 로 차단).
-  const bypass = [
-    ["gate", "fake-opus"], ["gate", "opus-lookalike"], ["gate", "FAKE-OPUS"], ["gate", "unrelated-opus-clone"],
-    ["gate", "opus4"], ["low", "claude-opus-sonnet-fake"], ["gate", "claude-opus-haiku-fake"], ["low", "fake-haiku"],
-  ];
-  for (const [g, m] of bypass) {
-    const r = legacyCheck(g, m);
-    assert.equal(r.ok, false, `우회 이름 ${m} 이 ${g} 를 통과하면 안 된다: ${r.message}`);
-    assert.equal(r.stopped_reason, "review_receipt_insufficient", `${m}: ${r.message}`);
-  }
-  n++; console.log("ok - RPL-471 우회: 임의 이름에 계열 단어만 붙인 것과 계열 모호 이름은 legacy 에서 차단된다");
-}
-
 // ---- 9. RPL-460: 요청 강도(requested)와 관측 강도(effective)를 나눠 판정한다 ----
 // effective=UNKNOWN 은 어떤 강도로도 간주하지 않는다. 강도와 무관하게 허용되는 등급만 통과하고, 나머지는 EVIDENCE_INSUFFICIENT 로 막는다.
 {
@@ -1322,6 +1292,35 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(r.ok, false, "켜진 강도가 0개인 모델은 차단해야 한다");
   assert.equal(r.stopped_reason, EVIDENCE, r.message);
   n++; console.log("ok - RPL-460 보완(c3): 켜진 강도가 0개인 모델은 EVIDENCE_INSUFFICIENT 로 차단한다");
+}
+// ---- 11. RPL-471: legacy 모델 계열 판정은 이름 부분 문자열이 아니라 공식 형태 토큰으로만 인정한다 ----
+// 우회 예: 임의 이름에 상위 계열 단어(opus)만 붙이면 gate 검수자로 통과했다. 비공개 정책이 없는 legacy 경로에서 도달한다.
+{
+  const legacyCheck = (grade, model) => {
+    clearReceipts();
+    putReceipt(good({ grade, reviewer_model: model, reviewer_effort: "high" }));
+    return verify();
+  };
+  // 인정돼야 하는 공식 형태(회귀): 계열 단어가 독립 토큰이고 이름이 공식 형태다.
+  const officialPass = [["gate", "opus"], ["gate", "claude-opus-4"], ["gate", "claude-3-opus-20240229"], ["gate", "Claude_Opus.4"],
+    ["low", "sonnet"], ["low", "claude-3-5-sonnet-20241022"], ["standard", "opus"]];
+  for (const [g, m] of officialPass) {
+    const r = legacyCheck(g, m);
+    assert.equal(r.ok, true, `공식 형태 ${m} 은 ${g} 에서 통과해야 한다: ${r.message}`);
+  }
+  n++; console.log("ok - RPL-471 회귀: 공식 형태 모델 이름(alias·claude-계열 토큰)은 기존대로 통과한다");
+
+  // 우회·모호 이름: 상위 계열 단어가 들어 있어도 공식 형태가 아니거나 계열이 모호하면 인정하지 않는다(insufficient 로 차단).
+  const bypass = [
+    ["gate", "fake-opus"], ["gate", "opus-lookalike"], ["gate", "FAKE-OPUS"], ["gate", "unrelated-opus-clone"],
+    ["gate", "opus4"], ["low", "claude-opus-sonnet-fake"], ["gate", "claude-opus-haiku-fake"], ["low", "fake-haiku"],
+  ];
+  for (const [g, m] of bypass) {
+    const r = legacyCheck(g, m);
+    assert.equal(r.ok, false, `우회 이름 ${m} 이 ${g} 를 통과하면 안 된다: ${r.message}`);
+    assert.equal(r.stopped_reason, "review_receipt_insufficient", `${m}: ${r.message}`);
+  }
+  n++; console.log("ok - RPL-471 우회: 임의 이름에 계열 단어만 붙인 것과 계열 모호 이름은 legacy 에서 차단된다");
 }
 
 rmSync(stateHome, { recursive: true, force: true });
