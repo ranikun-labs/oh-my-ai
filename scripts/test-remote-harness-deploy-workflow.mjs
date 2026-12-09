@@ -25,7 +25,7 @@ test("workflow permissions는 id-token write와 contents read뿐이다", () => {
 
 test("environment lambda-pilot, concurrency, 저장소·브랜치 조건", () => {
   assert.match(wf, /^\s+environment: lambda-pilot$/m);
-  assert.match(wf, /group: \$\{\{ \(github\.event_name == 'workflow_dispatch' && inputs\.action == 'stop'\) && 'remote-harness-lambda-stop' \|\| 'remote-harness-lambda-pilot' \}\}\n\s+cancel-in-progress: false/);
+  assert.match(wf, /group: \$\{\{ \(github\.event_name == 'workflow_dispatch' && \(inputs\.action == 'stop' \|\| inputs\.action == 'resume'\)\) && 'remote-harness-lambda-control' \|\| 'remote-harness-lambda-pilot' \}\}\n\s+cancel-in-progress: false/);
   assert.match(wf, /if: github\.repository == 'ranikun-labs\/oh-my-ai' && github\.ref == 'refs\/heads\/master'/);
   assert.match(wf, /role-duration-seconds: 900/);
   assert.match(wf, /role-to-assume: \$\{\{ vars\.AWS_DEPLOY_ROLE_ARN \}\}/);
