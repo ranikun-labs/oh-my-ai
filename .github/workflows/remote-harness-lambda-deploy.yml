@@ -3,13 +3,15 @@ name: Remote harness Lambda pilot deploy
 # RPL-292: 원격 하네스 시범 서버를 GitHub Actions에서 배포·점검·정지·해제한다.
 # - 장기 AWS 키 없음: GitHub OIDC로 역할을 맡는다 (server/deploy/github-oidc-deploy-role.yaml).
 # - 승인 버튼 없음: environment lambda-pilot 에 필수 검토자(Required reviewers)를 두지 않는다.
-#   master 병합이 Owner 승인이며, 병합되면 deploy가 자동 실행된다. 배포 브랜치는 master만 허용하는 규칙이 필수다.
+#   RPL-459: push 트리거를 제거했다. master 병합만으로는 배포되지 않는다. 배포는 Owner가 workflow_dispatch(action=deploy)로 직접 실행한다.
+#   배포 브랜치는 master만 허용하는 규칙이 필수다.
 # - 실제 배포 로직은 server/deploy/lambda-pilot.sh 하나만 쓴다. destroy·delete-url·fetch-token 은 이 workflow에 없다 (Owner 로컬 전용).
 # - 이 workflow는 토큰을 출력하지 않고 workflow 코드가 값을 다루지 않는다. 다만 deploy는 토큰을 유지하려고 스크립트가
 #   기존 Lambda 환경변수를 메모리·600 임시 파일로 읽고, 배포 역할은 그 값을 읽고 바꿀 수 있다 (README "알려진 한계").
 # 설정 절차는 server/deploy/README.md 의 "GitHub Actions 배포"를 본다.
 
 on:
+  # RPL-459: push 트리거 없음. 소스 병합은 배포를 실행하지 않는다. 배포·정지·재개는 아래 입력으로 사람이 직접 실행한다.
   workflow_dispatch:
     inputs:
       action:
@@ -21,22 +23,13 @@ on:
           - stop
           - resume
         default: status
-  push:
-    branches:
-      - master
-    paths:
-      - "server/**"
-      - "contracts/**"
-      - "scripts/lib/**"
-      - "config/knowledge-repos.json"
-      - ".github/workflows/remote-harness-lambda-deploy.yml"
 
 permissions:
   id-token: write
   contents: read
 
 # stop과 resume은 같은 제어 그룹을 써서 순서가 뒤집히지 않게 한다(늦게 도는 resume이 방금 건 stop을 되돌리는 것을 막는다).
-# 제어 그룹 안에서 대기 중인 실행은 가장 최근 것으로 대체된다(최근 의도 우선). push·deploy·status는 기존 그룹이다.
+# 제어 그룹 안에서 대기 중인 실행은 가장 최근 것으로 대체된다(최근 의도 우선). deploy·status는 pilot 그룹이다(RPL-459: push 이벤트 없음).
 # deploy와 resume이 겹쳐도 deploy는 기존 함수에 양수 동시 실행을 쓰지 않는다. 정지는 deploy의 시작·업로드 직전·끝 재확인으로 지켜진다.
 concurrency:
   group: ${{ (github.event_name == 'workflow_dispatch' && (inputs.action == 'stop' || inputs.action == 'resume')) && 'remote-harness-lambda-control' || 'remote-harness-lambda-pilot' }}
@@ -44,13 +37,14 @@ concurrency:
 
 jobs:
   pilot:
-    name: Lambda pilot ${{ github.event_name == 'workflow_dispatch' && inputs.action || 'deploy' }}
+    name: Lambda pilot ${{ inputs.action }}
     if: github.repository == 'ranikun-labs/oh-my-ai' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: lambda-pilot
     env:
-      PILOT_ACTION: ${{ github.event_name == 'workflow_dispatch' && inputs.action || 'deploy' }}
+      # RPL-459: 'deploy' 기본값 폴백을 없앴다. 입력이 비어 있으면 Validate inputs 단계가 거부한다(fail closed).
+      PILOT_ACTION: ${{ inputs.action }}
       FUNCTION_NAME: ranikun-remote-harness-pilot
       AWS_REGION: ${{ vars.AWS_REGION }}
       AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}

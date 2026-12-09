@@ -15,6 +15,22 @@ const strip = (t) => t.split("\n").filter((l) => !/^\s*#/.test(l)).map((l) => l.
 const wf = strip(WF);
 const cf = strip(CF);
 
+// RPL-459: 소스 병합(push)만으로 운영 Lambda 배포가 실행되던 사고를 막는다.
+// on 블록에 workflow_dispatch만 있어야 하고, push 트리거와 push 전제의 기본 action 폴백이 없어야 한다.
+test("RPL-459: on은 workflow_dispatch만 있다(push 트리거 없음, 병합으로 배포되지 않는다)", () => {
+  const onLines = [];
+  let inOn = false;
+  for (const l of WF.split("\n")) {
+    if (/^on:\s*$/.test(l)) { inOn = true; continue; }
+    if (inOn && /^\S/.test(l)) break;
+    if (inOn && /^  [^\s#]/.test(l)) onLines.push(l.trim());
+  }
+  assert.deepEqual(onLines, ["workflow_dispatch:"]);
+  assert.doesNotMatch(wf, /^\s*push:/m);
+  assert.doesNotMatch(wf, /\|\|\s*'deploy'/, "push 전제의 기본 action 폴백('deploy')이 남아 있다");
+  assert.match(wf, /PILOT_ACTION: \$\{\{ inputs\.action \}\}/);
+});
+
 test("workflow permissions는 id-token write와 contents read뿐이다", () => {
   const m = wf.match(/^permissions:\n((?:[ ]{2}\S.*\n)+)/m);
   assert.ok(m, "top-level permissions 필요");
