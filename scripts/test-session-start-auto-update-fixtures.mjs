@@ -9,7 +9,10 @@ import { fileURLToPath } from "node:url";
 import {
   AUTO_UPDATE_THROTTLE_MS,
   CANONICAL_REMOTE,
+  finishInstall,
+  installScript,
   normalizeRemoteUrl,
+  recordManagedHead,
   runSessionStartAutoUpdate,
 } from "./lib/session-start-auto-update.mjs";
 
@@ -390,24 +393,50 @@ test("hook entry point: opt-out keeps the session output unchanged", () => {
 // ---- detached 관리 체크아웃 경로 (Cloud 개인 환경, RPL-481/RPL-205) ----
 // 픽스처 원격 기본 브랜치는 main 이므로 targetBranch 로 main 을 넘긴다(실제 기본값은 master).
 const DETACHED = { targetBranch: "main" };
+const MINUTE = 60 * 1000;
+const HOUR = 60 * MINUTE;
+const stateDirOf = (f) => path.join(f.stateHome, "oh-my-ai");
+const stateFilePath = (f) => path.join(stateDirOf(f), "auto-update-state.json");
+const lockFilePath = (f) => path.join(stateDirOf(f), "auto-update.lock");
+const readState = (f) => JSON.parse(fs.readFileSync(stateFilePath(f), "utf8"));
+const setLockMtime = (f, ms) => fs.utimesSync(lockFilePath(f), ms / 1000, ms / 1000);
+
 function detachedFixture(label, options) {
   const f = makeFixture(label, options);
   git(f.clone, ["checkout", "-q", "--detach"]);
   return f;
 }
-function fakeInstall(calls) {
+
+// 하네스가 관리하는 detached 체크아웃으로 표시한다(setup 의 record-managed-head). 실패하면 픽스처를 버린다.
+function manage(f) {
+  assert.equal(recordManagedHead({ env: f.env(), canonicalOrigin: f.origin }), true, "managed checkout must be recorded");
+  return f;
+}
+
+// 설치 실행을 대체한다. 호출 기록과 시작 여부만 남긴다. 실제 installer 는 아래 별도 테스트에서만 돌린다.
+function fakeInstall(calls, { started = true } = {}) {
   return (ctx) => {
     calls.push(ctx.steps);
-    return `${ctx.steps.join(" + ")} running in background`;
+    return { started, note: `${ctx.steps.join(" + ")} running in background` };
   };
 }
 
-test("detached + clean + ancestor: moves to origin tip, runs install once, reports one line", () => {
-  const f = detachedFixture("detached-clean");
+function runDetached(f, { now = NOW, calls = [], started = true, runInstall } = {}) {
+  return runSessionStartAutoUpdate({
+    env: f.env(),
+    now,
+    canonicalOrigin: f.origin,
+    ...DETACHED,
+    runInstall: runInstall ?? fakeInstall(calls, { started }),
+  });
+}
+
+test("detached + managed + clean + ancestor: moves to origin tip, runs install once, reports one line", () => {
+  const f = manage(detachedFixture("detached-clean"));
   const target = advanceRemote(f);
   const before = head(f);
   const calls = [];
-  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, ...DETACHED, runInstall: fakeInstall(calls) });
+  const out = runDetached(f, { calls });
   assert.equal(out.applied, true);
   assert.equal(head(f), target);
   assert.notEqual(head(f), before);
@@ -415,25 +444,29 @@ test("detached + clean + ancestor: moves to origin tip, runs install once, repor
   assert.notEqual(symbolic.status, 0, "must stay detached");
   assert.deepEqual(calls, [["install-shared"]]);
   assert.match(out.message, /^oh-my-ai updated [0-9a-f]{7}→[0-9a-f]{7}; install-shared running in background/);
+  assert.match(out.message, /설치 진행 중, 최신 안전장치 적용 미확정/);
+  const state = readState(f);
+  assert.equal(state.checkout_sha, target);
+  assert.equal(state.install_status, "running");
 });
 
 test("detached + clean: installs dev-main-flow only when it was installed before", () => {
-  const f = detachedFixture("detached-devflow");
+  const f = manage(detachedFixture("detached-devflow"));
   advanceRemote(f);
   fs.mkdirSync(path.join(f.home, ".agents", "skills", "dev-main-flow"), { recursive: true });
   const calls = [];
-  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, ...DETACHED, runInstall: fakeInstall(calls) });
+  const out = runDetached(f, { calls });
   assert.equal(out.applied, true);
   assert.deepEqual(calls, [["install-shared", "install-dev-main-flow"]]);
 });
 
-test("detached + dirty tracked file: skipped without fetch or stamp", () => {
-  const f = detachedFixture("detached-dirty");
+test("detached + dirty tracked file: skipped without fetch, stamp, or install", () => {
+  const f = manage(detachedFixture("detached-dirty"));
   advanceRemote(f);
   const before = head(f);
   fs.writeFileSync(path.join(f.clone, "VERSION"), "local edit\n");
   const calls = [];
-  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, ...DETACHED, runInstall: fakeInstall(calls) });
+  const out = runDetached(f, { calls });
   assert.deepEqual(out, { applied: false, message: "" });
   assert.equal(head(f), before);
   assert.equal(fs.existsSync(f.stamp), false);
@@ -441,50 +474,205 @@ test("detached + dirty tracked file: skipped without fetch or stamp", () => {
 });
 
 test("detached + untracked file: skipped", () => {
-  const f = detachedFixture("detached-untracked");
+  const f = manage(detachedFixture("detached-untracked"));
   advanceRemote(f);
   const before = head(f);
   fs.writeFileSync(path.join(f.clone, "scratch.txt"), "x\n");
   const calls = [];
-  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, ...DETACHED, runInstall: fakeInstall(calls) }).applied, false);
+  assert.equal(runDetached(f, { calls }).applied, false);
   assert.equal(head(f), before);
   assert.equal(calls.length, 0);
 });
 
-test("detached + local commit not in origin history: skipped, HEAD kept", () => {
+test("detached + local commit not in origin history: HEAD kept, never moved to origin", () => {
+  // 기록된 HEAD가 로컬 커밋이면 분기 때문에 옮기지 않는다. 설치 확정 상태가 아니므로 현재 HEAD의 설치만 다시 시도한다.
   const f = detachedFixture("detached-local-commit");
   advanceRemote(f);
   fs.writeFileSync(path.join(f.clone, "local.txt"), "local\n");
   git(f.clone, ["add", "."]);
   git(f.clone, ["commit", "-qm", "local commit"]);
+  manage(f);
   const before = head(f);
   const calls = [];
-  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, ...DETACHED, runInstall: fakeInstall(calls) });
-  assert.deepEqual(out, { applied: false, message: "" });
-  assert.equal(head(f), before);
-  assert.equal(calls.length, 0);
+  const out = runDetached(f, { calls });
+  assert.equal(out.applied, false);
+  assert.match(out.message, /설치 재시도/);
+  assert.equal(head(f), before, "HEAD must stay on the local commit");
+  assert.equal(calls.length, 1, "only the install of the current HEAD is retried");
 });
 
 test("detached + merge in progress: skipped", () => {
-  const f = detachedFixture("detached-merging");
+  const f = manage(detachedFixture("detached-merging"));
   advanceRemote(f);
   fs.writeFileSync(path.join(f.clone, ".git", "MERGE_HEAD"), `${head(f)}\n`);
   const before = head(f);
-  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, ...DETACHED, runInstall: fakeInstall([]) }).applied, false);
+  assert.equal(runDetached(f, { calls: [] }).applied, false);
   assert.equal(head(f), before);
+});
+
+test("detached + no managed state (unmanaged or human-pinned checkout): never moved, never installed", () => {
+  // 수동 설치나 검수용 고정 체크아웃처럼 setup 이 관리 대상으로 기록하지 않은 HEAD는 절대 옮기지 않는다.
+  const f = detachedFixture("detached-unmanaged");
+  advanceRemote(f);
+  const before = head(f);
+  const calls = [];
+  assert.deepEqual(runDetached(f, { calls }), { applied: false, message: "" });
+  assert.equal(head(f), before);
+  assert.equal(fs.existsSync(stateFilePath(f)), false);
+  assert.equal(calls.length, 0);
+});
+
+test("detached + managed state differs from HEAD (human pinned another SHA): never moved or installed, state kept", () => {
+  const f = manage(detachedFixture("detached-pinned"));
+  const pinned = advanceRemote(f);
+  advanceRemote(f);
+  git(f.clone, ["fetch", "-q", "origin"]);
+  git(f.clone, ["checkout", "-q", "--detach", pinned]);
+  const stateBefore = readState(f);
+  assert.notEqual(stateBefore.checkout_sha, pinned);
+  const calls = [];
+  assert.deepEqual(runDetached(f, { calls }), { applied: false, message: "" });
+  assert.equal(head(f), pinned);
+  assert.deepEqual(readState(f), stateBefore, "state must not change on skip");
+  assert.equal(calls.length, 0);
+});
+
+test("detached + managed: state follows HEAD after a move, and the next move works after the throttle", () => {
+  const f = manage(detachedFixture("detached-rerecord"));
+  const first = advanceRemote(f);
+  assert.equal(runDetached(f, { calls: [] }).applied, true);
+  assert.equal(head(f), first);
+  assert.equal(readState(f).checkout_sha, first, "state must follow the new HEAD");
+  // 실제 설치 프로세스가 끝나면 finish-install 이 잠금을 푼다. 이 단계를 생략하면 잠금이 남아 다음 갱신이 막힌다.
+  assert.equal(finishInstall({ env: f.env(), sha: first, exitCode: 0, now: NOW }), true);
+  const second = advanceRemote(f);
+  assert.equal(runDetached(f, { now: NOW + HOUR * 6 + 1, calls: [] }).applied, true);
+  assert.equal(head(f), second);
+  assert.equal(readState(f).checkout_sha, second);
+});
+
+test("install lock held by another session: skipped, nothing fetched or moved, message says it is installing", () => {
+  const f = manage(detachedFixture("detached-locked"));
+  advanceRemote(f);
+  const before = head(f);
+  fs.writeFileSync(lockFilePath(f), `${NOW}\n`);
+  setLockMtime(f, NOW - MINUTE);
+  const calls = [];
+  const out = runDetached(f, { calls });
+  assert.equal(out.applied, false);
+  assert.match(out.message, /설치·갱신 중/);
+  assert.equal(head(f), before);
+  assert.equal(calls.length, 0);
+  assert.equal(fs.existsSync(lockFilePath(f)), true, "a busy lock belongs to the other session");
+});
+
+test("install lock older than 30 minutes is reclaimed and the update proceeds", () => {
+  const f = manage(detachedFixture("detached-stale-lock"));
+  const target = advanceRemote(f);
+  fs.writeFileSync(lockFilePath(f), `${NOW}\n`);
+  setLockMtime(f, NOW - 31 * MINUTE);
+  const calls = [];
+  assert.equal(runDetached(f, { calls }).applied, true);
+  assert.equal(head(f), target);
+  assert.equal(calls.length, 1);
+});
+
+test("install result: success records installed_sha and releases the lock; failure keeps the previous installed_sha", () => {
+  const f = manage(detachedFixture("detached-result"));
+  const first = advanceRemote(f);
+  assert.equal(runDetached(f, { calls: [] }).applied, true);
+  assert.equal(finishInstall({ env: f.env(), sha: first, exitCode: 0, now: NOW }), true);
+  let state = readState(f);
+  assert.equal(state.install_status, "succeeded");
+  assert.equal(state.installed_sha, first);
+  assert.equal(fs.existsSync(lockFilePath(f)), false, "lock released by the finished install");
+  // 설치가 확정된 뒤 같은 날 다시 열어도 조용하다(최신 적용됨 상태에는 안내를 붙이지 않는다).
+  assert.deepEqual(runDetached(f, { now: NOW + MINUTE, calls: [] }), { applied: false, message: "" });
+
+  const second = advanceRemote(f);
+  assert.equal(runDetached(f, { now: NOW + HOUR * 6 + 1, calls: [] }).applied, true);
+  assert.equal(finishInstall({ env: f.env(), sha: second, exitCode: 1, now: NOW + HOUR * 6 + 1 }), false);
+  state = readState(f);
+  assert.equal(state.install_status, "failed");
+  assert.equal(state.checkout_sha, second);
+  assert.equal(state.installed_sha, first, "previous successful install must be kept");
+  assert.equal(state.exit_code, 1);
+  assert.equal(fs.existsSync(lockFilePath(f)), false);
+});
+
+test("failed install is retried on the next session even when HEAD is already the latest", () => {
+  const f = manage(detachedFixture("detached-retry"));
+  const first = advanceRemote(f);
+  const calls = [];
+  runDetached(f, { calls });
+  finishInstall({ env: f.env(), sha: first, exitCode: 2, now: NOW });
+  const out = runDetached(f, { now: NOW + 2 * MINUTE, calls });
+  assert.equal(out.applied, false, "no new commit, so HEAD does not move");
+  assert.match(out.message, /설치 재시도/);
+  assert.equal(calls.length, 2, "install must run again");
+  assert.equal(head(f), first);
+  assert.equal(readState(f).install_status, "running");
+});
+
+test("install interrupted by the SessionStart time limit: stale running state and stale lock recover on the next session", () => {
+  // 훅이 5초 제한에 걸려 설치 기동 뒤 상태를 끝내지 못한 상황을 흉내 낸다. 프로세스는 끝났지만 finish 는 없다.
+  const f = manage(detachedFixture("detached-interrupted"));
+  advanceRemote(f);
+  const calls = [];
+  assert.equal(runDetached(f, { calls, now: NOW }).applied, true);
+  assert.equal(readState(f).install_status, "running");
+  setLockMtime(f, NOW);
+  const out = runDetached(f, { now: NOW + 31 * MINUTE, calls });
+  assert.match(out.message, /설치 재시도/, "stale running state must be retried even inside the throttle window");
+  assert.equal(calls.length, 2);
+  assert.equal(readState(f).install_status, "running");
+  assert.equal(readState(f).started_at, new Date(NOW + 31 * MINUTE).toISOString());
+});
+
+test("install cannot start: state marked failed, lock released, update still applied (session not blocked)", () => {
+  const f = manage(detachedFixture("detached-install-throws"));
+  const target = advanceRemote(f);
+  const out = runDetached(f, { runInstall: () => { throw new Error("boom"); } });
+  assert.equal(out.applied, true);
+  assert.equal(head(f), target);
+  assert.match(out.message, /설치 시작 실패/);
+  assert.equal(readState(f).install_status, "failed");
+  assert.equal(fs.existsSync(lockFilePath(f)), false);
+});
+
+test("install runs make targets, not setup.sh directly, and reports the result through finish-install", () => {
+  const script = installScript();
+  assert.match(script, /make "\$step"/);
+  assert.match(script, /finish-install/);
+  assert.doesNotMatch(script, /setup\.sh/);
+});
+
+test("record-managed-head keeps the install result for the same SHA", () => {
+  const f = manage(detachedFixture("detached-keep"));
+  const sha = head(f);
+  runDetached(f, { calls: [] });
+  finishInstall({ env: f.env(), sha, exitCode: 0, now: NOW });
+  assert.equal(recordManagedHead({ env: f.env(), canonicalOrigin: f.origin }), true);
+  assert.equal(readState(f).install_status, "succeeded");
+  assert.equal(readState(f).installed_sha, sha);
+});
+
+test("recordManagedHead: refuses a non-canonical checkout (no state written)", () => {
+  const f = detachedFixture("record-other-remote", { origin: "https://github.com/someone-else/oh-my-ai.git" });
+  assert.equal(recordManagedHead({ env: f.env(), canonicalOrigin: f.origin }), false);
+  assert.equal(fs.existsSync(stateFilePath(f)), false);
 });
 
 test("detached + non-canonical origin: never fetched or moved", () => {
   const f = detachedFixture("detached-other-remote", { origin: "https://github.com/someone-else/oh-my-ai.git" });
   advanceRemote(f);
   const before = head(f);
-  assert.equal(runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, ...DETACHED, runInstall: fakeInstall([]) }).applied, false);
+  assert.equal(runDetached(f, { calls: [] }).applied, false);
   assert.equal(head(f), before);
-  assert.equal(fs.existsSync(f.stamp), false);
 });
 
 test("detached + not opted in (variable unset): nothing happens (Community default OFF)", () => {
-  const f = detachedFixture("detached-optout");
+  const f = manage(detachedFixture("detached-optout"));
   advanceRemote(f);
   const before = head(f);
   const calls = [];
@@ -495,12 +683,28 @@ test("detached + not opted in (variable unset): nothing happens (Community defau
   assert.equal(calls.length, 0);
 });
 
-test("detached + install runner throws: update still applied, session not blocked", () => {
-  const f = detachedFixture("detached-install-throws");
-  const target = advanceRemote(f);
-  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, ...DETACHED, runInstall: () => { throw new Error("boom"); } });
-  assert.equal(out.applied, true);
-  assert.equal(head(f), target);
+test("installer in a temp copy with temp HOME: a conflicting install keeps the user's existing files", () => {
+  // 실제 setup.sh 를 한 번 돌린다. 설치는 git pre-commit 훅을 저장소 hooks 에 쓰므로 원본 저장소가 아니라
+  // 독립된 복사본(자체 .git)과 임시 HOME 에서만 돌린다.
+  const copyRoot = fs.mkdtempSync(path.join(tempRoot, "installer-copy-"));
+  const copy = path.join(copyRoot, "repo");
+  const skip = (src) => !src.split(path.sep).some((part) => part === ".git" || part === "node_modules");
+  fs.cpSync(repoRoot, copy, { recursive: true, filter: skip });
+  git(copy, ["init", "-q"]);
+  const home = path.join(copyRoot, "home");
+  fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".local", "bin"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".claude", "settings.json"), `${JSON.stringify({ theme: "dark" })}\n`);
+  fs.writeFileSync(path.join(home, ".local", "bin", "oh-my-ai"), "user-owned\n");
+  const result = spawnSync("bash", [path.join(copy, "setup.sh"), "--install-shared"], {
+    cwd: copy,
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, HOME: home, XDG_STATE_HOME: path.join(home, ".local", "state") },
+    timeout: 120000,
+  });
+  assert.equal(typeof result.status, "number", result.error ? String(result.error) : "installer did not finish");
+  assert.equal(fs.readFileSync(path.join(home, ".local", "bin", "oh-my-ai"), "utf8"), "user-owned\n", "conflicting user file must not be replaced");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(home, ".claude", "settings.json"), "utf8")).theme, "dark", "user settings must survive the merge");
 });
 
 test("settings merge (install path): existing user keys and hooks survive merge-runtime-hooks", () => {

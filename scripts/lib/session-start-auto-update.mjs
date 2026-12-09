@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn as nodeSpawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 /**
  * 로컬 세션 시작 시 oh-my-ai 체크아웃을 안전하게 최신화한다.
@@ -9,7 +10,9 @@ import { spawn as nodeSpawn, spawnSync } from "node:child_process";
  * 두 경로가 있다. 둘 다 opt-in(OH_MY_AI_AUTO_UPDATE=1)에서만 동작한다.
  *  - 브랜치 경로(기존): 기본 브랜치를 체크아웃한 로컬 설치. `git fetch` + `git merge --ff-only @{u}`.
  *  - detached 관리 체크아웃 경로(Cloud 개인 환경): HEAD가 분리(detached)된 체크아웃. 작업 트리가 깨끗하고
+ *    하네스가 관리한다고 기록된 HEAD(managed-head, recordManagedHead 참고)와 현재 HEAD가 같고, 작업 트리가 깨끗하며
  *    HEAD가 원격 master의 조상일 때만 `git checkout --detach origin/master`로 옮긴다(fast-forward와 같은 의미).
+ *    사람이 다른 SHA로 고정했거나 기록이 없으면 옮기지 않는다.
  *    갱신 후에는 설치 명령을 백그라운드로 다시 실행한다(아래 runSetupInstall 참고).
  * 실패·타임아웃·오프라인은 모두 조용히 건너뛰고 세션을 막지 않는다.
  * 적용된 경우에만 한 줄 안내 메시지를 돌려준다.
@@ -21,6 +24,11 @@ export const AUTO_UPDATE_TARGET_BRANCH = "master";
 export const AUTO_UPDATE_INSTALL_LOG = "auto-update-install.log";
 
 const STAMP_FILE = "auto-update-last-attempt";
+// 상태 파일 한 개(JSON)가 체크아웃 SHA·설치 SHA·설치 상태를 구분해 담는다. 잠금은 동시 갱신·설치를 한 번에 하나로 막는다.
+const STATE_FILE = "auto-update-state.json";
+const LOCK_FILE = "auto-update.lock";
+const LOCK_STALE_MS = 30 * 60 * 1000;
+const RUNNING_STALE_MS = 30 * 60 * 1000;
 const CI_ENV_NAMES = ["CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "JENKINS_URL"];
 const IN_PROGRESS_GIT_PATHS = [
   "MERGE_HEAD",
@@ -63,14 +71,18 @@ function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin, targetBranch, r
   if (CI_ENV_NAMES.some((name) => env[name])) return NONE;
 
   const home = env.HOME || os.homedir();
-  const stateDir = path.join(env.XDG_STATE_HOME || path.join(home, ".local", "state"), "oh-my-ai");
+  const stateDir = stateDirFor(env, home);
   if (!ensureWritableDir(stateDir)) return NONE;
 
   const stampPath = path.join(stateDir, STAMP_FILE);
+  const state = readState(stateDir);
   const last = readStamp(stampPath);
   if (last !== null) {
     const elapsed = now - last;
-    if (elapsed >= 0 && elapsed < AUTO_UPDATE_THROTTLE_MS) return NONE;
+    if (elapsed >= 0 && elapsed < AUTO_UPDATE_THROTTLE_MS) {
+      // 설치가 아직 확정되지 않았으면(실패·불명확·중단) 6시간 제한과 무관하게 재시도 경로로 간다.
+      if (!installNeeded(state, now)) return statusNote(state);
+    }
   }
 
   const target = resolveRepo(home, env, timeoutMs, canonicalOrigin);
@@ -83,7 +95,7 @@ function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin, targetBranch, r
   // 시도 자체를 기록해 오프라인·실패 상태에서 매 세션 fetch하지 않게 한다.
   if (!writeStamp(stampPath, now)) return NONE;
 
-  if (detached) return updateDetached({ repo, target, env, timeoutMs, targetBranch, home, stateDir, runInstall });
+  if (detached) return updateDetached({ repo, target, env, timeoutMs, targetBranch, home, stateDir, runInstall, now });
 
   const before = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
   // 정체성을 확인한 바로 그 주소(target.fetchUrl)로 fetch한다. "origin" 이름으로 다시 풀면 확인한 값과 달라질 수 있다.
@@ -105,56 +117,275 @@ function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin, targetBranch, r
 }
 
 // detached 관리 체크아웃 경로. 호출 전에 정체성(resolveRepo)과 stamp 확인이 끝나 있어야 한다.
-// 조상 판정 뒤 checkout 전에 작업 트리를 한 번 더 확인한다. fetch 는 수 초 걸릴 수 있어, 그 사이의 로컬 변경을 잡기 위해서다.
-function updateDetached({ repo, target, env, timeoutMs, targetBranch, home, stateDir, runInstall }) {
+// 관리 대상 판정: 상태 파일의 checkout_sha 가 현재 HEAD와 같아야 한다(setup 이 record-managed-head 로 기록). 기록이 없거나 다르면 아무것도 하지 않는다.
+// 설치 성공은 설치 프로세스가 끝나 finishInstall 이 기록한 뒤에만 인정한다. 체크아웃 갱신은 설치 성공의 증거가 아니다.
+function updateDetached({ repo, target, env, timeoutMs, targetBranch, home, stateDir, runInstall, now }) {
   const ref = `refs/remotes/origin/${targetBranch}`;
   const before = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
-  // 정체성을 확인한 주소(target.fetchUrl)로 대상 ref 하나만 받는다(브랜치 경로와 같은 이유).
-  const fetched = git(repo, ["fetch", "--quiet", "--no-tags", target.fetchUrl, `+refs/heads/${targetBranch}:${ref}`], env, timeoutMs);
-  if (!fetched.ok) return NONE;
-  const remote = git(repo, ["rev-parse", "--verify", "--quiet", ref], env, timeoutMs);
-  if (!before.ok || !remote.ok) return NONE;
-  // HEAD가 원격 tip의 조상이어야만 옮긴다. 로컬 커밋이 있으면(분기) 여기서 멈춘다.
-  const ancestor = git(repo, ["merge-base", "--is-ancestor", before.stdout, remote.stdout], env, timeoutMs);
-  if (!ancestor.ok) return NONE;
-  if (!workingTreeIdle(repo, env, timeoutMs)) return NONE;
-  const moved = git(repo, ["checkout", "--detach", "--quiet", remote.stdout], env, timeoutMs);
-  if (!moved.ok) return NONE;
-  const after = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
-  if (!after.ok || after.stdout === before.stdout) return NONE;
+  const state = readState(stateDir);
+  if (!before.ok || !state || state.checkout_sha !== before.stdout) return NONE;
 
-  // 설치 재실행: 이미 설치된 구성만 다시 맞춘다. install-dev-main-flow 는 Codex 쪽 명시 옵트인이라
-  // 기존에 연결된 적이 있을 때만 돌린다.
+  // 갱신·설치는 한 번에 하나만. 설치가 분리 프로세스로 넘어가지 않았을 때만 여기서 잠금을 푼다.
+  const lock = acquireLock(stateDir, now);
+  if (lock === "busy") return note("다른 세션이 oh-my-ai 설치·갱신 중이다. 최신 안전장치 적용 미확정");
+  if (lock !== true) return NONE;
+  let handedOff = false;
+  try {
+    if (!workingTreeIdle(repo, env, timeoutMs)) return NONE;
+    let current = before.stdout;
+    let moved = false;
+    // 정체성을 확인한 주소(target.fetchUrl)로 대상 ref 하나만 받는다(브랜치 경로와 같은 이유).
+    // 네트워크가 실패해도 설치 재시도는 로컬로 진행한다.
+    const fetched = git(repo, ["fetch", "--quiet", "--no-tags", target.fetchUrl, `+refs/heads/${targetBranch}:${ref}`], env, timeoutMs);
+    if (fetched.ok) {
+      const remote = git(repo, ["rev-parse", "--verify", "--quiet", ref], env, timeoutMs);
+      // HEAD가 원격 tip의 조상이어야만 옮긴다. 로컬 커밋이 있으면(분기) 여기서 멈춘다.
+      const ancestor = remote.ok ? git(repo, ["merge-base", "--is-ancestor", before.stdout, remote.stdout], env, timeoutMs) : null;
+      if (remote.ok && ancestor.ok && workingTreeIdle(repo, env, timeoutMs)) {
+        const moveResult = git(repo, ["checkout", "--detach", "--quiet", remote.stdout], env, timeoutMs);
+        const after = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
+        if (moveResult.ok && after.ok && after.stdout !== before.stdout) {
+          current = after.stdout;
+          moved = true;
+        }
+      }
+    }
+    // HEAD가 그대로이고 설치도 확정돼 있으면 할 일이 없다. 설치가 실패·불명확했다면 HEAD가 최신이어도 다시 설치한다.
+    if (!moved && !installNeeded(state, now)) return NONE;
+
+    const steps = installSteps(env, home);
+    const logPath = path.join(stateDir, AUTO_UPDATE_INSTALL_LOG);
+    const outcome = startInstall({ repo, env, steps, logPath, stateDir, sha: current, previous: state, runInstall, now });
+    handedOff = outcome.started;
+    const head = moved
+      ? `oh-my-ai updated ${before.stdout.slice(0, 7)}→${current.slice(0, 7)}`
+      : `oh-my-ai 설치 재시도 (${current.slice(0, 7)})`;
+    if (!outcome.started) {
+      return { applied: moved, message: `${head}; 설치 시작 실패(failed), 최신 안전장치 미적용 — 다음 세션에 재시도 (log: ${logPath}); session not blocked` };
+    }
+    return { applied: moved, message: `${head}; ${outcome.note} (설치 진행 중, 최신 안전장치 적용 미확정; log: ${logPath}); session not blocked` };
+  } finally {
+    if (!handedOff) releaseLock(stateDir);
+  }
+}
+
+// 설치 대상. 기존 Makefile 타깃만 쓴다(make install-shared 는 instructions 재생성을 포함한다).
+// dev-main-flow 는 Codex 쪽 명시 옵트인이라 기존에 연결된 적이 있을 때만 다시 맞춘다.
+function installSteps(env, home) {
   const agentDir = env.AGENT_DIR || path.join(home, ".agents");
   const steps = ["install-shared"];
   if (exists(path.join(agentDir, "skills", "dev-main-flow"))) steps.push("install-dev-main-flow");
-  const logPath = path.join(stateDir, AUTO_UPDATE_INSTALL_LOG);
-  let installNote;
-  try {
-    installNote = runInstall({ repo, env, steps, logPath });
-  } catch {
-    installNote = "install not started";
-  }
-  return {
-    applied: true,
-    message: `oh-my-ai updated ${before.stdout.slice(0, 7)}→${after.stdout.slice(0, 7)}; ${installNote} (log: ${logPath}); session not blocked`,
-  };
+  return steps;
 }
 
-// 설치 명령을 분리된 백그라운드 프로세스로 실행한다.
-// SessionStart 훅 제한(5초) 안에는 setup.sh 가 끝나지 않으므로 결과는 세션 출력이 아니라 로그 파일에 남긴다.
-// setup.sh 의 설치 경로는 settings 를 merge 모드로만 고친다(scripts/merge-runtime-hooks.mjs, 기존 키·사용자 훅 보존).
-// 실패해도 세션에는 영향이 없다. 실행 자체가 실패하면 "not started" 를 돌려준다.
-function runSetupInstall({ repo, env, steps, logPath }) {
-  const script =
-    'set +e; cd "$1" || exit 1; log="$2"; shift 2; for step in "$@"; do ' +
-    'echo "[$(date -u +%FT%TZ)] $step start"; bash ./setup.sh "--$step"; echo "[$(date -u +%FT%TZ)] $step exit=$?"; ' +
-    'done >>"$log" 2>&1';
+// 상태를 "설치 진행 중(running)"으로 먼저 남기고 설치를 분리 프로세스로 넘긴다. 실행이 안 되면 failed 로 남긴다.
+// previous 의 installed_sha 는 그대로 둔다(이전 정상 설치 기록 보존).
+function startInstall({ repo, env, steps, logPath, stateDir, sha, previous, runInstall, now }) {
+  const running = {
+    checkout_sha: sha,
+    installed_sha: previous.installed_sha ?? null,
+    install_status: "running",
+    steps: steps.join(" + "),
+    started_at: iso(now),
+    finished_at: null,
+    exit_code: null,
+    log_path: logPath,
+    runtime_loaded: "unknown",
+  };
+  if (!writeState(stateDir, running)) return { started: false, note: "" };
+  let outcome = null;
+  try {
+    outcome = runInstall({ repo, env, steps, logPath, sha });
+  } catch {
+    outcome = null;
+  }
+  const started = Boolean(outcome && outcome.started);
+  if (!started) writeState(stateDir, { ...running, install_status: "failed", finished_at: iso(now), exit_code: null });
+  return { started, note: started ? outcome.note : "" };
+}
+
+/**
+ * 설치 프로세스가 끝났을 때 호출한다(설치 스크립트의 마지막 단계, CLI `finish-install`).
+ * 종료 코드 0일 때만 installed_sha 를 체크아웃 SHA로 올린다. 실패하면 이전 installed_sha 를 그대로 둔다.
+ * 체크아웃 SHA가 상태와 다르면(다른 갱신이 이미 덮어씀) 아무것도 바꾸지 않는다.
+ * @returns {boolean} 설치가 성공으로 기록됐으면 true
+ */
+export function finishInstall({ env = process.env, sha, exitCode, now = Date.now() } = {}) {
+  try {
+    const home = env.HOME || os.homedir();
+    const stateDir = stateDirFor(env, home);
+    const state = readState(stateDir);
+    if (!state || state.checkout_sha !== sha || state.install_status !== "running") return false;
+    const ok = exitCode === 0;
+    const written = writeState(stateDir, {
+      ...state,
+      install_status: ok ? "succeeded" : "failed",
+      installed_sha: ok ? sha : state.installed_sha,
+      finished_at: iso(now),
+      exit_code: exitCode,
+    });
+    releaseLock(stateDir);
+    return written && ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 하네스가 관리하는 detached 체크아웃의 현재 HEAD를 기록한다. setup 마지막 단계에서 한 번 실행한다.
+ *   node scripts/lib/session-start-auto-update.mjs record-managed-head
+ * 정식 원격(canonicalOrigin)이고 깨끗한 detached 체크아웃일 때만 쓴다. 그 밖에는 아무것도 쓰지 않는다.
+ * 같은 SHA의 기존 기록은 보존하고, SHA가 다르면 설치 상태를 unknown 으로 둬서 다음 세션에 설치를 다시 확인하게 한다.
+ * 옵트인(OH_MY_AI_AUTO_UPDATE)과 무관하다. HEAD는 옮기지 않는다.
+ * @returns {boolean} 기록했으면 true
+ */
+export function recordManagedHead({
+  env = process.env,
+  gitTimeoutMs = AUTO_UPDATE_GIT_TIMEOUT_MS,
+  canonicalOrigin = CANONICAL_ORIGIN,
+} = {}) {
+  try {
+    const home = env.HOME || os.homedir();
+    const target = resolveRepo(home, env, gitTimeoutMs, canonicalOrigin);
+    if (!target) return false;
+    if (!eligibleDetached(target.dir, env, gitTimeoutMs)) return false;
+    const head = git(target.dir, ["rev-parse", "--verify", "--quiet", "HEAD"], env, gitTimeoutMs);
+    if (!head.ok || !isSha(head.stdout)) return false;
+    const stateDir = stateDirFor(env, home);
+    if (!ensureWritableDir(stateDir)) return false;
+    const previous = readState(stateDir);
+    const keep = previous && previous.checkout_sha === head.stdout ? previous : null;
+    return writeState(stateDir, keep ?? {
+      checkout_sha: head.stdout,
+      installed_sha: null,
+      install_status: "unknown",
+      steps: null,
+      started_at: null,
+      finished_at: null,
+      exit_code: null,
+      log_path: null,
+      runtime_loaded: "unknown",
+    });
+  } catch {
+    return false;
+  }
+}
+
+// 설치를 분리된 백그라운드 프로세스로 실행한다. make 타깃을 순서대로 돌리고, 마지막에 finish-install 로 결과를 남긴다.
+// SessionStart 훅 제한(5초) 안에는 설치가 끝나지 않으므로 결과는 세션 출력이 아니라 상태 파일과 로그에 남긴다.
+// 인자: $1 저장소, $2 로그, $3 체크아웃 SHA, $4 node, $5 이 모듈, 나머지 make 타깃.
+export function installScript() {
+  return 'set +e; cd "$1" || exit 1; log="$2"; sha="$3"; node_bin="$4"; lib="$5"; shift 5; rc=0; ' +
+    'for step in "$@"; do echo "[$(date -u +%FT%TZ)] make $step start"; make "$step"; r=$?; ' +
+    'echo "[$(date -u +%FT%TZ)] make $step exit=$r"; if [ "$r" -ne 0 ]; then rc=$r; break; fi; done >>"$log" 2>&1; ' +
+    '"$node_bin" "$lib" finish-install "$sha" "$rc" >>"$log" 2>&1';
+}
+
+function runSetupInstall({ repo, env, steps, logPath, sha }) {
   const childEnv = { ...env };
   for (const name of INHERITED_GIT_REPO_ENV) delete childEnv[name];
-  const child = spawnDetached(["bash", "-c", script, "oh-my-ai-auto-install", repo, logPath, ...steps], childEnv);
-  if (!child) return "install not started";
-  return `${steps.join(" + ")} running in background`;
+  const lib = fileURLToPath(import.meta.url);
+  const child = spawnDetached(["bash", "-c", installScript(), "oh-my-ai-auto-install", repo, logPath, sha, process.execPath, lib, ...steps], childEnv);
+  if (!child) return { started: false, note: "" };
+  return { started: true, note: `${steps.join(" + ")} running in background` };
+}
+
+function note(message) {
+  return { applied: false, message };
+}
+
+// 설치가 확정되지 않았으면 true. running 은 아직 신선하면 다른 세션이 진행 중이므로 false(잠금이 막는다).
+function installNeeded(state, now) {
+  if (!state) return false;
+  if (state.install_status === "running") return isStale(state.started_at, now);
+  return !(state.install_status === "succeeded" && state.installed_sha === state.checkout_sha);
+}
+
+function statusNote(state) {
+  if (!state || (state.install_status === "succeeded" && state.installed_sha === state.checkout_sha)) return NONE;
+  const label = state.install_status === "running"
+    ? "설치 진행 중, 최신 안전장치 적용 미확정"
+    : state.install_status === "failed"
+      ? "설치 실패, 최신 안전장치 미적용"
+      : "설치 상태 불명확, 최신 안전장치 적용 미확정";
+  return note(`oh-my-ai ${label}`);
+}
+
+function isStale(startedAt, now) {
+  const started = Date.parse(startedAt);
+  return !Number.isFinite(started) || Math.abs(now - started) > RUNNING_STALE_MS;
+}
+
+function iso(ms) {
+  return new Date(ms).toISOString();
+}
+
+function stateDirFor(env, home) {
+  return path.join(env.XDG_STATE_HOME || path.join(home, ".local", "state"), "oh-my-ai");
+}
+
+function isSha(value) {
+  return typeof value === "string" && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(value);
+}
+
+// 상태 파일을 읽는다. 없거나 깨졌거나 checkout_sha 가 형식이 아니면 null(= 관리 대상 아님, 옮기지 않는다).
+function readState(stateDir) {
+  try {
+    const value = JSON.parse(fs.readFileSync(path.join(stateDir, STATE_FILE), "utf8"));
+    return value && isSha(value.checkout_sha) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+// 임시 파일에 쓰고 rename 한다. 중간에 끊겨도 기존 상태 파일이 깨지지 않는다.
+function writeState(stateDir, state) {
+  try {
+    const file = path.join(stateDir, STATE_FILE);
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
+    fs.renameSync(tmp, file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// 잠금: wx(O_EXCL)로 만든다. 30분보다 오래된 잠금은 회수한다(중단된 설치가 영원히 막지 않게).
+// 반환: true(획득), "busy"(다른 세션 진행 중), null(잠금 파일을 만들 수 없음).
+function acquireLock(stateDir, now) {
+  const lockPath = path.join(stateDir, LOCK_FILE);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      fs.writeSync(fd, `${now}\n`);
+      fs.closeSync(fd);
+      return true;
+    } catch (error) {
+      if (error.code !== "EEXIST") return null;
+      let age;
+      try {
+        age = now - fs.statSync(lockPath).mtimeMs;
+      } catch {
+        continue;
+      }
+      if (age <= LOCK_STALE_MS) return "busy";
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        return "busy";
+      }
+    }
+  }
+  return "busy";
+}
+
+function releaseLock(stateDir) {
+  try {
+    fs.unlinkSync(path.join(stateDir, LOCK_FILE));
+  } catch {
+    // 이미 없으면 그대로 둔다.
+  }
 }
 
 function spawnDetached(argv, env) {
@@ -321,5 +552,24 @@ function writeStamp(stampPath, now) {
     return true;
   } catch {
     return false;
+  }
+}
+
+// CLI 진입점(setup 과 설치 스크립트가 호출한다). import 로 불릴 때는 아무 일도 하지 않는다.
+//   node scripts/lib/session-start-auto-update.mjs record-managed-head
+//   node scripts/lib/session-start-auto-update.mjs finish-install <checkout-sha> <exit-code>
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const [command, arg1, arg2] = process.argv.slice(2);
+  if (command === "record-managed-head") {
+    const ok = recordManagedHead({ env: process.env });
+    console.log(ok
+      ? "managed-head recorded (자동 갱신 대상으로 기록했다)"
+      : "managed-head not recorded (정식 원격의 깨끗한 detached 체크아웃이 아니라서 아무것도 쓰지 않았다)");
+  } else if (command === "finish-install") {
+    const ok = finishInstall({ env: process.env, sha: arg1, exitCode: Number(arg2) });
+    console.log(ok ? "install succeeded (기록했다)" : "install not succeeded (실패 또는 대상 아님, 기록했다)");
+  } else {
+    console.error("usage: node scripts/lib/session-start-auto-update.mjs record-managed-head | finish-install <sha> <code>");
+    process.exitCode = 2;
   }
 }
