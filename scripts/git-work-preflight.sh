@@ -189,9 +189,29 @@ require_value() {
   [ "$#" -ge 2 ] && [ -n "$2" ] || { usage >&2; exit 2; }
 }
 
+# 진단 출력(동작 불변): 판정 실패 시에만 stderr에 한 줄을 남긴다. 반환값은 파이프라인의 pipefail 상태 그대로다.
+# PIPESTATUS는 다음 명령이 실행되기 전에 복사해야 한다(할당 한 번으로도 덮어써진다).
+evidence_grep() {
+  local label="$1"
+  shift
+  local -a statuses=()
+  local status=0 stage
+  if printf '%s' "$provided_evidence" | tr ',' '\n' | grep "$@"; then
+    return 0
+  fi
+  statuses=("${PIPESTATUS[@]}")
+  for stage in "${statuses[@]}"; do
+    [ "$stage" -eq 0 ] || status="$stage"
+  done
+  printf 'evidence check failed: marker=%s pipestatus=[%s] evidence_len=%s od=%s\n' \
+    "$label" "${statuses[*]}" "${#provided_evidence}" \
+    "$(printf '%s' "$provided_evidence" | od -c | head -5 | tr -s ' ' | tr -d '\n' | cut -c1-400 || true)" >&2
+  return "$status"
+}
+
 evidence_has_marker() {
   local marker="$1"
-  printf '%s' "$provided_evidence" | tr ',' '\n' | grep -F -x -q -- "$marker"
+  evidence_grep "$marker" -F -x -q -- "$marker"
 }
 
 while [ "$#" -gt 0 ]; do
@@ -589,7 +609,7 @@ if [ "$consumer" = 'jira-work' ] && [ -n "$issue_key" ]; then
   if evidence_has_marker "$association_marker"; then
     issue_association_status='MATCHED'
     append_executed 'Supplied Jira Issue-to-Branch association=MATCHED_BY_CONSUMER'
-  elif printf '%s' "$provided_evidence" | tr ',' '\n' | grep -F -q -- 'issue-association-verified:'; then
+  elif evidence_grep 'issue-association-verified:' -F -q -- 'issue-association-verified:'; then
     issue_association_status='CONFLICTED'
     existing_work_state='H'
     hard_stop CONFLICTED 'Supplied Jira Issue association conflicts with the expected Branch'
