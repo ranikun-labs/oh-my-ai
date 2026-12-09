@@ -189,29 +189,22 @@ require_value() {
   [ "$#" -ge 2 ] && [ -n "$2" ] || { usage >&2; exit 2; }
 }
 
-# 진단 출력(동작 불변): 판정 실패 시에만 stderr에 한 줄을 남긴다. 반환값은 파이프라인의 pipefail 상태 그대로다.
-# PIPESTATUS는 다음 명령이 실행되기 전에 복사해야 한다(할당 한 번으로도 덮어써진다).
-evidence_grep() {
-  local label="$1"
-  shift
-  local -a statuses=()
-  local status=0 stage
-  if printf '%s' "$provided_evidence" | tr ',' '\n' | grep "$@"; then
-    return 0
-  fi
-  statuses=("${PIPESTATUS[@]}")
-  for stage in "${statuses[@]}"; do
-    [ "$stage" -eq 0 ] || status="$stage"
-  done
-  printf 'evidence check failed: marker=%s pipestatus=[%s] evidence_len=%s od=%s\n' \
-    "$label" "${statuses[*]}" "${#provided_evidence}" \
-    "$(printf '%s' "$provided_evidence" | od -c | head -5 | tr -s ' ' | tr -d '\n' | cut -c1-400 || true)" >&2
-  return "$status"
+# 증거 항목 판정. 콤마와 줄바꿈으로 나눈 항목이 marker와 완전히 같으면 참이다(고정 문자열, 정규식 아님).
+# 외부 파이프(printf | tr | grep -q)를 쓰지 않는다. pipefail 아래에서 grep -q가 먼저 끝나면 tr이 SIGPIPE(141)로
+# 죽고, 파이프라인 상태가 실패로 바뀌어 증거가 있는데도 "없음"으로 판정했다(RPL-472 CI 재현).
+evidence_has_marker() {
+  local marker="$1" item
+  [ -n "$provided_evidence" ] || return 1
+  while IFS= read -r item; do
+    [ "$item" = "$marker" ] && return 0
+  done <<< "${provided_evidence//,/$'\n'}"
+  return 1
 }
 
-evidence_has_marker() {
-  local marker="$1"
-  evidence_grep "$marker" -F -x -q -- "$marker"
+# 증거 문자열 어디든 fragment가 부분 문자열로 있으면 참이다(기존 grep -F -q 의미 그대로). 역시 파이프를 쓰지 않는다.
+evidence_contains_fragment() {
+  [ -n "$provided_evidence" ] || return 1
+  [[ "$provided_evidence" == *"$1"* ]]
 }
 
 while [ "$#" -gt 0 ]; do
@@ -609,7 +602,7 @@ if [ "$consumer" = 'jira-work' ] && [ -n "$issue_key" ]; then
   if evidence_has_marker "$association_marker"; then
     issue_association_status='MATCHED'
     append_executed 'Supplied Jira Issue-to-Branch association=MATCHED_BY_CONSUMER'
-  elif evidence_grep 'issue-association-verified:' -F -q -- 'issue-association-verified:'; then
+  elif evidence_contains_fragment 'issue-association-verified:'; then
     issue_association_status='CONFLICTED'
     existing_work_state='H'
     hard_stop CONFLICTED 'Supplied Jira Issue association conflicts with the expected Branch'
