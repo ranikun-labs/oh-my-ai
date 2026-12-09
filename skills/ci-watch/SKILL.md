@@ -34,6 +34,7 @@ metadata:
 | 11 | check_failed | 실패 job 로그 요약을 만들어 같은 Writer에게 보낸다. Main은 고치지 않는다 |
 | 12 | timeout | 보고하고 재실행은 최대 1회 |
 | 10 | sha_mismatch | 중단. 검수한 SHA가 낡았으니 Delta 재검수를 요청한다 |
+| 25 | rate_limited | GitHub API 호출 한도에 걸렸다. 결과의 `reset_at`(재개 가능 시각)을 보고하고, 그 시각 이후 **같은 명령을 그대로** 한 번만 다시 실행한다. 또 걸리면 중단하고 blocker로 보고한다. GraphQL 기반 감시(`gh pr checks --watch` 등)로 바꾸지 않는다 |
 | 그 외 | 병합 불가·API 오류 등 | 코드와 사유를 blocker로 보고한다 |
 
 ## 하지 않는 것
@@ -41,6 +42,7 @@ metadata:
 - 결과가 모호한 병합(16 merge_failed 등)을 자동 재시도하지 않는다.
 - main(승격) 병합에 쓰지 않는다. 대상은 dev 통합 브랜치(oh-my-ai는 master)뿐이다.
 - hook과 이 스킬은 CI를 기다리는 것 외의 일(수정·재push)을 하지 않는다.
+- GraphQL 기반 감시(`gh pr checks --watch` 등)로 한도를 우회하지 않는다. 한도에 걸리면 기다렸다가 같은 명령을 다시 실행한다.
 
 ## 보고
 한국어로, 한 줄에 사실 하나. 결과(종료 코드와 이름), 대상 PR·SHA, 다음 행동 순서로 쓴다.
