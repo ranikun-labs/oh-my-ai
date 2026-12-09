@@ -647,6 +647,70 @@ test("install runs make targets, not setup.sh directly, and reports the result t
   assert.doesNotMatch(script, /setup\.sh/);
 });
 
+// 설치 스크립트를 실제로 bash 로 돌린다. make 는 가짜 실행 파일로 바꿔 단계 중 트리를 바꾸는 상황을 재현한다.
+//   ok: 아무것도 안 바꿈 / head: 커밋으로 HEAD 이동 / dirty: 추적 안 되는 파일 생성
+const FAKE_MAKE = [
+  "#!/bin/bash",
+  'case "$FAKE_MAKE_MODE" in',
+  '  head) git commit -q --allow-empty -m "install side effect" ;;',
+  '  dirty) echo x > untracked-by-install.txt ;;',
+  "esac",
+  "exit 0",
+  "",
+].join("\n");
+
+function runInstallScript(f, mode) {
+  const binDir = path.join(f.root, `bin-${mode}`);
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, "make"), FAKE_MAKE, { mode: 0o755 });
+  const logPath = path.join(stateDirOf(f), "auto-update-install.log");
+  const sha = head(f);
+  const result = spawnSync("bash", [
+    "-c", installScript(), "oh-my-ai-auto-install",
+    f.clone, logPath, sha, process.execPath,
+    path.join(repoRoot, "scripts", "lib", "session-start-auto-update.mjs"),
+    "install-shared", "install-dev-main-flow",
+  ], {
+    env: { ...process.env, ...GIT_ENV, ...f.env(), FAKE_MAKE_MODE: mode, PATH: `${binDir}${path.delimiter}${process.env.PATH}` },
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, `install script failed: ${result.stderr}`);
+  return sha;
+}
+
+test("install: HEAD moved during an install step is not succeeded (unknown, installed_sha kept)", () => {
+  const f = manage(detachedFixture("install-head-moved"));
+  advanceRemote(f);
+  assert.equal(runDetached(f, { calls: [] }).applied, true);
+  runInstallScript(f, "head");
+  const state = readState(f);
+  assert.equal(state.install_status, "unknown");
+  assert.equal(state.installed_sha, null);
+  assert.equal(state.exit_code, 0);
+  assert.equal(fs.existsSync(lockFilePath(f)), false, "lock released");
+});
+
+test("install: working tree dirtied during an install step is not succeeded (unknown)", () => {
+  const f = manage(detachedFixture("install-dirty"));
+  advanceRemote(f);
+  assert.equal(runDetached(f, { calls: [] }).applied, true);
+  runInstallScript(f, "dirty");
+  const state = readState(f);
+  assert.equal(state.install_status, "unknown");
+  assert.equal(state.installed_sha, null);
+});
+
+test("install: clean tree and same HEAD through every step records succeeded (control)", () => {
+  const f = manage(detachedFixture("install-clean"));
+  const target = advanceRemote(f);
+  assert.equal(runDetached(f, { calls: [] }).applied, true);
+  const sha = runInstallScript(f, "ok");
+  assert.equal(sha, target);
+  const state = readState(f);
+  assert.equal(state.install_status, "succeeded");
+  assert.equal(state.installed_sha, target);
+});
+
 test("record-managed-head keeps the install result for the same SHA", () => {
   const f = manage(detachedFixture("detached-keep"));
   const sha = head(f);
