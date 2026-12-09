@@ -206,20 +206,23 @@ function startInstall({ repo, env, steps, logPath, stateDir, sha, previous, runI
 
 /**
  * 설치 프로세스가 끝났을 때 호출한다(설치 스크립트의 마지막 단계, CLI `finish-install`).
- * 종료 코드 0일 때만 installed_sha 를 체크아웃 SHA로 올린다. 실패하면 이전 installed_sha 를 그대로 둔다.
+ * 종료 코드 0이고 검증(verified)도 통과했을 때만 succeeded 로 올리고 installed_sha 를 체크아웃 SHA로 맞춘다.
+ * 종료 코드가 0이어도 검증이 실패했으면(설치 중 HEAD 변경·작업 트리 dirty) unknown 으로 둔다: 어느 트리에서 돌았는지 모르므로 성공이 아니다.
+ * 실패하면 failed 로 두고 이전 installed_sha 를 그대로 둔다.
  * 체크아웃 SHA가 상태와 다르면(다른 갱신이 이미 덮어씀) 아무것도 바꾸지 않는다.
  * @returns {boolean} 설치가 성공으로 기록됐으면 true
  */
-export function finishInstall({ env = process.env, sha, exitCode, now = Date.now() } = {}) {
+export function finishInstall({ env = process.env, sha, exitCode, verified = true, now = Date.now() } = {}) {
   try {
     const home = env.HOME || os.homedir();
     const stateDir = stateDirFor(env, home);
     const state = readState(stateDir);
     if (!state || state.checkout_sha !== sha || state.install_status !== "running") return false;
-    const ok = exitCode === 0;
+    const ok = exitCode === 0 && verified === true;
+    const status = exitCode !== 0 ? "failed" : verified === true ? "succeeded" : "unknown";
     const written = writeState(stateDir, {
       ...state,
-      install_status: ok ? "succeeded" : "failed",
+      install_status: status,
       installed_sha: ok ? sha : state.installed_sha,
       finished_at: iso(now),
       exit_code: exitCode,
@@ -273,12 +276,20 @@ export function recordManagedHead({
 
 // 설치를 분리된 백그라운드 프로세스로 실행한다. make 타깃을 순서대로 돌리고, 마지막에 finish-install 로 결과를 남긴다.
 // SessionStart 훅 제한(5초) 안에는 설치가 끝나지 않으므로 결과는 세션 출력이 아니라 상태 파일과 로그에 남긴다.
+// 각 make 단계 전후로 HEAD 가 sha 와 같고 작업 트리가 깨끗한지 확인한다. 어긋나면 설치가 다른 트리에서 돌았을 수 있으므로
+// verified=0 으로 넘겨 finish-install 이 succeeded 대신 unknown 을 기록하게 한다(종료 코드가 0이어도 성공으로 남기지 않는다).
 // 인자: $1 저장소, $2 로그, $3 체크아웃 SHA, $4 node, $5 이 모듈, 나머지 make 타깃.
+// finish-install 인자: <sha> <make 종료 코드> <검증 통과 1|0>.
 export function installScript() {
-  return 'set +e; cd "$1" || exit 1; log="$2"; sha="$3"; node_bin="$4"; lib="$5"; shift 5; rc=0; ' +
-    'for step in "$@"; do echo "[$(date -u +%FT%TZ)] make $step start"; make "$step"; r=$?; ' +
-    'echo "[$(date -u +%FT%TZ)] make $step exit=$r"; if [ "$r" -ne 0 ]; then rc=$r; break; fi; done >>"$log" 2>&1; ' +
-    '"$node_bin" "$lib" finish-install "$sha" "$rc" >>"$log" 2>&1';
+  return 'set +e; cd "$1" || exit 1; log="$2"; sha="$3"; node_bin="$4"; lib="$5"; shift 5; rc=0; ok=1; ' +
+    'verify() { [ "$(git rev-parse HEAD 2>/dev/null)" = "$sha" ] && [ -z "$(git status --porcelain 2>/dev/null)" ]; }; ' +
+    '{ for step in "$@"; do ' +
+    'if ! verify; then echo "[$(date -u +%FT%TZ)] tree differs from $sha before make $step; unverified"; ok=0; break; fi; ' +
+    'echo "[$(date -u +%FT%TZ)] make $step start"; make "$step"; r=$?; ' +
+    'echo "[$(date -u +%FT%TZ)] make $step exit=$r"; if [ "$r" -ne 0 ]; then rc=$r; break; fi; ' +
+    'if ! verify; then echo "[$(date -u +%FT%TZ)] tree differs from $sha after make $step; unverified"; ok=0; break; fi; ' +
+    'done; } >>"$log" 2>&1; ' +
+    '"$node_bin" "$lib" finish-install "$sha" "$rc" "$ok" >>"$log" 2>&1';
 }
 
 function runSetupInstall({ repo, env, steps, logPath, sha }) {
@@ -557,19 +568,20 @@ function writeStamp(stampPath, now) {
 
 // CLI 진입점(setup 과 설치 스크립트가 호출한다). import 로 불릴 때는 아무 일도 하지 않는다.
 //   node scripts/lib/session-start-auto-update.mjs record-managed-head
-//   node scripts/lib/session-start-auto-update.mjs finish-install <checkout-sha> <exit-code>
+//   node scripts/lib/session-start-auto-update.mjs finish-install <checkout-sha> <exit-code> <verified 1|0>
+// verified 는 설치 스크립트가 단계 전후 HEAD·작업 트리 검증을 모두 통과했을 때만 "1" 이다. 생략하면 "0"(미검증)으로 본다.
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [command, arg1, arg2] = process.argv.slice(2);
+  const [command, arg1, arg2, arg3] = process.argv.slice(2);
   if (command === "record-managed-head") {
     const ok = recordManagedHead({ env: process.env });
     console.log(ok
       ? "managed-head recorded (자동 갱신 대상으로 기록했다)"
       : "managed-head not recorded (정식 원격의 깨끗한 detached 체크아웃이 아니라서 아무것도 쓰지 않았다)");
   } else if (command === "finish-install") {
-    const ok = finishInstall({ env: process.env, sha: arg1, exitCode: Number(arg2) });
-    console.log(ok ? "install succeeded (기록했다)" : "install not succeeded (실패 또는 대상 아님, 기록했다)");
+    const ok = finishInstall({ env: process.env, sha: arg1, exitCode: Number(arg2), verified: arg3 === "1" });
+    console.log(ok ? "install succeeded (기록했다)" : "install not succeeded (실패·미검증·대상 아님, 기록했다)");
   } else {
-    console.error("usage: node scripts/lib/session-start-auto-update.mjs record-managed-head | finish-install <sha> <code>");
+    console.error("usage: node scripts/lib/session-start-auto-update.mjs record-managed-head | finish-install <sha> <code> <verified 1|0>");
     process.exitCode = 2;
   }
 }
