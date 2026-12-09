@@ -64,6 +64,7 @@ case "$SVC:$SUB" in
     case "$ALL" in *Tags.ManagedBy*) echo script ;; *) echo remote-harness-pilot ;; esac; exit 0 ;;
   lambda:get-function-concurrency)
     if [ "$FAKE_CONC_READ_FAIL" = "1" ]; then echo "AccessDeniedException: injected" >&2; exit 254; fi
+    if [ "$FAKE_CONC_READ_FAIL" = "2" ]; then echo "ResourceNotFoundException: injected" >&2; exit 254; fi
     if [ -f "$S/conc" ]; then cat "$S/conc"; else echo None; fi; exit 0 ;;
   lambda:put-function-concurrency)
     v=""; prev=""
@@ -194,11 +195,34 @@ test("(c) deploy 도중 0으로 바뀌면 끝에서 0을 유지하고 실패로 
   assert.equal(calls(ctx).filter(isConcWrite).length, 0, "deploy가 동시 실행을 쓰면 안 된다");
 });
 
-test("(d) 동시 실행 읽기 실패(권한 오류)면 중단한다: 코드 갱신 없음", () => {
+test("(d) 동시 실행 읽기 실패(권한 오류)면 중단한다: 코드 갱신 없음, resume 안내 없음", () => {
   const ctx = setup();
   seed(ctx, { conc: 2, desc: "src=" + "1".repeat(40) });
   const r = run(ctx, deployArgs, { FAKE_CONC_READ_FAIL: "1" });
   assert.notEqual(r.status, 0);
+  assert.ok(!r.out.includes("resume으로 설정"), `읽기 실패에 resume 안내가 나오면 안 된다:\n${r.out}`);
+  assert.ok(!r.out.includes("설정돼 있지 않다"), r.out);
+  assert.equal(calls(ctx).filter((x) => /update-function-code|update-function-configuration|put-function-concurrency/.test(x)).length, 0);
+  assert.equal(calls(ctx).filter(isConcWrite).length, 0);
+});
+
+test("(d3) 읽기 응답이 NotFound여도 resume 안내 없이 중단한다, 쓰기 호출 0건", () => {
+  const ctx = setup();
+  seed(ctx, { conc: 2, desc: "src=" + "1".repeat(40) });
+  const r = run(ctx, deployArgs, { FAKE_CONC_READ_FAIL: "2" });
+  assert.notEqual(r.status, 0);
+  assert.ok(!r.out.includes("resume으로 설정"), r.out);
+  assert.equal(calls(ctx).filter(isConcWrite).length, 0);
+  assert.equal(calls(ctx).filter((x) => /update-function-code|update-function-configuration/.test(x)).length, 0);
+});
+
+test("(d4) 읽기 응답이 빈 값이면 resume 안내 없이 중단한다", () => {
+  const ctx = setup();
+  seed(ctx, { conc: 2, desc: "src=" + "1".repeat(40) });
+  fs.writeFileSync(path.join(ctx.state, "conc"), "");
+  const r = run(ctx, deployArgs);
+  assert.notEqual(r.status, 0);
+  assert.ok(r.out.includes("빈 응답") && !r.out.includes("resume으로 설정"), r.out);
   assert.equal(calls(ctx).filter((x) => /update-function-code|update-function-configuration|put-function-concurrency/.test(x)).length, 0);
 });
 

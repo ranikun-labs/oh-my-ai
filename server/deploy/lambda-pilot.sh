@@ -486,9 +486,13 @@ read_concurrency() {
 # 동시 실행을 정수로 읽는다. 값이 없거나(None) 숫자가 아니면 중단한다 (fail-closed).
 read_concurrency_strict() {
   local v
-  v="$(read_concurrency)"
-  if [ "$v" = "None" ] || [ -z "$v" ]; then
+  # 읽기 실패(권한·조절·네트워크·NotFound)는 여기서 끝낸다. resume 안내를 내면 안 된다(정지 상태의 일시 오류에서 사람이 정지를 풀 수 있다).
+  v="$(read_concurrency)" || die "동시 실행 값을 읽지 못했다(권한·네트워크 확인). resume하지 말 것. 아무것도 바꾸지 않았습니다."
+  if [ "$v" = "None" ]; then
     die "동시 실행이 설정돼 있지 않다. resume으로 설정한 뒤 다시 deploy하라. 아무것도 바꾸지 않았습니다."
+  fi
+  if [ -z "$v" ]; then
+    die "동시 실행 값을 읽지 못했다(빈 응답). resume하지 말 것. 아무것도 바꾸지 않았습니다."
   fi
   [[ "$v" =~ ^[0-9]+$ ]] || die "동시 실행 값을 확인하지 못했습니다 (값: $v). 아무것도 바꾸지 않았습니다."
   printf '%s' "$v"
