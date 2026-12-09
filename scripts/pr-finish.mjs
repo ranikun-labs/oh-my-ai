@@ -25,6 +25,8 @@ export const EXIT = {
   review_receipt_rejected: 22,
   review_receipt_insufficient: 23,
   review_receipt_policy_invalid: 24,
+  // RPL-460: 검수 강도를 런타임에서 확인하지 못해(UNKNOWN) 그 강도가 필요한 등급을 인정할 수 없다.
+  review_receipt_evidence_insufficient: 25,
 };
 
 const OK_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);

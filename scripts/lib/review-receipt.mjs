@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveUserLocalStateRoot } from "./user-local-state.mjs";
-import { loadExecutionPolicy, resolveReviewGrade, REVIEW_GRADES } from "./model-policy.mjs";
+import { loadExecutionPolicy, resolveReviewGrade, REVIEW_GRADES, EFFORT_LEVELS } from "./model-policy.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_POLICY_PATH = path.resolve(HERE, "..", "..", "config", "review-policy.json");
@@ -32,6 +32,14 @@ const DEFAULT_PROVIDER = "claude";
 // legacy(DEC-077) 판정은 Claude 모델 이름 서열만 안다. HIGH·EXPERT 는 비공개 review_grades 없이는 인정하지 않는다.
 const LEGACY_GRADES = ["low", "standard", "gate"];
 const GIT_TIMEOUT_MS = 5000;
+// RPL-460: 강도 증거. 요청한 강도(reviewer_effort_requested)와 런타임이 실제로 확인한 강도(reviewer_effort_effective)를 나눠 쓴다.
+// effective 가 UNKNOWN 이면 어떤 강도로도 간주하지 않는다. effective 값은 evidence 가 runtime_observed 일 때만 인정한다.
+// 주의: CLI 는 관측을 스스로 증명하지 못한다(호출자가 --reviewer-effort-effective 로 관측값을 넘길 뿐이다).
+export const EFFORT_UNKNOWN = "UNKNOWN";
+export const EFFORT_EVIDENCE = Object.freeze(["runtime_observed", "requested_only"]);
+const EFFORT_EVIDENCE_KEYS = ["reviewer_effort_requested", "reviewer_effort_effective", "effort_evidence"];
+// 거부 사유(RECEIPT_REASON.evidence)는 검수 실패(rejected)와 구분된다. 메시지도 EVIDENCE_INSUFFICIENT 로 표시한다.
+const EVIDENCE_TAG = "증거 부족(EVIDENCE_INSUFFICIENT)";
 
 // owner/repo 각 부분은 . 또는 .. 등 점만으로 된 이름이면 안 된다(경로 이탈 방지). CLI·훅·저장 경로가 모두 이 기준을 쓴다.
 export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -46,6 +54,8 @@ export const RECEIPT_REASON = {
   mismatch: "review_receipt_mismatch",
   rejected: "review_receipt_rejected",
   insufficient: "review_receipt_insufficient",
+  // RPL-460: 강도를 런타임에서 확인하지 못했는데 그 강도가 필요한 등급이다(EVIDENCE_INSUFFICIENT).
+  evidence: "review_receipt_evidence_insufficient",
   policy: "review_receipt_policy_invalid",
 };
 
@@ -105,6 +115,19 @@ export function effortRank(policy, effort) {
   return policy.effort_order.indexOf(effort.toLowerCase());
 }
 
+// RPL-460: 영수증의 강도 세 값. 옛 영수증(필드 1개: reviewer_effort)은 requested=reviewer_effort, effective=UNKNOWN, evidence=requested_only 로 읽는다.
+// 관측 강도(effective 값)는 evidence 가 runtime_observed 일 때만 인정한다. 그 밖에는 UNKNOWN 으로 낮춘다(fail-closed).
+export function effortFields(r) {
+  const requested = r.reviewer_effort_requested ?? r.reviewer_effort;
+  const evidence = r.effort_evidence ?? "requested_only";
+  const declared = r.reviewer_effort_effective ?? EFFORT_UNKNOWN;
+  return { requested, effective: evidence === "runtime_observed" ? declared : EFFORT_UNKNOWN, evidence };
+}
+
+// 정책이 아는 강도 전체. 판정 근거가 되는 강도 목록을 빠뜨리지 않도록 정책 서열과 모델 강도 목록을 합친다.
+// 서버 측 정책은 형식 검사가 얕으므로(isPolicyShape) 배열이 아니면 빈 목록으로 둔다. 그래도 EFFORT_LEVELS 는 항상 들어간다.
+const knownEffortLevels = (policy) => [...new Set([...EFFORT_LEVELS, ...(Array.isArray(policy?.effort_order) ? policy.effort_order : [])])];
+
 export function receiptRoot(env = process.env) {
   return path.join(resolveUserLocalStateRoot({ env }), RECEIPT_DIRECTORY);
 }
@@ -142,6 +165,17 @@ export function receiptShapeProblem(r) {
   }
   if (typeof r.reviewer_model !== "string" || r.reviewer_model === "") return "reviewer_model 누락";
   if (typeof r.reviewer_effort !== "string" || r.reviewer_effort === "") return "reviewer_effort 누락";
+  // RPL-460: 강도 증거 필드는 셋이 함께 있거나 셋 다 없어야 한다(옛 영수증은 셋 다 없음).
+  if (EFFORT_EVIDENCE_KEYS.some((k) => r[k] !== undefined)) {
+    if (r.reviewer_effort_requested !== r.reviewer_effort) return "reviewer_effort_requested는 reviewer_effort(호환 필드)와 같아야 합니다";
+    const effortOk = r.reviewer_effort_effective === EFFORT_UNKNOWN || (typeof r.reviewer_effort_effective === "string" && EFFORT_LEVELS.includes(r.reviewer_effort_effective));
+    if (!effortOk) return `reviewer_effort_effective는 ${EFFORT_LEVELS.join("|")} 또는 ${EFFORT_UNKNOWN} 이어야 합니다`;
+    if (!EFFORT_EVIDENCE.includes(r.effort_evidence)) return `effort_evidence는 ${EFFORT_EVIDENCE.join("|")} 중 하나여야 합니다`;
+    // UNKNOWN 은 요청만 있다는 뜻이고, 관측 강도는 runtime_observed 와 짝이어야 한다.
+    if ((r.reviewer_effort_effective === EFFORT_UNKNOWN) !== (r.effort_evidence === "requested_only")) {
+      return "effort_evidence와 reviewer_effort_effective가 맞지 않습니다(UNKNOWN은 requested_only, 관측 강도는 runtime_observed)";
+    }
+  }
   if (!Number.isInteger(r.round) || r.round < 1) return "round는 1 이상의 정수여야 합니다";
   if (!r.findings || typeof r.findings !== "object") return "findings 누락";
   for (const k of FINDING_FIELDS) if (!isCount(r.findings[k])) return `findings.${k}는 0 이상의 정수여야 합니다`;
@@ -239,15 +273,46 @@ export function buildCheckContext(receipt, { root, cwd }) {
 
 // 검수자 한 명(provider·model·effort)이 주어진 등급을 판정할 수 있는지 본다. 판정 결과 { ok } 또는 { ok:false, reason, message }.
 // opts.skipReviewerPolicy === true 면 검수자 등급 판정을 생략한다(서버 측 검증 전용: 비공개 review_grades 를 읽을 수 없다).
-// 기본값(옵션 없음)에서는 기존 판정과 완전히 같다.
+// 관측 강도(effective 값)가 있는 영수증의 판정은 옵션 없음일 때 기존 판정과 같다. UNKNOWN 만 RPL-460 규칙을 따른다.
+// RPL-460: 강도가 UNKNOWN 인 검수자(effective 미확인)는 어떤 강도로도 간주하지 않는다. 강도와 무관하게 그 등급을 낼 수 있을 때만 통과한다.
+// 비공개 정책: 정책이 아는 모든 강도가 이 모델에서 이 등급 이상으로 허용되어야 한다(하나라도 빠지면 차단).
+// legacy 정책: 그 등급에 강도 조건(min_effort)이 없어야 한다(low). HIGH·EXPERT 는 legacy 규칙이 없으므로 통과시키지 않는다.
+function effortIndependentCover(tuple, grade, policy, privatePolicy) {
+  const blocked = (message) => ({ ok: false, reason: RECEIPT_REASON.evidence, message: `${EVIDENCE_TAG}: ${message}` });
+  const provider = tuple.provider ?? DEFAULT_PROVIDER;
+  if (privatePolicy !== null) {
+    const policyProvider = policyProviderOf(provider);
+    if (policyProvider === null) return blocked(`알 수 없는 검수자 provider ${provider}라 강도를 확인하지 못했습니다(UNKNOWN)`);
+    const weakest = knownEffortLevels(policy).find((level) => {
+      const resolved = resolveReviewGrade(privatePolicy, { provider: policyProvider, model: tuple.model, effort: level });
+      return resolved === null || GRADE_ORDER.indexOf(resolved) < GRADE_ORDER.indexOf(grade);
+    });
+    if (weakest !== undefined) {
+      return blocked(`검수 강도를 확인하지 못했습니다(UNKNOWN). 검수자 ${provider}/${tuple.model}는 강도 ${weakest}에서 ${grade} 등급이 보장되지 않아 통과시키지 않습니다. 실행 강도를 런타임에서 확인해 기록하세요`);
+    }
+    return { ok: true };
+  }
+  if (!LEGACY_GRADES.includes(grade)) return blocked(`${grade} 등급은 검수 강도를 확인하지 못하면(UNKNOWN) 인정되지 않습니다`);
+  const rule = policy?.legacy?.grades?.[grade];
+  if (!rule || typeof rule !== "object") return blocked(`${grade} 등급의 강도 조건을 정책에서 찾지 못해 강도를 확인할 수 없습니다(UNKNOWN)`);
+  const minEffort = rule.min_effort;
+  if (minEffort !== null) {
+    return blocked(`${grade} 등급은 강도 ${minEffort} 이상이 필요하지만 검수 강도를 확인하지 못했습니다(UNKNOWN). 런타임에서 확인한 강도를 기록하세요`);
+  }
+  return { ok: true };
+}
+
 function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
-  if (opts.skipReviewerPolicy === true) return { ok: true };
+  const unknownEffort = tuple.effort === EFFORT_UNKNOWN;
+  // 서버 측(skipReviewerPolicy): 모델·강도 등급 판정은 생략하되, 강도 미확인 영수증은 강도 무관 등급에서만 통과시킨다(비공개 정책 없이도 판정 가능).
+  if (opts.skipReviewerPolicy === true) return unknownEffort ? effortIndependentCover(tuple, grade, policy, null) : { ok: true };
   const fail = (reason, message) => ({ ok: false, reason, message });
   const provider = tuple.provider ?? DEFAULT_PROVIDER;
   if (privatePolicy !== null) {
     // RPL-421: 영수증 provider 를 정책 provider 로 바꿔 조회한다. 매핑이 없으면(알 수 없는 provider) 허용하지 않는다.
     const policyProvider = policyProviderOf(provider);
     if (policyProvider === null) return fail(RECEIPT_REASON.insufficient, `알 수 없는 검수자 provider ${provider}입니다(claude|codex만 판정)`);
+    if (unknownEffort) return effortIndependentCover(tuple, grade, policy, privatePolicy);
     const named = `${provider}(${policyProvider})/${tuple.model}@${tuple.effort}`;
     // 비공개 허용 목록: 검수자 조합이 목록에 있어야 하고, 그 조합의 가장 높은 등급이 요구 등급 이상이어야 한다(하향 금지).
     const resolved = resolveReviewGrade(privatePolicy, { provider: policyProvider, model: tuple.model, effort: tuple.effort });
@@ -257,6 +322,8 @@ function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
     }
     return { ok: true };
   }
+  // 강도 미확인(UNKNOWN)이 HIGH·EXPERT 에 걸리면 증거 부족으로 먼저 막는다(정책이 없어도 강도를 확인하지 못한 것이 원인이다).
+  if (unknownEffort && !LEGACY_GRADES.includes(grade)) return effortIndependentCover(tuple, grade, policy, null);
   if (!LEGACY_GRADES.includes(grade)) {
     return fail(RECEIPT_REASON.insufficient, `HIGH/EXPERT 등급은 비공개 review_grades가 필요합니다(검수 등급 ${grade})`);
   }
@@ -268,6 +335,7 @@ function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
   const minModelRank = policy.legacy.model_order.indexOf(rule.min_model);
   if (modelRankNow < 0) return fail(RECEIPT_REASON.insufficient, `검수 모델을 등급 서열에서 찾지 못했습니다: ${tuple.model}`);
   if (modelRankNow < minModelRank) return fail(RECEIPT_REASON.insufficient, `${grade} 등급은 ${rule.min_model} 이상이 필요합니다(검수 모델 ${tuple.model})`);
+  if (unknownEffort) return effortIndependentCover(tuple, grade, policy, null);
   const effortNow = effortRank(policy, tuple.effort);
   if (effortNow < 0) return fail(RECEIPT_REASON.insufficient, `검수 강도를 등급 서열에서 찾지 못했습니다: ${tuple.effort}`);
   if (rule.min_effort !== null && effortNow < policy.effort_order.indexOf(rule.min_effort)) {
@@ -302,10 +370,10 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
     return fail(RECEIPT_REASON.insufficient, `기준 full 영수증 등급 ${base.grade}이 PR 최대 등급 ${prGrade}보다 낮습니다`);
   }
   const cover = reviewerCovers(
-    { provider: base.reviewer_provider, model: base.reviewer_model, effort: base.reviewer_effort },
+    { provider: base.reviewer_provider, model: base.reviewer_model, effort: effortFields(base).effective },
     base.grade, policy, privatePolicy, opts,
   );
-  if (!cover.ok) return fail(RECEIPT_REASON.insufficient, `기준 full 영수증 검수자가 현재 정책을 통과하지 않습니다: ${cover.message}`);
+  if (!cover.ok) return fail(cover.reason, `기준 full 영수증 검수자가 현재 정책을 통과하지 않습니다: ${cover.message}`);
   const floorOk = (grade) => RANK(grade) >= RANK(prGrade);
   // N3: 기준에 미해결 지적(MERGE_READY 아님 또는 BLOCKER·MAJOR>0)이 있으면 delta 로 등급을 낮출 수 없다.
   const baseClean = base.verdict === "MERGE_READY" && base.findings.blocker === 0 && base.findings.major === 0;
@@ -347,7 +415,8 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
     return fail(RECEIPT_REASON.rejected, `검수 판정이 ${REQUIRED_VERDICT}가 아닙니다: ${receipt.verdict}`);
   }
   if (receipt.findings.blocker > 0 || receipt.findings.major > 0) {
-    return fail(RECEIPT_REASON.rejected, `BLOCKER ${receipt.findings.blocker}건, MAJOR ${receipt.findings.major}건이 남아 있습니다`);
+    // RPL-460: 검수 실패(지적)와 증거 부족(강도 미확인)을 메시지에서 구분한다.
+    return fail(RECEIPT_REASON.rejected, `검수 실패(BLOCKER/MAJOR): BLOCKER ${receipt.findings.blocker}건, MAJOR ${receipt.findings.major}건이 남아 있습니다`);
   }
   const isDelta = receipt.review_kind === "delta";
   // D1(c): 이 PR의 full 이력 최대 등급이 영수증 등급과 같아야 한다. 같은 SHA 재기록·하향 기록은 여기서 막힌다.
@@ -360,7 +429,7 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   // delta 는 검수자가 delta 등급을 판정했는지 본다. PR 등급 자체는 full 이력이 증명한다.
   const grade = isDelta ? receipt.delta_grade : receipt.grade;
   const cover = reviewerCovers(
-    { provider: receipt.reviewer_provider ?? DEFAULT_PROVIDER, model: receipt.reviewer_model, effort: receipt.reviewer_effort },
+    { provider: receipt.reviewer_provider ?? DEFAULT_PROVIDER, model: receipt.reviewer_model, effort: effortFields(receipt).effective },
     grade, policy, privatePolicy, opts,
   );
   if (!cover.ok) return cover;

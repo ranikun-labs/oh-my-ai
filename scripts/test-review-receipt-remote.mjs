@@ -23,23 +23,29 @@ const FENCE = "```";
 
 const at = (n) => `2026-12-09T00:00:${String(n).padStart(2, "0")}Z`;
 
+// RPL-460: 강도 증거 필드 이름. 명시하지 않으면 "런타임이 요청 강도를 확인한" 영수증으로 만든다.
+const EFFORT_KEYS = ["reviewer_effort_requested", "reviewer_effort_effective", "effort_evidence"];
 // 픽스처 영수증(full). 가짜 검수자·작성자 이름만 쓴다.
-const rc = (o = {}) => ({
-  repo: REPO,
-  pr: PR,
-  head_sha: H1,
-  verdict: "MERGE_READY",
-  grade: "gate",
-  reviewer_provider: "claude",
-  reviewer_model: "fake-reviewer-m1",
-  reviewer_effort: "high",
-  round: 1,
-  findings: { blocker: 0, major: 0, minor: 0 },
-  reviewer_id: "fake-reviewer-a",
-  writer_id: "fake-writer-b",
-  recorded_at: at(1),
-  ...o,
-});
+const rc = (o = {}) => {
+  const r = {
+    repo: REPO,
+    pr: PR,
+    head_sha: H1,
+    verdict: "MERGE_READY",
+    grade: "gate",
+    reviewer_provider: "claude",
+    reviewer_model: "fake-reviewer-m1",
+    reviewer_effort: "high",
+    round: 1,
+    findings: { blocker: 0, major: 0, minor: 0 },
+    reviewer_id: "fake-reviewer-a",
+    writer_id: "fake-writer-b",
+    recorded_at: at(1),
+    ...o,
+  };
+  if (EFFORT_KEYS.some((k) => k in o)) return r;
+  return { ...r, reviewer_effort_requested: r.reviewer_effort, reviewer_effort_effective: r.reviewer_effort, effort_evidence: "runtime_observed" };
+};
 
 // 직전 영수증의 정규 JSON 해시를 prev_hash 로 붙여 사슬을 만든다.
 function chainOf(list) {
@@ -250,6 +256,40 @@ t("보조 함수: 정규 JSON은 키 순서와 무관하고 해시가 같다", (
 t("보조 함수: 영수증 아닌 본문은 null, 깨진 본문은 error", () => {
   assert.equal(extractReceiptFromBody("그냥 글"), null);
   assert.ok(extractReceiptFromBody(`${REMOTE_MARKER}\n${FENCE}json\n{bad\n${FENCE}`).error);
+});
+
+// RPL-460: 서버 측도 강도 미확인(UNKNOWN) 영수증은 강도 무관 등급에서만 통과시킨다. 강도 값 자체는 서버가 판정하지 않는다(비공개 정책 없음).
+const UNKNOWN_EFFORT = { reviewer_effort_requested: "high", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only" };
+t("RPL-460 서버: 강도 미확인(UNKNOWN) gate 영수증은 증거 부족으로 거부한다", () => {
+  expectFail(verify(toComments(chainOf([rc(UNKNOWN_EFFORT)]))), "review_receipt_evidence_insufficient");
+});
+
+t("RPL-460 서버: 강도 미확인 high 등급도 증거 부족으로 거부한다", () => {
+  // 허용 목록 안 파일만 바뀌어 하한이 low 이므로, 하한 판정이 아니라 강도 증거 판정까지 도달한다.
+  expectFail(verify(toComments(chainOf([rc({ grade: "high", ...UNKNOWN_EFFORT })])), { changedFiles: ["docs/context/a.md"] }), "review_receipt_evidence_insufficient");
+});
+
+t("RPL-460 서버: 강도 조건 없는 low 등급만 UNKNOWN 으로 통과한다", () => {
+  const res = verify(toComments(chainOf([rc({ grade: "low", ...UNKNOWN_EFFORT })])), { changedFiles: ["docs/context/a.md"] });
+  assert.equal(res.ok, true, res.message);
+});
+
+t("RPL-460 서버: 옛 영수증(필드 1개)은 강도 미확인으로 읽혀 gate 를 증거 부족으로 거부한다", () => {
+  const old = rc();
+  for (const k of EFFORT_KEYS) delete old[k];
+  expectFail(verify(toComments(chainOf([old]))), "review_receipt_evidence_insufficient");
+});
+
+t("RPL-460 서버: 관측 강도 필드는 canonical JSON 해시에 들어가 바꾸면 해시가 달라진다", () => {
+  const a = rc({ reviewer_effort_effective: "high" });
+  const b = rc({ reviewer_effort_effective: "max" });
+  assert.notEqual(receiptChainHash(a), receiptChainHash(b));
+});
+
+t("RPL-460 서버: 중간 영수증의 관측 강도를 고치면 사슬이 끊겨 invalid", () => {
+  const list = chainOf([rc({ head_sha: H2, reviewer_effort_effective: "high" }), rc({ head_sha: H1 })]);
+  list[0].reviewer_effort_effective = "max";  // 이미 사슬에 묶인 뒤 위조
+  expectFail(verify(toComments(list)), RECEIPT_REASON.invalid);
 });
 
 t("보조 함수: 하한은 경계 경로와 허용 목록 밖 파일에 gate, 허용 목록 안에만 있으면 low", () => {
