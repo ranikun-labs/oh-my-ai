@@ -339,6 +339,72 @@ t("gh pr merge에 영수증과 SHA가 맞으면 통과시킨다", () => {
   assert.equal(hook(`gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA}`), null);
 });
 
+// RPL-457: 변수를 쓴 gh api 라도 "확실한 읽기"(리터럴 GET 또는 메서드·본문 없음, 인용 경로)는 통과시킨다.
+// 나머지(PATCH/PUT/POST/DELETE, 변수 메서드·플래그·헤더, 비인용 변수, graphql, 치환)는 계속 차단한다.
+const denied = (cmd) => hook(cmd)?.hookSpecificOutput?.permissionDecision === "deny";
+
+t("변수를 쓴 인용 경로 GET(메서드 없음)은 통과시킨다 (RPL-457)", () => {
+  clearReceipts();
+  assert.equal(hook(`gh api "repos/$REPO/pulls/$N" --jq .head.sha`), null);
+  assert.equal(hook(`gh api -X GET "repos/$REPO/pulls/$N" --jq .head.sha`), null);
+  assert.equal(hook(`gh api --method get "repos/\${REPO}/pulls/\${N}"`), null);
+});
+
+t("리터럴 GET + 본문 플래그(검색 쿼리)는 변수가 있어도 통과시킨다 (RPL-457)", () => {
+  clearReceipts();
+  assert.equal(hook(`gh api -X GET search/issues -f q="repo:$REPO is:pr"`), null);
+});
+
+t("변수를 쓴 PATCH·PUT·POST·DELETE는 차단한다 (RPL-457)", () => {
+  clearReceipts();
+  assert.equal(denied(`gh api -X PATCH "repos/$REPO/pulls/$N" -f title=x`), true);
+  assert.equal(denied(`gh api -X POST "repos/$REPO/issues" -f title=x`), true);
+  assert.equal(denied(`gh api -X DELETE "repos/$REPO/git/refs/heads/x"`), true);
+  assert.equal(denied(`gh api -X PUT "repos/$REPO/pulls/$N/merge" -f sha=${SHA}`), true);
+  assert.equal(denied(`gh api -X PUT "repos/\${REPO}/pulls/\${PR}/merge" -f sha=${SHA}`), true);
+});
+
+t("메서드 없이 본문 플래그만 쓴 변수 경로(암묵 POST)는 차단한다 (RPL-457)", () => {
+  clearReceipts();
+  assert.equal(denied(`gh api "repos/$REPO/pulls/$N" -f title=x`), true);
+  assert.equal(denied(`gh api "repos/$REPO/pulls/$N" --raw-field title=x`), true);
+});
+
+t("--input 과 변수 메서드·플래그·헤더는 차단한다 (RPL-457)", () => {
+  clearReceipts();
+  assert.equal(denied(`gh api "repos/$REPO/pulls/1" --input "$F"`), true);
+  assert.equal(denied(`gh api -X "$M" "repos/$REPO/pulls/1"`), true);
+  assert.equal(denied(`gh api --method "$M" "repos/$REPO/pulls/1"`), true);
+  assert.equal(denied(`gh api -X=$M "repos/$REPO/pulls/1"`), true);
+  assert.equal(denied(`gh api "-X$M" "repos/$REPO/pulls/1"`), true);
+  assert.equal(denied(`gh api -X GET "repos/$REPO/pulls/1" -H "$H"`), true);
+  assert.equal(denied(`gh api "repos/$REPO/pulls/$N" -H "X-HTTP-Method-Override: PUT"`), true);
+  assert.equal(denied(`gh api -X GET "repos/$REPO/pulls/$N" -H "X-HTTP-Method-Override: PUT"`), true);
+  assert.equal(denied(`gh api -X GET "repos/$REPO/pulls/$N" -X PUT`), true);
+});
+
+t("명령 자체가 변수이거나 비인용 변수 경로면 차단한다 (RPL-457)", () => {
+  clearReceipts();
+  assert.equal(denied(`gh api $ARGS`), true);
+  assert.equal(denied(`gh api repos/$X/pulls/1/merge -X PUT`), true);
+  assert.equal(denied(`gh api repos/$X/pulls/1`), true);
+  assert.equal(denied(`gh api "$ENDPOINT"`), true);
+  assert.equal(denied(`gh api "$ENDPOINT" --jq .id`), true);
+});
+
+t("graphql 엔드포인트는 변수가 있으면 차단한다 (RPL-457)", () => {
+  clearReceipts();
+  assert.equal(denied(`gh api graphql -f query="$Q"`), true);
+  assert.equal(denied(`gh api "graphql" -f query="$Q"`), true);
+});
+
+t("명령 치환·백틱·경로 탈출이 섞이면 차단한다 (RPL-457)", () => {
+  clearReceipts();
+  assert.equal(denied(`gh api "repos/$(echo x)/pulls/1" --jq .`), true);
+  assert.equal(denied("gh api \"repos/`whoami`/pulls/1\" --jq ."), true);
+  assert.equal(denied(`gh api "repos/$REPO/../../graphql" --jq .`), true);
+});
+
 t("체인된 명령 안의 병합도 차단한다", () => {
   clearReceipts();
   const out = hook(`cd /tmp && ${apiMerge(SHA)}`);

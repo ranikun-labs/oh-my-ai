@@ -52,13 +52,16 @@ const isSha = (v) => typeof v === "string" && /^[0-9a-f]{40}$/.test(v);
 const block = (problem, extra = {}) => [{ repo: null, pr: null, sha: null, problem, ...extra }];
 
 // 따옴표·백슬래시 규칙을 지키며 토큰화한다. 구분자(; & | 개행 괄호, 단독 중괄호)에서 구간을 나눈다.
-// 토큰: { v, dyn, q }. dyn 은 작은따옴표 밖의 $ 또는 백틱 포함 여부, q 는 따옴표가 섞인 토큰 여부다.
+// 토큰: { v, dyn, q, udyn }. dyn 은 작은따옴표 밖의 $ 또는 백틱 포함 여부, q 는 따옴표가 섞인 토큰 여부다.
+// udyn 은 따옴표 없이(비인용) 나온 $ 또는 백틱이 있는지다. 비인용 변수는 단어 분리·글롭으로 여러 인자가 될 수 있다.
 export function tokenize(text) {
   const segments = [];
   let seg = [];
   let cur = null;
   let state = "none"; // none | single | double
-  const add = (ch, dyn) => { cur = { v: (cur?.v ?? "") + ch, dyn: (cur?.dyn ?? false) || dyn, q: cur?.q ?? false }; };
+  const add = (ch, dyn, unq = false) => {
+    cur = { v: (cur?.v ?? "") + ch, dyn: (cur?.dyn ?? false) || dyn, q: cur?.q ?? false, udyn: (cur?.udyn ?? false) || (dyn && unq) };
+  };
   const markQuoted = () => { cur = cur ?? { v: "", dyn: false, q: false }; cur.q = true; };
   const endTok = () => { if (cur !== null) { seg.push(cur); cur = null; } };
   const endSeg = () => { endTok(); if (seg.length) segments.push(seg); seg = []; };
@@ -83,7 +86,7 @@ export function tokenize(text) {
     if (ch === "\n" || ch === "\r" || ch === ";" || ch === "&" || ch === "|" || ch === "(" || ch === ")") { endSeg(); continue; }
     // 단독 중괄호({ ... })는 명령 묶음이다. {owner}처럼 단어 일부인 중괄호는 리터럴이다.
     if ((ch === "{" || ch === "}") && cur === null && (i + 1 >= text.length || /[\s;]/.test(text[i + 1]))) { endSeg(); continue; }
-    add(ch, ch === "$" || ch === "`");
+    add(ch, ch === "$" || ch === "`", true);
   }
   endSeg();
   return segments;
@@ -136,6 +139,76 @@ function repoFromOrigin(cwd) {
 function resolveRepo(explicit, ctx) {
   const r = explicit ?? ctx.env.GH_REPO ?? ctx.processEnv.GH_REPO ?? repoFromOrigin(ctx.cwd);
   return r && isValidRepo(r) ? r : null;
+}
+
+// RPL-457: 변수·치환이 섞인 gh api 가 "확실한 읽기"인지 판정한다. allowlist 이며, 애매하면 false(차단)다.
+// 통과 조건(모두 만족):
+//  - 메서드가 리터럴 GET(대소문자 무관)이거나, 메서드 플래그와 본문 플래그(-f/-F/--field/--raw-field)가 모두 없다.
+//    (gh 는 본문이 있으면 기본 메서드를 POST 로 바꾸므로, 메서드 없이 본문만 있는 호출은 쓰기다.)
+//  - 엔드포인트가 graphql 이 아니다. 변수 엔드포인트는 repos/ 로 시작하고 .. · % · \ · 치환이 없어야 한다.
+//  - 메서드 변경 헤더(X-HTTP-Method-Override 등)가 없다. --input 은 본문을 외부에서 읽으므로 판정 밖이다.
+//  - 변수는 큰따옴표 안의 값으로만 나온다(경로·본문 필드 값). 비인용 변수, 플래그·메서드·헤더 위치 변수, $(...)·백틱은 차단한다.
+const READONLY_HEADER_RE = /method|override/i;
+const VAR_ENDPOINT_PREFIX_RE = /^(?:https?:\/\/[^/]+\/)?\/?repos\/$/;
+const varInDoubleQuotesOnly = (tok) => tok.dyn && !tok.udyn && !tok.v.includes("$SUB") && !tok.v.includes("`");
+function isProvenReadOnlyApi(args) {
+  let method = null;
+  let methodCount = 0;
+  let endpoint = null;
+  let hasBody = false;
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i];
+    const t = tok.v;
+    if (tok.dyn && t.startsWith("-")) return false; // 플래그 자체가 변수면 무엇을 켜는지 알 수 없다.
+    if (t === "-X" || t === "--method") {
+      const m = args[++i];
+      if (!m || m.dyn) return false;
+      method = m.v;
+      methodCount++;
+      continue;
+    }
+    if (/^-X=?.+$/.test(t)) { method = t.replace(/^-X=?/, ""); methodCount++; continue; }
+    if (t.startsWith("--method=")) { method = t.slice("--method=".length); methodCount++; continue; }
+    if (t === "-f" || t === "-F" || t === "--field" || t === "--raw-field") {
+      const v = args[++i];
+      if (!v || (v.dyn && !varInDoubleQuotesOnly(v))) return false;
+      hasBody = true;
+      continue;
+    }
+    if (/^--(field|raw-field)=/.test(t) || /^-[fF]./.test(t)) { hasBody = true; continue; }
+    if (t === "--input" || t.startsWith("--input=")) return false;
+    if (t === "-H" || t === "--header") {
+      const h = args[++i];
+      if (!h || h.dyn || READONLY_HEADER_RE.test(h.v)) return false;
+      continue;
+    }
+    if (t.startsWith("--header=") || /^-H./.test(t)) {
+      const h = t.startsWith("--header=") ? t.slice("--header=".length) : t.slice(2);
+      if (READONLY_HEADER_RE.test(h)) return false;
+      continue;
+    }
+    if ((API_VALUE_FLAGS.has(t) || t === "-R" || t === "--repo")) {
+      const v = args[++i];
+      if (!v || v.dyn) return false;
+      continue;
+    }
+    if (!t.startsWith("-")) {
+      if (endpoint !== null) return false; // 경로가 둘 이상이면 어느 것이 대상인지 확정할 수 없다.
+      endpoint = tok;
+    }
+  }
+  if (methodCount > 1) return false;
+  if (method !== null && method.toUpperCase() !== "GET") return false;
+  if (method === null && hasBody) return false; // 메서드 없이 본문이 있으면 gh 가 POST 로 바꾼다.
+  if (endpoint === null) return false;
+  if (/graphql/i.test(endpoint.v)) return false;
+  if (endpoint.dyn) {
+    if (!varInDoubleQuotesOnly(endpoint)) return false;
+    const k = endpoint.v.search(/[$`]/);
+    if (!VAR_ENDPOINT_PREFIX_RE.test(endpoint.v.slice(0, k))) return false;
+    if (/\.\.|%|\\/.test(endpoint.v)) return false;
+  }
+  return true;
 }
 
 // gh api 판정. args 는 "api" 다음 토큰들.
@@ -226,7 +299,8 @@ function analyzeGh(args, ctx) {
   const sub = a0.v;
   if (sub.startsWith("-")) return block(`gh 앞쪽 플래그(${sub})는 허용하지 않습니다`);
   if (sub === "api") {
-    if (args.slice(1).some((a) => a.dyn)) return block("gh api 인자에 변수·치환이 있어 판정할 수 없습니다");
+    // RPL-457: 변수가 있어도 확실한 읽기 GET 이면 통과시킨다. 그 밖의 변수 호출은 기존처럼 차단한다.
+    if (args.slice(1).some((a) => a.dyn) && !isProvenReadOnlyApi(args.slice(1))) return block("gh api 인자에 변수·치환이 있어 판정할 수 없습니다");
     return analyzeApi(args.slice(1), ctx);
   }
   if (sub === "pr") {
