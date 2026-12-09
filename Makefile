@@ -256,9 +256,11 @@ install: install-shared
 	@if [ "$(ENABLE_COMPLETION_NOTIFY)" = "1" ]; then ENABLE_COMPLETION_NOTIFY=1 $(PYTHON) ./scripts/completion-notify.py install --yes; else printf '%s\n' 'completion notify: skipped (explicit ENABLE_COMPLETION_NOTIFY=1 required)'; fi
 
 # RPL-502: record-managed-head 는 Cloud detached 체크아웃만 자동 갱신 대상으로 기록한다(그 밖에는 아무것도 쓰지 않음).
+# Cloud 세션에서만 승인된 모델 정책을 설치한다. 스크립트는 건너뛸 때도 0으로 끝나 세션 시작을 막지 않는다.
 install-shared: instructions
 	./setup.sh --install-shared
 	node ./scripts/lib/session-start-auto-update.mjs record-managed-head || true
+	@if [ "$$CLAUDE_CODE_REMOTE" = "true" ]; then ./scripts/cloud-setup-model-policy.sh; else echo 'model policy install: skipped (not a Cloud session)'; fi
 
 install-completion-notify:
 	@if [ "$(ENABLE_COMPLETION_NOTIFY)" = "1" ]; then ENABLE_COMPLETION_NOTIFY=1 $(PYTHON) ./scripts/completion-notify.py install --yes; else printf '%s\n' 'completion notify: consent required; rerun with ENABLE_COMPLETION_NOTIFY=1' >&2; exit 2; fi
