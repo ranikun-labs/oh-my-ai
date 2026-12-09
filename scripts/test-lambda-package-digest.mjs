@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // RPL-459: Lambda 패키지 digest 계약 검사.
 // - 정적: lambda-package-digest.yml 은 배포 권한·environment·secrets 없이 같은 커밋을 두 번 빌드해 비교한다.
-// - 동적: server/deploy/build-package.sh 를 오프라인(BUILD_PACKAGE_SKIP_NPM=1)으로 두 번 실행해 digest가 같은지 본다.
+// - 동적: scripts/deploy/build-package.sh 를 오프라인(BUILD_PACKAGE_SKIP_NPM=1)으로 두 번 실행해 digest가 같은지 본다.
 //   npm ci를 건너뛰므로 운영 의존성은 빠진다. 재현성(같은 입력 → 같은 zip)만 검사한다. AWS·네트워크를 부르지 않는다.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -13,7 +13,7 @@ import { test } from "node:test";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const WF_PATH = path.join(ROOT, ".github/workflows/lambda-package-digest.yml");
-const BUILD_PATH = path.join(ROOT, "server/deploy/build-package.sh");
+const BUILD_PATH = path.join(ROOT, "scripts/deploy/build-package.sh");
 const WF = fs.readFileSync(WF_PATH, "utf8");
 const BUILD = fs.readFileSync(BUILD_PATH, "utf8");
 
@@ -38,9 +38,16 @@ test("트리거는 pull_request이고 경로 필터가 계약대로다", () => {
   assert.match(wf, /^on:\n\s+pull_request:\n\s+paths:\n/m);
   assert.doesNotMatch(wf, /^\s+push:/m);
   assert.doesNotMatch(wf, /workflow_dispatch/);
-  for (const p of ["server/**", "contracts/**", "scripts/lib/**", ".github/workflows/lambda-package-digest.yml"]) {
+  for (const p of ["server/**", "contracts/**", "scripts/lib/**", "scripts/deploy/**", ".github/workflows/lambda-package-digest.yml"]) {
     assert.ok(wf.includes(`- "${p}"`), `paths 누락: ${p}`);
   }
+});
+
+test("checkout은 PR HEAD SHA를 명시한다 (summary head가 병합 가상 커밋이 되지 않게)", () => {
+  assert.match(wf, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
+  // 식은 with 입력에만 두고 run 본문에 직접 넣지 않는다.
+  const runBodies = wf.split(/^\s+run: \|\n/m).slice(1).join("\n");
+  assert.doesNotMatch(runBodies, /\$\{\{/);
 });
 
 test("모든 uses는 40자리 SHA로 고정", () => {
@@ -128,4 +135,54 @@ test("zip 내용: 실행 패키지만 담고 배포·CI 파일은 담지 않는�
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// RPL-459 재발 방지 (MAJOR-1): 이 PR이 추가한 파일이 배포 workflow의 push 트리거 경로에 걸리면
+// 병합 즉시 운영 Lambda 배포가 실행된다. 배포 workflow의 paths를 실제로 파싱해 비교한다(하드코딩 금지).
+const DEPLOY_WF_PATH = path.join(ROOT, ".github/workflows/remote-harness-lambda-deploy.yml");
+const PR_ADDED_FILES = [
+  ".github/workflows/lambda-package-digest.yml",
+  "scripts/deploy/build-package.sh",
+  "scripts/test-lambda-package-digest.mjs",
+  "docs/contracts/deploy-approval-contract.md",
+];
+
+// on.push.paths 목록을 줄 단위로 읽는다. 배포 workflow의 구조(on: / push: / paths: / - "...")만 따른다.
+function deployPushPaths(text) {
+  const lines = text.split("\n");
+  const onAt = lines.findIndex((l) => /^on:\s*$/.test(l));
+  assert.ok(onAt >= 0, "on: 블록이 없다");
+  const pushAt = lines.findIndex((l, i) => i > onAt && /^  push:\s*$/.test(l));
+  assert.ok(pushAt > onAt, "on.push 블록이 없다");
+  const pathsAt = lines.findIndex((l, i) => i > pushAt && /^    paths:\s*$/.test(l));
+  assert.ok(pathsAt > pushAt, "on.push.paths 블록이 없다");
+  const out = [];
+  for (let i = pathsAt + 1; i < lines.length; i++) {
+    const m = /^      - "([^"]+)"\s*$/.exec(lines[i]);
+    if (!m) break;
+    out.push(m[1]);
+  }
+  assert.ok(out.length > 0, "on.push.paths 항목을 읽지 못했다");
+  return out;
+}
+// GitHub paths 글롭: ** 는 / 포함 임의 문자열, * 는 / 를 뺀 임의 문자열.
+const globToRe = (g) => new RegExp("^" + g.split("**").map((part) =>
+  part.split("*").map((x) => x.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*")).join(".*") + "$");
+
+test("회귀: 이 PR이 추가한 파일은 배포 workflow의 push paths에 걸리지 않는다", () => {
+  const deployText = fs.readFileSync(DEPLOY_WF_PATH, "utf8");
+  const patterns = deployPushPaths(deployText);
+  for (const f of PR_ADDED_FILES) {
+    assert.ok(fs.existsSync(path.join(ROOT, f)), `파일 없음: ${f}`);
+    const hit = patterns.filter((p) => globToRe(p).test(f));
+    assert.deepEqual(hit, [], `${f} 이(가) 배포 push 트리거에 걸린다: ${hit.join(", ")}`);
+  }
+});
+
+test("회귀 자기 점검: 글롭 변환은 server/**가 scripts/deploy 를 잡지 않고 실제 경로는 잡는다", () => {
+  assert.ok(globToRe("server/**").test("server/src/lambda.mjs"));
+  assert.ok(!globToRe("server/**").test("scripts/deploy/build-package.sh"));
+  assert.ok(!globToRe("scripts/lib/**").test("scripts/deploy/build-package.sh"));
+  assert.ok(globToRe("scripts/lib/**").test("scripts/lib/x.mjs"));
+  assert.ok(!globToRe("scripts/lib/**").test("scripts/lib2/x.mjs"));
 });

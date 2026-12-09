@@ -9,12 +9,14 @@
 이 계약은 각 단계가 무엇을 주고받는지, 어떤 기록을 남기는지, 실패하면 어디서 멈추는지를 정한다.
 목표는 "승인 뒤에 파일이 바뀌어 배포되는 일"을 막는 것이다.
 
+> **현재와 목표의 차이:** 현재 운영 방식은 master 병합이 곧 자동 배포다(`remote-harness-lambda-deploy.yml`의 push 트리거, 승인 버튼 없음). 이 계약은 build·승인·배포를 분리하는 Draft 목표 상태다.
+
 ## 책임 경계
 
 | 영역 | 담당 | 내용 |
 |---|---|---|
 | 범용 계약(이 문서) | oh-my-ai | 단계, 추적 필드, 상태값, stale 정책 |
-| 패키지 빌드 | oh-my-ai | `server/deploy/build-package.sh`: 같은 커밋에서 같은 sha256이 나오는지 확인 |
+| 패키지 빌드 | oh-my-ai | `scripts/deploy/build-package.sh`: 같은 커밋에서 같은 sha256이 나오는지 확인 |
 | 실제 AWS·IAM·Environment | 운영 담당 세션 | 역할, 신뢰 정책, 보호 Environment, 승인자 목록, 함수명·리전·계정 값 |
 
 AI는 배포 승인 API를 호출하지 않는다. 승인은 사람(Owner)이 한다. AI는 승인 요청과 결과 보고만 한다.

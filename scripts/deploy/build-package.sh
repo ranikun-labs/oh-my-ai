@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 원격 하네스 Lambda 패키지를 결정적으로 만들고 sha256을 출력한다 (RPL-459, build 단계 전용).
 #
-# 사용법: server/deploy/build-package.sh [--out <zip 경로>] [--smoke]
+# 사용법: scripts/deploy/build-package.sh [--out <zip 경로>] [--smoke]
 #   --out    zip을 쓸 경로. 생략하면 임시 디렉터리에 만든다.
 #   --smoke  패키지 실행 점검(tools/list·tech_hive_check_draft·model_policy)을 돌린다. 운영 의존성이 필요하다.
 # 출력(stdout): head_sha, package_zip, package_sha256, package_deps 네 줄. 로그는 stderr.
