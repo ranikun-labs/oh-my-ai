@@ -147,6 +147,9 @@ const PR_ADDED_FILES = [
   "docs/contracts/deploy-approval-contract.md",
 ];
 
+// RPL-459: 배포 workflow의 push 트리거는 제거됐다. 트리거가 있으면 그 paths를 읽고, 없으면 빈 목록으로 본다.
+const hasDeployPushTrigger = (text) => /^  push:\s*$/m.test(text);
+
 // on.push.paths 목록을 줄 단위로 읽는다. 배포 workflow의 구조(on: / push: / paths: / - "...")만 따른다.
 function deployPushPaths(text) {
   const lines = text.split("\n");
@@ -169,9 +172,9 @@ function deployPushPaths(text) {
 const globToRe = (g) => new RegExp("^" + g.split("**").map((part) =>
   part.split("*").map((x) => x.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*")).join(".*") + "$");
 
-test("회귀: 이 PR이 추가한 파일은 배포 workflow의 push paths에 걸리지 않는다", () => {
+test("회귀: 이 PR이 추가한 파일은 배포 workflow의 push paths에 걸리지 않는다 (push 트리거가 없으면 걸릴 수 없다)", () => {
   const deployText = fs.readFileSync(DEPLOY_WF_PATH, "utf8");
-  const patterns = deployPushPaths(deployText);
+  const patterns = hasDeployPushTrigger(deployText) ? deployPushPaths(deployText) : [];
   for (const f of PR_ADDED_FILES) {
     assert.ok(fs.existsSync(path.join(ROOT, f)), `파일 없음: ${f}`);
     const hit = patterns.filter((p) => globToRe(p).test(f));

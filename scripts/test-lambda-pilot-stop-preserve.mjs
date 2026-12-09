@@ -285,13 +285,16 @@ test("(f2) 스크립트 구조: deploy 안의 동시 실행 쓰기는 최초 생
   assert.equal(lines.filter((l) => /^\s*set_concurrency\s/.test(l)).length, 1, "deploy 안의 쓰기는 1곳뿐");
 });
 
-test("(g) workflow push paths가 패키지 입력(PACKAGE_PATHS)을 모두 덮는다 (스크립트에서 읽어 대조)", () => {
+test("(g) workflow push paths가 패키지 입력(PACKAGE_PATHS)을 모두 덮는다 (스크립트에서 읽어 대조)", (t) => {
   const text = fs.readFileSync(SCRIPT, "utf8");
   const m = text.match(/PACKAGE_PATHS=\(([\s\S]*?)\)/);
   assert.ok(m, "PACKAGE_PATHS 배열을 찾지 못했다");
   const pkg = m[1].replace(/\\\n/g, " ").split(/\s+/).filter(Boolean);
   assert.ok(pkg.length >= 5, `패키지 입력 파싱 실패: ${pkg}`);
   const wf = fs.readFileSync(WORKFLOW, "utf8");
+  // RPL-459: push 트리거를 제거했다. 덮임 대조는 push 트리거가 있을 때만 뜻이 있어 건너뛴다.
+  // 트리거 없음 자체는 test-remote-harness-deploy-workflow.mjs의 RPL-459 테스트가 본다.
+  if (!/^  push:\s*$/m.test(wf)) return t.skip("RPL-459: push 트리거 없음 — paths 덮임 대조 대상 없음");
   const pushPart = wf.slice(wf.indexOf("  push:"), wf.indexOf("permissions:"));
   const patterns = [...pushPart.matchAll(/^\s+- "([^"]+)"$/gm)].map((x) => x[1]);
   const covers = (pat, p) => (pat.endsWith("/**") ? (p === pat.slice(0, -3) || p.startsWith(pat.slice(0, -3) + "/")) : pat === p);
@@ -368,6 +371,8 @@ test("(k) workflow 동시성 그룹: stop·resume은 같은 제어 그룹, push�
     return Function(`"use strict"; return (${js});`)();
   };
   // 고정 표: 이벤트·action 조합 → 기대 그룹. 한쪽만 바뀌어도 실패한다.
+  // RPL-459: push 행은 실제로 실행되지 않는다(push 트리거 제거). 식 자체의 회귀 확인용으로만 남긴다.
+  // 실행 트리거 없음은 같은 파일의 RPL-459 정적 테스트(test-remote-harness-deploy-workflow.mjs)가 본다.
   const table = [
     ["push", "", "remote-harness-lambda-pilot"],
     ["workflow_dispatch", "deploy", "remote-harness-lambda-pilot"],

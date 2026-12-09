@@ -38,7 +38,7 @@
 
 ## GitHub Actions 배포
 
-Owner가 장기 AWS 키 없이 `.github/workflows/remote-harness-lambda-deploy.yml`로 배포·정지할 수 있다. 승인 버튼(Required reviewers)은 없다. master 병합이 배포 승인을 대신하며, 배포 로직은 `lambda-pilot.sh` 하나만 쓴다.
+Owner가 장기 AWS 키 없이 `.github/workflows/remote-harness-lambda-deploy.yml`로 배포·정지할 수 있다. 승인 버튼(Required reviewers)은 없다. **master 병합만으로는 배포되지 않는다(RPL-459).** 배포·정지·재개는 Owner가 workflow를 직접 실행(`workflow_dispatch`)할 때만 돈다. 배포 로직은 `lambda-pilot.sh` 하나만 쓴다.
 **`destroy`와 `delete-url`은 이 workflow에 없다.** 파괴적 작업은 계속 Owner 로컬에서만 한다. 배포 역할에도 삭제 권한이 없다.
 
 ### 처음 한 번만 (Owner)
@@ -46,7 +46,7 @@ Owner가 장기 AWS 키 없이 `.github/workflows/remote-harness-lambda-deploy.y
 1. AWS 콘솔 CloudFormation에서 `github-oidc-deploy-role.yaml`로 스택을 만든다. 파라미터는 `FunctionName`(기본 `ranikun-remote-harness-pilot`), `Region`(기본 `ap-northeast-2`), `CreateOidcProvider`, `CreateExecRole`(기본 `true`, 5번 참고)다. 계정에 GitHub OIDC 공급자가 이미 있으면 `false`로 하고 `ExistingOidcProviderArn`을 채운다. IAM 리소스 생성 확인란을 체크한다.
 2. 스택 출력 `DeployRoleArn`을 복사한다.
 3. GitHub 저장소 Settings → Environments → `lambda-pilot`을 만들고 아래를 설정한다.
-   - Required reviewers: **설정하지 않는다** (승인 버튼 없음). Owner 승인은 master 병합으로 이뤄지고, 병합 후 배포는 자동으로 실행된다.
+   - Required reviewers: **설정하지 않는다** (승인 버튼 없음). 배포 승인은 Owner가 Run workflow로 `deploy`를 고르는 행위다. 병합만으로는 배포되지 않는다.
    - Deployment branches: master만 (Selected branches). **필수다.** 다른 브랜치가 이 environment로 실행되는 것을 막는 것은 이 규칙이다. workflow의 `master` 조건만으로는 막을 수 없다. 다른 브랜치가 workflow 파일을 고쳐 그 조건을 빼면 environment 토큰을 받을 수 있으므로, 이 규칙이 실제 차단선이다.
    - Environment variables(secrets가 아니다): `AWS_DEPLOY_ROLE_ARN`, `AWS_REGION`, `AWS_ACCOUNT_ID`
 4. 이 역할은 `GitHubOidcSubject` 파라미터와 정확히 같은 sub의 실행만 맡을 수 있다. 기본값은 이 조직의 불변 ID 형식 `repo:ranikun-labs@211108135/oh-my-ai@1253020391:environment:lambda-pilot`이다(기본 클레임을 쓰는 조직이라면 `repo:<owner>/<repo>:environment:lambda-pilot`). `AssumeRoleWithWebIdentity`가 `Not authorized`로 실패하면 먼저 이 값과 조직의 실제 sub 형식을 비교한다. 다른 environment와 fork PR은 sub 값이 달라 거부된다. 같은 environment를 쓰는 다른 브랜치는 sub로 구분되지 않으므로 위의 배포 브랜치 규칙이 막는다. 후속 강화 후보(미구현): OIDC sub에 `job_workflow_ref`를 넣는 sub 커스터마이징 (https://docs.github.com/en/actions/security-for-github-actions/security-hardening-your-deployments/about-security-hardening-with-openid-connect#customizing-the-token-claims).
@@ -68,7 +68,10 @@ Actions 탭 → "Remote harness Lambda pilot deploy" → Run workflow(master) �
 | `stop` | 긴급 정지(동시 실행 0). `resume`과 같은 제어 그룹(`remote-harness-lambda-control`)을 써서 `deploy`에 밀려 취소되지 않는다. 제어 그룹 안에서 대기 중인 실행은 가장 최근 것으로 대체된다. 러너 대기 시간은 있다. 가장 빨리 거는 길은 로컬 `lambda-pilot.sh stop`이다 |
 | `resume` | 정지 해제(동시 실행 2) |
 
-master에 `server/**`, `contracts/**`, `scripts/lib/**`, `config/knowledge-repos.json`, 이 workflow 파일 변경이 병합되면 `deploy`가 자동으로 실행된 뒤 같은 방식으로 검증한다(토큰 없는 `POST /mcp` 401, 동시 실행 2, 함수 Description의 SHA). 정지 중이면 deploy가 중단하고 summary에 사유를 남기며, job은 실패로 끝난다.
+master 병합은 배포하지 않는다(RPL-459). 병합된 `server/**`, `contracts/**`, `scripts/lib/**`, `config/knowledge-repos.json` 변경은 Owner가 `deploy`를 실행하기 전까지 운영 함수에 올라가지 않는다.
+- 병합된 소스와 배포된 코드는 달라질 수 있다. 병합을 여러 번 해도 배포본은 마지막으로 `deploy`한 시점의 소스다.
+- 배포본 확인: 마지막 `deploy` 실행 로그의 `배포 SHA 확인 통과: src=<SHA>` 줄을 `git rev-parse origin/master`와 비교한다. 다르면 병합만 되고 배포되지 않은 변경이 있다. `status`는 SHA를 출력하지 않으므로 이 확인에 쓰지 않는다.
+- `deploy` 실행은 끝에 토큰 없는 `POST /mcp` 401, 동시 실행 2, 함수 Description의 SHA를 검증한다. 정지 중이면 deploy가 중단하고 summary에 사유를 남기며, job은 실패로 끝난다.
 `deploy`는 정지(`stop`) 상태를 풀지 않고, 정지 중이면 중단한다. 정지를 풀려면 `resume`을 쓴다. `stop`과 `deploy`가 겹쳐도 정지는 유지된다: `deploy`는 시작·코드 업로드 직전·끝에서 동시 실행을 다시 읽고, 0이면 중단하거나 0을 그대로 둔다.
 `stop`과 `resume`은 같은 제어 그룹이라 순서가 뒤집히지 않는다. `deploy`와 `resume`이 겹쳐도 `deploy`는 기존 함수에 양수 동시 실행을 쓰지 않는다.
 정지 해제 뒤에는 `resume` 후 `deploy`를 다시 실행해 401·동시 실행 2·Description SHA를 검증한다.
