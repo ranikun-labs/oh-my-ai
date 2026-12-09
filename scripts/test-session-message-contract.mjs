@@ -3,7 +3,7 @@
 // 실제 세션·네트워크·Jira에 접근하지 않는다. 예시 값은 모두 가짜 값이다.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { validateEnvelope, checkDeadlock, MESSAGE_TYPES, AUTHORITY_CLASSES, REQUIRED_FIELDS, MAX_HOPS } from "./lib/session-message-contract.mjs";
+import { validateEnvelope, checkDeadlock, MESSAGE_TYPES, AUTHORITY_CLASSES, REQUIRED_FIELDS, MAX_HOPS } from "./session/session-message-contract.mjs";
 
 const read = path => fs.readFileSync(new URL("../" + path, import.meta.url), "utf8");
 const SPEC = read("docs/harness/communication-spec.md");
