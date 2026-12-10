@@ -489,4 +489,120 @@ describe("NOTE-2: 로더가 돌려주는 키 객체는 동결된다", () => {
   });
 });
 
+// ---------- 스로틀 처리 (NOTE-1, NOTE-2, 503 fail-closed) ----------
+describe("NOTE-1: 스로틀로 취소된 회전은 경쟁 패배가 아니다 (grant를 폐기하지 않고 503)", () => {
+  test("회전 트랜잭션이 ThrottlingError로 취소되면 503이고 grant는 revoked가 아니다 (수정 전 FAIL: 400 invalid_grant, grant 폐기)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    ddb.client.txThrottleNext = 1;
+    const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
+    ddb.client.txThrottleNext = 0;
+    assert.equal(r1.status, 503, JSON.stringify(r1.body));
+    assert.notEqual(r1.body?.error, "invalid_grant");
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, undefined, "스로틀은 grant를 폐기하면 안 된다");
+  });
+
+  test("경쟁 패배(TransactionConflict)는 여전히 grant를 폐기하고 400 invalid_grant다 (대조)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    ddb.client.txConflictNext = 1;
+    const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
+    ddb.client.txConflictNext = 0;
+    assert.equal(r1.status, 400);
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, true);
+  });
+
+  test("RT 조회가 스로틀되면 인증이 통과하지 않고 503이다 (수정 전 FAIL: 500)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    ddb.client.hook = async (name, input) => {
+      if (name === "GetCommand" && String(input.Key?.pk).startsWith("RefreshToken#")) {
+        const err = new Error("throttled"); err.name = "ProvisionedThroughputExceededException"; throw err;
+      }
+    };
+    const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
+    ddb.client.hook = null;
+    assert.equal(r1.status, 503, JSON.stringify(r1.body));
+    assert.equal(r1.body?.access_token, undefined);
+  });
+
+  test("code 교환 중 grant 조회가 스로틀되면 503이고 토큰을 주지 않는다 (수정 전 FAIL: 500)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const c = await mint(env);
+    ddb.client.hook = async (name, input) => {
+      if (name === "GetCommand" && String(input.Key?.pk).startsWith("Grant#")) {
+        const err = new Error("throttled"); err.name = "ThrottlingException"; throw err;
+      }
+    };
+    const r = await token(env.base, { grant_type: "authorization_code", code: c.code, code_verifier: c.verifier, redirect_uri: REDIRECT, resource: RESOURCE });
+    ddb.client.hook = null;
+    assert.equal(r.status, 503, JSON.stringify(r.body));
+    assert.equal(r.body?.access_token, undefined);
+  });
+
+  test("검증기는 저장소 스로틀에서 거부 아닌 503으로 닫힌다 (인증 통과 금지)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    const throttled = { ...env.readStore, getAccessRecord: async () => { throw new adapterMod.StorageUnavailableError(Object.assign(new Error("t"), { name: "ThrottlingException" })); } };
+    const verify = verifyMod.createAccessVerifier({ store: throttled, resourceId: RESOURCE, requiredScope: "mcp:read", now });
+    const v = await verify(r0.body.access_token);
+    assert.deepEqual([v.ok, v.status], [false, 503]);
+    // 실제 읽기 저장소의 스로틀도 같은 결과여야 한다
+    ddb.client.hook = async (name) => { if (name === "GetCommand") { const e = new Error("t"); e.name = "ThrottlingError"; throw e; } };
+    const v2 = await verify(r0.body.access_token);
+    ddb.client.hook = null;
+    assert.deepEqual([v2.ok, v2.status], [false, 503]);
+  });
+});
+
+describe("NOTE-2: 폐기 쓰기 재시도는 지수 backoff + full jitter, 총 대기 상한", () => {
+  test("재시도 사이 대기는 지수 상한 안의 지터이고 총합은 상한을 넘지 않는다 (수정 전 FAIL: 대기 없음)", async () => {
+    const ddb = createFakeDynamo();
+    const sleeps = [];
+    const factory = adapterMod.createDynamoAdapterFactory({
+      client: ddb.client, commands, tableName: TABLE, now,
+      retry: { attempts: 3, baseMs: 100, capMs: 1000, maxTotalMs: 1000, sleep: async (ms) => { sleeps.push(ms); }, random: () => 0.999 },
+    });
+    ddb.rawPut(TABLE, { pk: "Grant#g-bo", accountId: "a", clientId: CLIENT_ID, expiresAt: now() + DAY });
+    let failures = 2;
+    ddb.client.hook = async (name, input) => {
+      if (name === "UpdateCommand" && input.Key?.pk === "Grant#g-bo" && failures > 0) {
+        failures -= 1; const e = new Error("t"); e.name = "ThrottlingException"; throw e;
+      }
+    };
+    await factory("Grant").revokeByGrantId("g-bo");
+    ddb.client.hook = null;
+    assert.equal(sleeps.length, 2, `대기 횟수 ${sleeps.length}`);
+    assert.ok(sleeps[0] <= 100 && sleeps[1] <= 200, `지수 상한 초과: ${sleeps}`);
+    assert.ok(sleeps.reduce((a, b) => a + b, 0) <= 1000);
+    assert.equal(ddb.rawGet(TABLE, { pk: "Grant#g-bo" })?.revoked, true);
+  });
+
+  test("총 대기 상한을 넘지 않는다 (maxTotalMs 150)", async () => {
+    const ddb = createFakeDynamo();
+    const sleeps = [];
+    const factory = adapterMod.createDynamoAdapterFactory({
+      client: ddb.client, commands, tableName: TABLE, now,
+      retry: { attempts: 3, baseMs: 100, capMs: 1000, maxTotalMs: 150, sleep: async (ms) => { sleeps.push(ms); }, random: () => 0.999 },
+    });
+    ddb.rawPut(TABLE, { pk: "Grant#g-cap", accountId: "a", clientId: CLIENT_ID, expiresAt: now() + DAY });
+    ddb.client.hook = async (name, input) => {
+      if (name === "UpdateCommand" && input.Key?.pk === "Grant#g-cap") { const e = new Error("t"); e.name = "ThrottlingException"; throw e; }
+    };
+    await assert.rejects(factory("Grant").revokeByGrantId("g-cap"), (e) => e.statusCode === 503);
+    ddb.client.hook = null;
+    assert.ok(sleeps.reduce((a, b) => a + b, 0) <= 150, `총 대기 ${sleeps}`);
+  });
+});
+
 void verifyMod;

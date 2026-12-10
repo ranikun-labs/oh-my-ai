@@ -61,7 +61,11 @@ export class ConsumeConflictError extends errors.InvalidGrant {
 // O-2(시계 오차 허용값)는 계약 §16에서 아직 결정되지 않았다. 결정 전까지 0을 쓴다. 정리(TTL) 시점에만 영향을 준다.
 export const DEFAULT_CLOCK_SKEW_SECONDS = 0;
 
-export function createDynamoAdapterFactory({ client, commands, tableName, now = () => Math.floor(Date.now() / 1000), clockSkewSeconds = DEFAULT_CLOCK_SKEW_SECONDS }) {
+export function createDynamoAdapterFactory({
+  client, commands, tableName, now = () => Math.floor(Date.now() / 1000), clockSkewSeconds = DEFAULT_CLOCK_SKEW_SECONDS,
+  retry = {},
+}) {
+  const retryOptions = { sleep: realSleep, random: Math.random, ...DEFAULT_RETRY, ...retry };
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   for (const name of ["GetCommand", "PutCommand", "UpdateCommand", "DeleteCommand", "QueryCommand", "TransactWriteCommand"]) {
     if (typeof commands?.[name] !== "function") throw new Error(`DynamoDB 명령 주입이 없다: ${name}`);
@@ -69,32 +73,64 @@ export function createDynamoAdapterFactory({ client, commands, tableName, now = 
   if (typeof tableName !== "string" || tableName === "") throw new Error("테이블 이름 주입이 없다");
 
   return function adapterFor(model) {
-    return new DynamoAdapter({ model, client, commands, tableName, now, clockSkewSeconds });
+    return new DynamoAdapter({ model, client, commands, tableName, now, clockSkewSeconds, retry: retryOptions });
   };
 }
 
 const grantPk = (grantId) => pkFor("Grant", grantId);
 
-const RETRYABLE = new Set(["TransactionConflictException", "ProvisionedThroughputExceededException", "ThrottlingException", "RequestLimitExceeded"]);
-export const REVOKE_MAX_ATTEMPTS = 3;
+// 스로틀(처리량 초과) 계열 오류 이름. 전체 요청 오류와 트랜잭션 사유 코드 둘 다 이 집합으로 본다.
+export const THROTTLE_NAMES = new Set([
+  "ThrottlingError", "ThrottlingException", "Throttling",
+  "ProvisionedThroughputExceeded", "ProvisionedThroughputExceededException",
+  "RequestLimitExceeded", "RequestThrottled",
+]);
+const isThrottle = (name) => THROTTLE_NAMES.has(name);
 
-// 폐기 확정 쓰기만 상한이 있는 재시도를 한다. 끝내 실패하면 마지막 오류를 그대로 던진다(fail-closed).
-async function withBoundedRetry(fn, attempts = REVOKE_MAX_ATTEMPTS) {
+// 저장소 일시 오류. oidc-provider는 이 오류를 503 temporarily_unavailable로 응답한다(fail-closed, 500·인증 통과 아님).
+export class StorageUnavailableError extends errors.OIDCProviderError {
+  constructor(cause) {
+    super(503, "temporarily_unavailable", { detail: "저장소 일시 오류" });
+    this.cause = cause;
+  }
+}
+
+export const REVOKE_MAX_ATTEMPTS = 3;
+export const DEFAULT_RETRY = Object.freeze({
+  attempts: REVOKE_MAX_ATTEMPTS,
+  baseMs: 50,
+  capMs: 800,
+  maxTotalMs: 1500,
+});
+const realSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// 폐기 확정 쓰기만 상한이 있는 재시도를 한다. 지수 backoff + full jitter, 총 대기 상한을 둔다.
+// 끝내 실패하면 마지막 오류를 던진다(fail-closed). 재시도 대상은 스로틀과 트랜잭션 충돌뿐이다.
+async function withBoundedRetry(fn, retry) {
+  const { attempts, baseMs, capMs, maxTotalMs, sleep, random } = retry;
+  let total = 0;
   let last;
   for (let i = 0; i < attempts; i += 1) {
     try {
       return await fn();
     } catch (err) {
       last = err;
-      if (!RETRYABLE.has(err?.name)) throw err;
+      const name = err?.cause?.name ?? err?.name;
+      if (!(isThrottle(name) || name === "TransactionConflictException")) throw err;
+      if (i === attempts - 1) break;
+      const ceiling = Math.min(capMs, baseMs * 2 ** i);
+      const delay = Math.min(Math.floor(random() * ceiling), Math.max(maxTotalMs - total, 0));
+      total += delay;
+      await sleep(delay);
     }
   }
   throw last;
 }
 
 class DynamoAdapter {
-  constructor({ model, client, commands, tableName, now, clockSkewSeconds = DEFAULT_CLOCK_SKEW_SECONDS }) {
+  constructor({ model, client, commands, tableName, now, clockSkewSeconds = DEFAULT_CLOCK_SKEW_SECONDS, retry = DEFAULT_RETRY }) {
     this.model = model;
+    this.retry = { sleep: realSleep, random: Math.random, ...DEFAULT_RETRY, ...retry };
     this.clockSkewSeconds = clockSkewSeconds;
     this.client = client;
     this.c = commands;
@@ -103,8 +139,14 @@ class DynamoAdapter {
     this.hashed = HASHED_MODELS.has(model);
   }
 
+  // 모든 저장소 명령은 여기를 지난다. 스로틀은 503용 오류로 바꾼다. 다른 오류는 그대로 던진다.
   async send(command) {
-    return this.client.send(command);
+    try {
+      return await this.client.send(command);
+    } catch (err) {
+      if (isThrottle(err?.name)) throw new StorageUnavailableError(err);
+      throw err;
+    }
   }
 
   buildItem(id, payload, expiresIn, issuedAt) {
@@ -194,6 +236,9 @@ class DynamoAdapter {
     } catch (err) {
       if (err?.name !== "TransactionCanceledException") throw err;
       const reasons = err.CancellationReasons ?? [];
+      const code = (i) => (i >= 0 ? reasons[i]?.Code : undefined);
+      // 스로틀은 경쟁 패배가 아니다. grant를 폐기하지 않고 일시 오류(503)로 닫는다(NOTE-1).
+      if (isThrottle(code(consumeIndex)) || isThrottle(code(grantCheckIndex))) throw new StorageUnavailableError(err);
       // 소비 항목의 사유가 None이 아니면 모두 소비 경쟁이다. TransactionConflict(겹친 트랜잭션)도 포함한다(MAJOR-1).
       if (consumeIndex >= 0 && reasons[consumeIndex] && reasons[consumeIndex].Code !== "None") {
         // 소비 경쟁에서 짐: grant를 폐기하고 invalid_grant(§4.3 6단계). 폐기가 확정되지 않으면 throw(fail-closed).
@@ -270,7 +315,7 @@ class DynamoAdapter {
         ConditionExpression: "attribute_exists(#pk)",
         ExpressionAttributeNames: { "#rv": "revoked", "#pk": "pk" },
         ExpressionAttributeValues: { ":t": true },
-      })));
+      })), this.retry);
     } catch (err) {
       if (err?.name !== "ConditionalCheckFailedException") throw err; // grant가 이미 없음: 정리만 한다
     }
@@ -351,8 +396,13 @@ class DynamoAdapter {
 export function createDynamoReadStore({ client, commands, tableName, accountStatusTable }) {
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   const get = async (table, key) => {
-    const res = await client.send(new commands.GetCommand({ TableName: table, Key: key, ConsistentRead: true }));
-    return res?.Item;
+    try {
+      const res = await client.send(new commands.GetCommand({ TableName: table, Key: key, ConsistentRead: true }));
+      return res?.Item;
+    } catch (err) {
+      if (isThrottle(err?.name)) throw new StorageUnavailableError(err);
+      throw err;
+    }
   };
   return {
     getAccessRecord: (accessHash) => get(tableName, { pk: `AccessToken#${accessHash}` }),

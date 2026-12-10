@@ -59,6 +59,7 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
     calls: [],
     hook: null,
     txConflictNext: 0,
+    txThrottleNext: 0,
     async send(command) {
       const name = command.constructor.name;
       const input = command.input;
@@ -105,6 +106,13 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
       }
       if (command instanceof TransactWriteCommand) {
         // 장애 주입: 겹친 트랜잭션 충돌. 아무것도 쓰지 않고 TransactionConflict 사유로 취소한다.
+        if (client.txThrottleNext > 0) {
+          client.txThrottleNext -= 1;
+          const err = new Error("Transaction cancelled: throttled");
+          err.name = "TransactionCanceledException";
+          err.CancellationReasons = input.TransactItems.map(() => ({ Code: "ThrottlingError" }));
+          throw err;
+        }
         if (client.txConflictNext > 0) {
           client.txConflictNext -= 1;
           const err = new Error("Transaction cancelled: conflict");
