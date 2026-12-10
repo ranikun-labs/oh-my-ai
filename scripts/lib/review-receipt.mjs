@@ -84,11 +84,12 @@ function baselineAllows(repo, name) {
 }
 const BRANCH_NAME_RE = /^[A-Za-z0-9._\/-]+$/;
 const REPO_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-// 신뢰 기준 브랜치 후보 순서(RPL-264 trustdev): 정본 통합 브랜치 dev 를 먼저 읽고, 없거나 읽기 실패면 master 로 간다.
-// 정책 파일은 PR head 의 수정본이 아니라 이 기준 브랜치의 버전만 쓴다. master 가 동결돼도 dev 에서 판정 기준을 읽을 수 있다.
-export const TRUST_REFS = Object.freeze(["origin/dev", "origin/master"]);
-// 이전 이름(호환). 새 코드는 TRUST_REFS 를 쓴다.
-export const BASE_REF = "origin/master";
+// RPL-264 trustdev 검수 M1: 신뢰 기준은 origin/master(앵커)이고, origin/dev 는 좁히기만 한다(loadTrustPolicy).
+export const TRUST_ANCHOR_REF = "origin/master";
+export const NARROW_REF = "origin/dev";
+export const TRUST_REFS = Object.freeze([TRUST_ANCHOR_REF, NARROW_REF]);
+// 이전 이름(호환). 새 코드는 TRUST_ANCHOR_REF 를 쓴다.
+export const BASE_REF = TRUST_ANCHOR_REF;
 
 // integration_branches 형식: { "default": ["dev"], "repos": { "owner/repo": ["master"] } }. 실패하면 { error }.
 function parseIntegrationBranches(value) {
@@ -117,10 +118,24 @@ function parseIntegrationBranches(value) {
 }
 
 // 정책 파일에서 통합 브랜치·병합 방식을 읽는다. 파일이 없으면 기본값(경고 없음). 형식 오류는 경고를 붙이고 그 키만 기본값으로 둔다.
-// 반환: { integration: {default, repos}, mergeMethod, sources: {integration, mergeMethod} (policy-file|default), path, warnings }.
-// trust: "base-ref" 는 origin/master 의 버전을 읽는다(병합 판정용 신뢰 출처). "file" 은 작업 트리 파일을 읽는다(테스트·진단용).
+// 반환: { integration: {default, repos}, mergeMethod, sources: {integration, mergeMethod, evidenceMode} (policy-file|default|failsafe), evidenceMode, path, trust, warnings }.
+// trust: "base-ref" 는 신뢰 기준(origin/master 를 기준으로 origin/dev 로 좁히는 값, 아래 loadTrustPolicy)을 읽는다. "file" 은 작업 트리 파일을 읽는다(테스트·진단용).
 export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "file" } = {}) {
-  const out = {
+  if (trust === "base-ref") return loadTrustPolicy(policyPath);
+  const out = newPolicyOut(policyPath, "file");
+  let text;
+  try {
+    text = fs.readFileSync(policyPath, "utf8");
+  } catch (e) {
+    // 작업 트리 파일이 없으면 기본값(경고 없음). 그 밖의 읽기 실패는 경고를 붙이고 기본값을 쓴다.
+    if (e.code !== "ENOENT") out.warnings.push(`정책 파일을 읽지 못해 기본값을 씁니다: ${e.code ?? e.message}`);
+    return out;
+  }
+  return parsePolicyText(text, out, "file");
+}
+
+function newPolicyOut(policyPath, trust) {
+  return {
     integration: FALLBACK_INTEGRATION_BASES,
     mergeMethod: FALLBACK_MERGE_METHOD,
     sources: { integration: "default", mergeMethod: "default", evidenceMode: "default" },
@@ -129,65 +144,38 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
     trust: trust === "base-ref" ? BASE_REF : "file",
     warnings: [],
   };
-  // RPL-264: 신뢰 기준을 못 읽으면 통합 브랜치 목록을 fail-closed 기준으로 낮춘다(dev 를 열지 않는다).
-  const failSafe = () => {
-    if (trust === "base-ref") {
-      out.integration = FAILSAFE_INTEGRATION_BASES;
-      out.sources.integration = "failsafe";
-    }
-  };
-  let text;
-  let usedRef = null;
-  try {
-    if (trust === "base-ref") {
-      const dir = path.dirname(policyPath);
-      const top = execFileSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
-      const rel = path.relative(top, policyPath).split(path.sep).join("/");
-      // RPL-264 trustdev: origin/dev 를 먼저 읽고, ref 가 없거나 파일을 못 읽으면 origin/master 로 간다. 둘 다 실패하면 아래 catch 가 fail-safe 로 낮춘다.
-      let lastErr = null;
-      for (const ref of TRUST_REFS) {
-        try {
-          text = execFileSync("git", ["-C", top, "show", `${ref}:${rel}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS });
-          usedRef = ref;
-          break;
-        } catch (refErr) {
-          lastErr = refErr;
-        }
-      }
-      if (usedRef === null) throw lastErr ?? new Error("신뢰 기준 ref 를 찾지 못했습니다");
-      out.trust = usedRef;
-      out.sources.ref = usedRef;
-    } else {
-      text = fs.readFileSync(policyPath, "utf8");
-    }
-  } catch (e) {
-    // 작업 트리 파일이 없으면 기본값(경고 없음). 신뢰 기준을 못 읽으면 fail-safe 로 낮추고 경고한다(fail-closed: 기준 표보다 넓히지 않는다).
-    if (trust !== "base-ref" && e.code === "ENOENT") return out;
-    failSafe();
-    out.warnings.push(trust === "base-ref" ? `신뢰 기준(${TRUST_REFS.join(" → ")})의 정책 파일을 읽지 못해 fail-safe 기준을 씁니다` : `정책 파일을 읽지 못해 기본값을 씁니다: ${e.code ?? e.message}`);
-    return out;
-  }
+}
+
+// RPL-264 fail-closed: 신뢰 기준을 못 읽거나 형식이 깨지면 통합 브랜치 목록을 FAILSAFE(oh-my-ai 는 master 만)로 낮추고, 신뢰 라벨을 failsafe 로 표시한다(검수 m2).
+function markFailSafe(out, trust) {
+  if (trust !== "base-ref") return;
+  out.integration = FAILSAFE_INTEGRATION_BASES;
+  out.sources.integration = "failsafe";
+  out.trust = "failsafe";
+}
+
+// 정책 본문(JSON 문자열)을 해석해 out 을 채운다. trust 가 base-ref 면 키 누락·형식 오류는 fail-safe 로 낮춘다.
+function parsePolicyText(text, out, trust) {
   let raw;
   try {
     raw = JSON.parse(text);
   } catch {
-    failSafe();
+    markFailSafe(out, trust);
     out.warnings.push("정책 파일 JSON 형식이 깨져 기본값을 씁니다");
     return out;
   }
   if (raw?.integration_branches !== undefined) {
     const parsed = parseIntegrationBranches(raw.integration_branches);
     if (parsed.error) {
-      failSafe();
+      markFailSafe(out, trust);
       out.warnings.push(`integration_branches: ${parsed.error} → 기본값 사용`);
-    }
-    else {
+    } else {
       out.integration = parsed.value;
       out.sources.integration = "policy-file";
     }
   } else if (trust === "base-ref") {
-    // RPL-264 (#430 검수 m1): 신뢰 기준을 읽었는데 integration_branches 키가 없으면 판정 기준을 정할 수 없다. 기본 표(FALLBACK)로 넓히지 않고 fail-safe 로 낮춘다.
-    failSafe();
+    // RPL-264 (#430 검수 m1): 신뢰 기준 파일에 integration_branches 키가 없으면 판정 기준을 정할 수 없다. 기본 표로 넓히지 않고 fail-safe 로 낮춘다.
+    markFailSafe(out, trust);
     out.warnings.push("신뢰 기준 정책에 integration_branches 키가 없어 fail-safe 기준(master만)을 씁니다");
   }
   // 키가 없으면 기본값(경고 없음, 작업 트리 파일 읽기만 해당). 값이 있는데 rebase 가 아니면 경고하고 rebase 로 둔다(더 넓은 방식으로 넓히지 않는다).
@@ -228,6 +216,110 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
     }
   }
   return out;
+}
+
+// RPL-264 trustdev 검수 M1: 신뢰 정책은 origin/master 를 기준으로 읽고, origin/dev 는 좁히기만 한다.
+// dev 는 보호되지 않아 PR 이 정책을 넓힐 수 있으므로, dev 의 값으로 master 의 허용을 넓히지 않는다.
+// 통합 브랜치는 두 쪽의 교집합, 강도 모드는 두 쪽 중 엄격한 값(ADVISORY 는 두 쪽 모두 ADVISORY 일 때만)이다.
+// master 를 못 읽거나 형식이 깨지면 fail-safe(master 만)다. origin/dev 가 없거나 정책 파일이 없으면 master 값만 쓴다.
+// origin/dev 가 있는데 읽기 자체가 실패하거나 키가 없으면 fail-safe 다(m1: 파일 없음과 다른 오류를 구분한다).
+function loadTrustPolicy(policyPath) {
+  const out = newPolicyOut(policyPath, "base-ref");
+  let top;
+  let rel;
+  try {
+    const dir = path.dirname(policyPath);
+    top = execFileSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
+    rel = path.relative(top, policyPath).split(path.sep).join("/");
+  } catch {
+    markFailSafe(out, "base-ref");
+    out.warnings.push("신뢰 기준 저장소를 찾지 못해 fail-safe 기준을 씁니다");
+    return out;
+  }
+  let anchorText;
+  try {
+    anchorText = readTrustRef(top, TRUST_ANCHOR_REF, rel);
+  } catch {
+    markFailSafe(out, "base-ref");
+    out.warnings.push(`신뢰 기준 ${TRUST_ANCHOR_REF} 를 읽지 못해 fail-safe 기준을 씁니다`);
+    return out;
+  }
+  if (anchorText === null) {
+    markFailSafe(out, "base-ref");
+    out.warnings.push(`신뢰 기준 ${TRUST_ANCHOR_REF} 에 정책 파일이 없어 fail-safe 기준을 씁니다`);
+    return out;
+  }
+  const anchor = parsePolicyText(anchorText, out, "base-ref");
+  if (anchor.sources.integration === "failsafe") return anchor;
+  anchor.sources.ref = TRUST_ANCHOR_REF;
+
+  let narrowText;
+  try {
+    narrowText = readTrustRef(top, NARROW_REF, rel);
+  } catch {
+    markFailSafe(anchor, "base-ref");
+    anchor.warnings.push(`${NARROW_REF} 의 정책 파일을 읽지 못해 fail-safe 기준을 씁니다`);
+    return anchor;
+  }
+  // dev 가 없으면(ref 또는 파일 없음) master 값만 쓴다. 이 경우에도 master 는 dev 허용을 가질 때만 dev 를 연다.
+  if (narrowText === null) return anchor;
+
+  const narrow = parsePolicyText(narrowText, newPolicyOut(policyPath, "base-ref"), "base-ref");
+  if (narrow.sources.integration === "failsafe") {
+    markFailSafe(anchor, "base-ref");
+    anchor.warnings.push(`${NARROW_REF}: ${narrow.warnings.join("; ")}`);
+    return anchor;
+  }
+  const integration = intersectIntegration(anchor.integration, narrow.integration);
+  if (integration === null) {
+    markFailSafe(anchor, "base-ref");
+    anchor.warnings.push(`${TRUST_ANCHOR_REF} 과 ${NARROW_REF} 의 통합 브랜치 교집합이 비어 fail-safe 기준을 씁니다`);
+    return anchor;
+  }
+  anchor.integration = integration;
+  anchor.sources.integration = "policy-file";
+  anchor.evidenceMode = combineEvidence(anchor.evidenceMode, narrow.evidenceMode);
+  if (anchor.sources.evidenceMode !== "default" || narrow.sources.evidenceMode !== "default") anchor.sources.evidenceMode = "policy-file";
+  anchor.warnings.push(...narrow.warnings);
+  anchor.sources.ref = `${TRUST_ANCHOR_REF}+${NARROW_REF}`;
+  return anchor;
+}
+
+// git 에서 신뢰 ref 의 정책 파일을 읽는다. ref 가 없거나 그 ref 에 파일이 없으면 null(없음), 그 밖의 git 오류는 throw 한다.
+function readTrustRef(top, ref, rel) {
+  try {
+    execFileSync("git", ["-C", top, "rev-parse", "--verify", "-q", `${ref}^{commit}`], { stdio: ["ignore", "ignore", "ignore"], timeout: GIT_TIMEOUT_MS });
+  } catch {
+    return null;
+  }
+  const listed = execFileSync("git", ["-C", top, "ls-tree", "--name-only", ref, "--", rel], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
+  if (listed === "") return null;
+  return execFileSync("git", ["-C", top, "show", `${ref}:${rel}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS });
+}
+
+// 두 통합 브랜치 목록의 교집합. 교집합이 비면 null(호출부가 fail-safe 로 낮춘다). 저장소 항목이 한쪽에 없으면 그쪽 default 를 쓴다.
+function intersectIntegration(a, b) {
+  const inter = (x, y) => x.filter((v) => y.includes(v));
+  const def = inter(a.default, b.default);
+  if (def.length === 0) return null;
+  const repos = {};
+  for (const repo of new Set([...Object.keys(a.repos), ...Object.keys(b.repos)])) {
+    const r = inter(a.repos[repo] ?? a.default, b.repos[repo] ?? b.default);
+    if (r.length === 0) return null;
+    repos[repo] = Object.freeze(r);
+  }
+  return Object.freeze({ default: Object.freeze(def), repos: Object.freeze(repos) });
+}
+
+// 강도 모드 교집합: 등급별로 두 쪽 중 하나라도 STRICT 면 STRICT, 둘 다 ADVISORY 일 때만 ADVISORY 다(좁히기만 한다).
+function combineEvidence(a, b) {
+  const grades = {};
+  for (const g of GRADE_ORDER) {
+    const ma = a.grades[g] ?? "STRICT";
+    const mb = b.grades[g] ?? "STRICT";
+    grades[g] = ma === "ADVISORY" && mb === "ADVISORY" ? "ADVISORY" : "STRICT";
+  }
+  return Object.freeze({ default: "STRICT", grades: Object.freeze(grades) });
 }
 
 // 등급의 강도 증거 모드. 값이 없으면 STRICT 다. 상한 밖 등급은 항상 STRICT 다.
