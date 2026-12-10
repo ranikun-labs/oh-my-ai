@@ -42,11 +42,17 @@ export const EFFORT_UNKNOWN = "UNKNOWN";
 export const UNKNOWN_ALLOW_LABEL = "dev+low";
 export const DEFAULT_INTEGRATION_BASE_BRANCHES = Object.freeze(["dev"]);
 export const INTEGRATION_BASE_BRANCHES_BY_REPO = Object.freeze({ "ranikun-labs/oh-my-ai": Object.freeze(["master"]) });
-export function unknownEffortAllowedFor(repo, base, grade) {
-  if (typeof repo !== "string" || typeof base !== "string" || grade !== "low") return false;
+// 통합 브랜치(저장소별 목록)인지. base 를 모르면(null·undefined) false 다.
+export function isIntegrationBase(repo, base) {
+  if (typeof repo !== "string" || typeof base !== "string") return false;
   const allowed = Object.hasOwn(INTEGRATION_BASE_BRANCHES_BY_REPO, repo) ? INTEGRATION_BASE_BRANCHES_BY_REPO[repo] : DEFAULT_INTEGRATION_BASE_BRANCHES;
   return allowed.includes(base);
 }
+export function unknownEffortAllowedFor(repo, base, grade) {
+  return grade === "low" && isIntegrationBase(repo, base);
+}
+// RPL-495 후속: 통합 브랜치가 아닌 base(main 승격 포함)로 가는 병합은 영수증이 있어도 AI가 하지 않는다.
+export const OWNER_CONFIRM_BASE_MESSAGE = "main 승격·비통합 브랜치 병합은 Owner 확인 대상(AI 병합 금지)";
 export const EFFORT_EVIDENCE = Object.freeze(["runtime_observed", "requested_only"]);
 const EFFORT_EVIDENCE_KEYS = ["reviewer_effort_requested", "reviewer_effort_effective", "effort_evidence"];
 // 거부 사유(RECEIPT_REASON.evidence)는 검수 실패(rejected)와 구분된다. 메시지도 EVIDENCE_INSUFFICIENT 로 표시한다.
@@ -449,6 +455,10 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   if (receipt.head_sha !== expect.sha) {
     return fail(RECEIPT_REASON.mismatch, `검수 HEAD 불일치: 검수 기록 ${receipt.head_sha} / 병합 요청 ${expect.sha}`);
   }
+  // RPL-495 후속: base 가 주어졌는데 통합 브랜치가 아니면(main·그 밖·알 수 없음=null) 영수증과 무관하게 거부한다. fail-closed.
+  if (opts.base !== undefined && !isIntegrationBase(opts.repo ?? expect.repo, opts.base)) {
+    return fail(RECEIPT_REASON.insufficient, `${OWNER_CONFIRM_BASE_MESSAGE}(base: ${opts.base ?? "알 수 없음"})`);
+  }
   if (receipt.review_kind !== "delta" && ctx && ctx.tailMatches === false) {
     return fail(RECEIPT_REASON.invalid, "검수 기록이 이 PR 이력의 마지막 full 항목과 다릅니다(기록 순서 불일치 또는 이력 누락). 다시 기록하세요");
   }
@@ -532,10 +542,11 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   } catch (e) {
     return { ok: false, stopped_reason: e.reason ?? RECEIPT_REASON.invalid, message: e.message };
   }
-  // RPL-495: PR base 는 UNKNOWN 영수증일 때만 필요하다. 호출자가 주지 않으면 resolveBase 로 한 번만 조회한다(실패는 null = 완화 없음).
+  // PR base: 호출자가 주지 않으면 resolveBase 로 한 번만 조회한다. 조회 실패는 null 이고, null 이면 통합 브랜치가 아니므로 거부한다(fail-closed).
+  // base 를 아예 모르는 호출(CLI verify 등)은 base 검사를 하지 않는다. UNKNOWN 완화만 base 가 있어야 열린다.
   let base = baseRef;
-  if (base === undefined && typeof resolveBase === "function" && receipt && typeof receipt === "object" && effortFields(receipt).effective === EFFORT_UNKNOWN) {
-    base = resolveBase();
+  if (base === undefined && typeof resolveBase === "function") {
+    base = resolveBase() ?? null;
   }
   const result = checkReceipt(receipt, { repo, pr, sha }, policy, loadPrivateReviewGrades(env), ctx, { base, repo });
   if (!result.ok) return { ok: false, stopped_reason: result.reason, message: result.message };

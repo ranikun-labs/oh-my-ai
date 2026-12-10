@@ -14,7 +14,7 @@
 // 알려진 한계: Claude PreToolUse(Bash)에만 연결된다(Codex는 pr-finish 경로만). node·python 등 다른 인터프리터 안에서
 // 실행되는 gh는 보지 않는다. 영수증은 서명 없는 로컬 파일이다.
 import { execFileSync } from "node:child_process";
-import { isValidRepo, verifyReviewReceipt } from "./review-receipt.mjs";
+import { OWNER_CONFIRM_BASE_MESSAGE, isIntegrationBase, isValidRepo, verifyReviewReceipt } from "./review-receipt.mjs";
 
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 // 래퍼별로 값을 받는 옵션만 나눈다(sudo -n 은 값이 없다. 전역 집합으로 두면 gh 가 건너뛰어진다).
@@ -268,8 +268,11 @@ function analyzeApi(args, ctx) {
   const repo = `${owner}/${name}`;
   if (!isValidRepo(repo)) return block("저장소 이름이 올바르지 않아 병합 대상을 확정할 수 없습니다");
   const shas = fields.filter((f) => f.startsWith("sha=")).map((f) => f.slice(4));
-  if (shas.length > 1) return [{ repo, pr: Number(pm[3]), sha: null, problem: "sha 인자가 여러 개라 병합 HEAD를 고정할 수 없습니다" }];
-  return [{ repo, pr: Number(pm[3]), sha: shas[0] ?? null, problem: null }];
+  if (shas.length > 1) return [{ repo, pr: Number(pm[3]), sha: null, mergeMethod: null, problem: "sha 인자가 여러 개라 병합 HEAD를 고정할 수 없습니다" }];
+  // RPL-495 후속: merge_method 는 마지막이 아니라 하나만 허용한다. 없으면 null(GitHub 기본 merge commit 으로 간주해 거부한다).
+  const methods = fields.filter((f) => f.startsWith("merge_method=")).map((f) => f.slice("merge_method=".length));
+  const mergeMethod = methods.length === 1 ? methods[0] : null;
+  return [{ repo, pr: Number(pm[3]), sha: shas[0] ?? null, mergeMethod, problem: null }];
 }
 
 // gh pr merge 판정. args 는 "merge" 다음 토큰들.
@@ -277,12 +280,17 @@ function analyzePrMerge(args, ctx) {
   let explicitRepo = null;
   let sha = null;
   let target = null;
+  // RPL-495 후속: 병합 방식 플래그. 하나가 아니면 null 이다(gh pr merge 는 push 가드가 먼저 막는다. 여기서는 확인용).
+  const methodFlags = new Set();
   for (let i = 0; i < args.length; i++) {
     const t = args[i].v;
     if (t === "-R" || t === "--repo") { explicitRepo = args[++i]?.v ?? null; continue; }
     if (t.startsWith("--repo=")) { explicitRepo = t.slice("--repo=".length); continue; }
     if (t === "--match-head-commit") { sha = args[++i]?.v ?? null; continue; }
     if (t.startsWith("--match-head-commit=")) { sha = t.slice("--match-head-commit=".length); continue; }
+    if (t === "--rebase" || t === "-r") { methodFlags.add("rebase"); continue; }
+    if (t === "--squash" || t === "-s") { methodFlags.add("squash"); continue; }
+    if (t === "--merge" || t === "-m") { methodFlags.add("merge"); continue; }
     if (PR_VALUE_FLAGS.has(t)) { i++; continue; }
     if (MERGE_BOOL_SKIP.has(t) || t.startsWith("-")) continue;
     if (target === null) target = t;
@@ -297,7 +305,7 @@ function analyzePrMerge(args, ctx) {
   if (pr === null) return block("PR 번호를 확정할 수 없습니다(번호 또는 URL을 명시하세요)", { sha });
   const repo = resolveRepo(explicitRepo ?? urlRepo, ctx);
   if (!repo) return block("저장소를 확정할 수 없습니다(-R owner/repo 또는 GH_REPO 를 명시하세요)", { pr, sha });
-  return [{ repo, pr, sha, problem: null }];
+  return [{ repo, pr, sha, mergeMethod: methodFlags.size === 1 ? [...methodFlags][0] : null, problem: null }];
 }
 
 // gh 호출 하나의 판정. args 는 "gh" 다음 토큰들.
@@ -449,7 +457,7 @@ export function prBaseRef(repo, pr, cwd, processEnv = process.env) {
   }
 }
 
-// deps.resolveBase: 테스트용 주입점. 기본값은 prBaseRef 다(UNKNOWN 영수증일 때만 호출된다).
+// deps.resolveBase: 테스트용 주입점. 기본값은 prBaseRef 다. 병합 대상마다 한 번 호출되며(RPL-495 후속: 영수증 종류와 무관), 실패(null)는 거부다.
 export function evaluateMergeReceiptGuard(hookInput, env = process.env, deps = {}) {
   if (!hookInput || typeof hookInput !== "object" || hookInput.tool_name !== "Bash") return null;
   const command = hookInput.tool_input?.command;
@@ -461,8 +469,13 @@ export function evaluateMergeReceiptGuard(hookInput, env = process.env, deps = {
     for (const t of targets) {
       if (t.problem) return denyOutput(t.problem);
       if (!isSha(t.sha)) return denyOutput("sha 인자가 없거나 40자리 소문자 hex가 아니어서 병합할 HEAD를 고정할 수 없습니다(SHA 고정 병합 규칙 위반)");
+      // RPL-495 후속: base 를 한 번 정한다. 통합 브랜치가 아니면(main·그 밖·조회 실패) 영수증과 무관하게 거부한다.
       const resolveBase = deps.resolveBase ?? (() => prBaseRef(t.repo, t.pr, cwd, env));
-      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env, cwd, resolveBase });
+      const base = resolveBase() ?? null;
+      if (!isIntegrationBase(t.repo, base)) return denyOutput(`${t.repo}#${t.pr}: ${OWNER_CONFIRM_BASE_MESSAGE}(base: ${base ?? "알 수 없음"})`);
+      // 통합 브랜치 병합은 rebase 만 허용한다. 생략(GitHub 기본 merge commit)·merge·squash 는 거부한다.
+      if (t.mergeMethod !== "rebase") return denyOutput(`${t.repo}#${t.pr}: 통합 브랜치 병합은 merge_method=rebase(gh pr merge --rebase)만 허용합니다(생략·merge·squash 거부)`);
+      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env, cwd, base });
       if (!v.ok) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}]`);
     }
     if (stats.unquotedGh > stats.analyzedGh && MERGE_TEXT_RE.test(command)) {
