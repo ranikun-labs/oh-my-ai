@@ -296,3 +296,52 @@ describe("M20-4: 예약 실행 진입 분기, 외부 HTTP 차단 (§17.2.c.1 g)"
     assert.equal(calls.drain, 1, "예약 이벤트만 drain을 실행한다");
   });
 });
+
+describe("M20-5: 삭제 경합 보존, 마감 검사, 쓰기 판별 (불변식 3·MINOR 2·MINOR 3)", () => {
+  test("정리 후 삭제 직전에 요청 경로가 표식을 갱신하면 표식을 지우지 않고 raced로 센다 (수정 전 FAIL: 조건 없는 삭제가 지움)", async () => {
+    const clock = makeClock(5000);
+    const ddb = createFakeDynamo();
+    seedMarker(ddb, "rc1", { nextAt: 0 });
+    let raced = false;
+    ddb.client.hook = (name, input) => {
+      if (name === "DeleteCommand" && input.Key?.pk === markerPk("rc1") && !raced) {
+        raced = true;
+        // 요청 경로가 삭제 직전에 표식을 갱신한다(다음 시각을 뒤로 민다).
+        const cur = ddb.rawGet(TABLE, { pk: markerPk("rc1") });
+        ddb.rawPut(TABLE, { ...cur, nextAt: 99999 });
+      }
+    };
+    const s = await runScheduled(ddb, clock);
+    ddb.client.hook = null;
+    assert.equal(s.raced, 1);
+    assert.equal(s.done, 0);
+    const m = ddb.rawGet(TABLE, { pk: markerPk("rc1") });
+    assert.ok(m, "경합으로 바뀐 표식은 보존된다");
+    assert.equal(m.nextAt, 99999);
+  });
+
+  test("writeGate는 마감 시각에 이미 도달했으면 기다리지 않고 RunBudgetExceeded를 던진다 (수정 전 FAIL: 맨 앞 검사 없음)", async () => {
+    const gate = sched.createWriteGate({ perSecond: 10, nowMs: () => 100, sleep: async () => {}, deadlineMs: 100 });
+    await assert.rejects(() => gate(), (err) => err instanceof adapterMod.RunBudgetExceeded);
+  });
+
+  test("클래스 이름이 바뀌어도 쓰기 게이트는 쓰기 명령을 센다 (instanceof 판별, 수정 전 FAIL: 이름 기반 판별은 0건)", async () => {
+    const clock = makeClock(5000);
+    const ddb = createFakeDynamo();
+    seedMarker(ddb, "nm1", { nextAt: 0 });
+    const saved = ["PutCommand", "UpdateCommand", "DeleteCommand"].map((k) => [k, commands[k].name]);
+    for (const [k] of saved) Object.defineProperty(commands[k], "name", { value: `Renamed${k}` });
+    try {
+      let gated = 0;
+      const writeGate = async () => { gated += 1; };
+      const s = await adapterMod.drainRevokeRetries({
+        client: ddb.client, commands, tableName: TABLE, grantIds: ["nm1"], limit: 1,
+        now: clock.now, retry: fastRetry(), log: () => {}, writeGate,
+      });
+      assert.equal(s.done, 1);
+      assert.ok(gated >= 3, `쓰기 명령 ${gated}건을 셌다`);
+    } finally {
+      for (const [k, name] of saved) Object.defineProperty(commands[k], "name", { value: name });
+    }
+  });
+});
