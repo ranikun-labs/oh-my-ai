@@ -19,6 +19,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { createMcpServer } from "./app.mjs";
 import { createTechHiveGate } from "./tools/tech-hive-check.mjs";
 import { createRequestGuard, LOOPBACK_HOSTNAMES, MAX_BODY_BYTES, MCP_PATH } from "./request-guard.mjs";
+import { createAuthFailureLimiter } from "./auth-failure-limit.mjs";
 
 export const TOKEN_ENV = "REMOTE_HARNESS_PILOT_TOKEN";
 export const ALLOWED_HOSTS_ENV = "REMOTE_HARNESS_ALLOWED_HOSTS";
@@ -91,22 +92,28 @@ function buildGuard(env, requestLimit, oauthMode) {
  * OAuth Bearer 토큰을 검증한다. 실패 응답에는 사유를 넣지 않는다.
  * 401은 WWW-Authenticate의 resource_metadata로 PRM을 알린다. 저장소 오류는 503 StorageUnavailable이다.
  */
-async function authorizeOAuth(headers, oauth) {
+async function authorizeOAuth(headers, oauth, sourceIp) {
   const match = typeof headers.authorization === "string" ? /^bearer\s+(\S+)\s*$/i.exec(headers.authorization) : null;
   const challenge = { "WWW-Authenticate": `Bearer resource_metadata="${oauth.prmUrl}"` };
   if (!match) return { ok: false, response: rpcError(401, -32001, "인증이 필요합니다.", challenge) };
+  // 인증 실패가 많은 IP는 저장소를 읽기 전에 막는다(인스턴스 메모리 한도, 성공은 세지 않는다).
+  if (oauth.authFailures.isLimited(sourceIp)) {
+    return { ok: false, response: rpcError(429, -32002, "인증 실패가 많아 잠시 후 다시 시도해 주세요.", { "Retry-After": "60" }) };
+  }
   let verdict;
   try {
     verdict = await oauth.verifyAccess(match[1]);
   } catch {
     verdict = { ok: false, status: 503 };
   }
-  if (verdict?.ok === true) {
+  // 검증된 accountId가 비어 있으면 허용하지 않는다(사용자 격리의 전제).
+  if (verdict?.ok === true && typeof verdict.accountId === "string" && verdict.accountId.trim() !== "") {
     return { ok: true, auth: { accountId: verdict.accountId, clientId: verdict.clientId, grantId: verdict.grantId, scope: verdict.scope } };
   }
   if (verdict?.status === 503) {
     return { ok: false, response: jsonResponse(503, { error: "StorageUnavailable", error_description: "저장소가 일시적으로 응답하지 않는다." }, { "Retry-After": "5" }) };
   }
+  oauth.authFailures.recordFailure(sourceIp);
   return { ok: false, response: rpcError(401, -32001, "인증이 필요합니다.", challenge) };
 }
 
@@ -146,7 +153,7 @@ async function handleEvent(event, guard, serverOptions, oauth) {
   let requestOptions = serverOptions;
   if (oauth !== null) {
     // OAuth 모드: 인증 실패는 한도 카운터를 건드리지 않는다(고정 토큰 경로와 같다). 인증 뒤에 한도를 센다.
-    const authorized = await authorizeOAuth(headers, oauth);
+    const authorized = await authorizeOAuth(headers, oauth, http.sourceIp);
     if (!authorized.ok) return authorized.response;
     const limited = guard.admit({ sourceIp: http.sourceIp });
     if (!limited.ok) return rpcError(limited.status, limited.code, limited.message, limited.headers);
@@ -205,7 +212,12 @@ export function createLambdaHandler(env = {}, options = {}) {
   if (oauthMode) {
     // fail closed: 검증기나 PRM URL이 없으면 고정 토큰 경로로 돌아가지 않고 모든 요청을 500으로 닫는다.
     if (typeof options.verifyAccess !== "function" || !isValidPrmUrl(env[PRM_URL_ENV])) return misconfigured;
-    oauth = { verifyAccess: options.verifyAccess, prmUrl: env[PRM_URL_ENV], onAuthenticated: options.onAuthenticated };
+    oauth = {
+      verifyAccess: options.verifyAccess,
+      prmUrl: env[PRM_URL_ENV],
+      onAuthenticated: options.onAuthenticated,
+      authFailures: createAuthFailureLimiter(options.authFailureLimit ?? {}),
+    };
   }
   const guard = buildGuard(env, options.requestLimit, oauthMode);
   if (guard === null) {
@@ -224,4 +236,20 @@ export function createLambdaHandler(env = {}, options = {}) {
 }
 
 /** 람다 진입점. 모듈 로드 시 process.env로 한 번만 만든다. */
-export const handler = createLambdaHandler(process.env);
+// 모듈 로드 시 process.env로 한 번만 만든다. OAuth 모드면 첫 요청에서 런타임 검증기를 만든다(실패하면 500으로 닫힌다).
+let defaultHandlerPromise;
+export const handler = (event) => {
+  defaultHandlerPromise ??= buildDefaultHandler(process.env);
+  return defaultHandlerPromise.then((h) => h(event));
+};
+
+/** 기본 handler를 만든다. 검증기 준비에 실패하면 createLambdaHandler가 모든 요청을 500으로 닫는다. */
+export async function buildDefaultHandler(env) {
+  if (!isOAuthMcpAuthEnabled(env)) return createLambdaHandler(env);
+  try {
+    const { createRuntimeVerifier } = await import("../oauth/runtime-verifier.mjs");
+    return createLambdaHandler(env, { verifyAccess: await createRuntimeVerifier(env) });
+  } catch {
+    return createLambdaHandler(env, {});
+  }
+}

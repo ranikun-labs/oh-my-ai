@@ -9,9 +9,10 @@
 // 캐시·비정규화는 하지 않는다(요청당 조회 3회, §4.7). 만료는 서버 시계로만 판정하고 TTL 삭제 여부로 판정하지 않는다.
 // 원문 토큰·저장소 오류 내용은 응답·로그에 넣지 않는다.
 import crypto from "node:crypto";
+import { judgeAccount, ACCOUNT_ACTIVE as ACCOUNT_ACTIVE_STATUS } from "./account-policy.mjs";
 
 export const MCP_KIND = "mcp-access";
-export const ACCOUNT_ACTIVE = "ACTIVE";
+export const ACCOUNT_ACTIVE = ACCOUNT_ACTIVE_STATUS;
 
 /**
  * @param {object} options
@@ -21,7 +22,7 @@ export const ACCOUNT_ACTIVE = "ACTIVE";
  * @param {() => number} [options.now] 서버 시계 (epoch 초)
  * @returns {(rawToken: string) => Promise<{ok: true, accountId: string, clientId: string, grantId: string, scope: string} | {ok: false, status: 401|503, reason: string}>}
  */
-export function createAccessVerifier({ store, resourceId, requiredScope, now = () => Math.floor(Date.now() / 1000) }) {
+export function createAccessVerifier({ store, resourceId, requiredScope, now = () => Math.floor(Date.now() / 1000), requireDevAiAccess = false }) {
   if (!store || typeof store.getAccessRecord !== "function" || typeof store.getGrant !== "function" || typeof store.getAccountStatus !== "function") {
     throw new Error("검증기 저장소 주입이 없다");
   }
@@ -71,12 +72,12 @@ export function createAccessVerifier({ store, resourceId, requiredScope, now = (
     } catch {
       return unavailable();
     }
-    if (!account || account.status !== ACCOUNT_ACTIVE) return deny("account_not_active");
     if (typeof rec.issuedAt !== "number") return deny("no_issued_at");
-    if (account.mcpRevokedAfter !== undefined && account.mcpRevokedAfter !== null) {
-      if (typeof account.mcpRevokedAfter !== "number") return deny("bad_revoked_after"); // F4: 숫자가 아니면 거부
-      if (!(rec.issuedAt > account.mcpRevokedAfter)) return deny("revoked_by_account");
-    }
+    const verdict = judgeAccount(account, { at: rec.issuedAt, requireDevAiAccess });
+    if (!verdict.ok) return deny(verdict.reason); // 판정 규칙은 account-policy.mjs 한 곳에 있다
+
+    // 검증된 accountId가 비어 있으면 사용자 격리를 할 수 없으므로 허용하지 않는다.
+    if (typeof rec.accountId !== "string" || rec.accountId.trim() === "") return deny("no_account_id");
 
     return { ok: true, accountId: rec.accountId, clientId: rec.clientId, grantId: rec.grantId, scope: rec.scope };
   };
