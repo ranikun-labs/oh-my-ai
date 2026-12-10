@@ -1,31 +1,46 @@
-// oidc-provider Adapter의 DynamoDB 구현 (RPL-448, 계약 §4.7 "원문과 저장", "jti·원문", refresh §4.3).
+// oidc-provider Adapter의 DynamoDB 구현 (RPL-448, 계약 §4.3·§4.7).
 //
 // 해시 규칙:
 //   - 해시 대상 모델은 AccessToken · RefreshToken · AuthorizationCode 뿐이다.
 //   - 저장 키 pk = "<Model>#" + sha256hex(원문). 원문으로 조회하는 경로는 없다.
-//   - payload.jti(원문과 같은 값)는 저장 전에 해시로 치환한다. find는 호출 인자의 원문을 jti로 복원해 돌려준다.
+//   - payload.jti(원문과 같은 값)는 저장 전에 해시로 치환한다. find는 호출 인자의 원문을 jti로 복원해 반환한다.
 //   - Session·Grant·Interaction 등은 원문 키를 유지한다. findByUid/findByUserCode는 해시 모델에서 막는다.
 //
-// 읽기: 모든 GetCommand는 ConsistentRead: true. GSI 질의(revokeByGrantId, findByUid)는 DynamoDB가 강한 일관성 읽기를
-//   허용하지 않는다(NOT_RUN 실측 대상). 그래서 새 요청의 거부는 GSI 결과에 기대지 않고 검증 단계의 grant 조회(verify-access)가 맡는다.
-// 쓰기: consume은 조건부 UpdateCommand다. attribute_exists(pk) AND attribute_not_exists(consumed)로 두 요청 중 한쪽만 성공한다.
-//   RefreshToken 소비에서 진 요청은 grant 전체 폐기 후 invalid_grant로 끝낸다(§4.3 6단계).
+// 읽기: 모든 GetCommand는 ConsistentRead: true. GSI 질의는 강한 일관성을 쓸 수 없으므로, 새 요청의 거부는 GSI 결과에 기대지 않는다.
+//   폐기 여부는 grant 레코드(기본 테이블, 강한 일관성)의 revoked 표시로 판정한다.
 //
-// AWS 클라이언트는 주입한다. client.send(command), commands = { GetCommand, PutCommand, UpdateCommand, DeleteCommand, QueryCommand }.
-// 이 파일은 @aws-sdk를 import하지 않는다(SDK 의존은 배포 진입점에서 주입).
+// 폐기 순서(§4.7 "폐기", d):
+//   1) grant 레코드에 revoked 표시를 조건부 쓰기로 확정한다(기본 테이블, GSI 미사용).
+//   2) 그다음 같은 grantId의 토큰을 정리한다(GSI 질의 후 삭제).
+//   2)가 실패해도 1)이 끝났으므로 남은 토큰은 검증에서 거부된다. 정리 실패는 RevokeRetry 표식으로 남긴다(재시도 대상, 재시도에만 기대지 않는다).
 //
-// 시각: 모든 시각은 서버 시계의 epoch 초다. now()를 주입해 테스트한다.
+// 회전 원자성(§4.3 5단계, b): oidc-provider는 이전 RT를 소비한 뒤 새 RT를 저장한다.
+//   이 순서를 AsyncLocalStorage 요청 범위로 묶는다. 요청 안에서 RT consume은 바로 쓰지 않고 보류하고,
+//   같은 요청의 새 RT 저장 시 [이전 RT 소비 조건, 새 RT 쓰기, grant 미폐기 확인]을 한 번의 TransactWriteItems로 수행한다.
+//   runInRotationScope로 감싸지 않은 호출은 consume을 즉시 조건부 쓰기로 수행한다(같은 경쟁 규칙, 원자성만 약함).
+//
+// 수명: 회전된 RT의 expiresAt은 iiat + 절대 수명(90일)을 넘지 않는다. 회전마다 90일로 다시 늘리지 않는다.
+//
+// AWS 클라이언트는 주입한다. client.send(command), commands = { GetCommand, PutCommand, UpdateCommand, DeleteCommand, QueryCommand, TransactWriteCommand }.
 import crypto from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { errors } from "oidc-provider";
 
+const DAY = 24 * 60 * 60;
+export const REFRESH_ABSOLUTE_SECONDS = 90 * DAY;
 export const HASHED_MODELS = Object.freeze(new Set(["AccessToken", "RefreshToken", "AuthorizationCode"]));
 export const KIND_BY_MODEL = Object.freeze({
   AccessToken: "mcp-access",
   RefreshToken: "mcp-refresh",
   AuthorizationCode: "mcp-code",
 });
-// 레코드에 올리는 최상위 필드 (계약 §4.7 레코드 필드). 나머지는 payload 맵에 둔다.
 const TOP_LEVEL_FIELDS = ["accountId", "clientId", "grantId", "resource", "scope"];
+const rotationScope = new AsyncLocalStorage();
+
+/** 요청 하나의 회전 범위를 연다. 서버 콜백을 이 함수로 감싼다. */
+export function runInRotationScope(fn) {
+  return rotationScope.run({ pendingConsume: null }, fn);
+}
 
 export function sha256Hex(value) {
   return crypto.createHash("sha256").update(String(value), "utf8").digest("hex");
@@ -36,7 +51,7 @@ export function pkFor(model, id) {
   return HASHED_MODELS.has(model) ? `${model}#${sha256Hex(id)}` : `${model}#${id}`;
 }
 
-// oidc-provider의 InvalidGrant를 상속한다(F3). 던지면 HTTP 400 invalid_grant로 응답한다.
+// oidc-provider의 InvalidGrant를 상속한다. 던지면 HTTP 400 invalid_grant로 응답한다.
 export class ConsumeConflictError extends errors.InvalidGrant {
   constructor() {
     super({ detail: "이미 소비된 항목이다" });
@@ -45,7 +60,7 @@ export class ConsumeConflictError extends errors.InvalidGrant {
 
 export function createDynamoAdapterFactory({ client, commands, tableName, now = () => Math.floor(Date.now() / 1000) }) {
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
-  for (const name of ["GetCommand", "PutCommand", "UpdateCommand", "DeleteCommand", "QueryCommand"]) {
+  for (const name of ["GetCommand", "PutCommand", "UpdateCommand", "DeleteCommand", "QueryCommand", "TransactWriteCommand"]) {
     if (typeof commands?.[name] !== "function") throw new Error(`DynamoDB 명령 주입이 없다: ${name}`);
   }
   if (typeof tableName !== "string" || tableName === "") throw new Error("테이블 이름 주입이 없다");
@@ -54,6 +69,8 @@ export function createDynamoAdapterFactory({ client, commands, tableName, now = 
     return new DynamoAdapter({ model, client, commands, tableName, now });
   };
 }
+
+const grantPk = (grantId) => pkFor("Grant", grantId);
 
 class DynamoAdapter {
   constructor({ model, client, commands, tableName, now }) {
@@ -69,32 +86,84 @@ class DynamoAdapter {
     return this.client.send(command);
   }
 
-  async upsert(id, payload, expiresIn) {
-    const issuedAt = this.now();
+  buildItem(id, payload, expiresIn, issuedAt) {
     const stored = { ...payload };
     if (this.hashed && stored.jti === id) stored.jti = sha256Hex(id);
-
-    const item = {
-      pk: pkFor(this.model, id),
-      model: this.model,
-      payload: stored,
-      issuedAt,
-    };
+    const item = { pk: pkFor(this.model, id), model: this.model, payload: stored, issuedAt };
     if (KIND_BY_MODEL[this.model]) item.kind = KIND_BY_MODEL[this.model];
     for (const field of TOP_LEVEL_FIELDS) {
       if (payload[field] !== undefined && (field !== "grantId" || this.model !== "Grant")) item[field] = payload[field];
     }
-    // oidc-provider는 리소스를 aud에 둔다. 계약 필드 resource(MCP 리소스 식별자)로 옮긴다.
     if (this.model === "AccessToken" && payload.aud !== undefined) {
       item.resource = Array.isArray(payload.aud) ? payload.aud[0] : payload.aud;
     }
     if (payload.uid !== undefined) item.uid = payload.uid;
     if (payload.userCode !== undefined) item.userCode = payload.userCode;
-    if (typeof expiresIn === "number") {
-      item.expiresAt = issuedAt + expiresIn;
+    let ttl = typeof expiresIn === "number" ? expiresIn : undefined;
+    if (this.model === "RefreshToken" && typeof payload.iiat === "number") {
+      // 절대 수명: 최초 family 생성 시각 기준. 회전해도 90일을 다시 늘리지 않는다(a).
+      const remaining = Math.max(payload.iiat + REFRESH_ABSOLUTE_SECONDS - issuedAt, 0);
+      ttl = ttl === undefined ? remaining : Math.min(ttl, remaining);
+    }
+    if (ttl !== undefined) {
+      item.expiresAt = issuedAt + ttl;
       item.ttl = item.expiresAt; // DynamoDB TTL은 정리용일 뿐 판정에 쓰지 않는다(§4.7).
     }
+    return item;
+  }
+
+  async upsert(id, payload, expiresIn) {
+    const issuedAt = this.now();
+    const item = this.buildItem(id, payload, expiresIn, issuedAt);
+    const scope = rotationScope.getStore();
+    const grantId = payload.grantId;
+
+    // 회전: 보류된 이전 RT 소비와 새 RT 쓰기를 한 트랜잭션으로 수행한다(b).
+    if (this.model === "RefreshToken" && scope?.pendingConsume && grantId !== undefined) {
+      const old = scope.pendingConsume;
+      scope.pendingConsume = null;
+      await this.transact([
+        { Update: { TableName: this.tableName, Key: { pk: old.pk }, UpdateExpression: "SET #consumed = :now",
+          ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#consumed)",
+          ExpressionAttributeNames: { "#pk": "pk", "#consumed": "consumed" }, ExpressionAttributeValues: { ":now": issuedAt } } },
+        { Put: { TableName: this.tableName, Item: item } },
+        { ConditionCheck: { TableName: this.tableName, Key: { pk: grantPk(grantId) },
+          ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#rv)",
+          ExpressionAttributeNames: { "#pk": "pk", "#rv": "revoked" } } },
+      ], { consumeIndex: 0, grantCheckIndex: 2, grantId });
+      return;
+    }
+
+    // 토큰 저장: grant가 폐기되었으면 쓰지 않는다(폐기와 신규 발급 겹침, e).
+    if (grantId !== undefined && this.model !== "Grant") {
+      await this.transact([
+        { ConditionCheck: { TableName: this.tableName, Key: { pk: grantPk(grantId) },
+          ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#rv)",
+          ExpressionAttributeNames: { "#pk": "pk", "#rv": "revoked" } } },
+        { Put: { TableName: this.tableName, Item: item } },
+      ], { consumeIndex: -1, grantCheckIndex: 0, grantId });
+      return;
+    }
+
     await this.send(new this.c.PutCommand({ TableName: this.tableName, Item: item }));
+  }
+
+  async transact(items, { consumeIndex, grantCheckIndex, grantId }) {
+    try {
+      await this.send(new this.c.TransactWriteCommand({ TransactItems: items }));
+    } catch (err) {
+      if (err?.name !== "TransactionCanceledException") throw err;
+      const reasons = err.CancellationReasons ?? [];
+      if (consumeIndex >= 0 && reasons[consumeIndex]?.Code === "ConditionalCheckFailed") {
+        // 소비 경쟁에서 짐: grant를 폐기하고 invalid_grant(§4.3 6단계).
+        await this.revokeGrantRecord(grantId);
+        throw new ConsumeConflictError();
+      }
+      if (reasons[grantCheckIndex]?.Code === "ConditionalCheckFailed") {
+        throw new errors.InvalidGrant({ detail: "폐기된 grant다" });
+      }
+      throw err;
+    }
   }
 
   async find(id) {
@@ -105,13 +174,21 @@ class DynamoAdapter {
     }));
     const item = res?.Item;
     if (!item) return undefined;
+    // 폐기된 grant는 provider에 보이지 않는다(재발급·재사용 경로가 grant를 찾지 못하게 한다).
+    if (this.model === "Grant" && item.revoked !== undefined) return undefined;
     const payload = { ...item.payload };
-    if (this.hashed && "jti" in payload) payload.jti = id; // 원문 복원은 반환값에만 쓴다.
+    if (this.hashed && "jti" in payload) payload.jti = id;
     if (item.consumed !== undefined) payload.consumed = item.consumed;
     return payload;
   }
 
   async consume(id) {
+    const scope = rotationScope.getStore();
+    if (this.model === "RefreshToken" && scope) {
+      // 보류: 같은 요청의 새 RT 저장 때 원자적으로 수행한다.
+      scope.pendingConsume = { pk: pkFor(this.model, id) };
+      return;
+    }
     const pk = pkFor(this.model, id);
     try {
       await this.send(new this.c.UpdateCommand({
@@ -124,21 +201,56 @@ class DynamoAdapter {
       }));
     } catch (err) {
       if (err?.name !== "ConditionalCheckFailedException") throw err;
-      // 소비 경쟁에서 진 요청. RefreshToken이면 family(grant) 전체를 폐기한다(§4.3 6단계).
-      if (this.model === "RefreshToken") {
-        const rec = await this.rawGet(pk);
-        if (rec?.grantId) await this.revokeByGrantId(rec.grantId);
-      }
+      const rec = await this.rawGet(pk);
+      if (this.model === "RefreshToken" && rec?.grantId) await this.revokeGrantRecord(rec.grantId);
       throw new ConsumeConflictError();
     }
   }
 
   async destroy(id) {
+    // oidc-provider는 재사용 탐지·폐기 때 Grant.destroy를 부른다. 삭제하지 않고 폐기 표시로 바꾼다(d).
+    if (this.model === "Grant") {
+      await this.revokeGrantRecord(id);
+      return;
+    }
     await this.send(new this.c.DeleteCommand({ TableName: this.tableName, Key: { pk: pkFor(this.model, id) } }));
   }
 
-  async revokeByGrantId(grantId) {
-    // GSI grantId-index에는 grantId 속성이 있는 AccessToken·RefreshToken·AuthorizationCode 레코드만 든다.
+  /**
+   * grant 폐기: (1) grant 레코드에 revoked를 조건부로 확정하고 (2) 같은 grantId의 토큰을 정리한다.
+   * (1) 실패는 던진다(폐기가 확정되지 않았다). (2) 실패는 RevokeRetry 표식을 남기고 돌려준다.
+   */
+  async revokeGrantRecord(grantId) {
+    try {
+      await this.send(new this.c.UpdateCommand({
+        TableName: this.tableName,
+        Key: { pk: grantPk(grantId) },
+        UpdateExpression: "SET #rv = :t",
+        ConditionExpression: "attribute_exists(#pk)",
+        ExpressionAttributeNames: { "#rv": "revoked", "#pk": "pk" },
+        ExpressionAttributeValues: { ":t": true },
+      }));
+    } catch (err) {
+      if (err?.name !== "ConditionalCheckFailedException") throw err; // grant가 이미 없음: 정리만 한다
+    }
+    let cleaned = true;
+    try {
+      await this.cleanupGrantTokens(grantId);
+    } catch {
+      cleaned = false;
+      try {
+        await this.send(new this.c.PutCommand({
+          TableName: this.tableName,
+          Item: { pk: `RevokeRetry#${grantId}`, grantId, createdAt: this.now() },
+        }));
+      } catch {
+        // 표식도 실패하면 재시도 기록만 빠진다. 접근은 grant의 revoked 표시로 이미 막혀 있다.
+      }
+    }
+    return { cleaned };
+  }
+
+  async cleanupGrantTokens(grantId) {
     let startKey;
     do {
       const res = await this.send(new this.c.QueryCommand({
@@ -150,12 +262,15 @@ class DynamoAdapter {
         ExclusiveStartKey: startKey,
       }));
       for (const item of res?.Items ?? []) {
+        if (String(item.pk).startsWith("Grant#")) continue;
         await this.send(new this.c.DeleteCommand({ TableName: this.tableName, Key: { pk: item.pk } }));
       }
       startKey = res?.LastEvaluatedKey;
     } while (startKey);
-    // grant 레코드 자체도 지운다. verify-access 3단계가 grant 부재를 거부 사유로 쓴다.
-    await this.send(new this.c.DeleteCommand({ TableName: this.tableName, Key: { pk: pkFor("Grant", grantId) } }));
+  }
+
+  async revokeByGrantId(grantId) {
+    return this.revokeGrantRecord(grantId);
   }
 
   async findByUid(uid) {
