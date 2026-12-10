@@ -235,8 +235,7 @@ export function createLambdaHandler(env = {}, options = {}) {
   };
 }
 
-/** 람다 진입점. 모듈 로드 시 process.env로 한 번만 만든다. */
-// 모듈 로드 시 process.env로 한 번만 만든다. OAuth 모드면 첫 요청에서 런타임 검증기를 만든다(실패하면 500으로 닫힌다).
+// 람다 진입점. 처음 호출될 때 process.env로 한 번만 만든다. OAuth 모드면 그때 런타임 검증기를 만들고, 실패하면 500으로 닫힌다.
 let defaultHandlerPromise;
 export const handler = (event) => {
   defaultHandlerPromise ??= buildDefaultHandler(process.env);

@@ -6,7 +6,7 @@
 //   OAUTH_RESOURCE_ID: MCP 리소스 식별자(https URL, MCP URL과 같다)
 // 선택: OAUTH_REQUIRE_DEV_AI_ACCESS=on 이면 devAiAccess 속성을 필수로 본다(계약 확정 전에는 꺼 둔다).
 //
-// SDK는 Lambda Node 런타임이 제공하는 @aws-sdk를 동적으로 불러온다. 이 저장소의 package.json에는 SDK 의존성을 넣지 않았다(배포 PR에서 확인, NOT_RUN).
+// SDK(@aws-sdk/client-dynamodb, @aws-sdk/lib-dynamodb 3.1188.0 고정)는 server/package.json의 명시 의존성이며, 파일럿 패키지에 함께 들어간다(런타임 내장 SDK에 기대지 않는다).
 // 로드 실패·설정 누락은 모두 null이다. 설정 값과 오류 내용은 밖으로 내보내지 않는다.
 import { createDynamoReadStore } from "./dynamo-adapter.mjs";
 import { createAccessVerifier } from "./verify-access.mjs";
