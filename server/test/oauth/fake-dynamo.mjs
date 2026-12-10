@@ -41,6 +41,7 @@ export function createFakeDynamo() {
       client.calls.push(name);
       const t = table(input.TableName);
       if (command instanceof GetCommand) {
+        if (input.ConsistentRead !== true) throw new Error("fake-dynamo: 모든 GetCommand는 ConsistentRead: true여야 한다");
         const item = t.get(keyOf(input.Key));
         return { Item: clone(item) };
       }
