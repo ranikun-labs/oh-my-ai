@@ -16,6 +16,7 @@
 //
 // 시각: 모든 시각은 서버 시계의 epoch 초다. now()를 주입해 테스트한다.
 import crypto from "node:crypto";
+import { errors } from "oidc-provider";
 
 export const HASHED_MODELS = Object.freeze(new Set(["AccessToken", "RefreshToken", "AuthorizationCode"]));
 export const KIND_BY_MODEL = Object.freeze({
@@ -35,13 +36,10 @@ export function pkFor(model, id) {
   return HASHED_MODELS.has(model) ? `${model}#${sha256Hex(id)}` : `${model}#${id}`;
 }
 
-export class ConsumeConflictError extends Error {
+// oidc-provider의 InvalidGrant를 상속한다(F3). 던지면 HTTP 400 invalid_grant로 응답한다.
+export class ConsumeConflictError extends errors.InvalidGrant {
   constructor() {
-    super("이미 소비된 항목이다");
-    this.name = "ConsumeConflictError";
-    // oidc-provider가 invalid_grant(400)로 응답하도록 표시한다.
-    this.error = "invalid_grant";
-    this.statusCode = 400;
+    super({ detail: "이미 소비된 항목이다" });
   }
 }
 
