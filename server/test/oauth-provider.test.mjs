@@ -171,7 +171,7 @@ describe("OAuth 통합: refresh 회전·재사용·폐기", () => {
 
     const reuse = await tokenRequest(base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
     assert.equal(reuse.status, 400);
-    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` }), undefined, "grant가 남아 있다");
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, true, "grant가 남아 있다");
 
     const after1 = await verify(r1.body.access_token);
     assert.equal(after1.ok, false);
@@ -193,7 +193,7 @@ describe("OAuth 통합: refresh 회전·재사용·폐기", () => {
     assert.equal(fulfilled, 1, "동시 소비는 1건만 성공해야 한다");
     assert.equal(rejected.length, 1);
     assert.ok(rejected[0].reason instanceof ConsumeConflictError || rejected[0].reason?.name === "ConsumeConflictError");
-    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` }), undefined, "소비 경쟁에서 진 요청은 grant를 폐기해야 한다");
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, true, "소비 경쟁에서 진 요청은 grant를 폐기해야 한다");
   });
 
   test("grant 폐기 후 access 검증은 401이다", async () => {
@@ -329,7 +329,7 @@ describe("리뷰 회귀: 차단 해제 뒤 이전 토큰 거부 (F2)", () => {
     assert.equal(r1.status, 400, JSON.stringify(r1.body));
     assert.equal(r1.body?.error, "invalid_grant");
     assert.equal(r1.body?.access_token, undefined);
-    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${c.grantId}` }), undefined, "grant가 삭제돼야 한다");
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${c.grantId}` })?.revoked, true, "grant가 삭제돼야 한다");
   });
 
   test("code 교환: 발급된 code → 차단 → 해제 → code 교환은 invalid_grant이고 grant가 삭제된다", async () => {
@@ -342,7 +342,7 @@ describe("리뷰 회귀: 차단 해제 뒤 이전 토큰 거부 (F2)", () => {
     assert.equal(r.status, 400, JSON.stringify(r.body));
     assert.equal(r.body?.error, "invalid_grant");
     assert.equal(r.body?.access_token, undefined);
-    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${c.grantId}` }), undefined, "grant가 삭제돼야 한다");
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${c.grantId}` })?.revoked, true, "grant가 삭제돼야 한다");
   });
 });
 

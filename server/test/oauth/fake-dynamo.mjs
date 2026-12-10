@@ -1,17 +1,23 @@
 // 테스트용 가짜 DynamoDB 클라이언트 (RPL-448). 메모리 Map 기반이며 AWS를 호출하지 않는다.
-// 지원: Get/Put/Update/Delete/Query(GSI 등치 조회, Limit). 조건식은 attribute_exists / attribute_not_exists 와 AND 만 구현한다.
-// 그 밖의 조건식은 던져서 테스트가 조용히 통과하지 않게 한다.
-// send()의 조건 검사와 쓰기는 await 없이 한 동기 구간에서 끝나므로 동시 호출도 원자적으로 처리된다.
+// 지원: Get/Put/Update/Delete/Query(GSI 등치 조회, Limit)/TransactWrite(all-or-nothing, ConditionCheck 포함).
+// 조건식은 attribute_exists / attribute_not_exists 와 AND 만 구현한다. 그 밖의 조건식은 던진다.
+// 장애 주입:
+//   client.hook(name, input): 매 명령 전에 호출된다. 지연(await sleep)이나 실패(throw)를 넣을 수 있다.
+//   gsiLagMs: GSI 질의는 기록 후 이 시간(ms)이 지나야 보인다(GSI 지연 시뮬레이션). 기본 0.
+// 명령 본체는 조건 검사와 쓰기를 await 없이 한 동기 구간에서 끝내므로 동시 호출도 원자적이다.
 
 export class GetCommand { constructor(input) { this.input = input; } }
 export class PutCommand { constructor(input) { this.input = input; } }
 export class UpdateCommand { constructor(input) { this.input = input; } }
 export class DeleteCommand { constructor(input) { this.input = input; } }
 export class QueryCommand { constructor(input) { this.input = input; } }
-export const commands = { GetCommand, PutCommand, UpdateCommand, DeleteCommand, QueryCommand };
+export class TransactWriteCommand { constructor(input) { this.input = input; } }
+export const commands = {
+  GetCommand, PutCommand, UpdateCommand, DeleteCommand, QueryCommand, TransactWriteCommand,
+};
 
-export function createFakeDynamo() {
-  // key: `${TableName}|${키 JSON}`  value: item (깊은 복사 저장)
+export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
+  // key: `${TableName}|${키 JSON}` -> { item, writtenAt }
   const tables = new Map();
   const table = (name) => {
     if (!tables.has(name)) tables.set(name, new Map());
@@ -22,8 +28,7 @@ export function createFakeDynamo() {
 
   function evalCondition(expr, item, names) {
     if (!expr) return true;
-    const parts = expr.split(/\s+AND\s+/);
-    return parts.every((part) => {
+    return expr.split(/\s+AND\s+/).every((part) => {
       const m = part.match(/^(attribute_exists|attribute_not_exists)\((#\w+)\)$/);
       if (!m) throw new Error(`fake-dynamo: 지원하지 않는 조건식 ${part}`);
       const attr = names[m[2]];
@@ -32,52 +37,102 @@ export function createFakeDynamo() {
     });
   }
 
+  function conditionalFail(message) {
+    const err = new Error(message);
+    err.name = "ConditionalCheckFailedException";
+    return err;
+  }
+
+  // 한 쓰기 연산을 적용한다(검사는 호출 전에 끝낸다).
+  function applyUpdate(t, input, existing) {
+    const names = input.ExpressionAttributeNames ?? {};
+    const m = input.UpdateExpression.match(/^SET (#\w+) = (:\w+)$/);
+    if (!m) throw new Error(`fake-dynamo: 지원하지 않는 갱신식 ${input.UpdateExpression}`);
+    const next = { ...(clone(existing) ?? { ...input.Key }) };
+    next[names[m[1]]] = input.ExpressionAttributeValues[m[2]];
+    return next;
+  }
+
+  const stamp = (t, k, item) => t.set(k, { item: clone(item), writtenAt: Date.now() });
+
   const client = {
-    // 호출 기록(테스트가 원문 노출 여부를 볼 수 있게 한다).
     calls: [],
+    hook: null,
     async send(command) {
       const name = command.constructor.name;
       const input = command.input;
       client.calls.push(name);
-      const t = table(input.TableName);
+      if (typeof client.hook === "function") await client.hook(name, input);
       if (command instanceof GetCommand) {
         if (input.ConsistentRead !== true) throw new Error("fake-dynamo: 모든 GetCommand는 ConsistentRead: true여야 한다");
-        const item = t.get(keyOf(input.Key));
-        return { Item: clone(item) };
+        const rec = table(input.TableName).get(keyOf(input.Key));
+        return { Item: clone(rec?.item) };
       }
       if (command instanceof PutCommand) {
-        t.set(keyOf({ pk: input.Item.pk }), clone(input.Item));
+        const t = table(input.TableName);
+        const k = keyOf({ pk: input.Item.pk });
+        if (input.ConditionExpression && !evalCondition(input.ConditionExpression, t.get(k)?.item, input.ExpressionAttributeNames ?? {})) {
+          throw conditionalFail("The conditional request failed");
+        }
+        stamp(t, k, input.Item);
         return {};
       }
       if (command instanceof UpdateCommand) {
+        const t = table(input.TableName);
         const k = keyOf(input.Key);
-        const existing = t.get(k);
+        const existing = t.get(k)?.item;
         const names = input.ExpressionAttributeNames ?? {};
-        if (!evalCondition(input.ConditionExpression, existing, names)) {
-          const err = new Error("The conditional request failed");
-          err.name = "ConditionalCheckFailedException";
-          throw err;
-        }
-        const m = input.UpdateExpression.match(/^SET (#\w+) = (:\w+)$/);
-        if (!m) throw new Error(`fake-dynamo: 지원하지 않는 갱신식 ${input.UpdateExpression}`);
-        const next = { ...(clone(existing) ?? { ...input.Key }) };
-        next[names[m[1]]] = input.ExpressionAttributeValues[m[2]];
-        t.set(k, next);
+        if (!evalCondition(input.ConditionExpression, existing, names)) throw conditionalFail("The conditional request failed");
+        stamp(t, k, applyUpdate(t, input, existing));
         return {};
       }
       if (command instanceof DeleteCommand) {
-        t.delete(keyOf(input.Key));
+        table(input.TableName).delete(keyOf(input.Key));
         return {};
       }
       if (command instanceof QueryCommand) {
-        if (input.ConsistentRead) throw new Error("fake-dynamo: GSI는 ConsistentRead를 받지 않는다");
+        if (input.ConsistentRead) throw new Error("fake-dynamo: GSI 질의는 ConsistentRead를 쓸 수 없다");
         const m = input.KeyConditionExpression.match(/^(#\w+) = (:\w+)$/);
         if (!m) throw new Error(`fake-dynamo: 지원하지 않는 질의식 ${input.KeyConditionExpression}`);
         const attr = input.ExpressionAttributeNames[m[1]];
         const val = input.ExpressionAttributeValues[m[2]];
-        const items = [...t.values()].filter((it) => it[attr] === val).map(clone);
-        const limited = input.Limit ? items.slice(0, input.Limit) : items;
-        return { Items: limited };
+        const visibleAt = Date.now() - gsiLagMs;
+        const items = [...table(input.TableName).values()]
+          .filter((rec) => rec.writtenAt <= visibleAt && rec.item[attr] === val)
+          .map((rec) => clone(rec.item));
+        return { Items: input.Limit ? items.slice(0, input.Limit) : items };
+      }
+      if (command instanceof TransactWriteCommand) {
+        // 1) 모든 조건을 쓰기 전 상태로 검사한다. 하나라도 실패하면 아무것도 쓰지 않는다.
+        const reasons = input.TransactItems.map((op) => {
+          const spec = op.Put ?? op.Update ?? op.Delete ?? op.ConditionCheck;
+          if (!spec) throw new Error("fake-dynamo: 지원하지 않는 트랜잭션 항목");
+          const t = table(spec.TableName);
+          const key = op.Put ? keyOf({ pk: op.Put.Item.pk }) : keyOf(spec.Key);
+          const existing = t.get(key)?.item;
+          const ok = evalCondition(spec.ConditionExpression, existing, spec.ExpressionAttributeNames ?? {});
+          return ok ? { Code: "None" } : { Code: "ConditionalCheckFailed" };
+        });
+        if (reasons.some((r) => r.Code !== "None")) {
+          const err = new Error("Transaction cancelled");
+          err.name = "TransactionCanceledException";
+          err.CancellationReasons = reasons;
+          throw err;
+        }
+        // 2) 모두 통과하면 순서대로 적용한다.
+        for (const op of input.TransactItems) {
+          if (op.ConditionCheck) continue;
+          if (op.Put) {
+            stamp(table(op.Put.TableName), keyOf({ pk: op.Put.Item.pk }), op.Put.Item);
+          } else if (op.Update) {
+            const t = table(op.Update.TableName);
+            const k = keyOf(op.Update.Key);
+            stamp(t, k, applyUpdate(t, op.Update, t.get(k)?.item));
+          } else if (op.Delete) {
+            table(op.Delete.TableName).delete(keyOf(op.Delete.Key));
+          }
+        }
+        return {};
       }
       throw new Error("fake-dynamo: 알 수 없는 명령");
     },
@@ -87,13 +142,16 @@ export function createFakeDynamo() {
     /** 테이블 전체 항목(복사본). 원문 덤프 검사용. */
     dump() {
       const out = [];
-      for (const [name, t] of tables) for (const [k, v] of t) out.push({ table: name, key: k, item: clone(v) });
+      for (const [name, t] of tables) for (const [k, rec] of t) out.push({ table: name, key: k, item: clone(rec.item) });
       return out;
     },
-    /** 테스트가 직접 항목을 넣는다(대조 케이스용). */
-    rawPut(tableName, item) { const Key = item.pk !== undefined ? { pk: item.pk } : { accountId: item.accountId }; table(tableName).set(keyOf(Key), clone(item)); },
+    /** 테스트가 직접 항목을 넣는다(대조 케이스·계정 상태 설정). */
+    rawPut(tableName, item) {
+      const Key = item.pk !== undefined ? { pk: item.pk } : { accountId: item.accountId };
+      table(tableName).set(keyOf(Key), { item: clone(item), writtenAt: 0 });
+    },
     rawDelete(tableName, Key) { table(tableName).delete(keyOf(Key)); },
-    rawGet(tableName, Key) { return clone(table(tableName).get(keyOf(Key))); },
+    rawGet(tableName, Key) { return clone(table(tableName).get(keyOf(Key))?.item); },
     tableNames() { return [...tables.keys()]; },
   };
 }

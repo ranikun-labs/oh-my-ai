@@ -30,7 +30,15 @@ export async function loadProviderKeys({ getParameter, names } = {}) {
   const jwk = parsePrivateJwk(jwkText);
   const cookieKeys = parseCookieKeys(cookieText);
 
-  return { jwks: { keys: [jwk] }, cookieKeys, providerKid: jwk.kid };
+  const loaded = { jwks: { keys: [jwk] }, cookieKeys, providerKid: jwk.kid };
+  LOADED.add(loaded);
+  return loaded;
+}
+
+// 로더가 만든 객체만 기록한다. createProviderConfig는 이 표식이 없는 키를 거부한다(h).
+const LOADED = new WeakSet();
+export function isLoadedProviderKeys(keys) {
+  return keys !== null && typeof keys === "object" && LOADED.has(keys);
 }
 
 async function readRequired(getParameter, name, label) {
