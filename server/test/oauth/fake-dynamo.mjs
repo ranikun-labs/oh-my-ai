@@ -107,6 +107,33 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
       }
       if (command instanceof QueryCommand) {
         if (input.ConsistentRead) throw new Error("fake-dynamo: GSI 질의는 ConsistentRead를 쓸 수 없다");
+        if (input.IndexName === "revoke-retry-index") {
+          // sparse GSI(PK retryPending, SK nextAt, KEYS_ONLY). 조건: "#rp = :p AND #nx <= :now". 페이지는 Limit·ExclusiveStartKey.
+          const m2 = input.KeyConditionExpression.match(/^(#\w+) = (:\w+) AND (#\w+) <= (:\w+)$/);
+          if (!m2) throw new Error(`fake-dynamo: 지원하지 않는 색인 질의식 ${input.KeyConditionExpression}`);
+          const names2 = input.ExpressionAttributeNames;
+          const values2 = input.ExpressionAttributeValues;
+          const pAttr = names2[m2[1]];
+          const pVal = values2[m2[2]];
+          const sAttr = names2[m2[3]];
+          const sMax = values2[m2[4]];
+          const visibleAt2 = Date.now() - gsiLagMs;
+          const keyOfRec = (rec) => ({ pk: rec.item.pk, retryPending: rec.item.retryPending, nextAt: rec.item.nextAt });
+          let rows = [...table(input.TableName).values()]
+            .filter((rec) => rec.writtenAt <= visibleAt2 && rec.item[pAttr] === pVal && typeof rec.item[sAttr] === "number" && rec.item[sAttr] <= sMax)
+            .map((rec) => ({ rec, k: keyOfRec(rec) }));
+          // 정렬: SK 오름차순, 같으면 pk 오름차순
+          rows.sort((a, b) => (a.k.nextAt - b.k.nextAt) || (a.k.pk < b.k.pk ? -1 : a.k.pk > b.k.pk ? 1 : 0));
+          if (input.ExclusiveStartKey) {
+            const s = input.ExclusiveStartKey;
+            rows = rows.filter((r) => (r.k.nextAt > s.nextAt) || (r.k.nextAt === s.nextAt && r.k.pk > s.pk));
+          }
+          const page = input.Limit ? rows.slice(0, input.Limit) : rows;
+          const more = input.Limit ? rows.length > input.Limit : false;
+          const out = { Items: page.map((r) => clone(r.k)) };
+          if (more && page.length > 0) out.LastEvaluatedKey = clone(page[page.length - 1].k);
+          return out;
+        }
         const m = input.KeyConditionExpression.match(/^(#\w+) = (:\w+)$/);
         if (!m) throw new Error(`fake-dynamo: 지원하지 않는 질의식 ${input.KeyConditionExpression}`);
         const attr = input.ExpressionAttributeNames[m[1]];
