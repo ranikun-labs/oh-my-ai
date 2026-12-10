@@ -102,6 +102,13 @@ describe("MCP Opaque 토큰 검증", () => {
     }
   });
 
+  test("mcpRevokedAfter가 숫자가 아니면 401이다 (F4)", async () => {
+    const rec = baseRecords();
+    rec.account = { status: "ACTIVE", mcpRevokedAfter: "1800000000" };
+    const r = await verifier(makeStore(rec))(RAW);
+    assert.deepEqual([r.ok, r.status, r.reason], [false, 401, "bad_revoked_after"]);
+  });
+
   test("토큰이 비어 있으면 저장소를 보지 않고 401", async () => {
     const r = await verifier(makeStore(baseRecords()))("");
     assert.equal(r.status, 401);

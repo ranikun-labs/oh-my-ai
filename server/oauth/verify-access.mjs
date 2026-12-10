@@ -73,8 +73,9 @@ export function createAccessVerifier({ store, resourceId, requiredScope, now = (
     }
     if (!account || account.status !== ACCOUNT_ACTIVE) return deny("account_not_active");
     if (typeof rec.issuedAt !== "number") return deny("no_issued_at");
-    if (typeof account.mcpRevokedAfter === "number" && !(rec.issuedAt > account.mcpRevokedAfter)) {
-      return deny("revoked_by_account");
+    if (account.mcpRevokedAfter !== undefined && account.mcpRevokedAfter !== null) {
+      if (typeof account.mcpRevokedAfter !== "number") return deny("bad_revoked_after"); // F4: 숫자가 아니면 거부
+      if (!(rec.issuedAt > account.mcpRevokedAfter)) return deny("revoked_by_account");
     }
 
     return { ok: true, accountId: rec.accountId, clientId: rec.clientId, grantId: rec.grantId, scope: rec.scope };
