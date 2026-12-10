@@ -4,6 +4,8 @@ on:
   pull_request:
     branches:
       - master
+      - dev
+      - main
       - feat/rpl-120-durable-claim-integration-20261030
       - feat/rpl-118-cross-runtime-codex-exec
     paths:

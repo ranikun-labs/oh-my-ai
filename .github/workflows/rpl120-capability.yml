@@ -4,6 +4,8 @@ on:
   pull_request:
     branches:
       - master
+      - dev
+      - main
     paths:
       - ".github/workflows/rpl120-capability.yml"
       - "docs/contracts/f4-execution-capability.md"

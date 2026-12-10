@@ -76,8 +76,18 @@ ok("deny: head mismatch (PR head moved after review)", () => {
   assert.equal(decideRebaseMerge(cmd(), { fetchPull: f.fn }), null);
   assert.deepEqual(f.calls, [319]);
 });
-ok("deny: base not master", () => {
+// RPL-264: dev 는 rebase 자동 허용 대상이다(FAIL→PASS). 이전 master 전용 판정에서는 null 이었다.
+ok("allow: base dev (RPL-264 통합 브랜치)", () => {
   const f = fakeFetch({ head: { sha: SHA }, base: { ref: "dev" } });
+  assert.deepEqual(decideRebaseMerge(cmd(), { fetchPull: f.fn }), { pr: 319, sha: SHA });
+});
+// main 은 승격(merge commit) 경로라 rebase 자동 허용 대상이 아니다. Owner 확인을 유지한다.
+ok("deny: base main (승격은 자동 허용 안 함)", () => {
+  const f = fakeFetch({ head: { sha: SHA }, base: { ref: "main" } });
+  assert.equal(decideRebaseMerge(cmd(), { fetchPull: f.fn }), null);
+});
+ok("deny: base other branch (feature)", () => {
+  const f = fakeFetch({ head: { sha: SHA }, base: { ref: "feat/x" } });
   assert.equal(decideRebaseMerge(cmd(), { fetchPull: f.fn }), null);
 });
 ok("deny: base missing", () => {

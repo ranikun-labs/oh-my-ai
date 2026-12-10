@@ -6,7 +6,7 @@ on:
     branches:
       - feat/RPL-95-user-local-state-foundation
   pull_request:
-    branches: [master]
+    branches: [master, dev, main]
     paths:
       - ".github/workflows/rpl95-user-local-state.yml"
       - "Makefile"
