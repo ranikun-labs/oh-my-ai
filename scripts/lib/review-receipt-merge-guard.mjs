@@ -14,7 +14,7 @@
 // 알려진 한계: Claude PreToolUse(Bash)에만 연결된다(Codex는 pr-finish 경로만). node·python 등 다른 인터프리터 안에서
 // 실행되는 gh는 보지 않는다. 영수증은 서명 없는 로컬 파일이다.
 import { execFileSync } from "node:child_process";
-import { OWNER_CONFIRM_BASE_MESSAGE, isIntegrationBase, isValidRepo, verifyReviewReceipt } from "./review-receipt.mjs";
+import { DEFAULT_POLICY_PATH, OWNER_CONFIRM_BASE_MESSAGE, isIntegrationBase, isValidRepo, loadBranchPolicy, verifyReviewReceipt } from "./review-receipt.mjs";
 
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 // 래퍼별로 값을 받는 옵션만 나눈다(sudo -n 은 값이 없다. 전역 집합으로 두면 gh 가 건너뛰어진다).
@@ -466,16 +466,18 @@ export function evaluateMergeReceiptGuard(hookInput, env = process.env, deps = {
   try {
     const stats = { raw: command, unquotedGh: 0, analyzedGh: 0 };
     const targets = analyzeText(command, cwd, {}, env, 0, stats);
+    // RPL-511: 통합 브랜치·병합 방식은 정책 파일에서 읽는다. 테스트는 deps 로 주입한다.
+    const branchPolicy = deps.branchPolicy ?? loadBranchPolicy(deps.policyPath ?? DEFAULT_POLICY_PATH);
     for (const t of targets) {
       if (t.problem) return denyOutput(t.problem);
       if (!isSha(t.sha)) return denyOutput("sha 인자가 없거나 40자리 소문자 hex가 아니어서 병합할 HEAD를 고정할 수 없습니다(SHA 고정 병합 규칙 위반)");
       // RPL-495 후속: base 를 한 번 정한다. 통합 브랜치가 아니면(main·그 밖·조회 실패) 영수증과 무관하게 거부한다.
       const resolveBase = deps.resolveBase ?? (() => prBaseRef(t.repo, t.pr, cwd, env));
       const base = resolveBase() ?? null;
-      if (!isIntegrationBase(t.repo, base)) return denyOutput(`${t.repo}#${t.pr}: ${OWNER_CONFIRM_BASE_MESSAGE}(base: ${base ?? "알 수 없음"})`);
-      // 통합 브랜치 병합은 rebase 만 허용한다. 생략(GitHub 기본 merge commit)·merge·squash 는 거부한다.
-      if (t.mergeMethod !== "rebase") return denyOutput(`${t.repo}#${t.pr}: 통합 브랜치 병합은 merge_method=rebase(gh pr merge --rebase)만 허용합니다(생략·merge·squash 거부)`);
-      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env, cwd, base });
+      if (!isIntegrationBase(t.repo, base, branchPolicy)) return denyOutput(`${t.repo}#${t.pr}: ${OWNER_CONFIRM_BASE_MESSAGE}(base: ${base ?? "알 수 없음"})`);
+      // 통합 브랜치 병합은 정책의 병합 방식(기본 rebase)만 허용한다. 생략·다른 방식은 거부한다.
+      if (t.mergeMethod !== branchPolicy.mergeMethod) return denyOutput(`${t.repo}#${t.pr}: 통합 브랜치 병합은 merge_method=${branchPolicy.mergeMethod}만 허용합니다(생략·다른 방식 거부)`);
+      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env, cwd, base, branchPolicy });
       if (!v.ok) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}]`);
     }
     if (stats.unquotedGh > stats.analyzedGh && MERGE_TEXT_RE.test(command)) {

@@ -155,6 +155,29 @@ test("version: VERSION + git sha, clean then dirty", () => {
   assert.match(dirty.stdout, /dirty/);
 });
 
+test("RPL-511 status: 통합 브랜치·병합 방식·정책 파일 경로와 출처, config.json 키 3개를 보여 준다", () => {
+  const sb = makeFixture("status-rpl511");
+  const policyFile = path.join(sb.clone, "config", "review-policy.json");
+  const policy = JSON.parse(fs.readFileSync(policyFile, "utf8"));
+  policy.integration_branches = { default: ["develop"] };
+  policy.merge_methods = { integration: "squash" };
+  fs.writeFileSync(policyFile, JSON.stringify(policy, null, 2));
+  const r = cli(sb, ["status", "--json"]);
+  assert.equal(r.status, 0, r.stderr);
+  const s = JSON.parse(r.stdout);
+  assert.deepEqual(s.branch_policy.integration.default, ["develop"]);
+  assert.equal(s.branch_policy.integration.source, "policy-file");
+  assert.equal(s.branch_policy.merge_method.value, "squash");
+  assert.equal(s.branch_policy.merge_method.source, "policy-file");
+  assert.ok(s.branch_policy.policy_path.endsWith(path.join("config", "review-policy.json")));
+  assert.deepEqual(Object.keys(s.config_sources).sort(), ["context.inject", "context.preload", "update.policy"]);
+  const text = cli(sb, ["status"]);
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, /integration\s+default: develop .*\(policy-file\)/);
+  assert.match(text.stdout, /merge method\s+squash \(policy-file\)/);
+  assert.match(text.stdout, /review policy\s+\S*config[\\/]review-policy\.json/);
+});
+
 test("status --json: required fields, read-only, drift detection", () => {
   const sb = makeFixture("status");
   const before = fs.readFileSync(path.join(sb.clone, "CLAUDE.md"));

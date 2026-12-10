@@ -7,6 +7,7 @@ import { mkdtempSync, readdirSync, rmSync, existsSync, writeFileSync, mkdirSync,
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import * as RR from "./lib/review-receipt.mjs";
 import { evaluateMergeReceiptGuard } from "./lib/review-receipt-merge-guard.mjs";
 import { verifyReviewReceipt, writeReviewReceipt, receiptRoot, receiptFilePath, loadPrHistory, isValidRepo, isBoundaryPath, DEFAULT_POLICY_PATH } from "./lib/review-receipt.mjs";
 import { finishPr, EXIT, exitCodeFor } from "./pr-finish.mjs";
@@ -1510,6 +1511,85 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(denied(hook(`gh pr merge ${PR} -R ${REPO} --rebase --match-head-commit ${SHA}`)), true, "gh pr merge --rebase 라도 main 이면 거부해야 한다");
   HOOK_BASE = "master";
   n++; console.log("ok - RPL-495 후속 (8): master + rebase + 정상 영수증만 허용하고, gh pr merge 플래그도 같은 규칙을 따른다");
+}
+
+// ---- 15. RPL-511: 통합 브랜치·병합 방식은 정책 파일에서 읽는다. 안전 계약(main 금지·목록 밖 거부·SHA·미지정 거부)은 코드에 남는다 ----
+{
+  const basePolicy = JSON.parse(readFileSync(DEFAULT_POLICY_PATH, "utf8"));
+  // 키 값을 바꾼 임시 정책 파일을 만든다. value 가 undefined 이면 키를 뺀다.
+  const policyWith = (name, patch) => {
+    const next = { ...basePolicy };
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) delete next[k];
+      else next[k] = v;
+    }
+    const file = join(stateHome, `rpl511-${name}.json`);
+    writeFileSync(file, JSON.stringify(next));
+    return file;
+  };
+  const OWNER = /Owner 확인 대상/;
+  const verifyAt = (policyPath, base) => verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, base, policyPath });
+  const denied = (out) => out?.hookSpecificOutput?.permissionDecision === "deny";
+  clearReceipts(); putReceipt();
+
+  // (1) 정책이 통합 브랜치를 develop 으로 지정하면 develop 은 허용하고 dev 는 거부한다.
+  const devPolicy = policyWith("develop", { integration_branches: { default: ["develop"] } });
+  assert.equal(verifyAt(devPolicy, "develop").ok, true, "정책이 develop 을 지정하면 develop 대상은 통과해야 한다");
+  const devRejected = verifyAt(devPolicy, "dev");
+  assert.equal(devRejected.ok, false, "정책에서 빠진 dev 대상은 거부해야 한다");
+  assert.match(devRejected.message, OWNER);
+  n++; console.log("ok - RPL-511 (1): 정책의 통합 브랜치(develop)는 허용하고 목록에서 빠진 dev 는 거부한다");
+
+  // (2) main 을 통합 브랜치로 지정하면 무시하고 기본값을 쓴다(경고). main 대상은 거부한다.
+  const mainPolicy = policyWith("main", { integration_branches: { default: ["main"] } });
+  const bpMain = RR.loadBranchPolicy(mainPolicy);
+  assert.equal(bpMain.integration.default.includes("main"), false, "main 은 통합 브랜치가 될 수 없다");
+  assert.equal(bpMain.sources.integration, "default", "main 지정은 기본값으로 돌아간다");
+  assert.equal(bpMain.warnings.length, 1, `main 지정은 정책 오류로 경고해야 한다: ${JSON.stringify(bpMain.warnings)}`);
+  const mainRejected = verifyAt(mainPolicy, "main");
+  assert.equal(mainRejected.ok, false, "main 대상은 정책이 지정해도 거부해야 한다");
+  assert.match(mainRejected.message, OWNER);
+  n++; console.log("ok - RPL-511 (2): main 을 통합 브랜치로 지정하면 무시되고 기본값으로 돌아가 main 은 거부된다");
+
+  // (3) 키가 없으면 기본값(경고 없음). 형식이 틀리면 기본값 + 경고. 빈 목록은 허용으로 바뀌지 않는다.
+  const none = RR.loadBranchPolicy(policyWith("none", { integration_branches: undefined }));
+  assert.deepEqual(none.integration.default, ["dev"]);
+  assert.deepEqual(none.integration.repos, { "ranikun-labs/oh-my-ai": ["master"] });
+  assert.equal(none.sources.integration, "default");
+  assert.deepEqual(none.warnings, []);
+  const bad = RR.loadBranchPolicy(policyWith("bad", { integration_branches: "dev" }));
+  assert.equal(bad.sources.integration, "default");
+  assert.deepEqual(bad.integration.default, ["dev"]);
+  assert.equal(bad.warnings.length, 1);
+  const empty = RR.loadBranchPolicy(policyWith("empty", { integration_branches: { default: [] } }));
+  assert.deepEqual(empty.integration.default, ["dev"], "빈 목록은 허용 목록이 아니라 기본값으로 돌아간다");
+  assert.equal(empty.warnings.length, 1);
+  n++; console.log("ok - RPL-511 (3): 키가 없으면 기본값, 형식이 틀리거나 빈 목록이면 기본값과 경고를 쓴다");
+
+  // (4) merge_methods 를 squash 로 지정하면 훅은 squash 를 허용하고 rebase 는 거부한다.
+  const squashPolicy = policyWith("squash", { merge_methods: { integration: "squash" } });
+  const hookWithPolicy = (command) => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command }, cwd: "/tmp" }, env, { policyPath: squashPolicy, resolveBase: () => "master" });
+  assert.equal(hookWithPolicy(apiMerge(SHA).replace("merge_method=rebase", "merge_method=squash")), null, "squash 정책에서는 squash 병합을 허용해야 한다");
+  assert.equal(denied(hookWithPolicy(apiMerge(SHA))), true, "squash 정책에서는 rebase 병합을 거부해야 한다");
+  n++; console.log("ok - RPL-511 (4): merge_methods=squash 면 squash 는 허용하고 rebase 는 거부한다");
+
+  // (5) 알 수 없는 병합 방식은 rebase 기본값으로 돌아가고 경고한다. 실제 정책 파일은 rebase·정책 파일 출처다.
+  const badMerge = RR.loadBranchPolicy(policyWith("badmerge", { merge_methods: { integration: "fast-forward" } }));
+  assert.equal(badMerge.mergeMethod, "rebase");
+  assert.equal(badMerge.sources.mergeMethod, "default");
+  assert.equal(badMerge.warnings.length, 1);
+  const real = RR.loadBranchPolicy(DEFAULT_POLICY_PATH);
+  assert.equal(real.mergeMethod, "rebase");
+  assert.equal(real.sources.mergeMethod, "policy-file");
+  assert.equal(real.sources.integration, "policy-file");
+  assert.deepEqual(real.warnings, []);
+  n++; console.log("ok - RPL-511 (5): 잘못된 병합 방식은 rebase 로 돌아가고 경고하며, 실제 정책 파일은 정책 파일 출처로 읽힌다");
+
+  // (6) 안전 계약: 통합 브랜치 목록에 있어도 main 승격 base 는 영수증이 맞으면 거부한다(정책과 무관).
+  const squashMainRejected = evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command: apiMerge(SHA).replace("merge_method=rebase", "merge_method=squash") }, cwd: "/tmp" }, env, { policyPath: squashPolicy, resolveBase: () => "main" });
+  assert.equal(denied(squashMainRejected), true, "squash 정책이라도 main 승격은 거부해야 한다");
+  assert.match(reasonOf(squashMainRejected), OWNER);
+  n++; console.log("ok - RPL-511 (6): 병합 방식을 바꿔도 main 승격은 거부한다");
 }
 
 rmSync(stateHome, { recursive: true, force: true });
