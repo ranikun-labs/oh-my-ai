@@ -30,7 +30,12 @@ export async function loadProviderKeys({ getParameter, names } = {}) {
   const jwk = parsePrivateJwk(jwkText);
   const cookieKeys = parseCookieKeys(cookieText);
 
-  const loaded = { jwks: { keys: [jwk] }, cookieKeys, providerKid: jwk.kid };
+  // 로더가 돌려준 값은 동결한다(NOTE-2). 기동 뒤 키가 바뀌지 않게 한다.
+  const loaded = Object.freeze({
+    jwks: Object.freeze({ keys: Object.freeze([Object.freeze(jwk)]) }),
+    cookieKeys: Object.freeze([...cookieKeys]),
+    providerKid: jwk.kid,
+  });
   LOADED.add(loaded);
   return loaded;
 }
