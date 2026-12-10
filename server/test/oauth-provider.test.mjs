@@ -6,6 +6,7 @@ import { after, before, describe, test } from "node:test";
 import Provider from "oidc-provider";
 import { createDynamoAdapterFactory, createDynamoReadStore, ConsumeConflictError, sha256Hex } from "../oauth/dynamo-adapter.mjs";
 import { createProviderConfig } from "../oauth/provider-config.mjs";
+import { errors as providerErrors } from "oidc-provider";
 import { loadProviderKeys } from "../oauth/keys.mjs";
 import { createAccessVerifier } from "../oauth/verify-access.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
@@ -269,5 +270,109 @@ describe("OAuth 통합: 서명 경로 금지", () => {
     const disco = await (await fetch(`${base}/.well-known/openid-configuration`)).json();
     assert.equal(disco.introspection_endpoint, undefined);
     assert.equal(disco.userinfo_endpoint, undefined);
+  });
+});
+
+// ---- 리뷰 지적 회귀 테스트 (F1·F2·F3·F4·F7) ----
+
+async function startProvider(clients, resourceId = RESOURCE) {
+  const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const jwk = { ...privateKey.export({ format: "jwk" }), kid: "regress-kid", alg: "ES256", use: "sig" };
+  const keys = await loadProviderKeys({
+    getParameter: async (name) => (name === "p-jwk" ? JSON.stringify(jwk) : JSON.stringify([crypto.randomBytes(32).toString("base64url")])),
+    names: { providerJwk: "p-jwk", cookieKeys: "p-cookie" },
+  });
+  const adapterFor = createDynamoAdapterFactory({ client: ddb.client, commands, tableName: TABLE, now });
+  const readStore = createDynamoReadStore({ client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS_TABLE });
+  const p = new Provider("http://localhost", createProviderConfig({
+    clients, resourceId, keys, adapter: adapterFor, consent, accountStore: readStore,
+  }));
+  const srv = http.createServer(p.callback());
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const b = `http://127.0.0.1:${srv.address().port}`;
+  p.issuer = b;
+  return { provider: p, server: srv, base: b, adapterFor };
+}
+
+describe("리뷰 회귀: scope 우회 차단 (F1)", () => {
+  test("scope 없이 등록한 클라이언트도 openid 요청은 invalid_scope다", async () => {
+    const noScope = { client_id: "noscope-client", client_secret: "x".repeat(20), redirect_uris: [REDIRECT],
+      grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "client_secret_basic" };
+    const env = await startProvider([noScope]);
+    try {
+      const { challenge } = pkce();
+      const qs = new URLSearchParams({
+        client_id: "noscope-client", response_type: "code", redirect_uri: REDIRECT, scope: "openid mcp:read",
+        code_challenge: challenge, code_challenge_method: "S256", resource: RESOURCE, state: "s",
+      });
+      const res = await fetch(`${env.base}/auth?${qs}`, { redirect: "manual" });
+      const loc = res.headers.get("location") ?? "";
+      assert.match(loc, /error=invalid_scope/, `위치: ${loc.slice(0, 100)}`);
+    } finally {
+      env.server.close();
+    }
+  });
+});
+
+describe("리뷰 회귀: 차단 해제 뒤 이전 토큰 거부 (F2)", () => {
+  test("refresh: 발급 → 차단 → 해제 → 이전 RT는 invalid_grant이고 grant가 삭제된다", async () => {
+    const acct = "acct-revoke-refresh";
+    ddb.rawPut(STATUS_TABLE, { accountId: acct, status: "ACTIVE" });
+    consentState.on = true;
+    const c = await mintCode({ accountId: acct });
+    const r0 = await tokenRequest(base, { grant_type: "authorization_code", code: c.code, code_verifier: c.verifier, redirect_uri: REDIRECT, resource: RESOURCE });
+    consentState.on = false;
+    assert.equal(r0.status, 200, JSON.stringify(r0.body));
+    ddb.rawPut(STATUS_TABLE, { accountId: acct, status: "SUSPENDED", mcpRevokedAfter: now() });
+    ddb.rawPut(STATUS_TABLE, { accountId: acct, status: "ACTIVE", mcpRevokedAfter: now() });
+    const r1 = await tokenRequest(base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
+    assert.equal(r1.status, 400, JSON.stringify(r1.body));
+    assert.equal(r1.body?.error, "invalid_grant");
+    assert.equal(r1.body?.access_token, undefined);
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${c.grantId}` }), undefined, "grant가 삭제돼야 한다");
+  });
+
+  test("code 교환: 발급된 code → 차단 → 해제 → code 교환은 invalid_grant이고 grant가 삭제된다", async () => {
+    const acct = "acct-revoke-code";
+    ddb.rawPut(STATUS_TABLE, { accountId: acct, status: "ACTIVE" });
+    const c = await mintCode({ accountId: acct });
+    ddb.rawPut(STATUS_TABLE, { accountId: acct, status: "SUSPENDED", mcpRevokedAfter: now() });
+    ddb.rawPut(STATUS_TABLE, { accountId: acct, status: "ACTIVE", mcpRevokedAfter: now() });
+    const r = await tokenRequest(base, { grant_type: "authorization_code", code: c.code, code_verifier: c.verifier, redirect_uri: REDIRECT, resource: RESOURCE });
+    assert.equal(r.status, 400, JSON.stringify(r.body));
+    assert.equal(r.body?.error, "invalid_grant");
+    assert.equal(r.body?.access_token, undefined);
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${c.grantId}` }), undefined, "grant가 삭제돼야 한다");
+  });
+});
+
+describe("리뷰 회귀: 동시 RT 소비 응답 (F3)", () => {
+  test("같은 RT로 /token을 동시에 2번 보내면 진 쪽 body가 invalid_grant다", async () => {
+    const acct = "acct-race-rt";
+    ddb.rawPut(STATUS_TABLE, { accountId: acct, status: "ACTIVE" });
+    consentState.on = true;
+    const c = await mintCode({ accountId: acct });
+    const r0 = await tokenRequest(base, { grant_type: "authorization_code", code: c.code, code_verifier: c.verifier, redirect_uri: REDIRECT, resource: RESOURCE });
+    consentState.on = false;
+    assert.equal(r0.status, 200);
+    const [a, b2] = await Promise.all([
+      tokenRequest(base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token }),
+      tokenRequest(base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token }),
+    ]);
+    const statuses = [a.status, b2.status].sort();
+    assert.deepEqual(statuses, [200, 400], JSON.stringify([a.body, b2.body]));
+    const loser = a.status === 400 ? a : b2;
+    assert.equal(loser.body?.error, "invalid_grant");
+  });
+});
+
+describe("리뷰 회귀: 알 수 없는 resource (F7)", () => {
+  test("등록되지 않은 resource 요청은 invalid_target이다", async () => {
+    const c = await mintCode();
+    const r = await tokenRequest(base, {
+      grant_type: "authorization_code", code: c.code, code_verifier: c.verifier, redirect_uri: REDIRECT, resource: "https://unknown.example.test/mcp",
+    });
+    assert.notEqual(r.status, 200);
+    assert.equal(r.body?.error, "invalid_target", JSON.stringify(r.body));
   });
 });
