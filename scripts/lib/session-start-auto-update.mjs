@@ -99,6 +99,13 @@ function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin, targetBranch, r
 
   if (detached) return updateDetached({ repo, target, env, timeoutMs, targetBranch, home, stateDir, runInstall, now });
 
+  // RPL-264 M-1: master 를 따라가는 브랜치 체크아웃은 원격에 main(안정 릴리스)이 있으면 옮기지 않는다.
+  // 조용히 master 를 계속 따라가 안정 채널을 벗어나는 것을 막는다. 조회 실패(unknown)는 main 이 있다고 치지 않는다.
+  if (branch === AUTO_UPDATE_FALLBACK_BRANCH
+    && probeRemoteBranch(repo, target, AUTO_UPDATE_TARGET_BRANCH, env, timeoutMs) === "present") {
+    return note("원격에 main(안정 릴리스)이 있어 master 자동 갱신을 멈췄다. 안정 채널을 따르려면: git checkout main");
+  }
+
   const before = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
   // 정체성을 확인한 바로 그 주소(target.fetchUrl)로 fetch한다. "origin" 이름으로 다시 풀면 확인한 값과 달라질 수 있다.
   // 받는 범위는 갱신 대상 브랜치 하나뿐이다. 와일드카드(+refs/heads/*)로 받으면 single-branch 설정을 무시하고
@@ -123,11 +130,16 @@ function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin, targetBranch, r
 // 설치 성공은 설치 프로세스가 끝나 finishInstall 이 기록한 뒤에만 인정한다. 체크아웃 갱신은 설치 성공의 증거가 아니다.
 // RPL-264: requested 가 main 일 때만 fallback 한다. 원격 main 이 있으면 main, 조회가 "없음"으로 확실할 때만 master.
 // 조회 자체가 실패하면(네트워크 등) main 을 그대로 둔다. 그러면 fetch 도 실패해 아무것도 옮기지 않는다.
+// 원격 브랜치 존재 조회: "present" | "absent"(조회 성공, 결과 없음) | "unknown"(조회 실패). unknown 은 present 로 치지 않는다.
+export function probeRemoteBranch(repo, target, name, env, timeoutMs) {
+  const probe = git(repo, ["ls-remote", "--heads", target.fetchUrl, `refs/heads/${name}`], env, timeoutMs);
+  if (!probe.ok) return "unknown";
+  return probe.stdout === "" ? "absent" : "present";
+}
+
 export function resolveTargetBranch(repo, target, requested, env, timeoutMs) {
   if (requested !== AUTO_UPDATE_TARGET_BRANCH) return requested;
-  const probe = git(repo, ["ls-remote", "--heads", target.fetchUrl, `refs/heads/${requested}`], env, timeoutMs);
-  if (!probe.ok) return requested;
-  return probe.stdout === "" ? AUTO_UPDATE_FALLBACK_BRANCH : requested;
+  return probeRemoteBranch(repo, target, requested, env, timeoutMs) === "absent" ? AUTO_UPDATE_FALLBACK_BRANCH : requested;
 }
 
 function updateDetached({ repo, target, env, timeoutMs, targetBranch: requestedBranch, home, stateDir, runInstall, now }) {

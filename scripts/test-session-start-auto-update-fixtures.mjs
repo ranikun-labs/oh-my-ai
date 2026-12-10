@@ -391,7 +391,7 @@ test("hook entry point: opt-out keeps the session output unchanged", () => {
 });
 
 // ---- detached 관리 체크아웃 경로 (Cloud 개인 환경, RPL-481/RPL-205) ----
-// 픽스처 원격 기본 브랜치는 main 이므로 targetBranch 로 main 을 넘긴다(실제 기본값은 master).
+// 픽스처 원격의 기본 브랜치는 main 이다. 기본값 판정과 분리하려고 targetBranch 로 main 을 명시한다(RPL-264 이후 기본값도 main, 원격에 main 이 없으면 master).
 const DETACHED = { targetBranch: "main" };
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
@@ -486,6 +486,84 @@ test("RPL-264 detached + default target: origin has no main, falls back to maste
   const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, runInstall: fakeInstall(calls) });
   assert.equal(out.applied, true, JSON.stringify(out));
   assert.equal(head(f), target);
+});
+
+// RPL-264 M-1: master 를 따라가는 브랜치 체크아웃은 원격에 main 이 생기면 옮기지 않는다(조용한 채널 이탈 방지).
+function branchOnMasterFixture(label, { withMain }) {
+  const f = makeFixture(label);
+  git(f.remote, ["update-ref", "refs/heads/master", "refs/heads/main"]);
+  if (!withMain) {
+    git(f.remote, ["symbolic-ref", "HEAD", "refs/heads/master"]);
+    git(f.remote, ["update-ref", "-d", "refs/heads/main"]);
+  }
+  git(f.clone, ["fetch", "-q", "origin"]);
+  git(f.clone, ["checkout", "-q", "-B", "master", "--track", "origin/master"]);
+  git(f.clone, ["remote", "set-head", "origin", "master"]);
+  return f;
+}
+function advanceMaster(f) {
+  fs.writeFileSync(path.join(f.seed, "VERSION"), "master-advance\n");
+  git(f.seed, ["commit", "-qam", "master advance"]);
+  git(f.seed, ["push", "-q", "origin", "HEAD:refs/heads/master"]);
+  return git(f.seed, ["rev-parse", "HEAD"]);
+}
+
+test("RPL-264 M-1 branch checkout on master: origin has main, so master is not followed (one-line note)", () => {
+  const f = branchOnMasterFixture("rpl264-m1-branch", { withMain: true });
+  const before = head(f);
+  advanceMaster(f);
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, runInstall: fakeInstall([]) });
+  assert.equal(out.applied, false, JSON.stringify(out));
+  assert.equal(head(f), before, "master checkout must not move once main exists");
+  assert.match(out.message, /git checkout main/);
+});
+
+test("RPL-264 M-1 branch checkout on master: origin has no main, master is still followed (regression guard)", () => {
+  const f = branchOnMasterFixture("rpl264-m1-master-only", { withMain: false });
+  const target = advanceMaster(f);
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, runInstall: fakeInstall([]) });
+  assert.equal(out.applied, true, JSON.stringify(out));
+  assert.equal(head(f), target);
+});
+
+// RPL-264 m-1: 조회 실패·main 이 뒤처짐·main 과 갈라짐이면 detached 체크아웃은 옮기지 않는다.
+test("RPL-264 m-1 detached: remote unreachable (probe and fetch fail) never moves the checkout", () => {
+  const f = manage(detachedFixture("rpl264-probe-fail"));
+  const before = head(f);
+  const hidden = `${f.remote}.hidden`;
+  fs.renameSync(f.remote, hidden);
+  try {
+    const out = runDetached(f, { calls: [] });
+    assert.equal(head(f), before, "unknown remote state must not move the checkout");
+    assert.doesNotMatch(out.message, /updated/);
+  } finally {
+    fs.renameSync(hidden, f.remote);
+  }
+});
+
+test("RPL-264 m-1 detached: local commit ahead of origin/main (behind) is not moved", () => {
+  const f = makeFixture("rpl264-behind");
+  git(f.clone, ["checkout", "-q", "--detach"]);
+  fs.writeFileSync(path.join(f.clone, "LOCAL.txt"), "local\n");
+  git(f.clone, ["add", "LOCAL.txt"]);
+  git(f.clone, ["commit", "-qm", "local ahead"]);
+  manage(f);
+  const before = head(f);
+  runDetached(f, { calls: [] });
+  assert.equal(head(f), before, "a checkout ahead of origin/main must not move backwards");
+});
+
+test("RPL-264 m-1 detached: local commit diverged from origin/main is not moved", () => {
+  const f = makeFixture("rpl264-diverged");
+  git(f.clone, ["checkout", "-q", "--detach"]);
+  fs.writeFileSync(path.join(f.clone, "LOCAL.txt"), "local\n");
+  git(f.clone, ["add", "LOCAL.txt"]);
+  git(f.clone, ["commit", "-qm", "local diverged"]);
+  manage(f);
+  const before = head(f);
+  advanceRemote(f);
+  runDetached(f, { calls: [] });
+  assert.equal(head(f), before, "a diverged checkout must not be moved");
 });
 
 test("detached + dirty tracked file: skipped without fetch, stamp, or install", () => {
