@@ -84,7 +84,10 @@ function baselineAllows(repo, name) {
 }
 const BRANCH_NAME_RE = /^[A-Za-z0-9._\/-]+$/;
 const REPO_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-// 신뢰 기준 브랜치: 정책 파일은 이 브랜치의 버전을 기준으로 읽는다(PR head 의 수정본을 쓰지 않는다).
+// 신뢰 기준 브랜치 후보 순서(RPL-264 trustdev): 정본 통합 브랜치 dev 를 먼저 읽고, 없거나 읽기 실패면 master 로 간다.
+// 정책 파일은 PR head 의 수정본이 아니라 이 기준 브랜치의 버전만 쓴다. master 가 동결돼도 dev 에서 판정 기준을 읽을 수 있다.
+export const TRUST_REFS = Object.freeze(["origin/dev", "origin/master"]);
+// 이전 이름(호환). 새 코드는 TRUST_REFS 를 쓴다.
 export const BASE_REF = "origin/master";
 
 // integration_branches 형식: { "default": ["dev"], "repos": { "owner/repo": ["master"] } }. 실패하면 { error }.
@@ -134,20 +137,34 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
     }
   };
   let text;
+  let usedRef = null;
   try {
     if (trust === "base-ref") {
       const dir = path.dirname(policyPath);
       const top = execFileSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
       const rel = path.relative(top, policyPath).split(path.sep).join("/");
-      text = execFileSync("git", ["-C", top, "show", `${BASE_REF}:${rel}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS });
+      // RPL-264 trustdev: origin/dev 를 먼저 읽고, ref 가 없거나 파일을 못 읽으면 origin/master 로 간다. 둘 다 실패하면 아래 catch 가 fail-safe 로 낮춘다.
+      let lastErr = null;
+      for (const ref of TRUST_REFS) {
+        try {
+          text = execFileSync("git", ["-C", top, "show", `${ref}:${rel}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS });
+          usedRef = ref;
+          break;
+        } catch (refErr) {
+          lastErr = refErr;
+        }
+      }
+      if (usedRef === null) throw lastErr ?? new Error("신뢰 기준 ref 를 찾지 못했습니다");
+      out.trust = usedRef;
+      out.sources.ref = usedRef;
     } else {
       text = fs.readFileSync(policyPath, "utf8");
     }
   } catch (e) {
-    // 작업 트리 파일이 없으면 기본값(경고 없음). 신뢰 기준을 못 읽으면 기본값으로 두고 경고한다(fail-closed: 기준 표보다 넓히지 않는다).
+    // 작업 트리 파일이 없으면 기본값(경고 없음). 신뢰 기준을 못 읽으면 fail-safe 로 낮추고 경고한다(fail-closed: 기준 표보다 넓히지 않는다).
     if (trust !== "base-ref" && e.code === "ENOENT") return out;
     failSafe();
-    out.warnings.push(trust === "base-ref" ? `${BASE_REF}의 정책 파일을 읽지 못해 기본값을 씁니다(신뢰 기준)` : `정책 파일을 읽지 못해 기본값을 씁니다: ${e.code ?? e.message}`);
+    out.warnings.push(trust === "base-ref" ? `신뢰 기준(${TRUST_REFS.join(" → ")})의 정책 파일을 읽지 못해 fail-safe 기준을 씁니다` : `정책 파일을 읽지 못해 기본값을 씁니다: ${e.code ?? e.message}`);
     return out;
   }
   let raw;
@@ -168,8 +185,12 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
       out.integration = parsed.value;
       out.sources.integration = "policy-file";
     }
+  } else if (trust === "base-ref") {
+    // RPL-264 (#430 검수 m1): 신뢰 기준을 읽었는데 integration_branches 키가 없으면 판정 기준을 정할 수 없다. 기본 표(FALLBACK)로 넓히지 않고 fail-safe 로 낮춘다.
+    failSafe();
+    out.warnings.push("신뢰 기준 정책에 integration_branches 키가 없어 fail-safe 기준(master만)을 씁니다");
   }
-  // 키가 없으면 기본값(경고 없음). 값이 있는데 rebase 가 아니면 경고하고 rebase 로 둔다(더 넓은 방식으로 넓히지 않는다).
+  // 키가 없으면 기본값(경고 없음, 작업 트리 파일 읽기만 해당). 값이 있는데 rebase 가 아니면 경고하고 rebase 로 둔다(더 넓은 방식으로 넓히지 않는다).
   const declared = raw?.merge_methods;
   const v = declared && typeof declared === "object" && !Array.isArray(declared) ? declared.integration : (declared === undefined ? undefined : null);
   if (v !== undefined) {

@@ -1361,8 +1361,8 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(r.stopped_reason, "review_receipt_evidence_insufficient", r.message);
   n++; console.log("ok - RPL-495 (a1): master 대상 gate 등급 UNKNOWN 은 거부한다");
 
-  // (a2) oh-my-ai 의 dev 대상 허용은 신뢰 정책이 정한다. 이 검사는 정책을 명시해 master 만 주는 경우를 본다
-  //      (실제 원격 정책의 dev 포함 여부에 기대지 않는다). master 만 주면 dev 대상 UNKNOWN 은 거부해야 한다.
+  // (a2) RPL-264 trustdev: oh-my-ai 의 dev 허용은 신뢰 정책이 준다. 이 검사는 정책을 명시해 master 만 주는 경우를 본다
+  //      (실제 origin/dev 내용에 기대지 않는다). 정책이 master 만 주면 dev 대상 UNKNOWN 은 거부해야 한다.
   clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
   const masterOnlyPolicy = join(stateHome, "rpl264-a2-master-only.json");
   writeFileSync(masterOnlyPolicy, JSON.stringify({ version: 2, integration_branches: { default: ["dev"], repos: { [REPO]: ["master"] } } }));
