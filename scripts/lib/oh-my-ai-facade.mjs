@@ -19,7 +19,7 @@ import {
   writeConfigFile,
 } from "./oh-my-ai-config.mjs";
 import { runKnowledge } from "./knowledge.mjs";
-import { DEFAULT_POLICY_PATH, loadBranchPolicy } from "./review-receipt.mjs";
+import { DEFAULT_POLICY_PATH, loadActiveBranchPolicy } from "./review-receipt.mjs";
 
 export const FACADE_COMMANDS = Object.freeze([
   "version", "--version", "status", "doctor", "install", "update", "config", "skills", "models", "knowledge", "help", "--help", "-h",
@@ -797,11 +797,12 @@ const FIX_HINTS = [
 
 // RPL-511: 통합 브랜치·병합 방식의 실제 값과 출처(policy-file|default), 정책 파일 경로, 형식 경고.
 export function branchPolicyView() {
-  const bp = loadBranchPolicy(DEFAULT_POLICY_PATH);
+  const bp = loadActiveBranchPolicy(DEFAULT_POLICY_PATH);
   return {
     integration: { default: [...bp.integration.default], repos: structuredClone(bp.integration.repos), source: bp.sources.integration },
     merge_method: { value: bp.mergeMethod, source: bp.sources.mergeMethod },
     policy_path: bp.path,
+    trust: bp.trust,
     warnings: bp.warnings,
   };
 }
@@ -812,7 +813,7 @@ function branchPolicyLines(view) {
   return [
     `  integration   ${integration} (${view.integration.source})`,
     `  merge method  ${view.merge_method.value} (${view.merge_method.source})`,
-    `  review policy ${view.policy_path}`,
+    `  review policy ${view.policy_path} (기준: ${view.trust})`,
     ...view.warnings.map(w => `  WARN          ${w}`),
   ];
 }
@@ -820,10 +821,13 @@ function branchPolicyLines(view) {
 // RPL-511: ~/.config/oh-my-ai/config.json 키 3개의 값과 출처(file|default).
 function configKeyLines(s) {
   if (s.config.error) return [];
-  return ["update.policy", "context.inject", "context.preload"].map(key => {
+  const keys = ["update.policy", "context.inject", "context.preload"];
+  // 가장 긴 키 길이 + 2 칸을 정렬 폭으로 쓴다(키와 값 사이에 최소 두 칸).
+  const width = Math.max(...keys.map(k => k.length)) + 2;
+  return keys.map(key => {
     const v = s.config[key];
     const shown = Array.isArray(v) ? `${v.length}개` : v;
-    return `  ${key.padEnd(14)}${shown} (${s.config_sources?.[key] ?? "default"})`;
+    return `  ${key.padEnd(width)}${shown} (${s.config_sources?.[key] ?? "default"})`;
   });
 }
 

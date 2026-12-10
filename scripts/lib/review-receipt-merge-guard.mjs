@@ -14,7 +14,7 @@
 // 알려진 한계: Claude PreToolUse(Bash)에만 연결된다(Codex는 pr-finish 경로만). node·python 등 다른 인터프리터 안에서
 // 실행되는 gh는 보지 않는다. 영수증은 서명 없는 로컬 파일이다.
 import { execFileSync } from "node:child_process";
-import { DEFAULT_POLICY_PATH, OWNER_CONFIRM_BASE_MESSAGE, isIntegrationBase, isValidRepo, loadBranchPolicy, verifyReviewReceipt } from "./review-receipt.mjs";
+import { OWNER_CONFIRM_BASE_MESSAGE, isIntegrationBase, isValidRepo, loadActiveBranchPolicy, loadBranchPolicy, verifyReviewReceipt } from "./review-receipt.mjs";
 
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 // 래퍼별로 값을 받는 옵션만 나눈다(sudo -n 은 값이 없다. 전역 집합으로 두면 gh 가 건너뛰어진다).
@@ -466,8 +466,11 @@ export function evaluateMergeReceiptGuard(hookInput, env = process.env, deps = {
   try {
     const stats = { raw: command, unquotedGh: 0, analyzedGh: 0 };
     const targets = analyzeText(command, cwd, {}, env, 0, stats);
-    // RPL-511: 통합 브랜치·병합 방식은 정책 파일에서 읽는다. 테스트는 deps 로 주입한다.
-    const branchPolicy = deps.branchPolicy ?? loadBranchPolicy(deps.policyPath ?? DEFAULT_POLICY_PATH);
+    // RPL-511: 통합 브랜치·병합 방식은 신뢰 기준(origin/master)의 정책 파일에서 읽는다. 작업 트리(PR head)의 수정본은 쓰지 않는다.
+    // 테스트 seam: deps.policyPath 를 주면 그 파일을 작업 트리 값으로 읽는다(deps.policyTrust 로 base-ref 도 고를 수 있다).
+    const branchPolicy = deps.branchPolicy ?? (deps.policyPath
+      ? loadBranchPolicy(deps.policyPath, { trust: deps.policyTrust ?? "file" })
+      : loadActiveBranchPolicy());
     for (const t of targets) {
       if (t.problem) return denyOutput(t.problem);
       if (!isSha(t.sha)) return denyOutput("sha 인자가 없거나 40자리 소문자 hex가 아니어서 병합할 HEAD를 고정할 수 없습니다(SHA 고정 병합 규칙 위반)");
