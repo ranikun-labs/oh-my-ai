@@ -14,7 +14,7 @@ import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 const TABLE = "harden-test-table";
 const STATUS_TABLE = "harden-status-table";
 const RESOURCE = "https://mcp.example.test/mcp";
-const REDIRECT = "https://app.example.test/cb";
+const REDIRECT = "https://claude.ai/api/mcp/auth_callback"; // RPL-448 §4 허용 목록
 const DAY = 24 * 60 * 60;
 const CLIENT_ID = "harden-client";
 const CLIENT_SECRET = crypto.randomBytes(16).toString("hex");
@@ -339,7 +339,7 @@ describe("g. 클라이언트 메타데이터 정규화는 정적·CIMD 클라이
   test("normalizeClientMetadata는 openid를 거부하고 scope를 mcp:read로 고정한다 (수정 전 FAIL: 함수 없음)", () => {
     assert.equal(typeof configMod.normalizeClientMetadata, "function");
     assert.throws(() => configMod.normalizeClientMetadata({ client_id: "c", scope: "openid mcp:read" }));
-    const n = configMod.normalizeClientMetadata({ client_id: "c" });
+    const n = configMod.normalizeClientMetadata({ client_id: "c", redirect_uris: [REDIRECT] });
     assert.equal(n.scope, "mcp:read");
   });
 

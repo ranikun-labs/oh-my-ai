@@ -1,0 +1,182 @@
+// OAuth 전용 Lambda 진입점 (RPL-448 §1). 함수 URL 이벤트를 oidc-provider의 Node http 콜백에 넘기고 응답을 되돌린다.
+//
+// 처리 경로:
+//   - /authorize, /token: oidc-provider (provider-config.mjs의 routes)
+//   - /revoke: 경로만 예약한다. 폐기 기능은 provider-config에서 끈 상태이므로 provider가 404를 돌려준다 (NOT_RUN, 후속 PR)
+//   - /.well-known/oauth-authorization-server: oidc-provider가 AS 메타데이터를 낸다
+//   - /.well-known/oauth-protected-resource: 이 파일이 PRM을 낸다. resource는 MCP URL과 정확히 같다
+//   - /interaction/*: 로그인·동의 화면은 이 PR 범위 밖이다. interactionHandler 주입점만 두고, 없으면 503으로 닫는다
+//
+// 규칙:
+//   - 저장소 스로틀·일시 오류(503)는 503 StorageUnavailable로 응답한다 (#419 규칙). 원문 오류는 넣지 않는다.
+//   - 응답 목표는 10초 이내다. 저장소가 그보다 오래 걸리면 503 StorageUnavailable로 닫는다.
+//   - AWS를 호출하지 않는다. 서비스 객체(createOAuthService 결과)는 호출자가 주입한다. 배포 연결은 NOT_RUN.
+import { EventEmitter } from "node:events";
+import { Readable } from "node:stream";
+
+export const PRM_PATH = "/.well-known/oauth-protected-resource";
+export const INTERACTION_PREFIX = "/interaction";
+export const STORAGE_UNAVAILABLE = "StorageUnavailable";
+export const RESPONSE_DEADLINE_MS = 9000; // 10초 목표에 1초 여유
+export const MAX_OAUTH_BODY_BYTES = 64 * 1024;
+export const MCP_SCOPE = "mcp:read";
+
+/** RFC 9728 Protected Resource Metadata. resource는 MCP URL과 정확히 같아야 한다. */
+export function buildProtectedResourceMetadata({ resourceId, issuer }) {
+  return {
+    resource: resourceId,
+    authorization_servers: [issuer],
+    bearer_methods_supported: ["header"],
+    scopes_supported: [MCP_SCOPE],
+  };
+}
+
+function jsonResult(statusCode, payload, extraHeaders = {}) {
+  return {
+    statusCode,
+    headers: { "content-type": "application/json", "cache-control": "no-store", ...extraHeaders },
+    body: JSON.stringify(payload),
+  };
+}
+
+function storageUnavailable() {
+  return jsonResult(503, { error: STORAGE_UNAVAILABLE, error_description: "저장소가 일시적으로 응답하지 않는다. 잠시 후 다시 시도한다." }, { "retry-after": "5" });
+}
+
+/** oidc-provider의 Node 콜백을 함수 URL 이벤트로 호출하고 {statusCode, headers, cookies, body}를 돌려준다. */
+function invokeCallback(callback, { method, url, headers, bodyBuffer, sourceIp }) {
+  return new Promise((resolve, reject) => {
+    // oidc-provider(koa)가 읽는 소켓 속성. 함수 URL은 TLS 뒤에 있으므로 encrypted=true다(secure 쿠키 설정에 필요).
+    const socket = new EventEmitter();
+    Object.assign(socket, { encrypted: true, remoteAddress: sourceIp, writable: true, destroyed: false });
+
+    const req = new Readable({ read() {} });
+    if (bodyBuffer.length > 0) req.push(bodyBuffer);
+    req.push(null);
+    // koa(type-is)는 content-length나 transfer-encoding이 있어야 본문이 있다고 본다. 실제 길이로 맞춘다.
+    const reqHeaders = { ...headers };
+    delete reqHeaders["content-length"];
+    if (bodyBuffer.length > 0) reqHeaders["content-length"] = String(bodyBuffer.length);
+    Object.assign(req, { method, url, headers: reqHeaders, socket, connection: socket });
+
+    const res = new EventEmitter();
+    const outHeaders = new Map(); // 소문자 이름 -> [원래 이름, 값]
+    const chunks = [];
+    let settled = false;
+    Object.assign(res, { socket, statusCode: 200, statusMessage: "", headersSent: false, finished: false, writableEnded: false });
+    res.setHeader = (name, value) => { outHeaders.set(String(name).toLowerCase(), [String(name), value]); return res; };
+    res.getHeader = (name) => outHeaders.get(String(name).toLowerCase())?.[1];
+    res.getHeaders = () => Object.fromEntries([...outHeaders].map(([k, [, v]]) => [k, v]));
+    res.getHeaderNames = () => [...outHeaders.keys()];
+    res.hasHeader = (name) => outHeaders.has(String(name).toLowerCase());
+    res.removeHeader = (name) => { outHeaders.delete(String(name).toLowerCase()); };
+    res.writeHead = (code, ...rest) => {
+      res.statusCode = code;
+      const extra = rest.find((x) => x && typeof x === "object");
+      if (extra) for (const [k, v] of Object.entries(extra)) res.setHeader(k, v);
+      res.headersSent = true;
+      return res;
+    };
+    res.write = (chunk) => { if (chunk !== undefined && chunk !== null) chunks.push(Buffer.from(chunk)); res.headersSent = true; return true; };
+    res.end = (chunk) => {
+      if (res.finished) return res;
+      if (chunk !== undefined && chunk !== null) chunks.push(Buffer.from(chunk));
+      res.finished = true;
+      res.writableEnded = true;
+      res.headersSent = true;
+      const pairs = [...outHeaders.values()];
+      const cookies = pairs.filter(([n]) => n.toLowerCase() === "set-cookie").flatMap(([, v]) => (Array.isArray(v) ? v : [v]));
+      const plain = Object.fromEntries(pairs.filter(([n]) => n.toLowerCase() !== "set-cookie").map(([n, v]) => [n.toLowerCase(), String(v)]));
+      plain["cache-control"] ??= "no-store";
+      if (!settled) {
+        settled = true;
+        res.emit("finish");
+        resolve({ statusCode: res.statusCode, headers: plain, cookies, body: Buffer.concat(chunks).toString("utf8") });
+      }
+      return res;
+    };
+
+    try {
+      const out = callback(req, res);
+      if (out && typeof out.then === "function") out.catch(reject);
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+function withDeadline(promise, ms, onTimeout) {
+  let timer;
+  const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(onTimeout()), ms); });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+function decodeBody(event) {
+  const raw = typeof event.body === "string" ? event.body : "";
+  return event.isBase64Encoded === true ? Buffer.from(raw, "base64") : Buffer.from(raw, "utf8");
+}
+
+/**
+ * OAuth 진입점 핸들러를 만든다.
+ * @param {object} options
+ * @param {{callback: (req, res) => any}} options.service createOAuthService 결과 (handler.mjs)
+ * @param {string} options.issuer 발급자 URL (PRM의 authorization_servers에 쓴다)
+ * @param {string} options.resourceId MCP 리소스 식별자 (MCP URL과 정확히 같다)
+ * @param {(ctx: {method: string, path: string, query: string, headers: object, body: Buffer, sourceIp: string}) => Promise<{statusCode: number, headers?: object, body?: string}>} [options.interactionHandler]
+ *   로그인·동의 연결점(Identity Bridge, Lane B). 생략하면 503 LoginUnavailable로 닫는다.
+ * @param {number} [options.deadlineMs]
+ */
+export function createOAuthLambdaHandler(options) {
+  const { service, issuer, resourceId, interactionHandler, deadlineMs = RESPONSE_DEADLINE_MS } = options ?? {};
+  if (!service || typeof service.callback !== "function") throw new Error("OAuth 서비스 객체가 없다");
+  if (typeof issuer !== "string" || issuer === "") throw new Error("issuer가 없다");
+  if (typeof resourceId !== "string" || resourceId === "") throw new Error("resourceId가 없다");
+  const prm = buildProtectedResourceMetadata({ resourceId, issuer });
+
+  return async function oauthLambdaHandler(event = {}) {
+    const http = event.requestContext?.http ?? {};
+    const method = String(http.method ?? "GET").toUpperCase();
+    const path = typeof event.rawPath === "string" && event.rawPath !== "" ? event.rawPath : "/";
+    const query = event.rawQueryString ? `?${event.rawQueryString}` : "";
+    const headers = Object.fromEntries(Object.entries(event.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+    const sourceIp = http.sourceIp;
+
+    if (path === PRM_PATH) {
+      if (method !== "GET") return jsonResult(405, { error: "method_not_allowed" });
+      return jsonResult(200, prm);
+    }
+
+    const bodyBuffer = decodeBody(event);
+    if (bodyBuffer.length > MAX_OAUTH_BODY_BYTES) return jsonResult(413, { error: "payload_too_large" });
+
+    if (path === INTERACTION_PREFIX || path.startsWith(`${INTERACTION_PREFIX}/`)) {
+      if (typeof interactionHandler !== "function") {
+        return jsonResult(503, { error: "LoginUnavailable", error_description: "로그인 연결이 아직 없다." });
+      }
+      try {
+        const r = await withDeadline(
+          Promise.resolve(interactionHandler({ method, path, query, headers, body: bodyBuffer, sourceIp })),
+          deadlineMs,
+          () => storageUnavailable(),
+        );
+        return { statusCode: r.statusCode, headers: { "cache-control": "no-store", ...(r.headers ?? {}) }, body: r.body ?? "" };
+      } catch {
+        return jsonResult(500, { error: "server_error" });
+      }
+    }
+
+    try {
+      const result = await withDeadline(
+        invokeCallback(service.callback, { method, url: `${path}${query}`, headers, bodyBuffer, sourceIp }),
+        deadlineMs,
+        () => storageUnavailable(),
+      );
+      // 저장소 스로틀·일시 오류는 provider가 503으로 낸다. 본문은 계약 형식으로 바꾼다 (#419 규칙).
+      if (result.statusCode === 503) return storageUnavailable();
+      return { statusCode: result.statusCode, headers: result.headers, cookies: result.cookies, body: result.body, isBase64Encoded: false };
+    } catch {
+      // 예외 내용·요청 본문·토큰은 응답에 넣지 않는다.
+      return jsonResult(500, { error: "server_error" });
+    }
+  };
+}

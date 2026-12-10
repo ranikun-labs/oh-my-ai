@@ -16,7 +16,7 @@ const STATUS_TABLE = "account-status-test-table";
 const RESOURCE = "https://mcp.example.test/mcp";
 const CLIENT_ID = "rpl448-test-client";
 const CLIENT_SECRET = crypto.randomBytes(16).toString("hex"); // 테스트 실행마다 새로 만드는 값
-const REDIRECT = "https://app.example.test/cb";
+const REDIRECT = "https://claude.ai/api/mcp/auth_callback"; // RPL-448 §4 허용 목록
 const ACCOUNT = "acct-test-1";
 const now = () => Math.floor(Date.now() / 1000);
 
@@ -260,7 +260,7 @@ describe("OAuth 통합: 서명 경로 금지", () => {
       client_id: CLIENT_ID, response_type: "code", redirect_uri: REDIRECT, scope: "openid mcp:read",
       code_challenge: challenge, code_challenge_method: "S256", resource: RESOURCE, state: "s",
     });
-    const res = await fetch(`${base}/auth?${qs}`, { redirect: "manual" });
+    const res = await fetch(`${base}/authorize?${qs}`, { redirect: "manual" });
     const loc = res.headers.get("location") ?? "";
     assert.ok(loc.startsWith(REDIRECT), `리다이렉트 위치: ${loc.slice(0, 80)}`);
     assert.match(loc, /error=invalid_scope/);
@@ -305,7 +305,7 @@ describe("리뷰 회귀: scope 우회 차단 (F1)", () => {
         client_id: "noscope-client", response_type: "code", redirect_uri: REDIRECT, scope: "openid mcp:read",
         code_challenge: challenge, code_challenge_method: "S256", resource: RESOURCE, state: "s",
       });
-      const res = await fetch(`${env.base}/auth?${qs}`, { redirect: "manual" });
+      const res = await fetch(`${env.base}/authorize?${qs}`, { redirect: "manual" });
       const loc = res.headers.get("location") ?? "";
       assert.match(loc, /error=invalid_scope/, `위치: ${loc.slice(0, 100)}`);
     } finally {
