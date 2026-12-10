@@ -22,6 +22,7 @@ const ACCOUNT = "123456789012"; // 시험용 예시 계정 ID
 const TOKEN = "TESTTOKEN-existing-0123456789abcdef";
 const NEW_TOKEN = "TESTTOKEN-new-fedcba9876543210";
 const EMAIL = "pilot-alert@example.invalid";
+const KNOW_VALUE = "acme/docs-a,acme/docs-b"; // 시험용 가짜 owner/repo 목록
 // RPL-459: deploy는 함수 Description에 src=<git HEAD>를 남기고 배포 후 그 값을 확인한다. 가짜 aws가 같은 값을 돌려준다.
 const HEAD_SHA = spawnSync("git", ["-C", path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
 
@@ -38,6 +39,9 @@ for a in "$@"; do
         echo "FILE $(basename "$f") $(stat -c %a "$f")" >> "$FAKE_LOG"
         if grep -q REMOTE_HARNESS_PILOT_TOKEN "$f"; then echo ENV_HAS_TOKEN >> "$FAKE_LOG"; fi
         if grep -q OHMYAI_GITHUB_TOKEN "$f"; then echo ENV_HAS_GH_TOKEN >> "$FAKE_LOG"; fi
+        if grep -q OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST "$f"; then echo ENV_HAS_KNOW_ALLOWLIST >> "$FAKE_LOG"; fi
+        if grep -q OH_MY_AI_BETA_MODE "$f"; then echo ENV_HAS_BETA >> "$FAKE_LOG"; fi
+        if [ -n "$FAKE_KNOW_EXPECT" ] && grep -qF -- "$(printf '"OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST":"%s"' "$FAKE_KNOW_EXPECT")" "$f"; then echo ENV_KNOW_EXACT >> "$FAKE_LOG"; fi
       fi ;;
   esac
 done
@@ -105,6 +109,8 @@ case "$SVC" in
           *Environment.Variables.REMOTE_HARNESS_PILOT_TOKEN*) echo "$FAKE_TOKEN" ;;
           *Environment.Variables.REMOTE_HARNESS_ALLOWED_HOSTS*) echo "$FAKE_HOSTS" ;;
           *Environment.Variables.OHMYAI_GITHUB_TOKEN*) echo "$FAKE_GH_TOKEN" ;;
+          *Environment.Variables.OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST*) echo "$FAKE_KNOW" ;;
+          *Environment.Variables.OH_MY_AI_BETA_MODE*) echo "$FAKE_BETA" ;;
           *FunctionArn*) echo "arn:aws:lambda:ap-northeast-2:123456789012:function:$NAME" ;;
           *Description*) if [ -f "$S/desc" ]; then cat "$S/desc"; else echo "$FAKE_DESC"; fi ;;
           *--query*) echo "Active Successful nodejs22.x arm64 256 10 src/lambda.handler" ;;
@@ -202,6 +208,9 @@ function run(ctx, args, { account = ACCOUNT, fnExists = 0, stdin = "", extraEnv 
     FAKE_TOKEN: TOKEN,
     FAKE_NEW_TOKEN: NEW_TOKEN,
     FAKE_GH_TOKEN: "",
+    FAKE_KNOW: "",
+    FAKE_KNOW_EXPECT: KNOW_VALUE,
+    FAKE_BETA: "",
     FAKE_HOSTS: "abc123.lambda-url.ap-northeast-2.on.aws",
     FAKE_FN_EXISTS: String(fnExists),
     FAKE_TAG_PROJECT: "remote-harness-pilot",
@@ -218,6 +227,7 @@ function run(ctx, args, { account = ACCOUNT, fnExists = 0, stdin = "", extraEnv 
     FAKE_CFN_STACK: "",
     LAMBDA_PILOT_SKIP_SMOKE: "1",
     LAMBDA_PILOT_RETRY_SLEEP: "0",
+    OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST: KNOW_VALUE,
     ...extraEnv,
   };
   // merge: stdout·stderr를 한 스트림으로 합쳐 줄 순서를 검증한다.
@@ -674,4 +684,96 @@ test("RPL-372: GITHUB_ACTIONS가 없으면 mask 줄을 내지 않는다", () => 
   seed(ctx2, ["url"]);
   const s = run(ctx2, ["status", "--account", ACCOUNT], { fnExists: 1, merge: true });
   assert.doesNotMatch(s.stdout, /::add-mask::/);
+});
+
+// ---- RPL-357: 공개 베타 설정 두 개(OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST, OH_MY_AI_BETA_MODE)가 배포마다 사라지지 않게 한다.
+// 허용 목록이 비면(입력도 기존 값도 없으면) 배포를 AWS 쓰기 전에 막는다. ALLOW_EMPTY_KNOWLEDGE_ALLOWLIST=1일 때만 빈 목록으로 진행한다.
+const WRITE_CALL = /CALL .* (create-|update-|put-|delete-|add-permission|remove-permission)/;
+
+test("RPL-357 K1 FAIL→PASS: 실행 환경의 허용 목록을 함수 환경변수에 넣고, 로그에는 개수만 남긴다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST: KNOW_VALUE } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls, /ENV_HAS_KNOW_ALLOWLIST/);
+  assert.match(r.calls, /ENV_KNOW_EXACT/);
+  assert.match(r.stderr, /레포 2개/);
+  for (const text of [r.stdout, r.stderr, r.calls]) assert.equal(text.includes(KNOW_VALUE), false);
+});
+
+test("RPL-357 K2 FAIL→PASS: 실행 환경 값이 비어 있으면 함수에 이미 있는 허용 목록을 유지한다 (배포마다 사라지지 않게)", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], {
+    fnExists: 1,
+    extraEnv: { OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST: "", FAKE_KNOW: "acme/kept-a,acme/kept-b", FAKE_KNOW_EXPECT: "acme/kept-a,acme/kept-b" },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls, /ENV_KNOW_EXACT/);
+  assert.equal(r.stdout.includes("acme/kept"), false);
+  assert.equal(r.stderr.includes("acme/kept"), false);
+});
+
+test("RPL-357 K3 FAIL→PASS: 입력도 기존 값도 없으면 배포를 AWS 쓰기 전에 중단한다 (빈 허용 목록 회귀 방지)", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 0, extraEnv: { OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST: "" } });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST가 비어 있습니다/);
+  assert.match(r.stderr, /ALLOW_EMPTY_KNOWLEDGE_ALLOWLIST=1/);
+  assert.doesNotMatch(r.calls, WRITE_CALL);
+});
+
+test("RPL-357 K4 FAIL→PASS: 기존 함수에 허용 목록이 없어도 입력이 비면 같은 이유로 중단하고 쓰기 호출이 없다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST: "", FAKE_KNOW: "" } });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST가 비어 있습니다/);
+  assert.doesNotMatch(r.calls, WRITE_CALL);
+});
+
+test("RPL-357 K5: ALLOW_EMPTY_KNOWLEDGE_ALLOWLIST=1이면 빈 목록으로 배포를 진행하고 경고를 남긴다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], {
+    fnExists: 0,
+    extraEnv: { OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST: "", ALLOW_EMPTY_KNOWLEDGE_ALLOWLIST: "1" },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /경고/);
+  assert.doesNotMatch(r.calls, /ENV_HAS_KNOW_ALLOWLIST/);
+});
+
+test("RPL-357 K6: 형식이 잘못된 허용 목록은 AWS를 바꾸기 전에 중단하고 값을 출력하지 않는다", () => {
+  const ctx = setup();
+  const bad = "acme/docs-a;$(id)";
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST: bad } });
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, WRITE_CALL);
+  for (const text of [r.stdout, r.stderr, r.calls]) assert.equal(text.includes(bad), false);
+});
+
+test("RPL-357 B1 FAIL→PASS: OH_MY_AI_BETA_MODE 실행 환경 값을 함수 환경변수에 넣는다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { OH_MY_AI_BETA_MODE: "1" } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls, /ENV_HAS_BETA/);
+});
+
+test("RPL-357 B2 FAIL→PASS: 실행 환경에 Beta 값이 없으면 함수에 이미 있는 Beta 값을 유지한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { FAKE_BETA: "true" } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls, /ENV_HAS_BETA/);
+  assert.equal(r.stdout.includes("true"), false);
+});
+
+test("RPL-357 B3: Beta 값이 없으면 키를 넣지 않는다 (기본 꺼짐)", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.calls, /ENV_HAS_BETA/);
+});
+
+test("RPL-357 B4: Beta 값에 셸 문자가 있으면 AWS를 바꾸기 전에 중단한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { OH_MY_AI_BETA_MODE: "1;$(id)" } });
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, WRITE_CALL);
 });

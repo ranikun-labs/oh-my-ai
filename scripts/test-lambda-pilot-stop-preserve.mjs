@@ -59,6 +59,8 @@ case "$SVC:$SUB" in
       *Environment.Variables.REMOTE_HARNESS_PILOT_TOKEN*) echo "$FAKE_TOKEN" ;;
       *Environment.Variables.REMOTE_HARNESS_ALLOWED_HOSTS*) echo "$FAKE_HOSTS" ;;
       *Environment.Variables.OHMYAI_GITHUB_TOKEN*) echo None ;;
+      *Environment.Variables.OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST*) echo None ;;
+      *Environment.Variables.OH_MY_AI_BETA_MODE*) echo None ;;
       *) echo "Active Successful nodejs22.x arm64 256 10 src/lambda.handler" ;;
     esac; exit 0 ;;
   lambda:list-tags)
@@ -140,6 +142,7 @@ function run(ctx, args, extraEnv = {}) {
     FAKE_TOKEN: TOKEN,
     FAKE_NEW_TOKEN: NEW_TOKEN,
     FAKE_HOSTS: HOST,
+    OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST: "acme/docs-a", // RPL-357: 빈 허용 목록 거부를 통과하는 시험용 가짜 값
     FAKE_STOP_DURING: "0",
     FAKE_WRONG_DESC: "0",
     FAKE_CONC_READ_FAIL: "0",
