@@ -66,6 +66,9 @@ export function createDynamoAdapterFactory({
   retry = {},
 }) {
   const retryOptions = { sleep: realSleep, random: Math.random, ...DEFAULT_RETRY, ...retry };
+  if (!Number.isInteger(retryOptions.attempts) || retryOptions.attempts < 1) {
+    throw new Error("retry.attempts는 1 이상의 정수여야 한다");
+  }
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   for (const name of ["GetCommand", "PutCommand", "UpdateCommand", "DeleteCommand", "QueryCommand", "TransactWriteCommand"]) {
     if (typeof commands?.[name] !== "function") throw new Error(`DynamoDB 명령 주입이 없다: ${name}`);
@@ -78,6 +81,16 @@ export function createDynamoAdapterFactory({
 }
 
 const grantPk = (grantId) => pkFor("Grant", grantId);
+
+// RT 재사용 확인 시 grant 폐기에 필요한 grantId 힌트. find()가 읽은 값을 기억해 두고, 재사용 확인 조회가
+// 스로틀로 끝내 실패해도 폐기를 시도할 수 있게 한다. 크기 상한을 두어 메모리가 늘지 않게 한다.
+const GRANT_HINT_CAP = 10000;
+const reuseGrantHints = new Map();
+function rememberGrantHint(pk, grantId) {
+  reuseGrantHints.delete(pk);
+  reuseGrantHints.set(pk, grantId);
+  if (reuseGrantHints.size > GRANT_HINT_CAP) reuseGrantHints.delete(reuseGrantHints.keys().next().value);
+}
 
 // 스로틀(처리량 초과) 계열 오류 이름. 전체 요청 오류와 트랜잭션 사유 코드 둘 다 이 집합으로 본다.
 export const THROTTLE_NAMES = new Set([
@@ -237,15 +250,18 @@ class DynamoAdapter {
       if (err?.name !== "TransactionCanceledException") throw err;
       const reasons = err.CancellationReasons ?? [];
       const code = (i) => (i >= 0 ? reasons[i]?.Code : undefined);
-      // 스로틀은 경쟁 패배가 아니다. grant를 폐기하지 않고 일시 오류(503)로 닫는다(NOTE-1).
-      if (isThrottle(code(consumeIndex)) || isThrottle(code(grantCheckIndex))) throw new StorageUnavailableError(err);
-      // 소비 항목의 사유가 None이 아니면 모두 소비 경쟁이다. TransactionConflict(겹친 트랜잭션)도 포함한다(MAJOR-1).
-      if (consumeIndex >= 0 && reasons[consumeIndex] && reasons[consumeIndex].Code !== "None") {
-        // 소비 경쟁에서 짐: grant를 폐기하고 invalid_grant(§4.3 6단계). 폐기가 확정되지 않으면 throw(fail-closed).
+      const consumeCode = code(consumeIndex);
+      // 1) 소비 항목이 경쟁 사유(ConditionalCheckFailed, TransactionConflict 등)면 다른 항목과 무관하게 경쟁 패배다.
+      //    grant를 폐기하고 invalid_grant로 닫는다(§4.3 6단계). 폐기가 확정되지 않으면 throw(fail-closed).
+      //    스로틀 혼합 여부와 무관하게 먼저 본다. 그래야 재사용 탐지가 스로틀에 가려지지 않는다(RPL-448 R1 F1).
+      if (consumeCode && consumeCode !== "None" && !isThrottle(consumeCode)) {
         await this.revokeGrantRecord(grantId);
         throw new ConsumeConflictError();
       }
-      if (reasons[grantCheckIndex] && reasons[grantCheckIndex].Code !== "None") {
+      // 2) 소비 사유가 None이거나 스로틀이고, 어느 항목이든 스로틀이면 503. grant는 폐기하지 않는다(NOTE-1).
+      if (isThrottle(consumeCode) || isThrottle(code(grantCheckIndex))) throw new StorageUnavailableError(err);
+      // 3) grant 확인 사유가 경쟁 사유(ConditionalCheckFailed 등)면 폐기된 grant다.
+      if (grantCheckIndex >= 0 && reasons[grantCheckIndex] && reasons[grantCheckIndex].Code !== "None") {
         throw new errors.InvalidGrant({ detail: "폐기된 grant다" });
       }
       throw err;
@@ -253,9 +269,10 @@ class DynamoAdapter {
   }
 
   async find(id) {
+    const pk = pkFor(this.model, id);
     const res = await this.send(new this.c.GetCommand({
       TableName: this.tableName,
-      Key: { pk: pkFor(this.model, id) },
+      Key: { pk },
       ConsistentRead: true,
     }));
     const item = res?.Item;
@@ -265,6 +282,7 @@ class DynamoAdapter {
     const payload = { ...item.payload };
     if (this.hashed && "jti" in payload) payload.jti = id;
     if (item.consumed !== undefined) payload.consumed = item.consumed;
+    if (this.model === "RefreshToken" && payload.grantId) rememberGrantHint(pk, payload.grantId);
     return payload;
   }
 
@@ -287,8 +305,11 @@ class DynamoAdapter {
       }));
     } catch (err) {
       if (err?.name !== "ConditionalCheckFailedException") throw err;
-      const rec = await this.rawGet(pk);
-      if (this.model === "RefreshToken" && rec?.grantId) await this.revokeGrantRecord(rec.grantId);
+      // 이미 소비된 RT의 재사용이 확정됐다. RT면 grant를 폐기해야 하므로 grantId를 얻는다(R1 권고).
+      if (this.model === "RefreshToken") {
+        const grantId = await this.reuseGrantId(pk);
+        if (grantId) await this.revokeGrantRecord(grantId);
+      }
       throw new ConsumeConflictError();
     }
   }
@@ -381,6 +402,19 @@ class DynamoAdapter {
     const item = res?.Items?.[0];
     if (!item) return undefined;
     return { ...item.payload, ...(item.consumed !== undefined ? { consumed: item.consumed } : {}) };
+  }
+
+  // 재사용 확인 시 grantId를 얻는다. 조회는 상한 재시도한다. 끝내 스로틀이면 find가 남긴 힌트를 쓰고,
+  // 힌트도 없으면 던진다(503, grant 미폐기). 폐기할 대상을 모르는 상태를 성공으로 취급하지 않는다.
+  async reuseGrantId(pk) {
+    try {
+      const rec = await withBoundedRetry(() => this.rawGet(pk), this.retry);
+      return rec?.grantId ?? reuseGrantHints.get(pk);
+    } catch (err) {
+      const hint = reuseGrantHints.get(pk);
+      if (hint) return hint;
+      throw err;
+    }
   }
 
   async rawGet(pk) {
