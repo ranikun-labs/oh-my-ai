@@ -1,7 +1,7 @@
 // OAuth 서비스 진입점 (RPL-448 h). 기동 키는 반드시 loadProviderKeys를 거친다.
 // createProviderConfig는 로더를 거치지 않은 키를 거부하므로, 이 함수가 유일한 조립 경로다.
 // 이 모듈은 AWS를 호출하지 않는다. DynamoDB 클라이언트·Parameter 읽기 함수는 모두 주입한다.
-// 파일럿 Lambda 패키지(server/deploy/lambda-pilot.sh PACKAGE_PATHS)에는 넣지 않는다(보고 항목).
+// 파일럿 Lambda 패키지(server/deploy/lambda-pilot.sh PACKAGE_PATHS)에 server/oauth를 포함한다(RPL-448 1차, 기능 스위치 기본 OFF).
 import Provider from "oidc-provider";
 import { loadProviderKeys } from "./keys.mjs";
 import { createProviderConfig } from "./provider-config.mjs";
