@@ -33,7 +33,10 @@ export const REFRESH_ABSOLUTE_SECONDS = 90 * DAY;
 // grantId 속성을 쓰지 않는 이유: grantId-index 질의(정리 경로)에 표식이 섞이면 정리 중 표식이 먼저 지워져 재시도 기록이 사라진다.
 export const REVOKE_RETRY_BASE_SECONDS = 60;
 export const REVOKE_RETRY_CAP_SECONDS = 60 * 60;
+// 표식 TTL은 폐기가 확정(revoked)된 뒤 토큰 정리만 남았을 때만 붙인다. 폐기 미확정 표식에는 TTL을 두지 않는다(RPL-448 보존 규칙).
 export const REVOKE_RETRY_TTL_SECONDS = 7 * DAY;
+// 이 시도 횟수에 닿으면 revoke_retry_stuck 경보를 한 번 남긴다(drain 옵션 stuckAttempts로 바꿀 수 있다).
+export const REVOKE_RETRY_STUCK_ATTEMPTS = 5;
 export const revokeRetryPk = (grantId) => `RevokeRetry#${grantId}`;
 export const HASHED_MODELS = Object.freeze(new Set(["AccessToken", "RefreshToken", "AuthorizationCode"]));
 export const KIND_BY_MODEL = Object.freeze({
@@ -340,6 +343,8 @@ class DynamoAdapter {
    * (1) 실패는 던진다(폐기가 확정되지 않았다). (2) 실패는 RevokeRetry 표식을 남기고 돌려준다.
    */
   async revokeGrantRecord(grantId) {
+    // revoked가 실제로 확정됐는지만 표식 TTL 판단에 쓴다. grant가 없던 경우(조건 실패)는 확정이 아니다.
+    let revoked = false;
     try {
       await withBoundedRetry(() => this.send(new this.c.UpdateCommand({
         TableName: this.tableName,
@@ -349,10 +354,11 @@ class DynamoAdapter {
         ExpressionAttributeNames: { "#rv": "revoked", "#pk": "pk" },
         ExpressionAttributeValues: { ":t": true },
       })), this.retry);
+      revoked = true;
     } catch (err) {
       if (err?.name !== "ConditionalCheckFailedException") {
         // 폐기 쓰기가 확정되지 않았다. 성공으로 보지 않고 재시도 표식을 남긴 뒤 던진다(fail-closed, RPL-448 Lane C).
-        await this.markRevokeRetryBestEffort(grantId);
+        await this.markRevokeRetryBestEffort(grantId, { revoked: false });
         throw err;
       }
       // grant가 이미 없음: 정리만 한다
@@ -362,21 +368,23 @@ class DynamoAdapter {
       await this.cleanupGrantTokens(grantId);
     } catch {
       cleaned = false;
-      await this.markRevokeRetryBestEffort(grantId);
+      await this.markRevokeRetryBestEffort(grantId, { revoked });
     }
     return { cleaned };
   }
 
   // 재시도 표식을 남긴다. grantId를 알 때만 호출한다. 이미 있으면 덮지 않는다(시도 횟수 보존).
-  async markRevokeRetry(grantId) {
+  // revoked가 true(폐기 확정)일 때만 7일 TTL을 붙인다. 그 밖에는 TTL 없이 남겨 복구 전까지 지워지지 않게 한다.
+  async markRevokeRetry(grantId, { revoked = false } = {}) {
     const t = this.now();
+    const item = {
+      pk: revokeRetryPk(grantId), retryGrantId: grantId, createdAt: t, attempts: 0, nextAt: t,
+    };
+    if (revoked) item.ttl = t + REVOKE_RETRY_TTL_SECONDS;
     try {
       await this.send(new this.c.PutCommand({
         TableName: this.tableName,
-        Item: {
-          pk: revokeRetryPk(grantId), retryGrantId: grantId, createdAt: t,
-          attempts: 0, nextAt: t, ttl: t + REVOKE_RETRY_TTL_SECONDS,
-        },
+        Item: item,
         ConditionExpression: "attribute_not_exists(#pk)",
         ExpressionAttributeNames: { "#pk": "pk" },
       }));
@@ -386,9 +394,9 @@ class DynamoAdapter {
   }
 
   // 표식 쓰기 자체가 실패하면 표식은 빠진다. 원래 오류는 호출자가 그대로 던진다(성공 처리하지 않는다).
-  async markRevokeRetryBestEffort(grantId) {
+  async markRevokeRetryBestEffort(grantId, opts = {}) {
     try {
-      await this.markRevokeRetry(grantId);
+      await this.markRevokeRetry(grantId, opts);
     } catch {
       // 표식 실패는 재시도 기록만 빠뜨린다. 폐기 실패 자체는 호출자가 오류로 닫는다.
     }
@@ -482,6 +490,24 @@ export function createDynamoReadStore({ client, commands, tableName, accountStat
   };
 }
 
+// 경보를 표식당 1회만 남기도록 stuckLoggedAt을 조건부로 기록한다. 이미 기록돼 있으면 false다.
+async function claimStuckAlarm(adapter, tableName, pk, at) {
+  try {
+    await adapter.send(new adapter.c.UpdateCommand({
+      TableName: tableName,
+      Key: { pk },
+      UpdateExpression: "SET #sl = :t",
+      ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#sl)",
+      ExpressionAttributeNames: { "#sl": "stuckLoggedAt", "#pk": "pk" },
+      ExpressionAttributeValues: { ":t": at },
+    }));
+    return true;
+  } catch (err) {
+    if (err?.name === "ConditionalCheckFailedException") return false;
+    throw err;
+  }
+}
+
 /**
  * RevokeRetry 표식을 처리한다(RPL-448 Lane C). 순수 함수다. 상시 실행기, 큐, 메시징을 쓰지 않는다.
  * 호출자는 후보 grantId 목록을 준다. 표식 전체를 열거하지 않는다(Scan·표식 전용 인덱스는 §17.3 권한 밖이라 쓰지 않는다).
@@ -497,6 +523,8 @@ export async function drainRevokeRetries({
   now = () => Math.floor(Date.now() / 1000),
   retry = {},
   backoff = { baseSeconds: REVOKE_RETRY_BASE_SECONDS, capSeconds: REVOKE_RETRY_CAP_SECONDS },
+  stuckAttempts = REVOKE_RETRY_STUCK_ATTEMPTS,
+  log = (rec) => console.log(JSON.stringify(rec)),
 }) {
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   for (const name of ["GetCommand", "UpdateCommand", "DeleteCommand"]) {
@@ -505,12 +533,15 @@ export async function drainRevokeRetries({
   if (typeof tableName !== "string" || tableName === "") throw new Error("테이블 이름 주입이 없다");
   if (!Array.isArray(grantIds)) throw new Error("grantIds 배열이 필요하다");
   if (!Number.isInteger(limit) || limit < 0) throw new Error("limit는 0 이상의 정수여야 한다");
+  if (!Number.isInteger(stuckAttempts) || stuckAttempts < 1) throw new Error("stuckAttempts는 1 이상의 정수여야 한다");
+  if (typeof log !== "function") throw new Error("log는 함수여야 한다");
 
   const adapter = new DynamoAdapter({
     model: "Grant", client, commands, tableName, now, clockSkewSeconds: 0,
     retry: { sleep: realSleep, random: Math.random, ...DEFAULT_RETRY, ...retry },
   });
-  const summary = { examined: 0, done: 0, absent: 0, deferred: 0, failed: 0 };
+  // stuck: 이번 drain에서 시도 횟수가 stuckAttempts 이상인 표식 수. 포기하지 않고 계속 처리 대상으로 둔다.
+  const summary = { examined: 0, done: 0, absent: 0, deferred: 0, failed: 0, stuck: 0 };
 
   for (const grantId of [...new Set(grantIds)].slice(0, limit)) {
     summary.examined += 1;
@@ -519,8 +550,15 @@ export async function drainRevokeRetries({
     const res = await adapter.send(new commands.GetCommand({ TableName: tableName, Key: { pk }, ConsistentRead: true }));
     const marker = res?.Item;
     if (!marker) { summary.absent += 1; continue; }
+    const seenAttempts = Number.isInteger(marker.attempts) ? marker.attempts : 0;
     // 2) 다음 시각 전이면 건너뛴다.
-    if (typeof marker.nextAt === "number" && marker.nextAt > now()) { summary.deferred += 1; continue; }
+    if (typeof marker.nextAt === "number" && marker.nextAt > now()) {
+      summary.deferred += 1;
+      if (seenAttempts >= stuckAttempts) summary.stuck += 1;
+      continue;
+    }
+    // 폐기 확정 여부. 3)에서 revoked를 확정한 뒤에만 true가 된다. TTL은 이 값이 true일 때만 붙인다.
+    let revokeConfirmed = false;
     try {
       // 3) grant revoked 확정. grant가 없으면(조건 실패) 폐기할 대상이 없으므로 정리만 한다.
       try {
@@ -532,6 +570,7 @@ export async function drainRevokeRetries({
           ExpressionAttributeNames: { "#rv": "revoked", "#pk": "pk" },
           ExpressionAttributeValues: { ":t": true },
         }));
+        revokeConfirmed = true;
       } catch (err) {
         if (err?.name !== "ConditionalCheckFailedException") throw err;
       }
@@ -543,24 +582,51 @@ export async function drainRevokeRetries({
     } catch (err) {
       // 실패는 던지지 않고 센다. 표식에 시도 횟수·다음 시각·마지막 오류를 한 번의 조건부 갱신으로 남긴다.
       summary.failed += 1;
-      const attempts = Number.isInteger(marker.attempts) ? marker.attempts : 0;
+      const attempts = seenAttempts;
+      const newAttempts = attempts + 1;
       const delay = Math.min(backoff.capSeconds, backoff.baseSeconds * 2 ** attempts);
+      // 폐기가 확정된 경우에만 TTL을 붙인다. 미확정이면 기존 표식의 TTL을 건드리지 않고 두며, 새로 붙이지도 않는다.
+      const names = { "#a": "attempts", "#nx": "nextAt", "#le": "lastError", "#pk": "pk" };
+      const values = {
+        ":n": newAttempts,
+        ":next": now() + delay,
+        ":e": String(err?.cause?.name ?? err?.name ?? "unknown"),
+      };
+      let expr = "SET #a = :n, #nx = :next, #le = :e";
+      if (revokeConfirmed) {
+        names["#ttl"] = "ttl";
+        values[":ttl"] = now() + REVOKE_RETRY_TTL_SECONDS;
+        expr += ", #ttl = :ttl";
+      }
+      let wrote = false;
       try {
         await adapter.send(new commands.UpdateCommand({
           TableName: tableName,
           Key: { pk },
-          UpdateExpression: "SET #a = :n, #nx = :next, #le = :e",
+          UpdateExpression: expr,
           ConditionExpression: "attribute_exists(#pk)",
-          ExpressionAttributeNames: { "#a": "attempts", "#nx": "nextAt", "#le": "lastError", "#pk": "pk" },
-          ExpressionAttributeValues: {
-            ":n": attempts + 1,
-            ":next": now() + delay,
-            ":e": String(err?.cause?.name ?? err?.name ?? "unknown"),
-          },
+          ExpressionAttributeNames: names,
+          ExpressionAttributeValues: values,
         }));
+        wrote = true;
       } catch (e2) {
         // 표식이 그 사이 사라졌다면 다른 실행이 끝낸 것이다.
         if (e2?.name !== "ConditionalCheckFailedException") throw e2;
+      }
+      if (wrote && newAttempts >= stuckAttempts) {
+        summary.stuck += 1;
+        // 경보는 표식당 1회다. stuckLoggedAt을 조건부로 한 번만 쓰고, 성공한 실행만 로그를 남긴다(동시 실행에도 1회).
+        const claimed = await claimStuckAlarm(adapter, tableName, pk, now());
+        if (claimed) {
+          log({
+            level: "warn",
+            event: "revoke_retry_stuck",
+            grantIdHash: sha256Hex(grantId),
+            attempts: newAttempts,
+            lastError: values[":e"],
+            at: now(),
+          });
+        }
       }
     }
   }
