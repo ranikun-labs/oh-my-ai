@@ -27,11 +27,14 @@ docs 레포 4개(`config/knowledge-repos.json`, 입력으로 바꿀 수 없음)�
 - 입력: `topic`(선택), `repos`(허용 4개 중 부분집합), `types`(기본 `spec,adr,decision`), `include_draft`(기본 false), `include_partial`(기본 true). `offline` 입력은 없다. 알 수 없는 필드와 허용 밖 repo는 거부한다.
 - 출력: `coverage[레포]` = `{state, reason, manifest_sha, verified}`, `results`, `excluded`, `warnings`, `truncated_results`, `counts`, `note`. 결과는 최대 50개씩이다(넘치면 `truncated_results`로 표시).
 - 실패는 레포 단위로 닫힌다(fail-closed). 결과에서 빠지고 `coverage.reason`에 이유가 남는다.
-  - `unreachable`: `github_unauthorized`(401), `github_forbidden`(403), `github_rate_limited`(429·403 한도), `github_not_found`(404), `github_unavailable`(5xx), `network_error`, `timeout`, `github_unexpected`
+  - `unreachable`: `github_unauthorized`(401), `github_forbidden`(403), `github_rate_limited`(429·403 한도), `github_not_found`(404), `github_unavailable`(5xx), `network_error`, `timeout`, `github_unexpected`, `repo_not_allowed`(허용 목록 밖, GitHub 호출 전 거부), `repo_not_public`(공개로 확인되지 않음 또는 확인 실패)
   - `structure_error`: `tree_truncated`, `gitignore_unsupported`, `nested_gitignore`, `too_large`, `internal_error`
   - `drift`, `manifest_missing`는 CLI와 같은 뜻이다.
 - `.gitignore`: 루트 파일의 단순 패턴만 해석한다. 부정(`!`), `**`, `[]`, `?`, 백슬래시는 해석하지 못하므로 그 레포를 제외한다. 하위 디렉터리 `.gitignore`가 있어도 제외한다. `.git/info/exclude`는 API로 볼 수 없어 반영하지 않는다.
 - 토큰: 환경변수 `OHMYAI_GITHUB_TOKEN`이 있으면 `Authorization: Bearer`로만 보낸다. 없으면 비인증(공개 레포 한도가 낮다). 토큰은 응답·오류·로그에 나오지 않는다.
+- 공개 베타 설정(RPL-357):
+  - `OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST`: 쉼표로 구분한 `owner/repo` 목록. 기본은 빈 값이며 빈 값이면 모든 레포를 거부한다. 형식이 틀린 항목은 버린다.
+  - `OH_MY_AI_BETA_MODE`: `1` 또는 `true`면 `knowledge_resolve`만 노출한다. 미설정·빈 값·`0`·`false`만 끈 상태이고, 그 밖의 값은 켠 것으로 본다(fail-closed).
 - 호출은 GET만 한다. 쓰기 경로(`knowledge_init`)는 구현하지 않았다.
 - 한계: 이 도구는 Lambda에서 실행하지 않았다(람다 배포·함수 URL 확인은 NOT_RUN, 4단계). 4개 실제 레포 조회도 실행하지 않았다(테스트는 모두 가짜 fetch).
 
