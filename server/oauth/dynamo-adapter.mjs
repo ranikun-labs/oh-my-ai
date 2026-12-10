@@ -86,6 +86,10 @@ const grantPk = (grantId) => pkFor("Grant", grantId);
 // 스로틀로 끝내 실패해도 폐기를 시도할 수 있게 한다. 크기 상한을 두어 메모리가 늘지 않게 한다.
 const GRANT_HINT_CAP = 10000;
 const reuseGrantHints = new Map();
+// 테스트 전용: 모듈 전역 힌트 맵을 비운다. 운영 코드 경로에서는 호출하지 않는다(N2).
+export function resetReuseGrantHintsForTest() {
+  reuseGrantHints.clear();
+}
 function rememberGrantHint(pk, grantId) {
   reuseGrantHints.delete(pk);
   reuseGrantHints.set(pk, grantId);
@@ -258,8 +262,9 @@ class DynamoAdapter {
         await this.revokeGrantRecord(grantId);
         throw new ConsumeConflictError();
       }
-      // 2) 소비 사유가 None이거나 스로틀이고, 어느 항목이든 스로틀이면 503. grant는 폐기하지 않는다(NOTE-1).
-      if (isThrottle(consumeCode) || isThrottle(code(grantCheckIndex))) throw new StorageUnavailableError(err);
+      // 2) 소비 사유가 None이거나 스로틀이고, 트랜잭션의 어느 항목이든 스로틀이면 503. grant는 폐기하지 않는다(NOTE-1).
+      //    모든 항목을 본다(G1). 새 RT·토큰 Put만 스로틀이어도 일시 오류로 닫는다.
+      if (reasons.some((r) => isThrottle(r?.Code))) throw new StorageUnavailableError(err);
       // 3) grant 확인 사유가 경쟁 사유(ConditionalCheckFailed 등)면 폐기된 grant다.
       if (grantCheckIndex >= 0 && reasons[grantCheckIndex] && reasons[grantCheckIndex].Code !== "None") {
         throw new errors.InvalidGrant({ detail: "폐기된 grant다" });

@@ -746,3 +746,32 @@ describe("R1 N2: retry.attempts 검증", () => {
     }));
   });
 });
+
+// ---------- RPL-448 R2 G1: 트랜잭션의 어느 항목이든 스로틀이면 503이고 grant를 폐기하지 않는다 ----------
+describe("R2 G1: 트랜잭션 항목 중 Put만 스로틀이어도 503이고 grant는 폐기하지 않는다 (수정 전 FAIL: 500)", () => {
+  test("회전 트랜잭션에서 새 RT Put만 스로틀 → 503, grant 미폐기, 새 토큰 없음", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    ddb.client.txReasonsNext = (items) => items.map((op) => (op.Put ? "ThrottlingError" : "None"));
+    const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
+    assert.equal(r1.status, 503, JSON.stringify(r1.body));
+    assert.notEqual(r1.body?.error, "invalid_grant");
+    assert.equal(r1.body?.access_token, undefined);
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, undefined, "스로틀은 grant를 폐기하면 안 된다");
+  });
+
+  test("비회전 토큰 저장 트랜잭션에서 Put만 스로틀 → 503, 토큰 미발급, grant 미폐기", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const c = await mint(env, { accountId: "acct-h" });
+    ddb.client.txReasonsNext = (items) => items.map((op) => (op.Put ? "ThrottlingError" : "None"));
+    const r = await token(env.base, { grant_type: "authorization_code", code: c.code, code_verifier: c.verifier, redirect_uri: REDIRECT, resource: RESOURCE });
+    assert.equal(r.status, 503, JSON.stringify(r.body));
+    assert.equal(r.body?.access_token, undefined);
+    assert.notEqual(r.body?.error, "invalid_grant");
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${c.grantId}` })?.revoked, undefined);
+  });
+});
