@@ -47,32 +47,43 @@ export const FALLBACK_INTEGRATION_BASES = Object.freeze({
   repos: Object.freeze({ "ranikun-labs/oh-my-ai": Object.freeze(["master"]) }),
 });
 export const FALLBACK_MERGE_METHOD = "rebase";
-// 통합 브랜치 병합에 허용하는 방식. 값은 이 중 하나여야 한다. main 승격은 이 경로로 하지 않는다(base 검사가 막는다).
-export const MERGE_METHODS = Object.freeze(["rebase", "squash", "merge"]);
-// 코드로 고정한 안전 계약: 이 이름은 정책 파일에 있어도 통합 브랜치가 될 수 없다.
-const NEVER_INTEGRATION_BASES = Object.freeze(["main"]);
+// 통합 브랜치 병합 방식은 코드 고정 계약(S)이다. rebase 만 허용한다(RPL-495 Owner: 커밋 단위 이력 보존).
+// 정책 파일이 squash·merge 나 오타를 주면 더 넓은 권한이 되지 않도록 경고하고 rebase 로 처리한다.
+export const MERGE_METHODS = Object.freeze(["rebase"]);
+// 승격 대상 이름(main·master·release*·prod*·production*). 정책 파일은 이런 이름을 통합 브랜치로 추가할 수 없다.
+// 예외: 기준 표(FALLBACK_INTEGRATION_BASES)에 그 저장소가 이미 들어 있는 이름만 허용한다(oh-my-ai 의 master, 기존 계약).
+const PROMOTION_NAME_RE = /^(main|master)$|^(release|prod)/i;
+export function isPromotionBranchName(name) {
+  return typeof name === "string" && PROMOTION_NAME_RE.test(name);
+}
+// 기준 표가 그 저장소에 그 이름을 이미 허용하는지(코드 고정 계약). 정책 파일로는 늘릴 수 없다.
+function baselineAllows(repo, name) {
+  return typeof repo === "string" && Object.hasOwn(FALLBACK_INTEGRATION_BASES.repos, repo) && FALLBACK_INTEGRATION_BASES.repos[repo].includes(name);
+}
 const BRANCH_NAME_RE = /^[A-Za-z0-9._\/-]+$/;
 const REPO_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+// 신뢰 기준 브랜치: 정책 파일은 이 브랜치의 버전을 기준으로 읽는다(PR head 의 수정본을 쓰지 않는다).
+export const BASE_REF = "origin/master";
 
 // integration_branches 형식: { "default": ["dev"], "repos": { "owner/repo": ["master"] } }. 실패하면 { error }.
 function parseIntegrationBranches(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "객체여야 합니다" };
-  const names = (list, where) => {
+  const names = (list, where, repo) => {
     if (!Array.isArray(list) || list.length === 0) return `${where}은 비어 있지 않은 배열이어야 합니다`;
     for (const b of list) {
       if (typeof b !== "string" || !BRANCH_NAME_RE.test(b)) return `${where}에 올바르지 않은 브랜치 이름이 있습니다`;
-      if (NEVER_INTEGRATION_BASES.includes(b)) return `${where}에 ${b}는 통합 브랜치로 지정할 수 없습니다(승격은 Owner 확인 대상)`;
+      if (isPromotionBranchName(b) && !baselineAllows(repo, b)) return `${where}에 승격 대상 이름 ${b}는 통합 브랜치로 지정할 수 없습니다(Owner 확인 대상)`;
     }
     return null;
   };
-  const d = names(value.default, "default");
+  const d = names(value.default, "default", null);
   if (d) return { error: d };
   const repos = {};
   if (value.repos !== undefined) {
     if (!value.repos || typeof value.repos !== "object" || Array.isArray(value.repos)) return { error: "repos 는 객체여야 합니다" };
     for (const [repo, list] of Object.entries(value.repos)) {
       if (!REPO_NAME_RE.test(repo)) return { error: `repos 의 저장소 이름이 올바르지 않습니다: ${repo}` };
-      const e = names(list, `repos.${repo}`);
+      const e = names(list, `repos.${repo}`, repo);
       if (e) return { error: e };
       repos[repo] = Object.freeze([...list]);
     }
@@ -82,19 +93,37 @@ function parseIntegrationBranches(value) {
 
 // 정책 파일에서 통합 브랜치·병합 방식을 읽는다. 파일이 없으면 기본값(경고 없음). 형식 오류는 경고를 붙이고 그 키만 기본값으로 둔다.
 // 반환: { integration: {default, repos}, mergeMethod, sources: {integration, mergeMethod} (policy-file|default), path, warnings }.
-export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH) {
+// trust: "base-ref" 는 origin/master 의 버전을 읽는다(병합 판정용 신뢰 출처). "file" 은 작업 트리 파일을 읽는다(테스트·진단용).
+export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "file" } = {}) {
   const out = {
     integration: FALLBACK_INTEGRATION_BASES,
     mergeMethod: FALLBACK_MERGE_METHOD,
     sources: { integration: "default", mergeMethod: "default" },
     path: policyPath,
+    trust: trust === "base-ref" ? BASE_REF : "file",
     warnings: [],
   };
+  let text;
+  try {
+    if (trust === "base-ref") {
+      const dir = path.dirname(policyPath);
+      const top = execFileSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
+      const rel = path.relative(top, policyPath).split(path.sep).join("/");
+      text = execFileSync("git", ["-C", top, "show", `${BASE_REF}:${rel}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS });
+    } else {
+      text = fs.readFileSync(policyPath, "utf8");
+    }
+  } catch (e) {
+    // 작업 트리 파일이 없으면 기본값(경고 없음). 신뢰 기준을 못 읽으면 기본값으로 두고 경고한다(fail-closed: 기준 표보다 넓히지 않는다).
+    if (trust !== "base-ref" && e.code === "ENOENT") return out;
+    out.warnings.push(trust === "base-ref" ? `${BASE_REF}의 정책 파일을 읽지 못해 기본값을 씁니다(신뢰 기준)` : `정책 파일을 읽지 못해 기본값을 씁니다: ${e.code ?? e.message}`);
+    return out;
+  }
   let raw;
   try {
-    raw = JSON.parse(fs.readFileSync(policyPath, "utf8"));
-  } catch (e) {
-    if (e.code !== "ENOENT") out.warnings.push(`정책 파일을 읽지 못해 기본값을 씁니다: ${e.code ?? e.message}`);
+    raw = JSON.parse(text);
+  } catch {
+    out.warnings.push("정책 파일 JSON 형식이 깨져 기본값을 씁니다");
     return out;
   }
   if (raw?.integration_branches !== undefined) {
@@ -105,13 +134,15 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH) {
       out.sources.integration = "policy-file";
     }
   }
-  if (raw?.merge_methods !== undefined) {
-    const v = raw.merge_methods && typeof raw.merge_methods === "object" ? raw.merge_methods.integration : undefined;
+  // 키가 없으면 기본값(경고 없음). 값이 있는데 rebase 가 아니면 경고하고 rebase 로 둔다(더 넓은 방식으로 넓히지 않는다).
+  const declared = raw?.merge_methods;
+  const v = declared && typeof declared === "object" && !Array.isArray(declared) ? declared.integration : (declared === undefined ? undefined : null);
+  if (v !== undefined) {
     if (MERGE_METHODS.includes(v)) {
       out.mergeMethod = v;
       out.sources.mergeMethod = "policy-file";
     } else {
-      out.warnings.push(`merge_methods.integration: ${MERGE_METHODS.join("|")} 중 하나여야 합니다 → 기본값 ${FALLBACK_MERGE_METHOD} 사용`);
+      out.warnings.push(`merge_methods.integration: ${JSON.stringify(v)}은(는) 허용되지 않습니다(허용: ${MERGE_METHODS.join("|")}) → ${FALLBACK_MERGE_METHOD} 사용`);
     }
   }
   return out;
@@ -119,9 +150,14 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH) {
 
 // 통합 브랜치(저장소별 목록)인지. base 를 모르면(null·undefined) false 다. main 은 정책 값과 무관하게 false 다.
 // branchPolicy 를 주지 않으면 기본 정책 파일을 읽는다.
+// 승격 대상 이름은 기준 표가 그 저장소에 허용한 경우(oh-my-ai 의 master)에만 통과한다. 정책 값으로는 열리지 않는다.
+export function loadActiveBranchPolicy(policyPath = DEFAULT_POLICY_PATH) {
+  return loadBranchPolicy(policyPath, { trust: policyPath === DEFAULT_POLICY_PATH ? "base-ref" : "file" });
+}
 export function isIntegrationBase(repo, base, branchPolicy = null) {
-  if (typeof repo !== "string" || typeof base !== "string" || NEVER_INTEGRATION_BASES.includes(base)) return false;
-  const bp = branchPolicy ?? loadBranchPolicy();
+  if (typeof repo !== "string" || typeof base !== "string") return false;
+  if (isPromotionBranchName(base) && !baselineAllows(repo, base)) return false;
+  const bp = branchPolicy ?? loadActiveBranchPolicy();
   const allowed = Object.hasOwn(bp.integration.repos, repo) ? bp.integration.repos[repo] : bp.integration.default;
   return allowed.includes(base);
 }
@@ -581,7 +617,7 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
 // 병합 직전 검증의 단일 진입점. 파일 읽기와 로컬 git diff(delta 전용)만 쓰며 네트워크를 쓰지 않는다.
 export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, root, cwd = process.cwd(), base: baseRef, resolveBase, branchPolicy }) {
   // RPL-511: 통합 브랜치·병합 방식은 정책 파일에서 읽는다(호출자가 넘기면 그 값을 쓴다).
-  const bp = branchPolicy ?? loadBranchPolicy(policyPath);
+  const bp = branchPolicy ?? loadActiveBranchPolicy(policyPath);
   let policy;
   try {
     policy = loadReviewPolicy(policyPath);

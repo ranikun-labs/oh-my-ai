@@ -175,8 +175,8 @@ AI는 이 값을 바꾸지 않는다. 승인 레벨 가드(`scripts/lib/approval
 
 | 분류 | 뜻 | 값 | 바꾸는 법 |
 |---|---|---|---|
-| S (안전 계약) | 코드에 고정. 설정으로 바꿀 수 없다 | main은 통합 브랜치가 될 수 없음, 목록 밖 base 거부, SHA 고정, 병합 방식 미지정 거부, 병합 방식은 rebase·squash·merge 중 하나 | 코드 변경만 (Owner 확인 대상) |
-| O (조직 정책) | `config/review-policy.json`에 둔다. 저장소 단위로 한 번 정하고 함께 배포된다 | `integration_branches`(기본 dev, oh-my-ai는 master), `merge_methods.integration`(기본 rebase) | 정책 파일 PR (보호 파일이면 Owner 확인) |
+| S (안전 계약) | 코드에 고정. 설정으로 바꿀 수 없다 | 승격 이름(main·master·release*·prod*·production*)은 통합 브랜치가 될 수 없음(oh-my-ai의 기준 표 master만 예외), 목록 밖 base 거부, SHA 고정, 병합 방식 미지정 거부, 통합 브랜치 병합 방식은 rebase만 | 코드 변경만 (Owner 확인 대상) |
+| O (조직 정책) | `config/review-policy.json`에 둔다. 신뢰 기준(`origin/master`)의 버전을 읽는다. 작업 트리(PR head)의 수정은 병합 판정에 쓰지 않는다 | `integration_branches`(기본 dev, oh-my-ai는 master). 정책은 목록을 좁히거나 승격 이름이 아닌 이름만 추가할 수 있다. `merge_methods.integration`은 rebase만 유효하며, 다른 값(squash·merge·오타)은 경고하고 rebase로 처리한다(넓어지지 않는다) | 정책 파일 PR (보호 파일이면 Owner 확인) |
 | U (사용자 설정) | 개인 설정. 병합 게이트에는 영향을 주지 않는다 | `HARNESS_*`, `~/.config/oh-my-ai/config.json`의 `update.policy`·`context.inject`·`context.preload` | 환경 변수·프로필·`config set` |
 
 우선순위 규칙:

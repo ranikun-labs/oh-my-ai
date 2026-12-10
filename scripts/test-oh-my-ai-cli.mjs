@@ -161,21 +161,36 @@ test("RPL-511 status: 통합 브랜치·병합 방식·정책 파일 경로와 �
   const policy = JSON.parse(fs.readFileSync(policyFile, "utf8"));
   policy.integration_branches = { default: ["develop"] };
   policy.merge_methods = { integration: "squash" };
+  // 1) 작업 트리에만 있는 수정(PR head 가정)은 신뢰 기준 origin/master 가 아니므로 무시된다.
   fs.writeFileSync(policyFile, JSON.stringify(policy, null, 2));
-  const r = cli(sb, ["status", "--json"]);
+  let r = cli(sb, ["status", "--json"]);
   assert.equal(r.status, 0, r.stderr);
-  const s = JSON.parse(r.stdout);
+  let s = JSON.parse(r.stdout);
+  assert.equal(s.branch_policy.trust, "origin/master");
+  assert.deepEqual(s.branch_policy.integration.default, ["dev"], "커밋되지 않은 정책 수정은 적용되지 않는다");
+  assert.equal(s.branch_policy.merge_method.value, "rebase");
+  // 2) origin/master 에 올라간 정책은 적용된다. squash 는 넓히지 않고 경고 후 rebase 로 처리한다.
+  git(sb.clone, ["add", "-A"]);
+  git(sb.clone, ["commit", "-q", "-m", "policy: develop 통합 브랜치, squash 시도"]);
+  git(sb.clone, ["push", "-q", "origin", "HEAD:master"]);
+  r = cli(sb, ["status", "--json"]);
+  assert.equal(r.status, 0, r.stderr);
+  s = JSON.parse(r.stdout);
   assert.deepEqual(s.branch_policy.integration.default, ["develop"]);
   assert.equal(s.branch_policy.integration.source, "policy-file");
-  assert.equal(s.branch_policy.merge_method.value, "squash");
-  assert.equal(s.branch_policy.merge_method.source, "policy-file");
+  assert.equal(s.branch_policy.merge_method.value, "rebase", "squash 는 rebase 보다 넓어지지 않는다");
+  assert.equal(s.branch_policy.merge_method.source, "default");
+  assert.ok(s.branch_policy.warnings.some(w => /merge_methods/.test(w)), "squash 지정은 경고해야 한다");
   assert.ok(s.branch_policy.policy_path.endsWith(path.join("config", "review-policy.json")));
   assert.deepEqual(Object.keys(s.config_sources).sort(), ["context.inject", "context.preload", "update.policy"]);
   const text = cli(sb, ["status"]);
   assert.equal(text.status, 0, text.stderr);
   assert.match(text.stdout, /integration\s+default: develop .*\(policy-file\)/);
-  assert.match(text.stdout, /merge method\s+squash \(policy-file\)/);
+  assert.match(text.stdout, /merge method\s+rebase \(default\)/);
+  assert.match(text.stdout, /WARN\s+merge_methods/);
   assert.match(text.stdout, /review policy\s+\S*config[\\/]review-policy\.json/);
+  // MINOR-2: 가장 긴 키(context.inject 14자)와 값 사이에 최소 두 칸이 있어야 한다.
+  assert.match(text.stdout, /context\.inject {2,}on \(/);
 });
 
 test("status --json: required fields, read-only, drift detection", () => {
