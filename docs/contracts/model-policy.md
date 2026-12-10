@@ -325,6 +325,67 @@ A change that sets an `OH_MY_AI_POLICY_*` value, or writes the policy source or 
 
 Mitigation sits outside this runtime: the Owner's environment settings are the approval channel, and a cloud container that starts fresh each session limits how long a forged value survives. Do not rely on this gate against a local attacker with write access to the runtime.
 
+## Decision: exact-commit install (RPL-475)
+
+**Decided by the Owner:** keep the exact-commit rule. The approved SHA must equal the trusted tip. Source: Jira RPL-475, comment 11399 (Owner decision). The install logic is not changed by this decision.
+
+### Trade-off
+
+| Option | What it does | Why | Result |
+| --- | --- | --- | --- |
+| Exact tip match (adopted) | Install only when the trusted tip equals the approved SHA. Fail-closed. | Matches the RPL-475 order: a commit that differs from the approved SHA is refused, and ancestor-based allowance is not used. Simple to reason about, implemented and tested (FX-MP-080 to FX-MP-091). | Cost: any commit on the trusted branch, including one that does not touch the policy, moves the tip and blocks new installs with `INSTALL_SHA_MISMATCH` until the Owner updates the value. |
+| Pin the approved SHA and check ancestry (rejected) | Install the policy and capabilities from the approved SHA commit, and check that it is an ancestor of the trusted tip. | Unrelated commits would not block installs, and an unapproved later policy change would still not install. | Rejected. It reverses the RPL-475 rule that "ancestor is allowed" is not used. It also moves the worktree check from the tip to the SHA blob (a large change to the install path). A shallow clone may not hold the SHA object (not verified). |
+
+**Revisit condition:** reopen this decision if commits to the policy repo become frequent enough that the SHA update is needed several times a week, or if blocked new-session installs cause a real incident. Any change of the rule is an Owner decision, not an implementation change.
+
+### Procedure
+
+The values are set in the Cloud environment settings. There is no per-session input. This document contains no real values.
+- `OH_MY_AI_POLICY_TRUSTED_SOURCE` = `<host/owner/repo>@<branch>`
+- `OH_MY_AI_POLICY_APPROVED_SHA` = the full 40- or 64-character SHA of the trusted-branch commit that carries the approved policy and capabilities
+
+**1. First-time setup (once per environment).**
+1. Confirm the policy change is merged to the trusted branch and get the full tip SHA.
+2. Set both variables in the Cloud environment settings.
+3. Start one Cloud session and check the install output (see "Verify").
+
+**2. Update after a new commit (`INSTALL_SHA_MISMATCH`).**
+1. A new commit on the trusted branch moved the tip. Check that the commit is the one the Owner approves (a policy change, or an unrelated commit that the Owner accepts).
+2. Update `OH_MY_AI_POLICY_APPROVED_SHA` to the new tip SHA in the environment settings.
+3. The next session installs. The installed policy is kept until then.
+
+**3. Recovery when a new Cloud session install fails.** Read `code` in the install output first.
+- `INSTALL_SHA_MISSING`: the variable is not set or is not a full SHA. Set it (step 1).
+- `INSTALL_SHA_MISMATCH`: the tip is not the approved SHA. Follow step 2 after the Owner confirms the tip.
+- `INSTALL_SOURCE_INVALID` or `SOURCE_*`: `OH_MY_AI_POLICY_TRUSTED_SOURCE` is missing or does not match the policy repo origin. Fix the variable.
+- `POLICY_MISSING` with no earlier `INSTALLED`: no install has succeeded in this environment yet. Run step 1.
+- `runtime.active: false` after `INSTALLED`: the policy is installed but the capabilities file is missing or invalid. Check `runtime.capabilities_state`. The policy is not ACTIVE until the capabilities are valid.
+- A refused install keeps the existing installed policy and writes no archive (FX-MP-086, FX-MP-089, FX-MP-090).
+
+**Verify.** The install output shows `code` (`INSTALLED` or `ALREADY_INSTALLED`), `approved_sha`, and `runtime.active`. `runtime.active: true` needs the capabilities file in the approved commit too. Install success does not imply Runtime ACTIVE.
+
+### Scenario map
+
+Each row says whether the check ran here or is static. "NOT_RUN" means it has not been run in a real environment.
+
+| Scenario | Test | Check type |
+| --- | --- | --- |
+| Normal install with the approved SHA | FX-MP-080 | Run (fixture repo, node test) |
+| SHA missing | FX-MP-082, FX-MP-083 (short, overlong, non-hex) | Run |
+| SHA mismatch (wrong SHA, env vs file conflict) | FX-MP-081, FX-MP-084 | Run |
+| New Cloud session (cloud setup script with env SHA, skip paths) | FX-MP-043 | Run (fixture repo; the script runs in this sandbox) |
+| New Cloud session in a real container | none | NOT_RUN (no Cloud session available here) |
+| Existing good policy kept on refusal | FX-MP-086, FX-MP-089, FX-MP-090 | Run |
+| Unrelated commit on the trusted branch | FX-MP-090 | Run |
+| #403 auto-update (background `make install-shared`) | FX-MP-091 (Makefile guard, env inheritance, no repo-delivered approval input); `scripts/test-cloud-install-wiring.mjs` (existing, Cloud guard in `make -n`) | Static, plus the existing wiring test |
+| #403 background run in a live session | none | NOT_RUN |
+| Install success vs Runtime ACTIVE shown separately | FX-MP-080 | Run |
+
+### Repo-delivered paths and the auto-update
+
+- `make install-shared` (Makefile) runs `./setup.sh --install-shared`, then `scripts/cloud-setup-model-policy.sh` when `CLAUDE_CODE_REMOTE=true`.
+- PR #403 (`feat(auto-update): RPL-481 ...`, closed, branch `claude/affectionate-darwin-cmqwsu-rpl481`) is the SessionStart auto-update in `scripts/lib/session-start-auto-update.mjs`. It is opt-in with `OH_MY_AI_AUTO_UPDATE=1`. After it moves the checkout, it re-runs `make install-shared` in the background and passes its parent environment unchanged (`childEnv = { ...env }`).
+
 ## Runtime capabilities source (RPL-395)
 
 `check` and `status` need a runtime capability input (`runtimeCapabilities`, provider-keyed, see "Validation and runtime support"). Before this section, the CLI only received it from `--runtime-capabilities FILE`, so an ordinary `check` without that flag always denied with `RUNTIME_UNSUPPORTED`. This section defines the installed source for that input.
