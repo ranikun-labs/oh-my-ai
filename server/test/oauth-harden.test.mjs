@@ -1,0 +1,405 @@
+// RPL-448 보안 보완 테스트 (a~h). 가짜 DynamoDB와 실제 oidc-provider만 쓴다. AWS를 호출하지 않는다.
+// 모듈은 네임스페이스로 가져온다. 수정 전에는 해당 함수가 없어 개별 테스트가 FAIL하고, 파일 전체는 로드된다.
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import http from "node:http";
+import { after, describe, test } from "node:test";
+import Provider, { errors as providerErrors } from "oidc-provider";
+import * as adapterMod from "../oauth/dynamo-adapter.mjs";
+import * as configMod from "../oauth/provider-config.mjs";
+import * as keysMod from "../oauth/keys.mjs";
+import * as verifyMod from "../oauth/verify-access.mjs";
+import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
+
+const TABLE = "harden-test-table";
+const STATUS_TABLE = "harden-status-table";
+const RESOURCE = "https://mcp.example.test/mcp";
+const REDIRECT = "https://app.example.test/cb";
+const DAY = 24 * 60 * 60;
+const CLIENT_ID = "harden-client";
+const CLIENT_SECRET = crypto.randomBytes(16).toString("hex");
+const now = () => Math.floor(Date.now() / 1000);
+const b64u = (buf) => Buffer.from(buf).toString("base64url");
+
+function pkce() {
+  const verifier = crypto.randomBytes(32).toString("base64url");
+  return { verifier, challenge: b64u(crypto.createHash("sha256").update(verifier).digest()) };
+}
+
+async function loadedKeys() {
+  const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const jwk = { ...privateKey.export({ format: "jwk" }), kid: "harden-kid", alg: "ES256", use: "sig" };
+  return keysMod.loadProviderKeys({
+    getParameter: async (n) => (n === "p-jwk" ? JSON.stringify(jwk) : JSON.stringify([crypto.randomBytes(32).toString("base64url")])),
+    names: { providerJwk: "p-jwk", cookieKeys: "p-cookie" },
+  });
+}
+
+const staticClient = {
+  client_id: CLIENT_ID, client_secret: CLIENT_SECRET, redirect_uris: [REDIRECT],
+  grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "client_secret_basic",
+};
+
+const servers = [];
+after(() => servers.forEach((s) => s.close()));
+
+async function startProvider({ ddb, gsiLag = 0, consentOn = true, clients = [staticClient], wrap = true, now: clock = now } = {}) {
+  const keys = await loadedKeys();
+  const adapterFor = adapterMod.createDynamoAdapterFactory({ client: ddb.client, commands, tableName: TABLE, now: clock });
+  const readStore = adapterMod.createDynamoReadStore({ client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS_TABLE });
+  const consent = { hasExplicitConsent: async () => consentOn };
+  const config = configMod.createProviderConfig({
+    clients, resourceId: RESOURCE, keys, adapter: adapterFor, consent, accountStore: readStore, now: clock,
+  });
+  const p = new Provider("http://localhost", config);
+  const cb = p.callback();
+  const srv = http.createServer(wrap ? (q, s) => adapterMod.runInRotationScope(() => cb(q, s)) : cb);
+  servers.push(srv);
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  p.issuer = `http://127.0.0.1:${srv.address().port}`;
+  return { provider: p, base: p.issuer, adapterFor, readStore, gsiLag };
+}
+
+async function mint(env, { accountId = "acct-h", grantScope = "mcp:read" } = {}) {
+  const grant = new env.provider.Grant({ clientId: CLIENT_ID, accountId });
+  grant.addResourceScope(RESOURCE, grantScope);
+  const grantId = await grant.save();
+  const { verifier, challenge } = pkce();
+  const code = new env.provider.AuthorizationCode({
+    accountId, clientId: CLIENT_ID, grantId, redirectUri: REDIRECT, scope: grantScope,
+    codeChallenge: challenge, codeChallengeMethod: "S256", resource: RESOURCE, sessionUid: "s-" + crypto.randomUUID(),
+  });
+  return { code: await code.save(), verifier, grantId };
+}
+
+async function token(base, form) {
+  const auth = b64u(`${CLIENT_ID}:${CLIENT_SECRET}`);
+  const res = await fetch(`${base}/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", authorization: `Basic ${auth}` },
+    body: new URLSearchParams(form),
+  });
+  let body = null;
+  try { body = await res.json(); } catch { /* 본문 없음 */ }
+  return { status: res.status, body };
+}
+
+async function codeExchange(env, acct = "acct-h") {
+  const c = await mint(env, { accountId: acct });
+  const r = await token(env.base, { grant_type: "authorization_code", code: c.code, code_verifier: c.verifier, redirect_uri: REDIRECT, resource: RESOURCE });
+  return { ...r, grantId: c.grantId };
+}
+
+// ---------- a. Refresh 수명 ----------
+describe("a. refresh 수명: 유휴 30일 · 절대 90일(iiat) · 회전 시 TTL 연장 금지", () => {
+  test("회전된 RT의 만료는 iiat + 90일을 넘지 않는다 (수정 전 FAIL: 회전마다 90일로 재설정)", async () => {
+    const ddb = createFakeDynamo();
+    const adapter = adapterMod.createDynamoAdapterFactory({ client: ddb.client, commands, tableName: TABLE, now })("RefreshToken");
+    const iiat = now() - 80 * DAY;
+    ddb.rawPut(TABLE, { pk: "Grant#g-x", accountId: "a", clientId: CLIENT_ID, expiresAt: now() + 90 * DAY });
+    await adapter.upsert("rt-new-1", { jti: "rt-new-1", grantId: "g-x", iiat, accountId: "a", clientId: CLIENT_ID }, 90 * DAY);
+    const rec = ddb.rawGet(TABLE, { pk: `RefreshToken#${adapterMod.sha256Hex("rt-new-1")}` });
+    assert.ok(rec.expiresAt <= iiat + 90 * DAY, `expiresAt=${rec.expiresAt} > iiat+90d=${iiat + 90 * DAY}`);
+  });
+
+  test("유휴 30일이 지난 RT는 회전 없이 거부되고 grant가 폐기된다 (수정 전 FAIL: 거부 없음)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    const cfg = env.provider.configuration?.findAccount ? null : null; void cfg;
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const findAccount = configMod.createProviderConfig({
+      clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(),
+      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
+    }).findAccount;
+    const source = { grantId: "g-idle", iat: now() - 31 * DAY, iiat: now() - 31 * DAY, accountId: "acct-h" };
+    let threw = null;
+    try { await findAccount({}, "acct-h", source); } catch (e) { threw = e; }
+    assert.ok(threw instanceof providerErrors.InvalidGrant, "유휴 만료는 invalid_grant여야 한다");
+  });
+
+  test("iiat 기준 절대 90일을 넘은 RT는 회전 시점과 무관하게 거부된다 (수정 전 FAIL)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const findAccount = configMod.createProviderConfig({
+      clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(),
+      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
+    }).findAccount;
+    const source = { grantId: "g-abs", iat: now() - 1 * DAY, iiat: now() - 91 * DAY, accountId: "acct-h" };
+    let threw = null;
+    try { await findAccount({}, "acct-h", source); } catch (e) { threw = e; }
+    assert.ok(threw instanceof providerErrors.InvalidGrant, "절대 수명 초과는 invalid_grant여야 한다");
+  });
+
+  test("수명 안의 RT는 통과한다 (대조)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const findAccount = configMod.createProviderConfig({
+      clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(),
+      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
+    }).findAccount;
+    const account = await findAccount({}, "acct-h", { grantId: "g-ok", iat: now() - DAY, iiat: now() - 10 * DAY, accountId: "acct-h" });
+    assert.equal(account?.accountId, "acct-h");
+  });
+});
+
+// ---------- b. 회전 원자성 ----------
+describe("b. 이전 RT 소비와 새 RT 저장은 TransactWriteItems 하나로 묶인다", () => {
+  test("TransactWrite는 전부 아니면 전무이고, 조건 실패 시 TransactionCanceled를 던진다 (가짜 저장소 자체 검증)", async () => {
+    const ddb = createFakeDynamo();
+    await ddb.client.send(new commands.PutCommand({ TableName: TABLE, Item: { pk: "X#1", v: 1 } }));
+    await assert.rejects(
+      ddb.client.send(new commands.TransactWriteCommand({ TransactItems: [
+        { Put: { TableName: TABLE, Item: { pk: "X#2", v: 2 } } },
+        { ConditionCheck: { TableName: TABLE, Key: { pk: "X#1" }, ConditionExpression: "attribute_not_exists(#v)", ExpressionAttributeNames: { "#v": "v" } } },
+      ] })),
+      (e) => e.name === "TransactionCanceledException",
+    );
+    assert.equal(ddb.rawGet(TABLE, { pk: "X#2" }), undefined, "실패한 트랜잭션은 쓰기를 남기면 안 된다");
+  });
+
+  test("회전은 한 번의 TransactWrite로 이전 RT 소비와 새 RT 저장을 함께 수행한다 (수정 전 FAIL)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    assert.equal(r0.status, 200, JSON.stringify(r0.body));
+    const before = ddb.client.calls.length;
+    const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
+    assert.equal(r1.status, 200, JSON.stringify(r1.body));
+    const calls = ddb.client.calls.slice(before);
+    assert.ok(calls.includes("TransactWriteCommand"), `호출 순서: ${calls.join(",")}`);
+  });
+
+  test("새 RT 저장이 실패하면 이전 RT도 소비되지 않는다 (all-or-nothing, 수정 전 FAIL)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    let failOnce = true;
+    ddb.client.hook = async (name, input) => {
+      const isRtPut = name === "PutCommand" && input.Item?.model === "RefreshToken";
+      const isTx = name === "TransactWriteCommand";
+      if (failOnce && (isRtPut || isTx)) { failOnce = false; throw new Error("injected: RT 저장 실패"); }
+    };
+    const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
+    ddb.client.hook = null;
+    assert.notEqual(r1.status, 200);
+    const oldRec = ddb.rawGet(TABLE, { pk: `RefreshToken#${adapterMod.sha256Hex(r0.body.refresh_token)}` });
+    assert.equal(oldRec?.consumed, undefined, "새 RT가 저장되지 않았으면 이전 RT는 소비 표시가 없어야 한다");
+  });
+});
+
+// ---------- c. 소비 경쟁 ----------
+describe("c. 동시 소비 경쟁에서 진 쪽은 grant를 폐기하고 invalid_grant를 받는다", () => {
+  test("같은 RT 요청 2개가 실제로 겹쳐도 한쪽만 200, 진 쪽은 invalid_grant이고 grant는 revoked다 (수정 전 FAIL: grant 레코드 삭제 방식)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    const events = [];
+    ddb.client.hook = async (name, input) => {
+      if (name === "GetCommand" && String(input.Key?.pk).startsWith("RefreshToken#")) {
+        events.push("get");
+        await new Promise((r) => setTimeout(r, 80)); // 두 요청이 검사 구간에서 겹치도록 지연
+      }
+      if (name === "TransactWriteCommand") events.push("tx");
+    };
+    const [a, b] = await Promise.all([
+      token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token }),
+      token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token }),
+    ]);
+    ddb.client.hook = null;
+    assert.deepEqual(events.slice(0, 2), ["get", "get"], `겹침 실패: ${events.join(",")}`);
+    assert.deepEqual([a.status, b.status].sort(), [200, 400]);
+    const loser = a.status === 400 ? a : b;
+    assert.equal(loser.body?.error, "invalid_grant");
+    const grant = ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` });
+    assert.equal(grant?.revoked, true, "진 쪽 요청은 grant를 revoked로 표시해야 한다");
+  });
+});
+
+// ---------- d. 폐기 순서와 실패 주입 ----------
+describe("d. 폐기 순서: grant revoked 확정 → 토큰 정리, 정리 실패에도 접근 불가", () => {
+  test("grant 폐기는 기본 테이블에 revoked 표시로 남고, 그 뒤 접근은 거부된다 (수정 전 FAIL: 레코드 삭제)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    await env.adapterFor("Grant").revokeByGrantId(r0.grantId);
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, true);
+  });
+
+  test("토큰 정리 중 삭제가 실패해도 남은 AT는 검증에서 거부된다 (정리 실패 주입, 수정 전 FAIL)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    const verify = verifyMod.createAccessVerifier({ store: env.readStore, resourceId: RESOURCE, requiredScope: "mcp:read", now });
+    assert.equal((await verify(r0.body.access_token)).ok, true);
+    ddb.client.hook = async (name) => { if (name === "DeleteCommand") throw new Error("injected: 삭제 실패"); };
+    await env.adapterFor("Grant").revokeByGrantId(r0.grantId);
+    ddb.client.hook = null;
+    const v = await verify(r0.body.access_token);
+    assert.deepEqual([v.ok, v.status], [false, 401]);
+  });
+
+  test("정리 실패는 재시도 대상으로 기록된다 (수정 전 FAIL)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    ddb.client.hook = async (name) => { if (name === "DeleteCommand") throw new Error("injected"); };
+    await env.adapterFor("Grant").revokeByGrantId(r0.grantId);
+    ddb.client.hook = null;
+    const marker = ddb.rawGet(TABLE, { pk: `RevokeRetry#${r0.grantId}` });
+    assert.ok(marker, "재시도 표식이 있어야 한다");
+  });
+});
+
+// ---------- e. 경쟁 상황 ----------
+describe("e. 경쟁: GSI 지연, 삭제 실패, 폐기와 신규 발급 겹침", () => {
+  test("GSI가 최근 쓰기를 아직 보여주지 않아도 폐기된 grant의 토큰은 거부된다 (수정 전 FAIL)", async () => {
+    const ddb = createFakeDynamo({ gsiLagMs: 60_000 });
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    await env.adapterFor("Grant").revokeByGrantId(r0.grantId);
+    const verify = verifyMod.createAccessVerifier({ store: env.readStore, resourceId: RESOURCE, requiredScope: "mcp:read", now });
+    const v = await verify(r0.body.access_token);
+    assert.deepEqual([v.ok, v.status], [false, 401]);
+    const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
+    assert.equal(r1.status, 400, "폐기된 grant로 refresh가 성공하면 안 된다");
+  });
+
+  test("폐기된 grant에는 새 토큰을 쓸 수 없다 (폐기와 신규 발급 겹침, 수정 전 FAIL)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    const c = await mint(env);
+    await env.adapterFor("Grant").revokeByGrantId(c.grantId);
+    let threw = null;
+    try {
+      await env.adapterFor("AccessToken").upsert("at-late-1", { jti: "at-late-1", grantId: c.grantId, accountId: "acct-h", clientId: CLIENT_ID, aud: RESOURCE, scope: "mcp:read", kind: "AccessToken" }, 600);
+    } catch (e) { threw = e; }
+    assert.ok(threw instanceof providerErrors.InvalidGrant, "폐기된 grant에 토큰을 저장하면 invalid_grant여야 한다");
+  });
+
+  test("폐기된 grant는 provider의 Grant.find에서 보이지 않는다 (수정 전 FAIL)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    const c = await mint(env);
+    await env.adapterFor("Grant").revokeByGrantId(c.grantId);
+    assert.equal(await env.provider.Grant.find(c.grantId, { ignoreExpiration: true }), undefined);
+  });
+});
+
+// ---------- f. AS 세션 재사용 검사 ----------
+describe("f. /auth 세션 재사용(source 없음)에서도 로그인 시각을 mcpRevokedAfter와 비교한다", () => {
+  test("로그인 시각이 mcpRevokedAfter 이하이면 거부한다 (수정 전 FAIL)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    const t = now();
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-s", status: "ACTIVE", mcpRevokedAfter: t });
+    const cfg = configMod.createProviderConfig({
+      clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(),
+      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
+    });
+    const account = await cfg.findAccount({ oidc: { session: { loginTs: t - 10 } } }, "acct-s");
+    assert.equal(account, undefined);
+  });
+
+  test("로그인 시각이 mcpRevokedAfter보다 나중이면 통과한다 (대조)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    const t = now();
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-s", status: "ACTIVE", mcpRevokedAfter: t - 100 });
+    const cfg = configMod.createProviderConfig({
+      clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(),
+      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
+    });
+    const account = await cfg.findAccount({ oidc: { session: { loginTs: t - 10 } } }, "acct-s");
+    assert.equal(account?.accountId, "acct-s");
+  });
+
+  test("차단 상태 계정은 세션 재사용도 거부된다 (수정 전 FAIL)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-s", status: "SUSPENDED" });
+    const cfg = configMod.createProviderConfig({
+      clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(),
+      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
+    });
+    assert.equal(await cfg.findAccount({ oidc: { session: { loginTs: now() } } }, "acct-s"), undefined);
+  });
+});
+
+// ---------- g. 클라이언트 메타데이터 정규화 (정적·CIMD 공통) ----------
+describe("g. 클라이언트 메타데이터 정규화는 정적·CIMD 클라이언트가 함께 쓴다", () => {
+  test("normalizeClientMetadata는 openid를 거부하고 scope를 mcp:read로 고정한다 (수정 전 FAIL: 함수 없음)", () => {
+    assert.equal(typeof configMod.normalizeClientMetadata, "function");
+    assert.throws(() => configMod.normalizeClientMetadata({ client_id: "c", scope: "openid mcp:read" }));
+    const n = configMod.normalizeClientMetadata({ client_id: "c" });
+    assert.equal(n.scope, "mcp:read");
+  });
+
+  test("CIMD로 주입된 메타데이터의 openid 요청은 provider 설정 단계에서 거부된다 (수정 전 FAIL)", async () => {
+    assert.equal(typeof configMod.normalizeClientMetadata, "function");
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb, wrap: false });
+    const cimd = { client_id: "https://client.example.test/meta.json", redirect_uris: [REDIRECT], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none", scope: "openid mcp:read" };
+    const keys = await loadedKeys();
+    assert.throws(() => configMod.createProviderConfig({
+      clients: [cimd], resourceId: RESOURCE, keys,
+      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
+    }));
+  });
+});
+
+// ---------- h. Lambda 진입점은 로더를 거친 키만 받는다 ----------
+describe("h. 진입점: loadProviderKeys를 거친 키만 Provider 설정으로 받는다", () => {
+  test("로더를 거치지 않은 키 객체는 createProviderConfig가 거부한다 (수정 전 FAIL)", async () => {
+    const real = await loadedKeys();
+    const ddb = createFakeDynamo();
+    const adapterFor = adapterMod.createDynamoAdapterFactory({ client: ddb.client, commands, tableName: TABLE, now });
+    const readStore = adapterMod.createDynamoReadStore({ client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS_TABLE });
+    assert.throws(() => configMod.createProviderConfig({
+      clients: [staticClient], resourceId: RESOURCE, keys: { jwks: real.jwks, cookieKeys: real.cookieKeys },
+      adapter: adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: readStore, now,
+    }), /로더/);
+  });
+
+  test("진입점 모듈은 로더를 거쳐 Provider 콜백을 만들고, 개발용 키면 기동을 실패시킨다 (수정 전 FAIL: 모듈 없음)", async () => {
+    const handler = await import("../oauth/handler.mjs");
+    const ddb = createFakeDynamo();
+    const good = await handler.createOAuthService({
+      getParameter: async (n) => {
+        if (n === "p-jwk") return JSON.stringify(crypto.generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "jwk" }))
+          .replace("}", `,"kid":"svc-kid","alg":"ES256","use":"sig"}`);
+        return JSON.stringify([crypto.randomBytes(32).toString("base64url")]);
+      },
+      names: { providerJwk: "p-jwk", cookieKeys: "p-cookie" },
+      issuer: "http://localhost", clients: [staticClient], resourceId: RESOURCE,
+      dynamo: { client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS_TABLE },
+      consent: { hasExplicitConsent: async () => true },
+    });
+    assert.equal(typeof good.callback, "function");
+    await assert.rejects(handler.createOAuthService({
+      getParameter: async (n) => (n === "p-jwk"
+        ? JSON.stringify({ ...crypto.generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "jwk" }), kid: "keystore-CHANGE-ME" })
+        : JSON.stringify([crypto.randomBytes(32).toString("base64url")])),
+      names: { providerJwk: "p-jwk", cookieKeys: "p-cookie" },
+      issuer: "http://localhost", clients: [staticClient], resourceId: RESOURCE,
+      dynamo: { client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS_TABLE },
+      consent: { hasExplicitConsent: async () => true },
+    }));
+  });
+
+  test("파일럿 패키지 경로에 OAuth 모듈이 없다 (lambda-pilot.sh PACKAGE_PATHS)", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const sh = await readFile(new URL("../deploy/lambda-pilot.sh", import.meta.url), "utf8");
+    assert.ok(!/server\/oauth/.test(sh));
+  });
+});
+
+void verifyMod;

@@ -12,9 +12,30 @@
 //
 // 수명(ttl)은 기본값을 두지 않는다. 호출자가 정책 값을 넣는다. 기본은 계약 §4.2 가 정한 값만 쓴다(RT 절대 90일).
 import { errors } from "oidc-provider";
+import { isLoadedProviderKeys } from "./keys.mjs";
 
 export const MCP_SCOPE = "mcp:read";
 export const ALLOWED_CLIENT_SCOPES = Object.freeze([MCP_SCOPE]);
+export const REFRESH_IDLE_SECONDS = 30 * 24 * 60 * 60; // 유휴 30일(§4.7 a)
+export const REFRESH_ABSOLUTE_SECONDS = 90 * 24 * 60 * 60; // 절대 90일, iiat 기준
+
+/**
+ * 클라이언트 메타데이터 정규화. 정적 등록과 CIMD(동적 메타데이터)가 이 함수를 함께 쓴다(g).
+ * - scope는 MCP_SCOPE 부분집합만 허용한다. 생략하면 MCP_SCOPE로 채운다(scope 검사 우회 방지, F1).
+ * - openid가 들어 있으면 거부한다. ID Token 서명 설정은 ES256만 허용한다.
+ */
+export function normalizeClientMetadata(meta) {
+  if (!meta || typeof meta !== "object" || typeof meta.client_id !== "string" || meta.client_id === "") {
+    throw new Error("클라이언트 메타데이터에 client_id가 없다");
+  }
+  const text = meta.scope === undefined ? "" : String(meta.scope).trim();
+  const scopes = text === "" ? [MCP_SCOPE] : text.split(/\s+/);
+  if (scopes.some((s) => !ALLOWED_CLIENT_SCOPES.includes(s))) throw new Error("클라이언트 메타데이터에 허용되지 않은 scope가 있다");
+  if (meta.id_token_signed_response_alg !== undefined && meta.id_token_signed_response_alg !== "ES256") {
+    throw new Error("ID Token 서명 설정은 ES256 외에는 허용하지 않는다");
+  }
+  return { ...meta, scope: MCP_SCOPE, id_token_signed_response_alg: "ES256" };
+}
 const DAY = 24 * 60 * 60;
 
 /**
@@ -26,21 +47,11 @@ const DAY = 24 * 60 * 60;
  * @param {{hasExplicitConsent: (args: {clientId: string, accountId: string, grantId: string}) => Promise<boolean>}} options.consent 명시 동의 저장소(주입)
  * @param {{accessTokenTTL?: number, refreshTokenTTL?: number, grantTTL?: number}} [options.lifetimes]
  */
-export function createProviderConfig({ clients, resourceId, keys, adapter, consent, accountStore, lifetimes = {} }) {
+export function createProviderConfig({ clients, resourceId, keys, adapter, consent, accountStore, lifetimes = {}, now = () => Math.floor(Date.now() / 1000) }) {
   if (!Array.isArray(clients) || clients.length === 0) throw new Error("클라이언트 등록이 없다");
-  // 허용목록 방식(F1): 클라이언트 scope는 MCP_SCOPE의 부분집합이어야 한다.
-  // scope를 생략하면 oidc-provider가 scope 검사를 건너뛰므로(openid 우회), 생략은 MCP_SCOPE로 채운다.
-  for (const client of clients) {
-    const text = client.scope === undefined ? "" : String(client.scope).trim();
-    const scopes = text === "" ? [MCP_SCOPE] : text.split(/\s+/);
-    if (scopes.some((s) => !ALLOWED_CLIENT_SCOPES.includes(s))) throw new Error("클라이언트 등록에 허용되지 않은 scope가 있다");
-    // oidc-provider는 클라이언트 메타데이터 검증에서 id_token_signed_response_alg가 ES256이어야 한다(라이브러리 검증, 실측).
-    // ID Token은 openid를 허용하지 않으므로 실제로 서명되지 않는다. 다른 값은 거부한다.
-    if (client.id_token_signed_response_alg !== undefined && client.id_token_signed_response_alg !== "ES256") {
-      throw new Error("ID Token 서명 설정은 ES256 외에는 허용하지 않는다");
-    }
-  }
-  if (!keys?.jwks || !Array.isArray(keys.cookieKeys) || keys.cookieKeys.length === 0) throw new Error("기동 키가 없다");
+  if (!Array.isArray(clients) || clients.length === 0) throw new Error("클라이언트 등록이 없다");
+  const normalized = clients.map(normalizeClientMetadata);
+  if (!isLoadedProviderKeys(keys)) throw new Error("Provider 키는 loadProviderKeys를 거친 값이어야 한다(로더 우회 금지)");
   if (typeof adapter !== "function") throw new Error("어댑터 팩토리가 없다");
   if (!consent || typeof consent.hasExplicitConsent !== "function") throw new Error("동의 저장소 주입이 없다");
   if (!accountStore || typeof accountStore.getAccountStatus !== "function") throw new Error("계정 상태 저장소 주입이 없다");
@@ -50,7 +61,7 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
   const grantTTL = lifetimes.grantTTL ?? 90 * DAY;
 
   return {
-    clients: clients.map((c) => ({ ...c, scope: MCP_SCOPE, id_token_signed_response_alg: "ES256" })),
+    clients: normalized,
     adapter,
     jwks: keys.jwks,
     cookies: {
@@ -63,22 +74,33 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
     responseTypes: ["code"],
     pkce: { required: () => true, methods: ["S256"] },
     clientBasedCORS: () => false,
-    // 발급 시점 확인(code 교환·refresh 공통, oidc-provider의 findAccount 호출 지점).
-    // source가 있으면 그 토큰/code의 발급 시각(iiat ?? iat)을 mcpRevokedAfter와 비교한다(F2, §3.5).
-    // 차단 상태이거나 차단 이전 발급이면 grant 전체를 폐기하고 invalid_grant로 끝낸다. 조회 실패는 예외로 전파한다.
+    // 계정·세션·토큰 시각 검사. 실패한 경우 grant를 폐기하거나 계정을 거부한다.
+    //   - source(code·RT): 발급 시각(iiat ?? iat)이 mcpRevokedAfter 이하이면 폐기(F2). RT는 유휴 30일·절대 90일도 검사(a).
+    //   - source 없음(/auth 세션 재사용): ctx.oidc.session.loginTs를 mcpRevokedAfter와 비교한다(f).
+    //   - 계정이 ACTIVE가 아니면 거부한다. source가 있으면 grant도 폐기한다.
     findAccount: async (ctx, accountId, source) => {
       const status = await accountStore.getAccountStatus(accountId);
       const active = status?.status === "ACTIVE";
+      const revokedAfter = status?.mcpRevokedAfter;
+      const hasRevokedAfter = revokedAfter !== undefined && revokedAfter !== null;
+      const t = now();
       if (source !== undefined && source !== null) {
         const issued = source.iiat ?? source.iat;
-        const revokedAfter = status?.mcpRevokedAfter;
-        const hasRevokedAfter = revokedAfter !== undefined && revokedAfter !== null;
+        const isRefresh = typeof source.iiat === "number";
         const staleByRevocation = hasRevokedAfter
           && (typeof revokedAfter !== "number" || !(typeof issued === "number" && issued > revokedAfter));
-        if (!active || staleByRevocation) {
+        const idleExpired = isRefresh && typeof source.iat === "number" && t - source.iat > REFRESH_IDLE_SECONDS;
+        const absoluteExpired = isRefresh && typeof source.iiat === "number" && t - source.iiat > REFRESH_ABSOLUTE_SECONDS;
+        if (!active || staleByRevocation || idleExpired || absoluteExpired) {
           if (source.grantId) await adapter("Grant").revokeByGrantId(source.grantId);
           if (!active) return undefined;
-          throw new errors.InvalidGrant({ detail: "차단 이전에 발급된 토큰이다" });
+          throw new errors.InvalidGrant({ detail: "토큰 수명 또는 차단 이전 발급 검사에 걸렸다" });
+        }
+      } else {
+        if (!active) return undefined;
+        const loginTs = ctx?.oidc?.session?.loginTs;
+        if (hasRevokedAfter && (typeof revokedAfter !== "number" || !(typeof loginTs === "number" && loginTs > revokedAfter))) {
+          return undefined; // 로그인 시각이 차단 이전이면 세션 재사용을 거부한다
         }
       }
       if (!active) return undefined;
