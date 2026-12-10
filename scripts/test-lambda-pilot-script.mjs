@@ -777,3 +777,14 @@ test("RPL-357 B4: Beta 값에 셸 문자가 있으면 AWS를 바꾸기 전에 �
   assert.notEqual(r.status, 0);
   assert.doesNotMatch(r.calls, WRITE_CALL);
 });
+
+test("RPL-357 K7 FAIL→PASS: 허용 목록의 쉼표 뒤 공백은 정규화해서 그대로 넣는다 (\"a/b, c/d\" → \"a/b,c/d\")", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], {
+    fnExists: 1,
+    extraEnv: { OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST: "acme/docs-a, acme/docs-b", FAKE_KNOW_EXPECT: KNOW_VALUE },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls, /ENV_KNOW_EXACT/);
+  assert.match(r.stderr, /레포 2개/);
+});

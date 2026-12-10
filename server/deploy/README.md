@@ -136,7 +136,7 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
 
 ## 공개 베타 설정 (knowledge_resolve 허용 목록, Beta 모드)
 
-- 두 값은 secret이 아니다. 저장소 Actions **변수**(Settings → Secrets and variables → Actions → Variables)로 준다. 값은 이 문서와 로그에 쓰지 않는다.
+- 두 값은 secret이 아니다. 저장소 Actions **변수**(Settings → Secrets and variables → Actions → Variables)로 준다. 값은 이 문서와 스크립트 출력에 쓰지 않는다. (Actions 실행 화면의 환경 변수 머리말에는 보인다.)
   - `OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST`: 공개로 읽을 `owner/repo` 목록, 쉼표로 구분.
   - `OH_MY_AI_BETA_MODE`: `1` 또는 `true`면 Beta 모드(`knowledge_resolve`만 노출). 그 밖의 켜진 값도 켠 것으로 본다.
 - 전달 경로: 워크플로 job `env`의 `vars.*` → `lambda-pilot.sh deploy`가 함수 환경변수로 넣는다. 배포마다 값을 다시 쓰므로, 실행 환경 값이 비면 함수에 이미 있는 값을 유지한다. 그래서 배포해도 설정이 사라지지 않는다.
