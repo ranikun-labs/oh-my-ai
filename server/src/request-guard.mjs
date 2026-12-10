@@ -88,19 +88,23 @@ export function createRequestGuard(config = {}) {
   const allowedHosts = new Set([...LOOPBACK_HOSTNAMES, ...configuredHosts]);
   const hasNonLoopbackHost = configuredHosts.some(name => !LOOPBACK_HOSTNAMES.has(name));
 
+  // externalAuth: 토큰 검사를 호출자가 한다(OAuth Opaque 검증). 이 모드에서는 pilotToken과 함께 쓸 수 없다.
+  //   check()는 호스트·오리진·경로·메서드·크기만 보고, 한도는 호출자가 인증 뒤 admit()으로 센다.
+  const externalAuth = config.externalAuth === true;
   const pilotToken = config.pilotToken;
+  if (externalAuth && pilotToken !== undefined) throw new Error("externalAuth와 pilotToken은 함께 쓸 수 없습니다 (fail closed).");
   if (pilotToken !== undefined && (typeof pilotToken !== "string" || pilotToken.length === 0)) {
     throw new Error("pilotToken은 비어 있지 않은 문자열이어야 합니다.");
   }
   // 토큰 없이 외부에 노출되는 구성을 막는다. 메시지에 설정 값은 넣지 않는다.
-  if (hasNonLoopbackHost && pilotToken === undefined) {
+  if (hasNonLoopbackHost && pilotToken === undefined && !externalAuth) {
     throw new Error("루프백이 아닌 허용 호스트가 있으면 pilotToken이 필요합니다 (fail closed).");
   }
   const tokenHash = pilotToken === undefined ? null : sha256(pilotToken);
 
   const allowedOrigins = new Set(config.allowedOrigins ?? []);
   const exemptTokenPaths = new Set(config.exemptTokenPaths ?? DEFAULT_EXEMPT_TOKEN_PATHS);
-  const limit = resolveRequestLimit(config.requestLimit, pilotToken !== undefined);
+  const limit = resolveRequestLimit(config.requestLimit, pilotToken !== undefined || externalAuth);
 
   // 실패 횟수만 센다. 요청마다 로그를 남기지 않는다.
   const stats = { authFailed: 0, rateLimited: 0 };
@@ -175,6 +179,12 @@ export function createRequestGuard(config = {}) {
         return deny(401, -32001, "인증이 필요합니다.", { "WWW-Authenticate": WWW_AUTHENTICATE });
       }
     }
+    if (externalAuth) return { ok: true }; // 한도는 인증 뒤 admit()에서 센다
+    return admit(input);
+  }
+
+  /** 인증을 통과한 요청에 한도를 적용한다. 인증 실패 요청은 카운터를 건드리지 않는다. */
+  function admit(input) {
     if (limit !== null) {
       const limited = checkRateLimit(input.sourceIp);
       if (limited) return limited;
@@ -182,5 +192,5 @@ export function createRequestGuard(config = {}) {
     return { ok: true };
   }
 
-  return { check, stats };
+  return { check, admit, stats };
 }

@@ -45,18 +45,69 @@ function parseAllowedHosts(raw) {
   return raw.split(",").map(entry => entry.trim()).filter(entry => entry.length > 0);
 }
 
+/** OAuth MCP 인증 기능 플래그(RPL-448 §2). 기본은 끔. on/true/1만 켠다. 그 밖의 값은 끈 상태(기존 고정 토큰 경로)다. */
+export const OAUTH_FLAG_ENV = "OAUTH_MCP_AUTH";
+/** 401 WWW-Authenticate에 넣을 PRM URL. OAuth 진입점이 서빙하는 주소다. 켠 상태에서 비어 있으면 fail closed. */
+export const PRM_URL_ENV = "OAUTH_RESOURCE_METADATA_URL";
+const OAUTH_FLAG_ON = new Set(["on", "true", "1"]);
+
+export function isOAuthMcpAuthEnabled(env) {
+  return OAUTH_FLAG_ON.has(String(env[OAUTH_FLAG_ENV] ?? "").trim().toLowerCase());
+}
+
+function isValidPrmUrl(raw) {
+  if (typeof raw !== "string" || raw === "") return false;
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" && url.username === "" && url.password === "";
+  } catch {
+    return false;
+  }
+}
+
 /** 설정이 안전하면 검사기를, 아니면 null을 돌려준다. 어떤 설정값도 밖으로 내보내지 않는다. */
-function buildGuard(env, requestLimit) {
-  const token = env[TOKEN_ENV];
+function buildGuard(env, requestLimit, oauthMode) {
   const hosts = parseAllowedHosts(env[ALLOWED_HOSTS_ENV]);
   const nonLoopbackHosts = hosts.filter(name => !LOOPBACK_HOSTNAMES.has(name.toLowerCase()));
-  if (typeof token !== "string" || token.length === 0) return null;
   if (nonLoopbackHosts.length === 0) return null;
+  if (oauthMode) {
+    // OAuth 모드: 토큰 검사는 verifyAccess가 맡는다. 고정 토큰은 읽지 않는다.
+    try {
+      return createRequestGuard({ allowedHosts: hosts, externalAuth: true, requestLimit });
+    } catch {
+      return null;
+    }
+  }
+  const token = env[TOKEN_ENV];
+  if (typeof token !== "string" || token.length === 0) return null;
   try {
     return createRequestGuard({ allowedHosts: hosts, pilotToken: token, requestLimit });
   } catch {
     return null; // 잘못된 항목(포트·경로 포함 등)도 fail closed
   }
+}
+
+/**
+ * OAuth Bearer 토큰을 검증한다. 실패 응답에는 사유를 넣지 않는다.
+ * 401은 WWW-Authenticate의 resource_metadata로 PRM을 알린다. 저장소 오류는 503 StorageUnavailable이다.
+ */
+async function authorizeOAuth(headers, oauth) {
+  const match = typeof headers.authorization === "string" ? /^bearer\s+(\S+)\s*$/i.exec(headers.authorization) : null;
+  const challenge = { "WWW-Authenticate": `Bearer resource_metadata="${oauth.prmUrl}"` };
+  if (!match) return { ok: false, response: rpcError(401, -32001, "인증이 필요합니다.", challenge) };
+  let verdict;
+  try {
+    verdict = await oauth.verifyAccess(match[1]);
+  } catch {
+    verdict = { ok: false, status: 503 };
+  }
+  if (verdict?.ok === true) {
+    return { ok: true, auth: { accountId: verdict.accountId, clientId: verdict.clientId, grantId: verdict.grantId, scope: verdict.scope } };
+  }
+  if (verdict?.status === 503) {
+    return { ok: false, response: jsonResponse(503, { error: "StorageUnavailable", error_description: "저장소가 일시적으로 응답하지 않는다." }, { "Retry-After": "5" }) };
+  }
+  return { ok: false, response: rpcError(401, -32001, "인증이 필요합니다.", challenge) };
 }
 
 /** Content-Length를 정수로 바꾼다. 숫자가 아니면 undefined (실제 바이트 검사가 맡는다). */
@@ -78,7 +129,7 @@ function responseHeadersOf(headers) {
   return out;
 }
 
-async function handleEvent(event, guard, serverOptions) {
+async function handleEvent(event, guard, serverOptions, oauth) {
   const headers = event.headers ?? {};
   const http = event.requestContext?.http ?? {};
   const verdict = guard.check({
@@ -91,6 +142,17 @@ async function handleEvent(event, guard, serverOptions) {
     method: http.method,
   });
   if (!verdict.ok) return rpcError(verdict.status, verdict.code, verdict.message, verdict.headers);
+
+  let requestOptions = serverOptions;
+  if (oauth !== null) {
+    // OAuth 모드: 인증 실패는 한도 카운터를 건드리지 않는다(고정 토큰 경로와 같다). 인증 뒤에 한도를 센다.
+    const authorized = await authorizeOAuth(headers, oauth);
+    if (!authorized.ok) return authorized.response;
+    const limited = guard.admit({ sourceIp: http.sourceIp });
+    if (!limited.ok) return rpcError(limited.status, limited.code, limited.message, limited.headers);
+    oauth.onAuthenticated?.(authorized.auth);
+    requestOptions = { ...serverOptions, auth: authorized.auth };
+  }
 
   // 검사를 통과한 요청만 본문을 디코딩한다.
   const bodyBytes = decodeBody(event);
@@ -114,7 +176,7 @@ async function handleEvent(event, guard, serverOptions) {
     body: bodyBytes,
   });
 
-  const server = createMcpServer(serverOptions);
+  const server = createMcpServer(requestOptions);
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined, // stateless: Mcp-Session-Id를 발급하지 않는다
     enableJsonResponse: true,      // SSE 대신 JSON 한 번 응답
@@ -135,15 +197,25 @@ async function handleEvent(event, guard, serverOptions) {
  * options.requestLimit: 테스트용 한도 주입 (guard의 requestLimit과 같다). 생략하면 기본 한도다.
  */
 export function createLambdaHandler(env = {}, options = {}) {
-  const guard = buildGuard(env, options.requestLimit);
+  const misconfigured = async () => rpcError(500, -32603, MISCONFIGURED_MESSAGE);
+  // options.verifyAccess: OAuth 모드의 Opaque 토큰 검증기(verify-access.mjs). 배포 저장소 연결은 이 파일 밖에서 주입한다.
+  // options.onAuthenticated: 검증된 인증 정보를 받는 훅(테스트·감사용). 토큰 원문은 넘기지 않는다.
+  const oauthMode = isOAuthMcpAuthEnabled(env);
+  let oauth = null;
+  if (oauthMode) {
+    // fail closed: 검증기나 PRM URL이 없으면 고정 토큰 경로로 돌아가지 않고 모든 요청을 500으로 닫는다.
+    if (typeof options.verifyAccess !== "function" || !isValidPrmUrl(env[PRM_URL_ENV])) return misconfigured;
+    oauth = { verifyAccess: options.verifyAccess, prmUrl: env[PRM_URL_ENV], onAuthenticated: options.onAuthenticated };
+  }
+  const guard = buildGuard(env, options.requestLimit, oauthMode);
   if (guard === null) {
     // fail closed: 설정이 안전하지 않으면 모든 이벤트에 고정 500을 준다.
-    return async () => rpcError(500, -32603, MISCONFIGURED_MESSAGE);
+    return misconfigured;
   }
   const serverOptions = { env, techHiveGate: createTechHiveGate() };
   return async function lambdaHandler(event) {
     try {
-      return await handleEvent(event ?? {}, guard, serverOptions);
+      return await handleEvent(event ?? {}, guard, serverOptions, oauth);
     } catch {
       // 예외 내용과 요청 본문·토큰은 응답에 넣지 않는다.
       return rpcError(500, -32603, INTERNAL_MESSAGE);

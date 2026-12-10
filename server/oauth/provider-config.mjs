@@ -34,7 +34,34 @@ export function normalizeClientMetadata(meta) {
   if (meta.id_token_signed_response_alg !== undefined && meta.id_token_signed_response_alg !== "ES256") {
     throw new Error("ID Token 서명 설정은 ES256 외에는 허용하지 않는다");
   }
-  return { ...meta, scope: MCP_SCOPE, id_token_signed_response_alg: "ES256" };
+  if (!Array.isArray(meta.redirect_uris) || meta.redirect_uris.length === 0) throw new Error("클라이언트 메타데이터에 redirect_uris가 없다");
+  if (!meta.redirect_uris.every(isAllowedRedirectUri)) throw new Error("클라이언트 메타데이터에 허용되지 않은 redirect_uri가 있다");
+  // 루프백 URI가 있으면 native로 등록한다. oidc-provider는 native 클라이언트의 루프백 URI에서만 포트를 무시한다.
+  const loopback = meta.redirect_uris.some(isLoopbackRedirectUri);
+  return {
+    ...meta,
+    scope: MCP_SCOPE,
+    id_token_signed_response_alg: "ES256",
+    ...(loopback ? { application_type: "native" } : {}),
+  };
+}
+
+// redirect_uri 허용 목록 (RPL-448 §4). 이 밖의 URI는 등록도 인가 요청도 거부한다.
+//   - Claude 콜백: 정확히 일치해야 한다.
+//   - 루프백: http, 호스트 127.0.0.1·localhost·[::1], 포트는 무시(oidc-provider native 규칙), 경로·쿼리는 등록 값과 같아야 한다.
+export const CLAUDE_CALLBACK_URI = "https://claude.ai/api/mcp/auth_callback";
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+export function isLoopbackRedirectUri(uri) {
+  if (typeof uri !== "string") return false;
+  let url;
+  try { url = new URL(uri); } catch { return false; }
+  return url.protocol === "http:" && LOOPBACK_HOSTNAMES.has(url.hostname)
+    && url.username === "" && url.password === "" && url.hash === "";
+}
+
+export function isAllowedRedirectUri(uri) {
+  return uri === CLAUDE_CALLBACK_URI || isLoopbackRedirectUri(uri);
 }
 const DAY = 24 * 60 * 60;
 
@@ -106,7 +133,16 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
       if (!active) return undefined;
       return { accountId, claims: async () => ({}) };
     },
+    // 엔드포인트 경로: 인가는 /authorize (계약 §4.6). 토큰은 /token, 폐기는 /revoke 경로를 예약한다(기능은 아래에서 끔).
+    routes: { authorization: "/authorize", token: "/token", revocation: "/revoke" },
     features: {
+      // client_id_metadata_document_supported 광고용. CIMD 클라이언트는 아직 받지 않는다(fail closed).
+      // allowFetch를 막아 외부 URL을 가져가지 않는다(SSRF 방지). 실제 CIMD 수용은 후속 PR (NOT_RUN).
+      clientIdMetadataDocument: {
+        enabled: true,
+        allowFetch: async () => false,
+        allowClient: async () => false,
+      },
       devInteractions: { enabled: false },
       introspection: { enabled: false },
       userinfo: { enabled: false },
