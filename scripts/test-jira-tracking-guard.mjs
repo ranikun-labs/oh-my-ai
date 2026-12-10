@@ -461,6 +461,24 @@ assert.ok(matcherRe.test("mcp__Other__createJiraIssue"), "matcher must dispatch 
 assert.ok(isJiraCreateTool(CREATE_JIRA_TOOL) && !isJiraCreateTool("mcp__Other__createJiraIssue"), "create tool pattern");
 assert.ok(isAtlassianExecuteWriteTool(EXECUTE_WRITE_TOOL) && !isAtlassianExecuteWriteTool("mcp__Atlassian_MCP__executeRead"), "executeWrite pattern");
 
+// RPL-483: Jira comment advisory. A comment that states new scope (범위·완료 조건·구현 계획) gets one advisory line that asks
+// whether a new ticket is needed. It never denies. A progress comment stays silent.
+const COMMENT_TOOL = "mcp__Atlassian_MCP__addOrEditJiraIssueComment";
+assert.ok(matcherRe.test(COMMENT_TOOL), "matcher dispatches the Jira comment tool");
+const scopeComment = "## 범위\n- 코멘트 advisory 훅 추가\n## 완료 조건\n- FAIL→PASS 확인";
+const progressComment = "경과: PR 머지 완료, 테스트 통과. 범위 내 변경 없음.";
+const commentEvent = body => ({ tool_name: COMMENT_TOOL, tool_input: { cloudId: "x", issueIdOrKey: "RPL-483", commentBody: body }, cwd: root });
+const commentFailures = [];
+const scopeDecision = evaluatePreToolUse(commentEvent(scopeComment), { optedIn: true });
+if (!/새 티켓이 필요한지 확인/u.test(scopeDecision?.systemMessage ?? "")) commentFailures.push("scope comment: expected advisory line");
+if (scopeDecision?.systemMessage?.includes("\n")) commentFailures.push("scope comment: advisory must be one line");
+if (denied(scopeDecision)) commentFailures.push("scope comment: advisory must never deny");
+const viaExecuteWrite = { tool_name: EXECUTE_WRITE_TOOL, tool_input: { name: "addOrEditJiraIssueComment", inputs: { commentBody: scopeComment } }, cwd: root };
+if (!/새 티켓이 필요한지 확인/u.test(evaluatePreToolUse(viaExecuteWrite, { optedIn: true })?.systemMessage ?? "")) commentFailures.push("executeWrite scope comment: expected advisory line");
+if (evaluatePreToolUse(commentEvent(progressComment), { optedIn: true }) !== null) commentFailures.push("progress comment: expected silent");
+if (evaluatePreToolUse(commentEvent(scopeComment), { optedIn: false }) !== null) commentFailures.push("non-opted-in repo: expected silent");
+assert.deepEqual(commentFailures, [], `RPL-483 comment advisory cases:\n  ${commentFailures.join("\n  ")}`);
+
 // The matcher string must be identical in claude/settings.json and the merge spec (the merge compares exactly).
 const settings = JSON.parse(readFileSync(path.join(root, "claude/settings.json"), "utf8"));
 assert.ok(settings.hooks.PreToolUse.some(group => group.matcher === PRE_TOOL_USE_MATCHER), "settings.json PreToolUse matcher equals guard matcher");

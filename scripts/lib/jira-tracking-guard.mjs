@@ -11,16 +11,20 @@ import path from "node:path";
 const ATLASSIAN_SERVER = "mcp__.*[Aa]tlassian.*__";
 const CREATE_JIRA_OP = "createJiraIssue";
 const EXECUTE_WRITE_OP = "executeWrite";
+// RPL-483: Jira comment tool. Advisory only (new scope in a comment → check whether a new ticket is needed), never a block.
+const COMMENT_OP = "addOrEditJiraIssueComment";
 export const CREATE_SESSION_TOOL = "mcp__claude-code-remote__create_session";
 // RPL-166 11차: one dispatcher group for the PreToolUse hook. The last alternative is the generic createJiraIssue matcher the
 // field guard needs for any MCP server (jira-create-field-guard.mjs); it was a second group before, so the hook ran twice.
 // Must equal the PreToolUse matcher in claude/settings.json and the claude.jira-tracking-guard spec in
 // scripts/merge-runtime-hooks.mjs (the merge compares strings exactly). scripts/test-jira-tracking-guard.mjs enforces this.
-export const PRE_TOOL_USE_MATCHER = `^(Bash|${CREATE_SESSION_TOOL}|${ATLASSIAN_SERVER}(${CREATE_JIRA_OP}|${EXECUTE_WRITE_OP})|mcp__.+__${CREATE_JIRA_OP})$`;
+export const PRE_TOOL_USE_MATCHER = `^(Bash|${CREATE_SESSION_TOOL}|${ATLASSIAN_SERVER}(${CREATE_JIRA_OP}|${EXECUTE_WRITE_OP}|${COMMENT_OP})|mcp__.+__${CREATE_JIRA_OP})$`;
 const CREATE_JIRA_RE = new RegExp(`^${ATLASSIAN_SERVER}${CREATE_JIRA_OP}$`, "u");
 const EXECUTE_WRITE_RE = new RegExp(`^${ATLASSIAN_SERVER}${EXECUTE_WRITE_OP}$`, "u");
+const COMMENT_RE = new RegExp(`^${ATLASSIAN_SERVER}${COMMENT_OP}$`, "u");
 export const isJiraCreateTool = toolName => CREATE_JIRA_RE.test(String(toolName ?? ""));
 export const isAtlassianExecuteWriteTool = toolName => EXECUTE_WRITE_RE.test(String(toolName ?? ""));
+export const isJiraCommentTool = toolName => COMMENT_RE.test(String(toolName ?? ""));
 
 // RPL-329: a key number starts at 1 (RPL-0 is not a ticket).
 const RPL_KEY = /\bRPL-[1-9][0-9]*\b/giu;
@@ -896,6 +900,24 @@ function cloudPrCreateDenial(target) {
   return null;
 }
 
+// RPL-483 (Owner rule 2026-12-10): new scope, a new feature or a follow-up is a new ticket. An existing ticket's comment is for
+// progress and decision records. So a comment that states scope (범위 / 완료 조건 / 구현 계획 as a label line) gets one advisory
+// line. Advisory only: it never denies, and it cannot tell a real new scope from a progress note that repeats the label.
+const NEW_SCOPE_LABEL = /^\s*(?:#{1,6}\s*|[-*]\s*|\*\*)?\s*(?:새\s*|신규\s*)?(?:범위|완료 조건|구현 계획|scope|acceptance criteria|implementation plan)\s*(?:\*\*)?\s*(?:[:：]|$)/imu;
+function commentTexts(value, out = []) {
+  if (typeof value === "string") out.push(value);
+  else if (Array.isArray(value)) value.forEach(item => commentTexts(item, out));
+  else if (value && typeof value === "object") Object.values(value).forEach(item => commentTexts(item, out));
+  return out;
+}
+function jiraCommentAdvisory(input) {
+  // Every string leaf is read (body field names differ by connector version). Leaves are matched one by one, so `^` is a line start.
+  if (!commentTexts(input).some(text => NEW_SCOPE_LABEL.test(text))) return null;
+  return {
+    systemMessage: "[HARNESS:jira-comment] 새 범위·완료 조건·구현 계획이 보입니다 (RPL-483). 새 티켓이 필요한지 확인하세요. 기존 티켓 코멘트는 경과·결정 기록용이며, 이 안내는 차단이 아닙니다.",
+  };
+}
+
 export function evaluatePreToolUse(event, options = {}) {
   const toolName = event?.tool_name;
   const input = event?.tool_input && typeof event.tool_input === "object" ? event.tool_input : {};
@@ -907,6 +929,8 @@ export function evaluatePreToolUse(event, options = {}) {
   if (isAtlassianExecuteWriteTool(toolName) && input.name === "createJiraIssue") {
     return evaluateJiraCreateArgs(input.inputs);
   }
+  if (isJiraCommentTool(toolName)) return jiraCommentAdvisory(input);
+  if (isAtlassianExecuteWriteTool(toolName) && input.name === COMMENT_OP) return jiraCommentAdvisory(input.inputs);
 
   if (toolName === CREATE_SESSION_TOOL) {
     const keys = findRplKeys(JSON.stringify(input));
