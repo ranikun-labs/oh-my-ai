@@ -1744,6 +1744,28 @@ check("FX-MP-088 RPL-475 (9) re-install with the same approved SHA is idempotent
   assert.equal(fs.existsSync(path.join(iso.dir, "model-policy.v1.json")), false, "no archive on a no-op");
 });
 
+check("FX-MP-089 RPL-475 (3): approved SHA from policy-source.json, then trust-source re-run (drops approved_sha), then install -> INSTALL_SHA_MISSING; installed policy kept", () => {
+  const fx = policyRepoFixture("rpl475-retrust", jsonText(basePolicy({ policy_version: "v1", previous_version: null })));
+  const sha = tipOf(fx);
+  const iso = installIso("rpl475-retrust", { source: null });
+  trustSource(iso.env, { remoteUrl: FX_URL, branch: "dev", isTTY: true, confirm: () => true });
+  writePolicySource(iso, { approved_sha: sha });
+  const first = installCli(fx, iso.env, { approvedSha: null });
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  assert.equal(first.json.code, "INSTALLED");
+  assert.equal(first.json.approved_sha_via, "file");
+  const before = fs.readFileSync(iso.defaultFile, "utf8");
+
+  assert.equal(trustSource(iso.env, { remoteUrl: FX_URL, branch: "dev", isTTY: true, confirm: () => true }).code, "TRUSTED");
+  const after = JSON.parse(fs.readFileSync(path.join(iso.dir, POLICY_SOURCE_NAME), "utf8"));
+  assert.equal(after.approved_sha, undefined, "trust-source must drop approved_sha");
+
+  const r = installCli(fx, iso.env, { approvedSha: null });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(r.json.code, "INSTALL_SHA_MISSING", JSON.stringify(r.json));
+  assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), before, "installed policy must be kept");
+});
+
 let passed = 0;
 const failures = [];
 for (const { name, fn } of cases) {

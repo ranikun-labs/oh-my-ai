@@ -298,7 +298,11 @@ Tests: FX-MP-032 to FX-MP-053 in `scripts/test-model-policy.mjs` (fixture git re
 2. Set `OH_MY_AI_POLICY_APPROVED_SHA=<sha>` in the cloud environment settings, or write `"approved_sha": "<sha>"` into `policy-source.json` in the config directory.
 3. Start a new cloud session. The install succeeds only if the trusted tip equals that SHA.
 
-**Policy release procedure:** every policy change needs a new approved SHA. After the policy change is merged to the trusted branch, the Owner updates the value (steps 1 and 2 above) before the next session starts. Until then, sessions keep the previously installed policy and print `INSTALL_SHA_MISMATCH`. The cost is one manual step per policy release. The benefit is that an unreviewed commit on the trusted branch never installs.
+**Policy release procedure:** every policy change needs a new approved SHA. Cloud sessions start in a fresh container, so there is no previously installed copy to fall back on. Until the Owner sets `OH_MY_AI_POLICY_APPROVED_SHA` (or `approved_sha`), the install is refused with `INSTALL_SHA_MISSING`, the active policy is missing, and the guard denies execution with `POLICY_MISSING`. This is fail-closed by design.
+
+**Owner action before merge (first setup):** set `OH_MY_AI_POLICY_APPROVED_SHA` to the full SHA of the trusted-branch commit that carries the approved policy, before the first cloud session that needs the policy.
+
+**Owner action per later policy change:** after the policy change is merged to the trusted branch, the Owner updates the value (steps 1 and 2 above) before the next session starts. A session that still has a stale value prints `INSTALL_SHA_MISMATCH`. The cost is one manual step per policy release. The benefit is that an unreviewed commit on the trusted branch never installs.
 - `model-policy.mjs trust-source` rewrites `policy-source.json` with only `remote_url` and `branch`, so it drops `approved_sha`. After any `trust-source`, set the SHA again. A missing SHA fails closed.
 
 **Output (install and runtime are reported separately):**
@@ -307,7 +311,16 @@ Tests: FX-MP-032 to FX-MP-053 in `scripts/test-model-policy.mjs` (fixture git re
 - `runtime.active` is `true` only when the active policy is `VALID` and `ACTIVE` and the installed capabilities are `valid`. `runtime.policy_status` and `runtime.capabilities_state` (`absent`, `valid`, `invalid`) give the reasons. A successful install with `runtime.active: false` is installed but not ACTIVE: `check` denies with `RUNTIME_UNSUPPORTED` until capabilities are present.
 - No policy value (approver, evaluation data, private paths) is printed.
 
-**Limit (not enforceable by the runtime).** Any process that can change the environment of the session, or write `~/.config/oh-my-ai/` (or `XDG_CONFIG_HOME`), can set the approved SHA to the trusted tip or write the active policy directly. This includes the agent itself, through a shell command in the same container. The runtime cannot block this, because the approval input and the environment live on the same machine. Mitigation sits outside this runtime: the Owner's environment settings are the approval channel, and a cloud container that starts fresh each session limits how long a forged value survives. Do not rely on this gate against a local attacker with write access to the runtime.
+**Limit (not enforceable by the runtime).** Any process that can change the environment of the session, or write `~/.config/oh-my-ai/` (or `XDG_CONFIG_HOME`), can set the approved SHA to the trusted tip or write the active policy directly. This includes the agent itself, through a shell command in the same container. The runtime cannot block this, because the approval input and the environment live on the same machine.
+
+Paths through which a repository file can deliver these values (checked by reading the files; not executed against the runtime):
+- The `env` block of `.claude/settings.json`. The file has no `env` key today. Adding one is not a protected-path change.
+- `Makefile`. The Cloud session target runs `scripts/cloud-setup-model-policy.sh`, which reads the environment and the config directory.
+- `setup.sh` and `install-shared`, which reach the Makefile target above.
+
+A change that sets an `OH_MY_AI_POLICY_*` value, or writes the policy source or the active policy file, from a repository file weakens this gate. It requires Owner confirmation. The protected-path list does not cover these files yet. That decision waits for the Owner.
+
+Mitigation sits outside this runtime: the Owner's environment settings are the approval channel, and a cloud container that starts fresh each session limits how long a forged value survives. Do not rely on this gate against a local attacker with write access to the runtime.
 
 ## Runtime capabilities source (RPL-395)
 
