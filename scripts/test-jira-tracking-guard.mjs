@@ -494,6 +494,32 @@ for (const [label, text] of [["settings.json", JSON.stringify(settings)], ["merg
   assert.ok(!/fc35cd8f-3a25-4341-b9aa-6de968784e9f/u.test(text), `${label} must not hardcode a connector UUID`);
 }
 
+// RPL-483 review: an install made before the comment matcher has the legacy PreToolUse group. Upgrading must replace that
+// wrapper hook, not add a second one (the guard would otherwise run twice per tool call).
+{
+  const LEGACY_MATCHER = "^(Bash|mcp__claude-code-remote__create_session|mcp__.*[Aa]tlassian.*__(createJiraIssue|executeWrite)|mcp__.+__createJiraIssue)$";
+  const currentGroup = settings.hooks.PreToolUse.find(group => group.matcher === PRE_TOOL_USE_MATCHER);
+  assert.equal(currentGroup.hooks.length, 1, "jira guard group holds one wrapper hook");
+  const wrapperCommand = currentGroup.hooks[0].command;
+  const legacy = structuredClone(settings);
+  legacy.hooks.PreToolUse = legacy.hooks.PreToolUse.map(group => (group.matcher === PRE_TOOL_USE_MATCHER ? { ...group, matcher: LEGACY_MATCHER } : group));
+  const dir = mkdtempSync(path.join(os.tmpdir(), "rpl483-merge-"));
+  const target = path.join(dir, "settings.json");
+  writeFileSync(target, `${JSON.stringify(legacy, null, 2)}\n`);
+  const runMerge = mode => spawnSync(process.execPath, [path.join(root, "scripts/merge-runtime-hooks.mjs"), "--mode", mode, "--runtime", "claude", "--source", path.join(root, "claude/settings.json"), "--target", target], { encoding: "utf8" }).stdout.trim();
+  // Scoped to the jira guard's matcher group: the other PreToolUse groups run the same wrapper command for their own guards.
+  const wrapperCount = () => JSON.parse(readFileSync(target, "utf8")).hooks.PreToolUse
+    .filter(group => group.matcher === PRE_TOOL_USE_MATCHER)
+    .reduce((count, group) => count + group.hooks.filter(hook => hook.command === wrapperCommand).length, 0);
+  assert.equal(runMerge("check"), "incomplete", "legacy matcher install is not ready");
+  assert.equal(runMerge("merge"), "updated", "legacy matcher install is upgraded");
+  assert.equal(wrapperCount(), 1, "upgrade leaves exactly one jira guard wrapper (no double run)");
+  assert.ok(!JSON.parse(readFileSync(target, "utf8")).hooks.PreToolUse.some(group => group.matcher === LEGACY_MATCHER), "legacy group is removed");
+  assert.equal(runMerge("check"), "ready", "upgraded install is ready");
+  assert.equal(runMerge("merge"), "ready", "second merge is a no-op");
+  assert.equal(wrapperCount(), 1, "second merge keeps one wrapper");
+}
+
 // Parser: the lexer/analyzer returns the action it would run, and never analyses single-quoted text.
 assert.deepEqual(guardedActions("git -C . push"), ["git push"]);
 assert.deepEqual(guardedActions("echo git push"), []);
