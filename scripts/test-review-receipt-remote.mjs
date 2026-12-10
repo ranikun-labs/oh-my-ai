@@ -34,7 +34,8 @@ const rc = (o = {}) => {
     verdict: "MERGE_READY",
     grade: "gate",
     reviewer_provider: "claude",
-    reviewer_model: "fake-reviewer-m1",
+    // RPL-401 D2: 서버는 gate·standard 관측 영수증을 공개 legacy 서열로 대조한다. 그래서 픽스처 모델은 legacy 서열의 공개 이름(opus)이다.
+    reviewer_model: "opus",
     reviewer_effort: "high",
     round: 1,
     findings: { blocker: 0, major: 0, minor: 0 },
@@ -195,13 +196,15 @@ t("모호한 입력: 마커가 한 코멘트에 두 번 있으면 invalid", () =
 t("기존 checkReceipt 기본 동작 불변: 옵션 없으면 검수자 등급 판정이 그대로 실행된다", () => {
   // 가짜 모델 이름은 legacy 서열에 없으므로 기본 판정은 insufficient 여야 한다.
   const expect = { repo: REPO, pr: PR, sha: H1 };
-  const receipt = rc({ grade: "gate" });
+  const receipt = rc({ grade: "gate", reviewer_model: "fake-reviewer-m1" });
   assert.equal(checkReceipt(receipt, expect, policy).reason, RECEIPT_REASON.insufficient);
   assert.equal(checkReceipt(receipt, expect, policy, null, null, {}).reason, RECEIPT_REASON.insufficient);
   // 문자열 "true" 등 엄격하지 않은 값으로는 생략이 켜지지 않는다.
   assert.equal(checkReceipt(receipt, expect, policy, null, null, { skipReviewerPolicy: "true" }).reason, RECEIPT_REASON.insufficient);
-  // 명시적으로 켰을 때만 검수자 등급 판정이 생략되고, 나머지 규칙은 그대로다.
-  assert.equal(checkReceipt(receipt, expect, policy, null, null, { skipReviewerPolicy: true }).ok, true);
+  // RPL-401 D2: 서버 옵션은 gate 관측 영수증의 모델 서열 대조를 유지한다. 가짜 모델은 서버에서도 거부한다(fail-closed).
+  assert.equal(checkReceipt(receipt, expect, policy, null, null, { skipReviewerPolicy: true }).reason, RECEIPT_REASON.insufficient);
+  // legacy 서열의 공개 모델(opus, effort high)이면 서버 옵션에서도 통과하고, 나머지 규칙은 그대로다.
+  assert.equal(checkReceipt(rc({ grade: "gate" }), expect, policy, null, null, { skipReviewerPolicy: true }).ok, true);
   assert.equal(
     checkReceipt(rc({ findings: { blocker: 1, major: 0, minor: 0 } }), expect, policy, null, null, { skipReviewerPolicy: true }).reason,
     RECEIPT_REASON.rejected,
