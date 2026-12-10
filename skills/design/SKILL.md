@@ -119,18 +119,20 @@ metadata:
 - `references/media.md`: 미디어·영상 작업
 - `references/pilot-io.md`: Finance 그래픽 시범(RPL-445) 입출력 계약. 시범 작업일 때만 읽는다.
 - `references/tools.md`: 도구 가용성과 대체 경로. 외부 도구를 쓰기 전에만 읽는다.
-- `references/case-index.md`: 화면 종류로 관련 사례를 찾을 때
+- `references/case-index.md`: design-system 사례를 조회하는 방법(정본 HEAD 확인 → `docs/cases/README.md`)을 볼 때
 - `references/exploration-log.md`, `references/verdict-format.md`, `references/evidence.md`: 산출물을 쓸 때만
 
 ## 8. 사례 연동 (design-system `docs/cases/README.md`)
 
 - 사례 목록은 참고용이며 규칙이 아니다. 규범과 계약의 정본은 §1 경로가 맡는다.
-- 시작 시: 해당 제품·주제의 사례만 조회한다. 목록 전체를 읽지 않는다. 화면 종류로 `references/case-index.md`를 먼저 본다.
+- 시작 시: 작업 시점의 design-system 최신 HEAD를 확인해 전체 SHA를 기록한 뒤, 해당 제품·주제의 사례만 `docs/cases/README.md`에서 조회한다. 목록 전체를 읽지 않는다. 조회 절차는 `references/case-index.md`를 먼저 본다.
+- 정본 접근 또는 HEAD 확인이 실패하면 사례 조회 결과는 `UNKNOWN`이다. "사례 없음"으로 판정하지 않는다.
 - 작업 중: 공통으로 쓸 만한 후보는 작업 기록에만 적는다. 이 단계에서 사례나 패턴을 만들지 않는다.
-- 종료 시(Main 1회): 승격 여부를 한 번만 판단한다.
+- 종료 시(Main 1회): 재사용 후보인지 한 번만 판단한다. 제품 개발과 design-system 자체 개선 모두에서 이 판단을 쓴다.
   - 같은 주제 사례가 있으면 보강안을 제안한다.
   - 없으면 신규 사례를 제안한다.
-  - 패턴 확정과 규칙·계약 변경은 Owner 승인을 받는다.
+  - 비규범 사례 등록·보강은 제안·기록까지만 한다.
+  - 필수 규범, Pattern 확정, 토큰, Gate 변경은 Owner 승인을 받는다.
 - `docs/patterns/`는 첫 패턴이 확정될 때만 만든다.
 - 사례 기록은 design-system 저장소에 직접 쓰지 않는다(§9 경계). 승인된 제안만 별도 작업으로 반영한다.
 
