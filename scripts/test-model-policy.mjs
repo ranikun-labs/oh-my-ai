@@ -1766,6 +1766,36 @@ check("FX-MP-089 RPL-475 (3): approved SHA from policy-source.json, then trust-s
   assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), before, "installed policy must be kept");
 });
 
+check("FX-MP-090 RPL-475 impact: an unrelated commit (policy unchanged) on the trusted branch moves the tip; install is INSTALL_SHA_MISMATCH and the installed policy is kept", () => {
+  const fx = policyRepoFixture("rpl475-unrelated", jsonText(basePolicy({ policy_version: "v1", previous_version: null })));
+  const approved = tipOf(fx);
+  const iso = installIso("rpl475-unrelated");
+  assert.equal(installCli(fx, iso.env, { approvedSha: approved }).json.code, "INSTALLED");
+  const before = fs.readFileSync(iso.defaultFile, "utf8");
+  pushRemoteVersion(fx, "# unrelated change\n", "docs/unrelated.md");
+  git(fx.repo, ["merge", "-q", "--ff-only", "origin/dev"]);
+  const r = installCli(fx, iso.env, { approvedSha: approved });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(r.json.code, "INSTALL_SHA_MISMATCH", JSON.stringify(r.json));
+  assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), before, "installed policy must be kept");
+  // Owner updates the SHA to the new tip: install of the same policy is ALREADY_INSTALLED.
+  const again = installCli(fx, iso.env, { approvedSha: tipOf(fx) });
+  assert.equal(again.json.code, "ALREADY_INSTALLED", JSON.stringify(again.json));
+});
+
+check("FX-MP-091 RPL-475 auto-update and repo-delivered paths: install-shared runs the policy install only with CLAUDE_CODE_REMOTE=true; the background auto-update passes its env unchanged; no repo file sets the approved SHA or trusted source", () => {
+  const makefile = fs.readFileSync(path.join(root, "Makefile"), "utf8");
+  assert.match(makefile, /install-shared: instructions\n\t\.\/setup\.sh --install-shared/, "Makefile install-shared must call setup.sh");
+  assert.match(makefile, /if \[ "\$\$CLAUDE_CODE_REMOTE" = "true" \]; then \.\/scripts\/cloud-setup-model-policy\.sh/, "cloud policy install must stay behind the CLAUDE_CODE_REMOTE guard");
+  const auto = fs.readFileSync(path.join(root, "scripts", "lib", "session-start-auto-update.mjs"), "utf8");
+  assert.match(auto, /const childEnv = \{ \.\.\.env \};/, "background install must inherit the session env");
+  assert.match(auto, /make "\$step"/, "background install must run make <step>");
+  for (const rel of ["Makefile", "setup.sh", ".claude/settings.json"]) {
+    const text = fs.readFileSync(path.join(root, rel), "utf8");
+    assert.doesNotMatch(text, /OH_MY_AI_POLICY_(APPROVED_SHA|TRUSTED_SOURCE)/, `${rel} must not set the approval inputs`);
+  }
+});
+
 let passed = 0;
 const failures = [];
 for (const { name, fn } of cases) {
