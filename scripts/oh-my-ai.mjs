@@ -28,6 +28,7 @@ import { runUsageCommand } from "./lib/claude-session-usage.mjs";
 import { buildPreloadBlock, loadContextConfig } from "./lib/oh-my-ai-context.mjs";
 import { evaluateApprovalLevelGuard } from "./lib/approval-level-guard.mjs";
 import { evaluateMergeReceiptGuard } from "./lib/review-receipt-merge-guard.mjs";
+import { evaluatePushGuard } from "./lib/push-guard.mjs";
 import { ciWatchNotice } from "./lib/ci-watch-notice.mjs";
 import { clearOwnerDecisions, decisionQueuePostToolUse, formatDecisionNotice, pendingOwnerDecisions } from "./lib/owner-decision-queue.mjs";
 import { JIRA_GUARD_FAILURE_ERROR_CODE, jiraPostToolUseFields, jiraPreToolUsePayload } from "./lib/jira-tracking-guard.mjs";
@@ -253,6 +254,24 @@ function runHook(args) {
       }
     } catch {
       // advisory 가드는 실패해도 도구 호출을 막지 않는다.
+    }
+    // RPL-500: 보호 브랜치(master·main) push 차단을 전역 훅에도 건다. 프로젝트 settings 등록이 없는 저장소에서도 적용된다.
+    // 판정 자체의 예외는 fail-closed(deny + 사유). 입력 JSON 파싱 실패는 push-guard-hook.mjs와 같이 판정 대상이 없어 통과시킨다.
+    let pushDeny = null;
+    try {
+      pushDeny = evaluatePushGuard(parseHookEvent(input));
+    } catch (error) {
+      pushDeny = {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason: `push 가드 내부 오류로 차단합니다: ${String(error?.message ?? error).slice(0, 80)} (RPL-185)`,
+        },
+      };
+    }
+    if (pushDeny) {
+      process.stdout.write(`${JSON.stringify(pushDeny)}\n`);
+      process.exit(0);
     }
     // Jira guard decides first; when it emits a decision, skip the Tech Hive gate so only one JSON answer is written.
     if (runJiraTrackingPreToolUse(input)) process.exit(0);
