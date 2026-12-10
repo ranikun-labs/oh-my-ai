@@ -26,14 +26,22 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
   const keyOf = (Key) => JSON.stringify(Object.keys(Key).sort().map((k) => [k, Key[k]]));
   const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
 
-  function evalCondition(expr, item, names) {
+  // 지원: attribute_exists(#x), attribute_not_exists(#x), #x = :v (AND 로 잇는다). 그 밖은 던진다.
+  function evalCondition(expr, item, names, values = {}) {
     if (!expr) return true;
     return expr.split(/\s+AND\s+/).every((part) => {
       const m = part.match(/^(attribute_exists|attribute_not_exists)\((#\w+)\)$/);
-      if (!m) throw new Error(`fake-dynamo: 지원하지 않는 조건식 ${part}`);
-      const attr = names[m[2]];
-      const exists = item !== undefined && item[attr] !== undefined;
-      return m[1] === "attribute_exists" ? exists : !exists;
+      if (m) {
+        const attr = names[m[2]];
+        const exists = item !== undefined && item[attr] !== undefined;
+        return m[1] === "attribute_exists" ? exists : !exists;
+      }
+      const eq = part.match(/^(#\w+) = (:\w+)$/);
+      if (eq) {
+        const attr = names[eq[1]];
+        return item !== undefined && item[attr] !== undefined && item[attr] === values[eq[2]];
+      }
+      throw new Error(`fake-dynamo: 지원하지 않는 조건식 ${part}`);
     });
   }
 
@@ -86,7 +94,7 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
       if (command instanceof PutCommand) {
         const t = table(input.TableName);
         const k = keyOf({ pk: input.Item.pk });
-        if (input.ConditionExpression && !evalCondition(input.ConditionExpression, t.get(k)?.item, input.ExpressionAttributeNames ?? {})) {
+        if (input.ConditionExpression && !evalCondition(input.ConditionExpression, t.get(k)?.item, input.ExpressionAttributeNames ?? {}, input.ExpressionAttributeValues ?? {})) {
           throw conditionalFail("The conditional request failed");
         }
         stamp(t, k, input.Item);
@@ -97,12 +105,17 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
         const k = keyOf(input.Key);
         const existing = t.get(k)?.item;
         const names = input.ExpressionAttributeNames ?? {};
-        if (!evalCondition(input.ConditionExpression, existing, names)) throw conditionalFail("The conditional request failed");
+        if (!evalCondition(input.ConditionExpression, existing, names, input.ExpressionAttributeValues ?? {})) throw conditionalFail("The conditional request failed");
         stamp(t, k, applyUpdate(t, input, existing));
         return {};
       }
       if (command instanceof DeleteCommand) {
-        table(input.TableName).delete(keyOf(input.Key));
+        const dt = table(input.TableName);
+        const dk = keyOf(input.Key);
+        if (!evalCondition(input.ConditionExpression, dt.get(dk)?.item, input.ExpressionAttributeNames ?? {}, input.ExpressionAttributeValues ?? {})) {
+          throw conditionalFail("The conditional request failed");
+        }
+        dt.delete(dk);
         return {};
       }
       if (command instanceof QueryCommand) {
@@ -177,7 +190,7 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
           const t = table(spec.TableName);
           const key = op.Put ? keyOf({ pk: op.Put.Item.pk }) : keyOf(spec.Key);
           const existing = t.get(key)?.item;
-          const ok = evalCondition(spec.ConditionExpression, existing, spec.ExpressionAttributeNames ?? {});
+          const ok = evalCondition(spec.ConditionExpression, existing, spec.ExpressionAttributeNames ?? {}, spec.ExpressionAttributeValues ?? {});
           return ok ? { Code: "None" } : { Code: "ConditionalCheckFailed" };
         });
         if (reasons.some((r) => r.Code !== "None")) {

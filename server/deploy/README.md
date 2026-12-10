@@ -154,4 +154,13 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
 - 구조화 로그(한 줄 JSON):
   - `revoke_retry_run`: `processed`, `deferred`, `stuck`, `alarmFailed`, `done`, `absent`, `failed`, `throttled`, `candidates`, `pages`, `stoppedBy`
   - `revoke_retry_stuck`: 시도 5회 이상, 표식당 1회. `grantIdHash`만 남긴다.
-- CICD가 만들 지표 이름(제안): 로그 메트릭 필터 `revoke_retry_stuck` 발생 수, Lambda `Errors`, `Invocations`(0이 N시간 지속 시 알람).
+- 경보 지표(제안):
+  - 주 경보: `revoke_retry_run` 로그의 `stuck > 0`. 실행마다 다시 계산되므로 경보 기록이나 해제가 실패해도 영구히 빠지지 않는다.
+  - 보조 지표: 로그 메트릭 필터 `revoke_retry_stuck` 발생 수(표식당 1회). 경보 기록이 실패하면 빠질 수 있어 보조로만 쓴다.
+  - Lambda `Errors` 알람, `Invocations` 0 알람(N시간 지속, N은 CICD에서 정한다).
+- 운영 전제:
+  - 쓰기 제한은 요청 건수 기준이며, 항목 1KB 이하를 가정한다. DEV에서 실측한다.
+  - 20초와 쓰기 제한은 실행 한 번 안에서만 지키는 상한이다. 여러 실행이 겹치면 합산은 넘을 수 있다.
+  - Lambda timeout은 20초보다 넉넉하게 잡는다(CICD에서 정한다).
+  - 예약 실행 경로의 비동기 재시도는 0회로 설정한다(CICD가 적용한다).
+- 인프라 적용 전 확인: `retryPending`이 없는 기존 표식이 0건인지 확인한다. 0건이 아니면 Owner 승인을 받아 일회성 변환을 한 뒤 색인을 적용한다.

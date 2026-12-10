@@ -58,6 +58,8 @@ export function withRevokeRetryScheduler(httpHandler, { runDrain }) {
 export function createWriteGate({ perSecond, nowMs, sleep, deadlineMs }) {
   const recent = [];
   return async function writeGate() {
+    // 마감 시각에 이미 도달했으면 기다릴 것도 없이 멈춘다(맨 앞 검사).
+    if (nowMs() >= deadlineMs) throw new RunBudgetExceeded("실행 마감 시각이 지났다");
     for (;;) {
       const t = nowMs();
       while (recent.length > 0 && t - recent[0] >= 1000) recent.shift();
@@ -103,7 +105,7 @@ export async function runRevokeRetryScheduled({
   const deadlineMs = nowMs() + lim.deadlineMs;
   const summary = {
     pages: 0, candidates: 0, processed: 0, deferred: 0, done: 0, absent: 0, failed: 0,
-    stuck: 0, alarmFailed: 0, throttled: 0, stoppedBy: null,
+    stuck: 0, alarmFailed: 0, throttled: 0, raced: 0, stoppedBy: null,
   };
 
   try {
@@ -159,6 +161,7 @@ export async function runRevokeRetryScheduled({
         summary.alarmFailed += s.alarmFailed;
         summary.deferred += s.deferred;
         summary.throttled += s.throttled;
+        summary.raced += s.raced;
         if (s.throttled > 0) {
           // 스로틀이 나면 이 실행은 여기서 멈추고 남은 후보는 다음 실행으로 미룬다.
           summary.stoppedBy = "throttle";
@@ -194,6 +197,7 @@ export async function runRevokeRetryScheduled({
         absent: summary.absent,
         failed: summary.failed,
         throttled: summary.throttled,
+        raced: summary.raced,
         candidates: summary.candidates,
         pages: summary.pages,
         stoppedBy: summary.stoppedBy,

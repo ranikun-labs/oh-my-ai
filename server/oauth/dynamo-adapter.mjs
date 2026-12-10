@@ -47,8 +47,9 @@ export class RunBudgetExceeded extends Error {
     this.name = "RunBudgetExceeded";
   }
 }
-const WRITE_COMMAND_NAMES = new Set(["PutCommand", "UpdateCommand", "DeleteCommand", "TransactWriteCommand"]);
-const isWriteCommand = (command) => WRITE_COMMAND_NAMES.has(command?.constructor?.name);
+const WRITE_COMMAND_KEYS = ["PutCommand", "UpdateCommand", "DeleteCommand", "TransactWriteCommand"];
+// 쓰기 판별은 주입받은 명령 클래스와 instanceof 로 한다. 클래스 이름 문자열에는 기대지 않는다.
+const isWriteCommand = (commands, command) => WRITE_COMMAND_KEYS.some((k) => typeof commands?.[k] === "function" && command instanceof commands[k]);
 // 스로틀성 오류(어댑터가 StorageUnavailableError로 감싼 것 포함)인지 본다.
 const isThrottleLike = (err) => err instanceof StorageUnavailableError || isThrottle(err?.name) || isThrottle(err?.cause?.name);
 export const revokeRetryPk = (grantId) => `RevokeRetry#${grantId}`;
@@ -183,7 +184,7 @@ class DynamoAdapter {
 
   // 모든 저장소 명령은 여기를 지난다. 스로틀은 503용 오류로 바꾼다. 다른 오류는 그대로 던진다.
   async send(command) {
-    if (this.writeGate && isWriteCommand(command)) await this.writeGate();
+    if (this.writeGate && isWriteCommand(this.c, command)) await this.writeGate();
     try {
       return await this.client.send(command);
     } catch (err) {
@@ -620,7 +621,8 @@ export async function drainRevokeRetries({
   });
   // stuck: 이번 drain에서 시도 횟수가 stuckAttempts 이상인 표식 수. 포기하지 않고 계속 처리 대상으로 둔다.
   // throttled: 스로틀로 실패한 후보 수. 호출자(예약 실행)는 이 값이 나오면 남은 후보를 다음 실행으로 미룬다.
-  const summary = { examined: 0, done: 0, absent: 0, deferred: 0, failed: 0, stuck: 0, alarmFailed: 0, throttled: 0 };
+  // raced: 삭제 직전에 표식이 바뀌어 지우지 않은 수. 다음 실행이 다시 판정한다.
+  const summary = { examined: 0, done: 0, absent: 0, deferred: 0, failed: 0, stuck: 0, alarmFailed: 0, throttled: 0, raced: 0 };
 
   for (const grantId of [...new Set(grantIds)].slice(0, limit)) {
     summary.examined += 1;
@@ -656,9 +658,26 @@ export async function drainRevokeRetries({
       }
       // 4) 토큰 정리(grantId-index 질의 후 삭제). 실패하면 던진다.
       await adapter.cleanupGrantTokens(grantId);
-      // 5) 표식 삭제.
-      await adapter.send(new commands.DeleteCommand({ TableName: tableName, Key: { pk } }));
-      summary.done += 1;
+      // 5) 표식 삭제. 처음 읽은 시도 횟수·다음 시각이 그대로일 때만 지운다.
+      //    그 사이 요청 경로가 표식을 갱신했다면 지우지 않고 다음 실행에 넘긴다(raced).
+      const dNames = { "#pk": "pk", "#a": "attempts", "#nx": "nextAt" };
+      const dVals = {};
+      const dConds = ["attribute_exists(#pk)"];
+      if (Number.isInteger(marker.attempts)) { dVals[":a"] = marker.attempts; dConds.push("#a = :a"); } else { dConds.push("attribute_not_exists(#a)"); }
+      if (typeof marker.nextAt === "number") { dVals[":nx"] = marker.nextAt; dConds.push("#nx = :nx"); } else { dConds.push("attribute_not_exists(#nx)"); }
+      try {
+        await adapter.send(new commands.DeleteCommand({
+          TableName: tableName,
+          Key: { pk },
+          ConditionExpression: dConds.join(" AND "),
+          ExpressionAttributeNames: dNames,
+          ...(Object.keys(dVals).length > 0 ? { ExpressionAttributeValues: dVals } : {}),
+        }));
+        summary.done += 1;
+      } catch (e3) {
+        if (e3?.name !== "ConditionalCheckFailedException") throw e3;
+        summary.raced += 1;
+      }
     } catch (err) {
       // 예산 초과는 실패가 아니다. 호출자가 다음 실행으로 미룬다. 표식은 건드리지 않은 상태로 남는다.
       if (err instanceof RunBudgetExceeded) throw err;
