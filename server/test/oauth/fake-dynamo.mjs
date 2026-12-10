@@ -58,6 +58,7 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
   const client = {
     calls: [],
     hook: null,
+    txConflictNext: 0,
     async send(command) {
       const name = command.constructor.name;
       const input = command.input;
@@ -103,6 +104,14 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
         return { Items: input.Limit ? items.slice(0, input.Limit) : items };
       }
       if (command instanceof TransactWriteCommand) {
+        // 장애 주입: 겹친 트랜잭션 충돌. 아무것도 쓰지 않고 TransactionConflict 사유로 취소한다.
+        if (client.txConflictNext > 0) {
+          client.txConflictNext -= 1;
+          const err = new Error("Transaction cancelled: conflict");
+          err.name = "TransactionCanceledException";
+          err.CancellationReasons = input.TransactItems.map(() => ({ Code: "TransactionConflict" }));
+          throw err;
+        }
         // 1) 모든 조건을 쓰기 전 상태로 검사한다. 하나라도 실패하면 아무것도 쓰지 않는다.
         const reasons = input.TransactItems.map((op) => {
           const spec = op.Put ?? op.Update ?? op.Delete ?? op.ConditionCheck;

@@ -402,4 +402,91 @@ describe("h. 진입점: loadProviderKeys를 거친 키만 Provider 설정으로 
   });
 });
 
+// ---------- 2차 검수 지적 (MAJOR-1, MINOR-2, MINOR-3, NOTE-2) ----------
+describe("MAJOR-1: 겹친 트랜잭션 충돌(TransactionConflict)도 소비 경쟁으로 처리한다", () => {
+  test("회전 트랜잭션이 TransactionConflict로 취소되면 invalid_grant이고 grant가 revoked다 (수정 전 FAIL: 500, grant 미폐기)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    ddb.client.txConflictNext = 1;
+    const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
+    ddb.client.txConflictNext = 0;
+    assert.equal(r1.status, 400, JSON.stringify(r1.body));
+    assert.equal(r1.body?.error, "invalid_grant");
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, true);
+    const v = verifyMod.createAccessVerifier({ store: env.readStore, resourceId: RESOURCE, requiredScope: "mcp:read", now });
+    assert.equal((await v(r0.body.access_token)).ok, false);
+  });
+
+  test("grant 폐기 확정 쓰기는 스로틀·충돌을 상한까지 재시도한 뒤 성공한다 (수정 전 FAIL: 재시도 없음)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    let failures = 2;
+    ddb.client.hook = async (name, input) => {
+      if (name === "UpdateCommand" && String(input.Key?.pk).startsWith("Grant#") && failures > 0) {
+        failures -= 1;
+        const err = new Error("throttled"); err.name = "ProvisionedThroughputExceededException"; throw err;
+      }
+    };
+    await env.adapterFor("Grant").revokeByGrantId(r0.grantId);
+    ddb.client.hook = null;
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, true);
+  });
+
+  test("재시도 상한을 넘기면 던진다(fail-closed, 수정 전에도 던짐)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    ddb.client.hook = async (name, input) => {
+      if (name === "UpdateCommand" && String(input.Key?.pk).startsWith("Grant#")) {
+        const err = new Error("conflict"); err.name = "TransactionConflictException"; throw err;
+      }
+    };
+    await assert.rejects(env.adapterFor("Grant").revokeByGrantId(r0.grantId));
+    ddb.client.hook = null;
+  });
+});
+
+describe("MINOR-2: 판정용 expiresAt과 정리용 ttl을 분리한다", () => {
+  test("RT의 ttl은 iiat + 90일 + 시계 오차 여유이고, 판정용 expiresAt은 그보다 늦지 않다 (수정 전 FAIL)", async () => {
+    const ddb = createFakeDynamo();
+    const factory = adapterMod.createDynamoAdapterFactory({ client: ddb.client, commands, tableName: TABLE, now, clockSkewSeconds: 3600 });
+    const iiat = now() - 80 * DAY;
+    ddb.rawPut(TABLE, { pk: "Grant#g-ttl", accountId: "a", clientId: CLIENT_ID, expiresAt: now() + 90 * DAY });
+    await factory("RefreshToken").upsert("rt-ttl-1", { jti: "rt-ttl-1", grantId: "g-ttl", iiat, accountId: "a", clientId: CLIENT_ID }, 90 * DAY);
+    const rec = ddb.rawGet(TABLE, { pk: `RefreshToken#${adapterMod.sha256Hex("rt-ttl-1")}` });
+    assert.equal(rec.ttl, iiat + 90 * DAY + 3600, "정리용 ttl");
+    assert.ok(rec.expiresAt <= iiat + 90 * DAY, "판정용 expiresAt");
+    assert.notEqual(rec.ttl, rec.expiresAt);
+  });
+});
+
+describe("MINOR-3: 폐기된 grant를 같은 id로 다시 쓰면 거부한다", () => {
+  test("revoked grant에 Grant upsert하면 invalid_grant이고 revoked가 유지된다 (수정 전 FAIL: 되살아남)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    const c = await mint(env);
+    await env.adapterFor("Grant").revokeByGrantId(c.grantId);
+    let threw = null;
+    try {
+      await env.adapterFor("Grant").upsert(c.grantId, { accountId: "acct-h", clientId: CLIENT_ID, grantId: c.grantId }, 90 * DAY);
+    } catch (e) { threw = e; }
+    assert.ok(threw instanceof providerErrors.InvalidGrant);
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${c.grantId}` })?.revoked, true);
+  });
+});
+
+describe("NOTE-2: 로더가 돌려주는 키 객체는 동결된다", () => {
+  test("loadProviderKeys 결과와 jwks는 Object.isFrozen이다 (수정 전 FAIL)", async () => {
+    const keys = await loadedKeys();
+    assert.ok(Object.isFrozen(keys), "키 객체");
+    assert.ok(Object.isFrozen(keys.jwks), "jwks");
+    assert.ok(Object.isFrozen(keys.cookieKeys), "쿠키 키 배열");
+  });
+});
+
 void verifyMod;

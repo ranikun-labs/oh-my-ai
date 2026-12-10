@@ -58,7 +58,10 @@ export class ConsumeConflictError extends errors.InvalidGrant {
   }
 }
 
-export function createDynamoAdapterFactory({ client, commands, tableName, now = () => Math.floor(Date.now() / 1000) }) {
+// O-2(시계 오차 허용값)는 계약 §16에서 아직 결정되지 않았다. 결정 전까지 0을 쓴다. 정리(TTL) 시점에만 영향을 준다.
+export const DEFAULT_CLOCK_SKEW_SECONDS = 0;
+
+export function createDynamoAdapterFactory({ client, commands, tableName, now = () => Math.floor(Date.now() / 1000), clockSkewSeconds = DEFAULT_CLOCK_SKEW_SECONDS }) {
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   for (const name of ["GetCommand", "PutCommand", "UpdateCommand", "DeleteCommand", "QueryCommand", "TransactWriteCommand"]) {
     if (typeof commands?.[name] !== "function") throw new Error(`DynamoDB 명령 주입이 없다: ${name}`);
@@ -66,15 +69,33 @@ export function createDynamoAdapterFactory({ client, commands, tableName, now = 
   if (typeof tableName !== "string" || tableName === "") throw new Error("테이블 이름 주입이 없다");
 
   return function adapterFor(model) {
-    return new DynamoAdapter({ model, client, commands, tableName, now });
+    return new DynamoAdapter({ model, client, commands, tableName, now, clockSkewSeconds });
   };
 }
 
 const grantPk = (grantId) => pkFor("Grant", grantId);
 
+const RETRYABLE = new Set(["TransactionConflictException", "ProvisionedThroughputExceededException", "ThrottlingException", "RequestLimitExceeded"]);
+export const REVOKE_MAX_ATTEMPTS = 3;
+
+// 폐기 확정 쓰기만 상한이 있는 재시도를 한다. 끝내 실패하면 마지막 오류를 그대로 던진다(fail-closed).
+async function withBoundedRetry(fn, attempts = REVOKE_MAX_ATTEMPTS) {
+  let last;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      last = err;
+      if (!RETRYABLE.has(err?.name)) throw err;
+    }
+  }
+  throw last;
+}
+
 class DynamoAdapter {
-  constructor({ model, client, commands, tableName, now }) {
+  constructor({ model, client, commands, tableName, now, clockSkewSeconds = DEFAULT_CLOCK_SKEW_SECONDS }) {
     this.model = model;
+    this.clockSkewSeconds = clockSkewSeconds;
     this.client = client;
     this.c = commands;
     this.tableName = tableName;
@@ -105,9 +126,12 @@ class DynamoAdapter {
       const remaining = Math.max(payload.iiat + REFRESH_ABSOLUTE_SECONDS - issuedAt, 0);
       ttl = ttl === undefined ? remaining : Math.min(ttl, remaining);
     }
-    if (ttl !== undefined) {
-      item.expiresAt = issuedAt + ttl;
-      item.ttl = item.expiresAt; // DynamoDB TTL은 정리용일 뿐 판정에 쓰지 않는다(§4.7).
+    if (ttl !== undefined) item.expiresAt = issuedAt + ttl; // 판정용(서버 시계). 검사는 이 값과 iat/iiat로 한다.
+    // DynamoDB TTL은 정리용이다. 판정에 쓰지 않는다(§4.7). 판정 만료보다 늦게만 지워지도록 시계 오차 여유를 더한다.
+    if (this.model === "RefreshToken" && typeof payload.iiat === "number") {
+      item.ttl = payload.iiat + REFRESH_ABSOLUTE_SECONDS + this.clockSkewSeconds;
+    } else if (item.expiresAt !== undefined) {
+      item.ttl = item.expiresAt + this.clockSkewSeconds;
     }
     return item;
   }
@@ -145,6 +169,22 @@ class DynamoAdapter {
       return;
     }
 
+    if (this.model === "Grant") {
+      // 폐기된 grant를 같은 id로 다시 쓰면 revoked 표시가 사라져 되살아난다. 조건부로 막는다(MINOR-3).
+      try {
+        await this.send(new this.c.PutCommand({
+          TableName: this.tableName,
+          Item: item,
+          ConditionExpression: "attribute_not_exists(#rv)",
+          ExpressionAttributeNames: { "#rv": "revoked" },
+        }));
+      } catch (err) {
+        if (err?.name === "ConditionalCheckFailedException") throw new errors.InvalidGrant({ detail: "폐기된 grant다" });
+        throw err;
+      }
+      return;
+    }
+
     await this.send(new this.c.PutCommand({ TableName: this.tableName, Item: item }));
   }
 
@@ -154,12 +194,13 @@ class DynamoAdapter {
     } catch (err) {
       if (err?.name !== "TransactionCanceledException") throw err;
       const reasons = err.CancellationReasons ?? [];
-      if (consumeIndex >= 0 && reasons[consumeIndex]?.Code === "ConditionalCheckFailed") {
-        // 소비 경쟁에서 짐: grant를 폐기하고 invalid_grant(§4.3 6단계).
+      // 소비 항목의 사유가 None이 아니면 모두 소비 경쟁이다. TransactionConflict(겹친 트랜잭션)도 포함한다(MAJOR-1).
+      if (consumeIndex >= 0 && reasons[consumeIndex] && reasons[consumeIndex].Code !== "None") {
+        // 소비 경쟁에서 짐: grant를 폐기하고 invalid_grant(§4.3 6단계). 폐기가 확정되지 않으면 throw(fail-closed).
         await this.revokeGrantRecord(grantId);
         throw new ConsumeConflictError();
       }
-      if (reasons[grantCheckIndex]?.Code === "ConditionalCheckFailed") {
+      if (reasons[grantCheckIndex] && reasons[grantCheckIndex].Code !== "None") {
         throw new errors.InvalidGrant({ detail: "폐기된 grant다" });
       }
       throw err;
@@ -222,14 +263,14 @@ class DynamoAdapter {
    */
   async revokeGrantRecord(grantId) {
     try {
-      await this.send(new this.c.UpdateCommand({
+      await withBoundedRetry(() => this.send(new this.c.UpdateCommand({
         TableName: this.tableName,
         Key: { pk: grantPk(grantId) },
         UpdateExpression: "SET #rv = :t",
         ConditionExpression: "attribute_exists(#pk)",
         ExpressionAttributeNames: { "#rv": "revoked", "#pk": "pk" },
         ExpressionAttributeValues: { ":t": true },
-      }));
+      })));
     } catch (err) {
       if (err?.name !== "ConditionalCheckFailedException") throw err; // grant가 이미 없음: 정리만 한다
     }
