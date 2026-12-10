@@ -64,6 +64,8 @@ BUDGET_LOW_NAME=""
 BUDGET_HIGH_NAME=""
 TOKEN=""
 GITHUB_TOKEN_VALUE=""   # 선택: knowledge_resolve 읽기 토큰(OHMYAI_GITHUB_TOKEN). 값은 출력하지 않는다.
+KNOW_ALLOWLIST=""       # 공개 베타 허용 목록(OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST, owner/repo 쉼표 목록). 값은 출력하지 않고 개수만 남긴다 (RPL-357)
+BETA_MODE_VALUE=""      # 공개 베타 모드(OH_MY_AI_BETA_MODE). 값은 출력하지 않는다 (RPL-357)
 CUR_HOSTS=""
 URL_HOST=""
 DEPLOY_SHA=""           # deploy가 패키지로 만드는 git HEAD 전체 SHA. 함수 Description "src=<SHA>"로 남긴다
@@ -284,18 +286,17 @@ existing_var() {
 }
 
 # 환경변수 파일(JSON)을 만든다. 토큰은 printf 내장 명령으로만 쓰고, 파일 권한은 600이다.
+# 값이 비어 있는 선택 변수는 넣지 않는다. 그 변수가 없는 것과 같다.
 write_env_file() {
-  local hosts="$1"
+  local hosts="$1" extra=""
   ENV_FILE="$TMP_DIR/env.json"
+  if [ -n "$GITHUB_TOKEN_VALUE" ]; then extra="$extra,\"OHMYAI_GITHUB_TOKEN\":\"$GITHUB_TOKEN_VALUE\""; fi
+  if [ -n "$KNOW_ALLOWLIST" ]; then extra="$extra,\"OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST\":\"$KNOW_ALLOWLIST\""; fi
+  if [ -n "$BETA_MODE_VALUE" ]; then extra="$extra,\"OH_MY_AI_BETA_MODE\":\"$BETA_MODE_VALUE\""; fi
   (
     umask 077
-    if [ -n "$GITHUB_TOKEN_VALUE" ]; then
-      printf '{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"%s","REMOTE_HARNESS_ALLOWED_HOSTS":"%s","OHMYAI_GITHUB_TOKEN":"%s"}}' \
-        "$TOKEN" "$hosts" "$GITHUB_TOKEN_VALUE" > "$ENV_FILE"
-    else
-      printf '{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"%s","REMOTE_HARNESS_ALLOWED_HOSTS":"%s"}}' \
-        "$TOKEN" "$hosts" > "$ENV_FILE"
-    fi
+    printf '{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"%s","REMOTE_HARNESS_ALLOWED_HOSTS":"%s"%s}}' \
+      "$TOKEN" "$hosts" "$extra" > "$ENV_FILE"
   )
 }
 
@@ -313,6 +314,38 @@ resolve_github_token() {
     log "OHMYAI_GITHUB_TOKEN: 설정 유지 또는 갱신 (값은 출력하지 않는다)"
   else
     log "OHMYAI_GITHUB_TOKEN: 없음. knowledge_resolve는 비인증으로 동작한다"
+  fi
+}
+
+# 공개 베타 설정 두 개를 정한다 (RPL-357). 우선순위: 실행 환경 값 > 함수에 이미 있는 값 > 없음.
+# 실행 환경 값이 비어 있으면 기존 값을 유지한다. 그래서 배포할 때마다 설정이 사라지지 않는다.
+# 허용 목록이 끝까지 비면 배포를 막는다. 빈 목록이면 knowledge_resolve가 모든 레포를 거부하기 때문이다.
+# ALLOW_EMPTY_KNOWLEDGE_ALLOWLIST=1을 줄 때만 빈 목록으로 진행한다. 이 검사는 AWS 쓰기 전에 끝난다.
+# $1: 함수가 이미 있으면 1. 값은 출력하지 않는다(허용 목록은 개수만 남긴다).
+resolve_knowledge_env() {
+  local exists="$1" count
+  KNOW_ALLOWLIST="${OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST:-}"
+  if [ -z "$KNOW_ALLOWLIST" ] && [ "$exists" = "1" ]; then KNOW_ALLOWLIST="$(existing_var OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST)"; fi
+  BETA_MODE_VALUE="${OH_MY_AI_BETA_MODE:-}"
+  if [ -z "$BETA_MODE_VALUE" ] && [ "$exists" = "1" ]; then BETA_MODE_VALUE="$(existing_var OH_MY_AI_BETA_MODE)"; fi
+
+  if [ -n "$KNOW_ALLOWLIST" ]; then
+    [[ "$KNOW_ALLOWLIST" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)*$ ]] \
+      || die "OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST 형식이 올바르지 않습니다(owner/repo를 쉼표로 구분). 값은 출력하지 않았습니다."
+    count=$(( $(printf '%s' "$KNOW_ALLOWLIST" | tr -cd ',' | wc -c) + 1 ))
+    log "OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST: 레포 ${count}개 설정 (값은 출력하지 않는다)"
+  elif [ "${ALLOW_EMPTY_KNOWLEDGE_ALLOWLIST:-0}" = "1" ]; then
+    log "경고: OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST가 빈 값입니다. ALLOW_EMPTY_KNOWLEDGE_ALLOWLIST=1이라 진행하며, knowledge_resolve는 모든 레포를 거부합니다."
+  else
+    die "OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST가 비어 있습니다(실행 환경과 함수 모두 없음). 빈 목록이면 knowledge_resolve가 전부 거부됩니다. 의도했다면 ALLOW_EMPTY_KNOWLEDGE_ALLOWLIST=1을 주고 다시 실행하세요."
+  fi
+
+  if [ -n "$BETA_MODE_VALUE" ]; then
+    [[ "$BETA_MODE_VALUE" =~ ^[A-Za-z0-9]+$ ]] \
+      || die "OH_MY_AI_BETA_MODE 형식이 올바르지 않습니다(영숫자만). 값은 출력하지 않았습니다."
+    log "OH_MY_AI_BETA_MODE: 설정 유지 또는 갱신 (값은 출력하지 않는다)"
+  else
+    log "OH_MY_AI_BETA_MODE: 없음 (Beta 모드 꺼짐)"
   fi
 }
 
@@ -638,6 +671,10 @@ cmd_deploy() {
   check_package_inputs_clean
   preflight_deploy_ownership
   if function_exists; then guard_not_stopped; fi
+  # 공개 베타 설정은 쓰기 전에 정한다(빈 허용 목록 거부 포함). 함수 존재 여부는 읽기만 한다.
+  local know_exists=0
+  if function_exists; then know_exists=1; fi
+  resolve_knowledge_env "$know_exists"
   build_package
   smoke_check_package
   WROTE_ANY=1   # 역할·로그 그룹 쓰기가 시작된다. 이후 실패 문구는 "갱신됐을 수 있다"를 쓴다.

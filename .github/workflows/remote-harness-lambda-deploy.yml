@@ -49,6 +49,10 @@ jobs:
       AWS_REGION: ${{ vars.AWS_REGION }}
       AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
       AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+      # RPL-357: 공개 베타 설정(비밀 아님, 저장소 변수로만 준다). 비어 있으면 스크립트가 함수의 기존 값을 유지한다.
+      # 허용 목록이 끝까지 비면 스크립트가 배포를 막는다(ALLOW_EMPTY_KNOWLEDGE_ALLOWLIST는 workflow에 연결하지 않는다).
+      OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST: ${{ vars.OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST }}
+      OH_MY_AI_BETA_MODE: ${{ vars.OH_MY_AI_BETA_MODE }}
     steps:
       - name: Validate inputs
         run: |
