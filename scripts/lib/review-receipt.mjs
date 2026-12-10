@@ -40,16 +40,93 @@ export const EFFORT_UNKNOWN = "UNKNOWN";
 // 목록에 없는 저장소는 dev 만 허용한다. oh-my-ai 는 dev 가 없어 master 만 허용한다. 다른 저장소의 master(승격)는 허용하지 않는다.
 // gate 등급·main 승격·repo 를 모르는 경우는 거부한다. 고정 HEAD MERGE_READY·필수 체크·rebase·SHA 고정은 그대로 요구한다.
 export const UNKNOWN_ALLOW_LABEL = "dev+low";
-export const DEFAULT_INTEGRATION_BASE_BRANCHES = Object.freeze(["dev"]);
-export const INTEGRATION_BASE_BRANCHES_BY_REPO = Object.freeze({ "ranikun-labs/oh-my-ai": Object.freeze(["master"]) });
-// 통합 브랜치(저장소별 목록)인지. base 를 모르면(null·undefined) false 다.
-export function isIntegrationBase(repo, base) {
-  if (typeof repo !== "string" || typeof base !== "string") return false;
-  const allowed = Object.hasOwn(INTEGRATION_BASE_BRANCHES_BY_REPO, repo) ? INTEGRATION_BASE_BRANCHES_BY_REPO[repo] : DEFAULT_INTEGRATION_BASE_BRANCHES;
+// RPL-511: 통합 브랜치·병합 방식은 config/review-policy.json 의 조직 정책 값이다. 키가 없거나 형식이 틀리면 아래 기본값(코드)으로 돌아간다.
+// 기본값은 정책 파일이 없을 때의 동작과 같다. 기본값도 안전 계약을 어기지 않는다(main 은 통합 브랜치가 될 수 없다).
+export const FALLBACK_INTEGRATION_BASES = Object.freeze({
+  default: Object.freeze(["dev"]),
+  repos: Object.freeze({ "ranikun-labs/oh-my-ai": Object.freeze(["master"]) }),
+});
+export const FALLBACK_MERGE_METHOD = "rebase";
+// 통합 브랜치 병합에 허용하는 방식. 값은 이 중 하나여야 한다. main 승격은 이 경로로 하지 않는다(base 검사가 막는다).
+export const MERGE_METHODS = Object.freeze(["rebase", "squash", "merge"]);
+// 코드로 고정한 안전 계약: 이 이름은 정책 파일에 있어도 통합 브랜치가 될 수 없다.
+const NEVER_INTEGRATION_BASES = Object.freeze(["main"]);
+const BRANCH_NAME_RE = /^[A-Za-z0-9._\/-]+$/;
+const REPO_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+// integration_branches 형식: { "default": ["dev"], "repos": { "owner/repo": ["master"] } }. 실패하면 { error }.
+function parseIntegrationBranches(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "객체여야 합니다" };
+  const names = (list, where) => {
+    if (!Array.isArray(list) || list.length === 0) return `${where}은 비어 있지 않은 배열이어야 합니다`;
+    for (const b of list) {
+      if (typeof b !== "string" || !BRANCH_NAME_RE.test(b)) return `${where}에 올바르지 않은 브랜치 이름이 있습니다`;
+      if (NEVER_INTEGRATION_BASES.includes(b)) return `${where}에 ${b}는 통합 브랜치로 지정할 수 없습니다(승격은 Owner 확인 대상)`;
+    }
+    return null;
+  };
+  const d = names(value.default, "default");
+  if (d) return { error: d };
+  const repos = {};
+  if (value.repos !== undefined) {
+    if (!value.repos || typeof value.repos !== "object" || Array.isArray(value.repos)) return { error: "repos 는 객체여야 합니다" };
+    for (const [repo, list] of Object.entries(value.repos)) {
+      if (!REPO_NAME_RE.test(repo)) return { error: `repos 의 저장소 이름이 올바르지 않습니다: ${repo}` };
+      const e = names(list, `repos.${repo}`);
+      if (e) return { error: e };
+      repos[repo] = Object.freeze([...list]);
+    }
+  }
+  return { value: Object.freeze({ default: Object.freeze([...value.default]), repos: Object.freeze(repos) }) };
+}
+
+// 정책 파일에서 통합 브랜치·병합 방식을 읽는다. 파일이 없으면 기본값(경고 없음). 형식 오류는 경고를 붙이고 그 키만 기본값으로 둔다.
+// 반환: { integration: {default, repos}, mergeMethod, sources: {integration, mergeMethod} (policy-file|default), path, warnings }.
+export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH) {
+  const out = {
+    integration: FALLBACK_INTEGRATION_BASES,
+    mergeMethod: FALLBACK_MERGE_METHOD,
+    sources: { integration: "default", mergeMethod: "default" },
+    path: policyPath,
+    warnings: [],
+  };
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(policyPath, "utf8"));
+  } catch (e) {
+    if (e.code !== "ENOENT") out.warnings.push(`정책 파일을 읽지 못해 기본값을 씁니다: ${e.code ?? e.message}`);
+    return out;
+  }
+  if (raw?.integration_branches !== undefined) {
+    const parsed = parseIntegrationBranches(raw.integration_branches);
+    if (parsed.error) out.warnings.push(`integration_branches: ${parsed.error} → 기본값 사용`);
+    else {
+      out.integration = parsed.value;
+      out.sources.integration = "policy-file";
+    }
+  }
+  if (raw?.merge_methods !== undefined) {
+    const v = raw.merge_methods && typeof raw.merge_methods === "object" ? raw.merge_methods.integration : undefined;
+    if (MERGE_METHODS.includes(v)) {
+      out.mergeMethod = v;
+      out.sources.mergeMethod = "policy-file";
+    } else {
+      out.warnings.push(`merge_methods.integration: ${MERGE_METHODS.join("|")} 중 하나여야 합니다 → 기본값 ${FALLBACK_MERGE_METHOD} 사용`);
+    }
+  }
+  return out;
+}
+
+// 통합 브랜치(저장소별 목록)인지. base 를 모르면(null·undefined) false 다. main 은 정책 값과 무관하게 false 다.
+// branchPolicy 를 주지 않으면 기본 정책 파일을 읽는다.
+export function isIntegrationBase(repo, base, branchPolicy = null) {
+  if (typeof repo !== "string" || typeof base !== "string" || NEVER_INTEGRATION_BASES.includes(base)) return false;
+  const bp = branchPolicy ?? loadBranchPolicy();
+  const allowed = Object.hasOwn(bp.integration.repos, repo) ? bp.integration.repos[repo] : bp.integration.default;
   return allowed.includes(base);
 }
-export function unknownEffortAllowedFor(repo, base, grade) {
-  return grade === "low" && isIntegrationBase(repo, base);
+export function unknownEffortAllowedFor(repo, base, grade, branchPolicy = null) {
+  return grade === "low" && isIntegrationBase(repo, base, branchPolicy);
 }
 // RPL-495 후속: 통합 브랜치가 아닌 base(main 승격 포함)로 가는 병합은 영수증이 있어도 AI가 하지 않는다.
 export const OWNER_CONFIRM_BASE_MESSAGE = "main 승격·비통합 브랜치 병합은 Owner 확인 대상(AI 병합 금지)";
@@ -349,7 +426,7 @@ function effortIndependentCover(tuple, grade, policy, privatePolicy, relaxed = f
 
 function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
   const unknownEffort = tuple.effort === EFFORT_UNKNOWN;
-  const relaxed = unknownEffortAllowedFor(opts.repo, opts.base, grade);
+  const relaxed = unknownEffortAllowedFor(opts.repo, opts.base, grade, opts.branchPolicy ?? null);
   // 서버 측(skipReviewerPolicy): 모델·강도 등급 판정은 생략하되, 강도 미확인 영수증은 강도 무관 등급에서만 통과시킨다(비공개 정책 없이도 판정 가능).
   // 서버는 base 를 받지 않으므로 RPL-460 규칙(강도 조건 없는 low 통과)을 그대로 쓴다. 로컬 판정의 dev+low 완화와 별개다.
   if (opts.skipReviewerPolicy === true) return unknownEffort ? effortIndependentCover(tuple, grade, policy, null, false, true) : { ok: true };
@@ -456,7 +533,7 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
     return fail(RECEIPT_REASON.mismatch, `검수 HEAD 불일치: 검수 기록 ${receipt.head_sha} / 병합 요청 ${expect.sha}`);
   }
   // RPL-495 후속: base 가 주어졌는데 통합 브랜치가 아니면(main·그 밖·알 수 없음=null) 영수증과 무관하게 거부한다. fail-closed.
-  if (opts.base !== undefined && !isIntegrationBase(opts.repo ?? expect.repo, opts.base)) {
+  if (opts.base !== undefined && !isIntegrationBase(opts.repo ?? expect.repo, opts.base, opts.branchPolicy ?? null)) {
     return fail(RECEIPT_REASON.insufficient, `${OWNER_CONFIRM_BASE_MESSAGE}(base: ${opts.base ?? "알 수 없음"})`);
   }
   if (receipt.review_kind !== "delta" && ctx && ctx.tailMatches === false) {
@@ -502,7 +579,9 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
 }
 
 // 병합 직전 검증의 단일 진입점. 파일 읽기와 로컬 git diff(delta 전용)만 쓰며 네트워크를 쓰지 않는다.
-export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, root, cwd = process.cwd(), base: baseRef, resolveBase }) {
+export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, root, cwd = process.cwd(), base: baseRef, resolveBase, branchPolicy }) {
+  // RPL-511: 통합 브랜치·병합 방식은 정책 파일에서 읽는다(호출자가 넘기면 그 값을 쓴다).
+  const bp = branchPolicy ?? loadBranchPolicy(policyPath);
   let policy;
   try {
     policy = loadReviewPolicy(policyPath);
@@ -548,7 +627,7 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   if (base === undefined && typeof resolveBase === "function") {
     base = resolveBase() ?? null;
   }
-  const result = checkReceipt(receipt, { repo, pr, sha }, policy, loadPrivateReviewGrades(env), ctx, { base, repo });
+  const result = checkReceipt(receipt, { repo, pr, sha }, policy, loadPrivateReviewGrades(env), ctx, { base, repo, branchPolicy: bp });
   if (!result.ok) return { ok: false, stopped_reason: result.reason, message: result.message };
   // RPL-495: UNKNOWN 이 허용 사유로 통과했으면 판정 출력에 그 사유를 명시한다(요청값을 실제 강도로 기록하지 않는다).
   return result.via ? { ok: true, receipt, note: `UNKNOWN 허용 사유: ${result.via}(RPL-495)` } : { ok: true, receipt };

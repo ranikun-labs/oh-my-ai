@@ -1,6 +1,15 @@
 {
   "version": 2,
   "owner_confirmed": "2026-12-08",
+  "integration_branches": {
+    "default": ["dev"],
+    "repos": {
+      "ranikun-labs/oh-my-ai": ["master"]
+    }
+  },
+  "merge_methods": {
+    "integration": "rebase"
+  },
   "precedence": "저장소 기본값이다. 구체적인 검수 모델·강도(등급별 허용 목록)는 비공개 모델 정책의 review_grades가 정본이다. 이 파일에는 모델 이름을 적지 않는다. 비공개 review_grades가 없으면 legacy 블록(DEC-077 이행용)을 쓴다.",
   "effort_order": [
     "low",

@@ -19,6 +19,7 @@ import {
   writeConfigFile,
 } from "./oh-my-ai-config.mjs";
 import { runKnowledge } from "./knowledge.mjs";
+import { DEFAULT_POLICY_PATH, loadBranchPolicy } from "./review-receipt.mjs";
 
 export const FACADE_COMMANDS = Object.freeze([
   "version", "--version", "status", "doctor", "install", "update", "config", "skills", "models", "knowledge", "help", "--help", "-h",
@@ -700,6 +701,8 @@ function collectStatus(repoRoot, env) {
     hooks,
     entrypoints,
     config: config.error ? { error: config.error } : config.values,
+    config_sources: config.error ? {} : config.sources,
+    branch_policy: branchPolicyView(),
     honesty,
     checks,
     summary,
@@ -757,6 +760,8 @@ function cmdStatus(repoRoot, env, args, { out }) {
     `  hooks         ${hookLine} (configured/enabled)`,
     `  entrypoints   ${BIN}=${s.entrypoints[BIN]} ${ALIAS}=${s.entrypoints[ALIAS]}`,
     `  config        ${cfg}`,
+    ...configKeyLines(s),
+    ...branchPolicyLines(s.branch_policy),
     `  model policy  ${modelPolicyLine(s.model_policy)}`,
     "  -- setting vs effective (저장된 값과 실제 동작은 다를 수 있음) --",
     `  update.policy    ${h.settings["update.policy"].setting} → ${h.settings["update.policy"].effective}`,
@@ -790,6 +795,38 @@ const FIX_HINTS = [
   [/incomplete/, "incomplete: 구성 요소가 덜 연결되었습니다. `ohmyai install --apply`를 다시 실행하세요."],
 ];
 
+// RPL-511: 통합 브랜치·병합 방식의 실제 값과 출처(policy-file|default), 정책 파일 경로, 형식 경고.
+export function branchPolicyView() {
+  const bp = loadBranchPolicy(DEFAULT_POLICY_PATH);
+  return {
+    integration: { default: [...bp.integration.default], repos: structuredClone(bp.integration.repos), source: bp.sources.integration },
+    merge_method: { value: bp.mergeMethod, source: bp.sources.mergeMethod },
+    policy_path: bp.path,
+    warnings: bp.warnings,
+  };
+}
+
+function branchPolicyLines(view) {
+  const repos = Object.entries(view.integration.repos).map(([repo, list]) => `${repo}: ${list.join(",")}`);
+  const integration = [`default: ${view.integration.default.join(",")}`, ...repos].join(" · ");
+  return [
+    `  integration   ${integration} (${view.integration.source})`,
+    `  merge method  ${view.merge_method.value} (${view.merge_method.source})`,
+    `  review policy ${view.policy_path}`,
+    ...view.warnings.map(w => `  WARN          ${w}`),
+  ];
+}
+
+// RPL-511: ~/.config/oh-my-ai/config.json 키 3개의 값과 출처(file|default).
+function configKeyLines(s) {
+  if (s.config.error) return [];
+  return ["update.policy", "context.inject", "context.preload"].map(key => {
+    const v = s.config[key];
+    const shown = Array.isArray(v) ? `${v.length}개` : v;
+    return `  ${key.padEnd(14)}${shown} (${s.config_sources?.[key] ?? "default"})`;
+  });
+}
+
 // RPL-350: 설정 4개의 현재 값과 출처. 알 수 없는 값은 취급된 값과 함께 경고로 붙인다.
 function policyLines(repoRoot, env) {
   const rows = [
@@ -798,7 +835,10 @@ function policyLines(repoRoot, env) {
     ["HARNESS_APPROVAL_LEVEL", approvalLevel(repoRoot, env)],
     ["HARNESS_RUN_MODE", runMode(repoRoot, env)],
   ];
-  return rows.map(([key, r]) => `  ${key}=${r.value} (${r.source})${r.invalid !== undefined ? ` [알 수 없는 값 ${r.invalid} → ${r.value}]` : ""}`);
+  return [
+    ...rows.map(([key, r]) => `  ${key}=${r.value} (${r.source})${r.invalid !== undefined ? ` [알 수 없는 값 ${r.invalid} → ${r.value}]` : ""}`),
+    ...branchPolicyLines(branchPolicyView()),
+  ];
 }
 
 function cmdDoctor(repoRoot, env, args, { out, err }) {

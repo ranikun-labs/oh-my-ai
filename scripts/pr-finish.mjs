@@ -4,7 +4,7 @@
 // 병합 "허용 여부"(검수 등급, Owner 확인 대상)는 판단하지 않는다. 그 판단은 기존 규칙의 몫이다.
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { verifyReviewReceipt } from "./lib/review-receipt.mjs";
+import { loadBranchPolicy, verifyReviewReceipt } from "./lib/review-receipt.mjs";
 
 export const EXIT = {
   merged: 0,
@@ -185,7 +185,8 @@ export async function finishPr(opts, deps = {}) {
     let out;
     try {
       out = JSON.parse(
-        gh(["api", "-X", "PUT", `repos/${repo}/pulls/${pr}/merge`, "-f", "merge_method=rebase", "-f", `sha=${sha}`]),
+        // RPL-511: 병합 방식은 정책 파일의 통합 브랜치 값(기본 rebase). 훅 가드와 같은 값을 쓴다.
+        gh(["api", "-X", "PUT", `repos/${repo}/pulls/${pr}/merge`, "-f", `merge_method=${(deps.branchPolicy ?? loadBranchPolicy()).mergeMethod}`, "-f", `sha=${sha}`]),
       );
     } catch (e) {
       throw new Stop("merge_failed", `병합 요청 실패: ${e.message}`);

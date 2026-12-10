@@ -169,6 +169,24 @@ AI는 이 값을 바꾸지 않는다. 승인 레벨 가드(`scripts/lib/approval
 
 추가로 결정되면 "설정 목록" 표에 한 줄을 넣고 해당 절을 만든다. 새 설정도 고정 Owner 확인 목록을 완화할 수 없다.
 
+## 설정 분류와 우선순위 (S/O/U, RPL-511)
+
+병합 게이트에 영향을 주는 값은 출처에 따라 세 부류로 나눈다. 값이 충돌하면 위에서 아래 순서로 이긴다.
+
+| 분류 | 뜻 | 값 | 바꾸는 법 |
+|---|---|---|---|
+| S (안전 계약) | 코드에 고정. 설정으로 바꿀 수 없다 | main은 통합 브랜치가 될 수 없음, 목록 밖 base 거부, SHA 고정, 병합 방식 미지정 거부, 병합 방식은 rebase·squash·merge 중 하나 | 코드 변경만 (Owner 확인 대상) |
+| O (조직 정책) | `config/review-policy.json`에 둔다. 저장소 단위로 한 번 정하고 함께 배포된다 | `integration_branches`(기본 dev, oh-my-ai는 master), `merge_methods.integration`(기본 rebase) | 정책 파일 PR (보호 파일이면 Owner 확인) |
+| U (사용자 설정) | 개인 설정. 병합 게이트에는 영향을 주지 않는다 | `HARNESS_*`, `~/.config/oh-my-ai/config.json`의 `update.policy`·`context.inject`·`context.preload` | 환경 변수·프로필·`config set` |
+
+우선순위 규칙:
+
+- S가 O와 U를 이긴다. 정책 파일에 `main`을 쓰거나 목록 밖 값을 써도 S가 거부하거나 무시한다.
+- O 값이 없거나 형식이 틀리면 코드의 기본값을 쓴다(출처 `default`). 형식 오류는 경고로 `status`·`doctor`에 보인다. 빈 목록은 허용이 아니라 기본값으로 돌아간다.
+- 정책 파일 값(O)은 `status`·`doctor`에 실제 값과 출처(`policy-file` | `default`)로 표시된다.
+- U 값은 병합 게이트를 바꾸지 않는다. 병합 게이트는 S와 O로만 판정한다.
+- 강도 UNKNOWN 완화(RPL-495)는 O의 통합 브랜치와 low 등급에서만 열린다. 비공개 정책의 증명 경로(켜진 모든 강도가 등급 이상)는 이 완화와 별개다.
+
 ## 공통 안전 규칙
 
 모든 모드에서 다음은 금지한다.
