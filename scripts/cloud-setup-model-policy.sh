@@ -5,6 +5,8 @@
 # when no active policy exists. Approval = the file committed on the trusted source's branch
 # (see docs/contracts/model-policy.md, "Non-interactive approved install").
 # Trusted source: registered with `model-policy.mjs trust-source` or set by OH_MY_AI_POLICY_TRUSTED_SOURCE.
+# Approved commit (RPL-475): OH_MY_AI_POLICY_APPROVED_SHA or approved_sha in policy-source.json. Without a matching
+# full SHA the install is denied (INSTALL_SHA_MISSING / INSTALL_SHA_MISMATCH) and the active policy is kept.
 # No trusted source -> skip. The branch comes from that source only; no caller picks the ref.
 # Overrides: AI_INSTRUCTIONS_DIR (default: sibling ai-instructions checkout), AI_INSTRUCTIONS_POLICY_FILE.
 set -u
@@ -39,7 +41,7 @@ OUT="$(node "$ROOT/scripts/model-policy.mjs" install-approved --policy-repo "$PO
 RC=$?
 echo "$OUT"
 if [ "$RC" -eq 0 ]; then
-  echo "[model-policy] install-approved: ok"
+  echo "[model-policy] install-approved: ok (installed; runtime ACTIVE is the runtime block in the JSON above, not implied by install)"
 else
   echo "[model-policy] install-approved: denied (exit $RC); active policy unchanged"
 fi

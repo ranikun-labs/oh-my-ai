@@ -241,6 +241,7 @@ There is no flag for a ref or a remote. `install-approved --approved-ref ...` is
 | --- | --- | --- |
 | 1 | `SOURCE_NOT_REGISTERED` / `SOURCE_CONFLICT` / `SOURCE_INVALID` | The trusted source resolves (see rules above). |
 | 2 | `INSTALL_SOURCE_INVALID` | `--policy-repo` is the root of a git repo; `remote.origin.url` normalizes to the trusted `remote_url` (any other origin is refused, and the setup script does not fetch in that case); the trusted branch exists as `refs/remotes/origin/<branch>`; `--file` is a clean relative path (no absolute path, no `..`, no empty segment). |
+| 2a | `INSTALL_SHA_MISSING` / `INSTALL_SHA_MISMATCH` (RPL-475) | No usable approved SHA (missing, not a full 40/64-char hex, or env and file disagree) is `INSTALL_SHA_MISSING` or `MISMATCH`. A trusted tip that is not exactly the approved SHA is `INSTALL_SHA_MISMATCH`. See "Approved commit SHA". |
 | 3 | `INSTALL_NOT_COMMITTED` | The file is not in that commit's tree as a regular blob (mode 100644/100755; a symlink or tree is `INSTALL_SOURCE_INVALID`). |
 | 4 | `INSTALL_WORKTREE_MISMATCH` | The working-tree file is missing, a symlink, untracked or ignored (`ls-files --error-unmatch`), has staged or unstaged changes (`status` for that path), or its bytes differ from the approved blob. |
 | 5 | `POLICY_INVALID` | The file fails the existing validator (for example ACTIVE without `approved_by`, or `approved_at` that does not parse). |
@@ -273,6 +274,40 @@ OH_MY_AI_POLICY_TRUSTED_SOURCE="git.example.invalid/acme/policy@dev"
 ```
 
 Tests: FX-MP-032 to FX-MP-053 in `scripts/test-model-policy.mjs` (fixture git repos in temp dirs; no real `$HOME` or XDG config). The origin URL in fixtures is a fake hosted URL rewritten to a local bare repo with `url.<path>.insteadOf`.
+
+## Approved commit SHA (RPL-475)
+
+`install-approved` installs only the commit the Owner approved. Approval of the branch alone is not enough: a newer commit on the trusted branch is refused until the Owner approves its SHA.
+
+**Where the approved SHA comes from (Owner configuration only):**
+- Environment variable `OH_MY_AI_POLICY_APPROVED_SHA`, set in the cloud environment's Owner-approved settings, or
+- `approved_sha` in `policy-source.json`, the same file as the trusted source (optional field, next to `remote_url` and `branch`).
+- Never from the policy file, the repo, a branch name, or a tag. Both sources are read on every install.
+
+**Rules (fail-closed; no ancestor check, no warn-only mode):**
+- The value must be a full commit SHA: 40 or 64 hex characters (case-insensitive). Short SHAs, branch names, and other text are `INSTALL_SHA_MISSING`.
+- No value anywhere is `INSTALL_SHA_MISSING`.
+- Both sources set and different is `INSTALL_SHA_MISMATCH`. Both set and equal is accepted (`approved_sha_via: "both"`).
+- The trusted branch tip (`refs/remotes/origin/<branch>`) must be exactly the approved SHA. Otherwise `INSTALL_SHA_MISMATCH`, and nothing is written.
+- The policy and the capabilities file are both read from that one commit, so they cannot come from two commits. A capabilities file committed later than the approved policy commit is refused.
+- The same approved SHA again is idempotent: `ALREADY_INSTALLED`.
+- A refusal keeps the existing installed policy and capabilities unchanged, and writes no archive.
+
+**Owner setup:**
+1. Take the full 40-character SHA of the policy release commit on the trusted branch (for example, `git rev-parse origin/<branch>` in the policy repo after the approved merge).
+2. Set `OH_MY_AI_POLICY_APPROVED_SHA=<sha>` in the cloud environment settings, or write `"approved_sha": "<sha>"` into `policy-source.json` in the config directory.
+3. Start a new cloud session. The install succeeds only if the trusted tip equals that SHA.
+
+**Policy release procedure:** every policy change needs a new approved SHA. After the policy change is merged to the trusted branch, the Owner updates the value (steps 1 and 2 above) before the next session starts. Until then, sessions keep the previously installed policy and print `INSTALL_SHA_MISMATCH`. The cost is one manual step per policy release. The benefit is that an unreviewed commit on the trusted branch never installs.
+- `model-policy.mjs trust-source` rewrites `policy-source.json` with only `remote_url` and `branch`, so it drops `approved_sha`. After any `trust-source`, set the SHA again. A missing SHA fails closed.
+
+**Output (install and runtime are reported separately):**
+- `approved_sha` and `approved_sha_via` (`env`, `file`, or `both`) show which SHA was checked.
+- `code` (`INSTALLED` or `ALREADY_INSTALLED`) and `capabilities` (`installed`, `already_installed`, `absent`) show what was written.
+- `runtime.active` is `true` only when the active policy is `VALID` and `ACTIVE` and the installed capabilities are `valid`. `runtime.policy_status` and `runtime.capabilities_state` (`absent`, `valid`, `invalid`) give the reasons. A successful install with `runtime.active: false` is installed but not ACTIVE: `check` denies with `RUNTIME_UNSUPPORTED` until capabilities are present.
+- No policy value (approver, evaluation data, private paths) is printed.
+
+**Limit (not enforceable by the runtime).** Any process that can change the environment of the session, or write `~/.config/oh-my-ai/` (or `XDG_CONFIG_HOME`), can set the approved SHA to the trusted tip or write the active policy directly. This includes the agent itself, through a shell command in the same container. The runtime cannot block this, because the approval input and the environment live on the same machine. Mitigation sits outside this runtime: the Owner's environment settings are the approval channel, and a cloud container that starts fresh each session limits how long a forged value survives. Do not rely on this gate against a local attacker with write access to the runtime.
 
 ## Runtime capabilities source (RPL-395)
 
