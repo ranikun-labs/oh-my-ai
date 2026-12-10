@@ -24,7 +24,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 # lambda-pilot.sh의 PACKAGE_PATHS와 같아야 한다. 바꾸면 두 스크립트를 함께 고친다.
-PACKAGE_PATHS=(server/src server/package.json server/package-lock.json scripts/lib \
+PACKAGE_PATHS=(server/src server/oauth server/package.json server/package-lock.json scripts/lib \
   contracts/model-policy.schema.json contracts/tech-hive-check.schema.json contracts/knowledge-resolve.schema.json \
   config/knowledge-repos.json)
 # lambda-pilot.sh의 zip 구성과 같다.
