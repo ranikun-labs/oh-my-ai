@@ -15,11 +15,14 @@ import { buildKnowledgeToolDef, TOOL_NAME as KNOWLEDGE_TOOL_NAME } from "./tools
 
 export const SERVER_NAME = "oh-my-ai-remote-harness";
 export const SERVER_VERSION = "0.1.0";
-// 공개 베타 모드(RPL-357, 기본 off). 값이 정확히 "1" 또는 "true"일 때만 켜진다.
+// 공개 베타 모드(RPL-357). 미설정·빈 값·"0"·"false"만 끈 상태다.
+// 그 밖의 값(예: "yes", "TRUE", "1")은 모두 켠 것으로 본다(fail-closed): 오타가 노출 범위를 넓히지 않게 한다.
 export const BETA_MODE_ENV = "OH_MY_AI_BETA_MODE";
+const BETA_OFF_VALUES = new Set(["", "0", "false"]);
 export function isBetaMode(env) {
-  const v = env?.[BETA_MODE_ENV];
-  return v === "1" || v === "true";
+  const raw = env?.[BETA_MODE_ENV];
+  if (raw === undefined || raw === null) return false;
+  return !BETA_OFF_VALUES.has(String(raw).trim().toLowerCase());
 }
 
 /** 등록된 도구 목록. 각 항목은 전송과 무관한 순수 정의다. */
