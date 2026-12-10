@@ -10,7 +10,7 @@ const SKIP = new Set([".git", "node_modules", "source-inputs", "templates", ".gi
 
 // files: { "경로": "본문" }. symlinks: ["경로"] (본문 없이 120000 모드로 넣는다).
 // manifest: "auto"(코어로 만든 정상 목록), "missing"(파일 없음), 문자열(그대로 커밋된 내용).
-export function buildRepoFixture({ files, branch = "main", manifest = "auto", truncated = false, symlinks = [] }) {
+export function buildRepoFixture({ files, branch = "main", manifest = "auto", truncated = false, symlinks = [], visibility = "public" }) {
   const blobs = new Map();
   const tree = [];
   const put = (path, content, mode = "100644") => {
@@ -48,7 +48,7 @@ export function buildRepoFixture({ files, branch = "main", manifest = "auto", tr
   }
   const commitSha = sha1(`commit:${branch}:${tree.map(t => t.sha).join(",")}`);
   const treeSha = sha1(`tree:${branch}:${tree.map(t => t.sha).join(",")}`);
-  return { branch, commitSha, treeSha, tree, blobs, truncated };
+  return { branch, commitSha, treeSha, tree, blobs, truncated, visibility };
 }
 
 function hang(signal) {
@@ -70,6 +70,13 @@ export function fakeGithub(repos, { faults = {}, record = [] } = {}) {
       if (fault.hang) return hang(init.signal);
       if (fault.networkError) throw new TypeError("fetch failed");
       return new Response(fault.body ?? "", { status: fault.status, headers: fault.headers ?? {} });
+    }
+    // 레포 메타데이터(공개 여부 확인용). visibility 기본은 public.
+    const meta = /^\/repos\/([^/]+)\/([^/]+)$/.exec(p);
+    if (meta) {
+      const info = repos[`${meta[1]}/${meta[2]}`];
+      if (!info) return json(404, { message: "Not Found" });
+      return json(200, { full_name: `${meta[1]}/${meta[2]}`, private: info.visibility !== "public", visibility: info.visibility });
     }
     const m = /^\/repos\/([^/]+)\/([^/]+)\/git\/(.+)$/.exec(p);
     if (!m) return json(404, { message: "Not Found" });

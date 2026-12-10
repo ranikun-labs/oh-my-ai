@@ -7,7 +7,7 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { judgeSnapshot, keywordsOf } from "../../../scripts/lib/knowledge-core.mjs";
 import {
-  DEFAULT_MAX_REQUESTS, DEFAULT_TOTAL_BUDGET_MS, GithubReadError, createCallBudget, readGithubSnapshot,
+  DEFAULT_MAX_REQUESTS, DEFAULT_TOTAL_BUDGET_MS, GithubReadError, createCallBudget, parseGithubRemote, readGithubSnapshot,
 } from "../../../scripts/lib/knowledge-github.mjs";
 import { loadRepoConfig } from "../../../scripts/lib/knowledge-resolve.mjs";
 import { schemaErrors } from "./json-schema-lite.mjs";
@@ -15,6 +15,26 @@ import { schemaErrors } from "./json-schema-lite.mjs";
 export const TOOL_NAME = "knowledge_resolve";
 export const TOOL_SCHEMA_VERSION = 1;
 export const TOKEN_ENV = "OHMYAI_GITHUB_TOKEN";
+// 공개 베타 허용 목록(RPL-357). 쉼표로 구분한 "owner/repo" 목록. 기본(미설정·빈 값)은 전부 거부(fail-closed).
+export const PUBLIC_ALLOWLIST_ENV = "OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST";
+const OWNER_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+
+/**
+ * 허용 목록 문자열을 소문자 "owner/repo" 배열로 바꾼다. 형식에 맞지 않는 항목은 버린다.
+ * 버리는 방향은 목록을 좁히는 쪽이므로 fail-closed와 맞는다. 잘못된 항목은 그 레포만 거부된다.
+ */
+export function parsePublicAllowlist(value) {
+  if (typeof value !== "string") return [];
+  const out = new Set();
+  for (const raw of value.split(",")) {
+    const item = raw.trim();
+    if (!OWNER_REPO_RE.test(item)) continue;
+    const [owner, repo] = item.split("/");
+    if ([owner, repo].some(n => n === "." || n === "..")) continue;
+    out.add(item.toLowerCase());
+  }
+  return [...out];
+}
 // 응답 크기 상한(설계 §7 "상한은 측정 후 정한다"의 임시값). 넘치면 잘라내고 truncated_results로 표시한다.
 export const MAX_RESULTS = 50;
 export const MAX_EXCLUDED = 50;
@@ -64,11 +84,16 @@ export function outputErrors(output) {
 const WARN_RETRY = at => (at ? ` 재시도 가능 시각: ${at}.` : "");
 
 // 레포 한 개를 읽고 판정한다. 실패는 레포 상태로 바꾸고, 다른 레포에 번지지 않는다.
-async function resolveOne(repo, { fetchImpl, token, opts, keys, readOptions }) {
+async function resolveOne(repo, { fetchImpl, token, opts, keys, readOptions, allowlist }) {
   const id = repo.id;
   let read;
   try {
-    read = await readGithubSnapshot(repo, { fetchImpl, token, ...readOptions });
+    // 허용 목록 검사는 GitHub 호출 전에 한다. 목록에 없으면 요청을 보내지 않는다.
+    const parsed = parseGithubRemote(repo.remote);
+    const key = parsed ? `${parsed.owner}/${parsed.repo}`.toLowerCase() : null;
+    if (key === null || !allowlist.includes(key)) throw new GithubReadError("repo_not_allowed");
+    // 공개 여부는 읽기 직전에 확인한다(requirePublic). private이거나 확인에 실패하면 읽지 않는다.
+    read = await readGithubSnapshot(repo, { fetchImpl, token, ...readOptions, requirePublic: true });
   } catch (e) {
     const err = e instanceof GithubReadError ? e : new GithubReadError("internal_error");
     return {
@@ -158,6 +183,7 @@ export async function runKnowledgeResolve(args, { repos, env = process.env, fetc
   const keys = keywordsOf(args.topic);
   const opts = { types, includeDraft, noPartial: !includePartial };
   const token = env[TOKEN_ENV] || null;
+  const allowlist = parsePublicAllowlist(env[PUBLIC_ALLOWLIST_ENV]);
   // 호출 한 번의 예산(시간·GET 횟수)은 레포들이 함께 쓴다. 람다 제한시간(10초)보다 짧게 잡는다.
   const { totalBudgetMs, maxRequests, ...perRepoOptions } = readOptions;
   const budget = createCallBudget({
@@ -167,7 +193,7 @@ export async function runKnowledgeResolve(args, { repos, env = process.env, fetc
 
   // 레포별 읽기는 독립이다. 실패한 레포는 coverage에 이유를 남기고 나머지는 계속한다.
   const settled = await Promise.all(selected.map(repo => resolveOne(repo, {
-    fetchImpl, token, opts, keys, readOptions: { ...perRepoOptions, budget },
+    fetchImpl, token, opts, keys, allowlist, readOptions: { ...perRepoOptions, budget },
   })));
 
   const coverage = {};
