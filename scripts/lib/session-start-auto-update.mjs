@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
  *  - 브랜치 경로(기존): 기본 브랜치를 체크아웃한 로컬 설치. `git fetch` + `git merge --ff-only @{u}`.
  *  - detached 관리 체크아웃 경로(Cloud 개인 환경): HEAD가 분리(detached)된 체크아웃. 작업 트리가 깨끗하고
  *    하네스가 관리한다고 기록된 HEAD(managed-head, recordManagedHead 참고)와 현재 HEAD가 같고, 작업 트리가 깨끗하며
- *    HEAD가 원격 master의 조상일 때만 `git checkout --detach origin/master`로 옮긴다(fast-forward와 같은 의미).
+ *    HEAD가 원격 대상 브랜치(main, 원격에 main이 없으면 master)의 조상일 때만 `git checkout --detach origin/<대상>`로 옮긴다(fast-forward와 같은 의미).
  *    사람이 다른 SHA로 고정했거나 기록이 없으면 옮기지 않는다.
  *    갱신 후에는 설치 명령을 백그라운드로 다시 실행한다(아래 runSetupInstall 참고).
  * 실패·타임아웃·오프라인은 모두 조용히 건너뛰고 세션을 막지 않는다.
@@ -20,7 +20,9 @@ import { fileURLToPath } from "node:url";
 export const AUTO_UPDATE_ENV = "OH_MY_AI_AUTO_UPDATE";
 export const AUTO_UPDATE_THROTTLE_MS = 6 * 60 * 60 * 1000;
 export const AUTO_UPDATE_GIT_TIMEOUT_MS = 3000;
-export const AUTO_UPDATE_TARGET_BRANCH = "master";
+// RPL-264: 안정 릴리스 브랜치. 원격에 main 이 없으면(전환 전) master 로 fallback 한다(resolveTargetBranch).
+export const AUTO_UPDATE_TARGET_BRANCH = "main";
+export const AUTO_UPDATE_FALLBACK_BRANCH = "master";
 export const AUTO_UPDATE_INSTALL_LOG = "auto-update-install.log";
 
 const STAMP_FILE = "auto-update-last-attempt";
@@ -48,7 +50,7 @@ const NONE = Object.freeze({ applied: false, message: "" });
  *
  * @param {{env?: Record<string,string|undefined>, now?: number, gitTimeoutMs?: number, canonicalOrigin?: string,
  *   targetBranch?: string, runInstall?: (ctx: {repo: string, env: Record<string,string|undefined>, steps: string[], logPath: string}) => string}} [options]
- *   `targetBranch` 는 detached 경로가 따라갈 원격 브랜치(기본 master). `runInstall` 은 테스트가 설치 실행을 대체할 때만 넘긴다.
+ *   `targetBranch` 는 detached 경로가 따라갈 원격 브랜치(기본 main, 원격에 main 이 없으면 master). `runInstall` 은 테스트가 설치 실행을 대체할 때만 넘긴다.
  * @returns {{applied: boolean, message: string}}
  */
 export function runSessionStartAutoUpdate({
@@ -119,11 +121,21 @@ function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin, targetBranch, r
 // detached 관리 체크아웃 경로. 호출 전에 정체성(resolveRepo)과 stamp 확인이 끝나 있어야 한다.
 // 관리 대상 판정: 상태 파일의 checkout_sha 가 현재 HEAD와 같아야 한다(setup 이 record-managed-head 로 기록). 기록이 없거나 다르면 아무것도 하지 않는다.
 // 설치 성공은 설치 프로세스가 끝나 finishInstall 이 기록한 뒤에만 인정한다. 체크아웃 갱신은 설치 성공의 증거가 아니다.
-function updateDetached({ repo, target, env, timeoutMs, targetBranch, home, stateDir, runInstall, now }) {
-  const ref = `refs/remotes/origin/${targetBranch}`;
+// RPL-264: requested 가 main 일 때만 fallback 한다. 원격 main 이 있으면 main, 조회가 "없음"으로 확실할 때만 master.
+// 조회 자체가 실패하면(네트워크 등) main 을 그대로 둔다. 그러면 fetch 도 실패해 아무것도 옮기지 않는다.
+export function resolveTargetBranch(repo, target, requested, env, timeoutMs) {
+  if (requested !== AUTO_UPDATE_TARGET_BRANCH) return requested;
+  const probe = git(repo, ["ls-remote", "--heads", target.fetchUrl, `refs/heads/${requested}`], env, timeoutMs);
+  if (!probe.ok) return requested;
+  return probe.stdout === "" ? AUTO_UPDATE_FALLBACK_BRANCH : requested;
+}
+
+function updateDetached({ repo, target, env, timeoutMs, targetBranch: requestedBranch, home, stateDir, runInstall, now }) {
   const before = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
   const state = readState(stateDir);
   if (!before.ok || !state || state.checkout_sha !== before.stdout) return NONE;
+  const targetBranch = resolveTargetBranch(repo, target, requestedBranch, env, timeoutMs);
+  const ref = `refs/remotes/origin/${targetBranch}`;
 
   // 갱신·설치는 한 번에 하나만. 설치가 분리 프로세스로 넘어가지 않았을 때만 여기서 잠금을 푼다.
   const lock = acquireLock(stateDir, now);

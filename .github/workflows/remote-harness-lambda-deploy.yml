@@ -38,7 +38,9 @@ concurrency:
 jobs:
   pilot:
     name: Lambda pilot ${{ inputs.action }}
-    if: github.repository == 'ranikun-labs/oh-my-ai' && github.ref == 'refs/heads/master'
+    # RPL-264 전환 기간: main 과 master 를 모두 허용한다. master 허용은 main 이 생기고 environment 배포 브랜치 규칙을
+    # main 으로 바꾼 뒤 제거한다(후속 작업, 운영 세션). dispatch 전용 실행은 그대로다.
+    if: github.repository == 'ranikun-labs/oh-my-ai' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: lambda-pilot

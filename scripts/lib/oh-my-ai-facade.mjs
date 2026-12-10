@@ -420,7 +420,11 @@ export function runMode(repoRoot, env) {
   return { value: "step", source, invalid: raw };
 }
 
-const DEFAULT_BRANCH = "master";
+// RPL-264: 기본 대상 브랜치. 원격(origin/main)이 있으면 main, 없으면 master(전환 전 호환).
+const FALLBACK_DEFAULT_BRANCH = "master";
+function defaultBranchOf(repoRoot) {
+  return git(repoRoot, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"]).ok ? "main" : FALLBACK_DEFAULT_BRANCH;
+}
 
 function realpathOr(p) {
   try {
@@ -1030,7 +1034,7 @@ function classify(ahead, behind) {
 function cmdUpdate(repoRoot, env, args, { out, err }) {
   let apply = false;
   let forceWorktrees = false;
-  let ref = `origin/${DEFAULT_BRANCH}`;
+  let ref = "";
   let refGiven = false;
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] === "--apply") apply = true;
@@ -1045,7 +1049,7 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
       return 2;
     }
   }
-  if (!ref || ref.startsWith("-")) {
+  if (refGiven && (!ref || ref.startsWith("-"))) {
     err("--ref requires a git ref");
     return 2;
   }
@@ -1062,6 +1066,9 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
     err(`fetch failed for remote "${remote}": ${fetched.err || "unknown error"} (no changes made)`);
     return 1;
   }
+  // 기본 ref 는 fetch 뒤에 정한다(origin/main 존재 여부는 fetch 결과로 알 수 있다).
+  const defaultBranch = defaultBranchOf(repoRoot);
+  if (!refGiven) ref = `origin/${defaultBranch}`;
   const verify = git(repoRoot, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
   if (!verify.ok) {
     err(`ref not found: ${ref}`);
@@ -1073,7 +1080,7 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
   const dirty = g.dirty;
   // 기본 브랜치가 아니면 --ref 가 그 브랜치를 명시할 때만 갱신한다 (실수로 feature 브랜치를 옮기지 않도록).
   const refBranch = ref.replace(/^origin\//, "");
-  const nonDefaultBranch = g.branch !== DEFAULT_BRANCH;
+  const nonDefaultBranch = g.branch !== defaultBranch;
   const branchAllowed = !nonDefaultBranch || (refGiven && refBranch === g.branch);
   const otherDirty = otherDirtyWorktrees(repoRoot);
 
@@ -1082,7 +1089,7 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
   out(`  ref     ${ref} (fetched from ${remote})`);
   out(`  ahead ${ahead} · behind ${behind} · dirty ${dirty ? `yes (${g.dirtyFiles} files)` : "no"} → ${state}`);
   out(`  policy  update.policy=${policy} (AUTO is stored only; nothing runs automatically)`);
-  if (nonDefaultBranch) out(`  branch  ${g.branch} is not ${DEFAULT_BRANCH}; --apply needs --ref origin/${g.branch}`);
+  if (nonDefaultBranch) out(`  branch  ${g.branch} is not ${defaultBranch}; --apply needs --ref origin/${g.branch}`);
   if (otherDirty.length) {
     out(`  worktrees  ${otherDirty.length} other worktree(s) have uncommitted changes; --apply refuses unless --force-worktrees`);
   }

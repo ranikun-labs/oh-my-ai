@@ -460,6 +460,34 @@ test("detached + clean: installs dev-main-flow only when it was installed before
   assert.deepEqual(calls, [["install-shared", "install-dev-main-flow"]]);
 });
 
+// RPL-264: 기본 대상은 main 이다. 원격에 main 이 있으면 main 을 따른다(targetBranch 를 넘기지 않는다).
+test("RPL-264 detached + default target: origin has main, follows origin/main without an explicit targetBranch", () => {
+  const f = manage(detachedFixture("rpl264-main-default"));
+  const target = advanceRemote(f);
+  const calls = [];
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, runInstall: fakeInstall(calls) });
+  assert.equal(out.applied, true, JSON.stringify(out));
+  assert.equal(head(f), target);
+  assert.deepEqual(calls, [["install-shared"]]);
+});
+
+// RPL-264: 원격에 main 이 없으면(전환 전) master 로 fallback 한다. 기존 설치 호환.
+test("RPL-264 detached + default target: origin has no main, falls back to master", () => {
+  const f = manage(detachedFixture("rpl264-master-fallback"));
+  // 원격의 main 을 master 로 옮긴다(전환 전 상태). 클론은 그대로 둔다.
+  git(f.remote, ["update-ref", "refs/heads/master", "refs/heads/main"]);
+  git(f.remote, ["symbolic-ref", "HEAD", "refs/heads/master"]);
+  git(f.remote, ["update-ref", "-d", "refs/heads/main"]);
+  fs.writeFileSync(path.join(f.seed, "VERSION"), "master-1\n");
+  git(f.seed, ["commit", "-qam", "master advance"]);
+  git(f.seed, ["push", "-q", "origin", "HEAD:refs/heads/master"]);
+  const target = git(f.seed, ["rev-parse", "HEAD"]);
+  const calls = [];
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, runInstall: fakeInstall(calls) });
+  assert.equal(out.applied, true, JSON.stringify(out));
+  assert.equal(head(f), target);
+});
+
 test("detached + dirty tracked file: skipped without fetch, stamp, or install", () => {
   const f = manage(detachedFixture("detached-dirty"));
   advanceRemote(f);
