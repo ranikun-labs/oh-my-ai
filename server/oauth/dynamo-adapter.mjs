@@ -343,7 +343,7 @@ class DynamoAdapter {
    * (1) 실패는 던진다(폐기가 확정되지 않았다). (2) 실패는 RevokeRetry 표식을 남기고 돌려준다.
    */
   async revokeGrantRecord(grantId) {
-    // revoked가 실제로 확정됐는지만 표식 TTL 판단에 쓴다. grant가 없던 경우(조건 실패)는 확정이 아니다.
+    // 표식 TTL 판단용 확정 여부(계약 §17.2.c): revoked 확정 또는 grant 없음이면 확정이다.
     let revoked = false;
     try {
       await withBoundedRetry(() => this.send(new this.c.UpdateCommand({
@@ -358,10 +358,13 @@ class DynamoAdapter {
     } catch (err) {
       if (err?.name !== "ConditionalCheckFailedException") {
         // 폐기 쓰기가 확정되지 않았다. 성공으로 보지 않고 재시도 표식을 남긴 뒤 던진다(fail-closed, RPL-448 Lane C).
-        await this.markRevokeRetryBestEffort(grantId, { revoked: false });
+        // 표식 TTL은 grant를 다시 읽어 확정 여부가 맞을 때만 붙인다. 읽지 못하면 확정이 아니다.
+        const confirmed = await grantRevokedOrAbsent(this, this.tableName, grantId);
+        await this.markRevokeRetryBestEffort(grantId, { revoked: confirmed });
         throw err;
       }
-      // grant가 이미 없음: 정리만 한다
+      // grant가 이미 없음: 폐기할 대상이 없으므로 확정으로 보고 정리만 한다(계약 §17.2.c).
+      revoked = true;
     }
     let cleaned = true;
     try {
@@ -387,6 +390,27 @@ class DynamoAdapter {
         Item: item,
         ConditionExpression: "attribute_not_exists(#pk)",
         ExpressionAttributeNames: { "#pk": "pk" },
+      }));
+    } catch (err) {
+      if (err?.name !== "ConditionalCheckFailedException") throw err;
+      // 표식이 이미 있다: 확정 여부에 맞춰 TTL을 갱신(확정)하거나 제거(미확정)한다.
+      await this.setMarkerTtl(grantId, revoked);
+    }
+  }
+
+  // 이미 있는 표식의 TTL을 확정 상태에 맞춘다. 표식이 그 사이 사라졌다면 무시한다.
+  async setMarkerTtl(grantId, confirmed) {
+    const pk = revokeRetryPk(grantId);
+    const cmd = confirmed
+      ? { UpdateExpression: "SET #ttl = :ttl", ExpressionAttributeValues: { ":ttl": this.now() + REVOKE_RETRY_TTL_SECONDS } }
+      : { UpdateExpression: "REMOVE #ttl" };
+    try {
+      await this.send(new this.c.UpdateCommand({
+        TableName: this.tableName,
+        Key: { pk },
+        ConditionExpression: "attribute_exists(#pk)",
+        ExpressionAttributeNames: { "#pk": "pk", "#ttl": "ttl" },
+        ...cmd,
       }));
     } catch (err) {
       if (err?.name !== "ConditionalCheckFailedException") throw err;
@@ -490,6 +514,34 @@ export function createDynamoReadStore({ client, commands, tableName, accountStat
   };
 }
 
+// 폐기 확정 판단(계약 §17.2.c 표식 확정 규칙): grant가 없거나 revoked=true면 확정이다.
+// 읽지 못하면(스로틀 등) 확정이 아니다. 호출자는 그 경우 표식에 TTL을 두지 않는다.
+async function grantRevokedOrAbsent(adapter, tableName, grantId) {
+  try {
+    const res = await adapter.send(new adapter.c.GetCommand({
+      TableName: tableName, Key: { pk: grantPk(grantId) }, ConsistentRead: true,
+    }));
+    return !res?.Item || res.Item.revoked === true;
+  } catch {
+    return false;
+  }
+}
+
+// 경보 로그 기록이 실패하면 stuckLoggedAt을 풀어 다음 실행이 다시 남기게 한다.
+async function releaseStuckAlarm(adapter, tableName, pk) {
+  try {
+    await adapter.send(new adapter.c.UpdateCommand({
+      TableName: tableName,
+      Key: { pk },
+      UpdateExpression: "REMOVE #sl",
+      ConditionExpression: "attribute_exists(#pk)",
+      ExpressionAttributeNames: { "#sl": "stuckLoggedAt", "#pk": "pk" },
+    }));
+  } catch (err) {
+    if (err?.name !== "ConditionalCheckFailedException") throw err;
+  }
+}
+
 // 경보를 표식당 1회만 남기도록 stuckLoggedAt을 조건부로 기록한다. 이미 기록돼 있으면 false다.
 async function claimStuckAlarm(adapter, tableName, pk, at) {
   try {
@@ -517,6 +569,12 @@ async function claimStuckAlarm(adapter, tableName, pk, at) {
  * 실패: 폐기 쓰기나 정리가 실패하면 성공으로 치지 않는다. 표식에 시도 횟수, 다음 시각, 마지막 오류 이름을 남긴다.
  *       지연은 base × 2^시도횟수로 늘리고 cap에서 멈춘다. 실패는 던지지 않고 summary.failed로 센다.
  * 표식 갱신마저 실패하면 드레인을 중단하고 던진다. 표식은 그대로 남아 다음 호출이 다시 처리한다.
+ * TTL(계약 §17.2.c): 폐기 확정(grant revoked=true 또는 grant 없음)이면 실패 갱신마다 7일 ttl을 갱신한다.
+ *   확정이 아니면 grant를 다시 읽어 판단하고, 확정이 아니거나 읽지 못하면 기존 ttl을 REMOVE한다. 미확정 표식은 ttl로 사라지지 않는다.
+ * 정체 경보: 시도 횟수가 stuckAttempts 이상이면 revoke_retry_stuck 로그를 표식당 1회 남긴다(stuckLoggedAt 조건부 기록).
+ *   경보 기록 오류나 log 함수 예외는 drain을 멈추지 않는다. summary.alarmFailed로 집계하고, 로그가 나가지 못했으면
+ *   stuckLoggedAt을 풀어 다음 실행이 다시 시도하게 한다. 풀기도 실패하면 그 경보는 빠질 수 있다(알려진 한계).
+ * summary: { examined, done, absent, deferred, failed, stuck, alarmFailed }.
  */
 export async function drainRevokeRetries({
   client, commands, tableName, grantIds, limit = 10,
@@ -541,7 +599,7 @@ export async function drainRevokeRetries({
     retry: { sleep: realSleep, random: Math.random, ...DEFAULT_RETRY, ...retry },
   });
   // stuck: 이번 drain에서 시도 횟수가 stuckAttempts 이상인 표식 수. 포기하지 않고 계속 처리 대상으로 둔다.
-  const summary = { examined: 0, done: 0, absent: 0, deferred: 0, failed: 0, stuck: 0 };
+  const summary = { examined: 0, done: 0, absent: 0, deferred: 0, failed: 0, stuck: 0, alarmFailed: 0 };
 
   for (const grantId of [...new Set(grantIds)].slice(0, limit)) {
     summary.examined += 1;
@@ -573,6 +631,7 @@ export async function drainRevokeRetries({
         revokeConfirmed = true;
       } catch (err) {
         if (err?.name !== "ConditionalCheckFailedException") throw err;
+        revokeConfirmed = true; // grant가 없다: 확정으로 본다(계약 §17.2.c)
       }
       // 4) 토큰 정리(grantId-index 질의 후 삭제). 실패하면 던진다.
       await adapter.cleanupGrantTokens(grantId);
@@ -585,18 +644,20 @@ export async function drainRevokeRetries({
       const attempts = seenAttempts;
       const newAttempts = attempts + 1;
       const delay = Math.min(backoff.capSeconds, backoff.baseSeconds * 2 ** attempts);
-      // 폐기가 확정된 경우에만 TTL을 붙인다. 미확정이면 기존 표식의 TTL을 건드리지 않고 두며, 새로 붙이지도 않는다.
-      const names = { "#a": "attempts", "#nx": "nextAt", "#le": "lastError", "#pk": "pk" };
+      // TTL: 확정이면 갱신, 미확정이면 제거. 미확정 표식은 ttl로 사라지면 안 된다(계약 §17.2.c).
+      const confirmed = revokeConfirmed || await grantRevokedOrAbsent(adapter, tableName, grantId);
+      const names = { "#a": "attempts", "#nx": "nextAt", "#le": "lastError", "#pk": "pk", "#ttl": "ttl" };
       const values = {
         ":n": newAttempts,
         ":next": now() + delay,
         ":e": String(err?.cause?.name ?? err?.name ?? "unknown"),
       };
       let expr = "SET #a = :n, #nx = :next, #le = :e";
-      if (revokeConfirmed) {
-        names["#ttl"] = "ttl";
+      if (confirmed) {
         values[":ttl"] = now() + REVOKE_RETRY_TTL_SECONDS;
         expr += ", #ttl = :ttl";
+      } else {
+        expr += " REMOVE #ttl";
       }
       let wrote = false;
       try {
@@ -616,16 +677,27 @@ export async function drainRevokeRetries({
       if (wrote && newAttempts >= stuckAttempts) {
         summary.stuck += 1;
         // 경보는 표식당 1회다. stuckLoggedAt을 조건부로 한 번만 쓰고, 성공한 실행만 로그를 남긴다(동시 실행에도 1회).
-        const claimed = await claimStuckAlarm(adapter, tableName, pk, now());
+        // 경보 실패는 drain을 멈추지 않는다(F2). 기록이 안 됐으면 다음 실행이 다시 시도한다.
+        let claimed = false;
+        try {
+          claimed = await claimStuckAlarm(adapter, tableName, pk, now());
+        } catch {
+          summary.alarmFailed += 1;
+        }
         if (claimed) {
-          log({
-            level: "warn",
-            event: "revoke_retry_stuck",
-            grantIdHash: sha256Hex(grantId),
-            attempts: newAttempts,
-            lastError: values[":e"],
-            at: now(),
-          });
+          try {
+            log({
+              level: "warn",
+              event: "revoke_retry_stuck",
+              grantIdHash: sha256Hex(grantId),
+              attempts: newAttempts,
+              lastError: values[":e"],
+              at: now(),
+            });
+          } catch {
+            summary.alarmFailed += 1;
+            await releaseStuckAlarm(adapter, tableName, pk).catch(() => {});
+          }
         }
       }
     }

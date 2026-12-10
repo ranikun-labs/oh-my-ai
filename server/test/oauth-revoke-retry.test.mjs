@@ -10,6 +10,7 @@ const GID = "grant-rr-1";
 let clock = 1000;
 const now = () => clock;
 const markerPk = (gid) => `RevokeRetry#${gid}`;
+const DAY_SECONDS = adapterMod.REVOKE_RETRY_TTL_SECONDS;
 
 function seed(ddb, gid = GID, tokens = 2) {
   ddb.rawPut(TABLE, { pk: `Grant#${gid}`, model: "Grant", grantId: gid, payload: { grantId: gid }, issuedAt: 1 });
@@ -101,7 +102,7 @@ describe("RR-2: drainRevokeRetries 실행 함수", () => {
     await assert.rejects(() => grantAdapter(ddb).revokeGrantRecord(GID));
     ddb.client.hook = null;
     const summary = await drain(ddb, [GID]);
-    assert.deepEqual(summary, { examined: 1, done: 1, absent: 0, deferred: 0, failed: 0, stuck: 0 });
+    assert.deepEqual(summary, { examined: 1, done: 1, absent: 0, deferred: 0, failed: 0, stuck: 0, alarmFailed: 0 });
     assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${GID}` })?.revoked, true);
     assert.equal(ddb.rawGet(TABLE, { pk: `AccessToken#${GID}-t0` }), undefined);
     assert.equal(ddb.rawGet(TABLE, { pk: `AccessToken#${GID}-t1` }), undefined);
@@ -117,7 +118,7 @@ describe("RR-2: drainRevokeRetries 실행 함수", () => {
     ddb.client.hook = null;
     await drain(ddb, [GID]);
     const again = await drain(ddb, [GID]);
-    assert.deepEqual(again, { examined: 1, done: 0, absent: 1, deferred: 0, failed: 0, stuck: 0 });
+    assert.deepEqual(again, { examined: 1, done: 0, absent: 1, deferred: 0, failed: 0, stuck: 0, alarmFailed: 0 });
     assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${GID}` })?.revoked, true);
   });
 
@@ -149,7 +150,7 @@ describe("RR-2: drainRevokeRetries 실행 함수", () => {
     await drain(ddb, [GID]);
     ddb.client.hook = null;
     clock = 1000 + 59;
-    assert.deepEqual(await drain(ddb, [GID]), { examined: 1, done: 0, absent: 0, deferred: 1, failed: 0, stuck: 0 });
+    assert.deepEqual(await drain(ddb, [GID]), { examined: 1, done: 0, absent: 0, deferred: 1, failed: 0, stuck: 0, alarmFailed: 0 });
     clock = 1000 + 60;
     assert.equal((await drain(ddb, [GID])).done, 1);
     assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) }), undefined);
@@ -238,7 +239,6 @@ describe("RR-2: drainRevokeRetries 실행 함수", () => {
 });
 
 describe("RR-3: 표식 보존(TTL 규칙)과 정체 경보(RPL-448 Lane C 보강)", () => {
-  const DAY_SECONDS = adapterMod.REVOKE_RETRY_TTL_SECONDS;
 
   test("폐기가 확정되지 않은 표식에는 ttl 속성이 없다 (수정 전 FAIL: 생성 시 7일 ttl이 붙음)", async () => {
     clock = 1000;
@@ -264,7 +264,7 @@ describe("RR-3: 표식 보존(TTL 규칙)과 정체 경보(RPL-448 Lane C 보강
     assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) })?.ttl, 1000 + DAY_SECONDS);
   });
 
-  test("grant 레코드가 이미 없던 경우(폐기 확정 아님)에는 정리 실패 표식에도 ttl을 붙이지 않는다 (수정 전 FAIL: 생성 시 ttl)", async () => {
+  test("grant 레코드가 이미 없으면 확정으로 보고, 정리 실패 표식에 7일 ttl을 붙인다 (계약 §17.2.c, 수정 전 FAIL: ttl 없음)", async () => {
     clock = 1000;
     const ddb = createFakeDynamo();
     ddb.rawPut(TABLE, { pk: `AccessToken#${GID}-t0`, model: "AccessToken", grantId: GID, payload: { grantId: GID }, issuedAt: 1 });
@@ -272,7 +272,7 @@ describe("RR-3: 표식 보존(TTL 규칙)과 정체 경보(RPL-448 Lane C 보강
     await grantAdapter(ddb).revokeGrantRecord(GID);
     ddb.client.hook = null;
     assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${GID}` }), undefined);
-    assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) })?.ttl, undefined, "폐기가 확정되지 않았으므로 TTL 없음");
+    assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) })?.ttl, 1000 + DAY_SECONDS);
   });
 
   test("drain에서 폐기 쓰기가 계속 실패해도 표식에 ttl을 붙이지 않는다 (수정 전 PASS 예상: 회귀 가드)", async () => {
@@ -383,5 +383,156 @@ describe("RR-3: 표식 보존(TTL 규칙)과 정체 경보(RPL-448 Lane C 보강
     assert.equal(s.done, 0);
     assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${GID}` })?.revoked, undefined);
     assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) })?.lastError, "ThrottlingError");
+  });
+});
+
+// Grant 쪽 조회·갱신 실패를 주입한다(표식 TTL 확정 판단 검증용).
+function failGrantRead(ddb, errorName = "ThrottlingError") {
+  ddb.client.hook = (name, input) => {
+    const pk = String(input?.Key?.pk ?? "");
+    if ((name === "GetCommand" || name === "UpdateCommand") && pk.startsWith("Grant#")) {
+      throw Object.assign(new Error(`injected ${errorName}`), { name: errorName });
+    }
+  };
+}
+
+describe("RR-4: 폐기 확정 판단과 표식 TTL 갱신(계약 §17.2.c, Owner 결정 수정)", () => {
+  test("A. drain: grant가 없어 조건부 갱신이 실패하면 확정으로 보고 정리 실패 표식에 7일 ttl을 붙인다 (수정 전 FAIL: ttl 없음)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    ddb.rawPut(TABLE, { pk: `AccessToken#${GID}-t0`, model: "AccessToken", grantId: GID, payload: { grantId: GID }, issuedAt: 1 });
+    ddb.rawPut(TABLE, { pk: markerPk(GID), retryGrantId: GID, attempts: 0, nextAt: 0, createdAt: 1 });
+    failOn(ddb, { command: "DeleteCommand", pkPrefix: "AccessToken#", errorName: "InternalServerError" });
+    const s = await drain(ddb, [GID]);
+    ddb.client.hook = null;
+    assert.equal(s.failed, 1);
+    assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) })?.ttl, 1000 + DAY_SECONDS);
+  });
+
+  test("B1. drain: 이미 ttl이 있는 표식에서 폐기 재확정이 스로틀되고 grant가 revoked가 아니면 ttl을 REMOVE한다 (수정 전 FAIL: ttl 잔존)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    ddb.rawPut(TABLE, { pk: markerPk(GID), retryGrantId: GID, attempts: 0, nextAt: 0, createdAt: 1, ttl: 1100 });
+    failOn(ddb, { command: "UpdateCommand", pkPrefix: "Grant#", errorName: "ThrottlingError" });
+    const s = await drain(ddb, [GID]);
+    ddb.client.hook = null;
+    assert.equal(s.failed, 1);
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${GID}` })?.revoked, undefined);
+    assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) })?.ttl, undefined, "미확정 표식은 ttl로 사라지면 안 된다");
+  });
+
+  test("B2. drain: 재확정이 스로틀돼도 Grant를 다시 읽어 이미 revoked=true면 ttl을 7일로 갱신한다 (수정 전 FAIL: 옛 ttl 1100 잔존)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    ddb.rawPut(TABLE, { pk: `Grant#${GID}`, model: "Grant", grantId: GID, payload: { grantId: GID }, issuedAt: 1, revoked: true });
+    ddb.rawPut(TABLE, { pk: markerPk(GID), retryGrantId: GID, attempts: 0, nextAt: 0, createdAt: 1, ttl: 1100 });
+    failOn(ddb, { command: "UpdateCommand", pkPrefix: "Grant#", errorName: "ThrottlingError" });
+    const s = await drain(ddb, [GID]);
+    ddb.client.hook = null;
+    assert.equal(s.failed, 1);
+    assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) })?.ttl, 1000 + DAY_SECONDS, "확정이면 실패할 때마다 ttl을 갱신한다");
+  });
+
+  test("B3. drain: Grant를 확인할 수 없으면(읽기 실패) 확정으로 보지 않고 ttl을 REMOVE한다 (수정 전 FAIL: ttl 잔존)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    ddb.rawPut(TABLE, { pk: markerPk(GID), retryGrantId: GID, attempts: 0, nextAt: 0, createdAt: 1, ttl: 1100 });
+    failGrantRead(ddb);
+    const s = await drain(ddb, [GID]);
+    ddb.client.hook = null;
+    assert.equal(s.failed, 1);
+    assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) })?.ttl, undefined);
+  });
+
+  test("B4. revokeGrantRecord: 폐기 쓰기가 비스로틀로 실패하고 표식에 기존 ttl이 있으면, 미확정이므로 ttl을 REMOVE한다 (수정 전 FAIL: ttl 잔존)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    ddb.rawPut(TABLE, { pk: markerPk(GID), retryGrantId: GID, attempts: 0, nextAt: 0, createdAt: 1, ttl: 1100 });
+    failOn(ddb, { command: "UpdateCommand", pkPrefix: "Grant#", errorName: "InternalServerError" });
+    await assert.rejects(() => grantAdapter(ddb).revokeGrantRecord(GID));
+    ddb.client.hook = null;
+    assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) })?.ttl, undefined);
+  });
+
+  test("B5. 표식 TTL 갱신 자체가 실패하면 drain은 던지고, 미확정 표식에 ttl이 새로 붙지 않는다 (수정 전 PASS 예상: 회귀 가드)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    ddb.rawPut(TABLE, { pk: markerPk(GID), retryGrantId: GID, attempts: 0, nextAt: 0, createdAt: 1 });
+    ddb.client.hook = (name, input) => {
+      const pk = String(input?.Key?.pk ?? "");
+      if (name === "UpdateCommand" && pk.startsWith("RevokeRetry#")) {
+        throw Object.assign(new Error("injected marker update"), { name: "InternalServerError" });
+      }
+      if (name === "UpdateCommand" && pk.startsWith("Grant#")) {
+        throw Object.assign(new Error("injected throttle"), { name: "ThrottlingError" });
+      }
+    };
+    await assert.rejects(() => drain(ddb, [GID]), (err) => err.name === "InternalServerError");
+    ddb.client.hook = null;
+    assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) })?.ttl, undefined);
+  });
+
+  test("F1. 폐기 확정이 아닌 실패 갱신은 기존 ttl을 REMOVE한다 (PR 421 시절 표식 포함, 수정 전 FAIL: ttl 잔존)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    ddb.rawPut(TABLE, { pk: markerPk(GID), retryGrantId: GID, attempts: 2, nextAt: 0, createdAt: 1, ttl: 1100 });
+    failOn(ddb, { command: "UpdateCommand", pkPrefix: "Grant#", errorName: "ThrottlingError" });
+    await drain(ddb, [GID]);
+    ddb.client.hook = null;
+    const m = ddb.rawGet(TABLE, { pk: markerPk(GID) });
+    assert.equal(m.attempts, 3);
+    assert.equal(m.ttl, undefined);
+  });
+
+  test("F2a. 경보 기록(조건부 쓰기) 오류가 나도 drain은 끝나고 alarmFailed로 집계하며, 다음 실행에서 다시 시도한다 (수정 전 FAIL: drain이 던짐)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    ddb.rawPut(TABLE, { pk: markerPk(GID), retryGrantId: GID, attempts: 4, nextAt: 0, createdAt: 1 });
+    failOn(ddb, { command: "DeleteCommand", pkPrefix: "AccessToken#", errorName: "InternalServerError" });
+    const origSend = ddb.client.send;
+    ddb.client.send = async (command) => {
+      if (command.constructor.name === "UpdateCommand" && command.input.ExpressionAttributeNames?.["#sl"] === "stuckLoggedAt") {
+        throw Object.assign(new Error("injected claim"), { name: "InternalServerError" });
+      }
+      return origSend.call(ddb.client, command);
+    };
+    const logs = [];
+    const s = await drain(ddb, [GID], { log: (r) => logs.push(r) });
+    ddb.client.send = origSend;
+    ddb.client.hook = null;
+    assert.equal(s.alarmFailed, 1);
+    assert.equal(s.failed, 1);
+    assert.equal(logs.length, 0);
+    // 다음 실행에도 정리가 막혀 있어야 표식이 정체 상태로 남는다. 지연(nextAt) 뒤에 다시 시도한다.
+    clock += 2000;
+    failOn(ddb, { command: "DeleteCommand", pkPrefix: "AccessToken#", errorName: "InternalServerError" });
+    const s2 = await drain(ddb, [GID], { log: (r) => logs.push(r) });
+    ddb.client.hook = null;
+    assert.equal(s2.alarmFailed, 0);
+    assert.equal(logs.length, 1, "다음 실행에서 경보를 다시 시도한다");
+  });
+
+  test("F2b. log 함수가 던지면 drain은 끝나고 stuckLoggedAt을 풀어 다음 실행에서 다시 남긴다 (수정 전 FAIL: drain이 던짐)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    ddb.rawPut(TABLE, { pk: markerPk(GID), retryGrantId: GID, attempts: 4, nextAt: 0, createdAt: 1 });
+    failOn(ddb, { command: "DeleteCommand", pkPrefix: "AccessToken#", errorName: "InternalServerError" });
+    const s = await drain(ddb, [GID], { log: () => { throw new Error("log sink down"); } });
+    assert.equal(s.alarmFailed, 1);
+    assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) })?.stuckLoggedAt, undefined, "로그가 실패하면 표식을 다시 경보 대상으로 되돌린다");
+    const logs = [];
+    clock += 2000;
+    failOn(ddb, { command: "DeleteCommand", pkPrefix: "AccessToken#", errorName: "InternalServerError" });
+    await drain(ddb, [GID], { log: (r) => logs.push(r) });
+    ddb.client.hook = null;
+    assert.equal(logs.length, 1);
   });
 });
