@@ -137,6 +137,8 @@ async function main() {
     const r = runVerify(opts);
     if (r.ok) {
       console.log(`검수 기록 확인 통과: PR #${opts.pr} HEAD ${opts.sha.slice(0, 12)}`);
+      // RPL-511: 강도 미확인 허용(ADVISORY)이면 경고를 한 번만 출력한다.
+      if (r.warning) console.log(r.warning);
       process.exit(0);
     }
     console.log(`검수 기록 거부: ${r.stopped_reason} - ${r.message}`);

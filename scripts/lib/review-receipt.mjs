@@ -40,6 +40,22 @@ export const EFFORT_UNKNOWN = "UNKNOWN";
 // 목록에 없는 저장소는 dev 만 허용한다. oh-my-ai 는 dev 가 없어 master 만 허용한다. 다른 저장소의 master(승격)는 허용하지 않는다.
 // gate 등급·main 승격·repo 를 모르는 경우는 거부한다. 고정 HEAD MERGE_READY·필수 체크·rebase·SHA 고정은 그대로 요구한다.
 export const UNKNOWN_ALLOW_LABEL = "dev+low";
+// RPL-511 (Owner 2026-12-10, Jira 코멘트 11409): 등급별 강도 증거 모드. ADVISORY 는 강도 미확인(UNKNOWN)을 경고와 함께 허용한다.
+// STRICT 는 강도 미확인을 차단한다. 기본은 STRICT 이고, low 만 기존 RPL-495 동작을 유지하려고 ADVISORY 다.
+// ADVISORY 는 독립 검수 생략이 아니다. 고정 HEAD MERGE_READY·요청 모델·강도 정책·필수 CI·rebase·SHA 고정은 그대로 요구한다.
+export const EVIDENCE_MODES = Object.freeze(["ADVISORY", "STRICT"]);
+// 코드 상한: ADVISORY 를 줄 수 있는 등급. 정책 파일이 high·gate 를 ADVISORY 로 바꿔도 무시한다(정책으로 넓히지 못하게 한다).
+export const ADVISORY_CEILING = Object.freeze(["low", "standard"]);
+export const FALLBACK_EVIDENCE_MODE = Object.freeze({ default: "STRICT", grades: Object.freeze({ low: "ADVISORY" }) });
+// 판정 세 갈래 라벨(결과 evidence 필드): observed(관측 강도로 판정), policy-proof(관측 강도 + 비공개 정책 대조),
+// unknown-advisory(강도 미확인, ADVISORY 허용, 경고 1회), unknown-no-condition(강도 조건 없는 등급이라 UNKNOWN 무관).
+export const EVIDENCE_PATH = Object.freeze({ observed: "observed", policyProof: "policy-proof", unknownAdvisory: "unknown-advisory", unknownNoCondition: "unknown-no-condition" });
+export function advisoryVia(grade) {
+  return grade === "low" ? UNKNOWN_ALLOW_LABEL : `ADVISORY+${grade}`;
+}
+export function advisoryWarning(grade) {
+  return `경고: ${grade} 등급 영수증의 검수 강도를 확인하지 못해(UNKNOWN) ADVISORY 로 허용했습니다. 실행 강도를 런타임에서 확인해 기록하세요`;
+}
 // RPL-511: 통합 브랜치·병합 방식은 config/review-policy.json 의 조직 정책 값이다. 키가 없거나 형식이 틀리면 아래 기본값(코드)으로 돌아간다.
 // 기본값은 정책 파일이 없을 때의 동작과 같다. 기본값도 안전 계약을 어기지 않는다(main 은 통합 브랜치가 될 수 없다).
 export const FALLBACK_INTEGRATION_BASES = Object.freeze({
@@ -98,7 +114,8 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
   const out = {
     integration: FALLBACK_INTEGRATION_BASES,
     mergeMethod: FALLBACK_MERGE_METHOD,
-    sources: { integration: "default", mergeMethod: "default" },
+    sources: { integration: "default", mergeMethod: "default", evidenceMode: "default" },
+    evidenceMode: FALLBACK_EVIDENCE_MODE,
     path: policyPath,
     trust: trust === "base-ref" ? BASE_REF : "file",
     warnings: [],
@@ -145,7 +162,40 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
       out.warnings.push(`merge_methods.integration: ${JSON.stringify(v)}은(는) 허용되지 않습니다(허용: ${MERGE_METHODS.join("|")}) → ${FALLBACK_MERGE_METHOD} 사용`);
     }
   }
+  // RPL-511: evidence_mode 는 등급별 ADVISORY/STRICT 다. 값이 틀리면 그 키만 기본값(STRICT, low 는 ADVISORY)으로 둔다.
+  // 코드 상한(ADVISORY_CEILING) 밖의 등급을 ADVISORY 로 주면 무시하고 경고한다(정책으로 넓히지 않는다).
+  if (raw?.evidence_mode !== undefined) {
+    const em = raw.evidence_mode;
+    if (!em || typeof em !== "object" || Array.isArray(em) || !em.grades || typeof em.grades !== "object" || Array.isArray(em.grades)) {
+      out.warnings.push("evidence_mode 는 {grades:{등급:ADVISORY|STRICT}} 객체여야 합니다 → 기본값 사용");
+    } else {
+      const grades = { ...FALLBACK_EVIDENCE_MODE.grades };
+      let ok = true;
+      for (const [g, m] of Object.entries(em.grades)) {
+        if (!EVIDENCE_MODES.includes(m) || !GRADE_ORDER.includes(g)) {
+          out.warnings.push(`evidence_mode.grades.${g}: ${JSON.stringify(m)}은(는) 허용되지 않습니다 → STRICT 사용`);
+          grades[g] = "STRICT";
+          ok = false;
+        } else if (m === "ADVISORY" && !ADVISORY_CEILING.includes(g)) {
+          out.warnings.push(`evidence_mode.grades.${g}: ADVISORY는 ${g} 등급에 줄 수 없습니다(상한: ${ADVISORY_CEILING.join("|")}) → STRICT 사용`);
+          grades[g] = "STRICT";
+          ok = false;
+        } else {
+          grades[g] = m;
+        }
+      }
+      out.evidenceMode = Object.freeze({ default: "STRICT", grades: Object.freeze(grades) });
+      out.sources.evidenceMode = ok ? "policy-file" : "policy-file-partial";
+    }
+  }
   return out;
+}
+
+// 등급의 강도 증거 모드. 값이 없으면 STRICT 다. 상한 밖 등급은 항상 STRICT 다.
+export function evidenceModeFor(branchPolicy, grade) {
+  const em = branchPolicy?.evidenceMode ?? FALLBACK_EVIDENCE_MODE;
+  const m = Object.hasOwn(em.grades ?? {}, grade) ? em.grades[grade] : (em.default ?? "STRICT");
+  return m === "ADVISORY" && ADVISORY_CEILING.includes(grade) ? "ADVISORY" : "STRICT";
 }
 
 // 통합 브랜치(저장소별 목록)인지. base 를 모르면(null·undefined) false 다. main 은 정책 값과 무관하게 false 다.
@@ -161,8 +211,10 @@ export function isIntegrationBase(repo, base, branchPolicy = null) {
   const allowed = Object.hasOwn(bp.integration.repos, repo) ? bp.integration.repos[repo] : bp.integration.default;
   return allowed.includes(base);
 }
+// RPL-511: 강도 미확인(UNKNOWN) 허용은 등급이 ADVISORY 이고 base 가 통합 브랜치일 때만 참이다. 정책은 base 브랜치 버전을 쓴다(호출자가 넘긴 값이 없으면).
 export function unknownEffortAllowedFor(repo, base, grade, branchPolicy = null) {
-  return grade === "low" && isIntegrationBase(repo, base, branchPolicy);
+  const bp = branchPolicy ?? loadActiveBranchPolicy();
+  return evidenceModeFor(bp, grade) === "ADVISORY" && isIntegrationBase(repo, base, bp);
 }
 // RPL-495 후속: 통합 브랜치가 아닌 base(main 승격 포함)로 가는 병합은 영수증이 있어도 AI가 하지 않는다.
 export const OWNER_CONFIRM_BASE_MESSAGE = "main 승격·비통합 브랜치 병합은 Owner 확인 대상(AI 병합 금지)";
@@ -411,7 +463,7 @@ export function buildCheckContext(receipt, { root, cwd }) {
 // relaxed(RPL-495): 허용 저장소·브랜치 대상이면 "최하위 강도까지 보장" 판정을 생략하고, 켜진 강도 중 가장 높은 강도로만 판정한다.
 // 모델 허용 여부·켜진 강도 1개 이상·모델 등급 상한(요구 등급 이상)·HIGH/EXPERT 의 비공개 정책 요구는 그대로 본다.
 // lowWithoutBase: 서버 측 판정(base 를 모름)에서만 true. 옛 RPL-460 규칙대로 강도 조건 없는 low 만 UNKNOWN 을 통과시킨다.
-function effortIndependentCover(tuple, grade, policy, privatePolicy, relaxed = false, lowWithoutBase = false) {
+export function effortIndependentCover(tuple, grade, policy, privatePolicy, relaxed = false, lowWithoutBase = false) {
   const blocked = (message) => ({ ok: false, reason: RECEIPT_REASON.evidence, message: `${EVIDENCE_TAG}: ${message}` });
   const provider = tuple.provider ?? DEFAULT_PROVIDER;
   if (privatePolicy !== null) {
@@ -433,7 +485,7 @@ function effortIndependentCover(tuple, grade, policy, privatePolicy, relaxed = f
       if (resolvedTop === null || GRADE_ORDER.indexOf(resolvedTop) < GRADE_ORDER.indexOf(grade)) {
         return blocked(`검수자 ${provider}/${tuple.model}는 비공개 정책에서 ${grade} 등급까지 허용되지 않아 강도 미확인(UNKNOWN) 영수증으로도 통과시키지 않습니다`);
       }
-      return { ok: true, via: UNKNOWN_ALLOW_LABEL };
+      return { ok: true, via: advisoryVia(grade) };
     }
     if (onLevels.length === 0) {
       return blocked(`검수자 ${provider}/${tuple.model}는 비공개 정책에서 켜진 강도가 없어 강도를 판정하지 못했습니다(UNKNOWN)`);
@@ -448,7 +500,7 @@ function effortIndependentCover(tuple, grade, policy, privatePolicy, relaxed = f
     return { ok: true };
   }
   if (!LEGACY_GRADES.includes(grade)) return blocked(`${grade} 등급은 검수 강도를 확인하지 못하면(UNKNOWN) 인정되지 않습니다`);
-  if (relaxed) return { ok: true, via: UNKNOWN_ALLOW_LABEL };
+  if (relaxed) return { ok: true, via: advisoryVia(grade) };
   const rule = policy?.legacy?.grades?.[grade];
   if (!rule || typeof rule !== "object") return blocked(`${grade} 등급의 강도 조건을 정책에서 찾지 못해 강도를 확인할 수 없습니다(UNKNOWN)`);
   const minEffort = rule.min_effort;
@@ -611,7 +663,14 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
     return fail(RECEIPT_REASON.rejected, "검수자와 작성자가 같아 독립 검수로 인정하지 않습니다");
   }
   // via: UNKNOWN 이 완화(dev+low)로 통과했을 때만 붙는다. 판정 출력의 허용 사유 줄에 쓴다.
-  return cover.via ? { ok: true, via: cover.via } : { ok: true };
+  // RPL-511 세 갈래 라벨: 강도 미확인 허용(unknown-advisory, 경고 1회), 관측 강도 + 비공개 정책 대조(policy-proof), 관측 강도(observed).
+  // 강도 조건이 없는 등급의 UNKNOWN 통과는 unknown-no-condition 이다.
+  if (cover.via) return { ok: true, via: cover.via, evidence: EVIDENCE_PATH.unknownAdvisory, warning: advisoryWarning(grade) };
+  const observed = receipt.effort_evidence === "runtime_observed";
+  const evidence = !observed
+    ? EVIDENCE_PATH.unknownNoCondition
+    : privatePolicy !== null && privatePolicy !== undefined ? EVIDENCE_PATH.policyProof : EVIDENCE_PATH.observed;
+  return { ok: true, evidence };
 }
 
 // 병합 직전 검증의 단일 진입점. 파일 읽기와 로컬 git diff(delta 전용)만 쓰며 네트워크를 쓰지 않는다.
@@ -666,7 +725,11 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   const result = checkReceipt(receipt, { repo, pr, sha }, policy, loadPrivateReviewGrades(env), ctx, { base, repo, branchPolicy: bp });
   if (!result.ok) return { ok: false, stopped_reason: result.reason, message: result.message };
   // RPL-495: UNKNOWN 이 허용 사유로 통과했으면 판정 출력에 그 사유를 명시한다(요청값을 실제 강도로 기록하지 않는다).
-  return result.via ? { ok: true, receipt, note: `UNKNOWN 허용 사유: ${result.via}(RPL-495)` } : { ok: true, receipt };
+  // RPL-511: 판정 라벨(evidence)과 경고(warning, 한 번만 출력)를 함께 돌려준다.
+  const out = { ok: true, receipt, evidence: result.evidence };
+  if (result.via) out.note = `UNKNOWN 허용 사유: ${result.via}(RPL-495)`;
+  if (result.warning) out.warning = result.warning;
+  return out;
 }
 
 function writeJsonAtomic(file, value) {
