@@ -299,7 +299,7 @@ Tests: FX-MP-032 to FX-MP-053 in `scripts/test-model-policy.mjs` (fixture git re
 3. Why the environment and not `policy-source.json`: a Cloud container starts fresh each session, so a file written into the config directory does not persist. `policy-source.json` is the local setup. Cloud uses the environment only.
 4. Verify once: start a Cloud session. The install output shows `approved_sha`, `code` (`INSTALLED` or `ALREADY_INSTALLED`), and `runtime.active`. `runtime.active: true` also needs the capabilities file in the approved commit.
 
-**Impact of the exact-tip rule (current contract).** The approved SHA must equal the trusted tip. Any commit on the trusted branch moves the tip, including a commit that does not touch the policy. Such a commit blocks new installs with `INSTALL_SHA_MISMATCH` until the Owner updates the value. The installed policy is kept (test FX-MP-090). This is an exact-commit rule, not an ancestor check: an approved commit that is an ancestor of a newer tip is refused. Avoiding the per-commit update needs an Owner decision, because the alternatives relax the RPL-475 rule that approval is an exact commit.
+**Impact of the exact-tip rule (current contract).** The approved SHA must equal the trusted tip. Any commit on the trusted branch moves the tip, including a commit that does not touch the policy. Such a commit blocks new installs with `INSTALL_SHA_MISMATCH` until the Owner updates the value. The installed policy is kept (test FX-MP-090). This applies only to a local or already-installed environment. A new Cloud session has no previous install, so until the approved SHA is updated it is refused with `POLICY_MISSING`. This is an exact-commit rule, not an ancestor check: an approved commit that is an ancestor of a newer tip is refused. Avoiding the per-commit update needs an Owner decision, because the alternatives relax the RPL-475 rule that approval is an exact commit.
 
 **Policy release procedure:** every policy change needs a new approved SHA. Cloud sessions start in a fresh container, so there is no previously installed copy to fall back on. Until the Owner sets `OH_MY_AI_POLICY_APPROVED_SHA` (or `approved_sha`), the install is refused with `INSTALL_SHA_MISSING`, the active policy is missing, and the guard denies execution with `POLICY_MISSING`. This is fail-closed by design.
 
@@ -319,7 +319,7 @@ Tests: FX-MP-032 to FX-MP-053 in `scripts/test-model-policy.mjs` (fixture git re
 Paths through which a repository file can deliver these values (checked by reading the files; not executed against the runtime):
 - The `env` block of `.claude/settings.json`. The file has no `env` key today. Adding one is not a protected-path change.
 - `make install-shared` (Makefile) runs `./setup.sh --install-shared`, then `scripts/cloud-setup-model-policy.sh` when `CLAUDE_CODE_REMOTE=true`. `make install` depends on `install-shared`. The Makefile calls `setup.sh`, not the other way round.
-- The session-start auto-update (`scripts/lib/session-start-auto-update.mjs`, opt-in with `OH_MY_AI_AUTO_UPDATE=1`) moves the checkout and then re-runs `make install-shared` in the background. It passes its parent environment unchanged (`childEnv = { ...env }`), so a value set in the session reaches the cloud script.
+- The session-start auto-update (`scripts/lib/session-start-auto-update.mjs`, opt-in with `OH_MY_AI_AUTO_UPDATE=1`) moves the checkout and then re-runs `make install-shared` in the background. It passes its parent environment unchanged (`childEnv = { ...env }`), so a value set in the session reaches the cloud script. Only the git repository redirect variables listed in `INHERITED_GIT_REPO_ENV` are removed. `OH_MY_AI_*` values are passed through unchanged.
 
 A change that sets an `OH_MY_AI_POLICY_*` value, or writes the policy source or the active policy file, from a repository file weakens this gate. It requires Owner confirmation. The protected-path list does not cover these files yet. That decision waits for the Owner.
 
@@ -352,7 +352,7 @@ The values are set in the Cloud environment settings. There is no per-session in
 **2. Update after a new commit (`INSTALL_SHA_MISMATCH`).**
 1. A new commit on the trusted branch moved the tip. Check that the commit is the one the Owner approves (a policy change, or an unrelated commit that the Owner accepts).
 2. Update `OH_MY_AI_POLICY_APPROVED_SHA` to the new tip SHA in the environment settings.
-3. The next session installs. The installed policy is kept until then.
+3. The next session installs. The installed policy is kept until then. This applies only to a local or already-installed environment. A new Cloud session has no previous install, so until the approved SHA is updated it is refused with `POLICY_MISSING`.
 
 **3. Recovery when a new Cloud session install fails.** Read `code` in the install output first.
 - `INSTALL_SHA_MISSING`: the variable is not set or is not a full SHA. Set it (step 1).
@@ -384,7 +384,7 @@ Each row says whether the check ran here or is static. "NOT_RUN" means it has no
 ### Repo-delivered paths and the auto-update
 
 - `make install-shared` (Makefile) runs `./setup.sh --install-shared`, then `scripts/cloud-setup-model-policy.sh` when `CLAUDE_CODE_REMOTE=true`.
-- PR #403 (`feat(auto-update): RPL-481 ...`, closed, branch `claude/affectionate-darwin-cmqwsu-rpl481`) is the SessionStart auto-update in `scripts/lib/session-start-auto-update.mjs`. It is opt-in with `OH_MY_AI_AUTO_UPDATE=1`. After it moves the checkout, it re-runs `make install-shared` in the background and passes its parent environment unchanged (`childEnv = { ...env }`).
+- PR #403 (`feat(auto-update): RPL-481 ...`, merged (rebase, e1cf33d, 2026-12-09), branch `claude/affectionate-darwin-cmqwsu-rpl481`) is the SessionStart auto-update in `scripts/lib/session-start-auto-update.mjs`. It is opt-in with `OH_MY_AI_AUTO_UPDATE=1`. After it moves the checkout, it re-runs `make install-shared` in the background and passes its parent environment unchanged (`childEnv = { ...env }`).
 
 ## Runtime capabilities source (RPL-395)
 
