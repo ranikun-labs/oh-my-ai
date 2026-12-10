@@ -36,13 +36,14 @@ const GIT_TIMEOUT_MS = 5000;
 // effective 가 UNKNOWN 이면 어떤 강도로도 간주하지 않는다. effective 값은 evidence 가 runtime_observed 일 때만 인정한다.
 // 주의: CLI 는 관측을 스스로 증명하지 못한다(호출자가 --reviewer-effort-effective 로 관측값을 넘길 뿐이다).
 export const EFFORT_UNKNOWN = "UNKNOWN";
-// RPL-495: 저장소별 통합 브랜치로 가는 PR 만 강도 미확인(UNKNOWN) 영수증을 허용한다.
+// RPL-495: 저장소별 통합 브랜치로 가는 low 등급 PR 만 강도 미확인(UNKNOWN) 영수증을 허용한다(Owner 결정 2026-12-09: dev 만 완화).
 // 목록에 없는 저장소는 dev 만 허용한다. oh-my-ai 는 dev 가 없어 master 만 허용한다. 다른 저장소의 master(승격)는 허용하지 않는다.
-// repo 를 모르면 거부한다. 고정 HEAD MERGE_READY·필수 체크·rebase·SHA 고정은 그대로 요구한다.
+// gate 등급·main 승격·repo 를 모르는 경우는 거부한다. 고정 HEAD MERGE_READY·필수 체크·rebase·SHA 고정은 그대로 요구한다.
+export const UNKNOWN_ALLOW_LABEL = "dev+low";
 export const DEFAULT_INTEGRATION_BASE_BRANCHES = Object.freeze(["dev"]);
 export const INTEGRATION_BASE_BRANCHES_BY_REPO = Object.freeze({ "ranikun-labs/oh-my-ai": Object.freeze(["master"]) });
-export function unknownEffortAllowedFor(repo, base) {
-  if (typeof repo !== "string" || typeof base !== "string") return false;
+export function unknownEffortAllowedFor(repo, base, grade) {
+  if (typeof repo !== "string" || typeof base !== "string" || grade !== "low") return false;
   const allowed = Object.hasOwn(INTEGRATION_BASE_BRANCHES_BY_REPO, repo) ? INTEGRATION_BASE_BRANCHES_BY_REPO[repo] : DEFAULT_INTEGRATION_BASE_BRANCHES;
   return allowed.includes(base);
 }
@@ -287,10 +288,11 @@ export function buildCheckContext(receipt, { root, cwd }) {
 // RPL-460: 강도가 UNKNOWN 인 검수자(effective 미확인)는 어떤 강도로도 간주하지 않는다. 강도와 무관하게 그 등급을 낼 수 있을 때만 통과한다.
 // 비공개 정책: 이 모델에서 켜진(efforts[level] === true) 모든 강도가 이 등급 이상으로 허용되어야 한다(하나라도 빠지면 차단).
 // 모델이 없거나 disabled 이거나 켜진 강도가 0개면 차단한다.
-// legacy 정책: 그 등급에 강도 조건(min_effort)이 없어야 한다(low). HIGH·EXPERT 는 legacy 규칙이 없으므로 통과시키지 않는다.
+// legacy 정책: 그 등급에 강도 조건(min_effort)이 없어야 하고, UNKNOWN 은 relaxed(dev+low, RPL-495)일 때만 통과한다. HIGH·EXPERT 는 legacy 규칙이 없으므로 통과시키지 않는다.
 // relaxed(RPL-495): 허용 저장소·브랜치 대상이면 "최하위 강도까지 보장" 판정을 생략하고, 켜진 강도 중 가장 높은 강도로만 판정한다.
 // 모델 허용 여부·켜진 강도 1개 이상·모델 등급 상한(요구 등급 이상)·HIGH/EXPERT 의 비공개 정책 요구는 그대로 본다.
-function effortIndependentCover(tuple, grade, policy, privatePolicy, relaxed = false) {
+// lowWithoutBase: 서버 측 판정(base 를 모름)에서만 true. 옛 RPL-460 규칙대로 강도 조건 없는 low 만 UNKNOWN 을 통과시킨다.
+function effortIndependentCover(tuple, grade, policy, privatePolicy, relaxed = false, lowWithoutBase = false) {
   const blocked = (message) => ({ ok: false, reason: RECEIPT_REASON.evidence, message: `${EVIDENCE_TAG}: ${message}` });
   const provider = tuple.provider ?? DEFAULT_PROVIDER;
   if (privatePolicy !== null) {
@@ -312,7 +314,7 @@ function effortIndependentCover(tuple, grade, policy, privatePolicy, relaxed = f
       if (resolvedTop === null || GRADE_ORDER.indexOf(resolvedTop) < GRADE_ORDER.indexOf(grade)) {
         return blocked(`검수자 ${provider}/${tuple.model}는 비공개 정책에서 ${grade} 등급까지 허용되지 않아 강도 미확인(UNKNOWN) 영수증으로도 통과시키지 않습니다`);
       }
-      return { ok: true };
+      return { ok: true, via: UNKNOWN_ALLOW_LABEL };
     }
     if (onLevels.length === 0) {
       return blocked(`검수자 ${provider}/${tuple.model}는 비공개 정책에서 켜진 강도가 없어 강도를 판정하지 못했습니다(UNKNOWN)`);
@@ -327,21 +329,24 @@ function effortIndependentCover(tuple, grade, policy, privatePolicy, relaxed = f
     return { ok: true };
   }
   if (!LEGACY_GRADES.includes(grade)) return blocked(`${grade} 등급은 검수 강도를 확인하지 못하면(UNKNOWN) 인정되지 않습니다`);
-  if (relaxed) return { ok: true };
+  if (relaxed) return { ok: true, via: UNKNOWN_ALLOW_LABEL };
   const rule = policy?.legacy?.grades?.[grade];
   if (!rule || typeof rule !== "object") return blocked(`${grade} 등급의 강도 조건을 정책에서 찾지 못해 강도를 확인할 수 없습니다(UNKNOWN)`);
   const minEffort = rule.min_effort;
   if (minEffort !== null) {
     return blocked(`${grade} 등급은 강도 ${minEffort} 이상이 필요하지만 검수 강도를 확인하지 못했습니다(UNKNOWN). 런타임에서 확인한 강도를 기록하세요`);
   }
-  return { ok: true };
+  if (lowWithoutBase) return { ok: true };
+  // RPL-495: 로컬 판정에서 base 를 모르거나 dev+low 가 아니면 UNKNOWN 을 통과시키지 않는다(main 승격 포함).
+  return blocked("검수 강도를 확인하지 못했습니다(UNKNOWN). UNKNOWN 은 통합 브랜치(dev, oh-my-ai는 master)로 가는 low 등급에서만 허용됩니다(RPL-495)");
 }
 
 function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
   const unknownEffort = tuple.effort === EFFORT_UNKNOWN;
-  const relaxed = unknownEffortAllowedFor(opts.repo, opts.base);
+  const relaxed = unknownEffortAllowedFor(opts.repo, opts.base, grade);
   // 서버 측(skipReviewerPolicy): 모델·강도 등급 판정은 생략하되, 강도 미확인 영수증은 강도 무관 등급에서만 통과시킨다(비공개 정책 없이도 판정 가능).
-  if (opts.skipReviewerPolicy === true) return unknownEffort ? effortIndependentCover(tuple, grade, policy, null) : { ok: true };
+  // 서버는 base 를 받지 않으므로 RPL-460 규칙(강도 조건 없는 low 통과)을 그대로 쓴다. 로컬 판정의 dev+low 완화와 별개다.
+  if (opts.skipReviewerPolicy === true) return unknownEffort ? effortIndependentCover(tuple, grade, policy, null, false, true) : { ok: true };
   const fail = (reason, message) => ({ ok: false, reason, message });
   const provider = tuple.provider ?? DEFAULT_PROVIDER;
   if (privatePolicy !== null) {
@@ -482,7 +487,8 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   if (receipt.reviewer_id === receipt.writer_id) {
     return fail(RECEIPT_REASON.rejected, "검수자와 작성자가 같아 독립 검수로 인정하지 않습니다");
   }
-  return { ok: true };
+  // via: UNKNOWN 이 완화(dev+low)로 통과했을 때만 붙는다. 판정 출력의 허용 사유 줄에 쓴다.
+  return cover.via ? { ok: true, via: cover.via } : { ok: true };
 }
 
 // 병합 직전 검증의 단일 진입점. 파일 읽기와 로컬 git diff(delta 전용)만 쓰며 네트워크를 쓰지 않는다.
@@ -533,7 +539,8 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   }
   const result = checkReceipt(receipt, { repo, pr, sha }, policy, loadPrivateReviewGrades(env), ctx, { base, repo });
   if (!result.ok) return { ok: false, stopped_reason: result.reason, message: result.message };
-  return { ok: true, receipt };
+  // RPL-495: UNKNOWN 이 허용 사유로 통과했으면 판정 출력에 그 사유를 명시한다(요청값을 실제 강도로 기록하지 않는다).
+  return result.via ? { ok: true, receipt, note: `UNKNOWN 허용 사유: ${result.via}(RPL-495)` } : { ok: true, receipt };
 }
 
 function writeJsonAtomic(file, value) {

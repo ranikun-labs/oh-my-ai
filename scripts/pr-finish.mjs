@@ -113,6 +113,8 @@ export async function finishPr(opts, deps = {}) {
     // RPL-495: base 는 UNKNOWN 강도 영수증의 dev·master 완화 판정에만 쓴다(main 은 거부).
     const receipt = verifyReceipt({ repo, pr, sha, env: deps.env ?? process.env, base: prInfo.base?.ref });
     if (!receipt.ok) throw new Stop(receipt.stopped_reason, receipt.message);
+    // RPL-495: UNKNOWN 이 허용 사유로 통과했으면 판정 출력에 사유를 남긴다.
+    if (receipt.note) result.receipt_note = receipt.note;
 
     let elapsed = 0;
     for (;;) {
@@ -213,6 +215,7 @@ export function exitCodeFor(result) {
 export function renderText(result) {
   const lines = [];
   for (const c of result.checks) lines.push(`- 체크 ${c.name}: ${c.conclusion}`);
+  if (result.receipt_note) lines.push(result.receipt_note);
   if (result.merged) {
     lines.push(`병합 완료: PR #${result.pr} (검수 SHA ${result.reviewed_sha}, 결과 SHA ${result.merge_sha})`);
     if (result.jira_followup) lines.push(`Jira 후속: ${result.jira_followup.key} 상태를 완료로 전환해야 합니다(자동 전환 안 함)`);

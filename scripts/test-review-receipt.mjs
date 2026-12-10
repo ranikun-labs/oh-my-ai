@@ -939,7 +939,8 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   // 10. CLI: delta 기록은 --base-sha 와 --delta-grade 가 있어야 하고, 있으면 통과 가능으로 보고한다.
   clearReceipts();
   putReceipt(good({ head_sha: A, grade: "gate" }));
-  const cliBase = ["--repo", REPO, "--pr", String(PR), "--sha", B, "--verdict", "MERGE_READY", "--grade", "gate", "--reviewer-model", "sonnet", "--reviewer-effort", "low",
+  // RPL-495: CLI 는 base 를 모르므로 UNKNOWN(미관측) 영수증을 통과시키지 않는다. 통과 경로를 보려면 강도를 관측값으로 준다.
+  const cliBase = ["--repo", REPO, "--pr", String(PR), "--sha", B, "--verdict", "MERGE_READY", "--grade", "gate", "--reviewer-model", "sonnet", "--reviewer-effort", "low", "--reviewer-effort-effective", "low",
     "--round", "1", "--blocker", "0", "--major", "0", "--minor", "0", "--reviewer-id", "r1", "--writer-id", "w1"];
   const cliDelta = spawnSync(process.execPath, [CLI, "record", ...cliBase, "--review-kind", "delta", "--base-sha", A, "--delta-grade", "low"],
     { encoding: "utf8", env, cwd: repoDir });
@@ -1153,15 +1154,16 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.doesNotMatch(r.message, /EVIDENCE_INSUFFICIENT/);
   n++; console.log("ok - RPL-460: effective=medium 관측은 high 요구 등급을 거부한다(증거 부족과 구분)");
 
-  // (4) 옛 영수증(필드 1개) 읽기: 오류 없이 해석되고 UNKNOWN 규칙이 적용된다. 강도 조건 없는 low 는 통과, gate 는 차단.
+  // (4) 옛 영수증(필드 1개) 읽기: 오류 없이 해석되고 UNKNOWN 규칙이 적용된다. UNKNOWN 은 dev 통합 브랜치 low 에서만 허용(RPL-495), base 없는 검증은 차단, gate 는 차단.
   clearReceipts(); putLegacy(oldStyle({ grade: "low", reviewer_model: "sonnet", reviewer_effort: "low" }));
   r = verify();
-  assert.equal(r.ok, true, `옛 low 검수 기록은 강도 무관 등급이라 통과해야 한다: ${r.message}`);
+  assert.equal(r.ok, false, "RPL-495: base 를 모르는 옛 low UNKNOWN 영수증은 통과하면 안 된다");
+  assert.equal(r.stopped_reason, EVIDENCE, r.message);
   clearReceipts(); putLegacy(oldStyle({ grade: "gate", reviewer_model: "opus", reviewer_effort: "medium" }));
   r = verify();
   assert.equal(r.ok, false, "옛 gate 검수 기록은 새 규칙에서 느슨하게 통과하면 안 된다");
   assert.equal(r.stopped_reason, EVIDENCE, r.message);
-  n++; console.log("ok - RPL-460: 옛 영수증(필드 1개)은 오류 없이 읽히고, 강도 조건 있는 등급은 EVIDENCE_INSUFFICIENT 로 차단된다");
+  n++; console.log("ok - RPL-460·RPL-495: 옛 영수증(필드 1개)은 오류 없이 읽히고, base 없는 UNKNOWN 과 gate 는 EVIDENCE_INSUFFICIENT 로 차단된다");
 
   // (5) 강도 무관 허용: 정책이 아는 모든 강도가 이 모델에서 gate 이상으로 허용되면 UNKNOWN 도 통과한다. 하나라도 빠지면 차단.
   const ALL = ["low", "medium", "high", "xhigh", "max"];
@@ -1327,8 +1329,9 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
 // 그 밖의 조건(고정 HEAD MERGE_READY, SHA 고정, 검수자 모델 판정)은 그대로다. main·다른 저장소의 master 승격은 UNKNOWN 을 거부한다.
 {
   const OTHER_REPO = "ranikun-labs/finance-harness-fe";
+  // 기본 등급은 low(표의 기준 행). gate 가 필요한 행은 grade 를 명시한다.
   const unknownLegacy = (o = {}) => good({
-    grade: "gate", reviewer_model: "claude-opus-4", reviewer_effort: "medium",
+    grade: "low", reviewer_model: "claude-opus-4", reviewer_effort: "medium",
     reviewer_effort_requested: "medium", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only", ...o,
   });
   const verifyWithBase = (base, sha = SHA, repo = REPO) => {
@@ -1343,6 +1346,17 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(r.ok, true, `oh-my-ai master 대상 UNKNOWN 은 통과해야 한다: ${r.message}`);
   n++; console.log("ok - RPL-495 (a): oh-my-ai 의 master 대상이면 강도 미확인(UNKNOWN) 영수증을 허용한다");
 
+  // (a0) 허용 사유 표시: 통과한 UNKNOWN 판정에는 "UNKNOWN 허용 사유: dev+low(RPL-495)"가 붙는다.
+  assert.equal(r.note, "UNKNOWN 허용 사유: dev+low(RPL-495)", `허용 사유 표시가 없다: ${r.note}`);
+  n++; console.log("ok - RPL-495 (a0): UNKNOWN 허용 판정에는 허용 사유 줄이 붙는다");
+
+  // (a1) 표 행: master + gate + UNKNOWN 은 거부한다(gate 는 완화 대상이 아니다).
+  clearReceipts(); writeReviewReceipt(unknownLegacy({ grade: "gate" }), { root: ROOT });
+  r = verifyWithBase("master");
+  assert.equal(r.ok, false, "master 대상이라도 gate 등급의 UNKNOWN 은 거부해야 한다");
+  assert.equal(r.stopped_reason, "review_receipt_evidence_insufficient", r.message);
+  n++; console.log("ok - RPL-495 (a1): master 대상 gate 등급 UNKNOWN 은 거부한다");
+
   // (a2) oh-my-ai 의 dev 대상은 허용하지 않는다(완화 목록은 저장소별이다).
   clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
   r = verifyWithBase("dev");
@@ -1350,7 +1364,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(r.stopped_reason, "review_receipt_evidence_insufficient", r.message);
   n++; console.log("ok - RPL-495 (a2): oh-my-ai 는 dev 대상 UNKNOWN 을 거부한다");
 
-  // (b) main(승격)·그 밖의 브랜치·base 를 알 수 없음이면 거부한다(fail-closed).
+  // (b) main(승격)·그 밖의 브랜치·base 를 알 수 없음이면 거부한다(fail-closed). 표 행: main + low + UNKNOWN 은 거부.
   for (const base of ["main", "release", undefined]) {
     clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
     r = verifyWithBase(base);
@@ -1386,9 +1400,11 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   // (g) 훅: base 는 필요할 때만 조회한다. oh-my-ai 는 master 허용, main 차단, 조회 실패 차단.
   clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
   const hookWith = (resolveBase) => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command: apiMerge(SHA) }, cwd: "/tmp" }, env, { resolveBase });
-  assert.equal(hookWith(() => "master"), null, "훅: oh-my-ai master 대상 UNKNOWN 은 허용");
+  assert.equal(hookWith(() => "master"), null, "훅: oh-my-ai master 대상 low UNKNOWN 은 허용");
   assert.notEqual(hookWith(() => "main"), null, "훅: main 대상 UNKNOWN 은 차단");
   assert.notEqual(hookWith(() => null), null, "훅: base 조회 실패(null)면 차단");
+  clearReceipts(); writeReviewReceipt(unknownLegacy({ grade: "gate" }), { root: ROOT });
+  assert.notEqual(hookWith(() => "master"), null, "훅: master 대상이라도 gate 등급 UNKNOWN 은 차단");
   // 확정 강도 영수증은 base 를 조회하지 않는다.
   clearReceipts(); writeReviewReceipt(good({ grade: "gate" }), { root: ROOT });
   let asked = false;
@@ -1431,11 +1447,11 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(r.ok, true, `상한 이내(low)의 UNKNOWN 은 통과해야 한다: ${r.message}`);
   n++; console.log("ok - RPL-495 MAJOR-1: 상한 이내 등급(low)의 UNKNOWN 은 완화 대상에서 통과한다");
 
-  // (3) 상한 없는 모델이 expert 영수증이면 완화 대상에서 통과한다.
+  // (3) 상한 없는 모델이 expert 영수증이면 통과한다. 완화(dev+low)가 아니라 RPL-460 정책 증명 경로(모든 켜진 강도가 expert 이상)로 통과한다.
   clearReceipts(); writeReviewReceipt(unk("prov-ok-m10", "expert"), { root: ROOT });
   r = verifyAt("master");
   assert.equal(r.ok, true, `상한 없는 모델의 expert UNKNOWN 은 통과해야 한다: ${r.message}`);
-  n++; console.log("ok - RPL-495 MAJOR-1: 상한 없는 모델의 expert UNKNOWN 은 master 대상에서 통과한다");
+  n++; console.log("ok - RPL-495 MAJOR-1: 상한 없는 모델의 expert UNKNOWN 은 정책 증명 경로로 master 대상에서 통과한다");
 }
 
 rmSync(stateHome, { recursive: true, force: true });
