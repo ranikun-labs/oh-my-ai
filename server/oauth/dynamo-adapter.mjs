@@ -399,6 +399,7 @@ class DynamoAdapter {
     const t = this.now();
     const item = {
       pk: revokeRetryPk(grantId), retryGrantId: grantId, createdAt: t, attempts: 0, nextAt: t, retryPending: REVOKE_RETRY_PENDING,
+      ver: 1,
     };
     if (revoked) item.ttl = t + REVOKE_RETRY_TTL_SECONDS;
     try {
@@ -419,8 +420,10 @@ class DynamoAdapter {
   // 표식이 그 사이 사라졌다면 무시한다.
   async setMarkerTtl(grantId, confirmed) {
     const pk = revokeRetryPk(grantId);
-    const expr = confirmed ? "SET #ttl = :ttl, #rp = :p" : "SET #rp = :p REMOVE #ttl";
-    const values = { ":p": REVOKE_RETRY_PENDING };
+    // 모든 표식 쓰기는 버전(ver)을 올린다. 예약 실행은 삭제 직전에 버전이 그대로인지 확인한다(M20-5).
+    const bump = "#ver = if_not_exists(#ver, :z) + :one";
+    const expr = confirmed ? `SET #ttl = :ttl, #rp = :p, ${bump}` : `SET #rp = :p, ${bump} REMOVE #ttl`;
+    const values = { ":p": REVOKE_RETRY_PENDING, ":z": 0, ":one": 1 };
     if (confirmed) values[":ttl"] = this.now() + REVOKE_RETRY_TTL_SECONDS;
     try {
       await this.send(new this.c.UpdateCommand({
@@ -428,7 +431,7 @@ class DynamoAdapter {
         Key: { pk },
         UpdateExpression: expr,
         ConditionExpression: "attribute_exists(#pk)",
-        ExpressionAttributeNames: { "#pk": "pk", "#ttl": "ttl", "#rp": "retryPending" },
+        ExpressionAttributeNames: { "#pk": "pk", "#ttl": "ttl", "#rp": "retryPending", "#ver": "ver" },
         ExpressionAttributeValues: values,
       }));
     } catch (err) {
@@ -658,13 +661,13 @@ export async function drainRevokeRetries({
       }
       // 4) 토큰 정리(grantId-index 질의 후 삭제). 실패하면 던진다.
       await adapter.cleanupGrantTokens(grantId);
-      // 5) 표식 삭제. 처음 읽은 시도 횟수·다음 시각이 그대로일 때만 지운다.
+      // 5) 표식 삭제. 처음 읽은 버전이 그대로일 때만 지운다.
       //    그 사이 요청 경로가 표식을 갱신했다면 지우지 않고 다음 실행에 넘긴다(raced).
-      const dNames = { "#pk": "pk", "#a": "attempts", "#nx": "nextAt" };
+      // 버전 비교만 쓴다. 같은 초 안의 쓰기도 버전이 올라 있으므로 놓치지 않는다. 버전이 없던 표식은 없음으로 확인한다.
+      const dNames = { "#pk": "pk", "#v": "ver" };
       const dVals = {};
       const dConds = ["attribute_exists(#pk)"];
-      if (Number.isInteger(marker.attempts)) { dVals[":a"] = marker.attempts; dConds.push("#a = :a"); } else { dConds.push("attribute_not_exists(#a)"); }
-      if (typeof marker.nextAt === "number") { dVals[":nx"] = marker.nextAt; dConds.push("#nx = :nx"); } else { dConds.push("attribute_not_exists(#nx)"); }
+      if (Number.isInteger(marker.ver)) { dVals[":v"] = marker.ver; dConds.push("#v = :v"); } else { dConds.push("attribute_not_exists(#v)"); }
       try {
         await adapter.send(new commands.DeleteCommand({
           TableName: tableName,
@@ -689,14 +692,16 @@ export async function drainRevokeRetries({
       const delay = Math.min(backoff.capSeconds, backoff.baseSeconds * 2 ** attempts);
       // TTL: 확정이면 갱신, 미확정이면 제거. 미확정 표식은 ttl로 사라지면 안 된다(계약 §17.2.c).
       const confirmed = revokeConfirmed || await grantRevokedOrAbsent(adapter, tableName, grantId);
-      const names = { "#a": "attempts", "#nx": "nextAt", "#le": "lastError", "#pk": "pk", "#ttl": "ttl", "#rp": "retryPending" };
+      const names = { "#a": "attempts", "#nx": "nextAt", "#le": "lastError", "#pk": "pk", "#ttl": "ttl", "#rp": "retryPending", "#ver": "ver" };
       const values = {
         ":n": newAttempts,
         ":next": now() + delay,
         ":e": String(err?.cause?.name ?? err?.name ?? "unknown"),
         ":p": REVOKE_RETRY_PENDING,
+        ":z": 0,
+        ":one": 1,
       };
-      let expr = "SET #a = :n, #nx = :next, #le = :e, #rp = :p";
+      let expr = "SET #a = :n, #nx = :next, #le = :e, #rp = :p, #ver = if_not_exists(#ver, :z) + :one";
       if (confirmed) {
         values[":ttl"] = now() + REVOKE_RETRY_TTL_SECONDS;
         expr += ", #ttl = :ttl";

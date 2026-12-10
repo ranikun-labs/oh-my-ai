@@ -61,10 +61,18 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
     if (setPart !== undefined && !setPart.startsWith("SET ")) throw new Error(`fake-dynamo: 지원하지 않는 갱신식 ${input.UpdateExpression}`);
     const next = { ...(clone(existing) ?? { ...input.Key }) };
     if (setPart !== undefined) {
-      for (const part of setPart.slice(4).split(",")) {
+      for (const part of setPart.slice(4).split(/,\s*(?![^()]*\))/)) {
         const a = part.trim().match(/^(#\w+) = (:\w+)$/);
-        if (!a) throw new Error(`fake-dynamo: 지원하지 않는 갱신식 ${part}`);
-        next[names[a[1]]] = input.ExpressionAttributeValues[a[2]];
+        if (a) {
+          next[names[a[1]]] = input.ExpressionAttributeValues[a[2]];
+          continue;
+        }
+        // "#x = if_not_exists(#x, :z) + :one" (버전 증가). 없으면 :z에서 시작한다.
+        const inc = part.trim().match(/^(#\w+) = if_not_exists\((#\w+), (:\w+)\) \+ (:\w+)$/);
+        if (!inc || inc[1] !== inc[2]) throw new Error(`fake-dynamo: 지원하지 않는 갱신식 ${part}`);
+        const cur = next[names[inc[1]]];
+        const base = cur === undefined ? input.ExpressionAttributeValues[inc[3]] : cur;
+        next[names[inc[1]]] = base + input.ExpressionAttributeValues[inc[4]];
       }
     }
     if (removePart !== undefined) {

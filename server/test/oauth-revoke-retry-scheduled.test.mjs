@@ -298,26 +298,29 @@ describe("M20-4: 예약 실행 진입 분기, 외부 HTTP 차단 (§17.2.c.1 g)"
 });
 
 describe("M20-5: 삭제 경합 보존, 마감 검사, 쓰기 판별 (불변식 3·MINOR 2·MINOR 3)", () => {
-  test("정리 후 삭제 직전에 요청 경로가 표식을 갱신하면 표식을 지우지 않고 raced로 센다 (수정 전 FAIL: 조건 없는 삭제가 지움)", async () => {
+  test("정리 후 삭제 직전에 실제 요청 경로(setMarkerTtl)가 표식을 갱신하면 표식을 지우지 않고 raced로 센다 (수정 전 FAIL: 버전이 없어 통과하고 삭제됨)", async () => {
     const clock = makeClock(5000);
     const ddb = createFakeDynamo();
     seedMarker(ddb, "rc1", { nextAt: 0 });
+    const requestAdapter = adapterMod.createDynamoAdapterFactory({
+      client: ddb.client, commands, tableName: TABLE, now: clock.now, retry: fastRetry(),
+    })("Grant");
     let raced = false;
-    ddb.client.hook = (name, input) => {
+    ddb.client.hook = async (name, input) => {
       if (name === "DeleteCommand" && input.Key?.pk === markerPk("rc1") && !raced) {
         raced = true;
-        // 요청 경로가 삭제 직전에 표식을 갱신한다(다음 시각을 뒤로 민다).
-        const cur = ddb.rawGet(TABLE, { pk: markerPk("rc1") });
-        ddb.rawPut(TABLE, { ...cur, nextAt: 99999 });
+        // 삭제 직전 요청 경로가 실제로 표식 TTL을 확정 상태로 맞춘다(setMarkerTtl). 이 경로는 attempts·nextAt을 건드리지 않는다.
+        await requestAdapter.setMarkerTtl("rc1", true);
       }
     };
     const s = await runScheduled(ddb, clock);
     ddb.client.hook = null;
+    assert.equal(raced, true, "경합이 실제로 일어났어야 한다");
     assert.equal(s.raced, 1);
     assert.equal(s.done, 0);
     const m = ddb.rawGet(TABLE, { pk: markerPk("rc1") });
     assert.ok(m, "경합으로 바뀐 표식은 보존된다");
-    assert.equal(m.nextAt, 99999);
+    assert.equal(m.ttl, clock.now() + DAY_SECONDS);
   });
 
   test("writeGate는 마감 시각에 이미 도달했으면 기다리지 않고 RunBudgetExceeded를 던진다 (수정 전 FAIL: 맨 앞 검사 없음)", async () => {
