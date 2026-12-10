@@ -295,7 +295,9 @@ t("기록 시 원자적 쓰기 후 임시 파일을 남기지 않는다", () => 
 });
 
 // ---- 2. 병합 훅 판정 ----
-const hook = (command, cwd = "/tmp") => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command }, cwd }, env);
+// RPL-495 후속: 훅은 PR base 를 조회한다. 테스트는 네트워크 대신 고정 base 를 주입한다(기본 master). null 은 조회 실패다.
+let HOOK_BASE = "master";
+const hook = (command, cwd = "/tmp") => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command }, cwd }, env, { resolveBase: () => HOOK_BASE });
 const reasonOf = (out) => out?.hookSpecificOutput?.permissionDecisionReason ?? "";
 const apiMerge = (sha) => `gh api -X PUT repos/${REPO}/pulls/${PR}/merge -f merge_method=rebase${sha === undefined ? "" : ` -f sha=${sha}`}`;
 
@@ -351,9 +353,10 @@ t("gh pr merge에 SHA 고정 인자가 없으면 차단한다", () => {
   assert.equal(hook(`gh pr merge ${PR} -R ${REPO}`)?.hookSpecificOutput?.permissionDecision, "deny");
 });
 
-t("gh pr merge에 영수증과 SHA가 맞으면 통과시킨다", () => {
+t("gh pr merge에 영수증과 SHA가 맞으면 통과시킨다(RPL-495 후속: --rebase 필수)", () => {
   clearReceipts(); putReceipt();
-  assert.equal(hook(`gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA}`), null);
+  assert.equal(hook(`gh pr merge ${PR} -R ${REPO} --rebase --match-head-commit ${SHA}`), null);
+  assert.equal(hook(`gh pr merge ${PR} -R ${REPO} --match-head-commit ${SHA}`)?.hookSpecificOutput?.permissionDecision, "deny", "방식 생략은 거부");
 });
 
 // RPL-457: 변수를 쓴 gh api 라도 "확실한 읽기"(리터럴 GET 또는 메서드·본문 없음, 인용 경로)는 통과시킨다.
@@ -500,7 +503,7 @@ t("PR 번호를 알 수 없는 gh pr merge(브랜치 이름)는 차단한다", (
   clearReceipts(); putReceipt();
   assert.equal(hook(`GH_TOKEN=x gh api -X PUT repos/${REPO}/pulls/${PR}/merge -f merge_method=rebase -f sha=${SHA}`), null);
   assert.equal(hook(`GH_REPO=${REPO} gh pr merge ${PR} --rebase --match-head-commit ${SHA}`), null);
-  assert.equal(hook(`bash -c "gh api -X PUT repos/${REPO}/pulls/${PR}/merge -f sha=${SHA}"`), null);
+  assert.equal(hook(`bash -c "gh api -X PUT repos/${REPO}/pulls/${PR}/merge -f merge_method=rebase -f sha=${SHA}"`), null);
   n++;
   console.log("ok - 정상 형태(접두사·bash -c 포함)는 영수증이 맞으면 통과한다");
 }
@@ -569,7 +572,7 @@ t("PR 번호를 알 수 없는 gh pr merge(브랜치 이름)는 차단한다", (
   const mustPassWithReceipt = [
     ["정상 API 병합(env 접두사)", `GH_TOKEN=x gh api -X PUT ${api} -f merge_method=rebase -f sha=${SHA}`],
     ["정상 pr merge(GH_REPO)", `GH_REPO=${REPO} gh pr merge ${PR} --rebase --match-head-commit ${SHA}`],
-    ["정상 {owner}/{repo} 해석(GH_REPO)", `GH_REPO=${REPO} gh api -X PUT repos/{owner}/{repo}/pulls/${PR}/merge -f sha=${SHA}`],
+    ["정상 {owner}/{repo} 해석(GH_REPO)", `GH_REPO=${REPO} gh api -X PUT repos/{owner}/{repo}/pulls/${PR}/merge -f merge_method=rebase -f sha=${SHA}`],
   ];
   const cases = [
     ...mustDeny.map(([name, cmd]) => ({ name, cmd, expect: "deny", receipt: false })),
@@ -1361,7 +1364,9 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
   r = verifyWithBase("dev");
   assert.equal(r.ok, false, "oh-my-ai 에 dev 는 없으므로 dev 대상 UNKNOWN 은 거부해야 한다");
-  assert.equal(r.stopped_reason, "review_receipt_evidence_insufficient", r.message);
+  // RPL-495 후속: 통합 브랜치가 아닌 base 는 base 검사에서 먼저 막힌다(Owner 확인 대상 사유).
+  assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message);
+  assert.match(r.message, /Owner 확인 대상/);
   n++; console.log("ok - RPL-495 (a2): oh-my-ai 는 dev 대상 UNKNOWN 을 거부한다");
 
   // (b) main(승격)·그 밖의 브랜치·base 를 알 수 없음이면 거부한다(fail-closed). 표 행: main + low + UNKNOWN 은 거부.
@@ -1369,7 +1374,8 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
     clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
     r = verifyWithBase(base);
     assert.equal(r.ok, false, `base ${base} 의 UNKNOWN 영수증은 거부해야 한다`);
-    assert.equal(r.stopped_reason, "review_receipt_evidence_insufficient", r.message);
+    // 명시한 비통합 base 는 base 검사(insufficient)에서, base 를 모르는 호출은 UNKNOWN 판정(evidence)에서 막힌다.
+    assert.ok(["review_receipt_insufficient", "review_receipt_evidence_insufficient"].includes(r.stopped_reason), r.message);
   }
   n++; console.log("ok - RPL-495 (b): base 가 main·그 밖의 브랜치·알 수 없음이면 UNKNOWN 을 거부한다");
 
@@ -1391,7 +1397,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   clearReceipts(); writeReviewReceipt(unknownLegacy({ repo: OTHER_REPO }), { root: ROOT });
   r = verifyWithBase("master", SHA, OTHER_REPO);
   assert.equal(r.ok, false, "다른 저장소의 master(승격) 대상 UNKNOWN 은 거부해야 한다");
-  assert.equal(r.stopped_reason, "review_receipt_evidence_insufficient", r.message);
+  assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message); // RPL-495 후속: 비통합 base 는 base 검사에서 막힌다
   clearReceipts(); writeReviewReceipt(unknownLegacy({ repo: OTHER_REPO }), { root: ROOT });
   r = verifyWithBase("dev", SHA, OTHER_REPO);
   assert.equal(r.ok, true, `다른 저장소의 dev 대상 UNKNOWN 은 허용해야 한다: ${r.message}`);
@@ -1405,12 +1411,12 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.notEqual(hookWith(() => null), null, "훅: base 조회 실패(null)면 차단");
   clearReceipts(); writeReviewReceipt(unknownLegacy({ grade: "gate" }), { root: ROOT });
   assert.notEqual(hookWith(() => "master"), null, "훅: master 대상이라도 gate 등급 UNKNOWN 은 차단");
-  // 확정 강도 영수증은 base 를 조회하지 않는다.
+  // RPL-495 후속: 관측 강도 영수증도 base 를 조회하고, main 이면 영수증이 맞아도 거부한다.
   clearReceipts(); writeReviewReceipt(good({ grade: "gate" }), { root: ROOT });
   let asked = false;
-  assert.equal(hookWith(() => { asked = true; return "main"; }), null, "관측 강도 영수증은 base 와 무관하게 그대로 통과");
-  assert.equal(asked, false, "관측 강도 영수증은 base 를 조회하지 않는다");
-  n++; console.log("ok - RPL-495 (g): 훅은 UNKNOWN 영수증일 때만 base 를 조회해 master 허용·main 차단을 가른다");
+  assert.notEqual(hookWith(() => { asked = true; return "main"; }), null, "관측 강도 영수증이라도 main 대상은 거부");
+  assert.equal(asked, true, "모든 병합 대상은 base 를 조회한다");
+  n++; console.log("ok - RPL-495 (g): 훅은 base 를 조회해 master 만 통과시키고 main·조회 실패는 영수증과 무관하게 거부한다");
 }
 
 // ---- 13. RPL-495 MAJOR-1: 완화(UNKNOWN)여도 비공개 정책의 모델 등급 상한을 넘을 수 없다 ----
@@ -1452,6 +1458,58 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   r = verifyAt("master");
   assert.equal(r.ok, true, `상한 없는 모델의 expert UNKNOWN 은 통과해야 한다: ${r.message}`);
   n++; console.log("ok - RPL-495 MAJOR-1: 상한 없는 모델의 expert UNKNOWN 은 정책 증명 경로로 master 대상에서 통과한다");
+}
+
+// ---- 14. RPL-495 후속: 통합 브랜치가 아닌 base(main 승격 포함)와 rebase 가 아닌 통합 병합은 영수증과 무관하게 거부한다 ----
+{
+  const OWNER = /Owner 확인 대상/;
+  const denied = (out) => out?.hookSpecificOutput?.permissionDecision === "deny";
+  // (1) 관측 강도 영수증이 맞아도 base=main 이면 거부한다(승격은 Owner 확인 대상).
+  clearReceipts(); putReceipt();
+  let r = verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, base: "main" });
+  assert.equal(r.ok, false, "main 대상은 관측 강도 영수증이 있어도 거부해야 한다");
+  assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message);
+  assert.match(r.message, OWNER);
+  // (2) base 를 알 수 없으면(null) 거부한다.
+  r = verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, base: null });
+  assert.equal(r.ok, false, "base 를 알 수 없으면 거부해야 한다");
+  assert.match(r.message, OWNER);
+  // (3) base=master + 정상 영수증 → 통과(검증 단계).
+  r = verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, base: "master" });
+  assert.equal(r.ok, true, `통합 브랜치 + 정상 영수증은 통과해야 한다: ${r.message}`);
+  n++; console.log("ok - RPL-495 후속 (1-3): 검증 단계는 main·base 미확인을 거부하고, master + 정상 영수증은 통과시킨다");
+
+  // (4) 훅: base=main 이면 영수증이 맞아도 거부한다. 사유에 Owner 확인 문구가 있다.
+  HOOK_BASE = "main";
+  let out = hook(apiMerge(SHA));
+  assert.equal(denied(out), true, "훅: main 대상 병합은 거부해야 한다");
+  assert.match(reasonOf(out), OWNER);
+  // (5) 훅: base 조회 실패(null)면 거부한다.
+  HOOK_BASE = null;
+  out = hook(apiMerge(SHA));
+  assert.equal(denied(out), true, "훅: base 조회 실패면 거부해야 한다");
+  // (6) 훅: release 등 그 밖의 비통합 브랜치도 거부한다.
+  HOOK_BASE = "release";
+  assert.equal(denied(hook(apiMerge(SHA))), true, "훅: 비통합 브랜치(release)는 거부해야 한다");
+  n++; console.log("ok - RPL-495 후속 (4-6): 훅은 main·base 조회 실패·그 밖의 브랜치를 영수증과 무관하게 거부한다");
+
+  // (7) 훅: 통합 브랜치(master)라도 merge_method 가 merge·squash 이거나 생략이면 거부한다.
+  HOOK_BASE = "master";
+  out = hook(apiMerge(SHA).replace("merge_method=rebase", "merge_method=merge"));
+  assert.equal(denied(out), true, "merge_method=merge 는 거부해야 한다");
+  assert.match(reasonOf(out), /rebase/);
+  assert.equal(denied(hook(apiMerge(SHA).replace("merge_method=rebase", "merge_method=squash"))), true, "merge_method=squash 는 거부해야 한다");
+  assert.equal(denied(hook(`gh api -X PUT repos/${REPO}/pulls/${PR}/merge -f sha=${SHA}`)), true, "merge_method 생략은 거부해야 한다");
+  n++; console.log("ok - RPL-495 후속 (7): 통합 브랜치 병합도 merge_method=rebase 가 아니면(merge·squash·생략) 거부한다");
+
+  // (8) 훅: base=master + rebase + 정상 영수증 → 허용. gh pr merge 는 --rebase 플래그를 같은 규칙으로 본다.
+  assert.equal(hook(apiMerge(SHA)), null, "통합 브랜치 + rebase + 정상 영수증은 허용해야 한다");
+  assert.equal(hook(`gh pr merge ${PR} -R ${REPO} --rebase --match-head-commit ${SHA}`), null);
+  assert.equal(denied(hook(`gh pr merge ${PR} -R ${REPO} --squash --match-head-commit ${SHA}`)), true, "gh pr merge --squash 는 거부해야 한다");
+  HOOK_BASE = "main";
+  assert.equal(denied(hook(`gh pr merge ${PR} -R ${REPO} --rebase --match-head-commit ${SHA}`)), true, "gh pr merge --rebase 라도 main 이면 거부해야 한다");
+  HOOK_BASE = "master";
+  n++; console.log("ok - RPL-495 후속 (8): master + rebase + 정상 영수증만 허용하고, gh pr merge 플래그도 같은 규칙을 따른다");
 }
 
 rmSync(stateHome, { recursive: true, force: true });
