@@ -5,7 +5,10 @@
 기준(R1·Delta 정의, 심각도, MAJOR 4유형, Finding 판정 CLOSED/OPEN/UNKNOWN, 재검수 범위)은 `skills/senior/SKILL.md`가 정본이다.
 판정 어휘(`MERGE_READY` / `CHANGES_REQUIRED` / `BLOCKED`)와 저위험 병합 조건은 `instructions/harness.md` 저위험 병합 절과 `skills/dev-main-flow/SKILL.md`가 정본이다. 이 템플릿은 기준을 복사하지 않고 참조만 한다.
 
-자리표시자: `{PR}` `{HEAD}` `{BASE}` `{PREV_HEAD}` `{PREV_FINDINGS}` `{CHECKS}` `{PREFLIGHT_SUMMARY}` `{SCOPE}`
+자리표시자: `{PR}` `{HEAD}` `{BASE}` `{PREV_HEAD}` `{PREV_FINDINGS}` `{CHECKS}` `{PREFLIGHT_SUMMARY}` `{SCOPE}` `{REVIEWER_ID}` `{WRITER_ID}`
+
+필수 항목(빠지면 디스패치하지 않는다): PR, 고정 HEAD 전체 SHA, Base 전체 SHA와 ref, 검수자 id(`{REVIEWER_ID}`), Writer id(`{WRITER_ID}`), 검수 범위.
+검수자 id와 Writer id는 판정 기록(`record --reviewer-id/--writer-id`)에 그대로 쓰인다(RPL-401).
 
 ---
 
@@ -22,7 +25,9 @@ Preflight: senior 1회 완료
 대상
 - PR: {PR}
 - 고정 HEAD(전체 SHA): {HEAD}
-- Base: {BASE}
+- Base(전체 SHA와 ref): {BASE}
+- 검수자 id: {REVIEWER_ID}
+- Writer id: {WRITER_ID}
 - 필수 CI 상태(같은 HEAD): {CHECKS}
 - 검수 범위: {SCOPE}
 
@@ -57,7 +62,9 @@ Preflight: senior 1회 완료
 - PR: {PR}
 - 이전 HEAD: {PREV_HEAD}
 - 고정 HEAD(전체 SHA): {HEAD}
-- Base: {BASE}
+- Base(전체 SHA와 ref): {BASE}
+- 검수자 id: {REVIEWER_ID}
+- Writer id: {WRITER_ID}
 - 필수 CI 상태(같은 HEAD): {CHECKS}
 - 검수 범위: {SCOPE}
 
