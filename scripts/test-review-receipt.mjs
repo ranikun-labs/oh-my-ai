@@ -1329,7 +1329,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   n++; console.log("ok - RPL-471 우회: 임의 이름에 계열 단어만 붙인 것과 계열 모호 이름은 legacy 에서 차단된다");
 }
 
-// ---- 12. RPL-495: 저장소별 통합 브랜치(oh-my-ai는 master, 그 밖은 dev)로 가는 PR 에서만 강도 미확인(UNKNOWN) 영수증을 허용한다 ----
+// ---- 12. RPL-495: 저장소별 통합 브랜치(oh-my-ai는 정책 목록, 그 밖은 dev)로 가는 PR 에서만 강도 미확인(UNKNOWN) 영수증을 허용한다 ----
 // 그 밖의 조건(고정 HEAD MERGE_READY, SHA 고정, 검수자 모델 판정)은 그대로다. main·다른 저장소의 master 승격은 UNKNOWN 을 거부한다.
 {
   const OTHER_REPO = "ranikun-labs/finance-harness-fe";
@@ -1344,7 +1344,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
     return verifyReviewReceipt(opts);
   };
 
-  // (a) oh-my-ai(REPO)는 master 만 허용한다. 이 저장소에는 dev 가 없다.
+  // (a) oh-my-ai(REPO)의 master 대상은 허용한다(신뢰 기준 정책 기준).
   clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
   let r = verifyWithBase("master");
   assert.equal(r.ok, true, `oh-my-ai master 대상 UNKNOWN 은 통과해야 한다: ${r.message}`);
@@ -1361,14 +1361,26 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(r.stopped_reason, "review_receipt_evidence_insufficient", r.message);
   n++; console.log("ok - RPL-495 (a1): master 대상 gate 등급 UNKNOWN 은 거부한다");
 
-  // (a2) oh-my-ai 의 dev 대상은 허용하지 않는다(완화 목록은 저장소별이다).
+  // (a2) 완화 목록은 저장소별 정책 파일이 정한다(RPL-499: oh-my-ai 에 dev 추가). 신뢰 기준(origin/master)의 내용에 기대지 않도록 정책 파일을 명시한다.
+  const policyFor = (repoList) => {
+    const p = JSON.parse(readFileSync(DEFAULT_POLICY_PATH, "utf8"));
+    p.integration_branches.repos[REPO] = repoList;
+    const file = join(stateHome, `policy-${repoList.join("-")}.json`);
+    writeFileSync(file, JSON.stringify(p));
+    return file;
+  };
+  const withPolicy = (base, policyPath) => verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, base, policyPath });
   clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
-  r = verifyWithBase("dev");
-  assert.equal(r.ok, false, "oh-my-ai 에 dev 는 없으므로 dev 대상 UNKNOWN 은 거부해야 한다");
+  r = withPolicy("dev", policyFor(["master"]));
+  assert.equal(r.ok, false, "정책에 dev 가 없으면 oh-my-ai 의 dev 대상 UNKNOWN 은 거부해야 한다");
   // RPL-495 후속: 통합 브랜치가 아닌 base 는 base 검사에서 먼저 막힌다(Owner 확인 대상 사유).
   assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message);
   assert.match(r.message, /Owner 확인 대상/);
-  n++; console.log("ok - RPL-495 (a2): oh-my-ai 는 dev 대상 UNKNOWN 을 거부한다");
+  r = withPolicy("dev", policyFor(["master", "dev"]));
+  assert.equal(r.ok, true, `정책에 dev 가 있으면 oh-my-ai 의 dev 대상 low UNKNOWN 은 허용해야 한다: ${r.message}`);
+  r = withPolicy("main", policyFor(["master", "dev", "main"]));
+  assert.equal(r.ok, false, "main 은 정책 파일에 넣어도 승격이라 UNKNOWN 을 거부해야 한다");
+  n++; console.log("ok - RPL-495 (a2): oh-my-ai 의 dev 는 정책 목록에 있을 때만 허용하고, main 은 정책이 넣어도 거부한다");
 
   // (b) main(승격)·그 밖의 브랜치·base 를 알 수 없음이면 거부한다(fail-closed). 표 행: main + low + UNKNOWN 은 거부.
   for (const base of ["main", "release", undefined]) {

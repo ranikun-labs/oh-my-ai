@@ -60,6 +60,15 @@ const blocked = [
   // MINOR 3: 붙여 쓴 리다이렉션
   "git push origin master>/dev/null",
   "git push origin master 2>/dev/null",
+  // RPL-499: dev 는 통합 브랜치라 직접 push 도 차단한다(master·main과 같은 계약)
+  "git push origin dev",
+  "git push origin HEAD:dev",
+  "git push origin HEAD:refs/heads/dev",
+  "git push origin +HEAD:dev",
+  "git push origin :dev",
+  "git push origin --delete dev",
+  "git push --force-with-lease origin dev",
+  "git push origin dev>/dev/null",
 ];
 // M3: refspec 자리 셸 치환 → 현재 브랜치로 판정 (현재 브랜치가 master면 차단)
 const substitution = [
@@ -71,6 +80,8 @@ const substitution = [
 const allowed = [
   "git push -u origin feat/RPL-185-x",
   "git push --dry-run origin feat/x",
+  "git push origin feat/dev-compat-x",                   // RPL-499: dev 를 부분 문자열로 포함한 작업 브랜치는 허용
+  "git push origin dev2",                                // RPL-499: 이름이 dev 로 시작해도 정확히 dev 가 아니면 허용
   "git push --force-with-lease origin feat/RPL-185-x",  // 팀 rebase 흐름(.claude/settings.json allow)
   "git push",                                            // 현재 브랜치 = 작업 브랜치
   "git status && git log -1",

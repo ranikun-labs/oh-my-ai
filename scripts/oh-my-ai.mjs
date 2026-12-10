@@ -255,7 +255,7 @@ function runHook(args) {
     } catch {
       // advisory 가드는 실패해도 도구 호출을 막지 않는다.
     }
-    // RPL-500: 보호 브랜치(master·main) push 차단을 전역 훅에도 건다. 프로젝트 settings 등록이 없는 저장소에서도 적용된다.
+    // RPL-500: 보호 브랜치(master·main·dev, PROTECTED_BRANCHES) push 차단을 전역 훅에도 건다. 프로젝트 settings 등록이 없는 저장소에서도 적용된다.
     // 판정 자체의 예외는 fail-closed(deny + 사유). 입력 JSON 파싱 실패는 push-guard-hook.mjs와 같이 판정 대상이 없어 통과시킨다.
     let pushDeny = null;
     try {

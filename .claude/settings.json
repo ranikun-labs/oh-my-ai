@@ -31,8 +31,11 @@
       "Bash(git push --force-with-lease origin main*)",
       "Bash(git push origin master*)",
       "Bash(git push origin main*)",
+      "Bash(git push --force-with-lease origin dev*)",
+      "Bash(git push origin dev*)",
       "Bash(git push *:master*)",
       "Bash(git push *:main*)",
+      "Bash(git push *:dev*)",
       "Bash(git push origin +*)",
       "Bash(gh api -X PUT repos/ranikun-labs/oh-my-ai/pulls/*/merge -f merge_method=merge*)",
       "Bash(gh api -X PUT repos/ranikun-labs/oh-my-ai/pulls/*/merge -f merge_method=squash*)"
