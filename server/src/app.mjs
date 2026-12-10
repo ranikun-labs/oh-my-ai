@@ -11,10 +11,16 @@ import {
   runTechHiveCheck, summaryLine as techHiveSummaryLine, validateToolInput as validateTechHiveInput,
   ToolTimeoutError, ToolBusyError,
 } from "./tools/tech-hive-check.mjs";
-import { buildKnowledgeToolDef } from "./tools/knowledge-resolve.mjs";
+import { buildKnowledgeToolDef, TOOL_NAME as KNOWLEDGE_TOOL_NAME } from "./tools/knowledge-resolve.mjs";
 
 export const SERVER_NAME = "oh-my-ai-remote-harness";
 export const SERVER_VERSION = "0.1.0";
+// 공개 베타 모드(RPL-357, 기본 off). 값이 정확히 "1" 또는 "true"일 때만 켜진다.
+export const BETA_MODE_ENV = "OH_MY_AI_BETA_MODE";
+export function isBetaMode(env) {
+  const v = env?.[BETA_MODE_ENV];
+  return v === "1" || v === "true";
+}
 
 /** 등록된 도구 목록. 각 항목은 전송과 무관한 순수 정의다. */
 export function buildTools({
@@ -29,7 +35,7 @@ export function buildTools({
   } catch {
     knowledgeTool = null;
   }
-  return [
+  const all = [
     {
       name: TOOL_NAME,
       description: "승인된 모델 정책으로 역할·위험도에 맞는 기본 모델을 고르거나(default), 요청한 모델 조합이 허용되는지 확인한다(check). 읽기 전용이며 파일을 쓰지 않는다.",
@@ -56,6 +62,9 @@ export function buildTools({
     },
     ...(knowledgeTool ? [knowledgeTool] : []),
   ];
+  // 베타 모드면 knowledge_resolve만 남긴다. 목록에서 빠진 도구는 tools/call에서도 "알 수 없는 도구"가 된다.
+  if (isBetaMode(env)) return all.filter(tool => tool.name === KNOWLEDGE_TOOL_NAME);
+  return all;
 }
 
 function errorResult(text) {

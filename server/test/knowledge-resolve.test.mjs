@@ -19,6 +19,8 @@ const REPOS = [
   { id: "docs-b", remote: "https://github.com/acme/docs-b", branch: "main" },
 ];
 const ALLOWED = REPOS.map(r => r.id);
+// 공개 허용 목록(RPL-357 공개 베타). 테스트 기본 환경은 두 레포를 허용한다. 허용 목록 자체는 knowledge-public-allowlist.test.mjs가 검사한다.
+const ALLOW_ENV = { OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST: "acme/docs-a,acme/docs-b" };
 const ADR = "---\nid: ADR-0001\nstatus: accepted\n---\n# ADR-0001 retriever 결정\n";
 const DRAFT = "---\nid: SPEC-1\nstatus: draft\n---\n# SPEC-1 retriever 명세\n";
 const A_FILES = { "README.md": "# docs-a\n", "adr/ADR-0001-x.md": ADR, "spec/SPEC-1.md": DRAFT };
@@ -26,7 +28,7 @@ const A_FILES = { "README.md": "# docs-a\n", "adr/ADR-0001-x.md": ADR, "spec/SPE
 const fixtureA = () => buildRepoFixture({ files: A_FILES });
 const fixtureB = () => buildRepoFixture({ files: { "README.md": "# b\n", "adr/ADR-0009-b.md": "---\nid: ADR-0009\nstatus: accepted\n---\n# b\n" }, truncated: true });
 
-async function run(args, { repoFixtures, faults, env = {}, repos = REPOS } = {}) {
+async function run(args, { repoFixtures, faults, env = ALLOW_ENV, repos = REPOS } = {}) {
   const gh = fakeGithub(repoFixtures, { faults });
   const out = await runKnowledgeResolve(args, { repos, env, fetchImpl: gh.fetchImpl, readOptions: { timeoutMs: 200 } });
   return { out, record: gh.record };
@@ -42,7 +44,7 @@ describe("호출 예산과 캐시 (람다 제한시간)", () => {
     });
     assert.equal(out.coverage["docs-a"].state, "ok");
     const zero = await runKnowledgeResolve({ topic: "retriever" }, {
-      repos: REPOS, env: {}, fetchImpl: fakeGithub({ "acme/docs-a": fixtureA(), "acme/docs-b": fixtureB() }).fetchImpl,
+      repos: REPOS, env: ALLOW_ENV, fetchImpl: fakeGithub({ "acme/docs-a": fixtureA(), "acme/docs-b": fixtureB() }).fetchImpl,
       readOptions: { totalBudgetMs: 0 },
     });
     assert.equal(zero.coverage["docs-a"].reason, "timeout");
@@ -56,10 +58,11 @@ describe("호출 예산과 캐시 (람다 제한시간)", () => {
     const repoFixtures = { "acme/docs-a": fixtureA(), "acme/docs-b": fixtureB() };
     const gh = fakeGithub(repoFixtures);
     const args = { topic: "retriever", repos: ["docs-a"] };
-    await runKnowledgeResolve(args, { repos: REPOS, env: {}, fetchImpl: gh.fetchImpl, readOptions: {} });
-    const n1 = gh.record.length;
-    const second = await runKnowledgeResolve(args, { repos: REPOS, env: {}, fetchImpl: gh.fetchImpl, readOptions: {} });
-    assert.equal(gh.record.length - n1, 1);
+    await runKnowledgeResolve(args, { repos: REPOS, env: ALLOW_ENV, fetchImpl: gh.fetchImpl, readOptions: {} });
+    const refCalls = () => gh.record.filter(r => r.url.includes("/git/ref/")).length;
+    const n1 = refCalls();
+    const second = await runKnowledgeResolve(args, { repos: REPOS, env: ALLOW_ENV, fetchImpl: gh.fetchImpl, readOptions: {} });
+    assert.equal(refCalls() - n1, 1);
     assert.equal(second.coverage["docs-a"].state, "ok");
     assert.equal(second.results.some(r => r.id === "ADR-0001"), true);
   });
@@ -137,7 +140,8 @@ describe("정상 조회와 레포 격리", () => {
       repoFixtures: { "acme/docs-a": fixtureA(), "acme/docs-b": fixtureB() },
     });
     assert.deepEqual(Object.keys(out.coverage), ["docs-a"]);
-    assert.ok(record.every(r => r.url.includes("/repos/acme/docs-a/")), "다른 레포를 요청했다");
+    // 공개 여부 확인(/repos/acme/docs-a)과 레포 내용 요청(/repos/acme/docs-a/...) 모두 docs-a만 가리킨다.
+    assert.ok(record.every(r => r.url.includes("/repos/acme/docs-a")), "다른 레포를 요청했다");
     assert.ok(out.results.every(r => r.type === "adr"));
   });
 
@@ -210,12 +214,12 @@ describe("토큰과 응답 노출", () => {
   test("토큰은 Authorization 헤더로만 가고, 성공·실패 응답 어디에도 나오지 않는다", async () => {
     const token = "ghp_TOKEN_SHOULD_NOT_APPEAR_42";
     const repoFixtures = { "acme/docs-a": fixtureA(), "acme/docs-b": fixtureB() };
-    const okRun = await run({ topic: "retriever" }, { repoFixtures, env: { OHMYAI_GITHUB_TOKEN: token } });
+    const okRun = await run({ topic: "retriever" }, { repoFixtures, env: { ...ALLOW_ENV, OHMYAI_GITHUB_TOKEN: token } });
     assert.equal(okRun.record[0].headers.Authorization, `Bearer ${token}`);
     assert.equal(JSON.stringify(okRun.out).includes(token), false);
     const failRun = await run({ topic: "retriever" }, {
       repoFixtures,
-      env: { OHMYAI_GITHUB_TOKEN: token },
+      env: { ...ALLOW_ENV, OHMYAI_GITHUB_TOKEN: token },
       faults: { "/repos/acme/docs-a/git/ref/": { status: 403, body: `bad ${token}` } },
     });
     assert.equal(JSON.stringify(failRun.out).includes(token), false);
@@ -255,7 +259,7 @@ describe("MCP 등록 (tools/list·tools/call)", () => {
   });
 
   test("tools/list에 나오고, tools/call이 구조화 결과와 한 줄 요약을 준다", async () => {
-    const server = createMcpServer({ knowledgeRepos, knowledgeFetch: fakeGithub(repoFixtures).fetchImpl, env: {} });
+    const server = createMcpServer({ knowledgeRepos, knowledgeFetch: fakeGithub(repoFixtures).fetchImpl, env: ALLOW_ENV });
     const [clientT, serverT] = InMemoryTransport.createLinkedPair();
     await server.connect(serverT);
     const client = new Client({ name: "knowledge-test", version: "0.0.0" });

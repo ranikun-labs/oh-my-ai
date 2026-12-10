@@ -52,6 +52,10 @@ export const GITHUB_REASONS = Object.freeze({
   nested_gitignore: { state: "structure_error", message: "하위 디렉터리의 .gitignore가 있어 서버가 해석할 수 없다(fail-closed, 제외)." },
   too_large: { state: "structure_error", message: "정본 후보 문서 수·용량 또는 호출당 요청 수가 서버 상한을 넘는다(fail-closed, 제외)." },
   internal_error: { state: "structure_error", message: "내부 오류로 읽지 못했다(fail-closed, 제외)." },
+  // RPL-357 공개 베타: 허용 목록 밖 레포는 GitHub를 부르기 전에 거부한다(서버 knowledge-resolve.mjs가 사용).
+  repo_not_allowed: { state: "unreachable", message: "이 서버의 공개 허용 목록에 없는 레포라 읽지 않았다(GitHub 호출 전 거부). '문서 없음'이 아니다." },
+  // RPL-357 공개 베타: 공개(public) 레포로 확인되지 않으면 읽지 않는다. private이거나 확인하지 못한 경우 모두 여기로 온다.
+  repo_not_public: { state: "unreachable", message: "레포가 공개(public)로 확인되지 않아 읽지 않았다(fail-closed). '문서 없음'이 아니다." },
 });
 
 export class GithubReadError extends Error {
@@ -233,7 +237,8 @@ const isRegularBlob = e => e?.type === "blob" && (e.mode === "100644" || e.mode 
 
 /**
  * 레포 한 개의 고정 커밋을 읽어 knowledge-core 의 파일 원천을 돌려준다.
- * spec: { id, remote, branch }. options: { fetchImpl, token, apiBase, timeoutMs, budget | budgetMs·maxRequests }.
+ * spec: { id, remote, branch }. options: { fetchImpl, token, apiBase, timeoutMs, budget | budgetMs·maxRequests, requirePublic }.
+ * requirePublic: true 면 읽기 전에 레포 공개 여부를 확인하고, 공개로 확인되지 않으면 repo_not_public 으로 거부한다.
  * 반환: { sha, source, cached } (source 는 동기 원천: listMarkdown·readFile·exists·isIgnored).
  * 같은 (레포, 커밋 SHA, 토큰 범위)가 캐시에 있으면 ref 조회 한 번만 하고 트리·blob은 다시 받지 않는다.
  * 실패: GithubReadError (reason·state 포함). 그 밖의 예외는 호출측이 internal_error 로 바꾼다.
@@ -255,6 +260,14 @@ export async function readGithubSnapshot(spec, options = {}) {
       ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
     },
   };
+
+  // 0) 공개 베타(requirePublic): 레포가 공개(public)로 확인될 때만 읽는다. 호출마다 다시 확인한다.
+  // 응답이 없거나 private 값이 없거나 public이 아니면 거부한다(fail-closed). 응답 본문은 저장하지 않는다.
+  if (options.requirePublic === true) {
+    const info = await getJson(ctx, `/repos/${owner}/${repo}`);
+    const isPublic = info?.private === false && (info?.visibility === undefined || info?.visibility === "public");
+    if (!isPublic) throw new GithubReadError("repo_not_public");
+  }
 
   // 1) 브랜치 헤드 커밋 SHA를 매번 고정한다. 접두사 일치 목록 응답이나 다른 ref는 404 취급.
   const ref = await getJson(ctx, `/repos/${owner}/${repo}/git/ref/heads/${encodePath(spec.branch)}`);
