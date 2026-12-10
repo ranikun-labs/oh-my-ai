@@ -512,12 +512,20 @@ export function effortIndependentCover(tuple, grade, policy, privatePolicy, rela
   return blocked("검수 강도를 확인하지 못했습니다(UNKNOWN). UNKNOWN 은 통합 브랜치(dev, oh-my-ai는 master)로 가는 low 등급에서만 허용됩니다(RPL-495)");
 }
 
+// 서버(skipReviewerPolicy)가 관측 강도 영수증을 공개 legacy 기준으로 대조하는 등급. high·expert 는 legacy 규칙이 없어 기존 동작(통과)을 유지한다.
+const SERVER_LEGACY_CHECK_GRADES = Object.freeze(["standard", "gate"]);
+
 function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
   const unknownEffort = tuple.effort === EFFORT_UNKNOWN;
   const relaxed = unknownEffortAllowedFor(opts.repo, opts.base, grade, opts.branchPolicy ?? null);
   // 서버 측(skipReviewerPolicy): 모델·강도 등급 판정은 생략하되, 강도 미확인 영수증은 강도 무관 등급에서만 통과시킨다(비공개 정책 없이도 판정 가능).
   // 서버는 base 를 받지 않으므로 RPL-460 규칙(강도 조건 없는 low 통과)을 그대로 쓴다. 로컬 판정의 dev+low 완화와 별개다.
-  if (opts.skipReviewerPolicy === true) return unknownEffort ? effortIndependentCover(tuple, grade, policy, null, false, true) : { ok: true };
+  // RPL-401 D2 (Main 판단): 서버는 비공개 정책 원문이 없다. 관측 강도가 적힌 standard·gate 는 공개 legacy 기준(모델 서열·최소 강도)으로
+  // 대조하고, 그 밖의 관측 영수증은 기존대로 통과시킨다. legacy 로 판정할 수 없으면(서열 밖 모델, codex) 거부한다(fail-closed).
+  if (opts.skipReviewerPolicy === true) {
+    if (unknownEffort) return effortIndependentCover(tuple, grade, policy, null, false, true);
+    if (!SERVER_LEGACY_CHECK_GRADES.includes(grade)) return { ok: true };
+  }
   const fail = (reason, message) => ({ ok: false, reason, message });
   const provider = tuple.provider ?? DEFAULT_PROVIDER;
   if (privatePolicy !== null) {
