@@ -58,7 +58,13 @@ export function advisoryWarning(grade) {
 }
 // RPL-511: 통합 브랜치·병합 방식은 config/review-policy.json 의 조직 정책 값이다. 키가 없거나 형식이 틀리면 아래 기본값(코드)으로 돌아간다.
 // 기본값은 정책 파일이 없을 때의 동작과 같다. 기본값도 안전 계약을 어기지 않는다(main 은 통합 브랜치가 될 수 없다).
+// RPL-264: oh-my-ai 도 dev 를 통합 브랜치로 인정한다(master 유지, main 불가). 정책 파일이 없을 때의 기본값이다.
 export const FALLBACK_INTEGRATION_BASES = Object.freeze({
+  default: Object.freeze(["dev"]),
+  repos: Object.freeze({ "ranikun-labs/oh-my-ai": Object.freeze(["master", "dev"]) }),
+});
+// RPL-264 fail-closed: 신뢰 기준(origin/master 의 정책)을 읽지 못하거나 형식이 깨졌을 때 쓰는 기준이다. dev 전환 전의 기준과 같다(oh-my-ai 는 master 만).
+export const FAILSAFE_INTEGRATION_BASES = Object.freeze({
   default: Object.freeze(["dev"]),
   repos: Object.freeze({ "ranikun-labs/oh-my-ai": Object.freeze(["master"]) }),
 });
@@ -120,6 +126,13 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
     trust: trust === "base-ref" ? BASE_REF : "file",
     warnings: [],
   };
+  // RPL-264: 신뢰 기준을 못 읽으면 통합 브랜치 목록을 fail-closed 기준으로 낮춘다(dev 를 열지 않는다).
+  const failSafe = () => {
+    if (trust === "base-ref") {
+      out.integration = FAILSAFE_INTEGRATION_BASES;
+      out.sources.integration = "failsafe";
+    }
+  };
   let text;
   try {
     if (trust === "base-ref") {
@@ -133,6 +146,7 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
   } catch (e) {
     // 작업 트리 파일이 없으면 기본값(경고 없음). 신뢰 기준을 못 읽으면 기본값으로 두고 경고한다(fail-closed: 기준 표보다 넓히지 않는다).
     if (trust !== "base-ref" && e.code === "ENOENT") return out;
+    failSafe();
     out.warnings.push(trust === "base-ref" ? `${BASE_REF}의 정책 파일을 읽지 못해 기본값을 씁니다(신뢰 기준)` : `정책 파일을 읽지 못해 기본값을 씁니다: ${e.code ?? e.message}`);
     return out;
   }
@@ -140,12 +154,16 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
   try {
     raw = JSON.parse(text);
   } catch {
+    failSafe();
     out.warnings.push("정책 파일 JSON 형식이 깨져 기본값을 씁니다");
     return out;
   }
   if (raw?.integration_branches !== undefined) {
     const parsed = parseIntegrationBranches(raw.integration_branches);
-    if (parsed.error) out.warnings.push(`integration_branches: ${parsed.error} → 기본값 사용`);
+    if (parsed.error) {
+      failSafe();
+      out.warnings.push(`integration_branches: ${parsed.error} → 기본값 사용`);
+    }
     else {
       out.integration = parsed.value;
       out.sources.integration = "policy-file";

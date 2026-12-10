@@ -1554,7 +1554,8 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   // (3) 키가 없으면 기본값(경고 없음). 형식이 틀리면 기본값 + 경고. 빈 목록은 허용으로 바뀌지 않는다.
   const none = RR.loadBranchPolicy(policyWith("none", { integration_branches: undefined }));
   assert.deepEqual(none.integration.default, ["dev"]);
-  assert.deepEqual(none.integration.repos, { "ranikun-labs/oh-my-ai": ["master"] });
+  // RPL-264: 정책 파일이 없을 때의 기본값은 dev 를 포함한다(정책 파일 자체도 dev 를 쓴다). 신뢰 기준 실패는 아래 fail-safe 에서 master 만 남긴다.
+  assert.deepEqual(none.integration.repos, { "ranikun-labs/oh-my-ai": ["master", "dev"] });
   assert.equal(none.sources.integration, "default");
   assert.deepEqual(none.warnings, []);
   const bad = RR.loadBranchPolicy(policyWith("bad", { integration_branches: "dev" }));
