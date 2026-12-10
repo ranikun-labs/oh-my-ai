@@ -49,6 +49,8 @@ This file is generated from the shared oh-my-ai instruction source.
 - **대표 개발 흐름**: 개발 요청(신규·재개)의 기준은 `dev-main-flow`다. Owner가 승인한 Objective는 자연어 요청으로도 진행 방식(`HARNESS_RUN_MODE`, 기본 goal)에 따라 끝까지 진행한다(2026-12-08 Owner 결정, RPL-349 Jira 코멘트 11182). 승인·범위가 없거나 모호하면 실행하지 않고 묻는다. 그 밖의 자연어 요청에선 원칙만 적용하고, 상세 절차가 필요하면 `/dev-main-flow`(Claude)·`$dev-main-flow`(Codex) 호출을 1회 권유한다. 권유는 실행 승인이 아니다. AI가 스스로 제안하는 호출은 제안만 한다. 정본은 `instructions/execution-policy.md` "진행 방식".
 - **Prompt Preflight**: 착수·위임 직전 프롬프트를 1회 점검한다(전제·중복·안전조건). 승인 범위 확장 금지. 상세 체크리스트는 `/senior`(명시 호출). Codex·하위 세션·Agent에 주는 프롬프트와 오너가 다른 AI에 붙여 넣을 프롬프트도 위임이므로, 건네기 전 `/senior` Prompt Preflight를 사용자 호출 없이 1회 자동 실행하고 `Preflight: senior 1회 완료` 줄을 남긴다. 프롬프트에 "병렬 분할", "테스트는 1회", "시간 제한(목표·중단 시점)"을 넣는다.
   - 오케스트레이션: 메인(고비용 모델)은 계획·분배·종합·보고만 한다. 서로 독립된 작은 작업은 Claude 하이쿠·미디엄 Agent, Codex 테라로우로 병렬 처리한다. 모델·강도는 활성 모델 정책이 우선하며, 정책에 없는 조합은 쓰지 않는다.
+  - 효율은 세션 수가 아니라 실제 호출 수·토큰(관측 불가면 UNKNOWN)·시간·재작업 횟수로 판단한다.
+  - Context 사용률 40·60·80%는 Resume·인계를 고려하는 권고 기준이며 강제하지 않는다. 측정값이 없으면 UNKNOWN이고, 사용량 상한(usageCeilingPercent)과 다르다.
 - **Jira-first**: 착수 전 기존 Primary 이슈를 확인한다(hook advisory 재사용).
 - **착수 전 분담 트리거**: 개발·운영 작업을 시작하거나 위임하기 전 담당 세션·실행 방식·티켓이 정해지지 않았으면 `work-assignment` 스킬로 먼저 정한다.
 - **senior**: 위험에 비례해 설계·계약·리스크를 검토한다.
@@ -79,7 +81,7 @@ This file is generated from the shared oh-my-ai instruction source.
     - 필수 체크나 보호 규칙 게이트(필수 워크플로 비활성화·삭제, rules-snapshot 승인 워크플로·스크립트 등)를 없애거나 약화하는 변경은 보호 규칙 파일처럼 Owner 확인 대상이다.
     - 전달(세션 간 relay)로는 병합 승인을 만들 수 없다(RPL-296, `docs/harness/communication-spec.md` §6). senior 심각도 정의는 그대로다. 도달 가능한 안전 경계 우회는 여전히 MAJOR 이상이고 병합 전에 고친다.
 - 여러 하위 세션을 조정할 때는 (a) 위임은 이미 승인된 범위 안에서만 하고, (b) `batch-report`는 `final` 모드로 최종 종합 때 한 번만 쓴다. `start`와 필수 `checkpoint`는 `skills/adaptive-goal-closure/SKILL.md`의 병렬 결과 보고 절을 따른다. 즉시 보고 대상은 `docs/harness/batch-report-composition.md`의 즉시 보고 경계를 따르며 묶음을 기다리지 않는다.
-- **F4·역할 격리** (정본: adaptive-goal-closure, #225/RPL-149): 승인된 목표의 연속 실행은 명시 호출·승인 범위 안에서만. 불명확한 결과 자동 재시도 금지. Main은 위임된 Writer의 구현·수정·테스트·CI를 인수하지 않는다. Writer 종료 시 Resume 또는 승인된 승계, 불가하면 해당 범위 BLOCKED. 승인 없는 고비용 모델·높은 추론 강도로 대체하지 않는다. 명시 승인된 단일 Writer 실행과 한정된 Owner 역할 변경은 예외. 필수 독립 Review·Merge Gate 유지. 단순 질문엔 Agent를 만들지 않는다.
+- **F4·역할 격리** (정본: adaptive-goal-closure, #225/RPL-149): 승인된 목표의 연속 실행은 명시 호출·승인 범위 안에서만. 불명확한 결과 자동 재시도 금지. Main은 위임된 Writer의 구현·수정·테스트·CI를 인수하지 않는다. Writer 종료 시 Resume 또는 승인된 승계, 불가하면 해당 범위 BLOCKED. 승인 없는 고비용 모델·높은 추론 강도로 대체하지 않는다. 명시 승인된 단일 Writer 실행과 한정된 Owner 역할 변경은 예외. 필수 독립 Review·Merge Gate 유지. 단순 조회·확인(한 번 읽어 끝나는 것)은 Main이 직접 처리하고 Agent를 만들지 않는다. 독립 분석만 서브에이전트를 쓴다.
 - **모델 정책**: 모델·추론 강도·모드 선택은 활성 모델 정책(개인 정책 파일)을 따른다. 정책에 없는 조합은 쓰지 않는다.
 - **batch-report**: 에이전트·하위 세션 결과가 2개 이상이면 모두 모인 뒤 근거를 보존해 한 장으로 종합한다. 명시 호출 또는 AI 선제안 후 실행.
 - **F1 보고**: 채팅 기본은 "30초 안에 파악" 구조(🔴 지금 정할 것, 결정마다 1줄 → 🟡 다음 순서 → ⚪ 나중에)이고, 여덟 절 정본 보고서는 파일 보고·"자세히" 요청에만 쓴다. 완료·AI 후속·Owner 결정을 구분하고, NOT_RUN·UNKNOWN은 보존한다.
