@@ -283,6 +283,7 @@ function parseGitGlobals(args, cwd, env = {}, cwdChanged = false) {
 // `gh [-R|--repo <owner/repo>] pr create [--head <branch>]`: null unless this is `pr create`.
 function ghPrCreateHead(args) {
   const positional = [];
+  const positionalAt = []; // RPL-245: index in args of each positional word, so `api` can be parsed from its own position
   let head = null;
   let repo = null; // `-R` / `--repo` value: the repository the PR is created in, when given
   for (let k = 0; k < args.length; k += 1) {
@@ -299,8 +300,11 @@ function ghPrCreateHead(args) {
     if (/^-R./u.test(token)) { repo = token.slice(2); continue; }
     if (token.startsWith("-")) continue;
     positional.push(token);
+    positionalAt.push(k);
   }
-  if (positional[0] === "api") return ghApiPrCreate(args);
+  // RPL-245: `gh -R o/r api ...` puts global flags before `api`. Parsing from args[0] read `o/r` as the endpoint and let the
+  // REST pulls POST through, so the REST parse starts at `api` and keeps the `-R` value for placeholder paths.
+  if (positional[0] === "api") return ghApiPrCreate(args.slice(positionalAt[0]), repo);
   // `gh pr new` is gh's alias of `gh pr create` (RPL-166 8차).
   if (positional[0] !== "pr" || (positional[1] !== "create" && positional[1] !== "new")) return null;
   return {
@@ -406,7 +410,7 @@ function ghApiGraphqlPrCreate(fields, hasInput) {
 // RPL-303: cloud sessions create PRs with `gh api repos/{o}/{r}/pulls -f title=… -f head=…`. That call is a
 // `gh pr create`: same result shape as ghPrCreateHead. gh api defaults to GET but switches to POST when a field or
 // --input is given without -X/--method. A shell-expanded path or method that may be a PR create is unverified (fail closed).
-function ghApiPrCreate(args) {
+function ghApiPrCreate(args, flagRepo = null) {
   let method = null;
   let hasBody = false;
   let head = null;
@@ -450,7 +454,7 @@ function ghApiPrCreate(args) {
   return {
     head: head ? head.slice(head.lastIndexOf(":") + 1) : null,
     headOwner: head && head.includes(":") ? head.slice(0, head.lastIndexOf(":")) : null,
-    repo: placeholder ? null : `${match[1]}/${match[2]}`,
+    repo: placeholder ? flagRepo : `${match[1]}/${match[2]}`,
     titleCheck: restTitleCheck(fields, hasInput), // RPL-311
     prText: restText(fields, hasInput), // RPL-371
   };

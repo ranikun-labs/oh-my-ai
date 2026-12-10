@@ -164,6 +164,12 @@ const cases = [
   ["RPL-303 gh api GET pulls?query silent", bash("gh api 'repos/o/r/pulls?state=open'"), namedBranch, false],
   ["RPL-303 gh api GET full URL pulls silent", bash("gh api https://api.github.com/repos/o/r/pulls?state=open"), namedBranch, false],
   ["RPL-303 gh api pulls not opted in silent", bash("gh api repos/{owner}/{repo}/pulls -f title=t -f head=feat/x"), notOptedIn, false],
+  // RPL-245: a global repo flag before `api` (`gh -R o/r api ...`) must not hide the REST pulls POST from the guard.
+  ["RPL-245 gh -R api pulls POST without key blocked", bash("gh -R ranikun-labs/oh-my-ai api repos/ranikun-labs/oh-my-ai/pulls -f title=t -f head=feat/x -X POST"), noRplBranch, true],
+  ["RPL-245 gh --repo= api pulls POST without key blocked", bash("gh --repo=ranikun-labs/oh-my-ai api repos/ranikun-labs/oh-my-ai/pulls -f title=t -f head=feat/x"), noRplBranch, true],
+  ["RPL-245 gh --repo api placeholder pulls POST without key blocked", bash("gh --repo ranikun-labs/oh-my-ai api repos/{owner}/{repo}/pulls -f title=t -f head=feat/x"), noRplBranch, true],
+  ["RPL-245 gh -Rowner/repo api pulls POST with key in title allowed", bash("gh -Rranikun-labs/oh-my-ai api repos/ranikun-labs/oh-my-ai/pulls -f 'title=RPL-245 guard' -f head=feat/RPL-245-x"), namedBranch, false],
+  ["RPL-245 gh -R api pulls GET allowed", bash("gh -R ranikun-labs/oh-my-ai api repos/ranikun-labs/oh-my-ai/pulls"), noRplBranch, false],
   // RPL-310: PR creation through `gh api graphql` (createPullRequest mutation) is judged like `gh pr create`.
   ["RPL-310 graphql read query is not a PR create", bash("gh api graphql -f query='{ viewer { login } }'"), namedBranch, false],
   ["RPL-310 graphql other mutation is not a PR create", bash("gh api graphql -f query='mutation { addStar(input: {starrableId: \"X\"}) { clientMutationId } }'"), namedBranch, false],
@@ -771,6 +777,7 @@ const cloudCases = [
   ["[cloud] REST title from variable denied", restPulls('-f title="$T"'), cloudUnmarked, true],
   ["[cloud] REST dynamic path denied", 'gh api "repos/$R/pulls" -f title="RPL-123"', cloudUnmarked, true],
   ["[cloud] REST GET list is not a PR create", "gh api repos/ranikun-labs/oh-my-ai/pulls", cloudUnmarked, false],
+  ["[cloud] RPL-245 REST pulls POST behind gh -R denied", "gh -R ranikun-labs/oh-my-ai api repos/ranikun-labs/oh-my-ai/pulls -f title=t -X POST", cloudUnmarked, true],
   ["[cloud] GraphQL createPullRequest denied even with key", `gh api graphql -f query='${gqlLiteral("claude/x").replace('title: "t"', 'title: "RPL-123"')}'`, cloudUnmarked, true],
   ["[cloud] git push on claude/* branch not blocked (no marker)", "git push -u origin claude/x", cloudUnmarked, false],
   ["[cloud] git push on claude/* branch keeps marker rule (marker)", "git push -u origin claude/x", cloudMarked, true],
