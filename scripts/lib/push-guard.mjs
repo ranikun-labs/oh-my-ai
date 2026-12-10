@@ -1,7 +1,7 @@
 // RPL-185: Claude PreToolUse(Bash) 위험 push·병합 차단 (settings 문자열 deny의 2차 방어).
 //
 // 막는 것:
-//   1. 보호 브랜치(master·main)로 가는 push — HEAD:master, refs/heads/master, +HEAD:master, 인자 없는 push(현재 브랜치가 보호 브랜치) 포함
+//   1. 보호 브랜치(master·main·dev)로 가는 push — HEAD:master, refs/heads/master, +HEAD:master, 인자 없는 push(현재 브랜치가 보호 브랜치) 포함
 //   2. 보호 브랜치 원격 삭제 — `:master`, `--delete master`
 //   3. 강제 push — `--force`, `-f`, `+refspec`, `--mirror`, `--all`. 단 `--force-with-lease`는 보호 브랜치가 아니면 허용(팀 rebase 흐름, .claude/settings.json allow와 일치)
 //   4. `gh pr merge` — 병합은 검수 고정 HEAD 경로(RPL-332 gh api rebase 허용 훅)로만 한다
@@ -15,7 +15,8 @@
 import { spawnSync } from "node:child_process";
 import { commandEvents, parseShellCommands } from "./jira-tracking-guard.mjs";
 
-export const PROTECTED_BRANCHES = new Set(["master", "main"]);
+// RPL-264: dev 는 기본 통합 브랜치이므로 직접 push 를 막는다(PR 병합만). main 은 승격 브랜치다. master 는 호환 경로로 계속 보호한다.
+export const PROTECTED_BRANCHES = new Set(["master", "main", "dev"]);
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 const WRAPPERS = new Set(["env", "command", "exec", "nohup", "time", "builtin", "nice", "timeout", "sudo", "xargs", "stdbuf"]);
 // 셸 예약어: `if …; then git push …` 의 `then` 처럼 명령 앞에 붙는다(검수 M1).
