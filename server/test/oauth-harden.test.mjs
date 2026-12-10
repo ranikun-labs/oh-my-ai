@@ -606,3 +606,143 @@ describe("NOTE-2: 폐기 쓰기 재시도는 지수 backoff + full jitter, 총 �
 });
 
 void verifyMod;
+
+// ---------- RPL-448 R1: 재사용·경쟁 사유가 스로틀과 섞여도 grant를 폐기한다 ----------
+function reasonsFor(consumeCode, grantCode) {
+  return (items) => items.map((op) => {
+    if (op.Update && (op.Update.Key?.pk ?? "").startsWith("RefreshToken#")) return consumeCode;
+    if (op.ConditionCheck && (op.ConditionCheck.Key?.pk ?? "").startsWith("Grant#")) return grantCode;
+    return "None";
+  });
+}
+
+describe("R1 F1: 소비 경쟁 사유는 스로틀 혼합과 무관하게 grant를 폐기한다 (수정 전 FAIL: 503, 미폐기)", () => {
+  test("재사용(ConditionalCheckFailed) + grant 확인 스로틀 혼합 → revoked, 400 invalid_grant", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    ddb.client.txReasonsNext = reasonsFor("ConditionalCheckFailed", "ThrottlingError");
+    const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
+    assert.equal(r1.status, 400, JSON.stringify(r1.body));
+    assert.equal(r1.body.error, "invalid_grant");
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, true, "재사용 탐지는 grant를 폐기해야 한다");
+  });
+
+  test("TransactionConflict + grant 확인 스로틀 혼합 → revoked, 400 invalid_grant", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    ddb.client.txReasonsNext = reasonsFor("TransactionConflict", "ThrottlingError");
+    const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
+    assert.equal(r1.status, 400, JSON.stringify(r1.body));
+    assert.equal(r1.body.error, "invalid_grant");
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, true);
+  });
+
+  test("소비 사유 None + grant 확인 스로틀 → 503이고 미폐기 (대조: NOTE-1 유지)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    ddb.client.txReasonsNext = reasonsFor("None", "ThrottlingError");
+    const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
+    assert.equal(r1.status, 503, JSON.stringify(r1.body));
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, undefined);
+  });
+
+  test("grant 확인 사유가 ConditionalCheckFailed이면 소비 사유가 None이어도 400 invalid_grant (대조)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE" });
+    const r0 = await codeExchange(env);
+    ddb.client.txReasonsNext = reasonsFor("None", "ConditionalCheckFailed");
+    const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
+    assert.equal(r1.status, 400, JSON.stringify(r1.body));
+    assert.equal(r1.body.error, "invalid_grant");
+  });
+});
+
+// ---------- RPL-448 R1 권고: 재사용 확인 조회가 스로틀돼도 grant 폐기를 시도한다 ----------
+describe("R1 권고: 재사용 확인 시 grantId 조회가 스로틀돼도 폐기를 시도한다", () => {
+  const RT_ID = "rt-reuse-probe";
+  const GRANT_ID = "grant-reuse-probe";
+  const throttleGets = (ddb, times) => {
+    let left = times;
+    ddb.client.hook = (name) => {
+      if (name === "GetCommand" && left > 0) {
+        left -= 1;
+        const err = new Error("throttled");
+        err.name = "ThrottlingError";
+        throw err;
+      }
+    };
+  };
+  const seed = (ddb) => {
+    ddb.rawPut(TABLE, { pk: `Grant#${GRANT_ID}`, model: "Grant", grantId: GRANT_ID, payload: { grantId: GRANT_ID }, issuedAt: 1 });
+    ddb.rawPut(TABLE, {
+      pk: adapterMod.pkFor("RefreshToken", RT_ID), model: "RefreshToken", grantId: GRANT_ID,
+      payload: { grantId: GRANT_ID }, issuedAt: 1, consumed: 1,
+    });
+  };
+  const adapterOf = (ddb) => adapterMod.createDynamoAdapterFactory({
+    client: ddb.client, commands, tableName: TABLE, retry: { sleep: async () => {}, random: () => 0 },
+  })("RefreshToken");
+
+  test("grantId 조회가 한 번 스로틀되면 재시도 뒤 폐기하고 invalid_grant다 (수정 전 FAIL: 503, 미폐기)", async () => {
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    const adapter = adapterOf(ddb);
+    throttleGets(ddb, 1);
+    await assert.rejects(() => adapter.consume(RT_ID), (err) => err.error === "invalid_grant");
+    ddb.client.hook = undefined;
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${GRANT_ID}` })?.revoked, true);
+  });
+
+  test("조회가 끝내 스로틀이어도 find가 남긴 힌트로 폐기한다 (수정 전 FAIL: 503, 미폐기)", async () => {
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    const adapter = adapterOf(ddb);
+    await adapter.find(RT_ID);
+    throttleGets(ddb, 1000);
+    await assert.rejects(() => adapter.consume(RT_ID), (err) => err.error === "invalid_grant");
+    ddb.client.hook = undefined;
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${GRANT_ID}` })?.revoked, true);
+  });
+
+  test("조회가 끝내 스로틀이고 힌트도 없으면 503이고 grant는 폐기하지 않는다 (대조, fail-closed)", async () => {
+    // 힌트 맵은 모듈 전역이므로 앞 테스트와 겹치지 않도록 별도 id를 쓴다.
+    const noHintRt = "rt-no-hint-probe";
+    const noHintGrant = "grant-no-hint-probe";
+    const ddb = createFakeDynamo();
+    ddb.rawPut(TABLE, { pk: `Grant#${noHintGrant}`, model: "Grant", grantId: noHintGrant, payload: { grantId: noHintGrant }, issuedAt: 1 });
+    ddb.rawPut(TABLE, {
+      pk: adapterMod.pkFor("RefreshToken", noHintRt), model: "RefreshToken", grantId: noHintGrant,
+      payload: { grantId: noHintGrant }, issuedAt: 1, consumed: 1,
+    });
+    const adapter = adapterOf(ddb);
+    throttleGets(ddb, 1000);
+    await assert.rejects(() => adapter.consume(noHintRt), (err) => err instanceof adapterMod.StorageUnavailableError);
+    ddb.client.hook = undefined;
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${noHintGrant}` })?.revoked, undefined);
+  });
+});
+
+// ---------- RPL-448 R1 N2: 재시도 횟수는 1 이상의 정수다 ----------
+describe("R1 N2: retry.attempts 검증", () => {
+  for (const attempts of [0, -1, 1.5, "3", NaN]) {
+    test(`attempts=${String(attempts)}이면 팩토리가 거부한다 (수정 전 FAIL: 거부하지 않음)`, () => {
+      const ddb = createFakeDynamo();
+      assert.throws(() => adapterMod.createDynamoAdapterFactory({
+        client: ddb.client, commands, tableName: TABLE, retry: { attempts },
+      }), /retry\.attempts/);
+    });
+  }
+  test("attempts=1은 허용한다 (대조)", () => {
+    const ddb = createFakeDynamo();
+    assert.doesNotThrow(() => adapterMod.createDynamoAdapterFactory({
+      client: ddb.client, commands, tableName: TABLE, retry: { attempts: 1 },
+    }));
+  });
+});

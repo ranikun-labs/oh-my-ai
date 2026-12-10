@@ -113,6 +113,16 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
           err.CancellationReasons = input.TransactItems.map(() => ({ Code: "ThrottlingError" }));
           throw err;
         }
+        // 장애 주입: 항목별 사유 주입. 함수(items => ["Code", ...])를 넣으면 한 번만 적용하고 아무것도 쓰지 않는다.
+        if (typeof client.txReasonsNext === "function") {
+          const pick = client.txReasonsNext;
+          client.txReasonsNext = null;
+          const codes = pick(input.TransactItems);
+          const err = new Error("Transaction cancelled: injected");
+          err.name = "TransactionCanceledException";
+          err.CancellationReasons = input.TransactItems.map((_, i) => ({ Code: codes[i] ?? "None" }));
+          throw err;
+        }
         if (client.txConflictNext > 0) {
           client.txConflictNext -= 1;
           const err = new Error("Transaction cancelled: conflict");
