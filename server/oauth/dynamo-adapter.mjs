@@ -28,6 +28,13 @@ import { errors } from "oidc-provider";
 
 const DAY = 24 * 60 * 60;
 export const REFRESH_ABSOLUTE_SECONDS = 90 * DAY;
+
+// RevokeRetry 표식(RPL-448 Lane C). 키는 RevokeRetry#<grantId>이고, grantId는 retryGrantId 속성에 둔다.
+// grantId 속성을 쓰지 않는 이유: grantId-index 질의(정리 경로)에 표식이 섞이면 정리 중 표식이 먼저 지워져 재시도 기록이 사라진다.
+export const REVOKE_RETRY_BASE_SECONDS = 60;
+export const REVOKE_RETRY_CAP_SECONDS = 60 * 60;
+export const REVOKE_RETRY_TTL_SECONDS = 7 * DAY;
+export const revokeRetryPk = (grantId) => `RevokeRetry#${grantId}`;
 export const HASHED_MODELS = Object.freeze(new Set(["AccessToken", "RefreshToken", "AuthorizationCode"]));
 export const KIND_BY_MODEL = Object.freeze({
   AccessToken: "mcp-access",
@@ -343,23 +350,48 @@ class DynamoAdapter {
         ExpressionAttributeValues: { ":t": true },
       })), this.retry);
     } catch (err) {
-      if (err?.name !== "ConditionalCheckFailedException") throw err; // grant가 이미 없음: 정리만 한다
+      if (err?.name !== "ConditionalCheckFailedException") {
+        // 폐기 쓰기가 확정되지 않았다. 성공으로 보지 않고 재시도 표식을 남긴 뒤 던진다(fail-closed, RPL-448 Lane C).
+        await this.markRevokeRetryBestEffort(grantId);
+        throw err;
+      }
+      // grant가 이미 없음: 정리만 한다
     }
     let cleaned = true;
     try {
       await this.cleanupGrantTokens(grantId);
     } catch {
       cleaned = false;
-      try {
-        await this.send(new this.c.PutCommand({
-          TableName: this.tableName,
-          Item: { pk: `RevokeRetry#${grantId}`, grantId, createdAt: this.now() },
-        }));
-      } catch {
-        // 표식도 실패하면 재시도 기록만 빠진다. 접근은 grant의 revoked 표시로 이미 막혀 있다.
-      }
+      await this.markRevokeRetryBestEffort(grantId);
     }
     return { cleaned };
+  }
+
+  // 재시도 표식을 남긴다. grantId를 알 때만 호출한다. 이미 있으면 덮지 않는다(시도 횟수 보존).
+  async markRevokeRetry(grantId) {
+    const t = this.now();
+    try {
+      await this.send(new this.c.PutCommand({
+        TableName: this.tableName,
+        Item: {
+          pk: revokeRetryPk(grantId), retryGrantId: grantId, createdAt: t,
+          attempts: 0, nextAt: t, ttl: t + REVOKE_RETRY_TTL_SECONDS,
+        },
+        ConditionExpression: "attribute_not_exists(#pk)",
+        ExpressionAttributeNames: { "#pk": "pk" },
+      }));
+    } catch (err) {
+      if (err?.name !== "ConditionalCheckFailedException") throw err;
+    }
+  }
+
+  // 표식 쓰기 자체가 실패하면 표식은 빠진다. 원래 오류는 호출자가 그대로 던진다(성공 처리하지 않는다).
+  async markRevokeRetryBestEffort(grantId) {
+    try {
+      await this.markRevokeRetry(grantId);
+    } catch {
+      // 표식 실패는 재시도 기록만 빠뜨린다. 폐기 실패 자체는 호출자가 오류로 닫는다.
+    }
   }
 
   async cleanupGrantTokens(grantId) {
@@ -374,7 +406,7 @@ class DynamoAdapter {
         ExclusiveStartKey: startKey,
       }));
       for (const item of res?.Items ?? []) {
-        if (String(item.pk).startsWith("Grant#")) continue;
+        if (String(item.pk).startsWith("Grant#") || String(item.pk).startsWith("RevokeRetry#")) continue;
         await this.send(new this.c.DeleteCommand({ TableName: this.tableName, Key: { pk: item.pk } }));
       }
       startKey = res?.LastEvaluatedKey;
@@ -448,4 +480,89 @@ export function createDynamoReadStore({ client, commands, tableName, accountStat
     getGrant: (grantId) => get(tableName, { pk: `Grant#${grantId}` }),
     getAccountStatus: (accountId) => get(accountStatusTable, { accountId }),
   };
+}
+
+/**
+ * RevokeRetry 표식을 처리한다(RPL-448 Lane C). 순수 함수다. 상시 실행기, 큐, 메시징을 쓰지 않는다.
+ * 호출자는 후보 grantId 목록을 준다. 표식 전체를 열거하지 않는다(Scan·표식 전용 인덱스는 §17.3 권한 밖이라 쓰지 않는다).
+ *
+ * 한 grant의 순서: 표식 조회(ConsistentRead) → 다음 시각 확인 → grant revoked 조건부 확정 → 토큰 정리 → 표식 삭제.
+ * 멱등: 표식이 없으면 건너뛴다. 동시 실행이면 같은 작업을 중복으로 하지만 각 단계는 다시 실행해도 안전하다(리스 없음).
+ * 실패: 폐기 쓰기나 정리가 실패하면 성공으로 치지 않는다. 표식에 시도 횟수, 다음 시각, 마지막 오류 이름을 남긴다.
+ *       지연은 base × 2^시도횟수로 늘리고 cap에서 멈춘다. 실패는 던지지 않고 summary.failed로 센다.
+ * 표식 갱신마저 실패하면 드레인을 중단하고 던진다. 표식은 그대로 남아 다음 호출이 다시 처리한다.
+ */
+export async function drainRevokeRetries({
+  client, commands, tableName, grantIds, limit = 10,
+  now = () => Math.floor(Date.now() / 1000),
+  retry = {},
+  backoff = { baseSeconds: REVOKE_RETRY_BASE_SECONDS, capSeconds: REVOKE_RETRY_CAP_SECONDS },
+}) {
+  if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
+  for (const name of ["GetCommand", "UpdateCommand", "DeleteCommand"]) {
+    if (typeof commands?.[name] !== "function") throw new Error(`DynamoDB 명령 주입이 없다: ${name}`);
+  }
+  if (typeof tableName !== "string" || tableName === "") throw new Error("테이블 이름 주입이 없다");
+  if (!Array.isArray(grantIds)) throw new Error("grantIds 배열이 필요하다");
+  if (!Number.isInteger(limit) || limit < 0) throw new Error("limit는 0 이상의 정수여야 한다");
+
+  const adapter = new DynamoAdapter({
+    model: "Grant", client, commands, tableName, now, clockSkewSeconds: 0,
+    retry: { sleep: realSleep, random: Math.random, ...DEFAULT_RETRY, ...retry },
+  });
+  const summary = { examined: 0, done: 0, absent: 0, deferred: 0, failed: 0 };
+
+  for (const grantId of [...new Set(grantIds)].slice(0, limit)) {
+    summary.examined += 1;
+    const pk = revokeRetryPk(grantId);
+    // 1) 표식 조회. 강한 일관성으로 읽는다.
+    const res = await adapter.send(new commands.GetCommand({ TableName: tableName, Key: { pk }, ConsistentRead: true }));
+    const marker = res?.Item;
+    if (!marker) { summary.absent += 1; continue; }
+    // 2) 다음 시각 전이면 건너뛴다.
+    if (typeof marker.nextAt === "number" && marker.nextAt > now()) { summary.deferred += 1; continue; }
+    try {
+      // 3) grant revoked 확정. grant가 없으면(조건 실패) 폐기할 대상이 없으므로 정리만 한다.
+      try {
+        await adapter.send(new commands.UpdateCommand({
+          TableName: tableName,
+          Key: { pk: grantPk(grantId) },
+          UpdateExpression: "SET #rv = :t",
+          ConditionExpression: "attribute_exists(#pk)",
+          ExpressionAttributeNames: { "#rv": "revoked", "#pk": "pk" },
+          ExpressionAttributeValues: { ":t": true },
+        }));
+      } catch (err) {
+        if (err?.name !== "ConditionalCheckFailedException") throw err;
+      }
+      // 4) 토큰 정리(grantId-index 질의 후 삭제). 실패하면 던진다.
+      await adapter.cleanupGrantTokens(grantId);
+      // 5) 표식 삭제.
+      await adapter.send(new commands.DeleteCommand({ TableName: tableName, Key: { pk } }));
+      summary.done += 1;
+    } catch (err) {
+      // 실패는 던지지 않고 센다. 표식에 시도 횟수·다음 시각·마지막 오류를 한 번의 조건부 갱신으로 남긴다.
+      summary.failed += 1;
+      const attempts = Number.isInteger(marker.attempts) ? marker.attempts : 0;
+      const delay = Math.min(backoff.capSeconds, backoff.baseSeconds * 2 ** attempts);
+      try {
+        await adapter.send(new commands.UpdateCommand({
+          TableName: tableName,
+          Key: { pk },
+          UpdateExpression: "SET #a = :n, #nx = :next, #le = :e",
+          ConditionExpression: "attribute_exists(#pk)",
+          ExpressionAttributeNames: { "#a": "attempts", "#nx": "nextAt", "#le": "lastError", "#pk": "pk" },
+          ExpressionAttributeValues: {
+            ":n": attempts + 1,
+            ":next": now() + delay,
+            ":e": String(err?.cause?.name ?? err?.name ?? "unknown"),
+          },
+        }));
+      } catch (e2) {
+        // 표식이 그 사이 사라졌다면 다른 실행이 끝낸 것이다.
+        if (e2?.name !== "ConditionalCheckFailedException") throw e2;
+      }
+    }
+  }
+  return summary;
 }
