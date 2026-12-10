@@ -202,6 +202,8 @@ const operationSpecs = [
     runtime: "claude",
     event: "PreToolUse",
     matcher: "literal:^(Bash|mcp__claude-code-remote__create_session|mcp__.*[Aa]tlassian.*__(createJiraIssue|executeWrite|addOrEditJiraIssueComment)|mcp__.+__createJiraIssue)$",
+    // RPL-483: matchers of earlier installs. Their wrapper hook is replaced by the current group, so it is not run twice.
+    legacyMatchers: ["literal:^(Bash|mcp__claude-code-remote__create_session|mcp__.*[Aa]tlassian.*__(createJiraIssue|executeWrite)|mcp__.+__createJiraIssue)$"],
     matches: (hook) => hook?.type === "command" && isWrapperOperation(hook.command, "claude", "PreToolUse"),
   },
   {
@@ -307,12 +309,33 @@ function operationState(target, operation) {
   return { groups, matches, ambiguous };
 }
 
+// RPL-483: the managed wrapper hook under a legacy matcher (an earlier install). Only the exact managed command counts as
+// replaceable; a customised command under a legacy matcher is ambiguous and preserved as a conflict.
+function legacyState(target, operation) {
+  const matches = [];
+  let ambiguous = false;
+  const groups = target.hooks?.[operation.event];
+  if (!Array.isArray(groups) || !operation.legacyMatchers?.length) return { matches, ambiguous };
+  for (const group of groups) {
+    if (!isObject(group) || !operation.legacyMatchers.includes(normaliseMatcher(group.matcher))) continue;
+    if (!Array.isArray(group.hooks)) throw new Error(`target ${operation.event} hook group must contain a hooks array`);
+    for (const hook of group.hooks) {
+      if (operation.matches(hook)) matches.push({ group, hook });
+      else if (hook?.type === "command" && looksLikeCustomisedManagedOperation(operation, hook.command)) ambiguous = true;
+    }
+  }
+  return { matches, ambiguous };
+}
+
 function statusFor(target, operations) {
   if (!isObject(target)) return "conflict";
   if (!Object.hasOwn(target, "hooks")) return "incomplete";
   if (!isObject(target.hooks)) return "conflict";
   try {
     for (const operation of operations) {
+      const legacy = legacyState(target, operation);
+      if (legacy.ambiguous) return "conflict";
+      if (legacy.matches.length) return "incomplete";
       const state = operationState(target, operation);
       if (state.ambiguous) return "conflict";
       if (state.matches.length !== 1) return "incomplete";
@@ -335,6 +358,19 @@ function mergeManagedHooks(target, operations) {
       merged.hooks[operation.event] = [];
       changed = true;
     }
+    const legacy = legacyState(merged, operation);
+    if (legacy.ambiguous) {
+      throw new Error(`target contains a customised ${operation.id} hook under a legacy matcher; preserving it without replacement`);
+    }
+    if (legacy.matches.length) {
+      // Remove the legacy managed hook and any group it empties. User hooks in the same group stay.
+      const removed = new Set(legacy.matches.map((match) => match.hook));
+      const legacyGroups = new Set(legacy.matches.map((match) => match.group));
+      for (const group of legacyGroups) group.hooks = group.hooks.filter((hook) => !removed.has(hook));
+      merged.hooks[operation.event] = merged.hooks[operation.event].filter((group) => !(legacyGroups.has(group) && group.hooks.length === 0));
+      changed = true;
+    }
+
     const state = operationState(merged, operation);
     if (state.ambiguous) {
       throw new Error(`target contains a customised ${operation.id} hook; preserving it without replacement`);
