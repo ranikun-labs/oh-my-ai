@@ -395,10 +395,11 @@ describe("h. 진입점: loadProviderKeys를 거친 키만 Provider 설정으로 
     }));
   });
 
-  test("파일럿 패키지 경로에 OAuth 모듈이 없다 (lambda-pilot.sh PACKAGE_PATHS)", async () => {
+  test("파일럿 패키지 경로에 OAuth 모듈이 포함된다 (lambda-pilot.sh PACKAGE_PATHS, 기능 스위치는 기본 OFF)", async () => {
+    // RPL-448 Lane C: 스위치를 켜면 런타임 검증기가 server/oauth를 불러오므로 패키지에 포함한다(Main 결정, 이전 "넣지 않는다" 정책을 뒤집었다).
     const { readFile } = await import("node:fs/promises");
     const sh = await readFile(new URL("../deploy/lambda-pilot.sh", import.meta.url), "utf8");
-    assert.ok(!/server\/oauth/.test(sh));
+    assert.match(sh, /PACKAGE_PATHS=\(server\/src server\/oauth /);
   });
 });
 
