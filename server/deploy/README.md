@@ -144,3 +144,14 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
   - 의도한 빈 목록이면 로컬에서 `ALLOW_EMPTY_KNOWLEDGE_ALLOWLIST=1`을 주고 deploy를 실행한다. workflow에는 이 변수를 연결하지 않는다.
 - 형식 검사: 허용 목록은 `owner/repo` 쉼표 목록만 받고, Beta 값은 영숫자만 받는다. 어긋나면 AWS를 바꾸기 전에 중단하고 값을 출력하지 않는다.
 - 주의: 이 설정을 넣기 전에 허용 목록이 없는 함수를 재배포하면 중단한다. 먼저 `OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST` 변수를 설정한다.
+
+## RevokeRetry 예약 실행 (RPL-448 M-20, 계약 §17.2.c.1)
+
+- 코드: `server/oauth/scheduled-drain.mjs`. 예약 이벤트만 drain 분기로 간다. HTTP 형태 이벤트는 예약 필드가 있어도 도달하지 않는다.
+- Scheduler 입력 모양(고정): `{"source":"aws.scheduler","task":"revoke-retry-drain"}`
+- 주기: 15분(§17.5a). 실행당 상한 50건, 20초, 쓰기 10건/초.
+- 색인: `oauth-state` 의 sparse GSI `revoke-retry-index`(PK `retryPending` S = `"1"`, SK `nextAt` N, KEYS_ONLY). 인프라 생성은 CICD 세션 몫이다. 이 코드는 아직 Lambda 핸들러에 연결되지 않았다(NOT_RUN).
+- 구조화 로그(한 줄 JSON):
+  - `revoke_retry_run`: `processed`, `deferred`, `stuck`, `alarmFailed`, `done`, `absent`, `failed`, `throttled`, `candidates`, `pages`, `stoppedBy`
+  - `revoke_retry_stuck`: 시도 5회 이상, 표식당 1회. `grantIdHash`만 남긴다.
+- CICD가 만들 지표 이름(제안): 로그 메트릭 필터 `revoke_retry_stuck` 발생 수, Lambda `Errors`, `Invocations`(0이 N시간 지속 시 알람).
