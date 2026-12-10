@@ -46,10 +46,15 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
   // 한 쓰기 연산을 적용한다(검사는 호출 전에 끝낸다).
   function applyUpdate(t, input, existing) {
     const names = input.ExpressionAttributeNames ?? {};
-    const m = input.UpdateExpression.match(/^SET (#\w+) = (:\w+)$/);
+    // SET 절만 지원한다. 쉼표로 나눈 "#x = :v" 항목을 순서대로 적용한다.
+    const m = input.UpdateExpression.match(/^SET (.+)$/);
     if (!m) throw new Error(`fake-dynamo: 지원하지 않는 갱신식 ${input.UpdateExpression}`);
     const next = { ...(clone(existing) ?? { ...input.Key }) };
-    next[names[m[1]]] = input.ExpressionAttributeValues[m[2]];
+    for (const part of m[1].split(",")) {
+      const a = part.trim().match(/^(#\w+) = (:\w+)$/);
+      if (!a) throw new Error(`fake-dynamo: 지원하지 않는 갱신식 ${part}`);
+      next[names[a[1]]] = input.ExpressionAttributeValues[a[2]];
+    }
     return next;
   }
 

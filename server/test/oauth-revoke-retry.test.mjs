@@ -1,0 +1,238 @@
+// RPL-448 Lane C: 폐기 실패 복구(RevokeRetry 표식 생성과 drainRevokeRetries).
+// 가짜 DynamoDB만 쓴다. AWS 호출, 상시 실행기, 메시징은 없다.
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import * as adapterMod from "../oauth/dynamo-adapter.mjs";
+import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
+
+const TABLE = "revoke-retry-test-table";
+const GID = "grant-rr-1";
+let clock = 1000;
+const now = () => clock;
+const markerPk = (gid) => `RevokeRetry#${gid}`;
+
+function seed(ddb, gid = GID, tokens = 2) {
+  ddb.rawPut(TABLE, { pk: `Grant#${gid}`, model: "Grant", grantId: gid, payload: { grantId: gid }, issuedAt: 1 });
+  for (let i = 0; i < tokens; i += 1) {
+    ddb.rawPut(TABLE, { pk: `AccessToken#${gid}-t${i}`, model: "AccessToken", grantId: gid, payload: { grantId: gid }, issuedAt: 1 });
+  }
+}
+
+const grantAdapter = (ddb) => adapterMod.createDynamoAdapterFactory({
+  client: ddb.client, commands, tableName: TABLE, now, retry: { sleep: async () => {}, random: () => 0 },
+})("Grant");
+
+// 지정한 명령(과 키 접두사)에 오류 이름으로 실패를 주입한다.
+function failOn(ddb, { command, pkPrefix = "", errorName }) {
+  ddb.client.hook = (name, input) => {
+    if (name === command && String(input?.Key?.pk ?? "").startsWith(pkPrefix)) {
+      throw Object.assign(new Error(`injected ${errorName}`), { name: errorName });
+    }
+  };
+}
+
+const drain = (ddb, grantIds, extra = {}) => adapterMod.drainRevokeRetries({
+  client: ddb.client, commands, tableName: TABLE, grantIds, now, retry: { sleep: async () => {}, random: () => 0 }, ...extra,
+});
+
+describe("RR-1: 폐기 쓰기가 실패하면 표식을 남기고 성공으로 처리하지 않는다", () => {
+  test("폐기 쓰기가 스로틀로 실패하면 표식이 남고 오류로 닫힌다, grant는 폐기되지 않는다 (수정 전 FAIL: 표식 없음)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    failOn(ddb, { command: "UpdateCommand", pkPrefix: "Grant#", errorName: "ThrottlingError" });
+    await assert.rejects(() => grantAdapter(ddb).revokeGrantRecord(GID), (err) => err instanceof adapterMod.StorageUnavailableError);
+    ddb.client.hook = null;
+    const marker = ddb.rawGet(TABLE, { pk: markerPk(GID) });
+    assert.ok(marker, "폐기 실패 뒤 재시도 표식이 있어야 한다");
+    assert.equal(marker.retryGrantId, GID);
+    assert.equal(marker.attempts, 0);
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${GID}` })?.revoked, undefined, "폐기 실패를 폐기 성공으로 보면 안 된다");
+  });
+
+  test("폐기 쓰기가 비스로틀 오류로 실패해도 표식을 남기고 같은 오류를 던진다 (수정 전 FAIL: 표식 없음)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    failOn(ddb, { command: "UpdateCommand", pkPrefix: "Grant#", errorName: "InternalServerError" });
+    await assert.rejects(() => grantAdapter(ddb).revokeGrantRecord(GID), (err) => err.name === "InternalServerError");
+    ddb.client.hook = null;
+    assert.ok(ddb.rawGet(TABLE, { pk: markerPk(GID) }), "재시도 표식이 있어야 한다");
+  });
+
+  test("정리 실패 표식은 grantId 속성 없이 retryGrantId로 기록한다 (수정 전 FAIL: grantId 속성이 있어 정리 질의에 섞인다)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    failOn(ddb, { command: "DeleteCommand", pkPrefix: "AccessToken#", errorName: "InternalServerError" });
+    const r = await grantAdapter(ddb).revokeGrantRecord(GID);
+    ddb.client.hook = null;
+    assert.equal(r.cleaned, false);
+    const marker = ddb.rawGet(TABLE, { pk: markerPk(GID) });
+    assert.equal(marker?.retryGrantId, GID);
+    assert.equal(marker?.grantId, undefined, "grantId 속성이 있으면 정리 질의가 표식을 지울 수 있다");
+  });
+
+  test("표식 쓰기까지 실패하면 원래 폐기 실패 오류를 그대로 던진다 (대조, 성공 처리 금지)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    failOn(ddb, { command: "UpdateCommand", pkPrefix: "Grant#", errorName: "ThrottlingError" });
+    const origSend = ddb.client.send;
+    ddb.client.send = async (command) => {
+      if (command.constructor.name === "PutCommand" && String(command.input.Item?.pk).startsWith("RevokeRetry#")) {
+        throw Object.assign(new Error("injected put"), { name: "InternalServerError" });
+      }
+      return origSend.call(ddb.client, command);
+    };
+    await assert.rejects(() => grantAdapter(ddb).revokeGrantRecord(GID), (err) => err instanceof adapterMod.StorageUnavailableError);
+    ddb.client.send = origSend;
+    ddb.client.hook = null;
+    assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) }), undefined);
+  });
+});
+
+describe("RR-2: drainRevokeRetries 실행 함수", () => {
+  test("표식 drain은 grant를 폐기 확정하고 토큰을 정리한 뒤 표식을 지운다 (수정 전 FAIL: 함수 없음)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    failOn(ddb, { command: "UpdateCommand", pkPrefix: "Grant#", errorName: "ThrottlingError" });
+    await assert.rejects(() => grantAdapter(ddb).revokeGrantRecord(GID));
+    ddb.client.hook = null;
+    const summary = await drain(ddb, [GID]);
+    assert.deepEqual(summary, { examined: 1, done: 1, absent: 0, deferred: 0, failed: 0 });
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${GID}` })?.revoked, true);
+    assert.equal(ddb.rawGet(TABLE, { pk: `AccessToken#${GID}-t0` }), undefined);
+    assert.equal(ddb.rawGet(TABLE, { pk: `AccessToken#${GID}-t1` }), undefined);
+    assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) }), undefined, "정리가 끝나면 표식을 지운다");
+  });
+
+  test("이미 끝난 grant를 다시 drain해도 아무 일도 하지 않는다 (멱등, 표식 없음)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    failOn(ddb, { command: "UpdateCommand", pkPrefix: "Grant#", errorName: "ThrottlingError" });
+    await assert.rejects(() => grantAdapter(ddb).revokeGrantRecord(GID));
+    ddb.client.hook = null;
+    await drain(ddb, [GID]);
+    const again = await drain(ddb, [GID]);
+    assert.deepEqual(again, { examined: 1, done: 0, absent: 1, deferred: 0, failed: 0 });
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${GID}` })?.revoked, true);
+  });
+
+  test("토큰 정리 한 건이 실패하면 표식을 남기고 시도 횟수와 다음 시각을 기록한다, 폐기는 이미 확정됐다 (부분 실패)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    failOn(ddb, { command: "UpdateCommand", pkPrefix: "Grant#", errorName: "ThrottlingError" });
+    await assert.rejects(() => grantAdapter(ddb).revokeGrantRecord(GID));
+    failOn(ddb, { command: "DeleteCommand", pkPrefix: "AccessToken#", errorName: "InternalServerError" });
+    const s1 = await drain(ddb, [GID]);
+    ddb.client.hook = null;
+    assert.equal(s1.failed, 1);
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${GID}` })?.revoked, true, "폐기 쓰기는 이미 확정됐다");
+    const m = ddb.rawGet(TABLE, { pk: markerPk(GID) });
+    assert.ok(m, "실패한 정리는 표식으로 남아야 한다");
+    assert.equal(m.attempts, 1);
+    assert.equal(m.nextAt, 1000 + 60, "첫 재시도 지연은 기본 60초");
+    assert.equal(m.lastError, "InternalServerError");
+  });
+
+  test("다음 시각 전에는 건너뛰고, 시각이 지나면 정리를 끝낸다 (지연 후 완료)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    failOn(ddb, { command: "UpdateCommand", pkPrefix: "Grant#", errorName: "ThrottlingError" });
+    await assert.rejects(() => grantAdapter(ddb).revokeGrantRecord(GID));
+    failOn(ddb, { command: "DeleteCommand", pkPrefix: "AccessToken#", errorName: "InternalServerError" });
+    await drain(ddb, [GID]);
+    ddb.client.hook = null;
+    clock = 1000 + 59;
+    assert.deepEqual(await drain(ddb, [GID]), { examined: 1, done: 0, absent: 0, deferred: 1, failed: 0 });
+    clock = 1000 + 60;
+    assert.equal((await drain(ddb, [GID])).done, 1);
+    assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) }), undefined);
+  });
+
+  test("스로틀이면 표식을 지우지 않고 남긴다 (스로틀 시 표식 유지)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    failOn(ddb, { command: "UpdateCommand", pkPrefix: "Grant#", errorName: "ThrottlingError" });
+    await assert.rejects(() => grantAdapter(ddb).revokeGrantRecord(GID));
+    failOn(ddb, { command: "DeleteCommand", pkPrefix: "AccessToken#", errorName: "ThrottlingError" });
+    const s = await drain(ddb, [GID]);
+    ddb.client.hook = null;
+    assert.equal(s.failed, 1);
+    const m = ddb.rawGet(TABLE, { pk: markerPk(GID) });
+    assert.ok(m, "스로틀로 실패해도 표식은 남아야 한다");
+    assert.equal(m.lastError, "ThrottlingError");
+  });
+
+  test("동시에 두 번 drain해도 중복 없이 끝나고 표식이 남지 않는다 (동시 drain 멱등)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    failOn(ddb, { command: "UpdateCommand", pkPrefix: "Grant#", errorName: "ThrottlingError" });
+    await assert.rejects(() => grantAdapter(ddb).revokeGrantRecord(GID));
+    ddb.client.hook = null;
+    const [a, b] = await Promise.all([drain(ddb, [GID]), drain(ddb, [GID])]);
+    assert.ok(a.done + b.done >= 1, "적어도 한 번은 정리가 끝나야 한다");
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${GID}` })?.revoked, true);
+    assert.equal(ddb.rawGet(TABLE, { pk: `AccessToken#${GID}-t0` }), undefined);
+    assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) }), undefined);
+  });
+
+  test("지연은 base × 2^시도횟수로 늘고 cap(3600초)에서 멈춘다", async () => {
+    clock = 5000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    ddb.rawPut(TABLE, { pk: markerPk(GID), retryGrantId: GID, attempts: 1, nextAt: 0, createdAt: 1, ttl: 99999999 });
+    failOn(ddb, { command: "DeleteCommand", pkPrefix: "AccessToken#", errorName: "InternalServerError" });
+    await drain(ddb, [GID]);
+    assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) }).nextAt, 5000 + 120, "시도 1회 뒤 지연은 120초");
+    ddb.rawPut(TABLE, { pk: markerPk(GID), retryGrantId: GID, attempts: 20, nextAt: 0, createdAt: 1, ttl: 99999999 });
+    await drain(ddb, [GID]);
+    ddb.client.hook = null;
+    assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) }).nextAt, 5000 + 3600, "상한은 3600초다");
+  });
+
+  test("한 번에 처리하는 수는 limit로 제한한다", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    const ids = ["g-a", "g-b", "g-c"];
+    for (const id of ids) {
+      seed(ddb, id, 0);
+      ddb.rawPut(TABLE, { pk: markerPk(id), retryGrantId: id, attempts: 0, nextAt: 0, createdAt: 1, ttl: 99999999 });
+    }
+    const s = await drain(ddb, ids, { limit: 1 });
+    assert.equal(s.examined, 1);
+    assert.equal(s.done, 1);
+    assert.ok(ddb.rawGet(TABLE, { pk: markerPk("g-b") }), "limit 밖의 표식은 건드리지 않는다");
+  });
+
+  test("drain은 Scan을 쓰지 않고, 질의는 grantId-index만 쓴다 (권한 §17.3)", async () => {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    failOn(ddb, { command: "UpdateCommand", pkPrefix: "Grant#", errorName: "ThrottlingError" });
+    await assert.rejects(() => grantAdapter(ddb).revokeGrantRecord(GID));
+    ddb.client.hook = null;
+    const seen = [];
+    ddb.client.hook = (name, input) => {
+      seen.push(name);
+      if (name === "QueryCommand") assert.equal(input.IndexName, "grantId-index");
+    };
+    await drain(ddb, [GID]);
+    ddb.client.hook = null;
+    assert.equal(seen.includes("ScanCommand"), false);
+    assert.ok(seen.includes("QueryCommand"));
+  });
+
+  test("입력이 잘못되면 던진다 (grantIds 배열, limit 정수)", async () => {
+    const ddb = createFakeDynamo();
+    await assert.rejects(() => drain(ddb, "grant-x"), /grantIds/);
+    await assert.rejects(() => drain(ddb, [GID], { limit: -1 }), /limit/);
+  });
+});
