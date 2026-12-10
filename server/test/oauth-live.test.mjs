@@ -1,0 +1,436 @@
+// RPL-448 Lane C 후속 1차 테스트: CIMD 광고 제거, 인증 실패 사전 한도, 쿠키 합치기, 런타임 DynamoDB 주입,
+// 계정 상태 판정, /revoke(RFC 7009), 결합 테스트(Beta·OAuth·허용 목록). 가짜 저장소만 쓴다. AWS를 호출하지 않는다.
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { beforeEach, describe, test } from "node:test";
+import { createOAuthService } from "../oauth/handler.mjs";
+import { createOAuthLambdaHandler } from "../oauth/lambda-entry.mjs";
+import { createAccessVerifier } from "../oauth/verify-access.mjs";
+import { createDynamoReadStore } from "../oauth/dynamo-adapter.mjs";
+import { judgeAccount, DEV_AI_GRANTED } from "../oauth/account-policy.mjs";
+import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
+import { createLambdaHandler, OAUTH_FLAG_ENV, PRM_URL_ENV } from "../src/lambda.mjs";
+import { createAuthFailureLimiter } from "../src/auth-failure-limit.mjs";
+import { createRuntimeVerifier } from "../oauth/runtime-verifier.mjs";
+import { clearGithubSnapshotCache } from "../../scripts/lib/knowledge-github.mjs";
+import { runKnowledgeResolve } from "../src/tools/knowledge-resolve.mjs";
+import { buildRepoFixture, fakeGithub } from "./fixtures/fake-github.mjs";
+import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
+
+const ISSUER = "https://auth.example.test";
+const RESOURCE = "https://mcp.example.test/mcp";
+const PRM_URL = "https://auth.example.test/.well-known/oauth-protected-resource";
+const TABLE = "live-token-table";
+const STATUS = "live-status-table";
+const CLIENT_ID = "rpl448-live-client";
+const ACCOUNT = "acct-live-1";
+const MCP_HOST = "mcp.example.test";
+const TOKEN = "live-pilot-token-0123456789abcdef";
+const LIST_BODY = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+const NOW = () => Math.floor(Date.now() / 1000);
+
+const b64u = (buf) => Buffer.from(buf).toString("base64url");
+function pkce() {
+  const verifier = crypto.randomBytes(32).toString("base64url");
+  return { verifier, challenge: b64u(crypto.createHash("sha256").update(verifier).digest()) };
+}
+
+const consentOn = { on: false };
+
+async function buildService(ddb) {
+  const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const jwk = { ...privateKey.export({ format: "jwk" }), kid: "live-kid", alg: "ES256", use: "sig" };
+  return createOAuthService({
+    getParameter: async (name) => (name === "p-jwk" ? JSON.stringify(jwk) : JSON.stringify([crypto.randomBytes(32).toString("base64url")])),
+    names: { providerJwk: "p-jwk", cookieKeys: "p-cookie" },
+    issuer: ISSUER,
+    clients: [{
+      client_id: CLIENT_ID, redirect_uris: [CLAUDE_CALLBACK_URI],
+      grant_types: ["authorization_code", "refresh_token"], response_types: ["code"],
+      token_endpoint_auth_method: "none", scope: "mcp:read",
+    }],
+    resourceId: RESOURCE,
+    dynamo: { client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS },
+    consent: { hasExplicitConsent: async () => consentOn.on },
+  });
+}
+
+function fnEvent({ method = "GET", rawPath = "/", query = "", headers = {}, body = undefined, cookies = undefined, sourceIp = "203.0.113.5" } = {}) {
+  const event = {
+    version: "2.0", rawPath, rawQueryString: query,
+    headers: { host: "auth.example.test", ...headers },
+    requestContext: { http: { method, path: rawPath, sourceIp } },
+    body, isBase64Encoded: false,
+  };
+  if (cookies !== undefined) event.cookies = cookies;
+  return event;
+}
+
+async function mintAndExchange(service, entry, { accountId = ACCOUNT } = {}) {
+  consentOn.on = true;
+  const provider = service.provider;
+  const grant = new provider.Grant({ clientId: CLIENT_ID, accountId });
+  grant.addResourceScope(RESOURCE, "mcp:read");
+  const grantId = await grant.save();
+  const { verifier, challenge } = pkce();
+  const code = new provider.AuthorizationCode({
+    accountId, clientId: CLIENT_ID, grantId, redirectUri: CLAUDE_CALLBACK_URI, scope: "mcp:read",
+    codeChallenge: challenge, codeChallengeMethod: "S256", resource: RESOURCE, sessionUid: `s-${crypto.randomUUID()}`,
+  });
+  const codeValue = await code.save();
+  const form = new URLSearchParams({
+    grant_type: "authorization_code", code: codeValue, code_verifier: verifier, redirect_uri: CLAUDE_CALLBACK_URI,
+    resource: RESOURCE, client_id: CLIENT_ID,
+  });
+  const res = await entry(fnEvent({ method: "POST", rawPath: "/token", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form.toString() }));
+  const body = JSON.parse(res.body);
+  return { status: res.statusCode, accessToken: body.access_token, refreshToken: body.refresh_token, grantId };
+}
+
+async function postForm(entry, path, fields) {
+  const res = await entry(fnEvent({ method: "POST", rawPath: path, headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(fields).toString() }));
+  return { status: res.statusCode, body: res.body ? JSON.parse(res.body) : null };
+}
+
+// ---- 1. CIMD 광고 제거 ----
+describe("CIMD 광고 제거 (1차: 지원하지 않는 광고를 끈다)", () => {
+  test("provider 설정: CIMD는 꺼져 있고 ack는 draft-03으로 고정된다", async () => {
+    const { createProviderConfig } = await import("../oauth/provider-config.mjs");
+    const { loadProviderKeys } = await import("../oauth/keys.mjs");
+    const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const jwk = { ...privateKey.export({ format: "jwk" }), kid: "cfg-kid", alg: "ES256", use: "sig" };
+    const keys = await loadProviderKeys({ getParameter: async (n) => (n === "a" ? JSON.stringify(jwk) : JSON.stringify([crypto.randomBytes(32).toString("base64url")])), names: { providerJwk: "a", cookieKeys: "b" } });
+    const ddb = createFakeDynamo();
+    const store = createDynamoReadStore({ client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS });
+    const cfg = createProviderConfig({
+      clients: [{ client_id: CLIENT_ID, redirect_uris: [CLAUDE_CALLBACK_URI], grant_types: ["authorization_code"], response_types: ["code"], token_endpoint_auth_method: "none" }],
+      resourceId: RESOURCE, keys, adapter: () => ({}), consent: { hasExplicitConsent: async () => false }, accountStore: store,
+    });
+    assert.deepEqual(cfg.features.clientIdMetadataDocument, { enabled: false, ack: "draft-03" });
+    assert.equal(cfg.features.clientIdMetadataDocument.allowFetch, undefined);
+  });
+
+  test("AS 메타데이터에 client_id_metadata_document_supported가 없다", async () => {
+    const ddb = createFakeDynamo();
+    const service = await buildService(ddb);
+    const entry = createOAuthLambdaHandler({ service, issuer: ISSUER, resourceId: RESOURCE });
+    const meta = JSON.parse((await entry(fnEvent({ rawPath: "/.well-known/oauth-authorization-server" }))).body);
+    assert.equal(meta.client_id_metadata_document_supported, undefined);
+    assert.deepEqual(meta.code_challenge_methods_supported, ["S256"]);
+  });
+});
+
+// ---- 2. 인증 실패 사전 한도 ----
+describe("인증 실패 사용량 제한 (Bearer 검증 전, 인스턴스 메모리)", () => {
+  test("같은 IP의 인증 실패가 한도를 넘으면 저장소를 읽기 전에 429다", async () => {
+    let calls = 0;
+    const verifyAccess = async () => { calls += 1; return { ok: false, status: 401 }; };
+    const handler = createLambdaHandler(liveEnv(), { verifyAccess, authFailureLimit: { perIpPerMinute: 3, now: () => 1_000_000 } });
+    const statuses = [];
+    for (let i = 0; i < 5; i += 1) statuses.push((await handler(mcpEvent({ auth: "Bearer bad-" + i, ip: "198.51.100.7" }))).statusCode);
+    assert.deepEqual(statuses, [401, 401, 401, 429, 429]);
+    assert.equal(calls, 3, "한도 초과 뒤에는 검증기를 부르지 않는다(저장소 읽기 없음)");
+  });
+
+  test("인증 실패는 정상 사용 한도(admit)를 깎지 않는다", async () => {
+    const verifyAccess = async (raw) => (raw === "good" ? { ok: true, accountId: ACCOUNT, clientId: CLIENT_ID, grantId: "g", scope: "mcp:read" } : { ok: false, status: 401 });
+    const handler = createLambdaHandler(liveEnv(), {
+      verifyAccess, authFailureLimit: { perIpPerMinute: 50, now: () => 1_000_000 }, requestLimit: { serverPerMinute: 100, ipPerMinute: 3, now: () => 1_000_000 },
+    });
+    for (let i = 0; i < 5; i += 1) await handler(mcpEvent({ auth: "Bearer bad", ip: "198.51.100.8" }));
+    const ok = [];
+    for (let i = 0; i < 3; i += 1) ok.push((await handler(mcpEvent({ auth: "Bearer good", ip: "198.51.100.8" }))).statusCode);
+    assert.deepEqual(ok, [200, 200, 200], "실패 5회 뒤에도 정상 요청 3회는 통과한다");
+  });
+
+  test("인증 뒤 정상 사용 한도를 넘으면 429다(검증은 이미 끝난 뒤)", async () => {
+    let calls = 0;
+    const verifyAccess = async () => { calls += 1; return { ok: true, accountId: ACCOUNT, clientId: CLIENT_ID, grantId: "g", scope: "mcp:read" }; };
+    const handler = createLambdaHandler(liveEnv(), {
+      verifyAccess, requestLimit: { serverPerMinute: 100, ipPerMinute: 2, now: () => 1_000_000 }, authFailureLimit: { perIpPerMinute: 50, now: () => 1_000_000 },
+    });
+    const statuses = [];
+    for (let i = 0; i < 3; i += 1) statuses.push((await handler(mcpEvent({ auth: "Bearer good", ip: "198.51.100.9" }))).statusCode);
+    assert.deepEqual(statuses, [200, 200, 429]);
+    assert.equal(calls, 3, "인증 뒤 429도 검증을 거친 요청이다");
+  });
+
+  test("제한 창이 지나면 다시 센다, 다른 IP는 영향 없다", () => {
+    let t = 1_000_000;
+    const limiter = createAuthFailureLimiter({ perIpPerMinute: 2, now: () => t });
+    limiter.recordFailure("a"); limiter.recordFailure("a");
+    assert.equal(limiter.isLimited("a"), true);
+    assert.equal(limiter.isLimited("b"), false);
+    t += 61_000;
+    assert.equal(limiter.isLimited("a"), false);
+  });
+});
+
+// ---- 3. 쿠키 합치기 ----
+describe("로그인 쿠키 (event.cookies를 cookie 헤더로 합친다)", () => {
+  test("event.cookies 배열이 cookie 헤더 하나로 합쳐져 provider에 전달된다", async () => {
+    let seen;
+    const service = { callback: (req, res) => { seen = req.headers.cookie; res.statusCode = 200; res.end("ok"); } };
+    const entry = createOAuthLambdaHandler({ service, issuer: ISSUER, resourceId: RESOURCE });
+    await entry(fnEvent({ rawPath: "/authorize", cookies: ["_interaction=abc", "_session=def"] }));
+    assert.equal(seen, "_interaction=abc; _session=def");
+  });
+
+  test("cookie 헤더와 cookies 배열이 함께 오면 둘 다 보존한다", async () => {
+    let seen;
+    const service = { callback: (req, res) => { seen = req.headers.cookie; res.end(""); } };
+    const entry = createOAuthLambdaHandler({ service, issuer: ISSUER, resourceId: RESOURCE });
+    await entry(fnEvent({ rawPath: "/authorize", headers: { cookie: "x=1" }, cookies: ["y=2"] }));
+    assert.equal(seen, "x=1; y=2");
+  });
+});
+
+// ---- 4. 런타임 DynamoDB 주입 ----
+describe("런타임 주입 (설정이 있을 때만 DynamoDB 검증기를 만든다)", () => {
+  test("설정이 없으면 스위치를 켜도 500으로 닫힌다", async () => {
+    const verifier = await createRuntimeVerifier({ ...liveEnv() }, { loadSdk: async () => { throw new Error("should not load"); } });
+    assert.equal(verifier, null);
+    const res = await createLambdaHandler(liveEnv(), { verifyAccess: verifier })(mcpEvent({ auth: "Bearer x" }));
+    assert.equal(res.statusCode, 500);
+  });
+
+  test("SDK 로드에 실패하면 검증기가 없고 500으로 닫힌다(원문 오류를 넣지 않는다)", async () => {
+    const env = { ...liveEnv(), OAUTH_TOKEN_TABLE: TABLE, OAUTH_ACCOUNT_STATUS_TABLE: STATUS, OAUTH_RESOURCE_ID: RESOURCE };
+    const verifier = await createRuntimeVerifier(env, { loadSdk: async () => { throw new Error("secret-detail"); } });
+    assert.equal(verifier, null);
+    const res = await createLambdaHandler(env, { verifyAccess: verifier })(mcpEvent({ auth: "Bearer x" }));
+    assert.equal(res.statusCode, 500);
+    assert.ok(!res.body.includes("secret-detail"));
+  });
+
+  test("주입된 클라이언트로 실제 검증기가 동작한다(등록된 AT는 통과)", async () => {
+    const ddb = createFakeDynamo();
+    const service = await buildService(ddb);
+    ddb.rawPut(STATUS, { accountId: ACCOUNT, status: "ACTIVE", devAiAccess: DEV_AI_GRANTED });
+    const entry = createOAuthLambdaHandler({ service, issuer: ISSUER, resourceId: RESOURCE });
+    const tokens = await mintAndExchange(service, entry);
+    assert.equal(tokens.status, 200);
+    const env = { ...liveEnv(), OAUTH_TOKEN_TABLE: TABLE, OAUTH_ACCOUNT_STATUS_TABLE: STATUS, OAUTH_RESOURCE_ID: RESOURCE };
+    const verifier = await createRuntimeVerifier(env, { loadSdk: async () => ({ client: ddb.client, commands }) });
+    const res = await createLambdaHandler(env, { verifyAccess: verifier })(mcpEvent({ auth: `Bearer ${tokens.accessToken}` }));
+    assert.equal(res.statusCode, 200);
+  });
+
+  test("accountId가 비어 있으면 검증기가 허용하지 않는다", async () => {
+    const verify = createAccessVerifier({ store: fakeStore({ accountId: "" }), resourceId: RESOURCE, requiredScope: "mcp:read", now: NOW });
+    assert.equal((await verify("raw-live-token")).ok, false);
+  });
+});
+
+// ---- X-Forwarded-For 무시 (IP는 requestContext.http.sourceIp만) ----
+describe("IP 판정 출처 (requestContext.http.sourceIp만 쓴다)", () => {
+  test("X-Forwarded-For를 바꿔도 같은 sourceIp의 실패는 같은 한도로 센다", async () => {
+    let calls = 0;
+    const handler = createLambdaHandler(liveEnv(), {
+      verifyAccess: async () => { calls += 1; return { ok: false, status: 401 }; },
+      authFailureLimit: { perIpPerMinute: 2, now: () => 1_000_000 },
+    });
+    const statuses = [];
+    for (let i = 0; i < 4; i += 1) {
+      const ev = mcpEvent({ auth: "Bearer bad", ip: "198.51.100.50" });
+      ev.headers["x-forwarded-for"] = `10.0.0.${i}`;
+      statuses.push((await handler(ev)).statusCode);
+    }
+    assert.deepEqual(statuses, [401, 401, 429, 429]);
+    assert.equal(calls, 2);
+  });
+
+  test("X-Forwarded-For로 다른 IP인 척해도 sourceIp가 같으면 한도를 피하지 못한다", async () => {
+    const handler = createLambdaHandler(liveEnv(), {
+      verifyAccess: async () => ({ ok: false, status: 401 }),
+      authFailureLimit: { perIpPerMinute: 1, now: () => 1_000_000 },
+    });
+    await handler(mcpEvent({ auth: "Bearer bad", ip: "198.51.100.60" }));
+    const spoofed = mcpEvent({ auth: "Bearer bad", ip: "198.51.100.60" });
+    spoofed.headers["x-forwarded-for"] = "203.0.113.99";
+    assert.equal((await handler(spoofed)).statusCode, 429);
+  });
+});
+
+// ---- 5. 계정 상태 판정 ----
+describe("계정 상태 판정 (judgeAccount: 상태 · devAiAccess · 차단 시각)", () => {
+  const at = 2_000;
+  test("ACTIVE이고 차단 기록이 없으면 통과한다", () => {
+    assert.equal(judgeAccount({ status: "ACTIVE" }, { at }).ok, true);
+  });
+  test("정지(SUSPENDED) 계정은 거부한다", () => {
+    assert.deepEqual(judgeAccount({ status: "SUSPENDED" }, { at }), { ok: false, reason: "account_not_active" });
+  });
+  test("devAiAccess가 있으면 GRANTED만 통과한다", () => {
+    assert.equal(judgeAccount({ status: "ACTIVE", devAiAccess: "GRANTED" }, { at }).ok, true);
+    assert.equal(judgeAccount({ status: "ACTIVE", devAiAccess: "REVOKED" }, { at }).ok, false);
+  });
+  test("devAiAccess가 없어도 필수 강제 플래그가 꺼져 있으면 통과한다(계약 PR 93 확정 전)", () => {
+    assert.equal(judgeAccount({ status: "ACTIVE" }, { at, requireDevAiAccess: false }).ok, true);
+  });
+  test("강제 플래그를 켜면 devAiAccess가 없을 때 거부한다", () => {
+    assert.equal(judgeAccount({ status: "ACTIVE" }, { at, requireDevAiAccess: true }).ok, false);
+  });
+  test("revokedAfter 또는 mcpRevokedAfter 이전(같은 시각 포함) 발급 토큰은 거부한다", () => {
+    assert.equal(judgeAccount({ status: "ACTIVE", revokedAfter: 2_000 }, { at }).ok, false);
+    assert.equal(judgeAccount({ status: "ACTIVE", mcpRevokedAfter: 2_500 }, { at }).ok, false);
+    assert.equal(judgeAccount({ status: "ACTIVE", revokedAfter: 1_000, mcpRevokedAfter: 1_500 }, { at }).ok, true);
+  });
+  test("차단 시각이 숫자가 아니면 거부한다", () => {
+    assert.equal(judgeAccount({ status: "ACTIVE", revokedAfter: "x" }, { at }).ok, false);
+  });
+  test("검증기는 정지 계정과 revokedAfter 이전 토큰을 거부한다", async () => {
+    const issued = NOW() - 100;
+    const verifyWith = (account) => createAccessVerifier({
+      store: fakeStore({ issuedAt: issued, account }), resourceId: RESOURCE, requiredScope: "mcp:read", now: NOW,
+    });
+    assert.equal((await verifyWith({ status: "SUSPENDED" })("raw-live-token")).status, 401);
+    assert.equal((await verifyWith({ status: "ACTIVE", revokedAfter: issued + 1 })("raw-live-token")).reason, "revoked_by_account");
+    assert.equal((await verifyWith({ status: "ACTIVE", revokedAfter: issued - 1 })("raw-live-token")).ok, true);
+  });
+});
+
+// ---- 6. /revoke (RFC 7009)와 Refresh Token 회전·재사용·폐기 ----
+describe("/revoke (RFC 7009): 토큰 폐기와 grant 폐기", () => {
+  beforeEach(() => { consentOn.on = false; });
+
+  test("Access Token 폐기 뒤 검증은 401이다", async () => {
+    const ddb = createFakeDynamo();
+    const service = await buildService(ddb);
+    ddb.rawPut(STATUS, { accountId: ACCOUNT, status: "ACTIVE" });
+    const entry = createOAuthLambdaHandler({ service, issuer: ISSUER, resourceId: RESOURCE });
+    const t = await mintAndExchange(service, entry);
+    const verify = createAccessVerifier({ store: createDynamoReadStore({ client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS }), resourceId: RESOURCE, requiredScope: "mcp:read", now: NOW });
+    assert.equal((await verify(t.accessToken)).ok, true);
+    const rv = await postForm(entry, "/revoke", { token: t.accessToken, token_type_hint: "access_token", client_id: CLIENT_ID });
+    assert.equal(rv.status, 200);
+    assert.equal((await verify(t.accessToken)).ok, false);
+  });
+
+  test("Refresh Token 폐기 뒤 refresh는 invalid_grant이고 grant의 AT도 거부된다", async () => {
+    const ddb = createFakeDynamo();
+    const service = await buildService(ddb);
+    ddb.rawPut(STATUS, { accountId: ACCOUNT, status: "ACTIVE" });
+    const entry = createOAuthLambdaHandler({ service, issuer: ISSUER, resourceId: RESOURCE });
+    const t = await mintAndExchange(service, entry);
+    assert.ok(t.refreshToken, "동의가 있으면 refresh가 발급된다");
+    const rv = await postForm(entry, "/revoke", { token: t.refreshToken, token_type_hint: "refresh_token", client_id: CLIENT_ID });
+    assert.equal(rv.status, 200);
+    const again = await postForm(entry, "/token", { grant_type: "refresh_token", refresh_token: t.refreshToken, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.equal(again.body.error, "invalid_grant");
+    const verify = createAccessVerifier({ store: createDynamoReadStore({ client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS }), resourceId: RESOURCE, requiredScope: "mcp:read", now: NOW });
+    assert.equal((await verify(t.accessToken)).ok, false);
+  });
+
+  test("Refresh 회전 뒤 이전 RT를 재사용하면 grant가 폐기되고 새 RT도 거부된다", async () => {
+    const ddb = createFakeDynamo();
+    const service = await buildService(ddb);
+    ddb.rawPut(STATUS, { accountId: ACCOUNT, status: "ACTIVE" });
+    const entry = createOAuthLambdaHandler({ service, issuer: ISSUER, resourceId: RESOURCE });
+    const t = await mintAndExchange(service, entry);
+    const first = await postForm(entry, "/token", { grant_type: "refresh_token", refresh_token: t.refreshToken, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.ok(first.body.refresh_token, "회전으로 새 RT가 나온다");
+    const reuse = await postForm(entry, "/token", { grant_type: "refresh_token", refresh_token: t.refreshToken, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.equal(reuse.body.error, "invalid_grant");
+    const next = await postForm(entry, "/token", { grant_type: "refresh_token", refresh_token: first.body.refresh_token, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.equal(next.body.error, "invalid_grant");
+  });
+
+  test("알 수 없는 토큰의 폐기 요청도 200이다(RFC 7009)", async () => {
+    const ddb = createFakeDynamo();
+    const service = await buildService(ddb);
+    const entry = createOAuthLambdaHandler({ service, issuer: ISSUER, resourceId: RESOURCE });
+    const rv = await postForm(entry, "/revoke", { token: "no-such-token", client_id: CLIENT_ID });
+    assert.equal(rv.status, 200);
+  });
+});
+
+// ---- 7. 결합: Beta · OAuth · 허용 목록 ----
+describe("결합 테스트 (실제 기능을 켜기 전 통과 조건)", () => {
+  beforeEach(() => clearGithubSnapshotCache());
+
+  test("Beta ON + OAuth ON: tools/list와 tools/call은 knowledge_resolve만 허용한다", async () => {
+    const verifyAccess = async () => ({ ok: true, accountId: ACCOUNT, clientId: CLIENT_ID, grantId: "g", scope: "mcp:read" });
+    const handler = createLambdaHandler({ ...liveEnv(), OH_MY_AI_BETA_MODE: "1" }, { verifyAccess });
+    const list = JSON.parse((await handler(mcpEvent({ auth: "Bearer good", body: LIST_BODY }))).body);
+    assert.deepEqual(list.result.tools.map((t) => t.name), ["knowledge_resolve"]);
+    const call = JSON.parse((await handler(mcpEvent({
+      auth: "Bearer good",
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "model_policy", arguments: { mode: "default" } } }),
+    }))).body);
+    assert.ok(call.error || call.result?.isError, "숨긴 도구 호출은 성공하면 안 된다");
+  });
+
+  test("허용 목록에 없는 공개 레포와 허용된 비공개 레포는 모두 읽지 않는다", async () => {
+    const repos = [
+      { id: "allowed-private", remote: "https://github.com/acme/private-one", branch: "main" },
+      { id: "public-not-listed", remote: "https://github.com/acme/public-two", branch: "main" },
+    ];
+    const gh = fakeGithub({
+      "acme/private-one": buildRepoFixture({ files: { "README.md": "x\n" }, visibility: "private" }),
+      "acme/public-two": buildRepoFixture({ files: { "README.md": "y\n" } }),
+    });
+    const out = await runKnowledgeResolve({ topic: "retriever" }, {
+      repos, env: { OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST: "acme/private-one,acme/public-two" }, fetchImpl: gh.fetchImpl, readOptions: { timeoutMs: 200 },
+    });
+    assert.notEqual(out.coverage["allowed-private"].state, "ok", "비공개 레포는 허용 목록에 있어도 읽지 않는다");
+    const out2 = await runKnowledgeResolve({ topic: "retriever" }, {
+      repos, env: { OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST: "acme/private-one" }, fetchImpl: gh.fetchImpl, readOptions: { timeoutMs: 200 },
+    });
+    assert.equal(out2.coverage["public-not-listed"].reason, "repo_not_allowed");
+  });
+
+  test("탈퇴 계정과 자격이 회수된 계정은 MCP 호출이 거부된다", async () => {
+    for (const status of [{ status: "WITHDRAWN" }, { status: "ACTIVE", eligibilityRevoked: true }]) {
+      const verifyAccess = createAccessVerifier({ store: fakeStore({ issuedAt: NOW() - 10, account: status }), resourceId: RESOURCE, requiredScope: "mcp:read", now: NOW });
+      const handler = createLambdaHandler(liveEnv(), { verifyAccess: (raw) => verifyAccess(raw) });
+      assert.equal((await handler(mcpEvent({ auth: "Bearer raw-live-token", body: LIST_BODY }))).statusCode, 401, JSON.stringify(status));
+    }
+  });
+
+  test("기능 스위치가 꺼져 있으면 파일럿 고정 토큰 경로가 그대로 동작한다", async () => {
+    const env = { REMOTE_HARNESS_ALLOWED_HOSTS: MCP_HOST, XDG_CONFIG_HOME: "/nonexistent-rpl448-live", REMOTE_HARNESS_PILOT_TOKEN: TOKEN };
+    const handler = createLambdaHandler(env);
+    assert.equal((await handler(mcpEvent({ auth: `Bearer ${TOKEN}`, body: LIST_BODY }))).statusCode, 200);
+    assert.equal((await handler(mcpEvent({ auth: "Bearer wrong", body: LIST_BODY }))).statusCode, 401);
+  });
+
+  test("정지 계정은 OAuth 경로에서도 MCP 호출이 거부된다(검증기 연결)", async () => {
+    const verifyAccess = createAccessVerifier({
+      store: fakeStore({ issuedAt: NOW() - 10, account: { status: "SUSPENDED" } }),
+      resourceId: RESOURCE, requiredScope: "mcp:read", now: NOW,
+    });
+    const handler = createLambdaHandler(liveEnv(), { verifyAccess: (raw) => verifyAccess(raw) });
+    const res = await handler(mcpEvent({ auth: "Bearer raw-live-token", body: LIST_BODY }));
+    assert.equal(res.statusCode, 401);
+  });
+});
+
+// ---- 공용 헬퍼 ----
+function liveEnv() {
+  return {
+    REMOTE_HARNESS_ALLOWED_HOSTS: MCP_HOST,
+    XDG_CONFIG_HOME: "/nonexistent-rpl448-live",
+    [OAUTH_FLAG_ENV]: "on",
+    [PRM_URL_ENV]: PRM_URL,
+  };
+}
+
+function mcpEvent({ auth, ip = "203.0.113.30", body = LIST_BODY } = {}) {
+  const headers = {
+    host: MCP_HOST, "content-type": "application/json",
+    accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18",
+  };
+  if (auth !== undefined) headers.authorization = auth;
+  return { version: "2.0", rawPath: "/mcp", rawQueryString: "", headers, requestContext: { http: { method: "POST", path: "/mcp", sourceIp: ip } }, body, isBase64Encoded: false };
+}
+
+function fakeStore({ issuedAt = NOW() - 10, accountId = ACCOUNT, account = { status: "ACTIVE" } } = {}) {
+  const hash = crypto.createHash("sha256").update("raw-live-token").digest("hex");
+  const rec = { kind: "mcp-access", accountId, clientId: CLIENT_ID, grantId: "g-live", resource: RESOURCE, scope: "mcp:read", issuedAt, expiresAt: NOW() + 600 };
+  return {
+    getAccessRecord: async (h) => (h === hash || h === crypto.createHash("sha256").update("raw-empty-account").digest("hex") ? rec : undefined),
+    getGrant: async () => ({ clientId: CLIENT_ID, accountId, expiresAt: NOW() + 600 }),
+    getAccountStatus: async () => account,
+  };
+}

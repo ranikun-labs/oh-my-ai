@@ -139,6 +139,10 @@ export function createOAuthLambdaHandler(options) {
     const path = typeof event.rawPath === "string" && event.rawPath !== "" ? event.rawPath : "/";
     const query = event.rawQueryString ? `?${event.rawQueryString}` : "";
     const headers = Object.fromEntries(Object.entries(event.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+    // 로그인 쿠키: 함수 URL은 쿠키를 event.cookies 배열로 따로 준다. provider는 cookie 헤더만 읽으므로 한 줄로 합친다.
+    if (Array.isArray(event.cookies) && event.cookies.length > 0) {
+      headers.cookie = [headers.cookie, ...event.cookies].filter((v) => typeof v === "string" && v !== "").join("; ");
+    }
     const sourceIp = http.sourceIp;
 
     if (path === PRM_PATH) {

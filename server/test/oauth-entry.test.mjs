@@ -69,14 +69,14 @@ function location(res) {
 }
 
 describe("AS 메타데이터와 PRM (RPL-448 §5 메타데이터 필드)", () => {
-  test("AS 메타데이터: PKCE S256, CIMD 광고, token 인증 방식에 none 포함", async () => {
+  test("AS 메타데이터: PKCE S256, CIMD 미광고, token 인증 방식에 none 포함", async () => {
     const { service } = await buildService();
     const entry = createOAuthLambdaHandler({ service, issuer: ISSUER, resourceId: RESOURCE });
     const res = await entry(fnEvent({ rawPath: "/.well-known/oauth-authorization-server" }));
     assert.equal(res.statusCode, 200);
     const meta = JSON.parse(res.body);
     assert.deepEqual(meta.code_challenge_methods_supported, ["S256"]);
-    assert.equal(meta.client_id_metadata_document_supported, true);
+    assert.equal(meta.client_id_metadata_document_supported, undefined, "CIMD는 1차에서 광고하지 않는다");
     assert.ok(meta.token_endpoint_auth_methods_supported.includes("none"));
     assert.equal(meta.authorization_endpoint, `${ISSUER}/authorize`);
     assert.equal(meta.token_endpoint, `${ISSUER}/token`);
