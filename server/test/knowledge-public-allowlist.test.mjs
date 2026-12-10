@@ -173,9 +173,15 @@ describe("Beta 모드 (OH_MY_AI_BETA_MODE, 기본 off)", () => {
     }
   });
 
-  test("0·false·빈 값·그 밖의 값은 꺼진 상태로 본다", () => {
-    for (const v of ["0", "false", "", "yes", "TRUE"]) {
+  test("미설정·빈 값·0·false만 끈 상태다", () => {
+    for (const v of ["0", "false", "", "  ", "FALSE"]) {
       assert.deepEqual(names({ OH_MY_AI_BETA_MODE: v }), ALL, `값 "${v}"`);
+    }
+  });
+
+  test("알 수 없는 값은 켠 것으로 본다(fail-closed: 오타가 노출을 넓히지 않게 한다)", () => {
+    for (const v of ["yes", "TRUE", "on", "enabled", "1 "]) {
+      assert.deepEqual(names({ OH_MY_AI_BETA_MODE: v }), ["knowledge_resolve"], `값 "${v}"`);
     }
   });
 
