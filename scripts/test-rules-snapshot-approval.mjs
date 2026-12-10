@@ -179,6 +179,61 @@ const cases = [
   },
 ];
 
+// RPL-475: model-policy files are protected too (approval SHA and install gate live there).
+const MODEL_POLICY_PATHS = [
+  "scripts/lib/model-policy.mjs",
+  "scripts/model-policy.mjs",
+  "scripts/cloud-setup-model-policy.sh",
+  "scripts/test-model-policy.mjs",
+];
+for (const p of MODEL_POLICY_PATHS) {
+  cases.push({
+    name: `${p} changed, no approval -> fail`,
+    api: { files: [file(p)] },
+    env: env(OWNER),
+    expectOk: false,
+    mustMention: p,
+  });
+  cases.push({
+    name: `${p} renamed away, no approval -> fail`,
+    api: { files: [{ filename: "scripts/x.mjs", previous_filename: p, status: "renamed" }] },
+    env: env(OWNER),
+    expectOk: false,
+  });
+  cases.push({
+    name: `${p} changed, owner approval on head -> pass`,
+    api: { files: [file(p)], reviews: [review(OWNER, "APPROVED")] },
+    env: env(OWNER),
+    expectOk: true,
+  });
+}
+// RPL-475 scope (Owner D1, 2026-12-10): the review policy file is protected as well. Content is not changed here.
+cases.push({
+  name: "config/review-policy.json changed, no approval -> fail",
+  api: { files: [file("config/review-policy.json")] },
+  env: env(OWNER),
+  expectOk: false,
+  mustMention: "config/review-policy.json",
+});
+cases.push({
+  name: "config/review-policy.json renamed away, no approval -> fail",
+  api: { files: [{ filename: "scripts/x.mjs", previous_filename: "config/review-policy.json", status: "renamed" }] },
+  env: env(OWNER),
+  expectOk: false,
+});
+cases.push({
+  name: "config/review-policy.json changed, owner approval on head -> pass",
+  api: { files: [file("config/review-policy.json")], reviews: [review(OWNER, "APPROVED")] },
+  env: env(OWNER),
+  expectOk: true,
+});
+cases.push({
+  name: "non-protected sibling of model-policy (scripts/lib/model-policy-helpers.mjs) -> pass",
+  api: { files: [file("scripts/lib/model-policy-helpers.mjs")] },
+  env: env(OWNER),
+  expectOk: true,
+});
+
 const failures = [];
 for (const c of cases) {
   let result;

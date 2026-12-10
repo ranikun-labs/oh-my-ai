@@ -22,11 +22,17 @@ import { fileURLToPath } from "node:url";
 
 export const SNAPSHOT_PATH = "scripts/fixtures/git-rules-section.snapshot.md";
 // Changing any of these requires Owner approval, because they define or enforce the rule snapshot.
+// RPL-475: the model-policy install gate (approved SHA check) and config/review-policy.json are protected for the same reason.
 export const PROTECTED_PATHS = [
   SNAPSHOT_PATH,
   "scripts/ci/check-rules-snapshot-approval.mjs",
   ".github/workflows/rules-snapshot-owner-approval.yml",
   "scripts/test-git-rules-contract.mjs",
+  "scripts/lib/model-policy.mjs",
+  "scripts/model-policy.mjs",
+  "scripts/cloud-setup-model-policy.sh",
+  "scripts/test-model-policy.mjs",
+  "config/review-policy.json",
 ];
 const DECISIVE_STATES = new Set(["APPROVED", "CHANGES_REQUESTED", "DISMISSED"]);
 const LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,38})$/;
