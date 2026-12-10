@@ -27,7 +27,7 @@ Primary Jira: RPL-118. Default is read-only. Writer mode is opt-in and needs an 
 Owner approval ref. The skill does not call dev-main-flow and does not install, merge,
 or perform remote writes.
 
-'직접 위임'은 Main 개입 없이 Writer가 끝까지 수행한다는 뜻이며, 건별 Owner approval ref는 면제되지 않는다.
+A delegation where the Writer finishes without Main intervention still requires a per-delegation Owner approval ref.
 
 ## Read-only (default)
 
