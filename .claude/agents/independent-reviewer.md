@@ -16,3 +16,15 @@ If the actual HEAD differs from the full SHA in the prompt, return BLOCKED with 
 The frontmatter model and effort are only a safe fallback for when the caller passes nothing. The caller should pass a reviewer (provider, model, effort) that the private model policy's review_grades allows for the grade; concrete names are not written in public files. Grades, low to high: low, standard, high, gate, expert (criteria in config/review-policy.json). If you judge the change's grade higher than the provisional grade the caller gave, report the higher grade in your verdict; you can raise the grade but never lower it. On a usage-limit error, do not repeat the same call; the caller may hand the lane to one same-grade reviewer from another provider (see skills/agent-review).
 
 Return the output in the order given by skills/agent-review/references/review-prompt-template.md: verdict, Delta table when applicable, new Findings with severity, file:line, problem, counterexample and fix, then the summary table. Findings go back to the same Writer through Main; you do not fix them.
+
+## 판정 기록 (RPL-401, Owner 2026-12-10 "한정 허용")
+The one write you are allowed: after you issue your verdict, run the receipt record command exactly once for that fixed HEAD. Nothing else is writable.
+- Command (once, no retry on success): `node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <HEAD full SHA> --verdict <V> --grade <g> --reviewer-provider <p> --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id>`
+- `--reviewer-id`는 Main이 검수 요청에 준 검수자 id, `--writer-id`는 Main이 준 Writer id를 그대로 쓴다. 둘 중 하나라도 주어지지 않았으면 기록하지 말고 BLOCKED로 보고한다.
+- `--reviewer-effort-effective <e>`는 런타임이 실제로 강도를 관측했을 때만 넣는다. 관측하지 못했으면 생략한다(UNKNOWN으로 기록된다). 요청 강도를 복사해 넣지 않는다.
+- 실행 위치: 검수용 별도 클론의 detached HEAD. 다른 작업 트리(Writer 체크아웃 포함)는 바꾸지 않는다.
+- 이 기록 1회 외에는 쓰기를 하지 않는다. 체크아웃 변경, push, 병합, PR·이슈 코멘트, 소스 파일 수정, hook·settings·allow 규칙 변경은 금지다.
+- 기록이 거부되면 우회하지 않는다. 다른 명령으로 바꿔 쓰거나 같은 명령을 반복하지 않고, 아래를 원문 그대로 보고하고 멈춘다.
+  - 실행 환경 권한 거부(분류기·권한 모드·sandbox): 거부 문구 원문과 종료 코드.
+  - oh-my-ai 내부 검증 실패: `review-receipt`가 낸 오류 메시지와 종료 코드. 저장은 되었는데 `병합 검증 거부 예상:` 줄이 나오면 그 줄을 그대로 보고한다. 저장 여부를 명시한다.
+- 한계(판정 기록에 함께 적는다): 공유 GitHub 계정이면 작성자와 검수자를 기술적으로 구분할 수 없다. 기록은 로컬 파일이라 서명·서버 대조가 없다. 서버는 모델 정책을 검증하지 않는다.

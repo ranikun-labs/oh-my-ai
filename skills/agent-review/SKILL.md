@@ -33,6 +33,16 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
 7a. Delta 검수(RPL-395): 이미 PASS(MERGE_READY)인 HEAD 뒤에 작은 변경만 추가됐으면 전체 검수 대신 delta 검수를 한다. 변경이 없으면 Reviewer를 다시 부르지 않는다. delta 등급은 문서·표기 low(또는 정적 검증), 일반 기능 standard, 복잡한 기능 high다. delta 등급을 PR 등급보다 낮추려면 (1) 같은 PR의 이전 SHA에 PR 등급 이상의 full 검수 기록이 있고, (2) delta 검수자가 독립적으로 delta 등급을 판정에 명시했고, (3) 변경이 `config/review-policy.json`의 `delta.boundary_paths`·`boundary_path_keywords`(보안·권한·DB·병합 가드·Owner 확인 경로)를 건드리지 않아야 한다. 경계가 건드려지거나 확인할 수 없으면 PR 전체 등급으로 검수한다. Main과 Writer는 등급을 낮출 수 없다. 기록은 `--review-kind delta --base-sha <이전 full SHA> --delta-grade <g>`로 한다.
 8. 검수 기록 남기기(RPL-366, RPL-395): 변경 등급(low/standard/high/gate/expert)별 허용 검수자는 비공개 모델 정책의 `review_grades`가 정본이다. 비공개 정책이 없으면 `config/review-policy.json`의 legacy 블록을 쓰며, HIGH·EXPERT는 비공개 정책이 있어야 인정된다. legacy에서 모델 이름은 `opus`처럼 계열 단어 하나이거나 `claude-opus-4`처럼 `claude`로 시작하는 공식 형태여야 인정되며, `fake-opus`처럼 임의 접두어가 붙은 이름은 인정되지 않는다. 그 기준을 맞춘 `independent-reviewer`로 검수한 뒤 결과를 `node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <HEAD> --verdict <V> --grade <g> --reviewer-provider <codex|claude> --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id>`로 기록한다. 병합 시 `pr-finish`와 PreToolUse 훅이 이 검수 기록을 확인하며, 검수 기록이 없거나 맞지 않으면 병합을 막는다. 강도 증거(RPL-460): `--reviewer-effort`는 요청 강도다. 검수 런타임이 실제로 확인한 강도를 `--reviewer-effort-effective <e>`로 함께 넘긴다. 생략하면 강도가 UNKNOWN으로 기록되어, 강도 조건이 있는 등급(standard 이상)은 증거 부족(EVIDENCE_INSUFFICIENT)으로 막힌다. 실제로 관측하지 못했으면 `--reviewer-effort-effective`를 생략한다. 요청 강도를 복사해 넣지 않는다. 검수 기록은 로컬 파일이라 서명이 없다(깜빡 방지 장치, 보안 경계 아님). 개인 모델 정책이 더 높은 기준을 주면 그쪽이 우선한다.
 
+8a. 검수자 본인 기록과 Main 확인(RPL-401, Owner 2026-12-10 "한정 허용"): 검수 기록은 독립 검수 AI(`independent-reviewer`)가 판정 직후 고정 HEAD에 대해 `record`를 1회만 실행해 직접 쓴다. Main은 기록을 대신 만들지 않는다. 검수자의 쓰기 허용과 금지 목록은 `.claude/agents/independent-reviewer.md`의 "판정 기록" 절이 정본이다. 거부되면 검수자는 원문을 보고하고 멈춘다. Main은 우회하지 않는다.
+   - Main은 병합 전에 `node scripts/review-receipt.mjs verify --repo <o/r> --pr <n> --sha <HEAD 전체 SHA>`를 읽기로만 실행하고 아래 항목을 확인한다. 쓰기 명령을 붙이지 않는다.
+     - 검수 주체: 기록의 reviewer id가 Main이 준 검수자 id이고, writer id와 다르다.
+     - HEAD: 기록의 SHA가 병합 대상 HEAD 전체 SHA와 같다. 이전 HEAD 기록이면 거부된다.
+     - 등급: 기록 등급이 PR의 최대 등급과 같고, `config/review-policy.json`(또는 비공개 정책)의 등급 기준을 충족한다.
+     - 모델: 기록 모델이 등급의 허용 목록에 있다. 서버는 모델 정책을 검증하지 않으므로 이 확인은 로컬 Main의 몫이다.
+     - CI: `verify`는 CI를 보지 않는다. Main이 같은 HEAD의 필수 check-runs를 `gh api repos/<o/r>/commits/<sha>/check-runs`로 따로 읽는다.
+   - 한계: `verify`는 기록이 있는 로컬 상태 디렉터리를 읽는다. 검수 기록이 다른 머신에 있으면 Main은 확인할 수 없고, 확인 불가는 통과가 아니다(UNKNOWN으로 보고하고 병합하지 않는다).
+   - 한계: 공유 GitHub 계정에서는 작성자와 검수자를 구분할 수 없다. 기록은 서명이 없어서 같은 머신의 쓰기 권한이 있으면 위조할 수 있다(기존 한계와 같다). 서버 측 필수 체크 연결은 보호 파일이라 이 범위 밖이다.
+
 ## 검수 프롬프트 필수 요소
 템플릿에 이미 들어 있으며, 빠뜨리면 디스패치하지 않는다.
 - `Preflight: senior 1회 완료`와 요약 한 줄.
