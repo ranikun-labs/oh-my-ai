@@ -4,7 +4,7 @@
   "integration_branches": {
     "default": ["dev"],
     "repos": {
-      "ranikun-labs/oh-my-ai": ["master"]
+      "ranikun-labs/oh-my-ai": ["master", "dev"]
     }
   },
   "merge_methods": {
