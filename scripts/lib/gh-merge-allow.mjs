@@ -8,15 +8,14 @@
 // - 명령 토큰이 정확히 아래 순서·형태다 (추가 토큰 없음):
 //   gh api -X PUT repos/ranikun-labs/oh-my-ai/pulls/<1~6자리 숫자>/merge -f merge_method=rebase -f sha=<소문자 hex 40자>
 // - 따옴표·셸 메타문자 없음 (tokenizeShellWords는 따옴표를 허용하므로 원문에서 별도로 거부한다)
-// - GET으로 PR을 조회해 head.sha === 명령의 sha 이고 base.ref 가 REBASE_AUTO_BASES(master·dev, RPL-264) 중 하나다
+// - GET으로 PR을 조회해 head.sha === 명령의 sha 이고 base.ref 가 rebaseAutoBases()(신뢰 기준 정책의 통합 브랜치, RPL-264) 중 하나다
 
 import { execFileSync } from "node:child_process";
 import { tokenizeShellWords } from "./gh-api-read-allow.mjs";
+import { isPromotionBranchName, loadActiveBranchPolicy } from "./review-receipt.mjs";
 
 const REPO = "ranikun-labs/oh-my-ai";
 const FETCH_TIMEOUT_MS = 4000;
-// RPL-264: rebase 자동 허용 대상 base. dev 는 통합 브랜치, master 는 호환 경로다. main 은 제외한다(dev→main 승격은 merge commit + Owner 확인).
-const REBASE_AUTO_BASES = Object.freeze(["master", "dev"]);
 
 // 원문에 따옴표가 하나라도 있으면 거부한다. 정확 형태는 따옴표 없이만 쓸 수 있다.
 function hasQuote(command) {
@@ -52,8 +51,21 @@ export function fetchPullWithGh(pr) {
   return JSON.parse(out);
 }
 
+// RPL-264: rebase 자동 허용 base 는 신뢰 기준(origin/master)의 integration_branches 에서 읽는다(판정 기준 단일화).
+// 정책을 못 읽거나 경고가 있으면 master 만 허용한다(fail-closed). 승격 이름(main 등)은 master 외에는 목록에 있어도 제외한다.
+export function rebaseAutoBases({ loader = loadActiveBranchPolicy } = {}) {
+  let bp;
+  try {
+    bp = loader();
+  } catch {
+    return ["master"];
+  }
+  if (!bp || (bp.warnings ?? []).length > 0) return ["master"];
+  const list = Object.hasOwn(bp.integration.repos, REPO) ? bp.integration.repos[REPO] : bp.integration.default;
+  return list.filter((b) => b === "master" || !isPromotionBranchName(b));
+}
 // 허용이면 { pr, sha }, 아니면 null. fetchPull은 테스트에서 주입한다.
-export function decideRebaseMerge(command, { fetchPull = fetchPullWithGh } = {}) {
+export function decideRebaseMerge(command, { fetchPull = fetchPullWithGh, integrationBases } = {}) {
   const parsed = classifyRebaseMerge(command);
   if (!parsed) return null;
   let pull;
@@ -64,7 +76,8 @@ export function decideRebaseMerge(command, { fetchPull = fetchPullWithGh } = {})
   }
   if (!pull || typeof pull !== "object") return null;
   if (pull.head?.sha !== parsed.sha) return null; // 검수한 HEAD와 현재 PR head가 다르면 거부
-  if (!REBASE_AUTO_BASES.includes(pull.base?.ref)) return null; // RPL-264: master·dev(통합 브랜치)만. main 은 merge commit 승격이라 자동 허용하지 않는다.
+  const bases = integrationBases ?? rebaseAutoBases();
+  if (!bases.includes(pull.base?.ref)) return null; // RPL-264: 통합 브랜치만. main(승격)은 정책과 무관하게 제외된다(rebaseAutoBases).
   return parsed;
 }
 
