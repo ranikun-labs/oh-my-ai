@@ -59,10 +59,12 @@ describe("호출 예산과 캐시 (람다 제한시간)", () => {
     const gh = fakeGithub(repoFixtures);
     const args = { topic: "retriever", repos: ["docs-a"] };
     await runKnowledgeResolve(args, { repos: REPOS, env: ALLOW_ENV, fetchImpl: gh.fetchImpl, readOptions: {} });
-    const refCalls = () => gh.record.filter(r => r.url.includes("/git/ref/")).length;
-    const n1 = refCalls();
+    const n1 = gh.record.length;
     const second = await runKnowledgeResolve(args, { repos: REPOS, env: ALLOW_ENV, fetchImpl: gh.fetchImpl, readOptions: {} });
-    assert.equal(refCalls() - n1, 1);
+    // 두 번째 호출은 공개 여부 확인 GET과 ref GET 두 개만 보낸다. 커밋·트리·blob은 다시 받지 않는다.
+    const added = gh.record.slice(n1).map(r => new URL(r.url).pathname);
+    assert.equal(added.length, 2, `추가 요청 ${added.length}건: ${added.join(", ")}`);
+    assert.equal(added.some(p => /\/git\/(commits|trees|blobs)\//.test(p)), false, "캐시가 있는데 트리·blob을 다시 읽었다");
     assert.equal(second.coverage["docs-a"].state, "ok");
     assert.equal(second.results.some(r => r.id === "ADR-0001"), true);
   });
@@ -141,7 +143,10 @@ describe("정상 조회와 레포 격리", () => {
     });
     assert.deepEqual(Object.keys(out.coverage), ["docs-a"]);
     // 공개 여부 확인(/repos/acme/docs-a)과 레포 내용 요청(/repos/acme/docs-a/...) 모두 docs-a만 가리킨다.
-    assert.ok(record.every(r => r.url.includes("/repos/acme/docs-a")), "다른 레포를 요청했다");
+    assert.ok(record.every(r => {
+      const p = new URL(r.url).pathname;
+      return p === "/repos/acme/docs-a" || p.startsWith("/repos/acme/docs-a/");
+    }), "다른 레포를 요청했다");
     assert.ok(out.results.every(r => r.type === "adr"));
   });
 
