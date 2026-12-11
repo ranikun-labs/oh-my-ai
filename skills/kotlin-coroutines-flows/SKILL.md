@@ -3,6 +3,7 @@ name: kotlin-coroutines-flows
 description: Kotlin Coroutines and Flow patterns for Android and KMP — structured concurrency, Flow operators, StateFlow, error handling, and testing.
 origin: ECC
 metadata:
+  source: affaan-m/everything-claude-code
   summary: Kotlin 코루틴·Flow 동시성 패턴 가이드
   routing:
     visibility: contextual
