@@ -140,10 +140,49 @@ t("두 신뢰 ref 가 모두 없으면 fail-safe(master 만)이고 라벨은 fai
   assert.deepEqual(repos(bp), ["master"]);
 });
 
-t("교집합이 비면 fail-safe 로 낮춘다", () => {
+t("교집합이 비면 통합 브랜치를 열지 않는다(빈 목록, fail-safe 라벨)", () => {
   const bp = load({ "origin/dev": cfg({ [REPO]: ["x"] }), "origin/master": cfg(OH) });
   assert.equal(bp.sources.integration, "failsafe");
-  assert.deepEqual(repos(bp), ["master"]);
+  assert.equal(bp.trust, "failsafe");
+  assert.deepEqual(repos(bp), []);
+});
+
+// m3: 결과(FAILSAFE·빈 교집합 포함)는 항상 신뢰 기준(origin/master) 정책의 부분집합이어야 한다.
+// 부분집합 검사: 결과의 각 목록이 master 정책의 같은 목록(저장소 항목이 없으면 default)에 들어 있어야 한다.
+const CUSTOM = (def, repoMap) => ({ file: POLICY_REL, body: policy({ default: def, repos: repoMap }) });
+const subsetOfMaster = (bp, masterDef, masterRepos) => {
+  const inside = (list, allowed) => list.every((b) => allowed.includes(b));
+  if (!inside(bp.integration.default, masterDef)) return false;
+  for (const [repo, list] of Object.entries(bp.integration.repos)) {
+    if (!inside(list, masterRepos[repo] ?? masterDef)) return false;
+  }
+  return true;
+};
+
+t("m3 FAIL→PASS: 빈 교집합 결과가 master 정책보다 넓지 않다(예전 FAILSAFE 는 master 에 없는 master 를 열었다)", () => {
+  const master = { default: ["stage"], repos: { [REPO]: ["stage"] } };
+  const bp = load({ "origin/dev": CUSTOM(["dev"], { [REPO]: ["x"] }), "origin/master": CUSTOM(master.default, master.repos) });
+  assert.ok(subsetOfMaster(bp, master.default, master.repos), `master 정책보다 넓다: ${JSON.stringify(bp.integration)}`);
+});
+
+t("m3 FAIL→PASS: dev 키 누락 fail-safe 도 master 정책보다 넓지 않다", () => {
+  const master = { default: ["stage"], repos: { [REPO]: ["stage"] } };
+  const bp = load({ "origin/dev": noKey, "origin/master": CUSTOM(master.default, master.repos) });
+  assert.ok(subsetOfMaster(bp, master.default, master.repos), `master 정책보다 넓다: ${JSON.stringify(bp.integration)}`);
+});
+
+t("m3 FAIL→PASS: master 가 있는데 목록이 깨졌으면 아무 통합 브랜치도 열지 않는다", () => {
+  const bp = load({ "origin/dev": cfg(OH), "origin/master": noKey });
+  assert.equal(bp.sources.integration, "failsafe");
+  assert.deepEqual(bp.integration.default, []);
+  assert.equal(Object.keys(bp.integration.repos).length, 0, "목록 없음: 저장소 항목도 열리지 않는다");
+});
+
+t("m3 FAIL→PASS: 기본 목록이 빈 교집합이면 목록 밖 저장소도 열리지 않는다", () => {
+  const master = { default: ["stage"], repos: {} };
+  const bp = load({ "origin/dev": CUSTOM(["dev"], {}), "origin/master": CUSTOM(master.default, master.repos) });
+  assert.ok(subsetOfMaster(bp, master.default, master.repos), `master 정책보다 넓다: ${JSON.stringify(bp.integration)}`);
+  assert.equal(isIntegrationBase("ranikun-labs/other", "dev", bp), false);
 });
 
 t("영수증 verify: 교집합에 dev 가 남으면 dev 대상 UNKNOWN 영수증을 허용한다", () => {
