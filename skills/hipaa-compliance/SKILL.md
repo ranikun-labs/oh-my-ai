@@ -10,8 +10,8 @@ version: "1.0.0"
 Use this as the HIPAA-specific entrypoint when a task is clearly about US healthcare compliance. This skill intentionally stays thin and canonical:
 
 - `healthcare-phi-compliance` remains the primary implementation skill for PHI/PII handling, data classification, audit logging, encryption, and leak prevention.
-- `healthcare-reviewer` (이 저장소에 없음) remains the specialized reviewer when code, architecture, or product behavior needs a healthcare-aware second pass.
-- `security-review` still applies for general auth, input-handling, secrets, API, and deployment hardening.
+- `healthcare-reviewer`는 이 저장소에 없다. 설치되어 있지 않으면 호출하지 않는다. 의료 맥락의 전문 검수가 필요하면 Owner 또는 자격 있는 전문가에게 검토를 요청한다.
+- `security-review`는 이 저장소 밖 기능이다(설치된 경우에만 호출). 일반 인증, 입력 처리, 비밀값, API, 배포 강화 검토에 적용한다.
 
 ## When to Use
 
@@ -31,7 +31,7 @@ Treat HIPAA as an overlay on top of the broader healthcare privacy skill:
    - Does a vendor or model provider require a BAA before touching the data?
    - Is access limited to the minimum necessary scope?
    - Are read/write/export events auditable?
-3. Escalate to `healthcare-reviewer` (이 저장소에 없음) if the task affects patient safety, clinical workflows, or regulated production architecture.
+3. Escalate if the task affects patient safety, clinical workflows, or regulated production architecture. `healthcare-reviewer`가 설치되어 있으면 그것을 호출하고, 없으면 Owner 또는 자격 있는 전문가에게 검토를 요청한다.
 
 ## HIPAA-Specific Guardrails
 
@@ -41,6 +41,7 @@ Treat HIPAA as an overlay on top of the broader healthcare privacy skill:
 - Treat third-party SaaS, observability, support tooling, and LLM providers as blocked-by-default until BAA status and data boundaries are clear.
 - Follow minimum necessary access: the right user should only see the smallest PHI slice needed for the task.
 - Prefer opaque internal IDs over names, MRNs, phone numbers, addresses, or other identifiers.
+- Never report an unreviewed item as PASS. If the specialist review did not run, mark it NOT_RUN and name who must review it.
 
 ## Examples
 
@@ -55,7 +56,7 @@ Response pattern:
 - Activate `hipaa-compliance`
 - Use `healthcare-phi-compliance` to review PHI movement, logging, storage, and prompt boundaries
 - Verify whether the summarization provider is covered by a BAA before any PHI is sent
-- Escalate to `healthcare-reviewer` (이 저장소에 없음) if the summaries influence clinical decisions
+- If the summaries influence clinical decisions, request review from the Owner or a qualified expert (`healthcare-reviewer`는 설치된 경우에만 호출)
 
 ### Example 2: Vendor/tooling decision
 
@@ -72,7 +73,7 @@ Response pattern:
 ## Related Skills
 
 - `healthcare-phi-compliance`
-- `healthcare-reviewer` (이 저장소에 없음)
+- `healthcare-reviewer` (이 저장소에 없음; 설치된 경우에만 호출)
 - `healthcare-emr-patterns`
-- `healthcare-eval-harness` (이 저장소에 없음)
-- `security-review`
+- `healthcare-eval-harness` (이 저장소에 없음; 설치된 경우에만 호출)
+- `security-review` (이 저장소 밖 기능; 설치된 경우에만 호출)
