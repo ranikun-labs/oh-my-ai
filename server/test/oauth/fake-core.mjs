@@ -7,6 +7,9 @@ export const HANDOFF_TTL_LIFETIME_SECONDS = 10;
 export const HANDOFF_LIFETIME_SECONDS = 60;
 
 // 계약 §17.2.b 핸드오프 레코드의 속성 집합. 이 집합이 바뀌면 드리프트 테스트가 실패한다.
+// 핸드오프 테이블의 키 스키마(§17.2.b): nonceHash. 가짜 DynamoDB 생성 때 schemas로 넘긴다.
+export const HANDOFF_SCHEMAS = Object.freeze({ [HANDOFF_TABLE]: ["nonceHash"] });
+
 export const HANDOFF_FIELDS = Object.freeze([
   "nonceHash", "accountId", "clientId", "bindingHash", "createdAt", "consentedAt", "expiresAt", "ttl",
 ]);
@@ -30,5 +33,5 @@ export function makeHandoffRecord({ nonce, accountId, clientId, bindingHash, cre
 
 /** 핸드오프 레코드를 가짜 DynamoDB에 넣는다. 키는 nonceHash다. */
 export function seedHandoff(ddb, record, table = HANDOFF_TABLE) {
-  ddb.rawPut(table, record, ["nonceHash"]);
+  ddb.rawPut(table, record);
 }
