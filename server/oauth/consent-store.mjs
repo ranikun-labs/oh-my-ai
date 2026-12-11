@@ -1,20 +1,29 @@
 // 동의 기록 (RPL-448 Lane C, 계약 §10.2·§3.10·§17.2.c, Owner 확정 2026-12-11). 모듈만 만든다. provider·Lambda에는 아직 연결하지 않는다.
 //
 // - 키: Consent#<accountId>#<clientId> (pk). 계정과 클라이언트마다 기록이 하나다.
-// - 쓰기는 UpdateItem 1회뿐이다. 조건식 안에서 판정과 기록이 원자적으로 끝난다. Delete는 없다(Owner 결정).
+// - 쓰기는 UpdateItem뿐이다. 조건식 안에서 판정과 기록이 원자적으로 끝난다. Put·Delete는 없다(Owner 결정).
+// - 시계: consentedAt은 Core 시계, disconnectedAt은 OAuth(Lambda) 시계로 찍힌다. 시계 오차 여유 O-2(10초)를 해제 마커에 더한다.
 // - record(새 명시 동의): consentedAt·ttl·계정·클라이언트·리소스·scope를 쓴다. disconnectedAt은 건드리지 않는다.
-//   조건: 기존 consentedAt보다 새 값이고, 기존 disconnectedAt보다 새 값일 때만 쓴다(같은 시각은 거부, 엄격한 <).
-//   결과는 {written:true} 또는 {written:false, reason:"stale"}. written:false면 호출자는 grant를 발급하지 않는다.
-// - disconnect(연결 해제): disconnectedAt을 단조 증가로만 쓴다. 레코드가 없으면 disconnectedAt만 있는 tombstone을 만든다.
-//   tombstone이 있으면 동의 레코드가 없을 때 늦게 온 최초 동의(consentedAt ≤ disconnectedAt)를 막는다.
-//   ttl은 if_not_exists로만 쓴다. 기존 ttl을 연장하지 않는다.
+//   (f3) 함수 안에서 먼저 확인: consentedAt > now − 70초(OAuth 시계). 거부되면 쓰지 않고 {written:false, reason:"stale"}.
+//   (f2) 조건식: consentedAt이 기존 값보다 새 값이고, disconnectedAt(마커)보다 엄격히 새 값일 때만 쓴다.
+// - disconnect(연결 해제): disconnectedAt = 해제 시각 + O-2를 단조 증가로만 쓰고, ttl을 해제 시각 + 80초로 덮어쓴다(if_not_exists 없음).
+//   조건: disconnectedAt이 없거나 기존 마커보다 엄격히 새 값일 때만 쓴다. 80초가 지나면 기록(마커 포함)이 사라지고,
+//   그 뒤 늦게 도착한 옛 동의는 (f3)이 막는다.
 // - TTL(새 명시 동의만 계산): consentedAt + 8시간(R) + 90일 + 10초. 재사용·판정 경로에서는 갱신하지 않는다.
 // - 기간: R = 8시간(재사용 상한, AS 세션과 값이 같지만 별개다). refresh 판정에는 R을 적용하지 않는다.
-import { StorageUnavailableError } from "./dynamo-adapter.mjs";
+// - 판정은 모두 OAuth 시계 기준이다. 경계값에서는 거부한다(fail-closed).
+import { DEFAULT_CLOCK_SKEW_SECONDS, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
 export const CONSENT_REUSE_WINDOW_SECONDS = 8 * 60 * 60; // R: 재사용 상한
 export const CONSENT_RETENTION_SECONDS = 90 * 24 * 60 * 60; // 기록 보관(TTL 계산용)
 export const CONSENT_TTL_SKEW_SECONDS = 10;
+// O-2: 시계 오차 여유. dynamo-adapter의 DEFAULT_CLOCK_SKEW_SECONDS(10초)를 가져온다.
+// 주의: 그 파일은 이 값을 TTL 정리용이라고 적는다. 계약 §16의 O-2 확정 전까지는 같은 값을 쓴다.
+export const CONSENT_DISCONNECT_SKEW_SECONDS = DEFAULT_CLOCK_SKEW_SECONDS;
+// 연결 해제 기록의 TTL(초). Owner 확인 대기 값이다. 확정되면 이 상수만 바꾼다.
+export const DISCONNECT_TTL_SECONDS = 80;
+// (f3) 신선도 창. 80초 TTL에서 O-2를 뺀 70초다. 80초 뒤 사라진 마커 대신 이 창이 옛 동의를 막는다.
+export const CONSENT_FRESHNESS_SECONDS = DISCONNECT_TTL_SECONDS - CONSENT_DISCONNECT_SKEW_SECONDS;
 export const DEFAULT_SCOPE = "mcp:read";
 
 export function consentKey(accountId, clientId) {
@@ -31,22 +40,23 @@ export function consentTtl(consentedAt) {
   return consentedAt + CONSENT_REUSE_WINDOW_SECONDS + CONSENT_RETENTION_SECONDS + CONSENT_TTL_SKEW_SECONDS;
 }
 
-// 연결 해제 tombstone의 TTL(같은 공식). 기존 ttl이 있으면 if_not_exists로 그대로 둔다.
-export const tombstoneTtl = (disconnectedAt) => consentTtl(disconnectedAt);
-
 const scopeIncludes = (scopeText, required) => typeof scopeText === "string" && scopeText.split(/\s+/).includes(required);
 
 const isNumber = (v) => typeof v === "number" && Number.isFinite(v);
+
+const defaultNow = () => Math.floor(Date.now() / 1000);
 
 /**
  * @param {object} options
  * @param {{send: Function}} options.client DynamoDB 문서 클라이언트(주입)
  * @param {{UpdateCommand: Function, GetCommand: Function}} options.commands 명령 클래스(주입)
  * @param {string} options.tableName oauth-state 테이블 이름(§17.2.c)
+ * @param {() => number} [options.now] OAuth 시계(초). 테스트는 주입한다.
  */
-export function createConsentStore({ client, commands, tableName }) {
+export function createConsentStore({ client, commands, tableName, now = defaultNow }) {
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   if (typeof tableName !== "string" || tableName === "") throw new Error("동의 저장소 테이블 이름이 없다");
+  if (typeof now !== "function") throw new Error("시계 주입이 함수가 아니다");
 
   const send = async (command) => {
     try {
@@ -59,12 +69,14 @@ export function createConsentStore({ client, commands, tableName }) {
 
   return {
     /**
-     * 새 명시 동의를 기록한다(UpdateItem 1회, 원자적 판정과 기록).
+     * 새 명시 동의를 기록한다. 신선도(f3)는 먼저 확인하고, 나머지 판정과 기록은 UpdateItem 1회로 한다.
      * @returns {Promise<{written: true} | {written: false, reason: "stale"}>}
      */
     async record({ accountId, clientId, resource, scope = DEFAULT_SCOPE, consentedAt }) {
       if (!isNumber(consentedAt)) throw new Error("consentedAt은 숫자여야 한다");
       const pk = consentKey(accountId, clientId);
+      // (f3) 경계 포함 거부: consentedAt == now − 70은 거부한다.
+      if (!(consentedAt > now() - CONSENT_FRESHNESS_SECONDS)) return { written: false, reason: "stale" };
       try {
         await send(new commands.UpdateCommand({
           TableName: tableName,
@@ -82,19 +94,22 @@ export function createConsentStore({ client, commands, tableName }) {
     },
 
     /**
-     * 연결 해제 표시. disconnectedAt은 단조 증가만 한다. 이미 더 늦은 표시가 있으면 조건 실패로 아무것도 쓰지 않는다.
+     * 연결 해제 표시. 마커 = 해제 시각 + O-2, 단조 증가만 한다. ttl은 해제 시각 + 80초로 덮어쓴다.
+     * @param {object} p
+     * @param {number} p.disconnectedAt OAuth 시계의 해제 시각
      * @returns {Promise<{disconnected: true} | {disconnected: false, reason: "already_later"}>}
      */
     async disconnect({ accountId, clientId, disconnectedAt }) {
       if (!isNumber(disconnectedAt)) throw new Error("disconnectedAt은 숫자여야 한다");
+      const marker = disconnectedAt + CONSENT_DISCONNECT_SKEW_SECONDS;
       try {
         await send(new commands.UpdateCommand({
           TableName: tableName,
           Key: { pk: consentKey(accountId, clientId) },
-          UpdateExpression: "SET #dc = :at, #ttl = if_not_exists(#ttl, :tomb)",
-          ConditionExpression: "attribute_not_exists(#dc) OR #dc < :at",
+          UpdateExpression: "SET #dc = :tStored, #ttl = :ttl",
+          ConditionExpression: "attribute_not_exists(#dc) OR #dc < :tStored",
           ExpressionAttributeNames: { "#dc": "disconnectedAt", "#ttl": "ttl" },
-          ExpressionAttributeValues: { ":at": disconnectedAt, ":tomb": tombstoneTtl(disconnectedAt) },
+          ExpressionAttributeValues: { ":tStored": marker, ":ttl": disconnectedAt + DISCONNECT_TTL_SECONDS },
         }));
         return { disconnected: true };
       } catch (err) {
