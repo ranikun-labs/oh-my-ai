@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { DEFAULT_POLICY_PATH, EVIDENCE_PATH, checkReceipt, loadBranchPolicy, loadReviewPolicy, sha256Hex, verifyReviewReceipt, writeReviewReceipt, receiptRoot, buildCheckContext } from "./lib/review-receipt.mjs";
+import { DEFAULT_POLICY_PATH, EVIDENCE_PATH, checkReceipt, loadBranchPolicy, loadReviewPolicy, sha256Hex, verifyReviewReceipt, writeReviewReceipt, receiptRoot, buildCheckContext, buildExternalSummary, canonicalSummary } from "./lib/review-receipt.mjs";
 import { parseCliArgs, runRecord } from "./review-receipt.mjs";
 
 const policy = loadReviewPolicy(DEFAULT_POLICY_PATH);
@@ -14,13 +14,8 @@ const REPO = "ranikun-labs/fake-repo";
 const PR = 9;
 const SHA = "e".repeat(40);
 const bp = loadBranchPolicy(DEFAULT_POLICY_PATH, { trust: "file" });
-// 구조화 원문(고정 형식). 필드에서 저장소·PR·Base·HEAD·등급·판정·지적 수를 풀어 쓴다. delta 는 이전 HEAD 줄을 더한다.
-const textFor = (r, base = "dev") => [
-  `저장소: ${r.repo ?? REPO}`, `PR: #${r.pr ?? PR}`, `Base: ${base}`, `HEAD: ${r.head_sha}`, `등급: ${r.grade}`, `판정: ${r.verdict}`,
-  `BLOCKER ${r.findings.blocker} / MAJOR ${r.findings.major} / MINOR ${r.findings.minor} / NOTE 0`,
-  ...(r.review_kind === "delta" ? [`이전 HEAD: ${r.base_sha}`] : []),
-].join("\n");
-const VERDICT = textFor({ head_sha: SHA, verdict: "MERGE_READY", grade: "standard", findings: { blocker: 0, major: 0, minor: 1 } });
+// 외부 원문은 형식이 자유다(검사하지 않는다). 구조화 요약은 Main 이 원문에서 확인한 값으로 채운다.
+const VERDICT = "GPT 검수 결과 (자유 형식): 이 변경은 병합해도 좋다고 판단한다. 큰 문제 없음.";
 
 const ext = (o = {}) => withText({
   repo: REPO, pr: PR, head_sha: SHA, verdict: "MERGE_READY", grade: "standard",
@@ -29,14 +24,18 @@ const ext = (o = {}) => withText({
   reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only",
   round: 1, findings: { blocker: 0, major: 0, minor: 1 },
   reviewer_id: "gpt", writer_id: "fake-writer", external_reviewer: "gpt",
-  owner_confirmation: "맞다", recorded_by: "fake-main",
-  verdict_text: VERDICT, verdict_text_sha256: sha256Hex(VERDICT),
+  recorded_by: "fake-main", verdict_text: VERDICT,
   recorded_at: "2026-12-11T00:00:00Z", ...o,
 }, o);
 // 원문을 직접 주지 않으면 최종 필드에서 만든 원문과 그 해시를 채운다.
 function withText(r, o) {
-  if (!("verdict_text" in o)) r.verdict_text = textFor(r);
   if (!("verdict_text_sha256" in o)) r.verdict_text_sha256 = sha256Hex(r.verdict_text);
+  if (r.reviewer_provider === "external") {
+    if (!("structured_summary" in o)) r.structured_summary = buildExternalSummary(r, { base: "dev", note: 0 });
+    if (!("structured_summary_sha256" in o)) r.structured_summary_sha256 = sha256Hex(canonicalSummary(r.structured_summary));
+    // Owner 확인은 요약 해시를 가리킨다(기본값). 직접 준 값은 그대로 둔다.
+    if (!("owner_confirmation" in o)) r.owner_confirmation = `맞다 (요약 ${r.structured_summary_sha256})`;
+  }
   return r;
 }
 // externalChanged: 병합 판정이 base 와 대조해 구한 PR 변경 파일. 기본은 경계 밖 문서 한 개.
@@ -124,31 +123,39 @@ t("MAJOR-1. 경계 파일이 바뀐 PR 은 grade=standard 로 기록해도 거�
   assert.equal(check(ext(), "dev", SHA, ["docs/context/x.md"]).ok, true);
 });
 
-// ---- MAJOR-2: 원문은 고정 구조 줄을 모두 갖추고 영수증 필드와 같을 때만 인정한다 ----
-t("MAJOR-2-1. 구조화 줄이 모두 있고 필드와 같으면 통과", () => {
+// ---- MAJOR-2: 원문은 자유 형식, 구조화 요약 + Owner 확인(요약 해시)이 영수증과 묶인다 ----
+t("MAJOR-2-1. 원문 형식이 자유라도 구조화 요약·Owner 확인(요약 해시)이 맞으면 통과", () => {
   const r = check(ext());
   assert.equal(r.ok, true, r.message);
 });
-t("MAJOR-2-2. 예전 HEAD 원문 재사용·HEAD 줄 없음·다른 저장소/PR/Base 는 거부", () => {
-  const bad = (text, re) => { const r = check(ext({ verdict_text: text })); assert.equal(r.ok, false, text); assert.match(r.message, re); };
-  const mk = (o) => textFor(ext(o));
-  bad(mk({ head_sha: "1".repeat(40) }), /HEAD/);
-  bad(mk({}).replace(/^HEAD:.*\n/m, ""), /HEAD.*줄이 없습니다/);
-  bad(mk({ repo: "ranikun-labs/other" }), /저장소/);
-  bad(mk({ pr: 77 }), /PR/);
-  bad(textFor(ext(), "main"), /Base/);
-  bad("자유 형식 문장: 이 HEAD 는 MERGE_READY 입니다. BLOCKER 0 MAJOR 0", /줄이 없습니다/);
+t("MAJOR-2-2. 필드를 바꾼 뒤 예전 Owner 확인을 재사용하면 거부(요약이 바뀌면 확인 무효)", () => {
+  const orig = ext();
+  // (a) 요약을 바꾸고 해시는 그대로: 해시 불일치
+  const a = { ...orig, structured_summary: { ...orig.structured_summary, minor: 5 }, findings: { blocker: 0, major: 0, minor: 5 } };
+  assert.match(check(a).message, /structured_summary_sha256/);
+  // (b) 요약·해시를 다시 계산해도 예전 Owner 확인이 새 해시를 가리키지 않으면 거부
+  const sm = { ...orig.structured_summary, minor: 5 };
+  const b = { ...orig, structured_summary: sm, structured_summary_sha256: sha256Hex(canonicalSummary(sm)), findings: { blocker: 0, major: 0, minor: 5 } };
+  assert.match(check(b).message, /Owner 확인/);
+  // (c) Owner 확인이 요약 해시 없이 "맞다"뿐이면 거부
+  assert.match(check(ext({ owner_confirmation: "맞다" })).message, /Owner 확인/);
+  // (d) 정규화 요약 문자열을 직접 가리켜도 인정
+  const o = ext(); o.owner_confirmation = `확인: ${canonicalSummary(o.structured_summary)}`;
+  assert.equal(check(o).ok, true);
 });
-t("MAJOR-2-3. 판정·등급·지적 수가 필드와 다르거나 줄이 빠지거나 중복되면 거부(추정·보충 없음)", () => {
-  const bad = (text, re) => { const r = check(ext({ verdict_text: text })); assert.equal(r.ok, false, text); assert.match(r.message, re); };
-  const good = textFor(ext());
-  bad(good.replace("판정: MERGE_READY", "판정: CHANGES_REQUIRED"), /판정/);
-  bad(good.replace("등급: standard", "등급: gate"), /등급/);
-  bad(good.replace("MAJOR 0", "MAJOR 2"), /MAJOR/);
-  bad(good.replace("MINOR 1", "MINOR 5"), /MINOR/);
-  bad(good.replace(/\nBLOCKER.*$/m, ""), /BLOCKER.*줄이 없습니다/);
-  bad(`${good}\n판정: MERGE_READY`, /둘 이상/);
-  bad(`${good}\n이전 HEAD: ${"a".repeat(40)}`, /이전 HEAD/);
+t("MAJOR-2-3. 다른 HEAD 의 판정 재사용·요약과 필드 불일치·PR base 불일치는 거부", () => {
+  const prev = ext({ head_sha: "1".repeat(40) });
+  // 예전 HEAD 의 요약·확인을 새 HEAD 영수증에 붙여 재사용
+  const reuse = { ...ext(), structured_summary: prev.structured_summary, structured_summary_sha256: prev.structured_summary_sha256, owner_confirmation: prev.owner_confirmation };
+  assert.match(check(reuse).message, /head|HEAD/);
+  const wrong = (o, re) => { const r = check(ext(o)); assert.equal(r.ok, false, JSON.stringify(Object.keys(o))); assert.match(r.message, re); };
+  const base = ext();
+  for (const [k, v] of [["verdict", "CHANGES_REQUIRED"], ["grade", "gate"], ["pr", 77], ["blocker", 3]]) {
+    const sm = { ...base.structured_summary, [k]: v };
+    wrong({ structured_summary: sm, structured_summary_sha256: sha256Hex(canonicalSummary(sm)), owner_confirmation: `ok ${sha256Hex(canonicalSummary(sm))}` }, /다릅니다/);
+  }
+  const smMain = buildExternalSummary(base, { base: "main", note: 0 });
+  wrong({ structured_summary: smMain, structured_summary_sha256: sha256Hex(canonicalSummary(smMain)), owner_confirmation: sha256Hex(canonicalSummary(smMain)) }, /PR base/);
 });
 
 // CLI 경로: record(외부 플래그) → verify. 기록·검증 파일 모두 임시 상태 루트에 둔다.
@@ -156,9 +163,16 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rpl511-ext-"));
 const env = { ...process.env, OH_MY_AI_STATE_ROOT: tmp };
 const vfile = path.join(tmp, "verdict.txt");
 fs.writeFileSync(vfile, VERDICT);
-const argv = (extra = []) => ["record", "--repo", REPO, "--pr", String(PR), "--sha", SHA, "--verdict", "MERGE_READY", "--grade", "standard",
-  "--reviewer-provider", "external", "--external-reviewer", "gpt", "--owner-confirmation", "맞다", "--recorded-by", "fake-main",
-  "--verdict-text-file", vfile, "--round", "1", "--blocker", "0", "--major", "0", "--minor", "1", "--writer-id", "fake-writer", ...extra];
+const SUMMARY_ARGS = ["--summary-base", "dev", "--summary-note", "0"];
+const baseArgs = (extra = []) => ["--repo", REPO, "--pr", String(PR), "--sha", SHA, "--verdict", "MERGE_READY", "--grade", "standard",
+  "--reviewer-provider", "external", "--external-reviewer", "gpt", "--recorded-by", "fake-main",
+  "--verdict-text-file", vfile, "--round", "1", "--blocker", "0", "--major", "0", "--minor", "1", "--writer-id", "fake-writer", ...SUMMARY_ARGS, ...extra];
+// record 용: summary 명령으로 구한 요약 해시를 Owner 확인에 포함한다(extra 에 --owner-confirmation 이 있으면 그 값을 쓴다).
+const argv = (extra = []) => {
+  const args = baseArgs(extra);
+  const hash = parseCliArgs(["summary", ...args]).structured_summary_sha256;
+  return ["record", ...args, ...(extra.includes("--owner-confirmation") ? [] : ["--owner-confirmation", `맞다 ${hash}`])];
+};
 t("CLI: external record → 저장된 영수증에 원문·sha256·UNKNOWN 이 기록되고 판정이 통과한다", () => {
   const opts = parseCliArgs(argv());
   const rec = runRecord(opts, { env, policyPath: DEFAULT_POLICY_PATH });
@@ -174,11 +188,12 @@ t("CLI: external record → 저장된 영수증에 원문·sha256·UNKNOWN 이 �
   // 판정 원문 변조 후에는 거부한다(해시 불일치).
   assert.equal(judge({ ...saved, verdict_text: "조작" }).ok, false);
 });
-t("CLI: 원문이 입력 필드와 다르면 기록 단계에서 사용법 오류, 외부 검수의 --reviewer-id 도 거부", () => {
-  assert.throws(() => parseCliArgs(argv(["--grade", "gate"])), /등급/);
-  assert.throws(() => parseCliArgs(argv(["--major", "1"])), /MAJOR/);
-  assert.throws(() => parseCliArgs(argv(["--sha", "f".repeat(40)])), /HEAD/);
+t("CLI: Owner 확인이 요약 해시를 가리키지 않으면 기록 단계에서 사용법 오류, 외부 검수의 --reviewer-id 도 거부, summary 는 기록 없이 요약·해시만 낸다", () => {
+  assert.throws(() => parseCliArgs(argv(["--owner-confirmation", "맞다"])), /요약 해시/);
   assert.throws(() => parseCliArgs(argv(["--reviewer-id", "someone"])), /reviewer-id/);
+  const sm = parseCliArgs(["summary", ...baseArgs()]);
+  assert.equal(sm.structured_summary.head, SHA);
+  assert.equal(sm.structured_summary_sha256, sha256Hex(canonicalSummary(sm.structured_summary)));
 });
 t("CLI: 외부 검수의 모델·강도 옵션, 누락된 필수 옵션, high 등급은 사용법 오류", () => {
   assert.throws(() => parseCliArgs(argv(["--reviewer-model", "opus"])), /쓸 수 없습니다/);
@@ -252,7 +267,7 @@ t("CLI: 외부 검수의 모델·강도 옵션, 누락된 필수 옵션, high �
     assert.equal(v(p, B).ok, false);
   });
   t("외부 Delta 7. 기준 외부 full 의 원문이 변조되면 거부", () => {
-    const p = ++pr; full(p, A, { verdict_text: textFor(ext({ head_sha: A })) + " (수정됨)", verdict_text_sha256: sha256Hex("원본") }); delta(p, B, A);
+    const p = ++pr; full(p, A, { verdict_text: "다른 원문으로 바뀜", verdict_text_sha256: sha256Hex("원본") }); delta(p, B, A);
     assert.equal(v(p, B).ok, false);
   });
   t("MAJOR-1(저장소). 경계 파일이 바뀐 HEAD 는 grade=standard 로 기록해도 거부, 문서만 바뀐 HEAD 는 통과, base ref 를 모르면 거부", () => {
@@ -265,21 +280,20 @@ t("CLI: 외부 검수의 모델·강도 옵션, 누락된 필수 옵션, high �
   });
   t("소급 등록. 이미 받은 외부 전체 검수(자유 형식 원문)를 이전 HEAD 에 full 로 기록한 뒤 Delta 를 연결하면 통과", () => {
     const p = ++pr;
-    full(p, A, { findings: { blocker: 0, major: 0, minor: 2 }, owner_confirmation: "Owner: 맞다(이전 전체 검수)" });
+    // 이전 전체 검수 원문(자유 형식)을 Main 이 구조화하고 Owner 가 요약 해시를 확인한 full 기록.
+    full(p, A, { findings: { blocker: 0, major: 0, minor: 2 } });
     delta(p, B, A, { grade: "standard" });
     const r = v(p, B); assert.equal(r.ok, true, r.message);
-    // 구조화 줄을 갖추지 않은 예전 원문은 UNKNOWN 이므로 소급 근거가 되지 않는다.
-    const u = ++pr; full(u, A, { verdict_text: `GPT 검수 의견서\n- 검수한 HEAD: ${A}\n- 결론: MERGE_READY (grade standard)\n- BLOCKER: 0, MAJOR: 0` }); delta(u, B, A);
-    const ur = v(u, B); assert.equal(ur.ok, false); assert.match(ur.message, /줄이 없습니다/);
+    // Owner 확인이 요약 해시를 가리키지 않는 예전 기록은 UNKNOWN 이므로 소급 근거가 되지 않는다.
+    const u = ++pr; full(u, A, { owner_confirmation: "Owner: 맞다(이전 전체 검수)" }); delta(u, B, A);
+    const ur = v(u, B); assert.equal(ur.ok, false); assert.match(ur.message, /Owner 확인/);
     // 소급 등록 전(이전 HEAD 에 full 없음)이면 같은 Delta 도 거부된다.
     const q = ++pr; delta(q, B, A);
     assert.equal(v(q, B).ok, false);
   });
   t("외부 Delta 8. CLI: --review-kind delta 로 외부 기록이 가능하다", () => {
     const p = ++pr; full(p, A);
-    const dfile = path.join(tmp, "delta-verdict.txt");
-    fs.writeFileSync(dfile, textFor({ pr: p, head_sha: B, base_sha: A, review_kind: "delta", verdict: "MERGE_READY", grade: "standard", delta_grade: "low", findings: { blocker: 0, major: 0, minor: 1 } }));
-    const o = parseCliArgs(argv(["--pr", String(p), "--sha", B, "--review-kind", "delta", "--base-sha", A, "--delta-grade", "low", "--verdict-text-file", dfile]));
+    const o = parseCliArgs(argv(["--pr", String(p), "--sha", B, "--review-kind", "delta", "--base-sha", A, "--delta-grade", "low"]));
     const rec = runRecord(o, { env, policyPath: DEFAULT_POLICY_PATH });
     assert.ok(fs.existsSync(rec.file));
     assert.equal(v(p, B).ok, true);

@@ -15,13 +15,14 @@
 // 저장 위치: ${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/review-receipts/ (OH_MY_AI_STATE_ROOT 로 덮어쓸 수 있다).
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
-import { RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, externalTextProblem, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN } from "./lib/review-receipt.mjs";
+import { RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN } from "./lib/review-receipt.mjs";
 import { EFFORT_LEVELS } from "./lib/model-policy.mjs";
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 const USAGE = `사용법:
   node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard|high|gate|expert> [--reviewer-provider <codex|claude>] --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id> [--reviewer-effort-effective <${EFFORT_LEVELS.join("|")}>] [--review-kind delta --base-sha <40hex> --delta-grade <g>]
   node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard> --reviewer-provider external --external-reviewer <label> --owner-confirmation <text> --recorded-by <id> --verdict-text-file <path> --round <n> --blocker <n> --major <n> --minor <n> --writer-id <id>   (RPL-511 외부 검수)
+  node scripts/review-receipt.mjs summary <record 와 같은 외부 검수 옵션, --owner-confirmation 제외> --summary-base <PR base 브랜치> --summary-note <NOTE 개수>   (구조화 요약과 해시만 출력)
   node scripts/review-receipt.mjs verify --repo <o/r> --pr <n> --sha <40hex>`;
 
 const VALUE_FLAGS = {
@@ -33,11 +34,12 @@ const VALUE_FLAGS = {
   "--reviewer-effort-effective": "reviewer_effort_effective",
   "--external-reviewer": "external_reviewer", "--owner-confirmation": "owner_confirmation",
   "--recorded-by": "recorded_by", "--verdict-text-file": "verdict_text_file",
+  "--summary-base": "summary_base", "--summary-note": "summary_note",
 };
 
 export function parseCliArgs(argv) {
   const cmd = argv[0];
-  if (cmd !== "record" && cmd !== "verify") throw new Error("첫 번째 인자는 record 또는 verify 여야 합니다");
+  if (cmd !== "record" && cmd !== "verify" && cmd !== "summary") throw new Error("첫 번째 인자는 record, summary 또는 verify 여야 합니다");
   const raw = {};
   for (let i = 1; i < argv.length; i++) {
     const key = VALUE_FLAGS[argv[i]];
@@ -54,9 +56,10 @@ export function parseCliArgs(argv) {
     throw new Error(`--reviewer-provider 는 ${RECEIPT_PROVIDERS.join("|")} 중 하나여야 합니다`);
   }
   const isExternal = raw.reviewer_provider === EXTERNAL_PROVIDER;
-  const EXTERNAL_ONLY = ["external_reviewer", "owner_confirmation", "recorded_by", "verdict_text_file"];
-  if (!isExternal && EXTERNAL_ONLY.some((k) => raw[k] !== undefined)) {
-    throw new Error("--external-reviewer·--owner-confirmation·--recorded-by·--verdict-text-file 은 --reviewer-provider external 일 때만 쓸 수 있습니다");
+  // summary 는 Owner 에게 보여 줄 구조화 요약과 해시만 출력한다(기록하지 않는다). 그래서 owner_confirmation 은 필수가 아니다.
+  const EXTERNAL_ONLY = ["external_reviewer", "recorded_by", "verdict_text_file", "summary_base", "summary_note", ...(cmd === "summary" ? [] : ["owner_confirmation"])];
+  if (!isExternal && [...EXTERNAL_ONLY, "owner_confirmation"].some((k) => raw[k] !== undefined)) {
+    throw new Error("--external-reviewer·--owner-confirmation·--recorded-by·--verdict-text-file·--summary-base·--summary-note 은 --reviewer-provider external 일 때만 쓸 수 있습니다");
   }
   let externalFields = {};
   if (isExternal) {
@@ -71,9 +74,12 @@ export function parseCliArgs(argv) {
     let text;
     try { text = fs.readFileSync(raw.verdict_text_file, "utf8"); } catch (e) { throw new Error(`--verdict-text-file 을 읽지 못했습니다: ${e.code ?? e.message}`); }
     if (text.trim() === "") throw new Error("--verdict-text-file 이 비어 있습니다");
+    // 원문은 형식 검사 없이 그대로 보존한다. 구조화 요약은 Main 이 원문에서 확인한 값(--summary-base, --summary-note, 그리고 --sha 등 기존 옵션)으로 채운다.
+    if (!/^[0-9]+$/.test(raw.summary_note ?? "")) throw new Error("--summary-note 는 0 이상의 정수여야 합니다(원문에 NOTE 개수가 없으면 0 이 아니라 기록을 중단하고 UNKNOWN 으로 두세요)");
     externalFields = {
       external_reviewer: raw.external_reviewer, owner_confirmation: raw.owner_confirmation, recorded_by: raw.recorded_by,
       verdict_text: text, verdict_text_sha256: sha256Hex(text),
+      summary_base: raw.summary_base, summary_note: Number(raw.summary_note),
     };
   }
   const counts = {};
@@ -110,7 +116,6 @@ export function parseCliArgs(argv) {
     reviewer_provider: raw.reviewer_provider ?? "claude",
     reviewer_model: isExternal ? "UNKNOWN" : raw.reviewer_model,
     reviewer_effort: isExternal ? "UNKNOWN" : raw.reviewer_effort,
-    ...externalFields,
     ...effort,
     round: Number(raw.round),
     findings: counts,
@@ -118,9 +123,15 @@ export function parseCliArgs(argv) {
     writer_id: raw.writer_id ?? null,
   };
   if (isExternal) {
-    // 판정 원문의 HEAD·판정·등급·BLOCKER/MAJOR 가 입력 필드와 맞는지 기록 시점에도 확인한다(예전 원문 재사용 방지).
-    const problem = externalTextProblem({ ...result, head_sha: result.sha, verdict: raw.verdict, base_sha: result.base_sha });
-    if (problem) throw new Error(`외부 검수 ${problem}`);
+    // 구조화 요약과 그 해시를 만든다. Owner 확인은 이 해시를 가리켜야 한다(summary 명령으로 먼저 보여 주고 확인받는다).
+    const probe = { ...result, repo: result.repo, pr: result.pr, head_sha: result.sha };
+    const sm = buildExternalSummary(probe, { base: externalFields.summary_base, note: externalFields.summary_note });
+    const hash = sha256Hex(canonicalSummary(sm));
+    delete externalFields.summary_base; delete externalFields.summary_note;
+    Object.assign(result, externalFields, { structured_summary: sm, structured_summary_sha256: hash });
+    if (cmd === "record" && !result.owner_confirmation.includes(hash) && !result.owner_confirmation.includes(canonicalSummary(sm))) {
+      throw new Error(`--owner-confirmation 이 구조화 요약 해시(${hash})를 가리키지 않습니다. 먼저 summary 명령으로 요약을 Owner 에게 보여 주고 확인받으세요`);
+    }
   }
   return result;
 }
@@ -146,7 +157,7 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
     reviewer_id: opts.reviewer_id,
     writer_id: opts.writer_id,
     ...(opts.reviewer_provider === "external"
-      ? { external_reviewer: opts.external_reviewer, owner_confirmation: opts.owner_confirmation, recorded_by: opts.recorded_by, verdict_text: opts.verdict_text, verdict_text_sha256: opts.verdict_text_sha256 }
+      ? { external_reviewer: opts.external_reviewer, owner_confirmation: opts.owner_confirmation, recorded_by: opts.recorded_by, verdict_text: opts.verdict_text, verdict_text_sha256: opts.verdict_text_sha256, structured_summary: opts.structured_summary, structured_summary_sha256: opts.structured_summary_sha256 }
       : {}),
     recorded_at: now().toISOString(),
   };
@@ -174,6 +185,10 @@ async function main() {
     process.exit(2);
   }
   try {
+    if (opts.cmd === "summary") {
+      console.log(`${canonicalSummary(opts.structured_summary)}\nstructured_summary_sha256=${opts.structured_summary_sha256}\n이 요약을 Owner 에게 보여 주고, 확인 문구에 위 해시를 포함해 --owner-confirmation 으로 record 하세요`);
+      process.exit(0);
+    }
     if (opts.cmd === "record") {
       const r = runRecord(opts);
       console.log(`기록 완료: ${r.file}\n${r.message}`);

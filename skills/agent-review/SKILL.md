@@ -49,20 +49,11 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
    - Main이 판정 원문을 파일로 저장하고 기록한다: `node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <HEAD 전체 SHA> --verdict MERGE_READY --grade <low|standard> --reviewer-provider external --external-reviewer <예: gpt> --owner-confirmation "<Owner 확인 원문 또는 참조>" --recorded-by <예: main> --verdict-text-file <경로> --round <n> --blocker <n> --major <n> --minor <n> --writer-id <id>`. 원문과 sha256이 영수증에 남는다(sha256은 기록 무결성용이며 신원 인증이 아니다). 필드는 owner_confirmation(원문)·verdict_text(원문+해시)·recorded_by(기록 주체)·external_reviewer(검수자 라벨)로 나뉜다. 모델·강도는 UNKNOWN으로 기록된다(지어내지 않는다).
    - 거부되는 경우: Owner 확인 없음, HEAD 불일치(이전 HEAD 기록 재사용), BLOCKER·MAJOR > 0, 판정이 MERGE_READY 아님, 검수자·기록자가 작성자와 같음, 원문 sha256 불일치, high·gate·expert 등급, main 승격·base 불명. 기존 규칙(CI 실패·검수 없음·자기 검수·HEAD 미고정 차단)도 그대로다.
    - 외부 Delta(RPL-395 체계 그대로): `--review-kind delta --base-sha <이전 HEAD> --delta-grade <g>`를 더해 기록한다. 이전 HEAD에 유효한 full 영수증(내부·외부 모두 가능)이 있고, 이전 HEAD가 신규 HEAD의 조상이며, 이전 영수증과 Delta 모두 BLOCKER·MAJOR가 0이어야 한다. 안전 경계 파일이 바뀌면 기존 규칙대로 PR 등급으로 검수해야 하고, high 이상은 거부된다.
-   - 판정 원문 형식(고정): 외부 GPT에게 답변을 아래 줄 형식으로 달라고 요청한다. 각 줄은 정확히 한 번씩 있어야 한다.
-     ```
-     저장소: <owner/repo>
-     PR: #<n>
-     Base: <PR base 브랜치>
-     HEAD: <검수 HEAD 전체 40자>
-     등급: <low|standard|...>
-     판정: <MERGE_READY|CHANGES_REQUIRED>
-     BLOCKER n / MAJOR n / MINOR n / NOTE n
-     이전 HEAD: <40자>      (delta 일 때만)
-     ```
-     `record`는 저장소·PR·HEAD·등급·판정·BLOCKER/MAJOR/MINOR(delta는 `--base-sha`=이전 HEAD)가 입력 필드와 모두 같을 때만 기록하고, `verify`는 같은 대조에 더해 `Base` 줄이 실제 PR base와 같은지 확인한다. 줄이 없거나 중복이거나 값이 다르면 사유를 출력하고 거부한다(그 사유가 UNKNOWN 근거이며 빠진 값은 추정하지 않는다). `NOTE n`은 형식만 확인한다. 이 대조는 기록 일관성 확인이며 원문이 실제 외부 검수자의 것인지는 증명하지 않는다(sha256도 기록 무결성용).
+   - 원문과 구조화 기록의 분리: Owner가 전달하는 외부 GPT 원문은 형식이 자유이고 형식 검사를 하지 않는다. 원문 전체와 sha256을 그대로 보존한다. 하네스가 대조하는 것은 Main이 원문에서 확인해 채운 구조화 요약이다(저장소·PR·base·head·등급·판정·BLOCKER/MAJOR/MINOR/NOTE 개수, delta면 이전 HEAD). 영수증에는 원문+sha256, 구조화 요약, 요약의 정규화 문자열 sha256(`structured_summary_sha256`)이 남는다.
+   - 절차: (1) Owner가 원문을 전달한다. (2) Main이 원문에서 확인한 값만으로 구조화한다. 원문에 없는 SHA·모델·강도·개수를 만들거나 추정하지 않는다. 필수 값이 원문에도 Owner 확인에도 없으면 UNKNOWN으로 두고 기록하지 않으며 병합 근거로 쓰지 않는다. (3) `node scripts/review-receipt.mjs summary <record 와 같은 옵션> --summary-base <PR base 브랜치> --summary-note <NOTE 개수>`로 요약과 해시를 출력해 Owner에게 보여 주고 1회 확인받는다(여러 PR·SHA는 묶어서 1회). 확인 문구는 요약 해시(또는 요약 문자열)를 포함해야 한다. (4) `record ... --owner-confirmation "<확인 문구 + 요약 해시>"`를 실행한다. (5) `verify`를 실행한다.
+   - 검증(record·verify 공통): 요약의 head가 영수증 대상 HEAD와 같아야 하고, 요약 필드로 다시 계산한 해시가 `structured_summary_sha256`과 같아야 하며, `owner_confirmation`이 그 해시를 가리켜야 한다. 요약 필드를 바꾸면 해시가 달라져 Owner 확인이 무효가 되고, 다른 HEAD의 판정을 재사용할 수 없다. `verify`는 요약의 base가 실제 PR base와 같은지도 확인한다. 원문 sha256이 다르면 거부한다. 해시는 기록 무결성 확인용이며 검수자 신원을 증명하지 않는다.
    - 안전 경계 확인: 외부 영수증의 등급 값은 기록하는 사람이 적으므로, `verify`가 PR base(`origin/<base>`)와의 merge-base부터 HEAD까지의 변경 파일을 직접 본다. `delta.boundary_paths` 등 안전 경계 파일이 하나라도 있거나, 변경 파일을 확인할 수 없으면(base ref 없음, git 저장소 아님) 외부 영수증은 full·delta 모두 거부한다. 그런 PR은 관측 가능한 독립 검수가 필요하다.
-   - 소급 등록(이미 받은 외부 전체 검수 + Delta): 순서는 "이전 HEAD에 외부 full 영수증 기록 → 새 HEAD에 Delta 영수증 기록"이다. 이미 받은 전체 검수 원문이 위 고정 형식을 갖췄을 때만 Owner 확인 원문과 함께 `--sha <이전 HEAD>`로 full 기록할 수 있다. 형식을 갖추지 않은 원문은 UNKNOWN이므로 병합 근거로 쓰지 않는다(전체 검수를 다시 받거나 형식에 맞춘 재확인이 필요). 이전 HEAD에 full이 없으면 Delta 기록은 거부된다.
+   - 소급 등록(이미 받은 외부 전체 검수 + Delta): 순서는 "이전 HEAD에 외부 full 영수증 기록 → 새 HEAD에 Delta 영수증 기록"이다. 이전 전체 검수도 같은 절차(Main 구조화 → Owner 요약 해시 1회 확인 → record)로 `--sha <이전 HEAD>` full 기록한다. 원문에도 Owner 확인에도 필수 값이 없으면 UNKNOWN으로 두고 병합 근거로 쓰지 않는다. 이전 HEAD에 유효한 full이 없으면 Delta 기록은 거부된다.
    - 한계: `owner_confirmation`은 비어 있으면 거부하지만 내용의 진위는 확인하지 않는다(서명 없는 로컬 기록). 서버 측 검증은 PR base를 알 수 없어 외부 영수증을 항상 거부한다(안전한 방향). 외부 검수 기록에는 `--reviewer-id`를 쓸 수 없다(`--external-reviewer`만 쓴다).
    - Owner 확인은 판정의 출처와 수용을 확인하는 것이지 모델·강도를 관측한 것이 아니다. 전달(relay)은 Owner Gate 대상(main 승격·보호 규칙 파일 등)의 병합 승인이 되지 않는다.
 
