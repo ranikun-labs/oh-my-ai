@@ -3,6 +3,7 @@ name: springboot-patterns
 description: Spring Boot architecture patterns, REST API design, layered services, data access, caching, async processing, and logging. Use for Java Spring Boot backend work.
 origin: ECC
 metadata:
+  source: affaan-m/everything-claude-code
   summary: Spring Boot 아키텍처·API 설계 패턴 가이드
   routing:
     visibility: contextual

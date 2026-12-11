@@ -3,6 +3,7 @@ name: kotlin-patterns
 description: Idiomatic Kotlin patterns, best practices, and conventions for building robust, efficient, and maintainable Kotlin applications with coroutines, null safety, and DSL builders.
 origin: ECC
 metadata:
+  source: affaan-m/everything-claude-code
   summary: Kotlin 관용 패턴·컨벤션 가이드
   routing:
     visibility: contextual

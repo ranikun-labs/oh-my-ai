@@ -1,34 +1,79 @@
 # 제3자 구성 요소 고지 (THIRD_PARTY_NOTICES)
 
-이 파일은 oh-my-ai 레포의 `skills/` 아래 외부 출처 스킬 중 **MIT 라이선스가 저장소 근거로 확인된** 스킬의 출처, 라이선스, 저작권 고지를 정리한다.
+이 파일은 oh-my-ai 레포의 `skills/` 아래 외부 출처 스킬 17개의 출처, 라이선스, 저작권 고지를 정리한다.
 
 ## 확인 기준
 
-- 라이선스: 각 `SKILL.md` frontmatter의 `license: MIT` 필드
-- 출처: `metadata.source` (없던 경우 `metadata.author` 또는 `metadata.homepage` 근거로 채움)
-- 저작권 문구: 저장소 안에 원문 저작권 고지가 없다. 아래 표의 "저작권 고지"는 `metadata.author` 값만 기재한 것이며, 업스트림 원문 고지가 확보되면 교체해야 한다.
+- 라이선스: 업스트림 저장소의 LICENSE 원문 (조사일 2026-12-11, 업스트림별 raw LICENSE 파일 확인)
+- 출처: 각 `SKILL.md` frontmatter의 `metadata.source`
+- 저작권 문구: 업스트림 LICENSE 원문에 적힌 문구를 그대로 옮겼다. 원문에 저작권자 이름이 없으면 이름을 덧붙이지 않았다.
+- ECC 파생 스킬 중 6개는 업스트림에서 `origin` 을 직접 확인하지 않았고, 레포의 `origin: ECC` 표기를 근거로 기록했다.
 
-## 확인된 스킬 (MIT)
+## 업스트림별 고지
 
-| 스킬 경로 | 업스트림 출처 | 라이선스 | 저작권 고지 |
-| --- | --- | --- | --- |
-| `skills/golang-dependency-injection/` | `samber/cc-skills-golang` | MIT | 원문 미확보 (metadata.author: samber) |
-| `skills/golang-error-handling/` | `samber/cc-skills-golang` | MIT | 원문 미확보 (metadata.author: samber) |
-| `skills/golang-grpc/` | `samber/cc-skills-golang` | MIT | 원문 미확보 (metadata.author: samber) |
-| `skills/postgres/` | `planetscale` | MIT | 원문 미확보 (metadata.author: planetscale) |
-| `skills/redis-development/` | `redis` | MIT | 원문 미확보 (metadata.author: redis) |
-| `skills/legacy-modernizer/` | `https://github.com/Jeffallan` | MIT | 원문 미확보 (metadata.author: https://github.com/Jeffallan) |
+### 1. samber/cc-skills-golang (MIT)
 
-## 미확인 스킬 (고지 미추가)
+- 저장소: https://github.com/samber/cc-skills-golang
+- LICENSE: https://github.com/samber/cc-skills-golang/blob/HEAD/LICENSE
+- 저작권 고지: `Copyright (c) 2026 Samuel Berthe`
+- 해당 스킬:
+  - `skills/golang-dependency-injection/`
+  - `skills/golang-error-handling/`
+  - `skills/golang-grpc/`
 
-아래 스킬은 저장소 안에서 라이선스 근거를 찾지 못해 이 파일에 고지를 추가하지 않았다. 확인 전까지 재배포 판단을 보류한다.
+### 2. affaan-m/everything-claude-code (MIT)
 
-- ECC 파생 (`origin: ECC` 표기만 있음, 라이선스 근거 없음): `jpa-patterns`, `kotlin-coroutines-flows`, `kotlin-ktor-patterns`, `kotlin-patterns`, `kotlin-testing`, `springboot-patterns`, `springboot-security`, `springboot-tdd`, `springboot-verification`, `hipaa-compliance`
-- 출처 불명: `find-skills` (frontmatter에 license·origin 없음)
+- 저장소: https://github.com/affaan-m/everything-claude-code
+- LICENSE: https://github.com/affaan-m/everything-claude-code/blob/HEAD/LICENSE
+- 저작권 고지: `Copyright (c) 2026 Affaan Mustafa`
+- 해당 스킬:
+  - `skills/jpa-patterns/`
+  - `skills/kotlin-coroutines-flows/`
+  - `skills/kotlin-ktor-patterns/`
+  - `skills/kotlin-patterns/` (업스트림 origin 직접 확인)
+  - `skills/kotlin-testing/`
+  - `skills/springboot-patterns/` (업스트림 origin 직접 확인)
+  - `skills/springboot-security/`
+  - `skills/springboot-tdd/`
+  - `skills/springboot-verification/`
+  - `skills/hipaa-compliance/` (업스트림 origin 직접 확인, "direct-port adaptation" 표기)
+- 참고: `jpa-patterns`, `kotlin-patterns`, `springboot-patterns`, `hipaa-compliance` 4개는 업스트림에서 origin을 직접 확인했다. 나머지 6개는 레포의 `origin: ECC` 표기만 근거로 한다.
+
+### 3. planetscale/database-skills (MIT)
+
+- 저장소: https://github.com/planetscale/database-skills (경로 `skills/postgres`)
+- LICENSE: https://github.com/planetscale/database-skills/blob/HEAD/LICENSE
+- 저작권 고지: `Copyright (c) 2026 PlanetScale`
+- 해당 스킬:
+  - `skills/postgres/`
+
+### 4. redis/agent-skills (MIT)
+
+- 저장소: https://github.com/redis/agent-skills (경로 `plugins/redis-development`)
+- LICENSE: https://github.com/redis/agent-skills/blob/HEAD/LICENSE
+- 저작권 고지: `Copyright (c) 2026 Redis, Inc.`
+- 해당 스킬:
+  - `skills/redis-development/`
+
+### 5. Jeffallan/claude-skills (MIT)
+
+- 저장소: https://github.com/Jeffallan/claude-skills (경로 `plugin/skills/legacy-modernizer`)
+- LICENSE: https://github.com/Jeffallan/claude-skills/blob/HEAD/LICENSE
+- 저작권 고지: `Copyright (c) 2025` (원문에 저작권자 이름 없음)
+- 해당 스킬:
+  - `skills/legacy-modernizer/`
+
+### 6. vercel-labs/skills (MIT)
+
+- 저장소: https://github.com/vercel-labs/skills (경로 `skills/find-skills`)
+- LICENSE: https://github.com/vercel-labs/skills/blob/HEAD/LICENSE
+- 저작권 고지: `Copyright (c) 2026 Vercel, Inc.`
+- 해당 스킬:
+  - `skills/find-skills/`
 
 ## MIT License 원문
 
-아래 라이선스 본문은 위 "확인된 스킬" 전체에 공통으로 적용된다. 각 스킬의 저작권 고지는 위 표를 따른다.
+아래 라이선스 본문은 위 모든 업스트림에 공통으로 적용된다. 각 스킬의 저작권 고지는 위 업스트림별 항목을 따른다.
 
 ```
 MIT License

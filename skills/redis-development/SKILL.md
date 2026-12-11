@@ -4,7 +4,7 @@ description: Redis performance optimization and best practices. Use this skill w
 license: MIT
 metadata:
   author: redis
-  source: redis
+  source: redis/agent-skills
   version: "1.0.0"
   summary: Redis 데이터 구조·성능 최적화 가이드
   routing:
