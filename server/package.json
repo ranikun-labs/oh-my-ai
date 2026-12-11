@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node src/http.mjs",
-    "test": "node --test test/model-policy.test.mjs test/tech-hive-check.test.mjs test/pilot-auth.test.mjs test/request-guard.test.mjs test/lambda.test.mjs test/knowledge-github.test.mjs test/knowledge-resolve.test.mjs test/deploy-package.test.mjs test/oauth-keys.test.mjs test/oauth-verify.test.mjs test/oauth-provider.test.mjs test/oauth-harden.test.mjs test/oauth-revoke-retry.test.mjs test/oauth-revoke-retry-scheduled.test.mjs test/knowledge-public-allowlist.test.mjs test/oauth-entry.test.mjs test/oauth-live.test.mjs test/oauth-p1.test.mjs test/oauth-lane-c-infra.test.mjs test/oauth-bind.test.mjs test/oauth-lane-c-judge.test.mjs"
+    "test": "node --test test/model-policy.test.mjs test/tech-hive-check.test.mjs test/pilot-auth.test.mjs test/request-guard.test.mjs test/lambda.test.mjs test/knowledge-github.test.mjs test/knowledge-resolve.test.mjs test/deploy-package.test.mjs test/oauth-keys.test.mjs test/oauth-verify.test.mjs test/oauth-provider.test.mjs test/oauth-harden.test.mjs test/oauth-revoke-retry.test.mjs test/oauth-revoke-retry-scheduled.test.mjs test/knowledge-public-allowlist.test.mjs test/oauth-entry.test.mjs test/oauth-live.test.mjs test/oauth-p1.test.mjs test/oauth-lane-c-infra.test.mjs test/oauth-bind.test.mjs test/oauth-lane-c-judge.test.mjs test/oauth-handoff.test.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "3.1188.0",
