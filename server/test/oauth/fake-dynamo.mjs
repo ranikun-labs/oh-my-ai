@@ -32,7 +32,8 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
   function evalCondition(expr, item, names, values = {}) {
     if (!expr) return true;
     return expr.split(/\s+AND\s+/).every((part) => {
-      // OR 한 쌍은 각 항을 다시 평가해 하나라도 참이면 참이다(괄호 없는 단순 OR만 지원).
+      // 바깥 괄호는 벗겨서 다시 평가한다. OR 한 쌍은 각 항을 다시 평가해 하나라도 참이면 참이다.
+      if (part.startsWith("(") && part.endsWith(")")) return evalCondition(part.slice(1, -1), item, names, values);
       if (/\s+OR\s+/.test(part)) return part.split(/\s+OR\s+/).some((sub) => evalCondition(sub, item, names, values));
       const m = part.match(/^(attribute_exists|attribute_not_exists)\((#\w+)\)$/);
       if (m) {
