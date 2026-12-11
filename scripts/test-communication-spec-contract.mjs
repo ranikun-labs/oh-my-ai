@@ -334,9 +334,22 @@ for (const [label, phrase] of [
   assert.ok(s621.includes("같은 전달 ID의 재수신·재실행을 막는 규칙이다. 승인된 업무 범위를 한 번 쓰면 소진시키는 규칙이 아니다"), "single-use unit must be defined");
   assert.ok(spec.includes("같은 전달 ID를 다시 받거나 이미 처리한 것보다 옛 전달 ID가 늦게 도착하면 무시한다"), "replayed relay ID must stay blocked");
   // 수신 결과 4종과 미확인 사유 4종, 재승인 사유 아님
-  for (const phrase of ["수락", "거부(승인 부족)", "미확인(검증 실패)", "실행 불가", "`sender_unverified`", "`format_incomplete`", "`expired`", "`replay`", "재승인을 요청하는 사유가 아니다", "`[수신] <Jira 키> 수락|거부|미확인(<사유>)|실행 불가`"])
+  for (const phrase of ["수락", "거부(승인 부족)", "미확인(검증 실패)", "실행 불가", "`sender_unverified`", "`format_incomplete`", "`expired`", "`replay`", "재승인을 요청하는 사유가 아니다"])
     assert.ok(s63.includes(phrase), `§6.3 receipt outcome must keep: ${phrase}`);
   assert.ok(s65.includes("전달 실패는 승인 부족이 아니다"), "§6.5 must separate delivery failure from missing approval");
+  // RPL-466 외부 검수 보강: 고비용 전환 제외, 만료·재사용 분리, 같은 범위 정의, 수신 줄 단일 형식
+  for (const phrase of [
+    "고비용 모델·높은 추론 강도 전환은 위임에서 제외한다",
+    "위임으로도 승인 전달로도 만들 수 없다",
+    "같은 Jira 키, 같은 Repo, 같은 Writer, 같은 작업 종류",
+    "하나라도 다르면 같은 범위가 아니며 새 Owner 승인이 필요하다",
+    "만료·재사용은 따로 적용한다",
+    "전달 ID·만료 시각이 없다",
+    "위임 상태를 승인 전달의 만료 연장·재사용 근거로 쓰지 않고",
+  ]) assert.ok(s621.includes(phrase), `§6.2.1 must keep: ${phrase}`);
+  assert.ok(!s621.includes("고비용 모델 전환 등)은 6.1 승인 전달"), "model escalation must not be relayable");
+  assert.ok(s63.includes("`[수신] <식별자> 수락|거부|미확인(<사유>)|실행 불가`"), "§6.3 must define one receipt format");
+  assert.ok(s63.includes("`<식별자>`는 승인 전달(6.1)이면 `<전달 ID>`, 일반 개발 위임(6.2.1)이면 `<Jira 키>`다"), "receipt identifier must map to both paths");
   // 정본 참조: 사본 대신 링크, 상호참조
   const wa = read("skills/work-assignment/SKILL.md");
   assert.ok(wa.includes("정본 `docs/harness/communication-spec.md` §6.2를 따른다"), "work-assignment must defer the forbidden list to the spec");
