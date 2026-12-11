@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_POLICY_PATH, EVIDENCE_PATH, checkReceipt, loadBranchPolicy, loadReviewPolicy, sha256Hex, verifyReviewReceipt } from "./lib/review-receipt.mjs";
+import { execFileSync } from "node:child_process";
+import { DEFAULT_POLICY_PATH, EVIDENCE_PATH, checkReceipt, loadBranchPolicy, loadReviewPolicy, sha256Hex, verifyReviewReceipt, writeReviewReceipt, receiptRoot, buildCheckContext } from "./lib/review-receipt.mjs";
 import { parseCliArgs, runRecord } from "./review-receipt.mjs";
 
 const policy = loadReviewPolicy(DEFAULT_POLICY_PATH);
@@ -135,5 +136,78 @@ t("CLI: 외부 검수의 모델·강도 옵션, 누락된 필수 옵션, high �
   const internal = ["record", "--repo", REPO, "--pr", "1", "--sha", SHA, "--verdict", "MERGE_READY", "--grade", "low", "--reviewer-model", "opus", "--reviewer-effort", "low", "--round", "1", "--blocker", "0", "--major", "0", "--minor", "0", "--owner-confirmation", "x"];
   assert.throws(() => parseCliArgs(internal), /external 일 때만/);
 });
+
+// ---- 외부 Delta(RPL-511 보완): 임시 git 저장소 A → B(docs/context) → C(경계 파일), 별도 가지 D ----
+{
+  const repoDir = path.join(tmp, "delta-repo");
+  fs.mkdirSync(repoDir, { recursive: true });
+  const git = (...a) => execFileSync("git", ["-C", repoDir, "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const commit = (rel, text) => { fs.mkdirSync(path.dirname(path.join(repoDir, rel)), { recursive: true }); fs.writeFileSync(path.join(repoDir, rel), text); git("add", "-A"); git("commit", "-q", "-m", rel); return git("rev-parse", "HEAD"); };
+  git("init", "-q");
+  const A = commit("docs/a.md", "a\n");
+  const B = commit("docs/context/b.md", "b\n");
+  const C = commit("scripts/lib/review-receipt.mjs", "// changed\n");
+  git("checkout", "-q", "-b", "other", A);
+  const D = commit("docs/context/d.md", "d\n");
+  const root = receiptRoot(env);
+  let pr = 100;
+  const full = (p, sha, o = {}) => writeReviewReceipt(ext({ pr: p, head_sha: sha, ...o }), { root });
+  const delta = (p, sha, base, o = {}) => writeReviewReceipt(ext({ pr: p, head_sha: sha, review_kind: "delta", base_sha: base, delta_grade: "low", ...o }), { root });
+  const v = (p, sha) => verifyReviewReceipt({ repo: REPO, pr: p, sha, env, root, cwd: repoDir, base: "dev", branchPolicy: bp });
+
+  t("외부 Delta 1. 이전 full(외부)이 있고 조상이며 경계 밖 변경이면 통과(경고 1회)", () => {
+    const p = ++pr; full(p, A); delta(p, B, A);
+    const r = v(p, B); assert.equal(r.ok, true, r.message); assert.ok(r.warning);
+  });
+  t("외부 Delta 1b. 이전 full 이 내부 영수증이어도 통과한다(외부 delta 는 내부 full 위에서 인정)", () => {
+    const p = ++pr;
+    full(p, A, { reviewer_provider: "claude", reviewer_model: "opus", reviewer_effort: "low", reviewer_effort_requested: "low", reviewer_id: "int-rev", external_reviewer: undefined, owner_confirmation: undefined, recorded_by: undefined, verdict_text: undefined, verdict_text_sha256: undefined, reviewer_effort_effective: "low", effort_evidence: "runtime_observed" });
+    delta(p, B, A);
+    // 환경의 비공개 모델 정책과 무관하게 공개 legacy 기준으로 판정한다(privatePolicy=null).
+    const rcpt = JSON.parse(fs.readFileSync(path.join(root, "ranikun-labs", "fake-repo", `pr-${p}.json`), "utf8"));
+    const ctx = buildCheckContext(rcpt, { root, cwd: repoDir });
+    const r = checkReceipt(rcpt, { repo: REPO, pr: p, sha: B }, policy, null, ctx, { base: "dev", repo: REPO, branchPolicy: bp });
+    assert.equal(r.ok, true, r.message);
+  });
+  t("외부 Delta 2. 이전 full 영수증이 없으면 거부", () => {
+    const p = ++pr; delta(p, B, A);
+    assert.equal(v(p, B).ok, false);
+  });
+  t("외부 Delta 3. 이전 HEAD 가 조상이 아니면 거부", () => {
+    const p = ++pr; full(p, B); delta(p, D, B);
+    const r = v(p, D); assert.equal(r.ok, false); assert.match(r.message, /조상/);
+  });
+  t("외부 Delta 4. 이전 영수증 또는 Delta 에 BLOCKER·MAJOR 가 있으면 거부", () => {
+    let p = ++pr; full(p, A, { verdict: "CHANGES_REQUIRED", findings: { blocker: 1, major: 0, minor: 0 } }); delta(p, B, A);
+    assert.equal(v(p, B).ok, false);
+    p = ++pr; full(p, A); delta(p, B, A, { findings: { blocker: 0, major: 1, minor: 0 } });
+    assert.equal(v(p, B).ok, false);
+    p = ++pr; full(p, A, { findings: { blocker: 0, major: 1, minor: 0 } }); delta(p, B, A);
+    assert.equal(v(p, B).ok, false);
+  });
+  t("외부 Delta 5. 경계 파일이 바뀌면 기존 규칙 유지(delta 등급을 낮출 수 없고, PR 등급이면 통과)", () => {
+    let p = ++pr; full(p, A); delta(p, C, A, { delta_grade: "low" });
+    assert.equal(v(p, C).ok, false);
+    p = ++pr; full(p, A); delta(p, C, A, { delta_grade: "standard" });
+    assert.equal(v(p, C).ok, true);
+  });
+  t("외부 Delta 6. high 등급 Delta·high PR 의 delta 는 거부(STRICT 유지)", () => {
+    let p = ++pr; full(p, A, { grade: "high" }); delta(p, B, A, { grade: "high" });
+    assert.equal(v(p, B).ok, false);
+    p = ++pr; full(p, A); delta(p, B, A, { delta_grade: "high" });
+    assert.equal(v(p, B).ok, false);
+  });
+  t("외부 Delta 7. 기준 외부 full 의 원문이 변조되면 거부", () => {
+    const p = ++pr; full(p, A, { verdict_text: "조작" }); delta(p, B, A);
+    assert.equal(v(p, B).ok, false);
+  });
+  t("외부 Delta 8. CLI: --review-kind delta 로 외부 기록이 가능하다", () => {
+    const p = ++pr; full(p, A);
+    const o = parseCliArgs(argv(["--pr", String(p), "--sha", B, "--review-kind", "delta", "--base-sha", A, "--delta-grade", "low"]));
+    const rec = runRecord(o, { env, policyPath: DEFAULT_POLICY_PATH });
+    assert.ok(fs.existsSync(rec.file));
+    assert.equal(v(p, B).ok, true);
+  });
+}
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`${n} passed`);

@@ -399,8 +399,7 @@ export function receiptShapeProblem(r) {
     }
   }
   if (r.reviewer_provider === EXTERNAL_PROVIDER) {
-    // RPL-511: 외부 검수는 모델·강도를 관측하지 않았으므로 UNKNOWN 만 허용한다(지어낸 값 금지). full 만 인정한다.
-    if (r.review_kind === "delta") return "외부 검수 기록은 full 만 인정합니다(delta 불가)";
+    // RPL-511: 외부 검수는 모델·강도를 관측하지 않았으므로 UNKNOWN 만 허용한다(지어낸 값 금지). full 과 delta 모두 가능하다(delta 규칙은 deltaChecks 가 그대로 적용).
     if (r.reviewer_model !== EFFORT_UNKNOWN || r.reviewer_effort !== EFFORT_UNKNOWN) return "외부 검수 기록의 모델·강도는 UNKNOWN 이어야 합니다";
     if (r.reviewer_effort_effective !== EFFORT_UNKNOWN || r.effort_evidence !== "requested_only") return "외부 검수 기록의 관측 강도는 UNKNOWN(requested_only)이어야 합니다";
     for (const k of ["external_reviewer", "owner_confirmation", "recorded_by", "verdict_text"]) {
@@ -500,7 +499,19 @@ export function buildCheckContext(receipt, { root, cwd }) {
     const latest = fulls[fulls.length - 1];
     if (latest && latest.head_sha === receipt.base_sha) changedPaths = changedPathsBetween(cwd, receipt.base_sha, receipt.head_sha);
   }
-  return { fulls, changedPaths, tailMatches };
+  // RPL-511: 외부 delta 는 기준 SHA 가 검수 HEAD 의 조상이어야 한다. true/false/null(확인 불가=거부).
+  let baseIsAncestor = null;
+  if (shapeOk && receipt.review_kind === "delta") baseIsAncestor = isAncestor(cwd, receipt.base_sha, receipt.head_sha);
+  return { fulls, changedPaths, tailMatches, baseIsAncestor };
+}
+export function isAncestor(cwd, base, head) {
+  if (!SHA_RE.test(base) || !SHA_RE.test(head)) return null;
+  try {
+    execFileSync("git", ["merge-base", "--is-ancestor", base, head], { cwd, stdio: "ignore", timeout: GIT_TIMEOUT_MS });
+    return true;
+  } catch (e) {
+    return e.status === 1 ? false : null;
+  }
 }
 
 // 검수자 한 명(provider·model·effort)이 주어진 등급을 판정할 수 있는지 본다. 판정 결과 { ok } 또는 { ok:false, reason, message }.
@@ -639,11 +650,26 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
   if (base.grade !== prGrade) {
     return fail(RECEIPT_REASON.insufficient, `기준 full 검수 기록 등급 ${base.grade}이 PR 최대 등급 ${prGrade}보다 낮습니다`);
   }
-  const cover = reviewerCovers(
-    { provider: base.reviewer_provider, model: base.reviewer_model, effort: effortFields(base).effective },
-    base.grade, policy, privatePolicy, opts,
-  );
+  // RPL-511: 기준 full 이 외부 영수증이면 외부 규칙(정책 허용 등급·원문 해시)으로 판정한다. 내부 기준은 기존 그대로다.
+  if (base.reviewer_provider === EXTERNAL_PROVIDER && sha256Hex(base.verdict_text ?? "") !== base.verdict_text_sha256) {
+    return fail(RECEIPT_REASON.rejected, "기준 외부 검수 판정 원문의 sha256 이 기록과 달라 변조로 보고 거부합니다");
+  }
+  const cover = base.reviewer_provider === EXTERNAL_PROVIDER
+    ? externalCover(base, base.grade, opts)
+    : reviewerCovers(
+      { provider: base.reviewer_provider, model: base.reviewer_model, effort: effortFields(base).effective },
+      base.grade, policy, privatePolicy, opts,
+    );
   if (!cover.ok) return fail(cover.reason, `기준 full 검수 기록 검수자가 현재 정책을 통과하지 않습니다: ${cover.message}`);
+  if (receipt.reviewer_provider === EXTERNAL_PROVIDER) {
+    // RPL-511: 외부 delta 는 기준 SHA 가 조상이고, 기준 full 에 미해결 BLOCKER·MAJOR·비MERGE_READY 가 없어야 한다(CHANGES_REQUIRED 기준을 외부 delta 로 닫을 수 없다).
+    if (ctx.baseIsAncestor !== true) {
+      return fail(RECEIPT_REASON.insufficient, "외부 delta 의 기준 SHA 가 검수 HEAD 의 조상임을 확인하지 못했습니다(조상 아님 또는 git 확인 불가, fail-closed)");
+    }
+    if (base.verdict !== REQUIRED_VERDICT || base.findings.blocker > 0 || base.findings.major > 0) {
+      return fail(RECEIPT_REASON.rejected, "외부 delta 는 미해결 BLOCKER·MAJOR 가 없는 MERGE_READY 기준 full 위에서만 인정합니다");
+    }
+  }
   const floorOk = (grade) => RANK(grade) >= RANK(prGrade);
   // N3: 기준에 미해결 지적(MERGE_READY 아님 또는 BLOCKER·MAJOR>0)이 있으면 delta 로 등급을 낮출 수 없다.
   const baseClean = base.verdict === "MERGE_READY" && base.findings.blocker === 0 && base.findings.major === 0;
@@ -669,7 +695,8 @@ function externalCover(receipt, grade, opts = {}) {
   const blocked = (message) => ({ ok: false, reason: RECEIPT_REASON.evidence, message: `${EVIDENCE_TAG}: ${message}` });
   const bp = opts.branchPolicy ?? loadActiveBranchPolicy();
   const allowed = bp?.externalReview?.allowedGrades ?? [];
-  if (!allowed.includes(grade)) {
+  // delta 는 PR 등급(receipt.grade)도 허용 목록 안이어야 한다(high PR 의 외부 delta 를 low 로 낮춰 통과시키지 않는다).
+  if (!allowed.includes(grade) || !allowed.includes(receipt.grade)) {
     return blocked(`외부 검수는 정책(external_review.allowed_grades: ${allowed.join("·") || "없음"})이 허용한 등급에서만 인정됩니다(검수 등급 ${grade}). 관측 가능한 독립 검수가 필요합니다`);
   }
   if (!unknownEffortAllowedFor(opts.repo, opts.base, grade, bp)) {
@@ -725,6 +752,7 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
       grade, policy, privatePolicy, opts,
     );
   if (!cover.ok) return cover;
+  if (isDelta && !ctx) return fail(RECEIPT_REASON.insufficient, "delta 검수는 PR 이력 맥락(ctx) 없이 판정할 수 없습니다(fail-closed)");
   if (isDelta) {
     const d = deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts);
     if (!d.ok) return d;
