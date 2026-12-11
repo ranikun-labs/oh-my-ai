@@ -14,8 +14,13 @@
 import { errors } from "oidc-provider";
 import { isLoadedProviderKeys } from "./keys.mjs";
 import { judgeAccount } from "./account-policy.mjs";
+import { StorageUnavailableError } from "./dynamo-adapter.mjs";
 
-// 계정 판정이 "이 계정으로는 발급·갱신하지 않는다"로 보는 사유(이때 grant는 남기고 발급만 거부한다).
+// 계정 판정이 "이 계정으로는 발급·갱신하지 않는다"로 보는 사유. 이 사유면 findAccount는 undefined를 돌려 발급을 거부한다.
+// 그 밖의 거부(유휴·절대 수명, 차단 시각)는 grant를 폐기하고 invalid_grant를 던진다. 읽기 실패는 StorageUnavailableError(503)다.
+// AS 세션 절대 수명(계약 §10.2 O-12): 로그인(loginTs) 시각부터 8시간. 갱신(rolling)으로 연장되지 않는다.
+export const SESSION_ABSOLUTE_SECONDS = 8 * 60 * 60;
+
 const ACCOUNT_DENIAL_REASONS = new Set(["account_not_active", "dev_ai_access_not_granted"]);
 
 export const MCP_SCOPE = "mcp:read";
@@ -111,7 +116,13 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
     //   - 계정이 ACTIVE가 아니면 거부한다. source가 있으면 grant도 폐기한다.
     findAccount: async (ctx, accountId, source) => {
       // 계정 상태 판정은 account-policy.mjs 한 곳에 둔다(verifier·refresh·code 교환 공통).
-      const status = await accountStore.getAccountStatus(accountId);
+      // 계정 읽기 실패는 어떤 저장소 구현이든 503으로 닫는다(없음으로 보지 않는다).
+      let status;
+      try {
+        status = await accountStore.getAccountStatus(accountId);
+      } catch (err) {
+        throw new StorageUnavailableError(err);
+      }
       const t = now();
       if (source !== undefined && source !== null) {
         const issued = source.iiat ?? source.iat;
@@ -125,8 +136,9 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
           throw new errors.InvalidGrant({ detail: "토큰 수명 또는 차단 이전 발급 검사에 걸렸다" });
         }
       } else {
-        // /auth 세션 재사용: 로그인 시각을 차단 시각과 비교한다.
+        // /auth 세션 재사용: 생성(로그인) 시각이 8시간을 넘었으면 거부하고, 차단 시각과 비교한다.
         const loginTs = ctx?.oidc?.session?.loginTs;
+        if (typeof loginTs !== "number" || t - loginTs > SESSION_ABSOLUTE_SECONDS) return undefined;
         if (!judgeAccount(status, { at: loginTs }).ok) return undefined;
       }
       return { accountId, claims: async () => ({}) };
@@ -157,7 +169,12 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
       AuthorizationCode: 60,
       RefreshToken: refreshTokenTTL,
       Grant: grantTTL,
-      Session: DAY,
+      // rolling TTL이므로 남은 절대 수명만 돌려준다(최대 DAY). loginTs가 없으면 1초(fail-closed).
+      Session: (ctx) => {
+        const loginTs = ctx?.oidc?.session?.loginTs;
+        if (typeof loginTs !== "number") return 1;
+        return Math.max(1, Math.min(DAY, loginTs + SESSION_ABSOLUTE_SECONDS - now()));
+      },
       Interaction: 3600,
     },
     rotateRefreshToken: () => true,
