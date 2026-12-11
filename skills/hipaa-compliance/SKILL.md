@@ -10,7 +10,7 @@ version: "1.0.0"
 Use this as the HIPAA-specific entrypoint when a task is clearly about US healthcare compliance. This skill intentionally stays thin and canonical:
 
 - `healthcare-phi-compliance` remains the primary implementation skill for PHI/PII handling, data classification, audit logging, encryption, and leak prevention.
-- `healthcare-reviewer` remains the specialized reviewer when code, architecture, or product behavior needs a healthcare-aware second pass.
+- `healthcare-reviewer` (이 저장소에 없음) remains the specialized reviewer when code, architecture, or product behavior needs a healthcare-aware second pass.
 - `security-review` still applies for general auth, input-handling, secrets, API, and deployment hardening.
 
 ## When to Use
@@ -31,7 +31,7 @@ Treat HIPAA as an overlay on top of the broader healthcare privacy skill:
    - Does a vendor or model provider require a BAA before touching the data?
    - Is access limited to the minimum necessary scope?
    - Are read/write/export events auditable?
-3. Escalate to `healthcare-reviewer` if the task affects patient safety, clinical workflows, or regulated production architecture.
+3. Escalate to `healthcare-reviewer` (이 저장소에 없음) if the task affects patient safety, clinical workflows, or regulated production architecture.
 
 ## HIPAA-Specific Guardrails
 
@@ -55,7 +55,7 @@ Response pattern:
 - Activate `hipaa-compliance`
 - Use `healthcare-phi-compliance` to review PHI movement, logging, storage, and prompt boundaries
 - Verify whether the summarization provider is covered by a BAA before any PHI is sent
-- Escalate to `healthcare-reviewer` if the summaries influence clinical decisions
+- Escalate to `healthcare-reviewer` (이 저장소에 없음) if the summaries influence clinical decisions
 
 ### Example 2: Vendor/tooling decision
 
@@ -72,7 +72,7 @@ Response pattern:
 ## Related Skills
 
 - `healthcare-phi-compliance`
-- `healthcare-reviewer`
+- `healthcare-reviewer` (이 저장소에 없음)
 - `healthcare-emr-patterns`
-- `healthcare-eval-harness`
+- `healthcare-eval-harness` (이 저장소에 없음)
 - `security-review`
