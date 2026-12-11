@@ -823,8 +823,8 @@ RPL-499 호환 PR은 dev·main을 CI·보호·자율 병합 경로에 미리 추
 
 - 기본 브랜치 변경(GitHub 설정)과 ruleset 조정은 Owner가 한다. AI는 저장소 설정을 바꾸지 않는다.
 - 열린 PR의 base를 `master`에서 `dev`로 옮긴 뒤 병합 순서를 확인한다.
-- 설치·업데이트 기준을 `dev`로 바꾼다: `scripts/lib/oh-my-ai-facade.mjs`의 `DEFAULT_BRANCH`와 `update` 기본 ref(`origin/master`), `scripts/lib/session-start-auto-update.mjs`의 fast-forward 기준(`origin/master`).
-- 설치 안내 URL을 `dev`로 바꾼다: `skills/dev-main-flow/SKILL.md`의 `blob/master` 링크와 README 설치 가이드의 raw 링크.
+- 설치·업데이트 기준을 `main`으로 바꾼다: `scripts/lib/oh-my-ai-facade.mjs`의 `DEFAULT_BRANCH`와 `update` 기본 ref(`origin/master`), `scripts/lib/session-start-auto-update.mjs`의 fast-forward 기준(`origin/master`).
+- 설치 안내 URL을 `main`으로 바꾼다: `skills/dev-main-flow/SKILL.md`의 `blob/master` 링크와 README 설치 가이드의 raw 링크.
 - 검수 신뢰 기준을 바꾼다: `scripts/lib/review-receipt.mjs`의 `BASE_REF`(`origin/master`)는 정책 파일을 읽는 신뢰 출처다. 전환 전에는 master 정책이 정본이다. 보호 파일이므로 Owner 확인 후 바꾼다.
 - `baseline-all-tests.yml`의 `git branch --force master origin/master`는 fixture가 master를 찾는 동안 그대로 둔다. 전환 후 기본 ref 기반으로 바꾸되 master fallback을 남긴다.
 - `remote-harness-lambda-deploy.yml`의 `refs/heads/master` 조건과 `server/deploy/*`, lambda-pilot 환경은 배포 게이트다. Owner 결정 전까지 바꾸지 않는다.
