@@ -16,7 +16,7 @@ import { isLoadedProviderKeys } from "./keys.mjs";
 import { judgeAccount } from "./account-policy.mjs";
 
 // 계정 판정이 "이 계정으로는 발급·갱신하지 않는다"로 보는 사유(이때 grant는 남기고 발급만 거부한다).
-const ACCOUNT_DENIAL_REASONS = new Set(["account_not_active", "eligibility_revoked", "dev_ai_access_not_granted", "dev_ai_access_missing"]);
+const ACCOUNT_DENIAL_REASONS = new Set(["account_not_active", "dev_ai_access_not_granted"]);
 
 export const MCP_SCOPE = "mcp:read";
 export const ALLOWED_CLIENT_SCOPES = Object.freeze([MCP_SCOPE]);
@@ -78,7 +78,7 @@ const DAY = 24 * 60 * 60;
  * @param {{hasExplicitConsent: (args: {clientId: string, accountId: string, grantId: string}) => Promise<boolean>}} options.consent 명시 동의 저장소(주입)
  * @param {{accessTokenTTL?: number, refreshTokenTTL?: number, grantTTL?: number}} [options.lifetimes]
  */
-export function createProviderConfig({ clients, resourceId, keys, adapter, consent, accountStore, lifetimes = {}, now = () => Math.floor(Date.now() / 1000), requireDevAiAccess = false }) {
+export function createProviderConfig({ clients, resourceId, keys, adapter, consent, accountStore, lifetimes = {}, now = () => Math.floor(Date.now() / 1000) }) {
   if (!Array.isArray(clients) || clients.length === 0) throw new Error("클라이언트 등록이 없다");
   if (!Array.isArray(clients) || clients.length === 0) throw new Error("클라이언트 등록이 없다");
   const normalized = clients.map(normalizeClientMetadata);
@@ -116,7 +116,7 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
       if (source !== undefined && source !== null) {
         const issued = source.iiat ?? source.iat;
         const isRefresh = typeof source.iiat === "number";
-        const verdict = judgeAccount(status, { at: issued, requireDevAiAccess });
+        const verdict = judgeAccount(status, { at: issued });
         const idleExpired = isRefresh && typeof source.iat === "number" && t - source.iat > REFRESH_IDLE_SECONDS;
         const absoluteExpired = isRefresh && typeof source.iiat === "number" && t - source.iiat > REFRESH_ABSOLUTE_SECONDS;
         if (!verdict.ok || idleExpired || absoluteExpired) {
@@ -127,7 +127,7 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
       } else {
         // /auth 세션 재사용: 로그인 시각을 차단 시각과 비교한다.
         const loginTs = ctx?.oidc?.session?.loginTs;
-        if (!judgeAccount(status, { at: loginTs, requireDevAiAccess }).ok) return undefined;
+        if (!judgeAccount(status, { at: loginTs }).ok) return undefined;
       }
       return { accountId, claims: async () => ({}) };
     },

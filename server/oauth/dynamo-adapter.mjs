@@ -525,8 +525,8 @@ export function createDynamoReadStore({ client, commands, tableName, accountStat
       const res = await client.send(new commands.GetCommand({ TableName: table, Key: key, ConsistentRead: true }));
       return res?.Item;
     } catch (err) {
-      if (isThrottle(err?.name)) throw new StorageUnavailableError(err);
-      throw err;
+      // 계정·토큰·grant 읽기 실패는 모두 503으로 닫는다("없음"으로 보지 않는다). 행 없음은 호출자가 거부로 판정한다.
+      throw new StorageUnavailableError(err);
     }
   };
   return {

@@ -29,7 +29,6 @@ export async function createOAuthService(deps) {
   });
   const config = createProviderConfig({
     clients: deps.clients, resourceId: deps.resourceId, keys, adapter: adapterFor, consent: deps.consent, accountStore: readStore, now,
-    requireDevAiAccess: deps.requireDevAiAccess === true,
   });
   const provider = new Provider(deps.issuer, config);
   const providerCallback = provider.callback();
@@ -37,6 +36,6 @@ export async function createOAuthService(deps) {
     provider,
     // 요청마다 회전 범위를 연다(b). 서버 콜백은 반드시 이 함수를 거친다.
     callback: (req, res) => runInRotationScope(() => providerCallback(req, res)),
-    verifyAccess: createAccessVerifier({ store: readStore, resourceId: deps.resourceId, requiredScope: "mcp:read", now, requireDevAiAccess: deps.requireDevAiAccess === true }),
+    verifyAccess: createAccessVerifier({ store: readStore, resourceId: deps.resourceId, requiredScope: "mcp:read", now }),
   };
 }

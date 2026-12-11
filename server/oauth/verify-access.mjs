@@ -22,7 +22,7 @@ export const ACCOUNT_ACTIVE = ACCOUNT_ACTIVE_STATUS;
  * @param {() => number} [options.now] 서버 시계 (epoch 초)
  * @returns {(rawToken: string) => Promise<{ok: true, accountId: string, clientId: string, grantId: string, scope: string} | {ok: false, status: 401|503, reason: string}>}
  */
-export function createAccessVerifier({ store, resourceId, requiredScope, now = () => Math.floor(Date.now() / 1000), requireDevAiAccess = false }) {
+export function createAccessVerifier({ store, resourceId, requiredScope, now = () => Math.floor(Date.now() / 1000) }) {
   if (!store || typeof store.getAccessRecord !== "function" || typeof store.getGrant !== "function" || typeof store.getAccountStatus !== "function") {
     throw new Error("검증기 저장소 주입이 없다");
   }
@@ -73,7 +73,7 @@ export function createAccessVerifier({ store, resourceId, requiredScope, now = (
       return unavailable();
     }
     if (typeof rec.issuedAt !== "number") return deny("no_issued_at");
-    const verdict = judgeAccount(account, { at: rec.issuedAt, requireDevAiAccess });
+    const verdict = judgeAccount(account, { at: rec.issuedAt });
     if (!verdict.ok) return deny(verdict.reason); // 판정 규칙은 account-policy.mjs 한 곳에 있다
 
     // 검증된 accountId가 비어 있으면 사용자 격리를 할 수 없으므로 허용하지 않는다.
