@@ -84,8 +84,8 @@ describe("미지원 식과 함수는 조용히 넘기지 않고 던진다", () =
 describe("키 스키마 위반은 거부한다(DynamoDB ValidationException)", () => {
   test("Get: 키 누락, 키 외 속성, 틀린 속성 이름을 모두 거부한다", async () => {
     const ddb = createFakeDynamo();
-    ddb.rawPut("t", { pk: "p", v: 1 });
-    const get = (Key) => ddb.client.send(new commands.GetCommand({ TableName: "t", Key, ConsistentRead: true }));
+    ddb.rawPut("oauth-test-table", { pk: "p", v: 1 });
+    const get = (Key) => ddb.client.send(new commands.GetCommand({ TableName: "oauth-test-table", Key, ConsistentRead: true }));
     await assert.rejects(get({}), (e) => e.name === "ValidationException");
     await assert.rejects(get({ pk: "p", extra: 1 }), (e) => e.name === "ValidationException");
     await assert.rejects(get({ accountId: "p" }), (e) => e.name === "ValidationException");
@@ -93,49 +93,62 @@ describe("키 스키마 위반은 거부한다(DynamoDB ValidationException)", (
   });
   test("Update와 Delete: 키 스키마가 맞지 않으면 거부하고 아무것도 쓰지 않는다", async () => {
     const ddb = createFakeDynamo();
-    ddb.rawPut("t", { pk: "p", v: 1 });
-    await assert.rejects(ddb.client.send(new commands.UpdateCommand({ TableName: "t", Key: { pk: "p", x: 1 }, UpdateExpression: "SET #v = :v", ExpressionAttributeNames: { "#v": "v" }, ExpressionAttributeValues: { ":v": 2 } })), (e) => e.name === "ValidationException");
-    await assert.rejects(ddb.client.send(new commands.DeleteCommand({ TableName: "t", Key: { accountId: "p" } })), (e) => e.name === "ValidationException");
-    assert.equal(ddb.rawGet("t", { pk: "p" }).v, 1);
+    ddb.rawPut("oauth-test-table", { pk: "p", v: 1 });
+    await assert.rejects(ddb.client.send(new commands.UpdateCommand({ TableName: "oauth-test-table", Key: { pk: "p", x: 1 }, UpdateExpression: "SET #v = :v", ExpressionAttributeNames: { "#v": "v" }, ExpressionAttributeValues: { ":v": 2 } })), (e) => e.name === "ValidationException");
+    await assert.rejects(ddb.client.send(new commands.DeleteCommand({ TableName: "oauth-test-table", Key: { accountId: "p" } })), (e) => e.name === "ValidationException");
+    assert.equal(ddb.rawGet("oauth-test-table", { pk: "p" }).v, 1);
   });
   test("Put: 키 속성이 없는 Item을 거부한다", async () => {
     const ddb = createFakeDynamo();
-    await assert.rejects(ddb.client.send(new commands.PutCommand({ TableName: "t", Item: { v: 1 } })), (e) => e.name === "ValidationException");
+    await assert.rejects(ddb.client.send(new commands.PutCommand({ TableName: "oauth-test-table", Item: { v: 1 } })), (e) => e.name === "ValidationException");
   });
-  test("schemas로 선언한 테이블은 선언한 키만 받는다(accountId, nonceHash)", async () => {
-    const ddb = createFakeDynamo({ schemas: { status: ["accountId"], handoff: ["nonceHash"] } });
-    ddb.rawPut("status", { accountId: "a", accountStatus: "ACTIVE" });
-    ddb.rawPut("handoff", { nonceHash: "h", consentedAt: 1 });
-    assert.equal(ddb.rawGet("status", { accountId: "a" }).accountStatus, "ACTIVE");
-    assert.equal(ddb.rawGet("handoff", { nonceHash: "h" }).consentedAt, 1);
-    await assert.rejects(ddb.client.send(new commands.GetCommand({ TableName: "status", Key: { pk: "a" }, ConsistentRead: true })), (e) => e.name === "ValidationException");
-    await assert.rejects(ddb.client.send(new commands.GetCommand({ TableName: "handoff", Key: { pk: "h" }, ConsistentRead: true })), (e) => e.name === "ValidationException");
+  test("기본 표의 테이블은 표가 정한 키만 받는다(accountId, nonceHash)", async () => {
+    const ddb = createFakeDynamo();
+    ddb.rawPut("harden-status-table", { accountId: "a", accountStatus: "ACTIVE" });
+    ddb.rawPut("test-platform-identity-handoff", { nonceHash: "h", consentedAt: 1 });
+    assert.equal(ddb.rawGet("harden-status-table", { accountId: "a" }).accountStatus, "ACTIVE");
+    assert.equal(ddb.rawGet("test-platform-identity-handoff", { nonceHash: "h" }).consentedAt, 1);
+    await assert.rejects(ddb.client.send(new commands.GetCommand({ TableName: "harden-status-table", Key: { pk: "a" }, ConsistentRead: true })), (e) => e.name === "ValidationException");
+    await assert.rejects(ddb.client.send(new commands.GetCommand({ TableName: "test-platform-identity-handoff", Key: { pk: "h" }, ConsistentRead: true })), (e) => e.name === "ValidationException");
+  });
+});
+
+describe("기본 표에 없는 테이블은 추정하지 않고 실패한다", () => {
+  test("표에 없는 테이블에 Put하면 ResourceNotFoundException이다(첫 Put으로 키를 추정하지 않는다)", async () => {
+    const ddb = createFakeDynamo();
+    await assert.rejects(ddb.client.send(new commands.PutCommand({ TableName: "not-declared", Item: { pk: "p", v: 1 } })), (e) => e.name === "ResourceNotFoundException");
+    assert.equal(ddb.tableNames().includes("not-declared"), false);
+  });
+  test("schemas 옵션은 기본 표를 덮어쓴다", async () => {
+    const ddb = createFakeDynamo({ schemas: { "oauth-test-table": ["accountId"] } });
+    ddb.rawPut("oauth-test-table", { accountId: "a", v: 1 });
+    assert.equal(ddb.rawGet("oauth-test-table", { accountId: "a" }).v, 1);
   });
 });
 
 describe("갱신식과 ALL_NEW, 조건부 쓰기 동작은 그대로다", () => {
   test("ALL_NEW는 갱신 뒤 항목을 돌려준다", async () => {
     const ddb = createFakeDynamo();
-    ddb.rawPut("t", { pk: "p" });
-    const out = await ddb.client.send(new commands.UpdateCommand({ TableName: "t", Key: { pk: "p" }, UpdateExpression: "SET #v = :v", ExpressionAttributeNames: { "#v": "v" }, ExpressionAttributeValues: { ":v": 7 }, ReturnValues: "ALL_NEW" }));
+    ddb.rawPut("oauth-test-table", { pk: "p" });
+    const out = await ddb.client.send(new commands.UpdateCommand({ TableName: "oauth-test-table", Key: { pk: "p" }, UpdateExpression: "SET #v = :v", ExpressionAttributeNames: { "#v": "v" }, ExpressionAttributeValues: { ":v": 7 }, ReturnValues: "ALL_NEW" }));
     assert.equal(out.Attributes.v, 7);
   });
   test("if_not_exists는 기존 값을 덮지 않는다(ttl 연장 금지 규칙의 근거)", async () => {
     const ddb = createFakeDynamo();
-    ddb.rawPut("t", { pk: "p", ttl: 100 });
-    await ddb.client.send(new commands.UpdateCommand({ TableName: "t", Key: { pk: "p" }, UpdateExpression: "SET #t = if_not_exists(#t, :n)", ExpressionAttributeNames: { "#t": "ttl" }, ExpressionAttributeValues: { ":n": 999 } }));
-    assert.equal(ddb.rawGet("t", { pk: "p" }).ttl, 100);
+    ddb.rawPut("oauth-test-table", { pk: "p", ttl: 100 });
+    await ddb.client.send(new commands.UpdateCommand({ TableName: "oauth-test-table", Key: { pk: "p" }, UpdateExpression: "SET #t = if_not_exists(#t, :n)", ExpressionAttributeNames: { "#t": "ttl" }, ExpressionAttributeValues: { ":n": 999 } }));
+    assert.equal(ddb.rawGet("oauth-test-table", { pk: "p" }).ttl, 100);
   });
   test("조건이 거짓이면 ConditionalCheckFailed이고 아무것도 쓰지 않는다", async () => {
     const ddb = createFakeDynamo();
-    ddb.rawPut("t", { pk: "p", v: 1 });
-    await assert.rejects(ddb.client.send(new commands.UpdateCommand({ TableName: "t", Key: { pk: "p" }, UpdateExpression: "SET #v = :v", ConditionExpression: "#v > :lo", ExpressionAttributeNames: { "#v": "v" }, ExpressionAttributeValues: { ":v": 2, ":lo": 5 } })), (e) => e.name === "ConditionalCheckFailedException");
-    assert.equal(ddb.rawGet("t", { pk: "p" }).v, 1);
+    ddb.rawPut("oauth-test-table", { pk: "p", v: 1 });
+    await assert.rejects(ddb.client.send(new commands.UpdateCommand({ TableName: "oauth-test-table", Key: { pk: "p" }, UpdateExpression: "SET #v = :v", ConditionExpression: "#v > :lo", ExpressionAttributeNames: { "#v": "v" }, ExpressionAttributeValues: { ":v": 2, ":lo": 5 } })), (e) => e.name === "ConditionalCheckFailedException");
+    assert.equal(ddb.rawGet("oauth-test-table", { pk: "p" }).v, 1);
   });
   test("지원하지 않는 갱신식은 던진다", async () => {
     const ddb = createFakeDynamo();
-    ddb.rawPut("t", { pk: "p", v: 1 });
-    await assert.rejects(ddb.client.send(new commands.UpdateCommand({ TableName: "t", Key: { pk: "p" }, UpdateExpression: "ADD #v :v", ExpressionAttributeNames: { "#v": "v" }, ExpressionAttributeValues: { ":v": 1 } })), UnsupportedConditionError);
+    ddb.rawPut("oauth-test-table", { pk: "p", v: 1 });
+    await assert.rejects(ddb.client.send(new commands.UpdateCommand({ TableName: "oauth-test-table", Key: { pk: "p" }, UpdateExpression: "ADD #v :v", ExpressionAttributeNames: { "#v": "v" }, ExpressionAttributeValues: { ":v": 1 } })), UnsupportedConditionError);
   });
 });
 
