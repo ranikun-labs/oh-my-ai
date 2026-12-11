@@ -19,6 +19,14 @@ describe("B-1 bindSecret: 32바이트 난수, base64url 43자", () => {
   });
 });
 
+describe("B-1 known-answer: 고정 S·U의 바인딩 해시는 독립 계산값과 같다", () => {
+  test("S = 0x07 × 32바이트, U = uid-known → 고정 hex 상수", () => {
+    const S = Buffer.alloc(32, 7).toString("base64url");
+    assert.equal(S, "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc");
+    assert.equal(bindingHash(S, "uid-known"), "dbd05defd5cfcaed0efd919766d339f346036c62d4e9f253d6d6cc7883e0e28a");
+  });
+});
+
 describe("B-2 bindingHash: lowercase hex SHA-256(\"devai-bind-v1:\" + bindSecret + \":\" + interactionUid)", () => {
   test("공식과 정확히 같은 값이고 소문자 hex 64자다", () => {
     const secret = newBindSecret();
