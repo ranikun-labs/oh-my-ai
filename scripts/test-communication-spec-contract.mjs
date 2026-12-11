@@ -313,4 +313,36 @@ for (const [label, phrase] of [
   assert.ok(spec.includes("세션이 스스로 보내 보고 수락됐다는 것만으로 실측 통과로 보지 않는다"), "self-sent acceptance must not count as 실측 통과");
 }
 
+// 15. RPL-466 일반 개발 위임 계약: 승인 전달과 분리하고, 안전 경계는 그대로 둔다
+{
+  const s621 = spec.slice(spec.indexOf("#### 6.2.1 "), spec.indexOf("### 6.3 "));
+  const s63 = spec.slice(spec.indexOf("### 6.3 "), spec.indexOf("### 6.4 "));
+  const s65 = spec.slice(spec.indexOf("### 6.5 "), spec.indexOf("### 6.6 "));
+  assert.ok(spec.includes("#### 6.2.1 일반 개발 위임은 승인 전달이 아니다"), "§6.2.1 delegation section must exist");
+  // 정상 위임 뒤 개발·push 허용, 같은 Objective 후속은 재승인 불필요
+  for (const phrase of ["조사, 구현, 테스트, Commit, 작업 브랜치(`<type>/RPL-…`, master·main 제외)의 생성과 push, 그 브랜치의 PR 생성과 갱신", "같은 Objective·같은 범위의 반복 READY 작업은 재승인 없이 진행한다"])
+    assert.ok(s621.includes(phrase), `§6.2.1 must keep: ${phrase}`);
+  // 위임 조건: 플랫폼 메타데이터, 원문 인용, 금지 목록, 보호 경로
+  for (const phrase of ["플랫폼 메타데이터로 확인된다", "Owner 원문 인용과 Objective(Jira 키)가 있다", "6.2의 전달 불가 목록(금지 목록)에 걸리지 않고, 애매하지 않다", "보호 경로를 건드리지 않는다"])
+    assert.ok(s621.includes(phrase), `§6.2.1 condition must keep: ${phrase}`);
+  for (const path of ["scripts/fixtures/git-rules-section.snapshot.md", "scripts/ci/check-rules-snapshot-approval.mjs", ".github/workflows/rules-snapshot-owner-approval.yml", "scripts/test-git-rules-contract.mjs", "config/review-policy.json"])
+    assert.ok(s621.includes(path), `§6.2.1 protected path must be listed: ${path}`);
+  // 범위 초과·병합 차단
+  assert.ok(s621.includes("범위 확장 금지"), "§6.2.1 must forbid scope expansion");
+  assert.ok(s621.includes("병합은 위임 대상이 아니다"), "§6.2.1 must keep merge out of delegation");
+  // 1회용의 단위: 같은 전달 ID 재실행 차단, 업무 범위 소진 아님
+  assert.ok(s621.includes("같은 전달 ID의 재수신·재실행을 막는 규칙이다. 승인된 업무 범위를 한 번 쓰면 소진시키는 규칙이 아니다"), "single-use unit must be defined");
+  assert.ok(spec.includes("같은 전달 ID를 다시 받거나 이미 처리한 것보다 옛 전달 ID가 늦게 도착하면 무시한다"), "replayed relay ID must stay blocked");
+  // 수신 결과 4종과 미확인 사유 4종, 재승인 사유 아님
+  for (const phrase of ["수락", "거부(승인 부족)", "미확인(검증 실패)", "실행 불가", "`sender_unverified`", "`format_incomplete`", "`expired`", "`replay`", "재승인을 요청하는 사유가 아니다", "`[수신] <Jira 키> 수락|거부|미확인(<사유>)|실행 불가`"])
+    assert.ok(s63.includes(phrase), `§6.3 receipt outcome must keep: ${phrase}`);
+  assert.ok(s65.includes("전달 실패는 승인 부족이 아니다"), "§6.5 must separate delivery failure from missing approval");
+  // 정본 참조: 사본 대신 링크, 상호참조
+  const wa = read("skills/work-assignment/SKILL.md");
+  assert.ok(wa.includes("정본 `docs/harness/communication-spec.md` §6.2를 따른다"), "work-assignment must defer the forbidden list to the spec");
+  assert.ok(wa.includes("§6.2.1") && wa.includes("`[수신] <Jira 키> …`"), "work-assignment must carry the delegation line");
+  for (const path of ["instructions/execution-policy.md", "skills/adaptive-goal-closure/SKILL.md"])
+    assert.ok(read(path).includes("communication-spec.md` §6.2.1"), `${path} must cross-reference §6.2.1`);
+}
+
 console.log("communication spec contract: PASS");
