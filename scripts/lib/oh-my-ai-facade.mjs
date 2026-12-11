@@ -851,7 +851,9 @@ function policyLines(repoRoot, env) {
 export function safeHookGuarantee(repoRoot, env) {
   const dirs = dirsFor(env);
   const cliPath = path.join(dirs.localBin, ALIAS);
-  const cliState = entrypointState(repoRoot, cliPath);
+  // 훅 래퍼는 [ -x ] 로 판정하므로 링크 정상(ready)만으로는 부족하고 실행 비트까지 본다.
+  const linkState = entrypointState(repoRoot, cliPath);
+  const cliState = linkState === "ready" && !isExecutable(cliPath) ? "not-executable" : linkState;
   const cliReady = cliState === "ready";
   const hooks = hookReport(repoRoot, env);
   const claudeEvents = hookEvents(path.join(repoRoot, "claude", "settings.json"));
@@ -878,6 +880,15 @@ export function safeHookGuarantee(repoRoot, env) {
       ],
     },
   };
+}
+
+function isExecutable(file) {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function hookEvents(file) {
@@ -939,11 +950,12 @@ function cmdDoctor(repoRoot, env, args, { out, err }) {
   out("");
   out("=== 안전 훅 보장 (등록 ≠ 보장) ===");
   for (const line of safeHookLines(guarantee)) out(line);
-  // strict: CLI 부재는 훅 래퍼 무음 no-op 이므로 실패. codex 가드 부재는 경고만(기존 정책 유지).
-  const cliMissing = !guarantee.cli.ready;
-  const failed = (first.status !== 0) || (second.status !== 0) || (strict && cliMissing);
+  // strict: CLI가 ready가 아니면(absent·dangling·conflict·not-executable) 훅 래퍼가 무음 no-op 이므로 실패.
+  // codex 가드 부재는 경고만(기존 정책 유지).
+  const cliNotReady = !guarantee.cli.ready;
+  const failed = (first.status !== 0) || (second.status !== 0) || (strict && cliNotReady);
   out("");
-  out(`doctor exit: setup --doctor=${first.status}, --doctor-dev-main-flow=${second.status}${strict ? " (strict)" : ""}${strict && cliMissing ? ", safe-hook CLI missing" : ""}`);
+  out(`doctor exit: setup --doctor=${first.status}, --doctor-dev-main-flow=${second.status}${strict ? " (strict)" : ""}${strict && cliNotReady ? ", safe-hook CLI not ready" : ""}`);
   return failed ? 1 : 0;
 }
 

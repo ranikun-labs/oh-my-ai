@@ -34,7 +34,7 @@ ohmyai status                             # 설치 결과 확인 (또는 node sc
 |------|---------|-----------|
 | `ohmyai version` / `--version` | `VERSION` + git 짧은 SHA(+dirty) | 직접 |
 | `ohmyai status [--json]` | 한 화면 요약 (읽기 전용). OK/WARN/FAIL 집계 후 `doctor` 안내 | skill-discovery, merge-runtime-hooks, render-instructions(임시 복사본) |
-| `ohmyai doctor [--strict]` | 점검 결과 + 상태별 수정 안내 + 안전 훅 보장 절(RPL-214). `--strict`에서는 `oh-my-ai` CLI 부재를 실패로 본다 | `setup.sh --doctor`, `setup.sh --doctor-dev-main-flow` |
+| `ohmyai doctor [--strict]` | 점검 결과 + 상태별 수정 안내 + 안전 훅 보장 절(RPL-214). `--strict`에서는 `oh-my-ai` CLI가 실행 가능한 ready 상태가 아니면(absent·dangling·conflict·not-executable) 실패로 본다 | `setup.sh --doctor`, `setup.sh --doctor-dev-main-flow` |
 | `ohmyai install [--profile N] [--dev-main-flow [--with-handoff] [--with-record-sync] [--with-spec]] [--apply]` | 기본은 dry-run. `--apply` 해야 변경 | `setup.sh --install-shared` / `--install-profile` / `--install-dev-main-flow` |
 | `ohmyai update [--ref REF] [--apply]` | `git fetch` 후 기준 ref(기본 `origin/master`)와 비교 | git; `--apply` 시 render + doctor |
 | `ohmyai config list|get|set` | 사용자 설정 조회·저장 | 직접 (`config.json`) |

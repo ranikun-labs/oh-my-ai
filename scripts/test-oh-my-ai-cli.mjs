@@ -644,10 +644,25 @@ test("doctor: CLI absent -> safe hooks NOT guaranteed warning; strict fails with
   assert.match(r.stdout, /WARN CLI\(oh-my-ai\) absent: 훅 래퍼가 무음 no-op/);
   assert.match(r.stdout, /codex 안전 훅 +미보장/);
   assert.match(r.stdout, /PreToolUse·Stop 가드가 없습니다/);
-  assert.doesNotMatch(r.stdout, /safe-hook CLI missing/);
+  assert.doesNotMatch(r.stdout, /safe-hook CLI not ready/);
   const strict = cli(sb, ["doctor", "--strict"]);
-  assert.match(strict.stdout, /safe-hook CLI missing/);
+  assert.match(strict.stdout, /safe-hook CLI not ready/);
   assert.notEqual(strict.status, 0);
+});
+
+// RPL-214 MINOR-1: 링크는 있지만 실행 비트가 없으면 훅 래퍼([ -x ])는 CLI를 부르지 않는다. 미보장으로 나와야 한다.
+test("doctor: CLI link present but not executable -> safe hooks NOT guaranteed", () => {
+  const sb = makeFixture("doctor-safe-hook-noexec");
+  fs.mkdirSync(sb.bin, { recursive: true });
+  fs.symlinkSync(path.join(sb.clone, "scripts", "oh-my-ai.mjs"), path.join(sb.bin, "oh-my-ai"));
+  fs.chmodSync(path.join(sb.clone, "scripts", "oh-my-ai.mjs"), 0o644);
+  const r = cli(sb, ["doctor"]);
+  assert.match(r.stdout, /oh-my-ai CLI +not-executable/);
+  assert.match(r.stdout, /claude 안전 훅 미보장/);
+  assert.match(r.stdout, /WARN CLI\(oh-my-ai\) not-executable/);
+  assert.doesNotMatch(r.stdout, /oh-my-ai CLI +ready/);
+  const strict = cli(sb, ["doctor", "--strict"]);
+  assert.match(strict.stdout, /safe-hook CLI not ready/);
 });
 
 test("doctor: CLI present -> CLI ready line, no safe-hook CLI failure in strict", () => {
