@@ -663,6 +663,7 @@ test("doctor: CLI link present but not executable -> safe hooks NOT guaranteed",
   assert.doesNotMatch(r.stdout, /oh-my-ai CLI +ready/);
   const strict = cli(sb, ["doctor", "--strict"]);
   assert.match(strict.stdout, /safe-hook CLI not ready/);
+  assert.equal(strict.status, 1, `strict exit must be 1 for not-executable CLI:\n${strict.stdout}\n${strict.stderr}`);
 });
 
 test("doctor: CLI present -> CLI ready line, no safe-hook CLI failure in strict", () => {
@@ -673,7 +674,7 @@ test("doctor: CLI present -> CLI ready line, no safe-hook CLI failure in strict"
   assert.match(r.stdout, /oh-my-ai CLI +ready/);
   assert.doesNotMatch(r.stdout, /WARN CLI\(oh-my-ai\)/);
   const strict = cli(sb, ["doctor", "--strict"]);
-  assert.doesNotMatch(strict.stdout, /safe-hook CLI missing/);
+  assert.doesNotMatch(strict.stdout, /safe-hook CLI not ready/);
 });
 
 function coreOf(dir) {
