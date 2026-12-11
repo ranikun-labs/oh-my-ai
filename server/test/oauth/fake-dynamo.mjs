@@ -26,14 +26,22 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
   const keyOf = (Key) => JSON.stringify(Object.keys(Key).sort().map((k) => [k, Key[k]]));
   const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
 
-  function evalCondition(expr, item, names) {
+  // 지원: attribute_exists(#x), attribute_not_exists(#x), #x = :v (AND 로 잇는다). 그 밖은 던진다.
+  function evalCondition(expr, item, names, values = {}) {
     if (!expr) return true;
     return expr.split(/\s+AND\s+/).every((part) => {
       const m = part.match(/^(attribute_exists|attribute_not_exists)\((#\w+)\)$/);
-      if (!m) throw new Error(`fake-dynamo: 지원하지 않는 조건식 ${part}`);
-      const attr = names[m[2]];
-      const exists = item !== undefined && item[attr] !== undefined;
-      return m[1] === "attribute_exists" ? exists : !exists;
+      if (m) {
+        const attr = names[m[2]];
+        const exists = item !== undefined && item[attr] !== undefined;
+        return m[1] === "attribute_exists" ? exists : !exists;
+      }
+      const eq = part.match(/^(#\w+) = (:\w+)$/);
+      if (eq) {
+        const attr = names[eq[1]];
+        return item !== undefined && item[attr] !== undefined && item[attr] === values[eq[2]];
+      }
+      throw new Error(`fake-dynamo: 지원하지 않는 조건식 ${part}`);
     });
   }
 
@@ -53,10 +61,18 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
     if (setPart !== undefined && !setPart.startsWith("SET ")) throw new Error(`fake-dynamo: 지원하지 않는 갱신식 ${input.UpdateExpression}`);
     const next = { ...(clone(existing) ?? { ...input.Key }) };
     if (setPart !== undefined) {
-      for (const part of setPart.slice(4).split(",")) {
+      for (const part of setPart.slice(4).split(/,\s*(?![^()]*\))/)) {
         const a = part.trim().match(/^(#\w+) = (:\w+)$/);
-        if (!a) throw new Error(`fake-dynamo: 지원하지 않는 갱신식 ${part}`);
-        next[names[a[1]]] = input.ExpressionAttributeValues[a[2]];
+        if (a) {
+          next[names[a[1]]] = input.ExpressionAttributeValues[a[2]];
+          continue;
+        }
+        // "#x = if_not_exists(#x, :z) + :one" (버전 증가). 없으면 :z에서 시작한다.
+        const inc = part.trim().match(/^(#\w+) = if_not_exists\((#\w+), (:\w+)\) \+ (:\w+)$/);
+        if (!inc || inc[1] !== inc[2]) throw new Error(`fake-dynamo: 지원하지 않는 갱신식 ${part}`);
+        const cur = next[names[inc[1]]];
+        const base = cur === undefined ? input.ExpressionAttributeValues[inc[3]] : cur;
+        next[names[inc[1]]] = base + input.ExpressionAttributeValues[inc[4]];
       }
     }
     if (removePart !== undefined) {
@@ -86,7 +102,7 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
       if (command instanceof PutCommand) {
         const t = table(input.TableName);
         const k = keyOf({ pk: input.Item.pk });
-        if (input.ConditionExpression && !evalCondition(input.ConditionExpression, t.get(k)?.item, input.ExpressionAttributeNames ?? {})) {
+        if (input.ConditionExpression && !evalCondition(input.ConditionExpression, t.get(k)?.item, input.ExpressionAttributeNames ?? {}, input.ExpressionAttributeValues ?? {})) {
           throw conditionalFail("The conditional request failed");
         }
         stamp(t, k, input.Item);
@@ -97,16 +113,48 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
         const k = keyOf(input.Key);
         const existing = t.get(k)?.item;
         const names = input.ExpressionAttributeNames ?? {};
-        if (!evalCondition(input.ConditionExpression, existing, names)) throw conditionalFail("The conditional request failed");
+        if (!evalCondition(input.ConditionExpression, existing, names, input.ExpressionAttributeValues ?? {})) throw conditionalFail("The conditional request failed");
         stamp(t, k, applyUpdate(t, input, existing));
         return {};
       }
       if (command instanceof DeleteCommand) {
-        table(input.TableName).delete(keyOf(input.Key));
+        const dt = table(input.TableName);
+        const dk = keyOf(input.Key);
+        if (!evalCondition(input.ConditionExpression, dt.get(dk)?.item, input.ExpressionAttributeNames ?? {}, input.ExpressionAttributeValues ?? {})) {
+          throw conditionalFail("The conditional request failed");
+        }
+        dt.delete(dk);
         return {};
       }
       if (command instanceof QueryCommand) {
         if (input.ConsistentRead) throw new Error("fake-dynamo: GSI 질의는 ConsistentRead를 쓸 수 없다");
+        if (input.IndexName === "revoke-retry-index") {
+          // sparse GSI(PK retryPending, SK nextAt, KEYS_ONLY). 조건: "#rp = :p AND #nx <= :now". 페이지는 Limit·ExclusiveStartKey.
+          const m2 = input.KeyConditionExpression.match(/^(#\w+) = (:\w+) AND (#\w+) <= (:\w+)$/);
+          if (!m2) throw new Error(`fake-dynamo: 지원하지 않는 색인 질의식 ${input.KeyConditionExpression}`);
+          const names2 = input.ExpressionAttributeNames;
+          const values2 = input.ExpressionAttributeValues;
+          const pAttr = names2[m2[1]];
+          const pVal = values2[m2[2]];
+          const sAttr = names2[m2[3]];
+          const sMax = values2[m2[4]];
+          const visibleAt2 = Date.now() - gsiLagMs;
+          const keyOfRec = (rec) => ({ pk: rec.item.pk, retryPending: rec.item.retryPending, nextAt: rec.item.nextAt });
+          let rows = [...table(input.TableName).values()]
+            .filter((rec) => rec.writtenAt <= visibleAt2 && rec.item[pAttr] === pVal && typeof rec.item[sAttr] === "number" && rec.item[sAttr] <= sMax)
+            .map((rec) => ({ rec, k: keyOfRec(rec) }));
+          // 정렬: SK 오름차순, 같으면 pk 오름차순
+          rows.sort((a, b) => (a.k.nextAt - b.k.nextAt) || (a.k.pk < b.k.pk ? -1 : a.k.pk > b.k.pk ? 1 : 0));
+          if (input.ExclusiveStartKey) {
+            const s = input.ExclusiveStartKey;
+            rows = rows.filter((r) => (r.k.nextAt > s.nextAt) || (r.k.nextAt === s.nextAt && r.k.pk > s.pk));
+          }
+          const page = input.Limit ? rows.slice(0, input.Limit) : rows;
+          const more = input.Limit ? rows.length > input.Limit : false;
+          const out = { Items: page.map((r) => clone(r.k)) };
+          if (more && page.length > 0) out.LastEvaluatedKey = clone(page[page.length - 1].k);
+          return out;
+        }
         const m = input.KeyConditionExpression.match(/^(#\w+) = (:\w+)$/);
         if (!m) throw new Error(`fake-dynamo: 지원하지 않는 질의식 ${input.KeyConditionExpression}`);
         const attr = input.ExpressionAttributeNames[m[1]];
@@ -150,7 +198,7 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
           const t = table(spec.TableName);
           const key = op.Put ? keyOf({ pk: op.Put.Item.pk }) : keyOf(spec.Key);
           const existing = t.get(key)?.item;
-          const ok = evalCondition(spec.ConditionExpression, existing, spec.ExpressionAttributeNames ?? {});
+          const ok = evalCondition(spec.ConditionExpression, existing, spec.ExpressionAttributeNames ?? {}, spec.ExpressionAttributeValues ?? {});
           return ok ? { Code: "None" } : { Code: "ConditionalCheckFailed" };
         });
         if (reasons.some((r) => r.Code !== "None")) {

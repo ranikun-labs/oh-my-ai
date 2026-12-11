@@ -102,7 +102,7 @@ describe("RR-2: drainRevokeRetries 실행 함수", () => {
     await assert.rejects(() => grantAdapter(ddb).revokeGrantRecord(GID));
     ddb.client.hook = null;
     const summary = await drain(ddb, [GID]);
-    assert.deepEqual(summary, { examined: 1, done: 1, absent: 0, deferred: 0, failed: 0, stuck: 0, alarmFailed: 0 });
+    assert.deepEqual(summary, { examined: 1, done: 1, absent: 0, deferred: 0, failed: 0, stuck: 0, alarmFailed: 0, throttled: 0, raced: 0 });
     assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${GID}` })?.revoked, true);
     assert.equal(ddb.rawGet(TABLE, { pk: `AccessToken#${GID}-t0` }), undefined);
     assert.equal(ddb.rawGet(TABLE, { pk: `AccessToken#${GID}-t1` }), undefined);
@@ -118,7 +118,7 @@ describe("RR-2: drainRevokeRetries 실행 함수", () => {
     ddb.client.hook = null;
     await drain(ddb, [GID]);
     const again = await drain(ddb, [GID]);
-    assert.deepEqual(again, { examined: 1, done: 0, absent: 1, deferred: 0, failed: 0, stuck: 0, alarmFailed: 0 });
+    assert.deepEqual(again, { examined: 1, done: 0, absent: 1, deferred: 0, failed: 0, stuck: 0, alarmFailed: 0, throttled: 0, raced: 0 });
     assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${GID}` })?.revoked, true);
   });
 
@@ -150,7 +150,7 @@ describe("RR-2: drainRevokeRetries 실행 함수", () => {
     await drain(ddb, [GID]);
     ddb.client.hook = null;
     clock = 1000 + 59;
-    assert.deepEqual(await drain(ddb, [GID]), { examined: 1, done: 0, absent: 0, deferred: 1, failed: 0, stuck: 0, alarmFailed: 0 });
+    assert.deepEqual(await drain(ddb, [GID]), { examined: 1, done: 0, absent: 0, deferred: 1, failed: 0, stuck: 0, alarmFailed: 0, throttled: 0, raced: 0 });
     clock = 1000 + 60;
     assert.equal((await drain(ddb, [GID])).done, 1);
     assert.equal(ddb.rawGet(TABLE, { pk: markerPk(GID) }), undefined);

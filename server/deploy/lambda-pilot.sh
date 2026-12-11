@@ -329,6 +329,8 @@ resolve_knowledge_env() {
   BETA_MODE_VALUE="${OH_MY_AI_BETA_MODE:-}"
   if [ -z "$BETA_MODE_VALUE" ] && [ "$exists" = "1" ]; then BETA_MODE_VALUE="$(existing_var OH_MY_AI_BETA_MODE)"; fi
 
+  # 쉼표 뒤 공백은 정규화한다("a/b, c/d" → "a/b,c/d"). 그 밖의 공백은 아래 형식 검사에서 거부한다.
+  KNOW_ALLOWLIST="$(printf '%s' "$KNOW_ALLOWLIST" | sed -E 's/,[[:space:]]+/,/g')"
   if [ -n "$KNOW_ALLOWLIST" ]; then
     [[ "$KNOW_ALLOWLIST" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)*$ ]] \
       || die "OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST 형식이 올바르지 않습니다(owner/repo를 쉼표로 구분). 값은 출력하지 않았습니다."

@@ -1361,26 +1361,42 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(r.stopped_reason, "review_receipt_evidence_insufficient", r.message);
   n++; console.log("ok - RPL-495 (a1): master 대상 gate 등급 UNKNOWN 은 거부한다");
 
-  // (a2) 완화 목록은 저장소별 정책 파일이 정한다(RPL-499: oh-my-ai 에 dev 추가). 신뢰 기준(origin/master)의 내용에 기대지 않도록 정책 파일을 명시한다.
-  const policyFor = (repoList) => {
-    const p = JSON.parse(readFileSync(DEFAULT_POLICY_PATH, "utf8"));
-    p.integration_branches.repos[REPO] = repoList;
-    const file = join(stateHome, `policy-${repoList.join("-")}.json`);
-    writeFileSync(file, JSON.stringify(p));
-    return file;
-  };
-  const withPolicy = (base, policyPath) => verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, base, policyPath });
+  // (a2) oh-my-ai 의 dev 대상 허용은 신뢰 정책이 정한다(RPL-499). 정책을 명시 파일로 읽어(trust:"file") 원격 정책 내용에 기대지 않는다.
+  //      (1) master 만 주면 dev 대상 UNKNOWN 은 거부한다.
+  //      (2) dev 를 넣으면 dev 대상 low UNKNOWN 은 허용한다.
+  //      (3) main 은 정책에 넣어도 승격이라 거부한다.
+  //      (4) high·gate 는 정책과 무관하게 STRICT 라서 dev 대상이어도 거부한다.
+  const withBranchPolicy = (base, branchPolicy) => verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, base, branchPolicy });
+  // (1) master 만 주는 정책
   clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
-  r = withPolicy("dev", policyFor(["master"]));
-  assert.equal(r.ok, false, "정책에 dev 가 없으면 oh-my-ai 의 dev 대상 UNKNOWN 은 거부해야 한다");
+  const masterOnlyPolicy = join(stateHome, "rpl264-a2-master-only.json");
+  writeFileSync(masterOnlyPolicy, JSON.stringify({ version: 2, integration_branches: { default: ["dev"], repos: { [REPO]: ["master"] } } }));
+  r = withBranchPolicy("dev", RR.loadBranchPolicy(masterOnlyPolicy, { trust: "file" }));
+  assert.equal(r.ok, false, "정책이 master 만 주면 dev 대상 UNKNOWN 은 거부해야 한다");
   // RPL-495 후속: 통합 브랜치가 아닌 base 는 base 검사에서 먼저 막힌다(Owner 확인 대상 사유).
   assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message);
   assert.match(r.message, /Owner 확인 대상/);
-  r = withPolicy("dev", policyFor(["master", "dev"]));
+  // (2) dev 를 포함한 정책
+  const devPolicyFile = join(stateHome, "rpl499-a2-master-dev.json");
+  writeFileSync(devPolicyFile, JSON.stringify({ version: 2, integration_branches: { default: ["dev"], repos: { [REPO]: ["master", "dev"] } } }));
+  const devPolicy = RR.loadBranchPolicy(devPolicyFile, { trust: "file" });
+  clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
+  r = withBranchPolicy("dev", devPolicy);
   assert.equal(r.ok, true, `정책에 dev 가 있으면 oh-my-ai 의 dev 대상 low UNKNOWN 은 허용해야 한다: ${r.message}`);
-  r = withPolicy("main", policyFor(["master", "dev", "main"]));
+  // (3) main 을 정책에 넣어도 승격 대상은 거부한다
+  const mainPolicyFile = join(stateHome, "rpl499-a2-with-main.json");
+  writeFileSync(mainPolicyFile, JSON.stringify({ version: 2, integration_branches: { default: ["dev"], repos: { [REPO]: ["master", "dev", "main"] } } }));
+  clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
+  r = withBranchPolicy("main", RR.loadBranchPolicy(mainPolicyFile, { trust: "file" }));
   assert.equal(r.ok, false, "main 은 정책 파일에 넣어도 승격이라 UNKNOWN 을 거부해야 한다");
-  n++; console.log("ok - RPL-495 (a2): oh-my-ai 의 dev 는 정책 목록에 있을 때만 허용하고, main 은 정책이 넣어도 거부한다");
+  // (4) high·gate 는 dev 대상이어도 STRICT 로 거부한다
+  for (const grade of ["high", "gate"]) {
+    clearReceipts(); writeReviewReceipt(unknownLegacy({ grade }), { root: ROOT });
+    r = withBranchPolicy("dev", devPolicy);
+    assert.equal(r.ok, false, `dev 대상이라도 ${grade} 등급 UNKNOWN 은 STRICT 로 거부해야 한다`);
+    assert.equal(r.stopped_reason, "review_receipt_evidence_insufficient", r.message);
+  }
+  n++; console.log("ok - RPL-495 (a2)/RPL-499: 정책이 dev 를 줘야만 oh-my-ai 의 dev 대상 low UNKNOWN 을 허용하고, main 과 high·gate 는 거부한다");
 
   // (b) main(승격)·그 밖의 브랜치·base 를 알 수 없음이면 거부한다(fail-closed). 표 행: main + low + UNKNOWN 은 거부.
   for (const base of ["main", "release", undefined]) {
@@ -1566,7 +1582,8 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   // (3) 키가 없으면 기본값(경고 없음). 형식이 틀리면 기본값 + 경고. 빈 목록은 허용으로 바뀌지 않는다.
   const none = RR.loadBranchPolicy(policyWith("none", { integration_branches: undefined }));
   assert.deepEqual(none.integration.default, ["dev"]);
-  assert.deepEqual(none.integration.repos, { "ranikun-labs/oh-my-ai": ["master"] });
+  // RPL-264: 정책 파일이 없을 때의 기본값은 dev 를 포함한다(정책 파일 자체도 dev 를 쓴다). 신뢰 기준 실패는 아래 fail-safe 에서 master 만 남긴다.
+  assert.deepEqual(none.integration.repos, { "ranikun-labs/oh-my-ai": ["master", "dev"] });
   assert.equal(none.sources.integration, "default");
   assert.deepEqual(none.warnings, []);
   const bad = RR.loadBranchPolicy(policyWith("bad", { integration_branches: "dev" }));

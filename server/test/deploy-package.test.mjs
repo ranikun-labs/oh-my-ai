@@ -90,7 +90,10 @@ describe("GitHub 읽기 토큰 전달 (정적 검사, 값은 다루지 않는다
   const workflow = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "remote-harness-lambda-deploy.yml"), "utf8");
 
   test("스크립트가 OHMYAI_GITHUB_TOKEN을 함수 환경변수 갱신 파일에 넣는다", () => {
-    assert.match(script, /"OHMYAI_GITHUB_TOKEN":"%s"/);
+    // RPL-357: write_env_file은 선택 변수를 extra 문자열로 모은 뒤 env 파일 printf에 붙인다.
+    // 토큰 키·값 조립 줄과, 그 extra를 env 파일(\$ENV_FILE)에 쓰는 줄을 둘 다 확인한다.
+    assert.match(script, /extra="\$extra,\\"OHMYAI_GITHUB_TOKEN\\":\\"\$GITHUB_TOKEN_VALUE\\""/);
+    assert.match(script, /"\$extra" > "\$ENV_FILE"/);
     assert.match(script, /resolve_github_token "\$exists"/);
     assert.ok(script.indexOf("resolve_github_token") < script.indexOf("write_env_file \"$cur_host\""), "토큰 결정이 env 파일 쓰기보다 뒤에 있다");
   });

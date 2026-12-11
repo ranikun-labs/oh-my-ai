@@ -37,6 +37,21 @@ export const REVOKE_RETRY_CAP_SECONDS = 60 * 60;
 export const REVOKE_RETRY_TTL_SECONDS = 7 * DAY;
 // 이 시도 횟수에 닿으면 revoke_retry_stuck 경보를 한 번 남긴다(drain 옵션 stuckAttempts로 바꿀 수 있다).
 export const REVOKE_RETRY_STUCK_ATTEMPTS = 5;
+// 예약 발견용 sparse GSI(계약 §17.2.c.1). 표식에만 retryPending 을 둔다. 표식을 지우면 색인에서도 빠진다.
+export const REVOKE_RETRY_INDEX = "revoke-retry-index";
+export const REVOKE_RETRY_PENDING = "1";
+// 실행 예산(쓰기 속도·실행 시간) 초과. 실패로 세지 않고 호출자가 남은 후보를 다음 실행으로 미룬다.
+export class RunBudgetExceeded extends Error {
+  constructor(message = "실행 예산 초과") {
+    super(message);
+    this.name = "RunBudgetExceeded";
+  }
+}
+const WRITE_COMMAND_KEYS = ["PutCommand", "UpdateCommand", "DeleteCommand", "TransactWriteCommand"];
+// 쓰기 판별은 주입받은 명령 클래스와 instanceof 로 한다. 클래스 이름 문자열에는 기대지 않는다.
+const isWriteCommand = (commands, command) => WRITE_COMMAND_KEYS.some((k) => typeof commands?.[k] === "function" && command instanceof commands[k]);
+// 스로틀성 오류(어댑터가 StorageUnavailableError로 감싼 것 포함)인지 본다.
+const isThrottleLike = (err) => err instanceof StorageUnavailableError || isThrottle(err?.name) || isThrottle(err?.cause?.name);
 export const revokeRetryPk = (grantId) => `RevokeRetry#${grantId}`;
 export const HASHED_MODELS = Object.freeze(new Set(["AccessToken", "RefreshToken", "AuthorizationCode"]));
 export const KIND_BY_MODEL = Object.freeze({
@@ -155,8 +170,9 @@ async function withBoundedRetry(fn, retry) {
 }
 
 class DynamoAdapter {
-  constructor({ model, client, commands, tableName, now, clockSkewSeconds = DEFAULT_CLOCK_SKEW_SECONDS, retry = DEFAULT_RETRY }) {
+  constructor({ model, client, commands, tableName, now, clockSkewSeconds = DEFAULT_CLOCK_SKEW_SECONDS, retry = DEFAULT_RETRY, writeGate = null }) {
     this.model = model;
+    this.writeGate = writeGate; // 예약 실행의 쓰기 속도 게이트. 일반 요청 경로에서는 null이다.
     this.retry = { sleep: realSleep, random: Math.random, ...DEFAULT_RETRY, ...retry };
     this.clockSkewSeconds = clockSkewSeconds;
     this.client = client;
@@ -168,6 +184,7 @@ class DynamoAdapter {
 
   // 모든 저장소 명령은 여기를 지난다. 스로틀은 503용 오류로 바꾼다. 다른 오류는 그대로 던진다.
   async send(command) {
+    if (this.writeGate && isWriteCommand(this.c, command)) await this.writeGate();
     try {
       return await this.client.send(command);
     } catch (err) {
@@ -381,7 +398,8 @@ class DynamoAdapter {
   async markRevokeRetry(grantId, { revoked = false } = {}) {
     const t = this.now();
     const item = {
-      pk: revokeRetryPk(grantId), retryGrantId: grantId, createdAt: t, attempts: 0, nextAt: t,
+      pk: revokeRetryPk(grantId), retryGrantId: grantId, createdAt: t, attempts: 0, nextAt: t, retryPending: REVOKE_RETRY_PENDING,
+      ver: 1,
     };
     if (revoked) item.ttl = t + REVOKE_RETRY_TTL_SECONDS;
     try {
@@ -398,19 +416,23 @@ class DynamoAdapter {
     }
   }
 
-  // 이미 있는 표식의 TTL을 확정 상태에 맞춘다. 표식이 그 사이 사라졌다면 무시한다.
+  // 이미 있는 표식의 TTL을 확정 상태에 맞춘다. 확정이면 7일 갱신, 아니면 제거한다. 표식은 발견 상태(retryPending)를 유지한다.
+  // 표식이 그 사이 사라졌다면 무시한다.
   async setMarkerTtl(grantId, confirmed) {
     const pk = revokeRetryPk(grantId);
-    const cmd = confirmed
-      ? { UpdateExpression: "SET #ttl = :ttl", ExpressionAttributeValues: { ":ttl": this.now() + REVOKE_RETRY_TTL_SECONDS } }
-      : { UpdateExpression: "REMOVE #ttl" };
+    // 모든 표식 쓰기는 버전(ver)을 올린다. 예약 실행은 삭제 직전에 버전이 그대로인지 확인한다(M20-5).
+    const bump = "#ver = if_not_exists(#ver, :z) + :one";
+    const expr = confirmed ? `SET #ttl = :ttl, #rp = :p, ${bump}` : `SET #rp = :p, ${bump} REMOVE #ttl`;
+    const values = { ":p": REVOKE_RETRY_PENDING, ":z": 0, ":one": 1 };
+    if (confirmed) values[":ttl"] = this.now() + REVOKE_RETRY_TTL_SECONDS;
     try {
       await this.send(new this.c.UpdateCommand({
         TableName: this.tableName,
         Key: { pk },
+        UpdateExpression: expr,
         ConditionExpression: "attribute_exists(#pk)",
-        ExpressionAttributeNames: { "#pk": "pk", "#ttl": "ttl" },
-        ...cmd,
+        ExpressionAttributeNames: { "#pk": "pk", "#ttl": "ttl", "#rp": "retryPending", "#ver": "ver" },
+        ExpressionAttributeValues: values,
       }));
     } catch (err) {
       if (err?.name !== "ConditionalCheckFailedException") throw err;
@@ -583,6 +605,7 @@ export async function drainRevokeRetries({
   backoff = { baseSeconds: REVOKE_RETRY_BASE_SECONDS, capSeconds: REVOKE_RETRY_CAP_SECONDS },
   stuckAttempts = REVOKE_RETRY_STUCK_ATTEMPTS,
   log = (rec) => console.log(JSON.stringify(rec)),
+  writeGate = null,
 }) {
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   for (const name of ["GetCommand", "UpdateCommand", "DeleteCommand"]) {
@@ -597,9 +620,12 @@ export async function drainRevokeRetries({
   const adapter = new DynamoAdapter({
     model: "Grant", client, commands, tableName, now, clockSkewSeconds: 0,
     retry: { sleep: realSleep, random: Math.random, ...DEFAULT_RETRY, ...retry },
+    writeGate,
   });
   // stuck: 이번 drain에서 시도 횟수가 stuckAttempts 이상인 표식 수. 포기하지 않고 계속 처리 대상으로 둔다.
-  const summary = { examined: 0, done: 0, absent: 0, deferred: 0, failed: 0, stuck: 0, alarmFailed: 0 };
+  // throttled: 스로틀로 실패한 후보 수. 호출자(예약 실행)는 이 값이 나오면 남은 후보를 다음 실행으로 미룬다.
+  // raced: 삭제 직전에 표식이 바뀌어 지우지 않은 수. 다음 실행이 다시 판정한다.
+  const summary = { examined: 0, done: 0, absent: 0, deferred: 0, failed: 0, stuck: 0, alarmFailed: 0, throttled: 0, raced: 0 };
 
   for (const grantId of [...new Set(grantIds)].slice(0, limit)) {
     summary.examined += 1;
@@ -635,24 +661,47 @@ export async function drainRevokeRetries({
       }
       // 4) 토큰 정리(grantId-index 질의 후 삭제). 실패하면 던진다.
       await adapter.cleanupGrantTokens(grantId);
-      // 5) 표식 삭제.
-      await adapter.send(new commands.DeleteCommand({ TableName: tableName, Key: { pk } }));
-      summary.done += 1;
+      // 5) 표식 삭제. 처음 읽은 버전이 그대로일 때만 지운다.
+      //    그 사이 요청 경로가 표식을 갱신했다면 지우지 않고 다음 실행에 넘긴다(raced).
+      // 버전 비교만 쓴다. 같은 초 안의 쓰기도 버전이 올라 있으므로 놓치지 않는다. 버전이 없던 표식은 없음으로 확인한다.
+      const dNames = { "#pk": "pk", "#v": "ver" };
+      const dVals = {};
+      const dConds = ["attribute_exists(#pk)"];
+      if (Number.isInteger(marker.ver)) { dVals[":v"] = marker.ver; dConds.push("#v = :v"); } else { dConds.push("attribute_not_exists(#v)"); }
+      try {
+        await adapter.send(new commands.DeleteCommand({
+          TableName: tableName,
+          Key: { pk },
+          ConditionExpression: dConds.join(" AND "),
+          ExpressionAttributeNames: dNames,
+          ...(Object.keys(dVals).length > 0 ? { ExpressionAttributeValues: dVals } : {}),
+        }));
+        summary.done += 1;
+      } catch (e3) {
+        if (e3?.name !== "ConditionalCheckFailedException") throw e3;
+        summary.raced += 1;
+      }
     } catch (err) {
+      // 예산 초과는 실패가 아니다. 호출자가 다음 실행으로 미룬다. 표식은 건드리지 않은 상태로 남는다.
+      if (err instanceof RunBudgetExceeded) throw err;
       // 실패는 던지지 않고 센다. 표식에 시도 횟수·다음 시각·마지막 오류를 한 번의 조건부 갱신으로 남긴다.
       summary.failed += 1;
+      if (isThrottleLike(err)) summary.throttled += 1;
       const attempts = seenAttempts;
       const newAttempts = attempts + 1;
       const delay = Math.min(backoff.capSeconds, backoff.baseSeconds * 2 ** attempts);
       // TTL: 확정이면 갱신, 미확정이면 제거. 미확정 표식은 ttl로 사라지면 안 된다(계약 §17.2.c).
       const confirmed = revokeConfirmed || await grantRevokedOrAbsent(adapter, tableName, grantId);
-      const names = { "#a": "attempts", "#nx": "nextAt", "#le": "lastError", "#pk": "pk", "#ttl": "ttl" };
+      const names = { "#a": "attempts", "#nx": "nextAt", "#le": "lastError", "#pk": "pk", "#ttl": "ttl", "#rp": "retryPending", "#ver": "ver" };
       const values = {
         ":n": newAttempts,
         ":next": now() + delay,
         ":e": String(err?.cause?.name ?? err?.name ?? "unknown"),
+        ":p": REVOKE_RETRY_PENDING,
+        ":z": 0,
+        ":one": 1,
       };
-      let expr = "SET #a = :n, #nx = :next, #le = :e";
+      let expr = "SET #a = :n, #nx = :next, #le = :e, #rp = :p, #ver = if_not_exists(#ver, :z) + :one";
       if (confirmed) {
         values[":ttl"] = now() + REVOKE_RETRY_TTL_SECONDS;
         expr += ", #ttl = :ttl";
@@ -681,7 +730,8 @@ export async function drainRevokeRetries({
         let claimed = false;
         try {
           claimed = await claimStuckAlarm(adapter, tableName, pk, now());
-        } catch {
+        } catch (e) {
+          if (e instanceof RunBudgetExceeded) throw e;
           summary.alarmFailed += 1;
         }
         if (claimed) {

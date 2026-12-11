@@ -136,7 +136,7 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
 
 ## 공개 베타 설정 (knowledge_resolve 허용 목록, Beta 모드)
 
-- 두 값은 secret이 아니다. 저장소 Actions **변수**(Settings → Secrets and variables → Actions → Variables)로 준다. 값은 이 문서와 로그에 쓰지 않는다.
+- 두 값은 secret이 아니다. 저장소 Actions **변수**(Settings → Secrets and variables → Actions → Variables)로 준다. 값은 이 문서와 스크립트 출력에 쓰지 않는다. (Actions 실행 화면의 환경 변수 머리말에는 보인다.)
   - `OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST`: 공개로 읽을 `owner/repo` 목록, 쉼표로 구분.
   - `OH_MY_AI_BETA_MODE`: `1` 또는 `true`면 Beta 모드(`knowledge_resolve`만 노출). 그 밖의 켜진 값도 켠 것으로 본다.
 - 전달 경로: 워크플로 job `env`의 `vars.*` → `lambda-pilot.sh deploy`가 함수 환경변수로 넣는다. 배포마다 값을 다시 쓰므로, 실행 환경 값이 비면 함수에 이미 있는 값을 유지한다. 그래서 배포해도 설정이 사라지지 않는다.
@@ -144,3 +144,23 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
   - 의도한 빈 목록이면 로컬에서 `ALLOW_EMPTY_KNOWLEDGE_ALLOWLIST=1`을 주고 deploy를 실행한다. workflow에는 이 변수를 연결하지 않는다.
 - 형식 검사: 허용 목록은 `owner/repo` 쉼표 목록만 받고, Beta 값은 영숫자만 받는다. 어긋나면 AWS를 바꾸기 전에 중단하고 값을 출력하지 않는다.
 - 주의: 이 설정을 넣기 전에 허용 목록이 없는 함수를 재배포하면 중단한다. 먼저 `OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST` 변수를 설정한다.
+
+## RevokeRetry 예약 실행 (RPL-448 M-20, 계약 §17.2.c.1)
+
+- 코드: `server/oauth/scheduled-drain.mjs`. 예약 이벤트만 drain 분기로 간다. HTTP 형태 이벤트는 예약 필드가 있어도 도달하지 않는다.
+- Scheduler 입력 모양(고정): `{"source":"aws.scheduler","task":"revoke-retry-drain"}`
+- 주기: 15분(§17.5a). 실행당 상한 50건, 20초, 쓰기 10건/초.
+- 색인: `oauth-state` 의 sparse GSI `revoke-retry-index`(PK `retryPending` S = `"1"`, SK `nextAt` N, KEYS_ONLY). 인프라 생성은 CICD 세션 몫이다. 이 코드는 아직 Lambda 핸들러에 연결되지 않았다(NOT_RUN).
+- 구조화 로그(한 줄 JSON):
+  - `revoke_retry_run`: `processed`, `deferred`, `stuck`, `alarmFailed`, `done`, `absent`, `failed`, `throttled`, `candidates`, `pages`, `stoppedBy`
+  - `revoke_retry_stuck`: 시도 5회 이상, 표식당 1회. `grantIdHash`만 남긴다.
+- 경보 지표(제안):
+  - 주 경보: `revoke_retry_run` 로그의 `stuck > 0`. 실행마다 다시 계산되므로 경보 기록이나 해제가 실패해도 영구히 빠지지 않는다.
+  - 보조 지표: 로그 메트릭 필터 `revoke_retry_stuck` 발생 수(표식당 1회). 경보 기록이 실패하면 빠질 수 있어 보조로만 쓴다.
+  - Lambda `Errors` 알람, `Invocations` 0 알람(N시간 지속, N은 CICD에서 정한다).
+- 운영 전제:
+  - 쓰기 제한은 요청 건수 기준이며, 항목 1KB 이하를 가정한다. DEV에서 실측한다.
+  - 20초와 쓰기 제한은 실행 한 번 안에서만 지키는 상한이다. 여러 실행이 겹치면 합산은 넘을 수 있다.
+  - Lambda timeout은 20초보다 넉넉하게 잡는다(CICD에서 정한다).
+  - 예약 실행 경로의 비동기 재시도는 0회로 설정한다(CICD가 적용한다).
+- 인프라 적용 전 확인: `retryPending`이 없는 기존 표식이 0건인지 확인한다. 0건이 아니면 Owner 승인을 받아 일회성 변환을 한 뒤 색인을 적용한다.
