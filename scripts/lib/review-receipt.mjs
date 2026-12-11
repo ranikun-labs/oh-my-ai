@@ -406,6 +406,8 @@ export function receiptShapeProblem(r) {
       if (!nonEmptyString(r[k])) return `외부 검수 기록에 ${k} 가 없습니다`;
     }
     if (typeof r.verdict_text_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(r.verdict_text_sha256)) return "verdict_text_sha256 은 64자리 소문자 hex 여야 합니다";
+    if (!r.structured_summary || typeof r.structured_summary !== "object") return "외부 검수 기록에 structured_summary 가 없습니다";
+    if (typeof r.structured_summary_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(r.structured_summary_sha256)) return "structured_summary_sha256 은 64자리 소문자 hex 여야 합니다";
   }
   if (!Number.isInteger(r.round) || r.round < 1) return "round는 1 이상의 정수여야 합니다";
   if (!r.findings || typeof r.findings !== "object") return "findings 누락";
@@ -655,8 +657,9 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
     return fail(RECEIPT_REASON.rejected, "기준 외부 검수 판정 원문의 sha256 이 기록과 달라 변조로 보고 거부합니다");
   }
   if (base.reviewer_provider === EXTERNAL_PROVIDER) {
-    const tp = externalTextProblem(base, { base: opts.base });
+    const tp = externalSummaryProblem(base, { base: opts.base });
     if (tp) return fail(RECEIPT_REASON.rejected, `기준 외부 검수 ${tp}`);
+    if (!ownerReferencesSummary(base)) return fail(RECEIPT_REASON.rejected, "기준 외부 검수의 Owner 확인이 구조화 요약 해시를 가리키지 않습니다");
   }
   const cover = base.reviewer_provider === EXTERNAL_PROVIDER
     ? externalCover(base, base.grade, opts, policy)
@@ -693,47 +696,44 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
   return { ok: true };
 }
 
-// RPL-511 (검수 지적 MAJOR-2): 판정 원문을 영수증 필드와 묶는다. 원문은 아래 구조화 줄을 각각 정확히 한 번 가져야 한다(자유 형식 파서는 두지 않는다).
-//   저장소: <owner/repo> / PR: #<n> / Base: <브랜치> / HEAD: <40자> / 등급: <g> / 판정: <V>
-//   BLOCKER n / MAJOR n / MINOR n / NOTE n      (delta 는 `이전 HEAD: <40자>` 줄을 추가)
-// 줄이 없거나 중복이거나 값이 영수증 필드(repo·pr·head_sha·grade·verdict·findings, delta 는 base_sha)와 다르면 사유 문자열을 돌려준다(추정·보충 없음).
-// Base 는 병합 판정 때 PR base 브랜치와 대조한다(base 를 주지 않는 기록 시점에는 줄의 존재만 본다). NOTE 는 영수증에 대응 필드가 없어 형식(정수)만 확인한다.
-// 이 묶음은 "기록 일관성"을 확인할 뿐이다. 원문이 실제로 외부 검수자의 것인지는 Owner 확인이 근거이고 여기서 증명하지 않는다. 형식이 맞지 않는 원문은 병합 근거가 아니다.
-function textLine(text, re) {
-  const m = [...text.matchAll(re)];
-  return m.length === 1 ? m[0] : m.length === 0 ? null : "dup";
+// RPL-511 (검수 지적 MAJOR-2): 외부 원문 형식과 하네스 내부 구조화 기록을 분리한다.
+// - 원문(verdict_text)은 형식 검사를 하지 않는다. 외부 GPT 결과를 그대로 보존하고 sha256 만 대조한다(기록 무결성용이며 검수자 신원 증명이 아니다).
+// - Main 이 원문에서 확인한 값으로 구조화 요약(structured_summary: repo·PR·base·head·등급·판정·BLOCKER/MAJOR/MINOR/NOTE, delta 는 이전 HEAD)을 채운다.
+//   원문에 없는 값(SHA·모델·강도 등)을 만들어 넣지 않는다(Main 절차). 필요한 값이 원문에도 Owner 확인에도 없으면 UNKNOWN 이므로 기록하지 않고 병합 근거로 쓰지 않는다.
+// - owner_confirmation 은 이 요약의 해시(structured_summary_sha256) 또는 정규화 문자열을 가리켜야 한다. 요약 필드를 바꾸면 해시가 달라져 Owner 확인이 무효가 된다.
+//   다른 HEAD 의 판정 재사용은 요약의 head 가 영수증 대상 HEAD 와 같아야 한다는 검사와 이 해시 검사로 막는다. 해시는 기록 무결성용이고 신원 인증이 아니다.
+export const SUMMARY_KEYS = Object.freeze(["repo", "pr", "base", "head", "grade", "verdict", "blocker", "major", "minor", "note", "prev_head"]);
+// 정규화 문자열: 고정 키 순서 `key=value;`. prev_head 는 delta 일 때만 값이 있고 full 은 `-`.
+export function canonicalSummary(sm) {
+  return SUMMARY_KEYS.map((k) => `${k}=${sm?.[k] ?? "-"}`).join(";");
 }
-export function externalTextProblem(r, { base } = {}) {
-  const text = r?.verdict_text;
-  if (typeof text !== "string" || text.trim() === "") return "판정 원문이 비어 있습니다";
-  const isDelta = r.review_kind === "delta";
-  const need = (label, re) => {
-    const m = textLine(text, re);
-    return m === null ? `판정 원문에 \`${label}\` 줄이 없습니다` : m === "dup" ? `판정 원문에 \`${label}\` 줄이 둘 이상입니다` : m;
+export function buildExternalSummary(r, { base, note }) {
+  return {
+    repo: r.repo, pr: r.pr, base, head: r.head_sha, grade: r.grade, verdict: r.verdict,
+    blocker: r.findings.blocker, major: r.findings.major, minor: r.findings.minor, note,
+    prev_head: r.review_kind === "delta" ? r.base_sha : null,
   };
-  const fields = [
-    ["저장소", /^저장소:[ \t]*(\S+)[ \t]*$/gm, r.repo],
-    ["PR", /^PR:[ \t]*#(\d+)[ \t]*$/gm, String(r.pr)],
-    ["Base", /^Base:[ \t]*(\S+)[ \t]*$/gm, base],
-    ["HEAD", /^HEAD:[ \t]*([0-9a-f]{40})[ \t]*$/gm, r.head_sha],
-    ["등급", /^등급:[ \t]*(low|standard|high|gate|expert)[ \t]*$/gm, r.grade],
-    ["판정", /^판정:[ \t]*(MERGE_READY|CHANGES_REQUIRED)[ \t]*$/gm, r.verdict],
-  ];
-  if (isDelta) fields.push(["이전 HEAD", /^이전 HEAD:[ \t]*([0-9a-f]{40})[ \t]*$/gm, r.base_sha]);
-  for (const [label, re, expected] of fields) {
-    const m = need(label, re);
-    if (typeof m === "string") return m;
-    // Base 는 병합 판정 때만 대조한다(expected 가 undefined 이면 줄의 존재만 확인).
-    if (expected !== undefined && m[1] !== expected) return `판정 원문의 ${label}(${m[1]})이 영수증 값(${expected})과 다릅니다`;
+}
+// 요약 구조·일관성·해시 검사. 문제가 없으면 null. opts.base 가 있으면(병합 판정) PR base 브랜치와도 대조한다.
+export function externalSummaryProblem(r, { base } = {}) {
+  const sm = r?.structured_summary;
+  if (!sm || typeof sm !== "object" || Array.isArray(sm)) return "구조화 요약(structured_summary)이 없습니다";
+  if (!/^[0-9a-f]{64}$/.test(r.structured_summary_sha256 ?? "")) return "structured_summary_sha256 은 64자리 소문자 hex 여야 합니다";
+  if (sha256Hex(canonicalSummary(sm)) !== r.structured_summary_sha256) return "구조화 요약이 바뀌어 structured_summary_sha256 과 맞지 않습니다(요약을 바꾸면 Owner 확인이 무효입니다)";
+  if (typeof sm.base !== "string" || sm.base === "") return "구조화 요약에 base 가 없습니다";
+  if (!Number.isInteger(sm.note) || sm.note < 0) return "구조화 요약의 note 는 0 이상의 정수여야 합니다";
+  const want = buildExternalSummary(r, { base: sm.base, note: sm.note });
+  for (const k of SUMMARY_KEYS) {
+    if ((sm[k] ?? null) !== (want[k] ?? null)) return `구조화 요약의 ${k}(${sm[k] ?? "-"})가 영수증 값(${want[k] ?? "-"})과 다릅니다(다른 HEAD·대상의 판정 재사용 금지)`;
   }
-  if (!isDelta && /^이전 HEAD:/m.test(text)) return "full 판정 원문에 `이전 HEAD` 줄이 있습니다(delta 원문으로 보여 거부)";
-  const c = need("BLOCKER n / MAJOR n / MINOR n / NOTE n", /^BLOCKER[ \t]+(\d+)[ \t]*\/[ \t]*MAJOR[ \t]+(\d+)[ \t]*\/[ \t]*MINOR[ \t]+(\d+)[ \t]*\/[ \t]*NOTE[ \t]+(\d+)[ \t]*$/gm);
-  if (typeof c === "string") return c;
-  const want = [r.findings?.blocker, r.findings?.major, r.findings?.minor];
-  for (const [i, name] of ["BLOCKER", "MAJOR", "MINOR"].entries()) {
-    if (Number(c[i + 1]) !== want[i]) return `판정 원문의 ${name} 개수(${c[i + 1]})가 영수증(${want[i]})과 다릅니다`;
-  }
+  if (base !== undefined && sm.base !== base) return `구조화 요약의 base(${sm.base})가 PR base(${base})와 다릅니다`;
   return null;
+}
+// owner_confirmation 이 요약 해시(또는 정규화 문자열)를 가리키는지.
+export function ownerReferencesSummary(r) {
+  const c = r?.owner_confirmation;
+  return typeof c === "string" && typeof r.structured_summary_sha256 === "string"
+    && (c.includes(r.structured_summary_sha256) || c.includes(canonicalSummary(r.structured_summary)));
 }
 
 // RPL-511 (검수 지적 MAJOR-1): 외부 영수증의 등급 값은 기록하는 사람이 정한다. 그래서 PR 의 실제 변경 파일(merge-base(origin/<base>)..head)을 직접 본다.
@@ -843,8 +843,9 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
     if (sha256Hex(receipt.verdict_text) !== receipt.verdict_text_sha256) {
       return fail(RECEIPT_REASON.rejected, "외부 검수 판정 원문의 sha256 이 기록과 달라 변조로 보고 거부합니다");
     }
-    const textProblem = externalTextProblem(receipt, { base: opts.base });
+    const textProblem = externalSummaryProblem(receipt, { base: opts.base });
     if (textProblem) return fail(RECEIPT_REASON.rejected, `외부 검수 ${textProblem}`);
+    if (!ownerReferencesSummary(receipt)) return fail(RECEIPT_REASON.rejected, "외부 검수의 Owner 확인(owner_confirmation)이 구조화 요약 해시를 가리키지 않습니다");
   }
   // via: UNKNOWN 이 완화(dev+low)로 통과했을 때만 붙는다. 판정 출력의 허용 사유 줄에 쓴다.
   // RPL-511 세 갈래 라벨: 강도 미확인 허용(unknown-advisory, 경고 1회), 관측 강도 + 비공개 정책 대조(policy-proof), 관측 강도(observed).
