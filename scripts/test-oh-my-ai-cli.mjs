@@ -635,6 +635,48 @@ test("doctor: prints bootstrap hint when ohmyai entrypoints are absent", () => {
   assert.match(r.stdout, /Windows Native/);
 });
 
+// RPL-214: CLI 부재 시 훅 래퍼는 무음 no-op 이므로 "안전 훅 미보장"으로 경고하고, strict 에서는 실패로 본다.
+test("doctor: CLI absent -> safe hooks NOT guaranteed warning; strict fails with safe-hook reason", () => {
+  const sb = makeFixture("doctor-safe-hook-absent");
+  const r = cli(sb, ["doctor"]);
+  assert.match(r.stdout, /=== 안전 훅 보장/);
+  assert.match(r.stdout, /claude 안전 훅 미보장/);
+  assert.match(r.stdout, /WARN CLI\(oh-my-ai\) absent: 훅 래퍼가 무음 no-op/);
+  assert.match(r.stdout, /codex 안전 훅 +미보장/);
+  assert.match(r.stdout, /PreToolUse·Stop 가드가 없습니다/);
+  assert.doesNotMatch(r.stdout, /safe-hook CLI not ready/);
+  const strict = cli(sb, ["doctor", "--strict"]);
+  assert.match(strict.stdout, /safe-hook CLI not ready/);
+  assert.notEqual(strict.status, 0);
+});
+
+// RPL-214 MINOR-1: 링크는 있지만 실행 비트가 없으면 훅 래퍼([ -x ])는 CLI를 부르지 않는다. 미보장으로 나와야 한다.
+test("doctor: CLI link present but not executable -> safe hooks NOT guaranteed", () => {
+  const sb = makeFixture("doctor-safe-hook-noexec");
+  fs.mkdirSync(sb.bin, { recursive: true });
+  fs.symlinkSync(path.join(sb.clone, "scripts", "oh-my-ai.mjs"), path.join(sb.bin, "oh-my-ai"));
+  fs.chmodSync(path.join(sb.clone, "scripts", "oh-my-ai.mjs"), 0o644);
+  const r = cli(sb, ["doctor"]);
+  assert.match(r.stdout, /oh-my-ai CLI +not-executable/);
+  assert.match(r.stdout, /claude 안전 훅 미보장/);
+  assert.match(r.stdout, /WARN CLI\(oh-my-ai\) not-executable/);
+  assert.doesNotMatch(r.stdout, /oh-my-ai CLI +ready/);
+  const strict = cli(sb, ["doctor", "--strict"]);
+  assert.match(strict.stdout, /safe-hook CLI not ready/);
+  assert.equal(strict.status, 1, `strict exit must be 1 for not-executable CLI:\n${strict.stdout}\n${strict.stderr}`);
+});
+
+test("doctor: CLI present -> CLI ready line, no safe-hook CLI failure in strict", () => {
+  const sb = makeFixture("doctor-safe-hook-ready");
+  fs.mkdirSync(sb.bin, { recursive: true });
+  fs.symlinkSync(path.join(sb.clone, "scripts", "oh-my-ai.mjs"), path.join(sb.bin, "oh-my-ai"));
+  const r = cli(sb, ["doctor"]);
+  assert.match(r.stdout, /oh-my-ai CLI +ready/);
+  assert.doesNotMatch(r.stdout, /WARN CLI\(oh-my-ai\)/);
+  const strict = cli(sb, ["doctor", "--strict"]);
+  assert.doesNotMatch(strict.stdout, /safe-hook CLI not ready/);
+});
+
 function coreOf(dir) {
   return coreIdsOf(discoverSkills(dir)).filter(e => e.present).map(e => e.skill);
 }
