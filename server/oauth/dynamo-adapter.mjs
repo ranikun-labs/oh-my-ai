@@ -49,6 +49,7 @@ export class RunBudgetExceeded extends Error {
 }
 const WRITE_COMMAND_KEYS = ["PutCommand", "UpdateCommand", "DeleteCommand", "TransactWriteCommand"];
 // 쓰기 판별은 주입받은 명령 클래스와 instanceof 로 한다. 클래스 이름 문자열에는 기대지 않는다.
+const isReadCommand = (commands, command) => ["GetCommand", "QueryCommand"].some((k) => typeof commands?.[k] === "function" && command instanceof commands[k]);
 const isWriteCommand = (commands, command) => WRITE_COMMAND_KEYS.some((k) => typeof commands?.[k] === "function" && command instanceof commands[k]);
 // 스로틀성 오류(어댑터가 StorageUnavailableError로 감싼 것 포함)인지 본다.
 const isThrottleLike = (err) => err instanceof StorageUnavailableError || isThrottle(err?.name) || isThrottle(err?.cause?.name);
@@ -84,7 +85,7 @@ export class ConsumeConflictError extends errors.InvalidGrant {
 }
 
 // O-2(시계 오차 허용값)는 계약 §16에서 아직 결정되지 않았다. 결정 전까지 0을 쓴다. 정리(TTL) 시점에만 영향을 준다.
-export const DEFAULT_CLOCK_SKEW_SECONDS = 0;
+export const DEFAULT_CLOCK_SKEW_SECONDS = 10; // TTL 정리용 여유(C5). 판정(expiresAt 비교)에는 쓰지 않는다.
 
 export function createDynamoAdapterFactory({
   client, commands, tableName, now = () => Math.floor(Date.now() / 1000), clockSkewSeconds = DEFAULT_CLOCK_SKEW_SECONDS,
@@ -189,6 +190,8 @@ class DynamoAdapter {
       return await this.client.send(command);
     } catch (err) {
       if (isThrottle(err?.name)) throw new StorageUnavailableError(err);
+      // 읽기(Get·Query) 실패는 모두 503으로 닫는다. 쓰기 조건 실패 등은 호출자가 그대로 판단한다.
+      if (isReadCommand(this.c, command)) throw new StorageUnavailableError(err);
       throw err;
     }
   }

@@ -106,7 +106,7 @@ describe("a. refresh 수명: 유휴 30일 · 절대 90일(iiat) · 회전 시 TT
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
     const cfg = env.provider.configuration?.findAccount ? null : null; void cfg;
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const findAccount = configMod.createProviderConfig({
       clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(),
       adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
@@ -120,7 +120,7 @@ describe("a. refresh 수명: 유휴 30일 · 절대 90일(iiat) · 회전 시 TT
   test("iiat 기준 절대 90일을 넘은 RT는 회전 시점과 무관하게 거부된다 (수정 전 FAIL)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const findAccount = configMod.createProviderConfig({
       clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(),
       adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
@@ -134,7 +134,7 @@ describe("a. refresh 수명: 유휴 30일 · 절대 90일(iiat) · 회전 시 TT
   test("수명 안의 RT는 통과한다 (대조)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const findAccount = configMod.createProviderConfig({
       clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(),
       adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
@@ -162,7 +162,7 @@ describe("b. 이전 RT 소비와 새 RT 저장은 TransactWriteItems 하나로 �
   test("회전은 한 번의 TransactWrite로 이전 RT 소비와 새 RT 저장을 함께 수행한다 (수정 전 FAIL)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     assert.equal(r0.status, 200, JSON.stringify(r0.body));
     const before = ddb.client.calls.length;
@@ -175,7 +175,7 @@ describe("b. 이전 RT 소비와 새 RT 저장은 TransactWriteItems 하나로 �
   test("새 RT 저장이 실패하면 이전 RT도 소비되지 않는다 (all-or-nothing, 수정 전 FAIL)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     let failOnce = true;
     ddb.client.hook = async (name, input) => {
@@ -196,7 +196,7 @@ describe("c. 동시 소비 경쟁에서 진 쪽은 grant를 폐기하고 invalid
   test("같은 RT 요청 2개가 실제로 겹쳐도 한쪽만 200, 진 쪽은 invalid_grant이고 grant는 revoked다 (수정 전 FAIL: grant 레코드 삭제 방식)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     const events = [];
     ddb.client.hook = async (name, input) => {
@@ -225,7 +225,7 @@ describe("d. 폐기 순서: grant revoked 확정 → 토큰 정리, 정리 실�
   test("grant 폐기는 기본 테이블에 revoked 표시로 남고, 그 뒤 접근은 거부된다 (수정 전 FAIL: 레코드 삭제)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     await env.adapterFor("Grant").revokeByGrantId(r0.grantId);
     assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, true);
@@ -234,7 +234,7 @@ describe("d. 폐기 순서: grant revoked 확정 → 토큰 정리, 정리 실�
   test("토큰 정리 중 삭제가 실패해도 남은 AT는 검증에서 거부된다 (정리 실패 주입, 수정 전 FAIL)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     const verify = verifyMod.createAccessVerifier({ store: env.readStore, resourceId: RESOURCE, requiredScope: "mcp:read", now });
     assert.equal((await verify(r0.body.access_token)).ok, true);
@@ -248,7 +248,7 @@ describe("d. 폐기 순서: grant revoked 확정 → 토큰 정리, 정리 실�
   test("정리 실패는 재시도 대상으로 기록된다 (수정 전 FAIL)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     ddb.client.hook = async (name) => { if (name === "DeleteCommand") throw new Error("injected"); };
     await env.adapterFor("Grant").revokeByGrantId(r0.grantId);
@@ -263,7 +263,7 @@ describe("e. 경쟁: GSI 지연, 삭제 실패, 폐기와 신규 발급 겹침",
   test("GSI가 최근 쓰기를 아직 보여주지 않아도 폐기된 grant의 토큰은 거부된다 (수정 전 FAIL)", async () => {
     const ddb = createFakeDynamo({ gsiLagMs: 60_000 });
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     await env.adapterFor("Grant").revokeByGrantId(r0.grantId);
     const verify = verifyMod.createAccessVerifier({ store: env.readStore, resourceId: RESOURCE, requiredScope: "mcp:read", now });
@@ -300,7 +300,7 @@ describe("f. /auth 세션 재사용(source 없음)에서도 로그인 시각을 
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
     const t = now();
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-s", status: "ACTIVE", devAiAccess: "GRANTED", mcpRevokedAfter: t });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-s", accountStatus: "ACTIVE", devAiAccess: "GRANTED", mcpRevokedAfter: t });
     const cfg = configMod.createProviderConfig({
       clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(),
       adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
@@ -313,7 +313,7 @@ describe("f. /auth 세션 재사용(source 없음)에서도 로그인 시각을 
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
     const t = now();
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-s", status: "ACTIVE", devAiAccess: "GRANTED", mcpRevokedAfter: t - 100 });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-s", accountStatus: "ACTIVE", devAiAccess: "GRANTED", mcpRevokedAfter: t - 100 });
     const cfg = configMod.createProviderConfig({
       clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(),
       adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
@@ -325,7 +325,7 @@ describe("f. /auth 세션 재사용(source 없음)에서도 로그인 시각을 
   test("차단 상태 계정은 세션 재사용도 거부된다 (수정 전 FAIL)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-s", status: "SUSPENDED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-s", accountStatus: "SUSPENDED" });
     const cfg = configMod.createProviderConfig({
       clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(),
       adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
@@ -408,7 +408,7 @@ describe("MAJOR-1: 겹친 트랜잭션 충돌(TransactionConflict)도 소비 경
   test("회전 트랜잭션이 TransactionConflict로 취소되면 invalid_grant이고 grant가 revoked다 (수정 전 FAIL: 500, grant 미폐기)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     ddb.client.txConflictNext = 1;
     const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
@@ -423,7 +423,7 @@ describe("MAJOR-1: 겹친 트랜잭션 충돌(TransactionConflict)도 소비 경
   test("grant 폐기 확정 쓰기는 스로틀·충돌을 상한까지 재시도한 뒤 성공한다 (수정 전 FAIL: 재시도 없음)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     let failures = 2;
     ddb.client.hook = async (name, input) => {
@@ -440,7 +440,7 @@ describe("MAJOR-1: 겹친 트랜잭션 충돌(TransactionConflict)도 소비 경
   test("재시도 상한을 넘기면 던진다(fail-closed, 수정 전에도 던짐)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     ddb.client.hook = async (name, input) => {
       if (name === "UpdateCommand" && String(input.Key?.pk).startsWith("Grant#")) {
@@ -495,7 +495,7 @@ describe("NOTE-1: 스로틀로 취소된 회전은 경쟁 패배가 아니다 (g
   test("회전 트랜잭션이 ThrottlingError로 취소되면 503이고 grant는 revoked가 아니다 (수정 전 FAIL: 400 invalid_grant, grant 폐기)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     ddb.client.txThrottleNext = 1;
     const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
@@ -508,7 +508,7 @@ describe("NOTE-1: 스로틀로 취소된 회전은 경쟁 패배가 아니다 (g
   test("경쟁 패배(TransactionConflict)는 여전히 grant를 폐기하고 400 invalid_grant다 (대조)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     ddb.client.txConflictNext = 1;
     const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
@@ -520,7 +520,7 @@ describe("NOTE-1: 스로틀로 취소된 회전은 경쟁 패배가 아니다 (g
   test("RT 조회가 스로틀되면 인증이 통과하지 않고 503이다 (수정 전 FAIL: 500)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     ddb.client.hook = async (name, input) => {
       if (name === "GetCommand" && String(input.Key?.pk).startsWith("RefreshToken#")) {
@@ -536,7 +536,7 @@ describe("NOTE-1: 스로틀로 취소된 회전은 경쟁 패배가 아니다 (g
   test("code 교환 중 grant 조회가 스로틀되면 503이고 토큰을 주지 않는다 (수정 전 FAIL: 500)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const c = await mint(env);
     ddb.client.hook = async (name, input) => {
       if (name === "GetCommand" && String(input.Key?.pk).startsWith("Grant#")) {
@@ -552,7 +552,7 @@ describe("NOTE-1: 스로틀로 취소된 회전은 경쟁 패배가 아니다 (g
   test("검증기는 저장소 스로틀에서 거부 아닌 503으로 닫힌다 (인증 통과 금지)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     const throttled = { ...env.readStore, getAccessRecord: async () => { throw new adapterMod.StorageUnavailableError(Object.assign(new Error("t"), { name: "ThrottlingException" })); } };
     const verify = verifyMod.createAccessVerifier({ store: throttled, resourceId: RESOURCE, requiredScope: "mcp:read", now });
@@ -621,7 +621,7 @@ describe("R1 F1: 소비 경쟁 사유는 스로틀 혼합과 무관하게 grant�
   test("재사용(ConditionalCheckFailed) + grant 확인 스로틀 혼합 → revoked, 400 invalid_grant", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     ddb.client.txReasonsNext = reasonsFor("ConditionalCheckFailed", "ThrottlingError");
     const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
@@ -633,7 +633,7 @@ describe("R1 F1: 소비 경쟁 사유는 스로틀 혼합과 무관하게 grant�
   test("TransactionConflict + grant 확인 스로틀 혼합 → revoked, 400 invalid_grant", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     ddb.client.txReasonsNext = reasonsFor("TransactionConflict", "ThrottlingError");
     const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
@@ -645,7 +645,7 @@ describe("R1 F1: 소비 경쟁 사유는 스로틀 혼합과 무관하게 grant�
   test("소비 사유 None + grant 확인 스로틀 → 503이고 미폐기 (대조: NOTE-1 유지)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     ddb.client.txReasonsNext = reasonsFor("None", "ThrottlingError");
     const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
@@ -656,7 +656,7 @@ describe("R1 F1: 소비 경쟁 사유는 스로틀 혼합과 무관하게 grant�
   test("grant 확인 사유가 ConditionalCheckFailed이면 소비 사유가 None이어도 400 invalid_grant (대조)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     ddb.client.txReasonsNext = reasonsFor("None", "ConditionalCheckFailed");
     const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
@@ -753,7 +753,7 @@ describe("R2 G1: 트랜잭션 항목 중 Put만 스로틀이어도 503이고 gra
   test("회전 트랜잭션에서 새 RT Put만 스로틀 → 503, grant 미폐기, 새 토큰 없음", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
     ddb.client.txReasonsNext = (items) => items.map((op) => (op.Put ? "ThrottlingError" : "None"));
     const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
@@ -766,7 +766,7 @@ describe("R2 G1: 트랜잭션 항목 중 Put만 스로틀이어도 503이고 gra
   test("비회전 토큰 저장 트랜잭션에서 Put만 스로틀 → 503, 토큰 미발급, grant 미폐기", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
-    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", status: "ACTIVE", devAiAccess: "GRANTED" });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const c = await mint(env, { accountId: "acct-h" });
     ddb.client.txReasonsNext = (items) => items.map((op) => (op.Put ? "ThrottlingError" : "None"));
     const r = await token(env.base, { grant_type: "authorization_code", code: c.code, code_verifier: c.verifier, redirect_uri: REDIRECT, resource: RESOURCE });
