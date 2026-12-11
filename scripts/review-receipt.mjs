@@ -65,7 +65,6 @@ export function parseCliArgs(argv) {
     for (const k of ["reviewer_model", "reviewer_effort", "reviewer_effort_effective"]) {
       if (raw[k] !== undefined) throw new Error(`외부 검수 기록에는 --${k.replaceAll("_", "-")} 를 쓸 수 없습니다(모델·강도는 UNKNOWN 으로 기록됩니다)`);
     }
-    if ((raw.review_kind ?? "full") !== "full") throw new Error("외부 검수 기록은 full 만 인정됩니다");
     // 허용 등급은 정책(external_review.allowed_grades)이 정한다. 기록은 허용하되 verify 와 record 직후 판정이 정책으로 거른다.
     if (typeof raw.writer_id !== "string" || raw.writer_id === "") throw new Error("외부 검수 기록은 --writer-id 가 필요합니다");
     let text;
