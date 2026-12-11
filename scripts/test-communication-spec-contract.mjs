@@ -341,7 +341,7 @@ for (const [label, phrase] of [
   for (const phrase of [
     "고비용 모델·높은 추론 강도 전환은 위임에서 제외한다",
     "위임으로도 승인 전달로도 만들 수 없다",
-    "같은 Jira 키, 같은 Repo, 같은 Writer, 같은 작업 종류",
+    "같은 Jira 키, 같은 Repo, 같은 Writer이고, Owner가 승인한 작업 종류의 집합 안",
     "하나라도 다르면 같은 범위가 아니며 새 Owner 승인이 필요하다",
     "만료·재사용은 따로 적용한다",
     "전달 ID·만료 시각이 없다",
@@ -356,6 +356,18 @@ for (const [label, phrase] of [
   assert.ok(wa.includes("§6.2.1") && wa.includes("`[수신] <Jira 키> …`"), "work-assignment must carry the delegation line");
   for (const path of ["instructions/execution-policy.md", "skills/adaptive-goal-closure/SKILL.md"])
     assert.ok(read(path).includes("communication-spec.md` §6.2.1"), `${path} must cross-reference §6.2.1`);
+}
+
+// 16. RPL-466 Delta: 만료 충돌 재발 방지. 만료된 승인을 새 전달 ID로 재발급하면 안 된다.
+// 전달 형식 오류(format_incomplete)만 새 전달 ID 재전송을 허용한다.
+{
+  assert.ok(!spec.includes("`expired`면 새 전달 ID로 다시 보낸다"), "spec must not reissue an expired approval under a new relay ID");
+  assert.ok(!spec.includes("expired면 새 전달 ID"), "spec must not reissue an expired approval under a new relay ID (short form)");
+  for (const phrase of [
+    "`expired`는 실제 승인 만료다",
+    "Order는 만료된 승인을 갱신하거나 새 전달 ID로 재발급할 수 없다",
+    "`format_incomplete`는 전달 형식 오류다",
+  ]) assert.ok(spec.includes(phrase), `spec must keep expiry split: ${phrase}`);
 }
 
 console.log("communication spec contract: PASS");
