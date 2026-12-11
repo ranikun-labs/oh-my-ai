@@ -15,7 +15,7 @@
 // 저장 위치: ${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/review-receipts/ (OH_MY_AI_STATE_ROOT 로 덮어쓸 수 있다).
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
-import { RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN } from "./lib/review-receipt.mjs";
+import { RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, externalTextProblem, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN } from "./lib/review-receipt.mjs";
 import { EFFORT_LEVELS } from "./lib/model-policy.mjs";
 
 const SHA_RE = /^[0-9a-f]{40}$/;
@@ -65,6 +65,7 @@ export function parseCliArgs(argv) {
     for (const k of ["reviewer_model", "reviewer_effort", "reviewer_effort_effective"]) {
       if (raw[k] !== undefined) throw new Error(`외부 검수 기록에는 --${k.replaceAll("_", "-")} 를 쓸 수 없습니다(모델·강도는 UNKNOWN 으로 기록됩니다)`);
     }
+    if (raw.reviewer_id !== undefined) throw new Error("외부 검수 기록에는 --reviewer-id 를 쓸 수 없습니다(검수자 라벨은 --external-reviewer 로 줍니다)");
     // 허용 등급은 정책(external_review.allowed_grades)이 정한다. 기록은 허용하되 verify 와 record 직후 판정이 정책으로 거른다.
     if (typeof raw.writer_id !== "string" || raw.writer_id === "") throw new Error("외부 검수 기록은 --writer-id 가 필요합니다");
     let text;
@@ -100,7 +101,7 @@ export function parseCliArgs(argv) {
   } else if (raw.base_sha !== undefined || raw.delta_grade !== undefined) {
     throw new Error("--base-sha·--delta-grade 는 --review-kind delta 일 때만 쓸 수 있습니다");
   }
-  return {
+  const result = {
     ...base,
     review_kind: kind,
     ...deltaFields,
@@ -116,6 +117,12 @@ export function parseCliArgs(argv) {
     reviewer_id: isExternal ? raw.external_reviewer : (raw.reviewer_id ?? null),
     writer_id: raw.writer_id ?? null,
   };
+  if (isExternal) {
+    // 판정 원문의 HEAD·판정·등급·BLOCKER/MAJOR 가 입력 필드와 맞는지 기록 시점에도 확인한다(예전 원문 재사용 방지).
+    const problem = externalTextProblem({ ...result, head_sha: result.sha, verdict: raw.verdict, base_sha: result.base_sha });
+    if (problem) throw new Error(`외부 검수 ${problem}`);
+  }
+  return result;
 }
 
 export function runRecord(opts, { env = process.env, now = () => new Date(), policyPath = DEFAULT_POLICY_PATH } = {}) {
@@ -147,6 +154,10 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
   // 저장은 기록일 뿐이다. 통과 여부는 같은 기준으로 바로 알려 준다(거부된 영수증도 감사용으로 남긴다).
   const ctx = buildCheckContext(receipt, { root: receiptRoot(env), cwd: process.cwd() });
   const check = checkReceipt(receipt, { repo: opts.repo, pr: opts.pr, sha: opts.sha }, loadReviewPolicy(policyPath), loadPrivateReviewGrades(env), ctx);
+  // 외부 영수증은 PR base 와 변경 파일을 알아야 판정할 수 있어 기록 시점에는 최종 판정을 내리지 않는다(verify 가 판정한다).
+  if (receipt.reviewer_provider === "external") {
+    return { file, ok: check.ok, message: "외부 검수 기록 저장. 병합 가능 여부는 verify(PR base·변경 파일 확인)가 판정합니다" };
+  }
   return { file, ok: check.ok, message: check.ok ? "병합 검증 통과 가능" : `병합 검증 거부 예상: ${check.message}` };
 }
 

@@ -654,8 +654,12 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
   if (base.reviewer_provider === EXTERNAL_PROVIDER && sha256Hex(base.verdict_text ?? "") !== base.verdict_text_sha256) {
     return fail(RECEIPT_REASON.rejected, "기준 외부 검수 판정 원문의 sha256 이 기록과 달라 변조로 보고 거부합니다");
   }
+  if (base.reviewer_provider === EXTERNAL_PROVIDER) {
+    const tp = externalTextProblem(base, { base: opts.base });
+    if (tp) return fail(RECEIPT_REASON.rejected, `기준 외부 검수 ${tp}`);
+  }
   const cover = base.reviewer_provider === EXTERNAL_PROVIDER
-    ? externalCover(base, base.grade, opts)
+    ? externalCover(base, base.grade, opts, policy)
     : reviewerCovers(
       { provider: base.reviewer_provider, model: base.reviewer_model, effort: effortFields(base).effective },
       base.grade, policy, privatePolicy, opts,
@@ -689,10 +693,74 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
   return { ok: true };
 }
 
+// RPL-511 (검수 지적 MAJOR-2): 판정 원문을 영수증 필드와 묶는다. 원문은 아래 구조화 줄을 각각 정확히 한 번 가져야 한다(자유 형식 파서는 두지 않는다).
+//   저장소: <owner/repo> / PR: #<n> / Base: <브랜치> / HEAD: <40자> / 등급: <g> / 판정: <V>
+//   BLOCKER n / MAJOR n / MINOR n / NOTE n      (delta 는 `이전 HEAD: <40자>` 줄을 추가)
+// 줄이 없거나 중복이거나 값이 영수증 필드(repo·pr·head_sha·grade·verdict·findings, delta 는 base_sha)와 다르면 사유 문자열을 돌려준다(추정·보충 없음).
+// Base 는 병합 판정 때 PR base 브랜치와 대조한다(base 를 주지 않는 기록 시점에는 줄의 존재만 본다). NOTE 는 영수증에 대응 필드가 없어 형식(정수)만 확인한다.
+// 이 묶음은 "기록 일관성"을 확인할 뿐이다. 원문이 실제로 외부 검수자의 것인지는 Owner 확인이 근거이고 여기서 증명하지 않는다. 형식이 맞지 않는 원문은 병합 근거가 아니다.
+function textLine(text, re) {
+  const m = [...text.matchAll(re)];
+  return m.length === 1 ? m[0] : m.length === 0 ? null : "dup";
+}
+export function externalTextProblem(r, { base } = {}) {
+  const text = r?.verdict_text;
+  if (typeof text !== "string" || text.trim() === "") return "판정 원문이 비어 있습니다";
+  const isDelta = r.review_kind === "delta";
+  const need = (label, re) => {
+    const m = textLine(text, re);
+    return m === null ? `판정 원문에 \`${label}\` 줄이 없습니다` : m === "dup" ? `판정 원문에 \`${label}\` 줄이 둘 이상입니다` : m;
+  };
+  const fields = [
+    ["저장소", /^저장소:[ \t]*(\S+)[ \t]*$/gm, r.repo],
+    ["PR", /^PR:[ \t]*#(\d+)[ \t]*$/gm, String(r.pr)],
+    ["Base", /^Base:[ \t]*(\S+)[ \t]*$/gm, base],
+    ["HEAD", /^HEAD:[ \t]*([0-9a-f]{40})[ \t]*$/gm, r.head_sha],
+    ["등급", /^등급:[ \t]*(low|standard|high|gate|expert)[ \t]*$/gm, r.grade],
+    ["판정", /^판정:[ \t]*(MERGE_READY|CHANGES_REQUIRED)[ \t]*$/gm, r.verdict],
+  ];
+  if (isDelta) fields.push(["이전 HEAD", /^이전 HEAD:[ \t]*([0-9a-f]{40})[ \t]*$/gm, r.base_sha]);
+  for (const [label, re, expected] of fields) {
+    const m = need(label, re);
+    if (typeof m === "string") return m;
+    // Base 는 병합 판정 때만 대조한다(expected 가 undefined 이면 줄의 존재만 확인).
+    if (expected !== undefined && m[1] !== expected) return `판정 원문의 ${label}(${m[1]})이 영수증 값(${expected})과 다릅니다`;
+  }
+  if (!isDelta && /^이전 HEAD:/m.test(text)) return "full 판정 원문에 `이전 HEAD` 줄이 있습니다(delta 원문으로 보여 거부)";
+  const c = need("BLOCKER n / MAJOR n / MINOR n / NOTE n", /^BLOCKER[ \t]+(\d+)[ \t]*\/[ \t]*MAJOR[ \t]+(\d+)[ \t]*\/[ \t]*MINOR[ \t]+(\d+)[ \t]*\/[ \t]*NOTE[ \t]+(\d+)[ \t]*$/gm);
+  if (typeof c === "string") return c;
+  const want = [r.findings?.blocker, r.findings?.major, r.findings?.minor];
+  for (const [i, name] of ["BLOCKER", "MAJOR", "MINOR"].entries()) {
+    if (Number(c[i + 1]) !== want[i]) return `판정 원문의 ${name} 개수(${c[i + 1]})가 영수증(${want[i]})과 다릅니다`;
+  }
+  return null;
+}
+
+// RPL-511 (검수 지적 MAJOR-1): 외부 영수증의 등급 값은 기록하는 사람이 정한다. 그래서 PR 의 실제 변경 파일(merge-base(origin/<base>)..head)을 직접 본다.
+// 경계 파일이 하나라도 있거나 변경 파일을 확인할 수 없으면 외부 영수증은 인정하지 않는다(fail-closed). 서버의 requiredFloorGrade 와 같은 경계 판정(isBoundaryPath)이다.
+export function externalChangedPaths(cwd, base, head) {
+  if (typeof base !== "string" || !BRANCH_NAME_RE.test(base) || !SHA_RE.test(head ?? "")) return null;
+  try {
+    const mb = execFileSync("git", ["merge-base", `origin/${base}`, head], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
+    return changedPathsBetween(cwd, mb, head);
+  } catch {
+    return null;
+  }
+}
+
 // RPL-511: 외부 검수 영수증의 등급·증거 판정. low·standard(ADVISORY, 통합 브랜치)에서만 통과한다. 강도는 항상 UNKNOWN 이므로 경고 1회를 남긴다.
 // high·gate·expert 와 main 승격·base 불명은 증거 부족으로 막는다(내부 검수 영수증과 같은 fail-closed). Owner 확인은 출처·수용 확인이지 모델·강도 관측이 아니다.
-function externalCover(receipt, grade, opts = {}) {
+function externalCover(receipt, grade, opts = {}, policy = null) {
   const blocked = (message) => ({ ok: false, reason: RECEIPT_REASON.evidence, message: `${EVIDENCE_TAG}: ${message}` });
+  // MAJOR-1: 변경 파일을 직접 확인한다. 확인 못 하면(null·빈 목록·모호한 경로) 거부, 경계 파일이 있으면 거부한다(full·delta 공통).
+  const paths = opts.externalChanged;
+  if (!Array.isArray(paths) || paths.length === 0 || paths.some((f) => typeof f !== "string" || f === "" || f.startsWith("/") || f.split("/").includes(".."))) {
+    return blocked("외부 검수는 PR 의 변경 파일을 확인할 수 있을 때만 인정됩니다(변경 파일 확인 불가, base 불명 또는 서버 판정, fail-closed)");
+  }
+  const boundary = paths.filter((f) => isBoundaryPath(f, policy.delta));
+  if (boundary.length > 0) {
+    return blocked(`안전 경계 파일이 바뀐 PR 은 외부 검수로 인정하지 않습니다(${boundary.slice(0, 3).join(", ")}). 관측 가능한 독립 검수가 필요합니다`);
+  }
   const bp = opts.branchPolicy ?? loadActiveBranchPolicy();
   const allowed = bp?.externalReview?.allowedGrades ?? [];
   // delta 는 PR 등급(receipt.grade)도 허용 목록 안이어야 한다(high PR 의 외부 delta 를 low 로 낮춰 통과시키지 않는다).
@@ -746,7 +814,7 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   const grade = isDelta ? receipt.delta_grade : receipt.grade;
   const external = receipt.reviewer_provider === EXTERNAL_PROVIDER;
   const cover = external
-    ? externalCover(receipt, grade, opts)
+    ? externalCover(receipt, grade, opts, policy)
     : reviewerCovers(
       { provider: receipt.reviewer_provider ?? DEFAULT_PROVIDER, model: receipt.reviewer_model, effort: effortFields(receipt).effective },
       grade, policy, privatePolicy, opts,
@@ -775,6 +843,8 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
     if (sha256Hex(receipt.verdict_text) !== receipt.verdict_text_sha256) {
       return fail(RECEIPT_REASON.rejected, "외부 검수 판정 원문의 sha256 이 기록과 달라 변조로 보고 거부합니다");
     }
+    const textProblem = externalTextProblem(receipt, { base: opts.base });
+    if (textProblem) return fail(RECEIPT_REASON.rejected, `외부 검수 ${textProblem}`);
   }
   // via: UNKNOWN 이 완화(dev+low)로 통과했을 때만 붙는다. 판정 출력의 허용 사유 줄에 쓴다.
   // RPL-511 세 갈래 라벨: 강도 미확인 허용(unknown-advisory, 경고 1회), 관측 강도 + 비공개 정책 대조(policy-proof), 관측 강도(observed).
@@ -836,7 +906,10 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   if (base === undefined && typeof resolveBase === "function") {
     base = resolveBase() ?? null;
   }
-  const result = checkReceipt(receipt, { repo, pr, sha }, policy, loadPrivateReviewGrades(env), ctx, { base, repo, branchPolicy: bp });
+  // 외부 영수증(이 PR 의 어떤 full 이든)이 판정 근거에 들어가면 PR 변경 파일을 base 와 대조해 경계 여부를 직접 본다.
+  const usesExternal = receipt.reviewer_provider === EXTERNAL_PROVIDER || ctx.fulls.some((f) => f.reviewer_provider === EXTERNAL_PROVIDER);
+  const externalChanged = usesExternal && typeof base === "string" ? externalChangedPaths(cwd, base, receipt.head_sha) : undefined;
+  const result = checkReceipt(receipt, { repo, pr, sha }, policy, loadPrivateReviewGrades(env), ctx, { base, repo, branchPolicy: bp, externalChanged });
   if (!result.ok) return { ok: false, stopped_reason: result.reason, message: result.message };
   // RPL-495: UNKNOWN 이 허용 사유로 통과했으면 판정 출력에 그 사유를 명시한다(요청값을 실제 강도로 기록하지 않는다).
   // RPL-511: 판정 라벨(evidence)과 경고(warning, 한 번만 출력)를 함께 돌려준다.
