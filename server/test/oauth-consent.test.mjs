@@ -1,5 +1,5 @@
-// RPL-448 Lane C 동의 기록 테스트(C-6, 연결 해제, 부활 금지, refresh에 R 미적용, 계정·클라이언트 불일치). 가짜 DynamoDB만 쓴다.
-// 라벨(C-6 등)은 lane-c-criteria.md 의 ID를 가리킨다. 상세 입력·기대는 기준 문서 원문과 대조해야 한다(보고 참고).
+// RPL-448 Lane C 동의 기록 테스트 (PR #450 R1 M-01 반영). 가짜 DynamoDB만 쓴다. AWS를 호출하지 않는다.
+// 불변식: 연결 해제 이전의 동의는 다시 살아나지 않는다. 같은 시각은 거부한다. 새 동의는 이전 값보다 뒤일 때만 쓴다.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
@@ -17,111 +17,154 @@ const T1 = 1_000_000;
 function setup() {
   const ddb = createFakeDynamo();
   const store = createConsentStore({ client: ddb.client, commands, tableName: TABLE });
-  return { ddb, store };
+  const rec = () => ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
+  const consent = (consentedAt) => store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt });
+  const disconnect = (disconnectedAt) => store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt });
+  return { ddb, store, rec, consent, disconnect };
 }
 const opts = (over = {}) => ({ now: T1 + 60, accountId: ACC, clientId: CLI, resource: RES, scope: "mcp:read", forReuse: false, ...over });
 
-describe("C-6 기록 규칙: TTL 공식, 갱신 금지, 과거 동의 부활 금지", () => {
-  test("TTL = consentedAt + 8h + 90일 + 10초", () => {
+describe("M-01 연결 해제 이전의 동의는 되살아나지 않는다", () => {
+  test("해제 후 과거 동의 기록은 거부되고, 저장된 disconnectedAt은 보존된다", async () => {
+    const { consent, disconnect, rec } = setup();
+    await consent(T1);
+    await disconnect(T1 + 100);
+    const old = await consent(T1 + 50); // 해제 이전 시각의 동의 시도
+    assert.deepEqual(old, { written: false, reason: "stale" });
+    assert.equal(rec().disconnectedAt, T1 + 100, "해제 시각은 그대로");
+    assert.equal(rec().consentedAt, T1, "옛 동의도 그대로");
+    assert.equal(isValidConsent(rec(), {}, opts({ now: T1 + 200 })), false);
+  });
+  test("같은 시각(consentedAt == disconnectedAt)의 동의는 거부한다(엄격한 <)", async () => {
+    const { consent, disconnect, rec } = setup();
+    await consent(T1);
+    await disconnect(T1 + 100);
+    assert.equal((await consent(T1 + 100)).written, false);
+    assert.equal(rec().disconnectedAt, T1 + 100);
+  });
+  test("해제가 먼저 일어나고 기록이 없을 때 늦게 도착한 최초 동의(consentedAt ≤ disconnectedAt)는 거부한다", async () => {
+    const { consent, disconnect, rec } = setup();
+    assert.equal((await disconnect(T1 + 100)).disconnected, true, "기록이 없어도 tombstone을 만든다");
+    assert.equal((await consent(T1 + 90)).written, false, "해제보다 이른 최초 동의는 거부");
+    assert.equal((await consent(T1 + 100)).written, false, "같은 시각도 거부");
+    assert.equal(rec().consentedAt, undefined, "거부된 동의는 아무것도 쓰지 않는다");
+    assert.equal(rec().disconnectedAt, T1 + 100);
+  });
+  test("해제 뒤 새 명시적 재동의(해제보다 뒤)는 성공하고 다시 유효하다", async () => {
+    const { consent, disconnect, rec } = setup();
+    await consent(T1);
+    await disconnect(T1 + 100);
+    assert.deepEqual(await consent(T1 + 300), { written: true });
+    assert.equal(rec().consentedAt, T1 + 300);
+    assert.equal(rec().disconnectedAt, T1 + 100, "재동의가 해제 표시를 지우지 않는다");
+    assert.equal(isValidConsent(rec(), {}, opts({ now: T1 + 400 })), true);
+  });
+  test("disconnectedAt은 단조 증가만 한다(더 이른 해제는 무시)", async () => {
+    const { disconnect, rec } = setup();
+    await disconnect(T1 + 100);
+    assert.equal((await disconnect(T1 + 50)).disconnected, false);
+    assert.equal(rec().disconnectedAt, T1 + 100);
+    assert.equal((await disconnect(T1 + 200)).disconnected, true);
+    assert.equal(rec().disconnectedAt, T1 + 200);
+  });
+});
+
+describe("written:false를 새 동의로 오인하지 않는다", () => {
+  test("거부 결과는 written:false이고 reason이 stale이다(recorded 같은 긍정 키가 없다)", async () => {
+    const { consent } = setup();
+    await consent(T1);
+    const same = await consent(T1);
+    assert.equal(same.written, false);
+    assert.equal(same.reason, "stale");
+    assert.equal("recorded" in same, false);
+  });
+  test("거부 뒤에도 저장된 동의는 이전 값이고 그 동의로 새 grant 근거가 생기지 않는다(isValid는 저장값만 본다)", async () => {
+    const { consent, rec, disconnect } = setup();
+    await consent(T1);
+    await disconnect(T1 + 100);
+    await consent(T1 + 10); // 거부됨
+    assert.equal(rec().consentedAt, T1);
+    assert.equal(isValidConsent(rec(), {}, opts({ now: T1 + 200 })), false);
+  });
+});
+
+describe("TTL: 새 명시 동의만 계산하고 다른 경로에서는 연장하지 않는다", () => {
+  test("기록의 ttl은 consentedAt + 8h + 90일 + 10초다", async () => {
+    const { consent, rec } = setup();
+    await consent(T1);
     assert.equal(consentTtl(T1), T1 + 8 * 60 * 60 + 90 * DAY + 10);
+    assert.equal(rec().ttl, consentTtl(T1));
   });
-  test("기록은 consentedAt과 ttl을 그대로 쓴다", async () => {
-    const { store, ddb } = setup();
-    assert.deepEqual(await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 }), { recorded: true });
-    const item = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
-    assert.equal(item.consentedAt, T1);
-    assert.equal(item.ttl, consentTtl(T1));
+  test("거부된 동의와 해제는 기존 ttl을 바꾸지 않는다", async () => {
+    const { consent, rec, disconnect } = setup();
+    await consent(T1);
+    const before = rec().ttl;
+    await consent(T1 - 5);
+    await disconnect(T1 + 100);
+    assert.equal(rec().ttl, before, "해제가 ttl을 연장하지 않는다(if_not_exists)");
   });
-  test("같은 시각이나 더 오래된 값으로 다시 기록해도 바뀌지 않는다(조건 실패는 성공)", async () => {
-    const { store, ddb } = setup();
-    await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 });
-    assert.equal((await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 })).recorded, false);
-    assert.equal((await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 - 500 })).recorded, false);
-    assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).consentedAt, T1);
+  test("재사용 판정(isValidConsent)은 기록을 바꾸지 않는다", async () => {
+    const { consent, rec } = setup();
+    await consent(T1);
+    const before = JSON.stringify(rec());
+    isValidConsent(rec(), {}, opts({ now: T1 + 10, forReuse: true }));
+    assert.equal(JSON.stringify(rec()), before);
   });
-  test("더 새 동의는 기록을 대체한다", async () => {
-    const { store, ddb } = setup();
-    await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 });
-    assert.equal((await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 + 100 })).recorded, true);
-    assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).consentedAt, T1 + 100);
+  test("연결 해제 tombstone에는 consentedAt이 없고 판정에서 무효다", async () => {
+    const { disconnect, rec } = setup();
+    await disconnect(T1 + 100);
+    assert.equal(rec().consentedAt, undefined);
+    assert.equal(isValidConsent(rec(), {}, opts({ now: T1 + 200 })), false);
   });
+});
+
+describe("기록 규칙과 삭제 금지", () => {
   test("삭제 경로가 없다: 모듈 객체에 delete가 없고 DeleteCommand를 쓰지 않는다", async () => {
-    const { store, ddb } = setup();
+    const { ddb, store, consent, disconnect } = setup();
     assert.equal(typeof store.delete, "undefined");
-    await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 });
-    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 5 });
+    await consent(T1);
+    await disconnect(T1 + 5);
     assert.ok(!ddb.client.calls.includes("DeleteCommand"));
-  });
-});
-
-describe("연결 해제 뒤 재사용 거부, 새로 동의하면 허용", () => {
-  test("disconnectedAt 뒤의 기록은 재사용되지 않는다", async () => {
-    const { store, ddb } = setup();
-    await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 });
-    assert.equal((await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 })).disconnected, true);
-    const rec = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
-    assert.equal(isValidConsent(rec, {}, opts({ now: T1 + 200 })), false);
-  });
-  test("연결 해제 뒤 새 동의(consentedAt이 해제보다 나중)는 다시 유효하다", async () => {
-    const { store, ddb } = setup();
-    await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 });
-    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 });
-    await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 + 300 });
-    const rec = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
-    assert.equal(isValidConsent(rec, {}, opts({ now: T1 + 400 })), true);
-  });
-  test("기록이 없는 계정에 연결 해제를 해도 아무것도 쓰지 않는다", async () => {
-    const { store, ddb } = setup();
-    assert.equal((await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 })).disconnected, false);
-    assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }), undefined);
-  });
-});
-
-describe("회수 뒤 과거 동의 부활 금지", () => {
-  test("mcpRevokedAfter가 동의 시각 이후면 기록이 있어도 무효다", async () => {
-    const { store, ddb } = setup();
-    await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 });
-    const rec = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
-    assert.equal(isValidConsent(rec, { mcpRevokedAfter: T1 + 1 }, opts()), false);
-    assert.equal(isValidConsent(rec, { mcpRevokedAfter: T1 - 1 }, opts()), true);
-  });
-  test("회수 뒤에 도착한 옛 동의(더 오래된 consentedAt)는 기록을 되살리지 못한다", async () => {
-    const { store, ddb } = setup();
-    await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 + 50 });
-    await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 }); // 늦게 온 옛 동의
-    const rec = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
-    assert.equal(rec.consentedAt, T1 + 50);
-    assert.equal(isValidConsent(rec, { mcpRevokedAfter: T1 + 60 }, opts()), false);
-  });
-});
-
-describe("refresh 판정에는 R(8시간)을 적용하지 않는다", () => {
-  test("consentedAt이 8시간을 넘어도 refresh(forReuse=false)는 통과한다", () => {
-    const rec = { accountId: ACC, clientId: CLI, resource: RES, scope: "mcp:read", consentedAt: T1 };
-    const now = T1 + CONSENT_REUSE_WINDOW_SECONDS + 3600;
-    assert.equal(isValidConsent(rec, {}, opts({ now, forReuse: false })), true);
-    assert.equal(isValidConsent(rec, {}, opts({ now, forReuse: true })), false, "재사용(AS 세션)은 R을 넘으면 거부");
-  });
-  test("재사용에서 R 안쪽은 통과한다", () => {
-    const rec = { accountId: ACC, clientId: CLI, resource: RES, scope: "mcp:read", consentedAt: T1 };
-    assert.equal(isValidConsent(rec, {}, opts({ now: T1 + CONSENT_REUSE_WINDOW_SECONDS - 1, forReuse: true })), true);
-  });
-});
-
-describe("다른 계정·클라이언트·리소스·scope는 재사용하지 않는다", () => {
-  test("accountId, clientId, resource, scope가 하나라도 다르면 거부한다", async () => {
-    const { store, ddb } = setup();
-    await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 });
-    const rec = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
-    assert.equal(isValidConsent(rec, {}, opts({ accountId: "other" })), false);
-    assert.equal(isValidConsent(rec, {}, opts({ clientId: "other" })), false);
-    assert.equal(isValidConsent(rec, {}, opts({ resource: "https://other.example/mcp" })), false);
-    assert.equal(isValidConsent(rec, {}, opts({ scope: "mcp:write" })), false);
-    assert.equal(isValidConsent(rec, {}, opts()), true);
+    assert.ok(!ddb.client.calls.includes("PutCommand"), "기록은 UpdateItem 1회로 쓴다");
   });
   test("키는 계정과 클라이언트를 함께 쓴다. 구분자 '#'이 들어간 값은 거부한다(키 충돌 방지)", () => {
     assert.equal(consentKey(ACC, CLI), `Consent#${ACC}#${CLI}`);
     assert.throws(() => consentKey("a#b", "c"));
     assert.throws(() => consentKey("a", "b#c"));
+  });
+});
+
+describe("유효 조건: 계정·클라이언트·리소스·scope, 회수, R(8시간)", () => {
+  test("C-6: 다른 client 또는 다른 account는 무효", async () => {
+    const { consent, rec } = setup();
+    await consent(T1);
+    assert.equal(isValidConsent(rec(), {}, opts({ clientId: "other" })), false);
+    assert.equal(isValidConsent(rec(), {}, opts({ accountId: "other" })), false);
+    assert.equal(isValidConsent(rec(), {}, opts()), true);
+  });
+  test("C-7: 저장된 scope는 mcp:read만이고 mcp:write나 두 scope를 한꺼번에 요청하면 무효", async () => {
+    const { consent, rec } = setup();
+    await consent(T1);
+    assert.equal(isValidConsent(rec(), {}, opts({ scope: "mcp:write" })), false);
+    assert.equal(isValidConsent(rec(), {}, opts({ scope: "mcp:read mcp:write" })), false);
+    assert.equal(isValidConsent(rec(), {}, opts({ resource: "https://other.example/mcp" })), false);
+  });
+  test("동의 시각이 mcpRevokedAfter와 같으면 무효(부활 금지, 엄격한 >)", () => {
+    const rec = { accountId: ACC, clientId: CLI, resource: RES, scope: "mcp:read", consentedAt: T1 };
+    assert.equal(isValidConsent(rec, { mcpRevokedAfter: T1 }, opts()), false);
+    assert.equal(isValidConsent(rec, { mcpRevokedAfter: T1 - 1 }, opts()), true);
+  });
+  test("R: 재사용에서 now < consentedAt + 8h는 통과, now == consentedAt + 8h는 무효", () => {
+    const rec = { accountId: ACC, clientId: CLI, resource: RES, scope: "mcp:read", consentedAt: T1 };
+    assert.equal(isValidConsent(rec, {}, opts({ now: T1 + CONSENT_REUSE_WINDOW_SECONDS - 1, forReuse: true })), true);
+    assert.equal(isValidConsent(rec, {}, opts({ now: T1 + CONSENT_REUSE_WINDOW_SECONDS, forReuse: true })), false);
+  });
+  test("refresh 판정(forReuse=false)에는 R을 적용하지 않는다", () => {
+    const rec = { accountId: ACC, clientId: CLI, resource: RES, scope: "mcp:read", consentedAt: T1 };
+    assert.equal(isValidConsent(rec, {}, opts({ now: T1 + CONSENT_REUSE_WINDOW_SECONDS + 3600, forReuse: false })), true);
+  });
+  test("mcpRevokedAfter 값이 숫자가 아니면 fail-closed로 무효", () => {
+    const rec = { accountId: ACC, clientId: CLI, resource: RES, scope: "mcp:read", consentedAt: T1 };
+    assert.equal(isValidConsent(rec, { mcpRevokedAfter: "1" }, opts()), false);
   });
 });
