@@ -7,6 +7,9 @@
       "ranikun-labs/oh-my-ai": ["master", "dev"]
     }
   },
+  "external_review": {
+    "allowed_grades": ["low", "standard"]
+  },
   "merge_methods": {
     "integration": "rebase"
   },
