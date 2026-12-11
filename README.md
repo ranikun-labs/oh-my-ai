@@ -60,10 +60,32 @@ git clone --branch v1.0.0 \
 
 cd ~/Github/oh-my-ai
 
+# 1) 처음 한 번: 설치 적용 (install 기본은 dry-run이므로 --apply 필요)
+node scripts/oh-my-ai.mjs install --apply
+
+# 2) PATH 추가 (셸 설정 파일에도 같은 줄을 넣는다)
+export PATH="$HOME/.local/bin:$PATH"
+
+# 3) 점검: 안전 훅이 실제로 보장되는지 확인
+oh-my-ai doctor
+```
+
+단계별 확인 사항:
+
+- **PATH**: `oh-my-ai`는 `$HOME/.local/bin`에 링크된다. 이 경로가 PATH에 없으면 `oh-my-ai doctor`가 `CLI absent`와 `로컬 bin 미포함`을 경고한다. Claude 훅 래퍼는 절대 경로로 CLI를 부르므로 PATH와 무관하게 동작하지만, CLI 파일 자체가 없으면 훅은 아무것도 하지 않고 통과시킨다(무음 no-op). 이 상태는 "정상 보호"가 아니다.
+- **Codex `/hooks` 수동 신뢰**: 설치 후 Codex에서 `/hooks`를 열어 훅을 직접 검토·승인해야 한다. 자동 승인되지 않으며 `oh-my-ai doctor`에서도 Codex trust는 `unverified`로 표시된다.
+- **세션 재시작**: 설치 직후 이미 떠 있는 Claude·Codex 세션에 새 훅이 적용되는지는 이 저장소 코드로 확인되지 않는다. 새 세션을 열고 `oh-my-ai doctor`로 다시 확인한다.
+
+개발자·대체 경로 (삭제하지 않은 기존 방법):
+
+```bash
 make doctor
 make install-shared
 make doctor-strict
+./setup.sh --install-shared --dry-run   # setup.sh 직접 실행 (변경 없이 미리 보기)
 ```
+
+`make`과 `setup.sh`는 같은 설치 로직을 호출하는 대체 진입점이다. 일반 사용자는 위 `oh-my-ai` 명령을 쓰고, 스크립트 개발·CI에서 직접 제어가 필요할 때 이 경로를 쓴다.
 
 ### Opt-in Codex workflow Skills
 
@@ -296,6 +318,22 @@ Static Capability 선언은 [`capabilities/runtime-capabilities.json`](capabilit
 | Codex | `$work-start <task>` | `advertised_support: true` — Entry/Hook 계층은 Fixture로 검증됐고, prompt/file.read/file.edit/shell.execute/validation.run/result.freeform은 사용자가 직접 실행한 별도 Codex CLI 세션(`docs/testing/codex-cross-process-e2e.md`)으로 검증됨. 다만 PID·session-id 기반 프로세스 격리 증명이나 자동화된 재현은 아직 없고, session.resume/자동 Session 생성/자동 Result 회수는 여전히 `unknown` |
 
 `unknown`은 "안 되는 것"이 아니라 "아직 이 하네스가 직접 확인하지 않은 것"이다. 검증 안 된 기능을 `supported`로 과장하지 않는다.
+
+### Runtime별 실제 지원 현황
+
+근거: 능력 선언은 `capabilities/runtime-capabilities.json`, 훅 등록은 `claude/settings.json`·`codex/hooks.json`이다. 표에 없거나 근거가 없는 항목은 "미검증"이다. "미검증"을 지원으로 읽지 않는다.
+
+| 항목 | Claude Code | Codex | 원격 MCP |
+|---|---|---|---|
+| 진입 명령 (work-start) | 지원 (`/work-start`) | 지원 (`$work-start`) | 베타 개발 중 (일반 제공 아님) |
+| 파일 읽기·수정·셸 실행 | 지원 (검증됨) | 지원 (별도 Codex CLI 세션으로 검증, 자동 재현은 없음) | 미검증 |
+| 세션 재개 (session.resume) | 미지원 (`unsupported`) | unknown | 미검증 |
+| 자동 Session 생성·결과 회수 | unknown | unknown | 미검증 |
+| 안전 가드 훅 (PreToolUse) | 정의됨. CLI 부재 시 무음 no-op이라 보장 아님 | 미정의 (`codex/hooks.json`에 PreToolUse·Stop 없음) | 미검증 |
+| 훅 신뢰 확인 | 설치 후 settings 기준 (doctor 확인) | `/hooks`에서 수동 승인 필요 (자동 확인 불가) | 해당 없음 |
+
+- 안전 훅 "보장"은 훅이 등록되어 있고, CLI가 실행 가능하고, 가드 이벤트가 정의된 경우에만 성립한다. `oh-my-ai doctor`의 "안전 훅 보장" 절이 이 세 조건을 나눠 보여 준다.
+- Codex는 PreToolUse 가드가 없으므로 Codex에서 명령 실행 전 차단을 기대하지 않는다.
 
 ### Explicit Work-start Entry
 

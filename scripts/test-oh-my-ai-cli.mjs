@@ -635,6 +635,32 @@ test("doctor: prints bootstrap hint when ohmyai entrypoints are absent", () => {
   assert.match(r.stdout, /Windows Native/);
 });
 
+// RPL-214: CLI 부재 시 훅 래퍼는 무음 no-op 이므로 "안전 훅 미보장"으로 경고하고, strict 에서는 실패로 본다.
+test("doctor: CLI absent -> safe hooks NOT guaranteed warning; strict fails with safe-hook reason", () => {
+  const sb = makeFixture("doctor-safe-hook-absent");
+  const r = cli(sb, ["doctor"]);
+  assert.match(r.stdout, /=== 안전 훅 보장/);
+  assert.match(r.stdout, /claude 안전 훅 미보장/);
+  assert.match(r.stdout, /WARN CLI\(oh-my-ai\) absent: 훅 래퍼가 무음 no-op/);
+  assert.match(r.stdout, /codex 안전 훅 +미보장/);
+  assert.match(r.stdout, /PreToolUse·Stop 가드가 없습니다/);
+  assert.doesNotMatch(r.stdout, /safe-hook CLI missing/);
+  const strict = cli(sb, ["doctor", "--strict"]);
+  assert.match(strict.stdout, /safe-hook CLI missing/);
+  assert.notEqual(strict.status, 0);
+});
+
+test("doctor: CLI present -> CLI ready line, no safe-hook CLI failure in strict", () => {
+  const sb = makeFixture("doctor-safe-hook-ready");
+  fs.mkdirSync(sb.bin, { recursive: true });
+  fs.symlinkSync(path.join(sb.clone, "scripts", "oh-my-ai.mjs"), path.join(sb.bin, "oh-my-ai"));
+  const r = cli(sb, ["doctor"]);
+  assert.match(r.stdout, /oh-my-ai CLI +ready/);
+  assert.doesNotMatch(r.stdout, /WARN CLI\(oh-my-ai\)/);
+  const strict = cli(sb, ["doctor", "--strict"]);
+  assert.doesNotMatch(strict.stdout, /safe-hook CLI missing/);
+});
+
 function coreOf(dir) {
   return coreIdsOf(discoverSkills(dir)).filter(e => e.present).map(e => e.skill);
 }

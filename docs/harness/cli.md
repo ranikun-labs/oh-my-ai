@@ -34,7 +34,7 @@ ohmyai status                             # 설치 결과 확인 (또는 node sc
 |------|---------|-----------|
 | `ohmyai version` / `--version` | `VERSION` + git 짧은 SHA(+dirty) | 직접 |
 | `ohmyai status [--json]` | 한 화면 요약 (읽기 전용). OK/WARN/FAIL 집계 후 `doctor` 안내 | skill-discovery, merge-runtime-hooks, render-instructions(임시 복사본) |
-| `ohmyai doctor [--strict]` | 점검 결과 + 상태별 수정 안내 | `setup.sh --doctor`, `setup.sh --doctor-dev-main-flow` |
+| `ohmyai doctor [--strict]` | 점검 결과 + 상태별 수정 안내 + 안전 훅 보장 절(RPL-214). `--strict`에서는 `oh-my-ai` CLI 부재를 실패로 본다 | `setup.sh --doctor`, `setup.sh --doctor-dev-main-flow` |
 | `ohmyai install [--profile N] [--dev-main-flow [--with-handoff] [--with-record-sync] [--with-spec]] [--apply]` | 기본은 dry-run. `--apply` 해야 변경 | `setup.sh --install-shared` / `--install-profile` / `--install-dev-main-flow` |
 | `ohmyai update [--ref REF] [--apply]` | `git fetch` 후 기준 ref(기본 `origin/master`)와 비교 | git; `--apply` 시 render + doctor |
 | `ohmyai config list|get|set` | 사용자 설정 조회·저장 | 직접 (`config.json`) |
@@ -50,28 +50,48 @@ Hook 설정과 스크립트가 `oh-my-ai <internal>` 형태로 호출하는 경�
 
 저장된 설정 값, 실제 동작, 설치된 것, 이 소스를 구분해서 보여 준다. **저장된 값이 곧 실행된 값은 아니다.**
 
+아래는 빈 HOME(임시 디렉터리)에서 이 소스를 대상으로 실행한 실제 출력 형식이다(RPL-214 시점). 값은 환경마다 다르다.
+
 ```
 ohmyai status
-  version       1.0.0 (git befe8b3, dirty)
-  ...
-  config        update.policy=AUTO · context.inject=on · preload=0
+  version       1.0.0 (git 23a414f, dirty)
+  source        <repo path>  branch=<branch>  dirty=yes
+  instructions  OK (generated files match sources)
+  policy        execution=patch-with-approval (default)
+  policy        approval=report (default)
+  policy        run_mode=goal (default)
+  policy        preset=standard (default)
+  runtimes      claude: not detected (<CLAUDE_DIR>)  codex: not detected (<CODEX_DIR>)
+  core skills   claude 0/14 · codex 0/14 (ready/total)
+  hooks         claude: incomplete/enabled · codex: incomplete/enabled (configured/enabled)
+  entrypoints   ohmyai=absent oh-my-ai=absent
+  config        update.policy=CHECK · context.inject=on · preload=0
+  update.policy    CHECK (default)
+  context.inject   on (default)
+  context.preload  0개 (default)
+  integration   default: dev · ranikun-labs/oh-my-ai: master,dev (policy-file)
+  merge method  rebase (policy-file)
+  review policy <repo>/config/review-policy.json (기준: origin/master)
+  model policy  not configured
   -- setting vs effective (저장된 값과 실제 동작은 다를 수 있음) --
-  update.policy    AUTO → stored; auto-run NOT IMPLEMENTED (behaves as CHECK)
+  update.policy    CHECK → manual only (no automatic run path exists)
   context.inject   on → not effective: hooks not installed/other source
   context.preload  [] → not injected (empty list)
   -- installed vs this source --
   entrypoint ohmyai    absent
   entrypoint oh-my-ai  absent
-  core links    claude this=0 other=0 absent=11 · codex this=0 other=0 absent=11
+  core links    claude this=0 other=0 absent=14 · codex this=0 other=0 absent=14
   PATH          local bin NOT on PATH (see bootstrap in docs/harness/cli.md)
   -- discovery and guards --
-  skill files   11/12 Core present in this source
+  skill files   14/14 Core present in this source
   discovery     NOT_VERIFIED (requires runtime E2E)
-  hook entries  claude configured=incomplete enabled=enabled · codex ... (registration is not protection)
+  hook entries  claude configured=incomplete enabled=enabled · codex configured=incomplete enabled=enabled (registration is not protection)
   git-identity  not installed
-  checks        OK 3 · WARN 31 · FAIL 0
+  checks        OK 6 · WARN 37 · FAIL 0
   next          ohmyai doctor  (details and fix hints)
 ```
+
+`status`는 안전 훅 보장 여부를 아직 별도 절로 판정하지 않는다. 그 판정은 `ohmyai doctor`의 `=== 안전 훅 보장 (등록 ≠ 보장) ===` 절이 한다(아래 doctor 절 참고).
 
 - **설정 vs 실제**: `context.inject=on` 은 설치된 훅이 **이 소스**의 `oh-my-ai` 진입점을 가리킬 때만
   `effective: hook reads config (vX @ HEAD)` 가 된다. 아니면 `not effective`.
