@@ -51,8 +51,10 @@ const WRITE_COMMAND_KEYS = ["PutCommand", "UpdateCommand", "DeleteCommand", "Tra
 // 쓰기 판별은 주입받은 명령 클래스와 instanceof 로 한다. 클래스 이름 문자열에는 기대지 않는다.
 const isReadCommand = (commands, command) => ["GetCommand", "QueryCommand"].some((k) => typeof commands?.[k] === "function" && command instanceof commands[k]);
 const isWriteCommand = (commands, command) => WRITE_COMMAND_KEYS.some((k) => typeof commands?.[k] === "function" && command instanceof commands[k]);
-// 스로틀성 오류(어댑터가 StorageUnavailableError로 감싼 것 포함)인지 본다.
-const isThrottleLike = (err) => err instanceof StorageUnavailableError || isThrottle(err?.name) || isThrottle(err?.cause?.name);
+// 원인 오류 이름을 돌려준다. StorageUnavailableError로 감싼 경우 원인(cause)의 이름을 본다(감싸기 자체로 스로틀이라고 보지 않는다).
+export const throttleNameOf = (err) => (err instanceof StorageUnavailableError ? err.cause?.name : err?.name);
+// 스로틀성 오류(원인 기준)인지 본다. IAM·저장소 장애 같은 다른 원인은 스로틀이 아니다.
+const isThrottleLike = (err) => isThrottle(throttleNameOf(err));
 export const revokeRetryPk = (grantId) => `RevokeRetry#${grantId}`;
 export const HASHED_MODELS = Object.freeze(new Set(["AccessToken", "RefreshToken", "AuthorizationCode"]));
 export const KIND_BY_MODEL = Object.freeze({
@@ -84,8 +86,8 @@ export class ConsumeConflictError extends errors.InvalidGrant {
   }
 }
 
-// O-2(시계 오차 허용값)는 계약 §16에서 아직 결정되지 않았다. 결정 전까지 0을 쓴다. 정리(TTL) 시점에만 영향을 준다.
-export const DEFAULT_CLOCK_SKEW_SECONDS = 10; // TTL 정리용 여유(C5). 판정(expiresAt 비교)에는 쓰지 않는다.
+// O-2(시계 오차 허용값): 10초. 정리(TTL) 시점에만 영향을 준다. 판정(expiresAt 비교)에는 쓰지 않는다.
+export const DEFAULT_CLOCK_SKEW_SECONDS = 10;
 
 export function createDynamoAdapterFactory({
   client, commands, tableName, now = () => Math.floor(Date.now() / 1000), clockSkewSeconds = DEFAULT_CLOCK_SKEW_SECONDS,

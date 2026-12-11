@@ -348,3 +348,33 @@ describe("M20-5: 삭제 경합 보존, 마감 검사, 쓰기 판별 (불변식 3
     }
   });
 });
+
+// RPL-448 PR 439 R1 MINOR-1: 감싼 오류는 원인 오류 이름으로 판단한다. IAM·저장소 장애는 throttle로 세지 않고 실패로 닫는다.
+describe("MINOR-1: 예약 실행은 원인 오류 이름으로만 스로틀을 판단한다", () => {
+  test("읽기 중 AccessDeniedException은 reject되어 Errors 경보가 울린다 (수정 전 FAIL: throttle로 처리)", async () => {
+    const clock = makeClock(5000);
+    const ddb = createFakeDynamo();
+    seedMarker(ddb, "iam1", { nextAt: 0 });
+    ddb.client.hook = (name, input) => {
+      if (name === "GetCommand" && String(input?.Key?.pk ?? "").startsWith("RevokeRetry#")) {
+        throw Object.assign(new Error("injected denied"), { name: "AccessDeniedException" });
+      }
+    };
+    await assert.rejects(runScheduled(ddb, clock));
+    ddb.client.hook = null;
+  });
+
+  test("진짜 throttle은 여전히 stoppedBy:'throttle'로 처리한다 (회귀 방지)", async () => {
+    const clock = makeClock(5000);
+    const ddb = createFakeDynamo();
+    seedMarker(ddb, "th-real", { nextAt: 0 });
+    ddb.client.hook = (name, input) => {
+      if (name === "GetCommand" && String(input?.Key?.pk ?? "").startsWith("RevokeRetry#")) {
+        throw Object.assign(new Error("injected throttle"), { name: "ThrottlingError" });
+      }
+    };
+    const s = await runScheduled(ddb, clock);
+    ddb.client.hook = null;
+    assert.equal(s.stoppedBy, "throttle");
+  });
+});
