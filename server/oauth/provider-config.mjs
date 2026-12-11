@@ -16,11 +16,11 @@ import { isLoadedProviderKeys } from "./keys.mjs";
 import { judgeAccount } from "./account-policy.mjs";
 import { StorageUnavailableError } from "./dynamo-adapter.mjs";
 
-// 계정 판정이 "이 계정으로는 발급·갱신하지 않는다"로 보는 사유. 이 사유면 findAccount는 undefined를 돌려 발급을 거부한다.
-// 그 밖의 거부(유휴·절대 수명, 차단 시각)는 grant를 폐기하고 invalid_grant를 던진다. 읽기 실패는 StorageUnavailableError(503)다.
 // AS 세션 절대 수명(계약 §10.2 O-12): 로그인(loginTs) 시각부터 8시간. 갱신(rolling)으로 연장되지 않는다.
 export const SESSION_ABSOLUTE_SECONDS = 8 * 60 * 60;
 
+// 계정 판정이 "이 계정으로는 발급·갱신하지 않는다"로 보는 사유. 이 사유면 findAccount는 undefined를 돌려 발급을 거부한다.
+// 그 밖의 거부(유휴·절대 수명, 차단 시각)는 grant를 폐기하고 invalid_grant를 던진다. 읽기 실패는 StorageUnavailableError(503)다.
 const ACCOUNT_DENIAL_REASONS = new Set(["account_not_active", "dev_ai_access_not_granted"]);
 
 export const MCP_SCOPE = "mcp:read";
