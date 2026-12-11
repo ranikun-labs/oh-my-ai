@@ -160,6 +160,14 @@ Policy permission (checks 1-8) and runtime capability (check 9) are separate inp
 
 Nothing is substituted automatically. A denied request stays denied. A substitute is evaluated only when the caller explicitly passes `substitute`, and then only if the exact pair is listed. The substitute is evaluated in full (every check above) and is never a shortcut around policy. A default cannot point at an OFF option, so disabling a model that a default uses makes the policy invalid until the default is moved in the same change.
 
+### Pre-registered single-step escalation (RPL-262)
+
+This is the only exception to "no implicit fallback", and it is not implemented in the resolver. After the same Writer failure repeats twice (same failure fingerprint), the adaptive-goal-closure playbook may re-dispatch that one Slice once to a one-step higher tier that the private policy registers. Rules:
+
+- The resolver and `selectDefault` are unchanged. A request for the escalated tier still goes through `resolveModelSelection` in full.
+- No registration means no escalation (fail-closed). The `escalation` key is not yet accepted by `validateModelPolicy`, so a policy that adds it fails with `POLICY_INVALID`. The registration format is pending a separate change.
+- Requested and effective settings stay separate. Unobserved values are `UNKNOWN`.
+
 ### Evaluation reference
 
 `evaluation_ref` has no effect on any decision. A test asserts that changing it leaves every decision identical.

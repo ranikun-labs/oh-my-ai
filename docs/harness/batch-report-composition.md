@@ -16,6 +16,7 @@
 | 진행 신호 `[묶음] n/m 완료 (작업명)` 한 줄, 에이전트별 긴 보고 억제 | batch-report `start` | 소유, 본문에 기술 | SKILL §1 |
 | 입력 envelope, 결과별 추출, 집계(최악 상태·출처·충돌·보존) | batch-report | 소유, 본문에 기술 | SKILL §2–§4 |
 | 긴급 실패, 독립 Reviewer BLOCKER/MAJOR Finding, 보안 문제, Owner Gate의 즉시 보고 | 호출자 계약 | 참조만, 묶음 종료까지 지연 금지 | SKILL §1 |
+| CRITICAL 반복 실패(같은 지문 1회만 알림; 내용: Jira/PR, 문제, 실패 횟수·근거, 승격 모델·강도, 다음 실행·중단 조건) | adaptive-goal-closure 2회 실패 승격 규칙 | 참조만, 묶음 종료까지 지연 금지 | adaptive-goal-closure "Two-failure escalation" (RPL-262) |
 | 검증 전제를 뒤집는 발견, 비용·타인 영향(예: 공유 Runner 중지로 팀원 CI 대기), 승인 범위 이탈·hook 우회 시도 | 호출자 계약 | 참조만, 묶음 종료까지 지연 금지 | SKILL §1·§4 (운영 사례 반영, 호출자 목록에 추가) |
 | blocker, handoff, recovery, AttemptOutcome, 필수 checkpoint의 즉시 갱신 | dev-main-flow F4 계약 | 참조만 | PR #211 `skills/dev-main-flow/SKILL.md` 77행 |
 | PR 본문·Jira·F1 요약 같은 일반 갱신의 F4 fan-in 일괄 반영 | dev-main-flow F4 | 참조만 | PR #211 77행 |
