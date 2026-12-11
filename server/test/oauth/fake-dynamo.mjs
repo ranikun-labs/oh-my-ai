@@ -2,8 +2,8 @@
 //
 // 지원 범위(이 밖은 모두 명시적으로 던진다):
 //   - 명령: Get, Put, Update, Delete, Query(GSI 등치·revoke-retry 색인), TransactWrite.
-//   - 키 스키마: 테이블마다 Primary Key 속성 목록을 정한다. 기본은 ["pk"](토큰·grant·oauth-state 테이블).
-//     schemas 옵션으로 다른 키를 명시한다(예: 계정 상태 테이블 ["accountId"], 핸드오프 테이블 ["nonceHash"]).
+//   - 키 스키마: DEFAULT_TABLE_SCHEMAS 표에 이름별로 명시한다(토큰·oauth-state는 pk, 계정 상태는 accountId, 핸드오프는 nonceHash).
+//     표에 없는 테이블은 ResourceNotFoundException으로 실패한다. schemas 옵션으로 표를 덮어쓸 수 있다.
 //     Get·Update·Delete의 Key는 스키마 속성과 정확히 같아야 한다(누락·추가 속성 거부). Put의 Item은 스키마 속성을 모두 가져야 한다.
 //     위반은 DynamoDB의 ValidationException과 같은 이름의 오류로 던진다.
 //   - 조건식: 괄호, AND, OR를 DynamoDB 우선순위(AND가 OR보다 먼저, 괄호가 가장 먼저)로 평가한다.
@@ -198,7 +198,32 @@ function applyUpdateExpression(input, existing) {
   return next;
 }
 
+// 기본 테이블 키 스키마 표(RPL-448). 이 저장소 테스트와 코드가 쓰는 테이블 이름을 명시한다.
+// - 토큰·grant·oauth-state 테이블: pk
+// - 계정 상태 테이블(§17.2.a): accountId
+// - 핸드오프 테이블(§17.2.b): nonceHash
+// 표에 없는 테이블은 실패한다(ResourceNotFoundException). 첫 Put에서 키를 추정하지 않는다.
+export const DEFAULT_TABLE_SCHEMAS = Object.freeze({
+  "harden-test-table": Object.freeze(["pk"]),
+  "live-token-table": Object.freeze(["pk"]),
+  "oauth-test-table": Object.freeze(["pk"]),
+  "oauth-entry-test-table": Object.freeze(["pk"]),
+  "revoke-retry-test-table": Object.freeze(["pk"]),
+  "m20-scheduled-test-table": Object.freeze(["pk"]),
+  "test-oauth-state": Object.freeze(["pk"]),
+  "unused-token-table": Object.freeze(["pk"]),
+  "harden-status-table": Object.freeze(["accountId"]),
+  "live-status-table": Object.freeze(["accountId"]),
+  "oauth-entry-status-table": Object.freeze(["accountId"]),
+  "account-status-test-table": Object.freeze(["accountId"]),
+  "test-account-status": Object.freeze(["accountId"]),
+  "detail-account-status": Object.freeze(["accountId"]),
+  "test-platform-identity-handoff": Object.freeze(["nonceHash"]),
+});
+
 export function createFakeDynamo({ gsiLagMs = 0, schemas = {} } = {}) {
+  // schemas 옵션은 기본 표를 덮어쓴다(같은 이름이면 옵션이 이긴다).
+  const keySchemas = { ...DEFAULT_TABLE_SCHEMAS, ...schemas };
   // key: `${TableName}|${키 JSON}` -> { item, writtenAt }
   const tables = new Map();
   const table = (name) => {
@@ -206,7 +231,15 @@ export function createFakeDynamo({ gsiLagMs = 0, schemas = {} } = {}) {
     return tables.get(name);
   };
   const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
-  const schemaOf = (tableName) => schemas[tableName] ?? ["pk"]; // 선언이 없으면 토큰·oauth-state 규칙(pk)
+  const schemaOf = (tableName) => {
+    const s = keySchemas[tableName];
+    if (s === undefined) {
+      const err = new Error(`fake-dynamo: 키 스키마가 선언되지 않은 테이블 ${tableName}`);
+      err.name = "ResourceNotFoundException";
+      throw err;
+    }
+    return s;
+  };
 
   // 키 스키마 검증. exact=true면 Key가 스키마 속성과 정확히 같아야 한다(Get·Update·Delete).
   const checkKey = (tableName, Key) => {
@@ -247,8 +280,8 @@ export function createFakeDynamo({ gsiLagMs = 0, schemas = {} } = {}) {
         return { Item: clone(rec?.item) };
       }
       if (command instanceof PutCommand) {
+        const Key = keyFromItem(input.TableName, input.Item); // 스키마 확인을 먼저 한다(없는 테이블이면 여기서 던진다)
         const t = table(input.TableName);
-        const Key = keyFromItem(input.TableName, input.Item);
         const k = keyOf(input.TableName, Key);
         if (input.ConditionExpression && !evalCondition(input.ConditionExpression, t.get(k)?.item, input.ExpressionAttributeNames ?? {}, input.ExpressionAttributeValues ?? {})) {
           throw conditionalFail();
@@ -257,8 +290,8 @@ export function createFakeDynamo({ gsiLagMs = 0, schemas = {} } = {}) {
         return {};
       }
       if (command instanceof UpdateCommand) {
+        checkKey(input.TableName, input.Key); // 스키마 확인을 먼저 한다
         const t = table(input.TableName);
-        checkKey(input.TableName, input.Key);
         const k = keyOf(input.TableName, input.Key);
         const existing = t.get(k)?.item;
         if (!evalCondition(input.ConditionExpression, existing, input.ExpressionAttributeNames ?? {}, input.ExpressionAttributeValues ?? {})) throw conditionalFail();
