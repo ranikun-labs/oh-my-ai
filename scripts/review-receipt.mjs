@@ -6,16 +6,22 @@
 //       [--reviewer-effort-effective <low|medium|high|xhigh|max>]   (RPL-460: 런타임이 실제로 확인한 강도. 생략 시 UNKNOWN)
 //       ※ CLI 는 관측을 스스로 증명하지 못한다. 호출자가 런타임에서 본 값을 넘기는 것이고, 넘긴 값의 진위는 여기서 확인하지 않는다.
 //       [--review-kind delta --base-sha <40hex> --delta-grade <g>]   (생략 시 full. delta 는 이전 full 영수증 위에서만 인정)
+//   [RPL-511 외부 검수] --reviewer-provider external --external-reviewer <라벨 예: gpt> --owner-confirmation <Owner 확인 원문/참조>
+//       --recorded-by <기록자 id 예: main> --verdict-text-file <판정 원문 파일> --writer-id <id> --grade <low|standard> ...
+//       판정 원문 sha256 은 기록 무결성용이며 신원 인증이 아니다. 같은 PR·HEAD 에는 Owner 확인 1회면 충분하다.
+//       모델·강도는 UNKNOWN 으로 기록된다(--reviewer-model·--reviewer-effort·--reviewer-effort-effective 는 쓸 수 없다). Owner 확인은 출처·수용 확인이지 모델·강도 관측이 아니다.
 //   node scripts/review-receipt.mjs verify --repo <o/r> --pr <n> --sha <40hex>
 // 종료 코드: verify 통과 0, 거부 1, 사용법 오류 2.
 // 저장 위치: ${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/review-receipts/ (OH_MY_AI_STATE_ROOT 로 덮어쓸 수 있다).
+import fs from "node:fs";
 import { fileURLToPath } from "node:url";
-import { RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN } from "./lib/review-receipt.mjs";
+import { RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN } from "./lib/review-receipt.mjs";
 import { EFFORT_LEVELS } from "./lib/model-policy.mjs";
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 const USAGE = `사용법:
   node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard|high|gate|expert> [--reviewer-provider <codex|claude>] --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id> [--reviewer-effort-effective <${EFFORT_LEVELS.join("|")}>] [--review-kind delta --base-sha <40hex> --delta-grade <g>]
+  node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard> --reviewer-provider external --external-reviewer <label> --owner-confirmation <text> --recorded-by <id> --verdict-text-file <path> --round <n> --blocker <n> --major <n> --minor <n> --writer-id <id>   (RPL-511 외부 검수)
   node scripts/review-receipt.mjs verify --repo <o/r> --pr <n> --sha <40hex>`;
 
 const VALUE_FLAGS = {
@@ -25,6 +31,8 @@ const VALUE_FLAGS = {
   "--reviewer-id": "reviewer_id", "--writer-id": "writer_id", "--reviewer-provider": "reviewer_provider",
   "--review-kind": "review_kind", "--base-sha": "base_sha", "--delta-grade": "delta_grade",
   "--reviewer-effort-effective": "reviewer_effort_effective",
+  "--external-reviewer": "external_reviewer", "--owner-confirmation": "owner_confirmation",
+  "--recorded-by": "recorded_by", "--verdict-text-file": "verdict_text_file",
 };
 
 export function parseCliArgs(argv) {
@@ -42,8 +50,31 @@ export function parseCliArgs(argv) {
   if (!SHA_RE.test(raw.sha ?? "")) throw new Error("--sha 는 40자리 소문자 hex 전체 SHA여야 합니다");
   const base = { cmd, repo: raw.repo, pr: Number(raw.pr), sha: raw.sha };
   if (cmd === "verify") return base;
-  if (raw.reviewer_provider !== undefined && !REVIEWER_PROVIDERS.includes(raw.reviewer_provider)) {
-    throw new Error(`--reviewer-provider 는 ${REVIEWER_PROVIDERS.join("|")} 중 하나여야 합니다`);
+  if (raw.reviewer_provider !== undefined && !RECEIPT_PROVIDERS.includes(raw.reviewer_provider)) {
+    throw new Error(`--reviewer-provider 는 ${RECEIPT_PROVIDERS.join("|")} 중 하나여야 합니다`);
+  }
+  const isExternal = raw.reviewer_provider === EXTERNAL_PROVIDER;
+  const EXTERNAL_ONLY = ["external_reviewer", "owner_confirmation", "recorded_by", "verdict_text_file"];
+  if (!isExternal && EXTERNAL_ONLY.some((k) => raw[k] !== undefined)) {
+    throw new Error("--external-reviewer·--owner-confirmation·--recorded-by·--verdict-text-file 은 --reviewer-provider external 일 때만 쓸 수 있습니다");
+  }
+  let externalFields = {};
+  if (isExternal) {
+    for (const k of EXTERNAL_ONLY) if (typeof raw[k] !== "string" || raw[k].trim() === "") throw new Error(`외부 검수 기록은 --${k.replaceAll("_", "-")} 가 필요합니다(비어 있으면 안 됩니다)`);
+    // 모델·강도는 관측한 적이 없다. 지어내지 못하도록 외부 검수에서는 이 옵션을 받지 않는다.
+    for (const k of ["reviewer_model", "reviewer_effort", "reviewer_effort_effective"]) {
+      if (raw[k] !== undefined) throw new Error(`외부 검수 기록에는 --${k.replaceAll("_", "-")} 를 쓸 수 없습니다(모델·강도는 UNKNOWN 으로 기록됩니다)`);
+    }
+    if ((raw.review_kind ?? "full") !== "full") throw new Error("외부 검수 기록은 full 만 인정됩니다");
+    // 허용 등급은 정책(external_review.allowed_grades)이 정한다. 기록은 허용하되 verify 와 record 직후 판정이 정책으로 거른다.
+    if (typeof raw.writer_id !== "string" || raw.writer_id === "") throw new Error("외부 검수 기록은 --writer-id 가 필요합니다");
+    let text;
+    try { text = fs.readFileSync(raw.verdict_text_file, "utf8"); } catch (e) { throw new Error(`--verdict-text-file 을 읽지 못했습니다: ${e.code ?? e.message}`); }
+    if (text.trim() === "") throw new Error("--verdict-text-file 이 비어 있습니다");
+    externalFields = {
+      external_reviewer: raw.external_reviewer, owner_confirmation: raw.owner_confirmation, recorded_by: raw.recorded_by,
+      verdict_text: text, verdict_text_sha256: sha256Hex(text),
+    };
   }
   const counts = {};
   for (const k of ["blocker", "major", "minor"]) {
@@ -56,7 +87,7 @@ export function parseCliArgs(argv) {
   if (raw.reviewer_effort_effective !== undefined && !EFFORT_LEVELS.includes(raw.reviewer_effort_effective)) {
     throw new Error(`--reviewer-effort-effective 는 ${EFFORT_LEVELS.join("|")} 중 하나여야 합니다`);
   }
-  const effort = raw.reviewer_effort_effective === undefined
+  const effort = isExternal || raw.reviewer_effort_effective === undefined
     ? { reviewer_effort_effective: EFFORT_UNKNOWN, effort_evidence: "requested_only" }
     : { reviewer_effort_effective: raw.reviewer_effort_effective, effort_evidence: "runtime_observed" };
   const kind = raw.review_kind ?? "full";
@@ -77,12 +108,13 @@ export function parseCliArgs(argv) {
     verdict: raw.verdict,
     grade: raw.grade,
     reviewer_provider: raw.reviewer_provider ?? "claude",
-    reviewer_model: raw.reviewer_model,
-    reviewer_effort: raw.reviewer_effort,
+    reviewer_model: isExternal ? "UNKNOWN" : raw.reviewer_model,
+    reviewer_effort: isExternal ? "UNKNOWN" : raw.reviewer_effort,
+    ...externalFields,
     ...effort,
     round: Number(raw.round),
     findings: counts,
-    reviewer_id: raw.reviewer_id ?? null,
+    reviewer_id: isExternal ? raw.external_reviewer : (raw.reviewer_id ?? null),
     writer_id: raw.writer_id ?? null,
   };
 }
@@ -107,6 +139,9 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
     findings: opts.findings,
     reviewer_id: opts.reviewer_id,
     writer_id: opts.writer_id,
+    ...(opts.reviewer_provider === "external"
+      ? { external_reviewer: opts.external_reviewer, owner_confirmation: opts.owner_confirmation, recorded_by: opts.recorded_by, verdict_text: opts.verdict_text, verdict_text_sha256: opts.verdict_text_sha256 }
+      : {}),
     recorded_at: now().toISOString(),
   };
   const file = writeReviewReceipt(receipt, { root: receiptRoot(env) });

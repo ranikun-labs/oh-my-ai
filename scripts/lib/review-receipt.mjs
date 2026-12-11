@@ -4,6 +4,7 @@
 // 한계(정직하게): 영수증은 사용자 로컬 파일이라 서명이 없다. 같은 머신의 AI가 위조할 수 있다.
 // 보안 경계가 아니라 "깜빡 방지" 장치다. 기본 거부(fail-closed) 방향으로만 판정한다.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +18,14 @@ export const REQUIRED_VERDICT = "MERGE_READY";
 // RPL-395: 등급 서열(낮은 → 높은). 영수증 등급은 이 중 하나여야 하고, 검수자는 같은 등급 이상이어야 한다.
 export const GRADE_ORDER = REVIEW_GRADES;
 export const REVIEWER_PROVIDERS = Object.freeze(["codex", "claude"]);
+// RPL-511 (Owner 2026-12-11 P0): 외부 검수(예: GPT) 판정을 Owner 확인과 함께 기록하는 출처. 내부 provider 목록(REVIEWER_PROVIDERS)과 분리한다.
+// 외부 검수를 허용할 등급은 config/review-policy.json 의 external_review.allowed_grades 가 정한다(병합 판정은 base-ref 에서 읽는다). 키가 없거나 깨지면 외부 검수는 거부한다(fail-closed).
+// 정책이 high·gate·expert 를 적어도 코드 상한(ADVISORY_CEILING)을 넘지 못한다. 모델·강도는 관측한 적이 없으므로 항상 UNKNOWN 이다.
+// verdict_text_sha256 은 "기록 무결성"(기록 뒤 원문이 바뀌지 않았는지)용이지 신원 인증이 아니다. 판정자가 누구인지는 owner_confirmation 이 근거이며 서명이 아니다.
+export const EXTERNAL_PROVIDER = "external";
+export const RECEIPT_PROVIDERS = Object.freeze([...REVIEWER_PROVIDERS, EXTERNAL_PROVIDER]);
+export const sha256Hex = (text) => createHash("sha256").update(text, "utf8").digest("hex");
+const nonEmptyString = (v) => typeof v === "string" && v.trim() !== "";
 // RPL-421: 영수증 provider(claude|codex)와 비공개 정책 review_grades 의 provider(anthropic|openai)는 이름 체계가 다르다.
 // 이 매핑은 비공개 정책 조회 직전(reviewerCovers)에만 쓴다. 목록에 없는 provider 는 null 이 되어 거부된다.
 const RECEIPT_TO_POLICY_PROVIDER = Object.freeze({ claude: "anthropic", codex: "openai" });
@@ -122,6 +131,8 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
     mergeMethod: FALLBACK_MERGE_METHOD,
     sources: { integration: "default", mergeMethod: "default", evidenceMode: "default" },
     evidenceMode: FALLBACK_EVIDENCE_MODE,
+    // RPL-511: 외부 검수 허용 등급. 기본은 빈 목록(거부). 정책 파일이 명시해야 열린다.
+    externalReview: Object.freeze({ allowedGrades: Object.freeze([]) }),
     path: policyPath,
     trust: trust === "base-ref" ? BASE_REF : "file",
     warnings: [],
@@ -204,6 +215,17 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
       }
       out.evidenceMode = Object.freeze({ default: "STRICT", grades: Object.freeze(grades) });
       out.sources.evidenceMode = ok ? "policy-file" : "policy-file-partial";
+    }
+  }
+  // RPL-511: external_review.allowed_grades. 등급 이름 배열만 받고 ADVISORY 상한 밖 등급은 버린다. 형식이 틀리면 전부 거부(빈 목록).
+  if (raw?.external_review !== undefined) {
+    const ag = raw.external_review?.allowed_grades;
+    if (!Array.isArray(ag) || ag.some((g) => typeof g !== "string" || !GRADE_ORDER.includes(g))) {
+      out.warnings.push("external_review.allowed_grades 는 등급 이름 배열이어야 합니다 → 외부 검수 거부");
+    } else {
+      const kept = ag.filter((g) => ADVISORY_CEILING.includes(g));
+      if (kept.length !== ag.length) out.warnings.push(`external_review.allowed_grades: ${ADVISORY_CEILING.join("|")} 밖의 등급은 무시합니다`);
+      out.externalReview = Object.freeze({ allowedGrades: Object.freeze(kept) });
     }
   }
   return out;
@@ -357,7 +379,7 @@ export function receiptShapeProblem(r) {
   if (typeof r.head_sha !== "string" || !SHA_RE.test(r.head_sha)) return "head_sha는 40자리 소문자 hex여야 합니다";
   if (typeof r.verdict !== "string") return "verdict 누락";
   if (!GRADE_ORDER.includes(r.grade)) return `grade는 ${GRADE_ORDER.join("|")} 중 하나여야 합니다`;
-  if (r.reviewer_provider !== undefined && !REVIEWER_PROVIDERS.includes(r.reviewer_provider)) return `reviewer_provider는 ${REVIEWER_PROVIDERS.join("|")} 중 하나여야 합니다`;
+  if (r.reviewer_provider !== undefined && !RECEIPT_PROVIDERS.includes(r.reviewer_provider)) return `reviewer_provider는 ${RECEIPT_PROVIDERS.join("|")} 중 하나여야 합니다`;
   if (r.review_kind !== undefined && !REVIEW_KINDS.includes(r.review_kind)) return `review_kind는 ${REVIEW_KINDS.join("|")} 중 하나여야 합니다`;
   if (r.review_kind === "delta") {
     if (typeof r.base_sha !== "string" || !SHA_RE.test(r.base_sha)) return "delta 검수 기록은 base_sha(40자리 소문자 hex)가 필요합니다";
@@ -375,6 +397,16 @@ export function receiptShapeProblem(r) {
     if ((r.reviewer_effort_effective === EFFORT_UNKNOWN) !== (r.effort_evidence === "requested_only")) {
       return "effort_evidence와 reviewer_effort_effective가 맞지 않습니다(UNKNOWN은 requested_only, 관측 강도는 runtime_observed)";
     }
+  }
+  if (r.reviewer_provider === EXTERNAL_PROVIDER) {
+    // RPL-511: 외부 검수는 모델·강도를 관측하지 않았으므로 UNKNOWN 만 허용한다(지어낸 값 금지). full 만 인정한다.
+    if (r.review_kind === "delta") return "외부 검수 기록은 full 만 인정합니다(delta 불가)";
+    if (r.reviewer_model !== EFFORT_UNKNOWN || r.reviewer_effort !== EFFORT_UNKNOWN) return "외부 검수 기록의 모델·강도는 UNKNOWN 이어야 합니다";
+    if (r.reviewer_effort_effective !== EFFORT_UNKNOWN || r.effort_evidence !== "requested_only") return "외부 검수 기록의 관측 강도는 UNKNOWN(requested_only)이어야 합니다";
+    for (const k of ["external_reviewer", "owner_confirmation", "recorded_by", "verdict_text"]) {
+      if (!nonEmptyString(r[k])) return `외부 검수 기록에 ${k} 가 없습니다`;
+    }
+    if (typeof r.verdict_text_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(r.verdict_text_sha256)) return "verdict_text_sha256 은 64자리 소문자 hex 여야 합니다";
   }
   if (!Number.isInteger(r.round) || r.round < 1) return "round는 1 이상의 정수여야 합니다";
   if (!r.findings || typeof r.findings !== "object") return "findings 누락";
@@ -631,6 +663,21 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
   return { ok: true };
 }
 
+// RPL-511: 외부 검수 영수증의 등급·증거 판정. low·standard(ADVISORY, 통합 브랜치)에서만 통과한다. 강도는 항상 UNKNOWN 이므로 경고 1회를 남긴다.
+// high·gate·expert 와 main 승격·base 불명은 증거 부족으로 막는다(내부 검수 영수증과 같은 fail-closed). Owner 확인은 출처·수용 확인이지 모델·강도 관측이 아니다.
+function externalCover(receipt, grade, opts = {}) {
+  const blocked = (message) => ({ ok: false, reason: RECEIPT_REASON.evidence, message: `${EVIDENCE_TAG}: ${message}` });
+  const bp = opts.branchPolicy ?? loadActiveBranchPolicy();
+  const allowed = bp?.externalReview?.allowedGrades ?? [];
+  if (!allowed.includes(grade)) {
+    return blocked(`외부 검수는 정책(external_review.allowed_grades: ${allowed.join("·") || "없음"})이 허용한 등급에서만 인정됩니다(검수 등급 ${grade}). 관측 가능한 독립 검수가 필요합니다`);
+  }
+  if (!unknownEffortAllowedFor(opts.repo, opts.base, grade, bp)) {
+    return blocked("외부 검수는 통합 브랜치로 가는 ADVISORY 등급(low·standard)에서만 인정됩니다(base 를 모르거나 STRICT 이면 거부)");
+  }
+  return { ok: true, via: `external+${advisoryVia(grade)}` };
+}
+
 // 영수증 판정. 통과면 { ok: true }, 아니면 { ok: false, reason, message }.
 // 순서: 형식 → 대상 일치(repo·PR·HEAD) → 판정·지적 → 검수자 등급 → delta 규칙 → 검수자 독립성.
 // privatePolicy: 검증된 활성 비공개 정책(review_grades 있음)이면 그 허용 목록으로 판정한다. null이면 legacy(DEC-077) 판정.
@@ -670,10 +717,13 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   }
   // delta 는 검수자가 delta 등급을 판정했는지 본다. PR 등급 자체는 full 이력이 증명한다.
   const grade = isDelta ? receipt.delta_grade : receipt.grade;
-  const cover = reviewerCovers(
-    { provider: receipt.reviewer_provider ?? DEFAULT_PROVIDER, model: receipt.reviewer_model, effort: effortFields(receipt).effective },
-    grade, policy, privatePolicy, opts,
-  );
+  const external = receipt.reviewer_provider === EXTERNAL_PROVIDER;
+  const cover = external
+    ? externalCover(receipt, grade, opts)
+    : reviewerCovers(
+      { provider: receipt.reviewer_provider ?? DEFAULT_PROVIDER, model: receipt.reviewer_model, effort: effortFields(receipt).effective },
+      grade, policy, privatePolicy, opts,
+    );
   if (!cover.ok) return cover;
   if (isDelta) {
     const d = deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts);
@@ -687,6 +737,16 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   }
   if (receipt.reviewer_id === receipt.writer_id) {
     return fail(RECEIPT_REASON.rejected, "검수자와 작성자가 같아 독립 검수로 인정하지 않습니다");
+  }
+  if (external) {
+    // RPL-511: 외부 검수는 기록자(recorded_by)도 작성자와 달라야 한다. 검수자 라벨은 reviewer_id 와 같아야 한다(두 필드로 우회 금지).
+    if (receipt.external_reviewer !== receipt.reviewer_id) return fail(RECEIPT_REASON.rejected, "외부 검수자 라벨(external_reviewer)이 reviewer_id 와 달라 인정하지 않습니다");
+    if (receipt.recorded_by === receipt.writer_id || receipt.external_reviewer === receipt.writer_id) {
+      return fail(RECEIPT_REASON.rejected, "외부 검수의 기록자 또는 검수자가 작성자와 같아 독립 검수로 인정하지 않습니다");
+    }
+    if (sha256Hex(receipt.verdict_text) !== receipt.verdict_text_sha256) {
+      return fail(RECEIPT_REASON.rejected, "외부 검수 판정 원문의 sha256 이 기록과 달라 변조로 보고 거부합니다");
+    }
   }
   // via: UNKNOWN 이 완화(dev+low)로 통과했을 때만 붙는다. 판정 출력의 허용 사유 줄에 쓴다.
   // RPL-511 세 갈래 라벨: 강도 미확인 허용(unknown-advisory, 경고 1회), 관측 강도 + 비공개 정책 대조(policy-proof), 관측 강도(observed).

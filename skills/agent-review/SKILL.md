@@ -44,6 +44,11 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
    - 실행 위치 확인: 검수자는 PR HEAD 코드로 record를 실행하지 않는다(base 브랜치 전체 SHA의 임시 클론 또는 설치된 런타임). Main은 보고에 적힌 실행 위치가 이 조건과 맞는지 확인한다.
    - 한계: `verify`는 기록이 있는 로컬 상태 디렉터리를 읽는다. 검수 기록이 다른 머신에 있으면 Main은 확인할 수 없고, 확인 불가는 통과가 아니다(UNKNOWN으로 보고하고 병합하지 않는다).
    - 한계: 공유 GitHub 계정에서는 작성자와 검수자를 구분할 수 없다. 기록은 서명이 없어서 같은 머신의 쓰기 권한이 있으면 위조할 수 있다(기존 한계와 같다). 서버 측 필수 체크 연결은 보호 파일이라 이 범위 밖이다.
+8b. 외부 검수(RPL-511, Owner 2026-12-11): 외부 GPT 검수가 기본 독립 검수일 때의 절차다. 내부 영수증 규칙은 그대로이고, 외부 기록은 `config/review-policy.json`의 `external_review.allowed_grades`(기본 low·standard, ADVISORY 상한 밖은 무시, 키가 없거나 깨지면 외부 검수 거부)가 허용한 등급에서만 인정된다. 같은 PR·HEAD에는 Owner 확인 1회면 충분하다(재확인 요구 금지).
+   - Main이 외부 검수용 프롬프트를 준다. Owner가 외부 판정 원문을 가져온다. 여러 PR·SHA가 있으면 Main이 한 번에 묶어 Owner 확인("맞다"/"확인했다")을 1회 받는다.
+   - Main이 판정 원문을 파일로 저장하고 기록한다: `node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <HEAD 전체 SHA> --verdict MERGE_READY --grade <low|standard> --reviewer-provider external --external-reviewer <예: gpt> --owner-confirmation "<Owner 확인 원문 또는 참조>" --recorded-by <예: main> --verdict-text-file <경로> --round <n> --blocker <n> --major <n> --minor <n> --writer-id <id>`. 원문과 sha256이 영수증에 남는다(sha256은 기록 무결성용이며 신원 인증이 아니다). 필드는 owner_confirmation(원문)·verdict_text(원문+해시)·recorded_by(기록 주체)·external_reviewer(검수자 라벨)로 나뉜다. 모델·강도는 UNKNOWN으로 기록된다(지어내지 않는다).
+   - 거부되는 경우: Owner 확인 없음, HEAD 불일치(이전 HEAD 기록 재사용), BLOCKER·MAJOR > 0, 판정이 MERGE_READY 아님, 검수자·기록자가 작성자와 같음, 원문 sha256 불일치, high·gate·expert 등급, main 승격·base 불명. 기존 규칙(CI 실패·검수 없음·자기 검수·HEAD 미고정 차단)도 그대로다.
+   - Owner 확인은 판정의 출처와 수용을 확인하는 것이지 모델·강도를 관측한 것이 아니다. 전달(relay)은 Owner Gate 대상(main 승격·보호 규칙 파일 등)의 병합 승인이 되지 않는다.
 
 ## 검수 프롬프트 필수 요소
 템플릿에 이미 들어 있으며, 빠뜨리면 디스패치하지 않는다.
