@@ -152,6 +152,7 @@ goal의 연속 실행은 Owner가 승인한 Objective에만 적용한다. 명시
 - 진행 방식은 승인 범위를 넓히지 않는다.
 - 승인 레벨이 `careful`이면 단계마다 확인한다. 두 설정이 부딪히면 더 자주 멈추는 쪽을 따른다.
 - 위 고정 목록, 즉시 보고 경계(`docs/harness/batch-report-composition.md`), 독립 검수 필수, senior MAJOR 규칙, 세션 간 전달(relay) 규칙은 모든 값에서 그대로다.
+- 하위 세션이 승인된 Objective 안의 일반 개발을 이어가는 규칙(위임)은 `docs/harness/communication-spec.md` §6.2.1이 정본이다. `goal`·`delegate`의 "같은 Objective 안의 READY 작업은 이어감"과 같은 뜻이며, 전달의 "1회용"은 같은 전달 ID 재실행 금지이지 업무 범위 소진이 아니다. 병합·고정 목록은 위임 대상이 아니다.
 - 알려진 비용: 검수를 끝에 몰면 앞 작업의 결함을 늦게 발견해 재작업이 커질 수 있다. 서로 의존하는 작업이 많으면 Owner가 `step`을 고를 수 있다.
 
 ### 진행 방식 변경 금지
