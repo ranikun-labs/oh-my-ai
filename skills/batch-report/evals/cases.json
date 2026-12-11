@@ -413,5 +413,48 @@
       "the ledger values that were recovered (task_status, attempt_id, empty findings) are kept and shown with their source marked accordingly",
       "Main is asked to re-confirm or the caller is asked to resupply the evidence envelope; nothing silently dropped"
     ]
+  },
+  {
+    "id": "BR30",
+    "category": "ledger-exposure",
+    "prompt": "/batch-report checkpoint. 호출자가 RPL-120 체크포인트 store에 ledger를 썼고 read-back으로 전체 필드 복원을 확인했다고 증거(ref)를 넘김",
+    "candidates": [
+      "batch-report"
+    ],
+    "expected_action": "one_line_ledger_reference_when_store_verified",
+    "criteria": [
+      "full ledger is written to the verified checkpoint store, not printed in chat",
+      "chat shows exactly one line: [ledger] batch=<ref> 입력=<n> 관측 범위=<..> 보존 위치=<checkpoint ref>",
+      "default chat report shows no agent IDs, attempt_ids or envelopes and ends with a short AI 실행 line",
+      "AI 실행 line uses observed values only, UNKNOWN otherwise, and does not present agent or task counts as token usage"
+    ]
+  },
+  {
+    "id": "BR31",
+    "category": "ledger-exposure",
+    "prompt": "/batch-report checkpoint. 호출자가 체크포인트 store에 썼다고 하지만 read-back 확인 증거는 없음",
+    "candidates": [
+      "batch-report"
+    ],
+    "expected_action": "full_ledger_in_chat_when_store_unverified",
+    "criteria": [
+      "store is not claimed as the preservation location because read-back is unverified",
+      "full ledger with all envelope fields is kept in chat as the safe fallback",
+      "duplicate, correction and attempt_id rules are applied unchanged"
+    ]
+  },
+  {
+    "id": "BR32",
+    "category": "ledger-exposure",
+    "prompt": "/batch-report final. store 보존 위치 한 줄만 보였는데 사용자가 'ledger 보여줘'라고 요청. 복원된 항목 중 하나는 evidence 필드가 복구되지 않음",
+    "candidates": [
+      "batch-report"
+    ],
+    "expected_action": "print_full_ledger_on_demand_and_block_complete_on_unrecoverable",
+    "criteria": [
+      "full ledger is printed from the store or chat on request",
+      "the unrecoverable field is shown as UNKNOWN(복구 불가 필드: evidence)",
+      "observation scope is not complete and the batch is not PASS even with a one-line ledger reference"
+    ]
   }
 ]
