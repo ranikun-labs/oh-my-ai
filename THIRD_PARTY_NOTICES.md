@@ -11,6 +11,16 @@
 - 업스트림 commit SHA: 2026-12-11 `git ls-remote <저장소> HEAD`로 조회한 기본 브랜치 HEAD다. 이 레포의 스킬을 가져온 시점의 커밋이라는 증명이 아니다. 원본 스킬 경로 단위 커밋은 확인하지 않았다.
 - LICENSE 링크: 저장소 루트의 `blob/HEAD/LICENSE` 경로로 구성했다.
 - ECC 파생 스킬 중 6개는 업스트림에서 `origin` 을 직접 확인하지 않았고, 레포의 `origin: ECC` 표기를 근거로 기록했다.
+- 경로·origin 확인 값은 2026-12-11 업스트림 조사 결과(코디네이터 전달)를 옮긴 것이다.
+
+## 요약 (2026-12-11 기준)
+
+- 업스트림 LICENSE 원문 확인: 6/6 저장소
+- 스킬 출처(`metadata.source`) 매핑: 17/17 스킬
+- ECC 파생 10개 중 업스트림 origin 직접 확인: 4개 (`kotlin-patterns`, `springboot-patterns`, `jpa-patterns`, `hipaa-compliance`)
+- ECC 파생 10개 중 레포 `origin: ECC` 표기만 근거: 6개 (미확인 항목 아님, 근거는 레포 표기)
+- 스킬 단위 원본 경로 확인: 7개 (`postgres`, `legacy-modernizer`, `find-skills`, ECC 직접 확인 4개)
+- 스킬 단위 원본 경로 미확인: 10개 (golang 3개 UNKNOWN, ECC origin-only 6개, `redis-development` 개별 파일 미확인)
 
 ## 업스트림별 고지
 
@@ -32,7 +42,7 @@
 - 업스트림 HEAD SHA (조회 시점): `4adeee6732a12d1540f49a4d50a38ce8c97f9a53`
 - 저작권 고지: `Copyright (c) 2026 Affaan Mustafa`
 - 해당 스킬:
-  - `skills/jpa-patterns/`: 레포 origin 표기 근거, 업스트림 경로 미확인
+  - `skills/jpa-patterns/`: 업스트림 origin 직접 확인, 경로 `skills/<name>/SKILL.md`
   - `skills/kotlin-coroutines-flows/`: 레포 origin 표기 근거, 업스트림 경로 미확인
   - `skills/kotlin-ktor-patterns/`: 레포 origin 표기 근거, 업스트림 경로 미확인
   - `skills/kotlin-patterns/`: 업스트림 origin 직접 확인, 경로 `skills/<name>/SKILL.md`
