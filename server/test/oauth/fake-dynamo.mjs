@@ -1,6 +1,8 @@
 // 테스트용 가짜 DynamoDB 클라이언트 (RPL-448). 메모리 Map 기반이며 AWS를 호출하지 않는다.
 // 지원: Get/Put/Update/Delete/Query(GSI 등치 조회, Limit)/TransactWrite(all-or-nothing, ConditionCheck 포함).
-// 조건식은 attribute_exists / attribute_not_exists 와 AND 만 구현한다. 그 밖의 조건식은 던진다.
+// 조건식은 attribute_exists / attribute_not_exists, #x = :v, #x > :v, #x < :v 와 AND·단순 OR 만 구현한다. 그 밖의 조건식은 던진다.
+// 비교(>, <)는 속성이 없으면 거짓이다. UpdateCommand가 ReturnValues: ALL_NEW면 갱신 뒤 항목을 Attributes로 돌려준다.
+// 키 속성: pk, accountId, nonceHash 중 항목에 있는 것을 키로 쓴다(rawPut 세 번째 인자로 명시할 수 있다).
 // 장애 주입:
 //   client.hook(name, input): 매 명령 전에 호출된다. 지연(await sleep)이나 실패(throw)를 넣을 수 있다.
 //   gsiLagMs: GSI 질의는 기록 후 이 시간(ms)이 지나야 보인다(GSI 지연 시뮬레이션). 기본 0.
@@ -30,6 +32,8 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
   function evalCondition(expr, item, names, values = {}) {
     if (!expr) return true;
     return expr.split(/\s+AND\s+/).every((part) => {
+      // OR 한 쌍은 각 항을 다시 평가해 하나라도 참이면 참이다(괄호 없는 단순 OR만 지원).
+      if (/\s+OR\s+/.test(part)) return part.split(/\s+OR\s+/).some((sub) => evalCondition(sub, item, names, values));
       const m = part.match(/^(attribute_exists|attribute_not_exists)\((#\w+)\)$/);
       if (m) {
         const attr = names[m[2]];
@@ -40,6 +44,12 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
       if (eq) {
         const attr = names[eq[1]];
         return item !== undefined && item[attr] !== undefined && item[attr] === values[eq[2]];
+      }
+      const cmp = part.match(/^(#\w+) (>|<) (:\w+)$/);
+      if (cmp) {
+        const attr = names[cmp[1]];
+        if (item === undefined || typeof item[attr] !== "number") return false;
+        return cmp[2] === ">" ? item[attr] > values[cmp[3]] : item[attr] < values[cmp[3]];
       }
       throw new Error(`fake-dynamo: 지원하지 않는 조건식 ${part}`);
     });
@@ -83,6 +93,8 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
   }
 
   const stamp = (t, k, item) => t.set(k, { item: clone(item), writtenAt: Date.now() });
+  // 항목의 키 속성: pk → accountId → nonceHash 순으로 찾는다.
+  const keyFromItem = (item) => (item.pk !== undefined ? { pk: item.pk } : item.accountId !== undefined ? { accountId: item.accountId } : { nonceHash: item.nonceHash });
 
   const client = {
     calls: [],
@@ -101,7 +113,7 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
       }
       if (command instanceof PutCommand) {
         const t = table(input.TableName);
-        const k = keyOf({ pk: input.Item.pk });
+        const k = keyOf(keyFromItem(input.Item));
         if (input.ConditionExpression && !evalCondition(input.ConditionExpression, t.get(k)?.item, input.ExpressionAttributeNames ?? {}, input.ExpressionAttributeValues ?? {})) {
           throw conditionalFail("The conditional request failed");
         }
@@ -114,8 +126,9 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
         const existing = t.get(k)?.item;
         const names = input.ExpressionAttributeNames ?? {};
         if (!evalCondition(input.ConditionExpression, existing, names, input.ExpressionAttributeValues ?? {})) throw conditionalFail("The conditional request failed");
-        stamp(t, k, applyUpdate(t, input, existing));
-        return {};
+        const applied = applyUpdate(t, input, existing);
+        stamp(t, k, applied);
+        return input.ReturnValues === "ALL_NEW" ? { Attributes: clone(applied) } : {};
       }
       if (command instanceof DeleteCommand) {
         const dt = table(input.TableName);
@@ -196,7 +209,7 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
           const spec = op.Put ?? op.Update ?? op.Delete ?? op.ConditionCheck;
           if (!spec) throw new Error("fake-dynamo: 지원하지 않는 트랜잭션 항목");
           const t = table(spec.TableName);
-          const key = op.Put ? keyOf({ pk: op.Put.Item.pk }) : keyOf(spec.Key);
+          const key = op.Put ? keyOf(keyFromItem(op.Put.Item)) : keyOf(spec.Key);
           const existing = t.get(key)?.item;
           const ok = evalCondition(spec.ConditionExpression, existing, spec.ExpressionAttributeNames ?? {}, spec.ExpressionAttributeValues ?? {});
           return ok ? { Code: "None" } : { Code: "ConditionalCheckFailed" };
@@ -211,7 +224,7 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
         for (const op of input.TransactItems) {
           if (op.ConditionCheck) continue;
           if (op.Put) {
-            stamp(table(op.Put.TableName), keyOf({ pk: op.Put.Item.pk }), op.Put.Item);
+            stamp(table(op.Put.TableName), keyOf(keyFromItem(op.Put.Item)), op.Put.Item);
           } else if (op.Update) {
             const t = table(op.Update.TableName);
             const k = keyOf(op.Update.Key);
@@ -234,8 +247,8 @@ export function createFakeDynamo({ gsiLagMs = 0 } = {}) {
       return out;
     },
     /** 테스트가 직접 항목을 넣는다(대조 케이스·계정 상태 설정). */
-    rawPut(tableName, item) {
-      const Key = item.pk !== undefined ? { pk: item.pk } : { accountId: item.accountId };
+    rawPut(tableName, item, keyNames) {
+      const Key = keyNames ? Object.fromEntries(keyNames.map((n) => [n, item[n]])) : keyFromItem(item);
       table(tableName).set(keyOf(Key), { item: clone(item), writtenAt: 0 });
     },
     rawDelete(tableName, Key) { table(tableName).delete(keyOf(Key)); },
