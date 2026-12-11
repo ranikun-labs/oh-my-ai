@@ -313,4 +313,61 @@ for (const [label, phrase] of [
   assert.ok(spec.includes("세션이 스스로 보내 보고 수락됐다는 것만으로 실측 통과로 보지 않는다"), "self-sent acceptance must not count as 실측 통과");
 }
 
+// 15. RPL-466 일반 개발 위임 계약: 승인 전달과 분리하고, 안전 경계는 그대로 둔다
+{
+  const s621 = spec.slice(spec.indexOf("#### 6.2.1 "), spec.indexOf("### 6.3 "));
+  const s63 = spec.slice(spec.indexOf("### 6.3 "), spec.indexOf("### 6.4 "));
+  const s65 = spec.slice(spec.indexOf("### 6.5 "), spec.indexOf("### 6.6 "));
+  assert.ok(spec.includes("#### 6.2.1 일반 개발 위임은 승인 전달이 아니다"), "§6.2.1 delegation section must exist");
+  // 정상 위임 뒤 개발·push 허용, 같은 Objective 후속은 재승인 불필요
+  for (const phrase of ["조사, 구현, 테스트, Commit, 작업 브랜치(`<type>/RPL-…`, master·main 제외)의 생성과 push, 그 브랜치의 PR 생성과 갱신", "같은 Objective·같은 범위의 반복 READY 작업은 재승인 없이 진행한다"])
+    assert.ok(s621.includes(phrase), `§6.2.1 must keep: ${phrase}`);
+  // 위임 조건: 플랫폼 메타데이터, 원문 인용, 금지 목록, 보호 경로
+  for (const phrase of ["플랫폼 메타데이터로 확인된다", "Owner 원문 인용과 Objective(Jira 키)가 있다", "6.2의 전달 불가 목록(금지 목록)에 걸리지 않고, 애매하지 않다", "보호 경로를 건드리지 않는다"])
+    assert.ok(s621.includes(phrase), `§6.2.1 condition must keep: ${phrase}`);
+  for (const path of ["scripts/fixtures/git-rules-section.snapshot.md", "scripts/ci/check-rules-snapshot-approval.mjs", ".github/workflows/rules-snapshot-owner-approval.yml", "scripts/test-git-rules-contract.mjs", "config/review-policy.json"])
+    assert.ok(s621.includes(path), `§6.2.1 protected path must be listed: ${path}`);
+  // 범위 초과·병합 차단
+  assert.ok(s621.includes("범위 확장 금지"), "§6.2.1 must forbid scope expansion");
+  assert.ok(s621.includes("병합은 위임 대상이 아니다"), "§6.2.1 must keep merge out of delegation");
+  // 1회용의 단위: 같은 전달 ID 재실행 차단, 업무 범위 소진 아님
+  assert.ok(s621.includes("같은 전달 ID의 재수신·재실행을 막는 규칙이다. 승인된 업무 범위를 한 번 쓰면 소진시키는 규칙이 아니다"), "single-use unit must be defined");
+  assert.ok(spec.includes("같은 전달 ID를 다시 받거나 이미 처리한 것보다 옛 전달 ID가 늦게 도착하면 무시한다"), "replayed relay ID must stay blocked");
+  // 수신 결과 4종과 미확인 사유 4종, 재승인 사유 아님
+  for (const phrase of ["수락", "거부(승인 부족)", "미확인(검증 실패)", "실행 불가", "`sender_unverified`", "`format_incomplete`", "`expired`", "`replay`", "재승인을 요청하는 사유가 아니다"])
+    assert.ok(s63.includes(phrase), `§6.3 receipt outcome must keep: ${phrase}`);
+  assert.ok(s65.includes("전달 실패는 승인 부족이 아니다"), "§6.5 must separate delivery failure from missing approval");
+  // RPL-466 외부 검수 보강: 고비용 전환 제외, 만료·재사용 분리, 같은 범위 정의, 수신 줄 단일 형식
+  for (const phrase of [
+    "고비용 모델·높은 추론 강도 전환은 위임에서 제외한다",
+    "위임으로도 승인 전달로도 만들 수 없다",
+    "같은 Jira 키, 같은 Repo, 같은 Writer이고, Owner가 승인한 작업 종류의 집합 안",
+    "하나라도 다르면 같은 범위가 아니며 새 Owner 승인이 필요하다",
+    "만료·재사용은 따로 적용한다",
+    "전달 ID·만료 시각이 없다",
+    "위임 상태를 승인 전달의 만료 연장·재사용 근거로 쓰지 않고",
+  ]) assert.ok(s621.includes(phrase), `§6.2.1 must keep: ${phrase}`);
+  assert.ok(!s621.includes("고비용 모델 전환 등)은 6.1 승인 전달"), "model escalation must not be relayable");
+  assert.ok(s63.includes("`[수신] <식별자> 수락|거부|미확인(<사유>)|실행 불가`"), "§6.3 must define one receipt format");
+  assert.ok(s63.includes("`<식별자>`는 승인 전달(6.1)이면 `<전달 ID>`, 일반 개발 위임(6.2.1)이면 `<Jira 키>`다"), "receipt identifier must map to both paths");
+  // 정본 참조: 사본 대신 링크, 상호참조
+  const wa = read("skills/work-assignment/SKILL.md");
+  assert.ok(wa.includes("정본 `docs/harness/communication-spec.md` §6.2를 따른다"), "work-assignment must defer the forbidden list to the spec");
+  assert.ok(wa.includes("§6.2.1") && wa.includes("`[수신] <Jira 키> …`"), "work-assignment must carry the delegation line");
+  for (const path of ["instructions/execution-policy.md", "skills/adaptive-goal-closure/SKILL.md"])
+    assert.ok(read(path).includes("communication-spec.md` §6.2.1"), `${path} must cross-reference §6.2.1`);
+}
+
+// 16. RPL-466 Delta: 만료 충돌 재발 방지. 만료된 승인을 새 전달 ID로 재발급하면 안 된다.
+// 전달 형식 오류(format_incomplete)만 새 전달 ID 재전송을 허용한다.
+{
+  assert.ok(!spec.includes("`expired`면 새 전달 ID로 다시 보낸다"), "spec must not reissue an expired approval under a new relay ID");
+  assert.ok(!spec.includes("expired면 새 전달 ID"), "spec must not reissue an expired approval under a new relay ID (short form)");
+  for (const phrase of [
+    "`expired`는 실제 승인 만료다",
+    "Order는 만료된 승인을 갱신하거나 새 전달 ID로 재발급할 수 없다",
+    "`format_incomplete`는 전달 형식 오류다",
+  ]) assert.ok(spec.includes(phrase), `spec must keep expiry split: ${phrase}`);
+}
+
 console.log("communication spec contract: PASS");
