@@ -41,6 +41,7 @@ const CHECK_SCRIPT = "scripts/ci/check-rules-snapshot-approval.mjs";
 const WORKFLOW = ".github/workflows/rules-snapshot-owner-approval.yml";
 const CONTRACT_TEST = "scripts/test-git-rules-contract.mjs";
 const REVIEW_POLICY = "config/review-policy.json";
+const WORKFLOW_PR = ".github/workflows/rules-snapshot-owner-approval-pr.yml";
 
 const cases = [
   {
@@ -67,6 +68,15 @@ const cases = [
     api: { files: [file(CHECK_SCRIPT)], reviews: [review(OWNER, "APPROVED")] },
     env: env(OWNER),
     expectOk: true,
+  },
+  {
+    // RPL-264 FAIL→PASS: pull_request 쪽 검사 워크플로만 바꾼 PR 은 승인 없으면 실패해야 한다.
+    // 이 파일은 PR head 정의로 실행되므로 목록에 없으면 PR 이 자기 검사를 끌 수 있다.
+    name: "pr-variant workflow changed alone, no approval -> fail (RPL-264)",
+    api: { files: [file(WORKFLOW_PR)] },
+    env: env(OWNER),
+    expectOk: false,
+    mustMention: WORKFLOW_PR,
   },
   {
     name: "workflow changed, no approval -> fail",

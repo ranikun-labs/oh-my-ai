@@ -28,6 +28,8 @@ export const PROTECTED_PATHS = [
   SNAPSHOT_PATH,
   "scripts/ci/check-rules-snapshot-approval.mjs",
   ".github/workflows/rules-snapshot-owner-approval.yml",
+  // RPL-264: pull_request 쪽 검사 워크플로는 PR head 정의로 실행된다. 목록에 없으면 PR 이 자기 검사를 끌 수 있다.
+  ".github/workflows/rules-snapshot-owner-approval-pr.yml",
   "scripts/test-git-rules-contract.mjs",
   "config/review-policy.json",
 ];
