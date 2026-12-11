@@ -250,34 +250,34 @@ function loadTrustPolicy(policyPath) {
     return out;
   }
   const anchor = parsePolicyText(anchorText, out, "base-ref");
-  if (anchor.sources.integration === "failsafe") return anchor;
+  // master 는 읽혔지만 쓸 목록이 없다(키 누락·형식 오류). master 가 허용한 것이 없으므로 통합 브랜치를 전혀 열지 않는다.
+  // FAILSAFE 상수로 바꾸면 master 에 없는 목록이 열리므로(검수 m3) 빈 목록으로 닫는다.
+  if (anchor.sources.integration === "failsafe") return closeAll(anchor, "master 정책의 통합 브랜치 목록을 쓸 수 없어 통합 브랜치를 열지 않습니다");
   anchor.sources.ref = TRUST_ANCHOR_REF;
 
   let narrowText;
   try {
     narrowText = readTrustRef(top, NARROW_REF, rel);
   } catch {
-    markFailSafe(anchor, "base-ref");
-    anchor.warnings.push(`${NARROW_REF} 의 정책 파일을 읽지 못해 fail-safe 기준을 씁니다`);
-    return anchor;
+    return capToFailSafe(anchor, `${NARROW_REF} 의 정책 파일을 읽지 못해 fail-safe 기준을 씁니다`);
   }
   // dev 가 없으면(ref 또는 파일 없음) master 값만 쓴다. 이 경우에도 master 는 dev 허용을 가질 때만 dev 를 연다.
   if (narrowText === null) return anchor;
 
   const narrow = parsePolicyText(narrowText, newPolicyOut(policyPath, "base-ref"), "base-ref");
   if (narrow.sources.integration === "failsafe") {
-    markFailSafe(anchor, "base-ref");
-    anchor.warnings.push(`${NARROW_REF}: ${narrow.warnings.join("; ")}`);
-    return anchor;
+    return capToFailSafe(anchor, `${NARROW_REF}: ${narrow.warnings.join("; ")}`);
   }
+  // 교집합은 항상 master 목록의 부분집합이다. 비어 있으면 그 범위는 통합 브랜치가 없다(자율 병합 불가)로 닫는다.
   const integration = intersectIntegration(anchor.integration, narrow.integration);
-  if (integration === null) {
-    markFailSafe(anchor, "base-ref");
-    anchor.warnings.push(`${TRUST_ANCHOR_REF} 과 ${NARROW_REF} 의 통합 브랜치 교집합이 비어 fail-safe 기준을 씁니다`);
-    return anchor;
-  }
   anchor.integration = integration;
-  anchor.sources.integration = "policy-file";
+  if (hasEmptyList(integration)) {
+    anchor.sources.integration = "failsafe";
+    anchor.trust = "failsafe";
+    anchor.warnings.push(`${TRUST_ANCHOR_REF} 과 ${NARROW_REF} 의 통합 브랜치 교집합에 빈 목록이 있어 그 범위는 통합 브랜치를 열지 않습니다`);
+  } else {
+    anchor.sources.integration = "policy-file";
+  }
   anchor.evidenceMode = combineEvidence(anchor.evidenceMode, narrow.evidenceMode);
   if (anchor.sources.evidenceMode !== "default" || narrow.sources.evidenceMode !== "default") anchor.sources.evidenceMode = "policy-file";
   anchor.warnings.push(...narrow.warnings);
@@ -297,18 +297,41 @@ function readTrustRef(top, ref, rel) {
   return execFileSync("git", ["-C", top, "show", `${ref}:${rel}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS });
 }
 
-// 두 통합 브랜치 목록의 교집합. 교집합이 비면 null(호출부가 fail-safe 로 낮춘다). 저장소 항목이 한쪽에 없으면 그쪽 default 를 쓴다.
+// 통합 브랜치를 전혀 열지 않는 목록(검수 m3): 빈 default, 빈 저장소 항목 없음. 신뢰 기준을 쓸 수 없을 때 master 보다 넓어지지 않게 쓴다.
+const NO_INTEGRATION = Object.freeze({ default: Object.freeze([]), repos: Object.freeze({}) });
+
+// 두 통합 브랜치 목록의 교집합. 항상 객체를 돌려준다(빈 목록 가능). 저장소 항목이 한쪽에 없으면 그쪽 default 를 쓴다.
+// 결과의 각 목록은 a 의 같은 목록의 부분집합이다(좁히기만 한다).
 function intersectIntegration(a, b) {
   const inter = (x, y) => x.filter((v) => y.includes(v));
   const def = inter(a.default, b.default);
-  if (def.length === 0) return null;
   const repos = {};
   for (const repo of new Set([...Object.keys(a.repos), ...Object.keys(b.repos)])) {
-    const r = inter(a.repos[repo] ?? a.default, b.repos[repo] ?? b.default);
-    if (r.length === 0) return null;
-    repos[repo] = Object.freeze(r);
+    repos[repo] = Object.freeze(inter(a.repos[repo] ?? a.default, b.repos[repo] ?? b.default));
   }
   return Object.freeze({ default: Object.freeze(def), repos: Object.freeze(repos) });
+}
+
+function hasEmptyList(integration) {
+  return integration.default.length === 0 || Object.values(integration.repos).some((l) => l.length === 0);
+}
+
+// 신뢰 기준 master 가 읽혔을 때의 fail-safe: master 목록과 FAILSAFE 상수의 교집합만 남긴다(master 보다 넓어지지 않는다).
+function capToFailSafe(anchor, warning) {
+  anchor.integration = intersectIntegration(anchor.integration, FAILSAFE_INTEGRATION_BASES);
+  anchor.sources.integration = "failsafe";
+  anchor.trust = "failsafe";
+  anchor.warnings.push(warning);
+  return anchor;
+}
+
+// master 가 읽혔지만 쓸 목록이 없을 때: 통합 브랜치를 전혀 열지 않는다.
+function closeAll(anchor, warning) {
+  anchor.integration = NO_INTEGRATION;
+  anchor.sources.integration = "failsafe";
+  anchor.trust = "failsafe";
+  anchor.warnings.push(warning);
+  return anchor;
 }
 
 // 강도 모드 교집합: 등급별로 두 쪽 중 하나라도 STRICT 면 STRICT, 둘 다 ADVISORY 일 때만 ADVISORY 다(좁히기만 한다).
