@@ -90,6 +90,8 @@ Claude 앱 / Claude Code / Codex
 - **가장 큰 공백 — 인가 서버.** 현재 Identity는 Kakao에 대한 OAuth **클라이언트**다. Claude나 Codex에 로그인을 내어주려면 OAuth 2.1 **인가 서버** 역할이 필요하다. 필요한 요소는 authorization/token 엔드포인트, PKCE, Client ID Metadata Document 또는 DCR, resource indicator, audience 검증이다. 이건 새로 설계해야 한다.
 - **공개 레포 제약.** 2026-12-04 기준 `oh-my-ai`, `platform-services`, `shared-ai-architecture`, `harness-foundation-docs`는 모두 public이다. 그래서 서버 로직을 지금 public 레포에 넣으면 보호 목표를 달성할 수 없다.
 
+> 2026-12-11 Public-first 방침(harness-foundation-docs DEC-128, proposed)과 상충. 비공개 전환은 보호 대상 코드에 한정할지 Owner 재결정 대기.
+
 ## 6. 결정 (현재)
 
 | # | 결정 | 상태 |
@@ -101,6 +103,8 @@ Claude 앱 / Claude Code / Codex
 | D5 | 서버 장애·오프라인 동작은 **기본/고급 모드**로 한다. 서버가 꺼지면 로컬 기본 모드(차단 규칙, 기본 스킬, 마지막으로 받은 정책 캐시)로 작업을 계속하고, 서버 판단(오케스트레이션, 기기 간 상태, 누적 데이터 판단)만 빠진다. "모든 기능 계속"과 "핵심 로직 보호"는 동시에 성립하지 않으므로 보호를 택한다. | Owner 결정 2026-12-04 |
 | D6 | 서버 언어는 Node. 처음에는 기존 JS를 그대로 옮기고, MCP 서버로 묶어 패키징이 되면 바로 TypeScript로 전환한다. 프레임워크는 뼈대에서 쓰지 않고(공식 MCP SDK + Node 기본 HTTP), 람다 시범에서 콜드 스타트·묶음 크기·ECS 이전성을 재고 정한다. 후보: Hono, Fastify. NestJS는 시작 비용이 커서 제외 | Owner 결정 2026-12-04 (프레임워크는 미정) |
 | D7 | 레포 전략. 지금은 한 레포에서 경계만 나눈다. 상품화 때 기존 oh-my-ai를 비공개(서버+계정·결제 웹)로 전환하고, 클라이언트는 새 공개 레포로 추출한다. | **Owner 확정 2026-12-04** (독립 검토 추천안). 분리 시점·방법은 상품화 때 결정. 상세 §12 |
+
+> 2026-12-11 Public-first 방침(harness-foundation-docs DEC-128, proposed)과 상충. 비공개 전환은 보호 대상 코드에 한정할지 Owner 재결정 대기.
 
 ### 6.1 D3·D4 재검토: 서버 형태 비교 (결정 전)
 
@@ -319,6 +323,8 @@ MCP는 AI가 툴을 부르는 통로다. 가입·결제 화면을 그리는 규�
 | 7 | DynamoDB와 상태 쓰기 도구 (소유권·격리 테스트) | 승인 전 |
 | 8 | 판단 로직 순차 이전 (연속 실행 → Jira 판정 → 사용량) | 기능별 |
 | 9 | 상품화: 레포 분리(§12), 비공개 전환, 결제 웹 | 그때 결정 |
+
+> 2026-12-11 Public-first 방침(harness-foundation-docs DEC-128, proposed)과 상충. 비공개 전환은 보호 대상 코드에 한정할지 Owner 재결정 대기.
 
 브랜치: 상품화 전까지 `master` + 단계별 작업 브랜치(단계 1개 = 티켓 1개 = PR 1개). 코드는 `server/`(판단 서버), `contracts/`(공유 계약), 기존 `scripts/`·`skills/`(클라이언트)로 폴더 경계를 둔다. 상세 §12.5.
 
@@ -773,6 +779,8 @@ UNKNOWN 합계: 15개.
 ### 12.1 결론
 
 추천은 지금 한 레포에서 경계를 만들고, 상품화 때 공개 계약을 경계로 분리하는 방식이다. 최종 구성은 세 부분이다.
+
+> 2026-12-11 Public-first 방침(harness-foundation-docs DEC-128, proposed)과 상충. 비공개 전환은 보호 대상 코드에 한정할지 Owner 재결정 대기.
 
 1. 기존 `oh-my-ai` 비공개 레포: 하네스 서버와 계정·결제 웹
 2. 새 공개 클라이언트 레포: 설치기·훅·기본 스킬·공유 계약
