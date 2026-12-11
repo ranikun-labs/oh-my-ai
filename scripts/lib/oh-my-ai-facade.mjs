@@ -845,6 +845,63 @@ function policyLines(repoRoot, env) {
   ];
 }
 
+// RPL-214: 안전 훅이 실제로 동작을 보장하는지 진단한다. "등록됨"과 "보장됨"은 다르다.
+// Claude 훅 래퍼는 $HOME/.local/bin/oh-my-ai 가 실행 가능할 때만 CLI를 부르고, 아니면 무음 no-op(exit 0)이다.
+// 그래서 CLI 부재를 정상 보호로 보고하지 않는다. Codex는 codex/hooks.json 에 정의된 이벤트로 판정한다.
+export function safeHookGuarantee(repoRoot, env) {
+  const dirs = dirsFor(env);
+  const cliPath = path.join(dirs.localBin, ALIAS);
+  const cliState = entrypointState(repoRoot, cliPath);
+  const cliReady = cliState === "ready";
+  const hooks = hookReport(repoRoot, env);
+  const claudeEvents = hookEvents(path.join(repoRoot, "claude", "settings.json"));
+  const codexEvents = hookEvents(path.join(repoRoot, "codex", "hooks.json"));
+  const claudeHooksReady = hooks.claude.configured === "ready" && hooks.claude.enabled === "enabled";
+  const claudeGuarded = claudeEvents.includes("PreToolUse");
+  const codexGuarded = codexEvents.includes("PreToolUse") && codexEvents.includes("Stop");
+  return {
+    cli: { path: cliPath, state: cliState, ready: cliReady },
+    path_has_local_bin: pathHasDir(env, dirs.localBin),
+    claude: {
+      guaranteed: cliReady && claudeHooksReady && claudeGuarded,
+      reasons: [
+        ...(cliReady ? [] : [`CLI(${ALIAS}) ${cliState}: 훅 래퍼가 무음 no-op으로 통과시킵니다`]),
+        ...(claudeHooksReady ? [] : [`훅 상태 configured=${hooks.claude.configured}, enabled=${hooks.claude.enabled}`]),
+        ...(claudeGuarded ? [] : ["PreToolUse 가드 이벤트가 정의되지 않았습니다"]),
+      ],
+    },
+    codex: {
+      guaranteed: codexGuarded && cliReady,
+      reasons: [
+        ...(codexGuarded ? [] : [`codex/hooks.json 에 PreToolUse·Stop 가드가 없습니다 (정의된 이벤트: ${codexEvents.join(", ") || "none"})`]),
+        ...(cliReady ? [] : [`CLI(${ALIAS}) ${cliState}: 훅 래퍼가 무음 no-op입니다`]),
+      ],
+    },
+  };
+}
+
+function hookEvents(file) {
+  try {
+    return Object.keys(JSON.parse(fs.readFileSync(file, "utf8")).hooks ?? {});
+  } catch {
+    return [];
+  }
+}
+
+function safeHookLines(g) {
+  const label = (ok) => (ok ? "보장됨" : "미보장");
+  const lines = [
+    `  oh-my-ai CLI   ${g.cli.state} (${g.cli.path})`,
+    `  PATH           ${g.path_has_local_bin ? "로컬 bin 포함" : "로컬 bin 미포함 (셸 PATH에 추가 필요, 훅 래퍼는 절대경로라 영향 없음)"}`,
+    `  claude 안전 훅 ${label(g.claude.guaranteed)}`,
+    ...(g.claude.guaranteed ? [] : g.claude.reasons.map(r => `    WARN ${r}`)),
+    `  codex 안전 훅  ${label(g.codex.guaranteed)}`,
+    ...(g.codex.guaranteed ? [] : g.codex.reasons.map(r => `    WARN ${r}`)),
+  ];
+  if (!g.cli.ready) lines.push("  => 안전 훅 미보장: 등록 여부와 무관하게 보호가 동작하지 않습니다. `ohmyai install --apply` 후 PATH를 확인하세요.");
+  return lines;
+}
+
 function cmdDoctor(repoRoot, env, args, { out, err }) {
   const strict = args.includes("--strict");
   if (args.some(a => a !== "--strict")) {
@@ -878,9 +935,15 @@ function cmdDoctor(repoRoot, env, args, { out, err }) {
   out("");
   out("=== policy (값 / 출처: env | profile | preset | default) ===");
   for (const line of policyLines(repoRoot, env)) out(line);
-  const failed = (first.status !== 0) || (second.status !== 0);
+  const guarantee = safeHookGuarantee(repoRoot, env);
   out("");
-  out(`doctor exit: setup --doctor=${first.status}, --doctor-dev-main-flow=${second.status}${strict ? " (strict)" : ""}`);
+  out("=== 안전 훅 보장 (등록 ≠ 보장) ===");
+  for (const line of safeHookLines(guarantee)) out(line);
+  // strict: CLI 부재는 훅 래퍼 무음 no-op 이므로 실패. codex 가드 부재는 경고만(기존 정책 유지).
+  const cliMissing = !guarantee.cli.ready;
+  const failed = (first.status !== 0) || (second.status !== 0) || (strict && cliMissing);
+  out("");
+  out(`doctor exit: setup --doctor=${first.status}, --doctor-dev-main-flow=${second.status}${strict ? " (strict)" : ""}${strict && cliMissing ? ", safe-hook CLI missing" : ""}`);
   return failed ? 1 : 0;
 }
 
