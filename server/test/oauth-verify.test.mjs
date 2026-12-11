@@ -16,7 +16,7 @@ function baseRecords() {
       resource: RESOURCE, scope: "mcp:read", issuedAt: NOW - 10, expiresAt: NOW + 600,
     },
     grant: { clientId: "cli-1", accountId: "acct-1", expiresAt: NOW + 86400 },
-    account: { status: "ACTIVE" },
+    account: { status: "ACTIVE", devAiAccess: "GRANTED" },
   };
 }
 
@@ -88,9 +88,9 @@ describe("MCP Opaque 토큰 검증", () => {
 
   test("차단 이후(mcpRevokedAfter >= issuedAt) 발급분은 401, 이후 발급분은 통과", async () => {
     const rec = baseRecords();
-    rec.account = { status: "ACTIVE", mcpRevokedAfter: NOW - 10 };
+    rec.account = { status: "ACTIVE", devAiAccess: "GRANTED", mcpRevokedAfter: NOW - 10 };
     assert.equal((await verifier(makeStore(rec))(RAW)).reason, "revoked_by_account");
-    rec.account = { status: "ACTIVE", mcpRevokedAfter: NOW - 11 };
+    rec.account = { status: "ACTIVE", devAiAccess: "GRANTED", mcpRevokedAfter: NOW - 11 };
     assert.equal((await verifier(makeStore(rec))(RAW)).ok, true);
   });
 
@@ -104,7 +104,7 @@ describe("MCP Opaque 토큰 검증", () => {
 
   test("mcpRevokedAfter가 숫자가 아니면 401이다 (F4)", async () => {
     const rec = baseRecords();
-    rec.account = { status: "ACTIVE", mcpRevokedAfter: "1800000000" };
+    rec.account = { status: "ACTIVE", devAiAccess: "GRANTED", mcpRevokedAfter: "1800000000" };
     const r = await verifier(makeStore(rec))(RAW);
     assert.deepEqual([r.ok, r.status, r.reason], [false, 401, "bad_revoked_after"]);
   });

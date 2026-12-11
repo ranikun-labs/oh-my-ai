@@ -85,7 +85,7 @@ before(async () => {
     store: readStore,
     resourceId: RESOURCE, requiredScope: "mcp:read", now,
   });
-  ddb.rawPut(STATUS_TABLE, { accountId: ACCOUNT, status: "ACTIVE" });
+  ddb.rawPut(STATUS_TABLE, { accountId: ACCOUNT, status: "ACTIVE", devAiAccess: "GRANTED" });
 });
 
 after(() => server?.close());
@@ -209,7 +209,7 @@ describe("OAuth 통합: refresh 회전·재사용·폐기", () => {
   test("발급 후 계정이 SUSPENDED가 되면 검증은 401이다 (발급 시점에는 ACTIVE였음)", async () => {
     consentState.on = false;
     const acct = "acct-test-suspended";
-    ddb.rawPut(STATUS_TABLE, { accountId: acct, status: "ACTIVE" });
+    ddb.rawPut(STATUS_TABLE, { accountId: acct, status: "ACTIVE", devAiAccess: "GRANTED" });
     const c = await mintCode({ accountId: acct });
     const r = await tokenRequest(base, { grant_type: "authorization_code", code: c.code, code_verifier: c.verifier, redirect_uri: REDIRECT, resource: RESOURCE });
     assert.equal(r.status, 200, JSON.stringify(r.body));
@@ -317,7 +317,7 @@ describe("리뷰 회귀: scope 우회 차단 (F1)", () => {
 describe("리뷰 회귀: 차단 해제 뒤 이전 토큰 거부 (F2)", () => {
   test("refresh: 발급 → 차단 → 해제 → 이전 RT는 invalid_grant이고 grant가 삭제된다", async () => {
     const acct = "acct-revoke-refresh";
-    ddb.rawPut(STATUS_TABLE, { accountId: acct, status: "ACTIVE" });
+    ddb.rawPut(STATUS_TABLE, { accountId: acct, status: "ACTIVE", devAiAccess: "GRANTED" });
     consentState.on = true;
     const c = await mintCode({ accountId: acct });
     const r0 = await tokenRequest(base, { grant_type: "authorization_code", code: c.code, code_verifier: c.verifier, redirect_uri: REDIRECT, resource: RESOURCE });
@@ -334,7 +334,7 @@ describe("리뷰 회귀: 차단 해제 뒤 이전 토큰 거부 (F2)", () => {
 
   test("code 교환: 발급된 code → 차단 → 해제 → code 교환은 invalid_grant이고 grant가 삭제된다", async () => {
     const acct = "acct-revoke-code";
-    ddb.rawPut(STATUS_TABLE, { accountId: acct, status: "ACTIVE" });
+    ddb.rawPut(STATUS_TABLE, { accountId: acct, status: "ACTIVE", devAiAccess: "GRANTED" });
     const c = await mintCode({ accountId: acct });
     ddb.rawPut(STATUS_TABLE, { accountId: acct, status: "SUSPENDED", mcpRevokedAfter: now() });
     ddb.rawPut(STATUS_TABLE, { accountId: acct, status: "ACTIVE", mcpRevokedAfter: now() });
@@ -349,7 +349,7 @@ describe("리뷰 회귀: 차단 해제 뒤 이전 토큰 거부 (F2)", () => {
 describe("리뷰 회귀: 동시 RT 소비 응답 (F3)", () => {
   test("같은 RT로 /token을 동시에 2번 보내면 진 쪽 body가 invalid_grant다", async () => {
     const acct = "acct-race-rt";
-    ddb.rawPut(STATUS_TABLE, { accountId: acct, status: "ACTIVE" });
+    ddb.rawPut(STATUS_TABLE, { accountId: acct, status: "ACTIVE", devAiAccess: "GRANTED" });
     consentState.on = true;
     const c = await mintCode({ accountId: acct });
     const r0 = await tokenRequest(base, { grant_type: "authorization_code", code: c.code, code_verifier: c.verifier, redirect_uri: REDIRECT, resource: RESOURCE });

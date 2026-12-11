@@ -255,38 +255,104 @@ describe("IP 판정 출처 (requestContext.http.sourceIp만 쓴다)", () => {
 // ---- 5. 계정 상태 판정 ----
 describe("계정 상태 판정 (judgeAccount: 상태 · devAiAccess · 차단 시각)", () => {
   const at = 2_000;
-  test("ACTIVE이고 차단 기록이 없으면 통과한다", () => {
-    assert.equal(judgeAccount({ status: "ACTIVE" }, { at }).ok, true);
+  const ok = { status: "ACTIVE", devAiAccess: DEV_AI_GRANTED };
+  test("ACTIVE이고 GRANTED이며 차단 기록이 없으면 통과한다", () => {
+    assert.equal(judgeAccount(ok, { at }).ok, true);
   });
   test("정지(SUSPENDED) 계정은 거부한다", () => {
-    assert.deepEqual(judgeAccount({ status: "SUSPENDED" }, { at }), { ok: false, reason: "account_not_active" });
+    assert.deepEqual(judgeAccount({ ...ok, status: "SUSPENDED" }, { at }), { ok: false, reason: "account_not_active" });
   });
-  test("devAiAccess가 있으면 GRANTED만 통과한다", () => {
-    assert.equal(judgeAccount({ status: "ACTIVE", devAiAccess: "GRANTED" }, { at }).ok, true);
+  test("행이 없으면(undefined) 거부한다", () => {
+    assert.equal(judgeAccount(undefined, { at }).reason, "account_not_active");
+  });
+  test("devAiAccess가 REVOKED이면 거부한다", () => {
     assert.equal(judgeAccount({ status: "ACTIVE", devAiAccess: "REVOKED" }, { at }).ok, false);
   });
-  test("devAiAccess가 없어도 필수 강제 플래그가 꺼져 있으면 통과한다(계약 PR 93 확정 전)", () => {
-    assert.equal(judgeAccount({ status: "ACTIVE" }, { at, requireDevAiAccess: false }).ok, true);
-  });
-  test("강제 플래그를 켜면 devAiAccess가 없을 때 거부한다", () => {
-    assert.equal(judgeAccount({ status: "ACTIVE" }, { at, requireDevAiAccess: true }).ok, false);
-  });
-  test("revokedAfter 또는 mcpRevokedAfter 이전(같은 시각 포함) 발급 토큰은 거부한다", () => {
-    assert.equal(judgeAccount({ status: "ACTIVE", revokedAfter: 2_000 }, { at }).ok, false);
-    assert.equal(judgeAccount({ status: "ACTIVE", mcpRevokedAfter: 2_500 }, { at }).ok, false);
-    assert.equal(judgeAccount({ status: "ACTIVE", revokedAfter: 1_000, mcpRevokedAfter: 1_500 }, { at }).ok, true);
+  test("mcpRevokedAfter 이전(같은 시각 포함) 발급 토큰은 거부한다", () => {
+    assert.equal(judgeAccount({ ...ok, mcpRevokedAfter: 2_000 }, { at }).ok, false);
+    assert.equal(judgeAccount({ ...ok, mcpRevokedAfter: 2_500 }, { at }).ok, false);
+    assert.equal(judgeAccount({ ...ok, mcpRevokedAfter: 1_500 }, { at }).ok, true);
   });
   test("차단 시각이 숫자가 아니면 거부한다", () => {
-    assert.equal(judgeAccount({ status: "ACTIVE", revokedAfter: "x" }, { at }).ok, false);
+    assert.equal(judgeAccount({ ...ok, mcpRevokedAfter: "x" }, { at }).ok, false);
   });
-  test("검증기는 정지 계정과 revokedAfter 이전 토큰을 거부한다", async () => {
+  test("검증기는 정지 계정과 mcpRevokedAfter 이전 토큰을 거부한다", async () => {
     const issued = NOW() - 100;
     const verifyWith = (account) => createAccessVerifier({
       store: fakeStore({ issuedAt: issued, account }), resourceId: RESOURCE, requiredScope: "mcp:read", now: NOW,
     });
-    assert.equal((await verifyWith({ status: "SUSPENDED" })("raw-live-token")).status, 401);
-    assert.equal((await verifyWith({ status: "ACTIVE", revokedAfter: issued + 1 })("raw-live-token")).reason, "revoked_by_account");
-    assert.equal((await verifyWith({ status: "ACTIVE", revokedAfter: issued - 1 })("raw-live-token")).ok, true);
+    assert.equal((await verifyWith({ ...ok, status: "SUSPENDED" })("raw-live-token")).status, 401);
+    assert.equal((await verifyWith({ ...ok, mcpRevokedAfter: issued + 1 })("raw-live-token")).reason, "revoked_by_account");
+    assert.equal((await verifyWith({ ...ok, mcpRevokedAfter: issued - 1 })("raw-live-token")).ok, true);
+  });
+});
+
+// ---- 5b. RPL-448 2차 P0 계약 (PR 93 §3.5·§3.10): 회귀 테스트 ----
+describe("P0 계약: devAiAccess는 정확히 GRANTED만 통과한다(필수, 플래그 없음)", () => {
+  const at = 2_000;
+  test("devAiAccess가 없으면 거부한다", () => {
+    assert.equal(judgeAccount({ status: "ACTIVE" }, { at }).reason, "dev_ai_access_not_granted");
+  });
+  test("devAiAccess가 null이면 거부한다", () => {
+    assert.equal(judgeAccount({ status: "ACTIVE", devAiAccess: null }, { at }).ok, false);
+  });
+  test("REVOKED, 소문자 granted, 빈 문자열은 거부한다", () => {
+    for (const v of ["REVOKED", "granted", "", "Granted", "OTHER"]) {
+      assert.equal(judgeAccount({ status: "ACTIVE", devAiAccess: v }, { at }).ok, false, `value=${v}`);
+    }
+  });
+  test("GRANTED만 통과한다", () => {
+    assert.equal(judgeAccount({ status: "ACTIVE", devAiAccess: DEV_AI_GRANTED }, { at }).ok, true);
+  });
+  test("검증기는 devAiAccess 없는 계정의 access를 401로 거부한다", async () => {
+    const verify = createAccessVerifier({ store: fakeStore({ issuedAt: NOW() - 10, account: { status: "ACTIVE" } }), resourceId: RESOURCE, requiredScope: "mcp:read", now: NOW });
+    assert.equal((await verify("raw-live-token")).status, 401);
+  });
+});
+
+describe("P0 계약: MCP 판정은 mcpRevokedAfter만 본다(revokedAfter는 판정에서 뺀다)", () => {
+  test("revokedAfter만 올라가도(로그아웃) 이전 발급 토큰은 MCP에서 거부되지 않는다(T58)", () => {
+    assert.equal(judgeAccount({ status: "ACTIVE", devAiAccess: DEV_AI_GRANTED, revokedAfter: 5_000 }, { at: 2_000 }).ok, true);
+  });
+  test("mcpRevokedAfter 경계: 같은 시각(created == cutoff)은 거부, cutoff+1은 허용", () => {
+    assert.equal(judgeAccount({ status: "ACTIVE", devAiAccess: DEV_AI_GRANTED, mcpRevokedAfter: 2_000 }, { at: 2_000 }).ok, false);
+    assert.equal(judgeAccount({ status: "ACTIVE", devAiAccess: DEV_AI_GRANTED, mcpRevokedAfter: 2_000 }, { at: 2_001 }).ok, true);
+  });
+  test("mcpRevokedAfter가 없으면 거부 사유가 아니다", () => {
+    assert.equal(judgeAccount({ status: "ACTIVE", devAiAccess: DEV_AI_GRANTED }, { at: 2_000 }).ok, true);
+  });
+  test("재인가(re-grant)로 새 토큰이 cutoff 이후 발급되면 허용, cutoff 이전 옛 토큰은 거부(T57)", async () => {
+    const cutoff = NOW() - 50;
+    const verifyAt = (issuedAt) => createAccessVerifier({
+      store: fakeStore({ issuedAt, account: { status: "ACTIVE", devAiAccess: DEV_AI_GRANTED, mcpRevokedAfter: cutoff } }), resourceId: RESOURCE, requiredScope: "mcp:read", now: NOW,
+    })("raw-live-token");
+    assert.equal((await verifyAt(cutoff - 1))["ok"], false);
+    assert.equal((await verifyAt(cutoff + 1))["ok"], true);
+  });
+  test("eligibilityRevoked 자리표시자는 제거되었다(값이 true여도 판정에 쓰지 않는다)", () => {
+    assert.equal(judgeAccount({ status: "ACTIVE", devAiAccess: DEV_AI_GRANTED, devAiAccess: DEV_AI_GRANTED, eligibilityRevoked: true }, { at: 2_000 }).ok, true);
+  });
+});
+
+describe("P0 계약: 계정 읽기 오류는 503, 행 없음은 거부(401 계열)", () => {
+  const throwingClient = (err) => ({ send: async () => { throw err; } });
+  test("비스로틀 DynamoDB 오류도 StorageUnavailableError(503)로 감싼다", async () => {
+    const store = createDynamoReadStore({ client: throwingClient(Object.assign(new Error("boom"), { name: "InternalServerError" })), commands, tableName: TABLE, accountStatusTable: STATUS });
+    await assert.rejects(store.getAccountStatus(ACCOUNT), (e) => e.name === "StorageUnavailableError" || e.constructor.name === "StorageUnavailableError");
+  });
+  test("계정 상태 읽기가 실패하면 검증기는 503을 낸다", async () => {
+    const store = fakeStore({ issuedAt: NOW() - 10 });
+    store.getAccountStatus = async () => { throw new Error("read failed"); };
+    const verify = createAccessVerifier({ store, resourceId: RESOURCE, requiredScope: "mcp:read", now: NOW });
+    assert.equal((await verify("raw-live-token")).status, 503);
+  });
+  test("계정 행이 없으면 401 계열로 거부한다(503 아님)", async () => {
+    const store = fakeStore({ issuedAt: NOW() - 10 });
+    store.getAccountStatus = async () => undefined;
+    const verify = createAccessVerifier({ store, resourceId: RESOURCE, requiredScope: "mcp:read", now: NOW });
+    const r = await verify("raw-live-token");
+    assert.equal(r.status, 401);
+    assert.equal(r.reason, "account_not_active");
   });
 });
 
@@ -297,7 +363,7 @@ describe("/revoke (RFC 7009): 토큰 폐기와 grant 폐기", () => {
   test("Access Token 폐기 뒤 검증은 401이다", async () => {
     const ddb = createFakeDynamo();
     const service = await buildService(ddb);
-    ddb.rawPut(STATUS, { accountId: ACCOUNT, status: "ACTIVE" });
+    ddb.rawPut(STATUS, { accountId: ACCOUNT, status: "ACTIVE", devAiAccess: "GRANTED" });
     const entry = createOAuthLambdaHandler({ service, issuer: ISSUER, resourceId: RESOURCE });
     const t = await mintAndExchange(service, entry);
     const verify = createAccessVerifier({ store: createDynamoReadStore({ client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS }), resourceId: RESOURCE, requiredScope: "mcp:read", now: NOW });
@@ -310,7 +376,7 @@ describe("/revoke (RFC 7009): 토큰 폐기와 grant 폐기", () => {
   test("Refresh Token 폐기 뒤 refresh는 invalid_grant이고 grant의 AT도 거부된다", async () => {
     const ddb = createFakeDynamo();
     const service = await buildService(ddb);
-    ddb.rawPut(STATUS, { accountId: ACCOUNT, status: "ACTIVE" });
+    ddb.rawPut(STATUS, { accountId: ACCOUNT, status: "ACTIVE", devAiAccess: "GRANTED" });
     const entry = createOAuthLambdaHandler({ service, issuer: ISSUER, resourceId: RESOURCE });
     const t = await mintAndExchange(service, entry);
     assert.ok(t.refreshToken, "동의가 있으면 refresh가 발급된다");
@@ -325,7 +391,7 @@ describe("/revoke (RFC 7009): 토큰 폐기와 grant 폐기", () => {
   test("Refresh 회전 뒤 이전 RT를 재사용하면 grant가 폐기되고 새 RT도 거부된다", async () => {
     const ddb = createFakeDynamo();
     const service = await buildService(ddb);
-    ddb.rawPut(STATUS, { accountId: ACCOUNT, status: "ACTIVE" });
+    ddb.rawPut(STATUS, { accountId: ACCOUNT, status: "ACTIVE", devAiAccess: "GRANTED" });
     const entry = createOAuthLambdaHandler({ service, issuer: ISSUER, resourceId: RESOURCE });
     const t = await mintAndExchange(service, entry);
     const first = await postForm(entry, "/token", { grant_type: "refresh_token", refresh_token: t.refreshToken, client_id: CLIENT_ID, resource: RESOURCE });
@@ -380,8 +446,8 @@ describe("결합 테스트 (실제 기능을 켜기 전 통과 조건)", () => {
     assert.equal(out2.coverage["public-not-listed"].reason, "repo_not_allowed");
   });
 
-  test("탈퇴 계정과 자격이 회수된 계정은 MCP 호출이 거부된다", async () => {
-    for (const status of [{ status: "WITHDRAWN" }, { status: "ACTIVE", eligibilityRevoked: true }]) {
+  test("탈퇴 계정과 devAiAccess가 회수된(REVOKED) 계정은 MCP 호출이 거부된다", async () => {
+    for (const status of [{ status: "WITHDRAWN", devAiAccess: "GRANTED" }, { status: "ACTIVE", devAiAccess: "REVOKED" }]) {
       const verifyAccess = createAccessVerifier({ store: fakeStore({ issuedAt: NOW() - 10, account: status }), resourceId: RESOURCE, requiredScope: "mcp:read", now: NOW });
       const handler = createLambdaHandler(liveEnv(), { verifyAccess: (raw) => verifyAccess(raw) });
       assert.equal((await handler(mcpEvent({ auth: "Bearer raw-live-token", body: LIST_BODY }))).statusCode, 401, JSON.stringify(status));
@@ -425,7 +491,7 @@ function mcpEvent({ auth, ip = "203.0.113.30", body = LIST_BODY } = {}) {
   return { version: "2.0", rawPath: "/mcp", rawQueryString: "", headers, requestContext: { http: { method: "POST", path: "/mcp", sourceIp: ip } }, body, isBase64Encoded: false };
 }
 
-function fakeStore({ issuedAt = NOW() - 10, accountId = ACCOUNT, account = { status: "ACTIVE" } } = {}) {
+function fakeStore({ issuedAt = NOW() - 10, accountId = ACCOUNT, account = { status: "ACTIVE", devAiAccess: "GRANTED" } } = {}) {
   const hash = crypto.createHash("sha256").update("raw-live-token").digest("hex");
   const rec = { kind: "mcp-access", accountId, clientId: CLIENT_ID, grantId: "g-live", resource: RESOURCE, scope: "mcp:read", issuedAt, expiresAt: NOW() + 600 };
   return {
