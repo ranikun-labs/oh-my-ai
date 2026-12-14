@@ -184,3 +184,10 @@ export function createOAuthLambdaHandler(options) {
     }
   };
 }
+
+/**
+ * Lambda 핸들러 이름(server/oauth/lambda-entry.handler)을 해석할 수 있게 하는 기본 export (RPL-521 part 2).
+ * 서비스 조립(createOAuthService: Parameter 키 읽기, DynamoDB 클라이언트, 클라이언트 등록, 동의 저장소)은 아직 연결되지 않았다.
+ * 그래서 모든 요청을 503 OAuthUnavailable로 닫는다. 조립이 붙는 후속 PR에서 createOAuthLambdaHandler 결과로 바꾼다.
+ */
+export const handler = async () => jsonResult(503, { error: "OAuthUnavailable", error_description: "OAuth 서비스 연결이 아직 없다." }, { "retry-after": "60" });
