@@ -172,7 +172,7 @@ function run(ctx, args, { enable = true, fnExists = 0, url = 0, roleExists = 1, 
 }
 
 const writeCalls = /CALL .* (create-function|update-function-code|update-function-configuration|create-log-group|put-retention-policy|create-function-url-config|add-permission|put-function-concurrency|remove-permission|delete-function|delete-function-url-config|create-role|put-role-policy|delete-role|delete-role-policy|tag-role|untag-role|update-role|attach-role-policy)\b/;
-const iamWriteCall = /CALL iam /;
+const iamWriteCall = / iam (create|put|delete|attach|detach|tag|untag|update)-[a-z-]+/;
 const urlOrConcurrencyCall = /CALL .* (create-function-url-config|update-function-url-config|add-permission|put-function-concurrency|get-function-concurrency)\b/;
 
 test("OFF: --enable도 OAUTH_LAMBDA_ENABLE=1도 없으면 AWS를 한 번도 부르지 않고 0으로 끝난다", () => {
@@ -194,12 +194,12 @@ test("ON 생성: create-function은 한 번, 핸들러는 server/oauth/lambda-en
   const ctx = setup();
   const r = run(ctx, ["deploy", "--account", ACCOUNT]);
   assert.equal(r.status, 0, r.stderr);
-  const creates = r.calls.split("\n").filter((l) => /CALL lambda create-function /.test(l));
+  const creates = r.calls.split("\n").filter((l) => / lambda create-function /.test(l));
   assert.equal(creates.length, 1);
   assert.match(creates[0], new RegExp(`--function-name ${NAME}\\b`));
   assert.match(creates[0], new RegExp(`--handler ${HANDLER.replaceAll(".", "\\.")}\\b`));
-  assert.doesNotMatch(r.calls, /CALL lambda update-function-code/);
-  assert.match(r.calls, /CALL logs create-log-group /);
+  assert.doesNotMatch(r.calls, / lambda update-function-code/);
+  assert.match(r.calls, / logs create-log-group /);
 });
 
 test("ON 생성: 공개 URL·공개 권한·동시 실행·IAM 쓰기 호출이 0건이다", () => {
@@ -216,9 +216,9 @@ test("ON 재실행: 함수가 있으면 create 대신 update를 쓰고, 공개 U
   const ctx = setup();
   const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1 });
   assert.equal(r.status, 0, r.stderr);
-  assert.doesNotMatch(r.calls, /CALL lambda create-function /);
-  assert.match(r.calls, /CALL lambda update-function-code /);
-  assert.match(r.calls, /CALL lambda update-function-configuration .*--handler server\/oauth\/lambda-entry\.handler/);
+  assert.doesNotMatch(r.calls, / lambda create-function /);
+  assert.match(r.calls, / lambda update-function-code /);
+  assert.match(r.calls, / lambda update-function-configuration .*--handler server\/oauth\/lambda-entry\.handler/);
   assert.doesNotMatch(r.calls, urlOrConcurrencyCall);
   assert.doesNotMatch(r.calls, iamWriteCall);
 });
@@ -228,8 +228,8 @@ test("ON: 함수에 공개 URL이 이미 있으면 아무것도 바꾸지 않고
   const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, url: 1 });
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /공개 Function URL이 있습니다/);
-  assert.doesNotMatch(r.calls, /CALL lambda (create-function|update-function-code|update-function-configuration) /);
-  assert.doesNotMatch(r.calls, /CALL logs create-log-group /);
+  assert.doesNotMatch(r.calls, / lambda (create-function|update-function-code|update-function-configuration) /);
+  assert.doesNotMatch(r.calls, / logs create-log-group /);
 });
 
 test("ON: 실행 역할이 없으면 IAM·함수·로그 쓰기 전에 중단한다", () => {
