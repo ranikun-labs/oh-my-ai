@@ -7,7 +7,7 @@
 //     GSI 없이 토큰을 신청으로 찾기 위한 것이다. 이 항목이 있어도 현재 세대가 아니면 거부된다.
 //
 // 판정 규칙:
-//   - 확인(GET, inspectInvite)은 아무것도 쓰지 않는다.
+//   - 확인(POST /beta/invite → inspectInvite)은 아무것도 쓰지 않는다.
 //   - 소비(POST, consumeInvite)는 "현재 세대 해시 일치 AND 미소비 AND 만료 전 AND 승인 상태"를 조건으로 거는 조건부 UpdateItem 한 번이다.
 //     동시에 두 요청이 와도 한 번만 성공한다.
 //   - 만료는 서버 시각(주입 가능한 now) 기준이고, now >= tokenExpiresAt이면 경계값도 거부한다.
@@ -82,7 +82,7 @@ export function createInviteStore({
     return { ok: false, reason: "already_issued" };
   }
 
-  /** 확인(GET용). 상태를 바꾸지 않는다. 유효하면 화면에 보일 최소 정보만 돌려준다. */
+  /** 확인(POST /beta/invite용). 상태를 바꾸지 않는다. 유효하면 화면에 보일 최소 정보만 돌려준다. */
   async function inspectInvite({ token }) {
     const r = await resolveToken(token);
     if (!r.ok) return { ok: false, reason: r.reason };

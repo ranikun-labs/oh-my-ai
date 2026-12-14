@@ -141,3 +141,35 @@ test("Owner 복구는 identity.getSignupState를 신청 ID로만 부른다(이�
     assert.equal(id.includes("@"), false);
   }
 });
+
+// B-DM01: 롤백은 티켓 세대 전체(해시·만료·발급)를 되돌려야 한다. 만료된 티켓 A가 새 유효기간을 얻어 살아나면 안 된다.
+test("롤백 회귀: 만료된 티켓 A로 복구를 시도해 재조회가 in_progress·unknown·예외여도, Identity가 none으로 돌아온 뒤 A는 resume되지 않는다", async () => {
+  for (const variant of ["in_progress", "unknown", new Error("identity down after issue")]) {
+    const s = setup(["none", variant, "none"]);
+    const { ticket } = await s.consumedExpired();
+    const r = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
+    assert.equal(r.ok, false, String(variant instanceof Error ? "exception" : variant));
+    const again = await s.signup.resolveSignupState({ ticket });
+    assert.notEqual(again.action, "resume_signup", `티켓 A가 되살아났다(${variant instanceof Error ? "exception" : variant})`);
+    assert.equal(again.action, "owner_recovery_required", "만료된 티켓 A는 여전히 Owner 복구 대상이다");
+  }
+});
+
+test("롤백 경쟁에서 지면 성공이나 resume을 반환하지 않고 rollback_failed로 거부한다", async () => {
+  const s = setup(["none", "in_progress"]);
+  const { ticket } = await s.consumedExpired();
+  const TABLE_NAME = "beta-operator-identity-test";
+  s.fake.client.hook = async (name, input) => {
+    if (name === "UpdateCommand" && String(input.UpdateExpression).includes("#signupTicketIssuedAt = :oldIss")) {
+      // 되돌리기 직전에 다른 쓰기가 해시를 바꿨다고 가정한다.
+      const row = s.fake.rawGet(TABLE_NAME, { pk: s.app().pk });
+      s.fake.rawPut(TABLE_NAME, { ...row, signupTicketHash: "C".repeat(43) });
+    }
+  };
+  const r = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
+  assert.deepEqual(r, { ok: false, reason: "rollback_failed" });
+  assert.equal(r.action, undefined);
+  assert.equal(r.ticket, undefined, "새 티켓 값을 돌려주지 않는다");
+  assert.equal((await s.signup.resolveSignupState({ ticket })).reason, "replaced");
+  s.fake.client.hook = null;
+});
