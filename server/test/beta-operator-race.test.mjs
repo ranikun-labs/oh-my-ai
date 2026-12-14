@@ -44,7 +44,7 @@ function setup(script) {
   return { fake, opts, operator, owner, record, consumedExpired, setTime: (v) => { t = v; }, now: () => t, log };
 }
 
-const REVERT_CONDITION = "#signupTicketHash = :new AND #signupState = :pending";
+const REVERT_CONDITION = "#signupTicketHash = :new AND #signupTicketConfirmed = :unconf AND #signupState = :pending"; // 롤백 조건(상태 전이표)
 
 // --- B-D2M01: 진 요청은 확정 완료가 아니면 성공하지 않는다 ---
 // 순서(게이트): B는 A의 CAS 전에 만료된 티켓을 읽고 Identity 상태를 기다린다. A가 CAS를 이긴 뒤 A의 재조회 전에 B의 CAS가 진다.
