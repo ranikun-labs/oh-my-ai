@@ -721,7 +721,9 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
       { provider: base.reviewer_provider, model: base.reviewer_model, effort: effortFields(base).effective },
       base.grade, policy, privatePolicy, opts,
     );
-  if (!cover.ok) return fail(cover.reason, `기준 full 검수 기록 검수자가 현재 정책을 통과하지 않습니다: ${cover.message}`);
+  // RPL-460: 기준 full 도 substitute 계약을 충족하면 강도 증거 요건을 대체로 인정한다(delta 는 기준 full 계약을 함께 본다).
+  const baseSubstituted = opts.substitute ? substituteContractProblem(base, opts, opts.substitute, policy) === null : false;
+  if (!cover.ok && !baseSubstituted) return fail(cover.reason, `기준 full 검수 기록 검수자가 현재 정책을 통과하지 않습니다: ${cover.message}`);
   if (receipt.reviewer_provider === EXTERNAL_PROVIDER) {
     // RPL-511: 외부 delta 는 기준 SHA 가 조상이고, 기준 full 에 미해결 BLOCKER·MAJOR·비MERGE_READY 가 없어야 한다(CHANGES_REQUIRED 기준을 외부 delta 로 닫을 수 없다).
     if (ctx.baseIsAncestor !== true) {
@@ -852,12 +854,22 @@ export function touchesCoreTrustBoundary(paths, policy) {
 const SUBSTITUTE_GRADE_CHOICES = Object.freeze(["high", "gate"]);
 const SUBSTITUTE_NEVER_GRADES = Object.freeze(["expert"]);
 // 정책 substitute 블록을 검증한다. 형식이 틀리면 null(비활성, fail-closed).
+// 공개 정책 블록은 {enabled, grades} 만 받는다. 검수자 식별값(reviewers)이 공개 저장소에 들어오면 거부한다(fail-closed).
+// 검수자 목록은 비공개 실행 정책(loadPrivateSubstituteReviewers)에서만 읽는다.
 export function normalizeSubstitute(v) {
   if (!v || typeof v !== "object" || Array.isArray(v) || v.enabled !== true) return null;
-  if (!Array.isArray(v.grades) || !Array.isArray(v.reviewers)) return null;
+  if (Object.prototype.hasOwnProperty.call(v, "reviewers")) return null;
+  if (!Array.isArray(v.grades)) return null;
   if (v.grades.some((g) => !SUBSTITUTE_GRADE_CHOICES.includes(g))) return null;
-  if (v.reviewers.some((r) => typeof r !== "string" || r === "")) return null;
-  return Object.freeze({ enabled: true, grades: Object.freeze([...v.grades]), reviewers: Object.freeze([...v.reviewers]) });
+  return Object.freeze({ enabled: true, grades: Object.freeze([...v.grades]) });
+}
+// 비공개 실행 정책의 substitute_reviewers(review_grades 옆). 없거나 형식이 틀리면 null(등록 없음 = 거부).
+export function loadPrivateSubstituteReviewers(env = process.env) {
+  const loaded = loadExecutionPolicy(env);
+  if (loaded.status !== "VALID") return null;
+  const list = loaded.policy?.substitute_reviewers;
+  if (!Array.isArray(list) || list.length === 0 || list.some((r) => typeof r !== "string" || r === "")) return null;
+  return Object.freeze([...list]);
 }
 // base 정책(origin/master 의 review-policy.json)에서 substitute 블록을 읽는다. PR head 를 신뢰하지 않는다. 읽기 실패는 null(비활성).
 export function loadBaseRefSubstitute(policyPath = DEFAULT_POLICY_PATH) {
@@ -901,7 +913,7 @@ export function substituteContractProblem(receipt, opts, substitute, policy) {
     return "내부 검수 증거 출처는 observed 만 인정합니다(self_report·owner_relayed 불가)";
   }
   // 4 등록 검수자(base-ref 정책)
-  if (!substitute.reviewers.includes(receipt.reviewer_id)) return "substitute 등록 검수자가 아닙니다";
+  if (!Array.isArray(substitute.reviewers) || !substitute.reviewers.includes(receipt.reviewer_id)) return "substitute 등록 검수자가 아닙니다(비공개 정책 등록 없음 포함)";
   // 5 Writer≠검수자
   if (typeof receipt.writer_id !== "string" || receipt.writer_id === "" || receipt.writer_id === receipt.reviewer_id) {
     return "작성자(writer_id)가 없거나 검수자와 같습니다";
@@ -1069,7 +1081,10 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   // 외부 영수증(이 PR 의 어떤 full 이든)이 판정 근거에 들어가면 PR 변경 파일을 base 와 대조해 경계 여부를 직접 본다.
   const usesExternal = receipt.reviewer_provider === EXTERNAL_PROVIDER || ctx.fulls.some((f) => f.reviewer_provider === EXTERNAL_PROVIDER);
   // RPL-460 PR1: substitute 설정은 base 정책(origin/master)에서만 읽는다. 읽기 실패·비기본 정책 경로는 비활성(fail-closed).
-  const substitute = policyPath === DEFAULT_POLICY_PATH ? loadBaseRefSubstitute(policyPath) : null;
+  // 공개 블록(base-ref: enabled·grades)과 비공개 검수자 목록을 합친다. 둘 중 하나라도 없으면 비활성(fail-closed).
+  const baseSubstitute = policyPath === DEFAULT_POLICY_PATH ? loadBaseRefSubstitute(policyPath) : null;
+  const privateReviewers = baseSubstitute ? loadPrivateSubstituteReviewers(env) : null;
+  const substitute = baseSubstitute && privateReviewers ? Object.freeze({ ...baseSubstitute, reviewers: privateReviewers }) : null;
   // 경계 검사에 쓰는 변경 파일은 외부 검수이거나 substitute 가 켜졌을 때 구한다(확인 못 하면 fail-closed).
   const externalChanged = (usesExternal || substitute !== null) && typeof base === "string" ? externalChangedPaths(cwd, base, receipt.head_sha) : undefined;
   const result = checkReceipt(receipt, { repo, pr, sha }, policy, loadPrivateReviewGrades(env), ctx, { base, repo, branchPolicy: bp, externalChanged, substitute });

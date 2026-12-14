@@ -1944,9 +1944,12 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(RR.loadBaseRefSubstitute("/nonexistent-dir-rpl460/config/review-policy.json"), null, "읽기 실패는 비활성");
   assert.equal(RR.normalizeSubstitute({ enabled: false, grades: ["high"], reviewers: ["a"] }), null);
   assert.equal(RR.normalizeSubstitute({ enabled: true, grades: ["low"], reviewers: ["a"] }), null, "low 는 정책으로도 넣을 수 없다");
-  assert.equal(RR.normalizeSubstitute({ enabled: true, grades: ["high"], reviewers: [""] }), null);
-  assert.deepEqual(RR.normalizeSubstitute({ enabled: true, grades: ["high"], reviewers: ["a"] }).grades, ["high"]);
-  n++; console.log("ok - RPL-460 PR1: substitute 정책은 base-ref 에서만 읽고, 읽기 실패·형식 오류·low·expert 는 비활성이다");
+  // 공개 블록에 검수자 식별값(reviewers)이 있으면 거부한다(공개 저장소에 식별값이 들어가지 않게).
+  assert.equal(RR.normalizeSubstitute({ enabled: true, grades: ["high"], reviewers: ["reviewer-s"] }), null, "공개 블록의 reviewers 는 거부");
+  assert.deepEqual(RR.normalizeSubstitute({ enabled: true, grades: ["high"] }), { enabled: true, grades: ["high"] });
+  // 검수자 목록은 비공개 실행 정책에서만 읽는다. 정책이 없으면 null(등록 없음 = 거부).
+  assert.equal(RR.loadPrivateSubstituteReviewers({ XDG_CONFIG_HOME: "/nonexistent-rpl460", HOME: "/nonexistent-rpl460" }), null);
+  n++; console.log("ok - RPL-460 PR1: substitute 정책은 base-ref 에서 읽고 검수자는 비공개 정책에서만 읽는다(없으면 거부)");
 
   // 9) core 신뢰 경계 목록: 역할 목록에 걸리거나 변경 파일을 모르면 경계로 본다(fail-closed).
   assert.equal(RR.touchesCoreTrustBoundary(["scripts/lib/review-receipt.mjs"], policy), true);
@@ -1954,6 +1957,23 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(RR.touchesCoreTrustBoundary(undefined, policy), true);
   assert.equal(RR.touchesCoreTrustBoundary(["docs/note.md"], null), true);
   n++; console.log("ok - RPL-460 PR1: core 신뢰 경계 목록에 걸리거나 변경 파일을 모르면 경계로 본다(fail-closed)");
+
+  // 9b) delta: 기준 full 이 같은 계약을 충족하면 통과하고, 기준 full 이 없거나 계약을 어기면 거부한다.
+  {
+    const BASE_SHA = OTHER;
+    const baseFull = sub({ head_sha: BASE_SHA, required_ci: { head_sha: BASE_SHA, conclusion: "success" } });
+    const deltaRec = sub({ review_kind: "delta", base_sha: BASE_SHA, delta_grade: "high" });
+    const dctx = { fulls: [baseFull], changedPaths: null, tailMatches: true, baseIsAncestor: true };
+    const d1 = RR.checkReceipt(deltaRec, SUBJ, policy, null, dctx, on);
+    assert.equal(d1.ok, true, d1.message);
+    assert.equal(d1.evidence, "substitute");
+    const dNoBase = RR.checkReceipt(deltaRec, SUBJ, policy, null, { ...dctx, fulls: [] }, on);
+    assert.equal(dNoBase.ok, false, "기준 full 이 없으면 거부");
+    const dBadBase = RR.checkReceipt(deltaRec, SUBJ, policy, null,
+      { ...dctx, fulls: [sub({ head_sha: BASE_SHA, evidence_source: "self_report", required_ci: { head_sha: BASE_SHA, conclusion: "success" } })] }, on);
+    assert.equal(dBadBase.ok, false, "기준 full 이 계약을 어기면 거부");
+    n++; console.log("ok - RPL-460 PR1: delta 는 기준 full 이 계약을 충족하면 통과하고, 기준 full 이 없거나 계약을 어기면 거부한다");
+  }
 
   // 10) provider 매핑: 비공개 정책의 provider_map 을 먼저 보고, 없으면 기존 상수로 떨어진다.
   assert.equal(RR.policyProviderOf("codex"), "openai");
