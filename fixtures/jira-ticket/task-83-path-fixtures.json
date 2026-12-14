@@ -1,0 +1,65 @@
+{
+  "description": "Governance v1.4 §8.3 일반 RPL Task 경로 offline fixture. 테스트가 observed_at과 request_id를 실행 시점에 채우고, 시나리오별로 값을 바꾼다. 실제 Jira 값이 아니다.",
+  "base_metadata": {
+    "project": "RPL",
+    "product": "Dev Harness",
+    "repository": "aixion1506/oh-my-ai",
+    "area": "Jira Workflow",
+    "assignee": "Park",
+    "priority": "High",
+    "branch": "feat/RPL-122-task-8-3-path",
+    "current_head": "59cf11a",
+    "issue_type": "Task",
+    "labels": ["jira-workflow"]
+  },
+  "base_task_83": {
+    "effective": { "status": "EFFECTIVE", "effective_from": "2026-10-15T15:03:00+09:00" },
+    "authority_kind": "registered_request",
+    "authority_ref": "RPL-122 Owner 등록 요청",
+    "request_id": "task83-base-request",
+    "create_metadata": {
+      "source": "live_jira_create_metadata",
+      "observed_at": "RUNTIME",
+      "project": "RPL",
+      "issue_type": "Task",
+      "issue_type_id": "10010",
+      "can_create": true,
+      "fields": {
+        "summary": { "required": true, "hasDefaultValue": false, "defaultValue": null, "schema": { "type": "string" } },
+        "customfield_10042": { "required": false, "hasDefaultValue": false, "defaultValue": null, "schema": { "type": "option" } },
+        "customfield_10043": { "required": false, "hasDefaultValue": false, "defaultValue": null, "schema": { "type": "option" } },
+        "customfield_10044": { "required": false, "hasDefaultValue": false, "defaultValue": null, "schema": { "type": "array" } },
+        "customfield_10108": {
+          "required": true, "hasDefaultValue": false, "defaultValue": null,
+          "schema": { "type": "option", "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select" },
+          "allowedValues": [{ "id": "10001", "value": "Dev Harness" }]
+        },
+        "customfield_10109": {
+          "required": true, "hasDefaultValue": false, "defaultValue": null,
+          "schema": { "type": "option", "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select" },
+          "allowedValues": [{ "id": "10101", "value": "Jira Workflow" }]
+        },
+        "customfield_10110": {
+          "required": false, "hasDefaultValue": false, "defaultValue": null,
+          "schema": { "type": "array", "items": "option", "custom": "com.atlassian.jira.plugin.system.customfieldtypes:multicheckboxes" },
+          "allowedValues": [{ "id": "20001", "value": "보안" }]
+        }
+      }
+    },
+    "selection": {
+      "product": { "id": "10001", "value": "Dev Harness" },
+      "component": { "id": "10101", "value": "Jira Workflow" },
+      "concerns": [{ "id": "20001", "value": "보안" }]
+    }
+  },
+  "create_ok": { "kind": "created", "key": "RPL-901", "url": "https://jira.example/browse/RPL-901", "project": "RPL" },
+  "read_ok": {
+    "key": "RPL-901",
+    "issue_type_id": "10010",
+    "fields": {
+      "customfield_10108": { "id": "10001" },
+      "customfield_10109": { "id": "10101" },
+      "customfield_10110": [{ "id": "20001" }]
+    }
+  }
+}

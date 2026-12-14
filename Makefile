@@ -134,6 +134,7 @@ test-truthfulness-fixtures:
 
 test-jira-ticket-fixtures:
 	./scripts/test-jira-ticket-fixtures.sh
+	node ./scripts/test-jira-ticket-task83-path.mjs
 
 test-jira-tracking-guard:
 	node ./scripts/test-jira-tracking-guard.mjs
