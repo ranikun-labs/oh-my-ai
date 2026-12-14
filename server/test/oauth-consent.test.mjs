@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
-  CONSENT_RETENTION_SECONDS, CONSENT_REUSE_WINDOW_SECONDS, consentKey, consentTtl, createConsentStore, isValidConsent,
+  CONSENT_RETENTION_SECONDS, CONSENT_REUSE_WINDOW_SECONDS, DISCONNECT_FLOOR_OFFSET_SECONDS, W_MAX_SECONDS, consentKey, consentTtl, createConsentStore, isValidConsent,
 } from "../oauth/consent-store.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
@@ -111,13 +111,13 @@ describe("M-01 · S4 · S6 연결 해제 이전의 동의는 되살아나지 않
     const { disconnect, rec } = setup();
     assert.deepEqual(await disconnect(T1 + 100), { markerOk: true, markerWritten: true });
     assert.equal(rec().disconnectedAt, T1 + 100 + SKEW);
-    assert.equal(rec().ttl, T1 + 100 + FLOOR_OFF);
+    assert.equal(rec().ttl, T1 + 100 + RET, "기록이 없으면 tombstone 보관 기간");
     assert.deepEqual(await disconnect(T1 + 50), { markerOk: true, markerWritten: false }, "더 이른 해제는 멱등 성공이지만 아무것도 쓰지 않는다");
     assert.equal(rec().disconnectedAt, T1 + 100 + SKEW, "거부된 해제는 마커를 줄이지 않는다");
-    assert.equal(rec().ttl, T1 + 100 + FLOOR_OFF, "거부된 해제는 ttl을 줄이지 않는다");
+    assert.equal(rec().ttl, T1 + 100 + RET, "거부된 해제는 ttl을 줄이지 않는다");
     assert.deepEqual(await disconnect(T1 + 200), { markerOk: true, markerWritten: true });
     assert.equal(rec().disconnectedAt, T1 + 200 + SKEW);
-    assert.equal(rec().ttl, T1 + 200 + FLOOR_OFF);
+    assert.equal(rec().ttl, T1 + 100 + RET, "tombstone ttl은 기존 값이 하한 이상이라 그대로 남는다(h1)");
   });
   test("S4 연속 해제: 같은 시각의 두 번째 해제는 멱등 성공이다(엄격한 <)", async () => {
     const { disconnect } = setup();
@@ -157,11 +157,11 @@ describe("TTL: 새 동의와 해제 마커는 모두 8시간 + 90일 + 10초 기
     assert.equal(consentTtl(T1), T1 + 8 * 60 * 60 + 90 * DAY + 10);
     assert.equal(rec().ttl, consentTtl(T1));
   });
-  test("해제 마커의 ttl 하한은 해제 시각 + 80초 + W다(기록이 없으면 하한이 그대로 쓰인다)", async () => {
+  test("해제 마커의 ttl은 기록이 없으면 tombstone 보관 기간(해제 + 8h + 90일 + 10초)이다", async () => {
     const { disconnect, rec } = setup();
     await disconnect(T1 + 100);
-    assert.equal(rec().ttl, T1 + 100 + FLOOR_OFF);
-    assert.ok(rec().ttl - (T1 + 100) >= LAMBDA_MAX + 80, "하한은 Lambda 최대 실행 시간보다 길다");
+    assert.equal(rec().ttl, T1 + 100 + RET);
+    assert.ok(rec().ttl - (T1 + 100) >= 90 * DAY, "tombstone 수명은 90일 이상");
   });
   test("거부된 동의는 기존 ttl을 바꾸지 않는다", async () => {
     const { consent, rec, disconnect } = setup();
@@ -195,47 +195,81 @@ describe("S7 · 동의 기록 ttl: 동의(f)의 ttl 규칙은 그대로다", () 
   });
 });
 
-describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W) · 1차 원자 쓰기와 2차 경로 (Owner 2026-12-14)", () => {
-  test("기존 ttl이 하한보다 크면 ttl은 그대로 두고 마커만 기록된다", async () => {
+describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W_max) · 세 분기 h1·h2·h3 (계약 (h), Owner 2026-12-14)", () => {
+  // W_max 임시값 1200초는 계약 확정 전 값이다. 검증할 수 없는 전제 P1이며 ④a 활성화 차단 조건이다.
+  test("상수: W_max는 임시값 1200초이고 하한 오프셋은 80초 + W_max다", () => {
+    assert.equal(W_MAX_SECONDS, W, "임시값(계약 확정 전)");
+    assert.equal(DISCONNECT_FLOOR_OFFSET_SECONDS, 80 + W_MAX_SECONDS);
+  });
+  test("h1: 기존 ttl이 하한 이상이면 마커만 1회 쓰고 ttl은 그대로다(재조회 없음)", async () => {
     const { store, sent, rec } = setupRecorded();
     await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "a" });
     const before = rec().ttl;
-    assert.ok(before > T1 + 100 + FLOOR_OFF, "전제: 기존 ttl이 하한보다 크다");
+    assert.ok(before >= T1 + 100 + FLOOR_OFF, "전제: 기존 ttl이 하한 이상");
     sent.length = 0;
     assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: true });
-    assert.equal(rec().ttl, before, "기존 ttl이 더 크면 줄이지도 바꾸지도 않는다");
+    const updates = sent.filter((c) => c instanceof commands.UpdateCommand);
+    assert.equal(updates.length, 1, "한 번에 끝난다");
+    assert.equal(updates[0].input.UpdateExpression, "SET #dc = :d", "h1은 마커만 쓴다");
+    assert.equal(updates[0].input.ReturnValuesOnConditionCheckFailure, "ALL_OLD");
+    assert.equal(sent.filter((c) => c instanceof commands.GetCommand).length, 0);
+    assert.equal(rec().ttl, before, "기존 ttl을 줄이지도 바꾸지도 않는다");
     assert.equal(rec().disconnectedAt, T1 + 100 + SKEW);
   });
-  test("기존 ttl이 하한보다 작거나 기록이 없으면 ttl = 해제 + 80초 + W다", async () => {
-    const none = setup();
-    await none.disconnect(T1 + 100);
-    assert.equal(none.rec().ttl, T1 + 100 + FLOOR_OFF, "기록 없음");
-
-    const small = setup();
-    small.ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, ttl: T1 + 500 });
-    await small.disconnect(T1 + 100);
-    assert.equal(small.rec().ttl, T1 + 100 + FLOOR_OFF, "기존 ttl(T1+500)이 하한보다 작으면 하한으로 올린다");
+  test("h2: 기존 ttl이 하한보다 작으면 마커와 ttl을 하한(해제 + 80초 + W)으로 올린다", async () => {
+    const { ddb, disconnect, rec } = setup();
+    ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, ttl: T1 + 500 });
+    assert.deepEqual(await disconnect(T1 + 100), { markerOk: true, markerWritten: true });
+    assert.equal(rec().ttl, T1 + 100 + FLOOR_OFF, "기존 ttl(T1+500)이 하한보다 작으면 하한으로 올린다");
+    assert.equal(rec().disconnectedAt, T1 + 100 + SKEW);
   });
-  test("1차 조건 실패 뒤 2차 경로: 1차(원자 쓰기) 실패 → 재조회 → 마커만 쓰는 2차, 기존 ttl은 건드리지 않는다", async () => {
-    const { store, sent, rec } = setupRecorded();
-    await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "a" });
-    sent.length = 0;
-    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 });
-    const updates = sent.filter((c) => c instanceof commands.UpdateCommand);
-    const reads = sent.filter((c) => c instanceof commands.GetCommand);
-    assert.equal(updates.length, 2, "1차 실패 + 2차 쓰기 두 번");
-    assert.equal(reads.length, 1, "1차 실패 뒤 재조회 한 번");
-    assert.equal(updates[1].input.UpdateExpression, "SET #dc = :d", "2차는 마커만 쓴다");
-    assert.ok(rec().ttl > T1 + 100 + FLOOR_OFF, "ttl은 하한 이상으로 남는다");
+  test("h3: 기록이 없으면 consentedAt 없는 tombstone을 만들고 ttl = 해제 + 8h + 90일 + 10초다", async () => {
+    const { disconnect, rec } = setup();
+    assert.deepEqual(await disconnect(T1 + 100), { markerOk: true, markerWritten: true });
+    assert.equal(rec().ttl, T1 + 100 + RET);
+    assert.equal(rec().consentedAt, undefined);
+    assert.equal(rec().disconnectedAt, T1 + 100 + SKEW);
   });
-  test("1차 마커 조건 실패는 멱등: 그 사이 더 늦은 마커가 있으면 마커와 ttl을 건드리지 않는다", async () => {
+  test("h1→h2 재선택: 분기 사이에 동의 기록이 끼어들어도 결과는 max(기존, 하한)이다(T8 나)", async () => {
     const ddb = createFakeDynamo();
-    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => T1 });
+    ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, ttl: T1 + 500 });
+    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => T1 + 300 });
+    let injected = false;
+    const store = createConsentStore({
+      client: {
+        send: async (cmd) => {
+          // h2 시도 직전에 동의 기록이 끼어든다. 기록 ttl은 consentedAt + 8h + 90일 + 10초다.
+          if (cmd instanceof commands.UpdateCommand && cmd.input.UpdateExpression === "SET #dc = :d, #ttl = :floor" && !injected) {
+            injected = true;
+            await other.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 + 300, consentRef: "in" });
+          }
+          return ddb.client.send(cmd);
+        },
+      },
+      commands,
+      tableName: TABLE,
+      now: () => T1 + 300,
+    });
+    assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: true });
+    assert.equal(injected, true, "전제: h2 사이에 동의가 끼어들었다");
+    const rec = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
+    assert.equal(rec.ttl, consentTtl(T1 + 300), "결과는 끼어든 동의 ttl(max)이다");
+    assert.equal(rec.disconnectedAt, T1 + 100 + SKEW);
+  });
+  test("재선택 상한: 기존 항목이 세 번 바뀌어도 시도는 3회를 넘지 않고, 끝나지 않으면 실패를 돌려준다(T8 나, 비단조 가정 가드)", async () => {
+    const ddb = createFakeDynamo();
+    const key = { pk: consentKey(ACC, CLI) };
+    ddb.rawPut(TABLE, { ...key, accountId: ACC, clientId: CLI, consentedAt: T1, ttl: T1 + 500 });
+    // 계약은 ttl이 줄지 않는다고 가정한다. 여기서는 일부러 시도 사이에 ttl을 낮췄다 올렸다 해서 상한을 확인한다.
+    const schedule = [T1 + 500, T1 + 5000, T1 + 500];
+    let attempts = 0;
     const store = createConsentStore({
       client: {
         send: async (cmd) => {
           if (cmd instanceof commands.UpdateCommand && cmd.input.ExpressionAttributeValues?.[":d"] === T1 + 100 + SKEW) {
-            await other.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 200 });
+            const ttl = schedule[attempts] ?? schedule[schedule.length - 1];
+            attempts += 1;
+            ddb.rawPut(TABLE, { ...ddb.rawGet(TABLE, key), ttl });
           }
           return ddb.client.send(cmd);
         },
@@ -244,43 +278,126 @@ describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W) · 1차 원자 쓰기
       tableName: TABLE,
       now: () => T1,
     });
-    assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: false });
-    const rec = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
-    assert.equal(rec.disconnectedAt, T1 + 200 + SKEW, "더 늦은 마커가 남는다");
-    assert.equal(rec.ttl, T1 + 200 + FLOOR_OFF);
+    assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }), { markerOk: false, markerWritten: false, reason: "unsettled" });
+    assert.equal(attempts, 3, "UpdateItem 시도는 정확히 3회다");
+    assert.equal(ddb.rawGet(TABLE, key).disconnectedAt, undefined, "실패 시 마커를 남기지 않는다");
   });
-  test("[경쟁] 해제와 동의 갱신: 두 순서 모두 최종 동의는 유효하고 ttl은 하한 이상이다", async () => {
-    // 순서 A: 해제 → 재동의(동의가 해제보다 늦어 유효).
-    const a = setup(() => T1 + 300);
-    await a.disconnect(T1 + 100);
-    assert.deepEqual(await a.consent(T1 + 300, "b"), { written: true, idempotent: false });
-    // 순서 B: 재동의 → 해제(해제 마커가 동의보다 이르므로 동의는 유효). 1차는 ttl 때문에 실패, 2차는 마커만 쓴다.
-    const b = setup(() => T1 + 300);
-    await b.consent(T1 + 300, "b");
-    assert.deepEqual(await b.disconnect(T1 + 100), { markerOk: true, markerWritten: true });
-    for (const { rec } of [a, b]) {
-      assert.equal(rec().consentedAt, T1 + 300);
-      assert.equal(rec().disconnectedAt, T1 + 100 + SKEW);
-      assert.ok(rec().ttl >= T1 + 100 + FLOOR_OFF, "ttl은 하한 이상");
-      assert.equal(isValidConsent(rec(), {}, opts({ now: T1 + 400, forReuse: true })), true);
-    }
+  test("[T8 나 타임아웃] 해제 타임아웃 뒤 쓰기가 적용되어도 같은 요청 재전송은 멱등 성공이고 ttl은 그대로다", async () => {
+    const ddb = createFakeDynamo();
+    ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, ttl: T1 + RET });
+    let failedOnce = false;
+    const store = createConsentStore({
+      client: {
+        send: async (cmd) => {
+          if (cmd instanceof commands.UpdateCommand && !failedOnce && cmd.input.ExpressionAttributeValues?.[":d"] === T1 + 100 + SKEW) {
+            failedOnce = true;
+            await ddb.client.send(cmd); // 쓰기는 적용된다
+            throw Object.assign(new Error("timeout after apply"), { name: "TimeoutError" });
+          }
+          return ddb.client.send(cmd);
+        },
+      },
+      commands,
+      tableName: TABLE,
+      now: () => T1,
+    });
+    await assert.rejects(store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }), (err) => err.name === "StorageUnavailableError" || err.constructor.name === "StorageUnavailableError");
+    const ttl = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).ttl;
+    assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: false }, "재전송은 멱등 성공");
+    assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).ttl, ttl, "재전송은 ttl을 바꾸지 않는다");
   });
-  test("반복 해제와 같은 요청 재전송: ttl과 마커가 줄지 않고, 시각이 지난 뒤에도 ttl ≤ now + 80초 + W를 넘지 않는다", async () => {
-    const { disconnect, rec } = setup();
+  test("[T8 라] 시계 역전: OAuth 시계를 되돌린 해제는 마커도 ttl도 줄이지 않는다", async () => {
+    const { ddb, disconnect, rec } = setup();
+    ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, ttl: T1 + 500 });
     await disconnect(T1 + 100);
+    const marker = rec().disconnectedAt;
     const ttl = rec().ttl;
-    for (let i = 0; i < 3; i += 1) await disconnect(T1 + 100); // 같은 요청 재전송
-    assert.equal(rec().ttl, ttl, "같은 요청 재전송은 ttl을 바꾸지 않는다");
-    await disconnect(T1 + 300);
-    await disconnect(T1 + 200); // 늦게 도착한 옛 요청
-    assert.equal(rec().disconnectedAt, T1 + 300 + SKEW, "옛 요청은 마커를 줄이지 않는다");
-    assert.ok(rec().ttl <= (T1 + 300) + 80 + W, "ttl은 마지막 해제 시각 + 80초 + W를 넘지 않는다(무한 연장 없음)");
-    assert.equal(rec().ttl, T1 + 300 + FLOOR_OFF);
+    assert.deepEqual(await disconnect(T1 + 50), { markerOk: true, markerWritten: false });
+    assert.equal(rec().disconnectedAt, marker, "마커는 줄지 않는다");
+    assert.equal(rec().ttl, ttl, "ttl도 줄지 않는다");
   });
-  test("[범위 밖] 쓰기 지연이 W를 넘는 경우는 계약이 다룬다. 모듈이 보장하는 것은 하한 시각까지다", async () => {
-    const { disconnect, rec } = setup();
+  test("[T8 사] 해제와 Grant 발급 경쟁: 해제 마커가 먼저 적용되면 Grant ConditionCheck가 실패한다", async () => {
+    const { ddb, store, consent, disconnect } = setup();
+    await consent(T1 + 100, "a");
     await disconnect(T1 + 100);
-    assert.equal(rec().ttl, T1 + 100 + 80 + W, "보장 구간의 끝은 해제 + 80초 + W다");
+    await assert.rejects(
+      ddb.client.send(new commands.TransactWriteCommand({ TransactItems: [store.grantConditionCheck({ accountId: ACC, clientId: CLI })] })),
+      (err) => err.name === "TransactionCanceledException",
+    );
+  });
+  test("연속 해제 + 같은 요청 재전송: 마커와 ttl이 줄지 않고 마지막 해제의 하한을 넘지 않는다", async () => {
+    const ddb = createFakeDynamo();
+    ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, ttl: T1 + 500 });
+    const store = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => T1 + 300 });
+    const rec = () => ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
+    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 });
+    const ttl = rec().ttl;
+    for (let i = 0; i < 3; i += 1) await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 });
+    assert.equal(rec().ttl, ttl, "같은 요청 재전송은 ttl을 바꾸지 않는다");
+    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 200 });
+    assert.equal(rec().disconnectedAt, T1 + 200 + SKEW);
+    assert.equal(rec().ttl, T1 + 200 + FLOOR_OFF, "늘어난 ttl은 마지막 해제의 하한(해제 + 80초 + W)을 넘지 않는다");
+  });
+  test("[범위 밖] 쓰기 지연이 W_max를 넘는 경우는 계약이 다룬다. 모듈이 보장하는 것은 하한 시각(해제 + 80초 + W_max)까지다", async () => {
+    const ddb = createFakeDynamo();
+    ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, ttl: T1 + 500 });
+    await createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => T1 }).disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 });
+    assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).ttl, T1 + 100 + 80 + W, "보장 구간의 끝");
+  });
+});
+
+describe("Consent 쓰기: SDK 자동 재시도 없음(시도 1회)과 앱 재시도의 :lower 재계산 (계약 (f) W 정의)", () => {
+  test("클라이언트 설정이 maxAttempts 1이 아니면 저장소 생성을 거부한다. 1이거나 노출되지 않으면 허용한다", () => {
+    assert.throws(() => createConsentStore({ client: { send: async () => ({}), config: { maxAttempts: 3 } }, commands, tableName: TABLE }), /maxAttempts 1/);
+    assert.doesNotThrow(() => createConsentStore({ client: { send: async () => ({}), config: { maxAttempts: 1 } }, commands, tableName: TABLE }));
+    assert.doesNotThrow(() => createConsentStore({ client: { send: async () => ({}) }, commands, tableName: TABLE }));
+  });
+  test("앱 재시도는 매번 :lower를 새로 계산한다: 첫 시도가 타임아웃으로 끝난 뒤 재시도 시각이 70초를 넘으면 명령을 보내지 않는다", async () => {
+    const ddb = createFakeDynamo();
+    let clock = T1 + 96;
+    let updates = 0;
+    const store = createConsentStore({
+      client: {
+        send: async (cmd) => {
+          if (cmd instanceof commands.UpdateCommand) {
+            updates += 1;
+            if (updates === 1) throw Object.assign(new Error("timeout before apply"), { name: "TimeoutError" }); // 적용 전 실패
+          }
+          return ddb.client.send(cmd);
+        },
+      },
+      commands,
+      tableName: TABLE,
+      now: () => clock,
+    });
+    const args = { accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 + 95, consentRef: "retry" };
+    assert.deepEqual(await store.record(args), { written: false, reason: "write_unknown" }, "첫 시도는 실제 적용 여부를 모른다");
+    clock = T1 + 200; // 앱 재시도: :lower(now − 70 = T1+130)를 새로 계산하면 T1+95는 거부된다
+    assert.deepEqual(await store.record(args), { written: false, reason: "stale" });
+    assert.equal(updates, 1, "재시도 시각에 신선도가 깨지면 명령을 보내지 않는다");
+  });
+});
+
+describe("W_max 경계: 쓰기 지연이 하한 안에 있으면 해제 전 동의는 계속 거부된다", () => {
+  test("지연이 하한 직전(1279초)이면 옛 동의는 거부된다", async () => {
+    const ddb = createFakeDynamo();
+    let clock = T1 + 96;
+    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => clock });
+    const store = createConsentStore({
+      client: {
+        send: async (cmd) => {
+          if (cmd instanceof commands.UpdateCommand && cmd.input.ExpressionAttributeValues?.[":new"] === T1 + 95) {
+            await other.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 });
+            clock = T1 + 96 + FLOOR_OFF - 1;
+          }
+          return ddb.client.send(cmd);
+        },
+      },
+      commands,
+      tableName: TABLE,
+      now: () => clock,
+    });
+    assert.deepEqual(await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 + 95, consentRef: "edge" }), { written: false, reason: "stale" });
   });
 });
 
@@ -570,7 +687,7 @@ describe("S4 · S1 · S2 대응: 전이표 항목을 한 번씩 확인한다", (
     await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 50 }); // 거부 경로
     await store.get({ accountId: ACC, clientId: CLI });
     const writes = sent.filter((c) => !(c instanceof commands.GetCommand));
-    assert.equal(writes.length, 5, "쓰기 명령 5회: 동의 2회 시도, 해제 1차 1회와 2차 1회, 늦은 해제 1차 1회(ttl 하한 때문에 2차 경로)");
+    assert.equal(writes.length, 4, "쓰기 명령 4회: 동의 2회 시도(두 번째는 조건 실패), 해제 2회(첫 해제는 h1 한 번, 늦은 해제는 마커 조건 실패)");
     for (const c of writes) {
       assert.ok(c instanceof commands.UpdateCommand, `쓰기 명령은 UpdateCommand여야 한다: ${c.constructor.name}`);
       assert.equal(typeof c.input.ConditionExpression, "string");
