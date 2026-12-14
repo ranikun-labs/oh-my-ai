@@ -7,7 +7,7 @@
 // - record(새 명시 동의): 신선도(f3) 먼저 확인: consentedAt > now − 70초(OAuth 시계). 거부되면 쓰지 않고 {written:false, reason:"stale"}.
 //   (f2) 조건식: consentedAt이 기존 값보다 새 값이고, 해제 마커보다 엄격히 새 값일 때만 쓴다. 같은 UpdateItem에서 ttl을 쓴다.
 // - disconnect(연결 해제): disconnectedAt = 해제 시각 + O-2(단조 증가). ttl = max(기존 ttl, 해제 + 80초 + W_max), 기록이 없으면 tombstone ttl = 해제 + 8h+90d+10s(Owner 2026-12-14).
-//   DynamoDB에는 max가 없어 세 분기(h1 마커만 / h2 마커와 ttl 하한 / h3 tombstone) 중 하나를 UpdateItem 1회로 쓴다. h1부터 시도하고 조건 실패 때 ALL_OLD로 다음 분기를 고른다(최대 3회).
+//   DynamoDB에는 max가 없어 세 분기(h1 마커만 / h2 마커와 ttl 하한 / h3 tombstone) 중 하나를 UpdateItem 1회로 쓴다. h1부터 시도하고 조건 실패 때 ALL_OLD로 다음 분기를 고른다(안전한 재시도 상한 3회, 경합 시 unsettled로 실패).
 //   마커 조건이 실패하면 멱등 성공이다. Consent 쓰기는 SDK 자동 재시도를 끈 1회 시도다(클라이언트 maxAttempts 1). W_max 1200초는 임시값이며 검증할 수 없는 전제(P1, ④a 차단)다.
 //   조건: 마커가 없거나 기존 마커보다 엄격히 새 값일 때만 쓴다. 거부된 해제는 마커도 ttl도 바꾸지 않는다.
 //   반환은 마커 단계뿐이다. 해제 성공은 Family 폐기 완료까지 포함하며 호출자 책임이다(실패 시 RevokeRetry, 계약 §10.2.a S5).
@@ -16,8 +16,8 @@
 // - 판정은 모두 OAuth 시계 기준이다. 경계값에서는 거부한다(fail-closed).
 //
 // 안전 근거: 신선도 확인(now0)과 실제 쓰기(now1) 사이에는 지연이 생길 수 있다(Lambda 일시정지, SDK 재시도).
-// 가정: 쓰기 지연은 Lambda 최대 실행 시간 900초 + SDK 재시도 안에 든다. 해제 마커는 90일 이상 남으므로
-// 이 지연이 지나도 마커가 사라지지 않고, 옛 동의는 (f2)의 마커 조건에서 막힌다.
+// 가정: 쓰기 지연은 W_max 안에 든다. 해제 마커는 기존 항목이면 해제 시각 + 80초 + W_max까지, 항목이 없으면 묘비 8시간+90일+10초까지 남는다.
+// 이 지연이 지나도 마커가 사라지지 않고, 옛 동의는 (f2)의 마커 조건에서 막힌다. 기존 TTL은 줄이지 않고 최소한으로만 늘린다(Order안).
 // 신선도 70초(f3)는 이 기본 방어 위에 얹는 이중 방어다. 독립 상수로 둔다.
 //
 // 시계 오차 상수(DEFAULT_CLOCK_SKEW_SECONDS)의 두 용도를 구분한다.
@@ -33,7 +33,7 @@ export const CONSENT_TTL_SKEW_SECONDS = 10; // TTL 여유
 export const CONSENT_RETENTION_SECONDS = CONSENT_REUSE_WINDOW_SECONDS + CONSENT_NINETY_DAYS_SECONDS + CONSENT_TTL_SKEW_SECONDS;
 // O-2: 시계 오차 여유. 값은 dynamo-adapter의 DEFAULT_CLOCK_SKEW_SECONDS(10초)를 가져온다. 계약 §16의 O-2 확정 전까지 같은 값이다.
 export const CONSENT_DISCONNECT_SKEW_SECONDS = DEFAULT_CLOCK_SKEW_SECONDS;
-// (f3) 신선도 창(초). 독립 상수다. 쓰기 지연 방어의 이중 장치이며, 기본 방어는 해제 마커의 긴 TTL이다.
+// (f3) 신선도 창(초). 독립 상수다. 쓰기 지연 방어의 이중 장치이며, 기본 방어는 해제 마커의 TTL 하한(Order안 최소 연장)이다.
 export const CONSENT_FRESHNESS_SECONDS = 70;
 // W_max: 신선도 검사(now0)부터 DynamoDB 커밋까지의 최대 지연(초).
 // 검증할 수 없는 전제 P1, ④a 활성화 차단 조건. 이 값이 안전 상한으로 확정된 것이 아니다.
@@ -68,6 +68,48 @@ const markerPasses = (item, marker) => item?.disconnectedAt === undefined || ite
 
 // 해제 분기 선택(계약 (h)): 조건 실패 때 받은 기존 항목(ALL_OLD)의 ttl로 고른다.
 // ttl 없음 → h3(tombstone), ttl ≥ 하한 → h1(마커만), ttl < 하한 → h2(마커와 ttl 하한).
+// SDK 예외 Item 정규화(I-M01). 실제 SDK의 ALL_OLD 예외 Item은 {N:"1500"}·{S:"..."} 저수준 형태다. 일반 값이면 그대로 둔다.
+// 필요한 속성을 숫자나 없음으로 바꿀 수 없으면 ok:false다(fail-closed). 확인되지 않은 항목으로 멱등 성공을 내지 않는다.
+const UNRECOGNIZED = Symbol("unrecognized");
+const NEEDED_OLD_ATTRIBUTES = ["disconnectedAt", "ttl"];
+export function normalizeOldItem(raw, needed = NEEDED_OLD_ATTRIBUTES) {
+  if (raw === undefined) return { ok: true, item: undefined };
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return { ok: false };
+  const item = {};
+  for (const [k, v] of Object.entries(raw)) {
+    let value = v;
+    if (v !== null && typeof v === "object" && !Array.isArray(v)) {
+      const kinds = Object.keys(v);
+      if (kinds.length === 1 && kinds[0] === "N" && typeof v.N === "string" && /^-?\d+$/.test(v.N)) value = Number(v.N);
+      else if (kinds.length === 1 && kinds[0] === "S" && typeof v.S === "string") value = v.S;
+      else value = UNRECOGNIZED;
+    }
+    if (value === UNRECOGNIZED) {
+      if (needed.includes(k)) return { ok: false };
+      continue;
+    }
+    item[k] = value;
+  }
+  for (const k of needed) {
+    if (item[k] !== undefined && !isNumber(item[k])) return { ok: false };
+  }
+  return { ok: true, item };
+}
+
+// 실효 재시도 수 판독(I-M02). 값이 함수(Provider)면 await로 실제 값을 읽는다. 판독할 수 없으면 거부한다.
+const resolveSetting = async (setting) => (typeof setting === "function" ? await setting() : setting);
+async function effectiveAttempts(client) {
+  const cfg = client?.config;
+  if (cfg?.maxAttempts === undefined) throw new Error("maxAttempts 미설정(판독 불가)");
+  const top = await resolveSetting(cfg.maxAttempts);
+  if (top !== 1) throw new Error("실효 maxAttempts가 1이 아니다");
+  if (cfg.retryStrategy !== undefined) {
+    const strategy = await resolveSetting(cfg.retryStrategy);
+    const inner = await resolveSetting(strategy?.maxAttempts);
+    if (inner !== 1) throw new Error("retryStrategy의 실효 maxAttempts가 1이 아니거나 판독할 수 없다");
+  }
+}
+
 const chooseDisconnectBranch = (old, floor) => {
   if (typeof old?.ttl !== "number") return "h3";
   return old.ttl >= floor ? "h1" : "h2";
@@ -82,13 +124,20 @@ const chooseDisconnectBranch = (old, floor) => {
  * @param {() => string} [options.syncState] 시계 동기화 상태 판독. "synced"일 때만 시계를 믿는다. 없거나 다른 값이면 UNKNOWN으로 보고 판정을 거부한다(계약 (k), fail-closed).
  */
 // 주입 클라이언트 요구사항(계약 (f) W 정의): Consent 쓰기는 SDK 자동 재시도를 끄고(maxAttempts 1) 1회만 보낸다.
-// 실제 클라이언트 생성 옵션은 연결 PR이 maxAttempts: 1로 만든다. 여기서는 설정이 숫자로 노출될 때만 검사한다(UNKNOWN: SDK v3 provider 설정은 검증 불가).
+// 실제 클라이언트 생성 옵션은 연결 PR이 maxAttempts: 1로 만든다. 미설정·1이 아닌 숫자는 생성 시 거부하고, 함수(Provider)·retryStrategy는 첫 쓰기 전 await로 판독해 1이 아니거나 판독 불가면 거부한다(fail-closed). 실제 SDK v3 provider 값의 판독은 UNKNOWN이며 연결 PR에서 실측한다.
 export function createConsentStore({ client, commands, tableName, now = defaultNow, syncState }) {
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
-  const configuredAttempts = client?.config?.maxAttempts;
-  if (configuredAttempts !== undefined && configuredAttempts !== 1) {
-    throw new Error("동의 저장소 클라이언트는 SDK 자동 재시도를 끄고(maxAttempts 1) 만들어야 한다");
+  // 생성 시점에 숫자로 노출된 값은 바로 검사한다. 미설정·숫자 아님·1이 아니면 거부한다(fail-closed).
+  // Provider 함수는 생성 시점에 못 읽으므로 첫 쓰기 전에 effectiveAttempts로 await 판독하고 결과를 캐시한다.
+  const topAttempts = client.config?.maxAttempts;
+  if (topAttempts === undefined) throw new Error("동의 저장소 클라이언트의 maxAttempts가 없다. SDK 자동 재시도를 끈 1회 설정(maxAttempts 1)이 필요하다");
+  if (typeof topAttempts === "number" && topAttempts !== 1) throw new Error("동의 저장소 클라이언트는 SDK 자동 재시도를 끄고(maxAttempts 1) 만들어야 한다");
+  const strategy = client.config?.retryStrategy;
+  if (strategy !== undefined && typeof strategy !== "function" && typeof strategy?.maxAttempts === "number" && strategy.maxAttempts !== 1) {
+    throw new Error("동의 저장소 클라이언트의 retryStrategy 재시도 수는 1이어야 한다");
   }
+  let clientCheck;
+  const verifyClient = () => (clientCheck ??= effectiveAttempts(client));
   if (typeof tableName !== "string" || tableName === "") throw new Error("동의 저장소 테이블 이름이 없다");
   if (typeof now !== "function") throw new Error("시계 주입이 함수가 아니다");
 
@@ -133,9 +182,10 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
      * @param {object} p
      * @param {string} p.consentRef 이번 핸드오프 nonce 해시(멱등 판정용). 빈 값이면 거부한다.
      * 계약 메모(연결 PR 범위, 구현 안 함): Family 폐기(§10.2.a S4 ②)는 `consentedAt <= :d`(경계값 포함)로 제한한다. 폐기가 끝나기 전 재동의는 "처리 중"으로 거부한다(Q-447-1 결정, 연결 PR에서 구현). 이 함수는 아직 재동의를 막지 않는다.
-     * @returns {Promise<{written: true, idempotent: boolean} | {written: false, reason: "stale" | "write_unknown" | "read_failed" | "clock_unknown" | "clock_reversed"}>}
+     * @returns {Promise<{written: true, idempotent: boolean} | {written: false, reason: "stale" | "write_unknown" | "read_failed" | "clock_unknown" | "clock_reversed" | "client_unverified"}>}
      */
     async record({ accountId, clientId, resource, scope = DEFAULT_SCOPE, consentedAt, consentRef }) {
+      try { await verifyClient(); } catch { return { written: false, reason: "client_unverified" }; }
       if (!isNumber(consentedAt)) throw new Error("consentedAt은 숫자여야 한다");
       if (typeof consentRef !== "string" || consentRef === "") throw new Error("consentRef가 없다");
       const pk = consentKey(accountId, clientId);
@@ -172,7 +222,7 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
      * 연결 해제의 마커 단계(계약 (h), Owner 2026-12-14).
      * 마커 = 해제 시각 + O-2(단조 증가). ttl = max(기존 ttl, 해제 + 80초 + W_max), 기록이 없으면 tombstone ttl = 해제 + 8h+90d+10s.
      * DynamoDB에는 max가 없으므로 세 분기(h1 마커만 / h2 마커와 ttl 하한 / h3 tombstone) 중 하나를 UpdateItem 1회로 쓴다.
-     * h1부터 시도하고, 조건 실패 때 받은 기존 항목(ALL_OLD)으로 다음 분기를 고른다. 최대 3회다. 3회 안에 끝나지 않으면 실패를 돌려준다.
+     * h1부터 시도하고, 조건 실패 때 받은 기존 항목(ALL_OLD)으로 다음 분기를 고른다. 안전한 재시도 상한은 3회이며, 경합으로 3회 안에 끝나지 않으면 unsettled로 실패한다. 확인되지 않은 기존 항목으로는 성공을 돌려주지 않는다(unverified_old_item).
      * 마커 조건 자체가 실패하면 멱등 성공이다(markerWritten:false, ttl은 건드리지 않는다).
      * 이 반환값은 마커 단계 결과다. 해제 성공 전체가 아니다. Family 폐기는 호출자 책임이다.
      * 폐기가 끝나지 않았거나 결과를 모르면 성공을 반환하지 말고 실패한 grantId를 RevokeRetry로 넘긴다(§10.2.a S5).
@@ -181,10 +231,11 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
      * @param {number} p.disconnectedAt OAuth 시계의 해제 시각
      * 계약 메모(연결 PR 범위, 구현 안 함): 이 마커 다음의 Family 폐기(S4 ②)는 `consentedAt <= :d`(경계값 포함)만 대상으로 한다.
      * 폐기가 끝나기 전 재동의는 "처리 중"으로 거부한다(S6, Q-447-1 결정, 연결 PR에서 구현). 이 함수는 아직 재동의를 막지 않는다.
-     * @returns {Promise<{markerOk: boolean, markerWritten: boolean, reason?: "unsettled" | "clock_unknown" | "clock_reversed"}>}
+     * @returns {Promise<{markerOk: boolean, markerWritten: boolean, reason?: "unsettled" | "clock_unknown" | "clock_reversed" | "client_unverified" | "unverified_old_item"}>}
      */
     async disconnect({ accountId, clientId, disconnectedAt }) {
       if (!isNumber(disconnectedAt)) throw new Error("disconnectedAt은 숫자여야 한다");
+      try { await verifyClient(); } catch { return { markerOk: false, markerWritten: false, reason: "client_unverified" }; }
       const clock = readClock();
       if (!clock.ok) return { markerOk: false, markerWritten: false, reason: clock.reason };
       const pk = consentKey(accountId, clientId);
@@ -213,9 +264,11 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
           return { markerOk: true, markerWritten: true };
         } catch (err) {
           if (err?.name !== "ConditionalCheckFailedException") throw new StorageUnavailableError(err);
-          const old = err.Item; // ALL_OLD: 조건 실패 시점의 기존 항목(없으면 undefined)
-          if (!markerPasses(old, marker)) return { markerOk: true, markerWritten: false }; // 같거나 더 늦은 마커: 멱등 성공
-          branch = chooseDisconnectBranch(old, floor);
+          // ALL_OLD: 조건 실패 시점의 기존 항목(없으면 undefined). SDK 저수준 형태면 정규화한다.
+          const old = normalizeOldItem(err.Item);
+          if (!old.ok) return { markerOk: false, markerWritten: false, reason: "unverified_old_item" };
+          if (!markerPasses(old.item, marker)) return { markerOk: true, markerWritten: false }; // 같거나 더 늦은 마커(확인된 값): 멱등 성공
+          branch = chooseDisconnectBranch(old.item, floor);
         }
       }
       return { markerOk: false, markerWritten: false, reason: "unsettled" };

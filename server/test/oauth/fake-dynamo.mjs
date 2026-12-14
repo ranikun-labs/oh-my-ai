@@ -226,7 +226,19 @@ export const DEFAULT_TABLE_SCHEMAS = Object.freeze({
   "test-platform-identity-handoff": Object.freeze(["nonceHash"]),
 });
 
-export function createFakeDynamo({ gsiLagMs = 0, schemas = {} } = {}) {
+// allOldShape: ALL_OLD 예외 Item의 형태. "plain"(기본)은 일반 JS 값이다.
+// "attribute-value"는 실제 SDK 저수준 형태({N:"1500"}, {S:"..."})다. "unrecognized"는 ttl을 알 수 없는 형태({BOOL:true})로 준다.
+export function createFakeDynamo({ gsiLagMs = 0, schemas = {}, allOldShape = "plain" } = {}) {
+  const toWire = (item) => {
+    const out = {};
+    for (const [k, v] of Object.entries(item)) {
+      if (allOldShape === "unrecognized" && k === "ttl") out[k] = { BOOL: true };
+      else if (typeof v === "number") out[k] = { N: String(v) };
+      else if (typeof v === "string") out[k] = { S: v };
+      else out[k] = { M: {} };
+    }
+    return out;
+  };
   // schemas 옵션은 기본 표를 덮어쓴다(같은 이름이면 옵션이 이긴다).
   const keySchemas = { ...DEFAULT_TABLE_SCHEMAS, ...schemas };
   // key: `${TableName}|${키 JSON}` -> { item, writtenAt }
@@ -268,6 +280,8 @@ export function createFakeDynamo({ gsiLagMs = 0, schemas = {} } = {}) {
   const stamp = (t, tableName, item) => t.set(keyOf(tableName, keyFromItem(tableName, item)), { item: clone(item), writtenAt: Date.now() });
 
   const client = {
+    // 실제 클라이언트 설정 노출(SDK 재시도 끔). 동의 저장소 생성 검사가 읽는다.
+    config: { maxAttempts: 1 },
     calls: [],
     hook: null,
     txConflictNext: 0,
@@ -302,7 +316,9 @@ export function createFakeDynamo({ gsiLagMs = 0, schemas = {} } = {}) {
         if (!evalCondition(input.ConditionExpression, existing, input.ExpressionAttributeNames ?? {}, input.ExpressionAttributeValues ?? {})) {
           const err = conditionalFail();
           // ReturnValuesOnConditionCheckFailure=ALL_OLD: 실패 시 기존 항목을 err.Item으로 돌려준다(항목이 없으면 Item을 두지 않는다).
-          if (input.ReturnValuesOnConditionCheckFailure === "ALL_OLD" && existing !== undefined) err.Item = clone(existing);
+          if (input.ReturnValuesOnConditionCheckFailure === "ALL_OLD" && existing !== undefined) {
+            err.Item = allOldShape === "plain" ? clone(existing) : toWire(existing);
+          }
           throw err;
         }
         const applied = applyUpdateExpression({ ...input, Key: input.Key }, existing);
