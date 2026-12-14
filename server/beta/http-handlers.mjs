@@ -92,6 +92,12 @@ function parseJsonBody(event, maxBodyBytes) {
   }
 }
 
+// 초대 토큰은 POST 본문으로만 받는다. 쿼리에 token이 있으면 읽지도 소비하지도 않고 거부한다(확인·수락 공통 검사).
+function hasTokenInQuery(event) {
+  const query = event?.queryStringParameters;
+  return Boolean(query) && Object.prototype.hasOwnProperty.call(query, "token");
+}
+
 function checkEmailShape(email) {
   return typeof email === "string" && email.length > 0 && email.length <= EMAIL_MAX_LENGTH;
 }
@@ -128,8 +134,7 @@ export function createBetaHttpHandlers({ stores, flags, allowedOrigins = [], max
     if (!enabled()) return genericError(404);
     if (methodOf(event) !== "POST") return genericError(405);
     if (!originAllowed(event, origins)) return genericError(403);
-    const query = event?.queryStringParameters;
-    if (query && Object.prototype.hasOwnProperty.call(query, "token")) return genericError(400);
+    if (hasTokenInQuery(event)) return genericError(400);
     const parsed = parseJsonBody(event, maxBodyBytes);
     if (!parsed.ok) return genericError(parsed.status);
     const token = parsed.value.token;
@@ -144,7 +149,7 @@ export function createBetaHttpHandlers({ stores, flags, allowedOrigins = [], max
   }
 
   /**
-   * POST /beta/invite/accept. 초대 소비와 가입 티켓 발급.
+   * POST /beta/invite/accept. 초대 소비와 가입 티켓 발급. 토큰은 JSON 본문으로만 받는다(쿼리 token이면 400, 소비 없음).
    * 성공: 본문 {status:"accepted"}, 티켓은 HttpOnly 쿠키로만 간다.
    * 실패(사유 무관): 같은 일반 오류 응답 하나. 같은 이름 쿠키가 둘 이상이면 소비 전에 거부한다.
    */
@@ -152,6 +157,7 @@ export function createBetaHttpHandlers({ stores, flags, allowedOrigins = [], max
     if (!enabled()) return genericError(404);
     if (methodOf(event) !== "POST") return genericError(405);
     if (!originAllowed(event, origins)) return genericError(403);
+    if (hasTokenInQuery(event)) return genericError(400); // 소비 전에 거부한다(쿼리 token은 읽지 않는다)
     const parsed = parseJsonBody(event, maxBodyBytes);
     if (!parsed.ok) return genericError(parsed.status);
     if (cookieValues(event, SIGNUP_COOKIE).length > 1) return genericError(400);

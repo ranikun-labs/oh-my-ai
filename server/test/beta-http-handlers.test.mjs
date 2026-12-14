@@ -333,3 +333,27 @@ test("http-handlers.mjs는 operator.mjs를 import하지 않는다(정적 검사)
   const imports = [...src.matchAll(/^\s*import[\s\S]*?from\s+["']([^"']+)["']/gm)].map((m) => m[1]);
   assert.deepEqual(imports.filter((p) => /operator/.test(p)), []);
 });
+
+// D-M02: 수락(accept)도 확인과 같이 쿼리 token을 거부한다. 정상 본문이 함께 와도 소비하지 않는다.
+test("수락(accept)에 정상 본문과 ?token=을 함께 보내면 400으로 거부하고 소비 쓰기가 0회다", async () => {
+  const s = setup({ counting: true });
+  const token = await readyToken(s);
+  const before = s.dumpText();
+  const callsBefore = s.fake.client.calls.length;
+  const r = await s.handlers.handleAccept({
+    requestContext: { http: { method: "POST", path: "/beta/invite/accept" } },
+    headers: { "content-type": "application/json", origin: ORIGIN },
+    queryStringParameters: { token },
+    body: JSON.stringify({ token }),
+    isBase64Encoded: false,
+  });
+  assert.equal(r.statusCode, 400);
+  assert.equal(r.body.includes(token), false, "응답에 토큰을 echo하지 않는다");
+  assert.equal(s.calls.consume, 0, "소비 저장소 호출이 없다");
+  const writes = s.fake.client.calls.slice(callsBefore).filter((n) => n !== "GetCommand");
+  assert.deepEqual(writes, [], "쓰기 명령이 없다");
+  assert.equal(s.dumpText(), before, "저장 상태가 바뀌지 않는다");
+  // 같은 토큰을 쿼리 없이 본문으로 보내면 아직 소비 가능해야 한다(거부가 토큰을 망가뜨리지 않음).
+  const ok = await s.handlers.handleAccept(postEvent("/beta/invite/accept", { token }));
+  assert.equal(ok.statusCode, 200);
+});
