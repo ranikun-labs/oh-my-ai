@@ -145,6 +145,9 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
     },
     // 엔드포인트 경로: 인가는 /authorize (계약 §4.6). 토큰은 /token, 폐기는 /revoke 경로를 예약한다(기능은 아래에서 끔).
     routes: { authorization: "/authorize", token: "/token", revocation: "/revoke" },
+    // /revoke는 제시된 토큰 1개만 폐기한다(#100 §10.2). 라이브러리 기본값은 RT 폐기 때 grant 전체를 지우므로 끈다.
+    // 다른 경로(RT 재사용 탐지 등)의 grant 폐기 기본값은 그대로 둔다. 근거: oidc-provider 9.16.1 lib/helpers/defaults.js:566-570(route === 'revocation'으로 구분).
+    revokeGrantPolicy: (ctx) => ctx.oidc.route !== "revocation",
     features: {
       // CIMD는 지원하지 않는다(1차). 광고를 끄고 ack를 고정한다. 실제 수용·SSRF 방어는 2차 작업이다(NOT_RUN).
       clientIdMetadataDocument: { enabled: false, ack: "draft-03" },
