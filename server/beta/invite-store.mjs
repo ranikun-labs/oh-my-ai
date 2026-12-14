@@ -11,13 +11,12 @@
 //   - 소비(POST, consumeInvite)는 "현재 세대 해시 일치 AND 미소비 AND 만료 전 AND 승인 상태"를 조건으로 거는 조건부 UpdateItem 한 번이다.
 //     동시에 두 요청이 와도 한 번만 성공한다.
 //   - 만료는 서버 시각(주입 가능한 now) 기준이고, now >= tokenExpiresAt이면 경계값도 거부한다.
-//   - 재발급(reissueInvite)은 Owner 승인 플래그(ownerApproved: true)가 있을 때만 한다. 이전 토큰은 currentTokenHash 교체로 즉시 무효화된다.
-//     이미 소비된 신청은 재발급하지 않는다(추천: 가입이 끝난 뒤 새 초대를 주면 같은 이메일로 두 번 가입하는 경로가 생긴다).
+//   - 재발급은 이 모듈에 없다. Owner 전용 operator.mjs(Owner 컨텍스트 필요)로 옮겼다. 소비된 초대는 재발급하지 않는다(Owner 결정 2026-12-14).
 //
 // 범위 밖: 이메일이 같다는 이유로 기존 계정과 자동 결합하지 않는다. 소비 결과의 email은 가입 흐름이 판단할 때 쓰는 값일 뿐이다.
 import {
   APPLICATION_STATUS, SIGNUP_STATE, SIGNUP_TICKET_TTL_SECONDS, applicationPk, createTable, nowSeconds, normalizeEmail,
-  BetaInputError, signupTicketPk, tokenLookupPk,
+  signupTicketPk, tokenLookupPk,
 } from "./common.mjs";
 import {
   INVITE_TTL_SECONDS, hashInviteToken, isWellFormedInviteToken, issueInviteToken,
@@ -136,56 +135,5 @@ export function createInviteStore({
     return { ok: false, reason: after?.consumedAt !== undefined ? "consumed" : "replaced" };
   }
 
-  /**
-   * 재발급. ownerApproved가 true일 때만 동작한다(그 밖이면 던진다).
-   * 이전 토큰은 currentTokenHash 교체로 즉시 무효화된다. 세대 번호를 함께 확인하는 조건부 갱신이다.
-   */
-  async function reissueInvite({ email, ownerApproved }) {
-    if (ownerApproved !== true) {
-      throw new BetaInputError("재발급에는 Owner 승인 플래그(ownerApproved: true)가 필요하다");
-    }
-    const pk = applicationPk(normalizeEmail(email));
-    const app = await table.get(pk);
-    if (!app) return { ok: false, reason: "not_found" };
-    if (app.status !== APPLICATION_STATUS.APPROVED) return { ok: false, reason: "not_approved" };
-    if (app.consumedAt !== undefined) return { ok: false, reason: "already_consumed" };
-    if (app.currentTokenHash === undefined) return { ok: false, reason: "not_issued" };
-
-    const { token, tokenHash } = issueInviteToken(tokenOptions);
-    const ts = now();
-    const expiresAt = ts + ttlSeconds;
-    const nextGen = (app.inviteGen ?? 0) + 1;
-    const lookupCreated = await table.putIfAbsent({ pk: tokenLookupPk(tokenHash), applicationPk: pk, createdAt: ts });
-    if (!lookupCreated) throw new Error("초대 조회 항목 충돌");
-
-    const swapped = await table.updateIf({
-      pk,
-      condition: "#status = :approved AND #currentTokenHash = :old AND #inviteGen = :oldGen AND attribute_not_exists(#consumedAt)",
-      update: "SET #currentTokenHash = :h, #tokenExpiresAt = :exp, #inviteGen = :gen, #issuedAt = :ts, #updatedAt = :ts",
-      names: {
-        "#status": "status",
-        "#currentTokenHash": "currentTokenHash",
-        "#tokenExpiresAt": "tokenExpiresAt",
-        "#inviteGen": "inviteGen",
-        "#issuedAt": "issuedAt",
-        "#consumedAt": "consumedAt",
-        "#updatedAt": "updatedAt",
-      },
-      values: {
-        ":approved": APPLICATION_STATUS.APPROVED,
-        ":old": app.currentTokenHash,
-        ":oldGen": app.inviteGen ?? 0,
-        ":h": tokenHash,
-        ":exp": expiresAt,
-        ":gen": nextGen,
-        ":ts": ts,
-      },
-    });
-    if (swapped) return { ok: true, token, expiresAt, inviteGen: nextGen };
-    const after = await table.get(pk);
-    if (after?.consumedAt !== undefined) return { ok: false, reason: "already_consumed" };
-    return { ok: false, reason: "changed" };
-  }
-
-  return { issueInvite, inspectInvite, consumeInvite, reissueInvite };
+  return { issueInvite, inspectInvite, consumeInvite };
 }
