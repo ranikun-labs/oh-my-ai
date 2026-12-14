@@ -167,7 +167,7 @@ test("롤백 경쟁에서 지면 성공이나 resume을 반환하지 않고 roll
     }
   };
   const r = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
-  assert.deepEqual(r, { ok: false, reason: "rollback_failed" });
+  assert.deepEqual(r, { ok: false, reason: "rollback_failed", applied: "not_applied" });
   assert.equal(r.action, undefined);
   assert.equal(r.ticket, undefined, "새 티켓 값을 돌려주지 않는다");
   assert.equal((await s.signup.resolveSignupState({ ticket })).reason, "replaced");
