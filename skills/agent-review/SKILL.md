@@ -44,7 +44,7 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
    - 실행 위치 확인: 검수자는 PR HEAD 코드로 record를 실행하지 않는다(base 브랜치 전체 SHA의 임시 클론 또는 설치된 런타임). Main은 보고에 적힌 실행 위치가 이 조건과 맞는지 확인한다.
    - 한계: `verify`는 기록이 있는 로컬 상태 디렉터리를 읽는다. 검수 기록이 다른 머신에 있으면 Main은 확인할 수 없고, 확인 불가는 통과가 아니다(UNKNOWN으로 보고하고 병합하지 않는다).
    - 한계: 공유 GitHub 계정에서는 작성자와 검수자를 구분할 수 없다. 기록은 서명이 없어서 같은 머신의 쓰기 권한이 있으면 위조할 수 있다(기존 한계와 같다). 서버 측 필수 체크 연결은 보호 파일이라 이 범위 밖이다.
-8b. 외부 검수(RPL-511, Owner 2026-12-11): 외부 GPT 검수가 기본 독립 검수일 때의 절차다. 내부 영수증 규칙은 그대로이고, 외부 기록은 `config/review-policy.json`의 `external_review.allowed_grades`(기본 low·standard, ADVISORY 상한 밖은 무시, 키가 없거나 깨지면 외부 검수 거부)가 허용한 등급에서만 인정된다. 같은 PR·HEAD에는 Owner 확인 1회면 충분하다(재확인 요구 금지).
+8b. 외부 검수(RPL-511, Owner 2026-12-11): 외부 GPT 검수를 쓸 때의 절차다. 기본 독립 검수는 내부 검수(INTERNAL)이며, 외부는 8c의 모드가 `EXTERNAL`이거나 Owner가 고른 경우에만 쓴다. 내부 영수증 규칙은 그대로이고, 외부 기록은 `config/review-policy.json`의 `external_review.allowed_grades`(기본 low·standard, ADVISORY 상한 밖은 무시, 키가 없거나 깨지면 외부 검수 거부)가 허용한 등급에서만 인정된다. 같은 PR·HEAD에는 Owner 확인 1회면 충분하다(재확인 요구 금지).
    - Main이 외부 검수용 프롬프트를 준다. Owner가 외부 판정 원문을 가져온다. 여러 PR·SHA가 있으면 Main이 한 번에 묶어 Owner 확인("맞다"/"확인했다")을 1회 받는다.
    - Main이 판정 원문을 파일로 저장하고 기록한다: `node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <HEAD 전체 SHA> --verdict MERGE_READY --grade <low|standard> --reviewer-provider external --external-reviewer <예: gpt> --owner-confirmation "<Owner 확인 원문 또는 참조>" --recorded-by <예: main> --verdict-text-file <경로> --round <n> --blocker <n> --major <n> --minor <n> --writer-id <id>`. 원문과 sha256이 영수증에 남는다(sha256은 기록 무결성용이며 신원 인증이 아니다). 필드는 owner_confirmation(원문)·verdict_text(원문+해시)·recorded_by(기록 주체)·external_reviewer(검수자 라벨)로 나뉜다. 모델·강도는 UNKNOWN으로 기록된다(지어내지 않는다).
    - 거부되는 경우: Owner 확인 없음, HEAD 불일치(이전 HEAD 기록 재사용), BLOCKER·MAJOR > 0, 판정이 MERGE_READY 아님, 검수자·기록자가 작성자와 같음, 원문 sha256 불일치, high·gate·expert 등급, main 승격·base 불명. 기존 규칙(CI 실패·검수 없음·자기 검수·HEAD 미고정 차단)도 그대로다.
@@ -62,7 +62,9 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
    - `EXTERNAL`: Owner가 고르면 외부 검수(8b 절차, 같은 영수증 경로)를 쓴다. 외부 인정 조건(허용 등급·ADVISORY·통합 브랜치·경계 파일 없음·변경 파일 확인 가능)을 못 채우면 `INTERNAL`로 강등하고 강등 사유를 출력한다.
    - `ADAPTIVE`: 결정적 규칙으로 `INTERNAL`/`EXTERNAL`을 추천만 한다(사용 한도 도달·검수자 판단 충돌·같은 PR 지적 2회 이상 반복이면 외부 추천, 외부 불가면 내부). 외부 AI를 자동으로 부르지 않으며 최종 선택은 Owner가 한다.
    - 모드는 영수증 판정 규칙을 바꾸지 않는다. 외부 허용 등급·STRICT 증거·경계 파일 거부는 `review-receipt.mjs`의 기존 규칙 그대로다. 모드는 검수 경로 선택만 정한다.
-   - 기본값 `INTERNAL`이므로 이중 검수(내부+외부)를 강제하지 않는다.
+   - 기본값 `INTERNAL`이므로 이중 검수(내부+외부)를 강제하지 않는다. 8b와 같은 기본값이다(외부는 선택).
+   - 검수 전 확인: `node scripts/review-receipt.mjs eligibility --repo <o/r> --pr <n> --sha <HEAD> --grade <g> --base <PR base> [--review-kind delta]`는 쓰기 없이 외부 인정 가능 여부와 사유를 출력한다. 판정은 verify와 같은 함수를 쓴다.
+   - 현재 모드 표시: `scripts/lib/review-mode.mjs`의 `reviewModeStatusLine(env, { repoRoot })`. 읽는 순서는 환경 변수 → `profiles/local/<HARNESS_PROFILE>/PROFILE.md`의 `HARNESS_REVIEW_MODE=` 한 줄 → 기본 `INTERNAL`이다.
 
 ## 검수 프롬프트 필수 요소
 템플릿에 이미 들어 있으며, 빠뜨리면 디스패치하지 않는다.
