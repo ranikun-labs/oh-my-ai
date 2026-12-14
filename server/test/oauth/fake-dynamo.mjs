@@ -7,7 +7,8 @@
 //     Get·Update·Delete의 Key는 스키마 속성과 정확히 같아야 한다(누락·추가 속성 거부). Put의 Item은 스키마 속성을 모두 가져야 한다.
 //     위반은 DynamoDB의 ValidationException과 같은 이름의 오류로 던진다.
 //   - 조건식: 괄호, AND, OR를 DynamoDB 우선순위(AND가 OR보다 먼저, 괄호가 가장 먼저)로 평가한다.
-//     원자 조건은 attribute_exists(#x), attribute_not_exists(#x), #x = :v, #x < :v, #x > :v, 그리고 속성끼리 비교 #x = #y, #x < #y, #x > #y 만 지원한다.
+//     원자 조건은 attribute_exists(#x), attribute_not_exists(#x), #x = :v, #x < :v, #x > :v, #x <= :v, #x >= :v, 그리고 속성끼리 비교 #x = #y, #x < #y, #x > #y 만 지원한다.
+//     UpdateItem 조건 실패 시 ReturnValuesOnConditionCheckFailure=ALL_OLD면 기존 항목을 err.Item으로 준다.
 //     그 밖의 연산자(<=, >=, <>, IN, BETWEEN 등)와 함수(begins_with, contains, size 등)는 UnsupportedConditionError로 던진다.
 //   - 갱신식: SET 항목은 `#x = :v`, `#x = if_not_exists(#x, :v)`, `#x = if_not_exists(#x, :z) + :one` 만 지원한다. REMOVE는 `REMOVE #x` 하나만 지원한다.
 //   - ReturnValues: ALL_NEW면 갱신 뒤 항목을 Attributes로 돌려준다.
@@ -46,7 +47,7 @@ const conditionalFail = (message = "The conditional request failed") => {
 // ---------- 조건식 토큰화·파싱·평가 ----------
 function tokenize(expr) {
   const tokens = [];
-  const re = /\s*(\(|\)|,|=|<|>|#\w+|:\w+|[A-Za-z_]\w*)/y;
+  const re = /\s*(\(|\)|,|<=|>=|=|<|>|#\w+|:\w+|[A-Za-z_]\w*)/y;
   let pos = 0;
   while (pos < expr.length) {
     if (/^\s*$/.test(expr.slice(pos))) break;
@@ -103,7 +104,7 @@ function parseCondition(expr) {
     if (/^[A-Za-z_]\w*$/.test(t)) throw new UnsupportedConditionError(`${expr} (함수·예약 이름 ${t})`);
     if (!/^#\w+$/.test(t)) throw new UnsupportedConditionError(`${expr} (속성 자리표시자 필요)`);
     const cmp = take();
-    if (cmp !== "=" && cmp !== "<" && cmp !== ">") throw new UnsupportedConditionError(`${expr} (연산자 ${cmp})`);
+    if (cmp !== "=" && cmp !== "<" && cmp !== ">" && cmp !== "<=" && cmp !== ">=") throw new UnsupportedConditionError(`${expr} (연산자 ${cmp})`);
     const value = take();
     if (/^#\w+$/.test(value ?? "")) return { op: "cmp", name: t, cmp, value, valueIsAttr: true };
     if (!/^:\w+$/.test(value ?? "")) throw new UnsupportedConditionError(`${expr} (값 자리표시자 필요)`);
@@ -133,7 +134,10 @@ function evalTree(node, item, names, values) {
       const v = node.valueIsAttr ? (item === undefined ? undefined : item[attrOf(node.value)]) : valueOf(node.value);
       if (node.cmp === "=") return attr !== undefined && attr === v;
       if (typeof attr !== "number" || typeof v !== "number") return false; // 속성이 없거나 숫자가 아니면 거짓
-      return node.cmp === "<" ? attr < v : attr > v;
+      if (node.cmp === "<") return attr < v;
+      if (node.cmp === ">") return attr > v;
+      if (node.cmp === "<=") return attr <= v;
+      return attr >= v;
     }
     default: throw new UnsupportedConditionError(node.op);
   }
@@ -295,7 +299,12 @@ export function createFakeDynamo({ gsiLagMs = 0, schemas = {} } = {}) {
         const t = table(input.TableName);
         const k = keyOf(input.TableName, input.Key);
         const existing = t.get(k)?.item;
-        if (!evalCondition(input.ConditionExpression, existing, input.ExpressionAttributeNames ?? {}, input.ExpressionAttributeValues ?? {})) throw conditionalFail();
+        if (!evalCondition(input.ConditionExpression, existing, input.ExpressionAttributeNames ?? {}, input.ExpressionAttributeValues ?? {})) {
+          const err = conditionalFail();
+          // ReturnValuesOnConditionCheckFailure=ALL_OLD: 실패 시 기존 항목을 err.Item으로 돌려준다(항목이 없으면 Item을 두지 않는다).
+          if (input.ReturnValuesOnConditionCheckFailure === "ALL_OLD" && existing !== undefined) err.Item = clone(existing);
+          throw err;
+        }
         const applied = applyUpdateExpression({ ...input, Key: input.Key }, existing);
         t.set(k, { item: clone(applied), writtenAt: Date.now() });
         return input.ReturnValues === "ALL_NEW" ? { Attributes: clone(applied) } : {};
