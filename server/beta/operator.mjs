@@ -14,7 +14,7 @@
 import crypto from "node:crypto";
 import {
   APPLICATION_STATUS, BetaInputError, SIGNUP_STATE, SIGNUP_TICKET_TTL_SECONDS, applicationPk, createTable,
-  lookupAccount, lookupSignupState, markSignedUp, nowSeconds, normalizeEmail, signupTicketPk, tokenLookupPk,
+  isLive, lookupAccount, lookupSignupState, markSignedUp, nowSeconds, normalizeEmail, signupTicketPk, tokenLookupPk,
 } from "./common.mjs";
 import { INVITE_TTL_SECONDS, issueInviteToken } from "./invite-token.mjs";
 
@@ -125,7 +125,7 @@ export function createOperator({
     if (state === "completed") return completeFromIdentity(app, readAccount, now, table);
     if (state !== "none") return { ok: false, reason: `identity_${state}` };
 
-    if (now() < app.signupTicketExpiresAt) {
+    if (isLive(now(), app.signupTicketExpiresAt)) {
       return { ok: true, action: "resume_signup", issued: false, expiresAt: app.signupTicketExpiresAt };
     }
 

@@ -14,7 +14,7 @@
 // 상태 순서: consumed(초대 토큰 소비) → signup_pending(가입 티켓) → signed_up(계정 연결 기록). 앞으로만 간다.
 //
 // 기능별 IAM 분리는 인프라 PR의 몫이다. 이 모듈은 주입받은 DynamoDB 클라이언트와 identityPort만 쓴다.
-import { SIGNUP_STATE, createTable, lookupAccount, lookupSignupState, markSignedUp, nowSeconds, signupTicketPk } from "./common.mjs";
+import { SIGNUP_STATE, createTable, isLive, lookupAccount, lookupSignupState, markSignedUp, nowSeconds, signupTicketPk } from "./common.mjs";
 import { hashInviteToken, isWellFormedInviteToken } from "./invite-token.mjs";
 
 export function createSignupStore({ client, commands, tableName, identityPort, now = nowSeconds }) {
@@ -68,7 +68,7 @@ export function createSignupStore({ client, commands, tableName, identityPort, n
     }
     if (state !== "none") return { action: "unavailable", reason: state };
     // 조회 뒤 시각을 다시 본다(조회 중 만료 경계를 넘었을 수 있다).
-    return now() < app.signupTicketExpiresAt
+    return isLive(now(), app.signupTicketExpiresAt)
       ? { action: "resume_signup", expiresAt: app.signupTicketExpiresAt }
       : { action: "owner_recovery_required" };
   }
@@ -84,7 +84,7 @@ export function createSignupStore({ client, commands, tableName, identityPort, n
     const { app } = r;
     if (app.signupState === SIGNUP_STATE.SIGNED_UP) return { ok: true, changed: false, status: SIGNUP_STATE.SIGNED_UP };
     if (app.signupState !== SIGNUP_STATE.PENDING) return { ok: false, reason: "not_pending" };
-    if (!(now() < app.signupTicketExpiresAt)) return { ok: false, reason: "ticket_expired" };
+    if (!isLive(now(), app.signupTicketExpiresAt)) return { ok: false, reason: "ticket_expired" };
 
     let state;
     let accountId;
@@ -96,12 +96,12 @@ export function createSignupStore({ client, commands, tableName, identityPort, n
     }
     if (state !== "completed") return { ok: false, reason: state === "none" ? "account_not_found" : `identity_${state}` };
     if (!accountId) return { ok: false, reason: "account_not_found" };
-    if (!(now() < app.signupTicketExpiresAt)) return { ok: false, reason: "ticket_expired" };
+    if (!isLive(now(), app.signupTicketExpiresAt)) return { ok: false, reason: "ticket_expired" };
 
     const marked = await markSignedUp(table, app, accountId, now, { requireLiveTicket: true });
     if (marked.changed) return { ok: true, changed: true, status: SIGNUP_STATE.SIGNED_UP };
     if (marked.signedUp) return { ok: true, changed: false, status: SIGNUP_STATE.SIGNED_UP };
-    return { ok: false, reason: now() < app.signupTicketExpiresAt ? "state_changed" : "ticket_expired" };
+    return { ok: false, reason: isLive(now(), app.signupTicketExpiresAt) ? "state_changed" : "ticket_expired" };
   }
 
   return { resolveSignupState, completeSignup };
