@@ -648,7 +648,7 @@ function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
   if (privatePolicy !== null) {
     // RPL-421: 영수증 provider 를 정책 provider 로 바꿔 조회한다. 매핑이 없으면(알 수 없는 provider) 허용하지 않는다.
     const policyProvider = policyProviderOf(provider, privatePolicy);
-    if (policyProvider === null) return fail(RECEIPT_REASON.insufficient, `알 수 없는 검수자 provider ${provider}입니다(claude|codex만 판정)`);
+    if (policyProvider === null) return fail(RECEIPT_REASON.insufficient, `비공개 정책 매핑에 없는 provider(${provider})라 판정하지 않습니다`);
     if (unknownEffort) return effortIndependentCover(tuple, grade, policy, privatePolicy, relaxed);
     const named = `${provider}(${policyProvider})/${tuple.model}@${tuple.effort}`;
     // 비공개 허용 목록: 검수자 조합이 목록에 있어야 하고, 그 조합의 가장 높은 등급이 요구 등급 이상이어야 한다(하향 금지).
@@ -722,7 +722,10 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
       base.grade, policy, privatePolicy, opts,
     );
   // RPL-460: 기준 full 도 substitute 계약을 충족하면 강도 증거 요건을 대체로 인정한다(delta 는 기준 full 계약을 함께 본다).
-  const baseSubstituted = opts.substitute ? substituteContractProblem(base, opts, opts.substitute, policy) === null : false;
+  // RPL-460 R1: 기준 full 의 대체도 강도 UNKNOWN 때문에만 실패한 내부 검수에 한정한다(외부 기준은 외부 규칙을 따른다).
+  const baseSubstituted = opts.substitute && (base.reviewer_provider === EXTERNAL_PROVIDER || substituteCoverAllowed(base, base.grade, policy, privatePolicy))
+    ? substituteContractProblem(base, opts, opts.substitute, policy) === null
+    : false;
   if (!cover.ok && !baseSubstituted) return fail(cover.reason, `기준 full 검수 기록 검수자가 현재 정책을 통과하지 않습니다: ${cover.message}`);
   if (receipt.reviewer_provider === EXTERNAL_PROVIDER) {
     // RPL-511: 외부 delta 는 기준 SHA 가 조상이고, 기준 full 에 미해결 BLOCKER·MAJOR·비MERGE_READY 가 없어야 한다(CHANGES_REQUIRED 기준을 외부 delta 로 닫을 수 없다).
@@ -884,6 +887,16 @@ export function loadBaseRefSubstitute(policyPath = DEFAULT_POLICY_PATH) {
   }
 }
 
+// RPL-460 R1: substitute 는 "강도 UNKNOWN 때문에만 실패한" 내부 검수에만 적용한다(검수자 허용 판정 전체를 덮지 않는다).
+// 비공개 정책이 있어야 하고, provider 가 매핑되어야 하며, 모델이 켜져 있고 그 최고 강도의 등급이 요구 등급 이상이어야 한다.
+// 판정 기준은 effortIndependentCover 의 relaxed 경로와 같다(등급 상한은 그대로 확인한다).
+export function substituteCoverAllowed(receipt, grade, policy, privatePolicy) {
+  if (privatePolicy === null || privatePolicy === undefined) return false;
+  if (effortFields(receipt).effective !== EFFORT_UNKNOWN) return false;
+  const tuple = { provider: receipt.reviewer_provider ?? DEFAULT_PROVIDER, model: receipt.reviewer_model, effort: EFFORT_UNKNOWN };
+  return effortIndependentCover(tuple, grade, policy, privatePolicy, true).ok === true;
+}
+
 // 계약 7종(+등급·외부 출처 규칙). 만족하면 null, 어기면 사유 문자열을 돌려준다.
 // 1 Repo·PR·HEAD 일치는 checkReceipt 가 먼저 본다. 여기서는 나머지를 본다.
 export function substituteContractProblem(receipt, opts, substitute, policy) {
@@ -979,7 +992,8 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   // RPL-460 PR1: STRICT 판정은 그대로 두고, 강도 증거 요건(cover 실패)만 substitute 계약으로 충족한다.
   // 계약이 없거나 어기면 원래 cover 사유를 그대로 낸다. delta 는 자기 등급 계약과 기준 full 의 계약을 함께 본다.
   let substituted = false;
-  if (!cover.ok && opts.substitute) {
+  // RPL-460 R1: 내부 검수는 강도 UNKNOWN 으로만 실패한 경우에만 대체한다(substituteCoverAllowed). 외부 검수는 외부 규칙(계약)만 본다.
+  if (!cover.ok && opts.substitute && (external || substituteCoverAllowed(receipt, grade, policy, privatePolicy))) {
     const selfProblem = substituteContractProblem(isDelta ? { ...receipt, grade: receipt.delta_grade } : receipt, opts, opts.substitute, policy);
     let baseProblem = null;
     if (isDelta) {

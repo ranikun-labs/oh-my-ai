@@ -1870,6 +1870,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
 // ---- RPL-460 PR1 확장(2차): substitute 는 STRICT 판정을 유지하고 강도 증거 요건만 대체한다(high·gate, base-ref 정책) ----
 {
   const policy = RR.loadReviewPolicy(DEFAULT_POLICY_PATH);
+  const PP = privPolicy();
   const SUBJ = { repo: REPO, pr: PR, sha: SHA };
   const vt = "판정 원문";
   const sub = (o = {}) => ({
@@ -1893,18 +1894,18 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   n++; console.log("ok - RPL-460 PR1: substitute 가 없거나 enabled=false 면 판정 결과가 기존과 완전히 같다");
 
   // 2) high: 계약 7종을 모두 충족하면 강도 증거 요건을 대체해 통과한다.
-  const hi = RR.checkReceipt(sub(), SUBJ, policy, null, null, on);
+  const hi = RR.checkReceipt(sub(), SUBJ, policy, PP, null, on);
   assert.equal(hi.ok, true, hi.message);
   assert.equal(hi.evidence, "substitute");
   n++; console.log("ok - RPL-460 PR1: high 는 계약을 충족하면 substitute 로 통과한다");
 
   // 3) gate: 정책에 있어도 core 신뢰 경계 변경이면 거부, 아니면 통과한다.
-  assert.equal(RR.checkReceipt(sub({ grade: "gate" }), SUBJ, policy, null, null, { ...on, externalChanged: ["scripts/lib/review-receipt.mjs"] }).ok, false, "gate + core 경계 변경은 거부");
-  assert.equal(RR.checkReceipt(sub({ grade: "gate" }), SUBJ, policy, null, null, { ...on, externalChanged: undefined }).ok, false, "gate + 변경 파일 확인 불가는 거부");
+  assert.equal(RR.checkReceipt(sub({ grade: "gate" }), SUBJ, policy, PP, null, { ...on, externalChanged: ["scripts/lib/review-receipt.mjs"] }).ok, false, "gate + core 경계 변경은 거부");
+  assert.equal(RR.checkReceipt(sub({ grade: "gate" }), SUBJ, policy, PP, null, { ...on, externalChanged: undefined }).ok, false, "gate + 변경 파일 확인 불가는 거부");
   n++; console.log("ok - RPL-460 PR1: gate 는 core 신뢰 경계 변경이거나 변경 파일을 모르면 substitute 로 통과하지 않는다");
 
   // 4) expert 는 정책에 넣어도 항상 불가. 정책 파서도 expert 를 받지 않는다.
-  assert.equal(RR.checkReceipt(sub({ grade: "expert" }), SUBJ, policy, null, null,
+  assert.equal(RR.checkReceipt(sub({ grade: "expert" }), SUBJ, policy, PP, null,
     { ...on, substitute: { enabled: true, grades: ["expert"], reviewers: ["reviewer-s"] } }).ok, false, "expert 는 거부");
   assert.equal(RR.normalizeSubstitute({ enabled: true, grades: ["expert"], reviewers: ["reviewer-s"] }), null);
   n++; console.log("ok - RPL-460 PR1: expert 는 substitute 대상이 아니다(정책 파서도 거부)");
@@ -1914,7 +1915,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   n++; console.log("ok - RPL-460 PR1: low·standard 는 substitute 대상이 아니다");
 
   // 6) 증거 출처: 내부는 observed 만. self_report 는 어떤 경우에도 불가. 외부 owner_relayed 는 high 만.
-  assert.equal(RR.checkReceipt(sub({ evidence_source: "self_report" }), SUBJ, policy, null, null, on).ok, false, "내부 self_report 거부");
+  assert.equal(RR.checkReceipt(sub({ evidence_source: "self_report" }), SUBJ, policy, PP, null, on).ok, false, "내부 self_report 거부");
   assert.notEqual(RR.substituteContractProblem(sub({ evidence_source: "owner_relayed" }), on, S, policy), null, "내부 owner_relayed 거부");
   const extBase = sub({ reviewer_provider: "external", reviewer_model: "UNKNOWN", reviewer_effort: "UNKNOWN", external_reviewer: "reviewer-s" });
   assert.notEqual(RR.substituteContractProblem({ ...extBase, grade: "gate", evidence_source: "owner_relayed" }, on, S, policy), null,
@@ -1936,7 +1937,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
     ["작성자 없음", sub({ writer_id: undefined })],
   ];
   for (const [label, receipt] of cases) {
-    assert.equal(RR.checkReceipt(receipt, SUBJ, policy, null, null, on).ok, false, `${label} 은 거부해야 한다`);
+    assert.equal(RR.checkReceipt(receipt, SUBJ, policy, PP, null, on).ok, false, `${label} 은 거부해야 한다`);
   }
   n++; console.log("ok - RPL-460 PR1: 계약 조건(등록 검수자·원문 해시·지적·필수 CI·작성자)을 하나라도 어기면 거부한다");
 
@@ -1958,18 +1959,30 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(RR.touchesCoreTrustBoundary(["docs/note.md"], null), true);
   n++; console.log("ok - RPL-460 PR1: core 신뢰 경계 목록에 걸리거나 변경 파일을 모르면 경계로 본다(fail-closed)");
 
+  // R1 회귀: substitute 가 켜져 있어도 검수자 허용 판정 전체(provider·모델 상한·비공개 정책 유무)는 덮지 못한다.
+  assert.equal(RR.checkReceipt(sub({ reviewer_provider: "zzz" }), SUBJ, policy, PP, null, on).ok, false, "알 수 없는 provider 는 substitute 로 통과하지 않는다");
+  assert.equal(RR.checkReceipt(sub(), SUBJ, policy, null, null, on).ok, false, "비공개 정책이 없으면 high 는 substitute 로 통과하지 않는다");
+  const lowCeil = privPolicy({
+    models: [...PRIV_MODELS, { provider: "openai", family: "fam-d", version: "1", id: "prov-low", enabled: true,
+      efforts: { low: true, medium: false, high: false, xhigh: false, max: false }, modes: { standard: true, fast: false } }],
+    review_grades: { ...PRIV_GRADES, low: [{ provider: "openai", model: "prov-low", effort: "low" }] },
+  });
+  assert.equal(RR.checkReceipt(sub({ grade: "gate", reviewer_model: "prov-low" }), SUBJ, policy, lowCeil, null, on).ok, false, "모델 상한이 낮으면 gate 는 거부");
+  assert.equal(RR.checkReceipt(sub({ grade: "high", reviewer_model: "prov-low" }), SUBJ, policy, lowCeil, null, on).ok, false, "모델 상한이 낮으면 high 도 거부");
+  n++; console.log("ok - RPL-460 R1: substitute 는 provider 미매핑·비공개 정책 없음·모델 등급 상한 미달을 덮지 못한다");
+
   // 9b) delta: 기준 full 이 같은 계약을 충족하면 통과하고, 기준 full 이 없거나 계약을 어기면 거부한다.
   {
     const BASE_SHA = OTHER;
     const baseFull = sub({ head_sha: BASE_SHA, required_ci: { head_sha: BASE_SHA, conclusion: "success" } });
     const deltaRec = sub({ review_kind: "delta", base_sha: BASE_SHA, delta_grade: "high" });
     const dctx = { fulls: [baseFull], changedPaths: null, tailMatches: true, baseIsAncestor: true };
-    const d1 = RR.checkReceipt(deltaRec, SUBJ, policy, null, dctx, on);
+    const d1 = RR.checkReceipt(deltaRec, SUBJ, policy, PP, dctx, on);
     assert.equal(d1.ok, true, d1.message);
     assert.equal(d1.evidence, "substitute");
-    const dNoBase = RR.checkReceipt(deltaRec, SUBJ, policy, null, { ...dctx, fulls: [] }, on);
+    const dNoBase = RR.checkReceipt(deltaRec, SUBJ, policy, PP, { ...dctx, fulls: [] }, on);
     assert.equal(dNoBase.ok, false, "기준 full 이 없으면 거부");
-    const dBadBase = RR.checkReceipt(deltaRec, SUBJ, policy, null,
+    const dBadBase = RR.checkReceipt(deltaRec, SUBJ, policy, PP,
       { ...dctx, fulls: [sub({ head_sha: BASE_SHA, evidence_source: "self_report", required_ci: { head_sha: BASE_SHA, conclusion: "success" } })] }, on);
     assert.equal(dBadBase.ok, false, "기준 full 이 계약을 어기면 거부");
     n++; console.log("ok - RPL-460 PR1: delta 는 기준 full 이 계약을 충족하면 통과하고, 기준 full 이 없거나 계약을 어기면 거부한다");
