@@ -5,8 +5,10 @@
 import Provider from "oidc-provider";
 import { loadProviderKeys } from "./keys.mjs";
 import { createProviderConfig } from "./provider-config.mjs";
-import { createDynamoAdapterFactory, createDynamoReadStore, runInRotationScope } from "./dynamo-adapter.mjs";
+import { createDynamoAdapterFactory, createDynamoReadStore, runInRevocationScope, runInRotationScope } from "./dynamo-adapter.mjs";
 import { createAccessVerifier } from "./verify-access.mjs";
+
+const REVOCATION_PATH = "/revoke";
 
 /**
  * @param {object} deps
@@ -35,7 +37,11 @@ export async function createOAuthService(deps) {
   return {
     provider,
     // 요청마다 회전 범위를 연다(b). 서버 콜백은 반드시 이 함수를 거친다.
-    callback: (req, res) => runInRotationScope(() => providerCallback(req, res)),
+    // /revoke는 토큰 1개만 폐기하는 범위에서 실행한다(dynamo-adapter의 revokeByGrantId 참고).
+    callback: (req, res) => {
+      const run = () => runInRotationScope(() => providerCallback(req, res));
+      return String(req.url ?? "").split("?")[0] === REVOCATION_PATH ? runInRevocationScope(run) : run();
+    },
     verifyAccess: createAccessVerifier({ store: readStore, resourceId: deps.resourceId, requiredScope: "mcp:read", now }),
   };
 }
