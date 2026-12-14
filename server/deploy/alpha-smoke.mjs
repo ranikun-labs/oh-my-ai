@@ -11,6 +11,9 @@
 // 종료 코드: 모든 필수 단계가 PASS면 0, 하나라도 FAIL이거나 설정이 잘못되면 1.
 // 단계 결과는 한 줄 JSON으로 stdout에 쓴다. 원문 응답 본문과 헤더 값은 출력하지 않는다.
 
+import { realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
 const MCP_PATH = "/mcp";
 const PRM_PATH = "/.well-known/oauth-protected-resource";
 const AS_PATH = "/.well-known/oauth-authorization-server";
@@ -114,9 +117,26 @@ export async function runAlphaSmoke(env, fetchImpl = globalThis.fetch) {
   return results;
 }
 
-/** 결과 목록에서 종료 코드를 정한다. NOT_RUN은 실패로 보지 않지만 출력에 그대로 남긴다. */
+/**
+ * 결과 목록에서 종료 코드를 정한다. NOT_RUN은 실패로 보지 않지만 출력에 그대로 남긴다.
+ * 실행된 단계가 0개이면 점검이 돌지 않은 것이므로 실패(1)로 본다(거짓 성공 방지).
+ */
 export function exitCodeFor(results) {
+  if (!Array.isArray(results) || results.length === 0) return 1;
   return results.some((r) => r.status === "FAIL") ? 1 : 0;
+}
+
+/**
+ * 이 모듈이 직접 실행된 진입점인지 판정한다. 심링크·공백·한글 경로를 실제 경로(realpath)로 풀어 비교한다.
+ * 판정 실패는 false다. 이때는 main이 돌지 않으므로, 호출 측은 출력이 없으면 실패로 본다.
+ */
+export function isEntrypoint(moduleUrl, argv1) {
+  if (typeof argv1 !== "string" || argv1 === "") return false;
+  try {
+    return moduleUrl === pathToFileURL(realpathSync(argv1)).href;
+  } catch {
+    return false;
+  }
 }
 
 async function main() {
@@ -128,10 +148,13 @@ async function main() {
     process.exitCode = 1;
     return;
   }
+  if (results.length === 0) {
+    process.stdout.write(`${JSON.stringify({ step: "run", status: "FAIL", detail: "실행된 단계가 0개다" })}\n`);
+  }
   for (const r of results) process.stdout.write(`${JSON.stringify(r)}\n`);
   process.exitCode = exitCodeFor(results);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isEntrypoint(import.meta.url, process.argv[1])) {
   await main();
 }
