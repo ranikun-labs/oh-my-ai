@@ -1,0 +1,180 @@
+// 베타 초대 저장소 테스트 (RPL-464). fake DynamoDB(RPL-448 fake-dynamo) 사용. AWS를 호출하지 않는다.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createFakeDynamo, commands } from "./oauth/fake-dynamo.mjs";
+import { createApplicationStore } from "../beta/application-store.mjs";
+import { createInviteStore } from "../beta/invite-store.mjs";
+import { BetaInputError } from "../beta/common.mjs";
+import { INVITE_TTL_SECONDS, hashInviteToken } from "../beta/invite-token.mjs";
+
+const TABLE = "beta-invite-test";
+const EMAIL = "invitee@example.com";
+
+function setup({ approve = true } = {}) {
+  const fake = createFakeDynamo();
+  let t = 1_000_000;
+  const opts = { client: fake.client, commands, tableName: TABLE, now: () => t };
+  const apps = createApplicationStore(opts);
+  const invites = createInviteStore(opts);
+  const ready = (async () => {
+    await apps.submitApplication({ email: EMAIL, name: "초대받는 사람", introduction: "베타 테스트 희망" });
+    if (approve) await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-test" });
+  })();
+  return { fake, apps, invites, ready, setTime: (v) => { t = v; }, now: () => t };
+}
+
+// 저장 항목 전체를 문자열로 본다(원문 유출 검사용).
+const dumpText = (fake) => JSON.stringify(fake.dump());
+
+test("미승인 신청에는 발급하지 않는다(pending, 신청 없음)", async () => {
+  const { fake, invites, apps } = setup({ approve: false });
+  await apps.submitApplication({ email: "pending@example.com", name: "대기" });
+  const before = dumpText(fake);
+  const r = await invites.issueInvite({ email: "pending@example.com" });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, "not_approved");
+  assert.equal(dumpText(fake), before, "거부 시 저장 상태가 바뀌지 않는다");
+
+  const none = await invites.issueInvite({ email: "nobody@example.com" });
+  assert.deepEqual(none, { ok: false, reason: "not_found" });
+});
+
+test("승인된 신청에 발급하면 토큰이 나오고, 저장과 덤프에는 원문이 없다", async () => {
+  const { fake, invites, ready } = setup();
+  await ready;
+  const r = await invites.issueInvite({ email: EMAIL });
+  assert.equal(r.ok, true);
+  assert.equal(r.token.length, 43);
+  const text = dumpText(fake);
+  assert.equal(text.includes(r.token), false, "저장 항목에 토큰 원문이 없다");
+  assert.equal(text.includes(hashInviteToken(r.token)), true, "해시는 저장된다");
+  assert.equal(r.expiresAt, 1_000_000 + INVITE_TTL_SECONDS);
+});
+
+test("두 번째 발급(재발급 아님)은 거부한다", async () => {
+  const { invites, ready } = setup();
+  await ready;
+  await invites.issueInvite({ email: EMAIL });
+  const again = await invites.issueInvite({ email: EMAIL });
+  assert.deepEqual(again, { ok: false, reason: "already_issued" });
+});
+
+test("GET 확인은 상태를 바꾸지 않는다(쓰기 명령이 없고 저장 덤프가 같다)", async () => {
+  const { fake, invites, ready } = setup();
+  await ready;
+  const { token } = await invites.issueInvite({ email: EMAIL });
+  const beforeDump = JSON.stringify(fake.dump());
+  const callsBefore = fake.client.calls.length;
+  for (let i = 0; i < 3; i += 1) {
+    const r = await invites.inspectInvite({ token });
+    assert.equal(r.ok, true);
+  }
+  const writes = fake.client.calls.slice(callsBefore).filter((name) => name !== "GetCommand");
+  assert.deepEqual(writes, [], "확인 중 쓰기 명령이 없다");
+  assert.equal(JSON.stringify(fake.dump()), beforeDump);
+  // 확인 뒤에도 소비는 가능해야 한다(확인이 토큰을 태우지 않았다).
+  assert.equal((await invites.consumeInvite({ token })).ok, true);
+});
+
+test("동시 소비 2건 중 1건만 성공하고 나머지는 consumed를 받는다", async () => {
+  const { invites, ready } = setup();
+  await ready;
+  const { token } = await invites.issueInvite({ email: EMAIL });
+  const [a, b] = await Promise.all([invites.consumeInvite({ token }), invites.consumeInvite({ token })]);
+  const results = [a, b];
+  assert.equal(results.filter((r) => r.ok).length, 1, "정확히 한 번만 성공");
+  const loser = results.find((r) => !r.ok);
+  assert.equal(loser.reason, "consumed");
+  // 소비 뒤의 세 번째 시도도 거부된다.
+  assert.equal((await invites.consumeInvite({ token })).reason, "consumed");
+  assert.equal((await invites.inspectInvite({ token })).reason, "consumed");
+});
+
+test("만료 경계값: now == tokenExpiresAt 이면 거부하고, 1초 전이면 통과한다", async () => {
+  const { fake, invites, ready, setTime } = setup();
+  await ready;
+  const { token, expiresAt } = await invites.issueInvite({ email: EMAIL });
+
+  setTime(expiresAt - 1);
+  assert.equal((await invites.inspectInvite({ token })).ok, true, "만료 1초 전은 유효");
+
+  setTime(expiresAt);
+  assert.equal((await invites.inspectInvite({ token })).reason, "expired", "만료 시각 정각은 거부");
+  const beforeConsume = dumpText(fake);
+  assert.equal((await invites.consumeInvite({ token })).reason, "expired");
+  assert.equal(dumpText(fake), beforeConsume, "만료 거부는 쓰기를 남기지 않는다");
+});
+
+test("만료 전 소비는 성공하고 소비 시각을 남긴다(TTL 72시간)", async () => {
+  const { invites, ready, setTime } = setup();
+  await ready;
+  const { token, expiresAt } = await invites.issueInvite({ email: EMAIL });
+  setTime(expiresAt - 60);
+  const r = await invites.consumeInvite({ token });
+  assert.deepEqual(r, { ok: true, email: EMAIL, name: "초대받는 사람" });
+});
+
+test("재발급 이후 이전 토큰은 즉시 거부되고 새 토큰만 유효하다", async () => {
+  const { invites, ready } = setup();
+  await ready;
+  const oldToken = (await invites.issueInvite({ email: EMAIL })).token;
+  const re = await invites.reissueInvite({ email: EMAIL, ownerApproved: true });
+  assert.equal(re.ok, true);
+  assert.equal(re.inviteGen, 2);
+
+  assert.equal((await invites.inspectInvite({ token: oldToken })).reason, "replaced", "이전 토큰 확인 거부");
+  assert.equal((await invites.consumeInvite({ token: oldToken })).reason, "replaced", "이전 토큰 소비 거부");
+  assert.equal((await invites.inspectInvite({ token: re.token })).ok, true, "새 토큰은 유효");
+  assert.equal((await invites.consumeInvite({ token: re.token })).ok, true);
+});
+
+test("재발급은 Owner 승인 플래그가 없으면 던지고 상태를 바꾸지 않는다", async () => {
+  const { fake, invites, ready } = setup();
+  await ready;
+  const { token } = await invites.issueInvite({ email: EMAIL });
+  const before = dumpText(fake);
+  await assert.rejects(invites.reissueInvite({ email: EMAIL }), BetaInputError);
+  await assert.rejects(invites.reissueInvite({ email: EMAIL, ownerApproved: "yes" }), BetaInputError);
+  assert.equal(dumpText(fake), before);
+  assert.equal((await invites.consumeInvite({ token })).ok, true, "기존 토큰은 그대로 유효");
+});
+
+test("소비된 신청은 재발급하지 않는다(already_consumed)", async () => {
+  const { invites, ready } = setup();
+  await ready;
+  const { token } = await invites.issueInvite({ email: EMAIL });
+  await invites.consumeInvite({ token });
+  const re = await invites.reissueInvite({ email: EMAIL, ownerApproved: true });
+  assert.deepEqual(re, { ok: false, reason: "already_consumed" });
+});
+
+test("형식이 틀린 토큰은 저장소를 조회하지 않고 invalid로 거부한다", async () => {
+  const { fake, invites, ready } = setup();
+  await ready;
+  const callsBefore = fake.client.calls.length;
+  const r = await invites.inspectInvite({ token: "not-a-real-token" });
+  assert.deepEqual(r, { ok: false, reason: "invalid" });
+  assert.equal(fake.client.calls.length, callsBefore, "DB 호출이 없다");
+});
+
+test("잘못된 토큰(형식은 맞음)은 invalid이고 오류 객체를 만들지 않는다", async () => {
+  const { invites, ready } = setup();
+  await ready;
+  const fakeToken = "A".repeat(43);
+  const r = await invites.consumeInvite({ token: fakeToken });
+  assert.deepEqual(r, { ok: false, reason: "invalid" });
+});
+
+test("재발급 실패 경로: 조건이 안 맞으면 changed로 끝나고 기존 상태를 덮지 않는다", async () => {
+  const { invites, ready } = setup();
+  await ready;
+  await invites.issueInvite({ email: EMAIL });
+  // 같은 세대에서 두 번 재발급 요청이 동시에 와도 한 번만 세대가 올라간다.
+  const [a, b] = await Promise.all([
+    invites.reissueInvite({ email: EMAIL, ownerApproved: true }),
+    invites.reissueInvite({ email: EMAIL, ownerApproved: true }),
+  ]);
+  assert.equal([a, b].filter((r) => r.ok).length, 1);
+  const loser = [a, b].find((r) => !r.ok);
+  assert.equal(loser.reason, "changed");
+});

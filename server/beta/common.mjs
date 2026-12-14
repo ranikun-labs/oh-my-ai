@@ -1,0 +1,121 @@
+// Dev AI 베타 신청·초대 공용 헬퍼 (RPL-464).
+//
+// 이 모듈은 순수 라이브러리다. HTTP 엔드포인트·Lambda 진입점·SQS·EventBridge·테이블 정의·IAM을 만들지 않는다.
+// 이 파일을 어디서도 import하지 않는 동안 베타 기능은 꺼진 상태다. 연결은 뒤 단계 PR의 몫이다.
+// DynamoDB 클라이언트·명령 클래스·테이블 이름은 호출자가 주입한다(server/oauth/dynamo-adapter.mjs와 같은 방식).
+//
+// 저장 규칙:
+//   - 신청 레코드 pk = "BetaApplication#" + sha256(정규화 이메일). 이메일 원문은 키에 쓰지 않는다.
+//   - 초대 토큰 조회 항목 pk = "BetaInviteToken#" + sha256(토큰). 토큰 원문은 어디에도 저장하지 않는다.
+//   - 발송 기록 pk = "BetaInviteSend#" + sha256(정규화 이메일). 승인 1건당 1개다.
+//
+// 범위 밖(중요): 이메일 주소가 같다는 이유로 기존 계정과 자동 결합하지 않는다.
+//   계정 결합은 이 모듈 범위가 아니다. 가입 흐름이 별도로 판단한다.
+import crypto from "node:crypto";
+
+export const EMAIL_MAX_LENGTH = 254;
+export const NAME_MAX_LENGTH = 100;
+export const INTRODUCTION_MAX_LENGTH = 500;
+export const DECISION_REF_MAX_LENGTH = 200;
+
+export const APPLICATION_STATUS = Object.freeze({
+  PENDING: "pending",
+  APPROVED: "approved",
+  REJECTED: "rejected",
+});
+
+// 입력 오류. 메시지에는 입력값(이메일 등 개인정보·토큰)을 넣지 않는다.
+export class BetaInputError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "BetaInputError";
+  }
+}
+
+export const nowSeconds = () => Math.floor(Date.now() / 1000);
+
+export function sha256Hex(value) {
+  return crypto.createHash("sha256").update(String(value), "utf8").digest("hex");
+}
+
+/** 이메일 정규화: 앞뒤 공백 제거 + 소문자. 형식이 맞지 않으면 던진다(값은 메시지에 넣지 않는다). */
+export function normalizeEmail(raw) {
+  if (typeof raw !== "string") throw new BetaInputError("이메일 형식이 아니다");
+  const email = raw.trim().toLowerCase();
+  if (email.length === 0 || email.length > EMAIL_MAX_LENGTH || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new BetaInputError("이메일 형식이 아니다");
+  }
+  return email;
+}
+
+export function validateText(value, { field, max, required }) {
+  if (value === undefined || value === null || value === "") {
+    if (required) throw new BetaInputError(`${field}이(가) 비어 있다`);
+    return "";
+  }
+  if (typeof value !== "string") throw new BetaInputError(`${field} 형식이 아니다`);
+  const trimmed = value.trim();
+  if (required && trimmed.length === 0) throw new BetaInputError(`${field}이(가) 비어 있다`);
+  if (trimmed.length > max) throw new BetaInputError(`${field} 길이 상한(${max})을 넘었다`);
+  return trimmed;
+}
+
+export const emailKey = (email) => sha256Hex(email);
+export const applicationPk = (email) => `BetaApplication#${emailKey(email)}`;
+export const tokenLookupPk = (tokenHash) => `BetaInviteToken#${tokenHash}`;
+export const sendRecordPk = (email) => `BetaInviteSend#${emailKey(email)}`;
+
+export function isConditionFailed(err) {
+  return err?.name === "ConditionalCheckFailedException";
+}
+
+/**
+ * 테이블 접근 최소 래퍼. 모든 읽기는 ConsistentRead(강한 일관성)로 한다.
+ * 쓰기 조건 실패는 isConditionFailed로 구분해 호출자가 "이미 처리됨"을 판단하게 한다.
+ */
+export function createTable({ client, commands, tableName }) {
+  if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
+  for (const name of ["GetCommand", "PutCommand", "UpdateCommand"]) {
+    if (typeof commands?.[name] !== "function") throw new Error(`DynamoDB 명령 주입이 없다: ${name}`);
+  }
+  if (typeof tableName !== "string" || tableName === "") throw new Error("테이블 이름 주입이 없다");
+
+  return {
+    async get(pk) {
+      const out = await client.send(new commands.GetCommand({ TableName: tableName, Key: { pk }, ConsistentRead: true }));
+      return out.Item;
+    },
+    /** pk가 없을 때만 쓴다. 이미 있으면 false. */
+    async putIfAbsent(item) {
+      try {
+        await client.send(new commands.PutCommand({
+          TableName: tableName,
+          Item: item,
+          ConditionExpression: "attribute_not_exists(#pk)",
+          ExpressionAttributeNames: { "#pk": "pk" },
+        }));
+        return true;
+      } catch (err) {
+        if (isConditionFailed(err)) return false;
+        throw err;
+      }
+    },
+    /** 조건이 맞을 때만 갱신한다. 조건 실패는 false, 그 밖의 오류는 그대로 던진다. */
+    async updateIf({ pk, update, condition, names, values }) {
+      try {
+        await client.send(new commands.UpdateCommand({
+          TableName: tableName,
+          Key: { pk },
+          UpdateExpression: update,
+          ConditionExpression: condition,
+          ExpressionAttributeNames: names,
+          ExpressionAttributeValues: values,
+        }));
+        return true;
+      } catch (err) {
+        if (isConditionFailed(err)) return false;
+        throw err;
+      }
+    },
+  };
+}
