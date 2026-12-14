@@ -1,0 +1,205 @@
+// Owner 재발급·복구 상태 전이표 테스트 (RPL-464, B-D4M01 정합화).
+// 전이표는 server/beta/operator.mjs 상단 주석과 PR #452 본문에 같은 내용으로 있다.
+// 각 행은 (시작 상태 × 쓰기 결과 조합)이다. 쓰기 결과는 세 가지다: 성공, 조건 실패, 예외(적용 여부 불명).
+// 예외는 두 종류로 나눈다: 적용되고 응답만 유실(applied-throw), 적용되지 않고 실패(unapplied-throw).
+// fake DynamoDB를 감싸는 주입 계층만 쓴다. 공용 fake-dynamo.mjs는 건드리지 않는다. AWS를 호출하지 않는다.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createFakeDynamo, commands } from "./oauth/fake-dynamo.mjs";
+import { installNumericConditions } from "./beta-numeric-conditions.test.mjs";
+import { createApplicationStore } from "../beta/application-store.mjs";
+import { createInviteStore } from "../beta/invite-store.mjs";
+import { createOperator, createOwnerContext } from "../beta/operator.mjs";
+import { createTable, isLive } from "../beta/common.mjs";
+
+const TABLE = "beta-transition-test";
+const EMAIL = "transition@example.com";
+const T0 = 1_000_000;
+
+// 쓰기 종류는 식별 값(ExpressionAttributeValues 키)으로 나눈다.
+function kindOf(input) {
+  const v = input?.ExpressionAttributeValues;
+  if (!v) return null;
+  if (":gen" in v) return "reissue";
+  if (":oldHash" in v) return "revert";
+  if (":conf" in v && ":h" in v) return "confirm";
+  if (":unconf" in v && ":old" in v) return "swap";
+  return null;
+}
+
+function setup({ identity = [], account = false, plan = {}, failGetAfter = false, live = false, preset } = {}) {
+  const fake = createFakeDynamo();
+  installNumericConditions(fake);
+  let t = T0;
+  const opts = { client: fake.client, commands, tableName: TABLE, now: () => t };
+  const apps = createApplicationStore(opts);
+  const invites = createInviteStore(opts);
+  const owner = createOwnerContext({ approvalRef: "RPL-464-transition" });
+  let calls = 0;
+  const identityPort = {
+    async getSignupState() { const s = identity[calls] ?? "none"; calls += 1; return s; },
+    async findAccountByApplicationId() { return account ? { accountId: "acct-transition-1" } : null; },
+  };
+  const operator = createOperator({ ...opts, identityPort });
+
+  // 주입 계층: 쓰기 한 번에 계획된 결과를 적용한다. 계획은 한 번만 쓰인다.
+  const orig = fake.client.send;
+  const armed = { ...plan };
+  const state = { failNextGet: false };
+  fake.client.send = async (cmd) => {
+    const input = cmd?.input ?? {};
+    if (input.Key && !input.ExpressionAttributeValues && state.failNextGet) {
+      state.failNextGet = false;
+      throw new Error("읽기 응답 유실");
+    }
+    const kind = kindOf(input);
+    const mode = kind ? armed[kind] : undefined;
+    if (mode) armed[kind] = undefined;
+    if (mode === "cond") {
+      const e = new Error("조건 실패");
+      e.name = "ConditionalCheckFailedException";
+      throw e;
+    }
+    if (mode === "unapplied-throw") {
+      if (failGetAfter) state.failNextGet = true;
+      throw new Error("응답 유실(미적용)");
+    }
+    const out = await orig(cmd);
+    if (mode === "applied-throw") {
+      if (failGetAfter) state.failNextGet = true;
+      throw new Error("응답 유실(적용됨)");
+    }
+    return out;
+  };
+
+  const record = () => fake.dump().find((r) => r.item.pk.startsWith("BetaApplication#")).item;
+  const pkOf = () => record().pk;
+
+  async function prepare() {
+    await apps.submitApplication({ email: EMAIL, name: "전이 테스트" });
+    await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-transition" });
+    const issued = await invites.issueInvite({ email: EMAIL });
+    const c = await invites.consumeInvite({ token: issued.token });
+    assert.equal(c.ok, true);
+    if (!live) t = c.signupTicketExpiresAt + 1; // 기본: 가입 티켓 만료 뒤
+    if (preset === "unconfirmed") {
+      const table = createTable({ client: fake.client, commands, tableName: TABLE });
+      await table.updateIf({ pk: pkOf(), condition: "attribute_exists(#p)", update: "SET #c = :f", names: { "#p": "pk", "#c": "signupTicketConfirmed" }, values: { ":f": false } });
+    }
+    return { oldHash: record().signupTicketHash, oldExpires: record().signupTicketExpiresAt };
+  }
+
+  return { fake, operator, owner, record, prepare, setTime: (v) => { t = v; }, now: () => t, opts, apps, invites, arm: (p) => Object.assign(armed, p) };
+}
+
+// 결과 확인: 기대값이 있는 키만 비교한다.
+function assertResult(r, exp) {
+  for (const k of Object.keys(exp)) {
+    if (k === "token") continue;
+    assert.equal(r[k], exp[k], `결과 ${k}`);
+  }
+}
+
+// 기록 확인: "old" = 시작 시 해시, "new" = 이 요청이 쓴 새 해시, undefined = 확인 안 함.
+function assertRecord(s, { hash, confirmed }, prior) {
+  const rec = s.record();
+  if (hash === "old") assert.equal(rec.signupTicketHash, prior.oldHash, "해시는 이전 세대");
+  if (hash === "new") {
+    assert.notEqual(rec.signupTicketHash, prior.oldHash, "해시는 새 세대");
+    assert.notEqual(rec.signupTicketHash, undefined);
+  }
+  if (confirmed !== undefined) assert.equal(rec.signupTicketConfirmed, confirmed, "확정 표시");
+}
+
+const A = (over) => ({ start: "expired", identity: [], ...over });
+
+// 전이표 (시작 상태 × 쓰기 결과). exp는 복구 결과, record는 저장 상태다.
+const ROWS = [
+  // [시작] 만료 티켓 → CAS(U) → 재조회 → 확정 쓰기(C)
+  ["T01 CAS 성공 → 확정 성공", A({ identity: ["none", "none"] }), { ok: true, action: "resume_signup", issued: true }, { hash: "new", confirmed: true }],
+  ["T02 CAS 조건 실패 → 진 쪽, 무변경", A({ identity: ["none"], plan: { swap: "cond" } }), { ok: false, reason: "state_unconfirmed" }, { hash: "old" }],
+  ["T03 CAS 응답 유실(적용됨) → 내 세대로 계속 → 확정 성공", A({ identity: ["none", "none"], plan: { swap: "applied-throw" } }), { ok: true, action: "resume_signup", issued: true }, { hash: "new", confirmed: true }],
+  ["T04 CAS 예외(미적용) → 재조회로 미적용 확인 → 무변경", A({ identity: ["none"], plan: { swap: "unapplied-throw" } }), { ok: false, reason: "state_unconfirmed" }, { hash: "old" }],
+  ["T05 CAS 예외(미적용) + 재조회 실패 → 불명, 무변경 가정 없음", A({ identity: ["none"], plan: { swap: "unapplied-throw" }, failGetAfter: true }), { ok: false, reason: "state_unconfirmed", applied: "unknown" }, { hash: "old" }],
+  ["T06 확정 쓰기 조건 실패(미적용) → 롤백 → 실패", A({ identity: ["none", "none"], plan: { confirm: "cond" } }), { ok: false, reason: "state_unconfirmed" }, { hash: "old", confirmed: true }],
+  ["T07 확정 쓰기 응답 유실(적용됨) → 재조회 확정 확인 → 성공(롤백 금지)  [B-D4M01]", A({ identity: ["none", "none"], plan: { confirm: "applied-throw" } }), { ok: true, action: "resume_signup", issued: true }, { hash: "new", confirmed: true }],
+  ["T08 확정 쓰기 예외(미적용) → 재조회 미적용 확인 → 롤백 → 실패", A({ identity: ["none", "none"], plan: { confirm: "unapplied-throw" } }), { ok: false, reason: "state_unconfirmed" }, { hash: "old", confirmed: true }],
+  ["T09 확정 쓰기 예외 + 재조회 실패 → 불명, 롤백 안 함, 미확정 유지", A({ identity: ["none", "none"], plan: { confirm: "unapplied-throw" }, failGetAfter: true }), { ok: false, reason: "state_unconfirmed", applied: "unknown" }, { hash: "new", confirmed: false }],
+  ["T10 재조회 in_progress → 롤백 성공 → 원래 사유", A({ identity: ["none", "in_progress"] }), { ok: false, reason: "identity_in_progress" }, { hash: "old", confirmed: true }],
+  ["T11 재조회 in_progress + 롤백 조건 실패 → 되돌리지 않음", A({ identity: ["none", "in_progress"], plan: { revert: "cond" } }), { ok: false, reason: "rollback_failed", applied: "not_applied" }, { hash: "new", confirmed: false }],
+  ["T12 재조회 in_progress + 롤백 예외 → 불명(applied unknown)", A({ identity: ["none", "in_progress"], plan: { revert: "unapplied-throw" } }), { ok: false, reason: "rollback_failed", applied: "unknown" }, { hash: "new", confirmed: false }],
+  ["T13 재조회 completed → 확정 완료 복구(login), 새 계정 없음", A({ identity: ["none", "completed"], account: true }), { ok: true, action: "login" }, undefined],
+  // [시작] 살아 있는 C, 미확정 U
+  ["T14 살아 있는 확정 티켓 → resume(issued:false), 쓰기 없음", { start: "live", identity: ["none"] }, { ok: true, action: "resume_signup", issued: false }, undefined],
+  ["T15 미확정 U 표시 → 만료와 무관하게 state_unconfirmed, 재조회 없음", A({ preset: "unconfirmed", identity: [] }), { ok: false, reason: "state_unconfirmed" }, { hash: "old", confirmed: false }],
+];
+
+for (const [name, row, exp, rec] of ROWS) {
+  test(`전이표 ${name}`, async () => {
+    const s = setup({ identity: row.identity, account: row.account, plan: row.plan, failGetAfter: row.failGetAfter, live: row.start === "live", preset: row.preset });
+    const prior = await s.prepare();
+    const r = await s.operator.recoverSignupTicket(s.owner, { email: "transition@example.com" });
+    assertResult(r, exp);
+    if (r.ok === true && r.action === "resume_signup" && r.issued === true) {
+      assert.equal(typeof r.ticket, "string", "새 티켓은 한 번 돌려준다");
+      assert.equal(JSON.stringify(s.record()).includes(r.ticket), false, "저장소에는 원문 티켓이 없다");
+    }
+    if (rec) assertRecord(s, rec, prior);
+    if (r.ok === false) assert.equal(typeof r.ticket, "undefined", "실패 응답에 티켓을 싣지 않는다");
+    // 확정되지 않은 상태에서는 성공을 돌려주지 않는다(전이표 원칙).
+    if (rec?.confirmed === false) assert.equal(r.ok, false);
+  });
+}
+
+// [B-D4M01] 확정 쓰기 응답 유실 뒤 경쟁 요청 B: A의 성공과 B의 resume이 같은 확정 세대를 본다. 롤백되지 않는다.
+test("B-D4M01 경쟁: 확정 응답 유실 뒤 요청 B는 확정된 세대를 resume으로 보고, 저장된 세대는 A가 돌려준 세대다", async () => {
+  const s = setup({ identity: ["none", "none", "none"], plan: { confirm: "applied-throw" } });
+  const prior = await s.prepare();
+  const a = await s.operator.recoverSignupTicket(s.owner, { email: "transition@example.com" });
+  assert.equal(a.ok, true);
+  assert.equal(a.issued, true);
+  assertRecord(s, { hash: "new", confirmed: true }, prior);
+  const b = await s.operator.recoverSignupTicket(s.owner, { email: "transition@example.com" });
+  assert.deepEqual({ ok: b.ok, action: b.action, issued: b.issued }, { ok: true, action: "resume_signup", issued: false }, "B는 확정된 세대를 resume한다");
+  assertRecord(s, { hash: "new", confirmed: true }, prior);
+});
+
+// 재발급(초대 토큰 교체) 경로: 같은 원칙(응답 유실은 재조회로 판정, 적용됐으면 토큰을 돌려준다).
+// 초대 발급은 정상 경로로 먼저 하고, 재발급 쓰기에만 계획을 건다.
+async function reissueRow(plan, failGetAfter) {
+  const s = setup({ failGetAfter });
+  await s.apps.submitApplication({ email: "transition@example.com", name: "재발급" });
+  await s.apps.decideApplication({ email: "transition@example.com", decision: "approved", decisionRef: "RPL-464-reissue" });
+  await s.invites.issueInvite({ email: "transition@example.com" });
+  const before = s.record().currentTokenHash;
+  s.arm(plan);
+  const r = await s.operator.reissueInvite(s.owner, { email: "transition@example.com" });
+  return { r, before, rec: s.record() };
+}
+
+test("재발급 전이표 RI1 성공 → 새 토큰, 현재 해시 교체", async () => {
+  const { r, before, rec } = await reissueRow({}, false);
+  assert.equal(r.ok, true);
+  assert.equal(typeof r.token, "string");
+  assert.notEqual(rec.currentTokenHash, before);
+});
+
+test("재발급 전이표 RI2 응답 유실(적용됨) → 재조회로 적용 확인 → 새 토큰 돌려준다", async () => {
+  const { r, before, rec } = await reissueRow({ reissue: "applied-throw" }, false);
+  assert.equal(r.ok, true, "적용된 세대의 토큰을 잃지 않는다");
+  assert.equal(typeof r.token, "string");
+  assert.notEqual(rec.currentTokenHash, before);
+});
+
+test("재발급 전이표 RI3 조건 실패(미적용) → 재조회로 미적용 확인 → changed", async () => {
+  const { r, before, rec } = await reissueRow({ reissue: "cond" }, false);
+  assert.deepEqual({ ok: r.ok, reason: r.reason }, { ok: false, reason: "changed" });
+  assert.equal(rec.currentTokenHash, before);
+});
+
+test("재발급 전이표 RI4 예외(미적용) + 재조회 실패 → state_unconfirmed(applied unknown), 토큰 미반환", async () => {
+  const { r, before, rec } = await reissueRow({ reissue: "unapplied-throw" }, true);
+  assert.deepEqual({ ok: r.ok, reason: r.reason, applied: r.applied }, { ok: false, reason: "state_unconfirmed", applied: "unknown" });
+  assert.equal(r.token, undefined);
+  assert.equal(rec.currentTokenHash, before);
+});

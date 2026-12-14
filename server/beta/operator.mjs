@@ -39,13 +39,69 @@ function assertOwner(ctx) {
   if (!isOwnerContext(ctx)) throw new BetaInputError("Owner 작업 컨텍스트가 아니다");
 }
 
+// 상태 전이표 (RPL-464, B-D4M01 이후 정합화). 신청 레코드의 가입 티켓 세대 기준.
+//   상태: U = 미확정(이 요청이 CAS로 쓴 새 세대, signupTicketConfirmed=false)
+//         C = 확정(signupTicketConfirmed=true, 또는 표시가 없는 기존 소비 티켓)
+//         R = 롤백됨(이전 세대 전체 복원, 확정 표시는 true)
+//   원칙: 적용 여부가 불명이면 재조회로 실제 상태를 확인하기 전까지 성공도 롤백도 하지 않는다.
+//         롤백은 "내 해시 AND 미확정 AND 대기"일 때만 조건부로 한다(확정된 세대는 되돌리지 않는다).
+//         어떤 경로에서도 미확정 티켓으로 성공을 돌려주지 않는다.
+//
+//   [진입] SIGNED_UP → login. 미확정 표시 → state_unconfirmed(재조회 없음).
+//          C 살아 있음 → resume(issued:false). C 만료 → 아래 CAS.
+//   [CAS: C/K → U]
+//     성공                → U, Identity 재조회로 진행
+//     조건 실패 또는 예외 → 재조회: 내 해시면 적용된 것(응답 유실)으로 보고 U로 진행
+//                           SIGNED_UP이면 login, 그 밖은 state_unconfirmed(진 쪽, 상태 무변경)
+//                           재조회 실패면 state_unconfirmed(applied:unknown, 무변경 가정 없음)
+//   [Identity 재조회, U]
+//     none                → 확정 쓰기
+//     completed           → completeFromIdentity(확정 완료 복구, 만료와 무관)
+//     in_progress/unknown/예외 → 롤백
+//   [확정 쓰기: U → C, 조건 = 내 해시 AND 미확정 AND 대기]
+//     성공                → C, resume(issued:true, 티켓 1개)
+//     조건 실패 또는 예외 → 재조회: 내 해시 AND 확정 → C(응답 유실 복구, 성공)
+//                           내 해시 AND 미확정 → 미적용, 롤백
+//                           해시가 다름 → 충돌, state_unconfirmed(롤백 안 함)
+//                           재조회 실패 → state_unconfirmed(applied:unknown, 롤백 안 함)
+//   [롤백: U → R, 조건 = 내 해시 AND 미확정 AND 대기]
+//     성공                → R, 원래 실패 사유 반환(identity_<state> 또는 identity_unavailable)
+//     조건 실패           → 다른 쓰기가 이미 바꿈, 되돌리지 않음, rollback_failed(applied:not_applied)
+//     예외                → 적용 여부 미확정, rollback_failed(applied:unknown). 성공 반환 금지.
+//   [재발급(초대 토큰) CAS: 현재 해시 교체]
+//     성공                → 새 토큰 반환
+//     조건 실패 또는 예외 → 재조회: 내 해시면 적용된 것으로 보고 토큰 반환, 소비됐으면 already_consumed,
+//                           그 밖은 changed, 재조회 실패면 state_unconfirmed(applied:unknown, 토큰 미반환)
+//
+// 원자성 한계: Identity가 신청 ID 기준 가입을 멱등으로 처리하고 결합을 유일하게 만들 때만 "재조회 none" 뒤 계정 생성 경합을 완전히 막는다(B-M03, 연결 PR 항목).
+// 확정 표시가 U에 머무르면(프로세스가 확정 전에 죽은 경우) Owner 복구는 계속 state_unconfirmed로 거부한다. 정리는 수동 절차다(알려진 한계).
+
 export function createOperator({
   client, commands, tableName, identityPort, now = nowSeconds, randomBytes = crypto.randomBytes,
   inviteTtlSeconds = INVITE_TTL_SECONDS, signupTtlSeconds = SIGNUP_TICKET_TTL_SECONDS,
 }) {
   const table = createTable({ client, commands, tableName });
   const tokenOptions = { randomBytes };
-  // 롤백 쓰기 결과: 적용 여부를 아는 경우만 명시한다. 예외는 "unknown"(다시 확인하기 전까지 미확정)이다.
+
+  // 응답 유실 대비: 쓰기 결과가 불명이면 레코드를 다시 읽어 실제 상태로 판정한다.
+  async function readRecord(pk) {
+    try {
+      return { ok: true, item: await table.get(pk) };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  // 쓰기 한 번. true(적용) | false(조건 실패) | "error"(예외: 적용 여부 불명).
+  async function tryWrite(run) {
+    try {
+      return (await run()) ? true : false;
+    } catch {
+      return "error";
+    }
+  }
+
+  // 롤백 쓰기 결과: 적용 여부를 아는 경우만 명시한다. 예외는 "unknown"이다. 성공이면 null.
   async function rollbackTicket(pk, prev, newHash) {
     try {
       const reverted = await revertTicket(pk, prev, newHash);
@@ -53,6 +109,49 @@ export function createOperator({
     } catch {
       return { ok: false, reason: "rollback_failed", applied: "unknown" };
     }
+  }
+
+  // 롤백 조건: 내 해시 AND 미확정 AND 대기. 확정된 세대(또는 다른 요청이 쓴 세대)는 되돌리지 않는다.
+  async function revertTicket(pk, prev, newHash) {
+    return table.updateIf({
+      pk,
+      condition: "#signupTicketHash = :new AND #signupTicketConfirmed = :unconf AND #signupState = :pending",
+      update: "SET #signupTicketHash = :oldHash, #signupTicketExpiresAt = :oldExp, #signupTicketIssuedAt = :oldIss, #signupTicketConfirmed = :conf, #updatedAt = :ts",
+      names: {
+        "#signupTicketHash": "signupTicketHash",
+        "#signupTicketExpiresAt": "signupTicketExpiresAt",
+        "#signupTicketIssuedAt": "signupTicketIssuedAt",
+        "#signupTicketConfirmed": "signupTicketConfirmed",
+        "#signupState": "signupState",
+        "#updatedAt": "updatedAt",
+      },
+      values: {
+        ":conf": true,
+        ":unconf": false,
+        ":new": newHash,
+        ":oldHash": prev.signupTicketHash ?? "",
+        ":oldExp": prev.signupTicketExpiresAt ?? 0,
+        ":oldIss": prev.signupTicketIssuedAt ?? 0,
+        ":pending": SIGNUP_STATE.PENDING,
+        ":ts": now(),
+      },
+    });
+  }
+
+  // 확정 쓰기(U → C). 결과: "confirmed" | "not_applied" | "conflict" | "unknown".
+  async function confirmOwnTicket(pk, newHash) {
+    const w = await tryWrite(() => table.updateIf({
+      pk,
+      condition: "#signupTicketHash = :h AND #signupTicketConfirmed = :unconf AND #signupState = :pending",
+      update: "SET #signupTicketConfirmed = :conf, #updatedAt = :ts",
+      names: { "#signupTicketHash": "signupTicketHash", "#signupTicketConfirmed": "signupTicketConfirmed", "#signupState": "signupState", "#updatedAt": "updatedAt" },
+      values: { ":h": newHash, ":unconf": false, ":conf": true, ":pending": SIGNUP_STATE.PENDING, ":ts": now() },
+    }));
+    if (w === true) return "confirmed";
+    const r = await readRecord(pk);
+    if (!r.ok) return "unknown";
+    if (r.item?.signupTicketHash !== newHash) return "conflict";
+    return r.item.signupTicketConfirmed === true ? "confirmed" : "not_applied";
   }
 
   /** 재발급. 이전 토큰을 즉시 무효화한다. 소비된 신청은 거부한다. */
@@ -73,7 +172,7 @@ export function createOperator({
     const linked = await table.putIfAbsent({ pk: tokenLookupPk(tokenHash), applicationPk: pk, createdAt: ts });
     if (!linked) throw new Error("초대 조회 항목 충돌");
 
-    const swapped = await table.updateIf({
+    const w = await tryWrite(() => table.updateIf({
       pk,
       condition: "#status = :approved AND #currentTokenHash = :old AND #inviteGen = :oldGen AND attribute_not_exists(#consumedAt)",
       update: "SET #currentTokenHash = :h, #tokenExpiresAt = :exp, #inviteGen = :gen, #issuedAt = :ts, #updatedAt = :ts",
@@ -95,23 +194,19 @@ export function createOperator({
         ":gen": nextGen,
         ":ts": ts,
       },
-    });
-    if (swapped) return { ok: true, token, expiresAt, inviteGen: nextGen };
-    const after = await table.get(pk);
-    if (after?.consumedAt !== undefined) return { ok: false, reason: "already_consumed" };
+    }));
+    if (w === true) return { ok: true, token, expiresAt, inviteGen: nextGen };
+    // 조건 실패든 예외든 적용 여부는 재조회로 확인한다. 적용됐으면 토큰을 돌려준다(응답 유실 복구).
+    const r = await readRecord(pk);
+    if (!r.ok) return { ok: false, reason: "state_unconfirmed", applied: "unknown" };
+    if (r.item?.currentTokenHash === tokenHash) return { ok: true, token, expiresAt, inviteGen: nextGen };
+    if (r.item?.consumedAt !== undefined) return { ok: false, reason: "already_consumed" };
     return { ok: false, reason: "changed" };
   }
 
   /**
-   * 가입 티켓 복구. Identity 확정 상태를 기준으로 판정한다. 결과 action:
-   *   - login: Identity가 계정 생성을 확정(completed)했다. 신청을 signed_up으로 정리한다(만료와 무관, 새 계정·권한 없음).
-   *   - resume_signup(issued: false): 확정 계정 없음(none)이고 현재 티켓이 아직 유효하다. 새로 내지 않는다(멱등).
-   *   - resume_signup(issued: true): 확정 계정 없음(none)이고 티켓이 만료됐다. 새 티켓 1개를 낸다.
-   * 거부(fail-closed, 상태 무변경): Identity 조회 실패, in_progress, unknown, 증거 부족.
-   *
-   * 원자성 한계(알려진 한계, Identity 측 멱등 필요): 이 모듈은 "조회 none → 새 티켓 기록 → 재조회 none"으로 판정한다.
-   * 재조회 뒤에 Identity가 계정 생성을 시작하는 시점은 막을 수 없다. 이 경우는 재조회 결과로 되돌리거나(in_progress 등) 완료 경로로 정리한다.
-   * 완전한 막음은 Identity 쪽이 applicationId 기준 가입을 멱등으로 처리하고 결합을 유일하게 만들 때만 가능하다(연결 PR 항목).
+   * 가입 티켓 복구. 결과와 전이는 파일 상단 "상태 전이표"를 따른다.
+   * 성공(ok:true)은 확정된 티켓(C)에서만 나온다. 미확정·불명·충돌은 ok:false다.
    */
   async function recoverSignupTicket(ctx, { email }) {
     assertOwner(ctx);
@@ -123,8 +218,7 @@ export function createOperator({
     if (app.consumedAt === undefined) return { ok: false, reason: "not_consumed" };
     if (app.signupState === SIGNUP_STATE.SIGNED_UP) return { ok: true, action: "login", issued: false };
     if (app.signupState !== SIGNUP_STATE.PENDING) return { ok: false, reason: "not_pending" };
-    // 재발급 중이거나 Identity 재조회로 확정되지 않은 티켓(signupTicketConfirmed false)은 만료 시각만 보고 성공 처리하지 않는다.
-    // 이긴 요청이 재조회 중이거나 롤백 중일 수 있으므로 거부한다(fail-closed). 확정 표시가 없는 기존 티켓은 확정된 것으로 본다.
+    // 미확정(U) 티켓은 만료 시각과 무관하게 성공 처리하지 않는다. 이긴 요청이 재조회·확정·롤백 중일 수 있다.
     if (app.signupTicketConfirmed === false) return { ok: false, reason: "state_unconfirmed" };
 
     const readState = async () => lookupSignupState(identityPort, app.applicationId);
@@ -143,13 +237,13 @@ export function createOperator({
       return { ok: true, action: "resume_signup", issued: false, expiresAt: app.signupTicketExpiresAt };
     }
 
-    // 만료된 티켓: 새 티켓을 기록한 뒤 Identity 상태를 다시 읽는다. 그 사이 계정이 생겼으면 새 티켓을 되돌린다.
+    // 만료된 티켓: 새 세대를 미확정으로 쓴다(CAS).
     const ticket = issueInviteToken(tokenOptions);
     const ts = now();
     const expiresAt = ts + signupTtlSeconds;
     const linked = await table.putIfAbsent({ pk: signupTicketPk(ticket.tokenHash), applicationPk: pk, createdAt: ts });
     if (!linked) throw new Error("가입 티켓 조회 항목 충돌");
-    const swapped = await table.updateIf({
+    const swapped = await tryWrite(() => table.updateIf({
       pk,
       condition: "#signupState = :pending AND #signupTicketHash = :old AND attribute_not_exists(#accountId)",
       update: "SET #signupTicketHash = :h, #signupTicketExpiresAt = :exp, #signupTicketIssuedAt = :ts, #signupTicketConfirmed = :unconf, #updatedAt = :ts",
@@ -163,13 +257,16 @@ export function createOperator({
         "#updatedAt": "updatedAt",
       },
       values: { ":pending": SIGNUP_STATE.PENDING, ":old": app.signupTicketHash, ":h": ticket.tokenHash, ":exp": expiresAt, ":ts": ts, ":unconf": false },
-    });
-    if (!swapped) {
-      // 진 쪽: 이긴 요청이 Identity 재조회나 롤백을 아직 하고 있을 수 있다. 확정된 완료(signed_up)만 성공으로 보고,
-      // 그 밖에는 성공이 아니다(resume을 돌려주지 않는다).
-      const after = await table.get(pk);
-      if (after?.signupState === SIGNUP_STATE.SIGNED_UP) return { ok: true, action: "login", issued: false };
-      return { ok: false, reason: "state_unconfirmed" };
+    }));
+    if (swapped !== true) {
+      // 조건 실패든 예외든 적용 여부를 재조회로 판정한다.
+      const r = await readRecord(pk);
+      if (!r.ok) return { ok: false, reason: "state_unconfirmed", applied: "unknown" };
+      if (r.item?.signupTicketHash !== ticket.tokenHash) {
+        if (r.item?.signupState === SIGNUP_STATE.SIGNED_UP) return { ok: true, action: "login", issued: false };
+        return { ok: false, reason: "state_unconfirmed" }; // 진 쪽: 이긴 요청의 미확정 세대를 resume하지 않는다
+      }
+      // 내 해시가 기록돼 있다 = 응답 유실로 적용됨. 이 세대로 계속 진행한다.
     }
 
     let after;
@@ -177,65 +274,21 @@ export function createOperator({
       after = await readState();
     } catch {
       const rolledBack = await rollbackTicket(pk, app, ticket.tokenHash);
-      if (rolledBack) return rolledBack;
-      return { ok: false, reason: "identity_unavailable" };
+      return rolledBack ?? { ok: false, reason: "identity_unavailable" };
     }
     if (after === "none") {
-      // 재조회가 none으로 확정됐을 때만 새 티켓을 확정 표시하고 돌려준다. 확정에 실패하면 되돌리고 성공하지 않는다.
-      if (await confirmTicket(pk, ticket.tokenHash)) return { ok: true, action: "resume_signup", issued: true, ticket: ticket.token, expiresAt };
-      const rolledBack = await rollbackTicket(pk, app, ticket.tokenHash);
-      return rolledBack ?? { ok: false, reason: "state_unconfirmed" };
+      const c = await confirmOwnTicket(pk, ticket.tokenHash);
+      if (c === "confirmed") return { ok: true, action: "resume_signup", issued: true, ticket: ticket.token, expiresAt };
+      if (c === "not_applied") {
+        const rolledBack = await rollbackTicket(pk, app, ticket.tokenHash);
+        return rolledBack ?? { ok: false, reason: "state_unconfirmed" };
+      }
+      // 충돌 또는 재조회 실패: 롤백하지 않고 성공도 돌려주지 않는다.
+      return c === "unknown" ? { ok: false, reason: "state_unconfirmed", applied: "unknown" } : { ok: false, reason: "state_unconfirmed" };
     }
     if (after === "completed") return completeFromIdentity(app, readAccount, now, table);
     const rolledBack = await rollbackTicket(pk, app, ticket.tokenHash);
-    if (rolledBack) return rolledBack;
-    return { ok: false, reason: `identity_${after}` };
-  }
-
-  /**
-   * 새로 발급한 티켓 세대를 이전 세대 전체(해시·만료 시각·발급 시각)로 되돌린다. 원자적 조건부 갱신 한 번이다.
-   * 조건: 현재 해시가 새 해시와 같을 때만(다른 복구·완료가 먼저 바꿨다면 되돌리지 않는다).
-   * 이전 해시가 없으면 빈 문자열로 둬서 어떤 티켓도 맞지 않게 하고, 만료 시각은 0(과거)으로 둬서 어떤 경우에도 resume되지 않게 한다.
-   * 반환 true는 되돌림이 확인됐다는 뜻이다. false(경쟁에서 짐)면 호출자는 성공·resume을 반환하지 말고 거부한다.
-   */
-  // 확정 표시(signupTicketConfirmed)는 되돌린 뒤 확정 상태(true)로 둔다. 되돌린 이전 티켓은 이미 확정된 것만 쓸 수 있었다(미확정이면 복구 경로가 거부한다).
-  async function confirmTicket(pk, newHash) {
-    try {
-      return await table.updateIf({
-        pk,
-        condition: "#signupTicketHash = :h AND #signupTicketConfirmed = :unconf AND #signupState = :pending",
-        update: "SET #signupTicketConfirmed = :conf, #updatedAt = :ts",
-        names: { "#signupTicketHash": "signupTicketHash", "#signupTicketConfirmed": "signupTicketConfirmed", "#signupState": "signupState", "#updatedAt": "updatedAt" },
-        values: { ":h": newHash, ":unconf": false, ":conf": true, ":pending": SIGNUP_STATE.PENDING, ":ts": now() },
-      });
-    } catch {
-      return false;
-    }
-  }
-
-  async function revertTicket(pk, prev, newHash) {
-    return table.updateIf({
-      pk,
-      condition: "#signupTicketHash = :new AND #signupState = :pending",
-      update: "SET #signupTicketHash = :oldHash, #signupTicketExpiresAt = :oldExp, #signupTicketIssuedAt = :oldIss, #signupTicketConfirmed = :conf, #updatedAt = :ts",
-      names: {
-        "#signupTicketHash": "signupTicketHash",
-        "#signupTicketExpiresAt": "signupTicketExpiresAt",
-        "#signupTicketIssuedAt": "signupTicketIssuedAt",
-        "#signupTicketConfirmed": "signupTicketConfirmed",
-        "#signupState": "signupState",
-        "#updatedAt": "updatedAt",
-      },
-      values: {
-        ":conf": true,
-        ":new": newHash,
-        ":oldHash": prev.signupTicketHash ?? "",
-        ":oldExp": prev.signupTicketExpiresAt ?? 0,
-        ":oldIss": prev.signupTicketIssuedAt ?? 0,
-        ":pending": SIGNUP_STATE.PENDING,
-        ":ts": now(),
-      },
-    });
+    return rolledBack ?? { ok: false, reason: `identity_${after}` };
   }
 
   // Identity가 완료를 확정한 경우의 복구 경로: 계정 ID를 받아 상태만 signed_up으로 정리한다(만료 검사 없음, 새 계정·권한 없음).
@@ -247,7 +300,7 @@ export function createOperator({
       return { ok: false, reason: "identity_unavailable" };
     }
     if (!accountId) return { ok: false, reason: "evidence_missing" };
-    // 새 티켓을 기록한 뒤에 호출될 수 있으므로 현재 레코드를 다시 읽어 해시 조건을 맞춘다.
+    // 새 세대를 기록한 뒤에 호출될 수 있으므로 현재 레코드를 다시 읽어 해시 조건을 맞춘다.
     const current = await tbl.get(app.pk);
     if (!current) return { ok: false, reason: "not_found" };
     const marked = await markSignedUp(tbl, current, accountId, clock, { requireLiveTicket: false });
