@@ -80,7 +80,7 @@ export function normalizeOldItem(raw, needed = NEEDED_OLD_ATTRIBUTES) {
     let value = v;
     if (v !== null && typeof v === "object" && !Array.isArray(v)) {
       const kinds = Object.keys(v);
-      if (kinds.length === 1 && kinds[0] === "N" && typeof v.N === "string" && /^-?\d+$/.test(v.N)) value = Number(v.N);
+      if (kinds.length === 1 && kinds[0] === "N" && typeof v.N === "string" && /^-?\d+$/.test(v.N) && Number.isSafeInteger(Number(v.N))) value = Number(v.N);
       else if (kinds.length === 1 && kinds[0] === "S" && typeof v.S === "string") value = v.S;
       else value = UNRECOGNIZED;
     }
