@@ -65,7 +65,7 @@ function raceScenario(aSecondState) {
   const aPort = {
     async getSignupState() {
       if (!bP) bP = bOperator.recoverSignupTicket(owner, { email: EMAIL }); // B는 A의 CAS 전에 시작한다
-      return "none";
+      return "not_started";
     },
     async findAccountByApplicationId() { return null; },
   };
@@ -84,7 +84,7 @@ function raceScenario(aSecondState) {
     async getSignupState() {
       resolveBRead(); // B는 만료 티켓을 읽었다
       await aSwapDone;
-      return "none";
+      return "not_started";
     },
     async findAccountByApplicationId() { return null; },
   };
@@ -114,7 +114,7 @@ function raceScenario(aSecondState) {
 }
 
 test("재발급 경쟁: A가 CAS에서 이기고 재조회 전에 B가 지면 B는 성공하지 않는다(state_unconfirmed)", async () => {
-  const s = raceScenario(() => "none");
+  const s = raceScenario(() => "not_started");
   await s.prepare();
   const aResult = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
   assert.equal(aResult.ok, true);
@@ -137,7 +137,7 @@ test("재발급 경쟁 뒤 A가 롤백하면 유효한 가입 티켓이 남지 �
 
 // --- B-D2m01: 롤백 쓰기 예외는 적용 여부 미확정으로 보고한다 ---
 test("롤백 쓰기가 예외면 rollback_failed와 applied:unknown을 돌려준다(성공·resume 아님)", async () => {
-  const s = setup((n) => (n === 2 ? "in_progress" : "none"));
+  const s = setup((n) => (n === 2 ? "in_progress" : "not_started"));
   await s.consumedExpired();
   s.fake.client.hook = async (name, input) => {
     if (name === "UpdateCommand" && input.ConditionExpression === REVERT_CONDITION) throw new Error("일시 오류");
@@ -146,7 +146,7 @@ test("롤백 쓰기가 예외면 rollback_failed와 applied:unknown을 돌려준
 });
 
 test("Identity 재조회 예외 뒤 롤백 쓰기도 예외면 rollback_failed와 applied:unknown을 돌려준다", async () => {
-  const s = setup((n) => { if (n === 2) throw new Error("재조회 실패"); return "none"; });
+  const s = setup((n) => { if (n === 2) throw new Error("재조회 실패"); return "not_started"; });
   await s.consumedExpired();
   s.fake.client.hook = async (name, input) => {
     if (name === "UpdateCommand" && input.ConditionExpression === REVERT_CONDITION) throw new Error("일시 오류");
@@ -155,7 +155,7 @@ test("Identity 재조회 예외 뒤 롤백 쓰기도 예외면 rollback_failed�
 });
 
 test("롤백 조건이 실패하면(다른 요청이 먼저 해시를 바꿈) applied:not_applied로 돌려준다", async () => {
-  const s = setup((n) => (n === 2 ? "in_progress" : "none"));
+  const s = setup((n) => (n === 2 ? "in_progress" : "not_started"));
   await s.consumedExpired();
   const table = createTable({ client: s.fake.client, commands, tableName: TABLE });
   let changed = false;
@@ -174,9 +174,9 @@ test("롤백 조건이 실패하면(다른 요청이 먼저 해시를 바꿈) ap
 const retryingClient = (fake) => ({ send: (c) => fake.client.send(c), config: { maxAttempts: 3 } });
 
 test("재시도 켜진 클라이언트: 재발급(reissueInvite)은 쓰기 전에 client_unverified로 거부한다", async () => {
-  const s = setup(() => "none");
+  const s = setup(() => "not_started");
   await s.consumedExpired();
-  const op = createOperator({ ...s.opts, client: retryingClient(s.fake), identityPort: { getSignupState: async () => "none", findAccountByApplicationId: async () => null } });
+  const op = createOperator({ ...s.opts, client: retryingClient(s.fake), identityPort: { getSignupState: async () => "not_started", findAccountByApplicationId: async () => null } });
   const before = JSON.stringify(s.fake.dump());
   const calls = s.fake.client.calls.length;
   assert.deepEqual(await op.reissueInvite(s.owner, { email: EMAIL }), { ok: false, reason: "client_unverified" });
@@ -185,16 +185,16 @@ test("재시도 켜진 클라이언트: 재발급(reissueInvite)은 쓰기 전�
 });
 
 test("재시도 켜진 클라이언트: 가입 티켓 복구(recoverSignupTicket)는 쓰기 전에 client_unverified로 거부한다", async () => {
-  const s = setup(() => "none");
+  const s = setup(() => "not_started");
   await s.consumedExpired();
-  const op = createOperator({ ...s.opts, client: retryingClient(s.fake), identityPort: { getSignupState: async () => "none", findAccountByApplicationId: async () => null } });
+  const op = createOperator({ ...s.opts, client: retryingClient(s.fake), identityPort: { getSignupState: async () => "not_started", findAccountByApplicationId: async () => null } });
   const before = JSON.stringify(s.fake.dump());
   assert.deepEqual(await op.recoverSignupTicket(s.owner, { email: EMAIL }), { ok: false, reason: "client_unverified" });
   assert.equal(JSON.stringify(s.fake.dump()), before, "새 티켓도 롤백 흔적도 남지 않는다");
 });
 
 test("재시도 켜진 클라이언트: 초대 발급(issueInvite)은 쓰기 전에 client_unverified로 거부한다", async () => {
-  const s = setup(() => "none");
+  const s = setup(() => "not_started");
   await s.opts.client.send; // 저장소 준비(정상 클라이언트)
   await (async () => {
     const apps = createApplicationStore(s.opts);
@@ -208,7 +208,7 @@ test("재시도 켜진 클라이언트: 초대 발급(issueInvite)은 쓰기 전
 });
 
 test("쓰기 백스톱: 래퍼의 updateIf와 putIfAbsent는 확인 전 쓰기를 보내지 않고 ClientUnverifiedError를 던진다(롤백 경로 포함)", async () => {
-  const s = setup(() => "none");
+  const s = setup(() => "not_started");
   await s.consumedExpired();
   const table = createTable({ client: retryingClient(s.fake), commands, tableName: TABLE });
   const calls = s.fake.client.calls.length;
@@ -232,7 +232,7 @@ test("재발급 미확정 구간: A의 CAS 뒤 재조회 전에 B가 레코드�
         return "in_progress"; // A의 재조회가 진행 중이면 A는 자기 티켓을 되돌린다
       })();
     }
-    return "none";
+    return "not_started";
   });
   const { oldHash } = await s.consumedExpired();
   const aResult = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
@@ -243,7 +243,7 @@ test("재발급 미확정 구간: A의 CAS 뒤 재조회 전에 B가 레코드�
 });
 
 test("회귀 없음: 재조회가 none으로 확정된 재발급 티켓은 이후 요청이 resume_signup으로 계속 받는다", async () => {
-  const s = setup((n) => (n === 2 ? "none" : "none"));
+  const s = setup((n) => (n === 2 ? "not_started" : "not_started"));
   await s.consumedExpired();
   const a = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
   assert.equal(a.ok, true);
@@ -253,7 +253,7 @@ test("회귀 없음: 재조회가 none으로 확정된 재발급 티켓은 이�
 });
 
 test("회귀 없음: 재발급 없이 정상 소비된 살아 있는 티켓은 Owner 복구에서도 resume_signup(issued:false)으로 성공한다", async () => {
-  const s = setup(() => "none");
+  const s = setup(() => "not_started");
   await apps0(s);
   const r = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
   assert.equal(r.ok, true);

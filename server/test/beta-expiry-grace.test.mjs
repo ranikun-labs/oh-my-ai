@@ -25,7 +25,7 @@ function setup(identityFor) {
   const invites = createInviteStore(opts);
   const accounts = new Map();
   const identityPort = identityFor ? identityFor(accounts) : {
-    async getSignupState(id) { return accounts.has(id) ? "completed" : "none"; },
+    async getSignupState(id) { return accounts.has(id) ? "completed" : "not_started"; },
     async findAccountByApplicationId(id) { return accounts.has(id) ? { accountId: accounts.get(id) } : null; },
   };
   const signup = createSignupStore({ ...opts, identityPort });

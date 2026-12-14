@@ -54,7 +54,7 @@ test("Identity 조회 인자에 이메일 원문이나 이메일 해시가 들�
   const identityPort = {
     async getSignupState(applicationId) {
       seen.push(applicationId);
-      return "none";
+      return "not_started";
     },
     async findAccountByApplicationId(applicationId) {
       seen.push(applicationId);

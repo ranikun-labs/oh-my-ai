@@ -231,7 +231,8 @@ export function createOperator({
       return { ok: false, reason: "identity_unavailable" };
     }
     if (state === "completed") return completeFromIdentity(app, readAccount, now, table);
-    if (state !== "none") return { ok: false, reason: `identity_${state}` };
+    // 재발급은 not_started일 때만 허용한다(D-6). none, in_progress, unknown은 거부한다.
+    if (state !== "not_started") return { ok: false, reason: `identity_${state}` };
 
     if (isLive(now(), app.signupTicketExpiresAt)) {
       return { ok: true, action: "resume_signup", issued: false, expiresAt: app.signupTicketExpiresAt };
@@ -276,7 +277,7 @@ export function createOperator({
       const rolledBack = await rollbackTicket(pk, app, ticket.tokenHash);
       return rolledBack ?? { ok: false, reason: "identity_unavailable" };
     }
-    if (after === "none") {
+    if (after === "not_started") {
       const c = await confirmOwnTicket(pk, ticket.tokenHash);
       if (c === "confirmed") return { ok: true, action: "resume_signup", issued: true, ticket: ticket.token, expiresAt };
       if (c === "not_applied") {
