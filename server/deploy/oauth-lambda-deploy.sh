@@ -20,7 +20,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-SERVER_DIR="$REPO_DIR/server"
 
 TAG_PROJECT="remote-harness-pilot"
 TAG_MANAGED="script"
@@ -48,7 +47,6 @@ ROLE=""
 ROLE_ARN=""
 LOG_GROUP=""
 DEPLOY_SHA=""
-WROTE_ANY=0
 CREATED_LIST=""
 OAUTH_TOKEN_TABLE="${OAUTH_TOKEN_TABLE:-}"
 OAUTH_ACCOUNT_STATUS_TABLE="${OAUTH_ACCOUNT_STATUS_TABLE:-}"
@@ -323,7 +321,6 @@ cmd_deploy_oauth() {
   preflight_oauth
   build_package
   smoke_check_oauth
-  WROTE_ANY=1
   ensure_log_group
   write_env_file
   if function_exists; then
