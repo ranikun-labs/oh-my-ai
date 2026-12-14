@@ -1245,7 +1245,9 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   const runnerDir = join(stateHome, "runner-results");
   mkdirSync(runnerDir, { recursive: true });
   const okResult = { status: "SUCCEEDED", threadId: "thr-1", turnId: "turn-1", processTreeExitConfirmed: true,
-    effective: { model: "prov-a-m1", effort: "high" } };
+    effective: { model: "prov-a-m1", effort: "high" },
+    reviewBinding: { repo: REPO, pr: PR, headSha: SHA, reviewerId: "reviewer-a" } };
+  const boundTo = { repo: REPO, pr: PR, sha: SHA, reviewer_id: "reviewer-a", thread_id: "thr-1", turn_id: "turn-1" };
   const runnerFile = (name, obj) => {
     const f = join(runnerDir, `${name}.json`);
     writeFileSync(f, typeof obj === "string" ? obj : JSON.stringify(obj));
@@ -1260,14 +1262,14 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   const okParsed = parseCliArgs(runnerArgs(okResult));
   assert.equal(okParsed.reviewer_effort_effective, "high");
   assert.equal(okParsed.effort_evidence, "runtime_observed");
-  assert.deepEqual(okParsed.codex_runner_binding, { thread_id: "thr-1", turn_id: "turn-1" });
+  assert.deepEqual(okParsed.codex_runner_binding, boundTo);
   clearReceipts();
   const okRec = runRecord(parseCliArgs(runnerArgs(okResult)), { env: privEnv });
   assert.equal(okRec.ok, true, okRec.message);
   const okFile = JSON.parse(readFileSync(okRec.file, "utf8"));
   assert.equal(okFile.reviewer_effort_effective, "high");
   assert.equal(okFile.effort_evidence, "runtime_observed");
-  assert.deepEqual(okFile.codex_runner_binding, { thread_id: "thr-1", turn_id: "turn-1" });
+  assert.deepEqual(okFile.codex_runner_binding, boundTo);
   assert.equal(okFile.reviewer_model, "prov-a-m1");
   assert.equal(okFile.head_sha, SHA);
   n++; console.log("ok - RPL-401: 성공한 Codex 실행 결과는 관측 강도(runtime_observed)와 threadId/turnId 를 영수증에 남긴다");
@@ -1281,6 +1283,13 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
     ["THREAD_ID_MISSING", { ...okResult, threadId: "" }],
     ["TURN_ID_MISSING", { ...okResult, turnId: undefined }],
     ["EFFECTIVE_MISSING", { ...okResult, effective: undefined }],
+    // 바인딩: 다른 PR 결과 재사용, 다른 HEAD, 다른 검수자, 바인딩 자체 누락·필드 누락은 모두 UNKNOWN 이다.
+    ["BINDING_MISMATCH", { ...okResult, reviewBinding: { ...okResult.reviewBinding, pr: PR + 1 } }],
+    ["BINDING_MISMATCH", { ...okResult, reviewBinding: { ...okResult.reviewBinding, headSha: OTHER } }],
+    ["BINDING_MISMATCH", { ...okResult, reviewBinding: { ...okResult.reviewBinding, reviewerId: "reviewer-z" } }],
+    ["BINDING_MISMATCH", { ...okResult, reviewBinding: { ...okResult.reviewBinding, repo: "ranikun-labs/other" } }],
+    ["BINDING_MISSING", { ...okResult, reviewBinding: undefined }],
+    ["BINDING_MISSING", { ...okResult, reviewBinding: { repo: REPO, pr: PR, reviewerId: "reviewer-a" } }],
   ];
   for (const [code, obj] of unknownCases) {
     const parsed = parseCliArgs(runnerArgs(obj));
@@ -1306,6 +1315,19 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   const noModel = cliCodex.filter((x, i) => !(x === "--reviewer-model" || cliCodex[i - 1] === "--reviewer-model"));
   assert.throws(() => parseCliArgs([...noModel, "--codex-runner-result", runnerFile("nomodel", okResult)]), /reviewer-model/);
   n++; console.log("ok - RPL-401: 파일 없음·JSON 오류·Claude 경로·옵션 충돌·model 누락은 사용법 오류로 거부된다");
+
+  // verify 단계: 저장된 바인딩이 영수증의 repo·pr·sha·reviewer_id 와 어긋나면 관측 강도를 인정하지 않는다.
+  clearReceipts();
+  putReceipt(codexGate({ reviewer_id: "reviewer-a", writer_id: "writer-b",
+    codex_runner_binding: { ...boundTo, sha: OTHER } }));
+  const badBind = verifyIn(privEnv);
+  assert.equal(badBind.ok, false, "바인딩 HEAD 가 영수증과 다르면 gate 검증은 거부되어야 한다");
+  assert.match(JSON.stringify(badBind), /EVIDENCE_INSUFFICIENT/);
+  clearReceipts();
+  putReceipt(codexGate({ reviewer_id: "reviewer-a", writer_id: "writer-b", codex_runner_binding: { ...boundTo } }));
+  assert.equal(verifyIn(privEnv).ok, true, "바인딩이 영수증과 같으면 관측 강도로 통과해야 한다(대조군)");
+  n++; console.log("ok - RPL-401: verify 는 저장된 바인딩이 영수증과 어긋나면 관측 강도를 인정하지 않고, 같으면 통과시킨다");
+  clearReceipts();
 
   // Claude 경로는 바뀌지 않는다: 러너 결과 옵션이 없으면 강도는 UNKNOWN·requested_only, binding 없음.
   const claudeOnly = parseCliArgs(["record", "--repo", REPO, "--pr", String(PR), "--sha", SHA, "--verdict", "MERGE_READY", "--grade", "gate",

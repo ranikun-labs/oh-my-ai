@@ -317,7 +317,9 @@ async function runCodex(input, deps, sandbox, report = {}, extraEnv = {}, hooks 
       effective: { model: effective.model, effort: effective.effort, sandbox: normalizeSandbox(effective.sandbox),
         cwd: effective.cwd, modelProvider: effective.modelProvider }, usage: safeUsage(events.usage),
       usageBasis: events.usageBasis, finalMessage, durationMs: now() - start,
-      processTreeExitConfirmed: execution.treeConfirmed, retryAllowed: outcome.status === "SUCCEEDED" };
+      processTreeExitConfirmed: execution.treeConfirmed, retryAllowed: outcome.status === "SUCCEEDED",
+      // RPL-401: 호출자가 준 검수 대상(repo·pr·headSha·reviewerId)을 그대로 돌려준다. 검증은 영수증 쪽이 한다.
+      ...(request.reviewBinding !== undefined ? { reviewBinding: request.reviewBinding } : {}) };
   } catch {
     // After dispatch we cannot prove the child is gone, so the Writer lease must stay held.
     if (dispatched) report.processTreeUnconfirmed = true;
