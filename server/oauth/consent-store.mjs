@@ -38,6 +38,9 @@ export const CONSENT_FRESHNESS_SECONDS = 70;
 // W_max: 신선도 검사(now0)부터 DynamoDB 커밋까지의 최대 지연(초).
 // 검증할 수 없는 전제 P1, ④a 활성화 차단 조건. 이 값이 안전 상한으로 확정된 것이 아니다.
 // 현재 1200초는 임시값이다(Lambda 최대 900초 + SDK 재시도 여유). 확정은 구현 PR의 근거와 Identity 계약에서 한다.
+// 이 값은 미증명 임시값이다. #100 공식은 W_max = W_write + ε_ttl + m이다.
+// #100 반례: W_write가 1200초이면 W_max ≥ 1210 + m이어야 한다. 현재 값은 그 조건을 보장하지 않는다.
+// P1 증명 전에는 해제(disconnect) 활성화를 금지한다.
 export const W_MAX_SECONDS = 1200;
 // 해제 ttl 하한 = 해제 시각 + 80초 + W_max(계약 (h) :floor). 기존 레코드의 ttl은 이 값까지만 늘어난다.
 export const DISCONNECT_FLOOR_OFFSET_SECONDS = 80 + W_MAX_SECONDS;
