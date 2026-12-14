@@ -14,7 +14,7 @@
 import crypto from "node:crypto";
 import {
   APPLICATION_STATUS, BetaInputError, SIGNUP_STATE, SIGNUP_TICKET_TTL_SECONDS, applicationPk, createTable,
-  lookupAccount, markSignedUp, nowSeconds, normalizeEmail, signupTicketPk, tokenLookupPk,
+  lookupAccount, lookupSignupState, markSignedUp, nowSeconds, normalizeEmail, signupTicketPk, tokenLookupPk,
 } from "./common.mjs";
 import { INVITE_TTL_SECONDS, issueInviteToken } from "./invite-token.mjs";
 
@@ -93,9 +93,15 @@ export function createOperator({
   }
 
   /**
-   * 가입 티켓 복구. 계정이 있으면 signed_up으로 정리하고 login을 돌려준다.
-   * 계정이 없고 현재 티켓이 아직 유효하면 새로 내지 않는다(issued: false, 멱등).
-   * 계정이 없고 티켓이 만료됐을 때만 새 티켓 1개를 낸다. 동시에 두 번 와도 조건부 갱신 한 번만 낸다.
+   * 가입 티켓 복구. Identity 확정 상태를 기준으로 판정한다. 결과 action:
+   *   - login: Identity가 계정 생성을 확정(completed)했다. 신청을 signed_up으로 정리한다(만료와 무관, 새 계정·권한 없음).
+   *   - resume_signup(issued: false): 확정 계정 없음(none)이고 현재 티켓이 아직 유효하다. 새로 내지 않는다(멱등).
+   *   - resume_signup(issued: true): 확정 계정 없음(none)이고 티켓이 만료됐다. 새 티켓 1개를 낸다.
+   * 거부(fail-closed, 상태 무변경): Identity 조회 실패, in_progress, unknown, 증거 부족.
+   *
+   * 원자성 한계(알려진 한계, Identity 측 멱등 필요): 이 모듈은 "조회 none → 새 티켓 기록 → 재조회 none"으로 판정한다.
+   * 재조회 뒤에 Identity가 계정 생성을 시작하는 시점은 막을 수 없다. 이 경우는 재조회 결과로 되돌리거나(in_progress 등) 완료 경로로 정리한다.
+   * 완전한 막음은 Identity 쪽이 applicationId 기준 가입을 멱등으로 처리하고 결합을 유일하게 만들 때만 가능하다(연결 PR 항목).
    */
   async function recoverSignupTicket(ctx, { email }) {
     assertOwner(ctx);
@@ -107,22 +113,23 @@ export function createOperator({
     if (app.signupState === SIGNUP_STATE.SIGNED_UP) return { ok: true, action: "login", issued: false };
     if (app.signupState !== SIGNUP_STATE.PENDING) return { ok: false, reason: "not_pending" };
 
-    let accountId;
+    const readState = async () => lookupSignupState(identityPort, app.applicationId);
+    const readAccount = async () => lookupAccount(identityPort, app.applicationId);
+
+    let state;
     try {
-      accountId = await lookupAccount(identityPort, app.applicationId);
+      state = await readState();
     } catch {
       return { ok: false, reason: "identity_unavailable" };
     }
-    if (accountId) {
-      const marked = await markSignedUp(table, app, accountId, now);
-      return marked.signedUp
-        ? { ok: true, action: "login", issued: false }
-        : { ok: false, reason: "state_changed" };
-    }
+    if (state === "completed") return completeFromIdentity(app, readAccount, now, table);
+    if (state !== "none") return { ok: false, reason: `identity_${state}` };
+
     if (now() < app.signupTicketExpiresAt) {
       return { ok: true, action: "resume_signup", issued: false, expiresAt: app.signupTicketExpiresAt };
     }
 
+    // 만료된 티켓: 새 티켓을 기록한 뒤 Identity 상태를 다시 읽는다. 그 사이 계정이 생겼으면 새 티켓을 되돌린다.
     const ticket = issueInviteToken(tokenOptions);
     const ts = now();
     const expiresAt = ts + signupTtlSeconds;
@@ -142,11 +149,51 @@ export function createOperator({
       },
       values: { ":pending": SIGNUP_STATE.PENDING, ":old": app.signupTicketHash, ":h": ticket.tokenHash, ":exp": expiresAt, ":ts": ts },
     });
-    if (swapped) return { ok: true, action: "resume_signup", issued: true, ticket: ticket.token, expiresAt };
-    // 진 쪽: 다른 복구나 완료가 먼저 끝났다. 현재 상태를 그대로 알려준다.
-    const after = await table.get(pk);
-    if (after?.signupState === SIGNUP_STATE.SIGNED_UP) return { ok: true, action: "login", issued: false };
-    return { ok: true, action: "resume_signup", issued: false, reason: "already_recovered" };
+    if (!swapped) {
+      // 진 쪽: 다른 복구나 완료가 먼저 끝났다. 현재 상태를 그대로 알려준다.
+      const after = await table.get(pk);
+      if (after?.signupState === SIGNUP_STATE.SIGNED_UP) return { ok: true, action: "login", issued: false };
+      return { ok: true, action: "resume_signup", issued: false, reason: "already_recovered" };
+    }
+
+    let after;
+    try {
+      after = await readState();
+    } catch {
+      await revertTicket(pk, ticket.tokenHash, app.signupTicketHash);
+      return { ok: false, reason: "identity_unavailable" };
+    }
+    if (after === "none") return { ok: true, action: "resume_signup", issued: true, ticket: ticket.token, expiresAt };
+    if (after === "completed") return completeFromIdentity(app, readAccount, now, table);
+    await revertTicket(pk, ticket.tokenHash, app.signupTicketHash);
+    return { ok: false, reason: `identity_${after}` };
+  }
+
+  // 새 티켓 해시를 이전 해시로 되돌린다(재조회에서 계정 생성 진행이 보였을 때). 이전 티켓은 이미 만료 상태다.
+  async function revertTicket(pk, newHash, oldHash) {
+    await table.updateIf({
+      pk,
+      condition: "#signupTicketHash = :new AND #signupState = :pending",
+      update: "SET #signupTicketHash = :old, #updatedAt = :ts",
+      names: { "#signupTicketHash": "signupTicketHash", "#signupState": "signupState", "#updatedAt": "updatedAt" },
+      values: { ":new": newHash, ":old": oldHash, ":pending": SIGNUP_STATE.PENDING, ":ts": now() },
+    });
+  }
+
+  // Identity가 완료를 확정한 경우의 복구 경로: 계정 ID를 받아 상태만 signed_up으로 정리한다(만료 검사 없음, 새 계정·권한 없음).
+  async function completeFromIdentity(app, readAccount, clock, tbl) {
+    let accountId;
+    try {
+      accountId = await readAccount();
+    } catch {
+      return { ok: false, reason: "identity_unavailable" };
+    }
+    if (!accountId) return { ok: false, reason: "evidence_missing" };
+    // 새 티켓을 기록한 뒤에 호출될 수 있으므로 현재 레코드를 다시 읽어 해시 조건을 맞춘다.
+    const current = await tbl.get(app.pk);
+    if (!current) return { ok: false, reason: "not_found" };
+    const marked = await markSignedUp(tbl, current, accountId, clock, { requireLiveTicket: false });
+    return marked.signedUp ? { ok: true, action: "login", issued: false } : { ok: false, reason: "state_changed" };
   }
 
   return { reissueInvite, recoverSignupTicket };

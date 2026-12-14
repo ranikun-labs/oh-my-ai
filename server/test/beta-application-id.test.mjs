@@ -3,6 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createFakeDynamo, commands } from "./oauth/fake-dynamo.mjs";
+import { installNumericConditions } from "./beta-numeric-conditions.test.mjs";
 import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createSignupStore } from "../beta/signup-store.mjs";
@@ -13,6 +14,7 @@ const EMAIL = "Same.Person@Example.com";
 
 function freshStore() {
   const fake = createFakeDynamo();
+  installNumericConditions(fake);
   const opts = { client: fake.client, commands, tableName: TABLE, now: () => 1_000_000 };
   return { fake, opts, apps: createApplicationStore(opts) };
 }
@@ -50,6 +52,10 @@ test("Identity 조회 인자에 이메일 원문이나 이메일 해시가 들�
 
   const seen = [];
   const identityPort = {
+    async getSignupState(applicationId) {
+      seen.push(applicationId);
+      return "none";
+    },
     async findAccountByApplicationId(applicationId) {
       seen.push(applicationId);
       return null;

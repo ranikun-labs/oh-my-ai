@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createFakeDynamo, commands } from "./oauth/fake-dynamo.mjs";
+import { installNumericConditions } from "./beta-numeric-conditions.test.mjs";
 import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createSignupStore } from "../beta/signup-store.mjs";
@@ -14,6 +15,7 @@ const EMAIL = "signup-user@example.com";
 
 function setup() {
   const fake = createFakeDynamo();
+  installNumericConditions(fake);
   let t = 1_000_000;
   const opts = { client: fake.client, commands, tableName: TABLE, now: () => t };
   const apps = createApplicationStore(opts);
@@ -24,6 +26,10 @@ function setup() {
     calls: [],
     fail: false,
     malformed: false,
+    async getSignupState(applicationId) {
+      if (this.fail) throw new Error("identity unavailable");
+      return accounts.has(applicationId) ? "completed" : "none";
+    },
     async findAccountByApplicationId(applicationId) {
       this.calls.push(applicationId);
       if (this.fail) throw new Error("identity unavailable");

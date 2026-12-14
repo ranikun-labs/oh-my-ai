@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createFakeDynamo, commands } from "./oauth/fake-dynamo.mjs";
+import { installNumericConditions } from "./beta-numeric-conditions.test.mjs";
 import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createInviteSender, SendRejectedError } from "../beta/invite-send.mjs";
@@ -11,6 +12,7 @@ const EMAIL = "send-test@example.com";
 
 function setup({ approve = true, senderImpl } = {}) {
   const fake = createFakeDynamo();
+  installNumericConditions(fake);
   let t = 1_000_000;
   const opts = { client: fake.client, commands, tableName: TABLE, now: () => t };
   const apps = createApplicationStore(opts);

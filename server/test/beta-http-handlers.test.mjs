@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFakeDynamo, commands } from "./oauth/fake-dynamo.mjs";
+import { installNumericConditions } from "./beta-numeric-conditions.test.mjs";
 import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createBetaHttpHandlers, SIGNUP_COOKIE } from "../beta/http-handlers.mjs";
@@ -15,6 +16,7 @@ const EMAIL = "http-user@example.com";
 
 function setup({ flagOn = true, counting = false } = {}) {
   const fake = createFakeDynamo();
+  installNumericConditions(fake);
   let t = 1_000_000;
   const opts = { client: fake.client, commands, tableName: TABLE, now: () => t };
   const applicationStore = createApplicationStore(opts);
@@ -39,11 +41,8 @@ const postEvent = (path, body, headers = {}) => ({
   body: typeof body === "string" ? body : JSON.stringify(body),
   isBase64Encoded: false,
 });
-const getEvent = (token, headers = {}) => ({
-  requestContext: { http: { method: "GET", path: "/beta/invite" } },
-  headers: { ...headers },
-  queryStringParameters: token === undefined ? {} : { token },
-});
+// 확인은 POST 본문으로 토큰을 받는다(URL 쿼리에는 받지 않는다).
+const inspectEvent = (token, headers = {}) => postEvent("/beta/invite", token === undefined ? {} : { token }, headers);
 
 async function readyToken(s, email = EMAIL) {
   await s.applicationStore.submitApplication({ email, name: "테스트 사용자" });
@@ -80,7 +79,7 @@ test("스위치가 OFF이면 세 핸들러 모두 404이고 저장소를 호출�
   const before = s.dumpText();
   const results = [
     await s.handlers.handleApply(postEvent("/beta/apply", { email: "x@example.com", name: "x" })),
-    await s.handlers.handleInspect(getEvent(token)),
+    await s.handlers.handleInspect(inspectEvent(token)),
     await s.handlers.handleAccept(postEvent("/beta/invite/accept", { token })),
   ];
   for (const r of results) assert.equal(r.statusCode, 404);
@@ -90,6 +89,7 @@ test("스위치가 OFF이면 세 핸들러 모두 404이고 저장소를 호출�
 
 test("스위치 값이 true가 아니면(문자열 'on' 등) OFF로 본다", async () => {
   const fake = createFakeDynamo();
+  installNumericConditions(fake);
   const opts = { client: fake.client, commands, tableName: TABLE, now: () => 1 };
   const h = createBetaHttpHandlers({
     stores: { applicationStore: createApplicationStore(opts), inviteStore: createInviteStore(opts) },
@@ -106,7 +106,7 @@ test("모든 응답에 Cache-Control: no-store와 Referrer-Policy: no-referrer�
   const token = await readyToken(s);
   const responses = [
     await s.handlers.handleApply(postEvent("/beta/apply", { email: EMAIL, name: "n" })),
-    await s.handlers.handleInspect(getEvent(token)),
+    await s.handlers.handleInspect(inspectEvent(token)),
     await s.handlers.handleAccept(postEvent("/beta/invite/accept", { token })),
     await s.handlers.handleApply(postEvent("/beta/apply", { email: EMAIL, name: "n" }, { origin: "https://evil.invalid" })),
     await s.handlers.handleAccept(postEvent("/beta/invite/accept", "not json")),
@@ -116,7 +116,7 @@ test("모든 응답에 Cache-Control: no-store와 Referrer-Policy: no-referrer�
     assert.equal(r.headers["Referrer-Policy"], "no-referrer");
   }
   const off = setup({ flagOn: false });
-  const r404 = await off.handlers.handleInspect(getEvent("x"));
+  const r404 = await off.handlers.handleInspect(inspectEvent("x"));
   assert.equal(r404.headers["Cache-Control"], "no-store");
   assert.equal(r404.headers["Referrer-Policy"], "no-referrer");
 });
@@ -173,15 +173,39 @@ test("POST 요청은 허용 Origin 밖이면 403이고 저장소를 호출하지
   assert.equal(s.calls.apply, 0);
 });
 
-// --- 초대 확인(GET) ---
+// --- 초대 확인(POST) ---
 
-test("GET 확인은 상태를 바꾸지 않는다", async () => {
+test("확인 토큰이 URL 쿼리로 오면 읽지 않고 400이며 저장소를 호출하지 않는다", async () => {
+  const s = setup({ counting: true });
+  const token = await readyToken(s);
+  const r = await s.handlers.handleInspect({
+    requestContext: { http: { method: "POST", path: "/beta/invite" } },
+    headers: { "content-type": "application/json", origin: ORIGIN },
+    queryStringParameters: { token },
+    body: JSON.stringify({}),
+    isBase64Encoded: false,
+  });
+  assert.equal(r.statusCode, 400);
+  assert.equal(r.body.includes(token), false);
+  assert.equal(s.calls.inspect, 0);
+});
+
+test("확인 요청은 GET이면 405이고 허용 Origin 밖이면 403이다", async () => {
+  const s = setup();
+  const token = await readyToken(s);
+  const get = await s.handlers.handleInspect({ requestContext: { http: { method: "GET", path: "/beta/invite" } }, headers: { origin: ORIGIN }, queryStringParameters: {} });
+  assert.equal(get.statusCode, 405);
+  const evil = await s.handlers.handleInspect(inspectEvent(token, { origin: "https://evil.invalid" }));
+  assert.equal(evil.statusCode, 403);
+});
+
+test("확인(POST)은 상태를 바꾸지 않는다", async () => {
   const s = setup();
   const token = await readyToken(s);
   const before = s.dumpText();
   const callsBefore = s.fake.client.calls.length;
   for (let i = 0; i < 3; i += 1) {
-    const r = await s.handlers.handleInspect(getEvent(token));
+    const r = await s.handlers.handleInspect(inspectEvent(token));
     assert.equal(r.body, '{"valid":true}');
   }
   const writes = s.fake.client.calls.slice(callsBefore).filter((n) => n !== "GetCommand");
@@ -189,32 +213,32 @@ test("GET 확인은 상태를 바꾸지 않는다", async () => {
   assert.equal(s.dumpText(), before);
 });
 
-test("초대 확인의 무효 사유(invalid, consumed, expired, not_approved, 형식 오류)는 하나의 응답으로 합쳐진다", async () => {
+test("초대 확인(POST)의 무효 사유(invalid, consumed, expired, not_approved, 형식 오류)는 하나의 응답으로 합쳐진다", async () => {
   const s = setup();
   const token = await readyToken(s);
   const reasons = [];
-  reasons.push(await s.handlers.handleInspect(getEvent("A".repeat(43)))); // invalid
-  reasons.push(await s.handlers.handleInspect(getEvent("short"))); // 형식 오류
-  reasons.push(await s.handlers.handleInspect(getEvent())); // 토큰 없음
+  reasons.push(await s.handlers.handleInspect(inspectEvent("A".repeat(43)))); // invalid
+  reasons.push(await s.handlers.handleInspect(inspectEvent("short"))); // 형식 오류
+  reasons.push(await s.handlers.handleInspect(inspectEvent())); // 토큰 없음
   await s.inviteStore.consumeInvite({ token });
-  reasons.push(await s.handlers.handleInspect(getEvent(token))); // consumed
+  reasons.push(await s.handlers.handleInspect(inspectEvent(token))); // consumed
   await s.applicationStore.submitApplication({ email: "pend@example.com", name: "p" });
   const pendingIssue = await s.inviteStore.issueInvite({ email: "pend@example.com" }); // not_approved (issue 실패라 토큰 없음)
   assert.equal(pendingIssue.ok, false);
   const exp = await readyToken(s, "exp@example.com");
   s.setTime(s.now() + 72 * 3600);
-  reasons.push(await s.handlers.handleInspect(getEvent(exp))); // expired
+  reasons.push(await s.handlers.handleInspect(inspectEvent(exp))); // expired
   const bodies = new Set(reasons.map((r) => r.body));
   assert.deepEqual([...bodies], ['{"valid":false}']);
   for (const r of reasons) assert.equal(r.statusCode, 200);
 });
 
-test("GET 토큰은 쿼리로만 받고, 본문·로그·오류 응답에 토큰 원문이 나오지 않는다", async () => {
+test("확인 토큰은 본문으로만 받고, 로그·오류 응답·저장에 토큰 원문이 나오지 않는다", async () => {
   const s = setup();
   const token = await readyToken(s);
   const { result, text } = await captureOutput(async () => {
-    const ok = await s.handlers.handleInspect(getEvent(token));
-    const bad = await s.handlers.handleInspect(getEvent("Z".repeat(43)));
+    const ok = await s.handlers.handleInspect(inspectEvent(token));
+    const bad = await s.handlers.handleInspect(inspectEvent("Z".repeat(43)));
     return [ok, bad];
   });
   for (const r of result) assert.equal(JSON.stringify(r).includes(token), false, "응답에 원문 없음");

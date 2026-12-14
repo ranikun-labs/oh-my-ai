@@ -50,3 +50,13 @@ test("발급 함수의 반환 객체는 원문(token)과 해시(tokenHash) 두 �
   // 함수는 저장소를 건드리지 않는다. 저장 쪽에는 해시만 넘어가는 구조를 고정한다.
   assert.deepEqual(Object.keys(result).sort(), ["token", "tokenHash"]);
 });
+
+test("초대 링크는 /invite#t=<token> 형식이며 토큰은 조각(fragment)에만 놓인다", async () => {
+  const { buildInviteLinkPath, INVITE_LINK_PATH } = await import("../beta/invite-token.mjs");
+  const { token } = issueInviteToken();
+  const link = buildInviteLinkPath(token);
+  assert.equal(INVITE_LINK_PATH, "/invite");
+  assert.equal(link, `/invite#t=${token}`);
+  assert.equal(link.split("#")[0], "/invite", "경로와 쿼리에는 토큰이 없다");
+  assert.throws(() => buildInviteLinkPath("short"), /형식/);
+});
