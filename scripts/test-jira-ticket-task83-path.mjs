@@ -8,6 +8,7 @@ import path from "node:path";
 import {
   CONTRACT_FIELDS, beginJiraTicketCreateWorkflow, runJiraTicketCreateWorkflow, task83EffectiveError,
 } from "./lib/jira-ticket-create-workflow.mjs";
+import { handleJiraTicketRuntimeInput } from "./lib/jira-ticket-runtime-entry.mjs";
 
 // 두 원장 모두 테스트 전용 임시 디렉터리를 쓴다(사용자 state에 기록하지 않음).
 process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "jira-preview-ledger-"));
@@ -74,7 +75,12 @@ assert.match(task83EffectiveError({ status: "PROPOSED", effective_from: null }),
 assert.match(task83EffectiveError({ status: "EFFECTIVE", effective_from: null }), /effective_from/);
 assert.match(task83EffectiveError({ status: "EFFECTIVE", effective_from: "2999-01-01T00:00:00Z" }), /effective_from/);
 assert.match(task83EffectiveError(null), /발효 상태 없음/);
-assert.equal(task83EffectiveError({ status: "EFFECTIVE", effective_from: "2026-10-15T15:03:00+09:00" }), null);
+const SOURCE_REF = { docs_main_sha: "b3a84d9", path: "docs/governance/jira-field-taxonomy.md" };
+assert.equal(task83EffectiveError({ status: "EFFECTIVE", effective_from: "2026-10-15T15:03:00+09:00", source_ref: SOURCE_REF }), null);
+// source_ref가 없으면 발효 근거를 추적할 수 없으므로 차단한다.
+assert.match(task83EffectiveError({ status: "EFFECTIVE", effective_from: "2026-10-15T15:03:00+09:00" }), /source_ref/);
+// "수락됨"·accepted는 EFFECTIVE가 아니다(매핑은 런타임이 docs main의 effective_from으로 한다).
+assert.match(task83EffectiveError({ status: "ACCEPTED", effective_from: "2026-10-15T15:03:00+09:00", source_ref: SOURCE_REF }), /미발효/);
 console.log("PASS: effective-gate-pure-decision");
 
 // 2) 발효 전 차단: 검색·Create 모두 0회, 기존 경로로 돌아가지 않는다.
@@ -193,6 +199,120 @@ assertBlockedBeforeSearch("non-task-type-with-task83-blocked",
   assert.equal(calls.create, 1);
   assert.ok(!("fields" in calls.createRequests[0]), "no task_83 means no Target fields in the Create request");
   console.log("PASS: task-without-task83-unchanged-legacy-request");
+}
+
+// 11) 실제 CLI 진입점(handleJiraTicketRuntimeInput)을 이벤트 단계마다 JSON 경계를 거쳐 밟는다.
+// 상태는 매 단계 JSON 왕복으로 넘긴다(런타임이 상태를 저장·복원하는 것과 같다).
+const wire = (s) => JSON.parse(JSON.stringify(s));
+function runtimeStep(event) {
+  return handleJiraTicketRuntimeInput(event);
+}
+function walkToCreate(metadata) {
+  const start = runtimeStep({ event: "start", runtime: "codex", contract, metadata, capabilities: CAPS, runtime_evidence: SITE });
+  assert.equal(start.required_action?.type, "jira.search_required");
+  const searched = runtimeStep({ event: "search_result", state: wire(start.state), result: { tool_call_count: 1, status: "none" } });
+  assert.equal(searched.required_action?.type, "preview_required");
+  const approved = runtimeStep({ event: "approval", state: wire(searched.state), approval: { status: "approved", preview_id: searched.state.preview_id } });
+  assert.equal(approved.required_action?.type, "jira.create_required");
+  return approved;
+}
+
+{
+  // 정상 경로: start → search → approval → create → read 를 CLI 진입점으로 끝까지 밟는다.
+  const approved = walkToCreate(build());
+  const created = runtimeStep({ event: "create_result", state: wire(approved.state),
+    result: { tool_call_count: 1, ...fixture.create_ok, summary: contract.Summary } });
+  assert.equal(created.required_action?.type, "jira.read_required");
+  const read = runtimeStep({ event: "read_result", state: wire(created.state), result: { tool_call_count: 1, ...fixture.read_ok } });
+  assert.equal(read.report.verification_status, "verified", "CLI read_result must verify §8.3 Task, not quarantine");
+  assert.equal(read.report.mutation_status, "applied");
+  assert.equal(read.report.task_83_status, "created_and_read_back");
+  assert.equal(read.report.actual_issue_key, "RPL-901");
+  console.log("PASS: cli-task83-happy-path-start-to-read-verified");
+}
+{
+  // 저장값 불일치: CLI read_result에서 격리되고 자동 재시도·Legacy 대체가 없다.
+  const approved = walkToCreate(build());
+  const created = runtimeStep({ event: "create_result", state: wire(approved.state),
+    result: { tool_call_count: 1, ...fixture.create_ok, summary: contract.Summary } });
+  const read = runtimeStep({ event: "read_result", state: wire(created.state), result: { tool_call_count: 1,
+    key: "RPL-901", issue_type_id: "10010", fields: { customfield_10108: { id: "99999" },
+      customfield_10109: { id: "10101" }, customfield_10110: [{ id: "20001" }] } } });
+  assert.equal(read.report.task_83_status, "quarantined");
+  assert.equal(read.report.mutation_status, "possibly_applied");
+  assert.equal(read.report.automatic_retry, false);
+  assert.match(read.report.allowed_next_step, /Legacy 대체 없음/);
+  console.log("PASS: cli-task83-stored-option-mismatch-quarantined");
+}
+
+// 12) MINOR-3: 승인 직전에 metadata가 바뀌면 승인 Preview가 무효가 되어 Create가 나가지 않는다.
+{
+  const approvedStep = walkToCreate(build());
+  // walkToCreate는 승인까지 한다. 승인 전 단계에서 바뀐 경우를 보려고 search 결과까지만 다시 만든다.
+  const metadata = build();
+  const start = runtimeStep({ event: "start", runtime: "codex", contract, metadata, capabilities: CAPS, runtime_evidence: SITE });
+  const searched = runtimeStep({ event: "search_result", state: wire(start.state), result: { tool_call_count: 1, status: "none" } });
+  const changed = wire(searched.state);
+  changed.metadata.task_83.selection.concerns = [];
+  const approval = runtimeStep({ event: "approval", state: changed, approval: { status: "approved", preview_id: searched.state.preview_id } });
+  assert.equal(approval.required_action, null, "changed metadata must not emit Create");
+  assert.equal(approval.report.approval_status, "stale_or_missing");
+  assert.equal(approval.report.create_call_count, 0);
+  assert.ok(approvedStep);
+  console.log("PASS: metadata-changed-after-preview-blocks-create");
+}
+
+// 13) MINOR-3: 원장 쓰기 실패(ledger_error)는 Create를 허가하지 않는다(fail-closed).
+{
+  const blockedFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "task83-bad-ledger-")), "not-a-dir");
+  fs.writeFileSync(blockedFile, "x");
+  const previous = process.env.OH_MY_AI_JIRA_TASK83_LEDGER_DIR;
+  process.env.OH_MY_AI_JIRA_TASK83_LEDGER_DIR = path.join(blockedFile, "child");
+  try {
+    const calls = counters();
+    const report = await runJiraTicketCreateWorkflow({ adapter: adapterFor(calls), contract, metadata: build(), approval: APPROVED });
+    assert.equal(calls.create, 0, "ledger_error must not allow Create");
+    assert.equal(report.approval_status, "blocked");
+    assert.match(report.allowed_next_step, /fail-closed/);
+  } finally {
+    process.env.OH_MY_AI_JIRA_TASK83_LEDGER_DIR = previous;
+  }
+  console.log("PASS: ledger-error-blocks-create-fail-closed");
+}
+
+// 14) MINOR-3: G3 Target 설정과 §8.3을 함께 쓰면 검색 전에 차단한다.
+{
+  const metadata = build(() => {}, { target_create: { mode: "single_supervised" } });
+  const calls = counters();
+  const report = await runJiraTicketCreateWorkflow({ adapter: adapterFor(calls), contract, metadata, approval: APPROVED });
+  assert.equal(calls.search, 0);
+  assert.equal(calls.create, 0);
+  assert.equal(report.approval_status, "blocked");
+  console.log("PASS: g3-and-task83-together-blocked-before-search");
+}
+
+// 15) MINOR-3: Create 결과가 늦게 도착(이미 Issue가 기록된 뒤)하면 격리하고 기록된 키를 유지한다.
+{
+  const approved = walkToCreate(build());
+  const created = runtimeStep({ event: "create_result", state: wire(approved.state),
+    result: { tool_call_count: 1, ...fixture.create_ok, summary: contract.Summary } });
+  const late = runtimeStep({ event: "create_result", state: wire(created.state),
+    result: { tool_call_count: 1, kind: "created", key: "RPL-777", url: "https://jira.example/browse/RPL-777", project: "RPL", summary: contract.Summary } });
+  assert.equal(late.report.task_83_status, "quarantined");
+  assert.equal(late.report.actual_issue_key, "RPL-901", "recorded Issue key must be kept");
+  assert.equal(late.report.automatic_retry, false);
+  console.log("PASS: late-create-result-quarantined-recorded-key-kept");
+}
+
+// 16) MINOR-3: workflow 단위에서 미래 effective_from은 검색 전에 차단한다.
+{
+  const calls = counters();
+  const metadata = build((t) => { t.effective = { ...t.effective, effective_from: "2999-01-01T00:00:00+09:00" }; });
+  const report = await runJiraTicketCreateWorkflow({ adapter: adapterFor(calls), contract, metadata, approval: APPROVED });
+  assert.equal(calls.search, 0); assert.equal(calls.create, 0);
+  assert.equal(report.approval_status, "blocked");
+  assert.match(report.allowed_next_step, /effective_from/);
+  console.log("PASS: future-effective-from-blocked-at-workflow");
 }
 
 console.log("jira-ticket §8.3 Task path offline fixtures passed");

@@ -128,6 +128,10 @@ export function task83EffectiveError(effective, now = Date.now()) {
   if (effective.status !== "EFFECTIVE") return `§8.3 미발효(status: ${String(effective.status ?? "null")}) — 차단, 기존 §8.0·§8.1 동작 유지`;
   const from = typeof effective.effective_from === "string" ? Date.parse(effective.effective_from) : Number.NaN;
   if (!Number.isFinite(from) || from > now) return "§8.3 effective_from 없음 또는 미래 — 차단";
+  // 발효 근거는 docs main 커밋 SHA와 파일 경로로 추적한다. 없으면 근거를 확인할 수 없으므로 차단한다.
+  const ref = effective.source_ref;
+  if (!ref || typeof ref !== "object" || !/^[0-9a-f]{7,40}$/.test(ref.docs_main_sha ?? "") || !normalizedText(ref.path))
+    return "§8.3 발효 source_ref(docs main SHA·파일 경로) 없음 — 차단";
   return null;
 }
 
@@ -890,6 +894,9 @@ export function applyJiraIntentResult(state, result) {
 
 /** Compare the actual Jira GET with the exact approved option snapshot. */
 export function applyJiraReadResult(state, result) {
+  // §8.3 상태는 target_mode가 아니므로 이 분기가 없으면 CLI read_result가 정상 Task를 격리한다.
+  // 단일 분기점: runner와 CLI(handleJiraTicketRuntimeInput)가 모두 이 함수를 거친다.
+  if (state.task83_mode === true) return applyTask83ReadResult(state, result);
   if (!state.target_mode || state.stage !== "await_read" || !state.created_issue?.key
     || approvedTargetSnapshotError(state))
     return targetQuarantine(state, "Unexpected or incomplete post-Create read or Preview mismatch");
@@ -967,7 +974,7 @@ export async function runJiraTicketCreateWorkflow({ adapter, contract, metadata,
   if (step.required_action?.type === "jira.read_required") {
     let read;
     try { read = await adapter.read(step.required_action.request); } catch { read = null; }
-    step = step.state.task83_mode === true ? applyTask83ReadResult(step.state, read) : applyJiraReadResult(step.state, read);
+    step = applyJiraReadResult(step.state, read);
   }
   if (step.required_action?.type === "jira.origin_persist_required") {
     let origin;
