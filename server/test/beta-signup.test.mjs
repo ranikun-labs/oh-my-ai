@@ -5,6 +5,7 @@ import { createFakeDynamo, commands } from "./oauth/fake-dynamo.mjs";
 import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createSignupStore } from "../beta/signup-store.mjs";
+import { createOperator, createOwnerContext } from "../beta/operator.mjs";
 import { BetaInputError, SIGNUP_TICKET_TTL_SECONDS } from "../beta/common.mjs";
 import { hashInviteToken } from "../beta/invite-token.mjs";
 
@@ -31,6 +32,8 @@ function setup() {
     },
   };
   const signup = createSignupStore({ ...opts, identityPort });
+  const operator = createOperator({ ...opts, identityPort });
+  const owner = createOwnerContext({ approvalRef: "RPL-464-signup-owner" });
   const dumpText = () => JSON.stringify(fake.dump());
   const ctx = { applicationId: undefined }; // 신청 ID는 신청 시 랜덤으로 만들어지므로 consumed()에서 채운다.
 
@@ -46,7 +49,7 @@ function setup() {
   }
 
   return {
-    fake, identityPort, signup, invites, accounts, dumpText, consumed,
+    fake, identityPort, signup, invites, operator, owner, accounts, dumpText, consumed,
     get applicationId() { return ctx.applicationId; },
     setTime: (v) => { t = v; },
     now: () => t,
@@ -78,7 +81,7 @@ test("소비된 신청에 대한 재발급 거부: 가입 티켓이 발급된 �
   const s = setup();
   await s.consumed();
   const before = s.dumpText();
-  const re = await s.invites.reissueInvite({ email: EMAIL, ownerApproved: true });
+  const re = await s.operator.reissueInvite(s.owner, { email: EMAIL });
   assert.deepEqual(re, { ok: false, reason: "already_consumed" });
   assert.equal(s.dumpText(), before, "거부 시 상태가 바뀌지 않는다");
 });
@@ -133,9 +136,9 @@ test("티켓 만료 후 Owner 복구, 그리고 복구 멱등: 자동 발급은 
   // 자동 발급 경로는 없다: 완료 시도도 만료로 거부된다.
   assert.deepEqual(await s.signup.completeSignup({ ticket }), { ok: false, reason: "ticket_expired" });
 
-  await assert.rejects(s.signup.recoverSignupTicket({ email: EMAIL }), BetaInputError, "Owner 플래그 없으면 던진다");
+  await assert.rejects(s.operator.recoverSignupTicket(undefined, { email: EMAIL }), BetaInputError, "Owner 플래그 없으면 던진다");
 
-  const first = await s.signup.recoverSignupTicket({ email: EMAIL, ownerApproved: true });
+  const first = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
   assert.equal(first.ok, true);
   assert.equal(first.issued, true);
   assert.equal(first.action, "resume_signup");
@@ -148,7 +151,7 @@ test("티켓 만료 후 Owner 복구, 그리고 복구 멱등: 자동 발급은 
 
   // 같은 복구 요청을 반복하면 새 티켓을 더 내지 않는다.
   const beforeRepeat = s.dumpText();
-  const repeat = await s.signup.recoverSignupTicket({ email: EMAIL, ownerApproved: true });
+  const repeat = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
   assert.equal(repeat.issued, false);
   assert.equal(repeat.action, "resume_signup");
   assert.equal(s.dumpText(), beforeRepeat, "반복 복구는 저장 상태를 바꾸지 않는다");
@@ -165,7 +168,7 @@ test("identityPort 조회가 실패하면 fail-closed로 처리하고 상태를 
   assert.deepEqual(await s.signup.resolveSignupState({ ticket }), { action: "unavailable" });
   assert.deepEqual(await s.signup.completeSignup({ ticket }), { ok: false, reason: "identity_unavailable" });
   assert.deepEqual(
-    await s.signup.recoverSignupTicket({ email: EMAIL, ownerApproved: true }),
+    await s.operator.recoverSignupTicket(s.owner, { email: EMAIL }),
     { ok: false, reason: "identity_unavailable" },
   );
   assert.equal(s.dumpText(), before, "실패 경로 어디서도 저장 상태가 바뀌지 않는다");
@@ -200,7 +203,7 @@ test("티켓 원문은 저장 덤프·로그·표준출력 어디에도 남지 �
     const c = await s.consumed();
     const recovered = await (async () => {
       s.setTime(c.ticketExpiresAt);
-      return s.signup.recoverSignupTicket({ email: EMAIL, ownerApproved: true });
+      return s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
     })();
     s.accounts.set(s.applicationId, "acct-log-2");
     const done = await s.signup.completeSignup({ ticket: recovered.ticket });
