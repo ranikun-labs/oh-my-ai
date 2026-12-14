@@ -155,12 +155,10 @@ test("티켓 만료 후 Owner 복구, 그리고 복구 멱등: 자동 발급은 
   // 새 티켓은 유효하다.
   assert.equal((await s.signup.resolveSignupState({ ticket: first.ticket })).action, "resume_signup");
 
-  // 같은 복구 요청을 반복하면 새 티켓을 더 내지 않는다.
-  const beforeRepeat = s.dumpText();
+  // 반복 복구(not_started)는 새 티켓을 다시 낸다. 직전 티켓은 무효가 된다(Foundation §3.11.6, 살아 있는 티켓이어도 재발급).
   const repeat = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
-  assert.equal(repeat.issued, false);
-  assert.equal(repeat.action, "resume_signup");
-  assert.equal(s.dumpText(), beforeRepeat, "반복 복구는 저장 상태를 바꾸지 않는다");
+  assert.equal(repeat.issued, true);
+  assert.equal((await s.signup.resolveSignupState({ ticket: first.ticket })).action, "invalid", "직전 티켓은 무효다");
   // 초대 토큰은 계속 소비된 상태다.
   const rec = s.fake.dump().find((row) => row.item.pk.startsWith("BetaApplication#")).item;
   assert.notEqual(rec.consumedAt, undefined);

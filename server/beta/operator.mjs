@@ -10,7 +10,7 @@
 //   경계의 실체는 (1) 공개 경로가 이 파일을 import하지 않는 것과 (2) 호출 지점 리뷰다. 운영 권한 분리(IAM)는 인프라 PR의 몫이다.
 //
 // 재발급: 이전 토큰은 currentTokenHash 교체로 즉시 무효다. 이미 소비된 신청은 재발급하지 않는다.
-// 가입 티켓 복구: 계정이 없고 티켓이 만료된 신청에만 새 티켓 1개를 낸다. 초대 토큰은 소비된 상태 그대로다. 반복 호출은 멱등이다.
+// 가입 티켓 복구: Identity가 not_started인 신청에 새 티켓 1개를 낸다(티켓이 살아 있어도, 쿠키를 잃은 사용자 복구용). 직전 티켓은 즉시 무효다. 초대 토큰은 소비된 상태 그대로다.
 import crypto from "node:crypto";
 import {
   APPLICATION_STATUS, BetaInputError, SIGNUP_STATE, SIGNUP_TICKET_TTL_SECONDS, applicationPk, createTable,
@@ -48,7 +48,7 @@ function assertOwner(ctx) {
 //         어떤 경로에서도 미확정 티켓으로 성공을 돌려주지 않는다.
 //
 //   [진입] SIGNED_UP → login. 미확정 표시 → state_unconfirmed(재조회 없음).
-//          C 살아 있음 → resume(issued:false). C 만료 → 아래 CAS.
+//          C + Identity not_started → 살아 있든 만료됐든 CAS로 새 세대 발급(이전 티켓 즉시 무효, Foundation §3.11.6).
 //   [CAS: C/K → U]
 //     성공                → U, Identity 재조회로 진행
 //     조건 실패 또는 예외 → 재조회: 내 해시면 적용된 것(응답 유실)으로 보고 U로 진행
@@ -234,11 +234,9 @@ export function createOperator({
     // 재발급은 not_started일 때만 허용한다(D-6). none, in_progress, unknown은 거부한다.
     if (state !== "not_started") return { ok: false, reason: `identity_${state}` };
 
-    if (isLive(now(), app.signupTicketExpiresAt)) {
-      return { ok: true, action: "resume_signup", issued: false, expiresAt: app.signupTicketExpiresAt };
-    }
-
-    // 만료된 티켓: 새 세대를 미확정으로 쓴다(CAS).
+    // 운영자 재발급(not_started): 티켓이 살아 있어도 새 세대를 낸다(쿠키를 잃은 사용자를 복구하기 위함, Foundation §3.11.6).
+    // 이전 티켓 해시는 같은 CAS에서 교체되어 즉시 무효가 된다. 사용자 경로(signup-store)의 resume_signup은 그대로다.
+    // 새 세대는 미확정으로 쓴다(CAS).
     const ticket = issueInviteToken(tokenOptions);
     const ts = now();
     const expiresAt = ts + signupTtlSeconds;
