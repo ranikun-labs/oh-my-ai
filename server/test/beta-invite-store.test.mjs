@@ -111,7 +111,11 @@ test("만료 전 소비는 성공하고 소비 시각을 남긴다(TTL 72시간)
   const { token, expiresAt } = await invites.issueInvite({ email: EMAIL });
   setTime(expiresAt - 60);
   const r = await invites.consumeInvite({ token });
-  assert.deepEqual(r, { ok: true, email: EMAIL, name: "초대받는 사람" });
+  assert.equal(r.ok, true);
+  assert.equal(r.email, EMAIL);
+  assert.equal(r.name, "초대받는 사람");
+  assert.equal(typeof r.signupTicket, "string");
+  assert.equal(r.signupTicketExpiresAt, expiresAt - 60 + 24 * 60 * 60);
 });
 
 test("재발급 이후 이전 토큰은 즉시 거부되고 새 토큰만 유효하다", async () => {

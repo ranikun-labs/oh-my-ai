@@ -63,7 +63,20 @@ export function validateText(value, { field, max, required }) {
 export const emailKey = (email) => sha256Hex(email);
 export const applicationPk = (email) => `BetaApplication#${emailKey(email)}`;
 export const tokenLookupPk = (tokenHash) => `BetaInviteToken#${tokenHash}`;
+export const signupTicketPk = (ticketHash) => `BetaSignupTicket#${ticketHash}`;
 export const sendRecordPk = (email) => `BetaInviteSend#${emailKey(email)}`;
+
+// 가입 티켓 TTL(24시간). 임시값, Owner 확정 전이다. 확정되면 이 상수만 바꾼다.
+export const SIGNUP_TICKET_TTL_SECONDS = 24 * 60 * 60;
+
+// 신청 기준 가입 진행 상태. consumed(초대 토큰 소비, consumedAt으로 표시) → signup_pending → signed_up 순서로만 바뀐다.
+export const SIGNUP_STATE = Object.freeze({
+  PENDING: "signup_pending",
+  SIGNED_UP: "signed_up",
+});
+
+// 계정 ID 형식. Identity가 돌려준 값만 기록하고, 형식이 다르면 저장하지 않는다(이메일 등 개인정보가 섞이는 것을 막는다).
+export const ACCOUNT_ID_FORMAT = /^[A-Za-z0-9_-]{1,128}$/;
 
 export function isConditionFailed(err) {
   return err?.name === "ConditionalCheckFailedException";
