@@ -425,15 +425,12 @@ export function receiptShapeProblem(r) {
   }
   if (r.evidence_source !== undefined && !EVIDENCE_SOURCES.includes(r.evidence_source)) return `evidence_source는 ${EVIDENCE_SOURCES.join("|")} 중 하나여야 합니다`;
   // RPL-460 PR1: 독립성 증거(substitute 전용)·필수 CI 기록(같은 HEAD). 없으면 옛 영수증과 같다.
-  if (r.independence_evidence !== undefined && !["observed", "self_report"].includes(r.independence_evidence)) {
-    return "independence_evidence는 observed|self_report 중 하나여야 합니다";
-  }
   if (r.required_ci !== undefined && (!r.required_ci || typeof r.required_ci !== "object" || Array.isArray(r.required_ci) ||
       typeof r.required_ci.head_sha !== "string" || !SHA_RE.test(r.required_ci.head_sha) || typeof r.required_ci.conclusion !== "string")) {
     return "required_ci는 {head_sha(40자리 hex), conclusion} 이어야 합니다";
   }
   // RPL-460 PR1: 역할 분리(선택). 코멘트 작성자·기록자는 독립 판정에 쓰지 않는다. 실제 AI 검수자 라벨은 reviewer_id 와 같아야 한다(라벨 우회 금지).
-  for (const k of ["comment_author", "recorder_id"]) {
+  for (const k of ["comment_author", "recorder_id", "pr_comment_ref"]) {
     if (r[k] !== undefined && !nonEmptyString(r[k])) return `${k}는 비어 있지 않은 문자열이어야 합니다`;
   }
   if (r.ai_reviewer !== undefined && r.ai_reviewer !== r.reviewer_id) return "ai_reviewer(실제 AI 검수자)가 reviewer_id 와 다릅니다";
@@ -836,7 +833,7 @@ function externalCover(receipt, grade, opts = {}, policy = null) {
 // ctx: buildCheckContext 결과(PR full 이력과 delta 의 변경 파일). 없으면 영수증 자신만 이력으로 본다.
 // opts.skipReviewerPolicy: true 이면 검수자 등급 판정만 생략한다(서버 측 검증). 나머지 규칙은 모두 그대로 적용한다.
 // RPL-460 PR1: core 신뢰 경계 정의. 판정기·정책 로더·등록부·경계 정의 파일 목록이다. 파일명 하나가 아니라 역할 단위로 적는다.
-// 이 목록에 걸리는 PR 은 substitute 로 통과시키지 않는다. 판정은 base 정책(policy.delta)과 함께 한다.
+// gate 등급 substitute 와 외부 검수 substitute 는 이 목록에 걸리는 PR 에서 거부한다(base 정책으로 판정).
 export const CORE_TRUST_BOUNDARY_ROLES = Object.freeze({
   judge: Object.freeze(["scripts/lib/review-receipt.mjs", "scripts/review-receipt.mjs", "scripts/lib/review-receipt-merge-guard.mjs"]),
   policyLoader: Object.freeze(["scripts/lib/model-policy.mjs", "scripts/lib/user-local-state.mjs"]),
@@ -850,31 +847,76 @@ export function touchesCoreTrustBoundary(paths, policy) {
   return paths.some((f) => typeof f !== "string" || CORE_TRUST_PATHS.has(f) || isBoundaryPath(f, policy.delta));
 }
 
-// RPL-460 PR1: substitute 는 비공개 정책 substitute.enabled === true 일 때만 켜진다. 기본(키 없음·false)은 아무 것도 바꾸지 않는다.
-export function substituteActive(privatePolicy) {
-  return privatePolicy?.substitute?.enabled === true;
+// RPL-460 PR1: substitute(대체 증거) 계약. STRICT 판정은 그대로 두고, 강도 증거 요건만 이 계약으로 충족한다.
+// 적용 등급은 정책 substitute.grades 로 지정한다(기본 빈 목록 = 비활성). expert 는 코드에서 항상 불가. low·standard 는 기존 경로를 쓴다.
+const SUBSTITUTE_GRADE_CHOICES = Object.freeze(["high", "gate"]);
+const SUBSTITUTE_NEVER_GRADES = Object.freeze(["expert"]);
+// 정책 substitute 블록을 검증한다. 형식이 틀리면 null(비활성, fail-closed).
+export function normalizeSubstitute(v) {
+  if (!v || typeof v !== "object" || Array.isArray(v) || v.enabled !== true) return null;
+  if (!Array.isArray(v.grades) || !Array.isArray(v.reviewers)) return null;
+  if (v.grades.some((g) => !SUBSTITUTE_GRADE_CHOICES.includes(g))) return null;
+  if (v.reviewers.some((r) => typeof r !== "string" || r === "")) return null;
+  return Object.freeze({ enabled: true, grades: Object.freeze([...v.grades]), reviewers: Object.freeze([...v.reviewers]) });
 }
-// 강한 등급은 substitute 로 대체하지 않는다(STRICT 경로 유지). 외부 검수·delta 도 대상이 아니다.
-const SUBSTITUTE_STRICT_GRADES = Object.freeze(["high", "gate", "expert"]);
-function substituteEligible(receipt, opts, privatePolicy, policy) {
-  const no = (message) => ({ ok: false, message: `substitute 불가: ${message}` });
-  if (receipt.review_kind === "delta") return no("delta 검수는 substitute 대상이 아닙니다");
-  if (SUBSTITUTE_STRICT_GRADES.includes(receipt.grade)) return no(`${receipt.grade} 등급은 STRICT 경로로만 판정합니다`);
-  if (receipt.reviewer_provider === EXTERNAL_PROVIDER) return no("외부 검수는 substitute 대상이 아닙니다");
-  const reviewers = privatePolicy.substitute.reviewers;
-  if (!Array.isArray(reviewers) || !reviewers.includes(receipt.reviewer_id)) return no("비공개 정책에 등록되지 않은 검수자입니다");
+// base 정책(origin/master 의 review-policy.json)에서 substitute 블록을 읽는다. PR head 를 신뢰하지 않는다. 읽기 실패는 null(비활성).
+export function loadBaseRefSubstitute(policyPath = DEFAULT_POLICY_PATH) {
+  try {
+    const dir = path.dirname(policyPath);
+    const top = execFileSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
+    const rel = path.relative(top, policyPath).split(path.sep).join("/");
+    const text = execFileSync("git", ["-C", top, "show", `${BASE_REF}:${rel}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS });
+    return normalizeSubstitute(JSON.parse(text)?.substitute);
+  } catch {
+    return null;
+  }
+}
+
+// 계약 7종(+등급·외부 출처 규칙). 만족하면 null, 어기면 사유 문자열을 돌려준다.
+// 1 Repo·PR·HEAD 일치는 checkReceipt 가 먼저 본다. 여기서는 나머지를 본다.
+export function substituteContractProblem(receipt, opts, substitute, policy) {
+  if (!substitute || substitute.enabled !== true) return "substitute 비활성";
+  const grade = receipt.grade;
+  if (SUBSTITUTE_NEVER_GRADES.includes(grade)) return "expert 등급은 substitute 대상이 아닙니다";
+  if (!substitute.grades.includes(grade)) return `${grade} 등급은 이 정책의 substitute 대상이 아닙니다`;
+  // 2 판정 원문 해시
   if (typeof receipt.verdict_text !== "string" || typeof receipt.verdict_text_sha256 !== "string" ||
-      sha256Hex(receipt.verdict_text) !== receipt.verdict_text_sha256) return no("판정 원문 해시가 없거나 맞지 않습니다");
-  // 독립성 증거: 관측(observed)만 인정한다. 자기 신고(self_report)나 증거 없음은 대체할 수 없다.
-  if (receipt.independence_evidence !== "observed") return no("독립성 증거가 관측(observed)이 아닙니다(self_report 불가)");
-  if (typeof receipt.writer_id !== "string" || receipt.writer_id === "") return no("작성자(writer_id)가 없습니다");
-  if (receipt.reviewer_id === receipt.writer_id) return no("검수자와 작성자가 같습니다");
+      sha256Hex(receipt.verdict_text) !== receipt.verdict_text_sha256) return "판정 원문 해시가 없거나 맞지 않습니다";
+  // 3 증거 출처. 내부 검수는 observed 만, 외부 검수는 observed·external_raw(PR 코멘트 근거)·owner_relayed(high 만).
+  const external = receipt.reviewer_provider === EXTERNAL_PROVIDER;
+  const ev = receipt.evidence_source;
+  if (external) {
+    if (ev === "external_raw") {
+      if (!nonEmptyString(receipt.pr_comment_ref)) return "external_raw 는 PR 코멘트 근거(pr_comment_ref)가 필요합니다";
+    } else if (ev === "owner_relayed") {
+      if (grade !== "high") return "owner_relayed 증거는 high 등급에서만 대체로 인정합니다";
+    } else if (ev !== "observed") {
+      return "외부 검수 증거 출처는 observed·external_raw·owner_relayed(high) 만 인정합니다(self_report 불가)";
+    }
+    // 외부 검수는 경계 변경이면 어떤 등급이든 대체하지 않는다(외부 cover 의 경계 규칙과 같다).
+    if (!Array.isArray(opts.externalChanged) || touchesCoreTrustBoundary(opts.externalChanged, policy)) {
+      return "외부 검수: 변경 파일을 확인할 수 없거나 core 신뢰 경계 변경이 포함됩니다";
+    }
+  } else if (ev !== "observed") {
+    return "내부 검수 증거 출처는 observed 만 인정합니다(self_report·owner_relayed 불가)";
+  }
+  // 4 등록 검수자(base-ref 정책)
+  if (!substitute.reviewers.includes(receipt.reviewer_id)) return "substitute 등록 검수자가 아닙니다";
+  // 5 Writer≠검수자
+  if (typeof receipt.writer_id !== "string" || receipt.writer_id === "" || receipt.writer_id === receipt.reviewer_id) {
+    return "작성자(writer_id)가 없거나 검수자와 같습니다";
+  }
+  // 6 최신 지적 0
   const f = receipt.findings;
-  if (f.blocker !== 0 || f.major !== 0 || f.minor !== 0) return no("최신 지적(Finding)이 0이 아닙니다");
+  if (f.blocker !== 0 || f.major !== 0 || f.minor !== 0) return "최신 지적(Finding)이 0이 아닙니다";
+  // 7 같은 HEAD 필수 CI 성공
   const ci = receipt.required_ci;
-  if (!ci || ci.head_sha !== receipt.head_sha || ci.conclusion !== "success") return no("같은 HEAD 의 필수 CI 성공 기록이 없습니다");
-  if (touchesCoreTrustBoundary(opts.externalChanged, policy)) return no("변경 파일을 확인할 수 없거나 core 신뢰 경계 변경이 포함됩니다(base 정책으로 판정)");
-  return { ok: true };
+  if (!ci || ci.head_sha !== receipt.head_sha || ci.conclusion !== "success") return "같은 HEAD 의 필수 CI 성공 기록이 없습니다";
+  // gate 는 core 신뢰 경계 변경 PR 이면 불가(정책에 넣어도 거부).
+  if (grade === "gate" && touchesCoreTrustBoundary(opts.externalChanged, policy)) {
+    return "gate 등급은 core 신뢰 경계 변경 PR 에서 substitute 할 수 없습니다(변경 파일 확인 불가 포함)";
+  }
+  return null;
 }
 
 export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx = null, opts = {}) {
@@ -922,14 +964,19 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
       { provider: receipt.reviewer_provider ?? DEFAULT_PROVIDER, model: receipt.reviewer_model, effort: effortFields(receipt).effective },
       grade, policy, privatePolicy, opts,
     );
-  if (!cover.ok) {
-    // RPL-460 PR1: 정책이 켜졌을 때만, 원래 판정이 실패한 full·강하지 않은 등급에 한해 substitute 를 시도한다. 불가하면 원래 사유를 그대로 낸다.
-    if (substituteActive(privatePolicy) && !isDelta && !external) {
-      const s = substituteEligible(receipt, opts, privatePolicy, policy);
-      if (s.ok) return { ok: true, evidence: "substitute" };
+  // RPL-460 PR1: STRICT 판정은 그대로 두고, 강도 증거 요건(cover 실패)만 substitute 계약으로 충족한다.
+  // 계약이 없거나 어기면 원래 cover 사유를 그대로 낸다. delta 는 자기 등급 계약과 기준 full 의 계약을 함께 본다.
+  let substituted = false;
+  if (!cover.ok && opts.substitute) {
+    const selfProblem = substituteContractProblem(isDelta ? { ...receipt, grade: receipt.delta_grade } : receipt, opts, opts.substitute, policy);
+    let baseProblem = null;
+    if (isDelta) {
+      const baseFull = ctx ? (ctx.fulls ?? []).find((f) => f.head_sha === receipt.base_sha) : undefined;
+      baseProblem = baseFull ? substituteContractProblem(baseFull, opts, opts.substitute, policy) : "delta 기준 full 기록을 찾을 수 없습니다";
     }
-    return cover;
+    substituted = selfProblem === null && baseProblem === null;
   }
+  if (!cover.ok && !substituted) return cover;
   if (isDelta && !ctx) return fail(RECEIPT_REASON.insufficient, "delta 검수는 PR 이력 맥락(ctx) 없이 판정할 수 없습니다(fail-closed)");
   if (isDelta) {
     const d = deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts);
@@ -960,6 +1007,7 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   // via: UNKNOWN 이 완화(dev+low)로 통과했을 때만 붙는다. 판정 출력의 허용 사유 줄에 쓴다.
   // RPL-511 세 갈래 라벨: 강도 미확인 허용(unknown-advisory, 경고 1회), 관측 강도 + 비공개 정책 대조(policy-proof), 관측 강도(observed).
   // 강도 조건이 없는 등급의 UNKNOWN 통과는 unknown-no-condition 이다.
+  if (substituted) return { ok: true, evidence: "substitute" };
   if (cover.via) return { ok: true, via: cover.via, evidence: EVIDENCE_PATH.unknownAdvisory, warning: advisoryWarning(grade) };
   // RPL-401 F2: 라벨은 저장 필드가 아니라 실제로 인정한 강도(effortFields)로 정한다(바인딩·출처 검사를 거친 값).
   const observed = effortFields(receipt).effective !== EFFORT_UNKNOWN;
@@ -1020,8 +1068,11 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   }
   // 외부 영수증(이 PR 의 어떤 full 이든)이 판정 근거에 들어가면 PR 변경 파일을 base 와 대조해 경계 여부를 직접 본다.
   const usesExternal = receipt.reviewer_provider === EXTERNAL_PROVIDER || ctx.fulls.some((f) => f.reviewer_provider === EXTERNAL_PROVIDER);
-  const externalChanged = usesExternal && typeof base === "string" ? externalChangedPaths(cwd, base, receipt.head_sha) : undefined;
-  const result = checkReceipt(receipt, { repo, pr, sha }, policy, loadPrivateReviewGrades(env), ctx, { base, repo, branchPolicy: bp, externalChanged });
+  // RPL-460 PR1: substitute 설정은 base 정책(origin/master)에서만 읽는다. 읽기 실패·비기본 정책 경로는 비활성(fail-closed).
+  const substitute = policyPath === DEFAULT_POLICY_PATH ? loadBaseRefSubstitute(policyPath) : null;
+  // 경계 검사에 쓰는 변경 파일은 외부 검수이거나 substitute 가 켜졌을 때 구한다(확인 못 하면 fail-closed).
+  const externalChanged = (usesExternal || substitute !== null) && typeof base === "string" ? externalChangedPaths(cwd, base, receipt.head_sha) : undefined;
+  const result = checkReceipt(receipt, { repo, pr, sha }, policy, loadPrivateReviewGrades(env), ctx, { base, repo, branchPolicy: bp, externalChanged, substitute });
   if (!result.ok) return { ok: false, stopped_reason: result.reason, message: result.message };
   // RPL-495: UNKNOWN 이 허용 사유로 통과했으면 판정 출력에 그 사유를 명시한다(요청값을 실제 강도로 기록하지 않는다).
   // RPL-511: 판정 라벨(evidence)과 경고(warning, 한 번만 출력)를 함께 돌려준다.
