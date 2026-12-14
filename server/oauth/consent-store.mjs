@@ -79,10 +79,11 @@ const chooseDisconnectBranch = (old, floor) => {
  * @param {{UpdateCommand: Function, GetCommand: Function}} options.commands 명령 클래스(주입)
  * @param {string} options.tableName oauth-state 테이블 이름(§17.2.c)
  * @param {() => number} [options.now] OAuth 시계(초). 테스트는 주입한다.
+ * @param {() => string} [options.syncState] 시계 동기화 상태 판독. "synced"일 때만 시계를 믿는다. 없거나 다른 값이면 UNKNOWN으로 보고 판정을 거부한다(계약 (k), fail-closed).
  */
 // 주입 클라이언트 요구사항(계약 (f) W 정의): Consent 쓰기는 SDK 자동 재시도를 끄고(maxAttempts 1) 1회만 보낸다.
 // 실제 클라이언트 생성 옵션은 연결 PR이 maxAttempts: 1로 만든다. 여기서는 설정이 숫자로 노출될 때만 검사한다(UNKNOWN: SDK v3 provider 설정은 검증 불가).
-export function createConsentStore({ client, commands, tableName, now = defaultNow }) {
+export function createConsentStore({ client, commands, tableName, now = defaultNow, syncState }) {
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   const configuredAttempts = client?.config?.maxAttempts;
   if (configuredAttempts !== undefined && configuredAttempts !== 1) {
@@ -90,6 +91,25 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
   }
   if (typeof tableName !== "string" || tableName === "") throw new Error("동의 저장소 테이블 이름이 없다");
   if (typeof now !== "function") throw new Error("시계 주입이 함수가 아니다");
+
+  // 이 인스턴스가 본 가장 큰 시각. 시계가 이보다 작아지면 역행이다(계약 (k), 시계 역전 fail-closed).
+  let lastSeen;
+  // (f)·(h)·S3 판정 직전에 시계를 읽는다. 동기화 상태 판독이 없거나 "synced"가 아니거나, 값이 숫자가 아니거나, 역행하면 거부한다.
+  // 판독이 던지면 UNKNOWN으로 본다. 역행 판정 때 lastSeen을 낮추지 않는다.
+  const readClock = () => {
+    let state;
+    try {
+      state = typeof syncState === "function" ? syncState() : undefined;
+    } catch {
+      return { ok: false, reason: "clock_unknown" };
+    }
+    if (state !== "synced") return { ok: false, reason: "clock_unknown" };
+    const t = now();
+    if (!isNumber(t)) return { ok: false, reason: "clock_unknown" };
+    if (lastSeen !== undefined && t < lastSeen) return { ok: false, reason: "clock_reversed" };
+    lastSeen = t;
+    return { ok: true, t };
+  };
 
   const send = async (command) => {
     try {
@@ -112,14 +132,18 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
      * - 재조회 자체가 실패하면 실제 실패로 본다(fail-closed).
      * @param {object} p
      * @param {string} p.consentRef 이번 핸드오프 nonce 해시(멱등 판정용). 빈 값이면 거부한다.
-     * @returns {Promise<{written: true, idempotent: boolean} | {written: false, reason: "stale" | "write_unknown" | "read_failed"}>}
+     * 계약 메모(연결 PR 범위, 구현 안 함): Family 폐기(§10.2.a S4 ②)는 `consentedAt <= :d`(경계값 포함)로 제한한다. 폐기가 끝나기 전 재동의는 "처리 중"으로 거부한다(Q-447-1 결정, 연결 PR에서 구현). 이 함수는 아직 재동의를 막지 않는다.
+     * @returns {Promise<{written: true, idempotent: boolean} | {written: false, reason: "stale" | "write_unknown" | "read_failed" | "clock_unknown" | "clock_reversed"}>}
      */
     async record({ accountId, clientId, resource, scope = DEFAULT_SCOPE, consentedAt, consentRef }) {
       if (!isNumber(consentedAt)) throw new Error("consentedAt은 숫자여야 한다");
       if (typeof consentRef !== "string" || consentRef === "") throw new Error("consentRef가 없다");
       const pk = consentKey(accountId, clientId);
+      // 시계 판독(fail-closed): 동기화 불명·역행이면 쓰기 전에 거부한다. 명령을 보내지 않는다.
+      const clock = readClock();
+      if (!clock.ok) return { written: false, reason: clock.reason };
       // (f3) 경계 포함 거부: consentedAt == now − 70은 거부한다. 쓰기 전이므로 명령을 보내지 않는다.
-      if (!(consentedAt > now() - CONSENT_FRESHNESS_SECONDS)) return { written: false, reason: "stale" };
+      if (!(consentedAt > clock.t - CONSENT_FRESHNESS_SECONDS)) return { written: false, reason: "stale" };
       try {
         await client.send(new commands.UpdateCommand({
           TableName: tableName,
@@ -155,10 +179,14 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
      * 타임아웃이나 기타 오류는 StorageUnavailableError로 던진다. 같은 요청을 다시 보내면 멱등이다.
      * @param {object} p
      * @param {number} p.disconnectedAt OAuth 시계의 해제 시각
-     * @returns {Promise<{markerOk: boolean, markerWritten: boolean, reason?: "unsettled"}>}
+     * 계약 메모(연결 PR 범위, 구현 안 함): 이 마커 다음의 Family 폐기(S4 ②)는 `consentedAt <= :d`(경계값 포함)만 대상으로 한다.
+     * 폐기가 끝나기 전 재동의는 "처리 중"으로 거부한다(S6, Q-447-1 결정, 연결 PR에서 구현). 이 함수는 아직 재동의를 막지 않는다.
+     * @returns {Promise<{markerOk: boolean, markerWritten: boolean, reason?: "unsettled" | "clock_unknown" | "clock_reversed"}>}
      */
     async disconnect({ accountId, clientId, disconnectedAt }) {
       if (!isNumber(disconnectedAt)) throw new Error("disconnectedAt은 숫자여야 한다");
+      const clock = readClock();
+      if (!clock.ok) return { markerOk: false, markerWritten: false, reason: clock.reason };
       const pk = consentKey(accountId, clientId);
       const marker = disconnectedAt + CONSENT_DISCONNECT_SKEW_SECONDS;
       const floor = disconnectedAt + DISCONNECT_FLOOR_OFFSET_SECONDS;
@@ -200,18 +228,32 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
 
     /**
      * Grant 발급 트랜잭션(TransactWriteItems)에 넣을 Consent ConditionCheck 항목을 만든다(계약 §10.2.a S3).
-     * 조건: consentedAt 존재, consentedAt > now − 8시간, disconnectedAt 없음 또는 < consentedAt.
+     * 조건: consentedAt 존재, consentedAt > now − 8시간, disconnectedAt 없음 또는 < consentedAt,
+     * consentRef = :boundRef 그리고 consentedAt = :boundAt(인가 요청에 결합된 동의, 계약 S3·동의 결합).
+     * 시계 판독이 실패하면 식을 만들지 않고 던진다(fail-closed).
      * 모듈은 식만 만든다. 실제 TransactWrite 연결은 연결 PR 범위다.
+     * 계약 메모(연결 PR 범위, 구현 안 함): 폐기가 끝나기 전 재동의는 "처리 중"으로 거부한다(Q-447-1 결정). 이 함수는 재동의를 막지 않는다.
+     * @param {object} p
+     * @param {string} p.consentRef 인가 요청이 근거로 삼은 동의의 consentRef
+     * @param {number} p.consentedAt 인가 요청이 근거로 삼은 동의의 consentedAt
      * @returns {{ConditionCheck: object}}
      */
-    grantConditionCheck({ accountId, clientId }) {
+    grantConditionCheck({ accountId, clientId, consentRef, consentedAt }) {
+      if (typeof consentRef !== "string" || consentRef === "") throw new Error("S3 결합 consentRef가 없다");
+      if (!isNumber(consentedAt)) throw new Error("S3 결합 consentedAt은 숫자여야 한다");
+      const clock = readClock();
+      if (!clock.ok) throw new Error(`S3 판정 거부: ${clock.reason}`);
       return {
         ConditionCheck: {
           TableName: tableName,
           Key: { pk: consentKey(accountId, clientId) },
-          ConditionExpression: "attribute_exists(#ca) AND #ca > :lowerR AND (attribute_not_exists(#dc) OR #dc < #ca)",
-          ExpressionAttributeNames: { "#ca": "consentedAt", "#dc": "disconnectedAt" },
-          ExpressionAttributeValues: { ":lowerR": now() - CONSENT_REUSE_WINDOW_SECONDS },
+          ConditionExpression: "attribute_exists(#ca) AND #ca > :lowerR AND (attribute_not_exists(#dc) OR #dc < #ca) AND #cr = :boundRef AND #ca = :boundAt",
+          ExpressionAttributeNames: { "#ca": "consentedAt", "#dc": "disconnectedAt", "#cr": "consentRef" },
+          ExpressionAttributeValues: {
+            ":lowerR": clock.t - CONSENT_REUSE_WINDOW_SECONDS,
+            ":boundRef": consentRef,
+            ":boundAt": consentedAt,
+          },
         },
       };
     },
