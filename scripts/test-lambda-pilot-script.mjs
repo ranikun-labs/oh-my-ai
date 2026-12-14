@@ -42,8 +42,8 @@ for a in "$@"; do
         if grep -q OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST "$f"; then echo ENV_HAS_KNOW_ALLOWLIST >> "$FAKE_LOG"; fi
         if grep -q OH_MY_AI_BETA_MODE "$f"; then echo ENV_HAS_BETA >> "$FAKE_LOG"; fi
         if grep -q "mcp.devai.ranikunlabs.com" "$f"; then echo ENV_HAS_CUSTOM_HOSTS >> "$FAKE_LOG"; fi
-        if grep -qF -- '"REMOTE_HARNESS_ALLOWED_HOSTS":"abc123.lambda-url.ap-northeast-2.on.aws,api.devai.ranikunlabs.com,oauth.devai.ranikunlabs.com,mcp.devai.ranikunlabs.com"' "$f"; then echo ENV_HOSTS_CUSTOM_EXACT >> "$FAKE_LOG"; fi
-        if grep -qF -- '"REMOTE_HARNESS_ALLOWED_HOSTS":"api.devai.ranikunlabs.com,oauth.devai.ranikunlabs.com,mcp.devai.ranikunlabs.com"' "$f"; then echo ENV_HOSTS_CUSTOM_ONLY >> "$FAKE_LOG"; fi
+        if grep -qF -- '"REMOTE_HARNESS_ALLOWED_HOSTS":"abc123.lambda-url.ap-northeast-2.on.aws,api.devai.ranikunlabs.com,mcp.devai.ranikunlabs.com"' "$f"; then echo ENV_HOSTS_CUSTOM_EXACT >> "$FAKE_LOG"; fi
+        if grep -qF -- '"REMOTE_HARNESS_ALLOWED_HOSTS":"api.devai.ranikunlabs.com,mcp.devai.ranikunlabs.com"' "$f"; then echo ENV_HOSTS_CUSTOM_ONLY >> "$FAKE_LOG"; fi
         if [ -n "$FAKE_KNOW_EXPECT" ] && grep -qF -- "$(printf '"OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST":"%s"' "$FAKE_KNOW_EXPECT")" "$f"; then echo ENV_KNOW_EXACT >> "$FAKE_LOG"; fi
       fi ;;
   esac
@@ -160,8 +160,8 @@ case "$SVC" in
       request-certificate) touch "$S/cert"; echo "arn:aws:acm:ap-northeast-2:123456789012:certificate/fake" ;;
       describe-certificate)
         case "$*" in
-          *DomainValidationOptions*) printf 'api.devai.ranikunlabs.com\\t_v1.api.devai.ranikunlabs.com\\tCNAME\\t_v1.acm-validations.aws.\\noauth.devai.ranikunlabs.com\\t_v2.oauth.devai.ranikunlabs.com\\tCNAME\\t_v2.acm-validations.aws.\\nmcp.devai.ranikunlabs.com\\t_v3.mcp.devai.ranikunlabs.com\\tCNAME\\t_v3.acm-validations.aws.\\n' ;;
-          *SubjectAlternativeNames*) printf 'api.devai.ranikunlabs.com\\toauth.devai.ranikunlabs.com\\tmcp.devai.ranikunlabs.com\\n' ;;
+          *DomainValidationOptions*) printf 'api.devai.ranikunlabs.com\\t_v1.api.devai.ranikunlabs.com\\tCNAME\\t_v1.acm-validations.aws.\\nmcp.devai.ranikunlabs.com\\t_v3.mcp.devai.ranikunlabs.com\\tCNAME\\t_v3.acm-validations.aws.\\n' ;;
+          *SubjectAlternativeNames*) printf 'api.devai.ranikunlabs.com\\tmcp.devai.ranikunlabs.com\\n' ;;
           *Certificate.Status*) echo "$FAKE_CERT_STATUS" ;;
         esac ;;
       list-tags-for-certificate)
@@ -198,9 +198,18 @@ case "$SVC" in
       create-domain-name) touch "$S/dom-$DN"; echo "$DN" ;;
       get-api-mappings)
         if [ -f "$S/map-$DN" ]; then
-          case "$*" in *ApiMappingId*) echo map01 ;; *) echo fakeapi01 ;; esac
+          MAPAPI="$(cat "$S/map-$DN")"
+          if [ -z "$MAPAPI" ]; then MAPAPI=fakeapi01; fi
+          case "$*" in
+            *ApiMappingId*)
+              case "$*" in
+                *"ApiId=='fakeapi01'"*) if [ "$MAPAPI" = fakeapi01 ]; then echo "map-$MAPAPI"; else echo None; fi ;;
+                *) echo "map-$MAPAPI" ;;
+              esac ;;
+            *) echo "$MAPAPI" ;;
+          esac
         else echo None; fi ;;
-      create-api-mapping) touch "$S/map-$DN" ;;
+      create-api-mapping) echo fakeapi01 > "$S/map-$DN" ;;
       delete-api-mapping) rm -f "$S/map-$DN" ;;
       delete-domain-name) rm -f "$S/dom-$DN" ;;
       delete-api) rm -f "$S/api" ;;
@@ -855,7 +864,10 @@ test("RPL-357 K7 FAIL→PASS: 허용 목록의 쉼표 뒤 공백은 정규화해
 // ---- RPL-521: 커스텀 도메인(API Gateway HTTP API 1개 + 도메인 3개). 기본 꺼짐.
 // --custom-domain 또는 LAMBDA_PILOT_CUSTOM_DOMAIN=1일 때만 acm·apigatewayv2를 부른다.
 
-const CUSTOM_HOST_NAMES = ["api.devai.ranikunlabs.com", "oauth.devai.ranikunlabs.com", "mcp.devai.ranikunlabs.com"];
+// oauth 도메인은 이 변경에서 뺐다 (OAuth Lambda 배포 경로가 없다, RPL-521 F4).
+const CUSTOM_HOST_NAMES = ["api.devai.ranikunlabs.com", "mcp.devai.ranikunlabs.com"];
+// 인증서·API·도메인·매핑이 모두 준비된 상태 (Function URL 잠금 전제, RPL-521 F1).
+const READY_MARKS = ["cert", "api", ...CUSTOM_HOST_NAMES.flatMap(h => [`dom-${h}`, `map-${h}`])];
 const CUSTOM_CALL = /CALL .*(acm |apigatewayv2 |pilot-apigw-invoke)/;
 const CUSTOM_STATE_MARKS = ["cert", "api", "integ", "route", "stage", "perm-pilot-apigw-invoke",
   ...CUSTOM_HOST_NAMES.flatMap(h => [`dom-${h}`, `map-${h}`])];
@@ -898,8 +910,8 @@ test("RPL-521 ON 첫 실행: 인증서·API·통합·라우트·스테이지·�
   assert.equal(countCalls(r.calls, /CALL .*apigatewayv2 create-integration /), 1);
   assert.equal(countCalls(r.calls, /CALL .*apigatewayv2 create-route /), 1);
   assert.equal(countCalls(r.calls, /CALL .*apigatewayv2 create-stage /), 1);
-  assert.equal(countCalls(r.calls, /CALL .*apigatewayv2 create-domain-name /), 3);
-  assert.equal(countCalls(r.calls, /CALL .*apigatewayv2 create-api-mapping /), 3);
+  assert.equal(countCalls(r.calls, /CALL .*apigatewayv2 create-domain-name /), 2);
+  assert.equal(countCalls(r.calls, /CALL .*apigatewayv2 create-api-mapping /), 2);
   assert.equal(countCalls(r.calls, /CALL .*add-permission .*--statement-id pilot-apigw-invoke /), 1);
   assert.equal(assertApiScopedSourceArns(r.calls), 1);
   assert.match(r.calls, /--principal apigateway\.amazonaws\.com/);
@@ -980,8 +992,8 @@ test("RPL-521 ON destroy: 소유 확인 뒤 함수 → 매핑 → 도메인 → 
   const domAt = r.calls.search(/CALL .*apigatewayv2 delete-domain-name /);
   const apiAt = r.calls.search(/CALL .*apigatewayv2 delete-api /);
   assert.ok(fnAt >= 0 && mapAt > fnAt && domAt > mapAt && apiAt > domAt, "순서: 함수 → 매핑 → 도메인 → API");
-  assert.equal(countCalls(r.calls, /CALL .*apigatewayv2 delete-domain-name /), 3);
-  assert.equal(countCalls(r.calls, /CALL .*apigatewayv2 delete-api-mapping /), 3);
+  assert.equal(countCalls(r.calls, /CALL .*apigatewayv2 delete-domain-name /), 2);
+  assert.equal(countCalls(r.calls, /CALL .*apigatewayv2 delete-api-mapping /), 2);
   assert.doesNotMatch(r.calls, /CALL .*acm /);
 });
 
@@ -1040,7 +1052,7 @@ test("RPL-521 Function URL OFF: 기본 deploy는 URL 설정을 바꾸거나 지�
 
 test("RPL-521 Function URL iam: 기존 URL의 인증을 AWS_IAM으로 한 번 바꾸고 공개 권한 2개를 뺀다", () => {
   const ctx = setup();
-  seed(ctx, ["fn", "url", "perm-pilot-public-url", "perm-pilot-invoke-via-url"]);
+  seed(ctx, ["fn", "url", "perm-pilot-public-url", "perm-pilot-invoke-via-url", ...READY_MARKS]);
   const r = run(ctx, ["deploy", "--account", ACCOUNT, "--custom-domain", "--function-url-lockdown", "iam"], {
     fnExists: 1, extraEnv: { FAKE_URL_AUTH: "NONE" },
   });
@@ -1055,7 +1067,7 @@ test("RPL-521 Function URL iam: 기존 URL의 인증을 AWS_IAM으로 한 번 �
 
 test("RPL-521 Function URL iam: 이미 AWS_IAM이면 인증 변경 호출을 하지 않는다", () => {
   const ctx = setup();
-  seed(ctx, ["fn", "url"]);
+  seed(ctx, ["fn", "url", ...READY_MARKS]);
   const r = run(ctx, ["deploy", "--account", ACCOUNT, "--custom-domain", "--function-url-lockdown", "iam"], {
     fnExists: 1, extraEnv: { FAKE_URL_AUTH: "AWS_IAM" },
   });
@@ -1076,7 +1088,7 @@ test("RPL-521 Function URL delete: --yes와 --custom-domain 없이는 AWS 호출
 
 test("RPL-521 Function URL delete: --yes와 --custom-domain이 있으면 URL 설정과 공개 권한 2개를 지우고, 허용 호스트는 커스텀 3개만 남긴다", () => {
   const ctx = setup();
-  seed(ctx, ["fn", "url", "perm-pilot-public-url", "perm-pilot-invoke-via-url"]);
+  seed(ctx, ["fn", "url", "perm-pilot-public-url", "perm-pilot-invoke-via-url", ...READY_MARKS]);
   const r = run(ctx, ["deploy", "--account", ACCOUNT, "--yes", "--custom-domain", "--function-url-lockdown", "delete"], { fnExists: 1 });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(countCalls(r.calls, /CALL .*lambda delete-function-url-config /), 1);
@@ -1085,4 +1097,55 @@ test("RPL-521 Function URL delete: --yes와 --custom-domain이 있으면 URL 설
   assert.doesNotMatch(r.calls, /CALL .*(create-function-url-config|update-function-url-config)/);
   assert.match(r.calls, /ENV_HOSTS_CUSTOM_ONLY/);
   assert.doesNotMatch(r.stdout + r.stderr, /https:\/\/abc123/);
+});
+
+// ---- RPL-521 F1: 커스텀 도메인이 준비되기 전에는 Function URL 잠금 호출이 없다.
+// ---- RPL-521 F5: destroy는 이 API의 매핑만 지운다.
+
+test("RPL-521 F1 회귀: 인증서가 ISSUED가 아니면 iam 잠금을 요청해도 update·delete Function URL 호출이 없다", () => {
+  const ctx = setup();
+  seed(ctx, ["fn", "url", "cert", "api", ...CUSTOM_HOST_NAMES.flatMap(h => [`dom-${h}`, `map-${h}`])]);
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--custom-domain", "--function-url-lockdown", "iam"], {
+    fnExists: 1, extraEnv: { FAKE_URL_AUTH: "NONE", FAKE_CERT_STATUS: "PENDING_VALIDATION" },
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /잠금을 건너뛰었습니다/);
+  assert.doesNotMatch(r.calls, /CALL .*(update-function-url-config|delete-function-url-config|create-function-url-config|remove-permission)/);
+});
+
+test("RPL-521 F1 회귀: 같은 조건에서 delete 잠금도 URL 호출 없이 중단한다", () => {
+  const ctx = setup();
+  seed(ctx, ["fn", "url", "cert", "api", ...CUSTOM_HOST_NAMES.flatMap(h => [`dom-${h}`, `map-${h}`])]);
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--yes", "--custom-domain", "--function-url-lockdown", "delete"], {
+    fnExists: 1, extraEnv: { FAKE_CERT_STATUS: "PENDING_VALIDATION" },
+  });
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, /CALL .*(update-function-url-config|delete-function-url-config)/);
+});
+
+test("RPL-521 F1 회귀: 도메인 매핑이 이 API를 가리키지 않으면 잠금 호출 없이 중단한다", () => {
+  const ctx = setup();
+  // 매핑 한 개가 다른 API(foreignapi99)를 가리킨다.
+  seed(ctx, ["fn", "url", "cert", "api", `dom-${CUSTOM_HOST_NAMES[0]}`, `dom-${CUSTOM_HOST_NAMES[1]}`, `map-${CUSTOM_HOST_NAMES[1]}`]);
+  fs.writeFileSync(stateFile(ctx, `map-${CUSTOM_HOST_NAMES[0]}`), "foreignapi99");
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--custom-domain", "--function-url-lockdown", "iam"], { fnExists: 1 });
+  assert.notEqual(r.status, 0);
+  // 쓰기 전 점검(다른 API에 연결)이 먼저 잡는다. 어느 쪽이든 잠금 호출 전에 멈춘다.
+  assert.match(r.stderr, /다른 API에 연결|이 API에 매핑돼 있지 않다/);
+  assert.doesNotMatch(r.calls, /CALL .*(update-function-url-config|delete-function-url-config|remove-permission)/);
+});
+
+test("RPL-521 F5: destroy는 다른 API를 가리키는 매핑을 건드리지 않고, 그 도메인도 지우지 않는다", () => {
+  const ctx = setup();
+  seed(ctx, ["fn", "role", "lg", `budget-${BUDGET_LOW}`, `budget-${BUDGET_HIGH}`, "cert", "api",
+    `dom-${CUSTOM_HOST_NAMES[0]}`, `map-${CUSTOM_HOST_NAMES[0]}`, `dom-${CUSTOM_HOST_NAMES[1]}`]);
+  // mcp 도메인의 매핑은 다른 API(foreignapi99)다.
+  fs.writeFileSync(stateFile(ctx, `map-${CUSTOM_HOST_NAMES[1]}`), "foreignapi99");
+  const r = run(ctx, ["destroy", "--account", ACCOUNT, "--yes", "--custom-domain"], { fnExists: 1 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.calls, new RegExp(`CALL .*delete-api-mapping --domain-name ${CUSTOM_HOST_NAMES[1].replace(/\./g, "\\.")} `));
+  assert.doesNotMatch(r.calls, new RegExp(`CALL .*delete-domain-name --domain-name ${CUSTOM_HOST_NAMES[1].replace(/\./g, "\\.")}`));
+  assert.match(r.calls, new RegExp(`CALL .*delete-api-mapping --domain-name ${CUSTOM_HOST_NAMES[0].replace(/\./g, "\\.")} `));
+  assert.match(r.calls, new RegExp(`CALL .*delete-domain-name --domain-name ${CUSTOM_HOST_NAMES[0].replace(/\./g, "\\.")}`));
+  assert.ok(fs.existsSync(stateFile(ctx, `map-${CUSTOM_HOST_NAMES[1]}`)), "남의 매핑 표식은 그대로 있다");
 });

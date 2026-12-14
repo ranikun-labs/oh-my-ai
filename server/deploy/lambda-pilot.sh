@@ -35,7 +35,8 @@ HANDLER="server/src/lambda.handler"
 PERMISSION_SID="pilot-public-url"          # lambda:InvokeFunctionUrl (FunctionUrlAuthType NONE)
 PERMISSION_SID_INVOKE="pilot-invoke-via-url" # lambda:InvokeFunction (--invoked-via-function-url)
 # 커스텀 도메인 (RPL-521). 기본 꺼짐. --custom-domain 또는 LAMBDA_PILOT_CUSTOM_DOMAIN=1일 때만 쓴다. 절차는 CUSTOM-DOMAIN.md.
-CUSTOM_HOSTS=(api.devai.ranikunlabs.com oauth.devai.ranikunlabs.com mcp.devai.ranikunlabs.com)
+# oauth 도메인은 뺐다: OAuth Lambda(server/oauth/lambda-entry.mjs)를 배포하는 스크립트 경로가 없다 (RPL-521 F4).
+CUSTOM_HOSTS=(api.devai.ranikunlabs.com mcp.devai.ranikunlabs.com)
 CUSTOM_HOSTS_CSV="$(IFS=,; printf '%s' "${CUSTOM_HOSTS[*]}")"
 PERMISSION_SID_APIGW="pilot-apigw-invoke"    # lambda:InvokeFunction (principal apigateway.amazonaws.com, API 범위 source ARN)
 BUDGET_REGION="us-east-1"  # Budgets API 호출 리전 (실행 전 확인 필요: UNKNOWN)
@@ -797,10 +798,9 @@ $rows
 EOF_VAL
 }
 
-# 인증서를 찾거나 요청한다. 이름 3개가 정확히 같고 소유 태그가 맞는 것만 재사용한다.
-# ISSUED가 아니면 검증 CNAME을 출력하고 중단한다(그 뒤 단계는 하지 않는다).
-ensure_cert() {
-  local want found="" arn list sans status
+# 이름이 정확히 같고 소유 태그가 맞는 인증서 ARN을 낸다. 없으면 빈 문자열. 쓰기 호출은 없다.
+find_owned_cert() {
+  local want found="" arn list sans
   want="$(printf '%s\n' "${CUSTOM_HOSTS[@]}" | sort | paste -sd, -)"
   list="$(aws_probe aws_cli acm list-certificates --certificate-statuses PENDING_VALIDATION ISSUED \
     --query "CertificateSummaryList[?DomainName=='${CUSTOM_HOSTS[0]}'].CertificateArn" --output text)" \
@@ -811,12 +811,19 @@ ensure_cert() {
     sans="$(cert_sans "$arn")" || die "인증서 SAN을 읽지 못했습니다."
     if [ "$sans" = "$want" ] && cert_owned "$arn"; then found="$arn"; break; fi
   done
+  printf '%s' "$found"
+}
+
+# 인증서를 찾거나 요청한다. ISSUED가 아니면 검증 CNAME을 출력하고 중단한다(그 뒤 단계는 하지 않는다).
+ensure_cert() {
+  local status found
+  found="$(find_owned_cert)"
   if [ -n "$found" ]; then
     CERT_ARN="$found"
     log "인증서 재사용: $CERT_ARN (소유 확인 통과)"
   else
     CERT_ARN="$(aws_cli acm request-certificate --domain-name "${CUSTOM_HOSTS[0]}" \
-      --subject-alternative-names "${CUSTOM_HOSTS[1]}" "${CUSTOM_HOSTS[2]}" \
+      --subject-alternative-names "${CUSTOM_HOSTS[@]:1}" \
       --validation-method DNS \
       --tags "Key=Project,Value=$TAG_PROJECT" "Key=ManagedBy,Value=$TAG_MANAGED" \
       --query CertificateArn --output text)"
@@ -830,6 +837,41 @@ ensure_cert() {
     die "인증서가 아직 ISSUED가 아닙니다 (상태: $status). 위 CNAME을 Cloudflare에 DNS only로 넣고, 인증서가 발급된 뒤 같은 명령을 다시 실행하세요. 함수·Function URL 배포는 이미 끝났습니다."
   fi
   log "인증서 ISSUED 확인"
+}
+
+# F1: Function URL 잠금(iam·delete) 전에 커스텀 도메인이 준비됐는지 읽기만 한다.
+# 인증서 ISSUED, HTTP API 소유, 도메인 3개 소유 + 이 API에 매핑. 하나라도 아니면 잠금 호출 전에 중단한다.
+custom_domain_ready_or_die() {
+  local arn status id d mapped why=""
+  arn="$(find_owned_cert)"
+  if [ -z "$arn" ]; then
+    why="인증서가 없다"
+  else
+    status="$(aws_probe aws_cli acm describe-certificate --certificate-arn "$arn" --query Certificate.Status --output text)" \
+      || die "인증서 상태를 읽지 못했습니다."
+    if [ "$status" != "ISSUED" ]; then why="인증서가 ISSUED가 아니다 (상태: $status)"; fi
+  fi
+  id="$(find_api_id)"
+  if [ -z "$id" ]; then
+    why="${why:+$why; }HTTP API가 없다"
+  elif ! api_owned "$id"; then
+    owned_fail "HTTP API $API_NAME"
+  fi
+  for d in "${CUSTOM_HOSTS[@]}"; do
+    if ! exists_by aws_cli apigatewayv2 get-domain-name --domain-name "$d" --query DomainName --output text; then
+      why="${why:+$why; }도메인 $d가 없다"
+      continue
+    fi
+    domain_owned "$d" || owned_fail "도메인 $d"
+    mapped="$(domain_mapped_apis "$d")"
+    if [ -z "$id" ] || [ "$mapped" != "$id" ]; then
+      why="${why:+$why; }도메인 $d가 이 API에 매핑돼 있지 않다"
+    fi
+  done
+  if [ -n "$why" ]; then
+    die "커스텀 도메인이 아직 준비되지 않아 Function URL 잠금을 건너뛰었습니다. 아무것도 바꾸지 않았습니다 ($why). 커스텀 도메인 구성을 먼저 끝내세요."
+  fi
+  log "커스텀 도메인 준비 확인 (인증서 ISSUED, API·도메인 매핑 확인)"
 }
 
 # HTTP API 하나: 같은 이름이면 소유 확인 후 재사용. 통합(AWS_PROXY, payload 2.0)·$default 라우트·$default 스테이지(auto-deploy)를 맞춘다.
@@ -918,16 +960,22 @@ ensure_custom_domain() {
 
 # destroy 전용: 매핑 → 도메인 → API 순서. 인증서는 남긴다(사용 중이면 지워지지 않고, 남겨도 비용이 없다).
 destroy_custom_domain() {
-  local id d ids mid
+  local id d ids mid remaining
   id="$(find_api_id)"
   for d in "${CUSTOM_HOSTS[@]}"; do
     if exists_by aws_cli apigatewayv2 get-domain-name --domain-name "$d" --query DomainName --output text; then
-      ids="$(aws_probe aws_cli apigatewayv2 get-api-mappings --domain-name "$d" --query "Items[].ApiMappingId" --output text)" \
-        || die "API 매핑을 읽지 못했습니다."
+      # F5: 이 API의 매핑만 지운다. 다른 API를 가리키는 매핑은 건드리지 않는다.
+      ids="$(aws_probe aws_cli apigatewayv2 get-api-mappings --domain-name "$d" \
+        --query "Items[?ApiId=='$id'].ApiMappingId" --output text)" || die "API 매핑을 읽지 못했습니다."
       if [ "$ids" = "None" ]; then ids=""; fi
       for mid in $ids; do
         aws_cli apigatewayv2 delete-api-mapping --domain-name "$d" --api-mapping-id "$mid"
       done
+      remaining="$(domain_mapped_apis "$d")"
+      if [ -n "$remaining" ]; then
+        log "도메인 $d에 다른 API 매핑이 남아 있어 도메인은 지우지 않는다 (다른 API는 건드리지 않았다)"
+        continue
+      fi
       aws_cli apigatewayv2 delete-domain-name --domain-name "$d"
       log "도메인 삭제: $d"
     fi
@@ -964,6 +1012,7 @@ cmd_deploy() {
   check_package_inputs_clean
   preflight_deploy_ownership
   if [ "$CUSTOM_DOMAIN" = "1" ]; then preflight_custom_domain; fi
+  if [ -n "$FUNCTION_URL_LOCKDOWN" ]; then custom_domain_ready_or_die; fi   # F1: 잠금은 준비 뒤에만
   if function_exists; then guard_not_stopped; fi
   # 공개 베타 설정은 쓰기 전에 정한다(빈 허용 목록 거부 포함). 함수 존재 여부는 읽기만 한다.
   local know_exists=0
@@ -1237,7 +1286,10 @@ validate_common() {
   if [ -n "$BUDGET_EMAIL" ]; then validate_email "$BUDGET_EMAIL"; fi
   [[ "$CUSTOM_DOMAIN" =~ ^[01]$ ]] || die "LAMBDA_PILOT_CUSTOM_DOMAIN은 0 또는 1이어야 합니다."
   case "$FUNCTION_URL_LOCKDOWN" in
-    ""|iam) ;;
+    "") ;;
+    iam)
+      [ "$CUSTOM_DOMAIN" = "1" ] || die "--function-url-lockdown iam은 --custom-domain과 함께 써야 합니다 (잠금 전에 커스텀 도메인이 준비돼야 한다). 아무것도 바꾸지 않았습니다."
+      ;;
     delete)
       # URL을 지우면 커스텀 도메인 말고는 접근 경로가 없다. 그래서 커스텀 도메인과 --yes를 함께 요구한다.
       [ "$CUSTOM_DOMAIN" = "1" ] || die "--function-url-lockdown delete는 --custom-domain과 함께 써야 합니다 (URL을 지우면 접근 경로가 없어진다). 아무것도 바꾸지 않았습니다."
