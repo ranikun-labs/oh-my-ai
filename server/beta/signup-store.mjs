@@ -67,11 +67,17 @@ export function createSignupStore({ client, commands, tableName, identityPort, n
       const marked = await markSignedUp(table, app, accountId, now, { requireLiveTicket: false });
       return marked.signedUp ? { action: "login" } : { action: "unavailable", reason: "state_changed" };
     }
-    if (state !== "none") return { action: "unavailable", reason: state };
+    // not_started: 가입이 시작되지 않았다. 티켓이 유효하면 재개, 만료됐으면 Owner 재발급 안내(쿠키 유실·만료 포함).
     // 조회 뒤 시각을 다시 본다(조회 중 만료 경계를 넘었을 수 있다).
-    return isLive(now(), app.signupTicketExpiresAt)
-      ? { action: "resume_signup", expiresAt: app.signupTicketExpiresAt }
-      : { action: "owner_recovery_required" };
+    if (state === "not_started") {
+      return isLive(now(), app.signupTicketExpiresAt)
+        ? { action: "resume_signup", expiresAt: app.signupTicketExpiresAt }
+        : { action: "owner_recovery_required" };
+    }
+    // none: 같은 입력으로 reserveSignup을 재시도하는 경로만 허용된다. 이 모듈에는 reserve 호출이 없으므로 거부한다.
+    if (state === "none") return { action: "unavailable", reason: "reserve_retry_required" };
+    // in_progress, unknown: 처리 방식을 유지한다(거부).
+    return { action: "unavailable", reason: state };
   }
 
   /**

@@ -20,7 +20,7 @@ function setup(identityFor) {
   const invites = createInviteStore(opts);
   const accounts = new Map();
   const identityPort = identityFor ? identityFor(accounts) : {
-    async getSignupState(id) { return accounts.has(id) ? "completed" : "none"; },
+    async getSignupState(id) { return accounts.has(id) ? "completed" : "not_started"; },
     async findAccountByApplicationId(id) { return accounts.has(id) ? { accountId: accounts.get(id) } : null; },
   };
   const signup = createSignupStore({ ...opts, identityPort });
@@ -39,7 +39,7 @@ function setup(identityFor) {
 test("정상 완료의 만료 경계: Identity 조회 중에 만료 시각에 도달하면 쓰기 조건이 막고 상태는 바뀌지 않는다", async () => {
   let setClock = null;
   const s = setup((accounts) => ({
-    async getSignupState(id) { if (setClock) setClock(); return accounts.has(id) ? "completed" : "none"; },
+    async getSignupState(id) { if (setClock) setClock(); return accounts.has(id) ? "completed" : "not_started"; },
     async findAccountByApplicationId(id) { return accounts.has(id) ? { accountId: accounts.get(id) } : null; },
   }));
   const { ticket, ticketExpiresAt, applicationId } = await s.consumed();

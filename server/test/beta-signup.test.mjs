@@ -28,7 +28,7 @@ function setup() {
     malformed: false,
     async getSignupState(applicationId) {
       if (this.fail) throw new Error("identity unavailable");
-      return accounts.has(applicationId) ? "completed" : "none";
+      return accounts.has(applicationId) ? "completed" : "not_started";
     },
     async findAccountByApplicationId(applicationId) {
       this.calls.push(applicationId);

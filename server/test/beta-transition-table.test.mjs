@@ -37,7 +37,7 @@ function setup({ identity = [], account = false, plan = {}, failGetAfter = false
   const owner = createOwnerContext({ approvalRef: "RPL-464-transition" });
   let calls = 0;
   const identityPort = {
-    async getSignupState() { const s = identity[calls] ?? "none"; calls += 1; return s; },
+    async getSignupState() { const s = identity[calls] ?? "not_started"; calls += 1; return s; },
     async findAccountByApplicationId() { return account ? { accountId: "acct-transition-1" } : null; },
   };
   const operator = createOperator({ ...opts, identityPort });
@@ -116,22 +116,27 @@ const A = (over) => ({ start: "expired", identity: [], ...over });
 // 전이표 (시작 상태 × 쓰기 결과). exp는 복구 결과, record는 저장 상태다.
 const ROWS = [
   // [시작] 만료 티켓 → CAS(U) → 재조회 → 확정 쓰기(C)
-  ["T01 CAS 성공 → 확정 성공", A({ identity: ["none", "none"] }), { ok: true, action: "resume_signup", issued: true }, { hash: "new", confirmed: true }],
-  ["T02 CAS 조건 실패 → 진 쪽, 무변경", A({ identity: ["none"], plan: { swap: "cond" } }), { ok: false, reason: "state_unconfirmed" }, { hash: "old" }],
-  ["T03 CAS 응답 유실(적용됨) → 내 세대로 계속 → 확정 성공", A({ identity: ["none", "none"], plan: { swap: "applied-throw" } }), { ok: true, action: "resume_signup", issued: true }, { hash: "new", confirmed: true }],
-  ["T04 CAS 예외(미적용) → 재조회로 미적용 확인 → 무변경", A({ identity: ["none"], plan: { swap: "unapplied-throw" } }), { ok: false, reason: "state_unconfirmed" }, { hash: "old" }],
-  ["T05 CAS 예외(미적용) + 재조회 실패 → 불명, 무변경 가정 없음", A({ identity: ["none"], plan: { swap: "unapplied-throw" }, failGetAfter: true }), { ok: false, reason: "state_unconfirmed", applied: "unknown" }, { hash: "old" }],
-  ["T06 확정 쓰기 조건 실패(미적용) → 롤백 → 실패", A({ identity: ["none", "none"], plan: { confirm: "cond" } }), { ok: false, reason: "state_unconfirmed" }, { hash: "old", confirmed: true }],
-  ["T07 확정 쓰기 응답 유실(적용됨) → 재조회 확정 확인 → 성공(롤백 금지)  [B-D4M01]", A({ identity: ["none", "none"], plan: { confirm: "applied-throw" } }), { ok: true, action: "resume_signup", issued: true }, { hash: "new", confirmed: true }],
-  ["T08 확정 쓰기 예외(미적용) → 재조회 미적용 확인 → 롤백 → 실패", A({ identity: ["none", "none"], plan: { confirm: "unapplied-throw" } }), { ok: false, reason: "state_unconfirmed" }, { hash: "old", confirmed: true }],
-  ["T09 확정 쓰기 예외 + 재조회 실패 → 불명, 롤백 안 함, 미확정 유지", A({ identity: ["none", "none"], plan: { confirm: "unapplied-throw" }, failGetAfter: true }), { ok: false, reason: "state_unconfirmed", applied: "unknown" }, { hash: "new", confirmed: false }],
-  ["T10 재조회 in_progress → 롤백 성공 → 원래 사유", A({ identity: ["none", "in_progress"] }), { ok: false, reason: "identity_in_progress" }, { hash: "old", confirmed: true }],
-  ["T11 재조회 in_progress + 롤백 조건 실패 → 되돌리지 않음", A({ identity: ["none", "in_progress"], plan: { revert: "cond" } }), { ok: false, reason: "rollback_failed", applied: "not_applied" }, { hash: "new", confirmed: false }],
-  ["T12 재조회 in_progress + 롤백 예외 → 불명(applied unknown)", A({ identity: ["none", "in_progress"], plan: { revert: "unapplied-throw" } }), { ok: false, reason: "rollback_failed", applied: "unknown" }, { hash: "new", confirmed: false }],
-  ["T13 재조회 completed → 확정 완료 복구(login), 새 계정 없음", A({ identity: ["none", "completed"], account: true }), { ok: true, action: "login" }, undefined],
+  ["T01 CAS 성공 → 확정 성공", A({ identity: ["not_started", "not_started"] }), { ok: true, action: "resume_signup", issued: true }, { hash: "new", confirmed: true }],
+  ["T02 CAS 조건 실패 → 진 쪽, 무변경", A({ identity: ["not_started"], plan: { swap: "cond" } }), { ok: false, reason: "state_unconfirmed" }, { hash: "old" }],
+  ["T03 CAS 응답 유실(적용됨) → 내 세대로 계속 → 확정 성공", A({ identity: ["not_started", "not_started"], plan: { swap: "applied-throw" } }), { ok: true, action: "resume_signup", issued: true }, { hash: "new", confirmed: true }],
+  ["T04 CAS 예외(미적용) → 재조회로 미적용 확인 → 무변경", A({ identity: ["not_started"], plan: { swap: "unapplied-throw" } }), { ok: false, reason: "state_unconfirmed" }, { hash: "old" }],
+  ["T05 CAS 예외(미적용) + 재조회 실패 → 불명, 무변경 가정 없음", A({ identity: ["not_started"], plan: { swap: "unapplied-throw" }, failGetAfter: true }), { ok: false, reason: "state_unconfirmed", applied: "unknown" }, { hash: "old" }],
+  ["T06 확정 쓰기 조건 실패(미적용) → 롤백 → 실패", A({ identity: ["not_started", "not_started"], plan: { confirm: "cond" } }), { ok: false, reason: "state_unconfirmed" }, { hash: "old", confirmed: true }],
+  ["T07 확정 쓰기 응답 유실(적용됨) → 재조회 확정 확인 → 성공(롤백 금지)  [B-D4M01]", A({ identity: ["not_started", "not_started"], plan: { confirm: "applied-throw" } }), { ok: true, action: "resume_signup", issued: true }, { hash: "new", confirmed: true }],
+  ["T08 확정 쓰기 예외(미적용) → 재조회 미적용 확인 → 롤백 → 실패", A({ identity: ["not_started", "not_started"], plan: { confirm: "unapplied-throw" } }), { ok: false, reason: "state_unconfirmed" }, { hash: "old", confirmed: true }],
+  ["T09 확정 쓰기 예외 + 재조회 실패 → 불명, 롤백 안 함, 미확정 유지", A({ identity: ["not_started", "not_started"], plan: { confirm: "unapplied-throw" }, failGetAfter: true }), { ok: false, reason: "state_unconfirmed", applied: "unknown" }, { hash: "new", confirmed: false }],
+  ["T10 재조회 in_progress → 롤백 성공 → 원래 사유", A({ identity: ["not_started", "in_progress"] }), { ok: false, reason: "identity_in_progress" }, { hash: "old", confirmed: true }],
+  ["T11 재조회 in_progress + 롤백 조건 실패 → 되돌리지 않음", A({ identity: ["not_started", "in_progress"], plan: { revert: "cond" } }), { ok: false, reason: "rollback_failed", applied: "not_applied" }, { hash: "new", confirmed: false }],
+  ["T12 재조회 in_progress + 롤백 예외 → 불명(applied unknown)", A({ identity: ["not_started", "in_progress"], plan: { revert: "unapplied-throw" } }), { ok: false, reason: "rollback_failed", applied: "unknown" }, { hash: "new", confirmed: false }],
+  ["T13 재조회 completed → 확정 완료 복구(login), 새 계정 없음", A({ identity: ["not_started", "completed"], account: true }), { ok: true, action: "login" }, undefined],
   // [시작] 살아 있는 C, 미확정 U
-  ["T14 살아 있는 확정 티켓 → resume(issued:false), 쓰기 없음", { start: "live", identity: ["none"] }, { ok: true, action: "resume_signup", issued: false }, undefined],
+  ["T14 살아 있는 확정 티켓 → resume(issued:false), 쓰기 없음", { start: "live", identity: ["not_started"] }, { ok: true, action: "resume_signup", issued: false }, undefined],
   ["T15 미확정 U 표시 → 만료와 무관하게 state_unconfirmed, 재조회 없음", A({ preset: "unconfirmed", identity: [] }), { ok: false, reason: "state_unconfirmed" }, { hash: "old", confirmed: false }],
+  // [D-6, 계약 §3.11.6] 재발급은 not_started에서만. none, in_progress, unknown은 재발급 금지(쓰기 없음).
+  ["T16 진입 none → 재발급 금지(identity_none), 쓰기 없음", A({ identity: ["none"] }), { ok: false, reason: "identity_none" }, { hash: "old" }],
+  ["T17 진입 in_progress → 재발급 금지, 쓰기 없음", A({ identity: ["in_progress"] }), { ok: false, reason: "identity_in_progress" }, { hash: "old" }],
+  ["T18 진입 unknown → 재발급 금지, 쓰기 없음", A({ identity: ["unknown"] }), { ok: false, reason: "identity_unknown" }, { hash: "old" }],
+  ["T19 CAS 뒤 재조회 none → 확정하지 않고 되돌림(identity_none)", A({ identity: ["not_started", "none"] }), { ok: false, reason: "identity_none" }, { hash: "old" }],
 ];
 
 for (const [name, row, exp, rec] of ROWS) {
@@ -151,9 +156,42 @@ for (const [name, row, exp, rec] of ROWS) {
   });
 }
 
+// 계약 값 5개를 서로 합치지 않는다. 알 수 없는 값은 거부한다.
+test("getSignupState 값 5개(none, not_started, in_progress, completed, unknown)는 구분되고, 그 밖의 값은 거부된다", async () => {
+  const { lookupSignupState } = await import("../beta/common.mjs");
+  for (const v of ["none", "not_started", "in_progress", "completed", "unknown"]) {
+    assert.equal(await lookupSignupState({ getSignupState: async () => v }, "app-x"), v);
+  }
+  await assert.rejects(() => lookupSignupState({ getSignupState: async () => "started" }, "app-x"));
+});
+
+// 가입 진행(signup-store) 규칙: not_started+유효 → resume, not_started+만료 → 재발급 안내, none → reserve 재시도 전용(거부).
+test("가입 진행: not_started는 유효하면 resume, 만료면 재발급 안내, none·in_progress·unknown은 거부한다", async () => {
+  const { createSignupStore } = await import("../beta/signup-store.mjs");
+  for (const [state, live, want] of [
+    ["not_started", true, "resume"],
+    ["not_started", false, { action: "owner_recovery_required" }],
+    ["none", true, { action: "unavailable", reason: "reserve_retry_required" }],
+    ["in_progress", true, { action: "unavailable", reason: "in_progress" }],
+    ["unknown", true, { action: "unavailable", reason: "unknown" }],
+  ]) {
+    const s = setup({ live });
+    await s.apps.submitApplication({ email: EMAIL, name: "가입 진행" });
+    await s.apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-signup-state" });
+    const issued = await s.invites.issueInvite({ email: EMAIL });
+    const c = await s.invites.consumeInvite({ token: issued.token });
+    assert.equal(c.ok, true);
+    const store = createSignupStore({ ...s.opts, identityPort: { getSignupState: async () => state, findAccountByApplicationId: async () => null } });
+    if (!live) s.setTime(c.signupTicketExpiresAt + 1);
+    const r = await store.resolveSignupState({ ticket: c.signupTicket });
+    if (want === "resume") assert.deepEqual(r, { action: "resume_signup", expiresAt: c.signupTicketExpiresAt }, `${state}`);
+    else assert.deepEqual(r, want, `${state}/${live}`);
+  }
+});
+
 // [B-D4M01] 확정 쓰기 응답 유실 뒤 경쟁 요청 B: A의 성공과 B의 resume이 같은 확정 세대를 본다. 롤백되지 않는다.
 test("B-D4M01 경쟁: 확정 응답 유실 뒤 요청 B는 확정된 세대를 resume으로 보고, 저장된 세대는 A가 돌려준 세대다", async () => {
-  const s = setup({ identity: ["none", "none", "none"], plan: { confirm: "applied-throw" } });
+  const s = setup({ identity: ["not_started", "not_started", "not_started"], plan: { confirm: "applied-throw" } });
   const prior = await s.prepare();
   const a = await s.operator.recoverSignupTicket(s.owner, { email: "transition@example.com" });
   assert.equal(a.ok, true);
