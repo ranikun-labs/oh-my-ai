@@ -66,7 +66,7 @@ describe("괄호: 괄호가 우선순위를 바꾼다", () => {
 describe("미지원 식과 함수는 조용히 넘기지 않고 던진다", () => {
   const names = { "#a": "a" };
   for (const bad of [
-    "#a <> :v", "#a <= :v", "#a >= :v", "#a IN (:v)", "NOT attribute_exists(#a)",
+    "#a <> :v", "#a IN (:v)", "NOT attribute_exists(#a)",
     "begins_with(#a, :v)", "contains(#a, :v)", "size(#a) > :v", "#a BETWEEN :v AND :v",
     "attribute_exists(#a) AND", "(attribute_exists(#a)", "attribute_exists(#a) XOR attribute_exists(#a)",
     "#a = :v extra", "a = :v",
