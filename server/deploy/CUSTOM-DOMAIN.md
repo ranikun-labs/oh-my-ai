@@ -129,7 +129,7 @@ execute-api 기본 주소 차단은 두 겹이다: API를 만들 때 `--disable-
 }
 ```
 - 이미 있는 권한이다(역할 파일 `LambdaPilotFunction`). 추가할 것이 없다. 여기서는 정확히 어떤 권한이 쓰이는지 적었다.
-- 주의: 권한 문장의 `source-arn`은 `arn:aws:execute-api:ap-northeast-2:<ACCOUNT_ID>:<API_ID>/*/*`다. 끝의 `/*/*`(스테이지·메서드 전체)는 HTTP API가 쓰는 형식이며 좁힐 수 없는 와일드카드다. 계정·리전·API ID는 고정이다.
+- 권한 문장의 `source-arn`은 `arn:aws:execute-api:ap-northeast-2:<ACCOUNT_ID>:<API_ID>/*/*`다. 끝의 `/*/*`(스테이지·메서드 전체)는 HTTP API가 쓰는 형식이라 좁힐 수 없는 와일드카드다. **Owner 수용 (코디네이터 전달):** 계정·리전·API ID가 고정이므로 이 접미사를 허용한다. 요구사항의 "와일드카드 source ARN 금지"에 대한 예외다.
 
 Lockdown 전용(선택, Owner 결정 전 적용 금지). 현재 CI 역할은 `DeleteFunctionUrlConfig`와 `RemovePermission`을 **일부러 뺐다**(역할 파일 130행). 아래를 넣으면 그 제한이 풀린다.
 
@@ -142,6 +142,22 @@ Lockdown 전용(선택, Owner 결정 전 적용 금지). 현재 CI 역할은 `De
 }
 ```
 - `--function-url-lockdown delete`의 `DeleteFunctionUrlConfig`는 CI 역할에 넣지 않는다. 이 경로는 로컬에서 `--yes`로만 실행한다.
+
+## 활성화 게이트 체크리스트
+
+아래 항목을 모두 끝내기 전에는 OAuth 모드나 브라우저 호출을 켜지 않는다.
+
+- [ ] **OAuth 모드를 켜기 전: `OAUTH_RESOURCE_METADATA_URL` 설정.**
+  - 값은 `https://mcp.devai.ranikunlabs.com/.well-known/oauth-protected-resource`다. 경로는 코드의 `PRM_PATH`(`server/oauth/lambda-entry.mjs:17`)와 같다. MCP 경로 `/mcp` 아래가 아니다.
+  - 검사 규칙(`server/src/lambda.mjs` `isValidPrmUrl`): `https:`이고 사용자 정보(`user:pass@`)가 없어야 한다. 아니면 모든 요청이 고정 500으로 닫힌다.
+  - 함수 환경변수에만 설정한다. 코드에 기본값을 넣지 않는다. 값이 없으면 OAuth 모드는 fail closed다.
+  - 같은 함수의 PRM 응답 `resource`는 MCP URL과 정확히 같아야 한다(`lambda-entry.mjs` 주석). MCP URL 값은 Owner가 최종 확정한다.
+- [ ] **CORS (`https://devai.ranikunlabs.com`).** 정확히 일치하는 Origin만 허용하고 credentials를 허용한다. 기존 CSRF 방어는 그대로 둔다.
+  - 구현 위치: Beta 라우터 PR (RPL-464). 이 문서의 작업에는 포함되지 않는다.
+  - OAuth/MCP 경로는 Origin 헤더가 있는 요청을 계속 403으로 거부한다(`server/src/request-guard.mjs:160-161`). Beta 라우터 PR이 머지된 뒤에만 브라우저 호출이 가능해진다(예정).
+- [ ] **IAM source ARN 접미사 `/*/*`.** Owner 수용 완료 (위 "IAM 초안" 참조).
+- [ ] **Owner 승인 IAM 문장 적용**, 옵션 ON 실행, 검증 CNAME·도메인 CNAME 입력, 확인 절차(위 Owner 단계)를 순서대로 끝낸다.
+- [ ] **Function URL 잠금 여부**는 별도 Owner 결정이다. 커스텀 도메인 검증 뒤에만 `--function-url-lockdown`을 켠다.
 
 ## 미해결 (이 변경의 범위 밖)
 
