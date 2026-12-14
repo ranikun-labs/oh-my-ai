@@ -56,10 +56,15 @@
   - **승인 레벨 (RPL-317).** 승인 레벨(`careful`·`report`·`delegate`)에 따라 확인 범위가 달라진다. 정의는 `instructions/execution-policy.md` 승인 레벨. 고정 목록(실제 제품 보안·권한·인증 포함)과 아래 "보고만 하는 병합"의 Owner 확인 대상은 모든 레벨에서 적용되고, 레벨은 그 밖에 무엇을 묻는지만 바꾼다.
   - **보고만 하는 병합 (RPL-290, RPL-316, RPL-499, standing Owner approval).** Owner 확인 대상(아래 목록)이 아니고 아래 조건을 모두 충족하면 Owner에게 묻지 않고 병합한 뒤 결과만 보고한다. 정본: Jira RPL-290 코멘트 11107·11108, RPL-316(2026-12-07 Owner 결정: 되돌리기 어려운 것만 확인), RPL-499(2026-12-14 Owner 결정: 저장소별 통합 브랜치).
     - 저장소별 통합 브랜치(RPL-499):
-      - main 단일 저장소: docs·architecture 계열, platform-infra. 통합 브랜치는 main 하나다. 작업 브랜치 → main 병합이 곧 통합이며, 승격 단계가 없다.
-      - main 단일 중 design-system·react-product-foundation: 통합은 main이다. 릴리스(버전 태그)는 통합 병합과 분리된 경계이며 기존 버전 관리 절차를 그대로 따른다. 이 문구로 태그·릴리스 발행이 자동 허용되지 않는다.
-      - dev+main 저장소: 제품 FE·BE, oh-my-ai. 통합 브랜치는 dev이고, dev → main 승격은 Owner 확인을 받은 PR로만 한다.
-    - 대상이 위 표의 통합 브랜치다(dev+main 저장소는 dev, main 단일 저장소는 main).
+      - dev+main 저장소: oh-my-ai 하나다. dev = 개발 통합 브랜치(DEV 서버), main = 안정 릴리스 브랜치(PROD 서버).
+        - 작업 브랜치 → dev는 통합 병합(rebase merge)이다.
+        - dev → main은 승격(merge commit)이며 Owner 확인을 받은 PR로만 한다.
+        - master는 전환 중에만 일시적으로 존재한다. 통합·승격·영구 호환 브랜치로 쓰지 않는다. 대상 PR은 금지하고 base를 dev로 재지정한다. 전환 완료 후 제거한다.
+      - main 단일 저장소: 통합 브랜치는 main 하나다. 작업 브랜치 → main 병합이 곧 통합이며 승격 단계가 없다. 대상은 다음 저장소다: ranikun-labs/harness-foundation-docs, ranikun-labs/finance-harness-docs, ranikun-labs/finance-harness-architecture, ranikun-labs/carelog-architecture, ranikun-labs/shared-ai-architecture, ranikun-labs/platform-infra, ranikun-labs/react-product-foundation, ranikun-labs/design-system.
+        - ranikun-labs/design-system과 ranikun-labs/react-product-foundation(공용 라이브러리)은 통합은 main이다. 릴리스(버전 태그)는 통합 병합과 분리된 경계이며 기존 버전 관리 절차를 그대로 따른다. 이 문구로 태그·릴리스 발행이 자동 허용되지 않는다.
+      - 위 목록 밖의 저장소는 dev+main 저장소로 본다. 그 저장소의 main 대상 PR은 Owner 확인을 받는다.
+    - 대상은 저장소의 통합 브랜치다(oh-my-ai는 dev, main 단일 저장소는 main). oh-my-ai의 master 대상 PR은 금지한다.
+    - 코드 후속 반영 전에 가드가 main 병합을 거부하면 우회하지 말고 Owner 확인을 받는다.
     - 저장소 이름이나 파일 확장자(예: `.md`)만으로 저위험이라고 판단하지 않는다. 판정은 변경 내용 기준이다.
     - 위험 등급은 독립 Reviewer가 고정 HEAD 검수 결과에 명시한 것만 인정한다. Writer·Main의 자기 판정은 인정하지 않는다. Owner 확인 대상 해당 여부가 애매하면 Owner 확인 대상으로 본다.
     - 독립 Reviewer의 고정 HEAD 판정이 MERGE_READY이고, 같은 HEAD에서 필수 체크가 모두 성공하고 저장소 규칙을 충족한다.
@@ -67,8 +72,10 @@
     - 작업 브랜치 → 통합 브랜치(dev 또는 main 단일 저장소의 main)를 API로 병합할 때는 `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/merge`에 `merge_method=rebase`와 `sha=<검수 고정 HEAD 전체 SHA>`를 항상 함께 넘긴다. `merge_method`를 생략하면 GitHub 기본값인 merge commit이 생긴다. main 단일 저장소의 이 병합은 통합 병합이지 승격이 아니다.
     - dev → main 승격은 dev+main 저장소에만 적용한다. `merge_method=merge`(merge commit)로 하며, 위 rebase 규칙이 아니라 Owner 확인을 받은 PR로만 진행한다. main 단일 저장소에는 승격 단계가 없다.
     - 아래 Owner 확인 대상이 아니다.
-    - 내용 기반 Owner 확인 대상(저장소 종류와 무관): 변경 내용이 Governance(정책·승인 경계), 결정 기록, 보안·인증·권한, 계약 spec(API·이벤트·DB·권한)을 건드리면 Owner 확인 대상이다. 이 항목이 하나라도 해당하면 아래 "이 목록 밖의 변경" 예외를 적용하지 않는다.
-    - Owner 확인 대상은 되돌리기 어렵거나 실제 영향이 있는 변경만이다: 운영 배포·운영 설정, PROD DB 마이그레이션(DEV는 사전 검사 통과 시 CD 자동 적용, 파괴적 변경은 승인 주석 필수), main 승격, 보호 규칙 파일, 실제 제품(서비스)의 보안·권한·인증, 비밀값(secret). (정본: Jira RPL-387, 2026-12-08 Owner 결정) 이 목록 밖의 변경은 하네스 가드·훅, 하네스 승인 경계 문구, 내부 데이터 안전 로직, CI 테스트·계약 테스트 변경이어도 Owner에게 묻지 않고 병합 후 보고한다. 단 보호 규칙 파일로 지정된 계약 테스트·규칙 파일(예: `scripts/test-git-rules-contract.mjs`)은 이 예외에서 제외하며 Owner 확인 대상이다.
+    - Owner 확인 대상은 두 가지다: 고정 목록과 내용 기반 항목.
+      - 내용 기반 항목(저장소 종류와 무관): 변경이 Governance(정책·승인 경계), 보안·인증·권한, 중요 계약 spec(API·이벤트·DB·권한)을 건드리면 Owner 확인 대상이다. 이 항목에 해당하면 아래 "이 목록 밖의 변경" 예외를 적용하지 않는다.
+      - 고정 목록(되돌리기 어렵거나 실제 영향이 있는 변경): 운영 배포·운영 설정, PROD DB 마이그레이션(DEV는 사전 검사 통과 시 CD 자동 적용, 파괴적 변경은 승인 주석 필수), main 승격, 보호 규칙 파일, 실제 제품(서비스)의 보안·권한·인증, 비밀값(secret). (정본: Jira RPL-387, 2026-12-08 Owner 결정)
+    - 고정 목록과 내용 기반 항목 밖의 변경(하네스 가드·훅, 내부 데이터 안전 로직, CI 테스트 변경 등)은 Owner에게 묻지 않고 병합 후 보고한다. 단 보호 규칙 파일로 지정된 계약 테스트·규칙 파일(예: `scripts/test-git-rules-contract.mjs`)은 이 예외에서 제외하며 Owner 확인 대상이다.
     - PROD = 운영 트래픽·운영 데이터를 가진 DB. PROD와 같은 DB·클러스터를 공유하거나 판정이 애매하면 PROD로 본다.
     - DEV 자동 적용은 해당 저장소 CD에 사전 검사가 있을 때만 한다. 없으면 Owner 확인.
     - dev 병합은 PROD 적용 승인이 아니다.
