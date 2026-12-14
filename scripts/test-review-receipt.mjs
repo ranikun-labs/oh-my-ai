@@ -858,8 +858,8 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(JSON.parse(readFileSync(receiptFilePath(ROOT, REPO, PR), "utf8")).reviewer_provider, "claude");
   n++; console.log("ok - RPL-395: CLI provider 생략 시 claude 로 저장된다");
 
-  // CLI: 알 수 없는 provider 는 사용법 오류(종료 2)다.
-  const badProv = spawnSync(process.execPath, [CLI, "record", ...base, "--verdict", "MERGE_READY", "--grade", "gate", "--reviewer-provider", "bogus",
+  // CLI: 형식이 맞지 않는 provider 는 사용법 오류(종료 2)다. RPL-460 이후 고정 목록 대신 형식만 본다(형식 맞는 이름은 정책 판정이 거부한다).
+  const badProv = spawnSync(process.execPath, [CLI, "record", ...base, "--verdict", "MERGE_READY", "--grade", "gate", "--reviewer-provider", "Bogus!",
     "--reviewer-model", "prov-a-m1", "--reviewer-effort", "high", "--round", "1", "--blocker", "0", "--major", "0", "--minor", "0",
     "--reviewer-id", "r1", "--writer-id", "w1"], { encoding: "utf8", env: privEnv });
   assert.equal(badProv.status, 2);
@@ -1804,6 +1804,40 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(denied(squashOut), true);
   assert.match(reasonOf(squashOut), new RegExp(`merge_method=${active.mergeMethod}`), "훅 거부 사유는 활성 정책의 병합 방식을 말해야 한다");
   n++; console.log("ok - RPL-511 #417 (d): 훅·검증·pr-finish 기본 경로는 같은 활성 정책(신뢰 기준)을 쓴다");
+}
+
+// ---- RPL-460 PR1: provider 중립 기반(비활성). 검수 경로·증거 출처 필드와 형식 검사만 추가한다. ----
+{
+  // 검수 경로: 옛 영수증은 provider 로 읽고, 명시 값이 있으면 그대로 쓴다.
+  assert.equal(RR.reviewRouteOf({ reviewer_provider: "external" }), "EXTERNAL");
+  assert.equal(RR.reviewRouteOf({ reviewer_provider: "codex" }), "INTERNAL");
+  assert.equal(RR.reviewRouteOf({}), "INTERNAL");
+  assert.equal(RR.reviewRouteOf({ reviewer_provider: "codex", review_route: "EXTERNAL" }), "EXTERNAL");
+  n++; console.log("ok - RPL-460 PR1: 옛 provider=external 영수증은 EXTERNAL 로 읽고, 나머지는 INTERNAL 이다");
+
+  // 형식 검사: 고정 목록을 없앴으므로 형식만 본다. 정책 판정은 따로 한다.
+  assert.equal(RR.receiptShapeProblem(good({ reviewer_provider: "my-llm" })), null);
+  assert.equal(RR.receiptShapeProblem(good({ reviewer_provider: "external", external_reviewer: "x" })) !== null, true);
+  assert.notEqual(RR.receiptShapeProblem(good({ reviewer_provider: "Bad Name!" })), null);
+  assert.notEqual(RR.receiptShapeProblem(good({ reviewer_provider: "a".repeat(33) })), null);
+  assert.equal(RR.receiptShapeProblem(good({ reviewer_provider: "codex" })), null);
+  // 검수 경로와 provider 는 서로 맞아야 한다.
+  assert.notEqual(RR.receiptShapeProblem(good({ review_route: "FOO" })), null);
+  assert.notEqual(RR.receiptShapeProblem(good({ review_route: "EXTERNAL", reviewer_provider: "codex" })), null);
+  assert.notEqual(RR.receiptShapeProblem(good({ review_route: "INTERNAL", reviewer_provider: "external" })), null);
+  assert.notEqual(RR.receiptShapeProblem(good({ evidence_source: "bogus" })), null);
+  assert.equal(RR.receiptShapeProblem(good({ reviewer_provider: "codex", review_route: "INTERNAL", evidence_source: "observed" })), null);
+  n++; console.log("ok - RPL-460 PR1: provider 는 형식만 검사하고, 검수 경로·증거 출처 값은 허용 목록으로 거른다");
+
+  // 증거 출처: 런타임 관측이 아닌 출처의 강도는 UNKNOWN 으로 낮춘다. observed 와 출처 없음(옛 영수증)은 기존 동작.
+  const base = { reviewer_provider: "codex", reviewer_model: "prov-a-m1", reviewer_effort: "high" };
+  const eff = (extra) => RR.effortFields(good({ ...base, ...extra })).effective;
+  assert.equal(eff({ evidence_source: "owner_relayed" }), "UNKNOWN");
+  assert.equal(eff({ evidence_source: "self_report" }), "UNKNOWN");
+  assert.equal(eff({ evidence_source: "external_raw" }), "UNKNOWN");
+  assert.equal(eff({ evidence_source: "observed" }), "high");
+  assert.equal(eff({}), "high", "출처가 없는 옛 영수증은 기존 동작을 유지한다");
+  n++; console.log("ok - RPL-460 PR1: owner_relayed·self_report·external_raw 는 강도 관측으로 승격되지 않고, observed 와 옛 영수증은 그대로다");
 }
 
 rmSync(stateHome, { recursive: true, force: true });

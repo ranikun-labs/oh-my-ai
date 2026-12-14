@@ -24,6 +24,18 @@ export const REVIEWER_PROVIDERS = Object.freeze(["codex", "claude"]);
 // verdict_text_sha256 은 "기록 무결성"(기록 뒤 원문이 바뀌지 않았는지)용이지 신원 인증이 아니다. 판정자가 누구인지는 owner_confirmation 이 근거이며 서명이 아니다.
 export const EXTERNAL_PROVIDER = "external";
 export const RECEIPT_PROVIDERS = Object.freeze([...REVIEWER_PROVIDERS, EXTERNAL_PROVIDER]);
+// RPL-460: provider 이름 형식(고정 목록 아님). 판정 가능 여부는 policyProviderOf·비공개 정책이 정한다.
+const PROVIDER_FORMAT_RE = /^[a-z][a-z0-9-]{0,31}$/;
+export const isReceiptProviderFormat = (v) => v === EXTERNAL_PROVIDER || (typeof v === "string" && PROVIDER_FORMAT_RE.test(v));
+// RPL-460 PR1: 검수 경로. 옛 영수증은 provider="external" 이면 EXTERNAL, 그 밖은 INTERNAL 로 읽는다(하위 호환).
+export const REVIEW_ROUTES = Object.freeze(["INTERNAL", "EXTERNAL"]);
+export function reviewRouteOf(r) {
+  if (r.review_route !== undefined) return r.review_route;
+  return r.reviewer_provider === EXTERNAL_PROVIDER ? "EXTERNAL" : "INTERNAL";
+}
+// RPL-460 PR1: 증거 출처. observed 만 런타임 관측으로 인정한다. owner_relayed(Owner 가 전달한 기록)·external_raw·self_report 는
+// 관측으로 승격하지 않는다. 없으면(옛 영수증) 기존 규칙을 그대로 따른다.
+export const EVIDENCE_SOURCES = Object.freeze(["observed", "external_raw", "owner_relayed", "self_report"]);
 export const sha256Hex = (text) => createHash("sha256").update(text, "utf8").digest("hex");
 const nonEmptyString = (v) => typeof v === "string" && v.trim() !== "";
 // RPL-421: 영수증 provider(claude|codex)와 비공개 정책 review_grades 의 provider(anthropic|openai)는 이름 체계가 다르다.
@@ -343,7 +355,14 @@ export function effortFields(r) {
   const requested = r.reviewer_effort_requested ?? r.reviewer_effort;
   const evidence = r.effort_evidence ?? "requested_only";
   const declared = r.reviewer_effort_effective ?? EFFORT_UNKNOWN;
-  return { requested, effective: evidence === "runtime_observed" && runnerBindingMatches(r) ? declared : EFFORT_UNKNOWN, evidence };
+  const observed = evidence === "runtime_observed" && runnerBindingMatches(r) && evidenceSourceAllowsObserved(r);
+  return { requested, effective: observed ? declared : EFFORT_UNKNOWN, evidence };
+}
+
+// RPL-460 PR1: owner_relayed·external_raw·self_report 로 기록된 강도는 런타임 관측이 아니다. 출처가 없으면(옛 영수증) 기존 동작.
+function evidenceSourceAllowsObserved(r) {
+  if (r.evidence_source === undefined) return true;
+  return r.evidence_source === "observed";
 }
 
 // RPL-401: Codex 실행 결과에서 온 관측 강도는 그 결과가 가리킨 검수(repo·PR·HEAD·검수자)와 영수증이 같을 때만 인정한다.
@@ -388,7 +407,16 @@ export function receiptShapeProblem(r) {
   if (typeof r.head_sha !== "string" || !SHA_RE.test(r.head_sha)) return "head_sha는 40자리 소문자 hex여야 합니다";
   if (typeof r.verdict !== "string") return "verdict 누락";
   if (!GRADE_ORDER.includes(r.grade)) return `grade는 ${GRADE_ORDER.join("|")} 중 하나여야 합니다`;
-  if (r.reviewer_provider !== undefined && !RECEIPT_PROVIDERS.includes(r.reviewer_provider)) return `reviewer_provider는 ${RECEIPT_PROVIDERS.join("|")} 중 하나여야 합니다`;
+  // RPL-460: provider 는 고정 목록이 아니라 형식만 검사한다. 어떤 provider 가 판정 가능한지는 비공개 정책 매핑(policyProviderOf)이 정한다.
+  if (r.reviewer_provider !== undefined && !(r.reviewer_provider === EXTERNAL_PROVIDER || PROVIDER_FORMAT_RE.test(r.reviewer_provider))) {
+    return `reviewer_provider는 소문자 영문으로 시작하는 1~32자 형식이어야 합니다(외부는 ${EXTERNAL_PROVIDER})`;
+  }
+  // RPL-460: 검수 경로(review_route)와 증거 출처(evidence_source)는 선택 필드다. 없으면 기존 의미를 그대로 쓴다.
+  if (r.review_route !== undefined && !REVIEW_ROUTES.includes(r.review_route)) return `review_route는 ${REVIEW_ROUTES.join("|")} 중 하나여야 합니다`;
+  if (r.review_route !== undefined && (r.review_route === "EXTERNAL") !== (r.reviewer_provider === EXTERNAL_PROVIDER)) {
+    return "review_route 와 reviewer_provider(external)가 서로 맞지 않습니다";
+  }
+  if (r.evidence_source !== undefined && !EVIDENCE_SOURCES.includes(r.evidence_source)) return `evidence_source는 ${EVIDENCE_SOURCES.join("|")} 중 하나여야 합니다`;
   if (r.review_kind !== undefined && !REVIEW_KINDS.includes(r.review_kind)) return `review_kind는 ${REVIEW_KINDS.join("|")} 중 하나여야 합니다`;
   if (r.review_kind === "delta") {
     if (typeof r.base_sha !== "string" || !SHA_RE.test(r.base_sha)) return "delta 검수 기록은 base_sha(40자리 소문자 hex)가 필요합니다";

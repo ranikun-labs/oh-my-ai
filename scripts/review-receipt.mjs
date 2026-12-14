@@ -17,7 +17,7 @@
 // 저장 위치: ${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/review-receipts/ (OH_MY_AI_STATE_ROOT 로 덮어쓸 수 있다).
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
-import { RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN } from "./lib/review-receipt.mjs";
+import { RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, isReceiptProviderFormat, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN } from "./lib/review-receipt.mjs";
 import { EFFORT_LEVELS } from "./lib/model-policy.mjs";
 import { receiptEffortFromRunnerResult } from "./lib/cross-runtime-codex-observe.mjs";
 
@@ -55,8 +55,9 @@ export function parseCliArgs(argv) {
   if (!SHA_RE.test(raw.sha ?? "")) throw new Error("--sha 는 40자리 소문자 hex 전체 SHA여야 합니다");
   const base = { cmd, repo: raw.repo, pr: Number(raw.pr), sha: raw.sha };
   if (cmd === "verify") return base;
-  if (raw.reviewer_provider !== undefined && !RECEIPT_PROVIDERS.includes(raw.reviewer_provider)) {
-    throw new Error(`--reviewer-provider 는 ${RECEIPT_PROVIDERS.join("|")} 중 하나여야 합니다`);
+  // RPL-460: provider 는 형식만 검사한다. 판정 가능 여부는 비공개 정책 매핑이 정한다(목록 하드코딩 제거).
+  if (raw.reviewer_provider !== undefined && !isReceiptProviderFormat(raw.reviewer_provider)) {
+    throw new Error(`--reviewer-provider 는 소문자 영문으로 시작하는 1~32자 형식이어야 합니다(외부는 ${EXTERNAL_PROVIDER})`);
   }
   const isExternal = raw.reviewer_provider === EXTERNAL_PROVIDER;
   // summary 는 Owner 에게 보여 줄 구조화 요약과 해시만 출력한다(기록하지 않는다). 그래서 owner_confirmation 은 필수가 아니다.
