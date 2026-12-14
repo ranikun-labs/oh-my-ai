@@ -6,6 +6,7 @@ license: MIT
 compatibility: Designed for Claude Code or similar AI coding agents, and for projects using Golang.
 metadata:
   author: samber
+  source: samber/cc-skills-golang
   version: "1.1.2"
   summary: Golang 의존성 주입 설계 가이드
   routing:

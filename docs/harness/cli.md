@@ -199,7 +199,7 @@ Library 는 기본으로 링크하지 않고 `--with <id>` 로만 추가한다. 
 ## 테스트
 
 ```bash
-make test-oh-my-ai-cli      # scripts/test-oh-my-ai-cli.mjs (임시 HOME/XDG, 로컬 bare 원격, 네트워크 없음)
+make test-oh-my-ai-cli      # scripts/test-oh-my-ai-cli*.mjs 2개 (임시 HOME/XDG, 로컬 bare 원격, 네트워크 없음; doctor·install·update 케이스는 파일을 나눠 러너 300초 제한에 여유를 둠)
 make test-skill-discovery
 make test-routing-fixtures
 make test-work-start-fixtures

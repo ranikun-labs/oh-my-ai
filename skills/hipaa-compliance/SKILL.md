@@ -3,6 +3,8 @@ name: hipaa-compliance
 description: HIPAA-specific entrypoint for healthcare privacy and security work. Use when a task is explicitly framed around HIPAA, PHI handling, covered entities, BAAs, breach posture, or US healthcare compliance requirements.
 origin: ECC direct-port adaptation
 version: "1.0.0"
+metadata:
+  source: affaan-m/everything-claude-code
 ---
 
 # HIPAA Compliance

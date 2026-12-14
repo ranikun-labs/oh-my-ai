@@ -61,6 +61,7 @@ A delegation where the Writer finishes without Main intervention still requires 
   child's pgid equals its pid). So a runner killed mid-run (SIGKILL skips cleanup) still leaves the live child
   recorded, and manual release refuses while that group is alive. The window between spawn and the write
   is not covered; it is synchronous code, so a signal cannot land in it.
+- RPL-401: 영수증(`review-receipt`)에 넘길 때는 `receiptEffortFromRunnerResult` 변환 결과만 쓴다. 이는 실행 설정(강도) 증거일 뿐이며 사고량·검수 품질을 증명하지 않고, 합성 fixture PASS는 실제 Codex 실행 증거가 아니다.
 - Manual release (operator only): `node scripts/cross-runtime-codex-run.mjs --release-writer-lock <taskId> --by <who> --reason <text>`.
   It refuses with `LOCK_PROCESS_ALIVE` while any recorded pid (or its process group) is alive, and with
   `LOCK_STATE_UNKNOWN` for an unconfirmed record that lists no pids or on Windows. Each release is appended to

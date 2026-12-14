@@ -846,11 +846,18 @@ function policyLines(repoRoot, env) {
 }
 
 // RPL-214: 안전 훅이 실제로 동작을 보장하는지 진단한다. "등록됨"과 "보장됨"은 다르다.
-// Claude 훅 래퍼는 $HOME/.local/bin/oh-my-ai 가 실행 가능할 때만 CLI를 부르고, 아니면 무음 no-op(exit 0)이다.
-// 그래서 CLI 부재를 정상 보호로 보고하지 않는다. Codex는 codex/hooks.json 에 정의된 이벤트로 판정한다.
+// Claude·Codex 훅 래퍼(claude/settings.json, codex/hooks.json)는 LOCAL_BIN과 무관하게 $HOME/.local/bin/oh-my-ai 를 하드코딩해 부른다.
+// 이 파일이 실행 가능할 때만 CLI를 부르고, 아니면 무음 no-op(exit 0)이다.
+// 판정 기준은 LOCAL_BIN이 아니라 훅 래퍼가 실제로 호출하는 경로다. LOCAL_BIN에만 있는 CLI는 훅을 보호하지 못한다.
+// 래퍼를 LOCAL_BIN을 따르게 고치지 않은 이유: 훅 명령은 정적 설정 파일이라 사용자 환경변수에 따라 동작이 달라지면 안 된다. 판정 쪽만 고친다.
 export function safeHookGuarantee(repoRoot, env) {
   const dirs = dirsFor(env);
-  const cliPath = path.join(dirs.localBin, ALIAS);
+  const hookBin = path.join(env.HOME || os.homedir(), ".local", "bin");
+  const cliPath = path.join(hookBin, ALIAS);
+  const localBinMismatch = path.resolve(dirs.localBin) !== path.resolve(hookBin);
+  const mismatchReason = localBinMismatch
+    ? `LOCAL_BIN(${dirs.localBin})이 훅 래퍼 경로(${hookBin})와 다릅니다. 훅은 LOCAL_BIN을 보지 않으므로 LOCAL_BIN을 해제하거나 ${hookBin} 에 설치하세요`
+    : null;
   // 훅 래퍼는 [ -x ] 로 판정하므로 링크 정상(ready)만으로는 부족하고 실행 비트까지 본다.
   const linkState = entrypointState(repoRoot, cliPath);
   const cliState = linkState === "ready" && !isExecutable(cliPath) ? "not-executable" : linkState;
@@ -865,18 +872,20 @@ export function safeHookGuarantee(repoRoot, env) {
     cli: { path: cliPath, state: cliState, ready: cliReady },
     path_has_local_bin: pathHasDir(env, dirs.localBin),
     claude: {
-      guaranteed: cliReady && claudeHooksReady && claudeGuarded,
+      guaranteed: cliReady && claudeHooksReady && claudeGuarded && !localBinMismatch,
       reasons: [
         ...(cliReady ? [] : [`CLI(${ALIAS}) ${cliState}: 훅 래퍼가 무음 no-op으로 통과시킵니다`]),
+        ...(mismatchReason ? [mismatchReason] : []),
         ...(claudeHooksReady ? [] : [`훅 상태 configured=${hooks.claude.configured}, enabled=${hooks.claude.enabled}`]),
         ...(claudeGuarded ? [] : ["PreToolUse 가드 이벤트가 정의되지 않았습니다"]),
       ],
     },
     codex: {
-      guaranteed: codexGuarded && cliReady,
+      guaranteed: codexGuarded && cliReady && !localBinMismatch,
       reasons: [
         ...(codexGuarded ? [] : [`codex/hooks.json 에 PreToolUse·Stop 가드가 없습니다 (정의된 이벤트: ${codexEvents.join(", ") || "none"})`]),
         ...(cliReady ? [] : [`CLI(${ALIAS}) ${cliState}: 훅 래퍼가 무음 no-op입니다`]),
+        ...(mismatchReason ? [mismatchReason] : []),
       ],
     },
   };

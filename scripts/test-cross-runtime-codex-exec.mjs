@@ -11,7 +11,8 @@ import { spawn } from "node:child_process";
 import { buildCodexExecArgs as buildArgs, resolveCodexExecutable, buildSpawnEnv, classifyLoginStatus,
   classifyUsage, RUNNER_PRECONDITIONS } from "./lib/cross-runtime-codex-exec.mjs";
 import { summarizeExecEvents, extractEffectiveSettings, evaluateExecOutcome, normalizeSandbox,
-  usageDelta } from "./lib/cross-runtime-codex-observe.mjs";
+  usageDelta, receiptEffortFromRunnerResult } from "./lib/cross-runtime-codex-observe.mjs";
+import { parseCliArgs as parseReceiptArgs } from "./review-receipt.mjs";
 
 function buildCodexExecArgs(request) {
   return buildArgs(request, "linux");
@@ -363,6 +364,72 @@ test("optional usage delta", () => assert.deepEqual(usageDelta(
 { input_tokens: 10, cached_input_tokens: 3, output_tokens: 2, reasoning_output_tokens: 2, nonCachedInput: 7 }));
 test("optional usage decreases", () => assert.equal(usageDelta(
   { ...validTokens, reasoning_output_tokens: 2 }, { ...validTokens, reasoning_output_tokens: 1 }), "UNKNOWN"));
+
+// RPL-401: 합성 fixture 기반 관측 강도 변환 테스트. 실제 Codex 실행 증거가 아니다.
+{
+  const receiptRequested = { model: request.model, effort: "low", sandbox: "read-only", cwd: request.cwd };
+  const receiptEvents = summarizeExecEvents([started, turnStarted, completed].join("\n"));
+  const receiptEffective = extractEffectiveSettings(fixture("rollout-terra-low.jsonl"));
+  const receiptOutcome = evaluateExecOutcome({ requested: receiptRequested, exitCode: 0, timedOut: false,
+    events: receiptEvents, effective: receiptEffective });
+  const runnerShape = (overrides = {}) => ({ ...receiptOutcome, threadId: receiptEvents.threadId,
+    turnId: receiptEffective.turnId, requested: receiptRequested,
+    effective: { model: receiptEffective.model, effort: receiptEffective.effort,
+      sandbox: normalizeSandbox(receiptEffective.sandbox), cwd: receiptEffective.cwd,
+      modelProvider: receiptEffective.modelProvider },
+    processTreeExitConfirmed: true, retryAllowed: true, ...overrides });
+  const expectation = { expectedModel: request.model, expectedEffort: "low" };
+  const SHA40 = "1234567890abcdef1234567890abcdef12345678";
+  const receiptArgv = conv => ["record", "--repo", "ranikun-labs/oh-my-ai", "--pr", "1", "--sha", SHA40,
+    "--verdict", "MERGE_READY", "--grade", "standard", "--reviewer-provider", "codex",
+    "--reviewer-model", conv.model ?? request.model, "--reviewer-effort", conv.effortRequested ?? "low",
+    ...(conv.ok ? ["--reviewer-effort-effective", conv.effortEffective] : []),
+    "--round", "1", "--blocker", "0", "--major", "0", "--minor", "0", "--reviewer-id", "r1", "--writer-id", "w1"];
+
+  test("RPL-401 synthetic fixture converts to observed effort", () => {
+    assert.equal(receiptOutcome.status, "SUCCEEDED");
+    assert.deepEqual(receiptEffortFromRunnerResult(runnerShape(), expectation), { ok: true, provider: "codex",
+      model: request.model, effortRequested: "low", effortEffective: "low", threadId: receiptEvents.threadId,
+      turnId: receiptEffective.turnId });
+  });
+  test("RPL-401 converted result records runtime_observed through receipt parser", () => {
+    const conv = receiptEffortFromRunnerResult(runnerShape(), expectation);
+    const opts = parseReceiptArgs(receiptArgv(conv));
+    assert.equal(opts.effort_evidence, "runtime_observed");
+    assert.equal(opts.reviewer_effort_effective, "low");
+  });
+  test("RPL-401 rejected conversion leaves effort UNKNOWN in receipt parser", () => {
+    const conv = receiptEffortFromRunnerResult(runnerShape({ processTreeExitConfirmed: false }), expectation);
+    assert.equal(conv.ok, false);
+    const opts = parseReceiptArgs(receiptArgv(conv));
+    assert.equal(opts.effort_evidence, "requested_only");
+    assert.equal(opts.reviewer_effort_effective, "UNKNOWN");
+  });
+  for (const [label, overrides, code] of [
+    ["indeterminate status", { status: "INDETERMINATE", code: "EXIT_UNKNOWN" }, "NOT_SUCCEEDED"],
+    ["failed status", { status: "FAILED" }, "NOT_SUCCEEDED"],
+    ["effort null", { effective: { model: request.model, effort: null, sandbox: "read-only", cwd: request.cwd,
+      modelProvider: "openai" } }, "EFFORT_MISMATCH"],
+    ["effort UNKNOWN from null-effort rollout", { effective: { ...extractEffectiveSettings(
+      fixture("rollout-null-effort.jsonl")), model: request.model, cwd: request.cwd, modelProvider: "openai",
+      sandbox: "read-only" } }, "EFFORT_MISMATCH"],
+    ["effort outside policy range", { effective: { model: request.model, effort: "ultra", sandbox: "read-only",
+      cwd: request.cwd, modelProvider: "openai" } }, "EFFORT_MISMATCH"],
+    ["process tree unconfirmed", { processTreeExitConfirmed: false }, "PROCESS_TREE_UNCONFIRMED"],
+    ["empty thread id", { threadId: "" }, "THREAD_ID_MISSING"],
+    ["empty turn id", { turnId: "" }, "TURN_ID_MISSING"],
+  ]) {
+    test(`RPL-401 rejects ${label}`, () => {
+      const result = receiptEffortFromRunnerResult(runnerShape(overrides), expectation);
+      assert.deepEqual(result, { ok: false, code });
+      assert.ok(!("finalMessage" in result) && !("usage" in result));
+    });
+  }
+  test("RPL-401 rejects out-of-range expected effort", () => assert.deepEqual(
+    receiptEffortFromRunnerResult(runnerShape({ effective: { model: request.model, effort: "ultra",
+      sandbox: "read-only", cwd: request.cwd, modelProvider: "openai" } }),
+    { expectedModel: request.model, expectedEffort: "ultra" }), { ok: false, code: "EXPECTED_INVALID" }));
+}
 
 const directory = mkdtempSync(path.join(tmpdir(), "fake-codex-"));
 async function runFake(scenario, timeoutMs, record = true) {
