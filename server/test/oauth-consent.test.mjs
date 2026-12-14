@@ -23,11 +23,13 @@ const LAMBDA_MAX = 900; // Lambda 최대 실행 시간(초). 쓰기 지연 상�
 const W = 1200;
 const FLOOR_OFF = 80 + W;
 const REUSE = 8 * 60 * 60; // 재사용 상한 8시간
+// 시계 동기화 상태 판독. 기존 픽스처는 정상 동기화 상태로 둔다(fail-closed 판정은 별도 테스트).
+const SYNCED = () => "synced";
 
 // 기본 OAuth 시계는 T1로 고정한다. 신선도 조건(now − 70초)이 모든 기존 동의 시각을 통과시키도록 한다.
 function setup(now = () => T1) {
   const ddb = createFakeDynamo();
-  const store = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now });
+  const store = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now, syncState: SYNCED });
   const rec = () => ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
   // 같은 consentedAt이면 같은 ref를 쓴다(같은 시도). 다른 시도를 흉내 내려면 ref를 넘긴다.
   const consent = (consentedAt, ref = `ref-${consentedAt}`) => store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt, consentRef: ref });
@@ -49,7 +51,7 @@ function setupRecorded(now = () => T1) {
   const ddb = createFakeDynamo();
   const sent = [];
   const wrapped = { send: async (cmd) => { sent.push(cmd); return ddb.client.send(cmd); } };
-  const store = createConsentStore({ client: wrapped, commands, tableName: TABLE, now });
+  const store = createConsentStore({ client: wrapped, commands, tableName: TABLE, now, syncState: SYNCED });
   return { ddb, store, sent, rec: () => ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }) };
 }
 
@@ -233,7 +235,7 @@ describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W_max) · 세 분기 h1�
   test("h1→h2 재선택: 분기 사이에 동의 기록이 끼어들어도 결과는 max(기존, 하한)이다(T8 나)", async () => {
     const ddb = createFakeDynamo();
     ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, ttl: T1 + 500 });
-    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => T1 + 300 });
+    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 + 300 });
     let injected = false;
     const store = createConsentStore({
       client: {
@@ -248,7 +250,7 @@ describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W_max) · 세 분기 h1�
       },
       commands,
       tableName: TABLE,
-      now: () => T1 + 300,
+      syncState: SYNCED, now: () => T1 + 300,
     });
     assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: true });
     assert.equal(injected, true, "전제: h2 사이에 동의가 끼어들었다");
@@ -276,7 +278,7 @@ describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W_max) · 세 분기 h1�
       },
       commands,
       tableName: TABLE,
-      now: () => T1,
+      syncState: SYNCED, now: () => T1,
     });
     assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }), { markerOk: false, markerWritten: false, reason: "unsettled" });
     assert.equal(attempts, 3, "UpdateItem 시도는 정확히 3회다");
@@ -299,7 +301,7 @@ describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W_max) · 세 분기 h1�
       },
       commands,
       tableName: TABLE,
-      now: () => T1,
+      syncState: SYNCED, now: () => T1,
     });
     await assert.rejects(store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }), (err) => err.name === "StorageUnavailableError" || err.constructor.name === "StorageUnavailableError");
     const ttl = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).ttl;
@@ -321,14 +323,14 @@ describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W_max) · 세 분기 h1�
     await consent(T1 + 100, "a");
     await disconnect(T1 + 100);
     await assert.rejects(
-      ddb.client.send(new commands.TransactWriteCommand({ TransactItems: [store.grantConditionCheck({ accountId: ACC, clientId: CLI })] })),
+      ddb.client.send(new commands.TransactWriteCommand({ TransactItems: [store.grantConditionCheck({ accountId: ACC, clientId: CLI, consentRef: "a", consentedAt: T1 + 100 })] })),
       (err) => err.name === "TransactionCanceledException",
     );
   });
   test("연속 해제 + 같은 요청 재전송: 마커와 ttl이 줄지 않고 마지막 해제의 하한을 넘지 않는다", async () => {
     const ddb = createFakeDynamo();
     ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, ttl: T1 + 500 });
-    const store = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => T1 + 300 });
+    const store = createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 + 300 });
     const rec = () => ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
     await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 });
     const ttl = rec().ttl;
@@ -341,7 +343,7 @@ describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W_max) · 세 분기 h1�
   test("[범위 밖] 쓰기 지연이 W_max를 넘는 경우는 계약이 다룬다. 모듈이 보장하는 것은 하한 시각(해제 + 80초 + W_max)까지다", async () => {
     const ddb = createFakeDynamo();
     ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, ttl: T1 + 500 });
-    await createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => T1 }).disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 });
+    await createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 }).disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 });
     assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).ttl, T1 + 100 + 80 + W, "보장 구간의 끝");
   });
 });
@@ -368,7 +370,7 @@ describe("Consent 쓰기: SDK 자동 재시도 없음(시도 1회)과 앱 재시
       },
       commands,
       tableName: TABLE,
-      now: () => clock,
+      syncState: SYNCED, now: () => clock,
     });
     const args = { accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 + 95, consentRef: "retry" };
     assert.deepEqual(await store.record(args), { written: false, reason: "write_unknown" }, "첫 시도는 실제 적용 여부를 모른다");
@@ -382,7 +384,7 @@ describe("W_max 경계: 쓰기 지연이 하한 안에 있으면 해제 전 동�
   test("지연이 하한 직전(1279초)이면 옛 동의는 거부된다", async () => {
     const ddb = createFakeDynamo();
     let clock = T1 + 96;
-    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => clock });
+    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => clock });
     const store = createConsentStore({
       client: {
         send: async (cmd) => {
@@ -395,7 +397,7 @@ describe("W_max 경계: 쓰기 지연이 하한 안에 있으면 해제 전 동�
       },
       commands,
       tableName: TABLE,
-      now: () => clock,
+      syncState: SYNCED, now: () => clock,
     });
     assert.deepEqual(await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 + 95, consentRef: "edge" }), { written: false, reason: "stale" });
   });
@@ -406,7 +408,7 @@ describe("쓰기 지연: W보다 짧으면 해제 전 동의는 계속 거부된
   async function staleAfterDelay(delay) {
     const ddb = createFakeDynamo();
     let clock = T1 + 96;
-    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => clock });
+    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => clock });
     const store = createConsentStore({
       client: {
         send: async (cmd) => {
@@ -420,7 +422,7 @@ describe("쓰기 지연: W보다 짧으면 해제 전 동의는 계속 거부된
       },
       commands,
       tableName: TABLE,
-      now: () => clock,
+      syncState: SYNCED, now: () => clock,
     });
     return store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 + 95, consentRef: "d" + delay });
   }
@@ -552,7 +554,7 @@ describe("S2 · S7 지연 쓰기와 재시도(계약 (f) 쓰기 지연, (i) 재�
     // 해제 기록의 보관 기간이 짧았다면 이 시점에 항목이 사라질 수 있다. 보관 기간이 길어 마커가 남는다.
     const ddb = createFakeDynamo();
     let clock = T1 + 96;
-    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => clock });
+    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => clock });
     const store = createConsentStore({
       client: {
         send: async (cmd) => {
@@ -566,7 +568,7 @@ describe("S2 · S7 지연 쓰기와 재시도(계약 (f) 쓰기 지연, (i) 재�
       },
       commands,
       tableName: TABLE,
-      now: () => clock,
+      syncState: SYNCED, now: () => clock,
     });
     const r = await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 + 95, consentRef: "late" });
     assert.deepEqual(r, { written: false, reason: "stale" });
@@ -577,7 +579,7 @@ describe("S2 · S7 지연 쓰기와 재시도(계약 (f) 쓰기 지연, (i) 재�
   test("S7 SDK 재시도로 300초가 지나도 해제 마커가 남아 옛 동의는 거부된다", async () => {
     const ddb = createFakeDynamo();
     let clock = T1 + 96;
-    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => clock });
+    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => clock });
     const store = createConsentStore({
       client: {
         send: async (cmd) => {
@@ -591,30 +593,30 @@ describe("S2 · S7 지연 쓰기와 재시도(계약 (f) 쓰기 지연, (i) 재�
       },
       commands,
       tableName: TABLE,
-      now: () => clock,
+      syncState: SYNCED, now: () => clock,
     });
     assert.deepEqual(await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 + 95, consentRef: "retry" }), { written: false, reason: "stale" });
   });
   test("S2 타임아웃 뒤에도 쓰기가 적용되었으면 재조회로 멱등 성공이다", async () => {
     const ddb = createFakeDynamo();
-    const store = createConsentStore({ client: faultyClient(ddb, { applyThenTimeout: true }), commands, tableName: TABLE, now: () => T1 });
+    const store = createConsentStore({ client: faultyClient(ddb, { applyThenTimeout: true }), commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
     assert.deepEqual(await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "t1" }), { written: true, idempotent: true });
     assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).consentedAt, T1);
   });
   test("S2 타임아웃이 적용 전에 났고 재조회에도 없으면 실제 실패(write_unknown)다", async () => {
     const ddb = createFakeDynamo();
-    const store = createConsentStore({ client: faultyClient(ddb, { failBeforeApply: true }), commands, tableName: TABLE, now: () => T1 });
+    const store = createConsentStore({ client: faultyClient(ddb, { failBeforeApply: true }), commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
     assert.deepEqual(await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "t2" }), { written: false, reason: "write_unknown" });
     assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }), undefined);
   });
   test("S2 재조회 자체가 실패하면 실제 실패(read_failed)다. fail-closed", async () => {
     const ddb = createFakeDynamo();
-    const store = createConsentStore({ client: faultyClient(ddb, { applyThenTimeout: true, failReads: true }), commands, tableName: TABLE, now: () => T1 });
+    const store = createConsentStore({ client: faultyClient(ddb, { applyThenTimeout: true, failReads: true }), commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
     assert.deepEqual(await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "t3" }), { written: false, reason: "read_failed" });
   });
   test("S2 재조회: 같은 consentedAt이라도 consentRef가 다르면 실제 실패(stale)다", async () => {
     const ddb = createFakeDynamo();
-    const store = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => T1 });
+    const store = createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
     await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "winner" });
     assert.deepEqual(await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "loser" }), { written: false, reason: "stale" });
   });
@@ -637,15 +639,15 @@ describe("S4 · S3 경쟁: 해제와 동의·Grant 발급", () => {
   test("S3 Grant ConditionCheck: 동의가 없으면 취소된다", async () => {
     const { ddb, store } = setup();
     await assert.rejects(
-      ddb.client.send(new commands.TransactWriteCommand({ TransactItems: [store.grantConditionCheck({ accountId: ACC, clientId: CLI })] })),
+      ddb.client.send(new commands.TransactWriteCommand({ TransactItems: [store.grantConditionCheck({ accountId: ACC, clientId: CLI, consentRef: "a", consentedAt: T1 })] })),
       (err) => err.name === "TransactionCanceledException",
     );
   });
   test("S3 Grant ConditionCheck: 8시간 경계(now − 8h)는 거부하고 +1초는 통과한다", async () => {
     const ddb = createFakeDynamo();
-    const at = (now) => createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => now });
+    const at = (now) => createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => now });
     await at(T1).record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "g" });
-    const check = (now) => ddb.client.send(new commands.TransactWriteCommand({ TransactItems: [at(now).grantConditionCheck({ accountId: ACC, clientId: CLI })] }));
+    const check = (now) => ddb.client.send(new commands.TransactWriteCommand({ TransactItems: [at(now).grantConditionCheck({ accountId: ACC, clientId: CLI, consentRef: "g", consentedAt: T1 })] }));
     await assert.rejects(check(T1 + REUSE), (err) => err.name === "TransactionCanceledException", "consentedAt == now − 8h는 거부");
     await check(T1 + REUSE - 1); // now − 8h + 1초: consentedAt > now − 8h, 통과
   });
@@ -654,7 +656,7 @@ describe("S4 · S3 경쟁: 해제와 동의·Grant 발급", () => {
     await consent(T1 + 100, "a");
     await disconnect(T1 + 100); // 마커 T1+110 > consentedAt T1+100
     await assert.rejects(
-      ddb.client.send(new commands.TransactWriteCommand({ TransactItems: [store.grantConditionCheck({ accountId: ACC, clientId: CLI })] })),
+      ddb.client.send(new commands.TransactWriteCommand({ TransactItems: [store.grantConditionCheck({ accountId: ACC, clientId: CLI, consentRef: "a", consentedAt: T1 + 100 })] })),
       (err) => err.name === "TransactionCanceledException",
     );
   });
@@ -662,7 +664,7 @@ describe("S4 · S3 경쟁: 해제와 동의·Grant 발급", () => {
     const { ddb, store, consent, disconnect } = setup();
     await disconnect(T1 + 100);
     await consent(T1 + 300, "b");
-    await ddb.client.send(new commands.TransactWriteCommand({ TransactItems: [store.grantConditionCheck({ accountId: ACC, clientId: CLI })] }));
+    await ddb.client.send(new commands.TransactWriteCommand({ TransactItems: [store.grantConditionCheck({ accountId: ACC, clientId: CLI, consentRef: "b", consentedAt: T1 + 300 })] }));
   });
   test("S5 해제 결과는 마커 단계만 돌려준다. Family 폐기 완료 필드가 없다", async () => {
     const { disconnect } = setup();
@@ -703,5 +705,131 @@ describe("S4 · S1 · S2 대응: 전이표 항목을 한 번씩 확인한다", (
     const after = rec();
     for (const k of ["consentedAt", "accountId", "clientId", "resource", "scope", "consentRef"]) assert.equal(after[k], before[k], `${k} 불변`);
     assert.equal(after.disconnectedAt, T1 + 100 + SKEW);
+  });
+});
+
+// S3 결합(계약 §10.2.a S3·동의 결합): 인가는 근거 동의의 consentRef·consentedAt과 정확히 같을 때만 통과한다.
+describe("S3 결합 · 인가는 근거 동의의 consentRef·consentedAt과 정확히 같을 때만 통과한다", () => {
+  const grant = (ddb, check) => ddb.client.send(new commands.TransactWriteCommand({ TransactItems: [check] }));
+  const check = (store, consentRef, consentedAt) => store.grantConditionCheck({ accountId: ACC, clientId: CLI, consentRef, consentedAt });
+
+  test("S3 결합: 다른 consentRef는 취소되고 같은 값은 통과한다", async () => {
+    const { ddb, store, consent } = setup();
+    await consent(T1 + 100, "a");
+    await assert.rejects(grant(ddb, check(store, "other", T1 + 100)), (err) => err.name === "TransactionCanceledException");
+    await grant(ddb, check(store, "a", T1 + 100));
+  });
+  test("S3 결합: 다른 consentedAt는 취소되고 같은 값은 통과한다", async () => {
+    const { ddb, store, consent } = setup();
+    await consent(T1 + 100, "a");
+    await assert.rejects(grant(ddb, check(store, "a", T1 + 99)), (err) => err.name === "TransactionCanceledException");
+    await assert.rejects(grant(ddb, check(store, "a", T1 + 101)), (err) => err.name === "TransactionCanceledException");
+    await grant(ddb, check(store, "a", T1 + 100));
+  });
+  test("S3 결합: 해제 뒤 재동의하면 옛 인가(이전 consentRef·consentedAt)는 취소되고 새 인가는 통과한다", async () => {
+    const { ddb, store, consent, disconnect } = setup();
+    await consent(T1 + 100, "a");
+    await disconnect(T1 + 100);
+    await consent(T1 + 300, "b");
+    await assert.rejects(grant(ddb, check(store, "a", T1 + 100)), (err) => err.name === "TransactionCanceledException", "옛 인가");
+    await grant(ddb, check(store, "b", T1 + 300));
+  });
+});
+
+// 시계 fail-closed(계약 (k)·P2): 동기화 불명·역행이면 기록·해제·인가 판정을 하지 않는다.
+describe("시계 fail-closed · 동기화 불명·역행이면 쓰기와 판정을 하지 않는다", () => {
+  const recording = (ddb, sent) => ({ send: async (cmd) => { sent.push(cmd); return ddb.client.send(cmd); } });
+  const make = (ddb, sent, { now = () => T1, syncState } = {}) => createConsentStore({
+    client: recording(ddb, sent), commands, tableName: TABLE, now, ...(syncState === undefined ? {} : { syncState }),
+  });
+
+  test("동기화 상태 판독이 없으면(UNKNOWN) record는 거부하고 명령을 보내지 않는다", async () => {
+    const ddb = createFakeDynamo();
+    const sent = [];
+    const store = make(ddb, sent);
+    const r = await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "a" });
+    assert.deepEqual(r, { written: false, reason: "clock_unknown" });
+    assert.equal(sent.length, 0);
+  });
+  test("동기화 상태가 synced가 아니면 disconnect는 마커를 쓰지 않는다", async () => {
+    const ddb = createFakeDynamo();
+    const sent = [];
+    const store = make(ddb, sent, { syncState: () => "drifting" });
+    assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 }), { markerOk: false, markerWritten: false, reason: "clock_unknown" });
+    assert.equal(sent.length, 0);
+  });
+  test("동기화 상태 판독이 던지면 UNKNOWN으로 보고 쓰지 않는다", async () => {
+    const ddb = createFakeDynamo();
+    const sent = [];
+    const store = make(ddb, sent, { syncState: () => { throw new Error("판독 실패"); } });
+    const r = await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "a" });
+    assert.deepEqual(r, { written: false, reason: "clock_unknown" });
+    assert.equal(sent.length, 0);
+  });
+  test("grant 판정도 UNKNOWN이면 ConditionCheck를 만들지 않고 던진다", () => {
+    const store = make(createFakeDynamo(), [], { syncState: () => "unknown" });
+    assert.throws(() => store.grantConditionCheck({ accountId: ACC, clientId: CLI, consentRef: "a", consentedAt: T1 }), /clock_unknown/);
+  });
+  test("시계가 역행하면 record는 (f)를 쓰지 않는다. 같은 시각은 역행이 아니다", async () => {
+    const ddb = createFakeDynamo();
+    const sent = [];
+    let clock = T1 + 100;
+    const store = make(ddb, sent, { now: () => clock, syncState: () => "synced" });
+    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }); // 관측 최대값 T1+100
+    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }); // 같은 시각: 역행 아님
+    clock = T1 + 50;
+    const before = sent.length;
+    const r = await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 + 60, consentRef: "x" });
+    assert.deepEqual(r, { written: false, reason: "clock_reversed" });
+    assert.equal(sent.length, before, "역행 중에는 (f) 명령을 보내지 않는다");
+  });
+  test("역행 판정은 이 인스턴스가 본 최대값을 기준으로 한다(회복한 값으로 낮추지 않는다)", async () => {
+    const ddb = createFakeDynamo();
+    let clock = T1 + 100;
+    const store = make(ddb, [], { now: () => clock, syncState: () => "synced" });
+    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 });
+    clock = T1 + 50;
+    assert.throws(() => store.grantConditionCheck({ accountId: ACC, clientId: CLI, consentRef: "a", consentedAt: T1 }), /clock_reversed/);
+    clock = T1 + 80; // 아직 최대값 T1+100보다 작다
+    assert.throws(() => store.grantConditionCheck({ accountId: ACC, clientId: CLI, consentRef: "a", consentedAt: T1 }), /clock_reversed/);
+    clock = T1 + 100;
+    assert.doesNotThrow(() => store.grantConditionCheck({ accountId: ACC, clientId: CLI, consentRef: "a", consentedAt: T1 }));
+  });
+  test("역행한 시계로 disconnect를 하면 마커를 쓰지 않는다", async () => {
+    const ddb = createFakeDynamo();
+    const sent = [];
+    let clock = T1 + 100;
+    const store = make(ddb, sent, { now: () => clock, syncState: () => "synced" });
+    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 });
+    clock = T1 + 10;
+    const before = sent.length;
+    assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 20 }), { markerOk: false, markerWritten: false, reason: "clock_reversed" });
+    assert.equal(sent.length, before);
+  });
+});
+
+// P1 고정(계약 §10.2.a 활성화 차단 전제): W_max < 8시간 + 90일 + 10초 − 80초.
+describe("P1 고정 · W_max 상한 전제는 테스트로 고정한다", () => {
+  test("P1: W_max는 8시간+90일+10초−80초보다 작다(tombstone·재동의 ttl 안전 전제)", () => {
+    const bound = 8 * 60 * 60 + 90 * 24 * 60 * 60 + 10 - 80;
+    assert.equal(bound, 7_804_730);
+    assert.ok(W_MAX_SECONDS < bound, `W_MAX_SECONDS=${W_MAX_SECONDS} 는 상한 ${bound} 미만이어야 한다`);
+    assert.equal(DISCONNECT_FLOOR_OFFSET_SECONDS, 80 + W_MAX_SECONDS);
+  });
+});
+
+// 계약 f85b449: consentRef·consentedAt이 없으면 조건식을 만들지 않고 발급을 거부한다.
+describe("S3 입력 누락 · consentRef나 consentedAt이 없으면 ConditionCheck를 만들지 않는다", () => {
+  test("S3: consentRef가 없거나 빈 값이면 던지고 식을 만들지 않는다", () => {
+    const store = createConsentStore({ client: createFakeDynamo().client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
+    for (const consentRef of [undefined, null, ""]) {
+      assert.throws(() => store.grantConditionCheck({ accountId: ACC, clientId: CLI, consentRef, consentedAt: T1 }), /consentRef/);
+    }
+  });
+  test("S3: consentedAt이 없거나 숫자가 아니면 던지고 식을 만들지 않는다", () => {
+    const store = createConsentStore({ client: createFakeDynamo().client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
+    for (const consentedAt of [undefined, null, "1000000", NaN]) {
+      assert.throws(() => store.grantConditionCheck({ accountId: ACC, clientId: CLI, consentRef: "a", consentedAt }), /consentedAt/);
+    }
   });
 });
