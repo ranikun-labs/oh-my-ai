@@ -7,7 +7,6 @@ import { describe, test } from "node:test";
 import {
   CONSENT_RETENTION_SECONDS, CONSENT_REUSE_WINDOW_SECONDS, consentKey, consentTtl, createConsentStore, isValidConsent,
 } from "../oauth/consent-store.mjs";
-import { REFRESH_ABSOLUTE_SECONDS } from "../oauth/provider-config.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
 const TABLE = "test-oauth-state";
@@ -20,6 +19,9 @@ const SKEW = 10; // O-2: 해제 마커 = 해제 시각 + 10초
 const RET = 8 * 60 * 60 + 90 * DAY + 10; // 보관 기간: 기록 ttl·해제 ttl = 기준 시각 + 8h + 90일 + 10초
 const FRESHNESS = 70; // 신선도: consentedAt > now − 70초
 const LAMBDA_MAX = 900; // Lambda 최대 실행 시간(초). 쓰기 지연 상한의 한 축이다.
+// 해제 ttl 하한 = 해제 시각 + 80초 + W. W는 계약 확정 전 임시값 1200초다(Owner 2026-12-14).
+const W = 1200;
+const FLOOR_OFF = 80 + W;
 const REUSE = 8 * 60 * 60; // 재사용 상한 8시간
 
 // 기본 OAuth 시계는 T1로 고정한다. 신선도 조건(now − 70초)이 모든 기존 동의 시각을 통과시키도록 한다.
@@ -109,13 +111,13 @@ describe("M-01 · S4 · S6 연결 해제 이전의 동의는 되살아나지 않
     const { disconnect, rec } = setup();
     assert.deepEqual(await disconnect(T1 + 100), { markerOk: true, markerWritten: true });
     assert.equal(rec().disconnectedAt, T1 + 100 + SKEW);
-    assert.equal(rec().ttl, T1 + 100 + RET);
+    assert.equal(rec().ttl, T1 + 100 + FLOOR_OFF);
     assert.deepEqual(await disconnect(T1 + 50), { markerOk: true, markerWritten: false }, "더 이른 해제는 멱등 성공이지만 아무것도 쓰지 않는다");
     assert.equal(rec().disconnectedAt, T1 + 100 + SKEW, "거부된 해제는 마커를 줄이지 않는다");
-    assert.equal(rec().ttl, T1 + 100 + RET, "거부된 해제는 ttl을 줄이지 않는다");
+    assert.equal(rec().ttl, T1 + 100 + FLOOR_OFF, "거부된 해제는 ttl을 줄이지 않는다");
     assert.deepEqual(await disconnect(T1 + 200), { markerOk: true, markerWritten: true });
     assert.equal(rec().disconnectedAt, T1 + 200 + SKEW);
-    assert.equal(rec().ttl, T1 + 200 + RET);
+    assert.equal(rec().ttl, T1 + 200 + FLOOR_OFF);
   });
   test("S4 연속 해제: 같은 시각의 두 번째 해제는 멱등 성공이다(엄격한 <)", async () => {
     const { disconnect } = setup();
@@ -155,12 +157,11 @@ describe("TTL: 새 동의와 해제 마커는 모두 8시간 + 90일 + 10초 기
     assert.equal(consentTtl(T1), T1 + 8 * 60 * 60 + 90 * DAY + 10);
     assert.equal(rec().ttl, consentTtl(T1));
   });
-  test("해제 마커의 ttl은 해제 시각 + 8h + 90일 + 10초이고, 수명이 90일을 넘는다", async () => {
+  test("해제 마커의 ttl 하한은 해제 시각 + 80초 + W다(기록이 없으면 하한이 그대로 쓰인다)", async () => {
     const { disconnect, rec } = setup();
     await disconnect(T1 + 100);
-    assert.equal(rec().ttl, T1 + 100 + RET);
-    assert.ok(rec().ttl - (T1 + 100) >= 90 * DAY, "마커 수명은 90일 이상");
-    assert.ok(rec().ttl - (T1 + 100) >= 10 * LAMBDA_MAX, "마커 수명은 쓰기 지연 상한보다 훨씬 길다");
+    assert.equal(rec().ttl, T1 + 100 + FLOOR_OFF);
+    assert.ok(rec().ttl - (T1 + 100) >= LAMBDA_MAX + 80, "하한은 Lambda 최대 실행 시간보다 길다");
   });
   test("거부된 동의는 기존 ttl을 바꾸지 않는다", async () => {
     const { consent, rec, disconnect } = setup();
@@ -170,7 +171,7 @@ describe("TTL: 새 동의와 해제 마커는 모두 8시간 + 90일 + 10초 기
     assert.equal(rec().ttl, before);
     await disconnect(T1 + 100);
     assert.equal((await consent(T1 + 50, "x")).written, false);
-    assert.equal(rec().ttl, T1 + 100 + RET, "거부된 동의는 해제 ttl을 되돌리지 않는다");
+    assert.equal(rec().ttl, before, "거부된 동의는 ttl을 바꾸지 않는다(해제 하한이 기존 ttl보다 작아 기존 값이 유지된다)");
   });
   test("재사용 판정(isValidConsent)은 기록을 바꾸지 않는다", async () => {
     const { consent, rec } = setup();
@@ -187,15 +188,130 @@ describe("TTL: 새 동의와 해제 마커는 모두 8시간 + 90일 + 10초 기
   });
 });
 
-describe("S7 상수 관계: 해제 마커는 refresh 절대 수명(90일)과 쓰기 지연 상한보다 길게 산다", () => {
-  test("S7: CONSENT_RETENTION_SECONDS(8h+90d+10s)는 REFRESH_ABSOLUTE_SECONDS(90일, provider-config)보다 크다", () => {
-    assert.ok(CONSENT_RETENTION_SECONDS > REFRESH_ABSOLUTE_SECONDS, "해제 전에 만든 Refresh family가 마커보다 먼저 끝나야 한다");
-    assert.equal(CONSENT_RETENTION_SECONDS, 8 * 60 * 60 + 90 * DAY + 10);
-    assert.equal(REFRESH_ABSOLUTE_SECONDS, 90 * DAY);
-  });
-  test("S7: consentTtl과 해제 ttl은 같은 보관 기간(CONSENT_RETENTION_SECONDS)을 쓴다", () => {
+describe("S7 · 동의 기록 ttl: 동의(f)의 ttl 규칙은 그대로다", () => {
+  test("S7: consentTtl은 consentedAt + 8h + 90일 + 10초이고 해제 하한과 무관하다", () => {
     assert.equal(consentTtl(T1), T1 + CONSENT_RETENTION_SECONDS);
+    assert.equal(CONSENT_RETENTION_SECONDS, 8 * 60 * 60 + 90 * DAY + 10);
   });
+});
+
+describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W) · 1차 원자 쓰기와 2차 경로 (Owner 2026-12-14)", () => {
+  test("기존 ttl이 하한보다 크면 ttl은 그대로 두고 마커만 기록된다", async () => {
+    const { store, sent, rec } = setupRecorded();
+    await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "a" });
+    const before = rec().ttl;
+    assert.ok(before > T1 + 100 + FLOOR_OFF, "전제: 기존 ttl이 하한보다 크다");
+    sent.length = 0;
+    assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: true });
+    assert.equal(rec().ttl, before, "기존 ttl이 더 크면 줄이지도 바꾸지도 않는다");
+    assert.equal(rec().disconnectedAt, T1 + 100 + SKEW);
+  });
+  test("기존 ttl이 하한보다 작거나 기록이 없으면 ttl = 해제 + 80초 + W다", async () => {
+    const none = setup();
+    await none.disconnect(T1 + 100);
+    assert.equal(none.rec().ttl, T1 + 100 + FLOOR_OFF, "기록 없음");
+
+    const small = setup();
+    small.ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, ttl: T1 + 500 });
+    await small.disconnect(T1 + 100);
+    assert.equal(small.rec().ttl, T1 + 100 + FLOOR_OFF, "기존 ttl(T1+500)이 하한보다 작으면 하한으로 올린다");
+  });
+  test("1차 조건 실패 뒤 2차 경로: 1차(원자 쓰기) 실패 → 재조회 → 마커만 쓰는 2차, 기존 ttl은 건드리지 않는다", async () => {
+    const { store, sent, rec } = setupRecorded();
+    await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "a" });
+    sent.length = 0;
+    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 });
+    const updates = sent.filter((c) => c instanceof commands.UpdateCommand);
+    const reads = sent.filter((c) => c instanceof commands.GetCommand);
+    assert.equal(updates.length, 2, "1차 실패 + 2차 쓰기 두 번");
+    assert.equal(reads.length, 1, "1차 실패 뒤 재조회 한 번");
+    assert.equal(updates[1].input.UpdateExpression, "SET #dc = :d", "2차는 마커만 쓴다");
+    assert.ok(rec().ttl > T1 + 100 + FLOOR_OFF, "ttl은 하한 이상으로 남는다");
+  });
+  test("1차 마커 조건 실패는 멱등: 그 사이 더 늦은 마커가 있으면 마커와 ttl을 건드리지 않는다", async () => {
+    const ddb = createFakeDynamo();
+    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => T1 });
+    const store = createConsentStore({
+      client: {
+        send: async (cmd) => {
+          if (cmd instanceof commands.UpdateCommand && cmd.input.ExpressionAttributeValues?.[":d"] === T1 + 100 + SKEW) {
+            await other.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 200 });
+          }
+          return ddb.client.send(cmd);
+        },
+      },
+      commands,
+      tableName: TABLE,
+      now: () => T1,
+    });
+    assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: false });
+    const rec = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
+    assert.equal(rec.disconnectedAt, T1 + 200 + SKEW, "더 늦은 마커가 남는다");
+    assert.equal(rec.ttl, T1 + 200 + FLOOR_OFF);
+  });
+  test("[경쟁] 해제와 동의 갱신: 두 순서 모두 최종 동의는 유효하고 ttl은 하한 이상이다", async () => {
+    // 순서 A: 해제 → 재동의(동의가 해제보다 늦어 유효).
+    const a = setup(() => T1 + 300);
+    await a.disconnect(T1 + 100);
+    assert.deepEqual(await a.consent(T1 + 300, "b"), { written: true, idempotent: false });
+    // 순서 B: 재동의 → 해제(해제 마커가 동의보다 이르므로 동의는 유효). 1차는 ttl 때문에 실패, 2차는 마커만 쓴다.
+    const b = setup(() => T1 + 300);
+    await b.consent(T1 + 300, "b");
+    assert.deepEqual(await b.disconnect(T1 + 100), { markerOk: true, markerWritten: true });
+    for (const { rec } of [a, b]) {
+      assert.equal(rec().consentedAt, T1 + 300);
+      assert.equal(rec().disconnectedAt, T1 + 100 + SKEW);
+      assert.ok(rec().ttl >= T1 + 100 + FLOOR_OFF, "ttl은 하한 이상");
+      assert.equal(isValidConsent(rec(), {}, opts({ now: T1 + 400, forReuse: true })), true);
+    }
+  });
+  test("반복 해제와 같은 요청 재전송: ttl과 마커가 줄지 않고, 시각이 지난 뒤에도 ttl ≤ now + 80초 + W를 넘지 않는다", async () => {
+    const { disconnect, rec } = setup();
+    await disconnect(T1 + 100);
+    const ttl = rec().ttl;
+    for (let i = 0; i < 3; i += 1) await disconnect(T1 + 100); // 같은 요청 재전송
+    assert.equal(rec().ttl, ttl, "같은 요청 재전송은 ttl을 바꾸지 않는다");
+    await disconnect(T1 + 300);
+    await disconnect(T1 + 200); // 늦게 도착한 옛 요청
+    assert.equal(rec().disconnectedAt, T1 + 300 + SKEW, "옛 요청은 마커를 줄이지 않는다");
+    assert.ok(rec().ttl <= (T1 + 300) + 80 + W, "ttl은 마지막 해제 시각 + 80초 + W를 넘지 않는다(무한 연장 없음)");
+    assert.equal(rec().ttl, T1 + 300 + FLOOR_OFF);
+  });
+  test("[범위 밖] 쓰기 지연이 W를 넘는 경우는 계약이 다룬다. 모듈이 보장하는 것은 하한 시각까지다", async () => {
+    const { disconnect, rec } = setup();
+    await disconnect(T1 + 100);
+    assert.equal(rec().ttl, T1 + 100 + 80 + W, "보장 구간의 끝은 해제 + 80초 + W다");
+  });
+});
+
+describe("쓰기 지연: W보다 짧으면 해제 전 동의는 계속 거부된다", () => {
+  // 신선도 검사(now0 = T1+96) 뒤 쓰기 직전에 해제(T1+100)가 적용되고, 지연 delay초가 지난 뒤 옛 동의(T1+95)를 쓴다.
+  async function staleAfterDelay(delay) {
+    const ddb = createFakeDynamo();
+    let clock = T1 + 96;
+    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => clock });
+    const store = createConsentStore({
+      client: {
+        send: async (cmd) => {
+          if (cmd instanceof commands.UpdateCommand && cmd.input.ExpressionAttributeValues?.[":new"] === T1 + 95) {
+            await other.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 });
+            clock = T1 + 96 + delay;
+            sweepExpired(ddb, () => clock);
+          }
+          return ddb.client.send(cmd);
+        },
+      },
+      commands,
+      tableName: TABLE,
+      now: () => clock,
+    });
+    return store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 + 95, consentRef: "d" + delay });
+  }
+  for (const delay of [81, 300, FLOOR_OFF - 1]) {
+    test("지연 " + delay + "초: 옛 동의는 거부된다", async () => {
+      assert.deepEqual(await staleAfterDelay(delay), { written: false, reason: "stale" });
+    });
+  }
 });
 
 describe("기록 규칙과 삭제 금지 · S2 (UpdateItem 1회, 삭제 없음)", () => {
@@ -454,7 +570,7 @@ describe("S4 · S1 · S2 대응: 전이표 항목을 한 번씩 확인한다", (
     await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 50 }); // 거부 경로
     await store.get({ accountId: ACC, clientId: CLI });
     const writes = sent.filter((c) => !(c instanceof commands.GetCommand));
-    assert.equal(writes.length, 4, "쓰기 명령은 4회(동의 2회 시도, 해제 2회 시도)");
+    assert.equal(writes.length, 5, "쓰기 명령 5회: 동의 2회 시도, 해제 1차 1회와 2차 1회, 늦은 해제 1차 1회(ttl 하한 때문에 2차 경로)");
     for (const c of writes) {
       assert.ok(c instanceof commands.UpdateCommand, `쓰기 명령은 UpdateCommand여야 한다: ${c.constructor.name}`);
       assert.equal(typeof c.input.ConditionExpression, "string");
