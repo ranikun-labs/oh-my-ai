@@ -2,7 +2,14 @@
 // 가짜 fetch만 쓴다. 네트워크·AWS를 호출하지 않는다. 테스트 주소는 example.test 고정값이다.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { exitCodeFor, readConfig, runAlphaSmoke } from "../deploy/alpha-smoke.mjs";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { exitCodeFor, isEntrypoint, readConfig, runAlphaSmoke } from "../deploy/alpha-smoke.mjs";
+
+const SMOKE_PATH = fileURLToPath(new URL("../deploy/alpha-smoke.mjs", import.meta.url));
 
 const MCP_URL = "https://mcp.example.test/mcp";
 const AUTH_URL = "https://auth.example.test";
@@ -142,5 +149,48 @@ describe("안전 경계", () => {
     const text = JSON.stringify(results);
     assert.equal(text.includes("mcp.example.test"), false);
     assert.equal(text.includes("auth.example.test"), false);
+  });
+});
+
+describe("실행 진입점과 종료 코드", () => {
+  test("단계가 0개이면 종료 코드는 1이다", () => {
+    assert.equal(exitCodeFor([]), 1);
+    assert.equal(exitCodeFor(undefined), 1);
+  });
+
+  test("심링크·공백·한글 경로에서도 진입점으로 판정한다", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "alpha smoke 점검-"));
+    try {
+      const real = path.join(dir, "alpha smoke 실제.mjs");
+      copyFileSync(SMOKE_PATH, real);
+      const link = path.join(dir, "링크 경로.mjs");
+      symlinkSync(real, link);
+      const moduleUrl = pathToFileURL(real).href;
+      assert.equal(isEntrypoint(moduleUrl, link), true, "심링크를 realpath로 풀어 같은 파일로 본다");
+      assert.equal(isEntrypoint(moduleUrl, real), true);
+      assert.equal(isEntrypoint(moduleUrl, path.join(dir, "other.mjs")), false);
+      assert.equal(isEntrypoint(moduleUrl, undefined), false);
+      assert.equal(isEntrypoint(moduleUrl, ""), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("심링크 경로로 직접 실행해도 main이 돌아 출력과 종료 코드 1을 남긴다", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "alpha smoke 실행-"));
+    try {
+      const real = path.join(dir, "alpha-smoke-copy.mjs");
+      copyFileSync(SMOKE_PATH, real);
+      const link = path.join(dir, "링크 실행.mjs");
+      symlinkSync(real, link);
+      const env = { PATH: process.env.PATH };
+      const run = spawnSync(process.execPath, [link], { env, encoding: "utf8" });
+      assert.equal(run.status, 1, "설정이 없으면 실패 종료");
+      const first = JSON.parse(run.stdout.trim().split("\n")[0]);
+      assert.equal(first.step, "config");
+      assert.equal(first.status, "FAIL");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
