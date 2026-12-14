@@ -84,6 +84,7 @@ test-design-evidence-check:
 
 test-oh-my-ai-cli:
 	node ./scripts/test-oh-my-ai-cli.mjs
+	node ./scripts/test-oh-my-ai-cli-doctor-install.mjs
 
 test-claude-session-usage:
 	node ./scripts/test-claude-session-usage.mjs
