@@ -219,3 +219,56 @@ test("쓰기 백스톱: 래퍼의 updateIf와 putIfAbsent는 확인 전 쓰기�
   await assert.rejects(() => table.putIfAbsent({ pk: "BetaSignupTicket#x", createdAt: 1 }), (err) => err instanceof ClientUnverifiedError);
   assert.equal(s.fake.client.calls.slice(calls).filter((n) => n !== "GetCommand").length, 0, "쓰기 명령을 보내지 않는다");
 });
+
+// --- B-D3M01: 재발급 중이거나 확정되지 않은 티켓은 만료 시각만으로 resume하지 않는다 ---
+// 순서: A가 새 티켓 CAS에 성공한 뒤 Identity 재조회를 기다리는 사이, B가 처음으로 레코드를 읽는다.
+test("재발급 미확정 구간: A의 CAS 뒤 재조회 전에 B가 레코드를 읽으면 B는 성공하지 않고, A가 롤백하면 유효한 티켓이 없다", async () => {
+  let bResult = null;
+  const s = setup((n) => {
+    if (n === 2) {
+      // A가 CAS를 이긴 뒤 재조회 중이다. B가 처음 레코드를 읽는다.
+      return (async () => {
+        bResult = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
+        return "in_progress"; // A의 재조회가 진행 중이면 A는 자기 티켓을 되돌린다
+      })();
+    }
+    return "none";
+  });
+  const { oldHash } = await s.consumedExpired();
+  const aResult = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
+  assert.deepEqual(bResult, { ok: false, reason: "state_unconfirmed" }, "B는 미확정 티켓을 resume으로 보지 않는다");
+  assert.deepEqual(aResult, { ok: false, reason: "identity_in_progress" });
+  assert.equal(s.record().signupTicketHash, oldHash, "A의 롤백으로 세대 전체가 돌아갔다");
+  assert.equal(isLive(s.now(), s.record().signupTicketExpiresAt), false, "유효한 가입 티켓이 남지 않는다");
+});
+
+test("회귀 없음: 재조회가 none으로 확정된 재발급 티켓은 이후 요청이 resume_signup으로 계속 받는다", async () => {
+  const s = setup((n) => (n === 2 ? "none" : "none"));
+  await s.consumedExpired();
+  const a = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
+  assert.equal(a.ok, true);
+  assert.equal(a.issued, true);
+  const again = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
+  assert.deepEqual({ ok: again.ok, action: again.action, issued: again.issued }, { ok: true, action: "resume_signup", issued: false }, "확정된 티켓은 resume된다");
+});
+
+test("회귀 없음: 재발급 없이 정상 소비된 살아 있는 티켓은 Owner 복구에서도 resume_signup(issued:false)으로 성공한다", async () => {
+  const s = setup(() => "none");
+  await apps0(s);
+  const r = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
+  assert.equal(r.ok, true);
+  assert.equal(r.action, "resume_signup");
+  assert.equal(r.issued, false, "살아 있는 정상 티켓은 새로 내지 않는다");
+  assert.equal(s.record().signupTicketConfirmed, undefined, "정상 소비 티켓에는 미확정 표시가 없다");
+});
+
+// 정상 소비만 하고 시계는 그대로 둔다(티켓이 살아 있는 상태).
+async function apps0(s) {
+  const apps = createApplicationStore(s.opts);
+  const invites = createInviteStore(s.opts);
+  await apps.submitApplication({ email: EMAIL, name: "정상 소비" });
+  await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-normal" });
+  const issued = await invites.issueInvite({ email: EMAIL });
+  const c = await invites.consumeInvite({ token: issued.token });
+  assert.equal(c.ok, true);
+}

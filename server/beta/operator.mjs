@@ -123,6 +123,9 @@ export function createOperator({
     if (app.consumedAt === undefined) return { ok: false, reason: "not_consumed" };
     if (app.signupState === SIGNUP_STATE.SIGNED_UP) return { ok: true, action: "login", issued: false };
     if (app.signupState !== SIGNUP_STATE.PENDING) return { ok: false, reason: "not_pending" };
+    // 재발급 중이거나 Identity 재조회로 확정되지 않은 티켓(signupTicketConfirmed false)은 만료 시각만 보고 성공 처리하지 않는다.
+    // 이긴 요청이 재조회 중이거나 롤백 중일 수 있으므로 거부한다(fail-closed). 확정 표시가 없는 기존 티켓은 확정된 것으로 본다.
+    if (app.signupTicketConfirmed === false) return { ok: false, reason: "state_unconfirmed" };
 
     const readState = async () => lookupSignupState(identityPort, app.applicationId);
     const readAccount = async () => lookupAccount(identityPort, app.applicationId);
@@ -149,16 +152,17 @@ export function createOperator({
     const swapped = await table.updateIf({
       pk,
       condition: "#signupState = :pending AND #signupTicketHash = :old AND attribute_not_exists(#accountId)",
-      update: "SET #signupTicketHash = :h, #signupTicketExpiresAt = :exp, #signupTicketIssuedAt = :ts, #updatedAt = :ts",
+      update: "SET #signupTicketHash = :h, #signupTicketExpiresAt = :exp, #signupTicketIssuedAt = :ts, #signupTicketConfirmed = :unconf, #updatedAt = :ts",
       names: {
         "#signupState": "signupState",
         "#signupTicketHash": "signupTicketHash",
         "#signupTicketExpiresAt": "signupTicketExpiresAt",
         "#signupTicketIssuedAt": "signupTicketIssuedAt",
+        "#signupTicketConfirmed": "signupTicketConfirmed",
         "#accountId": "accountId",
         "#updatedAt": "updatedAt",
       },
-      values: { ":pending": SIGNUP_STATE.PENDING, ":old": app.signupTicketHash, ":h": ticket.tokenHash, ":exp": expiresAt, ":ts": ts },
+      values: { ":pending": SIGNUP_STATE.PENDING, ":old": app.signupTicketHash, ":h": ticket.tokenHash, ":exp": expiresAt, ":ts": ts, ":unconf": false },
     });
     if (!swapped) {
       // 진 쪽: 이긴 요청이 Identity 재조회나 롤백을 아직 하고 있을 수 있다. 확정된 완료(signed_up)만 성공으로 보고,
@@ -176,7 +180,12 @@ export function createOperator({
       if (rolledBack) return rolledBack;
       return { ok: false, reason: "identity_unavailable" };
     }
-    if (after === "none") return { ok: true, action: "resume_signup", issued: true, ticket: ticket.token, expiresAt };
+    if (after === "none") {
+      // 재조회가 none으로 확정됐을 때만 새 티켓을 확정 표시하고 돌려준다. 확정에 실패하면 되돌리고 성공하지 않는다.
+      if (await confirmTicket(pk, ticket.tokenHash)) return { ok: true, action: "resume_signup", issued: true, ticket: ticket.token, expiresAt };
+      const rolledBack = await rollbackTicket(pk, app, ticket.tokenHash);
+      return rolledBack ?? { ok: false, reason: "state_unconfirmed" };
+    }
     if (after === "completed") return completeFromIdentity(app, readAccount, now, table);
     const rolledBack = await rollbackTicket(pk, app, ticket.tokenHash);
     if (rolledBack) return rolledBack;
@@ -189,19 +198,36 @@ export function createOperator({
    * 이전 해시가 없으면 빈 문자열로 둬서 어떤 티켓도 맞지 않게 하고, 만료 시각은 0(과거)으로 둬서 어떤 경우에도 resume되지 않게 한다.
    * 반환 true는 되돌림이 확인됐다는 뜻이다. false(경쟁에서 짐)면 호출자는 성공·resume을 반환하지 말고 거부한다.
    */
+  // 확정 표시(signupTicketConfirmed)는 되돌린 뒤 확정 상태(true)로 둔다. 되돌린 이전 티켓은 이미 확정된 것만 쓸 수 있었다(미확정이면 복구 경로가 거부한다).
+  async function confirmTicket(pk, newHash) {
+    try {
+      return await table.updateIf({
+        pk,
+        condition: "#signupTicketHash = :h AND #signupTicketConfirmed = :unconf AND #signupState = :pending",
+        update: "SET #signupTicketConfirmed = :conf, #updatedAt = :ts",
+        names: { "#signupTicketHash": "signupTicketHash", "#signupTicketConfirmed": "signupTicketConfirmed", "#signupState": "signupState", "#updatedAt": "updatedAt" },
+        values: { ":h": newHash, ":unconf": false, ":conf": true, ":pending": SIGNUP_STATE.PENDING, ":ts": now() },
+      });
+    } catch {
+      return false;
+    }
+  }
+
   async function revertTicket(pk, prev, newHash) {
     return table.updateIf({
       pk,
       condition: "#signupTicketHash = :new AND #signupState = :pending",
-      update: "SET #signupTicketHash = :oldHash, #signupTicketExpiresAt = :oldExp, #signupTicketIssuedAt = :oldIss, #updatedAt = :ts",
+      update: "SET #signupTicketHash = :oldHash, #signupTicketExpiresAt = :oldExp, #signupTicketIssuedAt = :oldIss, #signupTicketConfirmed = :conf, #updatedAt = :ts",
       names: {
         "#signupTicketHash": "signupTicketHash",
         "#signupTicketExpiresAt": "signupTicketExpiresAt",
         "#signupTicketIssuedAt": "signupTicketIssuedAt",
+        "#signupTicketConfirmed": "signupTicketConfirmed",
         "#signupState": "signupState",
         "#updatedAt": "updatedAt",
       },
       values: {
+        ":conf": true,
         ":new": newHash,
         ":oldHash": prev.signupTicketHash ?? "",
         ":oldExp": prev.signupTicketExpiresAt ?? 0,
