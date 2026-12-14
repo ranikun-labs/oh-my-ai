@@ -160,23 +160,41 @@ export function createOperator({
     try {
       after = await readState();
     } catch {
-      await revertTicket(pk, ticket.tokenHash, app.signupTicketHash);
+      if (!(await revertTicket(pk, app, ticket.tokenHash))) return { ok: false, reason: "rollback_failed" };
       return { ok: false, reason: "identity_unavailable" };
     }
     if (after === "none") return { ok: true, action: "resume_signup", issued: true, ticket: ticket.token, expiresAt };
     if (after === "completed") return completeFromIdentity(app, readAccount, now, table);
-    await revertTicket(pk, ticket.tokenHash, app.signupTicketHash);
+    if (!(await revertTicket(pk, app, ticket.tokenHash))) return { ok: false, reason: "rollback_failed" };
     return { ok: false, reason: `identity_${after}` };
   }
 
-  // 새 티켓 해시를 이전 해시로 되돌린다(재조회에서 계정 생성 진행이 보였을 때). 이전 티켓은 이미 만료 상태다.
-  async function revertTicket(pk, newHash, oldHash) {
-    await table.updateIf({
+  /**
+   * 새로 발급한 티켓 세대를 이전 세대 전체(해시·만료 시각·발급 시각)로 되돌린다. 원자적 조건부 갱신 한 번이다.
+   * 조건: 현재 해시가 새 해시와 같을 때만(다른 복구·완료가 먼저 바꿨다면 되돌리지 않는다).
+   * 이전 해시가 없으면 빈 문자열로 둬서 어떤 티켓도 맞지 않게 하고, 만료 시각은 0(과거)으로 둬서 어떤 경우에도 resume되지 않게 한다.
+   * 반환 true는 되돌림이 확인됐다는 뜻이다. false(경쟁에서 짐)면 호출자는 성공·resume을 반환하지 말고 거부한다.
+   */
+  async function revertTicket(pk, prev, newHash) {
+    return table.updateIf({
       pk,
       condition: "#signupTicketHash = :new AND #signupState = :pending",
-      update: "SET #signupTicketHash = :old, #updatedAt = :ts",
-      names: { "#signupTicketHash": "signupTicketHash", "#signupState": "signupState", "#updatedAt": "updatedAt" },
-      values: { ":new": newHash, ":old": oldHash, ":pending": SIGNUP_STATE.PENDING, ":ts": now() },
+      update: "SET #signupTicketHash = :oldHash, #signupTicketExpiresAt = :oldExp, #signupTicketIssuedAt = :oldIss, #updatedAt = :ts",
+      names: {
+        "#signupTicketHash": "signupTicketHash",
+        "#signupTicketExpiresAt": "signupTicketExpiresAt",
+        "#signupTicketIssuedAt": "signupTicketIssuedAt",
+        "#signupState": "signupState",
+        "#updatedAt": "updatedAt",
+      },
+      values: {
+        ":new": newHash,
+        ":oldHash": prev.signupTicketHash ?? "",
+        ":oldExp": prev.signupTicketExpiresAt ?? 0,
+        ":oldIss": prev.signupTicketIssuedAt ?? 0,
+        ":pending": SIGNUP_STATE.PENDING,
+        ":ts": now(),
+      },
     });
   }
 
