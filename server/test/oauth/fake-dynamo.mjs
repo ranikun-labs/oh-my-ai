@@ -316,7 +316,7 @@ export function createFakeDynamo({ gsiLagMs = 0, schemas = {}, allOldShape = "pl
         if (!evalCondition(input.ConditionExpression, existing, input.ExpressionAttributeNames ?? {}, input.ExpressionAttributeValues ?? {})) {
           const err = conditionalFail();
           // ReturnValuesOnConditionCheckFailure=ALL_OLD: 실패 시 기존 항목을 err.Item으로 돌려준다(항목이 없으면 Item을 두지 않는다).
-          if (input.ReturnValuesOnConditionCheckFailure === "ALL_OLD" && existing !== undefined) {
+          if (input.ReturnValuesOnConditionCheckFailure === "ALL_OLD" && existing !== undefined && allOldShape !== "omit") {
             err.Item = allOldShape === "plain" ? clone(existing) : toWire(existing);
           }
           throw err;

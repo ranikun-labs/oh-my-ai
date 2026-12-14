@@ -937,3 +937,101 @@ describe("I-M02 · 실효 maxAttempts 판독: 숫자 1만 허용하고 함수·�
     assert.deepEqual(await recordAt(unknown.client), { written: false, reason: "client_unverified" }, "판독 불가는 거부");
   });
 });
+
+// I-M01 보강(후속 소범위): SDK 저수준 값의 경계, 속성 누락 분기, Item 누락.
+describe("I-M01 보강 · 저수준 숫자 경계와 속성 누락 분기", () => {
+  const sdk = (allOldShape) => {
+    const ddb = createFakeDynamo({ allOldShape });
+    const store = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
+    return { ddb, store };
+  };
+  const seed = (ddb, extra) => ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, consentRef: "a", ...extra });
+
+  test("보강: 정수가 아닌 N 문자열(abc·1.5·빈 값·9e999)과 안전 정수 초과 N은 unverified_old_item이다", () => {
+    for (const N of ["abc", "1.5", "", "9e999", "9007199254740993"]) {
+      assert.equal(normalizeOldItem({ ttl: { N } }).ok, false, `N=${JSON.stringify(N)}`);
+      assert.equal(normalizeOldItem({ disconnectedAt: { N } }).ok, false, `disconnectedAt N=${JSON.stringify(N)}`);
+    }
+    assert.equal(normalizeOldItem({ ttl: { N: "9007199254740991" } }).ok, true, "안전 정수 최댓값은 허용");
+  });
+  test("보강: 숫자 필드(ttl)에 S 문자열이 오면 unverified_old_item이며 아무것도 바꾸지 않는다", async () => {
+    const { ddb, store } = sdk("plain");
+    seed(ddb, { disconnectedAt: T1 + 5, ttl: "1500" });
+    assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }), { markerOk: false, markerWritten: false, reason: "unverified_old_item" });
+    assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).disconnectedAt, T1 + 5);
+  });
+  test("보강: 저수준 형태에서 N 값이 깨지면(1.5) 정규화 실패로 unverified_old_item이다", async () => {
+    const { ddb, store } = sdk("plain");
+    seed(ddb, { disconnectedAt: T1 + 5, ttl: T1 + 500 });
+    // ALL_OLD를 깨진 N 문자열로 바꾸는 대신, 정규화 입력 자체를 검증한다(fake는 plain 값만 준다).
+    assert.equal(normalizeOldItem({ disconnectedAt: { N: "1.5" }, ttl: { N: "1500" } }).ok, false);
+    assert.equal(normalizeOldItem({ disconnectedAt: { N: "1010" }, ttl: { N: "1.5" } }).ok, false);
+    assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).ttl, T1 + 500);
+  });
+  test("보강 분기: disconnectedAt 누락 + ttl 하한 미만(저수준)이면 h2로 ttl을 하한까지 늘리고 마커를 쓴다", async () => {
+    const { ddb, store } = sdk("attribute-value");
+    seed(ddb, { ttl: T1 + 500 });
+    assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: true });
+    const r = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
+    assert.equal(r.disconnectedAt, T1 + 100 + SKEW);
+    assert.equal(r.ttl, T1 + 100 + DISCONNECT_FLOOR_OFFSET_SECONDS);
+  });
+  test("보강 분기: disconnectedAt 누락 + ttl 하한 이상(저수준)이면 h1로 마커만 쓰고 ttl은 그대로다", async () => {
+    const { ddb, store } = sdk("attribute-value");
+    seed(ddb, { ttl: T1 + RET });
+    assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: true });
+    const r = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
+    assert.equal(r.disconnectedAt, T1 + 100 + SKEW);
+    assert.equal(r.ttl, T1 + RET);
+  });
+  test("보강 분기: ttl 누락 + disconnectedAt 있음(저수준, 이른 마커)이면 h3 묘비로 쓴다", async () => {
+    const { ddb, store } = sdk("attribute-value");
+    seed(ddb, { disconnectedAt: T1 + 5 });
+    assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: true });
+    assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).ttl, T1 + 100 + RET);
+  });
+  test("보강: 항목이 있는데 ALL_OLD Item이 빠지면 성공하지 않고 unsettled로 실패하며 쓰지 않는다", async () => {
+    const { ddb, store } = sdk("omit");
+    seed(ddb, { disconnectedAt: T1 + 5, ttl: T1 + 500 });
+    assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }), { markerOk: false, markerWritten: false, reason: "unsettled" });
+    const r = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
+    assert.equal(r.disconnectedAt, T1 + 5);
+    assert.equal(r.ttl, T1 + 500);
+  });
+});
+
+// I-M02 보강(후속 소범위): Provider 반환값의 형태와 실패 캐시.
+describe("I-M02 보강 · Provider 반환 값과 실패 캐시", () => {
+  const withConfig = (config) => {
+    const ddb = createFakeDynamo();
+    return { ddb, client: { ...ddb.client, config } };
+  };
+  const recordAt = (client) => createConsentStore({ client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED })
+    .record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "a" });
+
+  test("보강: Provider가 Promise reject, 문자열 \"1\", 0, NaN, 2를 주면 모두 client_unverified로 거부한다", async () => {
+    const providers = [
+      () => Promise.reject(new Error("reject")),
+      async () => "1",
+      async () => 0,
+      async () => NaN,
+      async () => 2,
+    ];
+    for (const p of providers) {
+      const { ddb, client } = withConfig({ maxAttempts: p });
+      assert.deepEqual(await recordAt(client), { written: false, reason: "client_unverified" }, p.toString());
+      assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }), undefined, "쓰지 않는다");
+    }
+  });
+  test("보강: 첫 판독이 실패하면 이후 판독이 1을 돌려줘도 계속 거부한다(실패를 캐시한다)", async () => {
+    let calls = 0;
+    const { ddb, client } = withConfig({ maxAttempts: async () => { calls += 1; if (calls === 1) throw new Error("첫 판독 실패"); return 1; } });
+    const store = createConsentStore({ client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
+    const first = { accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "a" };
+    assert.deepEqual(await store.record(first), { written: false, reason: "client_unverified" });
+    assert.deepEqual(await store.record({ ...first, consentRef: "b" }), { written: false, reason: "client_unverified" });
+    assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: T1 + 100 }), { markerOk: false, markerWritten: false, reason: "client_unverified" });
+    assert.equal(calls, 1, "판독은 한 번만 하고 실패를 캐시한다");
+    assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }), undefined);
+  });
+});
