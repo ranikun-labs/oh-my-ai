@@ -6,7 +6,8 @@
 //   해제 마커 = 해제 시각 + O-2(시계 오차 여유 10초). 판정은 저장된 마커를 그대로 쓰고 다시 더하지 않는다.
 // - record(새 명시 동의): 신선도(f3) 먼저 확인: consentedAt > now − 70초(OAuth 시계). 거부되면 쓰지 않고 {written:false, reason:"stale"}.
 //   (f2) 조건식: consentedAt이 기존 값보다 새 값이고, 해제 마커보다 엄격히 새 값일 때만 쓴다. 같은 UpdateItem에서 ttl을 쓴다.
-// - disconnect(연결 해제): disconnectedAt = 해제 시각 + O-2를 단조 증가로만 쓰고, ttl = 해제 시각 + CONSENT_RETENTION_SECONDS로 쓴다.
+// - disconnect(연결 해제): disconnectedAt = 해제 시각 + O-2를 단조 증가로만 쓴다. ttl = max(기존 ttl, 해제 시각 + 80초 + W)다(Owner 확정 2026-12-14).
+//   max는 한 식으로 쓸 수 없어 두 단계다. 1차: 마커와 ttl 하한을 함께 쓴다. 1차가 막히면 재조회로 원인을 보고, ttl이 이미 하한 이상이면 마커만 쓴다.
 //   조건: 마커가 없거나 기존 마커보다 엄격히 새 값일 때만 쓴다. 거부된 해제는 마커도 ttl도 바꾸지 않는다.
 //   반환은 마커 단계뿐이다. 해제 성공은 Family 폐기 완료까지 포함하며 호출자 책임이다(실패 시 RevokeRetry, 계약 §10.2.a S5).
 //   record는 조건 실패·타임아웃을 consentRef 재조회로 구분한다(계약 §10.2 (i)). 재조회 실패는 실제 실패다(fail-closed).
@@ -33,6 +34,11 @@ export const CONSENT_RETENTION_SECONDS = CONSENT_REUSE_WINDOW_SECONDS + CONSENT_
 export const CONSENT_DISCONNECT_SKEW_SECONDS = DEFAULT_CLOCK_SKEW_SECONDS;
 // (f3) 신선도 창(초). 독립 상수다. 쓰기 지연 방어의 이중 장치이며, 기본 방어는 해제 마커의 긴 TTL이다.
 export const CONSENT_FRESHNESS_SECONDS = 70;
+// W: 쓰기 지연 상한(초). 계약 확정 전 임시값 1200초다(Lambda 최대 900초 + SDK 재시도 여유). Identity 계약에서 확정한다.
+export const DISCONNECT_WRITE_DELAY_BOUND_SECONDS = 1200;
+export const DISCONNECT_BASE_TTL_SECONDS = 80;
+// 해제 ttl 하한 = 해제 시각 + 80초 + W. 이 값까지는 해제 마커가 쓰기 지연 안에서 사라지지 않는다.
+export const DISCONNECT_TTL_FLOOR_SECONDS = DISCONNECT_BASE_TTL_SECONDS + DISCONNECT_WRITE_DELAY_BOUND_SECONDS;
 export const DEFAULT_SCOPE = "mcp:read";
 
 export function consentKey(accountId, clientId) {
@@ -121,29 +127,57 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
     },
 
     /**
-     * 연결 해제의 마커 단계. 마커 = 해제 시각 + O-2, 단조 증가만 한다. ttl = 해제 시각 + 보관 기간(8h+90d+10s).
+     * 연결 해제의 마커 단계. 마커 = 해제 시각 + O-2(단조 증가). ttl = max(기존 ttl, 해제 시각 + 80초 + W).
      * 이 반환값은 마커 단계의 결과다. 해제 성공 전체가 아니다.
      * 해제 성공은 마커 기록과 Family 논리적 폐기 완료를 모두 충족해야 한다. Family 폐기는 호출자 책임이다.
      * 폐기가 끝나지 않았거나 결과를 모르면 성공을 반환하지 말고 실패한 grantId를 RevokeRetry로 넘긴다(§10.2.a S5).
-     * 같은 해제를 다시 호출하면 멱등이다(markerWritten:false).
+     * 같은 해제를 다시 호출하면 멱등이다(markerWritten:false, ttl은 줄지 않는다).
      * @param {object} p
      * @param {number} p.disconnectedAt OAuth 시계의 해제 시각
      * @returns {Promise<{markerOk: true, markerWritten: boolean}>} markerWritten false는 이미 같거나 더 늦은 마커가 있다는 뜻(멱등 성공)
      */
     async disconnect({ accountId, clientId, disconnectedAt }) {
       if (!isNumber(disconnectedAt)) throw new Error("disconnectedAt은 숫자여야 한다");
+      const pk = consentKey(accountId, clientId);
+      const marker = disconnectedAt + CONSENT_DISCONNECT_SKEW_SECONDS;
+      const floor = disconnectedAt + DISCONNECT_TTL_FLOOR_SECONDS;
+      const markerCond = "attribute_not_exists(#dc) OR #dc < :d";
+      const names = { "#dc": "disconnectedAt", "#ttl": "ttl" };
+      // 1차: 마커와 ttl 하한을 한 번에 쓴다. ttl 조건은 하한보다 작을 때만 참이므로 ttl은 줄지 않는다.
       try {
         await client.send(new commands.UpdateCommand({
           TableName: tableName,
-          Key: { pk: consentKey(accountId, clientId) },
-          UpdateExpression: "SET #dc = :tStored, #ttl = :ttl",
-          ConditionExpression: "attribute_not_exists(#dc) OR #dc < :tStored",
-          ExpressionAttributeNames: { "#dc": "disconnectedAt", "#ttl": "ttl" },
-          ExpressionAttributeValues: { ":tStored": disconnectedAt + CONSENT_DISCONNECT_SKEW_SECONDS, ":ttl": disconnectedAt + CONSENT_RETENTION_SECONDS },
+          Key: { pk },
+          UpdateExpression: "SET #dc = :d, #ttl = :floor",
+          ConditionExpression: `(${markerCond}) AND (attribute_not_exists(#ttl) OR #ttl < :floor)`,
+          ExpressionAttributeNames: names,
+          ExpressionAttributeValues: { ":d": marker, ":floor": floor },
         }));
         return { markerOk: true, markerWritten: true };
       } catch (err) {
-        if (err?.name === "ConditionalCheckFailedException") return { markerOk: true, markerWritten: false };
+        if (err?.name !== "ConditionalCheckFailedException") throw new StorageUnavailableError(err);
+      }
+      // 1차 조건 실패: 재조회로 어느 조건이 막았는지 본다.
+      const item = await readItem(pk);
+      const markerPasses = item?.disconnectedAt === undefined || item.disconnectedAt < marker;
+      if (!markerPasses) return { markerOk: true, markerWritten: false }; // 이미 같거나 더 늦은 마커: 멱등 성공
+      if (!(typeof item?.ttl === "number" && item.ttl >= floor)) {
+        // 마커는 통과하는데 ttl이 하한보다 작다. 1차 실패 원인이 설명되지 않으므로 상태를 추측하지 않고 재요청을 요구한다.
+        throw new StorageUnavailableError(new Error("disconnect: 1차 실패 원인을 확인할 수 없다. 재요청한다"));
+      }
+      // 2차: 마커 조건만 보고 마커만 쓴다. ttl은 이미 하한 이상이므로 건드리지 않는다.
+      try {
+        await client.send(new commands.UpdateCommand({
+          TableName: tableName,
+          Key: { pk },
+          UpdateExpression: "SET #dc = :d",
+          ConditionExpression: markerCond,
+          ExpressionAttributeNames: { "#dc": "disconnectedAt" },
+          ExpressionAttributeValues: { ":d": marker },
+        }));
+        return { markerOk: true, markerWritten: true };
+      } catch (err) {
+        if (err?.name === "ConditionalCheckFailedException") return { markerOk: true, markerWritten: false }; // 그 사이 더 늦은 마커가 생김
         throw new StorageUnavailableError(err);
       }
     },
