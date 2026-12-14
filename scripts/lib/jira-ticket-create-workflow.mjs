@@ -112,6 +112,110 @@ function validSupplementalValue(id, value) {
     && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
 }
 
+// §8.3 일반 RPL Task 경로(Governance v1.4 §8.3). 발효 전이면 차단하고, 기존 §8.0·§8.1 동작은 건드리지 않는다.
+// 발효 상태·Metadata·권한·승인 근거·요청 ID는 런타임이 실제 값으로 넘긴다. 여기서 추측해 채우지 않는다.
+const TASK83_REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
+const TASK83_AUTHORITY_KINDS = new Set(["registered_request", "standing_scope"]);
+const TASK83_METADATA_MAX_AGE_MS = 60 * 60 * 1000;
+const TASK83_FIELD_IDS = { product: "customfield_10108", component: "customfield_10109", concern: "customfield_10110" };
+// 이 경로가 값을 채우는 필수 필드만 적는다. 그 밖의 필수 필드가 있으면 추측하지 않고 차단한다.
+const TASK83_COVERED_REQUIRED = new Set(["summary", "project", "issuetype", "description", "assignee", "priority", "labels",
+  TASK83_FIELD_IDS.product, TASK83_FIELD_IDS.component]);
+const TASK83_LEGACY_FIELDS = ["customfield_10042", "customfield_10043", "customfield_10044"];
+
+export function task83EffectiveError(effective, now = Date.now()) {
+  if (!effective || typeof effective !== "object" || Array.isArray(effective)) return "§8.3 발효 상태 없음 — 차단";
+  if (effective.status !== "EFFECTIVE") return `§8.3 미발효(status: ${String(effective.status ?? "null")}) — 차단, 기존 §8.0·§8.1 동작 유지`;
+  const from = typeof effective.effective_from === "string" ? Date.parse(effective.effective_from) : Number.NaN;
+  if (!Number.isFinite(from) || from > now) return "§8.3 effective_from 없음 또는 미래 — 차단";
+  return null;
+}
+
+function task83OptionPicked(meta, option) {
+  return Boolean(option) && typeof option.id === "string" && /^\d+$/.test(option.id)
+    && normalizedText(option.value) !== "" && Array.isArray(meta?.allowedValues)
+    && meta.allowedValues.some(a => a.id === option.id && a.value === option.value);
+}
+
+function task83HasDefault(field) {
+  return field.defaultValue != null && !(Array.isArray(field.defaultValue) && field.defaultValue.length === 0);
+}
+
+export function task83MetadataError(metadata, now = Date.now()) {
+  const t = metadata?.task_83;
+  if (!t || typeof t !== "object" || Array.isArray(t)) return "§8.3 설정 없음";
+  if (metadata.project !== "RPL" || metadata.issue_type !== "Task") return "§8.3 경로는 RPL 일반 Task 한정 — 다른 유형은 기존 계약";
+  const effective = task83EffectiveError(t.effective, now);
+  if (effective) return effective;
+  if (!TASK83_AUTHORITY_KINDS.has(t.authority_kind) || !normalizedText(t.authority_ref)) return "등록 요청 또는 승인된 상시 범위 근거 없음";
+  if (!TASK83_REQUEST_ID.test(t.request_id ?? "")) return "요청 ID 형식 불량 — 예약할 수 없어 차단";
+  const live = t.create_metadata;
+  if (!live || live.source !== "live_jira_create_metadata" || live.project !== "RPL" || live.issue_type !== "Task"
+    || live.issue_type_id !== "10010") return "실제 Create Metadata(RPL Task 10010) 증거 없음";
+  const observed = Date.parse(live.observed_at);
+  if (!Number.isFinite(observed) || observed > now || now - observed > TASK83_METADATA_MAX_AGE_MS)
+    return "Create Metadata 시각이 없거나 오래됨 — 다시 조회";
+  if (live.can_create !== true) return "Create 권한 증거 없음";
+  const fields = live.fields;
+  if (!fields || typeof fields !== "object" || Array.isArray(fields)) return "Create Metadata 필드 목록 없음";
+  // Legacy 분류 필드(Product/Component/custom Labels)는 필수가 아니고 기본값도 없어야 한다.
+  if (TASK83_LEGACY_FIELDS.some(id => fields[id] && (fields[id].required === true || fields[id].hasDefaultValue === true
+    || task83HasDefault(fields[id])))) return "Legacy 분류 필드가 필수이거나 기본값이 있음 — §8.3과 충돌";
+  const product = fields[TASK83_FIELD_IDS.product], component = fields[TASK83_FIELD_IDS.component];
+  const concern = fields[TASK83_FIELD_IDS.concern];
+  const optionField = f => Boolean(f) && f.hasDefaultValue === false && f.defaultValue == null && f.schema?.type === "option";
+  if (product?.required !== true || !optionField(product)) return "Product(10108) 필수 옵션 필드 증거 부족";
+  if (component?.required !== true || !optionField(component)) return "Component(10109) 필수 옵션 필드 증거 부족";
+  if (concern && (concern.required === true || concern.hasDefaultValue !== false || concern.defaultValue != null))
+    return "Concern(10110)은 선택 필드이고 기본값이 없어야 한다";
+  for (const [id, field] of Object.entries(fields)) {
+    if (field?.required === true && !TASK83_COVERED_REQUIRED.has(id))
+      return `§8.3이 값을 채우지 않는 필수 필드(${id}) — 추측하지 않고 차단`;
+  }
+  const s = t.selection;
+  if (!s || typeof s !== "object") return "Product·Component 선택 없음";
+  if (!task83OptionPicked(product, s.product) || !task83OptionPicked(component, s.component))
+    return "Product·Component 옵션 ID/값이 실제 Metadata와 불일치";
+  const concerns = Array.isArray(s.concerns) ? s.concerns : null;
+  if (!concerns || concerns.length > 3) return "Concern은 0~3개 배열이어야 한다";
+  if (concerns.length && (!concern || !concerns.every(v => task83OptionPicked(concern, v))))
+    return "Concern 옵션 ID/값이 실제 Metadata와 불일치";
+  if (new Set(concerns.map(v => v.id)).size !== concerns.length) return "중복 Concern 옵션";
+  return null;
+}
+
+function task83LedgerDir() {
+  if (process.env.OH_MY_AI_JIRA_TASK83_LEDGER_DIR) return process.env.OH_MY_AI_JIRA_TASK83_LEDGER_DIR;
+  return join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "oh-my-ai", "jira-task83-requests");
+}
+
+/** 요청 ID를 시도와 무관하게 한 번만 예약한다. 이미 있으면(EEXIST) Create를 다시 허가하지 않는다. */
+function reserveTask83Request(requestId) {
+  try {
+    const dir = task83LedgerDir();
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = join(dir, createHash("sha256").update(requestId).digest("hex") + ".json");
+    const fd = openSync(file, "wx", 0o600);
+    try {
+      writeSync(fd, JSON.stringify({ request_id: requestId, reserved_at: new Date().toISOString() }) + "\n");
+    } finally {
+      closeSync(fd);
+    }
+    return "reserved";
+  } catch (error) {
+    return error?.code === "EEXIST" ? "duplicate" : "ledger_error";
+  }
+}
+
+function task83CreateFields(t) {
+  const s = t.selection;
+  return {
+    [TASK83_FIELD_IDS.product]: { id: s.product.id },
+    [TASK83_FIELD_IDS.component]: { id: s.component.id },
+    ...(s.concerns.length ? { [TASK83_FIELD_IDS.concern]: s.concerns.map(v => ({ id: v.id })) } : {}),
+  };
+}
+
 function targetCreateError(target, metadata) {
   if (!target || typeof target !== "object" || Array.isArray(target)) return "Target Create 설정 없음";
   if (target.mode !== "single_supervised") return "승인된 직렬·단일 Writer 모드 필요";
@@ -254,6 +358,8 @@ function previewPayload(state, search) {
     // 부모 이슈는 승인된 Preview에 포함돼야 승인 뒤 바뀌지 않는다. 없으면 키 자체를 만들지 않는다.
     ...(state.metadata.parent != null ? { parent: state.metadata.parent } : {}),
     ...(state.target_mode ? { target_create: state.metadata.target_create } : {}),
+    // §8.3 설정도 Preview에 넣어야 승인 뒤 Metadata·옵션·요청 ID가 바뀌지 않는다. 일반 경로면 키를 만들지 않아 기존 해시가 그대로다.
+    ...(state.task83_mode ? { task_83: state.metadata.task_83 } : {}),
     duplicate_search: search,
     reuse_candidate: search.issue ?? null,
     runtime: state.runtime,
@@ -386,6 +492,7 @@ export function buildJiraTicketCreateRequest(snapshot) {
     // 하위 작업은 상위 이슈 키를 실어야 상위 밑에 생긴다(work-assignment: 기존 상위 이슈 밑에 만든다).
     ...(snapshot.parent != null ? { parent: snapshot.parent } : {}),
     ...(snapshot.target_create ? { fields: targetCreateFields(snapshot) } : {}),
+    ...(snapshot.task_83 ? { fields: task83CreateFields(snapshot.task_83) } : {}),
   };
 }
 
@@ -426,6 +533,22 @@ export function beginJiraTicketCreateWorkflow(input) {
       if (!hasCapability(state, capability)) return terminal(state, {
         approval_status: "blocked", allowed_next_step: "Missing verified capability: " + capability,
         target_create_status: "blocked",
+      });
+    }
+  }
+  // §8.3 일반 Task 경로: task_83 설정이 있을 때만 켜진다. 발효 전·Metadata 불일치는 검색·Create 전에 차단한다.
+  if (state.metadata?.task_83 != null) {
+    state.task83_mode = true;
+    if (state.target_mode) return terminal(state, {
+      approval_status: "blocked", target_create_status: "blocked", allowed_next_step: "§8.3 경로와 G3 Target 경로는 동시에 쓸 수 없다",
+    });
+    const task83Problem = task83MetadataError(state.metadata);
+    if (task83Problem) return terminal(state, {
+      approval_status: "blocked", verification_status: "not_verifiable", allowed_next_step: task83Problem,
+    });
+    for (const capability of ["jira.create", "jira.read"]) {
+      if (!hasCapability(state, capability)) return terminal(state, {
+        approval_status: "blocked", allowed_next_step: "Missing verified capability: " + capability,
       });
     }
   }
@@ -517,7 +640,13 @@ export function applyJiraPreviewApproval(state, approval) {
   if (state.target_mode && targetCreateError(state.metadata?.target_create, state.metadata))
     return terminal(state, { approval_status: "blocked", target_create_status: "blocked",
       allowed_next_step: "Revalidate live Target metadata before Preview approval" });
-  if (state.target_mode && state.stage) return terminal(state, {
+  // §8.3: Create 직전에 실제 Metadata·발효·권한을 다시 확인한다(승인 시점과 Create 사이의 변경 차단).
+  if (state.task83_mode) {
+    const task83Problem = task83MetadataError(state.metadata);
+    if (task83Problem) return terminal(state, { approval_status: "blocked", verification_status: "not_verifiable",
+      allowed_next_step: task83Problem + " (Create 직전 재확인 실패)" });
+  }
+  if ((state.target_mode || state.task83_mode) && state.stage) return terminal(state, {
     approval_status: "blocked", allowed_next_step: "Duplicate Target approval stage; no additional Create allowed",
   });
   const currentSnapshot = state.search ? previewPayload(state, state.search) : null;
@@ -555,11 +684,22 @@ export function applyJiraPreviewApproval(state, approval) {
         : "소비 원장을 확인할 수 없어 Create를 허가하지 않는다(fail-closed). 원장 경로와 권한을 확인한다",
     });
   }
+  // §8.3: 요청 ID를 Create 전에 예약한다. 중복이면 Create를 허가하지 않는다.
+  if (state.task83_mode) {
+    const reserved = reserveTask83Request(state.metadata.task_83.request_id);
+    if (reserved !== "reserved") return terminal(state, {
+      approval_status: "blocked", verification_status: "not_verifiable",
+      allowed_next_step: reserved === "duplicate"
+        ? "같은 요청 ID가 이미 예약·사용됐다. Create를 다시 호출하지 않는다(중복 차단)"
+        : "요청 ID 예약 원장을 쓸 수 없어 Create를 허가하지 않는다(fail-closed)",
+    });
+  }
   state.report.approval_status = "approved";
   // Snapshot through the JSON protocol boundary before emitting the mutation.
   // The Create request and later result verification share this exact snapshot;
   // neither rereads mutable state.preview, state.contract, or state.metadata.
   state.approved_snapshot = JSON.parse(JSON.stringify(currentSnapshot));
+  if (state.task83_mode) state.stage = "task83_await_create";
   if (state.target_mode) {
     state.stage = "await_intent";
     const target = state.approved_snapshot.target_create;
@@ -604,6 +744,7 @@ export function applyJiraCreateResult(state, rawCreated) {
   // evidence and cannot replace the Key/URL. Target mode stops in quarantine rather than continuing.
   if (state.report.actual_issue_key) {
     state.report.write_evidence.push(`Late conflicting Create result recorded (${rawCreated?.kind ?? "unknown"}); recorded Issue kept`);
+    if (state.task83_mode) return task83Quarantine(state, "Late Create result after an Issue was recorded");
     if (state.target_mode && state.stage !== "completed") return targetQuarantine(state, "Late Create result after an Issue was recorded");
     return terminal(state, {});
   }
@@ -611,7 +752,10 @@ export function applyJiraCreateResult(state, rawCreated) {
   const created = normalizeCreateOutcome(state.report, rawCreated);
   state.report.create_attempted = true;
   const targetExpected = Boolean(state?.approved_snapshot?.target_create || state?.metadata?.target_create || state?.preview?.target_create);
+  const task83 = state.task83_mode === true;
   if (created.kind === "rejected_before_call") {
+    if (task83 && (state.stage !== "task83_await_create" || task83SnapshotError(state)))
+      return task83Quarantine(state, "Rejected §8.3 Create outside the approved Create stage");
     // Only a proven pre-call rejection may end here, and only at the stage where Create was allowed.
     if (targetExpected && state.target_mode !== true)
       return targetQuarantine(state, "Target classification stage flag tampered");
@@ -627,7 +771,7 @@ export function applyJiraCreateResult(state, rawCreated) {
   // A Jira Create result may already represent a real mutation. Until both GET
   // and durable Origin registration pass it is never safe to report 0 writes.
   commitReport(state, {
-    ...(targetExpected ? { mutation_status: "possibly_applied" } : {}),
+    ...(targetExpected || task83 ? { mutation_status: "possibly_applied" } : {}),
     create_call_count: created?.tool_call_count ?? 0,
     actual_issue_key: created?.key ?? null,
     actual_issue_url: created?.url ?? null,
@@ -643,6 +787,16 @@ export function applyJiraCreateResult(state, rawCreated) {
       : state.runtime_evidence.jira_site_origin, created.key);
   if (targetExpected && state.target_mode !== true)
     return targetQuarantine(state, "Target classification stage flag tampered");
+  if (task83) {
+    if (state.stage !== "task83_await_create" || task83SnapshotError(state))
+      return task83Quarantine(state, "Create result outside the approved §8.3 Create stage");
+    if (!verified) return task83Quarantine(state, "§8.3 Create Issue identity not verified");
+    state.created_issue = { key: created.key, url: created.url };
+    state.stage = "task83_await_read";
+    return { state, report: state.report, required_action: {
+      type: "jira.read_required", request: { key: created.key, fields: ["issuetype", ...Object.values(TASK83_FIELD_IDS)] },
+    } };
+  }
   if (state.target_mode) {
     if (state.stage !== "await_create" || approvedTargetSnapshotError(state))
       return targetQuarantine(state, "Create result outside approved Intent or immutable Preview stage");
@@ -663,6 +817,49 @@ export function applyJiraCreateResult(state, rawCreated) {
   });
 }
 
+
+function task83SnapshotError(state) {
+  const snapshot = state.approved_snapshot;
+  if (!state.task83_mode || !snapshot?.task_83 || !state.preview_id || previewId(snapshot) !== state.preview_id)
+    return "승인된 §8.3 Preview 무결성 불일치";
+  return null;
+}
+
+/** §8.3: 결과가 불명확하면 possibly_applied로 두고 자동 재시도·재생성을 막는다. Legacy로 되돌리지 않는다. */
+function task83Quarantine(state, reason) {
+  state.stage = "task83_quarantined";
+  const mayHaveWritten = state.report.create_attempted === true || (state.report.create_call_count ?? 0) > 0
+    || Boolean(state.report.actual_issue_key);
+  return terminal(state, {
+    mutation_status: mayHaveWritten ? "possibly_applied" : "0", verification_status: "not_verifiable",
+    automatic_retry: false, task_83_status: "quarantined",
+    allowed_next_step: `${reason}; 자동 재시도·재생성 금지, Owner가 기존 Issue를 확인한다 (Legacy 대체 없음)`,
+  });
+}
+
+/** §8.3: Create 뒤 반환 키로 재조회해 실제 저장된 Product·Component·Concern 옵션 ID를 확인한다. */
+export function applyTask83ReadResult(state, result) {
+  if (!state.task83_mode || state.stage !== "task83_await_read" || !state.created_issue?.key || task83SnapshotError(state))
+    return task83Quarantine(state, "Unexpected or incomplete §8.3 post-Create read");
+  const t = state.approved_snapshot.task_83, s = t.selection, f = result?.fields;
+  const expectedConcern = s.concerns.map(v => v.id).sort();
+  const concern = f?.[TASK83_FIELD_IDS.concern];
+  const concernPresent = Boolean(f) && Object.hasOwn(f, TASK83_FIELD_IDS.concern);
+  const concernShape = concern === null || (Array.isArray(concern)
+    && concern.every(v => typeof v?.id === "string" && /^\d+$/.test(v.id)));
+  const actualConcern = Array.isArray(concern) ? concern.map(v => v.id).sort() : [];
+  const good = result?.tool_call_count === 1 && result?.key === state.created_issue.key
+    && result?.issue_type_id === "10010" && concernPresent && concernShape
+    && f?.[TASK83_FIELD_IDS.product]?.id === s.product.id && f?.[TASK83_FIELD_IDS.component]?.id === s.component.id
+    && JSON.stringify(expectedConcern) === JSON.stringify(actualConcern);
+  if (!good) return task83Quarantine(state, "§8.3 재조회 Issue·옵션 ID 불일치 또는 응답 없음");
+  state.stage = "task83_completed";
+  return terminal(state, {
+    mutation_status: "applied", verification_status: "verified", automatic_retry: false,
+    task_83_status: "created_and_read_back", task_83_request_id: t.request_id,
+    allowed_next_step: "재조회로 확인한 Jira Issue를 보고하고 멈춘다",
+  });
+}
 
 /** Target mode: a durable, matching pre-Create Intent is mandatory. */
 export function applyJiraIntentResult(state, result) {
@@ -770,7 +967,7 @@ export async function runJiraTicketCreateWorkflow({ adapter, contract, metadata,
   if (step.required_action?.type === "jira.read_required") {
     let read;
     try { read = await adapter.read(step.required_action.request); } catch { read = null; }
-    step = applyJiraReadResult(step.state, read);
+    step = step.state.task83_mode === true ? applyTask83ReadResult(step.state, read) : applyJiraReadResult(step.state, read);
   }
   if (step.required_action?.type === "jira.origin_persist_required") {
     let origin;
