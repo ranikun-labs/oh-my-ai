@@ -2,12 +2,13 @@
 // 검수 "등급"(low·standard·high·gate·expert)과는 별개 축이다. 등급은 위험의 크기, 모드는 어느 검수자를 쓸지다.
 //
 // 원칙:
-// - 외부 검수 인정 조건은 review-receipt.mjs 의 외부 영수증 규칙을 그대로 가져다 쓴다(경계 파일·허용 등급·ADVISORY·통합 브랜치).
-//   이 파일은 그 규칙을 복제·완화하지 않는다. 판정 로직은 읽기만 한다.
+// - 외부 검수 인정 조건은 review-receipt.mjs 의 externalCoverProblem 하나만 쓴다(영수증 판정과 같은 함수). 이 파일은 조건을 복제·완화하지 않는다.
 // - EXTERNAL 을 골라도 정책상 외부가 인정되지 않으면 INTERNAL 로 강등하고, 이유를 반환한다.
 // - ADAPTIVE 는 결정적 규칙으로 추천만 한다. 외부 AI 를 자동 호출하지 않고, 최종 선택은 Owner 몫이다(owner_choice_required).
-// - 입력(변경 파일·base·신호)은 호출자가 넘긴다. 이 모듈은 git·네트워크·외부 AI 를 호출하지 않는다.
-import { DEFAULT_POLICY_PATH, isBoundaryPath, loadActiveBranchPolicy, unknownEffortAllowedFor, BASE_REF } from "./review-receipt.mjs";
+// - 입력(변경 파일·base·신호)은 호출자가 넘긴다. 이 모듈은 git·네트워크·외부 AI 를 호출하지 않는다(프로필 파일 한 줄만 읽는다).
+import fs from "node:fs";
+import path from "node:path";
+import { externalCoverProblem } from "./review-receipt.mjs";
 
 export const REVIEW_MODES = Object.freeze(["INTERNAL", "EXTERNAL", "ADAPTIVE"]);
 export const DEFAULT_REVIEW_MODE = "INTERNAL";
@@ -15,14 +16,33 @@ export const REVIEW_MODE_ENV = "HARNESS_REVIEW_MODE";
 // ADAPTIVE 가 외부를 추천하는 반복 실패 횟수(같은 PR 의 지적이 이 횟수 이상 반복되면 새 관점을 권한다).
 export const REPEATED_FAILURE_THRESHOLD = 2;
 
-// 환경 변수 값을 모드로 바꾼다. 없거나 빈 값이면 기본값(default). 알 수 없는 값은 INTERNAL 로 떨어지고 경고를 남긴다(fail-safe: 외부로 넓히지 않는다).
-export function resolveReviewMode(env = process.env) {
-  const raw = env[REVIEW_MODE_ENV];
-  if (raw === undefined || raw === null || String(raw).trim() === "") {
+// 프로필 파일(profiles/local/<HARNESS_PROFILE>/PROFILE.md)에서 HARNESS_REVIEW_MODE=<값> 한 줄을 읽는다(facade 의 실행 모드 읽기와 같은 위치·형식).
+// 프로필 이름은 영숫자·-·_ 만 허용한다(경로 이탈 방지). 없거나 읽지 못하면 null.
+function readProfileReviewMode(repoRoot, env) {
+  const name = env.HARNESS_PROFILE;
+  if (!repoRoot || typeof name !== "string" || !/^[\w-]+$/.test(name)) return null;
+  try {
+    const m = fs.readFileSync(path.join(repoRoot, "profiles", "local", name, "PROFILE.md"), "utf8").match(/HARNESS_REVIEW_MODE=([\w-]+)/);
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+// 모드 값을 해석한다. 우선순위: 환경 변수 → 프로필 파일 → 기본값(INTERNAL). 알 수 없는 값은 INTERNAL 로 떨어지고 경고를 남긴다(fail-safe: 외부로 넓히지 않는다).
+export function resolveReviewMode(env = process.env, { repoRoot = null } = {}) {
+  const blank = (v) => v === undefined || v === null || String(v).trim() === "";
+  let raw = env[REVIEW_MODE_ENV];
+  let source = "env";
+  if (blank(raw)) {
+    raw = readProfileReviewMode(repoRoot, env);
+    source = "profile";
+  }
+  if (blank(raw)) {
     return { value: DEFAULT_REVIEW_MODE, source: "default", warnings: [] };
   }
   const v = String(raw).trim().toUpperCase();
-  if (REVIEW_MODES.includes(v)) return { value: v, source: "env", warnings: [] };
+  if (REVIEW_MODES.includes(v)) return { value: v, source, warnings: [] };
   return {
     value: DEFAULT_REVIEW_MODE,
     source: "invalid",
@@ -30,27 +50,19 @@ export function resolveReviewMode(env = process.env) {
   };
 }
 
-// 이 PR 을 외부 검수로 받을 수 있는지. 외부 영수증 판정(externalCover)과 같은 조건을 같은 순서로 본다.
+// status·doctor 표시용 한 줄. 현재 모드와 출처를 보여 준다. 쓰기·판정을 하지 않는다.
+export function reviewModeStatusLine(env = process.env, opts = {}) {
+  const r = resolveReviewMode(env, opts);
+  const from = { env: `${REVIEW_MODE_ENV} 환경 변수`, profile: "프로필 파일", default: "기본값", invalid: "잘못된 값(기본값으로 대체)" }[r.source];
+  return `검수 모드: ${r.value} (${from})`;
+}
+
+// 이 PR 을 외부 검수로 받을 수 있는지. 판정은 review-receipt.mjs 의 externalCoverProblem 이 한다.
+// prGrade 는 PR 전체 등급(delta 면 기존 full 이력의 최대 등급, full 이면 생략 시 grade 와 같다).
 // 반환: { ok, reason }. reason 은 사람이 읽는 사유(강등 시 출력).
-export function externalEligibility({ grade, repo, base, changedPaths, policy, branchPolicy = null }) {
-  // 변경 파일 확인: 없거나 모호하면 외부 인정 불가(fail-closed).
-  if (!Array.isArray(changedPaths) || changedPaths.length === 0
-    || changedPaths.some((f) => typeof f !== "string" || f === "" || f.startsWith("/") || f.split("/").includes(".."))) {
-    return { ok: false, reason: `변경 파일을 확인할 수 없어 외부 검수 불가(${BASE_REF} 기준 변경 목록 필요, fail-closed)` };
-  }
-  const boundary = changedPaths.filter((f) => isBoundaryPath(f, policy.delta));
-  if (boundary.length > 0) {
-    return { ok: false, reason: `안전 경계 파일이 바뀌어 외부 검수 불가(${boundary.slice(0, 3).join(", ")})` };
-  }
-  const bp = branchPolicy ?? loadActiveBranchPolicy(DEFAULT_POLICY_PATH);
-  const allowed = bp?.externalReview?.allowedGrades ?? [];
-  if (!allowed.includes(grade)) {
-    return { ok: false, reason: `등급 ${grade}은(는) 외부 검수 허용 등급 밖(허용: ${allowed.join("·") || "없음"})` };
-  }
-  if (!unknownEffortAllowedFor(repo, base, grade, bp)) {
-    return { ok: false, reason: `base(${base ?? "알 수 없음"})가 통합 브랜치가 아니거나 등급 증거 모드가 STRICT 라 외부 검수 불가` };
-  }
-  return { ok: true, reason: "외부 검수 인정 조건 충족" };
+export function externalEligibility({ grade, prGrade = grade, repo, base, changedPaths, policy, branchPolicy = null }) {
+  const problem = externalCoverProblem({ grade, prGrade, repo, base, changedPaths, policy, branchPolicy });
+  return problem ? { ok: false, reason: problem } : { ok: true, reason: "외부 검수 인정 조건 충족" };
 }
 
 // 모드별 검수 경로를 정한다.
@@ -62,9 +74,9 @@ export function externalEligibility({ grade, repo, base, changedPaths, policy, b
 //   requested: 입력 모드, route: 실제 경로(INTERNAL|EXTERNAL, ADAPTIVE 이면 null),
 //   recommendation: 결정적 추천(INTERNAL|EXTERNAL), downgraded: EXTERNAL 요청이 강등됐는가,
 //   owner_choice_required: ADAPTIVE 면 true, auto_external_call: 항상 false, reasons: 사유 목록.
-export function decideReviewRoute({ mode, grade, repo, base, changedPaths, signals = {}, policy, branchPolicy = null }) {
+export function decideReviewRoute({ mode, grade, prGrade = grade, repo, base, changedPaths, signals = {}, policy, branchPolicy = null }) {
   const requested = REVIEW_MODES.includes(mode) ? mode : DEFAULT_REVIEW_MODE;
-  const elig = externalEligibility({ grade, repo, base, changedPaths, policy, branchPolicy });
+  const elig = externalEligibility({ grade, prGrade, repo, base, changedPaths, policy, branchPolicy });
   const base_out = { requested, auto_external_call: false, external_eligible: elig.ok };
 
   if (requested === "INTERNAL") {

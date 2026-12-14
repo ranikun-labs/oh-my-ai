@@ -13,11 +13,13 @@
 //       판정 원문 sha256 은 기록 무결성용이며 신원 인증이 아니다. 같은 PR·HEAD 에는 Owner 확인 1회면 충분하다.
 //       모델·강도는 UNKNOWN 으로 기록된다(--reviewer-model·--reviewer-effort·--reviewer-effort-effective 는 쓸 수 없다). Owner 확인은 출처·수용 확인이지 모델·강도 관측이 아니다.
 //   node scripts/review-receipt.mjs verify --repo <o/r> --pr <n> --sha <40hex>
+//   [RPL-511] node scripts/review-receipt.mjs eligibility --repo <o/r> --pr <n> --sha <40hex> --grade <g> --base <PR base 브랜치> [--review-kind delta]
+//       검수 전에 외부 검수가 인정될 수 있는지와 이유만 출력한다(쓰기 없음). 판정은 verify 와 같은 externalCoverProblem 을 쓴다.
 // 종료 코드: verify 통과 0, 거부 1, 사용법 오류 2.
 // 저장 위치: ${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/review-receipts/ (OH_MY_AI_STATE_ROOT 로 덮어쓸 수 있다).
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
-import { RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN } from "./lib/review-receipt.mjs";
+import { externalEligibilityForPr, loadActiveBranchPolicy, RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN } from "./lib/review-receipt.mjs";
 import { EFFORT_LEVELS } from "./lib/model-policy.mjs";
 import { receiptEffortFromRunnerResult } from "./lib/cross-runtime-codex-observe.mjs";
 
@@ -26,7 +28,8 @@ const USAGE = `사용법:
   node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard|high|gate|expert> [--reviewer-provider <codex|claude>] --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id> [--reviewer-effort-effective <${EFFORT_LEVELS.join("|")}>] [--codex-runner-result <json 파일, codex 전용. 서명 없는 로컬 JSON이라 위조 방지가 아니며 PR·HEAD·검수자 재사용만 막는다>] [--review-kind delta --base-sha <40hex> --delta-grade <g>]
   node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard> --reviewer-provider external --external-reviewer <label> --owner-confirmation <text> --recorded-by <id> --verdict-text-file <path> --round <n> --blocker <n> --major <n> --minor <n> --writer-id <id>   (RPL-511 외부 검수)
   node scripts/review-receipt.mjs summary <record 와 같은 외부 검수 옵션, --owner-confirmation 제외> --summary-base <PR base 브랜치> --summary-note <NOTE 개수>   (구조화 요약과 해시만 출력)
-  node scripts/review-receipt.mjs verify --repo <o/r> --pr <n> --sha <40hex>`;
+  node scripts/review-receipt.mjs verify --repo <o/r> --pr <n> --sha <40hex>
+  node scripts/review-receipt.mjs eligibility --repo <o/r> --pr <n> --sha <40hex> --grade <g> --base <PR base 브랜치> [--review-kind delta]   (쓰기 없음)`;
 
 const VALUE_FLAGS = {
   "--repo": "repo", "--pr": "pr", "--sha": "sha", "--verdict": "verdict", "--grade": "grade",
@@ -37,12 +40,12 @@ const VALUE_FLAGS = {
   "--reviewer-effort-effective": "reviewer_effort_effective", "--codex-runner-result": "codex_runner_result",
   "--external-reviewer": "external_reviewer", "--owner-confirmation": "owner_confirmation",
   "--recorded-by": "recorded_by", "--verdict-text-file": "verdict_text_file",
-  "--summary-base": "summary_base", "--summary-note": "summary_note",
+  "--summary-base": "summary_base", "--summary-note": "summary_note", "--base": "base",
 };
 
 export function parseCliArgs(argv) {
   const cmd = argv[0];
-  if (cmd !== "record" && cmd !== "verify" && cmd !== "summary") throw new Error("첫 번째 인자는 record, summary 또는 verify 여야 합니다");
+  if (!["record", "verify", "summary", "eligibility"].includes(cmd)) throw new Error("첫 번째 인자는 record, summary, verify 또는 eligibility 여야 합니다");
   const raw = {};
   for (let i = 1; i < argv.length; i++) {
     const key = VALUE_FLAGS[argv[i]];
@@ -54,6 +57,17 @@ export function parseCliArgs(argv) {
   if (!/^[1-9][0-9]*$/.test(raw.pr ?? "")) throw new Error("--pr <번호> 는 양의 정수여야 합니다");
   if (!SHA_RE.test(raw.sha ?? "")) throw new Error("--sha 는 40자리 소문자 hex 전체 SHA여야 합니다");
   const base = { cmd, repo: raw.repo, pr: Number(raw.pr), sha: raw.sha };
+  if (cmd !== "eligibility" && raw.base !== undefined) throw new Error("--base 는 eligibility 에서만 쓸 수 있습니다");
+  if (cmd === "eligibility") {
+    if (!GRADE_ORDER.includes(raw.grade)) throw new Error(`--grade 는 ${GRADE_ORDER.join("|")} 중 하나여야 합니다`);
+    if (typeof raw.base !== "string" || raw.base === "") throw new Error("eligibility 는 --base <PR base 브랜치> 가 필요합니다");
+    const kind = raw.review_kind ?? "full";
+    if (!REVIEW_KINDS.includes(kind)) throw new Error(`--review-kind 는 ${REVIEW_KINDS.join("|")} 중 하나여야 합니다`);
+    if (raw.base_sha !== undefined || raw.delta_grade !== undefined || raw.reviewer_provider !== undefined) {
+      throw new Error("eligibility 는 --base-sha·--delta-grade·--reviewer-provider 를 받지 않습니다(쓰기 없는 사전 확인이다)");
+    }
+    return { ...base, grade: raw.grade, base_branch: raw.base, review_kind: kind };
+  }
   if (cmd === "verify") return base;
   if (raw.reviewer_provider !== undefined && !RECEIPT_PROVIDERS.includes(raw.reviewer_provider)) {
     throw new Error(`--reviewer-provider 는 ${RECEIPT_PROVIDERS.join("|")} 중 하나여야 합니다`);
@@ -203,6 +217,23 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
   return { file, ok: check.ok, message: check.ok ? "병합 검증 통과 가능" : `병합 검증 거부 예상: ${check.message}` };
 }
 
+// RPL-511: 검수 전 적격성 확인. 기록·쓰기 없이 INTERNAL 가능 여부와 EXTERNAL 인정 여부·사유를 돌려준다.
+export function runEligibility(opts, { env = process.env, policyPath = DEFAULT_POLICY_PATH, cwd = process.cwd() } = {}) {
+  const r = externalEligibilityForPr({
+    repo: opts.repo, pr: opts.pr, sha: opts.sha, base: opts.base_branch, grade: opts.grade, reviewKind: opts.review_kind,
+    root: receiptRoot(env), cwd, policy: loadReviewPolicy(policyPath), branchPolicy: loadActiveBranchPolicy(policyPath),
+  });
+  const lines = [
+    `검수 전 확인(쓰기 없음): PR #${opts.pr} HEAD ${opts.sha.slice(0, 12)} · 등급 ${opts.grade}(${opts.review_kind}) · base ${opts.base_branch}`,
+    "INTERNAL: 가능(기본 내부 독립 검수)",
+    r.ok
+      ? `EXTERNAL: 가능 - ${r.reason}(PR 등급 ${r.prGrade})`
+      : `EXTERNAL: 불가 - ${r.reason}. EXTERNAL 을 골라도 INTERNAL 로 강등됩니다`,
+  ];
+  if (opts.review_kind === "delta") lines.push("delta 는 기준 full 판정과 기준 SHA 조상 관계를 verify 가 추가로 확인합니다(이 확인은 판정하지 않음)");
+  return { ok: r.ok, lines };
+}
+
 export function runVerify(opts, { env = process.env, policyPath = DEFAULT_POLICY_PATH } = {}) {
   return verifyReviewReceipt({ repo: opts.repo, pr: opts.pr, sha: opts.sha, env, policyPath });
 }
@@ -226,6 +257,10 @@ async function main() {
       if (opts.codex_runner_observation && !opts.codex_runner_observation.ok) {
         console.log(`Codex 실행 결과 미채택(강도 UNKNOWN 유지): ${opts.codex_runner_observation.code}`);
       }
+      process.exit(0);
+    }
+    if (opts.cmd === "eligibility") {
+      console.log(runEligibility(opts).lines.join("\n"));
       process.exit(0);
     }
     const r = runVerify(opts);
