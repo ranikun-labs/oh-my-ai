@@ -226,7 +226,7 @@ const MUTANTS = [
   ["push-time-reread-allowed", "덮어쓸 수 있으므로 금지한다.", "덮어쓸 수 있으므로 허용한다."],
   ["rejected-push-bypass", "거부되면 우회하지 않고", "거부되면 우회하고"],
   ["range-diff-carry-over-allowed", "내용이 같아 보인다는 이유로 검수 결과를 옮기지 않는다.", "내용이 같아 보인다는 이유로 검수 결과를 옮길 수 있다."],
-  ["release-transition-inverted", "master가 dev가 되고 새 main이 만들어진다.", "master가 dev가 되지 않고 새 main이 만들어지지 않는다."],
+  ["release-transition-inverted", "main은 승인된 안정 기준 SHA에서 만들고 master는 전환 완료 후 제거한다.","master가 dev가 되지 않고 새 main이 만들어지지 않는다."],
 ];
 
 function reproduce() {
