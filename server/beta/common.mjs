@@ -66,8 +66,12 @@ export const tokenLookupPk = (tokenHash) => `BetaInviteToken#${tokenHash}`;
 export const signupTicketPk = (ticketHash) => `BetaSignupTicket#${ticketHash}`;
 export const sendRecordPk = (email) => `BetaInviteSend#${emailKey(email)}`;
 
-// 가입 티켓 TTL(24시간). 임시값, Owner 확정 전이다. 확정되면 이 상수만 바꾼다.
+// 가입 티켓 TTL(24시간). Owner 채택 2026-12-14.
 export const SIGNUP_TICKET_TTL_SECONDS = 24 * 60 * 60;
+
+// 소유 증명 규칙(중요): applicationId는 결합 키일 뿐이고 소유 증명이 아니다.
+//   소유 증명 = 유효한 가입 티켓 해시(현재 세대) + Identity가 돌려준 accountId.
+//   applicationId는 로그·URL·응답에 노출될 수 있는 값으로 보고, 그것만으로는 가입 완료가 되지 않는다.
 
 // 신청 기준 가입 진행 상태. consumed(초대 토큰 소비, consumedAt으로 표시) → signup_pending → signed_up 순서로만 바뀐다.
 export const SIGNUP_STATE = Object.freeze({
@@ -131,4 +135,43 @@ export function createTable({ client, commands, tableName }) {
       }
     },
   };
+}
+
+/**
+ * identityPort.findAccountByApplicationId(applicationId) → { accountId } | null.
+ * 신청 ID만 넘긴다(이메일·이메일 해시는 넘기지 않는다). 조회 실패·형식 오류는 던진다(호출자가 fail-closed로 처리한다).
+ */
+export async function lookupAccount(identityPort, applicationId) {
+  if (typeof identityPort?.findAccountByApplicationId !== "function") {
+    throw new Error("identityPort.findAccountByApplicationId 주입이 없다");
+  }
+  const found = await identityPort.findAccountByApplicationId(applicationId);
+  if (found === null || found === undefined) return null;
+  if (typeof found.accountId !== "string" || !ACCOUNT_ID_FORMAT.test(found.accountId)) {
+    throw new Error("identityPort 응답 형식이 맞지 않다");
+  }
+  return found.accountId;
+}
+
+/**
+ * signup_pending → signed_up 조건부 전이. 현재 가입 티켓 해시가 그대로일 때만 쓴다.
+ * 계정 ID는 Identity가 돌려준 값만 넘어온다. 반환 changed는 이번 호출이 전이를 일으켰는지, signedUp은 이미 완료 상태인지다.
+ */
+export async function markSignedUp(table, app, accountId, now) {
+  const changed = await table.updateIf({
+    pk: app.pk,
+    condition: "#signupState = :pending AND #signupTicketHash = :h AND attribute_not_exists(#accountId)",
+    update: "SET #signupState = :to, #accountId = :acc, #signedUpAt = :ts, #updatedAt = :ts",
+    names: {
+      "#signupState": "signupState",
+      "#signupTicketHash": "signupTicketHash",
+      "#accountId": "accountId",
+      "#signedUpAt": "signedUpAt",
+      "#updatedAt": "updatedAt",
+    },
+    values: { ":pending": SIGNUP_STATE.PENDING, ":h": app.signupTicketHash, ":to": SIGNUP_STATE.SIGNED_UP, ":acc": accountId, ":ts": now() },
+  });
+  if (changed) return { changed: true, signedUp: true };
+  const after = await table.get(app.pk);
+  return { changed: false, signedUp: after?.signupState === SIGNUP_STATE.SIGNED_UP };
 }
