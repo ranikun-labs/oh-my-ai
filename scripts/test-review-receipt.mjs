@@ -1240,6 +1240,86 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
 }
 
 
+// ---- 9b. RPL-401: Codex 검수 실행 결과(--codex-runner-result)를 영수증 관측 강도로 연결한다 ----
+{
+  const runnerDir = join(stateHome, "runner-results");
+  mkdirSync(runnerDir, { recursive: true });
+  const okResult = { status: "SUCCEEDED", threadId: "thr-1", turnId: "turn-1", processTreeExitConfirmed: true,
+    effective: { model: "prov-a-m1", effort: "high" } };
+  const runnerFile = (name, obj) => {
+    const f = join(runnerDir, `${name}.json`);
+    writeFileSync(f, typeof obj === "string" ? obj : JSON.stringify(obj));
+    return f;
+  };
+  const cliCodex = ["record", "--repo", REPO, "--pr", String(PR), "--sha", SHA, "--verdict", "MERGE_READY", "--grade", "gate",
+    "--reviewer-provider", "codex", "--reviewer-model", "prov-a-m1", "--reviewer-effort", "high", "--round", "1",
+    "--blocker", "0", "--major", "0", "--minor", "0", "--reviewer-id", "reviewer-a", "--writer-id", "writer-b"];
+  const runnerArgs = (obj) => [...cliCodex, "--codex-runner-result", runnerFile(`case-${Math.random().toString(36).slice(2)}`, obj)];
+
+  // 성공: 관측 model/effort 가 effective 가 되고 threadId/turnId 가 영수증에 남는다.
+  const okParsed = parseCliArgs(runnerArgs(okResult));
+  assert.equal(okParsed.reviewer_effort_effective, "high");
+  assert.equal(okParsed.effort_evidence, "runtime_observed");
+  assert.deepEqual(okParsed.codex_runner_binding, { thread_id: "thr-1", turn_id: "turn-1" });
+  clearReceipts();
+  const okRec = runRecord(parseCliArgs(runnerArgs(okResult)), { env: privEnv });
+  assert.equal(okRec.ok, true, okRec.message);
+  const okFile = JSON.parse(readFileSync(okRec.file, "utf8"));
+  assert.equal(okFile.reviewer_effort_effective, "high");
+  assert.equal(okFile.effort_evidence, "runtime_observed");
+  assert.deepEqual(okFile.codex_runner_binding, { thread_id: "thr-1", turn_id: "turn-1" });
+  assert.equal(okFile.reviewer_model, "prov-a-m1");
+  assert.equal(okFile.head_sha, SHA);
+  n++; console.log("ok - RPL-401: 성공한 Codex 실행 결과는 관측 강도(runtime_observed)와 threadId/turnId 를 영수증에 남긴다");
+
+  // 불일치·미종료·누락: 강도는 UNKNOWN(requested_only)으로 남고, 기록은 되지만 gate 검증은 거부된다.
+  const unknownCases = [
+    ["MODEL_MISMATCH", { ...okResult, effective: { model: "prov-b-m9", effort: "high" } }],
+    ["EFFORT_MISMATCH", { ...okResult, effective: { model: "prov-a-m1", effort: "low" } }],
+    ["NOT_SUCCEEDED", { ...okResult, status: "FAILED" }],
+    ["PROCESS_TREE_UNCONFIRMED", { ...okResult, processTreeExitConfirmed: false }],
+    ["THREAD_ID_MISSING", { ...okResult, threadId: "" }],
+    ["TURN_ID_MISSING", { ...okResult, turnId: undefined }],
+    ["EFFECTIVE_MISSING", { ...okResult, effective: undefined }],
+  ];
+  for (const [code, obj] of unknownCases) {
+    const parsed = parseCliArgs(runnerArgs(obj));
+    assert.equal(parsed.reviewer_effort_effective, "UNKNOWN", code);
+    assert.equal(parsed.effort_evidence, "requested_only", code);
+    assert.equal(parsed.codex_runner_observation.code, code);
+    assert.equal(parsed.codex_runner_binding, undefined, code);
+  }
+  clearReceipts();
+  const badRec = runRecord(parseCliArgs(runnerArgs({ ...okResult, effective: { model: "prov-b-m9", effort: "high" } })), { env: privEnv });
+  assert.equal(badRec.ok, false, "관측 실패면 gate 영수증은 거부되어야 한다");
+  assert.match(badRec.message, /EVIDENCE_INSUFFICIENT/);
+  n++; console.log("ok - RPL-401: 불일치·미종료·누락이면 강도는 UNKNOWN 으로 남고 gate 검증은 거부된다");
+
+  // 입력 오류: 파일 없음·JSON 아님·Claude 경로·effective 옵션과 동시 사용·model/effort 누락은 사용법 오류다.
+  assert.throws(() => parseCliArgs([...cliCodex, "--codex-runner-result", join(runnerDir, "missing.json")]), /codex-runner-result/);
+  assert.throws(() => parseCliArgs([...cliCodex, "--codex-runner-result", runnerFile("bad-json", "{not json")]), /JSON/);
+  assert.throws(() => parseCliArgs([...cliCodex, "--reviewer-effort-effective", "high", "--codex-runner-result", runnerFile("both", okResult)]), /함께/);
+  const claudeCli = cliCodex.map((x, i) => (cliCodex[i - 1] === "--reviewer-provider" ? "claude" : x));
+  assert.throws(() => parseCliArgs([...claudeCli, "--codex-runner-result", runnerFile("claude", okResult)]), /codex 일 때만/);
+  const noProvider = cliCodex.filter((x, i) => !(x === "--reviewer-provider" || cliCodex[i - 1] === "--reviewer-provider"));
+  assert.throws(() => parseCliArgs([...noProvider, "--codex-runner-result", runnerFile("noprov", okResult)]), /codex 일 때만/);
+  const noModel = cliCodex.filter((x, i) => !(x === "--reviewer-model" || cliCodex[i - 1] === "--reviewer-model"));
+  assert.throws(() => parseCliArgs([...noModel, "--codex-runner-result", runnerFile("nomodel", okResult)]), /reviewer-model/);
+  n++; console.log("ok - RPL-401: 파일 없음·JSON 오류·Claude 경로·옵션 충돌·model 누락은 사용법 오류로 거부된다");
+
+  // Claude 경로는 바뀌지 않는다: 러너 결과 옵션이 없으면 강도는 UNKNOWN·requested_only, binding 없음.
+  const claudeOnly = parseCliArgs(["record", "--repo", REPO, "--pr", String(PR), "--sha", SHA, "--verdict", "MERGE_READY", "--grade", "gate",
+    "--reviewer-model", "opus", "--reviewer-effort", "medium", "--round", "1", "--blocker", "0", "--major", "0", "--minor", "0",
+    "--reviewer-id", "reviewer-a", "--writer-id", "writer-b"]);
+  assert.equal(claudeOnly.reviewer_effort_effective, "UNKNOWN");
+  assert.equal(claudeOnly.effort_evidence, "requested_only");
+  assert.equal(claudeOnly.codex_runner_binding, undefined);
+  assert.equal(claudeOnly.codex_runner_observation, undefined);
+  n++; console.log("ok - RPL-401: 옵션을 주지 않은 Claude 경로는 기존과 같이 UNKNOWN·requested_only 다");
+  clearReceipts();
+}
+
+
 // ---- 10. RPL-460 보완: UNKNOWN 판정은 비공개 정책에서 "켜진" 강도만 본다(꺼진 강도는 검사 대상이 아니다) ----
 {
   const FX_PART = { provider: "openai", family: "fam-e", version: "1", id: "prov-e-m5", enabled: true,
