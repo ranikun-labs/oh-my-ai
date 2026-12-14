@@ -5,7 +5,8 @@
 //       --reviewer-id <id> --writer-id <id>   (--reviewer-provider 생략 시 claude)
 //       [--reviewer-effort-effective <low|medium|high|xhigh|max>]   (RPL-460: 런타임이 실제로 확인한 강도. 생략 시 UNKNOWN)
 //       ※ CLI 는 관측을 스스로 증명하지 못한다. 호출자가 런타임에서 본 값을 넘기는 것이고, 넘긴 값의 진위는 여기서 확인하지 않는다.
-//       [--codex-runner-result <json 파일>]   (RPL-401: Codex 검수 실행 결과. --reviewer-provider codex 일 때만. ok 일 때만 강도를 runtime_observed 로 기록하고 threadId/turnId 를 남긴다. 아니면 UNKNOWN 유지. --reviewer-effort-effective 와 함께 쓸 수 없다)
+//       [--codex-runner-result <json 파일>]   (RPL-401: Codex 검수 실행 결과. --reviewer-provider codex 일 때만. 결과의 reviewBinding(repo·pr·headSha·reviewerId)이 --repo·--pr·--sha·--reviewer-id 와 모두 같고 model·effort·threadId·turnId 가 맞을 때만 강도를 runtime_observed 로 기록한다. 아니면 UNKNOWN 유지. --reviewer-effort-effective 와 함께 쓸 수 없다)
+//           ※ 신뢰 한계: 실행 결과 JSON 은 서명 없는 로컬 파일이다. 같은 권한의 사람이 직접 만들 수 있으므로 위조 방지가 아니다. 바인딩은 다른 PR·HEAD·검수자의 결과를 실수로 재사용하는 것만 막는다.
 //       [--review-kind delta --base-sha <40hex> --delta-grade <g>]   (생략 시 full. delta 는 이전 full 영수증 위에서만 인정)
 //   [RPL-511 외부 검수] --reviewer-provider external --external-reviewer <라벨 예: gpt> --owner-confirmation <Owner 확인 원문/참조>
 //       --recorded-by <기록자 id 예: main> --verdict-text-file <판정 원문 파일> --writer-id <id> --grade <low|standard> ...
@@ -22,7 +23,7 @@ import { receiptEffortFromRunnerResult } from "./lib/cross-runtime-codex-observe
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 const USAGE = `사용법:
-  node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard|high|gate|expert> [--reviewer-provider <codex|claude>] --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id> [--reviewer-effort-effective <${EFFORT_LEVELS.join("|")}>] [--codex-runner-result <json 파일, codex 전용>] [--review-kind delta --base-sha <40hex> --delta-grade <g>]
+  node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard|high|gate|expert> [--reviewer-provider <codex|claude>] --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id> [--reviewer-effort-effective <${EFFORT_LEVELS.join("|")}>] [--codex-runner-result <json 파일, codex 전용. 서명 없는 로컬 JSON이라 위조 방지가 아니며 PR·HEAD·검수자 재사용만 막는다>] [--review-kind delta --base-sha <40hex> --delta-grade <g>]
   node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard> --reviewer-provider external --external-reviewer <label> --owner-confirmation <text> --recorded-by <id> --verdict-text-file <path> --round <n> --blocker <n> --major <n> --minor <n> --writer-id <id>   (RPL-511 외부 검수)
   node scripts/review-receipt.mjs summary <record 와 같은 외부 검수 옵션, --owner-confirmation 제외> --summary-base <PR base 브랜치> --summary-note <NOTE 개수>   (구조화 요약과 해시만 출력)
   node scripts/review-receipt.mjs verify --repo <o/r> --pr <n> --sha <40hex>`;
@@ -106,10 +107,11 @@ export function parseCliArgs(argv) {
     if (!EFFORT_LEVELS.includes(raw.reviewer_effort)) throw new Error(`--codex-runner-result 에는 --reviewer-effort <${EFFORT_LEVELS.join("|")}> 가 필요합니다`);
     let runnerJson;
     try { runnerJson = JSON.parse(fs.readFileSync(raw.codex_runner_result, "utf8")); } catch (e) { throw new Error(`--codex-runner-result 를 JSON 으로 읽지 못했습니다: ${e.code ?? e.message}`); }
-    const obs = receiptEffortFromRunnerResult(runnerJson, { expectedModel: raw.reviewer_model, expectedEffort: raw.reviewer_effort });
+    const obs = receiptEffortFromRunnerResult(runnerJson, { expectedModel: raw.reviewer_model, expectedEffort: raw.reviewer_effort,
+      expectedRepo: raw.repo, expectedPr: Number(raw.pr), expectedSha: raw.sha, expectedReviewerId: raw.reviewer_id });
     runnerObservation = obs.ok ? { ok: true } : { ok: false, code: obs.code };
     if (obs.ok) {
-      runnerBinding = { thread_id: obs.threadId, turn_id: obs.turnId };
+      runnerBinding = { repo: obs.repo, pr: obs.pr, sha: obs.sha, reviewer_id: obs.reviewerId, thread_id: obs.threadId, turn_id: obs.turnId };
       runnerEffort = obs.effortEffective;
     }
   }

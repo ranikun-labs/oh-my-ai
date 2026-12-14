@@ -343,7 +343,16 @@ export function effortFields(r) {
   const requested = r.reviewer_effort_requested ?? r.reviewer_effort;
   const evidence = r.effort_evidence ?? "requested_only";
   const declared = r.reviewer_effort_effective ?? EFFORT_UNKNOWN;
-  return { requested, effective: evidence === "runtime_observed" ? declared : EFFORT_UNKNOWN, evidence };
+  return { requested, effective: evidence === "runtime_observed" && runnerBindingMatches(r) ? declared : EFFORT_UNKNOWN, evidence };
+}
+
+// RPL-401: Codex 실행 결과에서 온 관측 강도는 그 결과가 가리킨 검수(repo·PR·HEAD·검수자)와 영수증이 같을 때만 인정한다.
+// 바인딩이 있는데 어긋나거나 깨졌으면 UNKNOWN 으로 낮춘다(fail-closed). 바인딩이 없는 수동 관측 기록은 기존 동작을 유지한다.
+function runnerBindingMatches(r) {
+  const b = r.codex_runner_binding;
+  if (b === undefined) return true;
+  if (!b || typeof b !== "object" || Array.isArray(b)) return false;
+  return b.repo === r.repo && b.pr === r.pr && b.sha === r.head_sha && b.reviewer_id === r.reviewer_id;
 }
 
 // 정책이 아는 강도 전체. 판정 근거가 되는 강도 목록을 빠뜨리지 않도록 정책 서열과 모델 강도 목록을 합친다.
