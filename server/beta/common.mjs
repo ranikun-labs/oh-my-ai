@@ -79,6 +79,29 @@ export const expiryLimit = (at) => at + EXPIRY_GRACE_SECONDS;
 /** 모든 만료 판정의 단일 기준. at은 서버가 판정 직전에 읽은 시각이다. */
 export const isLive = (at, expiresAt) => expiryLimit(at) < expiresAt;
 
+// 쓰기 클라이언트의 SDK 자동 재시도 확인(fail-closed). #450 consent-store와 같은 판독 규칙이다.
+// 재시도가 켜져 있으면 판정 뒤 재전송이 δ를 넘겨 만료 뒤에 커밋될 수 있다. 그래서 조건부 쓰기 전에 실효 재시도 수가 1인지 본다.
+// 함수(Provider)는 await로 실제 값을 읽고, 판독할 수 없거나 1이 아니면 거부한다. 결과(실패 포함)는 클라이언트마다 캐시해 계속 같은 판정을 쓴다.
+// 주의: 이 확인은 설정값만 본다. 요청 전달 지연과 DynamoDB 커밋 지연의 실측(P1)은 여전히 필요하다. 그 전까지 활성화 차단.
+const verifiedClients = new WeakMap();
+const resolveSetting = async (setting) => (typeof setting === "function" ? await setting() : setting);
+async function readEffectiveAttempts(client) {
+  const cfg = client?.config;
+  if (cfg?.maxAttempts === undefined) throw new Error("maxAttempts 미설정(판독 불가)");
+  if ((await resolveSetting(cfg.maxAttempts)) !== 1) throw new Error("실효 maxAttempts가 1이 아니다");
+  if (cfg.retryStrategy !== undefined) {
+    const strategy = await resolveSetting(cfg.retryStrategy);
+    if ((await resolveSetting(strategy?.maxAttempts)) !== 1) throw new Error("retryStrategy의 실효 maxAttempts가 1이 아니거나 판독할 수 없다");
+  }
+}
+/** true면 이 클라이언트로 조건부 쓰기를 해도 된다. false면 호출자는 쓰기 없이 client_unverified로 거부한다. */
+export function verifyNoRetryClient(client) {
+  if (!verifiedClients.has(client)) {
+    verifiedClients.set(client, readEffectiveAttempts(client).then(() => true, () => false));
+  }
+  return verifiedClients.get(client);
+}
+
 // 소유 증명 규칙(중요): applicationId는 결합 키일 뿐이고 소유 증명이 아니다.
 //   소유 증명 = 유효한 가입 티켓 해시(현재 세대) + Identity가 돌려준 accountId.
 //   applicationId는 로그·URL·응답에 노출될 수 있는 값으로 보고, 그것만으로는 가입 완료가 되지 않는다.
