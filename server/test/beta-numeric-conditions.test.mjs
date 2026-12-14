@@ -8,6 +8,8 @@
 // 한계: 이 도우미는 테스트용 에뮬레이션이다. 운영 DynamoDB 동작을 증명하지 않는다(NOT_RUN 항목).
 export function installNumericConditions(fake) {
   const client = fake.client;
+  // 베타 쓰기는 SDK 자동 재시도를 끈 클라이언트(maxAttempts 1)여야 한다(common.mjs verifyNoRetryClient). 테스트 기본값이며, 재시도 테스트는 이 값을 바꾼다.
+  client.config = { maxAttempts: 1 };
   const original = client.send.bind(client);
   const NUMERIC = /^(#\w+) > (:\w+)$/;
 

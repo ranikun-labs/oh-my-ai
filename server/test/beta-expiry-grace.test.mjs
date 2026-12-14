@@ -167,9 +167,11 @@ test("지연 쓰기(fake 재현): 판정 뒤 δ 안에 커밋되는 지연은 �
   assert.equal(s.now() < expiresAt, true, "커밋 시각도 만료 전이다");
 });
 
-test("잔여 위험(NOT_RUN 근거): 조건의 한계 시각은 고정 값이라, 재전송이 판정 뒤 δ를 넘기면 조건만으로는 막지 못한다", async () => {
-  // 이 테스트는 현재 동작을 고정한다(잔여 위험을 문서화하려는 목적). 수정되면 실패로 알려서 이 테스트를 바꾸게 한다.
-  // 실제 DB 커밋 지연과 SDK 재시도 총 시간은 fake로 재현하지 않으며, 운영 실측은 NOT_RUN이다.
+// --- 6. SDK 재시도 경계(fail-closed). 재시도가 켜진 클라이언트는 쓰기 전에 거부한다. ---
+// 요청 전달 지연과 DynamoDB 커밋 지연의 실측(P1)은 여전히 필요하다. 그 전까지 B-M01·B-M02 활성화를 차단한다.
+const writes = (s) => s.fake.client.calls.filter((n) => n === "UpdateCommand" || n === "PutCommand").length;
+
+test("재시도 끈 클라이언트(maxAttempts 1): 판정 뒤 지연된 쓰기는 SDK가 재전송하지 않는다(UpdateCommand 1회)", async () => {
   const s = setup();
   const { token, expiresAt } = await s.prepare();
   const atJudge = expiresAt - D - 1;
@@ -178,9 +180,73 @@ test("잔여 위험(NOT_RUN 근거): 조건의 한계 시각은 고정 값이라
   s.fake.client.hook = async (name, input) => {
     if (name === "UpdateCommand" && String(input.ConditionExpression).includes("#consumedAt") && !delayed) {
       delayed = true;
-      s.setTime(expiresAt + 5); // 판정 뒤 만료를 넘긴 지연(재시도 포함을 가정)
+      s.setTime(atJudge + D - 1);
     }
   };
+  const before = s.fake.client.calls.filter((n) => n === "UpdateCommand").length;
   const r = await s.invites.consumeInvite({ token });
-  assert.equal(r.ok, true, "현재는 고정 한계 시각 조건 때문에 만료 뒤 재전송도 통과한다(알려진 잔여 위험)");
+  assert.equal(r.ok, true);
+  assert.equal(s.fake.client.calls.filter((n) => n === "UpdateCommand").length - before, 1, "재전송 없이 한 번만 보낸다");
+});
+
+test("재시도 켜진 클라이언트(maxAttempts 3): 소비는 쓰기 전에 client_unverified로 거부하고 아무것도 보내지 않는다", async () => {
+  const s = setup();
+  const { token } = await s.prepare();
+  s.fake.client.config = { maxAttempts: 3 };
+  const before = JSON.stringify(s.fake.dump());
+  const writesBefore = writes(s);
+  assert.deepEqual(await s.invites.consumeInvite({ token }), { ok: false, reason: "client_unverified" });
+  assert.equal(writes(s), writesBefore, "쓰기 명령을 보내지 않는다");
+  assert.equal(JSON.stringify(s.fake.dump()), before, "저장 상태가 바뀌지 않는다");
+});
+
+test("retryStrategy가 재시도를 켜면 maxAttempts가 1이어도 거부한다(객체·함수 공급자 모두)", async () => {
+  const s = setup();
+  const { token } = await s.prepare();
+  s.fake.client.config = { maxAttempts: 1, retryStrategy: { maxAttempts: 3 } };
+  assert.equal((await s.invites.consumeInvite({ token })).reason, "client_unverified");
+
+  const s2 = setup();
+  const t2 = (await s2.prepare()).token;
+  s2.fake.client.config = { maxAttempts: 1, retryStrategy: async () => ({ maxAttempts: async () => 3 }) };
+  assert.equal((await s2.invites.consumeInvite({ token: t2 })).reason, "client_unverified");
+});
+
+test("설정이 함수(Provider)면 await로 실제 값을 읽는다: 1이면 통과, 판독 불가(예외)면 거부한다", async () => {
+  const ok = setup();
+  const t1 = (await ok.prepare()).token;
+  ok.fake.client.config = { maxAttempts: async () => 1 };
+  assert.equal((await ok.invites.consumeInvite({ token: t1 })).ok, true);
+
+  const broken = setup();
+  const t2 = (await broken.prepare()).token;
+  broken.fake.client.config = { maxAttempts: async () => { throw new Error("판독 실패"); } };
+  assert.equal((await broken.invites.consumeInvite({ token: t2 })).reason, "client_unverified");
+});
+
+test("확인 실패는 캐시되어, 설정을 1로 고쳐도 같은 클라이언트는 계속 거부된다", async () => {
+  const s = setup();
+  const { token } = await s.prepare();
+  s.fake.client.config = { maxAttempts: 3 };
+  assert.equal((await s.invites.consumeInvite({ token })).reason, "client_unverified");
+  s.fake.client.config = { maxAttempts: 1 };
+  assert.equal((await s.invites.consumeInvite({ token })).reason, "client_unverified", "실패 판정은 캐시되어 유지된다");
+});
+
+test("정상 가입 완료도 재시도 켜진 클라이언트에서는 쓰기 전에 거부한다", async () => {
+  const s = setup();
+  const { token } = await s.prepare();
+  const consumed = await s.invites.consumeInvite({ token });
+  assert.equal(consumed.ok, true);
+  const { createSignupStore: make } = await import("../beta/signup-store.mjs");
+  // 같은 저장소를 보되 재시도가 켜진 별도 클라이언트로 완료를 시도한다(검증 결과는 클라이언트마다 캐시된다).
+  const retryingClient = { send: (cmd) => s.fake.client.send(cmd), config: { maxAttempts: 2 } };
+  const store = make({ client: retryingClient, commands, tableName: TABLE, now: s.now, identityPort: {
+    async getSignupState() { return "completed"; },
+    async findAccountByApplicationId() { return { accountId: "acct-retry-guard" }; },
+  } });
+  const writesBefore = writes(s);
+  assert.deepEqual(await store.completeSignup({ ticket: consumed.signupTicket }), { ok: false, reason: "client_unverified" });
+  assert.equal(writes(s), writesBefore, "쓰기 명령을 보내지 않는다");
+  assert.equal(s.appRecord().signupState, "signup_pending");
 });

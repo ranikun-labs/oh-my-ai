@@ -14,7 +14,7 @@
 // 상태 순서: consumed(초대 토큰 소비) → signup_pending(가입 티켓) → signed_up(계정 연결 기록). 앞으로만 간다.
 //
 // 기능별 IAM 분리는 인프라 PR의 몫이다. 이 모듈은 주입받은 DynamoDB 클라이언트와 identityPort만 쓴다.
-import { SIGNUP_STATE, createTable, isLive, lookupAccount, lookupSignupState, markSignedUp, nowSeconds, signupTicketPk } from "./common.mjs";
+import { SIGNUP_STATE, createTable, isLive, lookupAccount, lookupSignupState, markSignedUp, nowSeconds, signupTicketPk, verifyNoRetryClient } from "./common.mjs";
 import { hashInviteToken, isWellFormedInviteToken } from "./invite-token.mjs";
 
 export function createSignupStore({ client, commands, tableName, identityPort, now = nowSeconds }) {
@@ -63,6 +63,7 @@ export function createSignupStore({ client, commands, tableName, identityPort, n
         return { action: "unavailable" };
       }
       if (!accountId) return { action: "unavailable", reason: "evidence_missing" };
+      if (!(await verifyNoRetryClient(client))) return { action: "unavailable", reason: "client_unverified" };
       const marked = await markSignedUp(table, app, accountId, now, { requireLiveTicket: false });
       return marked.signedUp ? { action: "login" } : { action: "unavailable", reason: "state_changed" };
     }
@@ -79,6 +80,7 @@ export function createSignupStore({ client, commands, tableName, identityPort, n
    * 같은 완료 요청이 여러 번 와도 전이는 한 번이다(두 번째부터 changed: false).
    */
   async function completeSignup({ ticket }) {
+    if (!(await verifyNoRetryClient(client))) return { ok: false, reason: "client_unverified" };
     const r = await resolveTicket(ticket);
     if (!r.ok) return { ok: false, reason: r.reason };
     const { app } = r;

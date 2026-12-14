@@ -17,7 +17,7 @@
 // 범위 밖: 이메일이 같다는 이유로 기존 계정과 자동 결합하지 않는다. 소비 결과의 email은 가입 흐름이 판단할 때 쓰는 값일 뿐이다.
 import {
   APPLICATION_STATUS, SIGNUP_STATE, SIGNUP_TICKET_TTL_SECONDS, applicationPk, createTable, expiryLimit, isLive, nowSeconds,
-  normalizeEmail, signupTicketPk, tokenLookupPk,
+  normalizeEmail, signupTicketPk, tokenLookupPk, verifyNoRetryClient,
 } from "./common.mjs";
 import {
   INVITE_TTL_SECONDS, hashInviteToken, isWellFormedInviteToken, issueInviteToken,
@@ -95,6 +95,8 @@ export function createInviteStore({
    * 주의: 소비 후 가입 단계가 실패해도 토큰은 되살리지 않는다(재발급은 Owner 승인으로만).
    */
   async function consumeInvite({ token }) {
+    // 첫 쓰기 전에 클라이언트의 SDK 재시도가 꺼져 있는지 확인한다(fail-closed). 확인 실패면 아무것도 쓰지 않는다.
+    if (!(await verifyNoRetryClient(client))) return { ok: false, reason: "client_unverified" };
     const r = await resolveToken(token);
     if (!r.ok) return { ok: false, reason: r.reason };
     const { app } = r;
