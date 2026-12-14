@@ -3,6 +3,7 @@
 // neither enforces sandboxing nor decides writer authority. attemptBoundary
 // NOT_ACQUIRED/NOT_RUN means this module acquired and executed nothing.
 import path from "node:path";
+import { EFFORT_LEVELS } from "./model-policy.mjs";
 
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -249,4 +250,31 @@ export function evaluateExecOutcome({ requested, exitCode, timedOut, events, eff
   if (events.usage == null) return indeterminate("USAGE_EVIDENCE_MISSING");
   if (!isValidUsage(events.usage)) return indeterminate("USAGE_EVIDENCE_INVALID");
   return { status: "SUCCEEDED" };
+}
+
+// RPL-401: runner result -> review-receipt 관측 강도 입력. 실행 설정 증거일 뿐이며 사고량·검수 품질을 증명하지 않는다.
+// ok가 아니면 호출자는 --reviewer-effort-effective 를 생략한다(effort UNKNOWN 유지). finalMessage·usage는 쓰지 않는다.
+export function receiptEffortFromRunnerResult(result, { expectedModel, expectedEffort } = {}) {
+  const fail = code => ({ ok: false, code });
+  if (!isObject(result)) return fail("RESULT_INVALID");
+  if (typeof expectedModel !== "string" || !expectedModel || typeof expectedEffort !== "string" ||
+      !EFFORT_LEVELS.includes(expectedEffort)) return fail("EXPECTED_INVALID");
+  if (result.status !== "SUCCEEDED") return fail("NOT_SUCCEEDED");
+  const effective = result.effective;
+  if (!isObject(effective)) return fail("EFFECTIVE_MISSING");
+  if (effective.model !== expectedModel) return fail("MODEL_MISMATCH");
+  if (effective.effort !== expectedEffort) return fail("EFFORT_MISMATCH");
+  const isText = value => typeof value === "string" && value.length > 0;
+  if (!isText(result.threadId)) return fail("THREAD_ID_MISSING");
+  if (!isText(result.turnId)) return fail("TURN_ID_MISSING");
+  if (result.processTreeExitConfirmed !== true) return fail("PROCESS_TREE_UNCONFIRMED");
+  return {
+    ok: true,
+    provider: "codex",
+    model: effective.model,
+    effortRequested: expectedEffort,
+    effortEffective: effective.effort,
+    threadId: result.threadId,
+    turnId: result.turnId,
+  };
 }
