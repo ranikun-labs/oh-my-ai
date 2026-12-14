@@ -5,7 +5,7 @@ import { createFakeDynamo, commands } from "./oauth/fake-dynamo.mjs";
 import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createSignupStore } from "../beta/signup-store.mjs";
-import { BetaInputError, emailKey, SIGNUP_TICKET_TTL_SECONDS } from "../beta/common.mjs";
+import { BetaInputError, SIGNUP_TICKET_TTL_SECONDS } from "../beta/common.mjs";
 import { hashInviteToken } from "../beta/invite-token.mjs";
 
 const TABLE = "beta-signup-test";
@@ -32,11 +32,12 @@ function setup() {
   };
   const signup = createSignupStore({ ...opts, identityPort });
   const dumpText = () => JSON.stringify(fake.dump());
-  const applicationId = emailKey(EMAIL);
+  const ctx = { applicationId: undefined }; // 신청 ID는 신청 시 랜덤으로 만들어지므로 consumed()에서 채운다.
 
   // 신청 → 승인 → 초대 발급 → 소비까지 진행해 가입 티켓을 얻는다.
   async function consumed() {
-    await apps.submitApplication({ email: EMAIL, name: "가입 사용자", introduction: "" });
+    const submitted = await apps.submitApplication({ email: EMAIL, name: "가입 사용자", introduction: "" });
+    ctx.applicationId = submitted.applicationId;
     await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-signup" });
     const issued = await invites.issueInvite({ email: EMAIL });
     const consumedResult = await invites.consumeInvite({ token: issued.token });
@@ -45,7 +46,8 @@ function setup() {
   }
 
   return {
-    fake, identityPort, signup, invites, accounts, dumpText, applicationId, consumed,
+    fake, identityPort, signup, invites, accounts, dumpText, consumed,
+    get applicationId() { return ctx.applicationId; },
     setTime: (v) => { t = v; },
     now: () => t,
     opts,

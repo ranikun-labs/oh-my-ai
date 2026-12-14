@@ -7,10 +7,14 @@
 //
 // 범위 밖: 이메일이 같다는 이유로 기존 계정과 자동 결합하지 않는다. 계정 결합은 이 모듈이 하지 않는다.
 // 초대 토큰 필드(currentTokenHash 등)는 invite-store.mjs가 같은 레코드에 쓴다. 여기서 반환하는 뷰에는 넣지 않는다.
+import crypto from "node:crypto";
 import {
   APPLICATION_STATUS, BetaInputError, DECISION_REF_MAX_LENGTH, INTRODUCTION_MAX_LENGTH, NAME_MAX_LENGTH,
-  applicationPk, createTable, emailKey, nowSeconds, normalizeEmail, validateText,
+  applicationPk, createTable, nowSeconds, normalizeEmail, validateText,
 } from "./common.mjs";
+
+// 신청 ID 길이(바이트). 16바이트 이상의 랜덤 값이다. 이메일에서 계산하지 않는다.
+export const APPLICATION_ID_BYTES = 32;
 
 // 외부에 돌려주는 신청 뷰. 토큰 관련 필드는 제외한다.
 export function toApplicationView(item) {
@@ -27,7 +31,7 @@ export function toApplicationView(item) {
   return view;
 }
 
-export function createApplicationStore({ client, commands, tableName, now = nowSeconds }) {
+export function createApplicationStore({ client, commands, tableName, now = nowSeconds, randomBytes = crypto.randomBytes }) {
   const table = createTable({ client, commands, tableName });
 
   /**
@@ -39,10 +43,11 @@ export function createApplicationStore({ client, commands, tableName, now = nowS
     const cleanName = validateText(name, { field: "이름", max: NAME_MAX_LENGTH, required: true });
     const cleanIntro = validateText(introduction, { field: "소개 문구", max: INTRODUCTION_MAX_LENGTH, required: false });
     const ts = now();
+    // 신청 ID는 신청을 처음 만들 때 한 번 랜덤으로 뽑고 바꾸지 않는다. 이메일로는 계산할 수 없다.
+    // Identity 결합은 이 값으로만 한다. 이메일 키(pk)는 레코드 조회와 멱등 판정에만 쓴다.
     const item = {
       pk: applicationPk(normalized),
-      // 계정 결합에 쓰는 불투명 신청 ID(이메일 해시). Identity 포트에는 이 값만 넘긴다.
-      applicationId: emailKey(normalized),
+      applicationId: randomBytes(APPLICATION_ID_BYTES).toString("base64url"),
       email: normalized,
       name: cleanName,
       introduction: cleanIntro,
@@ -51,11 +56,12 @@ export function createApplicationStore({ client, commands, tableName, now = nowS
       updatedAt: ts,
     };
     if (await table.putIfAbsent(item)) {
-      return { created: true, application: toApplicationView(item) };
+      return { created: true, applicationId: item.applicationId, application: toApplicationView(item) };
     }
+    // 재신청: 기존 레코드의 신청 ID를 그대로 돌려준다(멱등).
     const existing = await table.get(item.pk);
     if (!existing) throw new Error("신청 레코드를 읽을 수 없다");
-    return { created: false, application: toApplicationView(existing) };
+    return { created: false, applicationId: existing.applicationId, application: toApplicationView(existing) };
   }
 
   /**
