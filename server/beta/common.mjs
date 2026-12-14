@@ -69,6 +69,16 @@ export const sendRecordPk = (email) => `BetaInviteSend#${emailKey(email)}`;
 // 가입 티켓 TTL(24시간). Owner 채택 2026-12-14.
 export const SIGNUP_TICKET_TTL_SECONDS = 24 * 60 * 60;
 
+// 만료 판정 여유(초). Owner 결정 RPL-464: 만료는 "만료 시각 > 판정 시각 + δ"로 본다.
+// δ는 서버가 시각을 읽은 뒤 DB 커밋까지의 지연 상한, 시계 오차, 시간 단위 절삭을 덮는 안전 여유다.
+// 미확정: 30초는 초기 후보값이며 확정된 안전 상한이 아니다. P1 실측 증명 전까지 B-M01·B-M02 활성화 차단.
+// OAuth W_max와는 다른 값이므로 공유하지 않는다.
+export const EXPIRY_GRACE_SECONDS = 30;
+/** 쓰기 조건에 넣는 한계 시각. 조건은 "만료 시각 > 이 값"이다. */
+export const expiryLimit = (at) => at + EXPIRY_GRACE_SECONDS;
+/** 모든 만료 판정의 단일 기준. at은 서버가 판정 직전에 읽은 시각이다. */
+export const isLive = (at, expiresAt) => expiryLimit(at) < expiresAt;
+
 // 소유 증명 규칙(중요): applicationId는 결합 키일 뿐이고 소유 증명이 아니다.
 //   소유 증명 = 유효한 가입 티켓 해시(현재 세대) + Identity가 돌려준 accountId.
 //   applicationId는 로그·URL·응답에 노출될 수 있는 값으로 보고, 그것만으로는 가입 완료가 되지 않는다.
@@ -171,7 +181,7 @@ export async function lookupSignupState(identityPort, applicationId) {
 /**
  * signup_pending → signed_up 조건부 전이. 현재 가입 티켓 해시가 그대로일 때만 쓴다.
  * 계정 ID는 Identity가 돌려준 값만 넘어온다.
- *   requireLiveTicket: true면 쓰는 순간의 서버 시각을 다시 읽어 "ticketExpiresAt > :at"을 조건에 넣는다(정상 완료 경로).
+ *   requireLiveTicket: true면 쓰는 순간의 서버 시각을 다시 읽어 "ticketExpiresAt > 판정 시각 + δ"를 조건에 넣는다(정상 완료 경로).
  *   requireLiveTicket: false는 Identity에서 계정 생성이 확정된 부분 실패 복구 경로에서만 쓴다. 호출자가 확정 증거(state "completed")를 먼저 확인해야 한다.
  * 반환: changed는 이번 호출이 전이했는지, signedUp은 결과적으로 signed_up인지다.
  */
@@ -188,8 +198,8 @@ export async function markSignedUp(table, app, accountId, now, { requireLiveTick
   let condition = "#signupState = :pending AND #signupTicketHash = :h AND attribute_not_exists(#accountId)";
   if (requireLiveTicket) {
     names["#signupTicketExpiresAt"] = "signupTicketExpiresAt";
-    values[":at"] = at;
-    condition += " AND #signupTicketExpiresAt > :at";
+    values[":limit"] = expiryLimit(at);
+    condition += " AND #signupTicketExpiresAt > :limit";
   }
   const changed = await table.updateIf({
     pk: app.pk,
