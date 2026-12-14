@@ -1867,6 +1867,94 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   n++; console.log("ok - RPL-460 PR1: owner_relayed·self_report·external_raw 는 강도 관측으로 승격되지 않고, observed 와 옛 영수증은 그대로다");
 }
 
+// ---- RPL-460 PR1 확장: substitute(비활성은 기존과 동일), 신뢰 경계, provider 매핑, CLI 옵션, 역할 필드 ----
+{
+  const policy = RR.loadReviewPolicy(DEFAULT_POLICY_PATH);
+  const SUBJ = { repo: REPO, pr: PR, sha: SHA };
+  const vt = "판정 원문";
+  const sub = (o = {}) => ({
+    repo: REPO, pr: PR, head_sha: SHA, verdict: "MERGE_READY", grade: "standard",
+    reviewer_provider: "codex", reviewer_model: "prov-a-m1", reviewer_effort: "high",
+    reviewer_effort_requested: "high", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only",
+    round: 1, findings: { blocker: 0, major: 0, minor: 0 }, reviewer_id: "reviewer-s", writer_id: "writer-b",
+    recorded_at: new Date().toISOString(), verdict_text: vt, verdict_text_sha256: RR.sha256Hex(vt),
+    independence_evidence: "observed", required_ci: { head_sha: SHA, conclusion: "success" },
+    ...o,
+  });
+  const okOpts = { externalChanged: ["docs/note.md"] };
+  const privOn = { substitute: { enabled: true, reviewers: ["reviewer-s"] } };
+  const privOff = { substitute: { enabled: false, reviewers: ["reviewer-s"] } };
+
+  // 1) 정책 키가 없거나 enabled=false 면 결과가 기존 경로와 완전히 같다.
+  const baseline = RR.checkReceipt(sub(), SUBJ, policy, {}, null, okOpts);
+  assert.deepEqual(RR.checkReceipt(sub(), SUBJ, policy, privOff, null, okOpts), baseline, "enabled=false 는 기존과 같아야 한다");
+  assert.deepEqual(RR.checkReceipt(sub(), SUBJ, policy, null, null, okOpts), RR.checkReceipt(sub(), SUBJ, policy, null, null, okOpts));
+  assert.equal(RR.checkReceipt(sub(), SUBJ, policy, privOff, null, okOpts).ok, false, "비활성이면 substitute 로 통과하지 않는다");
+  n++; console.log("ok - RPL-460 PR1: substitute 정책이 없거나 enabled=false 면 판정 결과가 기존과 완전히 같다");
+
+  // 2) 활성 + 모든 조건 충족이면 substitute 로 통과한다.
+  const good1 = RR.checkReceipt(sub(), SUBJ, policy, privOn, null, okOpts);
+  assert.equal(good1.ok, true, good1.message);
+  assert.equal(good1.evidence, "substitute");
+  n++; console.log("ok - RPL-460 PR1: 활성 + 조건 충족이면 substitute 로 통과한다");
+
+  // 3) 활성이어도 조건 하나라도 어기면 거부한다(원래 판정 사유를 유지한다).
+  const cases = [
+    ["자기 신고 독립성", sub({ independence_evidence: "self_report" }), okOpts],
+    ["미등록 검수자", sub({ reviewer_id: "someone-else" }), okOpts],
+    ["원문 해시 불일치", sub({ verdict_text_sha256: "0".repeat(64) }), okOpts],
+    ["최신 지적 남음", sub({ findings: { blocker: 0, major: 0, minor: 1 } }), okOpts],
+    ["다른 HEAD CI", sub({ required_ci: { head_sha: OTHER, conclusion: "success" } }), okOpts],
+    ["CI 실패", sub({ required_ci: { head_sha: SHA, conclusion: "failure" } }), okOpts],
+    ["작성자와 같음", sub({ writer_id: "reviewer-s" }), okOpts],
+    ["작성자 없음", sub({ writer_id: undefined }), okOpts],
+    ["강한 등급(gate)", sub({ grade: "gate" }), okOpts],
+    ["경계 파일 변경", sub(), { externalChanged: ["config/review-policy.json"] }],
+    ["변경 파일 확인 불가", sub(), {}],
+  ];
+  for (const [label, receipt, o] of cases) {
+    const r = RR.checkReceipt(receipt, SUBJ, policy, privOn, null, o);
+    assert.equal(r.ok, false, `${label} 은 거부해야 한다`);
+    assert.notEqual(r.evidence, "substitute", label);
+  }
+  n++; console.log("ok - RPL-460 PR1: substitute 조건(관측 독립성·미등록·해시·지적·CI·작성자·강한 등급·경계·변경 파일 확인 불가)을 하나라도 어기면 거부한다");
+
+  // 4) 경계 정의: 역할 목록과 base 정책의 경계 글롭을 쓴다. 목록을 알 수 없으면 경계로 본다(fail-closed).
+  assert.equal(RR.touchesCoreTrustBoundary(["scripts/lib/review-receipt.mjs"], policy), true);
+  assert.equal(RR.touchesCoreTrustBoundary(["config/review-policy.json"], policy), true);
+  assert.equal(RR.touchesCoreTrustBoundary(undefined, policy), true);
+  assert.equal(RR.touchesCoreTrustBoundary(["docs/note.md"], null), true);
+  n++; console.log("ok - RPL-460 PR1: core 신뢰 경계 목록에 걸리거나 변경 파일을 모르면 경계로 본다(fail-closed)");
+
+  // 5) provider 매핑: 비공개 정책의 provider_map 을 먼저 보고, 없으면 기존 상수로 떨어진다.
+  assert.equal(RR.policyProviderOf("codex"), "openai");
+  assert.equal(RR.policyProviderOf("codex", null), "openai");
+  assert.equal(RR.policyProviderOf("codex", { provider_map: { codex: "custom-openai" } }), "custom-openai");
+  assert.equal(RR.policyProviderOf("codex", { provider_map: { codex: "Bad Name" } }), "openai", "형식 틀린 매핑은 무시");
+  assert.equal(RR.policyProviderOf("claude", { provider_map: { codex: "x" } }), "anthropic");
+  assert.equal(RR.policyProviderOf("zzz", { provider_map: {} }), null);
+  n++; console.log("ok - RPL-460 PR1: provider 매핑은 비공개 정책을 먼저 보고, 없거나 형식이 틀리면 기존 상수 매핑으로 간다");
+
+  // 6) CLI 옵션: --review-route·--evidence-source 는 허용 목록만 받는다.
+  const cliBase = ["record", "--repo", REPO, "--pr", String(PR), "--sha", SHA, "--verdict", "MERGE_READY", "--grade", "gate",
+    "--reviewer-provider", "codex", "--reviewer-model", "prov-a-m1", "--reviewer-effort", "high", "--round", "1",
+    "--blocker", "0", "--major", "0", "--minor", "0", "--reviewer-id", "reviewer-a", "--writer-id", "writer-b"];
+  const withOpts = parseCliArgs([...cliBase, "--review-route", "INTERNAL", "--evidence-source", "observed"]);
+  assert.equal(withOpts.review_route, "INTERNAL");
+  assert.equal(withOpts.evidence_source, "observed");
+  assert.equal("review_route" in parseCliArgs(cliBase), false, "옵션을 주지 않으면 필드가 생기지 않는다(하위 호환)");
+  assert.throws(() => parseCliArgs([...cliBase, "--review-route", "OUTSIDE"]), /review-route/);
+  assert.throws(() => parseCliArgs([...cliBase, "--evidence-source", "hearsay"]), /evidence-source/);
+  n++; console.log("ok - RPL-460 PR1: CLI --review-route·--evidence-source 는 허용 목록만 받고, 없으면 필드를 만들지 않는다");
+
+  // 7) 역할 필드(선택): 코멘트 작성자·기록자는 자유 문자열, 실제 AI 검수자 라벨은 reviewer_id 와 같아야 한다.
+  assert.equal(RR.receiptShapeProblem(sub({ comment_author: "bot", recorder_id: "main", ai_reviewer: "reviewer-s" })), null);
+  assert.notEqual(RR.receiptShapeProblem(sub({ ai_reviewer: "someone-else" })), null);
+  assert.notEqual(RR.receiptShapeProblem(sub({ comment_author: "" })), null);
+  assert.notEqual(RR.receiptShapeProblem(sub({ independence_evidence: "hearsay" })), null);
+  n++; console.log("ok - RPL-460 PR1: 역할 필드(코멘트 작성자·기록자·실제 AI 검수자)는 선택이고, 검수자 라벨 우회를 거부한다");
+}
+
 rmSync(stateHome, { recursive: true, force: true });
 assert.equal(existsSync(stateHome), false);
 console.log(`test-review-receipt: ok (${n} tests)`);

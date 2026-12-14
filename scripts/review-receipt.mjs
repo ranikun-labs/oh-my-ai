@@ -17,7 +17,7 @@
 // 저장 위치: ${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/review-receipts/ (OH_MY_AI_STATE_ROOT 로 덮어쓸 수 있다).
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
-import { RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, isReceiptProviderFormat, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN } from "./lib/review-receipt.mjs";
+import { RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, isReceiptProviderFormat, REVIEW_ROUTES, EVIDENCE_SOURCES, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN } from "./lib/review-receipt.mjs";
 import { EFFORT_LEVELS } from "./lib/model-policy.mjs";
 import { receiptEffortFromRunnerResult } from "./lib/cross-runtime-codex-observe.mjs";
 
@@ -35,6 +35,7 @@ const VALUE_FLAGS = {
   "--reviewer-id": "reviewer_id", "--writer-id": "writer_id", "--reviewer-provider": "reviewer_provider",
   "--review-kind": "review_kind", "--base-sha": "base_sha", "--delta-grade": "delta_grade",
   "--reviewer-effort-effective": "reviewer_effort_effective", "--codex-runner-result": "codex_runner_result",
+  "--review-route": "review_route", "--evidence-source": "evidence_source",
   "--external-reviewer": "external_reviewer", "--owner-confirmation": "owner_confirmation",
   "--recorded-by": "recorded_by", "--verdict-text-file": "verdict_text_file",
   "--summary-base": "summary_base", "--summary-note": "summary_note",
@@ -55,6 +56,9 @@ export function parseCliArgs(argv) {
   if (!SHA_RE.test(raw.sha ?? "")) throw new Error("--sha 는 40자리 소문자 hex 전체 SHA여야 합니다");
   const base = { cmd, repo: raw.repo, pr: Number(raw.pr), sha: raw.sha };
   if (cmd === "verify") return base;
+  // RPL-460 PR1: 검수 경로·증거 출처는 허용 목록으로만 받는다(선택). 두 값이 provider 와 맞는지는 저장 형식 검사가 본다.
+  if (raw.review_route !== undefined && !REVIEW_ROUTES.includes(raw.review_route)) throw new Error(`--review-route 는 ${REVIEW_ROUTES.join("|")} 중 하나여야 합니다`);
+  if (raw.evidence_source !== undefined && !EVIDENCE_SOURCES.includes(raw.evidence_source)) throw new Error(`--evidence-source 는 ${EVIDENCE_SOURCES.join("|")} 중 하나여야 합니다`);
   // RPL-460: provider 는 형식만 검사한다. 판정 가능 여부는 비공개 정책 매핑이 정한다(목록 하드코딩 제거).
   if (raw.reviewer_provider !== undefined && !isReceiptProviderFormat(raw.reviewer_provider)) {
     throw new Error(`--reviewer-provider 는 소문자 영문으로 시작하는 1~32자 형식이어야 합니다(외부는 ${EXTERNAL_PROVIDER})`);
@@ -152,6 +156,8 @@ export function parseCliArgs(argv) {
     writer_id: raw.writer_id ?? null,
     ...(runnerBinding ? { codex_runner_binding: runnerBinding } : {}),
     ...(runnerObservation ? { codex_runner_observation: runnerObservation } : {}),
+    ...(raw.review_route !== undefined ? { review_route: raw.review_route } : {}),
+    ...(raw.evidence_source !== undefined ? { evidence_source: raw.evidence_source } : {}),
   };
   if (isExternal) {
     // 구조화 요약과 그 해시를 만든다. Owner 확인은 이 해시를 가리켜야 한다(summary 명령으로 먼저 보여 주고 확인받는다).
@@ -188,6 +194,8 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
     reviewer_id: opts.reviewer_id,
     writer_id: opts.writer_id,
     ...(opts.codex_runner_binding ? { codex_runner_binding: opts.codex_runner_binding } : {}),
+    ...(opts.review_route !== undefined ? { review_route: opts.review_route } : {}),
+    ...(opts.evidence_source !== undefined ? { evidence_source: opts.evidence_source } : {}),
     ...(opts.reviewer_provider === "external"
       ? { external_reviewer: opts.external_reviewer, owner_confirmation: opts.owner_confirmation, recorded_by: opts.recorded_by, verdict_text: opts.verdict_text, verdict_text_sha256: opts.verdict_text_sha256, structured_summary: opts.structured_summary, structured_summary_sha256: opts.structured_summary_sha256 }
       : {}),

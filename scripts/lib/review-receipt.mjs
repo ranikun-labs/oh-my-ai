@@ -41,7 +41,14 @@ const nonEmptyString = (v) => typeof v === "string" && v.trim() !== "";
 // RPL-421: 영수증 provider(claude|codex)와 비공개 정책 review_grades 의 provider(anthropic|openai)는 이름 체계가 다르다.
 // 이 매핑은 비공개 정책 조회 직전(reviewerCovers)에만 쓴다. 목록에 없는 provider 는 null 이 되어 거부된다.
 const RECEIPT_TO_POLICY_PROVIDER = Object.freeze({ claude: "anthropic", codex: "openai" });
-export function policyProviderOf(receiptProvider) {
+// RPL-460 PR1: 매핑은 비공개 정책의 provider_map 을 먼저 본다(공개 코드에 provider 를 더하지 않는다).
+// 정책에 없거나 형식이 틀린 항목은 기존 상수 매핑(RECEIPT_TO_POLICY_PROVIDER)으로 떨어진다(하위 호환).
+export function policyProviderOf(receiptProvider, privatePolicy = null) {
+  const map = privatePolicy?.provider_map;
+  if (map && typeof map === "object" && !Array.isArray(map) && Object.prototype.hasOwnProperty.call(map, receiptProvider)) {
+    const v = map[receiptProvider];
+    if (typeof v === "string" && /^[a-z][a-z0-9-]{0,31}$/.test(v)) return v;
+  }
   return Object.prototype.hasOwnProperty.call(RECEIPT_TO_POLICY_PROVIDER, receiptProvider) ? RECEIPT_TO_POLICY_PROVIDER[receiptProvider] : null;
 }
 // RPL-395 Delta: 영수증 종류. 없으면 full(하위 호환). delta 는 이전 full 영수증 위에서만 인정한다.
@@ -417,6 +424,19 @@ export function receiptShapeProblem(r) {
     return "review_route 와 reviewer_provider(external)가 서로 맞지 않습니다";
   }
   if (r.evidence_source !== undefined && !EVIDENCE_SOURCES.includes(r.evidence_source)) return `evidence_source는 ${EVIDENCE_SOURCES.join("|")} 중 하나여야 합니다`;
+  // RPL-460 PR1: 독립성 증거(substitute 전용)·필수 CI 기록(같은 HEAD). 없으면 옛 영수증과 같다.
+  if (r.independence_evidence !== undefined && !["observed", "self_report"].includes(r.independence_evidence)) {
+    return "independence_evidence는 observed|self_report 중 하나여야 합니다";
+  }
+  if (r.required_ci !== undefined && (!r.required_ci || typeof r.required_ci !== "object" || Array.isArray(r.required_ci) ||
+      typeof r.required_ci.head_sha !== "string" || !SHA_RE.test(r.required_ci.head_sha) || typeof r.required_ci.conclusion !== "string")) {
+    return "required_ci는 {head_sha(40자리 hex), conclusion} 이어야 합니다";
+  }
+  // RPL-460 PR1: 역할 분리(선택). 코멘트 작성자·기록자는 독립 판정에 쓰지 않는다. 실제 AI 검수자 라벨은 reviewer_id 와 같아야 한다(라벨 우회 금지).
+  for (const k of ["comment_author", "recorder_id"]) {
+    if (r[k] !== undefined && !nonEmptyString(r[k])) return `${k}는 비어 있지 않은 문자열이어야 합니다`;
+  }
+  if (r.ai_reviewer !== undefined && r.ai_reviewer !== r.reviewer_id) return "ai_reviewer(실제 AI 검수자)가 reviewer_id 와 다릅니다";
   if (r.review_kind !== undefined && !REVIEW_KINDS.includes(r.review_kind)) return `review_kind는 ${REVIEW_KINDS.join("|")} 중 하나여야 합니다`;
   if (r.review_kind === "delta") {
     if (typeof r.base_sha !== "string" || !SHA_RE.test(r.base_sha)) return "delta 검수 기록은 base_sha(40자리 소문자 hex)가 필요합니다";
@@ -567,7 +587,7 @@ export function effortIndependentCover(tuple, grade, policy, privatePolicy, rela
   const blocked = (message) => ({ ok: false, reason: RECEIPT_REASON.evidence, message: `${EVIDENCE_TAG}: ${message}` });
   const provider = tuple.provider ?? DEFAULT_PROVIDER;
   if (privatePolicy !== null) {
-    const policyProvider = policyProviderOf(provider);
+    const policyProvider = policyProviderOf(provider, privatePolicy);
     if (policyProvider === null) return blocked(`알 수 없는 검수자 provider ${provider}라 강도를 확인하지 못했습니다(UNKNOWN)`);
     // RPL-460 보완: 검사 대상은 이 모델에서 켜진 강도뿐이다. 꺼진 강도는 실행될 수 없으므로 판정에서 뺀다(완화가 아니라 실행 불가 단계 제외).
     // 모델이 없거나 disabled 이거나 켜진 강도가 0개이면 판정할 근거가 없으므로 차단한다(fail-closed).
@@ -630,7 +650,7 @@ function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
   const provider = tuple.provider ?? DEFAULT_PROVIDER;
   if (privatePolicy !== null) {
     // RPL-421: 영수증 provider 를 정책 provider 로 바꿔 조회한다. 매핑이 없으면(알 수 없는 provider) 허용하지 않는다.
-    const policyProvider = policyProviderOf(provider);
+    const policyProvider = policyProviderOf(provider, privatePolicy);
     if (policyProvider === null) return fail(RECEIPT_REASON.insufficient, `알 수 없는 검수자 provider ${provider}입니다(claude|codex만 판정)`);
     if (unknownEffort) return effortIndependentCover(tuple, grade, policy, privatePolicy, relaxed);
     const named = `${provider}(${policyProvider})/${tuple.model}@${tuple.effort}`;
@@ -815,6 +835,48 @@ function externalCover(receipt, grade, opts = {}, policy = null) {
 // privatePolicy: 검증된 활성 비공개 정책(review_grades 있음)이면 그 허용 목록으로 판정한다. null이면 legacy(DEC-077) 판정.
 // ctx: buildCheckContext 결과(PR full 이력과 delta 의 변경 파일). 없으면 영수증 자신만 이력으로 본다.
 // opts.skipReviewerPolicy: true 이면 검수자 등급 판정만 생략한다(서버 측 검증). 나머지 규칙은 모두 그대로 적용한다.
+// RPL-460 PR1: core 신뢰 경계 정의. 판정기·정책 로더·등록부·경계 정의 파일 목록이다. 파일명 하나가 아니라 역할 단위로 적는다.
+// 이 목록에 걸리는 PR 은 substitute 로 통과시키지 않는다. 판정은 base 정책(policy.delta)과 함께 한다.
+export const CORE_TRUST_BOUNDARY_ROLES = Object.freeze({
+  judge: Object.freeze(["scripts/lib/review-receipt.mjs", "scripts/review-receipt.mjs", "scripts/lib/review-receipt-merge-guard.mjs"]),
+  policyLoader: Object.freeze(["scripts/lib/model-policy.mjs", "scripts/lib/user-local-state.mjs"]),
+  registry: Object.freeze(["config/review-policy.json"]),
+  boundaryDefinition: Object.freeze(["scripts/lib/cross-runtime-codex-observe.mjs"]),
+});
+const CORE_TRUST_PATHS = new Set(Object.values(CORE_TRUST_BOUNDARY_ROLES).flat());
+// 변경 파일 목록을 모르거나 base 정책이 없으면 경계로 본다(fail-closed).
+export function touchesCoreTrustBoundary(paths, policy) {
+  if (!Array.isArray(paths) || !policy?.delta) return true;
+  return paths.some((f) => typeof f !== "string" || CORE_TRUST_PATHS.has(f) || isBoundaryPath(f, policy.delta));
+}
+
+// RPL-460 PR1: substitute 는 비공개 정책 substitute.enabled === true 일 때만 켜진다. 기본(키 없음·false)은 아무 것도 바꾸지 않는다.
+export function substituteActive(privatePolicy) {
+  return privatePolicy?.substitute?.enabled === true;
+}
+// 강한 등급은 substitute 로 대체하지 않는다(STRICT 경로 유지). 외부 검수·delta 도 대상이 아니다.
+const SUBSTITUTE_STRICT_GRADES = Object.freeze(["high", "gate", "expert"]);
+function substituteEligible(receipt, opts, privatePolicy, policy) {
+  const no = (message) => ({ ok: false, message: `substitute 불가: ${message}` });
+  if (receipt.review_kind === "delta") return no("delta 검수는 substitute 대상이 아닙니다");
+  if (SUBSTITUTE_STRICT_GRADES.includes(receipt.grade)) return no(`${receipt.grade} 등급은 STRICT 경로로만 판정합니다`);
+  if (receipt.reviewer_provider === EXTERNAL_PROVIDER) return no("외부 검수는 substitute 대상이 아닙니다");
+  const reviewers = privatePolicy.substitute.reviewers;
+  if (!Array.isArray(reviewers) || !reviewers.includes(receipt.reviewer_id)) return no("비공개 정책에 등록되지 않은 검수자입니다");
+  if (typeof receipt.verdict_text !== "string" || typeof receipt.verdict_text_sha256 !== "string" ||
+      sha256Hex(receipt.verdict_text) !== receipt.verdict_text_sha256) return no("판정 원문 해시가 없거나 맞지 않습니다");
+  // 독립성 증거: 관측(observed)만 인정한다. 자기 신고(self_report)나 증거 없음은 대체할 수 없다.
+  if (receipt.independence_evidence !== "observed") return no("독립성 증거가 관측(observed)이 아닙니다(self_report 불가)");
+  if (typeof receipt.writer_id !== "string" || receipt.writer_id === "") return no("작성자(writer_id)가 없습니다");
+  if (receipt.reviewer_id === receipt.writer_id) return no("검수자와 작성자가 같습니다");
+  const f = receipt.findings;
+  if (f.blocker !== 0 || f.major !== 0 || f.minor !== 0) return no("최신 지적(Finding)이 0이 아닙니다");
+  const ci = receipt.required_ci;
+  if (!ci || ci.head_sha !== receipt.head_sha || ci.conclusion !== "success") return no("같은 HEAD 의 필수 CI 성공 기록이 없습니다");
+  if (touchesCoreTrustBoundary(opts.externalChanged, policy)) return no("변경 파일을 확인할 수 없거나 core 신뢰 경계 변경이 포함됩니다(base 정책으로 판정)");
+  return { ok: true };
+}
+
 export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx = null, opts = {}) {
   const fail = (reason, message) => ({ ok: false, reason, message });
   const shape = receiptShapeProblem(receipt);
@@ -860,7 +922,14 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
       { provider: receipt.reviewer_provider ?? DEFAULT_PROVIDER, model: receipt.reviewer_model, effort: effortFields(receipt).effective },
       grade, policy, privatePolicy, opts,
     );
-  if (!cover.ok) return cover;
+  if (!cover.ok) {
+    // RPL-460 PR1: 정책이 켜졌을 때만, 원래 판정이 실패한 full·강하지 않은 등급에 한해 substitute 를 시도한다. 불가하면 원래 사유를 그대로 낸다.
+    if (substituteActive(privatePolicy) && !isDelta && !external) {
+      const s = substituteEligible(receipt, opts, privatePolicy, policy);
+      if (s.ok) return { ok: true, evidence: "substitute" };
+    }
+    return cover;
+  }
   if (isDelta && !ctx) return fail(RECEIPT_REASON.insufficient, "delta 검수는 PR 이력 맥락(ctx) 없이 판정할 수 없습니다(fail-closed)");
   if (isDelta) {
     const d = deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts);
