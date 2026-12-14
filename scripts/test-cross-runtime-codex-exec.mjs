@@ -427,7 +427,8 @@ test("optional usage decreases", () => assert.equal(usageDelta(
       headSha: "f".repeat(40), reviewerId: "r1" } }, "BINDING_MISMATCH"],
     ["binding for another reviewer", { reviewBinding: { repo: "ranikun-labs/oh-my-ai", pr: 1,
       headSha: "1234567890abcdef1234567890abcdef12345678", reviewerId: "r2" } }, "BINDING_MISMATCH"],
-    ["binding field missing", { reviewBinding: { repo: "ranikun-labs/oh-my-ai", pr: 1, reviewerId: "r1" } }, "BINDING_MISSING"],
+    ["binding field missing", { reviewBinding: { repo: "ranikun-labs/oh-my-ai", pr: 1, reviewerId: "r1" } }, "BINDING_MALFORMED"],
+    ["binding not an object", { reviewBinding: "r1" }, "BINDING_MALFORMED"],
     ["binding absent", { reviewBinding: undefined }, "BINDING_MISSING"],
   ]) {
     test(`RPL-401 rejects ${label}`, () => {

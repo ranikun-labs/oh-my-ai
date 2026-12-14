@@ -1283,13 +1283,8 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
     ["THREAD_ID_MISSING", { ...okResult, threadId: "" }],
     ["TURN_ID_MISSING", { ...okResult, turnId: undefined }],
     ["EFFECTIVE_MISSING", { ...okResult, effective: undefined }],
-    // 바인딩: 다른 PR 결과 재사용, 다른 HEAD, 다른 검수자, 바인딩 자체 누락·필드 누락은 모두 UNKNOWN 이다.
-    ["BINDING_MISMATCH", { ...okResult, reviewBinding: { ...okResult.reviewBinding, pr: PR + 1 } }],
-    ["BINDING_MISMATCH", { ...okResult, reviewBinding: { ...okResult.reviewBinding, headSha: OTHER } }],
-    ["BINDING_MISMATCH", { ...okResult, reviewBinding: { ...okResult.reviewBinding, reviewerId: "reviewer-z" } }],
-    ["BINDING_MISMATCH", { ...okResult, reviewBinding: { ...okResult.reviewBinding, repo: "ranikun-labs/other" } }],
+    // 바인딩이 아예 없을 때만 UNKNOWN 이다(BINDING_MISSING). 값이 다르거나 형식이 틀리면 아래 거부 목록으로 간다.
     ["BINDING_MISSING", { ...okResult, reviewBinding: undefined }],
-    ["BINDING_MISSING", { ...okResult, reviewBinding: { repo: REPO, pr: PR, reviewerId: "reviewer-a" } }],
   ];
   for (const [code, obj] of unknownCases) {
     const parsed = parseCliArgs(runnerArgs(obj));
@@ -1298,6 +1293,38 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
     assert.equal(parsed.codex_runner_observation.code, code);
     assert.equal(parsed.codex_runner_binding, undefined, code);
   }
+  // RPL-401 F1: 값이 다른 바인딩·형식이 틀린 바인딩은 UNKNOWN 으로 낮추지 않고 사용법 오류로 거부한다(저장 안 함).
+  // low·standard 포함 모든 등급에서 같다. 바인딩이 아예 없는 경우(BINDING_MISSING)만 UNKNOWN 이다.
+  const rejectBinding = [
+    ["다른 PR", { ...okResult, reviewBinding: { ...okResult.reviewBinding, pr: PR + 1 } }, "BINDING_MISMATCH"],
+    ["다른 HEAD", { ...okResult, reviewBinding: { ...okResult.reviewBinding, headSha: OTHER } }, "BINDING_MISMATCH"],
+    ["다른 검수자", { ...okResult, reviewBinding: { ...okResult.reviewBinding, reviewerId: "reviewer-z" } }, "BINDING_MISMATCH"],
+    ["다른 저장소", { ...okResult, reviewBinding: { ...okResult.reviewBinding, repo: "ranikun-labs/other" } }, "BINDING_MISMATCH"],
+    ["필드 누락", { ...okResult, reviewBinding: { repo: REPO, pr: PR, reviewerId: "reviewer-a" } }, "BINDING_MALFORMED"],
+    ["형식 오류(객체 아님)", { ...okResult, reviewBinding: "reviewer-a" }, "BINDING_MALFORMED"],
+  ];
+  for (const grade of ["low", "standard", "gate"]) {
+    for (const [label, obj, code] of rejectBinding) {
+      const argv = runnerArgs(obj).map((x, i, a) => (a[i - 1] === "--grade" ? grade : x));
+      assert.throws(() => parseCliArgs(argv), /검수 바인딩이 맞지 않습니다/, `${grade} ${label} ${code}`);
+    }
+  }
+  n++; console.log("ok - RPL-401 F1: 값이 다르거나 형식이 틀린 Codex 바인딩은 low·standard·gate 모두 record 에서 사용법 오류로 거부된다");
+
+  // verify 반례: 저장된 바인딩이 영수증과 다르면 low·standard 도 등급과 무관하게 거부된다(강도 UNKNOWN 으로 통과하지 않는다).
+  for (const grade of ["low", "standard"]) {
+    clearReceipts();
+    putReceipt({ grade, reviewer_provider: "codex", reviewer_model: "prov-a-m1", reviewer_effort: "high",
+      reviewer_id: "reviewer-a", writer_id: "writer-b", codex_runner_binding: { ...boundTo, sha: OTHER } });
+    const v = verifyIn(privEnv);
+    assert.equal(v.ok, false, `${grade}: 바인딩 HEAD 가 다르면 verify 는 거부해야 한다`);
+    assert.match(JSON.stringify(v), /review_receipt_mismatch/, `${grade}: 거부 사유는 mismatch 여야 한다`);
+    clearReceipts();
+    putReceipt({ grade, reviewer_provider: "codex", reviewer_model: "prov-a-m1", reviewer_effort: "high",
+      reviewer_id: "reviewer-a", writer_id: "writer-b", codex_runner_binding: { ...boundTo, reviewer_id: "reviewer-z" } });
+    assert.equal(verifyIn(privEnv).ok, false, `${grade}: 바인딩 검수자가 다르면 verify 는 거부해야 한다`);
+  }
+  n++; console.log("ok - RPL-401 F1: low·standard 영수증도 저장된 바인딩이 어긋나면 verify 가 mismatch 로 거부한다");
   clearReceipts();
   const badRec = runRecord(parseCliArgs(runnerArgs({ ...okResult, effective: { model: "prov-b-m9", effort: "high" } })), { env: privEnv });
   assert.equal(badRec.ok, false, "관측 실패면 gate 영수증은 거부되어야 한다");
@@ -1322,7 +1349,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
     codex_runner_binding: { ...boundTo, sha: OTHER } }));
   const badBind = verifyIn(privEnv);
   assert.equal(badBind.ok, false, "바인딩 HEAD 가 영수증과 다르면 gate 검증은 거부되어야 한다");
-  assert.match(JSON.stringify(badBind), /EVIDENCE_INSUFFICIENT/);
+  assert.match(JSON.stringify(badBind), /review_receipt_mismatch/);
   clearReceipts();
   putReceipt(codexGate({ reviewer_id: "reviewer-a", writer_id: "writer-b", codex_runner_binding: { ...boundTo } }));
   assert.equal(verifyIn(privEnv).ok, true, "바인딩이 영수증과 같으면 관측 강도로 통과해야 한다(대조군)");

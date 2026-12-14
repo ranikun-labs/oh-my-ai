@@ -63,6 +63,16 @@ try {
     const f = fixture(); f.request.sandbox = "workspace-write";
     assert.equal((await run(f)).code, "WRITER_LEASE_REQUIRED");
   });
+  // RPL-401 F3: 호출자가 준 reviewBinding 은 결과에 그대로 돌아오고, 주지 않으면 키가 생기지 않는다.
+  await test("reviewBinding is echoed back unchanged", async () => {
+    const binding = { repo: "ranikun-labs/oh-my-ai", pr: 1, headSha: "a".repeat(40), reviewerId: "r1" };
+    const f = fixture("ok"); f.request.reviewBinding = binding;
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.deepEqual(result.reviewBinding, binding);
+    const plain = await run(fixture("ok"));
+    assert.equal("reviewBinding" in plain, false);
+  });
   await test("realpath resolves inside worktree", async () => {
     const f = fixture();
     f.deps.fs = wrapFs({ realpathSync: { native: file => file === root ? root : path.join(root, "codex.exe") },
