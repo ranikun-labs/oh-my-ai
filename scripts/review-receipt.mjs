@@ -110,6 +110,11 @@ export function parseCliArgs(argv) {
     try { runnerJson = JSON.parse(fs.readFileSync(raw.codex_runner_result, "utf8")); } catch (e) { throw new Error(`--codex-runner-result 를 JSON 으로 읽지 못했습니다: ${e.code ?? e.message}`); }
     const obs = receiptEffortFromRunnerResult(runnerJson, { expectedModel: raw.reviewer_model, expectedEffort: raw.reviewer_effort,
       expectedRepo: raw.repo, expectedPr: Number(raw.pr), expectedSha: raw.sha, expectedReviewerId: raw.reviewer_id });
+    // RPL-401 F1: 바인딩이 틀렸으면(형식 오류·값 불일치) 강도를 UNKNOWN 으로 낮추지 않고 사용법 오류로 멈춘다(저장 안 함).
+    // 바인딩 자체가 없을 때(BINDING_MISSING)만 UNKNOWN 으로 기록한다.
+    if (obs.code === "BINDING_MISMATCH" || obs.code === "BINDING_MALFORMED") {
+      throw new Error(`--codex-runner-result 의 검수 바인딩이 맞지 않습니다(${obs.code}): repo·pr·sha·reviewer-id 를 확인하세요. 기록하지 않았습니다`);
+    }
     runnerObservation = obs.ok ? { ok: true } : { ok: false, code: obs.code };
     if (obs.ok) {
       runnerBinding = { repo: obs.repo, pr: obs.pr, sha: obs.sha, reviewer_id: obs.reviewerId, thread_id: obs.threadId, turn_id: obs.turnId };

@@ -819,6 +819,10 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   const fail = (reason, message) => ({ ok: false, reason, message });
   const shape = receiptShapeProblem(receipt);
   if (shape) return fail(RECEIPT_REASON.invalid, `검수 기록 형식 오류: ${shape}`);
+  // RPL-401 F1: 저장된 Codex 바인딩이 영수증과 어긋나면 등급과 무관하게 거부한다(강도 UNKNOWN 으로 낮추는 것으로는 막히지 않는다).
+  if (receipt.codex_runner_binding !== undefined && !runnerBindingMatches(receipt)) {
+    return fail(RECEIPT_REASON.mismatch, "Codex 실행 결과의 바인딩(repo·pr·sha·reviewer_id)이 이 검수 기록과 다릅니다. 다른 검수 결과가 섞였으므로 거부합니다");
+  }
   if (receipt.repo !== expect.repo || receipt.pr !== expect.pr) {
     return fail(RECEIPT_REASON.mismatch, `검수 기록 대상 불일치: ${receipt.repo}#${receipt.pr} / 요청 ${expect.repo}#${expect.pr}`);
   }
@@ -888,7 +892,8 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   // RPL-511 세 갈래 라벨: 강도 미확인 허용(unknown-advisory, 경고 1회), 관측 강도 + 비공개 정책 대조(policy-proof), 관측 강도(observed).
   // 강도 조건이 없는 등급의 UNKNOWN 통과는 unknown-no-condition 이다.
   if (cover.via) return { ok: true, via: cover.via, evidence: EVIDENCE_PATH.unknownAdvisory, warning: advisoryWarning(grade) };
-  const observed = receipt.effort_evidence === "runtime_observed";
+  // RPL-401 F2: 라벨은 저장 필드가 아니라 실제로 인정한 강도(effortFields)로 정한다(바인딩·출처 검사를 거친 값).
+  const observed = effortFields(receipt).effective !== EFFORT_UNKNOWN;
   const evidence = !observed
     ? EVIDENCE_PATH.unknownNoCondition
     : privatePolicy !== null && privatePolicy !== undefined ? EVIDENCE_PATH.policyProof : EVIDENCE_PATH.observed;

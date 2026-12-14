@@ -276,10 +276,16 @@ export function receiptEffortFromRunnerResult(result, { expectedModel, expectedE
   if (!isText(result.turnId)) return fail("TURN_ID_MISSING");
   if (result.processTreeExitConfirmed !== true) return fail("PROCESS_TREE_UNCONFIRMED");
   // 바인딩은 마지막에 본다. 실행 자체가 실패한 결과의 코드는 그대로 보이게 하기 위해서다.
+  // BINDING_MISSING(바인딩 자체가 없음)만 UNKNOWN 으로 남긴다. 형식이 틀린 바인딩(BINDING_MALFORMED)과
+  // 값이 다른 바인딩(BINDING_MISMATCH)은 호출자가 사용법 오류로 거부해야 한다(영수증을 저장하지 않는다).
   const binding = result.reviewBinding;
-  if (!isObject(binding)) return fail("BINDING_MISSING");
-  const bound = [binding.repo, binding.pr, binding.headSha, binding.reviewerId];
-  if (bound.some(v => v === undefined || v === null || v === "")) return fail("BINDING_MISSING");
+  if (binding === undefined) return fail("BINDING_MISSING");
+  if (!isObject(binding)) return fail("BINDING_MALFORMED");
+  const wellFormed = typeof binding.repo === "string" && binding.repo !== "" &&
+    Number.isInteger(binding.pr) && binding.pr >= 1 &&
+    typeof binding.headSha === "string" && binding.headSha !== "" &&
+    typeof binding.reviewerId === "string" && binding.reviewerId !== "";
+  if (!wellFormed) return fail("BINDING_MALFORMED");
   if (binding.repo !== expectedRepo || binding.pr !== expectedPr || binding.headSha !== expectedSha ||
       binding.reviewerId !== expectedReviewerId) return fail("BINDING_MISMATCH");
   return {
