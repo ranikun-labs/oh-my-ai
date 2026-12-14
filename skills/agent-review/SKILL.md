@@ -57,6 +57,13 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
    - 한계: `owner_confirmation`은 비어 있으면 거부하지만 내용의 진위는 확인하지 않는다(서명 없는 로컬 기록). 서버 측 검증은 PR base를 알 수 없어 외부 영수증을 항상 거부한다(안전한 방향). 외부 검수 기록에는 `--reviewer-id`를 쓸 수 없다(`--external-reviewer`만 쓴다).
    - Owner 확인은 판정의 출처와 수용을 확인하는 것이지 모델·강도를 관측한 것이 아니다. 전달(relay)은 Owner Gate 대상(main 승격·보호 규칙 파일 등)의 병합 승인이 되지 않는다.
 
+8c. 검수 실행 모드(RPL-511): 위험 등급과 별개 축으로 "어느 검수자를 쓸지"를 고른다. 환경 변수 `HARNESS_REVIEW_MODE`(`INTERNAL`|`EXTERNAL`|`ADAPTIVE`, 기본 `INTERNAL`, 알 수 없는 값은 `INTERNAL`)로 정하고, 해석은 `scripts/lib/review-mode.mjs`가 한다.
+   - `INTERNAL`: 기존 내부 독립 검수 그대로다.
+   - `EXTERNAL`: Owner가 고르면 외부 검수(8b 절차, 같은 영수증 경로)를 쓴다. 외부 인정 조건(허용 등급·ADVISORY·통합 브랜치·경계 파일 없음·변경 파일 확인 가능)을 못 채우면 `INTERNAL`로 강등하고 강등 사유를 출력한다.
+   - `ADAPTIVE`: 결정적 규칙으로 `INTERNAL`/`EXTERNAL`을 추천만 한다(사용 한도 도달·검수자 판단 충돌·같은 PR 지적 2회 이상 반복이면 외부 추천, 외부 불가면 내부). 외부 AI를 자동으로 부르지 않으며 최종 선택은 Owner가 한다.
+   - 모드는 영수증 판정 규칙을 바꾸지 않는다. 외부 허용 등급·STRICT 증거·경계 파일 거부는 `review-receipt.mjs`의 기존 규칙 그대로다. 모드는 검수 경로 선택만 정한다.
+   - 기본값 `INTERNAL`이므로 이중 검수(내부+외부)를 강제하지 않는다.
+
 ## 검수 프롬프트 필수 요소
 템플릿에 이미 들어 있으며, 빠뜨리면 디스패치하지 않는다.
 - `Preflight: senior 1회 완료`와 요약 한 줄.
