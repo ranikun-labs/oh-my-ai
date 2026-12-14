@@ -101,12 +101,12 @@ This file is generated from the shared oh-my-ai instruction source.
     - 독립 Reviewer의 고정 HEAD 판정이 MERGE_READY이고, 같은 HEAD에서 필수 체크가 모두 성공하고 저장소 규칙을 충족한다.
     - 병합 방식이 rebase merge다.
     - 작업 브랜치 → 통합 브랜치(dev 또는 main 단일 저장소의 main)를 API로 병합할 때는 `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/merge`에 `merge_method=rebase`와 `sha=<검수 고정 HEAD 전체 SHA>`를 항상 함께 넘긴다. `merge_method`를 생략하면 GitHub 기본값인 merge commit이 생긴다. main 단일 저장소의 이 병합은 통합 병합이지 승격이 아니다.
-    - dev → main 승격은 dev+main 저장소에만 적용한다. `merge_method=merge`(merge commit)로 하며, 위 rebase 규칙이 아니라 Owner 확인을 받은 PR로만 진행한다. main 단일 저장소에는 승격 단계가 없다.
+    - 승격은 dev+main 저장소(oh-my-ai)에만 적용한다. dev → main 승격은 `merge_method=merge`(merge commit)로 하며, 위 rebase 규칙이 아니라 Owner 확인을 받은 PR로만 진행한다. main 단일 저장소에는 승격 단계가 없다.
     - 아래 Owner 확인 대상이 아니다.
     - Owner 확인 대상은 두 가지다: 고정 목록과 내용 기반 항목.
       - 내용 기반 항목(저장소 종류와 무관): 변경이 Governance(정책·승인 경계), 보안·인증·권한, 중요 계약 spec(API·이벤트·DB·권한)을 건드리면 Owner 확인 대상이다. 이 항목에 해당하면 아래 "이 목록 밖의 변경" 예외를 적용하지 않는다.
       - 고정 목록(되돌리기 어렵거나 실제 영향이 있는 변경): 운영 배포·운영 설정, PROD DB 마이그레이션(DEV는 사전 검사 통과 시 CD 자동 적용, 파괴적 변경은 승인 주석 필수), main 승격, 보호 규칙 파일, 실제 제품(서비스)의 보안·권한·인증, 비밀값(secret). (정본: Jira RPL-387, 2026-12-08 Owner 결정)
-    - 고정 목록과 내용 기반 항목 밖의 변경(하네스 가드·훅, 내부 데이터 안전 로직, CI 테스트 변경 등)은 Owner에게 묻지 않고 병합 후 보고한다. 단 보호 규칙 파일로 지정된 계약 테스트·규칙 파일(예: `scripts/test-git-rules-contract.mjs`)은 이 예외에서 제외하며 Owner 확인 대상이다.
+    - 이 목록 밖의 변경은 하네스 가드·훅, 하네스 승인 경계 문구, 내부 데이터 안전 로직, CI 테스트·계약 테스트 변경이어도 Owner에게 묻지 않고 병합 후 보고한다. 단 내용 기반 항목(Governance·보안/인증/권한·중요 계약 spec)에 해당하면 이 예외에서 제외하며 Owner 확인 대상이다(예: 승인 경계 문구의 Governance 변경). 보호 규칙 파일로 지정된 계약 테스트·규칙 파일(예: `scripts/test-git-rules-contract.mjs`)도 이 예외에서 제외하며 Owner 확인 대상이다.
     - PROD = 운영 트래픽·운영 데이터를 가진 DB. PROD와 같은 DB·클러스터를 공유하거나 판정이 애매하면 PROD로 본다.
     - DEV 자동 적용은 해당 저장소 CD에 사전 검사가 있을 때만 한다. 없으면 Owner 확인.
     - dev 병합은 PROD 적용 승인이 아니다.
