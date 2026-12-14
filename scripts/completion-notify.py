@@ -514,7 +514,10 @@ def test(_args: argparse.Namespace) -> int:
             adapter = fixture / "adapters/macos"
             atomic_write(adapter, "#!/usr/bin/env bash\nexit 0\n", [], default_mode=0o700)
             os.chmod(adapter, 0o700)
-            result = subprocess.run([str(p["dispatcher"]), payload], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=2, env={**os.environ, "OH_MY_AI_NOTIFY_HOME": str(fixture), "XDG_STATE_HOME": str(Path(root) / "state")})
+            # 2s was exceeded under parallel test load ("dispatcher timeout", 4 of 8
+            # concurrent runs locally), which aborted installs spuriously. The
+            # dispatcher returns right after fork, so this bound only guards a hang.
+            result = subprocess.run([str(p["dispatcher"]), payload], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10, env={**os.environ, "OH_MY_AI_NOTIFY_HOME": str(fixture), "XDG_STATE_HOME": str(Path(root) / "state")})
     except subprocess.TimeoutExpired:
         say("completion notify test: dispatcher timeout")
         return 1
