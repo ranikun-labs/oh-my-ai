@@ -7,7 +7,7 @@
 //     Get·Update·Delete의 Key는 스키마 속성과 정확히 같아야 한다(누락·추가 속성 거부). Put의 Item은 스키마 속성을 모두 가져야 한다.
 //     위반은 DynamoDB의 ValidationException과 같은 이름의 오류로 던진다.
 //   - 조건식: 괄호, AND, OR를 DynamoDB 우선순위(AND가 OR보다 먼저, 괄호가 가장 먼저)로 평가한다.
-//     원자 조건은 attribute_exists(#x), attribute_not_exists(#x), #x = :v, #x < :v, #x > :v 만 지원한다.
+//     원자 조건은 attribute_exists(#x), attribute_not_exists(#x), #x = :v, #x < :v, #x > :v, 그리고 속성끼리 비교 #x = #y, #x < #y, #x > #y 만 지원한다.
 //     그 밖의 연산자(<=, >=, <>, IN, BETWEEN 등)와 함수(begins_with, contains, size 등)는 UnsupportedConditionError로 던진다.
 //   - 갱신식: SET 항목은 `#x = :v`, `#x = if_not_exists(#x, :v)`, `#x = if_not_exists(#x, :z) + :one` 만 지원한다. REMOVE는 `REMOVE #x` 하나만 지원한다.
 //   - ReturnValues: ALL_NEW면 갱신 뒤 항목을 Attributes로 돌려준다.
@@ -105,6 +105,7 @@ function parseCondition(expr) {
     const cmp = take();
     if (cmp !== "=" && cmp !== "<" && cmp !== ">") throw new UnsupportedConditionError(`${expr} (연산자 ${cmp})`);
     const value = take();
+    if (/^#\w+$/.test(value ?? "")) return { op: "cmp", name: t, cmp, value, valueIsAttr: true };
     if (!/^:\w+$/.test(value ?? "")) throw new UnsupportedConditionError(`${expr} (값 자리표시자 필요)`);
     return { op: "cmp", name: t, cmp, value };
   };
@@ -129,7 +130,7 @@ function evalTree(node, item, names, values) {
     case "attribute_not_exists": return !(item !== undefined && item[attrOf(node.name)] !== undefined);
     case "cmp": {
       const attr = item === undefined ? undefined : item[attrOf(node.name)];
-      const v = valueOf(node.value);
+      const v = node.valueIsAttr ? (item === undefined ? undefined : item[attrOf(node.value)]) : valueOf(node.value);
       if (node.cmp === "=") return attr !== undefined && attr === v;
       if (typeof attr !== "number" || typeof v !== "number") return false; // 속성이 없거나 숫자가 아니면 거짓
       return node.cmp === "<" ? attr < v : attr > v;

@@ -8,6 +8,10 @@
 //   (f2) 조건식: consentedAt이 기존 값보다 새 값이고, 해제 마커보다 엄격히 새 값일 때만 쓴다. 같은 UpdateItem에서 ttl을 쓴다.
 // - disconnect(연결 해제): disconnectedAt = 해제 시각 + O-2를 단조 증가로만 쓰고, ttl = 해제 시각 + CONSENT_RETENTION_SECONDS로 쓴다.
 //   조건: 마커가 없거나 기존 마커보다 엄격히 새 값일 때만 쓴다. 거부된 해제는 마커도 ttl도 바꾸지 않는다.
+//   반환은 마커 단계뿐이다. 해제 성공은 Family 폐기 완료까지 포함하며 호출자 책임이다(실패 시 RevokeRetry, 계약 §10.2.a S5).
+//   record는 조건 실패·타임아웃을 consentRef 재조회로 구분한다(계약 §10.2 (i)). 재조회 실패는 실제 실패다(fail-closed).
+// - DEC-139 예외: 해제 기록 보존 기간에 한함. 해제는 기존 레코드의 ttl도 t + R로 늘릴 수 있다(줄이지는 않는다는 말이 아니라, 같은 t 반복은 값이 같다).
+//   이 연장은 재사용 판정(consentedAt + 8h)을 늘리지 않는다. 판정에는 ttl을 쓰지 않는다. 무한 연장 없음: ttl은 해제 시각 기준 R을 넘지 않는다.
 // - 기간: R = 8시간(재사용 상한, AS 세션과 값이 같지만 별개다). refresh 판정에는 R을 적용하지 않는다.
 // - 판정은 모두 OAuth 시계 기준이다. 경계값에서는 거부한다(fail-closed).
 //
@@ -73,43 +77,65 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
       throw new StorageUnavailableError(err);
     }
   };
+  const readItem = async (pk) => (await send(new commands.GetCommand({
+    TableName: tableName, Key: { pk }, ConsistentRead: true,
+  })))?.Item;
 
   return {
     /**
-     * 새 명시 동의를 기록한다. 신선도(f3)는 쓰기 전에 먼저 확인하고, 나머지 판정과 기록은 UpdateItem 1회로 한다.
-     * @returns {Promise<{written: true} | {written: false, reason: "stale"}>}
+     * 새 명시 동의를 기록한다. 신선도(f3)는 쓰기 전에 먼저 확인하고, 판정과 기록은 UpdateItem 1회로 한다.
+     * 쓰기 결과가 조건 실패이거나 타임아웃·오류면 ConsistentRead로 다시 읽어 구분한다(계약 §10.2 (i)).
+     * - 같은 시도(consentRef·consentedAt 일치, 해제 마커 없음 또는 더 이른 마커)가 이미 적용됐으면 멱등 성공.
+     * - 그 밖의 조건 실패는 실제 실패("새 동의 기록 안 됨")다. grant를 발급하지 않는다.
+     * - 재조회 자체가 실패하면 실제 실패로 본다(fail-closed).
+     * @param {object} p
+     * @param {string} p.consentRef 이번 핸드오프 nonce 해시(멱등 판정용). 빈 값이면 거부한다.
+     * @returns {Promise<{written: true, idempotent: boolean} | {written: false, reason: "stale" | "write_unknown" | "read_failed"}>}
      */
-    async record({ accountId, clientId, resource, scope = DEFAULT_SCOPE, consentedAt }) {
+    async record({ accountId, clientId, resource, scope = DEFAULT_SCOPE, consentedAt, consentRef }) {
       if (!isNumber(consentedAt)) throw new Error("consentedAt은 숫자여야 한다");
+      if (typeof consentRef !== "string" || consentRef === "") throw new Error("consentRef가 없다");
       const pk = consentKey(accountId, clientId);
-      // (f3) 경계 포함 거부: consentedAt == now − 70은 거부한다.
+      // (f3) 경계 포함 거부: consentedAt == now − 70은 거부한다. 쓰기 전이므로 명령을 보내지 않는다.
       if (!(consentedAt > now() - CONSENT_FRESHNESS_SECONDS)) return { written: false, reason: "stale" };
       try {
-        await send(new commands.UpdateCommand({
+        await client.send(new commands.UpdateCommand({
           TableName: tableName,
           Key: { pk },
-          UpdateExpression: "SET #ca = :new, #ttl = :ttl, #aid = :acc, #cid = :cli, #res = :res, #scp = :scp",
+          UpdateExpression: "SET #ca = :new, #ttl = :ttl, #aid = :acc, #cid = :cli, #res = :res, #scp = :scp, #cr = :ref",
           ConditionExpression: "(attribute_not_exists(#ca) OR #ca < :new) AND (attribute_not_exists(#dc) OR #dc < :new)",
-          ExpressionAttributeNames: { "#ca": "consentedAt", "#ttl": "ttl", "#aid": "accountId", "#cid": "clientId", "#res": "resource", "#scp": "scope", "#dc": "disconnectedAt" },
-          ExpressionAttributeValues: { ":new": consentedAt, ":ttl": consentTtl(consentedAt), ":acc": accountId, ":cli": clientId, ":res": resource, ":scp": scope },
+          ExpressionAttributeNames: { "#ca": "consentedAt", "#ttl": "ttl", "#aid": "accountId", "#cid": "clientId", "#res": "resource", "#scp": "scope", "#dc": "disconnectedAt", "#cr": "consentRef" },
+          ExpressionAttributeValues: { ":new": consentedAt, ":ttl": consentTtl(consentedAt), ":acc": accountId, ":cli": clientId, ":res": resource, ":scp": scope, ":ref": consentRef },
         }));
-        return { written: true };
+        return { written: true, idempotent: false };
       } catch (err) {
+        // 조건 실패·타임아웃·기타 오류 모두 재조회로 판정한다. 타임아웃 뒤에도 쓰기가 적용되었을 수 있다.
+        let item;
+        try {
+          item = await readItem(pk);
+        } catch {
+          return { written: false, reason: "read_failed" };
+        }
+        if (appliedBy(item, { consentRef, consentedAt })) return { written: true, idempotent: true };
         if (err?.name === "ConditionalCheckFailedException") return { written: false, reason: "stale" };
-        throw err;
+        return { written: false, reason: "write_unknown" };
       }
     },
 
     /**
-     * 연결 해제 표시. 마커 = 해제 시각 + O-2, 단조 증가만 한다. ttl = 해제 시각 + 보관 기간(8h+90d+10s).
+     * 연결 해제의 마커 단계. 마커 = 해제 시각 + O-2, 단조 증가만 한다. ttl = 해제 시각 + 보관 기간(8h+90d+10s).
+     * 이 반환값은 마커 단계의 결과다. 해제 성공 전체가 아니다.
+     * 해제 성공은 마커 기록과 Family 논리적 폐기 완료를 모두 충족해야 한다. Family 폐기는 호출자 책임이다.
+     * 폐기가 끝나지 않았거나 결과를 모르면 성공을 반환하지 말고 실패한 grantId를 RevokeRetry로 넘긴다(§10.2.a S5).
+     * 같은 해제를 다시 호출하면 멱등이다(markerWritten:false).
      * @param {object} p
      * @param {number} p.disconnectedAt OAuth 시계의 해제 시각
-     * @returns {Promise<{disconnected: true} | {disconnected: false, reason: "already_later"}>}
+     * @returns {Promise<{markerOk: true, markerWritten: boolean}>} markerWritten false는 이미 같거나 더 늦은 마커가 있다는 뜻(멱등 성공)
      */
     async disconnect({ accountId, clientId, disconnectedAt }) {
       if (!isNumber(disconnectedAt)) throw new Error("disconnectedAt은 숫자여야 한다");
       try {
-        await send(new commands.UpdateCommand({
+        await client.send(new commands.UpdateCommand({
           TableName: tableName,
           Key: { pk: consentKey(accountId, clientId) },
           UpdateExpression: "SET #dc = :tStored, #ttl = :ttl",
@@ -117,22 +143,43 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
           ExpressionAttributeNames: { "#dc": "disconnectedAt", "#ttl": "ttl" },
           ExpressionAttributeValues: { ":tStored": disconnectedAt + CONSENT_DISCONNECT_SKEW_SECONDS, ":ttl": disconnectedAt + CONSENT_RETENTION_SECONDS },
         }));
-        return { disconnected: true };
+        return { markerOk: true, markerWritten: true };
       } catch (err) {
-        if (err?.name === "ConditionalCheckFailedException") return { disconnected: false, reason: "already_later" };
-        throw err;
+        if (err?.name === "ConditionalCheckFailedException") return { markerOk: true, markerWritten: false };
+        throw new StorageUnavailableError(err);
       }
     },
 
     /** 판정용 조회(ConsistentRead). */
     async get({ accountId, clientId }) {
-      const res = await send(new commands.GetCommand({
-        TableName: tableName, Key: { pk: consentKey(accountId, clientId) }, ConsistentRead: true,
-      }));
-      return res?.Item;
+      return readItem(consentKey(accountId, clientId));
+    },
+
+    /**
+     * Grant 발급 트랜잭션(TransactWriteItems)에 넣을 Consent ConditionCheck 항목을 만든다(계약 §10.2.a S3).
+     * 조건: consentedAt 존재, consentedAt > now − 8시간, disconnectedAt 없음 또는 < consentedAt.
+     * 모듈은 식만 만든다. 실제 TransactWrite 연결은 연결 PR 범위다.
+     * @returns {{ConditionCheck: object}}
+     */
+    grantConditionCheck({ accountId, clientId }) {
+      return {
+        ConditionCheck: {
+          TableName: tableName,
+          Key: { pk: consentKey(accountId, clientId) },
+          ConditionExpression: "attribute_exists(#ca) AND #ca > :lowerR AND (attribute_not_exists(#dc) OR #dc < #ca)",
+          ExpressionAttributeNames: { "#ca": "consentedAt", "#dc": "disconnectedAt" },
+          ExpressionAttributeValues: { ":lowerR": now() - CONSENT_REUSE_WINDOW_SECONDS },
+        },
+      };
     },
   };
 }
+
+// 재조회 결과가 이번 시도의 적용 상태인지 본다(계약 §10.2 (i)). 해제 마커가 없거나 consentedAt보다 이르면 적용된 것이다.
+const appliedBy = (item, { consentRef, consentedAt }) => item !== undefined
+  && item.consentRef === consentRef
+  && item.consentedAt === consentedAt
+  && (item.disconnectedAt === undefined || item.disconnectedAt < consentedAt);
 
 /**
  * 동의 기록이 지금 재사용 가능한지 본다. 저장되는 값(consentedAt, ttl)은 바꾸지 않는다.
