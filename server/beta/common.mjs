@@ -102,6 +102,14 @@ export function verifyNoRetryClient(client) {
   return verifiedClients.get(client);
 }
 
+/** 재시도 확인에 실패한 클라이언트로 쓰기를 시도하면 던진다. createTable의 모든 쓰기가 첫 전송 전에 이것을 거친다(백스톱). */
+export class ClientUnverifiedError extends Error {
+  constructor() {
+    super("쓰기 클라이언트의 SDK 재시도 설정을 확인하지 못했다(client_unverified)");
+    this.name = "ClientUnverifiedError";
+  }
+}
+
 // 소유 증명 규칙(중요): applicationId는 결합 키일 뿐이고 소유 증명이 아니다.
 //   소유 증명 = 유효한 가입 티켓 해시(현재 세대) + Identity가 돌려준 accountId.
 //   applicationId는 로그·URL·응답에 노출될 수 있는 값으로 보고, 그것만으로는 가입 완료가 되지 않는다.
@@ -131,6 +139,11 @@ export function createTable({ client, commands, tableName }) {
   }
   if (typeof tableName !== "string" || tableName === "") throw new Error("테이블 이름 주입이 없다");
 
+  // 적용 범위: 이 테이블 래퍼의 모든 쓰기(putIfAbsent, updateIf)는 첫 전송 전에 재시도 확인을 거친다. 읽기(get)는 재시도해도 상태를 바꾸지 않으므로 확인하지 않는다.
+  const requireNoRetry = async () => {
+    if (!(await verifyNoRetryClient(client))) throw new ClientUnverifiedError();
+  };
+
   return {
     async get(pk) {
       const out = await client.send(new commands.GetCommand({ TableName: tableName, Key: { pk }, ConsistentRead: true }));
@@ -138,6 +151,7 @@ export function createTable({ client, commands, tableName }) {
     },
     /** pk가 없을 때만 쓴다. 이미 있으면 false. */
     async putIfAbsent(item) {
+      await requireNoRetry();
       try {
         await client.send(new commands.PutCommand({
           TableName: tableName,
@@ -153,6 +167,7 @@ export function createTable({ client, commands, tableName }) {
     },
     /** 조건이 맞을 때만 갱신한다. 조건 실패는 false, 그 밖의 오류는 그대로 던진다. */
     async updateIf({ pk, update, condition, names, values }) {
+      await requireNoRetry();
       try {
         await client.send(new commands.UpdateCommand({
           TableName: tableName,
