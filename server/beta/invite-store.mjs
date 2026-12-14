@@ -15,7 +15,10 @@
 //     이미 소비된 신청은 재발급하지 않는다(추천: 가입이 끝난 뒤 새 초대를 주면 같은 이메일로 두 번 가입하는 경로가 생긴다).
 //
 // 범위 밖: 이메일이 같다는 이유로 기존 계정과 자동 결합하지 않는다. 소비 결과의 email은 가입 흐름이 판단할 때 쓰는 값일 뿐이다.
-import { APPLICATION_STATUS, applicationPk, createTable, nowSeconds, normalizeEmail, BetaInputError, tokenLookupPk } from "./common.mjs";
+import {
+  APPLICATION_STATUS, SIGNUP_STATE, SIGNUP_TICKET_TTL_SECONDS, applicationPk, createTable, nowSeconds, normalizeEmail,
+  BetaInputError, signupTicketPk, tokenLookupPk,
+} from "./common.mjs";
 import {
   INVITE_TTL_SECONDS, hashInviteToken, isWellFormedInviteToken, issueInviteToken,
 } from "./invite-token.mjs";
@@ -95,20 +98,40 @@ export function createInviteStore({
     const r = await resolveToken(token);
     if (!r.ok) return { ok: false, reason: r.reason };
     const { app } = r;
+    // 소비와 같은 조건부 갱신에서 가입 티켓을 함께 건다(신청 상태: consumed → signup_pending).
+    // 티켓은 초대 토큰과 별개의 랜덤 값이며, 저장은 해시만 한다.
+    const ticket = issueInviteToken(tokenOptions);
+    const ts = now();
+    const ticketExpiresAt = ts + SIGNUP_TICKET_TTL_SECONDS;
+    const ticketLinked = await table.putIfAbsent({ pk: signupTicketPk(ticket.tokenHash), applicationPk: app.pk, createdAt: ts });
+    if (!ticketLinked) throw new Error("가입 티켓 조회 항목 충돌");
     const consumed = await table.updateIf({
       pk: app.pk,
       condition: "#status = :approved AND #currentTokenHash = :h AND #tokenExpiresAt = :exp AND attribute_not_exists(#consumedAt)",
-      update: "SET #consumedAt = :ts, #updatedAt = :ts",
+      update: "SET #consumedAt = :ts, #updatedAt = :ts, #signupState = :pending, #signupTicketHash = :th, #signupTicketExpiresAt = :texp",
       names: {
         "#status": "status",
         "#currentTokenHash": "currentTokenHash",
         "#tokenExpiresAt": "tokenExpiresAt",
         "#consumedAt": "consumedAt",
         "#updatedAt": "updatedAt",
+        "#signupState": "signupState",
+        "#signupTicketHash": "signupTicketHash",
+        "#signupTicketExpiresAt": "signupTicketExpiresAt",
       },
-      values: { ":approved": APPLICATION_STATUS.APPROVED, ":h": app.currentTokenHash, ":exp": app.tokenExpiresAt, ":ts": now() },
+      values: {
+        ":approved": APPLICATION_STATUS.APPROVED,
+        ":h": app.currentTokenHash,
+        ":exp": app.tokenExpiresAt,
+        ":ts": ts,
+        ":pending": SIGNUP_STATE.PENDING,
+        ":th": ticket.tokenHash,
+        ":texp": ticketExpiresAt,
+      },
     });
-    if (consumed) return { ok: true, email: app.email, name: app.name };
+    if (consumed) {
+      return { ok: true, email: app.email, name: app.name, signupTicket: ticket.token, signupTicketExpiresAt: ticketExpiresAt };
+    }
     const after = await table.get(app.pk);
     return { ok: false, reason: after?.consumedAt !== undefined ? "consumed" : "replaced" };
   }
