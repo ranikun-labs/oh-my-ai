@@ -222,7 +222,7 @@ const MUTANTS = [
   ["promotion-pr-optional", "main 직접 push는 금지하고 PR로만 반영한다.", "main 직접 push는 금지하고 PR은 선택 사항이다."],
   ["promotion-rebase-allowed", "이 단계에서는 rebase하지 않는다.", "이 단계에서는 rebase한다."],
   ["promotion-not-merge-commit", "**merge commit**으로 한다.", "**merge commit**으로 하지 않는다."],
-  ["master-main-force-push-allowed", "master·main에는 force push하지 않는다.", "master·main에도 force push할 수 있다."],
+  ["master-main-force-push-allowed", "dev·main(전환 중에는 master 포함)에는 force push하지 않는다.", "master·main에도 force push할 수 있다."],
   ["push-time-reread-allowed", "덮어쓸 수 있으므로 금지한다.", "덮어쓸 수 있으므로 허용한다."],
   ["rejected-push-bypass", "거부되면 우회하지 않고", "거부되면 우회하고"],
   ["range-diff-carry-over-allowed", "내용이 같아 보인다는 이유로 검수 결과를 옮기지 않는다.", "내용이 같아 보인다는 이유로 검수 결과를 옮길 수 있다."],
