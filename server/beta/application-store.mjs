@@ -9,7 +9,7 @@
 // 초대 토큰 필드(currentTokenHash 등)는 invite-store.mjs가 같은 레코드에 쓴다. 여기서 반환하는 뷰에는 넣지 않는다.
 import {
   APPLICATION_STATUS, BetaInputError, DECISION_REF_MAX_LENGTH, INTRODUCTION_MAX_LENGTH, NAME_MAX_LENGTH,
-  applicationPk, createTable, nowSeconds, normalizeEmail, validateText,
+  applicationPk, createTable, emailKey, nowSeconds, normalizeEmail, validateText,
 } from "./common.mjs";
 
 // 외부에 돌려주는 신청 뷰. 토큰 관련 필드는 제외한다.
@@ -41,6 +41,8 @@ export function createApplicationStore({ client, commands, tableName, now = nowS
     const ts = now();
     const item = {
       pk: applicationPk(normalized),
+      // 계정 결합에 쓰는 불투명 신청 ID(이메일 해시). Identity 포트에는 이 값만 넘긴다.
+      applicationId: emailKey(normalized),
       email: normalized,
       name: cleanName,
       introduction: cleanIntro,
