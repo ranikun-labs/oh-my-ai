@@ -130,12 +130,12 @@ const ROWS = [
   ["T12 재조회 in_progress + 롤백 예외 → 불명(applied unknown)", A({ identity: ["not_started", "in_progress"], plan: { revert: "unapplied-throw" } }), { ok: false, reason: "rollback_failed", applied: "unknown" }, { hash: "new", confirmed: false }],
   ["T13 재조회 completed → 확정 완료 복구(login), 새 계정 없음", A({ identity: ["not_started", "completed"], account: true }), { ok: true, action: "login" }, undefined],
   // [시작] 살아 있는 C, 미확정 U
-  ["T14 살아 있는 확정 티켓 → resume(issued:false), 쓰기 없음", { start: "live", identity: ["not_started"] }, { ok: true, action: "resume_signup", issued: false }, undefined],
+  ["T14 살아 있는 티켓 + not_started → 운영자 재발급(살아 있어도 새 세대), 직전 티켓 무효", { start: "live", identity: ["not_started", "not_started"] }, { ok: true, action: "resume_signup", issued: true }, { hash: "new", confirmed: true }],
   ["T15 미확정 U 표시 → 만료와 무관하게 state_unconfirmed, 재조회 없음", A({ preset: "unconfirmed", identity: [] }), { ok: false, reason: "state_unconfirmed" }, { hash: "old", confirmed: false }],
   // [D-6, 계약 §3.11.6] 재발급은 not_started에서만. none, in_progress, unknown은 재발급 금지(쓰기 없음).
-  ["T16 진입 none → 재발급 금지(identity_none), 쓰기 없음", A({ identity: ["none"] }), { ok: false, reason: "identity_none" }, { hash: "old" }],
-  ["T17 진입 in_progress → 재발급 금지, 쓰기 없음", A({ identity: ["in_progress"] }), { ok: false, reason: "identity_in_progress" }, { hash: "old" }],
-  ["T18 진입 unknown → 재발급 금지, 쓰기 없음", A({ identity: ["unknown"] }), { ok: false, reason: "identity_unknown" }, { hash: "old" }],
+  ["T16 진입 none → 재발급 금지(identity_none), 쓰기 없음", A({ identity: ["none"], noWrite: true }), { ok: false, reason: "identity_none" }, { hash: "old" }],
+  ["T17 진입 in_progress → 재발급 금지, 쓰기 없음", A({ identity: ["in_progress"], noWrite: true }), { ok: false, reason: "identity_in_progress" }, { hash: "old" }],
+  ["T18 진입 unknown → 재발급 금지, 쓰기 없음", A({ identity: ["unknown"], noWrite: true }), { ok: false, reason: "identity_unknown" }, { hash: "old" }],
   ["T19 CAS 뒤 재조회 none → 확정하지 않고 되돌림(identity_none)", A({ identity: ["not_started", "none"] }), { ok: false, reason: "identity_none" }, { hash: "old" }],
 ];
 
@@ -143,7 +143,12 @@ for (const [name, row, exp, rec] of ROWS) {
   test(`전이표 ${name}`, async () => {
     const s = setup({ identity: row.identity, account: row.account, plan: row.plan, failGetAfter: row.failGetAfter, live: row.start === "live", preset: row.preset });
     const prior = await s.prepare();
+    const callsBefore = s.fake.client.calls.length; // 쓰기 호출 spy: 이 복구 호출 안에서 보낸 쓰기 명령 수
     const r = await s.operator.recoverSignupTicket(s.owner, { email: "transition@example.com" });
+    if (row.noWrite) {
+      const writes = s.fake.client.calls.slice(callsBefore).filter((n) => n === "UpdateCommand" || n === "PutCommand").length;
+      assert.equal(writes, 0, "쓰기 호출 0회(spy)");
+    }
     assertResult(r, exp);
     if (r.ok === true && r.action === "resume_signup" && r.issued === true) {
       assert.equal(typeof r.ticket, "string", "새 티켓은 한 번 돌려준다");
@@ -190,16 +195,18 @@ test("가입 진행: not_started는 유효하면 resume, 만료면 재발급 안
 });
 
 // [B-D4M01] 확정 쓰기 응답 유실 뒤 경쟁 요청 B: A의 성공과 B의 resume이 같은 확정 세대를 본다. 롤백되지 않는다.
-test("B-D4M01 경쟁: 확정 응답 유실 뒤 요청 B는 확정된 세대를 resume으로 보고, 저장된 세대는 A가 돌려준 세대다", async () => {
+test("B-D4M01 경쟁: 확정 응답 유실 뒤 요청 B는 운영자 재발급으로 새 세대를 내고, A의 세대는 무효가 된다(롤백 충돌 없음)", async () => {
   const s = setup({ identity: ["not_started", "not_started", "not_started"], plan: { confirm: "applied-throw" } });
   const prior = await s.prepare();
   const a = await s.operator.recoverSignupTicket(s.owner, { email: "transition@example.com" });
   assert.equal(a.ok, true);
   assert.equal(a.issued, true);
   assertRecord(s, { hash: "new", confirmed: true }, prior);
+  const aHash = s.record().signupTicketHash;
   const b = await s.operator.recoverSignupTicket(s.owner, { email: "transition@example.com" });
-  assert.deepEqual({ ok: b.ok, action: b.action, issued: b.issued }, { ok: true, action: "resume_signup", issued: false }, "B는 확정된 세대를 resume한다");
-  assertRecord(s, { hash: "new", confirmed: true }, prior);
+  assert.deepEqual({ ok: b.ok, action: b.action, issued: b.issued }, { ok: true, action: "resume_signup", issued: true }, "B는 not_started에서 새 세대를 낸다");
+  assert.notEqual(s.record().signupTicketHash, aHash, "A의 세대는 무효가 된다");
+  assert.equal(s.record().signupTicketConfirmed, true, "B의 새 세대는 확정 쓰기까지 끝났다");
 });
 
 // 재발급(초대 토큰 교체) 경로: 같은 원칙(응답 유실은 재조회로 판정, 적용됐으면 토큰을 돌려준다).
