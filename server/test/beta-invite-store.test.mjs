@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createFakeDynamo, commands } from "./oauth/fake-dynamo.mjs";
+import { installNumericConditions } from "./beta-numeric-conditions.test.mjs";
 import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createOperator, createOwnerContext } from "../beta/operator.mjs";
@@ -13,6 +14,7 @@ const EMAIL = "invitee@example.com";
 
 function setup({ approve = true } = {}) {
   const fake = createFakeDynamo();
+  installNumericConditions(fake);
   let t = 1_000_000;
   const opts = { client: fake.client, commands, tableName: TABLE, now: () => t };
   const apps = createApplicationStore(opts);
@@ -185,4 +187,42 @@ test("재발급 실패 경로: 조건이 안 맞으면 changed로 끝나고 기�
   assert.equal([a, b].filter((r) => r.ok).length, 1);
   const loser = [a, b].find((r) => !r.ok);
   assert.equal(loser.reason, "changed");
+});
+
+// B-M01: 소비 UpdateItem 직전 서버 시각 기준 만료 판정 (조건 "tokenExpiresAt > :at").
+test("소비 UpdateItem 조건에 만료 판정이 있고, 기준 시각 :at은 소비 직전 서버 시각이다", async () => {
+  const { fake, invites, ready, setTime, now } = setup();
+  await ready;
+  const issued = await invites.issueInvite({ email: EMAIL });
+  setTime(issued.expiresAt - 5);
+  let seen = null;
+  fake.client.hook = async (name, input) => {
+    if (name === "UpdateCommand" && String(input.ConditionExpression).includes("#consumedAt")) seen = input;
+  };
+  const r = await invites.consumeInvite({ token: issued.token });
+  assert.equal(r.ok, true);
+  assert.ok(seen, "소비 UpdateItem이 호출됐다");
+  assert.match(seen.ConditionExpression, /#tokenExpiresAt > :at/);
+  assert.equal(seen.ExpressionAttributeValues[":at"], issued.expiresAt - 5, "기준 시각은 소비 직전 now()");
+  assert.equal(seen.ExpressionAttributeValues[":at"] < issued.expiresAt, true);
+  void now;
+});
+
+test("소비 판정이 만료로 실패하면 만들어진 가입 티켓 조회 항목은 신청에 연결되지 않아 무효로 남는다", async () => {
+  const { fake, invites, ready, setTime } = setup();
+  await ready;
+  const issued = await invites.issueInvite({ email: EMAIL });
+  // 티켓 조회 항목을 쓴 직후 시계를 만료 시각으로 옮겨 소비 판정이 실패하게 한다(조기 반환 경로).
+  fake.client.hook = async (name, input) => {
+    if (name === "PutCommand" && String(input.Item?.pk).startsWith("BetaSignupTicket#")) setTime(issued.expiresAt);
+  };
+  const r = await invites.consumeInvite({ token: issued.token });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, "expired");
+  const link = fake.dump().find((row) => row.item.pk.startsWith("BetaSignupTicket#"));
+  assert.ok(link, "조회 항목은 남을 수 있다");
+  const app = fake.dump().find((row) => row.item.pk.startsWith("BetaApplication#")).item;
+  assert.equal(app.signupTicketHash, undefined, "신청에는 가입 티켓이 연결되지 않는다");
+  fake.client.hook = null;
+  assert.equal((await invites.inspectInvite({ token: issued.token })).reason, "expired");
 });

@@ -80,6 +80,7 @@ export const SIGNUP_STATE = Object.freeze({
 });
 
 // 계정 ID 형식. Identity가 돌려준 값만 기록하고, 형식이 다르면 저장하지 않는다(이메일 등 개인정보가 섞이는 것을 막는다).
+export const SIGNUP_IDENTITY_STATES = Object.freeze(new Set(["none", "in_progress", "completed", "unknown"]));
 export const ACCOUNT_ID_FORMAT = /^[A-Za-z0-9_-]{1,128}$/;
 
 export function isConditionFailed(err) {
@@ -154,22 +155,48 @@ export async function lookupAccount(identityPort, applicationId) {
 }
 
 /**
- * signup_pending → signed_up 조건부 전이. 현재 가입 티켓 해시가 그대로일 때만 쓴다.
- * 계정 ID는 Identity가 돌려준 값만 넘어온다. 반환 changed는 이번 호출이 전이를 일으켰는지, signedUp은 이미 완료 상태인지다.
+ * identityPort.getSignupState(applicationId) → "none" | "in_progress" | "completed" | "unknown".
+ * Identity 쪽 계약(신청 ID 기준 가입 멱등·결합 유일성·진행 중 조회)은 Identity 세션과 맞춘다. 이 모듈은 주입 인터페이스만 정의한다.
+ * 그 밖의 값이거나 조회가 실패하면 던진다(호출자는 fail-closed로 처리한다).
  */
-export async function markSignedUp(table, app, accountId, now) {
+export async function lookupSignupState(identityPort, applicationId) {
+  if (typeof identityPort?.getSignupState !== "function") {
+    throw new Error("identityPort.getSignupState 주입이 없다");
+  }
+  const state = await identityPort.getSignupState(applicationId);
+  if (!SIGNUP_IDENTITY_STATES.has(state)) throw new Error("identityPort 가입 상태 응답이 맞지 않다");
+  return state;
+}
+
+/**
+ * signup_pending → signed_up 조건부 전이. 현재 가입 티켓 해시가 그대로일 때만 쓴다.
+ * 계정 ID는 Identity가 돌려준 값만 넘어온다.
+ *   requireLiveTicket: true면 쓰는 순간의 서버 시각을 다시 읽어 "ticketExpiresAt > :at"을 조건에 넣는다(정상 완료 경로).
+ *   requireLiveTicket: false는 Identity에서 계정 생성이 확정된 부분 실패 복구 경로에서만 쓴다. 호출자가 확정 증거(state "completed")를 먼저 확인해야 한다.
+ * 반환: changed는 이번 호출이 전이했는지, signedUp은 결과적으로 signed_up인지다.
+ */
+export async function markSignedUp(table, app, accountId, now, { requireLiveTicket = true } = {}) {
+  const at = now();
+  const names = {
+    "#signupState": "signupState",
+    "#signupTicketHash": "signupTicketHash",
+    "#accountId": "accountId",
+    "#signedUpAt": "signedUpAt",
+    "#updatedAt": "updatedAt",
+  };
+  const values = { ":pending": SIGNUP_STATE.PENDING, ":h": app.signupTicketHash, ":to": SIGNUP_STATE.SIGNED_UP, ":acc": accountId, ":ts": at };
+  let condition = "#signupState = :pending AND #signupTicketHash = :h AND attribute_not_exists(#accountId)";
+  if (requireLiveTicket) {
+    names["#signupTicketExpiresAt"] = "signupTicketExpiresAt";
+    values[":at"] = at;
+    condition += " AND #signupTicketExpiresAt > :at";
+  }
   const changed = await table.updateIf({
     pk: app.pk,
-    condition: "#signupState = :pending AND #signupTicketHash = :h AND attribute_not_exists(#accountId)",
+    condition,
     update: "SET #signupState = :to, #accountId = :acc, #signedUpAt = :ts, #updatedAt = :ts",
-    names: {
-      "#signupState": "signupState",
-      "#signupTicketHash": "signupTicketHash",
-      "#accountId": "accountId",
-      "#signedUpAt": "signedUpAt",
-      "#updatedAt": "updatedAt",
-    },
-    values: { ":pending": SIGNUP_STATE.PENDING, ":h": app.signupTicketHash, ":to": SIGNUP_STATE.SIGNED_UP, ":acc": accountId, ":ts": now() },
+    names,
+    values,
   });
   if (changed) return { changed: true, signedUp: true };
   const after = await table.get(app.pk);

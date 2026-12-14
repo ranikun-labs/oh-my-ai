@@ -40,3 +40,11 @@ export function issueInviteToken({ randomBytes = crypto.randomBytes } = {}) {
   const token = bytes.toString("base64url");
   return { token, tokenHash: hashInviteToken(token) };
 }
+
+// 초대 링크 형식: /invite#t=<token>. 토큰은 URL 조각(fragment)에 둔다. 조각은 서버로 전송되지 않으므로 로그·Referer에 남지 않는다.
+// invite-send.mjs는 링크를 만들지 않는다(sender 구현이 이 상수로 만든다). 이 상수가 발송 링크 형식의 기준이다.
+export const INVITE_LINK_PATH = "/invite";
+export function buildInviteLinkPath(token) {
+  if (!isWellFormedInviteToken(token)) throw new InviteTokenFormatError();
+  return `${INVITE_LINK_PATH}#t=${token}`;
+}

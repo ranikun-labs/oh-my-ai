@@ -100,13 +100,16 @@ export function createInviteStore({
     // 소비와 같은 조건부 갱신에서 가입 티켓을 함께 건다(신청 상태: consumed → signup_pending).
     // 티켓은 초대 토큰과 별개의 랜덤 값이며, 저장은 해시만 한다.
     const ticket = issueInviteToken(tokenOptions);
-    const ts = now();
-    const ticketExpiresAt = ts + SIGNUP_TICKET_TTL_SECONDS;
-    const ticketLinked = await table.putIfAbsent({ pk: signupTicketPk(ticket.tokenHash), applicationPk: app.pk, createdAt: ts });
+    const ticketLinked = await table.putIfAbsent({ pk: signupTicketPk(ticket.tokenHash), applicationPk: app.pk, createdAt: now() });
     if (!ticketLinked) throw new Error("가입 티켓 조회 항목 충돌");
+    // 기준 시각: 소비 UpdateItem 직전에 서버 시각을 다시 읽는다(resolveToken 시점과 다를 수 있다).
+    // 조건 "tokenExpiresAt > :at"으로 DB가 만료를 판정한다. 이 시점에 만료됐으면 가입 티켓 조회 항목만 남고 신청에는 연결되지 않아 무효다.
+    const at = now();
+    if (!(at < app.tokenExpiresAt)) return { ok: false, reason: "expired" };
+    const ticketExpiresAt = at + SIGNUP_TICKET_TTL_SECONDS;
     const consumed = await table.updateIf({
       pk: app.pk,
-      condition: "#status = :approved AND #currentTokenHash = :h AND #tokenExpiresAt = :exp AND attribute_not_exists(#consumedAt)",
+      condition: "#status = :approved AND #currentTokenHash = :h AND #tokenExpiresAt = :exp AND #tokenExpiresAt > :at AND attribute_not_exists(#consumedAt)",
       update: "SET #consumedAt = :ts, #updatedAt = :ts, #signupState = :pending, #signupTicketHash = :th, #signupTicketExpiresAt = :texp",
       names: {
         "#status": "status",
@@ -122,7 +125,8 @@ export function createInviteStore({
         ":approved": APPLICATION_STATUS.APPROVED,
         ":h": app.currentTokenHash,
         ":exp": app.tokenExpiresAt,
-        ":ts": ts,
+        ":at": at,
+        ":ts": at,
         ":pending": SIGNUP_STATE.PENDING,
         ":th": ticket.tokenHash,
         ":texp": ticketExpiresAt,
@@ -132,7 +136,9 @@ export function createInviteStore({
       return { ok: true, email: app.email, name: app.name, signupTicket: ticket.token, signupTicketExpiresAt: ticketExpiresAt };
     }
     const after = await table.get(app.pk);
-    return { ok: false, reason: after?.consumedAt !== undefined ? "consumed" : "replaced" };
+    if (after?.consumedAt !== undefined) return { ok: false, reason: "consumed" };
+    if (!(now() < (after?.tokenExpiresAt ?? 0))) return { ok: false, reason: "expired" };
+    return { ok: false, reason: "replaced" };
   }
 
   return { issueInvite, inspectInvite, consumeInvite };

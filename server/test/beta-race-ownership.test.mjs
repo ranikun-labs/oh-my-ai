@@ -3,6 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createFakeDynamo, commands } from "./oauth/fake-dynamo.mjs";
+import { installNumericConditions } from "./beta-numeric-conditions.test.mjs";
 import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createSignupStore } from "../beta/signup-store.mjs";
@@ -13,12 +14,16 @@ const EMAIL = "race-user@example.com";
 
 function setup({ identity } = {}) {
   const fake = createFakeDynamo();
+  installNumericConditions(fake);
   let t = 1_000_000;
   const opts = { client: fake.client, commands, tableName: TABLE, now: () => t };
   const apps = createApplicationStore(opts);
   const invites = createInviteStore(opts);
   const accounts = new Map();
   const identityPort = identity ?? {
+    async getSignupState(applicationId) {
+      return accounts.has(applicationId) ? "completed" : "none";
+    },
     async findAccountByApplicationId(applicationId) {
       return accounts.has(applicationId) ? { accountId: accounts.get(applicationId) } : null;
     },
@@ -124,6 +129,7 @@ test("티켓 만료 경계와 가입 완료가 경합하면 만료 뒤의 완료
   const { ticket, ticketExpiresAt } = await s.consumed();
   // Identity 조회 중에 시계가 만료 시각에 도달하는 상황을 만든다.
   const racingIdentity = {
+    async getSignupState() { return "completed"; },
     async findAccountByApplicationId() {
       s.setTime(ticketExpiresAt);
       return { accountId: "acct-boundary-1" };
@@ -140,6 +146,7 @@ test("티켓 만료 1초 전에 조회가 끝나면 가입 완료는 성공한�
   const s = setup();
   const { ticket, ticketExpiresAt } = await s.consumed();
   const justBefore = {
+    async getSignupState() { return "completed"; },
     async findAccountByApplicationId() {
       s.setTime(ticketExpiresAt - 1);
       return { accountId: "acct-boundary-2" };

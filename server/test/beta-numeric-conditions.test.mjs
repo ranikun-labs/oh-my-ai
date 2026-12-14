@@ -1,0 +1,54 @@
+// 베타 테스트 전용 도우미 (RPL-464). 이 파일에는 test() 호출이 없다. 다른 beta 테스트가 import해서 쓴다.
+//
+// 목적: 공유 fake DynamoDB(server/test/oauth/fake-dynamo.mjs)는 숫자 비교 조건 "#x > :v"를 지원하지 않는다.
+// 운영 DynamoDB는 지원하므로 베타 모듈은 "tokenExpiresAt > :at" 같은 조건을 그대로 쓴다.
+// 이 도우미는 그 조건 절만 테스트 쪽 클라이언트에서 같은 동기 구간에 평가하고, 나머지 조건은 fake에 넘긴다.
+//
+// 원자성: fake의 send는 hook이 없으면 await 없이 끝까지 동기로 실행된다. 도우미도 평가와 쓰기를 한 동기 구간에서 한다.
+// 한계: 이 도우미는 테스트용 에뮬레이션이다. 운영 DynamoDB 동작을 증명하지 않는다(NOT_RUN 항목).
+export function installNumericConditions(fake) {
+  const client = fake.client;
+  const original = client.send.bind(client);
+  const NUMERIC = /^(#\w+) > (:\w+)$/;
+
+  client.send = async function numericAwareSend(command) {
+    const input = command?.input ?? {};
+    const expr = input.ConditionExpression;
+    if (typeof expr !== "string" || !expr.includes(" > :") && !/^#\w+ > :/.test(expr)) {
+      return original(command);
+    }
+    const names = input.ExpressionAttributeNames ?? {};
+    const values = input.ExpressionAttributeValues ?? {};
+    const parts = expr.split(/\s+AND\s+/);
+    const numeric = parts.filter((p) => NUMERIC.test(p));
+    const rest = parts.filter((p) => !NUMERIC.test(p));
+    if (numeric.length === 0) return original(command);
+
+    // 훅은 조건 평가 전에 한 번 부른다(DB가 조건을 평가하기 직전 시점과 같다). 그 뒤 원본 send에는 훅을 끄고 넘긴다.
+    const hook = client.hook;
+    if (typeof hook === "function") await hook(command.constructor.name, input);
+    const key = input.Key ?? { pk: input.Item?.pk };
+    const row = fake.rawGet(input.TableName, key);
+    for (const p of numeric) {
+      const [, a, v] = p.match(NUMERIC);
+      const attr = names[a];
+      const ok = row !== undefined && row[attr] !== undefined && row[attr] > values[v];
+      if (!ok) {
+        const err = new Error("The conditional request failed");
+        err.name = "ConditionalCheckFailedException";
+        throw err;
+      }
+    }
+    const stripped = { ...input };
+    if (rest.length === 0) delete stripped.ConditionExpression;
+    else stripped.ConditionExpression = rest.join(" AND ");
+    const saved = client.hook;
+    client.hook = null;
+    try {
+      return await original(new command.constructor(stripped));
+    } finally {
+      client.hook = saved;
+    }
+  };
+  return fake;
+}
