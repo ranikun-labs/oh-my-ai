@@ -392,19 +392,41 @@ describe("/revoke (RFC 7009): 토큰 폐기와 grant 폐기", () => {
     assert.equal((await verify(t.accessToken)).ok, false);
   });
 
-  test("Refresh Token 폐기 뒤 refresh는 invalid_grant이고 grant의 AT도 거부된다", async () => {
+  test("Refresh Token 1개 폐기(#100 §10.2): 같은 grant의 AT는 살아 있고, 폐기한 RT는 거부되며, 동의는 그대로다", async () => {
     const ddb = createFakeDynamo();
     const service = await buildService(ddb);
     ddb.rawPut(STATUS, { accountId: ACCOUNT, accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const entry = createOAuthLambdaHandler({ service, issuer: ISSUER, resourceId: RESOURCE });
     const t = await mintAndExchange(service, entry);
     assert.ok(t.refreshToken, "동의가 있으면 refresh가 발급된다");
+    const verify = createAccessVerifier({ store: createDynamoReadStore({ client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS }), resourceId: RESOURCE, requiredScope: "mcp:read", now: NOW });
+    const consentBefore = JSON.stringify(ddb.dump().filter((row) => row.key.startsWith("Consent")));
     const rv = await postForm(entry, "/revoke", { token: t.refreshToken, token_type_hint: "refresh_token", client_id: CLIENT_ID });
     assert.equal(rv.status, 200);
+    // 폐기한 RT는 거부된다
     const again = await postForm(entry, "/token", { grant_type: "refresh_token", refresh_token: t.refreshToken, client_id: CLIENT_ID, resource: RESOURCE });
     assert.equal(again.body.error, "invalid_grant");
+    // 같은 grant의 AT는 살아 있다 (기본 정책은 grant 전체를 폐기하므로 이 확인이 실패를 잡는다)
+    assert.equal((await verify(t.accessToken)).ok, true, "같은 grant의 AT는 RT 1개 폐기로 죽지 않는다");
+    // 동의 기록은 바뀌지 않는다
+    assert.equal(JSON.stringify(ddb.dump().filter((row) => row.key.startsWith("Consent"))), consentBefore);
+    assert.equal(consentOn.on, true);
+  });
+
+  test("Refresh 회전 뒤 폐기 요청은 현재 RT만 폐기하고, 같은 grant의 새 AT가 살아 있다", async () => {
+    const ddb = createFakeDynamo();
+    const service = await buildService(ddb);
+    ddb.rawPut(STATUS, { accountId: ACCOUNT, accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
+    const entry = createOAuthLambdaHandler({ service, issuer: ISSUER, resourceId: RESOURCE });
+    const t = await mintAndExchange(service, entry);
+    const rotated = await postForm(entry, "/token", { grant_type: "refresh_token", refresh_token: t.refreshToken, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.ok(rotated.body.refresh_token && rotated.body.access_token);
+    const rv = await postForm(entry, "/revoke", { token: rotated.body.refresh_token, token_type_hint: "refresh_token", client_id: CLIENT_ID });
+    assert.equal(rv.status, 200);
     const verify = createAccessVerifier({ store: createDynamoReadStore({ client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS }), resourceId: RESOURCE, requiredScope: "mcp:read", now: NOW });
-    assert.equal((await verify(t.accessToken)).ok, false);
+    assert.equal((await verify(rotated.body.access_token)).ok, true);
+    const next = await postForm(entry, "/token", { grant_type: "refresh_token", refresh_token: rotated.body.refresh_token, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.equal(next.body.error, "invalid_grant");
   });
 
   test("Refresh 회전 뒤 이전 RT를 재사용하면 grant가 폐기되고 새 RT도 거부된다", async () => {
