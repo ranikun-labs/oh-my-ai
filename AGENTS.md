@@ -86,14 +86,14 @@ This file is generated from the shared oh-my-ai instruction source.
   - **동시 진행 PR 상한.** 한 워크스트림에서 열린 PR은 3개 이하로 둔다. 이 상한은 "같은 공유 파일을 고치는 PR은 동시에 1개" 규칙과 함께 적용된다. 다른 PR 위에 쌓는 PR(stacked)은 피하고, 머지 후 다음을 연다.
   - **승인 레벨 (RPL-317).** 승인 레벨(`careful`·`report`·`delegate`)에 따라 확인 범위가 달라진다. 정의는 `instructions/execution-policy.md` 승인 레벨. 고정 목록(실제 제품 보안·권한·인증 포함)과 아래 "보고만 하는 병합"의 Owner 확인 대상은 모든 레벨에서 적용되고, 레벨은 그 밖에 무엇을 묻는지만 바꾼다.
   - **보고만 하는 병합 (RPL-290, RPL-316, RPL-499, standing Owner approval).** Owner 확인 대상(아래 목록)이 아니고 아래 조건을 모두 충족하면 Owner에게 묻지 않고 병합한 뒤 결과만 보고한다. 정본: Jira RPL-290 코멘트 11107·11108, RPL-316(2026-12-07 Owner 결정: 되돌리기 어려운 것만 확인), RPL-499(2026-12-14 Owner 결정: 저장소별 통합 브랜치).
-    - 저장소별 통합 브랜치(RPL-499):
-      - dev+main 저장소: oh-my-ai 하나다. dev = 개발 통합 브랜치(DEV 서버), main = 안정 릴리스 브랜치(PROD 서버).
+    - 저장소별 통합 브랜치(RPL-499). dev/main 전략은 oh-my-ai와, 이 전략을 채택한 제품 FE·BE에 적용한다.
+      - dev+main 전략(oh-my-ai, 채택한 제품 FE·BE): dev = 개발 통합 브랜치(DEV 서버), main = 안정 릴리스 브랜치(PROD 서버).
         - 작업 브랜치 → dev는 통합 병합(rebase merge)이다.
         - dev → main은 승격(merge commit)이며 Owner 확인을 받은 PR로만 한다.
-        - master는 전환 중에만 일시적으로 존재한다. 통합·승격·영구 호환 브랜치로 쓰지 않는다. 대상 PR은 금지하고 base를 dev로 재지정한다. 전환 완료 후 제거한다.
-      - main 단일 저장소: 통합 브랜치는 main 하나다. 작업 브랜치 → main 병합이 곧 통합이며 승격 단계가 없다. 대상은 다음 저장소다: ranikun-labs/harness-foundation-docs, ranikun-labs/finance-harness-docs, ranikun-labs/finance-harness-architecture, ranikun-labs/carelog-architecture, ranikun-labs/shared-ai-architecture, ranikun-labs/platform-infra, ranikun-labs/react-product-foundation, ranikun-labs/design-system.
-        - ranikun-labs/design-system과 ranikun-labs/react-product-foundation(공용 라이브러리)은 통합은 main이다. 릴리스(버전 태그)는 통합 병합과 분리된 경계이며 기존 버전 관리 절차를 그대로 따른다. 이 문구로 태그·릴리스 발행이 자동 허용되지 않는다.
-      - 위 목록 밖의 저장소는 dev+main 저장소로 본다. 그 저장소의 main 대상 PR은 Owner 확인을 받는다.
+        - master는 전환 중에만 일시적으로 존재하며 최종적으로 제거한다. 통합·승격·영구 호환 브랜치로 쓰지 않는다. 대상 PR은 금지하고 base를 dev로 재지정한다.
+      - main 단일 저장소 중 Docs·Architecture 5개(자율 병합 대상): ranikun-labs/harness-foundation-docs, ranikun-labs/finance-harness-docs, ranikun-labs/finance-harness-architecture, ranikun-labs/carelog-architecture, ranikun-labs/shared-ai-architecture. 통합 브랜치는 main 하나다. 작업 브랜치 → main 병합이 곧 통합이며 승격 단계가 없다. 일반 변경은 이 절의 조건을 충족하면 자율 병합한다.
+      - ranikun-labs/platform-infra, ranikun-labs/design-system, ranikun-labs/react-product-foundation은 별도 승인된 운영·릴리스 계약을 따른다. 이 절의 자율 병합 대상이 아니다. 명시적 승인 근거 없이 대상을 늘리지 않는다.
+      - 위 목록 밖의 저장소는 dev+main으로 보고, 그 저장소의 main 대상 PR은 Owner 확인을 받는다.
     - 대상은 저장소의 통합 브랜치다(oh-my-ai는 dev, main 단일 저장소는 main). oh-my-ai의 master 대상 PR은 금지한다.
     - 코드 후속 반영 전에 가드가 main 병합을 거부하면 우회하지 말고 Owner 확인을 받는다.
     - 저장소 이름이나 파일 확장자(예: `.md`)만으로 저위험이라고 판단하지 않는다. 판정은 변경 내용 기준이다.
@@ -105,6 +105,7 @@ This file is generated from the shared oh-my-ai instruction source.
     - 아래 Owner 확인 대상이 아니다.
     - Owner 확인 대상은 두 가지다: 고정 목록과 내용 기반 항목.
       - 내용 기반 항목(저장소 종류와 무관): 변경이 Governance(정책·승인 경계), 보안·인증·권한, 중요 계약 spec(API·이벤트·DB·권한)을 건드리면 Owner 확인 대상이다. 이 항목에 해당하면 아래 "이 목록 밖의 변경" 예외를 적용하지 않는다.
+        - 결정 기록 변경: 이미 승인된 결정을 기록·현행화하고 승인 원문과 일치하면 위험 기반 절차를 따른다. 새 결정을 확정하거나 기존 결정의 의미·권한·보안 계약을 바꾸는 변경은 Owner 확인 대상이다. 승인 근거가 없거나 서로 충돌하면 기록하지 않고 Owner 확인을 요청한다.
       - 고정 목록(되돌리기 어렵거나 실제 영향이 있는 변경): 운영 배포·운영 설정, PROD DB 마이그레이션(DEV는 사전 검사 통과 시 CD 자동 적용, 파괴적 변경은 승인 주석 필수), main 승격, 보호 규칙 파일, 실제 제품(서비스)의 보안·권한·인증, 비밀값(secret). (정본: Jira RPL-387, 2026-12-08 Owner 결정)
     - 이 목록 밖의 변경은 하네스 가드·훅, 하네스 승인 경계 문구, 내부 데이터 안전 로직, CI 테스트·계약 테스트 변경이어도 Owner에게 묻지 않고 병합 후 보고한다. 단 내용 기반 항목(Governance·보안/인증/권한·중요 계약 spec)에 해당하면 이 예외에서 제외하며 Owner 확인 대상이다(예: 승인 경계 문구의 Governance 변경). 보호 규칙 파일로 지정된 계약 테스트·규칙 파일(예: `scripts/test-git-rules-contract.mjs`)도 이 예외에서 제외하며 Owner 확인 대상이다.
     - PROD = 운영 트래픽·운영 데이터를 가진 DB. PROD와 같은 DB·클러스터를 공유하거나 판정이 애매하면 PROD로 본다.
@@ -246,12 +247,12 @@ Git remote는 credential을 제거한 `host/owner/repo`로 정규화되어 저�
 - PR 병합은 단계별로 다르다.
   - 작업 브랜치 → dev (통합 브랜치): **rebase merge**(커밋 단위 이력 보존)로 한다.
   - dev → main 승격: **merge commit**으로 한다. 검수·적용 기록에 남은 SHA를 보존하기 위해 이 단계에서는 rebase하지 않는다. main 직접 push는 금지하고 PR로만 반영한다.
-  - 현재 oh-my-ai는 master만 사용하므로 지금은 rebase 규칙만 적용한다.
+  - 현재 oh-my-ai는 dev를 통합 브랜치, main을 승격 브랜치로 쓴다. master는 전환 중 임시이며 최종 제거한다. 지금은 작업→dev rebase 규칙을 적용한다.
   - 공식 릴리즈 시 master가 dev가 되고 새 main이 만들어진다. 그 시점부터 승격 규칙이 적용된다.
 - 최신화는 master(스택이면 부모 브랜치) 위로 rebase한 뒤 push하며, master·main에는 force push하지 않는다. 첫 push(원격 브랜치가 아직 없을 때)는 `git push -u origin HEAD:<자기 브랜치>`로 하고, 이후 갱신(원격 브랜치가 있을 때)은 기대 SHA를 명시한 `git push --force-with-lease=<branch>:<expected-sha> origin HEAD:<branch>`만 쓴다. `<expected-sha>`는 **재작성(rebase·amend) 시작 전에 기록한 원격 SHA**다. push 직전에 다시 읽어 그 값을 넣으면, 작업 중 다른 세션이 올린 커밋을 lease가 통과시켜 덮어쓸 수 있으므로 금지한다. 거부되면 우회하지 않고 로컬 SHA와 명령을 보고한다. "merge master"·"fix test" 같은 잡음 커밋은 push 전에 의미 단위로 정리하고, 커밋마다 단독으로 설명 가능한 한국어 메시지를 쓴다.
 - 순서는 수정 → 커밋 정리 → push → CI → 검수 요청이다. 검수 결과는 검수 대상 HEAD SHA에 고정한다. 검수 후 rebase·amend 등 어떤 재작성이든 SHA가 바뀌면 재검수한다. 내용이 같아 보인다는 이유로 검수 결과를 옮기지 않는다. 같은 공유 파일을 고치는 PR은 동시에 1개만 열고, 완료는 merge 또는 사유를 남긴 닫기로 본다.
 - 보호 대상 규칙 파일(정본 스냅샷, 승인 검사 스크립트·워크플로, 계약 테스트)을 바꾼 PR은 병합 직전에 Owner 승인을 다시 확인한다. 병합 실행자는 Owner별 최신 확정 리뷰로 승인을 재평가해 통과할 때만 병합한다. 승인 철회 전에 찍힌 초록 검사는 근거가 되지 않는다.
-  - 재평가는 둘 중 하나로 한다: (a) base 브랜치의 게이트 워크플로를 정확한 head SHA에서 다시 실행해 성공을 확인한다, (b) base 브랜치(master)에서 가져온 신뢰된 평가기를 실행한다.
+  - 재평가는 둘 중 하나로 한다: (a) base 브랜치의 게이트 워크플로를 정확한 head SHA에서 다시 실행해 성공을 확인한다, (b) base 브랜치(dev 통합, 승격 PR은 main)에서 가져온 신뢰된 평가기를 실행한다.
   - (b)의 병합 직전 명령(master 체크아웃에서 실행, PR head 코드는 실행하지 않는다. GitHub 읽기 API만 호출한다): `GITHUB_TOKEN="$(gh auth token)" GITHUB_REPOSITORY=ranikun-labs/oh-my-ai PR_NUMBER=<번호> RULES_OWNER_LOGINS=<Owner 로그인> node scripts/ci/check-rules-snapshot-approval.mjs`
 - shared instruction은 특정 GitHub 계정, 계정 전환 스크립트, 개인 push guard를 전제하지 않는다.
 - 개인별 GitHub 계정 정책, 커밋 자동화, push guard는 `profiles/local/` 또는 레포 밖 private script로 분리한다.
