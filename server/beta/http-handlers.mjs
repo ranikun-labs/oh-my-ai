@@ -6,10 +6,10 @@
 // 경계:
 //   - operator.mjs(Owner 작업)를 import하지 않는다(정적 테스트로 고정).
 //   - 응답 본문은 public-response.mjs 변환만 쓴다.
-//   - 초대 토큰: GET은 쿼리, POST(accept)는 JSON 본문에서만 받는다. 로그·오류 메시지에 넣지 않는다.
+//   - 초대 토큰: 확인(POST /beta/invite)과 수락(POST /beta/invite/accept) 모두 JSON 본문으로만 받는다. URL 쿼리·경로에는 받지 않는다. 로그·오류 메시지에 넣지 않는다.
 //   - 가입 티켓은 HttpOnly; Secure; SameSite=Lax 쿠키로만 내려 보내고 본문에는 넣지 않는다.
 //   - 같은 이름의 쿠키가 둘 이상 오면 거부한다.
-//   - POST는 허용 Origin 밖이면 403이다(CSRF 대응). 스위치가 OFF이면 모든 핸들러가 404이고 저장소를 호출하지 않는다.
+//   - POST는 허용 Origin 밖이면 403이다(CSRF 대응). 확인·신청·수락 모두 POST다. 스위치가 OFF이면 모든 핸들러가 404이고 저장소를 호출하지 않는다.
 //   - 오류 응답 본문은 하나의 일반 문구로 통일한다. 내부 사유를 노출하지 않는다.
 //
 // 기능별 IAM·Lambda 연결·Function URL 설정은 후속 PR의 몫이다.
@@ -120,11 +120,19 @@ export function createBetaHttpHandlers({ stores, flags, allowedOrigins = [], max
     }
   }
 
-  /** GET /beta/invite?token=… 확인. 상태를 바꾸지 않는다. 응답은 유효/무효 둘뿐이다. 토큰은 로그·오류에 넣지 않는다. */
+  /**
+   * POST /beta/invite 확인. 토큰은 JSON 본문 {token}으로만 받는다. 쿼리의 token은 읽지 않고 400이다.
+   * 상태를 바꾸지 않는다. 응답은 유효/무효 둘뿐이다. 토큰은 로그·오류 응답에 넣지 않는다.
+   */
   async function handleInspect(event) {
     if (!enabled()) return genericError(404);
-    if (methodOf(event) !== "GET") return genericError(405);
-    const token = event?.queryStringParameters?.token;
+    if (methodOf(event) !== "POST") return genericError(405);
+    if (!originAllowed(event, origins)) return genericError(403);
+    const query = event?.queryStringParameters;
+    if (query && Object.prototype.hasOwnProperty.call(query, "token")) return genericError(400);
+    const parsed = parseJsonBody(event, maxBodyBytes);
+    if (!parsed.ok) return genericError(parsed.status);
+    const token = parsed.value.token;
     try {
       const result = typeof token === "string"
         ? await inviteStore.inspectInvite({ token })

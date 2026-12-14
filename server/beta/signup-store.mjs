@@ -4,15 +4,17 @@
 //
 // 원칙:
 //   - 이미 소비된 초대 토큰은 재발급하거나 되살리지 않는다.
-//   - 가입 판정·완료는 가입 티켓(현재 세대, 만료 전)으로만 시작한다. 티켓은 초대 토큰과 별개의 랜덤 값이고 저장은 해시만 한다.
-//   - 계정은 이메일 일치로 결합하지 않는다. Identity 포트가 신청 ID에 연결해 준 계정만 결합한다.
+//   - 정상 완료는 가입 티켓(현재 세대, 만료 전)과 Identity 확정 상태("completed")와 계정 ID가 모두 있을 때만 한다.
+//   - 부분 실패 복구는 Identity가 "completed"(계정 생성 확정)를 보여줄 때만 한다. 만료와 무관하게 상태만 signed_up으로 정리한다.
+//     새 계정·권한은 추가하지 않는다. 확정 증거가 없으면 거부한다.
+//   - 계정은 이메일 일치로 결합하지 않는다. 신청 ID 기준으로만 결합한다.
 //   - 소유 증명: 유효한 가입 티켓 해시 + Identity가 돌려준 accountId. applicationId만으로는 아무 것도 되지 않는다(common.mjs 주석과 테스트로 고정).
-//   - Identity 조회가 실패하면 fail-closed: 상태를 바꾸지 않는다.
+//   - Identity 조회가 실패하거나 상태가 확정이 아니면 fail-closed: 상태를 바꾸지 않는다.
 //
 // 상태 순서: consumed(초대 토큰 소비) → signup_pending(가입 티켓) → signed_up(계정 연결 기록). 앞으로만 간다.
 //
 // 기능별 IAM 분리는 인프라 PR의 몫이다. 이 모듈은 주입받은 DynamoDB 클라이언트와 identityPort만 쓴다.
-import { SIGNUP_STATE, createTable, lookupAccount, markSignedUp, nowSeconds, signupTicketPk } from "./common.mjs";
+import { SIGNUP_STATE, createTable, lookupAccount, lookupSignupState, markSignedUp, nowSeconds, signupTicketPk } from "./common.mjs";
 import { hashInviteToken, isWellFormedInviteToken } from "./invite-token.mjs";
 
 export function createSignupStore({ client, commands, tableName, identityPort, now = nowSeconds }) {
@@ -31,13 +33,13 @@ export function createSignupStore({ client, commands, tableName, identityPort, n
   }
 
   /**
-   * 복구 판정(사용자 진입 시). identityPort로 계정 존재를 먼저 본다.
+   * 복구 판정(사용자 진입 시). Identity 확정 상태를 먼저 본다.
    * 반환 action:
-   *   - login: 계정이 이미 연결됨(signed_up으로 정리). 기존 로그인으로 안내한다.
-   *   - resume_signup: 계정 없음, 가입 티켓 유효. 같은 티켓으로 가입을 이어 간다.
-   *   - owner_recovery_required: 계정 없음, 가입 티켓 만료. 자동 발급하지 않는다(Owner 복구 대상).
+   *   - login: Identity가 계정 생성을 확정(completed)했고, 신청 상태를 signed_up으로 정리했다(만료와 무관).
+   *   - resume_signup: 확정 계정 없음(none), 가입 티켓 유효. 같은 티켓으로 가입을 이어 간다.
+   *   - owner_recovery_required: 확정 계정 없음(none), 가입 티켓 만료. 자동 발급하지 않는다(Owner 복구 대상).
    *   - invalid: 티켓이 유효하지 않음. 상태를 바꾸지 않는다.
-   *   - unavailable: Identity 조회 실패. 상태를 바꾸지 않는다(fail-closed).
+   *   - unavailable: Identity 조회 실패, 진행 중(in_progress), 알 수 없음(unknown), 증거 부족. 상태를 바꾸지 않는다(fail-closed).
    */
   async function resolveSignupState({ ticket }) {
     const r = await resolveTicket(ticket);
@@ -46,16 +48,25 @@ export function createSignupStore({ client, commands, tableName, identityPort, n
     if (app.signupState === SIGNUP_STATE.SIGNED_UP) return { action: "login" };
     if (app.signupState !== SIGNUP_STATE.PENDING) return { action: "invalid", reason: "not_pending" };
 
-    let accountId;
+    let state;
     try {
-      accountId = await lookupAccount(identityPort, app.applicationId);
+      state = await lookupSignupState(identityPort, app.applicationId);
     } catch {
       return { action: "unavailable" };
     }
-    if (accountId) {
-      const marked = await markSignedUp(table, app, accountId, now);
+    if (state === "completed") {
+      // 부분 실패 복구: 확정 증거가 있을 때만 계정 ID를 받아 상태만 정리한다. 만료 검사는 하지 않는다.
+      let accountId;
+      try {
+        accountId = await lookupAccount(identityPort, app.applicationId);
+      } catch {
+        return { action: "unavailable" };
+      }
+      if (!accountId) return { action: "unavailable", reason: "evidence_missing" };
+      const marked = await markSignedUp(table, app, accountId, now, { requireLiveTicket: false });
       return marked.signedUp ? { action: "login" } : { action: "unavailable", reason: "state_changed" };
     }
+    if (state !== "none") return { action: "unavailable", reason: state };
     // 조회 뒤 시각을 다시 본다(조회 중 만료 경계를 넘었을 수 있다).
     return now() < app.signupTicketExpiresAt
       ? { action: "resume_signup", expiresAt: app.signupTicketExpiresAt }
@@ -63,9 +74,9 @@ export function createSignupStore({ client, commands, tableName, identityPort, n
   }
 
   /**
-   * 가입 완료 표시. 유효한 티켓이 있고 Identity가 신청 ID에 연결해 준 계정이 있을 때만 signed_up으로 바꾼다.
+   * 정상 가입 완료. 유효한 티켓, Identity 확정 상태 "completed", 계정 ID가 모두 있을 때만 signed_up으로 바꾼다.
+   * 쓰기 조건에 "티켓 만료 > 쓰는 순간 시각"을 넣어, 만료 경계와 경합해도 만료 뒤에는 쓰지 않는다.
    * 같은 완료 요청이 여러 번 와도 전이는 한 번이다(두 번째부터 changed: false).
-   * 만료 경계: 조회 뒤 시각을 다시 확인해, 만료 이후에 쓰는 일이 없도록 한다.
    */
   async function completeSignup({ ticket }) {
     const r = await resolveTicket(ticket);
@@ -75,19 +86,22 @@ export function createSignupStore({ client, commands, tableName, identityPort, n
     if (app.signupState !== SIGNUP_STATE.PENDING) return { ok: false, reason: "not_pending" };
     if (!(now() < app.signupTicketExpiresAt)) return { ok: false, reason: "ticket_expired" };
 
+    let state;
     let accountId;
     try {
-      accountId = await lookupAccount(identityPort, app.applicationId);
+      state = await lookupSignupState(identityPort, app.applicationId);
+      if (state === "completed") accountId = await lookupAccount(identityPort, app.applicationId);
     } catch {
       return { ok: false, reason: "identity_unavailable" };
     }
+    if (state !== "completed") return { ok: false, reason: state === "none" ? "account_not_found" : `identity_${state}` };
     if (!accountId) return { ok: false, reason: "account_not_found" };
     if (!(now() < app.signupTicketExpiresAt)) return { ok: false, reason: "ticket_expired" };
 
-    const marked = await markSignedUp(table, app, accountId, now);
+    const marked = await markSignedUp(table, app, accountId, now, { requireLiveTicket: true });
     if (marked.changed) return { ok: true, changed: true, status: SIGNUP_STATE.SIGNED_UP };
     if (marked.signedUp) return { ok: true, changed: false, status: SIGNUP_STATE.SIGNED_UP };
-    return { ok: false, reason: "state_changed" };
+    return { ok: false, reason: now() < app.signupTicketExpiresAt ? "state_changed" : "ticket_expired" };
   }
 
   return { resolveSignupState, completeSignup };
