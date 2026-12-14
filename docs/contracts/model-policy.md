@@ -166,6 +166,7 @@ This is the only exception to "no implicit fallback", and it is not implemented 
 
 - The resolver and `selectDefault` are unchanged. A request for the escalated tier still goes through `resolveModelSelection` in full.
 - No registration means no escalation (fail-closed). The `escalation` key is not yet accepted by `validateModelPolicy`, so a policy that adds it fails with `POLICY_INVALID`. The registration format is pending a separate change.
+- In this change the playbook decision is only a candidate (`ESCALATION_CANDIDATE`, `escalation_allowed: false`). Permission needs four verified facts (registration, one step higher, unused task budget, predecessor stopped or handed off) and a trusted registration verifier; the verifier does not exist yet, so no runtime can escalate.
 - Requested and effective settings stay separate. Unobserved values are `UNKNOWN`.
 
 ### Evaluation reference

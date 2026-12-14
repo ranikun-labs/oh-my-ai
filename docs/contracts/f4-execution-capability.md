@@ -145,6 +145,8 @@ claimed, dispatched, or unknown boundary stops with `RETRY_BOUNDARY_UNSAFE`.
 This keeps a changed tree or environment from authorizing a second action after
 Claim or an ambiguous Runtime result.
 
+RPL-262: for a repeated code failure (same `task_id` and `failure_fingerprint`), `decideRetry` takes `escalation_history` (per-task usage, `event: "escalated"` with `attempt_id`). It returns `ESCALATION_CANDIDATE` (CRITICAL, `escalation_allowed: false`). Missing, malformed or conflicting history returns `ESCALATION_HISTORY_UNVERIFIED`; missing `task_id` or `attempt_id` returns `ESCALATION_IDENTITY_MISSING`; a Writer failure after a used escalation returns `LANE_BLOCKED`. Escalation is never allowed until the registration format and a trusted verifier exist (`escalationPermission`).
+
 `decideRetry` is intentionally not called by
 `createPendingHandoffManualResumeRuntimeComposition`. The composition handles
 one explicit action request and makes at most one `resolveAndResume` call per

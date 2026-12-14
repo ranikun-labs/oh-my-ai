@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import assert from "node:assert/strict";
+import * as f4Lib from "./lib/f4-execution-capability.mjs";
 import {
   EXECUTION_CAPABILITIES,
   MAX_FUTURE_CLOCK_SKEW_MS,
@@ -616,8 +617,8 @@ const codeRetryLimit = decideRetry({
   previous_failures: [codeFailure],
 });
 assert.equal(codeRetryLimit.retry_allowed, false);
-// RPL-262: 2회 동일 지문은 더 이상 단순 중단이 아니라 승격 1회 판정이다.
-assert.equal(codeRetryLimit.code, "ESCALATE_ONCE");
+// RPL-262: 2회 동일 지문은 승격 후보 판정이며, 식별자(task_id·attempt_id)가 없으면 승격 없이 중단한다.
+assert.equal(codeRetryLimit.code, "ESCALATION_HISTORY_UNVERIFIED");
 pass("FX-F4-FAIL-FAST-CODE", "코드 실패와 환경 차단을 분리하고 변경 tree에서만 1회 재평가");
 
 const retryAfterClaim = decideRetry({
@@ -769,12 +770,32 @@ assert.equal(badTask.code, "PREFLIGHT_INVALID");
 assert.equal(badTask.dispatch_status, "NOT_RUN");
 pass("FX-F4-INVALID-TASK", "잘못된 capability 선언은 실행 경로 없이 차단");
 
-// RPL-262: 같은 code 지문 2회 실패 → 사전 등록 1단계 승격 1회, 승격 후 재실패 → 해당 Lane만 차단.
+// RPL-262 (PR #451 FIX): 같은 code 지문 2회 실패는 CRITICAL 승격 "후보"일 뿐이다.
+// 승격 허용(escalation_allowed)은 등록·상위 1단계·작업당 미사용·인계 증거가 모두 확인될 때만 참이며,
+// 등록 형식이 미구현인 이번 PR에서는 항상 false다. 각 MAJOR는 개별 check로 감싸 수정 전 FAIL을 개별 확인한다.
+const FAILED = [];
+function check(id, label, fn) {
+  try {
+    fn();
+    pass(id, label);
+  } catch (error) {
+    FAILED.push(id);
+    process.stdout.write("FAILED: " + id + " " + label + " :: " + String(error.message).split("\n")[0] + "\n");
+  }
+}
+
 const ESC_TREE_A = "a".repeat(40);
 const ESC_TREE_B = "b".repeat(40);
 const ESC_TREE_C = "c".repeat(40);
+const ESC_TREE_D = "d".repeat(40);
+const ESC_TREE_E = "e".repeat(40);
 const ESC_FP = "test-failure:escalation-1";
+const ESC_FP_B = "test-failure:other-cause";
+const TASK_A = "TASK-RPL262-A";
+const TASK_B = "TASK-RPL262-B";
+const VERIFIED_EMPTY_HISTORY = [];
 const escCode = (attempt_id, extra = {}) => ({
+  task_id: TASK_A,
   attempt_id,
   class: "code",
   failure_fingerprint: ESC_FP,
@@ -783,126 +804,338 @@ const escCode = (attempt_id, extra = {}) => ({
 });
 const escFirst = escCode("attempt-1");
 const escSecond = escCode("attempt-2", { tree_sha: ESC_TREE_B });
+const escalatedUsage = (attempt_id, task_id = TASK_A) => ({ task_id, event: "escalated", attempt_id });
 
-const escalateOnce = decideRetry({
-  attempt_boundary: NO_CLAIM_NO_DISPATCH,
-  failure: escSecond,
-  candidate: { tree_sha: ESC_TREE_B },
-  previous_failures: [escFirst],
+check("FX-F4-RPL262-M01-CANDIDATE-NOT-PERMITTED", "같은 지문 2회는 CRITICAL 승격 후보일 뿐 승격 허용이 아님", () => {
+  const result = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: escSecond,
+    candidate: { tree_sha: ESC_TREE_B },
+    previous_failures: [escFirst],
+    escalation_history: VERIFIED_EMPTY_HISTORY,
+  });
+  assert.equal(result.code, "ESCALATION_CANDIDATE");
+  assert.equal(result.status, "CANDIDATE");
+  assert.equal(result.execution_state, "CRITICAL");
+  assert.equal(result.escalation, "candidate");
+  assert.equal(result.escalation_allowed, false);
+  assert.equal(result.retry_allowed, false);
+  assert.equal(result.attempt_settings.requested, "UNKNOWN");
+  assert.equal(result.attempt_settings.effective, "UNKNOWN");
 });
-assert.equal(escalateOnce.status, "ESCALATE");
-assert.equal(escalateOnce.code, "ESCALATE_ONCE");
-assert.equal(escalateOnce.execution_state, "CRITICAL");
-assert.equal(escalateOnce.escalation, "escalate_once");
-assert.equal(escalateOnce.escalation_allowed, true);
-assert.equal(escalateOnce.retry_allowed, false);
-pass("FX-F4-REPEAT-CODE-ESCALATE-ONCE", "같은 code 지문 2회 실패는 CRITICAL과 승격 1회만 허용");
 
-const newFindingNotCounted = decideRetry({
-  attempt_boundary: NO_CLAIM_NO_DISPATCH,
-  failure: escCode("attempt-3", { failure_fingerprint: "test-failure:other-defect", tree_sha: ESC_TREE_B }),
-  candidate: { tree_sha: ESC_TREE_C },
-  previous_failures: [escFirst],
+check("FX-F4-RPL262-M01-EVIDENCE-CONJUNCTION", "승격 허용은 4개 증거가 모두 참이고 등록 검증자가 있을 때만 true", () => {
+  assert.equal(typeof f4Lib.escalationPermission, "function", "escalationPermission must be exported");
+  const all = {
+    registered: true,
+    one_step_higher: true,
+    unused_for_task: true,
+    predecessor_stopped_or_handed_off: true,
+  };
+  const verifyRegistration = () => true;
+  assert.equal(f4Lib.escalationPermission(all, verifyRegistration), true);
+  for (const key of Object.keys(all)) {
+    assert.equal(f4Lib.escalationPermission({ ...all, [key]: false }, verifyRegistration), false, key + " false");
+    assert.equal(f4Lib.escalationPermission({ ...all, [key]: undefined }, verifyRegistration), false, key + " missing");
+  }
+  assert.equal(f4Lib.escalationPermission(all, undefined), false, "unimplemented registration format is false");
+  assert.equal(f4Lib.escalationPermission(all, () => { throw new Error("boom"); }), false);
 });
-assert.equal(newFindingNotCounted.code, "CODE_CHANGED");
-assert.equal(newFindingNotCounted.escalation, "none");
-assert.equal(newFindingNotCounted.escalation_allowed, false);
-pass("FX-F4-REPEAT-NEW-FINDING-NOT-COUNTED", "다른 지문의 새 결함은 반복 실패로 집계하지 않음");
 
-const retransmitted = decideRetry({
-  attempt_boundary: NO_CLAIM_NO_DISPATCH,
-  failure: escFirst,
-  candidate: { tree_sha: ESC_TREE_B },
-  previous_failures: [escFirst],
+check("FX-F4-RPL262-M01-NEVER-ALLOWED-IN-DECISIONS", "decideRetry 판정은 어떤 입력에서도 escalation_allowed를 true로 만들지 않음", () => {
+  const inputs = [
+    { failure: escSecond, previous_failures: [escFirst], escalation_history: VERIFIED_EMPTY_HISTORY },
+    { failure: escCode("attempt-7"), previous_failures: [escFirst, escSecond], escalation_history: [escalatedUsage("attempt-3")] },
+    { failure: escCode("attempt-8", { task_id: TASK_B }), previous_failures: [escFirst], escalation_history: VERIFIED_EMPTY_HISTORY },
+  ];
+  for (const input of inputs) {
+    const result = decideRetry({
+      attempt_boundary: NO_CLAIM_NO_DISPATCH,
+      candidate: { tree_sha: ESC_TREE_E },
+      ...input,
+    });
+    assert.equal(result.escalation_allowed, false, result.code);
+    if (result.review_gate !== undefined) assert.equal(result.review_gate, "UNCHANGED");
+  }
 });
-assert.equal(retransmitted.escalation, "none", "re-sent identical attempt must count once");
-assert.equal(retransmitted.escalation_allowed, false);
-pass("FX-F4-REPEAT-RESEND-COUNTED-ONCE", "동일 attempt 재전송은 1회로 집계해 중복 승격하지 않음");
 
-const permissionRetryLimit = decideRetry({
-  attempt_boundary: NO_CLAIM_NO_DISPATCH,
-  failure: {
-    attempt_id: "attempt-p2",
-    class: "environment",
-    failure_fingerprint: "permission-denied:repo-write",
-    environment_fingerprint: "env-b",
-  },
-  candidate: { environment_fingerprint: "env-c" },
-  previous_failures: [{
-    attempt_id: "attempt-p1",
-    class: "environment",
-    failure_fingerprint: "permission-denied:repo-write",
-    environment_fingerprint: "env-a",
-  }],
+check("FX-F4-RPL262-M02-ESCALATED-WRITER-FAILS-LANE-BLOCKED", "승격 Writer가 다시 실패하면 지문과 무관하게 해당 Lane만 BLOCKED", () => {
+  const result = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: escCode("attempt-3", { failure_fingerprint: ESC_FP_B, tree_sha: ESC_TREE_C, effective_settings: "observed-tier" }),
+    candidate: { tree_sha: ESC_TREE_D },
+    previous_failures: [escFirst, escSecond],
+    escalation_history: [escalatedUsage("attempt-3")],
+  });
+  assert.equal(result.status, "STOP");
+  assert.equal(result.code, "LANE_BLOCKED");
+  assert.equal(result.escalation, "lane_blocked");
+  assert.equal(result.scope, "lane");
+  assert.equal(result.retry_allowed, false);
+  assert.equal(result.escalation_allowed, false);
+  assert.equal(result.execution_state, "CRITICAL");
+  assert.equal(result.attempt_settings.requested, "UNKNOWN");
+  assert.equal(result.attempt_settings.effective, "observed-tier");
 });
-assert.equal(permissionRetryLimit.status, "STOP");
-assert.equal(permissionRetryLimit.escalation, "none");
-assert.equal(permissionRetryLimit.escalation_allowed, false);
-pass("FX-F4-REPEAT-PERMISSION-NO-ESCALATION", "권한·환경 거부는 승격 없이 기존 STOP");
 
-const backToDefault = decideRetry({
-  attempt_boundary: NO_CLAIM_NO_DISPATCH,
-  failure: escCode("attempt-4", { failure_fingerprint: "test-failure:next-defect", tree_sha: ESC_TREE_C }),
-  candidate: { tree_sha: "d".repeat(40) },
-  previous_failures: [
-    escFirst,
-    { ...escCode("attempt-3", { tree_sha: ESC_TREE_B }), escalated: true },
-  ],
+check("FX-F4-RPL262-M02-FINGERPRINT-CHANGE-KEEPS-USAGE", "지문이 바뀌어도 작업당 승격 사용 이력이 유지되어 두 번째 승격이 없음", () => {
+  const history = [escalatedUsage("attempt-3")];
+  const firstNewFinding = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: escCode("attempt-4", { failure_fingerprint: ESC_FP_B, tree_sha: ESC_TREE_C }),
+    candidate: { tree_sha: ESC_TREE_D },
+    previous_failures: [],
+    escalation_history: history,
+  });
+  assert.equal(firstNewFinding.retry_allowed, true, "one bounded default re-evaluation is still allowed");
+  assert.equal(firstNewFinding.escalation_allowed, false);
+  const secondNewFinding = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: escCode("attempt-5", { failure_fingerprint: ESC_FP_B, tree_sha: ESC_TREE_D }),
+    candidate: { tree_sha: ESC_TREE_E },
+    previous_failures: [escCode("attempt-4", { failure_fingerprint: ESC_FP_B, tree_sha: ESC_TREE_C })],
+    escalation_history: history,
+  });
+  assert.equal(secondNewFinding.code, "LANE_BLOCKED");
+  assert.equal(secondNewFinding.escalation_allowed, false);
 });
-assert.equal(backToDefault.escalation, "none");
-assert.equal(backToDefault.escalation_allowed, false);
-assert.equal(backToDefault.retry_allowed, true);
-pass("FX-F4-REPEAT-BACK-TO-DEFAULT", "승격 성공 후 새 지문 실패는 기본 모델 경로로 복귀");
 
-const laneBlocked = decideRetry({
-  attempt_boundary: NO_CLAIM_NO_DISPATCH,
-  failure: escCode("attempt-3", { escalated: true, tree_sha: ESC_TREE_C, effective_settings: "observed-tier" }),
-  candidate: { tree_sha: "d".repeat(40) },
-  previous_failures: [escFirst, escSecond],
+check("FX-F4-RPL262-M02-MISSING-HISTORY-NO-ESCALATION", "승격 이력이 없으면(누락) 승격 후보도 만들지 않고 중단", () => {
+  const result = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: escSecond,
+    candidate: { tree_sha: ESC_TREE_B },
+    previous_failures: [escFirst],
+  });
+  assert.equal(result.code, "ESCALATION_HISTORY_UNVERIFIED");
+  assert.equal(result.retry_allowed, false);
+  assert.equal(result.escalation_allowed, false);
 });
-assert.equal(laneBlocked.status, "STOP");
-assert.equal(laneBlocked.code, "LANE_BLOCKED");
-assert.equal(laneBlocked.escalation, "lane_blocked");
-assert.equal(laneBlocked.scope, "lane");
-assert.equal(laneBlocked.retry_allowed, false);
-assert.equal(laneBlocked.execution_state, "CRITICAL");
-pass("FX-F4-REPEAT-ESCALATION-FAILED-LANE-ONLY", "승격 후 재실패는 해당 Lane만 BLOCKED");
 
-const historyWithEscalation = [escFirst, { ...escSecond, escalated: false, requested_settings: "tier-default" }];
-const decisionBeforeResume = decideRetry({
-  attempt_boundary: NO_CLAIM_NO_DISPATCH,
-  failure: escCode("attempt-3", { escalated: true, tree_sha: ESC_TREE_C }),
-  candidate: { tree_sha: "d".repeat(40) },
-  previous_failures: historyWithEscalation,
+check("FX-F4-RPL262-M02-CONFLICTING-HISTORY-NO-ESCALATION", "충돌·형식 오류 이력은 추가 승격 금지", () => {
+  const conflicting = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: escSecond,
+    candidate: { tree_sha: ESC_TREE_B },
+    previous_failures: [escFirst],
+    escalation_history: [escalatedUsage("attempt-3"), escalatedUsage("attempt-9")],
+  });
+  assert.equal(conflicting.code, "ESCALATION_HISTORY_UNVERIFIED");
+  assert.equal(conflicting.escalation_allowed, false);
+  const malformed = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: escSecond,
+    candidate: { tree_sha: ESC_TREE_B },
+    previous_failures: [escFirst],
+    escalation_history: [{ event: "escalated", attempt_id: "attempt-3" }],
+  });
+  assert.equal(malformed.code, "ESCALATION_HISTORY_UNVERIFIED");
+  assert.equal(malformed.escalation_allowed, false);
 });
-const decisionAfterResume = decideRetry({
-  attempt_boundary: NO_CLAIM_NO_DISPATCH,
-  failure: escCode("attempt-3", { escalated: true, tree_sha: ESC_TREE_C }),
-  candidate: { tree_sha: "d".repeat(40) },
-  previous_failures: JSON.parse(JSON.stringify(historyWithEscalation)),
-});
-assert.deepEqual(decisionAfterResume, decisionBeforeResume);
-assert.equal(decisionBeforeResume.code, "LANE_BLOCKED");
-const droppedHistory = decideRetry({
-  attempt_boundary: NO_CLAIM_NO_DISPATCH,
-  failure: escCode("attempt-3", { escalated: true, tree_sha: ESC_TREE_C }),
-  candidate: { tree_sha: "d".repeat(40) },
-});
-assert.notEqual(droppedHistory.code, "LANE_BLOCKED", "history must be what drives the lane block");
-pass("FX-F4-REPEAT-RESUME-HISTORY", "Resume 후에도 실패 이력으로 같은 판정을 재현");
 
-assert.equal(escalateOnce.attempt_settings.requested, "escalation-registered-tier");
-assert.equal(escalateOnce.attempt_settings.effective, "UNKNOWN");
-assert.equal(laneBlocked.attempt_settings.requested, "UNKNOWN");
-assert.equal(laneBlocked.attempt_settings.effective, "observed-tier");
-pass("FX-F4-REPEAT-REQUESTED-VS-EFFECTIVE", "요청 설정과 실제 적용 설정을 분리하고 관측 불가는 UNKNOWN");
+check("FX-F4-RPL262-M02-RESUME-PRESERVES-USAGE", "Resume 후에도 소진 이력으로 같은 판정을 재현하고 이력 누락 시 승격 금지", () => {
+  const history = [escalatedUsage("attempt-3")];
+  const failure = escCode("attempt-3", { tree_sha: ESC_TREE_C });
+  const before = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure,
+    candidate: { tree_sha: ESC_TREE_D },
+    previous_failures: [escFirst, escSecond],
+    escalation_history: history,
+  });
+  const after = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: JSON.parse(JSON.stringify(failure)),
+    candidate: { tree_sha: ESC_TREE_D },
+    previous_failures: JSON.parse(JSON.stringify([escFirst, escSecond])),
+    escalation_history: JSON.parse(JSON.stringify(history)),
+  });
+  assert.deepEqual(after, before);
+  assert.equal(before.code, "LANE_BLOCKED");
+  const dropped = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure,
+    candidate: { tree_sha: ESC_TREE_D },
+    previous_failures: [escFirst, escSecond],
+  });
+  assert.equal(dropped.code, "ESCALATION_HISTORY_UNVERIFIED", "dropped history must fail closed");
+  assert.equal(dropped.escalation_allowed, false);
+});
 
-for (const item of [escalateOnce, laneBlocked]) {
-  assert.equal(item.review_gate, "UNCHANGED");
-  assert.equal(item.owner_gate, "UNCHANGED");
-  assert.equal(item.merge_authorized, undefined);
+check("FX-F4-RPL262-M02-RESEND-OF-TRIGGER-NOT-NEW-ESCALATION", "승격 후 같은 요청 재전송은 새 승격 후보를 만들지 않음", () => {
+  const result = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: escSecond,
+    candidate: { tree_sha: ESC_TREE_B },
+    previous_failures: [escFirst],
+    escalation_history: [escalatedUsage("attempt-3")],
+  });
+  assert.notEqual(result.code, "ESCALATION_CANDIDATE");
+  assert.equal(result.code, "LANE_BLOCKED");
+  assert.equal(result.escalation_allowed, false);
+});
+
+check("FX-F4-RPL262-M02-OTHER-TASK-USAGE-DOES-NOT-LEAK", "다른 작업의 승격 이력은 이 작업의 승격 사용으로 보지 않음", () => {
+  const result = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: escSecond,
+    candidate: { tree_sha: ESC_TREE_B },
+    previous_failures: [escFirst],
+    escalation_history: [escalatedUsage("attempt-3", TASK_B)],
+  });
+  assert.equal(result.code, "ESCALATION_CANDIDATE");
+  assert.equal(result.escalation_allowed, false);
+});
+
+check("FX-F4-RPL262-M03-OTHER-TASK-NOT-SUMMED", "다른 작업의 같은 지문은 합산하지 않음", () => {
+  const result = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: escCode("attempt-9", { task_id: TASK_B, tree_sha: ESC_TREE_B }),
+    candidate: { tree_sha: ESC_TREE_C },
+    previous_failures: [escFirst],
+    escalation_history: VERIFIED_EMPTY_HISTORY,
+  });
+  assert.equal(result.code, "CODE_CHANGED");
+  assert.equal(result.retry_allowed, true);
+  assert.equal(result.escalation_allowed, false);
+});
+
+check("FX-F4-RPL262-M03-IDENTITY-MISSING-NO-ESCALATION", "attempt 또는 task 식별자가 없으면 승격 금지", () => {
+  const { attempt_id: _a, ...noAttempt } = escSecond;
+  const failureNoAttempt = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: noAttempt,
+    candidate: { tree_sha: ESC_TREE_B },
+    previous_failures: [escFirst],
+    escalation_history: VERIFIED_EMPTY_HISTORY,
+  });
+  assert.equal(failureNoAttempt.code, "ESCALATION_IDENTITY_MISSING");
+  assert.equal(failureNoAttempt.escalation_allowed, false);
+  const { task_id: _t, ...noTask } = escSecond;
+  const failureNoTask = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: noTask,
+    candidate: { tree_sha: ESC_TREE_B },
+    previous_failures: [escFirst],
+    escalation_history: VERIFIED_EMPTY_HISTORY,
+  });
+  assert.equal(failureNoTask.code, "ESCALATION_IDENTITY_MISSING");
+  assert.equal(failureNoTask.escalation_allowed, false);
+  const priorNoAttempt = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: escSecond,
+    candidate: { tree_sha: ESC_TREE_B },
+    previous_failures: [{ ...escFirst, attempt_id: undefined }],
+    escalation_history: VERIFIED_EMPTY_HISTORY,
+  });
+  assert.equal(priorNoAttempt.code, "ESCALATION_IDENTITY_MISSING");
+  assert.equal(priorNoAttempt.escalation_allowed, false);
+});
+
+check("FX-F4-RPL262-M03-RESEND-COUNTED-ONCE", "같은 attempt 재전송은 1회로 집계해 승격하지 않음", () => {
+  const result = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: escFirst,
+    candidate: { tree_sha: ESC_TREE_B },
+    previous_failures: [escFirst],
+    escalation_history: VERIFIED_EMPTY_HISTORY,
+  });
+  assert.equal(result.code, "CODE_CHANGED");
+  assert.equal(result.escalation_allowed, false);
+});
+
+check("FX-F4-RPL262-M03-NON-REPEAT-KINDS-NOT-COUNTED", "재전송·중복 검수·새 결함·CI 대기·권한·Owner Gate·Runtime 미지원은 반복 실패로 세지 않음", () => {
+  const kinds = [
+    "resend",
+    "duplicate_review",
+    "new_defect",
+    "ci_wait",
+    "permission_denied",
+    "owner_gate",
+    "runtime_unsupported",
+  ];
+  for (const kind of kinds) {
+    const priorKind = decideRetry({
+      attempt_boundary: NO_CLAIM_NO_DISPATCH,
+      failure: escSecond,
+      candidate: { tree_sha: ESC_TREE_C },
+      previous_failures: [{ ...escFirst, kind }],
+      escalation_history: VERIFIED_EMPTY_HISTORY,
+    });
+    assert.equal(priorKind.code, "CODE_CHANGED", "prior kind " + kind);
+    assert.equal(priorKind.escalation_allowed, false, "prior kind " + kind);
+    const currentKind = decideRetry({
+      attempt_boundary: NO_CLAIM_NO_DISPATCH,
+      failure: { ...escSecond, kind },
+      candidate: { tree_sha: ESC_TREE_C },
+      previous_failures: [escFirst],
+      escalation_history: VERIFIED_EMPTY_HISTORY,
+    });
+    assert.notEqual(currentKind.code, "ESCALATION_CANDIDATE", "current kind " + kind);
+    assert.equal(currentKind.escalation_allowed, false, "current kind " + kind);
+  }
+});
+
+check("FX-F4-RPL262-REPEAT-NEW-FINDING-NOT-COUNTED", "다른 지문의 새 결함은 반복 실패로 집계하지 않음", () => {
+  const result = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: escCode("attempt-3", { failure_fingerprint: ESC_FP_B, tree_sha: ESC_TREE_B }),
+    candidate: { tree_sha: ESC_TREE_C },
+    previous_failures: [escFirst],
+    escalation_history: VERIFIED_EMPTY_HISTORY,
+  });
+  assert.equal(result.code, "CODE_CHANGED");
+  assert.equal(result.escalation, "none");
+  assert.equal(result.escalation_allowed, false);
+});
+
+check("FX-F4-RPL262-REPEAT-PERMISSION-NO-ESCALATION", "권한·환경 거부는 승격 없이 기존 STOP", () => {
+  const result = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: {
+      attempt_id: "attempt-p2",
+      class: "environment",
+      failure_fingerprint: "permission-denied:repo-write",
+      environment_fingerprint: "env-b",
+    },
+    candidate: { environment_fingerprint: "env-c" },
+    previous_failures: [{
+      attempt_id: "attempt-p1",
+      class: "environment",
+      failure_fingerprint: "permission-denied:repo-write",
+      environment_fingerprint: "env-a",
+    }],
+  });
+  assert.equal(result.status, "STOP");
+  assert.equal(result.escalation, "none");
+  assert.equal(result.escalation_allowed, false);
+});
+
+check("FX-F4-RPL262-REPEAT-CANDIDATE-REVIEW-OWNER-GATE", "승격 후보·차단 판정이 독립 검수와 Owner Gate를 바꾸지 않음", () => {
+  const candidate = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: escSecond,
+    candidate: { tree_sha: ESC_TREE_B },
+    previous_failures: [escFirst],
+    escalation_history: VERIFIED_EMPTY_HISTORY,
+  });
+  const blocked = decideRetry({
+    attempt_boundary: NO_CLAIM_NO_DISPATCH,
+    failure: escCode("attempt-3", { tree_sha: ESC_TREE_C }),
+    candidate: { tree_sha: ESC_TREE_D },
+    previous_failures: [escFirst, escSecond],
+    escalation_history: [escalatedUsage("attempt-3")],
+  });
+  for (const item of [candidate, blocked]) {
+    assert.equal(item.review_gate, "UNCHANGED");
+    assert.equal(item.owner_gate, "UNCHANGED");
+    assert.equal(item.merge_authorized, undefined);
+  }
+  assert.equal(candidate.independent_review_required, true);
+});
+
+if (FAILED.length > 0) {
+  throw new Error("RPL-262 escalation fixtures failed: " + FAILED.join(", "));
 }
-assert.equal(escalateOnce.independent_review_required, true);
-pass("FX-F4-REPEAT-REVIEW-OWNER-GATE", "승격·차단 판정이 독립 검수와 Owner Gate를 바꾸지 않음");
 
 process.stdout.write("F4 execution-capability fixtures: " + PASS.length + " passed\n");
