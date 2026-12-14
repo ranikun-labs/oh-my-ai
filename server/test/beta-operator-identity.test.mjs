@@ -59,7 +59,7 @@ function setup(states) {
 }
 
 test("Identity가 none이고 티켓이 만료됐으면 새 티켓 1개를 낸다(정상 경로)", async () => {
-  const s = setup(["none", "none"]);
+  const s = setup(["not_started", "not_started"]);
   await s.consumedExpired();
   const r = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
   assert.equal(r.ok, true);
@@ -99,7 +99,7 @@ test("Identity가 completed면 확정 복구 경로로 signed_up 정리와 login
 });
 
 test("경합 A: 조회 none → 새 티켓 기록 → 재조회에서 계정 생성이 확정(completed)되면 login으로 정리하고 새 티켓은 쓸모없게 된다", async () => {
-  const s = setup(["none", "completed"]);
+  const s = setup(["not_started", "completed"]);
   const { applicationId, ticket } = await s.consumedExpired();
   s.accounts.set(applicationId, "acct-race-op");
   const r = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
@@ -113,7 +113,7 @@ test("경합 A: 조회 none → 새 티켓 기록 → 재조회에서 계정 생
 });
 
 test("경합 B: 조회 none → 새 티켓 기록 → 재조회가 in_progress면 새 티켓을 되돌려 무효화하고 거부한다", async () => {
-  const s = setup(["none", "in_progress"]);
+  const s = setup(["not_started", "in_progress"]);
   const { ticket } = await s.consumedExpired();
   const oldHash = s.app().signupTicketHash;
   const r = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
@@ -125,7 +125,7 @@ test("경합 B: 조회 none → 새 티켓 기록 → 재조회가 in_progress�
 });
 
 test("경합 C: 조회 none → 새 티켓 기록 → 재조회도 none이면 새 티켓이 유효하게 남는다", async () => {
-  const s = setup(["none", "none"]);
+  const s = setup(["not_started", "not_started"]);
   await s.consumedExpired();
   const r = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
   assert.equal(r.issued, true);
@@ -133,7 +133,7 @@ test("경합 C: 조회 none → 새 티켓 기록 → 재조회도 none이면 �
 });
 
 test("Owner 복구는 identity.getSignupState를 신청 ID로만 부른다(이메일을 넘기지 않는다)", async () => {
-  const s = setup(["none", "none"]);
+  const s = setup(["not_started", "not_started"]);
   const { applicationId } = await s.consumedExpired();
   await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
   for (const id of s.identityPort.seen) {
@@ -145,7 +145,7 @@ test("Owner 복구는 identity.getSignupState를 신청 ID로만 부른다(이�
 // B-DM01: 롤백은 티켓 세대 전체(해시·만료·발급)를 되돌려야 한다. 만료된 티켓 A가 새 유효기간을 얻어 살아나면 안 된다.
 test("롤백 회귀: 만료된 티켓 A로 복구를 시도해 재조회가 in_progress·unknown·예외여도, Identity가 none으로 돌아온 뒤 A는 resume되지 않는다", async () => {
   for (const variant of ["in_progress", "unknown", new Error("identity down after issue")]) {
-    const s = setup(["none", variant, "none"]);
+    const s = setup(["not_started", variant, "not_started"]);
     const { ticket } = await s.consumedExpired();
     const r = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
     assert.equal(r.ok, false, String(variant instanceof Error ? "exception" : variant));
@@ -156,7 +156,7 @@ test("롤백 회귀: 만료된 티켓 A로 복구를 시도해 재조회가 in_p
 });
 
 test("롤백 경쟁에서 지면 성공이나 resume을 반환하지 않고 rollback_failed로 거부한다", async () => {
-  const s = setup(["none", "in_progress"]);
+  const s = setup(["not_started", "in_progress"]);
   const { ticket } = await s.consumedExpired();
   const TABLE_NAME = "beta-operator-identity-test";
   s.fake.client.hook = async (name, input) => {

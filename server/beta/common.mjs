@@ -121,7 +121,8 @@ export const SIGNUP_STATE = Object.freeze({
 });
 
 // 계정 ID 형식. Identity가 돌려준 값만 기록하고, 형식이 다르면 저장하지 않는다(이메일 등 개인정보가 섞이는 것을 막는다).
-export const SIGNUP_IDENTITY_STATES = Object.freeze(new Set(["none", "in_progress", "completed", "unknown"]));
+// 계약(#103 §3.11.6, Owner D-6): 다섯 값을 서로 합치지 않는다. none은 reserveSignup 재시도 경로 전용이다.
+export const SIGNUP_IDENTITY_STATES = Object.freeze(new Set(["none", "not_started", "in_progress", "completed", "unknown"]));
 export const ACCOUNT_ID_FORMAT = /^[A-Za-z0-9_-]{1,128}$/;
 
 export function isConditionFailed(err) {

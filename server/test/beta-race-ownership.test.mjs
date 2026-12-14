@@ -23,7 +23,7 @@ function setup({ identity } = {}) {
   const accounts = new Map();
   const identityPort = identity ?? {
     async getSignupState(applicationId) {
-      return accounts.has(applicationId) ? "completed" : "none";
+      return accounts.has(applicationId) ? "completed" : "not_started";
     },
     async findAccountByApplicationId(applicationId) {
       return accounts.has(applicationId) ? { accountId: accounts.get(applicationId) } : null;
