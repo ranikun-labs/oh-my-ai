@@ -4,6 +4,7 @@ description: PostgreSQL best practices, query optimization, connection troublesh
 license: MIT
 metadata:
   author: planetscale
+  source: planetscale/database-skills
   version: "1.0.0"
   summary: PostgreSQL 쿼리 최적화·트러블슈팅 가이드
   routing:
