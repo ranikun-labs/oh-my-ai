@@ -750,27 +750,52 @@ export function externalChangedPaths(cwd, base, head) {
 
 // RPL-511: 외부 검수 영수증의 등급·증거 판정. low·standard(ADVISORY, 통합 브랜치)에서만 통과한다. 강도는 항상 UNKNOWN 이므로 경고 1회를 남긴다.
 // high·gate·expert 와 main 승격·base 불명은 증거 부족으로 막는다(내부 검수 영수증과 같은 fail-closed). Owner 확인은 출처·수용 확인이지 모델·강도 관측이 아니다.
-function externalCover(receipt, grade, opts = {}, policy = null) {
-  const blocked = (message) => ({ ok: false, reason: RECEIPT_REASON.evidence, message: `${EVIDENCE_TAG}: ${message}` });
+// RPL-511 단일 원본: 외부 검수 인정 조건. 영수증 판정(externalCover)과 검수 전 적격성 판정(review-mode·eligibility CLI)이 모두 이 함수만 쓴다.
+// 인정이면 null, 거부면 사람이 읽는 사유 문자열을 돌려준다. 확인 순서: 변경 파일 → 안전 경계 파일 → 허용 등급 → 통합 브랜치·ADVISORY.
+// grade 는 검수 등급(delta 면 delta_grade), prGrade 는 PR 전체 등급이다. full 이면 둘이 같다.
+// delta 는 prGrade 도 허용 목록 안이어야 한다(high PR 의 외부 delta 를 low 로 낮춰 통과시키지 않는다).
+export function externalCoverProblem({ grade, prGrade = grade, repo, base, changedPaths, policy, branchPolicy = null }) {
   // MAJOR-1: 변경 파일을 직접 확인한다. 확인 못 하면(null·빈 목록·모호한 경로) 거부, 경계 파일이 있으면 거부한다(full·delta 공통).
-  const paths = opts.externalChanged;
+  const paths = changedPaths;
   if (!Array.isArray(paths) || paths.length === 0 || paths.some((f) => typeof f !== "string" || f === "" || f.startsWith("/") || f.split("/").includes(".."))) {
-    return blocked("외부 검수는 PR 의 변경 파일을 확인할 수 있을 때만 인정됩니다(변경 파일 확인 불가, base 불명 또는 서버 판정, fail-closed)");
+    return "외부 검수는 PR 의 변경 파일을 확인할 수 있을 때만 인정됩니다(변경 파일 확인 불가, base 불명 또는 서버 판정, fail-closed)";
   }
   const boundary = paths.filter((f) => isBoundaryPath(f, policy.delta));
   if (boundary.length > 0) {
-    return blocked(`안전 경계 파일이 바뀐 PR 은 외부 검수로 인정하지 않습니다(${boundary.slice(0, 3).join(", ")}). 관측 가능한 독립 검수가 필요합니다`);
+    return `안전 경계 파일이 바뀐 PR 은 외부 검수로 인정하지 않습니다(${boundary.slice(0, 3).join(", ")}). 관측 가능한 독립 검수가 필요합니다`;
   }
-  const bp = opts.branchPolicy ?? loadActiveBranchPolicy();
+  const bp = branchPolicy ?? loadActiveBranchPolicy();
   const allowed = bp?.externalReview?.allowedGrades ?? [];
-  // delta 는 PR 등급(receipt.grade)도 허용 목록 안이어야 한다(high PR 의 외부 delta 를 low 로 낮춰 통과시키지 않는다).
-  if (!allowed.includes(grade) || !allowed.includes(receipt.grade)) {
-    return blocked(`외부 검수는 정책(external_review.allowed_grades: ${allowed.join("·") || "없음"})이 허용한 등급에서만 인정됩니다(검수 등급 ${grade}). 관측 가능한 독립 검수가 필요합니다`);
+  if (!allowed.includes(grade) || !allowed.includes(prGrade)) {
+    return `외부 검수는 정책(external_review.allowed_grades: ${allowed.join("·") || "없음"})이 허용한 등급에서만 인정됩니다(검수 등급 ${grade}). 관측 가능한 독립 검수가 필요합니다`;
   }
-  if (!unknownEffortAllowedFor(opts.repo, opts.base, grade, bp)) {
-    return blocked("외부 검수는 통합 브랜치로 가는 ADVISORY 등급(low·standard)에서만 인정됩니다(base 를 모르거나 STRICT 이면 거부)");
+  if (!unknownEffortAllowedFor(repo, base, grade, bp)) {
+    return "외부 검수는 통합 브랜치로 가는 ADVISORY 등급(low·standard)에서만 인정됩니다(base 를 모르거나 STRICT 이면 거부)";
   }
+  return null;
+}
+
+function externalCover(receipt, grade, opts = {}, policy = null) {
+  const problem = externalCoverProblem({
+    grade, prGrade: receipt.grade, repo: opts.repo, base: opts.base, changedPaths: opts.externalChanged, policy, branchPolicy: opts.branchPolicy ?? null,
+  });
+  if (problem) return { ok: false, reason: RECEIPT_REASON.evidence, message: `${EVIDENCE_TAG}: ${problem}` };
   return { ok: true, via: `external+${advisoryVia(grade)}` };
+}
+
+// RPL-511: 검수 전 외부 검수 적격성(쓰기 없음). 영수증을 만들지 않고, 같은 externalCoverProblem 으로 판정만 한다.
+// full: PR 등급 = 기존 full 이력과 이번 등급의 최대. delta: PR 등급 = 기존 full 이력 최대(이력이 없으면 거부, delta 는 full 위에서만 인정).
+// 주의: delta 의 기준 full 판정(MERGE_READY·조상 관계)은 verify 가 추가로 본다. 여기서는 판정하지 않는다.
+export function externalEligibilityForPr({ repo, pr, sha, base, grade, reviewKind = "full", root, cwd = process.cwd(), policy, branchPolicy = null }) {
+  if (!GRADE_ORDER.includes(grade)) return { ok: false, reason: `검수 등급 ${grade} 을(를) 알 수 없습니다`, prGrade: null };
+  const fulls = loadPrHistory(root, repo, pr);
+  if (reviewKind === "delta" && fulls.length === 0) {
+    return { ok: false, reason: "기준 full 검수 기록이 없어 delta 외부 검수를 판정할 수 없습니다(fail-closed)", prGrade: null };
+  }
+  const prGrade = maxGrade([...fulls, { grade }]);
+  const changedPaths = externalChangedPaths(cwd, base, sha);
+  const problem = externalCoverProblem({ grade: reviewKind === "delta" ? grade : prGrade, prGrade, repo, base, changedPaths, policy, branchPolicy });
+  return problem ? { ok: false, reason: problem, prGrade } : { ok: true, reason: "외부 검수 인정 조건 충족", prGrade };
 }
 
 // 영수증 판정. 통과면 { ok: true }, 아니면 { ok: false, reason, message }.

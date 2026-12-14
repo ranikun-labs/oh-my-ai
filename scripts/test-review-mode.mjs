@@ -4,7 +4,12 @@
 // 실제 정책 파일(config/review-policy.json)과 실제 경계 판정(isBoundaryPath)을 그대로 써서 외부 영수증 규칙과 같은 결과인지 본다.
 import assert from "node:assert/strict";
 import { DEFAULT_POLICY_PATH, loadReviewPolicy, loadBranchPolicy } from "./lib/review-receipt.mjs";
-import { REVIEW_MODES, DEFAULT_REVIEW_MODE, REVIEW_MODE_ENV, resolveReviewMode, externalEligibility, decideReviewRoute } from "./lib/review-mode.mjs";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { REVIEW_MODES, DEFAULT_REVIEW_MODE, REVIEW_MODE_ENV, resolveReviewMode, externalEligibility, decideReviewRoute, reviewModeStatusLine } from "./lib/review-mode.mjs";
+import { externalEligibilityForPr, externalCoverProblem } from "./lib/review-receipt.mjs";
+import { parseCliArgs, runEligibility } from "./review-receipt.mjs";
 
 const policy = loadReviewPolicy(DEFAULT_POLICY_PATH);
 // 정책 파일 값을 작업 트리에서 직접 읽는다(테스트 고정). 실제 판정은 신뢰 기준(origin/master)을 쓴다.
@@ -91,6 +96,20 @@ check("변경 파일 경로가 모호하면(절대경로·..) 외부 검수 불�
   assert.equal(eligible({ changedPaths: ["/etc/x.md"] }).ok, false);
   assert.equal(eligible({ changedPaths: ["docs/../scripts/x.md"] }).ok, false);
 });
+// RPL-511 검수 지적: delta 의 PR 등급(prGrade)도 검사한다(기존 externalCover 와 같은 규칙).
+check("delta 검수 등급이 low여도 PR 등급이 허용 밖(gate)이면 외부 검수 불가다", () => {
+  const e = eligible({ grade: "low", prGrade: "gate" });
+  assert.equal(e.ok, false);
+  assert.match(e.reason, /허용한 등급/);
+});
+check("PR 등급 standard·검수 등급 low는 외부 검수 가능하다", () => {
+  assert.equal(eligible({ grade: "low", prGrade: "standard" }).ok, true);
+});
+check("decideReviewRoute도 PR 등급을 본다(EXTERNAL 요청을 강등)", () => {
+  const r = route({ mode: "EXTERNAL", grade: "low", prGrade: "gate" });
+  assert.equal(r.route, "INTERNAL");
+  assert.equal(r.downgraded, true);
+});
 check("base가 승격 브랜치(main)거나 통합 브랜치가 아니면 외부 검수 불가다", () => {
   assert.equal(eligible({ base: "main" }).ok, false);
   assert.equal(eligible({ base: "feature/x" }).ok, false);
@@ -160,6 +179,67 @@ check("ADAPTIVE + 가능이어도 경계 파일이면 EXTERNAL을 추천하지 �
 check("신호 값이 이상하면(문자열·NaN) 신호 없음으로 본다", () => {
   const r = route({ mode: "ADAPTIVE", signals: { usageLimited: "yes", repeatedFailures: Number.NaN, reviewerConflict: "true" } });
   assert.equal(r.recommendation, "INTERNAL");
+});
+
+// 5) RPL-511 연결: 공용 판정 함수 단일화, 프로필 읽기, 상태 표시, eligibility CLI(쓰기 없음)
+check("외부 적격성은 공용 externalCoverProblem 결과와 항상 같다", () => {
+  for (const g of ["low", "standard", "gate"]) {
+    for (const changedPaths of [SAFE_FILES, ["scripts/lib/review-receipt.mjs"], null]) {
+      const shared = externalCoverProblem({ grade: g, prGrade: g, repo: REPO, base: "master", changedPaths, policy, branchPolicy: bp });
+      assert.equal(eligible({ grade: g, changedPaths }).ok, shared === null);
+    }
+  }
+});
+check("프로필 파일의 HARNESS_REVIEW_MODE를 env가 없을 때 읽는다", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rpl511-profile-"));
+  try {
+    fs.mkdirSync(path.join(root, "profiles", "local", "me"), { recursive: true });
+    fs.writeFileSync(path.join(root, "profiles", "local", "me", "PROFILE.md"), "HARNESS_REVIEW_MODE=ADAPTIVE\n");
+    const r = resolveReviewMode({ HARNESS_PROFILE: "me" }, { repoRoot: root });
+    assert.equal(r.value, "ADAPTIVE");
+    assert.equal(r.source, "profile");
+    assert.equal(resolveReviewMode({ HARNESS_PROFILE: "../x" }, { repoRoot: root }).source, "default");
+    assert.equal(resolveReviewMode({ HARNESS_PROFILE: "me", HARNESS_REVIEW_MODE: "EXTERNAL" }, { repoRoot: root }).value, "EXTERNAL");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+check("상태 표시 줄은 현재 모드와 출처를 보여 준다(기본값 INTERNAL)", () => {
+  assert.equal(reviewModeStatusLine({}), "검수 모드: INTERNAL (기본값)");
+  assert.equal(reviewModeStatusLine({ HARNESS_REVIEW_MODE: "external" }), "검수 모드: EXTERNAL (HARNESS_REVIEW_MODE 환경 변수)");
+});
+check("eligibility 인자 파싱: --base 필수, 기록 전용 옵션은 거부, delta 허용", () => {
+  const SHA = "a".repeat(40);
+  const ok = parseCliArgs(["eligibility", "--repo", REPO, "--pr", "7", "--sha", SHA, "--grade", "low", "--base", "master"]);
+  assert.equal(ok.cmd, "eligibility");
+  assert.equal(ok.base_branch, "master");
+  assert.equal(ok.review_kind, "full");
+  assert.equal(parseCliArgs(["eligibility", "--repo", REPO, "--pr", "7", "--sha", SHA, "--grade", "low", "--base", "master", "--review-kind", "delta"]).review_kind, "delta");
+  assert.throws(() => parseCliArgs(["eligibility", "--repo", REPO, "--pr", "7", "--sha", SHA, "--grade", "low"]), /--base/);
+  assert.throws(() => parseCliArgs(["eligibility", "--repo", REPO, "--pr", "7", "--sha", SHA, "--grade", "nope", "--base", "master"]), /--grade/);
+  assert.throws(() => parseCliArgs(["eligibility", "--repo", REPO, "--pr", "7", "--sha", SHA, "--grade", "low", "--base", "master", "--base-sha", SHA]), /--base-sha/);
+  assert.throws(() => parseCliArgs(["verify", "--repo", REPO, "--pr", "7", "--sha", SHA, "--base", "master"]), /--base/);
+});
+check("eligibility 실행: 변경 파일을 못 얻으면(가짜 SHA) EXTERNAL 불가로 사유를 출력하고 INTERNAL은 가능", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rpl511-elig-"));
+  try {
+    const r = runEligibility({ repo: REPO, pr: 7, sha: "b".repeat(40), grade: "low", base_branch: "master", review_kind: "full" }, { env: { OH_MY_AI_STATE_ROOT: root }, cwd: root });
+    assert.equal(r.ok, false);
+    assert.match(r.lines.join("\n"), /INTERNAL: 가능/);
+    assert.match(r.lines.join("\n"), /EXTERNAL: 불가/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+check("delta 적격성은 기존 full 이력이 없으면 거부한다(fail-closed)", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rpl511-delta-"));
+  try {
+    const r = externalEligibilityForPr({ repo: REPO, pr: 7, sha: "c".repeat(40), base: "master", grade: "low", reviewKind: "delta", root, cwd: root, policy });
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /full/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 if (failures > 0) {
