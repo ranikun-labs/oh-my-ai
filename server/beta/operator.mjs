@@ -14,7 +14,7 @@
 import crypto from "node:crypto";
 import {
   APPLICATION_STATUS, BetaInputError, SIGNUP_STATE, SIGNUP_TICKET_TTL_SECONDS, applicationPk, createTable,
-  isLive, lookupAccount, lookupSignupState, markSignedUp, nowSeconds, normalizeEmail, signupTicketPk, tokenLookupPk,
+  isLive, lookupAccount, lookupSignupState, markSignedUp, nowSeconds, normalizeEmail, signupTicketPk, tokenLookupPk, verifyNoRetryClient,
 } from "./common.mjs";
 import { INVITE_TTL_SECONDS, issueInviteToken } from "./invite-token.mjs";
 
@@ -45,10 +45,20 @@ export function createOperator({
 }) {
   const table = createTable({ client, commands, tableName });
   const tokenOptions = { randomBytes };
+  // 롤백 쓰기 결과: 적용 여부를 아는 경우만 명시한다. 예외는 "unknown"(다시 확인하기 전까지 미확정)이다.
+  async function rollbackTicket(pk, prev, newHash) {
+    try {
+      const reverted = await revertTicket(pk, prev, newHash);
+      return reverted ? null : { ok: false, reason: "rollback_failed", applied: "not_applied" };
+    } catch {
+      return { ok: false, reason: "rollback_failed", applied: "unknown" };
+    }
+  }
 
   /** 재발급. 이전 토큰을 즉시 무효화한다. 소비된 신청은 거부한다. */
   async function reissueInvite(ctx, { email }) {
     assertOwner(ctx);
+    if (!(await verifyNoRetryClient(client))) return { ok: false, reason: "client_unverified" };
     const pk = applicationPk(normalizeEmail(email));
     const app = await table.get(pk);
     if (!app) return { ok: false, reason: "not_found" };
@@ -105,6 +115,7 @@ export function createOperator({
    */
   async function recoverSignupTicket(ctx, { email }) {
     assertOwner(ctx);
+    if (!(await verifyNoRetryClient(client))) return { ok: false, reason: "client_unverified" };
     const pk = applicationPk(normalizeEmail(email));
     const app = await table.get(pk);
     if (!app) return { ok: false, reason: "not_found" };
@@ -150,22 +161,25 @@ export function createOperator({
       values: { ":pending": SIGNUP_STATE.PENDING, ":old": app.signupTicketHash, ":h": ticket.tokenHash, ":exp": expiresAt, ":ts": ts },
     });
     if (!swapped) {
-      // 진 쪽: 다른 복구나 완료가 먼저 끝났다. 현재 상태를 그대로 알려준다.
+      // 진 쪽: 이긴 요청이 Identity 재조회나 롤백을 아직 하고 있을 수 있다. 확정된 완료(signed_up)만 성공으로 보고,
+      // 그 밖에는 성공이 아니다(resume을 돌려주지 않는다).
       const after = await table.get(pk);
       if (after?.signupState === SIGNUP_STATE.SIGNED_UP) return { ok: true, action: "login", issued: false };
-      return { ok: true, action: "resume_signup", issued: false, reason: "already_recovered" };
+      return { ok: false, reason: "state_unconfirmed" };
     }
 
     let after;
     try {
       after = await readState();
     } catch {
-      if (!(await revertTicket(pk, app, ticket.tokenHash))) return { ok: false, reason: "rollback_failed" };
+      const rolledBack = await rollbackTicket(pk, app, ticket.tokenHash);
+      if (rolledBack) return rolledBack;
       return { ok: false, reason: "identity_unavailable" };
     }
     if (after === "none") return { ok: true, action: "resume_signup", issued: true, ticket: ticket.token, expiresAt };
     if (after === "completed") return completeFromIdentity(app, readAccount, now, table);
-    if (!(await revertTicket(pk, app, ticket.tokenHash))) return { ok: false, reason: "rollback_failed" };
+    const rolledBack = await rollbackTicket(pk, app, ticket.tokenHash);
+    if (rolledBack) return rolledBack;
     return { ok: false, reason: `identity_${after}` };
   }
 

@@ -37,7 +37,10 @@ function setup(identityFor) {
     const issued = await invites.issueInvite({ email: EMAIL });
     return { applicationId: sub.applicationId, token: issued.token, expiresAt: issued.expiresAt };
   }
-  return { fake, invites, signup, accounts, appRecord, dump, prepare, setTime: (v) => { t = v; }, now: () => t };
+  // 같은 저장소를 보되 재시도 설정이 다른 별도 클라이언트(검증 결과는 클라이언트 객체마다 캐시된다).
+  const inviteStoreWith = (config) => createInviteStore({ ...opts, client: { send: (c) => fake.client.send(c), config } });
+  const signupStoreWith = (config, identityPort) => createSignupStore({ ...opts, client: { send: (c) => fake.client.send(c), config }, identityPort });
+  return { fake, opts, invites, signup, accounts, appRecord, dump, prepare, inviteStoreWith, signupStoreWith, setTime: (v) => { t = v; }, now: () => t };
 }
 
 // --- 1. 경계 시각 표 (초대 확인과 소비가 같은 판정을 쓰는지) ---
@@ -192,10 +195,10 @@ test("재시도 끈 클라이언트(maxAttempts 1): 판정 뒤 지연된 쓰기�
 test("재시도 켜진 클라이언트(maxAttempts 3): 소비는 쓰기 전에 client_unverified로 거부하고 아무것도 보내지 않는다", async () => {
   const s = setup();
   const { token } = await s.prepare();
-  s.fake.client.config = { maxAttempts: 3 };
+  const retrying = s.inviteStoreWith({ maxAttempts: 3 });
   const before = JSON.stringify(s.fake.dump());
   const writesBefore = writes(s);
-  assert.deepEqual(await s.invites.consumeInvite({ token }), { ok: false, reason: "client_unverified" });
+  assert.deepEqual(await retrying.consumeInvite({ token }), { ok: false, reason: "client_unverified" });
   assert.equal(writes(s), writesBefore, "쓰기 명령을 보내지 않는다");
   assert.equal(JSON.stringify(s.fake.dump()), before, "저장 상태가 바뀌지 않는다");
 });
@@ -203,34 +206,30 @@ test("재시도 켜진 클라이언트(maxAttempts 3): 소비는 쓰기 전에 c
 test("retryStrategy가 재시도를 켜면 maxAttempts가 1이어도 거부한다(객체·함수 공급자 모두)", async () => {
   const s = setup();
   const { token } = await s.prepare();
-  s.fake.client.config = { maxAttempts: 1, retryStrategy: { maxAttempts: 3 } };
-  assert.equal((await s.invites.consumeInvite({ token })).reason, "client_unverified");
-
-  const s2 = setup();
-  const t2 = (await s2.prepare()).token;
-  s2.fake.client.config = { maxAttempts: 1, retryStrategy: async () => ({ maxAttempts: async () => 3 }) };
-  assert.equal((await s2.invites.consumeInvite({ token: t2 })).reason, "client_unverified");
+  assert.equal((await s.inviteStoreWith({ maxAttempts: 1, retryStrategy: { maxAttempts: 3 } }).consumeInvite({ token })).reason, "client_unverified");
+  assert.equal((await s.inviteStoreWith({ maxAttempts: 1, retryStrategy: async () => ({ maxAttempts: async () => 3 }) }).consumeInvite({ token })).reason, "client_unverified");
 });
 
 test("설정이 함수(Provider)면 await로 실제 값을 읽는다: 1이면 통과, 판독 불가(예외)면 거부한다", async () => {
-  const ok = setup();
-  const t1 = (await ok.prepare()).token;
-  ok.fake.client.config = { maxAttempts: async () => 1 };
-  assert.equal((await ok.invites.consumeInvite({ token: t1 })).ok, true);
-
-  const broken = setup();
-  const t2 = (await broken.prepare()).token;
-  broken.fake.client.config = { maxAttempts: async () => { throw new Error("판독 실패"); } };
-  assert.equal((await broken.invites.consumeInvite({ token: t2 })).reason, "client_unverified");
-});
-
-test("확인 실패는 캐시되어, 설정을 1로 고쳐도 같은 클라이언트는 계속 거부된다", async () => {
   const s = setup();
   const { token } = await s.prepare();
-  s.fake.client.config = { maxAttempts: 3 };
-  assert.equal((await s.invites.consumeInvite({ token })).reason, "client_unverified");
-  s.fake.client.config = { maxAttempts: 1 };
-  assert.equal((await s.invites.consumeInvite({ token })).reason, "client_unverified", "실패 판정은 캐시되어 유지된다");
+  assert.equal((await s.inviteStoreWith({ maxAttempts: async () => 1 }).consumeInvite({ token })).ok, true);
+
+  const s2 = setup();
+  const t2 = (await s2.prepare()).token;
+  const broken = s2.inviteStoreWith({ maxAttempts: async () => { throw new Error("판독 실패"); } });
+  assert.equal((await broken.consumeInvite({ token: t2 })).reason, "client_unverified");
+});
+
+test("확인 실패는 캐시되어, 같은 클라이언트 객체는 설정을 고쳐도 계속 거부된다", async () => {
+  const s = setup();
+  const { token } = await s.prepare();
+  const cfg = { maxAttempts: 3 };
+  const client = { send: (c) => s.fake.client.send(c), config: cfg };
+  const store = createInviteStore({ ...s.opts, client });
+  assert.equal((await store.consumeInvite({ token })).reason, "client_unverified");
+  cfg.maxAttempts = 1;
+  assert.equal((await store.consumeInvite({ token })).reason, "client_unverified", "실패 판정은 캐시되어 유지된다");
 });
 
 test("정상 가입 완료도 재시도 켜진 클라이언트에서는 쓰기 전에 거부한다", async () => {
@@ -239,9 +238,7 @@ test("정상 가입 완료도 재시도 켜진 클라이언트에서는 쓰기 �
   const consumed = await s.invites.consumeInvite({ token });
   assert.equal(consumed.ok, true);
   const { createSignupStore: make } = await import("../beta/signup-store.mjs");
-  // 같은 저장소를 보되 재시도가 켜진 별도 클라이언트로 완료를 시도한다(검증 결과는 클라이언트마다 캐시된다).
-  const retryingClient = { send: (cmd) => s.fake.client.send(cmd), config: { maxAttempts: 2 } };
-  const store = make({ client: retryingClient, commands, tableName: TABLE, now: s.now, identityPort: {
+  const store = make({ client: { send: (cmd) => s.fake.client.send(cmd), config: { maxAttempts: 2 } }, commands, tableName: TABLE, now: s.now, identityPort: {
     async getSignupState() { return "completed"; },
     async findAccountByApplicationId() { return { accountId: "acct-retry-guard" }; },
   } });

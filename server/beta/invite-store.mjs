@@ -49,6 +49,7 @@ export function createInviteStore({
    * 반환 token은 이 반환값으로만 나간다. 저장되는 것은 해시다.
    */
   async function issueInvite({ email }) {
+    if (!(await verifyNoRetryClient(client))) return { ok: false, reason: "client_unverified" };
     const pk = applicationPk(normalizeEmail(email));
     const app = await table.get(pk);
     if (!app) return { ok: false, reason: "not_found" };
