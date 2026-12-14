@@ -6,7 +6,7 @@ import { installNumericConditions } from "./beta-numeric-conditions.test.mjs";
 import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createOperator, createOwnerContext } from "../beta/operator.mjs";
-import { BetaInputError } from "../beta/common.mjs";
+import { BetaInputError, EXPIRY_GRACE_SECONDS } from "../beta/common.mjs";
 import { INVITE_TTL_SECONDS, hashInviteToken } from "../beta/invite-token.mjs";
 
 const TABLE = "beta-invite-test";
@@ -95,14 +95,16 @@ test("동시 소비 2건 중 1건만 성공하고 나머지는 consumed를 받�
   assert.equal((await invites.inspectInvite({ token })).reason, "consumed");
 });
 
-test("만료 경계값: now == tokenExpiresAt 이면 거부하고, 1초 전이면 통과한다", async () => {
+test("만료 경계값(δ 적용): 판정 시각 + δ >= tokenExpiresAt 이면 거부하고, 그보다 1초 앞이면 통과한다", async () => {
   const { fake, invites, ready, setTime, operator, owner } = setup();
   await ready;
   const { token, expiresAt } = await invites.issueInvite({ email: EMAIL });
 
-  setTime(expiresAt - 1);
-  assert.equal((await invites.inspectInvite({ token })).ok, true, "만료 1초 전은 유효");
+  setTime(expiresAt - EXPIRY_GRACE_SECONDS - 1);
+  assert.equal((await invites.inspectInvite({ token })).ok, true, "δ 여유 구간 진입 1초 전은 유효");
 
+  setTime(expiresAt - EXPIRY_GRACE_SECONDS);
+  assert.equal((await invites.inspectInvite({ token })).reason, "expired", "여유 구간 진입 시점(판정 + δ = 만료)은 거부");
   setTime(expiresAt);
   assert.equal((await invites.inspectInvite({ token })).reason, "expired", "만료 시각 정각은 거부");
   const beforeConsume = dumpText(fake);
@@ -194,7 +196,7 @@ test("소비 UpdateItem 조건에 만료 판정이 있고, 기준 시각 :at은 
   const { fake, invites, ready, setTime, now } = setup();
   await ready;
   const issued = await invites.issueInvite({ email: EMAIL });
-  setTime(issued.expiresAt - 5);
+  setTime(issued.expiresAt - EXPIRY_GRACE_SECONDS - 5);
   let seen = null;
   fake.client.hook = async (name, input) => {
     if (name === "UpdateCommand" && String(input.ConditionExpression).includes("#consumedAt")) seen = input;
@@ -202,9 +204,10 @@ test("소비 UpdateItem 조건에 만료 판정이 있고, 기준 시각 :at은 
   const r = await invites.consumeInvite({ token: issued.token });
   assert.equal(r.ok, true);
   assert.ok(seen, "소비 UpdateItem이 호출됐다");
-  assert.match(seen.ConditionExpression, /#tokenExpiresAt > :at/);
-  assert.equal(seen.ExpressionAttributeValues[":at"], issued.expiresAt - 5, "기준 시각은 소비 직전 now()");
-  assert.equal(seen.ExpressionAttributeValues[":at"] < issued.expiresAt, true);
+  assert.match(seen.ConditionExpression, /#tokenExpiresAt > :limit/);
+  const limit = seen.ExpressionAttributeValues[":limit"];
+  assert.equal(limit, issued.expiresAt - 5, "한계 시각 = 소비 직전 now() + δ");
+  assert.equal(limit < issued.expiresAt, true, "한계 시각은 만료 시각보다 앞이다");
   void now;
 });
 

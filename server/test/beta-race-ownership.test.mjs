@@ -8,6 +8,7 @@ import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createSignupStore } from "../beta/signup-store.mjs";
 import { createOperator, createOwnerContext } from "../beta/operator.mjs";
+import { EXPIRY_GRACE_SECONDS } from "../beta/common.mjs";
 
 const TABLE = "beta-race-test";
 const EMAIL = "race-user@example.com";
@@ -142,13 +143,13 @@ test("티켓 만료 경계와 가입 완료가 경합하면 만료 뒤의 완료
   assert.equal(s.dumpText(), before, "만료 뒤 쓰기가 없다");
 });
 
-test("티켓 만료 1초 전에 조회가 끝나면 가입 완료는 성공한다(경계 바로 앞)", async () => {
+test("만료 여유 구간 진입 1초 전(판정 + δ < 만료)에 조회가 끝나면 가입 완료는 성공한다", async () => {
   const s = setup();
   const { ticket, ticketExpiresAt } = await s.consumed();
   const justBefore = {
     async getSignupState() { return "completed"; },
     async findAccountByApplicationId() {
-      s.setTime(ticketExpiresAt - 1);
+      s.setTime(ticketExpiresAt - EXPIRY_GRACE_SECONDS - 1);
       return { accountId: "acct-boundary-2" };
     },
   };

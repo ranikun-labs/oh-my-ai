@@ -10,13 +10,14 @@
 //   - 확인(POST /beta/invite → inspectInvite)은 아무것도 쓰지 않는다.
 //   - 소비(POST, consumeInvite)는 "현재 세대 해시 일치 AND 미소비 AND 만료 전 AND 승인 상태"를 조건으로 거는 조건부 UpdateItem 한 번이다.
 //     동시에 두 요청이 와도 한 번만 성공한다.
-//   - 만료는 서버 시각(주입 가능한 now) 기준이고, now >= tokenExpiresAt이면 경계값도 거부한다.
+//   - 만료는 판정 시각 + δ(EXPIRY_GRACE_SECONDS) 기준이다. 판정 시각 + δ >= tokenExpiresAt이면 거부한다(경계 포함).
+//     δ는 판정 뒤 DB 커밋까지의 지연을 덮는다. 미확정 값이므로 P1 실측 전까지 B-M01·B-M02 활성화를 막는다.
 //   - 재발급은 이 모듈에 없다. Owner 전용 operator.mjs(Owner 컨텍스트 필요)로 옮겼다. 소비된 초대는 재발급하지 않는다(Owner 결정 2026-12-14).
 //
 // 범위 밖: 이메일이 같다는 이유로 기존 계정과 자동 결합하지 않는다. 소비 결과의 email은 가입 흐름이 판단할 때 쓰는 값일 뿐이다.
 import {
-  APPLICATION_STATUS, SIGNUP_STATE, SIGNUP_TICKET_TTL_SECONDS, applicationPk, createTable, nowSeconds, normalizeEmail,
-  signupTicketPk, tokenLookupPk,
+  APPLICATION_STATUS, SIGNUP_STATE, SIGNUP_TICKET_TTL_SECONDS, applicationPk, createTable, expiryLimit, isLive, nowSeconds,
+  normalizeEmail, signupTicketPk, tokenLookupPk,
 } from "./common.mjs";
 import {
   INVITE_TTL_SECONDS, hashInviteToken, isWellFormedInviteToken, issueInviteToken,
@@ -39,7 +40,7 @@ export function createInviteStore({
     if (app.status !== APPLICATION_STATUS.APPROVED) return { ok: false, reason: "not_approved" };
     if (app.currentTokenHash !== hash) return { ok: false, reason: "replaced" };
     if (app.consumedAt !== undefined) return { ok: false, reason: "consumed" };
-    if (!(now() < app.tokenExpiresAt)) return { ok: false, reason: "expired" };
+    if (!isLive(now(), app.tokenExpiresAt)) return { ok: false, reason: "expired" };
     return { ok: true, app };
   }
 
@@ -103,13 +104,13 @@ export function createInviteStore({
     const ticketLinked = await table.putIfAbsent({ pk: signupTicketPk(ticket.tokenHash), applicationPk: app.pk, createdAt: now() });
     if (!ticketLinked) throw new Error("가입 티켓 조회 항목 충돌");
     // 기준 시각: 소비 UpdateItem 직전에 서버 시각을 다시 읽는다(resolveToken 시점과 다를 수 있다).
-    // 조건 "tokenExpiresAt > :at"으로 DB가 만료를 판정한다. 이 시점에 만료됐으면 가입 티켓 조회 항목만 남고 신청에는 연결되지 않아 무효다.
+    // 조건 "tokenExpiresAt > 판정 시각 + δ"로 DB가 만료를 판정한다. 이 시점에 만료됐으면 가입 티켓 조회 항목만 남고 신청에는 연결되지 않아 무효다.
     const at = now();
-    if (!(at < app.tokenExpiresAt)) return { ok: false, reason: "expired" };
+    if (!isLive(at, app.tokenExpiresAt)) return { ok: false, reason: "expired" };
     const ticketExpiresAt = at + SIGNUP_TICKET_TTL_SECONDS;
     const consumed = await table.updateIf({
       pk: app.pk,
-      condition: "#status = :approved AND #currentTokenHash = :h AND #tokenExpiresAt = :exp AND #tokenExpiresAt > :at AND attribute_not_exists(#consumedAt)",
+      condition: "#status = :approved AND #currentTokenHash = :h AND #tokenExpiresAt = :exp AND #tokenExpiresAt > :limit AND attribute_not_exists(#consumedAt)",
       update: "SET #consumedAt = :ts, #updatedAt = :ts, #signupState = :pending, #signupTicketHash = :th, #signupTicketExpiresAt = :texp",
       names: {
         "#status": "status",
@@ -125,7 +126,7 @@ export function createInviteStore({
         ":approved": APPLICATION_STATUS.APPROVED,
         ":h": app.currentTokenHash,
         ":exp": app.tokenExpiresAt,
-        ":at": at,
+        ":limit": expiryLimit(at),
         ":ts": at,
         ":pending": SIGNUP_STATE.PENDING,
         ":th": ticket.tokenHash,
@@ -137,7 +138,7 @@ export function createInviteStore({
     }
     const after = await table.get(app.pk);
     if (after?.consumedAt !== undefined) return { ok: false, reason: "consumed" };
-    if (!(now() < (after?.tokenExpiresAt ?? 0))) return { ok: false, reason: "expired" };
+    if (!isLive(now(), after?.tokenExpiresAt ?? 0)) return { ok: false, reason: "expired" };
     return { ok: false, reason: "replaced" };
   }
 
