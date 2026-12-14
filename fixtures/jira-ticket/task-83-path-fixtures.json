@@ -13,7 +13,11 @@
     "labels": ["jira-workflow"]
   },
   "base_task_83": {
-    "effective": { "status": "EFFECTIVE", "effective_from": "2026-10-15T15:03:00+09:00" },
+    "effective": {
+      "status": "EFFECTIVE",
+      "effective_from": "2026-10-15T15:03:00+09:00",
+      "source_ref": { "docs_main_sha": "b3a84d9", "path": "docs/governance/jira-field-taxonomy.md" }
+    },
     "authority_kind": "registered_request",
     "authority_ref": "RPL-122 Owner 등록 요청",
     "request_id": "task83-base-request",
