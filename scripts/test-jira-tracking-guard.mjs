@@ -180,7 +180,8 @@ for (const [label, event, options, expectBlock] of cases) {
   assert.equal(denied(decision), expectBlock, `${label}: ${JSON.stringify(decision)}`);
   if (expectBlock && event.tool_name === "Bash") {
     // RPL-392 (round 4, intended change): an implicit push with no reported destination is refused with the fail-closed reason.
-    assert.match(decision.hookSpecificOutput.permissionDecisionReason, /AskUserQuestion으로 티켓 선택을 물어라|브랜치 이름 규칙 위반 \(RPL-392\)|브랜치 이름을 알 수 없어|확정할 수 없어 차단/, label);
+    // RPL-392 (round 7, intended change): a push with a command-line -c/--config-env is refused before the branch rule runs.
+    assert.match(decision.hookSpecificOutput.permissionDecisionReason, /AskUserQuestion으로 티켓 선택을 물어라|브랜치 이름 규칙 위반 \(RPL-392\)|브랜치 이름을 알 수 없어|확정할 수 없어 차단|-c\/--config-env push는 대상을 확인할 수 없어 거부/, label);
   }
 }
 
@@ -1325,6 +1326,26 @@ rpl392Check("explicit remote with remote.<r>.push refspec is refused for an impl
   assert.equal(denied(d), true, JSON.stringify(d));
 });
 rpl392Check("plain upstream implicit push stays allowed under the settled rule (MAJOR-01 round 6 regression)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  upstreamFixture(dir, "feat/RPL-392-work");
+  const d = cloudPushIn(dir, "git push");
+  assert.equal(denied(d), false, JSON.stringify(d));
+});
+// RPL-392 review round 7 (N-01): a command-line config override (-c, --config-env) can change push.default or remote.<r>.push for
+// the call, which the config-based @{push} judgement cannot see. An enforced push with any such option is refused.
+rpl392Check("git -c push.default=matching push is refused (N-01 round 7, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  upstreamFixture(dir, "feat/RPL-392-work");
+  const d = cloudPushIn(dir, "git -c push.default=matching push");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("git -c remote.origin.push=... push is refused (N-01 round 7, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  upstreamFixture(dir, "feat/RPL-392-work");
+  const d = cloudPushIn(dir, "git -c remote.origin.push=HEAD:refs/heads/claude/zz push");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("push without any -c option stays allowed (N-01 round 7 control)", () => {
   const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
   upstreamFixture(dir, "feat/RPL-392-work");
   const d = cloudPushIn(dir, "git push");
