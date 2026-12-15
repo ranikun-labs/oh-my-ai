@@ -2007,6 +2007,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   writeFileSync(policyAbs, JSON.stringify({ integration_branches: { default: ["decoy"] } }, null, 2));
   g(["add", "-A"]);
   g(["commit", "-q", "-m", "decoy policy"]);
+  const decoySha = g(["rev-parse", "HEAD"]);
   g(["tag", "refs/remotes/origin/dev", "HEAD"]);
   g(["reset", "-q", "--hard", trustedSha]);
   writeFileSync(join(repo, "a.txt"), "x\n");
@@ -2019,7 +2020,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(trusted.sources.integration, "failsafe", "정확한 ref 가 없으면 fail-closed 기준으로 내려간다");
   assert.equal(trusted.warnings.length, 1, "신뢰 기준을 못 읽었다는 경고가 있어야 한다");
   // RPL-366 D-m01: 형식이 맞는 API base SHA 를 넘겨서, 거부 이유가 '인자 누락'이 아니라 '정확한 ref 없음'인지 확인한다.
-  assert.equal(RR.externalChangedPaths(repo, "dev", head, "a".repeat(40)), null, "정확한 원격 추적 ref 가 없으면 변경 파일 판정은 거부(null)여야 한다");
+  assert.equal(RR.externalChangedPaths(repo, "dev", head, decoySha), null, "정확한 원격 추적 ref 가 없으면 변경 파일 판정은 거부(null)여야 한다");
   n++; console.log("ok - RPL-366 M01 후속 2: 정확한 원격 추적 ref 가 없으면 동명 태그를 쓰지 않고 fail-closed 로 거부한다");
 }
 

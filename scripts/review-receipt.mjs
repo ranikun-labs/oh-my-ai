@@ -19,9 +19,9 @@
 // 저장 위치: ${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/review-receipts/ (OH_MY_AI_STATE_ROOT 로 덮어쓸 수 있다).
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
-import { loadActiveBranchPolicy, loadReviewPolicyTrusted, externalEligibilityForPr, RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN, recordModelFields } from "./lib/review-receipt.mjs";
+import { loadActiveBranchPolicy, loadBranchPolicy, harnessSnapshot, loadReviewPolicyTrusted, externalEligibilityForPr, RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN, recordModelFields } from "./lib/review-receipt.mjs";
 import { EFFORT_LEVELS } from "./lib/model-policy.mjs";
-import { prBaseRef, prBaseSha } from "./lib/review-receipt-merge-guard.mjs";
+import { prBaseRef, prBaseSha, prHarnessDevSha } from "./lib/review-receipt-merge-guard.mjs";
 import { receiptEffortFromRunnerResult } from "./lib/cross-runtime-codex-observe.mjs";
 
 const SHA_RE = /^[0-9a-f]{40}$/;
@@ -233,16 +233,20 @@ export function runEligibility(opts, { env = process.env, policyPath = DEFAULT_P
   if (!apiBase || !apiBaseSha) {
     return { ok: false, lines: [head, internalLine, "EXTERNAL: 불가 - PR base 를 GitHub API 에서 확인하지 못했습니다(fail-closed). EXTERNAL 을 골라도 INTERNAL 로 강등됩니다"] };
   }
+  // RPL-366 R3 A·B: 병합 검사(verify)와 같은 하네스 스냅샷·같은 dev SHA 확인으로 판정한다.
+  const harnessDevSha = prHarnessDevSha(cwd, env) ?? undefined;
   let policy;
+  let branchPolicy;
   try {
-    // 같은 신뢰 정책(하네스 신뢰 ref)을 쓴다. 병합 검사(verify)와 사전 검사가 같은 결과를 내야 한다.
-    policy = loadReviewPolicyTrusted(policyPath);
+    const snap = harnessSnapshot(policyPath);
+    policy = loadReviewPolicyTrusted(policyPath, { snapshot: snap, harnessDevSha });
+    branchPolicy = loadBranchPolicy(policyPath, { trust: "base-ref", snapshot: snap });
   } catch (e) {
     return { ok: false, lines: [head, internalLine, `EXTERNAL: 불가 - 하네스 신뢰 정책을 읽지 못했습니다(fail-closed): ${e.message}`] };
   }
   const r = externalEligibilityForPr({
     repo: opts.repo, pr: opts.pr, sha: opts.sha, base: apiBase, baseSha: apiBaseSha, grade: opts.grade, reviewKind: opts.review_kind,
-    root: receiptRoot(env), cwd, policy, branchPolicy: loadActiveBranchPolicy(policyPath),
+    root: receiptRoot(env), cwd, policy, branchPolicy,
   });
   const lines = [
     `검수 전 확인(쓰기 없음): PR #${opts.pr} HEAD ${opts.sha.slice(0, 12)} · 등급 ${opts.grade}(${opts.review_kind}) · base ${apiBase}(API)`,

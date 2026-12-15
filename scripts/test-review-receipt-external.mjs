@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { DEFAULT_POLICY_PATH, EVIDENCE_PATH, checkReceipt, loadBranchPolicy, loadReviewPolicy, sha256Hex, verifyReviewReceipt, writeReviewReceipt, receiptRoot, buildCheckContext, buildExternalSummary, canonicalSummary } from "./lib/review-receipt.mjs";
-import { loadReviewPolicyTrusted, externalEligibilityForPr, RECEIPT_REASON } from "./lib/review-receipt.mjs";
+import { loadReviewPolicyTrusted, externalEligibilityForPr, harnessSnapshot, RECEIPT_REASON } from "./lib/review-receipt.mjs";
 import { parseCliArgs, runRecord } from "./review-receipt.mjs";
 import { evaluateMergeReceiptGuard } from "./lib/review-receipt-merge-guard.mjs";
 
@@ -502,15 +502,55 @@ t("RPL-366-14 (D-M01). 정책 파일이 없는 대상 저장소(origin/dev 는 �
   const out = verifyReviewReceipt({ repo: REPO, pr: p, sha: r.head, env, root, cwd: r.dir, base: "dev", baseSha: r.base0, branchPolicy: bp });
   assert.equal(out.ok, true, out.message);
 });
-t("RPL-366-15 (M-02). 대상 저장소의 정책 파일을 같은 조건에서 바꿔도 하네스 신뢰 ref 기준으로 외부 적격성을 판정한다", () => {
+t("RPL-366-15 (D-m02). 대상 저장소 정책이 허용·경계 예외를 줘도 하네스 정책이 거부하면 거부한다(대상 정책 무시)", () => {
+  const snap = harnessSnapshot();
+  const fresh = { harnessDevSha: snap.sha };
   const r = mkRepo("no-config-eligibility", { withRef: true, withConfig: false });
-  // 대상 저장소에 관대한 정책이 있어도 무시한다(작업 트리 정책 미사용).
+  const gitIn = (...a) => execFileSync("git", ["-C", r.dir, "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  // 대상 저장소 정책: high 허용, 경계 예외 없음. 하네스 정책은 high 를 허용하지 않고 보호 경로를 막는다.
   fs.mkdirSync(path.join(r.dir, "config"), { recursive: true });
-  fs.writeFileSync(path.join(r.dir, "config", "review-policy.json"), JSON.stringify({ external_review: { allowed_grades: ["low", "standard", "gate", "high"], gate_repos: ["x/y"] } }));
-  const e = externalEligibilityForPr({ repo: REPO, pr: 9, sha: r.head, base: "dev", baseSha: r.base0, grade: "high", reviewKind: "full", root, cwd: r.dir, policy: loadReviewPolicyTrusted(), branchPolicy: bp });
-  assert.equal(e.ok, false, "high 은 하네스 정책 기준으로 거부");
-  const low = externalEligibilityForPr({ repo: REPO, pr: 9, sha: r.head, base: "dev", baseSha: r.base0, grade: "low", reviewKind: "full", root, cwd: r.dir, policy: loadReviewPolicyTrusted(), branchPolicy: bp });
+  fs.writeFileSync(path.join(r.dir, "config", "review-policy.json"), JSON.stringify({ external_review: { allowed_grades: ["low", "standard", "gate", "high"], gate_repos: [REPO] }, delta: { boundary_paths: [], boundary_path_keywords: [] } }));
+  const pol = loadReviewPolicyTrusted(undefined, fresh);
+  const high = externalEligibilityForPr({ repo: REPO, pr: 9, sha: r.head, base: "dev", baseSha: r.base0, grade: "high", reviewKind: "full", root, cwd: r.dir, policy: pol, branchPolicy: bp });
+  assert.equal(high.ok, false, "하네스 정책이 high 를 허용하지 않으면 대상 저장소 정책과 무관하게 거부");
+  // 보호 경로: 대상 정책은 경계를 비웠어도 하네스 경계 기준으로 거부한다.
+  fs.mkdirSync(path.join(r.dir, "scripts"), { recursive: true });
+  fs.writeFileSync(path.join(r.dir, "scripts", "test-git-rules-contract.mjs"), "// protected\n");
+  gitIn("add", "scripts/test-git-rules-contract.mjs"); gitIn("commit", "-q", "-m", "protected");
+  const head2 = gitIn("rev-parse", "HEAD");
+  const prot = externalEligibilityForPr({ repo: REPO, pr: 9, sha: head2, base: "dev", baseSha: r.base0, grade: "low", reviewKind: "full", root, cwd: r.dir, policy: pol, branchPolicy: bp });
+  assert.equal(prot.ok, false, prot.reason);
+  const low = externalEligibilityForPr({ repo: REPO, pr: 9, sha: r.head, base: "dev", baseSha: r.base0, grade: "low", reviewKind: "full", root, cwd: r.dir, policy: pol, branchPolicy: bp });
   assert.equal(low.ok, true, low.reason);
+});
+t("RPL-366-17 (A). 로컬 신뢰 SHA 가 API dev SHA 와 다르거나 조회에 실패하면 외부 검수를 거부하고, 같으면 통과한다", () => {
+  const snap = harnessSnapshot();
+  const r = mkRepo("fresh-ext", { withRef: true, withConfig: false });
+  const p = ++pr;
+  writeReviewReceipt(ext({ pr: p, head_sha: r.head }), { root });
+  const args = { repo: REPO, pr: p, sha: r.head, env, root, cwd: r.dir, base: "dev", baseSha: r.base0, branchPolicy: bp };
+  const stale = verifyReviewReceipt({ ...args, harnessDevSha: "0".repeat(40) });
+  assert.equal(stale.ok, false);
+  assert.match(stale.message, /최신 dev/);
+  const unknown = verifyReviewReceipt({ ...args });
+  assert.equal(unknown.ok, false, "API dev SHA 를 확인하지 못하면 거부");
+  const fresh = verifyReviewReceipt({ ...args, harnessDevSha: snap.sha });
+  assert.equal(fresh.ok, true, fresh.message);
+});
+t("RPL-366-18 (C). GIT_DIR·GIT_WORK_TREE 가 다른 저장소를 가리켜도 하네스 정책은 하네스 스냅샷에서 읽는다", () => {
+  const decoy = mkRepo("decoy-env", { withRef: false, withConfig: true });
+  const snap = harnessSnapshot();
+  const saved = { d: process.env.GIT_DIR, w: process.env.GIT_WORK_TREE };
+  process.env.GIT_DIR = path.join(decoy.dir, ".git");
+  process.env.GIT_WORK_TREE = decoy.dir;
+  try {
+    const pol = loadReviewPolicyTrusted(undefined, { harnessDevSha: snap.sha });
+    assert.equal(pol.snapshotSha, snap.sha);
+    assert.equal(harnessSnapshot().sha, snap.sha);
+  } finally {
+    if (saved.d === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = saved.d;
+    if (saved.w === undefined) delete process.env.GIT_WORK_TREE; else process.env.GIT_WORK_TREE = saved.w;
+  }
 });
 t("RPL-366-16 (M-02). 신뢰 ref 가 없거나 파일을 읽지 못하면 거부한다(작업 트리 fallback 없음)", () => {
   const noRef = mkRepo("no-ref", { withRef: false, withConfig: true });
