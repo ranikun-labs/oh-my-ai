@@ -33,10 +33,13 @@ export function createBacklinkEnumerator({ client, commands, grantTable, consent
     } catch {
       return { complete: false, reason: "read_failed" };
     }
-    // 동의 기록이 없으면 백링크 불변식상 grant도 없다(발급 전에 기록이 필요하다).
-    if (!consent) return { complete: true, grants: [] };
+    // 기록 부재·grantIds 형식 오류는 "빈 목록"이 아니라 확정 불가다(fail-closed). 증명된 빈 목록(기록 있음, grantIds 유효)만 complete다.
+    if (!consent) return { complete: false, reason: "consent_record_absent" };
+    // 백링크 추적 표식이 있고 grantIds가 아예 없으면 증명된 빈 목록이다(Grant가 한 번도 발급되지 않았다). 표식이 없으면 확정 불가다.
+    const ids = consent.grantIds === undefined && consent.backlinkTracked === true ? [] : grantIdsOf(consent);
+    if (ids === null) return { complete: false, reason: "grant_ids_malformed" };
     const grants = [];
-    for (const grantId of grantIdsOf(consent)) {
+    for (const grantId of ids) {
       let item;
       try {
         item = (await client.send(new commands.GetCommand({ TableName: grantTable, Key: { pk: pkFor("Grant", grantId) }, ConsistentRead: true })))?.Item;
@@ -112,7 +115,9 @@ export function createBacklinkProof({ client, commands, grantTable, consentTable
           }
         }
         const rec = consentCache.get(key);
-        if (!rec || !grantIdsOf(rec).includes(grantId)) missing.push(sha256Hex(grantId));
+        // 기록 부재·형식 오류(null)는 누락으로 센다. 증명은 확정된 목록에서만 통과한다.
+        const ids = rec ? grantIdsOf(rec) : null;
+        if (ids === null || !ids.includes(grantId)) missing.push(sha256Hex(grantId));
       }
       startKey = out?.LastEvaluatedKey;
     } while (startKey);

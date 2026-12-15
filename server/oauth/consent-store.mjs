@@ -56,17 +56,21 @@ export const DEFAULT_SCOPE = "mcp:read";
 export function createGrantBacklink({ client, commands, tableName, now = () => Math.floor(Date.now() / 1000) }) {
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   if (typeof tableName !== "string" || tableName === "") throw new Error("동의 테이블 이름이 없다");
-  return async function grantBacklink({ accountId, clientId, grantId }) {
+  return async function grantBacklink({ accountId, clientId, grantId, expected }) {
     if (typeof grantId !== "string" || grantId === "") throw new Error("grantId가 없다");
     const pk = consentKey(accountId, clientId); // 값이 없으면 던진다
+    // 검증한 동의의 결합값(consentRef·consentedAt)이 없으면 쓰지 않는다(fail-closed). 이전 요청이 옛 동의로 Grant를 만드는 경쟁을 막는다.
+    if (typeof expected?.consentRef !== "string" || expected.consentRef === "" || !isNumber(expected?.consentedAt)) {
+      throw new Error("백링크에는 검증한 동의의 consentRef와 consentedAt이 필요하다");
+    }
     try {
       const out = await client.send(new commands.UpdateCommand({
         TableName: tableName,
         Key: { pk },
         UpdateExpression: "ADD #gs :g",
-        ConditionExpression: "attribute_exists(#pk) AND attribute_exists(#ca) AND #ca > :lower AND (attribute_not_exists(#dc) OR #dc < #ca)",
-        ExpressionAttributeNames: { "#gs": "grantIds", "#pk": "pk", "#ca": "consentedAt", "#dc": "disconnectedAt" },
-        ExpressionAttributeValues: { ":g": new Set([grantId]), ":lower": now() - CONSENT_REUSE_WINDOW_SECONDS },
+        ConditionExpression: "attribute_exists(#pk) AND attribute_exists(#ca) AND #ca > :lower AND (attribute_not_exists(#dc) OR #dc < #ca) AND #cr = :boundRef AND #ca = :boundAt",
+        ExpressionAttributeNames: { "#gs": "grantIds", "#pk": "pk", "#ca": "consentedAt", "#dc": "disconnectedAt", "#cr": "consentRef" },
+        ExpressionAttributeValues: { ":g": new Set([grantId]), ":lower": now() - CONSENT_REUSE_WINDOW_SECONDS, ":boundRef": expected.consentRef, ":boundAt": expected.consentedAt },
         ReturnValues: "ALL_NEW", // 같은 UpdateItem에서 발급이 근거로 삼은 동의 시각을 읽는다(원자적)
       }));
       // 이 grant가 근거로 삼은 동의 시각. 발급 시각(issuedAt)과 같다고 가정하지 않는다(계약 (h) consentedAt <= :d).
@@ -94,17 +98,24 @@ export function createGrantSeal({ client, commands, tableName }) {
     if (!isNumber(consentedAt)) throw new Error("봉인 확인에는 grant의 consentedAt이 필요하다");
     const out = await client.send(new commands.GetCommand({ TableName: tableName, Key: { pk: consentKey(accountId, clientId) }, ConsistentRead: true }));
     const rec = out?.Item;
-    const marker = rec?.disconnectedAt;
+    // 동의 기록 부재는 마커 부재와 다르다. 발급 직후 기록이 없으면 봉인을 증명할 수 없다(fail-closed, 호출자가 발급을 막는다).
+    if (rec === undefined) throw new Error("봉인 확인: 동의 기록이 없다");
+    const marker = rec.disconnectedAt;
     return marker === undefined || (isNumber(marker) && marker < consentedAt);
   };
 }
 
-/** 동의 기록의 grantIds를 배열로 읽는다. 없거나 형식이 다르면 빈 배열이다(확정 불가로 본다). */
+/**
+ * 동의 기록의 grantIds를 배열로 읽는다.
+ * - 기록이 있고 grantIds가 유효한 Set·배열이면 목록이다(빈 목록은 증명된 빈 목록이다).
+ * - 기록이 없거나, grantIds가 없거나, 형식이 다르거나, 원소가 문자열이 아니면 null이다(확정 불가). 빈 목록으로 바꾸지 않는다.
+ */
 export function grantIdsOf(record) {
-  const raw = record?.grantIds;
-  if (raw instanceof Set) return [...raw];
-  if (Array.isArray(raw)) return [...raw];
-  return [];
+  if (record === undefined || record === null || typeof record !== "object") return null;
+  const raw = record.grantIds;
+  const list = raw instanceof Set ? [...raw] : Array.isArray(raw) ? [...raw] : null;
+  if (list === null || !list.every((id) => typeof id === "string" && id !== "")) return null;
+  return list;
 }
 
 export function consentKey(accountId, clientId) {
@@ -303,10 +314,10 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
         await client.send(new commands.UpdateCommand({
           TableName: tableName,
           Key: { pk },
-          UpdateExpression: "SET #ca = :new, #ttl = :ttl, #aid = :acc, #cid = :cli, #res = :res, #scp = :scp, #cr = :ref",
+          UpdateExpression: "SET #ca = :new, #ttl = :ttl, #aid = :acc, #cid = :cli, #res = :res, #scp = :scp, #cr = :ref, #bt = :true",
           ConditionExpression: `(attribute_not_exists(#ca) OR #ca < :new) AND (attribute_not_exists(#dc) OR #dc < :new) AND ${dcCondition}`,
-          ExpressionAttributeNames: { "#ca": "consentedAt", "#ttl": "ttl", "#aid": "accountId", "#cid": "clientId", "#res": "resource", "#scp": "scope", "#dc": "disconnectedAt", "#cr": "consentRef" },
-          ExpressionAttributeValues: { ":new": consentedAt, ":ttl": consentTtl(consentedAt), ":acc": accountId, ":cli": clientId, ":res": resource, ":scp": scope, ":ref": consentRef, ...(seenDc === undefined ? {} : { ":seenDc": seenDc }) },
+          ExpressionAttributeNames: { "#ca": "consentedAt", "#ttl": "ttl", "#aid": "accountId", "#cid": "clientId", "#res": "resource", "#scp": "scope", "#dc": "disconnectedAt", "#cr": "consentRef", "#bt": "backlinkTracked" },
+          ExpressionAttributeValues: { ":new": consentedAt, ":ttl": consentTtl(consentedAt), ":acc": accountId, ":cli": clientId, ":res": resource, ":scp": scope, ":ref": consentRef, ":true": true, ...(seenDc === undefined ? {} : { ":seenDc": seenDc }) },
         }));
         return { written: true, idempotent: false };
       } catch (err) {
@@ -353,7 +364,7 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
       const plans = {
         h1: { set: "SET #dc = :d, #did = :id", cond: `${M} AND attribute_exists(#ttl) AND #ttl >= :floor`, values: { ":d": marker, ":floor": floor, ":id": disconnectId } },
         h2: { set: "SET #dc = :d, #did = :id, #ttl = :floor", cond: `${M} AND attribute_exists(#ttl) AND #ttl < :floor`, values: { ":d": marker, ":floor": floor, ":id": disconnectId } },
-        h3: { set: "SET #dc = :d, #did = :id, #ttl = :tomb", cond: `${M} AND attribute_not_exists(#ttl)`, values: { ":d": marker, ":tomb": tomb, ":id": disconnectId } },
+        h3: { set: "SET #dc = :d, #did = :id, #ttl = :tomb, #bt = :true", cond: `${M} AND attribute_not_exists(#ttl)`, values: { ":d": marker, ":tomb": tomb, ":id": disconnectId, ":true": true } },
       };
       let branch = "h1";
       for (let attempt = 1; attempt <= 3; attempt += 1) {
@@ -364,7 +375,7 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
             Key: { pk },
             UpdateExpression: plan.set,
             ConditionExpression: plan.cond,
-            ExpressionAttributeNames: { "#dc": "disconnectedAt", "#ttl": "ttl", "#did": "disconnectId" },
+            ExpressionAttributeNames: { "#dc": "disconnectedAt", "#ttl": "ttl", "#did": "disconnectId", "#bt": "backlinkTracked" },
             ExpressionAttributeValues: plan.values,
             ReturnValuesOnConditionCheckFailure: "ALL_OLD",
           }));

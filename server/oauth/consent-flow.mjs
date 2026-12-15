@@ -13,7 +13,7 @@
 import { readCookie, INTERACTION_COOKIE } from "./identity-bridge.mjs";
 import { isValidConsent } from "./consent-store.mjs";
 import { judgeAccount } from "./account-policy.mjs";
-import { StorageUnavailableError } from "./dynamo-adapter.mjs";
+import { grantConsentScope, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
 const NO_STORE = { "content-type": "application/json", "cache-control": "no-store" };
 const json = (statusCode, payload) => ({ statusCode, headers: NO_STORE, body: JSON.stringify(payload) });
@@ -81,7 +81,7 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     }
 
     // 4) 요청된 scope·resource만 담은 grant. 라이브러리 동의 분기와 같은 방식으로 누락분(details)만 더한다.
-    //    백링크(upsert)가 실패하면 save가 던진다.
+    //    백링크(upsert)가 실패하면 save가 던진다. 백링크는 방금 검증한 consentRef·consentedAt과 기록이 같을 때만 연결된다(O472-M01).
     try {
       const grant = details.grantId
         ? await provider.Grant.find(details.grantId)
@@ -93,7 +93,8 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
       if (missing.missingResourceScopes) {
         for (const [indicator, list] of Object.entries(missing.missingResourceScopes)) grant.addResourceScope(indicator, list.join(" "));
       }
-      const grantId = await grant.save();
+      const bound = { consentRef: record.consentRef, consentedAt: record.consentedAt };
+      const grantId = await grantConsentScope.run(bound, () => grant.save());
       const r = await invokeNode((req, res) => provider.interactionFinished(
         req, res, { consent: { grantId } }, { mergeWithLastSubmission: false },
       ));

@@ -1096,9 +1096,10 @@ describe("라운드 6 · 해제 마커는 disconnectId를 함께 쓰고, 재시�
     let clock = T1;
     const flaky = flakyBacklinkClient(ddb);
     const backlink = createGrantBacklink({ client: flaky.client, commands, tableName: TABLE, now: () => clock });
-    await assert.rejects(backlink({ accountId: ACC, clientId: CLI, grantId: "g1" }));
+    const bound = { consentRef: "r", consentedAt: T1 };
+    await assert.rejects(backlink({ accountId: ACC, clientId: CLI, grantId: "g1", expected: bound }));
     clock = T1 + 200;
-    await backlink({ accountId: ACC, clientId: CLI, grantId: "g1" });
+    await backlink({ accountId: ACC, clientId: CLI, grantId: "g1", expected: bound });
     assert.deepEqual(flaky.captured.map((c) => c.input.ExpressionAttributeValues[":lower"]), [T1 - REUSE, T1 + 200 - REUSE]);
     assert.deepEqual([...ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).grantIds], ["g1"]);
   });
