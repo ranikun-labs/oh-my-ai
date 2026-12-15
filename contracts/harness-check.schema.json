@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oh-my-ai.local/contracts/harness-check.schema.json",
+  "title": "harness_check 도구 계약 (tool_schema_version 1)",
+  "description": "읽기 전용 구조·언어 검사. f1_structure는 F1 보고 구조 advisory 판정, korean_report는 한국어 보고 판정이다. 본문은 저장·로그하지 않는다. 사실 검증(URL·SHA·테스트 결과 진위)은 하지 않는다.",
+  "tool_name": "harness_check",
+  "tool_schema_version": 1,
+  "input": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["check", "text"],
+    "properties": {
+      "check": { "type": "string", "enum": ["f1_structure", "korean_report"] },
+      "text": { "type": "string", "minLength": 1, "maxLength": 20000 }
+    }
+  },
+  "output": {
+    "type": "object",
+    "required": ["schema_version", "tool_schema_version", "check", "verdict", "findings", "advisory_only"],
+    "properties": {
+      "schema_version": { "const": 1 },
+      "tool_schema_version": { "const": 1 },
+      "check": { "type": "string", "enum": ["f1_structure", "korean_report"] },
+      "verdict": { "type": "string", "enum": ["PASS", "FAIL"] },
+      "findings": { "type": "array", "maxItems": 50, "items": { "type": "string", "maxLength": 200 } },
+      "advisory_only": { "const": true },
+      "metrics": {
+        "type": ["object", "null"],
+        "properties": {
+          "hangul": { "type": "number", "minimum": 0 },
+          "latin": { "type": "number", "minimum": 0 }
+        }
+      }
+    }
+  }
+}

@@ -1,10 +1,30 @@
 # 원격 하네스 로컬 MCP 서버 (2단계 뼈대)
 
-읽기 전용 도구 세 개(`model_policy`, `tech_hive_check_draft`, `knowledge_resolve`)를 MCP로 내보내는 서버다. `model_policy`는 기존 로컬 판정 함수(`scripts/lib/model-policy.mjs`)를, `tech_hive_check_draft`는 Tech Hive 게시 전 검사(`scripts/lib/tech-hive-publish-check.mjs`의 `checkPublishDraft`)를 그대로 호출하므로 같은 입력에 같은 답을 낸다.
+읽기 전용 도구(`model_policy`, `tech_hive_check_draft`, `knowledge_resolve`와 하네스 절차 도구 `harness_route`, `harness_procedure`, `harness_check`)를 MCP로 내보내는 서버다. `model_policy`는 기존 로컬 판정 함수(`scripts/lib/model-policy.mjs`)를, `tech_hive_check_draft`는 Tech Hive 게시 전 검사(`scripts/lib/tech-hive-publish-check.mjs`의 `checkPublishDraft`)를 그대로 호출하므로 같은 입력에 같은 답을 낸다.
 
 - 전송: Streamable HTTP, `POST /mcp`, stateless, JSON 응답
 - 주소: `127.0.0.1:8787` (`OH_MY_AI_MCP_PORT`로 포트만 바꿀 수 있다. 호스트는 고정)
 - 계약: `docs/architecture/remote-harness-model-policy-contract.md` §5 (입출력 사본은 `contracts/model-policy.schema.json`, `contracts/tech-hive-check.schema.json`)
+
+## 하네스 절차 도구 3개 (읽기 전용, RPL-277 V0.1)
+
+자연어 요청이 하네스 절차(보고, 한국어 작성, 개발 흐름, 사전 점검 등)를 필요로 할 때 Host(예: Claude)가 절차를 고르고 받아 쓰도록 돕는 도구 세 개다. 서버는 판단하거나 실행하지 않고, 공개 요약과 단순 일치 결과만 돌려준다.
+
+- `harness_route`: 입력 `request`(1~2000자), `task_type?`(영문·숫자·`._-`, 64자 이하). `skills/skill-index.json`의 `routing.triggers`·`keywords`·`task_types`를 단순 일치로 보고 후보 최대 3개를 준다. 각 후보는 `name`, `summary`, `why`(일치한 색인 키워드), `risk_level`, `next`를 가진다. `visibility: hidden` 스킬은 제외한다. 요청 원문은 저장·로그·응답 어디에도 남기지 않는다.
+- `harness_procedure`: 입력 `procedure` 하나(`f1_report`, `korean_writing`, `dev_main_flow`, `senior_preflight`, `f4_goal_closure_basic`, `runtime_support`). 출력은 `procedure`, `title`, `when_to_use`, `steps[]`, `checklist[]`, `limits[]`, `source_version`. 내용은 `contracts/harness-procedures.v1.json`의 공개 요약만 쓴다. `runtime_support`는 `capabilities/runtime-capabilities.json`에서 런타임별 지원 상태와 제약만 덧붙이고, 검증 기록·식별 정보(`last_verified_by`, `evidence_refs`, `source` 등)는 주지 않는다. `f4_goal_closure_basic`의 `limits`에는 "서버가 자동 실행하지 않는다, Host에서 사용자가 승인한 범위만 한다"가 명시된다.
+- `harness_check`: 입력 `check`(`f1_structure` | `korean_report`), `text`(1~20000자). 출력 `verdict`(PASS | FAIL), `findings[]`(최대 50개, 각 200자 이하), `advisory_only: true`, `metrics`(한국어 보고만). `f1_structure`는 `scripts/f1-report-advisory.mjs`의 `checkF1Report`, `korean_report`는 `scripts/lib/korean-report-guard.mjs`의 판정을 그대로 쓴다. 처리 시간은 2초 Worker 제한, 동시 실행은 2개까지다(넘으면 대기 없이 거부). 본문은 저장·로그하지 않는다. 단, `findings`의 F1 지적 문장에는 입력의 짧은 조각(200자 이하)이 들어갈 수 있다.
+
+계약 사본: `contracts/harness-route.schema.json`, `contracts/harness-procedure.schema.json`, `contracts/harness-check.schema.json`.
+
+**한계 (반드시 읽을 것)**
+
+- MCP는 Host가 이 도구를 부르도록 강제할 수 없다. 자연어 요청에서 고를지는 Host와 description에 달려 있다.
+- `harness_check`는 형식과 언어만 본다. F2·F3·F6 판정(사실 근거, 독립 검토, 게이트 통과 여부)은 제공하지 않는다. URL·SHA·테스트 결과의 진위도 확인하지 않는다.
+- F4(목표 연속 실행)는 서버가 실행하지 않는다. `harness_procedure`는 절차 요약만 준다.
+- `harness_route`의 `next`는 항상 `harness_procedure`를 가리키지만, 모든 스킬이 공개 절차 6개 중 하나와 대응하지는 않는다.
+- 매칭은 단순 키워드·의도 일치다. 의미 이해나 순위 학습은 없다.
+- 베타 모드(`OH_MY_AI_BETA_MODE`)에서는 이 도구들이 목록에서 숨겨진다 (기존 베타 정책 그대로).
+- 배포 패키지에는 `skills/skill-index.json`, `capabilities/runtime-capabilities.json`, 새 계약 파일과 `scripts/f1-report-advisory.mjs`를 넣었다. 실제 배포는 하지 않았다 (NOT_RUN).
 
 ## 도구: tech_hive_check_draft (Tech Hive 게시 전 검사)
 
