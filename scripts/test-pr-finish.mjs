@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // RPL-330: pr-finish 테스트. 가짜 gh만 사용하며 실제 GitHub에는 접근하지 않는다.
 import assert from "node:assert/strict";
-import { finishPr, parseArgs, exitCodeFor, renderText, EXIT } from "./pr-finish.mjs";
+import { finishPr, parseArgs, parseSchedule, exitCodeFor, renderText, EXIT } from "./pr-finish.mjs";
 
 const SHA = "a".repeat(40);
 const OTHER = "b".repeat(40);
@@ -235,5 +235,113 @@ await t("RPL-342: 병합 실패 경로에는 후속 안내가 없고 종료 코�
   assert.notEqual(EXIT.review_receipt_evidence_insufficient, EXIT.review_receipt_insufficient);
   n++; console.log("ok - RPL-460: 증거 부족 사유는 전용 종료 코드 25로 보고된다");
 }
+
+// RPL-522: CI 대기 일정. sleep 인자를 기록해 간격 순서·상한·하위 호환을 검증한다. 실제 대기는 하지 않는다.
+function timed(runs, prs = [pr()]) {
+  const f = fake({ prs, runs });
+  const sleeps = [];
+  f.sleep = async (ms) => { sleeps.push(ms); };
+  return { f, sleeps };
+}
+const SCHED = { repo: "o/r", pr: 7, sha: SHA, timeoutMin: 25, dryRun: false };
+const pend = (k) => Array.from({ length: k }, () => [run("ci", "in_progress")]);
+const DEFAULT_SLEEPS_MS = [300, 300, 180, 120, 60].map((s) => s * 1000);
+
+await t("RPL-522: 기본 일정(5,5,3,2,1분) 순서대로 기다리고 성공하면 병합", async () => {
+  const { f, sleeps } = timed([...pend(6), [run("ci", "completed", "success")]]);
+  const r = await finishPr(SCHED, f);
+  assert.equal(r.merged, true);
+  assert.deepEqual(sleeps, [...DEFAULT_SLEEPS_MS, 120 * 1000]);
+  assert.equal(f.calls.filter((c) => c.join(" ").includes("/check-runs")).length, 7);
+});
+
+await t("RPL-522: 일정을 다 쓰면 2분 간격으로 반복한다", async () => {
+  const { f, sleeps } = timed([...pend(4), [run("ci", "completed", "success")]]);
+  const r = await finishPr({ ...SCHED, scheduleMin: [1] }, f);
+  assert.equal(r.merged, true);
+  assert.deepEqual(sleeps, [60000, 120000, 120000, 120000]);
+});
+
+await t("RPL-522: timeout 상한 25분 — 다음 sleep이 넘으면 기존 timeout으로 끝난다", async () => {
+  const { f, sleeps } = timed(pend(30));
+  const r = await finishPr(SCHED, f);
+  assert.equal(r.stopped_reason, "timeout");
+  assert.equal(exitCodeFor(r), EXIT.timeout);
+  // 누적 1440초(24분)까지 기다린 뒤, 다음 120초는 1560초가 되어 1500초 상한을 넘으므로 멈춘다.
+  assert.deepEqual(sleeps, [...DEFAULT_SLEEPS_MS, 120000, 120000, 120000, 120000]);
+  assert.equal(sleeps.reduce((a, b) => a + b, 0), 1440000);
+  assert.equal(merges(f).length, 0);
+});
+
+await t("RPL-522: timeout 경계 — 정확히 상한에 닿는 sleep은 허용, 넘는 sleep은 거부", async () => {
+  const ok = timed(pend(30));
+  assert.equal((await finishPr({ ...SCHED, timeoutMin: 24 }, ok.f)).stopped_reason, "timeout");
+  assert.equal(ok.sleeps.reduce((a, b) => a + b, 0), 1440000);
+  const cut = timed(pend(30));
+  assert.equal((await finishPr({ ...SCHED, timeoutMin: 23 }, cut.f)).stopped_reason, "timeout");
+  assert.deepEqual(cut.sleeps, [...DEFAULT_SLEEPS_MS, 120000, 120000, 120000]);
+  assert.equal(cut.sleeps.reduce((a, b) => a + b, 0), 1320000);
+});
+
+await t("RPL-522: 기본 옵션(parseArgs 무지정)은 기본 일정으로 기다린다", async () => {
+  const ok = ["--repo", "o/r", "--pr", "7", "--sha", SHA];
+  const { f, sleeps } = timed([...pend(2), [run("ci", "completed", "success")]]);
+  const r = await finishPr({ ...parseArgs(ok), timeoutMin: 25 }, f);
+  assert.equal(r.merged, true);
+  assert.deepEqual(sleeps, [300000, 300000]);
+});
+
+await t("RPL-522: --interval-sec 는 고정 간격으로 동작한다(하위 호환)", async () => {
+  const { f, sleeps } = timed([...pend(3), [run("ci", "completed", "success")]]);
+  const r = await finishPr({ ...SCHED, intervalSec: 30 }, f);
+  assert.equal(r.merged, true);
+  assert.deepEqual(sleeps, [30000, 30000, 30000]);
+  const args = parseArgs(["--repo", "o/r", "--pr", "7", "--sha", SHA, "--interval-sec", "30"]);
+  assert.equal(args.intervalSec, 30);
+  assert.equal(args.scheduleMin, undefined);
+});
+
+await t("RPL-522: mergeable 재조회 간격은 최대 5초(일정 모드·고정 모드 모두)", async () => {
+  const flaky = () => [pr(), pr({ mergeable: null }), pr({ mergeable: true })];
+  const a = timed([[run("ci", "completed", "success")]], flaky());
+  assert.equal((await finishPr(SCHED, a.f)).merged, true);
+  assert.deepEqual(a.sleeps, [5000]);
+  const b = timed([[run("ci", "completed", "success")]], flaky());
+  assert.equal((await finishPr({ ...SCHED, intervalSec: 3 }, b.f)).merged, true);
+  assert.deepEqual(b.sleeps, [3000]);
+});
+
+await t("RPL-522: 체크가 끝내 없으면 첫 재확인(5분) 뒤 no_checks로 멈춘다(기존 2분 유예 대신 일정의 첫 간격)", async () => {
+  const { f, sleeps } = timed([[]]);
+  const r = await finishPr(SCHED, f);
+  assert.equal(r.stopped_reason, "no_checks");
+  assert.deepEqual(sleeps, [300000]);
+});
+
+await t("RPL-522: --schedule 파싱과 기본값", async () => {
+  assert.deepEqual(parseSchedule("3,1"), [3, 1]);
+  assert.deepEqual(parseSchedule(" 5 , 2.5 "), [5, 2.5]);
+  assert.equal(parseArgs(["--repo", "o/r", "--pr", "7", "--sha", SHA, "--schedule", "3,1"]).scheduleMin.join(","), "3,1");
+});
+
+await t("RPL-522: --schedule 과 --interval-sec 를 함께 주면 오류", async () => {
+  const base = ["--repo", "o/r", "--pr", "7", "--sha", SHA];
+  assert.throws(() => parseArgs([...base, "--schedule", "5,5", "--interval-sec", "30"]), /함께/);
+  assert.throws(() => parseArgs([...base, "--interval-sec", "30", "--schedule", "5,5"]), /함께/);
+});
+
+await t("RPL-522: 잘못된 --schedule 값은 오류", async () => {
+  for (const bad of ["", " ", "5,,3", "5,", ",5", "5,0", "5,-1", "abc", "5,NaN", "Infinity"]) {
+    assert.throws(() => parseSchedule(bad), /--schedule/, JSON.stringify(bad));
+    assert.throws(() => parseArgs(["--repo", "o/r", "--pr", "7", "--sha", SHA, "--schedule", bad]), /--schedule/, JSON.stringify(bad));
+  }
+});
+
+await t("RPL-522: 잘못된 --interval-sec 값은 오류", async () => {
+  const base = ["--repo", "o/r", "--pr", "7", "--sha", SHA];
+  for (const bad of ["", "0", "-3", "abc", "NaN", "Infinity"]) {
+    assert.throws(() => parseArgs([...base, "--interval-sec", bad]), /--interval-sec/, JSON.stringify(bad));
+  }
+});
 
 console.log(`pr-finish: ${n} tests passed`);
