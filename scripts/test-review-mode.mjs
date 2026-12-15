@@ -12,7 +12,7 @@ import { externalEligibilityForPr, externalCoverProblem } from "./lib/review-rec
 import { parseCliArgs, runEligibility } from "./review-receipt.mjs";
 
 const policy = loadReviewPolicy(DEFAULT_POLICY_PATH);
-// 정책 파일 값을 작업 트리에서 직접 읽는다(테스트 고정). 실제 판정은 신뢰 기준(origin/master)을 쓴다.
+// 정책 파일 값을 작업 트리에서 직접 읽는다(테스트 고정). 실제 판정은 신뢰 기준(origin/dev)을 쓴다.
 const bp = loadBranchPolicy(DEFAULT_POLICY_PATH, { trust: "file" });
 const REPO = "ranikun-labs/oh-my-ai";
 const SAFE_FILES = ["docs/context/note.md"];

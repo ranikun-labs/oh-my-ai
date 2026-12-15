@@ -21,7 +21,22 @@
       "limits": [
         "구조 검사는 형식만 본다. URL·SHA·테스트 결과의 진위, 독립 검토 여부는 확인하지 않는다.",
         "Native 호출 성공을 증명하지 않는다. CI·로컬 검증 결과와 구분해 적는다."
-      ]
+      ],
+      "route": {
+        "skill": "f1",
+        "risk_level": "low",
+        "summary": "개발·목표 결과를 정식 F1 보고로 정리하는 절차",
+        "keywords": [
+          "보고서",
+          "f1",
+          "개발 결과",
+          "결과 보고",
+          "정식 보고"
+        ],
+        "task_types": [
+          "reporting-f1"
+        ]
+      }
     },
     "korean_writing": {
       "title": "한국어 보고 작성",
@@ -40,7 +55,24 @@
       "limits": [
         "문장 번역의 정확성은 판정하지 않는다. 언어 비율만 본다.",
         "짧은 텍스트(영문 200자 미만)는 영어 위주 판정에서 제외된다."
-      ]
+      ],
+      "route": {
+        "skill": "engineering-communication-ko",
+        "risk_level": "low",
+        "summary": "보고·문서를 한국어로 쉽고 정확하게 쓰는 절차",
+        "keywords": [
+          "한국어",
+          "쉽게",
+          "이해하기 쉽게",
+          "정리해",
+          "번역",
+          "한글화"
+        ],
+        "task_types": [
+          "reporting",
+          "korean-writing"
+        ]
+      }
     },
     "dev_main_flow": {
       "title": "개발 대표 흐름 (dev-main-flow)",
@@ -62,7 +94,24 @@
       "limits": [
         "MCP 도구는 이 절차를 알려줄 뿐 실행을 강제하지 않는다.",
         "병합·배포·운영 설정 변경은 이 절차만으로 승인되지 않는다. Owner 승인 범위 안에서만 한다."
-      ]
+      ],
+      "route": {
+        "skill": "dev-main-flow",
+        "risk_level": "medium",
+        "summary": "승인된 개발 요청을 구현·테스트·검수까지 이어가는 대표 흐름",
+        "keywords": [
+          "개발",
+          "구현",
+          "검수",
+          "기능 만들",
+          "PR 올려",
+          "병합"
+        ],
+        "task_types": [
+          "development",
+          "dev-main-flow"
+        ]
+      }
     },
     "senior_preflight": {
       "title": "시니어 사전 점검 (senior Preflight·Prompt Preflight)",
@@ -83,7 +132,23 @@
       "limits": [
         "이 절차는 1회 보정이다. 반복 Review나 전체 재조사는 포함하지 않는다.",
         "독립 Review를 대신하지 않는다."
-      ]
+      ],
+      "route": {
+        "skill": "senior",
+        "risk_level": "medium",
+        "summary": "설계·계약·위험을 착수 전에 점검하는 시니어 사전 점검 절차",
+        "keywords": [
+          "검토",
+          "설계",
+          "위험",
+          "리스크",
+          "문제가 있는지"
+        ],
+        "task_types": [
+          "design-review",
+          "preflight"
+        ]
+      }
     },
     "f4_goal_closure_basic": {
       "title": "F4 목표 마감 (기본 절차, 명시 호출 전용)",
@@ -102,7 +167,21 @@
       "limits": [
         "서버가 자동 실행하지 않는다. Host에서 사용자가 승인한 범위만 수행한다.",
         "승인 없는 고비용 모델이나 높은 추론 강도로 바꾸지 않는다."
-      ]
+      ],
+      "route": {
+        "skill": "adaptive-goal-closure",
+        "risk_level": "high",
+        "summary": "승인된 목표를 명시 호출 범위 안에서 이어가는 F4 기본 절차",
+        "keywords": [
+          "목표",
+          "계속 진행",
+          "승인한 목표",
+          "이어서 진행"
+        ],
+        "task_types": [
+          "goal-closure"
+        ]
+      }
     },
     "runtime_support": {
       "title": "실행 환경 지원 현황 (공개 표)",
@@ -116,7 +195,20 @@
       ],
       "limits": [
         "공개 표에 있는 지원 여부와 제약만 보여 준다. 검증 기록과 식별 정보는 포함하지 않는다."
-      ]
+      ],
+      "route": {
+        "skill": null,
+        "risk_level": "low",
+        "summary": "실행 환경(런타임)별 지원 여부와 제약을 확인하는 공개 표",
+        "keywords": [
+          "런타임",
+          "지원 여부",
+          "지원되는 기능"
+        ],
+        "task_types": [
+          "runtime-support"
+        ]
+      }
     }
   }
 }

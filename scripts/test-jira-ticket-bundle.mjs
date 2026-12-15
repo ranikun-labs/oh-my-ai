@@ -167,3 +167,13 @@ assert.match(r.report.allowed_next_step, /fail-closed/);
 process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR = ledgerOk;
 fs.rmSync(blocker, { force: true });
 console.log("passed: bundle-create-stage-replay-fail-closed");
+
+// 8. §8.3 설정(metadata.task_83)이 든 자식은 묶음에서 Preview 이전에 거부한다. Legacy Create로 대체하지 않는다(Create 0, 검색 0)
+const task83Child = mkItem("Bundle task83", { task_83: { effective: { status: "EFFECTIVE" } } });
+const task83Start = run({ event: "bundle_start", runtime: "codex", items: [task83Child, mkItem("Bundle plain")], capabilities, runtime_evidence });
+assert.equal(task83Start.required_action, null, "task_83 child must not reach search or Create");
+assert.equal(task83Start.report.search_attempted, false);
+assert.equal(task83Start.report.create_attempted, false);
+assert.equal(task83Start.report.approval_status, "blocked");
+assert.ok(task83Start.report.item_problems.some((p) => p.index === 0 && /§8\.3/.test(p.reason)), JSON.stringify(task83Start.report.item_problems));
+console.log("passed: bundle-rejects-task83-child");

@@ -71,7 +71,7 @@ ohmyai status
   context.preload  0개 (default)
   integration   default: dev · ranikun-labs/oh-my-ai: master,dev (policy-file)
   merge method  rebase (policy-file)
-  review policy <repo>/config/review-policy.json (기준: origin/master)
+  review policy <repo>/config/review-policy.json (기준: origin/dev)
   model policy  not configured
   -- setting vs effective (저장된 값과 실제 동작은 다를 수 있음) --
   update.policy    CHECK → manual only (no automatic run path exists)

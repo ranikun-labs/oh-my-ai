@@ -28,6 +28,8 @@ function itemProblem(item) {
   const { contract, metadata } = item ?? {};
   if (!contract || !metadata) return "contract/metadata 누락";
   if (metadata.target_create != null) return "묶음 생성은 G3 Target Create를 지원하지 않는다";
+  // §8.3 요청을 Legacy Create로 대체하지 않는다(SKILL E.2). 묶음은 §8.3 경로를 지원하지 않으므로 Preview 이전에 막는다.
+  if (metadata.task_83 != null) return "묶음 생성은 §8.3 경로를 지원하지 않는다";
   const missing = missingCreateMetadata(contract, metadata);
   if (missing.length) return `누락 Metadata: ${missing.join(", ")}`;
   if (!hasValidContract(contract)) return "Ticket Contract 검증 실패";

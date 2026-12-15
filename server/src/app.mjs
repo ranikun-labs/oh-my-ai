@@ -32,6 +32,11 @@ export const SERVER_VERSION = "0.1.0";
 // 그 밖의 값(예: "yes", "TRUE", "1")은 모두 켠 것으로 본다(fail-closed): 오타가 노출 범위를 넓히지 않게 한다.
 export const BETA_MODE_ENV = "OH_MY_AI_BETA_MODE";
 const BETA_OFF_VALUES = new Set(["", "0", "false"]);
+// 베타 모드에서 허용하는 도구 목록. 여기 없는 도구는 tools/list에도, tools/call에도 나오지 않는다 (RPL-277 베타 노출).
+// 새 도구를 넣으려면 이 목록과 시험을 같이 바꾼다. 기존 비허용 도구(model_policy, tech_hive_check_draft)는 계속 막는다.
+export const BETA_TOOL_NAMES = new Set([
+  KNOWLEDGE_TOOL_NAME, HARNESS_ROUTE_TOOL_NAME, HARNESS_PROCEDURE_TOOL_NAME, HARNESS_CHECK_TOOL_NAME,
+]);
 export function isBetaMode(env) {
   const raw = env?.[BETA_MODE_ENV];
   if (raw === undefined || raw === null) return false;
@@ -42,7 +47,7 @@ export function isBetaMode(env) {
 export function buildTools({
   env = process.env, runtimeCapabilities = SERVER_RUNTIME_CAPABILITIES, techHiveTimeoutMs,
   techHiveGate, techHiveResourceLimits, knowledgeRepos, knowledgeFetch, knowledgeReadOptions,
-  harnessRouteIndex, harnessCapabilities, harnessCheckTimeoutMs, harnessCheckGate,
+  harnessHiddenSkills, harnessProcedures, harnessCapabilities, harnessCheckTimeoutMs, harnessCheckGate,
 } = {}) {
   const contract = loadToolContract();
   // knowledge_resolve는 격리한다: 계약·허용 목록을 못 읽어도(예: 배포 패키지 누락) 다른 도구는 계속 등록된다.
@@ -85,7 +90,7 @@ export function buildTools({
       inputSchema: loadHarnessRouteContract().input,
       outputSchema: loadHarnessRouteContract().output,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-      run: args => runHarnessRoute(args, { index: harnessRouteIndex }),
+      run: args => runHarnessRoute(args, { hiddenSkills: harnessHiddenSkills, procedures: harnessProcedures }),
       validateInput: validateHarnessRouteInput,
       validateOutput: harnessRouteOutputErrors,
     },
@@ -111,8 +116,8 @@ export function buildTools({
       validateOutput: harnessCheckOutputErrors,
     },
   ];
-  // 베타 모드면 knowledge_resolve만 남긴다. 목록에서 빠진 도구는 tools/call에서도 "알 수 없는 도구"가 된다.
-  if (isBetaMode(env)) return all.filter(tool => tool.name === KNOWLEDGE_TOOL_NAME);
+  // 베타 모드면 BETA_TOOL_NAMES(knowledge_resolve와 하네스 도구 3개)만 남긴다. 목록에서 빠진 도구는 tools/call에서도 "알 수 없는 도구"가 된다.
+  if (isBetaMode(env)) return all.filter(tool => BETA_TOOL_NAMES.has(tool.name));
   return all;
 }
 

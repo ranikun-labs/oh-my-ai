@@ -134,11 +134,11 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
   - 값은 600 권한의 임시 환경변수 파일로만 전달하고 stdout·stderr·로그에 쓰지 않는다. 형식이 영숫자·밑줄이 아니면 중단한다.
 - 회전: 새 PAT를 만든 뒤 같은 이름으로 secret을 덮어쓰고, deploy를 다시 실행한다. 옛 PAT는 GitHub에서 폐기한다. deploy가 함수 환경변수를 다시 쓰므로 Owner가 함수 값을 따로 고칠 필요는 없다.
 
-## 공개 베타 설정 (knowledge_resolve 허용 목록, Beta 모드)
+## 공개 베타 설정 (허용 목록 4개, Beta 모드)
 
 - 두 값은 secret이 아니다. 저장소 Actions **변수**(Settings → Secrets and variables → Actions → Variables)로 준다. 값은 이 문서와 스크립트 출력에 쓰지 않는다. (Actions 실행 화면의 환경 변수 머리말에는 보인다.)
   - `OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST`: 공개로 읽을 `owner/repo` 목록, 쉼표로 구분.
-  - `OH_MY_AI_BETA_MODE`: `1` 또는 `true`면 Beta 모드(`knowledge_resolve`만 노출). 그 밖의 켜진 값도 켠 것으로 본다.
+  - `OH_MY_AI_BETA_MODE`: `1` 또는 `true`면 Beta 모드(허용 목록 4개(`BETA_TOOL_NAMES`: `knowledge_resolve`, `harness_route`, `harness_procedure`, `harness_check`)만 노출). `harness_check`는 요청마다 Worker를 실행한다. 그 밖의 켜진 값도 켠 것으로 본다.
 - 전달 경로: 워크플로 job `env`의 `vars.*` → `lambda-pilot.sh deploy`가 함수 환경변수로 넣는다. 배포마다 값을 다시 쓰므로, 실행 환경 값이 비면 함수에 이미 있는 값을 유지한다. 그래서 배포해도 설정이 사라지지 않는다.
 - 빈 허용 목록 거부: 실행 환경 값과 함수 값이 모두 없으면 배포를 AWS 쓰기 전에 중단한다. 빈 목록이면 `knowledge_resolve`가 모든 레포를 거부하기 때문이다(조용한 전면 거부 방지).
   - 의도한 빈 목록이면 로컬에서 `ALLOW_EMPTY_KNOWLEDGE_ALLOWLIST=1`을 주고 deploy를 실행한다. workflow에는 이 변수를 연결하지 않는다.

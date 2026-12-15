@@ -162,14 +162,16 @@ describe("문서 본문의 지시문은 데이터일 뿐 실행하지 않는다"
 describe("Beta 모드 (OH_MY_AI_BETA_MODE, 기본 off)", () => {
   const names = env => buildTools({ knowledgeRepos: REPOS, env }).map(t => t.name).sort();
   const ALL = ["harness_check", "harness_procedure", "harness_route", "knowledge_resolve", "model_policy", "tech_hive_check_draft"];
+  // 베타 허용 목록 (RPL-277 베타 노출): knowledge_resolve + 하네스 도구 3개. model_policy·tech_hive_check_draft는 계속 막힌다.
+  const BETA_NAMES = ["harness_check", "harness_procedure", "harness_route", "knowledge_resolve"];
 
   test("플래그가 없으면 기본 도구(RPL-277 하네스 도구 3개 포함)가 모두 등록된다", () => {
     assert.deepEqual(names({}), ALL);
   });
 
-  test("플래그가 1 또는 true이면 knowledge_resolve만 남는다", () => {
+  test("플래그가 1 또는 true이면 허용 목록(knowledge_resolve와 하네스 도구 3개)만 남는다", () => {
     for (const v of ["1", "true"]) {
-      assert.deepEqual(names({ OH_MY_AI_BETA_MODE: v }), ["knowledge_resolve"], `값 ${v}`);
+      assert.deepEqual(names({ OH_MY_AI_BETA_MODE: v }), BETA_NAMES, `값 ${v}`);
     }
   });
 
@@ -181,11 +183,11 @@ describe("Beta 모드 (OH_MY_AI_BETA_MODE, 기본 off)", () => {
 
   test("알 수 없는 값은 켠 것으로 본다(fail-closed: 오타가 노출을 넓히지 않게 한다)", () => {
     for (const v of ["yes", "TRUE", "on", "enabled", "1 "]) {
-      assert.deepEqual(names({ OH_MY_AI_BETA_MODE: v }), ["knowledge_resolve"], `값 "${v}"`);
+      assert.deepEqual(names({ OH_MY_AI_BETA_MODE: v }), BETA_NAMES, `값 "${v}"`);
     }
   });
 
-  test("Beta 모드의 tools/list에는 knowledge_resolve만 나오고, 숨긴 도구 호출은 거부된다", async () => {
+  test("Beta 모드의 tools/list는 허용 목록(knowledge_resolve + 하네스 3개)만 보이고, 숨긴 도구 호출은 거부된다", async () => {
     const server = createMcpServer({
       knowledgeRepos: REPOS,
       knowledgeFetch: fakeGithub(fixtures()).fetchImpl,
@@ -197,8 +199,10 @@ describe("Beta 모드 (OH_MY_AI_BETA_MODE, 기본 off)", () => {
     await client.connect(clientT);
     try {
       const { tools } = await client.listTools();
-      assert.deepEqual(tools.map(t => t.name), ["knowledge_resolve"]);
-      const hidden = await client.callTool({ name: "model_policy", arguments: { mode: "default" } });
+      assert.deepEqual(tools.map(t => t.name).sort(), BETA_NAMES);
+      const hidden = await client.callTool({ name: "model_policy", arguments: { operation: "default", role: "r", runtime: "r", risk: "low" } });
+      const hiddenTech = await client.callTool({ name: "tech_hive_check_draft", arguments: { draft: "x" } });
+      assert.equal(hiddenTech.isError, true, "베타에서 tech_hive_check_draft 호출이 거부되지 않았다");
       assert.equal(hidden.isError, true, "숨긴 도구 호출이 거부되지 않았다");
     } finally {
       await client.close();

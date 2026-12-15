@@ -434,16 +434,30 @@ describe("/revoke (RFC 7009): 토큰 폐기와 grant 폐기", () => {
 describe("결합 테스트 (실제 기능을 켜기 전 통과 조건)", () => {
   beforeEach(() => clearGithubSnapshotCache());
 
-  test("Beta ON + OAuth ON: tools/list와 tools/call은 knowledge_resolve만 허용한다", async () => {
+  // 인증 게이트 시험 기대값은 Owner가 승인한 베타 허용 목록(knowledge_resolve + 하네스 도구 3개)에 맞춘다 (RPL-277).
+  // 인증 판정 로직은 바꾸지 않는다. 이 시험은 허용 목록 반영과 인증 거부가 그대로인지만 본다.
+  test("Beta ON + OAuth ON: tools/list와 tools/call은 허용 목록(knowledge_resolve + 하네스 3개)만 보이고, model_policy·tech_hive_check_draft는 list와 call 모두에서 거부된다", async () => {
     const verifyAccess = async () => ({ ok: true, accountId: ACCOUNT, clientId: CLIENT_ID, grantId: "g", scope: "mcp:read" });
     const handler = createLambdaHandler({ ...liveEnv(), OH_MY_AI_BETA_MODE: "1" }, { verifyAccess });
     const list = JSON.parse((await handler(mcpEvent({ auth: "Bearer good", body: LIST_BODY }))).body);
-    assert.deepEqual(list.result.tools.map((t) => t.name), ["knowledge_resolve"]);
-    const call = JSON.parse((await handler(mcpEvent({
-      auth: "Bearer good",
-      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "model_policy", arguments: { mode: "default" } } }),
-    }))).body);
-    assert.ok(call.error || call.result?.isError, "숨긴 도구 호출은 성공하면 안 된다");
+    assert.deepEqual(list.result.tools.map((t) => t.name).sort(), ["harness_check", "harness_procedure", "harness_route", "knowledge_resolve"]);
+    for (const hidden of ["model_policy", "tech_hive_check_draft"]) {
+      const call = JSON.parse((await handler(mcpEvent({
+        auth: "Bearer good",
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: hidden, arguments: {} } }),
+      }))).body);
+      assert.ok(call.error || call.result?.isError, `${hidden} 호출은 성공하면 안 된다`);
+    }
+  });
+
+  test("Beta ON + OAuth ON: 하네스 도구 3개도 인증이 없거나 잘못된 토큰이면 401로 거부된다", async () => {
+    const verifyAccess = async () => ({ ok: false, status: 401 });
+    const handler = createLambdaHandler({ ...liveEnv(), OH_MY_AI_BETA_MODE: "1" }, { verifyAccess, authFailureLimit: { perIpPerMinute: 50, now: () => 1_000_000 } });
+    for (const name of ["harness_route", "harness_procedure", "harness_check"]) {
+      const body = JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name, arguments: {} } });
+      assert.equal((await handler(mcpEvent({ auth: "Bearer bad-token", body, ip: "198.51.100.21" }))).statusCode, 401, `${name} 잘못된 토큰`);
+      assert.equal((await handler(mcpEvent({ body, ip: "198.51.100.22" }))).statusCode, 401, `${name} 인증 없음`);
+    }
   });
 
   test("허용 목록에 없는 공개 레포와 허용된 비공개 레포는 모두 읽지 않는다", async () => {

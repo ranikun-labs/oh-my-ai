@@ -96,7 +96,10 @@ check("대조군 정식 ID fx-opus-5 는 standard(medium 강도)에서 통과한
 check("MAJOR-01 앞뒤 공백이 섞인 비활성 모델(' FX-HAIKU-9')은 차단한다(수정 전 unmatched 통과)", () => {
   const a = RR.resolveModelAlias(pol, "anthropic", " FX-HAIKU-9");
   assert.equal(a.blocked, true, JSON.stringify(a));
-  assert.equal(verdict("Q", { reviewer_model: " FX-HAIKU-9" }).ok, false);
+  // 형식 검사가 기록 단계에서 던지거나, 기록이 통과해도 판정에서 거부해야 한다(둘 다 차단).
+  let blockedByShape = false;
+  try { blockedByShape = verdict("Q", { reviewer_model: " FX-HAIKU-9" }).ok === false; } catch (e) { blockedByShape = /공백|제어 문자/.test(e.message); }
+  assert.equal(blockedByShape, true);
 });
 
 // MAJOR-03 E2E: 실제 runRecord 로 별칭 정규화된 STRICT(gate) 기준 full 을 만든 뒤 Delta 를 검증한다.
