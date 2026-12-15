@@ -135,7 +135,7 @@ export function createDisconnectService({ consent, familyRevoke, store, now = ()
       // 마커와 폐기는 저장된 :d를 쓴다. 재시도가 새 시각으로 범위를 넓히지 않게 한다.
       let marker;
       try {
-        marker = await consent.disconnect({ accountId, clientId, disconnectedAt: rec.d });
+        marker = await consent.disconnect({ accountId, clientId, disconnectedAt: rec.d, disconnectId: rec.disconnectId });
       } catch {
         return { status: "incomplete", disconnectId: rec.disconnectId };
       }
