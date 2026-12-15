@@ -215,7 +215,8 @@ t("CLI: 외부 검수의 모델·강도 옵션, 누락된 필수 옵션, high �
   const git = (...a) => execFileSync("git", ["-C", repoDir, "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   const commit = (rel, text) => { fs.mkdirSync(path.dirname(path.join(repoDir, rel)), { recursive: true }); fs.writeFileSync(path.join(repoDir, rel), text); git("add", "-A"); git("commit", "-q", "-m", rel); return git("rev-parse", "HEAD"); };
   git("init", "-q");
-  const R0 = commit("README.md", "r\n");
+  // 신뢰 ref(origin/dev)에 정책 파일을 둔다(RPL-366 MAJOR-02: 경계 정책은 신뢰 ref 에서 읽는다).
+  const R0 = commit("config/review-policy.json", fs.readFileSync(DEFAULT_POLICY_PATH, "utf8"));
   git("update-ref", "refs/remotes/origin/dev", R0); // PR base(dev) 의 원격 추적 ref
   const A = commit("docs/a.md", "a\n");
   const B = commit("docs/context/b.md", "b\n");
@@ -226,7 +227,7 @@ t("CLI: 외부 검수의 모델·강도 옵션, 누락된 필수 옵션, high �
   let pr = 100;
   const full = (p, sha, o = {}) => writeReviewReceipt(ext({ pr: p, head_sha: sha, ...o }), { root });
   const delta = (p, sha, base, o = {}) => writeReviewReceipt(ext({ pr: p, head_sha: sha, review_kind: "delta", base_sha: base, delta_grade: "low", ...o }), { root });
-  const v = (p, sha) => verifyReviewReceipt({ repo: REPO, pr: p, sha, env, root, cwd: repoDir, base: "dev", branchPolicy: bp });
+  const v = (p, sha) => verifyReviewReceipt({ repo: REPO, pr: p, sha, env, root, cwd: repoDir, base: "dev", baseSha: R0, branchPolicy: bp });
 
   t("외부 Delta 1. 이전 full(외부)이 있고 조상이며 경계 밖 변경이면 통과(경고 1회)", () => {
     const p = ++pr; full(p, A); delta(p, B, A);
@@ -342,7 +343,7 @@ t("RPL-366-3. gate_repos 에 없는 저장소는 거부. 목록이 없거나 형
   assert.equal(gcheck(ext({ grade: "gate" }), { repo: "ranikun-labs/fake-repo" }).ok, false);
   const base = ["low", "standard", "gate"];
   for (const extReview of [{ allowed_grades: base }, { allowed_grades: base, gate_repos: [] }, { allowed_grades: base, gate_repos: "ranikun-labs/oh-my-ai" },
-    { allowed_grades: base, gate_repos: ["not a repo"] }, { allowed_grades: base, gate_repos: [123] }]) {
+    { allowed_grades: base, gate_repos: ["not a repo"] }, { allowed_grades: base, gate_repos: [123] }, { allowed_grades: base, gate_repos: null }]) {
     const r = gcheck(gate(), { b: mkBp(extReview) });
     assert.equal(r.ok, false, JSON.stringify(extReview));
     assert.match(r.message, /gate_repos/);
@@ -386,7 +387,7 @@ fs.mkdirSync(grepoDir, { recursive: true });
 const ggit = (...a) => execFileSync("git", ["-C", grepoDir, "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 const gcommit = (rel, text) => { fs.mkdirSync(path.dirname(path.join(grepoDir, rel)), { recursive: true }); fs.writeFileSync(path.join(grepoDir, rel), text); ggit("add", "-A"); ggit("commit", "-q", "-m", rel); return ggit("rev-parse", "HEAD"); };
 ggit("init", "-q");
-const GR0 = gcommit("README.md", "r\n");
+const GR0 = gcommit("config/review-policy.json", fs.readFileSync(DEFAULT_POLICY_PATH, "utf8"));
 ggit("update-ref", "refs/remotes/origin/dev", GR0);
 const GA = gcommit("docs/a.md", "a\n");
 const GB = gcommit("docs/context/b.md", "b\n");
@@ -395,7 +396,7 @@ const gRoot = receiptRoot(env);
 let gpr = 600;
 const gfull = (p, sha, o = {}) => writeReviewReceipt(gate({ pr: p, head_sha: sha, ...o }), { root: gRoot });
 const gdelta = (p, sha, base, o = {}) => writeReviewReceipt(gate({ pr: p, head_sha: sha, review_kind: "delta", base_sha: base, delta_grade: "low", ...o }), { root: gRoot });
-const gverify = (p, sha, base = "dev") => verifyReviewReceipt({ repo: GREPO, pr: p, sha, env, root: gRoot, cwd: grepoDir, base, branchPolicy: bp });
+const gverify = (p, sha, base = "dev", baseSha = GR0) => verifyReviewReceipt({ repo: GREPO, pr: p, sha, env, root: gRoot, cwd: grepoDir, base, baseSha, branchPolicy: bp });
 
 t("RPL-366-7. gate 외부 Delta: 기준 gate full 이 MERGE_READY 이고 조상이며 경계 밖이면 통과, 경계 파일이면 거부", () => {
   let p = ++gpr; gfull(p, GA); gdelta(p, GB, GA);
@@ -416,7 +417,7 @@ t("RPL-366-8. gate 외부 Delta: 기준 full 에 BLOCKER·MAJOR 가 남아 있�
 
 // 병합 가드 통합: 같은 저장소·영수증으로 evaluateMergeReceiptGuard 를 호출한다. 정책은 파일 값(file)으로 읽고, base 는 deps 로 준다.
 const guardCmd = (p, sha, method = "rebase") => `gh api -X PUT repos/${GREPO}/pulls/${p}/merge${method === null ? "" : ` -f merge_method=${method}`} -f sha=${sha}`;
-const guard = (command, base) => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command }, cwd: grepoDir }, env, { resolveBase: () => base, policyPath: DEFAULT_POLICY_PATH, policyTrust: "file" });
+const guard = (command, base) => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command }, cwd: grepoDir }, env, { resolveBase: () => base, resolveBaseSha: () => GR0, policyPath: DEFAULT_POLICY_PATH, policyTrust: "file" });
 t("RPL-366-9. 가드 통합: dev·rebase·정확한 SHA 의 gate 외부 영수증은 통과, merge_method 생략·base main 은 거부", () => {
   const p = ++gpr; gfull(p, GA);
   assert.equal(guard(guardCmd(p, GA), "dev"), null);
@@ -426,6 +427,53 @@ t("RPL-366-9. 가드 통합: dev·rebase·정확한 SHA 의 gate 외부 영수�
   assert.equal(onMain?.hookSpecificOutput?.permissionDecision, "deny");
   const onMaster = guard(guardCmd(p, GA), "master");
   assert.equal(onMaster?.hookSpecificOutput?.permissionDecision, "deny");
+});
+
+// ---- RPL-366 R1 보완: MAJOR-01(등급 하향 우회), MAJOR-02(오래된 ref·API base SHA), MAJOR-03(혼합 Delta 기준 검사) ----
+t("RPL-366-10 (MAJOR-01 FAIL→PASS). standard 외부 full 이 보호 규칙 파일·신뢰 루트를 바꾸면 거부(이전에는 통과하던 경로)", () => {
+  for (const changed of [["scripts/test-git-rules-contract.mjs"], ["scripts/fixtures/git-rules-section.snapshot.md"], ["hooks/session-start.mjs"], ["docs/context/x.md", "scripts/test-git-rules-contract.mjs"]]) {
+    const r = check(ext(), "dev", SHA, changed);
+    assert.equal(r.ok, false, changed.join(","));
+    assert.match(r.message, /Owner 확인 경로/);
+  }
+  // 보호 경로가 없는 standard 외부 검수는 그대로 통과한다(low·standard 허용 동작 유지).
+  assert.equal(check(ext(), "dev", SHA, ["docs/context/x.md"]).ok, true);
+});
+t("RPL-366-10b (MAJOR-01 하향). gate PR 의 최대 등급 기록이 있는데 standard 로 낮춰 기록하고 보호 파일을 바꾸면 거부", () => {
+  const ctx = { fulls: [gate()], tailMatches: true, changedPaths: null, baseIsAncestor: null };
+  const r = checkReceipt(ext({ repo: GREPO }), { repo: GREPO, pr: PR, sha: SHA }, policy, null, ctx, { base: "dev", repo: GREPO, branchPolicy: bp, externalChanged: ["scripts/test-git-rules-contract.mjs"] });
+  assert.equal(r.ok, false);
+  assert.match(r.message, /등급|Owner 확인 경로/);
+});
+t("RPL-366-11 (MAJOR-02 FAIL→PASS). API base SHA 와 로컬 추적 ref 가 다르면(오래된 ref) 거부, 같으면 통과", () => {
+  const p = ++gpr; gfull(p, GA);
+  const stale = gverify(p, GA, "dev", GB); // 로컬 ref 는 GR0, API base 는 GB → 불일치
+  assert.equal(stale.ok, false);
+  assert.match(stale.message, /변경 파일을 확인할 수 있을 때만/);
+  const missing = gverify(p, GA, "dev", "f".repeat(40)); // 로컬에 없는 객체
+  assert.equal(missing.ok, false);
+  assert.equal(gverify(p, GA, "dev", GR0).ok, true);
+});
+t("RPL-366-12 (MAJOR-03). 외부 full 기준의 내부 Delta 가 조상 관계가 아니면 거부", () => {
+  const p = ++gpr;
+  writeReviewReceipt(ext({ repo: GREPO, pr: p, head_sha: GB, grade: "standard" }), { root: gRoot });
+  writeReviewReceipt(ext({
+    repo: GREPO, pr: p, head_sha: GA, grade: "standard", review_kind: "delta", base_sha: GB, delta_grade: "standard",
+    reviewer_provider: "claude", reviewer_model: "opus", reviewer_effort: "low", reviewer_effort_requested: "low", reviewer_id: "int-rev",
+    external_reviewer: undefined, owner_confirmation: undefined, recorded_by: undefined, verdict_text: undefined, verdict_text_sha256: undefined,
+    reviewer_effort_effective: "low", effort_evidence: "runtime_observed",
+  }), { root: gRoot });
+  const r = gverify(p, GA);
+  assert.equal(r.ok, false);
+  assert.match(r.message, /조상/);
+});
+t("RPL-366-13 (MAJOR-03). 독립성 위반 full(검수자 = 작성자) 다음의 정상 Delta 는 거부", () => {
+  const p = ++gpr;
+  gfull(p, GA, { reviewer_id: "fake-writer", external_reviewer: "fake-writer" });
+  gdelta(p, GB, GA);
+  const r = gverify(p, GB);
+  assert.equal(r.ok, false);
+  assert.match(r.message, /독립/);
 });
 
 fs.rmSync(tmp, { recursive: true, force: true });

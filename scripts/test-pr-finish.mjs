@@ -31,6 +31,34 @@ const merges = (f) => f.calls.filter((c) => c[1] === "-X");
 let n = 0;
 const t = async (name, fn) => { await fn(); n++; console.log(`ok - ${name}`); };
 
+// RPL-366 MAJOR-04: CI 대기 중 base 가 바뀌면 병합하지 않는다(이름 또는 SHA 변경). 처음 조회한 base 와 병합 직전 base 를 비교한다.
+await t("CI 대기 중 base 가 dev 에서 master 로 바뀌면 병합하지 않는다(FAIL→PASS)", async () => {
+  const f = fake({
+    prs: [pr({ base: { ref: "dev", sha: "1".repeat(40) } }), pr({ base: { ref: "master", sha: "2".repeat(40) } })],
+    runs: [[run("ci", "completed", "success")]],
+  });
+  const r = await finishPr(base, f);
+  assert.equal(r.stopped_reason, "base_changed");
+  assert.equal(merges(f).length, 0);
+});
+await t("CI 대기 중 base SHA 만 바뀌어도 병합하지 않는다", async () => {
+  const f = fake({
+    prs: [pr({ base: { ref: "dev", sha: "1".repeat(40) } }), pr({ base: { ref: "dev", sha: "3".repeat(40) } })],
+    runs: [[run("ci", "completed", "success")]],
+  });
+  assert.equal((await finishPr(base, f)).stopped_reason, "base_changed");
+  assert.equal(merges(f).length, 0);
+});
+await t("병합 직전 영수증을 현재 base 로 다시 검증해 거부되면 병합하지 않는다", async () => {
+  const f0 = fake({ prs: [pr({ base: { ref: "dev", sha: "1".repeat(40) } })], runs: [[run("ci", "completed", "success")]] });
+  let calls = 0;
+  const f = { ...f0, verifyReceipt: () => (++calls === 1 ? { ok: true } : { ok: false, stopped_reason: "review_receipt_rejected", message: "재검증 거부" }) };
+  const r = await finishPr(base, f);
+  assert.equal(r.stopped_reason, "review_receipt_rejected");
+  assert.equal(merges(f).length, 0);
+  assert.equal(calls, 2);
+});
+
 await t("시작 시 SHA 불일치는 병합하지 않는다", async () => {
   const f = fake({ prs: [pr({ head: { sha: OTHER } })], runs: [[]] });
   const r = await finishPr(base, f);

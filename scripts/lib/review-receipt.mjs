@@ -263,7 +263,7 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
       const kept = ag.filter((g) => EXTERNAL_GRADE_CEILING.includes(g));
       if (kept.length !== ag.length) out.warnings.push(`external_review.allowed_grades: ${EXTERNAL_GRADE_CEILING.join("|")} 밖의 등급은 무시합니다`);
       const repos = gr === undefined ? [] : Array.isArray(gr) && gr.every((r) => typeof r === "string" && isValidRepo(r)) ? gr : [];
-      if (gr !== undefined && repos.length !== gr.length) out.warnings.push("external_review.gate_repos 는 owner/repo 이름 배열이어야 합니다 → gate 외부 검수 거부");
+      if (gr !== undefined && (!Array.isArray(gr) || repos.length !== gr.length)) out.warnings.push("external_review.gate_repos 는 owner/repo 이름 배열이어야 합니다 → gate 외부 검수 거부");
       out.externalReview = Object.freeze({ allowedGrades: Object.freeze(kept), gateRepos: Object.freeze(repos) });
     }
   }
@@ -328,9 +328,34 @@ export class ReceiptError extends Error {
 }
 
 export function loadReviewPolicy(policyPath = DEFAULT_POLICY_PATH) {
+  let text;
+  try {
+    text = fs.readFileSync(policyPath, "utf8");
+  } catch (e) {
+    throw new ReceiptError(RECEIPT_REASON.policy, `검수 등급 정책 파일을 읽지 못했습니다: ${e.message}`);
+  }
+  return parseReviewPolicyText(text);
+}
+
+// RPL-366 MAJOR-02: 병합 판정의 경계 정책은 신뢰 ref(origin/dev)의 버전으로 읽는다(작업 트리·PR head 의 수정본을 쓰지 않는다).
+// 신뢰 ref 가 없으면(이 저장소 밖에서 호출된 진단·테스트) 작업 트리 파일을 쓴다. 신뢰 ref 가 있는데 파일을 읽지 못하면 fail-closed.
+export function loadReviewPolicyTrusted(cwd, policyPath = DEFAULT_POLICY_PATH) {
+  if (policyPath !== DEFAULT_POLICY_PATH) return loadReviewPolicy(policyPath);
+  const sha = exactRefSha(cwd, BASE_REF_FULL);
+  if (!sha) return loadReviewPolicy(policyPath);
+  let text;
+  try {
+    text = execFileSync("git", ["show", `${sha}:config/review-policy.json`], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS });
+  } catch {
+    throw new ReceiptError(RECEIPT_REASON.policy, `신뢰 기준(${BASE_REF})의 검수 정책 파일을 읽지 못했습니다(fail-closed)`);
+  }
+  return parseReviewPolicyText(text);
+}
+
+function parseReviewPolicyText(text) {
   let raw;
   try {
-    raw = JSON.parse(fs.readFileSync(policyPath, "utf8"));
+    raw = JSON.parse(text);
   } catch (e) {
     throw new ReceiptError(RECEIPT_REASON.policy, `검수 등급 정책 파일을 읽지 못했습니다: ${e.message}`);
   }
@@ -770,6 +795,18 @@ function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
   return { ok: true };
 }
 
+// RPL-366 MAJOR-03: 검수자·작성자 독립성 검사(현재 영수증과 기준 full 에 같이 쓴다). 문제가 없으면 null.
+function independenceProblem(r) {
+  if (typeof r.reviewer_id !== "string" || r.reviewer_id === "") return "reviewer_id가 없어 독립 검수인지 확인할 수 없습니다";
+  if (typeof r.writer_id !== "string" || r.writer_id === "") return "writer_id가 없어 독립 검수인지 확인할 수 없습니다";
+  if (r.reviewer_id === r.writer_id) return "검수자와 작성자가 같아 독립 검수로 인정하지 않습니다";
+  if (r.reviewer_provider === EXTERNAL_PROVIDER) {
+    if (r.external_reviewer !== r.reviewer_id) return "외부 검수자 라벨(external_reviewer)이 reviewer_id 와 달라 인정하지 않습니다";
+    if (r.recorded_by === r.writer_id || r.external_reviewer === r.writer_id) return "외부 검수의 기록자 또는 검수자가 작성자와 같아 독립 검수로 인정하지 않습니다";
+  }
+  return null;
+}
+
 // delta 전용 판정(RPL-395 Delta). PR 등급은 full 이력의 최대 등급이며, delta 는 그 이력의 최신 full 위에서만 인정한다.
 function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
   const fail = (reason, message) => ({ ok: false, reason, message });
@@ -805,6 +842,11 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
     if (!ownerReferencesSummary(base)) return fail(RECEIPT_REASON.rejected, "기준 외부 검수의 Owner 확인이 구조화 요약 해시를 가리키지 않습니다");
   }
   // RPL-511 MAJOR-03: 기준 full 이 STRICT 등급에서 별칭으로 정규화됐으면 Delta 도 인정하지 않는다(현재 영수증과 같은 기준).
+  // RPL-366 MAJOR-03: 기준 full 도 현재 영수증과 같은 형식·독립성 검사를 받는다(reviewer_id·writer_id·외부 기록자 포함).
+  const baseShape = receiptShapeProblem(base);
+  if (baseShape) return fail(RECEIPT_REASON.invalid, `기준 full 검수 기록 형식 오류: ${baseShape}`);
+  const baseIndependent = independenceProblem(base);
+  if (baseIndependent) return fail(RECEIPT_REASON.rejected, `기준 full 검수 기록: ${baseIndependent}`);
   const baseStrict = strictAliasProblem(base, opts);
   if (baseStrict) return fail(RECEIPT_REASON.rejected, `기준 full 검수 기록: ${baseStrict}`);
   const cover = base.reviewer_provider === EXTERNAL_PROVIDER
@@ -814,11 +856,14 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
       base.grade, policy, privatePolicy, opts,
     );
   if (!cover.ok) return fail(cover.reason, `기준 full 검수 기록 검수자가 현재 정책을 통과하지 않습니다: ${cover.message}`);
-  if (receipt.reviewer_provider === EXTERNAL_PROVIDER) {
-    // RPL-511: 외부 delta 는 기준 SHA 가 조상이고, 기준 full 에 미해결 BLOCKER·MAJOR·비MERGE_READY 가 없어야 한다(CHANGES_REQUIRED 기준을 외부 delta 로 닫을 수 없다).
+  // RPL-366 MAJOR-03: 외부 full 이 기준이거나 Delta 가 외부면(내부든 외부든) 기준 SHA 가 검수 HEAD 의 조상이어야 한다.
+  if (receipt.reviewer_provider === EXTERNAL_PROVIDER || base.reviewer_provider === EXTERNAL_PROVIDER) {
     if (ctx.baseIsAncestor !== true) {
-      return fail(RECEIPT_REASON.insufficient, "외부 delta 의 기준 SHA 가 검수 HEAD 의 조상임을 확인하지 못했습니다(조상 아님 또는 git 확인 불가, fail-closed)");
+      return fail(RECEIPT_REASON.insufficient, "외부 검수가 낀 delta 의 기준 SHA 가 검수 HEAD 의 조상임을 확인하지 못했습니다(조상 아님 또는 git 확인 불가, fail-closed)");
     }
+  }
+  if (receipt.reviewer_provider === EXTERNAL_PROVIDER) {
+    // RPL-511: 외부 delta 는 기준 full 에 미해결 BLOCKER·MAJOR·비MERGE_READY 가 없어야 한다(CHANGES_REQUIRED 기준을 외부 delta 로 닫을 수 없다).
     if (base.verdict !== REQUIRED_VERDICT || base.findings.blocker > 0 || base.findings.major > 0) {
       return fail(RECEIPT_REASON.rejected, "외부 delta 는 미해결 BLOCKER·MAJOR 가 없는 MERGE_READY 기준 full 위에서만 인정합니다");
     }
@@ -884,13 +929,15 @@ export function ownerReferencesSummary(r) {
 
 // RPL-511 (검수 지적 MAJOR-1): 외부 영수증의 등급 값은 기록하는 사람이 정한다. 그래서 PR 의 실제 변경 파일(merge-base(origin/<base>)..head)을 직접 본다.
 // 경계 파일이 하나라도 있거나 변경 파일을 확인할 수 없으면 외부 영수증은 인정하지 않는다(fail-closed). 서버의 requiredFloorGrade 와 같은 경계 판정(isBoundaryPath)이다.
-export function externalChangedPaths(cwd, base, head) {
-  if (typeof base !== "string" || !BRANCH_NAME_RE.test(base) || !SHA_RE.test(head ?? "")) return null;
+// RPL-366 MAJOR-02: 기준은 GitHub API 가 주는 실제 PR base SHA(apiBaseSha)다. 로컬 추적 ref 가 그 SHA 와 다르면(오래된 ref) 거부한다(null).
+// 로컬에 그 커밋 객체가 없어도 거부한다. 이름이 맞는 ref 가 있어도 최신인지는 별도 조건으로 본다.
+export function externalChangedPaths(cwd, base, head, apiBaseSha) {
+  if (typeof base !== "string" || !BRANCH_NAME_RE.test(base) || !SHA_RE.test(head ?? "") || !SHA_RE.test(apiBaseSha ?? "")) return null;
   try {
-    // RPL-366 R1: 정확한 원격 추적 ref 의 SHA 로 merge-base 를 구한다. ref 가 없으면 null(거부).
-    const baseSha = exactRefSha(cwd, `refs/remotes/origin/${base}`);
-    if (!baseSha) return null;
-    const mb = execFileSync("git", ["merge-base", baseSha, head], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
+    const localRef = exactRefSha(cwd, `refs/remotes/origin/${base}`);
+    if (!localRef || localRef !== apiBaseSha) return null;
+    execFileSync("git", ["cat-file", "-e", `${apiBaseSha}^{commit}`], { cwd, stdio: ["ignore", "ignore", "ignore"], timeout: GIT_TIMEOUT_MS });
+    const mb = execFileSync("git", ["merge-base", apiBaseSha, head], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
     return changedPathsBetween(cwd, mb, head);
   } catch {
     return null;
@@ -914,6 +961,12 @@ export function externalCoverProblem({ grade, prGrade = grade, repo, base, chang
     return `안전 경계 파일이 바뀐 PR 은 외부 검수로 인정하지 않습니다(${boundary.slice(0, 3).join(", ")}). 관측 가능한 독립 검수가 필요합니다`;
   }
   const bp = branchPolicy ?? loadActiveBranchPolicy();
+  // RPL-366 MAJOR-01: Owner 확인 경로(보호 규칙 파일·신뢰 루트)는 모든 등급의 외부 검수 공통 경로에서 막는다.
+  // 등급을 standard 로 낮춰 기록해도 이 검사를 피할 수 없다. 보호 경로가 없는 PR 의 low·standard 허용 동작은 그대로다.
+  const owner = paths.filter((f) => isOwnerConfirmPath(f, policy));
+  if (owner.length > 0) {
+    return `외부 검수는 Owner 확인 경로(보호 규칙 파일·신뢰 루트)가 바뀐 PR 에서 인정하지 않습니다(${owner.slice(0, 3).join(", ")}). 관측 가능한 독립 검수가 필요합니다`;
+  }
   // RPL-366: gate(검수 등급 또는 PR 등급)은 별도 조건(gateExternalProblem)으로만 판정한다. 기존 low·standard 경로는 그대로다.
   if (grade === "gate" || prGrade === "gate") return gateExternalProblem({ grade, prGrade, repo, base, paths, policy, bp });
   const allowed = bp?.externalReview?.allowedGrades ?? [];
@@ -929,6 +982,11 @@ export function externalCoverProblem({ grade, prGrade = grade, repo, base, chang
 // RPL-366: gate 외부 검수 인정 조건. 모두 충족해야 인정한다(하나라도 빠지면 거부, fail-closed). 강도는 여전히 UNKNOWN 이며 근거가 아니다.
 // (a) 정책 allowed_grades 에 gate·검수 등급·PR 등급이 모두 있다. (b) repo 가 gate_repos 에 있다. (c) base 가 정확히 dev 이고 통합 브랜치다.
 // (d) 변경 파일이 Owner 확인 경로(PROTECTED_PATHS, 경계 파일·키워드, 신뢰 루트)에 하나도 없다. 호출 전에 경계 파일 검사는 끝나 있다(externalCoverProblem).
+// RPL-366: Owner 확인 경로 = 보호 규칙 파일(PROTECTED_PATHS) + 경계 경로·키워드 + 신뢰 루트(GATE_OWNER_TRUST_ROOTS).
+function isOwnerConfirmPath(file, policy) {
+  return PROTECTED_PATHS.includes(file) || isBoundaryPath(file, policy.delta) || GATE_OWNER_TRUST_ROOTS.some((g) => globToRe(g).test(file));
+}
+
 function gateExternalProblem({ grade, prGrade, repo, base, paths, policy, bp }) {
   const allowed = bp?.externalReview?.allowedGrades ?? [];
   const gateRepos = bp?.externalReview?.gateRepos ?? [];
@@ -941,7 +999,7 @@ function gateExternalProblem({ grade, prGrade, repo, base, paths, policy, bp }) 
   if (base !== GATE_EXTERNAL_BASE || !isIntegrationBase(repo, base, bp)) {
     return `gate 외부 검수는 base 가 정확히 ${GATE_EXTERNAL_BASE} 인 PR 에서만 인정됩니다(base: ${base ?? "알 수 없음"}, main·master 거부)`;
   }
-  const owner = paths.filter((f) => PROTECTED_PATHS.includes(f) || isBoundaryPath(f, policy.delta) || GATE_OWNER_TRUST_ROOTS.some((g) => globToRe(g).test(f)));
+  const owner = paths.filter((f) => isOwnerConfirmPath(f, policy));
   if (owner.length > 0) {
     return `gate 외부 검수는 Owner 확인 경로(보호 규칙·경계·신뢰 루트)가 바뀐 PR 에서 인정하지 않습니다(${owner.slice(0, 3).join(", ")}). 관측 가능한 독립 검수가 필요합니다`;
   }
@@ -960,14 +1018,14 @@ function externalCover(receipt, grade, opts = {}, policy = null) {
 // RPL-511: 검수 전 외부 검수 적격성(쓰기 없음). 영수증을 만들지 않고, 같은 externalCoverProblem 으로 판정만 한다.
 // full: PR 등급 = 기존 full 이력과 이번 등급의 최대. delta: PR 등급 = 기존 full 이력 최대(이력이 없으면 거부, delta 는 full 위에서만 인정).
 // 주의: delta 의 기준 full 판정(MERGE_READY·조상 관계)은 verify 가 추가로 본다. 여기서는 판정하지 않는다.
-export function externalEligibilityForPr({ repo, pr, sha, base, grade, reviewKind = "full", root, cwd = process.cwd(), policy, branchPolicy = null }) {
+export function externalEligibilityForPr({ repo, pr, sha, base, baseSha, grade, reviewKind = "full", root, cwd = process.cwd(), policy, branchPolicy = null }) {
   if (!GRADE_ORDER.includes(grade)) return { ok: false, reason: `검수 등급 ${grade} 을(를) 알 수 없습니다`, prGrade: null };
   const fulls = loadPrHistory(root, repo, pr);
   if (reviewKind === "delta" && fulls.length === 0) {
     return { ok: false, reason: "기준 full 검수 기록이 없어 delta 외부 검수를 판정할 수 없습니다(fail-closed)", prGrade: null };
   }
   const prGrade = maxGrade([...fulls, { grade }]);
-  const changedPaths = externalChangedPaths(cwd, base, sha);
+  const changedPaths = externalChangedPaths(cwd, base, sha, baseSha);
   const problem = externalCoverProblem({ grade: reviewKind === "delta" ? grade : prGrade, prGrade, repo, base, changedPaths, policy, branchPolicy });
   return problem ? { ok: false, reason: problem, prGrade } : { ok: true, reason: "외부 검수 인정 조건 충족", prGrade };
 }
@@ -1077,12 +1135,12 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
 }
 
 // 병합 직전 검증의 단일 진입점. 파일 읽기와 로컬 git diff(delta 전용)만 쓰며 네트워크를 쓰지 않는다.
-export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, root, cwd = process.cwd(), base: baseRef, resolveBase, branchPolicy }) {
+export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, root, cwd = process.cwd(), base: baseRef, baseSha, resolveBase, branchPolicy }) {
   // RPL-511: 통합 브랜치·병합 방식은 정책 파일에서 읽는다(호출자가 넘기면 그 값을 쓴다).
   const bp = branchPolicy ?? loadActiveBranchPolicy(policyPath);
   let policy;
   try {
-    policy = loadReviewPolicy(policyPath);
+    policy = loadReviewPolicyTrusted(cwd, policyPath);
   } catch (e) {
     return { ok: false, stopped_reason: e.reason ?? RECEIPT_REASON.policy, message: e.message };
   }
@@ -1127,7 +1185,7 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   }
   // 외부 영수증(이 PR 의 어떤 full 이든)이 판정 근거에 들어가면 PR 변경 파일을 base 와 대조해 경계 여부를 직접 본다.
   const usesExternal = receipt.reviewer_provider === EXTERNAL_PROVIDER || ctx.fulls.some((f) => f.reviewer_provider === EXTERNAL_PROVIDER);
-  const externalChanged = usesExternal && typeof base === "string" ? externalChangedPaths(cwd, base, receipt.head_sha) : undefined;
+  const externalChanged = usesExternal && typeof base === "string" ? externalChangedPaths(cwd, base, receipt.head_sha, baseSha) : undefined;
   let privatePolicy;
   try {
     privatePolicy = loadPrivateReviewGrades(env);
