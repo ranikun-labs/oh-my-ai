@@ -188,7 +188,7 @@ export async function assembleOAuthLambda(env, deps) {
     const adapterFor = createDynamoAdapterFactory({ client, commands, tableName: cfg.tokenTable, now });
     const familyRevoke = deps.familyRevoke ?? createFamilyRevoke({
       enumerate: createBacklinkEnumerator({ client, commands, grantTable: cfg.tokenTable, consentTable: cfg.consentTable }),
-      revokeGrant: (grantId) => adapterFor("Grant").revokeGrantRecord(grantId),
+      revokeGrant: (grantId, scope) => adapterFor("Grant").revokeGrantRecord(grantId, scope),
       confirmRevoked: async (grantId) => {
         // 항목이 없으면 더 쓸 수 없는 grant다. 있으면 revoked 표식이 있어야 확정이다.
         const out = await client.send(new commands.GetCommand({ TableName: cfg.tokenTable, Key: { pk: pkFor("Grant", grantId) }, ConsistentRead: true }));
@@ -211,12 +211,14 @@ export async function assembleOAuthLambda(env, deps) {
     }
     // 로그인 완료: login_bridge 소비자와 경로·nonce 파라미터 설정이 모두 있을 때만 연결한다. 없으면 interaction 경로는 503이다.
     // 완료는 provider.interactionFinished를 Node req·res로 호출해 303 응답(세션 쿠키 포함)을 받는다.
-    const loginHandler = deps.loginBridge && deps.loginCallbackPath && deps.loginNonceParam
+    // 서버 interaction 읽기(loginLoadInteraction)는 필수다. 로그인 시작 경로가 쿠키와 레코드를 발급하는 일은 Lambda 연결 PR 범위다.
+    const loginHandler = deps.loginBridge && deps.loginCallbackPath && deps.loginNonceParam && typeof deps.loginLoadInteraction === "function"
       ? createLoginInteractionHandler({
         consumer: deps.loginBridge,
         callbackPath: deps.loginCallbackPath,
         nonceParam: deps.loginNonceParam,
-        readCallback: deps.loginReadCallback,
+        loadInteraction: deps.loginLoadInteraction,
+        now,
         finishInteraction: ({ accountId, invokeNode }) => {
           if (typeof invokeNode !== "function") throw new Error("invokeNode가 없다");
           return invokeNode((req, res) => service.provider.interactionFinished(

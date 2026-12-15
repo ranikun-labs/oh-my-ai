@@ -10,6 +10,7 @@
 //   - 콜백 경로와 nonce 파라미터 이름: 계약에 없다. OAUTH_LOGIN_CALLBACK_PATH, OAUTH_LOGIN_NONCE_PARAM으로 받는다.
 import { StorageUnavailableError, sha256Hex } from "./dynamo-adapter.mjs";
 import { judgeAccount } from "./account-policy.mjs";
+import { BIND_COOKIE_NAME, bindingHash as computeBindingHash, isWellFormedBindCookie, matchesStoredBindSecret } from "./bind.mjs";
 
 /** 서버 코드의 상수. 요청값에서 읽지 않는다(계약 §10.2.b, R1-N02). */
 export const LOGIN_BRIDGE_PURPOSE = "login_bridge";
@@ -109,6 +110,8 @@ export function createDisconnectHandoffConsumer({ client, commands, tableName, n
 }
 
 export const INTERACTION_COOKIE = "_interaction";
+// 서버 interaction 레코드의 purpose(로그인 경로). 해제 경로의 "disconnect"와 구분한다.
+export const LOGIN_INTERACTION_PURPOSE = "login";
 
 /** Cookie 헤더에서 이름이 같은 값만 꺼낸다. 없으면 undefined. */
 export function readCookie(headers, name) {
@@ -123,11 +126,16 @@ export function readCookie(headers, name) {
 
 /**
  * OAuth Lambda의 interactionHandler를 만든다. 콜백 경로 한 곳만 받아들이고, 나머지는 404로 닫는다.
- * 순서(fail-closed):
+ * 순서(fail-closed). 해제 경로(disconnect-flow)와 같은 방식이다.
  *   1) 상호작용 쿠키(_interaction)의 uid가 없으면 403. 소비하지 않는다.
  *   2) 콜백 쿼리의 uid가 쿠키 uid와 다르면 403. 소비하지 않는다.
- *   3) 로그인 핸드오프를 1회 소비한다. 거부면 403, 저장소 오류는 503(StorageUnavailable).
- *   4) finishInteraction(주입)이 없으면 503 LoginUnavailable로 닫는다. 있으면 그 결과(provider 응답)만 낸다.
+ *   3) __Host-devai_bind 쿠키가 없거나 형식이 틀리면 403. 소비하지 않는다.
+ *   4) 서버 interaction 레코드(loadInteraction)를 읽는다. 없거나, purpose가 login이 아니거나, 만료됐거나,
+ *      쿠키 bindSecret이 저장된 해시와 다르면 403. 소비하지 않는다. clientId도 이 레코드에서만 가져온다.
+ *   5) bindingHash는 쿠키 bindSecret과 uid로 서버가 다시 계산한다(bind.mjs). 요청 쿼리의 bindingHash가 있으면 비교만 하고,
+ *      같지 않으면 403이다. 요청 값으로 소비하지 않는다.
+ *   6) 로그인 핸드오프를 1회 소비한다. 거부면 403, 저장소 오류는 503(StorageUnavailable).
+ *   7) finishInteraction(주입)이 없으면 503 LoginUnavailable로 닫는다. 있으면 그 결과(provider 응답)만 낸다.
  * finishInteraction은 oidc-provider의 interactionFinished를 감싼 주입점이다. 실제 연결은 NOT_RUN이다
  * (Node req·res를 provider에 넘기는 경로가 아직 없다). 연결 전에는 성공 응답을 절대 만들지 않는다.
  * @param {object} opts
@@ -136,13 +144,16 @@ export function readCookie(headers, name) {
  * @param {string} opts.nonceParam nonce 쿼리 파라미터 이름(설정 주입, 기본값 없음)
  * @param {string} [opts.uidParam="uid"] 콜백 쿼리의 interaction uid 파라미터 이름
  * @param {(ctx: {uid: string, accountId: string, clientId: string}) => Promise<{statusCode: number, headers?: object, body?: string}>} [opts.finishInteraction]
- * @param {(query: string) => {bindingHash?: string, clientId?: string}} [opts.readCallback] 결합값 해석
+ * @param {(uid: string) => Promise<{purpose: string, clientId: string, bindSecretHash: string, expiresAt: number}|undefined>} opts.loadInteraction
+ *   서버 interaction 레코드 읽기(ConsistentRead, 주입). 없으면 undefined. 저장소 오류는 StorageUnavailableError로 던진다.
+ * @param {() => number} [opts.now] 시계(초)
  */
-export function createLoginInteractionHandler({ consumer, callbackPath, nonceParam, uidParam = "uid", finishInteraction, readCallback }) {
+export function createLoginInteractionHandler({ consumer, callbackPath, nonceParam, uidParam = "uid", finishInteraction, loadInteraction, now = () => Math.floor(Date.now() / 1000) }) {
   if (typeof callbackPath !== "string" || !callbackPath.startsWith("/")) throw new Error("콜백 경로 설정이 없다");
   if (typeof nonceParam !== "string" || nonceParam === "") throw new Error("nonce 파라미터 설정이 없다");
   if (typeof uidParam !== "string" || uidParam === "") throw new Error("uid 파라미터 설정이 없다");
   if (finishInteraction !== undefined && typeof finishInteraction !== "function") throw new Error("finishInteraction은 함수여야 한다");
+  if (typeof loadInteraction !== "function") throw new Error("서버 interaction 읽기 주입이 없다");
   const denied = () => ({ statusCode: 403, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "login_denied" }) });
   const storageUnavailableResponse = () => ({ statusCode: 503, headers: { "content-type": "application/json", "retry-after": "5" }, body: JSON.stringify({ error: "StorageUnavailable", error_description: "저장소가 일시적으로 응답하지 않는다. 잠시 후 다시 시도한다." }) });
   const unavailable = () => ({ statusCode: 503, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "LoginUnavailable", error_description: "로그인 세션 연결이 아직 없다." }) });
@@ -152,11 +163,26 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
     if (typeof cookieUid !== "string" || cookieUid === "") return denied();
     const params = new URLSearchParams(query.replace(/^\?/, ""));
     if (params.get(uidParam) !== cookieUid) return denied();
+    const bindCookie = readCookie(headers, BIND_COOKIE_NAME);
+    if (!isWellFormedBindCookie(bindCookie)) return denied();
+    let rec;
+    try {
+      rec = await loadInteraction(cookieUid);
+    } catch (err) {
+      if (err instanceof StorageUnavailableError) return storageUnavailableResponse();
+      throw err;
+    }
+    if (!rec || rec.purpose !== LOGIN_INTERACTION_PURPOSE || typeof rec.clientId !== "string" || rec.clientId === ""
+      || typeof rec.expiresAt !== "number" || rec.expiresAt <= now()) return denied();
+    if (!matchesStoredBindSecret(bindCookie, rec.bindSecretHash)) return denied();
+    // bindingHash는 서버가 쿠키와 uid로 다시 계산한다. 요청 쿼리 값은 비교 대상일 뿐 신뢰 근거가 아니다.
+    const serverBinding = computeBindingHash(bindCookie, cookieUid);
+    const claimed = params.get("bindingHash");
+    if (claimed !== null && claimed !== serverBinding) return denied();
     const nonce = params.get(nonceParam) ?? undefined;
-    const bound = typeof readCallback === "function" ? readCallback(query) : {};
     let result;
     try {
-      result = await consumer.consume({ nonce, bindingHash: bound.bindingHash, clientId: bound.clientId });
+      result = await consumer.consume({ nonce, bindingHash: serverBinding, clientId: rec.clientId });
     } catch (err) {
       if (err instanceof StorageUnavailableError) return storageUnavailableResponse();
       throw err;
