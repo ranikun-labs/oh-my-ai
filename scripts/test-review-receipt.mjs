@@ -1636,7 +1636,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   n++; console.log("ok - RPL-511 (6): 병합 방식을 바꿔도 main 승격은 거부한다");
 }
 
-// ---- 16. RPL-511 #417 후속: 정책은 승격 이름을 통합 브랜치로 넣을 수 없고, 병합 판정은 신뢰 기준(origin/master)의 정책을 쓴다 ----
+// ---- 16. RPL-511 #417 후속: 정책은 승격 이름을 통합 브랜치로 넣을 수 없고, 병합 판정은 신뢰 기준(origin/dev)의 정책을 쓴다 ----
 {
   const OWNER = /Owner 확인 대상/;
   const denied = (out) => out?.hookSpecificOutput?.permissionDecision === "deny";
@@ -1669,7 +1669,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(RR.isIntegrationBase(REPO, "main", ohMaster), false);
   n++; console.log("ok - RPL-511 #417 (b): 다른 저장소의 master 지정은 거부·경고하고, oh-my-ai 의 master 만 기존 계약으로 허용된다");
 
-  // (c) 신뢰 기준: 작업 트리(PR head)의 정책 수정은 origin/master 버전으로 무시된다. 실제 git 저장소로 확인한다.
+  // (c) 신뢰 기준: 작업 트리(PR head)의 정책 수정은 origin/dev 버전으로 무시된다. 실제 git 저장소로 확인한다.
   const gitDir = mkdtempSync(join(stateHome, "trust-"));
   const gitIn = (args) => execFileSync("git", ["-C", gitDir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   gitIn(["init", "-q", "-b", "master"]);
@@ -1678,11 +1678,11 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   writeFileSync(trustFile, JSON.stringify(basePolicy16, null, 2));
   gitIn(["add", "-A"]);
   gitIn(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base policy"]);
-  gitIn(["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  gitIn(["update-ref", "refs/remotes/origin/dev", "HEAD"]);
   // PR head 가정: 작업 트리에서만 정책을 고쳐 develop 과 squash 를 넣는다(커밋하지 않는다).
   writeFileSync(trustFile, JSON.stringify({ ...basePolicy16, integration_branches: { default: ["develop"] }, merge_methods: { integration: "squash" } }, null, 2));
   const trusted = RR.loadBranchPolicy(trustFile, { trust: "base-ref" });
-  assert.equal(trusted.trust, "origin/master");
+  assert.equal(trusted.trust, "origin/dev");
   assert.deepEqual(trusted.integration.default, ["dev"], "신뢰 기준은 작업 트리의 develop 수정을 무시해야 한다");
   assert.equal(trusted.mergeMethod, "rebase");
   assert.deepEqual(trusted.warnings, []);
@@ -1693,11 +1693,11 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   const hookTrust = (policyTrust) => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command: apiMerge(SHA) }, cwd: "/tmp" }, env, { policyPath: trustFile, policyTrust, resolveBase: () => "develop" });
   assert.match(reasonOf(hookTrust("base-ref")), OWNER, "신뢰 기준에서는 develop 이 통합 브랜치가 아니다");
   assert.doesNotMatch(reasonOf(hookTrust("file")), OWNER, "작업 트리 값(PR head 수정본)이면 develop 이 통과해 영수증 검사로 간다");
-  n++; console.log("ok - RPL-511 #417 (c): 정책은 작업 트리(PR head)가 아니라 origin/master 버전으로 판정한다. PR 이 정책을 고쳐도 병합 조건은 바뀌지 않는다");
+  n++; console.log("ok - RPL-511 #417 (c): 정책은 작업 트리(PR head)가 아니라 origin/dev 버전으로 판정한다. PR 이 정책을 고쳐도 병합 조건은 바뀌지 않는다");
 
   // (d) 일치: 훅·검증·pr-finish 의 기본 경로는 같은 활성 정책을 쓴다. 병합 방식 거부 사유도 같은 값을 말한다.
   const active = RR.loadActiveBranchPolicy();
-  assert.equal(active.trust, "origin/master");
+  assert.equal(active.trust, "origin/dev");
   const squashOut = evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command: apiMerge(SHA).replace("merge_method=rebase", "merge_method=squash") }, cwd: "/tmp" }, env, { resolveBase: () => "master" });
   assert.equal(denied(squashOut), true);
   assert.match(reasonOf(squashOut), new RegExp(`merge_method=${active.mergeMethod}`), "훅 거부 사유는 활성 정책의 병합 방식을 말해야 한다");
