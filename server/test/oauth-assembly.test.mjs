@@ -239,23 +239,51 @@ describe("NOT_RUN 표시 대상", () => {
   test.skip("NOT_RUN: Origin 헤더 403은 MCP 요청 검사(request-guard)의 규칙이다. OAuth Lambda에는 아직 같은 검사를 넣지 않았다", () => {});
 });
 
-describe("연결 해제 주입 분기 (disconnectHandoff 있으면 연결, 없으면 503)", () => {
-  test("주입이 없으면 /disconnect/consume은 503이다", async () => {
-    const ddb = newDynamo();
-    const { handler } = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
-    const body = JSON.stringify({ nonce: "test-only-nonce", bindingHash: "test-only-binding", clientId: CLIENT_ID });
-    const r = await handler(fnEvent({ method: "POST", rawPath: "/disconnect/consume", body }));
-    assert.equal(r.statusCode, 503);
+describe("연결 해제 경로 (기능 스위치 OAUTH_DISCONNECT_ENABLED, 기본 OFF)", () => {
+  const enabledEnv = { ...fullEnv, OAUTH_DISCONNECT_ENABLED: "true" };
+  const sendEvent = (handler, { method, rawPath, rawQueryString = "", headers = {}, body = "" }) => handler({
+    rawPath, rawQueryString, headers, body, isBase64Encoded: false,
+    requestContext: { http: { method, sourceIp: "203.0.113.40" } },
   });
 
-  test("주입이 있으면 /disconnect/consume이 주입된 소비자에 연결된다", async () => {
+  test("스위치가 꺼져 있으면 start·consume 모두 주입이 있어도 503이다", async () => {
     const ddb = newDynamo();
-    let seen = null;
-    const disconnectHandoff = { consume: async (args) => { seen = args; return { ok: false, status: 403, error: "login_denied" }; } };
+    let called = false;
+    const disconnectHandoff = { consume: async () => { called = true; return { ok: false }; } };
     const { handler } = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", disconnectHandoff });
-    const body = JSON.stringify({ nonce: "test-only-nonce", bindingHash: "test-only-binding", clientId: CLIENT_ID });
-    const r = await handler(fnEvent({ method: "POST", rawPath: "/disconnect/consume", body }));
+    const start = await sendEvent(handler, { method: "GET", rawPath: "/disconnect/start", rawQueryString: `clientId=${CLIENT_ID}&disconnectKey=k1` });
+    const consume = await sendEvent(handler, { method: "POST", rawPath: "/disconnect/consume", body: "{}" });
+    assert.equal(start.statusCode, 503);
+    assert.equal(consume.statusCode, 503);
+    assert.equal(called, false);
+  });
+
+  test("스위치가 켜져도 핸드오프 주입이 없으면 consume은 503이다", async () => {
+    const ddb = newDynamo();
+    const { handler } = await assembleOAuthLambda({ ...enabledEnv }, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
+    const consume = await sendEvent(handler, { method: "POST", rawPath: "/disconnect/consume", body: "{}" });
+    assert.equal(consume.statusCode, 503);
+  });
+
+  test("스위치가 켜지면 start가 bindingHash·interactionUid만 주고 bindSecret은 쿠키로만 보낸다", async () => {
+    const ddb = newDynamo();
+    const { handler } = await assembleOAuthLambda(enabledEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
+    const r = await sendEvent(handler, { method: "GET", rawPath: "/disconnect/start", rawQueryString: `clientId=${CLIENT_ID}&disconnectKey=k1` });
+    assert.equal(r.statusCode, 200);
+    const body = JSON.parse(r.body);
+    assert.deepEqual(Object.keys(body).sort(), ["bindingHash", "interactionUid"]);
+    assert.equal(r.cookies.length, 1);
+    assert.ok(r.cookies[0].startsWith("__Host-devai_bind="));
+  });
+
+  test("스위치가 켜지고 핸드오프가 있으면 쿠키 없는 consume은 403이고 핸드오프를 부르지 않는다", async () => {
+    const ddb = newDynamo();
+    let called = false;
+    const disconnectHandoff = { consume: async () => { called = true; return { ok: false }; } };
+    const { handler } = await assembleOAuthLambda(enabledEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", disconnectHandoff });
+    const body = JSON.stringify({ nonce: "test-only-nonce-0001", interactionUid: "x".repeat(43) });
+    const r = await sendEvent(handler, { method: "POST", rawPath: "/disconnect/consume", body });
     assert.equal(r.statusCode, 403);
-    assert.equal(seen.nonce, "test-only-nonce");
+    assert.equal(called, false);
   });
 });

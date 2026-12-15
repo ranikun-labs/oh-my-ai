@@ -128,12 +128,14 @@ function decodeBody(event) {
  * @param {string} options.resourceId MCP 리소스 식별자 (MCP URL과 정확히 같다)
  * @param {(ctx: {method: string, path: string, query: string, headers: object, body: Buffer, sourceIp: string}) => Promise<{statusCode: number, headers?: object, body?: string}>} [options.interactionHandler]
  *   로그인·동의 연결점(Identity Bridge, Lane B). 생략하면 503 LoginUnavailable로 닫는다.
- * @param {(input: {nonce: string, bindingHash: string, clientId: string}) => Promise<object>} [options.disconnectConsume]
- *   연결 해제 소비(disconnect.mjs createDisconnectService().consume). 생략하면 503으로 닫는다.
+ * @param {(input: {method: string, query: string, headers: object}) => Promise<object>} [options.disconnectStart]
+ *   해제 시작(disconnect-flow.mjs). 생략하면 503이다.
+ * @param {(input: {method: string, body: string, headers: object}) => Promise<object>} [options.disconnectConsume]
+ *   해제 소비(disconnect-flow.mjs). 생략하면 503이다.
  * @param {number} [options.deadlineMs]
  */
 export function createOAuthLambdaHandler(options) {
-  const { service, issuer, resourceId, interactionHandler, disconnectConsume, interactionPrefix = INTERACTION_PREFIX, deadlineMs = RESPONSE_DEADLINE_MS } = options ?? {};
+  const { service, issuer, resourceId, interactionHandler, disconnectStart, disconnectConsume, interactionPrefix = INTERACTION_PREFIX, deadlineMs = RESPONSE_DEADLINE_MS } = options ?? {};
   if (!service || typeof service.callback !== "function") throw new Error("OAuth 서비스 객체가 없다");
   if (typeof issuer !== "string" || issuer === "") throw new Error("issuer가 없다");
   if (typeof resourceId !== "string" || resourceId === "") throw new Error("resourceId가 없다");
@@ -164,38 +166,16 @@ export function createOAuthLambdaHandler(options) {
     if (bodyBuffer.length > MAX_OAUTH_BODY_BYTES) return jsonResult(413, { error: "payload_too_large" });
 
     if (path === DISCONNECT_START_PATH) {
-      // 이 경로는 Lambda에서 영구히 닫는다(503 유지). 핸드오프 생성은 Core의 POST /api/v1/auth/dev-ai/disconnect/handoff가 맡는다.
-      // 흐름: 브라우저 → Core(핸드오프 생성, nonce 발급) → 브라우저 → Lambda /disconnect/consume.
-      // Lambda가 시작 경로를 가지면 두 곳이 핸드오프를 만들게 되어 계약 위반이다. 보안 계약은 바뀌지 않는다.
-      return jsonResult(503, { error: "DisconnectUnavailable", error_description: "연결 해제 시작 경로가 아직 연결되지 않았다." });
+      // 해제 시작: 해제 interaction과 bind 쿠키를 만들고 bindingHash·interactionUid만 낸다. 기능이 꺼져 있으면 503이다.
+      if (typeof disconnectStart !== "function") return jsonResult(503, { error: "DisconnectUnavailable", error_description: "연결 해제 시작이 아직 열려 있지 않다." });
+      const r = await withDeadline(Promise.resolve(disconnectStart({ method, query, headers })), deadlineMs, () => storageUnavailable());
+      return { statusCode: r.statusCode, headers: r.headers, cookies: r.cookies ?? [], body: r.body, isBase64Encoded: false };
     }
     if (path === DISCONNECT_CONSUME_PATH) {
-      if (method !== "POST") return jsonResult(405, { error: "method_not_allowed" });
-      if (typeof disconnectConsume !== "function") {
-        return jsonResult(503, { error: "DisconnectUnavailable", error_description: "연결 해제 소비가 아직 연결되지 않았다." });
-      }
-      let input;
-      try {
-        input = JSON.parse(bodyBuffer.toString("utf8"));
-      } catch {
-        return jsonResult(400, { error: "invalid_request" });
-      }
-      if (!input || typeof input.nonce !== "string" || typeof input.bindingHash !== "string" || typeof input.clientId !== "string") {
-        return jsonResult(400, { error: "invalid_request" });
-      }
-      try {
-        const r = await withDeadline(
-          Promise.resolve(disconnectConsume({ nonce: input.nonce, bindingHash: input.bindingHash, clientId: input.clientId })),
-          deadlineMs,
-          () => storageUnavailable(),
-        );
-        if (r?.ok !== true) return jsonResult(403, { error: "disconnect_denied" });
-        // 응답은 상태와 해제 식별자만 낸다. nonce·bindingHash·계정 식별자는 넣지 않는다.
-        return jsonResult(200, { status: r.status, disconnectId: r.disconnectId });
-      } catch (err) {
-        if (err instanceof StorageUnavailableError) return storageUnavailable();
-        return jsonResult(500, { error: "server_error" });
-      }
+      // 해제 소비: 쿠키·핸드오프 검증은 핸들러가 맡는다. 본문의 clientId·accountId 등은 쓰지 않는다.
+      if (typeof disconnectConsume !== "function") return jsonResult(503, { error: "DisconnectUnavailable", error_description: "연결 해제 소비가 아직 열려 있지 않다." });
+      const r = await withDeadline(Promise.resolve(disconnectConsume({ method, body: bodyBuffer.toString("utf8"), headers })), deadlineMs, () => storageUnavailable());
+      return { statusCode: r.statusCode, headers: r.headers, cookies: r.cookies ?? [], body: r.body, isBase64Encoded: false };
     }
 
     if (path === interactionPrefix || path.startsWith(`${interactionPrefix}/`)) {

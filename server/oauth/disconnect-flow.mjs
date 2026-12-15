@@ -1,0 +1,143 @@
+// 해제 시작·소비 HTTP 경로 (RPL-448 2단계, 계약 §10.2.b 1·4·5단계). 기능은 기본 OFF다(P1–P4 활성화 차단 전제).
+//
+// 시작(GET /disconnect/start?clientId=&disconnectKey=):
+//   - 난수 interactionUid를 만들고 해제 interaction(purpose=disconnect)을 기록한다. 인가 interaction과 uid를 공유하지 않는다.
+//   - __Host-devai_bind 쿠키가 있으면 재사용하고, 없으면 새 bindSecret을 M-9 사양으로 발급한다.
+//   - 응답은 bindingHash와 interactionUid만 낸다. bindSecret은 내보내지 않는다(쿠키로만 간다).
+//   - 저장소에는 SHA-256(bindSecret)만 둔다.
+//
+// 소비(POST /disconnect/consume, body: {nonce, interactionUid}):
+//   - 쿠키가 없거나, interaction이 없거나, 끝났거나, 쿠키 해시가 맞지 않으면 핸드오프를 건드리지 않고 403이다.
+//   - bindingHash를 쿠키와 서버 레코드로 다시 계산해 consume 조건에 쓴다.
+//   - accountId·clientId·disconnectKey는 consume 응답(ALL_NEW)에서만 가져온다. 요청 본문의 값은 쓰지 않는다.
+//   - 응답은 {status, disconnectId}만 낸다.
+import { StorageUnavailableError } from "./dynamo-adapter.mjs";
+import {
+  BIND_COOKIE_NAME, bindCookieHeader, bindingHash, clearBindCookieHeader, isWellFormedBindCookie,
+  matchesStoredBindSecret, newBindSecret, storedBindSecretHash,
+} from "./bind.mjs";
+import { readCookie } from "./identity-bridge.mjs";
+
+export const DISCONNECT_INTERACTION_PREFIX = "DisconnectInteraction#";
+export const DISCONNECT_INTERACTION_TTL_SECONDS = 600; // 쿠키 Max-Age와 같다
+const PRINTABLE = /^[\x21-\x7e]+$/; // 인쇄 가능 ASCII, 공백 없음
+const MAX_FIELD = 128;
+const NO_STORE = { "content-type": "application/json", "cache-control": "no-store", "referrer-policy": "no-referrer" };
+
+const json = (statusCode, payload, cookies = []) => ({ statusCode, headers: NO_STORE, cookies, body: JSON.stringify(payload) });
+const unavailable = () => json(503, { error: "DisconnectUnavailable", error_description: "연결 해제를 처리할 수 없다. 잠시 후 다시 시도한다." });
+const wellFormedField = (v) => typeof v === "string" && v.length > 0 && v.length <= MAX_FIELD && PRINTABLE.test(v);
+
+/**
+ * 해제 시작 핸들러.
+ * @param {object} deps
+ * @param {string} deps.clientId 설정된 클라이언트 식별자. 다른 값은 거부한다.
+ * @param {{send: Function}} deps.client DynamoDB 문서 클라이언트
+ * @param {object} deps.commands DynamoDB 명령 묶음(PutCommand 필요)
+ * @param {string} deps.tableName 토큰(oauth-state) 테이블
+ * @param {() => number} deps.now 시계(초)
+ */
+export function createDisconnectStart({ clientId, client, commands, tableName, now, newUid = () => newBindSecret(), newSecret = newBindSecret }) {
+  if (typeof clientId !== "string" || clientId === "") throw new Error("클라이언트 식별자가 없다");
+  if (!client || typeof client.send !== "function" || typeof tableName !== "string" || tableName === "") throw new Error("해제 시작 저장소가 없다");
+  return async function disconnectStart({ method, query, headers }) {
+    if (method !== "GET") return json(405, { error: "method_not_allowed" });
+    const params = new URLSearchParams(String(query ?? "").replace(/^\?/, ""));
+    const reqClient = params.get("clientId");
+    const disconnectKey = params.get("disconnectKey");
+    if (reqClient !== clientId || !wellFormedField(disconnectKey)) return json(400, { error: "invalid_request" });
+
+    const existing = readCookie(headers, BIND_COOKIE_NAME);
+    const reuse = isWellFormedBindCookie(existing);
+    const secret = reuse ? existing : newSecret();
+    const uid = newUid(); // 난수 interactionUid(base64url 43자, 인쇄 가능 ASCII)
+    const at = now();
+    try {
+      await client.send(new commands.PutCommand({
+        TableName: tableName,
+        Item: {
+          pk: `${DISCONNECT_INTERACTION_PREFIX}${uid}`,
+          purpose: "disconnect",
+          clientId,
+          disconnectKey,
+          bindSecretHash: storedBindSecretHash(secret),
+          createdAt: at,
+          expiresAt: at + DISCONNECT_INTERACTION_TTL_SECONDS,
+        },
+        ConditionExpression: "attribute_not_exists(#pk)",
+        ExpressionAttributeNames: { "#pk": "pk" },
+      }));
+    } catch (err) {
+      if (err?.name === "ConditionalCheckFailedException") return unavailable();
+      return unavailable();
+    }
+    return json(200, { bindingHash: bindingHash(secret, uid), interactionUid: uid }, reuse ? [] : [bindCookieHeader(secret)]);
+  };
+}
+
+/**
+ * 해제 소비 핸들러.
+ * @param {object} deps
+ * @param {{client: object, commands: object, tableName: string}} deps.store interaction 레코드 조회·삭제 저장소
+ * @param {{consume: Function}} deps.handoff createDisconnectHandoffConsumer 결과(bindingHash·clientId 조건)
+ * @param {{consume: Function}} deps.service createDisconnectService 결과
+ * @param {() => number} deps.now 시계(초)
+ */
+export function createDisconnectConsume({ client, commands, tableName, handoff, service, now }) {
+  if (!client || typeof client.send !== "function" || typeof tableName !== "string" || tableName === "") throw new Error("해제 소비 저장소가 없다");
+  if (!handoff || typeof handoff.consume !== "function") throw new Error("해제 핸드오프 소비자 주입이 없다");
+  if (!service || typeof service.consume !== "function") throw new Error("해제 서비스 주입이 없다");
+  const forbidden = () => json(403, { error: "disconnect_denied" });
+  return async function disconnectConsume({ method, body, headers }) {
+    if (method !== "POST") return json(405, { error: "method_not_allowed" });
+    let input;
+    try {
+      input = JSON.parse(String(body ?? ""));
+    } catch {
+      return json(400, { error: "invalid_request" });
+    }
+    if (!input || typeof input !== "object" || !wellFormedField(input.interactionUid) || typeof input.nonce !== "string" || input.nonce.length < 16 || input.nonce.length > 256) {
+      return json(400, { error: "invalid_request" });
+    }
+    const cookie = readCookie(headers, BIND_COOKIE_NAME);
+    if (!isWellFormedBindCookie(cookie)) return forbidden(); // 쿠키 없음·형식 오류: 핸드오프 미소비
+
+    let rec;
+    try {
+      const out = await client.send(new commands.GetCommand({
+        TableName: tableName, Key: { pk: `${DISCONNECT_INTERACTION_PREFIX}${input.interactionUid}` }, ConsistentRead: true,
+      }));
+      rec = out?.Item;
+    } catch (err) {
+      if (err instanceof StorageUnavailableError) return unavailable();
+      return unavailable();
+    }
+    if (!rec || rec.purpose !== "disconnect" || typeof rec.expiresAt !== "number" || rec.expiresAt <= now()) return forbidden();
+    if (!matchesStoredBindSecret(cookie, rec.bindSecretHash)) return forbidden();
+
+    const bh = bindingHash(cookie, input.interactionUid);
+    let h;
+    try {
+      h = await handoff.consume({ nonce: input.nonce, bindingHash: bh, clientId: rec.clientId });
+    } catch (err) {
+      if (err instanceof StorageUnavailableError) return unavailable();
+      return unavailable();
+    }
+    // 핸드오프 값과 interaction 값이 다르면 거부한다(핸드오프는 이미 소비됐다. 재사용할 수 없다).
+    if (!h?.ok || h.clientId !== rec.clientId || h.disconnectKey !== rec.disconnectKey || typeof h.accountId !== "string") return forbidden();
+
+    let r;
+    try {
+      r = await service.consume({ accountId: h.accountId, clientId: h.clientId, disconnectKey: h.disconnectKey });
+    } catch (err) {
+      if (err instanceof StorageUnavailableError) return unavailable();
+      return unavailable();
+    }
+    try {
+      await client.send(new commands.DeleteCommand({ TableName: tableName, Key: { pk: `${DISCONNECT_INTERACTION_PREFIX}${input.interactionUid}` } }));
+    } catch {
+      // 삭제 실패는 조회 시 만료·소비로 막힌다(핸드오프는 이미 1회 소비됐다). 응답은 그대로 낸다.
+    }
+    return json(200, { status: r.status, disconnectId: r.disconnectId }, [clearBindCookieHeader()]);
+  };
+}

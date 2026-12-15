@@ -18,10 +18,14 @@ import { createConsentStore, createGrantBacklink, grantIdsOf, isValidConsent } f
 import { createDynamoAdapterFactory, createDynamoReadStore, pkFor } from "./dynamo-adapter.mjs";
 import { CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider-config.mjs";
 import { createDisconnectService, createFamilyRevoke } from "./disconnect.mjs";
+import { createDisconnectConsume, createDisconnectStart } from "./disconnect-flow.mjs";
 import { createLoginInteractionHandler } from "./identity-bridge.mjs";
 import { createConsentHandler } from "./consent-flow.mjs";
 
 // 선택 설정(없어도 조립은 된다). 없으면 동의 경로가 꺼져 승인을 받을 수 없다(fail-closed).
+// 연결 해제 기능 스위치. "true"일 때만 /disconnect/start·/disconnect/consume을 연다. 기본은 꺼짐(P1–P4 활성화 차단).
+export const OAUTH_DISCONNECT_ENV_NAME = "OAUTH_DISCONNECT_ENABLED";
+
 export const OAUTH_OPTIONAL_ENV_NAMES = Object.freeze({ consentPath: "OAUTH_CONSENT_PATH", reconsentUrl: "OAUTH_RECONSENT_URL" });
 
 const pathOrNull = (raw) => (typeof raw === "string" && raw.startsWith("/") && raw.length > 1 && !raw.endsWith("/") && !/[?#]|\.\./.test(raw) ? raw : null);
@@ -90,7 +94,8 @@ function unavailableHandler() {
  * @param {() => number} [deps.now] 현재 시각(초)
  * @param {Function} [deps.interactionHandler] 로그인·동의 연결점(Identity Bridge). 없으면 interaction 경로는 503이다.
  * @param {object} [deps.disconnectHandoff] createDisconnectHandoffConsumer 결과. 없으면 /disconnect/consume은 503이다.
- * @param {Function} [deps.familyRevoke] Family 폐기 주입(createFamilyRevoke 결과). 없으면 해제는 항상 incomplete다.
+ * @param {object} [deps.familyRevoke] Family 폐기 주입(createFamilyRevoke 결과). 없으면 열거 증명 부재로 항상 incomplete다.
+ *   OAUTH_DISCONNECT_ENABLED가 "true"가 아니면 해제 경로는 모두 503이다.
  * @returns {Promise<{handler: Function, service: object|null}>}
  */
 export async function assembleOAuthLambda(env, deps) {
@@ -131,12 +136,12 @@ export async function assembleOAuthLambda(env, deps) {
       interactionBase: cfg.consentPath ?? undefined,
       now,
     });
-    // 연결 해제 소비: 핸드오프 소비자(identity-bridge)가 주입된 경우에만 연결한다. 없으면 /disconnect/consume은 503이다.
-    // familyRevoke는 주입하지 않으면 항상 incomplete다(NOT_RUN: grantId 확정 경로 없음).
-    // Family 폐기: 동의 기록의 grantIds를 전부 폐기하고 하나씩 재확인한다(createFamilyRevoke).
+    // 연결 해제(§10.2.b). 기능 스위치가 "true"일 때만 시작·소비 경로를 연다. 아니면 두 경로 모두 503이다.
+    // Family 폐기는 완료 증명(strong-consistency 열거)이 있어야만 completed가 된다.
+    // 운영 열거기는 아직 없다(P3 차단): backlink만으로는 열거 완료를 증명하지 않으므로 항상 incomplete다.
     const adapterFor = createDynamoAdapterFactory({ client, commands, tableName: cfg.tokenTable, now });
     const familyRevoke = deps.familyRevoke ?? createFamilyRevoke({
-      resolveGrantIds: async ({ accountId, clientId }) => grantIdsOf(await consentStore.get({ accountId, clientId })),
+      enumerate: async () => ({ complete: false, reason: "enumeration_proof_absent" }),
       revokeGrant: (grantId) => adapterFor("Grant").revokeGrantRecord(grantId),
       confirmRevoked: async (grantId) => {
         // 항목이 없으면 더 쓸 수 없는 grant다. 있으면 revoked 표식이 있어야 확정이다.
@@ -144,15 +149,20 @@ export async function assembleOAuthLambda(env, deps) {
         return !out?.Item || out.Item.revoked === true;
       },
     });
-    const disconnectConsume = deps.disconnectHandoff
-      ? createDisconnectService({
-        handoff: deps.disconnectHandoff,
-        consent: consentStore,
-        familyRevoke,
-        store: { client, commands, tableName: cfg.tokenTable },
-        now,
-      }).consume
-      : undefined;
+    const disconnectEnabled = String(env[OAUTH_DISCONNECT_ENV_NAME] ?? "").trim() === "true";
+    let disconnectStart;
+    let disconnectConsume;
+    if (disconnectEnabled) {
+      disconnectStart = createDisconnectStart({ clientId: cfg.clientId, client, commands, tableName: cfg.tokenTable, now });
+      if (deps.disconnectHandoff) {
+        const service = createDisconnectService({
+          consent: consentStore, familyRevoke, store: { client, commands, tableName: cfg.tokenTable }, now,
+        });
+        disconnectConsume = createDisconnectConsume({
+          client, commands, tableName: cfg.tokenTable, handoff: deps.disconnectHandoff, service, now,
+        });
+      }
+    }
     // 로그인 완료: login_bridge 소비자와 경로·nonce 파라미터 설정이 모두 있을 때만 연결한다. 없으면 interaction 경로는 503이다.
     // 완료는 provider.interactionFinished를 Node req·res로 호출해 303 응답(세션 쿠키 포함)을 받는다.
     const loginHandler = deps.loginBridge && deps.loginCallbackPath && deps.loginNonceParam
@@ -181,7 +191,7 @@ export async function assembleOAuthLambda(env, deps) {
       return { statusCode: 503, headers: { "content-type": "application/json", "cache-control": "no-store" }, body: JSON.stringify({ error: "LoginUnavailable", error_description: "로그인·동의 연결이 아직 없다." }) };
     });
     const handler = createOAuthLambdaHandler({
-      service, issuer: cfg.issuer, resourceId: cfg.resourceId, interactionHandler, disconnectConsume,
+      service, issuer: cfg.issuer, resourceId: cfg.resourceId, interactionHandler, disconnectStart, disconnectConsume,
       interactionPrefix: cfg.consentPath ?? "/interaction",
     });
     return { handler, service, consentStore };
