@@ -59,11 +59,9 @@ export function createInviteStore({
     const { token, tokenHash } = issueInviteToken(tokenOptions);
     const ts = now();
     const expiresAt = ts + ttlSeconds;
-    // 조회 항목을 먼저 쓴다. 뒤의 조건부 갱신이 실패하면 남는 항목은 현재 세대가 아니므로 무해하다.
-    const lookupCreated = await table.putIfAbsent({ pk: tokenLookupPk(tokenHash), applicationPk: pk, createdAt: ts });
-    if (!lookupCreated) throw new Error("초대 조회 항목 충돌");
-
-    const issued = await table.updateIf({
+    // 조회 항목과 신청 토큰 갱신을 한 트랜잭션으로 쓴다. 그 사이에 삭제가 끼면 둘 다 쓰이지 않는다(고아 조회 항목 방지, D475 MAJOR-1).
+    const issued = await table.putAndUpdateIf({
+      put: { pk: tokenLookupPk(tokenHash), applicationPk: pk, createdAt: ts },
       pk,
       condition: "#status = :approved AND attribute_not_exists(#currentTokenHash)",
       update: "SET #currentTokenHash = :h, #tokenExpiresAt = :exp, #inviteGen = :gen, #issuedAt = :ts, #updatedAt = :ts",

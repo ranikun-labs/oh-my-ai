@@ -3,7 +3,7 @@
 이 문서는 Owner가 AWS CLI로 베타 신청을 조회·승인·거절·재발급·삭제 요청하는 최소 절차다.
 기능은 OFF 상태이며, 이 문서의 명령은 운영자 Lambda가 배포되고 IAM 권한이 부여된 뒤에만 쓸 수 있다.
 
-> **활성화 전제(미충족)**: 인프라 #85 정책에서 `list`(Scan)와 `delete-request`(DeleteItem)가 거부되어 현재 불가다. 삭제 권한 경계는 Owner 결정 대기다. 충족 전에는 이 명령을 운영에서 쓰지 않는다. 현재 권한은 아래 "운영자 IAM 권한 현황"을, 확인 항목은 문서 끝의 "활성화 전 확인"을 본다.
+> **활성화 전제(미충족)**: 인프라 #85 정책에서 `list`(Scan)와 `delete-request`(DeleteItem)가 거부되어 현재 불가다. 삭제 권한 경계는 Owner 결정 대기다. 공개 역할(invite_accept)은 #85의 DenyTransactionalItemCalls 때문에 트랜잭션 쓰기가 거부되어 수락 요청 전체가 AccessDenied로 실패한다. 공개 역할에 트랜잭션 쓰기 허용 필요(Infra, Owner Gate). 충족 전에는 이 명령을 운영에서 쓰지 않는다. 현재 권한은 아래 "운영자 IAM 권한 현황"을, 확인 항목은 문서 끝의 "활성화 전 확인"을 본다.
 
 ## 원칙
 - 인증은 IAM 권한이다. 호출자는 `lambda:InvokeFunction` 권한을 가진 Owner 주체만 쓴다. 요청 본문의 값으로 권한을 주장하지 않는다.
@@ -53,7 +53,7 @@ aws lambda invoke \
 
 ## 운영자 IAM 권한 현황 (Infra #85, HEAD c176ee0 기준 확인)
 - 허용된 작업: `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:UpdateItem`. 키 접두사 범위 안에서만 되며, 트랜잭션 안에서도 된다.
-- 거부된 작업: `dynamodb:Scan`과 `dynamodb:DeleteItem`(boundary가 막음), `dynamodb:ConditionCheckItem`, `dynamodb:TransactGetItems`(명시적 Deny).
+- 거부된 작업: `dynamodb:Scan`과 `dynamodb:DeleteItem`(boundary가 막음), `dynamodb:ConditionCheckItem`, `dynamodb:TransactGetItems`(허용 목록에 없어 거부된다. 정책 문구가 명시적 Deny인지 여부는 Infra 확인 대기).
 - 따라서 현재 상태:
   - `list`: 현재 불가(Scan 거부).
   - `approve`, `reject`, `reissue`: 가능(Get/Put/Update).
@@ -61,6 +61,11 @@ aws lambda invoke \
 - `dynamodb:TransactWriteItems`는 권한 항목으로 적지 않는다. 트랜잭션 호출의 권한은 트랜잭션 안의 항목별 작업으로 판정된다(검수 지적 D475-M02).
 - 경계 확장(Scan·DeleteItem 등 추가)은 Owner 결정 대기다. 결정 전까지 이 문서나 인프라 정책에 추가하지 않는다.
 - 거부된 동작은 `AccessDenied`로 실패한다. IAM 정책 변경은 인프라 PR의 Owner Gate다.
+
+## 알려진 한계
+- 트랜잭션 재시도(`common.mjs` transact)가 같은 입력으로 다시 보낼 때 첫 판정의 만료 한계값(`:limit`)을 다시 쓴다. 재시도 사이에 시각이 지나면 한계값이 새 시각 기준으로 바뀐다(NOTE-1, 고치지 않음).
+- 발송 기록(`invite-send`) 선점은 신청과 같은 트랜잭션이 아니다. 선점 직전에 삭제가 끼면 발송 기록 항목이 남을 수 있다. 90일 TTL로 자연 소멸한다. 같은 트랜잭션으로 묶으려면 발송 역할에 신청 조건 검사 권한이 필요하며, 권한은 아직 확인하지 못했다(후속 과제).
+- 공개 수락 경로의 트랜잭션 쓰기는 #85 정책에서 거부된다. 위 "활성화 전제"를 본다.
 
 ## 활성화 전 확인(이 문서 범위 밖)
 - 삭제 요청이 가입 완료 신청의 Identity 계정을 지우지 않는다. 계정 정책은 기존 Identity 정책을 따른다.
