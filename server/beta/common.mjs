@@ -156,10 +156,23 @@ export function createTable({ client, commands, tableName }) {
       return out.Item;
     },
     /** pk가 없을 때만 쓴다. 이미 있으면 false. */
-    /** 삭제(운영자 삭제 요청 전용). 없는 키도 성공으로 본다(멱등). */
-    async deleteItem(pk) {
+    /**
+     * 여러 항목을 한 트랜잭션으로 쓴다(운영자 삭제 전용). 조건 실패는 아무것도 쓰지 않고 {applied:false}를 돌려준다.
+     * 그 밖의 취소(충돌·처리량)와 오류는 그대로 던진다(적용 여부를 성공이나 실패로 단정하지 않는다).
+     */
+    async transactWrite(transactItems) {
       await requireNoRetry();
-      await client.send(new commands.DeleteCommand({ TableName: tableName, Key: { pk } }));
+      if (typeof commands.TransactWriteCommand !== "function") throw new Error("DynamoDB 명령 주입이 없다: TransactWriteCommand");
+      try {
+        await client.send(new commands.TransactWriteCommand({ TransactItems: transactItems }));
+        return { applied: true };
+      } catch (err) {
+        const reasons = err?.CancellationReasons;
+        if (err?.name === "TransactionCanceledException" && Array.isArray(reasons) && reasons.some((r) => r?.Code === "ConditionalCheckFailed")) {
+          return { applied: false };
+        }
+        throw err;
+      }
     },
     async putIfAbsent(item) {
       await requireNoRetry();

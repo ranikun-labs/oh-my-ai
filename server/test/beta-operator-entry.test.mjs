@@ -10,6 +10,7 @@ import { createOperatorEntry, OPERATOR_ACTIONS } from "../beta/operator-entry.mj
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createApplicationStore } from "../beta/application-store.mjs";
 import { hashInviteToken } from "../beta/invite-token.mjs";
+import { applicationPk } from "../beta/common.mjs";
 
 const TABLE = "beta-operator-entry-test";
 const EMAIL = "entry-user@example.com";
@@ -122,16 +123,71 @@ test("재발급은 이전 토큰을 무효로 하고, 새 토큰은 응답으로
   assert.equal(hashInviteToken(r.token).length > 0, true);
 });
 
-test("삭제 요청은 신청과 발송 기록을 지우고, 다시 요청하면 deleted false로 멱등이다", async () => {
+test("삭제 요청은 신청과 연결 항목을 지우고, 다시 요청하면 not_found로 멱등이다", async () => {
   const s = setup();
-  await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
+  const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
   await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-del" }, s.ctx());
   await s.invites.issueInvite({ email: EMAIL });
-  const first = await s.entry.handle({ action: "delete-request", email: EMAIL }, s.ctx());
+  const first = await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId }, s.ctx());
   assert.deepEqual(first, { ok: true, deleted: true });
   assert.equal(s.fake.dump().filter((r) => r.table === TABLE && String(r.item.pk ?? "").startsWith("BetaApplication#")).length, 0);
-  const second = await s.entry.handle({ action: "delete-request", email: EMAIL }, s.ctx());
+  const second = await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId }, s.ctx());
   assert.deepEqual(second, { ok: true, deleted: false, reason: "not_found" });
+});
+
+test("삭제 요청은 applicationId가 없으면 invalid_input으로 거부하고 아무것도 지우지 않는다", async () => {
+  const s = setup();
+  await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
+  const before = dumpText(s.fake);
+  const r = await s.entry.handle({ action: "delete-request", email: EMAIL }, s.ctx());
+  assert.deepEqual(r, { ok: false, reason: "invalid_input" });
+  assert.equal(dumpText(s.fake), before);
+});
+
+test("옛 applicationId로 보낸 늦은 삭제는 같은 이메일의 새 신청을 지우지 않는다", async () => {
+  const s = setup();
+  const old = await s.apps.submitApplication({ email: EMAIL, name: "옛 신청" });
+  const first = await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId: old.applicationId }, s.ctx());
+  assert.deepEqual(first, { ok: true, deleted: true });
+  const fresh = await s.apps.submitApplication({ email: EMAIL, name: "새 신청" });
+  assert.notEqual(fresh.applicationId, old.applicationId);
+  const late = await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId: old.applicationId }, s.ctx("req-late"));
+  assert.deepEqual(late, { ok: true, deleted: false, reason: "mismatch" });
+  const left = s.fake.rawGet(TABLE, { pk: applicationPk(EMAIL) });
+  assert.equal(left?.applicationId, fresh.applicationId, "새 신청이 살아 있다");
+});
+
+test("삭제와 새 신청이 경쟁해도(조건 확인 직전에 교체) 새 신청은 살아남는다", async () => {
+  const s = setup();
+  const old = await s.apps.submitApplication({ email: EMAIL, name: "옛 신청" });
+  // 늦은 삭제가 신청을 읽은 뒤(조건부 쓰기 직전) 다른 요청이 옛 신청을 지우고 새 신청을 만든다.
+  const origSend = s.client.send;
+  let raced = false;
+  let fresh;
+  s.client.send = async (cmd) => {
+    if (!raced && cmd instanceof commands.TransactWriteCommand) {
+      raced = true;
+      await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId: old.applicationId }, s.ctx("req-winner"));
+      fresh = await s.apps.submitApplication({ email: EMAIL, name: "새 신청" });
+    }
+    return origSend(cmd);
+  };
+  const late = await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId: old.applicationId }, s.ctx("req-loser"));
+  s.client.send = origSend;
+  assert.equal(raced, true, "경쟁 지점을 실제로 밟았다");
+  assert.equal(late.deleted, false);
+  const left = s.fake.rawGet(TABLE, { pk: applicationPk(EMAIL) });
+  assert.equal(left?.applicationId, fresh.applicationId, "경쟁 뒤에도 새 신청이 남는다");
+});
+
+test("감사 로그는 알 수 없는 동작 값을 그대로 쓰지 않고 unknown_action으로만 남긴다", async () => {
+  const s = setup();
+  const raw = "leak-me@example.com";
+  const r = await s.entry.handle({ action: raw }, s.ctx("req-unk"));
+  assert.deepEqual(r, { ok: false, reason: "unknown_action" });
+  const text = s.logs.join("\n");
+  assert.equal(text.includes(raw), false, "로그에 원문 동작 값이 없다");
+  assert.match(text, /unknown_action/);
 });
 
 test("감사 로그에는 요청 ID와 동작·결과만 있고 이메일·토큰·이름이 없다", async () => {
@@ -176,14 +232,4 @@ test("createOwnerContext는 운영 코드에서 operator-entry.mjs만 부른다(
 test("operator-entry.mjs에는 HTTP 경로나 공개 핸들러 import가 없다", () => {
   const imports = importsOf(read("operator-entry.mjs"));
   assert.equal(imports.some((p) => /http|function-url|api-gateway/.test(p)), false);
-});
-
-test("감사 로그는 알 수 없는 동작 값을 그대로 쓰지 않고 unknown_action으로만 남긴다", async () => {
-  const s = setup();
-  const raw = "leak-me@example.com";
-  const r = await s.entry.handle({ action: raw }, s.ctx("req-unk"));
-  assert.deepEqual(r, { ok: false, reason: "unknown_action" });
-  const text = s.logs.join("\n");
-  assert.equal(text.includes(raw), false, "로그에 원문 동작 값이 없다");
-  assert.match(text, /unknown_action/);
 });
