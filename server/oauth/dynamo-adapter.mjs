@@ -232,8 +232,17 @@ class DynamoAdapter {
   async upsert(id, payload, expiresIn) {
     // Grant 발급: 쓰기 전에 동의 기록에 grantId를 조건부로 추가한다. 실패하면 던지고 grant를 쓰지 않는다(fail-closed).
     let linked;
+    let priorCa; // 이미 저장된 같은 grantId의 근거 동의 시각. 재저장은 이 값을 보존해야 한다(MAJOR-2).
     if (this.model === "Grant" && this.grantBacklink) {
       linked = await this.grantBacklink({ accountId: payload?.accountId, clientId: payload?.clientId, grantId: id });
+      const prior = (await this.send(new this.c.GetCommand({ TableName: this.tableName, Key: { pk: grantPk(id) }, ConsistentRead: true })))?.Item;
+      if (prior !== undefined) {
+        // 기존 항목이 있으면 같은 동의로 쓸 때만 허용한다. 다른 동의(재동의)로 옛 grant를 되살리면 거부한다.
+        if (typeof prior.consentedAt !== "number" || typeof linked?.consentedAt !== "number" || prior.consentedAt !== linked.consentedAt) {
+          throw new errors.InvalidGrant({ detail: "다른 동의로 기존 grant를 다시 쓸 수 없다" });
+        }
+        priorCa = prior.consentedAt;
+      }
     }
     const issuedAt = this.now();
     const item = this.buildItem(id, payload, expiresIn, issuedAt);
@@ -271,29 +280,33 @@ class DynamoAdapter {
 
     if (this.model === "Grant") {
       // 폐기된 grant를 같은 id로 다시 쓰면 revoked 표시가 사라져 되살아난다. 조건부로 막는다(MINOR-3).
+      // 조건: 폐기 표식이 없고, 근거 동의 시각이 처음 쓰는 것이거나 기존 값과 같다(재저장이 동의 시각을 바꾸지 못한다).
+      const caCond = priorCa === undefined ? "attribute_not_exists(#ca)" : "(attribute_not_exists(#ca) OR #ca = :ca)";
       try {
         await this.send(new this.c.PutCommand({
           TableName: this.tableName,
           Item: item,
-          ConditionExpression: "attribute_not_exists(#rv)",
-          ExpressionAttributeNames: { "#rv": "revoked" },
+          ConditionExpression: `attribute_not_exists(#rv) AND ${caCond}`,
+          ExpressionAttributeNames: { "#rv": "revoked", "#ca": "consentedAt" },
+          ...(priorCa === undefined ? {} : { ExpressionAttributeValues: { ":ca": priorCa } }),
         }));
       } catch (err) {
-        if (err?.name === "ConditionalCheckFailedException") throw new errors.InvalidGrant({ detail: "폐기된 grant다" });
+        if (err?.name === "ConditionalCheckFailedException") throw new errors.InvalidGrant({ detail: "폐기되었거나 다른 동의로 기록된 grant다" });
         throw err;
       }
       // 쓰기 뒤 봉인 확인: 해제 마커가 이 grant보다 뒤면 폐기하고 발급을 막는다. 확인 실패도 발급을 막는다(fail-closed).
       // 토큰은 이 함수가 성공해야만 만들어지므로 토큰이 나가기 전에 막힌다.
       if (this.grantSeal) {
-        let sealed = false;
+        let verdict;
         try {
-          sealed = (await this.grantSeal({ accountId: payload?.accountId, clientId: payload?.clientId, consentedAt: item.consentedAt })) === true;
+          verdict = await this.grantSeal({ accountId: payload?.accountId, clientId: payload?.clientId, consentedAt: item.consentedAt });
         } catch {
-          sealed = false;
+          // 봉인을 읽지 못했다: 발급만 거부한다. 폐기는 하지 않는다(마커 >= 동의 시각을 확인한 경우에만 폐기).
+          throw new errors.InvalidGrant({ detail: "발급 봉인을 확인할 수 없다" });
         }
-        if (!sealed) {
+        if (verdict !== true) {
           try { await this.revokeGrantRecord(id); } catch { /* 토큰은 나가지 않았다. 폐기 실패는 다음 해제 열거가 처리한다 */ }
-          throw new errors.InvalidGrant({ detail: "연결 해제로 폐기되었거나 확인할 수 없는 grant다" });
+          throw new errors.InvalidGrant({ detail: "연결 해제로 폐기된 grant다" });
         }
       }
       return;

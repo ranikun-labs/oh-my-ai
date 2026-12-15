@@ -26,6 +26,11 @@ const SCRIPT = `(function () {
   try { history.replaceState(null, "", location.pathname); } catch (e) { /* 지우지 못해도 아래 판정은 그대로 한다 */ }
   if (!nonce || !interactionUid || !NAME_RE.test(nonce) || !NAME_RE.test(interactionUid)) { show("미완료"); return; }
   show("진행 중");
+  // 응답이 없으면 시간 초과로 미완료 처리한다(진행 중에 머물지 않는다). 한 번만 상태를 정한다.
+  var settled = false;
+  var ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  var timer = setTimeout(function () { if (ctrl) ctrl.abort(); finish("미완료"); }, 15000);
+  function finish(text) { if (settled) return; settled = true; clearTimeout(timer); show(text); }
   fetch("/disconnect/consume", {
     method: "POST",
     credentials: "same-origin",
@@ -33,13 +38,15 @@ const SCRIPT = `(function () {
     redirect: "error",
     referrerPolicy: "no-referrer",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ nonce: nonce, interactionUid: interactionUid })
+    body: JSON.stringify({ nonce: nonce, interactionUid: interactionUid }),
+    signal: ctrl ? ctrl.signal : undefined
   }).then(function (res) {
-    if (!res.ok) { show("미완료"); return null; }
-    return res.json().catch(function () { return null; });
+    if (!res.ok) return null;
+    return res.json().then(function (body) { return body; }, function () { return null; });
   }).then(function (body) {
-    if (body && body.status === "completed") { show("완료"); } else if (body !== null) { show("미완료"); }
-  }).catch(function () { show("미완료"); });
+    // 완료는 서버가 status=completed를 준 경우에만. 나머지(형식 불량·오류 응답 포함)는 미완료다.
+    finish(body && body.status === "completed" ? "완료" : "미완료");
+  }).catch(function () { finish("미완료"); });
 })();`;
 
 const SCRIPT_HASH = `sha256-${createHash("sha256").update(SCRIPT, "utf8").digest("base64")}`;
