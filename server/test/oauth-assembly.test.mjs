@@ -186,6 +186,33 @@ describe("정상 설정: 발급 → 갱신 → 폐기 통합 흐름 (모의 저�
   });
 });
 
+describe("Origin 헤더가 있으면 403이다 (MCP 요청 검사와 같은 판정)", () => {
+  test("Origin이 있는 토큰 요청은 403이고 토큰을 발급하지 않는다", async () => {
+    const ddb = newDynamo();
+    await seed(ddb);
+    const { handler, service } = await assembleOAuthLambda(fullEnv, {
+      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW,
+    });
+    const { code, verifier } = await mintCode(service);
+    const res = await handler(fnEvent({
+      rawPath: "/token",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://evil.example.test" },
+      body: new URLSearchParams({ grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: CLAUDE_CALLBACK_URI, client_id: CLIENT_ID, resource: RESOURCE }).toString(),
+    }));
+    assert.equal(res.statusCode, 403);
+    assert.equal(res.body.includes("access_token"), false);
+  });
+
+  test("Origin이 있는 메타데이터 요청도 403이다", async () => {
+    const ddb = newDynamo();
+    const { handler } = await assembleOAuthLambda(fullEnv, {
+      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced",
+    });
+    const res = await handler(fnEvent({ method: "GET", rawPath: "/.well-known/oauth-protected-resource", headers: { origin: "https://evil.example.test" } }));
+    assert.equal(res.statusCode, 403);
+  });
+});
+
 describe("#462 의존 항목 (master 기준 PR에는 아직 없다. #462 머지 뒤 rebase하면 활성화한다)", () => {
   test.skip("NOT_RUN(#462 의존): RT 1개 폐기 뒤 같은 grant의 AT는 만료 전까지 살아 있다", async () => {
     const ddb = newDynamo();

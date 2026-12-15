@@ -83,6 +83,14 @@ function resolveRequestLimit(requestLimit, pilotMode) {
  * 토큰 검사보다 뒤에 한도를 둔다. 인증 실패 요청은 한도 카운터를 건드리지 않는다.
  * 한도 카운터는 이 검사기 인스턴스 하나의 메모리에만 있다. 인스턴스마다 따로 센다.
  */
+/**
+ * Origin 판정(MCP·OAuth 공통). Origin 헤더가 없으면 통과하고, 있으면 허용 목록에 있어야 한다.
+ * 기본 허용 목록은 빈 배열이므로 Origin이 있는 요청은 모두 거부된다.
+ */
+export function isOriginAllowed(origin, allowedOrigins = []) {
+  return origin === undefined || allowedOrigins.includes(origin);
+}
+
 export function createRequestGuard(config = {}) {
   const configuredHosts = normalizeAllowedHosts(config.allowedHosts ?? []);
   const allowedHosts = new Set([...LOOPBACK_HOSTNAMES, ...configuredHosts]);
@@ -102,7 +110,6 @@ export function createRequestGuard(config = {}) {
   }
   const tokenHash = pilotToken === undefined ? null : sha256(pilotToken);
 
-  const allowedOrigins = new Set(config.allowedOrigins ?? []);
   const exemptTokenPaths = new Set(config.exemptTokenPaths ?? DEFAULT_EXEMPT_TOKEN_PATHS);
   const limit = resolveRequestLimit(config.requestLimit, pilotToken !== undefined || externalAuth);
 
@@ -116,7 +123,7 @@ export function createRequestGuard(config = {}) {
   }
 
   function originAllowed(origin) {
-    return origin === undefined || allowedOrigins.has(origin);
+    return isOriginAllowed(origin, config.allowedOrigins ?? []);
   }
 
   /** Bearer 토큰을 sha256으로 같은 길이로 만들어 상수 시간으로 비교한다. 스킴은 대소문자를 무시한다. */
