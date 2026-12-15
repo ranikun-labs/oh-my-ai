@@ -9,6 +9,10 @@ import { installNumericConditions } from "./beta-numeric-conditions.test.mjs";
 import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createBetaHttpHandlers, SIGNUP_COOKIE } from "../beta/http-handlers.mjs";
+import { createSignupGate } from "../beta/signup-gate.mjs";
+
+// 테스트용 Identity 예약 응답(항상 확정). 실제 Identity 연결은 이 PR 범위 밖이다.
+const okIdentity = () => ({ reserveSignup: async (input) => ({ generation: 1, ticketExpiresAt: input.ticketExpiresAt }) });
 
 const TABLE = "beta-http-test";
 const ORIGIN = "https://beta.invalid";
@@ -22,15 +26,15 @@ function setup({ flagOn = true, counting = false } = {}) {
   const applicationStore = createApplicationStore(opts);
   const inviteStore = createInviteStore(opts);
   const calls = { apply: 0, inspect: 0, consume: 0 };
+  const countedInvite = {
+    inspectInvite: (...a) => { calls.inspect += 1; return inviteStore.inspectInvite(...a); },
+    consumeInvite: (...a) => { calls.consume += 1; return inviteStore.consumeInvite(...a); },
+  };
+  const gateInvite = counting ? countedInvite : inviteStore;
+  const gate = createSignupGate({ inviteStore: gateInvite, identityPort: okIdentity(), ownerBinding: "test-owner-binding" });
   const stores = counting
-    ? {
-      applicationStore: { submitApplication: (...a) => { calls.apply += 1; return applicationStore.submitApplication(...a); } },
-      inviteStore: {
-        inspectInvite: (...a) => { calls.inspect += 1; return inviteStore.inspectInvite(...a); },
-        consumeInvite: (...a) => { calls.consume += 1; return inviteStore.consumeInvite(...a); },
-      },
-    }
-    : { applicationStore, inviteStore };
+    ? { applicationStore: { submitApplication: (...a) => { calls.apply += 1; return applicationStore.submitApplication(...a); } }, inviteStore: countedInvite, acceptInvite: gate.acceptInvite }
+    : { applicationStore, inviteStore, acceptInvite: gate.acceptInvite };
   const handlers = createBetaHttpHandlers({ stores, flags: { BETA_PUBLIC_API: flagOn }, allowedOrigins: [ORIGIN] });
   return { fake, handlers, applicationStore, inviteStore, calls, setTime: (v) => { t = v; }, now: () => t, dumpText: () => JSON.stringify(fake.dump()) };
 }
@@ -92,7 +96,11 @@ test("스위치 값이 true가 아니면(문자열 'on' 등) OFF로 본다", asy
   installNumericConditions(fake);
   const opts = { client: fake.client, commands, tableName: TABLE, now: () => 1 };
   const h = createBetaHttpHandlers({
-    stores: { applicationStore: createApplicationStore(opts), inviteStore: createInviteStore(opts) },
+    stores: {
+      applicationStore: createApplicationStore(opts),
+      inviteStore: createInviteStore(opts),
+      acceptInvite: createSignupGate({ inviteStore: createInviteStore(opts), identityPort: okIdentity(), ownerBinding: "test-owner-binding" }).acceptInvite,
+    },
     flags: { BETA_PUBLIC_API: "on" },
     allowedOrigins: [ORIGIN],
   });

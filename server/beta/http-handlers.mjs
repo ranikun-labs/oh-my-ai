@@ -104,9 +104,11 @@ function checkEmailShape(email) {
 
 export function createBetaHttpHandlers({ stores, flags, allowedOrigins = [], maxBodyBytes = DEFAULT_MAX_BODY_BYTES }) {
   if (!stores?.applicationStore || !stores?.inviteStore) throw new Error("저장소 주입이 없다");
+  // 수락은 반드시 가입 예약 게이트(signup-gate.mjs)를 거친다. 게이트가 없으면 티켓을 쿠키로 내보낼 수 없다(fail-closed).
+  if (typeof stores.acceptInvite !== "function") throw new Error("acceptInvite(가입 예약 게이트) 주입이 없다");
   const origins = new Set(allowedOrigins);
   const enabled = () => flags?.BETA_PUBLIC_API === true;
-  const { applicationStore, inviteStore } = stores;
+  const { applicationStore, inviteStore, acceptInvite } = stores;
 
   /** POST /beta/apply. 신청 접수. 응답은 최초·재신청·처리 완료 모두 같은 모양이다. */
   async function handleApply(event) {
@@ -164,7 +166,7 @@ export function createBetaHttpHandlers({ stores, flags, allowedOrigins = [], max
     const { token } = parsed.value;
     if (typeof token !== "string") return genericError(400);
     try {
-      const result = await inviteStore.consumeInvite({ token });
+      const result = await acceptInvite({ token });
       if (!result.ok) return genericError(400);
       const cookie = `${SIGNUP_COOKIE}=${result.signupTicket}; HttpOnly; Secure; SameSite=Lax; Path=/beta; Max-Age=${SIGNUP_COOKIE_MAX_AGE_SECONDS}`;
       return respond(200, { status: "accepted" }, { "Set-Cookie": cookie });
