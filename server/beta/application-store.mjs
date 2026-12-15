@@ -10,7 +10,7 @@
 import crypto from "node:crypto";
 import {
   APPLICATION_STATUS, BetaInputError, DECISION_REF_MAX_LENGTH, INTRODUCTION_MAX_LENGTH, NAME_MAX_LENGTH,
-  applicationPk, createTable, nowSeconds, normalizeEmail, validateText,
+  RETENTION_SECONDS, TTL_ATTRIBUTE, applicationPk, createTable, nowSeconds, normalizeEmail, validateText,
 } from "./common.mjs";
 
 // 신청 ID 길이(바이트). 16바이트 이상의 랜덤 값이다. 이메일에서 계산하지 않는다.
@@ -80,9 +80,10 @@ export function createApplicationStore({ client, commands, tableName, now = nowS
     const changed = await table.updateIf({
       pk,
       condition: "#status = :pending",
-      update: "SET #status = :to, #decisionRef = :ref, #decidedAt = :ts, #updatedAt = :ts",
-      names: { "#status": "status", "#decisionRef": "decisionRef", "#decidedAt": "decidedAt", "#updatedAt": "updatedAt" },
-      values: { ":pending": APPLICATION_STATUS.PENDING, ":to": decision, ":ref": ref, ":ts": ts },
+      // 결정 뒤 90일 상한: 거절·미가입 신청은 이 시각 이후 TTL로 지연 삭제된다(가입 완료 시 markSignedUp이 다시 잡는다).
+      update: "SET #status = :to, #decisionRef = :ref, #decidedAt = :ts, #updatedAt = :ts, #ttl = :exp",
+      names: { "#status": "status", "#decisionRef": "decisionRef", "#decidedAt": "decidedAt", "#updatedAt": "updatedAt", "#ttl": TTL_ATTRIBUTE },
+      values: { ":pending": APPLICATION_STATUS.PENDING, ":to": decision, ":ref": ref, ":ts": ts, ":exp": ts + RETENTION_SECONDS },
     });
     if (changed) return { changed: true, status: decision };
     const current = await table.get(pk);

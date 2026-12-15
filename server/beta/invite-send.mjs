@@ -14,7 +14,9 @@
 // sender 구현(SES 등)은 뒤 단계 PR에서 주입한다. 이 모듈은 로그를 남기지 않는다.
 //
 // 범위 밖: 이메일 일치만으로 기존 계정과 자동 결합하지 않는다. 이 모듈은 계정을 건드리지 않는다.
-import { APPLICATION_STATUS, applicationPk, createTable, emailKey, nowSeconds, normalizeEmail, sendRecordPk } from "./common.mjs";
+import {
+  APPLICATION_STATUS, RETENTION_SECONDS, TTL_ATTRIBUTE, applicationPk, createTable, emailKey, nowSeconds, normalizeEmail, sendRecordPk,
+} from "./common.mjs";
 
 export const SEND_STATUS = Object.freeze({
   PENDING: "pending_send",
@@ -86,6 +88,8 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
       status: SEND_STATUS.PENDING,
       createdAt: ts,
       updatedAt: ts,
+      // 발송 기록의 pk는 이메일 해시(식별자)다. 신청 결정 뒤 90일 상한을 같이 건다.
+      [TTL_ATTRIBUTE]: (app.decidedAt ?? ts) + RETENTION_SECONDS,
     });
     if (!claimed) {
       // 이미 기록이 있다. 상태가 무엇이든 여기서는 발송하지 않는다.

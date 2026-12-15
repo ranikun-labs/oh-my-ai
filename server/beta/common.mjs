@@ -115,6 +115,11 @@ export class ClientUnverifiedError extends Error {
 //   applicationId는 로그·URL·응답에 노출될 수 있는 값으로 보고, 그것만으로는 가입 완료가 되지 않는다.
 
 // 신청 기준 가입 진행 상태. consumed(초대 토큰 소비, consumedAt으로 표시) → signup_pending → signed_up 순서로만 바뀐다.
+// 개인정보 보존 상한(Jira RPL-464 코멘트 11555, Main 확인 2026-12-15). 결정 뒤 또는 가입 완료 뒤 최대 90일.
+// DynamoDB TTL 속성 이름. 삭제는 지연 삭제라 "정확히 90일"을 보장하지 않는다. 상한은 TTL과 정리 절차로 맞춘다.
+export const RETENTION_SECONDS = 90 * 24 * 60 * 60;
+export const TTL_ATTRIBUTE = "ttl";
+
 export const SIGNUP_STATE = Object.freeze({
   PENDING: "signup_pending",
   SIGNED_UP: "signed_up",
@@ -232,8 +237,12 @@ export async function markSignedUp(table, app, accountId, now, { requireLiveTick
     "#accountId": "accountId",
     "#signedUpAt": "signedUpAt",
     "#updatedAt": "updatedAt",
+    "#ttl": TTL_ATTRIBUTE,
   };
-  const values = { ":pending": SIGNUP_STATE.PENDING, ":h": app.signupTicketHash, ":to": SIGNUP_STATE.SIGNED_UP, ":acc": accountId, ":ts": at };
+  const values = {
+    ":pending": SIGNUP_STATE.PENDING, ":h": app.signupTicketHash, ":to": SIGNUP_STATE.SIGNED_UP, ":acc": accountId, ":ts": at,
+    ":ttl": at + RETENTION_SECONDS,
+  };
   let condition = "#signupState = :pending AND #signupTicketHash = :h AND attribute_not_exists(#accountId)";
   if (requireLiveTicket) {
     names["#signupTicketExpiresAt"] = "signupTicketExpiresAt";
@@ -243,7 +252,7 @@ export async function markSignedUp(table, app, accountId, now, { requireLiveTick
   const changed = await table.updateIf({
     pk: app.pk,
     condition,
-    update: "SET #signupState = :to, #accountId = :acc, #signedUpAt = :ts, #updatedAt = :ts",
+    update: "SET #signupState = :to, #accountId = :acc, #signedUpAt = :ts, #updatedAt = :ts, #ttl = :ttl",
     names,
     values,
   });

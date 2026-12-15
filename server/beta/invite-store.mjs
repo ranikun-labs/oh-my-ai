@@ -137,7 +137,7 @@ export function createInviteStore({
       },
     });
     if (consumed) {
-      return { ok: true, email: app.email, name: app.name, signupTicket: ticket.token, signupTicketExpiresAt: ticketExpiresAt };
+      return { ok: true, applicationId: app.applicationId, email: app.email, name: app.name, signupTicket: ticket.token, signupTicketExpiresAt: ticketExpiresAt };
     }
     const after = await table.get(app.pk);
     if (after?.consumedAt !== undefined) return { ok: false, reason: "consumed" };
