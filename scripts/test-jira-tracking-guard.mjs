@@ -4,9 +4,9 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
-import { branchNameVerdict, evaluatePostToolUse, evaluatePreToolUse, jiraPreToolUsePayload, jiraPostToolUseFields, guardedActions, isJiraCreateTool, isAtlassianExecuteWriteTool, PRE_TOOL_USE_MATCHER, CREATE_SESSION_TOOL, OPT_IN_MARKER, isJiraTrackingOptedIn } from "./lib/jira-tracking-guard.mjs";
+import { branchNameVerdict, evaluatePostToolUse, evaluatePreToolUse, jiraPreToolUsePayload, jiraPostToolUseFields, guardedActions, isJiraCreateTool, isAtlassianExecuteWriteTool, PRE_TOOL_USE_MATCHER, CREATE_SESSION_TOOL, OPT_IN_MARKER, isJiraTrackingOptedIn, isRanikunRepoSlug, isEnforcedContext, slugFromRemoteUrl } from "./lib/jira-tracking-guard.mjs";
 
 // RPL-311: this process may run inside a cloud session (CLAUDE_CODE_REMOTE=true). Tests pick the mode through options.cloud,
 // and the CLI path below inherits this env, so clear it for determinism.
@@ -816,7 +816,8 @@ const cloudCases = [
   ["[cloud] REST dynamic path denied", 'gh api "repos/$R/pulls" -f title="RPL-123"', cloudUnmarked, true],
   ["[cloud] REST GET list is not a PR create", "gh api repos/ranikun-labs/oh-my-ai/pulls", cloudUnmarked, false],
   ["[cloud] GraphQL createPullRequest denied even with key", `gh api graphql -f query='${gqlLiteral("claude/x").replace('title: "t"', 'title: "RPL-123"')}'`, cloudUnmarked, true],
-  ["[cloud] git push on claude/* branch not blocked (no marker)", "git push -u origin claude/x", cloudUnmarked, false],
+  // RPL-392 (intended change): cloud + Ranikun repository enforces the rules without a marker, and a new claude/* name is denied there.
+  ["[cloud] git push on claude/* branch denied in Ranikun repo without marker (RPL-392)", "git push -u origin claude/x", cloudUnmarked, true],
   ["[cloud] git push on claude/* branch keeps marker rule (marker)", "git push -u origin claude/x", cloudMarked, true],
   ["[cloud] unrelated command allowed", "git status", cloudUnmarked, false],
   ["[local] keyless branch push blocked", "git push -u origin feat/x", { branch: "feat/x", optedIn: true, cloud: false }, true],
@@ -844,7 +845,8 @@ const withEnv = (value, fn) => {
 const unmarked = { branch: "claude/x", optedIn: false };
 assert.equal(denied(withEnv("true", () => evaluatePreToolUse(bash('gh pr create --title "x"'), unmarked))), true, "env true: keyless title denied without marker");
 assert.equal(denied(withEnv("true", () => evaluatePreToolUse(bash('gh pr create --title "x RPL-1"'), unmarked))), false, "env true: keyed title allowed");
-assert.equal(denied(withEnv("true", () => evaluatePreToolUse(bash("git push -u origin claude/x"), unmarked))), false, "env true: push not blocked without marker");
+// RPL-392 (intended change): the root checkout is the Ranikun repository, so cloud mode enforces it without a marker.
+assert.equal(denied(withEnv("true", () => evaluatePreToolUse(bash("git push -u origin claude/x"), unmarked))), true, "env true: Ranikun push of claude/* denied without marker (RPL-392)");
 for (const value of [undefined, "", "false", "1", "TRUE"]) {
   assert.equal(denied(withEnv(value, () => evaluatePreToolUse(bash('gh pr create --title "x"'), unmarked))), false, `env ${JSON.stringify(value)}: local, not opted in, silent`);
 }
@@ -855,6 +857,8 @@ assert.equal(denied(withEnv("true", () => evaluatePreToolUse(bash('gh pr create 
   spawnSync("git", ["init", "-q", "-b", "feat/RPL-311-cloud", dir], { encoding: "utf8" });
   // RPL-392 review: an unborn checkout has no readable branch, which now fails closed. Give it a commit and a named branch.
   spawnSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init"], { encoding: "utf8" });
+  // RPL-392: cloud enforcement needs a Ranikun origin (a repository without one is not enforced), so the fixture names one.
+  spawnSync("git", ["-C", dir, "remote", "add", "origin", "https://github.com/ranikun-labs/rpl-311-cloud.git"], { encoding: "utf8" });
   const run = (envValue, command) => {
     const env = { ...process.env };
     if (envValue === undefined) delete env.CLAUDE_CODE_REMOTE; else env.CLAUDE_CODE_REMOTE = envValue;
@@ -945,7 +949,7 @@ for (const [name, expected] of nameFixtures) {
 const namePathCases = [
   ["push of keyless-name new branch denied", bash("git push -u origin feat/x"), { branch: "feat/RPL-166-ok", optedIn: true }, "deny"],
   ["PR create from review/x denied", bash("gh pr create --title 'RPL-392 t' --body b --head review/x"), { branch: "review/x", optedIn: true }, "deny"],
-  ["claude/ PR create warns, not denied (cloud)", bash("gh pr create --title 'RPL-392 t' --body b"), { branch: "claude/foo", optedIn: true, cloud: true }, "warn"],
+  ["claude/ PR create warns, not denied (cloud, strict rule is push-only)", bash("gh pr create --title 'RPL-392 t' --body b"), { branch: "claude/foo", optedIn: true, cloud: true }, "warn"],
   ["compliant PR create passes", bash("gh pr create --title 'RPL-392 t' --body b"), { branch: "feat/RPL-392-x", optedIn: true, cloud: false }, "pass"],
   ["not opted in and not cloud: name rule silent", bash("gh pr create --title 'RPL-392 t' --body b"), { branch: "review/x", optedIn: false, cloud: false }, "pass"],
 ];
@@ -1017,5 +1021,60 @@ if (regressionFailures.length) {
 }
 if (nameFailures.length) {
   throw new Error(`RPL-392 branch-name cases:\n  ${nameFailures.join("\n  ")}`);
+}
+// RPL-392 (Ranikun enforcement scope). Each case is recorded, so one failure does not hide the others.
+const rpl392Failures = [];
+const rpl392Check = (label, fn) => {
+  try { fn(); } catch (error) { rpl392Failures.push(`${label}: ${error.message}`); }
+};
+rpl392Check("owner allowlist", () => {
+  assert.equal(isRanikunRepoSlug("ranikun-labs/oh-my-ai"), true);
+  assert.equal(isRanikunRepoSlug("aixion1506/x"), true);
+  assert.equal(isRanikunRepoSlug("ranikun-labs-evil/x"), false);
+  assert.equal(isRanikunRepoSlug("acme/ranikun-labs"), false);
+  assert.equal(isRanikunRepoSlug(null), false);
+});
+rpl392Check("enforced context", () => {
+  assert.equal(isEnforcedContext({ optedIn: true, originSlug: "acme/x" }, false), true);
+  assert.equal(isEnforcedContext({ optedIn: false, originSlug: "acme/x" }, true), false, "external repository excluded in cloud");
+  assert.equal(isEnforcedContext({ optedIn: false, originSlug: "ranikun-labs/x" }, true), true, "cloud + Ranikun enforced without marker");
+  assert.equal(isEnforcedContext({ optedIn: false, originSlug: "ranikun-labs/x" }, false), false, "local unmarked Ranikun not enforced");
+});
+rpl392Check("host-pinned slug", () => {
+  assert.equal(slugFromRemoteUrl("https://github.com/ranikun-labs/x.git"), "ranikun-labs/x");
+  assert.equal(slugFromRemoteUrl("git@github.com:ranikun-labs/x.git"), "ranikun-labs/x");
+  assert.equal(slugFromRemoteUrl("ssh://git@github.com/ranikun-labs/x"), "ranikun-labs/x");
+  assert.equal(slugFromRemoteUrl("https://evil.com/github.com/ranikun-labs/x"), null, "path containing github.com is not the host");
+  assert.equal(slugFromRemoteUrl("https://evilgithub.com/ranikun-labs/x"), null, "longer host is not github.com");
+  assert.equal(slugFromRemoteUrl("git@github-work:acme-work/repo.git"), null);
+});
+rpl392Check("strict claude verdict", () => {
+  assert.ok(branchNameVerdict("claude/foo", { strictClaude: true }).deny, "Ranikun new claude/* is denied");
+  assert.ok(branchNameVerdict("claude/foo").warn, "default stays a warning");
+});
+// Real checkouts with an origin, judged in cloud mode (no marker). Each one is removed after its case.
+const rpl392Repo = (label, origin, branch) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), `rpl392-${label}-`));
+  spawnSync("git", ["init", "-q", "-b", branch, dir], { encoding: "utf8" });
+  spawnSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init"], { encoding: "utf8" });
+  spawnSync("git", ["-C", dir, "remote", "add", "origin", origin], { encoding: "utf8" });
+  return dir;
+};
+const cloudPushIn = (dir, command) => evaluatePreToolUse({ tool_name: "Bash", tool_input: { command }, cwd: dir }, { cloud: true });
+const rpl392Dirs = [];
+const repoCase = (label, origin, branch, expectDenied) => rpl392Check(label, () => {
+  const dir = rpl392Repo(label.replace(/\W+/gu, "-"), origin, branch);
+  rpl392Dirs.push(dir);
+  const decision = cloudPushIn(dir, `git push -u origin ${branch}`);
+  assert.equal(denied(decision), expectDenied, JSON.stringify(decision));
+});
+repoCase("external repo in cloud is excluded", "https://github.com/acme/x.git", "feat/no-ticket", false);
+repoCase("evil path is not read as Ranikun", "https://evil.com/github.com/ranikun-labs/x.git", "feat/no-ticket", false);
+repoCase("Ranikun cloud without marker denies keyless branch", "https://github.com/ranikun-labs/x.git", "feat/no-ticket", true);
+repoCase("Ranikun cloud without marker denies new claude/* branch", "https://github.com/ranikun-labs/x.git", "claude/x", true);
+repoCase("Ranikun cloud without marker passes compliant branch name", "https://github.com/ranikun-labs/x.git", "feat/RPL-392-x", false);
+for (const dir of rpl392Dirs) rmSync(dir, { recursive: true, force: true });
+if (rpl392Failures.length) {
+  throw new Error(`RPL-392 scope cases:\n  ${rpl392Failures.join("\n  ")}`);
 }
 console.log(`passed: Jira tracking guard (${cases.length} PreToolUse cases, ${cloudCases.length} cloud-title cases, PostToolUse PR advisory, CLI hook path)`);

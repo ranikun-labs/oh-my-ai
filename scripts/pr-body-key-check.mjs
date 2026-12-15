@@ -16,7 +16,25 @@ export function extractKeys(text) {
 }
 
 // 반환: 경고 문자열 배열. 빈 배열이면 불일치 없음.
-export function checkPrBodyKeys({ title, body }) {
+// RPL-392: optional branch. A branch key that differs from the title key, or a body whose first key is not the primary key
+// (title, else branch), is warned too. Still advisory: the exit code stays 0.
+export function checkPrBodyKeys({ title, body, branch }) {
+  const warnings = checkTitleBodyKeys({ title, body });
+  const branchKeys = extractKeys(branch);
+  const titleKeys = extractKeys(title);
+  const bodyKeys = extractKeys(body);
+  if (branchKeys.length && titleKeys.length && branchKeys[0] !== titleKeys[0]) {
+    warnings.push(`브랜치 키 ${branchKeys[0]} 과(와) 제목 키 ${titleKeys[0]} 이(가) 다르다. 의도한 작업인지 확인한다.`);
+  }
+  const primary = titleKeys[0] ?? branchKeys[0];
+  // The first-key rule only adds a warning when the primary key is in the body; a missing primary is already reported above.
+  if (primary && bodyKeys.length && bodyKeys[0] !== primary && bodyKeys.includes(primary)) {
+    warnings.push(`본문 첫 키 ${bodyKeys[0]} 이(가) 기준 키 ${primary} 과(와) 다르다. 본문 첫 줄에 기준 키를 둔다.`);
+  }
+  return warnings;
+}
+
+function checkTitleBodyKeys({ title, body }) {
   const titleKeys = extractKeys(title);
   const bodyKeys = extractKeys(body);
   const warnings = [];
@@ -47,10 +65,11 @@ export function checkPrBodyKeys({ title, body }) {
 }
 
 function parseArgs(argv) {
-  const args = { title: undefined, bodyFile: undefined };
+  const args = { title: undefined, bodyFile: undefined, branch: undefined };
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--title") args.title = argv[++i];
     else if (argv[i] === "--body-file") args.bodyFile = argv[++i];
+    else if (argv[i] === "--branch") args.branch = argv[++i];
     else return { error: `알 수 없는 인자: ${argv[i]}` };
   }
   if (args.title === undefined || args.bodyFile === undefined) {
@@ -72,7 +91,7 @@ function main(argv) {
     process.stderr.write(`본문 파일을 읽을 수 없다: ${args.bodyFile} (${err.code ?? "오류"})\n`);
     return 2;
   }
-  const warnings = checkPrBodyKeys({ title: args.title, body });
+  const warnings = checkPrBodyKeys({ title: args.title, body, branch: args.branch });
   if (warnings.length === 0) {
     process.stdout.write("PR 제목·본문 Jira 키 일치 (경고 없음)\n");
   } else {

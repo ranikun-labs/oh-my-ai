@@ -1,0 +1,38 @@
+# RPL-392: PR 제목과 head 브랜치 이름 중 하나에는 RPL 키가 있어야 한다.
+# 필수 체크(branch protection)로 지정하지 않는다. 지정은 운영 세션이 한다.
+# 제목과 head.ref는 env로만 넘기고 run 안에서 보간하지 않는다(브랜치 이름을 통한 명령 주입 방지).
+name: PR key check
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-key-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout base commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Require RPL key in title or head branch
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          if printf '%s' "$PR_TITLE" | grep -Eq 'RPL-[0-9]+'; then
+            echo "PR 제목에 RPL 키가 있다."
+            exit 0
+          fi
+          if printf '%s' "$HEAD_REF" | grep -Eq 'RPL-[0-9]+'; then
+            echo "head 브랜치 이름에 RPL 키가 있다."
+            exit 0
+          fi
+          echo "PR 제목과 head 브랜치 이름 어디에도 RPL 키(RPL-<번호>)가 없다 (RPL-392)." >&2
+          echo "제목에 키를 넣거나 브랜치를 <type>/RPL-<번호>-<설명>으로 다시 만드세요." >&2
+          exit 1

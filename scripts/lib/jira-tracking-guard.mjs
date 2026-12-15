@@ -689,8 +689,10 @@ function gitQuery(argv, cwd) {
 }
 
 // owner/repo in lower case from a GitHub remote URL (https or ssh). Null when it names no GitHub repository.
-function slugFromRemoteUrl(url) {
-  const m = /github\.com[:/]([^\s/]+)\/([^\s/]+?)(?:\.git)?\/?$/iu.exec(String(url ?? "").trim());
+export function slugFromRemoteUrl(url) {
+  // RPL-392: the host is pinned. Only `github.com` after an optional scheme and userinfo counts (https://, ssh://, git@host:).
+  // A path that merely contains `github.com` (https://evil.com/github.com/o/r) or a longer host (evilgithub.com) names no repository.
+  const m = /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/\s]+@)?github\.com[:/]([^\s/]+)\/([^\s/]+?)(?:\.git)?\/?$/iu.exec(String(url ?? "").trim());
   return m ? `${m[1]}/${m[2]}`.toLowerCase() : null;
 }
 
@@ -748,7 +750,8 @@ function resolveCallContext(target, options = {}) {
   if (!slug || sameRepo(slug, ctx.originSlug)) return ctx;
   const checkout = findCheckoutBySlug(slug, ctx.where);
   if (checkout === null) return ctx; // not found beside the cwd: the cwd's own marker decides (residual, see PR body)
-  return { ...ctx, optedIn: resolveGuardContext({ cwd: checkout, gitDir: null, workTree: null }, {}).optedIn };
+  const other = resolveGuardContext({ cwd: checkout, gitDir: null, workTree: null }, {});
+  return { ...ctx, optedIn: other.optedIn, originSlug: other.originSlug };
 }
 
 // Two repository identities are the same only when both are known and equal. An unresolved side never matches anything,
@@ -829,6 +832,20 @@ export function isCloudSession(options = {}) {
   return typeof options.cloud === "boolean" ? options.cloud : process.env.CLAUDE_CODE_REMOTE === "true";
 }
 
+// RPL-392: repositories this harness governs by owner. Other owners are external and outside cloud enforcement.
+const RANIKUN_OWNERS = new Set(["ranikun-labs", "aixion1506"]);
+export function isRanikunRepoSlug(slug) {
+  if (typeof slug !== "string") return false;
+  const parts = slug.toLowerCase().split("/");
+  return parts.length === 2 && parts[1] !== "" && RANIKUN_OWNERS.has(parts[0]);
+}
+
+// RPL-392: where the Jira key and branch-name rules are enforced. An opted-in repository always is. A cloud session has no
+// marker, so it is enforced only in a Ranikun repository (external repositories are excluded). `ctx` is a guard context.
+export function isEnforcedContext(ctx, cloud) {
+  return Boolean(ctx?.optedIn) || (cloud === true && isRanikunRepoSlug(ctx?.originSlug ?? null));
+}
+
 // RPL-392 (Owner 2026-12-08: "feat/fix 프리픽스 제대로 표시해야 한다. 무조건."): a work branch name states its type and Jira key,
 // `<type>/RPL-<번호>-<설명>`, so the name alone shows the purpose and ticket. Integration branches are excluded. `claude/*` is
 // the cloud session's forced name: allowed with a warning only. The rule is a naming check, not a key check: a key elsewhere
@@ -839,8 +856,13 @@ const BRANCH_NAME_EXAMPLE = "예: `feat/RPL-387-migration-pr-checks`, `fix/RPL-3
 const BRANCH_RULE_ACTIONS = new Set(["git push", "gh pr create"]);
 
 // Returns { deny } for a non-matching name, { warn } for a `claude/*` name, or null when the name passes or is excluded.
-export function branchNameVerdict(branch) {
+// RPL-392: options.strictClaude (Ranikun repository) denies a `claude/*` name too. The caller decides whether a name already on
+// the remote is only warned (the push path does that).
+export function branchNameVerdict(branch, options = {}) {
   if (typeof branch !== "string" || !branch || BRANCH_NAME_EXCLUDED.has(branch) || BRANCH_NAME_RE.test(branch)) return null;
+  if (branch.startsWith("claude/") && options.strictClaude === true) {
+    return { deny: `Ranikun 저장소의 새 \`claude/*\` 브랜치는 허용하지 않습니다 (RPL-392): \`${branch}\`. \`<type>/RPL-<번호>-<설명>\` 형식으로 다시 만드세요 (${BRANCH_NAME_EXAMPLE}).` };
+  }
   if (branch.startsWith("claude/")) {
     return { warn: `클라우드 세션 브랜치 경고 (RPL-392): \`${branch}\`. 작업용으로는 \`<type>/RPL-<번호>-<설명>\`을 쓰세요.` };
   }
@@ -872,6 +894,9 @@ function isTagTarget(name, where) {
 // renamed, so the rule applies to new branches and new PRs.
 function branchNameVerdicts(target, ctx) {
   const out = [];
+  // RPL-392: strict claude/* applies to a push of a new branch only. A PR from an already-pushed claude/* branch keeps the warning,
+  // so cloud PR creation (which forces claude/* heads) still reaches the title check.
+  const strictClaude = target.action === "git push" && isRanikunRepoSlug(ctx.originSlug);
   for (const name of contextBranches(ctx, target)) {
     // RPL-392 review (fail closed): a name the guard cannot read is blocked, never passed.
     if (!name) {
@@ -879,7 +904,7 @@ function branchNameVerdicts(target, ctx) {
       continue;
     }
     if (target.deleted?.includes(name) || isTagTarget(name, ctx.where)) continue;
-    const verdict = branchNameVerdict(name);
+    const verdict = branchNameVerdict(name, { strictClaude });
     if (!verdict) continue;
     if (verdict.deny && target.action === "git push" && remoteHasBranch(name, target.remote ?? null, ctx.where)) {
       out.push({ warn: `기존 원격 브랜치 갱신 경고 (RPL-392): \`${name}\`은 이름 규칙에 맞지 않지만 이미 원격에 있어 이번 push는 허용합니다. 새 작업은 \`<type>/RPL-<번호>-<설명>\`으로 만드세요.` });
@@ -949,16 +974,21 @@ function evaluateBashCommand(event, input, options) {
   const targets = guardedTargets(command, event?.cwd || process.cwd());
   const cloud = isCloudSession(options);
   const warnings = [];
+  // RPL-392: an unverified target has no repository to judge. Its enforcement comes from the hook cwd repository
+  // (opted in, or a cloud session in a Ranikun repository). Cloud PR-title checks stay fail-closed for it.
+  const hookEnforced = () => optedIn(event, options)
+    || (cloud && isRanikunRepoSlug(resolveGuardContext({ cwd: event?.cwd || process.cwd(), gitDir: null, workTree: null }, {}).originSlug));
   for (const target of targets) {
-    // RPL-392: the branch-name rule runs first, in opted-in repositories and in cloud sessions (its gate), before the key checks.
+    // RPL-392: the branch-name rule runs first, in enforced repositories (opted in, or cloud in a Ranikun repository), before the key checks.
     const nameCtx = target.unverified ? null : resolveCallContext(target, options);
-    if (nameCtx && BRANCH_RULE_ACTIONS.has(target.action) && (nameCtx.optedIn || cloud)) {
+    if (nameCtx && BRANCH_RULE_ACTIONS.has(target.action) && isEnforcedContext(nameCtx, cloud)) {
       for (const verdict of branchNameVerdicts(target, nameCtx)) {
         if (verdict.deny) return deny(verdict.deny);
         warnings.push(verdict.warn);
       }
     }
-    if (cloud && target.action === "gh pr create") {
+    // RPL-311 PR-title rule: a cloud session checks PR creation only in an enforced repository (external repositories are excluded).
+    if (target.action === "gh pr create" && cloud && (target.unverified || isEnforcedContext(nameCtx, cloud))) {
       const denial = cloudPrCreateDenial(target);
       if (denial) return denial;
       continue;
@@ -968,13 +998,13 @@ function evaluateBashCommand(event, input, options) {
     if (target.unverified) {
       // RPL-166 7차 (Owner decision): the block applies only when the repository the command runs in (hook cwd) is opted in.
       // Outside opted-in repositories the guard stays silent, so an unresolved target is not blocked there.
-      if (!optedIn(event, options)) continue;
+      if (!hookEnforced()) continue;
       // Fail closed: an unknown target is never judged in the hook's cwd or a guessed repository (RPL-166 policy).
       const cause = target.reason ?? "GIT_DIR·GIT_WORK_TREE·-C·--git-dir 값이 셸 확장(`$`, `~`)이거나, export·source로 같은 명령 줄에서 환경이 바뀌었거나, 추적 대상이 아닌 GIT_* 변수가 지정됨";
       return deny(`대상 저장소를 확인할 수 없어 차단합니다 (RPL-166): ${target.action}. 원인: ${cause}. 대상을 확정할 수 있게 리터럴 경로로 다시 실행하세요. 예) \`git -C <절대경로> push origin <브랜치>\` 또는 \`gh -R <owner/repo> pr create ...\` (cd·pushd·subshell 대신 -C, 명령 이름과 서브커맨드는 리터럴로).`);
     }
     const ctx = nameCtx ?? resolveCallContext(target, options);
-    if (!ctx.optedIn) continue;
+    if (!isEnforcedContext(ctx, cloud)) continue;
     if (findRplKeys(target.prText).size) continue; // RPL-371: the call's own title/body names the ticket
     const missing = contextBranches(ctx, target).filter(branch => !findRplKeys(branch).size);
     if (missing.length) {
