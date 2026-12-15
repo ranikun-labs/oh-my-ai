@@ -14,7 +14,7 @@ const EMAIL = "race-owner@example.com";
 const T0 = 1_000_000;
 
 function setup(script) {
-  const fake = createFakeDynamo();
+  const fake = createFakeDynamo({ schemas: { [TABLE]: ["pk"] } });
   installNumericConditions(fake);
   let t = T0;
   const opts = { client: fake.client, commands, tableName: TABLE, now: () => t };
@@ -50,7 +50,7 @@ const REVERT_CONDITION = "#signupTicketHash = :new AND #signupTicketConfirmed = 
 // 순서(게이트): B는 A의 CAS 전에 만료된 티켓을 읽고 Identity 상태를 기다린다. A가 CAS를 이긴 뒤 A의 재조회 전에 B의 CAS가 진다.
 const SWAP_CONDITION = "#signupState = :pending AND #signupTicketHash = :old AND attribute_not_exists(#accountId)";
 function raceScenario(aSecondState) {
-  const fake = createFakeDynamo();
+  const fake = createFakeDynamo({ schemas: { [TABLE]: ["pk"] } });
   installNumericConditions(fake);
   let t = T0;
   const opts = { client: fake.client, commands, tableName: TABLE, now: () => t };

@@ -17,7 +17,7 @@ const T0 = 1_000_000;
 const D = EXPIRY_GRACE_SECONDS;
 
 function setup(identityFor) {
-  const fake = createFakeDynamo();
+  const fake = createFakeDynamo({ schemas: { [TABLE]: ["pk"] } });
   installNumericConditions(fake);
   let t = T0;
   const opts = { client: fake.client, commands, tableName: TABLE, now: () => t };

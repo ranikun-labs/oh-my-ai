@@ -204,7 +204,7 @@ export async function lookupAccount(identityPort, applicationId) {
 }
 
 /**
- * identityPort.getSignupState(applicationId) → "none" | "in_progress" | "completed" | "unknown".
+ * identityPort.getSignupState(applicationId) → "none" | "not_started" | "in_progress" | "completed" | "unknown".
  * Identity 쪽 계약(신청 ID 기준 가입 멱등·결합 유일성·진행 중 조회)은 Identity 세션과 맞춘다. 이 모듈은 주입 인터페이스만 정의한다.
  * 그 밖의 값이거나 조회가 실패하면 던진다(호출자는 fail-closed로 처리한다).
  */

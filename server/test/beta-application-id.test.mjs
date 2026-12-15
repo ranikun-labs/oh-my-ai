@@ -13,7 +13,7 @@ const TABLE = "beta-application-id-test";
 const EMAIL = "Same.Person@Example.com";
 
 function freshStore() {
-  const fake = createFakeDynamo();
+  const fake = createFakeDynamo({ schemas: { [TABLE]: ["pk"] } });
   installNumericConditions(fake);
   const opts = { client: fake.client, commands, tableName: TABLE, now: () => 1_000_000 };
   return { fake, opts, apps: createApplicationStore(opts) };

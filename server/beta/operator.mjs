@@ -55,9 +55,9 @@ function assertOwner(ctx) {
 //                           SIGNED_UP이면 login, 그 밖은 state_unconfirmed(진 쪽, 상태 무변경)
 //                           재조회 실패면 state_unconfirmed(applied:unknown, 무변경 가정 없음)
 //   [Identity 재조회, U]
-//     none                → 확정 쓰기
+//     not_started         → 확정 쓰기
 //     completed           → completeFromIdentity(확정 완료 복구, 만료와 무관)
-//     in_progress/unknown/예외 → 롤백
+//     none/in_progress/unknown/예외 → 롤백
 //   [확정 쓰기: U → C, 조건 = 내 해시 AND 미확정 AND 대기]
 //     성공                → C, resume(issued:true, 티켓 1개)
 //     조건 실패 또는 예외 → 재조회: 내 해시 AND 확정 → C(응답 유실 복구, 성공)

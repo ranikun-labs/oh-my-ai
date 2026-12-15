@@ -15,7 +15,7 @@ const ORIGIN = "https://beta.invalid";
 const EMAIL = "http-user@example.com";
 
 function setup({ flagOn = true, counting = false } = {}) {
-  const fake = createFakeDynamo();
+  const fake = createFakeDynamo({ schemas: { [TABLE]: ["pk"] } });
   installNumericConditions(fake);
   let t = 1_000_000;
   const opts = { client: fake.client, commands, tableName: TABLE, now: () => t };
@@ -88,7 +88,7 @@ test("스위치가 OFF이면 세 핸들러 모두 404이고 저장소를 호출�
 });
 
 test("스위치 값이 true가 아니면(문자열 'on' 등) OFF로 본다", async () => {
-  const fake = createFakeDynamo();
+  const fake = createFakeDynamo({ schemas: { [TABLE]: ["pk"] } });
   installNumericConditions(fake);
   const opts = { client: fake.client, commands, tableName: TABLE, now: () => 1 };
   const h = createBetaHttpHandlers({
