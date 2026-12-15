@@ -35,8 +35,10 @@ export function createBacklinkEnumerator({ client, commands, grantTable, consent
     }
     // 기록 부재·grantIds 형식 오류는 "빈 목록"이 아니라 확정 불가다(fail-closed). 증명된 빈 목록(기록 있음, grantIds 유효)만 complete다.
     if (!consent) return { complete: false, reason: "consent_record_absent" };
-    // 백링크 추적 표식이 있고 grantIds가 아예 없으면 증명된 빈 목록이다(Grant가 한 번도 발급되지 않았다). 표식이 없으면 확정 불가다.
-    const ids = consent.grantIds === undefined && consent.backlinkTracked === true ? [] : grantIdsOf(consent);
+    // 증명된 빈 목록은 "살아 있는 동의 기록(consentedAt 있음)이 백링크 추적 표식(true)을 달고 grantIds가 아예 없을 때"뿐이다(O472-M02).
+    // 묘비(consentedAt 없음)는 표식이 있어도 증명이 아니다. 묘비에서 빈 목록으로 읽으면 기록이 사라진 뒤 남은 Grant를 놓친다.
+    const provenEmpty = consent.grantIds === undefined && consent.backlinkTracked === true && typeof consent.consentedAt === "number";
+    const ids = provenEmpty ? [] : grantIdsOf(consent);
     if (ids === null) return { complete: false, reason: "grant_ids_malformed" };
     const grants = [];
     for (const grantId of ids) {

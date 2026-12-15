@@ -296,3 +296,31 @@ describe("동의 경로가 없으면 fail-closed", () => {
     assert.equal(codeOf((await c.call("GET", `/authorize/${uid}`)).location), null);
   });
 });
+
+// O472-M01: 최초 인가 요청(/authorize)에 묶은 동의 결합값을 동의 단계와 Grant 저장까지 운반한다.
+describe("O472-M01 · 최초 인가 요청에 묶인 동의로만 Grant를 만든다 (실제 provider)", () => {
+  test("경쟁: 옛 요청이 동의 A로 시작 → 해제 → 재동의 B → 옛 요청의 동의 단계는 B로 code를 만들지 못한다", async () => {
+    const { handler, consentStore, ddb } = await setup();
+    await recordIdentityConsent(consentStore, { consentedAt: now() - 60, consentRef: "ref-A" });
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-race-m01");
+    // 옛 요청이 대기하는 사이 해제 뒤 재동의 B가 기록된다.
+    await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectId: "dx-race-m01", disconnectedAt: now() });
+    await recordIdentityConsent(consentStore, { consentedAt: now() + 30, consentRef: "ref-B" });
+    const { code } = await finishConsent(c, uid);
+    assert.equal(code, null, "인가 요청이 묶은 A와 다른 기록 B로는 code가 나오면 안 된다");
+    assert.equal((await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID })).grantIds, undefined, "Grant가 동의 기록에 연결되지 않는다");
+    assert.ok(ddb, "저장소가 살아 있다");
+  });
+
+  test("양성 대조: 인가 요청 뒤 기록이 바뀌지 않으면 묶인 동의로 code가 나오고 Grant가 백링크된다", async () => {
+    const { handler, consentStore } = await setup();
+    await recordIdentityConsent(consentStore, { consentedAt: now() - 60, consentRef: "ref-A2" });
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-pos-m01");
+    const { code } = await finishConsent(c, uid);
+    assert.ok(code, "묶은 값과 기록이 같으면 code가 나온다");
+    assert.equal((await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID })).grantIds?.size, 1);
+  });
+});
+

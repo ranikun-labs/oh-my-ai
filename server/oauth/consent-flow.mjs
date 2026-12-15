@@ -61,17 +61,25 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     const at = now();
     let status;
     let record;
+    let binding;
     try {
       status = await accountStatusOf(accountId);
       record = await consentStore.get({ accountId, clientId });
+      // /authorize가 상호작용을 만들 때 묶어 둔 동의 결합값(O472-M01). 여기서 새로 읽은 기록으로 묶지 않는다.
+      binding = await consentStore.getAuthorizationBinding(uid);
     } catch (err) {
       if (err instanceof StorageUnavailableError) return UNAVAILABLE();
       throw err;
     }
 
     // 2) 계정 상태, 3) 동의 기록. 둘 중 하나라도 아니면 grant 없이 끝낸다.
+    //    묶인 값이 없거나, 지금 기록의 consentRef·consentedAt이 묶인 값과 다르면 재동의다(옛 요청이 새 동의로 Grant를 만들지 못하게 막는다).
+    const boundOk = binding !== undefined && binding !== null
+      && binding.accountId === accountId && binding.clientId === clientId && binding.resource === resource
+      && record !== undefined && record !== null
+      && record.consentRef === binding.consentRef && record.consentedAt === binding.consentedAt;
     const accountOk = judgeAccount(status, { at }).ok === true;
-    const consentOk = accountOk && isValidConsent(record, status, { now: at, accountId, clientId, resource, scope, forReuse: true });
+    const consentOk = accountOk && boundOk && isValidConsent(record, status, { now: at, accountId, clientId, resource, scope, forReuse: true });
     if (!consentOk) {
       if (reconsentUrl) return { statusCode: 303, headers: { location: reconsentUrl, "cache-control": "no-store" }, cookies: [], body: "" };
       const r = await invokeNode((req, res) => provider.interactionFinished(
@@ -93,7 +101,8 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
       if (missing.missingResourceScopes) {
         for (const [indicator, list] of Object.entries(missing.missingResourceScopes)) grant.addResourceScope(indicator, list.join(" "));
       }
-      const bound = { consentRef: record.consentRef, consentedAt: record.consentedAt };
+      // 위에서 확인한 묶인 값(= 지금 기록과 같다). 백링크 조건이 이 값과 기록이 같을 때만 연결한다.
+      const bound = { consentRef: binding.consentRef, consentedAt: binding.consentedAt };
       const grantId = await grantConsentScope.run(bound, () => grant.save());
       const r = await invokeNode((req, res) => provider.interactionFinished(
         req, res, { consent: { grantId } }, { mergeWithLastSubmission: false },
