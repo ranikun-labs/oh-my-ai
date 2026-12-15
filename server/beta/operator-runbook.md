@@ -53,7 +53,7 @@ aws lambda invoke \
 
 ## 운영자 IAM 권한 현황 (Infra #85, HEAD c176ee0 기준 확인)
 - 허용된 작업: `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:UpdateItem`. 키 접두사 범위 안에서만 되며, 트랜잭션 안에서도 된다.
-- 거부된 작업: `dynamodb:Scan`, `dynamodb:DeleteItem`, `dynamodb:ConditionCheckItem`, `dynamodb:TransactGetItems`.
+- 거부된 작업: `dynamodb:Scan`과 `dynamodb:DeleteItem`(boundary가 막음), `dynamodb:ConditionCheckItem`, `dynamodb:TransactGetItems`(명시적 Deny).
 - 따라서 현재 상태:
   - `list`: 현재 불가(Scan 거부).
   - `approve`, `reject`, `reissue`: 가능(Get/Put/Update).
