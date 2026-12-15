@@ -10,7 +10,7 @@ import { createOperatorEntry, OPERATOR_ACTIONS } from "../beta/operator-entry.mj
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createApplicationStore } from "../beta/application-store.mjs";
 import { hashInviteToken } from "../beta/invite-token.mjs";
-import { applicationPk } from "../beta/common.mjs";
+import { applicationPk, tokenLookupPk } from "../beta/common.mjs";
 
 const TABLE = "beta-operator-entry-test";
 const EMAIL = "entry-user@example.com";
@@ -76,6 +76,30 @@ test("승인은 같은 결정이 다시 와도 멱등이고, 반대 결정은 al
   assert.equal(flip.ok, false);
   assert.equal(flip.reason, "already_decided");
   assert.equal(flip.status, "approved");
+});
+
+test("같은 결정 상태라도 결정 근거가 다르면 멱등 성공이 아니라 already_decided로 거부한다", async () => {
+  const s = setup();
+  await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
+  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-ref-A" }, s.ctx());
+  const other = await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-ref-B" }, s.ctx());
+  assert.equal(other.ok, false);
+  assert.equal(other.reason, "already_decided");
+  assert.equal(other.status, "approved");
+});
+
+test("연결 항목이 다른 신청 것이면 아무것도 지우지 않는다(조건부 트랜잭션 전체 취소)", async () => {
+  const s = setup();
+  await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
+  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-link" }, s.ctx());
+  const issued = await s.invites.issueInvite({ email: EMAIL });
+  const { applicationId } = s.fake.rawGet(TABLE, { pk: applicationPk(EMAIL) });
+  // 연결 항목을 다른 신청 포인터로 바꿔 둔다(손상 상황 가정).
+  s.fake.rawPut(TABLE, { pk: tokenLookupPk(hashInviteToken(issued.token)), applicationPk: "BetaApplication#other", createdAt: 1 });
+  const before = dumpText(s.fake);
+  const r = await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId }, s.ctx());
+  assert.equal(r.deleted, false);
+  assert.equal(dumpText(s.fake), before, "아무것도 지우지 않았다");
 });
 
 test("없는 신청에 대한 승인·거절은 not_found이고 쓰지 않는다", async () => {
