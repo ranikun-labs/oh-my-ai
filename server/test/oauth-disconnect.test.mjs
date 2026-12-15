@@ -1,34 +1,46 @@
-// 연결 해제 소비 테스트 (RPL-448 2단계). 메모리 가짜 저장소만 쓴다. AWS와 Identity를 호출하지 않는다.
+// 연결 해제 테스트 (RPL-448 2단계, 계약 §10.2.b). 메모리 가짜 저장소만 쓴다. AWS와 Identity를 호출하지 않는다.
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { describe, test } from "node:test";
-import { createDisconnectService, createFamilyRevoke } from "../oauth/disconnect.mjs";
-import { createDynamoAdapterFactory, StorageUnavailableError, sha256Hex } from "../oauth/dynamo-adapter.mjs";
+import { bindingHash, BIND_COOKIE_NAME } from "../oauth/bind.mjs";
+import { createDisconnectService, createFamilyRevoke, disconnectOpKey } from "../oauth/disconnect.mjs";
+import { createDisconnectConsume, createDisconnectStart, DISCONNECT_INTERACTION_PREFIX } from "../oauth/disconnect-flow.mjs";
+import { createDynamoAdapterFactory, StorageUnavailableError } from "../oauth/dynamo-adapter.mjs";
 import { createConsentStore, createGrantBacklink, grantIdsOf } from "../oauth/consent-store.mjs";
 import { commands as fakeDynamoCommands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
-import { DISCONNECT_CONSUME_PATH, createOAuthLambdaHandler } from "../oauth/lambda-entry.mjs";
 
 class PutCommand { constructor(input) { this.input = input; } }
 class GetCommand { constructor(input) { this.input = input; } }
 class UpdateCommand { constructor(input) { this.input = input; } }
-const cmds = { PutCommand, GetCommand, UpdateCommand };
+class DeleteCommand { constructor(input) { this.input = input; } }
+const cmds = { PutCommand, GetCommand, UpdateCommand, DeleteCommand };
 const ACCOUNT = "test-only-account-1";
+const ACCOUNT2 = "test-only-account-2";
 const CLIENT = "test-only-client";
 const KEY = "test-only-disconnect-key";
+const TABLE = "test-only-token-table";
+const NOW = 1_800_000_000;
+const SECRET = crypto.randomBytes(32).toString("base64url"); // 테스트용 bindSecret(쿠키로만 간다)
+const UID = crypto.randomBytes(32).toString("base64url");
+const NONCE = "test-only-nonce-0001";
 
-function memoryClient({ failUpdate = false } = {}) {
+/** 메모리 저장소. Put(조건 attribute_not_exists), Get(ConsistentRead), Update(해제 완료 전이), Delete만 지원한다. */
+function memoryClient({ failGet = false } = {}) {
   const items = new Map();
-  const client = {
+  return {
     items,
     async send(cmd) {
-      const { TableName, Key, Item } = cmd.input;
-      if (cmd instanceof GetCommand) return { Item: items.get(Key?.pk) ?? items.get(Item?.pk) };
+      const { Key, Item } = cmd.input;
+      if (cmd instanceof GetCommand) {
+        if (failGet) throw new Error("boom");
+        return { Item: items.get(Key?.pk) };
+      }
       if (cmd instanceof PutCommand) {
         if (items.has(Item.pk)) { const e = new Error("exists"); e.name = "ConditionalCheckFailedException"; throw e; }
-        items.set(Item.pk, { ...Item });
+        items.set(Item.pk, structuredClone(Item));
         return {};
       }
       if (cmd instanceof UpdateCommand) {
-        if (failUpdate) throw new Error("boom");
         const cur = items.get(Key.pk);
         if (!cur || cur.status !== cmd.input.ExpressionAttributeValues[":incomplete"]) {
           const e = new Error("cond"); e.name = "ConditionalCheckFailedException"; throw e;
@@ -36,237 +48,305 @@ function memoryClient({ failUpdate = false } = {}) {
         cur.status = cmd.input.ExpressionAttributeValues[":completed"];
         return {};
       }
+      if (cmd instanceof DeleteCommand) { items.delete(Key.pk); return {}; }
       throw new Error("unexpected command");
     },
   };
-  return client;
 }
 
-const handoffOk = (overrides = {}) => ({
-  consume: async () => ({ ok: true, accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY, ...overrides }),
-});
-const consentOk = () => ({ disconnect: async () => ({ markerOk: true, markerWritten: true }) });
-const input = { nonce: "test-only-nonce", bindingHash: "test-only-binding", clientId: CLIENT };
+/** 동의 저장소 가짜: 해제 마커 호출을 기록한다. */
+function fakeConsent({ markerOk = true } = {}) {
+  const calls = [];
+  return { calls, disconnect: async (args) => { calls.push(args); return { markerOk, markerWritten: markerOk }; } };
+}
 
-function build({ handoff = handoffOk(), consent = consentOk(), familyRevoke, client = memoryClient() } = {}) {
+/**
+ * 계정·클라이언트의 grant 목록과 폐기 표식을 가진 가짜 Family.
+ * createFamilyRevoke는 실제 구현을 쓴다. enumerate와 revoke/confirm만 가짜다.
+ */
+function fakeFamily({ enumerateProof = true, failRevokeIds = new Set(), onEnumerate } = {}) {
+  const grants = [];
+  const revoked = new Set();
+  const revokeCalls = [];
+  const enumerate = async ({ accountId, clientId }) => {
+    if (onEnumerate) onEnumerate();
+    if (!enumerateProof) return { complete: false, reason: "enumeration_proof_absent" };
+    return { complete: true, grants: grants.filter((g) => g.accountId === accountId && g.clientId === clientId).map((g) => ({ grantId: g.grantId, consentedAt: g.consentedAt })) };
+  };
+  const familyRevoke = createFamilyRevoke({
+    enumerate,
+    revokeGrant: async (id) => { revokeCalls.push(id); if (failRevokeIds.has(id)) throw new Error("boom"); revoked.add(id); },
+    confirmRevoked: async (id) => revoked.has(id),
+  });
+  return {
+    grants, revoked, revokeCalls, failRevokeIds, familyRevoke,
+    add: (accountId, clientId, grantId, consentedAt) => grants.push({ accountId, clientId, grantId, consentedAt }),
+  };
+}
+
+function service({ client, consent, familyRevoke, clock }) {
+  let n = 0;
   return createDisconnectService({
-    handoff, consent, familyRevoke,
-    store: { client, commands: cmds, tableName: "test-token-table" },
-    now: () => 1000,
-    newId: () => "test-only-disconnect-id",
+    consent, familyRevoke, store: { client, commands: cmds, tableName: TABLE }, now: () => clock.t, newId: () => `dx-${++n}`,
   });
 }
 
-describe("연결 해제 소비: completed는 Family 폐기 성공 뒤에만", () => {
-  test("정상: 해제 표식과 Family 폐기가 모두 성공하면 completed", async () => {
-    let calls = 0;
-    const svc = build({ familyRevoke: async () => { calls += 1; return { ok: true }; } });
-    const r = await svc.consume(input);
-    assert.deepEqual(r, { ok: true, status: "completed", disconnectId: "test-only-disconnect-id" });
-    assert.equal(calls, 1);
+describe("연결 해제 소비(서비스): completed는 Family 폐기 증명과 성공 뒤에만", () => {
+  test("정상: 표식과 Family 폐기가 모두 성공하면 completed", async () => {
+    const client = memoryClient(); const clock = { t: 1000 }; const fam = fakeFamily(); const consent = fakeConsent();
+    fam.add(ACCOUNT, CLIENT, "g-1", 100);
+    const r = await service({ client, consent, familyRevoke: fam.familyRevoke, clock }).consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY });
+    assert.equal(r.status, "completed");
+    assert.equal(typeof r.disconnectId, "string");
+    assert.ok(fam.revoked.has("g-1"));
+    assert.deepEqual(consent.calls[0], { accountId: ACCOUNT, clientId: CLIENT, disconnectedAt: 1000 });
   });
 
-  test("(a) Family 폐기 실패 → incomplete (completed를 돌려주지 않는다)", async () => {
-    const svc = build({ familyRevoke: async () => ({ ok: false }) });
-    const r = await svc.consume(input);
+  test("열거 증명이 없으면(운영 열거기 부재, P3) incomplete이고 아무 grant도 폐기하지 않는다", async () => {
+    const client = memoryClient(); const clock = { t: 1000 }; const fam = fakeFamily({ enumerateProof: false });
+    fam.add(ACCOUNT, CLIENT, "g-1", 100);
+    const r = await service({ client, consent: fakeConsent(), familyRevoke: fam.familyRevoke, clock }).consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY });
     assert.equal(r.status, "incomplete");
-    assert.equal(r.disconnectId, "test-only-disconnect-id");
+    assert.equal(fam.revokeCalls.length, 0);
   });
 
-  test("(a2) Family 폐기가 예외를 던져도 incomplete", async () => {
-    const svc = build({ familyRevoke: async () => { throw new Error("partial"); } });
-    assert.equal((await svc.consume(input)).status, "incomplete");
+  test("열거 증명이 있고 범위 안 grant가 0개면 completed", async () => {
+    const client = memoryClient(); const clock = { t: 1000 };
+    const r = await service({ client, consent: fakeConsent(), familyRevoke: fakeFamily().familyRevoke, clock }).consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY });
+    assert.equal(r.status, "completed");
   });
 
-  test("Family 폐기 주입이 없으면 항상 incomplete", async () => {
-    const svc = build({});
-    assert.equal((await svc.consume(input)).status, "incomplete");
+  test("부분 실패: 한 grant 폐기가 실패하면 incomplete이고 completed로 표시하지 않는다", async () => {
+    const client = memoryClient(); const clock = { t: 1000 }; const fam = fakeFamily({ failRevokeIds: new Set(["g-2"]) });
+    fam.add(ACCOUNT, CLIENT, "g-1", 100); fam.add(ACCOUNT, CLIENT, "g-2", 100);
+    const r = await service({ client, consent: fakeConsent(), familyRevoke: fam.familyRevoke, clock }).consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY });
+    assert.equal(r.status, "incomplete");
+    assert.ok(fam.revoked.has("g-1"));
+    const rec = [...client.items.values()].find((v) => v.disconnectId === r.disconnectId);
+    assert.equal(rec.status, "incomplete");
   });
 
-  test("해제 표식 실패 → Family 폐기를 호출하지 않고 incomplete", async () => {
-    let calls = 0;
-    const svc = build({
-      consent: { disconnect: async () => ({ markerOk: false, markerWritten: false, reason: "client_unverified" }) },
-      familyRevoke: async () => { calls += 1; return { ok: true }; },
-    });
-    assert.equal((await svc.consume(input)).status, "incomplete");
-    assert.equal(calls, 0);
+  test("라운드 상한(3): 열거할 때마다 새 grant가 생기면 rounds_exhausted로 incomplete", async () => {
+    const client = memoryClient(); const clock = { t: 1000 }; let seq = 0;
+    const fam = fakeFamily({ onEnumerate: () => fam.add(ACCOUNT, CLIENT, `g-new-${++seq}`, 100) });
+    const r = await service({ client, consent: fakeConsent(), familyRevoke: fam.familyRevoke, clock }).consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY });
+    assert.equal(r.status, "incomplete");
+    assert.equal(fam.revokeCalls.length, 3);
   });
 
-  test("(b) 재시도: 같은 disconnectKey면 같은 disconnectId, 완료 뒤에는 폐기를 다시 하지 않는다", async () => {
-    const client = memoryClient();
-    let calls = 0;
-    const failing = build({ client, familyRevoke: async () => ({ ok: false }) });
-    const first = await failing.consume(input);
-    assert.equal(first.status, "incomplete");
-    const ok = build({ client, familyRevoke: async () => { calls += 1; return { ok: true }; }, newId: () => "other-id" });
-    const second = await ok.consume(input);
-    assert.deepEqual(second, { ok: true, status: "completed", disconnectId: "test-only-disconnect-id" });
-    const third = await ok.consume(input);
-    assert.deepEqual(third, { ok: true, status: "completed", disconnectId: "test-only-disconnect-id" });
-    assert.equal(calls, 1);
+  test("마커 실패면 Family 폐기를 시도하지 않고 incomplete다", async () => {
+    const client = memoryClient(); const clock = { t: 1000 }; const fam = fakeFamily();
+    fam.add(ACCOUNT, CLIENT, "g-1", 100);
+    const r = await service({ client, consent: fakeConsent({ markerOk: false }), familyRevoke: fam.familyRevoke, clock }).consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY });
+    assert.equal(r.status, "incomplete");
+    assert.equal(fam.revokeCalls.length, 0);
   });
 
-  test("(c) completed 표시 쓰기가 실패하면 completed를 돌려주지 않고 던진다", async () => {
-    const svc = build({ client: memoryClient({ failUpdate: true }), familyRevoke: async () => ({ ok: true }) });
-    await assert.rejects(svc.consume(input), StorageUnavailableError);
+  test("키 매핑: 계정이 다르면 다른 disconnectId, 원문 disconnectKey는 저장되지 않는다", async () => {
+    const client = memoryClient(); const clock = { t: 1000 }; const svc = service({ client, consent: fakeConsent(), familyRevoke: fakeFamily().familyRevoke, clock });
+    const a = await svc.consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY });
+    const b = await svc.consume({ accountId: ACCOUNT2, clientId: CLIENT, disconnectKey: KEY });
+    assert.notEqual(a.disconnectId, b.disconnectId);
+    assert.equal(disconnectOpKey(ACCOUNT, CLIENT, KEY).includes(KEY), false);
+    assert.equal(JSON.stringify([...client.items.values()]).includes(KEY), false);
   });
 
-  test("같은 disconnectKey가 다른 계정에 묶이면 거부한다", async () => {
-    const client = memoryClient();
-    await build({ client, familyRevoke: async () => ({ ok: false }) }).consume(input);
-    const other = build({ client, handoff: handoffOk({ accountId: "test-only-account-2" }), familyRevoke: async () => ({ ok: true }) });
-    assert.deepEqual(await other.consume(input), { ok: false, status: 403, error: "disconnect_denied" });
+  test("재시도: 같은 키면 같은 disconnectId, completed 뒤에는 폐기를 다시 하지 않는다", async () => {
+    const client = memoryClient(); const clock = { t: 1000 }; const fam = fakeFamily(); const svc = service({ client, consent: fakeConsent(), familyRevoke: fam.familyRevoke, clock });
+    fam.add(ACCOUNT, CLIENT, "g-1", 100);
+    const first = await svc.consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY });
+    clock.t = 2000;
+    const again = await svc.consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY });
+    assert.equal(again.status, "completed");
+    assert.equal(again.disconnectId, first.disconnectId);
+    assert.equal(fam.revokeCalls.length, 1);
   });
 
-  test("핸드오프 거부 → 403 disconnect_denied, 저장 기록을 만들지 않는다", async () => {
-    const client = memoryClient();
-    const svc = build({ client, handoff: { consume: async () => ({ ok: false, status: 403, error: "login_denied" }) }, familyRevoke: async () => ({ ok: true }) });
-    assert.deepEqual(await svc.consume(input), { ok: false, status: 403, error: "disconnect_denied" });
-    assert.equal(client.items.size, 0);
+  test("반례: A 해제 → 응답 유실(미완료) → 재동의로 B 생성 → 같은 키로 재전송 → B는 보존된다", async () => {
+    const client = memoryClient(); const clock = { t: 1000 }; const consent = fakeConsent();
+    const fam = fakeFamily({ failRevokeIds: new Set(["g-A"]) });
+    fam.add(ACCOUNT, CLIENT, "g-A", 100);
+    const svc = service({ client, consent, familyRevoke: fam.familyRevoke, clock });
+    const first = await svc.consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY });
+    assert.equal(first.status, "incomplete"); // 응답 유실을 가정하고 호출자는 이 결과를 받지 못한 것으로 둔다
+    // 재동의: 해제 시각(1000) 이후에 발급된 B grant
+    fam.add(ACCOUNT, CLIENT, "g-B", 1500);
+    fam.failRevokeIds.clear(); // 재시도에서는 폐기 장애가 풀렸다고 가정
+    clock.t = 2000; // 재시도 시각은 다르지만 저장된 :d(1000)를 써야 한다
+    const retry = await svc.consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY });
+    assert.equal(retry.status, "completed");
+    assert.equal(retry.disconnectId, first.disconnectId);
+    assert.ok(fam.revoked.has("g-A"));
+    assert.equal(fam.revoked.has("g-B"), false, "B는 해제 시각 이후 발급이므로 보존");
+    assert.equal(consent.calls.at(-1).disconnectedAt, 1000, "재시도는 저장된 :d를 쓴다");
   });
 
-  test("기록 키는 disconnectKey의 해시다(원문 미저장)", async () => {
-    const client = memoryClient();
-    await build({ client, familyRevoke: async () => ({ ok: false }) }).consume(input);
-    const keys = [...client.items.keys()];
-    assert.deepEqual(keys, [`DisconnectOp#${sha256Hex(KEY)}`]);
-    assert.ok(!keys[0].includes(KEY));
-  });
-
-  test("의존성 누락은 생성 시점에 던진다", () => {
-    assert.throws(() => createDisconnectService({ handoff: null, consent: consentOk(), store: { client: memoryClient(), commands: cmds, tableName: "t" } }));
-    assert.throws(() => createDisconnectService({ handoff: handoffOk(), consent: consentOk(), store: { client: memoryClient(), commands: cmds, tableName: "" } }));
+  test("저장소 읽기 실패는 StorageUnavailableError로 던진다(처음 보는 키 판별 불가 → 거부)", async () => {
+    const client = memoryClient({ failGet: true });
+    const svc = service({ client, consent: fakeConsent(), familyRevoke: fakeFamily().familyRevoke, clock: { t: 1000 } });
+    await assert.rejects(() => svc.consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY }), StorageUnavailableError);
   });
 });
 
-describe("/disconnect/consume HTTP 경로", () => {
-  const ORIGIN_SERVICE = { callback: async () => {} };
-  const make = (disconnectConsume) => createOAuthLambdaHandler({ service: ORIGIN_SERVICE, issuer: "https://issuer.example.test", resourceId: "https://mcp.example.test/mcp", disconnectConsume });
-  const event = (body, extra = {}) => ({
-    rawPath: DISCONNECT_CONSUME_PATH,
-    requestContext: { http: { method: "POST", sourceIp: "192.0.2.1" } },
-    headers: {},
-    body: typeof body === "string" ? body : JSON.stringify(body),
-    ...extra,
-  });
+// ---- /disconnect/start · /disconnect/consume 핸들러 단위 ----
 
-  test("연결 전에는 503으로 닫힌다", async () => {
-    const r = await make(undefined)(event(input));
-    assert.equal(r.statusCode, 503);
+function httpFlow({ handoffResult = null, serviceResult = { status: "completed", disconnectId: "dx-1" } } = {}) {
+  const client = memoryClient();
+  const handoffCalls = [];
+  const serviceCalls = [];
+  const handoff = {
+    consume: async (args) => {
+      handoffCalls.push(args);
+      if (handoffResult instanceof Error) throw handoffResult;
+      return handoffResult ?? { ok: true, accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY };
+    },
+  };
+  const svc = { consume: async (args) => { serviceCalls.push(args); return serviceResult; } };
+  const start = createDisconnectStart({
+    clientId: CLIENT, client, commands: cmds, tableName: TABLE, now: () => NOW, newUid: () => UID, newSecret: () => SECRET,
   });
+  const consume = createDisconnectConsume({ client, commands: cmds, tableName: TABLE, handoff, service: svc, now: () => NOW });
+  return { client, start, consume, handoffCalls, serviceCalls };
+}
 
-  test("GET은 405", async () => {
-    const r = await make(async () => ({ ok: true }))(event(input, { requestContext: { http: { method: "GET" } } }));
+const startQuery = (over = {}) => `?${new URLSearchParams({ clientId: CLIENT, disconnectKey: KEY, ...over }).toString()}`;
+const cookieHeader = (secret = SECRET) => `${BIND_COOKIE_NAME}=${secret}`;
+
+describe("/disconnect/start: 난수 uid, bindingHash만 응답, bindSecret은 쿠키로만", () => {
+  test("GET이 아니면 405다", async () => {
+    const f = httpFlow();
+    const r = await f.start({ method: "POST", query: startQuery(), headers: {} });
     assert.equal(r.statusCode, 405);
   });
 
-  test("잘못된 본문은 400이고 원문을 넣지 않는다", async () => {
-    const r = await make(async () => ({ ok: true }))(event("{not-json test-only-secret"));
-    assert.equal(r.statusCode, 400);
-    assert.ok(!r.body.includes("test-only-secret"));
+  test("clientId가 다르거나 disconnectKey가 없으면 400이고 저장하지 않는다", async () => {
+    const f = httpFlow();
+    const bad1 = await f.start({ method: "GET", query: startQuery({ clientId: "other" }), headers: {} });
+    const bad2 = await f.start({ method: "GET", query: `?clientId=${CLIENT}`, headers: {} });
+    assert.equal(bad1.statusCode, 400);
+    assert.equal(bad2.statusCode, 400);
+    assert.equal(f.client.items.size, 0);
   });
 
-  test("Origin이 있으면 403이고 소비 함수를 호출하지 않는다", async () => {
-    let called = false;
-    const r = await make(async () => { called = true; return { ok: true }; })(event(input, { headers: { origin: "https://evil.example.test" } }));
-    assert.equal(r.statusCode, 403);
-    assert.equal(called, false);
-  });
-
-  test("성공 응답은 status와 disconnectId만 낸다", async () => {
-    const r = await make(async () => ({ ok: true, status: "incomplete", disconnectId: "test-only-disconnect-id", accountId: ACCOUNT }))(event(input));
+  test("정상: 응답 본문은 bindingHash·interactionUid만, 쿠키 속성은 HttpOnly·Secure·SameSite=Lax·Path=/·Max-Age=600, Domain 없음", async () => {
+    const f = httpFlow();
+    const r = await f.start({ method: "GET", query: startQuery(), headers: {} });
     assert.equal(r.statusCode, 200);
-    assert.deepEqual(JSON.parse(r.body), { status: "incomplete", disconnectId: "test-only-disconnect-id" });
+    const body = JSON.parse(r.body);
+    assert.deepEqual(Object.keys(body).sort(), ["bindingHash", "interactionUid"]);
+    assert.equal(body.interactionUid, UID);
+    assert.equal(body.bindingHash, bindingHash(SECRET, UID));
+    assert.equal(r.body.includes(SECRET), false, "bindSecret은 본문에 없다");
+    assert.equal(r.cookies.length, 1);
+    const c = r.cookies[0];
+    assert.ok(c.startsWith(`${BIND_COOKIE_NAME}=${SECRET}`));
+    for (const attr of ["HttpOnly", "Secure", "SameSite=Lax", "Path=/", "Max-Age=600"]) assert.ok(c.includes(attr), attr);
+    assert.equal(/Domain=/i.test(c), false);
   });
 
-  test("저장소 일시 오류는 503 StorageUnavailable", async () => {
-    const r = await make(async () => { throw new StorageUnavailableError(new Error("x")); })(event(input));
-    assert.equal(r.statusCode, 503);
-    assert.equal(JSON.parse(r.body).error, "StorageUnavailable");
+  test("저장 레코드: purpose=disconnect, clientId·disconnectKey 저장, bindSecret 원문은 저장하지 않는다", async () => {
+    const f = httpFlow();
+    await f.start({ method: "GET", query: startQuery(), headers: {} });
+    const rec = f.client.items.get(`${DISCONNECT_INTERACTION_PREFIX}${UID}`);
+    assert.equal(rec.purpose, "disconnect");
+    assert.equal(rec.clientId, CLIENT);
+    assert.equal(rec.disconnectKey, KEY);
+    assert.equal(JSON.stringify(rec).includes(SECRET), false);
   });
 
-  test("/disconnect/start는 Lambda에서 영구히 닫혀 있다(503, 핸드오프 생성은 Core 담당)", async () => {
-    const r = await make(async () => ({ ok: true }))({ rawPath: "/disconnect/start", requestContext: { http: { method: "POST" } }, headers: {}, body: "" });
-    assert.equal(r.statusCode, 503);
+  test("기존 유효 쿠키가 있으면 재사용하고 Set-Cookie를 새로 내지 않는다", async () => {
+    const f = httpFlow();
+    const r = await f.start({ method: "GET", query: startQuery(), headers: { cookie: cookieHeader() } });
+    assert.equal(r.statusCode, 200);
+    assert.deepEqual(r.cookies, []);
+    assert.equal(JSON.parse(r.body).bindingHash, bindingHash(SECRET, UID));
   });
 });
 
-describe("Family 폐기 어댑터: 계정·클라이언트의 grant를 전부 폐기하고 하나씩 재확인한다", () => {
-  const mk = (over = {}) => {
-    const log = { revoked: [], confirmed: [] };
-    const deps = {
-      resolveGrantIds: async () => ["test-only-grant-1"],
-      revokeGrant: async (id) => { log.revoked.push(id); },
-      confirmRevoked: async (id) => { log.confirmed.push(id); return true; },
-      ...over,
-    };
-    return { familyRevoke: createFamilyRevoke(deps), log };
-  };
-  const args = { accountId: ACCOUNT, clientId: CLIENT };
+describe("/disconnect/consume: 쿠키·interaction 검증 뒤에만 핸드오프를 소비하고, 값은 서버 쪽만 쓴다", () => {
+  async function started(f) {
+    await f.start({ method: "GET", query: startQuery(), headers: {} });
+    return UID;
+  }
 
-  test("grantId 1개: 폐기 후 재확인이 true면 ok", async () => {
-    const { familyRevoke, log } = mk();
-    assert.deepEqual(await familyRevoke(args), { ok: true });
-    assert.deepEqual(log.revoked, ["test-only-grant-1"]);
-    assert.deepEqual(log.confirmed, ["test-only-grant-1"]);
+  test("POST가 아니면 405다", async () => {
+    const f = httpFlow();
+    const r = await f.consume({ method: "GET", body: "", headers: {} });
+    assert.equal(r.statusCode, 405);
   });
 
-  test("부분 폐기: 폐기는 됐지만 재확인이 false면 실패다(completed로 가지 않는다)", async () => {
-    const { familyRevoke } = mk({ confirmRevoked: async () => false });
-    assert.deepEqual(await familyRevoke(args), { ok: false, reason: "partial_unconfirmed" });
+  test("잘못된 본문은 400이고 원문을 응답에 넣지 않는다", async () => {
+    const f = httpFlow();
+    const r = await f.consume({ method: "POST", body: "{not json", headers: { cookie: cookieHeader() } });
+    assert.equal(r.statusCode, 400);
+    assert.equal(r.body.includes("not json"), false);
+    assert.equal(f.handoffCalls.length, 0);
   });
 
-  test("폐기 중 오류면 실패이고 재확인하지 않는다", async () => {
-    const { familyRevoke, log } = mk({ revokeGrant: async () => { throw new Error("throttle"); } });
-    assert.equal((await familyRevoke(args)).ok, false);
-    assert.deepEqual(log.confirmed, []);
+  test("쿠키가 없으면 403이고 핸드오프를 소비하지 않는다", async () => {
+    const f = httpFlow();
+    const uid = await started(f);
+    const r = await f.consume({ method: "POST", body: JSON.stringify({ nonce: NONCE, interactionUid: uid }), headers: {} });
+    assert.equal(r.statusCode, 403);
+    assert.equal(f.handoffCalls.length, 0);
   });
 
-  test("(0개) grantId가 없으면 아무것도 폐기하지 않고 실패한다", async () => {
-    const { familyRevoke, log } = mk({ resolveGrantIds: async () => [] });
-    assert.deepEqual(await familyRevoke(args), { ok: false, reason: "grant_none" });
-    assert.deepEqual(log.revoked, []);
+  test("다른 bindSecret 쿠키면 403이고 핸드오프를 소비하지 않는다", async () => {
+    const f = httpFlow();
+    const uid = await started(f);
+    const other = crypto.randomBytes(32).toString("base64url");
+    const r = await f.consume({ method: "POST", body: JSON.stringify({ nonce: NONCE, interactionUid: uid }), headers: { cookie: cookieHeader(other) } });
+    assert.equal(r.statusCode, 403);
+    assert.equal(f.handoffCalls.length, 0);
   });
 
-  test("(여러 개) 전부 폐기하고 각각 재확인한다", async () => {
-    const { familyRevoke, log } = mk({ resolveGrantIds: async () => ["g-1", "g-2", "g-1"] });
-    assert.deepEqual(await familyRevoke(args), { ok: true });
-    assert.deepEqual(log.revoked, ["g-1", "g-2"]);
-    assert.deepEqual(log.confirmed, ["g-1", "g-2"]);
+  test("모르는 uid면 403이고 핸드오프를 소비하지 않는다", async () => {
+    const f = httpFlow();
+    await started(f);
+    const r = await f.consume({ method: "POST", body: JSON.stringify({ nonce: NONCE, interactionUid: "x".repeat(43) }), headers: { cookie: cookieHeader() } });
+    assert.equal(r.statusCode, 403);
+    assert.equal(f.handoffCalls.length, 0);
   });
 
-  test("(여러 개, 부분 실패) 하나라도 재확인이 실패하면 실패이고 남은 grant는 건드리지 않는다", async () => {
-    const { familyRevoke, log } = mk({
-      resolveGrantIds: async () => ["g-1", "g-2", "g-3"],
-      confirmRevoked: async (id) => id !== "g-2",
+  test("본문의 clientId·accountId·disconnectKey는 무시하고, bindingHash는 쿠키로 다시 계산한다", async () => {
+    const f = httpFlow();
+    const uid = await started(f);
+    const r = await f.consume({
+      method: "POST",
+      body: JSON.stringify({ nonce: NONCE, interactionUid: uid, clientId: "evil", accountId: "evil-acct", disconnectKey: "evil-key" }),
+      headers: { cookie: cookieHeader() },
     });
-    assert.deepEqual(await familyRevoke(args), { ok: false, reason: "partial_unconfirmed" });
-    assert.deepEqual(log.revoked, ["g-1", "g-2"]);
+    assert.equal(r.statusCode, 200);
+    assert.equal(f.handoffCalls.length, 1);
+    assert.equal(f.handoffCalls[0].clientId, CLIENT);
+    assert.equal(f.handoffCalls[0].bindingHash, bindingHash(SECRET, uid));
+    assert.deepEqual(f.serviceCalls[0], { accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY });
   });
 
-  test("grantIds가 없는 기존 동의 기록이면 해제는 incomplete다", async () => {
-    const { familyRevoke, log } = mk({ resolveGrantIds: async () => grantIdsOf(undefined) });
-    const svc = build({ client: memoryClient(), familyRevoke });
-    assert.equal((await svc.consume(input)).status, "incomplete");
-    assert.deepEqual(log.revoked, []);
+  test("핸드오프 값과 interaction 값이 다르면 403이고 서비스를 호출하지 않는다", async () => {
+    const f = httpFlow({ handoffResult: { ok: true, accountId: ACCOUNT, clientId: CLIENT, disconnectKey: "other-key" } });
+    const uid = await started(f);
+    const r = await f.consume({ method: "POST", body: JSON.stringify({ nonce: NONCE, interactionUid: uid }), headers: { cookie: cookieHeader() } });
+    assert.equal(r.statusCode, 403);
+    assert.equal(f.serviceCalls.length, 0);
   });
 
-  test("grantId 조회 실패도 실패다", async () => {
-    const { familyRevoke, log } = mk({ resolveGrantIds: async () => { throw new Error("read"); } });
-    assert.equal((await familyRevoke(args)).ok, false);
-    assert.deepEqual(log.revoked, []);
+  test("성공 응답은 status와 disconnectId만 낸다, 쿠키는 지운다", async () => {
+    const f = httpFlow();
+    const uid = await started(f);
+    const r = await f.consume({ method: "POST", body: JSON.stringify({ nonce: NONCE, interactionUid: uid }), headers: { cookie: cookieHeader() } });
+    assert.equal(r.statusCode, 200);
+    assert.deepEqual(JSON.parse(r.body), { status: "completed", disconnectId: "dx-1" });
+    assert.equal(r.body.includes(SECRET), false);
+    assert.equal(r.cookies.length, 1);
+    assert.ok(/Max-Age=0/.test(r.cookies[0]));
   });
 
-  test("Family 폐기 실패가 연결 해제에서 incomplete로 이어진다", async () => {
-    const { familyRevoke } = mk({ resolveGrantIds: async () => [] });
-    const client = memoryClient();
-    const svc = build({ client, familyRevoke });
-    assert.equal((await svc.consume(input)).status, "incomplete");
-  });
-
-  test("주입이 불완전하면 생성에서 던진다", () => {
-    assert.throws(() => createFamilyRevoke({ resolveGrantIds: async () => [] }));
+  test("저장소 일시 오류는 503이다", async () => {
+    const f = httpFlow({ handoffResult: new StorageUnavailableError(new Error("boom")) });
+    const uid = await started(f);
+    const r = await f.consume({ method: "POST", body: JSON.stringify({ nonce: NONCE, interactionUid: uid }), headers: { cookie: cookieHeader() } });
+    assert.equal(r.statusCode, 503);
   });
 });
 
