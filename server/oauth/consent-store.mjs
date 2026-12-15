@@ -270,8 +270,10 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
      * 폐기가 끝나기 전 재동의는 "처리 중"으로 거부한다(S6, Q-447-1 결정, 연결 PR에서 구현). 이 함수는 아직 재동의를 막지 않는다.
      * @returns {Promise<{markerOk: boolean, markerWritten: boolean, reason?: "unsettled" | "clock_unknown" | "clock_reversed" | "client_unverified" | "unverified_old_item"}>}
      */
-    async disconnect({ accountId, clientId, disconnectedAt }) {
+    async disconnect({ accountId, clientId, disconnectedAt, disconnectId }) {
       if (!isNumber(disconnectedAt)) throw new Error("disconnectedAt은 숫자여야 한다");
+      // 계약 (h)(ii): 확정된 disconnectId를 마커 SET에 함께 쓴다. 호출자는 매핑을 먼저 확정한 뒤 이 함수를 불러야 한다.
+      if (typeof disconnectId !== "string" || disconnectId === "") throw new Error("disconnectId가 없다");
       try { await verifyClient(); } catch { return { markerOk: false, markerWritten: false, reason: "client_unverified" }; }
       const clock = readClock();
       if (!clock.ok) return { markerOk: false, markerWritten: false, reason: clock.reason };
@@ -281,9 +283,9 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
       const tomb = disconnectedAt + CONSENT_RETENTION_SECONDS;
       const M = "(attribute_not_exists(#dc) OR #dc < :d)";
       const plans = {
-        h1: { set: "SET #dc = :d", cond: `${M} AND attribute_exists(#ttl) AND #ttl >= :floor`, values: { ":d": marker, ":floor": floor } },
-        h2: { set: "SET #dc = :d, #ttl = :floor", cond: `${M} AND attribute_exists(#ttl) AND #ttl < :floor`, values: { ":d": marker, ":floor": floor } },
-        h3: { set: "SET #dc = :d, #ttl = :tomb", cond: `${M} AND attribute_not_exists(#ttl)`, values: { ":d": marker, ":tomb": tomb } },
+        h1: { set: "SET #dc = :d, #did = :id", cond: `${M} AND attribute_exists(#ttl) AND #ttl >= :floor`, values: { ":d": marker, ":floor": floor, ":id": disconnectId } },
+        h2: { set: "SET #dc = :d, #did = :id, #ttl = :floor", cond: `${M} AND attribute_exists(#ttl) AND #ttl < :floor`, values: { ":d": marker, ":floor": floor, ":id": disconnectId } },
+        h3: { set: "SET #dc = :d, #did = :id, #ttl = :tomb", cond: `${M} AND attribute_not_exists(#ttl)`, values: { ":d": marker, ":tomb": tomb, ":id": disconnectId } },
       };
       let branch = "h1";
       for (let attempt = 1; attempt <= 3; attempt += 1) {
@@ -294,7 +296,7 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
             Key: { pk },
             UpdateExpression: plan.set,
             ConditionExpression: plan.cond,
-            ExpressionAttributeNames: { "#dc": "disconnectedAt", "#ttl": "ttl" },
+            ExpressionAttributeNames: { "#dc": "disconnectedAt", "#ttl": "ttl", "#did": "disconnectId" },
             ExpressionAttributeValues: plan.values,
             ReturnValuesOnConditionCheckFailure: "ALL_OLD",
           }));
