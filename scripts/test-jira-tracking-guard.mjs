@@ -55,7 +55,6 @@ const cases = [
   // Allowed: key in branch or in command.
   // RPL-166 review finding 1: a named refspec branch is judged; the cwd branch only when no refspec is given.
   ["RPL-329 push on RPL-0 branch denied", bash("git push -u origin"), { branch: "feat/RPL-0-x", optedIn: true }, true],
-  ["push with no refspec and key in cwd branch allowed", bash("git push -u origin"), rplBranch, false],
   ["push of keyless refspec denied even with key in cwd branch", bash("git push -u origin feat/x"), rplBranch, true],
   ["pr create with key in body allowed", bash("gh pr create --title 'RPL-166 guard' --body 'Jira: https://ranikunlabs.atlassian.net/browse/RPL-166'"), namedBranch, false],
   // Command matching: absolute-path git is caught; quoted text is not.
@@ -180,14 +179,18 @@ for (const [label, event, options, expectBlock] of cases) {
   const decision = evaluatePreToolUse(event, options);
   assert.equal(denied(decision), expectBlock, `${label}: ${JSON.stringify(decision)}`);
   if (expectBlock && event.tool_name === "Bash") {
-    assert.match(decision.hookSpecificOutput.permissionDecisionReason, /AskUserQuestion으로 티켓 선택을 물어라|브랜치 이름 규칙 위반 \(RPL-392\)|브랜치 이름을 알 수 없어/, label);
+    // RPL-392 (round 4, intended change): an implicit push with no reported destination is refused with the fail-closed reason.
+    assert.match(decision.hookSpecificOutput.permissionDecisionReason, /AskUserQuestion으로 티켓 선택을 물어라|브랜치 이름 규칙 위반 \(RPL-392\)|브랜치 이름을 알 수 없어|확정할 수 없어 차단/, label);
   }
 }
 
 // RPL-166 review finding 1: the guard must judge the repository and branch the git/gh command actually targets,
 // not the hook's cwd. These cases use real temporary repositories so `-C`, `--git-dir`, refspecs and the marker are real.
 const targetRoot = mkdtempSync(path.join(os.tmpdir(), "guard-target-"));
-function makeRepo(name, branch, { optedIn = true } = {}) {
+// RPL-392 round 5: `upstream` gives the branch a real Git upstream (origin, merge, push.default=upstream) with the matching
+// remote-tracking ref. An implicit push (no refspec) then has a destination Git reports (@{push}), as it does in a real checkout.
+// The origin URL is an external GitHub owner, so cloud enforcement is unchanged for these fixtures.
+function makeRepo(name, branch, { optedIn = true, upstream = false } = {}) {
   const dir = path.join(targetRoot, name);
   mkdirSync(dir, { recursive: true });
   const git = (...args) => {
@@ -196,20 +199,30 @@ function makeRepo(name, branch, { optedIn = true } = {}) {
   };
   git("init", "-q", "-b", branch);
   git("commit", "-q", "--allow-empty", "-m", "init");
+  if (upstream) {
+    git("remote", "add", "origin", "https://github.com/acme/x.git");
+    git("config", "push.default", "upstream");
+    git("config", `branch.${branch}.remote`, "origin");
+    git("config", `branch.${branch}.merge`, `refs/heads/${branch}`);
+    git("update-ref", `refs/remotes/origin/${branch}`, "HEAD");
+  }
   if (optedIn) {
     mkdirSync(path.join(dir, ".oh-my-ai"), { recursive: true });
     writeFileSync(path.join(dir, OPT_IN_MARKER), "");
   }
   return dir;
 }
-const repoCwdRpl = makeRepo("cwd-rpl", "feat/RPL-166-cwd");
+const repoCwdRpl = makeRepo("cwd-rpl", "feat/RPL-166-cwd", { upstream: true });
 const repoCwdNoKey = makeRepo("cwd-nokey", "feat/no-ticket");
 const repoTargetNoKey = makeRepo("target-nokey", "feat/no-ticket");
-const repoTargetRpl = makeRepo("target-rpl", "feat/RPL-166-target");
+const repoTargetRpl = makeRepo("target-rpl", "feat/RPL-166-target", { upstream: true });
 const repoTargetUnopted = makeRepo("target-unopted", "feat/no-ticket", { optedIn: false });
 const inRepo = (cwd, command) => ({ tool_name: "Bash", tool_input: { command }, cwd });
 const realOptions = {};
 const targetCases = [
+  // RPL-392 round 5: moved here from the top table. The implicit push needs a real upstream (repoCwdRpl has one), so the
+  // no-refspec contract (RPL-166: a keyed cwd branch with no refspec is allowed) is still checked against Git's own destination.
+  ["push with no refspec and key in cwd branch allowed (upstream)", inRepo(repoCwdRpl, "git push -u origin"), realOptions, false],
   ["git -C other repo (no key) denied even though cwd branch has key", inRepo(repoCwdRpl, `git -C ${repoTargetNoKey} push origin feat/no-ticket`), realOptions, true],
   ["git -C other repo (key in its HEAD) allowed though cwd branch lacks key", inRepo(repoCwdNoKey, `git -C ${repoTargetRpl} push`), realOptions, false],
   ["git -C unopted repo ignored (marker of target decides)", inRepo(repoCwdNoKey, `git -C ${repoTargetUnopted} push origin feat/no-ticket`), realOptions, false],
@@ -306,7 +319,8 @@ const envCases = [
   ["git -C with variable denied (unverified)", `git -C "$REPO" push origin feat/no-ticket`, envCwd, true],
   ["git -C with tilde denied (unverified)", `git -C ~/rpl-166-nonexistent push origin feat/no-ticket`, envCwd, true],
   // Allow: controls. Option overrides env (git's own precedence); a bare target with its own key is allowed.
-  ["GIT_DIR=<bare with key> git push from keyless cwd allowed", `GIT_DIR=${bareRpl} git push`, envCwdNoKey, false],
+  // RPL-392 round 5: explicit refspec here. A bare clone carries no branch upstream, so its implicit push has no reported destination.
+  ["GIT_DIR=<bare with key> git push from keyless cwd allowed", `GIT_DIR=${bareRpl} git push origin feat/RPL-166-target`, envCwdNoKey, false],
   ["--git-dir option overrides GIT_DIR env (option target decides)", `GIT_DIR=${bareNoKey} git --git-dir=${repoCwdRpl}/.git push`, envCwd, false],
   ["GIT_DIR=.git relative to cwd allowed (cwd repo has key)", "GIT_DIR=.git git push", envCwd, false],
   ["plain leading assignment does not change target", "FOO=1 git push", envCwd, false],
@@ -1195,6 +1209,8 @@ rpl392Check("keyless commit recorded only under another remote's ref is checked 
 rpl392Check("push without a remote follows branch.<b>.pushRemote (Ranikun) though origin is external (round 3 FAIL->PASS)", () => {
   const dir = newPushRepo("claude/x", { origin: ACME_URL, "ranikun-remote": RANIKUN_URL });
   gitIn(dir, "config", "branch.claude/x.pushRemote", "ranikun-remote");
+  gitIn(dir, "config", "push.default", "current"); // RPL-392 round 5: @{push} needs push.default and the remote-tracking ref
+  gitIn(dir, "update-ref", "refs/remotes/ranikun-remote/claude/x", "HEAD");
   commitInRepo(dir, "keyless work", "b.txt");
   const d = cloudPushIn(dir, "git push");
   assert.equal(denied(d), true, JSON.stringify(d));
@@ -1202,6 +1218,8 @@ rpl392Check("push without a remote follows branch.<b>.pushRemote (Ranikun) thoug
 rpl392Check("push without a remote to a pushRemote that is external is not enforced although origin is Ranikun (round 3)", () => {
   const dir = newPushRepo("feat/no-ticket", { origin: RANIKUN_URL, "acme-remote": ACME_URL });
   gitIn(dir, "config", "branch.feat/no-ticket.pushRemote", "acme-remote");
+  gitIn(dir, "config", "push.default", "current"); // RPL-392 round 5: @{push} needs push.default and the remote-tracking ref
+  gitIn(dir, "update-ref", "refs/remotes/acme-remote/feat/no-ticket", "HEAD");
   const d = cloudPushIn(dir, "git push");
   assert.equal(denied(d), false, JSON.stringify(d));
 });
@@ -1227,6 +1245,63 @@ rpl392Check("src:claude/x keyed source commit passes (round 3 control)", () => {
   commitInRepo(dir, "RPL-392 work", "b.txt");
   const d = cloudPushIn(dir, "git push origin work:claude/x");
   assert.equal(denied(d), false, JSON.stringify(d));
+});
+// RPL-392 review round 4 (MAJOR-01): an implicit push takes its destination from @{push}. With push.default=upstream the destination is
+// the upstream branch (claude/x), not the local name (feat/RPL-392-work, keyed).
+rpl392Check("implicit push.default=upstream judges the upstream destination claude/x (round 4 FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  gitIn(dir, "update-ref", "refs/remotes/origin/claude/x", "HEAD");
+  gitIn(dir, "config", "branch.feat/RPL-392-work.remote", "origin");
+  gitIn(dir, "config", "branch.feat/RPL-392-work.merge", "refs/heads/claude/x");
+  gitIn(dir, "config", "push.default", "upstream");
+  commitInRepo(dir, "keyless work", "b.txt");
+  const d = cloudPushIn(dir, "git push");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+// RPL-392 review round 4 (fail closed): an implicit push whose destination Git does not report (detached HEAD) is refused.
+rpl392Check("implicit push with no reported destination is refused (round 4, fail closed)", () => {
+  const dir = newPushRepo("feat/RPL-392-detached", { origin: RANIKUN_URL });
+  gitIn(dir, "checkout", "--detach", "-q");
+  const d = cloudPushIn(dir, "git push origin");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+// RPL-392 review round 4 (MAJOR-02): a source name that is both a branch and a tag is ambiguous. refs/heads/work = B (keyless),
+// refs/tags/work = C (keyed). Git would pick the tag, so the push is refused.
+rpl392Check("ambiguous source work (branch B keyless, tag C keyed) is refused (round 4 FAIL->PASS)", () => {
+  const dir = newPushRepo("work", { origin: RANIKUN_URL });
+  gitIn(dir, "update-ref", "refs/remotes/origin/claude/x", "HEAD");
+  commitInRepo(dir, "keyless work", "b.txt");
+  const headOf = () => spawnSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  const shaB = headOf();
+  commitInRepo(dir, "RPL-392 work", "c.txt");
+  const shaC = headOf();
+  gitIn(dir, "tag", "work", shaC);
+  gitIn(dir, "update-ref", "refs/heads/work", shaB);
+  const d = cloudPushIn(dir, "git push origin work:claude/x");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+// RPL-392 review round 4 (D-m01): a tag named exactly like the short tracking name origin/claude/x. The exact tracking ref decides.
+rpl392Check("tag refs/tags/origin/claude/x without a tracking ref is refused (round 4, fail closed)", () => {
+  const dir = newPushRepo("claude/x", { origin: ACME_URL });
+  gitIn(dir, "tag", "origin/claude/x", "HEAD");
+  commitInRepo(dir, "keyless work", "b.txt");
+  const d = evaluatePreToolUse({ tool_name: "Bash", tool_input: { command: "git push origin claude/x" }, cwd: dir }, { optedIn: true, cloud: false });
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("same tag with the exact tracking ref and a keyed new commit passes (round 4 control)", () => {
+  const dir = newPushRepo("claude/x", { origin: ACME_URL });
+  gitIn(dir, "tag", "origin/claude/x", "HEAD");
+  gitIn(dir, "update-ref", "refs/remotes/origin/claude/x", "HEAD");
+  commitInRepo(dir, "RPL-392 work", "b.txt");
+  const d = evaluatePreToolUse({ tool_name: "Bash", tool_input: { command: "git push origin claude/x" }, cwd: dir }, { optedIn: true, cloud: false });
+  assert.equal(denied(d), false, JSON.stringify(d));
+});
+// RPL-392 round 5 (fail closed, separate): an implicit push on a branch with no upstream is refused, even with a keyed name.
+// Git itself has no destination for it, so the guard does not guess one.
+rpl392Check("implicit push on a branch with no upstream is refused (round 5, fail closed)", () => {
+  const dir = newPushRepo("feat/RPL-392-noupstream", {});
+  const d = cloudPushIn(dir, "git push -u origin");
+  assert.equal(denied(d), true, JSON.stringify(d));
 });
 for (const dir of rpl392Dirs) rmSync(dir, { recursive: true, force: true });
 if (rpl392Failures.length) {

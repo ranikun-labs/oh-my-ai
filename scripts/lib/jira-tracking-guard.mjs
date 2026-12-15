@@ -221,9 +221,10 @@ function pushTarget(args) {
     positional.push(token);
   }
   const remote = positional[0] ?? null; // RPL-392: the remote name, for the remote-tracking check
-  if (all) return { remote, branches: [ALL_BRANCHES], deleted: [], srcs: null };
+  if (all) return { remote, branches: [ALL_BRANCHES], deleted: [], srcs: null, implicit: false };
   const refspecs = positional.slice(1); // positional[0] is the remote
-  if (!refspecs.length) return { remote, branches: [HEAD_REF], deleted: [], srcs: [HEAD_REF] };
+  // RPL-392 (round 4): no refspec = an implicit push; its destination is decided by Git's @{push}, see resolvePushTarget.
+  if (!refspecs.length) return { remote, branches: [HEAD_REF], deleted: [], srcs: [HEAD_REF], implicit: true };
   const branches = [];
   const srcs = []; // RPL-392 (round 3): the local source of each refspec, parallel to branches ("" for a deletion)
   const deleted = []; // RPL-392: a deletion carries no new branch name, so the naming rule skips it
@@ -234,11 +235,12 @@ function pushTarget(args) {
     const name = !dst || dst === HEAD_REF ? HEAD_REF : dst.replace(/^refs\/heads\//u, "");
     branches.push(name);
     const isDelete = deleteFlag || spec.startsWith(":") || spec.startsWith("+:");
-    const src = isDelete ? "" : (colon === -1 ? bare : bare.slice(0, colon)).replace(/^refs\/heads\//u, "");
+    // RPL-392 (round 4): the source stays exactly as written (a full ref when given). It is resolved to a SHA later, never stripped.
+    const src = isDelete ? "" : (colon === -1 ? bare : bare.slice(0, colon));
     srcs.push(isDelete ? "" : (src || HEAD_REF));
     if (isDelete) deleted.push(name);
   }
-  return { remote, branches, deleted, srcs };
+  return { remote, branches, deleted, srcs, implicit: false };
 }
 
 // `git [global options] <subcommand> ...`: returns the subcommand, the target repository and the remaining args.
@@ -766,31 +768,35 @@ function findCheckoutBySlug(slug, repoRoot) {
   return null;
 }
 
-// RPL-392 (round 3): one push target context. The remote is decided once and serves the owner, the strict claude/* rule and the
-// remote-tracking checks, so they always judge the same remote. A remote named on the command line is used as given (a name or a
-// URL). Without one, Git's own answer comes first (the current branch's @{push}); then Git's order: branch.<b>.pushRemote,
-// remote.pushDefault, branch.<b>.remote, origin.
-function remoteOfTrackingRef(full, where) {
+// RPL-392 (round 4): the push destination is fixed once per call and never re-read later. Git's own answer for the current branch
+// is `<branch>@{push}`, a full remote-tracking ref refs/remotes/<remote>/<dst>. It gives both the remote and the destination branch
+// (a push.default=upstream destination is not the local branch name). We do not rebuild Git's whole configuration order: when the
+// answer is missing, an implicit push is refused (fail closed) and the caller is asked for an explicit remote and refspec.
+function parsePushDestination(where, branch) {
+  if (!branch) return null;
+  const full = gitQuery(["rev-parse", "--symbolic-full-name", `${branch}@{push}`], where);
+  if (!full) return null;
+  const prefix = "refs/remotes/";
+  if (!full.startsWith(prefix)) return null;
   const names = (gitQuery(["remote"], where) ?? "").split(/\r?\n/u).filter(Boolean);
-  let best = null;
+  let remote = null;
   for (const name of names) {
-    if (full.startsWith(`refs/remotes/${name}/`) && (best === null || name.length > best.length)) best = name;
+    if (full.startsWith(`${prefix}${name}/`) && (remote === null || name.length > remote.length)) remote = name;
   }
-  return best;
+  if (remote === null) return null;
+  return { remote, dst: full.slice(`${prefix}${remote}/`.length) };
 }
-function resolvePushRemote(where, explicit, headBranch) {
-  if (explicit !== null) return explicit;
+// Explicit remote and refspec win. An implicit push (no refspec) takes its destination from @{push}. Without a remote on the
+// command line, the remote comes from @{push} too. Anything still unknown makes the target unresolved.
+function resolvePushTarget(where, target, headBranch) {
   const branch = headBranch && headBranch !== HEAD_REF ? headBranch : null;
-  if (branch) {
-    const full = gitQuery(["rev-parse", "--symbolic-full-name", `${branch}@{push}`], where);
-    const fromPush = full ? remoteOfTrackingRef(full, where) : null;
-    if (fromPush) return fromPush;
-    const pushRemote = gitQuery(["config", "--get", `branch.${branch}.pushRemote`], where);
-    if (pushRemote) return pushRemote;
+  const atPush = target.implicit || target.remote === null ? parsePushDestination(where, branch) : null;
+  const remote = target.remote ?? atPush?.remote ?? null;
+  if (target.implicit) {
+    const dst = atPush?.dst ?? null;
+    return { pushRemote: remote, pushDst: dst, implicitUnresolved: remote === null || dst === null };
   }
-  return gitQuery(["config", "--get", "remote.pushDefault"], where)
-    ?? (branch ? gitQuery(["config", "--get", `branch.${branch}.remote`], where) : null)
-    ?? "origin";
+  return { pushRemote: remote, pushDst: null, implicitUnresolved: remote === null };
 }
 
 // RPL-392: the owner of a push remote, read from the URL git would push to (the pushurl when one is set, as the pre-push hook
@@ -805,8 +811,9 @@ function resolveCallContext(target, options = {}) {
   const ctx = resolveGuardContext(target, options);
   // RPL-392 (round 3): a push is judged in its target context (remote, owner) only. The branch names come from the refspec.
   if (target.action === "git push") {
-    const pushRemote = resolvePushRemote(ctx.where, target.remote ?? null, ctx.headBranch);
-    return { ...ctx, pushRemote, ownerSlug: pushOwnerOf(ctx.where, pushRemote) };
+    const resolved = resolvePushTarget(ctx.where, target, ctx.headBranch);
+    const ownerSlug = resolved.pushRemote === null ? null : pushOwnerOf(ctx.where, resolved.pushRemote);
+    return { ...ctx, pushRemote: resolved.pushRemote, pushDst: resolved.pushDst, implicitUnresolved: resolved.implicitUnresolved, ownerSlug };
   }
   if (target.action !== "gh pr create" || target.repo === null) return ctx;
   const slug = slugFromGhRepoFlag(target.repo);
@@ -840,7 +847,8 @@ function contextBranches(ctx, target) {
   return target.branches.flatMap(branch => {
     // Unknown branch list (no local refs readable) is "" so the call is blocked rather than passed.
     if (branch === ALL_BRANCHES) return ctx.localBranches?.length ? ctx.localBranches : [""];
-    return [branch === HEAD_REF ? ctx.headBranch : branch];
+    // RPL-392 (round 4): an implicit push names the destination from @{push} (pushDst), not the local branch name.
+    return [branch === HEAD_REF ? (ctx.pushDst ?? ctx.headBranch) : branch];
   });
 }
 
@@ -927,18 +935,36 @@ const KEY_FALLBACK_MAX_COMMITS = 200;
 function pushPairs(ctx, target) {
   if (!Array.isArray(target.srcs) || target.srcs.length !== target.branches.length) return null;
   if (target.branches.includes(ALL_BRANCHES)) return null;
-  return target.branches.map((branch, i) => ({ dst: branch === HEAD_REF ? ctx.headBranch : branch, src: target.srcs[i] }));
+  return target.branches.map((branch, i) => ({ dst: branch === HEAD_REF ? (ctx.pushDst ?? ctx.headBranch) : branch, src: target.srcs[i] }));
+}
+
+// RPL-392 (round 4): the source of a push as a commit SHA, fixed before any history walk. The source keeps its full ref when one
+// is written. A short name must name exactly one local branch or one tag: when both exist it is ambiguous and refused (null),
+// instead of letting one of them win silently. HEAD and a full ref resolve directly.
+function resolveSrcSha(where, src) {
+  if (!src) return null;
+  if (src === HEAD_REF) return gitQuery(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], where);
+  if (src.startsWith("refs/")) return gitQuery(["rev-parse", "--verify", "--quiet", `${src}^{commit}`], where);
+  const heads = gitQuery(["show-ref", "--verify", "--hash", `refs/heads/${src}`], where);
+  const tags = gitQuery(["show-ref", "--verify", "--hash", `refs/tags/${src}`], where);
+  if (heads !== null && tags !== null) return null; // ambiguous short name
+  if (heads !== null) return heads;
+  if (tags !== null) return gitQuery(["rev-parse", "--verify", "--quiet", `refs/tags/${src}^{commit}`], where);
+  return null;
 }
 // RPL-392 (review MINOR-01, round 2): the base is the target remote's own tracking ref for this branch, not every remote-tracking
 // ref. A commit that exists only on another remote's ref is still new for this push, so it is checked. No tracking ref = no base
 // = fail closed.
 // RPL-392 (round 3): `src` is the local source of the refspec and `dst` the remote branch it writes. The base is checked with
 // show-ref on the full remote-tracking name, so a tag with the same name cannot stand in for it.
+// RPL-392 (round 4): both ends are fixed to SHAs first (src via resolveSrcSha, dst via show-ref), then rev-list runs on the SHAs.
 function newCommitsCarryKeys(where, src, dst, remote) {
   if (!src || !dst || !remote) return false;
-  const base = `refs/remotes/${remote}/${dst}`;
-  if (gitQuery(["show-ref", "--verify", "--hash", base], where) === null) return false;
-  const listed = gitQuery(["rev-list", src, "--not", base], where);
+  const srcSha = resolveSrcSha(where, src);
+  if (srcSha === null) return false;
+  const dstSha = gitQuery(["show-ref", "--verify", "--hash", `refs/remotes/${remote}/${dst}`], where);
+  if (dstSha === null) return false;
+  const listed = gitQuery(["rev-list", srcSha, "--not", dstSha], where);
   if (listed === null) return false;
   const shas = listed.split(/\r?\n/u).filter(Boolean);
   if (shas.length === 0 || shas.length > KEY_FALLBACK_MAX_COMMITS) return false;
@@ -1084,6 +1110,10 @@ function evaluateBashCommand(event, input, options) {
   for (const target of targets) {
     // RPL-392: the branch-name rule runs first, in enforced repositories (opted in, or cloud in a Ranikun repository), before the key checks.
     const nameCtx = target.unverified ? null : resolveCallContext(target, options);
+    // RPL-392 (round 4, fail closed): an implicit push whose destination Git does not report is refused, not guessed.
+    if (nameCtx && target.action === "git push" && nameCtx.implicitUnresolved && isEnforcedContext(nameCtx, cloud)) {
+      return deny("push 대상(remote·브랜치)을 확정할 수 없어 차단합니다 (RPL-392). 추적 대상이 없는 암묵적 push입니다. 명시적 remote와 refspec으로 다시 실행하세요. 예: git push -u origin feat/RPL-1-x:feat/RPL-1-x");
+    }
     if (nameCtx && BRANCH_RULE_ACTIONS.has(target.action) && isEnforcedContext(nameCtx, cloud)) {
       for (const verdict of branchNameVerdicts(target, nameCtx)) {
         if (verdict.deny) return deny(verdict.deny);
