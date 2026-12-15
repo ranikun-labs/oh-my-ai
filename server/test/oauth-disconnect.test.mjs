@@ -443,7 +443,7 @@ describe("발급 백링크 원자 조건: 해제 경쟁·동시 발급·재동�
   const RES = "https://mcp.example.test/mcp";
   async function setupRace() {
     const ddb = createFakeDynamo({ schemas: { [T]: Object.freeze(["pk"]) } });
-    const store = createConsentStore({ client: ddb.client, commands: fakeDynamoCommands, tableName: T, now: nowv, syncState: () => "synced" });
+    const store = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands: fakeDynamoCommands, tableName: T, now: nowv, syncState: () => "synced" });
     const r = await store.record({ accountId: ACC, clientId: CLI, resource: RES, scope: "mcp:read", consentedAt: nowv(), consentRef: "ref-race-1" });
     assert.equal(r.written, true);
     const link = createGrantBacklink({ client: ddb.client, commands: fakeDynamoCommands, tableName: T, now: nowv });
