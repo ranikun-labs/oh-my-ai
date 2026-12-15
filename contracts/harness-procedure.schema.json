@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oh-my-ai.local/contracts/harness-procedure.schema.json",
+  "title": "harness_procedure 도구 계약 (tool_schema_version 1)",
+  "description": "읽기 전용 절차 도구. 공개용 요약 절차(contracts/harness-procedures.v1.json)와 공개 런타임 지원 표만 돌려준다. 서버가 절차를 실행하지 않는다.",
+  "tool_name": "harness_procedure",
+  "tool_schema_version": 1,
+  "input": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["procedure"],
+    "properties": {
+      "procedure": {
+        "type": "string",
+        "enum": ["f1_report", "korean_writing", "dev_main_flow", "senior_preflight", "f4_goal_closure_basic", "runtime_support"]
+      }
+    }
+  },
+  "output": {
+    "type": "object",
+    "required": ["schema_version", "tool_schema_version", "procedure", "title", "when_to_use", "steps", "checklist", "limits", "source_version"],
+    "properties": {
+      "schema_version": { "const": 1 },
+      "tool_schema_version": { "const": 1 },
+      "procedure": { "type": "string" },
+      "title": { "type": "string" },
+      "when_to_use": { "type": "string" },
+      "steps": { "type": "array", "items": { "type": "string" } },
+      "checklist": { "type": "array", "items": { "type": "string" } },
+      "limits": { "type": "array", "items": { "type": "string" } },
+      "source_version": { "type": "string" }
+    }
+  }
+}

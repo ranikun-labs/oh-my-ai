@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oh-my-ai.local/contracts/harness-route.schema.json",
+  "title": "harness_route 도구 계약 (tool_schema_version 1)",
+  "description": "읽기 전용 라우팅 도구. 자연어 요청에 맞는 하네스 스킬 후보 최대 3개를 돌려준다. 요청 원문은 저장·로그하지 않는다. 호출을 강제하지 않는다(Host 판단).",
+  "tool_name": "harness_route",
+  "tool_schema_version": 1,
+  "input": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["request"],
+    "properties": {
+      "request": { "type": "string", "minLength": 1, "maxLength": 2000 },
+      "task_type": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$" }
+    }
+  },
+  "output": {
+    "type": "object",
+    "required": ["schema_version", "tool_schema_version", "candidates"],
+    "properties": {
+      "schema_version": { "const": 1 },
+      "tool_schema_version": { "const": 1 },
+      "candidates": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["name", "summary", "why", "risk_level", "next"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+            "summary": { "type": "string", "maxLength": 400 },
+            "why": { "type": "string", "maxLength": 300 },
+            "risk_level": { "type": "string", "enum": ["low", "medium", "high"] },
+            "next": { "type": "string" }
+          }
+        }
+      },
+      "note": { "type": ["string", "null"], "maxLength": 300 }
+    }
+  }
+}
