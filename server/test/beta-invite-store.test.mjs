@@ -199,12 +199,16 @@ test("소비 UpdateItem 조건에 만료 판정이 있고, 기준 시각 :at은 
   const issued = await invites.issueInvite({ email: EMAIL });
   setTime(issued.expiresAt - EXPIRY_GRACE_SECONDS - 5);
   let seen = null;
+  // 소비는 신청 Update와 티켓 Put을 한 트랜잭션으로 보낸다(D475-M01). 그 안의 신청 Update를 본다.
   fake.client.hook = async (name, input) => {
-    if (name === "UpdateCommand" && String(input.ConditionExpression).includes("#consumedAt")) seen = input;
+    if (name === "TransactWriteCommand") {
+      const up = input.TransactItems.find((i) => i.Update && String(i.Update.ConditionExpression).includes("#consumedAt"));
+      if (up) seen = up.Update;
+    }
   };
   const r = await invites.consumeInvite({ token: issued.token });
   assert.equal(r.ok, true);
-  assert.ok(seen, "소비 UpdateItem이 호출됐다");
+  assert.ok(seen, "소비 트랜잭션의 신청 Update가 호출됐다");
   assert.match(seen.ConditionExpression, /#tokenExpiresAt > :limit/);
   const limit = seen.ExpressionAttributeValues[":limit"];
   assert.equal(limit, issued.expiresAt - 5, "한계 시각 = 소비 직전 now() + δ");
@@ -212,21 +216,16 @@ test("소비 UpdateItem 조건에 만료 판정이 있고, 기준 시각 :at은 
   void now;
 });
 
-test("소비 판정이 만료로 실패하면 만들어진 가입 티켓 조회 항목은 신청에 연결되지 않아 무효로 남는다", async () => {
+test("소비 판정이 만료로 실패하면 가입 티켓 조회 항목을 쓰지 않는다(쓰기 전에 거절, D475-M01)", async () => {
   const { fake, invites, ready, setTime } = setup();
   await ready;
   const issued = await invites.issueInvite({ email: EMAIL });
-  // 티켓 조회 항목을 쓴 직후 시계를 만료 시각으로 옮겨 소비 판정이 실패하게 한다(조기 반환 경로).
-  fake.client.hook = async (name, input) => {
-    if (name === "PutCommand" && String(input.Item?.pk).startsWith("BetaSignupTicket#")) setTime(issued.expiresAt);
-  };
+  setTime(issued.expiresAt);
   const r = await invites.consumeInvite({ token: issued.token });
   assert.equal(r.ok, false);
   assert.equal(r.reason, "expired");
-  const link = fake.dump().find((row) => row.item.pk.startsWith("BetaSignupTicket#"));
-  assert.ok(link, "조회 항목은 남을 수 있다");
+  assert.equal(fake.dump().some((row) => row.item.pk.startsWith("BetaSignupTicket#")), false, "가입 티켓 조회 항목이 생기지 않는다");
   const app = fake.dump().find((row) => row.item.pk.startsWith("BetaApplication#")).item;
   assert.equal(app.signupTicketHash, undefined, "신청에는 가입 티켓이 연결되지 않는다");
-  fake.client.hook = null;
   assert.equal((await invites.inspectInvite({ token: issued.token })).reason, "expired");
 });

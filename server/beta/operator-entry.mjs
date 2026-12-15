@@ -169,7 +169,10 @@ export function createOperatorEntry({ client, commands, tableName, identityPort,
     const owner = createOwnerContext({ approvalRef: `lambda-request:${requestId}`.slice(0, 200) });
     try {
       const result = await run(owner, action, event ?? {});
-      audit(requestId, action, result.ok ? "ok" : "rejected", result.ok ? null : result.reason);
+      // ok:true여도 reason이 있으면 적용되지 않은 결과다(예: 삭제 not_found·mismatch·conflict). 성공("ok")과 구분해 사유를 남긴다.
+      const reason = typeof result.reason === "string" ? result.reason : null;
+      const outcome = !result.ok ? "rejected" : reason === null ? "ok" : "not_applied";
+      audit(requestId, action, outcome, reason);
       return result;
     } catch (err) {
       const reason = err instanceof BetaInputError ? "invalid_input" : "internal_error";

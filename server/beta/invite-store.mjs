@@ -104,14 +104,14 @@ export function createInviteStore({
     // 소비와 같은 조건부 갱신에서 가입 티켓을 함께 건다(신청 상태: consumed → signup_pending).
     // 티켓은 초대 토큰과 별개의 랜덤 값이며, 저장은 해시만 한다.
     const ticket = issueInviteToken(tokenOptions);
-    const ticketLinked = await table.putIfAbsent({ pk: signupTicketPk(ticket.tokenHash), applicationPk: app.pk, createdAt: now() });
-    if (!ticketLinked) throw new Error("가입 티켓 조회 항목 충돌");
-    // 기준 시각: 소비 UpdateItem 직전에 서버 시각을 다시 읽는다(resolveToken 시점과 다를 수 있다).
-    // 조건 "tokenExpiresAt > 판정 시각 + δ"로 DB가 만료를 판정한다. 이 시점에 만료됐으면 가입 티켓 조회 항목만 남고 신청에는 연결되지 않아 무효다.
+    // 기준 시각: 소비 직전에 서버 시각을 다시 읽는다(resolveToken 시점과 다를 수 있다). 만료됐으면 아무것도 쓰기 전에 거절한다.
+    // 조건 "tokenExpiresAt > 판정 시각 + δ"로 DB가 만료를 판정한다.
     const at = now();
     if (!isLive(at, app.tokenExpiresAt)) return { ok: false, reason: "expired" };
     const ticketExpiresAt = at + SIGNUP_TICKET_TTL_SECONDS;
-    const consumed = await table.updateIf({
+    // 가입 티켓 연결 항목과 신청 소비를 한 트랜잭션으로 쓴다. 그 사이 삭제가 끼어도 티켓 항목만 남는 일이 없다(D475-M01).
+    const consumed = await table.putAndUpdateIf({
+      put: { pk: signupTicketPk(ticket.tokenHash), applicationPk: app.pk, createdAt: at },
       pk: app.pk,
       condition: "#status = :approved AND #currentTokenHash = :h AND #tokenExpiresAt = :exp AND #tokenExpiresAt > :limit AND attribute_not_exists(#consumedAt)",
       update: "SET #consumedAt = :ts, #updatedAt = :ts, #signupState = :pending, #signupTicketHash = :th, #signupTicketExpiresAt = :texp",

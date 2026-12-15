@@ -176,22 +176,23 @@ test("지연 쓰기(fake 재현): 판정 뒤 δ 안에 커밋되는 지연은 �
 // 요청 전달 지연과 DynamoDB 커밋 지연의 실측(P1)은 여전히 필요하다. 그 전까지 B-M01·B-M02 활성화를 차단한다.
 const writes = (s) => s.fake.client.calls.filter((n) => n === "UpdateCommand" || n === "PutCommand").length;
 
-test("재시도 끈 클라이언트(maxAttempts 1): 판정 뒤 지연된 쓰기는 SDK가 재전송하지 않는다(UpdateCommand 1회)", async () => {
+test("재시도 끈 클라이언트(maxAttempts 1): 판정 뒤 지연된 쓰기는 SDK가 재전송하지 않는다(소비 트랜잭션 1회)", async () => {
   const s = setup();
   const { token, expiresAt } = await s.prepare();
   const atJudge = expiresAt - D - 1;
   s.setTime(atJudge);
   let delayed = false;
+  // 소비는 신청 Update와 티켓 Put을 한 트랜잭션으로 보낸다(D475-M01). 그 트랜잭션의 신청 Update 조건을 본다.
   s.fake.client.hook = async (name, input) => {
-    if (name === "UpdateCommand" && String(input.ConditionExpression).includes("#consumedAt") && !delayed) {
+    if (name === "TransactWriteCommand" && !delayed && input.TransactItems.some((i) => i.Update && String(i.Update.ConditionExpression).includes("#consumedAt"))) {
       delayed = true;
       s.setTime(atJudge + D - 1);
     }
   };
-  const before = s.fake.client.calls.filter((n) => n === "UpdateCommand").length;
+  const before = s.fake.client.calls.filter((n) => n === "TransactWriteCommand").length;
   const r = await s.invites.consumeInvite({ token });
   assert.equal(r.ok, true);
-  assert.equal(s.fake.client.calls.filter((n) => n === "UpdateCommand").length - before, 1, "재전송 없이 한 번만 보낸다");
+  assert.equal(s.fake.client.calls.filter((n) => n === "TransactWriteCommand").length - before, 1, "재전송 없이 한 번만 보낸다");
 });
 
 test("재시도 켜진 클라이언트(maxAttempts 3): 소비는 쓰기 전에 client_unverified로 거부하고 아무것도 보내지 않는다", async () => {
