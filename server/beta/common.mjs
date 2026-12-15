@@ -156,6 +156,11 @@ export function createTable({ client, commands, tableName }) {
       return out.Item;
     },
     /** pk가 없을 때만 쓴다. 이미 있으면 false. */
+    /** 삭제(운영자 삭제 요청 전용). 없는 키도 성공으로 본다(멱등). */
+    async deleteItem(pk) {
+      await requireNoRetry();
+      await client.send(new commands.DeleteCommand({ TableName: tableName, Key: { pk } }));
+    },
     async putIfAbsent(item) {
       await requireNoRetry();
       try {

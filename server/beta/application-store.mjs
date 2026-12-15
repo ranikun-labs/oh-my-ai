@@ -8,6 +8,7 @@
 // 범위 밖: 이메일이 같다는 이유로 기존 계정과 자동 결합하지 않는다. 계정 결합은 이 모듈이 하지 않는다.
 // 초대 토큰 필드(currentTokenHash 등)는 invite-store.mjs가 같은 레코드에 쓴다. 여기서 반환하는 뷰에는 넣지 않는다.
 import crypto from "node:crypto";
+import { isOwnerContext } from "./owner-context.mjs";
 import {
   APPLICATION_STATUS, BetaInputError, DECISION_REF_MAX_LENGTH, INTRODUCTION_MAX_LENGTH, NAME_MAX_LENGTH,
   RETENTION_SECONDS, TTL_ATTRIBUTE, applicationPk, createTable, nowSeconds, normalizeEmail, validateText,
@@ -69,7 +70,9 @@ export function createApplicationStore({ client, commands, tableName, now = nowS
    * decisionRef는 승인 근거 참조(예: Jira 키, Owner 결정 기록 링크)다. 같은 요청 재전송 판별에 쓴다.
    * 반환: changed true면 이번 호출이 전이를 일으켰다. false면 이미 결정된 상태(status)를 돌려준다.
    */
-  async function decideApplication({ email, decision, decisionRef }) {
+  async function decideApplication({ owner, email, decision, decisionRef }) {
+    // 결정은 Owner 작업 컨텍스트(운영자 진입점에서만 만든다)가 있어야 한다. payload 값으로는 통과하지 못한다.
+    if (!isOwnerContext(owner)) throw new BetaInputError("Owner 작업 컨텍스트가 아니다");
     const normalized = normalizeEmail(email);
     if (decision !== APPLICATION_STATUS.APPROVED && decision !== APPLICATION_STATUS.REJECTED) {
       throw new BetaInputError("결정은 approved 또는 rejected만 가능하다");

@@ -1,0 +1,53 @@
+# 베타 운영자 절차 (RPL-464)
+
+이 문서는 Owner가 AWS CLI로 베타 신청을 조회·승인·거절·재발급·삭제 요청하는 최소 절차다.
+기능은 OFF 상태이며, 이 문서의 명령은 운영자 Lambda가 배포되고 IAM 권한이 부여된 뒤에만 쓸 수 있다.
+
+## 원칙
+- 인증은 IAM 권한이다. 호출자는 `lambda:InvokeFunction` 권한을 가진 Owner 주체만 쓴다. 요청 본문의 값으로 권한을 주장하지 않는다.
+- 운영자 Lambda에는 Function URL과 API Gateway 공개 경로를 두지 않는다. 호출은 AWS CLI 또는 콘솔에서만 한다.
+- 응답에 재발급 토큰이 들어 있을 수 있다. 응답을 티켓·채팅·로그에 붙여 넣지 않는다. 전달 뒤 즉시 폐기한다.
+- 실행 기록은 CloudTrail의 Invoke 이벤트와 Lambda 로그의 `requestId`로 맞춘다. 로그에는 이메일·토큰·이름이 없다.
+- 삭제 요청은 되돌릴 수 없다. 실행 전에 신청 ID와 결정 기록을 확인한다.
+
+## 호출 형식
+아래 값은 모두 placeholder다. 실제 함수 이름·리전·계정 ID는 운영 세션의 설정에서 확인하고 문서에 적지 않는다.
+
+```bash
+aws lambda invoke \
+  --function-name <BETA_OPERATOR_FUNCTION_NAME> \
+  --region <AWS_REGION> \
+  --cli-binary-format raw-in-base64-out \
+  --payload '<JSON_PAYLOAD>' \
+  /dev/stdout
+```
+
+`JSON_PAYLOAD`는 아래 다섯 형태 중 하나다.
+
+| 동작 | payload | 설명 |
+|---|---|---|
+| 목록 | `{"action":"list"}` 또는 `{"action":"list","status":"pending"}` | 신청 ID·상태·시각만 나온다. 이름·이메일은 나오지 않는다. |
+| 승인 | `{"action":"approve","email":"<신청 이메일>","decisionRef":"<결정 기록 참조>"}` | 같은 결정을 다시 보내도 안전하다(멱등). 반대 결정은 거부된다. |
+| 거절 | `{"action":"reject","email":"<신청 이메일>","decisionRef":"<결정 기록 참조>"}` | 승인된 신청을 거절로 바꾸지 않는다. |
+| 재발급 | `{"action":"reissue","email":"<신청 이메일>"}` | 승인되고 아직 소비되지 않은 신청만. 이전 토큰은 즉시 무효다. |
+| 삭제 요청 | `{"action":"delete-request","email":"<신청 이메일>"}` | 신청과 발송 기록을 지운다. 다시 보내면 `deleted:false`다. |
+
+`decisionRef`는 Jira 키나 Owner 결정 기록 링크처럼 감사용 참조 문자열이다. 인증 수단이 아니다.
+
+## 응답 해석
+- `ok:true`: 동작이 끝났다(또는 이미 같은 상태다).
+- `ok:false, reason:"not_found"`: 신청이 없다.
+- `ok:false, reason:"already_decided"`: 이미 반대 결정이 적용됐다. `status`에 현재 상태가 나온다.
+- `ok:false, reason:"not_approved"` / `"already_consumed"` / `"not_issued"`: 재발급 조건이 맞지 않는다.
+- `ok:false, reason:"unknown_action"` / `"invalid_input"` / `"invalid_status"`: 요청 형식을 고친다.
+- `ok:false, reason:"internal_error"`: 상태를 모른다. 목록과 신청 상태를 다시 조회해 확인한 뒤 같은 요청을 재시도한다.
+
+## 응답이 유실됐을 때
+1. `list`로 신청 상태를 다시 본다.
+2. 상태가 기대와 같으면 끝이다. 승인·거절은 같은 요청을 다시 보내도 안전하다.
+3. 재발급 토큰을 받지 못했다면 `reissue`를 한 번 더 보낸다. 이전 토큰은 무효가 된다.
+
+## 활성화 전 확인(이 문서 범위 밖)
+- 삭제 요청이 가입 완료 신청의 Identity 계정을 지우지 않는다. 계정 정책은 기존 Identity 정책을 따른다.
+- 초대 발송(메일)은 이 진입점에 없다. 발송 기능은 별도 연결 뒤에 쓴다.
+- 운영 IAM 권한, Lambda 배포, DynamoDB TTL 활성화는 인프라 PR의 Owner Gate다.

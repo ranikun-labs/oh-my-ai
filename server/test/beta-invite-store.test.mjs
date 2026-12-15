@@ -8,6 +8,7 @@ import { createInviteStore } from "../beta/invite-store.mjs";
 import { createOperator, createOwnerContext } from "../beta/operator.mjs";
 import { BetaInputError, EXPIRY_GRACE_SECONDS } from "../beta/common.mjs";
 import { INVITE_TTL_SECONDS, hashInviteToken } from "../beta/invite-token.mjs";
+const OWNER = createOwnerContext({ approvalRef: "RPL-464-test-decide" });
 
 const TABLE = "beta-invite-test";
 const EMAIL = "invitee@example.com";
@@ -23,7 +24,7 @@ function setup({ approve = true } = {}) {
   const owner = createOwnerContext({ approvalRef: "RPL-464-test-owner" });
   const ready = (async () => {
     await apps.submitApplication({ email: EMAIL, name: "초대받는 사람", introduction: "베타 테스트 희망" });
-    if (approve) await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-test" });
+    if (approve) await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-test" });
   })();
   return { fake, apps, invites, operator, owner, ready, setTime: (v) => { t = v; }, now: () => t };
 }

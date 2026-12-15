@@ -6,6 +6,8 @@ import { installNumericConditions } from "./beta-numeric-conditions.test.mjs";
 import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { toPublicInspectResponse, toPublicSubmitResponse } from "../beta/public-response.mjs";
+import { createOwnerContext } from "../beta/owner-context.mjs";
+const OWNER = createOwnerContext({ approvalRef: "RPL-464-test-decide" });
 
 const TABLE = "beta-public-response-test";
 const EMAIL = "public-user@example.com";
@@ -43,11 +45,11 @@ test("이미 승인·거절된 신청에 다시 신청해도 공개 신청 응�
   const { apps } = setup();
   const first = await apps.submitApplication({ email: EMAIL, name: "A" });
   const fresh = bytes(toPublicSubmitResponse(first));
-  await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-pub" });
+  await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-pub" });
   const again = await apps.submitApplication({ email: EMAIL, name: "A" });
   assert.equal(bytes(toPublicSubmitResponse(again)), fresh);
   await apps.submitApplication({ email: "rejected@example.com", name: "B" });
-  await apps.decideApplication({ email: "rejected@example.com", decision: "rejected", decisionRef: "RPL-464-pub" });
+  await apps.decideApplication({ owner: OWNER, email: "rejected@example.com", decision: "rejected", decisionRef: "RPL-464-pub" });
   const rejectedAgain = await apps.submitApplication({ email: "rejected@example.com", name: "B" });
   assert.equal(bytes(toPublicSubmitResponse(rejectedAgain)), fresh);
 });
@@ -60,7 +62,7 @@ test("초대 확인 응답은 유효/무효 둘뿐이고, 내부 사유 전부�
   await apps.submitApplication({ email: EMAIL, name: "A" });
   const pendingRes = await invites.issueInvite({ email: EMAIL }); // 승인 전: not_approved
   assert.equal(pendingRes.ok, false);
-  await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-pub" });
+  await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-pub" });
   const issued = await invites.issueInvite({ email: EMAIL });
   const consumed = await invites.consumeInvite({ token: issued.token }); // 성공
   assert.equal(consumed.ok, true);
@@ -72,7 +74,7 @@ test("초대 확인 응답은 유효/무효 둘뿐이고, 내부 사유 전부�
 
   const second = await apps.submitApplication({ email: "other@example.com", name: "O" });
   void second;
-  await apps.decideApplication({ email: "other@example.com", decision: "approved", decisionRef: "RPL-464-pub" });
+  await apps.decideApplication({ owner: OWNER, email: "other@example.com", decision: "approved", decisionRef: "RPL-464-pub" });
   const other = await invites.issueInvite({ email: "other@example.com" });
   setTime(opts.now() + 72 * 3600); // expired
   reasons.push(await invites.inspectInvite({ token: other.token }));

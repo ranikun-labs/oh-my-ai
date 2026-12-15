@@ -10,6 +10,8 @@ import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createSignupStore } from "../beta/signup-store.mjs";
 import { EXPIRY_GRACE_SECONDS } from "../beta/common.mjs";
+import { createOwnerContext } from "../beta/owner-context.mjs";
+const OWNER = createOwnerContext({ approvalRef: "RPL-464-test-decide" });
 
 const TABLE = "beta-expiry-grace-test";
 const EMAIL = "grace-user@example.com";
@@ -33,7 +35,7 @@ function setup(identityFor) {
   const appRecord = () => fake.dump().find((r) => r.item.pk.startsWith("BetaApplication#")).item;
   async function prepare() {
     const sub = await apps.submitApplication({ email: EMAIL, name: "여유 테스트" });
-    await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-grace" });
+    await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-grace" });
     const issued = await invites.issueInvite({ email: EMAIL });
     return { applicationId: sub.applicationId, token: issued.token, expiresAt: issued.expiresAt };
   }

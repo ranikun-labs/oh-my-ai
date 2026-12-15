@@ -18,26 +18,8 @@ import {
 } from "./common.mjs";
 import { INVITE_TTL_SECONDS, issueInviteToken } from "./invite-token.mjs";
 
-const ownerContexts = new WeakSet();
-
-/** Owner 작업 컨텍스트를 만든다. 승인 근거(approvalRef, 예: Owner 결정 기록 참조)를 필수로 받는다. */
-export function createOwnerContext({ approvalRef } = {}) {
-  if (typeof approvalRef !== "string" || approvalRef.trim().length === 0 || approvalRef.length > 200) {
-    throw new BetaInputError("Owner 승인 근거(approvalRef)가 필요하다");
-  }
-  const ctx = Object.freeze({ kind: "owner", approvalRef: approvalRef.trim() });
-  ownerContexts.add(ctx);
-  return ctx;
-}
-
-/** 이 모듈이 만든 컨텍스트인지 본다. 원시값·일반 객체·복사본은 false다. */
-export function isOwnerContext(ctx) {
-  return ownerContexts.has(ctx);
-}
-
-function assertOwner(ctx) {
-  if (!isOwnerContext(ctx)) throw new BetaInputError("Owner 작업 컨텍스트가 아니다");
-}
+export { createOwnerContext, isOwnerContext } from "./owner-context.mjs";
+import { assertOwner } from "./owner-context.mjs";
 
 // 상태 전이표 (RPL-464, B-D4M01 이후 정합화). 신청 레코드의 가입 티켓 세대 기준.
 //   상태: U = 미확정(이 요청이 CAS로 쓴 새 세대, signupTicketConfirmed=false)

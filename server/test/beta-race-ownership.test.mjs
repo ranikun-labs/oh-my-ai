@@ -9,6 +9,7 @@ import { createInviteStore } from "../beta/invite-store.mjs";
 import { createSignupStore } from "../beta/signup-store.mjs";
 import { createOperator, createOwnerContext } from "../beta/operator.mjs";
 import { EXPIRY_GRACE_SECONDS } from "../beta/common.mjs";
+const OWNER = createOwnerContext({ approvalRef: "RPL-464-test-decide" });
 
 const TABLE = "beta-race-test";
 const EMAIL = "race-user@example.com";
@@ -38,7 +39,7 @@ function setup({ identity } = {}) {
   async function consumed() {
     const sub = await apps.submitApplication({ email: EMAIL, name: "경합 사용자" });
     ctx.applicationId = sub.applicationId;
-    await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-race" });
+    await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-race" });
     const issued = await invites.issueInvite({ email: EMAIL });
     const c = await invites.consumeInvite({ token: issued.token });
     assert.equal(c.ok, true);

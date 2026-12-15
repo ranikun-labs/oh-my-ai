@@ -6,6 +6,8 @@ import { installNumericConditions } from "./beta-numeric-conditions.test.mjs";
 import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createInviteSender, SendRejectedError } from "../beta/invite-send.mjs";
+import { createOwnerContext } from "../beta/owner-context.mjs";
+const OWNER = createOwnerContext({ approvalRef: "RPL-464-test-decide" });
 
 const TABLE = "beta-send-test";
 const EMAIL = "send-test@example.com";
@@ -29,7 +31,7 @@ function setup({ approve = true, senderImpl } = {}) {
   const sendFlow = createInviteSender({ ...opts, inviteStore, sender });
   const ready = (async () => {
     await apps.submitApplication({ email: EMAIL, name: "발송 대상", introduction: "" });
-    if (approve) await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-send" });
+    if (approve) await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-send" });
   })();
   return { fake, apps, inviteStore, sender, sendFlow, ready };
 }
@@ -60,8 +62,8 @@ test("같은 승인 요청이 2번 와도 초대 발송은 1회다", async () =>
   const { apps, sendFlow, sender, ready } = setup({ approve: false });
   await ready;
   // 승인 요청 2회: 전이는 한 번만 일어난다.
-  const a1 = await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-send" });
-  const a2 = await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-send" });
+  const a1 = await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-send" });
+  const a2 = await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-send" });
   assert.equal(a1.changed, true);
   assert.equal(a2.changed, false);
   // 발송 요청 2회

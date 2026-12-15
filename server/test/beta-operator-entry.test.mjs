@@ -1,0 +1,179 @@
+// 운영자 진입점 테스트와 경계 정적 시험 (RPL-464, Owner 결정 2026-12-15). fake DynamoDB만 쓴다. AWS를 호출하지 않는다.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createFakeDynamo, commands as baseCommands } from "./oauth/fake-dynamo.mjs";
+import { installNumericConditions } from "./beta-numeric-conditions.test.mjs";
+import { createOperatorEntry, OPERATOR_ACTIONS } from "../beta/operator-entry.mjs";
+import { createInviteStore } from "../beta/invite-store.mjs";
+import { createApplicationStore } from "../beta/application-store.mjs";
+import { hashInviteToken } from "../beta/invite-token.mjs";
+
+const TABLE = "beta-operator-entry-test";
+const EMAIL = "entry-user@example.com";
+const PLAIN_EMAIL_RE = /entry-user@example\.com|@example\.com/;
+
+// 테스트용 Scan 명령. fake-dynamo는 ScanCommand를 지원하지 않으므로, 같은 입력을 fake 항목 목록으로 흉내 낸다.
+class ScanCommand { constructor(input) { this.input = input; } }
+const commands = { ...baseCommands, ScanCommand };
+
+function scanOver(fake) {
+  return async (cmd) => {
+    const { FilterExpression, ExpressionAttributeValues: v = {} } = cmd.input;
+    const rows = fake.dump().filter((r) => r.table === TABLE && String(r.item.pk ?? "").startsWith(v[":p"] ?? ""));
+    const filtered = rows.filter((r) => (v[":s"] === undefined ? true : r.item.status === v[":s"]));
+    if (FilterExpression === undefined) throw new Error("scan filter missing");
+    return { Items: filtered.map((r) => r.item) };
+  };
+}
+
+function setup() {
+  const fake = createFakeDynamo({ schemas: { [TABLE]: ["pk"] } });
+  installNumericConditions(fake);
+  let t = 1_000_000;
+  const opts = { client: fake.client, commands, tableName: TABLE, now: () => t };
+  const logs = [];
+  const client = { send: (cmd) => (cmd instanceof ScanCommand ? scanOver(fake)(cmd) : fake.client.send(cmd)), config: fake.client.config };
+  const entry = createOperatorEntry({ client, commands, tableName: TABLE, now: () => t, logger: { log: (line) => logs.push(line) } });
+  const apps = createApplicationStore({ ...opts, client });
+  const invites = createInviteStore({ ...opts, client });
+  const ctx = (id = "req-1") => ({ awsRequestId: id });
+  return { fake, entry, apps, invites, client, logs, ctx, setTime: (v) => { t = v; } };
+}
+
+const dumpText = (fake) => JSON.stringify(fake.dump());
+
+test("허용되지 않은 동작은 쓰기 없이 거부한다", async () => {
+  const s = setup();
+  const before = dumpText(s.fake);
+  const r = await s.entry.handle({ action: "drop-table" }, s.ctx());
+  assert.deepEqual(r, { ok: false, reason: "unknown_action" });
+  assert.equal(dumpText(s.fake), before);
+  assert.deepEqual(OPERATOR_ACTIONS, ["list", "approve", "reject", "reissue", "delete-request"]);
+});
+
+test("payload의 isOwner·role·accountId는 인증 근거로 쓰지 않는다(무시한다)", async () => {
+  const s = setup();
+  await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
+  // 플래그가 false여도, 같은 동작이 같은 결과를 낸다. 인증은 IAM 도달 자체다.
+  const r = await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-entry", isOwner: false, role: "viewer", accountId: "acct-x" }, s.ctx());
+  assert.equal(r.ok, true);
+  assert.equal(r.status, "approved");
+});
+
+test("승인은 같은 결정이 다시 와도 멱등이고, 반대 결정은 already_decided로 거부한다", async () => {
+  const s = setup();
+  await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
+  const first = await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-entry" }, s.ctx());
+  const again = await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-entry" }, s.ctx());
+  const flip = await s.entry.handle({ action: "reject", email: EMAIL, decisionRef: "RPL-464-entry" }, s.ctx());
+  assert.equal(first.changed, true);
+  assert.equal(again.ok, true);
+  assert.equal(again.changed, false);
+  assert.equal(flip.ok, false);
+  assert.equal(flip.reason, "already_decided");
+  assert.equal(flip.status, "approved");
+});
+
+test("없는 신청에 대한 승인·거절은 not_found이고 쓰지 않는다", async () => {
+  const s = setup();
+  const r = await s.entry.handle({ action: "approve", email: "nobody@example.com", decisionRef: "RPL-464-x" }, s.ctx());
+  assert.deepEqual(r, { ok: false, reason: "not_found" });
+});
+
+test("결정 근거(decisionRef)가 없으면 invalid_input으로 거부한다", async () => {
+  const s = setup();
+  await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
+  const r = await s.entry.handle({ action: "approve", email: EMAIL }, s.ctx());
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, "invalid_input");
+});
+
+test("목록은 상태로 거르고 개인정보(이메일·이름)를 싣지 않는다", async () => {
+  const s = setup();
+  await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
+  await s.apps.submitApplication({ email: "second@example.com", name: "둘째" });
+  await s.apps.decideApplication({ owner: (await import("../beta/owner-context.mjs")).createOwnerContext({ approvalRef: "RPL-464-list" }), email: EMAIL, decision: "approved", decisionRef: "RPL-464-list" });
+  const all = await s.entry.handle({ action: "list" }, s.ctx());
+  assert.equal(all.ok, true);
+  assert.equal(all.items.length, 2);
+  const pending = await s.entry.handle({ action: "list", status: "pending" }, s.ctx());
+  assert.equal(pending.items.length, 1);
+  assert.equal(JSON.stringify(all).match(PLAIN_EMAIL_RE), null, "목록 응답에 이메일이 없다");
+  assert.equal(JSON.stringify(all).includes("엔트리"), false, "목록 응답에 이름이 없다");
+});
+
+test("재발급은 이전 토큰을 무효로 하고, 새 토큰은 응답으로만 나간다", async () => {
+  const s = setup();
+  await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
+  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-re" }, s.ctx());
+  const issued = await s.invites.issueInvite({ email: EMAIL });
+  const r = await s.entry.handle({ action: "reissue", email: EMAIL }, s.ctx("req-re"));
+  assert.equal(r.ok, true);
+  assert.equal(typeof r.token, "string");
+  assert.notEqual(r.token, issued.token);
+  assert.equal(r.inviteGen, 2);
+  const old = await s.invites.inspectInvite({ token: issued.token });
+  assert.equal(old.ok, false);
+  assert.equal(old.reason, "replaced");
+  assert.equal(s.fake.dump().some((row) => JSON.stringify(row).includes(r.token)), false, "토큰 원문은 저장하지 않는다");
+  assert.equal(hashInviteToken(r.token).length > 0, true);
+});
+
+test("삭제 요청은 신청과 발송 기록을 지우고, 다시 요청하면 deleted false로 멱등이다", async () => {
+  const s = setup();
+  await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
+  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-del" }, s.ctx());
+  await s.invites.issueInvite({ email: EMAIL });
+  const first = await s.entry.handle({ action: "delete-request", email: EMAIL }, s.ctx());
+  assert.deepEqual(first, { ok: true, deleted: true });
+  assert.equal(s.fake.dump().filter((r) => r.table === TABLE && String(r.item.pk ?? "").startsWith("BetaApplication#")).length, 0);
+  const second = await s.entry.handle({ action: "delete-request", email: EMAIL }, s.ctx());
+  assert.deepEqual(second, { ok: true, deleted: false, reason: "not_found" });
+});
+
+test("감사 로그에는 요청 ID와 동작·결과만 있고 이메일·토큰·이름이 없다", async () => {
+  const s = setup();
+  await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
+  const r = await s.entry.handle({ action: "reissue", email: EMAIL }, s.ctx("req-log"));
+  const text = s.logs.join("\n");
+  assert.ok(s.logs.length >= 1);
+  assert.match(text, /req-log/);
+  assert.equal(PLAIN_EMAIL_RE.test(text), false, "로그에 이메일이 없다");
+  assert.equal(text.includes("엔트리"), false, "로그에 이름이 없다");
+  if (r.token) assert.equal(text.includes(r.token), false, "로그에 토큰 원문이 없다");
+});
+
+test("요청 ID가 없어도 unknown으로 기록하고 동작한다", async () => {
+  const s = setup();
+  const r = await s.entry.handle({ action: "list" }, {});
+  assert.equal(r.ok, true);
+  assert.match(s.logs.join("\n"), /"requestId":"unknown"/);
+});
+
+// --- 경계 정적 시험 ---
+
+const betaDir = join(dirname(fileURLToPath(import.meta.url)), "..", "beta");
+const read = (name) => readFileSync(join(betaDir, name), "utf8");
+const importsOf = (src) => [...src.matchAll(/^\s*import[\s\S]*?from\s+["']([^"']+)["']/gm)].map((m) => m[1]);
+const PUBLIC_PATH = ["application-store.mjs", "invite-store.mjs", "signup-store.mjs", "public-response.mjs", "signup-gate.mjs", "http-handlers.mjs", "common.mjs", "invite-token.mjs"];
+
+test("공개 경로 모듈은 운영자 진입점(operator-entry)을 import하지 않는다", () => {
+  for (const name of PUBLIC_PATH) {
+    const bad = importsOf(read(name)).filter((p) => /operator/.test(p));
+    assert.deepEqual(bad, [], `${name}이 운영자 모듈을 import한다`);
+  }
+});
+
+test("createOwnerContext는 운영 코드에서 operator-entry.mjs만 부른다(정의 파일 제외)", () => {
+  const files = readdirSync(betaDir).filter((n) => n.endsWith(".mjs") && n !== "owner-context.mjs");
+  const callers = files.filter((n) => /createOwnerContext\s*\(/.test(read(n)));
+  assert.deepEqual(callers, ["operator-entry.mjs"]);
+});
+
+test("operator-entry.mjs에는 HTTP 경로나 공개 핸들러 import가 없다", () => {
+  const imports = importsOf(read("operator-entry.mjs"));
+  assert.equal(imports.some((p) => /http|function-url|api-gateway/.test(p)), false);
+});
