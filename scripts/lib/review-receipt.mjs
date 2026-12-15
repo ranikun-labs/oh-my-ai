@@ -97,6 +97,15 @@ const REPO_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 export const BASE_REF = "origin/dev";
 // RPL-366 M01 후속: 조회는 완전한 이름으로 한다. 축약 이름(origin/dev)은 동명 태그가 있으면 태그가 먼저 잡힌다.
 export const BASE_REF_FULL = "refs/remotes/origin/dev";
+// 정확한 ref 의 SHA(없으면 null). show-ref --verify 는 축약·DWIM 해석을 하지 않는다(태그 이름으로 대체되지 않는다).
+export function exactRefSha(cwd, ref) {
+  try {
+    const sha = execFileSync("git", ["-C", cwd, "show-ref", "--verify", "--hash", ref], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
+    return /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sha) ? sha : null;
+  } catch {
+    return null;
+  }
+}
 
 // integration_branches 형식: { "default": ["dev"], "repos": { "owner/repo": ["master"] } }. 실패하면 { error }.
 function parseIntegrationBranches(value) {
@@ -152,7 +161,10 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
       const dir = path.dirname(policyPath);
       const top = execFileSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
       const rel = path.relative(top, policyPath).split(path.sep).join("/");
-      text = execFileSync("git", ["-C", top, "show", `${BASE_REF_FULL}:${rel}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS });
+      // RPL-366 R1: 정확한 원격 추적 ref 의 SHA 를 먼저 얻고 그 SHA 로 읽는다. 없으면 거부(fail-closed).
+      const baseSha = exactRefSha(top, BASE_REF_FULL);
+      if (!baseSha) throw new Error(`${BASE_REF_FULL} 이 없습니다`);
+      text = execFileSync("git", ["-C", top, "show", `${baseSha}:${rel}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS });
     } else {
       text = fs.readFileSync(policyPath, "utf8");
     }
@@ -752,7 +764,10 @@ export function ownerReferencesSummary(r) {
 export function externalChangedPaths(cwd, base, head) {
   if (typeof base !== "string" || !BRANCH_NAME_RE.test(base) || !SHA_RE.test(head ?? "")) return null;
   try {
-    const mb = execFileSync("git", ["merge-base", `refs/remotes/origin/${base}`, head], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
+    // RPL-366 R1: 정확한 원격 추적 ref 의 SHA 로 merge-base 를 구한다. ref 가 없으면 null(거부).
+    const baseSha = exactRefSha(cwd, `refs/remotes/origin/${base}`);
+    if (!baseSha) return null;
+    const mb = execFileSync("git", ["merge-base", baseSha, head], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
     return changedPathsBetween(cwd, mb, head);
   } catch {
     return null;
