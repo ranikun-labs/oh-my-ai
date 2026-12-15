@@ -323,4 +323,3 @@ describe("O472-M01 · 최초 인가 요청에 묶인 동의로만 Grant를 만�
     assert.equal((await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID })).grantIds?.size, 1);
   });
 });
-
