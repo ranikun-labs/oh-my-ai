@@ -169,7 +169,7 @@ describe("Beta 모드 (OH_MY_AI_BETA_MODE, 기본 off)", () => {
     assert.deepEqual(names({}), ALL);
   });
 
-  test("플래그가 1 또는 true이면 knowledge_resolve만 남는다", () => {
+  test("플래그가 1 또는 true이면 허용 목록(knowledge_resolve와 하네스 도구 3개)만 남는다", () => {
     for (const v of ["1", "true"]) {
       assert.deepEqual(names({ OH_MY_AI_BETA_MODE: v }), BETA_NAMES, `값 ${v}`);
     }

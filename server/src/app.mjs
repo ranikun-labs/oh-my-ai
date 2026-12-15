@@ -116,7 +116,7 @@ export function buildTools({
       validateOutput: harnessCheckOutputErrors,
     },
   ];
-  // 베타 모드면 knowledge_resolve만 남긴다. 목록에서 빠진 도구는 tools/call에서도 "알 수 없는 도구"가 된다.
+  // 베타 모드면 BETA_TOOL_NAMES(knowledge_resolve와 하네스 도구 3개)만 남긴다. 목록에서 빠진 도구는 tools/call에서도 "알 수 없는 도구"가 된다.
   if (isBetaMode(env)) return all.filter(tool => BETA_TOOL_NAMES.has(tool.name));
   return all;
 }
