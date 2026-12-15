@@ -133,7 +133,7 @@ function decodeBody(event) {
  * @param {number} [options.deadlineMs]
  */
 export function createOAuthLambdaHandler(options) {
-  const { service, issuer, resourceId, interactionHandler, disconnectConsume, deadlineMs = RESPONSE_DEADLINE_MS } = options ?? {};
+  const { service, issuer, resourceId, interactionHandler, disconnectConsume, interactionPrefix = INTERACTION_PREFIX, deadlineMs = RESPONSE_DEADLINE_MS } = options ?? {};
   if (!service || typeof service.callback !== "function") throw new Error("OAuth 서비스 객체가 없다");
   if (typeof issuer !== "string" || issuer === "") throw new Error("issuer가 없다");
   if (typeof resourceId !== "string" || resourceId === "") throw new Error("resourceId가 없다");
@@ -198,13 +198,20 @@ export function createOAuthLambdaHandler(options) {
       }
     }
 
-    if (path === INTERACTION_PREFIX || path.startsWith(`${INTERACTION_PREFIX}/`)) {
+    if (path === interactionPrefix || path.startsWith(`${interactionPrefix}/`)) {
       if (typeof interactionHandler !== "function") {
         return jsonResult(503, { error: "LoginUnavailable", error_description: "로그인 연결이 아직 없다." });
       }
       try {
         // invokeNode: provider(interactionDetails·interactionFinished)를 Node req·res로 호출하는 주입점. 쿠키·헤더는 이 요청의 것을 쓴다.
-        const invokeNode = (fn) => invokeCallback((req, res) => fn(req, res), { method, url: `${path}${query}`, headers, bodyBuffer, sourceIp });
+        // 반환 값이 있는 호출(interactionDetails)은 fn의 결과를 value로 돌려주고 응답을 직접 끝낸다. 응답을 쓰는 호출(interactionFinished)은 그 응답을 그대로 돌려준다.
+        const invokeNode = (fn) => {
+          let value;
+          return invokeCallback(async (req, res) => {
+            value = await fn(req, res);
+            if (!res.finished) res.end();
+          }, { method, url: `${path}${query}`, headers, bodyBuffer, sourceIp }).then((r) => ({ ...r, value }));
+        };
         const r = await withDeadline(
           Promise.resolve(interactionHandler({ method, path, query, headers, body: bodyBuffer, sourceIp, invokeNode })),
           deadlineMs,

@@ -48,7 +48,9 @@ export const DEFAULT_SCOPE = "mcp:read";
  * 동의 기록이 없으면(조건 실패) 실패다. 어떤 실패든 던진다. 호출자(adapter upsert)가 grant 쓰기를 막는다.
  * 새 인덱스를 쓰지 않는다. 기존 동의 테이블의 항목만 바꾼다.
  */
-export function createGrantBacklink({ client, commands, tableName }) {
+// 조건(원자적, 발급 직전 판정): 기록이 있고, consentedAt이 재사용 상한(8시간) 안이며, 해제 마커가 동의보다 이르다.
+// 조건을 통과하지 못하면 grant를 만들지 않는다. 해제 뒤에 들어온 발급이 목록에서 빠지는 일을 막는다.
+export function createGrantBacklink({ client, commands, tableName, now = () => Math.floor(Date.now() / 1000) }) {
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   if (typeof tableName !== "string" || tableName === "") throw new Error("동의 테이블 이름이 없다");
   return async function grantBacklink({ accountId, clientId, grantId }) {
@@ -59,9 +61,9 @@ export function createGrantBacklink({ client, commands, tableName }) {
         TableName: tableName,
         Key: { pk },
         UpdateExpression: "ADD #gs :g",
-        ConditionExpression: "attribute_exists(#pk)",
-        ExpressionAttributeNames: { "#gs": "grantIds", "#pk": "pk" },
-        ExpressionAttributeValues: { ":g": new Set([grantId]) },
+        ConditionExpression: "attribute_exists(#pk) AND attribute_exists(#ca) AND #ca > :lower AND (attribute_not_exists(#dc) OR #dc < #ca)",
+        ExpressionAttributeNames: { "#gs": "grantIds", "#pk": "pk", "#ca": "consentedAt", "#dc": "disconnectedAt" },
+        ExpressionAttributeValues: { ":g": new Set([grantId]), ":lower": now() - CONSENT_REUSE_WINDOW_SECONDS },
       }));
     } catch (err) {
       if (err?.name === "ConditionalCheckFailedException") throw new Error("동의 기록이 없어 grant를 연결할 수 없다");

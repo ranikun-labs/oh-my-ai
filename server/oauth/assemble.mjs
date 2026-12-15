@@ -19,6 +19,12 @@ import { createDynamoAdapterFactory, createDynamoReadStore, pkFor } from "./dyna
 import { CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider-config.mjs";
 import { createDisconnectService, createFamilyRevoke } from "./disconnect.mjs";
 import { createLoginInteractionHandler } from "./identity-bridge.mjs";
+import { createConsentHandler } from "./consent-flow.mjs";
+
+// 선택 설정(없어도 조립은 된다). 없으면 동의 경로가 꺼져 승인을 받을 수 없다(fail-closed).
+export const OAUTH_OPTIONAL_ENV_NAMES = Object.freeze({ consentPath: "OAUTH_CONSENT_PATH", reconsentUrl: "OAUTH_RECONSENT_URL" });
+
+const pathOrNull = (raw) => (typeof raw === "string" && raw.startsWith("/") && raw.length > 1 && !raw.endsWith("/") && !/[?#]|\.\./.test(raw) ? raw : null);
 
 export const OAUTH_ENV_NAMES = Object.freeze({
   issuer: "OAUTH_ISSUER",
@@ -64,7 +70,9 @@ export function readOAuthEnv(env) {
   if ([issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys].some((v) => v === null)) {
     return null;
   }
-  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys };
+  const consentPath = pathOrNull(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.consentPath));
+  const reconsentUrl = httpsUrl(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl));
+  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, consentPath, reconsentUrl };
 }
 
 function unavailableHandler() {
@@ -94,7 +102,7 @@ export async function assembleOAuthLambda(env, deps) {
     const readStore = createDynamoReadStore({ client, commands, tableName: cfg.tokenTable, accountStatusTable: cfg.accountStatusTable });
     const consentStore = createConsentStore({ client, commands, tableName: cfg.consentTable, now, syncState: deps.syncState });
     // Grant 발급 백링크: 동의 기록의 grantIds에 grantId를 조건부로 추가한다. 실패하면 발급을 막는다(fail-closed).
-    const grantBacklink = createGrantBacklink({ client, commands, tableName: cfg.consentTable });
+    const grantBacklink = createGrantBacklink({ client, commands, tableName: cfg.consentTable, now });
     const clients = [{
       client_id: cfg.clientId,
       redirect_uris: [CLAUDE_CALLBACK_URI],
@@ -120,6 +128,7 @@ export async function assembleOAuthLambda(env, deps) {
       dynamo: { client, commands, tableName: cfg.tokenTable, accountStatusTable: cfg.accountStatusTable },
       consent,
       grantBacklink,
+      interactionBase: cfg.consentPath ?? undefined,
       now,
     });
     // 연결 해제 소비: 핸드오프 소비자(identity-bridge)가 주입된 경우에만 연결한다. 없으면 /disconnect/consume은 503이다.
@@ -146,11 +155,12 @@ export async function assembleOAuthLambda(env, deps) {
       : undefined;
     // 로그인 완료: login_bridge 소비자와 경로·nonce 파라미터 설정이 모두 있을 때만 연결한다. 없으면 interaction 경로는 503이다.
     // 완료는 provider.interactionFinished를 Node req·res로 호출해 303 응답(세션 쿠키 포함)을 받는다.
-    const interactionHandler = deps.interactionHandler ?? (deps.loginBridge && deps.loginCallbackPath && deps.loginNonceParam
+    const loginHandler = deps.loginBridge && deps.loginCallbackPath && deps.loginNonceParam
       ? createLoginInteractionHandler({
         consumer: deps.loginBridge,
         callbackPath: deps.loginCallbackPath,
         nonceParam: deps.loginNonceParam,
+        readCallback: deps.loginReadCallback,
         finishInteraction: ({ accountId, invokeNode }) => {
           if (typeof invokeNode !== "function") throw new Error("invokeNode가 없다");
           return invokeNode((req, res) => service.provider.interactionFinished(
@@ -158,8 +168,22 @@ export async function assembleOAuthLambda(env, deps) {
           )).then((r) => ({ statusCode: r.statusCode, headers: r.headers, cookies: r.cookies, body: "" }));
         },
       })
-      : undefined);
-    const handler = createOAuthLambdaHandler({ service, issuer: cfg.issuer, resourceId: cfg.resourceId, interactionHandler, disconnectConsume });
+      : undefined;
+    // 동의 경로: 설정(OAUTH_CONSENT_PATH)이 있을 때만 만든다. 없으면 동의 화면과 승인 POST는 모두 거부된다.
+    const consentHandler = cfg.consentPath
+      ? createConsentHandler({
+        provider: service.provider, base: cfg.consentPath, consentStore, accountStatusOf: (id) => readStore.getAccountStatus(id), now, reconsentUrl: cfg.reconsentUrl,
+      })
+      : undefined;
+    const interactionHandler = deps.interactionHandler ?? (async (ctx) => {
+      if (loginHandler && ctx.path === deps.loginCallbackPath) return loginHandler(ctx);
+      if (consentHandler && ctx.path.startsWith(`${cfg.consentPath}/`)) return consentHandler(ctx);
+      return { statusCode: 503, headers: { "content-type": "application/json", "cache-control": "no-store" }, body: JSON.stringify({ error: "LoginUnavailable", error_description: "로그인·동의 연결이 아직 없다." }) };
+    });
+    const handler = createOAuthLambdaHandler({
+      service, issuer: cfg.issuer, resourceId: cfg.resourceId, interactionHandler, disconnectConsume,
+      interactionPrefix: cfg.consentPath ?? "/interaction",
+    });
     return { handler, service, consentStore };
   } catch {
     // 조립 실패(키 누락·형식 오류 등)는 모든 요청을 503으로 닫는다. 원인 문자열은 응답에 넣지 않는다.
