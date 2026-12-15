@@ -78,9 +78,16 @@ export function createOperatorEntry({ client, commands, tableName, identityPort,
         },
       },
     ];
-    if (rec.currentTokenHash !== undefined) items.push({ Delete: { TableName: tableName, Key: { pk: tokenLookupPk(rec.currentTokenHash) } } });
-    if (rec.signupTicketHash !== undefined) items.push({ Delete: { TableName: tableName, Key: { pk: signupTicketPk(rec.signupTicketHash) } } });
-    items.push({ Delete: { TableName: tableName, Key: { pk: sendRecordPk(normalized) } } });
+    // 연결 항목은 같은 신청 포인터(applicationPk)를 가질 때만 지운다. 항목이 없으면 지울 것도 없다(attribute_not_exists).
+    // 이 삭제는 위의 applicationId 조건과 한 트랜잭션이므로, 신청이 바뀌었으면 연결 항목도 함께 남는다.
+    const linkedScope = {
+      ConditionExpression: "attribute_not_exists(#applicationPk) OR #applicationPk = :appPk",
+      ExpressionAttributeNames: { "#applicationPk": "applicationPk" },
+      ExpressionAttributeValues: { ":appPk": pk },
+    };
+    if (rec.currentTokenHash !== undefined) items.push({ Delete: { TableName: tableName, Key: { pk: tokenLookupPk(rec.currentTokenHash) }, ...linkedScope } });
+    if (rec.signupTicketHash !== undefined) items.push({ Delete: { TableName: tableName, Key: { pk: signupTicketPk(rec.signupTicketHash) }, ...linkedScope } });
+    items.push({ Delete: { TableName: tableName, Key: { pk: sendRecordPk(normalized) }, ...linkedScope } });
     const result = await table.transactWrite(items);
     if (result.applied) return { deleted: true };
     // 조건 실패: 아무것도 쓰이지 않았다. 신청이 사라졌는지 다른 신청으로 바뀌었는지 구분해 알린다.
@@ -99,9 +106,11 @@ export function createOperatorEntry({ client, commands, tableName, identityPort,
         const decision = action === "approve" ? APPLICATION_STATUS.APPROVED : APPLICATION_STATUS.REJECTED;
         const r = await apps.decideApplication({ owner, email: event.email, decision, decisionRef: event.decisionRef });
         if (r.reason === "not_found") return { ok: false, reason: "not_found" };
-        if (!r.changed && r.status !== decision) return { ok: false, reason: "already_decided", status: r.status };
-        // 같은 결정의 재요청(changed false, status 같음)은 멱등 성공이다.
-        return { ok: true, changed: r.changed, status: r.status };
+        if (r.changed) return { ok: true, changed: true, status: r.status };
+        // 상태가 다르거나, 상태는 같아도 결정 근거가 다르면 충돌이다(멱등 성공이 아니다). sameDecision은 근거까지 같을 때만 true다.
+        if (r.status !== decision || r.sameDecision !== true) return { ok: false, reason: "already_decided", status: r.status };
+        // 같은 결정·같은 근거의 재요청은 멱등 성공이다.
+        return { ok: true, changed: false, status: r.status };
       }
       case "reissue": {
         const r = await operator.reissueInvite(owner, { email: event.email });
