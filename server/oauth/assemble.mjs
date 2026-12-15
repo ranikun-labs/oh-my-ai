@@ -17,6 +17,7 @@ import { createOAuthLambdaHandler } from "./lambda-entry.mjs";
 import { createConsentStore, isValidConsent } from "./consent-store.mjs";
 import { createDynamoReadStore } from "./dynamo-adapter.mjs";
 import { CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider-config.mjs";
+import { createDisconnectService } from "./disconnect.mjs";
 
 export const OAUTH_ENV_NAMES = Object.freeze({
   issuer: "OAUTH_ISSUER",
@@ -79,6 +80,8 @@ function unavailableHandler() {
  * @param {() => string} deps.syncState 시계 동기화 상태 판독("synced"일 때만 시계를 믿는다)
  * @param {() => number} [deps.now] 현재 시각(초)
  * @param {Function} [deps.interactionHandler] 로그인·동의 연결점(Identity Bridge). 없으면 interaction 경로는 503이다.
+ * @param {object} [deps.disconnectHandoff] createDisconnectHandoffConsumer 결과. 없으면 /disconnect/consume은 503이다.
+ * @param {Function} [deps.familyRevoke] Family 폐기 주입(createFamilyRevoke 결과). 없으면 해제는 항상 incomplete다.
  * @returns {Promise<{handler: Function, service: object|null}>}
  */
 export async function assembleOAuthLambda(env, deps) {
@@ -115,7 +118,18 @@ export async function assembleOAuthLambda(env, deps) {
       consent,
       now,
     });
-    const handler = createOAuthLambdaHandler({ service, issuer: cfg.issuer, resourceId: cfg.resourceId, interactionHandler: deps.interactionHandler });
+    // 연결 해제 소비: 핸드오프 소비자(identity-bridge)가 주입된 경우에만 연결한다. 없으면 /disconnect/consume은 503이다.
+    // familyRevoke는 주입하지 않으면 항상 incomplete다(NOT_RUN: grantId 확정 경로 없음).
+    const disconnectConsume = deps.disconnectHandoff
+      ? createDisconnectService({
+        handoff: deps.disconnectHandoff,
+        consent: consentStore,
+        familyRevoke: deps.familyRevoke,
+        store: { client, commands, tableName: cfg.tokenTable },
+        now,
+      }).consume
+      : undefined;
+    const handler = createOAuthLambdaHandler({ service, issuer: cfg.issuer, resourceId: cfg.resourceId, interactionHandler: deps.interactionHandler, disconnectConsume });
     return { handler, service, consentStore };
   } catch {
     // 조립 실패(키 누락·형식 오류 등)는 모든 요청을 503으로 닫는다. 원인 문자열은 응답에 넣지 않는다.
