@@ -10,7 +10,7 @@
 
 자연어 요청이 하네스 절차(보고, 한국어 작성, 개발 흐름, 사전 점검 등)를 필요로 할 때 Host(예: Claude)가 절차를 고르고 받아 쓰도록 돕는 도구 세 개다. 서버는 판단하거나 실행하지 않고, 공개 요약과 단순 일치 결과만 돌려준다.
 
-- `harness_route`: 입력 `request`(1~2000자), `task_type?`(영문·숫자·`._-`, 64자 이하). `skills/skill-index.json`의 `routing.triggers`·`keywords`·`task_types`를 단순 일치로 보고 후보 최대 3개를 준다. 각 후보는 `name`, `summary`, `why`(일치한 색인 키워드), `risk_level`, `next`를 가진다. `visibility: hidden` 스킬은 제외한다. 요청 원문은 저장·로그·응답 어디에도 남기지 않는다.
+- `harness_route`: 입력 `request`(1~2000자), `task_type?`(영문·숫자·`._-`, 64자 이하). 공개 절차 6개의 `route.keywords`·`task_types`를 단순 일치로 보고 후보 최대 3개를 준다. 후보는 항상 `procedure`(6개 enum 중 하나)와 `callable: true`를 가지며, `harness_procedure`로 바로 받을 수 있는 절차만 추천한다. 연결 절차가 없는 스킬(예: Jira·세션 연결)은 추천하지 않는다. `skills/skill-index.json`에서 `visibility: hidden`인 스킬과 연결된 절차는 제외한다. 요청 원문은 저장·로그·응답 어디에도 남기지 않는다.
 - `harness_procedure`: 입력 `procedure` 하나(`f1_report`, `korean_writing`, `dev_main_flow`, `senior_preflight`, `f4_goal_closure_basic`, `runtime_support`). 출력은 `procedure`, `title`, `when_to_use`, `steps[]`, `checklist[]`, `limits[]`, `source_version`. 내용은 `contracts/harness-procedures.v1.json`의 공개 요약만 쓴다. `runtime_support`는 `capabilities/runtime-capabilities.json`에서 런타임별 지원 상태와 제약만 덧붙이고, 검증 기록·식별 정보(`last_verified_by`, `evidence_refs`, `source` 등)는 주지 않는다. `f4_goal_closure_basic`의 `limits`에는 "서버가 자동 실행하지 않는다, Host에서 사용자가 승인한 범위만 한다"가 명시된다.
 - `harness_check`: 입력 `check`(`f1_structure` | `korean_report`), `text`(1~20000자). 출력 `verdict`(PASS | FAIL), `findings[]`(최대 50개, 각 200자 이하), `advisory_only: true`, `metrics`(한국어 보고만). `f1_structure`는 `scripts/f1-report-advisory.mjs`의 `checkF1Report`, `korean_report`는 `scripts/lib/korean-report-guard.mjs`의 판정을 그대로 쓴다. 처리 시간은 2초 Worker 제한, 동시 실행은 2개까지다(넘으면 대기 없이 거부). 본문은 저장·로그하지 않는다. 단, `findings`의 F1 지적 문장에는 입력의 짧은 조각(200자 이하)이 들어갈 수 있다.
 
@@ -23,7 +23,7 @@
 - F4(목표 연속 실행)는 서버가 실행하지 않는다. `harness_procedure`는 절차 요약만 준다.
 - `harness_route`의 `next`는 항상 `harness_procedure`를 가리키지만, 모든 스킬이 공개 절차 6개 중 하나와 대응하지는 않는다.
 - 매칭은 단순 키워드·의도 일치다. 의미 이해나 순위 학습은 없다.
-- 베타 모드(`OH_MY_AI_BETA_MODE`)에서는 이 도구들이 목록에서 숨겨진다 (기존 베타 정책 그대로).
+- 베타 모드(`OH_MY_AI_BETA_MODE`)에서는 허용 목록(`BETA_TOOL_NAMES`: `knowledge_resolve`와 하네스 도구 3개)만 보인다. `model_policy`와 `tech_hive_check_draft`는 목록에도 호출에도 나오지 않는다. 자연어 4문장 시험은 서버의 키워드 연결만 확인하며, Host가 실제로 고르는지는 증명하지 않는다.
 - 배포 패키지에는 `skills/skill-index.json`, `capabilities/runtime-capabilities.json`, 새 계약 파일과 `scripts/f1-report-advisory.mjs`를 넣었다. 실제 배포는 하지 않았다 (NOT_RUN).
 
 ## 도구: tech_hive_check_draft (Tech Hive 게시 전 검사)
