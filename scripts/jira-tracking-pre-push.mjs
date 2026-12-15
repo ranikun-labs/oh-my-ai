@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { branchNameVerdict, findRplKeys, isCloudSession, resolveGuardContext } from "./lib/jira-tracking-guard.mjs";
+import { branchNameVerdict, findRplKeys, isCloudSession, isEnforcedContext, isRanikunRepoSlug, resolveGuardContext } from "./lib/jira-tracking-guard.mjs";
 
 const ZERO_SHA = /^0+$/u;
 const LOG_CHUNK = 200;
@@ -70,7 +70,8 @@ export function evaluatePrePushLines(lines, { cwd, remoteName, run = git }) {
 
 // RPL-392: the branch-name rule on the refs git really sends. A new remote branch (remote sha all zeros) with a non-matching
 // name is blocked. An update of a branch the remote already has is only warned: an open PR's branch cannot be renamed.
-export function evaluatePrePushBranchNames(lines) {
+// RPL-392: options.strictClaude (Ranikun repository) blocks a new `claude/*` remote branch; an existing one is only warned.
+export function evaluatePrePushBranchNames(lines, options = {}) {
   const blocked = [];
   const warnings = [];
   for (const line of lines) {
@@ -78,7 +79,7 @@ export function evaluatePrePushBranchNames(lines) {
     if (fields.length !== 4) continue; // malformed input is reported by evaluatePrePushLines (fail-closed)
     const [, localSha, remoteRef, remoteSha] = fields;
     if (ZERO_SHA.test(localSha) || localSha === remoteSha || !remoteRef.startsWith("refs/heads/")) continue;
-    const verdict = branchNameVerdict(remoteRef.slice("refs/heads/".length));
+    const verdict = branchNameVerdict(remoteRef.slice("refs/heads/".length), { strictClaude: options.strictClaude === true });
     if (!verdict) continue;
     if (verdict.warn) {
       warnings.push(verdict.warn);
@@ -92,15 +93,17 @@ export function evaluatePrePushBranchNames(lines) {
 }
 
 // Hook entry: returns the exit status and the message for stderr. Opt-in is decided from the repository git runs in.
-// The branch-name rule (RPL-392) also runs in cloud sessions; the RPL key check stays opt-in only (RPL-311).
+// Enforcement (RPL-392): opted-in repositories, plus cloud sessions in Ranikun repositories (no marker there). External repositories skip.
 export function runPrePushCli(argv, stdinText, { cwd = process.cwd(), run = git } = {}) {
   const remoteName = argv[0] ?? "";
+  const cloud = isCloudSession();
   const ctx = resolveGuardContext({ cwd, gitDir: null, workTree: null }, {});
-  if (!ctx.optedIn && !isCloudSession()) return { status: 0, stderr: "" };
+  // RPL-392: enforced = opted in, or a cloud session in a Ranikun repository. External repositories are not checked in cloud.
+  if (!isEnforcedContext(ctx, cloud)) return { status: 0, stderr: "" };
   try {
     const lines = String(stdinText ?? "").split("\n").filter(line => line.trim() !== "");
-    const names = evaluatePrePushBranchNames(lines);
-    const keyBlocked = ctx.optedIn ? evaluatePrePushLines(lines, { cwd, remoteName, run }) : [];
+    const names = evaluatePrePushBranchNames(lines, { strictClaude: isRanikunRepoSlug(ctx.originSlug) });
+    const keyBlocked = evaluatePrePushLines(lines, { cwd, remoteName, run });
     const seen = new Set(names.blocked.map(item => item.ref));
     const blocked = [...names.blocked, ...keyBlocked.filter(item => !seen.has(item.ref))];
     const warnings = names.warnings.map(text => `${text}\n`).join("");
