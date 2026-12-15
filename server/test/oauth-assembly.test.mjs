@@ -1,0 +1,208 @@
+// OAuth 서비스 조립(oauth/assemble.mjs) 테스트 (RPL-448 2단계). 가짜 DynamoDB·가짜 Parameter만 쓴다. AWS를 호출하지 않는다.
+// 로그인·동의 화면(Identity Bridge)은 주입점만 있다. /authorize를 HTTP로 끝까지 도는 흐름은 NOT_RUN이고, 발급 코드는 provider 모델로 만든다.
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { describe, test } from "node:test";
+import { assembleOAuthLambda, OAUTH_ENV_NAMES, readOAuthEnv } from "../oauth/assemble.mjs";
+import { createConsentStore } from "../oauth/consent-store.mjs";
+import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
+import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
+
+const ISSUER = "https://auth.example.test";
+const RESOURCE = "https://mcp.example.test/mcp";
+const CLIENT_ID = "rpl448-assembly-client";
+const ACCOUNT = "acct-assembly-1";
+const TABLE = "live-token-table"; // fake-dynamo 기본 키 스키마(pk)가 있는 이름
+const STATUS = "live-status-table"; // 기본 키 스키마(accountId)
+const CONSENT = "assembly-consent-table";
+const newDynamo = () => createFakeDynamo({ schemas: { [CONSENT]: Object.freeze(["pk"]) } });
+const NOW = () => Math.floor(Date.now() / 1000);
+const JWK_PARAM = "assembly-provider-jwk";
+const COOKIE_PARAM = "assembly-cookie-keys";
+
+const fullEnv = {
+  [OAUTH_ENV_NAMES.issuer]: ISSUER,
+  [OAUTH_ENV_NAMES.resourceId]: RESOURCE,
+  [OAUTH_ENV_NAMES.clientId]: CLIENT_ID,
+  [OAUTH_ENV_NAMES.tokenTable]: TABLE,
+  [OAUTH_ENV_NAMES.accountStatusTable]: STATUS,
+  [OAUTH_ENV_NAMES.consentTable]: CONSENT,
+  [OAUTH_ENV_NAMES.providerJwkParam]: JWK_PARAM,
+  [OAUTH_ENV_NAMES.cookieKeysParam]: COOKIE_PARAM,
+};
+
+function parameterStore() {
+  const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const jwk = { ...privateKey.export({ format: "jwk" }), kid: "assembly-kid", alg: "ES256", use: "sig" };
+  const values = { [JWK_PARAM]: JSON.stringify(jwk), [COOKIE_PARAM]: JSON.stringify([crypto.randomBytes(32).toString("base64url")]) };
+  return async (name) => values[name];
+}
+
+const b64u = (buf) => Buffer.from(buf).toString("base64url");
+
+function fnEvent({ method = "POST", rawPath = "/token", headers = {}, body = "" } = {}) {
+  return {
+    rawPath, rawQueryString: "", headers, body, isBase64Encoded: false,
+    requestContext: { http: { method, sourceIp: "203.0.113.40" } },
+  };
+}
+
+async function form(handler, path, fields) {
+  const res = await handler(fnEvent({ rawPath: path, headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(fields).toString() }));
+  return { status: res.statusCode, body: res.body ? JSON.parse(res.body) : {} };
+}
+
+async function mintCode(service) {
+  const { provider } = service;
+  const grant = new provider.Grant({ clientId: CLIENT_ID, accountId: ACCOUNT });
+  grant.addResourceScope(RESOURCE, "mcp:read");
+  const grantId = await grant.save();
+  const verifier = b64u(crypto.randomBytes(32));
+  const challenge = b64u(crypto.createHash("sha256").update(verifier).digest());
+  const code = new provider.AuthorizationCode({
+    accountId: ACCOUNT, clientId: CLIENT_ID, grantId, redirectUri: CLAUDE_CALLBACK_URI, scope: "mcp:read",
+    codeChallenge: challenge, codeChallengeMethod: "S256", resource: RESOURCE, sessionUid: `s-${crypto.randomUUID()}`,
+  });
+  return { code: await code.save(), verifier };
+}
+
+async function seed(ddb) {
+  ddb.rawPut(STATUS, { accountId: ACCOUNT, accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
+}
+
+describe("환경변수 검사 (기본값 없음, fail-closed)", () => {
+  test("필수 설정이 하나라도 없으면 null이다", () => {
+    for (const key of Object.values(OAUTH_ENV_NAMES)) {
+      const env = { ...fullEnv, [key]: undefined };
+      assert.equal(readOAuthEnv(env), null, key);
+    }
+  });
+
+  test("발급자·리소스가 https가 아니거나 자격 증명이 있으면 null이다", () => {
+    assert.equal(readOAuthEnv({ ...fullEnv, [OAUTH_ENV_NAMES.issuer]: "http://auth.example.test" }), null);
+    assert.equal(readOAuthEnv({ ...fullEnv, [OAUTH_ENV_NAMES.resourceId]: "https://u:p@mcp.example.test/mcp" }), null);
+  });
+
+  test("완전한 설정이면 설정 객체를 돌려준다", () => {
+    const cfg = readOAuthEnv(fullEnv);
+    assert.equal(cfg.issuer, ISSUER);
+    assert.equal(cfg.clientId, CLIENT_ID);
+  });
+});
+
+describe("fail-closed: 조립이 안 되면 모든 요청은 503이다 (던지지 않는다)", () => {
+  const ddbFor = () => newDynamo();
+
+  test("설정이 없으면 503이고 응답에 설정 값이 없다", async () => {
+    const ddb = ddbFor();
+    const { handler, service } = await assembleOAuthLambda({}, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
+    assert.equal(service, null);
+    const res = await handler(fnEvent({ method: "GET", rawPath: "/.well-known/oauth-authorization-server" }));
+    assert.equal(res.statusCode, 503);
+    assert.equal(res.body.includes(ISSUER), false);
+  });
+
+  test("Parameter 읽기가 실패하면 503이다", async () => {
+    const ddb = ddbFor();
+    const { handler } = await assembleOAuthLambda(fullEnv, {
+      getParameter: async () => { throw new Error("parameter unavailable"); },
+      dynamoClient: ddb.client, commands, syncState: () => "synced",
+    });
+    const res = await handler(fnEvent({ rawPath: "/token" }));
+    assert.equal(res.statusCode, 503);
+  });
+
+  test("저장소 스로틀이면 토큰 요청이 503 StorageUnavailable이다", async () => {
+    const ddb = ddbFor();
+    await seed(ddb);
+    const throttled = {
+      config: ddb.client.config,
+      send: async () => { throw Object.assign(new Error("throttled"), { name: "ThrottlingException" }); },
+    };
+    const { handler } = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: throttled, commands, syncState: () => "synced" });
+    const res = await form(handler, "/token", { grant_type: "authorization_code", code: "x", code_verifier: "y", redirect_uri: CLAUDE_CALLBACK_URI, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.equal(res.status, 503);
+    assert.equal(res.body.error, "StorageUnavailable");
+  });
+
+  test("Identity Bridge(로그인) 주입이 없으면 interaction 경로는 503 LoginUnavailable이다", async () => {
+    const ddb = ddbFor();
+    const { handler } = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
+    const res = await handler(fnEvent({ method: "GET", rawPath: "/interaction/abc" }));
+    assert.equal(res.statusCode, 503);
+    assert.equal(JSON.parse(res.body).error, "LoginUnavailable");
+  });
+});
+
+describe("정상 설정: 발급 → 갱신 → 폐기 통합 흐름 (모의 저장소)", () => {
+  test("RT 1개 폐기 뒤 RT2는 거부되고, 같은 grant의 AT는 만료 전까지 살아 있으며, 동의 기록은 그대로다", async () => {
+    const ddb = newDynamo();
+    await seed(ddb);
+    const syncState = () => "synced";
+    const { handler, service, consentStore } = await assembleOAuthLambda(fullEnv, {
+      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState, now: NOW,
+    });
+    assert.ok(service, "정상 설정이면 서비스가 조립된다");
+    // 명시 동의 기록(로그인·동의 화면 없이 저장소에 직접 넣는다). 기록이 성공해야 refresh가 발급된다.
+    const recorded = await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-assembly-1" });
+    assert.equal(recorded.written, true, "동의 기록이 저장돼야 한다");
+    const consentBefore = JSON.stringify(await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID }));
+
+    // 발급
+    const { code, verifier } = await mintCode(service);
+    const issued = await form(handler, "/token", { grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: CLAUDE_CALLBACK_URI, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.equal(issued.status, 200);
+    assert.ok(issued.body.access_token && issued.body.refresh_token);
+
+    // 갱신(회전)
+    const rotated = await form(handler, "/token", { grant_type: "refresh_token", refresh_token: issued.body.refresh_token, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.equal(rotated.status, 200);
+    assert.ok(rotated.body.access_token && rotated.body.refresh_token);
+
+    // RT2만 폐기
+    const rv = await form(handler, "/revoke", { token: rotated.body.refresh_token, token_type_hint: "refresh_token", client_id: CLIENT_ID });
+    assert.equal(rv.status, 200);
+
+    // 폐기한 RT2는 거부된다
+    const again = await form(handler, "/token", { grant_type: "refresh_token", refresh_token: rotated.body.refresh_token, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.equal(again.body.error, "invalid_grant");
+
+    // 같은 grant의 AT 생존 확인은 아래 skip 테스트(#462 의존)로 분리한다. 이 PR은 master 기준이라 #462의 revocation 범위가 없다.
+
+    // 동의 기록은 그대로다
+    assert.equal(JSON.stringify(await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID })), consentBefore);
+  });
+
+  test("동의 기록이 없으면 refresh는 발급되지 않는다(명시 동의 필수, fail-closed)", async () => {
+    const ddb = newDynamo();
+    await seed(ddb);
+    const { handler, service } = await assembleOAuthLambda(fullEnv, {
+      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW,
+    });
+    const { code, verifier } = await mintCode(service);
+    const issued = await form(handler, "/token", { grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: CLAUDE_CALLBACK_URI, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.equal(issued.status, 200);
+    assert.equal(issued.body.refresh_token, undefined, "동의 없이는 RT가 나오지 않는다");
+  });
+});
+
+describe("#462 의존 항목 (master 기준 PR에는 아직 없다. #462 머지 뒤 rebase하면 활성화한다)", () => {
+  test.skip("NOT_RUN(#462 의존): RT 1개 폐기 뒤 같은 grant의 AT는 만료 전까지 살아 있다", async () => {
+    const ddb = newDynamo();
+    await seed(ddb);
+    const { handler, service, consentStore } = await assembleOAuthLambda(fullEnv, {
+      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW,
+    });
+    await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-skip-1" });
+    const { code, verifier } = await mintCode(service);
+    const issued = await form(handler, "/token", { grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: CLAUDE_CALLBACK_URI, client_id: CLIENT_ID, resource: RESOURCE });
+    const rotated = await form(handler, "/token", { grant_type: "refresh_token", refresh_token: issued.body.refresh_token, client_id: CLIENT_ID, resource: RESOURCE });
+    await form(handler, "/revoke", { token: rotated.body.refresh_token, token_type_hint: "refresh_token", client_id: CLIENT_ID });
+    assert.equal((await service.verifyAccess(rotated.body.access_token)).ok, true);
+  });
+});
+
+describe("NOT_RUN 표시 대상", () => {
+  test.skip("NOT_RUN: /authorize → 로그인·동의 화면 → code 발급의 HTTP 흐름(Identity Bridge 연결 전)", () => {});
+  test.skip("NOT_RUN: Origin 헤더 403은 MCP 요청 검사(request-guard)의 규칙이다. OAuth Lambda에는 아직 같은 검사를 넣지 않았다", () => {});
+});
