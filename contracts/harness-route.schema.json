@@ -8,33 +8,99 @@
   "input": {
     "type": "object",
     "additionalProperties": false,
-    "required": ["request"],
+    "required": [
+      "request"
+    ],
     "properties": {
-      "request": { "type": "string", "minLength": 1, "maxLength": 2000 },
-      "task_type": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$" }
+      "request": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2000
+      },
+      "task_type": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[A-Za-z0-9._-]+$"
+      }
     }
   },
   "output": {
     "type": "object",
-    "required": ["schema_version", "tool_schema_version", "candidates"],
+    "required": [
+      "schema_version",
+      "tool_schema_version",
+      "candidates"
+    ],
     "properties": {
-      "schema_version": { "const": 1 },
-      "tool_schema_version": { "const": 1 },
+      "schema_version": {
+        "const": 1
+      },
+      "tool_schema_version": {
+        "const": 1
+      },
       "candidates": {
         "type": "array",
         "items": {
           "type": "object",
-          "required": ["name", "summary", "why", "risk_level", "next"],
+          "required": [
+            "name",
+            "procedure",
+            "summary",
+            "why",
+            "risk_level",
+            "callable",
+            "next"
+          ],
           "properties": {
-            "name": { "type": "string", "minLength": 1, "maxLength": 80 },
-            "summary": { "type": "string", "maxLength": 400 },
-            "why": { "type": "string", "maxLength": 300 },
-            "risk_level": { "type": "string", "enum": ["low", "medium", "high"] },
-            "next": { "type": "string" }
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            "summary": {
+              "type": "string",
+              "maxLength": 400
+            },
+            "why": {
+              "type": "string",
+              "maxLength": 300
+            },
+            "risk_level": {
+              "type": "string",
+              "enum": [
+                "low",
+                "medium",
+                "high"
+              ]
+            },
+            "next": {
+              "type": "string"
+            },
+            "procedure": {
+              "type": "string",
+              "enum": [
+                "f1_report",
+                "korean_writing",
+                "dev_main_flow",
+                "senior_preflight",
+                "f4_goal_closure_basic",
+                "runtime_support"
+              ]
+            },
+            "callable": {
+              "const": true
+            }
           }
         }
       },
-      "note": { "type": ["string", "null"], "maxLength": 300 }
+      "note": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "maxLength": 300
+      }
     }
   }
 }
