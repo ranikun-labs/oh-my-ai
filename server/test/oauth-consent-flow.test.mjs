@@ -1,0 +1,269 @@
+// 동의 단계 통합 테스트 (RPL-448 2단계, Owner 최종 결정). 실제 oidc-provider 인스턴스를 조립 경로로 돌린다.
+// 가짜 DynamoDB·가짜 Parameter만 쓴다. AWS와 Identity를 호출하지 않는다.
+// 동의 기록은 Identity가 쓴다고 가정하고 테스트가 consentStore로 직접 넣는다(Identity 화면은 이 저장소 범위 밖이다).
+// 고정 사실: code는 로그인 성공 + 유효한 동의 기록(계정 ACTIVE·GRANTED, 8시간 이내, 해제 안 됨, 요청 scope·resource 포함)이 모두 있어야 나온다.
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { describe, test } from "node:test";
+import { assembleOAuthLambda, OAUTH_ENV_NAMES, OAUTH_OPTIONAL_ENV_NAMES } from "../oauth/assemble.mjs";
+import { createLoginBridgeConsumer, LOGIN_BRIDGE_PURPOSE } from "../oauth/identity-bridge.mjs";
+import { sha256Hex } from "../oauth/dynamo-adapter.mjs";
+import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
+import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
+
+const ISSUER = "https://auth.example.test";
+const RESOURCE = "https://mcp.example.test/mcp";
+const OTHER_RESOURCE = "https://other.example.test/mcp";
+const CLIENT_ID = "rpl448-consent-client";
+const ACCOUNT = "acct-consent-1";
+const TABLE = "live-token-table";
+const STATUS = "live-status-table";
+const CONSENT = "consent-flow-consent-table";
+const HANDOFF = "consent-flow-handoff-table";
+const JWK_PARAM = "consent-flow-jwk";
+const COOKIE_PARAM = "consent-flow-cookie-keys";
+const BASE = "/oauth-consent";
+const LOGIN_CB = `${BASE}/login-callback`;
+const RECONSENT = "https://identity.example.test/consent";
+const NONCE = "test-only-login-nonce-0123456789abcdef";
+const BINDING = "test-only-binding-hash";
+const HOUR = 3600;
+const now = () => Math.floor(Date.now() / 1000);
+
+const fullEnv = {
+  [OAUTH_ENV_NAMES.issuer]: ISSUER,
+  [OAUTH_ENV_NAMES.resourceId]: RESOURCE,
+  [OAUTH_ENV_NAMES.clientId]: CLIENT_ID,
+  [OAUTH_ENV_NAMES.tokenTable]: TABLE,
+  [OAUTH_ENV_NAMES.accountStatusTable]: STATUS,
+  [OAUTH_ENV_NAMES.consentTable]: CONSENT,
+  [OAUTH_ENV_NAMES.providerJwkParam]: JWK_PARAM,
+  [OAUTH_ENV_NAMES.cookieKeysParam]: COOKIE_PARAM,
+  [OAUTH_OPTIONAL_ENV_NAMES.consentPath]: BASE,
+};
+
+function parameterStore() {
+  const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const jwk = { ...privateKey.export({ format: "jwk" }), kid: "consent-kid", alg: "ES256", use: "sig" };
+  const values = { [JWK_PARAM]: JSON.stringify(jwk), [COOKIE_PARAM]: JSON.stringify([crypto.randomBytes(32).toString("base64url")]) };
+  return async (name) => values[name];
+}
+
+const b64u = (buf) => Buffer.from(buf).toString("base64url");
+
+/** 저장소와 조립 핸들러. 로그인 핸드오프 1건과 ACTIVE 계정을 넣는다. extraEnv로 재동의 경로 등을 더한다. */
+async function setup({ extraEnv = {}, status = { accountId: ACCOUNT, accountStatus: "ACTIVE", devAiAccess: "GRANTED" } } = {}) {
+  const ddb = createFakeDynamo({ schemas: { [CONSENT]: Object.freeze(["pk"]), [HANDOFF]: Object.freeze(["nonceHash"]) } });
+  ddb.rawPut(STATUS, status);
+  ddb.rawPut(HANDOFF, {
+    nonceHash: sha256Hex(NONCE), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: BINDING,
+    createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
+  });
+  const loginBridge = createLoginBridgeConsumer({
+    client: ddb.client, commands, tableName: HANDOFF, now, accountStatusOf: async () => status,
+  });
+  const { handler, consentStore, service } = await assembleOAuthLambda({ ...fullEnv, ...extraEnv }, {
+    getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now,
+    loginBridge, loginCallbackPath: LOGIN_CB, loginNonceParam: "bridge",
+    loginReadCallback: () => ({ bindingHash: BINDING, clientId: CLIENT_ID }),
+  });
+  return { ddb, handler, consentStore, service };
+}
+
+function parseJson(text) { try { return text ? JSON.parse(text) : {}; } catch { return {}; } }
+
+/** 쿠키 주머니가 있는 간단한 클라이언트. Set-Cookie를 모아 다음 요청에 실어 보낸다. */
+function client(handler) {
+  const jar = new Map();
+  const absorb = (res) => {
+    for (const c of res.cookies ?? []) {
+      const pair = c.split(";")[0];
+      const i = pair.indexOf("=");
+      if (i > 0) jar.set(pair.slice(0, i), pair.slice(i + 1));
+    }
+  };
+  const call = async (method, path, { query = "", body = "", headers = {}, cookies = true } = {}) => {
+    const res = await handler({
+      rawPath: path, rawQueryString: query, headers, body, isBase64Encoded: false,
+      cookies: cookies ? [...jar].map(([k, v]) => `${k}=${v}`) : [],
+      requestContext: { http: { method, sourceIp: "203.0.113.40" } },
+    });
+    absorb(res);
+    return { status: res.statusCode, location: res.headers?.location ?? "", body: parseJson(res.body) };
+  };
+  return { call };
+}
+
+const pathOf = (loc) => { const u = new URL(loc, ISSUER); return `${u.pathname}${u.search}`; };
+const uidOf = (loc) => new URL(loc, ISSUER).pathname.split("/").pop();
+const codeOf = (loc) => { try { return new URL(loc).searchParams.get("code"); } catch { return null; } };
+const authQuery = (state, resource = RESOURCE) => new URLSearchParams({
+  client_id: CLIENT_ID, response_type: "code", redirect_uri: CLAUDE_CALLBACK_URI, scope: "mcp:read",
+  resource, code_challenge: b64u(crypto.createHash("sha256").update(`v-${state}`).digest()), code_challenge_method: "S256", state,
+}).toString();
+
+/** 로그인 핸드오프(nonce)를 하나 더 넣는다. 한 번 쓴 nonce는 다시 쓸 수 없다. */
+function seedHandoff(ddb, nonce) {
+  ddb.rawPut(HANDOFF, {
+    nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: BINDING,
+    createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
+  });
+}
+
+/** /authorize → 로그인 콜백 → 재개까지 해서 동의 프롬프트에 도달한다. */
+async function reachConsent(c, state = "s-1", resource = RESOURCE, nonce = NONCE) {
+  const started = await c.call("GET", "/authorize", { query: authQuery(state, resource) });
+  assert.equal(started.status, 303);
+  const uid = uidOf(started.location);
+  const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${nonce}&uid=${uid}` });
+  assert.equal(login.status, 303, "로그인 완료는 재개로 보낸다");
+  const resumed = await c.call("GET", pathOf(login.location));
+  // 동의 프롬프트는 새 상호작용 uid를 쓴다. 이후 단계는 이 uid로 진행한다.
+  assert.ok(resumed.location.startsWith(`${BASE}/`), "로그인 뒤 동의 프롬프트로 간다");
+  return uidOf(resumed.location);
+}
+
+/** 동의 단계를 처리하고 재개해서 code를 얻는다(없으면 null). */
+async function finishConsent(c, uid) {
+  const step = await c.call("GET", `${BASE}/${uid}`);
+  if (step.status !== 303) return { code: null, location: "", step };
+  const back = await c.call("GET", pathOf(step.location));
+  return { code: codeOf(back.location), location: back.location, step };
+}
+
+/** Identity가 명시 동의를 받아 기록한 상태를 흉내 낸다. consentedAt은 기본적으로 지금이다. */
+async function recordIdentityConsent(consentStore, overrides = {}) {
+  const r = await consentStore.record({
+    accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read",
+    consentedAt: now(), consentRef: "ref-identity-1", ...overrides,
+  });
+  assert.equal(r.written, true, "테스트용 동의 기록이 저장돼야 한다");
+}
+
+describe("동의 단계: 로그인 + 유효한 기존 동의가 있어야만 code가 나온다 (실제 provider)", () => {
+  test("로그인 + 기존 동의 반영 → code가 나오고, 발급한 grant가 동의 기록에 백링크된다", async () => {
+    const { handler, consentStore } = await setup();
+    await recordIdentityConsent(consentStore);
+    const c = client(handler);
+    const uid = await reachConsent(c);
+    const { code, location } = await finishConsent(c, uid);
+    assert.ok(code, "로그인과 유효한 동의가 있으면 code가 나온다");
+    assert.ok(location.startsWith(CLAUDE_CALLBACK_URI));
+    const rec = await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID });
+    assert.equal(rec.grantIds?.size, 1, "grant가 동의 기록에 연결된다");
+  });
+
+  test("동의 기록이 없으면 재동의다. 재동의 경로가 없으면 access_denied로 끝나고 code는 없다", async () => {
+    const { handler } = await setup();
+    const c = client(handler);
+    const uid = await reachConsent(c);
+    const { code, location } = await finishConsent(c, uid);
+    assert.equal(code, null);
+    assert.equal(new URL(location).searchParams.get("error"), "access_denied");
+  });
+
+  test("재동의 경로가 설정돼 있으면 동의 기록이 없을 때 그리로 보내고 code는 없다", async () => {
+    const { handler } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
+    const c = client(handler);
+    const uid = await reachConsent(c);
+    const step = await c.call("GET", `${BASE}/${uid}`);
+    assert.equal(step.status, 303);
+    assert.equal(step.location, RECONSENT);
+  });
+
+  test("새 권한(요청 resource가 동의 범위 밖)이면 재동의다. code는 없다", async () => {
+    const { handler, consentStore } = await setup();
+    await recordIdentityConsent(consentStore, { resource: OTHER_RESOURCE });
+    const c = client(handler);
+    const uid = await reachConsent(c);
+    const { code } = await finishConsent(c, uid);
+    assert.equal(code, null);
+  });
+
+  test("동의가 8시간을 넘기면 재동의다. code는 없다", async () => {
+    const { ddb, handler } = await setup();
+    ddb.rawPut(CONSENT, {
+      pk: `Consent#${ACCOUNT}#${CLIENT_ID}`, accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE,
+      scope: "mcp:read", consentRef: "ref-old", consentedAt: now() - 8 * HOUR - 120, ttl: now() + 90 * 24 * HOUR,
+    });
+    const c = client(handler);
+    const uid = await reachConsent(c);
+    const { code } = await finishConsent(c, uid);
+    assert.equal(code, null);
+  });
+
+  test("폐기(연결 해제) 뒤 재연결 전에는 재동의다. 새 동의 뒤에는 code가 나온다", async () => {
+    const { ddb, handler, consentStore } = await setup();
+    await recordIdentityConsent(consentStore, { consentedAt: now() - 60 });
+    await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectedAt: now() });
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-disc-1");
+    assert.equal((await finishConsent(c, uid)).code, null, "해제 뒤 옛 동의로는 code가 없다");
+
+    // Identity가 재연결 동의를 새로 기록한다(해제 마커보다 뒤)
+    await recordIdentityConsent(consentStore, { consentedAt: now() + 30, consentRef: "ref-reconnect-1" });
+    const NONCE2 = "test-only-login-nonce-2-0123456789abcdef";
+    seedHandoff(ddb, NONCE2);
+    const c2 = client(handler);
+    const uid2 = await reachConsent(c2, "s-disc-2", RESOURCE, NONCE2);
+    assert.ok((await finishConsent(c2, uid2)).code, "재연결 동의 뒤에는 code가 나온다");
+  });
+
+  test("uid 불일치: 다른 uid의 동의 단계 요청은 403이고 code가 없다", async () => {
+    const { handler, consentStore } = await setup();
+    await recordIdentityConsent(consentStore);
+    const c = client(handler);
+    const uid = await reachConsent(c);
+    const other = await c.call("GET", `${BASE}/other-uid-0000`);
+    assert.equal(other.status, 403);
+    const { code } = await finishConsent(c, uid);
+    assert.ok(code, "올바른 uid로 진행하면 code는 나온다(같은 흐름에서 잘못된 요청은 아무것도 바꾸지 않았다)");
+  });
+
+  test("쿠키가 없으면 동의 단계는 403이고 code가 없다", async () => {
+    const { handler, consentStore } = await setup();
+    await recordIdentityConsent(consentStore);
+    const c = client(handler);
+    const uid = await reachConsent(c);
+    const noCookie = await c.call("GET", `${BASE}/${uid}`, { cookies: false });
+    assert.equal(noCookie.status, 403);
+  });
+
+  test("계정 비활성(SUSPENDED): 로그인 소비가 거부되고 code가 없다", async () => {
+    const { handler, consentStore } = await setup({ status: { accountId: ACCOUNT, accountStatus: "SUSPENDED", devAiAccess: "GRANTED" } });
+    await recordIdentityConsent(consentStore);
+    const c = client(handler);
+    const started = await c.call("GET", "/authorize", { query: authQuery("s-suspended") });
+    const uid = uidOf(started.location);
+    const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${NONCE}&uid=${uid}` });
+    assert.equal(login.status, 403);
+    assert.equal(codeOf((await c.call("GET", `/authorize/${uid}`)).location), null);
+  });
+
+  test("로그인 없이 동의 단계 주소를 직접 열어도 code가 없다(프롬프트가 login이면 503)", async () => {
+    const { handler, consentStore } = await setup();
+    await recordIdentityConsent(consentStore);
+    const c = client(handler);
+    const started = await c.call("GET", "/authorize", { query: authQuery("s-nologin") });
+    const uid = uidOf(started.location);
+    const page = await c.call("GET", `${BASE}/${uid}`);
+    assert.equal(page.status, 503);
+    assert.equal(codeOf((await c.call("GET", `/authorize/${uid}`)).location), null);
+  });
+});
+
+describe("동의 경로가 없으면 fail-closed", () => {
+  test("OAUTH_CONSENT_PATH가 없으면 동의 단계 주소는 503이고 code가 없다", async () => {
+    const ddb = createFakeDynamo({ schemas: { [CONSENT]: Object.freeze(["pk"]), [HANDOFF]: Object.freeze(["nonceHash"]) } });
+    ddb.rawPut(STATUS, { accountId: ACCOUNT, accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
+    const { handler } = await assembleOAuthLambda({ ...fullEnv, [OAUTH_OPTIONAL_ENV_NAMES.consentPath]: undefined }, {
+      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now,
+    });
+    const c = client(handler);
+    const started = await c.call("GET", "/authorize", { query: authQuery("s-nopath") });
+    const uid = uidOf(started.location);
+    const page = await c.call("GET", `/interaction/${uid}`);
+    assert.equal(page.status, 503);
+    assert.equal(codeOf((await c.call("GET", `/authorize/${uid}`)).location), null);
+  });
+});
