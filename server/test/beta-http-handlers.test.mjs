@@ -14,7 +14,7 @@ import { createOwnerContext } from "../beta/owner-context.mjs";
 const OWNER = createOwnerContext({ approvalRef: "RPL-464-test-decide" });
 
 // 테스트용 Identity 예약 응답(항상 확정). 실제 Identity 연결은 이 PR 범위 밖이다.
-const okIdentity = () => ({ reserveSignup: async (input) => ({ generation: 1, ticketHash: input.ticketHash, ticketExpiresAt: input.ticketExpiresAt }) });
+const okIdentity = () => ({ reserveSignup: async (input) => ({ generation: 1, ticketHash: input.ticketHash, ticketExpiresAt: new Date(input.ticketExpiresAt * 1000).toISOString() }) });
 
 const TABLE = "beta-http-test";
 const ORIGIN = "https://beta.invalid";
