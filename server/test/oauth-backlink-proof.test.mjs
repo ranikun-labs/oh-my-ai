@@ -4,7 +4,7 @@ import { describe, test } from "node:test";
 import { createBacklinkEnumerator, createBacklinkProof } from "../oauth/backlink-proof.mjs";
 import { consentKey } from "../oauth/consent-store.mjs";
 import { createFamilyRevoke } from "../oauth/disconnect.mjs";
-import { pkFor, sha256Hex } from "../oauth/dynamo-adapter.mjs";
+import { grantConsentScope, pkFor, sha256Hex } from "../oauth/dynamo-adapter.mjs";
 
 class ScanCommand { constructor(input) { this.input = input; } }
 class GetCommand { constructor(input) { this.input = input; } }
@@ -103,8 +103,21 @@ describe("연결 해제 열거기: 백링크 목록을 ConsistentRead로 읽고 
     assert.deepEqual(r.grants.sort((a, b) => a.grantId.localeCompare(b.grantId)), [{ grantId: "g1", consentedAt: 100 }, { grantId: "g2", consentedAt: 500 }]);
   });
 
-  test("동의 기록이 없으면 grant도 없으므로 완료 증명이다", async () => {
+  test("O472-M02: 동의 기록이 없으면 완료가 아니다(빈 목록으로 증명하지 않는다)", async () => {
     const r = await enumerator(fakeStore())({ accountId: ACC, clientId: CLI });
+    assert.deepEqual(r, { complete: false, reason: "consent_record_absent" });
+  });
+
+  test("O472-M02: grantIds 형식이 틀리면(문자열·숫자 원소·빈 문자열) 완료가 아니다", async () => {
+    for (const bad of ["g1", [1, 2], [""], { a: 1 }]) {
+      const rec = { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: 1, grantIds: bad };
+      const r = await enumerator(fakeStore({ consents: [rec] }))({ accountId: ACC, clientId: CLI });
+      assert.deepEqual(r, { complete: false, reason: "grant_ids_malformed" }, JSON.stringify(bad));
+    }
+  });
+
+  test("O472-M02: 기록이 있고 grantIds가 유효한 빈 목록이면 증명된 빈 목록으로 완료다", async () => {
+    const r = await enumerator(fakeStore({ consents: [consent(ACC, CLI, [])] }))({ accountId: ACC, clientId: CLI });
     assert.deepEqual(r, { complete: true, grants: [] });
   });
 
@@ -136,7 +149,7 @@ describe("연결 해제 열거기: 백링크 목록을 ConsistentRead로 읽고 
 // ---- 라운드 10 · 폐기 기준 정합화: 폐기 범위는 계약 (h)의 consentedAt <= :d다. 발급 시각으로 대신하지 않는다 ----
 
 import { createFakeDynamo, commands as fakeCommands } from "./oauth/fake-dynamo.mjs";
-import { createConsentStore, createGrantBacklink, createGrantSeal } from "../oauth/consent-store.mjs";
+import { createConsentStore, createGrantBacklink, createGrantSeal, grantIdsOf } from "../oauth/consent-store.mjs";
 import { createDynamoAdapterFactory } from "../oauth/dynamo-adapter.mjs";
 import { createDisconnectService } from "../oauth/disconnect.mjs";
 
@@ -198,7 +211,7 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
     await createConsentStore({ familyComplete: async () => true, client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => D, syncState: () => "synced" })
       .disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx", disconnectedAt: D });
     const backlink = createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => D + 1 });
-    await assert.rejects(backlink({ accountId: ACC, clientId: CLI, grantId: "late-issue" }));
+    await assert.rejects(backlink({ accountId: ACC, clientId: CLI, grantId: "late-issue", expected: { consentRef: "r", consentedAt: T_OLD } }));
   });
 
   test("(3) 부분 실패 → 재동의 → 재시도: 옛 Family는 재시도에서 폐기되고, 재동의 Family(consentedAt > :d)는 보존된다", async () => {
@@ -209,7 +222,7 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
     await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "old" });
     const backlinkOld = createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD });
     const adapterOld = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: tokenTable, now: () => T_OLD, grantBacklink: backlinkOld });
-    await adapterOld("Grant").upsert("g-old", { accountId: ACC, clientId: CLI, grantId: "g-old" }, 3600);
+    await grantConsentScope.run({ consentRef: "old", consentedAt: T_OLD }, () => adapterOld("Grant").upsert("g-old", { accountId: ACC, clientId: CLI, grantId: "g-old" }, 3600));
     assert.equal(ddb.rawGet(tokenTable, { pk: "Grant#g-old" }).consentedAt, T_OLD, "발급이 근거로 삼은 동의 시각이 Grant에 남는다");
     let failFirst = true;
     const disc = createDisconnectService({
@@ -228,7 +241,7 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
     await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_LATE, consentRef: "new" });
     const backlinkNew = createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_LATE });
     const adapterNew = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: tokenTable, now: () => T_LATE, grantBacklink: backlinkNew });
-    await adapterNew("Grant").upsert("g-new", { accountId: ACC, clientId: CLI, grantId: "g-new" }, 3600);
+    await grantConsentScope.run({ consentRef: "new", consentedAt: T_LATE }, () => adapterNew("Grant").upsert("g-new", { accountId: ACC, clientId: CLI, grantId: "g-new" }, 3600));
     failFirst = false;
     const again = await disc.consume({ accountId: ACC, clientId: CLI, disconnectKey: "k3" });
     assert.equal(again.status, "completed", "재시도는 완료");
@@ -247,12 +260,13 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
       client: ddb.client, commands: fakeCommands, tableName: tokenTable, now: () => t,
       grantBacklink: createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => t }),
     })("Grant");
-    await adapterAt(T_OLD).upsert("g-same", { accountId: ACC, clientId: CLI, grantId: "g-same" }, 3600);
-    await adapterAt(T_OLD).upsert("g-same", { accountId: ACC, clientId: CLI, grantId: "g-same" }, 3600); // 같은 동의로 재저장은 허용
+    const OLD = { consentRef: "old", consentedAt: T_OLD };
+    await grantConsentScope.run(OLD, () => adapterAt(T_OLD).upsert("g-same", { accountId: ACC, clientId: CLI, grantId: "g-same" }, 3600));
+    await grantConsentScope.run(OLD, () => adapterAt(T_OLD).upsert("g-same", { accountId: ACC, clientId: CLI, grantId: "g-same" }, 3600)); // 같은 동의로 재저장은 허용
     assert.equal(ddb.rawGet(tokenTable, { pk: "Grant#g-same" }).consentedAt, T_OLD);
     await consent.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-m2", disconnectedAt: D });
     await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_LATE, consentRef: "new" });
-    await assert.rejects(adapterAt(T_LATE).upsert("g-same", { accountId: ACC, clientId: CLI, grantId: "g-same" }, 3600));
+    await assert.rejects(grantConsentScope.run(OLD, () => adapterAt(T_LATE).upsert("g-same", { accountId: ACC, clientId: CLI, grantId: "g-same" }, 3600)));
     assert.equal(ddb.rawGet(tokenTable, { pk: "Grant#g-same" }).consentedAt, T_OLD, "동의 시각은 옛 값 그대로다");
   });
 
@@ -263,7 +277,7 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
     const consent = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD, syncState: () => "synced" });
     await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "o" });
     // 1) 백링크: grantId가 동의 기록에 먼저 들어간다(Grant 쓰기 전).
-    await createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD })({ accountId: ACC, clientId: CLI, grantId: "g-late" });
+    await createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD })({ accountId: ACC, clientId: CLI, grantId: "g-late", expected: { consentRef: "o", consentedAt: T_OLD } });
     // 2) 해제 마커(같은 동의 시각보다 뒤)
     await consent.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-ord", disconnectedAt: D });
     // 3) 열거: Grant 항목이 아직 없으므로 부재 후보다
@@ -316,6 +330,12 @@ describe("라운드 11 · 쓰기 뒤 봉인 확인: 발급과 해제 경쟁을 �
     assert.equal(await seal({ accountId: ACC, clientId: CLI, consentedAt: T_OLD }), false);
   });
 
+  test("O472-M02 봉인 확인: 동의 기록이 없으면 마커 부재로 보지 않고 던진다", async () => {
+    const { ddb } = setupSeal();
+    const seal = createGrantSeal({ client: ddb.client, commands: fakeCommands, tableName: CONS });
+    await assert.rejects(seal({ accountId: ACC, clientId: CLI, consentedAt: T_OLD }), /동의 기록이 없다/);
+  });
+
   test("봉인 확인: 읽기 실패는 던진다(발급을 막는 쪽으로 처리된다)", async () => {
     const seal = createGrantSeal({ client: { send: async () => { throw new Error("timeout"); } }, commands: fakeCommands, tableName: CONS });
     await assert.rejects(seal({ accountId: ACC, clientId: CLI, consentedAt: T_OLD }));
@@ -353,5 +373,81 @@ describe("라운드 11 · 쓰기 뒤 봉인 확인: 발급과 해제 경쟁을 �
     const rec = ddb.rawGet(TOK, { pk: "Grant#g-ok" });
     assert.equal(rec.consentedAt, T_OLD);
     assert.equal(rec.revoked, undefined);
+  });
+});
+
+describe("O472-M01: Grant 백링크는 검증한 동의(consentRef·consentedAt)가 기록과 같을 때만 연결된다", () => {
+  const RES = "https://m.example.test/mcp";
+  const TOKEN = "live-token-table";
+  const CONS = "test-consent-m01";
+  const BOUND_A = { consentRef: "ref-A", consentedAt: T_OLD };
+
+  test("경쟁 재현: 이전 요청이 동의 A를 확인 → 해제 → 재동의 B → A의 값으로 Grant 쓰기는 거부되고 Grant가 없다", async () => {
+    const ddb = createFakeDynamo({ schemas: { [CONS]: Object.freeze(["pk"]) } });
+    const mk = (t) => createConsentStore({ familyComplete: async () => true, client: ddb.client, commands: fakeCommands, tableName: CONS, now: () => t, syncState: () => "synced" });
+    await mk(T_OLD).record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T_OLD, consentRef: "ref-A" });
+    await mk(D).disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-m1", disconnectedAt: D });
+    await mk(T_LATE).record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T_LATE, consentRef: "ref-B" });
+    const adapter = createDynamoAdapterFactory({
+      client: ddb.client, commands: fakeCommands, tableName: TOKEN, now: () => T_LATE,
+      grantBacklink: createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: CONS, now: () => T_LATE }),
+    })("Grant");
+    await assert.rejects(grantConsentScope.run(BOUND_A, () => adapter.upsert("g-stale", { accountId: ACC, clientId: CLI, grantId: "g-stale" }, 3600)));
+    assert.equal(ddb.rawGet(TOKEN, { pk: "Grant#g-stale" }), undefined, "옛 동의로 만든 Grant가 없다");
+    assert.equal(grantIdsOf(ddb.rawGet(CONS, { pk: consentKey(ACC, CLI) })), null, "백링크도 남지 않는다");
+  });
+
+  test("일치하는 결합값이면 백링크가 연결되고 Grant는 검증한 동의 시각을 남긴다", async () => {
+    const ddb = createFakeDynamo({ schemas: { [CONS]: Object.freeze(["pk"]) } });
+    await createConsentStore({ familyComplete: async () => true, client: ddb.client, commands: fakeCommands, tableName: CONS, now: () => T_OLD, syncState: () => "synced" })
+      .record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T_OLD, consentRef: "ref-A" });
+    const adapter = createDynamoAdapterFactory({
+      client: ddb.client, commands: fakeCommands, tableName: TOKEN, now: () => T_OLD,
+      grantBacklink: createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: CONS, now: () => T_OLD }),
+    })("Grant");
+    await grantConsentScope.run(BOUND_A, () => adapter.upsert("g-ok-m1", { accountId: ACC, clientId: CLI, grantId: "g-ok-m1" }, 3600));
+    assert.equal(ddb.rawGet(TOKEN, { pk: "Grant#g-ok-m1" }).consentedAt, T_OLD);
+    assert.deepEqual(grantIdsOf(ddb.rawGet(CONS, { pk: consentKey(ACC, CLI) })), ["g-ok-m1"]);
+  });
+
+  test("결합값(consentRef 또는 consentedAt)이 없거나 형식이 틀리면 백링크는 저장소에 묻지 않고 던진다", async () => {
+    let sent = 0;
+    const link = createGrantBacklink({ client: { send: async () => { sent += 1; return {}; } }, commands: fakeCommands, tableName: CONS, now: () => T_OLD });
+    await assert.rejects(link({ accountId: ACC, clientId: CLI, grantId: "g" }), /consentRef와 consentedAt/);
+    await assert.rejects(link({ accountId: ACC, clientId: CLI, grantId: "g", expected: { consentRef: "", consentedAt: T_OLD } }), /consentRef와 consentedAt/);
+    await assert.rejects(link({ accountId: ACC, clientId: CLI, grantId: "g", expected: { consentRef: "ref-A", consentedAt: "1" } }), /consentRef와 consentedAt/);
+    assert.equal(sent, 0);
+  });
+});
+
+describe("O472-M02 결정 2: 백링크 추적 표식으로 Grant 0개를 증명하고, 표식이 없으면 확정 불가다", () => {
+  const TB = "m02-consent-table";
+  const TT = "m02-token-table";
+  const RES = "https://m.example.test/mcp";
+  const T0 = 100;
+
+  test("표식이 있고 grantIds가 없으면 증명된 빈 목록이다(complete)", async () => {
+    const rec = { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: 1, backlinkTracked: true };
+    const r = await createBacklinkEnumerator({ client: fakeStore({ consents: [rec] }), commands: cmds, grantTable: GRANT_TABLE, consentTable: CONSENT_TABLE })({ accountId: ACC, clientId: CLI });
+    assert.deepEqual(r, { complete: true, grants: [] });
+  });
+
+  test("표식이 없고 grantIds도 없으면 확정 불가다(incomplete)", async () => {
+    const rec = { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: 1 };
+    const r = await createBacklinkEnumerator({ client: fakeStore({ consents: [rec] }), commands: cmds, grantTable: GRANT_TABLE, consentTable: CONSENT_TABLE })({ accountId: ACC, clientId: CLI });
+    assert.deepEqual(r, { complete: false, reason: "grant_ids_malformed" });
+  });
+
+  test("record()가 표식을 쓰고 Grant가 0개면 완료, 발급 뒤에는 grantIds가 생긴다", async () => {
+    const ddb = createFakeDynamo({ schemas: { [TB]: Object.freeze(["pk"]) } });
+    await createConsentStore({ familyComplete: async () => true, client: ddb.client, commands: fakeCommands, tableName: TB, now: () => T0, syncState: () => "synced" })
+      .record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T0, consentRef: "m2-ref" });
+    const enumerate = createBacklinkEnumerator({ client: ddb.client, commands: fakeCommands, grantTable: TT, consentTable: TB });
+    assert.deepEqual(await enumerate({ accountId: ACC, clientId: CLI }), { complete: true, grants: [] });
+    assert.equal(ddb.rawGet(TB, { pk: consentKey(ACC, CLI) }).backlinkTracked, true);
+    await createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: TB, now: () => T0 })(
+      { accountId: ACC, clientId: CLI, grantId: "g-m2", expected: { consentRef: "m2-ref", consentedAt: T0 } },
+    );
+    assert.deepEqual(ddb.rawGet(TB, { pk: consentKey(ACC, CLI) }).grantIds, new Set(["g-m2"]), "발급이 grantIds를 만든다");
   });
 });

@@ -28,7 +28,7 @@ export function disconnectOpKey(accountId, clientId, disconnectKey) {
  * @param {object} deps
  * @param {(args: {accountId: string, clientId: string}) => Promise<{complete: boolean, grants?: Array<{grantId: string, consentedAt?: number}>, reason?: string}>} deps.enumerate
  *   강한 일관성 열거. complete=true는 "이 계정·클라이언트의 grant를 빠짐없이 나열했다"는 증명이다. 증명할 수 없으면 complete=false다.
- * @param {(grantId: string) => Promise<unknown>} deps.revokeGrant 논리 폐기(주입)
+ * @param {(grantId: string, scope: {accountId: string, clientId: string, disconnectedAt: number}) => Promise<unknown>} deps.revokeGrant 논리 폐기(주입)
  * @param {(grantId: string) => Promise<boolean>} deps.confirmRevoked 폐기 표식 재확인(주입, ConsistentRead)
  */
 export function createFamilyRevoke({ enumerate, revokeGrant, confirmRevoked }) {
@@ -66,7 +66,8 @@ export function createFamilyRevoke({ enumerate, revokeGrant, confirmRevoked }) {
       if (targets.length === 0) return { ok: true }; // 범위 안 grant가 모두 이전 라운드에서 폐기·확인됐다
       for (const grantId of targets) {
         try {
-          await revokeGrant(grantId);
+          // 폐기 범위를 함께 넘긴다. 직접 폐기와 재시도 표식이 같은 범위 조건을 쓴다(O472-02).
+          await revokeGrant(grantId, { accountId, clientId, disconnectedAt });
         } catch {
           return failed("revoke_failed");
         }

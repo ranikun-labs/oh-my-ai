@@ -62,6 +62,9 @@ export const KIND_BY_MODEL = Object.freeze({
 });
 const TOP_LEVEL_FIELDS = ["accountId", "clientId", "grantId", "resource", "scope"];
 const rotationScope = new AsyncLocalStorage();
+// Grant 발급 요청이 검증한 동의의 결합값({consentRef, consentedAt}). consent-flow가 grant.save()를 이 범위 안에서 부른다.
+// 백링크는 이 값이 기록과 같을 때만 연결한다(RPL-448 O472-M01). 범위 밖의 Grant 쓰기는 백링크 단계에서 거부된다.
+export const grantConsentScope = new AsyncLocalStorage();
 
 /** 요청 하나의 회전 범위를 연다. 서버 콜백을 이 함수로 감싼다. */
 export function runInRotationScope(fn) {
@@ -109,6 +112,30 @@ export function createDynamoAdapterFactory({
 }
 
 const grantPk = (grantId) => pkFor("Grant", grantId);
+
+// 연결 해제 폐기 범위(O472-02). 직접 폐기와 RevokeRetry 재시도가 같은 조건으로 폐기한다: 같은 계정·클라이언트이고 consentedAt <= disconnectedAt.
+// 범위가 없으면(범위 없는 폐기) grant 존재만 본다. 범위가 불완전하면 던진다(fail-closed).
+export function revokeScopeOf(scope) {
+  if (scope === undefined || scope === null) return null;
+  if (typeof scope.accountId !== "string" || scope.accountId === "" || typeof scope.clientId !== "string" || scope.clientId === ""
+    || typeof scope.disconnectedAt !== "number" || !Number.isFinite(scope.disconnectedAt)) {
+    throw new Error("폐기 범위가 불완전하다");
+  }
+  return { accountId: scope.accountId, clientId: scope.clientId, disconnectedAt: scope.disconnectedAt };
+}
+
+// grant revoked 확정 UpdateItem 입력. 범위가 있으면 조건에 계정·클라이언트·근거 동의 시각(<= :d)을 더한다.
+export function revokeUpdateInput(tableName, grantId, scope) {
+  const names = { "#rv": "revoked", "#pk": "pk" };
+  const values = { ":t": true };
+  let condition = "attribute_exists(#pk)";
+  if (scope) {
+    names["#aid"] = "accountId"; names["#cid"] = "clientId"; names["#ca"] = "consentedAt";
+    values[":acc"] = scope.accountId; values[":cli"] = scope.clientId; values[":d"] = scope.disconnectedAt;
+    condition += " AND #aid = :acc AND #cid = :cli AND #ca <= :d";
+  }
+  return { TableName: tableName, Key: { pk: grantPk(grantId) }, UpdateExpression: "SET #rv = :t", ConditionExpression: condition, ExpressionAttributeNames: names, ExpressionAttributeValues: values };
+}
 
 // RT 재사용 확인 시 grant 폐기에 필요한 grantId 힌트. find()가 읽은 값을 기억해 두고, 재사용 확인 조회가
 // 스로틀로 끝내 실패해도 폐기를 시도할 수 있게 한다. 크기 상한을 두어 메모리가 늘지 않게 한다.
@@ -234,7 +261,7 @@ class DynamoAdapter {
     let linked;
     let priorCa; // 이미 저장된 같은 grantId의 근거 동의 시각. 재저장은 이 값을 보존해야 한다(MAJOR-2).
     if (this.model === "Grant" && this.grantBacklink) {
-      linked = await this.grantBacklink({ accountId: payload?.accountId, clientId: payload?.clientId, grantId: id });
+      linked = await this.grantBacklink({ accountId: payload?.accountId, clientId: payload?.clientId, grantId: id, expected: grantConsentScope.getStore() });
       const prior = (await this.send(new this.c.GetCommand({ TableName: this.tableName, Key: { pk: grantPk(id) }, ConsistentRead: true })))?.Item;
       if (prior !== undefined) {
         // 기존 항목이 있으면 같은 동의로 쓸 때만 허용한다. 다른 동의(재동의)로 옛 grant를 되살리면 거부한다.
@@ -400,28 +427,26 @@ class DynamoAdapter {
    * grant 폐기: (1) grant 레코드에 revoked를 조건부로 확정하고 (2) 같은 grantId의 토큰을 정리한다.
    * (1) 실패는 던진다(폐기가 확정되지 않았다). (2) 실패는 RevokeRetry 표식을 남기고 돌려준다.
    */
-  async revokeGrantRecord(grantId) {
+  async revokeGrantRecord(grantId, scope = null) {
+    const range = revokeScopeOf(scope);
+    const input = revokeUpdateInput(this.tableName, grantId, range);
     // 표식 TTL 판단용 확정 여부(계약 §17.2.c): revoked 확정 또는 grant 없음이면 확정이다.
     let revoked = false;
     try {
-      await withBoundedRetry(() => this.send(new this.c.UpdateCommand({
-        TableName: this.tableName,
-        Key: { pk: grantPk(grantId) },
-        UpdateExpression: "SET #rv = :t",
-        ConditionExpression: "attribute_exists(#pk)",
-        ExpressionAttributeNames: { "#rv": "revoked", "#pk": "pk" },
-        ExpressionAttributeValues: { ":t": true },
-      })), this.retry);
+      await withBoundedRetry(() => this.send(new this.c.UpdateCommand(input)), this.retry);
       revoked = true;
     } catch (err) {
       if (err?.name !== "ConditionalCheckFailedException") {
         // 폐기 쓰기가 확정되지 않았다. 성공으로 보지 않고 재시도 표식을 남긴 뒤 던진다(fail-closed, RPL-448 Lane C).
         // 표식 TTL은 grant를 다시 읽어 확정 여부가 맞을 때만 붙인다. 읽지 못하면 확정이 아니다.
         const confirmed = await grantRevokedOrAbsent(this, this.tableName, grantId);
-        await this.markRevokeRetryBestEffort(grantId, { revoked: confirmed });
+        await this.markRevokeRetryBestEffort(grantId, { revoked: confirmed, scope: range });
         throw err;
       }
-      // grant가 이미 없음: 폐기할 대상이 없으므로 확정으로 보고 정리만 한다(계약 §17.2.c).
+      // 조건 실패: grant가 없으면 폐기할 대상이 없어 확정이다(계약 §17.2.c). 범위가 있는데 grant가 남아 있으면 범위 밖이다(폐기하지 않는다).
+      if (range && await grantPresent(this, this.tableName, grantId)) {
+        throw new Error("폐기 범위 밖의 grant다");
+      }
       revoked = true;
     }
     let cleaned = true;
@@ -429,19 +454,22 @@ class DynamoAdapter {
       await this.cleanupGrantTokens(grantId);
     } catch {
       cleaned = false;
-      await this.markRevokeRetryBestEffort(grantId, { revoked });
+      await this.markRevokeRetryBestEffort(grantId, { revoked, scope: range });
     }
     return { cleaned };
   }
 
   // 재시도 표식을 남긴다. grantId를 알 때만 호출한다. 이미 있으면 덮지 않는다(시도 횟수 보존).
   // revoked가 true(폐기 확정)일 때만 7일 TTL을 붙인다. 그 밖에는 TTL 없이 남겨 복구 전까지 지워지지 않게 한다.
-  async markRevokeRetry(grantId, { revoked = false } = {}) {
+  async markRevokeRetry(grantId, { revoked = false, scope = null } = {}) {
     const t = this.now();
     const item = {
       pk: revokeRetryPk(grantId), retryGrantId: grantId, createdAt: t, attempts: 0, nextAt: t, retryPending: REVOKE_RETRY_PENDING,
       ver: 1,
+      // 재시도는 원래 폐기와 같은 범위로만 폐기한다(O472-02). 범위가 없으면 grant 존재만 본다.
+      retryReason: scope ? "disconnect" : "revoke",
     };
+    if (scope) item.scope = revokeScopeOf(scope);
     if (revoked) item.ttl = t + REVOKE_RETRY_TTL_SECONDS;
     try {
       await this.send(new this.c.PutCommand({
@@ -579,6 +607,12 @@ export function createDynamoReadStore({ client, commands, tableName, accountStat
 
 // 폐기 확정 판단(계약 §17.2.c 표식 확정 규칙): grant가 없거나 revoked=true면 확정이다.
 // 읽지 못하면(스로틀 등) 확정이 아니다. 호출자는 그 경우 표식에 TTL을 두지 않는다.
+// grant 항목이 남아 있는지 강한 일관성으로 본다. 읽기 실패는 던진다.
+async function grantPresent(adapter, tableName, grantId) {
+  const res = await adapter.send(new adapter.c.GetCommand({ TableName: tableName, Key: { pk: grantPk(grantId) }, ConsistentRead: true }));
+  return res?.Item !== undefined;
+}
+
 async function grantRevokedOrAbsent(adapter, tableName, grantId) {
   try {
     const res = await adapter.send(new adapter.c.GetCommand({
@@ -684,24 +718,21 @@ export async function drainRevokeRetries({
     }
     // 폐기 확정 여부. 3)에서 revoked를 확정한 뒤에만 true가 된다. TTL은 이 값이 true일 때만 붙인다.
     let revokeConfirmed = false;
+    let outOfScope = false;
     try {
-      // 3) grant revoked 확정. grant가 없으면(조건 실패) 폐기할 대상이 없으므로 정리만 한다.
+      // 3) grant revoked 확정. 표식에 범위가 있으면 직접 폐기와 같은 범위 조건으로만 폐기한다(O472-02).
+      //    grant가 없으면 폐기할 대상이 없으므로 정리만 한다. 범위 밖 grant는 건드리지 않고 표식만 정리한다.
+      const range = revokeScopeOf(marker.scope);
       try {
-        await adapter.send(new commands.UpdateCommand({
-          TableName: tableName,
-          Key: { pk: grantPk(grantId) },
-          UpdateExpression: "SET #rv = :t",
-          ConditionExpression: "attribute_exists(#pk)",
-          ExpressionAttributeNames: { "#rv": "revoked", "#pk": "pk" },
-          ExpressionAttributeValues: { ":t": true },
-        }));
+        await adapter.send(new commands.UpdateCommand(revokeUpdateInput(tableName, grantId, range)));
         revokeConfirmed = true;
       } catch (err) {
         if (err?.name !== "ConditionalCheckFailedException") throw err;
-        revokeConfirmed = true; // grant가 없다: 확정으로 본다(계약 §17.2.c)
+        if (range && await grantPresent(adapter, tableName, grantId)) outOfScope = true;
+        else revokeConfirmed = true; // grant가 없다: 확정으로 본다(계약 §17.2.c)
       }
-      // 4) 토큰 정리(grantId-index 질의 후 삭제). 실패하면 던진다.
-      await adapter.cleanupGrantTokens(grantId);
+      // 4) 토큰 정리(grantId-index 질의 후 삭제). 실패하면 던진다. 범위 밖이면 건너뛴다.
+      if (!outOfScope) await adapter.cleanupGrantTokens(grantId);
       // 5) 표식 삭제. 처음 읽은 버전이 그대로일 때만 지운다.
       //    그 사이 요청 경로가 표식을 갱신했다면 지우지 않고 다음 실행에 넘긴다(raced).
       // 버전 비교만 쓴다. 같은 초 안의 쓰기도 버전이 올라 있으므로 놓치지 않는다. 버전이 없던 표식은 없음으로 확인한다.

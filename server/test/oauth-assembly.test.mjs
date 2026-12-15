@@ -9,7 +9,7 @@ import { createConsentStore } from "../oauth/consent-store.mjs";
 import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
 import { DISCONNECT_PAGE_HTML, buildDisconnectPageHtml, disconnectPageResponse } from "../oauth/disconnect-page.mjs";
 import { createBacklinkEnumerator } from "../oauth/backlink-proof.mjs";
-import { createDynamoAdapterFactory } from "../oauth/dynamo-adapter.mjs";
+import { createDynamoAdapterFactory, grantConsentScope } from "../oauth/dynamo-adapter.mjs";
 import { createDisconnectService, createFamilyRevoke } from "../oauth/disconnect.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
@@ -57,11 +57,15 @@ async function form(handler, path, fields) {
   return { status: res.statusCode, body: res.body ? JSON.parse(res.body) : {} };
 }
 
-async function mintCode(service) {
+// 발급 코드 준비: Grant 저장은 검증한 동의 결합값(consentRef·consentedAt) 범위 안에서만 한다(O472-M01).
+// 기록이 없으면 결합값을 일부러 맞지 않게 넣어 백링크가 거부되게 한다(동의 없는 발급은 막혀야 한다).
+async function mintCode(service, consentStore = null) {
   const { provider } = service;
+  const rec = consentStore ? await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID }) : undefined;
+  const bound = rec ? { consentRef: rec.consentRef, consentedAt: rec.consentedAt } : { consentRef: "no-record", consentedAt: 0 };
   const grant = new provider.Grant({ clientId: CLIENT_ID, accountId: ACCOUNT });
   grant.addResourceScope(RESOURCE, "mcp:read");
-  const grantId = await grant.save();
+  const grantId = await grantConsentScope.run(bound, () => grant.save());
   const verifier = b64u(crypto.randomBytes(32));
   const challenge = b64u(crypto.createHash("sha256").update(verifier).digest());
   const code = new provider.AuthorizationCode({
@@ -156,7 +160,7 @@ describe("정상 설정: 발급 → 갱신 → 폐기 통합 흐름 (모의 저�
     const consentBefore = await facts();
 
     // 발급
-    const { code, verifier } = await mintCode(service);
+    const { code, verifier } = await mintCode(service, consentStore);
     const issued = await form(handler, "/token", { grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: CLAUDE_CALLBACK_URI, client_id: CLIENT_ID, resource: RESOURCE });
     assert.equal(issued.status, 200);
     assert.ok(issued.body.access_token && issued.body.refresh_token);
@@ -203,7 +207,7 @@ describe("Origin 헤더가 있으면 403이다 (MCP 요청 검사와 같은 판�
     });
     // 발급 백링크에 동의 기록이 필요하다(fail-closed). 기록은 코드 발급 준비용이다.
     await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-origin-1" });
-    const { code, verifier } = await mintCode(service);
+    const { code, verifier } = await mintCode(service, consentStore);
     const res = await handler(fnEvent({
       rawPath: "/token",
       headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://evil.example.test" },
@@ -231,7 +235,7 @@ describe("#462 의존 항목 (master 기준 PR에는 아직 없다. #462 머지 
       getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW,
     });
     await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-skip-1" });
-    const { code, verifier } = await mintCode(service);
+    const { code, verifier } = await mintCode(service, consentStore);
     const issued = await form(handler, "/token", { grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: CLAUDE_CALLBACK_URI, client_id: CLIENT_ID, resource: RESOURCE });
     const rotated = await form(handler, "/token", { grant_type: "refresh_token", refresh_token: issued.body.refresh_token, client_id: CLIENT_ID, resource: RESOURCE });
     await form(handler, "/revoke", { token: rotated.body.refresh_token, token_type_hint: "refresh_token", client_id: CLIENT_ID });
@@ -241,7 +245,7 @@ describe("#462 의존 항목 (master 기준 PR에는 아직 없다. #462 머지 
 
 describe("NOT_RUN 표시 대상", () => {
   test.skip("NOT_RUN: /authorize → 로그인·동의 화면 → code 발급의 HTTP 흐름(Identity Bridge 연결 전)", () => {});
-  test.skip("NOT_RUN: Origin 헤더 403은 MCP 요청 검사(request-guard)의 규칙이다. OAuth Lambda에는 아직 같은 검사를 넣지 않았다", () => {});
+  test.skip("NOT_RUN: 외부 MCP 클라이언트의 Origin 판정(request-guard)과 OAuth Lambda 판정이 같은 요청에서 같은 결과인지는 실제 요청 경로 통합으로 검증하지 않았다. Origin 403 자체는 위 테스트에서 검증한다", () => {});
 });
 
 // 해제 경로 설정: 복귀 주소(FE)와 OAuth 호스트 origin. 스위치는 켠다.
@@ -546,7 +550,7 @@ describe("라운드 11 · Grant 부재 확인 뒤 토큰은 쓰거나 쓸 수 �
     const { handler, service, consentStore } = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW });
     assert.ok(service);
     await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-absent-1" });
-    const { code, verifier } = await mintCode(service);
+    const { code, verifier } = await mintCode(service, consentStore);
     const issued = await form(handler, "/token", { grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: CLAUDE_CALLBACK_URI, client_id: CLIENT_ID, resource: RESOURCE });
     assert.equal(issued.status, 200);
     const accessToken = issued.body.access_token;
@@ -690,13 +694,15 @@ describe("라운드 12 · oidc-provider 재사용 실행 확인: 같은 grantId 
     const ddb = newDynamo();
     await seed(ddb);
     const { service, consentStore } = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW });
-    await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "reuse-1" });
+    const at = NOW();
+    await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: at, consentRef: "reuse-1" });
+    const bound = { consentRef: "reuse-1", consentedAt: at };
     const first = new service.provider.Grant({ clientId: CLIENT_ID, accountId: ACCOUNT });
     first.addResourceScope(RESOURCE, "mcp:read");
-    const grantId = await first.save();
+    const grantId = await grantConsentScope.run(bound, () => first.save());
     const reloaded = await service.provider.Grant.find(grantId);
     assert.ok(reloaded, "기존 Grant를 찾는다");
-    const again = await reloaded.save();
+    const again = await grantConsentScope.run(bound, () => reloaded.save());
     assert.equal(again, grantId, "같은 grantId로 재저장된다(details.grantId 재사용 경로)");
   });
 });
