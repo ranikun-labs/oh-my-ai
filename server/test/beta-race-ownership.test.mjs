@@ -14,7 +14,7 @@ const TABLE = "beta-race-test";
 const EMAIL = "race-user@example.com";
 
 function setup({ identity } = {}) {
-  const fake = createFakeDynamo();
+  const fake = createFakeDynamo({ schemas: { [TABLE]: ["pk"] } });
   installNumericConditions(fake);
   let t = 1_000_000;
   const opts = { client: fake.client, commands, tableName: TABLE, now: () => t };

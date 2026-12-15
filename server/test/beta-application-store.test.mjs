@@ -8,7 +8,7 @@ import { BetaInputError } from "../beta/common.mjs";
 const TABLE = "beta-application-test";
 
 function setup() {
-  const fake = createFakeDynamo();
+  const fake = createFakeDynamo({ schemas: { [TABLE]: ["pk"] } });
   fake.client.config = { maxAttempts: 1 }; // 쓰기 전 재시도 확인(common.mjs)을 통과하는 테스트 클라이언트
   let t = 1_000_000;
   const store = createApplicationStore({

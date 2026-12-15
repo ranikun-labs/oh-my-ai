@@ -28,7 +28,7 @@ function kindOf(input) {
 }
 
 function setup({ identity = [], account = false, plan = {}, failGetAfter = false, live = false, preset } = {}) {
-  const fake = createFakeDynamo();
+  const fake = createFakeDynamo({ schemas: { [TABLE]: ["pk"] } });
   installNumericConditions(fake);
   let t = T0;
   const opts = { client: fake.client, commands, tableName: TABLE, now: () => t };
