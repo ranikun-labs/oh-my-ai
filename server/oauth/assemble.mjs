@@ -176,6 +176,8 @@ export async function assembleOAuthLambda(env, deps) {
       names: { providerJwk: cfg.providerJwk, cookieKeys: cfg.cookieKeys },
       dynamo: { client, commands, tableName: cfg.tokenTable, accountStatusTable: cfg.accountStatusTable },
       consent,
+      // /authorize가 동의 단계 상호작용을 만들 때 동의 결합값을 묶는다(O472-M01).
+      consentBinder: (args) => consentStore.bindAuthorization(args),
       grantBacklink,
       grantSeal,
       interactionBase: cfg.consentPath ?? undefined,

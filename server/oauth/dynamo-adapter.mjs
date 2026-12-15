@@ -121,7 +121,56 @@ export function revokeScopeOf(scope) {
     || typeof scope.disconnectedAt !== "number" || !Number.isFinite(scope.disconnectedAt)) {
     throw new Error("폐기 범위가 불완전하다");
   }
-  return { accountId: scope.accountId, clientId: scope.clientId, disconnectedAt: scope.disconnectedAt };
+  // 해제 식별자(disconnectId·disconnectKey)는 재시도 표식에 기록할 때 쓴다(O472-02). 있으면 그대로 담는다.
+  const out = { accountId: scope.accountId, clientId: scope.clientId, disconnectedAt: scope.disconnectedAt };
+  if (scope.disconnectId !== undefined) out.disconnectId = scope.disconnectId;
+  if (scope.disconnectKey !== undefined) out.disconnectKey = scope.disconnectKey;
+  return out;
+}
+
+const nonEmptyString = (v) => typeof v === "string" && v !== "";
+
+// 재시도 표식의 폐기 요청이 같은 요청인지 본다. 범위·해제 식별자·재시도 이유가 모두 같아야 같다.
+// 같은 요청이면 기존 표식을 덮지 않고 TTL만 맞춘다. 다른 요청이면 범위를 넓히지 않도록 덮지 않는다.
+const reasonOf = (m) => m.retryReason ?? (m.scope === undefined ? "revoke" : undefined); // 이유 없는 범위 없는 표식은 revoke(O472-02 이전)
+const sameRetryRequest = (existing, item) => {
+  if (!existing || reasonOf(existing) !== item.retryReason) return false;
+  if (item.scope === undefined) return existing.scope === undefined;
+  const a = existing.scope;
+  const b = item.scope;
+  return !!a && a.accountId === b.accountId && a.clientId === b.clientId && a.disconnectedAt === b.disconnectedAt
+    && existing.disconnectId === item.disconnectId && existing.disconnectKey === item.disconnectKey;
+};
+
+// 표식 조건 충돌이 다른 요청 때문일 때 던진다. 호출자는 이를 삼키지 않는다(새 폐기 요청을 조용히 버리지 않는다, O472-02 (c)).
+export class RevokeRetryConflictError extends Error {
+  constructor() {
+    super("RevokeRetry 표식이 다른 폐기 요청과 충돌한다");
+    this.name = "RevokeRetryConflictError";
+  }
+}
+
+// 재시도 표식 → 폐기 범위 판정. retryReason을 먼저 본다(O472-02, 계약 #100).
+//   - "revoke": 범위 없는 폐기. 범위가 붙어 있으면 잘못된 표식이다.
+//   - "disconnect": 해제 식별자와 완전한 범위가 있어야 한다. 하나라도 없으면 ok:false다(폐기하지 않는다).
+//   - 그 밖의 값: ok:false다.
+const CONSENT_KEY_PREFIX = "Consent#"; // consent-store.mjs의 consentKey와 같은 형식(순환 import를 피해 여기 둔다)
+// 이유가 없고 범위도 없는 표식은 O472-02 이전의 범위 없는 폐기 표식이다(범위 필드가 도입되기 전에 쓰였다). 그 경우만 revoke로 본다.
+// 범위가 붙어 있는데 이유가 없으면 판별할 수 없으므로 거부한다.
+export function retryScopeOf(marker) {
+  const reason = marker?.retryReason ?? (marker?.scope === undefined ? "revoke" : undefined);
+  if (reason === "revoke") return marker.scope === undefined ? { ok: true, range: null } : { ok: false };
+  if (reason !== "disconnect") return { ok: false };
+  const s = marker.scope;
+  if (!s || typeof s !== "object") return { ok: false };
+  if (!nonEmptyString(marker.disconnectId) || marker.disconnectId !== s.disconnectId) return { ok: false };
+  if (!nonEmptyString(marker.disconnectKey) || marker.disconnectKey !== s.disconnectKey) return { ok: false };
+  if (marker.disconnectKey !== `${CONSENT_KEY_PREFIX}${s.accountId}#${s.clientId}`) return { ok: false };
+  try {
+    return { ok: true, range: revokeScopeOf(s) };
+  } catch {
+    return { ok: false };
+  }
 }
 
 // grant revoked 확정 UpdateItem 입력. 범위가 있으면 조건에 계정·클라이언트·근거 동의 시각(<= :d)을 더한다.
@@ -469,7 +518,13 @@ class DynamoAdapter {
       // 재시도는 원래 폐기와 같은 범위로만 폐기한다(O472-02). 범위가 없으면 grant 존재만 본다.
       retryReason: scope ? "disconnect" : "revoke",
     };
-    if (scope) item.scope = revokeScopeOf(scope);
+    if (scope) {
+      // 해제 재시도는 해제 식별자를 함께 기록한다. 식별자 없이는 어떤 해제의 표식인지 특정할 수 없어 쓰지 않는다(O472-02 (a)).
+      if (!nonEmptyString(scope.disconnectId) || !nonEmptyString(scope.disconnectKey)) throw new Error("재시도 표식에는 해제 식별자가 필요하다");
+      item.scope = revokeScopeOf(scope);
+      item.disconnectId = scope.disconnectId;
+      item.disconnectKey = scope.disconnectKey;
+    }
     if (revoked) item.ttl = t + REVOKE_RETRY_TTL_SECONDS;
     try {
       await this.send(new this.c.PutCommand({
@@ -480,7 +535,10 @@ class DynamoAdapter {
       }));
     } catch (err) {
       if (err?.name !== "ConditionalCheckFailedException") throw err;
-      // 표식이 이미 있다: 확정 여부에 맞춰 TTL을 갱신(확정)하거나 제거(미확정)한다.
+      // 표식이 이미 있다. 같은 요청이면 확정 여부에 맞춰 TTL만 갱신(확정)하거나 제거(미확정)한다.
+      // 다른 요청이면 덮지 않는다. 범위를 넓히거나 기존 요청을 지우면 안 된다. 새 요청을 잃지 않도록 실패로 던진다(O472-02 (c)).
+      const existing = (await this.send(new this.c.GetCommand({ TableName: this.tableName, Key: { pk: item.pk }, ConsistentRead: true })))?.Item;
+      if (!sameRetryRequest(existing, item)) throw new RevokeRetryConflictError();
       await this.setMarkerTtl(grantId, revoked);
     }
   }
@@ -512,8 +570,10 @@ class DynamoAdapter {
   async markRevokeRetryBestEffort(grantId, opts = {}) {
     try {
       await this.markRevokeRetry(grantId, opts);
-    } catch {
-      // 표식 실패는 재시도 기록만 빠뜨린다. 폐기 실패 자체는 호출자가 오류로 닫는다.
+    } catch (err) {
+      // 표식 충돌은 삼키지 않는다. 다른 요청의 표식이 있어 새 요청을 재시도로 남기지 못했다는 뜻이다(O472-02 (c)).
+      if (err instanceof RevokeRetryConflictError) throw err;
+      // 그 밖의 표식 실패는 재시도 기록만 빠뜨린다. 폐기 실패 자체는 호출자가 오류로 닫는다.
     }
   }
 
@@ -700,7 +760,7 @@ export async function drainRevokeRetries({
   // stuck: 이번 drain에서 시도 횟수가 stuckAttempts 이상인 표식 수. 포기하지 않고 계속 처리 대상으로 둔다.
   // throttled: 스로틀로 실패한 후보 수. 호출자(예약 실행)는 이 값이 나오면 남은 후보를 다음 실행으로 미룬다.
   // raced: 삭제 직전에 표식이 바뀌어 지우지 않은 수. 다음 실행이 다시 판정한다.
-  const summary = { examined: 0, done: 0, absent: 0, deferred: 0, failed: 0, stuck: 0, alarmFailed: 0, throttled: 0, raced: 0 };
+  const summary = { examined: 0, done: 0, absent: 0, deferred: 0, failed: 0, stuck: 0, alarmFailed: 0, throttled: 0, raced: 0, invalidScope: 0 };
 
   for (const grantId of [...new Set(grantIds)].slice(0, limit)) {
     summary.examined += 1;
@@ -716,13 +776,25 @@ export async function drainRevokeRetries({
       if (seenAttempts >= stuckAttempts) summary.stuck += 1;
       continue;
     }
+    // 0) 재시도 이유를 먼저 본다(O472-02). 범위가 불완전하거나 이유를 알 수 없으면 폐기하지 않는다.
+    //    범위 없이 폐기하면(unscoped) 해제 범위를 넘어 Grant를 지우게 된다(계약 #100 위반). 표식은 그대로 두고 경보만 남긴다.
+    const plan = retryScopeOf(marker);
+    if (!plan.ok) {
+      summary.invalidScope += 1;
+      try {
+        log({ level: "error", event: "revoke_retry_invalid_scope", grantIdHash: sha256Hex(grantId), retryReason: marker.retryReason ?? null, at: now() });
+      } catch {
+        summary.alarmFailed += 1;
+      }
+      continue;
+    }
     // 폐기 확정 여부. 3)에서 revoked를 확정한 뒤에만 true가 된다. TTL은 이 값이 true일 때만 붙인다.
     let revokeConfirmed = false;
     let outOfScope = false;
     try {
       // 3) grant revoked 확정. 표식에 범위가 있으면 직접 폐기와 같은 범위 조건으로만 폐기한다(O472-02).
       //    grant가 없으면 폐기할 대상이 없으므로 정리만 한다. 범위 밖 grant는 건드리지 않고 표식만 정리한다.
-      const range = revokeScopeOf(marker.scope);
+      const range = plan.range;
       try {
         await adapter.send(new commands.UpdateCommand(revokeUpdateInput(tableName, grantId, range)));
         revokeConfirmed = true;

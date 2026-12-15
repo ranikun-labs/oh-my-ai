@@ -560,7 +560,8 @@ describe("O472-02: RevokeRetry 재시도는 직접 폐기와 같은 범위 조�
   const ACC2 = "acct-scope-1";
   const CLI2 = "client-scope-1";
   const D2 = 1000; // 해제 시각(:d)
-  const scope = { accountId: ACC2, clientId: CLI2, disconnectedAt: D2 };
+  // 해제 식별자는 실제 해제 경로(familyRevoke)가 넘기는 값과 같은 형식이다(O472-02 (a)).
+  const scope = { accountId: ACC2, clientId: CLI2, disconnectedAt: D2, disconnectId: "dx-scope-1", disconnectKey: `Consent#${ACC2}#${CLI2}` };
   const grantRow = (id, consentedAt) => ({ pk: pkFor("Grant", id), model: "Grant", grantId: id, accountId: ACC2, clientId: CLI2, consentedAt });
   const seed = () => {
     const ddb = createFakeDynamo({ schemas: { [TOKEN]: Object.freeze(["pk"]) } });

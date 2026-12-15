@@ -10,7 +10,7 @@
 //   - 재시도는 저장된 :d를 기준으로 consentedAt <= :d 인 grant만 폐기한다. 재동의로 생긴 새 Family(consentedAt > :d)는 보존한다.
 import { randomUUID } from "node:crypto";
 import { StorageUnavailableError, sha256Hex } from "./dynamo-adapter.mjs";
-import { CONSENT_DISCONNECT_SKEW_SECONDS } from "./consent-store.mjs";
+import { CONSENT_DISCONNECT_SKEW_SECONDS, consentKey } from "./consent-store.mjs";
 
 export const DISCONNECT_OP_PREFIX = "DisconnectOp#";
 const MAX_ROUNDS = 3; // 열거→폐기 라운드 상한. 라운드마다 새로 생긴 범위 안 grant만 더 폐기한다.
@@ -35,7 +35,7 @@ export function createFamilyRevoke({ enumerate, revokeGrant, confirmRevoked }) {
   if (typeof enumerate !== "function" || typeof revokeGrant !== "function" || typeof confirmRevoked !== "function") {
     throw new Error("Family 폐기 주입이 불완전하다");
   }
-  return async function familyRevoke({ accountId, clientId, disconnectedAt }) {
+  return async function familyRevoke({ accountId, clientId, disconnectedAt, disconnectId }) {
     if (!isNumber(disconnectedAt)) return failed("no_disconnected_at");
     const done = new Set();
     for (let round = 0; round < MAX_ROUNDS; round += 1) {
@@ -67,7 +67,8 @@ export function createFamilyRevoke({ enumerate, revokeGrant, confirmRevoked }) {
       for (const grantId of targets) {
         try {
           // 폐기 범위를 함께 넘긴다. 직접 폐기와 재시도 표식이 같은 범위 조건을 쓴다(O472-02).
-          await revokeGrant(grantId, { accountId, clientId, disconnectedAt });
+          // 식별자(disconnectId·disconnectKey)를 함께 넘겨 재시도 표식이 해제 요청을 특정하게 한다(O472-02).
+          await revokeGrant(grantId, { accountId, clientId, disconnectedAt, disconnectId, disconnectKey: consentKey(accountId, clientId) });
         } catch {
           return failed("revoke_failed");
         }
@@ -157,7 +158,7 @@ export function createDisconnectService({ consent, familyRevoke, store, now = ()
       let r;
       try {
         // 폐기 범위는 마커와 같은 :d(= 해제 시각 + O-2)다. 마커·봉인·범위가 같은 값을 써야 경계가 어긋나지 않는다(MAJOR-1).
-        r = await familyRevoke({ accountId, clientId, disconnectedAt: rec.d + CONSENT_DISCONNECT_SKEW_SECONDS });
+        r = await familyRevoke({ accountId, clientId, disconnectedAt: rec.d + CONSENT_DISCONNECT_SKEW_SECONDS, disconnectId: rec.disconnectId });
       } catch {
         return { status: "incomplete", disconnectId: rec.disconnectId };
       }

@@ -23,6 +23,8 @@ export const SESSION_ABSOLUTE_SECONDS = 8 * 60 * 60;
 
 const ACCOUNT_DENIAL_REASONS = new Set(["account_not_active", "dev_ai_access_not_granted"]);
 
+// 상호작용(로그인·동의) 수명. ttl.Interaction과 동의 묶기 만료에 같은 값을 쓴다(O472-M01).
+export const CONSENT_INTERACTION_SECONDS = 3600;
 export const MCP_SCOPE = "mcp:read";
 export const ALLOWED_CLIENT_SCOPES = Object.freeze([MCP_SCOPE]);
 export const REFRESH_IDLE_SECONDS = 30 * 24 * 60 * 60; // 유휴 30일(§4.7 a)
@@ -83,9 +85,9 @@ const DAY = 24 * 60 * 60;
  * @param {{hasExplicitConsent: (args: {clientId: string, accountId: string, grantId: string}) => Promise<boolean>}} options.consent 명시 동의 저장소(주입)
  * @param {{accessTokenTTL?: number, refreshTokenTTL?: number, grantTTL?: number}} [options.lifetimes]
  */
-export function createProviderConfig({ clients, resourceId, keys, adapter, consent, accountStore, lifetimes = {}, now = () => Math.floor(Date.now() / 1000), interactionBase }) {
+export function createProviderConfig({ clients, resourceId, keys, adapter, consent, accountStore, lifetimes = {}, now = () => Math.floor(Date.now() / 1000), interactionBase, consentBinder }) {
   if (!Array.isArray(clients) || clients.length === 0) throw new Error("클라이언트 등록이 없다");
-  if (!Array.isArray(clients) || clients.length === 0) throw new Error("클라이언트 등록이 없다");
+  if (consentBinder !== undefined && typeof consentBinder !== "function") throw new Error("동의 묶기 주입이 함수가 아니다");
   const normalized = clients.map(normalizeClientMetadata);
   if (!isLoadedProviderKeys(keys)) throw new Error("Provider 키는 loadProviderKeys를 거친 값이어야 한다(로더 우회 금지)");
   if (typeof adapter !== "function") throw new Error("어댑터 팩토리가 없다");
@@ -97,8 +99,28 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
   const grantTTL = lifetimes.grantTTL ?? 90 * DAY;
 
   return {
-    // 상호작용(로그인·동의) 화면 경로. 설정이 있을 때만 바꾼다. 없으면 provider 기본값(/interaction/:uid)을 쓴다.
-    ...(interactionBase ? { interactions: { url: (ctx, interaction) => `${interactionBase}/${interaction.uid}` } } : {}),
+    // 상호작용(로그인·동의) 화면 경로. /authorize가 상호작용을 만들 때 이 함수가 불린다(라이브러리가 저장 뒤 await한다).
+    // 동의 단계 상호작용이면 그 시점의 동의 결합값을 uid에 묶는다(O472-M01). 묶는 곳은 consentBinder 하나다.
+    // 경로는 설정이 있으면 그 값, 없으면 provider 기본값(/interaction/:uid)과 같다.
+    interactions: {
+      url: async (ctx, interaction) => {
+        // 계정은 세션에서 읽는다(consent-flow가 interactionDetails의 session.accountId를 읽는 것과 같은 출처다).
+        // 값이 없으면 묶지 않는다. 묶인 값이 없으면 동의 단계가 재동의로 닫으므로 fail-closed다.
+        const accountId = interaction?.session?.accountId;
+        const clientId = interaction?.params?.client_id;
+        if (consentBinder && interaction?.prompt?.name === "consent" && typeof accountId === "string" && typeof clientId === "string") {
+          await consentBinder({
+            uid: interaction.uid,
+            accountId,
+            clientId,
+            resource: interaction.params?.resource,
+            scope: interaction.params?.scope,
+            expiresIn: CONSENT_INTERACTION_SECONDS,
+          });
+        }
+        return `${interactionBase ?? "/interaction"}/${interaction.uid}`;
+      },
+    },
     clients: normalized,
     adapter,
     jwks: keys.jwks,
@@ -177,7 +199,7 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
         if (typeof loginTs !== "number") return 1;
         return Math.max(1, Math.min(DAY, loginTs + SESSION_ABSOLUTE_SECONDS - now()));
       },
-      Interaction: 3600,
+      Interaction: CONSENT_INTERACTION_SECONDS,
     },
     rotateRefreshToken: () => true,
     issueRefreshToken: async (ctx, client, source) => {

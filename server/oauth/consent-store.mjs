@@ -127,6 +127,12 @@ export function consentKey(accountId, clientId) {
   return `Consent#${accountId}#${clientId}`;
 }
 
+// 상호작용(uid)에 묶인 동의 결합값의 키. 같은 테이블에 Consent#와 다른 접두사로 둔다(새 테이블·인덱스 없음).
+export function bindingKey(uid) {
+  if (typeof uid !== "string" || uid === "" || uid.includes("#")) throw new Error("상호작용 uid가 올바르지 않다");
+  return `ConsentBinding#${uid}`;
+}
+
 // 새 명시 동의의 TTL. 재사용·판정에서는 호출하지 않는다.
 export function consentTtl(consentedAt) {
   return consentedAt + CONSENT_RETENTION_SECONDS;
@@ -361,11 +367,16 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
       const floor = disconnectedAt + DISCONNECT_FLOOR_OFFSET_SECONDS;
       const tomb = disconnectedAt + CONSENT_RETENTION_SECONDS;
       const M = "(attribute_not_exists(#dc) OR #dc < :d)";
+      // DynamoDB는 식에서 쓰지 않는 ExpressionAttributeNames·Values 키를 ValidationException으로 거부한다.
+      // 그래서 각 분기는 자기 식에서 실제로 쓰는 이름·값만 보낸다(O472-DM01).
+      // h3(묘비)만 backlinkTracked를 쓴다. 묘비는 "이 계정·클라이언트의 Grant를 증명하지 못함"이므로 false로 쓴다(O472-M02).
+      //   true를 쓰면 백링크 목록이 없는 묘비가 빈 목록(증명된 0개)으로 읽혀 살아 있는 Grant를 놓칠 수 있다.
       const plans = {
-        h1: { set: "SET #dc = :d, #did = :id", cond: `${M} AND attribute_exists(#ttl) AND #ttl >= :floor`, values: { ":d": marker, ":floor": floor, ":id": disconnectId } },
-        h2: { set: "SET #dc = :d, #did = :id, #ttl = :floor", cond: `${M} AND attribute_exists(#ttl) AND #ttl < :floor`, values: { ":d": marker, ":floor": floor, ":id": disconnectId } },
-        h3: { set: "SET #dc = :d, #did = :id, #ttl = :tomb, #bt = :true", cond: `${M} AND attribute_not_exists(#ttl)`, values: { ":d": marker, ":tomb": tomb, ":id": disconnectId, ":true": true } },
+        h1: { set: "SET #dc = :d, #did = :id", cond: `${M} AND attribute_exists(#ttl) AND #ttl >= :floor`, names: ["#dc", "#did", "#ttl"], values: { ":d": marker, ":floor": floor, ":id": disconnectId } },
+        h2: { set: "SET #dc = :d, #did = :id, #ttl = :floor", cond: `${M} AND attribute_exists(#ttl) AND #ttl < :floor`, names: ["#dc", "#did", "#ttl"], values: { ":d": marker, ":floor": floor, ":id": disconnectId } },
+        h3: { set: "SET #dc = :d, #did = :id, #ttl = :tomb, #bt = :false", cond: `${M} AND attribute_not_exists(#ttl)`, names: ["#dc", "#did", "#ttl", "#bt"], values: { ":d": marker, ":tomb": tomb, ":id": disconnectId, ":false": false } },
       };
+      const ALL_DISCONNECT_NAMES = { "#dc": "disconnectedAt", "#did": "disconnectId", "#ttl": "ttl", "#bt": "backlinkTracked" };
       let branch = "h1";
       for (let attempt = 1; attempt <= 3; attempt += 1) {
         const plan = plans[branch];
@@ -375,7 +386,7 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
             Key: { pk },
             UpdateExpression: plan.set,
             ConditionExpression: plan.cond,
-            ExpressionAttributeNames: { "#dc": "disconnectedAt", "#ttl": "ttl", "#did": "disconnectId", "#bt": "backlinkTracked" },
+            ExpressionAttributeNames: Object.fromEntries(plan.names.map((n) => [n, ALL_DISCONNECT_NAMES[n]])),
             ExpressionAttributeValues: plan.values,
             ReturnValuesOnConditionCheckFailure: "ALL_OLD",
           }));
@@ -395,6 +406,40 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
     /** 판정용 조회(ConsistentRead). */
     async get({ accountId, clientId }) {
       return readItem(consentKey(accountId, clientId));
+    },
+
+    /**
+     * 인가 요청 시점의 동의 결합값을 상호작용(uid)에 묶는다(O472-M01, 계약 §10.2.a).
+     * /authorize가 동의 단계 상호작용을 만들 때 한 번 부른다. 그 시점에 읽은 유효한 동의의 consentRef·consentedAt만 저장한다.
+     * 유효한 동의가 없으면 아무것도 쓰지 않는다(bound:false). 이미 같은 uid에 묶였으면 덮지 않는다(조건 실패는 던진다).
+     * @returns {Promise<{bound: boolean}>}
+     */
+    async bindAuthorization({ uid, accountId, clientId, resource, scope = DEFAULT_SCOPE, expiresIn }) {
+      const pk = bindingKey(uid);
+      if (!isNumber(expiresIn) || expiresIn <= 0) throw new Error("상호작용 묶기에는 양의 만료 시간이 필요하다");
+      const clock = readClock();
+      if (!clock.ok) throw new Error(`상호작용 묶기 거부: ${clock.reason}`);
+      const rec = await readItem(consentKey(accountId, clientId));
+      if (!isValidConsent(rec, null, { now: clock.t, accountId, clientId, resource, scope, forReuse: true })) return { bound: false };
+      try {
+        await client.send(new commands.UpdateCommand({
+          TableName: tableName,
+          Key: { pk },
+          UpdateExpression: "SET #ca = :ca, #cr = :cr, #aid = :acc, #cid = :cli, #res = :res, #ttl = :ttl",
+          ConditionExpression: "attribute_not_exists(#pk)",
+          ExpressionAttributeNames: { "#pk": "pk", "#ca": "consentedAt", "#cr": "consentRef", "#aid": "accountId", "#cid": "clientId", "#res": "resource", "#ttl": "ttl" },
+          ExpressionAttributeValues: { ":ca": rec.consentedAt, ":cr": rec.consentRef, ":acc": accountId, ":cli": clientId, ":res": resource, ":ttl": clock.t + expiresIn },
+        }));
+      } catch (err) {
+        if (err?.name === "ConditionalCheckFailedException") throw new Error("이미 동의에 묶인 상호작용이다");
+        throw new StorageUnavailableError(err);
+      }
+      return { bound: true };
+    },
+
+    /** 상호작용에 묶인 동의 결합값을 읽는다(ConsistentRead). 없으면 undefined다. */
+    async getAuthorizationBinding(uid) {
+      return readItem(bindingKey(uid));
     },
 
     /**
