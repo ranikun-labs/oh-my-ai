@@ -229,11 +229,14 @@ class DynamoAdapter {
 
   async upsert(id, payload, expiresIn) {
     // Grant 발급: 쓰기 전에 동의 기록에 grantId를 조건부로 추가한다. 실패하면 던지고 grant를 쓰지 않는다(fail-closed).
+    let linked;
     if (this.model === "Grant" && this.grantBacklink) {
-      await this.grantBacklink({ accountId: payload?.accountId, clientId: payload?.clientId, grantId: id });
+      linked = await this.grantBacklink({ accountId: payload?.accountId, clientId: payload?.clientId, grantId: id });
     }
     const issuedAt = this.now();
     const item = this.buildItem(id, payload, expiresIn, issuedAt);
+    // 연결 해제 판정용: 이 grant가 근거로 삼은 동의 시각(백링크 원자 조건에서 읽음). 발급 시각과 다르다.
+    if (this.model === "Grant" && typeof linked?.consentedAt === "number") item.consentedAt = linked.consentedAt;
     const scope = rotationScope.getStore();
     const grantId = payload.grantId;
 

@@ -430,3 +430,108 @@ describe("해제 완료 페이지 GET /disconnect/consume (정적 HTML, CSP, 상
     assert.equal(none.calls.length, 0, "값이 없으면 요청을 보내지 않는다");
   });
 });
+
+// ---- 라운드 10 · Origin 정책과 해제 경로의 부작용 경계 ----
+
+describe("OAUTH_ORIGIN 정책: 설정값만 쓰고, 정확히 같은 Origin의 POST consume만 허용한다", () => {
+  const enabledWithOrigin = (origin) => ({ ...enabledEnv, OAUTH_ORIGIN: origin });
+  const consumeBody = JSON.stringify({ nonce: "A".repeat(43), interactionUid: "B".repeat(43) });
+  // 정책 검사가 통과했는지만 본다: 통과하면 쿠키 검사에서 disconnect_denied가 나온다.
+  const passedOriginCheck = (r) => JSON.parse(r.body).error !== "origin_not_allowed" && JSON.parse(r.body).error !== "origin_config_invalid";
+
+  async function consumeWith(origin, { env = enabledEnv, headers = {} } = {}) {
+    const ddb = newDynamo();
+    const disconnectHandoff = { consume: async () => ({ ok: false }) };
+    const { handler } = await assembleOAuthLambda(env, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", disconnectHandoff });
+    const h = origin === undefined ? headers : { ...headers, origin };
+    return sendEvent(handler, { method: "POST", rawPath: "/disconnect/consume", body: consumeBody, headers: h });
+  }
+
+  test("정확히 같은 Origin은 허용된다(정책 통과, 이후 쿠키 검사에서 거부)", async () => {
+    const r = await consumeWith(ISSUER);
+    assert.equal(r.statusCode, 403);
+    assert.equal(JSON.parse(r.body).error, "disconnect_denied");
+    assert.equal(passedOriginCheck(r), true);
+  });
+
+  test("null Origin은 403이다", async () => {
+    const r = await consumeWith("null");
+    assert.equal(r.statusCode, 403);
+    assert.equal(JSON.parse(r.body).error, "origin_not_allowed");
+  });
+
+  test("대소문자·포트·후행 슬래시가 다른 변형은 모두 403이다", async () => {
+    for (const variant of ["https://AUTH.example.test", "https://auth.example.test:443", "https://auth.example.test:8443", `${ISSUER}/`, "http://auth.example.test"]) {
+      const r = await consumeWith(variant);
+      assert.equal(r.statusCode, 403, variant);
+      assert.equal(JSON.parse(r.body).error, "origin_not_allowed", variant);
+    }
+  });
+
+  test("Origin 헤더가 없으면 403이다(Host 헤더로 대신하지 않는다)", async () => {
+    const r = await consumeWith(undefined, { headers: { host: "auth.example.test" } });
+    assert.equal(r.statusCode, 403);
+    assert.equal(JSON.parse(r.body).error, "origin_not_allowed");
+  });
+
+  test("X-Forwarded-Host가 같아도 Origin이 다르면 403이다", async () => {
+    const r = await consumeWith("https://evil.example.test", { headers: { "x-forwarded-host": "auth.example.test" } });
+    assert.equal(r.statusCode, 403);
+  });
+
+  test("OAUTH_ORIGIN 형식이 틀리면(후행 슬래시, http, 경로) 모든 요청이 403이다(설정 오류)", async () => {
+    for (const bad of [`${ISSUER}/`, "http://auth.example.test", "https://auth.example.test/path"]) {
+      const ddb = newDynamo();
+      const { handler } = await assembleOAuthLambda(enabledWithOrigin(bad), { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
+      const r = await sendEvent(handler, { method: "GET", rawPath: "/.well-known/oauth-protected-resource" });
+      assert.equal(r.statusCode, 403, bad);
+      assert.equal(JSON.parse(r.body).error, "origin_config_invalid", bad);
+    }
+  });
+
+  test("CORS: 허용 경로의 POST consume 응답에도, 거부 응답에도 access-control 헤더가 없다", async () => {
+    const allowed = await consumeWith(ISSUER);
+    const denied = await consumeWith("https://evil.example.test");
+    for (const r of [allowed, denied]) {
+      assert.equal(Object.keys(r.headers).some((k) => k.toLowerCase().startsWith("access-control-")), false);
+    }
+  });
+
+  test("CORS: OPTIONS preflight는 허용되지 않는다(200이거나 CORS 헤더를 주지 않는다)", async () => {
+    const ddb = newDynamo();
+    const { handler } = await assembleOAuthLambda(enabledEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", disconnectHandoff: { consume: async () => ({ ok: false }) } });
+    for (const headers of [{ origin: ISSUER }, {}]) {
+      const r = await sendEvent(handler, { method: "OPTIONS", rawPath: "/disconnect/consume", headers });
+      assert.equal(Object.keys(r.headers ?? {}).some((k) => k.toLowerCase().startsWith("access-control-")), false);
+      assert.notEqual(r.statusCode, 200, "preflight를 성공으로 응답하지 않는다");
+    }
+  });
+});
+
+describe("GET start·consume 페이지는 해제·Family 폐기를 하지 않는다", () => {
+  test("GET start: 핸드오프·폐기·해제 기록·동의 마커를 건드리지 않는다(시작 interaction만 쓴다)", async () => {
+    const ddb = newDynamo();
+    let handoffCalls = 0;
+    const disconnectHandoff = { consume: async () => { handoffCalls += 1; return { ok: false }; } };
+    const { handler } = await assembleOAuthLambda(enabledEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", disconnectHandoff });
+    const r = await sendEvent(handler, { rawQueryString: startQs() });
+    assert.equal(r.statusCode, 303);
+    assert.equal(handoffCalls, 0);
+    const rows = ddb.dump();
+    assert.equal(rows.some((row) => String(row.key.pk ?? "").startsWith("DisconnectOp#")), false, "해제 매핑을 만들지 않는다");
+    assert.equal(rows.some((row) => row.item?.disconnectedAt !== undefined), false, "동의 해제 마커를 쓰지 않는다");
+    assert.equal(rows.some((row) => row.item?.revoked === true), false, "Grant를 폐기하지 않는다");
+  });
+
+  test("GET consume 페이지: 아무 저장소도 쓰지 않고 핸드오프도 부르지 않는다", async () => {
+    const ddb = newDynamo();
+    let handoffCalls = 0;
+    const before = ddb.dump().length;
+    const disconnectHandoff = { consume: async () => { handoffCalls += 1; return { ok: false }; } };
+    const { handler } = await assembleOAuthLambda(enabledEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", disconnectHandoff });
+    const r = await sendEvent(handler, { method: "GET", rawPath: "/disconnect/consume", rawQueryString: "nonce=x" });
+    assert.equal(r.statusCode, 200);
+    assert.equal(handoffCalls, 0);
+    assert.equal(ddb.dump().length, before, "페이지 응답은 저장소를 건드리지 않는다");
+  });
+});

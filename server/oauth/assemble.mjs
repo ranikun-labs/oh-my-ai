@@ -43,10 +43,12 @@ const plainHttpsUrl = (raw) => {
   const parsed = new URL(u);
   return parsed.search === "" && parsed.hash === "" && !u.includes("#") ? u : null;
 };
+// OAUTH_ORIGIN은 정확한 https origin 문자열만 받는다(https://host[:port], 경로·후행 슬래시·대문자 호스트 없음).
+// Host·X-Forwarded-Host 헤더에서 만들지 않는다. 형식이 틀리면 null이다.
 const httpsOrigin = (raw) => {
   const u = httpsUrl(raw);
   if (u === null) return null;
-  return new URL(u).origin === u.replace(/\/$/, "") ? u.replace(/\/$/, "") : null;
+  return new URL(u).origin === u ? u : null;
 };
 
 const pathOrNull = (raw) => (typeof raw === "string" && raw.startsWith("/") && raw.length > 1 && !raw.endsWith("/") && !/[?#]|\.\./.test(raw) ? raw : null);
@@ -98,8 +100,11 @@ export function readOAuthEnv(env) {
   const consentPath = pathOrNull(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.consentPath));
   const reconsentUrl = httpsUrl(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl));
   const disconnectReturnUrl = plainHttpsUrl(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.disconnectReturnUrl));
-  const origin = httpsOrigin(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.origin));
-  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, consentPath, reconsentUrl, disconnectReturnUrl, origin };
+  const originRaw = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.origin);
+  const origin = originRaw === null ? null : httpsOrigin(originRaw);
+  // OAUTH_ORIGIN이 주어졌는데 형식이 틀리면 설정 오류다. 호출자는 모든 요청을 403으로 닫는다.
+  const originInvalid = originRaw !== null && origin === null;
+  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, consentPath, reconsentUrl, disconnectReturnUrl, origin, originInvalid };
 }
 
 function unavailableHandler() {
@@ -124,6 +129,11 @@ function unavailableHandler() {
 export async function assembleOAuthLambda(env, deps) {
   const cfg = readOAuthEnv(env ?? {});
   if (cfg === null) return { handler: unavailableHandler(), service: null };
+  if (cfg.originInvalid) {
+    // OAUTH_ORIGIN 형식 오류: 모든 요청을 403으로 닫는다(설정 오류, 원인 값은 응답에 넣지 않는다).
+    const deny = async () => ({ statusCode: 403, headers: { "content-type": "application/json", "cache-control": "no-store" }, body: JSON.stringify({ error: "origin_config_invalid", error_description: "OAuth Origin 설정이 올바르지 않아 거부합니다." }), isBase64Encoded: false });
+    return { handler: deny, service: null };
+  }
   const now = deps.now ?? (() => Math.floor(Date.now() / 1000));
   try {
     const { dynamoClient: client, commands } = deps;
