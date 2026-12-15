@@ -821,11 +821,11 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(verifyIn(draftEnv).stopped_reason, "review_receipt_insufficient");
   n++; console.log("ok - RPL-395: DRAFT 정책의 review_grades는 실행 판정에 쓰지 않는다");
 
-  // 깨진 비공개 정책(비활성 모델 참조)은 검증 실패로 보고 legacy 로 판정한다(HIGH 거부 유지).
+  // 깨진 비공개 정책(비활성 모델 참조)은 파일이 있는데 검증에 실패한 것이다. RPL-511: legacy 로 넘기지 않고 정책 문제로 차단한다(fail-closed).
   const brokenEnv = privEnvWith(privPolicy({ review_grades: { gate: [{ provider: "anthropic", model: "prov-c-m3", effort: "high" }] } }), "broken");
   clearReceipts(); putReceipt(codexGate({ grade: "high", reviewer_effort: "medium" }));
-  assert.equal(verifyIn(brokenEnv).stopped_reason, "review_receipt_insufficient");
-  n++; console.log("ok - RPL-395: 검증 실패한 비공개 정책은 판정에 쓰지 않고 legacy 로 간다(HIGH 거부 유지)");
+  assert.equal(verifyIn(brokenEnv).stopped_reason, "review_receipt_policy_invalid");
+  n++; console.log("ok - RPL-395/RPL-511: 검증 실패한 비공개 정책 파일은 legacy 로 넘기지 않고 정책 문제로 차단한다");
 
   // 영수증 provider 필드 형식 검사: 허용되지 않은 값은 형식 오류로 거부한다.
   clearReceipts(); putRaw(codexGate({ reviewer_provider: "bogus" }));
@@ -1702,6 +1702,124 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(denied(squashOut), true);
   assert.match(reasonOf(squashOut), new RegExp(`merge_method=${active.mergeMethod}`), "훅 거부 사유는 활성 정책의 병합 방식을 말해야 한다");
   n++; console.log("ok - RPL-511 #417 (d): 훅·검증·pr-finish 기본 경로는 같은 활성 정책(신뢰 기준)을 쓴다");
+}
+
+// ---- 13. RPL-511: 별칭 정규화 + ADVISORY(low·standard) 미확인 모델·강도 경고 통과, 금지·정책 손상은 계속 차단 ----
+// 가짜 ID(fx-*)만 쓴다. fx-haiku-9 는 비활성(금지), fx-sonnet-1·2 는 같은 별칭 대응이 둘이다(모호).
+{
+  const r511Eff = { low: true, medium: true, high: true, xhigh: false, max: false };
+  const r511Models = [
+    { provider: "anthropic", family: "fx-opus", version: "5", id: "fx-opus-5", enabled: true, efforts: r511Eff, modes: { standard: true, fast: false } },
+    { provider: "anthropic", family: "fx-sonnet", version: "1", id: "fx-sonnet-1", enabled: true, efforts: r511Eff, modes: { standard: true, fast: false } },
+    { provider: "anthropic", family: "fx-sonnet", version: "2", id: "fx-sonnet-2", enabled: true, efforts: r511Eff, modes: { standard: true, fast: false } },
+    { provider: "anthropic", family: "fx-haiku", version: "9", id: "fx-haiku-9", enabled: false, efforts: r511Eff, modes: { standard: true, fast: false } },
+  ];
+  const r511Policy = privPolicy({
+    models: r511Models,
+    review_grades: {
+      low: [{ provider: "anthropic", model: "fx-opus-5", effort: "low" }],
+      standard: [{ provider: "anthropic", model: "fx-opus-5", effort: "medium" }],
+      gate: [{ provider: "anthropic", model: "fx-opus-5", effort: "high" }],
+    },
+  });
+  const r511Env = privEnvWith(r511Policy, "rpl511");
+  const cfgBad = join(stateHome, "cfg-rpl511-bad");
+  mkdirSync(join(cfgBad, "oh-my-ai"), { recursive: true });
+  writeFileSync(join(cfgBad, "oh-my-ai", "model-policy.json"), "{not json");
+  const badEnv = { ...env, XDG_CONFIG_HOME: cfgBad };
+  // 강도 미확인(UNKNOWN) 영수증. 요청 강도는 medium 이 기본이다.
+  const unk = (o = {}) => good({
+    grade: "standard", reviewer_model: "claude-opus-4", reviewer_effort: "medium", reviewer_effort_requested: "medium",
+    reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only", ...o,
+  });
+  const vb = (e, base = "dev", sha = SHA) => verifyReviewReceipt({ repo: REPO, pr: PR, sha, env: e, root: ROOT, base });
+  const EVID = "review_receipt_evidence_insufficient";
+  const put511 = (o) => { clearReceipts(); writeReviewReceipt(unk(o), { root: ROOT }); };
+  const check511 = (name, fn) => { fn(); n++; console.log(`ok - ${name}`); };
+
+  // 판정 표(입력 → 결과). 모든 케이스가 같은 fixture 정책·같은 base 규칙을 쓴다.
+  // (1) #468 재현: opus 별칭 + standard + dev + 강도 UNKNOWN → 통과(경고). 정규화 전 코드에서는 EVID 로 실패한다(FAIL→PASS).
+  check511("RPL-511 #468: opus 별칭 + standard + dev + 강도 UNKNOWN 은 경고와 함께 통과한다", () => {
+    put511({ reviewer_model: "opus" });
+    const r = vb(r511Env);
+    assert.equal(r.ok, true, `통과해야 한다: ${r.message}`);
+    assert.match(r.warning ?? "", /경고/, "ADVISORY 통과는 경고를 남겨야 한다");
+  });
+  // (2) 미등록 모델 + standard + dev → 통과(경고).
+  check511("RPL-511: 미등록 모델 + standard + dev + UNKNOWN 은 경고와 함께 통과한다", () => {
+    put511({ reviewer_model: "fx-unknown-7" });
+    const r = vb(r511Env);
+    assert.equal(r.ok, true, `통과해야 한다: ${r.message}`);
+    assert.match(r.warning ?? "", /비공개 정책에서 찾지 못해/);
+  });
+  // (3) enabled:false 모델(정식 ID) → standard 에서도 차단.
+  check511("RPL-511: 비활성(enabled:false) 모델은 standard 에서도 차단한다", () => {
+    put511({ reviewer_model: "fx-haiku-9" });
+    const r = vb(r511Env);
+    assert.equal(r.ok, false);
+    assert.equal(r.stopped_reason, EVID, r.message);
+  });
+  // (4) 별칭이 금지 모델로 정규화되는 경우 → 차단(저장된 원문 별칭을 check 경로에서 정규화).
+  check511("RPL-511: 별칭(haiku)이 금지 모델(fx-haiku-9)로 정규화되면 차단한다", () => {
+    put511({ reviewer_model: "haiku" });
+    const r = vb(r511Env);
+    assert.equal(r.ok, false, "별칭으로 금지 모델을 우회하면 안 된다");
+    assert.equal(r.stopped_reason, EVID, r.message);
+  });
+  // (5) 비활성 강도(xhigh 는 이 모델에서 false) → 차단.
+  check511("RPL-511: 요청 강도가 모델에서 비활성(xhigh)이면 standard 여도 차단한다", () => {
+    put511({ reviewer_model: "opus", reviewer_effort: "xhigh", reviewer_effort_requested: "xhigh" });
+    const r = vb(r511Env);
+    assert.equal(r.ok, false);
+    assert.equal(r.stopped_reason, EVID, r.message);
+  });
+  // (6) 정책 파일 손상 → 차단(legacy 로 넘기지 않는다, fail-closed).
+  check511("RPL-511: 정책 파일이 손상되면 UNKNOWN 영수증도 정책 문제로 차단한다", () => {
+    put511({ reviewer_model: "opus" });
+    const r = vb(badEnv);
+    assert.equal(r.ok, false);
+    assert.equal(r.stopped_reason, "review_receipt_policy_invalid", r.message);
+  });
+  // (7) gate + 미등록 모델 또는 UNKNOWN → 차단(ADVISORY 완화는 low·standard 만).
+  check511("RPL-511: gate 등급은 미등록 모델이나 UNKNOWN 이면 차단한다", () => {
+    put511({ reviewer_model: "fx-unknown-7", grade: "gate" });
+    const r = vb(r511Env);
+    assert.equal(r.ok, false);
+    assert.equal(r.stopped_reason, EVID, r.message);
+  });
+  // (8) main 대상 → 차단(통합 브랜치가 아니다).
+  check511("RPL-511: main 대상은 standard 의 UNKNOWN 이어도 차단한다", () => {
+    put511({ reviewer_model: "opus" });
+    const r = vb(r511Env, "main");
+    assert.equal(r.ok, false);
+    assert.equal(r.stopped_reason, RR.RECEIPT_REASON.insufficient, r.message);
+  });
+  // (9) 별칭이 모호하면(fx-sonnet-1·2) 정규화하지 않는다: 요청 식별 원문은 그대로, 근거는 UNKNOWN.
+  check511("RPL-511: 대응이 2개인 별칭(sonnet)은 정규화하지 않고 UNKNOWN 근거를 남긴다", () => {
+    const f = RR.recordModelFields("claude", "sonnet", r511Policy);
+    assert.equal(f.reviewer_model, "sonnet", "모호한 별칭을 골라 정규화하면 안 된다");
+    assert.equal(f.resolution, "UNKNOWN_AMBIGUOUS");
+    const u = RR.recordModelFields("claude", "opus", r511Policy);
+    assert.equal(u.reviewer_model, "fx-opus-5", "유일한 별칭은 정식 ID 로 정규화한다");
+    assert.equal(u.resolution, "ALIAS");
+  });
+  // (10) 별칭 중 금지 모델이 섞인 모호한 별칭은 판정하지 않는다(우회 차단).
+  check511("RPL-511: 모호한 별칭 중 금지(비활성) 모델이 섞이면 판정하지 않는다", () => {
+    const mixed = { ...r511Policy, models: [...r511Models, { provider: "anthropic", family: "fx-haiku", version: "8", id: "fx-haiku-8", enabled: true, efforts: r511Eff, modes: { standard: true, fast: false } }] };
+    const a = RR.resolveModelAlias(mixed, "anthropic", "haiku");
+    assert.equal(a.status, "ambiguous");
+    assert.equal(a.blocked, true, "금지 모델이 섞이면 blocked 여야 한다");
+    put511({ reviewer_model: "haiku" });
+    const r = verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env: privEnvWith(mixed, "rpl511-mixed"), root: ROOT, base: "dev" });
+    assert.equal(r.ok, false, r.message);
+  });
+  // (11) STRICT 보존: 기록 시 정규화는 정식 ID 로 저장하고 요청 원문을 남긴다(관측 강도 필드는 채우지 않는다).
+  check511("RPL-511: 기록 시 별칭은 정식 ID 로 정규화되고 원문은 reviewer_model_requested 에 남는다", () => {
+    const f = RR.recordModelFields("claude", "opus", r511Policy);
+    assert.equal(f.reviewer_model, "fx-opus-5");
+    assert.equal(f.resolution, "ALIAS");
+    assert.equal(RR.receiptShapeProblem({ ...unk({ reviewer_model: f.reviewer_model }), reviewer_model_requested: "opus" }), null);
+  });
 }
 
 rmSync(stateHome, { recursive: true, force: true });
