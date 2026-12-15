@@ -41,7 +41,7 @@ async function setup({ mode = "ok" } = {}) {
   await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-gate" });
   const issued = await invites.issueInvite({ email: EMAIL });
   const identity = fakeIdentity(mode);
-  const gate = createSignupGate({ inviteStore: invites, identityPort: identity, ownerBinding: "gate-test-binding" });
+  const gate = createSignupGate({ inviteStore: invites, identityPort: identity });
   return { fake, apps, invites, identity, gate, token: issued.token, setTime: (v) => { t = v; } };
 }
 
@@ -54,7 +54,8 @@ test("예약 확정 뒤에만 티켓을 돌려준다(성공 경로)", async () =
   assert.equal(s.identity.calls.length, 1);
   const call = s.identity.calls[0];
   assert.equal(call.generation, 0, "신규 예약의 직전 세대는 0");
-  assert.equal(call.ownerBinding, "gate-test-binding");
+  assert.equal(call.ownerEmail, EMAIL, "Beta는 정규화 이메일만 넘기고 HMAC 결합값은 계산하지 않는다");
+  assert.equal("ownerBinding" in call, false);
   assert.equal(call.ticketHash, hashInviteToken(r.signupTicket), "원문 티켓이 아니라 해시만 넘긴다");
   assert.equal(call.ticketExpiresAt, r.signupTicketExpiresAt);
 });
@@ -110,11 +111,10 @@ test("소비가 실패하면 예약을 호출하지 않는다(잘못된 토큰)"
   assert.equal(s.identity.calls.length, 0);
 });
 
-test("ownerBinding과 identityPort 주입이 없으면 게이트를 만들지 않는다(fail-closed)", async () => {
+test("identityPort 주입이 없으면 게이트를 만들지 않는다(fail-closed)", async () => {
   const s = await setup();
-  assert.throws(() => createSignupGate({ inviteStore: s.invites, identityPort: s.identity }), BetaInputError);
-  assert.throws(() => createSignupGate({ inviteStore: s.invites, identityPort: s.identity, ownerBinding: "" }), BetaInputError);
-  assert.throws(() => createSignupGate({ inviteStore: s.invites, ownerBinding: "x" }), /reserveSignup 주입이 없다/);
+  assert.throws(() => createSignupGate({ inviteStore: s.invites }), /reserveSignup 주입이 없다/);
+  assert.throws(() => createSignupGate({ identityPort: s.identity }), /consumeInvite 주입이 없다/);
 });
 
 test("원문 티켓과 초대 토큰은 저장 항목에 남지 않는다", async () => {
