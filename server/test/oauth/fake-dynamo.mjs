@@ -190,15 +190,28 @@ function applyUpdateExpression(input, existing) {
   const names = input.ExpressionAttributeNames ?? {};
   const values = input.ExpressionAttributeValues ?? {};
   const expr = String(input.UpdateExpression ?? "");
-  const m = expr.match(/^(?:SET (.*?))?(?: ?REMOVE (#\w+))?$/);
-  if (!m || (m[1] === undefined && m[2] === undefined)) throw new UnsupportedConditionError(`갱신식 ${expr}`);
-  const next = { ...(existing ? JSON.parse(JSON.stringify(existing)) : { ...input.Key }) };
+  // SET, ADD(집합 값만), REMOVE 조합을 지원한다. 그 밖의 갱신식은 UnsupportedConditionError다.
+  const m = expr.match(/^(?:SET (.*?))?(?: ?ADD (.*?))?(?: ?REMOVE (#\w+))?$/);
+  if (!m || (m[1] === undefined && m[2] === undefined && m[3] === undefined)) throw new UnsupportedConditionError(`갱신식 ${expr}`);
+  const next = { ...(existing ? structuredClone(existing) : { ...input.Key }) };
   if (m[1] !== undefined) {
     for (const a of splitTopLevel(m[1])) applySet(next, names, values, a);
   }
   if (m[2] !== undefined) {
-    if (!(m[2] in names)) throw validation(`정의되지 않은 이름 자리표시자 ${m[2]}`);
-    delete next[names[m[2]]];
+    for (const a of splitTopLevel(m[2])) {
+      const [n, v] = a.trim().split(/\s+/);
+      if (!(n in names) || !/^#\w+$/.test(n ?? "")) throw validation(`정의되지 않은 이름 자리표시자 ${n}`);
+      if (!/^:\w+$/.test(v ?? "") || !(v in values)) throw validation(`정의되지 않은 값 자리표시자 ${v}`);
+      const add = values[v];
+      if (!(add instanceof Set)) throw new UnsupportedConditionError(`ADD 값은 집합이어야 한다 ${v}`);
+      const attr = names[n];
+      const cur = next[attr] instanceof Set ? next[attr] : new Set();
+      next[attr] = new Set([...cur, ...add]);
+    }
+  }
+  if (m[3] !== undefined) {
+    if (!(m[3] in names)) throw validation(`정의되지 않은 이름 자리표시자 ${m[3]}`);
+    delete next[names[m[3]]];
   }
   return next;
 }
@@ -247,7 +260,7 @@ export function createFakeDynamo({ gsiLagMs = 0, schemas = {}, allOldShape = "pl
     if (!tables.has(name)) tables.set(name, new Map());
     return tables.get(name);
   };
-  const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+  const clone = (v) => (v === undefined ? undefined : structuredClone(v));
   const schemaOf = (tableName) => {
     const s = keySchemas[tableName];
     if (s === undefined) {

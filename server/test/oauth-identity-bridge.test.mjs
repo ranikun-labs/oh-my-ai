@@ -157,10 +157,10 @@ describe("interactionHandler: uid·쿠키 게이트 → 소비 → 세션 완료
 
   test("소비 성공 시에만 finishInteraction을 uid·accountId와 함께 부르고, 그 응답을 낸다", async () => {
     let seen;
-    const handler = make(okConsumer({ n: 0 }), { finishInteraction: async (ctx) => { seen = ctx; return { statusCode: 302, headers: { location: "https://client.example.test/cb" } }; } });
+    const handler = make(okConsumer({ n: 0 }), { finishInteraction: async ({ invokeNode, ...rest }) => { seen = { rest, hasInvoke: typeof invokeNode }; return { statusCode: 302, headers: { location: "https://client.example.test/cb" } }; } });
     const res = await handler(req(`?bridge=${NONCE}&uid=${UID}`));
     assert.equal(res.statusCode, 302);
-    assert.deepEqual(seen, { uid: UID, accountId: ACCOUNT, clientId: CLIENT_ID });
+    assert.deepEqual(seen.rest, { uid: UID, accountId: ACCOUNT, clientId: CLIENT_ID });
   });
 });
 

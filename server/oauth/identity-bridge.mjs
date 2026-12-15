@@ -146,7 +146,7 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
   const denied = () => ({ statusCode: 403, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "login_denied" }) });
   const storageUnavailableResponse = () => ({ statusCode: 503, headers: { "content-type": "application/json", "retry-after": "5" }, body: JSON.stringify({ error: "StorageUnavailable", error_description: "저장소가 일시적으로 응답하지 않는다. 잠시 후 다시 시도한다." }) });
   const unavailable = () => ({ statusCode: 503, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "LoginUnavailable", error_description: "로그인 세션 연결이 아직 없다." }) });
-  return async function loginInteraction({ path, query, headers }) {
+  return async function loginInteraction({ path, query, headers, invokeNode }) {
     if (path !== callbackPath) return { statusCode: 404, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "not_found" }) };
     const cookieUid = readCookie(headers, INTERACTION_COOKIE);
     if (typeof cookieUid !== "string" || cookieUid === "") return denied();
@@ -163,6 +163,6 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
     }
     if (!result.ok) return denied();
     if (typeof finishInteraction !== "function") return unavailable();
-    return finishInteraction({ uid: cookieUid, accountId: result.accountId, clientId: result.clientId });
+    return finishInteraction({ uid: cookieUid, accountId: result.accountId, clientId: result.clientId, invokeNode });
   };
 }
