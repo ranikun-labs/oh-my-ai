@@ -193,9 +193,9 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
   test("(2b) 해제 뒤 백링크: 근거 동의가 해제 이전(consentedAt <= :d)이면 발급 자체가 거부된다(실제 조건식)", async () => {
     const consentTable = "test-consent-race";
     const ddb = createFakeDynamo({ schemas: { [consentTable]: Object.freeze(["pk"]) } });
-    await createConsentStore({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD, syncState: () => "synced" })
+    await createConsentStore({ familyComplete: async () => true, client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD, syncState: () => "synced" })
       .record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "r" });
-    await createConsentStore({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => D, syncState: () => "synced" })
+    await createConsentStore({ familyComplete: async () => true, client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => D, syncState: () => "synced" })
       .disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx", disconnectedAt: D });
     const backlink = createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => D + 1 });
     await assert.rejects(backlink({ accountId: ACC, clientId: CLI, grantId: "late-issue" }));
@@ -205,7 +205,7 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
     const ddb = createFakeDynamo({ schemas: { ["test-consent-reconsent"]: Object.freeze(["pk"]) } });
     const consentTable = "test-consent-reconsent";
     const tokenTable = "live-token-table";
-    const consent = createConsentStore({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD, syncState: () => "synced" });
+    const consent = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD, syncState: () => "synced" });
     await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "old" });
     const backlinkOld = createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD });
     const adapterOld = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: tokenTable, now: () => T_OLD, grantBacklink: backlinkOld });
@@ -241,7 +241,7 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
     const ddb = createFakeDynamo({ schemas: { ["test-consent-resave"]: Object.freeze(["pk"]) } });
     const consentTable = "test-consent-resave";
     const tokenTable = "live-token-table";
-    const consent = createConsentStore({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD, syncState: () => "synced" });
+    const consent = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD, syncState: () => "synced" });
     await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "old" });
     const adapterAt = (t, consentedAt) => createDynamoAdapterFactory({
       client: ddb.client, commands: fakeCommands, tableName: tokenTable, now: () => t,
@@ -260,7 +260,7 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
     const ddb = createFakeDynamo({ schemas: { ["test-consent-order"]: Object.freeze(["pk"]) } });
     const consentTable = "test-consent-order";
     const tokenTable = "live-token-table";
-    const consent = createConsentStore({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD, syncState: () => "synced" });
+    const consent = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD, syncState: () => "synced" });
     await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "o" });
     // 1) 백링크: grantId가 동의 기록에 먼저 들어간다(Grant 쓰기 전).
     await createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD })({ accountId: ACC, clientId: CLI, grantId: "g-late" });
@@ -295,7 +295,7 @@ describe("라운드 11 · 쓰기 뒤 봉인 확인: 발급과 해제 경쟁을 �
   const CONS = "test-consent-seal";
   const setupSeal = () => {
     const ddb = createFakeDynamo({ schemas: { [CONS]: Object.freeze(["pk"]) } });
-    const consent = createConsentStore({ client: ddb.client, commands: fakeCommands, tableName: CONS, now: () => T_OLD, syncState: () => "synced" });
+    const consent = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands: fakeCommands, tableName: CONS, now: () => T_OLD, syncState: () => "synced" });
     return { ddb, consent };
   };
 

@@ -184,10 +184,30 @@ const chooseDisconnectBranch = (old, floor) => {
  * @param {() => number} [options.now] OAuth 시계(초). 테스트는 주입한다.
  * @param {() => string} [options.syncState] 시계 동기화 상태 판독. "synced"일 때만 시계를 믿는다. 없거나 다른 값이면 UNKNOWN으로 보고 판정을 거부한다(계약 (k), fail-closed).
  */
+/**
+ * S6 완료 확인(계약 §10.2.a S6 (나)). 해제 마커 시각(disconnectedAt) 기준 범위 안 Grant(consentedAt <= disconnectedAt, 또는 근거 시각 없는 부재 후보)가
+ * 모두 revoked이거나 없음이면 true다. 열거가 불완전하거나 확인이 실패하면 false다(호출자는 false를 "처리 중"으로 거부한다).
+ * 마커 표식이 있다는 사실만으로는 완료로 보지 않는다. 확인 수단은 열거 증명(P3)이다.
+ * @param {{enumerate: Function, confirmRevoked: (grantId: string) => Promise<boolean>}} deps
+ */
+export function createFamilyCompletion({ enumerate, confirmRevoked }) {
+  if (typeof enumerate !== "function" || typeof confirmRevoked !== "function") throw new Error("완료 확인 주입이 없다");
+  return async function familyComplete({ accountId, clientId, disconnectedAt }) {
+    const e = await enumerate({ accountId, clientId });
+    if (!e || e.complete !== true || !Array.isArray(e.grants)) return false;
+    for (const g of e.grants) {
+      if (g.consentedAt !== undefined && g.consentedAt > disconnectedAt) continue; // 해제 뒤 재동의 grant는 범위 밖(보존)
+      if ((await confirmRevoked(g.grantId)) !== true) return false;
+    }
+    return true;
+  };
+}
+
 // 주입 클라이언트 요구사항(계약 (f) W 정의): Consent 쓰기는 SDK 자동 재시도를 끄고(maxAttempts 1) 1회만 보낸다.
 // 실제 클라이언트 생성 옵션은 연결 PR이 maxAttempts: 1로 만든다. 미설정·1이 아닌 숫자는 생성 시 거부하고, 함수(Provider)·retryStrategy는 첫 쓰기 전 await로 판독해 1이 아니거나 판독 불가면 거부한다(fail-closed). 실제 SDK v3 provider 값의 판독은 UNKNOWN이며 연결 PR에서 실측한다.
-export function createConsentStore({ client, commands, tableName, now = defaultNow, syncState }) {
+export function createConsentStore({ client, commands, tableName, now = defaultNow, syncState, familyComplete }) {
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
+  if (familyComplete !== undefined && typeof familyComplete !== "function") throw new Error("폐기 완료 확인 주입이 함수가 아니다");
   // 생성 시점에 숫자로 노출된 값은 바로 검사한다. 미설정·숫자 아님·1이 아니면 거부한다(fail-closed).
   // Provider 함수는 생성 시점에 못 읽으므로 첫 쓰기 전에 effectiveAttempts로 await 판독하고 결과를 캐시한다.
   const topAttempts = client.config?.maxAttempts;
@@ -242,8 +262,8 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
      * - 재조회 자체가 실패하면 실제 실패로 본다(fail-closed).
      * @param {object} p
      * @param {string} p.consentRef 이번 핸드오프 nonce 해시(멱등 판정용). 빈 값이면 거부한다.
-     * 계약 메모(연결 PR 범위, 구현 안 함): Family 폐기(§10.2.a S4 ②)는 `consentedAt <= :d`(경계값 포함)로 제한한다. 폐기가 끝나기 전 재동의는 "처리 중"으로 거부한다(Q-447-1 결정, 연결 PR에서 구현). 이 함수는 아직 재동의를 막지 않는다.
-     * @returns {Promise<{written: true, idempotent: boolean} | {written: false, reason: "stale" | "write_unknown" | "read_failed" | "clock_unknown" | "clock_reversed" | "client_unverified"}>}
+     * S6(Q-447-1): 해제 마커가 있으면 `familyComplete`가 참일 때만 쓴다. 아니면 "처리 중"(disconnect_in_progress)이나 상태 불명(disconnect_state_unknown)으로 거부한다. 확인한 마커 값은 쓰기 조건에 함께 넣는다.
+     * @returns {Promise<{written: true, idempotent: boolean} | {written: false, reason: "stale" | "write_unknown" | "read_failed" | "clock_unknown" | "clock_reversed" | "client_unverified" | "disconnect_in_progress" | "disconnect_state_unknown"}>}
      */
     async record({ accountId, clientId, resource, scope = DEFAULT_SCOPE, consentedAt, consentRef }) {
       try { await verifyClient(); } catch { return { written: false, reason: "client_unverified" }; }
@@ -255,14 +275,35 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
       if (!clock.ok) return { written: false, reason: clock.reason };
       // (f3) 경계 포함 거부: consentedAt == now − 70은 거부한다. 쓰기 전이므로 명령을 보내지 않는다.
       if (!(consentedAt > clock.t - CONSENT_FRESHNESS_SECONDS)) return { written: false, reason: "stale" };
+      // S6(Q-447-1, 계약 §10.2.a S6 (가)·(나)): 해제 마커가 있으면 범위 안 Grant가 모두 revoked(또는 없음)로 확인된 뒤에만 쓴다.
+      // 확인 전이면 "처리 중"으로 거부하고, 상태를 읽지 못하면 거부한다(fail-closed). 마커의 존재만으로 완료를 판단하지 않는다.
+      let seen;
+      try {
+        seen = await readItem(pk);
+      } catch {
+        return { written: false, reason: "read_failed" };
+      }
+      const seenDc = seen?.disconnectedAt;
+      if (seenDc !== undefined) {
+        if (typeof familyComplete !== "function") return { written: false, reason: "disconnect_state_unknown" };
+        let done;
+        try {
+          done = await familyComplete({ accountId, clientId, disconnectedAt: seenDc });
+        } catch {
+          return { written: false, reason: "disconnect_state_unknown" };
+        }
+        if (done !== true) return { written: false, reason: "disconnect_in_progress" };
+      }
+      // 확인한 마커 값이 쓰기 시점까지 그대로여야 한다. 확인 뒤 새 해제 마커가 생기면 조건 실패로 거부한다(경쟁 fail-closed).
+      const dcCondition = seenDc === undefined ? "attribute_not_exists(#dc)" : "#dc = :seenDc";
       try {
         await client.send(new commands.UpdateCommand({
           TableName: tableName,
           Key: { pk },
           UpdateExpression: "SET #ca = :new, #ttl = :ttl, #aid = :acc, #cid = :cli, #res = :res, #scp = :scp, #cr = :ref",
-          ConditionExpression: "(attribute_not_exists(#ca) OR #ca < :new) AND (attribute_not_exists(#dc) OR #dc < :new)",
+          ConditionExpression: `(attribute_not_exists(#ca) OR #ca < :new) AND (attribute_not_exists(#dc) OR #dc < :new) AND ${dcCondition}`,
           ExpressionAttributeNames: { "#ca": "consentedAt", "#ttl": "ttl", "#aid": "accountId", "#cid": "clientId", "#res": "resource", "#scp": "scope", "#dc": "disconnectedAt", "#cr": "consentRef" },
-          ExpressionAttributeValues: { ":new": consentedAt, ":ttl": consentTtl(consentedAt), ":acc": accountId, ":cli": clientId, ":res": resource, ":scp": scope, ":ref": consentRef },
+          ExpressionAttributeValues: { ":new": consentedAt, ":ttl": consentTtl(consentedAt), ":acc": accountId, ":cli": clientId, ":res": resource, ":scp": scope, ":ref": consentRef, ...(seenDc === undefined ? {} : { ":seenDc": seenDc }) },
         }));
         return { written: true, idempotent: false };
       } catch (err) {

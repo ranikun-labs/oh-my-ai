@@ -14,7 +14,7 @@
 //   OAUTH_COOKIE_KEYS_PARAM    쿠키 Keygrip 키 Parameter 이름
 import { createOAuthService } from "./handler.mjs";
 import { createOAuthLambdaHandler } from "./lambda-entry.mjs";
-import { createConsentStore, createGrantBacklink, createGrantSeal, grantIdsOf, isValidConsent } from "./consent-store.mjs";
+import { createConsentStore, createFamilyCompletion, createGrantBacklink, createGrantSeal, grantIdsOf, isValidConsent } from "./consent-store.mjs";
 import { createDynamoAdapterFactory, createDynamoReadStore, pkFor } from "./dynamo-adapter.mjs";
 import { CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider-config.mjs";
 import { createDisconnectService, createFamilyRevoke } from "./disconnect.mjs";
@@ -138,7 +138,16 @@ export async function assembleOAuthLambda(env, deps) {
   try {
     const { dynamoClient: client, commands } = deps;
     const readStore = createDynamoReadStore({ client, commands, tableName: cfg.tokenTable, accountStatusTable: cfg.accountStatusTable });
-    const consentStore = createConsentStore({ client, commands, tableName: cfg.consentTable, now, syncState: deps.syncState });
+    // S6(계약 §10.2.a S6): 해제 마커가 있으면 범위 안 Grant가 모두 revoked(또는 없음)로 확인된 뒤에만 재동의를 쓴다.
+    // 열거·확인 실패는 "처리 중"으로 거부한다(fail-closed). 열거 증명(P3)이 없으면 항상 거부한다.
+    const familyComplete = deps.familyComplete ?? createFamilyCompletion({
+      enumerate: createBacklinkEnumerator({ client, commands, grantTable: cfg.tokenTable, consentTable: cfg.consentTable }),
+      confirmRevoked: async (grantId) => {
+        const out = await client.send(new commands.GetCommand({ TableName: cfg.tokenTable, Key: { pk: pkFor("Grant", grantId) }, ConsistentRead: true }));
+        return !out?.Item || out.Item.revoked === true;
+      },
+    });
+    const consentStore = createConsentStore({ client, commands, tableName: cfg.consentTable, now, syncState: deps.syncState, familyComplete });
     // Grant 발급 백링크: 동의 기록의 grantIds에 grantId를 조건부로 추가한다. 실패하면 발급을 막는다(fail-closed).
     const grantBacklink = createGrantBacklink({ client, commands, tableName: cfg.consentTable, now });
     // Grant 쓰기 뒤 해제 마커 봉인 확인(발급과 해제 경쟁 봉쇄, 계약 (h)·S3). 읽기 실패는 발급을 막는다.

@@ -29,7 +29,7 @@ const SYNCED = () => "synced";
 // 기본 OAuth 시계는 T1로 고정한다. 신선도 조건(now − 70초)이 모든 기존 동의 시각을 통과시키도록 한다.
 function setup(now = () => T1) {
   const ddb = createFakeDynamo();
-  const store = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now, syncState: SYNCED });
+  const store = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands, tableName: TABLE, now, syncState: SYNCED });
   const rec = () => ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
   // 같은 consentedAt이면 같은 ref를 쓴다(같은 시도). 다른 시도를 흉내 내려면 ref를 넘긴다.
   const consent = (consentedAt, ref = `ref-${consentedAt}`) => store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt, consentRef: ref });
@@ -51,7 +51,7 @@ function setupRecorded(now = () => T1) {
   const ddb = createFakeDynamo();
   const sent = [];
   const wrapped = { config: { maxAttempts: 1 }, send: async (cmd) => { sent.push(cmd); return ddb.client.send(cmd); } };
-  const store = createConsentStore({ client: wrapped, commands, tableName: TABLE, now, syncState: SYNCED });
+  const store = createConsentStore({ familyComplete: async () => true, client: wrapped, commands, tableName: TABLE, now, syncState: SYNCED });
   return { ddb, store, sent, rec: () => ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }) };
 }
 
@@ -236,7 +236,7 @@ describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W_max) · 세 분기 h1�
   test("h1→h2 재선택: 분기 사이에 동의 기록이 끼어들어도 결과는 max(기존, 하한)이다(T8 나)", async () => {
     const ddb = createFakeDynamo();
     ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, ttl: T1 + 500 });
-    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 + 300 });
+    const other = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 + 300 });
     let injected = false;
     const store = createConsentStore({
       client: {
@@ -334,7 +334,7 @@ describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W_max) · 세 분기 h1�
   test("연속 해제 + 같은 요청 재전송: 마커와 ttl이 줄지 않고 마지막 해제의 하한을 넘지 않는다", async () => {
     const ddb = createFakeDynamo();
     ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, ttl: T1 + 500 });
-    const store = createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 + 300 });
+    const store = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 + 300 });
     const rec = () => ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
     await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 100 });
     const ttl = rec().ttl;
@@ -347,16 +347,16 @@ describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W_max) · 세 분기 h1�
   test("[범위 밖] 쓰기 지연이 W_max를 넘는 경우는 계약이 다룬다. 모듈이 보장하는 것은 하한 시각(해제 + 80초 + W_max)까지다", async () => {
     const ddb = createFakeDynamo();
     ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, ttl: T1 + 500 });
-    await createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 }).disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 100 });
+    await createConsentStore({ familyComplete: async () => true, client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 }).disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 100 });
     assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).ttl, T1 + 100 + 80 + W, "보장 구간의 끝");
   });
 });
 
 describe("Consent 쓰기: SDK 자동 재시도 없음(시도 1회)과 앱 재시도의 :lower 재계산 (계약 (f) W 정의)", () => {
   test("클라이언트 설정이 maxAttempts 1이 아니면 저장소 생성을 거부한다. 1이면 허용하고, 미설정이면 거부한다", () => {
-    assert.throws(() => createConsentStore({ client: { send: async () => ({}), config: { maxAttempts: 3 } }, commands, tableName: TABLE }), /maxAttempts 1/);
-    assert.doesNotThrow(() => createConsentStore({ client: { send: async () => ({}), config: { maxAttempts: 1 } }, commands, tableName: TABLE }));
-    assert.throws(() => createConsentStore({ client: { send: async () => ({}) }, commands, tableName: TABLE }), /maxAttempts/, "미설정은 거부");
+    assert.throws(() => createConsentStore({ familyComplete: async () => true, client: { send: async () => ({}), config: { maxAttempts: 3 } }, commands, tableName: TABLE }), /maxAttempts 1/);
+    assert.doesNotThrow(() => createConsentStore({ familyComplete: async () => true, client: { send: async () => ({}), config: { maxAttempts: 1 } }, commands, tableName: TABLE }));
+    assert.throws(() => createConsentStore({ familyComplete: async () => true, client: { send: async () => ({}) }, commands, tableName: TABLE }), /maxAttempts/, "미설정은 거부");
   });
   test("앱 재시도는 매번 :lower를 새로 계산한다: 첫 시도가 타임아웃으로 끝난 뒤 재시도 시각이 70초를 넘으면 명령을 보내지 않는다", async () => {
     const ddb = createFakeDynamo();
@@ -389,7 +389,7 @@ describe("W_max 경계: 쓰기 지연이 하한 안에 있으면 해제 전 동�
   test("지연이 하한 직전(1279초)이면 옛 동의는 거부된다", async () => {
     const ddb = createFakeDynamo();
     let clock = T1 + 96;
-    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => clock });
+    const other = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => clock });
     const store = createConsentStore({
       client: {
         config: { maxAttempts: 1 },
@@ -414,7 +414,7 @@ describe("쓰기 지연: W보다 짧으면 해제 전 동의는 계속 거부된
   async function staleAfterDelay(delay) {
     const ddb = createFakeDynamo();
     let clock = T1 + 96;
-    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => clock });
+    const other = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => clock });
     const store = createConsentStore({
       client: {
         config: { maxAttempts: 1 },
@@ -561,7 +561,7 @@ describe("S2 · S7 지연 쓰기와 재시도(계약 (f) 쓰기 지연, (i) 재�
     // 해제 기록의 보관 기간이 짧았다면 이 시점에 항목이 사라질 수 있다. 보관 기간이 길어 마커가 남는다.
     const ddb = createFakeDynamo();
     let clock = T1 + 96;
-    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => clock });
+    const other = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => clock });
     const store = createConsentStore({
       client: {
         config: { maxAttempts: 1 },
@@ -587,7 +587,7 @@ describe("S2 · S7 지연 쓰기와 재시도(계약 (f) 쓰기 지연, (i) 재�
   test("S7 SDK 재시도로 300초가 지나도 해제 마커가 남아 옛 동의는 거부된다", async () => {
     const ddb = createFakeDynamo();
     let clock = T1 + 96;
-    const other = createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => clock });
+    const other = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => clock });
     const store = createConsentStore({
       client: {
         config: { maxAttempts: 1 },
@@ -608,24 +608,24 @@ describe("S2 · S7 지연 쓰기와 재시도(계약 (f) 쓰기 지연, (i) 재�
   });
   test("S2 타임아웃 뒤에도 쓰기가 적용되었으면 재조회로 멱등 성공이다", async () => {
     const ddb = createFakeDynamo();
-    const store = createConsentStore({ client: faultyClient(ddb, { applyThenTimeout: true }), commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
+    const store = createConsentStore({ familyComplete: async () => true, client: faultyClient(ddb, { applyThenTimeout: true }), commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
     assert.deepEqual(await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "t1" }), { written: true, idempotent: true });
     assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).consentedAt, T1);
   });
   test("S2 타임아웃이 적용 전에 났고 재조회에도 없으면 실제 실패(write_unknown)다", async () => {
     const ddb = createFakeDynamo();
-    const store = createConsentStore({ client: faultyClient(ddb, { failBeforeApply: true }), commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
+    const store = createConsentStore({ familyComplete: async () => true, client: faultyClient(ddb, { failBeforeApply: true }), commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
     assert.deepEqual(await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "t2" }), { written: false, reason: "write_unknown" });
     assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }), undefined);
   });
   test("S2 재조회 자체가 실패하면 실제 실패(read_failed)다. fail-closed", async () => {
     const ddb = createFakeDynamo();
-    const store = createConsentStore({ client: faultyClient(ddb, { applyThenTimeout: true, failReads: true }), commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
+    const store = createConsentStore({ familyComplete: async () => true, client: faultyClient(ddb, { applyThenTimeout: true, failReads: true }), commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
     assert.deepEqual(await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "t3" }), { written: false, reason: "read_failed" });
   });
   test("S2 재조회: 같은 consentedAt이라도 consentRef가 다르면 실제 실패(stale)다", async () => {
     const ddb = createFakeDynamo();
-    const store = createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
+    const store = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
     await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "winner" });
     assert.deepEqual(await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "loser" }), { written: false, reason: "stale" });
   });
@@ -654,7 +654,7 @@ describe("S4 · S3 경쟁: 해제와 동의·Grant 발급", () => {
   });
   test("S3 Grant ConditionCheck: 8시간 경계(now − 8h)는 거부하고 +1초는 통과한다", async () => {
     const ddb = createFakeDynamo();
-    const at = (now) => createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => now });
+    const at = (now) => createConsentStore({ familyComplete: async () => true, client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => now });
     await at(T1).record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "g" });
     const check = (now) => ddb.client.send(new commands.TransactWriteCommand({ TransactItems: [at(now).grantConditionCheck({ accountId: ACC, clientId: CLI, consentRef: "g", consentedAt: T1 })] }));
     await assert.rejects(check(T1 + REUSE), (err) => err.name === "TransactionCanceledException", "consentedAt == now − 8h는 거부");
@@ -830,13 +830,13 @@ describe("P1 고정 · W_max 상한 전제는 테스트로 고정한다", () => 
 // 계약 f85b449: consentRef·consentedAt이 없으면 조건식을 만들지 않고 발급을 거부한다.
 describe("S3 입력 누락 · consentRef나 consentedAt이 없으면 ConditionCheck를 만들지 않는다", () => {
   test("S3: consentRef가 없거나 빈 값이면 던지고 식을 만들지 않는다", () => {
-    const store = createConsentStore({ client: createFakeDynamo().client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
+    const store = createConsentStore({ familyComplete: async () => true, client: createFakeDynamo().client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
     for (const consentRef of [undefined, null, ""]) {
       assert.throws(() => store.grantConditionCheck({ accountId: ACC, clientId: CLI, consentRef, consentedAt: T1 }), /consentRef/);
     }
   });
   test("S3: consentedAt이 없거나 숫자가 아니면 던지고 식을 만들지 않는다", () => {
-    const store = createConsentStore({ client: createFakeDynamo().client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
+    const store = createConsentStore({ familyComplete: async () => true, client: createFakeDynamo().client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
     for (const consentedAt of [undefined, null, "1000000", NaN]) {
       assert.throws(() => store.grantConditionCheck({ accountId: ACC, clientId: CLI, consentRef: "a", consentedAt }), /consentedAt/);
     }
@@ -847,7 +847,7 @@ describe("S3 입력 누락 · consentRef나 consentedAt이 없으면 ConditionCh
 describe("I-M01 · ALL_OLD 예외 Item의 SDK 저수준 형태 정규화와 fail-closed", () => {
   const sdk = (allOldShape) => {
     const ddb = createFakeDynamo({ allOldShape });
-    const store = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
+    const store = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
     return { ddb, store };
   };
   const seed = (ddb, extra) => ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, consentRef: "a", ...extra });
@@ -897,14 +897,14 @@ describe("I-M02 · 실효 maxAttempts 판독: 숫자 1만 허용하고 함수·�
     const ddb = createFakeDynamo();
     return { ddb, client: { ...ddb.client, config } };
   };
-  const recordAt = (client) => createConsentStore({ client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED })
+  const recordAt = (client) => createConsentStore({ familyComplete: async () => true, client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED })
     .record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "a" });
 
   test("숫자 1은 허용하고, 3은 생성 시 거부한다", async () => {
     const { ddb, client } = withConfig({ maxAttempts: 1 });
     assert.deepEqual(await recordAt(client), { written: true, idempotent: false });
     assert.ok(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }));
-    assert.throws(() => createConsentStore({ client: withConfig({ maxAttempts: 3 }).client, commands, tableName: TABLE }), /maxAttempts 1/);
+    assert.throws(() => createConsentStore({ familyComplete: async () => true, client: withConfig({ maxAttempts: 3 }).client, commands, tableName: TABLE }), /maxAttempts 1/);
   });
   test("함수 Provider가 1을 주면 첫 쓰기 전 판독해 허용한다", async () => {
     const { client } = withConfig({ maxAttempts: async () => 1 });
@@ -921,16 +921,16 @@ describe("I-M02 · 실효 maxAttempts 판독: 숫자 1만 허용하고 함수·�
     assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }), undefined);
   });
   test("미설정이면 생성 시 거부한다", () => {
-    assert.throws(() => createConsentStore({ client: withConfig({}).client, commands, tableName: TABLE }), /maxAttempts/);
+    assert.throws(() => createConsentStore({ familyComplete: async () => true, client: withConfig({}).client, commands, tableName: TABLE }), /maxAttempts/);
   });
   test("disconnect도 함수 Provider 3이면 마커를 쓰지 않고 client_unverified로 거부한다", async () => {
     const { ddb, client } = withConfig({ maxAttempts: async () => 3 });
-    const store = createConsentStore({ client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
+    const store = createConsentStore({ familyComplete: async () => true, client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
     assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 100 }), { markerOk: false, markerWritten: false, reason: "client_unverified" });
     assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }), undefined);
   });
   test("retryStrategy의 실효 maxAttempts가 1이 아니면 거부한다(숫자는 생성 시, 함수는 쓰기 전)", async () => {
-    assert.throws(() => createConsentStore({ client: withConfig({ maxAttempts: 1, retryStrategy: { maxAttempts: 3 } }).client, commands, tableName: TABLE }), /retryStrategy/);
+    assert.throws(() => createConsentStore({ familyComplete: async () => true, client: withConfig({ maxAttempts: 1, retryStrategy: { maxAttempts: 3 } }).client, commands, tableName: TABLE }), /retryStrategy/);
     const { client } = withConfig({ maxAttempts: 1, retryStrategy: async () => ({ maxAttempts: 3 }) });
     assert.deepEqual(await recordAt(client), { written: false, reason: "client_unverified" });
     const unknown = withConfig({ maxAttempts: 1, retryStrategy: {} });
@@ -942,7 +942,7 @@ describe("I-M02 · 실효 maxAttempts 판독: 숫자 1만 허용하고 함수·�
 describe("I-M01 보강 · 저수준 숫자 경계와 속성 누락 분기", () => {
   const sdk = (allOldShape) => {
     const ddb = createFakeDynamo({ allOldShape });
-    const store = createConsentStore({ client: ddb.client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
+    const store = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
     return { ddb, store };
   };
   const seed = (ddb, extra) => ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, consentRef: "a", ...extra });
@@ -1006,7 +1006,7 @@ describe("I-M02 보강 · Provider 반환 값과 실패 캐시", () => {
     const ddb = createFakeDynamo();
     return { ddb, client: { ...ddb.client, config } };
   };
-  const recordAt = (client) => createConsentStore({ client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED })
+  const recordAt = (client) => createConsentStore({ familyComplete: async () => true, client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED })
     .record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "a" });
 
   test("보강: Provider가 Promise reject, 문자열 \"1\", 0, NaN, 2를 주면 모두 client_unverified로 거부한다", async () => {
@@ -1026,7 +1026,7 @@ describe("I-M02 보강 · Provider 반환 값과 실패 캐시", () => {
   test("보강: 첫 판독이 실패하면 이후 판독이 1을 돌려줘도 계속 거부한다(실패를 캐시한다)", async () => {
     let calls = 0;
     const { ddb, client } = withConfig({ maxAttempts: async () => { calls += 1; if (calls === 1) throw new Error("첫 판독 실패"); return 1; } });
-    const store = createConsentStore({ client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
+    const store = createConsentStore({ familyComplete: async () => true, client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
     const first = { accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "a" };
     assert.deepEqual(await store.record(first), { written: false, reason: "client_unverified" });
     assert.deepEqual(await store.record({ ...first, consentRef: "b" }), { written: false, reason: "client_unverified" });
@@ -1060,7 +1060,7 @@ function flakyBacklinkClient(ddb) {
 describe("라운드 6 · 해제 마커는 disconnectId를 함께 쓰고, 재시도는 :lower를 다시 계산한다", () => {
   test("해제 마커 SET은 disconnectId를 함께 쓴다(묘비 h3 → 기존 기록 h1)", async () => {
     const ddb = createFakeDynamo();
-    const store = createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
+    const store = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
     await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-tomb", disconnectedAt: T1 + 100 });
     assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).disconnectId, "dx-tomb");
     await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 + 200, consentRef: "after" });
@@ -1072,7 +1072,7 @@ describe("라운드 6 · 해제 마커는 disconnectId를 함께 쓰고, 재시�
 
   test("해제 마커가 동의보다 뒤면 새 동의는 실제 실패(stale)이고 기록을 바꾸지 않는다", async () => {
     const ddb = createFakeDynamo();
-    const store = createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
+    const store = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
     await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-m", disconnectedAt: T1 + 100 });
     assert.deepEqual(await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "late" }), { written: false, reason: "stale" });
     assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).consentRef, undefined);
@@ -1080,7 +1080,7 @@ describe("라운드 6 · 해제 마커는 disconnectId를 함께 쓰고, 재시�
 
   test("앱 재시도: 백링크를 다시 부르면 :lower를 그 시점 시계로 다시 계산한다", async () => {
     const ddb = createFakeDynamo();
-    await createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 })
+    await createConsentStore({ familyComplete: async () => true, client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 })
       .record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "r" });
     let clock = T1;
     const flaky = flakyBacklinkClient(ddb);
@@ -1098,7 +1098,7 @@ describe("라운드 7 · 해제 h2 분기: 기존 ttl이 하한보다 작으면 
     const ddb = createFakeDynamo();
     const floor = T1 + 100 + FLOOR_OFF;
     ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, resource: RES, scope: "mcp:read", consentedAt: T1, consentRef: "old", ttl: T1 + 10 });
-    const store = createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
+    const store = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
     assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-h2", disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: true });
     const rec = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
     assert.equal(rec.disconnectId, "dx-h2");
