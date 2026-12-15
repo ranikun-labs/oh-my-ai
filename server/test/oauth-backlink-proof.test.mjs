@@ -355,4 +355,3 @@ describe("라운드 11 · 쓰기 뒤 봉인 확인: 발급과 해제 경쟁을 �
     assert.equal(rec.revoked, undefined);
   });
 });
-
