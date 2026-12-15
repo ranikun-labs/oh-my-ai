@@ -22,7 +22,8 @@ const TABLE = "test-only-token-table";
 const NOW = 1_800_000_000;
 const SECRET = crypto.randomBytes(32).toString("base64url"); // 테스트용 bindSecret(쿠키로만 간다)
 const UID = crypto.randomBytes(32).toString("base64url");
-const NONCE = "test-only-nonce-0001";
+const NONCE = "A".repeat(43); // base64url 43자(계약 §10.2.b)
+const RETURN_URL = "https://fe.example.test/disconnect/done";
 
 /** 메모리 저장소. Put(조건 attribute_not_exists), Get(ConsistentRead), Update(해제 완료 전이), Delete만 지원한다. */
 function memoryClient({ failGet = false } = {}) {
@@ -190,7 +191,7 @@ describe("연결 해제 소비(서비스): completed는 Family 폐기 증명과 
 
 // ---- /disconnect/start · /disconnect/consume 핸들러 단위 ----
 
-function httpFlow({ handoffResult = null, serviceResult = { status: "completed", disconnectId: "dx-1" } } = {}) {
+function httpFlow({ handoffResult = null, serviceResult = { status: "completed", disconnectId: "dx-1" }, returnUrl = RETURN_URL } = {}) {
   const client = memoryClient();
   const handoffCalls = [];
   const serviceCalls = [];
@@ -203,7 +204,7 @@ function httpFlow({ handoffResult = null, serviceResult = { status: "completed",
   };
   const svc = { consume: async (args) => { serviceCalls.push(args); return serviceResult; } };
   const start = createDisconnectStart({
-    clientId: CLIENT, client, commands: cmds, tableName: TABLE, now: () => NOW, newUid: () => UID, newSecret: () => SECRET,
+    clientId: CLIENT, client, commands: cmds, tableName: TABLE, now: () => NOW, newUid: () => UID, newSecret: () => SECRET, returnUrl,
   });
   const consume = createDisconnectConsume({ client, commands: cmds, tableName: TABLE, handoff, service: svc, now: () => NOW });
   return { client, start, consume, handoffCalls, serviceCalls };
@@ -212,11 +213,18 @@ function httpFlow({ handoffResult = null, serviceResult = { status: "completed",
 const startQuery = (over = {}) => `?${new URLSearchParams({ clientId: CLIENT, disconnectKey: KEY, ...over }).toString()}`;
 const cookieHeader = (secret = SECRET) => `${BIND_COOKIE_NAME}=${secret}`;
 
-describe("/disconnect/start: 난수 uid, bindingHash만 응답, bindSecret은 쿠키로만", () => {
+describe("/disconnect/start: 303로 FE 복귀, fragment에만 값, bindSecret은 쿠키로만", () => {
   test("GET이 아니면 405다", async () => {
     const f = httpFlow();
     const r = await f.start({ method: "POST", query: startQuery(), headers: {} });
     assert.equal(r.statusCode, 405);
+  });
+
+  test("복귀 주소가 설정되지 않으면 503이고 아무것도 저장하지 않는다(fail-closed)", async () => {
+    const f = httpFlow({ returnUrl: null });
+    const r = await f.start({ method: "GET", query: startQuery(), headers: {} });
+    assert.equal(r.statusCode, 503);
+    assert.equal(f.client.items.size, 0);
   });
 
   test("clientId가 다르거나 disconnectKey가 없으면 400이고 저장하지 않는다", async () => {
@@ -228,20 +236,34 @@ describe("/disconnect/start: 난수 uid, bindingHash만 응답, bindSecret은 �
     assert.equal(f.client.items.size, 0);
   });
 
-  test("정상: 응답 본문은 bindingHash·interactionUid만, 쿠키 속성은 HttpOnly·Secure·SameSite=Lax·Path=/·Max-Age=600, Domain 없음", async () => {
+  test("정상: 303 Location은 설정 복귀 주소 + fragment(interactionUid, bindingHash)뿐이다. query는 없다", async () => {
     const f = httpFlow();
     const r = await f.start({ method: "GET", query: startQuery(), headers: {} });
-    assert.equal(r.statusCode, 200);
-    const body = JSON.parse(r.body);
-    assert.deepEqual(Object.keys(body).sort(), ["bindingHash", "interactionUid"]);
-    assert.equal(body.interactionUid, UID);
-    assert.equal(body.bindingHash, bindingHash(SECRET, UID));
-    assert.equal(r.body.includes(SECRET), false, "bindSecret은 본문에 없다");
+    assert.equal(r.statusCode, 303);
+    assert.equal(r.body, "");
+    const loc = r.headers.location;
+    assert.equal(loc.startsWith(`${RETURN_URL}#`), true);
+    const u = new URL(loc);
+    assert.equal(u.search, "", "query 금지");
+    const frag = new URLSearchParams(u.hash.replace(/^#/, ""));
+    assert.deepEqual([...frag.keys()].sort(), ["bindingHash", "interactionUid"]);
+    assert.equal(frag.get("interactionUid"), UID);
+    assert.equal(frag.get("bindingHash"), bindingHash(SECRET, UID));
+    assert.equal(loc.includes(SECRET), false, "bindSecret은 Location에 없다");
+    assert.equal(r.headers["cache-control"], "no-store");
+    assert.equal(r.headers["referrer-policy"], "no-referrer");
     assert.equal(r.cookies.length, 1);
     const c = r.cookies[0];
     assert.ok(c.startsWith(`${BIND_COOKIE_NAME}=${SECRET}`));
     for (const attr of ["HttpOnly", "Secure", "SameSite=Lax", "Path=/", "Max-Age=600"]) assert.ok(c.includes(attr), attr);
     assert.equal(/Domain=/i.test(c), false);
+  });
+
+  test("요청의 어떤 값도 복귀 주소로 쓰지 않는다(요청 쿼리에 다른 URL을 넣어도 설정 값을 쓴다)", async () => {
+    const f = httpFlow();
+    const r = await f.start({ method: "GET", query: startQuery({ returnUrl: "https://evil.example.test/x", redirect: "https://evil.example.test" }), headers: {} });
+    assert.equal(r.statusCode, 303);
+    assert.equal(r.headers.location.startsWith(`${RETURN_URL}#`), true);
   });
 
   test("저장 레코드: purpose=disconnect, clientId·disconnectKey 저장, bindSecret 원문은 저장하지 않는다", async () => {
@@ -257,9 +279,9 @@ describe("/disconnect/start: 난수 uid, bindingHash만 응답, bindSecret은 �
   test("기존 유효 쿠키가 있으면 재사용하고 Set-Cookie를 새로 내지 않는다", async () => {
     const f = httpFlow();
     const r = await f.start({ method: "GET", query: startQuery(), headers: { cookie: cookieHeader() } });
-    assert.equal(r.statusCode, 200);
+    assert.equal(r.statusCode, 303);
     assert.deepEqual(r.cookies, []);
-    assert.equal(JSON.parse(r.body).bindingHash, bindingHash(SECRET, UID));
+    assert.ok(r.headers.location.includes(`bindingHash=${bindingHash(SECRET, UID)}`));
   });
 });
 
