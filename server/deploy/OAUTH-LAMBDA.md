@@ -4,10 +4,10 @@
 
 ## 1. 무엇을 하는가
 
-OAuth 함수(`server/oauth/lambda-entry.mjs`)를 MCP 함수와 따로, 기본 꺼짐 상태로 배포할 수 있는 경로를 추가했다.
+OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 꺼짐 상태로 배포할 수 있는 경로를 추가했다.
 
 - 스크립트: `server/deploy/oauth-lambda-deploy.sh`. `--enable` 또는 `OAUTH_LAMBDA_ENABLE=1`이 있을 때만 동작한다. 없으면 AWS를 한 번도 부르지 않고 0으로 끝난다.
-- 함수 이름 기본값: `ranikun-remote-harness-pilot-oauth`. 핸들러: `server/oauth/lambda-entry.handler`.
+- 함수 이름 기본값: `ranikun-remote-harness-pilot-oauth`. 핸들러: `server/oauth/lambda-handler.handler`.
 - MCP 배포(`server/deploy/lambda-pilot.sh`)와 그 CI workflow는 바꾸지 않았다. OAuth 경로는 CI에 연결되어 있지 않다.
 
 ### 공개 URL은 만들지 않는다 (의도)
@@ -28,7 +28,7 @@ OAuth 함수(`server/oauth/lambda-entry.mjs`)를 MCP 함수와 따로, 기본 �
 
 | # | 항목 | 근거 (file:line) | 현재 경로 | 비고 |
 |---|---|---|---|---|
-| E1 | 핸들러 진입점 (503 고정) | `server/oauth/lambda-entry.mjs:193` (`export const handler`) | 예 | AWS 호출 없음 |
+| E1 | 핸들러 진입점 (503 고정) | `server/oauth/lambda-handler.mjs` (`export const handler`) | 예 | AWS 호출 없음 |
 | E2 | 서비스 주입형 핸들러 생성 | `server/oauth/lambda-entry.mjs:129` (`createOAuthLambdaHandler`), `:131` (`service.callback` 필수) | 조립 후 | 서비스 객체는 호출자가 주입 (`:13` "AWS를 호출하지 않는다") |
 | E3 | 서비스 조립 (키·DynamoDB·provider) | `server/oauth/handler.mjs:22-40` | 조립 후 | 조립 함수를 부르는 곳이 아직 없다 |
 | E4 | 환경변수 세 개 (검증기) | `server/oauth/runtime-verifier.mjs:32` `OAUTH_TOKEN_TABLE`, `:33` `OAUTH_ACCOUNT_STATUS_TABLE`, `:34` `OAUTH_RESOURCE_ID`, `:37` https 검사 | 조립 후 | 이름만 기록. 값은 문서에 쓰지 않는다 |
@@ -45,7 +45,7 @@ OAuth 함수(`server/oauth/lambda-entry.mjs`)를 MCP 함수와 따로, 기본 �
 | E15 | 재사용 탐지 시 grant 폐기 | `server/oauth/provider-config.mjs:134` (`adapter("Grant").revokeByGrantId`), `dynamo-adapter.mjs:473-475` | 예 | 위 E10·E11·E12 경로로 이어진다 |
 | E16 | 인가 코드·세션·인터랙션 모델 (oidc-provider 내부) | `server/oauth/provider-config.mjs:115` (`ctx.oidc.session.loginTs`), 어댑터 팩토리 `dynamo-adapter.mjs:90-101` | 예 (모델 목록은 provider 기동 뒤 확인) | **UNKNOWN**: `Session#`·`Interaction#` 호출 여부는 실행 로그로만 확인 가능 |
 | E17 | uid·userCode 인덱스 질의 | `dynamo-adapter.mjs:477-480` (`findByUid`, `uid-index`), `:482-485` (`findByUserCode`, `userCode-index`), 질의 `:488-495` | **조건부** | 인터랙션 재개 경로에서만 호출된다고 보인다. 호출처 확정은 UNKNOWN |
-| E18 | 예약 drain (폐기 재시도 재처리) | `server/oauth/scheduled-drain.mjs:120-124` (Query `revoke-retry-index`), `:88` (`runRevokeRetryScheduled`), `dynamo-adapter.mjs:613-716` (`drainRevokeRetries`, `RevokeRetry#` Get·Update·Delete) | **아님** (미연결) | `scheduled-drain.mjs:15`: 배포 연결은 "CICD 세션 몫, NOT_RUN". `lambda-entry.mjs`는 이 모듈을 import하지 않는다. 연결하면 §3-E 추가 필요 |
+| E18 | 예약 drain (폐기 재시도 재처리) | `server/oauth/scheduled-drain.mjs:120-124` (Query `revoke-retry-index`), `:88` (`runRevokeRetryScheduled`), `dynamo-adapter.mjs:613-716` (`drainRevokeRetries`, `RevokeRetry#` Get·Update·Delete) | **아님** (미연결) | `scheduled-drain.mjs:15`: 배포 연결은 "CICD 세션 몫, NOT_RUN". `lambda-handler.mjs`는 이 모듈을 import하지 않는다. 연결하면 §3-E 추가 필요 |
 | E19 | 서명 키 (Parameter Store) | `server/oauth/keys.mjs:21-28`, `:52` (`getParameter` 호출), `server/oauth/handler.mjs:25` | 조립 후 (**아직 기본 구현 없음**) | `getParameter`는 주입이다. 저장소에 기본 구현이 없다. SSM 권한은 연결 PR에서 추가 (§3-F) |
 | E20 | 함수 자체 로그 | AWS Lambda 기본 실행 로그 (코드에 명시 호출 없음) | 예 | 로그 그룹 `/aws/lambda/<이름>`에 `CreateLogStream`·`PutLogEvents` 필요 |
 | E21 | 저장소 테이블 이름 (`oauth-state`) | `server/deploy/README.md:153` (`oauth-state`의 sparse GSI `revoke-retry-index`) | — | 테이블 이름 자체는 환경변수로 받는다 |
@@ -231,10 +231,14 @@ OAuth 함수(`server/oauth/lambda-entry.mjs`)를 MCP 함수와 따로, 기본 �
 | `OAUTH_TOKEN_TABLE` | `runtime-verifier.mjs:32` | 스크립트가 필수로 받는다 |
 | `OAUTH_ACCOUNT_STATUS_TABLE` | `runtime-verifier.mjs:33` | 스크립트가 필수로 받는다 |
 | `OAUTH_RESOURCE_ID` | `runtime-verifier.mjs:34`, `:37` (https 형식) | 스크립트가 필수로 받는다 |
-| 발급자(issuer) | `handler.mjs:15`, `:24` (주입) | **UNKNOWN**: 환경변수 이름 없음. 연결 PR에서 정한다 |
-| 서명 키 Parameter 이름 두 개 | `handler.mjs:14` (`names.providerJwk`, `names.cookieKeys`) | **UNKNOWN**: 이름 없음. 연결 PR에서 정한다 |
+| `OAUTH_ISSUER` | `assemble.mjs` (RPL-448) | 필수. 기본 `https://oauth.devai.ranikunlabs.com` |
+| `OAUTH_CLIENT_ID` | `assemble.mjs` | 필수. 공개 클라이언트 식별자 |
+| `OAUTH_CONSENT_TABLE` | `assemble.mjs` | 필수. 동의 기록 테이블 이름 (IAM §3에 추가 필요, 연결 PR) |
+| `OAUTH_PROVIDER_JWK_PARAM` | `assemble.mjs` | 필수. SSM Parameter **이름**만 전달한다 (값 아님) |
+| `OAUTH_COOKIE_KEYS_PARAM` | `assemble.mjs` | 필수. SSM Parameter **이름**만 전달한다 (값 아님) |
+| `OAUTH_ORIGIN`, `OAUTH_DISCONNECT_RETURN_URL` | `assemble.mjs` | 선택, 둘이 함께. 연결 해제용. 기능 스위치 `OAUTH_DISCONNECT_ENABLED`는 이 스크립트가 넣지 않는다 (꺼짐 유지) |
 
-- 값은 이 문서와 스크립트 출력에 넣지 않는다. 스크립트는 세 이름만 함수에 넣고, 값을 출력하지 않는다 (시험으로 확인).
+- 값은 이 문서와 스크립트 출력에 넣지 않는다. 스크립트는 위 이름만 함수에 넣고, 값을 출력하지 않는다 (시험으로 확인).
 
 ## 6. 실행 방법과 Owner 승인 전 체크리스트
 
@@ -242,6 +246,7 @@ OAuth 함수(`server/oauth/lambda-entry.mjs`)를 MCP 함수와 따로, 기본 �
 
 ```text
 OAUTH_LAMBDA_ENABLE=1 OAUTH_TOKEN_TABLE=<...> OAUTH_ACCOUNT_STATUS_TABLE=<...> OAUTH_RESOURCE_ID=<...> \
+  OAUTH_CLIENT_ID=<...> OAUTH_CONSENT_TABLE=<...> OAUTH_PROVIDER_JWK_PARAM=<Parameter 이름> OAUTH_COOKIE_KEYS_PARAM=<Parameter 이름> \
   server/deploy/oauth-lambda-deploy.sh deploy --account <계정 ID> --region <리전>
 ```
 
