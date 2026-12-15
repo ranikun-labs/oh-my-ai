@@ -24,15 +24,6 @@ jobs:
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        # The key contract is the guard's findRplKeys (same file, base.sha checkout), not a separate regex.
         run: |
-          if printf '%s' "$PR_TITLE" | grep -Eq 'RPL-[0-9]+'; then
-            echo "PR 제목에 RPL 키가 있다."
-            exit 0
-          fi
-          if printf '%s' "$HEAD_REF" | grep -Eq 'RPL-[0-9]+'; then
-            echo "head 브랜치 이름에 RPL 키가 있다."
-            exit 0
-          fi
-          echo "PR 제목과 head 브랜치 이름 어디에도 RPL 키(RPL-<번호>)가 없다 (RPL-392)." >&2
-          echo "제목에 키를 넣거나 브랜치를 <type>/RPL-<번호>-<설명>으로 다시 만드세요." >&2
-          exit 1
+          node --input-type=module -e "const { findRplKeys } = await import('./scripts/lib/jira-tracking-guard.mjs'); const ok = findRplKeys(process.env.PR_TITLE).size > 0 || findRplKeys(process.env.HEAD_REF).size > 0; if (!ok) { console.error('PR 제목과 head 브랜치 이름 어디에도 RPL 키(RPL-<번호>)가 없다 (RPL-392). 제목에 키를 넣거나 브랜치를 <type>/RPL-<번호>-<설명>으로 다시 만드세요.'); process.exit(1); } console.log('RPL 키 확인됨 (제목 또는 head 브랜치).');"
