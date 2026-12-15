@@ -89,8 +89,9 @@ export const DEFAULT_CLOCK_SKEW_SECONDS = 10; // TTL 정리용 여유(C5). 판�
 
 export function createDynamoAdapterFactory({
   client, commands, tableName, now = () => Math.floor(Date.now() / 1000), clockSkewSeconds = DEFAULT_CLOCK_SKEW_SECONDS,
-  retry = {},
+  retry = {}, grantBacklink = null,
 }) {
+  if (grantBacklink !== null && typeof grantBacklink !== "function") throw new Error("grantBacklink는 함수여야 한다");
   const retryOptions = { sleep: realSleep, random: Math.random, ...DEFAULT_RETRY, ...retry };
   if (!Number.isInteger(retryOptions.attempts) || retryOptions.attempts < 1) {
     throw new Error("retry.attempts는 1 이상의 정수여야 한다");
@@ -102,7 +103,7 @@ export function createDynamoAdapterFactory({
   if (typeof tableName !== "string" || tableName === "") throw new Error("테이블 이름 주입이 없다");
 
   return function adapterFor(model) {
-    return new DynamoAdapter({ model, client, commands, tableName, now, clockSkewSeconds, retry: retryOptions });
+    return new DynamoAdapter({ model, client, commands, tableName, now, clockSkewSeconds, retry: retryOptions, grantBacklink });
   };
 }
 
@@ -171,8 +172,9 @@ async function withBoundedRetry(fn, retry) {
 }
 
 class DynamoAdapter {
-  constructor({ model, client, commands, tableName, now, clockSkewSeconds = DEFAULT_CLOCK_SKEW_SECONDS, retry = DEFAULT_RETRY, writeGate = null }) {
+  constructor({ model, client, commands, tableName, now, clockSkewSeconds = DEFAULT_CLOCK_SKEW_SECONDS, retry = DEFAULT_RETRY, writeGate = null, grantBacklink = null }) {
     this.model = model;
+    this.grantBacklink = grantBacklink; // 발급 전 동의 기록 백링크(Grant 쓰기 전에만 호출). 없으면 연결 해제 대상 grantId를 남기지 못한다.
     this.writeGate = writeGate; // 예약 실행의 쓰기 속도 게이트. 일반 요청 경로에서는 null이다.
     this.retry = { sleep: realSleep, random: Math.random, ...DEFAULT_RETRY, ...retry };
     this.clockSkewSeconds = clockSkewSeconds;
@@ -226,6 +228,10 @@ class DynamoAdapter {
   }
 
   async upsert(id, payload, expiresIn) {
+    // Grant 발급: 쓰기 전에 동의 기록에 grantId를 조건부로 추가한다. 실패하면 던지고 grant를 쓰지 않는다(fail-closed).
+    if (this.model === "Grant" && this.grantBacklink) {
+      await this.grantBacklink({ accountId: payload?.accountId, clientId: payload?.clientId, grantId: id });
+    }
     const issuedAt = this.now();
     const item = this.buildItem(id, payload, expiresIn, issuedAt);
     const scope = rotationScope.getStore();

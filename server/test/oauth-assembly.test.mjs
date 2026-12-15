@@ -146,7 +146,9 @@ describe("정상 설정: 발급 → 갱신 → 폐기 통합 흐름 (모의 저�
     // 명시 동의 기록(로그인·동의 화면 없이 저장소에 직접 넣는다). 기록이 성공해야 refresh가 발급된다.
     const recorded = await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-assembly-1" });
     assert.equal(recorded.written, true, "동의 기록이 저장돼야 한다");
-    const consentBefore = JSON.stringify(await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID }));
+    // grantIds(백링크)는 발급으로 바뀌는 것이 정상이므로 비교에서 뺀다. 나머지 동의 사실은 그대로여야 한다.
+    const facts = async () => { const { grantIds, ...rest } = (await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID })) ?? {}; return JSON.stringify(rest); };
+    const consentBefore = await facts();
 
     // 발급
     const { code, verifier } = await mintCode(service);
@@ -170,7 +172,9 @@ describe("정상 설정: 발급 → 갱신 → 폐기 통합 흐름 (모의 저�
     // 같은 grant의 AT 생존 확인은 아래 skip 테스트(#462 의존)로 분리한다. 이 PR은 master 기준이라 #462의 revocation 범위가 없다.
 
     // 동의 기록은 그대로다
-    assert.equal(JSON.stringify(await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID })), consentBefore);
+    assert.equal(await facts(), consentBefore);
+    const afterGrant = await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID });
+    assert.ok(afterGrant.grantIds && afterGrant.grantIds.size >= 1, "발급한 grant가 동의 기록에 연결돼야 한다");
   });
 
   test("동의 기록이 없으면 refresh는 발급되지 않는다(명시 동의 필수, fail-closed)", async () => {
@@ -179,10 +183,9 @@ describe("정상 설정: 발급 → 갱신 → 폐기 통합 흐름 (모의 저�
     const { handler, service } = await assembleOAuthLambda(fullEnv, {
       getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW,
     });
-    const { code, verifier } = await mintCode(service);
-    const issued = await form(handler, "/token", { grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: CLAUDE_CALLBACK_URI, client_id: CLIENT_ID, resource: RESOURCE });
-    assert.equal(issued.status, 200);
-    assert.equal(issued.body.refresh_token, undefined, "동의 없이는 RT가 나오지 않는다");
+    // 변경: grant 발급은 동의 기록의 grantIds 백링크가 먼저 성공해야 한다. 동의 기록이 없으면 grant가 만들어지지 않아 코드도 토큰도 나오지 않는다(fail-closed).
+    await assert.rejects(mintCode(service), /동의 기록이 없어 grant를 연결할 수 없다/);
+    assert.equal(JSON.stringify(ddb.dump()).includes("Grant#"), false, "동의 없이 grant 항목이 만들어지지 않는다");
   });
 });
 
@@ -190,9 +193,11 @@ describe("Origin 헤더가 있으면 403이다 (MCP 요청 검사와 같은 판�
   test("Origin이 있는 토큰 요청은 403이고 토큰을 발급하지 않는다", async () => {
     const ddb = newDynamo();
     await seed(ddb);
-    const { handler, service } = await assembleOAuthLambda(fullEnv, {
+    const { handler, service, consentStore } = await assembleOAuthLambda(fullEnv, {
       getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW,
     });
+    // 발급 백링크에 동의 기록이 필요하다(fail-closed). 기록은 코드 발급 준비용이다.
+    await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-origin-1" });
     const { code, verifier } = await mintCode(service);
     const res = await handler(fnEvent({
       rawPath: "/token",
@@ -232,4 +237,25 @@ describe("#462 의존 항목 (master 기준 PR에는 아직 없다. #462 머지 
 describe("NOT_RUN 표시 대상", () => {
   test.skip("NOT_RUN: /authorize → 로그인·동의 화면 → code 발급의 HTTP 흐름(Identity Bridge 연결 전)", () => {});
   test.skip("NOT_RUN: Origin 헤더 403은 MCP 요청 검사(request-guard)의 규칙이다. OAuth Lambda에는 아직 같은 검사를 넣지 않았다", () => {});
+});
+
+describe("연결 해제 주입 분기 (disconnectHandoff 있으면 연결, 없으면 503)", () => {
+  test("주입이 없으면 /disconnect/consume은 503이다", async () => {
+    const ddb = newDynamo();
+    const { handler } = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
+    const body = JSON.stringify({ nonce: "test-only-nonce", bindingHash: "test-only-binding", clientId: CLIENT_ID });
+    const r = await handler(fnEvent({ method: "POST", rawPath: "/disconnect/consume", body }));
+    assert.equal(r.statusCode, 503);
+  });
+
+  test("주입이 있으면 /disconnect/consume이 주입된 소비자에 연결된다", async () => {
+    const ddb = newDynamo();
+    let seen = null;
+    const disconnectHandoff = { consume: async (args) => { seen = args; return { ok: false, status: 403, error: "login_denied" }; } };
+    const { handler } = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", disconnectHandoff });
+    const body = JSON.stringify({ nonce: "test-only-nonce", bindingHash: "test-only-binding", clientId: CLIENT_ID });
+    const r = await handler(fnEvent({ method: "POST", rawPath: "/disconnect/consume", body }));
+    assert.equal(r.statusCode, 403);
+    assert.equal(seen.nonce, "test-only-nonce");
+  });
 });

@@ -14,10 +14,11 @@
 //   OAUTH_COOKIE_KEYS_PARAM    쿠키 Keygrip 키 Parameter 이름
 import { createOAuthService } from "./handler.mjs";
 import { createOAuthLambdaHandler } from "./lambda-entry.mjs";
-import { createConsentStore, isValidConsent } from "./consent-store.mjs";
-import { createDynamoReadStore } from "./dynamo-adapter.mjs";
+import { createConsentStore, createGrantBacklink, grantIdsOf, isValidConsent } from "./consent-store.mjs";
+import { createDynamoAdapterFactory, createDynamoReadStore, pkFor } from "./dynamo-adapter.mjs";
 import { CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider-config.mjs";
-import { createDisconnectService } from "./disconnect.mjs";
+import { createDisconnectService, createFamilyRevoke } from "./disconnect.mjs";
+import { createLoginInteractionHandler } from "./identity-bridge.mjs";
 
 export const OAUTH_ENV_NAMES = Object.freeze({
   issuer: "OAUTH_ISSUER",
@@ -92,6 +93,8 @@ export async function assembleOAuthLambda(env, deps) {
     const { dynamoClient: client, commands } = deps;
     const readStore = createDynamoReadStore({ client, commands, tableName: cfg.tokenTable, accountStatusTable: cfg.accountStatusTable });
     const consentStore = createConsentStore({ client, commands, tableName: cfg.consentTable, now, syncState: deps.syncState });
+    // Grant 발급 백링크: 동의 기록의 grantIds에 grantId를 조건부로 추가한다. 실패하면 발급을 막는다(fail-closed).
+    const grantBacklink = createGrantBacklink({ client, commands, tableName: cfg.consentTable });
     const clients = [{
       client_id: cfg.clientId,
       redirect_uris: [CLAUDE_CALLBACK_URI],
@@ -116,20 +119,47 @@ export async function assembleOAuthLambda(env, deps) {
       names: { providerJwk: cfg.providerJwk, cookieKeys: cfg.cookieKeys },
       dynamo: { client, commands, tableName: cfg.tokenTable, accountStatusTable: cfg.accountStatusTable },
       consent,
+      grantBacklink,
       now,
     });
     // 연결 해제 소비: 핸드오프 소비자(identity-bridge)가 주입된 경우에만 연결한다. 없으면 /disconnect/consume은 503이다.
     // familyRevoke는 주입하지 않으면 항상 incomplete다(NOT_RUN: grantId 확정 경로 없음).
+    // Family 폐기: 동의 기록의 grantIds를 전부 폐기하고 하나씩 재확인한다(createFamilyRevoke).
+    const adapterFor = createDynamoAdapterFactory({ client, commands, tableName: cfg.tokenTable, now });
+    const familyRevoke = deps.familyRevoke ?? createFamilyRevoke({
+      resolveGrantIds: async ({ accountId, clientId }) => grantIdsOf(await consentStore.get({ accountId, clientId })),
+      revokeGrant: (grantId) => adapterFor("Grant").revokeGrantRecord(grantId),
+      confirmRevoked: async (grantId) => {
+        // 항목이 없으면 더 쓸 수 없는 grant다. 있으면 revoked 표식이 있어야 확정이다.
+        const out = await client.send(new commands.GetCommand({ TableName: cfg.tokenTable, Key: { pk: pkFor("Grant", grantId) }, ConsistentRead: true }));
+        return !out?.Item || out.Item.revoked === true;
+      },
+    });
     const disconnectConsume = deps.disconnectHandoff
       ? createDisconnectService({
         handoff: deps.disconnectHandoff,
         consent: consentStore,
-        familyRevoke: deps.familyRevoke,
+        familyRevoke,
         store: { client, commands, tableName: cfg.tokenTable },
         now,
       }).consume
       : undefined;
-    const handler = createOAuthLambdaHandler({ service, issuer: cfg.issuer, resourceId: cfg.resourceId, interactionHandler: deps.interactionHandler, disconnectConsume });
+    // 로그인 완료: login_bridge 소비자와 경로·nonce 파라미터 설정이 모두 있을 때만 연결한다. 없으면 interaction 경로는 503이다.
+    // 완료는 provider.interactionFinished를 Node req·res로 호출해 303 응답(세션 쿠키 포함)을 받는다.
+    const interactionHandler = deps.interactionHandler ?? (deps.loginBridge && deps.loginCallbackPath && deps.loginNonceParam
+      ? createLoginInteractionHandler({
+        consumer: deps.loginBridge,
+        callbackPath: deps.loginCallbackPath,
+        nonceParam: deps.loginNonceParam,
+        finishInteraction: ({ accountId, invokeNode }) => {
+          if (typeof invokeNode !== "function") throw new Error("invokeNode가 없다");
+          return invokeNode((req, res) => service.provider.interactionFinished(
+            req, res, { login: { accountId, ts: now(), amr: ["pwd"] } }, { mergeWithLastSubmission: false },
+          )).then((r) => ({ statusCode: r.statusCode, headers: r.headers, cookies: r.cookies, body: "" }));
+        },
+      })
+      : undefined);
+    const handler = createOAuthLambdaHandler({ service, issuer: cfg.issuer, resourceId: cfg.resourceId, interactionHandler, disconnectConsume });
     return { handler, service, consentStore };
   } catch {
     // 조립 실패(키 누락·형식 오류 등)는 모든 요청을 503으로 닫는다. 원인 문자열은 응답에 넣지 않는다.
