@@ -57,14 +57,18 @@ export function createGrantBacklink({ client, commands, tableName, now = () => M
     if (typeof grantId !== "string" || grantId === "") throw new Error("grantId가 없다");
     const pk = consentKey(accountId, clientId); // 값이 없으면 던진다
     try {
-      await client.send(new commands.UpdateCommand({
+      const out = await client.send(new commands.UpdateCommand({
         TableName: tableName,
         Key: { pk },
         UpdateExpression: "ADD #gs :g",
         ConditionExpression: "attribute_exists(#pk) AND attribute_exists(#ca) AND #ca > :lower AND (attribute_not_exists(#dc) OR #dc < #ca)",
         ExpressionAttributeNames: { "#gs": "grantIds", "#pk": "pk", "#ca": "consentedAt", "#dc": "disconnectedAt" },
         ExpressionAttributeValues: { ":g": new Set([grantId]), ":lower": now() - CONSENT_REUSE_WINDOW_SECONDS },
+        ReturnValues: "ALL_NEW", // 같은 UpdateItem에서 발급이 근거로 삼은 동의 시각을 읽는다(원자적)
       }));
+      // 이 grant가 근거로 삼은 동의 시각. 발급 시각(issuedAt)과 같다고 가정하지 않는다(계약 (h) consentedAt <= :d).
+      const consentedAt = out?.Attributes?.consentedAt;
+      return { consentedAt: isNumber(consentedAt) ? consentedAt : undefined };
     } catch (err) {
       if (err?.name === "ConditionalCheckFailedException") throw new Error("동의 기록이 없어 grant를 연결할 수 없다");
       throw new StorageUnavailableError(err);
