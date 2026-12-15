@@ -121,7 +121,7 @@ export const BASE_REF_FULL = "refs/remotes/origin/dev";
 // 정확한 ref 의 SHA(없으면 null). show-ref --verify 는 축약·DWIM 해석을 하지 않는다(태그 이름으로 대체되지 않는다).
 export function exactRefSha(cwd, ref) {
   try {
-    const sha = execFileSync("git", ["-C", cwd, "show-ref", "--verify", "--hash", ref], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
+    const sha = execFileSync("git", ["-C", cwd, "show-ref", "--verify", "--hash", ref], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS, env: isolatedGitEnv() }).trim();
     return /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sha) ? sha : null;
   } catch {
     return null;
@@ -157,7 +157,7 @@ function parseIntegrationBranches(value) {
 // 정책 파일에서 통합 브랜치·병합 방식을 읽는다. 파일이 없으면 기본값(경고 없음). 형식 오류는 경고를 붙이고 그 키만 기본값으로 둔다.
 // 반환: { integration: {default, repos}, mergeMethod, sources: {integration, mergeMethod} (policy-file|default), path, warnings }.
 // trust: "base-ref" 는 origin/dev 의 버전을 읽는다(병합 판정용 신뢰 출처). "file" 은 작업 트리 파일을 읽는다(테스트·진단용).
-export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "file" } = {}) {
+export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "file", snapshot } = {}) {
   const out = {
     integration: FALLBACK_INTEGRATION_BASES,
     mergeMethod: FALLBACK_MERGE_METHOD,
@@ -179,13 +179,8 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
   let text;
   try {
     if (trust === "base-ref") {
-      const dir = path.dirname(policyPath);
-      const top = execFileSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
-      const rel = path.relative(top, policyPath).split(path.sep).join("/");
-      // RPL-366 R1: 정확한 원격 추적 ref 의 SHA 를 먼저 얻고 그 SHA 로 읽는다. 없으면 거부(fail-closed).
-      const baseSha = exactRefSha(top, BASE_REF_FULL);
-      if (!baseSha) throw new Error(`${BASE_REF_FULL} 이 없습니다`);
-      text = execFileSync("git", ["-C", top, "show", `${baseSha}:${rel}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS });
+      // RPL-366 R3 B: 같은 하네스 스냅샷(고정 SHA)에서 읽는다. 저장소 경로·ref 확인·환경 격리는 harnessSnapshot 이 한다.
+      text = readHarnessFileAt(snapshot ?? harnessSnapshot(policyPath));
     } else {
       text = fs.readFileSync(policyPath, "utf8");
     }
@@ -327,6 +322,8 @@ export class ReceiptError extends Error {
   }
 }
 
+// 작업 트리 파일 정책(진단·테스트 전용). 외부 허용 판정의 "최신 여부"는 명시 확인 대상이 아니므로 fresh 를 true 로 둔다.
+// 병합 경로(verify 기본값)는 이 함수를 쓰지 않는다. 쓰려면 policyTrust "file" 을 명시해야 한다.
 export function loadReviewPolicy(policyPath = DEFAULT_POLICY_PATH) {
   let text;
   try {
@@ -334,28 +331,51 @@ export function loadReviewPolicy(policyPath = DEFAULT_POLICY_PATH) {
   } catch (e) {
     throw new ReceiptError(RECEIPT_REASON.policy, `검수 등급 정책 파일을 읽지 못했습니다: ${e.message}`);
   }
-  return parseReviewPolicyText(text);
+  return Object.assign(parseReviewPolicyText(text), { fresh: true, snapshotSha: null });
 }
 
-// RPL-366 R2: 하네스 정책(등급표·허용 등급·경계)은 설치된 하네스 저장소의 신뢰 ref 에서 읽는다(loadBranchPolicy 와 같은 출처).
-// 대상 프로젝트의 파일·ref 는 쓰지 않는다. 신뢰 ref 가 없거나 읽지 못하면 거부(fail-closed, 작업 트리 fallback 없음).
-// trust "file" 은 진단·테스트에서 작업 트리 파일을 명시할 때만 쓴다.
-export function loadReviewPolicyTrusted(policyPath = DEFAULT_POLICY_PATH, { trust = "base-ref" } = {}) {
-  if (trust === "file") return loadReviewPolicy(policyPath);
+// RPL-366 R3 C: 하네스 저장소를 읽는 git 호출은 호출자 환경의 저장소 지정 변수를 모두 뺀 env 로 실행한다.
+const GIT_ISOLATION_VARS = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE"];
+export function isolatedGitEnv(base = process.env) {
+  const env = { ...base };
+  for (const k of GIT_ISOLATION_VARS) delete env[k];
+  return env;
+}
+
+// RPL-366 R3 A·B: 하네스 정책의 고정 스냅샷. 하네스 저장소(policyPath 의 상위 2단계)의 신뢰 ref SHA 를 한 번만 정하고,
+// 등급표·브랜치 정책을 같은 SHA 에서 읽는다. 저장소 경로가 예상과 다르면 거부한다(C).
+export function harnessSnapshot(policyPath = DEFAULT_POLICY_PATH) {
   let top;
-  let rel;
-  let sha;
-  let text;
+  let expectedRoot;
   try {
-    top = execFileSync("git", ["-C", path.dirname(policyPath), "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
-    rel = path.relative(top, policyPath).split(path.sep).join("/");
-    sha = exactRefSha(top, BASE_REF_FULL);
-    if (!sha) throw new Error(`${BASE_REF_FULL} 이 없습니다`);
-    text = execFileSync("git", ["-C", top, "show", `${sha}:${rel}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS });
+    expectedRoot = fs.realpathSync(path.resolve(path.dirname(policyPath), ".."));
+    top = fs.realpathSync(execFileSync("git", ["-C", path.dirname(policyPath), "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS, env: isolatedGitEnv() }).trim());
   } catch {
-    throw new ReceiptError(RECEIPT_REASON.policy, `신뢰 기준(${BASE_REF})의 검수 정책 파일을 읽지 못했습니다(fail-closed)`);
+    throw new ReceiptError(RECEIPT_REASON.policy, "하네스 저장소를 확인하지 못했습니다(fail-closed)");
   }
-  return parseReviewPolicyText(text);
+  if (top !== expectedRoot) throw new ReceiptError(RECEIPT_REASON.policy, `하네스 저장소 경로가 예상과 다릅니다(${top} / ${expectedRoot}, fail-closed)`);
+  const sha = exactRefSha(top, BASE_REF_FULL);
+  if (!sha) throw new ReceiptError(RECEIPT_REASON.policy, `${BASE_REF} 이 없습니다(fail-closed). 하네스를 업데이트하세요`);
+  return { top, rel: path.relative(top, policyPath).split(path.sep).join("/"), sha };
+}
+// 고정 스냅샷의 파일 내용. 실패는 policy 거부다.
+export function readHarnessFileAt(snap) {
+  try {
+    return execFileSync("git", ["-C", snap.top, "show", `${snap.sha}:${snap.rel}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS, env: isolatedGitEnv() });
+  } catch {
+    throw new ReceiptError(RECEIPT_REASON.policy, `신뢰 기준(${BASE_REF})의 파일 ${snap.rel} 을 읽지 못했습니다(fail-closed)`);
+  }
+}
+
+// RPL-366 R2·R3: 하네스 정책(등급표·허용 등급·경계)은 설치된 하네스 저장소의 신뢰 ref 에서 읽는다(loadBranchPolicy 와 같은 출처).
+// 대상 프로젝트의 파일·ref 는 쓰지 않는다. 신뢰 ref 가 없거나 읽지 못하면 거부(fail-closed, 작업 트리 fallback 없음).
+// fresh: harnessDevSha(하네스 저장소의 실제 dev SHA, API 값)가 스냅샷 SHA 와 같을 때만 true. 외부 허용 판정은 fresh 가 아니면 거부한다.
+// trust "file" 은 진단·테스트에서 작업 트리 파일을 명시할 때만 쓴다(fresh true).
+export function loadReviewPolicyTrusted(policyPath = DEFAULT_POLICY_PATH, { trust = "base-ref", snapshot, harnessDevSha } = {}) {
+  if (trust === "file") return loadReviewPolicy(policyPath);
+  const snap = snapshot ?? harnessSnapshot(policyPath);
+  const raw = parseReviewPolicyText(readHarnessFileAt(snap));
+  return Object.assign(raw, { fresh: typeof harnessDevSha === "string" && harnessDevSha === snap.sha, snapshotSha: snap.sha });
 }
 
 function parseReviewPolicyText(text) {
@@ -957,6 +977,10 @@ export function externalChangedPaths(cwd, base, head, apiBaseSha) {
 // grade 는 검수 등급(delta 면 delta_grade), prGrade 는 PR 전체 등급이다. full 이면 둘이 같다.
 // delta 는 prGrade 도 허용 목록 안이어야 한다(high PR 의 외부 delta 를 low 로 낮춰 통과시키지 않는다).
 export function externalCoverProblem({ grade, prGrade = grade, repo, base, changedPaths, policy, branchPolicy = null }) {
+  // RPL-366 R3 A: 외부 허용 판정은 하네스 정책이 실제 dev 최신과 같을 때만 한다. 다르거나 확인하지 못하면 거부한다(내부 검수는 영향 없음).
+  if (policy?.fresh !== true) {
+    return "외부 검수 허용 정책이 하네스 저장소의 최신 dev 와 같은지 확인하지 못해 거부합니다(fail-closed). 하네스를 업데이트한 뒤 다시 검사하세요";
+  }
   // MAJOR-1: 변경 파일을 직접 확인한다. 확인 못 하면(null·빈 목록·모호한 경로) 거부, 경계 파일이 있으면 거부한다(full·delta 공통).
   const paths = changedPaths;
   if (!Array.isArray(paths) || paths.length === 0 || paths.some((f) => typeof f !== "string" || f === "" || f.startsWith("/") || f.split("/").includes(".."))) {
@@ -1141,13 +1165,17 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
 }
 
 // 병합 직전 검증의 단일 진입점. 파일 읽기와 로컬 git diff(delta 전용)만 쓰며 네트워크를 쓰지 않는다.
-export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, policyTrust, root, cwd = process.cwd(), base: baseRef, baseSha, resolveBase, branchPolicy }) {
-  // RPL-511: 통합 브랜치·병합 방식은 정책 파일에서 읽는다(호출자가 넘기면 그 값을 쓴다).
-  const bp = branchPolicy ?? loadActiveBranchPolicy(policyPath);
+export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, policyTrust, policySnapshot, harnessDevSha, root, cwd = process.cwd(), base: baseRef, baseSha, resolveBase, branchPolicy }) {
+  // RPL-366 R3 B: 정책 출처는 하네스 고정 스냅샷 하나다. 브랜치 정책과 경계·등급 정책이 같은 SHA 에서 읽힌다.
+  const trust = policyTrust ?? (policyPath === DEFAULT_POLICY_PATH ? "base-ref" : "file");
+  let snap = policySnapshot ?? null;
   let policy;
+  let bp;
   try {
-    // RPL-366 R2: 기본 정책은 하네스 신뢰 ref 에서 읽는다. 작업 트리 파일은 진단·테스트에서 policyTrust "file" 로 명시할 때만 쓴다.
-    policy = loadReviewPolicyTrusted(policyPath, { trust: policyTrust ?? (policyPath === DEFAULT_POLICY_PATH ? "base-ref" : "file") });
+    if (trust === "base-ref") snap = snap ?? harnessSnapshot(policyPath);
+    // RPL-511: 통합 브랜치·병합 방식은 정책 파일에서 읽는다(호출자가 넘기면 그 값을 쓴다).
+    bp = branchPolicy ?? (trust === "base-ref" ? loadBranchPolicy(policyPath, { trust: "base-ref", snapshot: snap }) : loadBranchPolicy(policyPath, { trust: "file" }));
+    policy = loadReviewPolicyTrusted(policyPath, { trust, snapshot: snap ?? undefined, harnessDevSha });
   } catch (e) {
     return { ok: false, stopped_reason: e.reason ?? RECEIPT_REASON.policy, message: e.message };
   }

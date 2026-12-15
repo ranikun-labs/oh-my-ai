@@ -14,7 +14,20 @@
 // 알려진 한계: Claude PreToolUse(Bash)에만 연결된다(Codex는 pr-finish 경로만). node·python 등 다른 인터프리터 안에서
 // 실행되는 gh는 보지 않는다. 영수증은 서명 없는 로컬 파일이다.
 import { execFileSync } from "node:child_process";
-import { OWNER_CONFIRM_BASE_MESSAGE, isIntegrationBase, isValidRepo, loadActiveBranchPolicy, loadBranchPolicy, verifyReviewReceipt } from "./review-receipt.mjs";
+import { OWNER_CONFIRM_BASE_MESSAGE, DEFAULT_POLICY_PATH, harnessSnapshot, isIntegrationBase, isValidRepo, loadActiveBranchPolicy, loadBranchPolicy, verifyReviewReceipt } from "./review-receipt.mjs";
+
+// RPL-366 R3 A: 하네스 저장소의 실제 dev SHA(API). 외부 허용 판정의 최신 확인에만 쓴다. 실패는 null(외부 거부 쪽).
+export const HARNESS_REPO = "ranikun-labs/oh-my-ai";
+export function prHarnessDevSha(cwd, processEnv = process.env) {
+  try {
+    const out = execFileSync("gh", ["api", "repos/ranikun-labs/oh-my-ai/git/ref/heads/dev", "--jq", ".object.sha"], {
+      cwd, env: processEnv, encoding: "utf8", timeout: GIT_TIMEOUT_MS * 3, stdio: ["ignore", "pipe", "ignore"],
+    });
+    return out.trim() || null;
+  } catch {
+    return null;
+  }
+}
 
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 // 래퍼별로 값을 받는 옵션만 나눈다(sudo -n 은 값이 없다. 전역 집합으로 두면 gh 가 건너뛰어진다).
@@ -480,9 +493,11 @@ export function evaluateMergeReceiptGuard(hookInput, env = process.env, deps = {
     const targets = analyzeText(command, cwd, {}, env, 0, stats);
     // RPL-511: 통합 브랜치·병합 방식은 신뢰 기준(origin/dev)의 정책 파일에서 읽는다. 작업 트리(PR head)의 수정본은 쓰지 않는다.
     // 테스트 seam: deps.policyPath 를 주면 그 파일을 작업 트리 값으로 읽는다(deps.policyTrust 로 base-ref 도 고를 수 있다).
+    // RPL-366 R3 B: 하네스 정책은 한 번 고정한 스냅샷에서 읽는다(브랜치 정책과 등급·경계 정책이 같은 SHA). 스냅샷을 못 얻으면 null → 실패 시 fail-safe.
+    const harnessSnap = deps.policyPath ? null : (() => { try { return harnessSnapshot(DEFAULT_POLICY_PATH); } catch { return null; } })();
     const branchPolicy = deps.branchPolicy ?? (deps.policyPath
       ? loadBranchPolicy(deps.policyPath, { trust: deps.policyTrust ?? "file" })
-      : loadActiveBranchPolicy());
+      : loadBranchPolicy(DEFAULT_POLICY_PATH, { trust: "base-ref", snapshot: harnessSnap ?? undefined }));
     for (const t of targets) {
       if (t.problem) return denyOutput(t.problem);
       if (!isSha(t.sha)) return denyOutput("sha 인자가 없거나 40자리 소문자 hex가 아니어서 병합할 HEAD를 고정할 수 없습니다(SHA 고정 병합 규칙 위반)");
@@ -495,7 +510,7 @@ export function evaluateMergeReceiptGuard(hookInput, env = process.env, deps = {
       // RPL-366 MAJOR-02: 변경 파일 판정 기준은 API 의 실제 base SHA다(deps.resolveBaseSha 는 테스트용 주입점).
       const baseSha = deps.resolveBaseSha ? deps.resolveBaseSha() : prBaseSha(t.repo, t.pr, cwd, env);
       // RPL-366 R2: 정책은 하네스 신뢰 ref 에서 읽는다. 테스트 seam(deps.policyPath)을 줄 때만 그 파일을 쓴다.
-      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env, cwd, base, baseSha: baseSha ?? undefined, branchPolicy, policyTrust: deps.policyPath ? (deps.policyTrust ?? "file") : "base-ref" });
+      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env, cwd, base, baseSha: baseSha ?? undefined, branchPolicy, policyTrust: deps.policyPath ? (deps.policyTrust ?? "file") : "base-ref", policySnapshot: harnessSnap ?? undefined, harnessDevSha: deps.policyPath ? undefined : (deps.resolveHarnessDevSha ? deps.resolveHarnessDevSha() : prHarnessDevSha(cwd, env)) ?? undefined });
       if (!v.ok) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}]`);
     }
     if (stats.unquotedGh > stats.analyzedGh && MERGE_TEXT_RE.test(command)) {
