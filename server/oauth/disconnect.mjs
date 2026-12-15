@@ -45,11 +45,23 @@ export function createFamilyRevoke({ enumerate, revokeGrant, confirmRevoked }) {
         return failed("enumerate_failed");
       }
       if (!e || e.complete !== true || !Array.isArray(e.grants)) return failed(e?.reason ?? "enumeration_unproven");
-      const targets = e.grants
-        .filter((g) => typeof g?.grantId === "string" && g.grantId !== "")
-        .filter((g) => !(isNumber(g.consentedAt) && g.consentedAt > disconnectedAt)) // 해제 이후 재동의로 생긴 Family는 보존
-        .map((g) => g.grantId)
-        .filter((id) => !done.has(id));
+      const absentIds = [];
+      const targets = [];
+      for (const g of e.grants) {
+        if (typeof g?.grantId !== "string" || g.grantId === "" || done.has(g.grantId)) continue;
+        if (g.absent === true) { absentIds.push(g.grantId); continue; } // 부재 후보: 폐기하지 않고 재확인만 한다
+        if (isNumber(g.consentedAt) && g.consentedAt > disconnectedAt) continue; // 해제 이후 재동의로 생긴 Family는 보존
+        targets.push(g.grantId);
+      }
+      // 부재 확인(ConsistentRead). 항목이 있으면 revoked여야 하고, 조회 오류는 실패다(부재를 추정하지 않는다).
+      for (const grantId of absentIds) {
+        try {
+          if ((await confirmRevoked(grantId)) !== true) return failed("absent_unconfirmed");
+        } catch {
+          return failed("confirm_failed");
+        }
+        done.add(grantId);
+      }
       if (targets.length === 0) return { ok: true }; // 범위 안 grant가 모두 이전 라운드에서 폐기·확인됐다
       for (const grantId of targets) {
         try {

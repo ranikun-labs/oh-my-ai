@@ -133,11 +133,12 @@ function decodeBody(event) {
  *   해제 시작(disconnect-flow.mjs). 생략하면 503이다.
  * @param {(input: {method: string, body: string, headers: object}) => Promise<object>} [options.disconnectConsume]
  *   해제 소비(disconnect-flow.mjs). 생략하면 503이다.
+ * @param {string} [options.disconnectReturnUrl] 완료 페이지의 "다시 시도" 링크 목적지(OAUTH_DISCONNECT_RETURN_URL). 설정값만 쓴다.
  * @param {string} [options.disconnectOrigin] OAuth 호스트 origin(OAUTH_ORIGIN). POST /disconnect/consume은 Origin이 이 값과 정확히 같을 때만 허용한다.
  * @param {number} [options.deadlineMs]
  */
 export function createOAuthLambdaHandler(options) {
-  const { service, issuer, resourceId, interactionHandler, disconnectStart, disconnectConsume, disconnectOrigin, interactionPrefix = INTERACTION_PREFIX, deadlineMs = RESPONSE_DEADLINE_MS } = options ?? {};
+  const { service, issuer, resourceId, interactionHandler, disconnectStart, disconnectConsume, disconnectOrigin, disconnectReturnUrl, interactionPrefix = INTERACTION_PREFIX, deadlineMs = RESPONSE_DEADLINE_MS } = options ?? {};
   if (!service || typeof service.callback !== "function") throw new Error("OAuth 서비스 객체가 없다");
   if (typeof issuer !== "string" || issuer === "") throw new Error("issuer가 없다");
   if (typeof resourceId !== "string" || resourceId === "") throw new Error("resourceId가 없다");
@@ -176,7 +177,7 @@ export function createOAuthLambdaHandler(options) {
     if (path === DISCONNECT_CONSUME_PATH && method === "GET") {
       // 해제 완료 페이지: 정적 HTML. 해제 처리 경로가 꺼져 있으면 페이지도 열지 않는다.
       if (typeof disconnectConsume !== "function") return jsonResult(503, { error: "DisconnectUnavailable", error_description: "연결 해제 소비가 아직 열려 있지 않다." });
-      return { ...disconnectPageResponse(), isBase64Encoded: false };
+      return { ...disconnectPageResponse({ returnUrl: disconnectReturnUrl }), isBase64Encoded: false };
     }
     if (path === DISCONNECT_START_PATH) {
       // 해제 시작: 해제 interaction과 bind 쿠키를 만들고 bindingHash·interactionUid만 낸다. 기능이 꺼져 있으면 503이다.

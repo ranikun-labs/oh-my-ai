@@ -7,7 +7,7 @@
 // 열거기(createBacklinkEnumerator): 동의 기록의 grantIds를 ConsistentRead로 읽고, 각 Grant 항목을 ConsistentRead로 확인한다.
 //   - grant 시각은 Grant 항목의 consentedAt이다. 발급이 백링크 원자 조건에서 읽은 "근거 동의 시각"이다. 발급 시각(issuedAt)과 같다고 가정하지 않는다.
 //     계약 (h): 폐기 범위는 consentedAt <= :d다. 해제 뒤 재동의로 생긴 grant(consentedAt > :d)는 보존된다.
-//   - 백링크는 됐지만 Grant 항목이 아직 없으면(발급 쓰기 지연) 완료가 아니다(grant_pending). 항목이 나타난 뒤 재시도로 확인한다.
+//   - Grant 항목이 없으면 부재 후보다(absent). TTL 경과나 기록된 만료 시각만으로는 완료가 아니다. 부재는 ConsistentRead 재확인과 봉인 확인을 함께 통과해야 한다.
 //   - 이 열거가 "빠짐없이"인 근거는 백링크 불변식(발급 전에 grantIds에 기록된다)이다. 불변식이 깨졌는지는 아래 증명 도구로 확인한다.
 //
 // 증명 도구(createBacklinkProof): 활성화 전 점검이다. 토큰 테이블의 Grant 항목을 ConsistentRead Scan으로 끝까지 읽고,
@@ -43,8 +43,12 @@ export function createBacklinkEnumerator({ client, commands, grantTable, consent
       } catch {
         return { complete: false, reason: "read_failed" };
       }
-      // 항목이 없으면 완료가 아니다: 백링크 뒤 Grant 쓰기가 아직 없을 수 있다(fail-closed). TTL로 지워진 grant의 정리는 별도 결정이다.
-      if (!item) return { complete: false, reason: "grant_pending" };
+      // 항목이 없으면 "부재" 후보로 넘긴다. 부재는 폐기 완료로 인정하지 않는다. 호출자(createFamilyRevoke)가
+      // ConsistentRead로 부재를 다시 확인하고, 조회 실패는 incomplete로 남긴다. 발급 쓰기와의 경쟁은 쓰기 뒤 봉인 확인(grantSeal)이 막는다.
+      if (!item) {
+        grants.push({ grantId, absent: true });
+        continue;
+      }
       if (item.accountId !== accountId || item.clientId !== clientId) return { complete: false, reason: "grant_mismatch" };
       if (typeof item.consentedAt !== "number" || !Number.isFinite(item.consentedAt)) return { complete: false, reason: "grant_time_unknown" };
       grants.push({ grantId, consentedAt: item.consentedAt });
