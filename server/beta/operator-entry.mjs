@@ -26,7 +26,9 @@ export function createOperatorEntry({ client, commands, tableName, identityPort,
 
   // 감사 로그: 고정된 필드만 쓴다. 이메일·토큰·티켓 원문은 인자로도 받지 않는다.
   function audit(requestId, action, outcome, reason) {
-    logger.log(JSON.stringify({ component: "beta-operator", requestId, action, outcome, reason: reason ?? null, at: now() }));
+    // 동작 값은 허용 목록에 있을 때만 남긴다. 입력받은 원문 값은 로그에 쓰지 않는다(고정값 unknown_action).
+    const loggedAction = OPERATOR_ACTIONS.includes(action) ? action : "unknown_action";
+    logger.log(JSON.stringify({ component: "beta-operator", requestId, action: loggedAction, outcome, reason: reason ?? null, at: now() }));
   }
 
   async function listApplications(status) {
