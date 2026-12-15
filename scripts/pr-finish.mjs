@@ -36,6 +36,10 @@ const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const NO_CHECK_GRACE_SEC = 120; // 체크가 하나도 없을 때 나타나길 기다리는 시간
 const MERGEABLE_RETRIES = 5;
 const MAX_PAGES = 20;
+// RPL-522: 기본 CI 대기 일정(분). 필수 CI 평균 13.0분·최대 14.8분 기준으로, 고정 30초 확인(약 30회) 대신 3~5회로 줄인다.
+const DEFAULT_SCHEDULE_MIN = [5, 5, 3, 2, 1];
+const SCHEDULE_TAIL_SEC = 120; // 일정을 다 쓴 뒤 반복하는 간격
+const MERGEABLE_RECHECK_MAX_SEC = 5; // mergeable 재조회 간격 상한(기존 Math.min(intervalSec,5)과 같다)
 
 class Stop extends Error {
   constructor(reason, message) {
@@ -44,8 +48,21 @@ class Stop extends Error {
   }
 }
 
+// RPL-522: "5,5,3" 같은 분 목록을 양수 숫자 배열로 바꾼다. 빈 값·빈 항목·0 이하·숫자가 아닌 값은 거부한다.
+export function parseSchedule(text) {
+  const parts = String(text ?? "").split(",");
+  const out = parts.map((p) => {
+    const s = p.trim();
+    const v = s === "" ? NaN : Number(s);
+    if (!Number.isFinite(v) || !(v > 0)) throw new Error(`--schedule 값은 양수 분 목록이어야 합니다(잘못된 항목: "${p}")`);
+    return v;
+  });
+  return out;
+}
+
 export function parseArgs(argv) {
-  const o = { timeoutMin: 25, intervalSec: 30, json: false, dryRun: false };
+  // intervalSec·scheduleMin 은 기본값 없이 비워 둔다. 둘 다 비면 기본 일정(DEFAULT_SCHEDULE_MIN)을 쓴다.
+  const o = { timeoutMin: 25, intervalSec: undefined, scheduleMin: undefined, json: false, dryRun: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const val = () => {
@@ -57,6 +74,7 @@ export function parseArgs(argv) {
     else if (a === "--sha") o.sha = val();
     else if (a === "--timeout-min") o.timeoutMin = Number(val());
     else if (a === "--interval-sec") o.intervalSec = Number(val());
+    else if (a === "--schedule") o.scheduleMin = parseSchedule(val());
     else if (a === "--json") o.json = true;
     else if (a === "--dry-run") o.dryRun = true;
     else throw new Error(`알 수 없는 옵션: ${a}`);
@@ -65,7 +83,14 @@ export function parseArgs(argv) {
   if (!/^[1-9][0-9]*$/.test(String(o.pr ?? ""))) throw new Error("--pr <번호> 는 양의 정수여야 합니다");
   o.pr = Number(o.pr);
   if (!SHA_RE.test(o.sha ?? "")) throw new Error("--sha 는 40자리 소문자 hex 전체 SHA여야 합니다");
-  if (!(o.timeoutMin > 0) || !(o.intervalSec > 0)) throw new Error("--timeout-min/--interval-sec 는 0보다 커야 합니다");
+  if (!(o.timeoutMin > 0)) throw new Error("--timeout-min 는 0보다 커야 합니다");
+  if (o.intervalSec !== undefined && o.scheduleMin !== undefined) {
+    throw new Error("--schedule 과 --interval-sec 는 함께 쓸 수 없습니다");
+  }
+  // RPL-522: --interval-sec 는 값이 있으면 고정 간격 모드다(하위 호환). 빈 값·0·음수·NaN 은 여기서 거부한다.
+  if (o.intervalSec !== undefined && !(Number.isFinite(o.intervalSec) && o.intervalSec > 0)) {
+    throw new Error("--interval-sec 는 0보다 큰 숫자여야 합니다");
+  }
   return o;
 }
 
@@ -84,7 +109,20 @@ export async function finishPr(opts, deps = {}) {
   const sleep = deps.sleep ?? realSleep;
   const { repo, pr, sha } = opts;
   const timeoutSec = opts.timeoutMin * 60;
-  const intervalSec = opts.intervalSec;
+  // RPL-522: 고정 간격(intervalSec)과 일정(scheduleMin) 중 하나만 쓴다. 둘 다 주면 오류다.
+  if (opts.intervalSec !== undefined && opts.scheduleMin !== undefined) {
+    throw new Error("--schedule 과 --interval-sec 는 함께 쓸 수 없습니다");
+  }
+  const fixedSec = opts.intervalSec;
+  const scheduleSec = (opts.scheduleMin ?? DEFAULT_SCHEDULE_MIN).map((m) => m * 60);
+  // k번째 대기 간격(초). 고정 모드면 항상 같은 값, 일정 모드면 일정을 쓰고 소진 후 2분 반복.
+  const waitSecFor = (k) => {
+    if (fixedSec !== undefined) return fixedSec;
+    return k < scheduleSec.length ? scheduleSec[k] : SCHEDULE_TAIL_SEC;
+  };
+  // mergeable 재조회 간격: 기존과 같게 최대 5초. 고정 모드는 min(intervalSec,5), 일정 모드는 5초다.
+  const recheckSec = Math.min(fixedSec ?? MERGEABLE_RECHECK_MAX_SEC, MERGEABLE_RECHECK_MAX_SEC);
+  let waits = 0;
   const result = { pr, reviewed_sha: sha, checks: [], merged: false, merge_sha: null, stopped_reason: null };
   const getJson = (path) => {
     try {
@@ -159,19 +197,22 @@ export async function finishPr(opts, deps = {}) {
       if (total === 0 && elapsed >= NO_CHECK_GRACE_SEC) {
         throw new Stop("no_checks", "체크가 하나도 나타나지 않아 중단합니다");
       }
-      if (elapsed + intervalSec > timeoutSec) {
+      const waitSec = waitSecFor(waits);
+      // 다음 대기가 상한을 넘으면 바로 timeout 처리한다(기존 동작과 같다).
+      if (elapsed + waitSec > timeoutSec) {
         throw new Stop("timeout", `${opts.timeoutMin}분 안에 체크가 끝나지 않았습니다`);
       }
       log(total === 0 ? "체크 대기 중(아직 없음)" : "체크 진행 중");
-      await sleep(intervalSec * 1000);
-      elapsed += intervalSec;
+      await sleep(waitSec * 1000);
+      elapsed += waitSec;
+      waits++;
     }
 
     // 병합 직전 재검증: head SHA가 그대로인지, 병합 가능한지.
     let p = checkPr();
     for (let i = 0; p.mergeable === null || p.mergeable === undefined; i++) {
       if (i >= MERGEABLE_RETRIES) throw new Stop("not_mergeable", "mergeable 상태가 계산되지 않았습니다");
-      await sleep(Math.min(intervalSec, 5) * 1000);
+      await sleep(recheckSec * 1000);
       p = checkPr();
     }
     if (p.mergeable !== true) throw new Stop("not_mergeable", "병합할 수 없는 상태입니다(충돌 등)");
@@ -231,7 +272,7 @@ async function main() {
   try {
     opts = parseArgs(process.argv.slice(2));
   } catch (e) {
-    console.error(`${e.message}\n사용법: node scripts/pr-finish.mjs --repo <owner/repo> --pr <n> --sha <40-hex> [--timeout-min 25] [--interval-sec 30] [--json] [--dry-run]`);
+    console.error(`${e.message}\n사용법: node scripts/pr-finish.mjs --repo <owner/repo> --pr <n> --sha <40-hex> [--timeout-min 25] [--schedule 5,5,3,2,1 | --interval-sec 30] [--json] [--dry-run]\n  --schedule: 확인 간격(분) 목록, 기본 5,5,3,2,1. 다 쓰면 2분 간격으로 반복한다.\n  --interval-sec: 고정 간격(초). --schedule 과 함께 쓸 수 없다.`);
     process.exit(EXIT.usage);
   }
   const result = await finishPr(opts, { log: opts.json ? undefined : (m) => console.error(m) });

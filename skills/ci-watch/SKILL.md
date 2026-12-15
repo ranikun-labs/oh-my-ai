@@ -20,6 +20,7 @@ metadata:
 2. 백그라운드로 실행한다(Bash `run_in_background`). 세션을 막지 않는다.
    - 대기만: `oh-my-ai pr-finish --repo <o/r> --pr <n> --sha <sha> --dry-run`
    - 병합까지: `oh-my-ai pr-finish --repo <o/r> --pr <n> --sha <sha>`
+   - CI 확인 간격(RPL-522): 기본은 5·5·3·2·1분 일정이고, 일정을 다 쓰면 2분 간격으로 반복한다. 조회는 약 3~5회다. `--schedule 5,5,3,2,1`로 바꾸고, 고정 간격이 필요하면 `--interval-sec 30`을 쓴다(둘은 함께 쓸 수 없다). 상한은 `--timeout-min`(기본 25분)이다.
 3. 병합까지 쓰는 경우는 아래 둘 중 하나가 이미 있을 때만이다. 하나라도 불확실하면 `--dry-run`이다.
    - 독립 Reviewer가 정확히 그 SHA에서 MERGE_READY를 냈고 등급이 "보고만 하는 병합" 대상이다.
    - Owner 확인 대상 변경에 대해 Owner가 직접 병합을 승인했다.
