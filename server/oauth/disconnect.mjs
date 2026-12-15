@@ -10,6 +10,7 @@
 //   - 재시도는 저장된 :d를 기준으로 consentedAt <= :d 인 grant만 폐기한다. 재동의로 생긴 새 Family(consentedAt > :d)는 보존한다.
 import { randomUUID } from "node:crypto";
 import { StorageUnavailableError, sha256Hex } from "./dynamo-adapter.mjs";
+import { CONSENT_DISCONNECT_SKEW_SECONDS } from "./consent-store.mjs";
 
 export const DISCONNECT_OP_PREFIX = "DisconnectOp#";
 const MAX_ROUNDS = 3; // 열거→폐기 라운드 상한. 라운드마다 새로 생긴 범위 안 grant만 더 폐기한다.
@@ -154,7 +155,8 @@ export function createDisconnectService({ consent, familyRevoke, store, now = ()
       if (!marker || marker.markerOk !== true) return { status: "incomplete", disconnectId: rec.disconnectId };
       let r;
       try {
-        r = await familyRevoke({ accountId, clientId, disconnectedAt: rec.d });
+        // 폐기 범위는 마커와 같은 :d(= 해제 시각 + O-2)다. 마커·봉인·범위가 같은 값을 써야 경계가 어긋나지 않는다(MAJOR-1).
+        r = await familyRevoke({ accountId, clientId, disconnectedAt: rec.d + CONSENT_DISCONNECT_SKEW_SECONDS });
       } catch {
         return { status: "incomplete", disconnectId: rec.disconnectId };
       }
