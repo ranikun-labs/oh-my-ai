@@ -89,9 +89,10 @@ export const DEFAULT_CLOCK_SKEW_SECONDS = 10; // TTL 정리용 여유(C5). 판�
 
 export function createDynamoAdapterFactory({
   client, commands, tableName, now = () => Math.floor(Date.now() / 1000), clockSkewSeconds = DEFAULT_CLOCK_SKEW_SECONDS,
-  retry = {}, grantBacklink = null,
+  retry = {}, grantBacklink = null, grantSeal = null,
 }) {
   if (grantBacklink !== null && typeof grantBacklink !== "function") throw new Error("grantBacklink는 함수여야 한다");
+  if (grantSeal !== null && typeof grantSeal !== "function") throw new Error("grantSeal은 함수여야 한다");
   const retryOptions = { sleep: realSleep, random: Math.random, ...DEFAULT_RETRY, ...retry };
   if (!Number.isInteger(retryOptions.attempts) || retryOptions.attempts < 1) {
     throw new Error("retry.attempts는 1 이상의 정수여야 한다");
@@ -103,7 +104,7 @@ export function createDynamoAdapterFactory({
   if (typeof tableName !== "string" || tableName === "") throw new Error("테이블 이름 주입이 없다");
 
   return function adapterFor(model) {
-    return new DynamoAdapter({ model, client, commands, tableName, now, clockSkewSeconds, retry: retryOptions, grantBacklink });
+    return new DynamoAdapter({ model, client, commands, tableName, now, clockSkewSeconds, retry: retryOptions, grantBacklink, grantSeal });
   };
 }
 
@@ -172,7 +173,8 @@ async function withBoundedRetry(fn, retry) {
 }
 
 class DynamoAdapter {
-  constructor({ model, client, commands, tableName, now, clockSkewSeconds = DEFAULT_CLOCK_SKEW_SECONDS, retry = DEFAULT_RETRY, writeGate = null, grantBacklink = null }) {
+  constructor({ model, client, commands, tableName, now, clockSkewSeconds = DEFAULT_CLOCK_SKEW_SECONDS, retry = DEFAULT_RETRY, writeGate = null, grantBacklink = null, grantSeal = null }) {
+    this.grantSeal = grantSeal; // Grant 쓰기 뒤 해제 마커 봉인 확인(createGrantSeal). 없으면 확인하지 않는다.
     this.model = model;
     this.grantBacklink = grantBacklink; // 발급 전 동의 기록 백링크(Grant 쓰기 전에만 호출). 없으면 연결 해제 대상 grantId를 남기지 못한다.
     this.writeGate = writeGate; // 예약 실행의 쓰기 속도 게이트. 일반 요청 경로에서는 null이다.
@@ -279,6 +281,20 @@ class DynamoAdapter {
       } catch (err) {
         if (err?.name === "ConditionalCheckFailedException") throw new errors.InvalidGrant({ detail: "폐기된 grant다" });
         throw err;
+      }
+      // 쓰기 뒤 봉인 확인: 해제 마커가 이 grant보다 뒤면 폐기하고 발급을 막는다. 확인 실패도 발급을 막는다(fail-closed).
+      // 토큰은 이 함수가 성공해야만 만들어지므로 토큰이 나가기 전에 막힌다.
+      if (this.grantSeal) {
+        let sealed = false;
+        try {
+          sealed = (await this.grantSeal({ accountId: payload?.accountId, clientId: payload?.clientId, consentedAt: item.consentedAt })) === true;
+        } catch {
+          sealed = false;
+        }
+        if (!sealed) {
+          try { await this.revokeGrantRecord(id); } catch { /* 토큰은 나가지 않았다. 폐기 실패는 다음 해제 열거가 처리한다 */ }
+          throw new errors.InvalidGrant({ detail: "연결 해제로 폐기되었거나 확인할 수 없는 grant다" });
+        }
       }
       return;
     }

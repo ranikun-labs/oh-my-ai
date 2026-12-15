@@ -76,6 +76,26 @@ export function createGrantBacklink({ client, commands, tableName, now = () => M
   };
 }
 
+/**
+ * Grant 쓰기 뒤 봉인 확인(연결 해제와 발급 경쟁 봉쇄). 발급이 백링크 뒤 Grant를 쓰는 사이에 해제 마커가 찍히면,
+ * 열거가 그 Grant를 놓칠 수 있다. 그래서 쓰기 뒤 ConsistentRead로 마커를 다시 본다.
+ *   - 마커가 없거나 마커 < 이 grant의 consentedAt이면 true(봉인 유지).
+ *   - 마커 >= consentedAt이면 false(이 grant는 해제 대상이다. 호출자가 폐기하고 발급을 막는다).
+ *   - 읽기 실패는 던진다(호출자가 발급을 막는다).
+ * 순서 근거: 쓰기(t1) → 봉인 읽기(t2). 마커가 t2 뒤에 찍히면 마커 뒤의 열거(ConsistentRead)는 t1의 항목을 본다.
+ */
+export function createGrantSeal({ client, commands, tableName }) {
+  if (!client || typeof client.send !== "function") throw new Error("봉인 확인 클라이언트 주입이 없다");
+  if (typeof tableName !== "string" || tableName === "") throw new Error("봉인 확인 테이블 이름이 없다");
+  return async function grantSeal({ accountId, clientId, consentedAt }) {
+    if (!isNumber(consentedAt)) throw new Error("봉인 확인에는 grant의 consentedAt이 필요하다");
+    const out = await client.send(new commands.GetCommand({ TableName: tableName, Key: { pk: consentKey(accountId, clientId) }, ConsistentRead: true }));
+    const rec = out?.Item;
+    const marker = rec?.disconnectedAt;
+    return marker === undefined || (isNumber(marker) && marker < consentedAt);
+  };
+}
+
 /** 동의 기록의 grantIds를 배열로 읽는다. 없거나 형식이 다르면 빈 배열이다(확정 불가로 본다). */
 export function grantIdsOf(record) {
   const raw = record?.grantIds;

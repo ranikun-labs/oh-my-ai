@@ -14,7 +14,7 @@
 //   OAUTH_COOKIE_KEYS_PARAM    쿠키 Keygrip 키 Parameter 이름
 import { createOAuthService } from "./handler.mjs";
 import { createOAuthLambdaHandler } from "./lambda-entry.mjs";
-import { createConsentStore, createGrantBacklink, grantIdsOf, isValidConsent } from "./consent-store.mjs";
+import { createConsentStore, createGrantBacklink, createGrantSeal, grantIdsOf, isValidConsent } from "./consent-store.mjs";
 import { createDynamoAdapterFactory, createDynamoReadStore, pkFor } from "./dynamo-adapter.mjs";
 import { CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider-config.mjs";
 import { createDisconnectService, createFamilyRevoke } from "./disconnect.mjs";
@@ -141,6 +141,8 @@ export async function assembleOAuthLambda(env, deps) {
     const consentStore = createConsentStore({ client, commands, tableName: cfg.consentTable, now, syncState: deps.syncState });
     // Grant 발급 백링크: 동의 기록의 grantIds에 grantId를 조건부로 추가한다. 실패하면 발급을 막는다(fail-closed).
     const grantBacklink = createGrantBacklink({ client, commands, tableName: cfg.consentTable, now });
+    // Grant 쓰기 뒤 해제 마커 봉인 확인(발급과 해제 경쟁 봉쇄, 계약 (h)·S3). 읽기 실패는 발급을 막는다.
+    const grantSeal = createGrantSeal({ client, commands, tableName: cfg.consentTable });
     const clients = [{
       client_id: cfg.clientId,
       redirect_uris: [CLAUDE_CALLBACK_URI],
@@ -166,6 +168,7 @@ export async function assembleOAuthLambda(env, deps) {
       dynamo: { client, commands, tableName: cfg.tokenTable, accountStatusTable: cfg.accountStatusTable },
       consent,
       grantBacklink,
+      grantSeal,
       interactionBase: cfg.consentPath ?? undefined,
       now,
     });
@@ -226,6 +229,7 @@ export async function assembleOAuthLambda(env, deps) {
     });
     const handler = createOAuthLambdaHandler({
       service, issuer: cfg.issuer, resourceId: cfg.resourceId, interactionHandler, disconnectStart, disconnectConsume, disconnectOrigin: cfg.origin ?? undefined,
+      disconnectReturnUrl: cfg.disconnectReturnUrl ?? undefined,
       interactionPrefix: cfg.consentPath ?? "/interaction",
     });
     return { handler, service, consentStore };

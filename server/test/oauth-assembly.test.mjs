@@ -7,7 +7,9 @@ import { describe, test } from "node:test";
 import { assembleOAuthLambda, OAUTH_ENV_NAMES, readOAuthEnv } from "../oauth/assemble.mjs";
 import { createConsentStore } from "../oauth/consent-store.mjs";
 import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
-import { DISCONNECT_PAGE_HTML } from "../oauth/disconnect-page.mjs";
+import { DISCONNECT_PAGE_HTML, buildDisconnectPageHtml, disconnectPageResponse } from "../oauth/disconnect-page.mjs";
+import { createBacklinkEnumerator } from "../oauth/backlink-proof.mjs";
+import { createDisconnectService, createFamilyRevoke } from "../oauth/disconnect.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
 const ISSUER = "https://auth.example.test";
@@ -535,3 +537,92 @@ describe("GET start·consume 페이지는 해제·Family 폐기를 하지 않는
     assert.equal(ddb.dump().length, before, "페이지 응답은 저장소를 건드리지 않는다");
   });
 });
+
+describe("라운드 11 · Grant 부재 확인 뒤 토큰은 쓰거나 쓸 수 없다(oidc-provider 실제 경로)", () => {
+  test("해제 완료(Grant 부재 확인) 뒤 refresh와 access 검증이 모두 거부된다", async () => {
+    const ddb = newDynamo();
+    await seed(ddb);
+    const { handler, service, consentStore } = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW });
+    assert.ok(service);
+    await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-absent-1" });
+    const { code, verifier } = await mintCode(service);
+    const issued = await form(handler, "/token", { grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: CLAUDE_CALLBACK_URI, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.equal(issued.status, 200);
+    const accessToken = issued.body.access_token;
+    const refreshToken = issued.body.refresh_token;
+    assert.equal((await service.verifyAccess(accessToken)).ok, true, "전제: 발급 직후 access는 유효");
+
+    // Grant 항목을 지워 부재 상태를 만든다(TTL 경과 또는 쓰기 실패와 같은 결과).
+    const grantRows = ddb.dump().filter((row) => row.table === TABLE && String(row.item?.pk ?? "").startsWith("Grant#"));
+    assert.equal(grantRows.length, 1);
+    ddb.rawDelete(TABLE, { pk: grantRows[0].item.pk });
+
+    // 해제 완료 판정: 마커 + 열거 + ConsistentRead 부재 확인.
+    const confirmRevoked = async (grantId) => {
+      const out = await ddb.client.send(new commands.GetCommand({ TableName: TABLE, Key: { pk: `Grant#${grantId}` }, ConsistentRead: true }));
+      return !out?.Item || out.Item.revoked === true;
+    };
+    const familyRevoke = createFamilyRevoke({
+      enumerate: createBacklinkEnumerator({ client: ddb.client, commands, grantTable: TABLE, consentTable: CONSENT }),
+      revokeGrant: async () => { throw new Error("부재 grant는 폐기 호출 대상이 아니다"); },
+      confirmRevoked,
+    });
+    const disc = createDisconnectService({ consent: consentStore, familyRevoke, store: { client: ddb.client, commands, tableName: TABLE }, now: NOW, newId: () => "dx-absent" });
+    const done = await disc.consume({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectKey: "k-absent" });
+    assert.equal(done.status, "completed", "부재 확인과 마커가 모두 있으면 완료");
+
+    // 부재 grant를 참조하는 토큰은 쓰이지 않는다.
+    const refreshed = await form(handler, "/token", { grant_type: "refresh_token", refresh_token: refreshToken, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.notEqual(refreshed.status, 200, "refresh는 발급되지 않는다");
+    assert.equal((await service.verifyAccess(accessToken)).ok, false, "access 검증은 거부된다");
+  });
+});
+
+describe("라운드 11 · 완료 페이지 '다시 시도' 링크(미완료일 때만, 설정값만)", () => {
+  const RETURN = "https://fe.example.test/disconnect/done";
+  const runPage = async (html, hash) => {
+    const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+    const status = { textContent: "진행 중" };
+    const link = { hidden: true, getAttribute: () => RETURN };
+    const ctx = {
+      document: { getElementById: (id) => (id === "status" ? status : id === "retry" ? link : null) },
+      location: { hash, pathname: "/disconnect/consume" },
+      history: { replaceState: () => {} },
+      fetch: async () => ({ ok: true, json: async () => ({ status: ctx.__next }) }),
+      URLSearchParams, console,
+    };
+    return { ctx, status, link, script };
+  };
+  const frag = `#nonce=${"A".repeat(43)}&interactionUid=${"B".repeat(43)}`;
+
+  test("링크는 설정 복귀 주소로 만들고, fragment 없이 href에 넣는다", () => {
+    const html = buildDisconnectPageHtml({ returnUrl: RETURN });
+    assert.ok(html.includes(`href="${RETURN}"`));
+    assert.equal(html.includes("#interactionUid"), false);
+    assert.equal(buildDisconnectPageHtml({}).includes('id="retry"'), false, "설정이 없으면 링크를 만들지 않는다");
+  });
+
+  test("링크 표시: 미완료일 때만 보이고, 완료·진행 중에는 숨겨진다", async () => {
+    for (const [next, expectHidden] of [["completed", true], ["incomplete", false]]) {
+      const { ctx, status, link, script } = await runPage(buildDisconnectPageHtml({ returnUrl: RETURN }), frag);
+      ctx.__next = next;
+      ctx.fetch = async () => ({ ok: true, json: async () => ({ status: next }) });
+      vm.runInNewContext(script, ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(status.textContent, next === "completed" ? "완료" : "미완료");
+      assert.equal(link.hidden, expectHidden, next);
+    }
+    const none = await runPage(buildDisconnectPageHtml({ returnUrl: RETURN }), "");
+    vm.runInNewContext(none.script, none.ctx);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(none.status.textContent, "미완료");
+    assert.equal(none.link.hidden, false, "값이 없어 미완료면 링크가 보인다");
+    const inProgress = await runPage(buildDisconnectPageHtml({ returnUrl: RETURN }), frag);
+    inProgress.ctx.fetch = () => new Promise(() => {});
+    vm.runInNewContext(inProgress.script, inProgress.ctx);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(inProgress.status.textContent, "진행 중");
+    assert.equal(inProgress.link.hidden, true, "진행 중에는 링크가 없다");
+  });
+});
+

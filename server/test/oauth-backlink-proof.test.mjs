@@ -136,7 +136,7 @@ describe("연결 해제 열거기: 백링크 목록을 ConsistentRead로 읽고 
 // ---- 라운드 10 · 폐기 기준 정합화: 폐기 범위는 계약 (h)의 consentedAt <= :d다. 발급 시각으로 대신하지 않는다 ----
 
 import { createFakeDynamo, commands as fakeCommands } from "./oauth/fake-dynamo.mjs";
-import { createConsentStore, createGrantBacklink } from "../oauth/consent-store.mjs";
+import { createConsentStore, createGrantBacklink, createGrantSeal } from "../oauth/consent-store.mjs";
 import { createDynamoAdapterFactory } from "../oauth/dynamo-adapter.mjs";
 import { createDisconnectService } from "../oauth/disconnect.mjs";
 
@@ -156,14 +156,38 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
     assert.deepEqual(revoked, ["late"]);
   });
 
-  test("(2) 해제와 발급 경쟁: 백링크는 해제 전에 통과했지만 Grant 쓰기가 아직 없으면 완료가 아니다(grant_pending)", async () => {
+  test("(2) 해제와 발급 경쟁: 백링크는 통과했지만 Grant 항목이 없으면 부재 후보다. ConsistentRead 부재 확인이 있어야만 완료다", async () => {
     const store = fakeStore({ grants: [], consents: [consent(ACC, CLI, ["racing"])] });
     const enumerate = createBacklinkEnumerator({ client: store, commands: cmds, grantTable: GRANT_TABLE, consentTable: CONSENT_TABLE });
-    assert.deepEqual(await enumerate({ accountId: ACC, clientId: CLI }), { complete: false, reason: "grant_pending" });
+    assert.deepEqual(await enumerate({ accountId: ACC, clientId: CLI }), { complete: true, grants: [{ grantId: "racing", absent: true }] });
     const revoked = [];
     const familyRevoke = createFamilyRevoke({ enumerate, revokeGrant: async (id) => { revoked.push(id); }, confirmRevoked: async () => true });
+    assert.equal((await familyRevoke({ accountId: ACC, clientId: CLI, disconnectedAt: D })).ok, true);
+    assert.equal(revoked.length, 0, "부재 grant는 폐기 호출 대상이 아니다");
+  });
+
+  test("(2c) 부재 확인 조회가 실패하면 incomplete다(부재를 추정하지 않는다)", async () => {
+    const store = fakeStore({ grants: [], consents: [consent(ACC, CLI, ["gone"])] });
+    const enumerate = createBacklinkEnumerator({ client: store, commands: cmds, grantTable: GRANT_TABLE, consentTable: CONSENT_TABLE });
+    const familyRevoke = createFamilyRevoke({ enumerate, revokeGrant: async () => {}, confirmRevoked: async () => { throw new Error("throttled"); } });
     assert.equal((await familyRevoke({ accountId: ACC, clientId: CLI, disconnectedAt: D })).ok, false);
-    assert.equal(revoked.length, 0);
+  });
+
+  test("(2d) 부재 확인 때 항목이 있는데 폐기 표식이 없으면 incomplete다", async () => {
+    const store = fakeStore({ grants: [grant("still", ACC, CLI, 100)], consents: [consent(ACC, CLI, ["still"])] });
+    const enumerate = createBacklinkEnumerator({ client: store, commands: cmds, grantTable: GRANT_TABLE, consentTable: CONSENT_TABLE });
+    const familyRevoke = createFamilyRevoke({ enumerate, revokeGrant: async () => {}, confirmRevoked: async () => false });
+    assert.equal((await familyRevoke({ accountId: ACC, clientId: CLI, disconnectedAt: D })).ok, false);
+  });
+
+  test("(2e) TTL·만료 시각만으로는 완료가 아니다: 만료 시각이 지난 항목이 살아 있으면 폐기 대상이다", async () => {
+    const expired = { ...grant("expired", ACC, CLI, 100), expiresAt: 1 };
+    const store = fakeStore({ grants: [expired], consents: [consent(ACC, CLI, ["expired"])] });
+    const enumerate = createBacklinkEnumerator({ client: store, commands: cmds, grantTable: GRANT_TABLE, consentTable: CONSENT_TABLE });
+    const revoked = [];
+    const familyRevoke = createFamilyRevoke({ enumerate, revokeGrant: async (id) => { revoked.push(id); }, confirmRevoked: async (id) => revoked.includes(id) });
+    assert.equal((await familyRevoke({ accountId: ACC, clientId: CLI, disconnectedAt: D })).ok, true);
+    assert.deepEqual(revoked, ["expired"]);
   });
 
   test("(2b) 해제 뒤 백링크: 근거 동의가 해제 이전(consentedAt <= :d)이면 발급 자체가 거부된다(실제 조건식)", async () => {
@@ -207,6 +231,72 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
     const again = await disc.consume({ accountId: ACC, clientId: CLI, disconnectKey: "k3" });
     assert.equal(again.status, "completed");
     assert.equal(ddb.rawGet(tokenTable, { pk: "Grant#g-new" }).revoked, undefined, "재동의 Family는 보존된다");
+  });
+});
+
+describe("라운드 11 · 쓰기 뒤 봉인 확인: 발급과 해제 경쟁을 막는다", () => {
+  const TOK = "live-token-table";
+  const CONS = "test-consent-seal";
+  const setupSeal = () => {
+    const ddb = createFakeDynamo({ schemas: { [CONS]: Object.freeze(["pk"]) } });
+    const consent = createConsentStore({ client: ddb.client, commands: fakeCommands, tableName: CONS, now: () => T_OLD, syncState: () => "synced" });
+    return { ddb, consent };
+  };
+
+  test("봉인 확인: 해제 마커가 없거나 grant 동의보다 이르면 봉인 유지(true)", async () => {
+    const { ddb, consent } = setupSeal();
+    await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "a" });
+    const seal = createGrantSeal({ client: ddb.client, commands: fakeCommands, tableName: CONS });
+    assert.equal(await seal({ accountId: ACC, clientId: CLI, consentedAt: T_OLD }), true, "마커 없음");
+    await consent.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx", disconnectedAt: T_OLD - 500 });
+    assert.equal(await seal({ accountId: ACC, clientId: CLI, consentedAt: T_OLD }), true, "마커(해제 시각 + 10)보다 뒤의 grant 동의 — 마커 < 동의");
+  });
+
+  test("봉인 확인: 마커가 grant 동의 이상이면 false(해제 대상)", async () => {
+    const { ddb, consent } = setupSeal();
+    await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "a" });
+    await consent.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx", disconnectedAt: T_OLD });
+    const seal = createGrantSeal({ client: ddb.client, commands: fakeCommands, tableName: CONS });
+    assert.equal(await seal({ accountId: ACC, clientId: CLI, consentedAt: T_OLD }), false);
+  });
+
+  test("봉인 확인: 읽기 실패는 던진다(발급을 막는 쪽으로 처리된다)", async () => {
+    const seal = createGrantSeal({ client: { send: async () => { throw new Error("timeout"); } }, commands: fakeCommands, tableName: CONS });
+    await assert.rejects(seal({ accountId: ACC, clientId: CLI, consentedAt: T_OLD }));
+  });
+
+  test("발급 경로: 봉인이 false면 Grant를 폐기하고 발급을 거부한다(토큰이 나갈 수 없다)", async () => {
+    const { ddb } = setupSeal();
+    const adapter = createDynamoAdapterFactory({
+      client: ddb.client, commands: fakeCommands, tableName: TOK, now: () => T_OLD,
+      grantBacklink: async () => ({ consentedAt: T_OLD }),
+      grantSeal: async () => false,
+    })("Grant");
+    await assert.rejects(adapter.upsert("g-sealed", { accountId: ACC, clientId: CLI, grantId: "g-sealed" }, 3600));
+    assert.equal(ddb.rawGet(TOK, { pk: "Grant#g-sealed" }).revoked, true);
+  });
+
+  test("발급 경로: 봉인 읽기가 실패하면 발급을 거부한다(fail-closed)", async () => {
+    const { ddb } = setupSeal();
+    const adapter = createDynamoAdapterFactory({
+      client: ddb.client, commands: fakeCommands, tableName: TOK, now: () => T_OLD,
+      grantBacklink: async () => ({ consentedAt: T_OLD }),
+      grantSeal: async () => { throw new Error("timeout"); },
+    })("Grant");
+    await assert.rejects(adapter.upsert("g-unknown", { accountId: ACC, clientId: CLI, grantId: "g-unknown" }, 3600));
+  });
+
+  test("발급 경로: 봉인이 통과하면 Grant에 근거 동의 시각(consentedAt)이 남고 발급된다", async () => {
+    const { ddb } = setupSeal();
+    const adapter = createDynamoAdapterFactory({
+      client: ddb.client, commands: fakeCommands, tableName: TOK, now: () => T_OLD,
+      grantBacklink: async () => ({ consentedAt: T_OLD }),
+      grantSeal: async () => true,
+    })("Grant");
+    await adapter.upsert("g-ok", { accountId: ACC, clientId: CLI, grantId: "g-ok" }, 3600);
+    const rec = ddb.rawGet(TOK, { pk: "Grant#g-ok" });
+    assert.equal(rec.consentedAt, T_OLD);
+    assert.equal(rec.revoked, undefined);
   });
 });
 

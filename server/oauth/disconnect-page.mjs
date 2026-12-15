@@ -15,7 +15,11 @@ import { createHash } from "node:crypto";
 const SCRIPT = `(function () {
   var NAME_RE = /^[A-Za-z0-9_-]{43}$/;
   var status = document.getElementById("status");
-  function show(text) { status.textContent = text; }
+  var retry = document.getElementById("retry");
+  function show(text) {
+    status.textContent = text;
+    if (retry) retry.hidden = text !== "미완료"; // "다시 시도"는 미완료일 때만 보인다
+  }
   var params = new URLSearchParams(location.hash.replace(/^#/, ""));
   var nonce = params.get("nonce");
   var interactionUid = params.get("interactionUid");
@@ -40,7 +44,14 @@ const SCRIPT = `(function () {
 
 const SCRIPT_HASH = `sha256-${createHash("sha256").update(SCRIPT, "utf8").digest("base64")}`;
 
-export const DISCONNECT_PAGE_HTML = `<!doctype html>
+// 본문 HTML. returnUrl은 설정값(OAUTH_DISCONNECT_RETURN_URL)이고, fragment 없이 그대로 href에 넣는다. 요청값은 쓰지 않는다.
+// "다시 시도" 링크는 설정된 경우에만 있고, 기본은 숨김이다. 스크립트가 "미완료"일 때만 보이게 한다.
+const escapeAttr = (v) => String(v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+export function buildDisconnectPageHtml({ returnUrl } = {}) {
+  const link = typeof returnUrl === "string" && returnUrl !== "" && !returnUrl.includes("#")
+    ? `\n<p><a id="retry" href="${escapeAttr(returnUrl)}" hidden>다시 시도</a></p>`
+    : "";
+  return `<!doctype html>
 <html lang="ko">
 <head>
 <meta charset="utf-8">
@@ -50,12 +61,15 @@ export const DISCONNECT_PAGE_HTML = `<!doctype html>
 <body>
 <main>
 <h1>연결 해제</h1>
-<p id="status">진행 중</p>
+<p id="status">진행 중</p>${link}
 </main>
 <script>${SCRIPT}</script>
 </body>
 </html>
 `;
+}
+
+export const DISCONNECT_PAGE_HTML = buildDisconnectPageHtml({});
 
 export const DISCONNECT_PAGE_HEADERS = Object.freeze({
   "content-type": "text/html; charset=utf-8",
@@ -65,7 +79,7 @@ export const DISCONNECT_PAGE_HEADERS = Object.freeze({
   "content-security-policy": `default-src 'self'; script-src '${SCRIPT_HASH}'; style-src 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
 });
 
-/** GET /disconnect/consume 응답. 쿼리·본문 입력을 읽지 않는다. */
-export function disconnectPageResponse() {
-  return { statusCode: 200, headers: { ...DISCONNECT_PAGE_HEADERS }, cookies: [], body: DISCONNECT_PAGE_HTML };
+/** GET /disconnect/consume 응답. 쿼리·본문 입력을 읽지 않는다. returnUrl은 설정값만 받는다. */
+export function disconnectPageResponse({ returnUrl } = {}) {
+  return { statusCode: 200, headers: { ...DISCONNECT_PAGE_HEADERS }, cookies: [], body: buildDisconnectPageHtml({ returnUrl }) };
 }
