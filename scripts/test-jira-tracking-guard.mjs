@@ -1152,6 +1152,44 @@ rpl392Check("CI workflow key line follows the guard contract (MAJOR-02)", () => 
     assert.equal(r.status, expectStatus, `${label}: ${r.stdout}${r.stderr}`);
   }
 });
+// RPL-392 review round 2 (MAJOR-01): the push owner is the remote the push targets (its URL), not origin.
+const RANIKUN_URL = "https://github.com/ranikun-labs/x.git";
+const ACME_URL = "https://github.com/acme/x.git";
+const commitInRepo = (dir, message, file) => {
+  writeFileSync(path.join(dir, file), file);
+  gitIn(dir, "add", file);
+  gitIn(dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", message);
+};
+const newPushRepo = (branch, remotes) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "rpl392-remote-"));
+  rpl392Dirs.push(dir);
+  spawnSync("git", ["init", "-q", "-b", branch, dir], { encoding: "utf8" });
+  commitInRepo(dir, "RPL-392 base", "a.txt");
+  for (const [name, url] of Object.entries(remotes)) gitIn(dir, "remote", "add", name, url);
+  return dir;
+};
+rpl392Check("push to a Ranikun remote is enforced although origin is external (round 2 FAIL->PASS)", () => {
+  const dir = newPushRepo("claude/x", { origin: ACME_URL, "ranikun-remote": RANIKUN_URL });
+  commitInRepo(dir, "keyless work", "b.txt");
+  const d = cloudPushIn(dir, "git push ranikun-remote claude/x");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("push to an external remote is not enforced although origin is Ranikun (round 2 FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/no-ticket", { origin: RANIKUN_URL, "acme-remote": ACME_URL });
+  const d = cloudPushIn(dir, "git push acme-remote feat/no-ticket");
+  assert.equal(denied(d), false, JSON.stringify(d));
+});
+// RPL-392 review round 2 (MINOR-01): the base is the target remote's own tracking ref. A keyless commit B that is recorded only
+// under another remote's ref is new for this push. The keyed commit C after it does not hide B.
+rpl392Check("keyless commit recorded only under another remote's ref is checked (round 2 FAIL->PASS)", () => {
+  const dir = newPushRepo("claude/x", { origin: RANIKUN_URL });
+  gitIn(dir, "update-ref", "refs/remotes/origin/claude/x", "HEAD");
+  commitInRepo(dir, "keyless work", "b.txt");
+  gitIn(dir, "update-ref", "refs/remotes/other/claude/x", "HEAD");
+  commitInRepo(dir, "RPL-392 work", "c.txt");
+  const d = cloudPushIn(dir, "git push origin claude/x");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
 for (const dir of rpl392Dirs) rmSync(dir, { recursive: true, force: true });
 if (rpl392Failures.length) {
   throw new Error(`RPL-392 scope cases:\n  ${rpl392Failures.join("\n  ")}`);
