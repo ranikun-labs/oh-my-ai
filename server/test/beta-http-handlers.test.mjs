@@ -33,7 +33,7 @@ function setup({ flagOn = true, counting = false } = {}) {
     consumeInvite: (...a) => { calls.consume += 1; return inviteStore.consumeInvite(...a); },
   };
   const gateInvite = counting ? countedInvite : inviteStore;
-  const gate = createSignupGate({ inviteStore: gateInvite, identityPort: okIdentity(), ownerBinding: "test-owner-binding" });
+  const gate = createSignupGate({ inviteStore: gateInvite, identityPort: okIdentity() });
   const stores = counting
     ? { applicationStore: { submitApplication: (...a) => { calls.apply += 1; return applicationStore.submitApplication(...a); } }, inviteStore: countedInvite, acceptInvite: gate.acceptInvite }
     : { applicationStore, inviteStore, acceptInvite: gate.acceptInvite };
@@ -101,7 +101,7 @@ test("스위치 값이 true가 아니면(문자열 'on' 등) OFF로 본다", asy
     stores: {
       applicationStore: createApplicationStore(opts),
       inviteStore: createInviteStore(opts),
-      acceptInvite: createSignupGate({ inviteStore: createInviteStore(opts), identityPort: okIdentity(), ownerBinding: "test-owner-binding" }).acceptInvite,
+      acceptInvite: createSignupGate({ inviteStore: createInviteStore(opts), identityPort: okIdentity() }).acceptInvite,
     },
     flags: { BETA_PUBLIC_API: "on" },
     allowedOrigins: [ORIGIN],

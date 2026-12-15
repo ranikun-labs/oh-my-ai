@@ -5,9 +5,10 @@
 //   - 초대는 되살리지 않는다. 불명 상태 복구는 재발급(Owner, not_started에서만)으로 한다.
 //   - 세대(generation)는 Identity 응답이 정본이다. Beta는 자체 세대를 세지 않는다.
 //
-// 미해결(활성화 전 필수, 이 파일의 범위 밖): ownerBinding 값(계약 D-5 미정). 호출자(조립 지점)가 값을 준다.
+// 소유 결합값(owner_hmac)은 Beta가 계산하지 않는다(Identity 계약 #105). Beta는 정규화 이메일(ownerEmail)만 넘기고,
+//   HMAC 키는 Identity 안에만 있다. 결합값은 Identity 소유권 비교에만 쓰며 인증 수단이 아니다.
 //   reserve 불명 뒤 "none 상태에서 같은 입력으로 재예약"하는 경로는 아직 없다(operator 쪽 설계 필요).
-import { BetaInputError } from "./common.mjs";
+import { normalizeEmail } from "./common.mjs";
 import { hashInviteToken } from "./invite-token.mjs";
 
 const GENERATION_FIRST = 0; // 계약 §3.11.7-3: 신규 예약의 직전 세대는 0이다.
@@ -25,22 +26,22 @@ function isWellFormedReserveResponse(res, ticketExpiresAt) {
  * 반환: 성공이면 { ok: true, email, name, signupTicket, signupTicketExpiresAt, generation }.
  *       실패면 { ok: false, reason } (reason: consume 사유 또는 "reserve_unconfirmed"). 실패 때는 티켓을 돌려주지 않는다.
  */
-export function createSignupGate({ inviteStore, identityPort, ownerBinding }) {
+export function createSignupGate({ inviteStore, identityPort }) {
   if (typeof inviteStore?.consumeInvite !== "function") throw new Error("inviteStore.consumeInvite 주입이 없다");
   if (typeof identityPort?.reserveSignup !== "function") throw new Error("identityPort.reserveSignup 주입이 없다");
-  if (typeof ownerBinding !== "string" || ownerBinding.length === 0) throw new BetaInputError("ownerBinding 주입이 없다(계약 D-5 미정)");
 
   async function acceptInvite({ token }) {
     const consumed = await inviteStore.consumeInvite({ token });
     if (!consumed.ok) return { ok: false, reason: consumed.reason };
 
     const { applicationId, email, name, signupTicket, signupTicketExpiresAt } = consumed;
+    const ownerEmail = normalizeEmail(email);
     const ticketHash = hashInviteToken(signupTicket);
     let res;
     try {
       res = await identityPort.reserveSignup({
         applicationId,
-        ownerBinding,
+        ownerEmail,
         ticketHash,
         ticketExpiresAt: signupTicketExpiresAt,
         generation: GENERATION_FIRST,
