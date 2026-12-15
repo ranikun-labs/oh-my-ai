@@ -8,17 +8,22 @@
 // 소유 결합값(owner_hmac)은 Beta가 계산하지 않는다(Identity 계약 #105). Beta는 정규화 이메일(ownerEmail)만 넘기고,
 //   HMAC 키는 Identity 안에만 있다. 결합값은 Identity 소유권 비교에만 쓰며 인증 수단이 아니다.
 //   reserve 불명 뒤 "none 상태에서 같은 입력으로 재예약"하는 경로는 아직 없다(operator 쪽 설계 필요).
-import { normalizeEmail } from "./common.mjs";
+import { isLive, nowSeconds, normalizeEmail } from "./common.mjs";
 import { hashInviteToken } from "./invite-token.mjs";
 
 const GENERATION_FIRST = 0; // 계약 §3.11.7-3: 신규 예약의 직전 세대는 0이다.
 
-function isWellFormedReserveResponse(res, ticketExpiresAt) {
+// 계약 §3.11.7: 예약 응답은 세 필수 속성(generation·ticketHash·ticketExpiresAt)이 모두 있어야 하고,
+// ticketHash·ticketExpiresAt이 보낸 값과 같아야 하며, 만료가 판정 시각 기준으로 아직 살아 있어야 한다.
+// 하나라도 빠지거나 어긋나면 확정 불명으로 보고 티켓을 돌려주지 않는다(fail-closed).
+function isConfirmedReserveResponse(res, { ticketHash, ticketExpiresAt, at }) {
   if (res === null || typeof res !== "object") return false;
+  if (res.generation === undefined || res.ticketHash === undefined || res.ticketExpiresAt === undefined) return false;
   if (!Number.isInteger(res.generation) || res.generation < 1) return false;
-  // 응답에 만료가 있으면 입력과 같아야 한다(다르면 확정 불명으로 본다).
-  if (res.ticketExpiresAt !== undefined && res.ticketExpiresAt !== ticketExpiresAt) return false;
-  return true;
+  if (res.ticketHash !== ticketHash) return false;
+  if (!Number.isInteger(res.ticketExpiresAt) || res.ticketExpiresAt !== ticketExpiresAt) return false;
+  // 만료 판정은 단일 기준(isLive: 판정 시각 + δ < 만료)을 쓴다. 이미 지났거나 여유 안이면 거부한다.
+  return isLive(at, res.ticketExpiresAt);
 }
 
 /**
@@ -26,7 +31,7 @@ function isWellFormedReserveResponse(res, ticketExpiresAt) {
  * 반환: 성공이면 { ok: true, email, name, signupTicket, signupTicketExpiresAt, generation }.
  *       실패면 { ok: false, reason } (reason: consume 사유 또는 "reserve_unconfirmed"). 실패 때는 티켓을 돌려주지 않는다.
  */
-export function createSignupGate({ inviteStore, identityPort }) {
+export function createSignupGate({ inviteStore, identityPort, now = nowSeconds }) {
   if (typeof inviteStore?.consumeInvite !== "function") throw new Error("inviteStore.consumeInvite 주입이 없다");
   if (typeof identityPort?.reserveSignup !== "function") throw new Error("identityPort.reserveSignup 주입이 없다");
 
@@ -49,7 +54,9 @@ export function createSignupGate({ inviteStore, identityPort }) {
     } catch {
       return { ok: false, reason: "reserve_unconfirmed" };
     }
-    if (!isWellFormedReserveResponse(res, signupTicketExpiresAt)) return { ok: false, reason: "reserve_unconfirmed" };
+    if (!isConfirmedReserveResponse(res, { ticketHash, ticketExpiresAt: signupTicketExpiresAt, at: now() })) {
+      return { ok: false, reason: "reserve_unconfirmed" };
+    }
     return { ok: true, email, name, signupTicket, signupTicketExpiresAt, generation: res.generation };
   }
 
