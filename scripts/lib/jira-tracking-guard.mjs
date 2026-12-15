@@ -221,19 +221,24 @@ function pushTarget(args) {
     positional.push(token);
   }
   const remote = positional[0] ?? null; // RPL-392: the remote name, for the remote-tracking check
-  if (all) return { remote, branches: [ALL_BRANCHES], deleted: [] };
+  if (all) return { remote, branches: [ALL_BRANCHES], deleted: [], srcs: null };
   const refspecs = positional.slice(1); // positional[0] is the remote
-  if (!refspecs.length) return { remote, branches: [HEAD_REF], deleted: [] };
+  if (!refspecs.length) return { remote, branches: [HEAD_REF], deleted: [], srcs: [HEAD_REF] };
   const branches = [];
+  const srcs = []; // RPL-392 (round 3): the local source of each refspec, parallel to branches ("" for a deletion)
   const deleted = []; // RPL-392: a deletion carries no new branch name, so the naming rule skips it
   for (const spec of refspecs) {
     const bare = spec.replace(/^\+/u, "");
-    const dst = bare.slice(bare.lastIndexOf(":") + 1);
+    const colon = bare.lastIndexOf(":");
+    const dst = bare.slice(colon + 1);
     const name = !dst || dst === HEAD_REF ? HEAD_REF : dst.replace(/^refs\/heads\//u, "");
     branches.push(name);
-    if (deleteFlag || spec.startsWith(":") || spec.startsWith("+:")) deleted.push(name);
+    const isDelete = deleteFlag || spec.startsWith(":") || spec.startsWith("+:");
+    const src = isDelete ? "" : (colon === -1 ? bare : bare.slice(0, colon)).replace(/^refs\/heads\//u, "");
+    srcs.push(isDelete ? "" : (src || HEAD_REF));
+    if (isDelete) deleted.push(name);
   }
-  return { remote, branches, deleted };
+  return { remote, branches, deleted, srcs };
 }
 
 // `git [global options] <subcommand> ...`: returns the subcommand, the target repository and the remaining args.
@@ -761,25 +766,48 @@ function findCheckoutBySlug(slug, repoRoot) {
   return null;
 }
 
-// RPL-392 (review MAJOR-01, round 2): the remote a push goes to. A named remote, else remote.pushDefault, else origin
-// (the same default remoteHasBranch uses). `remote` may also be a literal URL.
-function pushRemoteName(where, remote) {
-  return remote ?? gitQuery(["config", "--get", "remote.pushDefault"], where) ?? "origin";
+// RPL-392 (round 3): one push target context. The remote is decided once and serves the owner, the strict claude/* rule and the
+// remote-tracking checks, so they always judge the same remote. A remote named on the command line is used as given (a name or a
+// URL). Without one, Git's own answer comes first (the current branch's @{push}); then Git's order: branch.<b>.pushRemote,
+// remote.pushDefault, branch.<b>.remote, origin.
+function remoteOfTrackingRef(full, where) {
+  const names = (gitQuery(["remote"], where) ?? "").split(/\r?\n/u).filter(Boolean);
+  let best = null;
+  for (const name of names) {
+    if (full.startsWith(`refs/remotes/${name}/`) && (best === null || name.length > best.length)) best = name;
+  }
+  return best;
+}
+function resolvePushRemote(where, explicit, headBranch) {
+  if (explicit !== null) return explicit;
+  const branch = headBranch && headBranch !== HEAD_REF ? headBranch : null;
+  if (branch) {
+    const full = gitQuery(["rev-parse", "--symbolic-full-name", `${branch}@{push}`], where);
+    const fromPush = full ? remoteOfTrackingRef(full, where) : null;
+    if (fromPush) return fromPush;
+    const pushRemote = gitQuery(["config", "--get", `branch.${branch}.pushRemote`], where);
+    if (pushRemote) return pushRemote;
+  }
+  return gitQuery(["config", "--get", "remote.pushDefault"], where)
+    ?? (branch ? gitQuery(["config", "--get", `branch.${branch}.remote`], where) : null)
+    ?? "origin";
 }
 
-// RPL-392: the owner of a push target, read from the URL git would push to (the pushurl when one is set, as the pre-push
-// hook receives it). A name that cannot be resolved and is not a URL stays unknown (null), which cloud enforcement applies to.
-function pushTargetOwner(where, remote) {
-  const name = pushRemoteName(where, remote);
-  const url = gitQuery(["remote", "get-url", "--push", name], where);
+// RPL-392: the owner of a push remote, read from the URL git would push to (the pushurl when one is set, as the pre-push hook
+// receives it). A name that does not resolve and is not a URL stays unknown (null), which cloud enforcement applies to.
+function pushOwnerOf(where, remote) {
+  const url = gitQuery(["remote", "get-url", "--push", remote], where);
   if (url !== null) return remoteOwnerOf(url);
-  return /[:/@]/u.test(name) ? remoteOwnerOf(name) : null;
+  return /[:/@]/u.test(remote) ? remoteOwnerOf(remote) : null;
 }
 
 function resolveCallContext(target, options = {}) {
   const ctx = resolveGuardContext(target, options);
-  // RPL-392 (round 2): a push is owned by the remote it targets, not by origin. The branch context stays the cwd's.
-  if (target.action === "git push") return { ...ctx, ownerSlug: pushTargetOwner(ctx.where, target.remote ?? null) };
+  // RPL-392 (round 3): a push is judged in its target context (remote, owner) only. The branch names come from the refspec.
+  if (target.action === "git push") {
+    const pushRemote = resolvePushRemote(ctx.where, target.remote ?? null, ctx.headBranch);
+    return { ...ctx, pushRemote, ownerSlug: pushOwnerOf(ctx.where, pushRemote) };
+  }
   if (target.action !== "gh pr create" || target.repo === null) return ctx;
   const slug = slugFromGhRepoFlag(target.repo);
   if (!slug || sameRepo(slug, ctx.originSlug)) return ctx;
@@ -894,14 +922,23 @@ export function isEnforcedContext(ctx, cloud) {
 // RPL-392 (review MINOR-01): the commits a push would send, judged by Jira key like the pre-push hook. Used only for an
 // existing claude/* branch, whose name rule is relaxed. Fails closed: no commits, unreadable history or too many commits = no.
 const KEY_FALLBACK_MAX_COMMITS = 200;
+// RPL-392 (round 3): (dst, src) pairs of a push. `--all` and a target without the refspec sources have none, so they never take
+// the commit-key fallback.
+function pushPairs(ctx, target) {
+  if (!Array.isArray(target.srcs) || target.srcs.length !== target.branches.length) return null;
+  if (target.branches.includes(ALL_BRANCHES)) return null;
+  return target.branches.map((branch, i) => ({ dst: branch === HEAD_REF ? ctx.headBranch : branch, src: target.srcs[i] }));
+}
 // RPL-392 (review MINOR-01, round 2): the base is the target remote's own tracking ref for this branch, not every remote-tracking
 // ref. A commit that exists only on another remote's ref is still new for this push, so it is checked. No tracking ref = no base
 // = fail closed.
-function newCommitsCarryKeys(where, branch, remote) {
-  if (!branch) return false;
-  const base = `refs/remotes/${remote}/${branch}`;
-  if (gitQuery(["rev-parse", "--verify", "--quiet", base], where) === null) return false;
-  const listed = gitQuery(["rev-list", branch, "--not", base], where);
+// RPL-392 (round 3): `src` is the local source of the refspec and `dst` the remote branch it writes. The base is checked with
+// show-ref on the full remote-tracking name, so a tag with the same name cannot stand in for it.
+function newCommitsCarryKeys(where, src, dst, remote) {
+  if (!src || !dst || !remote) return false;
+  const base = `refs/remotes/${remote}/${dst}`;
+  if (gitQuery(["show-ref", "--verify", "--hash", base], where) === null) return false;
+  const listed = gitQuery(["rev-list", src, "--not", base], where);
   if (listed === null) return false;
   const shas = listed.split(/\r?\n/u).filter(Boolean);
   if (shas.length === 0 || shas.length > KEY_FALLBACK_MAX_COMMITS) return false;
@@ -961,7 +998,8 @@ function branchNameVerdicts(target, ctx) {
   const out = [];
   // RPL-392: strict claude/* applies to a push of a new branch only. A PR from an already-pushed claude/* branch keeps the warning,
   // so cloud PR creation (which forces claude/* heads) still reaches the title check.
-  const strictClaude = target.action === "git push" && isRanikunRepoSlug(ctx.originSlug);
+  // RPL-392 (round 3): the owner is the push target's (ctx.ownerSlug from resolveCallContext), the same context as the remote check.
+  const strictClaude = target.action === "git push" && isRanikunRepoSlug(ctx.ownerSlug);
   for (const name of contextBranches(ctx, target)) {
     // RPL-392 review (fail closed): a name the guard cannot read is blocked, never passed.
     if (!name) {
@@ -971,7 +1009,7 @@ function branchNameVerdicts(target, ctx) {
     if (target.deleted?.includes(name) || isTagTarget(name, ctx.where)) continue;
     const verdict = branchNameVerdict(name, { strictClaude });
     if (!verdict) continue;
-    if (verdict.deny && target.action === "git push" && remoteHasBranch(name, target.remote ?? null, ctx.where)) {
+    if (verdict.deny && target.action === "git push" && remoteHasBranch(name, ctx.pushRemote ?? null, ctx.where)) {
       out.push({ warn: `기존 원격 브랜치 갱신 경고 (RPL-392): \`${name}\`은 이름 규칙에 맞지 않지만 이미 원격에 있어 이번 push는 허용합니다. 새 작업은 \`<type>/RPL-<번호>-<설명>\`으로 만드세요.` });
     } else {
       out.push(verdict);
@@ -1072,9 +1110,11 @@ function evaluateBashCommand(event, input, options) {
     if (!isEnforcedContext(ctx, cloud)) continue;
     if (findRplKeys(target.prText).size) continue; // RPL-371: the call's own title/body names the ticket
     const missing = contextBranches(ctx, target).filter(branch => !findRplKeys(branch).size);
-    // RPL-392 (review MINOR-01): an existing claude/* branch has a relaxed name rule, so its new commits carry the key check.
-    if (missing.length && target.action === "git push" && missing.every(branch => branch?.startsWith("claude/"))
-      && missing.every(branch => newCommitsCarryKeys(ctx.where, branch, pushRemoteName(ctx.where, target.remote ?? null)))) {
+    // RPL-392 (review MINOR-01, round 3): an existing claude/* destination has a relaxed name rule. Its new commits (src..dst on the
+    // push remote) carry the key check instead. Every destination must pass: keyed ones directly, keyless ones through their commits.
+    const pairs = target.action === "git push" ? pushPairs(ctx, target) : null;
+    if (missing.length && pairs && missing.every(branch => branch?.startsWith("claude/"))
+      && pairs.every(p => findRplKeys(p.dst).size > 0 || newCommitsCarryKeys(ctx.where, p.src, p.dst, ctx.pushRemote))) {
       continue;
     }
     if (missing.length) {
