@@ -1,0 +1,124 @@
+// OAuth 서비스 조립 (RPL-448 2단계). 설정은 env로만 받고, 코드에는 기본값이 없다.
+// 설정이 불완전하거나 조립에 실패하면 모든 요청에 고정 503을 돌려준다(fail-closed, 예외를 던져 Lambda를 죽이지 않는다).
+// 실제 AWS SDK 객체(DynamoDB 클라이언트·명령), Parameter 읽기 함수, 시계, 시계 동기화 상태는 호출자가 주입한다.
+// 로그인·동의 화면(Identity Bridge)은 주입점(interactionHandler)까지만 만든다. 실제 연결은 NOT_RUN이다.
+//
+// 필요한 환경변수(값은 배포 설정에서 받는다. 이 파일에는 값이 없다):
+//   OAUTH_ISSUER               발급자 URL (https, 자격 증명 없음)
+//   OAUTH_RESOURCE_ID          MCP 리소스 식별자 (https, MCP URL과 같다)
+//   OAUTH_CLIENT_ID            등록할 공개 클라이언트 식별자 (인증 방식 none)
+//   OAUTH_TOKEN_TABLE          토큰·grant 테이블 이름
+//   OAUTH_ACCOUNT_STATUS_TABLE 계정 상태 테이블 이름
+//   OAUTH_CONSENT_TABLE        동의 기록 테이블 이름
+//   OAUTH_PROVIDER_JWK_PARAM   Provider 개인키 Parameter 이름
+//   OAUTH_COOKIE_KEYS_PARAM    쿠키 Keygrip 키 Parameter 이름
+import { createOAuthService } from "./handler.mjs";
+import { createOAuthLambdaHandler } from "./lambda-entry.mjs";
+import { createConsentStore, isValidConsent } from "./consent-store.mjs";
+import { createDynamoReadStore } from "./dynamo-adapter.mjs";
+import { CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider-config.mjs";
+
+export const OAUTH_ENV_NAMES = Object.freeze({
+  issuer: "OAUTH_ISSUER",
+  resourceId: "OAUTH_RESOURCE_ID",
+  clientId: "OAUTH_CLIENT_ID",
+  tokenTable: "OAUTH_TOKEN_TABLE",
+  accountStatusTable: "OAUTH_ACCOUNT_STATUS_TABLE",
+  consentTable: "OAUTH_CONSENT_TABLE",
+  providerJwkParam: "OAUTH_PROVIDER_JWK_PARAM",
+  cookieKeysParam: "OAUTH_COOKIE_KEYS_PARAM",
+});
+
+const UNAVAILABLE_BODY = { error: "ServiceUnavailable", error_description: "서비스 설정이 준비되지 않았다." };
+
+function nonEmpty(env, key) {
+  const v = env[key];
+  return typeof v === "string" && v.trim() !== "" ? v.trim() : null;
+}
+
+function httpsUrl(raw) {
+  if (raw === null) return null;
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" && url.username === "" && url.password === "" ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * env를 검사해 설정을 돌려준다. 하나라도 없거나 잘못되면 null이다. 오류 내용과 값은 밖으로 내보내지 않는다.
+ * @returns {object|null}
+ */
+export function readOAuthEnv(env) {
+  const issuer = httpsUrl(nonEmpty(env, OAUTH_ENV_NAMES.issuer));
+  const resourceId = httpsUrl(nonEmpty(env, OAUTH_ENV_NAMES.resourceId));
+  const clientId = nonEmpty(env, OAUTH_ENV_NAMES.clientId);
+  const tokenTable = nonEmpty(env, OAUTH_ENV_NAMES.tokenTable);
+  const accountStatusTable = nonEmpty(env, OAUTH_ENV_NAMES.accountStatusTable);
+  const consentTable = nonEmpty(env, OAUTH_ENV_NAMES.consentTable);
+  const providerJwk = nonEmpty(env, OAUTH_ENV_NAMES.providerJwkParam);
+  const cookieKeys = nonEmpty(env, OAUTH_ENV_NAMES.cookieKeysParam);
+  if ([issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys].some((v) => v === null)) {
+    return null;
+  }
+  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys };
+}
+
+function unavailableHandler() {
+  return async () => ({ statusCode: 503, headers: { "content-type": "application/json", "cache-control": "no-store" }, body: JSON.stringify(UNAVAILABLE_BODY) });
+}
+
+/**
+ * OAuth Lambda 핸들러를 조립한다.
+ * @param {Record<string, string|undefined>} env 설정 환경변수
+ * @param {object} deps 주입 의존성
+ * @param {(name: string) => Promise<string|undefined>} deps.getParameter Parameter 읽기
+ * @param {object} deps.dynamoClient DynamoDB 문서 클라이언트(동의 저장소는 자동 재시도를 끈 클라이언트여야 한다)
+ * @param {object} deps.commands DynamoDB 명령 묶음
+ * @param {() => string} deps.syncState 시계 동기화 상태 판독("synced"일 때만 시계를 믿는다)
+ * @param {() => number} [deps.now] 현재 시각(초)
+ * @param {Function} [deps.interactionHandler] 로그인·동의 연결점(Identity Bridge). 없으면 interaction 경로는 503이다.
+ * @returns {Promise<{handler: Function, service: object|null}>}
+ */
+export async function assembleOAuthLambda(env, deps) {
+  const cfg = readOAuthEnv(env ?? {});
+  if (cfg === null) return { handler: unavailableHandler(), service: null };
+  const now = deps.now ?? (() => Math.floor(Date.now() / 1000));
+  try {
+    const { dynamoClient: client, commands } = deps;
+    const readStore = createDynamoReadStore({ client, commands, tableName: cfg.tokenTable, accountStatusTable: cfg.accountStatusTable });
+    const consentStore = createConsentStore({ client, commands, tableName: cfg.consentTable, now, syncState: deps.syncState });
+    const clients = [{
+      client_id: cfg.clientId,
+      redirect_uris: [CLAUDE_CALLBACK_URI],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+      scope: MCP_SCOPE,
+    }];
+    // refresh 발급 조건의 명시 동의 확인. 동의 기록이 #100 판정(isValidConsent)을 통과해야 true다. 읽기 실패는 던져서 발급을 막는다.
+    const consent = {
+      hasExplicitConsent: async ({ accountId, clientId }) => {
+        const record = await consentStore.get({ accountId, clientId });
+        const status = await readStore.getAccountStatus(accountId);
+        return isValidConsent(record, status, { now: now(), accountId, clientId, resource: cfg.resourceId, scope: MCP_SCOPE });
+      },
+    };
+    const service = await createOAuthService({
+      issuer: cfg.issuer,
+      clients,
+      resourceId: cfg.resourceId,
+      getParameter: deps.getParameter,
+      names: { providerJwk: cfg.providerJwk, cookieKeys: cfg.cookieKeys },
+      dynamo: { client, commands, tableName: cfg.tokenTable, accountStatusTable: cfg.accountStatusTable },
+      consent,
+      now,
+    });
+    const handler = createOAuthLambdaHandler({ service, issuer: cfg.issuer, resourceId: cfg.resourceId, interactionHandler: deps.interactionHandler });
+    return { handler, service, consentStore };
+  } catch {
+    // 조립 실패(키 누락·형식 오류 등)는 모든 요청을 503으로 닫는다. 원인 문자열은 응답에 넣지 않는다.
+    return { handler: unavailableHandler(), service: null };
+  }
+}
