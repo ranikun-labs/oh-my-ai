@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
-  CONSENT_RETENTION_SECONDS, CONSENT_REUSE_WINDOW_SECONDS, DISCONNECT_FLOOR_OFFSET_SECONDS, W_MAX_SECONDS, consentKey, consentTtl, createConsentStore, createGrantBacklink, isValidConsent, normalizeOldItem,
+  CONSENT_RETENTION_SECONDS, CONSENT_REUSE_WINDOW_SECONDS, DISCONNECT_FLOOR_OFFSET_SECONDS, W_MAX_SECONDS, W_WRITE_SECONDS, EPS_TTL_SECONDS, MARGIN_SECONDS, consentKey, consentTtl, createConsentStore, createGrantBacklink, isValidConsent, normalizeOldItem,
 } from "../oauth/consent-store.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
@@ -19,8 +19,8 @@ const SKEW = 10; // O-2: 해제 마커 = 해제 시각 + 10초
 const RET = 8 * 60 * 60 + 90 * DAY + 10; // 보관 기간: 기록 ttl·해제 ttl = 기준 시각 + 8h + 90일 + 10초
 const FRESHNESS = 70; // 신선도: consentedAt > now − 70초
 const LAMBDA_MAX = 900; // Lambda 최대 실행 시간(초). 쓰기 지연 상한의 한 축이다.
-// 해제 ttl 하한 = 해제 시각 + 80초 + W. W는 계약 확정 전 임시값 1200초다(Owner 2026-12-14).
-const W = 1200;
+// 해제 ttl 하한 = 해제 시각 + 80초 + W_max. W_max = 1200 + 10 + 90 = 1300초(DEV 검증 후보, Owner 결정, 활성화 승인 아님).
+const W = 1300;
 const FLOOR_OFF = 80 + W;
 const REUSE = 8 * 60 * 60; // 재사용 상한 8시간
 // 시계 동기화 상태 판독. 기존 픽스처는 정상 동기화 상태로 둔다(fail-closed 판정은 별도 테스트).
@@ -199,10 +199,21 @@ describe("S7 · 동의 기록 ttl: 동의(f)의 ttl 규칙은 그대로다", () 
 });
 
 describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W_max) · 세 분기 h1·h2·h3 (계약 (h), Owner 2026-12-14)", () => {
-  // W_max 임시값 1200초는 계약 확정 전 값이다. 검증할 수 없는 전제 P1이며 ④a 활성화 차단 조건이다.
-  test("상수: W_max는 임시값 1200초이고 하한 오프셋은 80초 + W_max다", () => {
-    assert.equal(W_MAX_SECONDS, W, "임시값(계약 확정 전)");
-    assert.equal(DISCONNECT_FLOOR_OFFSET_SECONDS, 80 + W_MAX_SECONDS);
+  // W_max는 DEV 검증 후보값(Owner 결정)이다. 검증할 수 없는 전제 P1이며 ④a 활성화 차단 조건이다.
+  test("상수: W_max = W_write 1200 + ε_ttl 10 + m 90 = 1300이고, 하한 오프셋은 80초 + W_max = 1380이다", () => {
+    assert.equal(W_WRITE_SECONDS, 1200);
+    assert.equal(EPS_TTL_SECONDS, 10);
+    assert.equal(MARGIN_SECONDS, 90);
+    assert.equal(W_MAX_SECONDS, 1300, "1200을 W_max로 쓰지 않는다");
+    assert.equal(DISCONNECT_FLOOR_OFFSET_SECONDS, 1380);
+  });
+  test("P1 경계: 기존 ttl이 +1379면 +1380으로 올리고, +1380 이상이면 줄이지 않는다", async () => {
+    for (const [old, expected] of [[1379, 1380], [1380, 1380], [5000, 5000]]) {
+      const { ddb, disconnect, rec } = setup();
+      ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, ttl: T1 + 100 + old });
+      assert.deepEqual(await disconnect(T1 + 100), { markerOk: true, markerWritten: true });
+      assert.equal(rec().ttl, T1 + 100 + expected, `기존 ttl +${old} → +${expected}`);
+    }
   });
   test("h1: 기존 ttl이 하한 이상이면 마커만 1회 쓰고 ttl은 그대로다(재조회 없음)", async () => {
     const { store, sent, rec } = setupRecorded();

@@ -8,7 +8,7 @@
 //   (f2) 조건식: consentedAt이 기존 값보다 새 값이고, 해제 마커보다 엄격히 새 값일 때만 쓴다. 같은 UpdateItem에서 ttl을 쓴다.
 // - disconnect(연결 해제): disconnectedAt = 해제 시각 + O-2(단조 증가). ttl = max(기존 ttl, 해제 + 80초 + W_max), 기록이 없으면 tombstone ttl = 해제 + 8h+90d+10s(Owner 2026-12-14).
 //   DynamoDB에는 max가 없어 세 분기(h1 마커만 / h2 마커와 ttl 하한 / h3 tombstone) 중 하나를 UpdateItem 1회로 쓴다. h1부터 시도하고 조건 실패 때 ALL_OLD로 다음 분기를 고른다(안전한 재시도 상한 3회, 경합 시 unsettled로 실패).
-//   마커 조건이 실패하면 멱등 성공이다. Consent 쓰기는 SDK 자동 재시도를 끈 1회 시도다(클라이언트 maxAttempts 1). W_max 1200초는 임시값이며 검증할 수 없는 전제(P1, ④a 차단)다.
+//   마커 조건이 실패하면 멱등 성공이다. Consent 쓰기는 SDK 자동 재시도를 끈 1회 시도다(클라이언트 maxAttempts 1). W_max = W_write 1200 + ε_ttl 10 + m 90 = 1300초는 DEV 검증 후보값이며 검증할 수 없는 전제(P1, ④a 차단)다.
 //   조건: 마커가 없거나 기존 마커보다 엄격히 새 값일 때만 쓴다. 거부된 해제는 마커도 ttl도 바꾸지 않는다.
 //   반환은 마커 단계뿐이다. 해제 성공은 Family 폐기 완료까지 포함하며 호출자 책임이다(실패 시 RevokeRetry, 계약 §10.2.a S5).
 //   record는 조건 실패·타임아웃을 consentRef 재조회로 구분한다(계약 §10.2 (i)). 재조회 실패는 실제 실패다(fail-closed).
@@ -35,12 +35,15 @@ export const CONSENT_RETENTION_SECONDS = CONSENT_REUSE_WINDOW_SECONDS + CONSENT_
 export const CONSENT_DISCONNECT_SKEW_SECONDS = DEFAULT_CLOCK_SKEW_SECONDS;
 // (f3) 신선도 창(초). 독립 상수다. 쓰기 지연 방어의 이중 장치이며, 기본 방어는 해제 마커의 TTL 하한(Order안 최소 연장)이다.
 export const CONSENT_FRESHNESS_SECONDS = 70;
-// W_max: 신선도 검사(now0)부터 DynamoDB 커밋까지의 최대 지연(초).
-// 검증할 수 없는 전제 P1, ④a 활성화 차단 조건. 이 값이 안전 상한으로 확정된 것이 아니다.
-// 현재 1200초는 임시값이다(Lambda 최대 900초 + SDK 재시도 여유). 확정은 구현 PR의 근거와 Identity 계약에서 한다.
-export const W_MAX_SECONDS = 1200;
-// 해제 ttl 하한 = 해제 시각 + 80초 + W_max(계약 (h) :floor). 기존 레코드의 ttl은 이 값까지만 늘어난다.
-export const DISCONNECT_FLOOR_OFFSET_SECONDS = 80 + W_MAX_SECONDS;
+// P1 (정본: Identity 인증 계약 §10.2.a P1). 아래 값은 DEV 검증 후보값(Owner 결정)이다.
+// 안전성이 증명된 운영 상한이 아니고, 기능 활성화 승인도 아니다. 실측 검증 전까지 활성화 차단 조건이다.
+export const W_WRITE_SECONDS = 1200; // W_write: 쓰기 지연 상한(Lambda 최대 900초 + SDK 재시도 여유, 실측 NOT_RUN)
+export const EPS_TTL_SECONDS = 10; // ε_ttl: DynamoDB TTL 삭제 지연 여유
+export const MARGIN_SECONDS = 90; // m: 추가 안전 여유
+// W_max: 신선도 검사(now0)부터 DynamoDB 커밋까지의 최대 지연 상한 = W_write + ε_ttl + m. 1200을 W_max로 쓰지 않는다.
+export const W_MAX_SECONDS = W_WRITE_SECONDS + EPS_TTL_SECONDS + MARGIN_SECONDS; // 1300
+// 해제 ttl 하한 = 해제 시각 + 80초 + W_max = +1380초(계약 (h) :floor). 기존 레코드의 ttl이 더 길면 줄이지 않는다(h1·h2 분기가 max를 보장).
+export const DISCONNECT_FLOOR_OFFSET_SECONDS = 80 + W_MAX_SECONDS; // 1380
 export const DEFAULT_SCOPE = "mcp:read";
 
 /**
