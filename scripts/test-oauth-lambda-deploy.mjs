@@ -14,16 +14,24 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(here, "..");
 const SCRIPT = path.join(ROOT, "server", "deploy", "oauth-lambda-deploy.sh");
 const MCP_SCRIPT = path.join(ROOT, "server", "deploy", "lambda-pilot.sh");
-const ENTRY = path.join(ROOT, "server", "oauth", "lambda-entry.mjs");
+const ENTRY = path.join(ROOT, "server", "oauth", "lambda-handler.mjs");
 const NAME = "ranikun-remote-harness-pilot-oauth";
 const REGION = "ap-northeast-2";
 const ROLE = `${NAME}-${REGION}-exec`;
 const LOG_GROUP = `/aws/lambda/${NAME}`;
 const ACCOUNT = "123456789012"; // 시험용 예시 계정 ID
-const HANDLER = "server/oauth/lambda-entry.handler";
+const HANDLER = "server/oauth/lambda-handler.handler";
 const TABLE_TOKEN = "test-oauth-state-table";
 const TABLE_ACCOUNT = "test-account-status-table";
 const RESOURCE_ID = "https://mcp.example.invalid/mcp";
+const TABLE_CONSENT = "test-consent-table";
+const CLIENT_ID = "test-public-client";
+const JWK_PARAM = "/test/oauth/provider-jwk";
+const COOKIE_PARAM = "/test/oauth/cookie-keys";
+const ORIGIN = "https://oauth.example.invalid";
+const RETURN_URL = "https://app.example.invalid/settings";
+const ISSUER_DEFAULT = "https://oauth.devai.ranikunlabs.com";
+const REQUIRED_ENV = ["OAUTH_ISSUER", "OAUTH_RESOURCE_ID", "OAUTH_CLIENT_ID", "OAUTH_TOKEN_TABLE", "OAUTH_ACCOUNT_STATUS_TABLE", "OAUTH_CONSENT_TABLE", "OAUTH_PROVIDER_JWK_PARAM", "OAUTH_COOKIE_KEYS_PARAM"];
 const HEAD_SHA = spawnSync("git", ["-C", ROOT, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
 
 // 가짜 aws. 호출 줄을 기록하고, 상태는 $FAKE_STATE 아래 표식 파일로 흉내 낸다.
@@ -161,6 +169,10 @@ function run(ctx, args, { enable = true, fnExists = 0, url = 0, roleExists = 1, 
     OAUTH_TOKEN_TABLE: TABLE_TOKEN,
     OAUTH_ACCOUNT_STATUS_TABLE: TABLE_ACCOUNT,
     OAUTH_RESOURCE_ID: RESOURCE_ID,
+    OAUTH_CLIENT_ID: CLIENT_ID,
+    OAUTH_CONSENT_TABLE: TABLE_CONSENT,
+    OAUTH_PROVIDER_JWK_PARAM: JWK_PARAM,
+    OAUTH_COOKIE_KEYS_PARAM: COOKIE_PARAM,
     ...extraEnv,
   };
   for (const k of omitEnv) delete env[k];
@@ -190,7 +202,7 @@ test("OFF: OAUTH_LAMBDA_ENABLE이 1이 아니면(true 등) 꺼진 상태로 본�
   assert.equal(r.calls, "");
 });
 
-test("ON 생성: create-function은 한 번, 핸들러는 server/oauth/lambda-entry.handler, 이름은 OAuth 전용이다", () => {
+test("ON 생성: create-function은 한 번, 핸들러는 server/oauth/lambda-handler.handler, 이름은 OAuth 전용이다", () => {
   const ctx = setup();
   const r = run(ctx, ["deploy", "--account", ACCOUNT]);
   assert.equal(r.status, 0, r.stderr);
@@ -218,7 +230,7 @@ test("ON 재실행: 함수가 있으면 create 대신 update를 쓰고, 공개 U
   assert.equal(r.status, 0, r.stderr);
   assert.doesNotMatch(r.calls, / lambda create-function /);
   assert.match(r.calls, / lambda update-function-code /);
-  assert.match(r.calls, / lambda update-function-configuration .*--handler server\/oauth\/lambda-entry\.handler/);
+  assert.match(r.calls, / lambda update-function-configuration .*--handler server\/oauth\/lambda-handler\.handler/);
   assert.doesNotMatch(r.calls, urlOrConcurrencyCall);
   assert.doesNotMatch(r.calls, iamWriteCall);
 });
@@ -265,7 +277,7 @@ test("ON: 계정이 다르면 AWS 쓰기 전에 중단한다", () => {
 });
 
 test("ON: 환경변수가 하나라도 없으면 AWS를 한 번도 부르지 않고 중단한다", () => {
-  for (const missing of ["OAUTH_TOKEN_TABLE", "OAUTH_ACCOUNT_STATUS_TABLE", "OAUTH_RESOURCE_ID"]) {
+  for (const missing of REQUIRED_ENV.filter((n) => n !== "OAUTH_ISSUER")) {
     const ctx = setup();
     const r = run(ctx, ["deploy", "--account", ACCOUNT], { omitEnv: [missing] });
     assert.notEqual(r.status, 0, missing);
@@ -281,18 +293,33 @@ test("ON: OAUTH_RESOURCE_ID가 https가 아니면 AWS 호출 없이 중단한다
   assert.equal(r.calls, "");
 });
 
-test("ON: 환경변수 값은 stdout·stderr·호출 인자에 나오지 않고, 함수 환경 파일에는 세 이름만 있다", () => {
+test("ON: 환경변수 값은 stdout·stderr·호출 인자에 나오지 않고, 함수 환경 파일에는 조립이 읽는 이름 8개만 있다", () => {
   const ctx = setup();
   const r = run(ctx, ["deploy", "--account", ACCOUNT]);
   assert.equal(r.status, 0, r.stderr);
-  for (const v of [TABLE_TOKEN, TABLE_ACCOUNT, RESOURCE_ID]) {
+  for (const v of [TABLE_TOKEN, TABLE_ACCOUNT, TABLE_CONSENT, RESOURCE_ID, CLIENT_ID, JWK_PARAM, COOKIE_PARAM]) {
     assert.equal(r.stdout.includes(v), false, "stdout에 값이 있다");
     assert.equal(r.stderr.includes(v), false, "stderr에 값이 있다");
     assert.equal(r.calls.includes(v), false, "호출 인자에 값이 있다");
   }
   const env = JSON.parse(fs.readFileSync(path.join(ctx.state, "last-env.json"), "utf8"));
-  assert.deepEqual(Object.keys(env.Variables).sort(), ["OAUTH_ACCOUNT_STATUS_TABLE", "OAUTH_RESOURCE_ID", "OAUTH_TOKEN_TABLE"]);
+  assert.deepEqual(Object.keys(env.Variables).sort(), [...REQUIRED_ENV].sort());
   assert.equal(env.Variables.OAUTH_RESOURCE_ID, RESOURCE_ID);
+  assert.equal(env.Variables.OAUTH_ISSUER, ISSUER_DEFAULT); // 기본 발급자
+  assert.equal(env.Variables.OAUTH_PROVIDER_JWK_PARAM, JWK_PARAM); // Parameter 이름만, 비밀값 아님
+});
+
+test("ON: OAUTH_ORIGIN과 OAUTH_DISCONNECT_RETURN_URL을 함께 주면 10개가 들어가고, 하나만 주면 AWS 호출 없이 중단한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { extraEnv: { OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL } });
+  assert.equal(r.status, 0, r.stderr);
+  const env = JSON.parse(fs.readFileSync(path.join(ctx.state, "last-env.json"), "utf8"));
+  assert.deepEqual(Object.keys(env.Variables).sort(), [...REQUIRED_ENV, "OAUTH_ORIGIN", "OAUTH_DISCONNECT_RETURN_URL"].sort());
+  assert.equal(r.stdout.includes(ORIGIN) || r.stderr.includes(RETURN_URL), false);
+  const ctx2 = setup();
+  const r2 = run(ctx2, ["deploy", "--account", ACCOUNT], { extraEnv: { OAUTH_ORIGIN: ORIGIN } });
+  assert.notEqual(r2.status, 0);
+  assert.equal(r2.calls, "");
 });
 
 test("ON: 배포 뒤 Description의 src가 이번 HEAD와 다르면 실패한다 (SHA 확인)", () => {

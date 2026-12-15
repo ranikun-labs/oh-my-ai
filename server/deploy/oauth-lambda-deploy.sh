@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# OAuth Lambda(server/oauth/lambda-entry.mjs) 배포 경로 (RPL-521 part 2). 기본 꺼짐. MCP 배포(lambda-pilot.sh)와 따로 돈다.
+# OAuth Lambda(server/oauth/lambda-handler.mjs) 배포 경로 (RPL-521 part 2). 기본 꺼짐. MCP 배포(lambda-pilot.sh)와 따로 돈다.
 #
 # 사용법: server/deploy/oauth-lambda-deploy.sh deploy --enable --account <AWS 계정 ID 12자리> [--region R] [--profile P] [--name N]
 #   --enable 또는 OAUTH_LAMBDA_ENABLE=1 이 있어야 실행된다. 없으면 아무것도 하지 않고 0으로 끝난다(AWS 호출 0건).
@@ -10,7 +10,9 @@
 # - IAM 쓰기를 하지 않는다. 실행 역할은 미리 있어야 하고(소유 태그 Project=remote-harness-pilot, ManagedBy=script),
 #   없으면 아무것도 바꾸지 않고 중단한다. 역할 정책은 server/deploy/OAUTH-LAMBDA.md의 Owner 게이트로 따로 적용한다.
 # - 동시 실행 상한을 쓰지 않는다(put-function-concurrency 없음). 정지 기능도 없다.
-# - 환경변수는 OAUTH_TOKEN_TABLE·OAUTH_ACCOUNT_STATUS_TABLE·OAUTH_RESOURCE_ID 세 개만 넣는다. 값은 출력하지 않는다.
+# - 환경변수는 RPL-448 조립(server/oauth/assemble.mjs)이 읽는 이름만 넣는다. 필수 8개 + 연결 해제용 선택 2개. 값은 출력하지 않는다.
+#   필수: OAUTH_ISSUER OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM
+#   선택(둘이 함께): OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL. 비밀값은 넣지 않는다. 키는 SSM Parameter 이름으로만 전달한다.
 # - 패키지는 git HEAD에 있는 server/oauth와 server/package*.json만 담는다. 커밋되지 않은 변경이 있으면 배포하지 않는다.
 # - 함수 Description에 src=<git HEAD SHA>를 남기고 배포 뒤 그 값을 확인한다.
 #
@@ -28,7 +30,7 @@ FUNCTION_TIMEOUT=10        # 초. lambda-entry.mjs의 응답 목표 10초와 맞
 FUNCTION_MEMORY=256        # MB
 RUNTIME="nodejs22.x"
 ARCHITECTURE="arm64"
-HANDLER="server/oauth/lambda-entry.handler"
+HANDLER="server/oauth/lambda-handler.handler"
 LOG_RETENTION_DAYS=7
 # 패키지 입력. lambda-pilot.sh의 PACKAGE_PATHS 중 OAuth 핸들러가 import하는 범위만 담는다(server/oauth는 server/ 밖을 import하지 않는다).
 PACKAGE_PATHS=(server/oauth server/package.json server/package-lock.json)
@@ -51,6 +53,13 @@ CREATED_LIST=""
 OAUTH_TOKEN_TABLE="${OAUTH_TOKEN_TABLE:-}"
 OAUTH_ACCOUNT_STATUS_TABLE="${OAUTH_ACCOUNT_STATUS_TABLE:-}"
 OAUTH_RESOURCE_ID="${OAUTH_RESOURCE_ID:-}"
+OAUTH_ISSUER="${OAUTH_ISSUER:-https://oauth.devai.ranikunlabs.com}"
+OAUTH_CLIENT_ID="${OAUTH_CLIENT_ID:-}"
+OAUTH_CONSENT_TABLE="${OAUTH_CONSENT_TABLE:-}"
+OAUTH_PROVIDER_JWK_PARAM="${OAUTH_PROVIDER_JWK_PARAM:-}"   # SSM Parameter 이름(값 아님)
+OAUTH_COOKIE_KEYS_PARAM="${OAUTH_COOKIE_KEYS_PARAM:-}"     # SSM Parameter 이름(값 아님)
+OAUTH_ORIGIN="${OAUTH_ORIGIN:-}"
+OAUTH_DISCONNECT_RETURN_URL="${OAUTH_DISCONNECT_RETURN_URL:-}"
 
 usage() {
   cat <<'EOF'
@@ -60,7 +69,7 @@ usage() {
   --region R         리전, 기본 ap-northeast-2 (또는 LAMBDA_PILOT_REGION)
   --profile P        AWS 프로필 (또는 LAMBDA_PILOT_PROFILE)
   --name N           함수 이름, 기본 ranikun-remote-harness-pilot-oauth (또는 LAMBDA_PILOT_OAUTH_NAME)
-환경변수(값은 출력하지 않는다): OAUTH_TOKEN_TABLE, OAUTH_ACCOUNT_STATUS_TABLE, OAUTH_RESOURCE_ID
+환경변수(값은 출력하지 않는다): 필수 OAUTH_ISSUER(기본 https://oauth.devai.ranikunlabs.com) OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM, 선택 OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL
 EOF
 }
 
@@ -145,6 +154,16 @@ validate_inputs() {
   [[ "$OAUTH_TOKEN_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_TOKEN_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
   [[ "$OAUTH_ACCOUNT_STATUS_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_ACCOUNT_STATUS_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
   [[ "$OAUTH_RESOURCE_ID" =~ ^https://[A-Za-z0-9._/-]+$ ]] || die "환경변수 OAUTH_RESOURCE_ID가 없거나 https URL 형식이 아닙니다 (값은 출력하지 않음)."
+  [[ "$OAUTH_ISSUER" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "환경변수 OAUTH_ISSUER가 https origin 형식이 아닙니다 (값은 출력하지 않음)."
+  [[ "$OAUTH_CLIENT_ID" =~ ^[A-Za-z0-9_.:-]{3,128}$ ]] || die "환경변수 OAUTH_CLIENT_ID가 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
+  [[ "$OAUTH_CONSENT_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_CONSENT_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
+  [[ "$OAUTH_PROVIDER_JWK_PARAM" =~ ^/?[A-Za-z0-9_./-]{1,512}$ ]] || die "환경변수 OAUTH_PROVIDER_JWK_PARAM이 없거나 Parameter 이름 형식이 아닙니다 (값은 출력하지 않음)."
+  [[ "$OAUTH_COOKIE_KEYS_PARAM" =~ ^/?[A-Za-z0-9_./-]{1,512}$ ]] || die "환경변수 OAUTH_COOKIE_KEYS_PARAM이 없거나 Parameter 이름 형식이 아닙니다 (값은 출력하지 않음)."
+  # 연결 해제용 두 값은 함께 있거나 함께 없어야 한다.
+  if [ -n "$OAUTH_ORIGIN$OAUTH_DISCONNECT_RETURN_URL" ]; then
+    [[ "$OAUTH_ORIGIN" =~ ^https://[a-z0-9.-]+(:[0-9]+)?$ ]] || die "환경변수 OAUTH_ORIGIN은 https origin(경로 없음)이어야 하며 OAUTH_DISCONNECT_RETURN_URL과 함께 필요합니다 (값은 출력하지 않음)."
+    [[ "$OAUTH_DISCONNECT_RETURN_URL" =~ ^https://[A-Za-z0-9._/-]+$ ]] || die "환경변수 OAUTH_DISCONNECT_RETURN_URL은 https URL(query·fragment 없음)이어야 하며 OAUTH_ORIGIN과 함께 필요합니다 (값은 출력하지 않음)."
+  fi
   ROLE="$role"
   LOG_GROUP="/aws/lambda/$NAME"
 }
@@ -255,7 +274,7 @@ if (r.statusCode !== 503 || !String(r.body).includes("OAuthUnavailable")) {
   process.exit(1);
 }
 SMOKE_JS
-  if ! ( cd "$stage" && SMOKE_OAUTH_URL="file://$stage/server/oauth/lambda-entry.mjs" node "$smoke_file" >&2 ); then
+  if ! ( cd "$stage" && SMOKE_OAUTH_URL="file://$stage/server/oauth/lambda-handler.mjs" node "$smoke_file" >&2 ); then
     die "OAuth 핸들러 실행 점검 실패. 배포를 중단했습니다."
   fi
   log "OAuth 핸들러 실행 점검 통과 (기본 응답 503)"
@@ -272,13 +291,21 @@ ensure_log_group() {
   aws_cli logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$LOG_RETENTION_DAYS" >/dev/null
 }
 
-# 환경변수 파일. 세 값만 넣는다. 값은 형식 검사를 통과한 문자열이라 JSON에 그대로 넣어도 안전하다.
+# 환경변수 파일. 조립이 읽는 이름만 넣는다. 값은 형식 검사를 통과한 문자열이라 JSON에 그대로 넣어도 안전하다.
 write_env_file() {
   ENV_FILE="$TMP_DIR/env.json"
   (
     umask 077
-    printf '{"Variables":{"OAUTH_TOKEN_TABLE":"%s","OAUTH_ACCOUNT_STATUS_TABLE":"%s","OAUTH_RESOURCE_ID":"%s"}}' \
-      "$OAUTH_TOKEN_TABLE" "$OAUTH_ACCOUNT_STATUS_TABLE" "$OAUTH_RESOURCE_ID" > "$ENV_FILE"
+    {
+      printf '{"Variables":{'
+      printf '"OAUTH_ISSUER":"%s","OAUTH_RESOURCE_ID":"%s","OAUTH_CLIENT_ID":"%s",' "$OAUTH_ISSUER" "$OAUTH_RESOURCE_ID" "$OAUTH_CLIENT_ID"
+      printf '"OAUTH_TOKEN_TABLE":"%s","OAUTH_ACCOUNT_STATUS_TABLE":"%s","OAUTH_CONSENT_TABLE":"%s",' "$OAUTH_TOKEN_TABLE" "$OAUTH_ACCOUNT_STATUS_TABLE" "$OAUTH_CONSENT_TABLE"
+      printf '"OAUTH_PROVIDER_JWK_PARAM":"%s","OAUTH_COOKIE_KEYS_PARAM":"%s"' "$OAUTH_PROVIDER_JWK_PARAM" "$OAUTH_COOKIE_KEYS_PARAM"
+      if [ -n "$OAUTH_ORIGIN" ]; then
+        printf ',"OAUTH_ORIGIN":"%s","OAUTH_DISCONNECT_RETURN_URL":"%s"' "$OAUTH_ORIGIN" "$OAUTH_DISCONNECT_RETURN_URL"
+      fi
+      printf '}}'
+    } > "$ENV_FILE"
   )
 }
 
