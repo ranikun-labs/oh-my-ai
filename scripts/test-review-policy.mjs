@@ -117,4 +117,13 @@ t("default_rule 설명이 있다", () => {
   n++;
 });
 
+// RPL-366: 외부 검수 등급은 low·standard·gate 까지만 열고, gate 는 gate_repos 저장소에서만 쓸 수 있다(코드가 dev·경계를 따로 본다).
+t("external_review: 허용 등급은 low·standard·gate 이고 gate_repos 가 있으며 high·expert 는 없다", () => {
+  assert.deepEqual(policy.external_review.allowed_grades, ["low", "standard", "gate"]);
+  assert.deepEqual(policy.external_review.gate_repos, ["ranikun-labs/oh-my-ai"]);
+  assert.ok(!policy.external_review.allowed_grades.includes("high"));
+  assert.ok(!policy.external_review.allowed_grades.includes("expert"));
+  n++;
+});
+
 console.log(`PASS test-review-policy (${n} checks)`);

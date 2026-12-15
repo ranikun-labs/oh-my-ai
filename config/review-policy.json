@@ -8,7 +8,8 @@
     }
   },
   "external_review": {
-    "allowed_grades": ["low", "standard"]
+    "allowed_grades": ["low", "standard", "gate"],
+    "gate_repos": ["ranikun-labs/oh-my-ai"]
   },
   "merge_methods": {
     "integration": "rebase"
