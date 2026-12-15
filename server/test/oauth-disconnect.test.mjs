@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { createDisconnectService, createFamilyRevoke } from "../oauth/disconnect.mjs";
 import { createDynamoAdapterFactory, StorageUnavailableError, sha256Hex } from "../oauth/dynamo-adapter.mjs";
-import { createGrantBacklink, grantIdsOf } from "../oauth/consent-store.mjs";
+import { createConsentStore, createGrantBacklink, grantIdsOf } from "../oauth/consent-store.mjs";
+import { commands as fakeDynamoCommands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 import { DISCONNECT_CONSUME_PATH, createOAuthLambdaHandler } from "../oauth/lambda-entry.mjs";
 
 class PutCommand { constructor(input) { this.input = input; } }
@@ -289,7 +290,7 @@ describe("Grant 발급 백링크: 동의 기록의 grantIds에 조건부 ADD, �
     await link({ accountId: ACCOUNT, clientId: CLIENT, grantId: "test-only-grant-1" });
     const [cmd] = client.sent;
     assert.equal(cmd.input.UpdateExpression, "ADD #gs :g");
-    assert.equal(cmd.input.ConditionExpression, "attribute_exists(#pk)");
+    assert.equal(cmd.input.ConditionExpression, "attribute_exists(#pk) AND attribute_exists(#ca) AND #ca > :lower AND (attribute_not_exists(#dc) OR #dc < #ca)");
     assert.deepEqual([...cmd.input.ExpressionAttributeValues[":g"]], ["test-only-grant-1"]);
     assert.equal(cmd.input.Key.pk.includes(ACCOUNT), true);
   });
@@ -329,5 +330,62 @@ describe("Grant 발급 백링크: 동의 기록의 grantIds에 조건부 ADD, �
     assert.deepEqual(grantIdsOf({ grantIds: ["c"] }), ["c"]);
     assert.deepEqual(grantIdsOf({}), []);
     assert.deepEqual(grantIdsOf(undefined), []);
+  });
+});
+
+describe("발급 백링크 원자 조건: 해제 경쟁·동시 발급·재동의 (실제 조건식 평가, 가짜 저장소)", () => {
+  const T = "race-consent-table";
+  const nowv = () => Math.floor(Date.now() / 1000);
+  const ACC = "acct-race-1";
+  const CLI = "client-race-1";
+  const RES = "https://mcp.example.test/mcp";
+  async function setupRace() {
+    const ddb = createFakeDynamo({ schemas: { [T]: Object.freeze(["pk"]) } });
+    const store = createConsentStore({ client: ddb.client, commands: fakeDynamoCommands, tableName: T, now: nowv, syncState: () => "synced" });
+    const r = await store.record({ accountId: ACC, clientId: CLI, resource: RES, scope: "mcp:read", consentedAt: nowv(), consentRef: "ref-race-1" });
+    assert.equal(r.written, true);
+    const link = createGrantBacklink({ client: ddb.client, commands: fakeDynamoCommands, tableName: T, now: nowv });
+    return { ddb, store, link };
+  }
+  const grantsOf = async (ddb) => grantIdsOf(await ddb.client.send(new fakeDynamoCommands.GetCommand({ TableName: T, Key: { pk: `Consent#${ACC}#${CLI}` }, ConsistentRead: true })).then((o) => o.Item));
+
+  test("동시 발급 두 건은 둘 다 목록에 남는다(ADD 집합 합집합, 유실 없음)", async () => {
+    const { ddb, link } = await setupRace();
+    await Promise.all([link({ accountId: ACC, clientId: CLI, grantId: "test-only-g-1" }), link({ accountId: ACC, clientId: CLI, grantId: "test-only-g-2" })]);
+    assert.deepEqual((await grantsOf(ddb)).sort(), ["test-only-g-1", "test-only-g-2"]);
+  });
+
+  test("해제 전에 발급된 grant는 목록에 있어 폐기 대상이 된다", async () => {
+    const { ddb, store, link } = await setupRace();
+    await link({ accountId: ACC, clientId: CLI, grantId: "test-only-g-before" });
+    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: nowv() });
+    assert.ok((await grantsOf(ddb)).includes("test-only-g-before"));
+  });
+
+  test("해제 마커가 동의보다 뒤면 발급이 거부되고 목록에 남지 않는다(해제 경쟁)", async () => {
+    const { ddb, store, link } = await setupRace();
+    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: nowv() });
+    await assert.rejects(link({ accountId: ACC, clientId: CLI, grantId: "test-only-g-late" }), /연결할 수 없다/);
+    assert.equal((await grantsOf(ddb)).includes("test-only-g-late"), false);
+  });
+
+  test("재동의(해제 뒤 새 동의) 뒤에는 발급이 다시 허용된다", async () => {
+    const { store, link } = await setupRace();
+    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: nowv() });
+    await store.record({ accountId: ACC, clientId: CLI, resource: RES, scope: "mcp:read", consentedAt: nowv() + 30, consentRef: "ref-race-2" });
+    await link({ accountId: ACC, clientId: CLI, grantId: "test-only-g-new-family" });
+  });
+
+  test("8시간을 넘긴 동의로는 발급이 거부된다", async () => {
+    const ddb = createFakeDynamo({ schemas: { [T]: Object.freeze(["pk"]) } });
+    ddb.rawPut(T, { pk: `Consent#${ACC}#${CLI}`, accountId: ACC, clientId: CLI, resource: RES, scope: "mcp:read", consentRef: "ref-old", consentedAt: nowv() - 8 * 3600 - 120 });
+    const link = createGrantBacklink({ client: ddb.client, commands: fakeDynamoCommands, tableName: T, now: nowv });
+    await assert.rejects(link({ accountId: ACC, clientId: CLI, grantId: "test-only-g-stale" }), /연결할 수 없다/);
+  });
+
+  test("동의 기록이 없으면(연결할 기록 없음) 발급이 거부된다", async () => {
+    const ddb = createFakeDynamo({ schemas: { [T]: Object.freeze(["pk"]) } });
+    const link = createGrantBacklink({ client: ddb.client, commands: fakeDynamoCommands, tableName: T, now: nowv });
+    await assert.rejects(link({ accountId: ACC, clientId: CLI, grantId: "test-only-g-none" }), /연결할 수 없다/);
   });
 });

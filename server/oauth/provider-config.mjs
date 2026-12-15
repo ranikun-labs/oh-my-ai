@@ -83,7 +83,7 @@ const DAY = 24 * 60 * 60;
  * @param {{hasExplicitConsent: (args: {clientId: string, accountId: string, grantId: string}) => Promise<boolean>}} options.consent 명시 동의 저장소(주입)
  * @param {{accessTokenTTL?: number, refreshTokenTTL?: number, grantTTL?: number}} [options.lifetimes]
  */
-export function createProviderConfig({ clients, resourceId, keys, adapter, consent, accountStore, lifetimes = {}, now = () => Math.floor(Date.now() / 1000) }) {
+export function createProviderConfig({ clients, resourceId, keys, adapter, consent, accountStore, lifetimes = {}, now = () => Math.floor(Date.now() / 1000), interactionBase }) {
   if (!Array.isArray(clients) || clients.length === 0) throw new Error("클라이언트 등록이 없다");
   if (!Array.isArray(clients) || clients.length === 0) throw new Error("클라이언트 등록이 없다");
   const normalized = clients.map(normalizeClientMetadata);
@@ -97,6 +97,8 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
   const grantTTL = lifetimes.grantTTL ?? 90 * DAY;
 
   return {
+    // 상호작용(로그인·동의) 화면 경로. 설정이 있을 때만 바꾼다. 없으면 provider 기본값(/interaction/:uid)을 쓴다.
+    ...(interactionBase ? { interactions: { url: (ctx, interaction) => `${interactionBase}/${interaction.uid}` } } : {}),
     clients: normalized,
     adapter,
     jwks: keys.jwks,
