@@ -9,7 +9,7 @@
 //   - 로그에는 요청 ID·동작·결과 사유만 남긴다. 이메일·토큰 원문·티켓은 남기지 않는다.
 //
 // 동작: list, approve, reject, reissue, delete-request. 모든 동작은 Owner 컨텍스트 아래에서 operator·application-store의 기존 경계를 쓴다.
-import { APPLICATION_STATUS, BetaInputError, applicationPk, nowSeconds, normalizeEmail, sendRecordPk, signupTicketPk, tokenLookupPk, createTable } from "./common.mjs";
+import { APPLICATION_STATUS, BetaInputError, applicationPk, nowSeconds, normalizeEmail, sendRecordPk, signupTicketPk, tokenLookupPk, createTable, validateText } from "./common.mjs";
 import { createApplicationStore } from "./application-store.mjs";
 import { createOperator } from "./operator.mjs";
 import { createOwnerContext } from "./owner-context.mjs";
@@ -17,6 +17,7 @@ import { createOwnerContext } from "./owner-context.mjs";
 export const OPERATOR_ACTIONS = Object.freeze(["list", "approve", "reject", "reissue", "delete-request"]);
 const LIST_PAGE_LIMIT = 20; // 스캔 페이지 상한(안전 상한). 넘으면 truncated로 알린다.
 const STATUS_FILTER = new Set([APPLICATION_STATUS.PENDING, APPLICATION_STATUS.APPROVED, APPLICATION_STATUS.REJECTED]);
+const DELETE_APPLICATION_ID_MAX_LENGTH = 128; // 신청 ID는 base64url 43자다. 여유를 두고 상한을 건다.
 
 export function createOperatorEntry({ client, commands, tableName, identityPort, now = nowSeconds, logger = console }) {
   if (!client || !commands || typeof tableName !== "string" || tableName === "") throw new BetaInputError("운영자 진입점 저장소 주입이 없다");
@@ -57,17 +58,34 @@ export function createOperatorEntry({ client, commands, tableName, identityPort,
     return { items, truncated: true };
   }
 
-  async function deleteApplication(email) {
+  // 삭제는 applicationId가 현재 신청과 같을 때만 한다. 신청 ID는 신청마다 새로 뽑으므로 옛 재시도가 새 신청을 지울 수 없다.
+  // 신청 항목의 조건부 삭제와 연결 항목·발송 기록 삭제를 한 트랜잭션으로 묶는다. 조건이 맞지 않으면 아무것도 지우지 않는다.
+  async function deleteApplication({ email, applicationId }) {
     const normalized = normalizeEmail(email);
+    const id = validateText(applicationId, { field: "신청 ID", max: DELETE_APPLICATION_ID_MAX_LENGTH, required: true });
     const pk = applicationPk(normalized);
     const rec = await table.get(pk);
     if (!rec) return { deleted: false, reason: "not_found" };
-    // 연결 항목을 먼저 지우고 신청 항목을 마지막에 지운다. 중간에 실패하면 신청이 남아 재요청으로 끝낼 수 있다.
-    if (rec.currentTokenHash !== undefined) await table.deleteItem(tokenLookupPk(rec.currentTokenHash));
-    if (rec.signupTicketHash !== undefined) await table.deleteItem(signupTicketPk(rec.signupTicketHash));
-    await table.deleteItem(sendRecordPk(normalized));
-    await table.deleteItem(pk);
-    return { deleted: true };
+    if (rec.applicationId !== id) return { deleted: false, reason: "mismatch" };
+    const items = [
+      {
+        Delete: {
+          TableName: tableName,
+          Key: { pk },
+          ConditionExpression: "#applicationId = :id",
+          ExpressionAttributeNames: { "#applicationId": "applicationId" },
+          ExpressionAttributeValues: { ":id": id },
+        },
+      },
+    ];
+    if (rec.currentTokenHash !== undefined) items.push({ Delete: { TableName: tableName, Key: { pk: tokenLookupPk(rec.currentTokenHash) } } });
+    if (rec.signupTicketHash !== undefined) items.push({ Delete: { TableName: tableName, Key: { pk: signupTicketPk(rec.signupTicketHash) } } });
+    items.push({ Delete: { TableName: tableName, Key: { pk: sendRecordPk(normalized) } } });
+    const result = await table.transactWrite(items);
+    if (result.applied) return { deleted: true };
+    // 조건 실패: 아무것도 쓰이지 않았다. 신청이 사라졌는지 다른 신청으로 바뀌었는지 구분해 알린다.
+    const after = await table.get(pk);
+    return { deleted: false, reason: after ? "mismatch" : "not_found" };
   }
 
   async function run(owner, action, event) {
@@ -92,7 +110,7 @@ export function createOperatorEntry({ client, commands, tableName, identityPort,
         return { ok: true, token: r.token, expiresAt: r.expiresAt, inviteGen: r.inviteGen };
       }
       case "delete-request": {
-        const r = await deleteApplication(event.email);
+        const r = await deleteApplication({ email: event.email, applicationId: event.applicationId });
         return { ok: true, ...r };
       }
       default:

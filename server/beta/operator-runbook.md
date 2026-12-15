@@ -30,7 +30,7 @@ aws lambda invoke \
 | 승인 | `{"action":"approve","email":"<신청 이메일>","decisionRef":"<결정 기록 참조>"}` | 같은 결정을 다시 보내도 안전하다(멱등). 반대 결정은 거부된다. |
 | 거절 | `{"action":"reject","email":"<신청 이메일>","decisionRef":"<결정 기록 참조>"}` | 승인된 신청을 거절로 바꾸지 않는다. |
 | 재발급 | `{"action":"reissue","email":"<신청 이메일>"}` | 승인되고 아직 소비되지 않은 신청만. 이전 토큰은 즉시 무효다. |
-| 삭제 요청 | `{"action":"delete-request","email":"<신청 이메일>"}` | 신청과 발송 기록을 지운다. 다시 보내면 `deleted:false`다. |
+| 삭제 요청 | `{"action":"delete-request","email":"<신청 이메일>","applicationId":"<신청 ID>"}` | 신청 ID가 현재 신청과 같을 때만 신청·연결 항목·발송 기록을 함께 지운다. 신청 ID는 `list`로 확인한다. 같은 요청을 다시 보내면 `deleted:false, reason:"not_found"`다. |
 
 `decisionRef`는 Jira 키나 Owner 결정 기록 링크처럼 감사용 참조 문자열이다. 인증 수단이 아니다.
 
@@ -39,7 +39,8 @@ aws lambda invoke \
 - `ok:false, reason:"not_found"`: 신청이 없다.
 - `ok:false, reason:"already_decided"`: 이미 반대 결정이 적용됐다. `status`에 현재 상태가 나온다.
 - `ok:false, reason:"not_approved"` / `"already_consumed"` / `"not_issued"`: 재발급 조건이 맞지 않는다.
-- `ok:false, reason:"unknown_action"` / `"invalid_input"` / `"invalid_status"`: 요청 형식을 고친다.
+- `ok:true, deleted:false, reason:"mismatch"`: 삭제하지 않았다. 신청 ID가 현재 신청과 다르다(옛 요청이거나 새 신청이 이미 들어왔다). `list`로 현재 신청 ID를 확인한 뒤 판단한다.
+- `ok:false, reason:"unknown_action"` / `"invalid_input"` / `"invalid_status"`: 요청 형식을 고친다. `delete-request`에 `applicationId`가 없으면 `invalid_input`이다.
 - `ok:false, reason:"internal_error"`: 상태를 모른다. 목록과 신청 상태를 다시 조회해 확인한 뒤 같은 요청을 재시도한다.
 
 ## 응답이 유실됐을 때
