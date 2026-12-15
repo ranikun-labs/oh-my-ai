@@ -287,3 +287,54 @@ describe("연결 해제 경로 (기능 스위치 OAUTH_DISCONNECT_ENABLED, 기�
     assert.equal(called, false);
   });
 });
+
+describe("연결 해제 start 응답 헤더·로그·메서드·Origin (라운드 8)", () => {
+  const enabled = { ...fullEnv, OAUTH_DISCONNECT_ENABLED: "true" };
+  const ev = ({ method = "GET", rawPath = "/disconnect/start", rawQueryString = "", headers = {}, body = "" } = {}) => ({
+    rawPath, rawQueryString, headers, body, isBase64Encoded: false,
+    requestContext: { http: { method, sourceIp: "203.0.113.40" } },
+  });
+  const DISCONNECT_KEY = "rpl448-secret-looking-key-7f3a";
+
+  test("start 200 응답은 Cache-Control: no-store와 Referrer-Policy: no-referrer를 붙인다", async () => {
+    const ddb = newDynamo();
+    const { handler } = await assembleOAuthLambda(enabled, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
+    const r = await handler(ev({ rawQueryString: `clientId=${CLIENT_ID}&disconnectKey=k1` }));
+    assert.equal(r.statusCode, 200);
+    assert.equal(r.headers["cache-control"], "no-store");
+    assert.equal(r.headers["referrer-policy"], "no-referrer");
+  });
+
+  test("start 처리 중 console 출력에 disconnectKey 원문과 query 문자열이 없다(성공·400 경로 모두)", async () => {
+    const ddb = newDynamo();
+    const { handler } = await assembleOAuthLambda(enabled, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
+    const captured = [];
+    const methods = ["log", "info", "warn", "error", "debug"];
+    const originals = methods.map((m) => console[m]);
+    methods.forEach((m) => { console[m] = (...args) => captured.push(args.map(String).join(" ")); });
+    let ok;
+    let bad;
+    try {
+      ok = await handler(ev({ rawQueryString: `clientId=${CLIENT_ID}&disconnectKey=${DISCONNECT_KEY}` }));
+      bad = await handler(ev({ rawQueryString: `clientId=other&disconnectKey=${DISCONNECT_KEY}` }));
+    } finally {
+      methods.forEach((m, i) => { console[m] = originals[i]; });
+    }
+    assert.equal(ok.statusCode, 200);
+    assert.equal(bad.statusCode, 400);
+    const sink = captured.join("\n");
+    assert.equal(sink.includes(DISCONNECT_KEY), false, "disconnectKey 원문이 로그에 없다");
+    assert.equal(sink.includes("disconnectKey="), false, "query 문자열이 로그에 없다");
+  });
+
+  test("POST /disconnect/start는 405이고, Origin 헤더가 있으면 start·consume 모두 403이다", async () => {
+    const ddb = newDynamo();
+    const { handler } = await assembleOAuthLambda(enabled, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
+    const post = await handler(ev({ method: "POST", rawQueryString: `clientId=${CLIENT_ID}&disconnectKey=k1` }));
+    assert.equal(post.statusCode, 405);
+    const withOrigin = await handler(ev({ method: "GET", rawQueryString: `clientId=${CLIENT_ID}&disconnectKey=k1`, headers: { origin: "https://evil.example.test" } }));
+    assert.equal(withOrigin.statusCode, 403);
+    const consumeWithOrigin = await handler(ev({ method: "POST", rawPath: "/disconnect/consume", body: "{}", headers: { origin: "https://evil.example.test" } }));
+    assert.equal(consumeWithOrigin.statusCode, 403);
+  });
+});
