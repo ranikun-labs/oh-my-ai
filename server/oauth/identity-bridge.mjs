@@ -108,27 +108,61 @@ export function createDisconnectHandoffConsumer({ client, commands, tableName, n
   };
 }
 
+export const INTERACTION_COOKIE = "_interaction";
+
+/** Cookie 헤더에서 이름이 같은 값만 꺼낸다. 없으면 undefined. */
+export function readCookie(headers, name) {
+  const raw = typeof headers?.cookie === "string" ? headers.cookie : "";
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx < 0) continue;
+    if (part.slice(0, idx).trim() === name) return part.slice(idx + 1).trim();
+  }
+  return undefined;
+}
+
 /**
  * OAuth Lambda의 interactionHandler를 만든다. 콜백 경로 한 곳만 받아들이고, 나머지는 404로 닫는다.
- * 소비에 성공해도 AS 세션은 만들지 않는다(NOT_RUN). 세션 연결 전까지 503 LoginUnavailable로 닫는다(fail-closed).
+ * 순서(fail-closed):
+ *   1) 상호작용 쿠키(_interaction)의 uid가 없으면 403. 소비하지 않는다.
+ *   2) 콜백 쿼리의 uid가 쿠키 uid와 다르면 403. 소비하지 않는다.
+ *   3) 로그인 핸드오프를 1회 소비한다. 거부면 403, 저장소 오류는 503(StorageUnavailable).
+ *   4) finishInteraction(주입)이 없으면 503 LoginUnavailable로 닫는다. 있으면 그 결과(provider 응답)만 낸다.
+ * finishInteraction은 oidc-provider의 interactionFinished를 감싼 주입점이다. 실제 연결은 NOT_RUN이다
+ * (Node req·res를 provider에 넘기는 경로가 아직 없다). 연결 전에는 성공 응답을 절대 만들지 않는다.
  * @param {object} opts
  * @param {{consume: Function}} opts.consumer createLoginBridgeConsumer 결과
  * @param {string} opts.callbackPath 콜백 경로(설정 주입, 기본값 없음)
  * @param {string} opts.nonceParam nonce 쿼리 파라미터 이름(설정 주입, 기본값 없음)
- * @param {(query: string) => {nonce?: string, bindingHash?: string, clientId?: string}} [opts.readCallback] 결합값 해석(쿠키·서버 레코드 대조는 세션 연결 PR에서)
+ * @param {string} [opts.uidParam="uid"] 콜백 쿼리의 interaction uid 파라미터 이름
+ * @param {(ctx: {uid: string, accountId: string, clientId: string}) => Promise<{statusCode: number, headers?: object, body?: string}>} [opts.finishInteraction]
+ * @param {(query: string) => {bindingHash?: string, clientId?: string}} [opts.readCallback] 결합값 해석
  */
-export function createLoginInteractionHandler({ consumer, callbackPath, nonceParam, readCallback }) {
+export function createLoginInteractionHandler({ consumer, callbackPath, nonceParam, uidParam = "uid", finishInteraction, readCallback }) {
   if (typeof callbackPath !== "string" || !callbackPath.startsWith("/")) throw new Error("콜백 경로 설정이 없다");
   if (typeof nonceParam !== "string" || nonceParam === "") throw new Error("nonce 파라미터 설정이 없다");
-  return async function loginInteraction({ path, query }) {
+  if (typeof uidParam !== "string" || uidParam === "") throw new Error("uid 파라미터 설정이 없다");
+  if (finishInteraction !== undefined && typeof finishInteraction !== "function") throw new Error("finishInteraction은 함수여야 한다");
+  const denied = () => ({ statusCode: 403, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "login_denied" }) });
+  const storageUnavailableResponse = () => ({ statusCode: 503, headers: { "content-type": "application/json", "retry-after": "5" }, body: JSON.stringify({ error: "StorageUnavailable", error_description: "저장소가 일시적으로 응답하지 않는다. 잠시 후 다시 시도한다." }) });
+  const unavailable = () => ({ statusCode: 503, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "LoginUnavailable", error_description: "로그인 세션 연결이 아직 없다." }) });
+  return async function loginInteraction({ path, query, headers }) {
     if (path !== callbackPath) return { statusCode: 404, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "not_found" }) };
+    const cookieUid = readCookie(headers, INTERACTION_COOKIE);
+    if (typeof cookieUid !== "string" || cookieUid === "") return denied();
     const params = new URLSearchParams(query.replace(/^\?/, ""));
+    if (params.get(uidParam) !== cookieUid) return denied();
     const nonce = params.get(nonceParam) ?? undefined;
     const bound = typeof readCallback === "function" ? readCallback(query) : {};
-    const result = await consumer.consume({ nonce, bindingHash: bound.bindingHash, clientId: bound.clientId });
-    if (!result.ok) return { statusCode: 403, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "login_denied" }) };
-    // 소비 성공. AS 세션 생성은 아직 연결하지 않았으므로 성공 응답을 만들지 않는다.
-    return { statusCode: 503, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "LoginUnavailable", error_description: "로그인 세션 연결이 아직 없다." }) };
+    let result;
+    try {
+      result = await consumer.consume({ nonce, bindingHash: bound.bindingHash, clientId: bound.clientId });
+    } catch (err) {
+      if (err instanceof StorageUnavailableError) return storageUnavailableResponse();
+      throw err;
+    }
+    if (!result.ok) return denied();
+    if (typeof finishInteraction !== "function") return unavailable();
+    return finishInteraction({ uid: cookieUid, accountId: result.accountId, clientId: result.clientId });
   };
 }
-

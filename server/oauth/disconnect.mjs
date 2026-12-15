@@ -7,8 +7,10 @@
 //   - completed 표시는 조건부 쓰기(status = incomplete)로 한 번만 바꾼다. 이 쓰기가 실패하면 completed를 돌려주지 않고 503이다.
 //   - 소비된 핸드오프를 다시 쓰는 재시도는 start부터 다시 한다(계약 §10.2.b). 이 모듈은 새 핸드오프만 받는다.
 //
-// Family 폐기(familyRevoke)는 호출자가 주입한다. 기존 모듈에는 accountId+clientId로 grant를 찾는 경로가 없다
-// (grantId-index만 있다). 그 경로는 인덱스 결정이 필요하므로 이 모듈은 만들지 않는다. 주입이 없으면 항상 incomplete다.
+// Family 폐기(familyRevoke)는 호출자가 주입한다. 주입이 없으면 항상 incomplete다.
+// 현재 실제 주입은 없다(NOT_RUN): accountId+clientId로 grantId를 찾는 경로가 없다.
+// 토큰 항목에는 accountId·clientId·grantId가 있지만 grantId-index(grantId 기준)뿐이고, 동의 기록에는 grantId가 없다.
+// 새 인덱스(Terraform·Apply Gate)는 만들지 않는다. 그래서 createFamilyRevoke는 grantId 주입점을 받는다.
 import { randomUUID } from "node:crypto";
 import { StorageUnavailableError, sha256Hex } from "./dynamo-adapter.mjs";
 
@@ -111,5 +113,47 @@ export function createDisconnectService({ handoff, consent, familyRevoke, store,
       await markCompleted(pk);
       return { ok: true, status: "completed", disconnectId: rec.disconnectId };
     },
+  };
+}
+
+/**
+ * Family 폐기 어댑터(계약 §10.2.a S4·S5). 새 인덱스를 만들지 않는다.
+ * 동작:
+ *   1) resolveGrantIds로 accountId+clientId의 grantId 목록을 읽는다. 정확히 1개가 아니면 아무것도 폐기하지 않고 실패한다.
+ *      (grantId가 없거나 여러 개면 확정할 수 없다. 여러 개를 모두 지우는 규칙은 아직 정하지 않았다.)
+ *   2) revokeGrant(grantId)로 논리 폐기한다. 실패하면 실패다.
+ *   3) confirmRevoked(grantId)로 다시 읽어 폐기 표식을 확인한다. 확인되지 않으면 부분 폐기로 보고 실패한다.
+ * 어떤 실패든 ok:false다. 호출자(createDisconnectService)는 그 결과로 incomplete를 낸다.
+ * @param {object} deps
+ * @param {(args: {accountId: string, clientId: string}) => Promise<string[]>} deps.resolveGrantIds 동의 기록 등에서 grantId를 읽는 주입점
+ * @param {(grantId: string) => Promise<unknown>} deps.revokeGrant 기존 revokeGrantRecord 래퍼(주입)
+ * @param {(grantId: string) => Promise<boolean>} deps.confirmRevoked 폐기 표식 재확인(주입)
+ */
+export function createFamilyRevoke({ resolveGrantIds, revokeGrant, confirmRevoked }) {
+  if (typeof resolveGrantIds !== "function" || typeof revokeGrant !== "function" || typeof confirmRevoked !== "function") {
+    throw new Error("Family 폐기 주입이 불완전하다");
+  }
+  return async function familyRevoke({ accountId, clientId }) {
+    let ids;
+    try {
+      ids = await resolveGrantIds({ accountId, clientId });
+    } catch {
+      return { ok: false, reason: "resolve_failed" };
+    }
+    if (!Array.isArray(ids) || ids.length !== 1 || typeof ids[0] !== "string" || ids[0] === "") {
+      return { ok: false, reason: "grant_not_unique" };
+    }
+    const [grantId] = ids;
+    try {
+      await revokeGrant(grantId);
+    } catch {
+      return { ok: false, reason: "revoke_failed" };
+    }
+    try {
+      if ((await confirmRevoked(grantId)) === true) return { ok: true };
+      return { ok: false, reason: "partial_unconfirmed" };
+    } catch {
+      return { ok: false, reason: "confirm_failed" };
+    }
   };
 }

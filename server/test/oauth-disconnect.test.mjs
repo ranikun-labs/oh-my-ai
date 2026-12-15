@@ -1,7 +1,7 @@
 // 연결 해제 소비 테스트 (RPL-448 2단계). 메모리 가짜 저장소만 쓴다. AWS와 Identity를 호출하지 않는다.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { createDisconnectService } from "../oauth/disconnect.mjs";
+import { createDisconnectService, createFamilyRevoke } from "../oauth/disconnect.mjs";
 import { StorageUnavailableError, sha256Hex } from "../oauth/dynamo-adapter.mjs";
 import { DISCONNECT_CONSUME_PATH, createOAuthLambdaHandler } from "../oauth/lambda-entry.mjs";
 
@@ -184,8 +184,69 @@ describe("/disconnect/consume HTTP 경로", () => {
     assert.equal(JSON.parse(r.body).error, "StorageUnavailable");
   });
 
-  test("/disconnect/start는 아직 닫혀 있다(NOT_RUN: 시작 측 계약 미확정)", async () => {
+  test("/disconnect/start는 Lambda에서 영구히 닫혀 있다(503, 핸드오프 생성은 Core 담당)", async () => {
     const r = await make(async () => ({ ok: true }))({ rawPath: "/disconnect/start", requestContext: { http: { method: "POST" } }, headers: {}, body: "" });
     assert.equal(r.statusCode, 503);
+  });
+});
+
+describe("Family 폐기 어댑터: grantId가 정확히 1개일 때만 폐기하고, 재확인으로 확정한다", () => {
+  const mk = (over = {}) => {
+    const log = { revoked: [], confirmed: [] };
+    const deps = {
+      resolveGrantIds: async () => ["test-only-grant-1"],
+      revokeGrant: async (id) => { log.revoked.push(id); },
+      confirmRevoked: async (id) => { log.confirmed.push(id); return true; },
+      ...over,
+    };
+    return { familyRevoke: createFamilyRevoke(deps), log };
+  };
+  const args = { accountId: ACCOUNT, clientId: CLIENT };
+
+  test("grantId 1개: 폐기 후 재확인이 true면 ok", async () => {
+    const { familyRevoke, log } = mk();
+    assert.deepEqual(await familyRevoke(args), { ok: true });
+    assert.deepEqual(log.revoked, ["test-only-grant-1"]);
+    assert.deepEqual(log.confirmed, ["test-only-grant-1"]);
+  });
+
+  test("부분 폐기: 폐기는 됐지만 재확인이 false면 실패다(completed로 가지 않는다)", async () => {
+    const { familyRevoke } = mk({ confirmRevoked: async () => false });
+    assert.deepEqual(await familyRevoke(args), { ok: false, reason: "partial_unconfirmed" });
+  });
+
+  test("폐기 중 오류면 실패이고 재확인하지 않는다", async () => {
+    const { familyRevoke, log } = mk({ revokeGrant: async () => { throw new Error("throttle"); } });
+    assert.equal((await familyRevoke(args)).ok, false);
+    assert.deepEqual(log.confirmed, []);
+  });
+
+  test("grantId 없음: 아무것도 폐기하지 않고 실패한다", async () => {
+    const { familyRevoke, log } = mk({ resolveGrantIds: async () => [] });
+    assert.deepEqual(await familyRevoke(args), { ok: false, reason: "grant_not_unique" });
+    assert.deepEqual(log.revoked, []);
+  });
+
+  test("grantId가 여러 개면 확정할 수 없으므로 아무것도 폐기하지 않는다", async () => {
+    const { familyRevoke, log } = mk({ resolveGrantIds: async () => ["g-1", "g-2"] });
+    assert.deepEqual(await familyRevoke(args), { ok: false, reason: "grant_not_unique" });
+    assert.deepEqual(log.revoked, []);
+  });
+
+  test("grantId 조회 실패도 실패다", async () => {
+    const { familyRevoke, log } = mk({ resolveGrantIds: async () => { throw new Error("read"); } });
+    assert.equal((await familyRevoke(args)).ok, false);
+    assert.deepEqual(log.revoked, []);
+  });
+
+  test("Family 폐기 실패가 연결 해제에서 incomplete로 이어진다", async () => {
+    const { familyRevoke } = mk({ resolveGrantIds: async () => [] });
+    const client = memoryClient();
+    const svc = build({ client, familyRevoke });
+    assert.equal((await svc.consume(input)).status, "incomplete");
+  });
+
+  test("주입이 불완전하면 생성에서 던진다", () => {
+    assert.throws(() => createFamilyRevoke({ resolveGrantIds: async () => [] }));
   });
 });
