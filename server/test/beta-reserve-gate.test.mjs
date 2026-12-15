@@ -8,6 +8,8 @@ import { createInviteStore } from "../beta/invite-store.mjs";
 import { createSignupGate } from "../beta/signup-gate.mjs";
 import { hashInviteToken } from "../beta/invite-token.mjs";
 import { BetaInputError } from "../beta/common.mjs";
+import { createOwnerContext } from "../beta/owner-context.mjs";
+const OWNER = createOwnerContext({ approvalRef: "RPL-464-test-decide" });
 
 const TABLE = "beta-reserve-gate-test";
 const EMAIL = "gate-user@example.com";
@@ -36,7 +38,7 @@ async function setup({ mode = "ok" } = {}) {
   const apps = createApplicationStore(opts);
   const invites = createInviteStore(opts);
   await apps.submitApplication({ email: EMAIL, name: "게이트", introduction: "베타 테스트" });
-  await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-gate" });
+  await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-gate" });
   const issued = await invites.issueInvite({ email: EMAIL });
   const identity = fakeIdentity(mode);
   const gate = createSignupGate({ inviteStore: invites, identityPort: identity, ownerBinding: "gate-test-binding" });

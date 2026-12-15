@@ -10,6 +10,8 @@ import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createBetaHttpHandlers, SIGNUP_COOKIE } from "../beta/http-handlers.mjs";
 import { createSignupGate } from "../beta/signup-gate.mjs";
+import { createOwnerContext } from "../beta/owner-context.mjs";
+const OWNER = createOwnerContext({ approvalRef: "RPL-464-test-decide" });
 
 // 테스트용 Identity 예약 응답(항상 확정). 실제 Identity 연결은 이 PR 범위 밖이다.
 const okIdentity = () => ({ reserveSignup: async (input) => ({ generation: 1, ticketExpiresAt: input.ticketExpiresAt }) });
@@ -50,7 +52,7 @@ const inspectEvent = (token, headers = {}) => postEvent("/beta/invite", token ==
 
 async function readyToken(s, email = EMAIL) {
   await s.applicationStore.submitApplication({ email, name: "테스트 사용자" });
-  await s.applicationStore.decideApplication({ email, decision: "approved", decisionRef: "RPL-464-http" });
+  await s.applicationStore.decideApplication({ owner: OWNER, email, decision: "approved", decisionRef: "RPL-464-http" });
   const issued = await s.inviteStore.issueInvite({ email });
   return issued.token;
 }

@@ -9,6 +9,7 @@ import { createSignupStore } from "../beta/signup-store.mjs";
 import { createOperator, createOwnerContext } from "../beta/operator.mjs";
 import { BetaInputError, SIGNUP_TICKET_TTL_SECONDS } from "../beta/common.mjs";
 import { hashInviteToken } from "../beta/invite-token.mjs";
+const OWNER = createOwnerContext({ approvalRef: "RPL-464-test-decide" });
 
 const TABLE = "beta-signup-test";
 const EMAIL = "signup-user@example.com";
@@ -47,7 +48,7 @@ function setup() {
   async function consumed() {
     const submitted = await apps.submitApplication({ email: EMAIL, name: "가입 사용자", introduction: "" });
     ctx.applicationId = submitted.applicationId;
-    await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-signup" });
+    await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-signup" });
     const issued = await invites.issueInvite({ email: EMAIL });
     const consumedResult = await invites.consumeInvite({ token: issued.token });
     assert.equal(consumedResult.ok, true);

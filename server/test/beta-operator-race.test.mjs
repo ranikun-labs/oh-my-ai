@@ -8,6 +8,7 @@ import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createOperator, createOwnerContext } from "../beta/operator.mjs";
 import { createTable, ClientUnverifiedError, isLive } from "../beta/common.mjs";
+const OWNER = createOwnerContext({ approvalRef: "RPL-464-test-decide" });
 
 const TABLE = "beta-operator-race-test";
 const EMAIL = "race-owner@example.com";
@@ -34,7 +35,7 @@ function setup(script) {
   const record = () => fake.dump().find((r) => r.item.pk.startsWith("BetaApplication#")).item;
   async function consumedExpired() {
     await apps.submitApplication({ email: EMAIL, name: "경합 테스트" });
-    await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-race" });
+    await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-race" });
     const issued = await invites.issueInvite({ email: EMAIL });
     const c = await invites.consumeInvite({ token: issued.token });
     assert.equal(c.ok, true);
@@ -102,7 +103,7 @@ function raceScenario(aSecondState) {
     fake, opts, owner, operator, record,
     async prepare() {
       await apps.submitApplication({ email: EMAIL, name: "경합 테스트" });
-      await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-race" });
+      await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-race" });
       const issued = await invites.issueInvite({ email: EMAIL });
       const c = await invites.consumeInvite({ token: issued.token });
       assert.equal(c.ok, true);
@@ -199,7 +200,7 @@ test("재시도 켜진 클라이언트: 초대 발급(issueInvite)은 쓰기 전
   await (async () => {
     const apps = createApplicationStore(s.opts);
     await apps.submitApplication({ email: "issue-guard@example.com", name: "발급 가드" });
-    await apps.decideApplication({ email: "issue-guard@example.com", decision: "approved", decisionRef: "RPL-464-guard" });
+    await apps.decideApplication({ owner: OWNER, email: "issue-guard@example.com", decision: "approved", decisionRef: "RPL-464-guard" });
   })();
   const store = createInviteStore({ ...s.opts, client: retryingClient(s.fake) });
   const before = JSON.stringify(s.fake.dump());
@@ -272,7 +273,7 @@ async function apps0(s) {
   const apps = createApplicationStore(s.opts);
   const invites = createInviteStore(s.opts);
   await apps.submitApplication({ email: EMAIL, name: "정상 소비" });
-  await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-normal" });
+  await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-normal" });
   const issued = await invites.issueInvite({ email: EMAIL });
   const c = await invites.consumeInvite({ token: issued.token });
   assert.equal(c.ok, true);

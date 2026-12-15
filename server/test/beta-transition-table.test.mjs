@@ -11,6 +11,7 @@ import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createOperator, createOwnerContext } from "../beta/operator.mjs";
 import { createTable, isLive } from "../beta/common.mjs";
+const OWNER = createOwnerContext({ approvalRef: "RPL-464-test-decide" });
 
 const TABLE = "beta-transition-test";
 const EMAIL = "transition@example.com";
@@ -77,7 +78,7 @@ function setup({ identity = [], account = false, plan = {}, failGetAfter = false
 
   async function prepare() {
     await apps.submitApplication({ email: EMAIL, name: "전이 테스트" });
-    await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-transition" });
+    await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-transition" });
     const issued = await invites.issueInvite({ email: EMAIL });
     const c = await invites.consumeInvite({ token: issued.token });
     assert.equal(c.ok, true);
@@ -182,7 +183,7 @@ test("가입 진행: not_started는 유효하면 resume, 만료면 재발급 안
   ]) {
     const s = setup({ live });
     await s.apps.submitApplication({ email: EMAIL, name: "가입 진행" });
-    await s.apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-signup-state" });
+    await s.apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-signup-state" });
     const issued = await s.invites.issueInvite({ email: EMAIL });
     const c = await s.invites.consumeInvite({ token: issued.token });
     assert.equal(c.ok, true);
@@ -214,7 +215,7 @@ test("B-D4M01 경쟁: 확정 응답 유실 뒤 요청 B는 운영자 재발급�
 async function reissueRow(plan, failGetAfter) {
   const s = setup({ failGetAfter });
   await s.apps.submitApplication({ email: "transition@example.com", name: "재발급" });
-  await s.apps.decideApplication({ email: "transition@example.com", decision: "approved", decisionRef: "RPL-464-reissue" });
+  await s.apps.decideApplication({ owner: OWNER, email: "transition@example.com", decision: "approved", decisionRef: "RPL-464-reissue" });
   await s.invites.issueInvite({ email: "transition@example.com" });
   const before = s.record().currentTokenHash;
   s.arm(plan);

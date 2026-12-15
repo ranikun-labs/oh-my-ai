@@ -8,6 +8,8 @@ import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createSignupStore } from "../beta/signup-store.mjs";
 import { emailKey, sha256Hex } from "../beta/common.mjs";
+import { createOwnerContext } from "../beta/owner-context.mjs";
+const OWNER = createOwnerContext({ approvalRef: "RPL-464-test-decide" });
 
 const TABLE = "beta-application-id-test";
 const EMAIL = "Same.Person@Example.com";
@@ -45,7 +47,7 @@ test("Identity 조회 인자에 이메일 원문이나 이메일 해시가 들�
   const { fake, opts, apps } = freshStore();
   const submitted = await apps.submitApplication({ email: EMAIL, name: "A" });
   const invites = createInviteStore(opts);
-  await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-id" });
+  await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-id" });
   const issued = await invites.issueInvite({ email: EMAIL });
   const consumed = await invites.consumeInvite({ token: issued.token });
   assert.equal(consumed.ok, true);

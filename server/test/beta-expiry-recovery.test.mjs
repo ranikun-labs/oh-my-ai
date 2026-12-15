@@ -7,6 +7,8 @@ import { installNumericConditions } from "./beta-numeric-conditions.test.mjs";
 import { createApplicationStore } from "../beta/application-store.mjs";
 import { createInviteStore } from "../beta/invite-store.mjs";
 import { createSignupStore } from "../beta/signup-store.mjs";
+import { createOwnerContext } from "../beta/owner-context.mjs";
+const OWNER = createOwnerContext({ approvalRef: "RPL-464-test-decide" });
 
 const TABLE = "beta-expiry-recovery-test";
 const EMAIL = "expiry-user@example.com";
@@ -27,7 +29,7 @@ function setup(identityFor) {
   const app = () => fake.dump().find((r) => r.item.pk.startsWith("BetaApplication#")).item;
   async function consumed() {
     const sub = await apps.submitApplication({ email: EMAIL, name: "만료 사용자" });
-    await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-expiry" });
+    await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-expiry" });
     const issued = await invites.issueInvite({ email: EMAIL });
     const c = await invites.consumeInvite({ token: issued.token });
     assert.equal(c.ok, true);

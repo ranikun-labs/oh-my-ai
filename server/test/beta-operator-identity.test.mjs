@@ -10,6 +10,7 @@ import { createInviteStore } from "../beta/invite-store.mjs";
 import { createSignupStore } from "../beta/signup-store.mjs";
 import { createOperator, createOwnerContext } from "../beta/operator.mjs";
 import { hashInviteToken } from "../beta/invite-token.mjs";
+const OWNER = createOwnerContext({ approvalRef: "RPL-464-test-decide" });
 
 const TABLE = "beta-operator-identity-test";
 const EMAIL = "operator-identity@example.com";
@@ -48,7 +49,7 @@ function setup(states) {
   const app = () => fake.dump().find((r) => r.item.pk.startsWith("BetaApplication#")).item;
   async function consumedExpired() {
     const sub = await apps.submitApplication({ email: EMAIL, name: "복구 사용자" });
-    await apps.decideApplication({ email: EMAIL, decision: "approved", decisionRef: "RPL-464-op" });
+    await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-op" });
     const issued = await invites.issueInvite({ email: EMAIL });
     const c = await invites.consumeInvite({ token: issued.token });
     assert.equal(c.ok, true);
