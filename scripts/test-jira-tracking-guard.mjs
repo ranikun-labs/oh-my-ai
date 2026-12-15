@@ -1303,6 +1303,65 @@ rpl392Check("implicit push on a branch with no upstream is refused (round 5, fai
   const d = cloudPushIn(dir, "git push -u origin");
   assert.equal(denied(d), true, JSON.stringify(d));
 });
+// RPL-392 review round 6 (MAJOR-01): an implicit push is judged by @{push} only when Git sends exactly that branch.
+// Fixture: a Ranikun origin with an upstream on a keyed branch. The keyed name lets the old code allow the push.
+const upstreamFixture = (dir, branch) => {
+  gitIn(dir, "update-ref", `refs/remotes/origin/${branch}`, "HEAD");
+  gitIn(dir, "config", `branch.${branch}.remote`, "origin");
+  gitIn(dir, "config", `branch.${branch}.merge`, `refs/heads/${branch}`);
+};
+rpl392Check("implicit push under push.default=matching is refused (MAJOR-01 round 6, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  upstreamFixture(dir, "feat/RPL-392-work");
+  gitIn(dir, "config", "push.default", "matching");
+  const d = cloudPushIn(dir, "git push");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("explicit remote with remote.<r>.push refspec is refused for an implicit push (MAJOR-01 round 6, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL, other: RANIKUN_URL });
+  upstreamFixture(dir, "feat/RPL-392-work");
+  gitIn(dir, "config", "remote.other.push", "refs/heads/feat/RPL-392-work:refs/heads/feat/RPL-392-other");
+  const d = cloudPushIn(dir, "git push other");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("plain upstream implicit push stays allowed under the settled rule (MAJOR-01 round 6 regression)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  upstreamFixture(dir, "feat/RPL-392-work");
+  const d = cloudPushIn(dir, "git push");
+  assert.equal(denied(d), false, JSON.stringify(d));
+});
+// RPL-392 review round 6 (D-m01): a tag named like the full tracking ref must not stand in for the missing base.
+// The tip is keyed, so a wrong base would let the push through; the correct answer is a refusal (fail closed).
+rpl392Check("tag named refs/remotes/origin/claude/x is not the tracking base (D-m01 round 6, fail closed)", () => {
+  const dir = newPushRepo("claude/x", { origin: ACME_URL });
+  gitIn(dir, "tag", "refs/remotes/origin/claude/x", "HEAD");
+  commitInRepo(dir, "RPL-392 keyed tip", "k.txt");
+  const d = evaluatePreToolUse({ tool_name: "Bash", tool_input: { command: "git push origin claude/x" }, cwd: dir }, { optedIn: true, cloud: false });
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("exact tracking base with the same keyed tip is allowed (D-m01 round 6 control)", () => {
+  const dir = newPushRepo("claude/x", { origin: ACME_URL });
+  gitIn(dir, "update-ref", "refs/remotes/origin/claude/x", "HEAD");
+  commitInRepo(dir, "RPL-392 keyed tip", "k.txt");
+  const d = evaluatePreToolUse({ tool_name: "Bash", tool_input: { command: "git push origin claude/x" }, cwd: dir }, { optedIn: true, cloud: false });
+  assert.equal(denied(d), false, JSON.stringify(d));
+});
+// RPL-392 review round 6 (D-m02): a full SHA source is resolved to its commit and judged like a branch source.
+const headShaOf = dir => spawnSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+rpl392Check("full SHA source with a keyed new commit is allowed (D-m02 round 6, FAIL->PASS)", () => {
+  const dir = newPushRepo("claude/x", { origin: RANIKUN_URL });
+  gitIn(dir, "update-ref", "refs/remotes/origin/claude/x", "HEAD");
+  commitInRepo(dir, "RPL-392 keyed tip", "k.txt");
+  const d = cloudPushIn(dir, `git push origin ${headShaOf(dir)}:claude/x`);
+  assert.equal(denied(d), false, JSON.stringify(d));
+});
+rpl392Check("full SHA source with a keyless new commit is refused (D-m02 round 6 control)", () => {
+  const dir = newPushRepo("claude/x", { origin: RANIKUN_URL });
+  gitIn(dir, "update-ref", "refs/remotes/origin/claude/x", "HEAD");
+  commitInRepo(dir, "keyless work", "k2.txt");
+  const d = cloudPushIn(dir, `git push origin ${headShaOf(dir)}:claude/x`);
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
 for (const dir of rpl392Dirs) rmSync(dir, { recursive: true, force: true });
 if (rpl392Failures.length) {
   throw new Error(`RPL-392 scope cases:\n  ${rpl392Failures.join("\n  ")}`);
