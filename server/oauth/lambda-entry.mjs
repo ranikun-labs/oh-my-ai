@@ -14,9 +14,12 @@
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { isOriginAllowed } from "../src/request-guard.mjs";
+import { StorageUnavailableError } from "./dynamo-adapter.mjs";
 
 export const PRM_PATH = "/.well-known/oauth-protected-resource";
 export const INTERACTION_PREFIX = "/interaction";
+export const DISCONNECT_CONSUME_PATH = "/disconnect/consume";
+export const DISCONNECT_START_PATH = "/disconnect/start";
 export const STORAGE_UNAVAILABLE = "StorageUnavailable";
 export const RESPONSE_DEADLINE_MS = 9000; // 10초 목표에 1초 여유
 export const MAX_OAUTH_BODY_BYTES = 64 * 1024;
@@ -125,10 +128,12 @@ function decodeBody(event) {
  * @param {string} options.resourceId MCP 리소스 식별자 (MCP URL과 정확히 같다)
  * @param {(ctx: {method: string, path: string, query: string, headers: object, body: Buffer, sourceIp: string}) => Promise<{statusCode: number, headers?: object, body?: string}>} [options.interactionHandler]
  *   로그인·동의 연결점(Identity Bridge, Lane B). 생략하면 503 LoginUnavailable로 닫는다.
+ * @param {(input: {nonce: string, bindingHash: string, clientId: string}) => Promise<object>} [options.disconnectConsume]
+ *   연결 해제 소비(disconnect.mjs createDisconnectService().consume). 생략하면 503으로 닫는다.
  * @param {number} [options.deadlineMs]
  */
 export function createOAuthLambdaHandler(options) {
-  const { service, issuer, resourceId, interactionHandler, deadlineMs = RESPONSE_DEADLINE_MS } = options ?? {};
+  const { service, issuer, resourceId, interactionHandler, disconnectConsume, deadlineMs = RESPONSE_DEADLINE_MS } = options ?? {};
   if (!service || typeof service.callback !== "function") throw new Error("OAuth 서비스 객체가 없다");
   if (typeof issuer !== "string" || issuer === "") throw new Error("issuer가 없다");
   if (typeof resourceId !== "string" || resourceId === "") throw new Error("resourceId가 없다");
@@ -157,6 +162,39 @@ export function createOAuthLambdaHandler(options) {
 
     const bodyBuffer = decodeBody(event);
     if (bodyBuffer.length > MAX_OAUTH_BODY_BYTES) return jsonResult(413, { error: "payload_too_large" });
+
+    if (path === DISCONNECT_START_PATH) {
+      // 시작 측 계약(누가·어떤 입력으로 핸드오프를 만드는지)은 아직 확정되지 않았다. 닫힌 상태로 둔다 (NOT_RUN).
+      return jsonResult(503, { error: "DisconnectUnavailable", error_description: "연결 해제 시작 경로가 아직 연결되지 않았다." });
+    }
+    if (path === DISCONNECT_CONSUME_PATH) {
+      if (method !== "POST") return jsonResult(405, { error: "method_not_allowed" });
+      if (typeof disconnectConsume !== "function") {
+        return jsonResult(503, { error: "DisconnectUnavailable", error_description: "연결 해제 소비가 아직 연결되지 않았다." });
+      }
+      let input;
+      try {
+        input = JSON.parse(bodyBuffer.toString("utf8"));
+      } catch {
+        return jsonResult(400, { error: "invalid_request" });
+      }
+      if (!input || typeof input.nonce !== "string" || typeof input.bindingHash !== "string" || typeof input.clientId !== "string") {
+        return jsonResult(400, { error: "invalid_request" });
+      }
+      try {
+        const r = await withDeadline(
+          Promise.resolve(disconnectConsume({ nonce: input.nonce, bindingHash: input.bindingHash, clientId: input.clientId })),
+          deadlineMs,
+          () => storageUnavailable(),
+        );
+        if (r?.ok !== true) return jsonResult(403, { error: "disconnect_denied" });
+        // 응답은 상태와 해제 식별자만 낸다. nonce·bindingHash·계정 식별자는 넣지 않는다.
+        return jsonResult(200, { status: r.status, disconnectId: r.disconnectId });
+      } catch (err) {
+        if (err instanceof StorageUnavailableError) return storageUnavailable();
+        return jsonResult(500, { error: "server_error" });
+      }
+    }
 
     if (path === INTERACTION_PREFIX || path.startsWith(`${INTERACTION_PREFIX}/`)) {
       if (typeof interactionHandler !== "function") {
