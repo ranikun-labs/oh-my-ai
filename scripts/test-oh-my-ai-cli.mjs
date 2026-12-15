@@ -28,18 +28,19 @@ test("RPL-511 status: 통합 브랜치·병합 방식·정책 파일 경로와 �
   const policy = JSON.parse(fs.readFileSync(policyFile, "utf8"));
   policy.integration_branches = { default: ["develop"] };
   policy.merge_methods = { integration: "squash" };
-  // 1) 작업 트리에만 있는 수정(PR head 가정)은 신뢰 기준 origin/master 가 아니므로 무시된다.
+  git(sb.clone, ["push", "-q", "origin", "HEAD:dev"]);
+  // 1) 작업 트리에만 있는 수정(PR head 가정)은 신뢰 기준 origin/dev 가 아니므로 무시된다.
   fs.writeFileSync(policyFile, JSON.stringify(policy, null, 2));
   let r = cli(sb, ["status", "--json"]);
   assert.equal(r.status, 0, r.stderr);
   let s = JSON.parse(r.stdout);
-  assert.equal(s.branch_policy.trust, "origin/master");
+  assert.equal(s.branch_policy.trust, "origin/dev");
   assert.deepEqual(s.branch_policy.integration.default, ["dev"], "커밋되지 않은 정책 수정은 적용되지 않는다");
   assert.equal(s.branch_policy.merge_method.value, "rebase");
-  // 2) origin/master 에 올라간 정책은 적용된다. squash 는 넓히지 않고 경고 후 rebase 로 처리한다.
+  // 2) origin/dev 에 올라간 정책은 적용된다. squash 는 넓히지 않고 경고 후 rebase 로 처리한다.
   git(sb.clone, ["add", "-A"]);
   git(sb.clone, ["commit", "-q", "-m", "policy: develop 통합 브랜치, squash 시도"]);
-  git(sb.clone, ["push", "-q", "origin", "HEAD:master"]);
+  git(sb.clone, ["push", "-q", "origin", "HEAD:dev"]);
   r = cli(sb, ["status", "--json"]);
   assert.equal(r.status, 0, r.stderr);
   s = JSON.parse(r.stdout);
