@@ -72,7 +72,7 @@ export const FALLBACK_INTEGRATION_BASES = Object.freeze({
   default: Object.freeze(["dev"]),
   repos: Object.freeze({ "ranikun-labs/oh-my-ai": Object.freeze(["master", "dev"]) }),
 });
-// RPL-264 fail-closed: 신뢰 기준(origin/master 의 정책)을 읽지 못하거나 형식이 깨졌을 때 쓰는 기준이다. dev 전환 전의 기준과 같다(oh-my-ai 는 master 만).
+// RPL-264 fail-closed: 신뢰 기준(origin/dev 의 정책)을 읽지 못하거나 형식이 깨졌을 때 쓰는 기준이다. dev 전환 전의 기준과 같다(oh-my-ai 는 master 만).
 export const FAILSAFE_INTEGRATION_BASES = Object.freeze({
   default: Object.freeze(["dev"]),
   repos: Object.freeze({ "ranikun-labs/oh-my-ai": Object.freeze(["master"]) }),
@@ -95,6 +95,8 @@ const BRANCH_NAME_RE = /^[A-Za-z0-9._\/-]+$/;
 const REPO_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 // 신뢰 기준 브랜치: 정책 파일은 이 브랜치의 버전을 기준으로 읽는다(PR head 의 수정본을 쓰지 않는다).
 export const BASE_REF = "origin/dev";
+// RPL-366 M01 후속: 조회는 완전한 이름으로 한다. 축약 이름(origin/dev)은 동명 태그가 있으면 태그가 먼저 잡힌다.
+export const BASE_REF_FULL = "refs/remotes/origin/dev";
 
 // integration_branches 형식: { "default": ["dev"], "repos": { "owner/repo": ["master"] } }. 실패하면 { error }.
 function parseIntegrationBranches(value) {
@@ -150,7 +152,7 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
       const dir = path.dirname(policyPath);
       const top = execFileSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
       const rel = path.relative(top, policyPath).split(path.sep).join("/");
-      text = execFileSync("git", ["-C", top, "show", `${BASE_REF}:${rel}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS });
+      text = execFileSync("git", ["-C", top, "show", `${BASE_REF_FULL}:${rel}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS });
     } else {
       text = fs.readFileSync(policyPath, "utf8");
     }
@@ -750,7 +752,7 @@ export function ownerReferencesSummary(r) {
 export function externalChangedPaths(cwd, base, head) {
   if (typeof base !== "string" || !BRANCH_NAME_RE.test(base) || !SHA_RE.test(head ?? "")) return null;
   try {
-    const mb = execFileSync("git", ["merge-base", `origin/${base}`, head], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
+    const mb = execFileSync("git", ["merge-base", `refs/remotes/origin/${base}`, head], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
     return changedPathsBetween(cwd, mb, head);
   } catch {
     return null;

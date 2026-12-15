@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // RPL-264 (#428 이어서): dev 통합 브랜치 판정을 한 정책 소스로 맞추는 테스트.
-// - 통합 브랜치 목록: 신뢰 기준(origin/master) 정책의 integration_branches. 읽기 실패 시 master 만(fail-closed).
+// - 통합 브랜치 목록: 신뢰 기준(origin/dev) 정책의 integration_branches. 읽기 실패 시 master 만(fail-closed).
 // - main(승격)은 어떤 설정으로도 통합 브랜치가 아니다.
 // 네트워크·실제 원격·실제 git 원격에 닿지 않는다. 정책은 테스트용 임시 파일 또는 작업 트리 파일(trust=file)만 읽는다.
 import assert from "node:assert/strict";

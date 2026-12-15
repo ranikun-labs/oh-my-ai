@@ -1833,6 +1833,45 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   n++; console.log("ok - RPL-511 #417 (d): 훅·검증·pr-finish 기본 경로는 같은 활성 정책(신뢰 기준)을 쓴다");
 }
 
+// ---- 17. RPL-366 M01 후속 (외부 검수 MAJOR-01): 신뢰 ref 는 완전한 이름(refs/remotes/origin/dev)으로 고정한다 ----
+// git 의 축약 ref 규칙은 refs/tags/origin/dev 를 refs/remotes/origin/dev 보다 먼저 고른다. 동명 태그의 정책·병합 기준이 읽히면 안 된다.
+{
+  const repo = mkdtempSync(join(stateHome, "fullref-"));
+  const g = (args, opts = {}) => execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...opts }).trim();
+  g(["init", "-q", "-b", "master"]);
+  const policyAbs = join(repo, "config", "review-policy.json");
+  mkdirSync(join(repo, "config"), { recursive: true });
+  // 1) 신뢰 정책(refs/remotes/origin/dev): 통합 브랜치 dev
+  writeFileSync(policyAbs, JSON.stringify({ integration_branches: { default: ["dev"] } }, null, 2));
+  g(["add", "-A"]);
+  g(["commit", "-q", "-m", "trusted policy"]);
+  const trustedSha = g(["rev-parse", "HEAD"]);
+  g(["update-ref", "refs/remotes/origin/dev", trustedSha]);
+  // 2) 동명 태그 origin/dev: 다른 정책(tagged)을 담은 커밋
+  writeFileSync(policyAbs, JSON.stringify({ integration_branches: { default: ["tagged"] } }, null, 2));
+  g(["add", "-A"]);
+  g(["commit", "-q", "-m", "tag policy"]);
+  g(["tag", "origin/dev", "HEAD"]);
+  // 3) 작업 트리는 PR head 수정본(uncommitted)을 가정한다
+  g(["reset", "-q", "--hard", trustedSha]);
+  writeFileSync(policyAbs, JSON.stringify({ integration_branches: { default: ["pr-edit"] } }, null, 2));
+  const trusted = RR.loadBranchPolicy(policyAbs, { trust: "base-ref" });
+  assert.equal(trusted.trust, "origin/dev", "사용자에게 보이는 신뢰 기준 이름은 그대로 origin/dev 다");
+  assert.deepEqual(trusted.integration.default, ["dev"], "신뢰 정책은 동명 태그(tagged)도 작업 트리(pr-edit)도 아닌 refs/remotes/origin/dev 의 dev 여야 한다");
+  assert.deepEqual(trusted.warnings, []);
+  // 4) merge-base 도 같은 축약 규칙을 쓰면 안 된다. 태그 origin/dev 를 무관한 커밋(orphan)으로 바꾸면 축약 ref 는 판정을 깨뜨린다.
+  g(["checkout", "-q", "--", "config/review-policy.json"]);
+  writeFileSync(join(repo, "a.txt"), "x\n");
+  g(["add", "-A"]);
+  g(["commit", "-q", "-m", "feature"]);
+  const head = g(["rev-parse", "HEAD"]);
+  const emptyTree = g(["mktree"], { input: "" });
+  const orphan = g(["commit-tree", emptyTree, "-m", "orphan"]);
+  g(["tag", "-f", "origin/dev", orphan]);
+  assert.deepEqual(RR.externalChangedPaths(repo, "dev", head), ["a.txt"], "merge-base 는 refs/remotes/origin/dev 기준이어야 한다(동명 태그 무시)");
+  n++; console.log("ok - RPL-366 M01 후속: 신뢰 정책·merge-base 는 refs/remotes/origin/dev 를 읽고 동명 태그 origin/dev 를 무시한다");
+}
+
 rmSync(stateHome, { recursive: true, force: true });
 assert.equal(existsSync(stateHome), false);
 console.log(`test-review-receipt: ok (${n} tests)`);
