@@ -99,7 +99,7 @@ describe("연결 해제 소비(서비스): completed는 Family 폐기 증명과 
     assert.equal(r.status, "completed");
     assert.equal(typeof r.disconnectId, "string");
     assert.ok(fam.revoked.has("g-1"));
-    assert.deepEqual(consent.calls[0], { accountId: ACCOUNT, clientId: CLIENT, disconnectedAt: 1000 });
+    assert.deepEqual(consent.calls[0], { accountId: ACCOUNT, clientId: CLIENT, disconnectedAt: 1000, disconnectId: r.disconnectId });
   });
 
   test("열거 증명이 없으면(운영 열거기 부재, P3) incomplete이고 아무 grant도 폐기하지 않는다", async () => {
@@ -438,20 +438,20 @@ describe("발급 백링크 원자 조건: 해제 경쟁·동시 발급·재동�
   test("해제 전에 발급된 grant는 목록에 있어 폐기 대상이 된다", async () => {
     const { ddb, store, link } = await setupRace();
     await link({ accountId: ACC, clientId: CLI, grantId: "test-only-g-before" });
-    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: nowv() });
+    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: nowv() });
     assert.ok((await grantsOf(ddb)).includes("test-only-g-before"));
   });
 
   test("해제 마커가 동의보다 뒤면 발급이 거부되고 목록에 남지 않는다(해제 경쟁)", async () => {
     const { ddb, store, link } = await setupRace();
-    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: nowv() });
+    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: nowv() });
     await assert.rejects(link({ accountId: ACC, clientId: CLI, grantId: "test-only-g-late" }), /연결할 수 없다/);
     assert.equal((await grantsOf(ddb)).includes("test-only-g-late"), false);
   });
 
   test("재동의(해제 뒤 새 동의) 뒤에는 발급이 다시 허용된다", async () => {
     const { store, link } = await setupRace();
-    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectedAt: nowv() });
+    await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: nowv() });
     await store.record({ accountId: ACC, clientId: CLI, resource: RES, scope: "mcp:read", consentedAt: nowv() + 30, consentRef: "ref-race-2" });
     await link({ accountId: ACC, clientId: CLI, grantId: "test-only-g-new-family" });
   });
@@ -467,5 +467,44 @@ describe("발급 백링크 원자 조건: 해제 경쟁·동시 발급·재동�
     const ddb = createFakeDynamo({ schemas: { [T]: Object.freeze(["pk"]) } });
     const link = createGrantBacklink({ client: ddb.client, commands: fakeDynamoCommands, tableName: T, now: nowv });
     await assert.rejects(link({ accountId: ACC, clientId: CLI, grantId: "test-only-g-none" }), /연결할 수 없다/);
+  });
+});
+
+describe("라운드 6 · 매핑 확정 뒤에만 마커를 쓰고, 부분 실패는 success로 보이지 않는다", () => {
+  test("매핑 성공 → 마커 실패: incomplete이고 매핑 레코드에 같은 disconnectId가 남는다", async () => {
+    const client = memoryClient(); const clock = { t: 1000 }; const fam = fakeFamily();
+    fam.add(ACCOUNT, CLIENT, "g-1", 100);
+    const r = await service({ client, consent: fakeConsent({ markerOk: false }), familyRevoke: fam.familyRevoke, clock }).consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY });
+    assert.equal(r.status, "incomplete");
+    assert.equal(fam.revokeCalls.length, 0);
+    const rec = [...client.items.values()].find((v) => v.disconnectId === r.disconnectId);
+    assert.ok(rec, "매핑이 확정돼 있다");
+    assert.equal(rec.status, "incomplete");
+  });
+
+  test("마커 성공 → 응답 유실(폐기 전 중단): 재시도는 같은 disconnectId·:d·disconnectId로 마커를 다시 쓰고 completed다", async () => {
+    const client = memoryClient(); const clock = { t: 1000 }; const consent = fakeConsent();
+    const fam = fakeFamily({ failRevokeIds: new Set(["g-1"]) });
+    fam.add(ACCOUNT, CLIENT, "g-1", 100);
+    const svc = service({ client, consent, familyRevoke: fam.familyRevoke, clock });
+    const lost = await svc.consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY }); // 호출자는 이 응답을 받지 못했다고 둔다
+    assert.equal(lost.status, "incomplete");
+    assert.equal(consent.calls.length, 1);
+    fam.failRevokeIds.clear();
+    clock.t = 2000;
+    const retry = await svc.consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY });
+    assert.equal(retry.status, "completed");
+    assert.equal(retry.disconnectId, lost.disconnectId);
+    assert.equal(consent.calls.length, 2);
+    assert.deepEqual(consent.calls[1], consent.calls[0], "마커 인자(:d, disconnectId)는 첫 시도와 같다");
+  });
+
+  test("매핑을 읽거나 확정하지 못하면 마커를 쓰지 않고 던진다(success 불가)", async () => {
+    const client = memoryClient();
+    client.send = async () => { throw new Error("network"); };
+    const consent = fakeConsent();
+    const svc = service({ client, consent, familyRevoke: fakeFamily().familyRevoke, clock: { t: 1000 } });
+    await assert.rejects(() => svc.consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY }), StorageUnavailableError);
+    assert.equal(consent.calls.length, 0);
   });
 });

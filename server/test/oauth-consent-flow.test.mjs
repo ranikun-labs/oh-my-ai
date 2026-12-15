@@ -195,7 +195,7 @@ describe("동의 단계: 로그인 + 유효한 기존 동의가 있어야만 cod
   test("폐기(연결 해제) 뒤 재연결 전에는 재동의다. 새 동의 뒤에는 code가 나온다", async () => {
     const { ddb, handler, consentStore } = await setup();
     await recordIdentityConsent(consentStore, { consentedAt: now() - 60 });
-    await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectedAt: now() });
+    await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectId: "dx-test", disconnectedAt: now() });
     const c = client(handler);
     const uid = await reachConsent(c, "s-disc-1");
     assert.equal((await finishConsent(c, uid)).code, null, "해제 뒤 옛 동의로는 code가 없다");
