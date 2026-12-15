@@ -788,13 +788,25 @@ function parsePushDestination(where, branch) {
 }
 // Explicit remote and refspec win. An implicit push (no refspec) takes its destination from @{push}. Without a remote on the
 // command line, the remote comes from @{push} too. Anything still unknown makes the target unresolved.
+// RPL-392 (review MAJOR-01, round 6): @{push} names one branch, so it answers an implicit push only when Git sends exactly that
+// branch. push.default must be simple, current or upstream (unset = simple). push.default=matching sends every matching branch.
+// A remote.<r>.push refspec rewrites the destination. The @{push} remote must be the remote the push goes to (an explicit
+// `git push other` never takes the destination of origin). Any mismatch fails closed.
+const IMPLICIT_PUSH_DEFAULTS = new Set(["simple", "current", "upstream"]);
+function implicitPushSettled(where, remote, atPush) {
+  if (!atPush || remote === null || atPush.remote !== remote) return false;
+  const mode = gitQuery(["config", "--get", "push.default"], where) ?? "simple";
+  if (!IMPLICIT_PUSH_DEFAULTS.has(mode)) return false;
+  return gitQuery(["config", "--get-all", `remote.${remote}.push`], where) === null;
+}
 function resolvePushTarget(where, target, headBranch) {
   const branch = headBranch && headBranch !== HEAD_REF ? headBranch : null;
   const atPush = target.implicit || target.remote === null ? parsePushDestination(where, branch) : null;
   const remote = target.remote ?? atPush?.remote ?? null;
   if (target.implicit) {
-    const dst = atPush?.dst ?? null;
-    return { pushRemote: remote, pushDst: dst, implicitUnresolved: remote === null || dst === null };
+    const settled = implicitPushSettled(where, remote, atPush);
+    const dst = settled ? atPush.dst : null;
+    return { pushRemote: remote, pushDst: dst, implicitUnresolved: !settled || dst === null };
   }
   return { pushRemote: remote, pushDst: null, implicitUnresolved: remote === null };
 }
@@ -944,6 +956,9 @@ function pushPairs(ctx, target) {
 function resolveSrcSha(where, src) {
   if (!src) return null;
   if (src === HEAD_REF) return gitQuery(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], where);
+  // RPL-392 (review D-m02, round 6): a full object name (SHA-1 or SHA-256) is the commit itself. A short name is not resolved here
+  // (it falls through to the branch/tag lookup and is refused unless one of them names it).
+  if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu.test(src)) return gitQuery(["rev-parse", "--verify", "--quiet", `${src}^{commit}`], where);
   if (src.startsWith("refs/")) return gitQuery(["rev-parse", "--verify", "--quiet", `${src}^{commit}`], where);
   const heads = gitQuery(["show-ref", "--verify", "--hash", `refs/heads/${src}`], where);
   const tags = gitQuery(["show-ref", "--verify", "--hash", `refs/tags/${src}`], where);
