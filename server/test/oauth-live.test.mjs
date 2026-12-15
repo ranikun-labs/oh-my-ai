@@ -443,6 +443,34 @@ describe("/revoke (RFC 7009): 토큰 폐기와 grant 폐기", () => {
     assert.equal(next.body.error, "invalid_grant");
   });
 
+  test("회전 뒤 이전(소비된) RT를 /revoke로 보내면 재사용 탐지 증거가 남아 grant가 폐기되고 새 RT도 거부된다", async () => {
+    const ddb = createFakeDynamo();
+    const service = await buildService(ddb);
+    ddb.rawPut(STATUS, { accountId: ACCOUNT, accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
+    const entry = createOAuthLambdaHandler({ service, issuer: ISSUER, resourceId: RESOURCE });
+    const t = await mintAndExchange(service, entry);
+    const rotated = await postForm(entry, "/token", { grant_type: "refresh_token", refresh_token: t.refreshToken, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.ok(rotated.body.refresh_token, "회전으로 RT2가 나온다");
+    // 이전 RT(소비됨)를 폐기 요청으로 보낸다. 응답은 200이어야 하고 소비 레코드는 남아야 한다.
+    const rv = await postForm(entry, "/revoke", { token: t.refreshToken, token_type_hint: "refresh_token", client_id: CLIENT_ID });
+    assert.equal(rv.status, 200);
+    // 이전 RT를 다시 쓰면 재사용 탐지로 grant가 폐기되고, RT2도 거부된다.
+    const reuse = await postForm(entry, "/token", { grant_type: "refresh_token", refresh_token: t.refreshToken, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.equal(reuse.body.error, "invalid_grant");
+    const next = await postForm(entry, "/token", { grant_type: "refresh_token", refresh_token: rotated.body.refresh_token, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.equal(next.body.error, "invalid_grant", "재사용 탐지 뒤 grant가 살아 있으면 안 된다");
+  });
+
+  test("/revoke의 대소문자·끝 슬래시 변형도 같은 범위로 판정한다(과다 폐기 방지)", async () => {
+    const { isRevocationPath } = await import("../oauth/handler.mjs");
+    assert.equal(isRevocationPath("/revoke"), true);
+    assert.equal(isRevocationPath("/revoke/"), true);
+    assert.equal(isRevocationPath("/REVOKE?x=1"), true);
+    assert.equal(isRevocationPath("/%72evoke"), true);
+    assert.equal(isRevocationPath("/token"), false);
+    assert.equal(isRevocationPath("/revoked"), false);
+  });
+
   test("알 수 없는 토큰의 폐기 요청도 200이다(RFC 7009)", async () => {
     const ddb = createFakeDynamo();
     const service = await buildService(ddb);

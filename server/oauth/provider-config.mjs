@@ -172,7 +172,17 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
       introspection: { enabled: false },
       userinfo: { enabled: false },
       // RFC 7009 폐기. oidc-provider가 토큰을 destroy하고 grant를 revoke한다(dynamo-adapter의 revokeGrantRecord·RevokeRetry 계약).
-      revocation: { enabled: true },
+      revocation: {
+        enabled: true,
+        // 이미 소비된 RT(회전 뒤 이전 RT)는 폐기 요청을 무시한다(§4.5 소비 레코드 90일 보존).
+        // 폐기하면 재사용 탐지 증거(소비 레코드)가 지워지고 grant가 살아남는다. 200은 그대로 돌려준다(RFC 7009 무응답 규칙).
+        // clientId 검사는 라이브러리 기본과 같다. 이 클라이언트는 인증 방식 none이므로 불일치는 거부다.
+        allowedPolicy: async (ctx, client, token) => {
+          if (token.clientId !== client.clientId) return false;
+          if (token.kind === "RefreshToken" && token.consumed) return false;
+          return true;
+        },
+      },
       rpInitiatedLogout: { enabled: false },
       resourceIndicators: {
         enabled: true,
