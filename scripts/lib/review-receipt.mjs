@@ -336,19 +336,22 @@ export function loadPrivateReviewGrades(env = process.env) {
 export function resolveModelAlias(privatePolicy, policyProvider, model) {
   const models = Array.isArray(privatePolicy?.models) ? privatePolicy.models.filter((m) => m && typeof m === "object" && typeof m.id === "string" && m.provider === policyProvider) : [];
   const name = typeof model === "string" ? model : "";
-  const lower = name.toLowerCase();
   // 정식 ID 와 글자까지 같으면 exact 다(STRICT 등급은 이것만 인정한다).
   const exact = models.find((m) => m.id === name);
   if (exact) return { status: "exact", id: exact.id, blocked: exact.enabled !== true, candidates: [exact.id] };
-  // 후보 수집 (RPL-511 MAJOR-1·2): 대소문자 무시 정식 ID, 구분자로 나눈 한 토큰 별칭(계열 포함), 정식 ID 뒤에 구분자로 덧붙은 변형(예: 날짜 접미사).
+  // RPL-511 MAJOR-01: 비교용 키는 앞뒤 공백을 자르고, 공백·_ . : / - 를 모두 - 하나로 접어 대소문자를 무시한다.
+  // 그래야 " FX-HAIKU-9"·"fx haiku 9"·"FX_HAIKU_9" 가 비활성 정식 ID 의 변형으로 잡혀 차단된다(unmatched 로 빠지지 않는다).
+  const key = name.trim().toLowerCase().replace(/[\s_.:/-]+/g, "-");
+  // 후보 수집 (RPL-511 MAJOR-1·2): 정규화 키가 같은 정식 ID, 구분자로 나눈 한 토큰 별칭(계열 포함), 정식 ID 뒤에 구분자로 덧붙은 변형(예: 날짜 접미사).
   const hits = new Map();
   const weak = new Set();
   for (const m of models) {
-    const id = m.id.toLowerCase();
-    const family = String(m.family ?? "").toLowerCase();
-    if (id === lower) { hits.set(m.id, m); continue; }
-    if (/^[a-z0-9]+$/.test(lower) && (family === lower || id.split(/[\s\-_.:/]+/).includes(lower))) { hits.set(m.id, m); continue; }
-    if (lower.length > id.length && lower.startsWith(id) && /[\s\-_.:/]/.test(lower.charAt(id.length))) { hits.set(m.id, m); weak.add(m.id); }
+    const id = m.id.trim().toLowerCase().replace(/[\s_.:/-]+/g, "-");
+    const family = String(m.family ?? "").trim().toLowerCase().replace(/[\s_.:/-]+/g, "-");
+    if (key === "") break;
+    if (id === key) { hits.set(m.id, m); continue; }
+    if (/^[a-z0-9]+$/.test(key) && (family === key || id.split("-").includes(key))) { hits.set(m.id, m); continue; }
+    if (key.length > id.length && key.startsWith(`${id}-`)) { hits.set(m.id, m); weak.add(m.id); }
   }
   if (hits.size === 0) return { status: "unmatched", id: null, blocked: false, candidates: [] };
   const ids = [...hits.keys()];
@@ -457,6 +460,10 @@ export function receiptShapeProblem(r) {
   if (typeof r.reviewer_model !== "string" || r.reviewer_model === "") return "reviewer_model 누락";
   // RPL-511: 요청 원문(별칭 포함)은 있으면 문자열이어야 한다. 판정은 reviewer_model 로 한다.
   if (r.reviewer_model_requested !== undefined && (typeof r.reviewer_model_requested !== "string" || r.reviewer_model_requested === "")) return "reviewer_model_requested 형식 오류";
+  // RPL-511 MAJOR-01: 모델 이름의 앞뒤 공백·제어 문자는 판정에 쓰지 않고 형식 오류로 거부한다(fail-closed).
+  for (const v of [r.reviewer_model, r.reviewer_model_requested]) {
+    if (typeof v === "string" && (/^\s|\s$/.test(v) || /[\u0000-\u001f\u007f]/.test(v))) return "검수 모델 이름에 앞뒤 공백이나 제어 문자가 있습니다";
+  }
   if (typeof r.reviewer_effort !== "string" || r.reviewer_effort === "") return "reviewer_effort 누락";
   // RPL-460: 강도 증거 필드는 셋이 함께 있거나 셋 다 없어야 한다(옛 영수증은 셋 다 없음).
   if (EFFORT_EVIDENCE_KEYS.some((k) => r[k] !== undefined)) {
@@ -762,6 +769,9 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
     if (tp) return fail(RECEIPT_REASON.rejected, `기준 외부 검수 ${tp}`);
     if (!ownerReferencesSummary(base)) return fail(RECEIPT_REASON.rejected, "기준 외부 검수의 Owner 확인이 구조화 요약 해시를 가리키지 않습니다");
   }
+  // RPL-511 MAJOR-03: 기준 full 이 STRICT 등급에서 별칭으로 정규화됐으면 Delta 도 인정하지 않는다(현재 영수증과 같은 기준).
+  const baseStrict = strictAliasProblem(base, opts);
+  if (baseStrict) return fail(RECEIPT_REASON.rejected, `기준 full 검수 기록: ${baseStrict}`);
   const cover = base.reviewer_provider === EXTERNAL_PROVIDER
     ? externalCover(base, base.grade, opts, policy)
     : reviewerCovers(
@@ -904,6 +914,17 @@ export function externalEligibilityForPr({ repo, pr, sha, base, grade, reviewKin
 // privatePolicy: 검증된 활성 비공개 정책(review_grades 있음)이면 그 허용 목록으로 판정한다. null이면 legacy(DEC-077) 판정.
 // ctx: buildCheckContext 결과(PR full 이력과 delta 의 변경 파일). 없으면 영수증 자신만 이력으로 본다.
 // opts.skipReviewerPolicy: true 이면 검수자 등급 판정만 생략한다(서버 측 검증). 나머지 규칙은 모두 그대로 적용한다.
+// RPL-511 MAJOR-03: STRICT 등급(high·gate·expert)의 별칭 정규화 영수증은 인정하지 않는다. 외부 검수·ADVISORY 는 대상이 아니다.
+// 현재 영수증과 Delta 의 기준 full 영수증 모두에 같은 기준을 쓴다. 문제가 없으면 null.
+export function strictAliasProblem(receipt, opts = {}) {
+  if (receipt.reviewer_provider === EXTERNAL_PROVIDER) return null;
+  if (evidenceModeFor(opts.branchPolicy ?? null, receipt.grade) === "ADVISORY") return null;
+  const normalized = receipt.reviewer_model_resolution === "ALIAS"
+    || (receipt.reviewer_model_requested !== undefined && receipt.reviewer_model_requested !== receipt.reviewer_model);
+  if (!normalized) return null;
+  return `${receipt.grade} 등급(STRICT) 영수증의 검수 모델이 별칭으로 정규화되어 있어 인정하지 않습니다(요청 ${receipt.reviewer_model_requested} → 기록 ${receipt.reviewer_model}). 정식 모델 ID로 다시 기록하세요`;
+}
+
 export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx = null, opts = {}) {
   const fail = (reason, message) => ({ ok: false, reason, message });
   const shape = receiptShapeProblem(receipt);
@@ -925,11 +946,9 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   if (receipt.review_kind !== "delta" && ctx && ctx.tailMatches === false) {
     return fail(RECEIPT_REASON.invalid, "검수 기록이 이 PR 이력의 마지막 full 항목과 다릅니다(기록 순서 불일치 또는 이력 누락). 다시 기록하세요");
   }
-  // RPL-511 MAJOR-3: STRICT 등급은 별칭으로 정규화된 영수증(ALIAS 또는 요청명과 기록명이 다름)을 인정하지 않는다.
-  if (receipt.reviewer_provider !== EXTERNAL_PROVIDER && evidenceModeFor(opts.branchPolicy ?? null, receipt.grade) !== "ADVISORY") {
-    const normalized = receipt.reviewer_model_resolution === "ALIAS" || (receipt.reviewer_model_requested !== undefined && receipt.reviewer_model_requested !== receipt.reviewer_model);
-    if (normalized) return fail(RECEIPT_REASON.rejected, `${receipt.grade} 등급(STRICT) 영수증의 검수 모델이 별칭으로 정규화되어 있어 인정하지 않습니다(요청 ${receipt.reviewer_model_requested} → 기록 ${receipt.reviewer_model}). 정식 모델 ID로 다시 기록하세요`);
-  }
+  // RPL-511 MAJOR-3: STRICT 등급의 별칭 정규화 영수증 거부(현재 영수증·Delta 기준 full 공통 판정).
+  const strictProblem = strictAliasProblem(receipt, opts);
+  if (strictProblem) return fail(RECEIPT_REASON.rejected, strictProblem);
   if (receipt.verdict !== REQUIRED_VERDICT) {
     return fail(RECEIPT_REASON.rejected, `검수 판정이 ${REQUIRED_VERDICT}가 아닙니다: ${receipt.verdict}`);
   }

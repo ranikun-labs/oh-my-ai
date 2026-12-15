@@ -6,13 +6,17 @@
 // 각 반례는 수정 전 ok=true 였고, 수정 후 ok=false 여야 한다(FAIL→PASS). 정상 대조군은 정식 ID 정확 일치를 통과시킨다.
 // 네트워크·실제 정책을 쓰지 않는다. 모델 이름과 키는 모두 가짜이며 임시 디렉터리에만 쓴다.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as RR from "./lib/review-receipt.mjs";
+import { runRecord } from "./review-receipt.mjs";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const REPO_SLUG = "ranikun-labs/oh-my-ai";
+const REPO = REPO_SLUG;
 const T = mkdtempSync(join(tmpdir(), "rpl511-alias-"));
 const eff = { low: true, medium: true, high: true, xhigh: false, max: false };
 const m = (id, family, enabled = true) => ({ provider: "anthropic", family, version: "1", id, enabled, efforts: eff, modes: { standard: true, fast: false } });
@@ -86,6 +90,36 @@ check("MAJOR-3 high 등급에서 대소문자 변형 FX-OPUS-5 는 기록 단계
 check("대조군 정식 ID fx-opus-5 는 standard(medium 강도)에서 통과한다", () => {
   const v = verdict("C", { reviewer_model: "fx-opus-5", reviewer_effort: "medium", reviewer_effort_requested: "medium", reviewer_effort_effective: "medium" });
   assert.equal(v.ok, true, v.message);
+});
+
+// MAJOR-01: 앞뒤 공백이 섞인 비활성 모델 이름은 unmatched 로 빠져 ADVISORY 를 통과하면 안 된다.
+check("MAJOR-01 앞뒤 공백이 섞인 비활성 모델(' FX-HAIKU-9')은 차단한다(수정 전 unmatched 통과)", () => {
+  const a = RR.resolveModelAlias(pol, "anthropic", " FX-HAIKU-9");
+  assert.equal(a.blocked, true, JSON.stringify(a));
+  assert.equal(verdict("Q", { reviewer_model: " FX-HAIKU-9" }).ok, false);
+});
+
+// MAJOR-03 E2E: 실제 runRecord 로 별칭 정규화된 STRICT(gate) 기준 full 을 만든 뒤 Delta 를 검증한다.
+// 수정 전에는 기준 full 의 정규화를 보지 않아 Delta 가 통과했다(FAIL→PASS).
+check("MAJOR-03 E2E: 별칭 정규화된 gate 기준 full 위의 Delta 는 거부한다(수정 전 통과)", () => {
+  rmSync(root, { recursive: true, force: true });
+  const repoDir = mkdtempSync(join(T, "delta-"));
+  const git = (...args) => execFileSync("git", ["-C", repoDir, "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git("init", "-q");
+  const commit = (rel, text) => { mkdirSync(join(repoDir, rel, ".."), { recursive: true }); writeFileSync(join(repoDir, rel), text); git("add", "-A"); git("commit", "-q", "-m", rel); return git("rev-parse", "HEAD"); };
+  const A = commit("docs/a.md", "a\n");
+  const B = commit("docs/b.md", "b\n");
+  const common = { repo: REPO_SLUG, pr: 7, verdict: "MERGE_READY", reviewer_provider: "claude", reviewer_effort: "high", reviewer_effort_effective: "high",
+    effort_evidence: "runtime_observed", round: 1, findings: { blocker: 0, major: 0, minor: 0 }, writer_id: "writer-b" };
+  runRecord({ ...common, sha: A, grade: "gate", reviewer_model: "opus", reviewer_id: "reviewer-a", review_kind: "full" }, { env });
+  const hist = RR.loadPrHistory(root, REPO_SLUG, 7);
+  assert.equal(hist.length, 1, "기준 full 이 기록되어야 한다");
+  assert.equal(hist[0].reviewer_model_resolution, "ALIAS", "기준 full 은 별칭 정규화 영수증이어야 한다");
+  runRecord({ ...common, sha: B, grade: "gate", reviewer_model: "fx-opus-5", reviewer_id: "reviewer-d", review_kind: "delta", base_sha: A, delta_grade: "low" }, { env });
+  const v = RR.verifyReviewReceipt({ repo: REPO_SLUG, pr: 7, sha: B, env, root, cwd: repoDir, base: "dev", branchPolicy: bp });
+  assert.equal(v.ok, false, `별칭 정규화 기준 full 위의 Delta 는 거부해야 한다: ${v.message}`);
+  assert.match(v.message, /기준 full|별칭|STRICT/);
 });
 
 rmSync(T, { recursive: true, force: true });
