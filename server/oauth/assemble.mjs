@@ -27,7 +27,27 @@ import { createConsentHandler } from "./consent-flow.mjs";
 // 연결 해제 기능 스위치. "true"일 때만 /disconnect/start·/disconnect/consume을 연다. 기본은 꺼짐(P1–P4 활성화 차단).
 export const OAUTH_DISCONNECT_ENV_NAME = "OAUTH_DISCONNECT_ENABLED";
 
-export const OAUTH_OPTIONAL_ENV_NAMES = Object.freeze({ consentPath: "OAUTH_CONSENT_PATH", reconsentUrl: "OAUTH_RECONSENT_URL" });
+// 해제 전용 선택 설정. 연결 해제 시작은 이 값이 없으면 503이다(fail-closed).
+//   OAUTH_DISCONNECT_RETURN_URL: FE 복귀 주소(https, query·fragment 없음). 303 Location의 기반이다. 요청값은 쓰지 않는다.
+//   OAUTH_ORIGIN: OAuth 호스트 origin(https://host, 경로 없음). POST /disconnect/consume은 Origin이 이 값과 같을 때만 허용한다.
+export const OAUTH_OPTIONAL_ENV_NAMES = Object.freeze({
+  consentPath: "OAUTH_CONSENT_PATH",
+  reconsentUrl: "OAUTH_RECONSENT_URL",
+  disconnectReturnUrl: "OAUTH_DISCONNECT_RETURN_URL",
+  origin: "OAUTH_ORIGIN",
+});
+
+const plainHttpsUrl = (raw) => {
+  const u = httpsUrl(raw);
+  if (u === null) return null;
+  const parsed = new URL(u);
+  return parsed.search === "" && parsed.hash === "" && !u.includes("#") ? u : null;
+};
+const httpsOrigin = (raw) => {
+  const u = httpsUrl(raw);
+  if (u === null) return null;
+  return new URL(u).origin === u.replace(/\/$/, "") ? u.replace(/\/$/, "") : null;
+};
 
 const pathOrNull = (raw) => (typeof raw === "string" && raw.startsWith("/") && raw.length > 1 && !raw.endsWith("/") && !/[?#]|\.\./.test(raw) ? raw : null);
 
@@ -77,7 +97,9 @@ export function readOAuthEnv(env) {
   }
   const consentPath = pathOrNull(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.consentPath));
   const reconsentUrl = httpsUrl(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl));
-  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, consentPath, reconsentUrl };
+  const disconnectReturnUrl = plainHttpsUrl(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.disconnectReturnUrl));
+  const origin = httpsOrigin(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.origin));
+  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, consentPath, reconsentUrl, disconnectReturnUrl, origin };
 }
 
 function unavailableHandler() {
@@ -155,7 +177,7 @@ export async function assembleOAuthLambda(env, deps) {
     let disconnectStart;
     let disconnectConsume;
     if (disconnectEnabled) {
-      disconnectStart = createDisconnectStart({ clientId: cfg.clientId, client, commands, tableName: cfg.tokenTable, now });
+      disconnectStart = createDisconnectStart({ clientId: cfg.clientId, client, commands, tableName: cfg.tokenTable, now, returnUrl: cfg.disconnectReturnUrl ?? undefined });
       if (deps.disconnectHandoff) {
         const service = createDisconnectService({
           consent: consentStore, familyRevoke, store: { client, commands, tableName: cfg.tokenTable }, now,
@@ -193,7 +215,7 @@ export async function assembleOAuthLambda(env, deps) {
       return { statusCode: 503, headers: { "content-type": "application/json", "cache-control": "no-store" }, body: JSON.stringify({ error: "LoginUnavailable", error_description: "로그인·동의 연결이 아직 없다." }) };
     });
     const handler = createOAuthLambdaHandler({
-      service, issuer: cfg.issuer, resourceId: cfg.resourceId, interactionHandler, disconnectStart, disconnectConsume,
+      service, issuer: cfg.issuer, resourceId: cfg.resourceId, interactionHandler, disconnectStart, disconnectConsume, disconnectOrigin: cfg.origin ?? undefined,
       interactionPrefix: cfg.consentPath ?? "/interaction",
     });
     return { handler, service, consentStore };

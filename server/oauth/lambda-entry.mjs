@@ -14,6 +14,7 @@
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { isOriginAllowed } from "../src/request-guard.mjs";
+import { disconnectPageResponse } from "./disconnect-page.mjs";
 import { StorageUnavailableError } from "./dynamo-adapter.mjs";
 
 export const PRM_PATH = "/.well-known/oauth-protected-resource";
@@ -132,10 +133,11 @@ function decodeBody(event) {
  *   해제 시작(disconnect-flow.mjs). 생략하면 503이다.
  * @param {(input: {method: string, body: string, headers: object}) => Promise<object>} [options.disconnectConsume]
  *   해제 소비(disconnect-flow.mjs). 생략하면 503이다.
+ * @param {string} [options.disconnectOrigin] OAuth 호스트 origin(OAUTH_ORIGIN). POST /disconnect/consume은 Origin이 이 값과 정확히 같을 때만 허용한다.
  * @param {number} [options.deadlineMs]
  */
 export function createOAuthLambdaHandler(options) {
-  const { service, issuer, resourceId, interactionHandler, disconnectStart, disconnectConsume, interactionPrefix = INTERACTION_PREFIX, deadlineMs = RESPONSE_DEADLINE_MS } = options ?? {};
+  const { service, issuer, resourceId, interactionHandler, disconnectStart, disconnectConsume, disconnectOrigin, interactionPrefix = INTERACTION_PREFIX, deadlineMs = RESPONSE_DEADLINE_MS } = options ?? {};
   if (!service || typeof service.callback !== "function") throw new Error("OAuth 서비스 객체가 없다");
   if (typeof issuer !== "string" || issuer === "") throw new Error("issuer가 없다");
   if (typeof resourceId !== "string" || resourceId === "") throw new Error("resourceId가 없다");
@@ -147,8 +149,14 @@ export function createOAuthLambdaHandler(options) {
     const path = typeof event.rawPath === "string" && event.rawPath !== "" ? event.rawPath : "/";
     const query = event.rawQueryString ? `?${event.rawQueryString}` : "";
     const headers = Object.fromEntries(Object.entries(event.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
-    // Origin이 있으면 거부한다. MCP 요청 검사와 같은 판정(request-guard.isOriginAllowed, 허용 목록 없음)을 재사용한다.
-    if (!isOriginAllowed(headers.origin, [])) {
+    // Origin 판정. 기본은 MCP 요청 검사와 같다(request-guard.isOriginAllowed, 허용 목록 없음: Origin이 있으면 거부).
+    // 예외: POST /disconnect/consume은 Origin이 OAUTH_ORIGIN(disconnectOrigin)과 정확히 같을 때만 허용한다. 없거나 다르면 403이다.
+    // CORS 헤더는 내보내지 않는다.
+    const isDisconnectPost = path === DISCONNECT_CONSUME_PATH && method === "POST";
+    const originOk = isDisconnectPost
+      ? typeof disconnectOrigin === "string" && disconnectOrigin !== "" && headers.origin === disconnectOrigin
+      : isOriginAllowed(headers.origin, []);
+    if (!originOk) {
       return jsonResult(403, { error: "origin_not_allowed", error_description: "허용되지 않은 Origin이어서 거부합니다." });
     }
     // 로그인 쿠키: 함수 URL은 쿠키를 event.cookies 배열로 따로 준다. provider는 cookie 헤더만 읽으므로 한 줄로 합친다.
@@ -165,6 +173,11 @@ export function createOAuthLambdaHandler(options) {
     const bodyBuffer = decodeBody(event);
     if (bodyBuffer.length > MAX_OAUTH_BODY_BYTES) return jsonResult(413, { error: "payload_too_large" });
 
+    if (path === DISCONNECT_CONSUME_PATH && method === "GET") {
+      // 해제 완료 페이지: 정적 HTML. 해제 처리 경로가 꺼져 있으면 페이지도 열지 않는다.
+      if (typeof disconnectConsume !== "function") return jsonResult(503, { error: "DisconnectUnavailable", error_description: "연결 해제 소비가 아직 열려 있지 않다." });
+      return { ...disconnectPageResponse(), isBase64Encoded: false };
+    }
     if (path === DISCONNECT_START_PATH) {
       // 해제 시작: 해제 interaction과 bind 쿠키를 만들고 bindingHash·interactionUid만 낸다. 기능이 꺼져 있으면 503이다.
       if (typeof disconnectStart !== "function") return jsonResult(503, { error: "DisconnectUnavailable", error_description: "연결 해제 시작이 아직 열려 있지 않다." });

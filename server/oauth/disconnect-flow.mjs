@@ -27,6 +27,10 @@ const NO_STORE = { "content-type": "application/json", "cache-control": "no-stor
 const json = (statusCode, payload, cookies = []) => ({ statusCode, headers: NO_STORE, cookies, body: JSON.stringify(payload) });
 const unavailable = () => json(503, { error: "DisconnectUnavailable", error_description: "연결 해제를 처리할 수 없다. 잠시 후 다시 시도한다." });
 const wellFormedField = (v) => typeof v === "string" && v.length > 0 && v.length <= MAX_FIELD && PRINTABLE.test(v);
+// nonce와 interactionUid 형식: base64url 43자(계약 §10.2.b, 페이지 스크립트와 같은 정규식).
+export const NONCE_RE = /^[A-Za-z0-9_-]{43}$/;
+// 시작 응답 헤더(303 Location은 설정 상수다. 요청값을 쓰지 않는다).
+const REDIRECT_HEADERS = (location) => ({ location, "cache-control": "no-store", "referrer-policy": "no-referrer" });
 
 /**
  * 해제 시작 핸들러.
@@ -37,11 +41,13 @@ const wellFormedField = (v) => typeof v === "string" && v.length > 0 && v.length
  * @param {string} deps.tableName 토큰(oauth-state) 테이블
  * @param {() => number} deps.now 시계(초)
  */
-export function createDisconnectStart({ clientId, client, commands, tableName, now, newUid = () => newBindSecret(), newSecret = newBindSecret }) {
+export function createDisconnectStart({ clientId, client, commands, tableName, now, returnUrl, newUid = () => newBindSecret(), newSecret = newBindSecret }) {
   if (typeof clientId !== "string" || clientId === "") throw new Error("클라이언트 식별자가 없다");
   if (!client || typeof client.send !== "function" || typeof tableName !== "string" || tableName === "") throw new Error("해제 시작 저장소가 없다");
   return async function disconnectStart({ method, query, headers }) {
     if (method !== "GET") return json(405, { error: "method_not_allowed" });
+    // 복귀 주소가 설정되지 않았으면 시작하지 않는다(fail-closed). 요청의 어떤 값도 복귀 주소로 쓰지 않는다.
+    if (typeof returnUrl !== "string" || returnUrl === "") return unavailable();
     const params = new URLSearchParams(String(query ?? "").replace(/^\?/, ""));
     const reqClient = params.get("clientId");
     const disconnectKey = params.get("disconnectKey");
@@ -71,7 +77,9 @@ export function createDisconnectStart({ clientId, client, commands, tableName, n
       if (err?.name === "ConditionalCheckFailedException") return unavailable();
       return unavailable();
     }
-    return json(200, { bindingHash: bindingHash(secret, uid), interactionUid: uid }, reuse ? [] : [bindCookieHeader(secret)]);
+    // 303: FE 복귀. fragment에만 값을 싣는다(query 금지: 서버 로그와 Referer에 남지 않게 한다).
+    const fragment = new URLSearchParams({ interactionUid: uid, bindingHash: bindingHash(secret, uid) }).toString();
+    return { statusCode: 303, headers: REDIRECT_HEADERS(`${returnUrl}#${fragment}`), cookies: reuse ? [] : [bindCookieHeader(secret)], body: "" };
   };
 }
 
@@ -96,7 +104,7 @@ export function createDisconnectConsume({ client, commands, tableName, handoff, 
     } catch {
       return json(400, { error: "invalid_request" });
     }
-    if (!input || typeof input !== "object" || !wellFormedField(input.interactionUid) || typeof input.nonce !== "string" || input.nonce.length < 16 || input.nonce.length > 256) {
+    if (!input || typeof input !== "object" || !wellFormedField(input.interactionUid) || typeof input.nonce !== "string" || !NONCE_RE.test(input.nonce)) {
       return json(400, { error: "invalid_request" });
     }
     const cookie = readCookie(headers, BIND_COOKIE_NAME);

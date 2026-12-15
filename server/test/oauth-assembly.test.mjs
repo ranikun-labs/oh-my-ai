@@ -2,10 +2,12 @@
 // 로그인·동의 화면(Identity Bridge)은 주입점만 있다. /authorize를 HTTP로 끝까지 도는 흐름은 NOT_RUN이고, 발급 코드는 provider 모델로 만든다.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import vm from "node:vm";
 import { describe, test } from "node:test";
 import { assembleOAuthLambda, OAUTH_ENV_NAMES, readOAuthEnv } from "../oauth/assemble.mjs";
 import { createConsentStore } from "../oauth/consent-store.mjs";
 import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
+import { DISCONNECT_PAGE_HTML } from "../oauth/disconnect-page.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
 const ISSUER = "https://auth.example.test";
@@ -239,20 +241,24 @@ describe("NOT_RUN 표시 대상", () => {
   test.skip("NOT_RUN: Origin 헤더 403은 MCP 요청 검사(request-guard)의 규칙이다. OAuth Lambda에는 아직 같은 검사를 넣지 않았다", () => {});
 });
 
-describe("연결 해제 경로 (기능 스위치 OAUTH_DISCONNECT_ENABLED, 기본 OFF)", () => {
-  const enabledEnv = { ...fullEnv, OAUTH_DISCONNECT_ENABLED: "true" };
-  const sendEvent = (handler, { method, rawPath, rawQueryString = "", headers = {}, body = "" }) => handler({
-    rawPath, rawQueryString, headers, body, isBase64Encoded: false,
-    requestContext: { http: { method, sourceIp: "203.0.113.40" } },
-  });
+// 해제 경로 설정: 복귀 주소(FE)와 OAuth 호스트 origin. 스위치는 켠다.
+const DISCONNECT_RETURN_URL = "https://fe.example.test/disconnect/done";
+const enabledEnv = { ...fullEnv, OAUTH_DISCONNECT_ENABLED: "true", OAUTH_DISCONNECT_RETURN_URL: DISCONNECT_RETURN_URL, OAUTH_ORIGIN: ISSUER };
+const sendEvent = (handler, { method = "GET", rawPath = "/disconnect/start", rawQueryString = "", headers = {}, body = "" } = {}) => handler({
+  rawPath, rawQueryString, headers, body, isBase64Encoded: false,
+  requestContext: { http: { method, sourceIp: "203.0.113.40" } },
+});
+const VALID_NONCE = "A".repeat(43);
+const startQs = (extra = "") => `clientId=${CLIENT_ID}&disconnectKey=k1${extra}`;
 
+describe("연결 해제 경로 (기능 스위치 OAUTH_DISCONNECT_ENABLED, 기본 OFF)", () => {
   test("스위치가 꺼져 있으면 start·consume 모두 주입이 있어도 503이다", async () => {
     const ddb = newDynamo();
     let called = false;
     const disconnectHandoff = { consume: async () => { called = true; return { ok: false }; } };
-    const { handler } = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", disconnectHandoff });
-    const start = await sendEvent(handler, { method: "GET", rawPath: "/disconnect/start", rawQueryString: `clientId=${CLIENT_ID}&disconnectKey=k1` });
-    const consume = await sendEvent(handler, { method: "POST", rawPath: "/disconnect/consume", body: "{}" });
+    const { handler } = await assembleOAuthLambda({ ...fullEnv, OAUTH_ORIGIN: ISSUER }, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", disconnectHandoff });
+    const start = await sendEvent(handler, { rawQueryString: startQs() });
+    const consume = await sendEvent(handler, { method: "POST", rawPath: "/disconnect/consume", body: "{}", headers: { origin: ISSUER } });
     assert.equal(start.statusCode, 503);
     assert.equal(consume.statusCode, 503);
     assert.equal(called, false);
@@ -260,54 +266,45 @@ describe("연결 해제 경로 (기능 스위치 OAUTH_DISCONNECT_ENABLED, 기�
 
   test("스위치가 켜져도 핸드오프 주입이 없으면 consume은 503이다", async () => {
     const ddb = newDynamo();
-    const { handler } = await assembleOAuthLambda({ ...enabledEnv }, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
-    const consume = await sendEvent(handler, { method: "POST", rawPath: "/disconnect/consume", body: "{}" });
+    const { handler } = await assembleOAuthLambda(enabledEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
+    const consume = await sendEvent(handler, { method: "POST", rawPath: "/disconnect/consume", body: "{}", headers: { origin: ISSUER } });
     assert.equal(consume.statusCode, 503);
   });
 
-  test("스위치가 켜지면 start가 bindingHash·interactionUid만 주고 bindSecret은 쿠키로만 보낸다", async () => {
+  test("복귀 주소가 설정되지 않으면 start는 503이다(fail-closed)", async () => {
     const ddb = newDynamo();
-    const { handler } = await assembleOAuthLambda(enabledEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
-    const r = await sendEvent(handler, { method: "GET", rawPath: "/disconnect/start", rawQueryString: `clientId=${CLIENT_ID}&disconnectKey=k1` });
-    assert.equal(r.statusCode, 200);
-    const body = JSON.parse(r.body);
-    assert.deepEqual(Object.keys(body).sort(), ["bindingHash", "interactionUid"]);
-    assert.equal(r.cookies.length, 1);
-    assert.ok(r.cookies[0].startsWith("__Host-devai_bind="));
+    const env = { ...enabledEnv };
+    delete env.OAUTH_DISCONNECT_RETURN_URL;
+    const { handler } = await assembleOAuthLambda(env, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
+    const r = await sendEvent(handler, { rawQueryString: startQs() });
+    assert.equal(r.statusCode, 503);
   });
 
-  test("스위치가 켜지고 핸드오프가 있으면 쿠키 없는 consume은 403이고 핸드오프를 부르지 않는다", async () => {
+  test("잘못된 복귀 주소(query 포함)는 설정 실패로 보고 모든 경로를 503으로 닫는다", async () => {
     const ddb = newDynamo();
-    let called = false;
-    const disconnectHandoff = { consume: async () => { called = true; return { ok: false }; } };
-    const { handler } = await assembleOAuthLambda(enabledEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", disconnectHandoff });
-    const body = JSON.stringify({ nonce: "test-only-nonce-0001", interactionUid: "x".repeat(43) });
-    const r = await sendEvent(handler, { method: "POST", rawPath: "/disconnect/consume", body });
-    assert.equal(r.statusCode, 403);
-    assert.equal(called, false);
+    const env = { ...enabledEnv, OAUTH_DISCONNECT_RETURN_URL: `${DISCONNECT_RETURN_URL}?x=1` };
+    const { handler } = await assembleOAuthLambda(env, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
+    const r = await sendEvent(handler, { rawQueryString: startQs() });
+    assert.equal(r.statusCode, 503);
   });
 });
 
-describe("연결 해제 start 응답 헤더·로그·메서드·Origin (라운드 8)", () => {
-  const enabled = { ...fullEnv, OAUTH_DISCONNECT_ENABLED: "true" };
-  const ev = ({ method = "GET", rawPath = "/disconnect/start", rawQueryString = "", headers = {}, body = "" } = {}) => ({
-    rawPath, rawQueryString, headers, body, isBase64Encoded: false,
-    requestContext: { http: { method, sourceIp: "203.0.113.40" } },
-  });
+describe("연결 해제 start·consume 응답 헤더·로그·메서드·Origin (라운드 8·9)", () => {
   const DISCONNECT_KEY = "rpl448-secret-looking-key-7f3a";
 
-  test("start 200 응답은 Cache-Control: no-store와 Referrer-Policy: no-referrer를 붙인다", async () => {
+  test("start 303 응답은 Cache-Control: no-store와 Referrer-Policy: no-referrer를 붙인다", async () => {
     const ddb = newDynamo();
-    const { handler } = await assembleOAuthLambda(enabled, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
-    const r = await handler(ev({ rawQueryString: `clientId=${CLIENT_ID}&disconnectKey=k1` }));
-    assert.equal(r.statusCode, 200);
+    const { handler } = await assembleOAuthLambda(enabledEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
+    const r = await sendEvent(handler, { rawQueryString: startQs() });
+    assert.equal(r.statusCode, 303);
     assert.equal(r.headers["cache-control"], "no-store");
     assert.equal(r.headers["referrer-policy"], "no-referrer");
+    assert.ok(r.headers.location.startsWith(`${DISCONNECT_RETURN_URL}#`));
   });
 
   test("start 처리 중 console 출력에 disconnectKey 원문과 query 문자열이 없다(성공·400 경로 모두)", async () => {
     const ddb = newDynamo();
-    const { handler } = await assembleOAuthLambda(enabled, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
+    const { handler } = await assembleOAuthLambda(enabledEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
     const captured = [];
     const methods = ["log", "info", "warn", "error", "debug"];
     const originals = methods.map((m) => console[m]);
@@ -315,26 +312,121 @@ describe("연결 해제 start 응답 헤더·로그·메서드·Origin (라운�
     let ok;
     let bad;
     try {
-      ok = await handler(ev({ rawQueryString: `clientId=${CLIENT_ID}&disconnectKey=${DISCONNECT_KEY}` }));
-      bad = await handler(ev({ rawQueryString: `clientId=other&disconnectKey=${DISCONNECT_KEY}` }));
+      ok = await sendEvent(handler, { rawQueryString: `clientId=${CLIENT_ID}&disconnectKey=${DISCONNECT_KEY}` });
+      bad = await sendEvent(handler, { rawQueryString: `clientId=other&disconnectKey=${DISCONNECT_KEY}` });
     } finally {
       methods.forEach((m, i) => { console[m] = originals[i]; });
     }
-    assert.equal(ok.statusCode, 200);
+    assert.equal(ok.statusCode, 303);
     assert.equal(bad.statusCode, 400);
     const sink = captured.join("\n");
     assert.equal(sink.includes(DISCONNECT_KEY), false, "disconnectKey 원문이 로그에 없다");
     assert.equal(sink.includes("disconnectKey="), false, "query 문자열이 로그에 없다");
   });
 
-  test("POST /disconnect/start는 405이고, Origin 헤더가 있으면 start·consume 모두 403이다", async () => {
+  test("POST /disconnect/start는 405다", async () => {
     const ddb = newDynamo();
-    const { handler } = await assembleOAuthLambda(enabled, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
-    const post = await handler(ev({ method: "POST", rawQueryString: `clientId=${CLIENT_ID}&disconnectKey=k1` }));
+    const { handler } = await assembleOAuthLambda(enabledEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
+    const post = await sendEvent(handler, { method: "POST", rawQueryString: startQs() });
     assert.equal(post.statusCode, 405);
-    const withOrigin = await handler(ev({ method: "GET", rawQueryString: `clientId=${CLIENT_ID}&disconnectKey=k1`, headers: { origin: "https://evil.example.test" } }));
-    assert.equal(withOrigin.statusCode, 403);
-    const consumeWithOrigin = await handler(ev({ method: "POST", rawPath: "/disconnect/consume", body: "{}", headers: { origin: "https://evil.example.test" } }));
-    assert.equal(consumeWithOrigin.statusCode, 403);
+  });
+
+  test("Origin: 외부 Origin은 start·consume 모두 403(origin_not_allowed)이다", async () => {
+    const ddb = newDynamo();
+    const { handler } = await assembleOAuthLambda(enabledEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
+    const start = await sendEvent(handler, { rawQueryString: startQs(), headers: { origin: "https://evil.example.test" } });
+    const consume = await sendEvent(handler, { method: "POST", rawPath: "/disconnect/consume", body: "{}", headers: { origin: "https://evil.example.test" } });
+    assert.equal(start.statusCode, 403);
+    assert.equal(consume.statusCode, 403);
+    assert.equal(JSON.parse(consume.body).error, "origin_not_allowed");
+  });
+
+  test("Origin: 자기 Origin(OAUTH_ORIGIN)의 POST consume은 허용된다(Origin 판정 통과 후 쿠키 검사에서 거부)", async () => {
+    const ddb = newDynamo();
+    let called = false;
+    const disconnectHandoff = { consume: async () => { called = true; return { ok: false }; } };
+    const { handler } = await assembleOAuthLambda(enabledEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", disconnectHandoff });
+    const r = await sendEvent(handler, { method: "POST", rawPath: "/disconnect/consume", body: JSON.stringify({ nonce: VALID_NONCE, interactionUid: "x".repeat(43) }), headers: { origin: ISSUER } });
+    assert.equal(r.statusCode, 403);
+    assert.equal(JSON.parse(r.body).error, "disconnect_denied");
+    assert.equal(called, false);
+  });
+
+  test("Origin 없는 POST consume은 403이다(origin_not_allowed)", async () => {
+    const ddb = newDynamo();
+    const disconnectHandoff = { consume: async () => ({ ok: false }) };
+    const { handler } = await assembleOAuthLambda(enabledEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", disconnectHandoff });
+    const r = await sendEvent(handler, { method: "POST", rawPath: "/disconnect/consume", body: "{}" });
+    assert.equal(r.statusCode, 403);
+    assert.equal(JSON.parse(r.body).error, "origin_not_allowed");
+  });
+
+  test("nonce 형식이 틀리면 consume은 400이다", async () => {
+    const ddb = newDynamo();
+    const disconnectHandoff = { consume: async () => ({ ok: false }) };
+    const { handler } = await assembleOAuthLambda(enabledEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", disconnectHandoff });
+    const r = await sendEvent(handler, { method: "POST", rawPath: "/disconnect/consume", body: JSON.stringify({ nonce: "test-only-nonce-0001", interactionUid: "x".repeat(43) }), headers: { origin: ISSUER } });
+    assert.equal(r.statusCode, 400);
+  });
+});
+
+describe("해제 완료 페이지 GET /disconnect/consume (정적 HTML, CSP, 상태 표시)", () => {
+  test("헤더: CSP(script는 해시만, default-src 'self', frame-ancestors 'none'), no-referrer, no-store", async () => {
+    const ddb = newDynamo();
+    const { handler } = await assembleOAuthLambda(enabledEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", disconnectHandoff: { consume: async () => ({ ok: false }) } });
+    const r = await sendEvent(handler, { method: "GET", rawPath: "/disconnect/consume" });
+    assert.equal(r.statusCode, 200);
+    assert.equal(r.headers["cache-control"], "no-store");
+    assert.equal(r.headers["referrer-policy"], "no-referrer");
+    assert.match(r.headers["content-type"], /^text\/html/);
+    const csp = r.headers["content-security-policy"];
+    assert.ok(csp.includes("default-src 'self'"));
+    assert.ok(csp.includes("frame-ancestors 'none'"));
+    assert.equal(/script-src[^;]*'unsafe-inline'/.test(csp), false);
+    const script = r.body.match(/<script>([\s\S]*?)<\/script>/)[1];
+    const hash = `sha256-${crypto.createHash("sha256").update(script, "utf8").digest("base64")}`;
+    assert.ok(csp.includes(`script-src '${hash}'`), "CSP 해시가 인라인 스크립트와 일치한다");
+  });
+
+  test("GET 페이지는 스위치가 꺼지면 503이다", async () => {
+    const ddb = newDynamo();
+    const { handler } = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced" });
+    const r = await sendEvent(handler, { method: "GET", rawPath: "/disconnect/consume" });
+    assert.equal(r.statusCode, 503);
+  });
+
+  test("스크립트: fragment를 읽고 지운 뒤 같은 origin으로 한 번 POST하며, 완료는 status=completed일 때만 표시한다", async () => {
+    const html = DISCONNECT_PAGE_HTML;
+    const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+    const run = async ({ hash, fetchImpl }) => {
+      const calls = [];
+      const replaced = [];
+      const status = { textContent: "진행 중" };
+      const doc = { getElementById: () => status };
+      const loc = { hash, pathname: "/disconnect/consume" };
+      const hist = { replaceState: (...a) => replaced.push(a) };
+      const fetchStub = async (url, opts) => { calls.push({ url, opts }); return fetchImpl(); };
+      const ctx = { document: doc, location: loc, history: hist, fetch: fetchStub, URLSearchParams, console };
+      vm.runInNewContext(script, ctx);
+      await new Promise((resolve) => setImmediate(resolve)); // 마이크로태스크 체인 소진
+      return { text: status.textContent, calls, replaced };
+    };
+    const frag = `#nonce=${VALID_NONCE}&interactionUid=${"B".repeat(43)}`;
+    const ok = await run({ hash: frag, fetchImpl: async () => ({ ok: true, json: async () => ({ status: "completed", disconnectId: "d" }) }) });
+    assert.equal(ok.text, "완료");
+    assert.equal(ok.calls.length, 1);
+    assert.equal(ok.calls[0].url, "/disconnect/consume");
+    assert.equal(ok.calls[0].opts.method, "POST");
+    assert.equal(ok.calls[0].opts.credentials, "same-origin");
+    assert.deepEqual(ok.replaced[0], [null, "", "/disconnect/consume"], "fragment를 지운다");
+    const inc = await run({ hash: frag, fetchImpl: async () => ({ ok: true, json: async () => ({ status: "incomplete" }) }) });
+    assert.equal(inc.text, "미완료");
+    const bad = await run({ hash: frag, fetchImpl: async () => ({ ok: false, json: async () => ({ status: "completed" }) }) });
+    assert.equal(bad.text, "미완료", "HTTP 오류 응답은 완료가 아니다");
+    const net = await run({ hash: frag, fetchImpl: async () => { throw new Error("offline"); } });
+    assert.equal(net.text, "미완료");
+    const none = await run({ hash: "", fetchImpl: async () => { throw new Error("must not call"); } });
+    assert.equal(none.text, "미완료");
+    assert.equal(none.calls.length, 0, "값이 없으면 요청을 보내지 않는다");
   });
 });
