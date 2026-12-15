@@ -14,7 +14,7 @@ const CONSENT_TABLE = "test-consent-table";
 const ACC = "test-only-account";
 const CLI = "test-only-client";
 
-const grant = (grantId, accountId = ACC, clientId = CLI, issuedAt = 100) => ({ pk: pkFor("Grant", grantId), model: "Grant", grantId, accountId, clientId, issuedAt });
+const grant = (grantId, accountId = ACC, clientId = CLI, consentedAt = 100) => ({ pk: pkFor("Grant", grantId), model: "Grant", grantId, accountId, clientId, consentedAt });
 const consent = (accountId, clientId, ids) => ({ pk: consentKey(accountId, clientId), accountId, clientId, consentedAt: 1, grantIds: new Set(ids) });
 
 /** 가짜 저장소. Scan은 pageSize씩 나눠 주고 LastEvaluatedKey를 돌려준다. */
@@ -96,7 +96,7 @@ describe("활성화 전 증명 점검: 백링크 누락 0건이면 PASS, 아니�
 describe("연결 해제 열거기: 백링크 목록을 ConsistentRead로 읽고 grant 시각을 붙인다", () => {
   const enumerator = (store) => createBacklinkEnumerator({ client: store, commands: cmds, grantTable: GRANT_TABLE, consentTable: CONSENT_TABLE });
 
-  test("grant 목록과 시각(issuedAt)을 돌려준다", async () => {
+  test("grant 목록과 근거 동의 시각(consentedAt)을 돌려준다", async () => {
     const store = fakeStore({ grants: [grant("g1", ACC, CLI, 100), grant("g2", ACC, CLI, 500)], consents: [consent(ACC, CLI, ["g1", "g2"])] });
     const r = await enumerator(store)({ accountId: ACC, clientId: CLI });
     assert.equal(r.complete, true);
@@ -108,8 +108,8 @@ describe("연결 해제 열거기: 백링크 목록을 ConsistentRead로 읽고 
     assert.deepEqual(r, { complete: true, grants: [] });
   });
 
-  test("시각이 없는 grant가 있으면 완료가 아니다(시각 없이는 재동의 보존을 판정할 수 없다)", async () => {
-    const noTime = { pk: pkFor("Grant", "g1"), model: "Grant", grantId: "g1", accountId: ACC, clientId: CLI };
+  test("근거 동의 시각(consentedAt)이 없는 grant가 있으면 완료가 아니다(발급 시각으로 대신하지 않는다)", async () => {
+    const noTime = { pk: pkFor("Grant", "g1"), model: "Grant", grantId: "g1", accountId: ACC, clientId: CLI, issuedAt: 900 };
     const r = await enumerator(fakeStore({ grants: [noTime], consents: [consent(ACC, CLI, ["g1"])] }))({ accountId: ACC, clientId: CLI });
     assert.deepEqual(r, { complete: false, reason: "grant_time_unknown" });
   });
@@ -132,3 +132,81 @@ describe("연결 해제 열거기: 백링크 목록을 ConsistentRead로 읽고 
     assert.deepEqual(revoked, ["old"]);
   });
 });
+
+// ---- 라운드 10 · 폐기 기준 정합화: 폐기 범위는 계약 (h)의 consentedAt <= :d다. 발급 시각으로 대신하지 않는다 ----
+
+import { createFakeDynamo, commands as fakeCommands } from "./oauth/fake-dynamo.mjs";
+import { createConsentStore, createGrantBacklink } from "../oauth/consent-store.mjs";
+import { createDynamoAdapterFactory } from "../oauth/dynamo-adapter.mjs";
+import { createDisconnectService } from "../oauth/disconnect.mjs";
+
+const T_OLD = 100; // 동의 시각
+const D = 200; // 해제 시각(:d)
+const T_LATE = 300; // 해제 뒤 발급 시각
+
+describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 다르다)", () => {
+  test("(1) 지연 발급: 동의는 해제 전(consentedAt <= :d), 발급 쓰기는 해제 뒤(issuedAt > :d)면 폐기된다", async () => {
+    // 발급 시각이 아니라 근거 동의 시각으로 판정하므로 이 grant는 폐기 대상이다.
+    const store = fakeStore({ grants: [{ ...grant("late", ACC, CLI, T_OLD), issuedAt: T_LATE }], consents: [consent(ACC, CLI, ["late"])] });
+    const enumerate = createBacklinkEnumerator({ client: store, commands: cmds, grantTable: GRANT_TABLE, consentTable: CONSENT_TABLE });
+    const revoked = [];
+    const familyRevoke = createFamilyRevoke({ enumerate, revokeGrant: async (id) => { revoked.push(id); }, confirmRevoked: async (id) => revoked.includes(id) });
+    const r = await familyRevoke({ accountId: ACC, clientId: CLI, disconnectedAt: D });
+    assert.equal(r.ok, true);
+    assert.deepEqual(revoked, ["late"]);
+  });
+
+  test("(2) 해제와 발급 경쟁: 백링크는 해제 전에 통과했지만 Grant 쓰기가 아직 없으면 완료가 아니다(grant_pending)", async () => {
+    const store = fakeStore({ grants: [], consents: [consent(ACC, CLI, ["racing"])] });
+    const enumerate = createBacklinkEnumerator({ client: store, commands: cmds, grantTable: GRANT_TABLE, consentTable: CONSENT_TABLE });
+    assert.deepEqual(await enumerate({ accountId: ACC, clientId: CLI }), { complete: false, reason: "grant_pending" });
+    const revoked = [];
+    const familyRevoke = createFamilyRevoke({ enumerate, revokeGrant: async (id) => { revoked.push(id); }, confirmRevoked: async () => true });
+    assert.equal((await familyRevoke({ accountId: ACC, clientId: CLI, disconnectedAt: D })).ok, false);
+    assert.equal(revoked.length, 0);
+  });
+
+  test("(2b) 해제 뒤 백링크: 근거 동의가 해제 이전(consentedAt <= :d)이면 발급 자체가 거부된다(실제 조건식)", async () => {
+    const consentTable = "test-consent-race";
+    const ddb = createFakeDynamo({ schemas: { [consentTable]: Object.freeze(["pk"]) } });
+    await createConsentStore({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD, syncState: () => "synced" })
+      .record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "r" });
+    await createConsentStore({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => D, syncState: () => "synced" })
+      .disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx", disconnectedAt: D });
+    const backlink = createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => D + 1 });
+    await assert.rejects(backlink({ accountId: ACC, clientId: CLI, grantId: "late-issue" }));
+  });
+
+  test("(3) 재동의 후 새 Family(consentedAt > :d)는 보존되고 옛 Family는 폐기된다(실제 발급 경로, consentedAt 저장 확인)", async () => {
+    const consentTable = "test-consent-reconsent";
+    const ddb = createFakeDynamo({ schemas: { [consentTable]: Object.freeze(["pk"]) } });
+    const tokenTable = "live-token-table";
+    const consent = createConsentStore({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD, syncState: () => "synced" });
+    await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "old" });
+    // 옛 Family 발급
+    const backlinkOld = createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD });
+    const adapterOld = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: tokenTable, now: () => T_OLD, grantBacklink: backlinkOld });
+    await adapterOld("Grant").upsert("g-old", { accountId: ACC, clientId: CLI, grantId: "g-old" }, 3600);
+    assert.equal(ddb.rawGet(tokenTable, { pk: "Grant#g-old" }).consentedAt, T_OLD, "발급이 근거로 삼은 동의 시각이 Grant에 남는다");
+    // 해제
+    const disc = createDisconnectService({
+      consent, familyRevoke: createFamilyRevoke({
+        enumerate: createBacklinkEnumerator({ client: ddb.client, commands: fakeCommands, grantTable: tokenTable, consentTable }),
+        revokeGrant: async (id) => ddb.client.send(new fakeCommands.UpdateCommand({ TableName: tokenTable, Key: { pk: `Grant#${id}` }, UpdateExpression: "SET #r = :t", ExpressionAttributeNames: { "#r": "revoked" }, ExpressionAttributeValues: { ":t": true } })),
+        confirmRevoked: async (id) => ddb.rawGet(tokenTable, { pk: `Grant#${id}` })?.revoked === true,
+      }),
+      store: { client: ddb.client, commands: fakeCommands, tableName: tokenTable }, now: () => D, newId: () => "dx-3",
+    });
+    assert.equal((await disc.consume({ accountId: ACC, clientId: CLI, disconnectKey: "k3" })).status, "completed");
+    assert.equal(ddb.rawGet(tokenTable, { pk: "Grant#g-old" }).revoked, true);
+    // 재동의(해제 뒤) 후 새 Family
+    await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_LATE, consentRef: "new" });
+    const backlinkNew = createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_LATE });
+    const adapterNew = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: tokenTable, now: () => T_LATE, grantBacklink: backlinkNew });
+    await adapterNew("Grant").upsert("g-new", { accountId: ACC, clientId: CLI, grantId: "g-new" }, 3600);
+    const again = await disc.consume({ accountId: ACC, clientId: CLI, disconnectKey: "k3" });
+    assert.equal(again.status, "completed");
+    assert.equal(ddb.rawGet(tokenTable, { pk: "Grant#g-new" }).revoked, undefined, "재동의 Family는 보존된다");
+  });
+});
+
