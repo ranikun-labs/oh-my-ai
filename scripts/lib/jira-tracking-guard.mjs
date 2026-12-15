@@ -249,13 +249,16 @@ function pushTarget(args) {
 // overrides the environment value (git's own precedence). An unresolved value (`$`, `~`, empty) or an unmodelled GIT_* name
 // makes the target unverified: the caller must block it rather than guess.
 function parseGitGlobals(args, cwd, env = {}, cwdChanged = false) {
-  const target = { cwd, gitDir: null, workTree: null, unverified: false, reason: null };
+  const target = { cwd, gitDir: null, workTree: null, unverified: false, reason: null, configOverride: false };
   let gitDirOpt = null;
   let workTreeOpt = null;
   const cwdOpts = [];
   let result = { subcommand: null, rest: [] };
   for (let k = 0; k < args.length; k += 1) {
     const token = args[k];
+    // RPL-392 (review N-01, round 7): `-c <k>=<v>` and `--config-env` can set push.default or remote.<r>.push for this one call,
+    // which the config-based @{push} judgement never sees. Any such global option marks the target (all spellings are covered).
+    if (token === "-c" || token.startsWith("-c") || token === "--config-env" || token.startsWith("--config-env=")) target.configOverride = true;
     const eq = token.startsWith("--") ? token.indexOf("=") : -1;
     const name = eq === -1 ? token : token.slice(0, eq);
     if (name === "-C" || name === "--git-dir" || name === "--work-tree") {
@@ -1126,6 +1129,11 @@ function evaluateBashCommand(event, input, options) {
     // RPL-392: the branch-name rule runs first, in enforced repositories (opted in, or cloud in a Ranikun repository), before the key checks.
     const nameCtx = target.unverified ? null : resolveCallContext(target, options);
     // RPL-392 (round 4, fail closed): an implicit push whose destination Git does not report is refused, not guessed.
+    // RPL-392 (review N-01, round 7, fail closed): a command-line config override can change the push destination, so an enforced push
+    // with -c or --config-env is refused whatever the key is.
+    if (nameCtx && target.action === "git push" && target.configOverride && isEnforcedContext(nameCtx, cloud)) {
+      return deny("git -c/--config-env push는 대상을 확인할 수 없어 거부합니다 (RPL-392).");
+    }
     if (nameCtx && target.action === "git push" && nameCtx.implicitUnresolved && isEnforcedContext(nameCtx, cloud)) {
       return deny("push 대상(remote·브랜치)을 확정할 수 없어 차단합니다 (RPL-392). 추적 대상이 없는 암묵적 push입니다. 명시적 remote와 refspec으로 다시 실행하세요. 예: git push -u origin feat/RPL-1-x:feat/RPL-1-x");
     }
