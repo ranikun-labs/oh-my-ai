@@ -1190,6 +1190,44 @@ rpl392Check("keyless commit recorded only under another remote's ref is checked 
   const d = cloudPushIn(dir, "git push origin claude/x");
   assert.equal(denied(d), true, JSON.stringify(d));
 });
+// RPL-392 review round 3 (MAJOR-01): the push remote is resolved once and drives the owner, strictClaude and the remote-tracking checks.
+// Without a remote argument Git's own choice applies: branch.<b>.pushRemote, here set to a Ranikun remote while origin is external.
+rpl392Check("push without a remote follows branch.<b>.pushRemote (Ranikun) though origin is external (round 3 FAIL->PASS)", () => {
+  const dir = newPushRepo("claude/x", { origin: ACME_URL, "ranikun-remote": RANIKUN_URL });
+  gitIn(dir, "config", "branch.claude/x.pushRemote", "ranikun-remote");
+  commitInRepo(dir, "keyless work", "b.txt");
+  const d = cloudPushIn(dir, "git push");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("push without a remote to a pushRemote that is external is not enforced although origin is Ranikun (round 3)", () => {
+  const dir = newPushRepo("feat/no-ticket", { origin: RANIKUN_URL, "acme-remote": ACME_URL });
+  gitIn(dir, "config", "branch.feat/no-ticket.pushRemote", "acme-remote");
+  const d = cloudPushIn(dir, "git push");
+  assert.equal(denied(d), false, JSON.stringify(d));
+});
+// RPL-392 review round 3 (MAJOR-02): a remote-tracking base must be a real remote ref. A tag with the same name is not one (fail closed).
+rpl392Check("tag named like the remote-tracking base does not stand in for it (round 3, fail closed)", () => {
+  const dir = newPushRepo("claude/x", { origin: ACME_URL });
+  commitInRepo(dir, "keyless work", "b.txt");
+  gitIn(dir, "tag", "claude/x", "HEAD");
+  const d = evaluatePreToolUse({ tool_name: "Bash", tool_input: { command: "git push origin claude/x" }, cwd: dir }, { optedIn: true, cloud: false });
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+// RPL-392 review round 3 (MAJOR-02): refspec src:dst. The name rule reads dst; the new commits are src's, minus dst's tracking ref.
+rpl392Check("src:claude/x keyless source commit is checked (round 3 FAIL->PASS)", () => {
+  const dir = newPushRepo("work", { origin: RANIKUN_URL });
+  gitIn(dir, "update-ref", "refs/remotes/origin/claude/x", "HEAD");
+  commitInRepo(dir, "keyless work", "b.txt");
+  const d = cloudPushIn(dir, "git push origin work:claude/x");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("src:claude/x keyed source commit passes (round 3 control)", () => {
+  const dir = newPushRepo("work", { origin: RANIKUN_URL });
+  gitIn(dir, "update-ref", "refs/remotes/origin/claude/x", "HEAD");
+  commitInRepo(dir, "RPL-392 work", "b.txt");
+  const d = cloudPushIn(dir, "git push origin work:claude/x");
+  assert.equal(denied(d), false, JSON.stringify(d));
+});
 for (const dir of rpl392Dirs) rmSync(dir, { recursive: true, force: true });
 if (rpl392Failures.length) {
   throw new Error(`RPL-392 scope cases:\n  ${rpl392Failures.join("\n  ")}`);
