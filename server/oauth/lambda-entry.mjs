@@ -13,6 +13,7 @@
 //   - AWS를 호출하지 않는다. 서비스 객체(createOAuthService 결과)는 호출자가 주입한다. 배포 연결은 NOT_RUN.
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
+import { isOriginAllowed } from "../src/request-guard.mjs";
 
 export const PRM_PATH = "/.well-known/oauth-protected-resource";
 export const INTERACTION_PREFIX = "/interaction";
@@ -139,6 +140,10 @@ export function createOAuthLambdaHandler(options) {
     const path = typeof event.rawPath === "string" && event.rawPath !== "" ? event.rawPath : "/";
     const query = event.rawQueryString ? `?${event.rawQueryString}` : "";
     const headers = Object.fromEntries(Object.entries(event.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+    // Origin이 있으면 거부한다. MCP 요청 검사와 같은 판정(request-guard.isOriginAllowed, 허용 목록 없음)을 재사용한다.
+    if (!isOriginAllowed(headers.origin, [])) {
+      return jsonResult(403, { error: "origin_not_allowed", error_description: "허용되지 않은 Origin이어서 거부합니다." });
+    }
     // 로그인 쿠키: 함수 URL은 쿠키를 event.cookies 배열로 따로 준다. provider는 cookie 헤더만 읽으므로 한 줄로 합친다.
     if (Array.isArray(event.cookies) && event.cookies.length > 0) {
       headers.cookie = [headers.cookie, ...event.cookies].filter((v) => typeof v === "string" && v !== "").join("; ");
