@@ -49,7 +49,7 @@ const SCRIPT_HASH = `sha256-${createHash("sha256").update(SCRIPT, "utf8").digest
 const escapeAttr = (v) => String(v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 export function buildDisconnectPageHtml({ returnUrl } = {}) {
   const link = typeof returnUrl === "string" && returnUrl !== "" && !returnUrl.includes("#")
-    ? `\n<p><a id="retry" href="${escapeAttr(returnUrl)}" hidden>다시 시도</a></p>`
+    ? `\n<p><a id="retry" href="${escapeAttr(returnUrl)}#retry" hidden>다시 시도</a></p>`
     : "";
   return `<!doctype html>
 <html lang="ko">

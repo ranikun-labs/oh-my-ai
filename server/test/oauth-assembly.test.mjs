@@ -597,7 +597,10 @@ describe("라운드 11 · 완료 페이지 '다시 시도' 링크(미완료일 �
 
   test("링크는 설정 복귀 주소로 만들고, fragment 없이 href에 넣는다", () => {
     const html = buildDisconnectPageHtml({ returnUrl: RETURN });
-    assert.ok(html.includes(`href="${RETURN}"`));
+    assert.ok(html.includes(`href="${RETURN}#retry"`), "href는 설정 복귀 주소 + 고정 fragment #retry다");
+    const href = html.match(/id="retry" href="([^"]+)"/)[1];
+    assert.equal(new URL(href).hash, "#retry", "fragment는 정확히 #retry다");
+    assert.equal(new URL(href).search, "", "query가 없다");
     assert.equal(html.includes("#interactionUid"), false);
     assert.equal(buildDisconnectPageHtml({}).includes('id="retry"'), false, "설정이 없으면 링크를 만들지 않는다");
   });
