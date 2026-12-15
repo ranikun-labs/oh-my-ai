@@ -761,8 +761,25 @@ function findCheckoutBySlug(slug, repoRoot) {
   return null;
 }
 
+// RPL-392 (review MAJOR-01, round 2): the remote a push goes to. A named remote, else remote.pushDefault, else origin
+// (the same default remoteHasBranch uses). `remote` may also be a literal URL.
+function pushRemoteName(where, remote) {
+  return remote ?? gitQuery(["config", "--get", "remote.pushDefault"], where) ?? "origin";
+}
+
+// RPL-392: the owner of a push target, read from the URL git would push to (the pushurl when one is set, as the pre-push
+// hook receives it). A name that cannot be resolved and is not a URL stays unknown (null), which cloud enforcement applies to.
+function pushTargetOwner(where, remote) {
+  const name = pushRemoteName(where, remote);
+  const url = gitQuery(["remote", "get-url", "--push", name], where);
+  if (url !== null) return remoteOwnerOf(url);
+  return /[:/@]/u.test(name) ? remoteOwnerOf(name) : null;
+}
+
 function resolveCallContext(target, options = {}) {
   const ctx = resolveGuardContext(target, options);
+  // RPL-392 (round 2): a push is owned by the remote it targets, not by origin. The branch context stays the cwd's.
+  if (target.action === "git push") return { ...ctx, ownerSlug: pushTargetOwner(ctx.where, target.remote ?? null) };
   if (target.action !== "gh pr create" || target.repo === null) return ctx;
   const slug = slugFromGhRepoFlag(target.repo);
   if (!slug || sameRepo(slug, ctx.originSlug)) return ctx;
@@ -877,9 +894,14 @@ export function isEnforcedContext(ctx, cloud) {
 // RPL-392 (review MINOR-01): the commits a push would send, judged by Jira key like the pre-push hook. Used only for an
 // existing claude/* branch, whose name rule is relaxed. Fails closed: no commits, unreadable history or too many commits = no.
 const KEY_FALLBACK_MAX_COMMITS = 200;
-function newCommitsCarryKeys(where, branch) {
+// RPL-392 (review MINOR-01, round 2): the base is the target remote's own tracking ref for this branch, not every remote-tracking
+// ref. A commit that exists only on another remote's ref is still new for this push, so it is checked. No tracking ref = no base
+// = fail closed.
+function newCommitsCarryKeys(where, branch, remote) {
   if (!branch) return false;
-  const listed = gitQuery(["rev-list", branch, "--not", "--remotes"], where);
+  const base = `refs/remotes/${remote}/${branch}`;
+  if (gitQuery(["rev-parse", "--verify", "--quiet", base], where) === null) return false;
+  const listed = gitQuery(["rev-list", branch, "--not", base], where);
   if (listed === null) return false;
   const shas = listed.split(/\r?\n/u).filter(Boolean);
   if (shas.length === 0 || shas.length > KEY_FALLBACK_MAX_COMMITS) return false;
@@ -1052,7 +1074,7 @@ function evaluateBashCommand(event, input, options) {
     const missing = contextBranches(ctx, target).filter(branch => !findRplKeys(branch).size);
     // RPL-392 (review MINOR-01): an existing claude/* branch has a relaxed name rule, so its new commits carry the key check.
     if (missing.length && target.action === "git push" && missing.every(branch => branch?.startsWith("claude/"))
-      && missing.every(branch => newCommitsCarryKeys(ctx.where, branch))) {
+      && missing.every(branch => newCommitsCarryKeys(ctx.where, branch, pushRemoteName(ctx.where, target.remote ?? null)))) {
       continue;
     }
     if (missing.length) {
