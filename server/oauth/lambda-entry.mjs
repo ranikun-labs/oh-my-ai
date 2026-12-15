@@ -164,7 +164,9 @@ export function createOAuthLambdaHandler(options) {
     if (bodyBuffer.length > MAX_OAUTH_BODY_BYTES) return jsonResult(413, { error: "payload_too_large" });
 
     if (path === DISCONNECT_START_PATH) {
-      // 시작 측 계약(누가·어떤 입력으로 핸드오프를 만드는지)은 아직 확정되지 않았다. 닫힌 상태로 둔다 (NOT_RUN).
+      // 이 경로는 Lambda에서 영구히 닫는다(503 유지). 핸드오프 생성은 Core의 POST /api/v1/auth/dev-ai/disconnect/handoff가 맡는다.
+      // 흐름: 브라우저 → Core(핸드오프 생성, nonce 발급) → 브라우저 → Lambda /disconnect/consume.
+      // Lambda가 시작 경로를 가지면 두 곳이 핸드오프를 만들게 되어 계약 위반이다. 보안 계약은 바뀌지 않는다.
       return jsonResult(503, { error: "DisconnectUnavailable", error_description: "연결 해제 시작 경로가 아직 연결되지 않았다." });
     }
     if (path === DISCONNECT_CONSUME_PATH) {

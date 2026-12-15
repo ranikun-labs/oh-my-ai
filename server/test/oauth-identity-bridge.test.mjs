@@ -83,34 +83,84 @@ describe("login_bridge 소비 (계약 §10.2 4단계, §17.2.b 조건식 + purpo
   });
 });
 
-describe("interactionHandler 주입점 (성공도 세션 연결 전이라 503으로 닫는다)", () => {
+describe("interactionHandler: uid·쿠키 게이트 → 소비 → 세션 완료 주입점 (성공은 finishInteraction 뒤에만)", () => {
+  const UID = "test-only-interaction-uid";
+  const CB = "/interaction/login-callback";
+  const okConsumer = (calls) => ({ consume: async () => { calls.n += 1; return { ok: true, accountId: ACCOUNT, clientId: CLIENT_ID, consentedAt: NOW }; } });
+  const make = (consumer, extra = {}) => createLoginInteractionHandler({
+    consumer, callbackPath: CB, nonceParam: "bridge",
+    readCallback: () => ({ bindingHash: BINDING, clientId: CLIENT_ID }),
+    ...extra,
+  });
+  const req = (query, cookie = `_interaction=${UID}`) => ({ path: CB, query, headers: cookie === null ? {} : { cookie } });
+
   test("설정(콜백 경로·nonce 파라미터)이 없으면 만들지 않는다", () => {
     const { consumer } = setup();
     assert.throws(() => createLoginInteractionHandler({ consumer, callbackPath: "", nonceParam: "n" }));
     assert.throws(() => createLoginInteractionHandler({ consumer, callbackPath: "/cb", nonceParam: "" }));
+    assert.throws(() => createLoginInteractionHandler({ consumer, callbackPath: "/cb", nonceParam: "n", finishInteraction: "x" }));
   });
 
-  test("다른 경로는 404이고, 콜백에서 소비에 성공해도 세션을 만들지 않으니 503이다", async () => {
-    const { consumer } = setup();
-    const handler = createLoginInteractionHandler({
-      consumer, callbackPath: "/interaction/login-callback", nonceParam: "bridge",
-      readCallback: () => ({ bindingHash: BINDING, clientId: CLIENT_ID }),
-    });
-    assert.equal((await handler({ path: "/interaction/other", query: "" })).statusCode, 404);
-    const ok = await handler({ path: "/interaction/login-callback", query: `?bridge=${NONCE}` });
-    assert.equal(ok.statusCode, 503);
-    assert.equal(JSON.parse(ok.body).error, "LoginUnavailable");
+  test("다른 경로는 404다", async () => {
+    const calls = { n: 0 };
+    const handler = make(okConsumer(calls));
+    assert.equal((await handler({ path: "/interaction/other", query: "", headers: {} })).statusCode, 404);
+    assert.equal(calls.n, 0);
   });
 
-  test("거부된 콜백은 403 login_denied이다(사유를 구분하지 않는다)", async () => {
-    const { consumer } = setup();
-    const handler = createLoginInteractionHandler({
-      consumer, callbackPath: "/interaction/login-callback", nonceParam: "bridge",
-      readCallback: () => ({ bindingHash: BINDING, clientId: CLIENT_ID }),
-    });
-    const res = await handler({ path: "/interaction/login-callback", query: "?bridge=wrong" });
+  test("상호작용 쿠키가 없으면 403이고 소비하지 않는다", async () => {
+    const calls = { n: 0 };
+    const res = await make(okConsumer(calls))(req(`?bridge=${NONCE}&uid=${UID}`, null));
+    assert.equal(res.statusCode, 403);
+    assert.equal(calls.n, 0);
+  });
+
+  test("uid 불일치면 403이고 소비하지 않는다", async () => {
+    const calls = { n: 0 };
+    const res = await make(okConsumer(calls))(req(`?bridge=${NONCE}&uid=other-uid`));
+    assert.equal(res.statusCode, 403);
+    assert.equal(calls.n, 0);
+  });
+
+  test("uid 파라미터가 없어도 403이다", async () => {
+    const calls = { n: 0 };
+    const res = await make(okConsumer(calls))(req(`?bridge=${NONCE}`));
+    assert.equal(res.statusCode, 403);
+    assert.equal(calls.n, 0);
+  });
+
+  test("소비가 거부되면 403 login_denied이고 finishInteraction을 부르지 않는다", async () => {
+    let finished = 0;
+    const handler = make({ consume: async () => ({ ok: false, status: 403, error: "login_denied" }) }, { finishInteraction: async () => { finished += 1; return { statusCode: 302 }; } });
+    const res = await handler(req(`?bridge=wrong&uid=${UID}`));
     assert.equal(res.statusCode, 403);
     assert.equal(JSON.parse(res.body).error, "login_denied");
+    assert.equal(finished, 0);
+  });
+
+  test("소비 중 저장소 오류는 503 StorageUnavailable이고 finishInteraction을 부르지 않는다", async () => {
+    let finished = 0;
+    const handler = make({ consume: async () => { throw new StorageUnavailableError(new Error("throttle")); } }, { finishInteraction: async () => { finished += 1; return { statusCode: 302 }; } });
+    const res = await handler(req(`?bridge=${NONCE}&uid=${UID}`));
+    assert.equal(res.statusCode, 503);
+    assert.equal(JSON.parse(res.body).error, "StorageUnavailable");
+    assert.equal(finished, 0);
+  });
+
+  test("소비에 성공해도 finishInteraction이 없으면 503 LoginUnavailable(세션 미연결, fail-closed)", async () => {
+    const calls = { n: 0 };
+    const res = await make(okConsumer(calls))(req(`?bridge=${NONCE}&uid=${UID}`));
+    assert.equal(res.statusCode, 503);
+    assert.equal(JSON.parse(res.body).error, "LoginUnavailable");
+    assert.equal(calls.n, 1);
+  });
+
+  test("소비 성공 시에만 finishInteraction을 uid·accountId와 함께 부르고, 그 응답을 낸다", async () => {
+    let seen;
+    const handler = make(okConsumer({ n: 0 }), { finishInteraction: async (ctx) => { seen = ctx; return { statusCode: 302, headers: { location: "https://client.example.test/cb" } }; } });
+    const res = await handler(req(`?bridge=${NONCE}&uid=${UID}`));
+    assert.equal(res.statusCode, 302);
+    assert.deepEqual(seen, { uid: UID, accountId: ACCOUNT, clientId: CLIENT_ID });
   });
 });
 
