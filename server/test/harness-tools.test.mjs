@@ -15,7 +15,7 @@ import * as proc from "../src/tools/harness-procedure.mjs";
 import * as check from "../src/tools/harness-check.mjs";
 import { checkF1Report, validateF1Report } from "../../scripts/f1-report-advisory.mjs";
 import { checkServerBoundary } from "../../scripts/ci/check-server-boundary.mjs";
-import { ToolBusyError } from "../src/tools/tech-hive-check.mjs";
+import { ToolBusyError, TECH_HIVE_RESOURCE_LIMITS } from "../src/tools/tech-hive-check.mjs";
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
 const NAMES = ["harness_route", "harness_procedure", "harness_check"];
@@ -225,6 +225,12 @@ describe("harness_check", () => {
       check.runHarnessCheck({ check: "korean_report", text: "비밀본문RPL277" }, { gate: fullGate }),
       error => error instanceof ToolBusyError,
     );
+  });
+  test("Worker 메모리 상한을 항상 넘긴다 (tech_hive_check와 같은 값, MINOR-1)", () => {
+    const opts = check.harnessWorkerOptions({ check: "korean_report", text: "가" });
+    assert.deepEqual(opts.resourceLimits, TECH_HIVE_RESOURCE_LIMITS);
+    assert.equal(opts.resourceLimits.maxOldGenerationSizeMb, 64);
+    assert.deepEqual(opts.workerData, { args: { check: "korean_report", text: "가" } });
   });
   test("요약 줄은 본문을 넣지 않는다", async () => {
     const out = await check.runHarnessCheck({ check: "f1_structure", text: "비밀본문RPL277" });

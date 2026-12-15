@@ -9,12 +9,14 @@ import { Worker } from "node:worker_threads";
 import { checkF1Report } from "../../../scripts/f1-report-advisory.mjs";
 import { countScripts, isEnglishDominant } from "../../../scripts/lib/korean-report-guard.mjs";
 import { schemaErrors } from "./json-schema-lite.mjs";
-import { createTechHiveGate, ToolBusyError, ToolTimeoutError } from "./tech-hive-check.mjs";
+import { createTechHiveGate, TECH_HIVE_RESOURCE_LIMITS, ToolBusyError, ToolTimeoutError } from "./tech-hive-check.mjs";
 
 export const TOOL_NAME = "harness_check";
 export const TOOL_SCHEMA_VERSION = 1;
 export const HARNESS_CHECK_TIMEOUT_MS = 2000;
 export const HARNESS_CHECK_MAX_CONCURRENT = 2;
+/** Worker 메모리 상한. tech_hive_check와 같은 값을 쓴다 (MINOR-1 반영). */
+export const HARNESS_CHECK_RESOURCE_LIMITS = TECH_HIVE_RESOURCE_LIMITS;
 export const MAX_FINDINGS = 50;
 export const MAX_FINDING_CHARS = 200;
 const WORKER_PATH = fileURLToPath(new URL("./harness-check-worker.mjs", import.meta.url));
@@ -65,6 +67,11 @@ export function evaluateCheck(args) {
   };
 }
 
+/** Worker 생성 옵션. 메모리 상한을 항상 넘긴다 (테스트가 이 함수로 확인한다). */
+export function harnessWorkerOptions(args, resourceLimits = HARNESS_CHECK_RESOURCE_LIMITS) {
+  return { workerData: { args: { check: args.check, text: args.text } }, resourceLimits };
+}
+
 /**
  * Worker에서 판정한다. 시간을 넘기면 끊고 ToolTimeoutError, 동시 상한을 넘기면 ToolBusyError를 던진다.
  * 메시지는 고정 문구이며 본문을 넣지 않는다.
@@ -73,6 +80,7 @@ export function runHarnessCheck(args, {
   timeoutMs = HARNESS_CHECK_TIMEOUT_MS,
   gate = defaultGate,
   workerPath = WORKER_PATH,
+  resourceLimits = HARNESS_CHECK_RESOURCE_LIMITS,
 } = {}) {
   return new Promise((resolve, reject) => {
     if (!gate.tryAcquire()) {
@@ -95,7 +103,7 @@ export function runHarnessCheck(args, {
       fn(value);
     };
     try {
-      worker = new Worker(workerPath, { workerData: { args: { check: args.check, text: args.text } } });
+      worker = new Worker(workerPath, harnessWorkerOptions(args, resourceLimits));
     } catch {
       finish(reject, new Error("검사 실행 실패"));
       return;

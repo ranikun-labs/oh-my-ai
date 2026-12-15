@@ -87,7 +87,7 @@ test("build-package.sh의 입력 목록은 lambda-pilot.sh와 같다", () => {
   assert.deepEqual(grab(BUILD), grab(pilot));
   const zipPilot = pilot.match(/zip -qr -X "\$PKG_ZIP" ([^\n)]+)/);
   assert.ok(zipPilot, "lambda-pilot.sh zip 구성을 찾지 못했다");
-  assert.equal(zipPilot[1].trim(), "server scripts contracts config");
+  assert.equal(zipPilot[1].trim(), "server scripts contracts config skills capabilities");
 });
 
 // 동적 검사: 오프라인으로 두 번 빌드해 같은 digest가 나오는지 본다.
