@@ -8,6 +8,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { DEFAULT_POLICY_PATH, EVIDENCE_PATH, checkReceipt, loadBranchPolicy, loadReviewPolicy, sha256Hex, verifyReviewReceipt, writeReviewReceipt, receiptRoot, buildCheckContext, buildExternalSummary, canonicalSummary } from "./lib/review-receipt.mjs";
 import { parseCliArgs, runRecord } from "./review-receipt.mjs";
+import { evaluateMergeReceiptGuard } from "./lib/review-receipt-merge-guard.mjs";
 
 const policy = loadReviewPolicy(DEFAULT_POLICY_PATH);
 const REPO = "ranikun-labs/fake-repo";
@@ -54,12 +55,15 @@ t("2. external low → 통과", () => {
   const r = check(ext({ grade: "low" }));
   assert.equal(r.ok, true, r.message);
 });
-t("3. external high·gate·expert → 증거 부족으로 차단", () => {
-  for (const g of ["high", "gate", "expert"]) {
+t("3. external high·expert → 증거 부족으로 차단(gate 는 RPL-366: gate_repos 밖 저장소라 여기서도 거부, 아래 RPL-366 블록 참조)", () => {
+  for (const g of ["high", "expert"]) {
     const r = check(ext({ grade: g }));
     assert.equal(r.ok, false, g);
     assert.match(r.message, /EVIDENCE_INSUFFICIENT/);
   }
+  const gateOtherRepo = check(ext({ grade: "gate" }));
+  assert.equal(gateOtherRepo.ok, false);
+  assert.match(gateOtherRepo.message, /gate_repos/);
 });
 t("3b. external + main 승격·base 불명 → 차단(fail-closed)", () => {
   assert.equal(check(ext(), "main").ok, false);
@@ -299,5 +303,130 @@ t("CLI: 외부 검수의 모델·강도 옵션, 누락된 필수 옵션, high �
     assert.equal(v(p, B).ok, true);
   });
 }
+// ---- RPL-366: gate 외부 검수. oh-my-ai(gate_repos)·dev 대상·경계 밖 파일일 때만 인정. 강도는 UNKNOWN 그대로 ----
+const GREPO = "ranikun-labs/oh-my-ai";
+const gate = (o = {}) => ext({ repo: GREPO, grade: "gate", ...o });
+const gcheck = (r, { base = "dev", changed = ["docs/context/x.md"], b = bp, repo = GREPO, pol = policy } = {}) =>
+  checkReceipt(r, { repo, pr: PR, sha: SHA }, pol, null, null, { base, repo, branchPolicy: b, externalChanged: changed });
+// 정책 파일 한 벌을 임시로 만들어 외부 검수 블록만 바꾼다(hasKey=false 면 키 자체를 지운다).
+const mkBp = (extReview, hasKey = true) => {
+  const o = JSON.parse(fs.readFileSync(DEFAULT_POLICY_PATH, "utf8"));
+  if (hasKey) o.external_review = extReview; else delete o.external_review;
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rpl366-pol-")), "p.json");
+  fs.writeFileSync(f, JSON.stringify(o));
+  return loadBranchPolicy(f, { trust: "file" });
+};
+
+t("RPL-366-1. dev 대상 oh-my-ai gate 외부 full(MERGE_READY) → 통과, via external+gate(dev), 강도 UNKNOWN 유지, 경고 1회", () => {
+  const r = gcheck(gate());
+  assert.equal(r.ok, true, r.message);
+  assert.equal(r.via, "external+gate(dev)");
+  assert.equal(r.evidence, EVIDENCE_PATH.unknownAdvisory);
+  assert.match(r.warning, /dev/);
+  assert.equal(gate().reviewer_model, "UNKNOWN");
+  assert.equal(gate().reviewer_effort_effective, "UNKNOWN");
+});
+t("RPL-366-1b. standard 외부 검수의 via 는 기존 값(external+ADVISORY+standard)을 유지한다", () => {
+  const r = gcheck(ext({ repo: GREPO }));
+  assert.equal(r.ok, true, r.message);
+  assert.equal(r.via, "external+ADVISORY+standard");
+});
+t("RPL-366-2. base 가 master·main·null 이면 gate 외부 검수 거부", () => {
+  for (const base of ["master", "main", null]) {
+    const r = gcheck(gate(), { base });
+    assert.equal(r.ok, false, String(base));
+    assert.match(r.message, /base|Owner 확인/);
+  }
+});
+t("RPL-366-3. gate_repos 에 없는 저장소는 거부. 목록이 없거나 형식이 틀리면 전부 거부(fail-closed)", () => {
+  assert.equal(gcheck(ext({ grade: "gate" }), { repo: "ranikun-labs/fake-repo" }).ok, false);
+  const base = ["low", "standard", "gate"];
+  for (const extReview of [{ allowed_grades: base }, { allowed_grades: base, gate_repos: [] }, { allowed_grades: base, gate_repos: "ranikun-labs/oh-my-ai" },
+    { allowed_grades: base, gate_repos: ["not a repo"] }, { allowed_grades: base, gate_repos: [123] }]) {
+    const r = gcheck(gate(), { b: mkBp(extReview) });
+    assert.equal(r.ok, false, JSON.stringify(extReview));
+    assert.match(r.message, /gate_repos/);
+  }
+  assert.equal(gcheck(gate(), { b: mkBp({ allowed_grades: base, gate_repos: [GREPO] }) }).ok, true);
+});
+t("RPL-366-4. Owner 확인 경로(보호 규칙 파일·경계 키워드·신뢰 루트·이름 변경 전 경로)가 바뀌면 gate 외부 검수 거부", () => {
+  const bad = [
+    ["scripts/fixtures/git-rules-section.snapshot.md"],
+    ["scripts/test-git-rules-contract.mjs"],
+    ["scripts/ci/check-rules-snapshot-approval.mjs"],
+    [".github/workflows/rules-snapshot-owner-approval.yml"],
+    ["hooks/session-start.mjs"],
+    ["src/auth/login-note.md"],
+    ["docs/context/x.md", "scripts/test-git-rules-contract.mjs"],
+    ["docs/context/x.md", "scripts/fixtures/git-rules-section.snapshot.md"],
+  ];
+  for (const changed of bad) {
+    const r = gcheck(gate(), { changed });
+    assert.equal(r.ok, false, changed.join(","));
+  }
+  assert.equal(gcheck(gate(), { changed: ["docs/context/x.md", "docs/examples/y.md"] }).ok, true);
+});
+t("RPL-366-5. 정책에 gate 가 없거나 gate 외 등급이 없으면 거부. high 는 정책에 적어도 열리지 않는다", () => {
+  assert.equal(gcheck(gate(), { b: mkBp({ allowed_grades: ["low", "standard"], gate_repos: [GREPO] }) }).ok, false);
+  assert.equal(gcheck(gate(), { b: mkBp(undefined, false) }).ok, false);
+  const wide = mkBp({ allowed_grades: ["low", "standard", "gate", "high", "expert"], gate_repos: [GREPO] });
+  assert.equal(gcheck(gate({ grade: "high" }), { b: wide }).ok, false);
+  assert.equal(gcheck(gate({ grade: "expert" }), { b: wide }).ok, false);
+});
+t("RPL-366-6. gate 등급의 기록 위조(검수 등급을 standard 로 낮춘 기록은 gate PR 에서 인정 안 됨, 검수자 독립성은 그대로)", () => {
+  assert.equal(gcheck(gate({ writer_id: "gpt" })).ok, false);
+  assert.equal(gcheck(gate({ recorded_by: "fake-writer" })).ok, false);
+  assert.equal(gcheck(gate({ owner_confirmation: "맞다" })).ok, false);
+  assert.equal(gcheck(gate({ findings: { blocker: 0, major: 1, minor: 0 } })).ok, false);
+});
+
+// 임시 git 저장소: origin/dev = R0, A(docs), B(docs/context), C(경계 파일), 기준 SHA 조상 관계를 만든다.
+const grepoDir = path.join(tmp, "gate-repo");
+fs.mkdirSync(grepoDir, { recursive: true });
+const ggit = (...a) => execFileSync("git", ["-C", grepoDir, "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const gcommit = (rel, text) => { fs.mkdirSync(path.dirname(path.join(grepoDir, rel)), { recursive: true }); fs.writeFileSync(path.join(grepoDir, rel), text); ggit("add", "-A"); ggit("commit", "-q", "-m", rel); return ggit("rev-parse", "HEAD"); };
+ggit("init", "-q");
+const GR0 = gcommit("README.md", "r\n");
+ggit("update-ref", "refs/remotes/origin/dev", GR0);
+const GA = gcommit("docs/a.md", "a\n");
+const GB = gcommit("docs/context/b.md", "b\n");
+const GC = gcommit("scripts/lib/review-receipt.mjs", "// changed\n");
+const gRoot = receiptRoot(env);
+let gpr = 600;
+const gfull = (p, sha, o = {}) => writeReviewReceipt(gate({ pr: p, head_sha: sha, ...o }), { root: gRoot });
+const gdelta = (p, sha, base, o = {}) => writeReviewReceipt(gate({ pr: p, head_sha: sha, review_kind: "delta", base_sha: base, delta_grade: "low", ...o }), { root: gRoot });
+const gverify = (p, sha, base = "dev") => verifyReviewReceipt({ repo: GREPO, pr: p, sha, env, root: gRoot, cwd: grepoDir, base, branchPolicy: bp });
+
+t("RPL-366-7. gate 외부 Delta: 기준 gate full 이 MERGE_READY 이고 조상이며 경계 밖이면 통과, 경계 파일이면 거부", () => {
+  let p = ++gpr; gfull(p, GA); gdelta(p, GB, GA);
+  const ok = gverify(p, GB);
+  assert.equal(ok.ok, true, ok.message);
+  assert.match(ok.note, /external\+gate\(dev\)/);
+  p = ++gpr; gfull(p, GA); gdelta(p, GC, GA);
+  const bad = gverify(p, GC);
+  assert.equal(bad.ok, false);
+  assert.match(bad.message, /안전 경계|Owner 확인/);
+});
+t("RPL-366-8. gate 외부 Delta: 기준 full 에 BLOCKER·MAJOR 가 남아 있거나 base 가 master 면 거부", () => {
+  let p = ++gpr; gfull(p, GA, { verdict: "CHANGES_REQUIRED", findings: { blocker: 1, major: 0, minor: 0 } }); gdelta(p, GB, GA);
+  assert.equal(gverify(p, GB).ok, false);
+  p = ++gpr; gfull(p, GA); gdelta(p, GB, GA);
+  assert.equal(gverify(p, GB, "master").ok, false);
+});
+
+// 병합 가드 통합: 같은 저장소·영수증으로 evaluateMergeReceiptGuard 를 호출한다. 정책은 파일 값(file)으로 읽고, base 는 deps 로 준다.
+const guardCmd = (p, sha, method = "rebase") => `gh api -X PUT repos/${GREPO}/pulls/${p}/merge${method === null ? "" : ` -f merge_method=${method}`} -f sha=${sha}`;
+const guard = (command, base) => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command }, cwd: grepoDir }, env, { resolveBase: () => base, policyPath: DEFAULT_POLICY_PATH, policyTrust: "file" });
+t("RPL-366-9. 가드 통합: dev·rebase·정확한 SHA 의 gate 외부 영수증은 통과, merge_method 생략·base main 은 거부", () => {
+  const p = ++gpr; gfull(p, GA);
+  assert.equal(guard(guardCmd(p, GA), "dev"), null);
+  const omitted = guard(guardCmd(p, GA, null), "dev");
+  assert.equal(omitted?.hookSpecificOutput?.permissionDecision, "deny");
+  const onMain = guard(guardCmd(p, GA), "main");
+  assert.equal(onMain?.hookSpecificOutput?.permissionDecision, "deny");
+  const onMaster = guard(guardCmd(p, GA), "master");
+  assert.equal(onMaster?.hookSpecificOutput?.permissionDecision, "deny");
+});
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`${n} passed`);

@@ -10,6 +10,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveUserLocalStateRoot } from "./user-local-state.mjs";
 import { loadExecutionPolicy, resolveReviewGrade, REVIEW_GRADES, EFFORT_LEVELS } from "./model-policy.mjs";
+// RPL-366: 보호 규칙 파일 목록은 병합 Owner 승인 검사기가 정본이다. 이 모듈을 가져와도 부작용은 없다(main 가드만 실행).
+import { PROTECTED_PATHS } from "../ci/check-rules-snapshot-approval.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_POLICY_PATH = path.resolve(HERE, "..", "..", "config", "review-policy.json");
@@ -55,6 +57,21 @@ export const UNKNOWN_ALLOW_LABEL = "dev+low";
 export const EVIDENCE_MODES = Object.freeze(["ADVISORY", "STRICT"]);
 // 코드 상한: ADVISORY 를 줄 수 있는 등급. 정책 파일이 high·gate 를 ADVISORY 로 바꿔도 무시한다(정책으로 넓히지 못하게 한다).
 export const ADVISORY_CEILING = Object.freeze(["low", "standard"]);
+// RPL-366: 외부 검수로 인정할 수 있는 등급 상한. gate 는 gateExternalProblem 의 조건(저장소 목록·dev 한정·경계 밖 파일)을 모두 맞춰야 인정한다.
+export const EXTERNAL_GRADE_CEILING = Object.freeze(["low", "standard", "gate"]);
+// RPL-366: gate 외부 검수를 인정하는 base 브랜치(정확히 이 이름만). main·master 는 gate 외부 검수로 열지 않는다.
+export const GATE_EXTERNAL_BASE = "dev";
+export const GATE_EXTERNAL_VIA = "external+gate(dev)";
+export const GATE_EXTERNAL_WARNING = "경고: gate 등급 외부 검수는 dev 대상 PR 에서만 인정합니다. 검수 강도는 확인하지 못해(UNKNOWN) 근거로 쓰지 않았습니다";
+// RPL-366: gate 외부 검수에서 Owner 확인 경로로 남기는 신뢰 루트(보수적 기본값). Owner 결정이 나면 이 상수만 바꾼다.
+export const GATE_OWNER_TRUST_ROOTS = Object.freeze([
+  "scripts/review-receipt*.mjs",
+  "scripts/lib/review-receipt*.mjs",
+  "config/review-policy.json",
+  "scripts/ci/**",
+  ".github/workflows/**",
+  "hooks/**",
+]);
 export const FALLBACK_EVIDENCE_MODE = Object.freeze({ default: "STRICT", grades: Object.freeze({ low: "ADVISORY" }) });
 // 판정 세 갈래 라벨(결과 evidence 필드): observed(관측 강도로 판정), policy-proof(관측 강도 + 비공개 정책 대조),
 // unknown-advisory(강도 미확인, ADVISORY 허용, 경고 1회), unknown-no-condition(강도 조건 없는 등급이라 UNKNOWN 무관).
@@ -236,14 +253,18 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
     }
   }
   // RPL-511: external_review.allowed_grades. 등급 이름 배열만 받고 ADVISORY 상한 밖 등급은 버린다. 형식이 틀리면 전부 거부(빈 목록).
+  // RPL-366: gate 외부 검수는 gate_repos(저장소 이름 배열)에 있는 저장소에서만 연다. 형식이 틀리면 빈 목록(fail-closed).
   if (raw?.external_review !== undefined) {
     const ag = raw.external_review?.allowed_grades;
+    const gr = raw.external_review?.gate_repos;
     if (!Array.isArray(ag) || ag.some((g) => typeof g !== "string" || !GRADE_ORDER.includes(g))) {
       out.warnings.push("external_review.allowed_grades 는 등급 이름 배열이어야 합니다 → 외부 검수 거부");
     } else {
-      const kept = ag.filter((g) => ADVISORY_CEILING.includes(g));
-      if (kept.length !== ag.length) out.warnings.push(`external_review.allowed_grades: ${ADVISORY_CEILING.join("|")} 밖의 등급은 무시합니다`);
-      out.externalReview = Object.freeze({ allowedGrades: Object.freeze(kept) });
+      const kept = ag.filter((g) => EXTERNAL_GRADE_CEILING.includes(g));
+      if (kept.length !== ag.length) out.warnings.push(`external_review.allowed_grades: ${EXTERNAL_GRADE_CEILING.join("|")} 밖의 등급은 무시합니다`);
+      const repos = gr === undefined ? [] : Array.isArray(gr) && gr.every((r) => typeof r === "string" && isValidRepo(r)) ? gr : [];
+      if (gr !== undefined && repos.length !== gr.length) out.warnings.push("external_review.gate_repos 는 owner/repo 이름 배열이어야 합니다 → gate 외부 검수 거부");
+      out.externalReview = Object.freeze({ allowedGrades: Object.freeze(kept), gateRepos: Object.freeze(repos) });
     }
   }
   return out;
@@ -893,6 +914,8 @@ export function externalCoverProblem({ grade, prGrade = grade, repo, base, chang
     return `안전 경계 파일이 바뀐 PR 은 외부 검수로 인정하지 않습니다(${boundary.slice(0, 3).join(", ")}). 관측 가능한 독립 검수가 필요합니다`;
   }
   const bp = branchPolicy ?? loadActiveBranchPolicy();
+  // RPL-366: gate(검수 등급 또는 PR 등급)은 별도 조건(gateExternalProblem)으로만 판정한다. 기존 low·standard 경로는 그대로다.
+  if (grade === "gate" || prGrade === "gate") return gateExternalProblem({ grade, prGrade, repo, base, paths, policy, bp });
   const allowed = bp?.externalReview?.allowedGrades ?? [];
   if (!allowed.includes(grade) || !allowed.includes(prGrade)) {
     return `외부 검수는 정책(external_review.allowed_grades: ${allowed.join("·") || "없음"})이 허용한 등급에서만 인정됩니다(검수 등급 ${grade}). 관측 가능한 독립 검수가 필요합니다`;
@@ -903,11 +926,34 @@ export function externalCoverProblem({ grade, prGrade = grade, repo, base, chang
   return null;
 }
 
+// RPL-366: gate 외부 검수 인정 조건. 모두 충족해야 인정한다(하나라도 빠지면 거부, fail-closed). 강도는 여전히 UNKNOWN 이며 근거가 아니다.
+// (a) 정책 allowed_grades 에 gate·검수 등급·PR 등급이 모두 있다. (b) repo 가 gate_repos 에 있다. (c) base 가 정확히 dev 이고 통합 브랜치다.
+// (d) 변경 파일이 Owner 확인 경로(PROTECTED_PATHS, 경계 파일·키워드, 신뢰 루트)에 하나도 없다. 호출 전에 경계 파일 검사는 끝나 있다(externalCoverProblem).
+function gateExternalProblem({ grade, prGrade, repo, base, paths, policy, bp }) {
+  const allowed = bp?.externalReview?.allowedGrades ?? [];
+  const gateRepos = bp?.externalReview?.gateRepos ?? [];
+  if (![grade, prGrade, "gate"].every((g) => allowed.includes(g))) {
+    return `gate 외부 검수는 정책(external_review.allowed_grades)에 gate 가 있을 때만 인정됩니다(허용: ${allowed.join("·") || "없음"})`;
+  }
+  if (!gateRepos.includes(repo)) {
+    return `gate 외부 검수는 정책 gate_repos 에 등록된 저장소에서만 인정됩니다(저장소: ${repo ?? "알 수 없음"})`;
+  }
+  if (base !== GATE_EXTERNAL_BASE || !isIntegrationBase(repo, base, bp)) {
+    return `gate 외부 검수는 base 가 정확히 ${GATE_EXTERNAL_BASE} 인 PR 에서만 인정됩니다(base: ${base ?? "알 수 없음"}, main·master 거부)`;
+  }
+  const owner = paths.filter((f) => PROTECTED_PATHS.includes(f) || isBoundaryPath(f, policy.delta) || GATE_OWNER_TRUST_ROOTS.some((g) => globToRe(g).test(f)));
+  if (owner.length > 0) {
+    return `gate 외부 검수는 Owner 확인 경로(보호 규칙·경계·신뢰 루트)가 바뀐 PR 에서 인정하지 않습니다(${owner.slice(0, 3).join(", ")}). 관측 가능한 독립 검수가 필요합니다`;
+  }
+  return null;
+}
+
 function externalCover(receipt, grade, opts = {}, policy = null) {
   const problem = externalCoverProblem({
     grade, prGrade: receipt.grade, repo: opts.repo, base: opts.base, changedPaths: opts.externalChanged, policy, branchPolicy: opts.branchPolicy ?? null,
   });
   if (problem) return { ok: false, reason: RECEIPT_REASON.evidence, message: `${EVIDENCE_TAG}: ${problem}` };
+  if (grade === "gate" || receipt.grade === "gate") return { ok: true, via: GATE_EXTERNAL_VIA, warning: GATE_EXTERNAL_WARNING };
   return { ok: true, via: `external+${advisoryVia(grade)}` };
 }
 
