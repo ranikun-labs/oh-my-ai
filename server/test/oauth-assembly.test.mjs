@@ -9,6 +9,7 @@ import { createConsentStore } from "../oauth/consent-store.mjs";
 import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
 import { DISCONNECT_PAGE_HTML, buildDisconnectPageHtml, disconnectPageResponse } from "../oauth/disconnect-page.mjs";
 import { createBacklinkEnumerator } from "../oauth/backlink-proof.mjs";
+import { createDynamoAdapterFactory } from "../oauth/dynamo-adapter.mjs";
 import { createDisconnectService, createFamilyRevoke } from "../oauth/disconnect.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
@@ -408,7 +409,7 @@ describe("해제 완료 페이지 GET /disconnect/consume (정적 HTML, CSP, 상
       const loc = { hash, pathname: "/disconnect/consume" };
       const hist = { replaceState: (...a) => replaced.push(a) };
       const fetchStub = async (url, opts) => { calls.push({ url, opts }); return fetchImpl(); };
-      const ctx = { document: doc, location: loc, history: hist, fetch: fetchStub, URLSearchParams, console };
+      const ctx = { document: doc, location: loc, history: hist, fetch: fetchStub, URLSearchParams, console, setTimeout: () => 0, clearTimeout: () => {} };
       vm.runInNewContext(script, ctx);
       await new Promise((resolve) => setImmediate(resolve)); // 마이크로태스크 체인 소진
       return { text: status.textContent, calls, replaced };
@@ -589,7 +590,7 @@ describe("라운드 11 · 완료 페이지 '다시 시도' 링크(미완료일 �
       location: { hash, pathname: "/disconnect/consume" },
       history: { replaceState: () => {} },
       fetch: async () => ({ ok: true, json: async () => ({ status: ctx.__next }) }),
-      URLSearchParams, console,
+      URLSearchParams, console, setTimeout: () => 0, clearTimeout: () => {},
     };
     return { ctx, status, link, script };
   };
@@ -626,6 +627,77 @@ describe("라운드 11 · 완료 페이지 '다시 시도' 링크(미완료일 �
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(inProgress.status.textContent, "진행 중");
     assert.equal(inProgress.link.hidden, true, "진행 중에는 링크가 없다");
+  });
+});
+
+describe("라운드 12 · 완료 페이지는 모든 경로를 완료 또는 미완료로 끝낸다(진행 중에 머물지 않는다)", () => {
+  const frag = `#nonce=${"A".repeat(43)}&interactionUid=${"B".repeat(43)}`;
+  const page = () => DISCONNECT_PAGE_HTML.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const harness = ({ fetchImpl, timers }) => {
+    const status = { textContent: "진행 중" };
+    const link = { hidden: true };
+    const ctx = {
+      document: { getElementById: (id) => (id === "status" ? status : id === "retry" ? link : null) },
+      location: { hash: frag, pathname: "/disconnect/consume" },
+      history: { replaceState: () => {} },
+      fetch: fetchImpl, URLSearchParams, console,
+      setTimeout: (fn) => { timers.push(fn); return timers.length; },
+      clearTimeout: () => {},
+    };
+    return { ctx, status, link };
+  };
+
+  test("JSON 파싱 실패는 미완료다", async () => {
+    const timers = [];
+    const h = harness({ fetchImpl: async () => ({ ok: true, json: async () => { throw new SyntaxError("bad"); } }), timers });
+    vm.runInNewContext(page(), h.ctx);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.status.textContent, "미완료");
+    assert.equal(h.link.hidden, false);
+  });
+
+  test("응답이 오지 않으면 시간 초과로 미완료가 되고, 뒤늦은 완료 응답은 상태를 바꾸지 않는다", async () => {
+    const timers = [];
+    let resolveFetch;
+    const h = harness({ fetchImpl: () => new Promise((resolve) => { resolveFetch = resolve; }), timers });
+    vm.runInNewContext(page(), h.ctx);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.status.textContent, "진행 중", "시간 초과 전에는 진행 중이다");
+    assert.equal(timers.length, 1, "시간 초과 타이머가 걸린다");
+    timers[0](); // 시간 초과 발화
+    assert.equal(h.status.textContent, "미완료");
+    resolveFetch({ ok: true, json: async () => ({ status: "completed" }) }); // 뒤늦은 완료 응답
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.status.textContent, "미완료", "한 번 정한 상태는 바뀌지 않는다");
+  });
+});
+
+describe("라운드 12 · 봉인 읽기 실패는 발급만 거부하고 폐기하지 않는다(MINOR)", () => {
+  test("봉인 읽기 실패: 발급은 거부되지만 Grant는 폐기 표식이 없다", async () => {
+    const ddb = createFakeDynamo({ schemas: { ["test-seal-read"]: Object.freeze(["pk"]) } });
+    const adapter = createDynamoAdapterFactory({
+      client: ddb.client, commands, tableName: "live-token-table", now: () => 100,
+      grantBacklink: async () => ({ consentedAt: 100 }),
+      grantSeal: async () => { throw new Error("timeout"); },
+    })("Grant");
+    await assert.rejects(adapter.upsert("g-seal-read", { accountId: ACCOUNT, clientId: CLIENT_ID, grantId: "g-seal-read" }, 3600));
+    assert.equal(ddb.rawGet("live-token-table", { pk: "Grant#g-seal-read" }).revoked, undefined, "읽기 실패로는 폐기하지 않는다");
+  });
+});
+
+describe("라운드 12 · oidc-provider 재사용 실행 확인: 같은 grantId 재저장", () => {
+  test("provider.Grant.find로 불러와 save하면 같은 grantId로 저장되고, 같은 동의면 재저장이 허용된다", async () => {
+    const ddb = newDynamo();
+    await seed(ddb);
+    const { service, consentStore } = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW });
+    await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "reuse-1" });
+    const first = new service.provider.Grant({ clientId: CLIENT_ID, accountId: ACCOUNT });
+    first.addResourceScope(RESOURCE, "mcp:read");
+    const grantId = await first.save();
+    const reloaded = await service.provider.Grant.find(grantId);
+    assert.ok(reloaded, "기존 Grant를 찾는다");
+    const again = await reloaded.save();
+    assert.equal(again, grantId, "같은 grantId로 재저장된다(details.grantId 재사용 경로)");
   });
 });
 

@@ -201,37 +201,93 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
     await assert.rejects(backlink({ accountId: ACC, clientId: CLI, grantId: "late-issue" }));
   });
 
-  test("(3) 재동의 후 새 Family(consentedAt > :d)는 보존되고 옛 Family는 폐기된다(실제 발급 경로, consentedAt 저장 확인)", async () => {
+  test("(3) 부분 실패 → 재동의 → 재시도: 옛 Family는 재시도에서 폐기되고, 재동의 Family(consentedAt > :d)는 보존된다", async () => {
+    const ddb = createFakeDynamo({ schemas: { ["test-consent-reconsent"]: Object.freeze(["pk"]) } });
     const consentTable = "test-consent-reconsent";
-    const ddb = createFakeDynamo({ schemas: { [consentTable]: Object.freeze(["pk"]) } });
     const tokenTable = "live-token-table";
     const consent = createConsentStore({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD, syncState: () => "synced" });
     await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "old" });
-    // 옛 Family 발급
     const backlinkOld = createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD });
     const adapterOld = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: tokenTable, now: () => T_OLD, grantBacklink: backlinkOld });
     await adapterOld("Grant").upsert("g-old", { accountId: ACC, clientId: CLI, grantId: "g-old" }, 3600);
     assert.equal(ddb.rawGet(tokenTable, { pk: "Grant#g-old" }).consentedAt, T_OLD, "발급이 근거로 삼은 동의 시각이 Grant에 남는다");
-    // 해제
+    let failFirst = true;
     const disc = createDisconnectService({
       consent, familyRevoke: createFamilyRevoke({
         enumerate: createBacklinkEnumerator({ client: ddb.client, commands: fakeCommands, grantTable: tokenTable, consentTable }),
-        revokeGrant: async (id) => ddb.client.send(new fakeCommands.UpdateCommand({ TableName: tokenTable, Key: { pk: `Grant#${id}` }, UpdateExpression: "SET #r = :t", ExpressionAttributeNames: { "#r": "revoked" }, ExpressionAttributeValues: { ":t": true } })),
+        revokeGrant: async (id) => {
+          if (failFirst) throw new Error("boom"); // 1차 시도: 폐기 중 장애
+          return ddb.client.send(new fakeCommands.UpdateCommand({ TableName: tokenTable, Key: { pk: `Grant#${id}` }, UpdateExpression: "SET #r = :t", ExpressionAttributeNames: { "#r": "revoked" }, ExpressionAttributeValues: { ":t": true } }));
+        },
         confirmRevoked: async (id) => ddb.rawGet(tokenTable, { pk: `Grant#${id}` })?.revoked === true,
       }),
       store: { client: ddb.client, commands: fakeCommands, tableName: tokenTable }, now: () => D, newId: () => "dx-3",
     });
-    assert.equal((await disc.consume({ accountId: ACC, clientId: CLI, disconnectKey: "k3" })).status, "completed");
-    assert.equal(ddb.rawGet(tokenTable, { pk: "Grant#g-old" }).revoked, true);
-    // 재동의(해제 뒤) 후 새 Family
+    assert.equal((await disc.consume({ accountId: ACC, clientId: CLI, disconnectKey: "k3" })).status, "incomplete", "1차는 미완료");
+    // 재동의(해제 뒤)
     await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_LATE, consentRef: "new" });
     const backlinkNew = createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_LATE });
     const adapterNew = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: tokenTable, now: () => T_LATE, grantBacklink: backlinkNew });
     await adapterNew("Grant").upsert("g-new", { accountId: ACC, clientId: CLI, grantId: "g-new" }, 3600);
+    failFirst = false;
     const again = await disc.consume({ accountId: ACC, clientId: CLI, disconnectKey: "k3" });
-    assert.equal(again.status, "completed");
+    assert.equal(again.status, "completed", "재시도는 완료");
+    assert.equal(again.disconnectId, "dx-3", "같은 키는 같은 disconnectId");
+    assert.equal(ddb.rawGet(tokenTable, { pk: "Grant#g-old" }).revoked, true, "옛 Family는 폐기된다");
     assert.equal(ddb.rawGet(tokenTable, { pk: "Grant#g-new" }).revoked, undefined, "재동의 Family는 보존된다");
   });
+
+  test("(MAJOR-2) 옛 Grant를 재동의 뒤 다시 쓰면 거부되고 동의 시각이 바뀌지 않는다", async () => {
+    const ddb = createFakeDynamo({ schemas: { ["test-consent-resave"]: Object.freeze(["pk"]) } });
+    const consentTable = "test-consent-resave";
+    const tokenTable = "live-token-table";
+    const consent = createConsentStore({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD, syncState: () => "synced" });
+    await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "old" });
+    const adapterAt = (t, consentedAt) => createDynamoAdapterFactory({
+      client: ddb.client, commands: fakeCommands, tableName: tokenTable, now: () => t,
+      grantBacklink: createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => t }),
+    })("Grant");
+    await adapterAt(T_OLD).upsert("g-same", { accountId: ACC, clientId: CLI, grantId: "g-same" }, 3600);
+    await adapterAt(T_OLD).upsert("g-same", { accountId: ACC, clientId: CLI, grantId: "g-same" }, 3600); // 같은 동의로 재저장은 허용
+    assert.equal(ddb.rawGet(tokenTable, { pk: "Grant#g-same" }).consentedAt, T_OLD);
+    await consent.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-m2", disconnectedAt: D });
+    await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_LATE, consentRef: "new" });
+    await assert.rejects(adapterAt(T_LATE).upsert("g-same", { accountId: ACC, clientId: CLI, grantId: "g-same" }, 3600));
+    assert.equal(ddb.rawGet(tokenTable, { pk: "Grant#g-same" }).consentedAt, T_OLD, "동의 시각은 옛 값 그대로다");
+  });
+
+  test("(2-통합) 백링크 → 해제 마커 → 열거 → 늦은 Grant 쓰기: 봉인이 폐기하고 해제는 완료된다", async () => {
+    const ddb = createFakeDynamo({ schemas: { ["test-consent-order"]: Object.freeze(["pk"]) } });
+    const consentTable = "test-consent-order";
+    const tokenTable = "live-token-table";
+    const consent = createConsentStore({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD, syncState: () => "synced" });
+    await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "o" });
+    // 1) 백링크: grantId가 동의 기록에 먼저 들어간다(Grant 쓰기 전).
+    await createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD })({ accountId: ACC, clientId: CLI, grantId: "g-late" });
+    // 2) 해제 마커(같은 동의 시각보다 뒤)
+    await consent.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-ord", disconnectedAt: D });
+    // 3) 열거: Grant 항목이 아직 없으므로 부재 후보다
+    const enumerate = createBacklinkEnumerator({ client: ddb.client, commands: fakeCommands, grantTable: tokenTable, consentTable });
+    assert.deepEqual(await enumerate({ accountId: ACC, clientId: CLI }), { complete: true, grants: [{ grantId: "g-late", absent: true }] });
+    // 4) 늦은 Grant 쓰기: 봉인이 마커 >= 동의 시각을 보고 폐기하고 발급을 거부한다
+    const seal = createGrantSeal({ client: ddb.client, commands: fakeCommands, tableName: consentTable });
+    const lateAdapter = createDynamoAdapterFactory({
+      client: ddb.client, commands: fakeCommands, tableName: tokenTable, now: () => T_OLD,
+      grantBacklink: async () => ({ consentedAt: T_OLD }), grantSeal: seal,
+    })("Grant");
+    await assert.rejects(lateAdapter.upsert("g-late", { accountId: ACC, clientId: CLI, grantId: "g-late" }, 3600));
+    assert.equal(ddb.rawGet(tokenTable, { pk: "Grant#g-late" }).revoked, true);
+    // 5) 재시도: 부재가 아니라 폐기 표식으로 확인되어 완료된다
+    const disc = createDisconnectService({
+      consent, familyRevoke: createFamilyRevoke({
+        enumerate, revokeGrant: async () => {}, // 이미 폐기 표식이 있다(봉인이 찍었다). 멱등 no-op
+        confirmRevoked: async (id) => ddb.rawGet(tokenTable, { pk: `Grant#${id}` }) === undefined || ddb.rawGet(tokenTable, { pk: `Grant#${id}` }).revoked === true,
+      }),
+      store: { client: ddb.client, commands: fakeCommands, tableName: tokenTable }, now: () => D, newId: () => "dx-ord",
+    });
+    assert.equal((await disc.consume({ accountId: ACC, clientId: CLI, disconnectKey: "k-ord" })).status, "completed");
+  });
+
 });
 
 describe("라운드 11 · 쓰기 뒤 봉인 확인: 발급과 해제 경쟁을 막는다", () => {

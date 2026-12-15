@@ -530,3 +530,19 @@ describe("라운드 6 · 매핑 확정 뒤에만 마커를 쓰고, 부분 실패
     assert.equal(consent.calls.length, 0);
   });
 });
+
+describe("라운드 12 · 폐기 범위는 마커와 같은 :d(= 해제 시각 + 10초)다 (MAJOR-1 경계)", () => {
+  test("consentedAt = :d는 폐기, :d + 1은 보존", async () => {
+    const client = memoryClient();
+    const clock = { t: 1000 }; // 해제 시각 t, 마커·범위 :d = t + 10 = 1010
+    const consent = fakeConsent();
+    const fam = fakeFamily();
+    fam.add(ACCOUNT, CLIENT, "at-d", 1010);
+    fam.add(ACCOUNT, CLIENT, "after-d", 1011);
+    const r = await service({ client, consent, familyRevoke: fam.familyRevoke, clock }).consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY });
+    assert.equal(r.status, "completed");
+    assert.deepEqual([...fam.revoked], ["at-d"]);
+    assert.equal(consent.calls[0].disconnectedAt, 1000, "마커 인자는 해제 시각이고, 가산은 기록 쪽이 한다");
+  });
+});
+
