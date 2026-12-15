@@ -1,0 +1,259 @@
+// RPL-277 V0.1: 하네스 읽기 전용 도구 3개 테스트 (node:test). 네트워크·AWS 없이 로컬 파일과 인메모리 MCP만 쓴다.
+// 검사: 입력 검증(정상·경계·과대), 후보 선택(hidden 제외·최대 3개·요청 원문 미노출), 절차 요약(비공개 필드 미노출),
+// 구조·언어 검사(판정 재사용), F1 advisory 기존 동작 회귀, 서버 경계 검사.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, test } from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createMcpServer, buildTools } from "../src/app.mjs";
+import * as route from "../src/tools/harness-route.mjs";
+import * as proc from "../src/tools/harness-procedure.mjs";
+import * as check from "../src/tools/harness-check.mjs";
+import { checkF1Report, validateF1Report } from "../../scripts/f1-report-advisory.mjs";
+import { checkServerBoundary } from "../../scripts/ci/check-server-boundary.mjs";
+import { ToolBusyError, TECH_HIVE_RESOURCE_LIMITS } from "../src/tools/tech-hive-check.mjs";
+
+const REPO = fileURLToPath(new URL("../../", import.meta.url));
+const NAMES = ["harness_route", "harness_procedure", "harness_check"];
+const readRepo = rel => fs.readFileSync(path.join(REPO, rel), "utf8");
+
+// 색인 픽스처: hidden 스킬, 같은 키워드를 가진 스킬 4개, 이름 일치 스킬을 준비한다.
+const INDEX = {
+  schema_version: 1,
+  skills: [
+    { name: "alpha-report", summary: "알파 보고", routing: { visibility: "contextual", risk_level: "low", task_types: ["reporting"], triggers: [{ kind: "keyword", values: ["보고서"] }] } },
+    { name: "beta-report", summary: "베타 보고", routing: { visibility: "contextual", risk_level: "medium", triggers: [{ kind: "keyword", values: ["보고서"] }] } },
+    { name: "gamma-report", summary: "감마 보고", routing: { visibility: "contextual", triggers: [{ kind: "keyword", values: ["보고서"] }, { kind: "keyword", values: ["정리"] }] } },
+    { name: "delta-report", summary: "델타 보고", routing: { visibility: "contextual", triggers: [{ kind: "keyword", values: ["보고서"] }] } },
+    { name: "secret-hidden", summary: "숨김 스킬", routing: { visibility: "hidden", risk_level: "low", triggers: [{ kind: "keyword", values: ["보고서"] }] } },
+    { name: "intent-skill", summary: "의도 스킬", routing: { visibility: "contextual", triggers: [{ kind: "intent", values: ["plan_feature"] }] } },
+  ],
+};
+
+describe("등록과 읽기 전용 표시", () => {
+  test("buildTools에 harness 도구 3개가 읽기 전용으로 있다", () => {
+    const tools = buildTools({ env: {} });
+    for (const name of NAMES) {
+      const t = tools.find(x => x.name === name);
+      assert.ok(t, `${name} 가 없다`);
+      assert.equal(t.annotations.readOnlyHint, true);
+      assert.equal(t.annotations.destructiveHint, false);
+      assert.ok(t.description.length > 0);
+    }
+  });
+
+  test("tools/list와 tools/call이 harness_route를 구조화 결과로 돌려준다 (요청 원문은 되돌아오지 않는다)", async () => {
+    const server = createMcpServer({ env: {}, harnessRouteIndex: INDEX });
+    const [clientT, serverT] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverT);
+    const client = new Client({ name: "harness-test", version: "0.0.0" });
+    await client.connect(clientT);
+    try {
+      const { tools } = await client.listTools();
+      for (const name of NAMES) assert.ok(tools.some(t => t.name === name), `tools/list 에 ${name} 가 없다`);
+      const marker = "요청고유마커RPL277ROUTE";
+      const res = await client.callTool({ name: "harness_route", arguments: { request: `보고서 정리 ${marker}` } });
+      assert.notEqual(res.isError, true);
+      assert.ok(res.structuredContent.candidates.length >= 1);
+      assert.equal(JSON.stringify(res).includes(marker), false, "응답에 요청 원문이 되돌아왔다");
+      const bad = await client.callTool({ name: "harness_route", arguments: { request: "" } });
+      assert.equal(bad.isError, true);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+});
+
+describe("harness_route 입력 검증", () => {
+  test("정상 입력은 통과한다", () => {
+    assert.deepEqual(route.validateToolInput({ request: "보고서 써줘" }), []);
+    assert.deepEqual(route.validateToolInput({ request: "보고서", task_type: "reporting" }), []);
+  });
+  test("경계: 2000자는 통과, 2001자는 거부", () => {
+    assert.deepEqual(route.validateToolInput({ request: "가".repeat(2000) }), []);
+    assert.ok(route.validateToolInput({ request: "가".repeat(2001) }).length > 0);
+  });
+  test("빈 요청, 필드 누락, 추가 필드, 잘못된 task_type은 거부", () => {
+    assert.ok(route.validateToolInput({ request: "" }).length > 0);
+    assert.ok(route.validateToolInput({}).length > 0);
+    assert.ok(route.validateToolInput({ request: "a", extra: 1 }).length > 0);
+    assert.ok(route.validateToolInput({ request: "a", task_type: "bad value!" }).length > 0);
+  });
+  test("입력 오류 메시지에 요청 원문을 넣지 않는다", () => {
+    const errors = route.validateToolInput({ request: "비밀문자열RPL277", task_type: "x y" });
+    assert.equal(JSON.stringify(errors).includes("비밀문자열RPL277"), false);
+  });
+});
+
+describe("harness_route 후보 선택", () => {
+  test("hidden 스킬은 제외하고 후보는 최대 3개다", () => {
+    const out = route.runHarnessRoute({ request: "보고서 정리" }, { index: INDEX });
+    const names = out.candidates.map(c => c.name);
+    assert.ok(names.length <= route.MAX_CANDIDATES);
+    assert.equal(names.includes("secret-hidden"), false, "hidden 스킬이 노출됐다");
+    assert.equal(out.candidates.length, 3, "일치하는 스킬이 4개인데 3개로 자르지 않았다");
+  });
+  test("점수 순서: task_type 일치가 우선이고, 같은 점수는 이름순이다", () => {
+    const out = route.runHarnessRoute({ request: "보고서", task_type: "reporting" }, { index: INDEX });
+    assert.equal(out.candidates[0].name, "alpha-report");
+    assert.deepEqual(out.candidates.slice(1).map(c => c.name), ["beta-report", "delta-report"]);
+  });
+  test("intent 값이 task_type과 같으면 일치한다", () => {
+    const out = route.runHarnessRoute({ request: "계획 짜줘", task_type: "plan_feature" }, { index: INDEX });
+    assert.equal(out.candidates[0].name, "intent-skill");
+  });
+  test("일치가 없으면 후보는 빈 배열이고 안내 문장을 준다", () => {
+    const out = route.runHarnessRoute({ request: "전혀 관련 없는 문장 zzqqxx" }, { index: INDEX });
+    assert.deepEqual(out.candidates, []);
+    assert.equal(typeof out.note, "string");
+  });
+  test("각 후보는 계약 형식이고 next는 harness_procedure 안내다", () => {
+    const out = route.runHarnessRoute({ request: "보고서" }, { index: INDEX });
+    assert.deepEqual(route.outputErrors(out), []);
+    for (const c of out.candidates) {
+      assert.match(c.next, /harness_procedure/);
+      assert.ok(["low", "medium", "high"].includes(c.risk_level));
+    }
+  });
+  test("실제 색인으로도 계약을 만족하고 hidden 스킬 이름이 없다", () => {
+    const out = route.runHarnessRoute({ request: "보고서를 정리하고 Mac 세션을 연결" });
+    assert.deepEqual(route.outputErrors(out), []);
+    assert.ok(out.candidates.length >= 1);
+    const hidden = route.loadSkillIndex().skills.filter(s => s.routing?.visibility === "hidden").map(s => s.name);
+    for (const name of hidden) assert.equal(out.candidates.some(c => c.name === name), false);
+  });
+});
+
+describe("harness_procedure", () => {
+  const PROCS = ["f1_report", "korean_writing", "dev_main_flow", "senior_preflight", "f4_goal_closure_basic", "runtime_support"];
+  test("입력 enum 밖의 값과 추가 필드는 거부한다", () => {
+    assert.deepEqual(proc.validateToolInput({ procedure: "f1_report" }), []);
+    assert.ok(proc.validateToolInput({ procedure: "unknown" }).length > 0);
+    assert.ok(proc.validateToolInput({ procedure: "f1_report", x: 1 }).length > 0);
+    assert.ok(proc.validateToolInput({}).length > 0);
+  });
+  test("6개 절차 모두 계약 형식의 출력을 준다", () => {
+    for (const procedure of PROCS) {
+      const out = proc.runHarnessProcedure({ procedure }, { capabilities: { runtimes: {} } });
+      assert.deepEqual(proc.outputErrors(out), [], `${procedure} 출력 계약 위반`);
+      assert.equal(out.procedure, procedure);
+      assert.ok(out.steps.length > 0 || procedure === "runtime_support");
+      assert.ok(out.source_version);
+    }
+  });
+  test("f4는 서버가 자동 실행하지 않고 Host에서 승인 범위만 한다는 제한을 가진다", () => {
+    const out = proc.runHarnessProcedure({ procedure: "f4_goal_closure_basic" });
+    assert.ok(out.limits.some(l => l.includes("서버가 자동 실행하지 않는다") && l.includes("승인한 범위")));
+  });
+  test("공개 요약 파일에는 티켓 키·날짜·이메일·Owner 결정 기록이 없다", () => {
+    const text = readRepo("contracts/harness-procedures.v1.json");
+    assert.equal(/RPL-\d+/.test(text), false, "티켓 키가 들어 있다");
+    assert.equal(/\d{4}-\d{2}-\d{2}/.test(text), false, "날짜가 들어 있다");
+    assert.equal(/@/.test(text), false, "계정·이메일 형태가 들어 있다");
+    assert.equal(/Owner 결정/.test(text), false, "Owner 결정 기록이 들어 있다");
+  });
+  test("runtime_support는 지원 상태와 제약만 주고 식별·검증 기록은 주지 않는다", () => {
+    const out = proc.runHarnessProcedure({ procedure: "runtime_support" });
+    assert.deepEqual(proc.outputErrors(out), []);
+    const text = JSON.stringify(out);
+    assert.ok(out.checklist.some(l => l.includes("claude-code · capability.prompt.initial: supported")));
+    for (const forbidden of ["last_verified_by", "manual_fixture", "evidence_refs", "CAP-E-", "CAP-GATE", "harness-foundation-docs", "contract_source", "docs/", "notes"]) {
+      assert.equal(text.includes(forbidden), false, `비공개 필드가 노출됐다: ${forbidden}`);
+    }
+  });
+  test("런타임 지원 표를 못 읽으면 지원으로 간주하지 않는다(UNKNOWN)", () => {
+    const out = proc.runHarnessProcedure({ procedure: "runtime_support" }, { capabilities: null });
+    assert.ok(out.checklist.some(l => l.includes("UNKNOWN")));
+    assert.equal(out.checklist.some(l => l.includes(": supported")), false);
+  });
+  test("표의 제약 줄 수는 상한을 넘지 않는다", () => {
+    const big = { runtimes: { r: { runtime_id: "r", capabilities: Array.from({ length: 500 }, (_, i) => ({ capability_id: `c${i}`, effective_status: "supported", limitations: ["x".repeat(900)] })) } } };
+    const out = proc.runHarnessProcedure({ procedure: "runtime_support" }, { capabilities: big });
+    assert.ok(out.limits.length <= 2 + 100, "정적 제약 2개와 동적 상한 100개를 넘었다");
+    assert.ok(out.limits.every(l => l.length <= 300));
+  });
+});
+
+describe("harness_check", () => {
+  test("입력: 두 검사 이름만 받고, 20000자는 통과·20001자는 거부", () => {
+    assert.deepEqual(check.validateToolInput({ check: "f1_structure", text: "a" }), []);
+    assert.deepEqual(check.validateToolInput({ check: "korean_report", text: "가".repeat(20000) }), []);
+    assert.ok(check.validateToolInput({ check: "korean_report", text: "가".repeat(20001) }).length > 0);
+    assert.ok(check.validateToolInput({ check: "other", text: "a" }).length > 0);
+    assert.ok(check.validateToolInput({ check: "f1_structure", text: "" }).length > 0);
+    assert.ok(check.validateToolInput({ check: "f1_structure" }).length > 0);
+  });
+  test("f1_structure 판정은 advisory 함수 결과와 같다 (로직 복사 없음)", async () => {
+    const sample = "# 그냥 텍스트\n\n아무 구조 없음";
+    const out = await check.runHarnessCheck({ check: "f1_structure", text: sample });
+    const direct = validateF1Report(sample, {});
+    assert.equal(out.verdict, direct.valid ? "PASS" : "FAIL");
+    assert.equal(out.verdict, "FAIL");
+    assert.equal(out.advisory_only, true);
+    assert.deepEqual(check.outputErrors(out), []);
+  });
+  test("f1_structure: 지적 문장은 200자 이하이고 50개를 넘지 않는다", async () => {
+    const out = await check.runHarnessCheck({ check: "f1_structure", text: "x".repeat(20000) });
+    assert.ok(out.findings.length <= check.MAX_FINDINGS);
+    assert.ok(out.findings.every(f => f.length <= check.MAX_FINDING_CHARS));
+  });
+  test("korean_report: 영어 위주는 FAIL, 한국어 위주는 PASS, 코드 블록은 세지 않는다", async () => {
+    const english = "This report explains the change in detail for the reviewer. ".repeat(10);
+    const korean = "이 보고서는 변경 내용과 검증 결과를 한국어로 설명한다. ".repeat(10);
+    const fail = await check.runHarnessCheck({ check: "korean_report", text: english });
+    const pass = await check.runHarnessCheck({ check: "korean_report", text: korean });
+    assert.equal(fail.verdict, "FAIL");
+    assert.equal(pass.verdict, "PASS");
+    const codeOnly = "```\n" + "English log line here for test only\n".repeat(40) + "```\n한국어 설명";
+    assert.equal((await check.runHarnessCheck({ check: "korean_report", text: codeOnly })).verdict, "PASS");
+    assert.deepEqual(check.outputErrors(fail), []);
+  });
+  test("korean_report 판정은 korean-report-guard의 판정과 같다", async () => {
+    const { isEnglishDominant } = await import("../../scripts/lib/korean-report-guard.mjs");
+    const text = "Plain English sentence that repeats for the guard threshold. ".repeat(8);
+    const out = await check.runHarnessCheck({ check: "korean_report", text });
+    assert.equal(out.verdict === "FAIL", isEnglishDominant(text));
+  });
+  test("동시 상한을 넘으면 즉시 거부한다 (대기하지 않음, 본문 미포함 고정 문구)", async () => {
+    const fullGate = { tryAcquire: () => false, release() {} };
+    await assert.rejects(
+      check.runHarnessCheck({ check: "korean_report", text: "비밀본문RPL277" }, { gate: fullGate }),
+      error => error instanceof ToolBusyError,
+    );
+  });
+  test("Worker 메모리 상한을 항상 넘긴다 (tech_hive_check와 같은 값, MINOR-1)", () => {
+    const opts = check.harnessWorkerOptions({ check: "korean_report", text: "가" });
+    assert.deepEqual(opts.resourceLimits, TECH_HIVE_RESOURCE_LIMITS);
+    assert.equal(opts.resourceLimits.maxOldGenerationSizeMb, 64);
+    assert.deepEqual(opts.workerData, { args: { check: "korean_report", text: "가" } });
+  });
+  test("요약 줄은 본문을 넣지 않는다", async () => {
+    const out = await check.runHarnessCheck({ check: "f1_structure", text: "비밀본문RPL277" });
+    assert.equal(check.summaryLine(out).includes("비밀본문RPL277"), false);
+  });
+});
+
+describe("F1 advisory 판정 분리 (CLI 회귀 없음)", () => {
+  test("checkF1Report는 validateF1Report와 같은 결과를 준다", () => {
+    const md = readRepo("docs/examples/f1-report-rpl119.md");
+    assert.deepEqual(checkF1Report(md, {}).valid, validateF1Report(md, {}).valid);
+    assert.deepEqual(checkF1Report(md, {}).errors, validateF1Report(md, {}).errors);
+  });
+  test("기존 F1 advisory 테스트 두 개가 그대로 통과한다", () => {
+    for (const script of ["scripts/test-f1-report-advisory.mjs", "scripts/test-f1-chat-summary-blockers.mjs"]) {
+      const res = spawnSync(process.execPath, [path.join(REPO, script)], { encoding: "utf8", cwd: REPO });
+      assert.equal(res.status, 0, `${script} 실패: ${res.stdout}\n${res.stderr}`);
+    }
+  });
+});
+
+describe("서버 경계", () => {
+  test("scripts/ci/check-server-boundary.mjs 위반이 없다", () => {
+    assert.deepEqual(checkServerBoundary({ root: REPO }), []);
+  });
+});

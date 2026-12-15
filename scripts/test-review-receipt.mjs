@@ -1240,6 +1240,135 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
 }
 
 
+// ---- 9b. RPL-401: Codex 검수 실행 결과(--codex-runner-result)를 영수증 관측 강도로 연결한다 ----
+{
+  const runnerDir = join(stateHome, "runner-results");
+  mkdirSync(runnerDir, { recursive: true });
+  const okResult = { status: "SUCCEEDED", threadId: "thr-1", turnId: "turn-1", processTreeExitConfirmed: true,
+    effective: { model: "prov-a-m1", effort: "high" },
+    reviewBinding: { repo: REPO, pr: PR, headSha: SHA, reviewerId: "reviewer-a" } };
+  const boundTo = { repo: REPO, pr: PR, sha: SHA, reviewer_id: "reviewer-a", thread_id: "thr-1", turn_id: "turn-1" };
+  const runnerFile = (name, obj) => {
+    const f = join(runnerDir, `${name}.json`);
+    writeFileSync(f, typeof obj === "string" ? obj : JSON.stringify(obj));
+    return f;
+  };
+  const cliCodex = ["record", "--repo", REPO, "--pr", String(PR), "--sha", SHA, "--verdict", "MERGE_READY", "--grade", "gate",
+    "--reviewer-provider", "codex", "--reviewer-model", "prov-a-m1", "--reviewer-effort", "high", "--round", "1",
+    "--blocker", "0", "--major", "0", "--minor", "0", "--reviewer-id", "reviewer-a", "--writer-id", "writer-b"];
+  const runnerArgs = (obj) => [...cliCodex, "--codex-runner-result", runnerFile(`case-${Math.random().toString(36).slice(2)}`, obj)];
+
+  // 성공: 관측 model/effort 가 effective 가 되고 threadId/turnId 가 영수증에 남는다.
+  const okParsed = parseCliArgs(runnerArgs(okResult));
+  assert.equal(okParsed.reviewer_effort_effective, "high");
+  assert.equal(okParsed.effort_evidence, "runtime_observed");
+  assert.deepEqual(okParsed.codex_runner_binding, boundTo);
+  clearReceipts();
+  const okRec = runRecord(parseCliArgs(runnerArgs(okResult)), { env: privEnv });
+  assert.equal(okRec.ok, true, okRec.message);
+  const okFile = JSON.parse(readFileSync(okRec.file, "utf8"));
+  assert.equal(okFile.reviewer_effort_effective, "high");
+  assert.equal(okFile.effort_evidence, "runtime_observed");
+  assert.deepEqual(okFile.codex_runner_binding, boundTo);
+  assert.equal(okFile.reviewer_model, "prov-a-m1");
+  assert.equal(okFile.head_sha, SHA);
+  n++; console.log("ok - RPL-401: 성공한 Codex 실행 결과는 관측 강도(runtime_observed)와 threadId/turnId 를 영수증에 남긴다");
+
+  // 불일치·미종료·누락: 강도는 UNKNOWN(requested_only)으로 남고, 기록은 되지만 gate 검증은 거부된다.
+  const unknownCases = [
+    ["MODEL_MISMATCH", { ...okResult, effective: { model: "prov-b-m9", effort: "high" } }],
+    ["EFFORT_MISMATCH", { ...okResult, effective: { model: "prov-a-m1", effort: "low" } }],
+    ["NOT_SUCCEEDED", { ...okResult, status: "FAILED" }],
+    ["PROCESS_TREE_UNCONFIRMED", { ...okResult, processTreeExitConfirmed: false }],
+    ["THREAD_ID_MISSING", { ...okResult, threadId: "" }],
+    ["TURN_ID_MISSING", { ...okResult, turnId: undefined }],
+    ["EFFECTIVE_MISSING", { ...okResult, effective: undefined }],
+    // 바인딩이 아예 없을 때만 UNKNOWN 이다(BINDING_MISSING). 값이 다르거나 형식이 틀리면 아래 거부 목록으로 간다.
+    ["BINDING_MISSING", { ...okResult, reviewBinding: undefined }],
+  ];
+  for (const [code, obj] of unknownCases) {
+    const parsed = parseCliArgs(runnerArgs(obj));
+    assert.equal(parsed.reviewer_effort_effective, "UNKNOWN", code);
+    assert.equal(parsed.effort_evidence, "requested_only", code);
+    assert.equal(parsed.codex_runner_observation.code, code);
+    assert.equal(parsed.codex_runner_binding, undefined, code);
+  }
+  // RPL-401 F1: 값이 다른 바인딩·형식이 틀린 바인딩은 UNKNOWN 으로 낮추지 않고 사용법 오류로 거부한다(저장 안 함).
+  // low·standard 포함 모든 등급에서 같다. 바인딩이 아예 없는 경우(BINDING_MISSING)만 UNKNOWN 이다.
+  const rejectBinding = [
+    ["다른 PR", { ...okResult, reviewBinding: { ...okResult.reviewBinding, pr: PR + 1 } }, "BINDING_MISMATCH"],
+    ["다른 HEAD", { ...okResult, reviewBinding: { ...okResult.reviewBinding, headSha: OTHER } }, "BINDING_MISMATCH"],
+    ["다른 검수자", { ...okResult, reviewBinding: { ...okResult.reviewBinding, reviewerId: "reviewer-z" } }, "BINDING_MISMATCH"],
+    ["다른 저장소", { ...okResult, reviewBinding: { ...okResult.reviewBinding, repo: "ranikun-labs/other" } }, "BINDING_MISMATCH"],
+    ["필드 누락", { ...okResult, reviewBinding: { repo: REPO, pr: PR, reviewerId: "reviewer-a" } }, "BINDING_MALFORMED"],
+    ["형식 오류(객체 아님)", { ...okResult, reviewBinding: "reviewer-a" }, "BINDING_MALFORMED"],
+  ];
+  for (const grade of ["low", "standard", "gate"]) {
+    for (const [label, obj, code] of rejectBinding) {
+      const argv = runnerArgs(obj).map((x, i, a) => (a[i - 1] === "--grade" ? grade : x));
+      assert.throws(() => parseCliArgs(argv), /검수 바인딩이 맞지 않습니다/, `${grade} ${label} ${code}`);
+    }
+  }
+  n++; console.log("ok - RPL-401 F1: 값이 다르거나 형식이 틀린 Codex 바인딩은 low·standard·gate 모두 record 에서 사용법 오류로 거부된다");
+
+  // verify 반례: 저장된 바인딩이 영수증과 다르면 low·standard 도 등급과 무관하게 거부된다(강도 UNKNOWN 으로 통과하지 않는다).
+  for (const grade of ["low", "standard"]) {
+    clearReceipts();
+    putReceipt({ grade, reviewer_provider: "codex", reviewer_model: "prov-a-m1", reviewer_effort: "high",
+      reviewer_id: "reviewer-a", writer_id: "writer-b", codex_runner_binding: { ...boundTo, sha: OTHER } });
+    const v = verifyIn(privEnv);
+    assert.equal(v.ok, false, `${grade}: 바인딩 HEAD 가 다르면 verify 는 거부해야 한다`);
+    assert.match(JSON.stringify(v), /review_receipt_mismatch/, `${grade}: 거부 사유는 mismatch 여야 한다`);
+    clearReceipts();
+    putReceipt({ grade, reviewer_provider: "codex", reviewer_model: "prov-a-m1", reviewer_effort: "high",
+      reviewer_id: "reviewer-a", writer_id: "writer-b", codex_runner_binding: { ...boundTo, reviewer_id: "reviewer-z" } });
+    assert.equal(verifyIn(privEnv).ok, false, `${grade}: 바인딩 검수자가 다르면 verify 는 거부해야 한다`);
+  }
+  n++; console.log("ok - RPL-401 F1: low·standard 영수증도 저장된 바인딩이 어긋나면 verify 가 mismatch 로 거부한다");
+  clearReceipts();
+  const badRec = runRecord(parseCliArgs(runnerArgs({ ...okResult, effective: { model: "prov-b-m9", effort: "high" } })), { env: privEnv });
+  assert.equal(badRec.ok, false, "관측 실패면 gate 영수증은 거부되어야 한다");
+  assert.match(badRec.message, /EVIDENCE_INSUFFICIENT/);
+  n++; console.log("ok - RPL-401: 불일치·미종료·누락이면 강도는 UNKNOWN 으로 남고 gate 검증은 거부된다");
+
+  // 입력 오류: 파일 없음·JSON 아님·Claude 경로·effective 옵션과 동시 사용·model/effort 누락은 사용법 오류다.
+  assert.throws(() => parseCliArgs([...cliCodex, "--codex-runner-result", join(runnerDir, "missing.json")]), /codex-runner-result/);
+  assert.throws(() => parseCliArgs([...cliCodex, "--codex-runner-result", runnerFile("bad-json", "{not json")]), /JSON/);
+  assert.throws(() => parseCliArgs([...cliCodex, "--reviewer-effort-effective", "high", "--codex-runner-result", runnerFile("both", okResult)]), /함께/);
+  const claudeCli = cliCodex.map((x, i) => (cliCodex[i - 1] === "--reviewer-provider" ? "claude" : x));
+  assert.throws(() => parseCliArgs([...claudeCli, "--codex-runner-result", runnerFile("claude", okResult)]), /codex 일 때만/);
+  const noProvider = cliCodex.filter((x, i) => !(x === "--reviewer-provider" || cliCodex[i - 1] === "--reviewer-provider"));
+  assert.throws(() => parseCliArgs([...noProvider, "--codex-runner-result", runnerFile("noprov", okResult)]), /codex 일 때만/);
+  const noModel = cliCodex.filter((x, i) => !(x === "--reviewer-model" || cliCodex[i - 1] === "--reviewer-model"));
+  assert.throws(() => parseCliArgs([...noModel, "--codex-runner-result", runnerFile("nomodel", okResult)]), /reviewer-model/);
+  n++; console.log("ok - RPL-401: 파일 없음·JSON 오류·Claude 경로·옵션 충돌·model 누락은 사용법 오류로 거부된다");
+
+  // verify 단계: 저장된 바인딩이 영수증의 repo·pr·sha·reviewer_id 와 어긋나면 관측 강도를 인정하지 않는다.
+  clearReceipts();
+  putReceipt(codexGate({ reviewer_id: "reviewer-a", writer_id: "writer-b",
+    codex_runner_binding: { ...boundTo, sha: OTHER } }));
+  const badBind = verifyIn(privEnv);
+  assert.equal(badBind.ok, false, "바인딩 HEAD 가 영수증과 다르면 gate 검증은 거부되어야 한다");
+  assert.match(JSON.stringify(badBind), /review_receipt_mismatch/);
+  clearReceipts();
+  putReceipt(codexGate({ reviewer_id: "reviewer-a", writer_id: "writer-b", codex_runner_binding: { ...boundTo } }));
+  assert.equal(verifyIn(privEnv).ok, true, "바인딩이 영수증과 같으면 관측 강도로 통과해야 한다(대조군)");
+  n++; console.log("ok - RPL-401: verify 는 저장된 바인딩이 영수증과 어긋나면 관측 강도를 인정하지 않고, 같으면 통과시킨다");
+  clearReceipts();
+
+  // Claude 경로는 바뀌지 않는다: 러너 결과 옵션이 없으면 강도는 UNKNOWN·requested_only, binding 없음.
+  const claudeOnly = parseCliArgs(["record", "--repo", REPO, "--pr", String(PR), "--sha", SHA, "--verdict", "MERGE_READY", "--grade", "gate",
+    "--reviewer-model", "opus", "--reviewer-effort", "medium", "--round", "1", "--blocker", "0", "--major", "0", "--minor", "0",
+    "--reviewer-id", "reviewer-a", "--writer-id", "writer-b"]);
+  assert.equal(claudeOnly.reviewer_effort_effective, "UNKNOWN");
+  assert.equal(claudeOnly.effort_evidence, "requested_only");
+  assert.equal(claudeOnly.codex_runner_binding, undefined);
+  assert.equal(claudeOnly.codex_runner_observation, undefined);
+  n++; console.log("ok - RPL-401: 옵션을 주지 않은 Claude 경로는 기존과 같이 UNKNOWN·requested_only 다");
+  clearReceipts();
+}
+
+
 // ---- 10. RPL-460 보완: UNKNOWN 판정은 비공개 정책에서 "켜진" 강도만 본다(꺼진 강도는 검사 대상이 아니다) ----
 {
   const FX_PART = { provider: "openai", family: "fam-e", version: "1", id: "prov-e-m5", enabled: true,
@@ -1636,7 +1765,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   n++; console.log("ok - RPL-511 (6): 병합 방식을 바꿔도 main 승격은 거부한다");
 }
 
-// ---- 16. RPL-511 #417 후속: 정책은 승격 이름을 통합 브랜치로 넣을 수 없고, 병합 판정은 신뢰 기준(origin/master)의 정책을 쓴다 ----
+// ---- 16. RPL-511 #417 후속: 정책은 승격 이름을 통합 브랜치로 넣을 수 없고, 병합 판정은 신뢰 기준(origin/dev)의 정책을 쓴다 ----
 {
   const OWNER = /Owner 확인 대상/;
   const denied = (out) => out?.hookSpecificOutput?.permissionDecision === "deny";
@@ -1669,7 +1798,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   assert.equal(RR.isIntegrationBase(REPO, "main", ohMaster), false);
   n++; console.log("ok - RPL-511 #417 (b): 다른 저장소의 master 지정은 거부·경고하고, oh-my-ai 의 master 만 기존 계약으로 허용된다");
 
-  // (c) 신뢰 기준: 작업 트리(PR head)의 정책 수정은 origin/master 버전으로 무시된다. 실제 git 저장소로 확인한다.
+  // (c) 신뢰 기준: 작업 트리(PR head)의 정책 수정은 origin/dev 버전으로 무시된다. 실제 git 저장소로 확인한다.
   const gitDir = mkdtempSync(join(stateHome, "trust-"));
   const gitIn = (args) => execFileSync("git", ["-C", gitDir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   gitIn(["init", "-q", "-b", "master"]);
@@ -1678,11 +1807,11 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   writeFileSync(trustFile, JSON.stringify(basePolicy16, null, 2));
   gitIn(["add", "-A"]);
   gitIn(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base policy"]);
-  gitIn(["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  gitIn(["update-ref", "refs/remotes/origin/dev", "HEAD"]);
   // PR head 가정: 작업 트리에서만 정책을 고쳐 develop 과 squash 를 넣는다(커밋하지 않는다).
   writeFileSync(trustFile, JSON.stringify({ ...basePolicy16, integration_branches: { default: ["develop"] }, merge_methods: { integration: "squash" } }, null, 2));
   const trusted = RR.loadBranchPolicy(trustFile, { trust: "base-ref" });
-  assert.equal(trusted.trust, "origin/master");
+  assert.equal(trusted.trust, "origin/dev");
   assert.deepEqual(trusted.integration.default, ["dev"], "신뢰 기준은 작업 트리의 develop 수정을 무시해야 한다");
   assert.equal(trusted.mergeMethod, "rebase");
   assert.deepEqual(trusted.warnings, []);
@@ -1693,11 +1822,11 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   const hookTrust = (policyTrust) => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command: apiMerge(SHA) }, cwd: "/tmp" }, env, { policyPath: trustFile, policyTrust, resolveBase: () => "develop" });
   assert.match(reasonOf(hookTrust("base-ref")), OWNER, "신뢰 기준에서는 develop 이 통합 브랜치가 아니다");
   assert.doesNotMatch(reasonOf(hookTrust("file")), OWNER, "작업 트리 값(PR head 수정본)이면 develop 이 통과해 영수증 검사로 간다");
-  n++; console.log("ok - RPL-511 #417 (c): 정책은 작업 트리(PR head)가 아니라 origin/master 버전으로 판정한다. PR 이 정책을 고쳐도 병합 조건은 바뀌지 않는다");
+  n++; console.log("ok - RPL-511 #417 (c): 정책은 작업 트리(PR head)가 아니라 origin/dev 버전으로 판정한다. PR 이 정책을 고쳐도 병합 조건은 바뀌지 않는다");
 
   // (d) 일치: 훅·검증·pr-finish 의 기본 경로는 같은 활성 정책을 쓴다. 병합 방식 거부 사유도 같은 값을 말한다.
   const active = RR.loadActiveBranchPolicy();
-  assert.equal(active.trust, "origin/master");
+  assert.equal(active.trust, "origin/dev");
   const squashOut = evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command: apiMerge(SHA).replace("merge_method=rebase", "merge_method=squash") }, cwd: "/tmp" }, env, { resolveBase: () => "master" });
   assert.equal(denied(squashOut), true);
   assert.match(reasonOf(squashOut), new RegExp(`merge_method=${active.mergeMethod}`), "훅 거부 사유는 활성 정책의 병합 방식을 말해야 한다");

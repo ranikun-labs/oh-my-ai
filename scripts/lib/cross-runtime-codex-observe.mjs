@@ -254,11 +254,18 @@ export function evaluateExecOutcome({ requested, exitCode, timedOut, events, eff
 
 // RPL-401: runner result -> review-receipt 관측 강도 입력. 실행 설정 증거일 뿐이며 사고량·검수 품질을 증명하지 않는다.
 // ok가 아니면 호출자는 --reviewer-effort-effective 를 생략한다(effort UNKNOWN 유지). finalMessage·usage는 쓰지 않는다.
-export function receiptEffortFromRunnerResult(result, { expectedModel, expectedEffort } = {}) {
+// RPL-401 바인딩: 결과가 검수 대상(repo·pr·headSha·reviewerId)과 같은 검수의 것인지 확인한다.
+// 서명 없는 로컬 JSON이라 실수로 다른 PR·HEAD 결과를 재사용하는 것만 막는다. 의도적 위조는 막지 못한다.
+export function receiptEffortFromRunnerResult(result, { expectedModel, expectedEffort, expectedRepo, expectedPr,
+  expectedSha, expectedReviewerId } = {}) {
   const fail = code => ({ ok: false, code });
   if (!isObject(result)) return fail("RESULT_INVALID");
   if (typeof expectedModel !== "string" || !expectedModel || typeof expectedEffort !== "string" ||
       !EFFORT_LEVELS.includes(expectedEffort)) return fail("EXPECTED_INVALID");
+  if (typeof expectedRepo !== "string" || !expectedRepo || !Number.isInteger(expectedPr) || expectedPr < 1 ||
+      typeof expectedSha !== "string" || !expectedSha || typeof expectedReviewerId !== "string" || !expectedReviewerId) {
+    return fail("EXPECTED_INVALID");
+  }
   if (result.status !== "SUCCEEDED") return fail("NOT_SUCCEEDED");
   const effective = result.effective;
   if (!isObject(effective)) return fail("EFFECTIVE_MISSING");
@@ -268,6 +275,19 @@ export function receiptEffortFromRunnerResult(result, { expectedModel, expectedE
   if (!isText(result.threadId)) return fail("THREAD_ID_MISSING");
   if (!isText(result.turnId)) return fail("TURN_ID_MISSING");
   if (result.processTreeExitConfirmed !== true) return fail("PROCESS_TREE_UNCONFIRMED");
+  // 바인딩은 마지막에 본다. 실행 자체가 실패한 결과의 코드는 그대로 보이게 하기 위해서다.
+  // BINDING_MISSING(바인딩 자체가 없음)만 UNKNOWN 으로 남긴다. 형식이 틀린 바인딩(BINDING_MALFORMED)과
+  // 값이 다른 바인딩(BINDING_MISMATCH)은 호출자가 사용법 오류로 거부해야 한다(영수증을 저장하지 않는다).
+  const binding = result.reviewBinding;
+  if (binding === undefined) return fail("BINDING_MISSING");
+  if (!isObject(binding)) return fail("BINDING_MALFORMED");
+  const wellFormed = typeof binding.repo === "string" && binding.repo !== "" &&
+    Number.isInteger(binding.pr) && binding.pr >= 1 &&
+    typeof binding.headSha === "string" && binding.headSha !== "" &&
+    typeof binding.reviewerId === "string" && binding.reviewerId !== "";
+  if (!wellFormed) return fail("BINDING_MALFORMED");
+  if (binding.repo !== expectedRepo || binding.pr !== expectedPr || binding.headSha !== expectedSha ||
+      binding.reviewerId !== expectedReviewerId) return fail("BINDING_MISMATCH");
   return {
     ok: true,
     provider: "codex",
@@ -276,5 +296,9 @@ export function receiptEffortFromRunnerResult(result, { expectedModel, expectedE
     effortEffective: effective.effort,
     threadId: result.threadId,
     turnId: result.turnId,
+    repo: binding.repo,
+    pr: binding.pr,
+    sha: binding.headSha,
+    reviewerId: binding.reviewerId,
   };
 }

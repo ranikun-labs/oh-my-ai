@@ -12,6 +12,19 @@ import {
   ToolTimeoutError, ToolBusyError,
 } from "./tools/tech-hive-check.mjs";
 import { buildKnowledgeToolDef, TOOL_NAME as KNOWLEDGE_TOOL_NAME } from "./tools/knowledge-resolve.mjs";
+import {
+  TOOL_NAME as HARNESS_ROUTE_TOOL_NAME, loadToolContract as loadHarnessRouteContract,
+  outputErrors as harnessRouteOutputErrors, runHarnessRoute, validateToolInput as validateHarnessRouteInput,
+} from "./tools/harness-route.mjs";
+import {
+  TOOL_NAME as HARNESS_PROCEDURE_TOOL_NAME, loadToolContract as loadHarnessProcedureContract,
+  outputErrors as harnessProcedureOutputErrors, runHarnessProcedure, validateToolInput as validateHarnessProcedureInput,
+} from "./tools/harness-procedure.mjs";
+import {
+  TOOL_NAME as HARNESS_CHECK_TOOL_NAME, loadToolContract as loadHarnessCheckContract,
+  outputErrors as harnessCheckOutputErrors, runHarnessCheck, summaryLine as harnessCheckSummaryLine,
+  validateToolInput as validateHarnessCheckInput,
+} from "./tools/harness-check.mjs";
 
 export const SERVER_NAME = "oh-my-ai-remote-harness";
 export const SERVER_VERSION = "0.1.0";
@@ -29,6 +42,7 @@ export function isBetaMode(env) {
 export function buildTools({
   env = process.env, runtimeCapabilities = SERVER_RUNTIME_CAPABILITIES, techHiveTimeoutMs,
   techHiveGate, techHiveResourceLimits, knowledgeRepos, knowledgeFetch, knowledgeReadOptions,
+  harnessRouteIndex, harnessCapabilities, harnessCheckTimeoutMs, harnessCheckGate,
 } = {}) {
   const contract = loadToolContract();
   // knowledge_resolve는 격리한다: 계약·허용 목록을 못 읽어도(예: 배포 패키지 누락) 다른 도구는 계속 등록된다.
@@ -64,6 +78,38 @@ export function buildTools({
       validateOutput: techHiveOutputErrors,
     },
     ...(knowledgeTool ? [knowledgeTool] : []),
+    // 하네스 절차 도구 3개 (읽기 전용, V0.1). 호출을 Host에 강제하지 못한다. server/README.md "한계" 참고.
+    {
+      name: HARNESS_ROUTE_TOOL_NAME,
+      description: "자연어 요청에 하네스 절차(스킬)가 필요할 때 후보 최대 3개를 고른다. 보고서·PR·Jira·설계·개발 진행처럼 어떤 절차를 따를지 모호할 때 먼저 쓴다. 읽기 전용, 요청 원문은 저장하지 않는다. Use when a natural-language request may need a harness procedure; returns up to 3 candidate skills (read-only).",
+      inputSchema: loadHarnessRouteContract().input,
+      outputSchema: loadHarnessRouteContract().output,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      run: args => runHarnessRoute(args, { index: harnessRouteIndex }),
+      validateInput: validateHarnessRouteInput,
+      validateOutput: harnessRouteOutputErrors,
+    },
+    {
+      name: HARNESS_PROCEDURE_TOOL_NAME,
+      description: "하네스 절차의 공개 요약(F1 보고, 한국어 작성, 개발 대표 흐름, 시니어 사전 점검, F4 기본, 실행 환경 지원)을 받는다. 절차를 알려줄 뿐 서버가 실행하지 않는다. 읽기 전용. Use to get the public summary of a harness procedure before following it; the server does not execute it (read-only).",
+      inputSchema: loadHarnessProcedureContract().input,
+      outputSchema: loadHarnessProcedureContract().output,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      run: args => runHarnessProcedure(args, { capabilities: harnessCapabilities }),
+      validateInput: validateHarnessProcedureInput,
+      validateOutput: harnessProcedureOutputErrors,
+    },
+    {
+      name: HARNESS_CHECK_TOOL_NAME,
+      description: "짧은 텍스트의 구조·언어를 검사한다. f1_structure는 F1 보고 구조(advisory), korean_report는 한국어 보고 여부를 본다. 사실(URL·SHA·테스트 결과)은 검증하지 않는다. 읽기 전용, 본문 미저장. Use to run an advisory structure (f1_structure) or Korean-language (korean_report) check on report text; facts are not verified (read-only).",
+      inputSchema: loadHarnessCheckContract().input,
+      outputSchema: loadHarnessCheckContract().output,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      run: args => runHarnessCheck(args, { timeoutMs: harnessCheckTimeoutMs, gate: harnessCheckGate }),
+      summarize: harnessCheckSummaryLine,
+      validateInput: validateHarnessCheckInput,
+      validateOutput: harnessCheckOutputErrors,
+    },
   ];
   // 베타 모드면 knowledge_resolve만 남긴다. 목록에서 빠진 도구는 tools/call에서도 "알 수 없는 도구"가 된다.
   if (isBetaMode(env)) return all.filter(tool => tool.name === KNOWLEDGE_TOOL_NAME);

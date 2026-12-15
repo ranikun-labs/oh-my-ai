@@ -377,8 +377,11 @@ test("optional usage decreases", () => assert.equal(usageDelta(
     effective: { model: receiptEffective.model, effort: receiptEffective.effort,
       sandbox: normalizeSandbox(receiptEffective.sandbox), cwd: receiptEffective.cwd,
       modelProvider: receiptEffective.modelProvider },
-    processTreeExitConfirmed: true, retryAllowed: true, ...overrides });
-  const expectation = { expectedModel: request.model, expectedEffort: "low" };
+    processTreeExitConfirmed: true, retryAllowed: true,
+    reviewBinding: { repo: "ranikun-labs/oh-my-ai", pr: 1, headSha: "1234567890abcdef1234567890abcdef12345678", reviewerId: "r1" },
+    ...overrides });
+  const expectation = { expectedModel: request.model, expectedEffort: "low", expectedRepo: "ranikun-labs/oh-my-ai",
+    expectedPr: 1, expectedSha: "1234567890abcdef1234567890abcdef12345678", expectedReviewerId: "r1" };
   const SHA40 = "1234567890abcdef1234567890abcdef12345678";
   const receiptArgv = conv => ["record", "--repo", "ranikun-labs/oh-my-ai", "--pr", "1", "--sha", SHA40,
     "--verdict", "MERGE_READY", "--grade", "standard", "--reviewer-provider", "codex",
@@ -390,7 +393,7 @@ test("optional usage decreases", () => assert.equal(usageDelta(
     assert.equal(receiptOutcome.status, "SUCCEEDED");
     assert.deepEqual(receiptEffortFromRunnerResult(runnerShape(), expectation), { ok: true, provider: "codex",
       model: request.model, effortRequested: "low", effortEffective: "low", threadId: receiptEvents.threadId,
-      turnId: receiptEffective.turnId });
+      turnId: receiptEffective.turnId, repo: "ranikun-labs/oh-my-ai", pr: 1, sha: SHA40, reviewerId: "r1" });
   });
   test("RPL-401 converted result records runtime_observed through receipt parser", () => {
     const conv = receiptEffortFromRunnerResult(runnerShape(), expectation);
@@ -418,6 +421,15 @@ test("optional usage decreases", () => assert.equal(usageDelta(
     ["process tree unconfirmed", { processTreeExitConfirmed: false }, "PROCESS_TREE_UNCONFIRMED"],
     ["empty thread id", { threadId: "" }, "THREAD_ID_MISSING"],
     ["empty turn id", { turnId: "" }, "TURN_ID_MISSING"],
+    ["binding for another PR", { reviewBinding: { repo: "ranikun-labs/oh-my-ai", pr: 2,
+      headSha: "1234567890abcdef1234567890abcdef12345678", reviewerId: "r1" } }, "BINDING_MISMATCH"],
+    ["binding for another HEAD", { reviewBinding: { repo: "ranikun-labs/oh-my-ai", pr: 1,
+      headSha: "f".repeat(40), reviewerId: "r1" } }, "BINDING_MISMATCH"],
+    ["binding for another reviewer", { reviewBinding: { repo: "ranikun-labs/oh-my-ai", pr: 1,
+      headSha: "1234567890abcdef1234567890abcdef12345678", reviewerId: "r2" } }, "BINDING_MISMATCH"],
+    ["binding field missing", { reviewBinding: { repo: "ranikun-labs/oh-my-ai", pr: 1, reviewerId: "r1" } }, "BINDING_MALFORMED"],
+    ["binding not an object", { reviewBinding: "r1" }, "BINDING_MALFORMED"],
+    ["binding absent", { reviewBinding: undefined }, "BINDING_MISSING"],
   ]) {
     test(`RPL-401 rejects ${label}`, () => {
       const result = receiptEffortFromRunnerResult(runnerShape(overrides), expectation);
@@ -425,6 +437,14 @@ test("optional usage decreases", () => assert.equal(usageDelta(
       assert.ok(!("finalMessage" in result) && !("usage" in result));
     });
   }
+  test("RPL-401 rejects a missing expected review target", () => {
+    const { expectedRepo, ...withoutRepo } = expectation;
+    assert.deepEqual(receiptEffortFromRunnerResult(runnerShape(), withoutRepo), { ok: false, code: "EXPECTED_INVALID" });
+    assert.deepEqual(receiptEffortFromRunnerResult(runnerShape(), { ...expectation, expectedPr: 0 }),
+      { ok: false, code: "EXPECTED_INVALID" });
+    assert.deepEqual(receiptEffortFromRunnerResult(runnerShape(), { ...expectation, expectedReviewerId: "" }),
+      { ok: false, code: "EXPECTED_INVALID" });
+  });
   test("RPL-401 rejects out-of-range expected effort", () => assert.deepEqual(
     receiptEffortFromRunnerResult(runnerShape({ effective: { model: request.model, effort: "ultra",
       sandbox: "read-only", cwd: request.cwd, modelProvider: "openai" } }),

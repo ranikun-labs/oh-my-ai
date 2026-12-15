@@ -98,7 +98,7 @@ function baselineAllows(repo, name) {
 const BRANCH_NAME_RE = /^[A-Za-z0-9._\/-]+$/;
 const REPO_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 // 신뢰 기준 브랜치: 정책 파일은 이 브랜치의 버전을 기준으로 읽는다(PR head 의 수정본을 쓰지 않는다).
-export const BASE_REF = "origin/master";
+export const BASE_REF = "origin/dev";
 
 // integration_branches 형식: { "default": ["dev"], "repos": { "owner/repo": ["master"] } }. 실패하면 { error }.
 function parseIntegrationBranches(value) {
@@ -128,7 +128,7 @@ function parseIntegrationBranches(value) {
 
 // 정책 파일에서 통합 브랜치·병합 방식을 읽는다. 파일이 없으면 기본값(경고 없음). 형식 오류는 경고를 붙이고 그 키만 기본값으로 둔다.
 // 반환: { integration: {default, repos}, mergeMethod, sources: {integration, mergeMethod} (policy-file|default), path, warnings }.
-// trust: "base-ref" 는 origin/master 의 버전을 읽는다(병합 판정용 신뢰 출처). "file" 은 작업 트리 파일을 읽는다(테스트·진단용).
+// trust: "base-ref" 는 origin/dev 의 버전을 읽는다(병합 판정용 신뢰 출처). "file" 은 작업 트리 파일을 읽는다(테스트·진단용).
 export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "file" } = {}) {
   const out = {
     integration: FALLBACK_INTEGRATION_BASES,
@@ -393,7 +393,16 @@ export function effortFields(r) {
   const requested = r.reviewer_effort_requested ?? r.reviewer_effort;
   const evidence = r.effort_evidence ?? "requested_only";
   const declared = r.reviewer_effort_effective ?? EFFORT_UNKNOWN;
-  return { requested, effective: evidence === "runtime_observed" ? declared : EFFORT_UNKNOWN, evidence };
+  return { requested, effective: evidence === "runtime_observed" && runnerBindingMatches(r) ? declared : EFFORT_UNKNOWN, evidence };
+}
+
+// RPL-401: Codex 실행 결과에서 온 관측 강도는 그 결과가 가리킨 검수(repo·PR·HEAD·검수자)와 영수증이 같을 때만 인정한다.
+// 바인딩이 있는데 어긋나거나 깨졌으면 UNKNOWN 으로 낮춘다(fail-closed). 바인딩이 없는 수동 관측 기록은 기존 동작을 유지한다.
+function runnerBindingMatches(r) {
+  const b = r.codex_runner_binding;
+  if (b === undefined) return true;
+  if (!b || typeof b !== "object" || Array.isArray(b)) return false;
+  return b.repo === r.repo && b.pr === r.pr && b.sha === r.head_sha && b.reviewer_id === r.reviewer_id;
 }
 
 // 정책이 아는 강도 전체. 판정 근거가 되는 강도 목록을 빠뜨리지 않도록 정책 서열과 모델 강도 목록을 합친다.
@@ -819,27 +828,52 @@ export function externalChangedPaths(cwd, base, head) {
 
 // RPL-511: 외부 검수 영수증의 등급·증거 판정. low·standard(ADVISORY, 통합 브랜치)에서만 통과한다. 강도는 항상 UNKNOWN 이므로 경고 1회를 남긴다.
 // high·gate·expert 와 main 승격·base 불명은 증거 부족으로 막는다(내부 검수 영수증과 같은 fail-closed). Owner 확인은 출처·수용 확인이지 모델·강도 관측이 아니다.
-function externalCover(receipt, grade, opts = {}, policy = null) {
-  const blocked = (message) => ({ ok: false, reason: RECEIPT_REASON.evidence, message: `${EVIDENCE_TAG}: ${message}` });
+// RPL-511 단일 원본: 외부 검수 인정 조건. 영수증 판정(externalCover)과 검수 전 적격성 판정(review-mode·eligibility CLI)이 모두 이 함수만 쓴다.
+// 인정이면 null, 거부면 사람이 읽는 사유 문자열을 돌려준다. 확인 순서: 변경 파일 → 안전 경계 파일 → 허용 등급 → 통합 브랜치·ADVISORY.
+// grade 는 검수 등급(delta 면 delta_grade), prGrade 는 PR 전체 등급이다. full 이면 둘이 같다.
+// delta 는 prGrade 도 허용 목록 안이어야 한다(high PR 의 외부 delta 를 low 로 낮춰 통과시키지 않는다).
+export function externalCoverProblem({ grade, prGrade = grade, repo, base, changedPaths, policy, branchPolicy = null }) {
   // MAJOR-1: 변경 파일을 직접 확인한다. 확인 못 하면(null·빈 목록·모호한 경로) 거부, 경계 파일이 있으면 거부한다(full·delta 공통).
-  const paths = opts.externalChanged;
+  const paths = changedPaths;
   if (!Array.isArray(paths) || paths.length === 0 || paths.some((f) => typeof f !== "string" || f === "" || f.startsWith("/") || f.split("/").includes(".."))) {
-    return blocked("외부 검수는 PR 의 변경 파일을 확인할 수 있을 때만 인정됩니다(변경 파일 확인 불가, base 불명 또는 서버 판정, fail-closed)");
+    return "외부 검수는 PR 의 변경 파일을 확인할 수 있을 때만 인정됩니다(변경 파일 확인 불가, base 불명 또는 서버 판정, fail-closed)";
   }
   const boundary = paths.filter((f) => isBoundaryPath(f, policy.delta));
   if (boundary.length > 0) {
-    return blocked(`안전 경계 파일이 바뀐 PR 은 외부 검수로 인정하지 않습니다(${boundary.slice(0, 3).join(", ")}). 관측 가능한 독립 검수가 필요합니다`);
+    return `안전 경계 파일이 바뀐 PR 은 외부 검수로 인정하지 않습니다(${boundary.slice(0, 3).join(", ")}). 관측 가능한 독립 검수가 필요합니다`;
   }
-  const bp = opts.branchPolicy ?? loadActiveBranchPolicy();
+  const bp = branchPolicy ?? loadActiveBranchPolicy();
   const allowed = bp?.externalReview?.allowedGrades ?? [];
-  // delta 는 PR 등급(receipt.grade)도 허용 목록 안이어야 한다(high PR 의 외부 delta 를 low 로 낮춰 통과시키지 않는다).
-  if (!allowed.includes(grade) || !allowed.includes(receipt.grade)) {
-    return blocked(`외부 검수는 정책(external_review.allowed_grades: ${allowed.join("·") || "없음"})이 허용한 등급에서만 인정됩니다(검수 등급 ${grade}). 관측 가능한 독립 검수가 필요합니다`);
+  if (!allowed.includes(grade) || !allowed.includes(prGrade)) {
+    return `외부 검수는 정책(external_review.allowed_grades: ${allowed.join("·") || "없음"})이 허용한 등급에서만 인정됩니다(검수 등급 ${grade}). 관측 가능한 독립 검수가 필요합니다`;
   }
-  if (!unknownEffortAllowedFor(opts.repo, opts.base, grade, bp)) {
-    return blocked("외부 검수는 통합 브랜치로 가는 ADVISORY 등급(low·standard)에서만 인정됩니다(base 를 모르거나 STRICT 이면 거부)");
+  if (!unknownEffortAllowedFor(repo, base, grade, bp)) {
+    return "외부 검수는 통합 브랜치로 가는 ADVISORY 등급(low·standard)에서만 인정됩니다(base 를 모르거나 STRICT 이면 거부)";
   }
+  return null;
+}
+
+function externalCover(receipt, grade, opts = {}, policy = null) {
+  const problem = externalCoverProblem({
+    grade, prGrade: receipt.grade, repo: opts.repo, base: opts.base, changedPaths: opts.externalChanged, policy, branchPolicy: opts.branchPolicy ?? null,
+  });
+  if (problem) return { ok: false, reason: RECEIPT_REASON.evidence, message: `${EVIDENCE_TAG}: ${problem}` };
   return { ok: true, via: `external+${advisoryVia(grade)}` };
+}
+
+// RPL-511: 검수 전 외부 검수 적격성(쓰기 없음). 영수증을 만들지 않고, 같은 externalCoverProblem 으로 판정만 한다.
+// full: PR 등급 = 기존 full 이력과 이번 등급의 최대. delta: PR 등급 = 기존 full 이력 최대(이력이 없으면 거부, delta 는 full 위에서만 인정).
+// 주의: delta 의 기준 full 판정(MERGE_READY·조상 관계)은 verify 가 추가로 본다. 여기서는 판정하지 않는다.
+export function externalEligibilityForPr({ repo, pr, sha, base, grade, reviewKind = "full", root, cwd = process.cwd(), policy, branchPolicy = null }) {
+  if (!GRADE_ORDER.includes(grade)) return { ok: false, reason: `검수 등급 ${grade} 을(를) 알 수 없습니다`, prGrade: null };
+  const fulls = loadPrHistory(root, repo, pr);
+  if (reviewKind === "delta" && fulls.length === 0) {
+    return { ok: false, reason: "기준 full 검수 기록이 없어 delta 외부 검수를 판정할 수 없습니다(fail-closed)", prGrade: null };
+  }
+  const prGrade = maxGrade([...fulls, { grade }]);
+  const changedPaths = externalChangedPaths(cwd, base, sha);
+  const problem = externalCoverProblem({ grade: reviewKind === "delta" ? grade : prGrade, prGrade, repo, base, changedPaths, policy, branchPolicy });
+  return problem ? { ok: false, reason: problem, prGrade } : { ok: true, reason: "외부 검수 인정 조건 충족", prGrade };
 }
 
 // 영수증 판정. 통과면 { ok: true }, 아니면 { ok: false, reason, message }.
@@ -851,6 +885,10 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   const fail = (reason, message) => ({ ok: false, reason, message });
   const shape = receiptShapeProblem(receipt);
   if (shape) return fail(RECEIPT_REASON.invalid, `검수 기록 형식 오류: ${shape}`);
+  // RPL-401 F1: 저장된 Codex 바인딩이 영수증과 어긋나면 등급과 무관하게 거부한다(강도 UNKNOWN 으로 낮추는 것으로는 막히지 않는다).
+  if (receipt.codex_runner_binding !== undefined && !runnerBindingMatches(receipt)) {
+    return fail(RECEIPT_REASON.mismatch, "Codex 실행 결과의 바인딩(repo·pr·sha·reviewer_id)이 이 검수 기록과 다릅니다. 다른 검수 결과가 섞였으므로 거부합니다");
+  }
   if (receipt.repo !== expect.repo || receipt.pr !== expect.pr) {
     return fail(RECEIPT_REASON.mismatch, `검수 기록 대상 불일치: ${receipt.repo}#${receipt.pr} / 요청 ${expect.repo}#${expect.pr}`);
   }
@@ -920,7 +958,8 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   // RPL-511 세 갈래 라벨: 강도 미확인 허용(unknown-advisory, 경고 1회), 관측 강도 + 비공개 정책 대조(policy-proof), 관측 강도(observed).
   // 강도 조건이 없는 등급의 UNKNOWN 통과는 unknown-no-condition 이다.
   if (cover.via) return { ok: true, via: cover.via, evidence: EVIDENCE_PATH.unknownAdvisory, warning: cover.warning ?? advisoryWarning(grade) };
-  const observed = receipt.effort_evidence === "runtime_observed";
+  // RPL-401 F2: 라벨은 저장 필드가 아니라 실제로 인정한 강도(effortFields, 바인딩·출처 검사 통과 값)로 정한다.
+  const observed = effortFields(receipt).effective !== EFFORT_UNKNOWN;
   const evidence = !observed
     ? EVIDENCE_PATH.unknownNoCondition
     : privatePolicy !== null && privatePolicy !== undefined ? EVIDENCE_PATH.policyProof : EVIDENCE_PATH.observed;

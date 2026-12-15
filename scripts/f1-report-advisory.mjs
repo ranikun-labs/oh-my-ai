@@ -1689,6 +1689,18 @@ function validateChatSummary(markdown) {
   return { valid: errors.length === 0, errors, scope: "CHAT_SUMMARY_BLOCKERS" };
 }
 
+/**
+ * 문자열 입력 순수 판정 함수 (CLI와 MCP harness_check가 같이 쓴다). 파일·표준입력을 읽지 않는다.
+ * options.aiStatusOnly: AI 실행 현황 절만 검사. chatSummary: 채팅 요약의 🔴 막힘 표지 검사.
+ * 반환: { valid, errors, scope } (scope는 chatSummary일 때만 있다).
+ */
+export function checkF1Report(markdown, { aiStatusOnly = false, chatSummary = false, options = {} } = {}) {
+  if (chatSummary) return validateChatSummary(markdown);
+  return aiStatusOnly
+    ? validateAiStatus(markdown, { ...options, requireAiStatus: true })
+    : validateF1Report(markdown, options);
+}
+
 function parseCliArguments(args) {
   const parsed = { file: null, options: {}, aiStatusOnly: false, chatSummary: false, usageObservation: null };
   for (let index = 0; index < args.length; index += 1) {
@@ -1803,9 +1815,7 @@ function main() {
     console.log("advisory_only: chat summary structure only; this does not mean the eight-section F1 is valid");
     return;
   }
-  const result = parsed.aiStatusOnly
-    ? validateAiStatus(markdown, parsed.options)
-    : validateF1Report(markdown, parsed.options);
+  const result = checkF1Report(markdown, { aiStatusOnly: parsed.aiStatusOnly, options: parsed.options });
   if (!result.valid) {
     for (const error of result.errors) console.error(`invalid: ${error}`);
     console.error("advisory_only: report facts, URLs, SHAs, and review independence are not verified");

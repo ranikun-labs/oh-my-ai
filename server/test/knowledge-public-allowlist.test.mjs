@@ -161,9 +161,9 @@ describe("문서 본문의 지시문은 데이터일 뿐 실행하지 않는다"
 
 describe("Beta 모드 (OH_MY_AI_BETA_MODE, 기본 off)", () => {
   const names = env => buildTools({ knowledgeRepos: REPOS, env }).map(t => t.name).sort();
-  const ALL = ["knowledge_resolve", "model_policy", "tech_hive_check_draft"];
+  const ALL = ["harness_check", "harness_procedure", "harness_route", "knowledge_resolve", "model_policy", "tech_hive_check_draft"];
 
-  test("플래그가 없으면 세 도구가 모두 등록된다", () => {
+  test("플래그가 없으면 기본 도구(RPL-277 하네스 도구 3개 포함)가 모두 등록된다", () => {
     assert.deepEqual(names({}), ALL);
   });
 

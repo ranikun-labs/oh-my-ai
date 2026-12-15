@@ -25,10 +25,14 @@ REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 # lambda-pilot.sh의 PACKAGE_PATHS와 같아야 한다. 바꾸면 두 스크립트를 함께 고친다.
 PACKAGE_PATHS=(server/src server/oauth server/package.json server/package-lock.json scripts/lib \
+  scripts/f1-report-advisory.mjs \
   contracts/model-policy.schema.json contracts/tech-hive-check.schema.json contracts/knowledge-resolve.schema.json \
+  contracts/harness-route.schema.json contracts/harness-procedure.schema.json contracts/harness-check.schema.json \
+  contracts/harness-procedures.v1.json \
+  skills/skill-index.json capabilities/runtime-capabilities.json \
   config/knowledge-repos.json)
 # lambda-pilot.sh의 zip 구성과 같다.
-ZIP_ROOTS=(server scripts contracts config)
+ZIP_ROOTS=(server scripts contracts config skills capabilities)
 
 OUT=""
 SMOKE=0

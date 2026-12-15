@@ -36,7 +36,11 @@ PERMISSION_SID="pilot-public-url"          # lambda:InvokeFunctionUrl (FunctionU
 PERMISSION_SID_INVOKE="pilot-invoke-via-url" # lambda:InvokeFunction (--invoked-via-function-url)
 BUDGET_REGION="us-east-1"  # Budgets API 호출 리전 (실행 전 확인 필요: UNKNOWN)
 PACKAGE_PATHS=(server/src server/oauth server/package.json server/package-lock.json scripts/lib \
+  scripts/f1-report-advisory.mjs \
   contracts/model-policy.schema.json contracts/tech-hive-check.schema.json contracts/knowledge-resolve.schema.json \
+  contracts/harness-route.schema.json contracts/harness-procedure.schema.json contracts/harness-check.schema.json \
+  contracts/harness-procedures.v1.json \
+  skills/skill-index.json capabilities/runtime-capabilities.json \
   config/knowledge-repos.json)
 
 # 옵션·환경 기본값
@@ -370,7 +374,7 @@ build_package() {
   # DEPLOY_SHA를 패키지와 Description에 같이 쓴다. 실행 중 HEAD가 움직여도 두 값이 어긋나지 않게 한다.
   git -C "$REPO_DIR" archive --format=tar "$DEPLOY_SHA" "${PACKAGE_PATHS[@]}" | tar -x -C "$stage"
   ( cd "$stage/server" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund >&2 )
-  ( cd "$stage" && zip -qr -X "$PKG_ZIP" server scripts contracts config )
+  ( cd "$stage" && zip -qr -X "$PKG_ZIP" server scripts contracts config skills capabilities )
   log "패키지 생성 완료 (HEAD 기준, 운영 의존성만 포함)"
 }
 
