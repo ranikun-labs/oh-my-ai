@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { StorageUnavailableError, sha256Hex } from "../oauth/dynamo-adapter.mjs";
-import { createLoginBridgeConsumer, createLoginInteractionHandler, LOGIN_BRIDGE_PURPOSE } from "../oauth/identity-bridge.mjs";
+import { createDisconnectHandoffConsumer, createLoginBridgeConsumer, createLoginInteractionHandler, DISCONNECT_PURPOSE, LOGIN_BRIDGE_PURPOSE } from "../oauth/identity-bridge.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
 const HANDOFF = "assembly-identity-handoff";
@@ -111,5 +111,65 @@ describe("interactionHandler 주입점 (성공도 세션 연결 전이라 503으
     const res = await handler({ path: "/interaction/login-callback", query: "?bridge=wrong" });
     assert.equal(res.statusCode, 403);
     assert.equal(JSON.parse(res.body).error, "login_denied");
+  });
+});
+
+describe("소비 뒤 account_status 재확인 (계약 §10.2 4단계)", () => {
+  test("계정이 ACTIVE이고 devAiAccess가 GRANTED면 통과한다", async () => {
+    const { ddb } = setup();
+    const consumer = createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF, now: () => NOW, accountStatusOf: async () => ({ accountStatus: "ACTIVE", devAiAccess: "GRANTED" }) });
+    assert.equal((await consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT_ID })).ok, true);
+  });
+
+  test("탈퇴 등 ACTIVE가 아니면 거부다(세션을 만들지 않는다)", async () => {
+    const { ddb } = setup();
+    const consumer = createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF, now: () => NOW, accountStatusOf: async () => ({ accountStatus: "WITHDRAWN", devAiAccess: "GRANTED" }) });
+    assert.deepEqual(await consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT_ID }), DENIED);
+  });
+
+  test("devAiAccess가 GRANTED가 아니면 거부다", async () => {
+    const { ddb } = setup();
+    const consumer = createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF, now: () => NOW, accountStatusOf: async () => ({ accountStatus: "ACTIVE", devAiAccess: null }) });
+    assert.deepEqual(await consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT_ID }), DENIED);
+  });
+
+  test("계정 상태 읽기가 실패하면 503 오류다(없음으로 보지 않는다)", async () => {
+    const { ddb } = setup();
+    const consumer = createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF, now: () => NOW, accountStatusOf: async () => { throw new Error("read failed"); } });
+    await assert.rejects(consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT_ID }), (err) => err instanceof StorageUnavailableError);
+  });
+});
+
+describe("disconnect 핸드오프 소비 (계약 §10.2.b purpose = disconnect 조건식)", () => {
+  function setupDisconnect({ purpose = DISCONNECT_PURPOSE, disconnectKey = "dk-test-1", withKey = true } = {}) {
+    const ddb = createFakeDynamo({ schemas: { [HANDOFF]: Object.freeze(["nonceHash"]) } });
+    const item = { nonceHash: sha256Hex(NONCE), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: BINDING, createdAt: NOW - 1, expiresAt: NOW + 60, purpose, interactionUid: "iuid-1" };
+    if (withKey) item.disconnectKey = disconnectKey;
+    ddb.rawPut(HANDOFF, item);
+    return createDisconnectHandoffConsumer({ client: ddb.client, commands, tableName: HANDOFF, now: () => NOW });
+  }
+
+  test("정상: 1회 소비하면 accountId와 disconnectKey를 돌려준다", async () => {
+    const consumer = setupDisconnect();
+    const res = await consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT_ID });
+    assert.equal(res.ok, true);
+    assert.equal(res.accountId, ACCOUNT);
+    assert.equal(res.disconnectKey, "dk-test-1");
+  });
+
+  test("재사용은 거부다", async () => {
+    const consumer = setupDisconnect();
+    await consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT_ID });
+    assert.deepEqual(await consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT_ID }), DENIED);
+  });
+
+  test("login_bridge 핸드오프를 disconnect로 소비하면 거부다(purpose 교차 거부)", async () => {
+    const consumer = setupDisconnect({ purpose: LOGIN_BRIDGE_PURPOSE });
+    assert.deepEqual(await consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT_ID }), DENIED);
+  });
+
+  test("disconnectKey가 없는 핸드오프는 거부다", async () => {
+    const consumer = setupDisconnect({ withKey: false });
+    assert.deepEqual(await consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT_ID }), DENIED);
   });
 });
