@@ -220,8 +220,20 @@ test("소비 판정이 만료로 실패하면 가입 티켓 조회 항목을 쓰
   const { fake, invites, ready, setTime } = setup();
   await ready;
   const issued = await invites.issueInvite({ email: EMAIL });
-  setTime(issued.expiresAt);
+  // 조회(resolveToken)는 통과시킨 뒤 시계를 만료 시각으로 옮긴다. 그래야 소비 안의 만료 판정(기준 시각 재읽기 분기)을 탄다.
+  const origSend = fake.client.send;
+  let moved = false;
+  fake.client.send = async (cmd) => {
+    const out = await origSend(cmd);
+    if (!moved && cmd instanceof commands.GetCommand && String(cmd.input.Key?.pk).startsWith("BetaApplication#")) {
+      moved = true;
+      setTime(issued.expiresAt);
+    }
+    return out;
+  };
   const r = await invites.consumeInvite({ token: issued.token });
+  fake.client.send = origSend;
+  assert.equal(moved, true, "조회 직후에 시계를 옮겼다");
   assert.equal(r.ok, false);
   assert.equal(r.reason, "expired");
   assert.equal(fake.dump().some((row) => row.item.pk.startsWith("BetaSignupTicket#")), false, "가입 티켓 조회 항목이 생기지 않는다");

@@ -214,6 +214,28 @@ function isAppWrite(cmd, email) {
 
 const linkedLeft = (s, email) => s.fake.dump().filter((row) => row.table === TABLE && row.item.applicationPk === applicationPk(email));
 
+test("최초 발급 쓰기 직전에 삭제가 끼면 발급 조회 항목이 남지 않고 발급은 실패한다(D475 MAJOR-1)", async () => {
+  const s = setup();
+  const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
+  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-first-issue" }, s.ctx());
+  const origSend = s.client.send;
+  let raced = false;
+  let del;
+  s.client.send = async (cmd) => {
+    if (!raced && isAppWrite(cmd, EMAIL)) {
+      raced = true;
+      del = await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId }, s.ctx("req-del"));
+    }
+    return origSend(cmd);
+  };
+  const issued = await s.invites.issueInvite({ email: EMAIL });
+  s.client.send = origSend;
+  assert.equal(raced, true, "경쟁 지점을 실제로 밟았다");
+  assert.deepEqual(del, { ok: true, deleted: true });
+  assert.equal(issued.ok, false, "삭제된 신청은 발급되지 않는다");
+  assert.deepEqual(linkedLeft(s, EMAIL), [], "발급 조회 항목이 남지 않는다");
+});
+
 test("재발급 쓰기 직전에 삭제가 끼어도 새 토큰 연결 항목이 고아로 남지 않는다(D475-M01)", async () => {
   const s = setup();
   const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
