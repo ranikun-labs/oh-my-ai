@@ -466,7 +466,7 @@ export function evaluateMergeReceiptGuard(hookInput, env = process.env, deps = {
   try {
     const stats = { raw: command, unquotedGh: 0, analyzedGh: 0 };
     const targets = analyzeText(command, cwd, {}, env, 0, stats);
-    // RPL-511: 통합 브랜치·병합 방식은 신뢰 기준(origin/master)의 정책 파일에서 읽는다. 작업 트리(PR head)의 수정본은 쓰지 않는다.
+    // RPL-511: 통합 브랜치·병합 방식은 신뢰 기준(origin/dev)의 정책 파일에서 읽는다. 작업 트리(PR head)의 수정본은 쓰지 않는다.
     // 테스트 seam: deps.policyPath 를 주면 그 파일을 작업 트리 값으로 읽는다(deps.policyTrust 로 base-ref 도 고를 수 있다).
     const branchPolicy = deps.branchPolicy ?? (deps.policyPath
       ? loadBranchPolicy(deps.policyPath, { trust: deps.policyTrust ?? "file" })

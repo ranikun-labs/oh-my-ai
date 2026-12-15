@@ -23,7 +23,7 @@ The one write you are allowed: after you issue your verdict, run the receipt rec
 - `--reviewer-id`는 Main이 검수 요청에 준 검수자 id, `--writer-id`는 Main이 준 Writer id를 그대로 쓴다. 둘 중 하나라도 주어지지 않았으면 기록하지 말고 BLOCKED로 보고한다.
 - `--verdict`, `--grade`, `--blocker`, `--major`, `--minor`는 검수자 자기 보고 값을 그대로 쓴다(판정과 Finding 개수). 호출자 지시로 바꾸지 않는다. 보고와 기록이 다르면 Main이 병합을 막는다.
 - `--reviewer-effort-effective <e>`는 런타임이 실제로 강도를 관측했을 때만 넣는다. 관측하지 못했으면 생략한다(UNKNOWN으로 기록된다). 요청 강도를 복사해 넣지 않는다. 이 값은 검수자 자기 신고이며, 서버·런타임이 대조하지 않는다.
-- 실행 위치: 검수 대상 PR HEAD 코드로는 실행하지 않는다. base 브랜치(oh-my-ai는 origin/master)의 정확한 전체 SHA를 detached 체크아웃한 자기 전용 임시 클론, 또는 설치된 런타임에서 실행한다. 다른 작업 트리(Writer 체크아웃 포함)는 바꾸지 않는다.
+- 실행 위치: 검수 대상 PR HEAD 코드로는 실행하지 않는다. base 브랜치(oh-my-ai는 origin/dev)의 정확한 전체 SHA를 detached 체크아웃한 자기 전용 임시 클론, 또는 설치된 런타임에서 실행한다. 다른 작업 트리(Writer 체크아웃 포함)는 바꾸지 않는다.
 - 이 기록 1회 외에는 쓰기를 하지 않는다. 체크아웃 변경, push, 병합, PR·이슈 코멘트, 소스 파일 수정, hook·settings·allow 규칙 변경은 금지다.
 - 기록이 거부되면 우회하지 않는다. 다른 명령으로 바꿔 쓰거나 같은 명령을 반복하지 않고, 아래를 원문 그대로 보고하고 멈춘다.
   - 실행 환경 권한 거부(분류기·권한 모드·sandbox): 거부 문구 원문과 종료 코드.

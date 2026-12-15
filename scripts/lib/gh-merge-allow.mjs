@@ -51,7 +51,7 @@ export function fetchPullWithGh(pr) {
   return JSON.parse(out);
 }
 
-// RPL-264: rebase 자동 허용 base 는 신뢰 기준(origin/master)의 integration_branches 에서 읽는다(판정 기준 단일화).
+// RPL-264: rebase 자동 허용 base 는 신뢰 기준(origin/dev)의 integration_branches 에서 읽는다(판정 기준 단일화).
 // 정책을 못 읽거나 경고가 있으면 master 만 허용한다(fail-closed). 승격 이름(main 등)은 master 외에는 목록에 있어도 제외한다.
 export function rebaseAutoBases({ loader = loadActiveBranchPolicy } = {}) {
   let bp;
