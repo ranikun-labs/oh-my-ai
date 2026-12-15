@@ -65,6 +65,10 @@ export function advisoryVia(grade) {
 export function advisoryWarning(grade) {
   return `경고: ${grade} 등급 영수증의 검수 강도를 확인하지 못해(UNKNOWN) ADVISORY 로 허용했습니다. 실행 강도를 런타임에서 확인해 기록하세요`;
 }
+// RPL-511: 비공개 정책에 없는 검수 모델(미등록·식별 불가)을 ADVISORY 로 허용할 때의 경고.
+export function unregisteredWarning(grade, provider, model) {
+  return `경고: ${grade} 등급 영수증의 검수 모델 ${provider}/${model} 을(를) 비공개 정책에서 찾지 못해 ADVISORY 로 허용했습니다(RPL-511). 모델 이름을 정식 ID 로 기록하세요`;
+}
 // RPL-511: 통합 브랜치·병합 방식은 config/review-policy.json 의 조직 정책 값이다. 키가 없거나 형식이 틀리면 아래 기본값(코드)으로 돌아간다.
 // 기본값은 정책 파일이 없을 때의 동작과 같다. 기본값도 안전 계약을 어기지 않는다(main 은 통합 브랜치가 될 수 없다).
 // RPL-264: oh-my-ai 도 dev 를 통합 브랜치로 인정한다(master 유지, main 불가). 정책 파일이 없을 때의 기본값이다.
@@ -326,10 +330,69 @@ export function loadReviewPolicy(policyPath = DEFAULT_POLICY_PATH) {
 }
 
 // 비공개 모델 정책(review_grades)을 읽는다. 활성(ACTIVE)·검증 통과·review_grades 존재일 때만 돌려주고, 아니면 null(legacy 판정).
+// RPL-511: 파일이 없으면(POLICY_MISSING) legacy 로 둔다. 파일은 있는데 손상·파싱 실패·읽기 오류(POLICY_INVALID)면 throw 한다(fail-closed).
+// 손상 파일을 legacy 로 넘기면 판정 기준이 조용히 낮아지므로, 정책 문제는 관측 UNKNOWN 과 구분해 차단한다.
 export function loadPrivateReviewGrades(env = process.env) {
   const loaded = loadExecutionPolicy(env);
+  if (loaded.status === "POLICY_INVALID") {
+    throw new ReceiptError(RECEIPT_REASON.policy, "비공개 모델 정책 파일이 손상되었거나 읽을 수 없어 검수 판정을 차단합니다(fail-closed)");
+  }
   if (loaded.status !== "VALID" || loaded.policy?.review_grades === undefined) return null;
   return loaded.policy;
+}
+
+// RPL-511: 비공개 정책 모델 목록에서 모델 이름(별칭 "opus" 또는 정식 ID)을 정식 ID로 찾는다.
+// - exact: 정식 ID 와 같다(정규화 불필요).
+// - alias: 한 토큰 별칭이 같은 provider 의 정식 ID 하나에만 대응한다. 그 ID 로 정규화한다.
+// - ambiguous: 대응이 2개 이상이다. unmatched: 대응이 없다. 두 경우 모두 추측하지 않는다(UNKNOWN 근거).
+// 후보에는 enabled:false 모델도 넣는다. 별칭이 금지 모델과 겹치면 blocked=true 로 돌려 우회를 막는다.
+// 정규화는 "요청 모델 식별"이다. 실행 모델을 관측한 증거가 아니다.
+export function resolveModelAlias(privatePolicy, policyProvider, model) {
+  const models = Array.isArray(privatePolicy?.models) ? privatePolicy.models.filter((m) => m && typeof m === "object" && typeof m.id === "string" && m.provider === policyProvider) : [];
+  const name = typeof model === "string" ? model : "";
+  // 정식 ID 와 글자까지 같으면 exact 다(STRICT 등급은 이것만 인정한다).
+  const exact = models.find((m) => m.id === name);
+  if (exact) return { status: "exact", id: exact.id, blocked: exact.enabled !== true, candidates: [exact.id] };
+  // RPL-511 MAJOR-01: 비교용 키는 앞뒤 공백을 자르고, 공백·_ . : / - 를 모두 - 하나로 접어 대소문자를 무시한다.
+  // 그래야 " FX-HAIKU-9"·"fx haiku 9"·"FX_HAIKU_9" 가 비활성 정식 ID 의 변형으로 잡혀 차단된다(unmatched 로 빠지지 않는다).
+  const key = name.trim().toLowerCase().replace(/[\s_.:/-]+/g, "-");
+  // 후보 수집 (RPL-511 MAJOR-1·2): 정규화 키가 같은 정식 ID, 구분자로 나눈 한 토큰 별칭(계열 포함), 정식 ID 뒤에 구분자로 덧붙은 변형(예: 날짜 접미사).
+  const hits = new Map();
+  const weak = new Set();
+  for (const m of models) {
+    const id = m.id.trim().toLowerCase().replace(/[\s_.:/-]+/g, "-");
+    const family = String(m.family ?? "").trim().toLowerCase().replace(/[\s_.:/-]+/g, "-");
+    if (key === "") break;
+    if (id === key) { hits.set(m.id, m); continue; }
+    if (/^[a-z0-9]+$/.test(key) && (family === key || id.split("-").includes(key))) { hits.set(m.id, m); continue; }
+    if (key.length > id.length && key.startsWith(`${id}-`)) { hits.set(m.id, m); weak.add(m.id); }
+  }
+  if (hits.size === 0) return { status: "unmatched", id: null, blocked: false, candidates: [] };
+  const ids = [...hits.keys()];
+  // 후보 중 하나라도 비활성이면 차단한다(닮은 이름 포함, fail-closed).
+  const blocked = [...hits.values()].some((m) => m.enabled !== true);
+  if (ids.length === 1 && !weak.has(ids[0])) return { status: "alias", id: ids[0], blocked, candidates: ids };
+  return { status: "ambiguous", id: null, blocked, candidates: ids };
+}
+
+// RPL-511: 기록 시 모델 필드. 별칭이 정식 ID 하나로 정해질 때만 정규화하고, 아니면 입력값을 그대로 두고 UNKNOWN 근거를 남긴다.
+// 이 값은 요청 식별일 뿐이다. 실행 모델 관측 필드(effective 강도 등)는 건드리지 않는다.
+export function recordModelFields(provider, model, privatePolicy) {
+  const policyProvider = policyProviderOf(provider);
+  if (privatePolicy === null || policyProvider === null) {
+    return { reviewer_model: model, resolution: privatePolicy === null ? "NO_POLICY" : "UNKNOWN_PROVIDER" };
+  }
+  const a = resolveModelAlias(privatePolicy, policyProvider, model);
+  if (a.status === "alias") return { reviewer_model: a.id, resolution: "ALIAS" };
+  if (a.status === "exact") return { reviewer_model: model, resolution: "EXACT" };
+  if (a.status === "ambiguous") return { reviewer_model: model, resolution: "UNKNOWN_AMBIGUOUS" };
+  return { reviewer_model: model, resolution: "UNKNOWN_UNMATCHED" };
+}
+
+// RPL-511: 정책에 그 provider 의 정식 모델 ID 가 등록되어 있는지.
+function isRegisteredModel(privatePolicy, policyProvider, id) {
+  const models = Array.isArray(privatePolicy?.models) ? privatePolicy.models : [];
+  return models.some((m) => m && m.provider === policyProvider && m.id === id);
 }
 
 // 모델 이름(예: "opus", "claude-opus-4")에서 계열을 찾아 서열 번호를 돌려준다. 못 찾으면 -1. legacy 판정 전용.
@@ -409,6 +472,12 @@ export function receiptShapeProblem(r) {
     if (!GRADE_ORDER.includes(r.delta_grade)) return `delta 검수 기록은 delta_grade(${GRADE_ORDER.join("|")})가 필요합니다`;
   }
   if (typeof r.reviewer_model !== "string" || r.reviewer_model === "") return "reviewer_model 누락";
+  // RPL-511: 요청 원문(별칭 포함)은 있으면 문자열이어야 한다. 판정은 reviewer_model 로 한다.
+  if (r.reviewer_model_requested !== undefined && (typeof r.reviewer_model_requested !== "string" || r.reviewer_model_requested === "")) return "reviewer_model_requested 형식 오류";
+  // RPL-511 MAJOR-01: 모델 이름의 앞뒤 공백·제어 문자는 판정에 쓰지 않고 형식 오류로 거부한다(fail-closed).
+  for (const v of [r.reviewer_model, r.reviewer_model_requested]) {
+    if (typeof v === "string" && (/^\s|\s$/.test(v) || /[\u0000-\u001f\u007f]/.test(v))) return "검수 모델 이름에 앞뒤 공백이나 제어 문자가 있습니다";
+  }
   if (typeof r.reviewer_effort !== "string" || r.reviewer_effort === "") return "reviewer_effort 누락";
   // RPL-460: 강도 증거 필드는 셋이 함께 있거나 셋 다 없어야 한다(옛 영수증은 셋 다 없음).
   if (EFFORT_EVIDENCE_KEYS.some((k) => r[k] !== undefined)) {
@@ -559,8 +628,14 @@ export function effortIndependentCover(tuple, grade, policy, privatePolicy, rela
     // 모델이 없거나 disabled 이거나 켜진 강도가 0개이면 판정할 근거가 없으므로 차단한다(fail-closed).
     const models = Array.isArray(privatePolicy.models) ? privatePolicy.models : [];
     const model = models.find((m) => m && m.provider === policyProvider && m.id === tuple.model);
+    // RPL-511: 미등록·식별 불가 모델은 ADVISORY 완화(통합 브랜치 low·standard)에서만 경고로 통과한다. 그 밖은 차단한다.
+    if (!model && relaxed) return { ok: true, via: `${advisoryVia(grade)} · 모델 미등록`, warning: unregisteredWarning(grade, provider, tuple.model) };
     if (!model || model.enabled !== true || !model.efforts || typeof model.efforts !== "object") {
       return blocked(`검수자 ${provider}/${tuple.model}는 비공개 정책에서 켜진 모델로 확인되지 않아 강도를 판정하지 못했습니다(UNKNOWN)`);
+    }
+    // RPL-511: 요청 강도가 이 모델에서 꺼져 있으면(efforts[level] === false) 실행될 수 없는 강도이므로 완화와 무관하게 차단한다.
+    if (typeof tuple.requested === "string" && model.efforts[tuple.requested] === false) {
+      return blocked(`검수자 ${provider}/${tuple.model}는 요청 강도 ${tuple.requested}가 비공개 정책에서 비활성이라 차단합니다`);
     }
     const onLevels = knownEffortLevels(policy).filter((level) => model.efforts[level] === true);
     if (relaxed && onLevels.length > 0) {
@@ -618,10 +693,34 @@ function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
     // RPL-421: 영수증 provider 를 정책 provider 로 바꿔 조회한다. 매핑이 없으면(알 수 없는 provider) 허용하지 않는다.
     const policyProvider = policyProviderOf(provider);
     if (policyProvider === null) return fail(RECEIPT_REASON.insufficient, `알 수 없는 검수자 provider ${provider}입니다(claude|codex만 판정)`);
-    if (unknownEffort) return effortIndependentCover(tuple, grade, policy, privatePolicy, relaxed);
-    const named = `${provider}(${policyProvider})/${tuple.model}@${tuple.effort}`;
+    // RPL-511 MAJOR-1: 비활성(금지) 모델과 그 변형(대소문자·날짜 접미사 등)은 완화와 무관하게 먼저 차단한다.
+    const alias = resolveModelAlias(privatePolicy, policyProvider, tuple.model);
+    if (alias.blocked) {
+      return fail(unknownEffort ? RECEIPT_REASON.evidence : RECEIPT_REASON.insufficient, `검수자 모델 ${tuple.model}는 비공개 정책의 비활성(금지) 모델이거나 그와 닮은 이름이라 판정하지 않습니다`);
+    }
+    // RPL-511 MAJOR-3: STRICT 등급(high·gate·expert)은 별칭·대소문자 변형을 정식 ID로 바꿔 인정하지 않는다. 정식 ID 와 글자까지 같을 때만 판정한다.
+    if (evidenceModeFor(opts.branchPolicy ?? null, grade) !== "ADVISORY" && alias.status !== "exact") {
+      return fail(unknownEffort ? RECEIPT_REASON.evidence : RECEIPT_REASON.insufficient, `${grade} 등급(STRICT)은 정식 모델 ID와 정확히 같은 이름만 인정합니다(입력 ${tuple.model})`);
+    }
+    // RPL-511 MAJOR-2: 모호한 별칭은 후보 전부로 판정한다. 하나라도 통과하지 못하면 거부한다(추측으로 고르지 않는다).
+    if (alias.status === "ambiguous") {
+      let via;
+      for (const id of alias.candidates) {
+        const r = reviewerCovers({ ...tuple, model: id }, grade, policy, privatePolicy, opts);
+        if (!r.ok) return r;
+        via = via ?? r.via;
+      }
+      return via ? { ok: true, via } : { ok: true };
+    }
+    const canonical = { ...tuple, model: alias.id ?? tuple.model };
+    if (unknownEffort) return effortIndependentCover(canonical, grade, policy, privatePolicy, relaxed);
+    // RPL-511: 미등록·식별 불가 모델은 ADVISORY 완화에서만 경고로 통과한다. 후보가 0개(unmatched)일 때만 여기에 온다.
+    if (relaxed && !isRegisteredModel(privatePolicy, policyProvider, canonical.model)) {
+      return { ok: true, via: `${advisoryVia(grade)} · 모델 미등록`, warning: unregisteredWarning(grade, provider, canonical.model) };
+    }
+    const named = `${provider}(${policyProvider})/${canonical.model}@${tuple.effort}`;
     // 비공개 허용 목록: 검수자 조합이 목록에 있어야 하고, 그 조합의 가장 높은 등급이 요구 등급 이상이어야 한다(하향 금지).
-    const resolved = resolveReviewGrade(privatePolicy, { provider: policyProvider, model: tuple.model, effort: tuple.effort });
+    const resolved = resolveReviewGrade(privatePolicy, { provider: policyProvider, model: canonical.model, effort: tuple.effort });
     if (resolved === null) return fail(RECEIPT_REASON.insufficient, `검수자 ${named}는 비공개 정책의 검수 등급 허용 목록에 없습니다(알 수 없는 모델 또는 강도)`);
     if (GRADE_ORDER.indexOf(resolved) < GRADE_ORDER.indexOf(grade)) {
       return fail(RECEIPT_REASON.insufficient, `${grade} 등급 검수로 인정되지 않습니다. 검수자 ${named}는 ${resolved} 등급까지만 허용됩니다`);
@@ -684,10 +783,13 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
     if (tp) return fail(RECEIPT_REASON.rejected, `기준 외부 검수 ${tp}`);
     if (!ownerReferencesSummary(base)) return fail(RECEIPT_REASON.rejected, "기준 외부 검수의 Owner 확인이 구조화 요약 해시를 가리키지 않습니다");
   }
+  // RPL-511 MAJOR-03: 기준 full 이 STRICT 등급에서 별칭으로 정규화됐으면 Delta 도 인정하지 않는다(현재 영수증과 같은 기준).
+  const baseStrict = strictAliasProblem(base, opts);
+  if (baseStrict) return fail(RECEIPT_REASON.rejected, `기준 full 검수 기록: ${baseStrict}`);
   const cover = base.reviewer_provider === EXTERNAL_PROVIDER
     ? externalCover(base, base.grade, opts, policy)
     : reviewerCovers(
-      { provider: base.reviewer_provider, model: base.reviewer_model, effort: effortFields(base).effective },
+      { provider: base.reviewer_provider, model: base.reviewer_model, effort: effortFields(base).effective, requested: effortFields(base).requested },
       base.grade, policy, privatePolicy, opts,
     );
   if (!cover.ok) return fail(cover.reason, `기준 full 검수 기록 검수자가 현재 정책을 통과하지 않습니다: ${cover.message}`);
@@ -829,6 +931,17 @@ export function externalEligibilityForPr({ repo, pr, sha, base, grade, reviewKin
 // privatePolicy: 검증된 활성 비공개 정책(review_grades 있음)이면 그 허용 목록으로 판정한다. null이면 legacy(DEC-077) 판정.
 // ctx: buildCheckContext 결과(PR full 이력과 delta 의 변경 파일). 없으면 영수증 자신만 이력으로 본다.
 // opts.skipReviewerPolicy: true 이면 검수자 등급 판정만 생략한다(서버 측 검증). 나머지 규칙은 모두 그대로 적용한다.
+// RPL-511 MAJOR-03: STRICT 등급(high·gate·expert)의 별칭 정규화 영수증은 인정하지 않는다. 외부 검수·ADVISORY 는 대상이 아니다.
+// 현재 영수증과 Delta 의 기준 full 영수증 모두에 같은 기준을 쓴다. 문제가 없으면 null.
+export function strictAliasProblem(receipt, opts = {}) {
+  if (receipt.reviewer_provider === EXTERNAL_PROVIDER) return null;
+  if (evidenceModeFor(opts.branchPolicy ?? null, receipt.grade) === "ADVISORY") return null;
+  const normalized = receipt.reviewer_model_resolution === "ALIAS"
+    || (receipt.reviewer_model_requested !== undefined && receipt.reviewer_model_requested !== receipt.reviewer_model);
+  if (!normalized) return null;
+  return `${receipt.grade} 등급(STRICT) 영수증의 검수 모델이 별칭으로 정규화되어 있어 인정하지 않습니다(요청 ${receipt.reviewer_model_requested} → 기록 ${receipt.reviewer_model}). 정식 모델 ID로 다시 기록하세요`;
+}
+
 export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx = null, opts = {}) {
   const fail = (reason, message) => ({ ok: false, reason, message });
   const shape = receiptShapeProblem(receipt);
@@ -850,6 +963,9 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   if (receipt.review_kind !== "delta" && ctx && ctx.tailMatches === false) {
     return fail(RECEIPT_REASON.invalid, "검수 기록이 이 PR 이력의 마지막 full 항목과 다릅니다(기록 순서 불일치 또는 이력 누락). 다시 기록하세요");
   }
+  // RPL-511 MAJOR-3: STRICT 등급의 별칭 정규화 영수증 거부(현재 영수증·Delta 기준 full 공통 판정).
+  const strictProblem = strictAliasProblem(receipt, opts);
+  if (strictProblem) return fail(RECEIPT_REASON.rejected, strictProblem);
   if (receipt.verdict !== REQUIRED_VERDICT) {
     return fail(RECEIPT_REASON.rejected, `검수 판정이 ${REQUIRED_VERDICT}가 아닙니다: ${receipt.verdict}`);
   }
@@ -871,7 +987,7 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   const cover = external
     ? externalCover(receipt, grade, opts, policy)
     : reviewerCovers(
-      { provider: receipt.reviewer_provider ?? DEFAULT_PROVIDER, model: receipt.reviewer_model, effort: effortFields(receipt).effective },
+      { provider: receipt.reviewer_provider ?? DEFAULT_PROVIDER, model: receipt.reviewer_model, effort: effortFields(receipt).effective, requested: effortFields(receipt).requested },
       grade, policy, privatePolicy, opts,
     );
   if (!cover.ok) return cover;
@@ -905,8 +1021,8 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   // via: UNKNOWN 이 완화(dev+low)로 통과했을 때만 붙는다. 판정 출력의 허용 사유 줄에 쓴다.
   // RPL-511 세 갈래 라벨: 강도 미확인 허용(unknown-advisory, 경고 1회), 관측 강도 + 비공개 정책 대조(policy-proof), 관측 강도(observed).
   // 강도 조건이 없는 등급의 UNKNOWN 통과는 unknown-no-condition 이다.
-  if (cover.via) return { ok: true, via: cover.via, evidence: EVIDENCE_PATH.unknownAdvisory, warning: advisoryWarning(grade) };
-  // RPL-401 F2: 라벨은 저장 필드가 아니라 실제로 인정한 강도(effortFields)로 정한다(바인딩·출처 검사를 거친 값).
+  if (cover.via) return { ok: true, via: cover.via, evidence: EVIDENCE_PATH.unknownAdvisory, warning: cover.warning ?? advisoryWarning(grade) };
+  // RPL-401 F2: 라벨은 저장 필드가 아니라 실제로 인정한 강도(effortFields, 바인딩·출처 검사 통과 값)로 정한다.
   const observed = effortFields(receipt).effective !== EFFORT_UNKNOWN;
   const evidence = !observed
     ? EVIDENCE_PATH.unknownNoCondition
@@ -966,7 +1082,13 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   // 외부 영수증(이 PR 의 어떤 full 이든)이 판정 근거에 들어가면 PR 변경 파일을 base 와 대조해 경계 여부를 직접 본다.
   const usesExternal = receipt.reviewer_provider === EXTERNAL_PROVIDER || ctx.fulls.some((f) => f.reviewer_provider === EXTERNAL_PROVIDER);
   const externalChanged = usesExternal && typeof base === "string" ? externalChangedPaths(cwd, base, receipt.head_sha) : undefined;
-  const result = checkReceipt(receipt, { repo, pr, sha }, policy, loadPrivateReviewGrades(env), ctx, { base, repo, branchPolicy: bp, externalChanged });
+  let privatePolicy;
+  try {
+    privatePolicy = loadPrivateReviewGrades(env);
+  } catch (e) {
+    return { ok: false, stopped_reason: e.reason ?? RECEIPT_REASON.policy, message: e.message };
+  }
+  const result = checkReceipt(receipt, { repo, pr, sha }, policy, privatePolicy, ctx, { base, repo, branchPolicy: bp, externalChanged });
   if (!result.ok) return { ok: false, stopped_reason: result.reason, message: result.message };
   // RPL-495: UNKNOWN 이 허용 사유로 통과했으면 판정 출력에 그 사유를 명시한다(요청값을 실제 강도로 기록하지 않는다).
   // RPL-511: 판정 라벨(evidence)과 경고(warning, 한 번만 출력)를 함께 돌려준다.

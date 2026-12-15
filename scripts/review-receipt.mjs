@@ -19,7 +19,7 @@
 // 저장 위치: ${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/review-receipts/ (OH_MY_AI_STATE_ROOT 로 덮어쓸 수 있다).
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
-import { externalEligibilityForPr, loadActiveBranchPolicy, RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN } from "./lib/review-receipt.mjs";
+import { loadActiveBranchPolicy, externalEligibilityForPr, RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN, recordModelFields } from "./lib/review-receipt.mjs";
 import { EFFORT_LEVELS } from "./lib/model-policy.mjs";
 import { receiptEffortFromRunnerResult } from "./lib/cross-runtime-codex-observe.mjs";
 
@@ -181,6 +181,9 @@ export function parseCliArgs(argv) {
 }
 
 export function runRecord(opts, { env = process.env, now = () => new Date(), policyPath = DEFAULT_POLICY_PATH } = {}) {
+  const isExternal = opts.reviewer_provider === "external";
+  // RPL-511: 별칭(opus 등)은 비공개 정책의 정식 ID 로 정규화해 저장하고, 입력 원문은 reviewer_model_requested 에 남긴다.
+  const modelFields = isExternal ? null : recordModelFields(opts.reviewer_provider ?? "claude", opts.reviewer_model, loadPrivateReviewGrades(env));
   const receipt = {
     repo: opts.repo,
     pr: opts.pr,
@@ -190,7 +193,8 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
     reviewer_provider: opts.reviewer_provider,
     review_kind: opts.review_kind,
     ...(opts.review_kind === "delta" ? { base_sha: opts.base_sha, delta_grade: opts.delta_grade } : {}),
-    reviewer_model: opts.reviewer_model,
+    reviewer_model: isExternal ? opts.reviewer_model : modelFields.reviewer_model,
+    ...(isExternal ? {} : { reviewer_model_requested: opts.reviewer_model, reviewer_model_resolution: modelFields.resolution }),
     // reviewer_effort 는 호환용이며 요청 강도(requested)와 같다. 강도 판정은 effective 와 evidence 로 한다.
     reviewer_effort: opts.reviewer_effort,
     reviewer_effort_requested: opts.reviewer_effort,
