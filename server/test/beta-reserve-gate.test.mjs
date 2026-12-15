@@ -14,6 +14,9 @@ const OWNER = createOwnerContext({ approvalRef: "RPL-464-test-decide" });
 const TABLE = "beta-reserve-gate-test";
 const EMAIL = "gate-user@example.com";
 
+// Identity HTTP 응답의 만료는 ISO-8601 문자열이다(Beta 내부는 epoch 초). 시험 픽스처도 같은 형식을 쓴다.
+const iso = (sec) => new Date(sec * 1000).toISOString();
+
 // fake Identity: 호출을 기록하고, mode에 따라 응답을 준다.
 function fakeIdentity(mode = "ok") {
   const calls = [];
@@ -25,16 +28,20 @@ function fakeIdentity(mode = "ok") {
       if (mode === "malformed") return { ok: true };
       // 계약 §3.11.7 세 필수 속성(generation·ticketHash·ticketExpiresAt) 중 빠지거나 어긋나는 응답들.
       if (mode === "gen-only") return { generation: 1 };
-      if (mode === "generation0") return { generation: 0, ticketHash: input.ticketHash, ticketExpiresAt: input.ticketExpiresAt };
-      if (mode === "generation-missing") return { ticketHash: input.ticketHash, ticketExpiresAt: input.ticketExpiresAt };
-      if (mode === "generation-invalid") return { generation: "1", ticketHash: input.ticketHash, ticketExpiresAt: input.ticketExpiresAt };
-      if (mode === "generation-fraction") return { generation: 1.5, ticketHash: input.ticketHash, ticketExpiresAt: input.ticketExpiresAt };
-      if (mode === "hash-mismatch") return { generation: 1, ticketHash: "0".repeat(64), ticketExpiresAt: input.ticketExpiresAt };
-      if (mode === "hash-missing") return { generation: 1, ticketExpiresAt: input.ticketExpiresAt };
-      if (mode === "expiry-mismatch") return { generation: 1, ticketHash: input.ticketHash, ticketExpiresAt: input.ticketExpiresAt + 1 };
+      if (mode === "generation-2") return { generation: 2, ticketHash: input.ticketHash, ticketExpiresAt: iso(input.ticketExpiresAt) };
+      // 만료가 epoch 숫자로 오면 계약 형식(ISO)이 아니므로 확정 불명이다.
+      if (mode === "expiry-epoch") return { generation: 1, ticketHash: input.ticketHash, ticketExpiresAt: input.ticketExpiresAt };
+      if (mode === "expiry-bad-format") return { generation: 1, ticketHash: input.ticketHash, ticketExpiresAt: "tomorrow-ish" };
+      if (mode === "generation0") return { generation: 0, ticketHash: input.ticketHash, ticketExpiresAt: iso(input.ticketExpiresAt) };
+      if (mode === "generation-missing") return { ticketHash: input.ticketHash, ticketExpiresAt: iso(input.ticketExpiresAt) };
+      if (mode === "generation-invalid") return { generation: "1", ticketHash: input.ticketHash, ticketExpiresAt: iso(input.ticketExpiresAt) };
+      if (mode === "generation-fraction") return { generation: 1.5, ticketHash: input.ticketHash, ticketExpiresAt: iso(input.ticketExpiresAt) };
+      if (mode === "hash-mismatch") return { generation: 1, ticketHash: "0".repeat(64), ticketExpiresAt: iso(input.ticketExpiresAt) };
+      if (mode === "hash-missing") return { generation: 1, ticketExpiresAt: iso(input.ticketExpiresAt) };
+      if (mode === "expiry-mismatch") return { generation: 1, ticketHash: input.ticketHash, ticketExpiresAt: iso(input.ticketExpiresAt + 1) };
       if (mode === "expiry-missing") return { generation: 1, ticketHash: input.ticketHash };
       // 만료 자체는 맞지만 판정 시각(게이트 now)이 이미 지난 경우는 시험 쪽 now로 만든다(expiry-past).
-      return { generation: 1, ticketHash: input.ticketHash, ticketExpiresAt: input.ticketExpiresAt };
+      return { generation: 1, ticketHash: input.ticketHash, ticketExpiresAt: iso(input.ticketExpiresAt) };
     },
   };
 }
@@ -139,6 +146,7 @@ test("계약 §3.11.7: 응답 속성이 빠지거나 어긋나면 티켓을 돌�
   const modes = [
     "gen-only", "hash-mismatch", "hash-missing", "expiry-mismatch", "expiry-missing",
     "generation-missing", "generation-invalid", "generation-fraction", "generation0",
+    "generation-2", "expiry-epoch", "expiry-bad-format",
   ];
   for (const mode of modes) {
     const s = await setup({ mode });
@@ -163,4 +171,11 @@ test("계약 §3.11.7: 세 속성이 모두 맞는 응답만 티켓을 돌려준
   const r = await s.gate.acceptInvite({ token: s.token });
   assert.equal(r.ok, true);
   assert.equal(r.generation, 1);
+});
+
+test("계약 §3.11.7: 만료는 ISO 문자열을 epoch 초로 명시 변환해 비교하고, 같은 시각이면 통과한다", async () => {
+  const s = await setup({ mode: "ok" });
+  const r = await s.gate.acceptInvite({ token: s.token });
+  assert.equal(r.ok, true);
+  assert.equal(s.identity.calls[0].ticketExpiresAt, r.signupTicketExpiresAt, "Beta 내부 입력은 epoch 초다");
 });

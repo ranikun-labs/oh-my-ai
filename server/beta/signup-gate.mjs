@@ -12,6 +12,17 @@ import { isLive, nowSeconds, normalizeEmail } from "./common.mjs";
 import { hashInviteToken } from "./invite-token.mjs";
 
 const GENERATION_FIRST = 0; // 계약 §3.11.7-3: 신규 예약의 직전 세대는 0이다.
+const GENERATION_NEXT = GENERATION_FIRST + 1; // Identity는 조건 generation=:g로 대조해 +1 한 값을 돌려준다. 신규 예약 응답은 1이어야 한다.
+
+// Identity HTTP 응답의 만료는 ISO-8601 문자열(UTC 또는 오프셋)이다. Beta 내부는 epoch 초를 쓰므로 명시적으로 변환한다.
+// 형식이 맞지 않거나 초 단위가 아니면 null을 돌려주고, 호출자는 확정 불명으로 처리한다.
+const ISO_8601_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?(Z|[+-]\d{2}:\d{2})$/;
+function isoToEpochSeconds(value) {
+  if (typeof value !== "string" || !ISO_8601_RE.test(value)) return null;
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms) || ms % 1000 !== 0) return null;
+  return ms / 1000;
+}
 
 // 계약 §3.11.7: 예약 응답은 세 필수 속성(generation·ticketHash·ticketExpiresAt)이 모두 있어야 하고,
 // ticketHash·ticketExpiresAt이 보낸 값과 같아야 하며, 만료가 판정 시각 기준으로 아직 살아 있어야 한다.
@@ -19,11 +30,12 @@ const GENERATION_FIRST = 0; // 계약 §3.11.7-3: 신규 예약의 직전 세대
 function isConfirmedReserveResponse(res, { ticketHash, ticketExpiresAt, at }) {
   if (res === null || typeof res !== "object") return false;
   if (res.generation === undefined || res.ticketHash === undefined || res.ticketExpiresAt === undefined) return false;
-  if (!Number.isInteger(res.generation) || res.generation < 1) return false;
+  if (res.generation !== GENERATION_NEXT) return false;
   if (res.ticketHash !== ticketHash) return false;
-  if (!Number.isInteger(res.ticketExpiresAt) || res.ticketExpiresAt !== ticketExpiresAt) return false;
+  const expiresAt = isoToEpochSeconds(res.ticketExpiresAt);
+  if (expiresAt === null || expiresAt !== ticketExpiresAt) return false;
   // 만료 판정은 단일 기준(isLive: 판정 시각 + δ < 만료)을 쓴다. 이미 지났거나 여유 안이면 거부한다.
-  return isLive(at, res.ticketExpiresAt);
+  return isLive(at, expiresAt);
 }
 
 /**
