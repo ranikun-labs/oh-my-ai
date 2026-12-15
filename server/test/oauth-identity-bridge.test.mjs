@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { StorageUnavailableError, sha256Hex } from "../oauth/dynamo-adapter.mjs";
 import { createDisconnectHandoffConsumer, createLoginBridgeConsumer, createLoginInteractionHandler, DISCONNECT_PURPOSE, LOGIN_BRIDGE_PURPOSE } from "../oauth/identity-bridge.mjs";
+import { bindingHash, storedBindSecretHash } from "../oauth/bind.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
 const HANDOFF = "assembly-identity-handoff";
@@ -86,13 +87,18 @@ describe("login_bridge 소비 (계약 §10.2 4단계, §17.2.b 조건식 + purpo
 describe("interactionHandler: uid·쿠키 게이트 → 소비 → 세션 완료 주입점 (성공은 finishInteraction 뒤에만)", () => {
   const UID = "test-only-interaction-uid";
   const CB = "/interaction/login-callback";
-  const okConsumer = (calls) => ({ consume: async () => { calls.n += 1; return { ok: true, accountId: ACCOUNT, clientId: CLIENT_ID, consentedAt: NOW }; } });
+  const BIND_SECRET = "test-only-bind-secret-".padEnd(43, "x"); // 43자 base64url 형식
+  const OTHER_SECRET = "other-browser-secret-".padEnd(43, "y");
+  const interactionRec = (over = {}) => ({ purpose: "login", clientId: CLIENT_ID, bindSecretHash: storedBindSecretHash(BIND_SECRET), expiresAt: NOW + 600, ...over });
+  const COOKIE = `_interaction=${UID}; __Host-devai_bind=${BIND_SECRET}`;
+  const okConsumer = (calls) => ({ consume: async (args) => { calls.n += 1; calls.args = args; return { ok: true, accountId: ACCOUNT, clientId: CLIENT_ID, consentedAt: NOW }; } });
   const make = (consumer, extra = {}) => createLoginInteractionHandler({
     consumer, callbackPath: CB, nonceParam: "bridge",
-    readCallback: () => ({ bindingHash: BINDING, clientId: CLIENT_ID }),
+    loadInteraction: async () => interactionRec(),
+    now: () => NOW,
     ...extra,
   });
-  const req = (query, cookie = `_interaction=${UID}`) => ({ path: CB, query, headers: cookie === null ? {} : { cookie } });
+  const req = (query, cookie = COOKIE) => ({ path: CB, query, headers: cookie === null ? {} : { cookie } });
 
   test("설정(콜백 경로·nonce 파라미터)이 없으면 만들지 않는다", () => {
     const { consumer } = setup();
@@ -106,6 +112,52 @@ describe("interactionHandler: uid·쿠키 게이트 → 소비 → 세션 완료
     const handler = make(okConsumer(calls));
     assert.equal((await handler({ path: "/interaction/other", query: "", headers: {} })).statusCode, 404);
     assert.equal(calls.n, 0);
+  });
+
+  test("O472-M03: __Host-devai_bind 쿠키가 없으면 403이고 소비하지 않는다", async () => {
+    const calls = { n: 0 };
+    const res = await make(okConsumer(calls))(req(`?bridge=${NONCE}&uid=${UID}`, `_interaction=${UID}`));
+    assert.equal(res.statusCode, 403);
+    assert.equal(calls.n, 0);
+  });
+
+  test("O472-M03: bind 쿠키 값이 저장된 해시와 다르면 403이고 소비하지 않는다", async () => {
+    const calls = { n: 0 };
+    const res = await make(okConsumer(calls))(req(`?bridge=${NONCE}&uid=${UID}`, `_interaction=${UID}; __Host-devai_bind=${OTHER_SECRET}`));
+    assert.equal(res.statusCode, 403);
+    assert.equal(calls.n, 0);
+  });
+
+  test("O472-M03: 쿼리에 위조 bindingHash를 넣으면 403이고 소비하지 않는다(요청 값은 신뢰 근거가 아니다)", async () => {
+    const calls = { n: 0 };
+    const res = await make(okConsumer(calls))(req(`?bridge=${NONCE}&uid=${UID}&bindingHash=${BINDING}`));
+    assert.equal(res.statusCode, 403);
+    assert.equal(calls.n, 0);
+  });
+
+  test("O472-M03: 서버 interaction 레코드가 없거나, purpose가 다르거나, 만료됐으면 403이고 소비하지 않는다", async () => {
+    for (const load of [async () => undefined, async () => interactionRec({ purpose: "disconnect" }), async () => interactionRec({ expiresAt: NOW })]) {
+      const calls = { n: 0 };
+      const res = await make(okConsumer(calls), { loadInteraction: load })(req(`?bridge=${NONCE}&uid=${UID}`));
+      assert.equal(res.statusCode, 403);
+      assert.equal(calls.n, 0);
+    }
+  });
+
+  test("O472-M03: 서버 interaction 읽기가 저장소 오류면 503이고 소비하지 않는다", async () => {
+    const calls = { n: 0 };
+    const res = await make(okConsumer(calls), { loadInteraction: async () => { throw new StorageUnavailableError(new Error("throttle")); } })(req(`?bridge=${NONCE}&uid=${UID}`));
+    assert.equal(res.statusCode, 503);
+    assert.equal(calls.n, 0);
+  });
+
+  test("O472-M03: 정상 흐름은 서버가 재계산한 bindingHash와 레코드의 clientId로 소비한다", async () => {
+    const calls = { n: 0 };
+    const res = await make(okConsumer(calls), { finishInteraction: async () => ({ statusCode: 302, headers: {} }) })(req(`?bridge=${NONCE}&uid=${UID}`));
+    assert.equal(res.statusCode, 302);
+    assert.equal(calls.n, 1);
+    assert.equal(calls.args.bindingHash, bindingHash(BIND_SECRET, UID));
+    assert.equal(calls.args.clientId, CLIENT_ID);
   });
 
   test("상호작용 쿠키가 없으면 403이고 소비하지 않는다", async () => {

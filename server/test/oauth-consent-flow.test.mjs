@@ -8,6 +8,7 @@ import { describe, test } from "node:test";
 import { assembleOAuthLambda, OAUTH_ENV_NAMES, OAUTH_OPTIONAL_ENV_NAMES } from "../oauth/assemble.mjs";
 import { createLoginBridgeConsumer, LOGIN_BRIDGE_PURPOSE } from "../oauth/identity-bridge.mjs";
 import { sha256Hex } from "../oauth/dynamo-adapter.mjs";
+import { bindingHash, storedBindSecretHash } from "../oauth/bind.mjs";
 import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
@@ -20,13 +21,16 @@ const TABLE = "live-token-table";
 const STATUS = "live-status-table";
 const CONSENT = "consent-flow-consent-table";
 const HANDOFF = "consent-flow-handoff-table";
+const INTERACTION = "consent-flow-interaction-table"; // 서버 login interaction 레코드(로그인 시작이 쓴다고 가정)
+const DDB_OF = new WeakMap(); // handler -> 가짜 저장소. 테스트가 같은 조립 핸들러로 로그인 시작을 흉내 낸다.
 const JWK_PARAM = "consent-flow-jwk";
 const COOKIE_PARAM = "consent-flow-cookie-keys";
 const BASE = "/oauth-consent";
 const LOGIN_CB = `${BASE}/login-callback`;
 const RECONSENT = "https://identity.example.test/consent";
 const NONCE = "test-only-login-nonce-0123456789abcdef";
-const BINDING = "test-only-binding-hash";
+const BINDING = "test-only-binding-hash"; // 핸드오프 기본 시드 값(실제 소비에는 쓰지 않는다. simulateLoginStart가 맞춘 값을 쓴다)
+const BIND_SECRET = "consent-flow-bind-secret-".padEnd(43, "x"); // 로그인 시작이 발급하는 쿠키 값(43자 base64url)
 const HOUR = 3600;
 const now = () => Math.floor(Date.now() / 1000);
 
@@ -53,8 +57,12 @@ const b64u = (buf) => Buffer.from(buf).toString("base64url");
 
 /** 저장소와 조립 핸들러. 로그인 핸드오프 1건과 ACTIVE 계정을 넣는다. extraEnv로 재동의 경로 등을 더한다. */
 async function setup({ extraEnv = {}, status = { accountId: ACCOUNT, accountStatus: "ACTIVE", devAiAccess: "GRANTED" } } = {}) {
-  const ddb = createFakeDynamo({ schemas: { [CONSENT]: Object.freeze(["pk"]), [HANDOFF]: Object.freeze(["nonceHash"]) } });
+  const ddb = createFakeDynamo({ schemas: { [CONSENT]: Object.freeze(["pk"]), [HANDOFF]: Object.freeze(["nonceHash"]), [INTERACTION]: Object.freeze(["pk"]) } });
   ddb.rawPut(STATUS, status);
+  // 서버 login interaction 읽기(O472-M03). 쿠키·레코드 발급은 로그인 시작 경로(Lambda 연결 PR) 몫이라 simulateLoginStart가 흉내 낸다.
+  const loginLoadInteraction = async (uid) => (await ddb.client.send(new commands.GetCommand({
+    TableName: INTERACTION, Key: { pk: `LoginInteraction#${uid}` }, ConsistentRead: true,
+  })))?.Item;
   ddb.rawPut(HANDOFF, {
     nonceHash: sha256Hex(NONCE), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: BINDING,
     createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
@@ -65,8 +73,9 @@ async function setup({ extraEnv = {}, status = { accountId: ACCOUNT, accountStat
   const { handler, consentStore, service } = await assembleOAuthLambda({ ...fullEnv, ...extraEnv }, {
     getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now,
     loginBridge, loginCallbackPath: LOGIN_CB, loginNonceParam: "bridge",
-    loginReadCallback: () => ({ bindingHash: BINDING, clientId: CLIENT_ID }),
+    loginLoadInteraction,
   });
+  DDB_OF.set(handler, ddb);
   return { ddb, handler, consentStore, service };
 }
 
@@ -91,7 +100,8 @@ function client(handler) {
     absorb(res);
     return { status: res.statusCode, location: res.headers?.location ?? "", body: parseJson(res.body) };
   };
-  return { call };
+  const setCookie = (name, value) => { jar.set(name, value); };
+  return { call, setCookie, handler };
 }
 
 const pathOf = (loc) => { const u = new URL(loc, ISSUER); return `${u.pathname}${u.search}`; };
@@ -102,7 +112,7 @@ const authQuery = (state, resource = RESOURCE) => new URLSearchParams({
   resource, code_challenge: b64u(crypto.createHash("sha256").update(`v-${state}`).digest()), code_challenge_method: "S256", state,
 }).toString();
 
-/** 로그인 핸드오프(nonce)를 하나 더 넣는다. 한 번 쓴 nonce는 다시 쓸 수 없다. */
+/** 로그인 핸드오프(nonce)를 하나 더 넣는다. 한 번 쓴 nonce는 다시 쓸 수 없다. 결합값은 simulateLoginStart가 맞춘다. */
 function seedHandoff(ddb, nonce) {
   ddb.rawPut(HANDOFF, {
     nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: BINDING,
@@ -110,11 +120,29 @@ function seedHandoff(ddb, nonce) {
   });
 }
 
+/**
+ * 로그인 시작을 흉내 낸다(테스트 전용). 실제 로그인 시작 경로는 Lambda 연결 PR에서 만든다.
+ * 서버 interaction 레코드(purpose login, bindSecret 해시)를 쓰고, 쿠키 __Host-devai_bind를 브라우저에 두고,
+ * 같은 bindSecret·uid로 계산한 bindingHash를 핸드오프에 넣는다. 서버 검증은 이 값이 맞아야 통과한다.
+ */
+function simulateLoginStart(ddb, c, uid, nonce = NONCE) {
+  ddb.rawPut(INTERACTION, {
+    pk: `LoginInteraction#${uid}`, purpose: "login", clientId: CLIENT_ID,
+    bindSecretHash: storedBindSecretHash(BIND_SECRET), expiresAt: now() + 600,
+  });
+  ddb.rawPut(HANDOFF, {
+    nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: bindingHash(BIND_SECRET, uid),
+    createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
+  });
+  c.setCookie("__Host-devai_bind", BIND_SECRET);
+}
+
 /** /authorize → 로그인 콜백 → 재개까지 해서 동의 프롬프트에 도달한다. */
 async function reachConsent(c, state = "s-1", resource = RESOURCE, nonce = NONCE) {
   const started = await c.call("GET", "/authorize", { query: authQuery(state, resource) });
   assert.equal(started.status, 303);
   const uid = uidOf(started.location);
+  simulateLoginStart(DDB_OF.get(c.handler), c, uid, nonce);
   const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${nonce}&uid=${uid}` });
   assert.equal(login.status, 303, "로그인 완료는 재개로 보낸다");
   const resumed = await c.call("GET", pathOf(login.location));
@@ -230,11 +258,12 @@ describe("동의 단계: 로그인 + 유효한 기존 동의가 있어야만 cod
   });
 
   test("계정 비활성(SUSPENDED): 로그인 소비가 거부되고 code가 없다", async () => {
-    const { handler, consentStore } = await setup({ status: { accountId: ACCOUNT, accountStatus: "SUSPENDED", devAiAccess: "GRANTED" } });
+    const { ddb, handler, consentStore } = await setup({ status: { accountId: ACCOUNT, accountStatus: "SUSPENDED", devAiAccess: "GRANTED" } });
     await recordIdentityConsent(consentStore);
     const c = client(handler);
     const started = await c.call("GET", "/authorize", { query: authQuery("s-suspended") });
     const uid = uidOf(started.location);
+    simulateLoginStart(ddb, c, uid, NONCE);
     const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${NONCE}&uid=${uid}` });
     assert.equal(login.status, 403);
     assert.equal(codeOf((await c.call("GET", `/authorize/${uid}`)).location), null);
