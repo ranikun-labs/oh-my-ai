@@ -21,6 +21,7 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { loadActiveBranchPolicy, externalEligibilityForPr, RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN, recordModelFields } from "./lib/review-receipt.mjs";
 import { EFFORT_LEVELS } from "./lib/model-policy.mjs";
+import { prBaseSha } from "./lib/review-receipt-merge-guard.mjs";
 import { receiptEffortFromRunnerResult } from "./lib/cross-runtime-codex-observe.mjs";
 
 const SHA_RE = /^[0-9a-f]{40}$/;
@@ -225,6 +226,8 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
 export function runEligibility(opts, { env = process.env, policyPath = DEFAULT_POLICY_PATH, cwd = process.cwd() } = {}) {
   const r = externalEligibilityForPr({
     repo: opts.repo, pr: opts.pr, sha: opts.sha, base: opts.base_branch, grade: opts.grade, reviewKind: opts.review_kind,
+    // RPL-366 MAJOR-02: 변경 파일 판정 기준은 API 의 실제 PR base SHA 다(읽기 전용 조회).
+    baseSha: prBaseSha(opts.repo, opts.pr, cwd, env) ?? undefined,
     root: receiptRoot(env), cwd, policy: loadReviewPolicy(policyPath), branchPolicy: loadActiveBranchPolicy(policyPath),
   });
   const lines = [

@@ -72,10 +72,15 @@ check("low·통합 브랜치(master)·문서만 변경이면 외부 검수 가�
 check("standard도 정책 허용 등급이면 외부 검수 가능하다", () => {
   assert.equal(eligible({ grade: "standard" }).ok, true);
 });
-check("gate 등급은 외부 검수 불가다(정책 허용 등급 밖)", () => {
-  const e = eligible({ grade: "gate" });
+// RPL-366: gate 외부 검수는 gate_repos 저장소 + base 가 정확히 dev 일 때만 가능하다(master 는 거부).
+check("dev 대상의 정상 외부 gate 영수증은 허용한다", () => {
+  const e = eligible({ grade: "gate", base: "dev" });
+  assert.equal(e.ok, true, e.reason);
+});
+check("master 대상의 gate 외부 검수는 거부한다(사유는 dev 한정)", () => {
+  const e = eligible({ grade: "gate", base: "master" });
   assert.equal(e.ok, false);
-  assert.match(e.reason, /gate/);
+  assert.match(e.reason, /dev/);
 });
 check("high 등급은 외부 검수 불가다", () => {
   assert.equal(eligible({ grade: "high" }).ok, false);
@@ -97,10 +102,12 @@ check("변경 파일 경로가 모호하면(절대경로·..) 외부 검수 불�
   assert.equal(eligible({ changedPaths: ["docs/../scripts/x.md"] }).ok, false);
 });
 // RPL-511 검수 지적: delta 의 PR 등급(prGrade)도 검사한다(기존 externalCover 와 같은 규칙).
-check("delta 검수 등급이 low여도 PR 등급이 허용 밖(gate)이면 외부 검수 불가다", () => {
-  const e = eligible({ grade: "low", prGrade: "gate" });
+// PR 등급이 gate 인 delta 는 dev 대상일 때만 인정하고, master 대상이면 거부한다.
+check("delta 검수 등급 low·PR 등급 gate 는 dev 대상일 때만 외부 검수 가능하다", () => {
+  assert.equal(eligible({ grade: "low", prGrade: "gate", base: "dev" }).ok, true);
+  const e = eligible({ grade: "low", prGrade: "gate", base: "master" });
   assert.equal(e.ok, false);
-  assert.match(e.reason, /허용한 등급/);
+  assert.match(e.reason, /dev/);
 });
 check("PR 등급 standard·검수 등급 low는 외부 검수 가능하다", () => {
   assert.equal(eligible({ grade: "low", prGrade: "standard" }).ok, true);

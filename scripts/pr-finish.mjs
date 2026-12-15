@@ -149,7 +149,7 @@ export async function finishPr(opts, deps = {}) {
 
     // RPL-366: 체크를 기다리기 전에 검수 영수증부터 확인한다. 없거나 맞지 않으면 병합하지 않는다.
     // RPL-495: base 는 UNKNOWN 강도 영수증의 dev·master 완화 판정에만 쓴다(main 은 거부).
-    const receipt = verifyReceipt({ repo, pr, sha, env: deps.env ?? process.env, base: prInfo.base?.ref });
+    const receipt = verifyReceipt({ repo, pr, sha, env: deps.env ?? process.env, base: prInfo.base?.ref, baseSha: prInfo.base?.sha });
     if (!receipt.ok) throw new Stop(receipt.stopped_reason, receipt.message);
     // RPL-495: UNKNOWN 이 허용 사유로 통과했으면 판정 출력에 사유를 남긴다.
     if (receipt.note) result.receipt_note = receipt.note;
@@ -216,6 +216,12 @@ export async function finishPr(opts, deps = {}) {
       p = checkPr();
     }
     if (p.mergeable !== true) throw new Stop("not_mergeable", "병합할 수 없는 상태입니다(충돌 등)");
+    // RPL-366 MAJOR-04: 체크 대기 중 base 이름·SHA가 바뀌었으면 병합하지 않는다. 영수증도 현재 base 로 다시 검증한다.
+    if (p.base?.ref !== prInfo.base?.ref || p.base?.sha !== prInfo.base?.sha) {
+      throw new Stop("base_changed", `PR base 가 체크 대기 중 바뀌었습니다(처음 ${prInfo.base?.ref}@${String(prInfo.base?.sha).slice(0, 12)} / 현재 ${p.base?.ref}@${String(p.base?.sha).slice(0, 12)}). 병합하지 않습니다`);
+    }
+    const receiptAgain = verifyReceipt({ repo, pr, sha, env: deps.env ?? process.env, base: p.base?.ref, baseSha: p.base?.sha });
+    if (!receiptAgain.ok) throw new Stop(receiptAgain.stopped_reason, receiptAgain.message);
 
     if (opts.dryRun) {
       result.stopped_reason = null;

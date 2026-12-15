@@ -1985,7 +1985,8 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   const emptyTree = g(["mktree"], { input: "" });
   const orphan = g(["commit-tree", emptyTree, "-m", "orphan"]);
   g(["tag", "-f", "origin/dev", orphan]);
-  assert.deepEqual(RR.externalChangedPaths(repo, "dev", head), ["a.txt"], "merge-base 는 refs/remotes/origin/dev 기준이어야 한다(동명 태그 무시)");
+  // RPL-366 MAJOR-02: API base SHA(여기서는 신뢰 ref 의 커밋)를 함께 넘긴다. 로컬 ref 와 같아야 판정한다.
+  assert.deepEqual(RR.externalChangedPaths(repo, "dev", head, trustedSha), ["a.txt"], "merge-base 는 refs/remotes/origin/dev 기준이어야 한다(동명 태그 무시)");
   n++; console.log("ok - RPL-366 M01 후속: 신뢰 정책·merge-base 는 refs/remotes/origin/dev 를 읽고 동명 태그 origin/dev 를 무시한다");
 }
 

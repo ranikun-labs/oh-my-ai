@@ -457,6 +457,18 @@ export function prBaseRef(repo, pr, cwd, processEnv = process.env) {
   }
 }
 
+// RPL-366 MAJOR-02: PR base 의 실제 커밋 SHA(API base.sha). 외부 검수의 변경 파일 판정 기준이다. 실패는 null(거부 쪽으로 간다).
+export function prBaseSha(repo, pr, cwd, processEnv = process.env) {
+  try {
+    const out = execFileSync("gh", ["api", `repos/${repo}/pulls/${pr}`, "--jq", ".base.sha"], {
+      cwd, env: processEnv, encoding: "utf8", timeout: GIT_TIMEOUT_MS * 3, stdio: ["ignore", "pipe", "ignore"],
+    });
+    return out.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 // deps.resolveBase: 테스트용 주입점. 기본값은 prBaseRef 다. 병합 대상마다 한 번 호출되며(RPL-495 후속: 영수증 종류와 무관), 실패(null)는 거부다.
 export function evaluateMergeReceiptGuard(hookInput, env = process.env, deps = {}) {
   if (!hookInput || typeof hookInput !== "object" || hookInput.tool_name !== "Bash") return null;
@@ -480,7 +492,9 @@ export function evaluateMergeReceiptGuard(hookInput, env = process.env, deps = {
       if (!isIntegrationBase(t.repo, base, branchPolicy)) return denyOutput(`${t.repo}#${t.pr}: ${OWNER_CONFIRM_BASE_MESSAGE}(base: ${base ?? "알 수 없음"})`);
       // 통합 브랜치 병합은 정책의 병합 방식(기본 rebase)만 허용한다. 생략·다른 방식은 거부한다.
       if (t.mergeMethod !== branchPolicy.mergeMethod) return denyOutput(`${t.repo}#${t.pr}: 통합 브랜치 병합은 merge_method=${branchPolicy.mergeMethod}만 허용합니다(생략·다른 방식 거부)`);
-      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env, cwd, base, branchPolicy });
+      // RPL-366 MAJOR-02: 변경 파일 판정 기준은 API 의 실제 base SHA다(deps.resolveBaseSha 는 테스트용 주입점).
+      const baseSha = deps.resolveBaseSha ? deps.resolveBaseSha() : prBaseSha(t.repo, t.pr, cwd, env);
+      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env, cwd, base, baseSha: baseSha ?? undefined, branchPolicy });
       if (!v.ok) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}]`);
     }
     if (stats.unquotedGh > stats.analyzedGh && MERGE_TEXT_RE.test(command)) {
