@@ -14,7 +14,7 @@ import { createOwnerContext } from "../beta/owner-context.mjs";
 const OWNER = createOwnerContext({ approvalRef: "RPL-464-test-decide" });
 
 // 테스트용 Identity 예약 응답(항상 확정). 실제 Identity 연결은 이 PR 범위 밖이다.
-const okIdentity = () => ({ reserveSignup: async (input) => ({ generation: 1, ticketExpiresAt: input.ticketExpiresAt }) });
+const okIdentity = () => ({ reserveSignup: async (input) => ({ generation: 1, ticketHash: input.ticketHash, ticketExpiresAt: input.ticketExpiresAt }) });
 
 const TABLE = "beta-http-test";
 const ORIGIN = "https://beta.invalid";
@@ -33,7 +33,7 @@ function setup({ flagOn = true, counting = false } = {}) {
     consumeInvite: (...a) => { calls.consume += 1; return inviteStore.consumeInvite(...a); },
   };
   const gateInvite = counting ? countedInvite : inviteStore;
-  const gate = createSignupGate({ inviteStore: gateInvite, identityPort: okIdentity() });
+  const gate = createSignupGate({ inviteStore: gateInvite, identityPort: okIdentity(), now: () => t });
   const stores = counting
     ? { applicationStore: { submitApplication: (...a) => { calls.apply += 1; return applicationStore.submitApplication(...a); } }, inviteStore: countedInvite, acceptInvite: gate.acceptInvite }
     : { applicationStore, inviteStore, acceptInvite: gate.acceptInvite };
@@ -101,7 +101,7 @@ test("스위치 값이 true가 아니면(문자열 'on' 등) OFF로 본다", asy
     stores: {
       applicationStore: createApplicationStore(opts),
       inviteStore: createInviteStore(opts),
-      acceptInvite: createSignupGate({ inviteStore: createInviteStore(opts), identityPort: okIdentity() }).acceptInvite,
+      acceptInvite: createSignupGate({ inviteStore: createInviteStore(opts), identityPort: okIdentity(), now: opts.now }).acceptInvite,
     },
     flags: { BETA_PUBLIC_API: "on" },
     allowedOrigins: [ORIGIN],

@@ -23,14 +23,23 @@ function fakeIdentity(mode = "ok") {
       calls.push(input);
       if (mode === "throw") throw new Error("응답 유실");
       if (mode === "malformed") return { ok: true };
-      if (mode === "generation0") return { generation: 0, ticketExpiresAt: input.ticketExpiresAt };
-      if (mode === "expiry-mismatch") return { generation: 1, ticketExpiresAt: input.ticketExpiresAt + 1 };
-      return { generation: 1, ticketExpiresAt: input.ticketExpiresAt };
+      // 계약 §3.11.7 세 필수 속성(generation·ticketHash·ticketExpiresAt) 중 빠지거나 어긋나는 응답들.
+      if (mode === "gen-only") return { generation: 1 };
+      if (mode === "generation0") return { generation: 0, ticketHash: input.ticketHash, ticketExpiresAt: input.ticketExpiresAt };
+      if (mode === "generation-missing") return { ticketHash: input.ticketHash, ticketExpiresAt: input.ticketExpiresAt };
+      if (mode === "generation-invalid") return { generation: "1", ticketHash: input.ticketHash, ticketExpiresAt: input.ticketExpiresAt };
+      if (mode === "generation-fraction") return { generation: 1.5, ticketHash: input.ticketHash, ticketExpiresAt: input.ticketExpiresAt };
+      if (mode === "hash-mismatch") return { generation: 1, ticketHash: "0".repeat(64), ticketExpiresAt: input.ticketExpiresAt };
+      if (mode === "hash-missing") return { generation: 1, ticketExpiresAt: input.ticketExpiresAt };
+      if (mode === "expiry-mismatch") return { generation: 1, ticketHash: input.ticketHash, ticketExpiresAt: input.ticketExpiresAt + 1 };
+      if (mode === "expiry-missing") return { generation: 1, ticketHash: input.ticketHash };
+      // 만료 자체는 맞지만 판정 시각(게이트 now)이 이미 지난 경우는 시험 쪽 now로 만든다(expiry-past).
+      return { generation: 1, ticketHash: input.ticketHash, ticketExpiresAt: input.ticketExpiresAt };
     },
   };
 }
 
-async function setup({ mode = "ok" } = {}) {
+async function setup({ mode = "ok", gateNow } = {}) {
   const fake = createFakeDynamo({ schemas: { [TABLE]: ["pk"] } });
   installNumericConditions(fake);
   let t = 1_000_000;
@@ -41,7 +50,8 @@ async function setup({ mode = "ok" } = {}) {
   await apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-gate" });
   const issued = await invites.issueInvite({ email: EMAIL });
   const identity = fakeIdentity(mode);
-  const gate = createSignupGate({ inviteStore: invites, identityPort: identity });
+  // 게이트 판정 시각도 시험 시계를 쓴다(실제 시각은 픽스처 만료값과 맞지 않는다).
+  const gate = createSignupGate({ inviteStore: invites, identityPort: identity, now: gateNow ?? (() => t) });
   return { fake, apps, invites, identity, gate, token: issued.token, setTime: (v) => { t = v; } };
 }
 
@@ -123,4 +133,34 @@ test("원문 티켓과 초대 토큰은 저장 항목에 남지 않는다", asyn
   const dump = JSON.stringify(s.fake.dump());
   assert.equal(dump.includes(r.signupTicket), false);
   assert.equal(dump.includes(s.token), false);
+});
+
+test("계약 §3.11.7: 응답 속성이 빠지거나 어긋나면 티켓을 돌려주지 않고 reserve_unconfirmed로 닫는다", async () => {
+  const modes = [
+    "gen-only", "hash-mismatch", "hash-missing", "expiry-mismatch", "expiry-missing",
+    "generation-missing", "generation-invalid", "generation-fraction", "generation0",
+  ];
+  for (const mode of modes) {
+    const s = await setup({ mode });
+    const r = await s.gate.acceptInvite({ token: s.token });
+    assert.equal(r.ok, false, mode);
+    assert.equal(r.reason, "reserve_unconfirmed", mode);
+    assert.equal("signupTicket" in r, false, mode);
+  }
+});
+
+test("계약 §3.11.7: 예약 응답의 만료가 이미 지났으면 티켓을 돌려주지 않는다", async () => {
+  // 응답 값은 입력과 같지만, 판정 시각이 만료 뒤다.
+  const s = await setup({ mode: "ok", gateNow: () => 1_000_000 + 2 * 24 * 60 * 60 });
+  const r = await s.gate.acceptInvite({ token: s.token });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, "reserve_unconfirmed");
+  assert.equal("signupTicket" in r, false);
+});
+
+test("계약 §3.11.7: 세 속성이 모두 맞는 응답만 티켓을 돌려준다(대조 기준)", async () => {
+  const s = await setup({ mode: "ok" });
+  const r = await s.gate.acceptInvite({ token: s.token });
+  assert.equal(r.ok, true);
+  assert.equal(r.generation, 1);
 });
