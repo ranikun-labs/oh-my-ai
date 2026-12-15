@@ -310,6 +310,7 @@ Applies only to RPL Task (`issuetype` 10010) after §8.3 is effective. The runti
 - **Ledger limit:** the request-ID reservation ledger is local to one host (`OH_MY_AI_JIRA_TASK83_LEDGER_DIR`, default under the user state directory). It does not prevent duplicates across hosts. A multi-host deployment needs a shared durable ledger, which this PR does not provide.
 - **Metadata verification limit:** offline tests use fixture metadata. The live Create Metadata lookup is not exercised here. The runtime adapter must supply real metadata.
 - Other Issue Types, Migration issues, and high-risk work keep their existing contracts. This path needs no external Intent/Origin ledger and no time-limited Activation.
+- **Bundle (RPL-286) excludes §8.3:** a bundle child carrying `metadata.task_83` is rejected before Search, Preview, and Create. It is never sent down the Legacy Create path. Create such requests as single items.
 
 ## 묶음 생성 (Bundle Create, RPL-286)
 
