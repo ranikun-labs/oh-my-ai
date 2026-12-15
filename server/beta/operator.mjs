@@ -151,10 +151,9 @@ export function createOperator({
     const ts = now();
     const expiresAt = ts + inviteTtlSeconds;
     const nextGen = (app.inviteGen ?? 0) + 1;
-    const linked = await table.putIfAbsent({ pk: tokenLookupPk(tokenHash), applicationPk: pk, createdAt: ts });
-    if (!linked) throw new Error("초대 조회 항목 충돌");
-
-    const w = await tryWrite(() => table.updateIf({
+    // 새 토큰 연결 항목과 신청 토큰 갱신을 한 트랜잭션으로 쓴다. 그 사이에 삭제가 끼어도 연결 항목만 남는 일이 없다(D475-M01).
+    const w = await tryWrite(() => table.putAndUpdateIf({
+      put: { pk: tokenLookupPk(tokenHash), applicationPk: pk, createdAt: ts },
       pk,
       condition: "#status = :approved AND #currentTokenHash = :old AND #inviteGen = :oldGen AND attribute_not_exists(#consumedAt)",
       update: "SET #currentTokenHash = :h, #tokenExpiresAt = :exp, #inviteGen = :gen, #issuedAt = :ts, #updatedAt = :ts",
@@ -222,9 +221,9 @@ export function createOperator({
     const ticket = issueInviteToken(tokenOptions);
     const ts = now();
     const expiresAt = ts + signupTtlSeconds;
-    const linked = await table.putIfAbsent({ pk: signupTicketPk(ticket.tokenHash), applicationPk: pk, createdAt: ts });
-    if (!linked) throw new Error("가입 티켓 조회 항목 충돌");
-    const swapped = await tryWrite(() => table.updateIf({
+    // 새 티켓 연결 항목과 신청 교체를 한 트랜잭션으로 쓴다(D475-M01과 같은 고아 항목 방지).
+    const swapped = await tryWrite(() => table.putAndUpdateIf({
+      put: { pk: signupTicketPk(ticket.tokenHash), applicationPk: pk, createdAt: ts },
       pk,
       condition: "#signupState = :pending AND #signupTicketHash = :old AND attribute_not_exists(#accountId)",
       update: "SET #signupTicketHash = :h, #signupTicketExpiresAt = :exp, #signupTicketIssuedAt = :ts, #signupTicketConfirmed = :unconf, #updatedAt = :ts",

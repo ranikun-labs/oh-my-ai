@@ -3,6 +3,8 @@
 이 문서는 Owner가 AWS CLI로 베타 신청을 조회·승인·거절·재발급·삭제 요청하는 최소 절차다.
 기능은 OFF 상태이며, 이 문서의 명령은 운영자 Lambda가 배포되고 IAM 권한이 부여된 뒤에만 쓸 수 있다.
 
+> **활성화 전제(미충족)**: 인프라 #85 정책에서 `list`(Scan)와 `delete-request`(DeleteItem)가 거부되어 현재 불가다. 삭제 권한 경계는 Owner 결정 대기다. 충족 전에는 이 명령을 운영에서 쓰지 않는다. 현재 권한은 아래 "운영자 IAM 권한 현황"을, 확인 항목은 문서 끝의 "활성화 전 확인"을 본다.
+
 ## 원칙
 - 인증은 IAM 권한이다. 호출자는 `lambda:InvokeFunction` 권한을 가진 Owner 주체만 쓴다. 요청 본문의 값으로 권한을 주장하지 않는다.
 - 운영자 Lambda에는 Function URL과 API Gateway 공개 경로를 두지 않는다. 호출은 AWS CLI 또는 콘솔에서만 한다.
@@ -26,11 +28,11 @@ aws lambda invoke \
 
 | 동작 | payload | 설명 |
 |---|---|---|
-| 목록 | `{"action":"list"}` 또는 `{"action":"list","status":"pending"}` | 신청 ID·상태·시각만 나온다. 이름·이메일은 나오지 않는다. |
+| 목록 | `{"action":"list"}` 또는 `{"action":"list","status":"pending"}` | **현재 불가**(Scan 권한 거부). 경계 확장 후 가능. 신청 ID·상태·시각만 나온다. 이름·이메일은 나오지 않는다. |
 | 승인 | `{"action":"approve","email":"<신청 이메일>","decisionRef":"<결정 기록 참조>"}` | 같은 결정을 다시 보내도 안전하다(멱등). 반대 결정은 거부된다. |
 | 거절 | `{"action":"reject","email":"<신청 이메일>","decisionRef":"<결정 기록 참조>"}` | 승인된 신청을 거절로 바꾸지 않는다. |
 | 재발급 | `{"action":"reissue","email":"<신청 이메일>"}` | 승인되고 아직 소비되지 않은 신청만. 이전 토큰은 즉시 무효다. |
-| 삭제 요청 | `{"action":"delete-request","email":"<신청 이메일>","applicationId":"<신청 ID>"}` | 신청 ID가 현재 신청과 같을 때만 신청·연결 항목·발송 기록을 함께 지운다. 신청 ID는 `list`로 확인한다. 같은 요청을 다시 보내면 `deleted:false, reason:"not_found"`다. |
+| 삭제 요청 | **현재 불가**(DeleteItem 권한 거부, 경계 확장 후 가능). `{"action":"delete-request","email":"<신청 이메일>","applicationId":"<신청 ID>"}` | 신청 ID가 현재 신청과 같을 때만 신청·연결 항목·발송 기록을 함께 지운다. 신청 ID는 `list`로 확인한다. 같은 요청을 다시 보내면 `deleted:false, reason:"not_found"`다. |
 
 `decisionRef`는 Jira 키나 Owner 결정 기록 링크처럼 감사용 참조 문자열이다. 인증 수단이 아니다.
 
@@ -45,15 +47,20 @@ aws lambda invoke \
 - `ok:false, reason:"internal_error"`: 상태를 모른다. 목록과 신청 상태를 다시 조회해 확인한 뒤 같은 요청을 재시도한다.
 
 ## 응답이 유실됐을 때
-1. `list`로 신청 상태를 다시 본다.
+1. `list`로 신청 상태를 다시 본다. 현재 `list`는 불가(Scan 거부)하므로 이 확인 경로는 경계 확장 전까지 없다.
 2. 상태가 기대와 같으면 끝이다. 승인·거절은 같은 요청을 다시 보내도 안전하다.
 3. 재발급 토큰을 받지 못했다면 `reissue`를 한 번 더 보낸다. 이전 토큰은 무효가 된다.
 
-## 운영자 IAM 권한 요구(삭제)
-- 운영자 역할(operator role)은 Beta 테이블에 대해 `dynamodb:TransactWriteItems`가 필요하다. 삭제 요청은 신청·연결 항목·발송 기록을 한 트랜잭션으로 지우므로, 트랜잭션 안의 각 항목에 `dynamodb:DeleteItem`(조건 확인 항목을 쓰면 `dynamodb:ConditionCheckItem`)도 필요하다.
-- 이 권한은 운영자 역할에만 준다. 공개 경로나 다른 역할에는 주지 않는다.
-- 현재 인프라 PR(Infra #85)은 운영자 역할의 트랜잭션 호출을 거부하고 있다. 최소 운영자 전용 예외가 반영되기 전까지 `delete-request`는 `AccessDenied`로 실패한다.
-- 이 문서는 요구 권한만 적는다. IAM 정책 변경은 인프라 PR의 Owner Gate다.
+## 운영자 IAM 권한 현황 (Infra #85, HEAD c176ee0 기준 확인)
+- 허용된 작업: `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:UpdateItem`. 키 접두사 범위 안에서만 되며, 트랜잭션 안에서도 된다.
+- 거부된 작업: `dynamodb:Scan`, `dynamodb:DeleteItem`, `dynamodb:ConditionCheckItem`, `dynamodb:TransactGetItems`.
+- 따라서 현재 상태:
+  - `list`: 현재 불가(Scan 거부).
+  - `approve`, `reject`, `reissue`: 가능(Get/Put/Update).
+  - `delete-request`: 현재 불가(DeleteItem 거부, 조건 검사 항목도 거부). 삭제 권한이 필요하면 Beta boundary에 `DeleteItem`을 추가해야 하며, 이는 Owner 결정이다.
+- `dynamodb:TransactWriteItems`는 권한 항목으로 적지 않는다. 트랜잭션 호출의 권한은 트랜잭션 안의 항목별 작업으로 판정된다(검수 지적 D475-M02).
+- 경계 확장(Scan·DeleteItem 등 추가)은 Owner 결정 대기다. 결정 전까지 이 문서나 인프라 정책에 추가하지 않는다.
+- 거부된 동작은 `AccessDenied`로 실패한다. IAM 정책 변경은 인프라 PR의 Owner Gate다.
 
 ## 활성화 전 확인(이 문서 범위 밖)
 - 삭제 요청이 가입 완료 신청의 Identity 계정을 지우지 않는다. 계정 정책은 기존 Identity 정책을 따른다.

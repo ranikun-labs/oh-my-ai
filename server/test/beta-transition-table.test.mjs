@@ -53,10 +53,19 @@ function setup({ identity = [], account = false, plan = {}, failGetAfter = false
       state.failNextGet = false;
       throw new Error("읽기 응답 유실");
     }
-    const kind = kindOf(input);
+    // 트랜잭션(연결 항목 Put + 신청 Update)이면 그 안의 Update로 종류를 본다(D475-M01 이후 쓰기 경로).
+    const isTx = Array.isArray(input.TransactItems);
+    const txUpdate = isTx ? input.TransactItems.find((i) => i.Update)?.Update : undefined;
+    const kind = kindOf(txUpdate ?? input);
     const mode = kind ? armed[kind] : undefined;
     if (mode) armed[kind] = undefined;
     if (mode === "cond") {
+      if (isTx) {
+        const e = new Error("트랜잭션 취소: 조건 실패");
+        e.name = "TransactionCanceledException";
+        e.CancellationReasons = input.TransactItems.map((i) => ({ Code: i.Update ? "ConditionalCheckFailed" : "None" }));
+        throw e;
+      }
       const e = new Error("조건 실패");
       e.name = "ConditionalCheckFailedException";
       throw e;

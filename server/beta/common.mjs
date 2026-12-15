@@ -150,30 +150,51 @@ export function createTable({ client, commands, tableName }) {
     if (!(await verifyNoRetryClient(client))) throw new ClientUnverifiedError();
   };
 
-  return {
-    async get(pk) {
-      const out = await client.send(new commands.GetCommand({ TableName: tableName, Key: { pk }, ConsistentRead: true }));
-      return out.Item;
-    },
-    /** pk가 없을 때만 쓴다. 이미 있으면 false. */
-    /**
-     * 여러 항목을 한 트랜잭션으로 쓴다(운영자 삭제 전용). 조건 실패는 아무것도 쓰지 않고 {applied:false}를 돌려준다.
-     * 그 밖의 취소(충돌·처리량)와 오류는 그대로 던진다(적용 여부를 성공이나 실패로 단정하지 않는다).
-     */
-    async transactWrite(transactItems) {
-      await requireNoRetry();
-      if (typeof commands.TransactWriteCommand !== "function") throw new Error("DynamoDB 명령 주입이 없다: TransactWriteCommand");
+  // 트랜잭션 공통 경로. 같은 항목에 걸린 일시적 충돌(TransactionConflict)은 같은 입력으로 최대 3회까지 다시 보낸다.
+  // 조건 실패는 아무것도 쓰이지 않은 것이므로 {applied:false}다. 그 밖의 오류는 그대로 던진다.
+  const TRANSACT_ATTEMPTS = 3;
+  async function transact(transactItems) {
+    await requireNoRetry();
+    if (typeof commands.TransactWriteCommand !== "function") throw new Error("DynamoDB 명령 주입이 없다: TransactWriteCommand");
+    for (let attempt = 1; ; attempt += 1) {
       try {
         await client.send(new commands.TransactWriteCommand({ TransactItems: transactItems }));
         return { applied: true };
       } catch (err) {
         const reasons = err?.CancellationReasons;
-        if (err?.name === "TransactionCanceledException" && Array.isArray(reasons) && reasons.some((r) => r?.Code === "ConditionalCheckFailed")) {
-          return { applied: false };
+        if (err?.name === "TransactionCanceledException" && Array.isArray(reasons)) {
+          if (reasons.some((r) => r?.Code === "ConditionalCheckFailed")) return { applied: false };
+          if (reasons.some((r) => r?.Code === "TransactionConflict") && attempt < TRANSACT_ATTEMPTS) continue;
         }
         throw err;
       }
+    }
+  }
+
+  return {
+    async get(pk) {
+      const out = await client.send(new commands.GetCommand({ TableName: tableName, Key: { pk }, ConsistentRead: true }));
+      return out.Item;
     },
+    /**
+     * 여러 항목을 한 트랜잭션으로 쓴다. 조건 실패는 아무것도 쓰지 않고 {applied:false}를 돌려준다.
+     * 그 밖의 취소(처리량)와 오류는 그대로 던진다(적용 여부를 성공이나 실패로 단정하지 않는다).
+     */
+    async transactWrite(transactItems) {
+      return transact(transactItems);
+    },
+    /**
+     * 연결 항목 Put과 신청 Update를 한 트랜잭션으로 쓴다. 둘 다 쓰이거나 둘 다 쓰이지 않는다.
+     * 신청이 그 사이 삭제·변경되면 조건이 어긋나 연결 항목도 남지 않는다(고아 항목 방지). 조건 실패면 false다.
+     */
+    async putAndUpdateIf({ put, pk, update, condition, names, values }) {
+      const r = await transact([
+        { Put: { TableName: tableName, Item: put, ConditionExpression: "attribute_not_exists(#pk)", ExpressionAttributeNames: { "#pk": "pk" } } },
+        { Update: { TableName: tableName, Key: { pk }, UpdateExpression: update, ConditionExpression: condition, ExpressionAttributeNames: names, ExpressionAttributeValues: values } },
+      ]);
+      return r.applied;
+    },
+    /** pk가 없을 때만 쓴다. 이미 있으면 false. */
     async putIfAbsent(item) {
       await requireNoRetry();
       try {

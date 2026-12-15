@@ -204,6 +204,88 @@ test("삭제와 새 신청이 경쟁해도(조건 확인 직전에 교체) 새 �
   assert.equal(left?.applicationId, fresh.applicationId, "경쟁 뒤에도 새 신청이 남는다");
 });
 
+// 이 신청 항목에 쓰는 명령인지(단독 UpdateCommand 또는 트랜잭션 안의 Update). 경쟁 지점을 잡는 데 쓴다.
+function isAppWrite(cmd, email) {
+  const key = applicationPk(email);
+  if (cmd instanceof commands.UpdateCommand) return cmd.input.Key?.pk === key;
+  if (cmd instanceof commands.TransactWriteCommand) return cmd.input.TransactItems.some((i) => i.Update?.Key?.pk === key);
+  return false;
+}
+
+const linkedLeft = (s, email) => s.fake.dump().filter((row) => row.table === TABLE && row.item.applicationPk === applicationPk(email));
+
+test("재발급 쓰기 직전에 삭제가 끼어도 새 토큰 연결 항목이 고아로 남지 않는다(D475-M01)", async () => {
+  const s = setup();
+  const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
+  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-reissue-order" }, s.ctx());
+  await s.invites.issueInvite({ email: EMAIL });
+  const origSend = s.client.send;
+  let raced = false;
+  let del;
+  s.client.send = async (cmd) => {
+    if (!raced && isAppWrite(cmd, EMAIL)) {
+      raced = true;
+      del = await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId }, s.ctx("req-del"));
+    }
+    return origSend(cmd);
+  };
+  const r = await s.entry.handle({ action: "reissue", email: EMAIL }, s.ctx("req-reissue"));
+  s.client.send = origSend;
+  assert.equal(raced, true, "경쟁 지점을 실제로 밟았다");
+  assert.deepEqual(del, { ok: true, deleted: true });
+  assert.equal(r.ok, false, "삭제된 신청은 재발급되지 않는다");
+  assert.deepEqual(linkedLeft(s, EMAIL), [], "이 신청을 가리키는 연결 항목이 남지 않는다");
+});
+
+test("가입 티켓 소비 직전에 삭제가 끼어도 티켓 연결 항목이 고아로 남지 않는다(D475-M01)", async () => {
+  const s = setup();
+  const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
+  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-consume-order" }, s.ctx());
+  const issued = await s.invites.issueInvite({ email: EMAIL });
+  const origSend = s.client.send;
+  let raced = false;
+  let del;
+  s.client.send = async (cmd) => {
+    if (!raced && isAppWrite(cmd, EMAIL)) {
+      raced = true;
+      del = await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId }, s.ctx("req-del"));
+    }
+    return origSend(cmd);
+  };
+  const consumed = await s.invites.consumeInvite({ token: issued.token });
+  s.client.send = origSend;
+  assert.equal(raced, true, "경쟁 지점을 실제로 밟았다");
+  assert.deepEqual(del, { ok: true, deleted: true });
+  assert.equal(consumed.ok, false, "삭제된 신청은 소비되지 않는다");
+  assert.deepEqual(linkedLeft(s, EMAIL), [], "이 신청을 가리키는 연결 항목이 남지 않는다");
+});
+
+test("삭제 트랜잭션에 일시적 TransactionConflict가 나도 같은 입력으로 재시도해 삭제한다", async () => {
+  const s = setup();
+  const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
+  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-transient" }, s.ctx());
+  await s.invites.issueInvite({ email: EMAIL });
+  s.fake.client.txConflictNext = 1;
+  const r = await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId }, s.ctx());
+  assert.deepEqual(r, { ok: true, deleted: true });
+  assert.deepEqual(linkedLeft(s, EMAIL), []);
+});
+
+test("감사 로그는 삭제 성공(ok)과 미적용(not_applied)을 구분하고 사유를 남긴다", async () => {
+  const s = setup();
+  const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
+  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-audit" }, s.ctx());
+  await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId }, s.ctx("req-ok"));
+  const okLine = JSON.parse(s.logs.at(-1));
+  assert.equal(okLine.outcome, "ok");
+  assert.equal(okLine.reason, null);
+  await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId }, s.ctx("req-gone"));
+  const goneLine = JSON.parse(s.logs.at(-1));
+  assert.equal(goneLine.outcome, "not_applied");
+  assert.equal(goneLine.reason, "not_found");
+  assert.equal(PLAIN_EMAIL_RE.test(JSON.stringify(s.logs)), false, "로그에 이메일이 없다");
+});
+
 test("삭제 직전에 같은 신청이 재발급돼도(신청 ID 동일) 옛 토큰·새 토큰 연결 항목을 모두 지우고 남기지 않는다", async () => {
   const s = setup();
   const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
@@ -241,10 +323,16 @@ test("삭제 조건이 계속 어긋나면 재시도 상한 뒤 conflict로 알�
   // 트랜잭션을 보낼 때마다 재발급해 조건을 매번 어긋나게 한다.
   const origSend = s.client.send;
   let attempts = 0;
+  let reissuing = false; // 재발급도 트랜잭션을 쓰므로, 재발급 자신의 트랜잭션은 세지도 가로채지도 않는다.
   s.client.send = async (cmd) => {
-    if (cmd instanceof commands.TransactWriteCommand) {
+    if (cmd instanceof commands.TransactWriteCommand && !reissuing) {
       attempts += 1;
-      await s.entry.handle({ action: "reissue", email: EMAIL }, s.ctx(`req-reissue-${attempts}`));
+      reissuing = true;
+      try {
+        await s.entry.handle({ action: "reissue", email: EMAIL }, s.ctx(`req-reissue-${attempts}`));
+      } finally {
+        reissuing = false;
+      }
     }
     return origSend(cmd);
   };
