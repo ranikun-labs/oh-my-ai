@@ -40,6 +40,7 @@ aws lambda invoke \
 - `ok:false, reason:"already_decided"`: 이미 반대 결정이 적용됐다. `status`에 현재 상태가 나온다.
 - `ok:false, reason:"not_approved"` / `"already_consumed"` / `"not_issued"`: 재발급 조건이 맞지 않는다.
 - `ok:true, deleted:false, reason:"mismatch"`: 삭제하지 않았다. 신청 ID가 현재 신청과 다르다(옛 요청이거나 새 신청이 이미 들어왔다). `list`로 현재 신청 ID를 확인한 뒤 판단한다.
+- `ok:true, deleted:false, reason:"conflict"`: 삭제하지 않았다. 신청 ID는 같지만 삭제 중 재발급 등으로 연결 항목이 계속 바뀌어 재시도 상한(3회)까지 충돌했다. 아무것도 지워지지 않았으므로 `list`로 신청을 확인한 뒤 같은 요청을 다시 보낸다.
 - `ok:false, reason:"unknown_action"` / `"invalid_input"` / `"invalid_status"`: 요청 형식을 고친다. `delete-request`에 `applicationId`가 없으면 `invalid_input`이다.
 - `ok:false, reason:"internal_error"`: 상태를 모른다. 목록과 신청 상태를 다시 조회해 확인한 뒤 같은 요청을 재시도한다.
 
@@ -47,6 +48,12 @@ aws lambda invoke \
 1. `list`로 신청 상태를 다시 본다.
 2. 상태가 기대와 같으면 끝이다. 승인·거절은 같은 요청을 다시 보내도 안전하다.
 3. 재발급 토큰을 받지 못했다면 `reissue`를 한 번 더 보낸다. 이전 토큰은 무효가 된다.
+
+## 운영자 IAM 권한 요구(삭제)
+- 운영자 역할(operator role)은 Beta 테이블에 대해 `dynamodb:TransactWriteItems`가 필요하다. 삭제 요청은 신청·연결 항목·발송 기록을 한 트랜잭션으로 지우므로, 트랜잭션 안의 각 항목에 `dynamodb:DeleteItem`(조건 확인 항목을 쓰면 `dynamodb:ConditionCheckItem`)도 필요하다.
+- 이 권한은 운영자 역할에만 준다. 공개 경로나 다른 역할에는 주지 않는다.
+- 현재 인프라 PR(Infra #85)은 운영자 역할의 트랜잭션 호출을 거부하고 있다. 최소 운영자 전용 예외가 반영되기 전까지 `delete-request`는 `AccessDenied`로 실패한다.
+- 이 문서는 요구 권한만 적는다. IAM 정책 변경은 인프라 PR의 Owner Gate다.
 
 ## 활성화 전 확인(이 문서 범위 밖)
 - 삭제 요청이 가입 완료 신청의 Identity 계정을 지우지 않는다. 계정 정책은 기존 Identity 정책을 따른다.

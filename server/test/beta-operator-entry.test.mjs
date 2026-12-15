@@ -204,6 +204,57 @@ test("삭제와 새 신청이 경쟁해도(조건 확인 직전에 교체) 새 �
   assert.equal(left?.applicationId, fresh.applicationId, "경쟁 뒤에도 새 신청이 남는다");
 });
 
+test("삭제 직전에 같은 신청이 재발급돼도(신청 ID 동일) 옛 토큰·새 토큰 연결 항목을 모두 지우고 남기지 않는다", async () => {
+  const s = setup();
+  const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
+  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-reissue-race" }, s.ctx());
+  const first = await s.invites.issueInvite({ email: EMAIL });
+  const oldLookup = tokenLookupPk(hashInviteToken(first.token));
+  // 삭제가 신청을 읽은 뒤(트랜잭션 직전) 재발급이 토큰 해시를 H1에서 H2로 바꾼다. 신청 ID는 그대로다.
+  const origSend = s.client.send;
+  let raced = false;
+  let reissued;
+  s.client.send = async (cmd) => {
+    if (!raced && cmd instanceof commands.TransactWriteCommand) {
+      raced = true;
+      reissued = await s.entry.handle({ action: "reissue", email: EMAIL }, s.ctx("req-reissue"));
+    }
+    return origSend(cmd);
+  };
+  const r = await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId }, s.ctx("req-del"));
+  s.client.send = origSend;
+  assert.equal(raced, true, "경쟁 지점을 실제로 밟았다");
+  assert.equal(reissued.ok, true, "재발급이 실제로 성공했다");
+  assert.deepEqual(r, { ok: true, deleted: true });
+  assert.equal(s.fake.rawGet(TABLE, { pk: oldLookup }), undefined, "옛 토큰 연결 항목이 없다");
+  const newLookup = tokenLookupPk(hashInviteToken(reissued.token));
+  assert.equal(s.fake.rawGet(TABLE, { pk: newLookup }), undefined, "새 토큰 연결 항목이 없다");
+  const leftover = s.fake.dump().filter((row) => row.table === TABLE && row.item.applicationPk === applicationPk(EMAIL));
+  assert.deepEqual(leftover, [], "이 신청을 가리키는 항목이 하나도 남지 않는다");
+});
+
+test("삭제 조건이 계속 어긋나면 재시도 상한 뒤 conflict로 알리고 아무것도 지우지 않는다", async () => {
+  const s = setup();
+  const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
+  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-conflict" }, s.ctx());
+  await s.invites.issueInvite({ email: EMAIL });
+  // 트랜잭션을 보낼 때마다 재발급해 조건을 매번 어긋나게 한다.
+  const origSend = s.client.send;
+  let attempts = 0;
+  s.client.send = async (cmd) => {
+    if (cmd instanceof commands.TransactWriteCommand) {
+      attempts += 1;
+      await s.entry.handle({ action: "reissue", email: EMAIL }, s.ctx(`req-reissue-${attempts}`));
+    }
+    return origSend(cmd);
+  };
+  const r = await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId }, s.ctx("req-del"));
+  s.client.send = origSend;
+  assert.deepEqual(r, { ok: true, deleted: false, reason: "conflict" });
+  assert.equal(attempts, 3, "재시도 상한(3회)까지만 시도한다");
+  assert.equal(s.fake.rawGet(TABLE, { pk: applicationPk(EMAIL) })?.applicationId, applicationId, "신청은 그대로 남는다");
+});
+
 test("감사 로그는 알 수 없는 동작 값을 그대로 쓰지 않고 unknown_action으로만 남긴다", async () => {
   const s = setup();
   const raw = "leak-me@example.com";

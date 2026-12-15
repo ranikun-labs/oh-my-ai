@@ -18,6 +18,7 @@ export const OPERATOR_ACTIONS = Object.freeze(["list", "approve", "reject", "rei
 const LIST_PAGE_LIMIT = 20; // 스캔 페이지 상한(안전 상한). 넘으면 truncated로 알린다.
 const STATUS_FILTER = new Set([APPLICATION_STATUS.PENDING, APPLICATION_STATUS.APPROVED, APPLICATION_STATUS.REJECTED]);
 const DELETE_APPLICATION_ID_MAX_LENGTH = 128; // 신청 ID는 base64url 43자다. 여유를 두고 상한을 건다.
+const DELETE_MAX_ATTEMPTS = 3; // 삭제 조건 충돌 시 다시 읽어 재시도하는 상한(무한 재시도 금지).
 
 export function createOperatorEntry({ client, commands, tableName, identityPort, now = nowSeconds, logger = console }) {
   if (!client || !commands || typeof tableName !== "string" || tableName === "") throw new BetaInputError("운영자 진입점 저장소 주입이 없다");
@@ -58,41 +59,68 @@ export function createOperatorEntry({ client, commands, tableName, identityPort,
     return { items, truncated: true };
   }
 
+  // 삭제 트랜잭션 항목을 만든다. 신청 항목은 applicationId뿐 아니라 읽은 토큰 해시·가입 티켓 해시까지 정확히 같을 때만 지운다.
+  // 값이 없었으면 "없음"을 확인한다. 재발급이 끼어들면 해시가 바뀌어 조건이 어긋나고, 트랜잭션 전체가 취소된다.
+  function buildDeleteItems(pk, id, normalized, tokenHashes, signupHashes, currentRec) {
+    // 사용하지 않는 ExpressionAttributeNames는 DynamoDB가 거부하므로, 조건에 실제로 쓰는 이름만 넣는다.
+    const names = { "#applicationId": "applicationId" };
+    const values = { ":id": id };
+    const conds = ["#applicationId = :id"];
+    if (currentRec.currentTokenHash !== undefined) {
+      names["#currentTokenHash"] = "currentTokenHash";
+      conds.push("#currentTokenHash = :cth");
+      values[":cth"] = currentRec.currentTokenHash;
+    } else {
+      names["#currentTokenHash"] = "currentTokenHash";
+      conds.push("attribute_not_exists(#currentTokenHash)");
+    }
+    if (currentRec.signupTicketHash !== undefined) {
+      names["#signupTicketHash"] = "signupTicketHash";
+      conds.push("#signupTicketHash = :sth");
+      values[":sth"] = currentRec.signupTicketHash;
+    } else {
+      names["#signupTicketHash"] = "signupTicketHash";
+      conds.push("attribute_not_exists(#signupTicketHash)");
+    }
+    const items = [{ Delete: { TableName: tableName, Key: { pk }, ConditionExpression: conds.join(" AND "), ExpressionAttributeNames: names, ExpressionAttributeValues: values } }];
+    // 연결 항목은 같은 신청 포인터(applicationPk)를 가질 때만 지운다. 항목이 없으면 지울 것도 없다(attribute_not_exists).
+    // 이번 요청 안에서 읽은 모든 해시(재시도 중 바뀐 옛 해시 포함)의 항목을 지운다. 과거 세대 정리는 범위 밖이다.
+    const linkedScope = () => ({
+      ConditionExpression: "attribute_not_exists(#applicationPk) OR #applicationPk = :appPk",
+      ExpressionAttributeNames: { "#applicationPk": "applicationPk" },
+      ExpressionAttributeValues: { ":appPk": pk },
+    });
+    for (const h of tokenHashes) items.push({ Delete: { TableName: tableName, Key: { pk: tokenLookupPk(h) }, ...linkedScope() } });
+    for (const h of signupHashes) items.push({ Delete: { TableName: tableName, Key: { pk: signupTicketPk(h) }, ...linkedScope() } });
+    items.push({ Delete: { TableName: tableName, Key: { pk: sendRecordPk(normalized) }, ...linkedScope() } });
+    return items;
+  }
+
   // 삭제는 applicationId가 현재 신청과 같을 때만 한다. 신청 ID는 신청마다 새로 뽑으므로 옛 재시도가 새 신청을 지울 수 없다.
   // 신청 항목의 조건부 삭제와 연결 항목·발송 기록 삭제를 한 트랜잭션으로 묶는다. 조건이 맞지 않으면 아무것도 지우지 않는다.
+  // 조건 충돌(재발급 등 동시 변경)이면 신청을 다시 읽어 현재 연결 항목으로 재시도한다(상한 DELETE_MAX_ATTEMPTS).
   async function deleteApplication({ email, applicationId }) {
     const normalized = normalizeEmail(email);
     const id = validateText(applicationId, { field: "신청 ID", max: DELETE_APPLICATION_ID_MAX_LENGTH, required: true });
     const pk = applicationPk(normalized);
-    const rec = await table.get(pk);
-    if (!rec) return { deleted: false, reason: "not_found" };
-    if (rec.applicationId !== id) return { deleted: false, reason: "mismatch" };
-    const items = [
-      {
-        Delete: {
-          TableName: tableName,
-          Key: { pk },
-          ConditionExpression: "#applicationId = :id",
-          ExpressionAttributeNames: { "#applicationId": "applicationId" },
-          ExpressionAttributeValues: { ":id": id },
-        },
-      },
-    ];
-    // 연결 항목은 같은 신청 포인터(applicationPk)를 가질 때만 지운다. 항목이 없으면 지울 것도 없다(attribute_not_exists).
-    // 이 삭제는 위의 applicationId 조건과 한 트랜잭션이므로, 신청이 바뀌었으면 연결 항목도 함께 남는다.
-    const linkedScope = {
-      ConditionExpression: "attribute_not_exists(#applicationPk) OR #applicationPk = :appPk",
-      ExpressionAttributeNames: { "#applicationPk": "applicationPk" },
-      ExpressionAttributeValues: { ":appPk": pk },
-    };
-    if (rec.currentTokenHash !== undefined) items.push({ Delete: { TableName: tableName, Key: { pk: tokenLookupPk(rec.currentTokenHash) }, ...linkedScope } });
-    if (rec.signupTicketHash !== undefined) items.push({ Delete: { TableName: tableName, Key: { pk: signupTicketPk(rec.signupTicketHash) }, ...linkedScope } });
-    items.push({ Delete: { TableName: tableName, Key: { pk: sendRecordPk(normalized) }, ...linkedScope } });
-    const result = await table.transactWrite(items);
-    if (result.applied) return { deleted: true };
-    // 조건 실패: 아무것도 쓰이지 않았다. 신청이 사라졌는지 다른 신청으로 바뀌었는지 구분해 알린다.
+    const tokenHashes = new Set();
+    const signupHashes = new Set();
+    for (let attempt = 1; attempt <= DELETE_MAX_ATTEMPTS; attempt += 1) {
+      const rec = await table.get(pk);
+      if (!rec) return { deleted: false, reason: "not_found" };
+      if (rec.applicationId !== id) return { deleted: false, reason: "mismatch" };
+      if (rec.currentTokenHash !== undefined) tokenHashes.add(rec.currentTokenHash);
+      if (rec.signupTicketHash !== undefined) signupHashes.add(rec.signupTicketHash);
+      const items = buildDeleteItems(pk, id, normalized, tokenHashes, signupHashes, rec);
+      const result = await table.transactWrite(items);
+      if (result.applied) return { deleted: true };
+      // 조건 실패: 이 시도에서는 아무것도 쓰이지 않았다. 다음 시도는 다시 읽은 현재 상태로 한다.
+    }
+    // 상한까지 계속 어긋났다. 신청이 사라졌거나 다른 신청으로 바뀌었는지 먼저 구분하고, 같은 신청이면 충돌로 알린다.
     const after = await table.get(pk);
-    return { deleted: false, reason: after ? "mismatch" : "not_found" };
+    if (!after) return { deleted: false, reason: "not_found" };
+    if (after.applicationId !== id) return { deleted: false, reason: "mismatch" };
+    return { deleted: false, reason: "conflict" };
   }
 
   async function run(owner, action, event) {
