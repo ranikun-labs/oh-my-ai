@@ -79,8 +79,7 @@ OAuth 함수(`server/oauth/lambda-entry.mjs`)를 MCP 함수와 따로, 기본 �
     "dynamodb:PutItem",
     "dynamodb:UpdateItem",
     "dynamodb:DeleteItem",
-    "dynamodb:ConditionCheckItem",
-    "dynamodb:TransactWriteItems"
+    "dynamodb:ConditionCheckItem"
   ],
   "Resource": "arn:aws:dynamodb:<REGION>:<ACCOUNT_ID>:table/<OAUTH_TOKEN_TABLE>",
   "Condition": {
@@ -95,8 +94,8 @@ OAuth 함수(`server/oauth/lambda-entry.mjs`)를 MCP 함수와 따로, 기본 �
 ```
 
 검증 필요 (**UNKNOWN**):
-- `dynamodb:LeadingKeys`가 `TransactWriteItems` 항목 전체에 적용되는지 AWS 서비스 권한 참조에서 확인해야 한다. 적용되지 않으면 이 문장은 넓어진다. 그 경우 Owner가 허용 범위를 다시 정한다.
-- `TransactWriteItems` 자체 동작 권한이 별도로 필요한지 확인해야 한다.
+- DynamoDB 트랜잭션(`TransactWriteItems`)은 IAM 액션이 아니다. 초안에서 뺐다 (RPL-521 후속). 회전 트랜잭션(E8)은 항목별로 `UpdateItem`·`PutItem`·`ConditionCheckItem`을 쓰는 것으로 평가된다. 그래서 위 목록의 세 액션이 그 항목들의 권한이다.
+- `dynamodb:LeadingKeys`가 트랜잭션 안의 각 항목 키에 적용되는지는 AWS 서비스 권한 참조에서 **UNKNOWN**이다. 적용되지 않으면 이 문장은 넓어진다. 그 경우 Owner가 허용 범위를 다시 정한다.
 - `DeleteItem`은 E9 (토큰·정리)와 `RevokeRetry#` 삭제 (E18, 드레인 전용)가 쓴다. 요청 경로의 `RevokeRetry#` 삭제는 없다. 드레인을 연결하지 않으면 `DeleteItem`은 `AccessToken#*`, `RefreshToken#*`, `AuthorizationCode#*`로 더 좁힐 수 있다.
 
 ### B. `oauth-state` 인덱스 질의 (좁힐 수 없음)
@@ -183,7 +182,8 @@ OAuth 함수(`server/oauth/lambda-entry.mjs`)를 MCP 함수와 따로, 기본 �
     - lambda:GetFunctionConfiguration
     - lambda:UpdateFunctionCode
     - lambda:UpdateFunctionConfiguration
-    - lambda:GetFunctionUrlConfig        # 공개 URL이 없음을 확인하는 점검 (읽기)
+    - lambda:ListFunctionUrlConfigs      # 공개 URL이 없음을 모든 qualifier(별칭 포함)에서 확인 (읽기). 기본 qualifier만 보는 GetFunctionUrlConfig는 쓰지 않는다
+    - lambda:GetPolicy                   # 리소스 정책에 공개 principal("*")이나 서비스 principal이 없음을 확인 (읽기)
     - lambda:ListTags
     - lambda:TagResource
   Resource: !Sub arn:aws:lambda:${Region}:${AWS::AccountId}:function:${OAuthFunctionName}
@@ -249,10 +249,51 @@ Owner 승인 전 필요한 것:
 1. 실행 역할 `…-oauth-<리전>-exec`을 만들고 §3 정책을 적용한다 (Owner 게이트).
 2. 배포 역할에 §4 문장을 넣는다 (Owner 게이트). `github-oidc-deploy-role.yaml`은 그 뒤 Owner가 수정한다.
 3. §2의 UNKNOWN 항목 (`TransactWriteItems`·`LeadingKeys`, `Session#`·`Interaction#` 호출, 계약 문서)을 확인한다.
-4. 함수를 만든 뒤에도 Function URL이 없음을 확인한다 (스크립트가 배포 전에 확인한다).
+4. 함수를 만든 뒤에도 공개 URL이 없음을 확인한다. 스크립트는 배포 전에 모든 qualifier(별칭 포함)의 URL 목록(`list-function-url-configs`)과 리소스 정책(`get-policy`, 공개·서비스 principal)을 확인하고, 하나라도 있으면 중단한다 (RPL-521 후속).
 
 ## 7. 이 문서 범위 밖 (알려 둘 것)
 
 - MCP 함수에 `OAUTH_MCP_AUTH`를 켜면 MCP 함수도 토큰·계정 테이블을 읽는다 (`server/src/lambda.mjs`, `server/oauth/runtime-verifier.mjs`). 그 권한은 MCP 실행 역할 쪽의 별도 초안이 필요하다. 이 문서는 OAuth 함수만 다룬다.
 - 커스텀 도메인(PR #465)은 이 경로와 겹치지 않는다. 그 PR의 `lambda-pilot.sh` 변경과 충돌하지 않도록 이 경로는 별도 스크립트로 만들었다. 공개 노출 연결은 후속 PR이다.
 - 드레인 (`scheduled-drain.mjs`) 연결은 CICD 몫이다 (NOT_RUN).
+
+## 8. MCP 함수에서 `OAUTH_MCP_AUTH`를 켤 때의 읽기 권한 초안 (Owner Gate — not applied)
+
+- 적용 안 함. MCP 함수의 실행 역할에 붙일 초안이다. `<MCP_FUNCTION_NAME>`과 `<MCP_EXEC_ROLE>`은 Owner가 채운다 (MCP 역할 이름 규칙은 `lambda-pilot.sh`의 `<이름>-<리전>-exec`이다).
+- 근거: `server/src/lambda.mjs:50-56` (`OAUTH_MCP_AUTH` 플래그), `:249-250` (검증기 생성). 검증기는 `server/oauth/runtime-verifier.mjs`이고, 읽기 저장소는 `server/oauth/dynamo-adapter.mjs:521-548` (`createDynamoReadStore`)이다.
+- 실제로 부르는 동작은 **GetItem뿐**이다 (`ConsistentRead: true`). 토큰 조회 `AccessToken#<hash>`, grant 조회 `Grant#<id>`, 계정 상태 조회 키 `accountId`. **Query·Scan·쓰기 호출은 없다** (읽기 전용 저장소, `:521-524` 주석). 그래서 Query 권한은 넣지 않는다.
+- 테이블 이름 값은 저장소에 없다 (**UNKNOWN**). 환경변수 이름 `OAUTH_TOKEN_TABLE`·`OAUTH_ACCOUNT_STATUS_TABLE`(`runtime-verifier.mjs:32-33`)만 쓴다.
+
+```json
+{
+  "Sid": "OAuthMcpReadTokenAndAccountTables",
+  "Effect": "Allow",
+  "Action": "dynamodb:GetItem",
+  "Resource": [
+    "arn:aws:dynamodb:<REGION>:<ACCOUNT_ID>:table/<OAUTH_TOKEN_TABLE>",
+    "arn:aws:dynamodb:<REGION>:<ACCOUNT_ID>:table/<OAUTH_ACCOUNT_STATUS_TABLE>"
+  ]
+}
+```
+
+- 키 접두사 제한(`LeadingKeys`)은 넣지 않았다. 토큰 테이블에 `AccessToken#`·`Grant#` 말고 다른 키가 같이 있는지 **UNKNOWN**이다. 확인 뒤 좁힌다.
+- 적용은 Owner 게이트다. 승인 전에는 MCP 역할을 바꾸지 않는다. `OAUTH_MCP_AUTH`를 켜기 전에 이 문장이 먼저 있어야 한다. 없으면 검증이 `StorageUnavailable`(503)로 닫힌다.
+
+## 9. OAuth 커스텀 도메인과 PRM 준비안 (문서만, 기본 OFF, 스크립트 동작 변경 없음)
+
+- 상태: 준비안이다. 코드·스크립트에 아직 없다. OAuth Lambda 조립(후속 PR) 뒤에만 연다.
+- 방식: #465(`claude/rpl-521-devai-custom-domain`, `server/deploy/lambda-pilot.sh --custom-domain`, `server/deploy/CUSTOM-DOMAIN.md`)과 맞춘다.
+  - API Gateway HTTP API 하나 + Lambda 프록시 통합 + `$default` 라우트·스테이지 (`lambda-pilot.sh` 커스텀 도메인 블록).
+  - ACM 인증서는 서울 리전(`ap-northeast-2`), DNS 검증 CNAME.
+  - Cloudflare는 DNS only(회색 구름). 프록시를 켜지 않는다.
+  - 소유 태그 `Project=remote-harness-pilot`, `ManagedBy=script`가 맞을 때만 재사용·삭제한다.
+- 제안 호스트: `oauth.devai.ranikunlabs.com` (#465 CUSTOM-DOMAIN.md가 "미해결"로 뺀 호스트). PRM 경로는 `/.well-known/oauth-protected-resource` (`server/oauth/lambda-entry.mjs:17` `PRM_PATH`).
+- PRM 환경변수 `OAUTH_RESOURCE_METADATA_URL` (`server/src/lambda.mjs:52` `PRM_URL_ENV`)은 MCP 함수가 읽는 이름이다. 기본은 **꺼짐(미설정)**이다. 값은 Owner가 정한 https 주소를 넣고, 문서·출력에는 값을 쓰지 않는다. 이 값은 MCP 함수 쪽 설정이며 OAuth 함수 배포 스크립트와 무관하다.
+- 순서(Owner 게이트):
+  1. OAuth Lambda 조립(서비스 연결) PR이 먼저 머지된다.
+  2. 그 뒤 #465 경로로 `oauth` 호스트를 붙인다 (`api`·`mcp`와 같은 방식, 별도 옵션 또는 호스트 목록 추가는 후속 PR).
+  3. 그 뒤에만 `OAUTH_RESOURCE_METADATA_URL`을 켠다.
+- 주의(실패모드):
+  - 커스텀 도메인 옵션을 끄고 CI로 배포하면 허용 호스트에서 `oauth` 호스트가 빠져 403이 된다 (#465와 같은 되돌림).
+  - 공개 노출 경로가 생기므로 `server/deploy/oauth-lambda-deploy.sh`의 사전 점검(공개 URL·정책 검사)을 이 경로에 맞게 다시 정한다. 서비스 principal(API Gateway 권한) 검사는 이 경로에서 "중단"이 아니라 "기대 값"으로 바뀌어야 한다. 이때 스크립트를 함께 고친다.
+  - Function URL 잠금은 이 준비안에 없다. 별도 Owner 결정이다 (#465 참고).

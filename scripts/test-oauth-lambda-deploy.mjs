@@ -70,6 +70,11 @@ case "$SVC:$SUB" in
   lambda:get-function-url-config)
     if ! url_exists; then fail ResourceNotFoundException; fi
     echo "https://abc123.lambda-url.ap-northeast-2.on.aws/" ;;
+  lambda:list-function-url-configs)
+    if [ "$FAKE_LIST_DENIED" = "1" ]; then echo "AccessDeniedException: denied" >&2; exit 255; fi
+    if url_exists; then echo "https://abc123.lambda-url.ap-northeast-2.on.aws/"; fi ;;
+  lambda:get-policy)
+    if [ -n "$FAKE_POLICY" ]; then printf '%s' "$FAKE_POLICY"; else fail ResourceNotFoundException; fi ;;
   lambda:create-function)
     touch "$S/fn"; store_desc "$@"; echo '{}' ;;
   lambda:update-function-code)
@@ -158,6 +163,8 @@ function run(ctx, args, { enable = true, fnExists = 0, url = 0, roleExists = 1, 
     FAKE_LOG_GROUP: LOG_GROUP,
     FAKE_DESC: `src=${HEAD_SHA}`,
     FAKE_DESC_STICKY: "0",
+    FAKE_POLICY: "",
+    FAKE_LIST_DENIED: "0",
     OAUTH_TOKEN_TABLE: TABLE_TOKEN,
     OAUTH_ACCOUNT_STATUS_TABLE: TABLE_ACCOUNT,
     OAUTH_RESOURCE_ID: RESOURCE_ID,
@@ -348,4 +355,72 @@ test("OAuth 핸들러 진입점: handler export가 있고, 서비스 연결 전�
   assert.equal(r.statusCode, 503);
   assert.match(r.body, /OAuthUnavailable/);
   assert.equal(r.url, undefined);
+});
+
+// 사전 점검 (RPL-521 후속): 공개 URL 목록(모든 qualifier)과 리소스 정책(공개·서비스 principal)을 쓰기 전에 본다.
+const PUBLIC_POLICY = JSON.stringify({ Version: "2012-10-17", Statement: [{ Sid: "pub", Effect: "Allow", Principal: "*", Action: "lambda:InvokeFunctionUrl", Resource: "arn:aws:lambda:ap-northeast-2:123456789012:function:x" }] });
+const PUBLIC_AWS_POLICY = JSON.stringify({ Version: "2012-10-17", Statement: [{ Sid: "pub", Effect: "Allow", Principal: { AWS: "*" }, Action: "lambda:InvokeFunction", Resource: "arn:aws:lambda:ap-northeast-2:123456789012:function:x" }] });
+const SERVICE_POLICY = JSON.stringify({ Version: "2012-10-17", Statement: [{ Sid: "svc", Effect: "Allow", Principal: { Service: "apigateway.amazonaws.com" }, Action: "lambda:InvokeFunction", Resource: "arn:aws:lambda:ap-northeast-2:123456789012:function:x" }] });
+const OWN_ACCOUNT_POLICY = JSON.stringify({ Version: "2012-10-17", Statement: [{ Sid: "own", Effect: "Allow", Principal: { AWS: "arn:aws:iam::123456789012:root" }, Action: "lambda:InvokeFunction", Resource: "arn:aws:lambda:ap-northeast-2:123456789012:function:x" }] });
+
+test("사전 점검: 별칭(alias)에만 붙은 공개 URL도 목록 점검으로 잡고, qualifier를 주지 않는다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, url: 1 });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /공개 Function URL이 있습니다/);
+  assert.match(r.calls, / lambda list-function-url-configs /);
+  assert.doesNotMatch(r.calls, /--qualifier/);
+  assert.doesNotMatch(r.calls, writeCalls);
+});
+
+test("사전 점검: 리소스 정책에 Principal '*'가 있으면 쓰기 전에 중단한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { FAKE_POLICY: PUBLIC_POLICY } });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /공개 principal/);
+  assert.doesNotMatch(r.calls, writeCalls);
+  assert.doesNotMatch(r.calls, iamWriteCall);
+});
+
+test("사전 점검: Principal {AWS: '*'}도 공개로 보고 중단한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { FAKE_POLICY: PUBLIC_AWS_POLICY } });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /공개 principal/);
+  assert.doesNotMatch(r.calls, writeCalls);
+});
+
+test("사전 점검: 서비스 principal이 있으면 외부 호출 경로로 보고 중단한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { FAKE_POLICY: SERVICE_POLICY } });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /서비스 principal/);
+  assert.doesNotMatch(r.calls, writeCalls);
+});
+
+test("사전 점검: 정책을 해석할 수 없으면 닫힌 쪽(중단)으로 간다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { FAKE_POLICY: "not-json" } });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /해석하지 못했습니다/);
+  assert.doesNotMatch(r.calls, writeCalls);
+});
+
+test("사전 점검: 자기 계정 principal만 있으면 통과하고, 정책·URL 조회가 쓰기보다 먼저 일어난다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { FAKE_POLICY: OWN_ACCOUNT_POLICY } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls, / lambda get-policy /);
+  const lines = r.calls.split("\n");
+  const firstWrite = lines.findIndex((l) => writeCalls.test(l));
+  const lastCheck = lines.map((l, i) => (/ lambda (list-function-url-configs|get-policy) /.test(l) ? i : -1)).reduce((a, b) => Math.max(a, b), -1);
+  assert.ok(lastCheck >= 0 && firstWrite > lastCheck, "점검이 쓰기 뒤에 있다");
+});
+
+test("사전 점검: 조회 권한 거부(AccessDenied)는 '없음'으로 보지 않고 쓰기 전에 중단한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { FAKE_LIST_DENIED: "1" } });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /AWS 조회가 실패했습니다/);
+  assert.doesNotMatch(r.calls, writeCalls);
 });

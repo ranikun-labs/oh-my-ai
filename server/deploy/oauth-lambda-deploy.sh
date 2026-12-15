@@ -160,7 +160,61 @@ check_account() {
 }
 
 function_exists() { exists_by aws_cli lambda get-function-configuration --function-name "$NAME" --query FunctionArn --output text; }
-url_exists() { exists_by aws_cli lambda get-function-url-config --function-name "$NAME" --query FunctionUrl --output text; }
+# 공개 URL 목록 (모든 qualifier). --qualifier를 주지 않는다. 기본(`$LATEST`)만 보는 get-function-url-config는
+# 별칭(alias)에 붙은 URL을 놓친다. 함수가 없으면(3) 빈 값이다.
+public_url_list() {
+  local rc=0 out
+  out="$(aws_probe aws_cli lambda list-function-url-configs --function-name "$NAME" \
+    --query 'FunctionUrlConfigs[].FunctionUrl' --output text)" || rc=$?
+  case "$rc" in
+    0) printf '%s' "$out" ;;
+    3) printf '' ;;
+    *) exit "$rc" ;;
+  esac
+}
+
+# 리소스 기반 정책 판정 (값은 출력하지 않고 판정 단어만 낸다): none | ok | public | service | unknown
+# 정책이 없으면(ResourceNotFound) none. 해석할 수 없으면 unknown으로 닫는다.
+public_policy_verdict() {
+  local rc=0 policy verdict
+  write_policy_verdict_js
+  policy="$(aws_probe aws_cli lambda get-policy --function-name "$NAME" --query Policy --output text)" || rc=$?
+  case "$rc" in
+    0) ;;
+    3) printf 'none'; return 0 ;;
+    *) exit "$rc" ;;
+  esac
+  if [ -z "$policy" ] || [ "$policy" = "None" ]; then printf 'none'; return 0; fi
+  verdict="$(printf '%s' "$policy" | node "$TMP_DIR/policy-verdict.mjs" 2>/dev/null)" || verdict="unknown"
+  printf '%s' "${verdict:-unknown}"
+}
+
+write_policy_verdict_js() {
+  cat > "$TMP_DIR/policy-verdict.mjs" <<'POLICY_JS'
+import fs from "node:fs";
+let doc;
+try {
+  doc = JSON.parse(fs.readFileSync(0, "utf8"));
+} catch {
+  console.log("unknown");
+  process.exit(0);
+}
+const statements = Array.isArray(doc.Statement) ? doc.Statement : [doc.Statement].filter(Boolean);
+let verdict = "ok";
+for (const s of statements) {
+  const p = s.Principal;
+  if (p === undefined) { verdict = "unknown"; continue; }
+  if (p === "*") { console.log("public"); process.exit(0); }
+  if (p && typeof p === "object") {
+    const aws = p.AWS === undefined ? [] : [].concat(p.AWS);
+    if (aws.includes("*")) { console.log("public"); process.exit(0); }
+    if (p.Service !== undefined && verdict === "ok") verdict = "service";
+  }
+}
+console.log(verdict);
+POLICY_JS
+}
+
 role_exists() { exists_by aws_cli iam get-role --role-name "$ROLE"; }
 log_group_exists() {
   local found rc=0
@@ -203,9 +257,18 @@ preflight_oauth() {
   if function_exists; then
     function_owned || die "함수 $NAME 의 소유 태그가 다릅니다. 아무것도 바꾸지 않았습니다."
   fi
-  if url_exists; then
-    die "함수 $NAME 에 공개 Function URL이 있습니다. 이 경로는 URL을 만들지도 바꾸지도 않는다. URL을 먼저 정리한 뒤 다시 실행하세요. 아무것도 바꾸지 않았습니다."
+  local urls verdict
+  urls="$(public_url_list)" || die "공개 URL 목록을 읽지 못했습니다. 아무것도 바꾸지 않았습니다."
+  if [ -n "$urls" ] && [ "$urls" != "None" ]; then
+    die "함수 $NAME 에 공개 Function URL이 있습니다 (별칭 포함, 모든 qualifier 확인). 이 경로는 URL을 만들지도 바꾸지도 않는다. URL을 먼저 정리한 뒤 다시 실행하세요. 아무것도 바꾸지 않았습니다."
   fi
+  verdict="$(public_policy_verdict)" || die "함수 $NAME 의 리소스 정책을 읽지 못했습니다. 아무것도 바꾸지 않았습니다."
+  case "$verdict" in
+    none|ok) ;;
+    public) die "함수 $NAME 의 리소스 정책에 공개 principal(*)이 있습니다. 아무것도 바꾸지 않았습니다. 정책을 먼저 정리하세요." ;;
+    service) die "함수 $NAME 의 리소스 정책에 서비스 principal이 있습니다 (외부 호출 경로일 수 있음). 아무것도 바꾸지 않았습니다. Owner가 확인하세요." ;;
+    *) die "함수 $NAME 의 리소스 정책을 해석하지 못했습니다. 안전하게 중단합니다. 아무것도 바꾸지 않았습니다." ;;
+  esac
   role_exists || die "실행 역할 $ROLE 이(가) 없습니다. server/deploy/OAUTH-LAMBDA.md의 Owner 게이트로 먼저 만드세요. 아무것도 바꾸지 않았습니다."
   role_owned || die "실행 역할 $ROLE 의 소유 태그가 다릅니다. 아무것도 바꾸지 않았습니다."
   if log_group_exists; then
