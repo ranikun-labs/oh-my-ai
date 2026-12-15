@@ -19,6 +19,7 @@ import { createDynamoAdapterFactory, createDynamoReadStore, pkFor } from "./dyna
 import { CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider-config.mjs";
 import { createDisconnectService, createFamilyRevoke } from "./disconnect.mjs";
 import { createDisconnectConsume, createDisconnectStart } from "./disconnect-flow.mjs";
+import { createBacklinkEnumerator } from "./backlink-proof.mjs";
 import { createLoginInteractionHandler } from "./identity-bridge.mjs";
 import { createConsentHandler } from "./consent-flow.mjs";
 
@@ -137,11 +138,12 @@ export async function assembleOAuthLambda(env, deps) {
       now,
     });
     // 연결 해제(§10.2.b). 기능 스위치가 "true"일 때만 시작·소비 경로를 연다. 아니면 두 경로 모두 503이다.
-    // Family 폐기는 완료 증명(strong-consistency 열거)이 있어야만 completed가 된다.
-    // 운영 열거기는 아직 없다(P3 차단): backlink만으로는 열거 완료를 증명하지 않으므로 항상 incomplete다.
+    // Family 폐기는 완료 증명이 있어야만 completed가 된다. 열거 증명은 백링크 목록을 ConsistentRead로 읽은 것이다(backlink-proof.mjs).
+    // [활성화 게이트] OAUTH_DISCONNECT_ENABLED=true는 createBacklinkProof 점검 결과가 PASS로 기록된 뒤에만 켠다(Owner Gate).
+    //   이 파일은 점검 기록을 읽지 않는다. 기록 확인은 활성화 절차의 책임이다. 기본값은 꺼짐이다.
     const adapterFor = createDynamoAdapterFactory({ client, commands, tableName: cfg.tokenTable, now });
     const familyRevoke = deps.familyRevoke ?? createFamilyRevoke({
-      enumerate: async () => ({ complete: false, reason: "enumeration_proof_absent" }),
+      enumerate: createBacklinkEnumerator({ client, commands, grantTable: cfg.tokenTable, consentTable: cfg.consentTable }),
       revokeGrant: (grantId) => adapterFor("Grant").revokeGrantRecord(grantId),
       confirmRevoked: async (grantId) => {
         // 항목이 없으면 더 쓸 수 없는 grant다. 있으면 revoked 표식이 있어야 확정이다.

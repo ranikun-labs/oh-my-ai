@@ -1,0 +1,114 @@
+// 백링크 증명 (RPL-448 연결 해제, P3). 읽기 전용이다. 쓰기 명령을 보내지 않는다.
+//
+// 배경: 연결 해제의 Family 폐기는 "이 계정·클라이언트의 grant를 빠짐없이 나열했다"는 증명이 있어야 completed가 된다.
+// 결정(2026-12, Owner 위임 판단): 백링크 방식(c)을 쓴다. OAuth는 아직 어떤 환경에도 배포되지 않았으므로,
+// 백링크 코드가 첫 배포에 포함되면 "백링크 도입 전 발급"은 구조적으로 0건이다. 새 인덱스·데이터 이주는 없다.
+//
+// 열거기(createBacklinkEnumerator): 동의 기록의 grantIds를 ConsistentRead로 읽고, 각 Grant 항목을 ConsistentRead로 확인한다.
+//   - Grant 항목의 issuedAt을 grant 시각으로 쓴다(createFamilyRevoke의 consentedAt 필터 자리). 해제 뒤 재동의로 생긴 grant는 이 시각으로 보존된다.
+//   - 이 열거가 "빠짐없이"인 근거는 백링크 불변식(발급 전에 grantIds에 기록된다)이다. 불변식이 깨졌는지는 아래 증명 도구로 확인한다.
+//
+// 증명 도구(createBacklinkProof): 활성화 전 점검이다. 토큰 테이블의 Grant 항목을 ConsistentRead Scan으로 끝까지 읽고,
+//   각 grantId가 자기 (accountId, clientId) 동의 기록의 grantIds에 있는지 ConsistentRead로 확인한다.
+//   결과는 PASS(누락 0건)·FAIL(누락 1건 이상 또는 읽기 실패)이다. 누락 grantId는 해시로만 출력한다(원문 ID 미출력).
+//
+// [활성화 게이트] 이 점검 결과가 PASS로 기록돼 있어야만 OAUTH_DISCONNECT_ENABLED=true로 켠다.
+//   코드는 기록 여부를 읽지 않는다. 기록 확인은 Owner 활성화 게이트의 절차다(P1–P4와 함께 차단 조건).
+//   기본값은 꺼짐이다.
+import { consentKey, grantIdsOf } from "./consent-store.mjs";
+import { pkFor, sha256Hex } from "./dynamo-adapter.mjs";
+
+/**
+ * 연결 해제용 열거기. createFamilyRevoke의 enumerate 자리에 넣는다.
+ * @returns {(args: {accountId: string, clientId: string}) => Promise<{complete: boolean, grants?: Array<{grantId: string, consentedAt: number}>, reason?: string}>}
+ */
+export function createBacklinkEnumerator({ client, commands, grantTable, consentTable }) {
+  if (!client || typeof client.send !== "function") throw new Error("열거기 클라이언트 주입이 없다");
+  return async function enumerate({ accountId, clientId }) {
+    let consent;
+    try {
+      consent = (await client.send(new commands.GetCommand({ TableName: consentTable, Key: { pk: consentKey(accountId, clientId) }, ConsistentRead: true })))?.Item;
+    } catch {
+      return { complete: false, reason: "read_failed" };
+    }
+    // 동의 기록이 없으면 백링크 불변식상 grant도 없다(발급 전에 기록이 필요하다).
+    if (!consent) return { complete: true, grants: [] };
+    const grants = [];
+    for (const grantId of grantIdsOf(consent)) {
+      let item;
+      try {
+        item = (await client.send(new commands.GetCommand({ TableName: grantTable, Key: { pk: pkFor("Grant", grantId) }, ConsistentRead: true })))?.Item;
+      } catch {
+        return { complete: false, reason: "read_failed" };
+      }
+      if (!item) continue; // 이미 삭제된 grant는 폐기 대상이 아니다
+      if (item.accountId !== accountId || item.clientId !== clientId) return { complete: false, reason: "grant_mismatch" };
+      if (typeof item.issuedAt !== "number" || !Number.isFinite(item.issuedAt)) return { complete: false, reason: "grant_time_unknown" };
+      grants.push({ grantId, consentedAt: item.issuedAt });
+    }
+    return { complete: true, grants };
+  };
+}
+
+/**
+ * 활성화 전 증명 점검(읽기 전용).
+ * @returns {() => Promise<{verdict: "PASS"|"FAIL", scanned: number, missingCount: number, missingHashes: string[], reason?: string}>}
+ */
+export function createBacklinkProof({ client, commands, grantTable, consentTable }) {
+  if (!client || typeof client.send !== "function") throw new Error("증명 점검 클라이언트 주입이 없다");
+  return async function runBacklinkProof() {
+    const missing = [];
+    const consentCache = new Map();
+    let scanned = 0;
+    let startKey;
+    const finish = (extra = {}) => ({
+      verdict: missing.length === 0 && extra.reason === undefined ? "PASS" : "FAIL",
+      scanned,
+      missingCount: missing.length,
+      missingHashes: missing,
+      ...extra,
+    });
+    do {
+      let out;
+      try {
+        out = await client.send(new commands.ScanCommand({
+          TableName: grantTable,
+          ConsistentRead: true,
+          FilterExpression: "#m = :g",
+          ExpressionAttributeNames: { "#m": "model" },
+          ExpressionAttributeValues: { ":g": "Grant" },
+          ExclusiveStartKey: startKey,
+        }));
+      } catch {
+        return finish({ reason: "read_failed" }); // fail-closed: 끝까지 못 읽으면 PASS가 아니다
+      }
+      for (const item of out?.Items ?? []) {
+        scanned += 1;
+        const { grantId, accountId, clientId } = item ?? {};
+        if (typeof grantId !== "string" || typeof accountId !== "string" || typeof clientId !== "string") {
+          missing.push(sha256Hex(String(item?.pk ?? "")));
+          continue;
+        }
+        let key;
+        try {
+          key = consentKey(accountId, clientId);
+        } catch {
+          missing.push(sha256Hex(grantId));
+          continue;
+        }
+        if (!consentCache.has(key)) {
+          try {
+            const rec = (await client.send(new commands.GetCommand({ TableName: consentTable, Key: { pk: key }, ConsistentRead: true })))?.Item;
+            consentCache.set(key, rec ?? null);
+          } catch {
+            return finish({ reason: "read_failed" });
+          }
+        }
+        const rec = consentCache.get(key);
+        if (!rec || !grantIdsOf(rec).includes(grantId)) missing.push(sha256Hex(grantId));
+      }
+      startKey = out?.LastEvaluatedKey;
+    } while (startKey);
+    return finish();
+  };
+}

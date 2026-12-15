@@ -1092,3 +1092,17 @@ describe("라운드 6 · 해제 마커는 disconnectId를 함께 쓰고, 재시�
     assert.deepEqual([...ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).grantIds], ["g1"]);
   });
 });
+
+describe("라운드 7 · 해제 h2 분기: 기존 ttl이 하한보다 작으면 마커·ttl 하한·disconnectId를 함께 쓴다", () => {
+  test("h2: disconnectId가 기록되고 ttl은 하한으로 올라간다", async () => {
+    const ddb = createFakeDynamo();
+    const floor = T1 + 100 + FLOOR_OFF;
+    ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, resource: RES, scope: "mcp:read", consentedAt: T1, consentRef: "old", ttl: T1 + 10 });
+    const store = createConsentStore({ client: ddb.client, commands, tableName: TABLE, syncState: SYNCED, now: () => T1 });
+    assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-h2", disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: true });
+    const rec = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
+    assert.equal(rec.disconnectId, "dx-h2");
+    assert.equal(rec.disconnectedAt, T1 + 100 + SKEW);
+    assert.equal(rec.ttl, floor);
+  });
+});
