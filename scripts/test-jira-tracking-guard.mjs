@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
-import { branchNameVerdict, evaluatePostToolUse, evaluatePreToolUse, jiraPreToolUsePayload, jiraPostToolUseFields, guardedActions, isJiraCreateTool, isAtlassianExecuteWriteTool, PRE_TOOL_USE_MATCHER, CREATE_SESSION_TOOL, OPT_IN_MARKER, isJiraTrackingOptedIn, isRanikunRepoSlug, isEnforcedContext, slugFromRemoteUrl } from "./lib/jira-tracking-guard.mjs";
+import { branchNameVerdict, evaluatePostToolUse, evaluatePreToolUse, jiraPreToolUsePayload, jiraPostToolUseFields, guardedActions, isJiraCreateTool, isAtlassianExecuteWriteTool, PRE_TOOL_USE_MATCHER, CREATE_SESSION_TOOL, OPT_IN_MARKER, isJiraTrackingOptedIn, isRanikunRepoSlug, isEnforcedContext, slugFromRemoteUrl, findRplKeys } from "./lib/jira-tracking-guard.mjs";
 
 // RPL-311: this process may run inside a cloud session (CLAUDE_CODE_REMOTE=true). Tests pick the mode through options.cloud,
 // and the CLI path below inherits this env, so clear it for determinism.
@@ -782,7 +782,8 @@ const cloudCases = [
   ["[cloud] key only in head branch is not enough", 'gh pr create --title "x" --head rpl-123-x', cloudUnmarked, true],
   ["[cloud] last --title wins (no key)", 'gh pr create --title "RPL-123" --title "x"', cloudUnmarked, true],
   ["[cloud] gh pr new alias checked", 'gh pr new --title "x"', cloudUnmarked, true],
-  ["[cloud] -R other repo still checks title", 'gh -R o/r pr create --title x', cloudUnmarked, true],
+  // RPL-392 (intended change, MAJOR-01): the -R repository owns the decision. o/r is external, so it is not checked in cloud.
+  ["[cloud] -R external repo not checked (owner from -R, RPL-392)", 'gh -R o/r pr create --title x', cloudUnmarked, false],
   ["[cloud] --fill denied even with key", 'gh pr create --fill --title "RPL-123"', cloudUnmarked, true],
   ["[cloud] --fill-first denied", "gh pr create --fill-first", cloudUnmarked, true],
   ["[cloud] --fill-verbose denied", "gh pr create --fill-verbose", cloudUnmarked, true],
@@ -1073,6 +1074,84 @@ repoCase("evil path is not read as Ranikun", "https://evil.com/github.com/raniku
 repoCase("Ranikun cloud without marker denies keyless branch", "https://github.com/ranikun-labs/x.git", "feat/no-ticket", true);
 repoCase("Ranikun cloud without marker denies new claude/* branch", "https://github.com/ranikun-labs/x.git", "claude/x", true);
 repoCase("Ranikun cloud without marker passes compliant branch name", "https://github.com/ranikun-labs/x.git", "feat/RPL-392-x", false);
+// RPL-392 review MAJOR-01: the port-qualified URLs are recognised (denied only when enforced, so external-name names are the control).
+repoCase("port 443 URL is Ranikun (MAJOR-01)", "https://github.com:443/ranikun-labs/x.git", "feat/no-ticket", true);
+repoCase("ssh port 22 URL is Ranikun (MAJOR-01)", "ssh://git@github.com:22/ranikun-labs/x.git", "feat/no-ticket", true);
+// The PR-create owner comes from the named repository (-R / gh api path), not from the cwd checkout.
+const prIn = (cwdOrigin, branch, command) => {
+  const dir = rpl392Repo(`pr-${Math.random().toString(36).slice(2, 8)}`, cwdOrigin, branch);
+  rpl392Dirs.push(dir);
+  return evaluatePreToolUse({ tool_name: "Bash", tool_input: { command }, cwd: dir }, { cloud: true });
+};
+rpl392Check("gh -R names a Ranikun repo while cwd is external (MAJOR-01)", () => {
+  const d = prIn("https://github.com/acme/x.git", "feat/RPL-392-x", 'gh -R ranikun-labs/other pr create --title "x"');
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("gh -R names an external repo while cwd is Ranikun (MAJOR-01)", () => {
+  const d = prIn("https://github.com/ranikun-labs/x.git", "feat/RPL-392-x", 'gh -R acme/other pr create --title "x"');
+  assert.equal(denied(d), false, JSON.stringify(d));
+});
+rpl392Check("gh api repos/<ranikun>/pulls from an external cwd is Ranikun (MAJOR-01)", () => {
+  const d = prIn("https://github.com/acme/x.git", "feat/RPL-392-x", "gh api repos/ranikun-labs/x/pulls -f title=x -f head=feat/RPL-392-x -f base=master");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("owner unknown (no origin) is enforced in cloud (MAJOR-01)", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "rpl392-noorigin-"));
+  rpl392Dirs.push(dir);
+  spawnSync("git", ["init", "-q", "-b", "feat/no-ticket", dir], { encoding: "utf8" });
+  spawnSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init"], { encoding: "utf8" });
+  const d = cloudPushIn(dir, "git push -u origin feat/no-ticket");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+// RPL-392 review MINOR-01: an existing claude/* branch is judged by its new commits (keyed = pass, keyless = block).
+const claudeRepo = (tipMessage) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "rpl392-claude-"));
+  rpl392Dirs.push(dir);
+  const commitIn = (message, file) => {
+    writeFileSync(path.join(dir, file), file);
+    spawnSync("git", ["-C", dir, "add", file], { encoding: "utf8" });
+    spawnSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", message], { encoding: "utf8" });
+  };
+  spawnSync("git", ["init", "-q", "-b", "claude/x", dir], { encoding: "utf8" });
+  commitIn("RPL-392 base", "a.txt");
+  spawnSync("git", ["-C", dir, "remote", "add", "origin", "https://github.com/ranikun-labs/x.git"], { encoding: "utf8" });
+  spawnSync("git", ["-C", dir, "update-ref", "refs/remotes/origin/claude/x", "HEAD"], { encoding: "utf8" });
+  commitIn(tipMessage, "b.txt");
+  return dir;
+};
+rpl392Check("existing claude/* branch with a keyed new commit passes (MINOR-01)", () => {
+  const d = cloudPushIn(claudeRepo("RPL-392 work"), "git push -u origin claude/x");
+  assert.equal(denied(d), false, JSON.stringify(d));
+});
+rpl392Check("existing claude/* branch with a keyless new commit is blocked (MINOR-01)", () => {
+  const d = cloudPushIn(claudeRepo("keyless work"), "git push -u origin claude/x");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+// RPL-392 review MAJOR-02: the CI key check is the guard's findRplKeys. The test runs the node line of the real workflow file.
+rpl392Check("key contract boundary values (MAJOR-02)", () => {
+  assert.equal(findRplKeys("RPL-0").size, 0, "RPL-0 is not a key");
+  assert.equal(findRplKeys("XRPL-123").size, 0, "XRPL-123 is not a key");
+  assert.equal(findRplKeys("RPL-123abc").size, 0, "RPL-123abc is not a key");
+  assert.equal(findRplKeys("rpl-123").size, 1, "lower case is a key (shared contract is case-insensitive)");
+  assert.equal(findRplKeys("feat/RPL-392-x").size, 1);
+});
+rpl392Check("CI workflow key line follows the guard contract (MAJOR-02)", () => {
+  const yml = readFileSync(path.join(root, ".github/workflows/pr-key-check.yml"), "utf8");
+  const line = yml.split("\n").map(l => l.trim()).find(l => l.startsWith("node --input-type=module -e "));
+  assert.ok(line, "workflow node line present");
+  const run = (title, head) => spawnSync("sh", ["-c", line], { cwd: root, encoding: "utf8", env: { ...process.env, PR_TITLE: title, HEAD_REF: head } });
+  for (const [title, head, expectStatus, label] of [
+    ["RPL-0", "feat/x", 1, "RPL-0"],
+    ["XRPL-123", "feat/x", 1, "XRPL-123"],
+    ["RPL-123abc", "feat/x", 1, "RPL-123abc"],
+    ["fix: x", "feat/x", 1, "no key anywhere"],
+    ["fix: x", "rpl-123", 0, "lower-case key in head branch"],
+    ["fix: RPL-123", "feat/x", 0, "key in title"],
+  ]) {
+    const r = run(title, head);
+    assert.equal(r.status, expectStatus, `${label}: ${r.stdout}${r.stderr}`);
+  }
+});
 for (const dir of rpl392Dirs) rmSync(dir, { recursive: true, force: true });
 if (rpl392Failures.length) {
   throw new Error(`RPL-392 scope cases:\n  ${rpl392Failures.join("\n  ")}`);

@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { branchNameVerdict, findRplKeys, isCloudSession, isEnforcedContext, isRanikunRepoSlug, resolveGuardContext } from "./lib/jira-tracking-guard.mjs";
+import { branchNameVerdict, findRplKeys, isCloudSession, isEnforcedContext, isRanikunRepoSlug, resolveGuardContext, remoteOwnerOf } from "./lib/jira-tracking-guard.mjs";
 
 const ZERO_SHA = /^0+$/u;
 const LOG_CHUNK = 200;
@@ -93,16 +93,20 @@ export function evaluatePrePushBranchNames(lines, options = {}) {
 }
 
 // Hook entry: returns the exit status and the message for stderr. Opt-in is decided from the repository git runs in.
-// Enforcement (RPL-392): opted-in repositories, plus cloud sessions in Ranikun repositories (no marker there). External repositories skip.
+// RPL-392 (review MAJOR-01): the owner comes from the remote URL git passes (argv[1]), so a non-origin remote or a pushurl is
+// judged by the URL it really pushes to. Only the owner and the marker are judged here; branch names come from stdin.
+// Enforcement: opted-in repositories, plus cloud sessions whose owner is Ranikun or cannot be determined.
 export function runPrePushCli(argv, stdinText, { cwd = process.cwd(), run = git } = {}) {
   const remoteName = argv[0] ?? "";
+  const remoteUrl = argv[1] ?? "";
   const cloud = isCloudSession();
-  const ctx = resolveGuardContext({ cwd, gitDir: null, workTree: null }, {});
-  // RPL-392: enforced = opted in, or a cloud session in a Ranikun repository. External repositories are not checked in cloud.
-  if (!isEnforcedContext(ctx, cloud)) return { status: 0, stderr: "" };
+  const marker = resolveGuardContext({ cwd, gitDir: null, workTree: null }, {});
+  const owner = remoteOwnerOf(remoteUrl);
+  const enforcedHere = isEnforcedContext({ optedIn: marker.optedIn, ownerSlug: owner }, cloud);
+  if (!enforcedHere) return { status: 0, stderr: "" };
   try {
     const lines = String(stdinText ?? "").split("\n").filter(line => line.trim() !== "");
-    const names = evaluatePrePushBranchNames(lines, { strictClaude: isRanikunRepoSlug(ctx.originSlug) });
+    const names = evaluatePrePushBranchNames(lines, { strictClaude: isRanikunRepoSlug(owner) });
     const keyBlocked = evaluatePrePushLines(lines, { cwd, remoteName, run });
     const seen = new Set(names.blocked.map(item => item.ref));
     const blocked = [...names.blocked, ...keyBlocked.filter(item => !seen.has(item.ref))];
