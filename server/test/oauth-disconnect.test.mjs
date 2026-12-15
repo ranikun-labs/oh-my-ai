@@ -545,4 +545,3 @@ describe("라운드 12 · 폐기 범위는 마커와 같은 :d(= 해제 시각 +
     assert.equal(consent.calls[0].disconnectedAt, 1000, "마커 인자는 해제 시각이고, 가산은 기록 쪽이 한다");
   });
 });
-
