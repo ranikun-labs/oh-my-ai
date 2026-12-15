@@ -118,11 +118,10 @@ export function createDisconnectService({ handoff, consent, familyRevoke, store,
 
 /**
  * Family 폐기 어댑터(계약 §10.2.a S4·S5). 새 인덱스를 만들지 않는다.
- * 동작:
- *   1) resolveGrantIds로 accountId+clientId의 grantId 목록을 읽는다. 정확히 1개가 아니면 아무것도 폐기하지 않고 실패한다.
- *      (grantId가 없거나 여러 개면 확정할 수 없다. 여러 개를 모두 지우는 규칙은 아직 정하지 않았다.)
- *   2) revokeGrant(grantId)로 논리 폐기한다. 실패하면 실패다.
- *   3) confirmRevoked(grantId)로 다시 읽어 폐기 표식을 확인한다. 확인되지 않으면 부분 폐기로 보고 실패한다.
+ * 동작(계약상 연결 해제 = 해당 계정·클라이언트의 Family 전체 폐기):
+ *   1) resolveGrantIds로 accountId+clientId의 grantId 목록을 읽는다. 0개면 실패(확정할 대상이 없다고 완료로 보지 않는다).
+ *   2) 목록의 grantId를 하나씩 revokeGrant로 논리 폐기하고, 각각 confirmRevoked로 다시 읽어 확인한다.
+ *   3) 하나라도 실패하면 즉시 ok:false다. 남은 grant는 건드리지 않고 호출자가 incomplete로 닫는다(재시도 가능).
  * 어떤 실패든 ok:false다. 호출자(createDisconnectService)는 그 결과로 incomplete를 낸다.
  * @param {object} deps
  * @param {(args: {accountId: string, clientId: string}) => Promise<string[]>} deps.resolveGrantIds 동의 기록 등에서 grantId를 읽는 주입점
@@ -140,20 +139,21 @@ export function createFamilyRevoke({ resolveGrantIds, revokeGrant, confirmRevoke
     } catch {
       return { ok: false, reason: "resolve_failed" };
     }
-    if (!Array.isArray(ids) || ids.length !== 1 || typeof ids[0] !== "string" || ids[0] === "") {
-      return { ok: false, reason: "grant_not_unique" };
+    if (!Array.isArray(ids) || ids.length === 0 || ids.some((id) => typeof id !== "string" || id === "")) {
+      return { ok: false, reason: "grant_none" };
     }
-    const [grantId] = ids;
-    try {
-      await revokeGrant(grantId);
-    } catch {
-      return { ok: false, reason: "revoke_failed" };
+    for (const grantId of [...new Set(ids)]) {
+      try {
+        await revokeGrant(grantId);
+      } catch {
+        return { ok: false, reason: "revoke_failed" };
+      }
+      try {
+        if ((await confirmRevoked(grantId)) !== true) return { ok: false, reason: "partial_unconfirmed" };
+      } catch {
+        return { ok: false, reason: "confirm_failed" };
+      }
     }
-    try {
-      if ((await confirmRevoked(grantId)) === true) return { ok: true };
-      return { ok: false, reason: "partial_unconfirmed" };
-    } catch {
-      return { ok: false, reason: "confirm_failed" };
-    }
+    return { ok: true };
   };
 }

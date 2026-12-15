@@ -203,12 +203,14 @@ export function createOAuthLambdaHandler(options) {
         return jsonResult(503, { error: "LoginUnavailable", error_description: "로그인 연결이 아직 없다." });
       }
       try {
+        // invokeNode: provider(interactionDetails·interactionFinished)를 Node req·res로 호출하는 주입점. 쿠키·헤더는 이 요청의 것을 쓴다.
+        const invokeNode = (fn) => invokeCallback((req, res) => fn(req, res), { method, url: `${path}${query}`, headers, bodyBuffer, sourceIp });
         const r = await withDeadline(
-          Promise.resolve(interactionHandler({ method, path, query, headers, body: bodyBuffer, sourceIp })),
+          Promise.resolve(interactionHandler({ method, path, query, headers, body: bodyBuffer, sourceIp, invokeNode })),
           deadlineMs,
           () => storageUnavailable(),
         );
-        return { statusCode: r.statusCode, headers: { "cache-control": "no-store", ...(r.headers ?? {}) }, body: r.body ?? "" };
+        return { statusCode: r.statusCode, headers: { "cache-control": "no-store", ...(r.headers ?? {}) }, cookies: r.cookies ?? [], body: r.body ?? "" };
       } catch {
         return jsonResult(500, { error: "server_error" });
       }

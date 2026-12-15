@@ -43,6 +43,41 @@ export const W_MAX_SECONDS = 1200;
 export const DISCONNECT_FLOOR_OFFSET_SECONDS = 80 + W_MAX_SECONDS;
 export const DEFAULT_SCOPE = "mcp:read";
 
+/**
+ * Grant 발급 백링크(RPL-448 연결 해제 Family 폐기용). 동의 기록의 grantIds(String Set)에 grantId를 조건부로 추가한다.
+ * 동의 기록이 없으면(조건 실패) 실패다. 어떤 실패든 던진다. 호출자(adapter upsert)가 grant 쓰기를 막는다.
+ * 새 인덱스를 쓰지 않는다. 기존 동의 테이블의 항목만 바꾼다.
+ */
+export function createGrantBacklink({ client, commands, tableName }) {
+  if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
+  if (typeof tableName !== "string" || tableName === "") throw new Error("동의 테이블 이름이 없다");
+  return async function grantBacklink({ accountId, clientId, grantId }) {
+    if (typeof grantId !== "string" || grantId === "") throw new Error("grantId가 없다");
+    const pk = consentKey(accountId, clientId); // 값이 없으면 던진다
+    try {
+      await client.send(new commands.UpdateCommand({
+        TableName: tableName,
+        Key: { pk },
+        UpdateExpression: "ADD #gs :g",
+        ConditionExpression: "attribute_exists(#pk)",
+        ExpressionAttributeNames: { "#gs": "grantIds", "#pk": "pk" },
+        ExpressionAttributeValues: { ":g": new Set([grantId]) },
+      }));
+    } catch (err) {
+      if (err?.name === "ConditionalCheckFailedException") throw new Error("동의 기록이 없어 grant를 연결할 수 없다");
+      throw new StorageUnavailableError(err);
+    }
+  };
+}
+
+/** 동의 기록의 grantIds를 배열로 읽는다. 없거나 형식이 다르면 빈 배열이다(확정 불가로 본다). */
+export function grantIdsOf(record) {
+  const raw = record?.grantIds;
+  if (raw instanceof Set) return [...raw];
+  if (Array.isArray(raw)) return [...raw];
+  return [];
+}
+
 export function consentKey(accountId, clientId) {
   if (typeof accountId !== "string" || accountId === "" || typeof clientId !== "string" || clientId === "") {
     throw new Error("동의 키에는 accountId와 clientId가 필요하다");

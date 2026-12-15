@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { createDisconnectService, createFamilyRevoke } from "../oauth/disconnect.mjs";
-import { StorageUnavailableError, sha256Hex } from "../oauth/dynamo-adapter.mjs";
+import { createDynamoAdapterFactory, StorageUnavailableError, sha256Hex } from "../oauth/dynamo-adapter.mjs";
+import { createGrantBacklink, grantIdsOf } from "../oauth/consent-store.mjs";
 import { DISCONNECT_CONSUME_PATH, createOAuthLambdaHandler } from "../oauth/lambda-entry.mjs";
 
 class PutCommand { constructor(input) { this.input = input; } }
@@ -190,7 +191,7 @@ describe("/disconnect/consume HTTP 경로", () => {
   });
 });
 
-describe("Family 폐기 어댑터: grantId가 정확히 1개일 때만 폐기하고, 재확인으로 확정한다", () => {
+describe("Family 폐기 어댑터: 계정·클라이언트의 grant를 전부 폐기하고 하나씩 재확인한다", () => {
   const mk = (over = {}) => {
     const log = { revoked: [], confirmed: [] };
     const deps = {
@@ -221,15 +222,32 @@ describe("Family 폐기 어댑터: grantId가 정확히 1개일 때만 폐기하
     assert.deepEqual(log.confirmed, []);
   });
 
-  test("grantId 없음: 아무것도 폐기하지 않고 실패한다", async () => {
+  test("(0개) grantId가 없으면 아무것도 폐기하지 않고 실패한다", async () => {
     const { familyRevoke, log } = mk({ resolveGrantIds: async () => [] });
-    assert.deepEqual(await familyRevoke(args), { ok: false, reason: "grant_not_unique" });
+    assert.deepEqual(await familyRevoke(args), { ok: false, reason: "grant_none" });
     assert.deepEqual(log.revoked, []);
   });
 
-  test("grantId가 여러 개면 확정할 수 없으므로 아무것도 폐기하지 않는다", async () => {
-    const { familyRevoke, log } = mk({ resolveGrantIds: async () => ["g-1", "g-2"] });
-    assert.deepEqual(await familyRevoke(args), { ok: false, reason: "grant_not_unique" });
+  test("(여러 개) 전부 폐기하고 각각 재확인한다", async () => {
+    const { familyRevoke, log } = mk({ resolveGrantIds: async () => ["g-1", "g-2", "g-1"] });
+    assert.deepEqual(await familyRevoke(args), { ok: true });
+    assert.deepEqual(log.revoked, ["g-1", "g-2"]);
+    assert.deepEqual(log.confirmed, ["g-1", "g-2"]);
+  });
+
+  test("(여러 개, 부분 실패) 하나라도 재확인이 실패하면 실패이고 남은 grant는 건드리지 않는다", async () => {
+    const { familyRevoke, log } = mk({
+      resolveGrantIds: async () => ["g-1", "g-2", "g-3"],
+      confirmRevoked: async (id) => id !== "g-2",
+    });
+    assert.deepEqual(await familyRevoke(args), { ok: false, reason: "partial_unconfirmed" });
+    assert.deepEqual(log.revoked, ["g-1", "g-2"]);
+  });
+
+  test("grantIds가 없는 기존 동의 기록이면 해제는 incomplete다", async () => {
+    const { familyRevoke, log } = mk({ resolveGrantIds: async () => grantIdsOf(undefined) });
+    const svc = build({ client: memoryClient(), familyRevoke });
+    assert.equal((await svc.consume(input)).status, "incomplete");
     assert.deepEqual(log.revoked, []);
   });
 
@@ -248,5 +266,68 @@ describe("Family 폐기 어댑터: grantId가 정확히 1개일 때만 폐기하
 
   test("주입이 불완전하면 생성에서 던진다", () => {
     assert.throws(() => createFamilyRevoke({ resolveGrantIds: async () => [] }));
+  });
+});
+
+describe("Grant 발급 백링크: 동의 기록의 grantIds에 조건부 ADD, 실패하면 발급을 막는다", () => {
+  const fakeCommands = {
+    GetCommand: class { constructor(input) { this.input = input; } },
+    PutCommand: class { constructor(input) { this.input = input; } },
+    UpdateCommand: class { constructor(input) { this.input = input; } },
+    DeleteCommand: class { constructor(input) { this.input = input; } },
+    QueryCommand: class { constructor(input) { this.input = input; } },
+    TransactWriteCommand: class { constructor(input) { this.input = input; } },
+  };
+  const recordingClient = (fail = null) => {
+    const sent = [];
+    return { sent, send: async (cmd) => { sent.push(cmd); if (fail) throw fail; return {}; } };
+  };
+
+  test("백링크는 동의 키에 grantId를 ADD(String Set)하고 기록이 없으면 조건으로 막는다", async () => {
+    const client = recordingClient();
+    const link = createGrantBacklink({ client, commands: fakeCommands, tableName: "test-consent-table" });
+    await link({ accountId: ACCOUNT, clientId: CLIENT, grantId: "test-only-grant-1" });
+    const [cmd] = client.sent;
+    assert.equal(cmd.input.UpdateExpression, "ADD #gs :g");
+    assert.equal(cmd.input.ConditionExpression, "attribute_exists(#pk)");
+    assert.deepEqual([...cmd.input.ExpressionAttributeValues[":g"]], ["test-only-grant-1"]);
+    assert.equal(cmd.input.Key.pk.includes(ACCOUNT), true);
+  });
+
+  test("기록이 없으면(조건 실패) 던진다", async () => {
+    const e = new Error("cond"); e.name = "ConditionalCheckFailedException";
+    const link = createGrantBacklink({ client: recordingClient(e), commands: fakeCommands, tableName: "t" });
+    await assert.rejects(link({ accountId: ACCOUNT, clientId: CLIENT, grantId: "g" }), /연결할 수 없다/);
+  });
+
+  test("쓰기 장애는 StorageUnavailableError로 던진다", async () => {
+    const link = createGrantBacklink({ client: recordingClient(new Error("throttle")), commands: fakeCommands, tableName: "t" });
+    await assert.rejects(link({ accountId: ACCOUNT, clientId: CLIENT, grantId: "g" }), StorageUnavailableError);
+  });
+
+  test("백링크 쓰기가 실패하면 Grant 발급도 실패하고 Grant 쓰기는 일어나지 않는다(fail-closed)", async () => {
+    const client = recordingClient(new Error("throttle"));
+    const backlink = createGrantBacklink({ client, commands: fakeCommands, tableName: "t" });
+    const adapterFor = createDynamoAdapterFactory({ client, commands: fakeCommands, tableName: "live-token-table", grantBacklink: backlink });
+    await assert.rejects(adapterFor("Grant").upsert("test-only-grant-2", { accountId: ACCOUNT, clientId: CLIENT, grantId: "test-only-grant-2" }, 3600));
+    assert.equal(client.sent.length, 1); // 백링크 시도 1회뿐, Grant Put 없음
+    assert.equal(client.sent[0].constructor.name, "UpdateCommand");
+  });
+
+  test("백링크가 성공하면 Grant 쓰기 전에 백링크가 먼저 일어난다", async () => {
+    const client = recordingClient();
+    const order = [];
+    const backlink = async (args) => { order.push(`backlink:${args.grantId}`); };
+    const adapterFor = createDynamoAdapterFactory({ client: { send: async (cmd) => { order.push(cmd.constructor.name); return {}; } }, commands: fakeCommands, tableName: "live-token-table", grantBacklink: backlink });
+    await adapterFor("Grant").upsert("test-only-grant-3", { accountId: ACCOUNT, clientId: CLIENT, grantId: "test-only-grant-3" }, 3600);
+    assert.equal(order[0], "backlink:test-only-grant-3");
+    assert.ok(order.indexOf("backlink:test-only-grant-3") < order.findIndex((x) => x !== order[0]));
+  });
+
+  test("grantIdsOf: Set·배열은 목록, 없거나 다른 형식은 빈 목록이다", () => {
+    assert.deepEqual(grantIdsOf({ grantIds: new Set(["a", "b"]) }), ["a", "b"]);
+    assert.deepEqual(grantIdsOf({ grantIds: ["c"] }), ["c"]);
+    assert.deepEqual(grantIdsOf({}), []);
+    assert.deepEqual(grantIdsOf(undefined), []);
   });
 });
