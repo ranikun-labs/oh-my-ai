@@ -337,15 +337,21 @@ export function loadReviewPolicy(policyPath = DEFAULT_POLICY_PATH) {
   return parseReviewPolicyText(text);
 }
 
-// RPL-366 MAJOR-02: 병합 판정의 경계 정책은 신뢰 ref(origin/dev)의 버전으로 읽는다(작업 트리·PR head 의 수정본을 쓰지 않는다).
-// 신뢰 ref 가 없으면(이 저장소 밖에서 호출된 진단·테스트) 작업 트리 파일을 쓴다. 신뢰 ref 가 있는데 파일을 읽지 못하면 fail-closed.
-export function loadReviewPolicyTrusted(cwd, policyPath = DEFAULT_POLICY_PATH) {
-  if (policyPath !== DEFAULT_POLICY_PATH) return loadReviewPolicy(policyPath);
-  const sha = exactRefSha(cwd, BASE_REF_FULL);
-  if (!sha) return loadReviewPolicy(policyPath);
+// RPL-366 R2: 하네스 정책(등급표·허용 등급·경계)은 설치된 하네스 저장소의 신뢰 ref 에서 읽는다(loadBranchPolicy 와 같은 출처).
+// 대상 프로젝트의 파일·ref 는 쓰지 않는다. 신뢰 ref 가 없거나 읽지 못하면 거부(fail-closed, 작업 트리 fallback 없음).
+// trust "file" 은 진단·테스트에서 작업 트리 파일을 명시할 때만 쓴다.
+export function loadReviewPolicyTrusted(policyPath = DEFAULT_POLICY_PATH, { trust = "base-ref" } = {}) {
+  if (trust === "file") return loadReviewPolicy(policyPath);
+  let top;
+  let rel;
+  let sha;
   let text;
   try {
-    text = execFileSync("git", ["show", `${sha}:config/review-policy.json`], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS });
+    top = execFileSync("git", ["-C", path.dirname(policyPath), "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
+    rel = path.relative(top, policyPath).split(path.sep).join("/");
+    sha = exactRefSha(top, BASE_REF_FULL);
+    if (!sha) throw new Error(`${BASE_REF_FULL} 이 없습니다`);
+    text = execFileSync("git", ["-C", top, "show", `${sha}:${rel}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS });
   } catch {
     throw new ReceiptError(RECEIPT_REASON.policy, `신뢰 기준(${BASE_REF})의 검수 정책 파일을 읽지 못했습니다(fail-closed)`);
   }
@@ -1135,12 +1141,13 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
 }
 
 // 병합 직전 검증의 단일 진입점. 파일 읽기와 로컬 git diff(delta 전용)만 쓰며 네트워크를 쓰지 않는다.
-export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, root, cwd = process.cwd(), base: baseRef, baseSha, resolveBase, branchPolicy }) {
+export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, policyTrust, root, cwd = process.cwd(), base: baseRef, baseSha, resolveBase, branchPolicy }) {
   // RPL-511: 통합 브랜치·병합 방식은 정책 파일에서 읽는다(호출자가 넘기면 그 값을 쓴다).
   const bp = branchPolicy ?? loadActiveBranchPolicy(policyPath);
   let policy;
   try {
-    policy = loadReviewPolicyTrusted(cwd, policyPath);
+    // RPL-366 R2: 기본 정책은 하네스 신뢰 ref 에서 읽는다. 작업 트리 파일은 진단·테스트에서 policyTrust "file" 로 명시할 때만 쓴다.
+    policy = loadReviewPolicyTrusted(policyPath, { trust: policyTrust ?? (policyPath === DEFAULT_POLICY_PATH ? "base-ref" : "file") });
   } catch (e) {
     return { ok: false, stopped_reason: e.reason ?? RECEIPT_REASON.policy, message: e.message };
   }

@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { DEFAULT_POLICY_PATH, EVIDENCE_PATH, checkReceipt, loadBranchPolicy, loadReviewPolicy, sha256Hex, verifyReviewReceipt, writeReviewReceipt, receiptRoot, buildCheckContext, buildExternalSummary, canonicalSummary } from "./lib/review-receipt.mjs";
+import { loadReviewPolicyTrusted, externalEligibilityForPr, RECEIPT_REASON } from "./lib/review-receipt.mjs";
 import { parseCliArgs, runRecord } from "./review-receipt.mjs";
 import { evaluateMergeReceiptGuard } from "./lib/review-receipt-merge-guard.mjs";
 
@@ -227,7 +228,8 @@ t("CLI: 외부 검수의 모델·강도 옵션, 누락된 필수 옵션, high �
   let pr = 100;
   const full = (p, sha, o = {}) => writeReviewReceipt(ext({ pr: p, head_sha: sha, ...o }), { root });
   const delta = (p, sha, base, o = {}) => writeReviewReceipt(ext({ pr: p, head_sha: sha, review_kind: "delta", base_sha: base, delta_grade: "low", ...o }), { root });
-  const v = (p, sha) => verifyReviewReceipt({ repo: REPO, pr: p, sha, env, root, cwd: repoDir, base: "dev", baseSha: R0, branchPolicy: bp });
+  // 테스트는 작업 트리 정책을 명시한다(gate 규칙은 아직 신뢰 ref(origin/dev)에 없다). 신뢰 ref 경로는 아래 RPL-366-14 에서 따로 본다.
+  const v = (p, sha) => verifyReviewReceipt({ repo: REPO, pr: p, sha, env, root, cwd: repoDir, base: "dev", baseSha: R0, policyTrust: "file", branchPolicy: bp });
 
   t("외부 Delta 1. 이전 full(외부)이 있고 조상이며 경계 밖 변경이면 통과(경고 1회)", () => {
     const p = ++pr; full(p, A); delta(p, B, A);
@@ -396,7 +398,7 @@ const gRoot = receiptRoot(env);
 let gpr = 600;
 const gfull = (p, sha, o = {}) => writeReviewReceipt(gate({ pr: p, head_sha: sha, ...o }), { root: gRoot });
 const gdelta = (p, sha, base, o = {}) => writeReviewReceipt(gate({ pr: p, head_sha: sha, review_kind: "delta", base_sha: base, delta_grade: "low", ...o }), { root: gRoot });
-const gverify = (p, sha, base = "dev", baseSha = GR0) => verifyReviewReceipt({ repo: GREPO, pr: p, sha, env, root: gRoot, cwd: grepoDir, base, baseSha, branchPolicy: bp });
+const gverify = (p, sha, base = "dev", baseSha = GR0) => verifyReviewReceipt({ repo: GREPO, pr: p, sha, env, root: gRoot, cwd: grepoDir, base, baseSha, policyTrust: "file", branchPolicy: bp });
 
 t("RPL-366-7. gate 외부 Delta: 기준 gate full 이 MERGE_READY 이고 조상이며 경계 밖이면 통과, 경계 파일이면 거부", () => {
   let p = ++gpr; gfull(p, GA); gdelta(p, GB, GA);
@@ -474,6 +476,49 @@ t("RPL-366-13 (MAJOR-03). 독립성 위반 full(검수자 = 작성자) 다음의
   const r = gverify(p, GB);
   assert.equal(r.ok, false);
   assert.match(r.message, /독립/);
+});
+
+// ---- RPL-366 R2: 정책 로더 위치. 하네스 정책은 하네스 신뢰 ref 에서 읽고, 대상 저장소의 파일·ref 는 쓰지 않는다 ----
+const root = receiptRoot(env);
+let pr = 800;
+const mkRepo = (name, { withRef, withConfig }) => {
+  const dir = path.join(tmp, name);
+  fs.mkdirSync(dir, { recursive: true });
+  const g = (...a) => execFileSync("git", ["-C", dir, "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  g("init", "-q");
+  if (withConfig) { fs.mkdirSync(path.join(dir, "config"), { recursive: true }); fs.writeFileSync(path.join(dir, "config", "review-policy.json"), fs.readFileSync(DEFAULT_POLICY_PATH, "utf8")); }
+  fs.writeFileSync(path.join(dir, "README.md"), "r\n");
+  g("add", "-A"); g("commit", "-q", "-m", "base");
+  const base0 = g("rev-parse", "HEAD");
+  if (withRef) g("update-ref", "refs/remotes/origin/dev", base0);
+  fs.writeFileSync(path.join(dir, "docs-note.md"), "n\n");
+  g("add", "-A"); g("commit", "-q", "-m", "head");
+  return { dir, base0, head: g("rev-parse", "HEAD") };
+};
+t("RPL-366-14 (D-M01). 정책 파일이 없는 대상 저장소(origin/dev 는 있음)에서도 내부 검수 영수증은 통과한다", () => {
+  const r = mkRepo("no-config-internal", { withRef: true, withConfig: false });
+  const p = ++pr;
+  writeReviewReceipt(ext({ pr: p, head_sha: r.head, grade: "standard", reviewer_provider: "claude", reviewer_model: "opus", reviewer_effort: "low", reviewer_effort_requested: "low", reviewer_id: "int-rev", external_reviewer: undefined, owner_confirmation: undefined, recorded_by: undefined, verdict_text: undefined, verdict_text_sha256: undefined, reviewer_effort_effective: "low", effort_evidence: "runtime_observed" }), { root });
+  const out = verifyReviewReceipt({ repo: REPO, pr: p, sha: r.head, env, root, cwd: r.dir, base: "dev", baseSha: r.base0, branchPolicy: bp });
+  assert.equal(out.ok, true, out.message);
+});
+t("RPL-366-15 (M-02). 대상 저장소의 정책 파일을 같은 조건에서 바꿔도 하네스 신뢰 ref 기준으로 외부 적격성을 판정한다", () => {
+  const r = mkRepo("no-config-eligibility", { withRef: true, withConfig: false });
+  // 대상 저장소에 관대한 정책이 있어도 무시한다(작업 트리 정책 미사용).
+  fs.mkdirSync(path.join(r.dir, "config"), { recursive: true });
+  fs.writeFileSync(path.join(r.dir, "config", "review-policy.json"), JSON.stringify({ external_review: { allowed_grades: ["low", "standard", "gate", "high"], gate_repos: ["x/y"] } }));
+  const e = externalEligibilityForPr({ repo: REPO, pr: 9, sha: r.head, base: "dev", baseSha: r.base0, grade: "high", reviewKind: "full", root, cwd: r.dir, policy: loadReviewPolicyTrusted(), branchPolicy: bp });
+  assert.equal(e.ok, false, "high 은 하네스 정책 기준으로 거부");
+  const low = externalEligibilityForPr({ repo: REPO, pr: 9, sha: r.head, base: "dev", baseSha: r.base0, grade: "low", reviewKind: "full", root, cwd: r.dir, policy: loadReviewPolicyTrusted(), branchPolicy: bp });
+  assert.equal(low.ok, true, low.reason);
+});
+t("RPL-366-16 (M-02). 신뢰 ref 가 없거나 파일을 읽지 못하면 거부한다(작업 트리 fallback 없음)", () => {
+  const noRef = mkRepo("no-ref", { withRef: false, withConfig: true });
+  assert.throws(() => loadReviewPolicyTrusted(path.join(noRef.dir, "config", "review-policy.json")), (e) => e.reason === RECEIPT_REASON.policy);
+  const noFile = mkRepo("ref-no-file", { withRef: true, withConfig: false });
+  assert.throws(() => loadReviewPolicyTrusted(path.join(noFile.dir, "config", "review-policy.json")), (e) => e.reason === RECEIPT_REASON.policy);
+  // 진단 경로는 작업 트리 파일을 명시할 때만 읽는다.
+  assert.equal(loadReviewPolicyTrusted(DEFAULT_POLICY_PATH, { trust: "file" }).version, 2);
 });
 
 fs.rmSync(tmp, { recursive: true, force: true });

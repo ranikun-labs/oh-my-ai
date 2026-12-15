@@ -19,9 +19,9 @@
 // 저장 위치: ${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/review-receipts/ (OH_MY_AI_STATE_ROOT 로 덮어쓸 수 있다).
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
-import { loadActiveBranchPolicy, externalEligibilityForPr, RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN, recordModelFields } from "./lib/review-receipt.mjs";
+import { loadActiveBranchPolicy, loadReviewPolicyTrusted, externalEligibilityForPr, RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN, recordModelFields } from "./lib/review-receipt.mjs";
 import { EFFORT_LEVELS } from "./lib/model-policy.mjs";
-import { prBaseSha } from "./lib/review-receipt-merge-guard.mjs";
+import { prBaseRef, prBaseSha } from "./lib/review-receipt-merge-guard.mjs";
 import { receiptEffortFromRunnerResult } from "./lib/cross-runtime-codex-observe.mjs";
 
 const SHA_RE = /^[0-9a-f]{40}$/;
@@ -224,14 +224,28 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
 
 // RPL-511: 검수 전 적격성 확인. 기록·쓰기 없이 INTERNAL 가능 여부와 EXTERNAL 인정 여부·사유를 돌려준다.
 export function runEligibility(opts, { env = process.env, policyPath = DEFAULT_POLICY_PATH, cwd = process.cwd() } = {}) {
+  // RPL-366 R2: base 이름과 SHA 는 API 값을 쓴다(CLI 입력 base_branch 는 쓰지 않는다). 못 얻으면 거부한다.
+  const apiBase = prBaseRef(opts.repo, opts.pr, cwd, env);
+  const apiBaseSha = prBaseSha(opts.repo, opts.pr, cwd, env);
+  // INTERNAL 은 외부 검수와 무관하게 항상 가능하다. 외부 판정을 못 내리면 EXTERNAL 만 불가로 적는다.
+  const head = `검수 전 확인(쓰기 없음): PR #${opts.pr} HEAD ${opts.sha.slice(0, 12)} · 등급 ${opts.grade}(${opts.review_kind})`;
+  const internalLine = "INTERNAL: 가능(기본 내부 독립 검수)";
+  if (!apiBase || !apiBaseSha) {
+    return { ok: false, lines: [head, internalLine, "EXTERNAL: 불가 - PR base 를 GitHub API 에서 확인하지 못했습니다(fail-closed). EXTERNAL 을 골라도 INTERNAL 로 강등됩니다"] };
+  }
+  let policy;
+  try {
+    // 같은 신뢰 정책(하네스 신뢰 ref)을 쓴다. 병합 검사(verify)와 사전 검사가 같은 결과를 내야 한다.
+    policy = loadReviewPolicyTrusted(policyPath);
+  } catch (e) {
+    return { ok: false, lines: [head, internalLine, `EXTERNAL: 불가 - 하네스 신뢰 정책을 읽지 못했습니다(fail-closed): ${e.message}`] };
+  }
   const r = externalEligibilityForPr({
-    repo: opts.repo, pr: opts.pr, sha: opts.sha, base: opts.base_branch, grade: opts.grade, reviewKind: opts.review_kind,
-    // RPL-366 MAJOR-02: 변경 파일 판정 기준은 API 의 실제 PR base SHA 다(읽기 전용 조회).
-    baseSha: prBaseSha(opts.repo, opts.pr, cwd, env) ?? undefined,
-    root: receiptRoot(env), cwd, policy: loadReviewPolicy(policyPath), branchPolicy: loadActiveBranchPolicy(policyPath),
+    repo: opts.repo, pr: opts.pr, sha: opts.sha, base: apiBase, baseSha: apiBaseSha, grade: opts.grade, reviewKind: opts.review_kind,
+    root: receiptRoot(env), cwd, policy, branchPolicy: loadActiveBranchPolicy(policyPath),
   });
   const lines = [
-    `검수 전 확인(쓰기 없음): PR #${opts.pr} HEAD ${opts.sha.slice(0, 12)} · 등급 ${opts.grade}(${opts.review_kind}) · base ${opts.base_branch}`,
+    `검수 전 확인(쓰기 없음): PR #${opts.pr} HEAD ${opts.sha.slice(0, 12)} · 등급 ${opts.grade}(${opts.review_kind}) · base ${apiBase}(API)`,
     "INTERNAL: 가능(기본 내부 독립 검수)",
     r.ok
       ? `EXTERNAL: 가능 - ${r.reason}(PR 등급 ${r.prGrade})`

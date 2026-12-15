@@ -494,7 +494,8 @@ export function evaluateMergeReceiptGuard(hookInput, env = process.env, deps = {
       if (t.mergeMethod !== branchPolicy.mergeMethod) return denyOutput(`${t.repo}#${t.pr}: 통합 브랜치 병합은 merge_method=${branchPolicy.mergeMethod}만 허용합니다(생략·다른 방식 거부)`);
       // RPL-366 MAJOR-02: 변경 파일 판정 기준은 API 의 실제 base SHA다(deps.resolveBaseSha 는 테스트용 주입점).
       const baseSha = deps.resolveBaseSha ? deps.resolveBaseSha() : prBaseSha(t.repo, t.pr, cwd, env);
-      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env, cwd, base, baseSha: baseSha ?? undefined, branchPolicy });
+      // RPL-366 R2: 정책은 하네스 신뢰 ref 에서 읽는다. 테스트 seam(deps.policyPath)을 줄 때만 그 파일을 쓴다.
+      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env, cwd, base, baseSha: baseSha ?? undefined, branchPolicy, policyTrust: deps.policyPath ? (deps.policyTrust ?? "file") : "base-ref" });
       if (!v.ok) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}]`);
     }
     if (stats.unquotedGh > stats.analyzedGh && MERGE_TEXT_RE.test(command)) {
