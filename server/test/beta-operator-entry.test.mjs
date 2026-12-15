@@ -177,3 +177,13 @@ test("operator-entry.mjs에는 HTTP 경로나 공개 핸들러 import가 없다"
   const imports = importsOf(read("operator-entry.mjs"));
   assert.equal(imports.some((p) => /http|function-url|api-gateway/.test(p)), false);
 });
+
+test("감사 로그는 알 수 없는 동작 값을 그대로 쓰지 않고 unknown_action으로만 남긴다", async () => {
+  const s = setup();
+  const raw = "leak-me@example.com";
+  const r = await s.entry.handle({ action: raw }, s.ctx("req-unk"));
+  assert.deepEqual(r, { ok: false, reason: "unknown_action" });
+  const text = s.logs.join("\n");
+  assert.equal(text.includes(raw), false, "로그에 원문 동작 값이 없다");
+  assert.match(text, /unknown_action/);
+});
