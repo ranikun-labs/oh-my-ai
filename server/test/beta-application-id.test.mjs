@@ -40,7 +40,7 @@ test("재신청 멱등: 같은 저장소에서 같은 이메일로 다시 신청
   assert.equal(first.created, true);
   assert.equal(second.created, false);
   assert.equal(second.applicationId, first.applicationId);
-  assert.equal(fake.dump().filter((r) => String(r.item.pk).startsWith("BetaApplication#")).length, 1, "새 레코드를 만들지 않는다");
+  assert.equal(fake.dump().length, 1, "새 레코드를 만들지 않는다");
 });
 
 test("Identity 조회 인자에 이메일 원문이나 이메일 해시가 들어가지 않는다", async () => {
