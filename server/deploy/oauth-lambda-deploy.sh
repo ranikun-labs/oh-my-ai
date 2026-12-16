@@ -33,7 +33,6 @@ FUNCTION_MEMORY=256        # MB
 RUNTIME="nodejs22.x"
 ARCHITECTURE="arm64"
 HANDLER="server/oauth/lambda-handler.handler"
-LOG_RETENTION_DAYS=7
 # 패키지 입력. lambda-pilot.sh의 PACKAGE_PATHS 중 OAuth 핸들러가 import하는 범위만 담는다(server/oauth는 server/ 밖을 import하지 않는다).
 PACKAGE_PATHS=(server/oauth server/package.json server/package-lock.json)
 
@@ -236,9 +235,9 @@ preflight_oauth() {
   fi
   role_exists || die "실행 역할 $ROLE 이(가) 없습니다. server/deploy/OAUTH-LAMBDA.md의 Owner 게이트로 먼저 만드세요. 아무것도 바꾸지 않았습니다."
   role_owned || die "실행 역할 $ROLE 의 소유 태그가 다릅니다. 아무것도 바꾸지 않았습니다."
-  if log_group_exists; then
-    log_group_owned || die "로그 그룹 $LOG_GROUP 의 소유 태그가 다릅니다. 아무것도 바꾸지 않았습니다."
-  fi
+  # 로그 그룹은 Terraform이 소유한다. 스크립트는 만들거나 태그·보존 기간을 바꾸지 않고 읽기 확인만 한다 (RPL-525).
+  log_group_exists || die "로그 그룹 $LOG_GROUP 이(가) 없습니다. Terraform이 먼저 만들어야 합니다. 아무것도 바꾸지 않았습니다."
+  log_group_owned || die "로그 그룹 $LOG_GROUP 의 소유 태그가 다릅니다. 아무것도 바꾸지 않았습니다."
   ROLE_ARN="$(aws_probe aws_cli iam get-role --role-name "$ROLE" --query Role.Arn --output text)" || die "역할 ARN을 읽지 못했습니다."
   log "사전 점검 통과 (함수·역할·로그 그룹 소유 확인, 공개 URL 없음)"
 }
@@ -287,17 +286,6 @@ SMOKE_JS
     die "OAuth 핸들러 실행 점검 실패. 배포를 중단했습니다."
   fi
   log "OAuth 핸들러 실행 점검 통과 (기본 응답 503)"
-}
-
-ensure_log_group() {
-  if log_group_exists; then
-    log "로그 그룹 존재: $LOG_GROUP (소유 확인 통과)"
-  else
-    aws_cli logs create-log-group --log-group-name "$LOG_GROUP" \
-      --tags "$TAG_KEY=$TAG_VALUE" >/dev/null
-    record "로그 그룹 $LOG_GROUP"
-  fi
-  aws_cli logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$LOG_RETENTION_DAYS" >/dev/null
 }
 
 # 환경변수 파일. 조립이 읽는 이름만 넣는다. 값은 형식 검사를 통과한 문자열이라 JSON에 그대로 넣어도 안전하다.
@@ -357,7 +345,6 @@ cmd_deploy_oauth() {
   preflight_oauth
   build_package
   smoke_check_oauth
-  ensure_log_group
   write_env_file
   if function_exists; then
     update_function

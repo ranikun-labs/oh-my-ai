@@ -152,7 +152,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 }
 ```
 
-- E20. 로그 그룹 생성은 배포 역할이 한다 (스크립트의 `ensure_log_group`). 실행 역할에는 없다. MCP 역할과 같은 방식이다.
+- E20. 로그 그룹 `/aws/lambda/<이름>`은 Terraform이 만든다(보존 14일, 태그 `RanikunRuntime=password-dev`). 배포 스크립트는 만들거나 태그·보존 기간을 바꾸지 않고, 없으면 중단하며 소유 태그만 읽어 확인한다. 실행 역할에는 로그 그룹 생성 권한이 없다.
 
 ### E. 현재 허용하지 않는 것
 
