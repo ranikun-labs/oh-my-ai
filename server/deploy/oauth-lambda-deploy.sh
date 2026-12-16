@@ -23,9 +23,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-# 태그 기대값. 기본값은 기존 값이다. Terraform 태그가 다르면 OAUTH_TAG_PROJECT·OAUTH_TAG_MANAGED로 넘긴다 (RPL-525).
-TAG_PROJECT="${OAUTH_TAG_PROJECT:-remote-harness-pilot}"
-TAG_MANAGED="${OAUTH_TAG_MANAGED:-script}"
+# 소유 태그 기대값(키·값 한 쌍). DEV 실제 AWS 실행 역할의 태그는 RanikunRuntime=password-dev 하나뿐이다 (RPL-525).
+# 다르면 OAUTH_TAG_KEY·OAUTH_TAG_VALUE로 넘긴다. 태그가 기대값과 다르면 지금처럼 거부한다.
+TAG_KEY="${OAUTH_TAG_KEY:-RanikunRuntime}"
+TAG_VALUE="${OAUTH_TAG_VALUE:-password-dev}"
 TAG_COMPONENT="oauth-lambda"
 FUNCTION_TIMEOUT=10        # 초. lambda-entry.mjs의 응답 목표 10초와 맞춘다 (RESPONSE_DEADLINE_MS 9000)
 FUNCTION_MEMORY=256        # MB
@@ -156,8 +157,9 @@ validate_inputs() {
     [[ "$OAUTH_EXEC_ROLE" =~ ^[A-Za-z0-9+=,.@_-]{1,64}$ ]] || die "OAUTH_EXEC_ROLE 형식이 올바르지 않습니다(IAM 역할 이름 문자만, 64자 이내)."
     role="$OAUTH_EXEC_ROLE"
   fi
-  [[ "$TAG_PROJECT" =~ ^[A-Za-z0-9._:/=+@-]{1,256}$ ]] || die "OAUTH_TAG_PROJECT 형식이 올바르지 않습니다."
-  [[ "$TAG_MANAGED" =~ ^[A-Za-z0-9._:/=+@-]{1,256}$ ]] || die "OAUTH_TAG_MANAGED 형식이 올바르지 않습니다."
+  # 키는 따옴표·공백이 없어야 JMESPath 질의에 안전하게 넣을 수 있다.
+  [[ "$TAG_KEY" =~ ^[A-Za-z0-9_.:/+=@-]{1,128}$ ]] || die "OAUTH_TAG_KEY 형식이 올바르지 않습니다."
+  [[ "$TAG_VALUE" =~ ^[A-Za-z0-9._:/=+@-]{1,256}$ ]] || die "OAUTH_TAG_VALUE 형식이 올바르지 않습니다."
   [ "${#role}" -le 64 ] || die "--name이 너무 깁니다 (역할 이름 64자 제한)."
   [[ "$OAUTH_TOKEN_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_TOKEN_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
   [[ "$OAUTH_ACCOUNT_STATUS_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_ACCOUNT_STATUS_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
@@ -165,6 +167,8 @@ validate_inputs() {
   [[ "$OAUTH_ISSUER" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "환경변수 OAUTH_ISSUER가 https origin 형식이 아닙니다 (값은 출력하지 않음)."
   [[ "$OAUTH_CLIENT_ID" =~ ^[A-Za-z0-9_.:-]{3,128}$ ]] || die "환경변수 OAUTH_CLIENT_ID가 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
   [[ "$OAUTH_CONSENT_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_CONSENT_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
+  # 정본 M-2와 IAM 범위는 oauth-state 한 테이블이다. 다른 테이블을 넣으면 실행 중에 IAM 거부가 난다. 여기서 미리 막는다.
+  [ "$OAUTH_CONSENT_TABLE" = "$OAUTH_TOKEN_TABLE" ] || die "OAUTH_CONSENT_TABLE과 OAUTH_TOKEN_TABLE은 같은 테이블이어야 합니다 (값은 출력하지 않음)."
   [[ "$OAUTH_PROVIDER_JWK_PARAM" =~ ^/?[A-Za-z0-9_./-]{1,512}$ ]] || die "환경변수 OAUTH_PROVIDER_JWK_PARAM이 없거나 Parameter 이름 형식이 아닙니다 (값은 출력하지 않음)."
   [[ "$OAUTH_COOKIE_KEYS_PARAM" =~ ^/?[A-Za-z0-9_./-]{1,512}$ ]] || die "환경변수 OAUTH_COOKIE_KEYS_PARAM이 없거나 Parameter 이름 형식이 아닙니다 (값은 출력하지 않음)."
   # 연결 해제용 두 값은 함께 있거나 함께 없어야 한다.
@@ -202,27 +206,24 @@ log_group_exists() {
 }
 
 function_owned() {
-  local arn p m
+  local arn v
   arn="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" --query FunctionArn --output text)" \
     || die "함수 ARN을 읽지 못했습니다."
-  p="$(aws_probe aws_cli lambda list-tags --resource "$arn" --query Tags.Project --output text)" || die "함수 태그를 읽지 못했습니다."
-  m="$(aws_probe aws_cli lambda list-tags --resource "$arn" --query Tags.ManagedBy --output text)" || die "함수 태그를 읽지 못했습니다."
-  [ "$p" = "$TAG_PROJECT" ] && [ "$m" = "$TAG_MANAGED" ]
+  v="$(aws_probe aws_cli lambda list-tags --resource "$arn" --query "Tags.\"$TAG_KEY\"" --output text)" || die "함수 태그를 읽지 못했습니다."
+  [ "$v" = "$TAG_VALUE" ]
 }
 
 role_owned() {
-  local p m
-  p="$(aws_probe aws_cli iam list-role-tags --role-name "$ROLE" --query "Tags[?Key=='Project'].Value | [0]" --output text)" || die "역할 태그를 읽지 못했습니다."
-  m="$(aws_probe aws_cli iam list-role-tags --role-name "$ROLE" --query "Tags[?Key=='ManagedBy'].Value | [0]" --output text)" || die "역할 태그를 읽지 못했습니다."
-  [ "$p" = "$TAG_PROJECT" ] && [ "$m" = "$TAG_MANAGED" ]
+  local v
+  v="$(aws_probe aws_cli iam list-role-tags --role-name "$ROLE" --query "Tags[?Key=='$TAG_KEY'].Value | [0]" --output text)" || die "역할 태그를 읽지 못했습니다."
+  [ "$v" = "$TAG_VALUE" ]
 }
 
 log_group_owned() {
-  local arn p m
+  local arn v
   arn="arn:aws:logs:$REGION:$ACCOUNT:log-group:$LOG_GROUP"
-  p="$(aws_probe aws_cli logs list-tags-for-resource --resource-arn "$arn" --query tags.Project --output text)" || die "로그 그룹 태그를 읽지 못했습니다."
-  m="$(aws_probe aws_cli logs list-tags-for-resource --resource-arn "$arn" --query tags.ManagedBy --output text)" || die "로그 그룹 태그를 읽지 못했습니다."
-  [ "$p" = "$TAG_PROJECT" ] && [ "$m" = "$TAG_MANAGED" ]
+  v="$(aws_probe aws_cli logs list-tags-for-resource --resource-arn "$arn" --query "tags.\"$TAG_KEY\"" --output text)" || die "로그 그룹 태그를 읽지 못했습니다."
+  [ "$v" = "$TAG_VALUE" ]
 }
 
 # 쓰기 전 점검. 하나라도 어긋나면 아무것도 바꾸지 않고 중단한다.
@@ -293,7 +294,7 @@ ensure_log_group() {
     log "로그 그룹 존재: $LOG_GROUP (소유 확인 통과)"
   else
     aws_cli logs create-log-group --log-group-name "$LOG_GROUP" \
-      --tags "Project=$TAG_PROJECT,ManagedBy=$TAG_MANAGED" >/dev/null
+      --tags "$TAG_KEY=$TAG_VALUE" >/dev/null
     record "로그 그룹 $LOG_GROUP"
   fi
   aws_cli logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$LOG_RETENTION_DAYS" >/dev/null
@@ -322,7 +323,7 @@ create_function() {
     --role "$ROLE_ARN" --runtime "$RUNTIME" --handler "$HANDLER" \
     --architectures "$ARCHITECTURE" --memory-size "$FUNCTION_MEMORY" --timeout "$FUNCTION_TIMEOUT" \
     --zip-file "fileb://$PKG_ZIP" --environment "file://$ENV_FILE" --description "src=$DEPLOY_SHA" \
-    --tags "Project=$TAG_PROJECT,ManagedBy=$TAG_MANAGED,Component=$TAG_COMPONENT" >/dev/null \
+    --tags "$TAG_KEY=$TAG_VALUE,Component=$TAG_COMPONENT" >/dev/null \
     || die "함수 생성 실패. 자세한 오류는 위 AWS 출력을 보세요."
   record "Lambda 함수 $NAME (공개 URL 없음, 동시 실행 상한 없음)"
   aws_cli lambda wait function-active --function-name "$NAME"

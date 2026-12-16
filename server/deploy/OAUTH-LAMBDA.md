@@ -273,6 +273,7 @@ OAUTH_EXEC_ROLE=dev-platform-oauth-exec \
 server/deploy/oauth-lambda-deploy.sh deploy --enable --account <AWS 계정 ID> --name dev-platform-oauth
 ```
 
-- 태그 기대값: 스크립트 기본은 `Project=remote-harness-pilot`, `ManagedBy=script`다. Terraform 원본 태그와 대조할 수 없었다(UNKNOWN). 다르면 `OAUTH_TAG_PROJECT`, `OAUTH_TAG_MANAGED`로 기대값을 넘긴다.
+- 태그 기대값: 스크립트 기본은 `RanikunRuntime=password-dev`다(DEV 실제 실행 역할 태그를 AWS에서 확인한 값, RPL-525). 키·값은 `OAUTH_TAG_KEY`, `OAUTH_TAG_VALUE`로 넘긴다. 기대값과 다르면 거부한다.
+- 테이블: `OAUTH_CONSENT_TABLE`과 `OAUTH_TOKEN_TABLE`은 같은 테이블(oauth-state)이어야 하며, 다르면 배포 전에 거부한다.
 - 확인된 불일치(보고용): platform-infra `origin/main`의 `devai-api-domains.tf:136`은 OAuth 허용 ARN을 아직 `ranikun-remote-harness-pilot-oauth`로 고정한다. `dev-platform-oauth`와 맞지 않는다. 라우트 연결 전에 Infra가 맞춰야 한다.
 - 입력이 없으면 기존 규칙을 그대로 쓴다. 역할 이름 형식이 잘못되면 AWS 쓰기 전에 중단한다.
