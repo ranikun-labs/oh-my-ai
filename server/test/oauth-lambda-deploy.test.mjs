@@ -105,3 +105,23 @@ test("로그 그룹이 있어도 생성·보존 기간·태그 쓰기 명령을 
   const { calls } = runWithFakeAws({ logGroupExists: true });
   assert.doesNotMatch(calls, LOG_WRITE, `쓰기 호출이 있었다:\n${calls}`);
 });
+
+// FAIL→PASS: 기본 함수 이름이 DEV 실제 대상(dev-platform-oauth)이어야 한다. --name을 생략한 실행 계획이 그 이름으로 조회하는지 본다.
+test("--name을 생략하면 기본 함수 dev-platform-oauth를 대상으로 사전 점검한다", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "oauth-deploy-default-"));
+  const awsPath = path.join(dir, "aws");
+  writeFileSync(awsPath, FAKE_AWS);
+  chmodSync(awsPath, 0o755);
+  const logFile = path.join(dir, "calls.log");
+  spawnSync("bash", [SCRIPT, "deploy", "--account", "123456789012", "--region", "ap-northeast-2", "--enable"], {
+    env: baseEnv({ PATH: `${dir}:${process.env.PATH}`, FAKE_AWS_LOG: logFile, FAKE_LOG_GROUP: "1", OAUTH_EXEC_ROLE: "dev-platform-oauth-exec" }),
+    encoding: "utf8",
+    timeout: 20000,
+  });
+  const calls = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+  assert.match(calls, /lambda get-function-configuration --function-name dev-platform-oauth /, calls);
+  assert.match(calls, /iam get-role --role-name dev-platform-oauth-exec /, calls);
+  assert.match(calls, /logs describe-log-groups --log-group-name-prefix \/aws\/lambda\/dev-platform-oauth /, calls);
+  assert.doesNotMatch(calls, /ranikun-remote-harness-pilot-oauth/);
+  assert.doesNotMatch(calls, LOG_WRITE, `쓰기 호출이 있었다:\n${calls}`);
+});

@@ -39,7 +39,7 @@ PACKAGE_PATHS=(server/oauth server/package.json server/package-lock.json)
 ACCOUNT="${LAMBDA_PILOT_ACCOUNT:-}"
 REGION="${LAMBDA_PILOT_REGION:-ap-northeast-2}"
 PROFILE="${LAMBDA_PILOT_PROFILE:-}"
-NAME="${LAMBDA_PILOT_OAUTH_NAME:-ranikun-remote-harness-pilot-oauth}"
+NAME="${LAMBDA_PILOT_OAUTH_NAME:-dev-platform-oauth}"
 ENABLED="${OAUTH_LAMBDA_ENABLE:-0}"
 
 COMMAND=""
@@ -69,7 +69,7 @@ usage() {
   --account A        AWS 계정 ID (또는 LAMBDA_PILOT_ACCOUNT)
   --region R         리전, 기본 ap-northeast-2 (또는 LAMBDA_PILOT_REGION)
   --profile P        AWS 프로필 (또는 LAMBDA_PILOT_PROFILE)
-  --name N           함수 이름, 기본 ranikun-remote-harness-pilot-oauth (또는 LAMBDA_PILOT_OAUTH_NAME)
+  --name N           함수 이름, 기본 dev-platform-oauth (또는 LAMBDA_PILOT_OAUTH_NAME). 실행 역할은 OAUTH_EXEC_ROLE로 준다
 환경변수(값은 출력하지 않는다): 필수 OAUTH_ISSUER(기본 https://oauth.devai.ranikunlabs.com) OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM, 선택 OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL
 EOF
 }
