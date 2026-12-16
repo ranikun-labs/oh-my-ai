@@ -32,6 +32,7 @@ aws lambda invoke \
 | 승인 | `{"action":"approve","email":"<신청 이메일>","decisionRef":"<결정 기록 참조>"}` | 같은 결정을 다시 보내도 안전하다(멱등). 반대 결정은 거부된다. |
 | 거절 | `{"action":"reject","email":"<신청 이메일>","decisionRef":"<결정 기록 참조>"}` | 승인된 신청을 거절로 바꾸지 않는다. |
 | 재발급 | `{"action":"reissue","email":"<신청 이메일>"}` | 승인되고 아직 소비되지 않은 신청만. 이전 토큰은 즉시 무효다. |
+| 재발송 | `{"action":"resend-invite","email":"<신청 이메일>","applicationId":"<신청 ID>"}` | 발송 기록이 `send_failed`(확실히 미발송)일 때만 가능하다. 성공하면 새 토큰을 보내며 이전 토큰(수동 reissue 토큰 포함)은 즉시 무효다(reissue와 같은 규칙). `send_unknown`은 자동·수동 재발송 대상이 아니라 수동 확인 대상이다. 승인 뒤 90일 보관 상한이 지나면 거부한다. |
 | 삭제 요청 | **현재 불가**(DeleteItem 권한 거부, 경계 확장 후 가능). `{"action":"delete-request","email":"<신청 이메일>","applicationId":"<신청 ID>"}` | 신청 ID가 현재 신청과 같을 때만 신청·연결 항목·발송 기록을 함께 지운다. 신청 ID는 `list`로 확인한다. 같은 요청을 다시 보내면 `deleted:false, reason:"not_found"`다. |
 
 `decisionRef`는 Jira 키나 Owner 결정 기록 링크처럼 감사용 참조 문자열이다. 인증 수단이 아니다.

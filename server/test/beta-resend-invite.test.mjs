@@ -10,7 +10,7 @@ import { createInviteStore } from "../beta/invite-store.mjs";
 import { createInviteSender, SendRejectedError } from "../beta/invite-send.mjs";
 import { createOperatorEntry, OPERATOR_ACTIONS } from "../beta/operator-entry.mjs";
 import { createOwnerContext } from "../beta/owner-context.mjs";
-import { sendRecordPk } from "../beta/common.mjs";
+import { RETENTION_SECONDS, sendRecordPk } from "../beta/common.mjs";
 
 const OWNER = createOwnerContext({ approvalRef: "RPL-464-resend-test" });
 const TABLE = "beta-resend-invite-test";
@@ -135,16 +135,30 @@ test("(4) 삭제된 신청은 재발송하지 않고 발송 기록을 되살리�
   assert.equal(sendRecords(s.fake).length, 0, "삭제 뒤 발송 기록이 되살아나지 않는다");
   assert.equal(s.sender.calls.length, 1);
 
-  // 만료: 신청의 보관 상한(pendingExpiresAt)이 지난 뒤에는 재발송하지 않는다.
+  // 만료(b): 승인 신청의 보관 상한(결정 시각 + 90일)이 지난 뒤에는 재발송하지 않고 기록을 바꾸지 않는다.
   const s2 = setup({ senderImpl: rejectOnce });
   const { applicationId: id2 } = await s2.ready;
   await s2.sendFlow.sendApprovalInvite({ email: EMAIL });
   const app = s2.fake.dump().find((x) => x.item.pk.startsWith("BetaApplication#")).item;
-  s2.state.t = app.pendingExpiresAt + DAY;
+  s2.state.t = app.decidedAt + RETENTION_SECONDS;
   const late = await s2.sendFlow.resendFailedInvite({ email: EMAIL, applicationId: id2 });
   assert.deepEqual(late, { status: "resend_rejected", reason: "expired" });
-  assert.equal(s2.sender.calls.length, 1, "만료 뒤 sender를 부르지 않는다");
+  assert.equal(s2.sender.calls.length, 1, "보관 상한 뒤 sender를 부르지 않는다");
   assert.equal(recordOf(s2.fake, id2).status, "send_failed", "만료 거부는 기록을 바꾸지 않는다");
+});
+
+test("(4a) 승인 뒤 대기 신청 30일 만료(pendingExpiresAt)를 지났어도 90일 보관 상한 전이면 재발송이 성공한다", async () => {
+  const s = setup({ senderImpl: rejectOnce });
+  const { applicationId } = await s.ready;
+  await s.sendFlow.sendApprovalInvite({ email: EMAIL });
+  const app = s.fake.dump().find((x) => x.item.pk.startsWith("BetaApplication#")).item;
+  assert.ok(app.pendingExpiresAt <= app.decidedAt + DAY * 31, "전제: 시험 시각이 pendingExpiresAt 뒤다");
+  s.state.t = app.pendingExpiresAt + DAY;
+  assert.ok(s.state.t < app.decidedAt + RETENTION_SECONDS, "전제: 시험 시각이 90일 상한 전이다");
+  const r = await s.sendFlow.resendFailedInvite({ email: EMAIL, applicationId });
+  assert.equal(r.status, "sent", "대기 신청 만료와 승인 뒤 재발송은 다른 기한이다");
+  assert.equal(s.sender.calls.length, 2);
+  assert.equal(recordOf(s.fake, applicationId).status, "sent");
 });
 
 test("(5) IAM: 재발송 트랜잭션에 ConditionCheck가 없다", async () => {

@@ -196,8 +196,11 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
     const appId = app.applicationId;
     const recordPk = sendRecordPk(appId);
     const at = now();
-    // 신청 보관 상한(대기 신청 논리 만료)이 지난 신청은 재발송하지 않는다. 기록도 바꾸지 않는다.
-    if (typeof app.pendingExpiresAt === "number" && at >= app.pendingExpiresAt) return { status: "resend_rejected", reason: "expired" };
+    // 승인 신청의 보관 상한은 결정 시각(decidedAt) + 90일(RETENTION_SECONDS)이다. 대기 신청 30일 만료(pendingExpiresAt)는
+    // 승인 전 대기 상한이라 여기에 쓰지 않는다. 승인 뒤에도 pendingExpiresAt은 남으므로 이를 쓰면 정상 재발송이 막힌다.
+    // 상한이 지났거나 결정 시각이 없으면 재발송하지 않는다(보수적 거부). 기록은 바꾸지 않는다.
+    // 새 토큰 유효기간(ttlSeconds, 72시간)은 별개이며 이 검사와 무관하다.
+    if (typeof app.decidedAt !== "number" || at >= app.decidedAt + RETENTION_SECONDS) return { status: "resend_rejected", reason: "expired" };
     if (app.consumedAt !== undefined) return { status: "resend_rejected", reason: "consumed" };
     const record = await table.get(recordPk);
     if (!record) return { status: "resend_rejected", reason: "no_send_record" };
