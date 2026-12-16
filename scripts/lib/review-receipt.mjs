@@ -154,6 +154,22 @@ function parseIntegrationBranches(value) {
   return { value: Object.freeze({ default: Object.freeze([...value.default]), repos: Object.freeze(repos) }) };
 }
 
+// RPL-526: integration_path_guard. 저장소별로 통합 브랜치 병합의 변경 파일이 모두 allow_globs 안에 있어야 한다(목록 밖 파일 = Owner 확인).
+// 목록에 없는 저장소는 기존 계약 그대로다. 형식이 깨지면 호출자가 통합 브랜치를 fail-safe 기준으로 줄인다.
+function parseIntegrationPathGuard(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "객체여야 합니다" };
+  if (!value.repos || typeof value.repos !== "object" || Array.isArray(value.repos)) return { error: "repos 는 객체여야 합니다" };
+  const repos = {};
+  for (const [repo, spec] of Object.entries(value.repos)) {
+    if (!REPO_NAME_RE.test(repo)) return { error: `repos 의 저장소 이름이 올바르지 않습니다: ${repo}` };
+    if (!spec || typeof spec !== "object" || !Array.isArray(spec.allow_globs) || spec.allow_globs.length === 0 || spec.allow_globs.some((g) => typeof g !== "string" || g === "")) {
+      return { error: `repos.${repo}.allow_globs 는 비어 있지 않은 문자열 배열이어야 합니다` };
+    }
+    repos[repo] = Object.freeze({ allowGlobs: Object.freeze([...spec.allow_globs]) });
+  }
+  return { value: Object.freeze({ repos: Object.freeze(repos) }) };
+}
+
 // 정책 파일에서 통합 브랜치·병합 방식을 읽는다. 파일이 없으면 기본값(경고 없음). 형식 오류는 경고를 붙이고 그 키만 기본값으로 둔다.
 // 반환: { integration: {default, repos}, mergeMethod, sources: {integration, mergeMethod} (policy-file|default), path, warnings }.
 // trust: "base-ref" 는 origin/dev 의 버전을 읽는다(병합 판정용 신뢰 출처). "file" 은 작업 트리 파일을 읽는다(테스트·진단용).
@@ -161,6 +177,7 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
   const out = {
     integration: FALLBACK_INTEGRATION_BASES,
     mergeMethod: FALLBACK_MERGE_METHOD,
+    pathGuard: Object.freeze({ repos: Object.freeze({}) }),
     sources: { integration: "default", mergeMethod: "default", evidenceMode: "default" },
     evidenceMode: FALLBACK_EVIDENCE_MODE,
     // RPL-511: 외부 검수 허용 등급. 기본은 빈 목록(거부). 정책 파일이 명시해야 열린다.
@@ -208,6 +225,17 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
     else {
       out.integration = parsed.value;
       out.sources.integration = "policy-file";
+    }
+  }
+  // RPL-526: 경로 허용 목록이 깨졌으면 통합 브랜치를 fail-safe 기준으로 줄인다(trust 와 무관하게 넓히지 않는다).
+  if (raw?.integration_path_guard !== undefined) {
+    const pg = parseIntegrationPathGuard(raw.integration_path_guard);
+    if (pg.error) {
+      out.integration = FAILSAFE_INTEGRATION_BASES;
+      out.sources.integration = "failsafe";
+      out.warnings.push(`integration_path_guard: ${pg.error} → 통합 브랜치를 fail-safe 기준으로 줄입니다`);
+    } else {
+      out.pathGuard = pg.value;
     }
   }
   // 키가 없으면 기본값(경고 없음). 값이 있는데 rebase 가 아니면 경고하고 rebase 로 둔다(더 넓은 방식으로 넓히지 않는다).
@@ -286,9 +314,43 @@ export function isIntegrationBase(repo, base, branchPolicy = null) {
   return allowed.includes(base);
 }
 // RPL-511: 강도 미확인(UNKNOWN) 허용은 등급이 ADVISORY 이고 base 가 통합 브랜치일 때만 참이다. 정책은 base 브랜치 버전을 쓴다(호출자가 넘긴 값이 없으면).
+// RPL-526: UNKNOWN 완화는 Owner 결정(RPL-495, dev 한정)대로 dev 와 oh-my-ai 의 master 에서만 연다. 통합 브랜치 목록에 새 저장소가 들어와도 그 브랜치(예: platform-infra develop)로 넓어지지 않는다.
 export function unknownEffortAllowedFor(repo, base, grade, branchPolicy = null) {
   const bp = branchPolicy ?? loadActiveBranchPolicy();
-  return evidenceModeFor(bp, grade) === "ADVISORY" && isIntegrationBase(repo, base, bp);
+  const relaxedBase = base === "dev" || (repo === "ranikun-labs/oh-my-ai" && base === "master");
+  return evidenceModeFor(bp, grade) === "ADVISORY" && relaxedBase && isIntegrationBase(repo, base, bp);
+}
+
+// RPL-526: 순수 동기화 PR 판정(main → 통합 브랜치, merge commit 허용 조건). 판정 입력은 GitHub 읽기 API 사실뿐이다(PR 제목·라벨은 보지 않는다).
+// 하나라도 확인되지 않으면 ok=false 이고, 호출자는 일반 PR 계약(rebase·검수)을 그대로 적용한다. 검수 영수증 요구는 이 판정과 무관하게 유지된다.
+export const SYNC_HEAD_BRANCH = "main";
+export const SYNC_MERGE_METHOD = "merge";
+const SYNC_FILES_LIMIT = 3000; // GitHub pulls/files 상한. 이 이상이면 목록이 잘렸을 수 있어 확인 불가로 본다.
+export function pureSyncVerdict({ repo, sha, base, facts, delta }) {
+  const fail = (reason) => ({ ok: false, reason });
+  if (!facts || typeof facts !== "object") return fail("PR 사실을 읽지 못함");
+  if (!SHA_RE.test(sha ?? "")) return fail("요청 SHA 형식 오류");
+  if (facts.state !== "open") return fail("PR이 열려 있지 않음");
+  if (facts.baseRepo !== repo || facts.headRepo !== repo) return fail("같은 저장소 PR이 아님(포크 기원)");
+  if (facts.headRef !== SYNC_HEAD_BRANCH) return fail(`head 브랜치가 ${SYNC_HEAD_BRANCH}가 아님`);
+  if (facts.baseRef !== base || isPromotionBranchName(base)) return fail("base 가 확인된 통합 브랜치가 아님");
+  if (facts.headSha !== sha) return fail("요청 SHA가 PR head와 다름");
+  // PR 의 head 가 main 의 현재 끝이어야 한다. 그러면 PR 이 새로 만든 커밋이 없고, 가져오는 내용은 이미 main 에 들어간 것이다.
+  if (facts.mainTipSha !== sha) return fail("PR head가 main의 현재 끝이 아님(main 이 바뀌었거나 다른 커밋)");
+  // 충돌 없음. 계산 전(null)이나 dirty 는 확인 불가로 거부한다.
+  if (facts.mergeable !== true || facts.mergeableState === "dirty") return fail("충돌 없음을 확인하지 못함");
+  // 실제로 가져올 main 커밋이 있어야 한다(identical·behind 는 동기화가 아니다).
+  if (facts.compareStatus !== "ahead" && facts.compareStatus !== "diverged") return fail("가져올 main 커밋이 없거나 base 가 main 보다 앞섬");
+  if (!Array.isArray(facts.files) || facts.files.length >= SYNC_FILES_LIMIT) return fail("변경 파일 목록을 확인하지 못함");
+  if (!delta || !Array.isArray(delta.boundary_paths)) return fail("경계 정책을 읽지 못함");
+  const boundary = facts.files.filter((f) => isBoundaryPath(f, delta));
+  if (boundary.length > 0) return fail(`안전 경계 파일 포함(Owner 확인 대상): ${boundary.slice(0, 3).join(", ")}`);
+  return { ok: true, reason: "순수 동기화(main 현재 끝, 충돌 없음, 경계 파일 없음)" };
+}
+
+// RPL-526: integration_path_guard 의 allow_globs 판정에 쓰는 glob 매칭(정책 파일의 glob 문법과 같다).
+export function globMatches(glob, file) {
+  return globToRe(glob).test(file);
 }
 // RPL-495 후속: 통합 브랜치가 아닌 base(main 승격 포함)로 가는 병합은 영수증이 있어도 AI가 하지 않는다.
 export const OWNER_CONFIRM_BASE_MESSAGE = "main 승격·비통합 브랜치 병합은 Owner 확인 대상(AI 병합 금지)";

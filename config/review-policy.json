@@ -4,7 +4,15 @@
   "integration_branches": {
     "default": ["dev"],
     "repos": {
-      "ranikun-labs/oh-my-ai": ["master", "dev"]
+      "ranikun-labs/oh-my-ai": ["master", "dev"],
+      "ranikun-labs/platform-infra": ["develop"]
+    }
+  },
+  "integration_path_guard": {
+    "repos": {
+      "ranikun-labs/platform-infra": {
+        "allow_globs": ["docs/**", "README.md"]
+      }
     }
   },
   "external_review": {
