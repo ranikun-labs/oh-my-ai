@@ -65,7 +65,7 @@ export function createOperatorEntry({ client, commands, tableName, identityPort,
 
   // 삭제 트랜잭션 항목을 만든다. 신청 항목은 applicationId뿐 아니라 읽은 토큰 해시·가입 티켓 해시까지 정확히 같을 때만 지운다.
   // 값이 없었으면 "없음"을 확인한다. 재발급이 끼어들면 해시가 바뀌어 조건이 어긋나고, 트랜잭션 전체가 취소된다.
-  function buildDeleteItems(pk, id, normalized, tokenHashes, signupHashes, currentRec) {
+  function buildDeleteItems(pk, id, tokenHashes, signupHashes, currentRec) {
     // 사용하지 않는 ExpressionAttributeNames는 DynamoDB가 거부하므로, 조건에 실제로 쓰는 이름만 넣는다.
     const names = { "#applicationId": "applicationId" };
     const values = { ":id": id };
@@ -96,7 +96,8 @@ export function createOperatorEntry({ client, commands, tableName, identityPort,
     });
     for (const h of tokenHashes) items.push({ Delete: { TableName: tableName, Key: { pk: tokenLookupPk(h) }, ...linkedScope() } });
     for (const h of signupHashes) items.push({ Delete: { TableName: tableName, Key: { pk: signupTicketPk(h) }, ...linkedScope() } });
-    items.push({ Delete: { TableName: tableName, Key: { pk: sendRecordPk(normalized) }, ...linkedScope() } });
+    // 발송 기록은 신청 ID 기준이다. 이번 삭제의 신청 ID(id)와 같은 기록만 지운다(옛 신청 기록은 건드리지 않는다).
+    items.push({ Delete: { TableName: tableName, Key: { pk: sendRecordPk(id) }, ...linkedScope() } });
     return items;
   }
 
@@ -115,7 +116,7 @@ export function createOperatorEntry({ client, commands, tableName, identityPort,
       if (rec.applicationId !== id) return { deleted: false, reason: "mismatch" };
       if (rec.currentTokenHash !== undefined) tokenHashes.add(rec.currentTokenHash);
       if (rec.signupTicketHash !== undefined) signupHashes.add(rec.signupTicketHash);
-      const items = buildDeleteItems(pk, id, normalized, tokenHashes, signupHashes, rec);
+      const items = buildDeleteItems(pk, id, tokenHashes, signupHashes, rec);
       // 전체 예산은 이 루프의 DELETE_MAX_ATTEMPTS 하나다. 트랜잭션은 한 번만 보낸다(중첩 재시도로 9회가 되지 않게 함, Dm01).
       let result;
       try {

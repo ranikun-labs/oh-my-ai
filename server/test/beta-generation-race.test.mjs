@@ -43,7 +43,9 @@ function setup({ identityPort } = {}) {
 }
 
 // 발송 기록 선점(Put)인지. 발송 흐름은 신청을 읽은 뒤 발급 전에 이 기록을 쓴다.
-const isSendRecordClaim = (cmd) => cmd instanceof commands.PutCommand && cmd.input.Item?.pk === sendRecordPk(EMAIL);
+// 발송 기록 선점은 신청 확인과 함께 한 트랜잭션이다(R7 MAJOR-01). 발송 기록 항목을 담은 트랜잭션을 잡는다.
+const isSendRecordClaim = (cmd) => cmd instanceof commands.TransactWriteCommand
+  && cmd.input.TransactItems.some((op) => String(op.Put?.Item?.pk ?? "").startsWith("BetaInviteSend#"));
 const isAppWrite = (cmd) => {
   const key = applicationPk(EMAIL);
   if (cmd instanceof commands.UpdateCommand) return cmd.input.Key?.pk === key;
@@ -91,7 +93,7 @@ test("[발송] 세대 A의 발급 쓰기 직전에 A가 삭제되고 B가 승인
   assert.notEqual(outcome.r?.status, "sent", "성공으로 보고하지 않는다");
   assert.equal(appRecord(s).applicationId, b.applicationId, "B가 그대로 남는다");
   assert.equal(appRecord(s).currentTokenHash, undefined, "B에는 발급 토큰이 없다");
-  const recA = s.fake.rawGet(TABLE, { pk: sendRecordPk(EMAIL) });
+  const recA = s.fake.rawGet(TABLE, { pk: sendRecordPk(a.applicationId) });
   assert.ok(recA === undefined || (recA.applicationId === a.applicationId && recA.status !== "sent"), "세대 A의 발송 기록은 없거나 실패로만 남는다");
 });
 
@@ -109,8 +111,8 @@ test("[발송 기록 m04] 삭제 뒤 남은 옛 세대 발송 기록은 같은 �
   const second = await s.sendFlow.sendApprovalInvite({ email: EMAIL });
   assert.equal(second.status, "sent", "새 신청(B)의 초대는 옛 기록 때문에 already_handled로 막히지 않는다");
   assert.equal(s.sender.calls.length, 2);
-  const rec = s.fake.rawGet(TABLE, { pk: sendRecordPk(EMAIL) });
-  assert.equal(rec.applicationId, b.applicationId, "발송 기록은 새 세대(B)의 것이다");
+  const rec = s.fake.rawGet(TABLE, { pk: sendRecordPk(b.applicationId) });
+  assert.equal(rec.applicationId, b.applicationId, "발송 기록은 새 신청(B)의 것이다");
 });
 
 test("[발급] 신청 A로 발급하다가 A가 삭제되고 B가 승인되면 B에 발급되지 않는다", async () => {
@@ -236,8 +238,8 @@ test("[발송 M01] 늦게 도착한 옛 세대 발송은 이미 있는 새 세�
   const orig = s.fake.client.send;
   let fired = false;
   s.fake.client.send = async (cmd) => {
-    const touchesRecord = (cmd instanceof commands.GetCommand && cmd.input.Key?.pk === sendRecordPk(EMAIL))
-      || (cmd instanceof commands.PutCommand && cmd.input.Item?.pk === sendRecordPk(EMAIL));
+    const touchesRecord = (cmd instanceof commands.GetCommand && String(cmd.input.Key?.pk ?? "").startsWith("BetaInviteSend#"))
+      || isSendRecordClaim(cmd);
     if (!fired && touchesRecord) {
       fired = true;
       await replaceWithB(s, a.applicationId);
@@ -249,8 +251,8 @@ test("[발송 M01] 늦게 도착한 옛 세대 발송은 이미 있는 새 세�
   const aSend = await s.sendFlow.sendApprovalInvite({ email: EMAIL });
   s.fake.client.send = orig;
   assert.equal(fired, true, "A가 발송 기록을 읽기 직전에 세대 교체를 실제로 일으켰다");
-  assert.equal(aSend.status, "already_handled", "늦게 온 옛 세대 A는 새 기록을 덮지 못한다");
-  assert.equal(s.fake.rawGet(TABLE, { pk: sendRecordPk(EMAIL) }).applicationId, s.bId, "발송 기록은 세대 B의 것이다");
+  assert.equal(aSend.status, "stale_application", "늦게 온 옛 신청 A는 새 기록을 덮지 못하고 옛 작업으로 판정된다");
+  assert.equal(s.fake.rawGet(TABLE, { pk: sendRecordPk(s.bId) }).applicationId, s.bId, "발송 기록은 신청 B의 것이다");
   assert.equal(s.sender.calls.length, 1, "발송은 세대 B 한 번뿐이다");
 });
 
@@ -328,14 +330,14 @@ test("[운영자 복구 M02] 복구 조건이 실패한 뒤 다른 세대가 가
   assert.equal(appRecord(s).accountId, "acct-other-gen", "B의 계정 연결은 그대로다");
 });
 
-test("[세대 번호 순서] 신청을 지우고 같은 이메일로 다시 만들면 새 세대 번호가 옛 번호보다 크다", async () => {
+// 변경(R7 MAJOR-01): 세대 번호 순서 비교를 없앴다. 옛 "새 세대 번호가 더 크다"는 성질은 더 이상 근거가 아니다.
+// 신청의 정체는 신청 ID(applicationId)이고, 같은 이메일로 다시 만든 신청은 신청 ID가 달라야 한다.
+test("[신청 ID 정체] 신청을 지우고 같은 이메일로 다시 만들면 신청 ID가 달라지고 세대 번호 필드는 쓰지 않는다", async () => {
   const s = setup();
   const a = await s.apps.submitApplication({ email: EMAIL, name: "세대 A" });
-  const genA = appRecord(s).generation;
-  await replaceWithB(s, a.applicationId);
-  const genB = appRecord(s).generation;
-  assert.equal(Number.isSafeInteger(genA) && Number.isSafeInteger(genB), true, "세대 번호는 안전한 정수다");
-  assert.ok(genB > genA, "새 세대 번호가 옛 번호보다 크다");
+  const b = await replaceWithB(s, a.applicationId);
+  assert.notEqual(b.applicationId, a.applicationId, "새 신청은 새 신청 ID를 받는다");
+  assert.equal(appRecord(s).generation, undefined, "세대 번호 필드를 쓰지 않는다");
 });
 
 test("[세대 번호 원자성] 같은 이메일 동시 신청 5건은 신청 레코드 1개만 남기고 세대 번호는 정수다", async () => {
@@ -343,7 +345,7 @@ test("[세대 번호 원자성] 같은 이메일 동시 신청 5건은 신청 �
   await Promise.all([1, 2, 3, 4, 5].map((i) => s.apps.submitApplication({ email: EMAIL, name: `동시 ${i}` })));
   const apps = s.fake.dump().filter((row) => row.item.pk === applicationPk(EMAIL));
   assert.equal(apps.length, 1, "신청 레코드는 하나다");
-  assert.equal(Number.isSafeInteger(appRecord(s).generation), true, "세대 번호는 정수다");
+  assert.equal(typeof appRecord(s).applicationId, "string", "신청 ID가 하나의 신청 레코드에 붙어 있다");
 });
 
 test("[m01] 취소 사유가 섞여도 조건 실패가 있으면 쓰지 않은 것으로 판정하고 재시도하지 않는다", async () => {

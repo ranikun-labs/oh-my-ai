@@ -15,7 +15,7 @@
 //
 // 범위 밖: 이메일 일치만으로 기존 계정과 자동 결합하지 않는다. 이 모듈은 계정을 건드리지 않는다.
 import {
-  APPLICATION_STATUS, RETENTION_SECONDS, TTL_ATTRIBUTE, applicationPk, createTable, emailKey, nowSeconds, normalizeEmail, sendRecordPk, GENERATION_CLAIM,
+  APPLICATION_STATUS, RETENTION_SECONDS, TTL_ATTRIBUTE, applicationPk, createTable, nowSeconds, normalizeEmail, sendRecordPk, sha256Hex,
 } from "./common.mjs";
 
 export const SEND_STATUS = Object.freeze({
@@ -24,6 +24,9 @@ export const SEND_STATUS = Object.freeze({
   UNKNOWN: "send_unknown",
   FAILED: "send_failed",
 });
+
+// 옛 신청의 작업이 현재 신청과 맞지 않을 때 돌려준다(R7 MAJOR-01). 발송·기록 쓰기는 하지 않는다.
+export const STALE_APPLICATION = "stale_application";
 
 /** sender가 발송되지 않았음을 확실히 알 때 던진다. 이 경우에만 send_failed로 기록한다. */
 export class SendRejectedError extends Error {
@@ -45,9 +48,9 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
   const table = createTable({ client, commands, tableName });
 
   // pending_send에서만 다음 상태로 옮긴다. 조건이 안 맞으면 던진다(기록 불일치는 사람이 본다).
-  async function transition(recordPk, generation, to, detail = {}) {
+  async function transition(recordPk, applicationId, to, detail = {}) {
     const names = { "#status": "status", "#updatedAt": "updatedAt", "#applicationId": "applicationId" };
-    const values = { ":from": SEND_STATUS.PENDING, ":to": to, ":ts": now(), ":aid": generation };
+    const values = { ":from": SEND_STATUS.PENDING, ":to": to, ":ts": now(), ":aid": applicationId };
     const sets = ["#status = :to", "#updatedAt = :ts"];
     if (detail.reason !== undefined) {
       names["#reason"] = "reason";
@@ -61,7 +64,7 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
     }
     const ok = await table.updateIf({
       pk: recordPk,
-      // 세대 결합(D475 A·m04): 이 기록을 만든 신청 세대일 때만 상태를 바꾼다. 같은 이메일의 새 세대 기록은 건드리지 않는다.
+      // 신청 ID 일치일 때만 상태를 바꾼다. 다른 신청의 기록은 건드리지 않는다.
       condition: "#status = :from AND #applicationId = :aid",
       update: `SET ${sets.join(", ")}`,
       names,
@@ -72,55 +75,66 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
 
   /**
    * 승인된 신청 1건의 초대를 한 번만 보낸다.
-   * 반환 status: not_found | not_approved | already_handled(기록 있음, 발송 안 함) | send_failed | send_unknown | sent.
+   * applicationId를 넘기면 그 신청일 때만 보낸다(옛 작업은 이 값을 들고 다시 실행된다). 넘기지 않으면 지금 신청을 읽어 그 ID로 고정한다.
+   * 반환 status: not_found | not_approved | stale_application | already_handled(기록 있음, 발송 안 함)
+   *   | send_failed | send_unknown | sent.
    */
-  async function sendApprovalInvite({ email }) {
+  async function sendApprovalInvite({ email, applicationId: pinnedId } = {}) {
     const key = normalizeEmail(email);
     const appPk = applicationPk(key);
     const app = await table.get(appPk);
     if (!app) return { status: "not_found" };
+    if (pinnedId !== undefined && app.applicationId !== pinnedId) return { status: STALE_APPLICATION };
     if (app.status !== APPLICATION_STATUS.APPROVED) return { status: "not_approved" };
 
-    const recordPk = sendRecordPk(key);
-    const generation = app.applicationId;
+    const appId = app.applicationId;
+    const recordPk = sendRecordPk(appId);
     const ts = now();
-    // 발송 기록은 신청 세대 번호(generation)와 신청 ID(applicationId)를 가진다.
-    // 세대 순서 판정(D475 R6 M01)은 GENERATION_CLAIM 한 곳에서만 한다: 기록이 없거나, 기록의 세대가 내 세대보다 작을 때만 쓴다.
-    // 같은 세대·더 새 세대의 기록은 덮지 않는다. 늦게 온 옛 세대 발송이 새 세대 기록을 덮을 수 없다.
-    if (!Number.isInteger(app.generation)) return { status: "generation_missing" };
     const item = {
       pk: recordPk,
       applicationPk: appPk,
-      applicationId: generation,
-      generation: app.generation,
+      applicationId: appId,
       status: SEND_STATUS.PENDING,
       createdAt: ts,
       updatedAt: ts,
-      // 발송 기록의 pk는 이메일 해시(식별자)다. 신청 결정 뒤 90일 상한을 같이 건다.
+      // 발송 기록은 이메일 원문을 담지 않는다. 신청 결정 뒤 90일 상한을 같이 건다.
       [TTL_ATTRIBUTE]: (app.decidedAt ?? ts) + RETENTION_SECONDS,
     };
-    const claimed = await table.putIf({
-      item,
-      condition: GENERATION_CLAIM.condition,
-      names: GENERATION_CLAIM.names,
-      values: { ":generation": app.generation },
-    });
-    if (!claimed) {
-      // 이미 기록이 있다. 상태가 무엇이든 여기서는 발송하지 않는다.
+    // 선점은 한 트랜잭션이다(R7 MAJOR-01): 이 신청 ID의 기록이 아직 없고, 현재 신청이 같은 ID의 승인 상태일 때만 기록을 만든다.
+    // 세대 번호는 쓰지 않는다. 옛 작업은 신청이 바뀌었거나 삭제됐으면 여기서 막힌다(기록을 만들지 않는다).
+    const claim = await table.transactWrite([
+      { Put: { TableName: tableName, Item: item, ConditionExpression: "attribute_not_exists(#pk)", ExpressionAttributeNames: { "#pk": "pk" } } },
+      {
+        ConditionCheck: {
+          TableName: tableName,
+          Key: { pk: appPk },
+          ConditionExpression: "#applicationId = :aid AND #status = :approved",
+          ExpressionAttributeNames: { "#applicationId": "applicationId", "#status": "status" },
+          ExpressionAttributeValues: { ":aid": appId, ":approved": APPLICATION_STATUS.APPROVED },
+        },
+      },
+    ]);
+    if (!claim.applied) {
+      const current = await table.get(appPk);
+      if (!current || current.applicationId !== appId || current.status !== APPLICATION_STATUS.APPROVED) {
+        return { status: STALE_APPLICATION };
+      }
+      // 신청은 그대로인데 선점이 막혔다: 이 신청의 기록이 이미 있다. 상태가 무엇이든 다시 보내지 않는다.
       const existing = await table.get(recordPk);
-      return { status: "already_handled", sendState: existing?.status };
+      if (!existing) throw new Error("발송 선점 상태를 확인할 수 없다");
+      return { status: "already_handled", sendState: existing.status };
     }
 
     let issue;
     try {
-      // 발급은 이 신청 세대에만 한다(D475 A). 옛 세대 발송이 같은 이메일의 새 신청에 토큰을 만들지 않는다.
-      issue = await inviteStore.issueInvite({ email: key, applicationId: generation });
+      // 발급은 이 신청 ID에만 한다. 신청이 바뀌었으면 발급이 거부된다.
+      issue = await inviteStore.issueInvite({ email: key, applicationId: appId });
     } catch (err) {
-      await transition(recordPk, generation, SEND_STATUS.FAILED, { reason: safeErrorName(err) });
+      await transition(recordPk, appId, SEND_STATUS.FAILED, { reason: safeErrorName(err) });
       return { status: SEND_STATUS.FAILED, reason: "issue_error" };
     }
     if (!issue.ok) {
-      await transition(recordPk, generation, SEND_STATUS.FAILED, { reason: issue.reason });
+      await transition(recordPk, appId, SEND_STATUS.FAILED, { reason: issue.reason });
       return { status: SEND_STATUS.FAILED, reason: issue.reason };
     }
 
@@ -130,20 +144,20 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
         to: key,
         token: issue.token,
         expiresAt: issue.expiresAt,
-        // 발송 멱등 키는 이메일과 세대 번호의 해시다(D475 R6). 세대마다 달라야 옛 세대 발송이 새 세대 키와 겹치지 않는다.
-        idempotencyKey: emailKey(`${key}#${app.generation}`),
+        // 발송 멱등 키는 신청 ID의 해시다(R7 MAJOR-01). 신청마다 키가 달라 옛 신청 발송이 새 신청 키와 겹치지 않는다.
+        idempotencyKey: sha256Hex(`invite-send#${appId}`),
       });
     } catch (err) {
       if (err instanceof SendRejectedError) {
-        await transition(recordPk, generation, SEND_STATUS.FAILED, { reason: safeErrorName(err) });
+        await transition(recordPk, appId, SEND_STATUS.FAILED, { reason: safeErrorName(err) });
         return { status: SEND_STATUS.FAILED };
       }
-      await transition(recordPk, generation, SEND_STATUS.UNKNOWN, { reason: safeErrorName(err) });
+      await transition(recordPk, appId, SEND_STATUS.UNKNOWN, { reason: safeErrorName(err) });
       return { status: SEND_STATUS.UNKNOWN };
     }
 
     try {
-      await transition(recordPk, generation, SEND_STATUS.SENT, { messageId: safeMessageId(receipt) });
+      await transition(recordPk, appId, SEND_STATUS.SENT, { messageId: safeMessageId(receipt) });
     } catch {
       // 메일은 나갔지만 기록을 못 남긴 경우다. 상태는 pending_send로 남고 자동 재발송은 하지 않는다.
       return { status: SEND_STATUS.SENT, recorded: false };
@@ -151,9 +165,10 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
     return { status: SEND_STATUS.SENT, recorded: true };
   }
 
-  /** 발송 기록 조회(강한 일관성). 운영 확인용이며 상태를 바꾸지 않는다. */
-  async function getSendRecord({ email }) {
-    const rec = await table.get(sendRecordPk(normalizeEmail(email)));
+  /** 발송 기록 조회(강한 일관성, 신청 ID 기준). 운영 확인용이며 상태를 바꾸지 않는다. */
+  async function getSendRecord({ applicationId }) {
+    if (typeof applicationId !== "string" || applicationId === "") return undefined;
+    const rec = await table.get(sendRecordPk(applicationId));
     if (!rec) return undefined;
     return { status: rec.status, reason: rec.reason, createdAt: rec.createdAt, updatedAt: rec.updatedAt };
   }
