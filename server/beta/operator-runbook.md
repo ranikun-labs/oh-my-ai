@@ -53,7 +53,7 @@ aws lambda invoke \
 
 ## 운영자 IAM 권한 현황 (Infra #85, HEAD c176ee0 기준 확인)
 - 허용된 작업: `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:UpdateItem`. 키 접두사 범위 안에서만 되며, 트랜잭션 안에서도 된다.
-- 거부된 작업: `dynamodb:Scan`과 `dynamodb:DeleteItem`(boundary가 막음), `dynamodb:ConditionCheckItem`, `dynamodb:TransactGetItems`(허용 목록에 없어 거부된다. 정책 문구가 명시적 Deny인지 여부는 Infra 확인 대기).
+- 거부된 작업: `dynamodb:Scan`과 `dynamodb:DeleteItem`(boundary가 막음), `dynamodb:ConditionCheckItem`, `dynamodb:TransactGetItems`(명시적 Deny, c176ee0 tf 157–159에서 확인).
 - 따라서 현재 상태:
   - `list`: 현재 불가(Scan 거부).
   - `approve`, `reject`, `reissue`: 가능(Get/Put/Update).
@@ -63,9 +63,11 @@ aws lambda invoke \
 - 거부된 동작은 `AccessDenied`로 실패한다. IAM 정책 변경은 인프라 PR의 Owner Gate다.
 
 ## 알려진 한계
-- 트랜잭션 재시도(`common.mjs` transact)가 같은 입력으로 다시 보낼 때 첫 판정의 만료 한계값(`:limit`)을 다시 쓴다. 재시도 사이에 시각이 지나면 한계값이 새 시각 기준으로 바뀐다(NOTE-1, 고치지 않음).
-- 발송 기록(`invite-send`) 선점은 신청과 같은 트랜잭션이 아니다. 선점 직전에 삭제가 끼면 발송 기록 항목이 남을 수 있다. 90일 TTL로 자연 소멸한다. 같은 트랜잭션으로 묶으려면 발송 역할에 신청 조건 검사 권한이 필요하며, 권한은 아직 확인하지 못했다(후속 과제).
-- 공개 수락 경로의 트랜잭션 쓰기는 #85 정책에서 거부된다. 위 "활성화 전제"를 본다.
+- 재시도 한계값(NOTE-1, 코드 미변경): 트랜잭션 재시도(`common.mjs` transact)는 같은 입력을 그대로 다시 보낸다. 그래서 재시도에서도 첫 판정의 만료 한계값(`:limit`)이 그대로 유지된다. 재시도 사이 지연이 한계값을 넘기면 만료된 초대 토큰이 소비될 수 있다. 재시도는 TransactionConflict에서만 일어난다.
+- 재시도 중첩(D475-Dm01, 코드 미변경): 안쪽 트랜잭션 재시도(최대 3회) × 바깥 삭제 루프(최대 3회)로, 삭제 요청 하나가 트랜잭션을 최대 9번 실행할 수 있다. 같은 입력의 반복이며 조건이 맞을 때만 적용된다.
+- 발송 기록 선점(MINOR-C, 코드 미변경): 선점은 신청과 같은 트랜잭션이 아니다. 선점 직전에 삭제가 끼면 발송 기록이 남을 수 있다. 같은 이메일로 다시 신청하면 남은 발송 기록 때문에 새 신청의 초대 발송이 `already_handled`로 막힐 수 있다. 운영자 역할은 발송 기록을 지울 수 없다(DeleteItem 거부). TTL은 즉시 삭제를 보장하지 않으므로, 만료 뒤 자동으로 풀린다고 단정하지 않는다. 영향 확인과 조치는 Owner 결정 전까지 보류한다.
+- 공개 수락 경로의 트랜잭션 쓰기는 #85 정책(DenyTransactionalItemCalls)에서 거부된다. 위 "활성화 전제"를 본다.
+- `W_MAX_SECONDS`: `server/oauth/consent-store.mjs`의 값은 1200이다. 계약(RPL-447 코멘트 11589, 항목 4)과 #472의 값은 1300이다. 이 PR은 OAuth 동의 저장소 상수를 바꾸지 않았다. 베타 범위 밖이고, 해당 파일이 계약 확정 전 임시값으로 표시되어 있다. 맞추는 변경은 해당 PR에서 Owner 확인 후 한다.
 
 ## 활성화 전 확인(이 문서 범위 밖)
 - 삭제 요청이 가입 완료 신청의 Identity 계정을 지우지 않는다. 계정 정책은 기존 Identity 정책을 따른다.

@@ -63,17 +63,19 @@ export function createInviteStore({
     const issued = await table.putAndUpdateIf({
       put: { pk: tokenLookupPk(tokenHash), applicationPk: pk, createdAt: ts },
       pk,
-      condition: "#status = :approved AND attribute_not_exists(#currentTokenHash)",
+      // 읽었던 신청 ID와 정확히 같을 때만 발급한다. 읽은 뒤 삭제되고 같은 이메일로 새 신청이 승인되었어도, 옛 신청의 발급은 새 신청에 적용되지 않는다(D475 MAJOR-1 잔여).
+      condition: "#status = :approved AND #applicationId = :aid AND attribute_not_exists(#currentTokenHash)",
       update: "SET #currentTokenHash = :h, #tokenExpiresAt = :exp, #inviteGen = :gen, #issuedAt = :ts, #updatedAt = :ts",
       names: {
         "#status": "status",
+        "#applicationId": "applicationId",
         "#currentTokenHash": "currentTokenHash",
         "#tokenExpiresAt": "tokenExpiresAt",
         "#inviteGen": "inviteGen",
         "#issuedAt": "issuedAt",
         "#updatedAt": "updatedAt",
       },
-      values: { ":approved": APPLICATION_STATUS.APPROVED, ":h": tokenHash, ":exp": expiresAt, ":gen": 1, ":ts": ts },
+      values: { ":approved": APPLICATION_STATUS.APPROVED, ":aid": app.applicationId, ":h": tokenHash, ":exp": expiresAt, ":gen": 1, ":ts": ts },
     });
     if (issued) return { ok: true, token, expiresAt, inviteGen: 1 };
     const after = await table.get(pk);
