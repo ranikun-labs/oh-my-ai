@@ -67,6 +67,15 @@ export const signupTicketPk = (ticketHash) => `BetaSignupTicket#${ticketHash}`;
 export const sendRecordPk = (email) => `BetaInviteSend#${emailKey(email)}`;
 // 신청 세대 번호 카운터(이메일 기준, 단조 증가). 신청을 삭제해도 지우지 않는다(삭제 뒤 새 세대가 옛 번호보다 커야 한다).
 export const generationSeqPk = (email) => `BetaGenerationSeq#${emailKey(email)}`;
+// 세대 결합 판정(단일 출처, D475 R6-m01): 읽은 신청 세대와 현재 기록의 세대가 같은지 본다. 재조회 판정에 이 함수만 쓴다.
+export const sameGeneration = (item, applicationId) =>
+  typeof applicationId === "string" && applicationId !== "" && item?.applicationId === applicationId;
+// 쓰기 조건에 넣는 세대 조건(같은 판정의 조건식 형태). 조건 문자열에 이어 붙이고 names·values를 합쳐 쓴다.
+export const generationCondition = (applicationId) => ({
+  condition: "#applicationId = :aid",
+  names: { "#applicationId": "applicationId" },
+  values: { ":aid": applicationId },
+});
 // 세대 순서 판정(단일 출처): 기록이 없거나, 기록의 세대가 내 세대보다 작을 때만 쓴다. 같은 세대·더 새 세대의 기록은 덮지 않는다.
 export const GENERATION_CLAIM = Object.freeze({
   condition: "attribute_not_exists(#pk) OR attribute_not_exists(#generation) OR #generation < :generation",
@@ -172,7 +181,8 @@ export function createTable({ client, commands, tableName }) {
   // 트랜잭션 공통 경로. 같은 항목에 걸린 일시적 충돌(TransactionConflict)은 같은 입력으로 최대 3회까지 다시 보낸다.
   // 조건 실패는 아무것도 쓰이지 않은 것이므로 {applied:false}다. 그 밖의 오류는 그대로 던진다.
   const TRANSACT_ATTEMPTS = 3;
-  async function transact(transactItems) {
+  // 호출자가 자기 재시도 예산을 가진 경우 maxAttempts: 1로 한 번만 보낸다(중첩 재시도 금지, Dm01).
+  async function transact(transactItems, { maxAttempts = TRANSACT_ATTEMPTS } = {}) {
     await requireNoRetry();
     if (typeof commands.TransactWriteCommand !== "function") throw new Error("DynamoDB 명령 주입이 없다: TransactWriteCommand");
     for (let attempt = 1; ; attempt += 1) {
@@ -184,7 +194,7 @@ export function createTable({ client, commands, tableName }) {
         if (err?.name === "TransactionCanceledException" && Array.isArray(reasons)) {
           const kind = classifyCancellation(reasons);
           if (kind === "condition") return { applied: false };
-          if (kind === "conflict" && attempt < TRANSACT_ATTEMPTS) continue;
+          if (kind === "conflict" && attempt < maxAttempts) continue;
         }
         throw err;
       }
@@ -200,8 +210,8 @@ export function createTable({ client, commands, tableName }) {
      * 여러 항목을 한 트랜잭션으로 쓴다. 조건 실패는 아무것도 쓰지 않고 {applied:false}를 돌려준다.
      * 그 밖의 취소(처리량)와 오류는 그대로 던진다(적용 여부를 성공이나 실패로 단정하지 않는다).
      */
-    async transactWrite(transactItems) {
-      return transact(transactItems);
+    async transactWrite(transactItems, options) {
+      return transact(transactItems, options);
     },
     /**
      * 연결 항목 Put과 신청 Update를 한 트랜잭션으로 쓴다. 둘 다 쓰이거나 둘 다 쓰이지 않는다.

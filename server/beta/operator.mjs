@@ -13,8 +13,8 @@
 // 가입 티켓 복구: Identity가 not_started인 신청에 새 티켓 1개를 낸다(티켓이 살아 있어도, 쿠키를 잃은 사용자 복구용). 직전 티켓은 즉시 무효다. 초대 토큰은 소비된 상태 그대로다.
 import crypto from "node:crypto";
 import {
-  APPLICATION_STATUS, BetaInputError, SIGNUP_STATE, SIGNUP_TICKET_TTL_SECONDS, applicationPk, createTable,
-  isLive, lookupAccount, lookupSignupState, markSignedUp, nowSeconds, normalizeEmail, signupTicketPk, tokenLookupPk, verifyNoRetryClient,
+  APPLICATION_STATUS, BetaInputError, SIGNUP_STATE, SIGNUP_TICKET_TTL_SECONDS, applicationPk, createTable, generationCondition,
+  isLive, sameGeneration, lookupAccount, lookupSignupState, markSignedUp, nowSeconds, normalizeEmail, signupTicketPk, tokenLookupPk, verifyNoRetryClient,
 } from "./common.mjs";
 import { INVITE_TTL_SECONDS, issueInviteToken } from "./invite-token.mjs";
 
@@ -124,17 +124,20 @@ export function createOperator({
   }
 
   // 확정 쓰기(U → C). 결과: "confirmed" | "not_applied" | "conflict" | "unknown".
-  async function confirmOwnTicket(pk, newHash) {
+  async function confirmOwnTicket(pk, newHash, applicationId) {
+    // 세대 조건은 generationCondition 한 곳에서 만든다(D475 R6-m01).
+    const gen = generationCondition(applicationId);
     const w = await tryWrite(() => table.updateIf({
       pk,
-      condition: "#signupTicketHash = :h AND #signupTicketConfirmed = :unconf AND #signupState = :pending",
+      condition: `#signupTicketHash = :h AND #signupTicketConfirmed = :unconf AND #signupState = :pending AND ${gen.condition}`,
       update: "SET #signupTicketConfirmed = :conf, #updatedAt = :ts",
-      names: { "#signupTicketHash": "signupTicketHash", "#signupTicketConfirmed": "signupTicketConfirmed", "#signupState": "signupState", "#updatedAt": "updatedAt" },
-      values: { ":h": newHash, ":unconf": false, ":conf": true, ":pending": SIGNUP_STATE.PENDING, ":ts": now() },
+      names: { "#signupTicketHash": "signupTicketHash", "#signupTicketConfirmed": "signupTicketConfirmed", "#signupState": "signupState", "#updatedAt": "updatedAt", ...gen.names },
+      values: { ":h": newHash, ":unconf": false, ":conf": true, ":pending": SIGNUP_STATE.PENDING, ":ts": now(), ...gen.values },
     }));
     if (w === true) return "confirmed";
     const r = await readRecord(pk);
     if (!r.ok) return "unknown";
+    if (!sameGeneration(r.item, applicationId)) return "conflict";
     if (r.item?.signupTicketHash !== newHash) return "conflict";
     return r.item.signupTicketConfirmed === true ? "confirmed" : "not_applied";
   }
@@ -248,6 +251,8 @@ export function createOperator({
       // 조건 실패든 예외든 적용 여부를 재조회로 판정한다.
       const r = await readRecord(pk);
       if (!r.ok) return { ok: false, reason: "state_unconfirmed", applied: "unknown" };
+      // 세대 결합(D475 R6): 다른 세대의 완료 상태를 이 요청의 성공으로 세지 않는다.
+      if (!sameGeneration(r.item, app.applicationId)) return { ok: false, reason: "state_unconfirmed" };
       if (r.item?.signupTicketHash !== ticket.tokenHash) {
         if (r.item?.signupState === SIGNUP_STATE.SIGNED_UP) return { ok: true, action: "login", issued: false };
         return { ok: false, reason: "state_unconfirmed" }; // 진 쪽: 이긴 요청의 미확정 세대를 resume하지 않는다
@@ -263,7 +268,7 @@ export function createOperator({
       return rolledBack ?? { ok: false, reason: "identity_unavailable" };
     }
     if (after === "not_started") {
-      const c = await confirmOwnTicket(pk, ticket.tokenHash);
+      const c = await confirmOwnTicket(pk, ticket.tokenHash, app.applicationId);
       if (c === "confirmed") return { ok: true, action: "resume_signup", issued: true, ticket: ticket.token, expiresAt };
       if (c === "not_applied") {
         const rolledBack = await rollbackTicket(pk, app, ticket.tokenHash);
