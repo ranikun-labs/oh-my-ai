@@ -167,3 +167,58 @@ test("(5) 재발송 경쟁: 사전 검사는 상한 전에 통과했지만 쓰�
   assert.equal(appRow(s.fake).currentTokenHash, tokenBefore, "토큰을 바꾸지 않는다");
   assert.equal(tokenRows(s.fake).length, 1, "새 토큰 조회 항목을 남기지 않는다(최초 실패 때 것 1개뿐)");
 });
+
+// R8-m01: 첫 시도가 TransactionConflict로 실패하고, 재시도 직전에 시계가 상한을 넘는 경우.
+// 재시도는 쓰기 시점 조건을 다시 만들지 않으므로 옛 하한으로 커밋될 수 있었다. 수정 뒤에는 상한 경로가 재시도하지 않고 실패로 돌려준다.
+test("(6) 최초 발급 재시도: 첫 시도 충돌 뒤 재시도 직전에 상한이 지나면 커밋하지 않는다", async () => {
+  const s = setup();
+  await s.ready;
+  const cap = appRow(s.fake).decidedAt + RETENTION_SECONDS;
+  s.state.t = cap - 1;
+  s.fake.client.txConflictNext = 1;
+  let txCalls = 0;
+  s.fake.client.hook = async (name) => {
+    if (name !== "TransactWriteCommand") return;
+    txCalls += 1;
+    if (txCalls === 2) s.state.t = cap;
+  };
+  let res;
+  try {
+    res = await s.inviteStore.issueInvite({ email: EMAIL });
+  } catch (err) {
+    res = { threw: err?.name ?? "Error" };
+  } finally {
+    s.fake.client.hook = null;
+  }
+  assert.ok(!(res && res.ok === true), "상한이 지난 뒤에는 발급이 성공으로 나가지 않는다");
+  assert.equal(appRow(s.fake).currentTokenHash, undefined, "상한 뒤 토큰 해시를 쓰지 않는다");
+  assert.equal(tokenRows(s.fake).length, 0, "상한 뒤 토큰 조회 항목을 쓰지 않는다");
+});
+
+test("(7) 재발송 재시도: 첫 시도 충돌 뒤 재시도 직전에 상한이 지나면 재발송하지 않는다", async () => {
+  const s = setup({ senderImpl: async () => { throw new SendRejectedError("주소 거부"); } });
+  const { applicationId } = await s.ready;
+  const cap = appRow(s.fake).decidedAt + RETENTION_SECONDS;
+  await s.sendFlow.sendApprovalInvite({ email: EMAIL });
+  const tokenBefore = appRow(s.fake).currentTokenHash;
+  s.state.t = cap - 1;
+  s.fake.client.txConflictNext = 1;
+  let txCalls = 0;
+  s.fake.client.hook = async (name) => {
+    if (name !== "TransactWriteCommand") return;
+    txCalls += 1;
+    if (txCalls === 2) s.state.t = cap;
+  };
+  let res;
+  try {
+    res = await s.sendFlow.resendFailedInvite({ email: EMAIL, applicationId });
+  } catch (err) {
+    res = { threw: err?.name ?? "Error" };
+  } finally {
+    s.fake.client.hook = null;
+  }
+  assert.ok(!(res && res.status === "sent"), "상한이 지난 뒤에는 재발송이 성공으로 나가지 않는다");
+  assert.equal(s.sender.calls.length, 1, "sender를 다시 부르지 않는다");
+  assert.equal(appRow(s.fake).currentTokenHash, tokenBefore, "상한 뒤 토큰을 바꾸지 않는다");
+  assert.equal(recordOf(s.fake, applicationId).status, "send_failed", "발송 기록은 send_failed 그대로다");
+});
