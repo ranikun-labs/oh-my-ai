@@ -2136,6 +2136,74 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   n++; console.log("ok - RPL-526 (5): oh-my-ai 의 기존 병합 계약(merge commit 거부)은 바뀌지 않는다");
 }
 
+// RPL-526 후속(R2): MAJOR 4건(M-01~M-04)과 양성 검증(m-02). 02a645e 에서는 이 함수들이 없거나 다르게 동작해 FAIL 해야 한다.
+{
+  const PI_REPO = "ranikun-labs/platform-infra";
+  const PI_PR = 12;
+  const MAIN_TIP = "d".repeat(40);
+  const DEV_TIP = "e".repeat(40);
+  const DOCS_SHA = "7".repeat(40);
+  const repoPolicy = join(stateHome, "rpl526r2-review-policy.json");
+  writeFileSync(repoPolicy, readFileSync(resolve(here, "../config/review-policy.json"), "utf8"));
+  const noGuardPolicy = join(stateHome, "rpl526r2-no-guard-policy.json");
+  writeFileSync(noGuardPolicy, JSON.stringify({ version: 2, integration_branches: { default: ["dev"], repos: { [PI_REPO]: ["develop"] } } }));
+  const delta = RR.loadReviewPolicy(DEFAULT_POLICY_PATH).delta;
+  const piPolicy = RR.loadBranchPolicy(repoPolicy, { trust: "file" });
+  // 같은 PR 상세 응답(한 번 조회)에서 만든 사실. 파일 목록 텍스트는 "이름\t이전이름" 줄 형식이다.
+  const mkFacts = ({ headRef = "main", headSha = MAIN_TIP, files = ["docs/guide.md"], mergeable = true, mergeableState = "clean", compareStatus = "diverged", baseRef = "develop", state = "open", baseRepo = PI_REPO, headRepo = PI_REPO, mainTip = MAIN_TIP, afterHeadSha = null } = {}) => {
+    const d = { state, changed_files: files.length, mergeable, mergeable_state: mergeableState, base: { ref: baseRef, sha: DEV_TIP, repo: { full_name: baseRepo } }, head: { ref: headRef, sha: headSha, repo: { full_name: headRepo } } };
+    const after = afterHeadSha ? { ...d, head: { ...d.head, sha: afterHeadSha } } : d;
+    return RR.buildPrMergeFacts({ repo: PI_REPO, pr: PI_PR, detailBefore: d, detailAfter: after, mainTipSha: mainTip, compareStatus, filesText: files.map((f) => `${f}\t`).join("\n") });
+  };
+  const syncOk = (facts) => RR.pureSyncVerdict({ repo: PI_REPO, sha: MAIN_TIP, base: "develop", facts, delta });
+
+  // (M-02) 파일 목록: 이름 수 대조, rename 이전 경로 포함, 빈 목록 거부.
+  assert.deepEqual(RR.parsePrFileRecords("docs/a.md\t\nscripts/new.mjs\tscripts/old.mjs\n", 2), ["docs/a.md", "scripts/new.mjs", "scripts/old.mjs"], "rename 은 이전 경로까지 검사 목록에 든다");
+  assert.equal(RR.parsePrFileRecords("docs/a.md\t\n", 2), null, "받은 개수가 PR changed_files 와 다르면 목록 무결성 실패(null)");
+  assert.equal(RR.parsePrFileRecords("", 0), null, "빈 목록은 확인 불가로 거부(null)");
+  assert.equal(RR.parsePrFileRecords("\t\n", 1), null, "빈 파일 이름은 거부");
+  // pureSyncVerdict 는 빈 파일 목록을 통과시키면 안 된다.
+  const emptyFiles = mkFacts({ files: ["docs/guide.md"] });
+  emptyFiles.files = [];
+  assert.equal(syncOk(emptyFiles).ok, false, "빈 변경 파일 목록은 순수 동기화가 아니다");
+  n++; console.log("ok - RPL-526 R2 (M-02): 파일 목록은 개수 대조·rename 이전 경로·빈 목록을 모두 검사한다");
+
+  // (M-03) 기존 Owner 확인 경로(PROTECTED_PATHS·경계·신뢰 루트)는 동기화 예외에서도 거부한다.
+  for (const f of ["scripts/test-git-rules-contract.mjs", "scripts/fixtures/git-rules-section.snapshot.md", "hooks/session-start.mjs", "config/review-policy.json"]) {
+    assert.equal(syncOk(mkFacts({ files: ["docs/a.md", f] })).ok, false, `동기화 예외에서 Owner 확인 경로 거부: ${f}`);
+  }
+  assert.equal(syncOk(mkFacts({ files: ["docs/a.md"] })).ok, true, "docs 만 바뀐 동기화는 통과");
+  n++; console.log("ok - RPL-526 R2 (M-03): 순수 동기화도 기존 Owner 확인 경로(보호 규칙 파일·신뢰 루트)를 거부한다");
+
+  // (M-04) 같은 PR 상세 응답 하나에서 Base 이름·Base SHA·HEAD를 고정한다. 마지막 재조회에서 HEAD 가 바뀌면 사실을 버린다.
+  assert.equal(mkFacts({ afterHeadSha: "6".repeat(40) }), null, "병합 직전 재조회에서 HEAD 가 바뀌면 사실을 만들지 않는다(null)");
+  assert.equal(mkFacts().headSha, MAIN_TIP, "사실의 HEAD 는 PR 상세 응답 값이다");
+  assert.equal(mkFacts().baseSha, DEV_TIP, "사실의 Base SHA 는 같은 PR 상세 응답 값이다");
+  n++; console.log("ok - RPL-526 R2 (M-04): PR 사실은 한 번의 상세 응답에 고정되고 병합 직전 재조회가 다르면 버린다");
+
+  // (M-01) 경로 허용 목록은 저장소 정책이 있어야 하고, 목록 밖 파일은 Owner 확인 대상이다. 공통 판정 한 곳(verify)이 훅·pr-finish·CLI 에 같이 쓰인다.
+  assert.equal(typeof RR.pathGuardProblem, "function", "경로 판정 함수가 공통 모듈에 있어야 한다");
+  assert.notEqual(RR.pathGuardProblem(PI_REPO, ["environments/prod/iam.tf"], piPolicy), null, "IAM 경로는 Owner 확인 대상");
+  assert.equal(RR.pathGuardProblem(PI_REPO, ["docs/a.md"], piPolicy), null, "docs 는 허용");
+  assert.equal(RR.isIntegrationBase(PI_REPO, "develop", RR.loadBranchPolicy(noGuardPolicy, { trust: "file" })), false, "경로 정책이 없는 develop 등록은 fail-closed 로 통합 브랜치가 아니다");
+  const iamFacts = mkFacts({ files: ["environments/prod/iam.tf"], headRef: "feat-iam", headSha: DOCS_SHA });
+  const iamVerify = RR.verifyReviewReceipt({ repo: PI_REPO, pr: PI_PR, sha: DOCS_SHA, env, root: ROOT, base: "develop", baseSha: DEV_TIP, policyPath: repoPolicy, policyTrust: "file", branchPolicy: piPolicy, prFacts: () => iamFacts });
+  assert.equal(iamVerify.ok, false, "IAM 경로 PR 은 검수 기록이 있어도 거부");
+  assert.match(iamVerify.message, /허용 경로 밖 파일/, "거부 사유는 허용 경로 밖 파일");
+  const noFactsVerify = RR.verifyReviewReceipt({ repo: PI_REPO, pr: PI_PR, sha: DOCS_SHA, env, root: ROOT, base: "develop", baseSha: DEV_TIP, policyPath: repoPolicy, policyTrust: "file", branchPolicy: piPolicy });
+  assert.equal(noFactsVerify.ok, false, "경로 정책 저장소에서 PR 사실을 못 얻으면 fail-closed(pr-finish 와 CLI 의 기본 호출 포함)");
+  n++; console.log("ok - RPL-526 R2 (M-01): 공통 검수 판정이 경로 허용 목록을 강제하고, 사실을 못 얻으면 거부한다");
+
+  // (m-02) 양성 경로: 유효한 검수 기록 + docs 만 바뀐 develop PR 은 실제 허용 판정까지 간다.
+  clearReceipts();
+  writeReviewReceipt(good({ repo: PI_REPO, pr: PI_PR, head_sha: DOCS_SHA, grade: "low", reviewer_model: "claude-opus-4", reviewer_effort: "medium" }), { root: ROOT });
+  const docsFacts = mkFacts({ files: ["docs/a.md"], headRef: "feat-docs", headSha: DOCS_SHA });
+  const docsVerify = RR.verifyReviewReceipt({ repo: PI_REPO, pr: PI_PR, sha: DOCS_SHA, env, root: ROOT, base: "develop", baseSha: DEV_TIP, policyPath: repoPolicy, policyTrust: "file", branchPolicy: piPolicy, prFacts: () => docsFacts });
+  assert.equal(docsVerify.ok, true, `docs 만 바뀐 develop PR 은 유효 검수 기록으로 허용된다(거부 사유: ${docsVerify.message ?? ""})`);
+  n++; console.log("ok - RPL-526 R2 (m-02): 유효한 검수 기록과 허용 경로만 있으면 develop 대상 병합이 허용 판정에 도달한다");
+  clearReceipts();
+}
+
 rmSync(stateHome, { recursive: true, force: true });
 assert.equal(existsSync(stateHome), false);
 console.log(`test-review-receipt: ok (${n} tests)`);
