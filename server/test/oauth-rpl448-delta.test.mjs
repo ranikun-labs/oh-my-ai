@@ -306,3 +306,49 @@ describe("O472-DM01 · ExpressionAttributeNames·Values의 모든 키는 식에�
     assert.deepEqual(violations, []);
   });
 });
+
+// D472-m02: 해제 키는 폐기 실패 → 재시도 표식 → drain 동안 원래 값을 유지한다. 범위 검사는 요청 식별자 검사와 따로 본다.
+describe("D472-m02 · disconnectKey는 폐기 실패·재시도 표식·drain을 거쳐도 원래 값으로 남는다", () => {
+  const T = "delta-m02-token";
+  const ACC = "acct-m02-1";
+  const CLI = "client-m02-1";
+  const D = 1000;
+  const OP = "DisconnectOp#op-m02-1";
+  const scope = { accountId: ACC, clientId: CLI, disconnectedAt: D, disconnectId: "dx-m02-1", disconnectKey: OP };
+  const grantRow = (id) => ({ pk: pkFor("Grant", id), model: "Grant", grantId: id, accountId: ACC, clientId: CLI, consentedAt: D - 100 });
+  const retry = { attempts: 1, sleep: async () => {} };
+  const throttled = (ddb, grantId) => ({
+    send: async (cmd) => {
+      if (cmd.constructor.name === "UpdateCommand" && cmd.input.Key.pk === pkFor("Grant", grantId)) {
+        throw Object.assign(new Error("throttle"), { name: "ThrottlingException" });
+      }
+      return ddb.client.send(cmd);
+    },
+  });
+
+  test("폐기 실패 → 표식의 disconnectKey가 원래 값 → drain 성공 시 같은 범위로 폐기되고 표식이 지워진다", async () => {
+    const ddb = createFakeDynamo({ schemas: { [T]: Object.freeze(["pk"]) } });
+    ddb.rawPut(T, grantRow("g-m2"));
+    const adapter = createDynamoAdapterFactory({ client: throttled(ddb, "g-m2"), commands, tableName: T, now: () => D + 500, retry })("Grant");
+    await assert.rejects(adapter.revokeGrantRecord("g-m2", scope));
+    const marker = ddb.rawGet(T, { pk: revokeRetryPk("g-m2") });
+    assert.ok(marker, "폐기 실패 뒤 재시도 표식이 남는다");
+    assert.equal(marker.disconnectKey, OP, "표식의 해제 키는 원래 값이다");
+    assert.equal(marker.disconnectId, "dx-m02-1", "표식의 해제 식별자는 원래 값이다");
+    await drainRevokeRetries({ client: ddb.client, commands, tableName: T, grantIds: ["g-m2"], now: () => D + 10000, log: () => {}, retry });
+    assert.equal(ddb.rawGet(T, { pk: pkFor("Grant", "g-m2") }).revoked, true, "drain이 같은 범위로 폐기한다");
+    assert.equal(ddb.rawGet(T, { pk: revokeRetryPk("g-m2") }), undefined, "성공하면 표식을 지운다");
+  });
+
+  test("범위 검사 분리: 해제 키가 DisconnectOp# 형식이 아니면 식별자가 맞아도 폐기하지 않고 경보로 센다", async () => {
+    const ddb = createFakeDynamo({ schemas: { [T]: Object.freeze(["pk"]) } });
+    ddb.rawPut(T, grantRow("g-m2b"));
+    ddb.rawPut(T, {
+      pk: revokeRetryPk("g-m2b"), retryGrantId: "g-m2b", attempts: 0, nextAt: 0, createdAt: 1, retryPending: REVOKE_RETRY_PENDING,
+      retryReason: "disconnect", scope: { ...scope, disconnectKey: "Consent#not-a-disconnect-op" },
+    });
+    const s = await drainRevokeRetries({ client: ddb.client, commands, tableName: T, grantIds: ["g-m2b"], now: () => D + 10000, log: () => {}, retry });
+    assert.notEqual(ddb.rawGet(T, { pk: pkFor("Grant", "g-m2b") }).revoked, true, "해제 키 형식이 틀리면 폐기하지 않는다");
+    assert.equal(s.invalidScope, 1, "범위 불일치로 집계한다");
+  });
+});

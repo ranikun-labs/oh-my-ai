@@ -565,5 +565,49 @@ describe("설계 검수 · 인가 트랜잭션 단위 재동의와 닫힘 (실�
     q.set("redirect_uri", "https://evil.example.test/cb");
     const res = await client(handler).call("GET", "/authorize", { query: q.toString() });
     assert.ok(!String(res.location).includes("evil.example.test"), "외부 redirect_uri로 보내지 않는다");
+    assert.notEqual(res.status, 303, "검증되지 않은 redirect_uri는 redirect가 아니라 AS 오류 응답으로 끝난다");
+  });
+});
+
+// 테스트 3의 다른 계정 변형: 같은 파라미터(같은 state·resource)로 두 계정이 요청해도 동의·트랜잭션이 섞이지 않는다.
+describe("설계 검수 · 테스트 3 다른 계정 변형 (실제 provider)", () => {
+  const ACC2 = "acct-consent-2";
+  // 로그인 핸드오프를 계정 지정으로 흉내 낸다(simulateLoginStart는 ACCOUNT 고정이라 쓰지 않는다).
+  async function loginAs(ddb, c, accountId, state, nonce) {
+    const started = await c.call("GET", "/authorize", { query: authQuery(state) });
+    assert.equal(started.status, 303);
+    const uid = uidOf(started.location);
+    ddb.rawPut(INTERACTION, {
+      pk: `LoginInteraction#${uid}`, purpose: "login", clientId: CLIENT_ID,
+      bindSecretHash: storedBindSecretHash(BIND_SECRET), expiresAt: now() + 600,
+    });
+    ddb.rawPut(HANDOFF, {
+      nonceHash: sha256Hex(nonce), accountId, clientId: CLIENT_ID, bindingHash: bindingHash(BIND_SECRET, uid),
+      createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
+    });
+    c.setCookie("__Host-devai_bind", BIND_SECRET);
+    const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${nonce}&uid=${uid}` });
+    assert.equal(login.status, 303, "로그인은 끝났다");
+    const resumed = await c.call("GET", pathOf(login.location));
+    return uidOf(resumed.location);
+  }
+
+  test("같은 state·resource로 두 계정이 요청: 동의가 있는 계정만 code를 받고, 다른 계정의 동의로는 code가 나오지 않는다", async () => {
+    const { handler, consentStore, ddb } = await setup();
+    ddb.rawPut(STATUS, { accountId: ACC2, accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
+    // 계정 2에만 동의가 있다. 계정 1에는 없다.
+    await consentStore.record({ accountId: ACC2, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now() - 60, consentRef: "ref-acc2-only" });
+    const SAME_STATE = "s-d-3acct";
+    const c1 = client(handler);
+    const uid1 = await loginAs(ddb, c1, ACCOUNT, SAME_STATE, "test-only-login-nonce-acct1-0123456789abcdef");
+    const r1 = await finishConsent(c1, uid1);
+    assert.equal(r1.code, null, "계정 1은 자기 동의가 없으니 code가 없다");
+    await sleepSec();
+    const c2 = client(handler);
+    const uid2 = await loginAs(ddb, c2, ACC2, SAME_STATE, "test-only-login-nonce-acct2-0123456789abcdef");
+    const r2 = await finishConsent(c2, uid2);
+    assert.ok(r2.code, "계정 2는 자기 동의로 code를 받는다");
+    assert.equal((await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID }))?.grantIds, undefined, "계정 1의 기록에 Grant가 붙지 않는다");
+    assert.equal((await consentStore.get({ accountId: ACC2, clientId: CLIENT_ID })).grantIds?.size, 1, "계정 2의 기록에만 Grant가 붙는다");
   });
 });

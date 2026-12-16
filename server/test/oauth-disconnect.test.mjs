@@ -618,3 +618,30 @@ describe("O472-02: RevokeRetry 재시도는 직접 폐기와 같은 범위 조�
     assert.equal(ddb.rawGet(TOKEN, { pk: pkFor("Grant", "g-in") }).revoked, true);
   });
 });
+
+// D4: 해제 시작의 303은 요청마다 한 번이고, 같은 소비를 다시 보내도 서비스(폐기)를 또 부르지 않는다. 해제 멱등성 계약은 그대로다.
+describe("D4 · 해제 시작 303은 한 번이고, 같은 소비를 다시 보내도 서비스는 한 번만 호출된다", () => {
+  test("시작 1회 → 303 1회, 소비 1회 → 200, 같은 소비 재전송 → 403이고 서비스 호출은 1회뿐이다", async () => {
+    const f = httpFlow();
+    const start = await f.start({ method: "GET", query: startQuery(), headers: {} });
+    assert.equal(start.statusCode, 303, "시작은 FE 복귀 303을 한 번 준다");
+    const used = new Set();
+    const serviceCalls = [];
+    // 핸드오프는 nonce당 1회만 소비된다(실제 consumer의 계약을 흉내 낸다).
+    const handoff = {
+      consume: async ({ nonce }) => {
+        if (used.has(nonce)) return { ok: false };
+        used.add(nonce);
+        return { ok: true, accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY };
+      },
+    };
+    const svc = { consume: async (a) => { serviceCalls.push(a); return { status: "completed", disconnectId: "dx-d4" }; } };
+    const consume = createDisconnectConsume({ client: f.client, commands: cmds, tableName: TABLE, handoff, service: svc, now: () => NOW });
+    const body = JSON.stringify({ nonce: NONCE, interactionUid: UID });
+    const first = await consume({ method: "POST", body, headers: { cookie: cookieHeader() } });
+    assert.equal(first.statusCode, 200);
+    const again = await consume({ method: "POST", body, headers: { cookie: cookieHeader() } });
+    assert.equal(again.statusCode, 403, "같은 소비 재전송은 거부된다");
+    assert.equal(serviceCalls.length, 1, "폐기 서비스는 한 번만 호출된다");
+  });
+});
