@@ -222,11 +222,20 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
   return { file, ok: check.ok, message: check.ok ? "병합 검증 통과 가능" : `병합 검증 거부 예상: ${check.message}` };
 }
 
+// RPL-366 F-03: 병합 검사(verify)와 검수 전 확인(eligibility)이 같은 PR 정보를 쓰도록 한 곳에서 조회한다.
+// base 이름·base SHA 는 API 값이고, harnessDevSha 는 하네스 저장소 dev 의 API 값이다. 조회에 실패하면 null 이다(호출자가 거부한다).
+export function prPolicyInputs(repo, pr, cwd, env) {
+  return {
+    base: prBaseRef(repo, pr, cwd, env),
+    baseSha: prBaseSha(repo, pr, cwd, env),
+    harnessDevSha: prHarnessDevSha(cwd, env) ?? null,
+  };
+}
+
 // RPL-511: 검수 전 적격성 확인. 기록·쓰기 없이 INTERNAL 가능 여부와 EXTERNAL 인정 여부·사유를 돌려준다.
 export function runEligibility(opts, { env = process.env, policyPath = DEFAULT_POLICY_PATH, cwd = process.cwd() } = {}) {
   // RPL-366 R2: base 이름과 SHA 는 API 값을 쓴다(CLI 입력 base_branch 는 쓰지 않는다). 못 얻으면 거부한다.
-  const apiBase = prBaseRef(opts.repo, opts.pr, cwd, env);
-  const apiBaseSha = prBaseSha(opts.repo, opts.pr, cwd, env);
+  const { base: apiBase, baseSha: apiBaseSha, harnessDevSha: apiHarnessDevSha } = prPolicyInputs(opts.repo, opts.pr, cwd, env);
   // INTERNAL 은 외부 검수와 무관하게 항상 가능하다. 외부 판정을 못 내리면 EXTERNAL 만 불가로 적는다.
   const head = `검수 전 확인(쓰기 없음): PR #${opts.pr} HEAD ${opts.sha.slice(0, 12)} · 등급 ${opts.grade}(${opts.review_kind})`;
   const internalLine = "INTERNAL: 가능(기본 내부 독립 검수)";
@@ -234,7 +243,7 @@ export function runEligibility(opts, { env = process.env, policyPath = DEFAULT_P
     return { ok: false, lines: [head, internalLine, "EXTERNAL: 불가 - PR base 를 GitHub API 에서 확인하지 못했습니다(fail-closed). EXTERNAL 을 골라도 INTERNAL 로 강등됩니다"] };
   }
   // RPL-366 R3 A·B: 병합 검사(verify)와 같은 하네스 스냅샷·같은 dev SHA 확인으로 판정한다.
-  const harnessDevSha = prHarnessDevSha(cwd, env) ?? undefined;
+  const harnessDevSha = apiHarnessDevSha ?? undefined;
   let policy;
   let branchPolicy;
   try {
@@ -259,8 +268,13 @@ export function runEligibility(opts, { env = process.env, policyPath = DEFAULT_P
   return { ok: r.ok, lines };
 }
 
-export function runVerify(opts, { env = process.env, policyPath = DEFAULT_POLICY_PATH } = {}) {
-  return verifyReviewReceipt({ repo: opts.repo, pr: opts.pr, sha: opts.sha, env, policyPath });
+// RPL-366 F-03: 병합 직전 검사와 같은 입력(API base 이름·SHA, 하네스 dev SHA)으로 판정한다. 하나라도 못 얻으면 거부한다(fail-closed).
+export function runVerify(opts, { env = process.env, policyPath = DEFAULT_POLICY_PATH, cwd = process.cwd(), inputs = prPolicyInputs } = {}) {
+  const pi = inputs(opts.repo, opts.pr, cwd, env);
+  if (!pi.base || !pi.baseSha || !pi.harnessDevSha) {
+    return { ok: false, stopped_reason: RECEIPT_REASON.policy, message: "PR base 또는 하네스 dev SHA 를 GitHub API 에서 확인하지 못해 거부합니다(fail-closed)" };
+  }
+  return verifyReviewReceipt({ repo: opts.repo, pr: opts.pr, sha: opts.sha, env, cwd, policyPath, base: pi.base, baseSha: pi.baseSha, harnessDevSha: pi.harnessDevSha });
 }
 
 async function main() {

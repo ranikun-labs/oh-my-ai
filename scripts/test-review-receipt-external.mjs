@@ -7,8 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { DEFAULT_POLICY_PATH, EVIDENCE_PATH, checkReceipt, loadBranchPolicy, loadReviewPolicy, sha256Hex, verifyReviewReceipt, writeReviewReceipt, receiptRoot, buildCheckContext, buildExternalSummary, canonicalSummary } from "./lib/review-receipt.mjs";
-import { loadReviewPolicyTrusted, externalEligibilityForPr, harnessSnapshot, RECEIPT_REASON } from "./lib/review-receipt.mjs";
-import { parseCliArgs, runRecord } from "./review-receipt.mjs";
+import { loadReviewPolicyTrusted, externalEligibilityForPr, harnessSnapshot, changedPathsBetween, readHarnessFileAt, RECEIPT_REASON } from "./lib/review-receipt.mjs";
+import { parseCliArgs, runRecord, runVerify } from "./review-receipt.mjs";
 import { evaluateMergeReceiptGuard } from "./lib/review-receipt-merge-guard.mjs";
 
 const policy = loadReviewPolicy(DEFAULT_POLICY_PATH);
@@ -559,6 +559,46 @@ t("RPL-366-16 (M-02). 신뢰 ref 가 없거나 파일을 읽지 못하면 거부
   assert.throws(() => loadReviewPolicyTrusted(path.join(noFile.dir, "config", "review-policy.json")), (e) => e.reason === RECEIPT_REASON.policy);
   // 진단 경로는 작업 트리 파일을 명시할 때만 읽는다.
   assert.equal(loadReviewPolicyTrusted(DEFAULT_POLICY_PATH, { trust: "file" }).version, 2);
+});
+
+t("RPL-366-19 (F-01). git replace 로 치환된 커밋·blob 이 있어도 변경 파일과 정책 내용은 ref 가 가리키는 실제 내용을 따른다", () => {
+  const rr = path.join(tmp, "replace-repo");
+  fs.mkdirSync(rr, { recursive: true });
+  const rg = (...a) => execFileSync("git", ["-C", rr, "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const put = (rel, text) => { fs.mkdirSync(path.dirname(path.join(rr, rel)), { recursive: true }); fs.writeFileSync(path.join(rr, rel), text); };
+  rg("init", "-q", "-b", "dev");
+  put("config/review-policy.json", "{\"orig\":true}\n");
+  put("docs/a.md", "a\n");
+  rg("add", "-A"); rg("commit", "-q", "-m", "base");
+  const B = rg("rev-parse", "HEAD");
+  put("src/x.js", "x\n");
+  rg("add", "-A"); rg("commit", "-q", "-m", "head");
+  const H = rg("rev-parse", "HEAD");
+  // 치환용 커밋: 같은 부모(B)에서 경계 파일(scripts/ci)만 바꾼다.
+  rg("checkout", "-q", "--detach", B);
+  put("scripts/ci/x.mjs", "// decoy\n");
+  rg("add", "-A"); rg("commit", "-q", "-m", "decoy");
+  const D = rg("rev-parse", "HEAD");
+  rg("checkout", "-q", "--detach", H);
+  rg("replace", H, D);
+  // 정책 blob 도 다른 내용으로 치환한다.
+  const decoyFile = path.join(tmp, "replace-decoy.json");
+  fs.writeFileSync(decoyFile, "{\"decoy\":true}\n");
+  const decoyBlob = rg("hash-object", "-w", decoyFile);
+  const P = rg("rev-parse", `${H}:config/review-policy.json`);
+  rg("replace", P, decoyBlob);
+  assert.deepEqual(changedPathsBetween(rr, B, H), ["src/x.js"], "치환된 커밋이 아니라 ref 의 실제 변경 파일을 봐야 한다");
+  assert.equal(readHarnessFileAt({ top: rr, rel: "config/review-policy.json", sha: H }), "{\"orig\":true}\n", "치환된 blob 이 아니라 실제 정책 내용을 읽어야 한다");
+});
+
+t("RPL-366-20 (F-03). CLI verify 는 API base 이름·SHA·하네스 dev SHA 를 확인하지 못하면 거부한다(fail-closed)", () => {
+  const opts = { repo: GREPO, pr: 600, sha: SHA };
+  const missing = runVerify(opts, { env, inputs: () => ({ base: "dev", baseSha: GR0, harnessDevSha: null }) });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.stopped_reason, RECEIPT_REASON.policy);
+  const noBase = runVerify(opts, { env, inputs: () => ({ base: null, baseSha: null, harnessDevSha: GR0 }) });
+  assert.equal(noBase.ok, false);
+  assert.equal(noBase.stopped_reason, RECEIPT_REASON.policy);
 });
 
 fs.rmSync(tmp, { recursive: true, force: true });
