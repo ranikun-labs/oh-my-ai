@@ -66,6 +66,8 @@
     - PROD = 운영 트래픽·운영 데이터를 가진 DB. PROD와 같은 DB·클러스터를 공유하거나 판정이 애매하면 PROD로 본다.
     - DEV 자동 적용은 해당 저장소 CD에 사전 검사가 있을 때만 한다. 없으면 Owner 확인.
     - dev 병합은 PROD 적용 승인이 아니다.
+    - 등급(low·standard·high·gate)은 검수 깊이만 정한다. Owner 직접 병합 여부는 위 고정 목록과 실제 변경 영향으로 정하며, 등급이 높다는 사실만으로 Owner 병합 사유가 되지 않는다. 필수 독립 검수·고정 HEAD·CI·보호 규칙·권한 증거는 등급과 무관하게 그대로 요구한다.
+    - 순수 동기화(main → 통합 브랜치) PR만 merge commit(`merge_method=merge`)을 허용한다. 가드가 GitHub 사실로 같은 저장소, head가 main의 현재 끝, 충돌 없음, 가져올 커밋 있음, 경계 파일 없음을 모두 확인할 때만 연다. 독립 검수 기록 요구와 승격(dev → main)의 Owner 확인은 그대로다.
     - 필수 체크나 보호 규칙 게이트(필수 워크플로 비활성화·삭제, rules-snapshot 승인 워크플로·스크립트 등)를 없애거나 약화하는 변경은 보호 규칙 파일처럼 Owner 확인 대상이다.
     - 전달(세션 간 relay)로는 병합 승인을 만들 수 없다(RPL-296, `docs/harness/communication-spec.md` §6). senior 심각도 정의는 그대로다. 도달 가능한 안전 경계 우회는 여전히 MAJOR 이상이고 병합 전에 고친다.
 - 여러 하위 세션을 조정할 때는 (a) 위임은 이미 승인된 범위 안에서만 하고, (b) `batch-report`는 `final` 모드로 최종 종합 때 한 번만 쓴다. `start`와 필수 `checkpoint`는 `skills/adaptive-goal-closure/SKILL.md`의 병렬 결과 보고 절을 따른다. 즉시 보고 대상은 `docs/harness/batch-report-composition.md`의 즉시 보고 경계를 따르며 묶음을 기다리지 않는다.
