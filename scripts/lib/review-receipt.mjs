@@ -380,7 +380,12 @@ export function buildPrMergeFacts({ detailBefore, detailAfter, mainTipSha, compa
   const a = detailBefore;
   const b = detailAfter;
   if (!a || !b) return null;
-  const same = a.state === b.state && a.base?.ref === b.base?.ref && a.base?.sha === b.base?.sha && a.head?.ref === b.head?.ref && a.head?.sha === b.head?.sha;
+  // RPL-526 R3(#482 M-04): 파일 목록 조회 전후로 PR 상태가 바뀌었으면(Base·HEAD·상태·병합 가능성·변경 파일 수) 사실을 버린다.
+  const same = a.state === b.state
+    && a.base?.ref === b.base?.ref && a.base?.sha === b.base?.sha
+    && a.head?.ref === b.head?.ref && a.head?.sha === b.head?.sha
+    && a.mergeable === b.mergeable && a.mergeable_state === b.mergeable_state
+    && a.changed_files === b.changed_files;
   if (!same) return null;
   const files = parsePrFileRecords(filesText, a.changed_files);
   if (!files) return null;
@@ -1343,6 +1348,8 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
     if (!facts) return { ok: false, stopped_reason: RECEIPT_REASON.invalid, message: "PR 사실을 GitHub 에서 확인하지 못해 거부합니다(fail-closed)" };
     if (facts.headSha !== sha) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR HEAD 가 검사 대상 SHA 와 다릅니다" };
     if (typeof baseRef === "string" && facts.baseRef !== baseRef) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR base 이름이 검사 대상과 다릅니다" };
+    // RPL-526 R3(#482 M-04): 호출자가 넘긴 Base SHA 와 PR 사실의 Base SHA 가 같아야 한다. 경로마다(훅·pr-finish·CLI) 같은 계약이다.
+    if (typeof baseSha !== "string" || facts.baseSha !== baseSha) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR Base SHA 가 검사 대상 Base SHA 와 다르거나 확인되지 않았습니다" };
     const problem = pathGuardProblem(repo, facts.files, bp);
     if (problem) return { ok: false, stopped_reason: RECEIPT_REASON.rejected, message: problem };
   }
