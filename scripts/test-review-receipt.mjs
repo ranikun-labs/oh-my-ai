@@ -2204,6 +2204,66 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   clearReceipts();
 }
 
+// RPL-526 R3(#482 M-04·m-02): 항목별 개별 관측. check 로 감싸 한 번 실행에서 각 항목이 ok/FAIL 을 따로 남기고, 끝에서 실패를 던진다.
+{
+  const PI_REPO = "ranikun-labs/platform-infra";
+  const PI_PR = 12;
+  const MAIN_TIP = "d".repeat(40);
+  const DEV_TIP = "e".repeat(40);
+  const DOCS_SHA = "7".repeat(40);
+  const repoPolicy = join(stateHome, "rpl526r3-review-policy.json");
+  writeFileSync(repoPolicy, readFileSync(resolve(here, "../config/review-policy.json"), "utf8"));
+  const delta = RR.loadReviewPolicy(DEFAULT_POLICY_PATH).delta;
+  const piPolicy = RR.loadBranchPolicy(repoPolicy, { trust: "file" });
+  const failures = [];
+  const check = (name, fn) => {
+    try {
+      fn();
+      console.log(`ok - ${name}`);
+    } catch (e) {
+      failures.push(name);
+      console.log(`FAIL - ${name}: ${String(e.message).split("\n")[0]}`);
+    }
+  };
+  const docsDetail = (o = {}) => ({
+    state: "open", changed_files: 1, mergeable: true, mergeable_state: "clean",
+    base: { ref: "develop", sha: DEV_TIP, repo: { full_name: PI_REPO } },
+    head: { ref: "feat-docs", sha: DOCS_SHA, repo: { full_name: PI_REPO } }, ...o,
+  });
+  const docsFacts = (o = {}) => RR.buildPrMergeFacts({ detailBefore: docsDetail(o), detailAfter: docsDetail(o), mainTipSha: MAIN_TIP, compareStatus: "ahead", filesText: "docs/a.md\t\n" });
+  const verifyWith = (baseSha, facts) => RR.verifyReviewReceipt({ repo: PI_REPO, pr: PI_PR, sha: DOCS_SHA, env, root: ROOT, base: "develop", baseSha, policyPath: repoPolicy, policyTrust: "file", branchPolicy: piPolicy, prFacts: () => facts });
+
+  check("M-04: 공통 판정은 호출자 Base SHA 와 PR 사실의 Base SHA 가 다르면 거부한다(반례: A vs B)", () => {
+    const r = verifyWith("1".repeat(40), docsFacts());
+    assert.equal(r.ok, false, "Base SHA 불일치는 거부");
+    assert.match(r.message, /Base SHA/, "거부 사유는 Base SHA 불일치");
+  });
+  check("M-04: 같은 Base SHA 면 Base 대조는 통과하고 다음 단계(검수 기록)로 간다", () => {
+    const r = verifyWith(DEV_TIP, docsFacts());
+    assert.equal(r.ok, false, "검수 기록이 없으므로 거부");
+    assert.match(r.message, /검수 기록이 없습니다/, "Base 가 같으면 검수 기록 단계까지 간다");
+  });
+  check("M-04: 파일 조회 전후 mergeable 이 바뀌면 PR 사실을 버린다(반례)", () => {
+    const r = RR.buildPrMergeFacts({ detailBefore: docsDetail(), detailAfter: docsDetail({ mergeable: false, mergeable_state: "dirty" }), mainTipSha: MAIN_TIP, compareStatus: "ahead", filesText: "docs/a.md\t\n" });
+    assert.equal(r, null, "조회 전후 mergeable 변경은 사실로 쓰지 않는다");
+  });
+  check("M-04: 파일 조회 전후 changed_files 가 바뀌면 PR 사실을 버린다(반례)", () => {
+    const r = RR.buildPrMergeFacts({ detailBefore: docsDetail(), detailAfter: docsDetail({ changed_files: 2 }), mainTipSha: MAIN_TIP, compareStatus: "ahead", filesText: "docs/a.md\t\n" });
+    assert.equal(r, null, "조회 전후 changed_files 변경은 사실로 쓰지 않는다");
+  });
+  check("m-02: 순수 동기화 판정 + 유효 검수 기록 + merge 방식이 가드에서 허용된다", () => {
+    writeReviewReceipt(good({ repo: PI_REPO, pr: PI_PR, head_sha: MAIN_TIP, grade: "low", reviewer_model: "claude-opus-4", reviewer_effort: "medium" }), { root: ROOT });
+    const syncDet = { state: "open", changed_files: 1, mergeable: true, mergeable_state: "clean", base: { ref: "develop", sha: DEV_TIP, repo: { full_name: PI_REPO } }, head: { ref: "main", sha: MAIN_TIP, repo: { full_name: PI_REPO } } };
+    const facts = RR.buildPrMergeFacts({ detailBefore: syncDet, detailAfter: syncDet, mainTipSha: MAIN_TIP, compareStatus: "diverged", filesText: "docs/guide.md\t\n" });
+    const out = evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command: `gh api -X PUT repos/${PI_REPO}/pulls/${PI_PR}/merge -f merge_method=merge -f sha=${MAIN_TIP}` }, cwd: "/tmp" }, env, { policyPath: repoPolicy, policyTrust: "file", delta, resolveBase: () => "develop", resolveBaseSha: () => DEV_TIP, prFacts: () => facts });
+    assert.equal(out, null, `순수 동기화 양성 경로는 거부하지 않는다(거부 사유: ${out?.hookSpecificOutput?.permissionDecisionReason ?? ""})`);
+    clearReceipts();
+  });
+
+  if (failures.length > 0) throw new Error(`RPL-526 R3 실패 ${failures.length}건: ${failures.join(" | ")}`);
+  n++; console.log("ok - RPL-526 R3: 항목별 개별 관측 블록 완료");
+}
+
 rmSync(stateHome, { recursive: true, force: true });
 assert.equal(existsSync(stateHome), false);
 console.log(`test-review-receipt: ok (${n} tests)`);
