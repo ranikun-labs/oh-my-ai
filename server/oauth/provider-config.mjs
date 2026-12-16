@@ -108,7 +108,8 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
         // 트랜잭션 식별자는 서버가 만든 interaction cid다(D6). 로그인·재개에서 그대로 운반된다.
         const transactionId = interaction?.cid;
         if (authStartRecorder && ctx?.oidc?.route !== "resume" && typeof transactionId === "string") {
-          await authStartRecorder({ transactionId, startedAt: now(), expiresIn: CONSENT_INTERACTION_SECONDS });
+          // clientId는 에폭 앵커를 읽는 데 쓴다(R6). 없으면 시작 기록은 만들어지지 않는다(저장소 호출이 던진다).
+          await authStartRecorder({ transactionId, clientId: interaction?.params?.client_id, startedAt: now(), expiresIn: CONSENT_INTERACTION_SECONDS });
         }
         return `${interactionBase ?? "/interaction"}/${interaction.uid}`;
       },

@@ -24,7 +24,47 @@
 //   - dynamo-adapter에서는 TTL 정리 여유로 쓴다. 판정에는 쓰지 않는다.
 //   - 이 파일에서는 해제 마커를 시계 오차만큼 뒤로 미는 데 쓴다(판정 경계에 영향). 값을 바꾸면 판정 경계도 바뀐다.
 //   같은 값을 가져오는 이유는 같은 '시계 오차' 개념이기 때문이다. dynamo-adapter 파일은 고치지 않는다.
+import { randomBytes } from "node:crypto";
 import { DEFAULT_CLOCK_SKEW_SECONDS, StorageUnavailableError } from "./dynamo-adapter.mjs";
+
+// R6: 클라이언트 에폭. 그 클라이언트의 동의 기록·해제가 바뀔 때마다 1씩 늘린다. 키는 클라이언트 단위다(계정 식별자를 넣지 않는다).
+export const CLIENT_EPOCH_PREFIX = "ClientEpoch#";
+export function clientEpochKey(clientId) {
+  return `${CLIENT_EPOCH_PREFIX}${clientId}`;
+}
+// R6: 동의 기록 버전 토큰. 쓰기마다 새로 만든 난수다. 고정·발급 비교는 같음만 본다(단조 카운터는 쓰지 않는다).
+export function newConsentVersion() {
+  return randomBytes(16).toString("base64url");
+}
+// 동의 식별 조건(R6): 기록의 식별값·버전이 같고, 해제 마커가 없거나 기록보다 앞선다. 고정과 발급이 같은 식을 쓴다.
+const CONSENT_IDENTITY_CONDITION = "#cr = :cr AND #ca = :ca AND #vt = :vt AND attribute_exists(#ca) AND (attribute_not_exists(#dc) OR #dc < #ca)";
+const CONSENT_IDENTITY_NAMES = { "#cr": "consentRef", "#ca": "consentedAt", "#vt": "consentVersion", "#dc": "disconnectedAt" };
+// 에폭 읽기(ConsistentRead). 항목이 없으면 0이다.
+async function readClientEpochAt(client, commands, tableName, clientId) {
+  const out = await client.send(new commands.GetCommand({ TableName: tableName, Key: { pk: clientEpochKey(clientId) }, ConsistentRead: true }));
+  const e = out?.Item?.epoch;
+  return typeof e === "number" && Number.isFinite(e) ? e : 0;
+}
+// 에폭 올리기: 읽고 같은 값일 때만 다음 값을 쓴다. 충돌하면 다시 읽어 재시도한다(3회). 실패하면 던진다(fail-closed).
+async function bumpClientEpoch(client, commands, tableName, clientId) {
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const cur = await readClientEpochAt(client, commands, tableName, clientId);
+    try {
+      await client.send(new commands.UpdateCommand({
+        TableName: tableName,
+        Key: { pk: clientEpochKey(clientId) },
+        UpdateExpression: "SET #e = :next",
+        ConditionExpression: cur === 0 ? "attribute_not_exists(#e)" : "#e = :cur",
+        ExpressionAttributeNames: { "#e": "epoch" },
+        ExpressionAttributeValues: cur === 0 ? { ":next": 1 } : { ":next": cur + 1, ":cur": cur },
+      }));
+      return cur + 1;
+    } catch (err) {
+      if (err?.name !== "ConditionalCheckFailedException") throw new StorageUnavailableError(err);
+    }
+  }
+  throw new StorageUnavailableError(new Error("클라이언트 에폭 경합이 계속된다"));
+}
 
 export const CONSENT_REUSE_WINDOW_SECONDS = 8 * 60 * 60; // R: 재사용 상한
 export const CONSENT_NINETY_DAYS_SECONDS = 90 * 24 * 60 * 60; // 절대 90일 보관 기간
@@ -318,14 +358,21 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
       }
       // 확인한 마커 값이 쓰기 시점까지 그대로여야 한다. 확인 뒤 새 해제 마커가 생기면 조건 실패로 거부한다(경쟁 fail-closed).
       const dcCondition = seenDc === undefined ? "attribute_not_exists(#dc)" : "#dc = :seenDc";
+      // R6: 쓰기 전에 클라이언트 에폭을 올린다. 고정(pin)은 시작 때의 에폭과 같을 때만 성공하므로, 이 순서면 변경 뒤의 고정은 실패한다.
+      try {
+        await bumpClientEpoch(client, commands, tableName, clientId);
+      } catch {
+        return { written: false, reason: "epoch_failed" };
+      }
+      const vt = newConsentVersion();
       try {
         await client.send(new commands.UpdateCommand({
           TableName: tableName,
           Key: { pk },
-          UpdateExpression: "SET #ca = :new, #ttl = :ttl, #aid = :acc, #cid = :cli, #res = :res, #scp = :scp, #cr = :ref, #bt = :true",
+          UpdateExpression: "SET #ca = :new, #ttl = :ttl, #aid = :acc, #cid = :cli, #res = :res, #scp = :scp, #cr = :ref, #bt = :true, #vt = :vt",
           ConditionExpression: `(attribute_not_exists(#ca) OR #ca < :new) AND (attribute_not_exists(#dc) OR #dc < :new) AND ${dcCondition}`,
-          ExpressionAttributeNames: { "#ca": "consentedAt", "#ttl": "ttl", "#aid": "accountId", "#cid": "clientId", "#res": "resource", "#scp": "scope", "#dc": "disconnectedAt", "#cr": "consentRef", "#bt": "backlinkTracked" },
-          ExpressionAttributeValues: { ":new": consentedAt, ":ttl": consentTtl(consentedAt), ":acc": accountId, ":cli": clientId, ":res": resource, ":scp": scope, ":ref": consentRef, ":true": true, ...(seenDc === undefined ? {} : { ":seenDc": seenDc }) },
+          ExpressionAttributeNames: { "#ca": "consentedAt", "#ttl": "ttl", "#aid": "accountId", "#cid": "clientId", "#res": "resource", "#scp": "scope", "#dc": "disconnectedAt", "#cr": "consentRef", "#bt": "backlinkTracked", "#vt": "consentVersion" },
+          ExpressionAttributeValues: { ":new": consentedAt, ":ttl": consentTtl(consentedAt), ":acc": accountId, ":cli": clientId, ":res": resource, ":scp": scope, ":ref": consentRef, ":true": true, ":vt": vt, ...(seenDc === undefined ? {} : { ":seenDc": seenDc }) },
         }));
         return { written: true, idempotent: false };
       } catch (err) {
@@ -378,7 +425,19 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
         h2: { set: "SET #dc = :d, #did = :id, #ttl = :floor", cond: `${M} AND attribute_exists(#ttl) AND #ttl < :floor`, names: ["#dc", "#did", "#ttl"], values: { ":d": marker, ":floor": floor, ":id": disconnectId } },
         h3: { set: "SET #dc = :d, #did = :id, #ttl = :tomb, #bt = :false", cond: `${M} AND attribute_not_exists(#ttl)`, names: ["#dc", "#did", "#ttl", "#bt"], values: { ":d": marker, ":tomb": tomb, ":id": disconnectId, ":false": false } },
       };
-      const ALL_DISCONNECT_NAMES = { "#dc": "disconnectedAt", "#did": "disconnectId", "#ttl": "ttl", "#bt": "backlinkTracked" };
+      const ALL_DISCONNECT_NAMES = { "#dc": "disconnectedAt", "#did": "disconnectId", "#ttl": "ttl", "#bt": "backlinkTracked", "#vt": "consentVersion" };
+      // R6: 해제도 동의 버전 토큰을 바꾼다(고정된 버전과 달라져 발급이 실패하게 한다). 에폭은 쓰기 전에 올린다.
+      const vt = newConsentVersion();
+      for (const p of Object.values(plans)) {
+        p.set = `${p.set}, #vt = :vt`;
+        p.names = [...p.names, "#vt"];
+        p.values = { ...p.values, ":vt": vt };
+      }
+      try {
+        await bumpClientEpoch(client, commands, tableName, clientId);
+      } catch {
+        return { markerOk: false, markerWritten: false, reason: "epoch_failed" };
+      }
       let branch = "h1";
       for (let attempt = 1; attempt <= 3; attempt += 1) {
         const plan = plans[branch];
@@ -415,8 +474,11 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
      * 새 요청은 새 cid를 받으므로 옛 기록을 대체하지 않는다.
      * @returns {Promise<{recorded: boolean}>}
      */
-    async markAuthorizationStart({ transactionId, startedAt, expiresIn }) {
+    async markAuthorizationStart({ transactionId, clientId, startedAt, expiresIn }) {
       const pk = authTxKey(transactionId);
+      if (typeof clientId !== "string" || clientId === "") throw new Error("인가 시작 기록에는 클라이언트 식별자가 필요하다");
+      // R6 앵커: 시작 시점의 클라이언트 에폭을 묶는다. 이후 그 클라이언트의 동의·해제 변경이 있으면 고정이 실패한다(시간 비교를 쓰지 않는다).
+      const epochAtStart = await readClientEpochAt(client, commands, tableName, clientId);
       if (!isNumber(startedAt)) throw new Error("인가 시작 시각은 숫자여야 한다");
       if (!isNumber(expiresIn) || expiresIn <= 0) throw new Error("인가 시작 기록에는 양의 만료 시간이 필요하다");
       try {
@@ -424,10 +486,10 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
           TableName: tableName,
           Key: { pk },
           // expiresAt은 논리 만료(조건식에서 검사)다. ttl은 물리 삭제를 돕는 보조 장치일 뿐이다(R5-M02).
-          UpdateExpression: "SET #st = :st, #ttl = :ttl, #ex = :ex",
+          UpdateExpression: "SET #st = :st, #ttl = :ttl, #ex = :ex, #ea = :ea",
           ConditionExpression: "attribute_not_exists(#pk)",
-          ExpressionAttributeNames: { "#pk": "pk", "#st": "startedAt", "#ttl": "ttl", "#ex": "expiresAt" },
-          ExpressionAttributeValues: { ":st": startedAt, ":ttl": startedAt + expiresIn, ":ex": startedAt + expiresIn },
+          ExpressionAttributeNames: { "#pk": "pk", "#st": "startedAt", "#ttl": "ttl", "#ex": "expiresAt", "#ea": "epochAtStart" },
+          ExpressionAttributeValues: { ":st": startedAt, ":ttl": startedAt + expiresIn, ":ex": startedAt + expiresIn, ":ea": epochAtStart },
         }));
       } catch (err) {
         if (err?.name === "ConditionalCheckFailedException") return { recorded: false };
@@ -441,9 +503,12 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
       const item = await readItem(authTxKey(transactionId));
       if (!item || !isNumber(item.startedAt)) return undefined;
       // expiresAt이 없는 옛 기록은 0으로 본다(만료 취급, fail-closed).
-      const bound = typeof item.boundRef === "string" && isNumber(item.boundAt) ? { consentRef: item.boundRef, consentedAt: item.boundAt } : undefined;
+      const bound = typeof item.boundRef === "string" && isNumber(item.boundAt) && typeof item.boundVersion === "string"
+        ? { consentRef: item.boundRef, consentedAt: item.boundAt, version: item.boundVersion }
+        : undefined;
       return {
         startedAt: item.startedAt,
+        epochAtStart: isNumber(item.epochAtStart) ? item.epochAtStart : undefined,
         expiresAt: isNumber(item.expiresAt) ? item.expiresAt : 0,
         closedAt: isNumber(item.closedAt) ? item.closedAt : undefined,
         issuedAt: isNumber(item.issuedAt) ? item.issuedAt : undefined,
@@ -456,20 +521,31 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
      * 인가 시작 시점에는 계정을 모르므로, 계정이 확정되는 첫 판정에서 고정한다. 조건: 열려 있고 만료 전이고 아직 고정 전.
      * @returns {Promise<{pinned: boolean}>}
      */
-    async pinAuthorizationBinding({ transactionId, consentRef, consentedAt, at }) {
+    async pinAuthorizationBinding({ transactionId, accountId, clientId, consentRef, consentedAt, version, epochAtStart, at }) {
       if (typeof consentRef !== "string" || consentRef === "") throw new Error("고정할 동의 식별값이 없다");
       if (!isNumber(consentedAt) || !isNumber(at)) throw new Error("고정 시각은 숫자여야 한다");
+      if (typeof version !== "string" || version === "") throw new Error("고정할 동의 버전이 없다");
+      if (!isNumber(epochAtStart)) throw new Error("고정에는 시작 에폭이 필요하다");
       try {
-        await client.send(new commands.UpdateCommand({
-          TableName: tableName,
-          Key: { pk: authTxKey(transactionId) },
-          UpdateExpression: "SET #br = :r, #ba = :a",
-          ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#cl) AND attribute_not_exists(#is) AND attribute_not_exists(#br) AND #ex > :at",
-          ExpressionAttributeNames: { "#pk": "pk", "#cl": "closedAt", "#is": "issuedAt", "#br": "boundRef", "#ba": "boundAt", "#ex": "expiresAt" },
-          ExpressionAttributeValues: { ":r": consentRef, ":a": consentedAt, ":at": at },
+        // 한 트랜잭션에서 (1) 에폭이 시작 때와 같고 (2) 동의 기록이 이 식별값·버전이며 (3) 트랜잭션이 미고정·열림·미발급·미만료일 때만 고정한다.
+        // 세 조건 중 하나라도 실패하면 아무것도 쓰지 않는다. 호출자 검사에 기대지 않는다(R6).
+        const epochCond = epochAtStart === 0 ? "(attribute_not_exists(#ep) OR #ep = :ea)" : "#ep = :ea";
+        await client.send(new commands.TransactWriteCommand({
+          TransactItems: [
+            { ConditionCheck: { TableName: tableName, Key: { pk: clientEpochKey(clientId) }, ConditionExpression: epochCond, ExpressionAttributeNames: { "#ep": "epoch" }, ExpressionAttributeValues: { ":ea": epochAtStart } } },
+            { ConditionCheck: { TableName: tableName, Key: { pk: consentKey(accountId, clientId) }, ConditionExpression: CONSENT_IDENTITY_CONDITION, ExpressionAttributeNames: CONSENT_IDENTITY_NAMES, ExpressionAttributeValues: { ":cr": consentRef, ":ca": consentedAt, ":vt": version } } },
+            { Update: {
+              TableName: tableName,
+              Key: { pk: authTxKey(transactionId) },
+              UpdateExpression: "SET #br = :r, #ba = :a, #bv = :vt",
+              ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#cl) AND attribute_not_exists(#is) AND attribute_not_exists(#br) AND #ex > :at",
+              ExpressionAttributeNames: { "#pk": "pk", "#cl": "closedAt", "#is": "issuedAt", "#br": "boundRef", "#ba": "boundAt", "#bv": "boundVersion", "#ex": "expiresAt" },
+              ExpressionAttributeValues: { ":r": consentRef, ":a": consentedAt, ":vt": version, ":at": at },
+            } },
+          ],
         }));
       } catch (err) {
-        if (err?.name === "ConditionalCheckFailedException") return { pinned: false };
+        if (err?.name === "TransactionCanceledException" || err?.name === "ConditionalCheckFailedException") return { pinned: false };
         throw new StorageUnavailableError(err);
       }
       return { pinned: true };
@@ -505,21 +581,27 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
      * 닫히지 않았고 아직 발급되지 않은 트랜잭션에서만 성공한다. 닫기와 같은 항목의 조건이라 둘 중 하나만 이긴다.
      * @returns {Promise<{issued: boolean}>}
      */
-    async claimAuthorizationIssue({ transactionId, at, bound }) {
+    async claimAuthorizationIssue({ transactionId, accountId, clientId, at, bound }) {
       if (!isNumber(at)) throw new Error("발급 시각은 숫자여야 한다");
-      if (!bound || typeof bound.consentRef !== "string" || !isNumber(bound.consentedAt)) throw new Error("발급에는 고정된 동의 식별값이 필요하다");
+      if (!bound || typeof bound.consentRef !== "string" || !isNumber(bound.consentedAt) || typeof bound.version !== "string") throw new Error("발급에는 고정된 동의 식별값과 버전이 필요하다");
       try {
-        // 고정된 식별값(consentRef·consentedAt)과 만료 전·열림·미발급을 이 한 번의 조건부 쓰기에서 확인한다(R5-M01, R5-M02).
-        await client.send(new commands.UpdateCommand({
-          TableName: tableName,
-          Key: { pk: authTxKey(transactionId) },
-          UpdateExpression: "SET #is = :at",
-          ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#cl) AND attribute_not_exists(#is) AND #br = :r AND #ba = :a AND #ex > :at",
-          ExpressionAttributeNames: { "#pk": "pk", "#cl": "closedAt", "#is": "issuedAt", "#br": "boundRef", "#ba": "boundAt", "#ex": "expiresAt" },
-          ExpressionAttributeValues: { ":at": at, ":r": bound.consentRef, ":a": bound.consentedAt },
+        // 예약(issuedAt 쓰기)과 기록 확인을 한 트랜잭션에서 한다. 동의 기록이 고정된 버전과 다르거나 해제됐으면 예약하지 않는다(R6).
+        // 여기서 쓰는 issuedAt은 "발급 예약"이다. 실제 Grant 저장이 성공해야 발급이 확정된다(호출자 주석 참조).
+        await client.send(new commands.TransactWriteCommand({
+          TransactItems: [
+            { ConditionCheck: { TableName: tableName, Key: { pk: consentKey(accountId, clientId) }, ConditionExpression: CONSENT_IDENTITY_CONDITION, ExpressionAttributeNames: CONSENT_IDENTITY_NAMES, ExpressionAttributeValues: { ":cr": bound.consentRef, ":ca": bound.consentedAt, ":vt": bound.version } } },
+            { Update: {
+              TableName: tableName,
+              Key: { pk: authTxKey(transactionId) },
+              UpdateExpression: "SET #is = :at",
+              ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#cl) AND attribute_not_exists(#is) AND #br = :r AND #ba = :a AND #bv = :vt AND #ex > :at",
+              ExpressionAttributeNames: { "#pk": "pk", "#cl": "closedAt", "#is": "issuedAt", "#br": "boundRef", "#ba": "boundAt", "#bv": "boundVersion", "#ex": "expiresAt" },
+              ExpressionAttributeValues: { ":at": at, ":r": bound.consentRef, ":a": bound.consentedAt, ":vt": bound.version },
+            } },
+          ],
         }));
       } catch (err) {
-        if (err?.name === "ConditionalCheckFailedException") return { issued: false };
+        if (err?.name === "TransactionCanceledException" || err?.name === "ConditionalCheckFailedException") return { issued: false };
         throw new StorageUnavailableError(err);
       }
       return { issued: true };
