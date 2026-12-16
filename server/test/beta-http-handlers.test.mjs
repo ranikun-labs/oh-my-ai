@@ -84,7 +84,7 @@ test("스위치가 OFF이면 세 핸들러 모두 404이고 저장소를 호출�
   const token = await readyToken(s);
   const before = s.dumpText();
   const results = [
-    await s.handlers.handleApply(postEvent("/beta/apply", { email: "x@example.com", name: "x" })),
+    await s.handlers.handleApply(postEvent("/beta/apply", { email: "x@example.com", name: "x", ageConfirmed: true })),
     await s.handlers.handleInspect(inspectEvent(token)),
     await s.handlers.handleAccept(postEvent("/beta/invite/accept", { token })),
   ];
@@ -115,7 +115,7 @@ test("모든 응답에 Cache-Control: no-store와 Referrer-Policy: no-referrer�
   const s = setup();
   const token = await readyToken(s);
   const responses = [
-    await s.handlers.handleApply(postEvent("/beta/apply", { email: EMAIL, name: "n" })),
+    await s.handlers.handleApply(postEvent("/beta/apply", { email: EMAIL, name: "n", ageConfirmed: true })),
     await s.handlers.handleInspect(inspectEvent(token)),
     await s.handlers.handleAccept(postEvent("/beta/invite/accept", { token })),
     await s.handlers.handleApply(postEvent("/beta/apply", { email: EMAIL, name: "n" }, { origin: "https://evil.invalid" })),
@@ -135,8 +135,8 @@ test("모든 응답에 Cache-Control: no-store와 Referrer-Policy: no-referrer�
 
 test("신청과 재신청의 응답(상태 코드·헤더·본문)이 같고, 본문에 신청 정보가 없다", async () => {
   const s = setup();
-  const first = await s.handlers.handleApply(postEvent("/beta/apply", { email: EMAIL, name: "최초" }));
-  const second = await s.handlers.handleApply(postEvent("/beta/apply", { email: EMAIL.toUpperCase(), name: "재신청" }));
+  const first = await s.handlers.handleApply(postEvent("/beta/apply", { email: EMAIL, name: "최초", ageConfirmed: true }));
+  const second = await s.handlers.handleApply(postEvent("/beta/apply", { email: EMAIL.toUpperCase(), name: "재신청", ageConfirmed: true }));
   assert.equal(first.statusCode, 200);
   assert.deepEqual(second, first);
   assert.equal(first.body, '{"status":"received"}');
@@ -160,9 +160,9 @@ test("신청 입력 검증: 이메일 형식·길이, 이름 누락은 일반 �
 
 test("신청 본문 제한: 크기 초과, Content-Type 불일치, 깨진 JSON은 거부한다", async () => {
   const s = setup();
-  const longName = await s.handlers.handleApply(postEvent("/beta/apply", { email: EMAIL, name: "x".repeat(101) }));
+  const longName = await s.handlers.handleApply(postEvent("/beta/apply", { email: EMAIL, name: "x".repeat(101), ageConfirmed: true }));
   assert.equal(longName.statusCode, 400, "이름 길이 상한(100) 초과");
-  const big = await s.handlers.handleApply(postEvent("/beta/apply", { email: EMAIL, name: "x".repeat(5000) }));
+  const big = await s.handlers.handleApply(postEvent("/beta/apply", { email: EMAIL, name: "x".repeat(5000), ageConfirmed: true }));
   assert.equal(big.statusCode, 413, "본문 크기 상한 초과");
   const huge = await s.handlers.handleApply(postEvent("/beta/apply", "x".repeat(5000)));
   assert.equal(huge.statusCode, 413);
