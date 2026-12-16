@@ -31,6 +31,12 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Check PR diff for hidden test-contract changes (RPL-534)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/ci/check-test-contract-changes.mjs --base "$BASE_SHA" --head "$HEAD_SHA"
       - name: Expose origin/master to fixture clones
         # fixture는 checkout 경로를 git clone --local 하는데, clone은 원본의 refs/heads만 옮긴다.
         # checkout은 detached HEAD라 local master가 없어 복제본에 origin/master가 생기지 않는다.
