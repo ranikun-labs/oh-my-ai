@@ -30,6 +30,22 @@ const RESERVED_OPERATION_SEGMENTS = new Set([
   "wildcard",
 ]);
 const RESOURCE_TYPE = /^[a-z][a-z0-9-]*$/;
+// RPL-262: 반복 실패로 세지 않는 실행 결과 종류. 재전송·중복 검수·새 결함·CI 대기·권한·Owner Gate·Runtime 미지원.
+const NON_REPEAT_KINDS = new Set([
+  "resend",
+  "duplicate_review",
+  "new_defect",
+  "ci_wait",
+  "permission_denied",
+  "owner_gate",
+  "runtime_unsupported",
+]);
+const ESCALATION_EVIDENCE_KEYS = [
+  "registered",
+  "one_step_higher",
+  "unused_for_task",
+  "predecessor_stopped_or_handed_off",
+];
 const RESOURCE_SEGMENT = /^[a-z0-9._-]+$/;
 
 function isRecord(value) {
@@ -424,6 +440,7 @@ export function decideRetry({
   candidate,
   attempt_boundary,
   previous_failures = [],
+  escalation_history,
 } = {}) {
   if (!isPreDispatchBoundary(attempt_boundary)) {
     return outcome("STOP", "RETRY_BOUNDARY_UNSAFE", [
@@ -446,11 +463,12 @@ export function decideRetry({
     });
   }
 
-  const prior = previous_failures.filter(item => (
-    isRecord(item)
-      && item.class === failure.class
-      && item.failure_fingerprint === failure.failure_fingerprint
-  ));
+  const prior = countRepeatFailures(previous_failures, failure);
+  // requested/effective are kept apart; anything not observed stays UNKNOWN.
+  const observedSettings = {
+    requested: nonEmpty(failure.requested_settings) ? failure.requested_settings : "UNKNOWN",
+    effective: nonEmpty(failure.effective_settings) ? failure.effective_settings : "UNKNOWN",
+  };
   if (failure.class === "environment") {
     if (!nonEmpty(failure.environment_fingerprint)
         || !nonEmpty(candidate.environment_fingerprint)) {
@@ -458,6 +476,8 @@ export function decideRetry({
         "environment retry requires stable fingerprints for both attempts",
       ], {
         retry_allowed: false,
+        escalation: "none",
+        escalation_allowed: false,
         failure_class: "environment",
       });
     }
@@ -466,6 +486,8 @@ export function decideRetry({
         "the same blocker was already observed under the same environment fingerprint",
       ], {
         retry_allowed: false,
+        escalation: "none",
+        escalation_allowed: false,
         failure_class: "environment",
       });
     }
@@ -474,6 +496,8 @@ export function decideRetry({
         "environment retry limit reached",
       ], {
         retry_allowed: false,
+        escalation: "none",
+        escalation_allowed: false,
         failure_class: "environment",
       });
     }
@@ -481,6 +505,8 @@ export function decideRetry({
       "environment fingerprint changed; one bounded re-evaluation is allowed",
     ], {
       retry_allowed: true,
+      escalation: "none",
+      escalation_allowed: false,
       failure_class: "environment",
     });
   }
@@ -493,28 +519,152 @@ export function decideRetry({
       failure_class: "code",
     });
   }
+  // RPL-262 (M-01~M-03): 같은 지문 2회는 CRITICAL 승격 "후보"다. 승격 허용(escalation_allowed)은
+  // 증거로만 참이 되며, 등록 형식이 미구현인 이번 PR에서는 항상 false다.
+  const countsAsFailure = !NON_REPEAT_KINDS.has(failure.kind);
+  const usage = escalationUsage(escalation_history, failure);
+  const repeated = countsAsFailure && prior.length >= 1;
+  if (usage.status === "UNVERIFIED" && repeated) {
+    return outcome("STOP", "ESCALATION_HISTORY_UNVERIFIED", [
+      "escalation usage history is missing, malformed or conflicting; no escalation or retry is allowed",
+    ], {
+      retry_allowed: false,
+      escalation: "none",
+      escalation_allowed: false,
+      failure_class: "code",
+      attempt_settings: observedSettings,
+    });
+  }
+  // 작업당 승격은 1회. 승격 Writer 자신의 실패이거나, 사용 이력이 있는 작업의 추가 반복은 지문과 무관하게 Lane만 차단한다.
+  if (usage.status === "VERIFIED" && usage.used
+      && (usage.escalated_attempt_failed || repeated)) {
+    return outcome("STOP", "LANE_BLOCKED", [
+      "escalation already used for this task; block only this lane and keep the checkpoint",
+    ], {
+      retry_allowed: false,
+      escalation_allowed: false,
+      escalation: "lane_blocked",
+      scope: "lane",
+      execution_state: "CRITICAL",
+      failure_class: "code",
+      attempt_settings: observedSettings,
+      review_gate: "UNCHANGED",
+      owner_gate: "UNCHANGED",
+    });
+  }
+  if (repeated) {
+    const identified = nonEmpty(failure.task_id)
+      && nonEmpty(failure.attempt_id)
+      && prior.every(item => nonEmpty(item.task_id) && nonEmpty(item.attempt_id));
+    if (!identified) {
+      return outcome("STOP", "ESCALATION_IDENTITY_MISSING", [
+        "escalation needs a task_id and attempt_id on the failure and on every counted failure",
+      ], {
+        retry_allowed: false,
+        escalation: "none",
+        escalation_allowed: false,
+        failure_class: "code",
+        attempt_settings: observedSettings,
+      });
+    }
+    return outcome("CANDIDATE", "ESCALATION_CANDIDATE", [
+      "same failure fingerprint repeated twice; CRITICAL execution state. This is only a candidate: escalation needs pre-registration, a one-step-higher tier, an unused task budget and handoff evidence, and the registration format is not implemented yet",
+    ], {
+      retry_allowed: false,
+      escalation_allowed: false,
+      escalation: "candidate",
+      escalation_blocker: "registration format not implemented (RPL-262)",
+      scope: "task",
+      execution_state: "CRITICAL",
+      failure_class: "code",
+      attempt_settings: observedSettings,
+      independent_review_required: true,
+      review_gate: "UNCHANGED",
+      owner_gate: "UNCHANGED",
+    });
+  }
   if (failure.tree_sha === candidate.tree_sha) {
     return outcome("STOP", "SAME_CODE_TREE", [
       "code did not change; retrying the same tree is not useful",
     ], {
       retry_allowed: false,
+      escalation: "none",
+      escalation_allowed: false,
       failure_class: "code",
-    });
-  }
-  if (prior.length >= 1) {
-    return outcome("STOP", "CODE_RETRY_LIMIT", [
-      "code retry limit reached",
-    ], {
-      retry_allowed: false,
-      failure_class: "code",
+      attempt_settings: observedSettings,
     });
   }
   return outcome("RETRY", "CODE_CHANGED", [
     "tree SHA changed; one bounded targeted re-evaluation is allowed",
   ], {
     retry_allowed: true,
+    escalation: "none",
+    escalation_allowed: false,
     failure_class: "code",
+    attempt_settings: observedSettings,
   });
+}
+
+// RPL-262: 같은 class·지문의 이전 실패를 attempt_id 기준 1회로 센다.
+// 다른 작업의 실패는 합산하지 않는다. task_id나 attempt_id가 빠진 항목은 같은 작업으로 보고 식별 실패로 처리한다.
+// 현재 실패와 같은 attempt_id(재전송)와 반복 실패가 아닌 종류는 세지 않는다.
+function countRepeatFailures(previous_failures, failure) {
+  if (!Array.isArray(previous_failures)) return [];
+  const seen = new Set();
+  const out = [];
+  previous_failures.forEach((item, index) => {
+    if (!isRecord(item)
+        || item.class !== failure.class
+        || item.failure_fingerprint !== failure.failure_fingerprint) return;
+    if (NON_REPEAT_KINDS.has(item.kind)) return;
+    if (nonEmpty(failure.task_id) && nonEmpty(item.task_id) && item.task_id !== failure.task_id) return;
+    if (nonEmpty(failure.attempt_id) && item.attempt_id === failure.attempt_id) return;
+    const key = nonEmpty(item.attempt_id) ? "attempt:" + item.attempt_id : "index:" + index;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(item);
+  });
+  return out;
+}
+
+// RPL-262: 작업당 승격 사용 이력. 지문이 바뀌어도 유지된다.
+// 누락·형식 오류·같은 작업의 서로 다른 승격 기록(충돌)은 UNVERIFIED로 두고 추가 승격을 막는다.
+function escalationUsage(history, failure) {
+  const unverified = { status: "UNVERIFIED", used: false, escalated_attempt_failed: false };
+  if (!Array.isArray(history)) return unverified;
+  let usedAttemptId = null;
+  for (const entry of history) {
+    if (!isRecord(entry)
+        || entry.event !== "escalated"
+        || !nonEmpty(entry.task_id)
+        || !nonEmpty(entry.attempt_id)) return unverified;
+    if (!nonEmpty(failure.task_id) || entry.task_id !== failure.task_id) continue;
+    if (usedAttemptId !== null && usedAttemptId !== entry.attempt_id) return unverified;
+    usedAttemptId = entry.attempt_id;
+  }
+  if (usedAttemptId === null) {
+    return { status: "VERIFIED", used: false, escalated_attempt_failed: false };
+  }
+  return {
+    status: "VERIFIED",
+    used: true,
+    escalated_attempt_failed: failure.attempt_id === usedAttemptId,
+  };
+}
+
+/**
+ * RPL-262: 승격 허용은 네 가지 증거가 모두 참이고 신뢰된 등록 검증자가 참을 돌려줄 때만 true다.
+ * 등록 형식이 아직 없으므로 decideRetry는 이 함수를 호출해 true를 만들지 않는다.
+ */
+export function escalationPermission(evidence, verifyRegistration) {
+  if (!isRecord(evidence)) return false;
+  if (!ESCALATION_EVIDENCE_KEYS.every(key => evidence[key] === true)) return false;
+  if (typeof verifyRegistration !== "function") return false;
+  try {
+    return verifyRegistration(evidence) === true;
+  } catch {
+    return false;
+  }
 }
 
 function isPreDispatchBoundary(value) {
