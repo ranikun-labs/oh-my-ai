@@ -1511,6 +1511,43 @@ rpl392Check("URL push without insteadOf to an external owner stays allowed (R9 c
   const d = cloudPushIn(dir, `git push ${ACME_URL} feat/no-ticket`);
   assert.equal(denied(d), false, JSON.stringify(d));
 });
+// RPL-392 review round 10 (R7-01): an alias after a directory change, or under a changed environment, has no fixed context. A cloud
+// session refuses it even when the hook directory is an external repository.
+rpl392Check("alias run after cd from an external cwd is refused in cloud (R10, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/no-ticket", { origin: ACME_URL });
+  gitIn(dir, "config", "alias.pm", "push");
+  const d = cloudPushIn(dir, `cd ${dir} && git pm origin feat/no-ticket`);
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+// RPL-392 review round 10 (R7-02): a changed environment in a nested shell, on a line, or on the command line refuses an external owner in cloud.
+rpl392Check("nested shell under HOME change from an external cwd is refused in cloud (R10, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/no-ticket", { origin: ACME_URL });
+  const d = cloudPushIn(dir, "HOME=/tmp/rpl392-home bash -c 'git push origin feat/no-ticket'");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("export HOME before a push from an external cwd is refused in cloud (R10, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/no-ticket", { origin: ACME_URL });
+  const d = cloudPushIn(dir, "export HOME=/tmp/rpl392-home && git push origin feat/no-ticket");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("command-line -c push from an external cwd is refused in cloud (R10, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/no-ticket", { origin: ACME_URL });
+  const d = cloudPushIn(dir, "git -c user.name=x push origin feat/no-ticket");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+// RPL-392 review round 10 (R7-02, -C): a managed target named with -C is refused under a changed environment, even from an external cwd.
+rpl392Check("export HOME with -C into a managed repo from an external cwd is refused in cloud (R10, FAIL->PASS)", () => {
+  const managed = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  const external = newPushRepo("feat/no-ticket", { origin: ACME_URL });
+  const d = cloudPushIn(external, `export HOME=/tmp/rpl392-home && git -C ${managed} push origin feat/RPL-392-work`);
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+// RPL-392 review round 10 (regression): read-only commands and the normal flows keep their verdicts.
+rpl392Check("read-only status after cd from an external cwd stays allowed in cloud (R10 regression)", () => {
+  const dir = newPushRepo("feat/no-ticket", { origin: ACME_URL });
+  const d = cloudPushIn(dir, `cd ${dir} && git status`);
+  assert.equal(denied(d), false, JSON.stringify(d));
+});
 for (const dir of rpl392Dirs) rmSync(dir, { recursive: true, force: true });
 if (rpl392Failures.length) {
   throw new Error(`RPL-392 scope cases:\n  ${rpl392Failures.join("\n  ")}`);

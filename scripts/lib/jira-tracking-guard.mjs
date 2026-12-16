@@ -564,6 +564,11 @@ const GIT_ALIAS_MAX_DEPTH = 2;
 function unknownEvent(words, cwd, cause) {
   return [{ program: "?", action: `미확인 실행(${showWords(words)})`, cwd, gitDir: null, workTree: null, unverified: true, reason: cause, branches: [] }];
 }
+// RPL-392 (R10): the execution context cannot be fixed (an alias, a changed environment or a nested shell). A cloud session refuses
+// it whatever the hook directory is. A repository the hook is not enforced in keeps the RPL-166 scope (see evaluatePreToolUse).
+function cloudUnknownEvent(words, cwd, cause) {
+  return unknownEvent(words, cwd, cause).map(event => ({ ...event, cloudDeny: true, cloudDenyReason: cause }));
+}
 
 // `git <alias>` that expands to push. Looked up in the target repository's config (and global config). A shell alias
 // (`!...`) cannot be read here, so it is unverified. Returns null when the name is not a push alias.
@@ -646,18 +651,21 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
     if (subcommand !== "push") {
       // RPL-392 (review R7-01, round 8): an alias defined on the command line (`-c alias.x=...`) is not in the repository config
       // that gitAliasPush reads, so its content is unknown and refused (fail closed).
-      if (target.aliasOverride) return unknownEvent(words.slice(i), cwd, "git -c alias 설정으로 정의된 별칭의 실행 내용을 확인할 수 없음");
-      // RPL-392 (R9): a changed directory or an unverified line hides which alias runs. Only fixed read-only subcommands pass.
-      if (cwdChanged || target.unverified) {
+      if (target.aliasOverride) return cloudUnknownEvent(words.slice(i), cwd, "git -c alias 설정으로 정의된 별칭의 실행 내용을 확인할 수 없음");
+      // RPL-392 (R9, R10): a changed directory, a changed environment or an unverified line hides which alias runs. Only fixed
+      // read-only subcommands pass. The rest is unknown, and a cloud session refuses it (R10: the context is not fixed).
+      if (cwdChanged || target.unverified || inheritedUnverified || target.envOverride) {
         if (READ_ONLY_GIT.has(subcommand)) return [];
-        return unknownEvent(words.slice(i), cwd, "cd 등으로 실행 위치가 바뀌었거나 대상이 미확인이라 git 별칭 여부를 확인할 수 없음");
+        return cloudUnknownEvent(words.slice(i), cwd, "cd·환경 변수 변경 등으로 실행 문맥이 확정되지 않아 git 별칭 여부를 확인할 수 없음");
       }
       const alias = gitAliasPush(target, subcommand, 0);
       if (alias === null) return [];
-      if (alias.unverified) return unknownEvent(words.slice(i), cwd, "git alias가 셸 명령(`!`)이라 실행 내용을 확인할 수 없음");
+      if (alias.unverified) return cloudUnknownEvent(words.slice(i), cwd, "git alias가 셸 명령(`!`)이라 실행 내용을 확인할 수 없음");
       return [{ program, action: "git push", ...target, unverified: inheritedUnverified, ...pushTarget([...alias.rest, ...rest]), via: subcommand }];
     }
-    return [{ program, action: "git push", ...target, unverified: inheritedUnverified || target.unverified, ...pushTarget(rest) }];
+    // RPL-392 (R10): a push under a changed line environment (export, source, HOME) has no fixed context: a cloud session refuses it.
+    return [{ program, action: "git push", ...target, unverified: inheritedUnverified || target.unverified, cloudDeny: inheritedUnverified,
+      cloudDenyReason: "export·source·HOME 등으로 환경이 바뀐 줄의 push라 실행 문맥을 확정할 수 없음", ...pushTarget(rest) }];
   }
   if (program === "gh") {
     const create = ghPrCreateHead(args);
@@ -669,7 +677,7 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
   // RPL-392 (R9): the command-line environment of a shell or eval is not passed into the nested script. A git or gh call inside
   // such a script under a changed environment has an unknown configuration, so it is unknown rather than judged in the hook's.
   if ((SHELLS.has(program) || program === "eval") && Object.keys(env).some(isChangingEnv) && /\b(?:git|gh)\b/u.test(args.join(" "))) {
-    return unknownEvent(words.slice(i), cwd, "환경 변수를 바꾼 셸·eval 안의 git 호출은 설정을 확인할 수 없음");
+    return cloudUnknownEvent(words.slice(i), cwd, "환경 변수를 바꾼 셸·eval 안의 git 호출은 설정을 확인할 수 없음");
   }
   if (SHELLS.has(program)) {
     const script = shellScript(args);
@@ -855,6 +863,15 @@ function pushOwnerOf(where, remote) {
   return /[:/@]/u.test(remote) ? remoteOwnerOf(remote) : null;
 }
 
+// RPL-392 (R10): the values of every url.<base>.insteadOf and url.<base>.pushInsteadOf rule. `git config --get-regexp` exits 1 when
+// nothing matches (no rule: []); any other failure returns null, which the caller treats as unknown.
+function insteadOfValues(where) {
+  const result = spawnSync("git", ["config", "--get-regexp", "^url\\..*\\.(push)?insteadof$"], { cwd: where, encoding: "utf8", timeout: 3000 });
+  if (result.status === 1) return [];
+  if (result.status !== 0) return null;
+  return result.stdout.split(/\r?\n/u).filter(Boolean).map(line => line.split(/\s+/u).slice(1).join(" ")).filter(Boolean);
+}
+
 function resolveCallContext(target, options = {}) {
   const ctx = resolveGuardContext(target, options);
   // RPL-392 (round 3): a push is judged in its target context (remote, owner) only. The branch names come from the refspec.
@@ -863,10 +880,10 @@ function resolveCallContext(target, options = {}) {
     const ownerSlug = resolved.pushRemote === null ? null : pushOwnerOf(ctx.where, resolved.pushRemote);
     // RPL-392 (R9): a URL given as the remote is judged by its own owner, unless some insteadOf/pushInsteadOf rule rewrites URLs.
     const isUrlRemote = resolved.pushRemote !== null && /[:/]/u.test(resolved.pushRemote);
-    // Git rewrites a URL only when it starts with a rule's value, so a rule for another host does not count.
-    const rewriteValues = isUrlRemote ? (gitQuery(["config", "--get-regexp", "^url\\..*\\.(push)?insteadof$"], ctx.where) ?? "")
-      .split(/\r?\n/u).filter(Boolean).map(line => line.split(/\s+/u).slice(1).join(" ")).filter(Boolean) : [];
-    const urlRewritten = rewriteValues.some(value => resolved.pushRemote.startsWith(value));
+    // Git rewrites a URL only when it starts with a rule's value, so a rule for another host does not count. A failed lookup
+    // (not "no rule", which is exit 1) is unknown and counts as a rewrite (R10, fail closed).
+    const rewriteValues = isUrlRemote ? insteadOfValues(ctx.where) : [];
+    const urlRewritten = rewriteValues === null || (rewriteValues.length > 0 && rewriteValues.some(value => resolved.pushRemote.startsWith(value)));
     return { ...ctx, pushRemote: resolved.pushRemote, pushDst: resolved.pushDst, implicitUnresolved: resolved.implicitUnresolved, ownerSlug, urlRewritten };
   }
   if (target.action !== "gh pr create" || target.repo === null) return ctx;
@@ -1167,10 +1184,16 @@ function evaluateBashCommand(event, input, options) {
   for (const target of targets) {
     // RPL-392: the branch-name rule runs first, in enforced repositories (opted in, or cloud in a Ranikun repository), before the key checks.
     const nameCtx = target.unverified ? null : resolveCallContext(target, options);
+    // RPL-392 (R10): a context that cannot be fixed is refused in a cloud session, and in an enforced target. The hook's directory
+    // (outside a managed repository) gives no exemption for it. Unknown targets have no target context, so cloud decides.
+    if (target.cloudDeny && (cloud || (nameCtx && isEnforcedContext(nameCtx, cloud)))) {
+      return deny(`${target.cloudDenyReason} (RPL-392). 대상(remote·refspec)을 리터럴로 명시해 다시 실행하세요.`);
+    }
     // RPL-392 (round 4, fail closed): an implicit push whose destination Git does not report is refused, not guessed.
     // RPL-392 (review N-01, round 7, fail closed): a command-line config override can change the push destination, so an enforced push
     // with -c or --config-env is refused whatever the key is.
-    if (nameCtx && target.action === "git push" && target.configOverride && isEnforcedContext(nameCtx, cloud)) {
+    // RPL-392 (R10): the command-line -c is refused in a cloud session whatever the target owner is (the context is not fixed by the hook).
+    if (target.action === "git push" && target.configOverride && (cloud || (nameCtx && isEnforcedContext(nameCtx, cloud)))) {
       return deny("git -c/--config-env push는 대상을 확인할 수 없어 거부합니다 (RPL-392).");
     }
     // RPL-392 (review R7-02, round 8): HOME, XDG_CONFIG_HOME and the destination-changing GIT_* names change which config applies.
