@@ -339,9 +339,12 @@ class DynamoAdapter {
       const old = scope.pendingConsume;
       scope.pendingConsume = null;
       await this.transact([
-        { Update: { TableName: this.tableName, Key: { pk: old.pk }, UpdateExpression: "SET #consumed = :now",
+        // D472-R10-m01 후속: 소비 기록에 후속 RT의 pk를 같은 트랜잭션으로 남긴다.
+        // /revoke 정리가 GSI 질의 없이 강한 일관성 읽기로 후속 RT를 따라갈 수 있게 한다.
+        { Update: { TableName: this.tableName, Key: { pk: old.pk }, UpdateExpression: "SET #consumed = :now, #succ = :succ",
           ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#consumed)",
-          ExpressionAttributeNames: { "#pk": "pk", "#consumed": "consumed" }, ExpressionAttributeValues: { ":now": issuedAt } } },
+          ExpressionAttributeNames: { "#pk": "pk", "#consumed": "consumed", "#succ": "successor" },
+          ExpressionAttributeValues: { ":now": issuedAt, ":succ": item.pk } } },
         { Put: { TableName: this.tableName, Item: item } },
         { ConditionCheck: { TableName: this.tableName, Key: { pk: grantPk(grantId) },
           ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#rv)",
@@ -506,7 +509,7 @@ class DynamoAdapter {
         // D472-R10-m01: /revoke가 회전과 경쟁해 졌다. 재사용 탐지가 아니므로 Grant·기존 AT·소비 기록은 그대로 두고,
         // 경쟁으로 새로 생긴 미소비 RT만 폐기한다. grant 전체 폐기는 /token의 실제 재사용 탐지에서만 한다.
         if (revocationScope.getStore() === true) {
-          if (grantId) await this.discardRacingRefreshTokens(grantId);
+          await this.discardSuccessorChain(pk);
           return;
         }
         if (grantId) await this.revokeGrantRecord(grantId);
@@ -517,7 +520,41 @@ class DynamoAdapter {
   }
 
   /**
-   * D472-R10-m01: /revoke 경쟁 정리. 같은 grant의 미소비 RefreshToken만 지운다.
+   * D472-R10-m01: /revoke 경쟁 정리. 소비된 RT의 successor 포인터를 강한 일관성 읽기로 따라가, 사슬 끝의 미소비 RT를 지운다.
+   * 끝 RT 삭제는 "미소비일 때만" 조건부다. 삭제에 성공하면 그 RT에서 더는 회전할 수 없다(회전은 항목 존재를 조건으로 건다).
+   * 조회와 삭제 사이에 회전이 끝 RT를 소비했으면 삭제가 실패하고 다시 따라간다. GSI 지연과 무관하다.
+   * successor가 없는 기존 소비 기록(이 변경 이전)만 GSI 정리로 대신한다(알려진 한계, 아래 보고 참조).
+   */
+  async discardSuccessorChain(startPk) {
+    let pk = startPk;
+    for (let hops = 0; hops < 64; hops += 1) {
+      const rec = await this.rawGet(pk);
+      if (!rec) return;
+      if (rec.consumed === undefined) {
+        try {
+          await this.send(new this.c.DeleteCommand({
+            TableName: this.tableName,
+            Key: { pk },
+            ConditionExpression: "attribute_not_exists(#consumed)",
+            ExpressionAttributeNames: { "#consumed": "consumed" },
+          }));
+          return;
+        } catch (err) {
+          if (err?.name !== "ConditionalCheckFailedException") throw err;
+          continue; // 방금 회전이 소비했다. 그 후속을 따라간다.
+        }
+      }
+      if (!rec.successor) {
+        if (rec.grantId) await this.discardRacingRefreshTokens(rec.grantId); // 이전 기록의 legacy 정리
+        return;
+      }
+      pk = rec.successor;
+    }
+    throw new Error("후속 RT 사슬이 너무 길어 정리하지 못했다");
+  }
+
+  /**
+   * D472-R10-m01: /revoke 경쟁 정리(legacy 전용). 같은 grant의 미소비 RefreshToken만 지운다.
    * Grant·AccessToken·소비된 RT(재사용 탐지 증거, 계약 §4.5)는 건드리지 않는다.
    */
   async discardRacingRefreshTokens(grantId) {
