@@ -17,6 +17,7 @@
 import {
   APPLICATION_STATUS, RETENTION_SECONDS, TTL_ATTRIBUTE, applicationPk, createTable, nowSeconds, normalizeEmail, sendRecordPk, sha256Hex,
 } from "./common.mjs";
+import { hashInviteToken } from "./invite-token.mjs";
 
 export const SEND_STATUS = Object.freeze({
   PENDING: "pending_send",
@@ -139,6 +140,16 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
     if (!issue.ok) {
       await transition(recordPk, appId, SEND_STATUS.FAILED, { reason: issue.reason });
       return { status: SEND_STATUS.FAILED, reason: issue.reason };
+    }
+
+    // 발송 직전 재확인(설계 ses-minimal-design.md 2.5 S-3): 발급 뒤 신청이 삭제·교체·만료됐으면 메일을 보내지 않는다.
+    // 그러지 않으면 "죽은 링크" 메일이 나간다. 확인은 강한 일관성 읽기다. 읽기 뒤 발송 사이의 경쟁 창은 남으며, 링크는 수락 때 다시 판정된다.
+    const fresh = await table.get(appPk);
+    if (!fresh || fresh.applicationId !== appId || fresh.status !== APPLICATION_STATUS.APPROVED || fresh.currentTokenHash !== hashInviteToken(issue.token)) {
+      // 이 신청이 삭제됐거나(없음 또는 다른 신청 ID로 교체) 되었으면 삭제 트랜잭션이 이 신청의 발송 기록도 함께 지웠다.
+      // 기록이 남아 있는 경우(이 신청 ID가 그대로인데 토큰·상태만 어긋난 경우)에만 실패로 기록한다.
+      if (fresh && fresh.applicationId === appId) await transition(recordPk, appId, SEND_STATUS.FAILED, { reason: "deleted" });
+      return { status: SEND_STATUS.FAILED, reason: "deleted" };
     }
 
     let receipt;
