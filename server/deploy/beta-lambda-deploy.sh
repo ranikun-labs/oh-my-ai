@@ -13,8 +13,8 @@
 # - 로그 그룹은 Terraform이 만든다(/aws/lambda/<함수>). 이 스크립트는 만들지 않고 존재만 확인한다.
 # - 계정 ID·ARN·실제 URL은 이 파일에 쓰지 않는다.
 #
-# 진입점 상태: 이 HEAD의 server/beta에는 Lambda 진입점(export const handler)이 없다. 그래서 현재는 어떤 함수도 배포되지 않는다.
-# 진입점 파일이 생기면 ENTRY_FILE_* 경로를 맞추고, 그 파일이 handler를 export해야 배포가 진행된다.
+# 진입점 상태: apply·invite-accept는 server/beta/lambda-public.mjs, operator는 server/beta/lambda-operator.mjs가 handler를 export한다.
+# signup-link는 진입점이 없어 항상 거부된다. 쓰기 단계(함수 생성·갱신)는 아직 연결하지 않았다(아래 main 끝 참고).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,13 +31,13 @@ FUNCTION_TIMEOUT=10
 PACKAGE_PATHS=(server/beta server/package.json server/package-lock.json)
 FUNCTION_SHORT_NAMES=(apply operator invite-accept signup-link)
 
-# 함수별 진입점 파일(예정 경로). 이 HEAD에는 세 파일 모두 없다.
+# 함수별 진입점 파일. apply와 invite-accept는 같은 공개 진입점(lambda-public.mjs)을 쓴다(라우트 분리는 Infra·Order 결정 대기).
+# signup-link는 HTTP 경로와 진입점이 모두 없다(Identity 가입 완료 A8과 묶여 별도 배정). 그래서 배포하지 않는다.
 entry_file_for() {
   case "$1" in
-    apply) echo "server/beta/lambda-apply.mjs" ;;
+    apply|invite-accept) echo "server/beta/lambda-public.mjs" ;;
     operator) echo "server/beta/lambda-operator.mjs" ;;
-    invite-accept) echo "server/beta/lambda-invite-accept.mjs" ;;
-    signup-link) echo "server/beta/lambda-signup-link.mjs" ;;
+    signup-link) echo "" ;;
     *) return 1 ;;
   esac
 }
@@ -120,8 +120,9 @@ full_name_for() { printf '%s-platform-devai-beta-%s' "$ENV_NAME" "$1"; }
 check_entry_points() {
   local f file missing=()
   for f in "${SELECTED[@]}"; do
-    file="$REPO_DIR/$(entry_file_for "$f")"
-    if [ ! -f "$file" ] || ! grep -Eq 'export (const|async function|function) handler\b' "$file"; then
+    local rel; rel="$(entry_file_for "$f")"
+    file="$REPO_DIR/$rel"
+    if [ -z "$rel" ] || [ ! -f "$file" ] || ! grep -Eq 'export (const|async function|function) handler\b' "$file"; then
       missing+=("$(full_name_for "$f")")
     fi
   done
@@ -130,7 +131,7 @@ check_entry_points() {
     for f in "${missing[@]}"; do printf '  - 없음: %s\n' "$f" >&2; done
     exit 1
   fi
-  log "진입점 확인 통과"
+  log "진입점 확인 통과 (배포 대상: $(for f in "${SELECTED[@]}"; do printf '%s ' "$(full_name_for "$f")"; done))"
 }
 
 aws_cli() {

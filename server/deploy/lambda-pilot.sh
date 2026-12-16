@@ -70,6 +70,8 @@ TOKEN=""
 GITHUB_TOKEN_VALUE=""   # 선택: knowledge_resolve 읽기 토큰(OHMYAI_GITHUB_TOKEN). 값은 출력하지 않는다.
 KNOW_ALLOWLIST=""       # 공개 베타 허용 목록(OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST, owner/repo 쉼표 목록). 값은 출력하지 않고 개수만 남긴다 (RPL-357)
 BETA_MODE_VALUE=""      # 공개 베타 모드(OH_MY_AI_BETA_MODE). 값은 출력하지 않는다 (RPL-357)
+MCP_AUTH_VALUE=""       # 선택: OAuth 보호 전환(OAUTH_MCP_AUTH, on|off). 입력이 없으면 함수 환경에 넣지 않는다 (기본 OFF, RPL-525)
+PRM_URL_VALUE=""        # 선택: 보호 자원 메타데이터 URL(OAUTH_RESOURCE_METADATA_URL, https). 입력이 없으면 넣지 않는다 (RPL-525)
 CUR_HOSTS=""
 URL_HOST=""
 DEPLOY_SHA=""           # deploy가 패키지로 만드는 git HEAD 전체 SHA. 함수 Description "src=<SHA>"로 남긴다
@@ -297,6 +299,8 @@ write_env_file() {
   if [ -n "$GITHUB_TOKEN_VALUE" ]; then extra="$extra,\"OHMYAI_GITHUB_TOKEN\":\"$GITHUB_TOKEN_VALUE\""; fi
   if [ -n "$KNOW_ALLOWLIST" ]; then extra="$extra,\"OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST\":\"$KNOW_ALLOWLIST\""; fi
   if [ -n "$BETA_MODE_VALUE" ]; then extra="$extra,\"OH_MY_AI_BETA_MODE\":\"$BETA_MODE_VALUE\""; fi
+  if [ -n "$MCP_AUTH_VALUE" ]; then extra="$extra,\"OAUTH_MCP_AUTH\":\"$MCP_AUTH_VALUE\""; fi
+  if [ -n "$PRM_URL_VALUE" ]; then extra="$extra,\"OAUTH_RESOURCE_METADATA_URL\":\"$PRM_URL_VALUE\""; fi
   (
     umask 077
     printf '{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"%s","REMOTE_HARNESS_ALLOWED_HOSTS":"%s"%s}}' \
@@ -352,6 +356,20 @@ resolve_knowledge_env() {
     log "OH_MY_AI_BETA_MODE: 설정 유지 또는 갱신 (값은 출력하지 않는다)"
   else
     log "OH_MY_AI_BETA_MODE: 없음 (Beta 모드 꺼짐)"
+  fi
+
+  # 선택 OAuth 입력(RPL-525). 입력이 있을 때만 형식을 검사해 넣는다. 값은 출력하지 않는다. 검사는 AWS 쓰기 전에 끝난다.
+  MCP_AUTH_VALUE="${OAUTH_MCP_AUTH:-}"
+  if [ -n "$MCP_AUTH_VALUE" ]; then
+    [[ "$MCP_AUTH_VALUE" == "on" || "$MCP_AUTH_VALUE" == "off" ]] \
+      || die "OAUTH_MCP_AUTH는 on 또는 off여야 합니다. 값은 출력하지 않았습니다."
+    log "OAUTH_MCP_AUTH: 입력 있음 (값은 출력하지 않는다)"
+  fi
+  PRM_URL_VALUE="${OAUTH_RESOURCE_METADATA_URL:-}"
+  if [ -n "$PRM_URL_VALUE" ]; then
+    [[ "$PRM_URL_VALUE" =~ ^https://[A-Za-z0-9._/:-]+$ ]] \
+      || die "OAUTH_RESOURCE_METADATA_URL은 https URL(공백·따옴표 없음)이어야 합니다. 값은 출력하지 않았습니다."
+    log "OAUTH_RESOURCE_METADATA_URL: 입력 있음 (값은 출력하지 않는다)"
   fi
 }
 

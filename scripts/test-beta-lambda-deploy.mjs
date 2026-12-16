@@ -36,7 +36,8 @@ function run(args, { env = {}, fake = fakeAws() } = {}) {
   return { status: r.status, out: `${r.stdout}${r.stderr}`, calls, fake };
 }
 
-const WRITE_CALLS = /create-function|update-function|add-permission|create-function-url-config|put-function|create-log-group/;
+// 쓰기·공개 경로 명령. 계정 확인(sts get-caller-identity)은 읽기라 허용한다.
+const WRITE_CALLS = /create-function|update-function|add-permission|create-function-url-config|put-function|create-log-group|apigateway/;
 
 test("T1 기본값은 no-op: --enable이 없으면 종료 0, AWS 호출 0건", () => {
   const r = run(["deploy", "--account", ACCOUNT, "--env", ENV, "--function", "apply"]);
@@ -70,10 +71,10 @@ test("T3 operator 함수에 공개 URL·add-permission·API Gateway 연결 명�
   assert.equal(/create-log-group/.test(src), false, "로그 그룹은 Terraform이 만든다(스크립트는 만들지 않는다)");
 });
 
-test("T3b operator 함수를 선택해도 진입점 누락 거부 전에 AWS를 부르지 않는다", () => {
+test("T3b operator 함수를 선택해도 쓰기 호출(create·update·URL·권한)은 0건이다. 계정 확인 조회만 허용", () => {
   const r = run(["deploy", "--enable", "--account", ACCOUNT, "--env", ENV, "--function", "operator"]);
-  assert.notEqual(r.status, 0);
-  assert.equal(r.calls.length, 0);
+  assert.notEqual(r.status, 0, "쓰기 단계가 아직 없으므로 끝까지 가지 않는다");
+  assert.doesNotMatch(r.calls.join("\n"), WRITE_CALLS);
 });
 
 test("T4 함수 이름 검증: 허용 목록 밖의 함수와 잘못된 환경 이름을 거부하고, 정규 이름을 쓴다", () => {
@@ -88,13 +89,21 @@ test("T4 함수 이름 검증: 허용 목록 밖의 함수와 잘못된 환경 �
   assert.match(ok.out, new RegExp(`${ENV}-platform-devai-beta-apply`));
 });
 
-test("T5 진입점(export const handler)이 없으면 네 함수 모두 배포를 거부하고 AWS 호출 0건", () => {
+test("T5 signup-link(진입점 없음)가 포함되면 all 배포를 거부하고 쓰기 호출은 0건이다", () => {
   const r = run(["deploy", "--enable", "--account", ACCOUNT, "--env", ENV, "--function", "all"]);
   assert.notEqual(r.status, 0);
-  assert.equal(r.calls.length, 0, "진입점 누락은 아무 쓰기도 하지 않는다");
-  for (const fn of FUNCTIONS) {
-    assert.match(r.out, new RegExp(`${ENV}-platform-devai-beta-${fn}`), `${fn} 누락이 보고되어야 한다`);
+  assert.match(r.out, new RegExp(`없음: ${ENV}-platform-devai-beta-signup-link`));
+  for (const fn of ["apply", "operator", "invite-accept"]) {
+    assert.doesNotMatch(r.out, new RegExp(`없음: ${ENV}-platform-devai-beta-${fn}\\b`), `${fn}은 누락으로 보고되지 않는다`);
   }
+  assert.doesNotMatch(r.calls.join("\n"), WRITE_CALLS, "진입점 누락은 아무 쓰기도 하지 않는다");
+});
+
+test("T5b signup-link 단독 배포는 진입점 누락으로 거부한다", () => {
+  const r = run(["deploy", "--enable", "--account", ACCOUNT, "--env", ENV, "--function", "signup-link"]);
+  assert.notEqual(r.status, 0);
+  assert.match(r.out, new RegExp(`없음: ${ENV}-platform-devai-beta-signup-link`));
+  assert.doesNotMatch(r.calls.join("\n"), WRITE_CALLS);
 });
 
 test("T6 계정 ID·ARN을 스크립트에 하드코딩하지 않는다", () => {
