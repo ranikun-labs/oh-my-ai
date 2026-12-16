@@ -93,11 +93,12 @@ export function createOperator({
     }
   }
 
-  // 롤백 조건: 내 해시 AND 미확정 AND 대기. 확정된 세대(또는 다른 요청이 쓴 세대)는 되돌리지 않는다.
+  // 롤백 조건: 내 해시 AND 미확정 AND 대기 AND 읽은 세대(applicationId). 확정된 세대(또는 다른 요청이 쓴 세대)는 되돌리지 않는다.
+  // 세대 조건이 없으면, 롤백 전에 신청이 삭제되고 새 세대가 승인돼도 옛 세대의 롤백이 새 세대 레코드를 건드릴 수 있다.
   async function revertTicket(pk, prev, newHash) {
     return table.updateIf({
       pk,
-      condition: "#signupTicketHash = :new AND #signupTicketConfirmed = :unconf AND #signupState = :pending",
+      condition: "#signupTicketHash = :new AND #signupTicketConfirmed = :unconf AND #signupState = :pending AND #applicationId = :aid",
       update: "SET #signupTicketHash = :oldHash, #signupTicketExpiresAt = :oldExp, #signupTicketIssuedAt = :oldIss, #signupTicketConfirmed = :conf, #updatedAt = :ts",
       names: {
         "#signupTicketHash": "signupTicketHash",
@@ -106,11 +107,13 @@ export function createOperator({
         "#signupTicketConfirmed": "signupTicketConfirmed",
         "#signupState": "signupState",
         "#updatedAt": "updatedAt",
+        "#applicationId": "applicationId",
       },
       values: {
         ":conf": true,
         ":unconf": false,
         ":new": newHash,
+        ":aid": prev.applicationId ?? "",
         ":oldHash": prev.signupTicketHash ?? "",
         ":oldExp": prev.signupTicketExpiresAt ?? 0,
         ":oldIss": prev.signupTicketIssuedAt ?? 0,
