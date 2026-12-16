@@ -14,6 +14,7 @@ const TX = "tx-g1-0000000001";
 const UID = "uid-g1-1";
 const NOW = 1_000_000;
 const HANDOFF_CONSENTED = NOW - 3;
+const REF = "ref-h-1"; // 핸드오프 nonce 해시(§10.2.a (f)·(i)) 자리표시
 
 function setup({ interactionAcct, pinned, consentPresent = false, consentVersion = "v-cur", epochAtStart = 0, epoch = 0 } = {}) {
   const ddb = createFakeDynamo({ schemas: { [STATE]: Object.freeze(["pk"]), [CONS]: Object.freeze(["pk"]) } });
@@ -23,13 +24,13 @@ function setup({ interactionAcct, pinned, consentPresent = false, consentVersion
     ...(pinned ? { boundVersion: pinned, boundRef: "ref-1", boundAt: NOW - 100 } : {}),
   });
   if (epoch > 0) ddb.rawPut(CONS, { pk: clientEpochKey(CLIENT), epoch });
-  if (consentPresent) ddb.rawPut(CONS, { pk: consentKey("acct-1", CLIENT), accountId: "acct-1", clientId: CLIENT, consentedAt: NOW - 100, consentVersion });
+  if (consentPresent) ddb.rawPut(CONS, { pk: consentKey("acct-1", CLIENT), accountId: "acct-1", clientId: CLIENT, consentRef: "ref-1", consentedAt: NOW - 100, consentVersion });
   const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS });
   return { ddb, step2 };
 }
 
 function args(over = {}) {
-  return { cookieUid: UID, interactionUid: UID, transactionId: TX, accountId: "acct-1", clientId: CLIENT, consentedAt: HANDOFF_CONSENTED, now: NOW, ...over };
+  return { cookieUid: UID, interactionUid: UID, transactionId: TX, accountId: "acct-1", clientId: CLIENT, consentedAt: HANDOFF_CONSENTED, consentRef: REF, now: NOW, ...over };
 }
 
 // 실패 뒤 행이 그대로인지 본다: 상호작용에 소비 표식이 없고, AuthTx가 열려 있고, 동의 행이 있으면 그 값 그대로다.
@@ -56,6 +57,9 @@ describe("G1 2단계 · 성공 경로", () => {
     const consent = ddb.rawGet(CONS, { pk: consentKey("acct-1", CLIENT) });
     assert.equal(consent.consentedAt, HANDOFF_CONSENTED, "consentedAt은 핸드오프 값이다(:now로 덮어쓰지 않는다)");
     assert.equal(consent.consentVersion, out.consentVersion);
+    assert.equal(consent.consentRef, REF, "consentRef는 핸드오프 nonce 해시다(계약 L1163)");
+    assert.equal(it.consentRef, REF);
+    assert.equal(ddb.rawGet(CONS, { pk: authTxKey(TX) }).boundRef, REF, "AuthTx가 세대를 고정한다");
     assert.match(out.consentVersion, /^[A-Za-z0-9_-]{22}$/, "128비트 무작위 세대(base64url 16바이트)");
     assert.equal(ddb.rawGet(CONS, { pk: authTxKey(TX) }).closedAt, NOW);
   });
