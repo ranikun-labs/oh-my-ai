@@ -425,23 +425,27 @@ describe("Grant 발급 백링크: 동의 기록의 grantIds에 조건부 ADD, �
   });
 
   test("백링크 쓰기가 실패하면 Grant 발급도 실패하고 Grant 쓰기는 일어나지 않는다(fail-closed)", async () => {
-    const client = recordingClient(new Error("throttle"));
+    // 기존 항목 읽기(Get)는 성공하고, 쓰기만 실패한다. 발급 쓰기는 백링크 트랜잭션 1회뿐이다(R8 MAJOR).
+    const sent = [];
+    const client = { send: async (cmd) => { sent.push(cmd); if (cmd instanceof fakeCommands.GetCommand) return {}; throw new Error("throttle"); } };
     const backlink = createGrantBacklink({ client, commands: fakeCommands, tableName: "t" });
     const adapterFor = createDynamoAdapterFactory({ client, commands: fakeCommands, tableName: "live-token-table", grantBacklink: backlink });
     const scope = { consentRef: "ref-x", consentedAt: 100, version: "ver-x", transactionId: "tx-x-0000000001" };
     await assert.rejects(grantConsentScope.run(scope, () => adapterFor("Grant").upsert("test-only-grant-2", { accountId: ACCOUNT, clientId: CLIENT, grantId: "test-only-grant-2" }, 3600)));
-    assert.equal(client.sent.length, 1); // 백링크 시도 1회뿐, Grant Put 없음
-    assert.equal(client.sent[0].constructor.name, "TransactWriteCommand");
+    assert.equal(sent.filter((c) => c instanceof fakeCommands.TransactWriteCommand).length, 1, "쓰기 시도는 백링크 트랜잭션 1회뿐");
+    assert.equal(sent.filter((c) => c.constructor.name === "PutCommand").length, 0, "Grant 단독 Put 없음");
   });
 
-  test("백링크가 성공하면 Grant 쓰기 전에 백링크가 먼저 일어난다", async () => {
-    const client = recordingClient();
+  test("Grant 쓰기는 백링크와 같은 트랜잭션 항목으로 전달되고, 별도 Put은 없다(R8 MAJOR)", async () => {
     const order = [];
-    const backlink = async (args) => { order.push(`backlink:${args.grantId}`); };
+    const seen = [];
+    const backlink = async (args) => { seen.push(args); order.push("backlink:" + args.grantId); };
     const adapterFor = createDynamoAdapterFactory({ client: { send: async (cmd) => { order.push(cmd.constructor.name); return {}; } }, commands: fakeCommands, tableName: "live-token-table", grantBacklink: backlink });
     await adapterFor("Grant").upsert("test-only-grant-3", { accountId: ACCOUNT, clientId: CLIENT, grantId: "test-only-grant-3" }, 3600);
-    assert.equal(order[0], "backlink:test-only-grant-3");
-    assert.ok(order.indexOf("backlink:test-only-grant-3") < order.findIndex((x) => x !== order[0]));
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].extraItems.length, 1);
+    assert.equal(seen[0].extraItems[0].Put.Item.pk, "Grant#test-only-grant-3");
+    assert.equal(order.includes("PutCommand"), false, "Grant는 백링크 트랜잭션에서만 쓴다");
   });
 
   test("O472-M02 grantIdsOf: Set·배열은 목록, 기록 부재·grantIds 부재·형식 오류는 null(확정 불가, 빈 목록이 아니다)", () => {

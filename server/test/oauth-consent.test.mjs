@@ -1149,3 +1149,40 @@ describe("라운드 7 · 해제 h2 분기: 기존 ttl이 하한보다 작으면 
     assert.equal(rec.ttl, floor);
   });
 });
+
+describe("R8 MINOR · 쓰기 재시도는 신선도를 다시 판정한다(계약 §10.2(f))", () => {
+  // 첫 시도는 에폭 조건 실패(적용 안 됨)로 돌려서 재시도를 강제한다. 재시도 전에 시계를 옮긴다.
+  function raceSetup(advanceTo) {
+    const ddb = createFakeDynamo();
+    let clock = T1;
+    let first = true;
+    const client = {
+      config: { maxAttempts: 1 },
+      send: async (cmd) => {
+        if (cmd instanceof commands.TransactWriteCommand && first) {
+          first = false;
+          clock = advanceTo;
+          const err = new Error("cancelled");
+          err.name = "TransactionCanceledException";
+          err.CancellationReasons = [{ Code: "ConditionalCheckFailed" }, { Code: "None" }];
+          throw err;
+        }
+        return ddb.client.send(cmd);
+      },
+    };
+    const store = createConsentStore({ familyComplete: async () => true, client, commands, tableName: TABLE, now: () => clock, syncState: SYNCED });
+    return { ddb, store };
+  }
+  const args = { accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "retry-fresh" };
+
+  test("재시도 사이에 신선도 창(70초)을 벗어나면 옛 동의는 쓰지 않고 stale로 거부한다", async () => {
+    const { ddb, store } = raceSetup(T1 + 200);
+    assert.deepEqual(await store.record(args), { written: false, reason: "stale" });
+    assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }), undefined, "거부된 재시도는 기록을 남기지 않는다");
+  });
+
+  test("재시도 사이에도 신선도가 유지되면 재시도는 성공한다(회귀 방지)", async () => {
+    const { store } = raceSetup(T1 + 30);
+    assert.deepEqual(await store.record(args), { written: true, idempotent: false });
+  });
+});
