@@ -35,7 +35,6 @@ export function createNoRetryDocumentClient(lib, { DynamoDBClient }) {
 // 미연결 Identity 포트. 호출되면 던진다(거짓 성공 금지). 가입 예약이 실패하면 수락이 실패로 끝난다.
 export const unconnectedIdentityPort = Object.freeze({
   async reserveSignup() { throw new Error(UNCONNECTED); },
-  async findAccountByApplicationId() { throw new Error(UNCONNECTED); },
   async getSignupState() { throw new Error(UNCONNECTED); },
 });
 

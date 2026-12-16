@@ -22,8 +22,7 @@ function setup(identityFor) {
   const invites = createInviteStore(opts);
   const accounts = new Map();
   const identityPort = identityFor ? identityFor(accounts) : {
-    async getSignupState(id) { return accounts.has(id) ? "completed" : "not_started"; },
-    async findAccountByApplicationId(id) { return accounts.has(id) ? { accountId: accounts.get(id) } : null; },
+    async getSignupState(id) { return { state: accounts.has(id) ? "completed" : "not_started", accountId: accounts.get(id) }; },
   };
   const signup = createSignupStore({ ...opts, identityPort });
   const app = () => fake.dump().find((r) => r.item.pk.startsWith("BetaApplication#")).item;
@@ -41,8 +40,7 @@ function setup(identityFor) {
 test("정상 완료의 만료 경계: Identity 조회 중에 만료 시각에 도달하면 쓰기 조건이 막고 상태는 바뀌지 않는다", async () => {
   let setClock = null;
   const s = setup((accounts) => ({
-    async getSignupState(id) { if (setClock) setClock(); return accounts.has(id) ? "completed" : "not_started"; },
-    async findAccountByApplicationId(id) { return accounts.has(id) ? { accountId: accounts.get(id) } : null; },
+    async getSignupState(id) { if (setClock) setClock(); return { state: accounts.has(id) ? "completed" : "not_started", accountId: accounts.get(id) }; },
   }));
   const { ticket, ticketExpiresAt, applicationId } = await s.consumed();
   s.accounts.set(applicationId, "acct-write-boundary");
@@ -72,9 +70,9 @@ test("확정 부분 실패 복구는 티켓이 만료된 뒤에도 허용되어 
 test("증거 없는 복구는 거부한다: 진행 중(in_progress)·알 수 없음(unknown)·계정 증거 없음이면 상태가 바뀌지 않는다", async () => {
   for (const variant of ["in_progress", "unknown", "completed-without-account"]) {
     const s = setup((accounts) => ({
-      async getSignupState(id) { return variant === "completed-without-account" ? "completed" : variant; },
-      async findAccountByApplicationId(id) {
-        return variant === "completed-without-account" || accounts.has(id) ? (accounts.has(id) ? { accountId: accounts.get(id) } : null) : null;
+      async getSignupState(id) {
+        if (variant === "completed-without-account") return { state: "completed", accountId: null };
+        return { state: variant };
       },
     }));
     const { ticket, ticketExpiresAt, applicationId } = await s.consumed();
@@ -89,8 +87,7 @@ test("증거 없는 복구는 거부한다: 진행 중(in_progress)·알 수 없
 
 test("정상 완료 경로도 확정 상태가 completed가 아니면 가입 완료를 거부한다", async () => {
   const s = setup((accounts) => ({
-    async getSignupState() { return "in_progress"; },
-    async findAccountByApplicationId(id) { return accounts.has(id) ? { accountId: accounts.get(id) } : null; },
+    async getSignupState() { return { state: "in_progress" }; },
   }));
   const { ticket, applicationId } = await s.consumed();
   s.accounts.set(applicationId, "acct-p");

@@ -167,8 +167,7 @@ test("[Identity 완료 복구] 세대 A가 가입 티켓을 받은 뒤 완료 �
   let s;
   let hooked = false;
   const identityPort = {
-    async getSignupState() { return "completed"; },
-    async findAccountByApplicationId() {
+    async getSignupState() {
       if (!hooked) {
         hooked = true;
         // 완료 확정을 읽은 뒤 세대가 바뀐다. 새 세대 B는 가입 티켓을 가진 상태(signup_pending)까지 간다.
@@ -177,7 +176,7 @@ test("[Identity 완료 복구] 세대 A가 가입 티켓을 받은 뒤 완료 �
         const bIssued = await s.inviteStore.issueInvite({ email: EMAIL });
         await s.inviteStore.consumeInvite({ token: bIssued.token });
       }
-      return { accountId: ACCOUNT_ID };
+      return { state: "completed", accountId: ACCOUNT_ID };
     },
   };
   s = setup({ identityPort });
@@ -203,10 +202,9 @@ test("[롤백] 세대 A가 가입 티켓을 기록한 뒤 롤백 쓰기 직전�
     // 첫 확인은 not_started(재발급 경로 진입), 티켓 기록 뒤 두 번째 확인이 실패하면 operator는 방금 기록한 티켓을 롤백한다.
     async getSignupState() {
       stateReads += 1;
-      if (stateReads === 1) return "not_started";
+      if (stateReads === 1) return { state: "not_started" };
       throw new Error("identity unavailable");
     },
-    async findAccountByApplicationId() { return null; },
   };
   s = setup({ identityPort });
   const a = await s.apps.submitApplication({ email: EMAIL, name: "세대 A" });
@@ -274,8 +272,7 @@ test("[공개 완료 M02] 이전 세대의 공개 완료 요청은 같은 이메
   let s;
   let hooked = false;
   const identityPort = {
-    async getSignupState() { return "completed"; },
-    async findAccountByApplicationId() {
+    async getSignupState() {
       if (!hooked) {
         hooked = true;
         // A의 완료 확인 뒤 세대 B를 만들고 B를 가입 완료까지 보낸다. 옛 구현은 같은 레코드의 완료 상태를 A의 성공으로 셌다.
@@ -285,7 +282,7 @@ test("[공개 완료 M02] 이전 세대의 공개 완료 요청은 같은 이메
         const bDone = await s.signup.completeSignup({ ticket: bConsumed.signupTicket });
         assert.equal(bDone.ok, true, "전제: 세대 B가 가입 완료됐다");
       }
-      return { accountId: ACCOUNT_ID };
+      return { state: "completed", accountId: ACCOUNT_ID };
     },
   };
   s = setup({ identityPort });
@@ -302,7 +299,7 @@ test("[공개 완료 M02] 이전 세대의 공개 완료 요청은 같은 이메
 });
 
 test("[운영자 복구 M02] 복구 조건이 실패한 뒤 다른 세대가 가입 완료 상태면 login을 돌려주지 않는다", async () => {
-  const s = setup({ identityPort: { async getSignupState() { return "not_started"; }, async findAccountByApplicationId() { return null; } } });
+  const s = setup({ identityPort: { async getSignupState() { return { state: "not_started" }; } } });
   const a = await s.apps.submitApplication({ email: EMAIL, name: "세대 A" });
   await s.apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-gen-op-login" });
   const issued = await s.inviteStore.issueInvite({ email: EMAIL });

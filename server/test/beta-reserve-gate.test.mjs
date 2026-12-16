@@ -77,6 +77,28 @@ test("예약 확정 뒤에만 티켓을 돌려준다(성공 경로)", async () =
   assert.equal(call.ticketExpiresAt, r.signupTicketExpiresAt);
 });
 
+// FAIL→PASS (계약 origin/main §3.11.7 499행: 응답 세대가 정본). 예약 확정 세대를 신청 항목에 남긴다.
+test("예약 확정 세대(generation)를 신청 항목에 기록한다", async () => {
+  const s = await setup();
+  const r = await s.gate.acceptInvite({ token: s.token });
+  assert.equal(r.ok, true);
+  const item = s.fake.dump().find((x) => x.item.pk.startsWith("BetaApplication#")).item;
+  assert.equal(item.signupGeneration, 1, "Identity 응답 세대를 신청 항목에 남긴다");
+  assert.equal(item.signupState, "signup_pending");
+});
+
+// 세대 기록에 실패하면 Identity에 예약은 남아도 티켓은 돌려주지 않는다(fail-closed, 복구는 Owner 재발급).
+test("세대 기록이 실패하면 티켓을 돌려주지 않는다", async () => {
+  const s = await setup();
+  const failing = {
+    consumeInvite: (...a) => s.invites.consumeInvite(...a),
+    recordReservedGeneration: async () => { throw new Error("write failed"); },
+  };
+  const gate = createSignupGate({ inviteStore: failing, identityPort: s.identity, now: () => 1_000_000 });
+  const r = await gate.acceptInvite({ token: s.token });
+  assert.deepEqual(r, { ok: false, reason: "reserve_unconfirmed" });
+});
+
 test("reserveSignup이 던지면(응답 유실) 티켓을 돌려주지 않는다", async () => {
   const s = await setup({ mode: "throw" });
   const r = await s.gate.acceptInvite({ token: s.token });

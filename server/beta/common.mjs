@@ -292,33 +292,26 @@ export function createTable({ client, commands, tableName }) {
 }
 
 /**
- * identityPort.findAccountByApplicationId(applicationId) → { accountId } | null.
- * 신청 ID만 넘긴다(이메일·이메일 해시는 넘기지 않는다). 조회 실패·형식 오류는 던진다(호출자가 fail-closed로 처리한다).
+ * identityPort.getSignupState(applicationId, ownerEmail) → { state, accountId? }.
+ * 계약 platform-v2-auth-contract(origin/main f61a948) 481행: accountId는 state가 completed일 때만 돌아온다.
+ * 482행: 소유권 검증 입력은 ownerEmail(정규화 이메일)이다. Identity 소유권 비교에만 쓰며 로그·오류 메시지에 넣지 않는다.
+ * 반환: { state, accountId }. completed가 아니면 accountId는 null이다. completed인데 계정 ID가 없으면 accountId는 null이고
+ *   호출자가 확정 증거 부족으로 처리한다. 상태가 그 밖의 값이거나 계정 ID 형식이 맞지 않거나 조회가 실패하면 던진다(fail-closed).
  */
-export async function lookupAccount(identityPort, applicationId) {
-  if (typeof identityPort?.findAccountByApplicationId !== "function") {
-    throw new Error("identityPort.findAccountByApplicationId 주입이 없다");
-  }
-  const found = await identityPort.findAccountByApplicationId(applicationId);
-  if (found === null || found === undefined) return null;
-  if (typeof found.accountId !== "string" || !ACCOUNT_ID_FORMAT.test(found.accountId)) {
-    throw new Error("identityPort 응답 형식이 맞지 않다");
-  }
-  return found.accountId;
-}
-
-/**
- * identityPort.getSignupState(applicationId) → "none" | "not_started" | "in_progress" | "completed" | "unknown".
- * Identity 쪽 계약(신청 ID 기준 가입 멱등·결합 유일성·진행 중 조회)은 Identity 세션과 맞춘다. 이 모듈은 주입 인터페이스만 정의한다.
- * 그 밖의 값이거나 조회가 실패하면 던진다(호출자는 fail-closed로 처리한다).
- */
-export async function lookupSignupState(identityPort, applicationId) {
+export async function lookupSignupState(identityPort, applicationId, ownerEmail) {
   if (typeof identityPort?.getSignupState !== "function") {
     throw new Error("identityPort.getSignupState 주입이 없다");
   }
-  const state = await identityPort.getSignupState(applicationId);
+  if (typeof ownerEmail !== "string" || ownerEmail === "") throw new Error("identityPort 조회에 소유 이메일이 필요하다");
+  const res = await identityPort.getSignupState(applicationId, ownerEmail);
+  const state = res?.state;
   if (!SIGNUP_IDENTITY_STATES.has(state)) throw new Error("identityPort 가입 상태 응답이 맞지 않다");
-  return state;
+  if (state !== "completed") return { state, accountId: null };
+  if (res.accountId === undefined || res.accountId === null) return { state, accountId: null };
+  if (typeof res.accountId !== "string" || !ACCOUNT_ID_FORMAT.test(res.accountId)) {
+    throw new Error("identityPort 완료 응답의 계정 ID 형식이 맞지 않다");
+  }
+  return { state, accountId: res.accountId };
 }
 
 /**

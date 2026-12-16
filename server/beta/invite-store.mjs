@@ -161,5 +161,26 @@ export function createInviteStore({
     return { ok: false, reason: "replaced" };
   }
 
-  return { issueInvite, inspectInvite, consumeInvite };
+  /**
+   * reserveSignup 확정 뒤 Identity가 돌려준 세대를 신청 항목에 남긴다(계약 origin/main §3.11.7 499행: 응답 세대가 정본).
+   * 신청 ID·현재 가입 티켓 해시·signup_pending이 그대로일 때만 쓴다. 조건이 맞지 않거나 쓰지 못하면 false다.
+   */
+  async function recordReservedGeneration({ email, applicationId, ticketHash, generation }) {
+    if (!(await verifyNoRetryClient(client))) return false;
+    if (!Number.isInteger(generation) || generation < 1) return false;
+    return table.updateIf({
+      pk: applicationPk(normalizeEmail(email)),
+      condition: "#applicationId = :aid AND #signupTicketHash = :th AND #signupState = :pending",
+      update: "SET #signupGeneration = :g",
+      names: {
+        "#applicationId": "applicationId",
+        "#signupTicketHash": "signupTicketHash",
+        "#signupState": "signupState",
+        "#signupGeneration": "signupGeneration",
+      },
+      values: { ":aid": applicationId, ":th": ticketHash, ":pending": SIGNUP_STATE.PENDING, ":g": generation },
+    });
+  }
+
+  return { issueInvite, inspectInvite, consumeInvite, recordReservedGeneration };
 }

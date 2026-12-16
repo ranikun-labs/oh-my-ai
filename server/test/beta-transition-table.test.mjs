@@ -38,8 +38,11 @@ function setup({ identity = [], account = false, plan = {}, failGetAfter = false
   const owner = createOwnerContext({ approvalRef: "RPL-464-transition" });
   let calls = 0;
   const identityPort = {
-    async getSignupState() { const s = identity[calls] ?? "not_started"; calls += 1; return s; },
-    async findAccountByApplicationId() { return account ? { accountId: "acct-transition-1" } : null; },
+    async getSignupState() {
+      const s = identity[calls] ?? "not_started";
+      calls += 1;
+      return s === "completed" ? { state: s, accountId: account ? "acct-transition-1" : null } : { state: s };
+    },
   };
   const operator = createOperator({ ...opts, identityPort });
 
@@ -175,9 +178,9 @@ for (const [name, row, exp, rec] of ROWS) {
 test("getSignupState 값 5개(none, not_started, in_progress, completed, unknown)는 구분되고, 그 밖의 값은 거부된다", async () => {
   const { lookupSignupState } = await import("../beta/common.mjs");
   for (const v of ["none", "not_started", "in_progress", "completed", "unknown"]) {
-    assert.equal(await lookupSignupState({ getSignupState: async () => v }, "app-x"), v);
+    assert.equal((await lookupSignupState({ getSignupState: async () => ({ state: v }) }, "app-x", "a@example.com")).state, v);
   }
-  await assert.rejects(() => lookupSignupState({ getSignupState: async () => "started" }, "app-x"));
+  await assert.rejects(() => lookupSignupState({ getSignupState: async () => ({ state: "started" }) }, "app-x", "a@example.com"));
 });
 
 // 가입 진행(signup-store) 규칙: not_started+유효 → resume, not_started+만료 → 재발급 안내, none → reserve 재시도 전용(거부).
@@ -196,7 +199,7 @@ test("가입 진행: not_started는 유효하면 resume, 만료면 재발급 안
     const issued = await s.invites.issueInvite({ email: EMAIL });
     const c = await s.invites.consumeInvite({ token: issued.token });
     assert.equal(c.ok, true);
-    const store = createSignupStore({ ...s.opts, identityPort: { getSignupState: async () => state, findAccountByApplicationId: async () => null } });
+    const store = createSignupStore({ ...s.opts, identityPort: { getSignupState: async () => ({ state }) } });
     if (!live) s.setTime(c.signupTicketExpiresAt + 1);
     const r = await store.resolveSignupState({ ticket: c.signupTicket });
     if (want === "resume") assert.deepEqual(r, { action: "resume_signup", expiresAt: c.signupTicketExpiresAt }, `${state}`);
