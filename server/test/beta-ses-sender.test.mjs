@@ -168,4 +168,3 @@ test("[SES] 발송 과정의 로그·표준출력에는 이메일 주소와 토�
   assert.equal(text.includes(token), false, "로그에 토큰이 없다");
   assert.equal(JSON.stringify(s.fake.dump()).includes(token), false, "저장 항목에 토큰 원문이 없다");
 });
-
