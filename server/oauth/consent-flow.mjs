@@ -13,7 +13,7 @@
 import { readCookie, INTERACTION_COOKIE } from "./identity-bridge.mjs";
 import { isValidConsent } from "./consent-store.mjs";
 import { judgeAccount } from "./account-policy.mjs";
-import { grantConsentScope, StorageUnavailableError } from "./dynamo-adapter.mjs";
+import { DEFAULT_CLOCK_SKEW_SECONDS, grantConsentScope, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
 const isNumber = (v) => typeof v === "number" && Number.isFinite(v);
 const NO_STORE = { "content-type": "application/json", "cache-control": "no-store" };
@@ -79,17 +79,21 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     //    트랜잭션: 시작 기록이 있어야 하고(없으면 만료·미설정 → fail-closed), 아직 닫히지 않았어야 하며,
     //    동의는 이 트랜잭션이 시작되기 전에 기록된 것이어야 한다(consentedAt < 시작). 재동의 뒤 같은 트랜잭션은 열리지 않는다(D1·D7).
     const accountOk = judgeAccount(status, { at }).ok === true;
-    const recordOk = record !== undefined && record !== null && isNumber(record.consentedAt) && typeof record.consentRef === "string";
+    // 미래 시각 기록은 시계 오차 허용폭을 넘으면 무효다(fail-closed). 시작 시각과의 순서 비교는 하지 않는다.
+    const recordOk = record !== undefined && record !== null && isNumber(record.consentedAt) && typeof record.consentRef === "string"
+      && record.consentedAt <= at + DEFAULT_CLOCK_SKEW_SECONDS;
     // 논리 만료(expiresAt)·닫힘·발급 여부를 함께 본다(R5-M02). TTL 삭제와 무관하게 만료된 트랜잭션은 열리지 않는다.
     const txOpen = tx !== undefined && tx.closedAt === undefined && tx.issuedAt === undefined && tx.expiresAt > at;
-    // 고정된 식별값이 있으면 기록이 정확히 그 값이어야 한다(R5-M01). 첫 판정에서는 기록이 이 트랜잭션 시작 전의 것이어야 한다.
+    // 적격성은 시간 비교가 아니라 버전으로 본다(R6). 고정 뒤에는 기록의 버전 토큰이 고정값과 정확히 같아야 한다.
+    // 고정 전 적격성(시작 이후 변경 금지)은 고정 쓰기의 에폭 조건이 맡는다(pinAuthorizationBinding).
     const identityOk = recordOk && (tx?.bound !== undefined
-      ? record.consentRef === tx.bound.consentRef && record.consentedAt === tx.bound.consentedAt
-      : record.consentedAt < tx?.startedAt);
+      ? record.consentRef === tx.bound.consentRef && record.consentedAt === tx.bound.consentedAt && record.consentVersion === tx.bound.version
+      : typeof record.consentVersion === "string" && record.consentVersion !== "");
     const consentOk = accountOk && txOpen && identityOk && isValidConsent(record, status, { now: at, accountId, clientId, resource, scope, forReuse: true });
     const deny = async () => {
       // 발급 불가 상태를 원자적으로 닫는다(D7). 이미 닫혔으면(동시 요청 또는 재접근) 재동의 안내 없이 access_denied로 끝낸다.
-      const { closed: justClosed } = await consentStore.closeAuthorizationTransaction({ transactionId, at }).catch((err) => {
+      // 만료 판정 시각은 쓰기 직전에 새로 읽는다(R6-M02). 핸들러 시작 때의 at을 다시 쓰지 않는다.
+      const { closed: justClosed } = await consentStore.closeAuthorizationTransaction({ transactionId, at: now() }).catch((err) => {
         if (err instanceof StorageUnavailableError) return { closed: null };
         throw err;
       });
@@ -112,21 +116,27 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     let pinned = tx;
     try {
       if (tx.bound === undefined) {
-        await consentStore.pinAuthorizationBinding({ transactionId, consentRef: record.consentRef, consentedAt: record.consentedAt, at });
+        // 고정은 시작 때의 에폭과 현재 기록의 버전을 한 조건부 쓰기에서 확인한다(R6). 에폭이 없는 옛 기록이면 고정하지 않는다.
+        if (!isNumber(tx.epochAtStart)) return deny();
+        await consentStore.pinAuthorizationBinding({
+          transactionId, accountId, clientId, consentRef: record.consentRef, consentedAt: record.consentedAt,
+          version: record.consentVersion, epochAtStart: tx.epochAtStart, at: now(),
+        });
         pinned = await consentStore.getAuthorizationTransaction(transactionId);
       }
     } catch (err) {
       if (err instanceof StorageUnavailableError) return UNAVAILABLE();
       throw err;
     }
-    const sameBinding = pinned?.bound !== undefined && pinned.bound.consentRef === record.consentRef && pinned.bound.consentedAt === record.consentedAt;
-    if (!sameBinding || pinned.closedAt !== undefined || pinned.issuedAt !== undefined || !(pinned.expiresAt > at)) return deny();
+    const sameBinding = pinned?.bound !== undefined && pinned.bound.consentRef === record.consentRef
+      && pinned.bound.consentedAt === record.consentedAt && pinned.bound.version === record.consentVersion;
+    if (!sameBinding || pinned.closedAt !== undefined || pinned.issuedAt !== undefined || !(pinned.expiresAt > now())) return deny();
 
-    // 5b) 발급 권한을 조건부로 확정한다(F110-M01). 고정된 식별값·만료 전·열림·미발급을 한 번의 조건부 쓰기에서 확인한다.
-    //     이미 닫혔거나 발급됐으면 grant를 만들지 않고 재동의 303 없이 access_denied로 끝낸다.
+    // 5b) 발급을 예약한다: TransactWriteItems로 Consent# 기록의 버전·식별값 ConditionCheck와 AuthTx 조건부 쓰기를 한 번에 한다(R6).
+    //     여기서 쓰는 issuedAt은 예약이다. 실제 Grant 저장(6)이 끝나야 발급이 확정된다. 예약 뒤 저장이 실패하면 예약은 남고 Grant는 없다(fail-closed).
     let claimed;
     try {
-      claimed = await consentStore.claimAuthorizationIssue({ transactionId, at, bound: pinned.bound });
+      claimed = await consentStore.claimAuthorizationIssue({ transactionId, accountId, clientId, at: now(), bound: pinned.bound });
     } catch (err) {
       if (err instanceof StorageUnavailableError) return UNAVAILABLE();
       throw err;
