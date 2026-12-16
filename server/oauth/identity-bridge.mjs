@@ -44,12 +44,12 @@ export function createLoginBridgeConsumer({ client, commands, tableName, now = (
           TableName: tableName,
           Key: { nonceHash: sha256Hex(nonce) },
           UpdateExpression: "SET #consumedAt = :at",
-          ConditionExpression: "attribute_exists(#nonceHash) AND attribute_not_exists(#consumedAt) AND #expiresAt > :at AND #purpose = :loginBridge AND #bindingHash = :binding AND #clientId = :clientId AND attribute_exists(#consentedAt)",
+          ConditionExpression: "attribute_exists(#nonceHash) AND attribute_not_exists(#consumedAt) AND #expiresAt > :at AND #purpose = :loginBridge AND #bindingHash = :binding AND #clientId = :clientId AND attribute_exists(#consentedAt) AND #consentedAt <= :nowPlusO2",
           ExpressionAttributeNames: {
             "#consumedAt": "consumedAt", "#nonceHash": "nonceHash", "#expiresAt": "expiresAt", "#purpose": "purpose",
             "#bindingHash": "bindingHash", "#clientId": "clientId", "#consentedAt": "consentedAt",
           },
-          ExpressionAttributeValues: { ":at": at, ":loginBridge": LOGIN_BRIDGE_PURPOSE, ":binding": bindingHash, ":clientId": clientId },
+          ExpressionAttributeValues: { ":at": at, ":loginBridge": LOGIN_BRIDGE_PURPOSE, ":binding": bindingHash, ":clientId": clientId, ":nowPlusO2": at + 10 },
           ReturnValues: "ALL_NEW",
         }));
       } catch (err) {
