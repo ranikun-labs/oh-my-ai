@@ -277,13 +277,23 @@ test("ON: 계정이 다르면 AWS 쓰기 전에 중단한다", () => {
 });
 
 test("ON: 환경변수가 하나라도 없으면 AWS를 한 번도 부르지 않고 중단한다", () => {
-  for (const missing of REQUIRED_ENV.filter((n) => n !== "OAUTH_ISSUER")) {
+  // OAUTH_ISSUER·OAUTH_CONSENT_TABLE은 기본값이 있어 빠져도 중단하지 않는다(별도 테스트).
+  for (const missing of REQUIRED_ENV.filter((n) => n !== "OAUTH_ISSUER" && n !== "OAUTH_CONSENT_TABLE")) {
     const ctx = setup();
     const r = run(ctx, ["deploy", "--account", ACCOUNT], { omitEnv: [missing] });
     assert.notEqual(r.status, 0, missing);
     assert.match(r.stderr, new RegExp(missing));
     assert.equal(r.calls, "", `${missing}: AWS 호출이 있었다`);
   }
+});
+
+test("ON: OAUTH_CONSENT_TABLE을 빼면 기본 dev-platform-oauth-state로 배포한다(Consent B)", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { omitEnv: ["OAUTH_CONSENT_TABLE"] });
+  assert.equal(r.status, 0, r.stderr);
+  const env = JSON.parse(fs.readFileSync(path.join(ctx.state, "last-env.json"), "utf8"));
+  assert.equal(env.Variables.OAUTH_CONSENT_TABLE, "dev-platform-oauth-state");
+  assert.deepEqual(Object.keys(env.Variables).sort(), [...REQUIRED_ENV].sort());
 });
 
 test("ON: OAUTH_RESOURCE_ID가 https가 아니면 AWS 호출 없이 중단한다", () => {
