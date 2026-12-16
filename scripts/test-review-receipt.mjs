@@ -2118,7 +2118,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   // PR 사실을 못 읽으면 거부한다.
   assert.match(reasonOf(guard(syncCmd(), { facts: null })), /다시 확인하지 못했거나/, "PR 사실을 못 읽으면 거부");
   // base 가 판정 뒤 바뀌었으면 거부한다(HEAD/Base 변경 뒤 병합 방지).
-  assert.match(reasonOf(guard(syncCmd(), { baseSha: "9".repeat(40) })), /base 가 바뀌었습니다/, "base SHA 가 바뀌면 거부");
+  assert.match(reasonOf(guard(syncCmd(), { baseSha: "9".repeat(40) })), /base·HEAD 가 바뀌었습니다/, "base SHA 가 바뀌면 거부");
   // 승격(base main)은 동기화 예외가 있어도 거부한다.
   assert.match(reasonOf(guard(syncCmd(), { base: "main" })), /Owner 확인 대상/, "main 승격은 Owner 확인 대상");
   // 일반 rebase 경로는 그대로 검수 단계로 간다(판정 회귀 없음).

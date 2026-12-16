@@ -238,6 +238,16 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
       out.pathGuard = pg.value;
     }
   }
+  // RPL-526 R2(M-01): 정책에 명시한 저장소의 통합 브랜치는 경로 허용 목록이 반드시 있어야 한다. 없으면 fail-closed 로 통합 브랜치를 줄인다.
+  // 목록이 없는 저장소가 열려 있는 상태를 만들지 않는다(oh-my-ai 는 하네스 저장소라 목록 없이도 기존 계약을 따른다).
+  if (out.sources.integration === "policy-file") {
+    const unguarded = Object.keys(out.integration.repos).filter((r) => r !== HARNESS_REPO && !out.pathGuard.repos[r]);
+    if (unguarded.length > 0) {
+      out.integration = FAILSAFE_INTEGRATION_BASES;
+      out.sources.integration = "failsafe";
+      out.warnings.push(`integration_path_guard: ${unguarded.join(", ")} 의 경로 허용 목록이 없어 통합 브랜치를 fail-safe 기준으로 줄입니다`);
+    }
+  }
   // 키가 없으면 기본값(경고 없음). 값이 있는데 rebase 가 아니면 경고하고 rebase 로 둔다(더 넓은 방식으로 넓히지 않는다).
   const declared = raw?.merge_methods;
   const v = declared && typeof declared === "object" && !Array.isArray(declared) ? declared.integration : (declared === undefined ? undefined : null);
@@ -341,12 +351,90 @@ export function pureSyncVerdict({ repo, sha, base, facts, delta }) {
   if (facts.mergeable !== true || facts.mergeableState === "dirty") return fail("충돌 없음을 확인하지 못함");
   // 실제로 가져올 main 커밋이 있어야 한다(identical·behind 는 동기화가 아니다).
   if (facts.compareStatus !== "ahead" && facts.compareStatus !== "diverged") return fail("가져올 main 커밋이 없거나 base 가 main 보다 앞섬");
-  if (!Array.isArray(facts.files) || facts.files.length >= SYNC_FILES_LIMIT) return fail("변경 파일 목록을 확인하지 못함");
+  if (!Array.isArray(facts.files) || facts.files.length === 0 || facts.files.length >= SYNC_FILES_LIMIT) return fail("변경 파일 목록을 확인하지 못함(빈 목록 포함)");
   if (!delta || !Array.isArray(delta.boundary_paths)) return fail("경계 정책을 읽지 못함");
-  const boundary = facts.files.filter((f) => isBoundaryPath(f, delta));
-  if (boundary.length > 0) return fail(`안전 경계 파일 포함(Owner 확인 대상): ${boundary.slice(0, 3).join(", ")}`);
-  return { ok: true, reason: "순수 동기화(main 현재 끝, 충돌 없음, 경계 파일 없음)" };
+  // RPL-526 R2(M-03): 기존 Owner 확인 경로(보호 규칙 파일·경계 경로·신뢰 루트)를 그대로 쓴다. 새 목록을 만들지 않는다.
+  const owner = facts.files.filter((f) => isOwnerConfirmPath(f, { delta }));
+  if (owner.length > 0) return fail(`Owner 확인 경로 포함(보호 규칙·경계·신뢰 루트): ${owner.slice(0, 3).join(", ")}`);
+  return { ok: true, reason: "순수 동기화(main 현재 끝, 충돌 없음, Owner 확인 경로 없음)" };
 }
+
+// RPL-526 R2(M-02): 파일 목록 텍스트("이름\t이전이름" 줄)를 PR 의 changed_files 개수와 대조한다. 이전 경로(rename)도 검사 목록에 넣는다.
+// 개수가 다르거나 빈 목록·빈 이름이면 null(확인 불가 → 호출자는 거부한다).
+export function parsePrFileRecords(text, changedFilesCount) {
+  if (typeof text !== "string" || !Number.isInteger(changedFilesCount) || changedFilesCount <= 0) return null;
+  const lines = text.split("\n").filter((l) => l !== "");
+  if (lines.length !== changedFilesCount) return null;
+  const names = [];
+  for (const line of lines) {
+    const [file, prev = ""] = line.split("\t");
+    if (!file) return null;
+    names.push(file);
+    if (prev) names.push(prev);
+  }
+  return names;
+}
+
+// RPL-526 R2(M-04): 같은 PR 상세 응답 하나에서 Base 이름·Base SHA·HEAD 를 고정한다. 파일 목록 조회 전후 상세가 다르면 null(경쟁으로 본다).
+export function buildPrMergeFacts({ detailBefore, detailAfter, mainTipSha, compareStatus, filesText }) {
+  const a = detailBefore;
+  const b = detailAfter;
+  if (!a || !b) return null;
+  const same = a.state === b.state && a.base?.ref === b.base?.ref && a.base?.sha === b.base?.sha && a.head?.ref === b.head?.ref && a.head?.sha === b.head?.sha;
+  if (!same) return null;
+  const files = parsePrFileRecords(filesText, a.changed_files);
+  if (!files) return null;
+  return {
+    state: a.state ?? null,
+    baseRepo: a.base?.repo?.full_name ?? null,
+    headRepo: a.head?.repo?.full_name ?? null,
+    baseRef: a.base?.ref ?? null,
+    baseSha: a.base?.sha ?? null,
+    headRef: a.head?.ref ?? null,
+    headSha: a.head?.sha ?? null,
+    mergeable: a.mergeable ?? null,
+    mergeableState: a.mergeable_state ?? null,
+    mainTipSha: mainTipSha || null,
+    compareStatus: compareStatus || null,
+    files,
+  };
+}
+
+// RPL-526 R2: GitHub 읽기 API 만 호출한다(PR 상세 → main 끝 → 비교 → 파일 목록 → PR 상세 재확인). 하나라도 실패하면 null.
+export function prMergeFacts(repo, pr, cwd, processEnv = process.env) {
+  const gh = (args) => execFileSync("gh", ["api", ...args], {
+    cwd, env: processEnv, encoding: "utf8", timeout: GIT_TIMEOUT_MS * 3, stdio: ["ignore", "pipe", "ignore"],
+  });
+  try {
+    const before = JSON.parse(gh([`repos/${repo}/pulls/${pr}`]));
+    const mainTipSha = gh([`repos/${repo}/git/ref/heads/main`, "--jq", ".object.sha"]).trim();
+    const compareStatus = gh([`repos/${repo}/compare/${before.base.sha}...${before.head.sha}`, "--jq", ".status"]).trim();
+    const filesText = gh([`repos/${repo}/pulls/${pr}/files`, "--paginate", "--jq", ".[] | [.filename, (.previous_filename // \"\")] | @tsv"]);
+    const after = JSON.parse(gh([`repos/${repo}/pulls/${pr}`]));
+    const facts = buildPrMergeFacts({ detailBefore: before, detailAfter: after, mainTipSha, compareStatus, filesText });
+    if (facts) {
+      facts.baseRepo = before.base?.repo?.full_name ?? null;
+      facts.headRepo = before.head?.repo?.full_name ?? null;
+      facts.mergeable = before.mergeable ?? null;
+      facts.mergeableState = before.mergeable_state ?? null;
+    }
+    return facts;
+  } catch {
+    return null;
+  }
+}
+
+// RPL-526 R2(M-01): 경로 허용 목록 판정. 훅·pr-finish·CLI 가 모두 verifyReviewReceipt 를 거치므로 이 한 함수를 같이 쓴다.
+// 목록이 없는 저장소는 null(검사 없음). 파일 목록이 없거나 비었으면 확인 불가(거부). 목록 밖 파일이 하나라도 있으면 사유 문자열.
+export function pathGuardProblem(repo, files, branchPolicy) {
+  const spec = branchPolicy?.pathGuard?.repos?.[repo];
+  if (!spec) return null;
+  if (!Array.isArray(files) || files.length === 0) return "변경 파일 목록을 확인하지 못해 경로 허용 목록을 판정할 수 없습니다(Owner 확인 대상)";
+  const outside = files.filter((f) => !spec.allowGlobs.some((g) => globMatches(g, f)));
+  return outside.length > 0 ? `허용 경로 밖 파일이 있어 Owner 확인 대상입니다(${outside.slice(0, 3).join(", ")})` : null;
+}
+
+const HARNESS_REPO = "ranikun-labs/oh-my-ai";
 
 // RPL-526: integration_path_guard 의 allow_globs 판정에 쓰는 glob 매칭(정책 파일의 glob 문법과 같다).
 export function globMatches(glob, file) {
@@ -1233,8 +1321,8 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   return { ok: true, evidence };
 }
 
-// 병합 직전 검증의 단일 진입점. 파일 읽기와 로컬 git diff(delta 전용)만 쓰며 네트워크를 쓰지 않는다.
-export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, policyTrust, policySnapshot, harnessDevSha, root, cwd = process.cwd(), base: baseRef, baseSha, resolveBase, branchPolicy }) {
+// 병합 직전 검증의 단일 진입점. 파일 읽기와 로컬 git diff(delta 전용)를 쓴다. 경로 허용 목록이 있는 저장소만 PR 사실을 GitHub 읽기 API 로 확인한다(RPL-526 R2).
+export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, policyTrust, policySnapshot, harnessDevSha, root, cwd = process.cwd(), base: baseRef, baseSha, resolveBase, branchPolicy, prFacts }) {
   // RPL-366 R3 B: 정책 출처는 하네스 고정 스냅샷 하나다. 브랜치 정책과 경계·등급 정책이 같은 SHA 에서 읽힌다.
   const trust = policyTrust ?? (policyPath === DEFAULT_POLICY_PATH ? "base-ref" : "file");
   let snap = policySnapshot ?? null;
@@ -1247,6 +1335,16 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
     policy = loadReviewPolicyTrusted(policyPath, { trust, snapshot: snap ?? undefined, harnessDevSha });
   } catch (e) {
     return { ok: false, stopped_reason: e.reason ?? RECEIPT_REASON.policy, message: e.message };
+  }
+  // RPL-526 R2(M-01·M-04): 경로 허용 목록이 있는 저장소의 병합은 같은 PR 사실(한 번 고정)로 HEAD·Base·경로를 먼저 확인한다.
+  // 훅·pr-finish·CLI 가 모두 이 함수를 거치므로 판정이 같다. 사실을 못 얻으면 거부한다(fail-closed).
+  if (bp?.pathGuard?.repos?.[repo] !== undefined) {
+    const facts = prFacts ? prFacts() : prMergeFacts(repo, pr, cwd, env);
+    if (!facts) return { ok: false, stopped_reason: RECEIPT_REASON.invalid, message: "PR 사실을 GitHub 에서 확인하지 못해 거부합니다(fail-closed)" };
+    if (facts.headSha !== sha) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR HEAD 가 검사 대상 SHA 와 다릅니다" };
+    if (typeof baseRef === "string" && facts.baseRef !== baseRef) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR base 이름이 검사 대상과 다릅니다" };
+    const problem = pathGuardProblem(repo, facts.files, bp);
+    if (problem) return { ok: false, stopped_reason: RECEIPT_REASON.rejected, message: problem };
   }
   let file;
   let rootDir;
