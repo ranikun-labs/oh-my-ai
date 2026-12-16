@@ -65,8 +65,6 @@ export const applicationPk = (email) => `BetaApplication#${emailKey(email)}`;
 export const tokenLookupPk = (tokenHash) => `BetaInviteToken#${tokenHash}`;
 export const signupTicketPk = (ticketHash) => `BetaSignupTicket#${ticketHash}`;
 export const sendRecordPk = (email) => `BetaInviteSend#${emailKey(email)}`;
-// 신청 세대 번호 카운터(이메일 기준, 단조 증가). 신청을 삭제해도 지우지 않는다(삭제 뒤 새 세대가 옛 번호보다 커야 한다).
-export const generationSeqPk = (email) => `BetaGenerationSeq#${emailKey(email)}`;
 // 세대 결합 판정(단일 출처, D475 R6-m01): 읽은 신청 세대와 현재 기록의 세대가 같은지 본다. 재조회 판정에 이 함수만 쓴다.
 export const sameGeneration = (item, applicationId) =>
   typeof applicationId === "string" && applicationId !== "" && item?.applicationId === applicationId;

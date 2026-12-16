@@ -13,7 +13,7 @@ import { createOperator } from "../beta/operator.mjs";
 import { createOperatorEntry } from "../beta/operator-entry.mjs";
 import { createOwnerContext } from "../beta/owner-context.mjs";
 import { createSignupStore } from "../beta/signup-store.mjs";
-import { applicationPk, createTable, classifyCancellation, generationSeqPk, sendRecordPk } from "../beta/common.mjs";
+import { applicationPk, createTable, classifyCancellation, sendRecordPk } from "../beta/common.mjs";
 
 const TABLE = "beta-generation-race-test";
 const EMAIL = "generation-race@example.com";
@@ -328,15 +328,22 @@ test("[운영자 복구 M02] 복구 조건이 실패한 뒤 다른 세대가 가
   assert.equal(appRecord(s).accountId, "acct-other-gen", "B의 계정 연결은 그대로다");
 });
 
-test("[세대 번호 원자성] 같은 이메일 동시 신청에서도 카운터는 시도마다 한 번씩 올라 번호가 겹치지 않는다", async () => {
+test("[세대 번호 순서] 신청을 지우고 같은 이메일로 다시 만들면 새 세대 번호가 옛 번호보다 크다", async () => {
+  const s = setup();
+  const a = await s.apps.submitApplication({ email: EMAIL, name: "세대 A" });
+  const genA = appRecord(s).generation;
+  await replaceWithB(s, a.applicationId);
+  const genB = appRecord(s).generation;
+  assert.equal(Number.isSafeInteger(genA) && Number.isSafeInteger(genB), true, "세대 번호는 안전한 정수다");
+  assert.ok(genB > genA, "새 세대 번호가 옛 번호보다 크다");
+});
+
+test("[세대 번호 원자성] 같은 이메일 동시 신청 5건은 신청 레코드 1개만 남기고 세대 번호는 정수다", async () => {
   const s = setup();
   await Promise.all([1, 2, 3, 4, 5].map((i) => s.apps.submitApplication({ email: EMAIL, name: `동시 ${i}` })));
   const apps = s.fake.dump().filter((row) => row.item.pk === applicationPk(EMAIL));
   assert.equal(apps.length, 1, "신청 레코드는 하나다");
-  // 갱신 손실이 있으면 카운터가 5보다 작다. 조건부 쓰기 충돌은 다시 읽어 재시도해야 한다.
-  assert.equal(s.fake.rawGet(TABLE, { pk: generationSeqPk(EMAIL) }).n, 5, "시도 5건이 번호를 하나씩 얻었다");
-  const gen = appRecord(s).generation;
-  assert.ok(Number.isInteger(gen) && gen >= 1 && gen <= 5, "신청의 세대 번호는 시도 중 하나다");
+  assert.equal(Number.isSafeInteger(appRecord(s).generation), true, "세대 번호는 정수다");
 });
 
 test("[m01] 취소 사유가 섞여도 조건 실패가 있으면 쓰지 않은 것으로 판정하고 재시도하지 않는다", async () => {
