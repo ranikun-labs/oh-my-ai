@@ -336,9 +336,11 @@ export function loadReviewPolicy(policyPath = DEFAULT_POLICY_PATH) {
 
 // RPL-366 R3 C: 하네스 저장소를 읽는 git 호출은 호출자 환경의 저장소 지정 변수를 모두 뺀 env 로 실행한다.
 const GIT_ISOLATION_VARS = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE"];
+// RPL-366 F-01: 치환(replace) 객체를 끄면 ref SHA 가 가리키는 실제 내용(정책 파일·변경 파일·조상 관계)을 읽는다.
 export function isolatedGitEnv(base = process.env) {
   const env = { ...base };
   for (const k of GIT_ISOLATION_VARS) delete env[k];
+  env.GIT_NO_REPLACE_OBJECTS = "1";
   return env;
 }
 
@@ -602,7 +604,7 @@ export function changedPathsBetween(cwd, base, head) {
   try {
     // N4: -z 로 NUL 구분 + quotePath=false 로 non-ASCII 경로를 있는 그대로 받는다(인용된 경로가 경계 glob 을 빠져나가지 않게).
     const out = execFileSync("git", ["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "-z", base, head], {
-      cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS,
+      cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS, env: isolatedGitEnv(),
     });
     return out.split("\0").filter(Boolean);
   } catch {
@@ -673,7 +675,7 @@ export function buildCheckContext(receipt, { root, cwd }) {
 export function isAncestor(cwd, base, head) {
   if (!SHA_RE.test(base) || !SHA_RE.test(head)) return null;
   try {
-    execFileSync("git", ["merge-base", "--is-ancestor", base, head], { cwd, stdio: "ignore", timeout: GIT_TIMEOUT_MS });
+    execFileSync("git", ["merge-base", "--is-ancestor", base, head], { cwd, stdio: "ignore", timeout: GIT_TIMEOUT_MS, env: isolatedGitEnv() });
     return true;
   } catch (e) {
     return e.status === 1 ? false : null;
@@ -962,8 +964,8 @@ export function externalChangedPaths(cwd, base, head, apiBaseSha) {
   try {
     const localRef = exactRefSha(cwd, `refs/remotes/origin/${base}`);
     if (!localRef || localRef !== apiBaseSha) return null;
-    execFileSync("git", ["cat-file", "-e", `${apiBaseSha}^{commit}`], { cwd, stdio: ["ignore", "ignore", "ignore"], timeout: GIT_TIMEOUT_MS });
-    const mb = execFileSync("git", ["merge-base", apiBaseSha, head], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS }).trim();
+    execFileSync("git", ["cat-file", "-e", `${apiBaseSha}^{commit}`], { cwd, stdio: ["ignore", "ignore", "ignore"], timeout: GIT_TIMEOUT_MS, env: isolatedGitEnv() });
+    const mb = execFileSync("git", ["merge-base", apiBaseSha, head], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS, env: isolatedGitEnv() }).trim();
     return changedPathsBetween(cwd, mb, head);
   } catch {
     return null;
