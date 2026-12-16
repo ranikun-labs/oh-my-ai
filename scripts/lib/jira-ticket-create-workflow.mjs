@@ -113,10 +113,11 @@ const TARGET_ISSUE_TYPES = new Map([
 ]);
 
 // Epic은 Target 계약으로만 만든다(Legacy Create 우회 금지). 시작일 customfield_10015는 기본값에 기대지 않고 항상 명시한다.
-const EPIC_ISSUE_TYPES = new Set(["Epic", "에픽"]);
+// 공백과 대소문자를 무시하고 비교한다(" Epic ", "EPIC"도 Epic이다). 새 분류기나 Metadata 조회는 만들지 않는다.
+const EPIC_ISSUE_TYPES = new Set(["epic", "에픽"]);
 const EPIC_START_DATE = "customfield_10015";
 function isEpicIssueType(issueType) {
-  return EPIC_ISSUE_TYPES.has(issueType);
+  return EPIC_ISSUE_TYPES.has(normalizedText(issueType).toLowerCase());
 }
 
 function validSupplementalValue(id, value) {

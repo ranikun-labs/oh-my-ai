@@ -122,18 +122,21 @@ function assertBlockedBeforeSearch(name, config, pattern) {
 }
 
 // 0) M-01: Epic에 target_create가 없으면 Search·Create 전에 막는다. Legacy나 다른 경로로 대신 진행하지 않는다.
-{
+// R2: 대소문자·앞뒤 공백 변형도 같은 Epic으로 막는다(정확한 이름 "Epic"·"에픽"도 포함).
+for (const issueType of ["Epic", "에픽", "epic", "EPIC", " Epic ", " 에픽 "]) {
   const { target_create: omitted, ...noTargetMetadata } = baseMetadata(epicConfig());
   assert.equal(omitted !== undefined, true, "fixture carries target_create before removal");
   const adapter = countingAdapter();
-  const noTarget = await runJiraTicketCreateWorkflow({ adapter: adapter.adapter, contract, metadata: noTargetMetadata, approval: { current: true } });
-  assert.equal(noTarget.search_attempted, false, "Epic without Target: Search must not run");
-  assert.equal(noTarget.create_call_count, 0, "Epic without Target: Create 0");
-  assert.equal(noTarget.mutation_status, "0", "Epic without Target: mutation 0");
-  assert.deepEqual([adapter.calls.search, adapter.calls.create], [0, 0], "Epic without Target makes no Jira calls");
-  assert.match(noTarget.allowed_next_step, /Legacy Create 우회 금지/, "Epic without Target names the Legacy bypass rule");
-  console.log("PASS: epic-without-target-contract-blocked-before-search");
+  const noTarget = await runJiraTicketCreateWorkflow({ adapter: adapter.adapter, contract,
+    metadata: { ...noTargetMetadata, issue_type: issueType }, approval: { current: true } });
+  assert.equal(noTarget.search_attempted, false, `${JSON.stringify(issueType)} without Target: Search must not run`);
+  assert.equal(noTarget.create_call_count, 0, `${JSON.stringify(issueType)} without Target: Create 0`);
+  assert.equal(noTarget.mutation_status, "0", `${JSON.stringify(issueType)} without Target: mutation 0`);
+  assert.deepEqual([adapter.calls.search, adapter.calls.create], [0, 0],
+    `${JSON.stringify(issueType)} without Target makes no Jira calls`);
+  assert.match(noTarget.allowed_next_step, /Legacy Create 우회 금지/, `${JSON.stringify(issueType)} names the Legacy bypass rule`);
 }
+console.log("PASS: epic-variants-without-target-blocked-before-search");
 
 // 1) Preview: 필수 Target 필드와 요청 ID가 승인 대상 Snapshot에 포함된다.
 let step = begin(epicConfig());
