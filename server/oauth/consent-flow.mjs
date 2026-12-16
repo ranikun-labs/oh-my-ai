@@ -11,7 +11,7 @@
 // 로그인 성공이나 handoff의 consentedAt만으로는 허용하지 않는다. 판정은 동의 기록을 직접 읽어 한다.
 // 승인 POST나 CSRF 토큰은 없다. 이 경로는 상태를 바꾸는 입력을 받지 않는다(동의 기록은 Identity만 쓴다).
 import { readCookie, INTERACTION_COOKIE } from "./identity-bridge.mjs";
-import { authRequestKey, isValidConsent } from "./consent-store.mjs";
+import { isValidConsent } from "./consent-store.mjs";
 import { judgeAccount } from "./account-policy.mjs";
 import { grantConsentScope, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
@@ -55,43 +55,60 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     const clientId = details.params?.client_id;
     const scope = details.params?.scope;
     const resource = details.params?.resource;
-    if (typeof accountId !== "string" || accountId === "" || typeof clientId !== "string" || typeof scope !== "string" || typeof resource !== "string") {
+    // 인가 트랜잭션 식별자는 서버가 만든 cid다(D6). 없으면 이 요청을 식별할 수 없으니 거부한다.
+    const transactionId = details.cid;
+    if (typeof accountId !== "string" || accountId === "" || typeof clientId !== "string" || typeof scope !== "string" || typeof resource !== "string"
+      || typeof transactionId !== "string" || transactionId === "") {
       return DENIED();
     }
 
     const at = now();
     let status;
     let record;
-    let startedAt;
+    let tx;
     try {
       status = await accountStatusOf(accountId);
       record = await consentStore.get({ accountId, clientId });
-      // 인가 요청이 처음 시작된 시각(/authorize, O472-M01). 이 시각보다 뒤에 기록된 동의는 이 요청에 쓰지 않는다.
-      startedAt = await consentStore.getAuthorizationStart(authRequestKey(details.params));
+      tx = await consentStore.getAuthorizationTransaction(transactionId);
     } catch (err) {
       if (err instanceof StorageUnavailableError) return UNAVAILABLE();
       throw err;
     }
 
-    // 2) 계정 상태, 3) 동의 기록. 둘 중 하나라도 아니면 grant 없이 끝낸다.
-    //    묶인 값이 없거나, 지금 기록의 consentRef·consentedAt이 묶인 값과 다르면 재동의다(옛 요청이 새 동의로 Grant를 만들지 못하게 막는다).
-    // 동의가 이 요청의 시작 이전에 기록됐어야 한다(consentedAt < 시작 시각). 그렇지 않으면 재동의다.
-    //    요청 시작 뒤에 생긴 기록(해제 후 재동의 포함)은 옛 요청에 편승하지 못한다. 재동의 뒤 같은 요청은 다시 열리지 않는다(종료).
-    const boundOk = isNumber(startedAt) && record !== undefined && record !== null && record.consentedAt < startedAt;
+    // 2) 계정 상태, 3) 동의 기록, 4) 트랜잭션. 하나라도 아니면 grant 없이 끝낸다.
+    //    트랜잭션: 시작 기록이 있어야 하고(없으면 만료·미설정 → fail-closed), 아직 닫히지 않았어야 하며,
+    //    동의는 이 트랜잭션이 시작되기 전에 기록된 것이어야 한다(consentedAt < 시작). 재동의 뒤 같은 트랜잭션은 열리지 않는다(D1·D7).
+    const closed = tx?.closedAt !== undefined;
+    const boundOk = tx !== undefined && !closed && record !== undefined && record !== null && isNumber(record.consentedAt) && record.consentedAt < tx.startedAt;
     const accountOk = judgeAccount(status, { at }).ok === true;
     const consentOk = accountOk && boundOk && isValidConsent(record, status, { now: at, accountId, clientId, resource, scope, forReuse: true });
     if (!consentOk) {
-      // 이 요청이 시작된 뒤에 기록된 동의(재동의 결과)는 이 요청의 세대가 아니다. 재동의 경로로 또 보내지 않고 끝낸다(R1: 무한 303 방지).
-      // 재동의 뒤 Identity가 같은 uid로 돌아와도 같은 판정이 반복되지 않는다. 새 인가 요청만 새 세대로 묶는다.
-      const recordedAfterRequest = record !== undefined && record !== null && isNumber(record.consentedAt) && isNumber(startedAt) && record.consentedAt >= startedAt;
-      if (reconsentUrl && !recordedAfterRequest) return { statusCode: 303, headers: { location: reconsentUrl, "cache-control": "no-store" }, cookies: [], body: "" };
+      // 발급 불가 상태를 원자적으로 닫는다(D7). 이미 닫혔으면(동시 요청 또는 재접근) 재동의 안내 없이 access_denied로 끝낸다.
+      const { closed: justClosed } = await consentStore.closeAuthorizationTransaction({ transactionId, at }).catch((err) => {
+        if (err instanceof StorageUnavailableError) return { closed: null };
+        throw err;
+      });
+      if (justClosed === null) return UNAVAILABLE();
+      // 최초 1회만 재동의 경로로 보낸다(D1). 그 뒤 같은 트랜잭션은 access_denied다. 재동의 뒤 같은 uid로 돌아와도 303이 반복되지 않는다.
+      const recordedAfterRequest = record !== undefined && record !== null && isNumber(record.consentedAt) && isNumber(tx?.startedAt) && record.consentedAt >= tx.startedAt;
+      if (justClosed && reconsentUrl && !recordedAfterRequest && tx !== undefined) {
+        return { statusCode: 303, headers: { location: reconsentUrl, "cache-control": "no-store" }, cookies: [], body: "" };
+      }
+      // access_denied는 검증된 redirect_uri와 원래 state로 돌아간다(D3). oidc-provider가 state를 싣는다.
       const r = await invokeNode((req, res) => provider.interactionFinished(
         req, res, { error: "access_denied", error_description: "동의를 다시 받아야 한다" }, { mergeWithLastSubmission: false },
       ));
       return { statusCode: r.statusCode, headers: r.headers, cookies: r.cookies, body: "" };
     }
 
-    // 4) 요청된 scope·resource만 담은 grant. 라이브러리 동의 분기와 같은 방식으로 누락분(details)만 더한다.
+    // 5) 발급 직전 트랜잭션이 닫혔는지 다시 본다. 닫혔으면 grant를 만들지 않는다(D7).
+    const txNow = await consentStore.getAuthorizationTransaction(transactionId).catch((err) => {
+      if (err instanceof StorageUnavailableError) return UNAVAILABLE();
+      throw err;
+    });
+    if (txNow === undefined || txNow.closedAt !== undefined) return DENIED();
+
+    // 6) 요청된 scope·resource만 담은 grant. 라이브러리 동의 분기와 같은 방식으로 누락분(details)만 더한다.
     //    백링크(upsert)가 실패하면 save가 던진다. 백링크는 방금 검증한 consentRef·consentedAt과 기록이 같을 때만 연결된다(O472-M01).
     try {
       const grant = details.grantId
@@ -104,7 +121,7 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
       if (missing.missingResourceScopes) {
         for (const [indicator, list] of Object.entries(missing.missingResourceScopes)) grant.addResourceScope(indicator, list.join(" "));
       }
-      // 위에서 확인한 묶인 값(= 지금 기록과 같다). 백링크 조건이 이 값과 기록이 같을 때만 연결한다.
+      // 위에서 확인한 기록의 값(= 지금 기록과 같다). 백링크 조건이 이 값과 기록이 같을 때만 연결한다.
       const bound = { consentRef: record.consentRef, consentedAt: record.consentedAt };
       const grantId = await grantConsentScope.run(bound, () => grant.save());
       const r = await invokeNode((req, res) => provider.interactionFinished(

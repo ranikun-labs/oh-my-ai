@@ -98,7 +98,10 @@ export function readOAuthEnv(env) {
     return null;
   }
   const consentPath = pathOrNull(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.consentPath));
-  const reconsentUrl = httpsUrl(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl));
+  const reconsentRaw = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl);
+  const reconsentUrl = httpsUrl(reconsentRaw);
+  // D2: 재동의 URL이 주어졌는데 형식이 틀리면 설정 오류다. 조용히 빼지 않고 조립 자체를 실패시킨다(503으로 닫힘).
+  if (reconsentRaw !== null && reconsentUrl === null) return null;
   const disconnectReturnUrl = plainHttpsUrl(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.disconnectReturnUrl));
   const originRaw = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.origin);
   const origin = originRaw === null ? null : httpsOrigin(originRaw);
