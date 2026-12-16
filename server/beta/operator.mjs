@@ -155,9 +155,10 @@ export function createOperator({
     const w = await tryWrite(() => table.putAndUpdateIf({
       put: { pk: tokenLookupPk(tokenHash), applicationPk: pk, createdAt: ts },
       pk,
-      condition: "#status = :approved AND #currentTokenHash = :old AND #inviteGen = :oldGen AND attribute_not_exists(#consumedAt)",
+      condition: "#status = :approved AND #applicationId = :aid AND #currentTokenHash = :old AND #inviteGen = :oldGen AND attribute_not_exists(#consumedAt)",
       update: "SET #currentTokenHash = :h, #tokenExpiresAt = :exp, #inviteGen = :gen, #issuedAt = :ts, #updatedAt = :ts",
       names: {
+        "#applicationId": "applicationId",
         "#status": "status",
         "#currentTokenHash": "currentTokenHash",
         "#tokenExpiresAt": "tokenExpiresAt",
@@ -167,6 +168,7 @@ export function createOperator({
         "#updatedAt": "updatedAt",
       },
       values: {
+        ":aid": app.applicationId,
         ":approved": APPLICATION_STATUS.APPROVED,
         ":old": app.currentTokenHash,
         ":oldGen": app.inviteGen ?? 0,
@@ -225,9 +227,10 @@ export function createOperator({
     const swapped = await tryWrite(() => table.putAndUpdateIf({
       put: { pk: signupTicketPk(ticket.tokenHash), applicationPk: pk, createdAt: ts },
       pk,
-      condition: "#signupState = :pending AND #signupTicketHash = :old AND attribute_not_exists(#accountId)",
+      condition: "#signupState = :pending AND #applicationId = :aid AND #signupTicketHash = :old AND attribute_not_exists(#accountId)",
       update: "SET #signupTicketHash = :h, #signupTicketExpiresAt = :exp, #signupTicketIssuedAt = :ts, #signupTicketConfirmed = :unconf, #updatedAt = :ts",
       names: {
+        "#applicationId": "applicationId",
         "#signupState": "signupState",
         "#signupTicketHash": "signupTicketHash",
         "#signupTicketExpiresAt": "signupTicketExpiresAt",
@@ -236,7 +239,7 @@ export function createOperator({
         "#accountId": "accountId",
         "#updatedAt": "updatedAt",
       },
-      values: { ":pending": SIGNUP_STATE.PENDING, ":old": app.signupTicketHash, ":h": ticket.tokenHash, ":exp": expiresAt, ":ts": ts, ":unconf": false },
+      values: { ":aid": app.applicationId, ":pending": SIGNUP_STATE.PENDING, ":old": app.signupTicketHash, ":h": ticket.tokenHash, ":exp": expiresAt, ":ts": ts, ":unconf": false },
     }));
     if (swapped !== true) {
       // 조건 실패든 예외든 적용 여부를 재조회로 판정한다.
@@ -283,7 +286,9 @@ export function createOperator({
     // 새 세대를 기록한 뒤에 호출될 수 있으므로 현재 레코드를 다시 읽어 해시 조건을 맞춘다.
     const current = await tbl.get(app.pk);
     if (!current) return { ok: false, reason: "not_found" };
-    const marked = await markSignedUp(tbl, current, accountId, clock, { requireLiveTicket: false });
+    // 세대 결합(D475 B): 확정 증거는 이 신청 세대의 것이다. 다시 읽은 레코드가 다른 세대면 아무것도 쓰지 않는다.
+    if (current.applicationId !== app.applicationId) return { ok: false, reason: "state_changed" };
+    const marked = await markSignedUp(tbl, current, accountId, clock, { requireLiveTicket: false, applicationId: app.applicationId });
     return marked.signedUp ? { ok: true, action: "login", issued: false } : { ok: false, reason: "state_changed" };
   }
 

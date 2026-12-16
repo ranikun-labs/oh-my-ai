@@ -48,13 +48,16 @@ export function createInviteStore({
    * 발급. 승인된 신청에만 최초 1회 발급한다.
    * 반환 token은 이 반환값으로만 나간다. 저장되는 것은 해시다.
    */
-  async function issueInvite({ email }) {
+  async function issueInvite({ email, applicationId }) {
     if (!(await verifyNoRetryClient(client))) return { ok: false, reason: "client_unverified" };
     const pk = applicationPk(normalizeEmail(email));
     const app = await table.get(pk);
     if (!app) return { ok: false, reason: "not_found" };
     if (app.status !== APPLICATION_STATUS.APPROVED) return { ok: false, reason: "not_approved" };
     if (app.currentTokenHash !== undefined) return { ok: false, reason: "already_issued" };
+    // 세대 결합(D475 A): 호출자가 넘긴 신청 세대와 지금 읽은 세대가 다르면 발급하지 않는다. 넘기지 않으면 읽은 세대를 쓴다.
+    if (applicationId !== undefined && app.applicationId !== applicationId) return { ok: false, reason: "replaced" };
+    const generation = applicationId ?? app.applicationId;
 
     const { token, tokenHash } = issueInviteToken(tokenOptions);
     const ts = now();
@@ -75,7 +78,7 @@ export function createInviteStore({
         "#issuedAt": "issuedAt",
         "#updatedAt": "updatedAt",
       },
-      values: { ":approved": APPLICATION_STATUS.APPROVED, ":aid": app.applicationId, ":h": tokenHash, ":exp": expiresAt, ":gen": 1, ":ts": ts },
+      values: { ":approved": APPLICATION_STATUS.APPROVED, ":aid": generation, ":h": tokenHash, ":exp": expiresAt, ":gen": 1, ":ts": ts },
     });
     if (issued) return { ok: true, token, expiresAt, inviteGen: 1 };
     const after = await table.get(pk);
@@ -113,9 +116,10 @@ export function createInviteStore({
     const consumed = await table.putAndUpdateIf({
       put: { pk: signupTicketPk(ticket.tokenHash), applicationPk: app.pk, createdAt: at },
       pk: app.pk,
-      condition: "#status = :approved AND #currentTokenHash = :h AND #tokenExpiresAt = :exp AND #tokenExpiresAt > :limit AND attribute_not_exists(#consumedAt)",
+      condition: "#status = :approved AND #applicationId = :aid AND #currentTokenHash = :h AND #tokenExpiresAt = :exp AND #tokenExpiresAt > :limit AND attribute_not_exists(#consumedAt)",
       update: "SET #consumedAt = :ts, #updatedAt = :ts, #signupState = :pending, #signupTicketHash = :th, #signupTicketExpiresAt = :texp",
       names: {
+        "#applicationId": "applicationId",
         "#status": "status",
         "#currentTokenHash": "currentTokenHash",
         "#tokenExpiresAt": "tokenExpiresAt",
@@ -126,6 +130,7 @@ export function createInviteStore({
         "#signupTicketExpiresAt": "signupTicketExpiresAt",
       },
       values: {
+        ":aid": app.applicationId,
         ":approved": APPLICATION_STATUS.APPROVED,
         ":h": app.currentTokenHash,
         ":exp": app.tokenExpiresAt,

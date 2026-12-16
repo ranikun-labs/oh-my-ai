@@ -45,9 +45,9 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
   const table = createTable({ client, commands, tableName });
 
   // pending_send에서만 다음 상태로 옮긴다. 조건이 안 맞으면 던진다(기록 불일치는 사람이 본다).
-  async function transition(recordPk, to, detail = {}) {
-    const names = { "#status": "status", "#updatedAt": "updatedAt" };
-    const values = { ":from": SEND_STATUS.PENDING, ":to": to, ":ts": now() };
+  async function transition(recordPk, generation, to, detail = {}) {
+    const names = { "#status": "status", "#updatedAt": "updatedAt", "#applicationId": "applicationId" };
+    const values = { ":from": SEND_STATUS.PENDING, ":to": to, ":ts": now(), ":aid": generation };
     const sets = ["#status = :to", "#updatedAt = :ts"];
     if (detail.reason !== undefined) {
       names["#reason"] = "reason";
@@ -61,7 +61,8 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
     }
     const ok = await table.updateIf({
       pk: recordPk,
-      condition: "#status = :from",
+      // 세대 결합(D475 A·m04): 이 기록을 만든 신청 세대일 때만 상태를 바꾼다. 같은 이메일의 새 세대 기록은 건드리지 않는다.
+      condition: "#status = :from AND #applicationId = :aid",
       update: `SET ${sets.join(", ")}`,
       names,
       values,
@@ -81,16 +82,35 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
     if (app.status !== APPLICATION_STATUS.APPROVED) return { status: "not_approved" };
 
     const recordPk = sendRecordPk(key);
+    const generation = app.applicationId;
     const ts = now();
-    const claimed = await table.putIfAbsent({
+    // 발송 기록은 신청 세대(applicationId)를 가진다(D475 m04). 같은 이메일의 옛 세대 기록(삭제 뒤 남은 고아)은 새 세대가 덮어쓴다.
+    // 같은 세대 기록이 이미 있으면 덮어쓰지 않는다(already_handled). 조건: 기록 없음 또는 다른 세대의 기록이다.
+    // 읽은 기록의 세대에 맞춰 조건부로 쓴다(compare-and-swap). 같은 세대 기록이면 덮어쓰지 않는다. 옛 세대 기록이면 그 값과 같을 때만 덮어쓴다.
+    const seen = await table.get(recordPk);
+    const item = {
       pk: recordPk,
       applicationPk: appPk,
+      applicationId: generation,
       status: SEND_STATUS.PENDING,
       createdAt: ts,
       updatedAt: ts,
       // 발송 기록의 pk는 이메일 해시(식별자)다. 신청 결정 뒤 90일 상한을 같이 건다.
       [TTL_ATTRIBUTE]: (app.decidedAt ?? ts) + RETENTION_SECONDS,
-    });
+    };
+    let claimed = false;
+    if (seen === undefined) {
+      claimed = await table.putIf({ item, condition: "attribute_not_exists(#pk)", names: { "#pk": "pk" } });
+    } else if (seen.applicationId === undefined) {
+      claimed = await table.putIf({ item, condition: "attribute_not_exists(#applicationId)", names: { "#applicationId": "applicationId" } });
+    } else if (seen.applicationId !== generation) {
+      claimed = await table.putIf({
+        item,
+        condition: "#applicationId = :seen",
+        names: { "#applicationId": "applicationId" },
+        values: { ":seen": seen.applicationId },
+      });
+    }
     if (!claimed) {
       // 이미 기록이 있다. 상태가 무엇이든 여기서는 발송하지 않는다.
       const existing = await table.get(recordPk);
@@ -99,13 +119,14 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
 
     let issue;
     try {
-      issue = await inviteStore.issueInvite({ email: key });
+      // 발급은 이 신청 세대에만 한다(D475 A). 옛 세대 발송이 같은 이메일의 새 신청에 토큰을 만들지 않는다.
+      issue = await inviteStore.issueInvite({ email: key, applicationId: generation });
     } catch (err) {
-      await transition(recordPk, SEND_STATUS.FAILED, { reason: safeErrorName(err) });
+      await transition(recordPk, generation, SEND_STATUS.FAILED, { reason: safeErrorName(err) });
       return { status: SEND_STATUS.FAILED, reason: "issue_error" };
     }
     if (!issue.ok) {
-      await transition(recordPk, SEND_STATUS.FAILED, { reason: issue.reason });
+      await transition(recordPk, generation, SEND_STATUS.FAILED, { reason: issue.reason });
       return { status: SEND_STATUS.FAILED, reason: issue.reason };
     }
 
@@ -119,15 +140,15 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
       });
     } catch (err) {
       if (err instanceof SendRejectedError) {
-        await transition(recordPk, SEND_STATUS.FAILED, { reason: safeErrorName(err) });
+        await transition(recordPk, generation, SEND_STATUS.FAILED, { reason: safeErrorName(err) });
         return { status: SEND_STATUS.FAILED };
       }
-      await transition(recordPk, SEND_STATUS.UNKNOWN, { reason: safeErrorName(err) });
+      await transition(recordPk, generation, SEND_STATUS.UNKNOWN, { reason: safeErrorName(err) });
       return { status: SEND_STATUS.UNKNOWN };
     }
 
     try {
-      await transition(recordPk, SEND_STATUS.SENT, { messageId: safeMessageId(receipt) });
+      await transition(recordPk, generation, SEND_STATUS.SENT, { messageId: safeMessageId(receipt) });
     } catch {
       // 메일은 나갔지만 기록을 못 남긴 경우다. 상태는 pending_send로 남고 자동 재발송은 하지 않는다.
       return { status: SEND_STATUS.SENT, recorded: false };
