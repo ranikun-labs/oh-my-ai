@@ -181,7 +181,8 @@ for (const [label, event, options, expectBlock] of cases) {
   if (expectBlock && event.tool_name === "Bash") {
     // RPL-392 (round 4, intended change): an implicit push with no reported destination is refused with the fail-closed reason.
     // RPL-392 (round 7, intended change): a push with a command-line -c/--config-env is refused before the branch rule runs.
-    assert.match(decision.hookSpecificOutput.permissionDecisionReason, /AskUserQuestion으로 티켓 선택을 물어라|브랜치 이름 규칙 위반 \(RPL-392\)|브랜치 이름을 알 수 없어|확정할 수 없어 차단|-c\/--config-env push는 대상을 확인할 수 없어 거부/, label);
+    // RPL-392 (round 8, intended change): a managed push needs an explicit remote and refspec; env/alias/-c refusals are fail closed.
+    assert.match(decision.hookSpecificOutput.permissionDecisionReason, /AskUserQuestion으로 티켓 선택을 물어라|브랜치 이름 규칙 위반 \(RPL-392\)|브랜치 이름을 알 수 없어|확정할 수 없어 차단|-c\/--config-env push는 대상을 확인할 수 없어 거부|refspec을 명시해야 합니다|HOME·XDG_CONFIG_HOME·GIT_\* 환경 변수로|git -c alias 설정으로/, label);
   }
 }
 
@@ -223,9 +224,11 @@ const realOptions = {};
 const targetCases = [
   // RPL-392 round 5: moved here from the top table. The implicit push needs a real upstream (repoCwdRpl has one), so the
   // no-refspec contract (RPL-166: a keyed cwd branch with no refspec is allowed) is still checked against Git's own destination.
-  ["push with no refspec and key in cwd branch allowed (upstream)", inRepo(repoCwdRpl, "git push -u origin"), realOptions, false],
+  // RPL-392 round 8 (intended change): was allowed through @{push}. A managed push must name its remote and refspec now.
+  ["push with no refspec into a managed repo refused, even with a key in the cwd branch (round 8)", inRepo(repoCwdRpl, "git push -u origin"), realOptions, true],
   ["git -C other repo (no key) denied even though cwd branch has key", inRepo(repoCwdRpl, `git -C ${repoTargetNoKey} push origin feat/no-ticket`), realOptions, true],
-  ["git -C other repo (key in its HEAD) allowed though cwd branch lacks key", inRepo(repoCwdNoKey, `git -C ${repoTargetRpl} push`), realOptions, false],
+  // RPL-392 round 8 (intended change): the implicit form is refused for a managed repo, so the control names the refspec.
+  ["git -C other repo (key in its HEAD) allowed though cwd branch lacks key", inRepo(repoCwdNoKey, `git -C ${repoTargetRpl} push origin feat/RPL-166-target`), realOptions, false],
   ["git -C unopted repo ignored (marker of target decides)", inRepo(repoCwdNoKey, `git -C ${repoTargetUnopted} push origin feat/no-ticket`), realOptions, false],
   ["git --git-dir of other repo denied", inRepo(repoCwdRpl, `git --git-dir=${repoTargetNoKey}/.git push origin feat/no-ticket`), realOptions, true],
   ["refspec HEAD:dst judged by destination branch", inRepo(repoCwdRpl, "git push origin HEAD:feat/no-ticket"), realOptions, true],
@@ -321,10 +324,13 @@ const envCases = [
   ["git -C with tilde denied (unverified)", `git -C ~/rpl-166-nonexistent push origin feat/no-ticket`, envCwd, true],
   // Allow: controls. Option overrides env (git's own precedence); a bare target with its own key is allowed.
   // RPL-392 round 5: explicit refspec here. A bare clone carries no branch upstream, so its implicit push has no reported destination.
-  ["GIT_DIR=<bare with key> git push from keyless cwd allowed", `GIT_DIR=${bareRpl} git push origin feat/RPL-166-target`, envCwdNoKey, false],
-  ["--git-dir option overrides GIT_DIR env (option target decides)", `GIT_DIR=${bareNoKey} git --git-dir=${repoCwdRpl}/.git push`, envCwd, false],
-  ["GIT_DIR=.git relative to cwd allowed (cwd repo has key)", "GIT_DIR=.git git push", envCwd, false],
-  ["plain leading assignment does not change target", "FOO=1 git push", envCwd, false],
+  // RPL-392 round 8 (intended change): a GIT_DIR prefix on an enforced push is refused whatever the target's key is (env-based fail closed).
+  ["GIT_DIR=<bare with key> git push from keyless cwd refused (round 8)", `GIT_DIR=${bareRpl} git push origin feat/RPL-166-target`, envCwdNoKey, true],
+  // RPL-392 round 8 (intended change): a GIT_DIR prefix now marks the push as unknown even when --git-dir wins (the env value is not the target).
+  ["--git-dir option overrides GIT_DIR env, but the GIT_DIR prefix still refuses the managed push (round 8)", `GIT_DIR=${bareNoKey} git --git-dir=${repoCwdRpl}/.git push origin feat/RPL-166-cwd`, envCwd, true],
+  // RPL-392 round 8 (intended change): a GIT_DIR prefix on an implicit push is refused. The explicit refspec form stays allowed.
+  ["GIT_DIR=.git relative to cwd refused for an implicit managed push (round 8)", "GIT_DIR=.git git push", envCwd, true],
+  ["plain leading assignment does not change target", "FOO=1 git push origin feat/RPL-166-cwd", envCwd, false],
   ["GIT_TERMINAL_PROMPT=0 git push (unrelated env) allowed", "GIT_TERMINAL_PROMPT=0 git push origin feat/RPL-166-cwd", envCwd, false],
   ["unrelated $ expansion does not make a keyed push unverified", "echo $HOME && git push origin feat/RPL-166-cwd", envCwd, false],
   ["GIT_CONFIG_COUNT leading assignment denied (unmodelled target env)", "GIT_CONFIG_COUNT=1 git push origin feat/RPL-166-cwd", envCwd, true],
@@ -377,9 +383,10 @@ const policyCases = [
   // Allow: controls.
   ["cd <other> && ls not blocked", `cd ${repoTargetNoKey} && ls`, repoCwdRpl, false],
   ["cd <dir> && echo not blocked", `cd ${repoTargetNoKey} && echo done`, repoCwdRpl, false],
-  ["cd <no-key> then git -C <literal key repo> push allowed (absolute -C)", `cd ${repoTargetNoKey} && git -C ${repoTargetRpl} push`, repoCwdNoKey, false],
+  // RPL-392 round 8 (intended change): the implicit form is refused for a managed repo, so these controls name the refspec.
+  ["cd <no-key> then git -C <literal key repo> push allowed (absolute -C)", `cd ${repoTargetNoKey} && git -C ${repoTargetRpl} push origin feat/RPL-166-target`, repoCwdNoKey, false],
   ["normal push in current repo with key allowed", "git push origin feat/RPL-166-cwd", repoCwdRpl, false],
-  ["normal push with key via -C literal allowed", `git -C ${repoTargetRpl} push`, repoCwdNoKey, false],
+  ["normal push with key via -C literal allowed", `git -C ${repoTargetRpl} push origin feat/RPL-166-target`, repoCwdNoKey, false],
   ["CMD=git; $CMD status not blocked (no push/pr)", "CMD=git; $CMD status", repoCwdRpl, false],
   ["echo $HOME && git status not blocked", "echo $HOME && git status", repoCwdRpl, false],
   ["bash -c \"echo $HOME\" not blocked", 'bash -c "echo $HOME"', repoCwdRpl, false],
@@ -1325,10 +1332,12 @@ rpl392Check("explicit remote with remote.<r>.push refspec is refused for an impl
   const d = cloudPushIn(dir, "git push other");
   assert.equal(denied(d), true, JSON.stringify(d));
 });
-rpl392Check("plain upstream implicit push stays allowed under the settled rule (MAJOR-01 round 6 regression)", () => {
+// RPL-392 round 8 (intended change): was an implicit push allowed through @{push}. A managed push now names its refspec, so this
+// control uses the explicit form. The implicit form is refused (see the implicit-refusal tests below).
+rpl392Check("explicit push with upstream fixture stays allowed (MAJOR-01 round 6 regression, round 8 explicit form)", () => {
   const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
   upstreamFixture(dir, "feat/RPL-392-work");
-  const d = cloudPushIn(dir, "git push");
+  const d = cloudPushIn(dir, "git push origin feat/RPL-392-work");
   assert.equal(denied(d), false, JSON.stringify(d));
 });
 // RPL-392 review round 7 (N-01): a command-line config override (-c, --config-env) can change push.default or remote.<r>.push for
@@ -1345,10 +1354,11 @@ rpl392Check("git -c remote.origin.push=... push is refused (N-01 round 7, FAIL->
   const d = cloudPushIn(dir, "git -c remote.origin.push=HEAD:refs/heads/claude/zz push");
   assert.equal(denied(d), true, JSON.stringify(d));
 });
-rpl392Check("push without any -c option stays allowed (N-01 round 7 control)", () => {
+// RPL-392 round 8 (intended change): the control uses the explicit refspec form, because an implicit managed push is refused now.
+rpl392Check("push without any -c option stays allowed (N-01 round 7 control, round 8 explicit form)", () => {
   const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
   upstreamFixture(dir, "feat/RPL-392-work");
-  const d = cloudPushIn(dir, "git push");
+  const d = cloudPushIn(dir, "git push origin feat/RPL-392-work");
   assert.equal(denied(d), false, JSON.stringify(d));
 });
 // RPL-392 review round 6 (D-m01): a tag named like the full tracking ref must not stand in for the missing base.
@@ -1382,6 +1392,60 @@ rpl392Check("full SHA source with a keyless new commit is refused (D-m02 round 6
   commitInRepo(dir, "keyless work", "k2.txt");
   const d = cloudPushIn(dir, `git push origin ${headShaOf(dir)}:claude/x`);
   assert.equal(denied(d), true, JSON.stringify(d));
+});
+// RPL-392 review round 8 (R7-01): a repository alias that starts with a git global option is unknown and refused.
+rpl392Check("alias that starts with -c push.default=matching is refused (R7-01 round 8, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  upstreamFixture(dir, "feat/RPL-392-work");
+  gitIn(dir, "config", "alias.pm", "-c push.default=matching push");
+  const d = cloudPushIn(dir, "git pm origin feat/RPL-392-work");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("alias that starts with -c core.hooksPath disables nothing (R7-01 round 8, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  upstreamFixture(dir, "feat/RPL-392-work");
+  gitIn(dir, "config", "alias.hk", "-c core.hooksPath=/dev/null push");
+  const d = cloudPushIn(dir, "git hk origin feat/RPL-392-work");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+// RPL-392 review round 8 (R7-01): an alias defined on the command line is not in the repository config, so it is refused.
+rpl392Check("-c alias.* defined on the command line is refused (R7-01 round 8, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  upstreamFixture(dir, "feat/RPL-392-work");
+  const d = cloudPushIn(dir, "git -c alias.pm=push pm origin feat/RPL-392-work");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+// RPL-392 review round 8 (R7-02): a changed HOME or XDG_CONFIG_HOME picks another global .gitconfig the guard does not read.
+rpl392Check("HOME prefix on an explicit managed push is refused (R7-02 round 8, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  upstreamFixture(dir, "feat/RPL-392-work");
+  const d = cloudPushIn(dir, "HOME=/tmp/rpl392-home git push origin feat/RPL-392-work");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("export HOME before an explicit managed push is refused (R7-02 round 8, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  upstreamFixture(dir, "feat/RPL-392-work");
+  const d = cloudPushIn(dir, "export HOME=/tmp/rpl392-home && git push origin feat/RPL-392-work");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+// RPL-392 review round 8 (regression, normal flows that must keep working).
+rpl392Check("external repository push stays allowed, explicit and implicit (round 8 regression)", () => {
+  const dir = newPushRepo("feat/no-ticket", { origin: ACME_URL });
+  upstreamFixture(dir, "feat/no-ticket");
+  const explicit = cloudPushIn(dir, "git push origin feat/no-ticket");
+  assert.equal(denied(explicit), false, JSON.stringify(explicit));
+  const implicit = cloudPushIn(dir, "git push");
+  assert.equal(denied(implicit), false, JSON.stringify(implicit));
+});
+rpl392Check("first push of a new managed branch needs no PR title (round 8 regression)", () => {
+  const dir = newPushRepo("feat/RPL-392-first", { origin: RANIKUN_URL });
+  const d = cloudPushIn(dir, "git push -u origin feat/RPL-392-first");
+  assert.equal(denied(d), false, JSON.stringify(d));
+});
+rpl392Check("read-only git status in a managed repo is not restricted (round 8 regression)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  const d = cloudPushIn(dir, "git status");
+  assert.equal(denied(d), false, JSON.stringify(d));
 });
 for (const dir of rpl392Dirs) rmSync(dir, { recursive: true, force: true });
 if (rpl392Failures.length) {

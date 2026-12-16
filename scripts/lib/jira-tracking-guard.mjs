@@ -73,6 +73,9 @@ const DYN = "\u0000";
 const TARGET_ENV = new Set(["GIT_DIR", "GIT_WORK_TREE"]);
 const UNMODELLED_GIT_ENV = /^(GIT_COMMON_DIR|GIT_NAMESPACE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_INDEX_FILE|GIT_REPLACE_REF_BASE|GIT_CONFIG(?:_[A-Z0-9_]+)?)$/u;
 const isTargetEnvName = name => TARGET_ENV.has(name) || UNMODELLED_GIT_ENV.test(name);
+// RPL-392 (review R7-02, round 8): names a shell statement may set for the rest of the line. HOME and XDG_CONFIG_HOME pick the
+// global git config, so they taint the line like the destination names do.
+const isLineEnvName = name => isTargetEnvName(name) || name === "HOME" || name === "XDG_CONFIG_HOME";
 // A value the hook cannot turn into one path: empty, shell-expanded, or a tilde the shell may expand.
 const isUnresolvedValue = value => value === "" || value.includes(DYN) || value.startsWith("~");
 const nameOf = token => (token.includes("=") ? token.slice(0, token.indexOf("=")) : token);
@@ -249,16 +252,23 @@ function pushTarget(args) {
 // overrides the environment value (git's own precedence). An unresolved value (`$`, `~`, empty) or an unmodelled GIT_* name
 // makes the target unverified: the caller must block it rather than guess.
 function parseGitGlobals(args, cwd, env = {}, cwdChanged = false) {
-  const target = { cwd, gitDir: null, workTree: null, unverified: false, reason: null, configOverride: false };
+  const target = { cwd, gitDir: null, workTree: null, unverified: false, reason: null, configOverride: false, aliasOverride: false, envOverride: false };
   let gitDirOpt = null;
   let workTreeOpt = null;
   const cwdOpts = [];
   let result = { subcommand: null, rest: [] };
   for (let k = 0; k < args.length; k += 1) {
     const token = args[k];
-    // RPL-392 (review N-01, round 7): `-c <k>=<v>` and `--config-env` can set push.default or remote.<r>.push for this one call,
-    // which the config-based @{push} judgement never sees. Any such global option marks the target (all spellings are covered).
-    if (token === "-c" || token.startsWith("-c") || token === "--config-env" || token.startsWith("--config-env=")) target.configOverride = true;
+    // RPL-392 (review N-01, round 7; R8): `-c <k>=<v>` and `--config-env` can set push.default, remote.<r>.push or an alias for this
+    // one call, which the config-based judgement never sees. Any such global option marks the target (all spellings are covered).
+    // A `-c alias.*` option is also marked, so the alias it defines is refused when it is run.
+    const configArg = token === "-c" || token === "--config-env" ? (args[k + 1] ?? "")
+      : token.startsWith("--config-env=") ? token.slice("--config-env=".length)
+        : token.startsWith("-c") ? token.slice(2) : null;
+    if (configArg !== null) {
+      target.configOverride = true;
+      if (/^alias\./iu.test(configArg)) target.aliasOverride = true;
+    }
     const eq = token.startsWith("--") ? token.indexOf("=") : -1;
     const name = eq === -1 ? token : token.slice(0, eq);
     if (name === "-C" || name === "--git-dir" || name === "--work-tree") {
@@ -286,6 +296,9 @@ function parseGitGlobals(args, cwd, env = {}, cwdChanged = false) {
   for (const [name, value] of Object.entries(env)) {
     if (UNMODELLED_GIT_ENV.test(name)) target.unverified = true;
     if (TARGET_ENV.has(name) && isUnresolvedValue(value)) target.unverified = true;
+    // RPL-392 (review R7-02, round 8): HOME and XDG_CONFIG_HOME decide which global .gitconfig applies, and the destination-changing
+    // names above change the target itself. This command's own values differ from the hook's, so the push is judged as unknown.
+    if (name === "HOME" || name === "XDG_CONFIG_HOME" || UNMODELLED_GIT_ENV.test(name) || TARGET_ENV.has(name)) target.envOverride = true;
   }
   const gitDirRaw = gitDirOpt ?? env.GIT_DIR ?? null;
   const workTreeRaw = workTreeOpt ?? env.GIT_WORK_TREE ?? null;
@@ -511,7 +524,7 @@ function changesTargetEnv(words, depth = 0) {
   if (depth > MAX_ENV_TAINT_DEPTH) return true;
   let i = 0;
   while (i < words.length && (isAssignment(words[i]) || RESERVED.has(words[i]))) i += 1;
-  if (i >= words.length) return words.some(token => isAssignment(token) && isTargetEnvName(nameOf(token)));
+  if (i >= words.length) return words.some(token => isAssignment(token) && isLineEnvName(nameOf(token)));
   const program = baseName(words[i]);
   if (program === "." || program === "source") return true;
   if (program === "eval") {
@@ -520,7 +533,7 @@ function changesTargetEnv(words, depth = 0) {
   if (ENV_BUILTINS.has(program)) {
     return words.slice(i + 1).some(token => {
       const name = nameOf(token);
-      return name.includes(DYN) || isTargetEnvName(name);
+      return name.includes(DYN) || isLineEnvName(name);
     });
   }
   return false;
@@ -556,6 +569,9 @@ function gitAliasPush(target, subcommand, depth) {
   const value = gitQuery([...base, "config", "--get", `alias.${subcommand}`], target.cwd);
   if (value === null) return null;
   if (value.startsWith("!")) return { unverified: true };
+  // RPL-392 (review R7-01, round 8): an alias that starts with a git global option (`-c k=v push`) cannot be read as a plain
+  // subcommand. It is unknown, not a non-push command, so it is refused rather than skipped.
+  if (value.startsWith("-")) return { unverified: true };
   const words = value.split(/\s+/u).filter(Boolean);
   const first = words.findIndex(token => !token.startsWith("-"));
   if (first === -1) return null;
@@ -622,6 +638,9 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
     if (subcommand === null) return [];
     if (subcommand.includes(DYN)) return unknownEvent(words.slice(i), cwd, "git 서브커맨드가 셸 변수·치환이라 push 여부를 확인할 수 없음");
     if (subcommand !== "push") {
+      // RPL-392 (review R7-01, round 8): an alias defined on the command line (`-c alias.x=...`) is not in the repository config
+      // that gitAliasPush reads, so its content is unknown and refused (fail closed).
+      if (target.aliasOverride) return unknownEvent(words.slice(i), cwd, "git -c alias 설정으로 정의된 별칭의 실행 내용을 확인할 수 없음");
       // Only an unchanged directory has a known repository to read aliases from.
       if (cwdChanged || target.unverified) return [];
       const alias = gitAliasPush(target, subcommand, 0);
@@ -1133,6 +1152,15 @@ function evaluateBashCommand(event, input, options) {
     // with -c or --config-env is refused whatever the key is.
     if (nameCtx && target.action === "git push" && target.configOverride && isEnforcedContext(nameCtx, cloud)) {
       return deny("git -c/--config-env push는 대상을 확인할 수 없어 거부합니다 (RPL-392).");
+    }
+    // RPL-392 (review R7-02, round 8): HOME, XDG_CONFIG_HOME and the destination-changing GIT_* names change which config applies.
+    if (nameCtx && target.action === "git push" && target.envOverride && isEnforcedContext(nameCtx, cloud)) {
+      return deny("HOME·XDG_CONFIG_HOME·GIT_* 환경 변수로 git 설정이 바뀌는 push는 대상을 확인할 수 없어 거부합니다 (RPL-392).");
+    }
+    // RPL-392 (round 8, Owner-approved direction "대상을 명시한 push만 허용"): a push into a managed repository names its remote and
+    // branch refspec. An implicit push (no refspec) is refused; the destination is never inferred for a managed repository.
+    if (nameCtx && target.action === "git push" && target.implicit && isEnforcedContext(nameCtx, cloud)) {
+      return deny("관리 대상 저장소로 가는 push는 remote와 브랜치 refspec을 명시해야 합니다 (RPL-392). 예: git push -u origin feat/RPL-1-x:feat/RPL-1-x");
     }
     if (nameCtx && target.action === "git push" && nameCtx.implicitUnresolved && isEnforcedContext(nameCtx, cloud)) {
       return deny("push 대상(remote·브랜치)을 확정할 수 없어 차단합니다 (RPL-392). 추적 대상이 없는 암묵적 push입니다. 명시적 remote와 refspec으로 다시 실행하세요. 예: git push -u origin feat/RPL-1-x:feat/RPL-1-x");
