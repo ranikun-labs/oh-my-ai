@@ -538,7 +538,7 @@ export function evaluateMergeReceiptGuard(hookInput, env = process.env, deps = {
       }
       // RPL-366 R2: 정책은 하네스 신뢰 ref 에서 읽는다. 테스트 seam(deps.policyPath)을 줄 때만 그 파일을 쓴다.
       // RPL-526 R2(M-01): 경로 허용 목록 판정은 verifyReviewReceipt 한 곳에서 한다(pr-finish·CLI 와 같은 판정).
-      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env, cwd, base, baseSha: baseSha ?? undefined, branchPolicy, prFacts: facts ? () => facts : undefined, policyTrust: deps.policyPath ? (deps.policyTrust ?? "file") : "base-ref", policySnapshot: harnessSnap ?? undefined, harnessDevSha: deps.policyPath ? undefined : (deps.resolveHarnessDevSha ? deps.resolveHarnessDevSha() : prHarnessDevSha(cwd, env)) ?? undefined });
+      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env, cwd, base, baseSha: baseSha ?? undefined, branchPolicy, prFacts: facts ? () => facts : undefined, mergeIntent: true, policyTrust: deps.policyPath ? (deps.policyTrust ?? "file") : "base-ref", policySnapshot: harnessSnap ?? undefined, harnessDevSha: deps.policyPath ? undefined : (deps.resolveHarnessDevSha ? deps.resolveHarnessDevSha() : prHarnessDevSha(cwd, env)) ?? undefined });
       if (!v.ok) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}]`);
     }
     if (stats.unquotedGh > stats.analyzedGh && MERGE_TEXT_RE.test(command)) {

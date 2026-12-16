@@ -161,10 +161,13 @@ export async function finishPr(opts, deps = {}) {
 
   try {
     const prInfo = checkPr();
+    // RPL-526 R3(M-02 필수 2): 병합 경로는 base 이름이 없으면 공통 판정으로 넘기지 않고 멈춘다.
+    // 진단용 verify(CLI, 병합 아님)는 base 없이도 기존 동작을 유지한다. 공통 판정은 mergeIntent 로 같은 거부를 한다.
+    if (!prInfo.base?.ref) throw new Stop("base_missing", "PR base 브랜치 이름을 확인하지 못해 병합하지 않습니다(fail-closed)");
 
     // RPL-366: 체크를 기다리기 전에 검수 영수증부터 확인한다. 없거나 맞지 않으면 병합하지 않는다.
     // RPL-495: base 는 UNKNOWN 강도 영수증의 dev·master 완화 판정에만 쓴다(main 은 거부).
-    const receipt = verifyReceipt({ repo, pr, sha, env: deps.env ?? process.env, base: prInfo.base?.ref, baseSha: prInfo.base?.sha, harnessDevSha });
+    const receipt = verifyReceipt({ repo, pr, sha, env: deps.env ?? process.env, base: prInfo.base?.ref, baseSha: prInfo.base?.sha, harnessDevSha, mergeIntent: true });
     if (!receipt.ok) throw new Stop(receipt.stopped_reason, receipt.message);
     // RPL-495: UNKNOWN 이 허용 사유로 통과했으면 판정 출력에 사유를 남긴다.
     if (receipt.note) result.receipt_note = receipt.note;
@@ -242,7 +245,7 @@ export async function finishPr(opts, deps = {}) {
       ?? (finalSnap ? loadBranchPolicy(DEFAULT_POLICY_PATH, { trust: "base-ref", snapshot: finalSnap }) : loadActiveBranchPolicy());
     const receiptAgain = verifyReceipt({
       repo, pr, sha, env: deps.env ?? process.env, base: p.base?.ref, baseSha: p.base?.sha,
-      harnessDevSha: harnessDevShaNow, policySnapshot: finalSnap, branchPolicy: finalBranchPolicy,
+      harnessDevSha: harnessDevShaNow, policySnapshot: finalSnap, branchPolicy: finalBranchPolicy, mergeIntent: true,
     });
     if (!receiptAgain.ok) throw new Stop(receiptAgain.stopped_reason, receiptAgain.message);
 

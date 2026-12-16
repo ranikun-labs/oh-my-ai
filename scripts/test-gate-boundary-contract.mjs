@@ -197,6 +197,52 @@ check("M-02: 같은 HEAD 의 신뢰 Owner APPROVED 가 있으면 Owner 단계를
   assert.doesNotMatch(String(r.message), /Owner 승인|꺼져|작성자|읽지 못해/);
 });
 
+// RPL-526 R3(M-02): PR 사실을 읽은 병합 경로는 Owner 기능 ON/OFF와 무관하게 HEAD·Base 이름·Base SHA 를 모두 대조한다.
+const OFF_BP = bpWith([]);
+const DOC_FILES = ["docs/context/x.md"];
+check("R3 M-02: Owner OFF 병합 경로도 HEAD 불일치를 거부한다(FAIL→PASS)", () => {
+  const r = verify({ branchPolicy: OFF_BP, prFacts: () => ({ ...factsOf(DOC_FILES), headSha: "e".repeat(40) }), ownerReviews: () => [] });
+  assert.equal(r.ok, false);
+  assert.match(r.message, /PR HEAD 가 검사 대상/);
+});
+check("R3 M-02: Owner OFF 병합 경로도 Base 이름 불일치를 거부한다(FAIL→PASS)", () => {
+  const r = verify({ branchPolicy: OFF_BP, prFacts: () => ({ ...factsOf(DOC_FILES), baseRef: "master" }), ownerReviews: () => [] });
+  assert.equal(r.ok, false);
+  assert.match(r.message, /PR base 이름/);
+});
+check("R3 M-02: Owner OFF 병합 경로도 Base SHA 불일치를 거부한다(FAIL→PASS)", () => {
+  const r = verify({ branchPolicy: OFF_BP, prFacts: () => ({ ...factsOf(DOC_FILES), baseSha: "9".repeat(40) }), ownerReviews: () => [] });
+  assert.equal(r.ok, false);
+  assert.match(r.message, /PR Base SHA/);
+});
+// RPL-526 R3(M-02 필수 2): 병합 경로(mergeIntent)에서 base 가 없으면 공통 판정도 거부한다. 진단용 verify 는 이 옵션을 주지 않는다.
+check("R3 M-02: 병합 경로에서 base 가 없으면 거부한다(FAIL→PASS)", () => {
+  const r = verify({ base: undefined, baseSha: undefined, mergeIntent: true, branchPolicy: OFF_BP, prFacts: () => factsOf(DOC_FILES) });
+  assert.equal(r.ok, false);
+  assert.match(r.message, /base 브랜치/);
+});
+// RPL-526 R3(m-02): owner_confirm_paths 가 빈 배열이거나 형식이 틀리면 gate 일반 경계 허용을 끈다(fail-closed). 키가 없는 구 정책은 기존 계약을 유지한다.
+check("R3 m-02: owner_confirm_paths 가 빈 배열이면 gate 일반 경계 허용을 끈다(FAIL→PASS)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rpl526-m02-"));
+  const tmpPolicy = join(dir, "review-policy.json");
+  const raw = JSON.parse(readFileSync(DEFAULT_POLICY_PATH, "utf8"));
+  raw.delta.owner_confirm_paths = [];
+  writeFileSync(tmpPolicy, JSON.stringify(raw));
+  const bad = loadBranchPolicy(tmpPolicy, { trust: "file" });
+  assert.equal(gateGeneralBoundaryApplies(bad, REPO, "dev", "gate", "gate"), false);
+  rmSync(dir, { recursive: true, force: true });
+});
+check("R3 m-02: owner_confirm_paths 에 문자열이 아닌 항목이 있으면 gate 일반 경계 허용을 끈다(FAIL→PASS)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rpl526-m02-"));
+  const tmpPolicy = join(dir, "review-policy.json");
+  const raw = JSON.parse(readFileSync(DEFAULT_POLICY_PATH, "utf8"));
+  raw.delta.owner_confirm_paths = ["hooks/**", 7];
+  writeFileSync(tmpPolicy, JSON.stringify(raw));
+  const bad = loadBranchPolicy(tmpPolicy, { trust: "file" });
+  assert.equal(gateGeneralBoundaryApplies(bad, REPO, "dev", "gate", "gate"), false);
+  rmSync(dir, { recursive: true, force: true });
+});
+
 if (failures.length > 0) {
   throw new Error(`RPL-526 gate boundary contract 실패 ${failures.length}건: ${failures.join(" | ")}`);
 }
