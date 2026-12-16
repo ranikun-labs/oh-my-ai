@@ -24,5 +24,8 @@ for (const c of cases) {
   assert.notEqual(result.status, 'unavailable', c.id);
   const actual = result.candidates.filter(x => ['research', 'tech-hive', 'design'].includes(x.name)).map(x => x.name).sort();
   assert.deepEqual(actual, [...c.candidates].sort(), c.id);
+  // RPL-113: 금지 요청으로 인식된 스킬은 실행 후보가 아니라 진단 층(diagnostics)에 있어야 한다.
+  const negated = (result.diagnostics || []).filter(x => x.negated && !x.ambiguous && ['research', 'tech-hive', 'design'].includes(x.name)).map(x => x.name).sort();
+  assert.deepEqual(negated, [...(c.negated_candidates || [])].sort(), c.id);
 }
 console.log(`${name}: ${cases.length}/${cases.length} candidate cases and 2 repo-local links PASS; semantic behavior and native execution NOT_RUN.`);

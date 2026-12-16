@@ -54,6 +54,7 @@ test-routing-fixtures:
 	node ./scripts/test-render-skill-index-symlink.mjs
 	node ./scripts/test-skill-discovery.mjs
 	node ./skills/research/evals/check-routing.mjs
+	node ./scripts/test-natural-routing-regression.mjs
 	node ./skills/research/evals/check-routing.mjs ./skills/tech-hive/evals/cases.json
 	node ./skills/research/evals/check-routing.mjs ./skills/design/evals/cases.json
 	node ./skills/research/evals/check-delegation.mjs
