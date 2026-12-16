@@ -69,9 +69,27 @@ export function scoreProcedure(procedureId, route, { request, taskType }) {
  * hiddenSkills에 들어 있는 스킬과 연결된 절차는 제외한다.
  * 반환: { candidates, note }. 일치가 없으면 빈 배열과 안내 문장을 준다.
  */
+// RPL-113 m-01: "개발 결과 보고"의 '개발'은 개발 착수 의도가 아니다. 약한 키워드만 맞고 보고 의도가 있으면 착수 절차에서 뺀다.
+const WEAK_KEYWORDS = { dev_main_flow: ["개발"] };
+const REPORT_INTENT = /보고/;
+
+/**
+ * 명시 명령 이름: /skill, $skill, 하이픈이 있는 스킬 이름.
+ * M-01: 부정 절에 이 이름이 있으면 task_type 점수로도 다시 후보가 되지 않는다.
+ * 짧은 이름(f1 등)은 일반 단어와 겹치므로 명시 형태만 쓴다.
+ */
+function explicitCommandNames(route) {
+  if (!route.skill) return [];
+  const names = [`/${route.skill}`, `$${route.skill}`];
+  if (route.skill.includes("-")) names.push(route.skill);
+  return names;
+}
+
 export function selectCandidates(summaries, { request, task_type: taskType } = {}, hiddenSkills = new Set()) {
   // RPL-113: 인용 제거 → 부정 절 분리. 부정 절 또는 범위 불명확 절차는 후보가 아니다. 고위험 절차는 묵시 후보가 아니다.
   const analysis = analyzeRouting(request ?? "");
+  // m-02: 스킬 이름만 언급한 메타 질문에는 절차를 추천하지 않는다(task_type 점수 포함).
+  if (analysis.metaQuestion) return { candidates: [], note: "스킬 이름만 언급한 질문이라 실행할 절차를 추천하지 않는다." };
   const scored = [];
   let excludedByNegation = false;
   for (const [id, entry] of Object.entries(summaries.procedures)) {
@@ -80,13 +98,13 @@ export function selectCandidates(summaries, { request, task_type: taskType } = {
     if (route.skill && hiddenSkills.has(route.skill)) continue;
     if (route.risk_level === "high") continue;
     const keywords = Array.isArray(route.keywords) ? route.keywords : [];
-    const hits = classifyKeywordMatches(analysis, keywords);
+    const hits = classifyKeywordMatches(analysis, [...keywords, ...explicitCommandNames(route)]);
     if (hits.negated.length > 0) {
       excludedByNegation = true;
       continue;
     }
-    // 스킬·절차 이름만 언급한 질문은 실행 요청이 아니다.
-    if (analysis.metaQuestion && hits.affirmative.length > 0) continue;
+    const weak = WEAK_KEYWORDS[id] ?? [];
+    if (weak.length > 0 && hits.affirmative.length > 0 && hits.affirmative.every(k => weak.includes(k)) && REPORT_INTENT.test(analysis.affText)) continue;
     const { score, reasons } = scoreProcedure(id, route, { request: analysis.affText, taskType });
     if (score > 0) scored.push({ id, entry, route, score, reasons });
   }
