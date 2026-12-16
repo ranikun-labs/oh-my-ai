@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import {
   CONTRACT_FIELDS, applyJiraIntentResult, applyJiraPreviewApproval, applyJiraSearchResult,
-  beginJiraTicketCreateWorkflow, runJiraTicketCreateWorkflow,
+  beginJiraTicketCreateWorkflow, runJiraTicketCreateWorkflow, searchRequest,
 } from "./lib/jira-ticket-create-workflow.mjs";
 
 const contract = Object.fromEntries(CONTRACT_FIELDS.map((f) => [f, f === "Summary" ? "Epic target 생성 테스트" : `Verified ${f}`]));
@@ -73,8 +73,9 @@ function begin(config) {
 }
 
 // 검색·Create 호출 수를 세는 어댑터. 막힌 경로에서는 두 값이 모두 0이어야 한다.
-function countingAdapter() {
-  const calls = { search: 0, create: 0, read: 0, persistIntent: 0, persistOrigin: 0, createRequests: [] };
+// startDate는 Create 후 재조회가 돌려주는 시작일이다(기본은 승인된 값과 같다).
+function countingAdapter({ startDate = "2030-01-01" } = {}) {
+  const calls = { search: 0, create: 0, read: 0, persistIntent: 0, persistOrigin: 0, createRequests: [], readRequests: [] };
   return {
     calls,
     adapter: {
@@ -91,11 +92,12 @@ function countingAdapter() {
         return { kind: "created", tool_call_count: 1, key: "RPL-900", url: "https://jira.example/browse/RPL-900",
           project: "RPL", summary: contract.Summary };
       },
-      async read() {
+      async read(request) {
         calls.read += 1;
+        calls.readRequests.push(request);
         return { tool_call_count: 1, key: "RPL-900", issue_type_id: "10007",
           fields: { customfield_10108: { id: "10027" }, customfield_10109: { id: "10028" },
-            customfield_10110: [{ id: "10038" }, { id: "10039" }] } };
+            customfield_10110: [{ id: "10038" }, { id: "10039" }], customfield_10015: startDate } };
       },
       async persistOrigin(r) {
         calls.persistOrigin += 1;
@@ -117,6 +119,20 @@ function assertBlockedBeforeSearch(name, config, pattern) {
   assert.equal(step.report.create_attempted, false, `${name}: Create not attempted`);
   assert.match(step.report.allowed_next_step, pattern, `${name}: reason`);
   console.log(`PASS: ${name}`);
+}
+
+// 0) M-01: Epic에 target_create가 없으면 Search·Create 전에 막는다. Legacy나 다른 경로로 대신 진행하지 않는다.
+{
+  const { target_create: omitted, ...noTargetMetadata } = baseMetadata(epicConfig());
+  assert.equal(omitted !== undefined, true, "fixture carries target_create before removal");
+  const adapter = countingAdapter();
+  const noTarget = await runJiraTicketCreateWorkflow({ adapter: adapter.adapter, contract, metadata: noTargetMetadata, approval: { current: true } });
+  assert.equal(noTarget.search_attempted, false, "Epic without Target: Search must not run");
+  assert.equal(noTarget.create_call_count, 0, "Epic without Target: Create 0");
+  assert.equal(noTarget.mutation_status, "0", "Epic without Target: mutation 0");
+  assert.deepEqual([adapter.calls.search, adapter.calls.create], [0, 0], "Epic without Target makes no Jira calls");
+  assert.match(noTarget.allowed_next_step, /Legacy Create 우회 금지/, "Epic without Target names the Legacy bypass rule");
+  console.log("PASS: epic-without-target-contract-blocked-before-search");
 }
 
 // 1) Preview: 필수 Target 필드와 요청 ID가 승인 대상 Snapshot에 포함된다.
@@ -160,12 +176,30 @@ assert.equal(report.mutation_status, "applied");
 assert.equal(report.actual_issue_key, "RPL-900");
 assert.equal(report.create_call_count, 1, "exactly one Create call");
 assert.deepEqual([full.calls.search, full.calls.create, full.calls.read, full.calls.persistOrigin], [1, 1, 1, 1]);
+assert.equal(full.calls.readRequests[0].fields.includes("customfield_10015"), true, "Read-back requests the Epic start date");
 console.log("PASS: epic-target-full-run-creates-once-and-reads-back");
+
+// m-01: Read-back 시작일이 승인된 값과 다르면 Create 후 격리하고 자동 재시도하지 않는다.
+const mismatchRead = countingAdapter({ startDate: "2030-02-02" });
+const mismatched = await runJiraTicketCreateWorkflow({ adapter: mismatchRead.adapter, contract, metadata: baseMetadata(epicConfig()), approval: { current: true } });
+assert.equal(mismatched.verification_status, "not_verifiable", "start date mismatch is not verified");
+assert.equal(mismatched.mutation_status, "possibly_applied", "start date mismatch keeps possibly_applied");
+assert.equal(mismatched.create_call_count, 1, "exactly one Create call before quarantine");
+assert.equal(mismatchRead.calls.persistOrigin, 0, "no Origin registration after start date mismatch");
+assert.equal(mismatched.automatic_retry, false, "no automatic retry");
+console.log("PASS: epic-start-date-readback-mismatch-quarantined");
 
 // 4) 값이 없거나 맞지 않으면 검색·Create 전에 막히고 Create는 0건이다.
 const missingDate = epicConfig();
 delete missingDate.supplemental_fields.customfield_10015;
 assertBlockedBeforeSearch("epic-missing-start-date-blocks-before-search", missingDate, /필수 보조 Create 필드 값 누락/);
+
+// m-01: Jira 기본값이 있어도 Epic 시작일을 계약에 명시하지 않으면 막는다.
+const defaultedDate = epicConfig();
+defaultedDate.create_metadata.fields.customfield_10015 = { required: true, hasDefaultValue: true,
+  defaultValue: "2030-01-01", schema: { type: "date" } };
+delete defaultedDate.supplemental_fields.customfield_10015;
+assertBlockedBeforeSearch("epic-start-date-default-not-relied-on", defaultedDate, /기본값에 의존하지 않음/);
 
 const invalidDate = epicConfig();
 invalidDate.supplemental_fields.customfield_10015 = "2030-02-30";
@@ -205,6 +239,22 @@ assert.equal(blockedReport.create_call_count, 0);
 assert.deepEqual([blocked.calls.search, blocked.calls.create, blocked.calls.persistIntent], [0, 0, 0],
   "blocked Epic makes no Search, Intent, or Create call");
 console.log("PASS: epic-blocked-runner-makes-zero-jira-calls");
+
+// 5-b) m-02: Area가 없음·공백·Not Verifiable이면 Description과 검색 지문이 같은 미확인 표기를 쓴다.
+for (const area of [undefined, "", "   ", "Not Verifiable", "not verifiable"]) {
+  const areaMeta = { project: "RPL", issue_type: "Task", assignee: "Park", priority: "High", product: "Dev Harness",
+    repository: "ranikun-labs/oh-my-ai", branch: "feat/RPL-532-epic-target-create", area };
+  const fingerprint = searchRequest(contract, areaMeta).contract_fingerprint_candidate;
+  assert.ok(fingerprint.includes("|Not Verifiable|"), `fingerprint uses Not Verifiable for area ${JSON.stringify(area)}`);
+}
+const realArea = searchRequest(contract, { project: "RPL", issue_type: "Task", product: "Dev Harness", repository: "r", area: "Jira Workflow" })
+  .contract_fingerprint_candidate;
+assert.ok(realArea.includes("|Jira Workflow|"), "a supplied Area is kept in the fingerprint");
+const blankAreaStep = await runJiraTicketCreateWorkflow({ adapter: countingAdapter().adapter, contract,
+  metadata: { project: "RPL", issue_type: "Epic", assignee: "Park", priority: "High", product: "Dev Harness",
+    repository: "r", area: "   ", target_create: epicConfig() }, approval: undefined });
+assert.equal(blankAreaStep.search_attempted, true, "blank Area does not stop the Epic Target path");
+console.log("PASS: area-unverifiable-normalized-in-fingerprint-and-blank-area-not-blocking");
 
 // 6) 일반 Task 회귀: Area가 없어도 검색으로 진행한다(Area는 최소 입력이 아니다).
 const task = beginJiraTicketCreateWorkflow({ runtime: "codex", contract, capabilities: CAPS, runtime_evidence: SITE,
