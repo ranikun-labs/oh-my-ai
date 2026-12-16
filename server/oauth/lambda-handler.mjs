@@ -4,6 +4,7 @@
 // 조립 실패는 캐시하지 않는다. 다음 요청이 다시 조립을 시도한다(일시 장애 뒤 자동 회복).
 import { assembleOAuthLambda, readOAuthEnv } from "./assemble.mjs";
 import { defaultLoadSdk } from "./runtime-verifier.mjs";
+import { createClockMonitor } from "./clock-sync.mjs";
 
 const unavailable = () => ({
   statusCode: 503,
@@ -21,12 +22,15 @@ export async function defaultLoadGetParameter() {
   };
 }
 
-// 운영 의존성 묶음. 시계 동기화 상태 판독은 아직 구현되지 않았으므로 "unknown"으로 둔다(fail-closed: 동의·발급 쓰기를 거부한다).
-export async function defaultLoadDeps() {
+// 운영 의존성 묶음. syncState는 시계 판독기(clock-sync.mjs)를 쓴다. 판독기가 "unknown"이면 동의·발급·해제 쓰기가 거부된다(fail-closed).
+export async function defaultLoadDeps(clock) {
   const sdk = await defaultLoadSdk();
   const getParameter = await defaultLoadGetParameter();
-  return { dynamoClient: sdk.client, commands: sdk.commands, getParameter, syncState: () => "unknown" };
+  return { dynamoClient: sdk.client, commands: sdk.commands, getParameter, syncState: () => clock.state() };
 }
+
+// 콜드 스타트에 한 번 만든다. 요청마다 beginInvocation으로 기준점을 다시 잡는다(동결된 실행 환경의 시간 공백을 역행·불연속으로 오판하지 않도록).
+const clock = createClockMonitor();
 
 /**
  * 콜드 스타트 한 번 조립 + 위임 진입점을 만든다.
@@ -34,7 +38,7 @@ export async function defaultLoadDeps() {
  * @param {Record<string, string|undefined>} options.env 환경변수(운영은 process.env)
  * @param {() => Promise<object>} options.loadDeps 조립 의존성을 만든다(테스트는 fake를 주입한다)
  */
-export function createOAuthLambdaEntry({ env, loadDeps, assemble = assembleOAuthLambda }) {
+export function createOAuthLambdaEntry({ env, loadDeps, assemble = assembleOAuthLambda, clock = null }) {
   let assembled = null; // 성공한 조립 결과(핸들러). 실패는 캐시하지 않는다.
   let inflight = null;
   const build = async () => {
@@ -45,6 +49,7 @@ export function createOAuthLambdaEntry({ env, loadDeps, assemble = assembleOAuth
     return handler;
   };
   return async function handler(event, context) {
+    clock?.beginInvocation(); // 요청마다 시계 기준점을 잡는다
     if (assembled === null) {
       if (inflight === null) {
         inflight = build().then(
@@ -60,4 +65,4 @@ export function createOAuthLambdaEntry({ env, loadDeps, assemble = assembleOAuth
 }
 
 // 배포 진입점: process.env로 한 번 조립한다.
-export const handler = createOAuthLambdaEntry({ env: process.env, loadDeps: defaultLoadDeps });
+export const handler = createOAuthLambdaEntry({ env: process.env, loadDeps: () => defaultLoadDeps(clock), clock });
