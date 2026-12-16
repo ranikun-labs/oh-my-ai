@@ -601,5 +601,32 @@ t("RPL-366-20 (F-03). CLI verify 는 API base 이름·SHA·하네스 dev SHA 를
   assert.equal(noBase.stopped_reason, RECEIPT_REASON.policy);
 });
 
+t("RPL-366-21 (F-01 재지적). 상속된 GIT_CONFIG 상대 경로 설정과 하위 디렉터리 조회에서도 변경 파일은 저장소 루트 기준 전체 경로다", () => {
+  const sr = path.join(tmp, "relpath-repo");
+  fs.mkdirSync(path.join(sr, "sub"), { recursive: true });
+  const sg = (...a) => execFileSync("git", ["-C", sr, "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  sg("init", "-q", "-b", "dev");
+  fs.writeFileSync(path.join(sr, "sub", "keep.txt"), "k\n");
+  sg("add", "-A"); sg("commit", "-q", "-m", "base");
+  const B = sg("rev-parse", "HEAD");
+  fs.mkdirSync(path.join(sr, "scripts", "ci"), { recursive: true });
+  fs.writeFileSync(path.join(sr, "scripts", "ci", "x.mjs"), "// boundary\n");
+  fs.writeFileSync(path.join(sr, "sub", "a.js"), "a\n");
+  sg("add", "-A"); sg("commit", "-q", "-m", "head");
+  const H = sg("rev-parse", "HEAD");
+  const keys = ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"];
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  // 상속된 설정: diff.relative=true 면 하위 디렉터리 기준 상대 경로가 되어 상위 경계 파일이 목록에서 빠진다.
+  process.env.GIT_CONFIG_COUNT = "1";
+  process.env.GIT_CONFIG_KEY_0 = "diff.relative";
+  process.env.GIT_CONFIG_VALUE_0 = "true";
+  try {
+    const got = changedPathsBetween(path.join(sr, "sub"), B, H);
+    assert.deepEqual([...got].sort(), ["scripts/ci/x.mjs", "sub/a.js"], "변경 파일은 저장소 루트 기준 전체 경로여야 한다");
+  } finally {
+    for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+  }
+});
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`${n} passed`);

@@ -337,9 +337,13 @@ export function loadReviewPolicy(policyPath = DEFAULT_POLICY_PATH) {
 // RPL-366 R3 C: 하네스 저장소를 읽는 git 호출은 호출자 환경의 저장소 지정 변수를 모두 뺀 env 로 실행한다.
 const GIT_ISOLATION_VARS = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE"];
 // RPL-366 F-01: 치환(replace) 객체를 끄면 ref SHA 가 가리키는 실제 내용(정책 파일·변경 파일·조상 관계)을 읽는다.
+// RPL-366 F-01 재지적: 상속된 GIT_CONFIG_* 설정(개수·키·값·파라미터·전역·시스템 설정 파일)도 신뢰 경로에서 뺀다.
+const GIT_CONFIG_ENV_RE = /^GIT_CONFIG(_COUNT|_KEY_\d+|_VALUE_\d+|_PARAMETERS|_GLOBAL|_SYSTEM|_NOSYSTEM)?$/;
 export function isolatedGitEnv(base = process.env) {
   const env = { ...base };
-  for (const k of GIT_ISOLATION_VARS) delete env[k];
+  for (const k of Object.keys(env)) {
+    if (GIT_ISOLATION_VARS.includes(k) || GIT_CONFIG_ENV_RE.test(k)) delete env[k];
+  }
   env.GIT_NO_REPLACE_OBJECTS = "1";
   return env;
 }
@@ -603,7 +607,8 @@ export function changedPathsBetween(cwd, base, head) {
   if (!SHA_RE.test(base) || !SHA_RE.test(head)) return null;
   try {
     // N4: -z 로 NUL 구분 + quotePath=false 로 non-ASCII 경로를 있는 그대로 받는다(인용된 경로가 경계 glob 을 빠져나가지 않게).
-    const out = execFileSync("git", ["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "-z", base, head], {
+    // RPL-366 F-01 재지적: diff.relative 설정과 상관없이 항상 저장소 루트 기준 전체 경로를 받는다(하위 디렉터리에서 조회해도 경계 파일이 빠지지 않게).
+    const out = execFileSync("git", ["-c", "core.quotePath=false", "-c", "diff.relative=false", "diff", "--no-relative", "--no-renames", "--name-only", "-z", base, head], {
       cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS, env: isolatedGitEnv(),
     });
     return out.split("\0").filter(Boolean);
