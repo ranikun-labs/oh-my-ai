@@ -489,7 +489,25 @@ class DynamoAdapter {
       await this.revokeGrantRecord(id);
       return;
     }
-    await this.send(new this.c.DeleteCommand({ TableName: this.tableName, Key: { pk: pkFor(this.model, id) } }));
+    const pk = pkFor(this.model, id);
+    if (this.model === "RefreshToken") {
+      // R9-M01: 폐기 정책의 미소비 확인(사전 조회)과 삭제 사이에 회전이 RT를 소비할 수 있다.
+      // 그래서 삭제를 "미소비일 때만"으로 조건부로 건다. 이미 소비됐으면 재사용 탐지 증거를 남기고 grant를 폐기한다.
+      try {
+        await this.send(new this.c.DeleteCommand({
+          TableName: this.tableName,
+          Key: { pk },
+          ConditionExpression: "attribute_not_exists(#consumed)",
+          ExpressionAttributeNames: { "#consumed": "consumed" },
+        }));
+      } catch (err) {
+        if (err?.name !== "ConditionalCheckFailedException") throw err;
+        const grantId = await this.reuseGrantId(pk);
+        if (grantId) await this.revokeGrantRecord(grantId);
+      }
+      return;
+    }
+    await this.send(new this.c.DeleteCommand({ TableName: this.tableName, Key: { pk } }));
   }
 
   /**
@@ -610,7 +628,17 @@ class DynamoAdapter {
       }));
       for (const item of res?.Items ?? []) {
         if (String(item.pk).startsWith("Grant#") || String(item.pk).startsWith("RevokeRetry#")) continue;
-        await this.send(new this.c.DeleteCommand({ TableName: this.tableName, Key: { pk: item.pk } }));
+        // R9-M01: 소비된 RT는 재사용 탐지 증거(계약 §4.5 보존)이므로 정리 대상이 아니다. 조회와 삭제 사이의 소비도 조건으로 막는다.
+        try {
+          await this.send(new this.c.DeleteCommand({
+            TableName: this.tableName,
+            Key: { pk: item.pk },
+            ConditionExpression: "attribute_not_exists(#consumed)",
+            ExpressionAttributeNames: { "#consumed": "consumed" },
+          }));
+        } catch (err) {
+          if (err?.name !== "ConditionalCheckFailedException") throw err; // 소비된 기록: 보존
+        }
       }
       startKey = res?.LastEvaluatedKey;
     } while (startKey);

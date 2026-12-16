@@ -69,7 +69,7 @@ async function run(point, state) {
   };
   const factory = createDynamoAdapterFactory({
     client: hooked, commands: fakeCommands, tableName: TOK, now: () => T_OLD,
-    grantBacklink: createGrantBacklink({ client: hooked, commands: fakeCommands, tableName: CONS, now: () => T_OLD }),
+    grantBacklink: createGrantBacklink({ syncState: () => "synced", client: hooked, commands: fakeCommands, tableName: CONS, now: () => T_OLD }),
   });
   const scope = { consentRef: "matrix", consentedAt: T_OLD, version, transactionId: TX_ID };
   let rejected = false;
