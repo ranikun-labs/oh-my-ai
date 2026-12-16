@@ -2,9 +2,24 @@
 // 환경변수(OAUTH_*)가 모두 있으면 콜드 스타트에 한 번만 조립(assembleOAuthLambda)하고, 이후 요청은 조립 결과로 위임한다.
 // 설정이 없거나 조립이 실패하면 모든 요청을 503 OAuthUnavailable로 닫는다. 값과 오류 내용은 응답·로그에 넣지 않는다.
 // 조립 실패는 캐시하지 않는다. 다음 요청이 다시 조립을 시도한다(일시 장애 뒤 자동 회복).
-import { assembleOAuthLambda, readOAuthEnv } from "./assemble.mjs";
-import { defaultLoadSdk } from "./runtime-verifier.mjs";
+// 이 모듈은 정적 import를 clock-sync.mjs 하나만 둔다. 조립 모듈(oidc-provider 등 서버 의존성)은 설정이 갖춰진 뒤에야 동적으로 읽는다.
+// 이렇게 해야 설정이 없을 때 서버 의존성 없이도 503을 돌려줄 수 있다(루트 CI 잡은 server/ 의존성을 설치하지 않는다).
 import { createClockMonitor } from "./clock-sync.mjs";
+
+// 필수 환경변수 8개(assemble.mjs의 OAUTH_ENV_NAMES와 같은 이름). 전체 형식 검증은 조립 모듈이 한다.
+const REQUIRED_ENV_NAMES = Object.freeze([
+  "OAUTH_ISSUER", "OAUTH_RESOURCE_ID", "OAUTH_CLIENT_ID", "OAUTH_TOKEN_TABLE",
+  "OAUTH_ACCOUNT_STATUS_TABLE", "OAUTH_CONSENT_TABLE", "OAUTH_PROVIDER_JWK_PARAM", "OAUTH_COOKIE_KEYS_PARAM",
+]);
+export function hasRequiredEnv(env) {
+  return REQUIRED_ENV_NAMES.every((name) => typeof env?.[name] === "string" && env[name].trim() !== "");
+}
+
+// 조립은 동적으로 읽는다. 실패하면 호출자가 503으로 닫는다.
+async function lazyAssemble(env, deps) {
+  const { assembleOAuthLambda } = await import("./assemble.mjs");
+  return assembleOAuthLambda(env, deps);
+}
 
 const unavailable = () => ({
   statusCode: 503,
@@ -24,6 +39,7 @@ export async function defaultLoadGetParameter() {
 
 // 운영 의존성 묶음. syncState는 시계 판독기(clock-sync.mjs)를 쓴다. 판독기가 "unknown"이면 동의·발급·해제 쓰기가 거부된다(fail-closed).
 export async function defaultLoadDeps(clock) {
+  const { defaultLoadSdk } = await import("./runtime-verifier.mjs");
   const sdk = await defaultLoadSdk();
   const getParameter = await defaultLoadGetParameter();
   return { dynamoClient: sdk.client, commands: sdk.commands, getParameter, syncState: () => clock.state() };
@@ -38,12 +54,12 @@ const clock = createClockMonitor();
  * @param {Record<string, string|undefined>} options.env 환경변수(운영은 process.env)
  * @param {() => Promise<object>} options.loadDeps 조립 의존성을 만든다(테스트는 fake를 주입한다)
  */
-export function createOAuthLambdaEntry({ env, loadDeps, assemble = assembleOAuthLambda, clock = null }) {
+export function createOAuthLambdaEntry({ env, loadDeps, assemble = lazyAssemble, clock = null }) {
   let assembled = null; // 성공한 조립 결과(핸들러). 실패는 캐시하지 않는다.
   let inflight = null;
   const build = async () => {
-    // 설정이 불완전하면 의존성을 만들지 않는다(AWS 호출 없음).
-    if (readOAuthEnv(env ?? {}) === null) return null;
+    // 필수 설정이 빠지면 의존성을 만들지 않는다(AWS·서버 모듈 로드 없음). 형식 오류는 조립 모듈이 503으로 닫는다.
+    if (!hasRequiredEnv(env ?? {})) return null;
     const deps = await loadDeps();
     const { handler } = await assemble(env, deps);
     return handler;
