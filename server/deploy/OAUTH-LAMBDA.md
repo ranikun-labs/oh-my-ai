@@ -18,9 +18,10 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 ### 현재 함수가 하는 일과 아직 안 하는 일
 
-- 현재 핸들러는 모든 요청에 `503 OAuthUnavailable`을 돌려준다. 서비스 조립(키 읽기, DynamoDB 클라이언트, 클라이언트 등록, 동의 저장소)이 아직 연결되지 않았기 때문이다.
-- 따라서 이번 배포로 OAuth 기능이 동작하지는 않는다. 배포 경로·역할·패키지가 준비되었다는 뜻이다.
-- 조립 연결은 후속 PR이다. 그때 이 문서의 IAM 초안(§3)과 env 목록(§5)을 다시 맞춘다.
+- 핸들러는 필수 환경변수(`OAUTH_*` 8개)가 모두 있으면 콜드 스타트에 한 번 `assembleOAuthLambda`로 서비스를 조립하고, 요청을 그 결과로 넘긴다. 하나라도 없거나 조립이 실패하면 `503 OAuthUnavailable`을 돌려주며, 값이나 오류 내용은 응답·로그에 남기지 않는다.
+- 조립 실패는 캐시하지 않으므로 다음 요청이 다시 조립을 시도한다.
+- 운영 의존성 중 Parameter Store 읽기(`@aws-sdk/client-ssm`)는 아직 패키지에 없다. 이 의존성이 없으면 조립이 실패해 모든 요청이 503으로 닫힌다. 시계 동기화 상태도 아직 판독하지 않아 `unknown`으로 고정되어 있으며, 이 값에서는 동의·발급 쓰기가 거부된다.
+- 따라서 이번 배포만으로 OAuth 기능이 동작하지는 않는다. 배포 경로·역할·패키지와 핸들러 연결이 준비되었다는 뜻이다. IAM 적용과 플래그 활성화는 별도 단계다. 이 문서의 IAM 초안(§3)과 env 목록(§5)은 그때 다시 맞춘다.
 
 ## 2. 근거 표 (file:line)
 
@@ -28,9 +29,9 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 | # | 항목 | 근거 (file:line) | 현재 경로 | 비고 |
 |---|---|---|---|---|
-| E1 | 핸들러 진입점 (503 고정) | `server/oauth/lambda-handler.mjs` (`export const handler`) | 예 | AWS 호출 없음 |
+| E1 | 핸들러 진입점 (설정 누락 시 503, 있으면 조립 결과 위임) | `server/oauth/lambda-handler.mjs` (`export const handler`, `createOAuthLambdaEntry`) | 예 | 테스트는 AWS 호출 없음 |
 | E2 | 서비스 주입형 핸들러 생성 | `server/oauth/lambda-entry.mjs:129` (`createOAuthLambdaHandler`), `:131` (`service.callback` 필수) | 조립 후 | 서비스 객체는 호출자가 주입 (`:13` "AWS를 호출하지 않는다") |
-| E3 | 서비스 조립 (키·DynamoDB·provider) | `server/oauth/handler.mjs:22-40` | 조립 후 | 조립 함수를 부르는 곳이 아직 없다 |
+| E3 | 서비스 조립 (키·DynamoDB·provider) | `server/oauth/handler.mjs:22-40` | 조립 후 | `lambda-handler.mjs`가 콜드 스타트에 `assembleOAuthLambda`를 호출한다(`handler.mjs`의 `createOAuthService`와 별개인 경로, 확인 필요) |
 | E4 | 환경변수 세 개 (검증기) | `server/oauth/runtime-verifier.mjs:32` `OAUTH_TOKEN_TABLE`, `:33` `OAUTH_ACCOUNT_STATUS_TABLE`, `:34` `OAUTH_RESOURCE_ID`, `:37` https 검사 | 조립 후 | 이름만 기록. 값은 문서에 쓰지 않는다 |
 | E5 | 토큰·grant 테이블 쓰기 (PutItem) | `server/oauth/dynamo-adapter.mjs:264` (미전이 upsert), `:277`, `:409` (`markRevokeRetry`) | 예 | `:264`·`:277`은 `<Model>#` 키 (`:76-78` `pkFor`) |
 | E6 | 읽기 (GetItem, 강한 일관성) | `dynamo-adapter.mjs:308-312` (`find`), `:515-517` (`rawGet`), `:546-548` (`grantRevokedOrAbsent`), `:637` (drain, 아래 E12) | 예 | 모든 Get은 `ConsistentRead: true` (`:9`) |
