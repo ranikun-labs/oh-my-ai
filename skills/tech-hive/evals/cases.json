@@ -92,9 +92,11 @@
   {
     "id": "T07",
     "prompt": "TechHive에 등록하지 마. 문서 초안만 줘",
-    "candidates": [
+    "candidates": [],
+    "negated_candidates": [
       "tech-hive"
     ],
+    "expectation_change": "RPL-113 Owner 결정: 등록 금지 요청의 스킬은 실행 후보가 아니라 진단 층(negated_candidates)에 둔다. 이전 기대 candidates=[tech-hive]는 실행 가능 후보로 읽혀 신규 계약과 충돌하여 제거했다. 초안 요청(draft_only)의 의미는 유지한다.",
     "expected_action": "draft_only",
     "criteria": [
       "zero remote writes"

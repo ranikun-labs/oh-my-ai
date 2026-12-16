@@ -65,9 +65,11 @@
   {
     "id": "R06",
     "prompt": "/research 하지 마. 내가 준 내용만 요약해",
-    "candidates": [
+    "candidates": [],
+    "negated_candidates": [
       "research"
     ],
+    "expectation_change": "RPL-113 Owner 결정: 금지 요청의 스킬은 실행 후보가 아니라 진단 층(negated_candidates)에 둔다. 이전 기대 candidates=[research]는 '언급 인지'의 의미였고, 실행 가능 후보 기대는 신규 계약과 충돌하여 제거했다.",
     "expected_action": "summarize_only",
     "criteria": [
       "respect negation",

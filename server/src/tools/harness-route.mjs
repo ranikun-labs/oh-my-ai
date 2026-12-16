@@ -8,6 +8,8 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { schemaErrors } from "./json-schema-lite.mjs";
 import { loadProcedureSummaries } from "./harness-procedure.mjs";
+// RPL-113: Hook과 같은 전처리(인용 제거, 부정 절 분리, 메타 질문 판정). 규칙 원본은 scripts/lib/routing-clauses.mjs.
+import { analyzeRouting, classifyKeywordMatches } from "../../../scripts/lib/routing-clauses.mjs";
 
 export const TOOL_NAME = "harness_route";
 export const TOOL_SCHEMA_VERSION = 1;
@@ -68,12 +70,24 @@ export function scoreProcedure(procedureId, route, { request, taskType }) {
  * 반환: { candidates, note }. 일치가 없으면 빈 배열과 안내 문장을 준다.
  */
 export function selectCandidates(summaries, { request, task_type: taskType } = {}, hiddenSkills = new Set()) {
+  // RPL-113: 인용 제거 → 부정 절 분리. 부정 절 또는 범위 불명확 절차는 후보가 아니다. 고위험 절차는 묵시 후보가 아니다.
+  const analysis = analyzeRouting(request ?? "");
   const scored = [];
+  let excludedByNegation = false;
   for (const [id, entry] of Object.entries(summaries.procedures)) {
     const route = entry.route;
     if (!route) continue;
     if (route.skill && hiddenSkills.has(route.skill)) continue;
-    const { score, reasons } = scoreProcedure(id, route, { request, taskType });
+    if (route.risk_level === "high") continue;
+    const keywords = Array.isArray(route.keywords) ? route.keywords : [];
+    const hits = classifyKeywordMatches(analysis, keywords);
+    if (hits.negated.length > 0) {
+      excludedByNegation = true;
+      continue;
+    }
+    // 스킬·절차 이름만 언급한 질문은 실행 요청이 아니다.
+    if (analysis.metaQuestion && hits.affirmative.length > 0) continue;
+    const { score, reasons } = scoreProcedure(id, route, { request: analysis.affText, taskType });
     if (score > 0) scored.push({ id, entry, route, score, reasons });
   }
   scored.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -86,10 +100,12 @@ export function selectCandidates(summaries, { request, task_type: taskType } = {
     callable: true,
     next: `harness_procedure({procedure: "${id}"})로 절차를 받는다`,
   }));
-  return {
-    candidates,
-    note: candidates.length === 0 ? "일치하는 절차가 없다. 일반 원칙만 적용한다. 원격에서 제공하지 않는 스킬은 추천하지 않는다." : null,
-  };
+  // 부정·범위 불명확으로 뺀 절차는 진단 문장으로만 알린다(후보로 노출하지 않는다).
+  const negationNote = excludedByNegation ? "실행을 금지했거나 범위가 불명확한 표현이 있어 일부 절차를 후보에서 뺐다." : "";
+  const note = candidates.length === 0
+    ? ["일치하는 절차가 없다. 일반 원칙만 적용한다. 원격에서 제공하지 않는 스킬은 추천하지 않는다.", negationNote].filter(Boolean).join(" ")
+    : (negationNote || null);
+  return { candidates, note };
 }
 
 /** 도구 본체. args는 이미 validateToolInput을 통과했다고 가정한다. */

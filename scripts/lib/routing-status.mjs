@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { analyzeRouting, classifyKeywordMatches, patternHit } from "./routing-clauses.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
@@ -45,13 +46,6 @@ export function loadSkillIndexWithStatus(indexPath = defaultSkillIndexPath()) {
   };
 }
 
-const QUOTE_SENSITIVE_SKILLS = new Set(["tech-hive"]);
-const QUOTED_SPAN = /"[^"\n]*"|“[^”\n]*”|`[^`\n]*`|(?<![a-z0-9])'[^'\n]*'|‘[^’\n]*’|「[^」\n]*」|『[^』\n]*』/g;
-
-function stripQuotedSpans(text) {
-  return text.replace(QUOTED_SPAN, " ");
-}
-
 export function matchSkillCandidatesWithStatus(normalizedInput, options = {}) {
   const indexResult = options.indexResult || loadSkillIndexWithStatus(options.indexPath);
   if (indexResult.status === "unavailable") {
@@ -60,7 +54,9 @@ export function matchSkillCandidatesWithStatus(normalizedInput, options = {}) {
 
   try {
     const excluded = new Set(options.excludeSkillNames || []);
+    const analysis = analyzeRouting(normalizedInput);
     const candidates = [];
+    const diagnostics = [];
     let supportedTriggerCount = 0;
     let unsupportedTriggerCount = 0;
 
@@ -69,41 +65,61 @@ export function matchSkillCandidatesWithStatus(normalizedInput, options = {}) {
 
       const routing = skill.routing;
       const usesSpecAdvisory = skill.name === "spec-to-implementation";
-      const usesScopedPatterns = usesSpecAdvisory || skill.name === "engineering-communication-ko";
+      // 기존 두 스킬은 정확 일치 + 제한 패턴 규칙을 그대로 쓴다 (RPL-113 설계: 동작 불변).
+      const legacyScoped = usesSpecAdvisory || skill.name === "engineering-communication-ko";
+      const executable = routing.visibility !== "hidden" && routing.risk_level !== "high";
       const keywordTriggers = usesSpecAdvisory ? [] : routing.triggers.filter(trigger => trigger.kind === "keyword");
-      const scopedPatternTriggers = usesScopedPatterns
-        && routing.visibility !== "hidden" && routing.risk_level !== "high"
+      const patternTriggers = executable
         ? routing.triggers.filter(trigger => trigger.kind === "pattern") : [];
-      supportedTriggerCount += keywordTriggers.length + scopedPatternTriggers.length;
-      unsupportedTriggerCount += routing.triggers.length - keywordTriggers.length - scopedPatternTriggers.length;
+      supportedTriggerCount += keywordTriggers.length + patternTriggers.length;
+      unsupportedTriggerCount += routing.triggers.length - keywordTriggers.length - patternTriggers.length;
 
-      if (routing.visibility === "hidden" || routing.risk_level === "high") continue;
+      if (!executable) continue;
 
       const keywordValues = keywordTriggers.flatMap(trigger => trigger.values);
-      let matched;
-      if (usesScopedPatterns) {
+      const patternValues = patternTriggers.flatMap(trigger => trigger.values);
+      let affirmative;
+      let negated;
+      if (legacyScoped) {
         // Broad substrings override the F1 pattern's negation and inquiry guards.
         // Keep explicit shorthand as exact input, and use the existing bounded pattern.
-        const input = normalizedInput.trim();
-        matched = keywordValues.filter(value => input === value.toLowerCase().trim());
-        for (const pattern of scopedPatternTriggers.flatMap(trigger => trigger.values)) {
-          try {
-            if (normalizedInput.length <= 2000 && new RegExp(pattern, "i").test(input)) matched.push("pattern");
-          } catch {
-            // A malformed advisory pattern must not prevent other skills from routing.
-          }
+        const input = analysis.cleaned.trim();
+        affirmative = keywordValues.filter(value => input === value.toLowerCase().trim());
+        for (const pattern of patternValues) {
+          if (normalizedInput.length <= 2000 && patternHit(input, [pattern])) affirmative.push("pattern");
         }
+        negated = [];
       } else {
-        // Quoted mentions ("/tech-hive" 라는 명령은?) are not action requests for these skills.
-        const input = QUOTE_SENSITIVE_SKILLS.has(skill.name) ? stripQuotedSpans(normalizedInput) : normalizedInput;
-        matched = keywordValues.filter(value => input.includes(value.toLowerCase()));
+        const keywordHits = classifyKeywordMatches(analysis, keywordValues);
+        affirmative = [...keywordHits.affirmative];
+        negated = [...keywordHits.negated];
+        // 패턴은 명시 절과 부정 절에 각각 적용한다. 부정 절에만 맞으면 실행 후보가 아니다.
+        for (const pattern of patternValues) {
+          if (patternHit(analysis.affText, [pattern])) affirmative.push("pattern");
+          if (patternHit(analysis.negText, [pattern])) negated.push("pattern");
+        }
       }
-      if (matched.length > 0) {
+
+      const isNegated = negated.length > 0;
+      const isAmbiguous = isNegated && affirmative.length > 0;
+      // 스킬 이름만 언급한 메타 질문은 실행 요청이 아니다.
+      const isMentionOnly = !isNegated && analysis.metaQuestion && affirmative.length > 0;
+
+      if (isNegated || isAmbiguous || isMentionOnly) {
+        diagnostics.push({
+          name: skill.name,
+          path: skill.path,
+          negated: isNegated,
+          ambiguous: isAmbiguous,
+          mentioned: isMentionOnly,
+        });
+      }
+      if (affirmative.length > 0 && !isNegated && !isMentionOnly) {
         candidates.push({
           name: skill.name,
           path: skill.path,
-          matched,
-          score: matched.length,
+          matched: affirmative,
+          score: affirmative.length,
         });
       }
     }
@@ -120,6 +136,7 @@ export function matchSkillCandidatesWithStatus(normalizedInput, options = {}) {
       status,
       errorCode: null,
       candidates: candidates.slice(0, limit),
+      diagnostics,
       warnings: [...indexResult.warnings],
     };
   } catch {

@@ -1,0 +1,46 @@
+// RPL-113 자연어 라우팅 회귀 fixture (Hook 경로). MCP 경로는 server/test/harness-tools.test.mjs가 같은 규칙으로 검사한다(scripts는 server/src를 import하지 않는다).
+// 실행 후보(candidates)와 진단(diagnostics·note)을 분리해서 검사한다. 네트워크·상태 쓰기 없음.
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+import { matchSkillCandidatesWithStatus } from "./lib/routing-status.mjs";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const hook = text => matchSkillCandidatesWithStatus(text.toLowerCase().trim(), { indexPath: path.join(root, "skills", "skill-index.json") });
+const names = result => result.candidates.map(c => c.name).sort();
+const negatedNames = result => (result.diagnostics || []).filter(d => d.negated && !d.ambiguous).map(d => d.name).sort();
+const ambiguousNames = result => (result.diagnostics || []).filter(d => d.ambiguous).map(d => d.name).sort();
+
+const hookCases = [
+  // Baseline 자연어 (실측 Before/After는 measure 결과 참고)
+  ["T2 도입 타당성 리서치", "pgvector 도입 타당성을 리서치해줘", names, ["research"]],
+  ["T1 도입 추천 조사", "Kafka 도입할지 RabbitMQ 유지할지 조사해서 추천해줘", names, ["research"]],
+  ["N1 인용 명령 질문", "\"/research\" 라는 명령은 어떤 역할이야?", names, []],
+  ["N2 스킬 차이 질문(메타)", "research 스킬이랑 tech-hive 스킬 차이가 뭐야?", names, []],
+  ["Q-tech-hive 메타 질문", "tech-hive 스킬이 뭐야?", names, []],
+  ["A-tech-hive 명시 요청", "테크하이브 스킬 써서 정리해줘", names, ["tech-hive"]],
+  // 부정 (진단 층)
+  ["R06 부정 후 요약", "/research 하지 마. 내가 준 내용만 요약해", names, []],
+  ["R06 부정 진단", "/research 하지 마. 내가 준 내용만 요약해", negatedNames, ["research"]],
+  ["T07 등록 금지", "techhive에 등록하지 마. 문서 초안만 줘", names, []],
+  ["NG 부정 후 직접 답", "/research 하지 말고 그냥 답해", names, []],
+  ["NG 부정 진단", "/research 하지 말고 그냥 답해", negatedNames, ["research"]],
+  // 부정 + 명시 혼합 (절 단위 판단)
+  ["혼합 부정 절은 실행 불가", "리서치는 하지 말고 /design 으로 이 화면 검수해줘", names, ["design"]],
+  ["혼합 부정 절 진단 없음(design 실행)", "리서치는 하지 말고 /design 으로 이 화면 검수해줘", negatedNames, []],
+  // 불명확: 같은 스킬이 부정과 명시에 모두 걸림 → 실행하지 않음
+  ["불명확 범위는 실행 안 함", "/research 하지 말고 /research 로 조사해줘", names, []],
+  ["불명확 범위 진단", "/research 하지 말고 /research 로 조사해줘", ambiguousNames, ["research"]],
+  // 화면 검수는 개발 Flow로 가지 않는다 (hook에는 dev-main-flow 트리거가 없어야 함)
+  ["E3 화면 검수 hook", "/design 이 화면 검수해줘", names, ["design"]],
+  // 고위험 Skill은 묵시 후보가 아니다
+  ["H1 목표 계속 진행", "목표 계속 진행해 줘", names, []],
+];
+
+let hookPass = 0;
+for (const [id, text, pick, expected] of hookCases) {
+  assert.deepEqual(pick(hook(text)), expected, `hook ${id}`);
+  hookPass += 1;
+}
+
+console.log(`natural routing regression PASS: hook ${hookPass}/${hookCases.length} cases (negation, mixed clause, ambiguity, quote, meta, high-risk, screen review).`);

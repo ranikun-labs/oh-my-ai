@@ -197,6 +197,19 @@ function buildPromptRoutingPayload(prompt, options = {}) {
     }
   }
 
+  // RPL-113: 부정·불명확 절에서 나온 스킬은 실행 후보가 아니다. 진단으로만 알린다.
+  if (inject && routedCandidates.status !== "unavailable") {
+    const diagnostics = routedCandidates.diagnostics || [];
+    const negatedNames = diagnostics.filter(d => d.negated && !d.ambiguous).map(d => `\`${d.name}\``);
+    const ambiguousNames = diagnostics.filter(d => d.ambiguous).map(d => `\`${d.name}\``);
+    if (negatedNames.length > 0) {
+      notes.push(`- Skill routing negation: ${negatedNames.join(", ")} is recognized as a prohibited request (실행 금지 요청으로 인식). It is excluded from executable candidates. Do not execute.`);
+    }
+    if (ambiguousNames.length > 0) {
+      notes.push(`- Skill routing ambiguous: ${ambiguousNames.join(", ")} appears in both prohibited and affirmative clauses. Excluded from executable candidates; ask the user to clarify before any execution.`);
+    }
+  }
+
   if (inject && routedCandidates.candidates.length > 0) {
     const rendered = routedCandidates.candidates
       .map(candidate => `\`${candidate.name}\` (matched: ${candidate.matched.join(", ")})`)
@@ -231,6 +244,10 @@ function renderRoutingJson(routing) {
       name: candidate.name,
       matched: candidate.matched,
     })),
+    // 진단 층 (RPL-113): 실행 후보가 아니다.
+    negated_skills: (routing.diagnostics || []).filter(d => d.negated && !d.ambiguous).map(d => d.name),
+    ambiguous_skills: (routing.diagnostics || []).filter(d => d.ambiguous).map(d => d.name),
+    mentioned_skills: (routing.diagnostics || []).filter(d => d.mentioned).map(d => d.name),
     warnings: routing.warnings,
   };
 }

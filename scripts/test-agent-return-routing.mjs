@@ -16,6 +16,7 @@ const files = [
   "scripts/prompt-routing-hook.mjs",
   "scripts/lib/routing-prompt-source.mjs",
   "scripts/lib/routing-status.mjs",
+  "scripts/lib/routing-clauses.mjs",
   "scripts/lib/oh-my-ai-context.mjs",
   "scripts/lib/oh-my-ai-config.mjs",
   "scripts/lib/skill-discovery.mjs",

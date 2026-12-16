@@ -49,7 +49,8 @@ describe("등록과 읽기 전용 표시", () => {
       const { tools } = await client.listTools();
       for (const name of NAMES) assert.ok(tools.some(t => t.name === name), `tools/list 에 ${name} 가 없다`);
       const marker = "요청고유마커RPL277ROUTE";
-      const res = await client.callTool({ name: "harness_route", arguments: { request: `계속 진행해 줘 목표 ${marker}` } });
+      // RPL-113: 고위험 F4 절차는 묵시 후보가 아니므로 개발 요청으로 바꿔 왕복만 검증한다.
+      const res = await client.callTool({ name: "harness_route", arguments: { request: `이 기능 개발해 줘 ${marker}` } });
       assert.notEqual(res.isError, true);
       assert.ok(res.structuredContent.candidates.length >= 1);
       assert.equal(JSON.stringify(res).includes(marker), false, "응답에 요청 원문이 되돌아왔다");
@@ -87,7 +88,8 @@ describe("harness_route 절차 연결 (추천은 실제 제공 절차만)", () =
   const run = (request, extra = {}) => route.runHarnessRoute({ request, ...extra }, { hiddenSkills: HIDDEN_FIXTURE });
 
   test("후보는 최대 3개이고, 모든 후보는 harness_procedure enum 6개 중 하나이며 callable이다", () => {
-    const out = run("개발 결과를 정리하고 설계를 검토하고 목표를 계속 진행해 줘 한국어로 쉽게");
+    // RPL-113: 고위험 F4 절차는 후보에서 빠지므로(묵시 실행 금지), 일치 3개 절차를 쓴다.
+    const out = run("개발 결과 보고를 하고 설계를 검토하고 한국어로 쉽게 정리해 줘");
     assert.ok(out.candidates.length <= route.MAX_CANDIDATES);
     assert.equal(out.candidates.length, 3, "여러 절차가 일치하는데 3개로 자르지 않았다");
     for (const c of out.candidates) {
@@ -138,8 +140,17 @@ describe("자연어 4문장 → 절차 연결 fixture", () => {
   test("'이 기능 개발하고 검수해 줘'는 dev_main_flow로 연결된다", () => {
     assert.equal(top("이 기능 개발하고 검수해 줘"), "dev_main_flow");
   });
-  test("'승인한 목표까지 계속 진행해 줘'는 f4_goal_closure_basic으로 연결된다", () => {
-    assert.equal(top("승인한 목표까지 계속 진행해 줘"), "f4_goal_closure_basic");
+  // RPL-113 H1: 고위험 F4는 묵시 후보가 아니다(기존 기대 '연결됨'을 뒤집었다). 명시 호출은 harness_procedure 이름 조회로 그대로 된다.
+  test("'승인한 목표까지 계속 진행해 줘'는 f4_goal_closure_basic 후보로 나오지 않는다", () => {
+    assert.equal(route.runHarnessRoute({ request: "승인한 목표까지 계속 진행해 줘" }).candidates.some(c => c.procedure === "f4_goal_closure_basic"), false);
+  });
+  test("부정 요청 '계속 진행하지 마'는 실행 후보를 만들지 않고 안내 문장으로만 알린다", () => {
+    const out = route.runHarnessRoute({ request: "이 기능 개발하지 마 내가 준 내용만 요약해" });
+    assert.equal(out.candidates.some(c => c.procedure === "dev_main_flow"), false);
+    assert.match(out.note ?? "", /후보에서 뺐다/);
+  });
+  test("'/design 이 화면 검수해줘'는 dev_main_flow로 연결되지 않는다 (화면 검수 오연결 회귀)", () => {
+    assert.equal(route.runHarnessRoute({ request: "/design 이 화면 검수해줘" }).candidates.some(c => c.procedure === "dev_main_flow"), false);
   });
 });
 
