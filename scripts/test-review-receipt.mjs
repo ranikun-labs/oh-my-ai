@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as RR from "./lib/review-receipt.mjs";
 import { evaluateMergeReceiptGuard } from "./lib/review-receipt-merge-guard.mjs";
@@ -27,6 +27,24 @@ const stateHome = mkdtempSync(join(tmpdir(), "rpl366-state-"));
 const emptyConfig = join(stateHome, "no-policy-config");
 const env = { ...process.env, XDG_STATE_HOME: stateHome, XDG_CONFIG_HOME: emptyConfig, HOME: stateHome };
 delete env.OH_MY_AI_STATE_ROOT;
+// RPL-366 D-m01: CLI verify 는 PR base 와 하네스 dev SHA 를 GitHub API 에서 받는다. 테스트는 PATH 앞의 모의 gh 로만 답하게 한다.
+// 모의 gh 는 base 이름·base SHA·하네스 dev SHA(로컬 신뢰 ref 와 같은 값)만 준다. 거부 조건은 그대로다.
+const FAKE_GH = [
+  "#!/bin/sh",
+  "case \"$*\" in",
+  "  *git/ref/heads/dev*) echo \"$FAKE_GH_HARNESS_DEV\" ;;",
+  "  *.base.ref*) echo dev ;;",
+  "  *.base.sha*) echo \"$FAKE_GH_BASE_SHA\" ;;",
+  "  *) echo \"모의 gh: 처리하지 않는 호출\" >&2; exit 1 ;;",
+  "esac",
+  "",
+].join("\n");
+const fakeBin = join(stateHome, "fake-bin");
+mkdirSync(fakeBin, { recursive: true });
+writeFileSync(join(fakeBin, "gh"), FAKE_GH, { mode: 0o755 });
+env.PATH = `${fakeBin}${delimiter}${env.PATH ?? ""}`;
+env.FAKE_GH_HARNESS_DEV = RR.harnessSnapshot().sha;
+env.FAKE_GH_BASE_SHA = "3".repeat(40);
 delete env.OH_MY_AI_MODEL_POLICY;
 const ROOT = receiptRoot(env);
 
