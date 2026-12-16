@@ -138,6 +138,18 @@ export function isConditionFailed(err) {
  * 테이블 접근 최소 래퍼. 모든 읽기는 ConsistentRead(강한 일관성)로 한다.
  * 쓰기 조건 실패는 isConditionFailed로 구분해 호출자가 "이미 처리됨"을 판단하게 한다.
  */
+/**
+ * 트랜잭션 취소 사유 분류(D475 m01). 항목 중 조건 실패가 하나라도 있으면 "condition"이다(아무것도 쓰이지 않았다).
+ * 조건 실패가 없고 일시 충돌만 있으면 "conflict"(같은 입력으로 다시 보낼 수 있다). 그 밖은 "other"(그대로 던진다).
+ * 처리량 취소가 섞여도 조건 실패가 있으면 "condition"이다. 쓰기가 없었다는 사실은 같기 때문이다.
+ */
+export function classifyCancellation(reasons) {
+  const codes = reasons.map((r) => r?.Code);
+  if (codes.includes("ConditionalCheckFailed")) return "condition";
+  if (codes.includes("TransactionConflict")) return "conflict";
+  return "other";
+}
+
 export function createTable({ client, commands, tableName }) {
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   for (const name of ["GetCommand", "PutCommand", "UpdateCommand"]) {
@@ -163,8 +175,9 @@ export function createTable({ client, commands, tableName }) {
       } catch (err) {
         const reasons = err?.CancellationReasons;
         if (err?.name === "TransactionCanceledException" && Array.isArray(reasons)) {
-          if (reasons.some((r) => r?.Code === "ConditionalCheckFailed")) return { applied: false };
-          if (reasons.some((r) => r?.Code === "TransactionConflict") && attempt < TRANSACT_ATTEMPTS) continue;
+          const kind = classifyCancellation(reasons);
+          if (kind === "condition") return { applied: false };
+          if (kind === "conflict" && attempt < TRANSACT_ATTEMPTS) continue;
         }
         throw err;
       }
@@ -195,6 +208,26 @@ export function createTable({ client, commands, tableName }) {
       return r.applied;
     },
     /** pk가 없을 때만 쓴다. 이미 있으면 false. */
+    /**
+     * 조건을 만족할 때만 항목을 쓴다(일반 Put). 조건이 맞지 않으면 false, 아무것도 쓰지 않는다.
+     * 세대 교체(같은 이메일의 옛 신청 기록을 새 신청 기록으로 바꿈)처럼 조건부 덮어쓰기에 쓴다.
+     */
+    async putIf({ item, condition, names, values }) {
+      await requireNoRetry();
+      try {
+        await client.send(new commands.PutCommand({
+          TableName: tableName,
+          Item: item,
+          ConditionExpression: condition,
+          ExpressionAttributeNames: names,
+          ExpressionAttributeValues: values,
+        }));
+        return true;
+      } catch (err) {
+        if (isConditionFailed(err)) return false;
+        throw err;
+      }
+    },
     async putIfAbsent(item) {
       await requireNoRetry();
       try {
@@ -268,7 +301,7 @@ export async function lookupSignupState(identityPort, applicationId) {
  *   requireLiveTicket: false는 Identity에서 계정 생성이 확정된 부분 실패 복구 경로에서만 쓴다. 호출자가 확정 증거(state "completed")를 먼저 확인해야 한다.
  * 반환: changed는 이번 호출이 전이했는지, signedUp은 결과적으로 signed_up인지다.
  */
-export async function markSignedUp(table, app, accountId, now, { requireLiveTicket = true } = {}) {
+export async function markSignedUp(table, app, accountId, now, { requireLiveTicket = true, applicationId } = {}) {
   const at = now();
   const names = {
     "#signupState": "signupState",
@@ -283,6 +316,12 @@ export async function markSignedUp(table, app, accountId, now, { requireLiveTick
     ":ttl": at + RETENTION_SECONDS,
   };
   let condition = "#signupState = :pending AND #signupTicketHash = :h AND attribute_not_exists(#accountId)";
+  if (applicationId !== undefined) {
+    // 세대 결합(D475 B): 읽은 신청 세대(applicationId)가 그대로일 때만 쓴다.
+    names["#applicationId"] = "applicationId";
+    values[":aid"] = applicationId;
+    condition += " AND #applicationId = :aid";
+  }
   if (requireLiveTicket) {
     names["#signupTicketExpiresAt"] = "signupTicketExpiresAt";
     values[":limit"] = expiryLimit(at);
@@ -297,5 +336,7 @@ export async function markSignedUp(table, app, accountId, now, { requireLiveTick
   });
   if (changed) return { changed: true, signedUp: true };
   const after = await table.get(app.pk);
-  return { changed: false, signedUp: after?.signupState === SIGNUP_STATE.SIGNED_UP };
+  // 다른 세대가 이미 가입 완료됐더라도 이 세대의 성공으로 세지 않는다.
+  const sameGeneration = applicationId === undefined || after?.applicationId === applicationId;
+  return { changed: false, signedUp: after?.signupState === SIGNUP_STATE.SIGNED_UP && sameGeneration };
 }
