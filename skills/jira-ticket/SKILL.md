@@ -280,7 +280,9 @@ This section holds only Jira-specific rules. Before/After examples:
 **Epic (RPL-532).** An Epic is created only through this Target path. Legacy Create never substitutes for it.
 - Target fields: Product `customfield_10108` and Component `customfield_10109` (required options), Concern `customfield_10110` (optional, 0–3).
 - Start date `customfield_10015` is required with no default. It is supplied in `supplemental_fields` as a valid date and is never defaulted. Missing or invalid means BLOCKED before Search (Create 0).
+- An Epic without `metadata.target_create` stops before Search and Create (Legacy bypass and §8.3 fallback are not allowed).
 - Legacy `customfield_10042`–`10044` are never sent. Supplying one as a supplemental value is BLOCKED.
+- Read-back also compares the start date with the approved value; a mismatch is quarantined (no automatic retry).
 - The Description header records `Request ID: <id>` (same form as the Canary, RPL-129). The ID is evidence only, not an atomic duplicate guard. Atomic reservation comes from the durable Intent ledger. This Skill adds a serial Writer, a duplicate Search before Create, and Read-back after Create to compensate.
 - Gate state: the live Epic Create metadata does not contain the Legacy fields. The trusted gate and this Target path only allow that omission for Task, so the Epic Create lane stays BLOCKED until an Owner-approved type-specific Legacy-omission contract exists. Existing Epics are not retro-fixed.
 

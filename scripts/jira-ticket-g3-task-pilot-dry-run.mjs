@@ -81,6 +81,8 @@ function createCoreRequest(input) {
   assertOnlyKeys(selection, ["product", "component", "concerns"], "Target selection");
   if (Object.keys(contract).length !== CONTRACT_FIELDS.length || !isValidJiraTicketContract(contract))
     throw new Error("Task Pilot requires a complete, non-placeholder 14-field Ticket Contract");
+  // Area는 이 Pilot의 의도된 증거 요구다(RPL-532). 일반 Create의 최소 입력은 아니다(SKILL E: Area는 선택 Description 사실).
+  // Pilot은 Owner 감독 하의 첫 실제 Task 기록이라, 검토 근거로 Area를 명시하도록 강제한다. 이 요구는 Pilot에만 적용된다.
   for (const [key, label] of [["project", "Project"], ["issue_type", "Issue Type"],
     ["assignee", "Assignee"], ["priority", "Priority"], ["product", "Product"],
     ["repository", "Primary Repository"], ["area", "Area"]])
