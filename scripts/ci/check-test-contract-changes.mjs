@@ -71,8 +71,34 @@ export function stripComments(text) {
   return out;
 }
 
+// (B) 최소 제거: 줄 전체가 // 주석인 줄과, 한 줄 안에서 /* 로 열고 */ 로 닫히는 블록만 지운다.
+// 정규식·문자열을 잘못 읽어도 실행 코드를 지우지 않는다. 그래서 (A)가 놓친 것을 잡는 보완책이다.
+export function stripMinimal(text) {
+  return text
+    .split('\n')
+    .map(line => (/^\s*\/\//.test(line) ? '' : line.replace(/\/\*(?:(?!\*\/).)*\*\//g, '')))
+    .join('\n');
+}
+
 function countMatches(text, pattern) {
   return (text.match(pattern) || []).length;
+}
+
+// 한 텍스트에서 skip/only/todo 검출 여부.
+function detectSkip(text) {
+  return SKIP_OR_ONLY_CALL.test(text) || SKIP_OPTION.test(text);
+}
+
+// hunk마다 (A)와 (B) 두 방식으로 텍스트를 만든다. hunk 사이에는 상태를 넘기지 않는다.
+function hunkVariants(hunk) {
+  const added = hunk.added.join('\n');
+  const removed = hunk.removed.join('\n');
+  return {
+    addedA: stripComments(added),
+    addedB: stripMinimal(added),
+    removedA: stripComments(removed),
+    removedB: stripMinimal(removed),
+  };
 }
 
 // files: [{ path, oldPath, status: 'added'|'deleted'|'modified'|'renamed', removed: string[], added: string[] }]
@@ -95,24 +121,26 @@ export function analyzeTestContractChanges(files, commitMessages = []) {
       violations.push({ path: file.path, code: 'TEST_FILE_DELETED', detail: '테스트 파일 삭제' });
       continue;
     }
-    // 파일 단위로 이어 붙인 뒤 주석을 지운다. 블록 주석이 줄 경계를 넘어도 상태가 이어진다.
-    const addedText = stripComments(file.added.join('\n'));
-    const removedText = stripComments(file.removed.join('\n'));
-    const addedLines = addedText.split('\n').filter(line => !isBlank(line));
-    const removedLines = removedText.split('\n').filter(line => !isBlank(line));
-
-    if (SKIP_OR_ONLY_CALL.test(addedText) || SKIP_OPTION.test(addedText)) {
+    // hunk 단위로 검사한다. 각 hunk는 (A) 상태 기반 제거와 (B) 최소 제거 두 텍스트로 본다.
+    // 둘 중 하나라도 걸리면 위반이다. hunk 사이에는 주석·문자열 상태를 넘기지 않는다.
+    const variants = file.hunks.map(hunkVariants);
+    if (variants.some(v => detectSkip(v.addedA) || detectSkip(v.addedB))) {
       violations.push({ path: file.path, code: 'SKIP_OR_ONLY_ADDED', detail: 'skip/only/todo 추가' });
     }
-    const removedCases = countMatches(removedText, CASE_START);
-    const addedCases = countMatches(addedText, CASE_START);
-    if (removedCases > addedCases) {
-      violations.push({
-        path: file.path,
-        code: 'TEST_CASE_REMOVED',
-        detail: `테스트 케이스 시작 줄 ${removedCases - addedCases}개 감소`,
-      });
+    for (const key of ['A', 'B']) {
+      const removedCases = variants.reduce((sum, v) => sum + countMatches(v[`removed${key}`], CASE_START), 0);
+      const addedCases = variants.reduce((sum, v) => sum + countMatches(v[`added${key}`], CASE_START), 0);
+      if (removedCases > addedCases) {
+        violations.push({
+          path: file.path,
+          code: 'TEST_CASE_REMOVED',
+          detail: `테스트 케이스 시작 줄 ${removedCases - addedCases}개 감소`,
+        });
+        break;
+      }
     }
+    const removedLines = variants.flatMap(v => v.removedA.split('\n')).filter(line => !isBlank(line));
+    const addedLines = variants.flatMap(v => v.addedA.split('\n')).filter(line => !isBlank(line));
     if (removedLines.length > 0
         && removedLines.every(line => ASSERT_LIKE.test(line))
         && addedLines.every(line => ASSERT_LIKE.test(line))) {
@@ -129,18 +157,22 @@ export function analyzeTestContractChanges(files, commitMessages = []) {
 export function parseUnifiedDiff(text) {
   const files = [];
   let current = null;
+  let currentHunk = null;
   let inHunk = false;
   for (const line of text.split('\n')) {
     const header = line.match(/^diff --git a\/(.+) b\/(.+)$/);
     if (header) {
-      current = { path: header[2], oldPath: header[1], status: 'modified', removed: [], added: [] };
+      current = { path: header[2], oldPath: header[1], status: 'modified', removed: [], added: [], hunks: [] };
       files.push(current);
+      currentHunk = null;
       inHunk = false;
       continue;
     }
     if (!current) continue;
     if (line.startsWith('@@')) {
       inHunk = true;
+      currentHunk = { removed: [], added: [] };
+      current.hunks.push(currentHunk);
       continue;
     }
     if (!inHunk) {
@@ -153,8 +185,13 @@ export function parseUnifiedDiff(text) {
       }
       continue;
     }
-    if (line.startsWith('+')) current.added.push(line.slice(1));
-    else if (line.startsWith('-')) current.removed.push(line.slice(1));
+    if (line.startsWith('+')) {
+      current.added.push(line.slice(1));
+      currentHunk.added.push(line.slice(1));
+    } else if (line.startsWith('-')) {
+      current.removed.push(line.slice(1));
+      currentHunk.removed.push(line.slice(1));
+    }
   }
   return files;
 }
