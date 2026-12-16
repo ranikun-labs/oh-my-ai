@@ -65,6 +65,40 @@ try {
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
+// 9. RPL-392 --branch: 브랜치 키와 제목 키가 다르면 경고
+{
+  const w = checkPrBodyKeys({ title: 'RPL-403 x', body: 'RPL-403', branch: 'feat/RPL-387-y' });
+  assert.equal(w.length, 1);
+  assert.match(w[0], /브랜치 키 RPL-387 과\(와\) 제목 키 RPL-403/);
+}
+
+// 10. RPL-392 --branch: 같은 키면 경고 없음
+assert.deepEqual(checkPrBodyKeys({ title: 'feat: RPL-403 x', body: 'RPL-403', branch: 'feat/RPL-403-x' }), []);
+
+// 11. RPL-392: 본문 첫 키가 기준 키와 다르고 기준 키는 본문에 있으면 경고
+{
+  const w = checkPrBodyKeys({ title: 'RPL-403 x', body: 'RPL-290 근거, 작업 RPL-403' });
+  assert.equal(w.length, 2, 'extra key and first-key mismatch');
+  assert.match(w[1], /본문 첫 키 RPL-290 이\(가\) 기준 키 RPL-403/);
+}
+
+// 12. RPL-392: 제목 키가 없으면 브랜치 키가 기준이 되고, 브랜치 경고는 제목 키가 있을 때만 낸다
+assert.deepEqual(checkPrBodyKeys({ title: 'no key', body: 'none', branch: 'feat/RPL-403-x' }), []);
+
+// 13. RPL-392 CLI: --branch 불일치도 종료 코드 0
+{
+  const dir13 = fs.mkdtempSync(path.join(os.tmpdir(), 'rpl392-branch-'));
+  try {
+    const bodyFile13 = path.join(dir13, 'body.md');
+    fs.writeFileSync(bodyFile13, 'RPL-403 body');
+    const r = spawnSync(process.execPath, [script, '--title', 'RPL-403 x', '--body-file', bodyFile13, '--branch', 'feat/RPL-387-y'], { encoding: 'utf8' });
+    assert.equal(r.status, 0, 'branch mismatch is advisory');
+    assert.match(r.stdout, /브랜치 키 RPL-387/);
+  } finally {
+    fs.rmSync(dir13, { recursive: true, force: true });
+  }
+}
+
 // 음성 자기검증: 경고 판정을 항상 빈 배열로 만들면 불일치 케이스가 실패해야 한다.
 assert.throws(() => assert.deepEqual(checkPrBodyKeys({ title: 'RPL-403', body: 'RPL-387' }), []));
 

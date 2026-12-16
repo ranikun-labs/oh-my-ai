@@ -84,7 +84,10 @@ question.
 
 ## Jira MCP-backed Create boundary
 
-This Backlog Preview does not create an Epic or Child Issue as a group. Expand
+This Backlog Preview does not create an Epic or Child Issue as a group. An Epic
+candidate is created only as its own Single Ticket Create Preview through the
+Target path (SKILL E.1 Epic subsection), with its own approval and Read-back; the
+Epic Create lane stays BLOCKED until its activation gate is verified. Expand
 each Child into a separate valid Single Ticket Create Preview, then apply its
 own Capability, Duplicate Search, current-preview approval, Create, and
 returned-result verification gates.

@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { evaluatePrePushBranchNames } from "./jira-tracking-pre-push.mjs";
+import { evaluatePrePushBranchNames, runPrePushCli } from "./jira-tracking-pre-push.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOOKS_DIR = path.join(ROOT, "hooks", "git-identity");
@@ -207,18 +207,6 @@ test("push origin : deleting a remote branch is allowed (documented decision)", 
   assert.equal(remoteSha(dir, "refs/heads/feat/RPL-901-old"), null, "remote branch removed");
 });
 
-const failures = [];
-for (const { name, fn } of results) {
-  try {
-    fn();
-    console.log(`PASS ${name}`);
-  } catch (error) {
-    failures.push(name);
-    console.log(`FAIL ${name}`);
-    console.log(`     ${(error.message ?? String(error)).split("\n").slice(0, 8).join("\n     ")}`);
-  }
-}
-
 // ---------- RPL-392 branch-name rule on refs (pure: the refs git would send) ----------
 const Z = "0".repeat(40);
 const S1 = "1".repeat(40);
@@ -263,6 +251,80 @@ test("RPL-392 new branch named review/x is blocked; a delete line is ignored", (
   assert.equal(r.blocked[0].ref, "refs/heads/review/x");
 });
 
+// RPL-392: strict claude/* for Ranikun repositories (new remote branch denied, existing one only warned).
+test("RPL-392 strictClaude denies a new claude/* remote branch", () => {
+  const r = evaluatePrePushBranchNames([`refs/heads/claude/foo ${S1} refs/heads/claude/foo ${Z}`], { strictClaude: true });
+  assert.equal(r.blocked.length, 1);
+  assert.equal(r.blocked[0].ref, "refs/heads/claude/foo");
+});
+test("RPL-392 strictClaude only warns an existing remote claude/* branch", () => {
+  const r = evaluatePrePushBranchNames([`refs/heads/claude/foo ${S1} refs/heads/claude/foo ${S2}`], { strictClaude: true });
+  assert.equal(r.blocked.length, 0);
+  assert.equal(r.warnings.length, 1);
+});
+// RPL-392: runPrePushCli enforcement scope in cloud mode (no marker). Real checkouts, real commit without a key.
+{
+  // Base commit (keyed) plus a tip commit carrying the message under test. The stdin the hook sees is built from these two shas.
+  const commitIn = (dir, message, file) => {
+    fs.writeFileSync(path.join(dir, file), file);
+    spawnSync("git", ["-C", dir, "add", file], { encoding: "utf8" });
+    spawnSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", message], { encoding: "utf8" });
+    return spawnSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  };
+  const realRepo = (label, origin, branch, tipMessage) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `rpl392-pp-${label}-`));
+    spawnSync("git", ["init", "-q", "-b", branch, dir], { encoding: "utf8" });
+    const base = commitIn(dir, "RPL-1 base", "base.txt");
+    const tip = commitIn(dir, tipMessage, "tip.txt");
+    spawnSync("git", ["-C", dir, "remote", "add", "origin", origin], { encoding: "utf8" });
+    return { dir, base, tip };
+  };
+  const withCloud = (value, fn) => {
+    const before = process.env.CLAUDE_CODE_REMOTE;
+    if (value === undefined) delete process.env.CLAUDE_CODE_REMOTE; else process.env.CLAUDE_CODE_REMOTE = value;
+    try { return fn(); } finally {
+      if (before === undefined) delete process.env.CLAUDE_CODE_REMOTE; else process.env.CLAUDE_CODE_REMOTE = before;
+    }
+  };
+  // A claude/* name passes the name rule on an existing remote branch (warn only), so the commit keys decide it. Keyless
+  // tip = the key check really runs and blocks. A new claude/* branch hits the strict name rule in Ranikun.
+  const runCase = ({ label, cwdOrigin, remoteUrl, branch = "claude/x", mode = "existing", tipMessage, cloud, expectStatus }) => test(`RPL-392 pre-push ${label}`, () => {
+    const { dir, base, tip } = realRepo(label.replace(/\W+/gu, "-"), cwdOrigin, branch, tipMessage);
+    try {
+      const remoteSha = mode === "new" ? Z : base;
+      const stdin = `refs/heads/${branch} ${tip} refs/heads/${branch} ${remoteSha}\n`;
+      const result = withCloud(cloud ? "true" : undefined, () => runPrePushCli(["origin", remoteUrl], stdin, { cwd: dir }));
+      assert.equal(result.status, expectStatus, `${result.stderr}`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  const RANIKUN = "https://github.com/ranikun-labs/x.git";
+  const ACME = "https://github.com/acme/x.git";
+  runCase({ label: "external owner in cloud skips a keyless commit", cwdOrigin: ACME, remoteUrl: ACME, tipMessage: "keyless tip", cloud: true, expectStatus: 0 });
+  runCase({ label: "evil path is not read as Ranikun", cwdOrigin: "https://evil.com/github.com/ranikun-labs/x.git", remoteUrl: "https://evil.com/github.com/ranikun-labs/x.git", tipMessage: "keyless tip", cloud: true, expectStatus: 0 });
+  runCase({ label: "Ranikun cloud without marker blocks a keyless existing claude/* commit", cwdOrigin: RANIKUN, remoteUrl: RANIKUN, tipMessage: "keyless tip", cloud: true, expectStatus: 1 });
+  runCase({ label: "Ranikun cloud allows an existing claude/* branch whose new commit has a key (MINOR-01)", cwdOrigin: RANIKUN, remoteUrl: RANIKUN, tipMessage: "RPL-392 work", cloud: true, expectStatus: 0 });
+  runCase({ label: "Ranikun local without marker is not checked", cwdOrigin: RANIKUN, remoteUrl: RANIKUN, tipMessage: "keyless tip", cloud: false, expectStatus: 0 });
+  runCase({ label: "Ranikun cloud blocks a new claude/* branch by name", cwdOrigin: RANIKUN, remoteUrl: RANIKUN, mode: "new", tipMessage: "RPL-392 work", cloud: true, expectStatus: 1 });
+  runCase({ label: "port 443 URL is recognised as Ranikun (MAJOR-01)", cwdOrigin: "https://github.com:443/ranikun-labs/x.git", remoteUrl: "https://github.com:443/ranikun-labs/x.git", tipMessage: "keyless tip", cloud: true, expectStatus: 1 });
+  runCase({ label: "pre-push judges the URL git passes, not the origin (Ranikun URL, external origin)", cwdOrigin: ACME, remoteUrl: RANIKUN, tipMessage: "keyless tip", cloud: true, expectStatus: 1 });
+  runCase({ label: "pre-push judges the URL git passes, not the origin (external URL, Ranikun origin)", cwdOrigin: RANIKUN, remoteUrl: ACME, tipMessage: "keyless tip", cloud: true, expectStatus: 0 });
+}
+
+// RPL-392 review (MINOR-02): every test is registered above and runs here, after all registrations. Before this, the loop ran
+// early, so later registrations were counted but never executed.
+const failures = [];
+for (const { name, fn } of results) {
+  try {
+    fn();
+    console.log(`PASS ${name}`);
+  } catch (error) {
+    failures.push(name);
+    console.log(`FAIL ${name}`);
+    console.log(`     ${(error.message ?? String(error)).split("\n").slice(0, 8).join("\n     ")}`);
+  }
+}
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`${results.length - failures.length}/${results.length} passed`);
 process.exitCode = failures.length === 0 ? 0 : 1;

@@ -73,6 +73,14 @@ const DYN = "\u0000";
 const TARGET_ENV = new Set(["GIT_DIR", "GIT_WORK_TREE"]);
 const UNMODELLED_GIT_ENV = /^(GIT_COMMON_DIR|GIT_NAMESPACE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_INDEX_FILE|GIT_REPLACE_REF_BASE|GIT_CONFIG(?:_[A-Z0-9_]+)?)$/u;
 const isTargetEnvName = name => TARGET_ENV.has(name) || UNMODELLED_GIT_ENV.test(name);
+// RPL-392 (review R7-02, round 8): names a shell statement may set for the rest of the line. HOME and XDG_CONFIG_HOME pick the
+// global git config, so they taint the line like the destination names do.
+// R9: names whose value changes the git config, transport or destination that applies. They are not passed into nested shells or
+// eval, and no external exemption is given while one is set.
+const isChangingEnv = name => isTargetEnvName(name) || name === "HOME" || name === "XDG_CONFIG_HOME" || name === "GIT_SSH_COMMAND" || name === "GIT_SSH";
+const isLineEnvName = name => isChangingEnv(name);
+// Read-only git subcommands: they cannot write a remote, so an unknown alias or directory does not change their verdict.
+const READ_ONLY_GIT = new Set(["status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "cat-file", "grep", "version", "help"]);
 // A value the hook cannot turn into one path: empty, shell-expanded, or a tilde the shell may expand.
 const isUnresolvedValue = value => value === "" || value.includes(DYN) || value.startsWith("~");
 const nameOf = token => (token.includes("=") ? token.slice(0, token.indexOf("=")) : token);
@@ -221,19 +229,27 @@ function pushTarget(args) {
     positional.push(token);
   }
   const remote = positional[0] ?? null; // RPL-392: the remote name, for the remote-tracking check
-  if (all) return { remote, branches: [ALL_BRANCHES], deleted: [] };
+  if (all) return { remote, branches: [ALL_BRANCHES], deleted: [], srcs: null, implicit: false, multi: true };
   const refspecs = positional.slice(1); // positional[0] is the remote
-  if (!refspecs.length) return { remote, branches: [HEAD_REF], deleted: [] };
+  // RPL-392 (round 4): no refspec = an implicit push; its destination is decided by Git's @{push}, see resolvePushTarget.
+  if (!refspecs.length) return { remote, branches: [HEAD_REF], deleted: [], srcs: [HEAD_REF], implicit: true };
   const branches = [];
+  const srcs = []; // RPL-392 (round 3): the local source of each refspec, parallel to branches ("" for a deletion)
   const deleted = []; // RPL-392: a deletion carries no new branch name, so the naming rule skips it
   for (const spec of refspecs) {
     const bare = spec.replace(/^\+/u, "");
-    const dst = bare.slice(bare.lastIndexOf(":") + 1);
+    const colon = bare.lastIndexOf(":");
+    const dst = bare.slice(colon + 1);
     const name = !dst || dst === HEAD_REF ? HEAD_REF : dst.replace(/^refs\/heads\//u, "");
     branches.push(name);
-    if (deleteFlag || spec.startsWith(":") || spec.startsWith("+:")) deleted.push(name);
+    const isDelete = deleteFlag || spec.startsWith(":") || spec.startsWith("+:");
+    // RPL-392 (round 4): the source stays exactly as written (a full ref when given). It is resolved to a SHA later, never stripped.
+    const src = isDelete ? "" : (colon === -1 ? bare : bare.slice(0, colon));
+    srcs.push(isDelete ? "" : (src || HEAD_REF));
+    if (isDelete) deleted.push(name);
   }
-  return { remote, branches, deleted };
+  // RPL-392 (R9): a wildcard refspec (`refs/heads/*:refs/heads/*`) writes every matching branch.
+  return { remote, branches, deleted, srcs, implicit: false, multi: refspecs.some(spec => spec.includes("*")) };
 }
 
 // `git [global options] <subcommand> ...`: returns the subcommand, the target repository and the remaining args.
@@ -242,13 +258,23 @@ function pushTarget(args) {
 // overrides the environment value (git's own precedence). An unresolved value (`$`, `~`, empty) or an unmodelled GIT_* name
 // makes the target unverified: the caller must block it rather than guess.
 function parseGitGlobals(args, cwd, env = {}, cwdChanged = false) {
-  const target = { cwd, gitDir: null, workTree: null, unverified: false, reason: null };
+  const target = { cwd, gitDir: null, workTree: null, unverified: false, reason: null, configOverride: false, aliasOverride: false, envOverride: false };
   let gitDirOpt = null;
   let workTreeOpt = null;
   const cwdOpts = [];
   let result = { subcommand: null, rest: [] };
   for (let k = 0; k < args.length; k += 1) {
     const token = args[k];
+    // RPL-392 (review N-01, round 7; R8): `-c <k>=<v>` and `--config-env` can set push.default, remote.<r>.push or an alias for this
+    // one call, which the config-based judgement never sees. Any such global option marks the target (all spellings are covered).
+    // A `-c alias.*` option is also marked, so the alias it defines is refused when it is run.
+    const configArg = token === "-c" || token === "--config-env" ? (args[k + 1] ?? "")
+      : token.startsWith("--config-env=") ? token.slice("--config-env=".length)
+        : token.startsWith("-c") ? token.slice(2) : null;
+    if (configArg !== null) {
+      target.configOverride = true;
+      if (/^alias\./iu.test(configArg)) target.aliasOverride = true;
+    }
     const eq = token.startsWith("--") ? token.indexOf("=") : -1;
     const name = eq === -1 ? token : token.slice(0, eq);
     if (name === "-C" || name === "--git-dir" || name === "--work-tree") {
@@ -276,6 +302,9 @@ function parseGitGlobals(args, cwd, env = {}, cwdChanged = false) {
   for (const [name, value] of Object.entries(env)) {
     if (UNMODELLED_GIT_ENV.test(name)) target.unverified = true;
     if (TARGET_ENV.has(name) && isUnresolvedValue(value)) target.unverified = true;
+    // RPL-392 (review R7-02, round 8): HOME and XDG_CONFIG_HOME decide which global .gitconfig applies, and the destination-changing
+    // names above change the target itself. This command's own values differ from the hook's, so the push is judged as unknown.
+    if (isChangingEnv(name)) target.envOverride = true;
   }
   const gitDirRaw = gitDirOpt ?? env.GIT_DIR ?? null;
   const workTreeRaw = workTreeOpt ?? env.GIT_WORK_TREE ?? null;
@@ -501,7 +530,7 @@ function changesTargetEnv(words, depth = 0) {
   if (depth > MAX_ENV_TAINT_DEPTH) return true;
   let i = 0;
   while (i < words.length && (isAssignment(words[i]) || RESERVED.has(words[i]))) i += 1;
-  if (i >= words.length) return words.some(token => isAssignment(token) && isTargetEnvName(nameOf(token)));
+  if (i >= words.length) return words.some(token => isAssignment(token) && isLineEnvName(nameOf(token)));
   const program = baseName(words[i]);
   if (program === "." || program === "source") return true;
   if (program === "eval") {
@@ -510,7 +539,7 @@ function changesTargetEnv(words, depth = 0) {
   if (ENV_BUILTINS.has(program)) {
     return words.slice(i + 1).some(token => {
       const name = nameOf(token);
-      return name.includes(DYN) || isTargetEnvName(name);
+      return name.includes(DYN) || isLineEnvName(name);
     });
   }
   return false;
@@ -535,6 +564,11 @@ const GIT_ALIAS_MAX_DEPTH = 2;
 function unknownEvent(words, cwd, cause) {
   return [{ program: "?", action: `미확인 실행(${showWords(words)})`, cwd, gitDir: null, workTree: null, unverified: true, reason: cause, branches: [] }];
 }
+// RPL-392 (R10): the execution context cannot be fixed (an alias, a changed environment or a nested shell). A cloud session refuses
+// it whatever the hook directory is. A repository the hook is not enforced in keeps the RPL-166 scope (see evaluatePreToolUse).
+function cloudUnknownEvent(words, cwd, cause) {
+  return unknownEvent(words, cwd, cause).map(event => ({ ...event, cloudDeny: true, cloudDenyReason: cause }));
+}
 
 // `git <alias>` that expands to push. Looked up in the target repository's config (and global config). A shell alias
 // (`!...`) cannot be read here, so it is unverified. Returns null when the name is not a push alias.
@@ -546,6 +580,9 @@ function gitAliasPush(target, subcommand, depth) {
   const value = gitQuery([...base, "config", "--get", `alias.${subcommand}`], target.cwd);
   if (value === null) return null;
   if (value.startsWith("!")) return { unverified: true };
+  // RPL-392 (review R7-01, round 8): an alias that starts with a git global option (`-c k=v push`) cannot be read as a plain
+  // subcommand. It is unknown, not a non-push command, so it is refused rather than skipped.
+  if (value.startsWith("-")) return { unverified: true };
   const words = value.split(/\s+/u).filter(Boolean);
   const first = words.findIndex(token => !token.startsWith("-"));
   if (first === -1) return null;
@@ -612,14 +649,23 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
     if (subcommand === null) return [];
     if (subcommand.includes(DYN)) return unknownEvent(words.slice(i), cwd, "git 서브커맨드가 셸 변수·치환이라 push 여부를 확인할 수 없음");
     if (subcommand !== "push") {
-      // Only an unchanged directory has a known repository to read aliases from.
-      if (cwdChanged || target.unverified) return [];
+      // RPL-392 (review R7-01, round 8): an alias defined on the command line (`-c alias.x=...`) is not in the repository config
+      // that gitAliasPush reads, so its content is unknown and refused (fail closed).
+      if (target.aliasOverride) return cloudUnknownEvent(words.slice(i), cwd, "git -c alias 설정으로 정의된 별칭의 실행 내용을 확인할 수 없음");
+      // RPL-392 (R9, R10): a changed directory, a changed environment or an unverified line hides which alias runs. Only fixed
+      // read-only subcommands pass. The rest is unknown, and a cloud session refuses it (R10: the context is not fixed).
+      if (cwdChanged || target.unverified || inheritedUnverified || target.envOverride) {
+        if (READ_ONLY_GIT.has(subcommand)) return [];
+        return cloudUnknownEvent(words.slice(i), cwd, "cd·환경 변수 변경 등으로 실행 문맥이 확정되지 않아 git 별칭 여부를 확인할 수 없음");
+      }
       const alias = gitAliasPush(target, subcommand, 0);
       if (alias === null) return [];
-      if (alias.unverified) return unknownEvent(words.slice(i), cwd, "git alias가 셸 명령(`!`)이라 실행 내용을 확인할 수 없음");
+      if (alias.unverified) return cloudUnknownEvent(words.slice(i), cwd, "git alias가 셸 명령(`!`)이라 실행 내용을 확인할 수 없음");
       return [{ program, action: "git push", ...target, unverified: inheritedUnverified, ...pushTarget([...alias.rest, ...rest]), via: subcommand }];
     }
-    return [{ program, action: "git push", ...target, unverified: inheritedUnverified || target.unverified, ...pushTarget(rest) }];
+    // RPL-392 (R10): a push under a changed line environment (export, source, HOME) has no fixed context: a cloud session refuses it.
+    return [{ program, action: "git push", ...target, unverified: inheritedUnverified || target.unverified, cloudDeny: inheritedUnverified,
+      cloudDenyReason: "export·source·HOME 등으로 환경이 바뀐 줄의 push라 실행 문맥을 확정할 수 없음", ...pushTarget(rest) }];
   }
   if (program === "gh") {
     const create = ghPrCreateHead(args);
@@ -627,6 +673,11 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
     const { target } = parseGitGlobals([], cwd, env, cwdChanged);
     const repo = ghTargetRepo(create.repo, env);
     return [{ program, action: "gh pr create", ...target, unverified: inheritedUnverified || target.unverified || repo.unverified || Boolean(create.unverified), reason: create.reason ?? repo.reason ?? target.reason, branches: [create.head || HEAD_REF], headOwner: create.headOwner, repo: repo.value, createUnverified: Boolean(create.unverified), createReason: create.reason ?? null, titleCheck: create.titleCheck ?? null, prText: create.prText ?? "" }];
+  }
+  // RPL-392 (R9): the command-line environment of a shell or eval is not passed into the nested script. A git or gh call inside
+  // such a script under a changed environment has an unknown configuration, so it is unknown rather than judged in the hook's.
+  if ((SHELLS.has(program) || program === "eval") && Object.keys(env).some(isChangingEnv) && /\b(?:git|gh)\b/u.test(args.join(" "))) {
+    return cloudUnknownEvent(words.slice(i), cwd, "환경 변수를 바꾼 셸·eval 안의 git 호출은 설정을 확인할 수 없음");
   }
   if (SHELLS.has(program)) {
     const script = shellScript(args);
@@ -689,8 +740,11 @@ function gitQuery(argv, cwd) {
 }
 
 // owner/repo in lower case from a GitHub remote URL (https or ssh). Null when it names no GitHub repository.
-function slugFromRemoteUrl(url) {
-  const m = /github\.com[:/]([^\s/]+)\/([^\s/]+?)(?:\.git)?\/?$/iu.exec(String(url ?? "").trim());
+export function slugFromRemoteUrl(url) {
+  // RPL-392: the host is pinned. Only `github.com` after an optional scheme and userinfo counts (https://, ssh://, git@host:).
+  // The default ports 443 and 22 are accepted (https://github.com:443/o/r, ssh://git@github.com:22/o/r). A path that merely
+  // contains `github.com` (https://evil.com/github.com/o/r) or a longer host (evilgithub.com) names no repository.
+  const m = /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/\s]+@)?github\.com(?::(?:443|22))?[:/]([^\s/]+)\/([^\s/]+?)(?:\.git)?\/?$/iu.exec(String(url ?? "").trim());
   return m ? `${m[1]}/${m[2]}`.toLowerCase() : null;
 }
 
@@ -718,14 +772,31 @@ export function resolveGuardContext(target, options = {}) {
   const headBranch = typeof options.branch === "string"
     ? options.branch
     : (gitDir ? gitQuery([...gitDirArg, "rev-parse", "--abbrev-ref", "HEAD"], where) ?? "" : "");
-  const originSlug = gitDir ? slugFromRemoteUrl(gitQuery([...gitDirArg, "remote", "get-url", "origin"], where)) : null;
+  const originUrl = gitDir ? gitQuery([...gitDirArg, "remote", "get-url", "origin"], where) : null;
+  const originSlug = slugFromRemoteUrl(originUrl);
   const optedIn = typeof options.optedIn === "boolean"
     ? options.optedIn
     : (bare ? true : isJiraTrackingOptedIn(where));
   const wantsAll = Array.isArray(target.branches) && target.branches.includes(ALL_BRANCHES);
   const listed = wantsAll && gitDir ? gitQuery([...gitDirArg, "for-each-ref", "--format=%(refname:short)", "refs/heads"], where) : null;
   const localBranches = listed === null ? null : listed.split(/\r?\n/u).map(name => name.trim()).filter(Boolean);
-  return { where, optedIn, headBranch, originSlug, localBranches };
+  // RPL-392: ownerSlug is the repository whose owner decides enforcement. By default it is this context's origin; a gh call
+  // that names another repository overrides it (resolveCallContext). The branch fields above always stay this context's.
+  return { where, optedIn, headBranch, originSlug, ownerSlug: remoteOwnerOf(originUrl), localBranches };
+}
+
+// RPL-392 (review MAJOR-01): the owner used for enforcement, read from a remote URL.
+//   null      : no URL at all (unknown). Cloud enforcement treats unknown as possibly Ranikun and applies the check.
+//   "owner/repo": a GitHub repository on the github.com host (the pinned host, see slugFromRemoteUrl).
+//   EXTERNAL_OWNER: any other host (for example evil.com or a non-GitHub alias). Not Ranikun, so cloud enforcement skips it.
+//   An unparseable github.com form stays unknown (null), so it is still enforced.
+export const EXTERNAL_OWNER = "(external)";
+export function remoteOwnerOf(url) {
+  if (typeof url !== "string" || url.trim() === "") return null;
+  const slug = slugFromRemoteUrl(url);
+  if (slug !== null) return slug;
+  const host = /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/\s]+@)?([^:/\s]+)/iu.exec(url.trim());
+  return host && host[1].toLowerCase() === "github.com" ? null : EXTERNAL_OWNER;
 }
 
 // RPL-166 8차 (Codex review): `gh -R <owner/repo>` naming another repository is judged by that repository's own marker when its
@@ -741,14 +812,92 @@ function findCheckoutBySlug(slug, repoRoot) {
   return null;
 }
 
+// RPL-392 (round 4): the push destination is fixed once per call and never re-read later. Git's own answer for the current branch
+// is `<branch>@{push}`, a full remote-tracking ref refs/remotes/<remote>/<dst>. It gives both the remote and the destination branch
+// (a push.default=upstream destination is not the local branch name). We do not rebuild Git's whole configuration order: when the
+// answer is missing, an implicit push is refused (fail closed) and the caller is asked for an explicit remote and refspec.
+function parsePushDestination(where, branch) {
+  if (!branch) return null;
+  const full = gitQuery(["rev-parse", "--symbolic-full-name", `${branch}@{push}`], where);
+  if (!full) return null;
+  const prefix = "refs/remotes/";
+  if (!full.startsWith(prefix)) return null;
+  const names = (gitQuery(["remote"], where) ?? "").split(/\r?\n/u).filter(Boolean);
+  let remote = null;
+  for (const name of names) {
+    if (full.startsWith(`${prefix}${name}/`) && (remote === null || name.length > remote.length)) remote = name;
+  }
+  if (remote === null) return null;
+  return { remote, dst: full.slice(`${prefix}${remote}/`.length) };
+}
+// Explicit remote and refspec win. An implicit push (no refspec) takes its destination from @{push}. Without a remote on the
+// command line, the remote comes from @{push} too. Anything still unknown makes the target unresolved.
+// RPL-392 (review MAJOR-01, round 6): @{push} names one branch, so it answers an implicit push only when Git sends exactly that
+// branch. push.default must be simple, current or upstream (unset = simple). push.default=matching sends every matching branch.
+// A remote.<r>.push refspec rewrites the destination. The @{push} remote must be the remote the push goes to (an explicit
+// `git push other` never takes the destination of origin). Any mismatch fails closed.
+const IMPLICIT_PUSH_DEFAULTS = new Set(["simple", "current", "upstream"]);
+function implicitPushSettled(where, remote, atPush) {
+  if (!atPush || remote === null || atPush.remote !== remote) return false;
+  const mode = gitQuery(["config", "--get", "push.default"], where) ?? "simple";
+  if (!IMPLICIT_PUSH_DEFAULTS.has(mode)) return false;
+  return gitQuery(["config", "--get-all", `remote.${remote}.push`], where) === null;
+}
+function resolvePushTarget(where, target, headBranch) {
+  const branch = headBranch && headBranch !== HEAD_REF ? headBranch : null;
+  const atPush = target.implicit || target.remote === null ? parsePushDestination(where, branch) : null;
+  const remote = target.remote ?? atPush?.remote ?? null;
+  if (target.implicit) {
+    const settled = implicitPushSettled(where, remote, atPush);
+    const dst = settled ? atPush.dst : null;
+    return { pushRemote: remote, pushDst: dst, implicitUnresolved: !settled || dst === null };
+  }
+  return { pushRemote: remote, pushDst: null, implicitUnresolved: remote === null };
+}
+
+// RPL-392: the owner of a push remote, read from the URL git would push to (the pushurl when one is set, as the pre-push hook
+// receives it). A name that does not resolve and is not a URL stays unknown (null), which cloud enforcement applies to.
+function pushOwnerOf(where, remote) {
+  const url = gitQuery(["remote", "get-url", "--push", remote], where);
+  if (url !== null) return remoteOwnerOf(url);
+  return /[:/@]/u.test(remote) ? remoteOwnerOf(remote) : null;
+}
+
+// RPL-392 (R10): the values of every url.<base>.insteadOf and url.<base>.pushInsteadOf rule. `git config --get-regexp` exits 1 when
+// nothing matches (no rule: []); any other failure returns null, which the caller treats as unknown.
+function insteadOfValues(where) {
+  const result = spawnSync("git", ["config", "--get-regexp", "^url\\..*\\.(push)?insteadof$"], { cwd: where, encoding: "utf8", timeout: 3000 });
+  if (result.status === 1) return [];
+  if (result.status !== 0) return null;
+  return result.stdout.split(/\r?\n/u).filter(Boolean).map(line => line.split(/\s+/u).slice(1).join(" ")).filter(Boolean);
+}
+
 function resolveCallContext(target, options = {}) {
   const ctx = resolveGuardContext(target, options);
-  if (typeof options.optedIn === "boolean" || target.action !== "gh pr create" || target.repo === null) return ctx;
+  // RPL-392 (round 3): a push is judged in its target context (remote, owner) only. The branch names come from the refspec.
+  if (target.action === "git push") {
+    const resolved = resolvePushTarget(ctx.where, target, ctx.headBranch);
+    const ownerSlug = resolved.pushRemote === null ? null : pushOwnerOf(ctx.where, resolved.pushRemote);
+    // RPL-392 (R9): a URL given as the remote is judged by its own owner, unless some insteadOf/pushInsteadOf rule rewrites URLs.
+    const isUrlRemote = resolved.pushRemote !== null && /[:/]/u.test(resolved.pushRemote);
+    // Git rewrites a URL only when it starts with a rule's value, so a rule for another host does not count. A failed lookup
+    // (not "no rule", which is exit 1) is unknown and counts as a rewrite (R10, fail closed).
+    const rewriteValues = isUrlRemote ? insteadOfValues(ctx.where) : [];
+    const urlRewritten = rewriteValues === null || (rewriteValues.length > 0 && rewriteValues.some(value => resolved.pushRemote.startsWith(value)));
+    return { ...ctx, pushRemote: resolved.pushRemote, pushDst: resolved.pushDst, implicitUnresolved: resolved.implicitUnresolved, ownerSlug, urlRewritten };
+  }
+  if (target.action !== "gh pr create" || target.repo === null) return ctx;
   const slug = slugFromGhRepoFlag(target.repo);
   if (!slug || sameRepo(slug, ctx.originSlug)) return ctx;
+  // RPL-392: an explicit marker override (tests and callers) fixes the opt-in, but the owner still comes from the named repository.
+  if (typeof options.optedIn === "boolean") return { ...ctx, ownerSlug: slug };
+  // RPL-392 (review MAJOR-01): the named repository owns the enforcement decision, even without a local checkout. The branch
+  // context stays the cwd's (the branch gh pushes).
+  // No checkout beside the cwd: the cwd's marker still decides the opt-in (the RPL-166 M3 contract, fail-closed for an opted-in
+  // cwd). Owner is never the cwd's: it is the named repository. Known residual: the cwd marker can apply to another repository.
   const checkout = findCheckoutBySlug(slug, ctx.where);
-  if (checkout === null) return ctx; // not found beside the cwd: the cwd's own marker decides (residual, see PR body)
-  return { ...ctx, optedIn: resolveGuardContext({ cwd: checkout, gitDir: null, workTree: null }, {}).optedIn };
+  const markerOpted = checkout === null ? ctx.optedIn : resolveGuardContext({ cwd: checkout, gitDir: null, workTree: null }, {}).optedIn;
+  return { ...ctx, optedIn: markerOpted, ownerSlug: slug };
 }
 
 // Two repository identities are the same only when both are known and equal. An unresolved side never matches anything,
@@ -769,7 +918,8 @@ function contextBranches(ctx, target) {
   return target.branches.flatMap(branch => {
     // Unknown branch list (no local refs readable) is "" so the call is blocked rather than passed.
     if (branch === ALL_BRANCHES) return ctx.localBranches?.length ? ctx.localBranches : [""];
-    return [branch === HEAD_REF ? ctx.headBranch : branch];
+    // RPL-392 (round 4): an implicit push names the destination from @{push} (pushDst), not the local branch name.
+    return [branch === HEAD_REF ? (ctx.pushDst ?? ctx.headBranch) : branch];
   });
 }
 
@@ -829,6 +979,75 @@ export function isCloudSession(options = {}) {
   return typeof options.cloud === "boolean" ? options.cloud : process.env.CLAUDE_CODE_REMOTE === "true";
 }
 
+// RPL-392: repositories this harness governs by owner. Other owners are external and outside cloud enforcement.
+const RANIKUN_OWNERS = new Set(["ranikun-labs", "aixion1506"]);
+export function isRanikunRepoSlug(slug) {
+  if (typeof slug !== "string") return false;
+  const parts = slug.toLowerCase().split("/");
+  return parts.length === 2 && parts[1] !== "" && RANIKUN_OWNERS.has(parts[0]);
+}
+
+// RPL-392: where the Jira key and branch-name rules are enforced. An opted-in repository always is. A cloud session has no
+// marker, so it is enforced only in a Ranikun repository (external repositories are excluded). `ctx` is a guard context.
+// RPL-392 (review MAJOR-01): an owner that cannot be determined (null) is enforced in cloud mode, since it may be a Ranikun
+// repository. Only a determined non-Ranikun owner is excluded.
+export function isEnforcedContext(ctx, cloud) {
+  if (ctx?.optedIn) return true;
+  if (cloud !== true) return false;
+  const owner = ctx?.ownerSlug !== undefined ? ctx.ownerSlug : (ctx?.originSlug ?? null);
+  return owner === null || isRanikunRepoSlug(owner);
+}
+
+// RPL-392 (review MINOR-01): the commits a push would send, judged by Jira key like the pre-push hook. Used only for an
+// existing claude/* branch, whose name rule is relaxed. Fails closed: no commits, unreadable history or too many commits = no.
+const KEY_FALLBACK_MAX_COMMITS = 200;
+// RPL-392 (round 3): (dst, src) pairs of a push. `--all` and a target without the refspec sources have none, so they never take
+// the commit-key fallback.
+function pushPairs(ctx, target) {
+  if (!Array.isArray(target.srcs) || target.srcs.length !== target.branches.length) return null;
+  if (target.branches.includes(ALL_BRANCHES)) return null;
+  return target.branches.map((branch, i) => ({ dst: branch === HEAD_REF ? (ctx.pushDst ?? ctx.headBranch) : branch, src: target.srcs[i] }));
+}
+
+// RPL-392 (round 4): the source of a push as a commit SHA, fixed before any history walk. The source keeps its full ref when one
+// is written. A short name must name exactly one local branch or one tag: when both exist it is ambiguous and refused (null),
+// instead of letting one of them win silently. HEAD and a full ref resolve directly.
+function resolveSrcSha(where, src) {
+  if (!src) return null;
+  if (src === HEAD_REF) return gitQuery(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], where);
+  // RPL-392 (review D-m02, round 6): a full object name (SHA-1 or SHA-256) is the commit itself. A short name is not resolved here
+  // (it falls through to the branch/tag lookup and is refused unless one of them names it).
+  if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu.test(src)) return gitQuery(["rev-parse", "--verify", "--quiet", `${src}^{commit}`], where);
+  if (src.startsWith("refs/")) return gitQuery(["rev-parse", "--verify", "--quiet", `${src}^{commit}`], where);
+  const heads = gitQuery(["show-ref", "--verify", "--hash", `refs/heads/${src}`], where);
+  const tags = gitQuery(["show-ref", "--verify", "--hash", `refs/tags/${src}`], where);
+  if (heads !== null && tags !== null) return null; // ambiguous short name
+  if (heads !== null) return heads;
+  if (tags !== null) return gitQuery(["rev-parse", "--verify", "--quiet", `refs/tags/${src}^{commit}`], where);
+  return null;
+}
+// RPL-392 (review MINOR-01, round 2): the base is the target remote's own tracking ref for this branch, not every remote-tracking
+// ref. A commit that exists only on another remote's ref is still new for this push, so it is checked. No tracking ref = no base
+// = fail closed.
+// RPL-392 (round 3): `src` is the local source of the refspec and `dst` the remote branch it writes. The base is checked with
+// show-ref on the full remote-tracking name, so a tag with the same name cannot stand in for it.
+// RPL-392 (round 4): both ends are fixed to SHAs first (src via resolveSrcSha, dst via show-ref), then rev-list runs on the SHAs.
+function newCommitsCarryKeys(where, src, dst, remote) {
+  if (!src || !dst || !remote) return false;
+  const srcSha = resolveSrcSha(where, src);
+  if (srcSha === null) return false;
+  const dstSha = gitQuery(["show-ref", "--verify", "--hash", `refs/remotes/${remote}/${dst}`], where);
+  if (dstSha === null) return false;
+  const listed = gitQuery(["rev-list", srcSha, "--not", dstSha], where);
+  if (listed === null) return false;
+  const shas = listed.split(/\r?\n/u).filter(Boolean);
+  if (shas.length === 0 || shas.length > KEY_FALLBACK_MAX_COMMITS) return false;
+  return shas.every(sha => {
+    const message = gitQuery(["log", "-1", "--format=%B", sha], where);
+    return message !== null && findRplKeys(message).size > 0;
+  });
+}
+
 // RPL-392 (Owner 2026-12-08: "feat/fix 프리픽스 제대로 표시해야 한다. 무조건."): a work branch name states its type and Jira key,
 // `<type>/RPL-<번호>-<설명>`, so the name alone shows the purpose and ticket. Integration branches are excluded. `claude/*` is
 // the cloud session's forced name: allowed with a warning only. The rule is a naming check, not a key check: a key elsewhere
@@ -839,8 +1058,13 @@ const BRANCH_NAME_EXAMPLE = "예: `feat/RPL-387-migration-pr-checks`, `fix/RPL-3
 const BRANCH_RULE_ACTIONS = new Set(["git push", "gh pr create"]);
 
 // Returns { deny } for a non-matching name, { warn } for a `claude/*` name, or null when the name passes or is excluded.
-export function branchNameVerdict(branch) {
+// RPL-392: options.strictClaude (Ranikun repository) denies a `claude/*` name too. The caller decides whether a name already on
+// the remote is only warned (the push path does that).
+export function branchNameVerdict(branch, options = {}) {
   if (typeof branch !== "string" || !branch || BRANCH_NAME_EXCLUDED.has(branch) || BRANCH_NAME_RE.test(branch)) return null;
+  if (branch.startsWith("claude/") && options.strictClaude === true) {
+    return { deny: `Ranikun 저장소의 새 \`claude/*\` 브랜치는 허용하지 않습니다 (RPL-392): \`${branch}\`. \`<type>/RPL-<번호>-<설명>\` 형식으로 다시 만드세요 (${BRANCH_NAME_EXAMPLE}).` };
+  }
   if (branch.startsWith("claude/")) {
     return { warn: `클라우드 세션 브랜치 경고 (RPL-392): \`${branch}\`. 작업용으로는 \`<type>/RPL-<번호>-<설명>\`을 쓰세요.` };
   }
@@ -872,6 +1096,10 @@ function isTagTarget(name, where) {
 // renamed, so the rule applies to new branches and new PRs.
 function branchNameVerdicts(target, ctx) {
   const out = [];
+  // RPL-392: strict claude/* applies to a push of a new branch only. A PR from an already-pushed claude/* branch keeps the warning,
+  // so cloud PR creation (which forces claude/* heads) still reaches the title check.
+  // RPL-392 (round 3): the owner is the push target's (ctx.ownerSlug from resolveCallContext), the same context as the remote check.
+  const strictClaude = target.action === "git push" && isRanikunRepoSlug(ctx.ownerSlug);
   for (const name of contextBranches(ctx, target)) {
     // RPL-392 review (fail closed): a name the guard cannot read is blocked, never passed.
     if (!name) {
@@ -879,9 +1107,9 @@ function branchNameVerdicts(target, ctx) {
       continue;
     }
     if (target.deleted?.includes(name) || isTagTarget(name, ctx.where)) continue;
-    const verdict = branchNameVerdict(name);
+    const verdict = branchNameVerdict(name, { strictClaude });
     if (!verdict) continue;
-    if (verdict.deny && target.action === "git push" && remoteHasBranch(name, target.remote ?? null, ctx.where)) {
+    if (verdict.deny && target.action === "git push" && remoteHasBranch(name, ctx.pushRemote ?? null, ctx.where)) {
       out.push({ warn: `기존 원격 브랜치 갱신 경고 (RPL-392): \`${name}\`은 이름 규칙에 맞지 않지만 이미 원격에 있어 이번 push는 허용합니다. 새 작업은 \`<type>/RPL-<번호>-<설명>\`으로 만드세요.` });
     } else {
       out.push(verdict);
@@ -949,16 +1177,57 @@ function evaluateBashCommand(event, input, options) {
   const targets = guardedTargets(command, event?.cwd || process.cwd());
   const cloud = isCloudSession(options);
   const warnings = [];
+  // RPL-392: an unverified target has no repository to judge. Its enforcement comes from the hook cwd repository
+  // (opted in, or a cloud session in a Ranikun repository). Cloud PR-title checks stay fail-closed for it.
+  const hookEnforced = () => optedIn(event, options)
+    || isEnforcedContext(resolveGuardContext({ cwd: event?.cwd || process.cwd(), gitDir: null, workTree: null }, {}), cloud);
   for (const target of targets) {
-    // RPL-392: the branch-name rule runs first, in opted-in repositories and in cloud sessions (its gate), before the key checks.
+    // RPL-392: the branch-name rule runs first, in enforced repositories (opted in, or cloud in a Ranikun repository), before the key checks.
     const nameCtx = target.unverified ? null : resolveCallContext(target, options);
-    if (nameCtx && BRANCH_RULE_ACTIONS.has(target.action) && (nameCtx.optedIn || cloud)) {
+    // RPL-392 (R10): a context that cannot be fixed is refused in a cloud session, and in an enforced target. The hook's directory
+    // (outside a managed repository) gives no exemption for it. Unknown targets have no target context, so cloud decides.
+    if (target.cloudDeny && (cloud || (nameCtx && isEnforcedContext(nameCtx, cloud)))) {
+      return deny(`${target.cloudDenyReason} (RPL-392). 대상(remote·refspec)을 리터럴로 명시해 다시 실행하세요.`);
+    }
+    // RPL-392 (round 4, fail closed): an implicit push whose destination Git does not report is refused, not guessed.
+    // RPL-392 (review N-01, round 7, fail closed): a command-line config override can change the push destination, so an enforced push
+    // with -c or --config-env is refused whatever the key is.
+    // RPL-392 (R10): the command-line -c is refused in a cloud session whatever the target owner is (the context is not fixed by the hook).
+    if (target.action === "git push" && target.configOverride && (cloud || (nameCtx && isEnforcedContext(nameCtx, cloud)))) {
+      return deny("git -c/--config-env push는 대상을 확인할 수 없어 거부합니다 (RPL-392).");
+    }
+    // RPL-392 (review R7-02, round 8): HOME, XDG_CONFIG_HOME and the destination-changing GIT_* names change which config applies.
+    // RPL-392 (R9): no external exemption while the environment changes the config. Every owner is covered in cloud sessions and
+    // in enforced repositories. An unverified target outside them keeps the RPL-166 7차 scope (judged by the hook cwd only).
+    if (target.action === "git push" && target.envOverride && (cloud || (nameCtx && isEnforcedContext(nameCtx, cloud)))) {
+      return deny("HOME·XDG_CONFIG_HOME·GIT_* 환경 변수로 git 설정이 바뀌는 push는 대상을 확인할 수 없어 거부합니다 (RPL-392).");
+    }
+    // RPL-392 (R9, D-m01): --all, --branches, --mirror and wildcard refspecs write several branches. A managed repository takes one
+    // named branch per refspec.
+    if (nameCtx && target.action === "git push" && target.multi && isEnforcedContext(nameCtx, cloud)) {
+      return deny("관리 대상 저장소에서는 --all·--branches·--mirror 또는 와일드카드 refspec을 허용하지 않습니다 (RPL-392). 브랜치를 하나씩 명시하세요.");
+    }
+    // RPL-392 (R9): an explicit URL remote may be rewritten by insteadOf or pushInsteadOf. The real destination is then unknown, so the
+    // URL's owner gives no exemption (fail closed in cloud sessions and in enforced repositories).
+    if (nameCtx && target.action === "git push" && nameCtx.urlRewritten && (cloud || isEnforcedContext(nameCtx, cloud))) {
+      return deny("insteadOf·pushInsteadOf로 주소가 바뀔 수 있는 URL push라 실제 목적지를 확인할 수 없어 거부합니다 (RPL-392). remote 이름을 명시하세요.");
+    }
+    // RPL-392 (round 8, Owner-approved direction "대상을 명시한 push만 허용"): a push into a managed repository names its remote and
+    // branch refspec. An implicit push (no refspec) is refused; the destination is never inferred for a managed repository.
+    if (nameCtx && target.action === "git push" && target.implicit && isEnforcedContext(nameCtx, cloud)) {
+      return deny("관리 대상 저장소로 가는 push는 remote와 브랜치 refspec을 명시해야 합니다 (RPL-392). 예: git push -u origin feat/RPL-1-x:feat/RPL-1-x");
+    }
+    if (nameCtx && target.action === "git push" && nameCtx.implicitUnresolved && isEnforcedContext(nameCtx, cloud)) {
+      return deny("push 대상(remote·브랜치)을 확정할 수 없어 차단합니다 (RPL-392). 추적 대상이 없는 암묵적 push입니다. 명시적 remote와 refspec으로 다시 실행하세요. 예: git push -u origin feat/RPL-1-x:feat/RPL-1-x");
+    }
+    if (nameCtx && BRANCH_RULE_ACTIONS.has(target.action) && isEnforcedContext(nameCtx, cloud)) {
       for (const verdict of branchNameVerdicts(target, nameCtx)) {
         if (verdict.deny) return deny(verdict.deny);
         warnings.push(verdict.warn);
       }
     }
-    if (cloud && target.action === "gh pr create") {
+    // RPL-311 PR-title rule: a cloud session checks PR creation only in an enforced repository (external repositories are excluded).
+    if (target.action === "gh pr create" && cloud && (target.unverified || isEnforcedContext(nameCtx, cloud))) {
       const denial = cloudPrCreateDenial(target);
       if (denial) return denial;
       continue;
@@ -968,15 +1237,24 @@ function evaluateBashCommand(event, input, options) {
     if (target.unverified) {
       // RPL-166 7차 (Owner decision): the block applies only when the repository the command runs in (hook cwd) is opted in.
       // Outside opted-in repositories the guard stays silent, so an unresolved target is not blocked there.
-      if (!optedIn(event, options)) continue;
+      // RPL-392 (R10 review, R7-02): in a cloud session an unresolved push target is refused whatever the hook directory is.
+      // The cwd's opt-in scope does not exempt it, since the real destination is unknown.
+      if (!hookEnforced() && !(cloud && target.action === "git push")) continue;
       // Fail closed: an unknown target is never judged in the hook's cwd or a guessed repository (RPL-166 policy).
       const cause = target.reason ?? "GIT_DIR·GIT_WORK_TREE·-C·--git-dir 값이 셸 확장(`$`, `~`)이거나, export·source로 같은 명령 줄에서 환경이 바뀌었거나, 추적 대상이 아닌 GIT_* 변수가 지정됨";
       return deny(`대상 저장소를 확인할 수 없어 차단합니다 (RPL-166): ${target.action}. 원인: ${cause}. 대상을 확정할 수 있게 리터럴 경로로 다시 실행하세요. 예) \`git -C <절대경로> push origin <브랜치>\` 또는 \`gh -R <owner/repo> pr create ...\` (cd·pushd·subshell 대신 -C, 명령 이름과 서브커맨드는 리터럴로).`);
     }
     const ctx = nameCtx ?? resolveCallContext(target, options);
-    if (!ctx.optedIn) continue;
+    if (!isEnforcedContext(ctx, cloud)) continue;
     if (findRplKeys(target.prText).size) continue; // RPL-371: the call's own title/body names the ticket
     const missing = contextBranches(ctx, target).filter(branch => !findRplKeys(branch).size);
+    // RPL-392 (review MINOR-01, round 3): an existing claude/* destination has a relaxed name rule. Its new commits (src..dst on the
+    // push remote) carry the key check instead. Every destination must pass: keyed ones directly, keyless ones through their commits.
+    const pairs = target.action === "git push" ? pushPairs(ctx, target) : null;
+    if (missing.length && pairs && missing.every(branch => branch?.startsWith("claude/"))
+      && pairs.every(p => findRplKeys(p.dst).size > 0 || newCommitsCarryKeys(ctx.where, p.src, p.dst, ctx.pushRemote))) {
+      continue;
+    }
     if (missing.length) {
       const shown = missing.map(branch => branch || "(확인 불가)").join(", ");
       return deny(`연결된 RPL 키가 없어 ${target.action}(대상 브랜치: ${shown})를 차단합니다 (RPL-166). 브랜치명 또는 명령(PR 제목·본문)에 RPL 키가 있어야 합니다. ${TICKET_CHOICE_HINT}`);

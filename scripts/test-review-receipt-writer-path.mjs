@@ -6,9 +6,9 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { receiptRoot, receiptFilePath, fullsDirPath } from "./lib/review-receipt.mjs";
+import { receiptRoot, receiptFilePath, fullsDirPath, harnessSnapshot } from "./lib/review-receipt.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const CLI = resolve(here, "review-receipt.mjs");
@@ -22,6 +22,29 @@ const emptyConfig = join(stateHome, "no-policy-config");
 const env = { ...process.env, XDG_STATE_HOME: stateHome, XDG_CONFIG_HOME: emptyConfig, HOME: stateHome };
 delete env.OH_MY_AI_STATE_ROOT;
 delete env.OH_MY_AI_MODEL_POLICY;
+// RPL-366 D-m01: verify 는 PR base 와 하네스 dev SHA 를 GitHub API 에서 받는다. 테스트는 실제 GitHub 에 접근하지 않고
+// PATH 앞의 모의 gh 가 base 이름·base SHA·하네스 dev SHA(로컬 신뢰 ref 와 같은 값)만 답하게 한다. 거부 조건은 그대로다.
+const FAKE_GH = [
+  "#!/bin/sh",
+  "case \"$*\" in",
+  "  *git/ref/heads/dev*) echo \"$FAKE_GH_HARNESS_DEV\" ;;",
+  "  *.base.ref*) echo dev ;;",
+  "  *.base.sha*) echo \"$FAKE_GH_BASE_SHA\" ;;",
+  // RPL-526: 병합 사실(PR 상세·파일·비교·main 끝)도 답한다. head.sha 는 검증 호출마다 FAKE_GH_HEAD_SHA 로 준다.
+  "  *git/ref/heads/main*) echo \"dddddddddddddddddddddddddddddddddddddddd\" ;;",
+  "  *compare/*) echo ahead ;;",
+  "  *pulls/9/files*) printf 'docs/context/x.md\\t\\n' ;;",
+  "  *pulls/9) printf '%s' '{\"state\":\"open\",\"base\":{\"ref\":\"dev\",\"sha\":\"'\"$FAKE_GH_BASE_SHA\"'\",\"repo\":{\"full_name\":\"ranikun-labs/oh-my-ai\"}},\"head\":{\"ref\":\"feat\",\"sha\":\"'\"$FAKE_GH_HEAD_SHA\"'\",\"repo\":{\"full_name\":\"ranikun-labs/oh-my-ai\"}},\"mergeable\":true,\"mergeable_state\":\"clean\",\"changed_files\":1,\"user\":{\"login\":\"ai-writer\"}}' ;;",
+  "  *) echo \"모의 gh: 처리하지 않는 호출\" >&2; exit 1 ;;",
+  "esac",
+  "",
+].join("\n");
+const fakeBin = join(stateHome, "fake-bin");
+mkdirSync(fakeBin, { recursive: true });
+writeFileSync(join(fakeBin, "gh"), FAKE_GH, { mode: 0o755 });
+env.PATH = `${fakeBin}${delimiter}${env.PATH ?? ""}`;
+env.FAKE_GH_HARNESS_DEV = harnessSnapshot().sha;
+env.FAKE_GH_BASE_SHA = "3".repeat(40);
 const ROOT = receiptRoot(env);
 
 const clear = () => rmSync(join(ROOT, REPO.split("/")[0]), { recursive: true, force: true });
@@ -35,7 +58,8 @@ function record(sha, { reviewerId = "reviewer-a", writerId = "writer-b" } = {}) 
   { encoding: "utf8", env });
 }
 // 병합 직전 검증(verify CLI). 0 = 통과, 1 = 거부.
-const verify = (sha) => spawnSync(process.execPath, [CLI, "verify", ...base(sha)], { encoding: "utf8", env });
+// RPL-526: 모의 gh 가 PR HEAD 를 검증 대상 SHA 와 같게 답해야 사실 대조를 통과한다(거부 사유는 그대로 판정된다).
+const verify = (sha) => spawnSync(process.execPath, [CLI, "verify", ...base(sha)], { encoding: "utf8", env: { ...env, FAKE_GH_HEAD_SHA: sha } });
 
 let n = 0;
 const t = (name, fn) => { fn(); n++; console.log(`ok - ${name}`); };

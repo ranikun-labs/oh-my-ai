@@ -31,6 +31,55 @@ const merges = (f) => f.calls.filter((c) => c[1] === "-X");
 let n = 0;
 const t = async (name, fn) => { await fn(); n++; console.log(`ok - ${name}`); };
 
+// RPL-366 MAJOR-04: CI 대기 중 base 가 바뀌면 병합하지 않는다(이름 또는 SHA 변경). 처음 조회한 base 와 병합 직전 base 를 비교한다.
+await t("CI 대기 중 base 가 dev 에서 master 로 바뀌면 병합하지 않는다(FAIL→PASS)", async () => {
+  const f = fake({
+    prs: [pr({ base: { ref: "dev", sha: "1".repeat(40) } }), pr({ base: { ref: "master", sha: "2".repeat(40) } })],
+    runs: [[run("ci", "completed", "success")]],
+  });
+  const r = await finishPr(base, f);
+  assert.equal(r.stopped_reason, "base_changed");
+  assert.equal(merges(f).length, 0);
+});
+await t("CI 대기 중 base SHA 만 바뀌어도 병합하지 않는다", async () => {
+  const f = fake({
+    prs: [pr({ base: { ref: "dev", sha: "1".repeat(40) } }), pr({ base: { ref: "dev", sha: "3".repeat(40) } })],
+    runs: [[run("ci", "completed", "success")]],
+  });
+  assert.equal((await finishPr(base, f)).stopped_reason, "base_changed");
+  assert.equal(merges(f).length, 0);
+});
+await t("병합 직전 영수증을 현재 base 로 다시 검증해 거부되면 병합하지 않는다", async () => {
+  const f0 = fake({ prs: [pr({ base: { ref: "dev", sha: "1".repeat(40) } })], runs: [[run("ci", "completed", "success")]] });
+  let calls = 0;
+  const f = { ...f0, verifyReceipt: () => (++calls === 1 ? { ok: true } : { ok: false, stopped_reason: "review_receipt_rejected", message: "재검증 거부" }) };
+  const r = await finishPr(base, f);
+  assert.equal(r.stopped_reason, "review_receipt_rejected");
+  assert.equal(merges(f).length, 0);
+  assert.equal(calls, 2);
+});
+
+await t("RPL-366 F-02: CI 대기 중 하네스 dev SHA 가 바뀌면 병합 직전 검증이 새 SHA 로 다시 판정하고 병합하지 않는다", async () => {
+  const f0 = fake({ prs: [pr()], runs: [[run("ci", "completed", "success")]] });
+  const first = "d".repeat(40);
+  const second = "e".repeat(40);
+  let lookups = 0;
+  const seen = [];
+  const f = {
+    ...f0,
+    harnessDevShaLookup: () => (lookups++ === 0 ? first : second),
+    verifyReceipt: (args) => {
+      seen.push(args.harnessDevSha);
+      return args.harnessDevSha === first
+        ? { ok: true }
+        : { ok: false, stopped_reason: "review_receipt_policy_invalid", message: "하네스 dev 최신성 불일치" };
+    },
+  };
+  const r = await finishPr(base, f);
+  assert.deepEqual(seen, [first, second], "최종 검증은 병합 직전에 다시 조회한 하네스 dev SHA 를 받아야 한다");
+  assert.equal(r.stopped_reason, "review_receipt_policy_invalid");
+  assert.equal(merges(f).length, 0, "최종 검증이 거부되면 병합 요청이 0건이어야 한다");
+});
 await t("시작 시 SHA 불일치는 병합하지 않는다", async () => {
   const f = fake({ prs: [pr({ head: { sha: OTHER } })], runs: [[]] });
   const r = await finishPr(base, f);

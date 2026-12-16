@@ -2,7 +2,7 @@
 
 **상태:** 사용자 승인 방향을 문서화한 설계. Runtime 구현·적용은 미완료.\
 **적용 범위:** oh-my-ai를 사용하는 모든 제품·기술 업무. AI 전용 업무 모델이 아니다.\
-**계층 거버넌스 정본:** [harness-foundation-docs — Jira 업무 계층](https://github.com/ranikun-labs/harness-foundation-docs/blob/main/docs/governance/jira-work-item-hierarchy.md)
+**계층 거버넌스 정본:** [Portfolio Work Management Governance v1.4 §3.8 (harness-foundation-docs main)](https://github.com/ranikun-labs/harness-foundation-docs/blob/main/docs/governance/portfolio-work-management-governance.md) — 2026-12-14 발효. 이 문서의 계층 설명은 §3.8을 따른다.
 
 ## 사용자가 원하는 결과
 
@@ -16,17 +16,20 @@
 ## 티켓 구조
 
 ```text
-Epic
-├── Story (필요할 때만)
-│   ├── Feature
-│   └── Feature
-└── Feature (Story 묶음이 불필요하면 직접 배치)
+Epic                          (계층 1) 달성할 큰 목표
+├── Story                     (계층 0) 사용자·내부 소비자가 얻는 검증 가능한 성과
+│   └── Sub-task              (계층 -1) 필요할 때만 분리하는 실행 업무
+├── Feature                   (계층 0) 시스템이 제공하는 기능·역량
+│   └── Sub-task
+└── Task / Bug / Research / Tech Debt   (계층 0) 독립 기술·운영 업무
+    └── Sub-task
 ```
 
 - **Epic:** 여러 작업이 함께 달성할 사용자·제품 결과.
-- **Story:** 공유 결과를 가진 Feature를 묶는 선택적 단위. 계층을 채우려고 만들지 않는다.
-- **Feature:** 독립된 목표·범위·수락 기준·검증 증거를 갖는 작업 단위.
-- **Sub-task:** Feature의 내부 실행 단계. 독립 기능의 티켓을 대신하지 않는다.
+- **Story:** 사용자·내부 소비자가 얻는 검증 가능한 성과. Feature와 같은 층이며 Feature의 Parent가 아니다.
+- **Feature:** 시스템이 제공하는 기능·역량으로, 독립된 목표·범위·수락 기준·검증 증거를 갖는다. Story와 같은 층이며 Story의 Child가 아니다.
+- **Story와 Feature를 연결할 때:** Parent로 묶지 않는다. 관련이 있으면 `Relates`·`Blocks` Link를 쓴다.
+- **Sub-task:** 별도 실행 책임·완료 조건이 필요할 때만 만드는 실행 단계. 독립 기능의 티켓을 대신하지 않는다.
 
 ## FX와 jira-ticket의 목표 흐름
 
@@ -47,12 +50,12 @@ Epic
 
 ## 현재 Jira와의 차이
 
-2026-11-13 RPL Issue Type 메타데이터에서 Epic은 기본 단계 1, Story·Feature는 0, Sub-task는 -1로 확인됐다. 이 메타데이터만으로 Story→Feature 지원 여부는 결정되지 않는다. Jira의 Work Type Scheme 순서가 실제 Parent 구조에 영향을 줄 수 있지만, RPL의 연결 Scheme과 순서는 아직 확인되지 않았다. 따라서 현행 지원 여부는 **UNKNOWN**이다.
+Governance v1.4 §3.8(2026-11-25 RPL 계층 조회 기준)은 Epic을 계층 1, Story(10011)·Feature(10009)를 계층 0, Sub-task를 계층 -1로 둔다. Story와 Feature는 같은 층이므로 서로를 Parent로 연결하지 않는다. 이 규칙으로 2026-11-13 메타데이터 기준의 Story→Feature UNKNOWN 판정은 대체됐다.
 
-- RPL Scheme과 실제 Parent 편집·재조회 가능성을 읽기 전용으로 확인하기 전에는 지원 또는 미지원으로 단정하지 않는다.
+- Story→Feature Parent 구조는 만들지 않는다. 관계가 필요하면 `Relates`·`Blocks` Link를 쓴다.
+- Epic→Feature(계층 1→0)와 Epic→Story 관계의 실제 Parent 저장·재조회 가능성은 Create 전 실제 Create Metadata와 생성 후 재조회로 확인한다. 확인 전에는 지원으로 단정하지 않는다.
 - 확인되지 않은 Parent를 Issue Link나 Sub-task로 가장하지 않는다.
-- Scheme이 목표 구조를 지원하면 정확한 Parent로 생성·재조회하는 경로를 구현한다.
-- 지원하지 않는 경우에는 왜곡 없는 직접 Epic→Feature 사용 가능성과 관리자 변경 영향을 비교해 Owner 결정으로 올린다.
+- Parent 저장이 지원되지 않으면 왜곡 없는 직접 배치 가능성과 관리자 변경 영향을 비교해 Owner 결정으로 올린다.
 - Jira 전역 설정 변경은 이 설계 문서나 Skill 호출로 승인되지 않는다.
 
 공식 참고: [Work Type Schemes](https://support.atlassian.com/jira-cloud-administration/docs/add-edit-and-delete-an-issue-type-scheme/) · [Work Type hierarchy](https://support.atlassian.com/jira-cloud-administration/docs/configure-the-issue-type-hierarchy/)

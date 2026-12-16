@@ -35,6 +35,13 @@ function normalizedText(value) {
   return typeof value === "string" ? value.trim() : "";
 }
 
+const UNVERIFIABLE_AREA = "Not Verifiable";
+// Area는 선택 사실이다. 비었거나 공백이거나 미확인 표기면 같은 값으로 통일해 Description과 검색 지문이 같은 표기를 쓴다.
+function normalizedArea(value) {
+  const text = normalizedText(value);
+  return text && text.toLowerCase() !== UNVERIFIABLE_AREA.toLowerCase() ? text : UNVERIFIABLE_AREA;
+}
+
 function isBlocking(value) {
   return BLOCKING_SENTINELS.has(normalizedText(value).toLowerCase());
 }
@@ -52,10 +59,11 @@ function hasValidContract(contract) {
 }
 
 function missingCreateMetadata(contract, metadata) {
+  // Area는 최소 Create 입력이 아니다(Governance v1.4 Foundation 기준). 값이 있으면 Description에 기록하고 없으면 Not Verifiable로 둔다.
   const required = [
     ["Project", metadata?.project], ["Issue Type", metadata?.issue_type], ["Summary", contract?.Summary],
     ["Assignee", metadata?.assignee], ["Priority", metadata?.priority], ["Product", metadata?.product],
-    ["Primary Repository", metadata?.repository], ["Area", metadata?.area],
+    ["Primary Repository", metadata?.repository],
   ];
   // RPL-198: 10초 카드는 선택이다. 주면 4줄이 모두 유효해야 하고, 일부만 있으면 Create 전에 멈춘다.
   if (metadata?.card != null) for (const key of CARD_KEYS) required.push([`Card.${key}`, metadata.card?.[key]]);
@@ -103,6 +111,14 @@ const TARGET_ISSUE_TYPES = new Map([
   ["Feature", "10009"], ["기능", "10009"], ["Bug", "10012"], ["버그", "10012"],
   ["Research", "10013"],
 ]);
+
+// Epic은 Target 계약으로만 만든다(Legacy Create 우회 금지). 시작일 customfield_10015는 기본값에 기대지 않고 항상 명시한다.
+// 공백과 대소문자를 무시하고 비교한다(" Epic ", "EPIC"도 Epic이다). 새 분류기나 Metadata 조회는 만들지 않는다.
+const EPIC_ISSUE_TYPES = new Set(["epic", "에픽"]);
+const EPIC_START_DATE = "customfield_10015";
+function isEpicIssueType(issueType) {
+  return EPIC_ISSUE_TYPES.has(normalizedText(issueType).toLowerCase());
+}
 
 function validSupplementalValue(id, value) {
   if (id === "customfield_10045") return Array.isArray(value) && value.length > 0
@@ -297,6 +313,9 @@ function targetCreateError(target, metadata) {
     }
     if (!validSupplementalValue(id, value)) return "보조 Create 필드 값·타입 불일치";
   }
+  // m-01: Epic 시작일은 Jira 기본값이 있어도 계약에 명시해야 한다(기본값에 의존하지 않는다).
+  if (isEpicIssueType(metadata?.issue_type) && !validSupplementalValue(EPIC_START_DATE, extra[EPIC_START_DATE]))
+    return "Epic 시작일(customfield_10015) 명시 필요 — 기본값에 의존하지 않음";
   return null;
 }
 
@@ -407,11 +426,14 @@ function claimLegacyConsumption(state, previewIdValue) {
 // 카드(snapshot.card)가 없으면 기존 모양(머리말 + 14개 필드)을 그대로 쓴다. 형식 정본은 docs/harness/communication-spec.md 4장.
 function createDescription(snapshot) {
   const header = [
-    `Product: ${snapshot.product}`, `Primary Repository: ${snapshot.primary_repository}`, `Area: ${snapshot.area}`,
+    `Product: ${snapshot.product}`, `Primary Repository: ${snapshot.primary_repository}`,
+    `Area: ${normalizedArea(snapshot.area)}`,
     `Assignee: ${snapshot.assignee}`, `Priority: ${snapshot.priority}`,
     `Branch: ${normalizedText(snapshot.branch) || "Not Verifiable"}`,
     `PR: ${snapshot.pr ?? "Not created"}`, `Current HEAD: ${snapshot.current_head ?? "Not Verifiable"}`,
   ];
+  // E.1 Target 요청 ID는 머리말에 기록한다(Canary RPL-129와 같은 형식). Legacy 분류 필드가 아니며, 중복 방지를 원자적으로 보장하지 않는다(예약은 Intent 원장이 한다).
+  if (normalizedText(snapshot.target_create?.request_id)) header.push(`Request ID: ${snapshot.target_create.request_id}`);
   const fields = CONTRACT_FIELDS.map((field) => `## ${field}\n${snapshot.contract[field]}`);
   if (snapshot.card == null) return [...header, "", ...fields].join("\n");
   const card = CARD_KEYS.map((key) => `> **${CARD_LABELS[key]}** · ${snapshot.card[key]}`);
@@ -433,7 +455,7 @@ function searchRequest(contract, metadata) {
     existing_issue_key: metadata.existing_issue_key ?? null, created_after: metadata.created_after ?? null,
     // 상위 이슈(parent)가 다르면 같은 제목이어도 다른 작업이므로 지문에도 넣는다.
     parent: metadata.parent ?? null,
-    contract_fingerprint_candidate: `${contract.Summary}|${metadata.product}|${metadata.repository}|${metadata.area}|${metadata.parent ?? "no-parent"}`,
+    contract_fingerprint_candidate: `${contract.Summary}|${metadata.product}|${metadata.repository}|${normalizedArea(metadata.area)}|${metadata.parent ?? "no-parent"}`,
   };
   if (metadata.target_create) {
     request.create_preflight = buildJiraTicketCreateRequest({
@@ -527,6 +549,11 @@ export function beginJiraTicketCreateWorkflow(input) {
   };
   state.report.preview_evidence.push(`Runtime: ${state.runtime ?? "unknown"}`);
   state.target_mode = state.metadata?.target_create != null;
+  // M-01: Epic에 Target 계약이 없으면 Search 전에 막는다. Legacy나 §8.3 Task 경로로 대신 진행하지 않는다.
+  if (isEpicIssueType(state.metadata?.issue_type) && !state.target_mode) return terminal(state, {
+    approval_status: "blocked", verification_status: "not_verifiable", target_create_status: "blocked",
+    allowed_next_step: "Epic은 E.1 Target 경로로만 만든다. target_create 계약 없이는 Search·Create를 하지 않는다 (Legacy Create 우회 금지)",
+  });
   if (state.target_mode) {
     const targetProblem = targetCreateError(state.metadata.target_create, state.metadata);
     if (targetProblem) return terminal(state, {
@@ -809,7 +836,7 @@ export function applyJiraCreateResult(state, rawCreated) {
     state.stage = "await_read";
     return { state, report: state.report, required_action: {
       type: "jira.read_required", request: { key: created.key,
-        fields: ["issuetype", ...Object.values(TARGET_FIELDS)] },
+        fields: ["issuetype", ...Object.values(TARGET_FIELDS), ...(isEpicIssueType(state.approved_snapshot.issue_type) ? [EPIC_START_DATE] : [])] },
     } };
   }
   if (!verified) return terminal(state, {
@@ -913,7 +940,9 @@ export function applyJiraReadResult(state, result) {
     && result?.issue_type_id === t.create_metadata.issue_type_id
     && f?.[TARGET_FIELDS.product]?.id === expected.product.id
     && f?.[TARGET_FIELDS.component]?.id === expected.component.id
-    && JSON.stringify(expectedConcern) === JSON.stringify(actualConcern);
+    && JSON.stringify(expectedConcern) === JSON.stringify(actualConcern)
+    // m-01: Epic은 시작일도 실제 저장값과 대조한다. 읽지 않았거나 다르면 격리한다.
+    && (!isEpicIssueType(state.approved_snapshot.issue_type) || f?.[EPIC_START_DATE] === t.supplemental_fields?.[EPIC_START_DATE]);
   if (!good) return targetQuarantine(state, "Target Create Jira GET or option mismatch");
   state.stage = "await_origin";
   return { state, report: state.report, required_action: {
@@ -923,7 +952,9 @@ export function applyJiraReadResult(state, result) {
       cutover_approval_ref: t.cutover.approval_ref, origin: "target_create",
       phase: "create_ready", read_authority: "target", write_authority: "target",
       verified_fields: { ...targetCreateFields(state.approved_snapshot, false),
-        [TARGET_FIELDS.concern]: expectedConcern.map(id => ({ id })) }, legacy_snapshot_ref: "not_applicable" },
+        [TARGET_FIELDS.concern]: expectedConcern.map(id => ({ id })),
+        ...(isEpicIssueType(state.approved_snapshot.issue_type) ? { [EPIC_START_DATE]: t.supplemental_fields[EPIC_START_DATE] } : {}) },
+      legacy_snapshot_ref: "not_applicable" },
   } };
 }
 
