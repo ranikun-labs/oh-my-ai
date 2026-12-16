@@ -117,10 +117,13 @@ export function createBetaHttpHandlers({ stores, flags, allowedOrigins = [], max
     if (!originAllowed(event, origins)) return genericError(403);
     const parsed = parseJsonBody(event, maxBodyBytes);
     if (!parsed.ok) return genericError(parsed.status);
-    const { email, name, introduction } = parsed.value;
+    const { email, name, introduction, ageConfirmed } = parsed.value;
     if (!checkEmailShape(email)) return genericError(400);
+    // 만 14세 이상 자기확인(Owner 결정 RPL-464 코멘트 11629): 명시적 true만 받는다. 누락·false·"true"·1은 거부한다.
+    // 생년월일·신분증·본인인증은 받지 않는다. 저장하는 것은 확인 시각뿐이다(application-store가 기록한다).
+    if (ageConfirmed !== true) return genericError(400);
     try {
-      const result = await applicationStore.submitApplication({ email, name, introduction });
+      const result = await applicationStore.submitApplication({ email, name, introduction, ageConfirmed: true });
       return respond(200, toPublicSubmitResponse(result));
     } catch (err) {
       if (err instanceof BetaInputError) return genericError(400);

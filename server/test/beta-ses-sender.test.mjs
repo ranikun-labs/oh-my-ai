@@ -18,12 +18,13 @@ const EMAIL = "ses-invite@example.com";
 const OWNER = createOwnerContext({ approvalRef: "RPL-464-ses" });
 const BASE = "https://invite.example.invalid/invite";
 const SENDER_OPTS = {
-  fromAddress: "no-reply@example.invalid",
+  fromAddress: "invite@notify.ranikunlabs.com",
+  fromDisplayName: "Ranikun Labs · Dev AI",
   configurationSet: "beta-invite-set",
-  replyTo: "support@example.invalid",
+  replyTo: "support@ranikunlabs.com",
   inviteBaseUrl: BASE,
   serviceName: "Dev AI MCP",
-  supportContact: "support@example.invalid",
+  supportContact: "support@ranikunlabs.com",
 };
 
 class SendEmailCommand { constructor(input) { this.input = input; } }
@@ -93,12 +94,24 @@ test("[SES] 승인 1건은 SendEmail을 정확히 1회 호출하고 발송 기�
   assert.equal(r.status, "sent");
   assert.equal(ses.calls.length, 1, "SendEmail은 한 번이다");
   assert.deepEqual(ses.calls[0].Destination.ToAddresses, [EMAIL], "수신자는 신청 이메일 하나다");
-  assert.equal(ses.calls[0].FromEmailAddress, SENDER_OPTS.fromAddress, "발신 주소는 고정값이다");
+  assert.equal(ses.calls[0].FromEmailAddress, `"${SENDER_OPTS.fromDisplayName}" <${SENDER_OPTS.fromAddress}>`, "발신 표시 이름과 주소는 설정값이다(변경: 이전 기대값은 주소만이었다)");
   assert.equal(ses.calls[0].ConfigurationSetName, SENDER_OPTS.configurationSet, "구성 세트는 고정값이다");
   assert.deepEqual(ses.calls[0].EmailTags, [{ Name: "ses_notify", Value: "beta-invite" }], "태그에 주소·신청 ID가 없다");
   const rec = s.fake.dump().find((row) => String(row.item.pk).startsWith("BetaInviteSend#"));
   assert.equal(rec.item.status, "sent");
   assert.equal(rec.item.messageId, "ses-msg-1", "메시지 ID를 저장한다");
+});
+
+test("[SES] 발신 표시 이름(비ASCII)은 Simple 형식의 한 줄 값이고 주소는 고정 주소로 남는다", async () => {
+  const ses = stubSes();
+  const s = setup({ ses });
+  await approve(s);
+  await s.sendFlow.sendApprovalInvite({ email: EMAIL });
+  const from = ses.calls[0].FromEmailAddress;
+  assert.equal(from.includes("Ranikun Labs · Dev AI"), true, "설정한 표시 이름이 그대로 들어간다(Simple 형식은 SDK가 인코딩한다)");
+  assert.equal(/[\r\n]/.test(from), false, "발신 값에 줄바꿈이 없다(헤더 주입 방지)");
+  assert.equal(from.endsWith(`<${SENDER_OPTS.fromAddress}>`), true, "주소는 고정 값이다(IAM ses:FromAddress 고정과 같은 주소)");
+  assert.equal(ses.calls[0].ReplyToAddresses[0], "support@ranikunlabs.com", "Reply-To는 설정값이다");
 });
 
 test("[SES] 같은 신청의 재호출은 SendEmail을 다시 부르지 않는다(신청 ID 멱등)", async () => {

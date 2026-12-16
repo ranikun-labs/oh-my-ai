@@ -24,12 +24,18 @@ const REJECT_CODES = new Set([
 const TAG_NAME = "ses_notify";
 
 export function createSesSender({
-  client, SendEmailCommand, fromAddress, configurationSet, replyTo, inviteBaseUrl, serviceName, supportContact, tag = "beta-invite",
+  client, SendEmailCommand, fromAddress, fromDisplayName, configurationSet, replyTo, inviteBaseUrl, serviceName, supportContact, tag = "beta-invite",
 }) {
   if (!client || typeof client.send !== "function") throw new Error("SES 클라이언트 주입이 없다");
   if (typeof SendEmailCommand !== "function") throw new Error("SendEmailCommand 주입이 없다");
   if (typeof fromAddress !== "string" || fromAddress === "") throw new Error("발신 주소 설정이 없다");
   if (typeof configurationSet !== "string" || configurationSet === "") throw new Error("구성 세트 설정이 없다");
+  // 발신 표시 이름은 설정값이다(Owner 결정 RPL-464 코멘트 11629 계열). 줄바꿈과 따옴표는 헤더 주입이므로 거부한다.
+  // 비ASCII(예: 가운뎃점)는 Simple 형식에서 SDK가 인코딩한다. Raw 형식을 쓰면 RFC 2047 인코딩이 필요하다(현재 Raw 미사용).
+  if (fromDisplayName !== undefined && (typeof fromDisplayName !== "string" || /[\r\n"]/.test(fromDisplayName) || fromDisplayName.trim() === "")) {
+    throw new Error("발신 표시 이름 설정이 맞지 않다");
+  }
+  const fromValue = fromDisplayName ? `"${fromDisplayName.trim()}" <${fromAddress}>` : fromAddress;
   // 기준 URL을 시작 시점에 검증한다(잘못된 값으로 발송하지 않는다).
   buildInviteLink(inviteBaseUrl, "validation-token");
 
@@ -45,7 +51,7 @@ export function createSesSender({
         supportContact,
       });
       const input = {
-        FromEmailAddress: fromAddress,
+        FromEmailAddress: fromValue,
         Destination: { ToAddresses: [to] },
         ConfigurationSetName: configurationSet,
         EmailTags: [{ Name: TAG_NAME, Value: tag }],

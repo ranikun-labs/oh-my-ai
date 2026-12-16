@@ -44,7 +44,7 @@ export function createApplicationStore({ client, commands, tableName, now = nowS
    * 신청 접수. 같은 이메일이 이미 있으면 기존 레코드를 돌려주고 created: false를 준다.
    * 두 번째 신청의 이름·소개 문구는 저장하지 않는다(처음 신청 내용을 보존한다).
    */
-  async function submitApplication({ email, name, introduction }) {
+  async function submitApplication({ email, name, introduction, ageConfirmed }) {
     const normalized = normalizeEmail(email);
     const cleanName = validateText(name, { field: "이름", max: NAME_MAX_LENGTH, required: true });
     const cleanIntro = validateText(introduction, { field: "소개 문구", max: INTRODUCTION_MAX_LENGTH, required: false });
@@ -65,6 +65,8 @@ export function createApplicationStore({ client, commands, tableName, now = nowS
       pendingExpiresAt,
       // 물리 삭제 후보 TTL. 비동기 삭제라 논리 만료의 근거가 아니다.
       [TTL_ATTRIBUTE]: pendingExpiresAt,
+      // 만 14세 이상 자기확인 시각. 생년월일은 저장하지 않는다. 확인 여부(true)만 남긴다.
+      ...(ageConfirmed === true ? { ageConfirmedAt: ts } : {}),
     };
     if (await table.putIfAbsent(item)) {
       return { created: true, applicationId: item.applicationId, application: toApplicationView(item, ts) };
