@@ -251,7 +251,7 @@ describe("Origin 헤더가 있으면 403이다 (MCP 요청 검사와 같은 판�
 });
 
 describe("#462 의존 항목 (master 기준 PR에는 아직 없다. #462 머지 뒤 rebase하면 활성화한다)", () => {
-  test.skip("NOT_RUN(#462 의존): RT 1개 폐기 뒤 같은 grant의 AT는 만료 전까지 살아 있다", async () => {
+  test("RT 1개 폐기 뒤 같은 grant의 AT는 만료 전까지 살아 있다(O472-R11-m01: skip 해제)", async () => {
     const ddb = newDynamo();
     await seed(ddb);
     const { handler, service, consentStore } = await assembleOAuthLambda(fullEnv, {
@@ -263,6 +263,33 @@ describe("#462 의존 항목 (master 기준 PR에는 아직 없다. #462 머지 
     const rotated = await form(handler, "/token", { grant_type: "refresh_token", refresh_token: issued.body.refresh_token, client_id: CLIENT_ID, resource: RESOURCE });
     await form(handler, "/revoke", { token: rotated.body.refresh_token, token_type_hint: "refresh_token", client_id: CLIENT_ID });
     assert.equal((await service.verifyAccess(rotated.body.access_token)).ok, true);
+  });
+});
+
+describe("O472-R11-M02 · 정리가 끝나지 않은 뒤 같은 /revoke 재요청은 후속 RT까지 정리한다", () => {
+  test("HTTP /revoke: 소비된 RT(폐기 요청 표식 있음)의 재요청이 후속 미소비 RT를 지우고 Grant·AT는 살린다", async () => {
+    const ddb = newDynamo();
+    await seed(ddb);
+    const { handler, service, consentStore } = await assembleOAuthLambda(fullEnv, {
+      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW,
+    });
+    await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-r11-m02" });
+    const { code, verifier } = await mintCode(service, consentStore);
+    const issued = await form(handler, "/token", { grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: CLAUDE_CALLBACK_URI, client_id: CLIENT_ID, resource: RESOURCE });
+    const rotated = await form(handler, "/token", { grant_type: "refresh_token", refresh_token: issued.body.refresh_token, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.equal(rotated.status, 200);
+    // 첫 /revoke가 후속 RT 정리에 실패한 상태를 만든다: 소비된 RT(rt0)에 폐기 요청 표식이 남고, 후속 RT(rt1)는 아직 남아 있다.
+    const rows = ddb.dump().filter((r) => r.table === TABLE && String(r.item.pk).startsWith("RefreshToken#"));
+    const consumedRow = rows.find((r) => r.item.consumed !== undefined);
+    const liveRow = rows.find((r) => r.item.consumed === undefined);
+    assert.ok(consumedRow && liveRow, "회전으로 소비된 RT와 후속 RT가 있다");
+    ddb.rawPut(TABLE, { ...consumedRow.item, revokeRequested: 1 });
+    // 같은 /revoke 재요청(클라이언트가 가진 소비된 RT).
+    const revoked = await form(handler, "/revoke", { token: issued.body.refresh_token, token_type_hint: "refresh_token", client_id: CLIENT_ID });
+    assert.equal(revoked.status, 200);
+    assert.equal(ddb.rawGet(TABLE, { pk: liveRow.item.pk }), undefined, "재요청이 후속 RT를 정리했다");
+    assert.equal(ddb.rawGet(TABLE, { pk: consumedRow.item.pk })?.consumed !== undefined, true, "소비 기록은 보존된다");
+    assert.equal((await service.verifyAccess(rotated.body.access_token)).ok, true, "기존 AT는 살아 있다");
   });
 });
 

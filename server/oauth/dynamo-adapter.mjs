@@ -349,7 +349,7 @@ class DynamoAdapter {
         { ConditionCheck: { TableName: this.tableName, Key: { pk: grantPk(grantId) },
           ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#rv)",
           ExpressionAttributeNames: { "#pk": "pk", "#rv": "revoked" } } },
-      ], { consumeIndex: 0, grantCheckIndex: 2, grantId });
+      ], { consumeIndex: 0, grantCheckIndex: 2, grantId, consumePk: old.pk });
       return;
     }
 
@@ -414,7 +414,7 @@ class DynamoAdapter {
     await this.send(new this.c.PutCommand({ TableName: this.tableName, Item: item }));
   }
 
-  async transact(items, { consumeIndex, grantCheckIndex, grantId }) {
+  async transact(items, { consumeIndex, grantCheckIndex, grantId, consumePk }) {
     try {
       await this.send(new this.c.TransactWriteCommand({ TransactItems: items }));
     } catch (err) {
@@ -426,6 +426,11 @@ class DynamoAdapter {
       //    grant를 폐기하고 invalid_grant로 닫는다(§4.3 6단계). 폐기가 확정되지 않으면 throw(fail-closed).
       //    스로틀 혼합 여부와 무관하게 먼저 본다. 그래야 재사용 탐지가 스로틀에 가려지지 않는다(RPL-448 R1 F1).
       if (consumeCode && consumeCode !== "None" && !isThrottle(consumeCode)) {
+        // O472-R11-M01: 소비할 RT가 없어졌다면(/revoke로 삭제된 RT의 회전 요청) 재사용 증거가 아니다.
+        // 이 경우 추가 발급만 거부하고 Grant·AT는 건드리지 않는다(계약 맞춤). 소비 기록이 있거나 미소비 경합이면 기존대로 폐기한다.
+        if (consumePk !== undefined && await this.rtAbsent(consumePk)) {
+          throw new errors.InvalidGrant({ detail: "폐기된 refresh token으로 회전할 수 없다" });
+        }
         await this.revokeGrantRecord(grantId);
         throw new ConsumeConflictError();
       }
@@ -438,6 +443,12 @@ class DynamoAdapter {
       }
       throw err;
     }
+  }
+
+  /** 강한 일관성으로 RT 항목이 없는지 본다(삭제된 RT 판별, O472-R11-M01). */
+  async rtAbsent(pk) {
+    const item = (await this.send(new this.c.GetCommand({ TableName: this.tableName, Key: { pk }, ConsistentRead: true })))?.Item;
+    return item === undefined;
   }
 
   async find(id) {
@@ -454,6 +465,7 @@ class DynamoAdapter {
     const payload = { ...item.payload };
     if (this.hashed && "jti" in payload) payload.jti = id;
     if (item.consumed !== undefined) payload.consumed = item.consumed;
+    if (item.revokeRequested !== undefined) payload.revokeRequested = true;
     if (this.model === "RefreshToken" && payload.grantId) rememberGrantHint(pk, payload.grantId);
     return payload;
   }
@@ -509,6 +521,12 @@ class DynamoAdapter {
         // D472-R10-m01: /revoke가 회전과 경쟁해 졌다. 재사용 탐지가 아니므로 Grant·기존 AT·소비 기록은 그대로 두고,
         // 경쟁으로 새로 생긴 미소비 RT만 폐기한다. grant 전체 폐기는 /token의 실제 재사용 탐지에서만 한다.
         if (revocationScope.getStore() === true) {
+          // O472-R11-M02: 정리가 끝나기 전에 실패하면 같은 /revoke 재요청이 정리를 다시 하도록 표식을 먼저 남긴다.
+          await this.send(new this.c.UpdateCommand({
+            TableName: this.tableName, Key: { pk },
+            UpdateExpression: "SET #rr = :t", ConditionExpression: "attribute_exists(#pk)",
+            ExpressionAttributeNames: { "#pk": "pk", "#rr": "revokeRequested" }, ExpressionAttributeValues: { ":t": this.now() },
+          })).catch((e) => { if (e?.name !== "ConditionalCheckFailedException") throw e; });
           await this.discardSuccessorChain(pk);
           return;
         }
@@ -746,7 +764,7 @@ class DynamoAdapter {
     }));
     const item = res?.Items?.[0];
     if (!item) return undefined;
-    return { ...item.payload, ...(item.consumed !== undefined ? { consumed: item.consumed } : {}) };
+    return { ...item.payload, ...(item.consumed !== undefined ? { consumed: item.consumed } : {}), ...(item.revokeRequested !== undefined ? { revokeRequested: true } : {}) };
   }
 
   // 재사용 확인 시 grantId를 얻는다. 조회는 상한 재시도한다. 끝내 스로틀이면 find가 남긴 힌트를 쓰고,

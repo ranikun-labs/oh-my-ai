@@ -257,6 +257,30 @@ test("ON: 실행 역할의 RanikunRuntime 태그 값이 다르면 쓰기 전에 
   assert.doesNotMatch(r.calls, writeCalls);
 });
 
+test("ON: 소유 태그 키·값을 환경변수로 바꾸면 AWS를 부르지 않고 중단한다(O472-R11-M03)", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { extraEnv: { OAUTH_TAG_VALUE: "other-owner" } });
+  assert.notEqual(r.status, 0);
+  assert.equal(r.calls, "", "AWS 호출이 한 건도 없어야 한다");
+  const r2 = run(ctx, ["deploy", "--account", ACCOUNT], { extraEnv: { OAUTH_TAG_KEY: "Other" } });
+  assert.notEqual(r2.status, 0);
+  assert.equal(r2.calls, "");
+});
+
+test("ON: 함수 이름을 --name으로 바꾸면 AWS를 부르지 않고 중단한다(O472-R11-M03)", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--name", "other-fn"]);
+  assert.notEqual(r.status, 0);
+  assert.equal(r.calls, "");
+});
+
+test("ON: 함수 이름을 LAMBDA_PILOT_OAUTH_NAME으로 바꾸면 AWS를 부르지 않고 중단한다(O472-R11-M03)", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { extraEnv: { LAMBDA_PILOT_OAUTH_NAME: "other-fn" } });
+  assert.notEqual(r.status, 0);
+  assert.equal(r.calls, "");
+});
+
 test("ON: 기존 함수의 소유 태그가 다르면 update·생성 전에 중단한다", () => {
   const ctx = setup();
   const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { FAKE_FN_TAG_VALUE: "manual" } });
