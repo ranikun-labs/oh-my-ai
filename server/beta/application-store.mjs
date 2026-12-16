@@ -95,7 +95,9 @@ export function createApplicationStore({ client, commands, tableName, now = nowS
    * decisionRef는 승인 근거 참조(예: Jira 키, Owner 결정 기록 링크)다. 같은 요청 재전송 판별에 쓴다.
    * 반환: changed true면 이번 호출이 전이를 일으켰다. false면 이미 결정된 상태(status)를 돌려준다.
    */
-  async function decideApplication({ owner, email, decision, decisionRef }) {
+  // applicationId가 주어지면 결정은 그 신청에만 적용한다(RPL-464 D475-R8-M01). 같은 이메일의 새 신청을 옛 요청이 결정하지 못하게 한다.
+  // 운영자 진입점은 applicationId를 필수로 받는다. 이 함수 단독 호출은 기존 동작(이메일 기준)을 유지한다.
+  async function decideApplication({ owner, email, decision, decisionRef, applicationId }) {
     // 결정은 Owner 작업 컨텍스트(운영자 진입점에서만 만든다)가 있어야 한다. payload 값으로는 통과하지 못한다.
     if (!isOwnerContext(owner)) throw new BetaInputError("Owner 작업 컨텍스트가 아니다");
     const normalized = normalizeEmail(email);
@@ -103,23 +105,33 @@ export function createApplicationStore({ client, commands, tableName, now = nowS
       throw new BetaInputError("결정은 approved 또는 rejected만 가능하다");
     }
     const ref = validateText(decisionRef, { field: "결정 근거", max: DECISION_REF_MAX_LENGTH, required: true });
+    if (applicationId !== undefined && (typeof applicationId !== "string" || applicationId === "")) {
+      throw new BetaInputError("신청 ID 형식이 맞지 않다");
+    }
+    const bound = applicationId !== undefined;
     const pk = applicationPk(normalized);
     const ts = now();
     const changed = await table.updateIf({
       pk,
-      // 승인·거절은 대기 상태이고 만료 시각 전일 때만 쓴다. 만료와 승인의 경쟁은 이 조건부 쓰기가 한쪽만 이기게 한다.
-      condition: "#status = :pending AND #pendingExpiresAt > :now",
+      // 승인·거절은 대기 상태이고 만료 시각 전이며 같은 신청일 때만 쓴다. 만료와 승인의 경쟁은 이 조건부 쓰기가 한쪽만 이기게 한다.
+      condition: `#status = :pending AND #pendingExpiresAt > :now${bound ? " AND #applicationId = :aid" : ""}`,
       // 결정 뒤 90일 상한: 거절·미가입 신청은 이 시각 이후 TTL로 지연 삭제된다(가입 완료 시 markSignedUp이 다시 잡는다).
       update: "SET #status = :to, #decisionRef = :ref, #decidedAt = :ts, #updatedAt = :ts, #ttl = :exp",
       names: {
         "#status": "status", "#decisionRef": "decisionRef", "#decidedAt": "decidedAt", "#updatedAt": "updatedAt", "#ttl": TTL_ATTRIBUTE,
         "#pendingExpiresAt": "pendingExpiresAt",
+        ...(bound ? { "#applicationId": "applicationId" } : {}),
       },
-      values: { ":pending": APPLICATION_STATUS.PENDING, ":to": decision, ":ref": ref, ":ts": ts, ":exp": ts + RETENTION_SECONDS, ":now": ts },
+      values: {
+        ":pending": APPLICATION_STATUS.PENDING, ":to": decision, ":ref": ref, ":ts": ts, ":exp": ts + RETENTION_SECONDS, ":now": ts,
+        ...(bound ? { ":aid": applicationId } : {}),
+      },
     });
     if (changed) return { changed: true, status: decision };
     const current = await table.get(pk);
     if (!current) return { changed: false, status: undefined, reason: "not_found" };
+    // 다른 신청(같은 이메일의 새 신청)이면 상태를 알려주지 않는다. 옛 요청에 새 신청의 상태가 새지 않게 한다.
+    if (bound && current.applicationId !== applicationId) return { changed: false, status: undefined, reason: "mismatch" };
     // 조건 실패 이유가 만료인지 구분한다. 만료된 대기 신청은 저장 상태가 pending이어도 결정되지 않는다.
     if (isPendingExpired(current, ts)) return { changed: false, status: "expired", reason: "expired" };
     return {

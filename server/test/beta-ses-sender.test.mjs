@@ -10,7 +10,7 @@ import { createInviteSender } from "../beta/invite-send.mjs";
 import { createOperatorEntry } from "../beta/operator-entry.mjs";
 import { createOwnerContext } from "../beta/owner-context.mjs";
 import { applicationPk } from "../beta/common.mjs";
-import { createSesSender } from "../beta/ses-sender.mjs";
+import { createSesSender, encodeDisplayName } from "../beta/ses-sender.mjs";
 import { renderInviteMail } from "../beta/mail-templates.mjs";
 
 const TABLE = "beta-ses-sender-test";
@@ -94,7 +94,7 @@ test("[SES] 승인 1건은 SendEmail을 정확히 1회 호출하고 발송 기�
   assert.equal(r.status, "sent");
   assert.equal(ses.calls.length, 1, "SendEmail은 한 번이다");
   assert.deepEqual(ses.calls[0].Destination.ToAddresses, [EMAIL], "수신자는 신청 이메일 하나다");
-  assert.equal(ses.calls[0].FromEmailAddress, `"${SENDER_OPTS.fromDisplayName}" <${SENDER_OPTS.fromAddress}>`, "발신 표시 이름과 주소는 설정값이다(변경: 이전 기대값은 주소만이었다)");
+  assert.equal(ses.calls[0].FromEmailAddress, `${encodeDisplayName(SENDER_OPTS.fromDisplayName)} <${SENDER_OPTS.fromAddress}>`, "발신 표시 이름은 RFC 2047로 인코딩하고 주소는 설정값이다");
   assert.equal(ses.calls[0].ConfigurationSetName, SENDER_OPTS.configurationSet, "구성 세트는 고정값이다");
   assert.deepEqual(ses.calls[0].EmailTags, [{ Name: "ses_notify", Value: "beta-invite" }], "태그에 주소·신청 ID가 없다");
   const rec = s.fake.dump().find((row) => String(row.item.pk).startsWith("BetaInviteSend#"));
@@ -102,13 +102,17 @@ test("[SES] 승인 1건은 SendEmail을 정확히 1회 호출하고 발송 기�
   assert.equal(rec.item.messageId, "ses-msg-1", "메시지 ID를 저장한다");
 });
 
-test("[SES] 발신 표시 이름(비ASCII)은 Simple 형식의 한 줄 값이고 주소는 고정 주소로 남는다", async () => {
+// FAIL→PASS(m02): 이전 코드는 비ASCII 표시 이름을 따옴표 안에 그대로 넣었다. 지금은 RFC 2047 encoded-word로 쓴다.
+test("[SES] 발신 표시 이름(비ASCII)은 RFC 2047 encoded-word로 인코딩되고 주소는 고정 주소로 남는다", async () => {
   const ses = stubSes();
   const s = setup({ ses });
   await approve(s);
   await s.sendFlow.sendApprovalInvite({ email: EMAIL });
   const from = ses.calls[0].FromEmailAddress;
-  assert.equal(from.includes("Ranikun Labs · Dev AI"), true, "설정한 표시 이름이 그대로 들어간다(Simple 형식은 SDK가 인코딩한다)");
+  const m = /^=\?UTF-8\?B\?([A-Za-z0-9+/=]+)\?= </.exec(from);
+  assert.ok(m, "표시 이름이 encoded-word 형식이다");
+  assert.equal(Buffer.from(m[1], "base64").toString("utf8"), SENDER_OPTS.fromDisplayName, "디코딩하면 설정한 표시 이름과 같다");
+  assert.equal(from.includes('"'), false, "encoded-word는 따옴표로 감싸지 않는다");
   assert.equal(/[\r\n]/.test(from), false, "발신 값에 줄바꿈이 없다(헤더 주입 방지)");
   assert.equal(from.endsWith(`<${SENDER_OPTS.fromAddress}>`), true, "주소는 고정 값이다(IAM ses:FromAddress 고정과 같은 주소)");
   assert.equal(ses.calls[0].ReplyToAddresses[0], "support@ranikunlabs.com", "Reply-To는 설정값이다");
