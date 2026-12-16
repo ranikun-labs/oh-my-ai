@@ -1,0 +1,160 @@
+// 로그인 핸드오프 2단계 (RPL-447 G1, 계약 platform-v2-auth-contract.md §10.2 G1 2단계, 발효본 4427d5c).
+// 1단계(handoff-store.consume, 조건부 UpdateItem ALL_NEW)가 성공한 뒤, 이 모듈이 TransactWriteItems 하나로 다음을 원자적으로 쓴다.
+//   - interaction(Interaction#uid, oauth-state 테이블): handoffConsumedAt 부재 조건과 쓰기, accountId 두 분기(부재면 고정, 있으면 정확 일치).
+//   - AuthTx(consent 테이블): 에폭이 시작 시점과 같을 때만 통과하고, 같은 쓰기에서 종료(closedAt)한다(c).
+//   - ClientEpoch: 시작 시점 에폭과 같을 때만 통과한다(세대 기준 a).
+//   - Consent#: 고정된 세대(AuthTx.boundVersion)가 있으면 같을 때만 통과한다. 없고 행이 없으면 새 consentVersion과 핸드오프 consentedAt으로 만든다(b).
+//     없고 행이 있으면 재동의로 보고 새 consentVersion과 에폭 +1을 같은 쓰기에서 적용한다(b, §10.2.c-4 세대 전환).
+// 세대 값은 OAuth 서버 기록에서만 읽는다. 핸드오프와 호출자가 준 값은 권위가 아니다.
+// 실패는 모두 같은 거부(Step2RejectedError)다. 어떤 행도 바뀌지 않는다(한 TransactWrite). 저장소 장애는 StorageUnavailableError(503)다.
+import { consentKey, authTxKey, clientEpochKey, newConsentVersion } from "./consent-store.mjs";
+import { pkFor, StorageUnavailableError } from "./dynamo-adapter.mjs";
+
+export class Step2RejectedError extends Error {
+  constructor() {
+    super("핸드오프 2단계를 완료할 수 없다");
+    this.name = "Step2RejectedError";
+  }
+}
+
+const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+
+/**
+ * @param {object} options
+ * @param {{send: Function}} options.client DynamoDB 문서 클라이언트(주입)
+ * @param {{GetCommand: Function, TransactWriteCommand: Function}} options.commands 명령 클래스(주입)
+ * @param {string} options.stateTable oauth-state 테이블(Interaction 행)
+ * @param {string} options.consentTable 동의 테이블(AuthTx, ClientEpoch, Consent#)
+ */
+export function createHandoffStep2({ client, commands, stateTable, consentTable }) {
+  if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
+  if (typeof stateTable !== "string" || stateTable === "" || typeof consentTable !== "string" || consentTable === "") throw new Error("테이블 이름이 없다");
+
+  async function read(table, pk) {
+    const out = await client.send(new commands.GetCommand({ TableName: table, Key: { pk }, ConsistentRead: true }));
+    return out?.Item;
+  }
+
+  return {
+    /**
+     * @param {object} p
+     * @param {string|undefined} p.cookieUid _interaction 쿠키의 uid(없으면 undefined)
+     * @param {string} p.interactionUid 핸드오프 레코드의 interactionUid
+     * @param {string} p.transactionId 인가 트랜잭션 식별자(서버 interaction의 cid)
+     * @param {string} p.accountId 핸드오프 레코드의 accountId(1단계 ALL_NEW)
+     * @param {string} p.clientId 핸드오프 레코드의 clientId
+     * @param {number} p.consentedAt 핸드오프 레코드의 consentedAt(Core 서버 시계 값, 그대로 저장)
+     * @param {number} p.now OAuth 서버 시계(epoch 초)
+     * @returns {Promise<{ok: true, accountId: string, consentVersion: string, renewed: boolean}>}
+     */
+    async commit({ cookieUid, interactionUid, transactionId, accountId, clientId, consentedAt, now }) {
+      // 쿠키 없음·uid 불일치: 저장소를 건드리지 않는다.
+      if (typeof cookieUid !== "string" || cookieUid === "" || cookieUid !== interactionUid) throw new Step2RejectedError();
+      if (typeof interactionUid !== "string" || interactionUid === "" || typeof accountId !== "string" || accountId === ""
+        || typeof clientId !== "string" || clientId === "" || !isNum(consentedAt) || !isNum(now)) throw new Step2RejectedError();
+
+      let tx;
+      let epoch;
+      let consent;
+      try {
+        tx = await read(consentTable, authTxKey(transactionId));
+        epoch = (await read(consentTable, clientEpochKey(clientId)))?.epoch;
+        consent = await read(consentTable, consentKey(accountId, clientId));
+      } catch (err) {
+        if (err instanceof Error && /식별자|키/.test(err.message)) throw new Step2RejectedError();
+        throw new StorageUnavailableError(err);
+      }
+      // AuthTx는 열려 있고 만료 전이어야 한다. 에폭이 시작 시점과 다르면 이 인가는 새 세대를 고정하지 않고 거부한다(세대 기준 a).
+      if (!tx || !isNum(tx.startedAt) || tx.closedAt !== undefined || !isNum(tx.expiresAt) || tx.expiresAt <= now || !isNum(tx.epochAtStart)) {
+        throw new Step2RejectedError();
+      }
+      const curEpoch = isNum(epoch) ? epoch : 0;
+      if (curEpoch !== tx.epochAtStart) throw new Step2RejectedError();
+
+      const epochCond = curEpoch === 0 ? "attribute_not_exists(#ep)" : "#ep = :e";
+      const epochNames = { "#ep": "epoch" };
+      const epochValues = curEpoch === 0 ? {} : { ":e": curEpoch };
+      const ops = [];
+      // (i)(ii) interaction: 부재면 고정, 있으면 정확 일치. 이미 소비됐으면 거부(경합 재소비).
+      ops.push({ Update: {
+        TableName: stateTable,
+        Key: { pk: pkFor("Interaction", interactionUid) },
+        UpdateExpression: "SET #hc = :now, #acc = :acct",
+        ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#hc) AND (attribute_not_exists(#acc) OR #acc = :acct)",
+        ExpressionAttributeNames: { "#pk": "pk", "#hc": "handoffConsumedAt", "#acc": "accountId" },
+        ExpressionAttributeValues: { ":now": now, ":acct": accountId },
+      } });
+      // 세대 기준 (a): 에폭 확인. 재동의에서는 에폭을 올리는 Update가 같은 조건을 검사하므로 중복으로 넣지 않는다
+      // (한 TransactWriteItems 안에서 같은 항목에 두 연산을 넣을 수 없다).
+      const epochCheck = { ConditionCheck: {
+        TableName: consentTable,
+        Key: { pk: clientEpochKey(clientId) },
+        ConditionExpression: epochCond,
+        ExpressionAttributeNames: epochNames,
+        ...(curEpoch === 0 ? {} : { ExpressionAttributeValues: epochValues }),
+      } };
+
+      let renewed = false;
+      let consentVersion;
+      if (isNum(tx.epochAtStart) && typeof tx.boundVersion === "string") {
+        // 계정 확정 경로: AuthTx가 세대 S를 이미 고정했다. Consent#의 세대가 S와 같을 때만 통과한다(세대 불일치 거부).
+        if (!consent || consent.consentVersion !== tx.boundVersion) throw new Step2RejectedError();
+        consentVersion = tx.boundVersion;
+        ops.push({ ConditionCheck: {
+          TableName: consentTable,
+          Key: { pk: consentKey(accountId, clientId) },
+          ConditionExpression: "#vt = :vt",
+          ExpressionAttributeNames: { "#vt": "consentVersion" },
+          ExpressionAttributeValues: { ":vt": tx.boundVersion },
+        } });
+      } else if (!consent) {
+        // (b) 행 부재: 새 128비트 세대와 핸드오프 consentedAt으로 만든다. 행이 생겼으면 아래 조건이 실패한다.
+        consentVersion = newConsentVersion();
+        ops.push({ Put: {
+          TableName: consentTable,
+          Item: { pk: consentKey(accountId, clientId), accountId, clientId, consentedAt, consentVersion },
+          ConditionExpression: "attribute_not_exists(#pk)",
+          ExpressionAttributeNames: { "#pk": "pk" },
+        } });
+      } else {
+        // (b) 재동의: 기존 행이 있다. 새 세대와 에폭 +1을 같은 쓰기에서 적용한다(세대 전환 불변식).
+        renewed = true;
+        consentVersion = newConsentVersion();
+        ops.push({ Update: {
+          TableName: consentTable,
+          Key: { pk: consentKey(accountId, clientId) },
+          UpdateExpression: "SET #vt = :nv, #ca = :ca",
+          ConditionExpression: "#vt = :ov",
+          ExpressionAttributeNames: { "#vt": "consentVersion", "#ca": "consentedAt" },
+          ExpressionAttributeValues: { ":nv": consentVersion, ":ca": consentedAt, ":ov": consent.consentVersion },
+        } });
+        ops.push({ Update: {
+          TableName: consentTable,
+          Key: { pk: clientEpochKey(clientId) },
+          UpdateExpression: "SET #ep = :next",
+          ConditionExpression: epochCond,
+          ExpressionAttributeNames: epochNames,
+          ExpressionAttributeValues: { ":next": curEpoch + 1, ...epochValues },
+        } });
+      }
+      if (!renewed) ops.push(epochCheck);
+      // (c) AuthTx 종료. 이 쓰기가 성공해야 AS 세션을 만들 수 있다. 실패하면 새 /authorize로만 복구한다.
+      ops.push({ Update: {
+        TableName: consentTable,
+        Key: { pk: authTxKey(transactionId) },
+        UpdateExpression: "SET #cl = :now",
+        ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#cl) AND #ex > :now",
+        ExpressionAttributeNames: { "#pk": "pk", "#cl": "closedAt", "#ex": "expiresAt" },
+        ExpressionAttributeValues: { ":now": now },
+      } });
+
+      try {
+        await client.send(new commands.TransactWriteCommand({ TransactItems: ops }));
+      } catch (err) {
+        if (err?.name === "TransactionCanceledException" || err?.name === "ConditionalCheckFailedException") throw new Step2RejectedError();
+        throw new StorageUnavailableError(err);
+      }
+      return { ok: true, accountId, consentVersion, renewed };
+    },
+  };
+}
