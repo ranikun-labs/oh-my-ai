@@ -192,6 +192,39 @@ test("[Identity 완료 복구] 세대 A가 가입 티켓을 받은 뒤 완료 �
   assert.notEqual(after.applicationId, a.applicationId, "세대 A는 삭제되었다");
 });
 
+test("[롤백] 세대 A가 가입 티켓을 기록한 뒤 롤백 쓰기 직전에 A가 삭제되고 B가 승인되면 B 레코드를 되돌리지 않는다", async () => {
+  let s;
+  let stateReads = 0;
+  const identityPort = {
+    // 첫 확인은 not_started(재발급 경로 진입), 티켓 기록 뒤 두 번째 확인이 실패하면 operator는 방금 기록한 티켓을 롤백한다.
+    async getSignupState() {
+      stateReads += 1;
+      if (stateReads === 1) return "not_started";
+      throw new Error("identity unavailable");
+    },
+    async findAccountByApplicationId() { return null; },
+  };
+  s = setup({ identityPort });
+  const a = await s.apps.submitApplication({ email: EMAIL, name: "세대 A" });
+  await s.apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-gen-rollback" });
+  const issued = await s.inviteStore.issueInvite({ email: EMAIL });
+  const consumed = await s.inviteStore.consumeInvite({ token: issued.token });
+  assert.equal(consumed.ok, true, "전제: 세대 A가 가입 티켓을 기록했다");
+  let b;
+  // 롤백 쓰기(옛 해시 복원 Update)만 골라 그 직전에 세대를 바꾼다.
+  const isRollbackWrite = (cmd) => isAppWrite(cmd) && cmd instanceof commands.UpdateCommand && String(cmd.input.UpdateExpression).includes(":oldHash");
+  const race = await raceOnWrite(s, isRollbackWrite, async () => { b = await replaceWithB(s, a.applicationId); });
+  const r = await s.operator.recoverSignupTicket(OWNER, { email: EMAIL }).then((x) => x, (e) => ({ threw: e.name }));
+  race.restore();
+  assert.equal(race.fired(), true, "롤백 쓰기 직전에 세대 교체를 실제로 일으켰다");
+  assert.notEqual(r.ok, true, "세대 A의 복구는 성공으로 보고하지 않는다");
+  const after = appRecord(s);
+  assert.equal(after.applicationId, s.bId, "B가 남아 있다");
+  assert.equal(after.signupTicketHash, undefined, "A의 롤백이 B 레코드에 티켓 해시를 쓰지 않는다");
+  assert.notEqual(after.signupState, "signed_up", "B를 가입 완료로 바꾸지 않는다");
+  // 주의: 롤백은 재기록된 티켓 행을 지우지 않는다(옛 구현과 같음). 그 행은 A 토큰 해시로만 식별되며 B의 상태를 바꾸지 않는다.
+});
+
 test("[m01] 취소 사유가 섞여도 조건 실패가 있으면 쓰지 않은 것으로 판정하고 재시도하지 않는다", async () => {
   assert.equal(classifyCancellation([{ Code: "TransactionConflict" }, { Code: "ConditionalCheckFailed" }]), "condition");
   assert.equal(classifyCancellation([{ Code: "None" }, { Code: "TransactionConflict" }]), "conflict");
