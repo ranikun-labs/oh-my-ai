@@ -214,6 +214,36 @@ function isAppWrite(cmd, email) {
 
 const linkedLeft = (s, email) => s.fake.dump().filter((row) => row.table === TABLE && row.item.applicationPk === applicationPk(email));
 
+test("옛 신청 A를 읽은 최초 발급이 A 삭제·B 승인 뒤 실행돼도 B에 발급되지 않는다(D475 MAJOR-1 잔여)", async () => {
+  const s = setup();
+  const a = await s.apps.submitApplication({ email: EMAIL, name: "신청 A" });
+  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-stale-a" }, s.ctx());
+  const origSend = s.client.send;
+  let raced = false;
+  let del;
+  let b;
+  // 발급이 A를 읽은 뒤(조건부 트랜잭션 직전) A를 지우고, 같은 이메일로 B를 만들어 승인한다. 그다음 A의 발급 트랜잭션이 실행된다.
+  s.client.send = async (cmd) => {
+    if (!raced && isAppWrite(cmd, EMAIL)) {
+      raced = true;
+      del = await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId: a.applicationId }, s.ctx("req-del-a"));
+      b = await s.apps.submitApplication({ email: EMAIL, name: "신청 B" });
+      await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-stale-b" }, s.ctx("req-approve-b"));
+    }
+    return origSend(cmd);
+  };
+  const issued = await s.invites.issueInvite({ email: EMAIL });
+  s.client.send = origSend;
+  assert.equal(raced, true, "경쟁 지점을 실제로 밟았다");
+  assert.deepEqual(del, { ok: true, deleted: true });
+  assert.notEqual(b.applicationId, a.applicationId, "B는 A와 다른 신청이다");
+  assert.equal(issued.ok, false, "옛 신청(A)의 발급은 성공으로 반환되지 않는다");
+  const recB = s.fake.rawGet(TABLE, { pk: applicationPk(EMAIL) });
+  assert.equal(recB.applicationId, b.applicationId, "B가 그대로 남는다");
+  assert.equal(recB.currentTokenHash, undefined, "B에는 발급 토큰이 적용되지 않는다");
+  assert.deepEqual(linkedLeft(s, EMAIL), [], "B를 가리키는 연결 항목이 생기지 않는다");
+});
+
 test("최초 발급 쓰기 직전에 삭제가 끼면 발급 조회 항목이 남지 않고 발급은 실패한다(D475 MAJOR-1)", async () => {
   const s = setup();
   const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });

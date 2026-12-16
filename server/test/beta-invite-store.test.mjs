@@ -1,6 +1,7 @@
 // 베타 초대 저장소 테스트 (RPL-464). fake DynamoDB(RPL-448 fake-dynamo) 사용. AWS를 호출하지 않는다.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { createFakeDynamo, commands } from "./oauth/fake-dynamo.mjs";
 import { installNumericConditions } from "./beta-numeric-conditions.test.mjs";
 import { createApplicationStore } from "../beta/application-store.mjs";
@@ -217,25 +218,29 @@ test("소비 UpdateItem 조건에 만료 판정이 있고, 기준 시각 :at은 
 });
 
 test("소비 판정이 만료로 실패하면 가입 티켓 조회 항목을 쓰지 않는다(쓰기 전에 거절, D475-M01)", async () => {
-  const { fake, invites, ready, setTime } = setup();
+  const { fake, invites, ready, setTime, now } = setup();
   await ready;
   const issued = await invites.issueInvite({ email: EMAIL });
-  // 조회(resolveToken)는 통과시킨 뒤 시계를 만료 시각으로 옮긴다. 그래야 소비 안의 만료 판정(기준 시각 재읽기 분기)을 탄다.
-  const origSend = fake.client.send;
+  // 소비 안의 순서: resolveToken(통과) → 티켓 토큰 생성(randomBytes) → 소비 직전 시각 읽기(at) → 만료 판정.
+  // 티켓 토큰 생성 때 시계를 만료 시각으로 옮기면, resolveToken은 이미 통과했고 소비의 at 판정(invite-store.mjs 소비 만료 검사)만 실패한다.
   let moved = false;
-  fake.client.send = async (cmd) => {
-    const out = await origSend(cmd);
-    if (!moved && cmd instanceof commands.GetCommand && String(cmd.input.Key?.pk).startsWith("BetaApplication#")) {
-      moved = true;
-      setTime(issued.expiresAt);
-    }
-    return out;
-  };
-  const r = await invites.consumeInvite({ token: issued.token });
-  fake.client.send = origSend;
-  assert.equal(moved, true, "조회 직후에 시계를 옮겼다");
+  const consumer = createInviteStore({
+    client: fake.client,
+    commands,
+    tableName: TABLE,
+    now,
+    randomBytes: (n) => {
+      if (!moved) {
+        moved = true;
+        setTime(issued.expiresAt);
+      }
+      return crypto.randomBytes(n);
+    },
+  });
+  const r = await consumer.consumeInvite({ token: issued.token });
+  assert.equal(moved, true, "티켓 토큰 생성(소비 중)에서 시계를 옮겼다");
   assert.equal(r.ok, false);
-  assert.equal(r.reason, "expired");
+  assert.equal(r.reason, "expired", "소비의 at 판정에서 만료로 거절한다");
   assert.equal(fake.dump().some((row) => row.item.pk.startsWith("BetaSignupTicket#")), false, "가입 티켓 조회 항목이 생기지 않는다");
   const app = fake.dump().find((row) => row.item.pk.startsWith("BetaApplication#")).item;
   assert.equal(app.signupTicketHash, undefined, "신청에는 가입 티켓이 연결되지 않는다");
