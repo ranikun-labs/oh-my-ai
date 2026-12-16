@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 // RPL-534: PR diff에서 테스트를 숨기는 변경을 찾는다.
 //  - 테스트 파일 삭제, 실행 대상 밖으로 이름 변경(rename), 테스트 케이스(test/it/describe) 줄 수 감소
-//  - skip/only/todo 추가 (describe.skip·it.only 형태와 node:test 옵션 객체 { skip, todo, only } 모두)
+//  - skip/only/todo 추가: test.skip·it.only 형태와 node:test 옵션 객체({ skip, only, todo })
 //  - 기대값(assert/expect 줄)만 바뀌고 다른 코드는 없는 변경(휴리스틱)
-// 주석 줄만 바뀐 변경은 검사 대상에서 뺀다.
+// 검사는 파일별로 추가·제거된 줄을 한 텍스트로 이어 붙인 뒤 한다. 줄 단위 검사는 옵션 이름과 값이
+// 다른 줄에 있는 경우를 놓치므로 쓰지 않는다. 주석은 상태를 따라 보수적으로 지운다(AST는 쓰지 않는다).
+//  - 한 줄 주석(//)은 줄 끝까지, 블록 주석(/* */)은 닫는 */까지 지운다. 같은 줄의 나머지 코드는 남긴다.
+//  - 문자열(' " `) 안의 // 와 /* 는 주석이 아니다. 판단이 애매하면 코드를 남긴다(오탐은 허용, 미탐은 불허).
 // 위반이 있어도 PR 커밋 본문에 "테스트 계약 변경 근거: <사유>" 줄이 있으면 통과한다.
-// 근거 줄은 같은 줄에 사유가 있어야 인정한다(뒤따르는 trailer 줄로는 면제되지 않는다).
-// 근거 줄은 PR 작성자가 직접 쓰므로 실수 방지 장치이지 보안 경계가 아니다.
+// 근거 줄은 같은 줄에 사유가 있어야 인정한다. 근거 줄은 PR 작성자가 직접 쓰므로
+// 실수 방지 장치이지 보안 경계가 아니다.
 //
 // 사용법: node scripts/ci/check-test-contract-changes.mjs --base <sha> --head <sha>
 import { spawnSync } from 'node:child_process';
@@ -19,19 +22,57 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const TEST_PATH = /^scripts\/test-.+\.(mjs|cjs|sh)$|\.(test|spec)\.[cm]?[jt]sx?$/;
 // [ \t]*: 줄바꿈을 넘지 않는다. 빈 근거 줄 뒤의 trailer가 면제 사유가 되지 않게 한다.
 export const JUSTIFICATION = /^테스트 계약 변경 근거:[ \t]*\S/m;
-const SKIP_OR_ONLY = /\b(?:describe|it|test|suite)\.(?:skip|only)\s*\(|\b(?:xit|xtest|xdescribe)\s*\(|\bt\.skip\s*\(/;
-// node:test 옵션 객체: { skip: true }, { skip: 'reason' }, { todo: ... }, { only: true }. 값이 false면 통과.
-const SKIP_OPTION = /\b(?:skip|todo|only)\s*:\s*(?!false\b)\S/;
-const CASE_START = /\b(?:test|it|describe)\s*\(/;
+// 공백·줄바꿈을 허용해 여러 줄에 걸친 호출도 잡는다. test.skip, test\n.only 등.
+const SKIP_OR_ONLY_CALL = /\b(?:describe|it|test|suite)\s*\.\s*(?:skip|only)\s*\(|\b(?:xit|xtest|xdescribe)\s*\(|\bt\s*\.\s*skip\s*\(/;
+// 옵션 객체: { skip: true }, { skip: 'reason' }, { only: true }, { todo: ... }. 값이 false면 통과.
+// 값이 다른 줄에 있어도(skip:\n true) 잡는다. 단축 표기 { skip }, { only }도 잡는다.
+const SKIP_OPTION = /\b(?:skip|only|todo)\s*:\s*(?!false\b)\S|\{\s*(?:skip|only|todo)\s*[,}]/;
+const CASE_START = /\b(?:test|it|describe)\s*\(/g;
 const ASSERT_LIKE = /\b(?:assert|expect|equal|deepEqual|strictEqual|deepStrictEqual|match|ok)\b|===|!==|\.toBe\(|\.toEqual\(/;
 
 function isBlank(line) {
   return line.trim().length === 0;
 }
 
-// 주석 줄(한 줄 주석, 블록 주석 시작·내부 줄)은 검사 대상이 아니다.
-function isCodeLine(line) {
-  return !isBlank(line) && !/^\s*(?:\/\/|\/\*|\*)/.test(line);
+// 주석을 지운다. 문자열 상태를 따라가며, 판단이 애매하면 코드를 남긴다.
+// 작은따옴표·큰따옴표 문자열은 줄바꿈에서 끝난다고 본다. 그래서 잘못 열린 문자열이 뒤 줄을 삼키지 않는다.
+export function stripComments(text) {
+  let out = '';
+  let i = 0;
+  let quote = null;
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < text.length) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === quote || (ch === '\n' && quote !== '`')) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < text.length && text[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const end = text.indexOf('*/', i + 2);
+      if (end === -1) break;
+      i = end + 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') quote = ch;
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function countMatches(text, pattern) {
+  return (text.match(pattern) || []).length;
 }
 
 // files: [{ path, oldPath, status: 'added'|'deleted'|'modified'|'renamed', removed: string[], added: string[] }]
@@ -54,14 +95,17 @@ export function analyzeTestContractChanges(files, commitMessages = []) {
       violations.push({ path: file.path, code: 'TEST_FILE_DELETED', detail: '테스트 파일 삭제' });
       continue;
     }
-    const removedCode = file.removed.filter(isCodeLine);
-    const addedCode = file.added.filter(isCodeLine);
-    const addedSkip = addedCode.filter(line => SKIP_OR_ONLY.test(line) || SKIP_OPTION.test(line));
-    if (addedSkip.length > 0) {
-      violations.push({ path: file.path, code: 'SKIP_OR_ONLY_ADDED', detail: `skip/only/todo 추가 ${addedSkip.length}줄` });
+    // 파일 단위로 이어 붙인 뒤 주석을 지운다. 블록 주석이 줄 경계를 넘어도 상태가 이어진다.
+    const addedText = stripComments(file.added.join('\n'));
+    const removedText = stripComments(file.removed.join('\n'));
+    const addedLines = addedText.split('\n').filter(line => !isBlank(line));
+    const removedLines = removedText.split('\n').filter(line => !isBlank(line));
+
+    if (SKIP_OR_ONLY_CALL.test(addedText) || SKIP_OPTION.test(addedText)) {
+      violations.push({ path: file.path, code: 'SKIP_OR_ONLY_ADDED', detail: 'skip/only/todo 추가' });
     }
-    const removedCases = removedCode.filter(line => CASE_START.test(line)).length;
-    const addedCases = addedCode.filter(line => CASE_START.test(line)).length;
+    const removedCases = countMatches(removedText, CASE_START);
+    const addedCases = countMatches(addedText, CASE_START);
     if (removedCases > addedCases) {
       violations.push({
         path: file.path,
@@ -69,9 +113,9 @@ export function analyzeTestContractChanges(files, commitMessages = []) {
         detail: `테스트 케이스 시작 줄 ${removedCases - addedCases}개 감소`,
       });
     }
-    if (removedCode.length > 0
-        && removedCode.every(line => ASSERT_LIKE.test(line))
-        && addedCode.every(line => ASSERT_LIKE.test(line))) {
+    if (removedLines.length > 0
+        && removedLines.every(line => ASSERT_LIKE.test(line))
+        && addedLines.every(line => ASSERT_LIKE.test(line))) {
       violations.push({ path: file.path, code: 'EXPECTATION_ONLY_CHANGE', detail: '기대값 줄만 변경' });
     }
   }
