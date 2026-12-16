@@ -45,6 +45,8 @@ function setup() {
 }
 
 const dumpText = (fake) => JSON.stringify(fake.dump());
+// 결정 요청은 신청 ID를 함께 보낸다(D475-R8-M01). 저장된 신청의 ID를 읽는다.
+const appId = (s) => s.fake.dump().find((r) => r.item.pk.startsWith("BetaApplication#")).item.applicationId;
 
 test("허용되지 않은 동작은 쓰기 없이 거부한다", async () => {
   const s = setup();
@@ -59,7 +61,7 @@ test("payload의 isOwner·role·accountId는 인증 근거로 쓰지 않는다(�
   const s = setup();
   await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
   // 플래그가 false여도, 같은 동작이 같은 결과를 낸다. 인증은 IAM 도달 자체다.
-  const r = await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-entry", isOwner: false, role: "viewer", accountId: "acct-x" }, s.ctx());
+  const r = await s.entry.handle({ action: "approve", email: EMAIL, applicationId: appId(s), decisionRef: "RPL-464-entry", isOwner: false, role: "viewer", accountId: "acct-x" }, s.ctx());
   assert.equal(r.ok, true);
   assert.equal(r.status, "approved");
 });
@@ -67,9 +69,9 @@ test("payload의 isOwner·role·accountId는 인증 근거로 쓰지 않는다(�
 test("승인은 같은 결정이 다시 와도 멱등이고, 반대 결정은 already_decided로 거부한다", async () => {
   const s = setup();
   await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
-  const first = await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-entry" }, s.ctx());
-  const again = await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-entry" }, s.ctx());
-  const flip = await s.entry.handle({ action: "reject", email: EMAIL, decisionRef: "RPL-464-entry" }, s.ctx());
+  const first = await s.entry.handle({ action: "approve", email: EMAIL, applicationId: appId(s), decisionRef: "RPL-464-entry" }, s.ctx());
+  const again = await s.entry.handle({ action: "approve", email: EMAIL, applicationId: appId(s), decisionRef: "RPL-464-entry" }, s.ctx());
+  const flip = await s.entry.handle({ action: "reject", email: EMAIL, applicationId: appId(s), decisionRef: "RPL-464-entry" }, s.ctx());
   assert.equal(first.changed, true);
   assert.equal(again.ok, true);
   assert.equal(again.changed, false);
@@ -81,8 +83,8 @@ test("승인은 같은 결정이 다시 와도 멱등이고, 반대 결정은 al
 test("같은 결정 상태라도 결정 근거가 다르면 멱등 성공이 아니라 already_decided로 거부한다", async () => {
   const s = setup();
   await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
-  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-ref-A" }, s.ctx());
-  const other = await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-ref-B" }, s.ctx());
+  await s.entry.handle({ action: "approve", email: EMAIL, applicationId: appId(s), decisionRef: "RPL-464-ref-A" }, s.ctx());
+  const other = await s.entry.handle({ action: "approve", email: EMAIL, applicationId: appId(s), decisionRef: "RPL-464-ref-B" }, s.ctx());
   assert.equal(other.ok, false);
   assert.equal(other.reason, "already_decided");
   assert.equal(other.status, "approved");
@@ -91,7 +93,7 @@ test("같은 결정 상태라도 결정 근거가 다르면 멱등 성공이 아
 test("연결 항목이 다른 신청 것이면 아무것도 지우지 않는다(조건부 트랜잭션 전체 취소)", async () => {
   const s = setup();
   await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
-  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-link" }, s.ctx());
+  await s.entry.handle({ action: "approve", email: EMAIL, applicationId: appId(s), decisionRef: "RPL-464-link" }, s.ctx());
   const issued = await s.invites.issueInvite({ email: EMAIL });
   const { applicationId } = s.fake.rawGet(TABLE, { pk: applicationPk(EMAIL) });
   // 연결 항목을 다른 신청 포인터로 바꿔 둔다(손상 상황 가정).
@@ -104,14 +106,14 @@ test("연결 항목이 다른 신청 것이면 아무것도 지우지 않는다(
 
 test("없는 신청에 대한 승인·거절은 not_found이고 쓰지 않는다", async () => {
   const s = setup();
-  const r = await s.entry.handle({ action: "approve", email: "nobody@example.com", decisionRef: "RPL-464-x" }, s.ctx());
+  const r = await s.entry.handle({ action: "approve", email: "nobody@example.com", applicationId: "no-such-id", decisionRef: "RPL-464-x" }, s.ctx());
   assert.deepEqual(r, { ok: false, reason: "not_found" });
 });
 
 test("결정 근거(decisionRef)가 없으면 invalid_input으로 거부한다", async () => {
   const s = setup();
   await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
-  const r = await s.entry.handle({ action: "approve", email: EMAIL }, s.ctx());
+  const r = await s.entry.handle({ action: "approve", email: EMAIL, applicationId: appId(s) }, s.ctx());
   assert.equal(r.ok, false);
   assert.equal(r.reason, "invalid_input");
 });
@@ -133,7 +135,7 @@ test("목록은 상태로 거르고 개인정보(이메일·이름)를 싣지 �
 test("재발급은 이전 토큰을 무효로 하고, 새 토큰은 응답으로만 나간다", async () => {
   const s = setup();
   await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
-  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-re" }, s.ctx());
+  await s.entry.handle({ action: "approve", email: EMAIL, applicationId: appId(s), decisionRef: "RPL-464-re" }, s.ctx());
   const issued = await s.invites.issueInvite({ email: EMAIL });
   const r = await s.entry.handle({ action: "reissue", email: EMAIL }, s.ctx("req-re"));
   assert.equal(r.ok, true);
@@ -150,7 +152,7 @@ test("재발급은 이전 토큰을 무효로 하고, 새 토큰은 응답으로
 test("삭제 요청은 신청과 연결 항목을 지우고, 다시 요청하면 not_found로 멱등이다", async () => {
   const s = setup();
   const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
-  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-del" }, s.ctx());
+  await s.entry.handle({ action: "approve", email: EMAIL, applicationId: appId(s), decisionRef: "RPL-464-del" }, s.ctx());
   await s.invites.issueInvite({ email: EMAIL });
   const first = await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId }, s.ctx());
   assert.deepEqual(first, { ok: true, deleted: true });
@@ -217,7 +219,7 @@ const linkedLeft = (s, email) => s.fake.dump().filter((row) => row.table === TAB
 test("옛 신청 A를 읽은 최초 발급이 A 삭제·B 승인 뒤 실행돼도 B에 발급되지 않는다(D475 MAJOR-1 잔여)", async () => {
   const s = setup();
   const a = await s.apps.submitApplication({ email: EMAIL, name: "신청 A" });
-  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-stale-a" }, s.ctx());
+  await s.entry.handle({ action: "approve", email: EMAIL, applicationId: appId(s), decisionRef: "RPL-464-stale-a" }, s.ctx());
   const origSend = s.client.send;
   let raced = false;
   let del;
@@ -228,7 +230,7 @@ test("옛 신청 A를 읽은 최초 발급이 A 삭제·B 승인 뒤 실행돼�
       raced = true;
       del = await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId: a.applicationId }, s.ctx("req-del-a"));
       b = await s.apps.submitApplication({ email: EMAIL, name: "신청 B" });
-      await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-stale-b" }, s.ctx("req-approve-b"));
+      await s.entry.handle({ action: "approve", email: EMAIL, applicationId: appId(s), decisionRef: "RPL-464-stale-b" }, s.ctx("req-approve-b"));
     }
     return origSend(cmd);
   };
@@ -247,7 +249,7 @@ test("옛 신청 A를 읽은 최초 발급이 A 삭제·B 승인 뒤 실행돼�
 test("최초 발급 쓰기 직전에 삭제가 끼면 발급 조회 항목이 남지 않고 발급은 실패한다(D475 MAJOR-1)", async () => {
   const s = setup();
   const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
-  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-first-issue" }, s.ctx());
+  await s.entry.handle({ action: "approve", email: EMAIL, applicationId: appId(s), decisionRef: "RPL-464-first-issue" }, s.ctx());
   const origSend = s.client.send;
   let raced = false;
   let del;
@@ -269,7 +271,7 @@ test("최초 발급 쓰기 직전에 삭제가 끼면 발급 조회 항목이 �
 test("재발급 쓰기 직전에 삭제가 끼어도 새 토큰 연결 항목이 고아로 남지 않는다(D475-M01)", async () => {
   const s = setup();
   const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
-  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-reissue-order" }, s.ctx());
+  await s.entry.handle({ action: "approve", email: EMAIL, applicationId: appId(s), decisionRef: "RPL-464-reissue-order" }, s.ctx());
   await s.invites.issueInvite({ email: EMAIL });
   const origSend = s.client.send;
   let raced = false;
@@ -292,7 +294,7 @@ test("재발급 쓰기 직전에 삭제가 끼어도 새 토큰 연결 항목이
 test("가입 티켓 소비 직전에 삭제가 끼어도 티켓 연결 항목이 고아로 남지 않는다(D475-M01)", async () => {
   const s = setup();
   const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
-  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-consume-order" }, s.ctx());
+  await s.entry.handle({ action: "approve", email: EMAIL, applicationId: appId(s), decisionRef: "RPL-464-consume-order" }, s.ctx());
   const issued = await s.invites.issueInvite({ email: EMAIL });
   const origSend = s.client.send;
   let raced = false;
@@ -315,7 +317,7 @@ test("가입 티켓 소비 직전에 삭제가 끼어도 티켓 연결 항목이
 test("삭제 트랜잭션에 일시적 TransactionConflict가 나도 같은 입력으로 재시도해 삭제한다", async () => {
   const s = setup();
   const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
-  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-transient" }, s.ctx());
+  await s.entry.handle({ action: "approve", email: EMAIL, applicationId: appId(s), decisionRef: "RPL-464-transient" }, s.ctx());
   await s.invites.issueInvite({ email: EMAIL });
   s.fake.client.txConflictNext = 1;
   const r = await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId }, s.ctx());
@@ -326,7 +328,7 @@ test("삭제 트랜잭션에 일시적 TransactionConflict가 나도 같은 입�
 test("감사 로그는 삭제 성공(ok)과 미적용(not_applied)을 구분하고 사유를 남긴다", async () => {
   const s = setup();
   const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
-  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-audit" }, s.ctx());
+  await s.entry.handle({ action: "approve", email: EMAIL, applicationId: appId(s), decisionRef: "RPL-464-audit" }, s.ctx());
   await s.entry.handle({ action: "delete-request", email: EMAIL, applicationId }, s.ctx("req-ok"));
   const okLine = JSON.parse(s.logs.at(-1));
   assert.equal(okLine.outcome, "ok");
@@ -341,7 +343,7 @@ test("감사 로그는 삭제 성공(ok)과 미적용(not_applied)을 구분하�
 test("삭제 직전에 같은 신청이 재발급돼도(신청 ID 동일) 옛 토큰·새 토큰 연결 항목을 모두 지우고 남기지 않는다", async () => {
   const s = setup();
   const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
-  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-reissue-race" }, s.ctx());
+  await s.entry.handle({ action: "approve", email: EMAIL, applicationId: appId(s), decisionRef: "RPL-464-reissue-race" }, s.ctx());
   const first = await s.invites.issueInvite({ email: EMAIL });
   const oldLookup = tokenLookupPk(hashInviteToken(first.token));
   // 삭제가 신청을 읽은 뒤(트랜잭션 직전) 재발급이 토큰 해시를 H1에서 H2로 바꾼다. 신청 ID는 그대로다.
@@ -370,7 +372,7 @@ test("삭제 직전에 같은 신청이 재발급돼도(신청 ID 동일) 옛 �
 test("삭제 조건이 계속 어긋나면 재시도 상한 뒤 conflict로 알리고 아무것도 지우지 않는다", async () => {
   const s = setup();
   const { applicationId } = await s.apps.submitApplication({ email: EMAIL, name: "엔트리" });
-  await s.entry.handle({ action: "approve", email: EMAIL, decisionRef: "RPL-464-conflict" }, s.ctx());
+  await s.entry.handle({ action: "approve", email: EMAIL, applicationId: appId(s), decisionRef: "RPL-464-conflict" }, s.ctx());
   await s.invites.issueInvite({ email: EMAIL });
   // 트랜잭션을 보낼 때마다 재발급해 조건을 매번 어긋나게 한다.
   const origSend = s.client.send;

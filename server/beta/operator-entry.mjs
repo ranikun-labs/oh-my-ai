@@ -147,8 +147,13 @@ export function createOperatorEntry({ client, commands, tableName, identityPort,
       case "approve":
       case "reject": {
         const decision = action === "approve" ? APPLICATION_STATUS.APPROVED : APPLICATION_STATUS.REJECTED;
-        const r = await apps.decideApplication({ owner, email: event.email, decision, decisionRef: event.decisionRef });
+        // 신청 ID 결합(D475-R8-M01): 옛 신청 ID로 온 승인·거절이 같은 이메일의 새 신청을 결정하지 못하게 한다. 신청 ID는 필수다.
+        if (typeof event.applicationId !== "string" || event.applicationId === "") return { ok: false, reason: "application_id_required" };
+        const r = await apps.decideApplication({
+          owner, email: event.email, decision, decisionRef: event.decisionRef, applicationId: event.applicationId,
+        });
         if (r.reason === "not_found") return { ok: false, reason: "not_found" };
+        if (r.reason === "mismatch") return { ok: false, reason: "mismatch" };
         if (r.changed) return { ok: true, changed: true, status: r.status };
         // 상태가 다르거나, 상태는 같아도 결정 근거가 다르면 충돌이다(멱등 성공이 아니다). sameDecision은 근거까지 같을 때만 true다.
         if (r.status !== decision || r.sameDecision !== true) return { ok: false, reason: "already_decided", status: r.status };
