@@ -7,7 +7,7 @@
 OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 꺼짐 상태로 배포할 수 있는 경로를 추가했다.
 
 - 스크립트: `server/deploy/oauth-lambda-deploy.sh`. `--enable` 또는 `OAUTH_LAMBDA_ENABLE=1`이 있을 때만 동작한다. 없으면 AWS를 한 번도 부르지 않고 0으로 끝난다.
-- 함수 이름 기본값: `ranikun-remote-harness-pilot-oauth`. 핸들러: `server/oauth/lambda-handler.handler`.
+- 함수 이름 기본값: `dev-platform-oauth`. 핸들러: `server/oauth/lambda-handler.handler`.
 - MCP 배포(`server/deploy/lambda-pilot.sh`)와 그 CI workflow는 바꾸지 않았다. OAuth 경로는 CI에 연결되어 있지 않다.
 
 ### 공개 URL은 만들지 않는다 (의도)
@@ -222,7 +222,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 주의:
 - 배포 역할에 IAM 쓰기 권한은 넣지 않는다. 실행 역할은 Owner가 미리 만든다 (스크립트가 역할을 만들지 않는다).
-- 실행 역할 `ranikun-remote-harness-pilot-oauth-<리전>-exec`의 DynamoDB·로그 정책(§3)도 Owner가 미리 적용해야 한다. 이 스크립트는 역할 정책을 쓰지 않는다.
+- 실행 역할 `dev-platform-oauth-<리전>-exec`의 DynamoDB·로그 정책(§3)도 Owner가 미리 적용해야 한다. 이 스크립트는 역할 정책을 쓰지 않는다.
 - `LogGroupDescribe` 문장의 리소스 형태는 **UNKNOWN**이다 (기존 문서와 같은 한계).
 
 ## 5. 환경변수 (이름만)
