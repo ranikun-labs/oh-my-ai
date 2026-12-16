@@ -76,26 +76,29 @@ const REPORT_INTENT = /보고/;
 const COMPLETED_DEV_RESULT = /개발\s*결과/;
 
 /**
- * 명시 명령 이름 변형: 절차 ID(dev_main_flow)와 스킬 이름(dev-main-flow)을 같게 취급한다.
- * /이름, $이름 형태는 항상 포함한다. 구분자(- 또는 _)가 있는 평문 이름만 평문으로도 넣는다(f1 같은 짧은 이름은 일반 단어와 겹친다).
- * 대소문자와 구분자를 정규화해 같은 목록으로 본다.
+ * 명령 이름 비교용 정규화: 대소문자·공백·구분자(-, _)를 모두 없앤다.
+ * 절차 ID(dev_main_flow)·스킬 이름(dev-main-flow)·입력의 혼합 표기(dev-main_flow)가 모두 같은 값이 된다.
  */
-function commandNameVariants(value) {
-  const base = String(value).toLowerCase().trim();
-  if (base === "") return [];
-  const separators = new Set([base, base.replace(/_/g, "-"), base.replace(/-/g, "_")]);
-  const names = [];
-  for (const form of separators) {
-    names.push(`/${form}`, `$${form}`);
-    if (/[-_]/.test(form)) names.push(form);
-  }
-  return names;
+function squashCommandText(value) {
+  return String(value).toLowerCase().replace(/[\s_-]/g, "");
 }
 
-/** M-01 R2: 부정 판정에 쓰는 명시 명령 이름. route.skill과 절차 ID를 모두 포함한다. */
-function explicitCommandNames(id, route) {
-  return [id, route.skill].filter(Boolean).flatMap(commandNameVariants);
+/** 절차의 명령 이름 토큰(절차 ID, 스킬 이름). 짧은 이름(f1)도 포함한다. */
+function commandTokens(id, route) {
+  return [id, route.skill].filter(Boolean).map(squashCommandText).filter(token => token.length >= 2);
 }
+
+/**
+ * M-01 R3: 부정 절(text)에 절차의 명령 이름이 어떤 표기로든 있으면 true.
+ * 금지 문맥(하지 마, 쓰지 말고 등)에서만 쓴다. 짧은 이름은 부정 절 안에서만 식별된다.
+ */
+function negatedCommandMention(negText, id, route) {
+  const squashed = squashCommandText(negText);
+  return commandTokens(id, route).some(token => squashed.includes(token));
+}
+
+// RPL-113 m-01 R3: 명시적 개발 행위("개발해줘", "개발하고")가 있으면 보고 절이 있어도 착수 절차를 뺄 수 없다.
+const DEV_ACTION = /개발\s*(?:해|하)/;
 
 export function selectCandidates(summaries, { request, task_type: taskType } = {}, hiddenSkills = new Set()) {
   // RPL-113: 인용 제거 → 부정 절 분리. 부정 절 또는 범위 불명확 절차는 후보가 아니다. 고위험 절차는 묵시 후보가 아니다.
@@ -110,14 +113,15 @@ export function selectCandidates(summaries, { request, task_type: taskType } = {
     if (route.skill && hiddenSkills.has(route.skill)) continue;
     if (route.risk_level === "high") continue;
     const keywords = Array.isArray(route.keywords) ? route.keywords : [];
-    const hits = classifyKeywordMatches(analysis, [...keywords, ...explicitCommandNames(id, route)]);
-    if (hits.negated.length > 0) {
+    const hits = classifyKeywordMatches(analysis, keywords);
+    // M-01 R3: 명령 이름(절차 ID·스킬 이름)이 부정 절에 있으면 키워드와 같게 제외한다. task_type 점수로 되살리지 않는다.
+    if (hits.negated.length > 0 || negatedCommandMention(analysis.negText, id, route)) {
       excludedByNegation = true;
       continue;
     }
     const weak = WEAK_KEYWORDS[id] ?? [];
-    // 약한 키워드만 맞고, 그 키워드가 '개발 결과' 보고 대상일 때만 착수 절차에서 뺀다.
-    const reportOfCompletedDev = REPORT_INTENT.test(analysis.affText) && COMPLETED_DEV_RESULT.test(analysis.affText);
+    // 약한 키워드만 맞고, '개발 결과' 보고이며 개발 행위가 없을 때만 착수 절차에서 뺀다 (m-01 R3).
+    const reportOfCompletedDev = REPORT_INTENT.test(analysis.affText) && COMPLETED_DEV_RESULT.test(analysis.affText) && !DEV_ACTION.test(analysis.affText);
     if (weak.length > 0 && hits.affirmative.length > 0 && hits.affirmative.every(k => weak.includes(k)) && reportOfCompletedDev) continue;
     const { score, reasons } = scoreProcedure(id, route, { request: analysis.affText, taskType });
     if (score > 0) scored.push({ id, entry, route, score, reasons });

@@ -168,6 +168,20 @@ describe("자연어 4문장 → 절차 연결 fixture", () => {
     const out = route.runHarnessRoute({ request: "dev_main_flow 쓰지 말고 화면만 검수해줘", task_type: "development" });
     assert.equal(out.candidates.some(c => c.procedure === "dev_main_flow"), false, "절차 ID 표기가 부정 판정에서 빠졌다");
   });
+  // RPL-113 M-01 R3 (고정 HEAD 57b3508에서 FAIL, 수정 후 PASS): 혼합 구분자 표기와 짧은 이름도 부정 절에서 식별한다.
+  test("'/dev-main_flow 쓰지 말고 화면만 검수해줘'(혼합 구분자)는 task_type=development여도 후보가 아니다", () => {
+    const out = route.runHarnessRoute({ request: "/dev-main_flow 쓰지 말고 화면만 검수해줘", task_type: "development" });
+    assert.equal(out.candidates.some(c => c.procedure === "dev_main_flow"), false, "혼합 구분자 표기가 부정 판정에서 빠졌다");
+  });
+  test("'f1 하지 마'(짧은 이름)는 task_type=reporting-f1이어도 f1_report 후보가 아니다", () => {
+    const out = route.runHarnessRoute({ request: "f1 하지 마", task_type: "reporting-f1" });
+    assert.equal(out.candidates.some(c => c.procedure === "f1_report"), false, "짧은 이름이 부정 절에서 빠졌다");
+  });
+  // RPL-113 m-01 R3 (선택): 보고 절 뒤에 명시 개발 행위가 있으면 개발 절차가 후보에 남는다(절 단위 분석의 근사).
+  test("'개발 결과 보고하고 새 기능 개발해줘'는 dev_main_flow가 후보에 남는다", () => {
+    const out = route.runHarnessRoute({ request: "개발 결과 보고하고 새 기능 개발해줘" });
+    assert.equal(out.candidates.some(c => c.procedure === "dev_main_flow"), true);
+  });
   // RPL-113 m-01 R2: 개발 착수 뒤 결과 보고는 개발 절차가 첫 후보다. 완료된 '개발 결과' 보고만 f1_report로 간다.
   test("'이 기능 개발하고 결과 보고해줘'와 '이 기능 구현하고 결과 보고해줘'의 첫 후보는 dev_main_flow다", () => {
     assert.equal(route.runHarnessRoute({ request: "이 기능 개발하고 결과 보고해줘" }).candidates[0]?.procedure, "dev_main_flow");
