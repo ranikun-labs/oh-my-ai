@@ -15,7 +15,6 @@ import { errors } from "oidc-provider";
 import { isLoadedProviderKeys } from "./keys.mjs";
 import { judgeAccount } from "./account-policy.mjs";
 import { StorageUnavailableError } from "./dynamo-adapter.mjs";
-import { authRequestKey } from "./consent-store.mjs";
 
 // 계정 판정이 "이 계정으로는 발급·갱신하지 않는다"로 보는 사유. 이 사유면 findAccount는 undefined를 돌려 발급을 거부한다.
 // 그 밖의 거부(유휴·절대 수명, 차단 시각)는 grant를 폐기하고 invalid_grant를 던진다. 읽기 실패는 StorageUnavailableError(503)다.
@@ -105,9 +104,11 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
     // 경로는 설정이 있으면 그 값, 없으면 provider 기본값(/interaction/:uid)과 같다.
     interactions: {
       url: async (ctx, interaction) => {
-        const params = interaction?.params;
-        if (authStartRecorder && typeof params?.client_id === "string") {
-          await authStartRecorder({ requestKey: authRequestKey(params), startedAt: now(), expiresIn: CONSENT_INTERACTION_SECONDS });
+        // 인가 트랜잭션의 시작은 최초 /authorize에서만 묶는다. 재개(route "resume")는 기록을 새로 만들지 않는다(만료된 트랜잭션을 되살리지 않는다, D8).
+        // 트랜잭션 식별자는 서버가 만든 interaction cid다(D6). 로그인·재개에서 그대로 운반된다.
+        const transactionId = interaction?.cid;
+        if (authStartRecorder && ctx?.oidc?.route !== "resume" && typeof transactionId === "string") {
+          await authStartRecorder({ transactionId, startedAt: now(), expiresIn: CONSENT_INTERACTION_SECONDS });
         }
         return `${interactionBase ?? "/interaction"}/${interaction.uid}`;
       },

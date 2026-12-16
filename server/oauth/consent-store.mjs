@@ -24,7 +24,6 @@
 //   - dynamo-adapter에서는 TTL 정리 여유로 쓴다. 판정에는 쓰지 않는다.
 //   - 이 파일에서는 해제 마커를 시계 오차만큼 뒤로 미는 데 쓴다(판정 경계에 영향). 값을 바꾸면 판정 경계도 바뀐다.
 //   같은 값을 가져오는 이유는 같은 '시계 오차' 개념이기 때문이다. dynamo-adapter 파일은 고치지 않는다.
-import crypto from "node:crypto";
 import { DEFAULT_CLOCK_SKEW_SECONDS, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
 export const CONSENT_REUSE_WINDOW_SECONDS = 8 * 60 * 60; // R: 재사용 상한
@@ -128,16 +127,12 @@ export function consentKey(accountId, clientId) {
   return `Consent#${accountId}#${clientId}`;
 }
 
-// 인가 요청의 키. 요청 파라미터(클라이언트·리다이렉트·state·PKCE·리소스·scope)의 해시다. 계정과 무관하다(로그인 전 단계도 같은 키다).
-// state와 code_challenge가 요청마다 달라서 같은 요청을 식별한다. 원문 값은 키에 넣지 않는다.
-export function authRequestKey(params) {
-  const fields = ["client_id", "redirect_uri", "response_type", "scope", "state", "code_challenge", "code_challenge_method", "resource"]
-    .map((k) => String(params?.[k] ?? ""));
-  return crypto.createHash("sha256").update(JSON.stringify(fields), "utf8").digest("hex");
-}
-function authStartKey(requestKey) {
-  if (typeof requestKey !== "string" || !/^[0-9a-f]{64}$/.test(requestKey)) throw new Error("인가 요청 키 형식이 올바르지 않다");
-  return `AuthStart#${requestKey}`;
+// 인가 트랜잭션 키(D6). 트랜잭션 식별자는 서버가 만든 interaction cid다. oidc-provider가 최초 /authorize에서 만들고
+// 로그인·재개에서 그대로 운반한다(불변). 요청 파라미터 해시는 쓰지 않는다(다른 계정·같은 파라미터의 요청을 구분하지 못한다).
+const TX_ID_PATTERN = /^[A-Za-z0-9_-]{10,128}$/;
+export function authTxKey(transactionId) {
+  if (typeof transactionId !== "string" || !TX_ID_PATTERN.test(transactionId)) throw new Error("인가 트랜잭션 식별자가 올바르지 않다");
+  return `AuthTx#${transactionId}`;
 }
 
 // 새 명시 동의의 TTL. 재사용·판정에서는 호출하지 않는다.
@@ -416,12 +411,12 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
     },
 
     /**
-     * 인가 요청이 처음 시작된 시각을 요청 키에 묶는다(O472-M01). /authorize가 상호작용을 만들 때 부른다(로그인·동의 프롬프트 모두).
-     * 같은 요청의 재개에서는 이미 묶여 있으면 바꾸지 않는다(가장 이른 시각을 지킨다). 계정은 필요 없다(로그인 전 단계도 같은 키다).
+     * 인가 트랜잭션의 시작 시각을 묶는다(O472-M01, D6). 최초 /authorize에서만 부른다. 이미 있으면 바꾸지 않는다(create-if-absent).
+     * 새 요청은 새 cid를 받으므로 옛 기록을 대체하지 않는다.
      * @returns {Promise<{recorded: boolean}>}
      */
-    async markAuthorizationStart({ requestKey, startedAt, expiresIn }) {
-      const pk = authStartKey(requestKey);
+    async markAuthorizationStart({ transactionId, startedAt, expiresIn }) {
+      const pk = authTxKey(transactionId);
       if (!isNumber(startedAt)) throw new Error("인가 시작 시각은 숫자여야 한다");
       if (!isNumber(expiresIn) || expiresIn <= 0) throw new Error("인가 시작 기록에는 양의 만료 시간이 필요하다");
       try {
@@ -440,10 +435,34 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
       return { recorded: true };
     },
 
-    /** 인가 요청의 시작 시각을 읽는다(ConsistentRead). 없으면 undefined다. */
-    async getAuthorizationStart(requestKey) {
-      const item = await readItem(authStartKey(requestKey));
-      return isNumber(item?.startedAt) ? item.startedAt : undefined;
+    /** 인가 트랜잭션을 읽는다(ConsistentRead). 시작 기록이 없으면(만료 포함) undefined다. */
+    async getAuthorizationTransaction(transactionId) {
+      const item = await readItem(authTxKey(transactionId));
+      if (!item || !isNumber(item.startedAt)) return undefined;
+      return { startedAt: item.startedAt, closedAt: isNumber(item.closedAt) ? item.closedAt : undefined };
+    },
+
+    /**
+     * 트랜잭션을 발급 불가 상태로 원자적으로 닫는다(D7). 재동의 필요 판정 직후 부른다.
+     * 시작 기록이 없거나(만료) 이미 닫혔으면 {closed:false}다. 동시 요청 중 하나만 닫힌다.
+     * @returns {Promise<{closed: boolean}>}
+     */
+    async closeAuthorizationTransaction({ transactionId, at }) {
+      if (!isNumber(at)) throw new Error("닫는 시각은 숫자여야 한다");
+      try {
+        await client.send(new commands.UpdateCommand({
+          TableName: tableName,
+          Key: { pk: authTxKey(transactionId) },
+          UpdateExpression: "SET #cl = :at",
+          ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#cl)",
+          ExpressionAttributeNames: { "#pk": "pk", "#cl": "closedAt" },
+          ExpressionAttributeValues: { ":at": at },
+        }));
+      } catch (err) {
+        if (err?.name === "ConditionalCheckFailedException") return { closed: false };
+        throw new StorageUnavailableError(err);
+      }
+      return { closed: true };
     },
 
     /**

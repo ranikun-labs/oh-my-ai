@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import { describe, test } from "node:test";
 import { assembleOAuthLambda, OAUTH_ENV_NAMES, OAUTH_OPTIONAL_ENV_NAMES } from "../oauth/assemble.mjs";
 import { createLoginBridgeConsumer, LOGIN_BRIDGE_PURPOSE } from "../oauth/identity-bridge.mjs";
-import { authRequestKey, createConsentStore, consentKey, createGrantBacklink, grantIdsOf } from "../oauth/consent-store.mjs";
+import { createConsentStore, consentKey, createGrantBacklink, grantIdsOf } from "../oauth/consent-store.mjs";
 import { createBacklinkEnumerator } from "../oauth/backlink-proof.mjs";
 import { createDynamoAdapterFactory, drainRevokeRetries, pkFor, revokeRetryPk, REVOKE_RETRY_PENDING, sha256Hex, StorageUnavailableError } from "../oauth/dynamo-adapter.mjs";
 import { bindingHash, storedBindSecretHash } from "../oauth/bind.mjs";
@@ -288,7 +288,7 @@ describe("O472-DM01 · ExpressionAttributeNames·Values의 모든 키는 식에�
     assert.deepEqual(violations, [], "DynamoDB 규칙 위반이 없어야 한다(disconnect 분기)");
     // 상호작용 묶기와 백링크(같은 규칙을 함께 검사한다)
     await store.record({ accountId: "a4", clientId: "c4", resource: "r", consentedAt: D - 60, consentRef: "ref-4" });
-    await store.markAuthorizationStart({ requestKey: authRequestKey({ client_id: "c4", state: "dm01" }), startedAt: D, expiresIn: HOUR });
+    await store.markAuthorizationStart({ transactionId: "dm01-tx-0001", startedAt: D, expiresIn: HOUR });
     await createGrantBacklink({ client, commands, tableName: TB, now: () => D })({
       accountId: "a4", clientId: "c4", grantId: "g-dm01", expected: { consentRef: "ref-4", consentedAt: D - 60 },
     });

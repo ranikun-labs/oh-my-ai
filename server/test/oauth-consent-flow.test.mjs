@@ -410,3 +410,160 @@ describe("R2 · 폐기된 grant의 refresh token은 다시 쓸 수 없다", () =
     assert.notEqual(reused.status, 200, "code 재사용은 토큰을 주지 않는다");
   });
 });
+
+// 설계 검수 Delta(D1·D2·D3·D6·D7·D8, 필수 테스트 1–10). 인가 트랜잭션 단위로 재동의를 1회 제한하고, 닫힌 트랜잭션은 되살리지 않는다.
+const sleepSec = () => new Promise((r) => setTimeout(r, 1100));
+const txRows = (ddb) => ddb.dump().filter((r) => r.table === CONSENT && typeof r.item.pk === "string" && r.item.pk.startsWith("AuthTx#"));
+const grantsOf = async (consentStore) => (await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID }))?.grantIds?.size ?? 0;
+
+/** 같은 인가 요청을 따라 내부 경로(동의 단계·재개)만 따라가고, 외부(클라이언트 콜백·재동의 경로)에서 멈춘 주소를 돌려준다. */
+async function finalLocation(c, res) {
+  let r = res;
+  const external = (loc) => loc.startsWith(CLAUDE_CALLBACK_URI) || loc === RECONSENT;
+  for (let hop = 0; hop < 4 && r.status === 303 && !external(r.location); hop += 1) {
+    r = await c.call("GET", pathOf(r.location));
+  }
+  return r.location;
+}
+
+describe("설계 검수 · 인가 트랜잭션 단위 재동의와 닫힘 (실제 provider)", () => {
+  // 테스트 1: 늦은 로그인 뒤 재동의가 일어나도 옛 요청은 code를 받지 못한다.
+  test("1 · 늦은 로그인 뒤 재동의: 옛 요청은 code 0개, 재동의 303은 한 번만", async () => {
+    const { handler, consentStore } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-d-1");
+    const first = await c.call("GET", `${BASE}/${uid}`);
+    assert.equal(first.location, RECONSENT, "동의가 없으니 재동의로 보낸다");
+    await recordIdentityConsent(consentStore, { consentedAt: now() });
+    const again = await c.call("GET", `${BASE}/${uid}`);
+    const end = await finalLocation(c, again);
+    assert.equal(codeOf(end), null, "재동의 뒤 같은 옛 요청은 code를 받지 않는다");
+    assert.equal(await grantsOf(consentStore), 0, "Grant가 만들어지지 않는다");
+  });
+
+  // 테스트 2: 시작 기록(AuthTx)이 만료되면 옛 요청은 code를 받지 못하고, 같은 파라미터의 새 요청은 새 기록으로 받는다.
+  test("2 · 시작 기록 만료 뒤 같은 파라미터의 새 요청: 옛 요청 code 0개, 새 요청은 code", async () => {
+    const { handler, consentStore, ddb } = await setup();
+    await recordIdentityConsent(consentStore, { consentedAt: now() - 60 });
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-d-2");
+    for (const r of txRows(ddb)) ddb.rawDelete(CONSENT, { pk: r.item.pk }); // 옛 시작 기록 만료를 흉내 낸다
+    const old = await finalLocation(c, await c.call("GET", `${BASE}/${uid}`));
+    assert.equal(codeOf(old), null, "시작 기록이 없으면 옛 요청은 code가 없다(fail-closed)");
+    await sleepSec();
+    const NONCE_D2 = "test-only-login-nonce-d2-0123456789abcdef";
+    seedHandoff(ddb, NONCE_D2);
+    const c2 = client(handler);
+    const uid2 = await reachConsent(c2, "s-d-2", RESOURCE, NONCE_D2);
+    const fresh = await finishConsent(c2, uid2);
+    assert.ok(fresh.code, "새 요청은 새 시작 기록으로 code를 받는다");
+  });
+
+  // 테스트 3: 같은 파라미터의 서로 다른 트랜잭션은 서로 섞이지 않는다(같은 계정).
+  test("3 · 같은 파라미터의 다른 트랜잭션: 옛 트랜잭션은 닫혔고 새 트랜잭션만 code를 받는다", async () => {
+    const { handler, consentStore, ddb } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
+    const c = client(handler);
+    const uidOld = await reachConsent(c, "s-d-3");
+    assert.equal((await c.call("GET", `${BASE}/${uidOld}`)).location, RECONSENT);
+    await sleepSec();
+    await recordIdentityConsent(consentStore, { consentedAt: now() - 1 });
+    const NONCE_D3 = "test-only-login-nonce-d3-0123456789abcdef";
+    seedHandoff(ddb, NONCE_D3);
+    const c2 = client(handler);
+    const uidNew = await reachConsent(c2, "s-d-3", RESOURCE, NONCE_D3);
+    assert.notEqual(uidNew, uidOld);
+    const oldEnd = await finalLocation(c, await c.call("GET", `${BASE}/${uidOld}`));
+    assert.equal(codeOf(oldEnd), null, "닫힌 옛 트랜잭션은 code를 받지 않는다");
+    const fresh = await finishConsent(c2, uidNew);
+    assert.ok(fresh.code, "새 트랜잭션은 code를 받는다");
+  });
+
+  // 테스트 4: 동시 재동의 요청은 재동의 303을 최대 1번만 주고, 어떤 요청도 code나 Grant를 만들지 않는다.
+  test("4 · 동시 재동의 요청: 재동의 303 최대 1회, code 0개, Grant 0개", async () => {
+    const { handler, consentStore } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-d-4");
+    const results = await Promise.allSettled([1, 2, 3, 4, 5].map(() => c.call("GET", `${BASE}/${uid}`)));
+    const ok = results.filter((r) => r.status === "fulfilled").map((r) => r.value);
+    assert.ok(ok.filter((r) => r.location === RECONSENT).length <= 1, "재동의 303은 최대 1번이다");
+    for (const r of ok) assert.equal(codeOf(r.location), null, "동시 요청 어느 것도 code를 받지 않는다");
+    assert.equal(await grantsOf(consentStore), 0, "Grant가 만들어지지 않는다");
+  });
+
+  // 테스트 5: 재동의 경로가 없으면 옛 요청의 재접근은 access_denied다. state는 원래 값이어야 한다(D3).
+  test("5 · 재동의 없음: 옛 uid 재접근은 access_denied이고 원래 state를 싣는다", async () => {
+    const { handler } = await setup();
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-d-5");
+    const end = await finalLocation(c, await c.call("GET", `${BASE}/${uid}`));
+    const u = new URL(end);
+    assert.equal(u.searchParams.get("error"), "access_denied");
+    assert.equal(u.searchParams.get("state"), "s-d-5", "access_denied는 원래 state를 싣는다");
+    const again = await finalLocation(c, await c.call("GET", `${BASE}/${uid}`));
+    assert.equal(codeOf(again), null, "재접근해도 code는 없다");
+  });
+
+  // 테스트 6: 재동의 뒤에도 옛 uid 재접근은 access_denied다(같은 트랜잭션은 다시 열리지 않는다).
+  test("6 · 재동의 뒤 옛 uid 재접근: access_denied이고 code 없음", async () => {
+    const { handler, consentStore } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-d-6");
+    assert.equal((await c.call("GET", `${BASE}/${uid}`)).location, RECONSENT);
+    await recordIdentityConsent(consentStore, { consentedAt: now() });
+    const end = await finalLocation(c, await c.call("GET", `${BASE}/${uid}`));
+    assert.equal(new URL(end).searchParams.get("error"), "access_denied");
+    assert.equal(codeOf(end), null);
+  });
+
+  // 테스트 7: 새 state와 PKCE로 시작한 새 요청은 새 Grant를 받는다.
+  test("7 · 재동의 뒤 새 state·PKCE 요청: 새 Grant 1개와 code", async () => {
+    const { handler, consentStore, ddb } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-d-7a");
+    await c.call("GET", `${BASE}/${uid}`);
+    await sleepSec();
+    await recordIdentityConsent(consentStore, { consentedAt: now() - 1 });
+    const NONCE_D7 = "test-only-login-nonce-d7-0123456789abcdef";
+    seedHandoff(ddb, NONCE_D7);
+    const c2 = client(handler);
+    const uid2 = await reachConsent(c2, "s-d-7b", RESOURCE, NONCE_D7);
+    const { code } = await finishConsent(c2, uid2);
+    assert.ok(code, "새 요청은 code를 받는다");
+    assert.equal(await grantsOf(consentStore), 1, "새 Grant가 정확히 1개 연결된다");
+  });
+
+  // 테스트 8: 폐기 전에 발급된 아직 쓰지 않은 code는 폐기 뒤 교환이 거부된다.
+  test("8 · 폐기 전에 발급된 미사용 code: 폐기 뒤 /token 교환은 토큰을 주지 않는다", async () => {
+    const { ddb, handler, consentStore } = await setup();
+    await recordIdentityConsent(consentStore, { consentedAt: now() - 60 });
+    const c = client(handler);
+    const state = "s-d-8-".padEnd(44, "y");
+    const uid = await reachConsent(c, state);
+    const { code } = await finishConsent(c, uid);
+    assert.ok(code, "폐기 전에 code가 나온다");
+    const gid = [...(await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID })).grantIds][0];
+    ddb.rawPut(TABLE, { ...ddb.rawGet(TABLE, { pk: pkFor("Grant", gid) }), revoked: true });
+    const exchanged = await c.call("POST", "/token", {
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: CLAUDE_CALLBACK_URI, client_id: CLIENT_ID, code_verifier: `v-${state}`, resource: RESOURCE }).toString(),
+    });
+    assert.notEqual(exchanged.status, 200, "폐기된 grant의 미사용 code로는 토큰을 받지 못한다");
+  });
+
+  // 테스트 10: 재동의 URL 형식이 틀리면 조립이 실패하고 모든 요청이 503으로 닫힌다(D2).
+  test("10 · 잘못된 재동의 URL: 조립 실패, 인가 요청은 503", async () => {
+    const { handler } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: "http://insecure.example.test/consent" } });
+    const res = await client(handler).call("GET", "/authorize", { query: authQuery("s-d-10") });
+    assert.equal(res.status, 503, "잘못된 재동의 URL은 설정 오류로 503이다");
+    assert.equal(res.location, "", "어디로도 보내지 않는다");
+  });
+
+  // D3: 검증되지 않은 redirect_uri로는 에러를 돌려보내지 않는다(외부 주소로 리디렉션하지 않는다).
+  test("D3 · 등록되지 않은 redirect_uri: 외부 주소로 리디렉션하지 않는다", async () => {
+    const { handler } = await setup();
+    const q = new URLSearchParams(authQuery("s-d-3r"));
+    q.set("redirect_uri", "https://evil.example.test/cb");
+    const res = await client(handler).call("GET", "/authorize", { query: q.toString() });
+    assert.ok(!String(res.location).includes("evil.example.test"), "외부 redirect_uri로 보내지 않는다");
+  });
+});
