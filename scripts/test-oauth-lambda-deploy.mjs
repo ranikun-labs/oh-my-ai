@@ -71,10 +71,7 @@ case "$SVC:$SUB" in
       *) echo "Active" ;;
     esac ;;
   lambda:list-tags)
-    case "$*" in
-      *Tags.ManagedBy*) echo "$FAKE_FN_TAG_MANAGED" ;;
-      *) echo "$FAKE_FN_TAG_PROJECT" ;;
-    esac ;;
+    echo "$FAKE_FN_TAG_VALUE" ;;
   lambda:get-function-url-config)
     if ! url_exists; then fail ResourceNotFoundException; fi
     echo "https://abc123.lambda-url.ap-northeast-2.on.aws/" ;;
@@ -94,19 +91,13 @@ case "$SVC:$SUB" in
     if ! role_exists; then fail NoSuchEntity; fi
     case "$*" in *Role.Arn*) echo "arn:aws:iam::$FAKE_ACCOUNT:role/$FAKE_ROLE_NAME" ;; esac ;;
   iam:list-role-tags)
-    case "$*" in
-      *ManagedBy*) echo "$FAKE_ROLE_TAG_MANAGED" ;;
-      *) echo "$FAKE_ROLE_TAG_PROJECT" ;;
-    esac ;;
+    echo "$FAKE_ROLE_TAG_VALUE" ;;
   iam:create-role|iam:put-role-policy)
     touch "$S/iam-write-called" ;;
   logs:describe-log-groups)
     if [ -f "$S/lg" ]; then echo "$FAKE_LOG_GROUP"; fi ;;
   logs:list-tags-for-resource)
-    case "$*" in
-      *tags.ManagedBy*) echo "$FAKE_FN_TAG_MANAGED" ;;
-      *) echo "$FAKE_FN_TAG_PROJECT" ;;
-    esac ;;
+    echo "$FAKE_LOG_TAG_VALUE" ;;
   logs:create-log-group)
     touch "$S/lg" ;;
   logs:put-retention-policy)
@@ -159,10 +150,9 @@ function run(ctx, args, { enable = true, fnExists = 0, url = 0, roleExists = 1, 
     FAKE_URL: String(url),
     FAKE_ROLE_EXISTS: String(roleExists),
     FAKE_ROLE_NAME: ROLE,
-    FAKE_ROLE_TAG_PROJECT: "remote-harness-pilot",
-    FAKE_ROLE_TAG_MANAGED: "script",
-    FAKE_FN_TAG_PROJECT: "remote-harness-pilot",
-    FAKE_FN_TAG_MANAGED: "script",
+    FAKE_ROLE_TAG_VALUE: "password-dev",
+    FAKE_FN_TAG_VALUE: "password-dev",
+    FAKE_LOG_TAG_VALUE: "password-dev",
     FAKE_LOG_GROUP: LOG_GROUP,
     FAKE_DESC: `src=${HEAD_SHA}`,
     FAKE_DESC_STICKY: "0",
@@ -255,14 +245,21 @@ test("ON: 실행 역할이 없으면 IAM·함수·로그 쓰기 전에 중단한
 
 test("ON: 실행 역할 소유 태그가 다르면 쓰기 전에 중단한다", () => {
   const ctx = setup();
-  const r = run(ctx, ["deploy", "--account", ACCOUNT], { roleExists: 1, extraEnv: { FAKE_ROLE_TAG_PROJECT: "" } });
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { roleExists: 1, extraEnv: { FAKE_ROLE_TAG_VALUE: "" } });
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, writeCalls);
+});
+
+test("ON: 실행 역할의 RanikunRuntime 태그 값이 다르면 쓰기 전에 중단한다(R10 Owner 확인 태그)", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { roleExists: 1, extraEnv: { FAKE_ROLE_TAG_VALUE: "password-prod" } });
   assert.notEqual(r.status, 0);
   assert.doesNotMatch(r.calls, writeCalls);
 });
 
 test("ON: 기존 함수의 소유 태그가 다르면 update·생성 전에 중단한다", () => {
   const ctx = setup();
-  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { FAKE_FN_TAG_MANAGED: "manual" } });
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { FAKE_FN_TAG_VALUE: "manual" } });
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /소유 태그/);
   assert.doesNotMatch(r.calls, writeCalls);

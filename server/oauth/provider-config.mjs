@@ -177,7 +177,9 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
       revocation: {
         enabled: true,
         // 이미 소비된 RT(회전 뒤 이전 RT)는 폐기 요청을 무시한다(§4.5 소비 레코드 90일 보존).
-        // 폐기하면 재사용 탐지 증거(소비 레코드)가 지워지고 grant가 살아남는다. 200은 그대로 돌려준다(RFC 7009 무응답 규칙).
+        // 이미 소비된 RT를 폐기 요청하면 아무것도 지우지 않고 200을 돌려준다(RFC 7009 무응답 규칙).
+        // 검사 뒤 회전과 경쟁해 소비가 늦게 찍힌 경우는 dynamo-adapter destroy()가 처리한다(D472-R10-m01):
+        // Grant·기존 AT·소비 기록은 유지하고 경쟁으로 생긴 미소비 RT만 폐기한다. grant 전체 폐기는 /token 재사용 탐지에서만 한다.
         // clientId 검사는 라이브러리 기본과 같다. 이 클라이언트는 인증 방식 none이므로 불일치는 거부다.
         allowedPolicy: async (ctx, client, token) => {
           if (token.clientId !== client.clientId) return false;
