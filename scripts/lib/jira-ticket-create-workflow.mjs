@@ -52,10 +52,11 @@ function hasValidContract(contract) {
 }
 
 function missingCreateMetadata(contract, metadata) {
+  // Area는 최소 Create 입력이 아니다(Governance v1.4 Foundation 기준). 값이 있으면 Description에 기록하고 없으면 Not Verifiable로 둔다.
   const required = [
     ["Project", metadata?.project], ["Issue Type", metadata?.issue_type], ["Summary", contract?.Summary],
     ["Assignee", metadata?.assignee], ["Priority", metadata?.priority], ["Product", metadata?.product],
-    ["Primary Repository", metadata?.repository], ["Area", metadata?.area],
+    ["Primary Repository", metadata?.repository],
   ];
   // RPL-198: 10초 카드는 선택이다. 주면 4줄이 모두 유효해야 하고, 일부만 있으면 Create 전에 멈춘다.
   if (metadata?.card != null) for (const key of CARD_KEYS) required.push([`Card.${key}`, metadata.card?.[key]]);
@@ -407,11 +408,14 @@ function claimLegacyConsumption(state, previewIdValue) {
 // 카드(snapshot.card)가 없으면 기존 모양(머리말 + 14개 필드)을 그대로 쓴다. 형식 정본은 docs/harness/communication-spec.md 4장.
 function createDescription(snapshot) {
   const header = [
-    `Product: ${snapshot.product}`, `Primary Repository: ${snapshot.primary_repository}`, `Area: ${snapshot.area}`,
+    `Product: ${snapshot.product}`, `Primary Repository: ${snapshot.primary_repository}`,
+    `Area: ${normalizedText(snapshot.area) || "Not Verifiable"}`,
     `Assignee: ${snapshot.assignee}`, `Priority: ${snapshot.priority}`,
     `Branch: ${normalizedText(snapshot.branch) || "Not Verifiable"}`,
     `PR: ${snapshot.pr ?? "Not created"}`, `Current HEAD: ${snapshot.current_head ?? "Not Verifiable"}`,
   ];
+  // E.1 Target 요청 ID는 머리말에 기록한다(Canary RPL-129와 같은 형식). Legacy 분류 필드가 아니며, 중복 방지를 원자적으로 보장하지 않는다(예약은 Intent 원장이 한다).
+  if (normalizedText(snapshot.target_create?.request_id)) header.push(`Request ID: ${snapshot.target_create.request_id}`);
   const fields = CONTRACT_FIELDS.map((field) => `## ${field}\n${snapshot.contract[field]}`);
   if (snapshot.card == null) return [...header, "", ...fields].join("\n");
   const card = CARD_KEYS.map((key) => `> **${CARD_LABELS[key]}** · ${snapshot.card[key]}`);
@@ -433,7 +437,7 @@ function searchRequest(contract, metadata) {
     existing_issue_key: metadata.existing_issue_key ?? null, created_after: metadata.created_after ?? null,
     // 상위 이슈(parent)가 다르면 같은 제목이어도 다른 작업이므로 지문에도 넣는다.
     parent: metadata.parent ?? null,
-    contract_fingerprint_candidate: `${contract.Summary}|${metadata.product}|${metadata.repository}|${metadata.area}|${metadata.parent ?? "no-parent"}`,
+    contract_fingerprint_candidate: `${contract.Summary}|${metadata.product}|${metadata.repository}|${metadata.area ?? "no-area"}|${metadata.parent ?? "no-parent"}`,
   };
   if (metadata.target_create) {
     request.create_preflight = buildJiraTicketCreateRequest({

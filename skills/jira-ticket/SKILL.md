@@ -115,7 +115,7 @@ Handoff Candidate, then Current Conversation. Unread content is `Not
 Verifiable`; a URL is not evidence by itself. The canonical source name is
 `Canonical Repository Product and Architecture Documents`.
 
-Issue Type must be a semantic Feature, Story, Task, Bug, Research, or Tech
+Issue Type must be a semantic Epic, Feature, Story, Task, Bug, Research, or Tech
 Debt candidate. Otherwise use `Issue Type Decision Required`. **Branch-name fallback** preserves the returned Issue Key only after verification:
 `feat/<ISSUE-KEY>-<slug>`, `chore/<ISSUE-KEY>-<slug>`,
 `fix/<ISSUE-KEY>-<slug>`, `research/<ISSUE-KEY>-<slug>`, or
@@ -197,7 +197,7 @@ edits, `검토해줘`, or `계속해`. Rejected, missing, or stale approval leav
 ## E. Create
 
 The minimum Create input is Project, Issue Type, Summary, Assignee, Priority,
-Product, Primary Repository, and Area. A missing, whitespace-only, or `Not
+Product, and Primary Repository. A missing, whitespace-only, or `Not
 Verifiable` value is a hard stop before Search or Create:
 
 ```text
@@ -208,7 +208,8 @@ Verification Status: NOT_VERIFIABLE
 Allowed Next Step: 누락 Metadata 보완
 ```
 
-Branch and Current HEAD remain Description evidence, not minimum Create input.
+Branch, Current HEAD, and Area remain Description evidence, not minimum Create input.
+Area is recorded when supplied; when absent the Description shows `Not Verifiable` and Create is not stopped (RPL-532, Governance v1.4 Foundation basis).
 
 When the work is a child of an existing parent issue (work-assignment), include the
 parent key (`RPL-<number>`) in the Preview and Create input. Do not guess it; a
@@ -245,8 +246,8 @@ PR:
 Current HEAD:
 ```
 
-Product, Repository, and Area remain Description facts; generic Labels do not
-replace them. Append all 14 Contract fields to the Description. Record the
+Product and Repository remain required Description facts; Area is an optional
+Description fact. Generic Labels do not replace them. Append all 14 Contract fields to the Description. Record the
 actual invocation only in Write Evidence.
 
 ## E.0 Ticket writing rules (RPL-198)
@@ -274,7 +275,14 @@ This section holds only Jira-specific rules. Before/After examples:
 
 ## E.1 G3 Target Create — optional, activation-gated
 
-**Legacy Create remains the default until §8.3 is effective.** After §8.3 is effective, the default for RPL Task is the **§8.3 발효 후 Task 한정 Target** path (section E.2 below); other Issue Types stay Legacy. The runtime selects §8.3 by supplying `metadata.task_83`. A request without `metadata.target_create` or `metadata.task_83` MUST produce the existing `jira.create_required` payload unchanged. Target mode is **preparation only** until Jira Admin/Owner separately approves G3 activation. This Skill/PR does not authorize a test Issue, Admin change, or Cutover.
+**Legacy Create remains the default until §8.3 is effective.** After §8.3 is effective, the default for RPL Task is the **§8.3 발효 후 Task 한정 Target** path (section E.2 below); other Issue Types stay Legacy, except Epic, which is created only through the Target path (see the Epic subsection below). The runtime selects §8.3 by supplying `metadata.task_83`. A request without `metadata.target_create` or `metadata.task_83` MUST produce the existing `jira.create_required` payload unchanged. Target mode is **preparation only** until Jira Admin/Owner separately approves G3 activation. This Skill/PR does not authorize a test Issue, Admin change, or Cutover.
+
+**Epic (RPL-532).** An Epic is created only through this Target path. Legacy Create never substitutes for it.
+- Target fields: Product `customfield_10108` and Component `customfield_10109` (required options), Concern `customfield_10110` (optional, 0–3).
+- Start date `customfield_10015` is required with no default. It is supplied in `supplemental_fields` as a valid date and is never defaulted. Missing or invalid means BLOCKED before Search (Create 0).
+- Legacy `customfield_10042`–`10044` are never sent. Supplying one as a supplemental value is BLOCKED.
+- The Description header records `Request ID: <id>` (same form as the Canary, RPL-129). The ID is evidence only, not an atomic duplicate guard. Atomic reservation comes from the durable Intent ledger. This Skill adds a serial Writer, a duplicate Search before Create, and Read-back after Create to compensate.
+- Gate state: the live Epic Create metadata does not contain the Legacy fields. The trusted gate and this Target path only allow that omission for Task, so the Epic Create lane stays BLOCKED until an Owner-approved type-specific Legacy-omission contract exists. Existing Epics are not retro-fixed.
 
 Only Owner-supervised, **one Writer, serial Create** may enable `metadata.target_create.mode="single_supervised"` when all of the following are externally verified and supplied to Core:
 

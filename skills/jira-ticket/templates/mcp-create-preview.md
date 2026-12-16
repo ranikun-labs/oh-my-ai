@@ -19,7 +19,7 @@
 
 - Product:
 - Primary Repository:
-- Area:
+- Area (optional; `Not Verifiable` when absent):
 - Assignee:
 - Priority:
 - Technical Labels:

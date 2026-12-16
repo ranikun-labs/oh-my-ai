@@ -6,7 +6,7 @@
 
 ## Issue Type Candidate
 
-- **Purpose:** Record a semantic candidate only: Feature, Story, Task, Bug,
+- **Purpose:** Record a semantic candidate only: Epic, Feature, Story, Task, Bug,
   Research, or Tech Debt.
 - **Rule:** An unknown type is `Issue Type Decision Required`; do not invent a
   Project-specific type.
