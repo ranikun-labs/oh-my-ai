@@ -20,12 +20,22 @@
 # 대신 필요한 최소 헬퍼만 옮겼다. 두 파일의 PACKAGE_PATHS가 어긋나지 않는지는 scripts/test-oauth-lambda-deploy.mjs가 검사한다.
 set -euo pipefail
 
+# O472-R11-M03: 소유 기준(태그·함수 이름)을 환경변수로 바꾸는 입력은 AWS를 부르기 전에 거부한다. 값은 출력하지 않는다.
+for _pinned in OAUTH_TAG_KEY OAUTH_TAG_VALUE LAMBDA_PILOT_OAUTH_NAME; do
+  if [ -n "${!_pinned+x}" ]; then
+    echo "중단: 환경변수 $_pinned 는 쓸 수 없다. 소유 기준은 스크립트에 고정돼 있다(값은 출력하지 않음)." >&2
+    exit 1
+  fi
+done
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-# 소유 확인 태그(Infra 확인값, RPL-448 D472-R10): 함수·실행 역할·로그 그룹은 이 태그 하나만 가진다. 입력으로 바꿀 수 있다.
-OAUTH_TAG_KEY="${OAUTH_TAG_KEY:-RanikunRuntime}"
-OAUTH_TAG_VALUE="${OAUTH_TAG_VALUE:-password-dev}"
+# 소유 기준은 스크립트 상수로 고정한다(RPL-448 O472-R11-M03). 환경변수·옵션으로 바꿀 수 없다.
+# 함수·실행 역할·로그 그룹은 이 태그 하나(Infra 확인값)를 가져야 하며, 같은 태그를 가진 다른 대상은 이 경로로 바꾸지 않는다.
+readonly OAUTH_TAG_KEY="RanikunRuntime"
+readonly OAUTH_TAG_VALUE="password-dev"
+readonly OAUTH_FUNCTION_NAME="dev-platform-oauth"
 TAG_COMPONENT="oauth-lambda"
 FUNCTION_TIMEOUT=10        # 초. lambda-entry.mjs의 응답 목표 10초와 맞춘다 (RESPONSE_DEADLINE_MS 9000)
 FUNCTION_MEMORY=256        # MB
@@ -39,7 +49,7 @@ PACKAGE_PATHS=(server/oauth server/package.json server/package-lock.json)
 ACCOUNT="${LAMBDA_PILOT_ACCOUNT:-}"
 REGION="${LAMBDA_PILOT_REGION:-ap-northeast-2}"
 PROFILE="${LAMBDA_PILOT_PROFILE:-}"
-NAME="${LAMBDA_PILOT_OAUTH_NAME:-dev-platform-oauth}"
+NAME="$OAUTH_FUNCTION_NAME"
 ENABLED="${OAUTH_LAMBDA_ENABLE:-0}"
 
 COMMAND=""
@@ -138,7 +148,6 @@ parse_options() {
       --account) need_value "$@"; ACCOUNT="$2"; shift 2 ;;
       --region) need_value "$@"; REGION="$2"; shift 2 ;;
       --profile) need_value "$@"; PROFILE="$2"; shift 2 ;;
-      --name) need_value "$@"; NAME="$2"; shift 2 ;;
       -h|--help) usage; exit 0 ;;
       *) die "알 수 없는 옵션입니다 (값은 출력하지 않는다). 사용법은 -h로 확인하세요." ;;
     esac
@@ -149,10 +158,7 @@ parse_options() {
 validate_inputs() {
   [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || die "--account(또는 LAMBDA_PILOT_ACCOUNT)는 12자리 계정 ID여야 합니다."
   [[ "$REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || die "리전 형식이 올바르지 않습니다."
-  [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,39}$ ]] || die "--name은 영문·숫자·하이픈 40자 이내여야 합니다."
   # Terraform(platform-infra lambda-dynamodb-iam.tf)이 만드는 역할 이름은 <함수 이름>-exec이며 리전을 붙이지 않는다.
-  [[ "$OAUTH_TAG_KEY" =~ ^[A-Za-z0-9]{1,64}$ ]] || die "환경변수 OAUTH_TAG_KEY는 영문·숫자 64자 이내여야 합니다 (값은 출력하지 않음)."
-  [[ "$OAUTH_TAG_VALUE" =~ ^[A-Za-z0-9_.:-]{1,128}$ ]] || die "환경변수 OAUTH_TAG_VALUE 형식이 올바르지 않습니다 (값은 출력하지 않음)."
   local role="$NAME-exec"
   [ "${#role}" -le 64 ] || die "--name이 너무 깁니다 (역할 이름 64자 제한)."
   [[ "$OAUTH_TOKEN_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_TOKEN_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."

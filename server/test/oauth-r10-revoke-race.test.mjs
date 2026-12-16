@@ -99,5 +99,28 @@ describe("D472-R10-m01 · /revoke 경쟁은 grant를 죽이지 않는다", () =>
       await factory("RefreshToken").upsert("rt-after", { grantId: "g-r10", accountId: ACC, clientId: CLI }, 3600);
     }), "폐기된 RT의 회전은 거부된다");
     assert.equal(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-after") }), undefined, "추가 발급된 RT가 없다");
+    // O472-R11-M01: 삭제된 RT의 회전 요청은 추가 발급만 거부한다. Grant·AT는 유지한다(재사용 증거가 아니다).
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") })?.revoked, undefined, "Grant는 폐기되지 않는다");
+    assert.notEqual(ddb.rawGet(TOK, { pk: pkFor("AccessToken", "at-r10") }), undefined, "기존 AT는 살아 있다");
+  });
+
+  test("(f) 정리가 실패한 뒤 같은 /revoke 재요청은 후속 RT 정리를 끝까지 한다(R11-M02)", async () => {
+    const { ddb, rtAdapter } = setup();
+    // 첫 정리에서 후속 RT 조회가 실패한다고 모의한다(사슬 정리 도중 저장소 장애).
+    let failOnce = true;
+    const flaky = { send: async (cmd) => {
+      if (failOnce && cmd instanceof fakeCommands.GetCommand && cmd.input.Key.pk === pkFor("RefreshToken", "rt-new")) {
+        failOnce = false;
+        throw Object.assign(new Error("throttled"), { name: "ProvisionedThroughputExceededException" });
+      }
+      return ddb.client.send(cmd);
+    } };
+    const adapter = createDynamoAdapterFactory({ client: flaky, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await assert.rejects(runInRevocationScope(() => adapter.destroy("rt-old")));
+    assert.notEqual(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-new") }), undefined, "첫 시도 뒤 후속 RT는 아직 남아 있다");
+    // 같은 /revoke 재요청: 소비된 RT라도 표식이 있으면 정리를 다시 한다.
+    await runInRevocationScope(() => adapter.destroy("rt-old"));
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-new") }), undefined, "재요청이 후속 RT를 정리한다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") })?.revoked, undefined, "정리는 Grant를 폐기하지 않는다");
   });
 });
