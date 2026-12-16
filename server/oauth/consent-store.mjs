@@ -454,8 +454,9 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
           TableName: tableName,
           Key: { pk: authTxKey(transactionId) },
           UpdateExpression: "SET #cl = :at",
-          ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#cl)",
-          ExpressionAttributeNames: { "#pk": "pk", "#cl": "closedAt" },
+          // 발급이 먼저 확정됐으면(issuedAt) 닫지 못한다(F110-M01: 발급과 종료는 배타적이다).
+          ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#cl) AND attribute_not_exists(#is)",
+          ExpressionAttributeNames: { "#pk": "pk", "#cl": "closedAt", "#is": "issuedAt" },
           ExpressionAttributeValues: { ":at": at },
         }));
       } catch (err) {
@@ -463,6 +464,29 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
         throw new StorageUnavailableError(err);
       }
       return { closed: true };
+    },
+
+    /**
+     * Grant 발급 권한을 조건부로 확정한다(F110-M01). 읽은 뒤 따로 쓰지 않는다.
+     * 닫히지 않았고 아직 발급되지 않은 트랜잭션에서만 성공한다. 닫기와 같은 항목의 조건이라 둘 중 하나만 이긴다.
+     * @returns {Promise<{issued: boolean}>}
+     */
+    async claimAuthorizationIssue({ transactionId, at }) {
+      if (!isNumber(at)) throw new Error("발급 시각은 숫자여야 한다");
+      try {
+        await client.send(new commands.UpdateCommand({
+          TableName: tableName,
+          Key: { pk: authTxKey(transactionId) },
+          UpdateExpression: "SET #is = :at",
+          ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#cl) AND attribute_not_exists(#is)",
+          ExpressionAttributeNames: { "#pk": "pk", "#cl": "closedAt", "#is": "issuedAt" },
+          ExpressionAttributeValues: { ":at": at },
+        }));
+      } catch (err) {
+        if (err?.name === "ConditionalCheckFailedException") return { issued: false };
+        throw new StorageUnavailableError(err);
+      }
+      return { issued: true };
     },
 
     /**

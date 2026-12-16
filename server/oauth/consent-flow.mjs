@@ -89,9 +89,9 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
         throw err;
       });
       if (justClosed === null) return UNAVAILABLE();
-      // 최초 1회만 재동의 경로로 보낸다(D1). 그 뒤 같은 트랜잭션은 access_denied다. 재동의 뒤 같은 uid로 돌아와도 303이 반복되지 않는다.
-      const recordedAfterRequest = record !== undefined && record !== null && isNumber(record.consentedAt) && isNumber(tx?.startedAt) && record.consentedAt >= tx.startedAt;
-      if (justClosed && reconsentUrl && !recordedAfterRequest && tx !== undefined) {
+      // RC-2(a): 이 요청이 트랜잭션 종료를 확정했고 계정이 정상일 때만 재동의 303을 1회 보낸다(D1·N01).
+      // 기록이 시작 뒤에 더 새것이어도 첫 판정은 건너뛰지 않는다. 반복은 원자 닫기가 막는다(닫힌 뒤 요청은 access_denied).
+      if (justClosed && reconsentUrl && accountOk && tx !== undefined) {
         return { statusCode: 303, headers: { location: reconsentUrl, "cache-control": "no-store" }, cookies: [], body: "" };
       }
       // access_denied는 검증된 redirect_uri와 원래 state로 돌아간다(D3). oidc-provider가 state를 싣는다.
@@ -101,12 +101,21 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
       return { statusCode: r.statusCode, headers: r.headers, cookies: r.cookies, body: "" };
     }
 
-    // 5) 발급 직전 트랜잭션이 닫혔는지 다시 본다. 닫혔으면 grant를 만들지 않는다(D7).
-    const txNow = await consentStore.getAuthorizationTransaction(transactionId).catch((err) => {
+    // 5) 발급 권한을 조건부로 확정한다(F110-M01). 읽은 뒤 따로 쓰지 않는다. 닫힘과 발급은 같은 항목의 조건으로 배타적이다.
+    //    이미 닫혔거나 발급됐으면 grant를 만들지 않고 재동의 303 없이 access_denied로 끝낸다.
+    let claimed;
+    try {
+      claimed = await consentStore.claimAuthorizationIssue({ transactionId, at });
+    } catch (err) {
       if (err instanceof StorageUnavailableError) return UNAVAILABLE();
       throw err;
-    });
-    if (txNow === undefined || txNow.closedAt !== undefined) return DENIED();
+    }
+    if (!claimed.issued) {
+      const r = await invokeNode((req, res) => provider.interactionFinished(
+        req, res, { error: "access_denied", error_description: "동의를 다시 받아야 한다" }, { mergeWithLastSubmission: false },
+      ));
+      return { statusCode: r.statusCode, headers: r.headers, cookies: r.cookies, body: "" };
+    }
 
     // 6) 요청된 scope·resource만 담은 grant. 라이브러리 동의 분기와 같은 방식으로 누락분(details)만 더한다.
     //    백링크(upsert)가 실패하면 save가 던진다. 백링크는 방금 검증한 consentRef·consentedAt과 기록이 같을 때만 연결된다(O472-M01).
