@@ -690,7 +690,9 @@ gitIn(keyedRepo, "branch", "feat/RPL-9-b");
 expectDeny("[M1c] git push origin --all with a keyless branch denied (cwd keyed)", inRepo(repoCwdRpl, `git -C ${mixedRepo} push origin --all`));
 expectDeny("[M1c] git push --mirror with a keyless branch denied (cwd keyed)", inRepo(repoCwdRpl, `git -C ${mixedRepo} push --mirror origin`));
 expectDeny("[M1c] multiple refspecs: keyless second branch denied even with command key", inRepo(repoCwdRpl, `git -C ${mixedRepo} push origin feat/RPL-166-main feat/no-ticket-x # RPL-166`));
-expectAllow("[M1c control] push --all with every branch keyed allowed", inRepo(repoCwdNoKey, `git -C ${keyedRepo} push origin --all`));
+// RPL-392 round 9 (intended change, D-m01): --all into a managed repository is refused even when every branch is keyed. The
+// multi-branch push takes one named branch per refspec instead. This control used to be allowed.
+expectDeny("[M1c control] push --all with every branch keyed refused in a managed repo (round 9)", inRepo(repoCwdNoKey, `git -C ${keyedRepo} push origin --all`));
 expectAllow("[M1c control] single keyed branch allowed", inRepo(repoCwdNoKey, `git -C ${mixedRepo} push origin feat/RPL-166-main`));
 
 // MAJOR 2a: required Jira fields must carry a value; an empty option id or empty Description value is not satisfied.
@@ -1445,6 +1447,68 @@ rpl392Check("first push of a new managed branch needs no PR title (round 8 regre
 rpl392Check("read-only git status in a managed repo is not restricted (round 8 regression)", () => {
   const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
   const d = cloudPushIn(dir, "git status");
+  assert.equal(denied(d), false, JSON.stringify(d));
+});
+// RPL-392 review round 9 (R7-02): a shell or eval started under a changed environment cannot pass that environment to its nested git call.
+rpl392Check("nested bash -c push under HOME change is refused (R9, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  upstreamFixture(dir, "feat/RPL-392-work");
+  const d = cloudPushIn(dir, "HOME=/tmp/rpl392-home bash -c 'git push origin feat/RPL-392-work'");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+// RPL-392 review round 9 (R7-02): an external owner gives no exemption while HOME or a GIT_SSH variable changes the push.
+rpl392Check("external push under HOME change is refused (R9, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/no-ticket", { origin: ACME_URL });
+  const d = cloudPushIn(dir, "HOME=/tmp/rpl392-home git push origin feat/no-ticket");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("external push under GIT_SSH_COMMAND is refused (R9, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/no-ticket", { origin: ACME_URL });
+  const d = cloudPushIn(dir, "GIT_SSH_COMMAND=ssh git push origin feat/no-ticket");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+// RPL-392 review round 9 (R7-01): after a directory change, an alias cannot be read, so a non-read-only subcommand is unknown.
+rpl392Check("alias run after cd in a managed repo is refused (R9, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  upstreamFixture(dir, "feat/RPL-392-work");
+  gitIn(dir, "config", "alias.pm", "push");
+  const d = cloudPushIn(dir, `cd ${dir} && git pm origin feat/RPL-392-work`);
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("read-only git status after cd is not restricted (R9 control)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  const d = cloudPushIn(dir, `cd ${dir} && git status`);
+  assert.equal(denied(d), false, JSON.stringify(d));
+});
+// RPL-392 review round 9 (D-m01): several branches in one push are refused in a managed repository.
+rpl392Check("git push --all in a managed repo is refused (R9)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  upstreamFixture(dir, "feat/RPL-392-work");
+  const d = cloudPushIn(dir, "git push --all origin");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("git push --mirror in a managed repo is refused (R9)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  upstreamFixture(dir, "feat/RPL-392-work");
+  const d = cloudPushIn(dir, "git push --mirror origin");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("wildcard refspec in a managed repo is refused (R9)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  upstreamFixture(dir, "feat/RPL-392-work");
+  const d = cloudPushIn(dir, "git push origin 'refs/heads/feat/RPL-392-*:refs/heads/feat/RPL-392-*'");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+// RPL-392 review round 9 (R7-02 insteadOf): a URL remote that insteadOf may rewrite gives no external exemption in cloud sessions.
+rpl392Check("URL push with insteadOf configured is refused in cloud, though the URL owner is external (R9, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: ACME_URL });
+  gitIn(dir, "config", "url.https://github.com/ranikun-labs/x.insteadOf", ACME_URL);
+  const d = cloudPushIn(dir, `git push ${ACME_URL} feat/RPL-392-work`);
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
+rpl392Check("URL push without insteadOf to an external owner stays allowed (R9 control)", () => {
+  const dir = newPushRepo("feat/no-ticket", { origin: ACME_URL });
+  const d = cloudPushIn(dir, `git push ${ACME_URL} feat/no-ticket`);
   assert.equal(denied(d), false, JSON.stringify(d));
 });
 for (const dir of rpl392Dirs) rmSync(dir, { recursive: true, force: true });

@@ -75,7 +75,12 @@ const UNMODELLED_GIT_ENV = /^(GIT_COMMON_DIR|GIT_NAMESPACE|GIT_OBJECT_DIRECTORY|
 const isTargetEnvName = name => TARGET_ENV.has(name) || UNMODELLED_GIT_ENV.test(name);
 // RPL-392 (review R7-02, round 8): names a shell statement may set for the rest of the line. HOME and XDG_CONFIG_HOME pick the
 // global git config, so they taint the line like the destination names do.
-const isLineEnvName = name => isTargetEnvName(name) || name === "HOME" || name === "XDG_CONFIG_HOME";
+// R9: names whose value changes the git config, transport or destination that applies. They are not passed into nested shells or
+// eval, and no external exemption is given while one is set.
+const isChangingEnv = name => isTargetEnvName(name) || name === "HOME" || name === "XDG_CONFIG_HOME" || name === "GIT_SSH_COMMAND" || name === "GIT_SSH";
+const isLineEnvName = name => isChangingEnv(name);
+// Read-only git subcommands: they cannot write a remote, so an unknown alias or directory does not change their verdict.
+const READ_ONLY_GIT = new Set(["status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "cat-file", "grep", "version", "help"]);
 // A value the hook cannot turn into one path: empty, shell-expanded, or a tilde the shell may expand.
 const isUnresolvedValue = value => value === "" || value.includes(DYN) || value.startsWith("~");
 const nameOf = token => (token.includes("=") ? token.slice(0, token.indexOf("=")) : token);
@@ -224,7 +229,7 @@ function pushTarget(args) {
     positional.push(token);
   }
   const remote = positional[0] ?? null; // RPL-392: the remote name, for the remote-tracking check
-  if (all) return { remote, branches: [ALL_BRANCHES], deleted: [], srcs: null, implicit: false };
+  if (all) return { remote, branches: [ALL_BRANCHES], deleted: [], srcs: null, implicit: false, multi: true };
   const refspecs = positional.slice(1); // positional[0] is the remote
   // RPL-392 (round 4): no refspec = an implicit push; its destination is decided by Git's @{push}, see resolvePushTarget.
   if (!refspecs.length) return { remote, branches: [HEAD_REF], deleted: [], srcs: [HEAD_REF], implicit: true };
@@ -243,7 +248,8 @@ function pushTarget(args) {
     srcs.push(isDelete ? "" : (src || HEAD_REF));
     if (isDelete) deleted.push(name);
   }
-  return { remote, branches, deleted, srcs, implicit: false };
+  // RPL-392 (R9): a wildcard refspec (`refs/heads/*:refs/heads/*`) writes every matching branch.
+  return { remote, branches, deleted, srcs, implicit: false, multi: refspecs.some(spec => spec.includes("*")) };
 }
 
 // `git [global options] <subcommand> ...`: returns the subcommand, the target repository and the remaining args.
@@ -298,7 +304,7 @@ function parseGitGlobals(args, cwd, env = {}, cwdChanged = false) {
     if (TARGET_ENV.has(name) && isUnresolvedValue(value)) target.unverified = true;
     // RPL-392 (review R7-02, round 8): HOME and XDG_CONFIG_HOME decide which global .gitconfig applies, and the destination-changing
     // names above change the target itself. This command's own values differ from the hook's, so the push is judged as unknown.
-    if (name === "HOME" || name === "XDG_CONFIG_HOME" || UNMODELLED_GIT_ENV.test(name) || TARGET_ENV.has(name)) target.envOverride = true;
+    if (isChangingEnv(name)) target.envOverride = true;
   }
   const gitDirRaw = gitDirOpt ?? env.GIT_DIR ?? null;
   const workTreeRaw = workTreeOpt ?? env.GIT_WORK_TREE ?? null;
@@ -641,8 +647,11 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
       // RPL-392 (review R7-01, round 8): an alias defined on the command line (`-c alias.x=...`) is not in the repository config
       // that gitAliasPush reads, so its content is unknown and refused (fail closed).
       if (target.aliasOverride) return unknownEvent(words.slice(i), cwd, "git -c alias 설정으로 정의된 별칭의 실행 내용을 확인할 수 없음");
-      // Only an unchanged directory has a known repository to read aliases from.
-      if (cwdChanged || target.unverified) return [];
+      // RPL-392 (R9): a changed directory or an unverified line hides which alias runs. Only fixed read-only subcommands pass.
+      if (cwdChanged || target.unverified) {
+        if (READ_ONLY_GIT.has(subcommand)) return [];
+        return unknownEvent(words.slice(i), cwd, "cd 등으로 실행 위치가 바뀌었거나 대상이 미확인이라 git 별칭 여부를 확인할 수 없음");
+      }
       const alias = gitAliasPush(target, subcommand, 0);
       if (alias === null) return [];
       if (alias.unverified) return unknownEvent(words.slice(i), cwd, "git alias가 셸 명령(`!`)이라 실행 내용을 확인할 수 없음");
@@ -656,6 +665,11 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
     const { target } = parseGitGlobals([], cwd, env, cwdChanged);
     const repo = ghTargetRepo(create.repo, env);
     return [{ program, action: "gh pr create", ...target, unverified: inheritedUnverified || target.unverified || repo.unverified || Boolean(create.unverified), reason: create.reason ?? repo.reason ?? target.reason, branches: [create.head || HEAD_REF], headOwner: create.headOwner, repo: repo.value, createUnverified: Boolean(create.unverified), createReason: create.reason ?? null, titleCheck: create.titleCheck ?? null, prText: create.prText ?? "" }];
+  }
+  // RPL-392 (R9): the command-line environment of a shell or eval is not passed into the nested script. A git or gh call inside
+  // such a script under a changed environment has an unknown configuration, so it is unknown rather than judged in the hook's.
+  if ((SHELLS.has(program) || program === "eval") && Object.keys(env).some(isChangingEnv) && /\b(?:git|gh)\b/u.test(args.join(" "))) {
+    return unknownEvent(words.slice(i), cwd, "환경 변수를 바꾼 셸·eval 안의 git 호출은 설정을 확인할 수 없음");
   }
   if (SHELLS.has(program)) {
     const script = shellScript(args);
@@ -847,7 +861,13 @@ function resolveCallContext(target, options = {}) {
   if (target.action === "git push") {
     const resolved = resolvePushTarget(ctx.where, target, ctx.headBranch);
     const ownerSlug = resolved.pushRemote === null ? null : pushOwnerOf(ctx.where, resolved.pushRemote);
-    return { ...ctx, pushRemote: resolved.pushRemote, pushDst: resolved.pushDst, implicitUnresolved: resolved.implicitUnresolved, ownerSlug };
+    // RPL-392 (R9): a URL given as the remote is judged by its own owner, unless some insteadOf/pushInsteadOf rule rewrites URLs.
+    const isUrlRemote = resolved.pushRemote !== null && /[:/]/u.test(resolved.pushRemote);
+    // Git rewrites a URL only when it starts with a rule's value, so a rule for another host does not count.
+    const rewriteValues = isUrlRemote ? (gitQuery(["config", "--get-regexp", "^url\\..*\\.(push)?insteadof$"], ctx.where) ?? "")
+      .split(/\r?\n/u).filter(Boolean).map(line => line.split(/\s+/u).slice(1).join(" ")).filter(Boolean) : [];
+    const urlRewritten = rewriteValues.some(value => resolved.pushRemote.startsWith(value));
+    return { ...ctx, pushRemote: resolved.pushRemote, pushDst: resolved.pushDst, implicitUnresolved: resolved.implicitUnresolved, ownerSlug, urlRewritten };
   }
   if (target.action !== "gh pr create" || target.repo === null) return ctx;
   const slug = slugFromGhRepoFlag(target.repo);
@@ -1154,8 +1174,20 @@ function evaluateBashCommand(event, input, options) {
       return deny("git -c/--config-env push는 대상을 확인할 수 없어 거부합니다 (RPL-392).");
     }
     // RPL-392 (review R7-02, round 8): HOME, XDG_CONFIG_HOME and the destination-changing GIT_* names change which config applies.
-    if (nameCtx && target.action === "git push" && target.envOverride && isEnforcedContext(nameCtx, cloud)) {
+    // RPL-392 (R9): no external exemption while the environment changes the config. Every owner is covered in cloud sessions and
+    // in enforced repositories. An unverified target outside them keeps the RPL-166 7차 scope (judged by the hook cwd only).
+    if (target.action === "git push" && target.envOverride && (cloud || (nameCtx && isEnforcedContext(nameCtx, cloud)))) {
       return deny("HOME·XDG_CONFIG_HOME·GIT_* 환경 변수로 git 설정이 바뀌는 push는 대상을 확인할 수 없어 거부합니다 (RPL-392).");
+    }
+    // RPL-392 (R9, D-m01): --all, --branches, --mirror and wildcard refspecs write several branches. A managed repository takes one
+    // named branch per refspec.
+    if (nameCtx && target.action === "git push" && target.multi && isEnforcedContext(nameCtx, cloud)) {
+      return deny("관리 대상 저장소에서는 --all·--branches·--mirror 또는 와일드카드 refspec을 허용하지 않습니다 (RPL-392). 브랜치를 하나씩 명시하세요.");
+    }
+    // RPL-392 (R9): an explicit URL remote may be rewritten by insteadOf or pushInsteadOf. The real destination is then unknown, so the
+    // URL's owner gives no exemption (fail closed in cloud sessions and in enforced repositories).
+    if (nameCtx && target.action === "git push" && nameCtx.urlRewritten && (cloud || isEnforcedContext(nameCtx, cloud))) {
+      return deny("insteadOf·pushInsteadOf로 주소가 바뀔 수 있는 URL push라 실제 목적지를 확인할 수 없어 거부합니다 (RPL-392). remote 이름을 명시하세요.");
     }
     // RPL-392 (round 8, Owner-approved direction "대상을 명시한 push만 허용"): a push into a managed repository names its remote and
     // branch refspec. An implicit push (no refspec) is refused; the destination is never inferred for a managed repository.
