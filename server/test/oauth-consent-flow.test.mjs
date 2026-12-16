@@ -11,6 +11,7 @@ import { pkFor, sha256Hex } from "../oauth/dynamo-adapter.mjs";
 import { bindingHash, storedBindSecretHash } from "../oauth/bind.mjs";
 import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
+import { consentKey } from "../oauth/consent-store.mjs";
 
 const ISSUER = "https://auth.example.test";
 const RESOURCE = "https://mcp.example.test/mcp";
@@ -973,3 +974,81 @@ describe("R7 · 고정된 인가 뒤 연결 해제가 확정되면 Grant 저장�
     assert.equal(await grantsOf(consentStore), 0, "해제 뒤 Grant가 동의 기록에 연결되지 않는다");
   });
 });
+
+// O472-R12 · 기존 Grant가 있어도 동의 판정을 건너뛰지 않는다(계약 §10.2: 유효 동의가 없으면 재동의).
+// 수정 전에는 oidc가 Grant 재사용으로 동의 단계를 건너뛰어 /authorize가 code를 바로 줬다(RED). 수정 후 동의 단계로 보낸다(GREEN).
+describe("O472-R12 · 기존 Grant가 있어도 유효 동의가 없으면 동의 단계로 보낸다 (실제 provider)", () => {
+  // /authorize 결과: 동의 단계(uid) 또는 code(또는 기타).
+  async function reauthorize(c, state = "s-r12", resource = RESOURCE) {
+    const r = await c.call("GET", "/authorize", { query: authQuery(state, resource) });
+    if (r.status === 303 && r.location.startsWith(`${BASE}/`)) return { step: "consent", uid: uidOf(r.location) };
+    return { step: "other", code: codeOf(r.location), location: r.location };
+  }
+
+  // 첫 로그인 동의로 code를 받아 Grant와 AS 세션을 만든다.
+  async function established(extraEnv = {}) {
+    const env = await setup({ extraEnv });
+    await recordIdentityConsent(env.consentStore);
+    const c = client(env.handler);
+    const uid = await reachConsent(c);
+    const first = await finishConsent(c, uid);
+    assert.ok(first.code, "첫 동의로 code를 받는다(Grant 생성)");
+    return { ...env, c };
+  }
+
+  test("R12-1 · 동의 기록을 지우면 기존 Grant가 있어도 /authorize는 동의 단계로 보내고 code는 없다", async () => {
+    const { ddb, c } = await established();
+    await ddb.client.send(new commands.DeleteCommand({ TableName: CONSENT, Key: { pk: consentKey(ACCOUNT, CLIENT_ID) } }));
+    const out = await reauthorize(c);
+    assert.equal(out.step, "consent", "동의 판정을 거쳐야 한다(code를 바로 주면 안 된다)");
+    const done = await finishConsent(c, out.uid);
+    assert.equal(done.code, null);
+    assert.equal(new URL(done.location).searchParams.get("error"), "access_denied");
+  });
+
+  test("R12-2 · 동의가 8시간을 넘으면 기존 Grant가 있어도 동의 단계로 보내고 code는 없다", async () => {
+    const { ddb, c } = await established();
+    const key = { pk: consentKey(ACCOUNT, CLIENT_ID) };
+    ddb.rawPut(CONSENT, { ...ddb.rawGet(CONSENT, key), consentedAt: now() - 8 * HOUR - 120 });
+    const out = await reauthorize(c);
+    assert.equal(out.step, "consent");
+    assert.equal((await finishConsent(c, out.uid)).code, null);
+  });
+
+  test("R12-3 · 동의 기록의 resource가 요청과 다르면 기존 Grant가 있어도 동의 단계로 보내고 code는 없다", async () => {
+    const { ddb, c } = await established();
+    const key = { pk: consentKey(ACCOUNT, CLIENT_ID) };
+    ddb.rawPut(CONSENT, { ...ddb.rawGet(CONSENT, key), resource: OTHER_RESOURCE });
+    const out = await reauthorize(c, "s-r12-3");
+    assert.equal(out.step, "consent", "범위 밖 동의로 code를 주면 안 된다");
+    assert.equal((await finishConsent(c, out.uid)).code, null);
+  });
+
+  test("R12-4 · 해제 뒤 옛 Grant로는 동의 단계로 가고 code가 없다. 재연결 동의 뒤에는 동의 화면 없이 code가 나온다", async () => {
+    const { ddb, consentStore, c } = await established();
+    const marker = now();
+    await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectId: "dx-r12", disconnectedAt: marker });
+    const out = await reauthorize(c, "s-r12-4");
+    assert.equal(out.step, "consent", "해제 뒤 옛 Grant로 code를 주면 안 된다");
+    assert.equal((await finishConsent(c, out.uid)).code, null);
+    // Identity가 재연결 동의를 확정한다(해제 마커보다 뒤). 기록은 해제 마커를 유지한 채 새 확정 시각으로 덮는다(테스트 시드).
+    // record()는 해제 흐름이 끝나야 쓰므로 여기서는 쓰지 않는다. 판정(isValidConsent)은 그대로 실행된다.
+    const key = { pk: consentKey(ACCOUNT, CLIENT_ID) };
+    // 저장된 해제 마커(disconnectedAt = 요청 시각 + 시계 오차 10초)보다 엄격히 뒤의 확정 시각만 유효하다.
+    const cur = ddb.rawGet(CONSENT, key);
+    ddb.rawPut(CONSENT, { ...cur, consentedAt: cur.disconnectedAt + 1, consentRef: "ref-r12-reconnect", consentVersion: "ver-r12-reconnect-000000000" });
+    // 해제로 옛 Grant가 폐기됐으므로 이 /authorize는 상호작용 한 번(동의 단계 판정)을 거쳐 code를 받는다.
+    // 판정이 재동의 303이나 access_denied로 되돌리면 안 된다(반복 없음).
+    const again = await reauthorize(c, "s-r12-4b");
+    const code = again.step === "other" ? again.code : (await finishConsent(c, again.uid)).code;
+    assert.ok(code, "재연결 뒤 한 번의 동의 단계 판정으로 code를 받는다(동의 화면 반복 없음)");
+  });
+
+  test("R12-5 · 유효 동의 재사용: 기존 Grant와 8시간 안의 동의가 있으면 /authorize가 동의 화면 없이 code를 준다", async () => {
+    const { c } = await established();
+    const again = await reauthorize(c, "s-r12-5");
+    assert.equal(again.step, "other", "동의 화면이 반복되면 안 된다");
+    assert.ok(again.code, "유효 동의 재사용은 code를 바로 준다");
+  });
+});
+

@@ -11,7 +11,7 @@
 //   - 개발용 대화형 로그인(devInteractions)은 끈다. 로그인·동의 화면은 이 PR 범위 밖(§10.2)이다.
 //
 // 수명(ttl)은 기본값을 두지 않는다. 호출자가 정책 값을 넣는다. 기본은 계약 §4.2 가 정한 값만 쓴다(RT 절대 90일).
-import { errors } from "oidc-provider";
+import { errors, interactionPolicy } from "oidc-provider";
 import { isLoadedProviderKeys } from "./keys.mjs";
 import { judgeAccount } from "./account-policy.mjs";
 import { StorageUnavailableError } from "./dynamo-adapter.mjs";
@@ -87,6 +87,35 @@ const DAY = 24 * 60 * 60;
  * @param {{hasExplicitConsent: (args: {clientId: string, accountId: string, grantId: string}) => Promise<boolean>}} options.consent 명시 동의 저장소(주입)
  * @param {{accessTokenTTL?: number, refreshTokenTTL?: number, grantTTL?: number}} [options.lifetimes]
  */
+/**
+ * O472-R12: 기존 Grant가 있으면 oidc는 상호작용 화면(동의 단계)을 만들지 않는다. 그래서 동의 기록 삭제·8시간 초과·resource 범위 밖·해제 뒤
+ * 옛 Grant로 code가 바로 나왔다(계약 §10.2 위반). 기본 consent 프롬프트에 판정 검사를 하나 더한다.
+ * 판정은 consent.hasReusableConsent 한 곳(isValidConsent, 8시간 재사용 상한)이 한다. 유효하면 프롬프트를 만들지 않고 재사용한다.
+ * 유효하지 않으면 consent 프롬프트를 강제하고, 동의 단계(consent-flow)가 재동의 303 또는 access_denied로 끝낸다.
+ * 판정 실패(저장소 오류)는 프롬프트로 본다(fail-closed).
+ */
+function buildInteractionPolicy(consent) {
+  const policy = interactionPolicy.base();
+  const consentPrompt = policy.get("consent");
+  consentPrompt.checks.add(new interactionPolicy.Check(
+    "consent_not_reusable", "explicit consent is not reusable for this request", "consent_required",
+    async (ctx) => {
+      const accountId = ctx.oidc?.session?.accountId;
+      const clientId = ctx.oidc?.client?.clientId;
+      if (typeof accountId !== "string" || accountId === "" || typeof clientId !== "string") return true;
+      try {
+        const ok = await consent.hasReusableConsent({
+          accountId, clientId, resource: ctx.oidc.params?.resource, scope: ctx.oidc.params?.scope,
+        });
+        return ok !== true; // true면 프롬프트를 요청한다
+      } catch {
+        return true;
+      }
+    },
+  ));
+  return policy;
+}
+
 export function createProviderConfig({ clients, resourceId, keys, adapter, consent, accountStore, lifetimes = {}, now = () => Math.floor(Date.now() / 1000), interactionBase, authStartRecorder }) {
   if (!Array.isArray(clients) || clients.length === 0) throw new Error("클라이언트 등록이 없다");
   if (authStartRecorder !== undefined && typeof authStartRecorder !== "function") throw new Error("인가 시작 기록 주입이 함수가 아니다");
@@ -94,6 +123,7 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
   if (!isLoadedProviderKeys(keys)) throw new Error("Provider 키는 loadProviderKeys를 거친 값이어야 한다(로더 우회 금지)");
   if (typeof adapter !== "function") throw new Error("어댑터 팩토리가 없다");
   if (!consent || typeof consent.hasExplicitConsent !== "function") throw new Error("동의 저장소 주입이 없다");
+  if (typeof consent.hasReusableConsent !== "function") throw new Error("재사용 가능한 동의 판정 주입이 없다");
   if (!accountStore || typeof accountStore.getAccountStatus !== "function") throw new Error("계정 상태 저장소 주입이 없다");
 
   const accessTokenTTL = lifetimes.accessTokenTTL ?? 30 * 60;
@@ -105,6 +135,7 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
     // 인가 요청의 시작 시각을 처음 본 /authorize에 요청 키로 묶는다(O472-M01). 재개 때는 이미 묶여 있으면 바뀌지 않는다.
     // 경로는 설정이 있으면 그 값, 없으면 provider 기본값(/interaction/:uid)과 같다.
     interactions: {
+      policy: buildInteractionPolicy(consent),
       url: async (ctx, interaction) => {
         // 인가 트랜잭션의 시작은 최초 /authorize에서만 묶는다. 재개(route "resume")는 기록을 새로 만들지 않는다(만료된 트랜잭션을 되살리지 않는다, D8).
         // 트랜잭션 식별자는 서버가 만든 interaction cid다(D6). 로그인·재개에서 그대로 운반된다.

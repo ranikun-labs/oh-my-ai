@@ -51,7 +51,7 @@ async function buildService(ddb) {
     }],
     resourceId: RESOURCE,
     dynamo: { client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS },
-    consent: { hasExplicitConsent: async () => consentOn.on },
+    consent: { hasExplicitConsent: async () => consentOn.on, hasReusableConsent: async () => consentOn.on },
   });
 }
 
@@ -104,7 +104,7 @@ describe("CIMD 광고 제거 (1차: 지원하지 않는 광고를 끈다)", () =
     const store = createDynamoReadStore({ client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS });
     const cfg = createProviderConfig({
       clients: [{ client_id: CLIENT_ID, redirect_uris: [CLAUDE_CALLBACK_URI], grant_types: ["authorization_code"], response_types: ["code"], token_endpoint_auth_method: "none" }],
-      resourceId: RESOURCE, keys, adapter: () => ({}), consent: { hasExplicitConsent: async () => false }, accountStore: store,
+      resourceId: RESOURCE, keys, adapter: () => ({}), consent: { hasExplicitConsent: async () => false, hasReusableConsent: async () => false }, accountStore: store,
     });
     assert.deepEqual(cfg.features.clientIdMetadataDocument, { enabled: false, ack: "draft-03" });
     assert.equal(cfg.features.clientIdMetadataDocument.allowFetch, undefined);

@@ -43,7 +43,7 @@ async function configWith({ row, store, grants = [] } = {}) {
   const adapter = () => ({ revokeByGrantId: async (id) => { grants.push(id); } });
   return configMod.createProviderConfig({
     clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(), adapter,
-    consent: { hasExplicitConsent: async () => true }, accountStore, now,
+    consent: { hasExplicitConsent: async () => true, hasReusableConsent: async () => true }, accountStore, now,
   });
 }
 
