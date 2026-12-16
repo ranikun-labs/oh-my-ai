@@ -209,6 +209,17 @@ t("CLI: 외부 검수의 모델·강도 옵션, 누락된 필수 옵션, high �
   assert.throws(() => parseCliArgs(internal), /external 일 때만/);
 });
 
+// RPL-526 M-02: 병합 경로는 PR 사실(HEAD·Base·변경 파일·작성자)을 필수로 요구한다(계약 변경).
+// 테스트 픽스처는 임시 저장소의 실제 diff 로 같은 사실을 만든다. 사실을 만들 수 없으면 null(fail-closed).
+function localPrFacts(cwd, sha, baseSha, baseRef = "dev") {
+  try {
+    const out = execFileSync("git", ["-C", cwd, "diff", "--name-only", baseSha, sha], { encoding: "utf8" }).trim();
+    return { headSha: sha, baseRef, baseSha, files: out ? out.split("\n") : [], prAuthor: "ai-writer" };
+  } catch {
+    return null;
+  }
+}
+
 // ---- 외부 Delta(RPL-511 보완): 임시 git 저장소 A → B(docs/context) → C(경계 파일), 별도 가지 D ----
 {
   const repoDir = path.join(tmp, "delta-repo");
@@ -222,6 +233,9 @@ t("CLI: 외부 검수의 모델·강도 옵션, 누락된 필수 옵션, high �
   const A = commit("docs/a.md", "a\n");
   const B = commit("docs/context/b.md", "b\n");
   const C = commit("scripts/lib/review-receipt.mjs", "// changed\n");
+  // RPL-526 M-02: Owner 보호 판정이 경계 판정보다 먼저 적용되므로, 경계 판정만 검증하는 픽스처는 Owner 보호 대상이 아닌 경계 파일(instructions/**)을 쓴다.
+  git("checkout", "-q", "-b", "bound", B);
+  const E = commit("instructions/harness.md", "x\n");
   git("checkout", "-q", "-b", "other", A);
   const D = commit("docs/context/d.md", "d\n");
   const root = receiptRoot(env);
@@ -229,7 +243,14 @@ t("CLI: 외부 검수의 모델·강도 옵션, 누락된 필수 옵션, high �
   const full = (p, sha, o = {}) => writeReviewReceipt(ext({ pr: p, head_sha: sha, ...o }), { root });
   const delta = (p, sha, base, o = {}) => writeReviewReceipt(ext({ pr: p, head_sha: sha, review_kind: "delta", base_sha: base, delta_grade: "low", ...o }), { root });
   // 테스트는 작업 트리 정책을 명시한다(gate 규칙은 아직 신뢰 ref(origin/dev)에 없다). 신뢰 ref 경로는 아래 RPL-366-14 에서 따로 본다.
-  const v = (p, sha) => verifyReviewReceipt({ repo: REPO, pr: p, sha, env, root, cwd: repoDir, base: "dev", baseSha: R0, policyTrust: "file", branchPolicy: bp });
+  const v = (p, sha) => verifyReviewReceipt({ repo: REPO, pr: p, sha, env, root, cwd: repoDir, base: "dev", baseSha: R0, policyTrust: "file", branchPolicy: bp, prFacts: () => localPrFacts(repoDir, sha, R0) });
+  // RPL-526 M-02 대조군: PR 사실을 얻지 못하면 외부 검수 경로도 거부한다(fail-closed). 같은 영수증·같은 경로에서 사실만 없앤다.
+  t("외부 검수 경로도 PR 사실이 없으면 거부한다(M-02 fail-closed 대조군)", () => {
+    const p = ++pr; full(p, A); delta(p, B, A);
+    const r = verifyReviewReceipt({ repo: REPO, pr: p, sha: B, env, root, cwd: repoDir, base: "dev", baseSha: R0, policyTrust: "file", branchPolicy: bp, prFacts: () => null });
+    assert.equal(r.ok, false);
+    assert.match(r.message, /PR 사실을 GitHub 에서 확인하지 못해/);
+  });
 
   t("외부 Delta 1. 이전 full(외부)이 있고 조상이며 경계 밖 변경이면 통과(경고 1회)", () => {
     const p = ++pr; full(p, A); delta(p, B, A);
@@ -263,8 +284,15 @@ t("CLI: 외부 검수의 모델·강도 옵션, 누락된 필수 옵션, high �
   });
   t("외부 Delta 5. 경계 파일이 바뀐 PR 은 delta 등급이 low 든 PR 등급이든 외부 검수로 인정하지 않는다", () => {
     for (const dg of ["low", "standard"]) {
+      const p = ++pr; full(p, A); delta(p, E, A, { delta_grade: dg });
+      const r = v(p, E); assert.equal(r.ok, false, dg); assert.match(r.message, /안전 경계/);
+    }
+  });
+  // RPL-526 M-02: Owner 보호 대상(scripts/lib/review-receipt.mjs)이 바뀐 PR 은 경계 판정 이전에 Owner 확인 거부로 막힌다(fail-closed).
+  t("외부 Delta 5b. Owner 보호 경로가 바뀐 PR 은 외부 검수로 인정하지 않는다(M-02)", () => {
+    for (const dg of ["low", "standard"]) {
       const p = ++pr; full(p, A); delta(p, C, A, { delta_grade: dg });
-      const r = v(p, C); assert.equal(r.ok, false, dg); assert.match(r.message, /안전 경계/);
+      const r = v(p, C); assert.equal(r.ok, false, dg); assert.match(r.message, /Owner 확인 경로/);
     }
   });
   t("외부 Delta 6. high 등급 Delta·high PR 의 delta 는 거부(STRICT 유지)", () => {
@@ -278,12 +306,12 @@ t("CLI: 외부 검수의 모델·강도 옵션, 누락된 필수 옵션, high �
     assert.equal(v(p, B).ok, false);
   });
   t("MAJOR-1(저장소). 경계 파일이 바뀐 HEAD 는 grade=standard 로 기록해도 거부, 문서만 바뀐 HEAD 는 통과, base ref 를 모르면 거부", () => {
-    let p = ++pr; full(p, C);
-    const r = v(p, C); assert.equal(r.ok, false); assert.match(r.message, /안전 경계/);
+    let p = ++pr; full(p, E);
+    const r = v(p, E); assert.equal(r.ok, false); assert.match(r.message, /안전 경계/);
     p = ++pr; full(p, B);
     assert.equal(v(p, B).ok, true);
-    assert.equal(verifyReviewReceipt({ repo: REPO, pr: p, sha: B, env, root, cwd: repoDir, base: "nobase", branchPolicy: bp }).ok, false);
-    assert.equal(verifyReviewReceipt({ repo: REPO, pr: p, sha: B, env, root, cwd: tmp, base: "dev", branchPolicy: bp }).ok, false, "git 저장소가 아니면 거부(fail-closed)");
+    assert.equal(verifyReviewReceipt({ repo: REPO, pr: p, sha: B, env, root, cwd: repoDir, base: "nobase", branchPolicy: bp, prFacts: () => null }).ok, false);
+    assert.equal(verifyReviewReceipt({ repo: REPO, pr: p, sha: B, env, root, cwd: tmp, base: "dev", branchPolicy: bp, prFacts: () => null }).ok, false, "git 저장소가 아니면 거부(fail-closed)");
   });
   t("소급 등록. 이미 받은 외부 전체 검수(자유 형식 원문)를 이전 HEAD 에 full 로 기록한 뒤 Delta 를 연결하면 통과", () => {
     const p = ++pr;
@@ -398,7 +426,7 @@ const gRoot = receiptRoot(env);
 let gpr = 600;
 const gfull = (p, sha, o = {}) => writeReviewReceipt(gate({ pr: p, head_sha: sha, ...o }), { root: gRoot });
 const gdelta = (p, sha, base, o = {}) => writeReviewReceipt(gate({ pr: p, head_sha: sha, review_kind: "delta", base_sha: base, delta_grade: "low", ...o }), { root: gRoot });
-const gverify = (p, sha, base = "dev", baseSha = GR0) => verifyReviewReceipt({ repo: GREPO, pr: p, sha, env, root: gRoot, cwd: grepoDir, base, baseSha, policyTrust: "file", branchPolicy: bp });
+const gverify = (p, sha, base = "dev", baseSha = GR0) => verifyReviewReceipt({ repo: GREPO, pr: p, sha, env, root: gRoot, cwd: grepoDir, base, baseSha, policyTrust: "file", branchPolicy: bp, prFacts: () => localPrFacts(grepoDir, sha, baseSha, base) });
 
 t("RPL-366-7. gate 외부 Delta: 기준 gate full 이 MERGE_READY 이고 조상이며 경계 밖이면 통과, 경계 파일이면 거부", () => {
   let p = ++gpr; gfull(p, GA); gdelta(p, GB, GA);
@@ -419,7 +447,8 @@ t("RPL-366-8. gate 외부 Delta: 기준 full 에 BLOCKER·MAJOR 가 남아 있�
 
 // 병합 가드 통합: 같은 저장소·영수증으로 evaluateMergeReceiptGuard 를 호출한다. 정책은 파일 값(file)으로 읽고, base 는 deps 로 준다.
 const guardCmd = (p, sha, method = "rebase") => `gh api -X PUT repos/${GREPO}/pulls/${p}/merge${method === null ? "" : ` -f merge_method=${method}`} -f sha=${sha}`;
-const guard = (command, base) => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command }, cwd: grepoDir }, env, { resolveBase: () => base, resolveBaseSha: () => GR0, policyPath: DEFAULT_POLICY_PATH, policyTrust: "file" });
+// RPL-526 M-02: 병합 가드는 PR 사실을 필수로 읽는다. 테스트는 같은 임시 저장소의 실제 diff 로 사실을 준다.
+const guard = (command, base) => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command }, cwd: grepoDir }, env, { resolveBase: () => base, resolveBaseSha: () => GR0, prFacts: (tg) => localPrFacts(grepoDir, tg.sha, GR0, base), policyPath: DEFAULT_POLICY_PATH, policyTrust: "file" });
 t("RPL-366-9. 가드 통합: dev·rebase·정확한 SHA 의 gate 외부 영수증은 통과, merge_method 생략·base main 은 거부", () => {
   const p = ++gpr; gfull(p, GA);
   assert.equal(guard(guardCmd(p, GA), "dev"), null);
@@ -501,7 +530,7 @@ t("RPL-366-14 (D-M01). 정책 파일이 없는 대상 저장소(origin/dev 는 �
   const r = mkRepo("no-config-internal", { withRef: true, withConfig: false });
   const p = ++pr;
   writeReviewReceipt(ext({ pr: p, head_sha: r.head, grade: "standard", reviewer_provider: "claude", reviewer_model: "opus", reviewer_effort: "low", reviewer_effort_requested: "low", reviewer_id: "int-rev", external_reviewer: undefined, owner_confirmation: undefined, recorded_by: undefined, verdict_text: undefined, verdict_text_sha256: undefined, reviewer_effort_effective: "low", effort_evidence: "runtime_observed" }), { root });
-  const out = verifyReviewReceipt({ repo: REPO, pr: p, sha: r.head, env, root, cwd: r.dir, base: "dev", baseSha: r.base0, branchPolicy: bp });
+  const out = verifyReviewReceipt({ repo: REPO, pr: p, sha: r.head, env, root, cwd: r.dir, base: "dev", baseSha: r.base0, branchPolicy: bp, prFacts: () => localPrFacts(r.dir, r.head, r.base0) });
   assert.equal(out.ok, true, out.message);
 });
 t("RPL-366-15 (D-m02). 대상 저장소 정책이 허용·경계 예외를 줘도 하네스 정책이 거부하면 거부한다(대상 정책 무시)", () => {
@@ -530,7 +559,7 @@ t("RPL-366-17 (A). 로컬 신뢰 SHA 가 API dev SHA 와 다르거나 조회에 
   const r = mkRepo("fresh-ext", { withRef: true, withConfig: false });
   const p = ++pr;
   writeReviewReceipt(ext({ pr: p, head_sha: r.head }), { root });
-  const args = { repo: REPO, pr: p, sha: r.head, env, root, cwd: r.dir, base: "dev", baseSha: r.base0, branchPolicy: bp };
+  const args = { repo: REPO, pr: p, sha: r.head, env, root, cwd: r.dir, base: "dev", baseSha: r.base0, branchPolicy: bp, prFacts: () => localPrFacts(r.dir, r.head, r.base0) };
   const stale = verifyReviewReceipt({ ...args, harnessDevSha: "0".repeat(40) });
   assert.equal(stale.ok, false);
   assert.match(stale.message, /최신 dev/);

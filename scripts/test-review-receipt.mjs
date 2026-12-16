@@ -35,6 +35,11 @@ const FAKE_GH = [
   "  *git/ref/heads/dev*) echo \"$FAKE_GH_HARNESS_DEV\" ;;",
   "  *.base.ref*) echo dev ;;",
   "  *.base.sha*) echo \"$FAKE_GH_BASE_SHA\" ;;",
+  // RPL-526 M-02: 병합 사실(PR 상세·파일·비교·main 끝)도 답한다. 변경 파일은 문서 하나(보호 대상 아님), 작성자는 ai-writer.
+  "  *git/ref/heads/main*) echo \"dddddddddddddddddddddddddddddddddddddddd\" ;;",
+  "  *compare/*) echo ahead ;;",
+  "  *pulls/7/files*) printf 'docs/context/x.md\\t\\n' ;;",
+  "  *pulls/7) printf '%s' '{\"state\":\"open\",\"base\":{\"ref\":\"dev\",\"sha\":\"'\"$FAKE_GH_BASE_SHA\"'\",\"repo\":{\"full_name\":\"ranikun-labs/oh-my-ai\"}},\"head\":{\"ref\":\"feat\",\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"repo\":{\"full_name\":\"ranikun-labs/oh-my-ai\"}},\"mergeable\":true,\"mergeable_state\":\"clean\",\"changed_files\":1,\"user\":{\"login\":\"ai-writer\"}}' ;;",
   "  *) echo \"모의 gh: 처리하지 않는 호출\" >&2; exit 1 ;;",
   "esac",
   "",
@@ -316,7 +321,11 @@ t("기록 시 원자적 쓰기 후 임시 파일을 남기지 않는다", () => 
 // ---- 2. 병합 훅 판정 ----
 // RPL-495 후속: 훅은 PR base 를 조회한다. 테스트는 네트워크 대신 고정 base 를 주입한다(기본 master). null 은 조회 실패다.
 let HOOK_BASE = "master";
-const hook = (command, cwd = "/tmp") => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command }, cwd }, env, { resolveBase: () => HOOK_BASE });
+// RPL-526 M-02: 병합 가드는 모든 병합 대상에서 PR 사실(HEAD·Base·파일·작성자)을 GitHub 에서 확인한다(보호 판정 fail-closed).
+// 이 테스트는 네트워크 대신 같은 HEAD·Base 의 고정 사실(문서 파일만 변경)을 주입해 영수증 판정을 그대로 검사한다.
+const HOOK_SHA_BASE = "c".repeat(40);
+const HOOK_FACTS = () => ({ headSha: SHA, baseRef: HOOK_BASE, baseSha: HOOK_SHA_BASE, files: ["docs/context/x.md"], prAuthor: "ai-writer" });
+const hook = (command, cwd = "/tmp") => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command }, cwd }, env, { resolveBase: () => HOOK_BASE, resolveBaseSha: () => HOOK_SHA_BASE, prFacts: HOOK_FACTS });
 const reasonOf = (out) => out?.hookSpecificOutput?.permissionDecisionReason ?? "";
 const apiMerge = (sha) => `gh api -X PUT repos/${REPO}/pulls/${PR}/merge -f merge_method=rebase${sha === undefined ? "" : ` -f sha=${sha}`}`;
 
@@ -692,8 +701,12 @@ function fakeGh() {
   const gh = (args) => {
     calls.push(args);
     if (args[1] === "-X") return JSON.stringify({ merged: true, sha: MERGE_SHA });
+    // RPL-526 M-02: 병합 사실(PR 상세·파일·비교·main 끝)도 주입한다. 변경 파일은 문서 하나(보호 대상 아님).
+    if (args[0].endsWith("/files")) return "docs/context/x.md\t\n";
+    if (args[0].includes("/git/ref/heads/main")) return "d".repeat(40) + "\n";
+    if (args[0].includes("/compare/")) return "ahead\n";
     const path = args[args.length - 1];
-    if (path.endsWith(`/pulls/${PR}`)) return JSON.stringify({ state: "open", base: { ref: "master" }, head: { sha: SHA }, mergeable: true, title: "fix" });
+    if (path.endsWith(`/pulls/${PR}`)) return JSON.stringify({ state: "open", base: { ref: "master", sha: "3".repeat(40), repo: { full_name: REPO } }, head: { sha: SHA, ref: "feat", repo: { full_name: REPO } }, mergeable: true, mergeable_state: "clean", changed_files: 1, user: { login: "ai-writer" }, title: "fix" });
     if (path.includes("/check-runs")) return JSON.stringify({ total_count: 1, check_runs: [{ name: "ci", status: "completed", conclusion: "success" }] });
     if (path.endsWith("/status")) return JSON.stringify({ statuses: [] });
     throw new Error(`unexpected ${args.join(" ")}`);
@@ -702,11 +715,17 @@ function fakeGh() {
 }
 const prOpts = { repo: REPO, pr: PR, sha: SHA, timeoutMin: 1, intervalSec: 30, dryRun: false };
 const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
+// RPL-526 M-02: 검증기는 PR 사실을 실제 gh 로 읽는다. 테스트는 실제 검증기에 같은 PR 의 고정 사실(문서만 변경, 작성자 있음)을 주입한다.
+const finishWithFacts = (opts, f) => finishPr(opts, {
+  ...f,
+  env,
+  verifyReceipt: (o) => verifyReviewReceipt({ ...o, prFacts: () => ({ headSha: SHA, baseRef: "master", baseSha: "3".repeat(40), files: ["docs/context/x.md"], prAuthor: "ai-writer" }) }),
+});
 
 {
   clearReceipts();
   const f = fakeGh();
-  const r = await finishPr(prOpts, { ...f, env });
+  const r = await finishWithFacts(prOpts, f);
   assert.equal(r.merged, false);
   assert.equal(r.stopped_reason, "review_receipt_missing");
   assert.equal(mergeCalls(f).length, 0, "검수 기록이 없으면 병합 API를 호출하지 않아야 한다");
@@ -717,7 +736,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
 {
   clearReceipts(); putReceipt({ head_sha: OTHER });
   const f = fakeGh();
-  const r = await finishPr(prOpts, { ...f, env });
+  const r = await finishWithFacts(prOpts, f);
   assert.equal(r.stopped_reason, "review_receipt_mismatch");
   assert.equal(mergeCalls(f).length, 0);
   n++;
@@ -726,7 +745,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
 {
   clearReceipts(); putReceipt();
   const f = fakeGh();
-  const r = await finishPr(prOpts, { ...f, env });
+  const r = await finishWithFacts(prOpts, f);
   assert.equal(r.merged, true);
   assert.equal(mergeCalls(f).length, 1);
   n++;
@@ -1581,7 +1600,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
 
   // (g) 훅: base 는 필요할 때만 조회한다. oh-my-ai 는 master 허용, main 차단, 조회 실패 차단.
   clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
-  const hookWith = (resolveBase) => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command: apiMerge(SHA) }, cwd: "/tmp" }, env, { resolveBase });
+  const hookWith = (resolveBase) => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command: apiMerge(SHA) }, cwd: "/tmp" }, env, { resolveBase, resolveBaseSha: () => HOOK_SHA_BASE, prFacts: () => ({ headSha: SHA, baseRef: resolveBase(), baseSha: HOOK_SHA_BASE, files: ["docs/context/x.md"], prAuthor: "ai-writer" }) });
   assert.equal(hookWith(() => "master"), null, "훅: oh-my-ai master 대상 low UNKNOWN 은 허용");
   assert.notEqual(hookWith(() => "main"), null, "훅: main 대상 UNKNOWN 은 차단");
   assert.notEqual(hookWith(() => null), null, "훅: base 조회 실패(null)면 차단");
@@ -1744,7 +1763,7 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
 
   // (4) merge_methods 를 squash 로 지정해도 넓어지지 않는다. 경고하고 rebase 로 둔다: squash 는 거부, rebase 는 허용.
   const squashPolicy = policyWith("squash", { merge_methods: { integration: "squash" } });
-  const hookWithPolicy = (command) => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command }, cwd: "/tmp" }, env, { policyPath: squashPolicy, resolveBase: () => "master" });
+  const hookWithPolicy = (command) => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command }, cwd: "/tmp" }, env, { policyPath: squashPolicy, resolveBase: () => "master", resolveBaseSha: () => HOOK_SHA_BASE, prFacts: HOOK_FACTS });
   assert.equal(denied(hookWithPolicy(apiMerge(SHA).replace("merge_method=rebase", "merge_method=squash"))), true, "정책이 squash 를 줘도 squash 병합은 거부해야 한다");
   assert.equal(hookWithPolicy(apiMerge(SHA)), null, "정책이 squash 를 줘도 rebase 병합은 허용한다(rebase 로 고정)");
   assert.equal(RR.loadBranchPolicy(squashPolicy).warnings.length, 1, "squash 지정은 경고해야 한다");
