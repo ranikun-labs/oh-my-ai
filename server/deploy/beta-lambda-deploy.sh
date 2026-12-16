@@ -43,6 +43,7 @@ entry_file_for() {
 }
 
 ENV_NAME=""
+OUT_PATH=""
 ACCOUNT="${LAMBDA_PILOT_ACCOUNT:-}"
 REGION="${LAMBDA_PILOT_REGION:-ap-northeast-2}"
 PROFILE="${LAMBDA_PILOT_PROFILE:-}"
@@ -86,6 +87,7 @@ parse_options() {
       --account) need_value "$@"; ACCOUNT="$2"; shift 2 ;;
       --region) need_value "$@"; REGION="$2"; shift 2 ;;
       --profile) need_value "$@"; PROFILE="$2"; shift 2 ;;
+      --out) need_value "$@"; OUT_PATH="$2"; shift 2 ;;
       -h|--help) usage; exit 0 ;;
       *) die "알 수 없는 옵션입니다. 사용법은 -h로 확인하세요." ;;
     esac
@@ -154,6 +156,37 @@ require_cmd() {
   for c in "$@"; do command -v "$c" >/dev/null 2>&1 || die "필요한 명령이 없습니다: $c"; done
 }
 
+# Beta 전용 패키지 (RPL-525). 공유 패키지 목록(build-package.sh·lambda-pilot.sh)은 바꾸지 않는다.
+# OAuth 배포 스크립트와 같은 방식: 추적 파일만 HEAD에서 꺼내고, 운영 의존성만 설치한 뒤 zip을 만든다. AWS를 부르지 않는다.
+# BETA_PACKAGE_SKIP_NPM=1이면 의존성 설치를 건너뛴다(오프라인 시험 전용, 그 패키지에는 node_modules가 없다).
+build_beta_package() {
+  require_cmd git zip tar
+  [ -n "$OUT_PATH" ] || die "package에는 --out <zip 경로>가 필요합니다."
+  local dirty
+  dirty="$(git -C "$REPO_DIR" status --porcelain -- "${PACKAGE_PATHS[@]}")" || die "git 상태를 확인하지 못했습니다."
+  if [ -n "$dirty" ]; then
+    printf '%s\n' "$dirty" >&2
+    die "Beta 패키지 입력에 커밋되지 않은 변경이나 추적되지 않은 파일이 있어 만들지 않습니다."
+  fi
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/beta-lambda-package.XXXXXX")"
+  local stage="$TMP_DIR/stage" head_sha
+  mkdir -p "$stage"
+  head_sha="$(git -C "$REPO_DIR" rev-parse HEAD)" || die "git HEAD를 읽지 못했습니다."
+  git -C "$REPO_DIR" archive --format=tar HEAD "${PACKAGE_PATHS[@]}" | tar -x -C "$stage"
+  if [ "${BETA_PACKAGE_SKIP_NPM:-0}" != "1" ]; then
+    require_cmd npm
+    ( cd "$stage/server" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund >&2 )
+  fi
+  rm -f "$OUT_PATH"
+  ( cd "$stage" && zip -qr -X "$OUT_PATH" server )
+  local digest
+  if command -v sha256sum >/dev/null 2>&1; then digest="$(sha256sum "$OUT_PATH" | cut -d' ' -f1)"; else digest="$(shasum -a 256 "$OUT_PATH" | cut -d' ' -f1)"; fi
+  printf 'head_sha=%s\n' "$head_sha"
+  printf 'package_zip=%s\n' "$OUT_PATH"
+  printf 'package_sha256=%s\n' "$digest"
+  log "Beta 패키지 생성 완료 (AWS 호출 없음)"
+}
+
 main() {
   COMMAND="${1:-}"
   if [ -z "$COMMAND" ] || [ "$COMMAND" = "-h" ] || [ "$COMMAND" = "--help" ]; then
@@ -162,11 +195,15 @@ main() {
   fi
   shift
   parse_options "$@"
+  if [ "$COMMAND" = "package" ]; then
+    build_beta_package
+    exit 0
+  fi
   if [ "$ENABLED" != "1" ]; then
     log "꺼짐: --enable 또는 BETA_LAMBDA_ENABLE=1이 없어 아무것도 하지 않았다 (AWS 호출 0건)."
     exit 0
   fi
-  [ "$COMMAND" = "deploy" ] || die "이 스크립트는 deploy만 지원합니다."
+  [ "$COMMAND" = "deploy" ] || die "이 스크립트는 deploy와 package만 지원합니다."
   check_feature_flag
   validate_inputs
   check_entry_points

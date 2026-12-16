@@ -23,8 +23,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-TAG_PROJECT="remote-harness-pilot"
-TAG_MANAGED="script"
+# 태그 기대값. 기본값은 기존 값이다. Terraform 태그가 다르면 OAUTH_TAG_PROJECT·OAUTH_TAG_MANAGED로 넘긴다 (RPL-525).
+TAG_PROJECT="${OAUTH_TAG_PROJECT:-remote-harness-pilot}"
+TAG_MANAGED="${OAUTH_TAG_MANAGED:-script}"
 TAG_COMPONENT="oauth-lambda"
 FUNCTION_TIMEOUT=10        # 초. lambda-entry.mjs의 응답 목표 10초와 맞춘다 (RESPONSE_DEADLINE_MS 9000)
 FUNCTION_MEMORY=256        # MB
@@ -149,7 +150,14 @@ validate_inputs() {
   [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || die "--account(또는 LAMBDA_PILOT_ACCOUNT)는 12자리 계정 ID여야 합니다."
   [[ "$REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || die "리전 형식이 올바르지 않습니다."
   [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,39}$ ]] || die "--name은 영문·숫자·하이픈 40자 이내여야 합니다."
+  # 실행 역할 이름: 입력(OAUTH_EXEC_ROLE)이 있으면 그 이름, 없으면 기존 규칙 <함수명>-<리전>-exec (RPL-525).
   local role="$NAME-$REGION-exec"
+  if [ -n "${OAUTH_EXEC_ROLE:-}" ]; then
+    [[ "$OAUTH_EXEC_ROLE" =~ ^[A-Za-z0-9+=,.@_-]{1,64}$ ]] || die "OAUTH_EXEC_ROLE 형식이 올바르지 않습니다(IAM 역할 이름 문자만, 64자 이내)."
+    role="$OAUTH_EXEC_ROLE"
+  fi
+  [[ "$TAG_PROJECT" =~ ^[A-Za-z0-9._:/=+@-]{1,256}$ ]] || die "OAUTH_TAG_PROJECT 형식이 올바르지 않습니다."
+  [[ "$TAG_MANAGED" =~ ^[A-Za-z0-9._:/=+@-]{1,256}$ ]] || die "OAUTH_TAG_MANAGED 형식이 올바르지 않습니다."
   [ "${#role}" -le 64 ] || die "--name이 너무 깁니다 (역할 이름 64자 제한)."
   [[ "$OAUTH_TOKEN_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_TOKEN_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
   [[ "$OAUTH_ACCOUNT_STATUS_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_ACCOUNT_STATUS_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."

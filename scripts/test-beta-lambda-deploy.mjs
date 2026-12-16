@@ -121,3 +121,25 @@ test("T7 쓰기 명령은 진입점 검사 뒤에만 나온다(정적 순서 검
   // 현재 HEAD에는 쓰기 호출이 없다(진입점 누락으로 연결하지 않음). 쓰기가 생기면 진입점 검사 뒤에만 와야 한다.
   assert.ok(firstWrite === -1 || firstWrite > entryCheck, "쓰기 호출은 진입점 검사 뒤에 있어야 한다");
 });
+
+// ---- RPL-525 추가: Beta 전용 패키지. 공유 패키지 목록(build-package.sh·lambda-pilot.sh)은 건드리지 않는다.
+test("P1 FAIL→PASS: package 명령은 server/beta 진입점 2개를 담은 Beta 전용 zip을 만든다(AWS 호출 0건, 오프라인 의존성 생략)", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "beta-pkg-test-"));
+  const zip = path.join(dir, "beta.zip");
+  const r = spawnSync("bash", [SCRIPT, "package", "--out", zip], {
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, HOME: dir, TMPDIR: dir, BETA_PACKAGE_SKIP_NPM: "1" },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.existsSync(zip), true);
+  const list = spawnSync("unzip", ["-Z1", zip], { encoding: "utf8" }).stdout.split("\n");
+  assert.ok(list.includes("server/beta/lambda-public.mjs"), "공개 진입점이 들어 있어야 한다");
+  assert.ok(list.includes("server/beta/lambda-operator.mjs"), "운영자 진입점이 들어 있어야 한다");
+  assert.equal(list.some((l) => l.startsWith("server/src/") || l.startsWith("server/oauth/")), false, "MCP·OAuth 코드는 넣지 않는다");
+  assert.match(r.stdout, /package_sha256=[0-9a-f]{64}/);
+});
+
+test("P2: 공유 패키지 목록(build-package.sh)에는 server/beta가 없다(기존 시험과 같은 목록 유지)", () => {
+  const src = fs.readFileSync(path.join(ROOT, "scripts", "deploy", "build-package.sh"), "utf8");
+  assert.equal(/server\/beta/.test(src), false);
+});

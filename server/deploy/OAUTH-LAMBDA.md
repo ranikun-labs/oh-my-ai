@@ -261,3 +261,18 @@ Owner 승인 전 필요한 것:
 - MCP 함수에 `OAUTH_MCP_AUTH`를 켜면 MCP 함수도 토큰·계정 테이블을 읽는다 (`server/src/lambda.mjs`, `server/oauth/runtime-verifier.mjs`). 그 권한은 MCP 실행 역할 쪽의 별도 초안이 필요하다. 이 문서는 OAuth 함수만 다룬다.
 - 커스텀 도메인(PR #465)은 이 경로와 겹치지 않는다. 그 PR의 `lambda-pilot.sh` 변경과 충돌하지 않도록 이 경로는 별도 스크립트로 만들었다. 공개 노출 연결은 후속 PR이다.
 - 드레인 (`scheduled-drain.mjs`) 연결은 CICD 몫이다 (NOT_RUN).
+
+## 7. DEV 함수 이름과 실행 역할 입력 예 (RPL-525)
+
+- 실제 DEV 함수 이름은 `dev-platform-oauth`이고, 실행 역할은 `dev-platform-oauth-exec`다(Infra 확인, 2026-12-16 Apply로 생성).
+- 기본 규칙(`<함수명>-<리전>-exec`)은 이 역할을 찾지 못한다. 그래서 역할 이름을 입력으로 준다. 함수 이름 기본값은 바꾸지 않는다.
+- 예시(값은 운영 세션에서 채운다, 계정 ID는 여기에 쓰지 않는다):
+
+```bash
+OAUTH_EXEC_ROLE=dev-platform-oauth-exec \
+server/deploy/oauth-lambda-deploy.sh deploy --enable --account <AWS 계정 ID> --name dev-platform-oauth
+```
+
+- 태그 기대값: 스크립트 기본은 `Project=remote-harness-pilot`, `ManagedBy=script`다. Terraform 원본 태그와 대조할 수 없었다(UNKNOWN). 다르면 `OAUTH_TAG_PROJECT`, `OAUTH_TAG_MANAGED`로 기대값을 넘긴다.
+- 확인된 불일치(보고용): platform-infra `origin/main`의 `devai-api-domains.tf:136`은 OAuth 허용 ARN을 아직 `ranikun-remote-harness-pilot-oauth`로 고정한다. `dev-platform-oauth`와 맞지 않는다. 라우트 연결 전에 Infra가 맞춰야 한다.
+- 입력이 없으면 기존 규칙을 그대로 쓴다. 역할 이름 형식이 잘못되면 AWS 쓰기 전에 중단한다.

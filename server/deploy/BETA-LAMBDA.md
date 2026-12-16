@@ -75,3 +75,11 @@
 - signup-link 진입점과 HTTP 경로: 없음 (A8과 묶여 별도 배정).
 - 공개 함수 라우트 분리 (apply·invite-accept를 함수별로 나눌지 하나로 묶을지): Order·Infra 결정 대기. 현재는 같은 진입점을 쓴다.
 - `devai_beta_function_arn` 입력, 기능 활성화, Infra Apply: 범위 밖.
+
+## 7. Beta 전용 패키지 (RPL-525 추가)
+
+- 명령: `server/deploy/beta-lambda-deploy.sh package --out <zip 경로>`. AWS를 부르지 않는다. `--enable`도 필요 없다.
+- 내용: `server/beta`와 운영 의존성만. 추적 파일만 HEAD에서 꺼낸다. 커밋되지 않은 변경이 있으면 만들지 않는다.
+- 공유 패키지 목록(`scripts/deploy/build-package.sh`, `server/deploy/lambda-pilot.sh`)은 바꾸지 않는다. MCP 패키지와 두 목록의 일치 시험은 그대로다.
+- 오프라인 시험: `BETA_PACKAGE_SKIP_NPM=1`이면 의존성을 설치하지 않는다. 그 패키지는 운영용이 아니다.
+- 함수 이름 예: DEV 이름은 `dev-platform-devai-beta-<함수>`이고, 역할은 Terraform 규칙 `<함수 이름>-exec`이다(`beta-devai-iam.tf:4`).
