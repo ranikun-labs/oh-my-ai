@@ -16,7 +16,7 @@ import { createOAuthService } from "./handler.mjs";
 import { createOAuthLambdaHandler } from "./lambda-entry.mjs";
 import { createConsentStore, createFamilyCompletion, createGrantBacklink, createGrantSeal, grantIdsOf, isValidConsent } from "./consent-store.mjs";
 import { createDynamoAdapterFactory, createDynamoReadStore, pkFor } from "./dynamo-adapter.mjs";
-import { CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider-config.mjs";
+import { CHATGPT_CALLBACK_URI, CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider-config.mjs";
 import { createDisconnectService, createFamilyRevoke } from "./disconnect.mjs";
 import { createDisconnectConsume, createDisconnectStart } from "./disconnect-flow.mjs";
 import { createBacklinkEnumerator } from "./backlink-proof.mjs";
@@ -157,7 +157,7 @@ export async function assembleOAuthLambda(env, deps) {
     const grantSeal = createGrantSeal({ client, commands, tableName: cfg.consentTable });
     const clients = [{
       client_id: cfg.clientId,
-      redirect_uris: [CLAUDE_CALLBACK_URI],
+      redirect_uris: [CLAUDE_CALLBACK_URI, CHATGPT_CALLBACK_URI],
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: "none",
