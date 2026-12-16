@@ -65,6 +65,13 @@ export const applicationPk = (email) => `BetaApplication#${emailKey(email)}`;
 export const tokenLookupPk = (tokenHash) => `BetaInviteToken#${tokenHash}`;
 export const signupTicketPk = (ticketHash) => `BetaSignupTicket#${ticketHash}`;
 export const sendRecordPk = (email) => `BetaInviteSend#${emailKey(email)}`;
+// 신청 세대 번호 카운터(이메일 기준, 단조 증가). 신청을 삭제해도 지우지 않는다(삭제 뒤 새 세대가 옛 번호보다 커야 한다).
+export const generationSeqPk = (email) => `BetaGenerationSeq#${emailKey(email)}`;
+// 세대 순서 판정(단일 출처): 기록이 없거나, 기록의 세대가 내 세대보다 작을 때만 쓴다. 같은 세대·더 새 세대의 기록은 덮지 않는다.
+export const GENERATION_CLAIM = Object.freeze({
+  condition: "attribute_not_exists(#pk) OR attribute_not_exists(#generation) OR #generation < :generation",
+  names: { "#pk": "pk", "#generation": "generation" },
+});
 
 // 가입 티켓 TTL(24시간). Owner 채택 2026-12-14.
 export const SIGNUP_TICKET_TTL_SECONDS = 24 * 60 * 60;
@@ -302,6 +309,8 @@ export async function lookupSignupState(identityPort, applicationId) {
  * 반환: changed는 이번 호출이 전이했는지, signedUp은 결과적으로 signed_up인지다.
  */
 export async function markSignedUp(table, app, accountId, now, { requireLiveTicket = true, applicationId } = {}) {
+  // 세대 결합은 필수다(D475 R6 M02). 세대 없이 쓰는 호출 경로를 남기지 않는다.
+  if (typeof applicationId !== "string" || applicationId === "") throw new Error("markSignedUp: applicationId가 필요하다");
   const at = now();
   const names = {
     "#signupState": "signupState",
