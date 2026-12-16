@@ -93,7 +93,7 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     const deny = async () => {
       // 발급 불가 상태를 원자적으로 닫는다(D7). 이미 닫혔으면(동시 요청 또는 재접근) 재동의 안내 없이 access_denied로 끝낸다.
       // 만료 판정 시각은 쓰기 직전에 새로 읽는다(R6-M02). 핸들러 시작 때의 at을 다시 쓰지 않는다.
-      const { closed: justClosed } = await consentStore.closeAuthorizationTransaction({ transactionId, at: now() }).catch((err) => {
+      const { closed: justClosed } = await consentStore.closeAuthorizationTransaction({ transactionId }).catch((err) => {
         if (err instanceof StorageUnavailableError) return { closed: null };
         throw err;
       });
@@ -120,7 +120,7 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
         if (!isNumber(tx.epochAtStart)) return deny();
         await consentStore.pinAuthorizationBinding({
           transactionId, accountId, clientId, consentRef: record.consentRef, consentedAt: record.consentedAt,
-          version: record.consentVersion, epochAtStart: tx.epochAtStart, at: now(),
+          version: record.consentVersion, epochAtStart: tx.epochAtStart,
         });
         pinned = await consentStore.getAuthorizationTransaction(transactionId);
       }
@@ -136,7 +136,7 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     //     여기서 쓰는 issuedAt은 예약이다. 실제 Grant 저장(6)이 끝나야 발급이 확정된다. 예약 뒤 저장이 실패하면 예약은 남고 Grant는 없다(fail-closed).
     let claimed;
     try {
-      claimed = await consentStore.claimAuthorizationIssue({ transactionId, accountId, clientId, at: now(), bound: pinned.bound });
+      claimed = await consentStore.claimAuthorizationIssue({ transactionId, accountId, clientId, bound: pinned.bound });
     } catch (err) {
       if (err instanceof StorageUnavailableError) return UNAVAILABLE();
       throw err;
