@@ -7,7 +7,7 @@
 # 안전 규칙
 # - 공개 URL을 만들지 않는다. create-function-url-config·add-permission을 부르지 않는다.
 #   함수에 공개 URL이 이미 있으면 바꾸기 전에 중단한다. 커스텀 도메인 연결은 후속 PR이다.
-# - IAM 쓰기를 하지 않는다. 실행 역할은 미리 있어야 하고(소유 태그 Project=remote-harness-pilot, ManagedBy=script),
+# - IAM 쓰기를 하지 않는다. 실행 역할은 미리 있어야 하고(소유 태그 RanikunRuntime=password-dev, OAUTH_TAG_KEY·OAUTH_TAG_VALUE로 바꿀 수 있음),
 #   없으면 아무것도 바꾸지 않고 중단한다. 역할 정책은 server/deploy/OAUTH-LAMBDA.md의 Owner 게이트로 따로 적용한다.
 # - 동시 실행 상한을 쓰지 않는다(put-function-concurrency 없음). 정지 기능도 없다.
 # - 환경변수는 RPL-448 조립(server/oauth/assemble.mjs)이 읽는 이름만 넣는다. 필수 8개 + 연결 해제용 선택 2개. 값은 출력하지 않는다.
@@ -23,8 +23,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-TAG_PROJECT="remote-harness-pilot"
-TAG_MANAGED="script"
+# 소유 확인 태그(Infra 확인값, RPL-448 D472-R10): 함수·실행 역할·로그 그룹은 이 태그 하나만 가진다. 입력으로 바꿀 수 있다.
+OAUTH_TAG_KEY="${OAUTH_TAG_KEY:-RanikunRuntime}"
+OAUTH_TAG_VALUE="${OAUTH_TAG_VALUE:-password-dev}"
 TAG_COMPONENT="oauth-lambda"
 FUNCTION_TIMEOUT=10        # 초. lambda-entry.mjs의 응답 목표 10초와 맞춘다 (RESPONSE_DEADLINE_MS 9000)
 FUNCTION_MEMORY=256        # MB
@@ -150,6 +151,8 @@ validate_inputs() {
   [[ "$REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || die "리전 형식이 올바르지 않습니다."
   [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,39}$ ]] || die "--name은 영문·숫자·하이픈 40자 이내여야 합니다."
   # Terraform(platform-infra lambda-dynamodb-iam.tf)이 만드는 역할 이름은 <함수 이름>-exec이며 리전을 붙이지 않는다.
+  [[ "$OAUTH_TAG_KEY" =~ ^[A-Za-z0-9]{1,64}$ ]] || die "환경변수 OAUTH_TAG_KEY는 영문·숫자 64자 이내여야 합니다 (값은 출력하지 않음)."
+  [[ "$OAUTH_TAG_VALUE" =~ ^[A-Za-z0-9_.:-]{1,128}$ ]] || die "환경변수 OAUTH_TAG_VALUE 형식이 올바르지 않습니다 (값은 출력하지 않음)."
   local role="$NAME-exec"
   [ "${#role}" -le 64 ] || die "--name이 너무 깁니다 (역할 이름 64자 제한)."
   [[ "$OAUTH_TOKEN_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_TOKEN_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
@@ -195,27 +198,24 @@ log_group_exists() {
 }
 
 function_owned() {
-  local arn p m
+  local arn p
   arn="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" --query FunctionArn --output text)" \
     || die "함수 ARN을 읽지 못했습니다."
-  p="$(aws_probe aws_cli lambda list-tags --resource "$arn" --query Tags.Project --output text)" || die "함수 태그를 읽지 못했습니다."
-  m="$(aws_probe aws_cli lambda list-tags --resource "$arn" --query Tags.ManagedBy --output text)" || die "함수 태그를 읽지 못했습니다."
-  [ "$p" = "$TAG_PROJECT" ] && [ "$m" = "$TAG_MANAGED" ]
+  p="$(aws_probe aws_cli lambda list-tags --resource "$arn" --query "Tags.$OAUTH_TAG_KEY" --output text)" || die "함수 태그를 읽지 못했습니다."
+  [ "$p" = "$OAUTH_TAG_VALUE" ]
 }
 
 role_owned() {
-  local p m
-  p="$(aws_probe aws_cli iam list-role-tags --role-name "$ROLE" --query "Tags[?Key=='Project'].Value | [0]" --output text)" || die "역할 태그를 읽지 못했습니다."
-  m="$(aws_probe aws_cli iam list-role-tags --role-name "$ROLE" --query "Tags[?Key=='ManagedBy'].Value | [0]" --output text)" || die "역할 태그를 읽지 못했습니다."
-  [ "$p" = "$TAG_PROJECT" ] && [ "$m" = "$TAG_MANAGED" ]
+  local p
+  p="$(aws_probe aws_cli iam list-role-tags --role-name "$ROLE" --query "Tags[?Key=='$OAUTH_TAG_KEY'].Value | [0]" --output text)" || die "역할 태그를 읽지 못했습니다."
+  [ "$p" = "$OAUTH_TAG_VALUE" ]
 }
 
 log_group_owned() {
-  local arn p m
+  local arn p
   arn="arn:aws:logs:$REGION:$ACCOUNT:log-group:$LOG_GROUP"
-  p="$(aws_probe aws_cli logs list-tags-for-resource --resource-arn "$arn" --query tags.Project --output text)" || die "로그 그룹 태그를 읽지 못했습니다."
-  m="$(aws_probe aws_cli logs list-tags-for-resource --resource-arn "$arn" --query tags.ManagedBy --output text)" || die "로그 그룹 태그를 읽지 못했습니다."
-  [ "$p" = "$TAG_PROJECT" ] && [ "$m" = "$TAG_MANAGED" ]
+  p="$(aws_probe aws_cli logs list-tags-for-resource --resource-arn "$arn" --query "tags.$OAUTH_TAG_KEY" --output text)" || die "로그 그룹 태그를 읽지 못했습니다."
+  [ "$p" = "$OAUTH_TAG_VALUE" ]
 }
 
 # 쓰기 전 점검. 하나라도 어긋나면 아무것도 바꾸지 않고 중단한다.
@@ -286,7 +286,7 @@ ensure_log_group() {
     log "로그 그룹 존재: $LOG_GROUP (소유 확인 통과)"
   else
     aws_cli logs create-log-group --log-group-name "$LOG_GROUP" \
-      --tags "Project=$TAG_PROJECT,ManagedBy=$TAG_MANAGED" >/dev/null
+      --tags "$OAUTH_TAG_KEY=$OAUTH_TAG_VALUE" >/dev/null
     record "로그 그룹 $LOG_GROUP"
   fi
   aws_cli logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$LOG_RETENTION_DAYS" >/dev/null
@@ -315,7 +315,7 @@ create_function() {
     --role "$ROLE_ARN" --runtime "$RUNTIME" --handler "$HANDLER" \
     --architectures "$ARCHITECTURE" --memory-size "$FUNCTION_MEMORY" --timeout "$FUNCTION_TIMEOUT" \
     --zip-file "fileb://$PKG_ZIP" --environment "file://$ENV_FILE" --description "src=$DEPLOY_SHA" \
-    --tags "Project=$TAG_PROJECT,ManagedBy=$TAG_MANAGED,Component=$TAG_COMPONENT" >/dev/null \
+    --tags "$OAUTH_TAG_KEY=$OAUTH_TAG_VALUE,Component=$TAG_COMPONENT" >/dev/null \
     || die "함수 생성 실패. 자세한 오류는 위 AWS 출력을 보세요."
   record "Lambda 함수 $NAME (공개 URL 없음, 동시 실행 상한 없음)"
   aws_cli lambda wait function-active --function-name "$NAME"

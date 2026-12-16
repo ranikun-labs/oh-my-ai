@@ -503,11 +503,49 @@ class DynamoAdapter {
       } catch (err) {
         if (err?.name !== "ConditionalCheckFailedException") throw err;
         const grantId = await this.reuseGrantId(pk);
+        // D472-R10-m01: /revoke가 회전과 경쟁해 졌다. 재사용 탐지가 아니므로 Grant·기존 AT·소비 기록은 그대로 두고,
+        // 경쟁으로 새로 생긴 미소비 RT만 폐기한다. grant 전체 폐기는 /token의 실제 재사용 탐지에서만 한다.
+        if (revocationScope.getStore() === true) {
+          if (grantId) await this.discardRacingRefreshTokens(grantId);
+          return;
+        }
         if (grantId) await this.revokeGrantRecord(grantId);
       }
       return;
     }
     await this.send(new this.c.DeleteCommand({ TableName: this.tableName, Key: { pk } }));
+  }
+
+  /**
+   * D472-R10-m01: /revoke 경쟁 정리. 같은 grant의 미소비 RefreshToken만 지운다.
+   * Grant·AccessToken·소비된 RT(재사용 탐지 증거, 계약 §4.5)는 건드리지 않는다.
+   */
+  async discardRacingRefreshTokens(grantId) {
+    let startKey;
+    do {
+      const res = await this.send(new this.c.QueryCommand({
+        TableName: this.tableName,
+        IndexName: "grantId-index",
+        KeyConditionExpression: "#g = :g",
+        ExpressionAttributeNames: { "#g": "grantId" },
+        ExpressionAttributeValues: { ":g": grantId },
+        ExclusiveStartKey: startKey,
+      }));
+      for (const item of res?.Items ?? []) {
+        if (!String(item.pk).startsWith("RefreshToken#")) continue;
+        try {
+          await this.send(new this.c.DeleteCommand({
+            TableName: this.tableName,
+            Key: { pk: item.pk },
+            ConditionExpression: "attribute_not_exists(#consumed)",
+            ExpressionAttributeNames: { "#consumed": "consumed" },
+          }));
+        } catch (err) {
+          if (err?.name !== "ConditionalCheckFailedException") throw err; // 소비된 RT: 보존
+        }
+      }
+      startKey = res?.LastEvaluatedKey;
+    } while (startKey);
   }
 
   /**
