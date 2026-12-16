@@ -7,7 +7,7 @@
 // 저장 규칙:
 //   - 신청 레코드 pk = "BetaApplication#" + sha256(정규화 이메일). 이메일 원문은 키에 쓰지 않는다.
 //   - 초대 토큰 조회 항목 pk = "BetaInviteToken#" + sha256(토큰). 토큰 원문은 어디에도 저장하지 않는다.
-//   - 발송 기록 pk = "BetaInviteSend#" + sha256(정규화 이메일). 승인 1건당 1개다.
+//   - 발송 기록 pk = "BetaInviteSend#" + sha256(신청 ID). 신청 1건당 1개다. 세대 순서 비교는 하지 않는다.
 //
 // 범위 밖(중요): 이메일 주소가 같다는 이유로 기존 계정과 자동 결합하지 않는다.
 //   계정 결합은 이 모듈 범위가 아니다. 가입 흐름이 별도로 판단한다.
@@ -64,7 +64,8 @@ export const emailKey = (email) => sha256Hex(email);
 export const applicationPk = (email) => `BetaApplication#${emailKey(email)}`;
 export const tokenLookupPk = (tokenHash) => `BetaInviteToken#${tokenHash}`;
 export const signupTicketPk = (ticketHash) => `BetaSignupTicket#${ticketHash}`;
-export const sendRecordPk = (email) => `BetaInviteSend#${emailKey(email)}`;
+// 발송 기록 pk는 신청 ID(applicationId)의 해시다(R7 MAJOR-01). 신청마다 기록이 갈라지므로 옛 신청의 작업이 새 신청 기록을 건드릴 수 없다.
+export const sendRecordPk = (applicationId) => `BetaInviteSend#${sha256Hex(applicationId)}`;
 // 세대 결합 판정(단일 출처, D475 R6-m01): 읽은 신청 세대와 현재 기록의 세대가 같은지 본다. 재조회 판정에 이 함수만 쓴다.
 export const sameGeneration = (item, applicationId) =>
   typeof applicationId === "string" && applicationId !== "" && item?.applicationId === applicationId;
@@ -73,11 +74,6 @@ export const generationCondition = (applicationId) => ({
   condition: "#applicationId = :aid",
   names: { "#applicationId": "applicationId" },
   values: { ":aid": applicationId },
-});
-// 세대 순서 판정(단일 출처): 기록이 없거나, 기록의 세대가 내 세대보다 작을 때만 쓴다. 같은 세대·더 새 세대의 기록은 덮지 않는다.
-export const GENERATION_CLAIM = Object.freeze({
-  condition: "attribute_not_exists(#pk) OR attribute_not_exists(#generation) OR #generation < :generation",
-  names: { "#pk": "pk", "#generation": "generation" },
 });
 
 // 가입 티켓 TTL(24시간). Owner 채택 2026-12-14.

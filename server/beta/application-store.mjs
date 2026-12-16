@@ -17,14 +17,9 @@ import {
 // 신청 ID 길이(바이트). 16바이트 이상의 랜덤 값이다. 이메일에서 계산하지 않는다.
 export const APPLICATION_ID_BYTES = 32;
 
-// 신청 세대 번호(generation)는 신청 생성 시각(초)을 2^20으로 곱한 값이다. 같은 프로세스 안에서는 엄격히 증가한다.
-// 이메일별 카운터 행을 두지 않는다(삭제 뒤에도 이메일 파생 값이 남는 것을 막기 위함). 시계가 뒤로 가거나 여러 인스턴스가 같은 초에 만들면 순서 보장이 깨진다(PR 알려진 한계).
-const GENERATION_SHIFT = 2 ** 20;
-let lastGeneration = 0;
-export function nextGenerationFromClock(ts) {
-  lastGeneration = Math.max(ts * GENERATION_SHIFT, lastGeneration + 1);
-  return lastGeneration;
-}
+// 신청 세대 번호 없음(R7 MAJOR-01). 신청의 정체는 랜덤 신청 ID(applicationId) 하나다.
+// 세대 번호는 프로세스 로컬 시계로 만들어 Lambda 인스턴스 사이에서 순서가 뒤집혔고, 순서 비교의 근거가 되면 안 된다.
+// 그래서 세대 번호를 만들지 않고, 모든 조건부 쓰기는 applicationId 일치만 본다.
 
 // 외부에 돌려주는 신청 뷰. 토큰 관련 필드는 제외한다.
 export function toApplicationView(item) {
@@ -55,12 +50,9 @@ export function createApplicationStore({ client, commands, tableName, now = nowS
     const ts = now();
     // 신청 ID는 신청을 처음 만들 때 한 번 랜덤으로 뽑고 바꾸지 않는다. 이메일로는 계산할 수 없다.
     // Identity 결합은 이 값으로만 한다. 이메일 키(pk)는 레코드 조회와 멱등 판정에만 쓴다.
-    // 신청 세대 번호(D475 R6 M01): 같은 이메일 안에서 단조 증가한다. 신청을 지워도 카운터는 남으므로 새 세대는 옛 세대보다 크다.
-    const generation = nextGenerationFromClock(ts);
     const item = {
       pk: applicationPk(normalized),
       applicationId: randomBytes(APPLICATION_ID_BYTES).toString("base64url"),
-      generation,
       email: normalized,
       name: cleanName,
       introduction: cleanIntro,
