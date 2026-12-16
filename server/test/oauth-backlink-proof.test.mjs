@@ -510,3 +510,28 @@ describe("R8 MAJOR · Grant 쓰기는 백링크와 같은 트랜잭션에서 Aut
     assert.equal((grantIdsOf(ddb.rawGet(CONS2, { pk: consentKey(ACC, CLI) })) ?? []).includes("g-race"), false, "백링크도 남지 않는다(한 트랜잭션)");
   });
 });
+
+describe("R9 · 토큰 쓰기 지점: Grant 발급 뒤 토큰 저장 직전에 폐기되면 토큰을 저장하지 않는다", () => {
+  test("Grant는 살아 있다가 토큰 Put 직전에 폐기되면 AccessToken을 저장하지 않는다(경합 회귀 가드)", async () => {
+    const TOK3 = "live-token-table-r9";
+    const ddb = createFakeDynamo({ schemas: { [TOK3]: Object.freeze(["pk"]) } });
+    ddb.rawPut(TOK3, { pk: "Grant#g-tok", model: "Grant", grantId: "g-tok", accountId: ACC, clientId: CLI, consentedAt: T_OLD });
+    let revoked = false;
+    const hooked = {
+      config: { maxAttempts: 1 },
+      send: async (cmd) => {
+        const tokenWrite = cmd instanceof fakeCommands.TransactWriteCommand
+          && cmd.input.TransactItems.some((t) => t.Put && String(t.Put.Item?.pk).startsWith("AccessToken#"));
+        if (tokenWrite && !revoked) {
+          revoked = true;
+          ddb.rawPut(TOK3, { ...ddb.rawGet(TOK3, { pk: "Grant#g-tok" }), revoked: T_LATE });
+        }
+        return ddb.client.send(cmd);
+      },
+    };
+    const adapter = createDynamoAdapterFactory({ client: hooked, commands: fakeCommands, tableName: TOK3, now: () => T_OLD })("AccessToken");
+    await assert.rejects(adapter.upsert("at-race", { accountId: ACC, clientId: CLI, grantId: "g-tok" }, 3600));
+    assert.equal(revoked, true, "전제: 토큰 쓰기 직전에 Grant가 폐기됐다");
+    assert.equal(ddb.rawGet(TOK3, { pk: pkFor("AccessToken", "at-race") }), undefined, "폐기된 Grant로는 토큰을 저장하지 않는다");
+  });
+});
