@@ -52,7 +52,7 @@ test("허용되지 않은 동작은 쓰기 없이 거부한다", async () => {
   const r = await s.entry.handle({ action: "drop-table" }, s.ctx());
   assert.deepEqual(r, { ok: false, reason: "unknown_action" });
   assert.equal(dumpText(s.fake), before);
-  assert.deepEqual(OPERATOR_ACTIONS, ["list", "approve", "reject", "reissue", "delete-request"]);
+  assert.deepEqual(OPERATOR_ACTIONS, ["list", "approve", "reject", "reissue", "delete-request", "resend-invite"]);
 });
 
 test("payload의 isOwner·role·accountId는 인증 근거로 쓰지 않는다(무시한다)", async () => {

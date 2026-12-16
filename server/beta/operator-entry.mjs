@@ -18,13 +18,13 @@ import { createApplicationStore } from "./application-store.mjs";
 import { createOperator } from "./operator.mjs";
 import { createOwnerContext } from "./owner-context.mjs";
 
-export const OPERATOR_ACTIONS = Object.freeze(["list", "approve", "reject", "reissue", "delete-request"]);
+export const OPERATOR_ACTIONS = Object.freeze(["list", "approve", "reject", "reissue", "delete-request", "resend-invite"]);
 const LIST_PAGE_LIMIT = 20; // 스캔 페이지 상한(안전 상한). 넘으면 truncated로 알린다.
 const STATUS_FILTER = new Set([APPLICATION_STATUS.PENDING, APPLICATION_STATUS.APPROVED, APPLICATION_STATUS.REJECTED]);
 const DELETE_APPLICATION_ID_MAX_LENGTH = 128; // 신청 ID는 base64url 43자다. 여유를 두고 상한을 건다.
 const DELETE_MAX_ATTEMPTS = 3; // 삭제 조건 충돌 시 다시 읽어 재시도하는 상한(무한 재시도 금지).
 
-export function createOperatorEntry({ client, commands, tableName, identityPort, now = nowSeconds, logger = console }) {
+export function createOperatorEntry({ client, commands, tableName, identityPort, now = nowSeconds, logger = console, inviteSendFlow }) {
   if (!client || !commands || typeof tableName !== "string" || tableName === "") throw new BetaInputError("운영자 진입점 저장소 주입이 없다");
   const apps = createApplicationStore({ client, commands, tableName, now });
   const operator = createOperator({ client, commands, tableName, identityPort, now });
@@ -56,7 +56,9 @@ export function createOperatorEntry({ client, commands, tableName, identityPort,
       for (const it of out.Items ?? []) {
         // 개인정보(이름·이메일·소개)는 목록에 싣지 않는다. 운영자는 신청 ID와 상태로 확인한다.
         // 만료된 대기 신청은 expired로 보인다(논리 만료). 저장 상태는 바꾸지 않는다.
-        items.push({ applicationId: it.applicationId, status: isPendingExpired(it, now()) ? "expired" : it.status, createdAt: it.createdAt, decidedAt: it.decidedAt });
+        // 승인 신청은 발송 상태를 함께 보인다(발송 기록은 신청 ID로 읽는다). 실패·불명은 실패로 보인다(성공처럼 보이지 않는다).
+        const sendState = it.status === APPLICATION_STATUS.APPROVED ? ((await table.get(sendRecordPk(it.applicationId)))?.status ?? "none") : undefined;
+        items.push({ applicationId: it.applicationId, status: isPendingExpired(it, now()) ? "expired" : it.status, createdAt: it.createdAt, decidedAt: it.decidedAt, ...(sendState !== undefined ? { sendState } : {}) });
       }
       if (out.LastEvaluatedKey === undefined) return { items, truncated: false };
       startKey = out.LastEvaluatedKey;
@@ -158,6 +160,16 @@ export function createOperatorEntry({ client, commands, tableName, identityPort,
         if (!r.ok) return { ok: false, reason: r.reason, applied: r.applied };
         // 재발급 토큰은 이 응답으로만 나간다(로그에는 쓰지 않는다). 운영 절차에서 전달 후 폐기한다.
         return { ok: true, token: r.token, expiresAt: r.expiresAt, inviteGen: r.inviteGen };
+      }
+      case "resend-invite": {
+        if (typeof inviteSendFlow?.resendFailedInvite !== "function") return { ok: false, reason: "not_configured" };
+        const r = await inviteSendFlow.resendFailedInvite({ email: event.email, applicationId: event.applicationId });
+        if (r.status === "sent") return { ok: true, status: "sent", recorded: r.recorded !== false };
+        // 실패·불명은 성공으로 보이지 않는다. 불명(send_unknown)은 자동 재발송하지 않고 사람이 확인하게 한다.
+        if (r.status === "send_failed") return { ok: false, reason: "send_failed", sendState: "send_failed" };
+        if (r.status === "send_unknown") return { ok: false, reason: "send_unknown", sendState: "send_unknown", message: "결과 불명, 수동 확인 필요" };
+        if (r.status === "resend_rejected") return { ok: false, reason: "resend_rejected", detail: r.reason, ...(r.sendState ? { sendState: r.sendState } : {}) };
+        return { ok: false, reason: r.status };
       }
       case "delete-request": {
         const r = await deleteApplication({ email: event.email, applicationId: event.applicationId });
