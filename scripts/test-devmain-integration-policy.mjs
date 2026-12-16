@@ -54,7 +54,10 @@ const verifyAt = (base, branchPolicy) => {
   // 영수증 파일은 테스트마다 새로 쓴다(이력 디렉터리 충돌 방지).
   rmSync(ROOT, { recursive: true, force: true });
   writeReviewReceipt(lowUnknown(), { root: ROOT });
-  return verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, policyPath: DEFAULT_POLICY_PATH, base, branchPolicy });
+  // RPL-526: 병합 판정은 PR 사실(HEAD·Base 이름·Base SHA)을 대조한다. 같은 base 의 고정 사실을 주입한다(기대값·단언은 그대로).
+  const baseSha = "4".repeat(40);
+  const prFacts = () => ({ headSha: SHA, baseRef: base, baseSha, files: ["docs/context/x.md"], prAuthor: "ai-writer" });
+  return verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, policyPath: DEFAULT_POLICY_PATH, base, baseSha, prFacts, branchPolicy });
 };
 
 // 작업 트리 정책(trust=file): 이 브랜치가 바꾼 정책 파일을 그대로 읽는다.
