@@ -451,7 +451,9 @@ t("RPL-366-11 (MAJOR-02 FAIL→PASS). API base SHA 와 로컬 추적 ref 가 다
   const p = ++gpr; gfull(p, GA);
   const stale = gverify(p, GA, "dev", GB); // 로컬 ref 는 GR0, API base 는 GB → 불일치
   assert.equal(stale.ok, false);
-  assert.match(stale.message, /변경 파일을 확인할 수 있을 때만/);
+  // RPL-526 B(승인된 환경 오류 사유 구분): 거부 자체(ok=false)는 그대로이고, 사유 문구만 "base 최신화 필요"로 구체화됐다.
+  // 기존 불변조건(오래된 base 는 외부 검수 근거로 쓰지 않는다)은 유지한다.
+  assert.match(stale.message, /변경 파일을 확인할 수 있을 때만|base 최신화 필요/);
   const missing = gverify(p, GA, "dev", "f".repeat(40)); // 로컬에 없는 객체
   assert.equal(missing.ok, false);
   assert.equal(gverify(p, GA, "dev", GR0).ok, true);
