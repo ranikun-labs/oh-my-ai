@@ -199,6 +199,30 @@ test("(e) 신청별 멱등성과 다른 신청 기록 보호: 같은 신청 재�
   assert.equal(sendRows(s)[0].item.applicationId, bId);
 });
 
+// IAM 경계 시험(platform-infra #88 beta-devai-iam.tf): 운영자 역할은 dynamodb:ConditionCheckItem이 허용되지 않는다.
+// 트랜잭션 안의 ConditionCheck 항목은 실제 AWS에서 AccessDenied가 된다. 모의 클라이언트가 같은 방식으로 거부해,
+// 이 항목이 다시 들어오면 발송 경로가 실패한다(단위 시험은 IAM을 모델링하지 않으므로 이 시험이 막는다).
+test("(IAM) 발송 선점 트랜잭션은 ConditionCheck 항목을 쓰지 않는다(운영자 역할은 ConditionCheckItem 거부)", async () => {
+  const s = setup();
+  const orig = s.fake.client.send;
+  let rejected = 0;
+  s.fake.client.send = async (cmd) => {
+    if (cmd instanceof commands.TransactWriteCommand && cmd.input.TransactItems.some((op) => op.ConditionCheck)) {
+      rejected += 1;
+      const err = new Error("not authorized to perform: dynamodb:ConditionCheckItem");
+      err.name = "AccessDeniedException";
+      throw err;
+    }
+    return orig.call(s.fake.client, cmd);
+  };
+  await approvedApplication(s);
+  const r = await s.sendFlow.sendApprovalInvite({ email: EMAIL });
+  s.fake.client.send = orig;
+  assert.equal(rejected, 0, "ConditionCheck 항목이 트랜잭션에 없다");
+  assert.equal(r.status, "sent", "IAM이 막는 항목 없이 발송 선점이 성공한다");
+  assert.equal(s.sender.calls.length, 1);
+});
+
 // 삭제 뒤 같은 이메일로 B를 만든다. 시계가 뒤처진 인스턴스를 쓴다.
 async function laggingApplicationAfterDelete(s) {
   return laterApplicationFromLaggingInstance(s);

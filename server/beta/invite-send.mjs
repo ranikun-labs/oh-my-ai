@@ -101,16 +101,19 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
       [TTL_ATTRIBUTE]: (app.decidedAt ?? ts) + RETENTION_SECONDS,
     };
     // 선점은 한 트랜잭션이다(R7 MAJOR-01): 이 신청 ID의 기록이 아직 없고, 현재 신청이 같은 ID의 승인 상태일 때만 기록을 만든다.
+    // 신청 확인은 ConditionCheck가 아니라 같은 키의 조건부 Update다. 운영자 역할은 ConditionCheckItem이 거부되므로(#88 IAM) ConditionCheck를 쓰지 않는다.
+    // Update는 발송 선점 시각 하나만 SET한다. 상태나 계약 필드는 바꾸지 않는다.
     // 세대 번호는 쓰지 않는다. 옛 작업은 신청이 바뀌었거나 삭제됐으면 여기서 막힌다(기록을 만들지 않는다).
     const claim = await table.transactWrite([
       { Put: { TableName: tableName, Item: item, ConditionExpression: "attribute_not_exists(#pk)", ExpressionAttributeNames: { "#pk": "pk" } } },
       {
-        ConditionCheck: {
+        Update: {
           TableName: tableName,
           Key: { pk: appPk },
+          UpdateExpression: "SET #sendClaimedAt = :ts",
           ConditionExpression: "#applicationId = :aid AND #status = :approved",
-          ExpressionAttributeNames: { "#applicationId": "applicationId", "#status": "status" },
-          ExpressionAttributeValues: { ":aid": appId, ":approved": APPLICATION_STATUS.APPROVED },
+          ExpressionAttributeNames: { "#applicationId": "applicationId", "#status": "status", "#sendClaimedAt": "sendClaimedAt" },
+          ExpressionAttributeValues: { ":aid": appId, ":approved": APPLICATION_STATUS.APPROVED, ":ts": ts },
         },
       },
     ]);
