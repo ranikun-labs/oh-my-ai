@@ -9,7 +9,11 @@
 //   - 로그에는 요청 ID·동작·결과 사유만 남긴다. 이메일·토큰 원문·티켓은 남기지 않는다.
 //
 // 동작: list, approve, reject, reissue, delete-request. 모든 동작은 Owner 컨텍스트 아래에서 operator·application-store의 기존 경계를 쓴다.
-import { APPLICATION_STATUS, BetaInputError, applicationPk, nowSeconds, normalizeEmail, sendRecordPk, signupTicketPk, tokenLookupPk, createTable, validateText } from "./common.mjs";
+import { APPLICATION_STATUS, BetaInputError, applicationPk, nowSeconds, normalizeEmail, sendRecordPk, signupTicketPk, tokenLookupPk, createTable, validateText, classifyCancellation } from "./common.mjs";
+
+// 트랜잭션 취소 중 일시 충돌(조건 실패 없음)인지. 이 경우에만 호출자 루프가 다시 읽고 재시도한다.
+const isTransactionConflict = (err) =>
+  err?.name === "TransactionCanceledException" && Array.isArray(err.CancellationReasons) && classifyCancellation(err.CancellationReasons) === "conflict";
 import { createApplicationStore } from "./application-store.mjs";
 import { createOperator } from "./operator.mjs";
 import { createOwnerContext } from "./owner-context.mjs";
@@ -112,7 +116,14 @@ export function createOperatorEntry({ client, commands, tableName, identityPort,
       if (rec.currentTokenHash !== undefined) tokenHashes.add(rec.currentTokenHash);
       if (rec.signupTicketHash !== undefined) signupHashes.add(rec.signupTicketHash);
       const items = buildDeleteItems(pk, id, normalized, tokenHashes, signupHashes, rec);
-      const result = await table.transactWrite(items);
+      // 전체 예산은 이 루프의 DELETE_MAX_ATTEMPTS 하나다. 트랜잭션은 한 번만 보낸다(중첩 재시도로 9회가 되지 않게 함, Dm01).
+      let result;
+      try {
+        result = await table.transactWrite(items, { maxAttempts: 1 });
+      } catch (err) {
+        if (isTransactionConflict(err)) continue;
+        throw err;
+      }
       if (result.applied) return { deleted: true };
       // 조건 실패: 이 시도에서는 아무것도 쓰이지 않았다. 다음 시도는 다시 읽은 현재 상태로 한다.
     }
