@@ -92,6 +92,14 @@ const putRaw = (o) => {
   writeFileSync(file, JSON.stringify(o));
 };
 const clearReceipts = () => rmSync(join(ROOT, REPO.split("/")[0]), { recursive: true, force: true });
+// RPL-526 R3(픽스처 주입 전용): base 가 주어진 판정은 PR 사실(HEAD·Base 이름·Base SHA)을 대조한다.
+// 이 래퍼는 호출자가 사실·Base SHA 를 주지 않았을 때만, 같은 base 의 고정 사실(문서만 변경, 작성자 있음)을 채운다. 기대값과 단언은 그대로다.
+const T_BASE_SHA = "4".repeat(40);
+const verifyBased = (o) => verifyReviewReceipt(o.base === undefined || o.prFacts ? o : {
+  ...o,
+  baseSha: o.baseSha ?? T_BASE_SHA,
+  prFacts: () => ({ headSha: o.sha, baseRef: o.base, baseSha: o.baseSha ?? T_BASE_SHA, files: ["docs/context/x.md"], prAuthor: "ai-writer" }),
+});
 const verify = (sha = SHA, pr = PR) => verifyReviewReceipt({ repo: REPO, pr, sha, env, root: ROOT });
 
 let n = 0;
@@ -1537,7 +1545,7 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   //      (2) dev 를 넣으면 dev 대상 low UNKNOWN 은 허용한다.
   //      (3) main 은 정책에 넣어도 승격이라 거부한다.
   //      (4) high·gate 는 정책과 무관하게 STRICT 라서 dev 대상이어도 거부한다.
-  const withBranchPolicy = (base, branchPolicy) => verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, base, branchPolicy });
+  const withBranchPolicy = (base, branchPolicy) => verifyBased({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, base, branchPolicy });
   // (1) master 만 주는 정책
   clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
   const masterOnlyPolicy = join(stateHome, "rpl264-a2-master-only.json");
@@ -1638,7 +1646,7 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
     grade, reviewer_provider: "codex", reviewer_model: model, reviewer_effort: "high",
     reviewer_effort_requested: "high", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only",
   });
-  const verifyAt = (base, env2 = e) => verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env: env2, root: ROOT, base });
+  const verifyAt = (base, env2 = e) => verifyBased({ repo: REPO, pr: PR, sha: SHA, env: env2, root: ROOT, base });
 
   // (1) 상한 모델 + expert 영수증 + UNKNOWN + dev 계열(oh-my-ai는 master) → 거부. 완화가 등급 상한을 넘지 못한다.
   clearReceipts(); writeReviewReceipt(unk("prov-cap-m9", "expert"), { root: ROOT });
@@ -1666,16 +1674,16 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   const denied = (out) => out?.hookSpecificOutput?.permissionDecision === "deny";
   // (1) 관측 강도 영수증이 맞아도 base=main 이면 거부한다(승격은 Owner 확인 대상).
   clearReceipts(); putReceipt();
-  let r = verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, base: "main" });
+  let r = verifyBased({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, base: "main" });
   assert.equal(r.ok, false, "main 대상은 관측 강도 영수증이 있어도 거부해야 한다");
   assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message);
   assert.match(r.message, OWNER);
   // (2) base 를 알 수 없으면(null) 거부한다.
-  r = verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, base: null });
+  r = verifyBased({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, base: null });
   assert.equal(r.ok, false, "base 를 알 수 없으면 거부해야 한다");
   assert.match(r.message, OWNER);
   // (3) base=master + 정상 영수증 → 통과(검증 단계).
-  r = verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, base: "master" });
+  r = verifyBased({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, base: "master" });
   assert.equal(r.ok, true, `통합 브랜치 + 정상 영수증은 통과해야 한다: ${r.message}`);
   n++; console.log("ok - RPL-495 후속 (1-3): 검증 단계는 main·base 미확인을 거부하고, master + 정상 영수증은 통과시킨다");
 
@@ -1727,7 +1735,7 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
     return file;
   };
   const OWNER = /Owner 확인 대상/;
-  const verifyAt = (policyPath, base) => verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, base, policyPath });
+  const verifyAt = (policyPath, base) => verifyBased({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, base, policyPath });
   const denied = (out) => out?.hookSpecificOutput?.permissionDecision === "deny";
   clearReceipts(); putReceipt();
 
@@ -1903,7 +1911,7 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
     grade: "standard", reviewer_model: "claude-opus-4", reviewer_effort: "medium", reviewer_effort_requested: "medium",
     reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only", ...o,
   });
-  const vb = (e, base = "dev", sha = SHA) => verifyReviewReceipt({ repo: REPO, pr: PR, sha, env: e, root: ROOT, base });
+  const vb = (e, base = "dev", sha = SHA) => verifyBased({ repo: REPO, pr: PR, sha, env: e, root: ROOT, base });
   const EVID = "review_receipt_evidence_insufficient";
   const put511 = (o) => { clearReceipts(); writeReviewReceipt(unk(o), { root: ROOT }); };
   const check511 = (name, fn) => { fn(); n++; console.log(`ok - ${name}`); };
@@ -1981,7 +1989,7 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
     assert.equal(a.status, "ambiguous");
     assert.equal(a.blocked, true, "금지 모델이 섞이면 blocked 여야 한다");
     put511({ reviewer_model: "haiku" });
-    const r = verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env: privEnvWith(mixed, "rpl511-mixed"), root: ROOT, base: "dev" });
+    const r = verifyBased({ repo: REPO, pr: PR, sha: SHA, env: privEnvWith(mixed, "rpl511-mixed"), root: ROOT, base: "dev" });
     assert.equal(r.ok, false, r.message);
   });
   // (11) STRICT 보존: 기록 시 정규화는 정식 ID 로 저장하고 요청 원문을 남긴다(관측 강도 필드는 채우지 않는다).
