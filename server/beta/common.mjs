@@ -225,11 +225,13 @@ export function createTable({ client, commands, tableName }) {
      * 연결 항목 Put과 신청 Update를 한 트랜잭션으로 쓴다. 둘 다 쓰이거나 둘 다 쓰이지 않는다.
      * 신청이 그 사이 삭제·변경되면 조건이 어긋나 연결 항목도 남지 않는다(고아 항목 방지). 조건 실패면 false다.
      */
-    async putAndUpdateIf({ put, pk, update, condition, names, values }) {
+    // maxAttempts: 보존 상한이 걸린 쓰기는 1로 둔다(RPL-464 R8-m01). 재시도하면 쓰기 시점 조건이 옛 시각으로 남아 상한을 넘어 커밋될 수 있다.
+    //   1이면 충돌은 아무것도 쓰지 않은 채 오류로 돌아오고, 호출자가 다시 검증한다.
+    async putAndUpdateIf({ put, pk, update, condition, names, values, maxAttempts }) {
       const r = await transact([
         { Put: { TableName: tableName, Item: put, ConditionExpression: "attribute_not_exists(#pk)", ExpressionAttributeNames: { "#pk": "pk" } } },
         { Update: { TableName: tableName, Key: { pk }, UpdateExpression: update, ConditionExpression: condition, ExpressionAttributeNames: names, ExpressionAttributeValues: values } },
-      ]);
+      ], { maxAttempts });
       return r.applied;
     },
     /** pk가 없을 때만 쓴다. 이미 있으면 false. */

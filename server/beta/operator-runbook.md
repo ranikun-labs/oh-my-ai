@@ -29,8 +29,8 @@ aws lambda invoke \
 | 동작 | payload | 설명 |
 |---|---|---|
 | 목록 | `{"action":"list"}` 또는 `{"action":"list","status":"pending"}` | **현재 불가**(Scan 권한 거부). 경계 확장 후 가능. 신청 ID·상태·시각만 나온다. 이름·이메일은 나오지 않는다. |
-| 승인 | `{"action":"approve","email":"<신청 이메일>","decisionRef":"<결정 기록 참조>"}` | 같은 결정을 다시 보내도 안전하다(멱등). 반대 결정은 거부된다. |
-| 거절 | `{"action":"reject","email":"<신청 이메일>","decisionRef":"<결정 기록 참조>"}` | 승인된 신청을 거절로 바꾸지 않는다. |
+| 승인 | `{"action":"approve","email":"<신청 이메일>","applicationId":"<신청 ID>","decisionRef":"<결정 기록 참조>"}` | 신청 ID가 현재 신청과 같을 때만 승인한다(없으면 `application_id_required`). 같은 결정을 다시 보내도 안전하다(멱등). 반대 결정은 거부된다. |
+| 거절 | `{"action":"reject","email":"<신청 이메일>","applicationId":"<신청 ID>","decisionRef":"<결정 기록 참조>"}` | 신청 ID가 현재 신청과 같을 때만 거절한다(없으면 `application_id_required`). 승인된 신청을 거절로 바꾸지 않는다. |
 | 재발급 | `{"action":"reissue","email":"<신청 이메일>"}` | 승인되고 아직 소비되지 않은 신청만. 이전 토큰은 즉시 무효다. |
 | 재발송 | `{"action":"resend-invite","email":"<신청 이메일>","applicationId":"<신청 ID>"}` | 발송 기록이 `send_failed`(확실히 미발송)일 때만 가능하다. 성공하면 새 토큰을 보내며 이전 토큰(수동 reissue 토큰 포함)은 즉시 무효다(reissue와 같은 규칙). `send_unknown`은 자동·수동 재발송 대상이 아니라 수동 확인 대상이다. 승인 뒤 90일 보관 상한이 지나면 거부한다. |
 | 삭제 요청 | **현재 불가**(DeleteItem 권한 거부, 경계 확장 후 가능). `{"action":"delete-request","email":"<신청 이메일>","applicationId":"<신청 ID>"}` | 신청 ID가 현재 신청과 같을 때만 신청·연결 항목·발송 기록을 함께 지운다. 신청 ID는 `list`로 확인한다. 같은 요청을 다시 보내면 `deleted:false, reason:"not_found"`다. |
@@ -42,6 +42,10 @@ aws lambda invoke \
 - `ok:false, reason:"not_found"`: 신청이 없다.
 - `ok:false, reason:"already_decided"`: 이미 반대 결정이 적용됐다. `status`에 현재 상태가 나온다.
 - `ok:false, reason:"not_approved"` / `"already_consumed"` / `"not_issued"`: 재발급 조건이 맞지 않는다.
+- `ok:false, reason:"application_id_required"`: 승인·거절 요청에 `applicationId`가 없다. 아무것도 바꾸지 않았다. `list`로 신청 ID를 확인해 같은 요청에 넣는다.
+- `ok:false, reason:"mismatch"`: 승인·거절하지 않았다. 신청 ID가 현재 신청과 다르다(옛 요청이거나 같은 이메일로 새 신청이 들어왔다). 현재 상태는 알려주지 않는다. `list`로 현재 신청 ID를 확인한 뒤 판단한다.
+- `ok:false, reason:"already_decided", status:"expired"`: 승인·거절하지 않았다. 대기 신청 30일 기한이 지나 결정할 수 없다(저장 상태는 바꾸지 않는다).
+- 재발급·재발송은 승인 뒤 90일 보관 상한(결정 시각 + 90일)을 넘으면 `reason:"expired"`로 거부한다(재발송은 `ok:false, reason:"resend_rejected", detail:"expired"`). 이 거부는 신청이 이미 소비됐는지 드러내지 않는다. 소비 여부와 상관없이 같은 응답이다.
 - `ok:true, deleted:false, reason:"mismatch"`: 삭제하지 않았다. 신청 ID가 현재 신청과 다르다(옛 요청이거나 새 신청이 이미 들어왔다). `list`로 현재 신청 ID를 확인한 뒤 판단한다.
 - `ok:true, deleted:false, reason:"conflict"`: 삭제하지 않았다. 신청 ID는 같지만 삭제 중 재발급 등으로 연결 항목이 계속 바뀌어 재시도 상한(3회)까지 충돌했다. 아무것도 지워지지 않았으므로 `list`로 신청을 확인한 뒤 같은 요청을 다시 보낸다.
 - `ok:false, reason:"unknown_action"` / `"invalid_input"` / `"invalid_status"`: 요청 형식을 고친다. `delete-request`에 `applicationId`가 없으면 `invalid_input`이다.

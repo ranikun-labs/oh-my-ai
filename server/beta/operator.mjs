@@ -168,6 +168,8 @@ export function createOperator({
       // TTL = 토큰 만료 시각(연결 항목 보관 상한). 비동기 삭제이며 논리 만료는 토큰 만료 판정이 맡는다.
       put: { pk: tokenLookupPk(tokenHash), applicationPk: pk, createdAt: ts, ttl: expiresAt },
       pk,
+      // 보존 상한 조건(writeAt 기준)이 걸린 쓰기이므로 충돌 재시도를 하지 않는다(R8-m01).
+      maxAttempts: 1,
       // 90일 상한도 쓰기 조건에 든다(RPL-464 m01). 권한 근거(미소비 토큰 교체 계약)는 그대로다.
       condition: `#status = :approved AND #applicationId = :aid AND #currentTokenHash = :old AND #inviteGen = :oldGen AND attribute_not_exists(#consumedAt) AND ${retention.condition}`,
       update: "SET #currentTokenHash = :h, #tokenExpiresAt = :exp, #inviteGen = :gen, #issuedAt = :ts, #updatedAt = :ts",

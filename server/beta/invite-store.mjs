@@ -72,6 +72,8 @@ export function createInviteStore({
     const issued = await table.putAndUpdateIf({
       put: { pk: tokenLookupPk(tokenHash), applicationPk: pk, createdAt: ts, ttl: expiresAt },
       pk,
+      // 보존 상한 조건(writeAt 기준)이 걸린 쓰기이므로 충돌 재시도를 하지 않는다(R8-m01). 충돌은 오류로 돌아온다.
+      maxAttempts: 1,
       // 읽었던 신청 ID와 정확히 같을 때만 발급한다. 읽은 뒤 삭제되고 같은 이메일로 새 신청이 승인되었어도, 옛 신청의 발급은 새 신청에 적용되지 않는다(D475 MAJOR-1 잔여).
       // 90일 상한도 쓰기 조건에 든다(RPL-464 m01). 사전 검사를 통과해도 쓰기 시점에 넘었으면 발급되지 않는다.
       condition: `#status = :approved AND #applicationId = :aid AND attribute_not_exists(#currentTokenHash) AND ${retention.condition}`,

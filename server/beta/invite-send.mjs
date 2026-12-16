@@ -124,7 +124,7 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
           ExpressionAttributeValues: { ":aid": appId, ":approved": APPLICATION_STATUS.APPROVED, ":ts": ts, ...retention.values },
         },
       },
-    ]);
+    ], { maxAttempts: 1 }); // 보존 상한 조건이 걸림: 충돌 재시도 금지(R8-m01)
     if (!claim.applied) {
       const current = await table.get(appPk);
       if (!current || current.applicationId !== appId || current.status !== APPLICATION_STATUS.APPROVED) {
@@ -254,7 +254,7 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
           ExpressionAttributeValues: { ":pending": SEND_STATUS.PENDING, ":failed": SEND_STATUS.FAILED, ":aid": appId, ":ts": at },
         },
       },
-    ]);
+    ], { maxAttempts: 1 }); // 보존 상한 조건이 걸림: 충돌 재시도 금지(R8-m01)
     if (!claim.applied) {
       // 어느 조건이 어긋났는지 다시 읽어 구분한다. 발송은 하지 않는다.
       const current = await table.get(appPk);
