@@ -513,7 +513,8 @@ export function evaluateMergeReceiptGuard(hookInput, env = process.env, deps = {
       const baseSha = deps.resolveBaseSha ? deps.resolveBaseSha() : prBaseSha(t.repo, t.pr, cwd, env);
       // RPL-526: PR 사실(head·base·main 끝·충돌·변경 파일)은 병합 직전 이 호출에서 다시 읽는다(HEAD/Base 변경 뒤 병합 방지).
       // RPL-526 B: Owner 승인 병합이 켜진 저장소도 같은 PR 사실(HEAD·Base·파일 목록)을 병합 직전에 고정해 판정한다.
-      const needFacts = isSyncMerge || branchPolicy.pathGuard?.repos?.[t.repo] !== undefined || ownerApprovalEnabled(branchPolicy, t.repo);
+      // RPL-526 M-02: 보호 판정은 Owner 기능 설정과 무관하게 모든 병합 대상에서 GitHub 사실로 한다(꺼져 있어도 보호 경로면 거부해야 하므로).
+      const needFacts = true;
       const facts = needFacts ? (deps.prFacts ? deps.prFacts(t) : prMergeFacts(t.repo, t.pr, cwd, env)) : null;
       // 거부 문구는 기존 계약 문구(merge_method=<정책 방식>만 허용)를 앞에 유지하고, 동기화 판정 사유를 뒤에 붙인다.
       const syncDeny = (reason) => denyOutput(`${t.repo}#${t.pr}: 통합 브랜치 병합은 merge_method=${branchPolicy.mergeMethod}만 허용합니다. 순수 동기화로 확인되지 않아 거부(${reason})`);

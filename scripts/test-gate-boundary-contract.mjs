@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  DEFAULT_POLICY_PATH, externalCoverProblem, gateGeneralBoundaryApplies, isOwnerConfirmPath, loadBranchPolicy, loadReviewPolicyTrusted,
+  DEFAULT_POLICY_PATH, externalCoverProblem, gateGeneralBoundaryApplies, isOwnerConfirmPath, loadBranchPolicy, loadReviewPolicyTrusted, verifyReviewReceipt,
 } from "./lib/review-receipt.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -129,6 +129,72 @@ check("advisory 라우팅 훅은 강제 훅 목록에 없고, 실제 병합 가�
   assert.equal(isOwnerConfirmPath("scripts/prompt-routing-hook.mjs", policy), false);
   assert.equal(isOwnerConfirmPath("scripts/lib/review-receipt-merge-guard.mjs", policy), true);
   assert.equal(isOwnerConfirmPath("scripts/push-guard-hook.mjs", policy), true);
+});
+
+// RPL-526 M-01: 실제 강제 장치(가드·훅·pre-push·점검기·설정)는 Owner 보호 대상이다. 분류되지 않은 새 장치도 기본 보호한다.
+check("M-01: 실제 강제 장치 5개는 Owner 보호 대상이라 GATE 에서도 거부된다(FAIL→PASS)", () => {
+  for (const f of ["scripts/lib/jira-tracking-guard.mjs", "scripts/lib/jira-create-field-guard.mjs", "scripts/jira-tracking-pre-push.mjs", "scripts/tech-hive-publish-check.mjs", ".claude/settings.local.json"]) {
+    assert.equal(isOwnerConfirmPath(f, policy), true, f);
+    assert.notEqual(cover({ grade: "gate", prGrade: "gate", changedPaths: [f] }), null, f);
+  }
+});
+check("M-01: 분류되지 않은 새 강제 장치는 기본 보호된다(fail-closed)", () => {
+  assert.equal(isOwnerConfirmPath("scripts/new-enforce-hook.mjs", policy), true);
+  assert.equal(isOwnerConfirmPath("scripts/lib/new-deny-guard.mjs", policy), true);
+});
+check("M-01: 검증된 advisory 예외 3개만 Owner 보호에서 빠진다", () => {
+  for (const f of ["scripts/prompt-routing-hook.mjs", "scripts/prompt-preflight-hook.mjs", "scripts/lib/korean-report-guard.mjs"]) {
+    assert.equal(isOwnerConfirmPath(f, policy), false, f);
+  }
+});
+check("M-01: 예외 항목 형식이 깨지면 예외를 무시해 보호가 유지된다", () => {
+  const broken = { ...policy, delta: { ...policy.delta, owner_confirm_exceptions: [{ path: "scripts/prompt-routing-hook.mjs", class: "", basis: "x" }] } };
+  assert.equal(isOwnerConfirmPath("scripts/prompt-routing-hook.mjs", broken), true);
+});
+// RPL-526 m-02: owner_confirm_paths 항목이 비거나 문자열이 아니면 fail-closed 로 모든 파일을 Owner 확인 대상으로 본다.
+check("m-02: owner_confirm_paths 에 빈 항목이 있으면 모든 파일을 Owner 확인 대상으로 본다", () => {
+  const broken = { ...policy, delta: { ...policy.delta, owner_confirm_paths: ["docs/**", ""] } };
+  assert.equal(isOwnerConfirmPath("docs/context/a.md", broken), true);
+});
+
+// RPL-526 M-02: Owner 게이트는 fail-closed. 보호 판정은 기능 설정과 분리되고, 작성자·리뷰를 모르면 거부한다.
+const SHA_H = "a".repeat(40);
+const SHA_B = "b".repeat(40);
+const PROTECTED_FILE = "scripts/lib/jira-tracking-guard.mjs";
+const factsOf = (files, prAuthor = "ai-writer") => ({ headSha: SHA_H, baseRef: "dev", baseSha: SHA_B, files, prAuthor });
+const bpWith = (logins) => ({ ...bp, ownerApproval: { repos: { [REPO]: { logins } } } });
+const verify = (o) => verifyReviewReceipt({
+  repo: REPO, pr: 1, sha: SHA_H, env: {}, cwd: tmpdir(), policyPath: DEFAULT_POLICY_PATH, policyTrust: "file",
+  root: join(tmpdir(), "rpl526-no-receipts"), base: "dev", baseSha: SHA_B, ...o,
+});
+const approved = [{ user: { login: "owner1" }, state: "APPROVED", commit_id: SHA_H }];
+check("M-02: 기능 꺼짐(logins 빈 목록) + 보호 파일 + 내부 STRICT 경로 → 거부(FAIL→PASS)", () => {
+  const r = verify({ branchPolicy: bpWith([]), prFacts: () => factsOf([PROTECTED_FILE]), ownerReviews: () => approved });
+  assert.equal(r.ok, false);
+  assert.match(r.message, /Owner 승인 병합이 꺼져/);
+});
+check("M-02: 정책 owner_approval 형식이 빠져도 보호 파일은 거부된다", () => {
+  const r = verify({ branchPolicy: { ...bp, ownerApproval: { repos: {} } }, prFacts: () => factsOf([PROTECTED_FILE]), ownerReviews: () => approved });
+  assert.equal(r.ok, false);
+  assert.match(r.message, /꺼져/);
+});
+check("M-02: 보호 대상이 아닌 PR 은 기능이 꺼져 있어도 Owner 사유로 거부하지 않는다", () => {
+  const r = verify({ branchPolicy: bpWith([]), prFacts: () => factsOf(["docs/context/x.md"]), ownerReviews: () => [] });
+  assert.doesNotMatch(String(r.message), /Owner 승인 병합이 꺼져|Owner 승인/);
+});
+check("M-02: prAuthor 가 null 이면 Owner 승인이 있어도 거부한다(FAIL→PASS)", () => {
+  const r = verify({ branchPolicy: bpWith(["owner1"]), prFacts: () => factsOf([PROTECTED_FILE], null), ownerReviews: () => approved });
+  assert.equal(r.ok, false);
+  assert.match(r.message, /PR 작성자/);
+});
+check("M-02: 리뷰를 읽지 못하면(조회 실패) 거부한다", () => {
+  const r = verify({ branchPolicy: bpWith(["owner1"]), prFacts: () => factsOf([PROTECTED_FILE]), ownerReviews: () => { throw new Error("network"); } });
+  assert.equal(r.ok, false);
+  assert.match(r.message, /읽지 못해/);
+});
+check("M-02: 같은 HEAD 의 신뢰 Owner APPROVED 가 있으면 Owner 단계를 통과해 다음 단계(영수증)로 간다(FAIL→PASS)", () => {
+  const r = verify({ branchPolicy: bpWith(["owner1"]), prFacts: () => factsOf([PROTECTED_FILE]), ownerReviews: () => approved });
+  assert.doesNotMatch(String(r.message), /Owner 승인|꺼져|작성자|읽지 못해/);
 });
 
 if (failures.length > 0) {
