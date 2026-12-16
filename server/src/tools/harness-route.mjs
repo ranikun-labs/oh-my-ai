@@ -72,17 +72,29 @@ export function scoreProcedure(procedureId, route, { request, taskType }) {
 // RPL-113 m-01: "개발 결과 보고"의 '개발'은 개발 착수 의도가 아니다. 약한 키워드만 맞고 보고 의도가 있으면 착수 절차에서 뺀다.
 const WEAK_KEYWORDS = { dev_main_flow: ["개발"] };
 const REPORT_INTENT = /보고/;
+// m-01 R2: '개발 결과'는 끝난 개발의 결과 물건을 가리킨다. '개발하고 결과 보고'처럼 착수 뒤 보고는 여기 해당하지 않는다.
+const COMPLETED_DEV_RESULT = /개발\s*결과/;
 
 /**
- * 명시 명령 이름: /skill, $skill, 하이픈이 있는 스킬 이름.
- * M-01: 부정 절에 이 이름이 있으면 task_type 점수로도 다시 후보가 되지 않는다.
- * 짧은 이름(f1 등)은 일반 단어와 겹치므로 명시 형태만 쓴다.
+ * 명시 명령 이름 변형: 절차 ID(dev_main_flow)와 스킬 이름(dev-main-flow)을 같게 취급한다.
+ * /이름, $이름 형태는 항상 포함한다. 구분자(- 또는 _)가 있는 평문 이름만 평문으로도 넣는다(f1 같은 짧은 이름은 일반 단어와 겹친다).
+ * 대소문자와 구분자를 정규화해 같은 목록으로 본다.
  */
-function explicitCommandNames(route) {
-  if (!route.skill) return [];
-  const names = [`/${route.skill}`, `$${route.skill}`];
-  if (route.skill.includes("-")) names.push(route.skill);
+function commandNameVariants(value) {
+  const base = String(value).toLowerCase().trim();
+  if (base === "") return [];
+  const separators = new Set([base, base.replace(/_/g, "-"), base.replace(/-/g, "_")]);
+  const names = [];
+  for (const form of separators) {
+    names.push(`/${form}`, `$${form}`);
+    if (/[-_]/.test(form)) names.push(form);
+  }
   return names;
+}
+
+/** M-01 R2: 부정 판정에 쓰는 명시 명령 이름. route.skill과 절차 ID를 모두 포함한다. */
+function explicitCommandNames(id, route) {
+  return [id, route.skill].filter(Boolean).flatMap(commandNameVariants);
 }
 
 export function selectCandidates(summaries, { request, task_type: taskType } = {}, hiddenSkills = new Set()) {
@@ -98,13 +110,15 @@ export function selectCandidates(summaries, { request, task_type: taskType } = {
     if (route.skill && hiddenSkills.has(route.skill)) continue;
     if (route.risk_level === "high") continue;
     const keywords = Array.isArray(route.keywords) ? route.keywords : [];
-    const hits = classifyKeywordMatches(analysis, [...keywords, ...explicitCommandNames(route)]);
+    const hits = classifyKeywordMatches(analysis, [...keywords, ...explicitCommandNames(id, route)]);
     if (hits.negated.length > 0) {
       excludedByNegation = true;
       continue;
     }
     const weak = WEAK_KEYWORDS[id] ?? [];
-    if (weak.length > 0 && hits.affirmative.length > 0 && hits.affirmative.every(k => weak.includes(k)) && REPORT_INTENT.test(analysis.affText)) continue;
+    // 약한 키워드만 맞고, 그 키워드가 '개발 결과' 보고 대상일 때만 착수 절차에서 뺀다.
+    const reportOfCompletedDev = REPORT_INTENT.test(analysis.affText) && COMPLETED_DEV_RESULT.test(analysis.affText);
+    if (weak.length > 0 && hits.affirmative.length > 0 && hits.affirmative.every(k => weak.includes(k)) && reportOfCompletedDev) continue;
     const { score, reasons } = scoreProcedure(id, route, { request: analysis.affText, taskType });
     if (score > 0) scored.push({ id, entry, route, score, reasons });
   }
@@ -123,7 +137,8 @@ export function selectCandidates(summaries, { request, task_type: taskType } = {
   const note = candidates.length === 0
     ? ["일치하는 절차가 없다. 일반 원칙만 적용한다. 원격에서 제공하지 않는 스킬은 추천하지 않는다.", negationNote].filter(Boolean).join(" ")
     : (negationNote || null);
-  return { candidates, note };
+  // uncappedCount: 상한(MAX_CANDIDATES) 적용 전 일치 수. 상한 테스트가 실제로 자르는 입력인지 확인하는 근거다.
+  return { candidates, note, uncappedCount: scored.length };
 }
 
 /** 도구 본체. args는 이미 validateToolInput을 통과했다고 가정한다. */
