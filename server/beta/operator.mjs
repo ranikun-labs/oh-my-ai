@@ -14,7 +14,7 @@
 import crypto from "node:crypto";
 import {
   APPLICATION_STATUS, BetaInputError, SIGNUP_STATE, SIGNUP_TICKET_TTL_SECONDS, applicationPk, createTable, generationCondition,
-  isLive, sameGeneration, lookupAccount, lookupSignupState, markSignedUp, nowSeconds, normalizeEmail, signupTicketPk, tokenLookupPk, verifyNoRetryClient,
+  isLive, isRetentionExpired, retentionCondition, sameGeneration, lookupAccount, lookupSignupState, markSignedUp, nowSeconds, normalizeEmail, signupTicketPk, tokenLookupPk, verifyNoRetryClient,
 } from "./common.mjs";
 import { INVITE_TTL_SECONDS, issueInviteToken } from "./invite-token.mjs";
 
@@ -147,9 +147,13 @@ export function createOperator({
     assertOwner(ctx);
     if (!(await verifyNoRetryClient(client))) return { ok: false, reason: "client_unverified" };
     const pk = applicationPk(normalizeEmail(email));
+    // 사전 검사 시각. 쓰기 시각(writeAt)은 쓰기 직전에 따로 읽는다.
+    const checkAt = now();
     const app = await table.get(pk);
     if (!app) return { ok: false, reason: "not_found" };
     if (app.status !== APPLICATION_STATUS.APPROVED) return { ok: false, reason: "not_approved" };
+    // 90일 보관 상한(RPL-464 m01). 소비 여부보다 먼저 판정해, 상한 초과 거부가 소비 상태를 드러내지 않게 한다.
+    if (isRetentionExpired(app, checkAt)) return { ok: false, reason: "expired" };
     if (app.consumedAt !== undefined) return { ok: false, reason: "already_consumed" };
     if (app.currentTokenHash === undefined) return { ok: false, reason: "not_issued" };
 
@@ -157,12 +161,15 @@ export function createOperator({
     const ts = now();
     const expiresAt = ts + inviteTtlSeconds;
     const nextGen = (app.inviteGen ?? 0) + 1;
+    const writeAt = now();
+    const retention = retentionCondition(writeAt);
     // 새 토큰 연결 항목과 신청 토큰 갱신을 한 트랜잭션으로 쓴다. 그 사이에 삭제가 끼어도 연결 항목만 남는 일이 없다(D475-M01).
     const w = await tryWrite(() => table.putAndUpdateIf({
       // TTL = 토큰 만료 시각(연결 항목 보관 상한). 비동기 삭제이며 논리 만료는 토큰 만료 판정이 맡는다.
       put: { pk: tokenLookupPk(tokenHash), applicationPk: pk, createdAt: ts, ttl: expiresAt },
       pk,
-      condition: "#status = :approved AND #applicationId = :aid AND #currentTokenHash = :old AND #inviteGen = :oldGen AND attribute_not_exists(#consumedAt)",
+      // 90일 상한도 쓰기 조건에 든다(RPL-464 m01). 권한 근거(미소비 토큰 교체 계약)는 그대로다.
+      condition: `#status = :approved AND #applicationId = :aid AND #currentTokenHash = :old AND #inviteGen = :oldGen AND attribute_not_exists(#consumedAt) AND ${retention.condition}`,
       update: "SET #currentTokenHash = :h, #tokenExpiresAt = :exp, #inviteGen = :gen, #issuedAt = :ts, #updatedAt = :ts",
       names: {
         "#applicationId": "applicationId",
@@ -173,6 +180,7 @@ export function createOperator({
         "#issuedAt": "issuedAt",
         "#consumedAt": "consumedAt",
         "#updatedAt": "updatedAt",
+        ...retention.names,
       },
       values: {
         ":aid": app.applicationId,
@@ -183,6 +191,7 @@ export function createOperator({
         ":exp": expiresAt,
         ":gen": nextGen,
         ":ts": ts,
+        ...retention.values,
       },
     }));
     if (w === true) return { ok: true, token, expiresAt, inviteGen: nextGen };
@@ -190,6 +199,7 @@ export function createOperator({
     const r = await readRecord(pk);
     if (!r.ok) return { ok: false, reason: "state_unconfirmed", applied: "unknown" };
     if (r.item?.currentTokenHash === tokenHash) return { ok: true, token, expiresAt, inviteGen: nextGen };
+    if (r.item !== undefined && isRetentionExpired(r.item, now())) return { ok: false, reason: "expired" };
     if (r.item?.consumedAt !== undefined) return { ok: false, reason: "already_consumed" };
     return { ok: false, reason: "changed" };
   }

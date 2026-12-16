@@ -134,6 +134,15 @@ export const PENDING_RETENTION_SECONDS = 30 * 24 * 60 * 60;
 export const TTL_ATTRIBUTE = "ttl";
 /** 대기 신청이 논리적으로 만료됐는지. 만료 시각에 도달하면(>=) 만료다. */
 export const isPendingExpired = (item, at) => item?.status === "pending" && typeof item.pendingExpiresAt === "number" && at >= item.pendingExpiresAt;
+// 승인 신청의 90일 보관 상한(결정 시각 + RETENTION_SECONDS) 단일 판정(RPL-464 m01). 최초 발급·수동 재발급·재발송이 같이 쓴다.
+// 결정 시각이 없으면 보수적으로 상한 초과로 본다. 대기 신청 30일 만료(pendingExpiresAt)와는 별개다.
+export const isRetentionExpired = (item, at) => typeof item?.decidedAt !== "number" || at >= item.decidedAt + RETENTION_SECONDS;
+// 쓰기 조건에 넣는 상한 검사. 쓰기 직전에 읽은 시각(writeAt)으로 만든다. isRetentionExpired의 역(decidedAt > writeAt - R)이다.
+export const retentionCondition = (writeAt) => ({
+  condition: "#decidedAt > :retentionFloor",
+  names: { "#decidedAt": "decidedAt" },
+  values: { ":retentionFloor": writeAt - RETENTION_SECONDS },
+});
 
 export const SIGNUP_STATE = Object.freeze({
   PENDING: "signup_pending",

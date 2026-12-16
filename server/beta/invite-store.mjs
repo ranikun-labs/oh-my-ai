@@ -16,8 +16,8 @@
 //
 // 범위 밖: 이메일이 같다는 이유로 기존 계정과 자동 결합하지 않는다. 소비 결과의 email은 가입 흐름이 판단할 때 쓰는 값일 뿐이다.
 import {
-  APPLICATION_STATUS, SIGNUP_STATE, SIGNUP_TICKET_TTL_SECONDS, applicationPk, createTable, expiryLimit, isLive, nowSeconds,
-  normalizeEmail, signupTicketPk, tokenLookupPk, verifyNoRetryClient,
+  APPLICATION_STATUS, SIGNUP_STATE, SIGNUP_TICKET_TTL_SECONDS, applicationPk, createTable, expiryLimit, isLive, isRetentionExpired, nowSeconds,
+  normalizeEmail, retentionCondition, signupTicketPk, tokenLookupPk, verifyNoRetryClient,
 } from "./common.mjs";
 import {
   INVITE_TTL_SECONDS, hashInviteToken, isWellFormedInviteToken, issueInviteToken,
@@ -51,9 +51,13 @@ export function createInviteStore({
   async function issueInvite({ email, applicationId }) {
     if (!(await verifyNoRetryClient(client))) return { ok: false, reason: "client_unverified" };
     const pk = applicationPk(normalizeEmail(email));
+    // 사전 검사 시각. 쓰기 시각(writeAt)은 쓰기 직전에 따로 읽어 조건에 넣는다(사전 검사 뒤 경쟁 창을 막는다).
+    const checkAt = now();
     const app = await table.get(pk);
     if (!app) return { ok: false, reason: "not_found" };
     if (app.status !== APPLICATION_STATUS.APPROVED) return { ok: false, reason: "not_approved" };
+    // 90일 보관 상한(RPL-464 m01): 넘었으면 쓰지 않고 거부한다.
+    if (isRetentionExpired(app, checkAt)) return { ok: false, reason: "expired" };
     if (app.currentTokenHash !== undefined) return { ok: false, reason: "already_issued" };
     // 세대 결합(D475 A): 호출자가 넘긴 신청 세대와 지금 읽은 세대가 다르면 발급하지 않는다. 넘기지 않으면 읽은 세대를 쓴다.
     if (applicationId !== undefined && app.applicationId !== applicationId) return { ok: false, reason: "replaced" };
@@ -63,11 +67,14 @@ export function createInviteStore({
     const ts = now();
     const expiresAt = ts + ttlSeconds;
     // 조회 항목과 신청 토큰 갱신을 한 트랜잭션으로 쓴다. 그 사이에 삭제가 끼면 둘 다 쓰이지 않는다(고아 조회 항목 방지, D475 MAJOR-1).
+    const writeAt = now();
+    const retention = retentionCondition(writeAt);
     const issued = await table.putAndUpdateIf({
       put: { pk: tokenLookupPk(tokenHash), applicationPk: pk, createdAt: ts, ttl: expiresAt },
       pk,
       // 읽었던 신청 ID와 정확히 같을 때만 발급한다. 읽은 뒤 삭제되고 같은 이메일로 새 신청이 승인되었어도, 옛 신청의 발급은 새 신청에 적용되지 않는다(D475 MAJOR-1 잔여).
-      condition: "#status = :approved AND #applicationId = :aid AND attribute_not_exists(#currentTokenHash)",
+      // 90일 상한도 쓰기 조건에 든다(RPL-464 m01). 사전 검사를 통과해도 쓰기 시점에 넘었으면 발급되지 않는다.
+      condition: `#status = :approved AND #applicationId = :aid AND attribute_not_exists(#currentTokenHash) AND ${retention.condition}`,
       update: "SET #currentTokenHash = :h, #tokenExpiresAt = :exp, #inviteGen = :gen, #issuedAt = :ts, #updatedAt = :ts",
       names: {
         "#status": "status",
@@ -77,13 +84,15 @@ export function createInviteStore({
         "#inviteGen": "inviteGen",
         "#issuedAt": "issuedAt",
         "#updatedAt": "updatedAt",
+        ...retention.names,
       },
-      values: { ":approved": APPLICATION_STATUS.APPROVED, ":aid": generation, ":h": tokenHash, ":exp": expiresAt, ":gen": 1, ":ts": ts },
+      values: { ":approved": APPLICATION_STATUS.APPROVED, ":aid": generation, ":h": tokenHash, ":exp": expiresAt, ":gen": 1, ":ts": ts, ...retention.values },
     });
     if (issued) return { ok: true, token, expiresAt, inviteGen: 1 };
     const after = await table.get(pk);
     if (!after) return { ok: false, reason: "not_found" };
     if (after.status !== APPLICATION_STATUS.APPROVED) return { ok: false, reason: "not_approved" };
+    if (isRetentionExpired(after, now())) return { ok: false, reason: "expired" };
     return { ok: false, reason: "already_issued" };
   }
 
