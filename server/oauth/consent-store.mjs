@@ -24,6 +24,7 @@
 //   - dynamo-adapter에서는 TTL 정리 여유로 쓴다. 판정에는 쓰지 않는다.
 //   - 이 파일에서는 해제 마커를 시계 오차만큼 뒤로 미는 데 쓴다(판정 경계에 영향). 값을 바꾸면 판정 경계도 바뀐다.
 //   같은 값을 가져오는 이유는 같은 '시계 오차' 개념이기 때문이다. dynamo-adapter 파일은 고치지 않는다.
+import crypto from "node:crypto";
 import { DEFAULT_CLOCK_SKEW_SECONDS, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
 export const CONSENT_REUSE_WINDOW_SECONDS = 8 * 60 * 60; // R: 재사용 상한
@@ -127,10 +128,16 @@ export function consentKey(accountId, clientId) {
   return `Consent#${accountId}#${clientId}`;
 }
 
-// 상호작용(uid)에 묶인 동의 결합값의 키. 같은 테이블에 Consent#와 다른 접두사로 둔다(새 테이블·인덱스 없음).
-export function bindingKey(uid) {
-  if (typeof uid !== "string" || uid === "" || uid.includes("#")) throw new Error("상호작용 uid가 올바르지 않다");
-  return `ConsentBinding#${uid}`;
+// 인가 요청의 키. 요청 파라미터(클라이언트·리다이렉트·state·PKCE·리소스·scope)의 해시다. 계정과 무관하다(로그인 전 단계도 같은 키다).
+// state와 code_challenge가 요청마다 달라서 같은 요청을 식별한다. 원문 값은 키에 넣지 않는다.
+export function authRequestKey(params) {
+  const fields = ["client_id", "redirect_uri", "response_type", "scope", "state", "code_challenge", "code_challenge_method", "resource"]
+    .map((k) => String(params?.[k] ?? ""));
+  return crypto.createHash("sha256").update(JSON.stringify(fields), "utf8").digest("hex");
+}
+function authStartKey(requestKey) {
+  if (typeof requestKey !== "string" || !/^[0-9a-f]{64}$/.test(requestKey)) throw new Error("인가 요청 키 형식이 올바르지 않다");
+  return `AuthStart#${requestKey}`;
 }
 
 // 새 명시 동의의 TTL. 재사용·판정에서는 호출하지 않는다.
@@ -409,37 +416,34 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
     },
 
     /**
-     * 인가 요청 시점의 동의 결합값을 상호작용(uid)에 묶는다(O472-M01, 계약 §10.2.a).
-     * /authorize가 동의 단계 상호작용을 만들 때 한 번 부른다. 그 시점에 읽은 유효한 동의의 consentRef·consentedAt만 저장한다.
-     * 유효한 동의가 없으면 아무것도 쓰지 않는다(bound:false). 이미 같은 uid에 묶였으면 덮지 않는다(조건 실패는 던진다).
-     * @returns {Promise<{bound: boolean}>}
+     * 인가 요청이 처음 시작된 시각을 요청 키에 묶는다(O472-M01). /authorize가 상호작용을 만들 때 부른다(로그인·동의 프롬프트 모두).
+     * 같은 요청의 재개에서는 이미 묶여 있으면 바꾸지 않는다(가장 이른 시각을 지킨다). 계정은 필요 없다(로그인 전 단계도 같은 키다).
+     * @returns {Promise<{recorded: boolean}>}
      */
-    async bindAuthorization({ uid, accountId, clientId, resource, scope = DEFAULT_SCOPE, expiresIn }) {
-      const pk = bindingKey(uid);
-      if (!isNumber(expiresIn) || expiresIn <= 0) throw new Error("상호작용 묶기에는 양의 만료 시간이 필요하다");
-      const clock = readClock();
-      if (!clock.ok) throw new Error(`상호작용 묶기 거부: ${clock.reason}`);
-      const rec = await readItem(consentKey(accountId, clientId));
-      if (!isValidConsent(rec, null, { now: clock.t, accountId, clientId, resource, scope, forReuse: true })) return { bound: false };
+    async markAuthorizationStart({ requestKey, startedAt, expiresIn }) {
+      const pk = authStartKey(requestKey);
+      if (!isNumber(startedAt)) throw new Error("인가 시작 시각은 숫자여야 한다");
+      if (!isNumber(expiresIn) || expiresIn <= 0) throw new Error("인가 시작 기록에는 양의 만료 시간이 필요하다");
       try {
         await client.send(new commands.UpdateCommand({
           TableName: tableName,
           Key: { pk },
-          UpdateExpression: "SET #ca = :ca, #cr = :cr, #aid = :acc, #cid = :cli, #res = :res, #ttl = :ttl",
+          UpdateExpression: "SET #st = :st, #ttl = :ttl",
           ConditionExpression: "attribute_not_exists(#pk)",
-          ExpressionAttributeNames: { "#pk": "pk", "#ca": "consentedAt", "#cr": "consentRef", "#aid": "accountId", "#cid": "clientId", "#res": "resource", "#ttl": "ttl" },
-          ExpressionAttributeValues: { ":ca": rec.consentedAt, ":cr": rec.consentRef, ":acc": accountId, ":cli": clientId, ":res": resource, ":ttl": clock.t + expiresIn },
+          ExpressionAttributeNames: { "#pk": "pk", "#st": "startedAt", "#ttl": "ttl" },
+          ExpressionAttributeValues: { ":st": startedAt, ":ttl": startedAt + expiresIn },
         }));
       } catch (err) {
-        if (err?.name === "ConditionalCheckFailedException") throw new Error("이미 동의에 묶인 상호작용이다");
+        if (err?.name === "ConditionalCheckFailedException") return { recorded: false };
         throw new StorageUnavailableError(err);
       }
-      return { bound: true };
+      return { recorded: true };
     },
 
-    /** 상호작용에 묶인 동의 결합값을 읽는다(ConsistentRead). 없으면 undefined다. */
-    async getAuthorizationBinding(uid) {
-      return readItem(bindingKey(uid));
+    /** 인가 요청의 시작 시각을 읽는다(ConsistentRead). 없으면 undefined다. */
+    async getAuthorizationStart(requestKey) {
+      const item = await readItem(authStartKey(requestKey));
+      return isNumber(item?.startedAt) ? item.startedAt : undefined;
     },
 
     /**

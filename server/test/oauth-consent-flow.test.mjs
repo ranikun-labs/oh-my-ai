@@ -163,7 +163,7 @@ async function finishConsent(c, uid) {
 async function recordIdentityConsent(consentStore, overrides = {}) {
   const r = await consentStore.record({
     accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read",
-    consentedAt: now(), consentRef: "ref-identity-1", ...overrides,
+    consentedAt: now() - 1, consentRef: "ref-identity-1", ...overrides, // 인가 요청 시작 이전의 동의로 둔다(O472-M01)
   });
   assert.equal(r.written, true, "테스트용 동의 기록이 저장돼야 한다");
 }
@@ -222,14 +222,15 @@ describe("동의 단계: 로그인 + 유효한 기존 동의가 있어야만 cod
 
   test("폐기(연결 해제) 뒤 재연결 전에는 재동의다. 새 동의 뒤에는 code가 나온다", async () => {
     const { ddb, handler, consentStore } = await setup();
-    await recordIdentityConsent(consentStore, { consentedAt: now() - 60 });
-    await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectId: "dx-test", disconnectedAt: now() });
+    // 신선도(70초) 안에서 순서를 잡는다. 옛 동의 < 해제 마커(해제+10초) < 재연결 동의 < 둘째 인가 요청 시작(O472-M01).
+    await recordIdentityConsent(consentStore, { consentedAt: now() - 50 });
+    await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectId: "dx-test", disconnectedAt: now() - 30 });
     const c = client(handler);
     const uid = await reachConsent(c, "s-disc-1");
     assert.equal((await finishConsent(c, uid)).code, null, "해제 뒤 옛 동의로는 code가 없다");
 
     // Identity가 재연결 동의를 새로 기록한다(해제 마커보다 뒤)
-    await recordIdentityConsent(consentStore, { consentedAt: now() + 30, consentRef: "ref-reconnect-1" });
+    await recordIdentityConsent(consentStore, { consentedAt: now() - 10, consentRef: "ref-reconnect-1" });
     const NONCE2 = "test-only-login-nonce-2-0123456789abcdef";
     seedHandoff(ddb, NONCE2);
     const c2 = client(handler);
@@ -321,5 +322,28 @@ describe("O472-M01 · 최초 인가 요청에 묶인 동의로만 Grant를 만�
     const { code } = await finishConsent(c, uid);
     assert.ok(code, "묶은 값과 기록이 같으면 code가 나온다");
     assert.equal((await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID })).grantIds?.size, 1);
+  });
+});
+
+// O472-M01 (재개 지연): /authorize와 로그인을 마친 뒤 재개 전에 해제 후 재동의가 일어나도 이전 요청은 code를 받지 못한다.
+describe("O472-M01 · 로그인 재개 직전 동의 변경은 이전 요청의 code를 막는다 (실제 provider)", () => {
+  test("로그인 재개 직전 동의 변경 → 이전 요청의 code 발급 거부", async () => {
+    const { ddb, handler, consentStore } = await setup();
+    await recordIdentityConsent(consentStore, { consentedAt: now() - 60, consentRef: "ref-A-delay" });
+    const c = client(handler);
+    const started = await c.call("GET", "/authorize", { query: authQuery("s-delay-m01") });
+    assert.equal(started.status, 303, "최초 인가 요청은 로그인으로 보낸다");
+    const uid = uidOf(started.location);
+    simulateLoginStart(ddb, c, uid);
+    const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${NONCE}&uid=${uid}` });
+    assert.equal(login.status, 303, "로그인은 끝났다");
+    // 재개 전에 해제 후 재동의 B가 기록된다.
+    await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectId: "dx-delay-m01", disconnectedAt: now() });
+    await recordIdentityConsent(consentStore, { consentedAt: now() + 30, consentRef: "ref-B-delay" });
+    // 이전 요청이 지금 재개되어 동의 단계를 만든다.
+    const resumed = await c.call("GET", pathOf(login.location));
+    assert.ok(resumed.location.startsWith(`${BASE}/`), "재개는 동의 단계로 간다");
+    const { code } = await finishConsent(c, uidOf(resumed.location));
+    assert.equal(code, null, "요청 시작 뒤에 기록된 B로는 이전 요청의 code가 나오면 안 된다");
   });
 });

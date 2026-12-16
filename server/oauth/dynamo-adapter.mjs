@@ -154,7 +154,8 @@ export class RevokeRetryConflictError extends Error {
 //   - "revoke": 범위 없는 폐기. 범위가 붙어 있으면 잘못된 표식이다.
 //   - "disconnect": 해제 식별자와 완전한 범위가 있어야 한다. 하나라도 없으면 ok:false다(폐기하지 않는다).
 //   - 그 밖의 값: ok:false다.
-const CONSENT_KEY_PREFIX = "Consent#"; // consent-store.mjs의 consentKey와 같은 형식(순환 import를 피해 여기 둔다)
+// 해제 요청 키(disconnectKey)의 접두사. disconnect.mjs의 해제 매핑 키(DisconnectOp#<해시>)와 같다. 순환 import를 피해 여기 둔다.
+export const DISCONNECT_OP_KEY_PREFIX = "DisconnectOp#";
 // 이유가 없고 범위도 없는 표식은 O472-02 이전의 범위 없는 폐기 표식이다(범위 필드가 도입되기 전에 쓰였다). 그 경우만 revoke로 본다.
 // 범위가 붙어 있는데 이유가 없으면 판별할 수 없으므로 거부한다.
 export function retryScopeOf(marker) {
@@ -165,7 +166,7 @@ export function retryScopeOf(marker) {
   if (!s || typeof s !== "object") return { ok: false };
   if (!nonEmptyString(marker.disconnectId) || marker.disconnectId !== s.disconnectId) return { ok: false };
   if (!nonEmptyString(marker.disconnectKey) || marker.disconnectKey !== s.disconnectKey) return { ok: false };
-  if (marker.disconnectKey !== `${CONSENT_KEY_PREFIX}${s.accountId}#${s.clientId}`) return { ok: false };
+  if (!marker.disconnectKey.startsWith(DISCONNECT_OP_KEY_PREFIX)) return { ok: false };
   try {
     return { ok: true, range: revokeScopeOf(s) };
   } catch {
