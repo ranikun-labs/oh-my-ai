@@ -521,9 +521,13 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
      * 인가 시작 시점에는 계정을 모르므로, 계정이 확정되는 첫 판정에서 고정한다. 조건: 열려 있고 만료 전이고 아직 고정 전.
      * @returns {Promise<{pinned: boolean}>}
      */
-    async pinAuthorizationBinding({ transactionId, accountId, clientId, consentRef, consentedAt, version, epochAtStart, at }) {
+    async pinAuthorizationBinding({ transactionId, accountId, clientId, consentRef, consentedAt, version, epochAtStart }) {
       if (typeof consentRef !== "string" || consentRef === "") throw new Error("고정할 동의 식별값이 없다");
-      if (!isNumber(consentedAt) || !isNumber(at)) throw new Error("고정 시각은 숫자여야 한다");
+      if (!isNumber(consentedAt)) throw new Error("고정할 동의 시각이 숫자여야 한다");
+      // 쓰기 직전 시계를 다시 읽는다(R6-M02). 읽을 수 없으면 고정하지 않는다(fail-closed).
+      const clk = readClock();
+      if (!clk.ok) return { pinned: false, reason: clk.reason };
+      const at = clk.t;
       if (typeof version !== "string" || version === "") throw new Error("고정할 동의 버전이 없다");
       if (!isNumber(epochAtStart)) throw new Error("고정에는 시작 에폭이 필요하다");
       try {
@@ -556,8 +560,11 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
      * 시작 기록이 없거나(만료) 이미 닫혔으면 {closed:false}다. 동시 요청 중 하나만 닫힌다.
      * @returns {Promise<{closed: boolean}>}
      */
-    async closeAuthorizationTransaction({ transactionId, at }) {
-      if (!isNumber(at)) throw new Error("닫는 시각은 숫자여야 한다");
+    async closeAuthorizationTransaction({ transactionId }) {
+      // 쓰기 직전 시계를 다시 읽는다(R6-M02). 읽을 수 없으면 닫지 않는다(fail-closed).
+      const clk = readClock();
+      if (!clk.ok) return { closed: false, reason: clk.reason };
+      const at = clk.t;
       try {
         await client.send(new commands.UpdateCommand({
           TableName: tableName,
@@ -581,9 +588,12 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
      * 닫히지 않았고 아직 발급되지 않은 트랜잭션에서만 성공한다. 닫기와 같은 항목의 조건이라 둘 중 하나만 이긴다.
      * @returns {Promise<{issued: boolean}>}
      */
-    async claimAuthorizationIssue({ transactionId, accountId, clientId, at, bound }) {
-      if (!isNumber(at)) throw new Error("발급 시각은 숫자여야 한다");
+    async claimAuthorizationIssue({ transactionId, accountId, clientId, bound }) {
       if (!bound || typeof bound.consentRef !== "string" || !isNumber(bound.consentedAt) || typeof bound.version !== "string") throw new Error("발급에는 고정된 동의 식별값과 버전이 필요하다");
+      // 쓰기 직전 시계를 다시 읽는다(R6-M02). 읽을 수 없으면 예약하지 않는다(fail-closed).
+      const clk = readClock();
+      if (!clk.ok) return { issued: false, reason: clk.reason };
+      const at = clk.t;
       try {
         // 예약(issuedAt 쓰기)과 기록 확인을 한 트랜잭션에서 한다. 동의 기록이 고정된 버전과 다르거나 해제됐으면 예약하지 않는다(R6).
         // 여기서 쓰는 issuedAt은 "발급 예약"이다. 실제 Grant 저장이 성공해야 발급이 확정된다(호출자 주석 참조).
