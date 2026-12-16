@@ -517,6 +517,61 @@ export function decideRetry({
   });
 }
 
+// RPL-534: 같은 근본 원인이 두 번 실패하면 더 고치기 전에 멈춘다.
+// failure.invariant_key는 "무엇이 깨져야 하는가"를 가리키는 키다(예: "review:MAJOR:scope-gate").
+// 실패 문구(failure_fingerprint)가 달라도 같은 invariant_key면 같은 원인으로 센다.
+// 키가 없으면 원인을 셀 수 없으므로 fail closed로 멈춘다.
+export const TWO_FAILURE_LIMIT = 2;
+
+export function decideTwoFailureStop({ failure, previous_failures = [] } = {}) {
+  if (!isRecord(failure) || !nonEmpty(failure.invariant_key)) {
+    return outcome("STOP", "INVARIANT_KEY_MISSING", [
+      "failure invariant key is required to detect a repeated root cause",
+    ], {
+      retry_allowed: false,
+      occurrences: null,
+    });
+  }
+  if (!Array.isArray(previous_failures)) {
+    return outcome("STOP", "RETRY_INPUT_INVALID", ["retry history is invalid"], {
+      retry_allowed: false,
+      occurrences: null,
+    });
+  }
+  const prior = previous_failures.filter(item => (
+    isRecord(item) && item.invariant_key === failure.invariant_key
+  )).length;
+  const occurrences = prior + 1;
+  if (occurrences >= TWO_FAILURE_LIMIT) {
+    return outcome("STOP", "TWO_FAILURE_STOP", [
+      "the same root cause failed " + occurrences + " times; stop and report instead of re-fixing",
+    ], {
+      retry_allowed: false,
+      occurrences,
+      invariant_key: failure.invariant_key,
+    });
+  }
+  return outcome("ALLOW", "FIRST_OCCURRENCE", [], {
+    retry_allowed: true,
+    occurrences,
+    invariant_key: failure.invariant_key,
+  });
+}
+
+/**
+ * RPL-534 combined gate: the two-failure stop runs first, then the existing
+ * decideRetry boundary/fingerprint/tree checks. Either can stop a retry.
+ */
+export function decideRepeatFailure(input = {}) {
+  const twoFailure = decideTwoFailureStop({
+    failure: input.failure,
+    previous_failures: input.previous_failures,
+  });
+  if (twoFailure.status === "STOP") return twoFailure;
+  const retry = decideRetry(input);
+  return { ...retry, occurrences: twoFailure.occurrences, invariant_key: twoFailure.invariant_key };
+}
+
 function isPreDispatchBoundary(value) {
   try {
     if (!isRecord(value) || Object.getPrototypeOf(value) !== Object.prototype) return false;
