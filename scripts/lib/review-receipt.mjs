@@ -1234,9 +1234,26 @@ export function isOwnerConfirmPath(file, policy) {
   if (GATE_OWNER_TRUST_ROOTS.some((g) => globToRe(g).test(file))) return true;
   // owner_confirm_paths 가 없는 구버전 정책은 그 버전의 계약(경계 전체 = 기존 Owner 확인 경로)으로 판정한다. 키가 없다고 경계를 허용하지 않는다.
   if (!Array.isArray(delta.owner_confirm_paths)) return isBoundaryPath(file, delta);
-  if (delta.owner_confirm_paths.some((g) => globToRe(g).test(file))) return true;
-  const lower = file.toLowerCase();
-  return delta.boundary_path_keywords.some((k) => lower.includes(k));
+  // m-02: 목록 항목은 비어 있지 않은 문자열이어야 한다. 하나라도 깨졌으면 보호 누락을 막으려고 모든 파일을 Owner 확인 대상으로 본다.
+  if (!delta.owner_confirm_paths.every(isNonEmptyString)) return true;
+  // 예외 목록은 "완화"만 하므로 형식이 깨지면 무시한다(무시 = 더 엄격한 쪽). 예외는 owner 글롭·키워드만 풀고 보호 규칙·신뢰 루트는 풀지 않는다.
+  if (!isOwnerExcepted(file, delta)) {
+    if (delta.owner_confirm_paths.some((g) => globToRe(g).test(file))) return true;
+    const lower = file.toLowerCase();
+    if (delta.boundary_path_keywords.some((k) => lower.includes(k))) return true;
+  }
+  return false;
+}
+
+function isNonEmptyString(v) {
+  return typeof v === "string" && v.trim() !== "";
+}
+
+// 검증된 advisory 예외만 인정한다. 항목이 하나라도 형식이 깨졌으면 그 항목은 무시한다(예외가 줄어드는 방향 = fail-closed).
+function isOwnerExcepted(file, delta) {
+  const list = delta.owner_confirm_exceptions;
+  if (!Array.isArray(list)) return false;
+  return list.some((e) => e && typeof e === "object" && isNonEmptyString(e.path) && isNonEmptyString(e.class) && isNonEmptyString(e.basis) && e.path === file);
 }
 
 function gateExternalProblem({ grade, prGrade, repo, base, paths, policy, bp }) {
@@ -1295,6 +1312,8 @@ export function ownerApprovalEnabled(bp, repo) {
 export function ownerApprovalDecision({ ownerPaths, reviews, headSha, prAuthor, logins }) {
   if (!Array.isArray(reviews)) return "Owner 승인 리뷰를 GitHub 에서 읽지 못해 거부합니다(fail-closed, 다시 실행)";
   if (!Array.isArray(logins) || logins.length === 0) return "Owner 로그인 목록이 없어 Owner 승인을 판정할 수 없습니다(fail-closed)";
+  // 작성자를 모르면 본인 승인 제외를 적용할 수 없으므로 거부한다(evaluateApproval 을 고치지 않고 호출 측에서 막는다).
+  if (!isNonEmptyString(prAuthor)) return "PR 작성자를 GitHub 에서 확인하지 못해 Owner 승인을 판정할 수 없어 거부합니다(fail-closed)";
   const r = evaluateApproval({ files: [{ filename: PROTECTED_PATHS[0] }], reviews, headSha, prAuthor, ownerLogins: logins, invalidOwners: [] });
   if (r.ok) return null;
   return `Owner 확인 경로(${ownerPaths.slice(0, 3).join(", ")})가 바뀌어 head ${String(headSha).slice(0, 12)}에 대한 Owner APPROVED 가 필요합니다. AI 는 승인을 만들거나 대신하지 않습니다.\n${r.message}`;
@@ -1453,32 +1472,39 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   // RPL-526 R2(M-01·M-04): 경로 허용 목록이 있는 저장소의 병합은 같은 PR 사실(한 번 고정)로 HEAD·Base·경로를 먼저 확인한다.
   // 훅·pr-finish·CLI 가 모두 이 함수를 거치므로 판정이 같다. 사실을 못 얻으면 거부한다(fail-closed).
   // RPL-526 B: 경로 허용 목록 저장소이거나 Owner 승인 병합이 켜진 저장소는 같은 PR 사실(한 번 고정)로 판정한다.
+  // RPL-526 M-02(A): "보호 대상인가"(판정)와 "Owner 승인 기능이 켜졌는가"(설정)를 분리한다.
+  // 병합 경로(base 가 있는 호출: 훅·pr-finish·CLI·STRICT 내부 경로)는 기능 설정과 무관하게 보호 판정을 한다.
   const ownerOn = ownerApprovalEnabled(bp, repo);
   const pathGuarded = bp?.pathGuard?.repos?.[repo] !== undefined;
-  if (pathGuarded || ownerOn) {
+  const mergePath = typeof baseRef === "string";
+  if (pathGuarded || ownerOn || mergePath) {
     const facts = prFacts ? prFacts() : prMergeFacts(repo, pr, cwd, env);
     if (!facts) return { ok: false, stopped_reason: RECEIPT_REASON.invalid, message: "PR 사실을 GitHub 에서 확인하지 못해 거부합니다(fail-closed)" };
-    if (facts.headSha !== sha) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR HEAD 가 검사 대상 SHA 와 다릅니다" };
-    if (typeof baseRef === "string" && facts.baseRef !== baseRef) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR base 이름이 검사 대상과 다릅니다" };
-    // RPL-526 R3(#482 M-04): 호출자가 넘긴 Base SHA 와 PR 사실의 Base SHA 가 같아야 한다. 경로마다(훅·pr-finish·CLI) 같은 계약이다.
-    if (typeof baseSha !== "string" || facts.baseSha !== baseSha) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR Base SHA 가 검사 대상 Base SHA 와 다르거나 확인되지 않았습니다" };
+    if (pathGuarded || ownerOn) {
+      if (facts.headSha !== sha) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR HEAD 가 검사 대상 SHA 와 다릅니다" };
+      if (typeof baseRef === "string" && facts.baseRef !== baseRef) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR base 이름이 검사 대상과 다릅니다" };
+      // RPL-526 R3(#482 M-04): 호출자가 넘긴 Base SHA 와 PR 사실의 Base SHA 가 같아야 한다. 경로마다(훅·pr-finish·CLI) 같은 계약이다.
+      if (typeof baseSha !== "string" || facts.baseSha !== baseSha) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR Base SHA 가 검사 대상 Base SHA 와 다르거나 확인되지 않았습니다" };
+    }
     if (pathGuarded) {
       const problem = pathGuardProblem(repo, facts.files, bp);
       if (problem) return { ok: false, stopped_reason: RECEIPT_REASON.rejected, message: problem };
     }
-    // RPL-526 B: Owner 확인 경로가 바뀐 PR 은 같은 HEAD 의 신뢰 Owner APPROVED 가 있어야 병합할 수 있다(승인 판정은 check-rules-snapshot-approval 과 같다).
-    if (ownerOn) {
-      const ownerPaths = facts.files.filter((f) => isOwnerConfirmPath(f, policy));
-      if (ownerPaths.length > 0) {
-        let reviews = null;
-        try {
-          reviews = ownerReviews ? ownerReviews() : listPrReviews(repo, pr, cwd, env);
-        } catch {
-          reviews = null;
-        }
-        const problem = ownerApprovalDecision({ ownerPaths, reviews, headSha: sha, prAuthor: facts.prAuthor ?? null, logins: bp.ownerApproval.repos[repo].logins });
-        if (problem) return { ok: false, stopped_reason: RECEIPT_REASON.rejected, message: problem };
+    // RPL-526 B/M-02: Owner 확인 경로가 바뀐 PR 은 Owner 승인 기능이 켜진 저장소에서만 AI 가 병합할 수 있다.
+    // 기능이 꺼졌거나 정책 형식이 깨졌으면(logins 없음) 거부해 Owner 가 직접 처리하게 한다(fail-closed).
+    const ownerPaths = facts.files.filter((f) => isOwnerConfirmPath(f, policy));
+    if (ownerPaths.length > 0) {
+      if (!ownerOn) {
+        return { ok: false, stopped_reason: RECEIPT_REASON.rejected, message: `Owner 확인 경로(${ownerPaths.slice(0, 3).join(", ")})가 바뀌었지만 이 저장소의 Owner 승인 병합이 꺼져 있거나 정책 형식이 맞지 않아 AI 병합을 거부합니다. Owner 가 직접 처리하세요(fail-closed)` };
       }
+      let reviews = null;
+      try {
+        reviews = ownerReviews ? ownerReviews() : listPrReviews(repo, pr, cwd, env);
+      } catch {
+        reviews = null;
+      }
+      const problem = ownerApprovalDecision({ ownerPaths, reviews, headSha: sha, prAuthor: facts.prAuthor ?? null, logins: bp.ownerApproval.repos[repo].logins });
+      if (problem) return { ok: false, stopped_reason: RECEIPT_REASON.rejected, message: problem };
     }
   }
   let file;

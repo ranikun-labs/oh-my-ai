@@ -168,6 +168,21 @@
       "scripts/lib/approval-level-guard.mjs",
       "scripts/git-identity-guard.mjs",
       "scripts/git-identity-runtime-guard.mjs",
+      "scripts/lib/jira-tracking-guard.mjs",
+      "scripts/lib/jira-create-field-guard.mjs",
+      "scripts/jira-tracking-pre-push.mjs",
+      "scripts/tech-hive-publish-check.mjs",
+      "scripts/*hook*.mjs",
+      "scripts/*guard*.mjs",
+      "scripts/*pre-push*.mjs",
+      "scripts/*-check.mjs",
+      "scripts/lib/*hook*.mjs",
+      "scripts/lib/*guard*.mjs",
+      "scripts/lib/*pre-push*.mjs",
+      "scripts/lib/*-check*.mjs",
+      ".claude/settings*.json",
+      "claude/settings*.json",
+      "codex/hooks*.json",
       "scripts/pr-finish.mjs",
       "scripts/oh-my-ai.mjs",
       "scripts/merge-runtime-hooks.mjs",
@@ -179,6 +194,23 @@
       ".github/workflows/**",
       "scripts/ci/**",
       "hooks/**"
+    ],
+    "owner_confirm_exceptions": [
+      {
+        "path": "scripts/prompt-routing-hook.mjs",
+        "class": "advisory 훅 (권한 강제 아님)",
+        "basis": "프롬프트에 안내 문구만 덧붙이고 차단·허용 결정을 내지 않는다(exit 0 경로만 있음)."
+      },
+      {
+        "path": "scripts/prompt-preflight-hook.mjs",
+        "class": "advisory 훅 (권한 강제 아님)",
+        "basis": "실패 시 null 을 반환해 도구 호출을 막지 않는다(advisory failure must never block)."
+      },
+      {
+        "path": "scripts/lib/korean-report-guard.mjs",
+        "class": "보고 형식 강제 (권한 강제 아님)",
+        "basis": "Stop 단계에서 영어 보고만 막아 한국어 형식을 맞출 뿐, 병합·파일 접근 권한을 바꾸지 않는다. 일반 검수 대상이다."
+      }
     ],
     "low_risk_paths": [
       "docs/context/**",
