@@ -195,11 +195,11 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
   Action:
     - iam:GetRole
     - iam:ListRoleTags
-  Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${OAuthFunctionName}-${Region}-exec
+  Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${OAuthFunctionName}-exec
 - Sid: OAuthPassExecRoleToLambdaOnly
   Effect: Allow
   Action: iam:PassRole
-  Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${OAuthFunctionName}-${Region}-exec
+  Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${OAuthFunctionName}-exec
   Condition:
     StringEquals:
       iam:PassedToService: lambda.amazonaws.com
@@ -222,7 +222,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 주의:
 - 배포 역할에 IAM 쓰기 권한은 넣지 않는다. 실행 역할은 Owner가 미리 만든다 (스크립트가 역할을 만들지 않는다).
-- 실행 역할 `dev-platform-oauth-<리전>-exec`의 DynamoDB·로그 정책(§3)도 Owner가 미리 적용해야 한다. 이 스크립트는 역할 정책을 쓰지 않는다.
+- 실행 역할 `dev-platform-oauth-exec`의 DynamoDB·로그 정책(§3)도 Owner가 미리 적용해야 한다. 이 스크립트는 역할 정책을 쓰지 않는다.
 - `LogGroupDescribe` 문장의 리소스 형태는 **UNKNOWN**이다 (기존 문서와 같은 한계).
 
 ## 5. 환경변수 (이름만)
@@ -252,7 +252,7 @@ OAUTH_LAMBDA_ENABLE=1 OAUTH_TOKEN_TABLE=<...> OAUTH_ACCOUNT_STATUS_TABLE=<...> O
 ```
 
 Owner 승인 전 필요한 것:
-1. 실행 역할 `…-oauth-<리전>-exec`을 만들고 §3 정책을 적용한다 (Owner 게이트).
+1. 실행 역할 `dev-platform-oauth-exec`(Terraform이 만든다)을 확인하고 §3 정책을 적용한다 (Owner 게이트).
 2. 배포 역할에 §4 문장을 넣는다 (Owner 게이트). `github-oidc-deploy-role.yaml`은 그 뒤 Owner가 수정한다.
 3. §2의 UNKNOWN 항목 (`TransactWriteItems`·`LeadingKeys`, `Session#`·`Interaction#` 호출, 계약 문서)을 확인한다.
 4. 함수를 만든 뒤에도 Function URL이 없음을 확인한다 (스크립트가 배포 전에 확인한다).

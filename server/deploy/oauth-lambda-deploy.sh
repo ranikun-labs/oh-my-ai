@@ -149,7 +149,8 @@ validate_inputs() {
   [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || die "--account(또는 LAMBDA_PILOT_ACCOUNT)는 12자리 계정 ID여야 합니다."
   [[ "$REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || die "리전 형식이 올바르지 않습니다."
   [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,39}$ ]] || die "--name은 영문·숫자·하이픈 40자 이내여야 합니다."
-  local role="$NAME-$REGION-exec"
+  # Terraform(platform-infra lambda-dynamodb-iam.tf)이 만드는 역할 이름은 <함수 이름>-exec이며 리전을 붙이지 않는다.
+  local role="$NAME-exec"
   [ "${#role}" -le 64 ] || die "--name이 너무 깁니다 (역할 이름 64자 제한)."
   [[ "$OAUTH_TOKEN_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_TOKEN_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
   [[ "$OAUTH_ACCOUNT_STATUS_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_ACCOUNT_STATUS_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
