@@ -20,6 +20,22 @@ function fileDiff(path, removed, added) {
   return lines.join('\n');
 }
 
+// 여러 hunk를 가진 파일 diff. hunks: [{ removed: string[], added: string[] }]
+function multiHunkDiff(path, hunks) {
+  const lines = [
+    `diff --git a/${path} b/${path}`,
+    'index 1111111..2222222 100644',
+    `--- a/${path}`,
+    `+++ b/${path}`,
+  ];
+  hunks.forEach((hunk, index) => {
+    lines.push(`@@ -${index * 10 + 1} +${index * 10 + 1} @@`);
+    lines.push(...hunk.removed.map(line => `-${line}`));
+    lines.push(...hunk.added.map(line => `+${line}`));
+  });
+  return lines.join('\n');
+}
+
 function analyzeOne(path, removed, added, messages = []) {
   return analyzeTestContractChanges(parseUnifiedDiff(fileDiff(path, removed, added)), messages);
 }
@@ -162,6 +178,52 @@ const cases = [
     assert.deepEqual(files[0].added, ['-- assert.equal(a, 2)']);
   }],
 ];
+
+// R3 D-M01: 정규식·CRLF 문자열·hunk 경계 회귀 사례. 수정 전에는 미탐(PASS)이고 수정 후에는 검출(FAIL)이어야 한다.
+// 단 hunk 경계 오탐 사례(FX-RPL534-R3-UNRELATED-HUNKS-NO-FALSE-POSITIVE)는 수정 전 FAIL, 수정 후 PASS다.
+cases.push(
+  ['FX-RPL534-R3-REGEX-LITERAL-THEN-SKIP', () => {
+    const result = analyzeOne('scripts/test-r3-regex.mjs', [], [
+      'const re = /\\/\\//; test.skip(\'case k\', () => {});',
+    ]);
+    assert.equal(hasCode(result, 'SKIP_OR_ONLY_ADDED'), true);
+  }],
+  ['FX-RPL534-R3-REGEX-CLASS-SLASH-THEN-SKIP', () => {
+    const result = analyzeOne('scripts/test-r3-class.mjs', [], [
+      'const re = /[//]/; test.skip(\'case l\', () => {});',
+    ]);
+    assert.equal(hasCode(result, 'SKIP_OR_ONLY_ADDED'), true);
+  }],
+  ['FX-RPL534-R3-REGEX-WITH-BLOCK-OPEN-THEN-SKIP', () => {
+    const result = analyzeOne('scripts/test-r3-blockopen.mjs', [], [
+      'const re = /a\\/*b/; test.skip(\'case p\', () => {});',
+    ]);
+    assert.equal(hasCode(result, 'SKIP_OR_ONLY_ADDED'), true);
+  }],
+  ['FX-RPL534-R3-CRLF-CONTINUATION-THEN-SKIP', () => {
+    const result = analyzeOne('scripts/test-r3-crlf.mjs', [], [
+      "const s = 'abc\\\r",
+      "def'; const u = 'http://x'; test.skip('case m', () => {});",
+    ]);
+    assert.equal(hasCode(result, 'SKIP_OR_ONLY_ADDED'), true);
+  }],
+  ['FX-RPL534-R3-BLOCK-OPEN-IN-FIRST-HUNK-SKIP-IN-NEXT', () => {
+    const diff = multiHunkDiff('scripts/test-r3-hunks.mjs', [
+      { removed: [], added: ['/* 설명 시작'] },
+      { removed: [], added: ["test.skip('case n', () => {});", '*/'] },
+    ]);
+    const result = analyzeTestContractChanges(parseUnifiedDiff(diff), []);
+    assert.equal(hasCode(result, 'SKIP_OR_ONLY_ADDED'), true);
+  }],
+  ['FX-RPL534-R3-UNRELATED-HUNKS-NO-FALSE-POSITIVE', () => {
+    const diff = multiHunkDiff('scripts/test-r3-unrelated.mjs', [
+      { removed: [], added: ['const label = \'x\'; const skip'] },
+      { removed: [], added: [': string = \'y\';'] },
+    ]);
+    const result = analyzeTestContractChanges(parseUnifiedDiff(diff), []);
+    assert.equal(result.status, 'PASS');
+  }],
+);
 
 const failures = [];
 for (const [id, run] of cases) {
