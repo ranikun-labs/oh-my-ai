@@ -2260,6 +2260,81 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
     clearReceipts();
   });
 
+  // RPL-526 B: Owner 승인 기반 병합 계약. 정상 경로와 실패 경로(승인 없음, 다른 HEAD 승인, 철회, 본인 승인, 리뷰 조회 실패, 보호 파일 없음, base 불일치)를 확인한다.
+  const OWNER_BASE_SHA = "e".repeat(40);
+  const ownerBp = { ...RR.loadBranchPolicy(DEFAULT_POLICY_PATH, { trust: "file" }), ownerApproval: { repos: { [REPO]: { logins: ["owner-a"] } } } };
+  const ownerFacts = (o = {}) => ({ state: "open", baseRepo: REPO, headRepo: REPO, baseRef: "dev", baseSha: OWNER_BASE_SHA, headRef: "feat/x", headSha: SHA, mergeable: true, mergeableState: "clean", mainTipSha: null, compareStatus: "ahead", prAuthor: "ai-user", files: ["scripts/lib/review-receipt-merge-guard.mjs", "docs/a.md"], ...o });
+  const ownerVerify = (facts, reviews) => verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, cwd: here, policyPath: DEFAULT_POLICY_PATH, policyTrust: "file", base: "dev", baseSha: OWNER_BASE_SHA, branchPolicy: ownerBp, prFacts: () => facts, ownerReviews: () => reviews });
+  const APPROVED = (login, sha) => ({ user: { login }, state: "APPROVED", commit_id: sha });
+  const CHANGES = (login, sha) => ({ user: { login }, state: "CHANGES_REQUESTED", commit_id: sha });
+  const ownerPolicy = RR.loadReviewPolicyTrusted(DEFAULT_POLICY_PATH, { trust: "file" });
+  check("RPL-526 B: Owner 확인 경로가 바뀌고 승인이 없으면 거부한다", () => {
+    clearReceipts();
+    const r = ownerVerify(ownerFacts(), []);
+    assert.equal(r.ok, false);
+    assert.match(r.message, /Owner APPROVED/);
+  });
+  check("RPL-526 B: 다른 HEAD 에 대한 Owner 승인은 인정하지 않는다", () => {
+    const r = ownerVerify(ownerFacts(), [APPROVED("owner-a", OTHER)]);
+    assert.equal(r.ok, false);
+    assert.match(r.message, /Owner APPROVED/);
+  });
+  check("RPL-526 B: 승인 뒤 같은 Owner 가 변경 요청하면 철회로 보고 거부한다", () => {
+    const r = ownerVerify(ownerFacts(), [APPROVED("owner-a", SHA), CHANGES("owner-a", SHA)]);
+    assert.equal(r.ok, false);
+    assert.match(r.message, /Owner APPROVED/);
+  });
+  check("RPL-526 B: PR 작성자 본인 승인은 인정하지 않는다", () => {
+    const r = ownerVerify(ownerFacts({ prAuthor: "owner-a" }), [APPROVED("owner-a", SHA)]);
+    assert.equal(r.ok, false);
+    assert.match(r.message, /Owner APPROVED/);
+  });
+  check("RPL-526 B: 리뷰 목록을 읽지 못하면 거부한다(fail-closed)", () => {
+    const r = ownerVerify(ownerFacts(), null);
+    assert.equal(r.ok, false);
+    assert.match(r.message, /읽지 못해/);
+  });
+  check("RPL-526 B: 같은 HEAD 의 신뢰 Owner APPROVED 가 있으면 Owner 게이트를 통과해 검수 기록 단계로 간다(정상 경로)", () => {
+    clearReceipts();
+    const r = ownerVerify(ownerFacts(), [APPROVED("owner-a", SHA)]);
+    assert.equal(r.ok, false);
+    assert.equal(r.stopped_reason, RR.RECEIPT_REASON.missing, r.message);
+  });
+  check("RPL-526 B: Owner 확인 경로가 없는 PR 은 승인 없이도 검수 기록 단계로 간다", () => {
+    clearReceipts();
+    const r = ownerVerify(ownerFacts({ files: ["docs/a.md"] }), []);
+    assert.equal(r.stopped_reason, RR.RECEIPT_REASON.missing, r.message);
+  });
+  check("RPL-526 B: Base SHA 가 바뀌었으면 승인과 무관하게 거부한다", () => {
+    const r = ownerVerify(ownerFacts({ baseSha: OTHER }), [APPROVED("owner-a", SHA)]);
+    assert.equal(r.ok, false);
+    assert.match(r.message, /Base SHA/);
+  });
+  check("RPL-526 B: 판정 함수 단위 - 로그인 목록이 없으면 Owner 승인을 판정하지 않고 거부한다", () => {
+    const msg = RR.ownerApprovalDecision({ ownerPaths: ["config/review-policy.json"], reviews: [APPROVED("owner-a", SHA)], headSha: SHA, prAuthor: "ai-user", logins: [] });
+    assert.match(msg, /로그인 목록/);
+    assert.equal(RR.ownerApprovalDecision({ ownerPaths: ["config/review-policy.json"], reviews: [APPROVED("owner-a", SHA)], headSha: SHA, prAuthor: "ai-user", logins: ["owner-a"] }), null);
+  });
+  check("RPL-526 B: Owner 확인 경로 분류 - 보호·신뢰 루트·키워드는 Owner, 경계 문서·스킬은 외부 검수 대상", () => {
+    const yes = ["scripts/fixtures/git-rules-section.snapshot.md", "scripts/lib/review-receipt-merge-guard.mjs", "config/review-policy.json", ".github/workflows/x.yml", "src/auth/login.ts"];
+    const no = ["skills/senior/SKILL.md", "instructions/harness.md", "docs/a.md"];
+    for (const f of yes) assert.equal(RR.isOwnerConfirmPath(f, ownerPolicy), true, f);
+    for (const f of no) assert.equal(RR.isOwnerConfirmPath(f, ownerPolicy), false, f);
+  });
+  check("RPL-526 B: 정책 - 기본값은 Owner 승인 병합이 꺼져 있고, 잘못된 로그인은 끈 채 경고한다", () => {
+    assert.equal(RR.ownerApprovalEnabled(RR.loadBranchPolicy(DEFAULT_POLICY_PATH, { trust: "file" }), REPO), false);
+    const raw = JSON.parse(readFileSync(DEFAULT_POLICY_PATH, "utf8"));
+    const badPath = join(stateHome, "bad-owner-policy.json");
+    writeFileSync(badPath, JSON.stringify({ ...raw, owner_approval: { repos: { [REPO]: { logins: ["bad login!"] } } } }));
+    const bad = RR.loadBranchPolicy(badPath, { trust: "file" });
+    assert.equal(RR.ownerApprovalEnabled(bad, REPO), false);
+    assert.ok(bad.warnings.some((w) => /owner_approval/.test(w)), "경고가 있어야 한다");
+  });
+  check("RPL-526 B: 환경 오류 사유 - 저장소 밖 실행과 base 최신화 필요를 정책 거부와 다른 말로 낸다", () => {
+    assert.match(RR.externalPathsReason(tmpdir(), "dev", SHA, "d".repeat(40)), /저장소 밖/);
+    assert.match(RR.externalPathsReason(here, "dev", SHA, "d".repeat(40)), /base 최신화 필요|로컬 origin\/dev 기준이 없습니다/);
+  });
+
   if (failures.length > 0) throw new Error(`RPL-526 R3 실패 ${failures.length}건: ${failures.join(" | ")}`);
   n++; console.log("ok - RPL-526 R3: 항목별 개별 관측 블록 완료");
 }

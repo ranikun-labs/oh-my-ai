@@ -15,6 +15,13 @@
       }
     }
   },
+  "owner_approval": {
+    "repos": {
+      "ranikun-labs/oh-my-ai": {
+        "logins": []
+      }
+    }
+  },
   "external_review": {
     "allowed_grades": ["low", "standard", "gate"],
     "gate_repos": ["ranikun-labs/oh-my-ai"]
@@ -143,6 +150,24 @@
       "permission",
       "migration",
       "secret"
+    ],
+    "owner_confirm_paths": [
+      "scripts/lib/review-receipt*.mjs",
+      "scripts/review-receipt*.mjs",
+      "scripts/lib/*guard*.mjs",
+      "scripts/*hook*.mjs",
+      "scripts/lib/push-guard.mjs",
+      "scripts/pr-finish.mjs",
+      "scripts/oh-my-ai.mjs",
+      "scripts/merge-runtime-hooks.mjs",
+      "scripts/lib/model-policy.mjs",
+      ".claude/settings.json",
+      "claude/settings.json",
+      "codex/hooks.json",
+      "config/review-policy.json",
+      ".github/workflows/**",
+      "scripts/ci/**",
+      "hooks/**"
     ],
     "low_risk_paths": [
       "docs/context/**",

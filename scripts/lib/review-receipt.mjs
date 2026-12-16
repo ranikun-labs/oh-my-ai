@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { resolveUserLocalStateRoot } from "./user-local-state.mjs";
 import { loadExecutionPolicy, resolveReviewGrade, REVIEW_GRADES, EFFORT_LEVELS } from "./model-policy.mjs";
 // RPL-366: 보호 규칙 파일 목록은 병합 Owner 승인 검사기가 정본이다. 이 모듈을 가져와도 부작용은 없다(main 가드만 실행).
-import { PROTECTED_PATHS } from "../ci/check-rules-snapshot-approval.mjs";
+import { PROTECTED_PATHS, evaluateApproval } from "../ci/check-rules-snapshot-approval.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_POLICY_PATH = path.resolve(HERE, "..", "..", "config", "review-policy.json");
@@ -156,6 +156,23 @@ function parseIntegrationBranches(value) {
 
 // RPL-526: integration_path_guard. 저장소별로 통합 브랜치 병합의 변경 파일이 모두 allow_globs 안에 있어야 한다(목록 밖 파일 = Owner 확인).
 // 목록에 없는 저장소는 기존 계약 그대로다. 형식이 깨지면 호출자가 통합 브랜치를 fail-safe 기준으로 줄인다.
+// RPL-526 B: owner_approval.repos.<저장소>.logins 는 Owner GitHub 로그인 배열이다. 빈 배열이면 그 저장소는 Owner 승인 병합이 꺼져 있다.
+// 형식이 틀리면 error 를 돌려주고 호출자는 Owner 승인 병합을 끈다(fail-closed).
+function parseOwnerApproval(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "객체여야 합니다" };
+  if (!value.repos || typeof value.repos !== "object" || Array.isArray(value.repos)) return { error: "repos 는 객체여야 합니다" };
+  const repos = {};
+  for (const [repo, spec] of Object.entries(value.repos)) {
+    if (!REPO_NAME_RE.test(repo)) return { error: `repos 의 저장소 이름이 올바르지 않습니다: ${repo}` };
+    const logins = spec?.logins;
+    if (!Array.isArray(logins) || logins.some((l) => typeof l !== "string" || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(l))) {
+      return { error: `repos.${repo}.logins 는 GitHub 로그인 문자열 배열이어야 합니다` };
+    }
+    repos[repo] = Object.freeze({ logins: Object.freeze(logins.map((l) => l.toLowerCase())) });
+  }
+  return { value: Object.freeze({ repos: Object.freeze(repos) }) };
+}
+
 function parseIntegrationPathGuard(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "객체여야 합니다" };
   if (!value.repos || typeof value.repos !== "object" || Array.isArray(value.repos)) return { error: "repos 는 객체여야 합니다" };
@@ -178,6 +195,8 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
     integration: FALLBACK_INTEGRATION_BASES,
     mergeMethod: FALLBACK_MERGE_METHOD,
     pathGuard: Object.freeze({ repos: Object.freeze({}) }),
+    // RPL-526 B: 저장소별 Owner 승인 로그인. 기본은 비어 있음(꺼짐). 활성화는 정책 파일에서만 한다.
+    ownerApproval: Object.freeze({ repos: Object.freeze({}) }),
     sources: { integration: "default", mergeMethod: "default", evidenceMode: "default" },
     evidenceMode: FALLBACK_EVIDENCE_MODE,
     // RPL-511: 외부 검수 허용 등급. 기본은 빈 목록(거부). 정책 파일이 명시해야 열린다.
@@ -237,6 +256,11 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
     } else {
       out.pathGuard = pg.value;
     }
+  }
+  if (raw?.owner_approval !== undefined) {
+    const oa = parseOwnerApproval(raw.owner_approval);
+    if (oa.error) out.warnings.push(`owner_approval: ${oa.error} → Owner 승인 병합을 끕니다(fail-closed)`);
+    else out.ownerApproval = oa.value;
   }
   // RPL-526 R2(M-01): 정책에 명시한 저장소의 통합 브랜치는 경로 허용 목록이 반드시 있어야 한다. 없으면 fail-closed 로 통합 브랜치를 줄인다.
   // 목록이 없는 저장소가 열려 있는 상태를 만들지 않는다(oh-my-ai 는 하네스 저장소라 목록 없이도 기존 계약을 따른다).
@@ -354,7 +378,8 @@ export function pureSyncVerdict({ repo, sha, base, facts, delta }) {
   if (!Array.isArray(facts.files) || facts.files.length === 0 || facts.files.length >= SYNC_FILES_LIMIT) return fail("변경 파일 목록을 확인하지 못함(빈 목록 포함)");
   if (!delta || !Array.isArray(delta.boundary_paths)) return fail("경계 정책을 읽지 못함");
   // RPL-526 R2(M-03): 기존 Owner 확인 경로(보호 규칙 파일·경계 경로·신뢰 루트)를 그대로 쓴다. 새 목록을 만들지 않는다.
-  const owner = facts.files.filter((f) => isOwnerConfirmPath(f, { delta }));
+  // RPL-526 B: 순수 동기화는 Owner 승인 경로가 아니므로 보수적으로 경계 파일도 함께 막는다(M-03 계약 유지).
+  const owner = facts.files.filter((f) => isOwnerConfirmPath(f, { delta }) || isBoundaryPath(f, delta));
   if (owner.length > 0) return fail(`Owner 확인 경로 포함(보호 규칙·경계·신뢰 루트): ${owner.slice(0, 3).join(", ")}`);
   return { ok: true, reason: "순수 동기화(main 현재 끝, 충돌 없음, Owner 확인 경로 없음)" };
 }
@@ -401,6 +426,7 @@ export function buildPrMergeFacts({ detailBefore, detailAfter, mainTipSha, compa
     mergeableState: a.mergeable_state ?? null,
     mainTipSha: mainTipSha || null,
     compareStatus: compareStatus || null,
+    prAuthor: a.user?.login ?? null,
     files,
   };
 }
@@ -1138,29 +1164,28 @@ export function externalChangedPaths(cwd, base, head, apiBaseSha) {
 // 인정이면 null, 거부면 사람이 읽는 사유 문자열을 돌려준다. 확인 순서: 변경 파일 → 안전 경계 파일 → 허용 등급 → 통합 브랜치·ADVISORY.
 // grade 는 검수 등급(delta 면 delta_grade), prGrade 는 PR 전체 등급이다. full 이면 둘이 같다.
 // delta 는 prGrade 도 허용 목록 안이어야 한다(high PR 의 외부 delta 를 low 로 낮춰 통과시키지 않는다).
-export function externalCoverProblem({ grade, prGrade = grade, repo, base, changedPaths, policy, branchPolicy = null }) {
+// RPL-526 B: 외부 검수 인정 경계와 Owner 보호 경계를 나눈다. 외부 검수를 막는 것은 Owner 확인 경로(isOwnerConfirmPath)뿐이다.
+// 경계 파일(boundary_paths 중 보호 목록 밖)만 바뀌었다는 이유로는 외부 검수를 막지 않는다(검수 깊이는 등급이 정한다).
+// ownerApproved: 같은 고정 HEAD 에 신뢰 Owner 의 GitHub APPROVED 가 확인된 경우(verifyReviewReceipt 가 판정) true 다. Owner 확인 경로만 이 값으로 통과한다.
+export function externalCoverProblem({ grade, prGrade = grade, repo, base, changedPaths, policy, branchPolicy = null, ownerApproved = false, pathsReason = null }) {
   // RPL-366 R3 A: 외부 허용 판정은 하네스 정책이 실제 dev 최신과 같을 때만 한다. 다르거나 확인하지 못하면 거부한다(내부 검수는 영향 없음).
   if (policy?.fresh !== true) {
     return "외부 검수 허용 정책이 하네스 저장소의 최신 dev 와 같은지 확인하지 못해 거부합니다(fail-closed). 하네스를 업데이트한 뒤 다시 검사하세요";
   }
-  // MAJOR-1: 변경 파일을 직접 확인한다. 확인 못 하면(null·빈 목록·모호한 경로) 거부, 경계 파일이 있으면 거부한다(full·delta 공통).
+  // MAJOR-1: 변경 파일을 직접 확인한다. 확인 못 하면(null·빈 목록·모호한 경로) 거부한다. 사유(pathsReason)가 있으면 그 구체적 사유를 쓴다(환경 오류 구분).
   const paths = changedPaths;
   if (!Array.isArray(paths) || paths.length === 0 || paths.some((f) => typeof f !== "string" || f === "" || f.startsWith("/") || f.split("/").includes(".."))) {
-    return "외부 검수는 PR 의 변경 파일을 확인할 수 있을 때만 인정됩니다(변경 파일 확인 불가, base 불명 또는 서버 판정, fail-closed)";
-  }
-  const boundary = paths.filter((f) => isBoundaryPath(f, policy.delta));
-  if (boundary.length > 0) {
-    return `안전 경계 파일이 바뀐 PR 은 외부 검수로 인정하지 않습니다(${boundary.slice(0, 3).join(", ")}). 관측 가능한 독립 검수가 필요합니다`;
+    return pathsReason ?? "외부 검수는 PR 의 변경 파일을 확인할 수 있을 때만 인정됩니다(변경 파일 확인 불가, base 불명 또는 서버 판정, fail-closed)";
   }
   const bp = branchPolicy ?? loadActiveBranchPolicy();
-  // RPL-366 MAJOR-01: Owner 확인 경로(보호 규칙 파일·신뢰 루트)는 모든 등급의 외부 검수 공통 경로에서 막는다.
-  // 등급을 standard 로 낮춰 기록해도 이 검사를 피할 수 없다. 보호 경로가 없는 PR 의 low·standard 허용 동작은 그대로다.
+  // RPL-366 MAJOR-01 / RPL-526 B: Owner 확인 경로(보호 규칙 파일·신뢰 루트·보안 키워드)는 모든 등급의 외부 검수 공통 경로에서 막는다.
+  // Owner 가 같은 HEAD 에 APPROVED 를 남겼으면(ownerApproved) 이 검사를 통과한다. 보호 경로가 없는 PR 의 동작은 그대로다.
   const owner = paths.filter((f) => isOwnerConfirmPath(f, policy));
-  if (owner.length > 0) {
-    return `외부 검수는 Owner 확인 경로(보호 규칙 파일·신뢰 루트)가 바뀐 PR 에서 인정하지 않습니다(${owner.slice(0, 3).join(", ")}). 관측 가능한 독립 검수가 필요합니다`;
+  if (owner.length > 0 && !ownerApproved) {
+    return `외부 검수는 Owner 확인 경로(보호 규칙 파일·신뢰 루트)가 바뀐 PR 에서 인정하지 않습니다(${owner.slice(0, 3).join(", ")}). Owner 의 GitHub 승인(같은 HEAD)이 필요합니다`;
   }
   // RPL-366: gate(검수 등급 또는 PR 등급)은 별도 조건(gateExternalProblem)으로만 판정한다. 기존 low·standard 경로는 그대로다.
-  if (grade === "gate" || prGrade === "gate") return gateExternalProblem({ grade, prGrade, repo, base, paths, policy, bp });
+  if (grade === "gate" || prGrade === "gate") return gateExternalProblem({ grade, prGrade, repo, base, paths, policy, bp, ownerApproved });
   const allowed = bp?.externalReview?.allowedGrades ?? [];
   if (!allowed.includes(grade) || !allowed.includes(prGrade)) {
     return `외부 검수는 정책(external_review.allowed_grades: ${allowed.join("·") || "없음"})이 허용한 등급에서만 인정됩니다(검수 등급 ${grade}). 관측 가능한 독립 검수가 필요합니다`;
@@ -1175,11 +1200,19 @@ export function externalCoverProblem({ grade, prGrade = grade, repo, base, chang
 // (a) 정책 allowed_grades 에 gate·검수 등급·PR 등급이 모두 있다. (b) repo 가 gate_repos 에 있다. (c) base 가 정확히 dev 이고 통합 브랜치다.
 // (d) 변경 파일이 Owner 확인 경로(PROTECTED_PATHS, 경계 파일·키워드, 신뢰 루트)에 하나도 없다. 호출 전에 경계 파일 검사는 끝나 있다(externalCoverProblem).
 // RPL-366: Owner 확인 경로 = 보호 규칙 파일(PROTECTED_PATHS) + 경계 경로·키워드 + 신뢰 루트(GATE_OWNER_TRUST_ROOTS).
-function isOwnerConfirmPath(file, policy) {
-  return PROTECTED_PATHS.includes(file) || isBoundaryPath(file, policy.delta) || GATE_OWNER_TRUST_ROOTS.some((g) => globToRe(g).test(file));
+// RPL-526 B: Owner 확인 경로 = 보호 규칙 파일 + 코드 기본 신뢰 루트 + 정책의 owner_confirm_paths + 보안·권한·DB 키워드.
+// 정책 형식이 없으면 fail-closed(모든 파일을 Owner 확인 대상으로 본다). 경계 파일(instructions·skills·contracts 등)은 여기에 없다.
+export function isOwnerConfirmPath(file, policy) {
+  const delta = policy?.delta;
+  if (!delta || !Array.isArray(delta.owner_confirm_paths) || !Array.isArray(delta.boundary_path_keywords)) return true;
+  if (PROTECTED_PATHS.includes(file)) return true;
+  if (GATE_OWNER_TRUST_ROOTS.some((g) => globToRe(g).test(file))) return true;
+  if (delta.owner_confirm_paths.some((g) => globToRe(g).test(file))) return true;
+  const lower = file.toLowerCase();
+  return delta.boundary_path_keywords.some((k) => lower.includes(k));
 }
 
-function gateExternalProblem({ grade, prGrade, repo, base, paths, policy, bp }) {
+function gateExternalProblem({ grade, prGrade, repo, base, paths, policy, bp, ownerApproved = false }) {
   const allowed = bp?.externalReview?.allowedGrades ?? [];
   const gateRepos = bp?.externalReview?.gateRepos ?? [];
   if (![grade, prGrade, "gate"].every((g) => allowed.includes(g))) {
@@ -1192,8 +1225,8 @@ function gateExternalProblem({ grade, prGrade, repo, base, paths, policy, bp }) 
     return `gate 외부 검수는 base 가 정확히 ${GATE_EXTERNAL_BASE} 인 PR 에서만 인정됩니다(base: ${base ?? "알 수 없음"}, main·master 거부)`;
   }
   const owner = paths.filter((f) => isOwnerConfirmPath(f, policy));
-  if (owner.length > 0) {
-    return `gate 외부 검수는 Owner 확인 경로(보호 규칙·경계·신뢰 루트)가 바뀐 PR 에서 인정하지 않습니다(${owner.slice(0, 3).join(", ")}). 관측 가능한 독립 검수가 필요합니다`;
+  if (owner.length > 0 && !ownerApproved) {
+    return `gate 외부 검수는 Owner 확인 경로(보호 규칙·신뢰 루트)가 바뀐 PR 에서 Owner 의 GitHub 승인(같은 HEAD) 없이 인정하지 않습니다(${owner.slice(0, 3).join(", ")})`;
   }
   return null;
 }
@@ -1201,10 +1234,58 @@ function gateExternalProblem({ grade, prGrade, repo, base, paths, policy, bp }) 
 function externalCover(receipt, grade, opts = {}, policy = null) {
   const problem = externalCoverProblem({
     grade, prGrade: receipt.grade, repo: opts.repo, base: opts.base, changedPaths: opts.externalChanged, policy, branchPolicy: opts.branchPolicy ?? null,
+    ownerApproved: opts.ownerApproved === true, pathsReason: opts.externalReason ?? null,
   });
   if (problem) return { ok: false, reason: RECEIPT_REASON.evidence, message: `${EVIDENCE_TAG}: ${problem}` };
   if (grade === "gate" || receipt.grade === "gate") return { ok: true, via: GATE_EXTERNAL_VIA, warning: GATE_EXTERNAL_WARNING };
   return { ok: true, via: `external+${advisoryVia(grade)}` };
+}
+
+// RPL-526 B(환경 오류와 정책 거부 구분): 외부 검수의 변경 파일을 못 구한 이유를 사람이 조치할 수 있는 말로 돌려준다.
+// 정책 거부가 아니라 환경·조회 문제다. 예: 저장소 밖 실행, 로컬 origin/<base> 가 PR base 와 다름(base 최신화 필요), git 객체 없음.
+export function externalPathsReason(cwd, base, head, apiBaseSha) {
+  if (typeof base !== "string" || !BRANCH_NAME_RE.test(base)) return "base 브랜치 이름을 확인하지 못해 변경 파일을 판정할 수 없습니다(환경 확인 필요)";
+  if (!SHA_RE.test(apiBaseSha ?? "")) return "PR base SHA 를 GitHub 에서 확인하지 못해 변경 파일을 판정할 수 없습니다(조회 실패, 다시 실행)";
+  try {
+    execFileSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd, stdio: ["ignore", "ignore", "ignore"], timeout: GIT_TIMEOUT_MS, env: isolatedGitEnv() });
+  } catch {
+    return `저장소 밖에서 실행했습니다(cwd: ${cwd}). 대상 저장소 작업 트리 안에서 다시 실행하세요(환경 오류)`;
+  }
+  const localRef = exactRefSha(cwd, `refs/remotes/origin/${base}`);
+  if (!localRef) return `로컬 origin/${base} 기준이 없습니다. git fetch 후 다시 실행하세요(환경 오류)`;
+  if (localRef !== apiBaseSha) return `base 최신화 필요: 로컬 origin/${base}(${localRef.slice(0, 12)})가 PR base(${apiBaseSha.slice(0, 12)})와 다릅니다(origin/${base} 가 앞섰을 수 있음). git fetch 후 다시 실행하세요`;
+  return "변경 파일을 git 에서 확인하지 못했습니다(base 커밋 객체·merge-base 조회 실패, fail-closed)";
+}
+
+// RPL-526 B: Owner 승인 기반 병합이 저장소에서 켜져 있는지(정책의 owner_approval 로그인이 1명 이상). 기본은 꺼짐(fail-closed).
+export function ownerApprovalEnabled(bp, repo) {
+  return (bp?.ownerApproval?.repos?.[repo]?.logins?.length ?? 0) > 0;
+}
+
+// RPL-526 B: Owner 승인 판정. 보호 목록에 걸린 파일이 있을 때 같은 HEAD 의 신뢰 Owner APPROVED 가 있어야 통과한다.
+// 판정 로직은 check-rules-snapshot-approval 의 evaluateApproval 을 그대로 쓴다(최신 확정 리뷰, 본인 승인 제외, commit_id 일치).
+// evaluateApproval 은 보호 규칙 파일이 하나라도 있어야 판정하므로 PROTECTED_PATHS[0] 한 개를 넣는다(검사 대상은 ownerPaths 로 이미 정해졌다).
+export function ownerApprovalDecision({ ownerPaths, reviews, headSha, prAuthor, logins }) {
+  if (!Array.isArray(reviews)) return "Owner 승인 리뷰를 GitHub 에서 읽지 못해 거부합니다(fail-closed, 다시 실행)";
+  if (!Array.isArray(logins) || logins.length === 0) return "Owner 로그인 목록이 없어 Owner 승인을 판정할 수 없습니다(fail-closed)";
+  const r = evaluateApproval({ files: [{ filename: PROTECTED_PATHS[0] }], reviews, headSha, prAuthor, ownerLogins: logins, invalidOwners: [] });
+  if (r.ok) return null;
+  return `Owner 확인 경로(${ownerPaths.slice(0, 3).join(", ")})가 바뀌어 head ${String(headSha).slice(0, 12)}에 대한 Owner APPROVED 가 필요합니다. AI 는 승인을 만들거나 대신하지 않습니다.\n${r.message}`;
+}
+
+// RPL-526 B: 이 PR 의 리뷰 목록을 페이지마다 읽는다(읽기 전용 GitHub API). 실패하면 throw 하고 호출자가 거부한다.
+export function listPrReviews(repo, pr, cwd, env = process.env) {
+  const rows = [];
+  for (let page = 1; page <= 100; page++) {
+    const text = execFileSync("gh", ["api", `repos/${repo}/pulls/${pr}/reviews?per_page=100&page=${page}`], {
+      cwd, env, encoding: "utf8", timeout: GIT_TIMEOUT_MS * 3, stdio: ["ignore", "pipe", "ignore"],
+    });
+    const batch = JSON.parse(text);
+    if (!Array.isArray(batch)) throw new Error("reviews 응답 형식 오류");
+    rows.push(...batch);
+    if (batch.length < 100) return rows;
+  }
+  throw new Error("reviews 페이지 상한 초과");
 }
 
 // RPL-511: 검수 전 외부 검수 적격성(쓰기 없음). 영수증을 만들지 않고, 같은 externalCoverProblem 으로 판정만 한다.
@@ -1218,7 +1299,8 @@ export function externalEligibilityForPr({ repo, pr, sha, base, baseSha, grade, 
   }
   const prGrade = maxGrade([...fulls, { grade }]);
   const changedPaths = externalChangedPaths(cwd, base, sha, baseSha);
-  const problem = externalCoverProblem({ grade: reviewKind === "delta" ? grade : prGrade, prGrade, repo, base, changedPaths, policy, branchPolicy });
+  const pathsReason = Array.isArray(changedPaths) ? null : externalPathsReason(cwd, base, sha, baseSha);
+  const problem = externalCoverProblem({ grade: reviewKind === "delta" ? grade : prGrade, prGrade, repo, base, changedPaths, policy, branchPolicy, pathsReason });
   return problem ? { ok: false, reason: problem, prGrade } : { ok: true, reason: "외부 검수 인정 조건 충족", prGrade };
 }
 
@@ -1327,7 +1409,7 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
 }
 
 // 병합 직전 검증의 단일 진입점. 파일 읽기와 로컬 git diff(delta 전용)를 쓴다. 경로 허용 목록이 있는 저장소만 PR 사실을 GitHub 읽기 API 로 확인한다(RPL-526 R2).
-export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, policyTrust, policySnapshot, harnessDevSha, root, cwd = process.cwd(), base: baseRef, baseSha, resolveBase, branchPolicy, prFacts }) {
+export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, policyTrust, policySnapshot, harnessDevSha, root, cwd = process.cwd(), base: baseRef, baseSha, resolveBase, branchPolicy, prFacts, ownerReviews }) {
   // RPL-366 R3 B: 정책 출처는 하네스 고정 스냅샷 하나다. 브랜치 정책과 경계·등급 정책이 같은 SHA 에서 읽힌다.
   const trust = policyTrust ?? (policyPath === DEFAULT_POLICY_PATH ? "base-ref" : "file");
   let snap = policySnapshot ?? null;
@@ -1343,15 +1425,36 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   }
   // RPL-526 R2(M-01·M-04): 경로 허용 목록이 있는 저장소의 병합은 같은 PR 사실(한 번 고정)로 HEAD·Base·경로를 먼저 확인한다.
   // 훅·pr-finish·CLI 가 모두 이 함수를 거치므로 판정이 같다. 사실을 못 얻으면 거부한다(fail-closed).
-  if (bp?.pathGuard?.repos?.[repo] !== undefined) {
+  // RPL-526 B: 경로 허용 목록 저장소이거나 Owner 승인 병합이 켜진 저장소는 같은 PR 사실(한 번 고정)로 판정한다.
+  const ownerOn = ownerApprovalEnabled(bp, repo);
+  const pathGuarded = bp?.pathGuard?.repos?.[repo] !== undefined;
+  let ownerApproved = false;
+  if (pathGuarded || ownerOn) {
     const facts = prFacts ? prFacts() : prMergeFacts(repo, pr, cwd, env);
     if (!facts) return { ok: false, stopped_reason: RECEIPT_REASON.invalid, message: "PR 사실을 GitHub 에서 확인하지 못해 거부합니다(fail-closed)" };
     if (facts.headSha !== sha) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR HEAD 가 검사 대상 SHA 와 다릅니다" };
     if (typeof baseRef === "string" && facts.baseRef !== baseRef) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR base 이름이 검사 대상과 다릅니다" };
     // RPL-526 R3(#482 M-04): 호출자가 넘긴 Base SHA 와 PR 사실의 Base SHA 가 같아야 한다. 경로마다(훅·pr-finish·CLI) 같은 계약이다.
     if (typeof baseSha !== "string" || facts.baseSha !== baseSha) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR Base SHA 가 검사 대상 Base SHA 와 다르거나 확인되지 않았습니다" };
-    const problem = pathGuardProblem(repo, facts.files, bp);
-    if (problem) return { ok: false, stopped_reason: RECEIPT_REASON.rejected, message: problem };
+    if (pathGuarded) {
+      const problem = pathGuardProblem(repo, facts.files, bp);
+      if (problem) return { ok: false, stopped_reason: RECEIPT_REASON.rejected, message: problem };
+    }
+    // RPL-526 B: Owner 확인 경로가 바뀐 PR 은 같은 HEAD 의 신뢰 Owner APPROVED 가 있어야 병합할 수 있다(승인 판정은 check-rules-snapshot-approval 과 같다).
+    if (ownerOn) {
+      const ownerPaths = facts.files.filter((f) => isOwnerConfirmPath(f, policy));
+      if (ownerPaths.length > 0) {
+        let reviews = null;
+        try {
+          reviews = ownerReviews ? ownerReviews() : listPrReviews(repo, pr, cwd, env);
+        } catch {
+          reviews = null;
+        }
+        const problem = ownerApprovalDecision({ ownerPaths, reviews, headSha: sha, prAuthor: facts.prAuthor ?? null, logins: bp.ownerApproval.repos[repo].logins });
+        if (problem) return { ok: false, stopped_reason: RECEIPT_REASON.rejected, message: problem };
+        ownerApproved = true;
+      }
+    }
   }
   let file;
   let rootDir;
@@ -1395,13 +1498,15 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   // 외부 영수증(이 PR 의 어떤 full 이든)이 판정 근거에 들어가면 PR 변경 파일을 base 와 대조해 경계 여부를 직접 본다.
   const usesExternal = receipt.reviewer_provider === EXTERNAL_PROVIDER || ctx.fulls.some((f) => f.reviewer_provider === EXTERNAL_PROVIDER);
   const externalChanged = usesExternal && typeof base === "string" ? externalChangedPaths(cwd, base, receipt.head_sha, baseSha) : undefined;
+  // RPL-526 B: 변경 파일을 못 구한 이유(환경·base 최신화 필요 등)를 사람이 조치할 수 있게 돌려준다.
+  const externalReason = usesExternal && typeof base === "string" && !Array.isArray(externalChanged) ? externalPathsReason(cwd, base, receipt.head_sha, baseSha) : null;
   let privatePolicy;
   try {
     privatePolicy = loadPrivateReviewGrades(env);
   } catch (e) {
     return { ok: false, stopped_reason: e.reason ?? RECEIPT_REASON.policy, message: e.message };
   }
-  const result = checkReceipt(receipt, { repo, pr, sha }, policy, privatePolicy, ctx, { base, repo, branchPolicy: bp, externalChanged });
+  const result = checkReceipt(receipt, { repo, pr, sha }, policy, privatePolicy, ctx, { base, repo, branchPolicy: bp, externalChanged, externalReason, ownerApproved });
   if (!result.ok) return { ok: false, stopped_reason: result.reason, message: result.message };
   // RPL-495: UNKNOWN 이 허용 사유로 통과했으면 판정 출력에 그 사유를 명시한다(요청값을 실제 강도로 기록하지 않는다).
   // RPL-511: 판정 라벨(evidence)과 경고(warning, 한 번만 출력)를 함께 돌려준다.
