@@ -1051,4 +1051,3 @@ describe("O472-R12 · 기존 Grant가 있어도 유효 동의가 없으면 동�
     assert.ok(again.code, "유효 동의 재사용은 code를 바로 준다");
   });
 });
-
