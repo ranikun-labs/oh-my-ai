@@ -248,7 +248,7 @@ describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W_max) · 세 분기 h1�
       assert.equal(rec().ttl, T1 + 100 + expected, `기존 ttl +${old} → +${expected}`);
     }
   });
-  test("h1: 기존 ttl이 하한 이상이면 마커만 1회 쓰고 ttl은 그대로다(재조회 없음)", async () => {
+  test("h1: 기존 ttl이 하한 이상이면 마커만 1회 쓰고 ttl은 그대로다(쓰기 전 기록 읽기 1회, 재조회 없음)", async () => {
     const { store, sent, rec } = setupRecorded();
     await store.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "a" });
     const before = rec().ttl;
