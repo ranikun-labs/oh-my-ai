@@ -11,10 +11,11 @@
 // 로그인 성공이나 handoff의 consentedAt만으로는 허용하지 않는다. 판정은 동의 기록을 직접 읽어 한다.
 // 승인 POST나 CSRF 토큰은 없다. 이 경로는 상태를 바꾸는 입력을 받지 않는다(동의 기록은 Identity만 쓴다).
 import { readCookie, INTERACTION_COOKIE } from "./identity-bridge.mjs";
-import { isValidConsent } from "./consent-store.mjs";
+import { authRequestKey, isValidConsent } from "./consent-store.mjs";
 import { judgeAccount } from "./account-policy.mjs";
 import { grantConsentScope, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
+const isNumber = (v) => typeof v === "number" && Number.isFinite(v);
 const NO_STORE = { "content-type": "application/json", "cache-control": "no-store" };
 const json = (statusCode, payload) => ({ statusCode, headers: NO_STORE, body: JSON.stringify(payload) });
 const DENIED = () => json(403, { error: "consent_denied" });
@@ -61,12 +62,12 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     const at = now();
     let status;
     let record;
-    let binding;
+    let startedAt;
     try {
       status = await accountStatusOf(accountId);
       record = await consentStore.get({ accountId, clientId });
-      // /authorize가 상호작용을 만들 때 묶어 둔 동의 결합값(O472-M01). 여기서 새로 읽은 기록으로 묶지 않는다.
-      binding = await consentStore.getAuthorizationBinding(uid);
+      // 인가 요청이 처음 시작된 시각(/authorize, O472-M01). 이 시각보다 뒤에 기록된 동의는 이 요청에 쓰지 않는다.
+      startedAt = await consentStore.getAuthorizationStart(authRequestKey(details.params));
     } catch (err) {
       if (err instanceof StorageUnavailableError) return UNAVAILABLE();
       throw err;
@@ -74,10 +75,9 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
 
     // 2) 계정 상태, 3) 동의 기록. 둘 중 하나라도 아니면 grant 없이 끝낸다.
     //    묶인 값이 없거나, 지금 기록의 consentRef·consentedAt이 묶인 값과 다르면 재동의다(옛 요청이 새 동의로 Grant를 만들지 못하게 막는다).
-    const boundOk = binding !== undefined && binding !== null
-      && binding.accountId === accountId && binding.clientId === clientId && binding.resource === resource
-      && record !== undefined && record !== null
-      && record.consentRef === binding.consentRef && record.consentedAt === binding.consentedAt;
+    // 동의가 이 요청의 시작 이전에 기록됐어야 한다(consentedAt < 시작 시각). 그렇지 않으면 재동의다.
+    //    요청 시작 뒤에 생긴 기록(해제 후 재동의 포함)은 옛 요청에 편승하지 못한다. 재동의 뒤 같은 요청은 다시 열리지 않는다(종료).
+    const boundOk = isNumber(startedAt) && record !== undefined && record !== null && record.consentedAt < startedAt;
     const accountOk = judgeAccount(status, { at }).ok === true;
     const consentOk = accountOk && boundOk && isValidConsent(record, status, { now: at, accountId, clientId, resource, scope, forReuse: true });
     if (!consentOk) {
@@ -102,7 +102,7 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
         for (const [indicator, list] of Object.entries(missing.missingResourceScopes)) grant.addResourceScope(indicator, list.join(" "));
       }
       // 위에서 확인한 묶인 값(= 지금 기록과 같다). 백링크 조건이 이 값과 기록이 같을 때만 연결한다.
-      const bound = { consentRef: binding.consentRef, consentedAt: binding.consentedAt };
+      const bound = { consentRef: record.consentRef, consentedAt: record.consentedAt };
       const grantId = await grantConsentScope.run(bound, () => grant.save());
       const r = await invokeNode((req, res) => provider.interactionFinished(
         req, res, { consent: { grantId } }, { mergeWithLastSubmission: false },

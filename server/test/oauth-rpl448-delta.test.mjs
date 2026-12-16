@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import { describe, test } from "node:test";
 import { assembleOAuthLambda, OAUTH_ENV_NAMES, OAUTH_OPTIONAL_ENV_NAMES } from "../oauth/assemble.mjs";
 import { createLoginBridgeConsumer, LOGIN_BRIDGE_PURPOSE } from "../oauth/identity-bridge.mjs";
-import { createConsentStore, consentKey, createGrantBacklink, grantIdsOf } from "../oauth/consent-store.mjs";
+import { authRequestKey, createConsentStore, consentKey, createGrantBacklink, grantIdsOf } from "../oauth/consent-store.mjs";
 import { createBacklinkEnumerator } from "../oauth/backlink-proof.mjs";
 import { createDynamoAdapterFactory, drainRevokeRetries, pkFor, revokeRetryPk, REVOKE_RETRY_PENDING, sha256Hex, StorageUnavailableError } from "../oauth/dynamo-adapter.mjs";
 import { bindingHash, storedBindSecretHash } from "../oauth/bind.mjs";
@@ -171,7 +171,8 @@ describe("472-02 · RevokeRetry 표식은 해제 식별자를 기록하고 범�
   const ACC = "acct-retry-1";
   const CLI = "client-retry-1";
   const D = 1000;
-  const scope = { accountId: ACC, clientId: CLI, disconnectedAt: D, disconnectId: "dx-retry-1", disconnectKey: consentKey(ACC, CLI) };
+  const OP_KEY = "DisconnectOp#op-retry-1"; // 해제 매핑 키(disconnect.mjs의 DisconnectOp#<해시>)
+  const scope = { accountId: ACC, clientId: CLI, disconnectedAt: D, disconnectId: "dx-retry-1", disconnectKey: OP_KEY };
   const grantRow = (id, consentedAt) => ({ pk: pkFor("Grant", id), model: "Grant", grantId: id, accountId: ACC, clientId: CLI, consentedAt });
   const adapterOver = (client) => createDynamoAdapterFactory({
     client, commands, tableName: T, now: () => D + 500, retry: { attempts: 1, sleep: async () => {} },
@@ -196,7 +197,7 @@ describe("472-02 · RevokeRetry 표식은 해제 식별자를 기록하고 범�
     assert.ok(m, "폐기 실패 뒤 표식이 남는다");
     assert.equal(m.retryReason, "disconnect");
     assert.equal(m.disconnectId, "dx-retry-1", "표식에 해제 식별자가 있다");
-    assert.equal(m.disconnectKey, consentKey(ACC, CLI), "표식에 해제 키가 있다");
+    assert.equal(m.disconnectKey, OP_KEY, "표식에 해제 요청 키가 있다");
   });
 
   test("(b) 해제 재시도인데 범위가 없으면 폐기하지 않고 표식과 Grant를 그대로 둔다(무범위 폐기 금지, 계약 #100)", async () => {
@@ -225,10 +226,10 @@ describe("472-02 · RevokeRetry 표식은 해제 식별자를 기록하고 범�
   test("(c) 다른 해제 요청의 표식이 있으면 범위를 넓히지 않고 새 요청을 조용히 버리지 않는다(충돌로 던진다)", async () => {
     const ddb = createFakeDynamo({ schemas: { [T]: Object.freeze(["pk"]) } });
     ddb.rawPut(T, grantRow("g-c", D - 100));
-    const older = { accountId: ACC, clientId: CLI, disconnectedAt: 500, disconnectId: "dx-old", disconnectKey: consentKey(ACC, CLI) };
+    const older = { accountId: ACC, clientId: CLI, disconnectedAt: 500, disconnectId: "dx-old", disconnectKey: "DisconnectOp#op-old" };
     ddb.rawPut(T, {
       pk: revokeRetryPk("g-c"), retryGrantId: "g-c", attempts: 0, nextAt: 0, createdAt: 1, retryPending: REVOKE_RETRY_PENDING,
-      retryReason: "disconnect", scope: older, disconnectId: "dx-old", disconnectKey: consentKey(ACC, CLI),
+      retryReason: "disconnect", scope: older, disconnectId: "dx-old", disconnectKey: "DisconnectOp#op-old",
     });
     // 새 요청(더 넓은 범위)의 폐기가 실패한다 → 표식 기록 시도 → 충돌
     await assert.rejects(adapterOver(throttleGrantUpdate(ddb, "g-c")).revokeGrantRecord("g-c", scope), (err) => err?.name === "RevokeRetryConflictError");
@@ -287,7 +288,7 @@ describe("O472-DM01 · ExpressionAttributeNames·Values의 모든 키는 식에�
     assert.deepEqual(violations, [], "DynamoDB 규칙 위반이 없어야 한다(disconnect 분기)");
     // 상호작용 묶기와 백링크(같은 규칙을 함께 검사한다)
     await store.record({ accountId: "a4", clientId: "c4", resource: "r", consentedAt: D - 60, consentRef: "ref-4" });
-    await store.bindAuthorization({ uid: "uid-dm01", accountId: "a4", clientId: "c4", resource: "r", expiresIn: HOUR });
+    await store.markAuthorizationStart({ requestKey: authRequestKey({ client_id: "c4", state: "dm01" }), startedAt: D, expiresIn: HOUR });
     await createGrantBacklink({ client, commands, tableName: TB, now: () => D })({
       accountId: "a4", clientId: "c4", grantId: "g-dm01", expected: { consentRef: "ref-4", consentedAt: D - 60 },
     });
@@ -301,7 +302,7 @@ describe("O472-DM01 · ExpressionAttributeNames·Values의 모든 키는 식에�
     const client = checkedClient(ddb, violations);
     ddb.rawPut(T, { pk: pkFor("Grant", "g-m"), model: "Grant", grantId: "g-m", accountId: "a", clientId: "c", consentedAt: 1 });
     const adapter = createDynamoAdapterFactory({ client, commands, tableName: T, now: () => 1000, retry: { attempts: 1, sleep: async () => {} } })("Grant");
-    await adapter.revokeGrantRecord("g-m", { accountId: "a", clientId: "c", disconnectedAt: 900, disconnectId: "dx-m", disconnectKey: consentKey("a", "c") });
+    await adapter.revokeGrantRecord("g-m", { accountId: "a", clientId: "c", disconnectedAt: 900, disconnectId: "dx-m", disconnectKey: "DisconnectOp#op-m" });
     assert.deepEqual(violations, []);
   });
 });
