@@ -17,6 +17,7 @@ import { createOAuthLambdaHandler } from "./lambda-entry.mjs";
 import { createConsentStore, createFamilyCompletion, createGrantBacklink, createGrantSeal, grantIdsOf, isValidConsent } from "./consent-store.mjs";
 import { createDynamoAdapterFactory, createDynamoReadStore, pkFor } from "./dynamo-adapter.mjs";
 import { CHATGPT_CALLBACK_URI, CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider-config.mjs";
+import { judgeAccount } from "./account-policy.mjs";
 import { createDisconnectService, createFamilyRevoke } from "./disconnect.mjs";
 import { createDisconnectConsume, createDisconnectStart } from "./disconnect-flow.mjs";
 import { createBacklinkEnumerator } from "./backlink-proof.mjs";
@@ -170,6 +171,14 @@ export async function assembleOAuthLambda(env, deps) {
         const record = await consentStore.get({ accountId, clientId });
         const status = await readStore.getAccountStatus(accountId);
         return isValidConsent(record, status, { now: now(), accountId, clientId, resource: cfg.resourceId, scope: MCP_SCOPE });
+      },
+      // O472-R12: /authorize에서 기존 Grant를 재사용하기 전 판정(8시간 재사용 상한, 요청 resource·scope, 해제 마커, 계정 상태).
+      // consent-flow의 판정과 같은 isValidConsent를 쓴다(판정 한 곳). 읽기 실패는 던져서 프롬프트로 보내게 한다.
+      hasReusableConsent: async ({ accountId, clientId, resource, scope }) => {
+        const record = await consentStore.get({ accountId, clientId });
+        const status = await readStore.getAccountStatus(accountId);
+        if (judgeAccount(status, { at: now() }).ok !== true) return false;
+        return isValidConsent(record, status, { now: now(), accountId, clientId, resource, scope, forReuse: true });
       },
     };
     const service = await createOAuthService({

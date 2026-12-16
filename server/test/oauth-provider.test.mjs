@@ -53,6 +53,7 @@ const ddb = createFakeDynamo();
 const consentState = { on: false, calls: 0 };
 const consent = {
   hasExplicitConsent: async () => { consentState.calls += 1; return consentState.on; },
+  hasReusableConsent: async () => consentState.on,
 };
 let provider;
 let server;

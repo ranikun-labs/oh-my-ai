@@ -47,7 +47,7 @@ async function startProvider({ ddb, gsiLag = 0, consentOn = true, clients = [sta
   const keys = await loadedKeys();
   const adapterFor = adapterMod.createDynamoAdapterFactory({ client: ddb.client, commands, tableName: TABLE, now: clock });
   const readStore = adapterMod.createDynamoReadStore({ client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS_TABLE });
-  const consent = { hasExplicitConsent: async () => consentOn };
+  const consent = { hasExplicitConsent: async () => consentOn, hasReusableConsent: async () => consentOn };
   const config = configMod.createProviderConfig({
     clients, resourceId: RESOURCE, keys, adapter: adapterFor, consent, accountStore: readStore, now: clock,
   });
@@ -109,7 +109,7 @@ describe("a. refresh 수명: 유휴 30일 · 절대 90일(iiat) · 회전 시 TT
     ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const findAccount = configMod.createProviderConfig({
       clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(),
-      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
+      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true, hasReusableConsent: async () => true }, accountStore: env.readStore, now,
     }).findAccount;
     const source = { grantId: "g-idle", iat: now() - 31 * DAY, iiat: now() - 31 * DAY, accountId: "acct-h" };
     let threw = null;
@@ -123,7 +123,7 @@ describe("a. refresh 수명: 유휴 30일 · 절대 90일(iiat) · 회전 시 TT
     ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const findAccount = configMod.createProviderConfig({
       clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(),
-      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
+      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true, hasReusableConsent: async () => true }, accountStore: env.readStore, now,
     }).findAccount;
     const source = { grantId: "g-abs", iat: now() - 1 * DAY, iiat: now() - 91 * DAY, accountId: "acct-h" };
     let threw = null;
@@ -137,7 +137,7 @@ describe("a. refresh 수명: 유휴 30일 · 절대 90일(iiat) · 회전 시 TT
     ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const findAccount = configMod.createProviderConfig({
       clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(),
-      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
+      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true, hasReusableConsent: async () => true }, accountStore: env.readStore, now,
     }).findAccount;
     const account = await findAccount({}, "acct-h", { grantId: "g-ok", iat: now() - DAY, iiat: now() - 10 * DAY, accountId: "acct-h" });
     assert.equal(account?.accountId, "acct-h");
@@ -303,7 +303,7 @@ describe("f. /auth 세션 재사용(source 없음)에서도 로그인 시각을 
     ddb.rawPut(STATUS_TABLE, { accountId: "acct-s", accountStatus: "ACTIVE", devAiAccess: "GRANTED", mcpRevokedAfter: t });
     const cfg = configMod.createProviderConfig({
       clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(),
-      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
+      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true, hasReusableConsent: async () => true }, accountStore: env.readStore, now,
     });
     const account = await cfg.findAccount({ oidc: { session: { loginTs: t - 10 } } }, "acct-s");
     assert.equal(account, undefined);
@@ -316,7 +316,7 @@ describe("f. /auth 세션 재사용(source 없음)에서도 로그인 시각을 
     ddb.rawPut(STATUS_TABLE, { accountId: "acct-s", accountStatus: "ACTIVE", devAiAccess: "GRANTED", mcpRevokedAfter: t - 100 });
     const cfg = configMod.createProviderConfig({
       clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(),
-      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
+      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true, hasReusableConsent: async () => true }, accountStore: env.readStore, now,
     });
     const account = await cfg.findAccount({ oidc: { session: { loginTs: t - 10 } } }, "acct-s");
     assert.equal(account?.accountId, "acct-s");
@@ -328,7 +328,7 @@ describe("f. /auth 세션 재사용(source 없음)에서도 로그인 시각을 
     ddb.rawPut(STATUS_TABLE, { accountId: "acct-s", accountStatus: "SUSPENDED" });
     const cfg = configMod.createProviderConfig({
       clients: [staticClient], resourceId: RESOURCE, keys: await loadedKeys(),
-      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
+      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true, hasReusableConsent: async () => true }, accountStore: env.readStore, now,
     });
     assert.equal(await cfg.findAccount({ oidc: { session: { loginTs: now() } } }, "acct-s"), undefined);
   });
@@ -351,7 +351,7 @@ describe("g. 클라이언트 메타데이터 정규화는 정적·CIMD 클라이
     const keys = await loadedKeys();
     assert.throws(() => configMod.createProviderConfig({
       clients: [cimd], resourceId: RESOURCE, keys,
-      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: env.readStore, now,
+      adapter: env.adapterFor, consent: { hasExplicitConsent: async () => true, hasReusableConsent: async () => true }, accountStore: env.readStore, now,
     }));
   });
 });
@@ -365,7 +365,7 @@ describe("h. 진입점: loadProviderKeys를 거친 키만 Provider 설정으로 
     const readStore = adapterMod.createDynamoReadStore({ client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS_TABLE });
     assert.throws(() => configMod.createProviderConfig({
       clients: [staticClient], resourceId: RESOURCE, keys: { jwks: real.jwks, cookieKeys: real.cookieKeys },
-      adapter: adapterFor, consent: { hasExplicitConsent: async () => true }, accountStore: readStore, now,
+      adapter: adapterFor, consent: { hasExplicitConsent: async () => true, hasReusableConsent: async () => true }, accountStore: readStore, now,
     }), /로더/);
   });
 
@@ -381,7 +381,7 @@ describe("h. 진입점: loadProviderKeys를 거친 키만 Provider 설정으로 
       names: { providerJwk: "p-jwk", cookieKeys: "p-cookie" },
       issuer: "http://localhost", clients: [staticClient], resourceId: RESOURCE,
       dynamo: { client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS_TABLE },
-      consent: { hasExplicitConsent: async () => true },
+      consent: { hasExplicitConsent: async () => true, hasReusableConsent: async () => true },
     });
     assert.equal(typeof good.callback, "function");
     await assert.rejects(handler.createOAuthService({
@@ -391,7 +391,7 @@ describe("h. 진입점: loadProviderKeys를 거친 키만 Provider 설정으로 
       names: { providerJwk: "p-jwk", cookieKeys: "p-cookie" },
       issuer: "http://localhost", clients: [staticClient], resourceId: RESOURCE,
       dynamo: { client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS_TABLE },
-      consent: { hasExplicitConsent: async () => true },
+      consent: { hasExplicitConsent: async () => true, hasReusableConsent: async () => true },
     }));
   });
 

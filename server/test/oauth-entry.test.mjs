@@ -46,7 +46,7 @@ async function buildService() {
     clients: [clientMeta()],
     resourceId: RESOURCE,
     dynamo: { client: ddb.client, commands, tableName: TABLE, accountStatusTable: STATUS_TABLE },
-    consent: { hasExplicitConsent: async () => false },
+    consent: { hasExplicitConsent: async () => false, hasReusableConsent: async () => false },
   });
   return { service, ddb };
 }
