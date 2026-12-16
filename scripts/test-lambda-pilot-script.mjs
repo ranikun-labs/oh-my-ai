@@ -818,4 +818,3 @@ test("RPL-525 P3: OAUTH_MCP_AUTH 값이 on/off가 아니면 AWS 쓰기 전에 �
   assert.notEqual(r.status, 0);
   assert.doesNotMatch(r.calls, WRITE_CALL);
 });
-
