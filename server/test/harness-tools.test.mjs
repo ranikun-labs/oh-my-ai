@@ -89,8 +89,11 @@ describe("harness_route 절차 연결 (추천은 실제 제공 절차만)", () =
 
   test("후보는 최대 3개이고, 모든 후보는 harness_procedure enum 6개 중 하나이며 callable이다", () => {
     // RPL-113: 고위험 F4 절차는 후보에서 빠지므로(묵시 실행 금지), 일치 3개 절차를 쓴다.
-    // m-01: 보고 의도의 '개발'만으로는 착수 절차가 안 붙으므로, 강한 개발 키워드(PR 검수)를 넣어 3개를 만든다.
-    const out = run("PR 검수하고 개발 결과 보고를 하고 한국어로 쉽게 번역해 줘");
+    // D-m01: 상한 적용 전 일치가 4개 이상인 입력이어야 상한이 실제로 자른다(senior는 픽스처에서 숨김이라 제외).
+    const request = "PR 검수하고 개발 결과 보고하고 한국어로 번역하고 런타임 지원 여부도 봐 줘";
+    const uncapped = route.selectCandidates(proc.loadProcedureSummaries(), { request }, HIDDEN_FIXTURE);
+    assert.ok(uncapped.uncappedCount >= 4, `상한 적용 전 후보가 ${uncapped.uncappedCount}개다(4 이상이어야 상한을 검증한다)`);
+    const out = run(request);
     assert.ok(out.candidates.length <= route.MAX_CANDIDATES);
     assert.equal(out.candidates.length, 3, "여러 절차가 일치하는데 3개로 자르지 않았다");
     for (const c of out.candidates) {
@@ -155,6 +158,23 @@ describe("자연어 4문장 → 절차 연결 fixture", () => {
     const out = route.runHarnessRoute({ request: "/dev-main-flow 쓰지 말고 화면만 검수해줘", task_type: "development" });
     assert.equal(out.candidates.some(c => c.procedure === "dev_main_flow"), false, "금지한 절차가 task_type 점수로 다시 후보가 됐다");
     assert.match(out.note ?? "", /후보에서 뺐다/);
+  });
+  // RPL-113 M-01 R2 (고정 HEAD 33df05e에서 FAIL, 수정 후 PASS): 절차 ID 표기도 부정 판정에 들어간다.
+  test("'/dev_main_flow 쓰지 말고 화면만 검수해줘'(언더스코어 ID 표기)는 task_type=development여도 후보가 아니다", () => {
+    const out = route.runHarnessRoute({ request: "/dev_main_flow 쓰지 말고 화면만 검수해줘", task_type: "development" });
+    assert.equal(out.candidates.some(c => c.procedure === "dev_main_flow"), false, "절차 ID 표기가 부정 판정에서 빠졌다");
+  });
+  test("'dev_main_flow 쓰지 말고 화면만 검수해줘'(접두 없는 ID 표기)는 task_type=development여도 후보가 아니다", () => {
+    const out = route.runHarnessRoute({ request: "dev_main_flow 쓰지 말고 화면만 검수해줘", task_type: "development" });
+    assert.equal(out.candidates.some(c => c.procedure === "dev_main_flow"), false, "절차 ID 표기가 부정 판정에서 빠졌다");
+  });
+  // RPL-113 m-01 R2: 개발 착수 뒤 결과 보고는 개발 절차가 첫 후보다. 완료된 '개발 결과' 보고만 f1_report로 간다.
+  test("'이 기능 개발하고 결과 보고해줘'와 '이 기능 구현하고 결과 보고해줘'의 첫 후보는 dev_main_flow다", () => {
+    assert.equal(route.runHarnessRoute({ request: "이 기능 개발하고 결과 보고해줘" }).candidates[0]?.procedure, "dev_main_flow");
+    assert.equal(route.runHarnessRoute({ request: "이 기능 구현하고 결과 보고해줘" }).candidates[0]?.procedure, "dev_main_flow");
+  });
+  test("'개발 결과 보고해줘'는 여전히 f1_report가 첫 후보다", () => {
+    assert.equal(route.runHarnessRoute({ request: "개발 결과 보고해줘" }).candidates[0]?.procedure, "f1_report");
   });
   // RPL-113 m-01: 보고 요청의 '개발 결과'가 개발 착수 절차를 첫 후보로 올리지 않는다.
   test("'개발 결과 보고해줘'의 첫 후보는 dev_main_flow가 아니라 f1_report다", () => {
