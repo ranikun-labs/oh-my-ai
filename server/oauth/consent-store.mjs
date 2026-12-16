@@ -49,8 +49,13 @@ async function readClientEpochAt(client, commands, tableName, clientId) {
 // 에폭만 오르고 Consent#가 옛 값인 중간 상태는 어떤 쓰기에도 남지 않는다. 고정·예약·발급은 같은 세대 안에서만 읽힌다.
 // 반환: {written:true} | {conflict:"epoch"|"consent"|"contention"}. 조건 실패 사유를 항목 순서(0=에폭, 1=동의)로 구분한다.
 // 그 밖의 실패(타임아웃 포함)는 StorageUnavailableError로 던진다. 호출자가 재조회로 적용 여부를 구분한다.
-async function writeConsentGeneration(client, commands, tableName, clientId, consentUpdate) {
+async function writeConsentGeneration(client, commands, tableName, clientId, consentUpdate, beforeSend) {
   const cur = await readClientEpochAt(client, commands, tableName, clientId);
+  // R8 MINOR: 신선도는 에폭 조회 뒤, 쓰기 직전에 다시 본다(조회 도중 창을 넘긴 경우를 잡는다). 거부 사유를 돌려주면 쓰지 않는다.
+  if (beforeSend) {
+    const abort = beforeSend();
+    if (abort) return { abort };
+  }
   try {
     await client.send(new commands.TransactWriteCommand({
       TransactItems: [
@@ -76,16 +81,13 @@ async function writeConsentGeneration(client, commands, tableName, clientId, con
   }
 }
 // 세대 전환을 최대 3회 시도한다. 에폭 경합·충돌은 다시 읽어 재시도하고, 동의 조건 실패는 호출자가 해석하도록 바로 돌려준다.
-// 재시도 전에는 beforeRetry()로 판정을 다시 한다(R8 MINOR, 계약 §10.2(f): 재시도는 새 판정 시각으로 한다). 거부 사유를 주면 쓰지 않고 멈춘다.
-async function writeConsentGenerationRetrying(client, commands, tableName, clientId, consentUpdate, beforeRetry) {
+// 재시도할 때마다(첫 시도 포함) ClientEpoch 읽기 뒤, TransactWrite 직전에 beforeSend()로 판정을 다시 한다(R8 MINOR, 계약 §10.2(f): 재시도는 새 판정 시각으로 한다). 거부 사유를 주면 쓰지 않고 멈춘다.
+async function writeConsentGenerationRetrying(client, commands, tableName, clientId, consentUpdate, beforeSend) {
   let outcome;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
-    if (attempt > 1 && beforeRetry) {
-      const abort = beforeRetry();
-      if (abort) return { abort };
-    }
-    outcome = await writeConsentGeneration(client, commands, tableName, clientId, consentUpdate);
-    if (outcome.written || outcome.conflict === "consent") return outcome;
+    // 모든 시도(첫 시도 포함)가 쓰기 직전에 신선도를 다시 본다(R8 MINOR).
+    outcome = await writeConsentGeneration(client, commands, tableName, clientId, consentUpdate, beforeSend);
+    if (outcome.abort || outcome.written || outcome.conflict === "consent") return outcome;
   }
   return outcome;
 }

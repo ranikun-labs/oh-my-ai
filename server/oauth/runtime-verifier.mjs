@@ -15,7 +15,9 @@ import { MCP_SCOPE } from "./provider-config.mjs";
 export async function defaultLoadSdk() {
   const ddb = await import("@aws-sdk/client-dynamodb");
   const lib = await import("@aws-sdk/lib-dynamodb");
-  const client = lib.DynamoDBDocumentClient.from(new ddb.DynamoDBClient({}));
+  // D472-R9-m02: OAuth 쓰기(동의·Grant 백링크·토큰)는 SDK 자동 재시도 없이 1회만 보낸다(계약 (f) W 정의).
+  // 재시도는 판정 시각을 바꾸므로 호출자가 다시 판정한다. 같은 클라이언트를 쓰는 Grant 백링크 경로도 포함한다.
+  const client = lib.DynamoDBDocumentClient.from(new ddb.DynamoDBClient({ maxAttempts: 1 }));
   const commands = {
     GetCommand: lib.GetCommand, PutCommand: lib.PutCommand, UpdateCommand: lib.UpdateCommand, DeleteCommand: lib.DeleteCommand,
     QueryCommand: lib.QueryCommand, TransactWriteCommand: lib.TransactWriteCommand,
