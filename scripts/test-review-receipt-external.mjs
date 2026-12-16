@@ -310,8 +310,13 @@ function localPrFacts(cwd, sha, baseSha, baseRef = "dev") {
     const r = v(p, E); assert.equal(r.ok, false); assert.match(r.message, /안전 경계/);
     p = ++pr; full(p, B);
     assert.equal(v(p, B).ok, true);
-    assert.equal(verifyReviewReceipt({ repo: REPO, pr: p, sha: B, env, root, cwd: repoDir, base: "nobase", branchPolicy: bp, prFacts: () => null }).ok, false);
-    assert.equal(verifyReviewReceipt({ repo: REPO, pr: p, sha: B, env, root, cwd: tmp, base: "dev", branchPolicy: bp, prFacts: () => null }).ok, false, "git 저장소가 아니면 거부(fail-closed)");
+    // R3: 사실은 실제 diff 로 주고, 거부가 사실 대조(PR HEAD·base 이름·Base SHA)가 아니라 원래 확인하려던 base 판정에서 나는지 본다.
+    const nb = verifyReviewReceipt({ repo: REPO, pr: p, sha: B, env, root, cwd: repoDir, base: "nobase", baseSha: R0, branchPolicy: bp, prFacts: () => localPrFacts(repoDir, B, R0, "nobase") });
+    assert.equal(nb.ok, false);
+    assert.doesNotMatch(String(nb.message), /PR HEAD|PR base 이름|PR Base SHA|PR 사실/, "사실 대조가 아니라 base 판정에서 거부해야 한다");
+    const nr = verifyReviewReceipt({ repo: REPO, pr: p, sha: B, env, root, cwd: tmp, base: "dev", baseSha: R0, branchPolicy: bp, prFacts: () => ({ headSha: B, baseRef: "dev", baseSha: R0, files: ["docs/a.md"], prAuthor: "ai-writer" }) });
+    assert.equal(nr.ok, false, "git 저장소가 아니면 거부(fail-closed)");
+    assert.doesNotMatch(String(nr.message), /PR HEAD|PR base 이름|PR Base SHA|PR 사실/, "사실 대조가 아니라 저장소 확인에서 거부해야 한다");
   });
   t("소급 등록. 이미 받은 외부 전체 검수(자유 형식 원문)를 이전 HEAD 에 full 로 기록한 뒤 Delta 를 연결하면 통과", () => {
     const p = ++pr;
