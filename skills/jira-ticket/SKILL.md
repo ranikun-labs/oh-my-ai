@@ -283,6 +283,7 @@ This section holds only Jira-specific rules. Before/After examples:
 - An Epic without `metadata.target_create` stops before Search and Create (Legacy bypass and §8.3 fallback are not allowed).
 - Legacy `customfield_10042`–`10044` are never sent. Supplying one as a supplemental value is BLOCKED.
 - Read-back also compares the start date with the approved value; a mismatch is quarantined (no automatic retry).
+- Prerequisite before any Epic activation (not relaxed here): the trusted gate's Read and Origin allowlists do not yet include the Epic start date `customfield_10015`. Add it under an Owner-approved Epic contract.
 - The Description header records `Request ID: <id>` (same form as the Canary, RPL-129). The ID is evidence only, not an atomic duplicate guard. Atomic reservation comes from the durable Intent ledger. This Skill adds a serial Writer, a duplicate Search before Create, and Read-back after Create to compensate.
 - Gate state: the live Epic Create metadata does not contain the Legacy fields. The trusted gate and this Target path only allow that omission for Task, so the Epic Create lane stays BLOCKED until an Owner-approved type-specific Legacy-omission contract exists. Existing Epics are not retro-fixed.
 
