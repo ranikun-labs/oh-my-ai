@@ -94,6 +94,14 @@ async function seed(ddb) {
   ddb.rawPut(STATUS, { accountId: ACCOUNT, accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
 }
 
+// 발급 백링크 스텁: 실제 백링크처럼 같은 트랜잭션의 추가 항목(Grant 쓰기)을 함께 쓴다(R8 MAJOR).
+const writingBacklink = (ddb, cmds, consentedAt) => async ({ extraItems = [] }) => {
+  // 실제 백링크가 돌려주는 근거 동의 시각을 Grant 항목에 함께 남긴다.
+  const items = extraItems.map((t) => ({ Put: { ...t.Put, Item: { ...t.Put.Item, consentedAt } } }));
+  await ddb.client.send(new cmds.TransactWriteCommand({ TransactItems: items }));
+  return { consentedAt };
+};
+
 describe("환경변수 검사 (기본값 없음, fail-closed)", () => {
   test("필수 설정이 하나라도 없으면 null이다", () => {
     for (const key of Object.values(OAUTH_ENV_NAMES)) {
@@ -696,7 +704,7 @@ describe("라운드 12 · 봉인 읽기 실패는 발급만 거부하고 폐기�
     const ddb = createFakeDynamo({ schemas: { ["test-seal-read"]: Object.freeze(["pk"]) } });
     const adapter = createDynamoAdapterFactory({
       client: ddb.client, commands, tableName: "live-token-table", now: () => 100,
-      grantBacklink: async () => ({ consentedAt: 100 }),
+      grantBacklink: writingBacklink(ddb, commands, 100),
       grantSeal: async () => { throw new Error("timeout"); },
     })("Grant");
     await assert.rejects(adapter.upsert("g-seal-read", { accountId: ACCOUNT, clientId: CLIENT_ID, grantId: "g-seal-read" }, 3600));

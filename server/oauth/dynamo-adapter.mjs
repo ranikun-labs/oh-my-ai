@@ -307,15 +307,14 @@ class DynamoAdapter {
   }
 
   async upsert(id, payload, expiresIn) {
-    // Grant 발급: 쓰기 전에 동의 기록에 grantId를 조건부로 추가한다. 실패하면 던지고 grant를 쓰지 않는다(fail-closed).
-    let linked;
+    // Grant 발급: 백링크(동의 기록에 grantId 조건부 ADD)와 Grant 쓰기는 같은 TransactWrite에서 쓴다(아래 Grant 분기, R8 MAJOR).
     let priorCa; // 이미 저장된 같은 grantId의 근거 동의 시각. 재저장은 이 값을 보존해야 한다(MAJOR-2).
     if (this.model === "Grant" && this.grantBacklink) {
-      linked = await this.grantBacklink({ accountId: payload?.accountId, clientId: payload?.clientId, grantId: id, expected: grantConsentScope.getStore() });
       const prior = (await this.send(new this.c.GetCommand({ TableName: this.tableName, Key: { pk: grantPk(id) }, ConsistentRead: true })))?.Item;
       if (prior !== undefined) {
         // 기존 항목이 있으면 같은 동의로 쓸 때만 허용한다. 다른 동의(재동의)로 옛 grant를 되살리면 거부한다.
-        if (typeof prior.consentedAt !== "number" || typeof linked?.consentedAt !== "number" || prior.consentedAt !== linked.consentedAt) {
+        const expected = grantConsentScope.getStore();
+        if (typeof prior.consentedAt !== "number" || typeof expected?.consentedAt !== "number" || prior.consentedAt !== expected.consentedAt) {
           throw new errors.InvalidGrant({ detail: "다른 동의로 기존 grant를 다시 쓸 수 없다" });
         }
         priorCa = prior.consentedAt;
@@ -324,7 +323,7 @@ class DynamoAdapter {
     const issuedAt = this.now();
     const item = this.buildItem(id, payload, expiresIn, issuedAt);
     // 연결 해제 판정용: 이 grant가 근거로 삼은 동의 시각(백링크 원자 조건에서 읽음). 발급 시각과 다르다.
-    if (this.model === "Grant" && typeof linked?.consentedAt === "number") item.consentedAt = linked.consentedAt;
+    if (this.model === "Grant" && this.grantBacklink && typeof grantConsentScope.getStore()?.consentedAt === "number") item.consentedAt = grantConsentScope.getStore().consentedAt;
     const scope = rotationScope.getStore();
     const grantId = payload.grantId;
 
@@ -359,17 +358,30 @@ class DynamoAdapter {
       // 폐기된 grant를 같은 id로 다시 쓰면 revoked 표시가 사라져 되살아난다. 조건부로 막는다(MINOR-3).
       // 조건: 폐기 표식이 없고, 근거 동의 시각이 처음 쓰는 것이거나 기존 값과 같다(재저장이 동의 시각을 바꾸지 못한다).
       const caCond = priorCa === undefined ? "attribute_not_exists(#ca)" : "(attribute_not_exists(#ca) OR #ca = :ca)";
-      try {
-        await this.send(new this.c.PutCommand({
-          TableName: this.tableName,
-          Item: item,
-          ConditionExpression: `attribute_not_exists(#rv) AND ${caCond}`,
-          ExpressionAttributeNames: { "#rv": "revoked", "#ca": "consentedAt" },
-          ...(priorCa === undefined ? {} : { ExpressionAttributeValues: { ":ca": priorCa } }),
-        }));
-      } catch (err) {
-        if (err?.name === "ConditionalCheckFailedException") throw new errors.InvalidGrant({ detail: "폐기되었거나 다른 동의로 기록된 grant다" });
-        throw err;
+      const putSpec = {
+        TableName: this.tableName,
+        Item: item,
+        ConditionExpression: `attribute_not_exists(#rv) AND ${caCond}`,
+        ExpressionAttributeNames: { "#rv": "revoked", "#ca": "consentedAt" },
+        ...(priorCa === undefined ? {} : { ExpressionAttributeValues: { ":ca": priorCa } }),
+      };
+      const rejected = () => new errors.InvalidGrant({ detail: "폐기되었거나 다른 동의로 기록된 grant다" });
+      if (this.grantBacklink) {
+        // 백링크(AuthTx 예약·동의 버전 확인)와 Grant 쓰기를 한 트랜잭션으로 묶는다(R8 MAJOR).
+        // 쓰기 직전에 예약이 만료되거나 해제되면 백링크와 Grant 쓰기가 함께 취소된다. Grant만 남는 중간 상태가 없다.
+        try {
+          await this.grantBacklink({ accountId: payload?.accountId, clientId: payload?.clientId, grantId: id, expected: grantConsentScope.getStore(), extraItems: [{ Put: putSpec }] });
+        } catch (err) {
+          if (err?.code === "GRANT_PUT_REJECTED") throw rejected();
+          throw err;
+        }
+      } else {
+        try {
+          await this.send(new this.c.PutCommand(putSpec));
+        } catch (err) {
+          if (err?.name === "ConditionalCheckFailedException") throw rejected();
+          throw err;
+        }
       }
       // 쓰기 뒤 봉인 확인: 해제 마커가 이 grant보다 뒤면 폐기하고 발급을 막는다. 확인 실패도 발급을 막는다(fail-closed).
       // 토큰은 이 함수가 성공해야만 만들어지므로 토큰이 나가기 전에 막힌다.

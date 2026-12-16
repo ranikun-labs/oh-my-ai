@@ -169,6 +169,14 @@ function bindAuthTx(ddb, table, { consentRef, consentedAt }) {
   return { consentRef, consentedAt, version, transactionId };
 }
 
+// 발급 백링크 스텁: 실제 백링크처럼 같은 트랜잭션의 추가 항목(Grant 쓰기)을 함께 쓴다(R8 MAJOR).
+const writingBacklink = (ddb, cmds, consentedAt) => async ({ extraItems = [] }) => {
+  // 실제 백링크가 돌려주는 근거 동의 시각을 Grant 항목에 함께 남긴다.
+  const items = extraItems.map((t) => ({ Put: { ...t.Put, Item: { ...t.Put.Item, consentedAt } } }));
+  await ddb.client.send(new cmds.TransactWriteCommand({ TransactItems: items }));
+  return { consentedAt };
+};
+
 describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 다르다)", () => {
   test("(1) 지연 발급: 동의는 해제 전(consentedAt <= :d), 발급 쓰기는 해제 뒤(issuedAt > :d)면 폐기된다", async () => {
     // 발급 시각이 아니라 근거 동의 시각으로 판정하므로 이 grant는 폐기 대상이다.
@@ -299,9 +307,10 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
     const seal = createGrantSeal({ client: ddb.client, commands: fakeCommands, tableName: consentTable });
     const lateAdapter = createDynamoAdapterFactory({
       client: ddb.client, commands: fakeCommands, tableName: tokenTable, now: () => T_OLD,
-      grantBacklink: async () => ({ consentedAt: T_OLD }), grantSeal: seal,
+      grantBacklink: writingBacklink(ddb, fakeCommands, T_OLD), grantSeal: seal,
     })("Grant");
-    await assert.rejects(lateAdapter.upsert("g-late", { accountId: ACC, clientId: CLI, grantId: "g-late" }, 3600));
+    // 발급 경로와 같이 동의 범위 안에서 쓴다(근거 동의 시각은 범위에서 온다).
+    await assert.rejects(grantConsentScope.run({ consentRef: "o", consentedAt: T_OLD, version: "x", transactionId: "t" }, () => lateAdapter.upsert("g-late", { accountId: ACC, clientId: CLI, grantId: "g-late" }, 3600)));
     assert.equal(ddb.rawGet(tokenTable, { pk: "Grant#g-late" }).revoked, true);
     // 5) 재시도: 부재가 아니라 폐기 표식으로 확인되어 완료된다
     const disc = createDisconnectService({
@@ -357,7 +366,7 @@ describe("라운드 11 · 쓰기 뒤 봉인 확인: 발급과 해제 경쟁을 �
     const { ddb } = setupSeal();
     const adapter = createDynamoAdapterFactory({
       client: ddb.client, commands: fakeCommands, tableName: TOK, now: () => T_OLD,
-      grantBacklink: async () => ({ consentedAt: T_OLD }),
+      grantBacklink: writingBacklink(ddb, fakeCommands, T_OLD),
       grantSeal: async () => false,
     })("Grant");
     await assert.rejects(adapter.upsert("g-sealed", { accountId: ACC, clientId: CLI, grantId: "g-sealed" }, 3600));
@@ -368,7 +377,7 @@ describe("라운드 11 · 쓰기 뒤 봉인 확인: 발급과 해제 경쟁을 �
     const { ddb } = setupSeal();
     const adapter = createDynamoAdapterFactory({
       client: ddb.client, commands: fakeCommands, tableName: TOK, now: () => T_OLD,
-      grantBacklink: async () => ({ consentedAt: T_OLD }),
+      grantBacklink: writingBacklink(ddb, fakeCommands, T_OLD),
       grantSeal: async () => { throw new Error("timeout"); },
     })("Grant");
     await assert.rejects(adapter.upsert("g-unknown", { accountId: ACC, clientId: CLI, grantId: "g-unknown" }, 3600));
@@ -378,7 +387,7 @@ describe("라운드 11 · 쓰기 뒤 봉인 확인: 발급과 해제 경쟁을 �
     const { ddb } = setupSeal();
     const adapter = createDynamoAdapterFactory({
       client: ddb.client, commands: fakeCommands, tableName: TOK, now: () => T_OLD,
-      grantBacklink: async () => ({ consentedAt: T_OLD }),
+      grantBacklink: writingBacklink(ddb, fakeCommands, T_OLD),
       grantSeal: async () => true,
     })("Grant");
     await adapter.upsert("g-ok", { accountId: ACC, clientId: CLI, grantId: "g-ok" }, 3600);
@@ -463,5 +472,41 @@ describe("O472-M02 결정 2: 백링크 추적 표식으로 Grant 0개를 증명�
       { accountId: ACC, clientId: CLI, grantId: "g-m2", expected: bindAuthTx(ddb, TB, { consentRef: "m2-ref", consentedAt: T0 }) },
     );
     assert.deepEqual(ddb.rawGet(TB, { pk: consentKey(ACC, CLI) }).grantIds, new Set(["g-m2"]), "발급이 grantIds를 만든다");
+  });
+});
+
+describe("R8 MAJOR · Grant 쓰기는 백링크와 같은 트랜잭션에서 AuthTx 만료·동의 버전을 다시 확인한다", () => {
+  test("백링크 뒤 Grant 쓰기 직전에 AuthTx가 만료되면 Grant를 저장하지 않는다(경합)", async () => {
+    const CONS2 = "test-consent-r8-race";
+    const TOK2 = "live-token-table";
+    const ddb = createFakeDynamo({ schemas: { [CONS2]: Object.freeze(["pk"]) } });
+    await createConsentStore({ familyComplete: async () => true, client: ddb.client, commands: fakeCommands, tableName: CONS2, now: () => T_OLD, syncState: () => "synced" })
+      .record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "r8" });
+    const version = ddb.rawGet(CONS2, { pk: consentKey(ACC, CLI) }).consentVersion;
+    const txId = "tx-r8-race-0000000001";
+    ddb.rawPut(CONS2, { pk: authTxKey(txId), issuedAt: T_OLD, expiresAt: T_OLD + 600, boundRef: "r8", boundAt: T_OLD, boundVersion: version });
+    // Grant 쓰기가 나가기 직전에 예약을 만료시킨다(백링크 확인 뒤, Grant 쓰기 전의 경합 창).
+    let expired = false;
+    const hooked = {
+      config: { maxAttempts: 1 },
+      send: async (cmd) => {
+        const grantWrite = (cmd instanceof fakeCommands.PutCommand && String(cmd.input.Item?.pk).startsWith("Grant#"))
+          || (cmd instanceof fakeCommands.TransactWriteCommand && cmd.input.TransactItems.some((t) => t.Put && String(t.Put.Item?.pk).startsWith("Grant#")));
+        if (grantWrite && !expired) {
+          expired = true;
+          ddb.rawPut(CONS2, { ...ddb.rawGet(CONS2, { pk: authTxKey(txId) }), expiresAt: T_OLD - 1 });
+        }
+        return ddb.client.send(cmd);
+      },
+    };
+    const adapter = createDynamoAdapterFactory({
+      client: hooked, commands: fakeCommands, tableName: TOK2, now: () => T_OLD,
+      grantBacklink: createGrantBacklink({ client: hooked, commands: fakeCommands, tableName: CONS2, now: () => T_OLD }),
+    })("Grant");
+    const scope = { consentRef: "r8", consentedAt: T_OLD, version, transactionId: txId };
+    await assert.rejects(grantConsentScope.run(scope, () => adapter.upsert("g-race", { accountId: ACC, clientId: CLI, grantId: "g-race" }, 3600)));
+    assert.equal(expired, true, "전제: Grant 쓰기 직전에 예약이 만료됐다");
+    assert.equal(ddb.rawGet(TOK2, { pk: "Grant#g-race" }), undefined, "만료된 예약으로는 Grant를 저장하지 않는다");
+    assert.equal((grantIdsOf(ddb.rawGet(CONS2, { pk: consentKey(ACC, CLI) })) ?? []).includes("g-race"), false, "백링크도 남지 않는다(한 트랜잭션)");
   });
 });
