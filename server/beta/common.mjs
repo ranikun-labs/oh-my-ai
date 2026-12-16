@@ -128,7 +128,12 @@ export class ClientUnverifiedError extends Error {
 // 개인정보 보존 상한(Jira RPL-464 코멘트 11555, Main 확인 2026-12-15). 결정 뒤 또는 가입 완료 뒤 최대 90일.
 // DynamoDB TTL 속성 이름. 삭제는 지연 삭제라 "정확히 90일"을 보장하지 않는다. 상한은 TTL과 정리 절차로 맞춘다.
 export const RETENTION_SECONDS = 90 * 24 * 60 * 60;
+// 대기 신청 보관 상한(RPL-464 Jira 코멘트 11623·11624, Owner 결정 2026-12-16): 생성 뒤 최대 30일.
+// 논리 만료는 pendingExpiresAt으로 모든 읽기·승인에서 강제한다. TTL은 비동기 물리 삭제 후보일 뿐이다.
+export const PENDING_RETENTION_SECONDS = 30 * 24 * 60 * 60;
 export const TTL_ATTRIBUTE = "ttl";
+/** 대기 신청이 논리적으로 만료됐는지. 만료 시각에 도달하면(>=) 만료다. */
+export const isPendingExpired = (item, at) => item?.status === "pending" && typeof item.pendingExpiresAt === "number" && at >= item.pendingExpiresAt;
 
 export const SIGNUP_STATE = Object.freeze({
   PENDING: "signup_pending",

@@ -11,7 +11,7 @@ import crypto from "node:crypto";
 import { isOwnerContext } from "./owner-context.mjs";
 import {
   APPLICATION_STATUS, BetaInputError, DECISION_REF_MAX_LENGTH, INTRODUCTION_MAX_LENGTH, NAME_MAX_LENGTH,
-  RETENTION_SECONDS, TTL_ATTRIBUTE, applicationPk, createTable, nowSeconds, normalizeEmail, validateText,
+  RETENTION_SECONDS, PENDING_RETENTION_SECONDS, TTL_ATTRIBUTE, applicationPk, createTable, isPendingExpired, nowSeconds, normalizeEmail, validateText,
 } from "./common.mjs";
 
 // 신청 ID 길이(바이트). 16바이트 이상의 랜덤 값이다. 이메일에서 계산하지 않는다.
@@ -22,13 +22,14 @@ export const APPLICATION_ID_BYTES = 32;
 // 그래서 세대 번호를 만들지 않고, 모든 조건부 쓰기는 applicationId 일치만 본다.
 
 // 외부에 돌려주는 신청 뷰. 토큰 관련 필드는 제외한다.
-export function toApplicationView(item) {
+// at을 주면 대기 신청의 논리 만료를 반영한다(만료된 대기 신청은 status "expired"로 보인다). 저장된 상태는 바꾸지 않는다.
+export function toApplicationView(item, at) {
   if (!item) return undefined;
   const view = {
     email: item.email,
     name: item.name,
     introduction: item.introduction,
-    status: item.status,
+    status: at !== undefined && isPendingExpired(item, at) ? "expired" : item.status,
     createdAt: item.createdAt,
     updatedAt: item.updatedAt,
   };
@@ -50,6 +51,7 @@ export function createApplicationStore({ client, commands, tableName, now = nowS
     const ts = now();
     // 신청 ID는 신청을 처음 만들 때 한 번 랜덤으로 뽑고 바꾸지 않는다. 이메일로는 계산할 수 없다.
     // Identity 결합은 이 값으로만 한다. 이메일 키(pk)는 레코드 조회와 멱등 판정에만 쓴다.
+    const pendingExpiresAt = ts + PENDING_RETENTION_SECONDS;
     const item = {
       pk: applicationPk(normalized),
       applicationId: randomBytes(APPLICATION_ID_BYTES).toString("base64url"),
@@ -59,14 +61,31 @@ export function createApplicationStore({ client, commands, tableName, now = nowS
       status: APPLICATION_STATUS.PENDING,
       createdAt: ts,
       updatedAt: ts,
+      // 대기 기간(최대 30일)의 논리 만료 시각. 연장하지 않는다(중복 신청은 이 값을 건드리지 않는다).
+      pendingExpiresAt,
+      // 물리 삭제 후보 TTL. 비동기 삭제라 논리 만료의 근거가 아니다.
+      [TTL_ATTRIBUTE]: pendingExpiresAt,
     };
     if (await table.putIfAbsent(item)) {
-      return { created: true, applicationId: item.applicationId, application: toApplicationView(item) };
+      return { created: true, applicationId: item.applicationId, application: toApplicationView(item, ts) };
     }
-    // 재신청: 기존 레코드의 신청 ID를 그대로 돌려준다(멱등).
+    // 기존 레코드가 있다. 살아 있는 대기 신청이면 그대로 돌려준다(멱등, 만료 시각 연장 없음).
     const existing = await table.get(item.pk);
     if (!existing) throw new Error("신청 레코드를 읽을 수 없다");
-    return { created: false, applicationId: existing.applicationId, application: toApplicationView(existing) };
+    if (isPendingExpired(existing, ts)) {
+      // 만료된 대기 신청 자리에 새 신청을 만든다. 조건부 교체: 읽은 뒤에도 여전히 대기 만료 상태일 때만 쓴다.
+      const replaced = await table.putIf({
+        item,
+        condition: "#status = :pending AND #pendingExpiresAt <= :now",
+        names: { "#status": "status", "#pendingExpiresAt": "pendingExpiresAt" },
+        values: { ":pending": APPLICATION_STATUS.PENDING, ":now": ts },
+      });
+      if (replaced) return { created: true, applicationId: item.applicationId, application: toApplicationView(item, ts) };
+      const again = await table.get(item.pk);
+      if (!again) throw new Error("신청 레코드를 읽을 수 없다");
+      return { created: false, applicationId: again.applicationId, application: toApplicationView(again, ts) };
+    }
+    return { created: false, applicationId: existing.applicationId, application: toApplicationView(existing, ts) };
   }
 
   /**
@@ -86,15 +105,21 @@ export function createApplicationStore({ client, commands, tableName, now = nowS
     const ts = now();
     const changed = await table.updateIf({
       pk,
-      condition: "#status = :pending",
+      // 승인·거절은 대기 상태이고 만료 시각 전일 때만 쓴다. 만료와 승인의 경쟁은 이 조건부 쓰기가 한쪽만 이기게 한다.
+      condition: "#status = :pending AND #pendingExpiresAt > :now",
       // 결정 뒤 90일 상한: 거절·미가입 신청은 이 시각 이후 TTL로 지연 삭제된다(가입 완료 시 markSignedUp이 다시 잡는다).
       update: "SET #status = :to, #decisionRef = :ref, #decidedAt = :ts, #updatedAt = :ts, #ttl = :exp",
-      names: { "#status": "status", "#decisionRef": "decisionRef", "#decidedAt": "decidedAt", "#updatedAt": "updatedAt", "#ttl": TTL_ATTRIBUTE },
-      values: { ":pending": APPLICATION_STATUS.PENDING, ":to": decision, ":ref": ref, ":ts": ts, ":exp": ts + RETENTION_SECONDS },
+      names: {
+        "#status": "status", "#decisionRef": "decisionRef", "#decidedAt": "decidedAt", "#updatedAt": "updatedAt", "#ttl": TTL_ATTRIBUTE,
+        "#pendingExpiresAt": "pendingExpiresAt",
+      },
+      values: { ":pending": APPLICATION_STATUS.PENDING, ":to": decision, ":ref": ref, ":ts": ts, ":exp": ts + RETENTION_SECONDS, ":now": ts },
     });
     if (changed) return { changed: true, status: decision };
     const current = await table.get(pk);
     if (!current) return { changed: false, status: undefined, reason: "not_found" };
+    // 조건 실패 이유가 만료인지 구분한다. 만료된 대기 신청은 저장 상태가 pending이어도 결정되지 않는다.
+    if (isPendingExpired(current, ts)) return { changed: false, status: "expired", reason: "expired" };
     return {
       changed: false,
       status: current.status,
@@ -106,7 +131,7 @@ export function createApplicationStore({ client, commands, tableName, now = nowS
   /** 상태 조회(강한 일관성). 뷰만 돌려준다. */
   async function getApplication({ email }) {
     const item = await table.get(applicationPk(normalizeEmail(email)));
-    return toApplicationView(item);
+    return toApplicationView(item, now());
   }
 
   return { submitApplication, decideApplication, getApplication };
