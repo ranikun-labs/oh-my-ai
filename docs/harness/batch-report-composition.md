@@ -19,6 +19,8 @@
 | 검증 전제를 뒤집는 발견, 비용·타인 영향(예: 공유 Runner 중지로 팀원 CI 대기), 승인 범위 이탈·hook 우회 시도 | 호출자 계약 | 참조만, 묶음 종료까지 지연 금지 | SKILL §1·§4 (운영 사례 반영, 호출자 목록에 추가) |
 | blocker, handoff, recovery, AttemptOutcome, 필수 checkpoint의 즉시 갱신 | dev-main-flow F4 계약 | 참조만 | PR #211 `skills/dev-main-flow/SKILL.md` 77행 |
 | PR 본문·Jira·F1 요약 같은 일반 갱신의 F4 fan-in 일괄 반영 | dev-main-flow F4 | 참조만 | PR #211 77행 |
+| 출시 차단(release blocker) | 호출자 계약 | 참조만, 묶음 종료까지 지연 금지 | RPL-534 |
+| 같은 원인 반복 한도 도달(같은 invariant_key 실패 2회) | 호출자 계약 | 참조만, 묶음 종료까지 지연 금지, 재수정 전 정지 보고 | RPL-534, `decideTwoFailureStop` |
 | 완료 알림(completion-notify) 발화 | 런타임·훅 (두 Skill 모두 통제 불가) | 통제 불가 명시 | SKILL §10 |
 
 핵심 원칙: **"언제 대화에 보고하나"는 batch-report `start`가, "언제 PR·Jira·F1을 외부에 갱신하나"는 dev-main-flow F4가 정한다.** 즉시 보고 항목은 위 표의 호출자 행에만 존재한다.
