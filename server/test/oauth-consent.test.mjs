@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
-  CONSENT_RETENTION_SECONDS, CONSENT_REUSE_WINDOW_SECONDS, DISCONNECT_FLOOR_OFFSET_SECONDS, W_MAX_SECONDS, W_WRITE_SECONDS, EPS_TTL_SECONDS, MARGIN_SECONDS, consentKey, consentTtl, createConsentStore, createGrantBacklink, isValidConsent, normalizeOldItem,
+  CONSENT_RETENTION_SECONDS, CONSENT_REUSE_WINDOW_SECONDS, DISCONNECT_FLOOR_OFFSET_SECONDS, W_MAX_SECONDS, W_WRITE_SECONDS, EPS_TTL_SECONDS, MARGIN_SECONDS, authTxKey, consentKey, consentTtl, createConsentStore, createGrantBacklink, isValidConsent, normalizeOldItem,
 } from "../oauth/consent-store.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
@@ -25,6 +25,39 @@ const FLOOR_OFF = 80 + W;
 const REUSE = 8 * 60 * 60; // 재사용 상한 8시간
 // 시계 동기화 상태 판독. 기존 픽스처는 정상 동기화 상태로 둔다(fail-closed 판정은 별도 테스트).
 const SYNCED = () => "synced";
+// 동의 기록 쓰기 입력(Consent# 키의 Update). 기록·해제는 에폭 증가와 한 TransactWrite로 묶여 쓰인다(RPL-448 R7 MAJOR-01, F110-R7M01).
+function consentWrite(cmd) {
+  if (cmd instanceof commands.UpdateCommand) return cmd.input;
+  if (cmd instanceof commands.TransactWriteCommand) return cmd.input.TransactItems.map((t) => t.Update).find((u) => u && String(u.Key?.pk).startsWith("Consent#"));
+  return undefined;
+}
+const cwValues = (cmd) => consentWrite(cmd)?.ExpressionAttributeValues;
+// 쓰기 전 읽기(GetCommand) 응답 형태를 바꾼 저장소(RPL-448 R7: 해제 쓰기는 TransactWrite라 ALL_OLD를 받지 않는다).
+// 형태 검사(normalizeOldItem)는 쓰기 전 읽기 결과에 그대로 적용되므로, 같은 실패 모드를 이 경로에서 검증한다.
+// readShape: "plain"(기본) | "attribute-value"({N}·{S} 저수준 형태) | "unrecognized"(ttl을 알 수 없는 형태) | "omit"(읽기 결과 없음).
+function sdkRead(readShape = "plain") {
+  const ddb = createFakeDynamo();
+  const key = consentKey(ACC, CLI);
+  const client = {
+    config: { maxAttempts: 1 },
+    send: async (cmd) => {
+      if (!(cmd instanceof commands.GetCommand) || cmd.input.Key?.pk !== key) return ddb.client.send(cmd);
+      if (readShape === "omit") return {};
+      const out = await ddb.client.send(cmd);
+      if (!out?.Item || readShape === "plain") return out;
+      const wire = {};
+      for (const [k, v] of Object.entries(out.Item)) {
+        if (readShape === "unrecognized" && k === "ttl") wire[k] = { BOOL: true };
+        else if (readShape === "attribute-value" && typeof v === "number") wire[k] = { N: String(v) };
+        else if (readShape === "attribute-value" && typeof v === "string") wire[k] = { S: v };
+        else wire[k] = v;
+      }
+      return { ...out, Item: wire };
+    },
+  };
+  const store = createConsentStore({ familyComplete: async () => true, client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
+  return { ddb, store };
+}
 
 // 기본 OAuth 시계는 T1로 고정한다. 신선도 조건(now − 70초)이 모든 기존 동의 시각을 통과시키도록 한다.
 function setup(now = () => T1) {
@@ -64,7 +97,7 @@ function faultyClient(ddb, { failBeforeApply = false, applyThenTimeout = false, 
         if (failReads) throw Object.assign(new Error("read down"), { name: "ServiceUnavailable" });
         return ddb.client.send(cmd);
       }
-      if (cmd instanceof commands.UpdateCommand) {
+      if (consentWrite(cmd)) {
         if (failBeforeApply) throw Object.assign(new Error("timeout before apply"), { name: "TimeoutError" });
         const out = await ddb.client.send(cmd);
         if (applyThenTimeout) throw Object.assign(new Error("timeout after apply"), { name: "TimeoutError" });
@@ -222,11 +255,13 @@ describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W_max) · 세 분기 h1�
     assert.ok(before >= T1 + 100 + FLOOR_OFF, "전제: 기존 ttl이 하한 이상");
     sent.length = 0;
     assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: true });
-    const updates = sent.filter((c) => c instanceof commands.UpdateCommand);
-    assert.equal(updates.length, 1, "한 번에 끝난다");
-    assert.equal(updates[0].input.UpdateExpression, "SET #dc = :d, #did = :id", "h1은 마커와 disconnectId만 쓴다");
-    assert.equal(updates[0].input.ReturnValuesOnConditionCheckFailure, "ALL_OLD");
-    assert.equal(sent.filter((c) => c instanceof commands.GetCommand).length, 0);
+    const writes = sent.filter((c) => c instanceof commands.TransactWriteCommand);
+    assert.equal(writes.length, 1, "쓰기는 에폭·동의 항목을 묶은 TransactWrite 1회다");
+    assert.equal(sent.filter((c) => c instanceof commands.UpdateCommand).length, 0, "단독 UpdateCommand는 쓰지 않는다");
+    const consentItem = consentWrite(writes[0]);
+    assert.ok(consentItem.UpdateExpression.startsWith("SET #dc = :d, #did = :id"), "h1은 마커와 disconnectId(·버전 토큰)만 쓴다");
+    assert.equal(consentItem.ReturnValuesOnConditionCheckFailure, undefined, "트랜잭션은 ALL_OLD를 주지 않는다. 분기는 쓰기 전 읽기로 고른다");
+    assert.equal(sent.filter((c) => c instanceof commands.GetCommand && c.input.Key.pk === consentKey(ACC, CLI)).length, 1, "동의 기록 읽기 1회(분기 선택). 에폭 읽기는 별도다");
     assert.equal(rec().ttl, before, "기존 ttl을 줄이지도 바꾸지도 않는다");
     assert.equal(rec().disconnectedAt, T1 + 100 + SKEW);
   });
@@ -254,7 +289,7 @@ describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W_max) · 세 분기 h1�
         config: { maxAttempts: 1 },
         send: async (cmd) => {
           // h2 시도 직전에 동의 기록이 끼어든다. 기록 ttl은 consentedAt + 8h + 90일 + 10초다.
-          if (cmd instanceof commands.UpdateCommand && cmd.input.UpdateExpression === "SET #dc = :d, #did = :id, #ttl = :floor" && !injected) {
+          if (consentWrite(cmd)?.UpdateExpression?.startsWith("SET #dc = :d, #did = :id, #ttl = :floor") && !injected) {
             injected = true;
             await other.record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1 + 300, consentRef: "in" });
           }
@@ -276,13 +311,13 @@ describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W_max) · 세 분기 h1�
     const key = { pk: consentKey(ACC, CLI) };
     ddb.rawPut(TABLE, { ...key, accountId: ACC, clientId: CLI, consentedAt: T1, ttl: T1 + 500 });
     // 계약은 ttl이 줄지 않는다고 가정한다. 여기서는 일부러 시도 사이에 ttl을 낮췄다 올렸다 해서 상한을 확인한다.
-    const schedule = [T1 + 500, T1 + 5000, T1 + 500];
+    const schedule = [T1 + 5000, T1 + 500, T1 + 5000]; // 쓰기 직전 값(읽은 뒤 바뀐 값)이 조건을 깨도록 번갈아 바꾼다
     let attempts = 0;
     const store = createConsentStore({
       client: {
         config: { maxAttempts: 1 },
         send: async (cmd) => {
-          if (cmd instanceof commands.UpdateCommand && cmd.input.ExpressionAttributeValues?.[":d"] === T1 + 100 + SKEW) {
+          if (cwValues(cmd)?.[":d"] === T1 + 100 + SKEW) {
             const ttl = schedule[attempts] ?? schedule[schedule.length - 1];
             attempts += 1;
             ddb.rawPut(TABLE, { ...ddb.rawGet(TABLE, key), ttl });
@@ -306,7 +341,7 @@ describe("해제 ttl = max(기존 ttl, 해제 + 80초 + W_max) · 세 분기 h1�
       client: {
         config: { maxAttempts: 1 },
         send: async (cmd) => {
-          if (cmd instanceof commands.UpdateCommand && !failedOnce && cmd.input.ExpressionAttributeValues?.[":d"] === T1 + 100 + SKEW) {
+          if (!failedOnce && cwValues(cmd)?.[":d"] === T1 + 100 + SKEW) {
             failedOnce = true;
             await ddb.client.send(cmd); // 쓰기는 적용된다
             throw Object.assign(new Error("timeout after apply"), { name: "TimeoutError" });
@@ -377,7 +412,7 @@ describe("Consent 쓰기: SDK 자동 재시도 없음(시도 1회)과 앱 재시
       client: {
         config: { maxAttempts: 1 },
         send: async (cmd) => {
-          if (cmd instanceof commands.UpdateCommand) {
+          if (consentWrite(cmd)) {
             updates += 1;
             if (updates === 1) throw Object.assign(new Error("timeout before apply"), { name: "TimeoutError" }); // 적용 전 실패
           }
@@ -405,7 +440,7 @@ describe("W_max 경계: 쓰기 지연이 하한 안에 있으면 해제 전 동�
       client: {
         config: { maxAttempts: 1 },
         send: async (cmd) => {
-          if (cmd instanceof commands.UpdateCommand && cmd.input.ExpressionAttributeValues?.[":new"] === T1 + 95) {
+          if (cwValues(cmd)?.[":new"] === T1 + 95) {
             await other.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 100 });
             clock = T1 + 96 + FLOOR_OFF - 1;
           }
@@ -430,7 +465,7 @@ describe("쓰기 지연: W보다 짧으면 해제 전 동의는 계속 거부된
       client: {
         config: { maxAttempts: 1 },
         send: async (cmd) => {
-          if (cmd instanceof commands.UpdateCommand && cmd.input.ExpressionAttributeValues?.[":new"] === T1 + 95) {
+          if (cwValues(cmd)?.[":new"] === T1 + 95) {
             await other.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 100 });
             clock = T1 + 96 + delay;
             sweepExpired(ddb, () => clock);
@@ -577,7 +612,7 @@ describe("S2 · S7 지연 쓰기와 재시도(계약 (f) 쓰기 지연, (i) 재�
       client: {
         config: { maxAttempts: 1 },
         send: async (cmd) => {
-          if (cmd instanceof commands.UpdateCommand && cmd.input.ExpressionAttributeValues?.[":new"] === T1 + 95) {
+          if (cwValues(cmd)?.[":new"] === T1 + 95) {
             await other.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 100 });
             clock = T1 + 190;
             sweepExpired(ddb, () => clock);
@@ -603,7 +638,7 @@ describe("S2 · S7 지연 쓰기와 재시도(계약 (f) 쓰기 지연, (i) 재�
       client: {
         config: { maxAttempts: 1 },
         send: async (cmd) => {
-          if (cmd instanceof commands.UpdateCommand && cmd.input.ExpressionAttributeValues?.[":new"] === T1 + 95) {
+          if (cwValues(cmd)?.[":new"] === T1 + 95) {
             await other.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 100 });
             clock = T1 + 396; // 재시도 백오프 등으로 300초 경과
             sweepExpired(ddb, () => clock);
@@ -700,7 +735,7 @@ describe("S4 · S1 · S2 대응: 전이표 항목을 한 번씩 확인한다", (
     assert.equal(await store.get({ accountId: ACC, clientId: CLI }), undefined);
     assert.equal(isValidConsent(undefined, {}, opts()), false);
   });
-  test("S2: 기록은 UpdateItem 1회다. 쓰기 명령이 모두 조건식 있는 UpdateCommand다(MINOR-01 검사 포함)", async () => {
+  test("S2: 기록은 에폭과 동의를 묶은 TransactWrite 1회다. 쓰기 명령이 모두 조건식 있는 쓰기다(MINOR-01 검사 포함)", async () => {
     const { store, sent } = setupRecorded();
     const args = { accountId: ACC, clientId: CLI, resource: RES };
     await store.record({ ...args, consentedAt: T1, consentRef: "a" });
@@ -709,11 +744,13 @@ describe("S4 · S1 · S2 대응: 전이표 항목을 한 번씩 확인한다", (
     await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 50 }); // 거부 경로
     await store.get({ accountId: ACC, clientId: CLI });
     const writes = sent.filter((c) => !(c instanceof commands.GetCommand));
-    assert.equal(writes.length, 4, "쓰기 명령 4회: 동의 2회 시도(두 번째는 조건 실패), 해제 2회(첫 해제는 h1 한 번, 늦은 해제는 마커 조건 실패)");
+    assert.equal(writes.length, 3, "쓰기 명령 3회: 동의 2회 시도(두 번째는 조건 실패), 해제 1회(늦은 해제는 쓰기 전 읽기에서 멱등 성공이라 쓰지 않는다)");
     for (const c of writes) {
-      assert.ok(c instanceof commands.UpdateCommand, `쓰기 명령은 UpdateCommand여야 한다: ${c.constructor.name}`);
-      assert.equal(typeof c.input.ConditionExpression, "string");
-      assert.notEqual(c.input.ConditionExpression.trim(), "");
+      assert.ok(c instanceof commands.TransactWriteCommand, `쓰기 명령은 TransactWriteCommand여야 한다: ${c.constructor.name}`);
+      assert.equal(c.input.TransactItems.length, 2, "에폭과 동의 항목을 한 트랜잭션에 묶는다");
+      const u = consentWrite(c);
+      assert.equal(typeof u.ConditionExpression, "string");
+      assert.notEqual(u.ConditionExpression.trim(), "");
     }
     assert.equal(sent.filter((c) => c instanceof commands.PutCommand || c instanceof commands.DeleteCommand).length, 0);
   });
@@ -856,15 +893,10 @@ describe("S3 입력 누락 · consentRef나 consentedAt이 없으면 ConditionCh
 
 // I-M01: ALL_OLD 예외 Item이 SDK 저수준 형태({N:"..."})로 와도 정규화해 판정한다. 알 수 없는 형태면 성공하지 않는다.
 describe("I-M01 · ALL_OLD 예외 Item의 SDK 저수준 형태 정규화와 fail-closed", () => {
-  const sdk = (allOldShape) => {
-    const ddb = createFakeDynamo({ allOldShape });
-    const store = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
-    return { ddb, store };
-  };
   const seed = (ddb, extra) => ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, consentRef: "a", ...extra });
 
   test("AV h2: 저수준 형태의 오래된 마커와 ttl 하한 미만을 읽고 h2로 ttl을 하한까지 늘린다", async () => {
-    const { ddb, store } = sdk("attribute-value");
+    const { ddb, store } = sdkRead("attribute-value");
     seed(ddb, { disconnectedAt: T1 + 5, ttl: T1 + 500 });
     assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: true });
     const r = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
@@ -872,19 +904,19 @@ describe("I-M01 · ALL_OLD 예외 Item의 SDK 저수준 형태 정규화와 fail
     assert.equal(r.ttl, T1 + 100 + DISCONNECT_FLOOR_OFFSET_SECONDS, "h2: ttl = 해제 + 80초 + W");
   });
   test("AV h3: 저수준 형태 항목에 ttl이 없으면 h3로 묘비 ttl을 쓴다", async () => {
-    const { ddb, store } = sdk("attribute-value");
+    const { ddb, store } = sdkRead("attribute-value");
     seed(ddb, { disconnectedAt: T1 + 5 });
     assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: true });
     assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).ttl, T1 + 100 + RET, "h3: 묘비 ttl");
   });
   test("AV: 저수준 형태의 더 늦은 마커는 확인된 값이므로 멱등 성공(markerWritten:false)이다", async () => {
-    const { ddb, store } = sdk("attribute-value");
+    const { ddb, store } = sdkRead("attribute-value");
     seed(ddb, { disconnectedAt: T1 + 200, ttl: T1 + RET });
     assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: false });
     assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).disconnectedAt, T1 + 200);
   });
   test("알 수 없는 형태의 ttl이면 성공을 내지 않고 unverified_old_item으로 실패하며 아무것도 바꾸지 않는다", async () => {
-    const { ddb, store } = sdk("unrecognized");
+    const { ddb, store } = sdkRead("unrecognized");
     seed(ddb, { disconnectedAt: T1 + 5, ttl: T1 + 500 });
     assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 100 }), { markerOk: false, markerWritten: false, reason: "unverified_old_item" });
     const r = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
@@ -951,11 +983,6 @@ describe("I-M02 · 실효 maxAttempts 판독: 숫자 1만 허용하고 함수·�
 
 // I-M01 보강(후속 소범위): SDK 저수준 값의 경계, 속성 누락 분기, Item 누락.
 describe("I-M01 보강 · 저수준 숫자 경계와 속성 누락 분기", () => {
-  const sdk = (allOldShape) => {
-    const ddb = createFakeDynamo({ allOldShape });
-    const store = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands, tableName: TABLE, now: () => T1, syncState: SYNCED });
-    return { ddb, store };
-  };
   const seed = (ddb, extra) => ddb.rawPut(TABLE, { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: T1, consentRef: "a", ...extra });
 
   test("보강: 정수가 아닌 N 문자열(abc·1.5·빈 값·9e999)과 안전 정수 초과 N은 unverified_old_item이다", () => {
@@ -966,13 +993,13 @@ describe("I-M01 보강 · 저수준 숫자 경계와 속성 누락 분기", () =
     assert.equal(normalizeOldItem({ ttl: { N: "9007199254740991" } }).ok, true, "안전 정수 최댓값은 허용");
   });
   test("보강: 숫자 필드(ttl)에 S 문자열이 오면 unverified_old_item이며 아무것도 바꾸지 않는다", async () => {
-    const { ddb, store } = sdk("plain");
+    const { ddb, store } = sdkRead("plain");
     seed(ddb, { disconnectedAt: T1 + 5, ttl: "1500" });
     assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 100 }), { markerOk: false, markerWritten: false, reason: "unverified_old_item" });
     assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).disconnectedAt, T1 + 5);
   });
   test("보강: 저수준 형태에서 N 값이 깨지면(1.5) 정규화 실패로 unverified_old_item이다", async () => {
-    const { ddb, store } = sdk("plain");
+    const { ddb, store } = sdkRead("plain");
     seed(ddb, { disconnectedAt: T1 + 5, ttl: T1 + 500 });
     // ALL_OLD를 깨진 N 문자열로 바꾸는 대신, 정규화 입력 자체를 검증한다(fake는 plain 값만 준다).
     assert.equal(normalizeOldItem({ disconnectedAt: { N: "1.5" }, ttl: { N: "1500" } }).ok, false);
@@ -980,7 +1007,7 @@ describe("I-M01 보강 · 저수준 숫자 경계와 속성 누락 분기", () =
     assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).ttl, T1 + 500);
   });
   test("보강 분기: disconnectedAt 누락 + ttl 하한 미만(저수준)이면 h2로 ttl을 하한까지 늘리고 마커를 쓴다", async () => {
-    const { ddb, store } = sdk("attribute-value");
+    const { ddb, store } = sdkRead("attribute-value");
     seed(ddb, { ttl: T1 + 500 });
     assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: true });
     const r = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
@@ -988,7 +1015,7 @@ describe("I-M01 보강 · 저수준 숫자 경계와 속성 누락 분기", () =
     assert.equal(r.ttl, T1 + 100 + DISCONNECT_FLOOR_OFFSET_SECONDS);
   });
   test("보강 분기: disconnectedAt 누락 + ttl 하한 이상(저수준)이면 h1로 마커만 쓰고 ttl은 그대로다", async () => {
-    const { ddb, store } = sdk("attribute-value");
+    const { ddb, store } = sdkRead("attribute-value");
     seed(ddb, { ttl: T1 + RET });
     assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: true });
     const r = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
@@ -996,13 +1023,13 @@ describe("I-M01 보강 · 저수준 숫자 경계와 속성 누락 분기", () =
     assert.equal(r.ttl, T1 + RET);
   });
   test("보강 분기: ttl 누락 + disconnectedAt 있음(저수준, 이른 마커)이면 h3 묘비로 쓴다", async () => {
-    const { ddb, store } = sdk("attribute-value");
+    const { ddb, store } = sdkRead("attribute-value");
     seed(ddb, { disconnectedAt: T1 + 5 });
     assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 100 }), { markerOk: true, markerWritten: true });
     assert.equal(ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).ttl, T1 + 100 + RET);
   });
-  test("보강: 항목이 있는데 ALL_OLD Item이 빠지면 성공하지 않고 unsettled로 실패하며 쓰지 않는다", async () => {
-    const { ddb, store } = sdk("omit");
+  test("보강: 항목이 있는데 쓰기 전 읽기 결과가 빠지면 성공하지 않고 unsettled로 실패하며 쓰지 않는다", async () => {
+    const { ddb, store } = sdkRead("omit");
     seed(ddb, { disconnectedAt: T1 + 5, ttl: T1 + 500 });
     assert.deepEqual(await store.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-test", disconnectedAt: T1 + 100 }), { markerOk: false, markerWritten: false, reason: "unsettled" });
     const r = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) });
@@ -1058,7 +1085,7 @@ function flakyBacklinkClient(ddb) {
     client: {
       config: { maxAttempts: 1 },
       send: async (cmd) => {
-        if (cmd instanceof commands.UpdateCommand && cmd.input.ExpressionAttributeValues?.[":g"]) {
+        if (cwValues(cmd)?.[":g"]) {
           captured.push(cmd);
           if (!failed) { failed = true; throw new Error("timeout"); }
         }
@@ -1097,10 +1124,14 @@ describe("라운드 6 · 해제 마커는 disconnectId를 함께 쓰고, 재시�
     const flaky = flakyBacklinkClient(ddb);
     const backlink = createGrantBacklink({ client: flaky.client, commands, tableName: TABLE, now: () => clock });
     const bound = { consentRef: "r", consentedAt: T1 };
-    await assert.rejects(backlink({ accountId: ACC, clientId: CLI, grantId: "g1", expected: bound }));
+    // 발급 백링크의 인가 트랜잭션 전제(R7 MAJOR-02): 예약(issuedAt)됐고 닫히지 않았고 만료 전이며 고정된 동의 값·버전과 같다.
+    const version = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).consentVersion;
+    ddb.rawPut(TABLE, { pk: authTxKey("tx-backlink-0001"), boundRef: "r", boundAt: T1, boundVersion: version, issuedAt: T1, expiresAt: T1 + 3600 });
+    const expected = { ...bound, transactionId: "tx-backlink-0001", version };
+    await assert.rejects(backlink({ accountId: ACC, clientId: CLI, grantId: "g1", expected }));
     clock = T1 + 200;
-    await backlink({ accountId: ACC, clientId: CLI, grantId: "g1", expected: bound });
-    assert.deepEqual(flaky.captured.map((c) => c.input.ExpressionAttributeValues[":lower"]), [T1 - REUSE, T1 + 200 - REUSE]);
+    await backlink({ accountId: ACC, clientId: CLI, grantId: "g1", expected });
+    assert.deepEqual(flaky.captured.map((c) => cwValues(c)[":lower"]), [T1 - REUSE, T1 + 200 - REUSE]);
     assert.deepEqual([...ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).grantIds], ["g1"]);
   });
 });

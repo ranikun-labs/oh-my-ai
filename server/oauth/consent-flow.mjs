@@ -162,7 +162,8 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
         for (const [indicator, list] of Object.entries(missing.missingResourceScopes)) grant.addResourceScope(indicator, list.join(" "));
       }
       // 트랜잭션에 고정된 값으로 백링크 조건을 건다. 기록이 그 뒤 바뀌었으면 grant 쓰기 조건이 실패한다(R5-M01).
-      const grantId = await grantConsentScope.run(pinned.bound, () => grant.save());
+      // RPL-448 R7 MAJOR-02: 백링크는 예약한 인가 트랜잭션의 만료·닫힘·발급 상태와 고정된 버전을 같은 쓰기에서 다시 확인한다.
+      const grantId = await grantConsentScope.run({ ...pinned.bound, transactionId }, () => grant.save());
       const r = await invokeNode((req, res) => provider.interactionFinished(
         req, res, { consent: { grantId } }, { mergeWithLastSubmission: false },
       ));
