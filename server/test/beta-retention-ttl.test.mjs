@@ -54,8 +54,8 @@ test("가입 완료는 완료 시각 + 90일로 ttl을 다시 잡는다", async 
   const pk = applicationPk("done@example.com");
   s.setTime(4_000_000);
   await table.putIfAbsent({ pk, applicationId: "app-done", signupState: "signup_pending", signupTicketHash: "h".repeat(43), ttl: 1 });
-  const app = { pk, signupTicketHash: "h".repeat(43) };
-  const r = await markSignedUp(table, app, "acct-1", () => 4_000_000, { requireLiveTicket: false });
+  const app = { pk, applicationId: "app-done", signupTicketHash: "h".repeat(43) };
+  const r = await markSignedUp(table, app, "acct-1", () => 4_000_000, { requireLiveTicket: false, applicationId: "app-done" });
   assert.equal(r.changed, true);
   const row = s.fake.rawGet(TABLE, { pk });
   assert.equal(row.ttl, 4_000_000 + RETENTION_SECONDS);

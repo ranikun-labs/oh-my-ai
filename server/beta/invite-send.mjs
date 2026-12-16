@@ -15,7 +15,7 @@
 //
 // 범위 밖: 이메일 일치만으로 기존 계정과 자동 결합하지 않는다. 이 모듈은 계정을 건드리지 않는다.
 import {
-  APPLICATION_STATUS, RETENTION_SECONDS, TTL_ATTRIBUTE, applicationPk, createTable, emailKey, nowSeconds, normalizeEmail, sendRecordPk,
+  APPLICATION_STATUS, RETENTION_SECONDS, TTL_ATTRIBUTE, applicationPk, createTable, emailKey, nowSeconds, normalizeEmail, sendRecordPk, GENERATION_CLAIM,
 } from "./common.mjs";
 
 export const SEND_STATUS = Object.freeze({
@@ -84,33 +84,27 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
     const recordPk = sendRecordPk(key);
     const generation = app.applicationId;
     const ts = now();
-    // 발송 기록은 신청 세대(applicationId)를 가진다(D475 m04). 같은 이메일의 옛 세대 기록(삭제 뒤 남은 고아)은 새 세대가 덮어쓴다.
-    // 같은 세대 기록이 이미 있으면 덮어쓰지 않는다(already_handled). 조건: 기록 없음 또는 다른 세대의 기록이다.
-    // 읽은 기록의 세대에 맞춰 조건부로 쓴다(compare-and-swap). 같은 세대 기록이면 덮어쓰지 않는다. 옛 세대 기록이면 그 값과 같을 때만 덮어쓴다.
-    const seen = await table.get(recordPk);
+    // 발송 기록은 신청 세대 번호(generation)와 신청 ID(applicationId)를 가진다.
+    // 세대 순서 판정(D475 R6 M01)은 GENERATION_CLAIM 한 곳에서만 한다: 기록이 없거나, 기록의 세대가 내 세대보다 작을 때만 쓴다.
+    // 같은 세대·더 새 세대의 기록은 덮지 않는다. 늦게 온 옛 세대 발송이 새 세대 기록을 덮을 수 없다.
+    if (!Number.isInteger(app.generation)) return { status: "generation_missing" };
     const item = {
       pk: recordPk,
       applicationPk: appPk,
       applicationId: generation,
+      generation: app.generation,
       status: SEND_STATUS.PENDING,
       createdAt: ts,
       updatedAt: ts,
       // 발송 기록의 pk는 이메일 해시(식별자)다. 신청 결정 뒤 90일 상한을 같이 건다.
       [TTL_ATTRIBUTE]: (app.decidedAt ?? ts) + RETENTION_SECONDS,
     };
-    let claimed = false;
-    if (seen === undefined) {
-      claimed = await table.putIf({ item, condition: "attribute_not_exists(#pk)", names: { "#pk": "pk" } });
-    } else if (seen.applicationId === undefined) {
-      claimed = await table.putIf({ item, condition: "attribute_not_exists(#applicationId)", names: { "#applicationId": "applicationId" } });
-    } else if (seen.applicationId !== generation) {
-      claimed = await table.putIf({
-        item,
-        condition: "#applicationId = :seen",
-        names: { "#applicationId": "applicationId" },
-        values: { ":seen": seen.applicationId },
-      });
-    }
+    const claimed = await table.putIf({
+      item,
+      condition: GENERATION_CLAIM.condition,
+      names: GENERATION_CLAIM.names,
+      values: { ":generation": app.generation },
+    });
     if (!claimed) {
       // 이미 기록이 있다. 상태가 무엇이든 여기서는 발송하지 않는다.
       const existing = await table.get(recordPk);
@@ -136,7 +130,8 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
         to: key,
         token: issue.token,
         expiresAt: issue.expiresAt,
-        idempotencyKey: emailKey(key),
+        // 발송 멱등 키는 이메일과 세대 번호의 해시다(D475 R6). 세대마다 달라야 옛 세대 발송이 새 세대 키와 겹치지 않는다.
+        idempotencyKey: emailKey(`${key}#${app.generation}`),
       });
     } catch (err) {
       if (err instanceof SendRejectedError) {

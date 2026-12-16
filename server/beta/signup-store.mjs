@@ -64,7 +64,7 @@ export function createSignupStore({ client, commands, tableName, identityPort, n
       }
       if (!accountId) return { action: "unavailable", reason: "evidence_missing" };
       if (!(await verifyNoRetryClient(client))) return { action: "unavailable", reason: "client_unverified" };
-      const marked = await markSignedUp(table, app, accountId, now, { requireLiveTicket: false });
+      const marked = await markSignedUp(table, app, accountId, now, { requireLiveTicket: false, applicationId: app.applicationId });
       return marked.signedUp ? { action: "login" } : { action: "unavailable", reason: "state_changed" };
     }
     // not_started: 가입이 시작되지 않았다. 티켓이 유효하면 재개, 만료됐으면 Owner 재발급 안내(쿠키 유실·만료 포함).
@@ -106,7 +106,7 @@ export function createSignupStore({ client, commands, tableName, identityPort, n
     if (!accountId) return { ok: false, reason: "account_not_found" };
     if (!isLive(now(), app.signupTicketExpiresAt)) return { ok: false, reason: "ticket_expired" };
 
-    const marked = await markSignedUp(table, app, accountId, now, { requireLiveTicket: true });
+    const marked = await markSignedUp(table, app, accountId, now, { requireLiveTicket: true, applicationId: app.applicationId });
     if (marked.changed) return { ok: true, changed: true, status: SIGNUP_STATE.SIGNED_UP };
     if (marked.signedUp) return { ok: true, changed: false, status: SIGNUP_STATE.SIGNED_UP };
     return { ok: false, reason: isLive(now(), app.signupTicketExpiresAt) ? "state_changed" : "ticket_expired" };

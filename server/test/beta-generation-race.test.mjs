@@ -12,6 +12,7 @@ import { createInviteSender } from "../beta/invite-send.mjs";
 import { createOperator } from "../beta/operator.mjs";
 import { createOperatorEntry } from "../beta/operator-entry.mjs";
 import { createOwnerContext } from "../beta/owner-context.mjs";
+import { createSignupStore } from "../beta/signup-store.mjs";
 import { applicationPk, createTable, classifyCancellation, sendRecordPk } from "../beta/common.mjs";
 
 const TABLE = "beta-generation-race-test";
@@ -37,7 +38,8 @@ function setup({ identityPort } = {}) {
     },
   };
   const sendFlow = createInviteSender({ ...opts, inviteStore, sender });
-  return { fake, apps, inviteStore, operator, entry, sender, sendFlow, now, setTime: (v) => { t = v; } };
+  const signup = createSignupStore({ ...opts, identityPort: identityPort ?? {} });
+  return { fake, apps, inviteStore, operator, entry, sender, sendFlow, signup, now, setTime: (v) => { t = v; } };
 }
 
 // 발송 기록 선점(Put)인지. 발송 흐름은 신청을 읽은 뒤 발급 전에 이 기록을 쓴다.
@@ -223,6 +225,78 @@ test("[롤백] 세대 A가 가입 티켓을 기록한 뒤 롤백 쓰기 직전�
   assert.equal(after.signupTicketHash, undefined, "A의 롤백이 B 레코드에 티켓 해시를 쓰지 않는다");
   assert.notEqual(after.signupState, "signed_up", "B를 가입 완료로 바꾸지 않는다");
   // 주의: 롤백은 재기록된 티켓 행을 지우지 않는다(옛 구현과 같음). 그 행은 A 토큰 해시로만 식별되며 B의 상태를 바꾸지 않는다.
+});
+
+test("[발송 M01] 늦게 도착한 옛 세대 발송은 이미 있는 새 세대의 발송 기록을 덮지 않는다", async () => {
+  const s = setup();
+  const a = await s.apps.submitApplication({ email: EMAIL, name: "세대 A" });
+  await s.apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-gen-late-send" });
+  // A가 신청을 읽은 뒤, 발송 기록에 처음 닿기 직전(읽기 또는 선점 쓰기)에 A를 지우고 B를 승인한다. B가 발송 기록을 먼저 만든다.
+  // 옛 구현은 읽은 기록(B)과 세대가 다르다는 이유만으로 A가 덮어쓰게 했다.
+  const orig = s.fake.client.send;
+  let fired = false;
+  s.fake.client.send = async (cmd) => {
+    const touchesRecord = (cmd instanceof commands.GetCommand && cmd.input.Key?.pk === sendRecordPk(EMAIL))
+      || (cmd instanceof commands.PutCommand && cmd.input.Item?.pk === sendRecordPk(EMAIL));
+    if (!fired && touchesRecord) {
+      fired = true;
+      await replaceWithB(s, a.applicationId);
+      const bSend = await s.sendFlow.sendApprovalInvite({ email: EMAIL });
+      assert.equal(bSend.status, "sent", "전제: 세대 B가 발송 기록을 만들었다");
+    }
+    return orig.call(s.fake.client, cmd);
+  };
+  const aSend = await s.sendFlow.sendApprovalInvite({ email: EMAIL });
+  s.fake.client.send = orig;
+  assert.equal(fired, true, "A가 발송 기록을 읽기 직전에 세대 교체를 실제로 일으켰다");
+  assert.equal(aSend.status, "already_handled", "늦게 온 옛 세대 A는 새 기록을 덮지 못한다");
+  assert.equal(s.fake.rawGet(TABLE, { pk: sendRecordPk(EMAIL) }).applicationId, s.bId, "발송 기록은 세대 B의 것이다");
+  assert.equal(s.sender.calls.length, 1, "발송은 세대 B 한 번뿐이다");
+});
+
+test("[발송 키] 같은 이메일이라도 세대마다 발송 멱등 키가 다르다", async () => {
+  const s = setup();
+  const a = await s.apps.submitApplication({ email: EMAIL, name: "세대 A" });
+  await s.apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-gen-key-a" });
+  const aSend = await s.sendFlow.sendApprovalInvite({ email: EMAIL });
+  assert.equal(aSend.status, "sent", "전제: 세대 A가 발송됐다");
+  await replaceWithB(s, a.applicationId);
+  const bSend = await s.sendFlow.sendApprovalInvite({ email: EMAIL });
+  assert.equal(bSend.status, "sent", "세대 B도 발송된다");
+  assert.equal(s.sender.calls.length, 2);
+  assert.notEqual(s.sender.calls[0].idempotencyKey, s.sender.calls[1].idempotencyKey, "세대가 키에 들어 있다");
+  assert.equal(s.sender.calls[1].idempotencyKey.length, 64, "키는 해시 형태를 유지한다");
+});
+
+test("[공개 완료 M02] 이전 세대의 공개 완료 요청은 같은 이메일의 새 세대가 이미 가입 완료돼도 성공을 반환하지 않는다", async () => {
+  let s;
+  let hooked = false;
+  const identityPort = {
+    async getSignupState() { return "completed"; },
+    async findAccountByApplicationId() {
+      if (!hooked) {
+        hooked = true;
+        // A의 완료 확인 뒤 세대 B를 만들고 B를 가입 완료까지 보낸다. 옛 구현은 같은 레코드의 완료 상태를 A의 성공으로 셌다.
+        await replaceWithB(s, appRecord(s).applicationId);
+        const bIssued = await s.inviteStore.issueInvite({ email: EMAIL });
+        const bConsumed = await s.inviteStore.consumeInvite({ token: bIssued.token });
+        const bDone = await s.signup.completeSignup({ ticket: bConsumed.signupTicket });
+        assert.equal(bDone.ok, true, "전제: 세대 B가 가입 완료됐다");
+      }
+      return { accountId: ACCOUNT_ID };
+    },
+  };
+  s = setup({ identityPort });
+  await s.apps.submitApplication({ email: EMAIL, name: "세대 A" });
+  await s.apps.decideApplication({ owner: OWNER, email: EMAIL, decision: "approved", decisionRef: "RPL-464-gen-public-a" });
+  const issued = await s.inviteStore.issueInvite({ email: EMAIL });
+  const consumed = await s.inviteStore.consumeInvite({ token: issued.token });
+  assert.equal(consumed.ok, true, "전제: 세대 A가 가입 티켓을 받았다");
+  const r = await s.signup.completeSignup({ ticket: consumed.signupTicket });
+  assert.equal(hooked, true, "A의 완료 확인 뒤 세대 교체를 실제로 일으켰다");
+  assert.notEqual(r.ok, true, "옛 세대 A의 공개 완료는 성공으로 보고하지 않는다");
+  assert.equal(appRecord(s).applicationId, s.bId, "B가 남아 있다");
+  assert.equal(appRecord(s).signupState, "signed_up", "B의 가입 완료 상태는 그대로다");
 });
 
 test("[m01] 취소 사유가 섞여도 조건 실패가 있으면 쓰지 않은 것으로 판정하고 재시도하지 않는다", async () => {

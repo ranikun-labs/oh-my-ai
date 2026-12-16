@@ -26,7 +26,7 @@ test("신청 접수는 pending으로 저장하고 이메일을 정규화한다",
   assert.equal(r.application.email, "dev.lead@example.com");
   assert.equal(r.application.name, "홍길동");
   assert.equal(r.application.status, "pending");
-  const rows = fake.dump();
+  const rows = fake.dump().filter((r) => String(r.item.pk).startsWith("BetaApplication#"));
   assert.equal(rows.length, 1);
   // 키에 이메일 원문을 쓰지 않는다(해시 키).
   assert.equal(rows[0].key.includes("dev.lead@example.com"), false);
@@ -40,7 +40,7 @@ test("같은 이메일로 다시 신청하면 기존 레코드를 돌려주고 �
   assert.equal(second.created, false);
   assert.equal(second.application.createdAt, first.application.createdAt);
   assert.equal(second.application.name, "A", "두 번째 신청의 이름은 저장하지 않는다");
-  assert.equal(fake.dump().length, 1);
+  assert.equal(fake.dump().filter((r) => String(r.item.pk).startsWith("BetaApplication#")).length, 1);
 });
 
 test("동시에 같은 이메일을 두 번 신청해도 레코드는 하나다", async () => {
@@ -50,7 +50,7 @@ test("동시에 같은 이메일을 두 번 신청해도 레코드는 하나다"
     store.submitApplication({ email: "race@example.com", name: "R" }),
   ]);
   assert.equal([a.created, b.created].filter(Boolean).length, 1);
-  assert.equal(fake.dump().length, 1);
+  assert.equal(fake.dump().filter((r) => String(r.item.pk).startsWith("BetaApplication#")).length, 1);
 });
 
 test("결정은 pending에서 한 번만 전이한다. 같은 승인 요청 2회는 changed가 한 번만 true다", async () => {
@@ -98,7 +98,7 @@ test("잘못된 이메일과 긴 입력은 저장 전에 거부하고 오류 메
   });
   await assert.rejects(store.submitApplication({ email: "ok@example.com", name: "x".repeat(101) }), BetaInputError);
   await assert.rejects(store.submitApplication({ email: "ok@example.com", name: "N", introduction: "x".repeat(501) }), BetaInputError);
-  assert.equal(fake.dump().length, 0);
+  assert.equal(fake.dump().filter((r) => String(r.item.pk).startsWith("BetaApplication#")).length, 0);
 });
 
 test("신청 뷰에는 초대 토큰 관련 필드가 없다", async () => {

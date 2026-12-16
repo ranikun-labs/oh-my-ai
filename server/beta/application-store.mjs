@@ -11,7 +11,7 @@ import crypto from "node:crypto";
 import { isOwnerContext } from "./owner-context.mjs";
 import {
   APPLICATION_STATUS, BetaInputError, DECISION_REF_MAX_LENGTH, INTRODUCTION_MAX_LENGTH, NAME_MAX_LENGTH,
-  RETENTION_SECONDS, TTL_ATTRIBUTE, applicationPk, createTable, nowSeconds, normalizeEmail, validateText,
+  RETENTION_SECONDS, TTL_ATTRIBUTE, applicationPk, createTable, generationSeqPk, nowSeconds, normalizeEmail, validateText,
 } from "./common.mjs";
 
 // 신청 ID 길이(바이트). 16바이트 이상의 랜덤 값이다. 이메일에서 계산하지 않는다.
@@ -35,6 +35,21 @@ export function toApplicationView(item) {
 export function createApplicationStore({ client, commands, tableName, now = nowSeconds, randomBytes = crypto.randomBytes }) {
   const table = createTable({ client, commands, tableName });
 
+  // 이메일별 세대 번호를 조건부로 올린다(CAS). 충돌하면 다시 읽어 재시도한다. 번호는 건너뛸 수 있으나 감소하지 않는다.
+  async function nextGeneration(email, ts) {
+    const pk = generationSeqPk(email);
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const cur = await table.get(pk);
+      const next = (cur?.n ?? 0) + 1;
+      const item = { pk, n: next, updatedAt: ts };
+      const ok = cur === undefined
+        ? await table.putIf({ item, condition: "attribute_not_exists(#pk)", names: { "#pk": "pk" } })
+        : await table.putIf({ item, condition: "#n = :old", names: { "#n": "n" }, values: { ":old": cur.n } });
+      if (ok) return next;
+    }
+    throw new Error("신청 세대 번호를 확보하지 못했다");
+  }
+
   /**
    * 신청 접수. 같은 이메일이 이미 있으면 기존 레코드를 돌려주고 created: false를 준다.
    * 두 번째 신청의 이름·소개 문구는 저장하지 않는다(처음 신청 내용을 보존한다).
@@ -46,9 +61,12 @@ export function createApplicationStore({ client, commands, tableName, now = nowS
     const ts = now();
     // 신청 ID는 신청을 처음 만들 때 한 번 랜덤으로 뽑고 바꾸지 않는다. 이메일로는 계산할 수 없다.
     // Identity 결합은 이 값으로만 한다. 이메일 키(pk)는 레코드 조회와 멱등 판정에만 쓴다.
+    // 신청 세대 번호(D475 R6 M01): 같은 이메일 안에서 단조 증가한다. 신청을 지워도 카운터는 남으므로 새 세대는 옛 세대보다 크다.
+    const generation = await nextGeneration(normalized, ts);
     const item = {
       pk: applicationPk(normalized),
       applicationId: randomBytes(APPLICATION_ID_BYTES).toString("base64url"),
+      generation,
       email: normalized,
       name: cleanName,
       introduction: cleanIntro,
