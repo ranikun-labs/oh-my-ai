@@ -64,7 +64,7 @@ export function createInviteStore({
     const expiresAt = ts + ttlSeconds;
     // 조회 항목과 신청 토큰 갱신을 한 트랜잭션으로 쓴다. 그 사이에 삭제가 끼면 둘 다 쓰이지 않는다(고아 조회 항목 방지, D475 MAJOR-1).
     const issued = await table.putAndUpdateIf({
-      put: { pk: tokenLookupPk(tokenHash), applicationPk: pk, createdAt: ts },
+      put: { pk: tokenLookupPk(tokenHash), applicationPk: pk, createdAt: ts, ttl: expiresAt },
       pk,
       // 읽었던 신청 ID와 정확히 같을 때만 발급한다. 읽은 뒤 삭제되고 같은 이메일로 새 신청이 승인되었어도, 옛 신청의 발급은 새 신청에 적용되지 않는다(D475 MAJOR-1 잔여).
       condition: "#status = :approved AND #applicationId = :aid AND attribute_not_exists(#currentTokenHash)",
@@ -114,7 +114,7 @@ export function createInviteStore({
     const ticketExpiresAt = at + SIGNUP_TICKET_TTL_SECONDS;
     // 가입 티켓 연결 항목과 신청 소비를 한 트랜잭션으로 쓴다. 그 사이 삭제가 끼어도 티켓 항목만 남는 일이 없다(D475-M01).
     const consumed = await table.putAndUpdateIf({
-      put: { pk: signupTicketPk(ticket.tokenHash), applicationPk: app.pk, createdAt: at },
+      put: { pk: signupTicketPk(ticket.tokenHash), applicationPk: app.pk, createdAt: at, ttl: ticketExpiresAt },
       pk: app.pk,
       condition: "#status = :approved AND #applicationId = :aid AND #currentTokenHash = :h AND #tokenExpiresAt = :exp AND #tokenExpiresAt > :limit AND attribute_not_exists(#consumedAt)",
       update: "SET #consumedAt = :ts, #updatedAt = :ts, #signupState = :pending, #signupTicketHash = :th, #signupTicketExpiresAt = :texp",

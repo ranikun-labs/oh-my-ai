@@ -9,7 +9,7 @@
 //   - 로그에는 요청 ID·동작·결과 사유만 남긴다. 이메일·토큰 원문·티켓은 남기지 않는다.
 //
 // 동작: list, approve, reject, reissue, delete-request. 모든 동작은 Owner 컨텍스트 아래에서 operator·application-store의 기존 경계를 쓴다.
-import { APPLICATION_STATUS, BetaInputError, applicationPk, nowSeconds, normalizeEmail, sendRecordPk, signupTicketPk, tokenLookupPk, createTable, validateText, classifyCancellation } from "./common.mjs";
+import { APPLICATION_STATUS, BetaInputError, applicationPk, isPendingExpired, nowSeconds, normalizeEmail, sendRecordPk, signupTicketPk, tokenLookupPk, createTable, validateText, classifyCancellation } from "./common.mjs";
 
 // 트랜잭션 취소 중 일시 충돌(조건 실패 없음)인지. 이 경우에만 호출자 루프가 다시 읽고 재시도한다.
 const isTransactionConflict = (err) =>
@@ -55,7 +55,8 @@ export function createOperatorEntry({ client, commands, tableName, identityPort,
       const out = await client.send(new commands.ScanCommand(input));
       for (const it of out.Items ?? []) {
         // 개인정보(이름·이메일·소개)는 목록에 싣지 않는다. 운영자는 신청 ID와 상태로 확인한다.
-        items.push({ applicationId: it.applicationId, status: it.status, createdAt: it.createdAt, decidedAt: it.decidedAt });
+        // 만료된 대기 신청은 expired로 보인다(논리 만료). 저장 상태는 바꾸지 않는다.
+        items.push({ applicationId: it.applicationId, status: isPendingExpired(it, now()) ? "expired" : it.status, createdAt: it.createdAt, decidedAt: it.decidedAt });
       }
       if (out.LastEvaluatedKey === undefined) return { items, truncated: false };
       startKey = out.LastEvaluatedKey;

@@ -159,7 +159,8 @@ export function createOperator({
     const nextGen = (app.inviteGen ?? 0) + 1;
     // 새 토큰 연결 항목과 신청 토큰 갱신을 한 트랜잭션으로 쓴다. 그 사이에 삭제가 끼어도 연결 항목만 남는 일이 없다(D475-M01).
     const w = await tryWrite(() => table.putAndUpdateIf({
-      put: { pk: tokenLookupPk(tokenHash), applicationPk: pk, createdAt: ts },
+      // TTL = 토큰 만료 시각(연결 항목 보관 상한). 비동기 삭제이며 논리 만료는 토큰 만료 판정이 맡는다.
+      put: { pk: tokenLookupPk(tokenHash), applicationPk: pk, createdAt: ts, ttl: expiresAt },
       pk,
       condition: "#status = :approved AND #applicationId = :aid AND #currentTokenHash = :old AND #inviteGen = :oldGen AND attribute_not_exists(#consumedAt)",
       update: "SET #currentTokenHash = :h, #tokenExpiresAt = :exp, #inviteGen = :gen, #issuedAt = :ts, #updatedAt = :ts",
@@ -231,7 +232,7 @@ export function createOperator({
     const expiresAt = ts + signupTtlSeconds;
     // 새 티켓 연결 항목과 신청 교체를 한 트랜잭션으로 쓴다(D475-M01과 같은 고아 항목 방지).
     const swapped = await tryWrite(() => table.putAndUpdateIf({
-      put: { pk: signupTicketPk(ticket.tokenHash), applicationPk: pk, createdAt: ts },
+      put: { pk: signupTicketPk(ticket.tokenHash), applicationPk: pk, createdAt: ts, ttl: expiresAt },
       pk,
       condition: "#signupState = :pending AND #applicationId = :aid AND #signupTicketHash = :old AND attribute_not_exists(#accountId)",
       update: "SET #signupTicketHash = :h, #signupTicketExpiresAt = :exp, #signupTicketIssuedAt = :ts, #signupTicketConfirmed = :unconf, #updatedAt = :ts",

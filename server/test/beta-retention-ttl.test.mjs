@@ -41,11 +41,13 @@ test("승인 결정도 결정 시각 + 90일을 ttl로 둔다(미가입 상한)"
   assert.equal(row.ttl, 3_000_000 + RETENTION_SECONDS);
 });
 
-test("대기(pending) 신청에는 ttl을 두지 않는다(근거 있는 값이 없어 보류, 보고 항목)", async () => {
+// 변경(RPL-464 Phase 3): 이전에는 근거 없이 보류한 기대값(ttl 없음)이었다. Owner 결정(Jira 코멘트 11623, 2026-12-16)으로
+// 대기 신청 최대 30일이 확정되어 기대값을 30일 TTL로 바꾼다. 상세 시험은 beta-retention-expiry.test.mjs에 있다.
+test("대기(pending) 신청은 생성 + 30일을 ttl로 가진다(Owner 결정 11623)", async () => {
   const s = setup();
   await s.apps.submitApplication({ email: "wait@example.com", name: "대기" });
   const row = s.fake.rawGet(TABLE, { pk: applicationPk("wait@example.com") });
-  assert.equal(row.ttl, undefined);
+  assert.equal(row.ttl, 1_000_000 + 30 * 24 * 60 * 60);
 });
 
 test("가입 완료는 완료 시각 + 90일로 ttl을 다시 잡는다", async () => {
