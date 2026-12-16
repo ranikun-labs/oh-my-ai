@@ -17,6 +17,8 @@ import { runRecord } from "./review-receipt.mjs";
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_SLUG = "ranikun-labs/oh-my-ai";
 const REPO = REPO_SLUG;
+// RPL-526: 병합 판정 픽스처용 Base SHA(모든 판정에서 같은 값을 쓴다).
+const BASE_SHA = "4".repeat(40);
 const T = mkdtempSync(join(tmpdir(), "rpl511-alias-"));
 const eff = { low: true, medium: true, high: true, xhigh: false, max: false };
 const m = (id, family, enabled = true) => ({ provider: "anthropic", family, version: "1", id, enabled, efforts: eff, modes: { standard: true, fast: false } });
@@ -47,7 +49,9 @@ function verdict(name, overrides, base = "dev") {
     findings: { blocker: 0, major: 0, minor: 0 }, reviewer_id: "r", writer_id: "w", recorded_at: new Date().toISOString(), ...overrides,
   };
   RR.writeReviewReceipt(r, { root });
-  return RR.verifyReviewReceipt({ repo: r.repo, pr: 7, sha: r.head_sha, env, root, base, branchPolicy: bp, cwd: REPO_ROOT });
+  // RPL-526: 병합 판정은 PR 사실을 대조한다. 같은 base 의 고정 사실(문서만 변경)을 주입한다.
+  const prFacts = () => ({ headSha: r.head_sha, baseRef: base, baseSha: BASE_SHA, files: ["docs/context/x.md"], prAuthor: "ai-writer" });
+  return RR.verifyReviewReceipt({ repo: r.repo, pr: 7, sha: r.head_sha, env, root, base, baseSha: BASE_SHA, prFacts, branchPolicy: bp, cwd: REPO_ROOT });
 }
 
 const results = [];
@@ -120,7 +124,8 @@ check("MAJOR-03 E2E: 별칭 정규화된 gate 기준 full 위의 Delta 는 거�
   assert.equal(hist.length, 1, "기준 full 이 기록되어야 한다");
   assert.equal(hist[0].reviewer_model_resolution, "ALIAS", "기준 full 은 별칭 정규화 영수증이어야 한다");
   runRecord({ ...common, sha: B, grade: "gate", reviewer_model: "fx-opus-5", reviewer_id: "reviewer-d", review_kind: "delta", base_sha: A, delta_grade: "low" }, { env });
-  const v = RR.verifyReviewReceipt({ repo: REPO_SLUG, pr: 7, sha: B, env, root, cwd: repoDir, base: "dev", branchPolicy: bp });
+  const prFacts = () => ({ headSha: B, baseRef: "dev", baseSha: BASE_SHA, files: ["docs/b.md"], prAuthor: "ai-writer" });
+  const v = RR.verifyReviewReceipt({ repo: REPO_SLUG, pr: 7, sha: B, env, root, cwd: repoDir, base: "dev", baseSha: BASE_SHA, prFacts, branchPolicy: bp });
   assert.equal(v.ok, false, `별칭 정규화 기준 full 위의 Delta 는 거부해야 한다: ${v.message}`);
   assert.match(v.message, /기준 full|별칭|STRICT/);
 });
