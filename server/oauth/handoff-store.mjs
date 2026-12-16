@@ -10,6 +10,8 @@ import { sha256Hex, StorageUnavailableError } from "./dynamo-adapter.mjs";
 import { judgeAccount } from "./account-policy.mjs";
 
 export const NONCE_RE = /^[A-Za-z0-9_-]{43}$/;
+// O-2(계약 §5.5): 시계 오차 허용값 10초. 핸드오프 consentedAt이 서버 시계보다 이 값 넘게 미래면 거부한다.
+export const O2_SECONDS = 10;
 
 /** 모든 거절 사유를 숨기는 일반 오류. 사유를 메시지나 속성으로 드러내지 않는다. */
 export class HandoffRejectedError extends Error {
@@ -23,7 +25,7 @@ const CONDITION_NAMES = {
   "#nh": "nonceHash", "#ca": "consumedAt", "#ea": "expiresAt", "#bh": "bindingHash", "#cid": "clientId", "#cs": "consentedAt",
 };
 const CONSUME_CONDITION =
-  "attribute_exists(#nh) AND attribute_not_exists(#ca) AND #ea > :now AND #bh = :binding AND #cid = :clientId AND attribute_exists(#cs)";
+  "attribute_exists(#nh) AND attribute_not_exists(#ca) AND #ea > :now AND #bh = :binding AND #cid = :clientId AND attribute_exists(#cs) AND #cs <= :nowPlusO2";
 
 /**
  * @param {object} options
@@ -59,7 +61,7 @@ export function createHandoffStore({ client, commands, tableName }) {
           UpdateExpression: "SET #ca = :now",
           ConditionExpression: CONSUME_CONDITION,
           ExpressionAttributeNames: CONDITION_NAMES,
-          ExpressionAttributeValues: { ":now": now, ":binding": binding, ":clientId": clientId },
+          ExpressionAttributeValues: { ":now": now, ":binding": binding, ":clientId": clientId, ":nowPlusO2": now + O2_SECONDS },
           ReturnValues: "ALL_NEW",
         }));
       } catch (err) {
