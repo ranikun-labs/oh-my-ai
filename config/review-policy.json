@@ -24,7 +24,11 @@
   },
   "external_review": {
     "allowed_grades": ["low", "standard", "gate"],
-    "gate_repos": ["ranikun-labs/oh-my-ai"]
+    "gate_repos": ["ranikun-labs/oh-my-ai"],
+    "gate_general_boundary": {
+      "repos": ["ranikun-labs/oh-my-ai"],
+      "base": "dev"
+    }
   },
   "merge_methods": {
     "integration": "rebase"
@@ -154,9 +158,16 @@
     "owner_confirm_paths": [
       "scripts/lib/review-receipt*.mjs",
       "scripts/review-receipt*.mjs",
-      "scripts/lib/*guard*.mjs",
-      "scripts/*hook*.mjs",
+      "scripts/push-guard-hook.mjs",
       "scripts/lib/push-guard.mjs",
+      "scripts/gh-merge-allow-hook.mjs",
+      "scripts/lib/gh-merge-allow.mjs",
+      "scripts/gh-api-read-allow-hook.mjs",
+      "scripts/lib/gh-api-read-allow.mjs",
+      "scripts/lib/review-receipt-merge-guard.mjs",
+      "scripts/lib/approval-level-guard.mjs",
+      "scripts/git-identity-guard.mjs",
+      "scripts/git-identity-runtime-guard.mjs",
       "scripts/pr-finish.mjs",
       "scripts/oh-my-ai.mjs",
       "scripts/merge-runtime-hooks.mjs",

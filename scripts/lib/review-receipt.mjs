@@ -324,7 +324,26 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
       out.externalReview = Object.freeze({ allowedGrades: Object.freeze(kept), gateRepos: Object.freeze(repos) });
     }
   }
+  // RPL-526 B(Owner 결정 11610): GATE 외부 검수의 일반 경계 파일 허용. 계약이 발효된 신뢰 정책(owner_confirm_paths 가 있는 정책)에서만 켠다.
+  // 키가 없는 구버전 정책은 이 블록을 무시해 기존 경계 거부 계약을 그대로 쓴다. 형식이 틀리면 끈다(fail-closed).
+  const gg = raw?.external_review?.gate_general_boundary;
+  if (gg !== undefined) {
+    if (!Array.isArray(raw?.delta?.owner_confirm_paths)) {
+      out.warnings.push("external_review.gate_general_boundary 는 owner_confirm_paths 가 있는 정책에서만 켜집니다(fail-closed, 일반 경계 허용 꺼짐)");
+    } else if (Array.isArray(gg?.repos) && gg.repos.every((r) => typeof r === "string" && isValidRepo(r)) && gg.base === GATE_EXTERNAL_BASE) {
+      out.externalReview = Object.freeze({ ...out.externalReview, gateGeneralBoundary: Object.freeze({ repos: Object.freeze([...gg.repos]), base: gg.base }) });
+    } else {
+      out.warnings.push("external_review.gate_general_boundary 형식이 틀려 일반 경계 허용을 끕니다(fail-closed)");
+    }
+  }
   return out;
+}
+
+// RPL-526 B: GATE 일반 경계 허용이 이 판정에 적용되는지. 검수 등급과 PR 등급이 모두 gate, 저장소·base 가 정책 목록과 정확히 같을 때만 참이다.
+// 등급 하향(low/standard 로 기록)·Delta 우회는 grade 가 gate 가 아니므로 이 허용을 받지 못한다.
+export function gateGeneralBoundaryApplies(bp, repo, base, grade, prGrade) {
+  const g = bp?.externalReview?.gateGeneralBoundary;
+  return Boolean(g) && grade === "gate" && prGrade === "gate" && g.repos.includes(repo) && base === g.base;
 }
 
 // 등급의 강도 증거 모드. 값이 없으면 STRICT 다. 상한 밖 등급은 항상 STRICT 다.
@@ -1178,9 +1197,10 @@ export function externalCoverProblem({ grade, prGrade = grade, repo, base, chang
     return pathsReason ?? "외부 검수는 PR 의 변경 파일을 확인할 수 있을 때만 인정됩니다(변경 파일 확인 불가, base 불명 또는 서버 판정, fail-closed)";
   }
   const bp = branchPolicy ?? loadActiveBranchPolicy();
-  // MAJOR-1: 경계 파일이 있으면 거부한다(full·delta 공통). 외부 검수 인정 경계는 검수 등급·경로로 정하며 Owner 승인과 무관하다.
+  // MAJOR-1: 경계 파일이 있으면 거부한다(full·delta 공통). 예외는 GATE 일반 경계 허용(Owner 결정 11610)뿐이다.
+  // 그 예외도 Owner 보호 경로(아래 owner 검사)는 막는다. LOW·STANDARD 의 경계 거부는 그대로다.
   const boundary = paths.filter((f) => isBoundaryPath(f, policy.delta));
-  if (boundary.length > 0) {
+  if (boundary.length > 0 && !gateGeneralBoundaryApplies(bp, repo, base, grade, prGrade)) {
     return `안전 경계 파일이 바뀐 PR 은 외부 검수로 인정하지 않습니다(${boundary.slice(0, 3).join(", ")}). 관측 가능한 독립 검수가 필요합니다`;
   }
   // RPL-366 MAJOR-01: Owner 확인 경로(보호 규칙 파일·신뢰 루트)는 모든 등급의 외부 검수 공통 경로에서 막는다.
@@ -1208,9 +1228,12 @@ export function externalCoverProblem({ grade, prGrade = grade, repo, base, chang
 // 정책 형식이 없으면 fail-closed(모든 파일을 Owner 확인 대상으로 본다). 경계 파일(instructions·skills·contracts 등)은 여기에 없다.
 export function isOwnerConfirmPath(file, policy) {
   const delta = policy?.delta;
-  if (!delta || !Array.isArray(delta.owner_confirm_paths) || !Array.isArray(delta.boundary_path_keywords)) return true;
+  // 정책 구조가 깨졌으면(delta·경계·키워드 누락) 모든 파일을 Owner 확인 대상으로 본다(fail-closed).
+  if (!delta || !Array.isArray(delta.boundary_paths) || !Array.isArray(delta.boundary_path_keywords)) return true;
   if (PROTECTED_PATHS.includes(file)) return true;
   if (GATE_OWNER_TRUST_ROOTS.some((g) => globToRe(g).test(file))) return true;
+  // owner_confirm_paths 가 없는 구버전 정책은 그 버전의 계약(경계 전체 = 기존 Owner 확인 경로)으로 판정한다. 키가 없다고 경계를 허용하지 않는다.
+  if (!Array.isArray(delta.owner_confirm_paths)) return isBoundaryPath(file, delta);
   if (delta.owner_confirm_paths.some((g) => globToRe(g).test(file))) return true;
   const lower = file.toLowerCase();
   return delta.boundary_path_keywords.some((k) => lower.includes(k));
