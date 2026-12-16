@@ -637,12 +637,14 @@ describe("N01 · 첫 판정 303은 건너뛰지 않고, 발급과 종료는 배�
 
   test("경합(저장소): 닫기와 발급 확정은 같은 트랜잭션에서 정확히 하나만 이긴다", async () => {
     const { consentStore } = await setup();
+    const bound = { consentRef: "ref-race", consentedAt: now() - 60 };
     for (let i = 0; i < 20; i += 1) {
       const transactionId = `race-n01-tx-${String(i).padStart(4, "0")}`;
       await consentStore.markAuthorizationStart({ transactionId, startedAt: now(), expiresIn: HOUR });
+      await consentStore.pinAuthorizationBinding({ transactionId, consentRef: bound.consentRef, consentedAt: bound.consentedAt, at: now() });
       const [closed, issued] = await Promise.all([
         consentStore.closeAuthorizationTransaction({ transactionId, at: now() }),
-        consentStore.claimAuthorizationIssue({ transactionId, at: now() }),
+        consentStore.claimAuthorizationIssue({ transactionId, at: now(), bound }),
       ]);
       assert.equal(Number(closed.closed) + Number(issued.issued), 1, `시도 ${i}: 둘 중 정확히 하나만 이겨야 한다`);
     }
@@ -650,11 +652,73 @@ describe("N01 · 첫 판정 303은 건너뛰지 않고, 발급과 종료는 배�
 
   test("순서: 발급이 먼저 확정되면 이후 닫기는 실패하고, 닫힌 뒤의 발급은 실패한다", async () => {
     const { consentStore } = await setup();
+    const bound = { consentRef: "ref-order", consentedAt: now() - 60 };
     await consentStore.markAuthorizationStart({ transactionId: "race-n01-order-a", startedAt: now(), expiresIn: HOUR });
-    assert.equal((await consentStore.claimAuthorizationIssue({ transactionId: "race-n01-order-a", at: now() })).issued, true);
+    await consentStore.pinAuthorizationBinding({ transactionId: "race-n01-order-a", consentRef: bound.consentRef, consentedAt: bound.consentedAt, at: now() });
+    assert.equal((await consentStore.claimAuthorizationIssue({ transactionId: "race-n01-order-a", at: now(), bound })).issued, true);
     assert.equal((await consentStore.closeAuthorizationTransaction({ transactionId: "race-n01-order-a", at: now() })).closed, false, "발급된 뒤에는 닫을 수 없다");
     await consentStore.markAuthorizationStart({ transactionId: "race-n01-order-b", startedAt: now(), expiresIn: HOUR });
+    await consentStore.pinAuthorizationBinding({ transactionId: "race-n01-order-b", consentRef: bound.consentRef, consentedAt: bound.consentedAt, at: now() });
     assert.equal((await consentStore.closeAuthorizationTransaction({ transactionId: "race-n01-order-b", at: now() })).closed, true);
-    assert.equal((await consentStore.claimAuthorizationIssue({ transactionId: "race-n01-order-b", at: now() })).issued, false, "닫힌 뒤에는 발급할 수 없다");
+    assert.equal((await consentStore.claimAuthorizationIssue({ transactionId: "race-n01-order-b", at: now(), bound })).issued, false, "닫힌 뒤에는 발급할 수 없다");
+  });
+});
+
+// R5 · 동의 식별값은 트랜잭션에서 불변이고, 만료는 TTL과 무관하게 논리적으로 판정한다.
+describe("R5 · 고정된 동의 식별값과 논리 만료 (실제 provider)", () => {
+  test("식별값 고정 뒤 기록이 바뀌면(같은 계정·클라이언트, 다른 consentRef) 발급하지 않는다", async () => {
+    const { handler, consentStore, ddb } = await setup();
+    await recordIdentityConsent(consentStore, { consentRef: "ref-R5-OLD", consentedAt: now() - 60 });
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-r5-changed");
+    const [row] = txRows(ddb);
+    // 첫 판정에서 고정되는 값을 미리 고정해 둔 상태를 만든다(옛 기록 ref-R5-OLD).
+    await consentStore.pinAuthorizationBinding({ transactionId: row.item.pk.slice("AuthTx#".length), consentRef: "ref-R5-OLD", consentedAt: now() - 60, at: now() });
+    // 동의가 다른 식별값으로 바뀌었다(재동의 기록의 식별자가 다르다).
+    await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now() - 30, consentRef: "ref-R5-NEW" });
+    const { code } = await finishConsent(c, uid);
+    assert.equal(code, null, "고정된 식별값과 다른 기록으로는 code가 나오지 않는다");
+    assert.equal(await grantsOf(consentStore), 0, "Grant가 만들어지지 않는다");
+  });
+
+  test("식별값 불일치 발급 시도: 고정값과 다른 식별자로는 claim이 실패한다(같은 식별자는 성공)", async () => {
+    const { consentStore } = await setup();
+    await consentStore.markAuthorizationStart({ transactionId: "r5-claim-ident-1", startedAt: now(), expiresIn: HOUR });
+    await consentStore.pinAuthorizationBinding({ transactionId: "r5-claim-ident-1", consentRef: "ref-pin", consentedAt: now() - 60, at: now() });
+    assert.equal((await consentStore.claimAuthorizationIssue({ transactionId: "r5-claim-ident-1", at: now(), bound: { consentRef: "ref-other", consentedAt: now() - 60 } })).issued, false);
+    assert.equal((await consentStore.claimAuthorizationIssue({ transactionId: "r5-claim-ident-1", at: now(), bound: { consentRef: "ref-pin", consentedAt: now() - 60 } })).issued, true);
+  });
+
+  test("논리 만료: TTL 전이라 레코드가 남아 있어도 만료된 트랜잭션은 code를 주지 않는다", async () => {
+    const { handler, consentStore, ddb } = await setup();
+    await recordIdentityConsent(consentStore, { consentedAt: now() - 60 });
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-r5-expired");
+    const [row] = txRows(ddb);
+    // 레코드는 그대로 두고 논리 만료 시각만 과거로 한다(TTL 삭제를 흉내 내지 않는다).
+    ddb.rawPut(CONSENT, { ...row.item, expiresAt: now() - 1 });
+    const { code } = await finishConsent(c, uid);
+    assert.equal(code, null, "논리 만료된 트랜잭션은 발급하지 않는다");
+    assert.equal(await grantsOf(consentStore), 0);
+  });
+
+  test("논리 만료(저장소): 만료된 트랜잭션은 조회에서 expiresAt이 지나 있고, 발급과 닫기가 모두 실패한다", async () => {
+    const { consentStore } = await setup();
+    const bound = { consentRef: "ref-exp", consentedAt: now() - 7200 };
+    await consentStore.markAuthorizationStart({ transactionId: "r5-expired-store-1", startedAt: now() - 7200, expiresIn: HOUR });
+    await consentStore.pinAuthorizationBinding({ transactionId: "r5-expired-store-1", consentRef: bound.consentRef, consentedAt: bound.consentedAt, at: now() - 7000 }).catch(() => ({ pinned: false }));
+    const tx = await consentStore.getAuthorizationTransaction("r5-expired-store-1");
+    assert.ok(tx.expiresAt <= now(), "만료 시각이 지나 있다");
+    assert.equal((await consentStore.claimAuthorizationIssue({ transactionId: "r5-expired-store-1", at: now(), bound })).issued, false);
+    assert.equal((await consentStore.closeAuthorizationTransaction({ transactionId: "r5-expired-store-1", at: now() })).closed, false);
+  });
+
+  test("시계 기준(회귀 가드): 기록이 요청 시작과 같거나 미래면 첫 판정에서 고정하지 않고 code를 주지 않는다", async () => {
+    const { handler, consentStore } = await setup();
+    await recordIdentityConsent(consentStore, { consentedAt: now() + 300 });
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-r5-skew");
+    const { code } = await finishConsent(c, uid);
+    assert.equal(code, null, "시작 뒤(또는 미래) 기록으로는 고정하지 않는다(시계 오차는 fail-closed)");
   });
 });
