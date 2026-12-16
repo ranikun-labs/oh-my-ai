@@ -2,7 +2,8 @@
 //
 // 처리 경로:
 //   - /authorize, /token: oidc-provider (provider-config.mjs의 routes)
-//   - /revoke: 경로만 예약한다. 폐기 기능은 provider-config에서 끈 상태이므로 provider가 404를 돌려준다 (NOT_RUN, 후속 PR)
+//   - /revoke: OAuth Lambda가 RFC 7009를 처리한다(토큰 1개 폐기, 동의 불변, #100 §10.2). provider-config의 revocation.enabled는 true다.
+//              MCP Lambda는 /mcp 외 경로를 404로 거부하므로 /revoke는 MCP 쪽에서 닿지 않는다.
 //   - /.well-known/oauth-authorization-server: oidc-provider가 AS 메타데이터를 낸다
 //   - /.well-known/oauth-protected-resource: 이 파일이 PRM을 낸다. resource는 MCP URL과 정확히 같다
 //   - /interaction/*: 로그인·동의 화면은 이 PR 범위 밖이다. interactionHandler 주입점만 두고, 없으면 503으로 닫는다

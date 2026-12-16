@@ -300,3 +300,49 @@ describe("MCP 인증 플래그 on: 401 헤더와 verifyAccess 연결 (RPL-448 §
     assert.equal((await noPrm(mcpEvent({ authorization: "Bearer x" }))).statusCode, 500);
   });
 });
+
+describe("MCP 인증 플래그 on: /revoke 경로와 로그 토큰 원문 (RPL-448 §1·§2)", () => {
+  const PROBE_TOKEN = "test-only-opaque-log-probe-7f3a";
+
+  function revokeEvent({ authorization = undefined } = {}) {
+    const headers = { host: MCP_HOST, "content-type": "application/x-www-form-urlencoded" };
+    if (authorization !== undefined) headers.authorization = authorization;
+    return fnEvent({ method: "POST", rawPath: "/revoke", headers, body: `token=${PROBE_TOKEN}&token_type_hint=access_token`, sourceIp: "203.0.113.30" });
+  }
+
+  test("플래그가 ON이어도 MCP Lambda의 /revoke는 404이며 검증기를 호출하지 않는다", async () => {
+    let calls = 0;
+    const handler = createLambdaHandler(OAUTH_ENV, { verifyAccess: async (raw) => { calls += 1; return acceptingVerifier()(raw); } });
+    const anonymous = await handler(revokeEvent());
+    const withToken = await handler(revokeEvent({ authorization: `Bearer ${PROBE_TOKEN}` }));
+    assert.equal(anonymous.statusCode, 404);
+    assert.equal(withToken.statusCode, 404);
+    assert.equal(calls, 0, "경로 검사가 인증보다 먼저다");
+  });
+
+  test("플래그가 ON일 때 요청 처리 중 console·stdout·stderr 출력에 토큰 원문이 없다", async () => {
+    const captured = [];
+    const sinks = ["log", "info", "warn", "error", "debug"].map((name) => {
+      const original = console[name];
+      console[name] = (...args) => { captured.push(args.map(String).join(" ")); };
+      return () => { console[name] = original; };
+    });
+    const streams = ["stdout", "stderr"].map((name) => {
+      const original = process[name].write;
+      process[name].write = (chunk) => { captured.push(String(chunk)); return true; };
+      return () => { process[name].write = original; };
+    });
+    try {
+      const handler = createLambdaHandler(OAUTH_ENV, { verifyAccess: acceptingVerifier() });
+      await handler(mcpEvent({ authorization: `Bearer ${PROBE_TOKEN}` }));
+      await handler(mcpEvent({ authorization: `Bearer ${PROBE_TOKEN}-wrong` }));
+      await handler(mcpEvent({ authorization: undefined }));
+      await handler(revokeEvent({ authorization: `Bearer ${PROBE_TOKEN}` }));
+      await handler(mcpEvent({ authorization: `Bearer ${PROBE_TOKEN}`, body: "{bad" }));
+    } finally {
+      for (const restore of [...sinks, ...streams]) restore();
+    }
+    const output = captured.join("\n");
+    assert.equal(output.includes(PROBE_TOKEN), false, "토큰 원문이 어떤 출력에도 없어야 한다");
+  });
+});
