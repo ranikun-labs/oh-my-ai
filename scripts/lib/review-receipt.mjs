@@ -154,6 +154,22 @@ function parseIntegrationBranches(value) {
   return { value: Object.freeze({ default: Object.freeze([...value.default]), repos: Object.freeze(repos) }) };
 }
 
+// RPL-526: integration_path_guard. 저장소별로 통합 브랜치 병합의 변경 파일이 모두 allow_globs 안에 있어야 한다(목록 밖 파일 = Owner 확인).
+// 목록에 없는 저장소는 기존 계약 그대로다. 형식이 깨지면 호출자가 통합 브랜치를 fail-safe 기준으로 줄인다.
+function parseIntegrationPathGuard(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "객체여야 합니다" };
+  if (!value.repos || typeof value.repos !== "object" || Array.isArray(value.repos)) return { error: "repos 는 객체여야 합니다" };
+  const repos = {};
+  for (const [repo, spec] of Object.entries(value.repos)) {
+    if (!REPO_NAME_RE.test(repo)) return { error: `repos 의 저장소 이름이 올바르지 않습니다: ${repo}` };
+    if (!spec || typeof spec !== "object" || !Array.isArray(spec.allow_globs) || spec.allow_globs.length === 0 || spec.allow_globs.some((g) => typeof g !== "string" || g === "")) {
+      return { error: `repos.${repo}.allow_globs 는 비어 있지 않은 문자열 배열이어야 합니다` };
+    }
+    repos[repo] = Object.freeze({ allowGlobs: Object.freeze([...spec.allow_globs]) });
+  }
+  return { value: Object.freeze({ repos: Object.freeze(repos) }) };
+}
+
 // 정책 파일에서 통합 브랜치·병합 방식을 읽는다. 파일이 없으면 기본값(경고 없음). 형식 오류는 경고를 붙이고 그 키만 기본값으로 둔다.
 // 반환: { integration: {default, repos}, mergeMethod, sources: {integration, mergeMethod} (policy-file|default), path, warnings }.
 // trust: "base-ref" 는 origin/dev 의 버전을 읽는다(병합 판정용 신뢰 출처). "file" 은 작업 트리 파일을 읽는다(테스트·진단용).
@@ -161,6 +177,7 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
   const out = {
     integration: FALLBACK_INTEGRATION_BASES,
     mergeMethod: FALLBACK_MERGE_METHOD,
+    pathGuard: Object.freeze({ repos: Object.freeze({}) }),
     sources: { integration: "default", mergeMethod: "default", evidenceMode: "default" },
     evidenceMode: FALLBACK_EVIDENCE_MODE,
     // RPL-511: 외부 검수 허용 등급. 기본은 빈 목록(거부). 정책 파일이 명시해야 열린다.
@@ -208,6 +225,27 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
     else {
       out.integration = parsed.value;
       out.sources.integration = "policy-file";
+    }
+  }
+  // RPL-526: 경로 허용 목록이 깨졌으면 통합 브랜치를 fail-safe 기준으로 줄인다(trust 와 무관하게 넓히지 않는다).
+  if (raw?.integration_path_guard !== undefined) {
+    const pg = parseIntegrationPathGuard(raw.integration_path_guard);
+    if (pg.error) {
+      out.integration = FAILSAFE_INTEGRATION_BASES;
+      out.sources.integration = "failsafe";
+      out.warnings.push(`integration_path_guard: ${pg.error} → 통합 브랜치를 fail-safe 기준으로 줄입니다`);
+    } else {
+      out.pathGuard = pg.value;
+    }
+  }
+  // RPL-526 R2(M-01): 정책에 명시한 저장소의 통합 브랜치는 경로 허용 목록이 반드시 있어야 한다. 없으면 fail-closed 로 통합 브랜치를 줄인다.
+  // 목록이 없는 저장소가 열려 있는 상태를 만들지 않는다(oh-my-ai 는 하네스 저장소라 목록 없이도 기존 계약을 따른다).
+  if (out.sources.integration === "policy-file") {
+    const unguarded = Object.keys(out.integration.repos).filter((r) => r !== HARNESS_REPO && !out.pathGuard.repos[r]);
+    if (unguarded.length > 0) {
+      out.integration = FAILSAFE_INTEGRATION_BASES;
+      out.sources.integration = "failsafe";
+      out.warnings.push(`integration_path_guard: ${unguarded.join(", ")} 의 경로 허용 목록이 없어 통합 브랜치를 fail-safe 기준으로 줄입니다`);
     }
   }
   // 키가 없으면 기본값(경고 없음). 값이 있는데 rebase 가 아니면 경고하고 rebase 로 둔다(더 넓은 방식으로 넓히지 않는다).
@@ -286,9 +324,126 @@ export function isIntegrationBase(repo, base, branchPolicy = null) {
   return allowed.includes(base);
 }
 // RPL-511: 강도 미확인(UNKNOWN) 허용은 등급이 ADVISORY 이고 base 가 통합 브랜치일 때만 참이다. 정책은 base 브랜치 버전을 쓴다(호출자가 넘긴 값이 없으면).
+// RPL-526: UNKNOWN 완화는 Owner 결정(RPL-495, dev 한정)대로 dev 와 oh-my-ai 의 master 에서만 연다. 통합 브랜치 목록에 새 저장소가 들어와도 그 브랜치(예: platform-infra develop)로 넓어지지 않는다.
 export function unknownEffortAllowedFor(repo, base, grade, branchPolicy = null) {
   const bp = branchPolicy ?? loadActiveBranchPolicy();
-  return evidenceModeFor(bp, grade) === "ADVISORY" && isIntegrationBase(repo, base, bp);
+  const relaxedBase = base === "dev" || (repo === "ranikun-labs/oh-my-ai" && base === "master");
+  return evidenceModeFor(bp, grade) === "ADVISORY" && relaxedBase && isIntegrationBase(repo, base, bp);
+}
+
+// RPL-526: 순수 동기화 PR 판정(main → 통합 브랜치, merge commit 허용 조건). 판정 입력은 GitHub 읽기 API 사실뿐이다(PR 제목·라벨은 보지 않는다).
+// 하나라도 확인되지 않으면 ok=false 이고, 호출자는 일반 PR 계약(rebase·검수)을 그대로 적용한다. 검수 영수증 요구는 이 판정과 무관하게 유지된다.
+export const SYNC_HEAD_BRANCH = "main";
+export const SYNC_MERGE_METHOD = "merge";
+const SYNC_FILES_LIMIT = 3000; // GitHub pulls/files 상한. 이 이상이면 목록이 잘렸을 수 있어 확인 불가로 본다.
+export function pureSyncVerdict({ repo, sha, base, facts, delta }) {
+  const fail = (reason) => ({ ok: false, reason });
+  if (!facts || typeof facts !== "object") return fail("PR 사실을 읽지 못함");
+  if (!SHA_RE.test(sha ?? "")) return fail("요청 SHA 형식 오류");
+  if (facts.state !== "open") return fail("PR이 열려 있지 않음");
+  if (facts.baseRepo !== repo || facts.headRepo !== repo) return fail("같은 저장소 PR이 아님(포크 기원)");
+  if (facts.headRef !== SYNC_HEAD_BRANCH) return fail(`head 브랜치가 ${SYNC_HEAD_BRANCH}가 아님`);
+  if (facts.baseRef !== base || isPromotionBranchName(base)) return fail("base 가 확인된 통합 브랜치가 아님");
+  if (facts.headSha !== sha) return fail("요청 SHA가 PR head와 다름");
+  // PR 의 head 가 main 의 현재 끝이어야 한다. 그러면 PR 이 새로 만든 커밋이 없고, 가져오는 내용은 이미 main 에 들어간 것이다.
+  if (facts.mainTipSha !== sha) return fail("PR head가 main의 현재 끝이 아님(main 이 바뀌었거나 다른 커밋)");
+  // 충돌 없음. 계산 전(null)이나 dirty 는 확인 불가로 거부한다.
+  if (facts.mergeable !== true || facts.mergeableState === "dirty") return fail("충돌 없음을 확인하지 못함");
+  // 실제로 가져올 main 커밋이 있어야 한다(identical·behind 는 동기화가 아니다).
+  if (facts.compareStatus !== "ahead" && facts.compareStatus !== "diverged") return fail("가져올 main 커밋이 없거나 base 가 main 보다 앞섬");
+  if (!Array.isArray(facts.files) || facts.files.length === 0 || facts.files.length >= SYNC_FILES_LIMIT) return fail("변경 파일 목록을 확인하지 못함(빈 목록 포함)");
+  if (!delta || !Array.isArray(delta.boundary_paths)) return fail("경계 정책을 읽지 못함");
+  // RPL-526 R2(M-03): 기존 Owner 확인 경로(보호 규칙 파일·경계 경로·신뢰 루트)를 그대로 쓴다. 새 목록을 만들지 않는다.
+  const owner = facts.files.filter((f) => isOwnerConfirmPath(f, { delta }));
+  if (owner.length > 0) return fail(`Owner 확인 경로 포함(보호 규칙·경계·신뢰 루트): ${owner.slice(0, 3).join(", ")}`);
+  return { ok: true, reason: "순수 동기화(main 현재 끝, 충돌 없음, Owner 확인 경로 없음)" };
+}
+
+// RPL-526 R2(M-02): 파일 목록 텍스트("이름\t이전이름" 줄)를 PR 의 changed_files 개수와 대조한다. 이전 경로(rename)도 검사 목록에 넣는다.
+// 개수가 다르거나 빈 목록·빈 이름이면 null(확인 불가 → 호출자는 거부한다).
+export function parsePrFileRecords(text, changedFilesCount) {
+  if (typeof text !== "string" || !Number.isInteger(changedFilesCount) || changedFilesCount <= 0) return null;
+  const lines = text.split("\n").filter((l) => l !== "");
+  if (lines.length !== changedFilesCount) return null;
+  const names = [];
+  for (const line of lines) {
+    const [file, prev = ""] = line.split("\t");
+    if (!file) return null;
+    names.push(file);
+    if (prev) names.push(prev);
+  }
+  return names;
+}
+
+// RPL-526 R2(M-04): 같은 PR 상세 응답 하나에서 Base 이름·Base SHA·HEAD 를 고정한다. 파일 목록 조회 전후 상세가 다르면 null(경쟁으로 본다).
+export function buildPrMergeFacts({ detailBefore, detailAfter, mainTipSha, compareStatus, filesText }) {
+  const a = detailBefore;
+  const b = detailAfter;
+  if (!a || !b) return null;
+  // RPL-526 R3(#482 M-04): 파일 목록 조회 전후로 PR 상태가 바뀌었으면(Base·HEAD·상태·병합 가능성·변경 파일 수) 사실을 버린다.
+  const same = a.state === b.state
+    && a.base?.ref === b.base?.ref && a.base?.sha === b.base?.sha
+    && a.head?.ref === b.head?.ref && a.head?.sha === b.head?.sha
+    && a.mergeable === b.mergeable && a.mergeable_state === b.mergeable_state
+    && a.changed_files === b.changed_files;
+  if (!same) return null;
+  const files = parsePrFileRecords(filesText, a.changed_files);
+  if (!files) return null;
+  return {
+    state: a.state ?? null,
+    baseRepo: a.base?.repo?.full_name ?? null,
+    headRepo: a.head?.repo?.full_name ?? null,
+    baseRef: a.base?.ref ?? null,
+    baseSha: a.base?.sha ?? null,
+    headRef: a.head?.ref ?? null,
+    headSha: a.head?.sha ?? null,
+    mergeable: a.mergeable ?? null,
+    mergeableState: a.mergeable_state ?? null,
+    mainTipSha: mainTipSha || null,
+    compareStatus: compareStatus || null,
+    files,
+  };
+}
+
+// RPL-526 R2: GitHub 읽기 API 만 호출한다(PR 상세 → main 끝 → 비교 → 파일 목록 → PR 상세 재확인). 하나라도 실패하면 null.
+export function prMergeFacts(repo, pr, cwd, processEnv = process.env) {
+  const gh = (args) => execFileSync("gh", ["api", ...args], {
+    cwd, env: processEnv, encoding: "utf8", timeout: GIT_TIMEOUT_MS * 3, stdio: ["ignore", "pipe", "ignore"],
+  });
+  try {
+    const before = JSON.parse(gh([`repos/${repo}/pulls/${pr}`]));
+    const mainTipSha = gh([`repos/${repo}/git/ref/heads/main`, "--jq", ".object.sha"]).trim();
+    const compareStatus = gh([`repos/${repo}/compare/${before.base.sha}...${before.head.sha}`, "--jq", ".status"]).trim();
+    const filesText = gh([`repos/${repo}/pulls/${pr}/files`, "--paginate", "--jq", ".[] | [.filename, (.previous_filename // \"\")] | @tsv"]);
+    const after = JSON.parse(gh([`repos/${repo}/pulls/${pr}`]));
+    const facts = buildPrMergeFacts({ detailBefore: before, detailAfter: after, mainTipSha, compareStatus, filesText });
+    if (facts) {
+      facts.baseRepo = before.base?.repo?.full_name ?? null;
+      facts.headRepo = before.head?.repo?.full_name ?? null;
+      facts.mergeable = before.mergeable ?? null;
+      facts.mergeableState = before.mergeable_state ?? null;
+    }
+    return facts;
+  } catch {
+    return null;
+  }
+}
+
+// RPL-526 R2(M-01): 경로 허용 목록 판정. 훅·pr-finish·CLI 가 모두 verifyReviewReceipt 를 거치므로 이 한 함수를 같이 쓴다.
+// 목록이 없는 저장소는 null(검사 없음). 파일 목록이 없거나 비었으면 확인 불가(거부). 목록 밖 파일이 하나라도 있으면 사유 문자열.
+export function pathGuardProblem(repo, files, branchPolicy) {
+  const spec = branchPolicy?.pathGuard?.repos?.[repo];
+  if (!spec) return null;
+  if (!Array.isArray(files) || files.length === 0) return "변경 파일 목록을 확인하지 못해 경로 허용 목록을 판정할 수 없습니다(Owner 확인 대상)";
+  const outside = files.filter((f) => !spec.allowGlobs.some((g) => globMatches(g, f)));
+  return outside.length > 0 ? `허용 경로 밖 파일이 있어 Owner 확인 대상입니다(${outside.slice(0, 3).join(", ")})` : null;
+}
+
+const HARNESS_REPO = "ranikun-labs/oh-my-ai";
+
+// RPL-526: integration_path_guard 의 allow_globs 판정에 쓰는 glob 매칭(정책 파일의 glob 문법과 같다).
+export function globMatches(glob, file) {
+  return globToRe(glob).test(file);
 }
 // RPL-495 후속: 통합 브랜치가 아닌 base(main 승격 포함)로 가는 병합은 영수증이 있어도 AI가 하지 않는다.
 export const OWNER_CONFIRM_BASE_MESSAGE = "main 승격·비통합 브랜치 병합은 Owner 확인 대상(AI 병합 금지)";
@@ -1171,8 +1326,8 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   return { ok: true, evidence };
 }
 
-// 병합 직전 검증의 단일 진입점. 파일 읽기와 로컬 git diff(delta 전용)만 쓰며 네트워크를 쓰지 않는다.
-export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, policyTrust, policySnapshot, harnessDevSha, root, cwd = process.cwd(), base: baseRef, baseSha, resolveBase, branchPolicy }) {
+// 병합 직전 검증의 단일 진입점. 파일 읽기와 로컬 git diff(delta 전용)를 쓴다. 경로 허용 목록이 있는 저장소만 PR 사실을 GitHub 읽기 API 로 확인한다(RPL-526 R2).
+export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, policyTrust, policySnapshot, harnessDevSha, root, cwd = process.cwd(), base: baseRef, baseSha, resolveBase, branchPolicy, prFacts }) {
   // RPL-366 R3 B: 정책 출처는 하네스 고정 스냅샷 하나다. 브랜치 정책과 경계·등급 정책이 같은 SHA 에서 읽힌다.
   const trust = policyTrust ?? (policyPath === DEFAULT_POLICY_PATH ? "base-ref" : "file");
   let snap = policySnapshot ?? null;
@@ -1185,6 +1340,18 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
     policy = loadReviewPolicyTrusted(policyPath, { trust, snapshot: snap ?? undefined, harnessDevSha });
   } catch (e) {
     return { ok: false, stopped_reason: e.reason ?? RECEIPT_REASON.policy, message: e.message };
+  }
+  // RPL-526 R2(M-01·M-04): 경로 허용 목록이 있는 저장소의 병합은 같은 PR 사실(한 번 고정)로 HEAD·Base·경로를 먼저 확인한다.
+  // 훅·pr-finish·CLI 가 모두 이 함수를 거치므로 판정이 같다. 사실을 못 얻으면 거부한다(fail-closed).
+  if (bp?.pathGuard?.repos?.[repo] !== undefined) {
+    const facts = prFacts ? prFacts() : prMergeFacts(repo, pr, cwd, env);
+    if (!facts) return { ok: false, stopped_reason: RECEIPT_REASON.invalid, message: "PR 사실을 GitHub 에서 확인하지 못해 거부합니다(fail-closed)" };
+    if (facts.headSha !== sha) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR HEAD 가 검사 대상 SHA 와 다릅니다" };
+    if (typeof baseRef === "string" && facts.baseRef !== baseRef) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR base 이름이 검사 대상과 다릅니다" };
+    // RPL-526 R3(#482 M-04): 호출자가 넘긴 Base SHA 와 PR 사실의 Base SHA 가 같아야 한다. 경로마다(훅·pr-finish·CLI) 같은 계약이다.
+    if (typeof baseSha !== "string" || facts.baseSha !== baseSha) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR Base SHA 가 검사 대상 Base SHA 와 다르거나 확인되지 않았습니다" };
+    const problem = pathGuardProblem(repo, facts.files, bp);
+    if (problem) return { ok: false, stopped_reason: RECEIPT_REASON.rejected, message: problem };
   }
   let file;
   let rootDir;

@@ -86,10 +86,11 @@ This file is generated from the shared oh-my-ai instruction source.
   - **동시 진행 PR 상한.** 한 워크스트림에서 열린 PR은 3개 이하로 둔다. 이 상한은 "같은 공유 파일을 고치는 PR은 동시에 1개" 규칙과 함께 적용된다. 다른 PR 위에 쌓는 PR(stacked)은 피하고, 머지 후 다음을 연다.
   - **승인 레벨 (RPL-317).** 승인 레벨(`careful`·`report`·`delegate`)에 따라 확인 범위가 달라진다. 정의는 `instructions/execution-policy.md` 승인 레벨. 고정 목록(실제 제품 보안·권한·인증 포함)과 아래 "보고만 하는 병합"의 Owner 확인 대상은 모든 레벨에서 적용되고, 레벨은 그 밖에 무엇을 묻는지만 바꾼다.
   - **보고만 하는 병합 (RPL-290, RPL-316, standing Owner approval).** Owner 확인 대상(아래 목록)이 아니고 아래 조건을 모두 충족하면 Owner에게 묻지 않고 병합한 뒤 결과만 보고한다. 정본: Jira RPL-290 코멘트 11107·11108, RPL-316(2026-12-07 Owner 결정: 되돌리기 어려운 것만 확인).
-    - 대상이 dev 통합 브랜치다. oh-my-ai는 dev가 없어 master가 dev 역할을 하므로 master 대상 PR도 포함한다.
+    - 대상이 저장소별 통합 브랜치다(`config/review-policy.json` 목록: oh-my-ai는 master·dev, platform-infra는 develop). oh-my-ai는 dev가 없어 master가 dev 역할을 하므로 master 대상 PR도 포함한다. 승격 이름(main 등)은 목록에 있어도 통합 브랜치가 아니다.
     - 위험 등급은 독립 Reviewer가 고정 HEAD 검수 결과에 명시한 것만 인정한다. Writer·Main의 자기 판정은 인정하지 않는다. Owner 확인 대상 해당 여부가 애매하면 Owner 확인 대상으로 본다.
     - 독립 Reviewer의 고정 HEAD 판정이 MERGE_READY이고, 같은 HEAD에서 필수 체크가 모두 성공하고 저장소 규칙을 충족한다.
-    - 병합 방식이 rebase merge다.
+    - 병합 방식이 rebase merge다. 예외: 아래 "순수 동기화(main → 통합 브랜치)" 조건을 모두 만족하는 PR만 merge commit(`merge_method=merge`)을 쓸 수 있다.
+    - 경로 허용 목록이 있는 저장소(platform-infra)는 목록 밖 파일이 하나라도 있으면 Owner 확인 대상이다. 이 판정은 `verifyReviewReceipt` 한 곳에서 하므로 훅·pr-finish·CLI가 같은 결과를 낸다.
     - 작업 브랜치 → dev 통합 브랜치(oh-my-ai는 master)를 API로 병합할 때는 `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/merge`에 `merge_method=rebase`와 `sha=<검수 고정 HEAD 전체 SHA>`를 항상 함께 넘긴다. `merge_method`를 생략하면 GitHub 기본값인 merge commit이 생긴다.
     - dev → main 승격은 `merge_method=merge`(merge commit)로 하며, 위 rebase 규칙이 아니라 Owner 확인을 받은 PR로만 진행한다.
     - 아래 Owner 확인 대상이 아니다.
@@ -97,6 +98,8 @@ This file is generated from the shared oh-my-ai instruction source.
     - PROD = 운영 트래픽·운영 데이터를 가진 DB. PROD와 같은 DB·클러스터를 공유하거나 판정이 애매하면 PROD로 본다.
     - DEV 자동 적용은 해당 저장소 CD에 사전 검사가 있을 때만 한다. 없으면 Owner 확인.
     - dev 병합은 PROD 적용 승인이 아니다.
+    - 등급(low·standard·high·gate)은 검수 깊이만 정한다. Owner 직접 병합 여부는 위 고정 목록과 실제 변경 영향으로 정하며, 등급이 높다는 사실만으로 Owner 병합 사유가 되지 않는다. 필수 독립 검수·고정 HEAD·CI·보호 규칙·권한 증거는 등급과 무관하게 그대로 요구한다.
+    - 순수 동기화(main → 통합 브랜치) PR만 merge commit(`merge_method=merge`)을 허용한다. 가드가 GitHub 사실로 같은 저장소, head가 main의 현재 끝, 충돌 없음, 가져올 커밋 있음, 경계 파일 없음을 모두 확인할 때만 연다. 독립 검수 기록 요구와 승격(dev → main)의 Owner 확인은 그대로다.
     - 필수 체크나 보호 규칙 게이트(필수 워크플로 비활성화·삭제, rules-snapshot 승인 워크플로·스크립트 등)를 없애거나 약화하는 변경은 보호 규칙 파일처럼 Owner 확인 대상이다.
     - 전달(세션 간 relay)로는 병합 승인을 만들 수 없다(RPL-296, `docs/harness/communication-spec.md` §6). senior 심각도 정의는 그대로다. 도달 가능한 안전 경계 우회는 여전히 MAJOR 이상이고 병합 전에 고친다.
 - 여러 하위 세션을 조정할 때는 (a) 위임은 이미 승인된 범위 안에서만 하고, (b) `batch-report`는 `final` 모드로 최종 종합 때 한 번만 쓴다. `start`와 필수 `checkpoint`는 `skills/adaptive-goal-closure/SKILL.md`의 병렬 결과 보고 절을 따른다. 즉시 보고 대상은 `docs/harness/batch-report-composition.md`의 즉시 보고 경계를 따르며 묶음을 기다리지 않는다.

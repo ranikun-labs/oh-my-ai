@@ -99,6 +99,10 @@ Only within an explicitly authorized F4 execution (direct or via dev-main-flow),
 - A safe isolated patch with tests may be `TECHNICAL_CANDIDATE`; it is **not** a verified remote PR fix. PR CI PASS is not Runtime E2E PASS, and a Draft PR is not Source Merge authorization.
 - Only say `DONE` when the approved Slice Acceptance Criteria have executable evidence and required Review/Owner gates. Otherwise state `PARTIAL`, `BLOCKED`, or `NOT_RUN` precisely.
 
+## Non-development objectives
+
+An approved objective that is not a development objective (research, documents, planning, operations) reads `references/general-execution-contract.md` before its first slice. That reference adds the goal contract, field-specific evidence, and the four common permission categories. It does not relax any development gate in this Skill, and it does not make Jira, Git, or development tests mandatory for non-development work.
+
 ## F1 result / checkpoint
 
 Explain first in Korean for someone not in the session: **what changed → user impact → what works → what is still blocked → next action**. Put technical evidence underneath, not before the user outcome.

@@ -14,7 +14,7 @@
 // 알려진 한계: Claude PreToolUse(Bash)에만 연결된다(Codex는 pr-finish 경로만). node·python 등 다른 인터프리터 안에서
 // 실행되는 gh는 보지 않는다. 영수증은 서명 없는 로컬 파일이다.
 import { execFileSync } from "node:child_process";
-import { OWNER_CONFIRM_BASE_MESSAGE, DEFAULT_POLICY_PATH, harnessSnapshot, isIntegrationBase, isValidRepo, loadActiveBranchPolicy, loadBranchPolicy, verifyReviewReceipt } from "./review-receipt.mjs";
+import { OWNER_CONFIRM_BASE_MESSAGE, DEFAULT_POLICY_PATH, SYNC_MERGE_METHOD, harnessSnapshot, isIntegrationBase, isValidRepo, loadActiveBranchPolicy, loadBranchPolicy, loadReviewPolicyTrusted, prMergeFacts, pureSyncVerdict, verifyReviewReceipt } from "./review-receipt.mjs";
 
 // RPL-366 R3 A: 하네스 저장소의 실제 dev SHA(API). 외부 허용 판정의 최신 확인에만 쓴다. 실패는 null(외부 거부 쪽).
 export const HARNESS_REPO = "ranikun-labs/oh-my-ai";
@@ -505,12 +505,35 @@ export function evaluateMergeReceiptGuard(hookInput, env = process.env, deps = {
       const resolveBase = deps.resolveBase ?? (() => prBaseRef(t.repo, t.pr, cwd, env));
       const base = resolveBase() ?? null;
       if (!isIntegrationBase(t.repo, base, branchPolicy)) return denyOutput(`${t.repo}#${t.pr}: ${OWNER_CONFIRM_BASE_MESSAGE}(base: ${base ?? "알 수 없음"})`);
-      // 통합 브랜치 병합은 정책의 병합 방식(기본 rebase)만 허용한다. 생략·다른 방식은 거부한다.
-      if (t.mergeMethod !== branchPolicy.mergeMethod) return denyOutput(`${t.repo}#${t.pr}: 통합 브랜치 병합은 merge_method=${branchPolicy.mergeMethod}만 허용합니다(생략·다른 방식 거부)`);
+      // 통합 브랜치 병합은 정책의 병합 방식(기본 rebase)만 일반 계약이다. merge(merge commit)는 순수 동기화로 판정된 PR 에서만 허용한다(RPL-526).
+      // 생략·그 밖의 방식은 거부한다.
+      const isSyncMerge = t.mergeMethod === SYNC_MERGE_METHOD && t.mergeMethod !== branchPolicy.mergeMethod;
+      if (t.mergeMethod !== branchPolicy.mergeMethod && !isSyncMerge) return denyOutput(`${t.repo}#${t.pr}: 통합 브랜치 병합은 merge_method=${branchPolicy.mergeMethod}만 허용합니다(생략·다른 방식 거부)`);
       // RPL-366 MAJOR-02: 변경 파일 판정 기준은 API 의 실제 base SHA다(deps.resolveBaseSha 는 테스트용 주입점).
       const baseSha = deps.resolveBaseSha ? deps.resolveBaseSha() : prBaseSha(t.repo, t.pr, cwd, env);
+      // RPL-526: PR 사실(head·base·main 끝·충돌·변경 파일)은 병합 직전 이 호출에서 다시 읽는다(HEAD/Base 변경 뒤 병합 방지).
+      const needFacts = isSyncMerge || branchPolicy.pathGuard?.repos?.[t.repo] !== undefined;
+      const facts = needFacts ? (deps.prFacts ? deps.prFacts(t) : prMergeFacts(t.repo, t.pr, cwd, env)) : null;
+      // 거부 문구는 기존 계약 문구(merge_method=<정책 방식>만 허용)를 앞에 유지하고, 동기화 판정 사유를 뒤에 붙인다.
+      const syncDeny = (reason) => denyOutput(`${t.repo}#${t.pr}: 통합 브랜치 병합은 merge_method=${branchPolicy.mergeMethod}만 허용합니다. 순수 동기화로 확인되지 않아 거부(${reason})`);
+      // RPL-526 R2(M-04): 한 번 고정한 PR 사실의 Base 이름·Base SHA·HEAD 가 요청·검수 대상과 같아야 한다.
+      if (needFacts && (facts === null || facts.baseSha !== (baseSha ?? null) || facts.baseRef !== base || facts.headSha !== t.sha)) {
+        const reason = "PR 사실을 병합 직전에 다시 확인하지 못했거나 base·HEAD 가 바뀌었습니다";
+        return isSyncMerge ? syncDeny(reason) : denyOutput(`${t.repo}#${t.pr}: ${reason}(거부)`);
+      }
+      if (isSyncMerge) {
+        let delta = null;
+        try {
+          delta = deps.delta ?? loadReviewPolicyTrusted(DEFAULT_POLICY_PATH, { trust: "base-ref", snapshot: harnessSnap ?? undefined }).delta;
+        } catch {
+          delta = null;
+        }
+        const sync = pureSyncVerdict({ repo: t.repo, sha: t.sha, base, facts, delta });
+        if (!sync.ok) return syncDeny(sync.reason);
+      }
       // RPL-366 R2: 정책은 하네스 신뢰 ref 에서 읽는다. 테스트 seam(deps.policyPath)을 줄 때만 그 파일을 쓴다.
-      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env, cwd, base, baseSha: baseSha ?? undefined, branchPolicy, policyTrust: deps.policyPath ? (deps.policyTrust ?? "file") : "base-ref", policySnapshot: harnessSnap ?? undefined, harnessDevSha: deps.policyPath ? undefined : (deps.resolveHarnessDevSha ? deps.resolveHarnessDevSha() : prHarnessDevSha(cwd, env)) ?? undefined });
+      // RPL-526 R2(M-01): 경로 허용 목록 판정은 verifyReviewReceipt 한 곳에서 한다(pr-finish·CLI 와 같은 판정).
+      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env, cwd, base, baseSha: baseSha ?? undefined, branchPolicy, prFacts: facts ? () => facts : undefined, policyTrust: deps.policyPath ? (deps.policyTrust ?? "file") : "base-ref", policySnapshot: harnessSnap ?? undefined, harnessDevSha: deps.policyPath ? undefined : (deps.resolveHarnessDevSha ? deps.resolveHarnessDevSha() : prHarnessDevSha(cwd, env)) ?? undefined });
       if (!v.ok) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}]`);
     }
     if (stats.unquotedGh > stats.analyzedGh && MERGE_TEXT_RE.test(command)) {

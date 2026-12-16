@@ -2042,6 +2042,228 @@ const mergeCalls = (f) => f.calls.filter((c) => c[1] === "-X");
   n++; console.log("ok - RPL-366 M01 후속 2: 정확한 원격 추적 ref 가 없으면 동명 태그를 쓰지 않고 fail-closed 로 거부한다");
 }
 
+// RPL-526: 순수 동기화 판정(main → 통합 브랜치, merge commit)과 저장소별 경로 허용 목록 fixture.
+// 모든 PR 사실은 주입한다(prFacts·delta·policyPath). 실제 GitHub 에는 접근하지 않는다.
+{
+  const PI_REPO = "ranikun-labs/platform-infra";
+  const PI_PR = 12;
+  const MAIN_TIP = "d".repeat(40);
+  const DEV_TIP = "e".repeat(40);
+  const repoPolicy = join(stateHome, "rpl526-review-policy.json");
+  writeFileSync(repoPolicy, readFileSync(resolve(here, "../config/review-policy.json"), "utf8"));
+  const delta = RR.loadReviewPolicy(DEFAULT_POLICY_PATH).delta;
+  const syncFacts = (o = {}) => ({
+    state: "open", baseRepo: PI_REPO, headRepo: PI_REPO, baseRef: "develop", baseSha: DEV_TIP,
+    headRef: "main", headSha: MAIN_TIP, mergeable: true, mergeableState: "clean", mainTipSha: MAIN_TIP,
+    compareStatus: "diverged", files: ["docs/guide.md"], ...o,
+  });
+  const verdict = (o) => RR.pureSyncVerdict({ repo: PI_REPO, sha: MAIN_TIP, base: "develop", facts: syncFacts(o), delta });
+
+  // (1) 순수 동기화 조건을 모두 만족하면 통과한다.
+  assert.equal(verdict().ok, true, "main 현재 끝·충돌 없음·가져올 커밋 있음·경계 밖이면 순수 동기화다");
+  n++; console.log("ok - RPL-526 (1): 순수 동기화 조건을 모두 만족하면 통과한다");
+
+  // (2) 조건 하나씩 깨지면 거부한다(포크, 다른 head, main 이 아닌 끝, 충돌, 커밋 없음, 경계 파일, 파일 목록 상한, 승격 base).
+  const cases = [
+    ["포크 기원", { baseRepo: "other/platform-infra" }],
+    ["head 가 main 이 아님", { headRef: "develop" }],
+    ["PR head 가 main 의 현재 끝이 아님", { mainTipSha: "f".repeat(40) }],
+    ["충돌 계산 전", { mergeable: null }],
+    ["충돌(dirty)", { mergeable: false, mergeableState: "dirty" }],
+    ["가져올 main 커밋 없음(identical)", { compareStatus: "identical" }],
+    ["base 가 main 보다 앞섬(behind)", { compareStatus: "behind" }],
+    ["안전 경계 파일 포함", { files: ["docs/a.md", "scripts/lib/review-receipt.mjs"] }],
+    ["파일 목록 상한 도달", { files: Array.from({ length: 3000 }, (_, i) => `docs/f${i}.md`) }],
+    ["PR 닫힘", { state: "closed" }],
+  ];
+  for (const [label, o] of cases) {
+    assert.equal(verdict(o).ok, false, `순수 동기화 거부: ${label}`);
+  }
+  assert.equal(RR.pureSyncVerdict({ repo: PI_REPO, sha: MAIN_TIP, base: "main", facts: syncFacts({ baseRef: "main" }), delta }).ok, false, "승격 대상(main)을 base 로 한 동기화는 아니다");
+  assert.equal(RR.pureSyncVerdict({ repo: PI_REPO, sha: MAIN_TIP, base: "develop", facts: null, delta }).ok, false, "PR 사실을 못 읽으면 거부");
+  n++; console.log("ok - RPL-526 (2): 포크·head·main 끝·충돌·커밋 없음·경계 파일·목록 상한·닫힌 PR 은 순수 동기화가 아니다");
+
+  // (3) 통합 브랜치 목록: platform-infra develop 허용, 미등록 저장소·브랜치 거부, UNKNOWN 완화는 dev 한정.
+  const piPolicy = RR.loadBranchPolicy(repoPolicy, { trust: "file" });
+  assert.equal(RR.isIntegrationBase(PI_REPO, "develop", piPolicy), true, "platform-infra develop 은 통합 브랜치다");
+  assert.equal(RR.isIntegrationBase(PI_REPO, "main", piPolicy), false, "platform-infra main 은 승격 대상이라 통합 브랜치가 아니다");
+  assert.equal(RR.isIntegrationBase("acme/app", "develop", piPolicy), false, "미등록 저장소의 develop 은 거부");
+  assert.equal(RR.isIntegrationBase(PI_REPO, "release/1", piPolicy), false, "미등록 브랜치는 거부");
+  assert.equal(RR.unknownEffortAllowedFor(PI_REPO, "develop", "low", piPolicy), false, "UNKNOWN 완화는 platform-infra develop 에 열리지 않는다");
+  assert.equal(RR.unknownEffortAllowedFor("ranikun-labs/oh-my-ai", "dev", "low", piPolicy), true, "dev 의 low UNKNOWN 완화는 기존대로 유지");
+  assert.deepEqual([...piPolicy.pathGuard.repos[PI_REPO].allowGlobs], ["docs/**", "README.md"]);
+  n++; console.log("ok - RPL-526 (3): 통합 브랜치 목록은 저장소별 명시 값만 따르고 UNKNOWN 완화는 dev 에만 유지된다");
+
+  // (4) 가드: merge commit 은 순수 동기화일 때만 검수 단계로 간다. 그 밖은 거부 문구가 같다.
+  const syncCmd = (sha = MAIN_TIP) => `gh api -X PUT repos/${PI_REPO}/pulls/${PI_PR}/merge -f merge_method=merge -f sha=${sha}`;
+  const rebaseCmd = (sha = MAIN_TIP) => `gh api -X PUT repos/${PI_REPO}/pulls/${PI_PR}/merge -f merge_method=rebase -f sha=${sha}`;
+  const guard = (command, o = {}) => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command }, cwd: "/tmp" }, env, {
+    policyPath: repoPolicy, policyTrust: "file", delta, resolveBase: () => o.base ?? "develop", resolveBaseSha: () => o.baseSha ?? DEV_TIP,
+    prFacts: () => (o.facts === undefined ? syncFacts(o.factsPatch) : o.facts),
+  });
+  const reasonOf = (out) => out?.hookSpecificOutput?.permissionDecisionReason ?? "";
+  const isDeny = (out) => out?.hookSpecificOutput?.permissionDecision === "deny";
+  const SYNC_FAIL = /순수 동기화로 확인되지 않아/;
+  const RECEIPT_MISSING = /검수 기록이 없습니다/;
+
+  // 순수 동기화 PR 은 merge commit 으로 판정 단계를 통과해 검수 기록 단계까지 간다(검수 우회는 없다: 기록이 없으면 여전히 거부).
+  const passSync = guard(syncCmd());
+  assert.equal(isDeny(passSync), true, "검수 기록이 없으면 순수 동기화도 거부");
+  assert.match(reasonOf(passSync), RECEIPT_MISSING, "순수 동기화는 판정 단계를 통과해 검수 기록 확인까지 가야 한다");
+  assert.doesNotMatch(reasonOf(passSync), SYNC_FAIL);
+  // 조건 위반(새 커밋 = head 가 main 끝이 아님)이면 merge commit 을 거부한다.
+  assert.match(reasonOf(guard(syncCmd(), { factsPatch: { mainTipSha: "f".repeat(40) } })), SYNC_FAIL, "main 끝이 아니면 merge commit 거부");
+  // 혼합 변경(경계 파일 포함)이면 거부한다.
+  assert.match(reasonOf(guard(syncCmd(), { factsPatch: { files: ["scripts/lib/review-receipt.mjs"] } })), SYNC_FAIL, "경계 파일이 섞이면 merge commit 거부");
+  // PR 사실을 못 읽으면 거부한다.
+  assert.match(reasonOf(guard(syncCmd(), { facts: null })), /다시 확인하지 못했거나/, "PR 사실을 못 읽으면 거부");
+  // base 가 판정 뒤 바뀌었으면 거부한다(HEAD/Base 변경 뒤 병합 방지).
+  assert.match(reasonOf(guard(syncCmd(), { baseSha: "9".repeat(40) })), /base·HEAD 가 바뀌었습니다/, "base SHA 가 바뀌면 거부");
+  // 승격(base main)은 동기화 예외가 있어도 거부한다.
+  assert.match(reasonOf(guard(syncCmd(), { base: "main" })), /Owner 확인 대상/, "main 승격은 Owner 확인 대상");
+  // 일반 rebase 경로는 그대로 검수 단계로 간다(판정 회귀 없음).
+  assert.match(reasonOf(guard(rebaseCmd(), { factsPatch: { compareStatus: "identical" } })), RECEIPT_MISSING, "rebase 일반 PR 은 동기화 판정과 무관하게 검수 기록 단계로 간다");
+  // rebase 도 아니고 merge 도 아닌 방식(생략)은 거부한다.
+  assert.equal(isDeny(guard(`gh api -X PUT repos/${PI_REPO}/pulls/${PI_PR}/merge -f sha=${MAIN_TIP}`)), true, "merge_method 생략은 거부");
+  // 미등록 저장소 develop 은 거부한다.
+  assert.match(reasonOf(guard(`gh api -X PUT repos/acme/app/pulls/3/merge -f merge_method=rebase -f sha=${MAIN_TIP}`, { facts: null })), /Owner 확인 대상/, "미등록 저장소는 거부");
+  // 경로 허용 목록 밖 파일이 있는 일반 PR 은 Owner 확인 대상으로 거부한다.
+  assert.match(reasonOf(guard(rebaseCmd(), { factsPatch: { files: ["environments/prod/iam.tf"] } })), /허용 경로 밖 파일/, "허용 경로 밖 파일은 Owner 확인 대상");
+  n++; console.log("ok - RPL-526 (4): 가드는 순수 동기화만 merge commit 으로 판정 단계에 보내고, 승격·경로 밖·HEAD/Base 변경·미등록 저장소는 거부한다");
+
+  // (5) 기존 oh-my-ai 계약은 그대로다: merge commit 은 여전히 거부(동기화 판정 대상 아님), 경로 목록 없음.
+  assert.equal(isDeny(evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command: `gh api -X PUT repos/${REPO}/pulls/${PR}/merge -f merge_method=merge -f sha=${SHA}` }, cwd: "/tmp" }, env, { resolveBase: () => "master", prFacts: () => null })), true, "oh-my-ai merge commit 은 거부");
+  n++; console.log("ok - RPL-526 (5): oh-my-ai 의 기존 병합 계약(merge commit 거부)은 바뀌지 않는다");
+}
+
+// RPL-526 후속(R2): MAJOR 4건(M-01~M-04)과 양성 검증(m-02). 02a645e 에서는 이 함수들이 없거나 다르게 동작해 FAIL 해야 한다.
+{
+  const PI_REPO = "ranikun-labs/platform-infra";
+  const PI_PR = 12;
+  const MAIN_TIP = "d".repeat(40);
+  const DEV_TIP = "e".repeat(40);
+  const DOCS_SHA = "7".repeat(40);
+  const repoPolicy = join(stateHome, "rpl526r2-review-policy.json");
+  writeFileSync(repoPolicy, readFileSync(resolve(here, "../config/review-policy.json"), "utf8"));
+  const noGuardPolicy = join(stateHome, "rpl526r2-no-guard-policy.json");
+  writeFileSync(noGuardPolicy, JSON.stringify({ version: 2, integration_branches: { default: ["dev"], repos: { [PI_REPO]: ["develop"] } } }));
+  const delta = RR.loadReviewPolicy(DEFAULT_POLICY_PATH).delta;
+  const piPolicy = RR.loadBranchPolicy(repoPolicy, { trust: "file" });
+  // 같은 PR 상세 응답(한 번 조회)에서 만든 사실. 파일 목록 텍스트는 "이름\t이전이름" 줄 형식이다.
+  const mkFacts = ({ headRef = "main", headSha = MAIN_TIP, files = ["docs/guide.md"], mergeable = true, mergeableState = "clean", compareStatus = "diverged", baseRef = "develop", state = "open", baseRepo = PI_REPO, headRepo = PI_REPO, mainTip = MAIN_TIP, afterHeadSha = null } = {}) => {
+    const d = { state, changed_files: files.length, mergeable, mergeable_state: mergeableState, base: { ref: baseRef, sha: DEV_TIP, repo: { full_name: baseRepo } }, head: { ref: headRef, sha: headSha, repo: { full_name: headRepo } } };
+    const after = afterHeadSha ? { ...d, head: { ...d.head, sha: afterHeadSha } } : d;
+    return RR.buildPrMergeFacts({ repo: PI_REPO, pr: PI_PR, detailBefore: d, detailAfter: after, mainTipSha: mainTip, compareStatus, filesText: files.map((f) => `${f}\t`).join("\n") });
+  };
+  const syncOk = (facts) => RR.pureSyncVerdict({ repo: PI_REPO, sha: MAIN_TIP, base: "develop", facts, delta });
+
+  // (M-02) 파일 목록: 이름 수 대조, rename 이전 경로 포함, 빈 목록 거부.
+  assert.deepEqual(RR.parsePrFileRecords("docs/a.md\t\nscripts/new.mjs\tscripts/old.mjs\n", 2), ["docs/a.md", "scripts/new.mjs", "scripts/old.mjs"], "rename 은 이전 경로까지 검사 목록에 든다");
+  assert.equal(RR.parsePrFileRecords("docs/a.md\t\n", 2), null, "받은 개수가 PR changed_files 와 다르면 목록 무결성 실패(null)");
+  assert.equal(RR.parsePrFileRecords("", 0), null, "빈 목록은 확인 불가로 거부(null)");
+  assert.equal(RR.parsePrFileRecords("\t\n", 1), null, "빈 파일 이름은 거부");
+  // pureSyncVerdict 는 빈 파일 목록을 통과시키면 안 된다.
+  const emptyFiles = mkFacts({ files: ["docs/guide.md"] });
+  emptyFiles.files = [];
+  assert.equal(syncOk(emptyFiles).ok, false, "빈 변경 파일 목록은 순수 동기화가 아니다");
+  n++; console.log("ok - RPL-526 R2 (M-02): 파일 목록은 개수 대조·rename 이전 경로·빈 목록을 모두 검사한다");
+
+  // (M-03) 기존 Owner 확인 경로(PROTECTED_PATHS·경계·신뢰 루트)는 동기화 예외에서도 거부한다.
+  for (const f of ["scripts/test-git-rules-contract.mjs", "scripts/fixtures/git-rules-section.snapshot.md", "hooks/session-start.mjs", "config/review-policy.json"]) {
+    assert.equal(syncOk(mkFacts({ files: ["docs/a.md", f] })).ok, false, `동기화 예외에서 Owner 확인 경로 거부: ${f}`);
+  }
+  assert.equal(syncOk(mkFacts({ files: ["docs/a.md"] })).ok, true, "docs 만 바뀐 동기화는 통과");
+  n++; console.log("ok - RPL-526 R2 (M-03): 순수 동기화도 기존 Owner 확인 경로(보호 규칙 파일·신뢰 루트)를 거부한다");
+
+  // (M-04) 같은 PR 상세 응답 하나에서 Base 이름·Base SHA·HEAD를 고정한다. 마지막 재조회에서 HEAD 가 바뀌면 사실을 버린다.
+  assert.equal(mkFacts({ afterHeadSha: "6".repeat(40) }), null, "병합 직전 재조회에서 HEAD 가 바뀌면 사실을 만들지 않는다(null)");
+  assert.equal(mkFacts().headSha, MAIN_TIP, "사실의 HEAD 는 PR 상세 응답 값이다");
+  assert.equal(mkFacts().baseSha, DEV_TIP, "사실의 Base SHA 는 같은 PR 상세 응답 값이다");
+  n++; console.log("ok - RPL-526 R2 (M-04): PR 사실은 한 번의 상세 응답에 고정되고 병합 직전 재조회가 다르면 버린다");
+
+  // (M-01) 경로 허용 목록은 저장소 정책이 있어야 하고, 목록 밖 파일은 Owner 확인 대상이다. 공통 판정 한 곳(verify)이 훅·pr-finish·CLI 에 같이 쓰인다.
+  assert.equal(typeof RR.pathGuardProblem, "function", "경로 판정 함수가 공통 모듈에 있어야 한다");
+  assert.notEqual(RR.pathGuardProblem(PI_REPO, ["environments/prod/iam.tf"], piPolicy), null, "IAM 경로는 Owner 확인 대상");
+  assert.equal(RR.pathGuardProblem(PI_REPO, ["docs/a.md"], piPolicy), null, "docs 는 허용");
+  assert.equal(RR.isIntegrationBase(PI_REPO, "develop", RR.loadBranchPolicy(noGuardPolicy, { trust: "file" })), false, "경로 정책이 없는 develop 등록은 fail-closed 로 통합 브랜치가 아니다");
+  const iamFacts = mkFacts({ files: ["environments/prod/iam.tf"], headRef: "feat-iam", headSha: DOCS_SHA });
+  const iamVerify = RR.verifyReviewReceipt({ repo: PI_REPO, pr: PI_PR, sha: DOCS_SHA, env, root: ROOT, base: "develop", baseSha: DEV_TIP, policyPath: repoPolicy, policyTrust: "file", branchPolicy: piPolicy, prFacts: () => iamFacts });
+  assert.equal(iamVerify.ok, false, "IAM 경로 PR 은 검수 기록이 있어도 거부");
+  assert.match(iamVerify.message, /허용 경로 밖 파일/, "거부 사유는 허용 경로 밖 파일");
+  const noFactsVerify = RR.verifyReviewReceipt({ repo: PI_REPO, pr: PI_PR, sha: DOCS_SHA, env, root: ROOT, base: "develop", baseSha: DEV_TIP, policyPath: repoPolicy, policyTrust: "file", branchPolicy: piPolicy });
+  assert.equal(noFactsVerify.ok, false, "경로 정책 저장소에서 PR 사실을 못 얻으면 fail-closed(pr-finish 와 CLI 의 기본 호출 포함)");
+  n++; console.log("ok - RPL-526 R2 (M-01): 공통 검수 판정이 경로 허용 목록을 강제하고, 사실을 못 얻으면 거부한다");
+
+  // (m-02) 양성 경로: 유효한 검수 기록 + docs 만 바뀐 develop PR 은 실제 허용 판정까지 간다.
+  clearReceipts();
+  writeReviewReceipt(good({ repo: PI_REPO, pr: PI_PR, head_sha: DOCS_SHA, grade: "low", reviewer_model: "claude-opus-4", reviewer_effort: "medium" }), { root: ROOT });
+  const docsFacts = mkFacts({ files: ["docs/a.md"], headRef: "feat-docs", headSha: DOCS_SHA });
+  const docsVerify = RR.verifyReviewReceipt({ repo: PI_REPO, pr: PI_PR, sha: DOCS_SHA, env, root: ROOT, base: "develop", baseSha: DEV_TIP, policyPath: repoPolicy, policyTrust: "file", branchPolicy: piPolicy, prFacts: () => docsFacts });
+  assert.equal(docsVerify.ok, true, `docs 만 바뀐 develop PR 은 유효 검수 기록으로 허용된다(거부 사유: ${docsVerify.message ?? ""})`);
+  n++; console.log("ok - RPL-526 R2 (m-02): 유효한 검수 기록과 허용 경로만 있으면 develop 대상 병합이 허용 판정에 도달한다");
+  clearReceipts();
+}
+
+// RPL-526 R3(#482 M-04·m-02): 항목별 개별 관측. check 로 감싸 한 번 실행에서 각 항목이 ok/FAIL 을 따로 남기고, 끝에서 실패를 던진다.
+{
+  const PI_REPO = "ranikun-labs/platform-infra";
+  const PI_PR = 12;
+  const MAIN_TIP = "d".repeat(40);
+  const DEV_TIP = "e".repeat(40);
+  const DOCS_SHA = "7".repeat(40);
+  const repoPolicy = join(stateHome, "rpl526r3-review-policy.json");
+  writeFileSync(repoPolicy, readFileSync(resolve(here, "../config/review-policy.json"), "utf8"));
+  const delta = RR.loadReviewPolicy(DEFAULT_POLICY_PATH).delta;
+  const piPolicy = RR.loadBranchPolicy(repoPolicy, { trust: "file" });
+  const failures = [];
+  const check = (name, fn) => {
+    try {
+      fn();
+      console.log(`ok - ${name}`);
+    } catch (e) {
+      failures.push(name);
+      console.log(`FAIL - ${name}: ${String(e.message).split("\n")[0]}`);
+    }
+  };
+  const docsDetail = (o = {}) => ({
+    state: "open", changed_files: 1, mergeable: true, mergeable_state: "clean",
+    base: { ref: "develop", sha: DEV_TIP, repo: { full_name: PI_REPO } },
+    head: { ref: "feat-docs", sha: DOCS_SHA, repo: { full_name: PI_REPO } }, ...o,
+  });
+  const docsFacts = (o = {}) => RR.buildPrMergeFacts({ detailBefore: docsDetail(o), detailAfter: docsDetail(o), mainTipSha: MAIN_TIP, compareStatus: "ahead", filesText: "docs/a.md\t\n" });
+  const verifyWith = (baseSha, facts) => RR.verifyReviewReceipt({ repo: PI_REPO, pr: PI_PR, sha: DOCS_SHA, env, root: ROOT, base: "develop", baseSha, policyPath: repoPolicy, policyTrust: "file", branchPolicy: piPolicy, prFacts: () => facts });
+
+  check("M-04: 공통 판정은 호출자 Base SHA 와 PR 사실의 Base SHA 가 다르면 거부한다(반례: A vs B)", () => {
+    const r = verifyWith("1".repeat(40), docsFacts());
+    assert.equal(r.ok, false, "Base SHA 불일치는 거부");
+    assert.match(r.message, /Base SHA/, "거부 사유는 Base SHA 불일치");
+  });
+  check("M-04: 같은 Base SHA 면 Base 대조는 통과하고 다음 단계(검수 기록)로 간다", () => {
+    const r = verifyWith(DEV_TIP, docsFacts());
+    assert.equal(r.ok, false, "검수 기록이 없으므로 거부");
+    assert.match(r.message, /검수 기록이 없습니다/, "Base 가 같으면 검수 기록 단계까지 간다");
+  });
+  check("M-04: 파일 조회 전후 mergeable 이 바뀌면 PR 사실을 버린다(반례)", () => {
+    const r = RR.buildPrMergeFacts({ detailBefore: docsDetail(), detailAfter: docsDetail({ mergeable: false, mergeable_state: "dirty" }), mainTipSha: MAIN_TIP, compareStatus: "ahead", filesText: "docs/a.md\t\n" });
+    assert.equal(r, null, "조회 전후 mergeable 변경은 사실로 쓰지 않는다");
+  });
+  check("M-04: 파일 조회 전후 changed_files 가 바뀌면 PR 사실을 버린다(반례)", () => {
+    const r = RR.buildPrMergeFacts({ detailBefore: docsDetail(), detailAfter: docsDetail({ changed_files: 2 }), mainTipSha: MAIN_TIP, compareStatus: "ahead", filesText: "docs/a.md\t\n" });
+    assert.equal(r, null, "조회 전후 changed_files 변경은 사실로 쓰지 않는다");
+  });
+  check("m-02: 순수 동기화 판정 + 유효 검수 기록 + merge 방식이 가드에서 허용된다", () => {
+    writeReviewReceipt(good({ repo: PI_REPO, pr: PI_PR, head_sha: MAIN_TIP, grade: "low", reviewer_model: "claude-opus-4", reviewer_effort: "medium" }), { root: ROOT });
+    const syncDet = { state: "open", changed_files: 1, mergeable: true, mergeable_state: "clean", base: { ref: "develop", sha: DEV_TIP, repo: { full_name: PI_REPO } }, head: { ref: "main", sha: MAIN_TIP, repo: { full_name: PI_REPO } } };
+    const facts = RR.buildPrMergeFacts({ detailBefore: syncDet, detailAfter: syncDet, mainTipSha: MAIN_TIP, compareStatus: "diverged", filesText: "docs/guide.md\t\n" });
+    const out = evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command: `gh api -X PUT repos/${PI_REPO}/pulls/${PI_PR}/merge -f merge_method=merge -f sha=${MAIN_TIP}` }, cwd: "/tmp" }, env, { policyPath: repoPolicy, policyTrust: "file", delta, resolveBase: () => "develop", resolveBaseSha: () => DEV_TIP, prFacts: () => facts });
+    assert.equal(out, null, `순수 동기화 양성 경로는 거부하지 않는다(거부 사유: ${out?.hookSpecificOutput?.permissionDecisionReason ?? ""})`);
+    clearReceipts();
+  });
+
+  if (failures.length > 0) throw new Error(`RPL-526 R3 실패 ${failures.length}건: ${failures.join(" | ")}`);
+  n++; console.log("ok - RPL-526 R3: 항목별 개별 관측 블록 완료");
+}
+
 rmSync(stateHome, { recursive: true, force: true });
 assert.equal(existsSync(stateHome), false);
 console.log(`test-review-receipt: ok (${n} tests)`);

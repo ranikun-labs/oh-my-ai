@@ -300,11 +300,15 @@ async function main() {
     }
     if (opts.cmd === "eligibility") {
       console.log(runEligibility(opts).lines.join("\n"));
+      // RPL-526 m-03: 검토 전 확인 결과도 병합 허가가 아니다.
+      console.log("이 결과는 검수 기록 유효성 확인 예상일 뿐, 병합 허가가 아닙니다.");
       process.exit(0);
     }
     const r = runVerify(opts);
     if (r.ok) {
       console.log(`검수 기록 확인 통과: PR #${opts.pr} HEAD ${opts.sha.slice(0, 12)}`);
+      // RPL-526 m-03: 이 결과는 검수 기록 유효성 확인일 뿐 병합 허가가 아니다(병합 조건은 병합 가드가 판정한다).
+      console.log("이 결과는 검수 기록 유효성 확인일 뿐, 병합 허가가 아닙니다.");
       // RPL-511: 강도 미확인 허용(ADVISORY)이면 경고를 한 번만 출력한다.
       if (r.warning) console.log(r.warning);
       process.exit(0);
