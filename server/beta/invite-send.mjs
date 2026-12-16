@@ -15,7 +15,8 @@
 //
 // 범위 밖: 이메일 일치만으로 기존 계정과 자동 결합하지 않는다. 이 모듈은 계정을 건드리지 않는다.
 import {
-  APPLICATION_STATUS, RETENTION_SECONDS, TTL_ATTRIBUTE, applicationPk, createTable, nowSeconds, normalizeEmail, sendRecordPk, sha256Hex, tokenLookupPk,
+  APPLICATION_STATUS, RETENTION_SECONDS, TTL_ATTRIBUTE, applicationPk, createTable, isRetentionExpired, nowSeconds, normalizeEmail, retentionCondition,
+  sendRecordPk, sha256Hex, tokenLookupPk,
 } from "./common.mjs";
 import { INVITE_TTL_SECONDS, hashInviteToken, issueInviteToken } from "./invite-token.mjs";
 
@@ -28,6 +29,8 @@ export const SEND_STATUS = Object.freeze({
 
 // 옛 신청의 작업이 현재 신청과 맞지 않을 때 돌려준다(R7 MAJOR-01). 발송·기록 쓰기는 하지 않는다.
 export const STALE_APPLICATION = "stale_application";
+// 승인 신청의 90일 보관 상한(RPL-464 m01)을 넘었다. 발송 기록도 토큰도 쓰지 않는다.
+export const RETENTION_EXPIRED = "retention_expired";
 
 /** sender가 발송되지 않았음을 확실히 알 때 던진다. 이 경우에만 send_failed로 기록한다. */
 export class SendRejectedError extends Error {
@@ -92,6 +95,7 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
     const appId = app.applicationId;
     const recordPk = sendRecordPk(appId);
     const ts = now();
+    if (isRetentionExpired(app, ts)) return { status: RETENTION_EXPIRED };
     const item = {
       pk: recordPk,
       applicationPk: appPk,
@@ -106,6 +110,8 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
     // 신청 확인은 ConditionCheck가 아니라 같은 키의 조건부 Update다. 운영자 역할은 ConditionCheckItem이 거부되므로(#88 IAM) ConditionCheck를 쓰지 않는다.
     // Update는 발송 선점 시각 하나만 SET한다. 상태나 계약 필드는 바꾸지 않는다.
     // 세대 번호는 쓰지 않는다. 옛 작업은 신청이 바뀌었거나 삭제됐으면 여기서 막힌다(기록을 만들지 않는다).
+    // 보관 상한도 쓰기 조건에 든다(RPL-464 m01). 쓰기 시각은 쓰기 직전에 읽는다.
+    const retention = retentionCondition(now());
     const claim = await table.transactWrite([
       { Put: { TableName: tableName, Item: item, ConditionExpression: "attribute_not_exists(#pk)", ExpressionAttributeNames: { "#pk": "pk" } } },
       {
@@ -113,9 +119,9 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
           TableName: tableName,
           Key: { pk: appPk },
           UpdateExpression: "SET #sendClaimedAt = :ts",
-          ConditionExpression: "#applicationId = :aid AND #status = :approved",
-          ExpressionAttributeNames: { "#applicationId": "applicationId", "#status": "status", "#sendClaimedAt": "sendClaimedAt" },
-          ExpressionAttributeValues: { ":aid": appId, ":approved": APPLICATION_STATUS.APPROVED, ":ts": ts },
+          ConditionExpression: `#applicationId = :aid AND #status = :approved AND ${retention.condition}`,
+          ExpressionAttributeNames: { "#applicationId": "applicationId", "#status": "status", "#sendClaimedAt": "sendClaimedAt", ...retention.names },
+          ExpressionAttributeValues: { ":aid": appId, ":approved": APPLICATION_STATUS.APPROVED, ":ts": ts, ...retention.values },
         },
       },
     ]);
@@ -124,6 +130,7 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
       if (!current || current.applicationId !== appId || current.status !== APPLICATION_STATUS.APPROVED) {
         return { status: STALE_APPLICATION };
       }
+      if (isRetentionExpired(current, now())) return { status: RETENTION_EXPIRED };
       // 신청은 그대로인데 선점이 막혔다: 이 신청의 기록이 이미 있다. 상태가 무엇이든 다시 보내지 않는다.
       const existing = await table.get(recordPk);
       if (!existing) throw new Error("발송 선점 상태를 확인할 수 없다");
@@ -200,7 +207,7 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
     // 승인 전 대기 상한이라 여기에 쓰지 않는다. 승인 뒤에도 pendingExpiresAt은 남으므로 이를 쓰면 정상 재발송이 막힌다.
     // 상한이 지났거나 결정 시각이 없으면 재발송하지 않는다(보수적 거부). 기록은 바꾸지 않는다.
     // 새 토큰 유효기간(ttlSeconds, 72시간)은 별개이며 이 검사와 무관하다.
-    if (typeof app.decidedAt !== "number" || at >= app.decidedAt + RETENTION_SECONDS) return { status: "resend_rejected", reason: "expired" };
+    if (isRetentionExpired(app, at)) return { status: "resend_rejected", reason: "expired" };
     if (app.consumedAt !== undefined) return { status: "resend_rejected", reason: "consumed" };
     const record = await table.get(recordPk);
     if (!record) return { status: "resend_rejected", reason: "no_send_record" };
@@ -209,6 +216,11 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
     const { token, tokenHash } = issueInviteToken(tokenOptions);
     const expiresAt = at + ttlSeconds;
     const nextGen = (app.inviteGen ?? 0) + 1;
+    // 보관 상한은 쓰기 조건에도 든다(RPL-464 m01). 사전 검사(at) 뒤 쓰기 직전 시각으로 다시 판정한다.
+    const retention = retentionCondition(now());
+    const swapCondition = app.currentTokenHash === undefined
+      ? "#status = :approved AND #applicationId = :aid AND attribute_not_exists(#consumedAt) AND attribute_not_exists(#currentTokenHash)"
+      : "#status = :approved AND #applicationId = :aid AND attribute_not_exists(#consumedAt) AND #currentTokenHash = :old";
     const claim = await table.transactWrite([
       // 새 토큰 조회 항목. 이미 있으면(충돌) 트랜잭션 전체가 취소된다.
       { Put: { TableName: tableName, Item: { pk: tokenLookupPk(tokenHash), applicationPk: appPk, createdAt: at, ttl: expiresAt }, ConditionExpression: "attribute_not_exists(#pk)", ExpressionAttributeNames: { "#pk": "pk" } } },
@@ -218,16 +230,16 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
           TableName: tableName,
           Key: { pk: appPk },
           UpdateExpression: "SET #currentTokenHash = :h, #tokenExpiresAt = :exp, #inviteGen = :gen, #issuedAt = :ts, #updatedAt = :ts",
-          ConditionExpression: app.currentTokenHash === undefined
-            ? "#status = :approved AND #applicationId = :aid AND attribute_not_exists(#consumedAt) AND attribute_not_exists(#currentTokenHash)"
-            : "#status = :approved AND #applicationId = :aid AND attribute_not_exists(#consumedAt) AND #currentTokenHash = :old",
+          ConditionExpression: `${swapCondition} AND ${retention.condition}`,
           ExpressionAttributeNames: {
             "#status": "status", "#applicationId": "applicationId", "#consumedAt": "consumedAt", "#currentTokenHash": "currentTokenHash",
             "#tokenExpiresAt": "tokenExpiresAt", "#inviteGen": "inviteGen", "#issuedAt": "issuedAt", "#updatedAt": "updatedAt",
+            ...retention.names,
           },
           ExpressionAttributeValues: {
             ":approved": APPLICATION_STATUS.APPROVED, ":aid": appId, ":h": tokenHash, ":exp": expiresAt, ":gen": nextGen, ":ts": at,
             ...(app.currentTokenHash === undefined ? {} : { ":old": app.currentTokenHash }),
+            ...retention.values,
           },
         },
       },
@@ -247,6 +259,8 @@ export function createInviteSender({ client, commands, tableName, inviteStore, s
       // 어느 조건이 어긋났는지 다시 읽어 구분한다. 발송은 하지 않는다.
       const current = await table.get(appPk);
       if (!current || current.applicationId !== appId) return { status: STALE_APPLICATION };
+      // 상한 초과는 소비 여부보다 먼저 보고한다(상한 거부가 소비 상태를 드러내지 않게 한다).
+      if (isRetentionExpired(current, now())) return { status: "resend_rejected", reason: "expired" };
       if (current.consumedAt !== undefined) return { status: "resend_rejected", reason: "consumed" };
       const now2 = await table.get(recordPk);
       if (!now2) return { status: "resend_rejected", reason: "no_send_record" };
