@@ -89,7 +89,8 @@ describe("harness_route 절차 연결 (추천은 실제 제공 절차만)", () =
 
   test("후보는 최대 3개이고, 모든 후보는 harness_procedure enum 6개 중 하나이며 callable이다", () => {
     // RPL-113: 고위험 F4 절차는 후보에서 빠지므로(묵시 실행 금지), 일치 3개 절차를 쓴다.
-    const out = run("개발 결과 보고를 하고 설계를 검토하고 한국어로 쉽게 정리해 줘");
+    // m-01: 보고 의도의 '개발'만으로는 착수 절차가 안 붙으므로, 강한 개발 키워드(PR 검수)를 넣어 3개를 만든다.
+    const out = run("PR 검수하고 개발 결과 보고를 하고 한국어로 쉽게 번역해 줘");
     assert.ok(out.candidates.length <= route.MAX_CANDIDATES);
     assert.equal(out.candidates.length, 3, "여러 절차가 일치하는데 3개로 자르지 않았다");
     for (const c of out.candidates) {
@@ -148,6 +149,23 @@ describe("자연어 4문장 → 절차 연결 fixture", () => {
     const out = route.runHarnessRoute({ request: "이 기능 개발하지 마 내가 준 내용만 요약해" });
     assert.equal(out.candidates.some(c => c.procedure === "dev_main_flow"), false);
     assert.match(out.note ?? "", /후보에서 뺐다/);
+  });
+  // RPL-113 M-01 (고정 HEAD 01753d7에서 FAIL, 수정 후 PASS): 명시 금지 Skill은 task_type 점수로도 후보가 되지 않는다.
+  test("'/dev-main-flow 쓰지 말고 화면만 검수해줘'는 task_type=development여도 dev_main_flow 후보가 아니다", () => {
+    const out = route.runHarnessRoute({ request: "/dev-main-flow 쓰지 말고 화면만 검수해줘", task_type: "development" });
+    assert.equal(out.candidates.some(c => c.procedure === "dev_main_flow"), false, "금지한 절차가 task_type 점수로 다시 후보가 됐다");
+    assert.match(out.note ?? "", /후보에서 뺐다/);
+  });
+  // RPL-113 m-01: 보고 요청의 '개발 결과'가 개발 착수 절차를 첫 후보로 올리지 않는다.
+  test("'개발 결과 보고해줘'의 첫 후보는 dev_main_flow가 아니라 f1_report다", () => {
+    const out = route.runHarnessRoute({ request: "개발 결과 보고해줘" });
+    assert.equal(out.candidates[0]?.procedure, "f1_report");
+    assert.equal(out.candidates.some(c => c.procedure === "dev_main_flow"), false);
+  });
+  // RPL-113 m-02: 스킬 이름만 언급한 메타 질문에는 task_type이 있어도 절차를 추천하지 않는다.
+  test("'design 스킬이 뭐야?'에 task_type을 줘도 업무 절차를 추천하지 않는다", () => {
+    const out = route.runHarnessRoute({ request: "design 스킬이 뭐야?", task_type: "dev-main-flow" });
+    assert.deepEqual(out.candidates, []);
   });
   test("'/design 이 화면 검수해줘'는 dev_main_flow로 연결되지 않는다 (화면 검수 오연결 회귀)", () => {
     assert.equal(route.runHarnessRoute({ request: "/design 이 화면 검수해줘" }).candidates.some(c => c.procedure === "dev_main_flow"), false);
