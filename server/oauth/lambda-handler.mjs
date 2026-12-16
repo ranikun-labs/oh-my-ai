@@ -61,20 +61,23 @@ export function createOAuthLambdaEntry({ env, loadDeps, assemble = lazyAssemble,
     // 필수 설정이 빠지면 의존성을 만들지 않는다(AWS·서버 모듈 로드 없음). 형식 오류는 조립 모듈이 503으로 닫는다.
     if (!hasRequiredEnv(env ?? {})) return null;
     const deps = await loadDeps();
-    const { handler } = await assemble(env, deps);
-    return handler;
+    const { handler, service } = await assemble(env, deps);
+    // service가 없으면 실패 결과다(설정 오류의 503·403 등). 실패 결과는 캐시하지 않아 다음 요청이 다시 조립한다(D472-R9-m01).
+    return { handler, cache: service !== null && service !== undefined };
   };
   return async function handler(event, context) {
     clock?.beginInvocation(); // 요청마다 시계 기준점을 잡는다
     if (assembled === null) {
       if (inflight === null) {
         inflight = build().then(
-          (h) => { assembled = h; inflight = null; return h; },
+          (r) => { inflight = null; return r; },
           () => { inflight = null; return null; }, // 조립 실패: 503으로 닫고 다음 요청이 다시 시도한다
         );
       }
-      const h = await inflight;
-      if (h === null) return unavailable();
+      const r = await inflight;
+      if (r === null) return unavailable();
+      if (r.cache) assembled = r.handler;
+      return r.handler(event, context);
     }
     return assembled(event, context);
   };

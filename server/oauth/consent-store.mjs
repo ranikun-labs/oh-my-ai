@@ -117,9 +117,11 @@ export const DEFAULT_SCOPE = "mcp:read";
  */
 // 조건(원자적, 발급 직전 판정): 기록이 있고, consentedAt이 재사용 상한(8시간) 안이며, 해제 마커가 동의보다 이르다.
 // 조건을 통과하지 못하면 grant를 만들지 않는다. 해제 뒤에 들어온 발급이 목록에서 빠지는 일을 막는다.
-export function createGrantBacklink({ client, commands, tableName, now = () => Math.floor(Date.now() / 1000) }) {
+export function createGrantBacklink({ client, commands, tableName, now = () => Math.floor(Date.now() / 1000), syncState }) {
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   if (typeof tableName !== "string" || tableName === "") throw new Error("동의 테이블 이름이 없다");
+  // R9-M02: 실제 Grant 쓰기도 시계 판독을 거친다. 판독기가 없으면 만들지 않는다(fail-closed, 쓰기 경로를 조용히 열지 않는다).
+  if (typeof syncState !== "function") throw new Error("백링크에는 시계 판독기(syncState)가 필요하다");
   return async function grantBacklink({ accountId, clientId, grantId, expected, extraItems = [] }) {
     if (typeof grantId !== "string" || grantId === "") throw new Error("grantId가 없다");
     const pk = consentKey(accountId, clientId); // 값이 없으면 던진다
@@ -133,6 +135,10 @@ export function createGrantBacklink({ client, commands, tableName, now = () => M
     if (typeof expected.transactionId !== "string" || expected.transactionId === "" || typeof expected.version !== "string" || expected.version === "") {
       throw new Error("백링크에는 인가 트랜잭션 식별자와 고정된 동의 버전이 필요하다");
     }
+    // 전송 직전 시계 판독. 던지거나 synced가 아니면 아무것도 쓰지 않는다(백링크·Grant·code 모두 거부, R9-M02).
+    let clockState;
+    try { clockState = syncState(); } catch { clockState = undefined; }
+    if (clockState !== "synced") throw new Error("시계 판독이 synced가 아니어서 grant를 연결할 수 없다");
     const at = now();
     try {
       await client.send(new commands.TransactWriteCommand({

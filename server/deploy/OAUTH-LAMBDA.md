@@ -20,7 +20,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 - 핸들러는 필수 환경변수(`OAUTH_*` 8개)가 모두 있으면 콜드 스타트에 한 번 `assembleOAuthLambda`로 서비스를 조립하고, 요청을 그 결과로 넘긴다. 하나라도 없거나 조립이 실패하면 `503 OAuthUnavailable`을 돌려주며, 값이나 오류 내용은 응답·로그에 남기지 않는다.
 - 조립 실패는 캐시하지 않으므로 다음 요청이 다시 조립을 시도한다.
-- 운영 의존성 중 Parameter Store 읽기(`@aws-sdk/client-ssm`)는 아직 패키지에 없다. 이 의존성이 없으면 조립이 실패해 모든 요청이 503으로 닫힌다. 시계 동기화 상태도 아직 판독하지 않아 `unknown`으로 고정되어 있으며, 이 값에서는 동의·발급 쓰기가 거부된다.
+- Parameter Store 읽기는 `@aws-sdk/client-ssm`(3.1188.0 고정)으로 연결되어 있다(`lambda-handler.mjs`의 `defaultLoadGetParameter`). 시계 판독은 `clock-sync.mjs`가 맡는다. 역행, 요청 내 불연속, 보조 Date 헤더 차이(10초 초과)가 보이면 `unknown`으로 잠기고, 이 값에서는 동의·발급·해제 쓰기가 거부된다. `synced`는 감지되지 않았다는 뜻이며 절대 시각 증명이 아니다. 요청 사이 벽시계 전진은 감지하지 않는다(Owner 결정 2026-12-16).
 - 따라서 이번 배포만으로 OAuth 기능이 동작하지는 않는다. 배포 경로·역할·패키지와 핸들러 연결이 준비되었다는 뜻이다. IAM 적용과 플래그 활성화는 별도 단계다. 이 문서의 IAM 초안(§3)과 env 목록(§5)은 그때 다시 맞춘다.
 
 ## 2. 근거 표 (file:line)
@@ -47,7 +47,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | E16 | 인가 코드·세션·인터랙션 모델 (oidc-provider 내부) | `server/oauth/provider-config.mjs:115` (`ctx.oidc.session.loginTs`), 어댑터 팩토리 `dynamo-adapter.mjs:90-101` | 예 (모델 목록은 provider 기동 뒤 확인) | **UNKNOWN**: `Session#`·`Interaction#` 호출 여부는 실행 로그로만 확인 가능 |
 | E17 | uid·userCode 인덱스 질의 | `dynamo-adapter.mjs:477-480` (`findByUid`, `uid-index`), `:482-485` (`findByUserCode`, `userCode-index`), 질의 `:488-495` | **조건부** | 인터랙션 재개 경로에서만 호출된다고 보인다. 호출처 확정은 UNKNOWN |
 | E18 | 예약 drain (폐기 재시도 재처리) | `server/oauth/scheduled-drain.mjs:120-124` (Query `revoke-retry-index`), `:88` (`runRevokeRetryScheduled`), `dynamo-adapter.mjs:613-716` (`drainRevokeRetries`, `RevokeRetry#` Get·Update·Delete) | **아님** (미연결) | `scheduled-drain.mjs:15`: 배포 연결은 "CICD 세션 몫, NOT_RUN". `lambda-handler.mjs`는 이 모듈을 import하지 않는다. 연결하면 §3-E 추가 필요 |
-| E19 | 서명 키 (Parameter Store) | `server/oauth/keys.mjs:21-28`, `:52` (`getParameter` 호출), `server/oauth/handler.mjs:25` | 조립 후 (**아직 기본 구현 없음**) | `getParameter`는 주입이다. 저장소에 기본 구현이 없다. SSM 권한은 연결 PR에서 추가 (§3-F) |
+| E19 | 서명 키 (Parameter Store) | `server/oauth/keys.mjs:21-28`, `:52` (`getParameter` 호출), `server/oauth/handler.mjs:25` | 조립 후 (SSM 기본 구현 연결됨) | `getParameter`는 주입이며, 운영 기본값은 `lambda-handler.mjs`의 `defaultLoadGetParameter`(`@aws-sdk/client-ssm`)다. SSM 읽기 권한은 IAM 적용 때 §3-F에 추가해야 한다 |
 | E20 | 함수 자체 로그 | AWS Lambda 기본 실행 로그 (코드에 명시 호출 없음) | 예 | 로그 그룹 `/aws/lambda/<이름>`에 `CreateLogStream`·`PutLogEvents` 필요 |
 | E21 | 저장소 테이블 이름 (`oauth-state`) | `server/deploy/README.md:153` (`oauth-state`의 sparse GSI `revoke-retry-index`) | — | 테이블 이름 자체는 환경변수로 받는다 |
 

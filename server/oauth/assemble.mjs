@@ -152,7 +152,8 @@ export async function assembleOAuthLambda(env, deps) {
     });
     const consentStore = createConsentStore({ client, commands, tableName: cfg.consentTable, now, syncState: deps.syncState, familyComplete });
     // Grant 발급 백링크: 동의 기록의 grantIds에 grantId를 조건부로 추가한다. 실패하면 발급을 막는다(fail-closed).
-    const grantBacklink = createGrantBacklink({ client, commands, tableName: cfg.consentTable, now });
+    // R9-M02: 같은 시계 판독기를 쓴다. 판독이 synced가 아니면 백링크·Grant 쓰기를 하지 않는다.
+    const grantBacklink = createGrantBacklink({ client, commands, tableName: cfg.consentTable, now, syncState: deps.syncState });
     // Grant 쓰기 뒤 해제 마커 봉인 확인(발급과 해제 경쟁 봉쇄, 계약 (h)·S3). 읽기 실패는 발급을 막는다.
     const grantSeal = createGrantSeal({ client, commands, tableName: cfg.consentTable });
     const clients = [{
