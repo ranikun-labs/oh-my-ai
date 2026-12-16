@@ -61,6 +61,8 @@ export function normalizeClientMetadata(meta) {
 //   - Claude 콜백: 정확히 일치해야 한다.
 //   - 루프백: http, 호스트 127.0.0.1·localhost·[::1], 포트는 무시(oidc-provider native 규칙), 경로·쿼리는 등록 값과 같아야 한다.
 export const CLAUDE_CALLBACK_URI = "https://claude.ai/api/mcp/auth_callback";
+// ChatGPT Custom MCP 고정 콜백(Owner 2026-12-16 승인, V0.1). 정확히 일치만 허용한다. 접두사·와일드카드·쿼리 허용 금지.
+export const CHATGPT_CALLBACK_URI = "https://chatgpt.com/connector_platform_oauth_redirect";
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 export function isLoopbackRedirectUri(uri) {
@@ -72,7 +74,7 @@ export function isLoopbackRedirectUri(uri) {
 }
 
 export function isAllowedRedirectUri(uri) {
-  return uri === CLAUDE_CALLBACK_URI || isLoopbackRedirectUri(uri);
+  return uri === CLAUDE_CALLBACK_URI || uri === CHATGPT_CALLBACK_URI || isLoopbackRedirectUri(uri);
 }
 const DAY = 24 * 60 * 60;
 
