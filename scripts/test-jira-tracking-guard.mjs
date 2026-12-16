@@ -1548,6 +1548,13 @@ rpl392Check("read-only status after cd from an external cwd stays allowed in clo
   const d = cloudPushIn(dir, `cd ${dir} && git status`);
   assert.equal(denied(d), false, JSON.stringify(d));
 });
+// RPL-392 review round 10 (R7-02, R10 review MAJOR): a push whose target cannot be resolved is refused in a cloud session from an external
+// cwd. A tilde in -C is unresolved, so the target is unverified and does not take the environment-change path; the cwd's opt-in scope must not exempt it.
+rpl392Check("unresolved push target from an external cwd is refused in cloud (R10 review, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/no-ticket", { origin: ACME_URL });
+  const d = cloudPushIn(dir, "git -C ~/rpl392-none push origin feat/no-ticket");
+  assert.equal(denied(d), true, JSON.stringify(d));
+});
 for (const dir of rpl392Dirs) rmSync(dir, { recursive: true, force: true });
 if (rpl392Failures.length) {
   throw new Error(`RPL-392 scope cases:\n  ${rpl392Failures.join("\n  ")}`);
