@@ -110,20 +110,20 @@ Digest and durable machine-verifiable evidence handoff remain out of scope.
 
 ## Work-item hierarchy direction (implementation pending)
 
-The requested work-item structure and current Jira limitation are documented in
+The work-item hierarchy follows Portfolio Work Management Governance v1.4 §3.8
+(effective 2026-12-14): Epic is layer 1 (a large goal), Story and Feature are
+both layer 0 (a verifiable outcome and a system capability), and Sub-task is
+layer -1 (an execution step added only when needed). Story and Feature are the
+same layer, so neither is the Parent of the other; a relation between them uses
+a `Relates` or `Blocks` link. Source:
+[Portfolio Work Management Governance §3.8](https://github.com/ranikun-labs/harness-foundation-docs/blob/main/docs/governance/portfolio-work-management-governance.md).
+The product-side design and its remaining runtime gap are in
 [FX Jira Work-item Hierarchy](../architecture/jira-work-item-hierarchy.md).
-The target is an Epic with an optional Story grouping and independently
-trackable Features; a Feature may sit directly under the Epic when a Story
-adds no useful grouping. This clarification does not change the existing
-explicit Jira-write approval or make ticket creation automatic.
 
-The RPL Issue Type metadata reports Story and Feature at the same default
-hierarchy level, but this does not establish the Project's Work Type Scheme
-parent order. Atlassian documents scheme ordering as a way to define parent
-relationships between work types. RPL's assigned scheme and exact order have
-not been inspected, so Story-to-Feature support is currently UNKNOWN. The
-design document records this verification gap; Jira configuration and Runtime
-implementation remain separate work.
+This clarification does not change the explicit Jira-write approval or make
+ticket creation automatic. The earlier Story-to-Feature UNKNOWN status (from a
+2026-11-13 metadata read) is superseded by v1.4 §3.8. Jira configuration and
+Runtime implementation remain separate work.
 
 ## Common Ticket Contract
 
