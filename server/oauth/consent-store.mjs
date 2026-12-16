@@ -423,10 +423,11 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
         await client.send(new commands.UpdateCommand({
           TableName: tableName,
           Key: { pk },
-          UpdateExpression: "SET #st = :st, #ttl = :ttl",
+          // expiresAt은 논리 만료(조건식에서 검사)다. ttl은 물리 삭제를 돕는 보조 장치일 뿐이다(R5-M02).
+          UpdateExpression: "SET #st = :st, #ttl = :ttl, #ex = :ex",
           ConditionExpression: "attribute_not_exists(#pk)",
-          ExpressionAttributeNames: { "#pk": "pk", "#st": "startedAt", "#ttl": "ttl" },
-          ExpressionAttributeValues: { ":st": startedAt, ":ttl": startedAt + expiresIn },
+          ExpressionAttributeNames: { "#pk": "pk", "#st": "startedAt", "#ttl": "ttl", "#ex": "expiresAt" },
+          ExpressionAttributeValues: { ":st": startedAt, ":ttl": startedAt + expiresIn, ":ex": startedAt + expiresIn },
         }));
       } catch (err) {
         if (err?.name === "ConditionalCheckFailedException") return { recorded: false };
@@ -439,7 +440,39 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
     async getAuthorizationTransaction(transactionId) {
       const item = await readItem(authTxKey(transactionId));
       if (!item || !isNumber(item.startedAt)) return undefined;
-      return { startedAt: item.startedAt, closedAt: isNumber(item.closedAt) ? item.closedAt : undefined };
+      // expiresAt이 없는 옛 기록은 0으로 본다(만료 취급, fail-closed).
+      const bound = typeof item.boundRef === "string" && isNumber(item.boundAt) ? { consentRef: item.boundRef, consentedAt: item.boundAt } : undefined;
+      return {
+        startedAt: item.startedAt,
+        expiresAt: isNumber(item.expiresAt) ? item.expiresAt : 0,
+        closedAt: isNumber(item.closedAt) ? item.closedAt : undefined,
+        issuedAt: isNumber(item.issuedAt) ? item.issuedAt : undefined,
+        bound,
+      };
+    },
+
+    /**
+     * 트랜잭션의 동의 식별값(consentRef + consentedAt)을 한 번 고정한다(R5-M01). 이미 고정돼 있으면 바꾸지 않는다.
+     * 인가 시작 시점에는 계정을 모르므로, 계정이 확정되는 첫 판정에서 고정한다. 조건: 열려 있고 만료 전이고 아직 고정 전.
+     * @returns {Promise<{pinned: boolean}>}
+     */
+    async pinAuthorizationBinding({ transactionId, consentRef, consentedAt, at }) {
+      if (typeof consentRef !== "string" || consentRef === "") throw new Error("고정할 동의 식별값이 없다");
+      if (!isNumber(consentedAt) || !isNumber(at)) throw new Error("고정 시각은 숫자여야 한다");
+      try {
+        await client.send(new commands.UpdateCommand({
+          TableName: tableName,
+          Key: { pk: authTxKey(transactionId) },
+          UpdateExpression: "SET #br = :r, #ba = :a",
+          ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#cl) AND attribute_not_exists(#is) AND attribute_not_exists(#br) AND #ex > :at",
+          ExpressionAttributeNames: { "#pk": "pk", "#cl": "closedAt", "#is": "issuedAt", "#br": "boundRef", "#ba": "boundAt", "#ex": "expiresAt" },
+          ExpressionAttributeValues: { ":r": consentRef, ":a": consentedAt, ":at": at },
+        }));
+      } catch (err) {
+        if (err?.name === "ConditionalCheckFailedException") return { pinned: false };
+        throw new StorageUnavailableError(err);
+      }
+      return { pinned: true };
     },
 
     /**
@@ -455,8 +488,9 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
           Key: { pk: authTxKey(transactionId) },
           UpdateExpression: "SET #cl = :at",
           // 발급이 먼저 확정됐으면(issuedAt) 닫지 못한다(F110-M01: 발급과 종료는 배타적이다).
-          ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#cl) AND attribute_not_exists(#is)",
-          ExpressionAttributeNames: { "#pk": "pk", "#cl": "closedAt", "#is": "issuedAt" },
+          // 만료됐거나 발급됐으면 닫지 못한다(R5-M02, F110-M01).
+          ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#cl) AND attribute_not_exists(#is) AND #ex > :at",
+          ExpressionAttributeNames: { "#pk": "pk", "#cl": "closedAt", "#is": "issuedAt", "#ex": "expiresAt" },
           ExpressionAttributeValues: { ":at": at },
         }));
       } catch (err) {
@@ -471,16 +505,18 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
      * 닫히지 않았고 아직 발급되지 않은 트랜잭션에서만 성공한다. 닫기와 같은 항목의 조건이라 둘 중 하나만 이긴다.
      * @returns {Promise<{issued: boolean}>}
      */
-    async claimAuthorizationIssue({ transactionId, at }) {
+    async claimAuthorizationIssue({ transactionId, at, bound }) {
       if (!isNumber(at)) throw new Error("발급 시각은 숫자여야 한다");
+      if (!bound || typeof bound.consentRef !== "string" || !isNumber(bound.consentedAt)) throw new Error("발급에는 고정된 동의 식별값이 필요하다");
       try {
+        // 고정된 식별값(consentRef·consentedAt)과 만료 전·열림·미발급을 이 한 번의 조건부 쓰기에서 확인한다(R5-M01, R5-M02).
         await client.send(new commands.UpdateCommand({
           TableName: tableName,
           Key: { pk: authTxKey(transactionId) },
           UpdateExpression: "SET #is = :at",
-          ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#cl) AND attribute_not_exists(#is)",
-          ExpressionAttributeNames: { "#pk": "pk", "#cl": "closedAt", "#is": "issuedAt" },
-          ExpressionAttributeValues: { ":at": at },
+          ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#cl) AND attribute_not_exists(#is) AND #br = :r AND #ba = :a AND #ex > :at",
+          ExpressionAttributeNames: { "#pk": "pk", "#cl": "closedAt", "#is": "issuedAt", "#br": "boundRef", "#ba": "boundAt", "#ex": "expiresAt" },
+          ExpressionAttributeValues: { ":at": at, ":r": bound.consentRef, ":a": bound.consentedAt },
         }));
       } catch (err) {
         if (err?.name === "ConditionalCheckFailedException") return { issued: false };

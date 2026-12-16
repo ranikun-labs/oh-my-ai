@@ -78,11 +78,16 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     // 2) 계정 상태, 3) 동의 기록, 4) 트랜잭션. 하나라도 아니면 grant 없이 끝낸다.
     //    트랜잭션: 시작 기록이 있어야 하고(없으면 만료·미설정 → fail-closed), 아직 닫히지 않았어야 하며,
     //    동의는 이 트랜잭션이 시작되기 전에 기록된 것이어야 한다(consentedAt < 시작). 재동의 뒤 같은 트랜잭션은 열리지 않는다(D1·D7).
-    const closed = tx?.closedAt !== undefined;
-    const boundOk = tx !== undefined && !closed && record !== undefined && record !== null && isNumber(record.consentedAt) && record.consentedAt < tx.startedAt;
     const accountOk = judgeAccount(status, { at }).ok === true;
-    const consentOk = accountOk && boundOk && isValidConsent(record, status, { now: at, accountId, clientId, resource, scope, forReuse: true });
-    if (!consentOk) {
+    const recordOk = record !== undefined && record !== null && isNumber(record.consentedAt) && typeof record.consentRef === "string";
+    // 논리 만료(expiresAt)·닫힘·발급 여부를 함께 본다(R5-M02). TTL 삭제와 무관하게 만료된 트랜잭션은 열리지 않는다.
+    const txOpen = tx !== undefined && tx.closedAt === undefined && tx.issuedAt === undefined && tx.expiresAt > at;
+    // 고정된 식별값이 있으면 기록이 정확히 그 값이어야 한다(R5-M01). 첫 판정에서는 기록이 이 트랜잭션 시작 전의 것이어야 한다.
+    const identityOk = recordOk && (tx?.bound !== undefined
+      ? record.consentRef === tx.bound.consentRef && record.consentedAt === tx.bound.consentedAt
+      : record.consentedAt < tx?.startedAt);
+    const consentOk = accountOk && txOpen && identityOk && isValidConsent(record, status, { now: at, accountId, clientId, resource, scope, forReuse: true });
+    const deny = async () => {
       // 발급 불가 상태를 원자적으로 닫는다(D7). 이미 닫혔으면(동시 요청 또는 재접근) 재동의 안내 없이 access_denied로 끝낸다.
       const { closed: justClosed } = await consentStore.closeAuthorizationTransaction({ transactionId, at }).catch((err) => {
         if (err instanceof StorageUnavailableError) return { closed: null };
@@ -99,13 +104,29 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
         req, res, { error: "access_denied", error_description: "동의를 다시 받아야 한다" }, { mergeWithLastSubmission: false },
       ));
       return { statusCode: r.statusCode, headers: r.headers, cookies: r.cookies, body: "" };
-    }
+    };
+    if (!consentOk) return deny();
 
-    // 5) 발급 권한을 조건부로 확정한다(F110-M01). 읽은 뒤 따로 쓰지 않는다. 닫힘과 발급은 같은 항목의 조건으로 배타적이다.
-    //    이미 닫혔거나 발급됐으면 grant를 만들지 않고 재동의 303 없이 access_denied로 끝낸다.
+    // 5a) 첫 판정이면 동의 식별값을 트랜잭션에 고정한다(조건부 쓰기). 이미 고정됐으면 그 값과 같은지 다시 본다(R5-M01).
+    //     고정값이 다르거나 트랜잭션이 그 사이 닫히거나 발급·만료됐으면 발급하지 않고 닫는다.
+    let pinned = tx;
+    try {
+      if (tx.bound === undefined) {
+        await consentStore.pinAuthorizationBinding({ transactionId, consentRef: record.consentRef, consentedAt: record.consentedAt, at });
+        pinned = await consentStore.getAuthorizationTransaction(transactionId);
+      }
+    } catch (err) {
+      if (err instanceof StorageUnavailableError) return UNAVAILABLE();
+      throw err;
+    }
+    const sameBinding = pinned?.bound !== undefined && pinned.bound.consentRef === record.consentRef && pinned.bound.consentedAt === record.consentedAt;
+    if (!sameBinding || pinned.closedAt !== undefined || pinned.issuedAt !== undefined || !(pinned.expiresAt > at)) return deny();
+
+    // 5b) 발급 권한을 조건부로 확정한다(F110-M01). 고정된 식별값·만료 전·열림·미발급을 한 번의 조건부 쓰기에서 확인한다.
+    //     이미 닫혔거나 발급됐으면 grant를 만들지 않고 재동의 303 없이 access_denied로 끝낸다.
     let claimed;
     try {
-      claimed = await consentStore.claimAuthorizationIssue({ transactionId, at });
+      claimed = await consentStore.claimAuthorizationIssue({ transactionId, at, bound: pinned.bound });
     } catch (err) {
       if (err instanceof StorageUnavailableError) return UNAVAILABLE();
       throw err;
@@ -130,9 +151,8 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
       if (missing.missingResourceScopes) {
         for (const [indicator, list] of Object.entries(missing.missingResourceScopes)) grant.addResourceScope(indicator, list.join(" "));
       }
-      // 위에서 확인한 기록의 값(= 지금 기록과 같다). 백링크 조건이 이 값과 기록이 같을 때만 연결한다.
-      const bound = { consentRef: record.consentRef, consentedAt: record.consentedAt };
-      const grantId = await grantConsentScope.run(bound, () => grant.save());
+      // 트랜잭션에 고정된 값으로 백링크 조건을 건다. 기록이 그 뒤 바뀌었으면 grant 쓰기 조건이 실패한다(R5-M01).
+      const grantId = await grantConsentScope.run(pinned.bound, () => grant.save());
       const r = await invokeNode((req, res) => provider.interactionFinished(
         req, res, { consent: { grantId } }, { mergeWithLastSubmission: false },
       ));
