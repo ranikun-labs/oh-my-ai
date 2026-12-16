@@ -81,7 +81,10 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     const accountOk = judgeAccount(status, { at }).ok === true;
     const consentOk = accountOk && boundOk && isValidConsent(record, status, { now: at, accountId, clientId, resource, scope, forReuse: true });
     if (!consentOk) {
-      if (reconsentUrl) return { statusCode: 303, headers: { location: reconsentUrl, "cache-control": "no-store" }, cookies: [], body: "" };
+      // 이 요청이 시작된 뒤에 기록된 동의(재동의 결과)는 이 요청의 세대가 아니다. 재동의 경로로 또 보내지 않고 끝낸다(R1: 무한 303 방지).
+      // 재동의 뒤 Identity가 같은 uid로 돌아와도 같은 판정이 반복되지 않는다. 새 인가 요청만 새 세대로 묶는다.
+      const recordedAfterRequest = record !== undefined && record !== null && isNumber(record.consentedAt) && isNumber(startedAt) && record.consentedAt >= startedAt;
+      if (reconsentUrl && !recordedAfterRequest) return { statusCode: 303, headers: { location: reconsentUrl, "cache-control": "no-store" }, cookies: [], body: "" };
       const r = await invokeNode((req, res) => provider.interactionFinished(
         req, res, { error: "access_denied", error_description: "동의를 다시 받아야 한다" }, { mergeWithLastSubmission: false },
       ));

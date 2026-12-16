@@ -7,7 +7,7 @@ import crypto from "node:crypto";
 import { describe, test } from "node:test";
 import { assembleOAuthLambda, OAUTH_ENV_NAMES, OAUTH_OPTIONAL_ENV_NAMES } from "../oauth/assemble.mjs";
 import { createLoginBridgeConsumer, LOGIN_BRIDGE_PURPOSE } from "../oauth/identity-bridge.mjs";
-import { sha256Hex } from "../oauth/dynamo-adapter.mjs";
+import { pkFor, sha256Hex } from "../oauth/dynamo-adapter.mjs";
 import { bindingHash, storedBindSecretHash } from "../oauth/bind.mjs";
 import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
@@ -345,5 +345,68 @@ describe("O472-M01 · 로그인 재개 직전 동의 변경은 이전 요청의 
     assert.ok(resumed.location.startsWith(`${BASE}/`), "재개는 동의 단계로 간다");
     const { code } = await finishConsent(c, uidOf(resumed.location));
     assert.equal(code, null, "요청 시작 뒤에 기록된 B로는 이전 요청의 code가 나오면 안 된다");
+  });
+});
+
+// R1: 재동의 뒤 Identity가 같은 uid로 돌아와도 303이 반복되지 않는다. 새 인가 요청은 새 세대로 묶여 code를 받는다.
+describe("R1 · 재동의 뒤 같은 상호작용으로 돌아와도 재동의 303이 무한 반복되지 않는다", () => {
+  test("재동의 → 같은 uid 복귀: 두 번째는 재동의 경로가 아니라 access_denied로 끝나고, 새 인가 요청은 code를 받는다", async () => {
+    const { ddb, handler, consentStore } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-r1");
+    const first = await c.call("GET", `${BASE}/${uid}`);
+    assert.equal(first.status, 303);
+    assert.equal(first.location, RECONSENT, "동의 기록이 없으면 재동의 경로로 보낸다");
+    // Identity가 재동의를 기록하고 같은 uid로 돌아온다. 기록은 요청 시작 뒤(같은 초 포함)다.
+    await recordIdentityConsent(consentStore, { consentedAt: now() });
+    const back = await c.call("GET", `${BASE}/${uid}`);
+    assert.notEqual(back.location, RECONSENT, "재동의 경로로 또 보내지 않는다(무한 303 방지)");
+    // 끝내는 길: 동의 단계 → 재개 → 클라이언트 콜백(access_denied). 재개까지 따라간다.
+    const ended = await c.call("GET", pathOf(back.location));
+    assert.equal(new URL(ended.location).searchParams.get("error"), "access_denied", "이 요청은 끝난다");
+    // 새 인가 요청은 새 시작 시각으로 묶여 재동의 뒤 기록을 쓴다(1초 뒤 시작해 같은 초 경계를 피한다).
+    await new Promise((r) => setTimeout(r, 1100));
+    const NONCE_R1 = "test-only-login-nonce-r1-0123456789abcdef";
+    seedHandoff(ddb, NONCE_R1);
+    const c2 = client(handler);
+    const uid2 = await reachConsent(c2, "s-r1-b", RESOURCE, NONCE_R1);
+    const { code } = await finishConsent(c2, uid2);
+    assert.ok(code, "새 인가 요청은 재동의 기록으로 code를 받는다");
+  });
+});
+
+// R2: 해제(폐기)된 grant의 refresh token과 code는 다시 살아나지 않는다.
+describe("R2 · 폐기된 grant의 refresh token은 다시 쓸 수 없다", () => {
+  test("code 교환으로 얻은 refresh token은 grant 폐기 뒤 invalid_grant로 거부된다", async () => {
+    const { ddb, handler, consentStore } = await setup();
+    await recordIdentityConsent(consentStore, { consentedAt: now() - 60, consentRef: "ref-r2" });
+    const c = client(handler);
+    const state = "s-r2-".padEnd(44, "x");
+    const uid = await reachConsent(c, state);
+    const { code } = await finishConsent(c, uid);
+    assert.ok(code, "동의 뒤 code가 나온다");
+    const form = { "content-type": "application/x-www-form-urlencoded" };
+    const issued = await c.call("POST", "/token", {
+      headers: form,
+      body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: CLAUDE_CALLBACK_URI, client_id: CLIENT_ID, code_verifier: `v-${state}`, resource: RESOURCE }).toString(),
+    });
+    assert.equal(issued.status, 200, "code를 토큰으로 바꾼다");
+    assert.ok(issued.body.refresh_token, "refresh token이 나온다");
+    // 연결 해제의 폐기와 같은 표식(revoked)을 grant에 확정한다.
+    const gid = [...(await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID })).grantIds][0];
+    const grant = ddb.rawGet(TABLE, { pk: pkFor("Grant", gid) });
+    ddb.rawPut(TABLE, { ...grant, revoked: true });
+    const refreshed = await c.call("POST", "/token", {
+      headers: form,
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: issued.body.refresh_token, client_id: CLIENT_ID, resource: RESOURCE }).toString(),
+    });
+    assert.notEqual(refreshed.status, 200, "폐기된 grant의 refresh token으로 새 토큰을 받으면 안 된다");
+    assert.equal(refreshed.body.error, "invalid_grant");
+    // 같은 code를 다시 쓰는 것도 막힌다.
+    const reused = await c.call("POST", "/token", {
+      headers: form,
+      body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: CLAUDE_CALLBACK_URI, client_id: CLIENT_ID, code_verifier: `v-${state}`, resource: RESOURCE }).toString(),
+    });
+    assert.notEqual(reused.status, 200, "code 재사용은 토큰을 주지 않는다");
   });
 });
