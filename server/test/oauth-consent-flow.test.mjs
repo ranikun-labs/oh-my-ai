@@ -611,3 +611,50 @@ describe("설계 검수 · 테스트 3 다른 계정 변형 (실제 provider)", 
     assert.equal((await consentStore.get({ accountId: ACC2, clientId: CLIENT_ID })).grantIds?.size, 1, "계정 2의 기록에만 Grant가 붙는다");
   });
 });
+
+// N01 · RC-2(a) 첫 303 건너뜀 없음, F110-M01 발급과 종료는 조건부 쓰기로 배타적이다.
+describe("N01 · 첫 판정 303은 건너뛰지 않고, 발급과 종료는 배타적이다 (실제 provider)", () => {
+  test("첫 판정 303 (기록은 있으나 resource가 다름): 첫 요청은 재동의 303을 받고, 두 번째는 재동의 303이 아니다", async () => {
+    const { handler, consentStore } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
+    await recordIdentityConsent(consentStore, { resource: OTHER_RESOURCE, consentedAt: now() - 60 });
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-n01-stale");
+    const first = await c.call("GET", `${BASE}/${uid}`);
+    assert.equal(first.location, RECONSENT, "첫 판정은 건너뛰지 않고 재동의 303을 보낸다");
+    const second = await c.call("GET", `${BASE}/${uid}`);
+    assert.notEqual(second.location, RECONSENT, "두 번째는 재동의 303이 아니다");
+  });
+
+  test("첫 판정 303 (시작 뒤에 기록된 더 새 동의만 있음): 첫 요청도 재동의 303을 1회 받는다", async () => {
+    const { handler, consentStore } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-n01-newer");
+    // 시작 뒤에 쓰인 기록은 이 요청에 묶인 동의가 아니므로 첫 판정은 재동의다.
+    await recordIdentityConsent(consentStore, { consentedAt: now() });
+    const first = await c.call("GET", `${BASE}/${uid}`);
+    assert.equal(first.location, RECONSENT, "더 새 기록이 있어도 첫 판정은 303을 보낸다");
+  });
+
+  test("경합(저장소): 닫기와 발급 확정은 같은 트랜잭션에서 정확히 하나만 이긴다", async () => {
+    const { consentStore } = await setup();
+    for (let i = 0; i < 20; i += 1) {
+      const transactionId = `race-n01-tx-${String(i).padStart(4, "0")}`;
+      await consentStore.markAuthorizationStart({ transactionId, startedAt: now(), expiresIn: HOUR });
+      const [closed, issued] = await Promise.all([
+        consentStore.closeAuthorizationTransaction({ transactionId, at: now() }),
+        consentStore.claimAuthorizationIssue({ transactionId, at: now() }),
+      ]);
+      assert.equal(Number(closed.closed) + Number(issued.issued), 1, `시도 ${i}: 둘 중 정확히 하나만 이겨야 한다`);
+    }
+  });
+
+  test("순서: 발급이 먼저 확정되면 이후 닫기는 실패하고, 닫힌 뒤의 발급은 실패한다", async () => {
+    const { consentStore } = await setup();
+    await consentStore.markAuthorizationStart({ transactionId: "race-n01-order-a", startedAt: now(), expiresIn: HOUR });
+    assert.equal((await consentStore.claimAuthorizationIssue({ transactionId: "race-n01-order-a", at: now() })).issued, true);
+    assert.equal((await consentStore.closeAuthorizationTransaction({ transactionId: "race-n01-order-a", at: now() })).closed, false, "발급된 뒤에는 닫을 수 없다");
+    await consentStore.markAuthorizationStart({ transactionId: "race-n01-order-b", startedAt: now(), expiresIn: HOUR });
+    assert.equal((await consentStore.closeAuthorizationTransaction({ transactionId: "race-n01-order-b", at: now() })).closed, true);
+    assert.equal((await consentStore.claimAuthorizationIssue({ transactionId: "race-n01-order-b", at: now() })).issued, false, "닫힌 뒤에는 발급할 수 없다");
+  });
+});
