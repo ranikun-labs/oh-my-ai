@@ -288,9 +288,15 @@ describe("O472-DM01 · ExpressionAttributeNames·Values의 모든 키는 식에�
     assert.deepEqual(violations, [], "DynamoDB 규칙 위반이 없어야 한다(disconnect 분기)");
     // 상호작용 묶기와 백링크(같은 규칙을 함께 검사한다)
     await store.record({ accountId: "a4", clientId: "c4", resource: "r", consentedAt: D - 60, consentRef: "ref-4" });
-    await store.markAuthorizationStart({ transactionId: "dm01-tx-0001", clientId: "c4", startedAt: D, expiresIn: HOUR });
+    // 백링크 전제(R7 MAJOR-02): 인가 트랜잭션을 시작·고정·예약하는 저장소 API를 거친다. 같은 규칙 검사를 이 경로에도 건다.
+    const txId = "dm01-tx-0001";
+    const rec4 = await store.get({ accountId: "a4", clientId: "c4" });
+    await store.markAuthorizationStart({ transactionId: txId, clientId: "c4", startedAt: D, expiresIn: HOUR });
+    const { epochAtStart } = await store.getAuthorizationTransaction(txId);
+    await store.pinAuthorizationBinding({ transactionId: txId, accountId: "a4", clientId: "c4", consentRef: "ref-4", consentedAt: D - 60, version: rec4.consentVersion, epochAtStart });
+    await store.claimAuthorizationIssue({ transactionId: txId, accountId: "a4", clientId: "c4", bound: { consentRef: "ref-4", consentedAt: D - 60, version: rec4.consentVersion } });
     await createGrantBacklink({ client, commands, tableName: TB, now: () => D })({
-      accountId: "a4", clientId: "c4", grantId: "g-dm01", expected: { consentRef: "ref-4", consentedAt: D - 60 },
+      accountId: "a4", clientId: "c4", grantId: "g-dm01", expected: { consentRef: "ref-4", consentedAt: D - 60, version: rec4.consentVersion, transactionId: txId },
     });
     assert.deepEqual(violations, [], "DynamoDB 규칙 위반이 없어야 한다(묶기·백링크 포함)");
   });

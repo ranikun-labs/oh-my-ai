@@ -59,10 +59,25 @@ async function form(handler, path, fields) {
 
 // 발급 코드 준비: Grant 저장은 검증한 동의 결합값(consentRef·consentedAt) 범위 안에서만 한다(O472-M01).
 // 기록이 없으면 결합값을 일부러 맞지 않게 넣어 백링크가 거부되게 한다(동의 없는 발급은 막혀야 한다).
+// 인가 트랜잭션(RPL-448 R7 MAJOR-02): 시작 → 동의 고정 → 발급 예약을 저장소 API로 거친 뒤에만 백링크가 통과한다.
+// 동의 기록이 없으면 고정이 실패하므로 예약 값은 맞지 않는 값으로 두고, 백링크는 fail-closed로 거부된다.
+// 기록이 있으면 시작 → 고정 → 발급 예약을 저장소 API로 거쳐 결합값을 돌려준다(백링크 전제, R7 MAJOR-02).
+async function bindAuthTx(consentStore, rec) {
+  const transactionId = `tx-asm-${crypto.randomUUID()}`;
+  await consentStore.markAuthorizationStart({ transactionId, clientId: CLIENT_ID, startedAt: NOW(), expiresIn: 600 });
+  const { epochAtStart } = await consentStore.getAuthorizationTransaction(transactionId);
+  const pinned = await consentStore.pinAuthorizationBinding({ transactionId, accountId: ACCOUNT, clientId: CLIENT_ID, consentRef: rec.consentRef, consentedAt: rec.consentedAt, version: rec.consentVersion, epochAtStart });
+  if (pinned.pinned !== true) throw new Error(`테스트 준비 실패: 동의 고정 ${pinned.reason}`);
+  const claimed = await consentStore.claimAuthorizationIssue({ transactionId, accountId: ACCOUNT, clientId: CLIENT_ID, bound: { consentRef: rec.consentRef, consentedAt: rec.consentedAt, version: rec.consentVersion } });
+  if (claimed.issued !== true) throw new Error(`테스트 준비 실패: 발급 예약 ${claimed.reason}`);
+  return { consentRef: rec.consentRef, consentedAt: rec.consentedAt, version: rec.consentVersion, transactionId };
+}
+
 async function mintCode(service, consentStore = null) {
   const { provider } = service;
   const rec = consentStore ? await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID }) : undefined;
-  const bound = rec ? { consentRef: rec.consentRef, consentedAt: rec.consentedAt } : { consentRef: "no-record", consentedAt: 0 };
+  // 기록이 없으면 결합값을 맞지 않게 두어 백링크가 거부되게 한다(동의 없는 발급은 막혀야 한다).
+  const bound = rec ? await bindAuthTx(consentStore, rec) : { consentRef: "no-record", consentedAt: 0, version: "no-record", transactionId: `tx-asm-${crypto.randomUUID()}` };
   const grant = new provider.Grant({ clientId: CLIENT_ID, accountId: ACCOUNT });
   grant.addResourceScope(RESOURCE, "mcp:read");
   const grantId = await grantConsentScope.run(bound, () => grant.save());
@@ -193,7 +208,7 @@ describe("정상 설정: 발급 → 갱신 → 폐기 통합 흐름 (모의 저�
       getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW,
     });
     // 변경: grant 발급은 동의 기록의 grantIds 백링크가 먼저 성공해야 한다. 동의 기록이 없으면 grant가 만들어지지 않아 코드도 토큰도 나오지 않는다(fail-closed).
-    await assert.rejects(mintCode(service), /동의 기록이 없어 grant를 연결할 수 없다/);
+    await assert.rejects(mintCode(service), /동의 기록 또는 인가 트랜잭션이 유효하지 않아 grant를 연결할 수 없다/); // R7 M02: 기록 없음도 조건 실패로 거부한다
     assert.equal(JSON.stringify(ddb.dump()).includes("Grant#"), false, "동의 없이 grant 항목이 만들어지지 않는다");
   });
 });
@@ -696,7 +711,7 @@ describe("라운드 12 · oidc-provider 재사용 실행 확인: 같은 grantId 
     const { service, consentStore } = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW });
     const at = NOW();
     await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: at, consentRef: "reuse-1" });
-    const bound = { consentRef: "reuse-1", consentedAt: at };
+    const bound = await bindAuthTx(consentStore, await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID }));
     const first = new service.provider.Grant({ clientId: CLIENT_ID, accountId: ACCOUNT });
     first.addResourceScope(RESOURCE, "mcp:read");
     const grantId = await grantConsentScope.run(bound, () => first.save());

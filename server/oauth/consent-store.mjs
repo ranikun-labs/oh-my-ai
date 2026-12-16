@@ -1,13 +1,13 @@
 // 동의 기록 (RPL-448 Lane C, 계약 §10.2·§3.10·§17.2.c, Owner 확정 2026-12-11). 모듈만 만든다. provider·Lambda에는 아직 연결하지 않는다.
 //
 // - 키: Consent#<accountId>#<clientId> (pk). 계정과 클라이언트마다 기록이 하나다.
-// - 쓰기는 UpdateItem뿐이다. 조건식 안에서 판정과 기록이 원자적으로 끝난다. Put·Delete는 없다(Owner 결정).
+// - 쓰기는 UpdateItem 또는 그것을 묶은 TransactWrite뿐이다. 조건식 안에서 판정과 기록이 원자적으로 끝난다. Put·Delete는 없다(Owner 결정).
 // - 시계: consentedAt은 Core 시계, disconnectedAt은 OAuth(Lambda) 시계로 찍힌다.
 //   해제 마커 = 해제 시각 + O-2(시계 오차 여유 10초). 판정은 저장된 마커를 그대로 쓰고 다시 더하지 않는다.
 // - record(새 명시 동의): 신선도(f3) 먼저 확인: consentedAt > now − 70초(OAuth 시계). 거부되면 쓰지 않고 {written:false, reason:"stale"}.
 //   (f2) 조건식: consentedAt이 기존 값보다 새 값이고, 해제 마커보다 엄격히 새 값일 때만 쓴다. 같은 UpdateItem에서 ttl을 쓴다.
 // - disconnect(연결 해제): disconnectedAt = 해제 시각 + O-2(단조 증가). ttl = max(기존 ttl, 해제 + 80초 + W_max), 기록이 없으면 tombstone ttl = 해제 + 8h+90d+10s(Owner 2026-12-14).
-//   DynamoDB에는 max가 없어 세 분기(h1 마커만 / h2 마커와 ttl 하한 / h3 tombstone) 중 하나를 UpdateItem 1회로 쓴다. h1부터 시도하고 조건 실패 때 ALL_OLD로 다음 분기를 고른다(안전한 재시도 상한 3회, 경합 시 unsettled로 실패).
+//   DynamoDB에는 max가 없어 세 분기(h1 마커만 / h2 마커와 ttl 하한 / h3 tombstone) 중 하나를 쓴다(에폭 증가와 한 TransactWrite, R7 MAJOR-01). 분기는 쓰기 전에 읽은 기존 항목의 ttl로 고르고, 조건 실패 때는 다시 읽어 다시 고른다. 트랜잭션은 ALL_OLD를 주지 않는다(안전한 재시도 상한 3회, 경합 시 unsettled로 실패).
 //   마커 조건이 실패하면 멱등 성공이다. Consent 쓰기는 SDK 자동 재시도를 끈 1회 시도다(클라이언트 maxAttempts 1). W_max = W_write 1200 + ε_ttl 10 + m 90 = 1300초는 DEV 검증 후보값이며 검증할 수 없는 전제(P1, ④a 차단)다.
 //   조건: 마커가 없거나 기존 마커보다 엄격히 새 값일 때만 쓴다. 거부된 해제는 마커도 ttl도 바꾸지 않는다.
 //   반환은 마커 단계뿐이다. 해제 성공은 Family 폐기 완료까지 포함하며 호출자 책임이다(실패 시 RevokeRetry, 계약 §10.2.a S5).
@@ -45,25 +45,44 @@ async function readClientEpochAt(client, commands, tableName, clientId) {
   const e = out?.Item?.epoch;
   return typeof e === "number" && Number.isFinite(e) ? e : 0;
 }
-// 에폭 올리기: 읽고 같은 값일 때만 다음 값을 쓴다. 충돌하면 다시 읽어 재시도한다(3회). 실패하면 던진다(fail-closed).
-async function bumpClientEpoch(client, commands, tableName, clientId) {
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    const cur = await readClientEpochAt(client, commands, tableName, clientId);
-    try {
-      await client.send(new commands.UpdateCommand({
-        TableName: tableName,
-        Key: { pk: clientEpochKey(clientId) },
-        UpdateExpression: "SET #e = :next",
-        ConditionExpression: cur === 0 ? "attribute_not_exists(#e)" : "#e = :cur",
-        ExpressionAttributeNames: { "#e": "epoch" },
-        ExpressionAttributeValues: cur === 0 ? { ":next": 1 } : { ":next": cur + 1, ":cur": cur },
-      }));
-      return cur + 1;
-    } catch (err) {
-      if (err?.name !== "ConditionalCheckFailedException") throw new StorageUnavailableError(err);
-    }
+// 동의 세대 전환(RPL-448 R7 MAJOR-01, #110 F110-R7M01): 클라이언트 에폭 증가와 Consent# 전환을 한 TransactWriteItems로 쓴다.
+// 에폭만 오르고 Consent#가 옛 값인 중간 상태는 어떤 쓰기에도 남지 않는다. 고정·예약·발급은 같은 세대 안에서만 읽힌다.
+// 반환: {written:true} | {conflict:"epoch"|"consent"|"contention"}. 조건 실패 사유를 항목 순서(0=에폭, 1=동의)로 구분한다.
+// 그 밖의 실패(타임아웃 포함)는 StorageUnavailableError로 던진다. 호출자가 재조회로 적용 여부를 구분한다.
+async function writeConsentGeneration(client, commands, tableName, clientId, consentUpdate) {
+  const cur = await readClientEpochAt(client, commands, tableName, clientId);
+  try {
+    await client.send(new commands.TransactWriteCommand({
+      TransactItems: [
+        { Update: {
+          TableName: tableName,
+          Key: { pk: clientEpochKey(clientId) },
+          UpdateExpression: "SET #e = :next",
+          ConditionExpression: cur === 0 ? "attribute_not_exists(#e)" : "#e = :cur",
+          ExpressionAttributeNames: { "#e": "epoch" },
+          ExpressionAttributeValues: cur === 0 ? { ":next": 1 } : { ":next": cur + 1, ":cur": cur },
+        } },
+        { Update: { TableName: tableName, ...consentUpdate } },
+      ],
+    }));
+    return { written: true };
+  } catch (err) {
+    if (err?.name !== "TransactionCanceledException") throw new StorageUnavailableError(err);
+    const codes = (err.CancellationReasons ?? []).map((r) => r?.Code);
+    if (codes[0] === "ConditionalCheckFailed") return { conflict: "epoch" };
+    if (codes[1] === "ConditionalCheckFailed") return { conflict: "consent" };
+    if (codes.includes("TransactionConflict")) return { conflict: "contention" };
+    throw new StorageUnavailableError(err);
   }
-  throw new StorageUnavailableError(new Error("클라이언트 에폭 경합이 계속된다"));
+}
+// 세대 전환을 최대 3회 시도한다. 에폭 경합·충돌은 다시 읽어 재시도하고, 동의 조건 실패는 호출자가 해석하도록 바로 돌려준다.
+async function writeConsentGenerationRetrying(client, commands, tableName, clientId, consentUpdate) {
+  let outcome;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    outcome = await writeConsentGeneration(client, commands, tableName, clientId, consentUpdate);
+    if (outcome.written || outcome.conflict === "consent") return outcome;
+  }
+  return outcome;
 }
 
 export const CONSENT_REUSE_WINDOW_SECONDS = 8 * 60 * 60; // R: 재사용 상한
@@ -103,21 +122,40 @@ export function createGrantBacklink({ client, commands, tableName, now = () => M
     if (typeof expected?.consentRef !== "string" || expected.consentRef === "" || !isNumber(expected?.consentedAt)) {
       throw new Error("백링크에는 검증한 동의의 consentRef와 consentedAt이 필요하다");
     }
+    // RPL-448 R7 MAJOR-02: 실제 발급 경계. 예약된 인가 트랜잭션(AuthTx)과 동의 기록을 한 TransactWrite에서 확인하고 백링크를 쓴다.
+    // (a) AuthTx가 예약됐고 닫히지 않았고 논리 만료 전이며, 고정된 동의 값·버전과 같다. (b) 동의 기록의 식·버전이 고정값과 같고 활성 창 안이다.
+    // 백링크는 동의 세대를 바꾸지 않는다(consentVersion 그대로). 예약 성공은 발급 성공이 아니다. 이 쓰기가 성공해야 발급이다.
+    if (typeof expected.transactionId !== "string" || expected.transactionId === "" || typeof expected.version !== "string" || expected.version === "") {
+      throw new Error("백링크에는 인가 트랜잭션 식별자와 고정된 동의 버전이 필요하다");
+    }
+    const at = now();
     try {
-      const out = await client.send(new commands.UpdateCommand({
-        TableName: tableName,
-        Key: { pk },
-        UpdateExpression: "ADD #gs :g",
-        ConditionExpression: "attribute_exists(#pk) AND attribute_exists(#ca) AND #ca > :lower AND (attribute_not_exists(#dc) OR #dc < #ca) AND #cr = :boundRef AND #ca = :boundAt",
-        ExpressionAttributeNames: { "#gs": "grantIds", "#pk": "pk", "#ca": "consentedAt", "#dc": "disconnectedAt", "#cr": "consentRef" },
-        ExpressionAttributeValues: { ":g": new Set([grantId]), ":lower": now() - CONSENT_REUSE_WINDOW_SECONDS, ":boundRef": expected.consentRef, ":boundAt": expected.consentedAt },
-        ReturnValues: "ALL_NEW", // 같은 UpdateItem에서 발급이 근거로 삼은 동의 시각을 읽는다(원자적)
+      await client.send(new commands.TransactWriteCommand({
+        TransactItems: [
+          { ConditionCheck: {
+            TableName: tableName,
+            Key: { pk: authTxKey(expected.transactionId) },
+            ConditionExpression: "attribute_exists(#pk) AND attribute_exists(#is) AND attribute_not_exists(#cl) AND #ex > :at AND #br = :boundRef AND #ba = :boundAt AND #bv = :boundVersion",
+            ExpressionAttributeNames: { "#pk": "pk", "#is": "issuedAt", "#cl": "closedAt", "#ex": "expiresAt", "#br": "boundRef", "#ba": "boundAt", "#bv": "boundVersion" },
+            ExpressionAttributeValues: { ":at": at, ":boundRef": expected.consentRef, ":boundAt": expected.consentedAt, ":boundVersion": expected.version },
+          } },
+          { Update: {
+            TableName: tableName,
+            Key: { pk },
+            UpdateExpression: "ADD #gs :g",
+            ConditionExpression: "attribute_exists(#pk) AND attribute_exists(#ca) AND #ca > :lower AND (attribute_not_exists(#dc) OR #dc < #ca) AND #cr = :boundRef AND #ca = :boundAt AND #vt = :boundVersion",
+            ExpressionAttributeNames: { "#gs": "grantIds", "#pk": "pk", "#ca": "consentedAt", "#dc": "disconnectedAt", "#cr": "consentRef", "#vt": "consentVersion" },
+            ExpressionAttributeValues: { ":g": new Set([grantId]), ":lower": at - CONSENT_REUSE_WINDOW_SECONDS, ":boundRef": expected.consentRef, ":boundAt": expected.consentedAt, ":boundVersion": expected.version },
+          } },
+        ],
       }));
-      // 이 grant가 근거로 삼은 동의 시각. 발급 시각(issuedAt)과 같다고 가정하지 않는다(계약 (h) consentedAt <= :d).
-      const consentedAt = out?.Attributes?.consentedAt;
-      return { consentedAt: isNumber(consentedAt) ? consentedAt : undefined };
+      // 이 grant가 근거로 삼은 동의 시각. 조건으로 고정값과 같음을 확인했으므로 그 값을 그대로 돌려준다.
+      return { consentedAt: expected.consentedAt };
     } catch (err) {
-      if (err?.name === "ConditionalCheckFailedException") throw new Error("동의 기록이 없어 grant를 연결할 수 없다");
+      // 조건 실패(AuthTx 또는 동의 기록이 맞지 않음)만 "연결 불가"다. 처리량·충돌 등 그 밖의 취소는 저장소 장애로 본다(재시도 가능).
+      const reasons = (err?.CancellationReasons ?? []).map((r) => r?.Code);
+      const conditional = err?.name === "ConditionalCheckFailedException" || reasons.includes("ConditionalCheckFailed");
+      if (conditional) throw new Error("동의 기록 또는 인가 트랜잭션이 유효하지 않아 grant를 연결할 수 없다");
       throw new StorageUnavailableError(err);
     }
   };
@@ -189,9 +227,9 @@ const defaultNow = () => Math.floor(Date.now() / 1000);
 // 해제 마커 조건 M: 저장된 마커가 없거나 새 마커보다 엄격히 이르면 참이다(단조 증가).
 const markerPasses = (item, marker) => item?.disconnectedAt === undefined || item.disconnectedAt < marker;
 
-// 해제 분기 선택(계약 (h)): 조건 실패 때 받은 기존 항목(ALL_OLD)의 ttl로 고른다.
+// 해제 분기 선택(계약 (h)): 쓰기 전에 읽은 기존 항목의 ttl로 고른다.
 // ttl 없음 → h3(tombstone), ttl ≥ 하한 → h1(마커만), ttl < 하한 → h2(마커와 ttl 하한).
-// SDK 예외 Item 정규화(I-M01). 실제 SDK의 ALL_OLD 예외 Item은 {N:"1500"}·{S:"..."} 저수준 형태다. 일반 값이면 그대로 둔다.
+// 저수준 값 정규화(I-M01). 읽은 항목이 {N:"1500"}·{S:"..."} 저수준 형태로 와도 같은 판정을 한다. 일반 값이면 그대로 둔다.
 // 필요한 속성을 숫자나 없음으로 바꿀 수 없으면 ok:false다(fail-closed). 확인되지 않은 항목으로 멱등 성공을 내지 않는다.
 const UNRECOGNIZED = Symbol("unrecognized");
 const NEEDED_OLD_ATTRIBUTES = ["disconnectedAt", "ttl"];
@@ -359,24 +397,19 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
       // 확인한 마커 값이 쓰기 시점까지 그대로여야 한다. 확인 뒤 새 해제 마커가 생기면 조건 실패로 거부한다(경쟁 fail-closed).
       const dcCondition = seenDc === undefined ? "attribute_not_exists(#dc)" : "#dc = :seenDc";
       // R6: 쓰기 전에 클라이언트 에폭을 올린다. 고정(pin)은 시작 때의 에폭과 같을 때만 성공하므로, 이 순서면 변경 뒤의 고정은 실패한다.
-      try {
-        await bumpClientEpoch(client, commands, tableName, clientId);
-      } catch {
-        return { written: false, reason: "epoch_failed" };
-      }
       const vt = newConsentVersion();
+      let outcome;
       try {
-        await client.send(new commands.UpdateCommand({
-          TableName: tableName,
+        outcome = await writeConsentGenerationRetrying(client, commands, tableName, clientId, {
           Key: { pk },
           UpdateExpression: "SET #ca = :new, #ttl = :ttl, #aid = :acc, #cid = :cli, #res = :res, #scp = :scp, #cr = :ref, #bt = :true, #vt = :vt",
           ConditionExpression: `(attribute_not_exists(#ca) OR #ca < :new) AND (attribute_not_exists(#dc) OR #dc < :new) AND ${dcCondition}`,
           ExpressionAttributeNames: { "#ca": "consentedAt", "#ttl": "ttl", "#aid": "accountId", "#cid": "clientId", "#res": "resource", "#scp": "scope", "#dc": "disconnectedAt", "#cr": "consentRef", "#bt": "backlinkTracked", "#vt": "consentVersion" },
           ExpressionAttributeValues: { ":new": consentedAt, ":ttl": consentTtl(consentedAt), ":acc": accountId, ":cli": clientId, ":res": resource, ":scp": scope, ":ref": consentRef, ":true": true, ":vt": vt, ...(seenDc === undefined ? {} : { ":seenDc": seenDc }) },
-        }));
-        return { written: true, idempotent: false };
+        });
       } catch (err) {
-        // 조건 실패·타임아웃·기타 오류 모두 재조회로 판정한다. 타임아웃 뒤에도 쓰기가 적용되었을 수 있다.
+        // 결과 불명(타임아웃 등)은 재조회로 적용 여부를 본다. 세대 전환은 한 트랜잭션이라 동의가 적용됐으면 에폭도 함께 올랐다.
+        void err;
         let item;
         try {
           item = await readItem(pk);
@@ -384,16 +417,28 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
           return { written: false, reason: "read_failed" };
         }
         if (appliedBy(item, { consentRef, consentedAt })) return { written: true, idempotent: true };
-        if (err?.name === "ConditionalCheckFailedException") return { written: false, reason: "stale" };
         return { written: false, reason: "write_unknown" };
       }
+      if (outcome.written) return { written: true, idempotent: false };
+      if (outcome.conflict === "consent") {
+        // 동의 조건 실패: 같은 시도가 이미 적용됐는지 재조회한다. 아니면 실제 실패(stale)다.
+        let item;
+        try {
+          item = await readItem(pk);
+        } catch {
+          return { written: false, reason: "read_failed" };
+        }
+        if (appliedBy(item, { consentRef, consentedAt })) return { written: true, idempotent: true };
+        return { written: false, reason: "stale" };
+      }
+      return { written: false, reason: "epoch_failed" };
     },
 
     /**
      * 연결 해제의 마커 단계(계약 (h), Owner 2026-12-14).
      * 마커 = 해제 시각 + O-2(단조 증가). ttl = max(기존 ttl, 해제 + 80초 + W_max), 기록이 없으면 tombstone ttl = 해제 + 8h+90d+10s.
-     * DynamoDB에는 max가 없으므로 세 분기(h1 마커만 / h2 마커와 ttl 하한 / h3 tombstone) 중 하나를 UpdateItem 1회로 쓴다.
-     * h1부터 시도하고, 조건 실패 때 받은 기존 항목(ALL_OLD)으로 다음 분기를 고른다. 안전한 재시도 상한은 3회이며, 경합으로 3회 안에 끝나지 않으면 unsettled로 실패한다. 확인되지 않은 기존 항목으로는 성공을 돌려주지 않는다(unverified_old_item).
+     * DynamoDB에는 max가 없으므로 세 분기(h1 마커만 / h2 마커와 ttl 하한 / h3 tombstone) 중 하나를 쓴다(에폭 증가와 한 TransactWrite).
+     * 쓰기 전에 읽은 기존 항목으로 분기를 고르고, 조건 실패 때는 다시 읽어 다시 고른다. 안전한 재시도 상한은 3회이며, 경합으로 3회 안에 끝나지 않으면 unsettled로 실패한다. 확인되지 않은 기존 항목으로는 성공을 돌려주지 않는다(unverified_old_item).
      * 마커 조건 자체가 실패하면 멱등 성공이다(markerWritten:false, ttl은 건드리지 않는다).
      * 이 반환값은 마커 단계 결과다. 해제 성공 전체가 아니다. Family 폐기는 호출자 책임이다.
      * 폐기가 끝나지 않았거나 결과를 모르면 성공을 반환하지 말고 실패한 grantId를 RevokeRetry로 넘긴다(§10.2.a S5).
@@ -433,33 +478,21 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
         p.names = [...p.names, "#vt"];
         p.values = { ...p.values, ":vt": vt };
       }
-      try {
-        await bumpClientEpoch(client, commands, tableName, clientId);
-      } catch {
-        return { markerOk: false, markerWritten: false, reason: "epoch_failed" };
-      }
-      let branch = "h1";
+      // 세대 전환(RPL-448 R7 MAJOR-01): 에폭 증가와 마커 쓰기를 한 트랜잭션으로 한다. 분기는 쓰기 전에 현재 기록을 읽어 고른다.
+      // 트랜잭션은 ALL_OLD를 주지 않으므로, 동의 조건이 실패하면 다시 읽고 다시 판정한다(최대 3회).
       for (let attempt = 1; attempt <= 3; attempt += 1) {
-        const plan = plans[branch];
-        try {
-          await client.send(new commands.UpdateCommand({
-            TableName: tableName,
-            Key: { pk },
-            UpdateExpression: plan.set,
-            ConditionExpression: plan.cond,
-            ExpressionAttributeNames: Object.fromEntries(plan.names.map((n) => [n, ALL_DISCONNECT_NAMES[n]])),
-            ExpressionAttributeValues: plan.values,
-            ReturnValuesOnConditionCheckFailure: "ALL_OLD",
-          }));
-          return { markerOk: true, markerWritten: true };
-        } catch (err) {
-          if (err?.name !== "ConditionalCheckFailedException") throw new StorageUnavailableError(err);
-          // ALL_OLD: 조건 실패 시점의 기존 항목(없으면 undefined). SDK 저수준 형태면 정규화한다.
-          const old = normalizeOldItem(err.Item);
-          if (!old.ok) return { markerOk: false, markerWritten: false, reason: "unverified_old_item" };
-          if (!markerPasses(old.item, marker)) return { markerOk: true, markerWritten: false }; // 같거나 더 늦은 마커(확인된 값): 멱등 성공
-          branch = chooseDisconnectBranch(old.item, floor);
-        }
+        const old = normalizeOldItem(await readItem(pk));
+        if (!old.ok) return { markerOk: false, markerWritten: false, reason: "unverified_old_item" };
+        if (!markerPasses(old.item, marker)) return { markerOk: true, markerWritten: false }; // 같거나 더 늦은 마커(확인된 값): 멱등 성공
+        const plan = plans[chooseDisconnectBranch(old.item, floor)];
+        const outcome = await writeConsentGeneration(client, commands, tableName, clientId, {
+          Key: { pk },
+          UpdateExpression: plan.set,
+          ConditionExpression: plan.cond,
+          ExpressionAttributeNames: Object.fromEntries(plan.names.map((n) => [n, ALL_DISCONNECT_NAMES[n]])),
+          ExpressionAttributeValues: plan.values,
+        });
+        if (outcome.written) return { markerOk: true, markerWritten: true };
       }
       return { markerOk: false, markerWritten: false, reason: "unsettled" };
     },

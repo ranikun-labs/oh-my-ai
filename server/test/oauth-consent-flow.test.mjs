@@ -75,7 +75,7 @@ async function setup({ extraEnv = {}, status = { accountId: ACCOUNT, accountStat
     loginBridge, loginCallbackPath: LOGIN_CB, loginNonceParam: "bridge",
     loginLoadInteraction,
   });
-  DDB_OF.set(handler, ddb);
+  DDB_OF.set(handler, ddb); globalThis.__dbgClient = ddb.client; globalThis.__dbgCmds = commands; globalThis.__dbgTable = CONSENT;
   return { ddb, handler, consentStore, service };
 }
 
@@ -826,5 +826,150 @@ describe("R6 · 에폭 앵커 고정과 버전 토큰 발급 (실제 provider)",
     t = t0 + 101;
     assert.equal((await consentStore.claimAuthorizationIssue({ transactionId: "r6-clk-claim-late", accountId: ACCOUNT, clientId: CLIENT_ID, bound: boundOf(late) })).issued, false, "만료 뒤에는 발급하지 않는다");
     assert.equal((await consentStore.closeAuthorizationTransaction({ transactionId: "r6-clk-claim-late" })).closed, false, "만료 뒤에는 닫지도 않는다");
+  });
+});
+
+// R7 MAJOR-01·02 (RPL-448). 동의 세대 전환의 원자성과 실제 Grant 저장 경계를 행동으로 검증한다.
+// 기대값은 바꾸지 않는다. 실패는 수정 전 코드에서 FAIL로 재현한 뒤 수정으로 PASS가 되어야 한다.
+const isConsentGenerationWrite = (name, input) => {
+  const ops = name === "UpdateCommand" ? [input] : name === "TransactWriteCommand" ? (input.TransactItems ?? []).map((o) => o.Update).filter(Boolean) : [];
+  return ops.some((u) => typeof u.Key?.pk === "string" && u.Key.pk.startsWith("Consent#") && /^SET #ca /.test(u.UpdateExpression ?? ""));
+};
+const isClaimWrite = (name, input) => {
+  const ops = name === "TransactWriteCommand" ? (input.TransactItems ?? []).map((o) => o.Update).filter(Boolean) : [];
+  return ops.some((u) => typeof u.UpdateExpression === "string" && u.UpdateExpression.startsWith("SET #is = :at"));
+};
+const isGrantLinkWrite = (name, input) => {
+  const ops = name === "UpdateCommand" ? [input] : name === "TransactWriteCommand" ? (input.TransactItems ?? []).map((o) => o.Update).filter(Boolean) : [];
+  return ops.some((u) => typeof u.UpdateExpression === "string" && u.UpdateExpression.startsWith("ADD #gs"));
+};
+
+describe("R7 MAJOR-01 · 에폭과 동의 변경은 한 덩어리로 바뀌고, 중간 상태로 인가를 고정하지 않는다 (실제 provider)", () => {
+  test("(a) 에폭과 동의 변경 사이에 시작한 인가는 고정되지 않는다", async () => {
+    const { ddb, consentStore } = await setup();
+    await recordIdentityConsent(consentStore, { consentRef: "ref-r7a-old", consentedAt: now() - 60 });
+    let startedInGap = false;
+    ddb.client.hook = async (name, input) => {
+      if (startedInGap || !isConsentGenerationWrite(name, input)) return;
+      startedInGap = true; // 동의 기록 쓰기 직전(수정 전: 에폭은 이미 올랐고 동의는 아직 옛 값)에 인가가 시작된다
+      await consentStore.markAuthorizationStart({ transactionId: "r7-tx-a-0001", clientId: CLIENT_ID, startedAt: now(), expiresIn: HOUR });
+    };
+    const written = await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now() - 1, consentRef: "ref-r7a-new" });
+    ddb.client.hook = null;
+    assert.equal(written.written, true, "새 동의 기록은 저장된다");
+    assert.equal(startedInGap, true, "인가 시작이 기록 쓰기 사이에 실제로 들어갔다");
+    const tx = await consentStore.getAuthorizationTransaction("r7-tx-a-0001");
+    const rec = await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID });
+    const pinned = await consentStore.pinAuthorizationBinding({
+      transactionId: "r7-tx-a-0001", accountId: ACCOUNT, clientId: CLIENT_ID, consentRef: rec.consentRef,
+      consentedAt: rec.consentedAt, version: rec.consentVersion, epochAtStart: tx.epochAtStart, at: now(),
+    });
+    assert.equal(pinned.pinned, false, "중간 상태(에폭 변경, 동의 미변경)에서 시작한 인가는 새 세대에 고정되지 않는다");
+  });
+
+  test("(e) 같은 클라이언트의 다른 사용자가 동의를 바꾸면 옛 요청은 고정되지 않는다(가용성 비용, 인증 경계 위반 없음)", async () => {
+    // 알려진 한계: 에폭은 클라이언트 단위다. 다른 계정의 동의 변경도 진행 중인 요청을 거부한다(재시도 필요).
+    // 인증 경계 위반이 없다는 확인: 옛 요청은 다른 계정의 동의로 고정되지 않는다.
+    const { consentStore } = await setup();
+    await recordIdentityConsent(consentStore, { consentRef: "ref-r7e-a", consentedAt: now() - 60 });
+    await consentStore.markAuthorizationStart({ transactionId: "r7-tx-e-old", clientId: CLIENT_ID, startedAt: now(), expiresIn: HOUR });
+    const oldTx = await consentStore.getAuthorizationTransaction("r7-tx-e-old");
+    const otherAccount = "acct-other-r7e";
+    const other = await consentStore.record({ accountId: otherAccount, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now() - 1, consentRef: "ref-r7e-b" });
+    assert.equal(other.written, true, "다른 계정의 동의 기록은 저장된다");
+    const mine = await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID });
+    const pinned = await consentStore.pinAuthorizationBinding({
+      transactionId: "r7-tx-e-old", accountId: ACCOUNT, clientId: CLIENT_ID, consentRef: mine.consentRef,
+      consentedAt: mine.consentedAt, version: mine.consentVersion, epochAtStart: oldTx.epochAtStart, at: now(),
+    });
+    assert.equal(pinned.pinned, false, "옛 요청은 거부된다(알려진 가용성 비용)");
+    const after = await consentStore.getAuthorizationTransaction("r7-tx-e-old");
+    assert.equal(after.bound, undefined, "옛 요청은 다른 계정의 동의로 고정되지 않는다(인증 경계 위반 없음)");
+    // 새 요청은 같은 클라이언트에서 다시 고정된다(재연결 비용은 옛 요청에만 든다).
+    await consentStore.markAuthorizationStart({ transactionId: "r7-tx-e-new", clientId: CLIENT_ID, startedAt: now(), expiresIn: HOUR });
+    const newTx = await consentStore.getAuthorizationTransaction("r7-tx-e-new");
+    const r = await consentStore.pinAuthorizationBinding({
+      transactionId: "r7-tx-e-new", accountId: ACCOUNT, clientId: CLIENT_ID, consentRef: mine.consentRef,
+      consentedAt: mine.consentedAt, version: mine.consentVersion, epochAtStart: newTx.epochAtStart, at: now(),
+    });
+    assert.equal(r.pinned, true, "대조: 변경 뒤 시작한 새 요청은 고정된다");
+  });
+});
+
+describe("R7 MAJOR-02 · 실제 Grant 저장 경계에서 인가 만료·동의 버전·활성 조건을 확인한다 (실제 provider)", () => {
+  test("(b) 발급 예약 뒤 인가 트랜잭션이 논리 만료되면 Grant를 쓰지 않는다", async () => {
+    const t0 = now();
+    let t = t0;
+    const { ddb, handler, consentStore } = await setup({ clock: () => t });
+    await recordIdentityConsent(consentStore, { consentRef: "ref-r7b", consentedAt: t0 - 60 });
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-r7b");
+    // 예약(claim)의 쓰기 직후, Grant 저장 직전에 시계를 인가 만료(3600초) 뒤로 민다.
+    // 발급 경계는 백링크가 읽는 시각으로 판정하므로, 시계는 예약 쓰기가 끝난 뒤(백링크 시각 판독 전)에 움직여야 한다.
+    // 훅은 쓰기 명령 실행 직전에 불리므로, 예약 쓰기 자체의 시각 판독은 옛 시각으로 남는다.
+    let moved = false;
+    ddb.client.hook = async (name, input) => {
+      if (moved || !isClaimWrite(name, input)) return;
+      moved = true;
+      t = t0 + 2 * HOUR;
+    };
+    const { code } = await finishConsent(c, uid);
+    ddb.client.hook = null;
+    assert.equal(moved, true, "Grant 백링크 직전에 시계가 움직였다");
+    assert.equal(code, null, "만료된 인가로는 code를 받지 못한다");
+    assert.equal(await grantsOf(consentStore), 0, "만료 뒤 Grant가 동의 기록에 연결되지 않는다");
+  });
+
+  test("(c) 예약 뒤 Grant 저장 직전 동의가 바뀌면 옛 동의로 Grant가 발급되지 않는다", async () => {
+    const { ddb, handler, consentStore } = await setup();
+    await recordIdentityConsent(consentStore, { consentRef: "ref-r7c-old", consentedAt: now() - 60 });
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-r7c");
+    let raced = false;
+    ddb.client.hook = async (name, input) => {
+      if (raced || !isGrantLinkWrite(name, input)) return;
+      raced = true;
+      await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now() - 1, consentRef: "ref-r7c-new" });
+    };
+    const { code } = await finishConsent(c, uid);
+    ddb.client.hook = null;
+    assert.equal(raced, true, "Grant 저장 직전에 동의 변경이 실제로 끼어들었다");
+    assert.equal(code, null, "옛 동의 기반 예약은 Grant를 만들지 못한다");
+    assert.equal(await grantsOf(consentStore), 0, "옛 동의에는 Grant가 연결되지 않는다");
+  });
+
+  test("(d) 정상 재동의 직후 새 인가는 code를 받는다(회귀 가드)", async () => {
+    const { handler, consentStore } = await setup();
+    await recordIdentityConsent(consentStore, { consentRef: "ref-r7d-old", consentedAt: now() - 60 });
+    const first = client(handler);
+    const uid1 = await reachConsent(first, "s-r7d-1");
+    assert.ok((await finishConsent(first, uid1)).code, "대조: 첫 인가는 code를 받는다");
+    await recordIdentityConsent(consentStore, { consentRef: "ref-r7d-new", consentedAt: now() - 1 });
+    const second = client(handler);
+    const uid2 = await reachConsent(second, "s-r7d-2", RESOURCE, "test-only-r7d-nonce-0123456789abcdef");
+    const { code } = await finishConsent(second, uid2);
+    assert.ok(code, "정상 재동의 뒤 새 인가는 code를 받는다");
+    assert.equal(await grantsOf(consentStore), 2, "Grant가 두 번 발급돼 동의에 연결된다");
+  });
+});
+
+describe("R7 · 고정된 인가 뒤 연결 해제가 확정되면 Grant 저장은 거부된다 (실제 provider)", () => {
+  test("(f) 고정된 인가 → 연결 해제 → Grant 저장 직전 해제 확정: code도 Grant도 없다", async () => {
+    const { ddb, handler, consentStore } = await setup();
+    await recordIdentityConsent(consentStore, { consentRef: "ref-r7f", consentedAt: now() - 60 });
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-r7f");
+    let disconnected = null;
+    ddb.client.hook = async (name, input) => {
+      if (disconnected !== null || !isGrantLinkWrite(name, input)) return;
+      // 인가는 이미 고정·예약됐다. 저장 직전에 같은 클라이언트의 연결 해제를 확정한다(동의 세대 전환).
+      disconnected = await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectedAt: now(), disconnectId: "dc-r7f-0001" });
+    };
+    const { code } = await finishConsent(c, uid);
+    ddb.client.hook = null;
+    assert.ok(disconnected !== null, "Grant 저장 직전에 연결 해제가 실제로 확정됐다");
+    assert.equal(disconnected.markerOk, true, "연결 해제의 마커 단계가 성공했다");
+    assert.equal(code, null, "해제 확정 뒤 기존 인가는 새 token을 받는 code를 받지 못한다");
+    assert.equal(await grantsOf(consentStore), 0, "해제 뒤 Grant가 동의 기록에 연결되지 않는다");
   });
 });
