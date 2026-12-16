@@ -11,7 +11,10 @@
 // 사용법: node scripts/ci/check-test-contract-changes.mjs --base <sha> --head <sha>
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
+
+// git 호출은 실행 위치(cwd)에 기대지 않고 이 스크립트가 속한 저장소 루트에서 한다.
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export const TEST_PATH = /^scripts\/test-.+\.(mjs|cjs|sh)$|\.(test|spec)\.[cm]?[jt]sx?$/;
 // [ \t]*: 줄바꿈을 넘지 않는다. 빈 근거 줄 뒤의 trailer가 면제 사유가 되지 않게 한다.
@@ -113,7 +116,7 @@ export function parseUnifiedDiff(text) {
 }
 
 function git(args) {
-  const result = spawnSync('git', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const result = spawnSync('git', args, { cwd: repoRoot, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   if (result.status !== 0) {
     throw new Error(`git ${args.join(' ')} failed: ${(result.stderr || '').trim()}`);
   }
