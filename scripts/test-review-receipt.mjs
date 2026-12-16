@@ -1504,9 +1504,14 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
     grade: "low", reviewer_model: "claude-opus-4", reviewer_effort: "medium",
     reviewer_effort_requested: "medium", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only", ...o,
   });
+  // RPL-526 R3: base 가 주어진 판정은 PR 사실(HEAD·Base 이름·Base SHA)을 대조한다. 이 테스트는 같은 base 의 고정 사실(문서만 변경)을 주입한다.
   const verifyWithBase = (base, sha = SHA, repo = REPO) => {
     const opts = { repo, pr: PR, sha, env, root: ROOT };
-    if (base !== undefined) opts.base = base;
+    if (base !== undefined) {
+      opts.base = base;
+      opts.baseSha = "4".repeat(40);
+      opts.prFacts = () => ({ headSha: sha, baseRef: base, baseSha: "4".repeat(40), files: ["docs/context/x.md"], prAuthor: "ai-writer" });
+    }
     return verifyReviewReceipt(opts);
   };
 
