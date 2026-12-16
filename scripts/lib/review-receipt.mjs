@@ -330,6 +330,9 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
   if (gg !== undefined) {
     if (!Array.isArray(raw?.delta?.owner_confirm_paths)) {
       out.warnings.push("external_review.gate_general_boundary 는 owner_confirm_paths 가 있는 정책에서만 켜집니다(fail-closed, 일반 경계 허용 꺼짐)");
+    } else if (raw.delta.owner_confirm_paths.length === 0 || !raw.delta.owner_confirm_paths.every(isNonEmptyString)) {
+      // RPL-526 R3(m-02): 빈 배열·문자열이 아닌 항목은 Owner 확인 경로 목록이 깨진 것이다. 일반 경계 허용을 끈다(키가 없는 구 정책은 위 계약을 그대로 쓴다).
+      out.warnings.push("external_review.gate_general_boundary: owner_confirm_paths 가 비었거나 형식이 틀려 일반 경계 허용을 끕니다(fail-closed)");
     } else if (Array.isArray(gg?.repos) && gg.repos.every((r) => typeof r === "string" && isValidRepo(r)) && gg.base === GATE_EXTERNAL_BASE) {
       out.externalReview = Object.freeze({ ...out.externalReview, gateGeneralBoundary: Object.freeze({ repos: Object.freeze([...gg.repos]), base: gg.base }) });
     } else {
@@ -1455,7 +1458,7 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
 }
 
 // 병합 직전 검증의 단일 진입점. 파일 읽기와 로컬 git diff(delta 전용)를 쓴다. 경로 허용 목록이 있는 저장소만 PR 사실을 GitHub 읽기 API 로 확인한다(RPL-526 R2).
-export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, policyTrust, policySnapshot, harnessDevSha, root, cwd = process.cwd(), base: baseRef, baseSha, resolveBase, branchPolicy, prFacts, ownerReviews }) {
+export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPath = DEFAULT_POLICY_PATH, policyTrust, policySnapshot, harnessDevSha, root, cwd = process.cwd(), base: baseRef, baseSha, resolveBase, branchPolicy, prFacts, ownerReviews, mergeIntent = false }) {
   // RPL-366 R3 B: 정책 출처는 하네스 고정 스냅샷 하나다. 브랜치 정책과 경계·등급 정책이 같은 SHA 에서 읽힌다.
   const trust = policyTrust ?? (policyPath === DEFAULT_POLICY_PATH ? "base-ref" : "file");
   let snap = policySnapshot ?? null;
@@ -1477,15 +1480,18 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   const ownerOn = ownerApprovalEnabled(bp, repo);
   const pathGuarded = bp?.pathGuard?.repos?.[repo] !== undefined;
   const mergePath = typeof baseRef === "string";
+  // RPL-526 R3(M-02 필수 2): 병합 판정(mergeIntent)은 base 이름이 없으면 거부한다.
+  // 차이: 진단용 verify(CLI 조회, 병합 아님)는 base 없이 호출해도 기존처럼 영수증 판정까지 간다. 병합 호출자(훅·pr-finish)는 반드시 mergeIntent 를 준다.
+  if (mergeIntent && !mergePath) return { ok: false, stopped_reason: RECEIPT_REASON.invalid, message: "병합 판정에는 base 브랜치 이름이 필요합니다(fail-closed, 진단 조회와 다름)" };
   if (pathGuarded || ownerOn || mergePath) {
     const facts = prFacts ? prFacts() : prMergeFacts(repo, pr, cwd, env);
     if (!facts) return { ok: false, stopped_reason: RECEIPT_REASON.invalid, message: "PR 사실을 GitHub 에서 확인하지 못해 거부합니다(fail-closed)" };
-    if (pathGuarded || ownerOn) {
-      if (facts.headSha !== sha) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR HEAD 가 검사 대상 SHA 와 다릅니다" };
-      if (typeof baseRef === "string" && facts.baseRef !== baseRef) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR base 이름이 검사 대상과 다릅니다" };
-      // RPL-526 R3(#482 M-04): 호출자가 넘긴 Base SHA 와 PR 사실의 Base SHA 가 같아야 한다. 경로마다(훅·pr-finish·CLI) 같은 계약이다.
-      if (typeof baseSha !== "string" || facts.baseSha !== baseSha) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR Base SHA 가 검사 대상 Base SHA 와 다르거나 확인되지 않았습니다" };
-    }
+    // RPL-526 R3(M-02 필수 1): PR 사실을 읽은 모든 경로에서 HEAD·Base 이름·Base SHA 를 대조한다. Owner 기능 ON/OFF 와 무관하다.
+    // 이전에는 Owner 기능이 꺼진 병합 경로에서 사실만 읽고 대조하지 않았다.
+    if (facts.headSha !== sha) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR HEAD 가 검사 대상 SHA 와 다릅니다" };
+    if (typeof baseRef === "string" && facts.baseRef !== baseRef) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR base 이름이 검사 대상과 다릅니다" };
+    // RPL-526 R3(#482 M-04): 호출자가 넘긴 Base SHA 와 PR 사실의 Base SHA 가 같아야 한다. 경로마다(훅·pr-finish·CLI) 같은 계약이다.
+    if (typeof baseSha !== "string" || facts.baseSha !== baseSha) return { ok: false, stopped_reason: RECEIPT_REASON.mismatch, message: "PR Base SHA 가 검사 대상 Base SHA 와 다르거나 확인되지 않았습니다" };
     if (pathGuarded) {
       const problem = pathGuardProblem(repo, facts.files, bp);
       if (problem) return { ok: false, stopped_reason: RECEIPT_REASON.rejected, message: problem };
