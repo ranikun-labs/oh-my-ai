@@ -8,6 +8,7 @@
 //      쿼리 값은 서명되지 않는다. 위변조 방지는 소비 단계의 scope 정확 일치(identity-bridge, login 콜백)가 맡는다.
 // 같은 uid를 다시 열었을 때는 쿠키 비밀이 저장된 해시와 맞고 만료 전일 때만 같은 값으로 다시 302한다. 아니면 403이다(처음부터 다시 시작).
 // 저장소 장애는 503이다. 응답 본문과 로그에는 nonce·쿠키 값·bindingHash 원문을 넣지 않는다.
+import { RECONNECT_GUIDE } from "./user-guide.mjs";
 import { BIND_COOKIE_NAME, bindCookieHeader, bindingHash, matchesStoredBindSecret, newBindSecret, storedBindSecretHash } from "./bind.mjs";
 import { readCookie, LOGIN_INTERACTION_PURPOSE, LOGIN_CALLBACK_PATH, interactionCallbackCookies } from "./identity-bridge.mjs";
 import { normalizeScope } from "./scope-normalize.mjs";
@@ -19,7 +20,7 @@ const PRINTABLE = /^[\x21-\x7e]+$/;
 const MAX_UID = 128;
 const SAFE_HEADERS = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
 
-const denied = () => ({ statusCode: 403, headers: { "content-type": "application/json", ...SAFE_HEADERS }, body: JSON.stringify({ error: "login_denied" }) });
+const denied = () => ({ statusCode: 403, headers: { "content-type": "application/json", ...SAFE_HEADERS }, body: JSON.stringify({ error: "login_denied", guide: RECONNECT_GUIDE }) });
 const unavailable = () => ({ statusCode: 503, headers: { "content-type": "application/json", ...SAFE_HEADERS, "retry-after": "5" }, body: JSON.stringify({ error: "LoginUnavailable", error_description: "로그인 시작을 처리할 수 없다. 잠시 후 다시 시도한다." }) });
 
 /**

@@ -35,7 +35,8 @@ export function createFamilyRevoke({ enumerate, revokeGrant, confirmRevoked }) {
   if (typeof enumerate !== "function" || typeof revokeGrant !== "function" || typeof confirmRevoked !== "function") {
     throw new Error("Family 폐기 주입이 불완전하다");
   }
-  return async function familyRevoke({ accountId, clientId, disconnectedAt, disconnectId, disconnectKey }) {
+  // verifyOnly=true면 범위 안 grant를 폐기하지 않고 폐기 확인(confirmRevoked)만 한다. 이미 completed인 해제를 다시 검사할 때 쓴다.
+  return async function familyRevoke({ accountId, clientId, disconnectedAt, disconnectId, disconnectKey, verifyOnly = false }) {
     if (!isNumber(disconnectedAt)) return failed("no_disconnected_at");
     // 해제 요청 키(해제 매핑 키 DisconnectOp#…)는 재시도 표식이 요청을 특정하는 식별값이다(O472-02 (a)). 표식 기록 때 검사한다.
     const done = new Set();
@@ -49,10 +50,11 @@ export function createFamilyRevoke({ enumerate, revokeGrant, confirmRevoked }) {
       if (!e || e.complete !== true || !Array.isArray(e.grants)) return failed(e?.reason ?? "enumeration_unproven");
       const absentIds = [];
       const targets = [];
+      const newer = []; // 이 해제 범위 밖(:d 이후 재동의)의 grant. 폐기하지 않는다. 살아 있는지만 본다(MINOR-A).
       for (const g of e.grants) {
         if (typeof g?.grantId !== "string" || g.grantId === "" || done.has(g.grantId)) continue;
         if (g.absent === true) { absentIds.push(g.grantId); continue; } // 부재 후보: 폐기하지 않고 재확인만 한다
-        if (isNumber(g.consentedAt) && g.consentedAt > disconnectedAt) continue; // 해제 이후 재동의로 생긴 Family는 보존
+        if (isNumber(g.consentedAt) && g.consentedAt > disconnectedAt) { newer.push(g.grantId); continue; } // 해제 이후 재동의로 생긴 Family는 보존
         targets.push(g.grantId);
       }
       // 부재 확인(ConsistentRead). 항목이 있으면 revoked여야 하고, 조회 오류는 실패다(부재를 추정하지 않는다).
@@ -64,7 +66,29 @@ export function createFamilyRevoke({ enumerate, revokeGrant, confirmRevoked }) {
         }
         done.add(grantId);
       }
-      if (targets.length === 0) return { ok: true }; // 범위 안 grant가 모두 이전 라운드에서 폐기·확인됐다
+      if (targets.length === 0) {
+        // 범위 안 grant가 모두 이전 라운드에서 폐기·확인됐다. 범위 밖(:d 이후) grant가 아직 살아 있으면 알린다.
+        // 호출자는 이때 "완료"를 표시하면 안 된다. 사용자가 보는 "해제 완료"는 그 시점에 연결이 남아 있지 않다는 뜻이어야 한다(MINOR-A).
+        // 조회 실패는 살아 있는 것으로 본다(fail-closed).
+        for (const grantId of newer) {
+          let revokedNow = false;
+          try { revokedNow = (await confirmRevoked(grantId)) === true; } catch { revokedNow = false; }
+          if (!revokedNow) return { ok: true, newerLive: true };
+        }
+        return { ok: true };
+      }
+      if (verifyOnly) {
+        // 확인 전용: 폐기하지 않는다. 범위 안 grant 중 폐기 확인이 안 되는 것이 있으면 완료가 아니다.
+        for (const grantId of targets) {
+          try {
+            if ((await confirmRevoked(grantId)) !== true) return failed("partial_unconfirmed");
+          } catch {
+            return failed("confirm_failed");
+          }
+          done.add(grantId);
+        }
+        continue;
+      }
       for (const grantId of targets) {
         try {
           // 폐기 범위를 함께 넘긴다. 직접 폐기와 재시도 표식이 같은 범위 조건을 쓴다(O472-02).
@@ -147,7 +171,19 @@ export function createDisconnectService({ consent, familyRevoke, store, now = ()
      */
     async consume({ accountId, clientId, disconnectKey }) {
       const { pk, rec } = await mapping(accountId, clientId, disconnectKey);
-      if (rec.status === "completed") return { status: "completed", disconnectId: rec.disconnectId };
+      if (rec.status === "completed") {
+        // 이미 completed여도 지금 이 계정·클라이언트에 :d 이후 새 연결이 살아 있으면 "완료"를 다시 내보내지 않는다(MINOR-A).
+        // 응답 유실 뒤 재연결이 있었던 경우다. 폐기는 하지 않고 확인만 한다. 확인이 안 되면 fail-closed로 incomplete다.
+        let chk;
+        try {
+          chk = await familyRevoke({ accountId, clientId, disconnectedAt: rec.d + CONSENT_DISCONNECT_SKEW_SECONDS, disconnectId: rec.disconnectId, disconnectKey: pk, verifyOnly: true });
+        } catch {
+          return { status: "incomplete", disconnectId: rec.disconnectId };
+        }
+        if (chk?.ok !== true) return { status: "incomplete", disconnectId: rec.disconnectId };
+        if (chk.newerLive === true) return { status: "incomplete", disconnectId: rec.disconnectId, newerConnection: true };
+        return { status: "completed", disconnectId: rec.disconnectId };
+      }
       // 마커와 폐기는 저장된 :d를 쓴다. 재시도가 새 시각으로 범위를 넓히지 않게 한다.
       let marker;
       try {
@@ -164,6 +200,9 @@ export function createDisconnectService({ consent, familyRevoke, store, now = ()
         return { status: "incomplete", disconnectId: rec.disconnectId };
       }
       if (r?.ok !== true) return { status: "incomplete", disconnectId: rec.disconnectId };
+      // 이 해제 범위(:d 이하)는 모두 폐기됐다. 그래도 :d 이후 새 연결이 남아 있으면 "완료"가 아니다(MINOR-A).
+      // 매핑은 completed로 두지 않는다(같은 키 재시도가 다시 확인하게 한다). 새로 해제하려면 새 disconnectKey가 필요하다.
+      if (r.newerLive === true) return { status: "incomplete", disconnectId: rec.disconnectId, newerConnection: true };
       await markCompleted(pk);
       return { status: "completed", disconnectId: rec.disconnectId };
     },

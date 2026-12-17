@@ -16,9 +16,12 @@ const SCRIPT = `(function () {
   var NAME_RE = /^[A-Za-z0-9_-]{43}$/;
   var status = document.getElementById("status");
   var retry = document.getElementById("retry");
+  var again = document.getElementById("again");
+  var NEWER = "해제한 뒤 새로 연결된 항목이 남아 있습니다. 새로 해제해 주세요";
   function show(text) {
     status.textContent = text;
     if (retry) retry.hidden = text !== "미완료"; // "다시 시도"는 미완료일 때만 보인다
+    if (again) again.hidden = text !== NEWER; // 새 연결이 남은 경우에만 "새로 해제" 링크를 보인다
   }
   var params = new URLSearchParams(location.hash.replace(/^#/, ""));
   var nonce = params.get("nonce");
@@ -45,7 +48,8 @@ const SCRIPT = `(function () {
     return res.json().then(function (body) { return body; }, function () { return null; });
   }).then(function (body) {
     // 완료는 서버가 status=completed를 준 경우에만. 나머지(형식 불량·오류 응답 포함)는 미완료다.
-    finish(body && body.status === "completed" ? "완료" : "미완료");
+    // 해제 뒤 새 연결이 남아 있으면(newerConnection) 완료가 아니다. 같은 키 재시도는 효과가 없으므로 새 해제를 안내한다.
+    finish(body && body.status === "completed" ? "완료" : (body && body.newerConnection === true ? NEWER : "미완료"));
   }).catch(function () { finish("미완료"); });
 })();`;
 
@@ -58,6 +62,9 @@ export function buildDisconnectPageHtml({ returnUrl } = {}) {
   const link = typeof returnUrl === "string" && returnUrl !== "" && !returnUrl.includes("#")
     ? `\n<p><a id="retry" href="${escapeAttr(returnUrl)}#retry" hidden>다시 시도</a></p>`
     : "";
+  const again = typeof returnUrl === "string" && returnUrl !== "" && !returnUrl.includes("#")
+    ? `\n<p><a id="again" href="${escapeAttr(returnUrl)}" hidden>새로 해제하기</a></p>`
+    : "";
   return `<!doctype html>
 <html lang="ko">
 <head>
@@ -68,7 +75,7 @@ export function buildDisconnectPageHtml({ returnUrl } = {}) {
 <body>
 <main>
 <h1>연결 해제</h1>
-<p id="status">진행 중</p>${link}
+<p id="status">진행 중</p>${link}${again}
 </main>
 <script>${SCRIPT}</script>
 </body>

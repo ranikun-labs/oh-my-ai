@@ -94,8 +94,24 @@ const DAY = 24 * 60 * 60;
  * 유효하지 않으면 consent 프롬프트를 강제하고, 동의 단계(consent-flow)가 재동의 303 또는 access_denied로 끝낸다.
  * 판정 실패(저장소 오류)는 프롬프트로 본다(fail-closed).
  */
-function buildInteractionPolicy(consent) {
+// 로그인 신선도 기본값(초). 세션을 만든 로그인이 이보다 오래됐으면 /authorize는 반드시 Identity 로그인을 다시 거친다.
+// 근거: 계정은 매번 Identity 로그인으로 정해져야 한다(공용 기기 계정 혼동 방지). 계약 L1322 (c)의 "step2 뒤 새 /authorize 한 번"은 방금 만든
+// 세션을 쓰므로 이 창 안에서만 허용된다. 창이 길수록 직전 사용자의 세션이 남는 시간이 길다.
+export const LOGIN_FRESH_SECONDS_DEFAULT = 300;
+
+export function buildInteractionPolicy(consent, { loginFreshSeconds = LOGIN_FRESH_SECONDS_DEFAULT, now = () => Math.floor(Date.now() / 1000) } = {}) {
   const policy = interactionPolicy.base();
+  // 세션이 있어도 로그인이 신선하지 않으면 로그인 프롬프트를 요청한다(Identity 로그인 브리지로 간다). loginTs가 없으면 오래된 것으로 본다(fail-closed).
+  // 동의 재사용(화면 생략)은 아래 consent 프롬프트 몫이라 그대로다. 이 검사는 "어느 계정인가"만 매번 Identity가 정하게 한다.
+  policy.get("login").checks.add(new interactionPolicy.Check(
+    "login_not_fresh", "End-User authentication is not fresh", "login_required",
+    (ctx) => {
+      if (ctx.oidc?.result?.login) return interactionPolicy.Check.NO_NEED_TO_PROMPT; // 방금 로그인 결과로 재개 중
+      const loginTs = ctx.oidc?.session?.loginTs;
+      if (typeof loginTs !== "number" || !Number.isFinite(loginTs)) return interactionPolicy.Check.REQUEST_PROMPT;
+      return now() - loginTs > loginFreshSeconds ? interactionPolicy.Check.REQUEST_PROMPT : interactionPolicy.Check.NO_NEED_TO_PROMPT;
+    },
+  ));
   const consentPrompt = policy.get("consent");
   consentPrompt.checks.add(new interactionPolicy.Check(
     "consent_not_reusable", "explicit consent is not reusable for this request", "consent_required",
@@ -142,7 +158,7 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
     // 인가 요청의 시작 시각을 처음 본 /authorize에 요청 키로 묶는다(O472-M01). 재개 때는 이미 묶여 있으면 바뀌지 않는다.
     // 경로는 설정이 있으면 그 값, 없으면 provider 기본값(/interaction/:uid)과 같다.
     interactions: {
-      policy: buildInteractionPolicy(consent),
+      policy: buildInteractionPolicy(consent, { loginFreshSeconds: lifetimes.loginFreshSeconds ?? LOGIN_FRESH_SECONDS_DEFAULT, now }),
       url: async (ctx, interaction) => {
         // 인가 트랜잭션의 시작은 최초 /authorize에서만 묶는다. 재개(route "resume")는 기록을 새로 만들지 않는다(만료된 트랜잭션을 되살리지 않는다, D8).
         // 트랜잭션 식별자는 서버가 만든 interaction cid다(D6). 로그인·재개에서 그대로 운반된다.

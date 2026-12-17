@@ -146,6 +146,7 @@ export function createDisconnectConsume({ client, commands, tableName, handoff, 
     } catch {
       // 삭제 실패는 조회 시 만료·소비로 막힌다(핸드오프는 이미 1회 소비됐다). 응답은 그대로 낸다.
     }
-    return json(200, { status: r.status, disconnectId: r.disconnectId }, [clearBindCookieHeader()]);
+    // newerConnection은 true일 때만 낸다(MINOR-A: 해제 뒤 새로 연결된 것이 남아 있어 완료가 아니다). 그 밖의 응답 모양은 그대로다.
+    return json(200, r.newerConnection === true ? { status: r.status, disconnectId: r.disconnectId, newerConnection: true } : { status: r.status, disconnectId: r.disconnectId }, [clearBindCookieHeader()]);
   };
 }

@@ -264,7 +264,9 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
     await grantConsentScope.run(bindAuthTx(ddb, consentTable, { consentRef: "new", consentedAt: T_LATE }), () => adapterNew("Grant").upsert("g-new", { accountId: ACC, clientId: CLI, grantId: "g-new" }, 3600));
     failFirst = false;
     const again = await disc.consume({ accountId: ACC, clientId: CLI, disconnectKey: "k3" });
-    assert.equal(again.status, "completed", "재시도는 완료");
+    // MINOR-A: 재동의 Family가 살아 있으므로 "완료"가 아니다(newerConnection으로 새 해제를 안내). 폐기·보존 자체는 아래 단언 그대로다.
+    assert.equal(again.status, "incomplete", "새 연결이 남아 있으면 완료가 아니다");
+    assert.equal(again.newerConnection, true);
     assert.equal(again.disconnectId, "dx-3", "같은 키는 같은 disconnectId");
     assert.equal(ddb.rawGet(tokenTable, { pk: "Grant#g-old" }).revoked, true, "옛 Family는 폐기된다");
     assert.equal(ddb.rawGet(tokenTable, { pk: "Grant#g-new" }).revoked, undefined, "재동의 Family는 보존된다");
