@@ -81,14 +81,20 @@
 - RPL-541 AUTO(`feat/RPL-541-auto-review-poc` 의 `docs/contracts/auto-review.md`) — Advisory PoC, 결과는 독립 검수 증거로 기록하지 않음. 인정 조건에 `runtime_observed_model`·`runtime_observed_reasoning` 포함. P3에서 D1 과 맞출 때 이 두 항목을 "기록 필수, 병합 비차단"으로 바꿀지는 별도 결정이며, 이번 범위 아님. #493 은 Advisory 유지.
 - 비공개 모델 정책: 키 구조(`models[].{id,provider,family,enabled,efforts,modes}`, `review_grades`, `roles`, `substitutions`, `status`)만 참조했다. 값·모델 ID 는 이 문서에 적지 않는다.
 
-## 5. Drift (기록만, Owner 결정 대기)
+## 5. Owner 보호 범위 정합 (RPL-387)
 
-- `instructions/harness.md:66` 은 "하네스 가드·훅 … 변경이어도 Owner 에게 묻지 않고 병합 후 보고"라고 한다.
-- `config/review-policy.json` `delta.owner_confirm_paths`(158행~)는 병합 가드·훅·검수 기록 모듈을 Owner 확인 경로로 둔다. `verifyReviewReceipt :1499-1505` 는 이 경로가 바뀌면 Owner 승인 병합이 켜진 저장소에서만 AI 병합을 허용한다.
-- `config/review-policy.json:18-24` 에서 oh-my-ai 의 `owner_approval.logins` 는 빈 목록이다. 따라서 oh-my-ai 에서 이 경로를 바꾼 PR 은 AI 가 병합할 수 없고 Owner 가 직접 처리한다.
-- 두 정본이 서로 다르게 읽힌다. 이 문서는 보호 범위를 줄이지 않는다. 실제 동작은 더 엄격한 쪽(코드)이다.
-- 결정 대기: D3a(Owner 보호 경로 범위), D3b(GitHub Owner 승인 계정 지정).
-- 이 PR 자체도 `scripts/lib/review-receipt*.mjs`·`scripts/review-receipt*.mjs` 를 바꾸므로 Owner 확인 경로 대상이다.
+- 판정 정본(코드): `scripts/lib/review-receipt.mjs` `isOwnerConfirmPath`(1314-1331).
+  - 입력은 `scripts/ci/check-rules-snapshot-approval.mjs` `PROTECTED_PATHS`(25-30, 보호 규칙 파일 4개), 신뢰 루트 `GATE_OWNER_TRUST_ROOTS`(67-74), `config/review-policy.json` `delta.owner_confirm_paths`(158-197), 보안 키워드 `delta.boundary_path_keywords`(auth·permission·migration·secret), 예외 `delta.owner_confirm_exceptions`(198-214, advisory 항목만).
+  - 보호 규칙 파일과 신뢰 루트는 예외로 풀 수 없다(예외 검사 전에 반환).
+- 병합 적용 위치: `verifyReviewReceipt`의 Owner 확인 블록(1588-1603). Owner 확인 경로가 바뀐 PR은 `owner_approval`이 켜진 저장소에서만 AI가 병합할 수 있고, 꺼졌으면 거부한다(1591-1594).
+- 외부 검수 경로도 같은 판정을 쓴다: `externalCoverProblem`(1291-1295), `gateExternalProblem`(1356-1359).
+- oh-my-ai는 `config/review-policy.json` `owner_approval.repos.ranikun-labs/oh-my-ai.logins`(18-24)가 빈 목록이다. 따라서 Owner 확인 경로를 바꾼 PR은 AI가 병합하지 않고 Owner가 직접 병합한다.
+- `instructions/harness.md`는 분류를 설명하는 문서다("보고만 하는 병합"의 "코드가 지키는 보호 목록" bullet). 두 표현이 다르면 더 엄격한 쪽(코드)을 따른다. 이번 정합은 보호 범위를 줄이지 않았고, 문장이 코드 범위를 따라오도록 맞췄다.
+- 이전 drift 기록의 "하네스 가드·훅을 report-only로 본다"는 문장은 정정됐다. 가드·병합 훅은 `owner_confirm_paths`에 있어 Owner 확인 대상이다. advisory 항목만 예외다.
+- 남은 결정(Owner 대기):
+  - D3a: Owner 보호 경로 범위를 줄일지. 이번 정합에서는 축소 없음.
+  - D3b: oh-my-ai `owner_approval.logins`에 Owner 계정 등록. AI 실행 계정과 분리해야 한다. 등록 전까지 Owner 확인 경로 변경은 Owner가 직접 병합한다.
+- 이 PR도 `scripts/lib/review-receipt*.mjs`를 바꾸지 않으므로 코드 판정 대상이 아니다(문서·테스트 문구만 변경, 코드·config 수정 없음).
 
 ## 6. 단계 계획과 Rollback
 
