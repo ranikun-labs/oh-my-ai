@@ -21,7 +21,7 @@ import { pathToFileURL } from "node:url";
 const E = process.env;
 const serverDir = path.resolve(E.OMA_SERVER_DIR ?? "");
 const runDir = path.resolve(E.LOCAL_E2E_RUN_DIR ?? "");
-const PORT = Number(E.GATEWAY_PORT ?? 18443);
+const PORT = Number(E.GATEWAY_PORT ?? 443);
 export const HOSTS = {
   api: "api.devai.ranikunlabs.com",
   oauth: "oauth.devai.ranikunlabs.com",
@@ -145,7 +145,11 @@ function proxy(req, res, target) {
 const server = https.createServer({ key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) }, async (req, res) => {
   const host = String(req.headers.host ?? "").split(":")[0].toLowerCase();
   try {
-    if (host === HOSTS.api) return proxy(req, res, UPSTREAM.api);
+    if (host === HOSTS.api) {
+      // 로컬 전용 진단 경로(/__local-e2e/*)는 공개 호스트로 전달하지 않는다. shim 포트에 직접 접속해서만 쓴다.
+      if ((req.url ?? "").startsWith("/__local-e2e")) { res.writeHead(404); return res.end(); }
+      return proxy(req, res, UPSTREAM.api);
+    }
     if (host === HOSTS.app) return proxy(req, res, UPSTREAM.app);
     if (host === HOSTS.oauth || host === HOSTS.mcp) {
       const url = new URL(req.url ?? "/", `https://${host}`);
