@@ -509,3 +509,41 @@ describe("O472-M01 · 판별 불가 회전 충돌은 Grant를 폐기하지 않�
     assert.notEqual(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "Grant를 폐기한다");
   });
 });
+
+// O472-M01 MINOR-1 (검수 #492): 재조회 루프가 1회로 줄면 잡히도록, 첫 재조회에는 표식이 없고 두 번째 재조회부터 보이는 경우를 고정한다.
+describe("O472-M01-e · 재조회 횟수 회귀 고정 (adapter)", () => {
+  test("O472-M01-e 첫 재조회에는 소비·의도가 없고 두 번째 재조회부터 보이면, 소비는 Grant 폐기(400), 의도는 invalid_grant(Grant 유지)로 닫는다", async () => {
+    const conflict = (items) => items.map((i) => (i.Update?.Key?.pk === rtPk("rt-x") ? "TransactionConflict" : "None"));
+    for (const [seen, expectErr] of [["consumed", "ConsumeConflictError"], ["intent", "InvalidGrant"]]) {
+      const ddb = r19Setup([{ pk: rtPk("rt-x"), chain: rtPk("rt-x") }]);
+      ddb.client.txReasonsNext = conflict;
+      let afterTx = false;
+      let judgeReads = 0;
+      ddb.client.hook = async (name, input) => {
+        if (name === "TransactWriteCommand") afterTx = true;
+        if (name === "GetCommand" && afterTx && input.Key?.pk === rtPk("rt-x")) {
+          judgeReads += 1;
+          if (judgeReads === 2) {
+            const row = ddb.rawGet(TOK, { pk: rtPk("rt-x") });
+            ddb.rawPut(TOK, seen === "consumed" ? { ...row, consumed: T + 1 } : { ...row, revokeRequested: T });
+          }
+        }
+      };
+      const factory = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: TOK, now: () => T });
+      let err;
+      try {
+        await runInRotationScope(async () => {
+          await factory("RefreshToken").consume("rt-x");
+          await factory("RefreshToken").upsert("rt-y", { grantId: "g-r10", accountId: ACC, clientId: CLI }, 3600);
+        });
+      } catch (e) {
+        err = e;
+      }
+      ddb.client.hook = null;
+      assert.equal(judgeReads >= 2, true, `${seen}: 두 번째 재조회까지 가야 한다`);
+      assert.equal(err?.name, expectErr, `${seen}: 두 번째 재조회에서 판별되어야 한다`);
+      const grantRevoked = ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked !== undefined;
+      assert.equal(grantRevoked, seen === "consumed", `${seen}: Grant 폐기 여부`);
+    }
+  });
+});
