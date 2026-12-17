@@ -35,11 +35,14 @@
 실행 전 `guardAutoReview`가 모든 조건을 확인한다. 하나라도 실패하면 transport를 호출하지 않는다.
 
 1. 모드가 AUTO이고 위임 범위(scope·id·owner)가 있다.
-2. 고정 HEAD: 검수 대상 HEAD SHA가 `expectedHeadSha`와 정확히 같다. 확인 불가면 거부.
+1-1. 위임 검증은 `validateDelegation` 하나만 쓴다. 모드 해석과 실행 가드가 같은 함수를 공유한다. 빈 객체, `scope`·`id`·`owner` 누락, `PR·TASK·F4` 밖의 scope는 모두 MANUAL이며 transport 0회다. 신규 인증 시스템은 도입하지 않는다.
+2. 고정 HEAD: 검수 대상 HEAD SHA가 `expectedHeadSha`와 정확히 같고, 기존 계약대로 소문자 40자 전체 SHA여야 한다. 형식이 다르거나 확인 불가면 거부.
 3. 보호 경로 금지: `scripts/ci/`, `.github/workflows/`, `config/review-policy.json`, `scripts/test-git-rules-contract.mjs`가 변경 파일에 하나라도 있으면 AUTO로 검수하지 않는다. 이 경로는 Owner 확인 대상이다.
 4. 변경 파일 목록이 비어 있거나 확인 불가면 거부(판정 불가를 통과로 보지 않는다).
 5. 독립성: Writer ID와 Reviewer ID가 같거나 식별 불가면 거부.
-6. 중복 실행 방지: 같은 `dedupeKey`(범위 + HEAD)가 진행 중이면 거부.
+6. 중복 실행 방지(M-02): 같은 `dedupeKey`(범위 + HEAD)가 진행 중이면 거부한다. 키가 없거나, 호출자가 준 진행 키 목록을 알 수 없으면 판정 불가로 거부한다.
+   - 이 PoC의 최소 구현은 프로세스 내 진행 키 선점이다. 같은 키의 동시 호출은 transport를 한 번만 부른다. 실패로 끝나도 키를 해제한다.
+   - 프로세스 간 중복, 재시작 후 중복, 이미 끝난 실행의 재실행 제한은 **Adapter 책임**이다. Redis·DB·분산 락은 도입하지 않는다. 실제 Adapter를 연결하기 전에 Adapter가 지속 키 저장소와 실행 전 확인을 보장한다는 증거가 필요하다.
 7. API 예산: `used >= limit`이거나 값을 알 수 없으면 거부.
 
 결과 계약:
@@ -63,7 +66,11 @@ AUTO 결과가 향후 승인된 위험 등급에서 독립 검수 증거로 인�
 | `dedupe_evidence` | 중복 실행 방지 증거 없음 |
 | `approved_risk_grade` | Owner가 해당 위험 등급에서 AUTO 증거 인정을 승인하지 않음 |
 
+- `UNKNOWN` 문자열과 빈 값은 관측 증거가 아니다. 누락으로 센다.
+
 PoC 단계 규칙:
+- 이 함수는 **미래 적격성 계산**이다. 현재 AUTO 결과는 `CURRENT_ADVISORY_STATUS`(`ADVISORY_NOT_ACCEPTED`)로 고정되며, 이 함수 결과로 현재 결과를 인정하지 않는다.
+- 보호 경로 목록의 완전성(정책 파일 경로를 빠짐없이 덮는지)은 실제 Adapter 연결 및 증거 인정 전 필수 조건이다. 현재 목록은 PoC 기준이며 완전하다고 보지 않는다.
 - `approved_risk_grade`는 Owner 승인 전까지 항상 누락이다. 따라서 PoC 결과는 인정되지 않는다.
 - 위 조건은 **인정 조건 계산**만 한다. 기존 외부 검수 인정 조건(`externalCoverProblem`)과 Review Receipt 정책은 바꾸지 않는다.
 - 보호 경로·Owner Gate 대상은 AUTO로 열리지 않는다(조건 3번과 가드 3번). 이 경로는 어떤 승인이 있어도 AUTO 증거로 인정하지 않는다는 점을 별도 결정으로 확정해야 한다.
@@ -78,6 +85,8 @@ PoC 단계 규칙:
 
 ## 7. 검증 상태
 
-- 직접 실행 PASS: `scripts/test-auto-review.mjs` 23개 항목(가짜 transport만 사용).
-- 변경 전 FAIL 증거: 구현 파일이 없는 상태에서 실행해 `ERR_MODULE_NOT_FOUND`로 실패 확인.
+- 직접 실행 PASS: `scripts/test-auto-review.mjs` 46개 항목(가짜 transport만 사용, transport 호출 횟수 직접 단언).
+- 변경 전 FAIL 증거(1차): 구현 파일이 없는 상태에서 `ERR_MODULE_NOT_FOUND`로 실패.
+- 변경 전 FAIL 증거(2차, R2 반례): 위임 빈 객체·필드 누락 9건, 고정 HEAD 형식 2건, 키 상태·키 없음 2건이 FAIL. 같은 키 동시 호출은 두 호출이 모두 transport에 들어가 대기하다 교착(FAIL).
+- 기존 MANUAL 기본값, advisory 표시, 실패 분류(API_OR_USAGE)는 유지하며 PASS로 확인됨.
 - NOT_RUN: 실제 API 호출, 실제 workflow 실행, 실제 모델 추론 강도 확인(외부 비용·승인 경계).
