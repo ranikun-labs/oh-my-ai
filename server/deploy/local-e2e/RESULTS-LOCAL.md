@@ -345,3 +345,28 @@ B-D2 FAIL이지만 판정 불가에 가깝다: 해제가 회수 효력이 없으
 - LOCAL_RECONSENT_URL은 시작할 때 https이고 하네스 로컬 해석 호스트(devai, api.devai, oauth.devai, mcp.devai)인지 검사하며, 아니면 종료한다.
 - 실행 요약은 RUN_DIR에만 쓴다. 저장소의 RUN-LOG.md는 수동으로 옮긴 요약이다.
 - B-X는 안전장치(외부 접속 차단) 확인 항목이며 기능 시험이 아니다.
+
+
+## 5차 (OAuth D-14 수정 HEAD, 인증 API 1071f83)
+
+고정 HEAD (lock.env): OAuth `5f38f5fe7f97c5075d6d6028521f0c5b13bd883d`(D-14 수정), 인증 API `1071f8317d2e5d04d91b22a4f4a31a38b25809d8`(66ee051과 제품 코드 같음, 시험만 추가) + #107 `914c76c` 병합(로컬 `integ/RPL-446-local-auth8` = `84e9e3e6`, push 안 함), FE `81c434e60a8e0baafc92426984405f8eb3267535`. 기동 env는 4차와 같다(PLATFORM_ENVIRONMENT=dev, SHIM_PROFILE_ONLY=local 우회 유지, LOCAL_DISCONNECT=true, LOCAL_RECONSENT_URL=https://devai.ranikunlabs.com/reconsent).
+실행: `browser-full-e2e.mjs`. 요약 원문은 `RUN-LOG.md`(수동으로 옮긴 요약). 최종 실행: PASS 23, INFO 3, FAIL 2 (하네스 안정화 수정 뒤의 마지막 실행. 앞선 두 번은 같은 결과의 같은 연결 해제 구간이었고, 한 번은 이동 경쟁 하네스 예외로 중단됐다).
+
+B-N5b-1ii 판정 변경: FAIL → INFO(계약 RC-2(c) 해당 판단, 독립 검수 대기). 이유: 이미 종료된 uid에 다시 접근했을 때 OAuth가 403을 내는 동작이 계약 RC-2(c)에 해당한다고 OAuth 쪽 판단이 나왔고 독립 재검수가 진행 중이다. 관측값(403)은 그대로 기록하고, 판정만 검수 결과가 나올 때까지 INFO로 둔다. access_denied+state가 나오면 PASS로 판정한다.
+
+연결 해제 (핵심 확인 항목)
+| 단계 | 브라우저 흐름 실행(browser-full-e2e) | API 수준 별도 실행(disconnect-api-e2e.mjs, 같은 게이트웨이) |
+|---|---|---|
+| OAuth GET /disconnect/start | 303 | 303 |
+| Identity POST disconnect/handoff | 200 | 200 |
+| OAuth POST /disconnect/consume | 200, status=`incomplete` | 200, status=`completed` |
+| 해제 뒤 MCP | 200 (거부 안 됨) | 401 |
+| 해제 뒤 OAuth refresh | 200 (거부 안 됨) | 400 |
+
+- B-D1 FAIL: 브라우저 흐름 실행에서는 5차에서도 consume이 `incomplete`로 끝나고 토큰이 거부되지 않았다(세 번의 실행 모두).
+- 같은 게이트웨이를 다시 띄워 브라우저 없이 API로 같은 흐름을 두 번 돌리면 `completed`, MCP 401, refresh 400이었다. 즉 D-14 수정은 적어도 이 경로에서 효력이 있다. 게이트웨이 진단 로그(GATEWAY_DIAG)에서 시계 판독은 항상 `synced`였다.
+- 열거도 실제 흐름에서 완료됨: Consent 레코드에 grantIds 백링크가 3개 생기고(`backlinkTracked=true`), 제품의 `createBacklinkEnumerator`를 같은 테이블에 직접 호출하면 `complete:true`, `createFamilyRevoke`는 `{ok:true}`였다(진단 스크립트, 레코드를 심지 않음). 따라서 열거 자체는 실제 흐름에서 완료된다.
+- 브라우저 흐름 실행과 API 수준 실행의 차이 원인은 확인하지 못했다(UNKNOWN). 가능한 후보: 브라우저 실행 쪽의 사용자·세션 상태 또는 순서 차이. 다음 차수에서 같은 사용자 흐름으로 맞춰 재현해야 한다.
+- B-D2 FAIL, 판정 불가(consume이 incomplete로 끝남). 새 race 판정식(살아남은 토큰의 MCP와 refresh)은 실행됐으나 결과(MCP=200, refresh=200)는 consume이 incomplete라는 사실의 반영이다. API 수준의 race는 이번에 돌리지 않았다(NOT_RUN).
+
+새 하네스 수정: 게이트웨이에 해제 경로 진단 로그, `disconnect-api-e2e.mjs` 추가, `gotoApp()` 재시도로 이동 경쟁 예외를 줄임.

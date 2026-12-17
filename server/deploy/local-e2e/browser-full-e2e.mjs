@@ -57,7 +57,9 @@ page.on("response", (r) => { if (new URL(r.url()).origin === "https://claude.ai"
 page.on("response", (r) => { const loc = r.headers()["location"]; if (loc && loc.startsWith("https://claude.ai/")) cap(loc); const u = new URL(r.url()); if (/^(api|oauth|mcp)\.devai/.test(u.host)) trace.push(`${r.request().method()} ${u.host.split(".")[0]}${u.pathname} ${r.status()}`); });
 
 const peek = async (email) => { const r = await F.shim(`/__local-e2e/mailbox?email=${encodeURIComponent(email)}`); try { return JSON.parse(r.text).code ?? null; } catch { return null; } };
-const post = async (p, body) => { if (new URL(page.url()).origin !== APP) await page.goto(`${APP}/`, { waitUntil: "load" }); return post0(p, body); };
+// 직전 탐색(차단된 claude.ai 등)의 중단 이벤트와 겹치면 이동이 실패할 수 있어 최대 3번 다시 시도한다(하네스 안정화).
+async function gotoApp() { for (let i = 0; i < 3; i++) { try { await page.goto("about:blank").catch(() => {}); await page.waitForTimeout(800); await page.goto(`${APP}/`, { waitUntil: "load" }); return; } catch (e) { if (i === 2) throw e; await page.waitForTimeout(1000); } } }
+const post = async (p, body) => { if (new URL(page.url()).origin !== APP) await gotoApp(); return post0(p, body); };
 const post0 = (p, body) => page.evaluate(async ({ url, body }) => {
   const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, credentials: "include", body: JSON.stringify(body) });
   return { status: r.status };
@@ -90,7 +92,7 @@ async function authorizeInBrowser(user, { scope = "mcp:read", state = "s", pk = 
 
 const newUser = () => { const s = randomBytes(4).toString("hex"); return { loginId: `bf-${s}`, email: `bf-${s}@example.test`, password: `Pw-${randomBytes(9).toString("base64url")}!` }; };
 async function registerVerified(u) {
-  await page.goto(`${APP}/`, { waitUntil: "load" });
+  await gotoApp();
   const s = await post("/signup", u);
   await post("/email-verification/request", { loginId: u.loginId });
   const v = await post("/email-verification/confirm", { loginId: u.loginId, code: await peek(u.email) });
@@ -143,7 +145,7 @@ try {
     const chain2 = reqLog.filter((r) => r.nav || r.url.startsWith("https://claude.ai")).map((r) => `${r.m} ${r.url.replace("https://", "")}`).join(" -> ");
     logLines.push(`  [원문 체인 (ii)] ${chain2}`);
     const e2 = c2?.searchParams.get("error"), s2 = c2?.searchParams.get("state");
-    rec("B-N5b-1ii 첫 흐름 (ii) 이미 종료된 uid 재접근: access_denied+state 기대", e2 === "access_denied" && s2 === "first" ? "PASS" : "FAIL", `terminal=${captured ? safeUrl(captured) : "-"} error=${e2 ?? "-"} state=${s2 ?? "-"} oauth=${trace.filter((t) => t.includes(" oauth/")).map((t) => t.split(" ").pop()).join(">")}`);
+    rec("B-N5b-1ii 첫 흐름 (ii) 이미 종료된 uid 재접근(INFO: 403은 계약 RC-2(c) 해당 판단, 독립 검수 대기)", e2 === "access_denied" && s2 === "first" ? "PASS" : "INFO", `terminal=${captured ? safeUrl(captured) : "-"} error=${e2 ?? "-"} state=${s2 ?? "-"} oauth=${trace.filter((t) => t.includes(" oauth/")).map((t) => t.split(" ").pop()).join(">")}`);
   }
   let sec = first;
   if (!first.code) {

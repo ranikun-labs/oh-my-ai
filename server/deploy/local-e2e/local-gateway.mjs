@@ -170,7 +170,9 @@ const server = https.createServer({ key: fs.readFileSync(keyPath), cert: fs.read
       const url = new URL(req.url ?? "/", `https://${host}`);
       const event = toFunctionUrlEvent(req, await readBody(req), url);
       const handler = host === HOSTS.oauth ? oauthHandler : mcpLambda.handler;
-      return sendResult(res, await handler(event, {}));
+      const result = await handler(event, {});
+      if (host === HOSTS.oauth && url.pathname.startsWith("/disconnect")) console.log(`GATEWAY_DIAG ${req.method} ${url.pathname} status=${result.statusCode} clock=${clock.state()}`); // 진단: 해제 경로의 시계 판독(비밀값 없음)
+      return sendResult(res, result);
     }
     res.writeHead(421, { "content-type": "application/json" });
     res.end('{"gateway":"unknown host"}');
