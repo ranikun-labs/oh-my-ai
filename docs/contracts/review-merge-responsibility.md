@@ -83,18 +83,17 @@
 
 ## 5. Owner 보호 범위 정합 (RPL-540, 근거 RPL-387·RPL-316)
 
-- 판정 정본(코드): `scripts/lib/review-receipt.mjs` `isOwnerConfirmPath`(1314-1331).
-  - 입력은 `scripts/ci/check-rules-snapshot-approval.mjs` `PROTECTED_PATHS`(25-30, 보호 규칙 파일 4개), 신뢰 루트 `GATE_OWNER_TRUST_ROOTS`(67-74), `config/review-policy.json` `delta.owner_confirm_paths`(158-197), 보안 키워드 `delta.boundary_path_keywords`(auth·permission·migration·secret), 예외 `delta.owner_confirm_exceptions`(198-214, advisory 항목만).
+- 판정 정본(코드): `scripts/lib/review-receipt.mjs`의 `isOwnerConfirmPath`.
+  - 입력은 `scripts/ci/check-rules-snapshot-approval.mjs` `PROTECTED_PATHS`(보호 규칙 파일 4개), 신뢰 루트 `GATE_OWNER_TRUST_ROOTS`, `config/review-policy.json`의 `delta.owner_confirm_paths`, 보안 키워드 `delta.boundary_path_keywords`(auth·permission·migration·secret), 예외 `delta.owner_confirm_exceptions`(advisory 항목만).
   - 보호 규칙 파일과 신뢰 루트는 예외로 풀 수 없다(예외 검사 전에 반환).
-- 병합 적용 위치: `verifyReviewReceipt`의 Owner 확인 블록(1588-1603). Owner 확인 경로가 바뀐 PR은 `owner_approval`이 켜진 저장소에서만 AI가 병합할 수 있고, 꺼졌으면 거부한다(1591-1594).
-- 외부 검수 경로도 같은 판정을 쓴다: `externalCoverProblem`(1291-1295), `gateExternalProblem`(1356-1359).
-- oh-my-ai는 `config/review-policy.json` `owner_approval.repos.ranikun-labs/oh-my-ai.logins`(18-24)가 빈 목록이다. 따라서 Owner 확인 경로를 바꾼 PR은 AI가 병합하지 않고 Owner가 직접 병합한다.
-- `instructions/harness.md`는 분류를 설명하는 문서다("보고만 하는 병합"의 "코드가 지키는 보호 목록" bullet). 두 표현이 다르면 더 엄격한 쪽(코드)을 따른다. 이번 정합은 보호 범위를 줄이지 않았고, 문장이 코드 범위를 따라오도록 맞췄다.
-- 이전 drift 기록의 "하네스 가드·훅을 report-only로 본다"는 문장은 정정됐다. 가드·병합 훅은 `owner_confirm_paths`에 있어 Owner 확인 대상이다. advisory 항목만 예외다.
+- 병합 적용 위치: `verifyReviewReceipt`의 Owner 확인 블록. Owner 확인 경로가 바뀐 PR은 `owner_approval`이 켜진 저장소에서만 AI가 병합할 수 있고, 꺼졌으면 거부한다.
+- 외부 검수 경로도 같은 판정을 쓴다: `externalCoverProblem`, `gateExternalProblem`.
+- oh-my-ai는 `config/review-policy.json`의 `owner_approval.repos.ranikun-labs/oh-my-ai.logins`가 빈 목록이다. 따라서 Owner 확인 경로를 바꾼 PR은 AI가 병합하지 않고 Owner가 직접 병합한다.
+- `instructions/harness.md`("보고만 하는 병합")와 Core 스킬 영어 사본(`skills/adaptive-goal-closure/SKILL.md`, `skills/dev-main-flow/SKILL.md`)은 같은 범위를 말한다. 두 표현이 다르면 더 엄격한 쪽(코드)을 따른다.
+- 정정된 drift: 이전 `instructions/harness.md` 문구는 "하네스 가드·훅 변경"을 Owner 확인 없이 병합 후 보고하는 것으로 읽혔다. 현재는 가드·병합 훅·신뢰 루트(`owner_confirm_paths` 포함)를 Owner 확인 대상으로 두고, 보고만 하는 예외는 `owner_confirm_exceptions`에 등록된 advisory 훅으로 한정한다. 영어 Core 스킬 사본도 같은 기준이다.
 - 남은 결정(Owner 대기):
   - D3a: Owner 보호 경로 범위를 줄일지. 이번 정합에서는 축소 없음.
   - D3b: oh-my-ai `owner_approval.logins`에 Owner 계정 등록. AI 실행 계정과 분리해야 한다. 등록 전까지 Owner 확인 경로 변경은 Owner가 직접 병합한다.
-- 이 PR도 `scripts/lib/review-receipt*.mjs`를 바꾸지 않으므로 코드 판정 대상이 아니다(문서·테스트 문구만 변경, 코드·config 수정 없음).
 
 ## 6. 단계 계획과 Rollback
 
