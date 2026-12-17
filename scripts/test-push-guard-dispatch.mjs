@@ -30,12 +30,15 @@ function hookInput(command) {
 }
 
 function dispatch(command) {
+  // RPL-520: 호출자의 클라우드 세션 변수(CLAUDE_CODE_REMOTE)가 비클라우드 기대 케이스를 바꾸지 않도록 자식 env에서 제거한다.
+  const childEnv = { ...process.env, HOME: home, XDG_STATE_HOME: path.join(home, "state"), OH_MY_AI_WORK_START_RUNTIME: "" };
+  delete childEnv.CLAUDE_CODE_REMOTE;
   const r = spawnSync(process.execPath, [cli, "hook", "claude", "PreToolUse"], {
     input: hookInput(command),
     encoding: "utf8",
     cwd: work,
     timeout: 20000,
-    env: { ...process.env, HOME: home, XDG_STATE_HOME: path.join(home, "state"), OH_MY_AI_WORK_START_RUNTIME: "" },
+    env: childEnv,
   });
   const lines = String(r.stdout || "").split("\n").filter(Boolean);
   const last = lines.length ? JSON.parse(lines[lines.length - 1]) : null;
