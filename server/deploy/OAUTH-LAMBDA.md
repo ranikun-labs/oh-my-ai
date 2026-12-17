@@ -45,7 +45,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | E14 | 계정 상태 읽기 (발급·갱신 판정) | `server/oauth/provider-config.mjs:122` (`accountStore.getAccountStatus`) | 예 | 계정 테이블 GetItem |
 | E15 | 재사용 탐지 시 grant 폐기 | `server/oauth/provider-config.mjs:134` (`adapter("Grant").revokeByGrantId`), `dynamo-adapter.mjs:473-475` | 예 | 위 E10·E11·E12 경로로 이어진다 |
 | E16 | 인가 코드·세션·인터랙션 모델 (oidc-provider 내부) | `server/oauth/provider-config.mjs:115` (`ctx.oidc.session.loginTs`), 어댑터 팩토리 `dynamo-adapter.mjs:90-101` | 예 (모델 목록은 provider 기동 뒤 확인) | **UNKNOWN**: `Session#`·`Interaction#` 호출 여부는 실행 로그로만 확인 가능 |
-| E17 | uid·userCode 인덱스 질의 | `dynamo-adapter.mjs:477-480` (`findByUid`, `uid-index`), `:482-485` (`findByUserCode`, `userCode-index`), 질의 `:488-495` | **조건부** | 인터랙션 재개 경로에서만 호출된다고 보인다. 호출처 확정은 UNKNOWN |
+| E17 | uid·userCode 인덱스 질의 | `dynamo-adapter.mjs:477-480` (`findByUid`, `uid-index`), `:482-485` (`findByUserCode`, `userCode-index`), 질의 `:488-495` | `uid-index`는 **필수**, `userCode-index`는 제외 | R7-m1 정정: `uid-index`는 `provider.js:457`(interaction 읽기)과 `token_helpers.js:13`(`checkSessionBinding`)에서 쓰인다고 읽힌다. 줄 번호는 이 행 이전 기준이라 낡았고, 현재 줄은 §3 B-2를 본다. `userCode-index`는 device flow를 쓰지 않아 제외 |
 | E18 | 예약 drain (폐기 재시도 재처리) | `server/oauth/scheduled-drain.mjs:120-124` (Query `revoke-retry-index`), `:88` (`runRevokeRetryScheduled`), `dynamo-adapter.mjs:613-716` (`drainRevokeRetries`, `RevokeRetry#` Get·Update·Delete) | **아님** (미연결) | `scheduled-drain.mjs:15`: 배포 연결은 "CICD 세션 몫, NOT_RUN". `lambda-handler.mjs`는 이 모듈을 import하지 않는다. 연결하면 §3-E 추가 필요 |
 | E19 | 서명 키 (Parameter Store) | `server/oauth/keys.mjs:21-28`, `:52` (`getParameter` 호출), `server/oauth/handler.mjs:25` | 조립 후 (SSM 기본 구현 연결됨) | `getParameter`는 주입이며, 운영 기본값은 `lambda-handler.mjs`의 `defaultLoadGetParameter`(`@aws-sdk/client-ssm`)다. SSM 읽기 권한은 IAM 적용 때 §3-F에 추가해야 한다 |
 | E20 | 함수 자체 로그 | AWS Lambda 기본 실행 로그 (코드에 명시 호출 없음) | 예 | 로그 그룹 `/aws/lambda/<이름>`에 `CreateLogStream`·`PutLogEvents` 필요 |
@@ -86,8 +86,8 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | `Grant#` | 토큰 | Get, Put, Update(폐기 표시), ConditionCheck | 예(발급 시 동의 테이블 `Consent#` Update와 함께 Put, 코드·회전 트랜잭션의 ConditionCheck) | `consent-store.mjs:146-155`(`createGrantBacklink`, Grant Put은 `extraItems`), `dynamo-adapter.mjs:477`·`:513`(ConditionCheck), `:776`·`:1102`(`revokeGrantRecord` Update). `Grant#`의 `destroy`는 Delete 대신 폐기 표시(`:621-625`)라 `Grant#`에 Delete는 없다 |
 | `RevokeRetry#` | 토큰 | Get, Put, Update, Delete | 아니오 | `:821`(Put), `:831`(Get), `:847`(Update), `:1119`(드레인 Delete). 질의는 §B의 `revoke-retry-index`(드레인 연결 뒤) |
 | `RevokedChain#` | 토큰 | Get, Put, ConditionCheck | 예(회전의 ConditionCheck, 폐기 표식 Put) | `:376`(ConditionCheck), `:505`(`rawGet`), `:678`(Put, `:684` TransactWrite) |
-| `Session#` | 토큰 | Get, Put, Delete | 아니오 | oidc-provider 내부 모델. 어댑터 `upsert`(Put)·`find`(Get)·`destroy`(Delete `:650`). **Delete는 oidc-provider가 부른다**: `node_modules/oidc-provider/lib/actions/end_session.js:169`(`session.destroy()`) |
-| `Interaction#` | 토큰 | Get, Put, Delete | 아니오 | **재개 때 `node_modules/oidc-provider/lib/actions/authorization/resume.js:73`(`interactionSession.destroy()`)이 어댑터 `destroy`→Delete를 부른다.** 질의는 `uid-index`(§B-2) |
+| `Session#` | 토큰 | Get, Put, Delete, **Query(`uid-index`)** | 아니오 | oidc-provider 내부 모델. `Session.findByUid` → 어댑터 `findByUid`(`dynamo-adapter.mjs:906-908`) → `uid-index` Query(§B-2, 필수). 어댑터 `upsert`(Put)·`find`(Get)·`destroy`(Delete `:650`). **Delete는 oidc-provider가 부른다**: `node_modules/oidc-provider/lib/actions/end_session.js:169`(`session.destroy()`) |
+| `Interaction#` | 토큰 | Get, Put, Delete, **Query(`uid-index`)** | 아니오 | 세션이 있는 interaction을 읽을 때 `provider.js:457`이 `Session.findByUid`를 부른다(§B-2, 필수). **재개 때 `node_modules/oidc-provider/lib/actions/authorization/resume.js:73`(`interactionSession.destroy()`)이 어댑터 `destroy`→Delete를 부른다.** 질의는 `uid-index`(§B-2) |
 | `LoginInteraction#` | 토큰 | Get, Put, Update | 예(로그인 step2 트랜잭션의 Update) | `login-start.mjs:100`(Put), `:85`(Get), `handoff-step2.mjs:177`(Update, `:204` TransactWrite), `assemble.mjs`의 `loginLoadInteraction`(Get)·`loginStep2`(`interactionKey`) |
 | `DisconnectInteraction#` | 토큰 | Put, Get, Delete | 아니오 | `disconnect-flow.mjs:62`(Put), `:115`(Get), `:145`(Delete) |
 | `DisconnectOp#` | 토큰 | Put(조건부), Get, Update | 아니오 | `disconnect.mjs:131`(Put), `:142`(Get), `:153`(Update). `dynamo-adapter.mjs:183`은 접두사 상수(폐기 표식의 `disconnectKey` 검사) |
@@ -162,21 +162,26 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 - E12 (`dynamo-adapter.mjs:457`). 인덱스 질의는 `LeadingKeys`로 접두사를 제한할 수 없다. 함수 코드가 `Grant#`·`RevokeRetry#` 항목을 건너뛰는 방식에 기댄다 (`:466`). 이 점을 Owner가 알고 승인해야 한다.
 
-### B-2. 조건부: 인터랙션 재개용 인덱스 (호출처 확정 전)
+### B-2. 필수: `uid-index` Query (R7-m1 정정, 이전 문구 "지금은 넣지 않는 쪽을 권한다"는 철회)
 
 ```json
 {
-  "Sid": "OAuthStateInteractionIndexQueryConditional",
+  "Sid": "OAuthStateUidIndexQuery",
   "Effect": "Allow",
   "Action": "dynamodb:Query",
-  "Resource": [
-    "arn:aws:dynamodb:<REGION>:<ACCOUNT_ID>:table/<OAUTH_TOKEN_TABLE>/index/uid-index",
-    "arn:aws:dynamodb:<REGION>:<ACCOUNT_ID>:table/<OAUTH_TOKEN_TABLE>/index/userCode-index"
-  ]
+  "Resource": "arn:aws:dynamodb:<REGION>:<ACCOUNT_ID>:table/<OAUTH_TOKEN_TABLE>/index/uid-index"
 }
 ```
 
-- E17. 정의는 있으나 호출 경로는 인터랙션 연결 뒤 확정된다 (**UNKNOWN**). 인터랙션 연결 PR에서 넣는다. 지금은 넣지 않는 쪽을 권한다.
+이 권한을 빼면 세션이 있는 상태의 동의 단계와 `/token` 교환이 실패한다. 근거(코드를 읽어 확인한 호출 경로이며, 실제 IAM 환경에서 실행해 본 것은 아니다):
+- **인터랙션 읽기.** `node_modules/oidc-provider/lib/provider.js:442-463`의 `#getInteraction`은 `interaction.session?.uid`가 있으면 `this.Session.findByUid(...)`(`:457`)를 부른다. `interactionDetails`(`:254-257`)와 `interactionResult`(`:222-226`)가 이 함수를 쓴다. 우리 동의 단계(`consent-flow.mjs`)는 `provider.interactionDetails`를 부른다. 실패하면 `DENIED`(403)로 끝난다.
+- **어댑터.** `Session.findByUid`(`lib/models/session.js:37-38`) → 어댑터 `findByUid`(`dynamo-adapter.mjs:906-908`) → `findOneByIndex("uid-index", "uid", uid)`(`:916-`, `QueryCommand`, `IndexName: uid-index`).
+- **토큰 조회.** `lib/models/token_helpers.js:7-20`의 `checkSessionBinding`은 토큰에 `expiresWithSession`이 true이면 `Session.findByUid(token.sessionUid)`(`:13`)를 부른다. 이 호출은 `AuthorizationCode`·`AccessToken`·`RefreshToken` 등의 `find`가 한다(`lib/models/authorization_code.js:38-39`, `access_token.js:26`, `refresh_token.js:57`).
+  - `expiresWithSession`의 기본 구현은 `offline_access` 범위가 없으면 true다(`lib/helpers/defaults.js:309-311`). 이 저장소의 `server/oauth/*.mjs`는 이 설정을 바꾸지 않는다(검색 결과 0건). 우리 범위는 `mcp:read` 하나라서 기본값으로 true다.
+  - 그래서 `/token`의 코드 교환과 oidc-provider를 거치는 토큰 조회는 `uid-index` Query를 쓴다고 읽힌다. 토큰에 `expiresWithSession`이 실제로 저장되는지는 저장 항목으로 확인하지 못했다 (**UNKNOWN**: 코드 읽기 기준. 로컬 E2E는 모든 권한이 열린 DynamoDB Local이라 이 부분의 증거가 되지 못한다). MCP 서버의 접근 토큰 검증은 별도 검증기(`verify-access.mjs`)가 테이블을 직접 읽으므로 이 경로와 다르다.
+- 인덱스 Query는 `LeadingKeys`로 접두사를 제한할 수 없다(§B와 같다). 이 점을 Owner가 알고 승인해야 한다.
+
+`userCode-index`는 계속 제외한다. device flow(`urn:ietf:params:oauth:grant-type:device_code`)를 쓰지 않기 때문이다(클라이언트 `grant_types`는 `authorization_code`·`refresh_token`뿐, `assemble.mjs`의 `clients`). 어댑터의 `findByUserCode`(`dynamo-adapter.mjs:911-914`)를 부르는 경로가 없다는 것은 코드 검색 기준이다. 이전 JSON에 있던 `userCode-index` 항목은 지웠다.
 
 ### C. 계정 상태 테이블 (쓰기 없음: GetItem + 발급 트랜잭션의 ConditionCheckItem)
 
