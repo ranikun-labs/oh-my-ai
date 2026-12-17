@@ -63,6 +63,10 @@ export function changedAfterStart(record, startedAtMs, transactionId) {
   if (!isNumber(record?.changedAt)) return false;
   return record.changedAt >= startedAtMs;
 }
+function resolveChangeStamp(values) {
+  if (values === undefined || typeof values[":chg"] !== "function") return values;
+  return { ...values, ":chg": values[":chg"]() };
+}
 export function withChangedAt(update, atMs, transactionId) {
   const names = { ...update.ExpressionAttributeNames, "#chg": CHANGED_AT_ATTR };
   const values = { ...update.ExpressionAttributeValues, ":chg": atMs };
@@ -96,7 +100,8 @@ async function writeConsentGeneration(client, commands, tableName, clientId, con
           ExpressionAttributeNames: { "#e": "epoch" },
           ...(cur === 0 ? {} : { ExpressionAttributeValues: { ":cur": cur } }),
         } },
-        { Update: { TableName: tableName, ...consentUpdate } },
+        // 변경 표식의 시각은 보내기 직전에 읽는다(쓰기 시점이 기준이다. 만든 시점이 아니다). 함수로 넘긴 값만 여기서 푼다.
+        { Update: { TableName: tableName, ...consentUpdate, ExpressionAttributeValues: resolveChangeStamp(consentUpdate.ExpressionAttributeValues) } },
       ],
     }));
     return { written: true };
@@ -463,7 +468,7 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
           ConditionExpression: `(attribute_not_exists(#ca) OR #ca < :new) AND (attribute_not_exists(#dc) OR #dc < :new) AND ${dcCondition}`,
           ExpressionAttributeNames: { "#ca": "consentedAt", "#ttl": "ttl", "#aid": "accountId", "#cid": "clientId", "#res": "resource", "#scp": "scope", "#dc": "disconnectedAt", "#cr": "consentRef", "#bt": "backlinkTracked", "#vt": "consentVersion" },
           ExpressionAttributeValues: { ":new": consentedAt, ":ttl": consentTtl(consentedAt), ":acc": accountId, ":cli": clientId, ":res": resource, ":scp": scope, ":ref": consentRef, ":true": true, ":vt": vt, ...(seenDc === undefined ? {} : { ":seenDc": seenDc }) },
-        }, nowMs(), transactionId), recheckFreshness);
+        }, nowMs, transactionId), recheckFreshness);
       } catch (err) {
         // 결과 불명(타임아웃 등)은 재조회로 적용 여부를 본다. 세대 전환은 한 트랜잭션이라 동의가 적용됐으면 에폭도 함께 올랐다.
         void err;
@@ -549,7 +554,7 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
           ConditionExpression: plan.cond,
           ExpressionAttributeNames: Object.fromEntries(plan.names.map((n) => [n, ALL_DISCONNECT_NAMES[n]])),
           ExpressionAttributeValues: plan.values,
-        }, nowMs()));
+        }, nowMs));
         if (outcome.written) return { markerOk: true, markerWritten: true };
       }
       return { markerOk: false, markerWritten: false, reason: "unsettled" };
