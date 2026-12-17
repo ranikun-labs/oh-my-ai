@@ -3,7 +3,7 @@
 //   node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard|high|gate|expert>
 //       --reviewer-provider <codex|claude> --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n>
 //       --reviewer-id <id> --writer-id <id>   (--reviewer-provider 생략 시 claude)
-//       [--reviewer-effort-effective <low|medium|high|xhigh|max>]   (RPL-460: 검수자가 적은 강도. RPL-544: effort_evidence=self_reported 로 저장되며 STRICT 등급(high·gate)에서는 관측 강도로 인정하지 않는다. 생략 시 UNKNOWN)
+//       [--reviewer-effort-effective <low|medium|high|xhigh|max>]   (RPL-460: 검수자가 적은 강도. RPL-544: effort_evidence=self_reported 로 저장되며 관측 강도로 쓰지 않는다(RPL-544 P2: 병합 적격은 요청 강도로 본다). 생략 시 UNKNOWN)
 //       ※ CLI 는 관측을 스스로 증명하지 못한다. 호출자가 런타임에서 본 값을 넘기는 것이고, 넘긴 값의 진위는 여기서 확인하지 않는다.
 //       [--codex-runner-result <json 파일>]   (RPL-401: Codex 검수 실행 결과. --reviewer-provider codex 일 때만. 결과의 reviewBinding(repo·pr·headSha·reviewerId)이 --repo·--pr·--sha·--reviewer-id 와 모두 같고 model·effort·threadId·turnId 가 맞을 때만 강도를 runtime_observed 로 기록한다. 아니면 UNKNOWN 유지. --reviewer-effort-effective 와 함께 쓸 수 없다)
 //           ※ 신뢰 한계: 실행 결과 JSON 은 서명 없는 로컬 파일이다. 같은 권한의 사람이 직접 만들 수 있으므로 위조 방지가 아니다. 바인딩은 다른 PR·HEAD·검수자의 결과를 실수로 재사용하는 것만 막는다.
@@ -233,7 +233,8 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
   const file = writeReviewReceipt(receipt, { root: receiptRoot(env) });
   // 저장은 기록일 뿐이다. 통과 여부는 같은 기준으로 바로 알려 준다(거부된 영수증도 감사용으로 남긴다).
   const ctx = buildCheckContext(receipt, { root: receiptRoot(env), cwd: process.cwd() });
-  const check = checkReceipt(receipt, { repo: opts.repo, pr: opts.pr, sha: opts.sha }, loadReviewPolicy(policyPath), loadPrivateReviewGrades(env), ctx);
+  // RPL-544 P2: 기록 직후 사전 판정도 병합 경로와 같은 요청 적격성 기준을 쓴다(관측 UNKNOWN 만으로 거부하지 않는다).
+  const check = checkReceipt(receipt, { repo: opts.repo, pr: opts.pr, sha: opts.sha }, loadReviewPolicy(policyPath), loadPrivateReviewGrades(env), ctx, { eligibilityEffort: "requested" });
   // 외부 영수증은 PR base 와 변경 파일을 알아야 판정할 수 있어 기록 시점에는 최종 판정을 내리지 않는다(verify 가 판정한다).
   if (receipt.reviewer_provider === "external") {
     return { file, ok: check.ok, message: "외부 검수 기록 저장. 병합 가능 여부는 verify(PR base·변경 파일 확인)가 판정합니다" };

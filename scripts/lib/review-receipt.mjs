@@ -75,7 +75,8 @@ export const GATE_OWNER_TRUST_ROOTS = Object.freeze([
 export const FALLBACK_EVIDENCE_MODE = Object.freeze({ default: "STRICT", grades: Object.freeze({ low: "ADVISORY" }) });
 // 판정 세 갈래 라벨(결과 evidence 필드): observed(관측 강도로 판정), policy-proof(관측 강도 + 비공개 정책 대조),
 // unknown-advisory(강도 미확인, ADVISORY 허용, 경고 1회), unknown-no-condition(강도 조건 없는 등급이라 UNKNOWN 무관).
-export const EVIDENCE_PATH = Object.freeze({ observed: "observed", selfReported: "self-reported", policyProof: "policy-proof", unknownAdvisory: "unknown-advisory", unknownNoCondition: "unknown-no-condition" });
+// RPL-544 P2: requestedEligible = 관측 강도는 UNKNOWN 이지만 요청 모델·강도가 정책에 맞아 적격으로 판정했다(관측 증거 아님).
+export const EVIDENCE_PATH = Object.freeze({ observed: "observed", policyProof: "policy-proof", unknownAdvisory: "unknown-advisory", unknownNoCondition: "unknown-no-condition", requestedEligible: "requested-eligible" });
 export function advisoryVia(grade) {
   return grade === "low" ? UNKNOWN_ALLOW_LABEL : `ADVISORY+${grade}`;
 }
@@ -699,36 +700,40 @@ export function effortRank(policy, effort) {
 // RPL-460: 영수증의 강도 세 값. 옛 영수증(필드 1개: reviewer_effort)은 requested=reviewer_effort, effective=UNKNOWN, evidence=requested_only 로 읽는다.
 // 관측 강도(effective 값)는 evidence 가 runtime_observed 일 때만 인정한다. 그 밖에는 UNKNOWN 으로 낮춘다(fail-closed).
 // RPL-544 읽기 호환(저장 파일은 다시 쓰지 않는다): 바인딩 없는 runtime_observed 는 수동 플래그로 들어온 옛 기록이므로 self_reported 로 읽는다.
-//   self_reported 는 ADVISORY 등급(strict=false)에서만 declared 값을 쓰고, STRICT 등급(strict=true)에서는 UNKNOWN 으로 낮춘다.
+//   RPL-544 P2: self_reported 는 검수자 자기 신고이므로 관측 강도(effective)로 쓰지 않는다. 등급과 무관하게 UNKNOWN 이다.
 export function effortEvidenceOf(r) {
   const evidence = r.effort_evidence ?? "requested_only";
   if (evidence === "runtime_observed" && r.codex_runner_binding === undefined) return "self_reported";
   return evidence;
 }
-export function effortFields(r, { strict = false } = {}) {
+export function effortFields(r) {
   const requested = r.reviewer_effort_requested ?? r.reviewer_effort;
   const evidence = effortEvidenceOf(r);
   const declared = r.reviewer_effort_effective ?? EFFORT_UNKNOWN;
-  const trusted = evidence === "runtime_observed" ? runnerBindingMatches(r) : evidence === "self_reported" && !strict;
-  return { requested, effective: trusted ? declared : EFFORT_UNKNOWN, evidence };
-}
-// RPL-544: 등급이 STRICT(high·gate 등)면 자기 신고 강도를 인정하지 않는다. ADVISORY 등급은 기존 동작을 유지한다.
-export function strictEffortFor(opts, grade) {
-  return evidenceModeFor(opts?.branchPolicy ?? null, grade) === "STRICT";
+  return { requested, effective: evidence === "runtime_observed" && runnerBindingMatches(r) ? declared : EFFORT_UNKNOWN, evidence };
 }
 
 // RPL-544 R2 M-01: 재평가(replay) 전용 "요청 적격성" 판정. 관측 강도가 UNKNOWN 인 내부 기록에서, 요청 강도가 정해진 단계 값일 때만 참이다.
 // 이 경로는 요청한 모델·강도가 등급 정책에 맞는지만 본다. 관측 증거가 아니며 기록의 effective·evidence 필드를 바꾸지 않는다.
-// checkReceipt 는 opts.eligibilityEffort === "requested" 일 때만 이 값을 쓴다. 병합 경로(verifyReviewReceipt·서버 판정)는 이 옵션을 넘기지 않는다.
-export function requestedEligibilityApplies(r, { strict = false } = {}) {
+// checkReceipt 는 opts.eligibilityEffort === "requested" 일 때만 이 값을 쓴다. RPL-544 P2 이후 병합 경로(verifyReviewReceipt)도 이 옵션을 넘긴다. 서버 판정(skipReviewerPolicy)은 넘기지 않는다.
+export function requestedEligibilityApplies(r) {
   if (!r || typeof r !== "object" || r.reviewer_provider === EXTERNAL_PROVIDER) return false;
-  const ef = effortFields(r, { strict });
+  const ef = effortFields(r);
   return ef.effective === EFFORT_UNKNOWN && typeof ef.requested === "string" && EFFORT_LEVELS.includes(ef.requested);
 }
-// 판정에 쓰는 강도. 요청 적격성 옵션이 켜지고 관측 강도가 UNKNOWN 이면 요청 강도를 쓴다(관측으로 위장하지 않는다).
-function coverEffort(r, opts = {}, grade = null) {
-  const strict = grade !== null && strictEffortFor(opts, grade);
-  return opts.eligibilityEffort === "requested" && requestedEligibilityApplies(r, { strict }) ? effortFields(r).requested : effortFields(r, { strict }).effective;
+// RPL-544 P2 판정 튜플. 병합 경로(eligibilityEffort "requested")에서 관측 강도가 UNKNOWN 이면 요청 강도로 적격을 본다.
+// requestedMode 는 "요청 적격으로 판정했다"는 표시다. 관측 강도 필드는 바꾸지 않는다(관측으로 위장하지 않는다).
+// 요청 강도가 정책 단계 밖이면 requestedMode 가 false 로 남고, reviewerCovers 가 차단한다.
+function coverTuple(r, opts = {}) {
+  const fields = effortFields(r);
+  const requestedMode = opts.eligibilityEffort === "requested" && requestedEligibilityApplies(r);
+  return {
+    provider: r.reviewer_provider ?? DEFAULT_PROVIDER,
+    model: r.reviewer_model,
+    effort: requestedMode ? fields.requested : fields.effective,
+    requested: fields.requested,
+    requestedMode,
+  };
 }
 
 // RPL-401: Codex 실행 결과에서 온 관측 강도는 그 결과가 가리킨 검수(repo·PR·HEAD·검수자)와 영수증이 같을 때만 인정한다.
@@ -1007,6 +1012,11 @@ const SERVER_LEGACY_CHECK_GRADES = Object.freeze(["standard", "gate"]);
 
 function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
   const unknownEffort = tuple.effort === EFFORT_UNKNOWN;
+  // RPL-544 P2 fail-closed: 병합 경로에서 관측 강도가 UNKNOWN 인데 요청 강도가 정책 단계가 아니면(누락·오타 포함) 적격으로 보지 않는다.
+  // 이 경우 ADVISORY 완화(effortIndependentCover)로 넘기지 않는다.
+  if (opts.eligibilityEffort === "requested" && unknownEffort) {
+    return { ok: false, reason: RECEIPT_REASON.evidence, message: `${EVIDENCE_TAG}: 요청 강도(${tuple.requested ?? "없음"})가 정책의 강도 단계가 아니라 적격성을 판정하지 못했습니다(fail-closed)` };
+  }
   const relaxed = unknownEffortAllowedFor(opts.repo, opts.base, grade, opts.branchPolicy ?? null);
   // 서버 측(skipReviewerPolicy): 모델·강도 등급 판정은 생략하되, 강도 미확인 영수증은 강도 무관 등급에서만 통과시킨다(비공개 정책 없이도 판정 가능).
   // 서버는 base 를 받지 않으므로 RPL-460 규칙(강도 조건 없는 low 통과)을 그대로 쓴다. 로컬 판정의 dev+low 완화와 별개다.
@@ -1044,7 +1054,8 @@ function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
     const canonical = { ...tuple, model: alias.id ?? tuple.model };
     if (unknownEffort) return effortIndependentCover(canonical, grade, policy, privatePolicy, relaxed);
     // RPL-511: 미등록·식별 불가 모델은 ADVISORY 완화에서만 경고로 통과한다. 후보가 0개(unmatched)일 때만 여기에 온다.
-    if (relaxed && !isRegisteredModel(privatePolicy, policyProvider, canonical.model)) {
+    // RPL-544 P2: 요청 적격성으로 판정할 때는 미등록 모델을 완화로 통과시키지 않는다(정책 밖 모델 = 차단).
+    if (relaxed && !tuple.requestedMode && !isRegisteredModel(privatePolicy, policyProvider, canonical.model)) {
       return { ok: true, via: `${advisoryVia(grade)} · 모델 미등록`, warning: unregisteredWarning(grade, provider, canonical.model) };
     }
     const named = `${provider}(${policyProvider})/${canonical.model}@${tuple.effort}`;
@@ -1134,10 +1145,7 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
   if (baseStrict) return fail(RECEIPT_REASON.rejected, `기준 full 검수 기록: ${baseStrict}`);
   const cover = base.reviewer_provider === EXTERNAL_PROVIDER
     ? externalCover(base, base.grade, opts, policy)
-    : reviewerCovers(
-      { provider: base.reviewer_provider, model: base.reviewer_model, effort: coverEffort(base, opts, base.grade), requested: effortFields(base).requested },
-      base.grade, policy, privatePolicy, opts,
-    );
+    : reviewerCovers(coverTuple(base, opts), base.grade, policy, privatePolicy, opts);
   if (!cover.ok) return fail(cover.reason, `기준 full 검수 기록 검수자가 현재 정책을 통과하지 않습니다: ${cover.message}`);
   // RPL-366 MAJOR-03: 외부 full 이 기준이거나 Delta 가 외부면(내부든 외부든) 기준 SHA 가 검수 HEAD 의 조상이어야 한다.
   if (receipt.reviewer_provider === EXTERNAL_PROVIDER || base.reviewer_provider === EXTERNAL_PROVIDER) {
@@ -1460,10 +1468,7 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   const external = receipt.reviewer_provider === EXTERNAL_PROVIDER;
   const cover = external
     ? externalCover(receipt, grade, opts, policy)
-    : reviewerCovers(
-      { provider: receipt.reviewer_provider ?? DEFAULT_PROVIDER, model: receipt.reviewer_model, effort: coverEffort(receipt, opts, grade), requested: effortFields(receipt).requested },
-      grade, policy, privatePolicy, opts,
-    );
+    : reviewerCovers(coverTuple(receipt, opts), grade, policy, privatePolicy, opts);
   if (!cover.ok) return cover;
   if (isDelta && !ctx) return fail(RECEIPT_REASON.insufficient, "delta 검수는 PR 이력 맥락(ctx) 없이 판정할 수 없습니다(fail-closed)");
   if (isDelta) {
@@ -1497,11 +1502,11 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   // 강도 조건이 없는 등급의 UNKNOWN 통과는 unknown-no-condition 이다.
   if (cover.via) return { ok: true, via: cover.via, evidence: EVIDENCE_PATH.unknownAdvisory, warning: cover.warning ?? advisoryWarning(grade) };
   // RPL-401 F2: 라벨은 저장 필드가 아니라 실제로 인정한 강도(effortFields, 바인딩·출처 검사 통과 값)로 정한다.
-  // RPL-544: 자기 신고(self_reported)로 인정한 강도는 관측(observed)이라고 쓰지 않는다.
-  const fields = effortFields(receipt, { strict: strictEffortFor(opts, grade) });
-  const evidence = fields.effective === EFFORT_UNKNOWN
+  // RPL-544 P2: 요청 강도로 적격을 본 판정은 관측(observed)이라고 쓰지 않는다. 관측 강도는 여전히 UNKNOWN 이다.
+  if (!external && coverTuple(receipt, opts).requestedMode) return { ok: true, evidence: EVIDENCE_PATH.requestedEligible };
+  const observed = effortFields(receipt).effective !== EFFORT_UNKNOWN;
+  const evidence = !observed
     ? EVIDENCE_PATH.unknownNoCondition
-    : fields.evidence === "self_reported" ? EVIDENCE_PATH.selfReported
     : privatePolicy !== null && privatePolicy !== undefined ? EVIDENCE_PATH.policyProof : EVIDENCE_PATH.observed;
   return { ok: true, evidence };
 }
@@ -1612,7 +1617,8 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   } catch (e) {
     return { ok: false, stopped_reason: e.reason ?? RECEIPT_REASON.policy, message: e.message };
   }
-  const result = checkReceipt(receipt, { repo, pr, sha }, policy, privatePolicy, ctx, { base, repo, branchPolicy: bp, externalChanged, externalReason });
+  // RPL-544 P2: 병합 경로는 관측 강도 UNKNOWN 만으로 차단하지 않고 요청 강도로 적격을 판정한다(훅·pr-finish·CLI 공통).
+  const result = checkReceipt(receipt, { repo, pr, sha }, policy, privatePolicy, ctx, { base, repo, branchPolicy: bp, externalChanged, externalReason, eligibilityEffort: "requested" });
   if (!result.ok) return { ok: false, stopped_reason: result.reason, message: result.message };
   // RPL-495: UNKNOWN 이 허용 사유로 통과했으면 판정 출력에 그 사유를 명시한다(요청값을 실제 강도로 기록하지 않는다).
   // RPL-511: 판정 라벨(evidence)과 경고(warning, 한 번만 출력)를 함께 돌려준다.
