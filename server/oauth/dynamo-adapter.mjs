@@ -240,6 +240,9 @@ export const DEFAULT_RETRY = Object.freeze({
   maxTotalMs: 1500,
 });
 const realSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// O472-M01: TransactionConflict는 상대 확정 트랜잭션이 아직 진행 중일 수 있어 판별을 짧게 재조회한다(총 약 80ms).
+const AMBIGUOUS_CONSUME_READS = 3;
+const AMBIGUOUS_CONSUME_RECHECK_MS = 40;
 
 // 폐기 확정 쓰기만 상한이 있는 재시도를 한다. 지수 backoff + full jitter, 총 대기 상한을 둔다.
 // 끝내 실패하면 마지막 오류를 던진다(fail-closed). 재시도 대상은 스로틀과 트랜잭션 충돌뿐이다.
@@ -472,6 +475,25 @@ class DynamoAdapter {
     }
   }
 
+  /**
+   * O472-M01: 소비 충돌의 상대(회전·/revoke 확정)를 강한 일관성으로 판별한다.
+   * 반환: "absent"(RT 없음) · "consumed"(재사용 증거) · "intent"(폐기 의도·사슬 표식, 미소비) · "undecided"(판별 불가).
+   * TransactionConflict는 상대 확정이 아직 진행 중일 수 있어 짧게 재조회한다. 그 밖의 사유는 1회만 본다(기존 동작).
+   */
+  async judgeConsumeConflict(consumePk, consumeCode) {
+    const reads = consumeCode === "TransactionConflict" ? AMBIGUOUS_CONSUME_READS : 1;
+    for (let i = 0; i < reads; i += 1) {
+      if (i > 0) await realSleep(AMBIGUOUS_CONSUME_RECHECK_MS);
+      const row = await this.rawGet(consumePk);
+      if (row === undefined) return "absent";
+      if (row.consumed !== undefined) return "consumed";
+      const chain = typeof row.chain === "string" ? row.chain : undefined;
+      const chainMarked = chain !== undefined && (await this.rawGet(pkFor("RevokedChain", chain))) !== undefined;
+      if (row.revokeRequested !== undefined || chainMarked) return "intent";
+    }
+    return "undecided";
+  }
+
   async transact(items, { consumeIndex, grantCheckIndex, grantId, consumePk, chainCheckIndex = -1 }) {
     try {
       await this.send(new this.c.TransactWriteCommand({ TransactItems: items }));
@@ -489,13 +511,12 @@ class DynamoAdapter {
         if (consumePk !== undefined) {
           // O472-R20-M01: 폐기 진행 중인(의도 또는 사슬 표식이 있는) 미소비 RT의 회전 경합은 재사용 탐지가 아니다.
           // grant를 폐기하지 않고 회전만 거부한다. 소비된 RT의 재사용은 아래 기존 경로(grant 폐기)를 그대로 탄다.
-          const row = await this.rawGet(consumePk);
-          if (row === undefined) throw new errors.InvalidGrant({ detail: "폐기된 refresh token으로 회전할 수 없다" });
-          const chain = typeof row.chain === "string" ? row.chain : undefined;
-          const chainMarked = chain !== undefined && (await this.rawGet(pkFor("RevokedChain", chain))) !== undefined;
-          if (row.consumed === undefined && (row.revokeRequested !== undefined || chainMarked)) {
-            throw new errors.InvalidGrant({ detail: "폐기 진행 중인 refresh token의 회전을 거부한다(grant 유지)" });
-          }
+          const verdict = await this.judgeConsumeConflict(consumePk, consumeCode);
+          if (verdict === "absent") throw new errors.InvalidGrant({ detail: "폐기된 refresh token으로 회전할 수 없다" });
+          if (verdict === "intent") throw new errors.InvalidGrant({ detail: "폐기 진행 중인 refresh token의 회전을 거부한다(grant 유지)" });
+          // O472-M01: TransactionConflict인데 재조회 뒤에도 소비·의도 중 어느 쪽인지 판별되지 않으면 grant를 폐기하지 않는다.
+          // 재사용인지 확정할 수 없으므로 재시도 가능한 503으로 닫는다(계약 §4.3 6단계: 판별 전 폐기 금지).
+          if (verdict === "undecided" && consumeCode === "TransactionConflict") throw new StorageUnavailableError(err);
         }
         await this.revokeGrantRecord(grantId);
         throw new ConsumeConflictError();

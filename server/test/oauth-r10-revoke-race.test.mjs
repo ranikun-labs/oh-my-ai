@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { createFakeDynamo, commands as fakeCommands } from "./oauth/fake-dynamo.mjs";
-import { createDynamoAdapterFactory, pkFor, runInRevocationScope, runInRotationScope, StorageUnavailableError } from "../oauth/dynamo-adapter.mjs";
+import { ConsumeConflictError, createDynamoAdapterFactory, pkFor, runInRevocationScope, runInRotationScope, StorageUnavailableError } from "../oauth/dynamo-adapter.mjs";
 
 const TOK = "r10-token-table";
 const ACC = "test-only-account";
@@ -447,5 +447,65 @@ describe("O472-R20-A · 레코드 없는 RT 폐기 멱등 응답의 안전 조�
     await runInRevocationScope(() => adapter.destroy("rt-absent"));
     assert.equal(JSON.stringify(ddb.dump()), before, "없는 RT 폐기는 아무 행도 바꾸지 않는다");
     assert.equal(await rotationAttemptR19(ddb, "rt-other", "rt-o2"), "rotated", "다른 사슬의 RT는 그대로 회전된다");
+  });
+});
+
+// O472-M01 · 회전 충돌의 상대를 판별할 수 없으면(표식·소비 흔적 없음) Grant를 폐기하지 않고 503으로 닫는다.
+// Owner 결정(2026-12-17): 짧게 재조회한 뒤 판별 불가면 StorageUnavailableError. 재조회 중 확정이 보이면 그 규칙을 따른다.
+describe("O472-M01 · 판별 불가 회전 충돌은 Grant를 폐기하지 않는다 (adapter)", () => {
+  const conflictOn = (id) => (items) => items.map((i) => (i.Update?.Key?.pk === rtPk(id) ? "TransactionConflict" : "None"));
+
+  async function rotateOnceM01(ddb, consumeId, successorId) {
+    const factory = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: TOK, now: () => T });
+    try {
+      await runInRotationScope(async () => {
+        await factory("RefreshToken").consume(consumeId);
+        await factory("RefreshToken").upsert(successorId, { grantId: "g-r10", accountId: ACC, clientId: CLI }, 3600);
+      });
+      return undefined;
+    } catch (err) {
+      return err;
+    }
+  }
+
+  test("O472-M01-a 표식·소비 흔적 없이 충돌이 판별 불가면 503으로 닫고 Grant를 폐기하지 않으며 새 RT를 발급하지 않는다", async () => {
+    const ddb = r19Setup([{ pk: rtPk("rt-x"), chain: rtPk("rt-x") }]);
+    ddb.client.txReasonsNext = conflictOn("rt-x");
+    const err = await rotateOnceM01(ddb, "rt-x", "rt-y");
+    assert.equal(err instanceof StorageUnavailableError, true, "판별 불가면 재시도 가능한 503으로 닫는다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "Grant를 폐기하지 않는다");
+    assert.equal(ddb.rawGet(TOK, { pk: rtPk("rt-y") }), undefined, "새 RT를 발급하지 않는다");
+    assert.equal(ddb.rawGet(TOK, { pk: rtPk("rt-x") }).consumed, undefined, "소비 기록도 남지 않는다");
+  });
+
+  test("O472-M01-b 재조회 중 상대의 소비가 보이면 재사용 경로로 Grant를 폐기한다", async () => {
+    const ddb = r19Setup([{ pk: rtPk("rt-x"), chain: rtPk("rt-x") }]);
+    const base = conflictOn("rt-x");
+    ddb.client.txReasonsNext = (items) => {
+      ddb.rawPut(TOK, { ...ddb.rawGet(TOK, { pk: rtPk("rt-x") }), consumed: T + 1 }); // 상대가 먼저 소비를 확정했다
+      return base(items);
+    };
+    const err = await rotateOnceM01(ddb, "rt-x", "rt-y");
+    assert.equal(err instanceof ConsumeConflictError, true, "소비된 행이 보이면 기존 재사용 경로");
+    assert.notEqual(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "재사용이므로 Grant를 폐기한다");
+  });
+
+  test("O472-M01-c 재조회 중 폐기 의도나 사슬 표식이 보이면 invalid_grant만 반환하고 Grant는 유지한다", async () => {
+    const ddb = r19Setup([{ pk: rtPk("rt-x"), chain: rtPk("rt-x") }]);
+    const base = conflictOn("rt-x");
+    ddb.client.txReasonsNext = (items) => {
+      ddb.rawPut(TOK, { ...ddb.rawGet(TOK, { pk: rtPk("rt-x") }), revokeRequested: T }); // 상대 폐기 확정이 보인다
+      return base(items);
+    };
+    const err = await rotateOnceM01(ddb, "rt-x", "rt-y");
+    assert.equal(err?.name, "InvalidGrant", "폐기 진행 중이면 invalid_grant");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "Grant는 유지한다");
+  });
+
+  test("O472-M01-d ConditionalCheckFailed이고 행이 소비됐으면 기존대로 Grant를 폐기한다(확정된 패배 경로 변경 없음)", async () => {
+    const ddb = r19Setup([{ pk: rtPk("rt-x"), chain: rtPk("rt-x"), consumed: T + 1, successor: rtPk("rt-z") }]);
+    const err = await rotateOnceM01(ddb, "rt-x", "rt-y");
+    assert.equal(err instanceof ConsumeConflictError, true, "소비된 RT의 회전은 재사용이다");
+    assert.notEqual(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "Grant를 폐기한다");
   });
 });
