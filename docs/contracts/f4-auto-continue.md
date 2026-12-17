@@ -218,7 +218,9 @@
   - invariant_key는 `writer:<결과 code 소문자>`다. 같은 code의 실패를 같은 원인으로 센다. 원인이 다른데 code가 같으면 과잉 정지가 날 수 있다(알려진 한계).
   - 성공(`SUCCEEDED`), `BLOCKED`, `INDETERMINATE`는 기록하지 않는다. 결과를 알 수 없는 실패를 "실패 횟수"로 세지 않기 위해서다.
   - 기록 결과는 결과 객체에 `ledgerKey`(기록한 key)와 `failureLedger`(판정 status·code·occurrences)로 붙는다.
-  - 기록이 throw하면(예: scope 형식 거부, 장부 손상) 결과를 `INDETERMINATE / FAILURE_LEDGER_WRITE_FAILED`(`retryAllowed: false`)로 바꾼다. 기록되지 않은 실패를 재시도 가능으로 두지 않는다(fail closed).
+  - 기록은 `await`하며, 결과가 `recorded === true`일 때만 기록된 것으로 본다(RPL-543).
+  - 기록이 throw·reject하거나(예: scope 형식 거부, 장부 손상), 결과에 `recorded === true`가 없으면 결과를 `INDETERMINATE / FAILURE_LEDGER_WRITE_FAILED`(`retryAllowed: false`)로 바꾼다. 기록되지 않은 실패를 재시도 가능으로 두지 않는다(fail closed).
+  - **App Server 완료 경로의 FAILED는 장부에 기록하지 않는다(RPL-543, 현재 동작).** `f4-auto-continue`의 `onCompletion`은 Attempt를 `FAILED`로만 바꾸고 장부를 쓰지 않는다. 그래서 그 Attempt에는 `invariantKey`가 없고, 이후 재dispatch는 아래 "정지" 항목의 "`FAILED` Attempt에 `invariantKey`가 없으면" 규칙으로 `STOPPED / FAILURE_LEDGER_UNAVAILABLE`로 멈춘다(fail closed). 기록 주체와 key 체계(App Server 실패를 어떤 원인으로 셀지)는 설계가 필요하므로 후속 티켓으로 둔다. 그 전까지 게이트를 켠 상태의 App Server FAILED Attempt는 자동으로 이어지지 않고 Owner 확인을 기다린다. 이 동작의 자동 검증은 F3(키 없는 FAILED)이 게이트 판정을 덮고, App Server 실제 연동은 NOT_RUN이다.
 - **정지 (자동 이어가기 전 확인)**: `deps.failureGate({taskId, invariantKey})`가 주입된 경우 다음 두 지점에서 장부를 읽는다.
   1. `continueFrom`: 다음 READY 업무를 dispatch하기 전. 그 업무의 Attempt가 `FAILED`일 때만 검사한다.
   2. `dispatchLocked`의 재dispatch 분기: 새 READY 관측으로 `FAILED` Attempt를 다시 시작하기 전.
