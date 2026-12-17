@@ -19,8 +19,8 @@ function setup({ client } = {}) {
   const ddb = createFakeDynamo({ schemas: { [TOK]: Object.freeze(["pk"]) } });
   ddb.rawPut(TOK, { pk: pkFor("Grant", "g-r10"), model: "Grant", grantId: "g-r10", accountId: ACC, clientId: CLI, consentedAt: T });
   ddb.rawPut(TOK, { pk: pkFor("AccessToken", "at-r10"), model: "AccessToken", grantId: "g-r10", accountId: ACC, clientId: CLI });
-  ddb.rawPut(TOK, { pk: pkFor("RefreshToken", "rt-old"), model: "RefreshToken", grantId: "g-r10", accountId: ACC, clientId: CLI, consumed: T + 1, successor: pkFor("RefreshToken", "rt-new") });
-  ddb.rawPut(TOK, { pk: pkFor("RefreshToken", "rt-new"), model: "RefreshToken", grantId: "g-r10", accountId: ACC, clientId: CLI });
+  ddb.rawPut(TOK, { pk: pkFor("RefreshToken", "rt-old"), model: "RefreshToken", grantId: "g-r10", accountId: ACC, clientId: CLI, chain: pkFor("RefreshToken", "rt-old"), consumed: T + 1, successor: pkFor("RefreshToken", "rt-new") });
+  ddb.rawPut(TOK, { pk: pkFor("RefreshToken", "rt-new"), model: "RefreshToken", grantId: "g-r10", accountId: ACC, clientId: CLI, chain: pkFor("RefreshToken", "rt-old") });
   const factory = createDynamoAdapterFactory({ client: client ?? ddb.client, commands: fakeCommands, tableName: TOK, now: () => T });
   const rtAdapter = factory("RefreshToken");
   return { ddb, factory, rtAdapter };
@@ -41,6 +41,29 @@ function rotateDuringFirstDelete(ddb, factory, targetId, successorId) {
       return ddb.client.send(cmd);
     },
   };
+}
+
+// O472-R18: 폐기 표식이 있는 사슬의 경쟁 회전은 거부되어야 한다. 거부 결과를 기록하고 삭제는 계속 진행한다.
+function rotationRefusedDuringFirstDelete(ddb, factory, targetId, successorId) {
+  let injected = false;
+  const out = { refusal: undefined };
+  out.client = {
+    send: async (cmd) => {
+      if (!injected && cmd instanceof fakeCommands.DeleteCommand && cmd.input.Key.pk === pkFor("RefreshToken", targetId)) {
+        injected = true;
+        try {
+          await runInRotationScope(async () => {
+            await factory("RefreshToken").consume(targetId);
+            await factory("RefreshToken").upsert(successorId, { grantId: "g-r10", accountId: ACC, clientId: CLI }, 3600);
+          });
+        } catch (err) {
+          out.refusal = err;
+        }
+      }
+      return ddb.client.send(cmd);
+    },
+  };
+  return out;
 }
 
 describe("D472-R10-m01 · /revoke 경쟁은 grant를 죽이지 않는다", () => {
@@ -67,8 +90,8 @@ describe("D472-R10-m01 · /revoke 경쟁은 grant를 죽이지 않는다", () =>
   test("(c) 경합 1: GSI가 후속 RT를 아직 못 봐도 후속 RT를 폐기한다(지연 모의: Query가 항목을 못 돌려준다)", async () => {
     const shared = createFakeDynamo({ schemas: { [TOK]: Object.freeze(["pk"]) } });
     shared.rawPut(TOK, { pk: pkFor("Grant", "g-r10"), model: "Grant", grantId: "g-r10", accountId: ACC, clientId: CLI, consentedAt: T });
-    shared.rawPut(TOK, { pk: pkFor("RefreshToken", "rt-old"), model: "RefreshToken", grantId: "g-r10", accountId: ACC, clientId: CLI, consumed: T + 1, successor: pkFor("RefreshToken", "rt-new") });
-    shared.rawPut(TOK, { pk: pkFor("RefreshToken", "rt-new"), model: "RefreshToken", grantId: "g-r10", accountId: ACC, clientId: CLI });
+    shared.rawPut(TOK, { pk: pkFor("RefreshToken", "rt-old"), model: "RefreshToken", grantId: "g-r10", accountId: ACC, clientId: CLI, chain: pkFor("RefreshToken", "rt-old"), consumed: T + 1, successor: pkFor("RefreshToken", "rt-new") });
+    shared.rawPut(TOK, { pk: pkFor("RefreshToken", "rt-new"), model: "RefreshToken", grantId: "g-r10", accountId: ACC, clientId: CLI, chain: pkFor("RefreshToken", "rt-old") });
     const laggedShared = { send: (cmd) => (cmd instanceof fakeCommands.QueryCommand ? Promise.resolve({ Items: [] }) : shared.client.send(cmd)) };
     const adapter = createDynamoAdapterFactory({ client: laggedShared, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
     await runInRevocationScope(() => adapter.destroy("rt-old"));
@@ -79,15 +102,16 @@ describe("D472-R10-m01 · /revoke 경쟁은 grant를 죽이지 않는다", () =>
   test("(d) 경합 2: 삭제 직전 회전이 후속 RT를 만들어도 그 후속 RT까지 폐기한다", async () => {
     const ddb = createFakeDynamo({ schemas: { [TOK]: Object.freeze(["pk"]) } });
     ddb.rawPut(TOK, { pk: pkFor("Grant", "g-r10"), model: "Grant", grantId: "g-r10", accountId: ACC, clientId: CLI, consentedAt: T });
-    ddb.rawPut(TOK, { pk: pkFor("RefreshToken", "rt-old"), model: "RefreshToken", grantId: "g-r10", accountId: ACC, clientId: CLI, consumed: T + 1, successor: pkFor("RefreshToken", "rt-new") });
-    ddb.rawPut(TOK, { pk: pkFor("RefreshToken", "rt-new"), model: "RefreshToken", grantId: "g-r10", accountId: ACC, clientId: CLI });
+    ddb.rawPut(TOK, { pk: pkFor("RefreshToken", "rt-old"), model: "RefreshToken", grantId: "g-r10", accountId: ACC, clientId: CLI, chain: pkFor("RefreshToken", "rt-old"), consumed: T + 1, successor: pkFor("RefreshToken", "rt-new") });
+    ddb.rawPut(TOK, { pk: pkFor("RefreshToken", "rt-new"), model: "RefreshToken", grantId: "g-r10", accountId: ACC, clientId: CLI, chain: pkFor("RefreshToken", "rt-old") });
     const factory = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: TOK, now: () => T });
-    const racing = rotateDuringFirstDelete(ddb, factory, "rt-new", "rt-n2");
-    const adapter = createDynamoAdapterFactory({ client: racing, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
-    await runInRevocationScope(() => adapter.destroy("rt-old"));
-    assert.equal(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-n2") }), undefined, "경쟁 회전으로 생긴 후속 RT(rt-n2)도 폐기된다");
-    assert.notEqual(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-new") }), undefined, "회전으로 소비된 rt-new의 기록은 남는다");
-    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "grant는 살아 있다");
+    const racing = rotationRefusedDuringFirstDelete(ddb, factory, "rt-new", "rt-n2");
+    const adapter = createDynamoAdapterFactory({ client: racing.client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await runInRevocationScope(() => adapter.destroy("rt-old")); // (c) 폐기는 끝까지 완료된다
+    assert.equal(racing.refusal?.name, "InvalidGrant", "(a) 폐기 중 경쟁 회전은 invalid_grant로 거부된다(사슬 표식)");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-n2") }), undefined, "(b) 거부된 회전은 후속 RT를 만들지 않는다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-new") }), undefined, "(c) 폐기가 끝나 사슬의 끝 RT까지 지웠다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "(d) grant는 살아 있다");
   });
 
   test("(e) 폐기된 RT로는 회전(추가 발급)이 되지 않는다", async () => {
@@ -129,15 +153,14 @@ describe("D472-R10-m01 · /revoke 경쟁은 grant를 죽이지 않는다", () =>
 describe("O472-R13-M02 · /revoke 정리는 의도 뒤 실패에서 이어지고, 완료 전에는 끝났다고 보지 않는다", () => {
   test("R13-A 실제 경합(표식 미리 넣지 않음): 삭제 직전 회전이 후속 RT를 만들면 후속 RT를 지우고 완료 표식을 남기지 않는다", async () => {
     const { ddb, factory } = setup();
-    const client = rotateDuringFirstDelete(ddb, factory, "rt-new", "rt-newer");
-    const unconsumedOld = ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-new") });
-    assert.notEqual(unconsumedOld, undefined);
-    // rt-old는 이미 소비됐다. 경합은 rt-new의 삭제 직전 회전으로 만든다.
-    const adapter = createDynamoAdapterFactory({ client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
-    await runInRevocationScope(() => adapter.destroy("rt-new"));
-    assert.equal(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-newer") }), undefined, "경합으로 생긴 후속 RT까지 지운다");
-    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "grant는 살아 있다");
-    assert.equal(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-new") }).revokeRequested, undefined, "완료 뒤 폐기 의도 표식이 남지 않는다");
+    const racing = rotationRefusedDuringFirstDelete(ddb, factory, "rt-new", "rt-newer");
+    assert.notEqual(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-new") }), undefined, "전제: 경쟁 전 rt-new는 살아 있다");
+    const adapter = createDynamoAdapterFactory({ client: racing.client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await runInRevocationScope(() => adapter.destroy("rt-new")); // 폐기는 끝까지 완료된다
+    assert.equal(racing.refusal?.name, "InvalidGrant", "(a) 폐기 중 경쟁 회전은 invalid_grant로 거부된다(사슬 표식)");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-newer") }), undefined, "(b) 거부된 회전은 후속 RT를 만들지 않는다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-new") }), undefined, "(c) 폐기가 끝나 rt-new를 지웠다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "(d) grant는 살아 있다");
   });
 
   test("R13-B 의도 쓰기 실패는 부작용이 없다: 미소비 RT는 지워지지 않고 오류로 닫힌다", async () => {
