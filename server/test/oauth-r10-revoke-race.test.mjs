@@ -378,3 +378,48 @@ describe("O472-R20 · 확정과 회전 충돌 → invalid_grant, grant 보존 / 
     assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "grant는 살아 있다");
   });
 });
+
+// O472-R20-F2 · 정리 미완료 사슬에 다른 RT로 /revoke가 오면 정리를 잇고, 끝나기 전에는 성공을 내지 않는다.
+describe("O472-R20-F2 · 정리 미완료 사슬에 다른 RT로 /revoke (adapter)", () => {
+  test("R20-F2a RT1→RT2(활성)에서 RT1 폐기가 RT2 삭제에 실패한 뒤, RT2로 /revoke하면 사슬의 활성 RT가 남지 않고 성공으로 닫힌다", async () => {
+    const ddb = r19Setup([
+      { pk: rtPk("rt-1"), chain: rtPk("rt-1"), consumed: T + 1, successor: rtPk("rt-2") },
+      { pk: rtPk("rt-2"), chain: rtPk("rt-1") },
+    ]);
+    let failing = true;
+    const client = { send: async (cmd) => {
+      if (failing && cmd instanceof fakeCommands.DeleteCommand && cmd.input.Key.pk === rtPk("rt-2")) throw Object.assign(new Error("injected"), { name: "InternalServerError" });
+      return ddb.client.send(cmd);
+    } };
+    const first = createDynamoAdapterFactory({ client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await assert.rejects(() => runInRevocationScope(() => first.destroy("rt-1")), "첫 폐기는 정리 실패로 성공을 내지 않는다");
+    failing = false;
+    const second = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await runInRevocationScope(() => second.destroy("rt-2")); // 다른 기기의 /revoke(RT2)
+    assert.equal(ddb.rawGet(TOK, { pk: rtPk("rt-2") }), undefined, "사슬의 활성 RT(RT2)가 남지 않는다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "grant는 살아 있다");
+    // 잔여 상태 기록: 정리 커서는 제시된 RT(rt-1)의 행에 저장된다. 이 경로(첫 홉 삭제 실패)에서는 커서가 쓰이지 않는다.
+    assert.equal(ddb.rawGet(TOK, { pk: rtPk("rt-1") }).revokeCursor, undefined, "첫 홉 실패에는 커서가 없다");
+  });
+
+  test("R20-F2b RT1→RT2→RT3(활성)에서 커서가 RT3로 저장된 뒤 삭제가 실패하면, RT2로 /revoke가 사슬 끝까지 잇고, 커서는 제시된 RT1 행에 남는다", async () => {
+    const ddb = r19Setup([
+      { pk: rtPk("rt-1"), chain: rtPk("rt-1"), consumed: T + 1, successor: rtPk("rt-2") },
+      { pk: rtPk("rt-2"), chain: rtPk("rt-1"), consumed: T + 1, successor: rtPk("rt-3") },
+      { pk: rtPk("rt-3"), chain: rtPk("rt-1") },
+    ]);
+    let failing = true;
+    const client = { send: async (cmd) => {
+      if (failing && cmd instanceof fakeCommands.DeleteCommand && cmd.input.Key.pk === rtPk("rt-3")) throw Object.assign(new Error("injected"), { name: "InternalServerError" });
+      return ddb.client.send(cmd);
+    } };
+    const first = createDynamoAdapterFactory({ client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await assert.rejects(() => runInRevocationScope(() => first.destroy("rt-1")), "첫 폐기는 정리 실패로 성공을 내지 않는다");
+    assert.equal(ddb.rawGet(TOK, { pk: rtPk("rt-1") }).revokeCursor, rtPk("rt-3"), "커서(다음 홉 RT3)는 제시된 RT1 행에 저장된다");
+    failing = false;
+    const second = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await runInRevocationScope(() => second.destroy("rt-2"));
+    assert.equal(ddb.rawGet(TOK, { pk: rtPk("rt-3") }), undefined, "RT2 요청이 사슬 끝 RT3까지 지운다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "grant는 살아 있다");
+  });
+});
