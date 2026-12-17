@@ -93,11 +93,14 @@ t("자기 검수(검수자 id = Writer id) → 차단한다(ADVISORY여도 예�
   assert.match(r.message, /같아/);
 });
 
-t("관측 강도 영수증은 라벨 observed, 경고 없음", () => {
+// RPL-544 P2 기대값 변경: 이 픽스처는 바인딩(codex_runner_binding)이 없는 수동 runtime_observed 라 자기 신고(self_reported)다.
+// 자기 신고는 관측 강도로 세지 않으므로 강도 미확인(UNKNOWN) ADVISORY 로 통과하고 경고를 남긴다. 관측 라벨은 붙지 않는다.
+t("바인딩 없는 수동 runtime_observed 는 자기 신고라 관측 라벨을 붙이지 않고 ADVISORY 경고를 남긴다", () => {
   const r = check(observedReceipt({ grade: "standard" }), "dev");
   assert.equal(r.ok, true, r.message);
-  assert.equal(r.evidence, EVIDENCE_PATH.observed);
-  assert.equal(r.warning, undefined);
+  assert.equal(r.evidence, EVIDENCE_PATH.unknownAdvisory);
+  assert.notEqual(r.evidence, EVIDENCE_PATH.observed);
+  assert.ok(r.warning, "ADVISORY 허용은 경고를 남겨야 한다");
 });
 
 t("정책 파일이 high 를 ADVISORY로 바꿔도 코드 상한 때문에 STRICT 다", () => {

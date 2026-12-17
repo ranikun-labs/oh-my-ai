@@ -96,9 +96,13 @@ t("P2 (b) 요청 강도 값이 정책 단계 밖(ultra)이면 low(ADVISORY 완�
 });
 
 // 사유 코드는 정책 조회 결과(미등록 → insufficient, 강도 단계 밖 → evidence)에 따라 다르므로 차단 여부만 본다.
-t("P2 (b) 요청 모델이 정책에 없으면 low 도 차단한다(미등록 모델은 완화 대상 아님)", () => {
+// RPL-544 P2 기대값 변경(Owner 확인 대상): 요청 모델이 미등록이어도 low 의 기존 RPL-511 ADVISORY 허용(통합 브랜치, 경고)은 유지한다.
+// 요청 적격 경로는 미등록 모델을 적격으로 보지 않지만, 관측 UNKNOWN 의 기존 완화 경로는 그대로 둔다(기존 test-review-receipt RPL-511 (2) 와 같은 계약).
+t("P2 (b) 요청 모델이 정책에 없으면 요청 적격으로 통과하지 않는다(low 는 기존 ADVISORY 허용 + 경고로만 통과)", () => {
   const r = verify({ ...base, grade: "low", reviewer_model: "fx-unknown-9", ...requestedOnly("medium") });
-  assert.equal(r.ok, false);
+  assert.notEqual(r.evidence, "requested-eligible", "미등록 모델은 요청 적격 라벨을 받지 않는다");
+  assert.equal(r.ok, true, r.message);
+  assert.match(r.warning ?? "", /경고/);
 });
 
 t("불변식: 요청 강도가 정책에서 꺼진 값(xhigh)이면 gate 는 차단한다", () => {
@@ -167,6 +171,27 @@ t("불변식: Delta 가 등급을 낮추는데 변경 파일을 확인하지 못
 t("불변식: Owner 확인 경로가 바뀌었고 Owner 승인이 없으면 차단한다", () => {
   const r = verify({ ...base, ...requestedOnly("medium") }, { files: ["scripts/lib/review-receipt.mjs"] });
   assert.equal(r.ok, false);
+});
+
+// ---- RPL-544 P2 fail-closed: 실행 결과가 SUCCEEDED 가 아니면 요청 적격이어도 허용하지 않는다 ----
+// 반례는 수정 전 FAIL(요청 적격으로 통과), 수정 후 PASS(차단)를 기록한다.
+for (const code of ["NOT_SUCCEEDED", "PROCESS_TREE_UNCONFIRMED", "THREAD_ID_MISSING", "TURN_ID_MISSING", "EFFECTIVE_MISSING", "BINDING_MISSING", "MODEL_MISMATCH", "EFFORT_MISMATCH"]) {
+  t(`P2 fail-closed: 실행 결과 ${code} 가 있으면 요청 적격이어도 gate 는 차단한다`, () => {
+    const r = verify({ ...base, ...requestedOnly("medium"), codex_runner_observation: { ok: false, code } });
+    assert.equal(r.ok, false, `${code} 인데 허용됨: ${r.message}`);
+  });
+}
+t("P2 fail-closed: 실행 결과가 성공(ok:true)이고 바인딩이 맞으면 요청 적격 기록과 무관하게 판정을 막지 않는다(회귀)", () => {
+  const r = verify({ ...base, ...requestedOnly("medium"), codex_runner_observation: { ok: true } });
+  assert.equal(r.ok, true, r.message);
+});
+
+// ---- RPL-544 P2 + RPL-511: 통합 브랜치 대상 high·gate 의 요청 적격 통과는 ADVISORY 경고를 남긴다(병합은 막지 않는다) ----
+t("P2 RPL-511 경고: 통합 브랜치(master) 대상 high 등급 요청 적격 통과는 경고를 남긴다", () => {
+  const r = verify({ ...base, grade: "high", ...requestedOnly("low") });
+  assert.equal(r.ok, true, r.message);
+  assert.equal(r.evidence, "requested-eligible");
+  assert.match(r.warning ?? "", /경고/, "통합 브랜치 high 요청 적격 통과는 ADVISORY 경고를 남겨야 한다");
 });
 
 if (fails.length > 0) {
