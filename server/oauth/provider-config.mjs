@@ -145,6 +145,9 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
     },
     // 엔드포인트 경로: 인가는 /authorize (계약 §4.6). 토큰은 /token, 폐기는 /revoke 경로를 예약한다(기능은 아래에서 끔).
     routes: { authorization: "/authorize", token: "/token", revocation: "/revoke" },
+    // /revoke는 제시된 토큰 1개만 폐기한다(#100 §10.2). 라이브러리 기본값은 RT 폐기 때 grant 전체를 지우므로 끈다.
+    // 다른 경로(RT 재사용 탐지 등)의 grant 폐기 기본값은 그대로 둔다. 근거: oidc-provider 9.16.1 lib/helpers/defaults.js:566-570(route === 'revocation'으로 구분).
+    revokeGrantPolicy: (ctx) => ctx.oidc.route !== "revocation",
     features: {
       // CIMD는 지원하지 않는다(1차). 광고를 끄고 ack를 고정한다. 실제 수용·SSRF 방어는 2차 작업이다(NOT_RUN).
       clientIdMetadataDocument: { enabled: false, ack: "draft-03" },
@@ -152,7 +155,17 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
       introspection: { enabled: false },
       userinfo: { enabled: false },
       // RFC 7009 폐기. oidc-provider가 토큰을 destroy하고 grant를 revoke한다(dynamo-adapter의 revokeGrantRecord·RevokeRetry 계약).
-      revocation: { enabled: true },
+      revocation: {
+        enabled: true,
+        // 이미 소비된 RT(회전 뒤 이전 RT)는 폐기 요청을 무시한다(§4.5 소비 레코드 90일 보존).
+        // 폐기하면 재사용 탐지 증거(소비 레코드)가 지워지고 grant가 살아남는다. 200은 그대로 돌려준다(RFC 7009 무응답 규칙).
+        // clientId 검사는 라이브러리 기본과 같다. 이 클라이언트는 인증 방식 none이므로 불일치는 거부다.
+        allowedPolicy: async (ctx, client, token) => {
+          if (token.clientId !== client.clientId) return false;
+          if (token.kind === "RefreshToken" && token.consumed) return false;
+          return true;
+        },
+      },
       rpInitiatedLogout: { enabled: false },
       resourceIndicators: {
         enabled: true,

@@ -68,6 +68,13 @@ export function runInRotationScope(fn) {
   return rotationScope.run({ pendingConsume: null }, fn);
 }
 
+// /revoke 요청 범위. 이 범위에서는 grant 레코드를 폐기 표시하지 않는다(#100 §10.2: 제시된 토큰 1개만 폐기).
+// oidc-provider의 revoke 헬퍼는 토큰 1개를 지운 뒤에도 같은 grantId로 revokeByGrantId를 부른다. 그대로 두면 grant 전체가 죽는다.
+const revocationScope = new AsyncLocalStorage();
+export function runInRevocationScope(fn) {
+  return revocationScope.run(true, fn);
+}
+
 export function sha256Hex(value) {
   return crypto.createHash("sha256").update(String(value), "utf8").digest("hex");
 }
@@ -471,6 +478,8 @@ class DynamoAdapter {
   }
 
   async revokeByGrantId(grantId) {
+    // /revoke 범위에서는 제시된 토큰(destroy)만 지운다. grant 전체 폐기는 하지 않는다.
+    if (revocationScope.getStore() === true) return;
     return this.revokeGrantRecord(grantId);
   }
 

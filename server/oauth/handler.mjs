@@ -5,8 +5,21 @@
 import Provider from "oidc-provider";
 import { loadProviderKeys } from "./keys.mjs";
 import { createProviderConfig } from "./provider-config.mjs";
-import { createDynamoAdapterFactory, createDynamoReadStore, runInRotationScope } from "./dynamo-adapter.mjs";
+import { createDynamoAdapterFactory, createDynamoReadStore, runInRevocationScope, runInRotationScope } from "./dynamo-adapter.mjs";
 import { createAccessVerifier } from "./verify-access.mjs";
+
+const REVOCATION_PATH = "/revoke";
+
+/**
+ * /revoke 요청인지 판정한다. 대소문자·끝 슬래시·퍼센트 인코딩을 풀어서 비교한다.
+ * 판정이 빗나가면 revocation 범위가 빠져 grant 전체가 폐기되므로(과다 폐기), 보수적으로 넓게 본다.
+ */
+export function isRevocationPath(rawUrl) {
+  const pathPart = String(rawUrl ?? "").split("?")[0];
+  let decoded;
+  try { decoded = decodeURIComponent(pathPart); } catch { decoded = pathPart; }
+  return decoded.toLowerCase().replace(/\/+$/, "") === REVOCATION_PATH;
+}
 
 /**
  * @param {object} deps
@@ -35,7 +48,11 @@ export async function createOAuthService(deps) {
   return {
     provider,
     // 요청마다 회전 범위를 연다(b). 서버 콜백은 반드시 이 함수를 거친다.
-    callback: (req, res) => runInRotationScope(() => providerCallback(req, res)),
+    // /revoke는 토큰 1개만 폐기하는 범위에서 실행한다(dynamo-adapter의 revokeByGrantId 참고).
+    callback: (req, res) => {
+      const run = () => runInRotationScope(() => providerCallback(req, res));
+      return isRevocationPath(req.url) ? runInRevocationScope(run) : run();
+    },
     verifyAccess: createAccessVerifier({ store: readStore, resourceId: deps.resourceId, requiredScope: "mcp:read", now }),
   };
 }
