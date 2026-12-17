@@ -55,7 +55,12 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 ### 계약 문서 검색 결과 (#100 계약)
 
 - `#100`: 저장소의 `docs/`, `server/`, `scripts/`에서 0건이다. 이 문서가 참조하는 계약을 이 저장소에서 찾지 못했다.
-- `identity-handoff`: 0건. 이 함수 경로에서 쓰는지 확인하지 못했다 (**UNKNOWN**).
+- `identity-handoff`(핸드오프 테이블, 환경변수 `OAUTH_HANDOFF_TABLE`): 이 HEAD(53c250c8)의 코드는 이 테이블을 쓴다. 이전 문구("0건, UNKNOWN")는 낡았다. 작업은 `UpdateItem` 하나뿐이다(키 `nonceHash`, 조건부, `ReturnValues: ALL_NEW`).
+  - 로그인 핸드오프 소비: `server/oauth/identity-bridge.mjs:51` (`createLoginBridgeConsumer`, 조립 `assemble.mjs`의 `loginDepsFromEnv`).
+  - 해제 핸드오프 소비: `server/oauth/identity-bridge.mjs:98` (`createDisconnectHandoffConsumer`, 조립 `assemble.mjs`의 `disconnectDepsFromEnv`).
+  - `server/oauth/handoff-store.mjs:58`에도 같은 모양의 `UpdateItem`이 있으나, 이 HEAD에서 `server/` 안의 호출처는 주석 한 곳뿐이다(운영 조립에 연결돼 있지 않다고 본다. 확인한 범위: `server/` 전체 `.mjs`에서 `handoff-store` 검색, 시험 제외).
+  - 읽기·삭제·질의·트랜잭션은 이 테이블에 하지 않는다(코드 검색 기준). `ReturnValues: ALL_NEW`가 별도 읽기 권한을 요구하는지는 AWS 권한 참조로 확인하지 못했다 (**UNKNOWN**).
+  - 필요한 IAM: 이 테이블 ARN에 `dynamodb:UpdateItem`. 테이블 이름과 Core(쓰는 쪽) 정책은 이 저장소에 없고 이 문서 범위 밖이다.
 - `oauth-state`: `server/deploy/README.md:153` 1건. 테이블 이름 외의 저장소 계약은 없다.
 - `platform-v2-auth-contract.md §4.7`, `§17.2.c`는 코드 주석에만 있다 (`server/oauth/keys.mjs:1`, `server/oauth/dynamo-adapter.mjs:40`, `:366`, `server/deploy/README.md:148`). 계약 문서 본문은 이 저장소에 없다 (**UNKNOWN**: 외부 저장소 확인 필요).
 - `oauth-state`의 실제 테이블 이름, 계정 상태 테이블 이름(`OAUTH_ACCOUNT_STATUS_TABLE`의 값)은 저장소에 없다 (**UNKNOWN**).
@@ -67,11 +72,34 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 ### A. `oauth-state` 테이블 (항목 단위 동작, 키 접두사 제한)
 
-허용 키 접두사 (`dynamodb:LeadingKeys`): `AccessToken#*`, `RefreshToken#*`, `AuthorizationCode#*`, `Grant#*`, `RevokeRetry#*`, `Session#*`, `Interaction#*`, `LoginOnce#*`.
+> **R6-m1 정정.** 이전 목록(`AccessToken#`~`Interaction#` 7개와 `LoginOnce#`)대로 정책을 적용하면 로그인·해제·동의 경로가 거부된다. 아래는 이 HEAD(53c250c8)의 `server/oauth/*.mjs`를 검색해 확인한 전수 목록이다(줄 번호는 이 HEAD 기준, E표의 줄 번호는 그 이전 기준이라 낡았다). 새 접두사가 코드에 생기면 이 표도 함께 고쳐야 한다. 코드와 표를 대조하는 검사는 만들지 않았다(후속 제안: 접두사 상수와 이 표를 비교하는 시험).
+>
+> **테이블 구분.** "토큰"은 `OAUTH_TOKEN_TABLE`, "동의"는 `OAUTH_CONSENT_TABLE`이다. 기본값이 같은 `dev-platform-oauth-state`라서 한 테이블이면 두 열의 접두사를 모두 같은 정책에 넣어야 한다. 공용·분리는 아래 A-2를 본다.
 
-- `LoginOnce#*`: 로그인 1회용 세션 표식(E22). `PutItem`(표식 쓰기)과 `DeleteItem`(조건부 소비)이 모두 필요하다. 빼면 로그인 반복 루프가 된다.
-- `Session#*`, `Interaction#*`: oidc-provider 내부 모델. 호출 여부는 **UNKNOWN** (E16). 실행 로그로 확인한 뒤 줄일 수 있다.
-- 동작은 E5–E11의 실제 호출과 맞춘다.
+#### A-1. 접두사 전수 표
+
+| 접두사 | 테이블 | 필요한 작업 | TransactWrite 사용 | 근거 (코드) |
+|---|---|---|---|---|
+| `AccessToken#` | 토큰 | Get, Put, Delete | 아니오 | `dynamo-adapter.mjs:459`(Put), `:555`(Get), `:650`(`destroy` Delete), `:886`(정리 Delete), 검증 경로 Get `:965` |
+| `RefreshToken#` | 토큰 | Get, Put, Update(소비 표시·폐기 의도), Delete(조건부) | 예(회전: 이전 RT Update + 새 RT Put) | `:513`(회전 TransactWrite), `:602`(`consume` Update), `:636`·`:693`·`:748`(조건부 Delete), `:708`·`:723`(폐기 상태 Update) |
+| `AuthorizationCode#` | 토큰 | Get, Put, Update(소비), Delete | 예(발급 `issueCodeGuarded`) | `:477`(발급 TransactWrite: 코드 Put + 다른 항목 ConditionCheck), `:602`(소비 Update), `:650`(Delete) |
+| `Grant#` | 토큰 | Get, Put, Update(폐기 표시), ConditionCheck | 예(발급 시 동의 테이블 `Consent#` Update와 함께 Put, 코드·회전 트랜잭션의 ConditionCheck) | `consent-store.mjs:146-155`(`createGrantBacklink`, Grant Put은 `extraItems`), `dynamo-adapter.mjs:477`·`:513`(ConditionCheck), `:776`·`:1102`(`revokeGrantRecord` Update). `Grant#`의 `destroy`는 Delete 대신 폐기 표시(`:621-625`)라 `Grant#`에 Delete는 없다 |
+| `RevokeRetry#` | 토큰 | Get, Put, Update, Delete | 아니오 | `:821`(Put), `:831`(Get), `:847`(Update), `:1119`(드레인 Delete). 질의는 §B의 `revoke-retry-index`(드레인 연결 뒤) |
+| `RevokedChain#` | 토큰 | Get, Put, ConditionCheck | 예(회전의 ConditionCheck, 폐기 표식 Put) | `:376`(ConditionCheck), `:505`(`rawGet`), `:678`(Put, `:684` TransactWrite) |
+| `Session#` | 토큰 | Get, Put, Delete | 아니오 | oidc-provider 내부 모델. 어댑터 `upsert`(Put)·`find`(Get)·`destroy`(Delete `:650`). **Delete는 oidc-provider가 부른다**: `node_modules/oidc-provider/lib/actions/end_session.js:169`(`session.destroy()`) |
+| `Interaction#` | 토큰 | Get, Put, Delete | 아니오 | **재개 때 `node_modules/oidc-provider/lib/actions/authorization/resume.js:73`(`interactionSession.destroy()`)이 어댑터 `destroy`→Delete를 부른다.** 질의는 `uid-index`(§B-2) |
+| `LoginInteraction#` | 토큰 | Get, Put, Update | 예(로그인 step2 트랜잭션의 Update) | `login-start.mjs:100`(Put), `:85`(Get), `handoff-step2.mjs:177`(Update, `:204` TransactWrite), `assemble.mjs`의 `loginLoadInteraction`(Get)·`loginStep2`(`interactionKey`) |
+| `DisconnectInteraction#` | 토큰 | Put, Get, Delete | 아니오 | `disconnect-flow.mjs:62`(Put), `:115`(Get), `:145`(Delete) |
+| `DisconnectOp#` | 토큰 | Put(조건부), Get, Update | 아니오 | `disconnect.mjs:131`(Put), `:142`(Get), `:153`(Update). `dynamo-adapter.mjs:183`은 접두사 상수(폐기 표식의 `disconnectKey` 검사) |
+| `LoginOnce#` | 토큰 | Put, Delete(조건부) | 아니오 | `login-once.mjs:24`(Put), `:36`(Delete). E22 |
+| `Consent#` | 동의 | Get, Update, ConditionCheck | 예 | `consent-store.mjs:197`·`:374`(Get), `:60-70`·`:604-608`·`:667-670`(TransactWrite), `:705`(ConditionCheck). 토큰 테이블 코드 발급 트랜잭션에서 `issueGuard`가 ConditionCheck(`assemble.mjs` `issueGuard`). `backlink-proof.mjs:32`·`:113`(Get) |
+| `AuthTx#` | 동의 | Get, Update, ConditionCheck | 예 | `consent-store.mjs:547`(`markAuthorizationStart` Update), `:636`(`closeAuthorizationTransaction` Update), `:604-608`·`:667-670`(TransactWrite), `:148`(백링크 ConditionCheck), `handoff-step2.mjs:194`(Update) |
+| `ClientEpoch#` | 동의 | Get, Update, ConditionCheck | 예 | `consent-store.mjs:44`(Get), `:60-70`(TransactWrite Update), `:606`(ConditionCheck), `assemble.mjs` `issueGuard`(토큰 테이블 트랜잭션의 ConditionCheck) |
+
+- 작업 이름은 DynamoDB 권한으로 옮기면 Get=`GetItem`, Put=`PutItem`, Update=`UpdateItem`, Delete=`DeleteItem`, ConditionCheck=`ConditionCheckItem`, TransactWrite=`TransactWriteItems`다. 트랜잭션 안의 각 항목은 해당 작업 권한(`UpdateItem`, `PutItem`, `ConditionCheckItem`)이 따로 필요하다.
+- **여러 테이블에 걸친 트랜잭션.** 코드 발급(`issueCodeGuarded`)은 토큰 테이블의 코드 Put과 동의 테이블의 `Consent#`·`ClientEpoch#` ConditionCheck, 계정 상태 테이블의 ConditionCheck(`mcpRevokedAfter`)를 한 `TransactWriteItems`로 보낸다(`assemble.mjs` `issueGuard`). 그래서 계정 상태 테이블에도 `ConditionCheckItem`이 필요하다(§C 참조). 로그인 step2(`handoff-step2.mjs:204`)도 토큰 테이블(`LoginInteraction#` Update)과 동의 테이블(`Consent#`·`ClientEpoch#`·`AuthTx#`)을 함께 쓴다.
+- oidc-provider 내부 모델(`Session#`, `Interaction#`, `AuthorizationCode#` 등)이 어댑터를 어떤 순서로 부르는지는 이 표가 어댑터 코드 기준이다. oidc-provider 쪽 호출은 `destroy`(`resume.js:73`, `end_session.js:169`)만 위에서 확인했다. 그 밖은 확인하지 못했다 (**UNKNOWN**).
+- 아래 JSON은 위 표의 접두사를 모두 담은 초안이다(한 테이블에 모든 접두사를 두는 경우). 동의 테이블이 분리되면 `Consent#*`·`AuthTx#*`·`ClientEpoch#*`는 동의 테이블 쪽 Statement로 옮긴다.
 
 ```json
 {
@@ -90,7 +118,9 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
     "ForAllValues:StringLike": {
       "dynamodb:LeadingKeys": [
         "AccessToken#*", "RefreshToken#*", "AuthorizationCode#*",
-        "Grant#*", "RevokeRetry#*", "Session#*", "Interaction#*", "LoginOnce#*"
+        "Grant#*", "RevokeRetry#*", "RevokedChain#*", "Session#*", "Interaction#*",
+        "LoginInteraction#*", "DisconnectInteraction#*", "DisconnectOp#*", "LoginOnce#*",
+        "Consent#*", "AuthTx#*", "ClientEpoch#*"
       ]
     }
   }
@@ -100,7 +130,24 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 검증 필요 (**UNKNOWN**):
 - `dynamodb:LeadingKeys`가 `TransactWriteItems` 항목 전체에 적용되는지 AWS 서비스 권한 참조에서 확인해야 한다. 적용되지 않으면 이 문장은 넓어진다. 그 경우 Owner가 허용 범위를 다시 정한다.
 - `TransactWriteItems` 자체 동작 권한이 별도로 필요한지 확인해야 한다.
-- `DeleteItem`은 E9 (토큰·정리)와 `RevokeRetry#` 삭제 (E18, 드레인 전용)가 쓴다. 요청 경로의 `RevokeRetry#` 삭제는 없다. 드레인을 연결하지 않으면 `DeleteItem`은 `AccessToken#*`, `RefreshToken#*`, `AuthorizationCode#*`, `LoginOnce#*`(E22, 표식 소비에 필수)로 더 좁힐 수 있다.
+- 위 JSON은 한 테이블에 모든 접두사를 두는 경우다. 테이블별로 나눈 Statement는 아래 A-2의 두 경우를 따른다.
+
+**`DeleteItem` 좁히기 안내는 보류한다.** 이전 문구("드레인을 연결하지 않으면 `DeleteItem`을 `AccessToken#*`, `RefreshToken#*`, `AuthorizationCode#*`(와 `LoginOnce#*`)로 좁힐 수 있다")는 철회한다. 이유:
+- oidc-provider가 `Interaction#`·`Session#`를 어댑터 `destroy`로 지운다. 확인한 호출: `resume.js:73`(`interactionSession.destroy()`), `end_session.js:169`(`session.destroy()`). 어댑터 `destroy`는 `Grant#`가 아니면 `DeleteCommand`를 보낸다(`dynamo-adapter.mjs:650`).
+- `DisconnectInteraction#`(`disconnect-flow.mjs:145`)와 `LoginOnce#`(`login-once.mjs:36`)도 `DeleteItem`을 쓴다. 빠지면 해제 interaction 정리 실패, 로그인 반복 루프가 된다.
+- 지금까지 코드로 확인한 `DeleteItem` 필요 접두사는 `AccessToken#`, `RefreshToken#`, `AuthorizationCode#`, `RevokeRetry#`(드레인), `Session#`, `Interaction#`, `DisconnectInteraction#`, `LoginOnce#`이다. oidc-provider의 `destroy` 호출을 모두 확인하지 못했으므로 이 목록이 전부라고 보지 않는다. 좁히는 것은 호출을 모두 확인한 뒤 Owner가 정한다. 지금은 좁히지 않는다.
+
+#### A-2. 동의 테이블 공용·분리 (이 문서에서 정하지 않는다)
+
+`OAUTH_CONSENT_TABLE`은 토큰 테이블과 같은 값으로 두거나 별도 테이블로 분리할 수 있다. **공용으로 쓸지 분리할지는 운영 세션·Owner 결정이다.** 이 문서는 정하지 않는다. 두 경우에 필요한 권한은 아래와 같다.
+
+| 경우 | 토큰 테이블에 필요한 접두사 | 동의 테이블에 필요한 접두사 | 추가로 필요한 것 |
+|---|---|---|---|
+| 공용(같은 테이블, 현재 기본 `dev-platform-oauth-state`) | A-1 표의 모든 접두사 | (같은 테이블) | 정책 하나. GSI(`grantId-index`·`uid-index`·`userCode-index`·`revoke-retry-index`)도 이 테이블 것이다 |
+| 분리(다른 테이블) | `AccessToken#`, `RefreshToken#`, `AuthorizationCode#`, `Grant#`, `RevokeRetry#`, `RevokedChain#`, `Session#`, `Interaction#`, `LoginInteraction#`, `DisconnectInteraction#`, `DisconnectOp#`, `LoginOnce#` | `Consent#`, `AuthTx#`, `ClientEpoch#` (`GetItem`, `UpdateItem`, `ConditionCheckItem`, `TransactWriteItems`) | 토큰 테이블 트랜잭션이 동의 테이블 항목을 `ConditionCheck`하므로(`issueGuard`), 토큰 테이블을 쓰는 이 Lambda 역할에 **동의 테이블의 `ConditionCheckItem`도** 필요하다. 로그인 step2도 두 테이블에 쓴다. 코드는 동의 테이블에 `Put`·`Delete`를 보내지 않는다(`consent-store.mjs`, `handoff-step2.mjs`, `backlink-proof.mjs`의 명령 종류 검색으로 확인) |
+
+- 분리 때의 실제 동작은 이 저장소의 시험이나 배포로 확인하지 않았다. 코드가 두 테이블 이름을 따로 받는다는 점(`grantTable`/`consentTable`, `stateTable`/`consentTable` 인자)만 확인했다 (**UNKNOWN**: 분리 시험 NOT_RUN).
+- `createBacklinkProof`(`backlink-proof.mjs:69`)는 토큰 테이블 `Scan`(`:86`)과 동의 테이블 `GetItem`을 쓴다. 이 HEAD에서 운영 코드의 호출처는 없다(활성화 전 점검 도구, `assemble.mjs:292` 주석). 이 점검을 돌리는 주체의 권한은 Lambda 실행 역할이 아니며, 이 문서는 그 정책을 정하지 않는다.
 
 ### B. `oauth-state` 인덱스 질의 (좁힐 수 없음)
 
@@ -131,18 +178,34 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 - E17. 정의는 있으나 호출 경로는 인터랙션 연결 뒤 확정된다 (**UNKNOWN**). 인터랙션 연결 PR에서 넣는다. 지금은 넣지 않는 쪽을 권한다.
 
-### C. 계정 상태 테이블 (읽기 전용)
+### C. 계정 상태 테이블 (쓰기 없음: GetItem + 발급 트랜잭션의 ConditionCheckItem)
+
+> **R6-m1 정정.** 코드 발급 트랜잭션(`dynamo-adapter.mjs:477`, `assemble.mjs` `issueGuard`)이 이 테이블 항목을 `ConditionCheck`(`mcpRevokedAfter` 비교)한다. 그래서 `GetItem`만으로는 부족하고 `ConditionCheckItem`이 필요하다. 이전 초안은 `GetItem`만 있었다. 이 테이블에 쓰는 코드는 없다.
 
 ```json
 {
   "Sid": "OAuthAccountStatusRead",
   "Effect": "Allow",
-  "Action": "dynamodb:GetItem",
+  "Action": ["dynamodb:GetItem", "dynamodb:ConditionCheckItem"],
   "Resource": "arn:aws:dynamodb:<REGION>:<ACCOUNT_ID>:table/<OAUTH_ACCOUNT_STATUS_TABLE>"
 }
 ```
 
 - E13 (`dynamo-adapter.mjs:538`), E14 (`provider-config.mjs:122`). 키는 `accountId` 하나다. 이 테이블에 쓰는 코드는 없다.
+
+### C-2. 핸드오프 테이블 `identity-handoff` (UpdateItem 하나)
+
+```json
+{
+  "Sid": "OAuthHandoffConsume",
+  "Effect": "Allow",
+  "Action": "dynamodb:UpdateItem",
+  "Resource": "arn:aws:dynamodb:<REGION>:<ACCOUNT_ID>:table/<OAUTH_HANDOFF_TABLE>"
+}
+```
+
+- 로그인·해제 핸드오프 1회 소비(`identity-bridge.mjs:51`, `:98`). 위치와 근거는 §2의 `identity-handoff` 항목. 이전 초안에는 이 Statement가 없어, 적용하면 로그인 콜백과 해제 consume이 거부된다.
+- `ReturnValues: ALL_NEW`의 별도 권한 필요 여부는 확인하지 못했다 (**UNKNOWN**).
 
 ### D. 함수 로그 (자기 로그 그룹 하나)
 
@@ -159,7 +222,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 ### E. 현재 허용하지 않는 것
 
-- `dynamodb:Scan`, `BatchGetItem`, `BatchWriteItem`: 없다.
+- `dynamodb:Scan`, `BatchGetItem`, `BatchWriteItem`: Lambda 요청 경로에는 없다. `Scan`은 활성화 전 점검 도구(`createBacklinkProof`, `backlink-proof.mjs:86`)만 쓴다. 이 도구는 이 HEAD의 운영 코드에서 호출되지 않는다(§3 A-2).
 - `RevokeRetry#*`의 `Query` (`revoke-retry-index` GSI): 없다. 드레인 연결 때 추가 (E18).
 - `ssm:*`, `kms:*`: 이번 초안에 없다. 키 연결 PR에서 추가 (F).
 - `iam:*`, `lambda:*`: 없다.
@@ -236,7 +299,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | `OAUTH_RESOURCE_ID` | `runtime-verifier.mjs:34`, `:37` (https 형식) | 스크립트가 필수로 받는다 |
 | `OAUTH_ISSUER` | `assemble.mjs` (RPL-448) | 필수. 기본 `https://oauth.devai.ranikunlabs.com` |
 | `OAUTH_CLIENT_ID` | `assemble.mjs` | 필수. 공개 클라이언트 식별자. 형식은 `^[A-Za-z0-9_-]{1,64}$`(G3 로그인 쿼리 형식과 같다, 배포 스크립트가 검사) |
-| `OAUTH_CONSENT_TABLE` | `assemble.mjs` | 필수. 기본값 `dev-platform-oauth-state`(동의 기록·인가 트랜잭션 공용). IAM §3에 추가 필요, 연결 PR |
+| `OAUTH_CONSENT_TABLE` | `assemble.mjs` | 필수. 기본값 `dev-platform-oauth-state`(토큰 테이블과 같은 값, 동의 기록·인가 트랜잭션). 공용으로 둘지 별도 테이블로 분리할지는 **운영 세션·Owner 결정**이다. 두 경우의 IAM은 §3 A-2 참조 |
 | `OAUTH_PROVIDER_JWK_PARAM` | `assemble.mjs` | 필수. SSM Parameter **이름**만 전달한다 (값 아님) |
 | `OAUTH_COOKIE_KEYS_PARAM` | `assemble.mjs` | 필수. SSM Parameter **이름**만 전달한다 (값 아님) |
 | `OAUTH_ORIGIN`, `OAUTH_DISCONNECT_RETURN_URL` | `assemble.mjs` | 선택, 둘이 함께. 연결 해제용. 기능 스위치 `OAUTH_DISCONNECT_ENABLED`는 이 스크립트가 넣지 않는다 (꺼짐 유지) |
