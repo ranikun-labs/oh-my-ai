@@ -215,12 +215,16 @@ export async function assembleOAuthLambda(env, deps) {
       },
       // O472-R12: /authorize에서 기존 Grant를 재사용하기 전 판정(8시간 재사용 상한, 요청 resource·scope, 해제 마커, 계정 상태).
       // consent-flow의 판정과 같은 isValidConsent를 쓴다(판정 한 곳). 읽기 실패는 던져서 프롬프트로 보내게 한다.
-      hasReusableConsent: async ({ accountId, clientId, resource, scope, grantConsentedAt }) => {
+      hasReusableConsent: async ({ accountId, clientId, resource, scope, grantGeneration }) => {
         const record = await consentStore.get({ accountId, clientId });
         const status = await readStore.getAccountStatus(accountId);
         if (judgeAccount(status, { at: now() }).ok !== true) return false;
         // 계약 §10.2 동의 유효성 (c)·Family 구분(1163행): 세션에 남은 옛 세대 Grant는 재사용하지 않는다. 재동의하면 새 세대로 동의한다.
-        if (grantConsentedAt !== undefined && record?.consentedAt !== grantConsentedAt) return false;
+        // 세션에 Grant id가 있는데 Grant가 없거나 폐기됐으면 재사용하지 않는다. 세대(consentedAt과 consentVersion)가 현재 동의와 같다고 증명되지 않으면 재사용하지 않는다(M-01·m-01).
+        if (grantGeneration !== undefined) {
+          if (grantGeneration === null || record?.consentedAt === undefined || grantGeneration.consentedAt !== record.consentedAt
+            || grantGeneration.consentVersion === undefined || grantGeneration.consentVersion !== record.consentVersion) return false;
+        }
         const ok = isValidConsent(record, status, { now: now(), accountId, clientId, resource, scope, forReuse: true });
         // O472-R15-M01: 재사용을 판정한 동의 버전과 현재 에폭을 같은 요청의 스냅샷에 남긴다. 발급 쓰기가 이 값과 같은지 조건으로 본다.
         if (ok === true && typeof record.consentVersion === "string" && record.consentVersion !== "") {
