@@ -268,13 +268,28 @@ const rpl366Requirements = [
   ["dev-main-flow requires writer and reviewer ids", flow, "Writer id and Reviewer id are required"],
   ["dev-main-flow read-only is not a receipt ban", flow, "does not forbid recording the review receipt"],
   ["agent-review writer id supply rule", agentReviewSkill, "Main이 이미 아는 실제 실행 식별자"],
-  ["agent-review reviewer nonce format", agentReviewSkill, "rv-<pr>-<head12>-r<round>-<무작위>"],
+  ["agent-review reviewer nonce issued by command", agentReviewSkill, "node scripts/review-receipt.mjs nonce --repo <o/r> --pr <n> --sha <HEAD 전체 SHA> --round <n>"],
+  ["agent-review reviewer nonce format (hex16)", agentReviewSkill, "rv-<pr>-<head12>-r<round>-<hex16>"],
   ["agent-review nonce is not identity proof", agentReviewSkill, "nonce는 신원 증명이 아니다"],
+  ["agent-review binding is implemented (RPL-401)", agentReviewSkill, "결합(binding)은 구현됐다(RPL-401, #508)"],
+  ["agent-review codex runner-result requirement", agentReviewSkill, "`--codex-runner-result <json>`"],
   ["agent-review 8a nonce match check", agentReviewSkill, "영수증 reviewer_id가 요청 때 준 nonce와 같은지"],
   ["agent-review 8a nonce reuse check", agentReviewSkill, "같은 nonce를 재사용하지 않았는지"],
+  ["dev-main-flow internal-scope request wording", flow, "Build every internal (Claude subagent) independent review request only through"],
+  ["dev-main-flow codex/external paths stay separate", flow, "Codex and external reviews are outside that Claude-subagent procedure"],
 ];
 for (const [name, text, needle] of rpl366Requirements) {
   assert.ok(text.includes(needle), `RPL-366 missing: ${name}: ${needle}`);
+}
+// RPL-401 follow-up: the pre-#508 "binding is a later implementation" wording and the
+// over-broad "every independent review request" scope must not come back.
+const staleReviewPhrases = [
+  ["agent-review binding still listed as follow-up", agentReviewSkill, "결합(binding) 검증은 후속 구현 대상이다"],
+  ["agent-review random nonce instruction", agentReviewSkill, "<무작위>"],
+  ["dev-main-flow over-broad review scope", flow, "Build every independent review request only through"],
+];
+for (const [name, text, needle] of staleReviewPhrases) {
+  assert.ok(!text.includes(needle), `RPL-401 stale wording present: ${name}: ${needle}`);
 }
 const forbiddenReceiptBans = ["영수증은 기록하지 않", "검수자의 영수증 기록", "기록 금지", "기록하지 않는다"];
 for (const phrase of forbiddenReceiptBans) {
