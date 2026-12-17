@@ -1,0 +1,177 @@
+#!/usr/bin/env node
+// RPL-544 P2: 병합 경로의 강도 적격성 판정 반례 테스트.
+// 관측 강도(effective)가 UNKNOWN 이라는 사실만으로는 차단하지 않고, 요청 강도가 정책에 맞을 때 적격으로 본다.
+// 요청 강도가 없거나 정책 밖이면 차단한다(fail-closed). self_reported 는 관측값으로 쓰지 않는다.
+// 임시 XDG_STATE_HOME·XDG_CONFIG_HOME 만 쓰며 실제 설정·GitHub 에는 접근하지 않는다(PR 사실은 주입한다).
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as RR from "./lib/review-receipt.mjs";
+
+const REPO = "ranikun-labs/oh-my-ai";
+const PR = 9;
+const SHA = "a".repeat(40);
+const SHA_B = "b".repeat(40);
+const BASE = "3".repeat(40);
+
+const stateHome = mkdtempSync(join(tmpdir(), "rpl544-p2-"));
+const cfg = join(stateHome, "cfg");
+mkdirSync(join(cfg, "oh-my-ai"), { recursive: true });
+// 가짜 모델(fx-*)만 쓴다. medium 은 gate 까지, low 는 high 까지, xhigh 는 비활성.
+const efforts = { low: true, medium: true, high: true, xhigh: false, max: false };
+writeFileSync(join(cfg, "oh-my-ai", "model-policy.json"), JSON.stringify({
+  schema_version: 1, policy_version: "rpl544-p2-v1", previous_version: null, status: "ACTIVE",
+  approved_by: "owner-fixture", approved_at: "2026-12-17T00:00:00Z",
+  models: [{ provider: "anthropic", family: "fx-opus", version: "5", id: "fx-opus-5", enabled: true, efforts, modes: { standard: true, fast: false } }],
+  roles: {},
+  review_grades: {
+    high: [{ provider: "anthropic", model: "fx-opus-5", effort: "low" }],
+    gate: [{ provider: "anthropic", model: "fx-opus-5", effort: "medium" }],
+  },
+}));
+const env = { ...process.env, XDG_STATE_HOME: stateHome, XDG_CONFIG_HOME: cfg, HOME: stateHome };
+delete env.OH_MY_AI_STATE_ROOT;
+delete env.OH_MY_AI_MODEL_POLICY;
+const ROOT = RR.receiptRoot(env);
+
+const base = {
+  repo: REPO, pr: PR, head_sha: SHA, verdict: "MERGE_READY", grade: "gate",
+  reviewer_provider: "claude", reviewer_model: "fx-opus-5", round: 1,
+  findings: { blocker: 0, major: 0, minor: 0 }, reviewer_id: "reviewer-a", writer_id: "writer-b",
+  recorded_at: new Date().toISOString(),
+};
+// 관측 강도 없이 요청 강도만 있는 기록(실제 런타임 관측 아님).
+const requestedOnly = (requested) => ({
+  reviewer_effort: requested, reviewer_effort_requested: requested,
+  reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only",
+});
+const facts = (sha, files) => ({
+  state: "open", baseRepo: REPO, headRepo: REPO, baseRef: "master", baseSha: BASE,
+  headRef: "feat", headSha: sha, mainTipSha: "d".repeat(40), mergeable: true,
+  mergeableState: "clean", compareStatus: "ahead", files, prAuthor: "ai-writer",
+});
+// 기록(들)을 쓰고 병합 경로로 판정한다. history 는 먼저 쓰는 full 기록들이다.
+const verifyWith = ({ history = [], latest, sha = SHA, files = ["docs/context/x.md"] }) => {
+  rmSync(join(ROOT, "ranikun-labs"), { recursive: true, force: true });
+  for (const h of history) RR.writeReviewReceipt(h, { root: ROOT });
+  RR.writeReviewReceipt(latest, { root: ROOT });
+  return RR.verifyReviewReceipt({
+    repo: REPO, pr: PR, sha, env, root: ROOT, base: "master", baseSha: BASE,
+    prFacts: () => facts(sha, files),
+  });
+};
+const verify = (r, opts) => verifyWith({ latest: r, ...opts });
+
+let n = 0;
+const fails = [];
+const t = (name, fn) => {
+  try {
+    fn();
+    n++;
+    console.log(`ok - ${name}`);
+  } catch (e) {
+    fails.push(name);
+    console.log(`not ok - ${name}: ${String(e.message).split("\n")[0]}`);
+  }
+};
+
+// ---- 목표 1·2: 관측 UNKNOWN + 요청 적격 → 허용, 요청 부적격·누락 → 차단 ----
+t("P2 (a) gate Claude: 요청 medium 이 정책상 gate 적격이면 관측 UNKNOWN 이어도 허용한다(요청 적격 라벨)", () => {
+  const r = verify({ ...base, ...requestedOnly("medium") });
+  assert.equal(r.ok, true, r.message);
+  assert.equal(r.evidence, "requested-eligible");
+});
+
+t("P2 (b) 요청 강도 값이 정책 단계 밖(ultra)이면 gate 는 차단한다", () => {
+  const r = verify({ ...base, ...requestedOnly("ultra") });
+  assert.equal(r.ok, false);
+  assert.equal(r.stopped_reason, RR.RECEIPT_REASON.evidence);
+});
+
+t("P2 (b) 요청 강도 값이 정책 단계 밖(ultra)이면 low(ADVISORY 완화 등급)도 차단한다", () => {
+  const r = verify({ ...base, grade: "low", ...requestedOnly("ultra") });
+  assert.equal(r.ok, false);
+  assert.equal(r.stopped_reason, RR.RECEIPT_REASON.evidence);
+});
+
+t("P2 (b) 요청 모델이 정책에 없으면 low 도 차단한다(미등록 모델은 완화 대상 아님)", () => {
+  const r = verify({ ...base, grade: "low", reviewer_model: "fx-unknown-9", ...requestedOnly("medium") });
+  assert.equal(r.ok, false);
+  assert.equal(r.stopped_reason, RR.RECEIPT_REASON.evidence);
+});
+
+t("불변식: 요청 강도가 정책에서 꺼진 값(xhigh)이면 gate 는 차단한다", () => {
+  const r = verify({ ...base, ...requestedOnly("xhigh") });
+  assert.equal(r.ok, false);
+  assert.equal(r.stopped_reason, RR.RECEIPT_REASON.evidence);
+});
+
+// ---- 목표 3: self_reported 와 runtime_observed 를 분리한다(자기 신고는 관측값이 아니다) ----
+t("P2 (c) self_reported 자기 신고 강도는 저등급에서도 관측 강도(effective)로 쓰지 않는다", () => {
+  const r = { ...base, grade: "low", reviewer_effort: "medium", reviewer_effort_requested: "medium", reviewer_effort_effective: "high", effort_evidence: "self_reported" };
+  assert.equal(RR.effortFields(r).effective, "UNKNOWN");
+  assert.equal(RR.effortFields(r).evidence, "self_reported");
+});
+
+t("P2 (c) self_reported 가 있는 gate 영수증은 자기 신고 값이 아니라 요청 적격으로 판정하고 관측 라벨을 붙이지 않는다", () => {
+  const r = verify({ ...base, reviewer_effort: "medium", reviewer_effort_requested: "medium", reviewer_effort_effective: "high", effort_evidence: "self_reported" });
+  assert.equal(r.ok, true, r.message);
+  assert.equal(r.evidence, "requested-eligible");
+});
+
+// ---- 불변식: 그대로 차단되어야 하는 항목(FAIL 조건) ----
+t("불변식: HEAD 불일치(기록 SHA ≠ 검사 SHA)는 차단한다", () => {
+  const r = verify({ ...base, head_sha: SHA_B, ...requestedOnly("medium") }, { sha: SHA });
+  assert.equal(r.ok, false);
+  assert.equal(r.stopped_reason, RR.RECEIPT_REASON.mismatch);
+});
+
+t("불변식: MERGE_READY 가 아니면 차단한다", () => {
+  const r = verify({ ...base, verdict: "CHANGES_REQUIRED", ...requestedOnly("medium") });
+  assert.equal(r.ok, false);
+  assert.equal(r.stopped_reason, RR.RECEIPT_REASON.rejected);
+});
+
+t("불변식: BLOCKER 가 남아 있으면 차단한다", () => {
+  const r = verify({ ...base, findings: { blocker: 1, major: 0, minor: 0 }, ...requestedOnly("medium") });
+  assert.equal(r.ok, false);
+  assert.equal(r.stopped_reason, RR.RECEIPT_REASON.rejected);
+});
+
+t("불변식: MAJOR 가 남아 있으면 차단한다", () => {
+  const r = verify({ ...base, findings: { blocker: 0, major: 1, minor: 0 }, ...requestedOnly("medium") });
+  assert.equal(r.ok, false);
+  assert.equal(r.stopped_reason, RR.RECEIPT_REASON.rejected);
+});
+
+t("불변식: 검수자와 작성자가 같으면 차단한다", () => {
+  // 사유 코드는 판정 순서(강도 판정 → 독립성)에 따라 달라지므로 차단 여부만 본다.
+  const r = verify({ ...base, reviewer_id: "writer-b", ...requestedOnly("medium") });
+  assert.equal(r.ok, false);
+});
+
+t("불변식: Delta 기준 full 이 요청 강도 부적격(xhigh)이면 delta 는 차단한다", () => {
+  const full = { ...base, head_sha: SHA_B, ...requestedOnly("xhigh") };
+  const delta = { ...base, review_kind: "delta", base_sha: SHA_B, delta_grade: "low", ...requestedOnly("medium") };
+  const r = verifyWith({ history: [full], latest: delta });
+  assert.equal(r.ok, false);
+});
+
+t("불변식: Delta 가 등급을 낮추는데 변경 파일을 확인하지 못하면 차단한다(등급 하향 금지)", () => {
+  const full = { ...base, head_sha: SHA_B, ...requestedOnly("medium") };
+  const delta = { ...base, review_kind: "delta", base_sha: SHA_B, delta_grade: "low", ...requestedOnly("medium") };
+  const r = verifyWith({ history: [full], latest: delta });
+  assert.equal(r.ok, false);
+});
+
+t("불변식: Owner 확인 경로가 바뀌었고 Owner 승인이 없으면 차단한다", () => {
+  const r = verify({ ...base, ...requestedOnly("medium") }, { files: ["scripts/lib/review-receipt.mjs"] });
+  assert.equal(r.ok, false);
+});
+
+if (fails.length > 0) {
+  console.log(`FAIL ${fails.length}/${n + fails.length} RPL-544 P2 requested eligibility`);
+  process.exit(1);
+}
+console.log(`PASS ${n}/${n} RPL-544 P2 requested eligibility`);
