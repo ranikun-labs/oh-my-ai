@@ -5,6 +5,9 @@
 // 저장은 user-local 상태 루트의 worktree별 파일이며, 쓰기는 withPhysicalStateLock 아래에서만 한다.
 // 이벤트는 수정·삭제하지 않는다(append-only 논리). 물리 파일은 락 아래에서 원자적으로 다시 쓴다.
 // 읽을 때마다 모든 이벤트를 검증한다. 하나라도 어긋나면 덮어쓰지 않고 손상으로 멈춘다(fail closed).
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
 import {
   decideTwoFailureStop,
 } from "./f4-execution-capability.mjs";
@@ -355,6 +358,53 @@ export function recordFailure(cwd, input = {}, options = {}) {
   });
   const result = decide(state.events, scope, key);
   return { ...result, recorded: true };
+}
+
+/**
+ * RPL-542: 저장소 단위 장부 anchor. 같은 저장소의 모든 linked worktree는 main worktree 루트로 묶인다
+ * (git-common-dir의 부모). 그래서 기록·게이트·Resume·worktree 변경이 같은 장부를 본다.
+ * common dir가 `<main>/.git` 형태가 아니면(bare, 별도 git dir) 안전하게 정할 수 없으므로 실패 닫힘이다.
+ * 주의: main worktree 디렉터리를 옮기면 anchor가 바뀌어 기존 기록을 못 본다(알려진 한계, 계약 문서 참조).
+ */
+export function resolveLedgerAnchor(worktreeCwd) {
+  if (typeof worktreeCwd !== "string" || worktreeCwd === "" || !path.isAbsolute(worktreeCwd)) {
+    throw fail("ledger_anchor_unavailable", "an absolute worktree path is required to resolve the failure ledger anchor");
+  }
+  const result = spawnSync("git", ["rev-parse", "--git-common-dir"],
+    { cwd: worktreeCwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const output = String(result.stdout || "").trim();
+  if (result.error || result.status !== 0 || output === "") {
+    throw fail("ledger_anchor_unavailable", "the failure ledger anchor cannot be resolved: not a Git worktree");
+  }
+  const commonDir = fs.realpathSync(path.resolve(worktreeCwd, output));
+  if (path.basename(commonDir) !== ".git") {
+    throw fail("ledger_anchor_unavailable", "the Git common dir is not <main worktree>/.git; the failure ledger anchor is unsafe");
+  }
+  return fs.realpathSync(path.dirname(commonDir));
+}
+
+/**
+ * RPL-542 게이트: cwd 장부에서 scope의 모든 invariant key 중 가장 강한 판정을 돌려준다. 읽기만 한다.
+ * STOP 또는 CHECKPOINT가 하나도 없으면 ALLOW다. 읽기 오류(ledger_corrupt 포함)는 throw하므로 호출자가 막는다.
+ */
+export function evaluateScopeFailures(cwd, input = {}, options = {}) {
+  const scope = normalizeScope(input.scope);
+  const location = locate(cwd, options);
+  return withPhysicalStateLock(location, () => {
+    const events = loadState(location).events;
+    const keys = [...new Set(events
+      .filter(event => event.scope === scope && event.kind === "failure")
+      .map(event => event.invariant_key))];
+    let worst = null;
+    for (const key of keys) {
+      const decision = decide(events, scope, key);
+      if (decision.status === "CHECKPOINT" || (decision.status === "STOP" && worst === null)) {
+        worst = decision;
+      }
+    }
+    return worst ?? { status: "ALLOW", code: "NO_ACTIVE_STOP", scope, invariant_key: null, occurrences: 0,
+      evidence: [], approach_change: null };
+  });
 }
 
 /** 저장된 장부에서 scope와 key의 최신 실패를 판정한다. 기록은 하지 않는다. */

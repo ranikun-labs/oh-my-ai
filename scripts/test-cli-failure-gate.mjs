@@ -114,6 +114,15 @@ function withTask(request, task) {
 // Runs the real operational entry main() with the real runner. Ledger options are the only thing injected
 // besides the spawn stub, so the CLI, not the test, decides the ledger location.
 async function cli(f, request = f.request) {
+  // A failed Writer leaves its out-of-scope edit in the worktree, and the existing dirty check then blocks
+  // the next run. An operator would clean it first, so the helper does the same before each CLI call.
+  const worktree = request.writerLease.worktreePath;
+  try {
+    git(worktree, "checkout", "-q", "--", ".");
+    git(worktree, "clean", "-fdq");
+  } catch {
+    // Not a Git worktree (the anchor case). The CLI must block on that itself.
+  }
   const dir = fs.mkdtempSync(path.join(root, "req-"));
   const requestPath = path.join(dir, "request.json");
   const promptPath = path.join(dir, "prompt.txt");
@@ -133,11 +142,11 @@ await test("RPL-542 first failure allows a retry, the second identical failure i
   assert.equal(r1.exitCode, 5, JSON.stringify(r1.result));
   assert.equal(r1.result.failureLedger.status, "ALLOW", JSON.stringify(r1.result));
   const r2 = await cli(f);
-  assert.equal(spawnCount(f), 2, "retry after the first failure must be allowed and spawn");
+  assert.equal(spawnCount(f), 2, `retry after the first failure must be allowed and spawn: ${JSON.stringify(r2.result)}`);
   assert.equal(r2.result.failureLedger.status, "STOP", JSON.stringify(r2.result));
   assert.equal(r2.exitCode, 2, "CRITICAL_REPORT exit code");
   assert.equal(r2.result.criticalReport.invariantKey, SCOPE_KEY);
-  assert.equal(r2.result.criticalReport.code, "STOP");
+  assert.equal(r2.result.criticalReport.decision, "STOP");
 });
 
 await test("RPL-542 a blocked strategy is refused before any CLI spawn", async () => {
