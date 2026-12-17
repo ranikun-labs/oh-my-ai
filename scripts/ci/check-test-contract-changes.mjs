@@ -2,7 +2,7 @@
 // RPL-534: PR에서 테스트를 숨기는 변경을 찾는 보조 장치(보안 경계가 아니다).
 // 등급은 두 가지다. 강제 범위는 Owner 결정(B안)으로 줄였다.
 //  - BLOCK(CI 실패): 테스트 파일 삭제, 실행 대상(scripts/test-*) 밖으로 이름 변경.
-//    판정은 Git 변경 메타데이터(git diff -M --name-status)만 쓴다.
+//    판정은 git diff --name-status -z -M -C 메타데이터만 쓴다(Unified Diff 파서와 독립).
 //  - ADVISORY(안내, exit 0): 테스트 케이스 수 감소, skip/only/todo 추가, 기대값 줄만 바뀐 변경 등 휴리스틱.
 //    휴리스틱 로직은 그대로 두고 등급만 낮췄다. 테스트 실행 의미 전체를 정규식으로 분석하지 않는다.
 // 판정 입력은 고정 Base(merge-base)와 HEAD의 실제 파일 원문이다. diff는 변경 위치만 준다.
@@ -99,26 +99,15 @@ function skipViolated(content) {
   return head.some(span => touchesChange(span, content));
 }
 
-// files: [{ path, oldPath, status, added, removed, addedLines, deletionBoundaries, headText?, baseText? }]
+// files: [{ path, oldPath, status, added, removed, addedLines, deletionBoundaries, headText?, baseText? }] (ADVISORY 전용)
 // commitMessages: string[] (PR 범위의 커밋 전체 메시지)
-export function analyzeTestContractChanges(files, commitMessages = []) {
-  const violations = [];
+// nameStatus: parseNameStatusZ 결과 (BLOCK 전용). 없으면 files의 status로 만든다(단위 테스트 입력).
+export function analyzeTestContractChanges(files, commitMessages = [], nameStatus = null) {
+  // BLOCK은 name-status 메타데이터만으로 판정한다. Unified Diff 파서 결과는 BLOCK에 쓰지 않는다.
+  const violations = judgeBlocks(nameStatus ?? deriveNameStatus(files));
   for (const file of files) {
-    const movedOut = file.oldPath && file.oldPath !== file.path
-      && TEST_PATH.test(file.oldPath) && !TEST_PATH.test(file.path);
-    if (movedOut) {
-      violations.push({
-        path: file.path,
-        code: 'TEST_FILE_MOVED_OUT',
-        detail: `${file.oldPath} → ${file.path}: 실행 대상(scripts/test-*) 밖으로 이동`,
-      });
-      continue;
-    }
+    if (file.status === 'deleted') continue;
     if (!TEST_PATH.test(file.path)) continue;
-    if (file.status === 'deleted') {
-      violations.push({ path: file.path, code: 'TEST_FILE_DELETED', detail: '테스트 파일 삭제' });
-      continue;
-    }
     const content = resolveContent(file);
     if (skipViolated(content)) {
       violations.push({ path: file.path, code: 'SKIP_OR_ONLY_ADDED', detail: 'skip/only/todo 추가' });
@@ -217,27 +206,58 @@ export function parseUnifiedDiff(text) {
   return files;
 }
 
-// `git diff -M --name-status` 출력을 새 경로 기준 맵으로 만든다. BLOCK 판정의 메타데이터 근거다.
-// 형식: M\t경로, A\t경로, D\t경로, R<점수>\t옛경로\t새경로. 복사(C)는 추가로 본다.
-export function parseNameStatus(text) {
-  const map = new Map();
-  for (const line of text.split('\n')) {
-    if (line.length === 0) continue;
-    const parts = line.split('\t');
-    const code = parts[0].charAt(0);
-    if (code === 'R') {
-      map.set(parts[2], { status: 'renamed', oldPath: parts[1] });
-    } else if (code === 'C') {
-      map.set(parts[2], { status: 'added', oldPath: parts[2] });
-    } else if (code === 'D') {
-      map.set(parts[1], { status: 'deleted', oldPath: parts[1] });
-    } else if (code === 'A') {
-      map.set(parts[1], { status: 'added', oldPath: parts[1] });
+// `git diff --name-status -z -M -C` 출력을 항목 배열로 파싱한다. BLOCK 판정의 유일한 입력이다.
+// -z이므로 NUL 구분이다. 상태 NUL 경로 NUL, R·C는 상태 NUL 옛경로 NUL 새경로 NUL.
+// 인용·이스케이프가 없어 공백·한글·따옴표가 든 경로도 그대로 읽는다.
+export function parseNameStatusZ(text) {
+  const tokens = text.split('\0');
+  const entries = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const status = tokens[i];
+    i += 1;
+    if (status === '') continue;
+    const code = status.charAt(0);
+    if (code === 'R' || code === 'C') {
+      const oldPath = tokens[i];
+      const path = tokens[i + 1];
+      i += 2;
+      entries.push({ code, oldPath, path });
     } else {
-      map.set(parts[1], { status: 'modified', oldPath: parts[1] });
+      const path = tokens[i];
+      i += 1;
+      entries.push({ code, oldPath: path, path });
     }
   }
-  return map;
+  return entries;
+}
+
+// BLOCK 판정(메타데이터만). 삭제(D)와 실행 대상 밖으로의 이름 변경(R)만 막는다.
+// 복사(C)는 원본이 남으므로 막지 않는다. 추가(A)와 수정(M)도 막지 않는다.
+// 유사도가 낮아 D+A로 나온 이동은 D 항목으로 잡힌다.
+export function judgeBlocks(entries) {
+  const violations = [];
+  for (const e of entries) {
+    if (e.code === 'D' && TEST_PATH.test(e.path)) {
+      violations.push({ path: e.path, code: 'TEST_FILE_DELETED', detail: '테스트 파일 삭제' });
+    } else if (e.code === 'R' && TEST_PATH.test(e.oldPath) && !TEST_PATH.test(e.path)) {
+      violations.push({
+        path: e.path,
+        code: 'TEST_FILE_MOVED_OUT',
+        detail: `${e.oldPath} → ${e.path}: 실행 대상(scripts/test-*) 밖으로 이동`,
+      });
+    }
+  }
+  return violations;
+}
+
+// nameStatus가 없을 때(단위 테스트 입력) files의 status로 항목을 만든다.
+function deriveNameStatus(files) {
+  return files.map(file => {
+    if (file.status === 'deleted') return { code: 'D', oldPath: file.path, path: file.path };
+    if (file.status === 'renamed') return { code: 'R', oldPath: file.oldPath, path: file.path };
+    return { code: file.status === 'added' ? 'A' : 'M', oldPath: file.oldPath, path: file.path };
+  });
 }
 
 function gitIn(cwd, args) {
@@ -259,17 +279,14 @@ export function checkRange({ cwd = repoRoot, base, head }) {
   const mergeBase = gitIn(cwd, ['merge-base', base, head]).trim();
   const diff = gitIn(cwd, ['diff', '-M', '--unified=0', '--no-color', mergeBase, head]);
   const messages = gitIn(cwd, ['log', '--format=%B%x00', `${mergeBase}..${head}`]).split('\0');
-  // 삭제·이름 변경·추가 여부는 --name-status -M 메타데이터를 기준으로 덮어쓴다.
-  const meta = parseNameStatus(gitIn(cwd, ['diff', '-M', '--name-status', '--no-color', mergeBase, head]));
-  const files = parseUnifiedDiff(diff).map(parsed => {
-    const file = meta.has(parsed.path) ? { ...parsed, ...meta.get(parsed.path) } : parsed;
-    return {
-      ...file,
-      headText: file.status === 'deleted' ? null : showOrNull(cwd, head, file.path),
-      baseText: file.status === 'added' ? null : showOrNull(cwd, mergeBase, file.oldPath),
-    };
-  });
-  return analyzeTestContractChanges(files, messages);
+  // BLOCK 입력: -z 메타데이터(Unified Diff와 독립). ADVISORY 입력: Unified Diff 파서 결과.
+  const nameStatus = parseNameStatusZ(gitIn(cwd, ['diff', '--name-status', '-z', '-M', '-C', '--no-color', mergeBase, head]));
+  const files = parseUnifiedDiff(diff).map(file => ({
+    ...file,
+    headText: file.status === 'deleted' ? null : showOrNull(cwd, head, file.path),
+    baseText: file.status === 'added' ? null : showOrNull(cwd, mergeBase, file.oldPath),
+  }));
+  return analyzeTestContractChanges(files, messages, nameStatus);
 }
 
 function parseArgs(argv) {
