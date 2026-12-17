@@ -863,18 +863,48 @@ test("RPL-545 O4: 켠 상태에서 필수 값이 비거나 형식이 틀리면 A
   }
 });
 
-test("RPL-545 H1: 추가 허용 호스트는 입력이 없으면 기존 목록의 사용자 지정 도메인을 유지하고 값은 출력하지 않는다", () => {
+test("RPL-545 H1: OAuth를 끈(기준 없는) 상태에서 추가 허용 호스트가 남아 있으면 쓰기 전에 거부한다(fail-closed)", () => {
   const ctx = setup();
   const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { FAKE_HOSTS: `${URL_HOST_FAKE},${MCP_HOST}` } });
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.calls, /ENV_HAS_MCPHOST/);
-  for (const t of [r.stdout, r.stderr, r.calls.replace(/ENV_HAS_MCPHOST/g, "")]) assert.equal(t.includes(MCP_HOST), false);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /승인된 MCP 호스트.*다릅니다/);
+  assert.doesNotMatch(r.calls, /update-function/);
+  assert.equal((r.stdout + r.stderr).includes(MCP_HOST), false);
+});
+
+test("RPL-545 H3 FAIL→PASS: 승인되지 않은 정상 형식 호스트는 쓰기 전에 거부하고, 승인된 호스트는 통과한다", () => {
+  const rogue = run(setup(), ["deploy", "--account", ACCOUNT], { fnExists: 0, extraEnv: { ...OAUTH_IN, MCP_EXTRA_ALLOWED_HOSTS: `${MCP_HOST},rogue.example.invalid` } });
+  assert.notEqual(rogue.status, 0);
+  assert.match(rogue.stderr, /승인된 MCP 호스트.*다릅니다/);
+  assert.doesNotMatch(rogue.calls, /create-function|create-role|put-function/);
+  assert.equal((rogue.stdout + rogue.stderr).includes("rogue.example.invalid"), false);
+  const only = run(setup(), ["deploy", "--account", ACCOUNT], { fnExists: 0, extraEnv: { ...OAUTH_IN, MCP_EXTRA_ALLOWED_HOSTS: "rogue.example.invalid" } });
+  assert.notEqual(only.status, 0);
+  assert.doesNotMatch(only.calls, /create-function/);
+});
+
+test("RPL-545 H4 FAIL→PASS: 다른 함수의 Function URL 호스트는 거부하고, 이 함수의 실제 URL 호스트는 통과한다", () => {
+  const other = "zzz999.lambda-url.ap-northeast-2.on.aws";
+  const ctxA = setup();
+  seed(ctxA, ["url"]);
+  const bad = run(ctxA, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { ...OAUTH_IN, ...OAUTH_FAKE, OAUTH_RESOURCE_ID: `https://${other}`, FAKE_OAUTH_RESOURCE_ID: `https://${other}` } });
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /Function URL과도 다릅니다/);
+  assert.doesNotMatch(bad.calls, /update-function/);
+  const badAsExtra = run(setup(), ["deploy", "--account", ACCOUNT], { fnExists: 0, extraEnv: { ...OAUTH_IN, MCP_EXTRA_ALLOWED_HOSTS: other } });
+  assert.notEqual(badAsExtra.status, 0);
+  assert.doesNotMatch(badAsExtra.calls, /create-function/);
+  const ctxB = setup();
+  seed(ctxB, ["url"]);
+  const good = `https://${URL_HOST_FAKE}`;
+  const ok = run(ctxB, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { ...OAUTH_IN, ...OAUTH_FAKE, OAUTH_RESOURCE_ID: good, FAKE_OAUTH_RESOURCE_ID: good } });
+  assert.equal(ok.status, 0, ok.stderr);
 });
 
 test("RPL-545 H2: OAuth를 켰는데 MCP 호스트가 허용 호스트에 없거나 호스트 형식이 틀리면 쓰기 전에 실패한다", () => {
   const miss = run(setup(), ["deploy", "--account", ACCOUNT], { fnExists: 0, extraEnv: { ...OAUTH_IN } });
   assert.notEqual(miss.status, 0);
-  assert.match(miss.stderr, /허용 호스트에 없습니다/);
+  assert.match(miss.stderr, /허용 호스트에 없고/);
   assert.doesNotMatch(miss.calls, /create-function/);
   const bad = run(setup(), ["deploy", "--account", ACCOUNT], { fnExists: 0, extraEnv: { MCP_EXTRA_ALLOWED_HOSTS: "bad host;x" } });
   assert.notEqual(bad.status, 0);

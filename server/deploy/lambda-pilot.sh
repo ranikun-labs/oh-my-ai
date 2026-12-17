@@ -417,11 +417,13 @@ resolve_oauth_env() {
 }
 
 # Function URL 외에 허용할 사용자 지정 도메인(예: MCP 호스트)을 정한다 (RPL-545). 우선순위: 실행 환경 MCP_EXTRA_ALLOWED_HOSTS > 함수의 기존 허용 목록에서 Function URL 호스트를 뺀 나머지.
-# 값은 저장소에 두지 않고 배포 입력으로만 받는다. 호스트 형식([a-z0-9.-], 쉼표 구분)이 아니면 AWS 쓰기 전에 중단한다.
-# MCP OAuth가 켜져 있으면 OAUTH_RESOURCE_ID의 호스트가 허용 목록(사용자 지정 도메인 또는 Function URL)에 들어 있어야 한다. 값은 출력하지 않는다.
+# 값은 저장소에 두지 않고 배포 입력으로만 받는다. 추가 호스트는 형식만 보지 않고, 이미 검증된 OAUTH_RESOURCE_ID의 호스트와 정확히 같아야 한다.
+# 기준(OAuth 켬 + RESOURCE_ID)이 없거나 다르면 AWS 쓰기 전에 중단한다(fail-closed). 와일드카드·패턴 허용은 없다.
+# OAUTH_RESOURCE_ID의 호스트가 추가 호스트가 아니면, 이 함수의 Function URL 호스트와 정확히 같아야 한다. 이때 URL은 대상 함수에서 직접 조회한다.
+# 값은 출력하지 않는다. $1: 함수가 이미 있으면 1.
 EXTRA_HOSTS=""
 resolve_extra_hosts() {
-  local exists="$1" raw h kept="" rid_host mode
+  local exists="$1" raw h rid_host="" mode fn_url=""
   raw="$(printf '%s' "${MCP_EXTRA_ALLOWED_HOSTS:-}" | tr '[:upper:]' '[:lower:]' | sed -E 's/,[[:space:]]+/,/g')"
   if [ -z "$raw" ] && [ "$exists" = "1" ]; then
     raw="$(existing_var REMOTE_HARNESS_ALLOWED_HOSTS | tr ',' '\n' | grep -v -E '\.lambda-url\.[a-z0-9-]+\.on\.aws$' | paste -sd, - || true)"
@@ -429,18 +431,37 @@ resolve_extra_hosts() {
   if [ -n "$raw" ]; then
     [[ "$raw" =~ ^[a-z0-9.-]+(,[a-z0-9.-]+)*$ ]] \
       || die "MCP_EXTRA_ALLOWED_HOSTS 형식이 올바르지 않습니다(호스트를 쉼표로 구분). 값은 출력하지 않았습니다."
-    kept="$raw"
   fi
-  EXTRA_HOSTS="$kept"
   mode="$(printf '%s' "$OAUTH_VAL_OAUTH_MCP_AUTH" | tr '[:upper:]' '[:lower:]')"
   case "$mode" in
     on|true|1)
       rid_host="${OAUTH_VAL_OAUTH_RESOURCE_ID#https://}"; rid_host="${rid_host%%/*}"
-      case ",$EXTRA_HOSTS," in
-        *",$rid_host,"*) ;;
-        *) case "$rid_host" in *.lambda-url.*.on.aws) ;; *) die "OAUTH_RESOURCE_ID의 호스트가 허용 호스트에 없습니다. MCP_EXTRA_ALLOWED_HOSTS에 MCP 호스트를 넣어 주세요. 값은 출력하지 않았습니다." ;; esac ;;
-      esac ;;
+      rid_host="$(printf '%s' "$rid_host" | tr '[:upper:]' '[:lower:]')"
+      [[ "$rid_host" =~ ^[a-z0-9.-]+$ ]] || die "OAUTH_RESOURCE_ID의 호스트 형식이 올바르지 않습니다(포트·계정 정보 불가). 값은 출력하지 않았습니다." ;;
   esac
+  if [ -n "$raw" ]; then
+    while IFS= read -r h; do
+      [ -n "$rid_host" ] && [ "$h" = "$rid_host" ] \
+        || die "추가 허용 호스트가 승인된 MCP 호스트(OAUTH_RESOURCE_ID의 호스트)와 다릅니다. OAuth를 켜고 호스트를 정확히 맞춰 주세요. 값은 출력하지 않았습니다."
+    done <<EOF_HOSTS
+$(printf '%s' "$raw" | tr ',' '\n')
+EOF_HOSTS
+    EXTRA_HOSTS="$raw"
+  fi
+  if [ -n "$rid_host" ]; then
+    case ",$EXTRA_HOSTS," in
+      *",$rid_host,"*) ;;
+      *)
+        # 사용자 지정 도메인이 아니면 이 함수의 Function URL과 정확히 같아야 한다(대상 함수에서 직접 조회).
+        if [ "$exists" = "1" ] && url_exists; then
+          fn_url="$(aws_probe aws_cli lambda get-function-url-config --function-name "$NAME" --query FunctionUrl --output text)" \
+            || die "Function URL을 읽지 못했습니다."
+          fn_url="${fn_url#https://}"; fn_url="${fn_url%/}"
+        fi
+        [ -n "$fn_url" ] && [ "$fn_url" = "$rid_host" ] \
+          || die "OAUTH_RESOURCE_ID의 호스트가 허용 호스트에 없고 이 함수의 Function URL과도 다릅니다. MCP_EXTRA_ALLOWED_HOSTS에 MCP 호스트를 넣어 주세요. 값은 출력하지 않았습니다." ;;
+    esac
+  fi
   if [ -n "$EXTRA_HOSTS" ]; then log "추가 허용 호스트: $(printf '%s' "$EXTRA_HOSTS" | tr ',' '\n' | wc -l)개 (값은 출력하지 않는다)"; fi
 }
 
