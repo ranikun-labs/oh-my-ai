@@ -2,8 +2,46 @@
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { runCodexRequest, releaseWriterLock } from "./lib/cross-runtime-codex-runner.mjs";
+import { evaluateScopeFailures, recordFailure, resolveLedgerAnchor } from "./lib/failure-ledger.mjs";
 
-export async function main(args, run = runCodexRequest, read = readFileSync) {
+const BLOCKED_BOUNDARY = { claim_status: "NOT_ACQUIRED", dispatch_status: "NOT_RUN" };
+const STOP_DECISIONS = new Set(["STOP", "CHECKPOINT"]);
+
+// RPL-542: one ledger anchor for both the record path and the gate path. The anchor is the repository's main
+// worktree (see resolveLedgerAnchor), so a worktree, Resume, or session change cannot split the count.
+// The gate also reads the current worktree's own file, which older builds wrote, so an active STOP there blocks too.
+function createCliFailureLedger(lease, options) {
+  const worktreePath = lease.worktreePath;
+  const anchor = resolveLedgerAnchor(worktreePath);
+  const ledgerOptions = { stateRootOverride: options.stateRootOverride, env: options.env };
+  const scope = lease.taskId;
+  return {
+    // Returns the first STOP or CHECKPOINT decision, or null when the Writer run may start. Throws on any read error.
+    gate() {
+      for (const cwd of [anchor, worktreePath]) {
+        const decision = evaluateScopeFailures(cwd, { scope }, ledgerOptions);
+        if (decision.status !== "ALLOW") return decision;
+      }
+      return null;
+    },
+    deps: {
+      failureLedger: { record: input => recordFailure(anchor, input, ledgerOptions) },
+    },
+  };
+}
+
+function blockedBeforeSpawn(code, decision) {
+  return { status: "BLOCKED", code, ...(decision ? { scope: decision.scope, invariantKey: decision.invariant_key,
+    decision: decision.status, occurrences: decision.occurrences } : {}), attemptBoundary: BLOCKED_BOUNDARY };
+}
+
+function criticalReport(scope, result) {
+  return { kind: "CRITICAL_REPORT", scope, invariantKey: result.ledgerKey ?? null,
+    decision: result.failureLedger.status, occurrences: result.failureLedger.occurrences ?? null,
+    nextStep: "Owner 입력 필요: approach-change로 새 전략을 기록하기 전까지 이 작업의 Writer 실행은 차단된다. 승인 요청이 아니다." };
+}
+
+export async function main(args, run = runCodexRequest, read = readFileSync, options = {}) {
   // Operator-only: clear a Writer lock after confirming no recorded process is alive. See releaseWriterLock.
   if (args[0] === "--release-writer-lock") {
     if (args.length !== 6 || args[2] !== "--by" || args[4] !== "--reason") {
@@ -15,11 +53,41 @@ export async function main(args, run = runCodexRequest, read = readFileSync) {
   if (args.length !== 4 || args[0] !== "--request" || args[2] !== "--prompt") {
     return { exitCode: 2, error: "Usage: node scripts/cross-runtime-codex-run.mjs --request <json> --prompt <txt>" };
   }
+  let request;
   try {
-    const request = JSON.parse(read(args[1], "utf8"));
+    request = JSON.parse(read(args[1], "utf8"));
     request.promptText = read(args[3], "utf8");
-    const result = await run(request);
-    return { exitCode: { SUCCEEDED: 0, BLOCKED: 3, INDETERMINATE: 4, FAILED: 5 }[result.status] ?? 4, result };
+  } catch {
+    return { exitCode: 3, result: { status: "BLOCKED", code: "REQUEST_INVALID",
+      attemptBoundary: { claim_status: "NOT_ACQUIRED", dispatch_status: "NOT_RUN" } } };
+  }
+  let ledger = null;
+  if (request.writerLease !== undefined) {
+    // Gate before any spawn. A ledger read error or an unresolvable anchor is BLOCKED, never PASS (fail closed).
+    try {
+      ledger = createCliFailureLedger(request.writerLease, options);
+    } catch {
+      return { exitCode: 3, result: blockedBeforeSpawn("FAILURE_LEDGER_UNAVAILABLE") };
+    }
+    let decision;
+    try {
+      decision = ledger.gate();
+    } catch {
+      return { exitCode: 3, result: blockedBeforeSpawn("FAILURE_LEDGER_UNAVAILABLE") };
+    }
+    if (decision) {
+      return { exitCode: 3, result: blockedBeforeSpawn(`FAILURE_LEDGER_${decision.status}`, decision) };
+    }
+  }
+  try {
+    const result = await run(request, ledger?.deps);
+    let exitCode = { SUCCEEDED: 0, BLOCKED: 3, INDETERMINATE: 4, FAILED: 5 }[result.status] ?? 4;
+    // A FAILED run whose recorded decision is STOP or CHECKPOINT is the CRITICAL_REPORT input for the Owner (exit 2).
+    if (result.status === "FAILED" && STOP_DECISIONS.has(result.failureLedger?.status)) {
+      exitCode = 2;
+      result.criticalReport = criticalReport(request.writerLease.taskId, result);
+    }
+    return { exitCode, result };
   } catch {
     return { exitCode: 3, result: { status: "BLOCKED", code: "REQUEST_INVALID",
       attemptBoundary: { claim_status: "NOT_ACQUIRED", dispatch_status: "NOT_RUN" } } };
