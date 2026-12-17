@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { main } from "./cross-runtime-codex-run.mjs";
 import { runCodexReadOnly, runCodexRequest, runCodexWriter, ownerApprovalDigest, releaseWriterLock,
   writerGitGuard } from "./lib/cross-runtime-codex-runner.mjs";
+import { recordFailure } from "./lib/failure-ledger.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "writer-tests-"));
 const fake = fileURLToPath(new URL("./fake-codex.mjs", import.meta.url));
@@ -960,6 +961,56 @@ try {
     const result = await run(f);
     assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
     assert.ok(f.calls.some(call => call.args.includes("exec")));
+  });
+  // RPL-534: a FAILED Writer result is appended to the repeated-failure ledger through deps.failureLedger.
+  await test("RPL-534 FAILED Writer result is recorded with the writer key and the task scope", async () => {
+    const f = fixture({ scenario: "edit_out_of_scope_worktree" });
+    const recorded = [];
+    f.deps.failureLedger = { record: input => { recorded.push(input); return { status: "ALLOW", code: "FIRST_OCCURRENCE",
+      occurrences: 1 }; } };
+    const result = await run(f);
+    assert.equal(result.status, "FAILED", JSON.stringify(result));
+    assert.equal(result.code, "WRITER_SCOPE_VIOLATION");
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0].scope, taskId);
+    assert.equal(recorded[0].source, "writer");
+    assert.equal(recorded[0].invariantKey, "writer:writer_scope_violation");
+    assert.equal(result.ledgerKey, "writer:writer_scope_violation");
+    assert.deepEqual(lockFiles(f), []);
+  });
+  await test("RPL-534 the second identical Writer failure in the real ledger is STOP", async () => {
+    const ledgerRepo = fs.mkdtempSync(path.join(root, "ledger-repo-"));
+    execFileSync("git", ["init", "-q", ledgerRepo]);
+    const stateRootOverride = fs.mkdtempSync(path.join(root, "ledger-state-"));
+    const failureLedger = { record: input => recordFailure(ledgerRepo, input, { stateRootOverride }) };
+    const first = fixture({ scenario: "edit_out_of_scope_worktree" });
+    first.deps.failureLedger = failureLedger;
+    const r1 = await run(first);
+    assert.equal(r1.failureLedger.status, "ALLOW", JSON.stringify(r1));
+    assert.equal(r1.failureLedger.occurrences, 1);
+    const second = fixture({ scenario: "edit_out_of_scope_worktree" });
+    second.deps.failureLedger = failureLedger;
+    const r2 = await run(second);
+    assert.equal(r2.code, "WRITER_SCOPE_VIOLATION");
+    assert.equal(r2.failureLedger.status, "STOP", JSON.stringify(r2));
+    assert.equal(r2.failureLedger.occurrences, 2);
+  });
+  await test("RPL-534 a ledger write failure turns the FAILED result into INDETERMINATE (fail closed)", async () => {
+    const f = fixture({ scenario: "edit_out_of_scope_worktree" });
+    f.deps.failureLedger = { record: () => { throw new Error("ledger unavailable"); } };
+    const result = await run(f);
+    assert.equal(result.status, "INDETERMINATE", JSON.stringify(result));
+    assert.equal(result.code, "FAILURE_LEDGER_WRITE_FAILED");
+    assert.equal(result.priorCode, "WRITER_SCOPE_VIOLATION");
+    assert.equal(result.retryAllowed, false);
+  });
+  await test("RPL-534 a SUCCEEDED Writer result is not recorded in the failure ledger", async () => {
+    const f = fixture({ scenario: "ok" });
+    let calls = 0;
+    f.deps.failureLedger = { record: () => { calls += 1; return {}; } };
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(calls, 0);
   });
   console.log(`cross-runtime writer tests passed: ${count}`);
 } finally {

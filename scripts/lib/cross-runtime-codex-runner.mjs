@@ -426,7 +426,28 @@ function releaseIfUnchanged(fs, file, expected) {
   return "CHANGED";
 }
 
+// RPL-534: a FAILED Writer result is appended to the repeated-failure ledger when deps.failureLedger is injected.
+// Only FAILED is recorded; SUCCEEDED, BLOCKED and INDETERMINATE are not counted as failures.
+// A ledger write that throws turns the result into INDETERMINATE: an unrecorded failure must not be retried.
 export async function runCodexWriter(input, deps = {}) {
+  const outcome = await runCodexWriterCore(input, deps);
+  if (outcome?.status !== "FAILED" || typeof deps.failureLedger?.record !== "function") return outcome;
+  const code = typeof outcome.code === "string" ? outcome.code : "FAILED";
+  const invariantKey = `writer:${code.toLowerCase()}`;
+  const headSha = /^[0-9a-f]{40}$/.test(outcome.writer?.postHead ?? "") ? outcome.writer.postHead : null;
+  try {
+    const decision = deps.failureLedger.record({ scope: outcome.writer?.taskId, source: "writer", invariantKey,
+      strategy: `writer 실행 실패: ${code}`, headSha });
+    return { ...outcome, ledgerKey: invariantKey,
+      failureLedger: { status: decision?.status ?? null, code: decision?.code ?? null,
+        occurrences: decision?.occurrences ?? null } };
+  } catch {
+    return { ...outcome, status: "INDETERMINATE", code: "FAILURE_LEDGER_WRITE_FAILED", priorCode: code,
+      retryAllowed: false };
+  }
+}
+
+async function runCodexWriterCore(input, deps = {}) {
   // Single synchronous deep copy (frozen) of the whole request at entry, writerLease.ownerApproval included.
   // Every later check, including those after awaits (spawn, scope, commit), reads only this copy, so a caller
   // that widens scope or changes revision while the run is in flight cannot change what is verified.
