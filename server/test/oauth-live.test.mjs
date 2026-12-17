@@ -252,6 +252,20 @@ describe("IP 판정 출처 (requestContext.http.sourceIp만 쓴다)", () => {
   });
 });
 
+describe("상한 도달 시 사전 한도는 기록만 생략하고 인증 검증은 그대로 거친다 (PR 439 R1 MINOR-2: 우회 없음)", () => {
+  test("카운터가 가득 찬 뒤 처음 보는 IP의 잘못된 토큰은 검증을 거쳐 401, 올바른 토큰은 통과한다", async () => {
+    let calls = 0;
+    const handler = createLambdaHandler(liveEnv(), {
+      verifyAccess: async (raw) => { calls += 1; return raw === "good" ? { ok: true, accountId: ACCOUNT } : { ok: false, status: 401 }; },
+      authFailureLimit: { perIpPerMinute: 1, maxEntries: 1, now: () => 1_000_000, log: () => {} },
+    });
+    assert.equal((await handler(mcpEvent({ auth: "Bearer bad", ip: "198.51.100.70" }))).statusCode, 401);
+    assert.equal((await handler(mcpEvent({ auth: "Bearer bad", ip: "198.51.100.71" }))).statusCode, 401, "처음 보는 IP도 검증을 거친다");
+    assert.equal(calls, 2, "상한 도달 뒤에도 저장소 판정이 호출된다");
+    assert.notEqual((await handler(mcpEvent({ auth: "Bearer bad", ip: "198.51.100.72" }))).statusCode, 200, "잘못된 토큰은 통과하지 않는다");
+  });
+});
+
 // ---- 5. 계정 상태 판정 ----
 describe("계정 상태 판정 (judgeAccount: 상태 · devAiAccess · 차단 시각)", () => {
   const at = 2_000;
