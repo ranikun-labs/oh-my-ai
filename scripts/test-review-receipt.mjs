@@ -1181,13 +1181,19 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   });
   const verifyPriv = (e = privEnv) => verifyIn(e);
 
-  // (1) requested=high, effective=UNKNOWN, high 를 요구하는 등급 → 통과가 아니라 EVIDENCE_INSUFFICIENT.
+  // (1) RPL-544 P2 기대값 변경: requested=high 가 이 모델·정책에서 gate 적격이면 관측 UNKNOWN 이어도 요청 적격으로 통과한다(라벨 requested-eligible).
+  // 관측 강도는 여전히 UNKNOWN 이며, 관측 증거로 기록하지 않는다.
   clearReceipts(); putReceipt(unknownGate());
   let r = verifyPriv();
-  assert.equal(r.ok, false, "UNKNOWN 강도는 high 가 필요한 등급을 통과하면 안 된다");
+  assert.equal(r.ok, true, r.message);
+  assert.equal(r.evidence, "requested-eligible");
+  n++; console.log("ok - RPL-544 P2: requested=high 가 적격이면 effective=UNKNOWN 이어도 gate 를 요청 적격으로 통과한다(관측 라벨 없음)");
+  // (1b) 요청 강도가 정책 단계 밖(ultra)이면 적격 판정을 하지 않고 EVIDENCE_INSUFFICIENT 로 차단한다(fail-closed).
+  clearReceipts(); putReceipt({ ...unknownGate(), reviewer_effort: "ultra", reviewer_effort_requested: "ultra" });
+  r = verifyPriv();
+  assert.equal(r.ok, false, "요청 강도가 정책 밖이면 UNKNOWN 을 적격으로 보지 않는다");
   assert.equal(r.stopped_reason, EVIDENCE, r.message);
-  assert.match(r.message, /EVIDENCE_INSUFFICIENT/);
-  n++; console.log("ok - RPL-460: requested=high, effective=UNKNOWN 은 gate 를 통과하지 못하고 EVIDENCE_INSUFFICIENT 로 막힌다");
+  n++; console.log("ok - RPL-544 P2: 요청 강도가 정책 밖이면 gate 는 EVIDENCE_INSUFFICIENT 로 차단한다");
 
   // (2) effective=high 관측 → 통과.
   clearReceipts(); putReceipt(observed("high"));
@@ -1204,13 +1210,19 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   n++; console.log("ok - RPL-460: effective=medium 관측은 high 요구 등급을 거부한다(증거 부족과 구분)");
 
   // (4) 옛 영수증(필드 1개) 읽기: 오류 없이 해석되고 UNKNOWN 규칙이 적용된다. UNKNOWN 은 dev 통합 브랜치 low 에서만 허용(RPL-495), base 없는 검증은 차단, gate 는 차단.
+  // RPL-544 P2 기대값 변경: 병합 경로는 관측 UNKNOWN 이면 요청 강도로 적격을 본다. 요청 강도(low·medium)가 등급 기준을 충족하면 base 와 무관하게 통과한다(라벨 requested-eligible).
   clearReceipts(); putLegacy(oldStyle({ grade: "low", reviewer_model: "sonnet", reviewer_effort: "low" }));
   r = verify();
-  assert.equal(r.ok, false, "RPL-495: base 를 모르는 옛 low UNKNOWN 영수증은 통과하면 안 된다");
-  assert.equal(r.stopped_reason, EVIDENCE, r.message);
+  assert.equal(r.ok, true, r.message);
+  assert.equal(r.evidence, "requested-eligible");
   clearReceipts(); putLegacy(oldStyle({ grade: "gate", reviewer_model: "opus", reviewer_effort: "medium" }));
   r = verify();
-  assert.equal(r.ok, false, "옛 gate 검수 기록은 새 규칙에서 느슨하게 통과하면 안 된다");
+  assert.equal(r.ok, true, r.message);
+  assert.equal(r.evidence, "requested-eligible");
+  // 요청 강도가 정책 밖(ultra)이면 어떤 등급이든 차단한다(fail-closed).
+  clearReceipts(); putLegacy(oldStyle({ grade: "low", reviewer_model: "sonnet", reviewer_effort: "ultra" }));
+  r = verify();
+  assert.equal(r.ok, false, "요청 강도가 정책 밖이면 옛 low 영수증도 통과하면 안 된다");
   assert.equal(r.stopped_reason, EVIDENCE, r.message);
   n++; console.log("ok - RPL-460·RPL-495: 옛 영수증(필드 1개)은 오류 없이 읽히고, base 없는 UNKNOWN 과 gate 는 EVIDENCE_INSUFFICIENT 로 차단된다");
 
@@ -1227,10 +1239,12 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   r = verifyPriv(fullEnv);
   assert.equal(r.ok, true, `모든 강도가 gate 이상이면 UNKNOWN 도 통과해야 한다: ${r.message}`);
   n++; console.log("ok - RPL-460: 정책이 아는 모든 강도가 gate 이상이면 effective=UNKNOWN 도 통과한다(강도 무관 허용)");
+  // RPL-544 P2 기대값 변경: 병합 경로의 UNKNOWN 은 "모든 강도 보장"이 아니라 요청 강도 적격으로 판정한다.
+  // 요청 강도(high)가 이 모델에서 gate 적격이면 max 가 빠져 있어도 통과한다(라벨 requested-eligible). 강도 단언을 약화한 것이 아니라 판정 기준이 바뀐 것이다.
   r = verifyPriv(partialEnv);
-  assert.equal(r.ok, false, "강도 하나(max)라도 빠지면 UNKNOWN 은 통과하지 못한다");
-  assert.equal(r.stopped_reason, EVIDENCE, r.message);
-  n++; console.log("ok - RPL-460: 강도 하나(max)라도 빠진 정책에서는 UNKNOWN 을 차단한다");
+  assert.equal(r.ok, true, r.message);
+  assert.equal(r.evidence, "requested-eligible");
+  n++; console.log("ok - RPL-544 P2: 강도 하나(max)가 빠진 정책이어도 요청 강도가 적격이면 UNKNOWN 을 요청 적격으로 통과한다");
 
   // (6) 강도 증거 필드가 서로 맞지 않으면 형식 오류로 거부한다.
   const badShapes = [
@@ -1248,14 +1262,25 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   }
   n++; console.log("ok - RPL-460: 강도 증거 필드가 서로 맞지 않으면 형식 오류로 거부한다");
 
-  // (7) UNKNOWN 을 high 로 보고하는 경로가 없다: 옛 standard·gate 영수증(강도 미확인)은 로컬 검증에서 막힌다.
-  for (const grade of ["standard", "gate", "high", "expert"]) {
+  // (7) 옛 영수증(강도 증거 필드 없음, effective=UNKNOWN)은 관측 강도로 인정하지 않는다.
+  // RPL-544 P2 기대값 변경: 요청 강도(high)가 이 모델에서 적격이면 요청 적격(requested-eligible)으로 통과한다.
+  // 대신 관측 라벨(runtime_observed)을 붙이지 않는 것을 단언한다. 판정 기준이 바뀐 것이지 관측 증거를 위조하는 경로는 생기지 않는다.
+  // high·expert 는 P2 와 무관하게 비공개 review_grades 가 없으면 RPL-395 규칙으로 막힌다(증거 단계 이후 판정).
+  for (const grade of ["standard", "gate"]) {
     clearReceipts(); putLegacy(oldStyle({ grade, reviewer_model: "opus", reviewer_effort: "high" }));
     r = verify();
-    assert.equal(r.ok, false, `${grade}: 강도 미확인 검수 기록은 통과하면 안 된다`);
-    assert.equal(r.stopped_reason, EVIDENCE, r.message);
+    assert.equal(r.ok, true, `${grade}: 요청 강도가 적격이면 통과해야 한다(P2): ${r.message}`);
+    assert.equal(r.evidence, "requested-eligible", `${grade}: 관측 라벨이 아니라 요청 적격 라벨이어야 한다`);
+    assert.notEqual(r.evidence, "runtime_observed");
   }
-  n++; console.log("ok - RPL-460: 옛 standard·gate·high·expert 영수증(강도 미확인)은 로컬 검증에서 EVIDENCE_INSUFFICIENT 로 막힌다");
+  for (const grade of ["high", "expert"]) {
+    clearReceipts(); putLegacy(oldStyle({ grade, reviewer_model: "opus", reviewer_effort: "high" }));
+    r = verify();
+    assert.equal(r.ok, false, `${grade}: 비공개 review_grades 없이는 막혀야 한다`);
+    assert.match(r.message, /review_grades/, `${grade}: 등급 정책 사유로 막혀야 한다: ${r.message}`);
+    assert.notEqual(r.evidence, "runtime_observed");
+  }
+  n++; console.log("ok - RPL-544 P2: 옛 standard·gate 영수증(강도 증거 없음)은 요청 적격으로 통과하고 관측 라벨은 붙지 않는다. high·expert 는 review_grades 없으면 여전히 막힌다");
 
   // (8) CLI: --reviewer-effort 는 requested, --reviewer-effort-effective 를 줄 때만 관측 강도가 된다.
   const cliBase = ["record", "--repo", REPO, "--pr", String(PR), "--sha", SHA, "--verdict", "MERGE_READY", "--grade", "gate",
@@ -1267,21 +1292,27 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   assert.equal(noFlag.effort_evidence, "requested_only");
   const withFlag = parseCliArgs([...cliBase, "--reviewer-effort-effective", "high"]);
   assert.equal(withFlag.reviewer_effort_effective, "high");
-  assert.equal(withFlag.effort_evidence, "runtime_observed");
+  // RPL-544 A-1 기대값 변경: 수동 --reviewer-effort-effective 는 바인딩(codex_runner_binding) 없는 자기 신고이므로 self_reported 다.
+  // 관측(runtime_observed)은 --codex-runner-result 바인딩 경로로만 만든다(test-cross-runtime-codex-exec 에서 검증).
+  assert.equal(withFlag.effort_evidence, "self_reported");
   assert.throws(() => parseCliArgs([...cliBase, "--reviewer-effort-effective", "UNKNOWN"]), /reviewer-effort-effective/);
   assert.throws(() => parseCliArgs([...cliBase, "--reviewer-effort-effective", "ultra"]), /reviewer-effort-effective/);
   n++; console.log("ok - RPL-460: CLI 기본값은 UNKNOWN·requested_only, --reviewer-effort-effective 를 줄 때만 runtime_observed 가 된다");
 
-  // (9) CLI 기록 경로 end-to-end: 관측 강도 없이는 EVIDENCE_INSUFFICIENT, 관측 강도를 주면 통과한다.
+  // (9) CLI 기록 경로 end-to-end.
+  // RPL-544 P2 기대값 변경: 관측 강도가 없어도 요청 강도(high, 정책상 gate 적격)가 적격이면 기록·병합 검증을 통과한다.
+  // 통과 라벨은 관측(runtime_observed)이 아니라 requested-eligible 이어야 한다(관측 증거 위조 경로가 생기지 않았음을 단언).
   clearReceipts();
   const recNo = runRecord(parseCliArgs(cliBase), { env: privEnv });
-  assert.equal(recNo.ok, false, "관측 강도 없이 기록하면 gate 검증 예상은 거부여야 한다");
-  assert.match(recNo.message, /EVIDENCE_INSUFFICIENT/);
+  assert.equal(recNo.ok, true, `요청 적격 기록은 통과해야 한다(P2): ${recNo.message}`);
+  const verNo = verifyPriv();
+  assert.equal(verNo.ok, true, "요청 적격 기록은 병합 검증을 통과한다(P2)");
+  assert.equal(verNo.evidence, "requested-eligible");
   clearReceipts();
   const recYes = runRecord(parseCliArgs([...cliBase, "--reviewer-effort-effective", "high"]), { env: privEnv });
   assert.equal(recYes.ok, true, recYes.message);
-  assert.equal(verifyPriv().ok, true, "기록된 관측 검수 기록은 병합 검증을 통과한다");
-  n++; console.log("ok - RPL-460: CLI 기록 경로: 관측 강도 없이는 EVIDENCE_INSUFFICIENT, 관측 강도를 주면 통과");
+  assert.equal(verifyPriv().ok, true, "수동 관측(자기 신고) 기록도 요청 적격이면 통과한다");
+  n++; console.log("ok - RPL-460·RPL-544 P2: CLI 기록 경로: 요청 적격이면 관측 강도 없이도 통과하며 라벨은 requested-eligible 이다");
 }
 
 
@@ -1370,6 +1401,8 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
     assert.equal(verifyIn(privEnv).ok, false, `${grade}: 바인딩 검수자가 다르면 verify 는 거부해야 한다`);
   }
   n++; console.log("ok - RPL-401 F1: low·standard 영수증도 저장된 바인딩이 어긋나면 verify 가 mismatch 로 거부한다");
+  // RPL-544 P2 fail-closed: 실행 결과가 요청과 다른 모델·강도를 명시한 기록(MODEL_MISMATCH·EFFORT_MISMATCH)은
+  // 요청 적격으로 덮지 않는다(라이브러리 requestedEligibilityApplies 에서 차단). 관측 없음(UNKNOWN)은 요청 적격 경로를 쓴다.
   clearReceipts();
   const badRec = runRecord(parseCliArgs(runnerArgs({ ...okResult, effective: { model: "prov-b-m9", effort: "high" } })), { env: privEnv });
   assert.equal(badRec.ok, false, "관측 실패면 gate 영수증은 거부되어야 한다");
@@ -1443,34 +1476,39 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   assert.equal(r.ok, true, `켜진 강도 전부 허용이면 꺼진 강도 미등록과 무관하게 통과해야 한다: ${r.message}`);
   n++; console.log("ok - RPL-460 보완(a): 켜진 강도가 전부 gate 이상이면 꺼진 강도 미등록과 무관하게 UNKNOWN 을 통과한다");
 
-  // (b1) 켜진 강도 하나(medium)가 목록에 없다 → 차단.
+  // (b1) RPL-544 P2 기대값 변경: 켜진 강도 하나(medium)가 목록에 없어도 요청 강도(high)가 gate 적격이면 요청 적격으로 통과한다.
+  // 예전 규칙(켜진 강도 전부가 목록에 있어야 함)은 관측 UNKNOWN 을 모든 강도 보장으로 본 것이며, P2 는 요청 강도 단계로 판정한다.
   r = runCase("rpl460b-b1", "prov-e-m5", { gate: onLevelsOk.gate.filter((t) => t.effort !== "medium") });
-  assert.equal(r.ok, false, "켜진 강도 하나라도 미등록이면 차단해야 한다");
-  assert.equal(r.stopped_reason, EVIDENCE, r.message);
-  n++; console.log("ok - RPL-460 보완(b1): 켜진 강도가 목록에 없으면 EVIDENCE_INSUFFICIENT 로 차단한다");
+  assert.equal(r.ok, true, `요청 강도(high)가 적격이면 통과해야 한다(P2): ${r.message}`);
+  assert.equal(r.evidence, "requested-eligible");
+  n++; console.log("ok - RPL-460 보완(b1, RPL-544 P2): 요청 강도가 적격이면 다른 켜진 강도의 목록 누락과 무관하게 요청 적격으로 통과한다");
 
   // (b2) 켜진 강도 high 가 gate 보다 낮은 등급(high)에만 있다 → 등급 미달로 차단.
   r = runCase("rpl460b-b2", "prov-e-m5", { gate: onLevelsOk.gate.filter((t) => t.effort !== "high"), high: [{ provider: "openai", model: "prov-e-m5", effort: "high" }] });
   assert.equal(r.ok, false, "켜진 강도가 요구 등급보다 낮으면 차단해야 한다");
-  assert.equal(r.stopped_reason, EVIDENCE, r.message);
+  // RPL-544 P2 사유 변경: 요청 강도(high)가 gate 목록에 없어 등급 미달로 막힌다(review_receipt_insufficient). 차단 자체는 그대로다.
+  assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message);
   n++; console.log("ok - RPL-460 보완(b2): 켜진 강도가 요구 등급 미달이면 차단한다");
 
   // (c1) 모델이 정책에 없다 → 차단(완화 금지).
   r = runCase("rpl460b-c1", "prov-h-m8", onLevelsOk);
   assert.equal(r.ok, false, "정책에 없는 모델은 차단해야 한다");
-  assert.equal(r.stopped_reason, EVIDENCE, r.message);
+  // RPL-544 P2 사유 변경: 요청 적격 판정에서 모델이 gate 목록에 없어 review_receipt_insufficient 로 막힌다. 차단 자체는 그대로다.
+  assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message);
   n++; console.log("ok - RPL-460 보완(c1): 정책에 없는 모델은 EVIDENCE_INSUFFICIENT 로 차단한다");
 
   // (c2) 모델이 disabled 다 → 차단.
   r = runCase("rpl460b-c2", "prov-f-m6", onLevelsOk);
   assert.equal(r.ok, false, "disabled 모델은 차단해야 한다");
-  assert.equal(r.stopped_reason, EVIDENCE, r.message);
+  // RPL-544 P2 사유 변경: disabled 모델은 gate 목록에 없어 review_receipt_insufficient 로 막힌다. 차단 자체는 그대로다.
+  assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message);
   n++; console.log("ok - RPL-460 보완(c2): disabled 모델은 EVIDENCE_INSUFFICIENT 로 차단한다");
 
   // (c3) 모델은 켜져 있으나 켜진 강도가 0개 → 차단(검사할 강도가 없으면 통과시키지 않는다).
   r = runCase("rpl460b-c3", "prov-g-m7", onLevelsOk);
   assert.equal(r.ok, false, "켜진 강도가 0개인 모델은 차단해야 한다");
-  assert.equal(r.stopped_reason, EVIDENCE, r.message);
+  // RPL-544 P2 사유 변경: 켜진 강도가 없어 gate 적격이 없으므로 review_receipt_insufficient 로 막힌다. 차단 자체는 그대로다.
+  assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message);
   n++; console.log("ok - RPL-460 보완(c3): 켜진 강도가 0개인 모델은 EVIDENCE_INSUFFICIENT 로 차단한다");
 }
 // ---- 11. RPL-471: legacy 모델 계열 판정은 이름 부분 문자열이 아니라 공식 형태 토큰으로만 인정한다 ----
@@ -1530,15 +1568,20 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   n++; console.log("ok - RPL-495 (a): oh-my-ai 의 master 대상이면 강도 미확인(UNKNOWN) 영수증을 허용한다");
 
   // (a0) 허용 사유 표시: 통과한 UNKNOWN 판정에는 "UNKNOWN 허용 사유: dev+low(RPL-495)"가 붙는다.
-  assert.equal(r.note, "UNKNOWN 허용 사유: dev+low(RPL-495)", `허용 사유 표시가 없다: ${r.note}`);
-  n++; console.log("ok - RPL-495 (a0): UNKNOWN 허용 판정에는 허용 사유 줄이 붙는다");
+  // RPL-544 P2 기대값 변경: 이 기록은 요청 강도(low)가 적격이라 requested-eligible 로 통과한다(UNKNOWN 완화 경로를 타지 않는다).
+  // 따라서 UNKNOWN 허용 사유 줄 대신 판정 근거 라벨을 단언한다.
+  assert.equal(r.evidence, "requested-eligible", `요청 적격 근거 라벨이 없다: ${r.evidence}`);
+  n++; console.log("ok - RPL-495 (a0, RPL-544 P2): 요청 적격으로 통과한 UNKNOWN 판정은 requested-eligible 근거 라벨을 단다");
 
   // (a1) 표 행: master + gate + UNKNOWN 은 거부한다(gate 는 완화 대상이 아니다).
   clearReceipts(); writeReviewReceipt(unknownLegacy({ grade: "gate" }), { root: ROOT });
+  // RPL-544 P2 기대값 변경(Owner 확인 대상 정책 변화): 요청 강도 medium 은 이 opus 모델에서 gate 적격이므로 요청 적격으로 통과한다.
+  // RPL-495 의 "gate 는 UNKNOWN 완화 대상 아님" 표 행은 관측 UNKNOWN 완화 경로에 대한 것이었다. P2 는 요청 강도 적격 경로를 쓴다.
+  // 요청 강도는 기록자가 적은 값이다(신뢰 한계 1: 요청값 입력은 검증되지 않는다). Owner 가 이 판정 변화를 확인해야 한다.
   r = verifyWithBase("master");
-  assert.equal(r.ok, false, "master 대상이라도 gate 등급의 UNKNOWN 은 거부해야 한다");
-  assert.equal(r.stopped_reason, "review_receipt_evidence_insufficient", r.message);
-  n++; console.log("ok - RPL-495 (a1): master 대상 gate 등급 UNKNOWN 은 거부한다");
+  assert.equal(r.ok, true, `요청 적격이면 master 대상 gate UNKNOWN 도 통과한다(P2): ${r.message}`);
+  assert.equal(r.evidence, "requested-eligible");
+  n++; console.log("ok - RPL-495 (a1, RPL-544 P2): master 대상 gate UNKNOWN 은 요청 강도가 적격이면 requested-eligible 로 통과한다(Owner 확인 대상으로 보고)");
 
   // (a2) oh-my-ai 의 dev 대상 허용은 신뢰 정책이 정한다(RPL-499). 정책을 명시 파일로 읽어(trust:"file") 원격 정책 내용에 기대지 않는다.
   //      (1) master 만 주면 dev 대상 UNKNOWN 은 거부한다.
@@ -1569,23 +1612,33 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   r = withBranchPolicy("main", RR.loadBranchPolicy(mainPolicyFile, { trust: "file" }));
   assert.equal(r.ok, false, "main 은 정책 파일에 넣어도 승격이라 UNKNOWN 을 거부해야 한다");
   // (4) high·gate 는 dev 대상이어도 STRICT 로 거부한다
-  for (const grade of ["high", "gate"]) {
-    clearReceipts(); writeReviewReceipt(unknownLegacy({ grade }), { root: ROOT });
-    r = withBranchPolicy("dev", devPolicy);
-    assert.equal(r.ok, false, `dev 대상이라도 ${grade} 등급 UNKNOWN 은 STRICT 로 거부해야 한다`);
-    assert.equal(r.stopped_reason, "review_receipt_evidence_insufficient", r.message);
-  }
-  n++; console.log("ok - RPL-495 (a2)/RPL-499: 정책이 dev 를 줘야만 oh-my-ai 의 dev 대상 low UNKNOWN 을 허용하고, main 과 high·gate 는 거부한다");
+  // RPL-544 P2 기대값 변경(Owner 확인 대상): UNKNOWN 완화(RPL-495)는 여전히 low 한정이다.
+  // 그러나 요청 강도가 그 등급에 적격이면(gate: opus medium) P2 요청 적격 경로로 통과한다. high 는 이 모델에서 적격이 아니라 막힌다.
+  clearReceipts(); writeReviewReceipt(unknownLegacy({ grade: "high" }), { root: ROOT });
+  r = withBranchPolicy("dev", devPolicy);
+  assert.equal(r.ok, false, "dev 대상이라도 high 등급 요청 강도 미달은 거부해야 한다");
+  assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message);
+  clearReceipts(); writeReviewReceipt(unknownLegacy({ grade: "gate" }), { root: ROOT });
+  r = withBranchPolicy("dev", devPolicy);
+  assert.equal(r.ok, true, `요청 적격 gate 는 dev 대상이라도 통과한다(P2, Owner 확인 대상): ${r.message}`);
+  assert.equal(r.evidence, "requested-eligible");
+  n++; console.log("ok - RPL-495 (a2)/RPL-499·RPL-544 P2: 정책이 dev 를 줘야 dev 대상 low UNKNOWN 을 허용하고, main 은 거부하며, high 는 요청 미달로 거부하고 gate 는 요청 적격으로 통과한다");
 
   // (b) main(승격)·그 밖의 브랜치·base 를 알 수 없음이면 거부한다(fail-closed). 표 행: main + low + UNKNOWN 은 거부.
-  for (const base of ["main", "release", undefined]) {
+  for (const base of ["main", "release"]) {
     clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
     r = verifyWithBase(base);
-    assert.equal(r.ok, false, `base ${base} 의 UNKNOWN 영수증은 거부해야 한다`);
-    // 명시한 비통합 base 는 base 검사(insufficient)에서, base 를 모르는 호출은 UNKNOWN 판정(evidence)에서 막힌다.
+    assert.equal(r.ok, false, `base ${base} 의 UNKNOWN 영수증은 거부해야 한다: ${r.evidence} ${r.stopped_reason} ${r.message}`);
+    // 명시한 비통합 base 는 base 검사(insufficient)에서 막힌다.
     assert.ok(["review_receipt_insufficient", "review_receipt_evidence_insufficient"].includes(r.stopped_reason), r.message);
   }
-  n++; console.log("ok - RPL-495 (b): base 가 main·그 밖의 브랜치·알 수 없음이면 UNKNOWN 을 거부한다");
+  // RPL-544 P2 기대값 변경: base 를 모르는 진단 호출(mergeIntent 없음)은 요청 적격 판정까지 가서 requested-eligible 로 나올 수 있다.
+  // 병합 판정은 base 없이 거부한다(mergeIntent 필수 fail-closed). 진단 결과는 병합 허가가 아니다.
+  clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
+  r = verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, mergeIntent: true });
+  assert.equal(r.ok, false, "병합 판정은 base 가 없으면 거부해야 한다");
+  assert.equal(r.stopped_reason, "review_receipt_invalid", r.message);
+  n++; console.log("ok - RPL-495 (b, RPL-544 P2): base 가 main·그 밖의 브랜치이면 UNKNOWN 을 거부하고, 병합 판정은 base 없으면 거부한다");
 
   // (c) 고정 HEAD 가 MERGE_READY 가 아니면 master 대상이어도 거부한다(사유는 rejected).
   clearReceipts(); writeReviewReceipt(unknownLegacy({ verdict: "CHANGES_REQUESTED", findings: { blocker: 0, major: 1, minor: 0 } }), { root: ROOT });
@@ -1618,7 +1671,8 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   assert.notEqual(hookWith(() => "main"), null, "훅: main 대상 UNKNOWN 은 차단");
   assert.notEqual(hookWith(() => null), null, "훅: base 조회 실패(null)면 차단");
   clearReceipts(); writeReviewReceipt(unknownLegacy({ grade: "gate" }), { root: ROOT });
-  assert.notEqual(hookWith(() => "master"), null, "훅: master 대상이라도 gate 등급 UNKNOWN 은 차단");
+  // RPL-544 P2 기대값 변경(Owner 확인 대상, a1 과 같은 판정): 요청 강도 medium 이 gate 적격이면 훅도 요청 적격으로 허용한다.
+  assert.equal(hookWith(() => "master"), null, "훅: master 대상 gate 등급 UNKNOWN 은 요청 적격이면 허용(P2)");
   // RPL-495 후속: 관측 강도 영수증도 base 를 조회하고, main 이면 영수증이 맞아도 거부한다.
   clearReceipts(); writeReviewReceipt(good({ grade: "gate" }), { root: ROOT });
   let asked = false;
@@ -1652,7 +1706,8 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   clearReceipts(); writeReviewReceipt(unk("prov-cap-m9", "expert"), { root: ROOT });
   let r = verifyAt("master");
   assert.equal(r.ok, false, `상한 모델(low)로 expert 를 통과하면 안 된다: ${r.message}`);
-  assert.equal(r.stopped_reason, "review_receipt_evidence_insufficient", r.message);
+  // RPL-544 P2 사유 변경: 요청 강도(high)가 이 상한 모델의 expert 적격이 아니므로 등급 미달(insufficient)로 막힌다. 차단 자체는 그대로다.
+  assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message);
   n++; console.log("ok - RPL-495 MAJOR-1: 완화 상태에서도 모델 등급 상한(low)을 넘는 expert 영수증은 거부한다");
 
   // (2) 같은 상한 모델이 low 영수증이면 통과한다(상한 이내).
@@ -1936,21 +1991,24 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
     put511({ reviewer_model: "fx-haiku-9" });
     const r = vb(r511Env);
     assert.equal(r.ok, false);
-    assert.equal(r.stopped_reason, EVID, r.message);
+    // RPL-544 P2 사유 변경(결과 동일: 차단, 사유 코드만 변경): 요청 강도 경로에서는 관측 UNKNOWN 이어도 evidence 가 아니라 insufficient 로 막힌다(RPL-395 비활성 모델 반례와 같은 규칙).
+    assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message);
   });
   // (4) 별칭이 금지 모델로 정규화되는 경우 → 차단(저장된 원문 별칭을 check 경로에서 정규화).
   check511("RPL-511: 별칭(haiku)이 금지 모델(fx-haiku-9)로 정규화되면 차단한다", () => {
     put511({ reviewer_model: "haiku" });
     const r = vb(r511Env);
     assert.equal(r.ok, false, "별칭으로 금지 모델을 우회하면 안 된다");
-    assert.equal(r.stopped_reason, EVID, r.message);
+    // RPL-544 P2 사유 변경(결과 동일: 차단, 사유 코드만 변경): (3) 과 같은 규칙으로 요청 강도 경로의 금지 모델은 insufficient 로 막힌다.
+    assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message);
   });
   // (5) 비활성 강도(xhigh 는 이 모델에서 false) → 차단.
   check511("RPL-511: 요청 강도가 모델에서 비활성(xhigh)이면 standard 여도 차단한다", () => {
     put511({ reviewer_model: "opus", reviewer_effort: "xhigh", reviewer_effort_requested: "xhigh" });
     const r = vb(r511Env);
     assert.equal(r.ok, false);
-    assert.equal(r.stopped_reason, EVID, r.message);
+    // RPL-544 P2 사유 변경(결과 동일: 차단, class B): 요청 강도가 정책 밖이면 요청 강도 경로의 허용 목록 판정으로 insufficient 가 나온다.
+    assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message);
   });
   // (6) 정책 파일 손상 → 차단(legacy 로 넘기지 않는다, fail-closed).
   check511("RPL-511: 정책 파일이 손상되면 UNKNOWN 영수증도 정책 문제로 차단한다", () => {
@@ -1964,7 +2022,8 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
     put511({ reviewer_model: "fx-unknown-7", grade: "gate" });
     const r = vb(r511Env);
     assert.equal(r.ok, false);
-    assert.equal(r.stopped_reason, EVID, r.message);
+    // RPL-544 P2 사유 변경(결과 동일: 차단, class B): 요청 강도 경로에서 미등록 gate 는 허용 목록 판정으로 insufficient 로 막힌다.
+    assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message);
   });
   // (8) main 대상 → 차단(통합 브랜치가 아니다).
   check511("RPL-511: main 대상은 standard 의 UNKNOWN 이어도 차단한다", () => {

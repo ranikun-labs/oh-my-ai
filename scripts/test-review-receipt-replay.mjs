@@ -162,13 +162,15 @@ test("M-01: 후보 판정은 요청 적격성으로 표시하고 관측 강도�
   // 관측 증거 라벨(observed·policy-proof)로 나오면 요청값을 관측값처럼 쓴 것이다.
   assert.ok(![RR.EVIDENCE_PATH.observed, RR.EVIDENCE_PATH.policyProof].includes(it.candidate.evidence), String(it.candidate.evidence));
 });
-test("M-01: 관측 강도가 있는 기록은 요청 적격성 경로를 타지 않는다", () => {
+// RPL-544 P2 기대값 변경: 바인딩 없는 수동 runtime_observed 는 자기 신고(self_reported)다. 관측으로 세지 않으므로 요청 적격성 경로를 탄다.
+// 관측값(observedEffort)은 여전히 UNKNOWN 이어야 한다(자기 신고 값이 관측 값으로 섞이지 않는다).
+test("M-01: 바인딩 없는 수동 runtime_observed 는 자기 신고라 관측으로 세지 않고 요청 적격성 경로를 탄다", () => {
   const r = gateUnknown({ reviewer_effort_effective: "medium", effort_evidence: "runtime_observed" });
-  assert.equal(requestedEligibilityApplies(r), false);
+  assert.equal(requestedEligibilityApplies(r), true);
   const it = run(r);
-  assert.equal(it.current.ok, true);
-  assert.equal(it.candidate.basis, "current");
-  assert.equal(it.observedEffort, "medium");
+  assert.equal(it.candidate.basis, "requested-eligibility");
+  assert.equal(it.observedEffort, "UNKNOWN");
+  assert.notEqual(it.observedEffort, "medium");
 });
 test("M-01: 요청 적격성 옵션 없이 부른 checkReceipt(병합 경로)는 그대로 차단한다", () => {
   const r = RR.checkReceipt(gateUnknown(), { repo: REPO, pr: 900, sha: SHA }, policy, null, null, { branchPolicy });

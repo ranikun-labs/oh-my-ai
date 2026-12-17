@@ -105,6 +105,37 @@ P4 삭제 후보(후보일 뿐, 확정 아님):
 - P2 이후 쓰이지 않게 될 수 있는 UNKNOWN 완화 분기(`unknownEffortAllowedFor`, `effortIndependentCover` 의 relaxed 경로, evidence_mode 파싱). 외부 검수 판정이 `unknownEffortAllowedFor` 를 쓰므로(`:1220`) 그대로 지울 수 없다.
 - 원격 모듈 UNKNOWN 판정은 D5(원격 모듈 삭제) Gate 라 P4 범위 밖.
 
+## 6-1. P2 구현 내용 (RPL-544 P2)
+
+병합 경로(`verifyReviewReceipt`, `eligibilityEffort:"requested"`)의 판정 규칙:
+
+- 관측 강도가 UNKNOWN 이면 요청 강도(requested)가 정책상 적격인 경우에만 통과한다. 근거 라벨은 `requested-eligible`이고, 관측 값은 UNKNOWN 그대로 남긴다. 요청값을 관측값으로 복사하지 않는다.
+- 요청값이 없거나(requested UNKNOWN), 비활성·금지 모델·별칭·정책에 없는 강도면 차단한다(EVIDENCE_INSUFFICIENT). 요청값이 없는 옛 기록은 fail-closed 가 된다.
+- `runtime_observed` 는 `codex_runner_binding`(repo·PR·HEAD·검수자 일치)이 있는 Codex 실행 결과에서만 인정한다. 바인딩 없는 수동 `--reviewer-effort-effective` 는 `self_reported`(자기 신고)로 취급해 관측 UNKNOWN 과 같다.
+- Codex 실행 결과가 SUCCEEDED 가 아니면(NOT_SUCCEEDED, PROCESS_TREE_UNCONFIRMED, THREAD_ID_MISSING, TURN_ID_MISSING, EFFECTIVE_MISSING, BINDING_MISSING, MODEL_MISMATCH, EFFORT_MISMATCH 등) 요청 적격성으로도 통과하지 않는다. 이 경우 기록의 `codex_runner_observation.ok` 가 참이 아니므로 차단한다.
+- 통합 브랜치(oh-my-ai master·dev) 대상 통과에는 RPL-511 ADVISORY 경고(`REQUESTED_INTEGRATION_WARNING`)를 붙인다. 통과 자체를 막지는 않는다.
+- 서버 미러(원격 `skipReviewerPolicy` 경로)는 P2 규칙을 받지 않고 기존 해석을 유지한다(D5 범위). 로컬 병합 가드보다 엄격하다.
+
+P2 에서 바뀐 기대값(테스트 수정, 근거 주석 포함, 약화 없음):
+
+- A 의도된 P2 변경: 관측 UNKNOWN 이고 요청 강도가 적격인 통합 대상 gate 는 통과(기존 차단). 수동 `runtime_observed` 는 `self_reported` 로 분류.
+- B 같은 차단, 사유 코드만 변경: 비활성·별칭·최대 강도 초과·정책 미등록 모델 케이스가 `review_receipt_insufficient` 등으로 바뀜.
+- C 실제 회귀: 없음(발견 시 구현을 고쳤다).
+- D 픽스처 불일치: 바인딩 없는 advisory 픽스처는 자기 신고가 맞다는 근거로 기대값 조정. cross-runtime 은 수동 플래그 대신 `--codex-runner-result` 입력으로 바꿨고 기대값은 그대로다.
+- E 근거 부족: 없음.
+
+Replay(읽기 전용, 기록 68건, 판정 재계산만 함): 현재 차단 → 후보 통과 32건(의도된 완화), 현재 통과 → 후보 차단 5건(요청 강도 UNKNOWN 인 옛 low·standard 기록). 같은 결과 유지 31건. 약화(통과 증가 중 적격 근거 없는 건) 0건. #490·#491 은 과거 예외 자료이며 정상 검수 완료로 제시하지 않는다.
+
+신뢰 한계(P2 기준, 기록·판정이 보장하지 못하는 것):
+
+1. 요청값은 자기 선언이다. 거짓 입력을 판정으로 구별하지 못한다.
+2. 영수증 재사용: PR·HEAD 바인딩은 판정에서 대조하지만, 같은 검수자가 준 요청값의 진위는 확인하지 않는다.
+3. 외부 검수 인정 조건과 내부 요청 적격성은 다르다. 외부 경로는 기존 `externalCoverProblem` 을 그대로 쓴다.
+4. 설치된 런타임과 저장소 코드의 드리프트: 로컬 설치본이 오래되면 판정 규칙이 다를 수 있다.
+5. 로컬 가드는 GitHub 서버 보호(Ruleset·Required Check)를 대체하지 않는다.
+
+롤백과 옛 기록 호환: P2 PR revert 로 현행 판정으로 돌아간다. 과거 기록은 수정하지 않는다. 요청값이 없는 옛 기록은 P2 에서 차단되며 재평가 결과만 바뀐다.
+
 ## 7. 이번 승인으로 자동 승인되지 않는 것
 
 - D3a Owner 보호 경로 축소, D3b GitHub Owner 승인 계정 변경.

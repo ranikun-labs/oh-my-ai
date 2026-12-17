@@ -3,7 +3,7 @@
 import "./test-rpl118-turn-regression.mjs";
 import "./test-rpl118-usage-regression.mjs";
 import assert from "node:assert/strict";
-import { readFileSync, mkdtempSync, rmSync } from "node:fs";
+import { readFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -383,10 +383,18 @@ test("optional usage decreases", () => assert.equal(usageDelta(
   const expectation = { expectedModel: request.model, expectedEffort: "low", expectedRepo: "ranikun-labs/oh-my-ai",
     expectedPr: 1, expectedSha: "1234567890abcdef1234567890abcdef12345678", expectedReviewerId: "r1" };
   const SHA40 = "1234567890abcdef1234567890abcdef12345678";
+  // RPL-544 P2 회귀 수정: 유효한 Codex 바인딩 결과는 실제 경로(--codex-runner-result)로 넘겨야 runtime_observed 가 된다.
+  // 수동 플래그(--reviewer-effort-effective)는 A-1 이후 자기 신고(self_reported)이므로 여기서 쓰지 않는다. 기대값은 바꾸지 않았다.
+  const runnerFileFor = () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rpl544-runner-"));
+    const file = path.join(dir, "runner-result.json");
+    writeFileSync(file, JSON.stringify(runnerShape()));
+    return file;
+  };
   const receiptArgv = conv => ["record", "--repo", "ranikun-labs/oh-my-ai", "--pr", "1", "--sha", SHA40,
     "--verdict", "MERGE_READY", "--grade", "standard", "--reviewer-provider", "codex",
     "--reviewer-model", conv.model ?? request.model, "--reviewer-effort", conv.effortRequested ?? "low",
-    ...(conv.ok ? ["--reviewer-effort-effective", conv.effortEffective] : []),
+    ...(conv.ok ? ["--codex-runner-result", runnerFileFor()] : []),
     "--round", "1", "--blocker", "0", "--major", "0", "--minor", "0", "--reviewer-id", "r1", "--writer-id", "w1"];
 
   test("RPL-401 synthetic fixture converts to observed effort", () => {

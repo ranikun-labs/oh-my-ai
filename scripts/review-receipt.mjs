@@ -224,6 +224,8 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
     reviewer_id: opts.reviewer_id,
     writer_id: opts.writer_id,
     ...(opts.codex_runner_binding ? { codex_runner_binding: opts.codex_runner_binding } : {}),
+    // RPL-544 P2: 실행 결과 관측 실패 코드(MODEL_MISMATCH 등)를 영수증에 남겨 병합 판정이 요청 적격으로 덮지 못하게 한다.
+    ...(opts.codex_runner_observation ? { codex_runner_observation: opts.codex_runner_observation } : {}),
     ...(opts.reviewer_provider === "external"
       ? { external_reviewer: opts.external_reviewer, owner_confirmation: opts.owner_confirmation, recorded_by: opts.recorded_by, verdict_text: opts.verdict_text, verdict_text_sha256: opts.verdict_text_sha256, structured_summary: opts.structured_summary, structured_summary_sha256: opts.structured_summary_sha256 }
       : {}),

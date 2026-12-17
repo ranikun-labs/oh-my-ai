@@ -80,6 +80,8 @@ export const EVIDENCE_PATH = Object.freeze({ observed: "observed", policyProof: 
 export function advisoryVia(grade) {
   return grade === "low" ? UNKNOWN_ALLOW_LABEL : `ADVISORY+${grade}`;
 }
+// RPL-544 P2 + RPL-511: 통합 브랜치 대상 high·gate·expert 가 요청 강도 적격으로만 통과했을 때의 경고(병합은 막지 않는다).
+export const REQUESTED_INTEGRATION_WARNING = "경고: 요청 강도로만 적격을 확인했습니다(실행 강도 UNKNOWN). 통합 브랜치 대상 high·gate 는 실행 강도를 런타임에서 확인해 기록하세요";
 export function advisoryWarning(grade) {
   return `경고: ${grade} 등급 영수증의 검수 강도를 확인하지 못해(UNKNOWN) ADVISORY 로 허용했습니다. 실행 강도를 런타임에서 확인해 기록하세요`;
 }
@@ -718,19 +720,39 @@ export function effortFields(r) {
 // checkReceipt 는 opts.eligibilityEffort === "requested" 일 때만 이 값을 쓴다. RPL-544 P2 이후 병합 경로(verifyReviewReceipt)도 이 옵션을 넘긴다. 서버 판정(skipReviewerPolicy)은 넘기지 않는다.
 export function requestedEligibilityApplies(r) {
   if (!r || typeof r !== "object" || r.reviewer_provider === EXTERNAL_PROVIDER) return false;
+  // RPL-544 P2 fail-closed: Codex 실행 결과가 있는데 성공(SUCCEEDED·바인딩 일치·모델·강도 일치)이 아니면 요청 적격으로 덮지 않는다.
+  // 실행 결과 자체가 실패·불완전·불일치라는 증거이므로, 요청값이 적격이어도 자동 허용하지 않는다. 결과가 아예 없는 수동 기록만 요청 적격 경로를 쓴다.
+  if (r.codex_runner_observation && r.codex_runner_observation.ok !== true) return false;
   const ef = effortFields(r);
   return ef.effective === EFFORT_UNKNOWN && typeof ef.requested === "string" && EFFORT_LEVELS.includes(ef.requested);
 }
 // RPL-544 P2 판정 튜플. 병합 경로(eligibilityEffort "requested")에서 관측 강도가 UNKNOWN 이면 요청 강도로 적격을 본다.
 // requestedMode 는 "요청 적격으로 판정했다"는 표시다. 관측 강도 필드는 바꾸지 않는다(관측으로 위장하지 않는다).
 // 요청 강도가 정책 단계 밖이면 requestedMode 가 false 로 남고, reviewerCovers 가 차단한다.
+// RPL-544 P2: 원격 미러(skipReviewerPolicy)의 관측 강도는 A-1 이전 해석을 그대로 쓴다(서버 판정 결과를 바꾸지 않는다, D5 범위).
+// 바인딩 없는 runtime_observed 를 관측으로 본다. 병합 경로(eligibilityEffort)의 self_reported 규칙과 분리된다.
+function remoteObservedEffort(r) {
+  const declared = r.reviewer_effort_effective ?? EFFORT_UNKNOWN;
+  return (r.effort_evidence ?? "requested_only") === "runtime_observed" && runnerBindingMatches(r) ? declared : EFFORT_UNKNOWN;
+}
+// RPL-544 P2 fail-closed: 자기 신고 강도(값이 있는 self_reported)가 요청 강도보다 낮으면 낮은 쪽으로 판정한다.
+// 자기 신고는 관측으로 쓰지 않으며, 요청 강도를 올리는 근거로도 쓰지 않는다(낮은 쪽만 반영).
+function lowerEffort(requested, selfReported) {
+  const ri = EFFORT_LEVELS.indexOf(requested);
+  const si = EFFORT_LEVELS.indexOf(selfReported);
+  return si >= 0 && si < ri ? selfReported : requested;
+}
 function coverTuple(r, opts = {}) {
   const fields = effortFields(r);
   const requestedMode = opts.eligibilityEffort === "requested" && requestedEligibilityApplies(r);
+  const observed = opts.skipReviewerPolicy === true ? remoteObservedEffort(r) : fields.effective;
+  const declared = r.reviewer_effort_effective;
+  const selfValue = effortEvidenceOf(r) === "self_reported" && typeof declared === "string" && EFFORT_LEVELS.includes(declared) ? declared : null;
+  const effort = requestedMode ? (selfValue ? lowerEffort(fields.requested, selfValue) : fields.requested) : observed;
   return {
     provider: r.reviewer_provider ?? DEFAULT_PROVIDER,
     model: r.reviewer_model,
-    effort: requestedMode ? fields.requested : fields.effective,
+    effort,
     requested: fields.requested,
     requestedMode,
   };
@@ -1039,6 +1061,7 @@ function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
     }
     // RPL-511 MAJOR-3: STRICT 등급(high·gate·expert)은 별칭·대소문자 변형을 정식 ID로 바꿔 인정하지 않는다. 정식 ID 와 글자까지 같을 때만 판정한다.
     if (evidenceModeFor(opts.branchPolicy ?? null, grade) !== "ADVISORY" && alias.status !== "exact") {
+      // 기존 계약 유지: 요청 적격 경로(관측 UNKNOWN 이지만 unknownEffort 는 false)에서는 insufficient 로 둔다(RPL-421 provider 조합 반례).
       return fail(unknownEffort ? RECEIPT_REASON.evidence : RECEIPT_REASON.insufficient, `${grade} 등급(STRICT)은 정식 모델 ID와 정확히 같은 이름만 인정합니다(입력 ${tuple.model})`);
     }
     // RPL-511 MAJOR-2: 모호한 별칭은 후보 전부로 판정한다. 하나라도 통과하지 못하면 거부한다(추측으로 고르지 않는다).
@@ -1055,7 +1078,13 @@ function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
     if (unknownEffort) return effortIndependentCover(canonical, grade, policy, privatePolicy, relaxed);
     // RPL-511: 미등록·식별 불가 모델은 ADVISORY 완화에서만 경고로 통과한다. 후보가 0개(unmatched)일 때만 여기에 온다.
     // RPL-544 P2: 요청 적격성으로 판정할 때는 미등록 모델을 완화로 통과시키지 않는다(정책 밖 모델 = 차단).
-    if (relaxed && !tuple.requestedMode && !isRegisteredModel(privatePolicy, policyProvider, canonical.model)) {
+    // RPL-544 P2: 요청 모델이 미등록이면 요청 적격을 쓸 수 없으므로(부적격) 관측 UNKNOWN 과 같은 기존 완화 경로로 되돌린다.
+    // 그 경로가 허용하지 않는 등급(high·gate·expert 등)이면 effortIndependentCover 가 차단한다. 요청값으로 미등록 모델을 통과시키지 않는다.
+    // 완화 대상(relaxed)이 아니면 그대로 아래 허용 목록 판정으로 가서 차단한다(fail-closed).
+    if (tuple.requestedMode && relaxed && !isRegisteredModel(privatePolicy, policyProvider, canonical.model)) {
+      return effortIndependentCover({ ...canonical, effort: EFFORT_UNKNOWN }, grade, policy, privatePolicy, relaxed);
+    }
+    if (relaxed && !isRegisteredModel(privatePolicy, policyProvider, canonical.model)) {
       return { ok: true, via: `${advisoryVia(grade)} · 모델 미등록`, warning: unregisteredWarning(grade, provider, canonical.model) };
     }
     const named = `${provider}(${policyProvider})/${canonical.model}@${tuple.effort}`;
@@ -1503,7 +1532,13 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   if (cover.via) return { ok: true, via: cover.via, evidence: EVIDENCE_PATH.unknownAdvisory, warning: cover.warning ?? advisoryWarning(grade) };
   // RPL-401 F2: 라벨은 저장 필드가 아니라 실제로 인정한 강도(effortFields, 바인딩·출처 검사 통과 값)로 정한다.
   // RPL-544 P2: 요청 강도로 적격을 본 판정은 관측(observed)이라고 쓰지 않는다. 관측 강도는 여전히 UNKNOWN 이다.
-  if (!external && coverTuple(receipt, opts).requestedMode) return { ok: true, evidence: EVIDENCE_PATH.requestedEligible };
+  if (!external && coverTuple(receipt, opts).requestedMode) {
+    // RPL-544 P2 + RPL-511: 요청 강도로만 통과한 판정(관측 UNKNOWN)은 통합 브랜치 대상이면 ADVISORY 경고를 남긴다(병합은 막지 않는다).
+    // 등급을 가리지 않는다: 실행 강도를 확인하지 못한 채 통과하는 모든 등급이 같은 경고를 받아야 한다.
+    return opts.base !== undefined
+      ? { ok: true, evidence: EVIDENCE_PATH.requestedEligible, warning: REQUESTED_INTEGRATION_WARNING }
+      : { ok: true, evidence: EVIDENCE_PATH.requestedEligible };
+  }
   const observed = effortFields(receipt).effective !== EFFORT_UNKNOWN;
   const evidence = !observed
     ? EVIDENCE_PATH.unknownNoCondition
