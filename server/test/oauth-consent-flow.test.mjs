@@ -10,7 +10,6 @@ import { createLoginBridgeConsumer, LOGIN_BRIDGE_PURPOSE } from "../oauth/identi
 import { createHandoffStep2 } from "../oauth/handoff-step2.mjs";
 import { pkFor, sha256Hex } from "../oauth/dynamo-adapter.mjs";
 import { bindingHash, storedBindSecretHash } from "../oauth/bind.mjs";
-import { consentKey } from "../oauth/consent-store.mjs";
 import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 import { clientEpochKey, consentKey } from "../oauth/consent-store.mjs";
