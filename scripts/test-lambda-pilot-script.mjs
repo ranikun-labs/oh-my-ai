@@ -41,6 +41,7 @@ for a in "$@"; do
         if grep -q OHMYAI_GITHUB_TOKEN "$f"; then echo ENV_HAS_GH_TOKEN >> "$FAKE_LOG"; fi
         if grep -q OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST "$f"; then echo ENV_HAS_KNOW_ALLOWLIST >> "$FAKE_LOG"; fi
         if grep -q OH_MY_AI_BETA_MODE "$f"; then echo ENV_HAS_BETA >> "$FAKE_LOG"; fi
+        if grep -q "mcp.example.invalid" "$f"; then echo ENV_HAS_MCPHOST >> "$FAKE_LOG"; fi
         for ok in OAUTH_MCP_AUTH OAUTH_RESOURCE_METADATA_URL OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_RESOURCE_ID; do
           if grep -q "\\"$ok\\"" "$f"; then echo "ENV_HAS_$ok" >> "$FAKE_LOG"; fi
         done
@@ -811,6 +812,7 @@ const OAUTH_IN = {
   OAUTH_ACCOUNT_STATUS_TABLE: "test-status-table-zzz",
 };
 const OAUTH_FAKE = Object.fromEntries(Object.entries(OAUTH_IN).map(([k, v]) => [`FAKE_${k}`, v]));
+const MCP_HOST = "mcp.example.invalid";
 const OAUTH_KEY_LIST = Object.keys(OAUTH_IN);
 const noLeak = r => {
   for (const v of Object.values(OAUTH_IN).filter(x => x !== "on")) {
@@ -827,8 +829,9 @@ test("RPL-545 O1: OAuth 입력도 기존 값도 없으면 OAUTH 키를 넣지 �
 
 test("RPL-545 O2: OAuth 입력이 있으면 5개 키를 함수 환경변수에 넣고 값은 출력하지 않는다", () => {
   const ctx = setup();
-  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { ...OAUTH_IN, ...OAUTH_FAKE } });
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { ...OAUTH_IN, ...OAUTH_FAKE, MCP_EXTRA_ALLOWED_HOSTS: MCP_HOST } });
   assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls, /ENV_HAS_MCPHOST/);
   for (const k of OAUTH_KEY_LIST) assert.match(r.calls, new RegExp(`ENV_HAS_${k}\\b`));
   assert.match(r.stderr, /배포 뒤 키 5개 존재 확인/);
   noLeak(r);
@@ -836,7 +839,7 @@ test("RPL-545 O2: OAuth 입력이 있으면 5개 키를 함수 환경변수에 �
 
 test("RPL-545 O3: 입력 없이 재배포해도 함수에 있던 OAuth 5개를 유지한다", () => {
   const ctx = setup();
-  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: OAUTH_FAKE });
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { ...OAUTH_FAKE, FAKE_HOSTS: `${URL_HOST_FAKE},${MCP_HOST}` } });
   assert.equal(r.status, 0, r.stderr);
   for (const k of OAUTH_KEY_LIST) assert.match(r.calls, new RegExp(`ENV_HAS_${k}\\b`));
   noLeak(r);
@@ -858,6 +861,24 @@ test("RPL-545 O4: 켠 상태에서 필수 값이 비거나 형식이 틀리면 A
     assert.doesNotMatch(r.calls, /create-function|update-function|create-role|put-function/);
     noLeak(r);
   }
+});
+
+test("RPL-545 H1: 추가 허용 호스트는 입력이 없으면 기존 목록의 사용자 지정 도메인을 유지하고 값은 출력하지 않는다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { FAKE_HOSTS: `${URL_HOST_FAKE},${MCP_HOST}` } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls, /ENV_HAS_MCPHOST/);
+  for (const t of [r.stdout, r.stderr, r.calls.replace(/ENV_HAS_MCPHOST/g, "")]) assert.equal(t.includes(MCP_HOST), false);
+});
+
+test("RPL-545 H2: OAuth를 켰는데 MCP 호스트가 허용 호스트에 없거나 호스트 형식이 틀리면 쓰기 전에 실패한다", () => {
+  const miss = run(setup(), ["deploy", "--account", ACCOUNT], { fnExists: 0, extraEnv: { ...OAUTH_IN } });
+  assert.notEqual(miss.status, 0);
+  assert.match(miss.stderr, /허용 호스트에 없습니다/);
+  assert.doesNotMatch(miss.calls, /create-function/);
+  const bad = run(setup(), ["deploy", "--account", ACCOUNT], { fnExists: 0, extraEnv: { MCP_EXTRA_ALLOWED_HOSTS: "bad host;x" } });
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /MCP_EXTRA_ALLOWED_HOSTS 형식/);
 });
 
 test("RPL-545 O5: 켜져 있는 OAuth를 입력이 끄려 하면 거부하고, ALLOW_OAUTH_DISABLE=1일 때만 진행한다", () => {
