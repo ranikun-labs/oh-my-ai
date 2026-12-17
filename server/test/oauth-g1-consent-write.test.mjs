@@ -6,6 +6,7 @@ import { createHandoffStep2, Step2RejectedError } from "../oauth/handoff-step2.m
 import { authTxKey, clientEpochKey, consentKey, consentTtl } from "../oauth/consent-store.mjs";
 import { pkFor } from "../oauth/dynamo-adapter.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
+import { loginDepsFromEnv, OAUTH_ENV_NAMES, OAUTH_OPTIONAL_ENV_NAMES } from "../oauth/assemble.mjs";
 
 const STATE = "g1w-oauth-state";
 const CONS = "g1w-consent";
@@ -108,5 +109,75 @@ describe("G1 2단계 · 동의 저장 조건(f1·f2·f3·S6·TTL)", () => {
     await assert.rejects(step2.commit(args()), Step2RejectedError);
     assert.equal(ddb.rawGet(CONS, { pk: consentKey(ACC, CLIENT) }), undefined, "실패한 트랜잭션은 동의 행을 만들지 않는다");
     assert.equal(ddb.rawGet(STATE, { pk: pkFor("Interaction", UID) }).handoffConsumedAt, undefined);
+  });
+});
+
+// RPL-447 m2: 해제 마커가 있을 때의 재동의 거부 경로와, 조립(loginDepsFromEnv)이 familyComplete·clock을 2단계에 넘기는지.
+describe("RPL-447 m2 · 해제 마커가 있는 재동의: 확인기 결과와 조건식 거부는 아무것도 쓰지 않는다", () => {
+  const DISC = NOW - 200;
+  // 해제 마커가 있는 기존 동의(재동의 경로). f2 조건(#dc < :ca)은 핸드오프 consentedAt(NOW-3)과 비교한다.
+  const disconnectedRow = (disconnectedAt = DISC) => ({ consentRef: "ref-old", consentedAt: NOW - 100, consentVersion: "v-old", disconnectedAt });
+  function withFamily(familyComplete, consent = disconnectedRow()) {
+    const ddb = createFakeDynamo({ schemas: { [STATE]: Object.freeze(["pk"]), [CONS]: Object.freeze(["pk"]) } });
+    ddb.rawPut(STATE, { pk: pkFor("Interaction", UID) });
+    ddb.rawPut(CONS, { pk: authTxKey(TX), startedAt: NOW - 5, expiresAt: NOW + 300, epochAtStart: 0 });
+    ddb.rawPut(CONS, { pk: consentKey(ACC, CLIENT), accountId: ACC, clientId: CLIENT, ...consent });
+    const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW, familyComplete });
+    return { ddb, step2, before: { consent: ddb.rawGet(CONS, { pk: consentKey(ACC, CLIENT) }) } };
+  }
+
+  test("확인기가 false면 거부하고 아무것도 쓰지 않는다", async () => {
+    const { ddb, step2, before } = withFamily(async () => false);
+    await assert.rejects(step2.commit(args()), Step2RejectedError);
+    assertNoWrite(ddb, before);
+  });
+
+  test("확인기가 예외를 던지면 거부하고 아무것도 쓰지 않는다(fail-closed)", async () => {
+    const { ddb, step2, before } = withFamily(async () => { throw new Error("확인기 실패"); });
+    await assert.rejects(step2.commit(args()), Step2RejectedError);
+    assertNoWrite(ddb, before);
+  });
+
+  test("해제 마커가 핸드오프 동의 시각 이상이면 조건식(#dc < :ca)이 거부하고 아무것도 쓰지 않는다", async () => {
+    // 확인기는 통과(true)시켜 조건식 거부가 원인인지 분리한다. 해제 마커 = 핸드오프 consentedAt(NOW-3)이면 엄격 부등호가 깨진다.
+    const { ddb, step2, before } = withFamily(async () => true, disconnectedRow(NOW - 3));
+    await assert.rejects(step2.commit(args()), Step2RejectedError);
+    assertNoWrite(ddb, before);
+  });
+
+  test("해제 마커가 핸드오프 동의 시각보다 엄격히 앞이고 확인기가 true면 재동의가 쓰인다(대조군)", async () => {
+    const { ddb, step2 } = withFamily(async () => true);
+    await step2.commit(args());
+    assert.equal(ddb.rawGet(CONS, { pk: consentKey(ACC, CLIENT) }).consentedAt, NOW - 3);
+  });
+});
+
+describe("RPL-447 m2 · 조립(loginDepsFromEnv)이 2단계에 familyComplete와 clock을 넘긴다", () => {
+  const TOKEN = "g1w-token-table";
+  const STATUS = "g1w-status-table";
+  const HANDOFF = "g1w-handoff-table";
+  const env = {
+    [OAUTH_ENV_NAMES.tokenTable]: TOKEN,
+    [OAUTH_ENV_NAMES.consentTable]: CONS,
+    [OAUTH_ENV_NAMES.accountStatusTable]: STATUS,
+    [OAUTH_OPTIONAL_ENV_NAMES.handoffTable]: HANDOFF,
+  };
+
+  test("해제 마커가 있는 재동의는 조립된 2단계가 확인기를 쓸 때만 성공한다(없으면 거부), 시계도 주입된 시계를 쓴다", async () => {
+    const ddb = createFakeDynamo({ schemas: {
+      [TOKEN]: Object.freeze(["pk"]), [CONS]: Object.freeze(["pk"]), [STATUS]: Object.freeze(["accountId"]), [HANDOFF]: Object.freeze(["nonceHash"]),
+    } });
+    // 로그인 상호작용 행과 열린 인가 트랜잭션(조립 경로의 저장소 이름을 쓴다).
+    ddb.rawPut(TOKEN, { pk: `LoginInteraction#${UID}`, purpose: "login", clientId: CLIENT });
+    ddb.rawPut(CONS, { pk: authTxKey(TX), startedAt: NOW - 5, expiresAt: NOW + 300, epochAtStart: 0 });
+    // 해제 마커가 있는 동의 행. backlinkTracked와 grantIds 부재는 "증명된 빈 Family"다(Grant 없음 → 확인 완료).
+    ddb.rawPut(CONS, { pk: consentKey(ACC, CLIENT), accountId: ACC, clientId: CLIENT, consentRef: "ref-old", consentedAt: NOW - 100, consentVersion: "v-old", disconnectedAt: NOW - 200, backlinkTracked: true });
+    const deps = loginDepsFromEnv(env, { client: ddb.client, commands, now: () => NOW });
+    assert.equal(typeof deps.loginStep2?.commit, "function", "조립이 2단계를 만든다");
+    await deps.loginStep2.commit({
+      cookieUid: UID, interactionUid: UID, transactionId: TX, accountId: ACC, clientId: CLIENT,
+      consentedAt: NOW - 3, consentRef: REF, resource: "https://mcp.example.test/mcp", scope: "mcp:read", now: NOW,
+    });
+    assert.equal(ddb.rawGet(CONS, { pk: consentKey(ACC, CLIENT) }).consentedAt, NOW - 3, "조립 경로로 재동의가 쓰인다(familyComplete·clock 주입)");
   });
 });
