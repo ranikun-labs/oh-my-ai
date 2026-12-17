@@ -113,7 +113,8 @@ function withTask(request, task) {
 
 // Runs the real operational entry main() with the real runner. Ledger options are the only thing injected
 // besides the spawn stub, so the CLI, not the test, decides the ledger location.
-async function cli(f, request = f.request) {
+// `wrap` may replace the injected runner deps. The race case uses it to observe the ledger record call.
+async function cli(f, request = f.request, wrap = deps => deps) {
   // A failed Writer leaves its out-of-scope edit in the worktree, and the existing dirty check then blocks
   // the next run. An operator would clean it first, so the helper does the same before each CLI call.
   const worktree = request.writerLease.worktreePath;
@@ -128,7 +129,7 @@ async function cli(f, request = f.request) {
   const promptPath = path.join(dir, "prompt.txt");
   fs.writeFileSync(requestPath, JSON.stringify(request));
   fs.writeFileSync(promptPath, "gate prompt");
-  const run = (req, ledgerDeps) => runCodexRequest(req, { ...f.deps, ...(ledgerDeps || {}) });
+  const run = (req, ledgerDeps) => runCodexRequest(req, wrap({ ...f.deps, ...(ledgerDeps || {}) }));
   return main(["--request", requestPath, "--prompt", promptPath], run, undefined,
     { stateRootOverride: f.ledgerRoot, env: process.env });
 }
@@ -233,6 +234,45 @@ await test("RPL-542 a worktree without a usable repository anchor is BLOCKED bef
   assert.equal(r.result.status, "BLOCKED");
   assert.equal(r.result.code, "FAILURE_LEDGER_UNAVAILABLE");
   assert.equal(spawnCount(f), 0, "no spawn without an anchor");
+});
+
+// RPL-542 M-01 race: the first failure is already recorded (occurrence 1). The next run fails, and a second run
+// starts inside the window where that failure is being recorded. The second run must not spawn once the ledger
+// holds STOP, so the spawn count may grow by one only (the first run's own spawn).
+await test("RPL-542 race: a run started while a failure is being recorded never spawns after STOP", async () => {
+  const f = fixture("edit_out_of_scope_worktree", "RPL-GATE-11");
+  await cli(f);
+  const before = spawnCount(f);
+  let racer = null;
+  const wrap = deps => ({ ...deps, failureLedger: { record: input => {
+    if (racer === null) {
+      f.state.scenario = "ok";
+      racer = cli(f);
+    }
+    return deps.failureLedger.record(input);
+  } } });
+  const first = await cli(f, f.request, wrap);
+  assert.equal(first.result.failureLedger.status, "STOP", JSON.stringify(first.result));
+  const second = await racer;
+  assert.equal(spawnCount(f), before + 1, `only the first run may spawn: ${JSON.stringify(second.result)}`);
+  assert.equal(second.result.status, "BLOCKED", JSON.stringify(second.result));
+});
+
+// Changed SHA (a new HEAD on the same worktree) must not reset the count for the task.
+await test("RPL-542 a new HEAD SHA does not reset the count", async () => {
+  const f = fixture("edit_out_of_scope_worktree", "RPL-GATE-12");
+  await cli(f);
+  await cli(f);
+  const wt = f.request.writerLease.worktreePath;
+  git(wt, "commit", "-q", "--allow-empty", "-m", "rpl-542 test head change");
+  const newHead = git(wt, "rev-parse", "HEAD");
+  const ownerApproval = { ...f.request.writerLease.ownerApproval, revision: newHead };
+  const next = JSON.parse(JSON.stringify(f.request));
+  next.writerLease = { ...next.writerLease, ownerApproval, ownerApprovalRef: ownerApprovalDigest(ownerApproval) };
+  const before = spawnCount(f);
+  const r = await cli(f, next);
+  assert.equal(r.result.code, "FAILURE_LEDGER_STOP", JSON.stringify(r.result));
+  assert.equal(spawnCount(f), before, "a new SHA must not spawn");
 });
 
 console.log(`cli failure gate tests passed: ${count}`);
