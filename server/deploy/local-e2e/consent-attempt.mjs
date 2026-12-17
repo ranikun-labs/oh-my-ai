@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// [폐기: 4차 이후 browser-full-e2e.mjs가 대체한다. 이 파일은 claude.ai 접속 차단이 없어 쓰지 않는다.]
 // L-CONSENT: OAuth 동의 단계를 한 번만 시도해 어디서 막히는지 기록한다 (RPL-547 LOCAL E2E). 진단을 반복하지 않는다.
 // 흐름: 브라우저 OAuth 시작 -> 로그인(UI) -> 동의 화면 -> 허용 버튼 클릭 -> 브라우저가 본 API·OAuth 요청과 상태, 최종 URL을 기록한다.
 // 토큰·쿠키 값·코드는 출력하지 않는다. 사용: LOCAL_E2E_RUN_DIR=<run> node consent-attempt.mjs

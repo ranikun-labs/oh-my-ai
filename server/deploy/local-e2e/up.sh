@@ -19,7 +19,8 @@ need "$SRC_DIR/platform-services-auth" "$PS_AUTH_INTEG_SHA"
 need "$SRC_DIR/oh-my-ai" "$OMA_SERVER_SHA"
 need "$SRC_DIR/oh-my-ai-fe" "$FE_SHA"
 
-docker compose --env-file "$HERE/lock.env" -f "$HERE/compose.yml" up -d
+PROJECT="rpl547-$(basename "$RUN_DIR")"  # 실행 디렉터리마다 다른 compose 프로젝트(다른 실행의 컨테이너를 내리지 않는다)
+docker compose -p "$PROJECT" --env-file "$HERE/lock.env" -f "$HERE/compose.yml" up -d
 for i in $(seq 1 30); do curl -s --noproxy '*' -o /dev/null http://127.0.0.1:18000/ && break; sleep 1; done
 node "$HERE/tables.mjs" "$SRC_DIR/oh-my-ai/server"
 

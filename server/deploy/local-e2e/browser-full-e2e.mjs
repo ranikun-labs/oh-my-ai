@@ -10,13 +10,23 @@ import * as F from "./lib-flow.mjs";
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
 const APP = F.FE_ORIGIN, API = `https://${F.HOST.api}`, OAUTH = `https://${F.HOST.oauth}`;
-const serverRequire = createRequire(`${process.env.OMA_SERVER_DIR ?? "/tmp/claude-0/s/029350314650/scratchpad/local-e2e-src/oh-my-ai/server"}/package.json`);
+const SERVER_DIR = process.env.OMA_SERVER_DIR;
+if (!SERVER_DIR) { console.error("OMA_SERVER_DIR(oh-my-ai/server 경로)이 필요하다"); process.exit(2); }
+const RECONSENT_CONFIGURED = typeof process.env.LOCAL_RECONSENT_URL === "string" && process.env.LOCAL_RECONSENT_URL !== "";
+const serverRequire = createRequire(`${SERVER_DIR}/package.json`);
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const logLines = [];
+/** 비밀값을 지운 URL(code, nonce, 토큰류 쿼리 값은 가린다). */
+const safeUrl = (raw) => { try { const u = new URL(raw); for (const k of ["code", "nonce", "token", "access_token", "refresh_token"]) if (u.searchParams.has(k)) u.searchParams.set(k, "<가림>"); return u.toString(); } catch { return String(raw).slice(0, 120); } };
 const { DynamoDBClient, ScanCommand, UpdateItemCommand } = serverRequire("@aws-sdk/client-dynamodb");
 const ddb = new DynamoDBClient({ endpoint: "http://127.0.0.1:18000", region: "us-east-1", credentials: { accessKeyId: "x", secretAccessKey: "x" } });
 const TABLE = "local-platform-oauth-state";
 
 const rows = [];
-const rec = (id, status, note) => { rows.push({ id, status }); console.log(`${status.padEnd(8)} ${id} | ${note ?? ""}`); };
+const rec = (id, status, note) => { rows.push({ id, status }); const line = `${status.padEnd(8)} ${id} | ${note ?? ""}`; logLines.push(line); console.log(line); };
 const ok = (id, cond, note) => rec(id, cond ? "PASS" : "FAIL", note);
 
 const rules = ["devai", "api.devai", "oauth.devai", "mcp.devai"].map((h) => `MAP ${h}.ranikunlabs.com 127.0.0.1`).join(", ") + ", MAP claude.ai ~NOTFOUND, MAP *.claude.ai ~NOTFOUND"; // 실제 claude.ai 접속 차단(이름 해석 실패)
@@ -27,7 +37,14 @@ let captured = null; let trace = [];
 await page.route(/^https:\/\/claude\.ai\//, (route) => route.abort());
 
 const claudeSeen = []; let claudeResponses = 0;
-const cap = (url) => { const u = new URL(url); if (u.origin === "https://claude.ai") { if (!claudeSeen.includes(`${u.pathname}`)) claudeSeen.push(u.pathname); if (!captured) captured = url; } };
+let reqLog = [];
+const cap = (url) => {
+  const u = new URL(url);
+  if (u.origin === "https://claude.ai") { if (!claudeSeen.includes(`${u.pathname}`)) claudeSeen.push(u.pathname); if (!captured) captured = url; }
+  // 재동의 URL(로컬 FE 호스트)로 이동하면 그것도 종착으로 본다.
+  else if (RECONSENT_CONFIGURED && url.startsWith(process.env.LOCAL_RECONSENT_URL) && !captured) captured = url;
+};
+page.on("request", (r) => { const u = new URL(r.url()); if (/^(oauth\.devai|api\.devai)/.test(u.host) || u.origin === "https://claude.ai" || (RECONSENT_CONFIGURED && r.url().startsWith(process.env.LOCAL_RECONSENT_URL))) reqLog.push({ m: r.method(), url: safeUrl(r.url()), nav: r.isNavigationRequest() }); });
 page.on("requestfailed", (r) => cap(r.url()));
 page.on("requestfailed", (r) => { const u = new URL(r.url()); trace.push(`FAILED ${u.host}${u.pathname} ${r.failure()?.errorText ?? ""}`); });
 page.on("request", (r) => cap(r.url()));
@@ -44,7 +61,7 @@ const post0 = (p, body) => page.evaluate(async ({ url, body }) => {
 /** 브라우저로 /authorize를 시작해 FE 화면(로그인, 동의)을 필요한 만큼 조작하고, claude.ai 도착 요청의 쿼리를 돌려준다. */
 async function authorizeInBrowser(user, { scope = "mcp:read", state = "s", pk = F.pkce(), resource = F.RESOURCE, reconsent = true } = {}) {
   await page.goto("about:blank").catch(() => {}); await page.waitForTimeout(1500); await page.goto("about:blank").catch(() => {}); 
-  captured = null; trace = [];
+  captured = null; trace = []; reqLog = [];
   const q = new URLSearchParams({ client_id: F.CLIENT_ID, response_type: "code", redirect_uri: F.REDIRECT_URI, scope, resource, code_challenge: pk.challenge, code_challenge_method: "S256", state });
   await page.goto(`${OAUTH}/authorize?${q}`, { waitUntil: "load" }).catch(() => {});
   const steps = [];
@@ -61,8 +78,8 @@ async function authorizeInBrowser(user, { scope = "mcp:read", state = "s", pk = 
     } else await page.waitForTimeout(700);
     if (i === 13 && !captured) steps.push(`stuck@${u.host}${u.pathname}`);
   }
-  const fu = new URL(page.url()); let res = { steps, trace: [...trace], pk, finalUrl: `${fu.host}${fu.pathname}` };
-  if (captured) { const c = new URL(captured); res = { ...res, code: c.searchParams.get("code"), error: c.searchParams.get("error"), errorDescription: c.searchParams.get("error_description"), stateBack: c.searchParams.get("state") }; }
+  const fu = new URL(page.url()); let res = { steps, trace: [...trace], pk, finalUrl: `${fu.host}${fu.pathname}`, reqs: [...reqLog], terminal: captured ? safeUrl(captured) : null, reconsentRedirect: !!(captured && RECONSENT_CONFIGURED && captured.startsWith(process.env.LOCAL_RECONSENT_URL)) };
+  if (captured && !res.reconsentRedirect) { const c = new URL(captured); res = { ...res, code: c.searchParams.get("code"), error: c.searchParams.get("error"), errorDescription: c.searchParams.get("error_description"), stateBack: c.searchParams.get("state") }; }
   return res;
 }
 
@@ -99,12 +116,34 @@ try {
 
   // ---- 첫 흐름: access_denied 기대, 같은 브라우저 새 /authorize 1회 → 코드 (계약 해석 근거, 검수 판정 대기) ----
   const first = await authorizeInBrowser(A, { state: "first" });
-  rec("B-N2 FE 로그인 화면 입력 + 동의 화면 허용 클릭", first.steps.includes("login") && first.steps.includes("consent") ? "PASS" : "FAIL", `steps=${first.steps.join(",")} api=${first.trace.filter((t) => /consent|login/.test(t)).join(" | ")}`);
-  rec("B-N5b-1 첫 흐름: redirect_uri 콜백에 error=access_denied와 원래 state(계약 RC-2(b))", first.error === "access_denied" && first.stateBack === "first" ? "PASS" : "FAIL", `final=${first.finalUrl} error=${first.error ?? "-"} code=${first.code ? "있음" : "없음"} desc=${first.errorDescription ?? "-"} oauth=${first.trace.filter((t) => t.includes(" oauth/")).map((t) => t.split(" ").pop()).join(">")} failed=${first.trace.filter((t) => t.startsWith("FAILED")).join(";")}`);
+  const api200 = ["session/login", "consent/token", "consent/confirm"].every((p) => first.trace.some((t) => t.startsWith("POST api/") && t.includes(p) && t.endsWith(" 200")));
+  rec("B-N2 FE 로그인 화면 입력 + 동의 화면 허용 클릭 + 세 API(login, consent/token, consent/confirm) 200", first.steps.includes("login") && first.steps.includes("consent") && api200 ? "PASS" : "FAIL", `steps=${first.steps.join(",")} api=${first.trace.filter((t) => /consent|login/.test(t)).join(" | ")}`);
+  // 첫 흐름 (i): 로그인 직후 같은 uid 재개. 브라우저 요청 URL 체인(= 서버 Location의 해석값)을 그대로 기록한다.
+  const chain = first.reqs.filter((r) => r.nav || r.url.startsWith("https://claude.ai") || (RECONSENT_CONFIGURED && r.url.startsWith(process.env.LOCAL_RECONSENT_URL))).map((r) => `${r.m} ${r.url.replace("https://", "")}`);
+  logLines.push(`  [원문 체인 (i)] ${chain.join(" -> ")}`);
+  const obs1 = `terminal=${first.terminal ?? "-"} error=${first.error ?? "-"} desc=${first.errorDescription ?? "-"} state=${first.stateBack ?? "-"} oauth=${first.trace.filter((t) => t.includes(" oauth/")).map((t) => t.split(" ").pop()).join(">")}`;
+  if (!RECONSENT_CONFIGURED) rec("B-N5b-1i 첫 흐름 (i) 재동의 URL 미설정 구성(관측)", "INFO", obs1);
+  else if (first.error === "access_denied" && first.stateBack === "first") rec("B-N5b-1i 첫 흐름 (i) 로그인 직후 같은 uid 재개, 재동의 URL 설정됨: access_denied+state(계약 RC-2(b))", "PASS", obs1);
+  else if (first.reconsentRedirect) rec("B-N5b-1i 첫 흐름 (i) 재동의 URL로 303이 나옴", "INFO", `계약 판단 필요. ${obs1}`);
+  else rec("B-N5b-1i 첫 흐름 (i) 기대하지 않은 종착", "FAIL", obs1);
+  // 첫 흐름 (ii): 이미 종료된 uid(방금 거부된 후속 interaction)에 같은 브라우저로 다시 접근한다.
+  const lastInteraction = [...first.reqs].reverse().find((r) => r.url.startsWith(`${OAUTH}/interaction/`) || r.url.startsWith("https://oauth.devai.ranikunlabs.com/interaction/"));
+  if (!lastInteraction) rec("B-N5b-1ii 첫 흐름 (ii) 종료된 uid 재접근", "BLOCKED", "첫 흐름에서 /interaction/<uid> 요청을 찾지 못함");
+  else {
+    await page.goto("about:blank").catch(() => {}); await page.waitForTimeout(1500); await page.goto("about:blank").catch(() => {});
+    captured = null; trace = []; reqLog = [];
+    await page.goto(lastInteraction.url, { waitUntil: "load" }).catch(() => {});
+    for (let i = 0; i < 8 && !captured; i++) await page.waitForTimeout(500);
+    const c2 = captured ? new URL(captured) : null;
+    const chain2 = reqLog.filter((r) => r.nav || r.url.startsWith("https://claude.ai")).map((r) => `${r.m} ${r.url.replace("https://", "")}`).join(" -> ");
+    logLines.push(`  [원문 체인 (ii)] ${chain2}`);
+    const e2 = c2?.searchParams.get("error"), s2 = c2?.searchParams.get("state");
+    rec("B-N5b-1ii 첫 흐름 (ii) 이미 종료된 uid 재접근: access_denied+state 기대", e2 === "access_denied" && s2 === "first" ? "PASS" : "FAIL", `terminal=${captured ? safeUrl(captured) : "-"} error=${e2 ?? "-"} state=${s2 ?? "-"} oauth=${trace.filter((t) => t.includes(" oauth/")).map((t) => t.split(" ").pop()).join(">")}`);
+  }
   let sec = first;
   if (!first.code) {
     sec = await authorizeInBrowser(A, { state: "second", reconsent: false });
-    rec("B-N5b-2 같은 브라우저 새 /authorize 1회 → 코드(계약 해석 근거, 검수 판정 대기)", sec.code ? "PASS" : "BLOCKED", `failed=${sec.trace.filter((t) => t.startsWith("FAILED")).join(";")} final=${sec.finalUrl} steps=${sec.steps.join(",") || "(화면 조작 없음)"} error=${sec.error ?? "-"} desc=${sec.errorDescription ?? "-"} oauth=${sec.trace.filter((t) => t.includes(" oauth/")).map((t) => t.split(" ").pop()).join(">")}`);
+    rec("B-N5b-2 같은 브라우저 새 /authorize 1회 → 코드(계약 해석 근거, 검수 판정 대기)", sec.code ? "PASS" : "FAIL", `failed=${sec.trace.filter((t) => t.startsWith("FAILED")).join(";")} final=${sec.finalUrl} steps=${sec.steps.join(",") || "(화면 조작 없음)"} error=${sec.error ?? "-"} desc=${sec.errorDescription ?? "-"} oauth=${sec.trace.filter((t) => t.includes(" oauth/")).map((t) => t.split(" ").pop()).join(">")}`);
   }
   if (!sec.code) {
     blocked(["B-N6 /token", "B-N7 MCP tools/list·tools/call", "B-N8 OAuth refresh", "B-N8b Identity refresh", "B-N9 로그아웃·회수 뒤 거부", "B-F2 refresh 재사용 Family 폐기", "B-F3 회수 경쟁", "B-F4 만료 토큰 거부"], "코드 발급 불가");
@@ -116,12 +155,23 @@ try {
       const lst = await F.mcpCall(at, rpc(1, "tools/list"));
       const tools = lst.json?.result?.tools ?? [];
       ok("B-N7a MCP tools/list(토큰 사용)", lst.status === 200 && tools.length > 0, `status=${lst.status} tools=${tools.map((x) => x.name).slice(0, 6).join(",")} wwwAuth=${String(lst.headers["www-authenticate"] ?? "-").slice(0, 160)} body=${lst.text.slice(0, 120)}`);
-      const pick = tools.find((x) => /list|search|get|read|ping|echo|info/i.test(x.name)) ?? tools[0];
+      const pick = ["harness_route", "harness_procedure", "knowledge_resolve", "harness_check"].map((n) => tools.find((x) => x.name === n)).find(Boolean) ?? tools[0];
       if (pick) {
-        const call = await F.mcpCall(at, rpc(2, "tools/call", { name: pick.name, arguments: {} }));
-        rec("B-N7b MCP tools/call 1건", call.status === 200 && !call.json?.error ? "PASS" : "FAIL", `tool=${pick.name} status=${call.status} rpcError=${call.json?.error?.message?.slice(0, 80) ?? "-"} isError=${call.json?.result?.isError ?? "-"}`);
+        // 도구의 inputSchema에서 필수 인자를 만든다(enum이면 첫 값, 문자열이면 짧은 예시, 숫자·불리언은 기본값). 값은 민감하지 않다.
+        const props = pick.inputSchema?.properties ?? {};
+        const args = {};
+        for (const k of pick.inputSchema?.required ?? []) {
+          const p = props[k] ?? {};
+          args[k] = p.enum?.[0] ?? (p.type === "boolean" ? true : p.type === "number" || p.type === "integer" ? 1 : p.type === "array" ? [] : p.type === "object" ? {} : "harness");
+        }
+        const call = await F.mcpCall(at, rpc(2, "tools/call", { name: pick.name, arguments: args }));
+        const reached = call.status === 200 && !call.json?.error;
+        const isErr = call.json?.result?.isError === true;
+        const errText = isErr ? String(call.json?.result?.content?.[0]?.text ?? "").slice(0, 80) : "-";
+        if (reached && !isErr) rec("B-N7b MCP tools/call 1건(스키마 기반 인자, isError!==true)", "PASS", `tool=${pick.name} args=${Object.keys(args).join(",") || "(없음)"} status=${call.status}`);
+        else rec("B-N7b 호출 경로 도달(유효 인자를 확정하지 못해 결과 정상 여부는 미확인)", reached ? "INFO" : "FAIL", `tool=${pick.name} args=${Object.keys(args).join(",") || "(없음)"} status=${call.status} rpcError=${call.json?.error?.message?.slice(0, 80) ?? "-"} isError=${call.json?.result?.isError ?? "-"} text=${errText}`);
       } else rec("B-N7b MCP tools/call 1건", "BLOCKED", "도구 목록이 비어 있음");
-      if (lst.status !== 200) { try { const { createRuntimeVerifier } = await import(new URL("file://" + (process.env.OMA_SERVER_DIR ?? "/tmp/claude-0/s/029350314650/scratchpad/local-e2e-src/oh-my-ai/server") + "/oauth/runtime-verifier.mjs")); process.env.AWS_ENDPOINT_URL_DYNAMODB = "http://127.0.0.1:18000"; process.env.AWS_REGION = "us-east-1"; process.env.AWS_ACCESS_KEY_ID = "x"; process.env.AWS_SECRET_ACCESS_KEY = "x"; const vf = await createRuntimeVerifier({ OAUTH_TOKEN_TABLE: TABLE, OAUTH_ACCOUNT_STATUS_TABLE: "local-platform-account-status", OAUTH_RESOURCE_ID: F.RESOURCE }); const vd = await vf(at); console.log("DIAG verifyAccess 직접 호출:", JSON.stringify({ ...vd, accountId: vd.accountId ? "<있음>" : undefined, grantId: vd.grantId ? "<있음>" : undefined })); } catch (e) { console.log("DIAG verifyAccess 실패:", String(e).slice(0, 160)); } }
+      if (lst.status !== 200) { try { const { createRuntimeVerifier } = await import(new URL("file://" + SERVER_DIR + "/oauth/runtime-verifier.mjs")); process.env.AWS_ENDPOINT_URL_DYNAMODB = "http://127.0.0.1:18000"; process.env.AWS_REGION = "us-east-1"; process.env.AWS_ACCESS_KEY_ID = "x"; process.env.AWS_SECRET_ACCESS_KEY = "x"; const vf = await createRuntimeVerifier({ OAUTH_TOKEN_TABLE: TABLE, OAUTH_ACCOUNT_STATUS_TABLE: "local-platform-account-status", OAUTH_RESOURCE_ID: F.RESOURCE }); const vd = await vf(at); console.log("DIAG verifyAccess 직접 호출:", JSON.stringify({ ...vd, accountId: vd.accountId ? "<있음>" : undefined, grantId: vd.grantId ? "<있음>" : undefined })); } catch (e) { console.log("DIAG verifyAccess 실패:", String(e).slice(0, 160)); } }
       const badTok = await F.mcpCall("not-a-token", rpc(3, "tools/list"));
       ok("B-F6 잘못된 토큰 MCP 거부", badTok.status === 401, `status=${badTok.status}`);
       const r1 = await refresh(rt);
@@ -229,8 +279,14 @@ try {
   console.log(`FAIL     B-EXC 예외 | ${String(e).split("\n")[0].slice(0, 200)}`);
   rows.push({ id: "B-EXC", status: "FAIL" });
 } finally {
-  console.log(`INFO     B-X claude.ai 외부 접속 | 이름 해석 차단 + route abort. 응답 받은 claude.ai 요청=${claudeResponses}건, 시도한 경로=${claudeSeen.join(",") || "-"}`);
+  rec("B-X claude.ai 외부 접속(응답 받은 요청 수 0이어야 함)", claudeResponses === 0 ? "PASS" : "FAIL", `이름 해석 차단 + route abort. 응답 받은 claude.ai 요청=${claudeResponses}건, 시도한 경로=${claudeSeen.join(",") || "-"}`);
   const c = {}; for (const r of rows) c[r.status] = (c[r.status] ?? 0) + 1;
+  const sum = JSON.stringify(c);
+  logLines.push(sum);
+  try {
+    const head = `# 브라우저 전체 실행 로그 요약 (RPL-547, ${new Date().toISOString()})\n비밀값(토큰·코드·쿠키·동의토큰)은 넣지 않았다. URL의 code·nonce는 가렸다. 재동의 URL 설정: ${RECONSENT_CONFIGURED ? process.env.LOCAL_RECONSENT_URL : "(미설정)"}\n\n`;
+    fs.writeFileSync(path.join(HERE, "RUN-LOG.md"), head + "```\n" + logLines.join("\n") + "\n```\n");
+  } catch (e) { console.log(`INFO     B-LOG RUN-LOG.md 기록 실패: ${String(e).slice(0, 80)}`); }
   console.log(JSON.stringify(c));
   await browser.close();
 }

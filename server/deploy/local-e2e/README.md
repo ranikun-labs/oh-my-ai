@@ -86,6 +86,14 @@ Identity 단독 시험(실제 DynamoDB 엔진): `./gradlew -p platform-core :ide
 
 ## 알려진 한계
 
-- OAuth 동의 이후(동의 → 코드 발급 → 토큰 → MCP 도구 호출 → OAuth refresh → 회수)는 선행 결함으로 실행하지 못한다(`RESULTS-LOCAL.md`).
+- 동의 이후 흐름은 4차에서 `browser-full-e2e.mjs`로 실행했다(`RESULTS-LOCAL.md` 4차). 연결 해제는 consume이 incomplete로 끝나 회수 효력이 없다(`RESULTS-LOCAL.md`).
+- 만료 토큰 시험은 저장된 토큰의 만료 필드를 DynamoDB Local에서 직접 과거로 바꾸는 대체 절차다. 발급 TTL(30분)이 실제로 그 값인지는 증명하지 않는다.
 - 인증 시나리오의 시계 의존 항목(코드 만료, refresh 만료, 쿨다운)은 시간 주입 수단이 없어 만료를 기다려야 한다. 이번에는 돌리지 않았다.
 - 동시성 시험은 8개 동시 요청 1회씩이다(통계적 보장이 아니다).
+
+## 선택 스위치 (로컬 전용, 기본 꺼짐)
+
+- `LOCAL_DISCONNECT=true bash up.sh`: 연결 해제 스위치를 켠다(OAuth `OAUTH_DISCONNECT_ENABLED`, Identity `PLATFORM_IDENTITY_DISCONNECT_ENABLED`). 인증 API 66ee051부터 Dev AI 단독 구성에서도 핸드오프가 열린다(`RESULTS-LOCAL.md`).
+- `LOCAL_RECONSENT_URL=https://devai.ranikunlabs.com/reconsent bash up.sh`: OAuth `OAUTH_RECONSENT_URL`을 설정한다. 로컬로 해석되는 https 주소만 쓴다(외부 주소 금지). 브라우저 시험은 같은 값을 환경변수로 받아 판정을 나눈다.
+- 브라우저 시험은 `OMA_SERVER_DIR=<SRC_DIR>/oh-my-ai/server`가 필수다(기본 경로 없음). 실행 요약은 `RUN-LOG.md`에 남는다(비밀값 제외).
+- compose 프로젝트 이름은 `rpl547-<RUN_DIR 이름>`이다. `down.sh`는 pid 파일의 프로세스 cmdline이 맞을 때만 종료한다.

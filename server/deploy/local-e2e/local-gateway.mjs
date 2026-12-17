@@ -62,6 +62,8 @@ Object.assign(process.env, {
   OAUTH_ORIGIN,
   // 연결 해제 스위치(계약 §10.2.b). 로컬 하네스에서만 켠다(LOCAL_DISCONNECT=true). 기본 꺼짐.
   OAUTH_DISCONNECT_ENABLED: E.LOCAL_DISCONNECT === "true" ? "true" : "false",
+  // 로컬 재동의 URL(선택). 로컬로 해석되는 https URL만 쓴다(예: https://devai.ranikunlabs.com/reconsent). 외부 주소를 넣지 않는다.
+  ...(E.LOCAL_RECONSENT_URL ? { OAUTH_RECONSENT_URL: E.LOCAL_RECONSENT_URL } : {}),
   OAUTH_DISCONNECT_RETURN_URL: `https://${HOSTS.app}/oauth/disconnect`,
   // MCP: OAuth Bearer 모드. 고정 토큰 경로는 쓰지 않는다.
   OAUTH_MCP_AUTH: "on",

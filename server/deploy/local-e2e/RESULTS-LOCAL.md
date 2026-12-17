@@ -1,7 +1,7 @@
 # LOCAL E2E 결과 (RPL-547)
 
 - 범위: 로컬 통합 E2E만. 실제 SES·IAM·API Gateway·SnapStart·배포 도메인·실제 외부 OAuth 클라이언트는 **DEV E2E**이며 이 표에 PASS로 넣지 않는다.
-- 조합한 SHA(`lock.env`): platform-services 인증 API `6b861c43` + Lambda 실행부 `914c76c1`의 로컬 merge `e08e7da1`(충돌 없음, push 안 함) / oh-my-ai 서버 `035af491`(#501 `8fa3a009` 위) / FE `82030d17`.
+- 당시 lock 값(1차 실행 시점, 현재 lock.env와 다름): platform-services 인증 API `6b861c43` + Lambda 실행부 `914c76c1`의 로컬 merge `e08e7da1`(충돌 없음, push 안 함) / oh-my-ai 서버 `035af491`(#501 `8fa3a009` 위) / FE `82030d17`.
 - 실행 환경: 이 컨테이너(Docker 29.9.3, Java 21.0.13, Node 22.23.5). 실행일 2026-12-17. 모든 PASS는 실제 프로세스에 실제 HTTP·브라우저 요청을 보낸 관측이다. 모의·가짜 응답 없음.
 - 증거 규칙: 토큰·쿠키 값·코드·비밀번호는 기록하지 않았다.
 
@@ -128,7 +128,7 @@ CORS 없음(현재 코드·인프라 그대로, `CORS=0`): B3a(브라우저 fetc
 
 # 2차 결과 (새 HEAD)
 
-- 조합한 SHA: platform-services 인증 API `e1a30ca09fb8d6a05ff101a634bc0488037cc4a6` + Lambda 실행부 `914c76c1`의 로컬 merge `356722f993165e20c8836097dfee3862caa69240`(`integ/RPL-446-local-auth2`, 충돌 없음, push 안 함) / FE `24702174847fb8c74334255832cc5e3267627995` / oh-my-ai 서버 `035af491`(1차와 같음). `lock.env`가 이 값이다.
+- 당시 lock 값(2차 실행 시점, 현재 lock.env와 다름): platform-services 인증 API `e1a30ca09fb8d6a05ff101a634bc0488037cc4a6` + Lambda 실행부 `914c76c1`의 로컬 merge `356722f993165e20c8836097dfee3862caa69240`(`integ/RPL-446-local-auth2`, 충돌 없음, push 안 함) / FE `24702174847fb8c74334255832cc5e3267627995` / oh-my-ai 서버 `035af491`(1차와 같음). `lock.env`가 이 값이다.
 - 게이트웨이는 `CORS=0`(CORS 가정 끔)로 띄웠다. 로컬 게이트웨이는 CORS 헤더를 덧붙이지 않는다.
 - 1차 결과(위)는 그대로 둔다. 1차와 2차 사이에 인증 API가 바뀐 사항: CORS를 Identity가 직접 응답, 인증 코드 시도 상한·쿨다운 추가.
 
@@ -302,3 +302,38 @@ DEV E2E로 남는 것: 실제 SES, IAM, API Gateway(CORS 포함), SnapStart, 배
 B-D1/B-D2 BLOCKED 이유(재현 근거): OAuth 연결 해제 시작(`GET /disconnect/start`)은 303 Location 조각(#)으로 interactionUid·bindingHash를 정상 반환했다. 그 다음 Identity 해제 핸드오프 발급(`POST /api/v1/auth/dev-ai/disconnect/handoff`, Dev AI JWT)이 빈 본문 404였다. 이 컨트롤러는 IdentityHttpConfiguration에 속하고, 이 설정은 `platform.identity.auth.enabled=true`(Redis·JPA 제품 스택)일 때만 마운트되는데, 그 값은 Dev AI 동의 경로와 함께 켤 수 없다(O1, 기동 거부). 스위치 PLATFORM_IDENTITY_DISCONNECT_ENABLED=true는 켜졌지만 경로가 마운트되지 않는다. 즉 Dev AI 단독 구성에서는 연결 해제 핸드오프를 발급할 방법이 없다(통합 결함 후보 D-13: Dev AI 구성에 해제 핸드오프 경로 부재). 핸드오프 레코드를 직접 DynamoDB에 써서 우회하면 발명한 토큰이 되므로 하지 않았다. 따라서 연결 해제 뒤 MCP 거부·refresh 거부, 연결 해제 대 refresh 경쟁은 이번 구성에서 검증하지 못했다.
 
 외부 접속 차단: Chromium에 `MAP claude.ai ~NOTFOUND`(이름 해석 실패)와 route abort를 둘 다 적용했다. 로그: 응답을 받은 claude.ai 요청 0건, 시도한 경로는 /api/mcp/auth_callback 하나(이름 해석 실패). 실제 claude.ai의 settings/connectors 이동은 외부 서비스 동작이므로 관측 대상이 아니다.
+
+
+### 4차 검수 반영 + D-13 수정 HEAD (같은 하네스, 인증 API 66ee051)
+
+고정: platform-services 인증 API `66ee051f1a4ca1181753f0f73bac5a772b8411ec`(D-13 수정, 동의 CORS 정렬) + #107 `914c76c` 병합(로컬 `integ/RPL-446-local-auth7` = `bccbc708`, push 안 함). OAuth `f3cb5ed`, FE `81c434e`는 그대로.
+실행: LOCAL_RECONSENT_URL=https://devai.ranikunlabs.com/reconsent(로컬 FE 호스트, 외부 아님), LOCAL_DISCONNECT=true(OAuth OAUTH_DISCONNECT_ENABLED, Identity PLATFORM_IDENTITY_DISCONNECT_ENABLED). 요약 로그 원문은 `RUN-LOG.md`(비밀값 제외). 최종 1회: PASS 24, FAIL 3, INFO 1. 이 HEAD에서도 동의 구간(G4, G2)은 회귀 없이 200이다. 기동은 PLATFORM_ENVIRONMENT=dev, SHIM_PROFILE_ONLY=local 우회 유지.
+
+M1 실행 결과: 재동의 URL이 설정된 상태에서 첫 흐름(로그인 직후 같은 uid 재개)의 종착은 재동의 URL이 아니라 `https://claude.ai/api/mcp/auth_callback?error=access_denied&error_description=...&state=first&iss=https%3A%2F%2Foauth.devai.ranikunlabs.com`이었다(브라우저 요청 URL 체인의 해석값). 재동의 URL 303은 나오지 않았고 access_denied+state가 나왔다. 계약 RC-2(b) 경로로 판정한다(B-N5b-1i PASS, 재동의 URL 설정 구성). 재동의 URL 미설정 구성의 이전 관측(같은 access_denied+state)은 INFO.
+(ii) 이미 종료된 uid에 같은 브라우저로 다시 접근: access_denied+state가 아니라 OAuth가 403을 냈다(B-N5b-1ii FAIL). 계약 판단 필요: 종료된 interaction 재접근이 403이어도 되는지. 본문은 브라우저 수준이라 기록하지 못했다.
+이전 "settings/connectors" 서술은 철회한다. 하네스가 마지막 요청을 읽은 오류였고 서버 응답이 아니다.
+
+연결 해제 (D-13 수정 뒤 처음으로 끝까지 진행)
+| 단계 | 실제 상태 |
+|---|---|
+| OAuth GET /disconnect/start | 303 (Location 조각에 interactionUid, bindingHash) |
+| Identity POST /api/v1/auth/dev-ai/disconnect/handoff (Dev AI JWT) | 200 (nonce 발급, D-13 해소) |
+| OAuth POST /disconnect/consume | 200, 본문 status=`incomplete` |
+| 해제 뒤 MCP (먼저 발급된 access token) | 200 (거부되지 않음) |
+| 해제 뒤 OAuth refresh | 200 (거부되지 않음) |
+
+B-D1 FAIL(관측): 연결 해제 consume이 200이지만 status가 incomplete이고 토큰이 회수되지 않는다. OAuth 코드 주석(disconnect.mjs L7)이 "현재 운영 주입에는 열거 경로가 없어 completed가 나오지 않는다(P3 차단)"고 적고 있어 알려진 제품 쪽 차단 상태와 일치하나, 하네스 기대("해제 뒤 MCP·refresh 거부")는 충족되지 않았다. 통합 결함 후보 D-14: 연결 해제가 completed로 끝나지 않아 회수가 효력이 없다.
+B-D2 FAIL이지만 판정 불가에 가깝다: 해제가 회수 효력이 없으므로(위) 경쟁 결과를 평가할 수 없다. 또한 하네스가 동시 refresh 뒤 이미 회전된 옛 refresh token을 다시 써서 재사용 탐지로 Family를 폐기시킨 부작용이 섞여 있다(동시 refresh로 받은 토큰 MCP=401, refresh=400은 그 때문). 해제가 completed가 되는 구성에서 이 시나리오를 다시 설계해야 한다.
+
+바뀐 판정(이번 반영)
+| ID | 이전 | 이후 |
+|---|---|---|
+| B-N5b-1 | PASS (재동의 URL 미설정, 근거 불명) | B-N5b-1i PASS (재동의 URL 설정 구성), B-N5b-1ii FAIL (관측: 403) |
+| B-N5b-2 | 코드 없으면 BLOCKED | 코드 없으면 FAIL (이번 실행 PASS) |
+| B-N7b | 인자 없는 호출(isError=true였음) PASS | harness_route, 스키마 기반 필수 인자(request), isError!==true까지 판정, PASS |
+| B-N2 | 화면 단계만 | login, consent/token, consent/confirm 세 API 200을 판정식에 포함, PASS |
+| B-X | INFO | 응답 받은 claude.ai 요청 0이어야 PASS, PASS |
+| B-D1 | BLOCKED (D-13) | FAIL (consume incomplete, 토큰 유지) |
+| B-D2 | BLOCKED (D-13) | FAIL (판정 불가에 가까움, 위 설명) |
+
+기타 수정: consent-attempt.mjs 폐기 표기, down.sh는 pid cmdline 확인 후 종료, compose 프로젝트 이름은 rpl547-<RUN_DIR 이름>, lock.env 주석 정정, 1차·2차 머리말을 "당시 lock 값"으로 정정, OMA_SERVER_DIR 필수, README에 스위치와 만료 대체 절차의 한계(발급 TTL 30분은 증명하지 않음) 추가.
