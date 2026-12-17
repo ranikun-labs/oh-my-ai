@@ -282,9 +282,14 @@ const rpl366Requirements = [
   ["dev-main-flow codex/external requests carry writer id and full HEAD", flow, "Codex and external review requests also include the Writer id and the full fixed HEAD SHA"],
   ["dev-main-flow codex reviewer id source (runner binding, no bind)", flow, "passes the same value as `reviewBinding.reviewerId` in the runner request and as `--reviewer-id` to `record`"],
   ["dev-main-flow external uses external-reviewer label, not reviewer-id", flow, "Pass `--external-reviewer <label>` instead; `--reviewer-id` is rejected"],
+  ["dev-main-flow record stores codex receipt without runner binding (gate rejects)", flow, "`record` stores a Codex receipt even without `--codex-runner-result`"],
+  ["dev-main-flow codex nonce check evidence is agentBindingProblem", flow, "The nonce format is checked by `agentBindingProblem`"],
   ["template PR placeholder owner/repo#number (bind needle)", reviewTemplate, "`owner/repo#번호`"],
-  ["template PR example in R1 and Delta", reviewTemplate, "- PR: {PR} (형식 `owner/repo#번호`, 예: `ranikun-labs/oh-my-ai#512`)"],
 ];
+// RPL-401 M-3: PR 형식 예시는 R1 과 Delta 두 블록 모두에 있어야 한다(includes 1회로는 한 블록만 있어도 통과하므로 출현 횟수로 확인).
+const prExampleLine = "- PR: {PR} (형식 `owner/repo#번호`, 예: `ranikun-labs/oh-my-ai#512`)";
+const prExampleCount = reviewTemplate.split(prExampleLine).length - 1;
+assert.ok(prExampleCount >= 2, `RPL-401 template PR example must appear in both R1 and Delta blocks (found ${prExampleCount})`);
 // RPL-401 후속: 실재하지 않는 모호한 경로 문구(괄호 안 "Codex review path")가 다시 들어오지 않게 막는다.
 assert.ok(!flow.includes("Each follows its own existing path"), "vague Codex/external path wording must not return");
 for (const [name, text, needle] of rpl366Requirements) {
