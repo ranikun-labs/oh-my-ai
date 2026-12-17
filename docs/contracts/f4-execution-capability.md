@@ -199,8 +199,10 @@ ledger is that missing history.
 - Storage: `scripts/lib/failure-ledger.mjs` writes one file per worktree under the
   user-local state root (`resolveUserLocalStateLocation`). Writes run under
   `withPhysicalStateLock`. The events are logically append-only: nothing is
-  edited or deleted. `clear` appends an audit event instead of removing rows.
-  The physical file is rewritten atomically under the lock.
+  edited or deleted. The physical file is rewritten atomically under the lock.
+  Read compatibility: a `clear` event written by an older build is still read and
+  validated, and it still resets its scope's window. New `clear` calls are not
+  allowed (see below), so the ledger never gains a new `clear` event.
 - Entry fields: `scope` (task or Jira key), `source` (`writer` | `review` | `ci`),
   `invariant_key`, `class`, `strategy` (one line), optional `head_sha`, and a
   timestamp. Prompts, command output, and secrets are not stored. Unknown fields
@@ -234,13 +236,25 @@ ledger is that missing history.
 - `clear` is rejected for every caller (`clear_owner_recovery_required`). A `by`
   string is not authorization, and no trusted approval path exists yet.
 - Owner manual recovery (AI must not run these steps):
-  1. Owner stops the Writer and any runs for the affected scope.
-  2. Owner moves the ledger file (`diagnostics/failure-ledger.json` under the
-     worktree namespace of the user-local state root) to a private archive.
-     The archive is kept, not deleted, so the history can be audited.
-  3. Owner records the reason in the Jira ticket. Then the next Writer starts
-     from an empty ledger, with a new Owner-approved strategy in the brief.
-  Moving the file also clears a CHECKPOINT. Use it only with Owner approval.
+  - Impact scope: one ledger file holds every scope of one worktree
+    (`diagnostics/failure-ledger.json` under the worktree namespace of the
+    user-local state root). Moving that file affects all scopes in the worktree,
+    not only the scope being recovered.
+  - Whole-file move: allowed only when the Owner has checked every active STOP
+    and CHECKPOINT in that file, and has stopped every run that depends on them.
+    Then:
+    1. Owner stops the Writer and related runs for all affected scopes.
+    2. Owner moves the file to a private archive. The archive is kept, not
+       deleted, so the history can be audited.
+    3. Owner records the reason in the Jira ticket. The next Writer starts from
+       an empty ledger, with a new Owner-approved strategy in the brief.
+    A whole-file move also clears a CHECKPOINT in that file.
+  - Single-scope recovery: a whole-file move is not allowed for it, because it
+    would also release other scopes' active STOP or CHECKPOINT. No tool supports
+    this path. Any such edit is a separate Owner-approved manual change that keeps
+    every other scope's events byte-for-byte. Until then, the other scopes'
+    active history must stay in place.
+  - Neither path is run by an AI. Use only with explicit Owner approval.
 - Cap (`scope_entry_limit`, 200 events per scope): when the cap is reached, the
   ledger refuses new records and exits 1 with a CRITICAL message. Existing
   events are kept. Nothing is deleted automatically. Recovery is the Owner manual
