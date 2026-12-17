@@ -106,26 +106,11 @@ export function compareEffective({ requested, effective } = {}) {
 }
 
 /**
- * RPL-482: research dispatch needs an explicit model policy that declares roles.research.
- * Missing policy or missing roles.research is BLOCKED. The allowed-tuple check itself is
- * left to checkModelPolicy (same role lookup as writer/reviewer), so no second engine exists.
- */
-function researchPolicyBlock(options) {
-  const policy = options?.modelPolicy;
-  if (!record(policy)) {
-    return result("BLOCKED", "CAPABILITY_BLOCKED", ["research dispatch requires options.modelPolicy (fail-closed)"]);
-  }
-  const roles = policy.roles;
-  if (!record(roles) || !Object.prototype.hasOwnProperty.call(roles, "research") || !record(roles.research)) {
-    return result("BLOCKED", "CAPABILITY_BLOCKED", ["model policy has no roles.research (fail-closed)"]);
-  }
-  return null;
-}
-
-/**
  * capability must be obtained at dispatch time from a trusted adapter.
  * A static capability-registry declaration is not a runtime setting proof.
- * options (optional): { modelPolicy, requireModelPolicy, runtimeModelCapabilities }.
+ * options (optional): { modelPolicy, modelPolicyEnv, requireModelPolicy, runtimeModelCapabilities }.
+ * Model-policy loading reuses checkModelPolicy only (no separate loader). It applies to writer and
+ * reviewer. coordinator and research are blocked before the policy gate, so the policy never grants them dispatch.
  * With no options the behavior is unchanged from RPL-116.
  */
 export function preflightDispatch(manifest, capability, options = {}) {
@@ -134,13 +119,10 @@ export function preflightDispatch(manifest, capability, options = {}) {
   if (manifest.authorization.status !== "approved") {
     return result("BLOCKED", "APPROVAL_BLOCKED", ["explicit scope approval absent"]);
   }
-  if (manifest.role === "coordinator") {
-    return result("BLOCKED", "CAPABILITY_BLOCKED", ["coordinator dispatch target/authority contract not approved"]);
-  }
-  if (manifest.role === "research") {
-    // RPL-482: research opens only through the model policy gate below (fail-closed).
-    const blocked = researchPolicyBlock(options);
-    if (blocked) return blocked;
+  // coordinator and research have no approved Role Target/Authority contract (docs/contracts/agent-manifest-guard.md).
+  // A model-policy pass grants model permission only, never dispatch authority, so both stay blocked here.
+  if (manifest.role === "coordinator" || manifest.role === "research") {
+    return result("BLOCKED", "CAPABILITY_BLOCKED", [manifest.role + " dispatch target/authority contract not approved"]);
   }
   if (!record(capability) || capability.runtime_id !== manifest.runtime.id || !present(capability.verification_ref)) {
     return result("BLOCKED", "CAPABILITY_BLOCKED", ["runtime-specific capability evidence missing or mismatched"]);
