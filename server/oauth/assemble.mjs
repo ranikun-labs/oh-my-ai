@@ -21,7 +21,7 @@ import { judgeAccount } from "./account-policy.mjs";
 import { createDisconnectService, createFamilyRevoke } from "./disconnect.mjs";
 import { createDisconnectConsume, createDisconnectStart } from "./disconnect-flow.mjs";
 import { createBacklinkEnumerator } from "./backlink-proof.mjs";
-import { createLoginBridgeConsumer, createLoginInteractionHandler, LOGIN_CALLBACK_PATH, LOGIN_NONCE_PARAM } from "./identity-bridge.mjs";
+import { createDisconnectHandoffConsumer, createLoginBridgeConsumer, createLoginInteractionHandler, LOGIN_CALLBACK_PATH, LOGIN_NONCE_PARAM } from "./identity-bridge.mjs";
 import { createConsentHandler } from "./consent-flow.mjs";
 import { createHandoffStep2 } from "./handoff-step2.mjs";
 import { createLoginStart, identityLoginTarget, LOGIN_INTERACTION_PREFIX } from "./login-start.mjs";
@@ -158,6 +158,17 @@ export function loginDepsFromEnv(env, { client, commands, now = () => Math.floor
     },
     loginStep2: createHandoffStep2({ client, commands, stateTable: tokenTable, consentTable, interactionKey: (uid) => `${LOGIN_INTERACTION_PREFIX}${uid}`, familyComplete, clock: now }),
   };
+}
+
+/**
+ * 해제 소비(/disconnect/consume) 핸드오프 의존성을 env로 만든다(RPL-447). 핸드오프 테이블 env(OAUTH_HANDOFF_TABLE)가 없거나 클라이언트가 없으면 빈 객체다(해제 소비는 503).
+ * 로그인 의존성과 같은 테이블·같은 시계를 쓴다. 새 env 이름을 만들지 않는다.
+ * @returns {object} disconnectHandoff (없으면 {})
+ */
+export function disconnectDepsFromEnv(env, { client, commands, now = () => Math.floor(Date.now() / 1000) }) {
+  const handoffTable = nonEmpty(env ?? {}, OAUTH_OPTIONAL_ENV_NAMES.handoffTable);
+  if (!client || !commands || handoffTable === null) return {};
+  return { disconnectHandoff: createDisconnectHandoffConsumer({ client, commands, tableName: handoffTable, now }) };
 }
 
 function unavailableHandler() {
