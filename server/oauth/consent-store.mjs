@@ -24,7 +24,7 @@
 //   - dynamo-adapter에서는 TTL 정리 여유로 쓴다. 판정에는 쓰지 않는다.
 //   - 이 파일에서는 해제 마커를 시계 오차만큼 뒤로 미는 데 쓴다(판정 경계에 영향). 값을 바꾸면 판정 경계도 바뀐다.
 //   같은 값을 가져오는 이유는 같은 '시계 오차' 개념이기 때문이다. dynamo-adapter 파일은 고치지 않는다.
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { DEFAULT_CLOCK_SKEW_SECONDS, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
 // R6: 클라이언트 에폭. 그 클라이언트의 동의 기록·해제가 바뀔 때마다 1씩 늘린다. 키는 클라이언트 단위다(계정 식별자를 넣지 않는다).
@@ -70,12 +70,10 @@ function resolveChangeStamp(values) {
 export function withChangedAt(update, atMs, transactionId) {
   const names = { ...update.ExpressionAttributeNames, "#chg": CHANGED_AT_ATTR };
   const values = { ...update.ExpressionAttributeValues, ":chg": atMs };
-  let expr = `${update.UpdateExpression}, #chg = :chg`;
-  if (typeof transactionId === "string" && transactionId !== "") {
-    expr += ", #cby = :cby";
-    names["#cby"] = "changedBy";
-    values[":cby"] = transactionId;
-  }
+  // 주인(changedBy)은 항상 덮어쓴다. 주인이 없는 쓰기(빈 문자열)가 앞선 흐름의 주인을 물려받으면 자기 쓰기 예외가 잘못 붙는다.
+  const expr = `${update.UpdateExpression}, #chg = :chg, #cby = :cby`;
+  names["#cby"] = "changedBy";
+  values[":cby"] = typeof transactionId === "string" && transactionId !== "" ? transactionId : "";
   return { ...update, UpdateExpression: expr, ExpressionAttributeNames: names, ExpressionAttributeValues: values };
 }
 
@@ -262,6 +260,16 @@ export function consentKey(accountId, clientId) {
 // 인가 트랜잭션 키(D6). 트랜잭션 식별자는 서버가 만든 interaction cid다. oidc-provider가 최초 /authorize에서 만들고
 // 로그인·재개에서 그대로 운반한다(불변). 요청 파라미터 해시는 쓰지 않는다(다른 계정·같은 파라미터의 요청을 구분하지 못한다).
 const TX_ID_PATTERN = /^[A-Za-z0-9_-]{10,128}$/;
+/**
+ * 재인증 뒤 재개용 새 인가 트랜잭션의 식별자(RPL-447 R5-m1 (ii)). 옛 트랜잭션의 cid에서 결정적으로 만든다.
+ * 로그인 시작의 상호작용 uid와 재개된 동의 단계의 uid는 다르다(oidc가 재개 때 새 상호작용을 쓴다). cid만 둘 사이에서 같다.
+ * step2가 옛 트랜잭션을 닫으면서 이 식별자로 새 트랜잭션을 연다. 재개 요청은 이 식별자로만 동의 단계를 진행한다.
+ */
+export function continuationTxId(cid) {
+  if (typeof cid !== "string" || cid === "") throw new Error("재개 트랜잭션 식별자 입력이 없다");
+  return `cont-${createHash("sha256").update(cid).digest("hex")}`;
+}
+
 export function authTxKey(transactionId) {
   if (typeof transactionId !== "string" || !TX_ID_PATTERN.test(transactionId)) throw new Error("인가 트랜잭션 식별자가 올바르지 않다");
   return `AuthTx#${transactionId}`;
@@ -615,6 +623,13 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
         closedAt: isNumber(item.closedAt) ? item.closedAt : undefined,
         issuedAt: isNumber(item.issuedAt) ? item.issuedAt : undefined,
         bound,
+        // 재개 트랜잭션(R5-m1 (ii))의 결합 정보. 옛 트랜잭션에는 없다.
+        parentCid: typeof item.parentCid === "string" ? item.parentCid : undefined,
+        loginUid: typeof item.loginUid === "string" ? item.loginUid : undefined,
+        accountId: typeof item.accountId === "string" ? item.accountId : undefined,
+        clientId: typeof item.clientId === "string" ? item.clientId : undefined,
+        resource: typeof item.resource === "string" ? item.resource : undefined,
+        scope: typeof item.scope === "string" ? item.scope : undefined,
       };
     },
 
@@ -623,7 +638,7 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
      * 인가 시작 시점에는 계정을 모르므로, 계정이 확정되는 첫 판정에서 고정한다. 조건: 열려 있고 만료 전이고 아직 고정 전.
      * @returns {Promise<{pinned: boolean}>}
      */
-    async pinAuthorizationBinding({ transactionId, accountId, clientId, consentRef, consentedAt, version, epochAtStart }) {
+    async pinAuthorizationBinding({ transactionId, accountId, clientId, consentRef, consentedAt, version, epochAtStart, selfTxId = transactionId }) {
       if (typeof consentRef !== "string" || consentRef === "") throw new Error("고정할 동의 식별값이 없다");
       if (!isNumber(consentedAt)) throw new Error("고정할 동의 시각이 숫자여야 한다");
       // 쓰기 직전 시계를 다시 읽는다(R6-M02). 읽을 수 없으면 고정하지 않는다(fail-closed).
@@ -647,7 +662,7 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
         await client.send(new commands.TransactWriteCommand({
           TransactItems: [
             { ConditionCheck: { TableName: tableName, Key: { pk: clientEpochKey(clientId) }, ConditionExpression: epochCond, ExpressionAttributeNames: { "#ep": "epoch" }, ExpressionAttributeValues: { ":ea": epochAtStart } } },
-            { ConditionCheck: { TableName: tableName, Key: { pk: consentKey(accountId, clientId) }, ConditionExpression: `${CONSENT_IDENTITY_CONDITION} AND (attribute_not_exists(#chg) OR #chg < :st OR #cby = :tx)`, ExpressionAttributeNames: { ...CONSENT_IDENTITY_NAMES, "#chg": CHANGED_AT_ATTR, "#cby": "changedBy" }, ExpressionAttributeValues: { ":cr": consentRef, ":ca": consentedAt, ":vt": version, ":st": startedAt, ":tx": transactionId } } },
+            { ConditionCheck: { TableName: tableName, Key: { pk: consentKey(accountId, clientId) }, ConditionExpression: `${CONSENT_IDENTITY_CONDITION} AND (attribute_not_exists(#chg) OR #chg < :st OR #cby = :tx)`, ExpressionAttributeNames: { ...CONSENT_IDENTITY_NAMES, "#chg": CHANGED_AT_ATTR, "#cby": "changedBy" }, ExpressionAttributeValues: { ":cr": consentRef, ":ca": consentedAt, ":vt": version, ":st": startedAt, ":tx": selfTxId } } },
             { Update: {
               TableName: tableName,
               Key: { pk: authTxKey(transactionId) },

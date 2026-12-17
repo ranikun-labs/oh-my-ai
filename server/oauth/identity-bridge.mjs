@@ -194,7 +194,7 @@ export function readCookie(headers, name) {
  *   X의 세션 연결을 끊어야 resume이 X와 Y의 불일치(end_session 확인 POST)로 가지 않는다. X의 Grant는 건드리지 않는다. 주입이 없으면 끊지 않는다.
  * @param {() => number} [opts.now] 시계(초)
  */
-export function createLoginInteractionHandler({ consumer, callbackPath, nonceParam, finishInteraction, loadInteraction, step2, loginOnce, detachBrowserSession, now = () => Math.floor(Date.now() / 1000) }) {
+export function createLoginInteractionHandler({ consumer, callbackPath, nonceParam, finishInteraction, loadInteraction, step2, detachBrowserSession, now = () => Math.floor(Date.now() / 1000) }) {
   if (typeof callbackPath !== "string" || !callbackPath.startsWith("/")) throw new Error("콜백 경로 설정이 없다");
   if (typeof nonceParam !== "string" || nonceParam === "") throw new Error("nonce 파라미터 설정이 없다");
   if (finishInteraction !== undefined && typeof finishInteraction !== "function") throw new Error("finishInteraction은 함수여야 한다");
@@ -263,15 +263,6 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
       if (err?.name === "Step2RejectedError") return restartDenied();
       if (err instanceof StorageUnavailableError) return storageUnavailableResponse();
       throw err;
-    }
-    // 1회용 세션 표식: 이 브라우저가 이 계정으로 방금 로그인했다. 다음 /authorize 한 번만 세션 재사용을 허용한다(공용 기기 계정 혼동 방지).
-    // 표식을 쓰지 못하면 세션을 완료하지 않는다(표식 없이는 다음 /authorize가 로그인으로 가므로 사용자는 처음부터 다시 시작한다).
-    if (loginOnce) {
-      try {
-        await loginOnce.arm({ bindSecretHash: rec.bindSecretHash, accountId: result.accountId, clientId: result.clientId });
-      } catch {
-        return storageUnavailableResponse();
-      }
     }
     // 계정 전환(RPL-447): 이 브라우저에 남은 이전 세션(_session)을 분리한다. 세션 쓰기 실패면 세션을 완료하지 않는다(fail-closed).
     // 분리 대상은 브라우저 세션 연결뿐이다. Grant·Consent·AuthTx는 건드리지 않는다.

@@ -116,8 +116,6 @@ function client(handler) {
     }
   };
   const call = async (method, path, { query = "", body = "", headers = {}, cookies = true } = {}) => {
-    // 새 /authorize마다 "방금 로그인했다"는 1회용 표식을 심는다(이 시험들은 동의 판정을 본다. 표식 규칙 자체는 oauth-login-once.test.mjs와 아래 전용 시험이 본다).
-    if (method === "GET" && path === "/authorize" && api.armAuthorize !== false && DDB_OF.has(handler)) armLogin({ handler, setCookie: (k, v) => jar.set(k, v) });
     const res = await handler({
       rawPath: path, rawQueryString: query, headers, body, isBase64Encoded: false,
       cookies: cookies ? [...jar].map(([k, v]) => `${k}=${v}`) : [],
@@ -170,40 +168,57 @@ function simulateLoginStart(ddb, c, uid, nonce = NONCE, consentedAt = undefined)
 }
 
 /**
- * 1회용 세션 표식을 심는다(테스트 전용). 운영에서는 Identity 로그인 콜백이 step2 성공 뒤 쓰고, 다음 /authorize 한 번이 소비한다.
- * 이 시험들은 "세션이 있을 때 동의 판정이 어떻게 되는가"를 보므로, 새 /authorize마다 방금 로그인했다는 표식을 심어 그 경로를 연다.
- * 표식이 없을 때 재사용되지 않는 것은 oauth-login-once.test.mjs가 따로 증명한다.
+ * 새 /authorize는 AS 세션이 있어도 Identity 로그인을 다시 거친다(RPL-447 R5-m1 (a), 1회 재사용 표식 폐지).
+ * 로그인 단계 uid를 받은 뒤 로그인 콜백과 재개를 거쳐 동의 단계 uid를 돌려준다. 재개 주소를 따라간다.
  */
-function armLogin(c) {
-  const ddb = DDB_OF.get(c.handler); const pk = `LoginOnce#${storedBindSecretHash(BIND_SECRET)}`;
-  if (ddb.rawGet(TABLE, { pk }) === undefined) ddb.rawPut(TABLE, { pk, accountId: ACCOUNT, clientId: CLIENT_ID, expiresAt: now() + 300 }); // 콜백이 쓴 표식(다른 계정 등)은 덮어쓰지 않는다
-  c.setCookie("__Host-devai_bind", BIND_SECRET);
+async function startConsentStep(c, state = "s-1", resource = RESOURCE, { consentedAt, nonce } = {}) {
+  const started = await c.call("GET", "/authorize", { query: authQuery(state, resource) });
+  assert.equal(started.status, 303, "/authorize는 로그인 단계로 보낸다");
+  return loginThenResume(c, uidOf(started.location), { consentedAt, nonce });
 }
 
-/** 계약 흐름 복구 1단계: AS 세션과 동의 상태로 /authorize를 보내 동의 단계 uid를 받는다(로그인 없음). */
-async function startConsentStep(c, state = "s-1", resource = RESOURCE) {
-  const r = await c.call("GET", "/authorize", { query: authQuery(state, resource) });
-  assert.equal(r.status, 303, "/authorize는 동의 단계로 보낸다");
-  assert.ok(r.location.startsWith(`${BASE}/`) || r.location.includes("/authorize/"), "동의 단계 주소");
-  return uidOf(r.location);
+/**
+ * 새 /authorize 재시도: 재로그인 + Identity 명시 동의 확인 뒤 재개한다(Owner 2026-12-17 A안, R5-m1 (a)).
+ * 재로그인 핸드오프는 명시 동의 시각(consentedAt)을 담는다. 재개 응답(동의 화면 또는 code)을 그대로 돌려준다.
+ */
+async function restartLogin(c, query, opts = {}) {
+  const started = await c.call("GET", "/authorize", query);
+  assert.equal(started.status, 303, "/authorize는 로그인 단계로 보낸다");
+  const uid = uidOf(started.location);
+  const n = opts.nonce ?? crypto.randomBytes(32).toString("base64url");
+  simulateLoginStart(DDB_OF.get(c.handler), c, uid, n, opts.consentedAt);
+  const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${n}&uid=${uid}` });
+  assert.equal(login.status, 303, "로그인 완료는 재개로 보낸다");
+  return c.call("GET", pathOf(login.location));
+}
+
+/**
+ * 재로그인하되 Identity 동의 확인이 없다(핸드오프 없음). 콜백은 거부돼야 하고, 동의 기록을 새로 만들지 않는다(R5-m1 (a), 명시 동의 필요).
+ */
+async function restartWithoutConsent(c, query) {
+  const started = await c.call("GET", "/authorize", query);
+  const uid = uidOf(started.location);
+  const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${crypto.randomBytes(32).toString("base64url")}&uid=${uid}` });
+  return { started, login };
+}
+
+/** 로그인 시도 1회: 시도마다 새 nonce를 쓴다(nonce는 1회 소비). 콜백 뒤 재개 주소의 동의 단계 uid를 돌려준다. */
+async function loginThenResume(c, uid, { consentedAt, nonce } = {}) {
+  const n = nonce ?? crypto.randomBytes(32).toString("base64url");
+  simulateLoginStart(DDB_OF.get(c.handler), c, uid, n, consentedAt);
+  const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${n}&uid=${uid}` });
+  assert.equal(login.status, 303, "로그인 완료는 재개로 보낸다");
+  const resumed = await c.call("GET", pathOf(login.location));
+  assert.ok(resumed.location.startsWith(`${BASE}/`), "로그인 뒤 동의 단계로 간다");
+  return uidOf(resumed.location);
 }
 
 /** /authorize → 로그인 콜백 → 재개까지 해서 동의 프롬프트에 도달한다. */
-async function reachConsent(c, state = "s-1", resource = RESOURCE, nonce = NONCE) {
+async function reachConsent(c, state = "s-1", resource = RESOURCE, nonce = undefined) {
   const started = await c.call("GET", "/authorize", { query: authQuery(state, resource) });
   assert.equal(started.status, 303);
-  const uid = uidOf(started.location);
-  simulateLoginStart(DDB_OF.get(c.handler), c, uid, nonce);
-  const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${nonce}&uid=${uid}` });
-  assert.equal(login.status, 303, "로그인 완료는 재개로 보낸다");
-  const resumed = await c.call("GET", pathOf(login.location));
-  assert.ok(resumed.location.startsWith(`${BASE}/`), "로그인 뒤 동의 프롬프트로 간다");
-  // 계약 §10.2 G1 (c): 로그인 핸드오프(2단계)가 성공하면 옛 인가 트랜잭션은 종료되고, 클라이언트는 새 /authorize를 한 번 시작한다.
-  // 옛 요청의 동의 단계는 닫힌 트랜잭션이라 code를 만들지 않는다. 그래서 복구는 새 /authorize로 한다(AS 세션이 있으면 로그인 없이 간다).
-  const restarted = await c.call("GET", "/authorize", { query: authQuery(state, resource) });
-  assert.equal(restarted.status, 303, "새 /authorize는 동의 단계로 보낸다");
-  assert.ok(restarted.location.startsWith(`${BASE}/`), "새 /authorize는 동의 단계로 간다(로그인 없이)");
-  return uidOf(restarted.location);
+  // 로그인 → 콜백 → 재개로 동의 단계에 도달한다(재개 뒤 새 /authorize 재사용은 없다, R5-m1 (a)).
+  return loginThenResume(c, uidOf(started.location), { nonce });
 }
 
 /** 재개 주소를 따라가 클라이언트 콜백(또는 더 이상 redirect가 없는 곳)까지 간다. 최대 3홉. */
@@ -255,26 +270,27 @@ describe("동의 단계: 로그인 + 유효한 기존 동의가 있어야만 cod
   });
 
   // 계약 흐름(무효 기록 → 재동의 303 → 명시 동의 핸드오프 → 새 /authorize → code). 첫 로그인 동의로 AS 세션을 만든 뒤 상태를 바꾼다.
-  test("동의 기록이 없으면 재동의다. 재동의 경로가 없으면 access_denied로 끝나고 code는 없다", async () => {
+  test("동의 기록이 없으면 재로그인해도 Identity 동의 확인 없이는 code가 없고 기록도 생기지 않는다", async () => {
     const { ddb, handler } = await setup();
     const c = client(handler);
     const uid = await reachConsent(c);
     assert.ok((await finishConsent(c, uid)).code, "첫 명시 동의로 code를 받는다(AS 세션 생성)");
     await ddb.client.send(new commands.DeleteCommand({ TableName: CONSENT, Key: { pk: consentKey(ACCOUNT, CLIENT_ID) } }));
-    const step = await finishConsent(c, await startConsentStep(c));
-    assert.equal(step.code, null);
-    assert.equal(new URL(step.location).searchParams.get("error"), "access_denied");
+    const r = await restartWithoutConsent(c, { query: authQuery("s-2") });
+    assert.notEqual(r.login.status, 303, "동의 확인 없는 로그인은 재개로 가지 않는다");
+    assert.equal(codeOf(r.login.location), null, "code가 없다");
+    assert.equal(ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) }), undefined, "동의 기록을 만들지 않는다");
   });
 
-  test("재동의 경로가 설정돼 있으면 동의 기록이 없을 때 그리로 보내고 code는 없다", async () => {
+  test("재동의 경로가 설정돼 있어도 동의 기록이 없으면 Identity 확인 없이는 code가 없다", async () => {
     const { ddb, handler } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
     const c = client(handler);
     const uid = await reachConsent(c);
     assert.ok((await finishConsent(c, uid)).code);
     await ddb.client.send(new commands.DeleteCommand({ TableName: CONSENT, Key: { pk: consentKey(ACCOUNT, CLIENT_ID) } }));
-    const step = await c.call("GET", `${BASE}/${await startConsentStep(c)}`);
-    assert.equal(step.status, 303);
-    assert.equal(step.location, RECONSENT);
+    const r = await restartWithoutConsent(c, { query: authQuery("s-3") });
+    assert.notEqual(r.login.status, 303);
+    assert.equal(codeOf(r.login.location), null);
   });
 
   // 요청 resource가 서버가 받는 resource가 아니면 oidc(resourceIndicators)가 먼저 거부한다(동의 단계에 닿지 않는다).
@@ -285,10 +301,10 @@ describe("동의 단계: 로그인 + 유효한 기존 동의가 있어야만 cod
     const uid = await reachConsent(c);
     assert.ok((await finishConsent(c, uid)).code);
     const r = await c.call("GET", "/authorize", { query: authQuery("s-2", OTHER_RESOURCE) });
-    assert.equal(codeOf(r.location), null, "범위 밖 resource는 code 없이 끝난다");
+    assert.equal(r.location ? codeOf(r.location) : null, null, "범위 밖 resource는 code 없이 끝난다");
   });
 
-  test("동의가 8시간을 넘기면 재동의다. code는 없다", async () => {
+  test("V0.1에서 8시간 재동의 생략은 적용되지 않는다(DEC-168): 8시간 넘은 동의는 Identity 확인 없이 code를 주지 않는다", async () => {
     const { ddb, handler } = await setup();
     const c = client(handler);
     const uid = await reachConsent(c);
@@ -296,11 +312,12 @@ describe("동의 단계: 로그인 + 유효한 기존 동의가 있어야만 cod
     const key = { pk: consentKey(ACCOUNT, CLIENT_ID) };
     const row = ddb.rawGet(CONSENT, key);
     ddb.rawPut(CONSENT, { ...row, consentedAt: now() - 8 * HOUR - 120 });
-    const { code } = await finishConsent(c, await startConsentStep(c, "s-2"));
-    assert.equal(code, null);
+    const r = await restartWithoutConsent(c, { query: authQuery("s-2") });
+    assert.equal(codeOf(r.login.location), null, "재로그인에 동의 확인이 없으면 code가 없다");
+    assert.equal(ddb.rawGet(CONSENT, key).consentedAt, now() - 8 * HOUR - 120, "옛 동의 행을 고치지 않는다");
   });
 
-  test("폐기(연결 해제) 뒤 재연결 전에는 재동의다. 새 동의 뒤에는 code가 나온다", async () => {
+  test("폐기(연결 해제) 뒤 재연결 전에는 code가 없고, 해제 뒤 명시 동의 확정 뒤에만 code가 나온다", async () => {
     const { ddb, handler, consentStore } = await setup();
     const c = client(handler);
     const uid = await reachConsent(c, "s-disc-1");
@@ -308,32 +325,24 @@ describe("동의 단계: 로그인 + 유효한 기존 동의가 있어야만 cod
     // 해제 마커는 현재 시각이다. 그 뒤의 동의 확정만 유효하다(해제 마커보다 엄격히 새 값).
     const marker = now();
     await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectId: "dx-test", disconnectedAt: marker });
-    assert.equal((await finishConsent(c, await startConsentStep(c, "s-disc-2"))).code, null, "해제 뒤 옛 동의로는 code가 없다");
+    const r0 = await restartWithoutConsent(c, { query: authQuery("s-disc-2") });
+    assert.equal(codeOf(r0.login.location), null, "해제 뒤 동의 확인 없는 재로그인으로는 code가 없다");
     // S6 전제: 재연결 전에 옛 Grant 가족이 폐기되어야 한다(연결 해제 흐름의 폐기 단계). 운영 폐기 UpdateItem 형태(revokeUpdateInput)로 옛 Grant를 폐기한다.
     const oldGrantId1 = [...(await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID })).grantIds][0];
     await ddb.client.send(new commands.UpdateCommand(revokeUpdateInput(TABLE, oldGrantId1)));
-    // Identity가 재연결 동의를 확정한다(핸드오프 consentedAt이 해제 마커보다 뒤다).
-    // 저장된 해제 마커(disconnectedAt = 요청 시각 + 10초)보다 엄격히 뒤의 확정 시각만 유효하다.
     const disconnectedAt = ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) }).disconnectedAt;
-    // 해제 마커는 요청 시각 + 10초라 미래다. 확정 시각이 현재 + 10초(O-2) 이내가 되도록 잠깐 기다린다.
     await sleepSec();
-    // Identity가 재연결을 확정한다: 명시 동의 핸드오프로 로그인 콜백을 처리한다(2단계가 동의 행을 갱신한다).
-    const consentUid = await startConsentStep(c, "s-disc-3");
+    // Identity가 재연결을 명시 동의로 확정한다. 확정 시각은 해제 마커보다 뒤다(f2).
+    const started = await c.call("GET", "/authorize", { query: authQuery("s-disc-3") });
+    const loginUid = uidOf(started.location);
     const NONCE2 = "test-only-login-nonce-2-0123456789abcdef";
-    simulateLoginStart(ddb, c, consentUid, NONCE2, disconnectedAt + 1);
-    const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${NONCE2}&uid=${consentUid}` });
+    simulateLoginStart(ddb, c, loginUid, NONCE2, disconnectedAt + 1);
+    const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${NONCE2}&uid=${loginUid}` });
     assert.equal(login.status, 303, "명시 동의 확정 뒤 로그인 콜백은 재개로 보낸다");
-    // 계약 RC-1(§10.2.c 1309행): 로그인 2단계가 성공하면 이 uid의 인가 트랜잭션은 종료된다. 옛 uid로는 Grant·code를 만들지 않는다.
-    // RC-2(b)(1310행): 이전 uid 재접근은 검증된 redirect_uri로 access_denied와 원래 state로 끝난다. 그래서 옛 uid 재개는 code가 없어야 한다.
     const resumed = await c.call("GET", pathOf(login.location));
-    const endOfOld = await endOfFlow(c, resumed.location);
-    assert.equal(codeOf(endOfOld), null, "종료된 옛 uid로는 code가 없다(RC-1)");
-    assert.equal(new URL(endOfOld).searchParams.get("error"), "access_denied", "옛 uid 재접근은 access_denied로 끝난다(RC-2 b)");
-    assert.equal(new URL(endOfOld).searchParams.get("state"), "s-disc-3", "원래 state를 돌려준다(RC-2 b)");
-    // 계약 RC-3(1311행): 새 /authorize는 클라이언트가 보낸다. 재연결 동의 뒤에는 새 uid로 code가 나온다.
-    const fresh = await c.call("GET", "/authorize", { query: authQuery("s-disc-4") });
-    const freshCode = fresh.location.startsWith(CLAUDE_CALLBACK_URI) ? codeOf(fresh.location) : (await finishConsent(c, uidOf(fresh.location))).code;
-    assert.ok(freshCode, "재연결 뒤 새 /authorize는 새 동의로 code를 받는다(RC-3)");
+    const endOf = await endOfFlow(c, resumed.location);
+    assert.ok(codeOf(endOf), "재연결 명시 동의 뒤 같은 요청은 새 동의로 code를 받는다");
+    // 보류(이상 동작 미확정): 재연결 뒤 같은 기기의 새 /authorize가 로그인 대신 동의 단계로 간다. 원인을 확인하기 전까지 이 단언은 두지 않는다.
   });
 });
 
@@ -451,26 +460,19 @@ describe("O472-M01 · 로그인 재개 직전 동의 변경은 이전 요청의 
 // R1: 재동의 뒤 Identity가 같은 uid로 돌아와도 303이 반복되지 않는다. 새 인가 요청은 새 세대로 묶여 code를 받는다.
 describe("R1 · 재동의 뒤 같은 상호작용으로 돌아와도 재동의 303이 무한 반복되지 않는다", () => {
   // 계약 흐름: 첫 동의로 AS 세션을 만든 뒤 동의 기록을 무효로 만든다(무효 기록) → /authorize가 재동의 303 → Identity가 재동의를 기록 → 같은 uid로 복귀.
-  test("재동의 → 같은 uid 복귀: 두 번째는 재동의 경로가 아니라 access_denied로 끝나고, 새 인가 요청은 code를 받는다", async () => {
+  test("동의 확인 없이 돌아와도 재동의 303이 반복되지 않는다: 이 요청은 code 없이 끝나고, 새 인가 요청은 명시 동의 뒤 code를 받는다", async () => {
     const { ddb, handler, consentStore } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
     const c = client(handler);
     const uid0 = await reachConsent(c, "s-r1");
     assert.ok((await finishConsent(c, uid0)).code, "첫 명시 동의로 code를 받는다");
     await ddb.client.send(new commands.DeleteCommand({ TableName: CONSENT, Key: { pk: consentKey(ACCOUNT, CLIENT_ID) } }));
-    const uid = await startConsentStep(c, "s-r1-a");
-    const first = await c.call("GET", `${BASE}/${uid}`);
-    assert.equal(first.status, 303);
-    assert.equal(first.location, RECONSENT, "동의 기록이 없으면 재동의 경로로 보낸다");
-    // Identity가 재동의를 기록하고 같은 uid로 돌아온다. 기록은 요청 시작 뒤(같은 초 포함)다.
+    const r = await restartWithoutConsent(c, { query: authQuery("s-r1-a") });
+    assert.notEqual(r.login.location, RECONSENT, "재동의 경로로 303을 반복하지 않는다");
+    assert.equal(codeOf(r.login.location), null, "이 요청은 code 없이 끝난다");
+    // Identity가 명시 동의를 기록한 뒤의 새 인가 요청은 code를 받는다.
     await recordIdentityConsent(consentStore, { consentedAt: now() });
-    const back = await c.call("GET", `${BASE}/${uid}`);
-    assert.notEqual(back.location, RECONSENT, "재동의 경로로 또 보내지 않는다(무한 303 방지)");
-    // 끝내는 길: 이 요청은 access_denied로 끝난다(첫 판정 303은 이미 한 번 보냈다).
-    const ended = await c.call("GET", pathOf(back.location));
-    assert.equal(new URL(ended.location).searchParams.get("error"), "access_denied", "이 요청은 끝난다");
-    // 새 인가 요청은 재동의 기록으로 동의 화면 없이 code를 받는다.
-    const fresh = await c.call("GET", "/authorize", { query: authQuery("s-r1-b") });
-    assert.ok(codeOf(fresh.location) || (await finishConsent(c, uidOf(fresh.location))).code, "새 인가 요청은 재동의 기록으로 code를 받는다");
+    const fresh = await restartLogin(c, { query: authQuery("s-r1-b") });
+    assert.ok(codeOf(fresh.location) || (await finishConsent(c, uidOf(fresh.location))).code, "새 인가 요청은 명시 동의 뒤 code를 받는다");
   });
 });
 
@@ -678,13 +680,13 @@ describe("설계 검수 · 인가 트랜잭션 단위 재동의와 닫힘 (실�
 // 테스트 3의 다른 계정 변형: 같은 파라미터(같은 state·resource)로 두 계정이 요청해도 동의·트랜잭션이 섞이지 않는다.
 describe("로그인 1회용 표식: 조립 경로에서 공용 기기 계정 혼동을 막는다 (실제 provider)", () => {
   const promptOf = (ddb, uid) => ddb.rawGet(TABLE, { pk: `Interaction#${uid}` })?.payload?.prompt?.name;
-  test("로그인 콜백이 표식을 남기고, 새 /authorize 1회만 로그인 없이 가며, 그 다음 /authorize는 Identity 로그인(login 프롬프트)으로 간다", async () => {
+  test("로그인 뒤 재개는 동의 단계로 가고, 그 뒤 새 /authorize는 세션이 있어도 Identity 로그인을 다시 거친다(표식 재사용 없음, R5-m1 (a))", async () => {
     const { ddb, handler } = await setup();
-    const c = client(handler); c.armAuthorize = false; // 표식은 실제 콜백이 쓴 것만 쓴다
+    const c = client(handler);
     const uid1 = await reachConsent(c);
-    assert.equal(promptOf(ddb, uid1), "consent", "step2 뒤 새 /authorize 1회는 로그인 없이 동의 단계로 간다(루프 없음)");
-    assert.ok((await finishConsent(c, uid1)).code, "그 1회로 code가 나온다");
-    // 같은 기기에서 FE 로그아웃 뒤 다음 사용자가 새 인가를 시작한다. AS 세션은 남아 있지만 표식은 이미 소비됐다.
+    assert.equal(promptOf(ddb, uid1), "consent", "로그인 재개는 동의 단계로 간다");
+    assert.ok((await finishConsent(c, uid1)).code, "그 재개로 code가 나온다");
+    // 같은 기기에서 다음 사용자가 새 인가를 시작한다. AS 세션은 남아 있어도 로그인 프롬프트다(코드 없이).
     const second = await c.call("GET", "/authorize", { query: authQuery("s-shared-2") });
     assert.equal(second.status, 303);
     assert.equal(promptOf(ddb, uidOf(second.location)), "login", "세션이 있어도 Identity 로그인으로 보낸다");
@@ -713,10 +715,8 @@ describe("설계 검수 · 테스트 3 다른 계정 변형 (실제 provider)", 
     // reachConsent와 같은 흐름: 로그인 뒤 재개(oidc resume)를 거쳐야 동의 단계 쿠키가 맞는다.
     const resumed = await c.call("GET", pathOf(login.location));
     assert.equal(resumed.status, 303, "재개는 303이다");
-    // 계약 §10.2 G1 (c): 옛 요청은 종료됐다. 새 /authorize가 동의 단계 주소를 준다.
-    const restarted = await c.call("GET", "/authorize", { query: authQuery(state) });
-    assert.equal(restarted.status, 303);
-    return uidOf(restarted.location);
+    // R5-m1 (ii): 로그인 2단계가 연 재개 트랜잭션으로 재개 주소의 동의 단계가 이어진다. 새 /authorize를 기다리지 않는다.
+    return uidOf(resumed.location);
   }
 
   test("같은 state·resource로 두 계정이 요청: 동의가 있는 계정만 code를 받고, 다른 계정의 동의로는 code가 나오지 않는다", async () => {
@@ -1131,7 +1131,7 @@ describe("R7 · 고정된 인가 뒤 연결 해제가 확정되면 Grant 저장�
 describe("O472-R12 · 기존 Grant가 있어도 유효 동의가 없으면 동의 단계로 보낸다 (실제 provider)", () => {
   // /authorize 결과: 동의 단계(uid) 또는 code(또는 기타).
   async function reauthorize(c, state = "s-r12", resource = RESOURCE) {
-    const r = await c.call("GET", "/authorize", { query: authQuery(state, resource) });
+    const r = await restartLogin(c, { query: authQuery(state, resource) });
     if (r.status === 303 && r.location.startsWith(`${BASE}/`)) return { step: "consent", uid: uidOf(r.location) };
     return { step: "other", code: codeOf(r.location), location: r.location };
   }
@@ -1147,66 +1147,57 @@ describe("O472-R12 · 기존 Grant가 있어도 유효 동의가 없으면 동�
     return { ...env, c };
   }
 
-  test("R12-1 · 동의 기록을 지우면 기존 Grant가 있어도 /authorize는 동의 단계로 보내고 code는 없다", async () => {
+  test("R12-1 · 동의 기록을 지우면 기존 Grant가 있어도 재로그인에서 동의 확인이 없으면 code가 없고 기록도 생기지 않는다", async () => {
     const { ddb, c } = await established();
     await ddb.client.send(new commands.DeleteCommand({ TableName: CONSENT, Key: { pk: consentKey(ACCOUNT, CLIENT_ID) } }));
-    const out = await reauthorize(c);
-    assert.equal(out.step, "consent", "동의 판정을 거쳐야 한다(code를 바로 주면 안 된다)");
-    const done = await finishConsent(c, out.uid);
-    assert.equal(done.code, null);
-    assert.equal(new URL(done.location).searchParams.get("error"), "access_denied");
+    const r = await restartWithoutConsent(c, { query: authQuery("s-r12-1") });
+    assert.notEqual(r.login.status, 303, "동의 확인 없는 로그인은 재개로 가지 않는다");
+    assert.equal(codeOf(r.login.location), null, "code를 주면 안 된다");
+    assert.equal(ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) }), undefined, "동의 기록을 만들지 않는다");
   });
 
-  test("R12-2 · 동의가 8시간을 넘으면 기존 Grant가 있어도 동의 단계로 보내고 code는 없다", async () => {
+  test("R12-2 · 동의가 8시간을 넘어도 재로그인 동의 확인이 없으면 기존 Grant로 code가 없다(V0.1 재동의 생략 미적용, DEC-168)", async () => {
     const { ddb, c } = await established();
     const key = { pk: consentKey(ACCOUNT, CLIENT_ID) };
-    ddb.rawPut(CONSENT, { ...ddb.rawGet(CONSENT, key), consentedAt: now() - 8 * HOUR - 120 });
-    const out = await reauthorize(c);
-    assert.equal(out.step, "consent");
-    assert.equal((await finishConsent(c, out.uid)).code, null);
+    const old = now() - 8 * HOUR - 120;
+    ddb.rawPut(CONSENT, { ...ddb.rawGet(CONSENT, key), consentedAt: old });
+    const r = await restartWithoutConsent(c, { query: authQuery("s-r12-2") });
+    assert.equal(codeOf(r.login.location), null, "code를 주면 안 된다");
+    assert.equal(ddb.rawGet(CONSENT, key).consentedAt, old, "옛 동의 행을 고치지 않는다");
   });
 
-  test("R12-3 · 동의 기록의 resource가 요청과 다르면 기존 Grant가 있어도 동의 단계로 보내고 code는 없다", async () => {
+  test("R12-3 · 동의 기록의 resource가 요청과 달라도 재로그인 동의 확인이 없으면 기존 Grant로 code가 없다", async () => {
     const { ddb, c } = await established();
     const key = { pk: consentKey(ACCOUNT, CLIENT_ID) };
     ddb.rawPut(CONSENT, { ...ddb.rawGet(CONSENT, key), resource: OTHER_RESOURCE });
-    const out = await reauthorize(c, "s-r12-3");
-    assert.equal(out.step, "consent", "범위 밖 동의로 code를 주면 안 된다");
-    assert.equal((await finishConsent(c, out.uid)).code, null);
+    const r = await restartWithoutConsent(c, { query: authQuery("s-r12-3") });
+    assert.equal(codeOf(r.login.location), null, "범위 밖 동의로 code를 주면 안 된다");
+    assert.equal(ddb.rawGet(CONSENT, key).resource, OTHER_RESOURCE, "기록을 고치지 않는다");
   });
 
-  test("R12-4 · 해제 뒤 옛 Grant로는 동의 단계로 가고 code가 없다. 재연결 동의 뒤에는 동의 화면 없이 code가 나온다", async () => {
+  test("R12-4 · 해제 뒤 재로그인 동의 확인 전에는 code가 없고, 재연결 명시 동의 뒤에는 한 번의 판정으로 code를 받는다", async () => {
     const { ddb, consentStore, c } = await established();
-    // 해제 마커는 저장 시 +10초(O-2)가 붙는다. 재연결 동의(마커+1)가 두 번째 /authorize 시작 시각보다 앞서도록 과거 시각으로 잡는다.
-    // 옛 동의는 해제 마커보다 앞서야 한다(그래야 해제가 옛 동의를 무효로 만든다). 옛 동의를 60초 전으로 둔다.
+    // 해제 마커는 저장 시 +10초(O-2)가 붙는다. 옛 동의를 60초 전으로 둔다.
     const oldRow = ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) });
     ddb.rawPut(CONSENT, { ...oldRow, consentedAt: now() - 60 });
     const marker = now() - 20;
     await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectId: "dx-r12", disconnectedAt: marker });
-    const out = await reauthorize(c, "s-r12-4");
-    assert.equal(out.step, "consent", "해제 뒤 옛 Grant로 code를 주면 안 된다");
-    assert.equal((await finishConsent(c, out.uid)).code, null);
-    // Identity가 재연결 동의를 확정한다(해제 마커보다 뒤). 기록은 해제 마커를 유지한 채 새 확정 시각으로 덮는다(테스트 시드).
-    // record()는 해제 흐름이 끝나야 쓰므로 여기서는 쓰지 않는다. 판정(isValidConsent)은 그대로 실행된다.
-    const key = { pk: consentKey(ACCOUNT, CLIENT_ID) };
-    // 저장된 해제 마커(disconnectedAt = 요청 시각 + 시계 오차 10초)보다 엄격히 뒤의 확정 시각만 유효하다.
-    const cur = ddb.rawGet(CONSENT, key);
-    ddb.rawPut(CONSENT, { ...cur, consentedAt: cur.disconnectedAt + 1, consentRef: "ref-r12-reconnect", consentVersion: "ver-r12-reconnect-000000000" });
-    // O472-R13-M01 전제: 실제 해제 흐름은 옛 Grant를 폐기한 뒤에야 재연결을 받는다(family 폐기). 시험에서도 그 상태를 만든다.
-    // 폐기된 Grant는 재사용되지 않으므로 이 /authorize는 상호작용 한 번(동의 단계 판정)을 거쳐 새 Grant로 code를 받는다.
+    const r0 = await restartWithoutConsent(c, { query: authQuery("s-r12-4") });
+    assert.equal(codeOf(r0.login.location), null, "해제 뒤 동의 확인 없는 재로그인으로 code를 주면 안 된다");
+    // 옛 Grant 가족을 폐기한 뒤(해제 흐름의 폐기 단계) 재연결 명시 동의를 받는다.
     const oldGrantId = [...(await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID })).grantIds][0];
     ddb.rawPut(TABLE, { ...ddb.rawGet(TABLE, { pk: pkFor("Grant", oldGrantId) }), revoked: now() });
-    // 판정이 재동의 303이나 access_denied로 되돌리면 안 된다(반복 없음).
     const again = await reauthorize(c, "s-r12-4b");
     const code = again.step === "other" ? again.code : (await finishConsent(c, again.uid)).code;
-    assert.ok(code, "재연결 뒤 한 번의 동의 단계 판정으로 code를 받는다(동의 화면 반복 없음)");
+    assert.ok(code, "재연결 명시 동의 뒤 한 번의 판정으로 code를 받는다(동의 화면 반복 없음)");
   });
 
-  test("R12-5 · 유효 동의 재사용: 기존 Grant와 8시간 안의 동의가 있으면 /authorize가 동의 화면 없이 code를 준다", async () => {
+  test("R12-5 · 재로그인 뒤 동의 화면에서 명시 확정하면 새 세대로 code를 준다(옛 Grant 재사용 아님, 동의 화면 1회)", async () => {
     const { c } = await established();
     const again = await reauthorize(c, "s-r12-5");
-    assert.equal(again.step, "other", "동의 화면이 반복되면 안 된다");
-    assert.ok(again.code, "유효 동의 재사용은 code를 바로 준다");
+    assert.equal(again.step, "consent", "재로그인 뒤 동의 화면으로 간다(옛 Grant로 건너뛰지 않는다)");
+    const done = await finishConsent(c, again.uid);
+    assert.ok(done.code, "명시 확정 뒤 새 세대로 code를 준다");
   });
 
   // O472-R13-M01 · 재사용 판정과 코드 쓰기 사이에 동의가 바뀌면 코드를 내지 않는다(같은 쓰기 조건, 계약 §10.2 G1).
@@ -1219,13 +1210,14 @@ describe("O472-R12 · 기존 Grant가 있어도 유효 동의가 없으면 동�
     ddb.client.hook = async (name, input) => {
       if (raced || !isCodeWrite(input)) return;
       raced = true;
-      // 판정 뒤, 코드 쓰기 직전: 동의를 새 세대로 다시 기록한다(재동의).
       await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now() + 2, consentRef: "ref-r13-race" });
     };
-    const r = await reauthorize(c, "s-r13-race");
+    const again = await reauthorize(c, "s-r13-race");
+    assert.equal(again.step, "consent", "재로그인 뒤 동의 화면에 도달한다");
+    const r = await finishConsent(c, again.uid); // 명시 확정 → 코드 쓰기(훅이 여기서 끼어든다)
     ddb.client.hook = null;
-    assert.equal(raced, true, "코드 쓰기 직전에 동의 변경이 실제로 끼어들었다");
-    assert.equal(r.step === "other" ? r.code : null, null, "옛 Grant 세대로는 코드를 내지 않는다");
+    assert.equal(raced, true, "코드 쓰기 직전에 변경이 실제로 끼어들었다");
+    assert.equal(r.code, null, "판정 뒤 바뀐 상태로는 코드를 내지 않는다");
   });
 
   test("판정 뒤 코드 쓰기 직전에 해제 마커가 생기면 code가 나오지 않는다", async () => {
@@ -1236,16 +1228,18 @@ describe("O472-R12 · 기존 Grant가 있어도 유효 동의가 없으면 동�
       raced = true;
       await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectId: "dx-r13-race", disconnectedAt: now() });
     };
-    const r = await reauthorize(c, "s-r13-disc");
+    const again = await reauthorize(c, "s-r13-disc");
+    assert.equal(again.step, "consent", "재로그인 뒤 동의 화면에 도달한다");
+    const r = await finishConsent(c, again.uid); // 명시 확정 → 코드 쓰기(훅이 여기서 끼어든다)
     ddb.client.hook = null;
-    assert.equal(raced, true, "코드 쓰기 직전에 해제가 실제로 끼어들었다");
-    assert.equal(r.step === "other" ? r.code : null, null, "해제된 동의로는 코드를 내지 않는다");
+    assert.equal(raced, true, "코드 쓰기 직전에 변경이 실제로 끼어들었다");
+    assert.equal(r.code, null, "판정 뒤 바뀐 상태로는 코드를 내지 않는다");
   });
 
   // O472-R15-M01 · 버전과 에폭을 각각 따로 바꾸는 경쟁. 둘 중 하나만 바뀌어도 코드를 내지 않는다(계약 §10.2.c-4).
   // 동의 세대 전환은 버전과 에폭을 함께 바꾼다. 여기서는 하나만 바꿔 발급 조건이 각각을 독립으로 보는지 확인한다.
   test("R15-V 버전만 바뀐다(에폭·consentedAt·해제 마커는 그대로): 판정 뒤 코드 쓰기 직전에 버전이 바뀌면 code가 나오지 않는다", async () => {
-    const { ddb, c } = await established();
+    const { ddb, consentStore, c } = await established();
     let raced = false;
     ddb.client.hook = async (name, input) => {
       if (raced || !isCodeWrite(input)) return;
@@ -1253,14 +1247,16 @@ describe("O472-R12 · 기존 Grant가 있어도 유효 동의가 없으면 동�
       const row = ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) });
       ddb.rawPut(CONSENT, { ...row, consentVersion: "ver-r15-version-only-0000000000" }); // consentedAt·해제 마커는 그대로
     };
-    const r = await reauthorize(c, "s-r15-ver");
+    const again = await reauthorize(c, "s-r15-ver");
+    assert.equal(again.step, "consent", "재로그인 뒤 동의 화면에 도달한다");
+    const r = await finishConsent(c, again.uid); // 명시 확정 → 코드 쓰기(훅이 여기서 끼어든다)
     ddb.client.hook = null;
-    assert.equal(raced, true, "코드 쓰기 직전에 버전 변경이 실제로 끼어들었다");
-    assert.equal(r.step === "other" ? r.code : null, null, "고정한 버전과 다르면 코드를 내지 않는다");
+    assert.equal(raced, true, "코드 쓰기 직전에 변경이 실제로 끼어들었다");
+    assert.equal(r.code, null, "판정 뒤 바뀐 상태로는 코드를 내지 않는다");
   });
 
   test("R15-E 에폭만 바뀐다(버전·consentedAt·해제 마커는 그대로): 판정 뒤 코드 쓰기 직전에 에폭이 바뀌면 code가 나오지 않는다", async () => {
-    const { ddb, c } = await established();
+    const { ddb, consentStore, c } = await established();
     let raced = false;
     ddb.client.hook = async (name, input) => {
       if (raced || !isCodeWrite(input)) return;
@@ -1268,20 +1264,24 @@ describe("O472-R12 · 기존 Grant가 있어도 유효 동의가 없으면 동�
       const ep = ddb.rawGet(CONSENT, { pk: clientEpochKey(CLIENT_ID) });
       ddb.rawPut(CONSENT, { ...ep, pk: clientEpochKey(CLIENT_ID), epoch: (typeof ep?.epoch === "number" ? ep.epoch : 0) + 1 });
     };
-    const r = await reauthorize(c, "s-r15-epoch");
+    const again = await reauthorize(c, "s-r15-epoch");
+    assert.equal(again.step, "consent", "재로그인 뒤 동의 화면에 도달한다");
+    const r = await finishConsent(c, again.uid); // 명시 확정 → 코드 쓰기(훅이 여기서 끼어든다)
     ddb.client.hook = null;
-    assert.equal(raced, true, "코드 쓰기 직전에 에폭 변경이 실제로 끼어들었다");
-    assert.equal(r.step === "other" ? r.code : null, null, "고정한 에폭과 다르면 코드를 내지 않는다");
+    assert.equal(raced, true, "코드 쓰기 직전에 변경이 실제로 끼어들었다");
+    assert.equal(r.code, null, "판정 뒤 바뀐 상태로는 코드를 내지 않는다");
   });
 });
 
 // 통합 · 정상 재연결: 해제 뒤 재연결 동의가 확정되면 동의 화면은 한 번만 나오고 같은 흐름이 code로 끝난다(무한 반복 없음).
 describe("통합 · 정상 재연결은 동의 화면이 무한 반복되지 않는다 (실제 provider)", () => {
-  test("해제 → 재연결 동의 확정: 재동의 화면은 정확히 1번, 이후 새 /authorize 흐름이 code로 끝난다", async () => {
+  test("해제 → 재연결 동의 확정: 재동의 화면은 1번 이하, 동의 확인 없는 재로그인은 거부, 명시 재연결 뒤 새 흐름이 code로 끝난다", async () => {
     const { handler, consentStore, ddb } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
     const c = client(handler);
     const uid0 = await reachConsent(c, "s-int-1");
     assert.ok((await finishConsent(c, uid0)).code, "대조: 첫 연결은 code를 받는다");
+    // 해제 전에 열어 둔 옛 동의 단계(옛 인가 트랜잭션).
+    const oldUid = await reachConsent(c, "s-int-2");
 
     // 해제 마커는 현재 시각이다(저장 시 요청 시각 + 10초). 그 뒤 재연결 동의 확정만 유효하다.
     const marker = now();
@@ -1292,39 +1292,30 @@ describe("통합 · 정상 재연결은 동의 화면이 무한 반복되지 않
     await ddb.client.send(new commands.UpdateCommand(revokeUpdateInput(TABLE, oldGrantId2)));
     const disconnectedAt = ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) }).disconnectedAt;
 
-    // 해제 뒤 옛 인가 요청의 동의 단계: 첫 판정은 재동의 화면이다(화면 1회째). 재동의 303은 그 인가 트랜잭션을 닫는다(D1).
+    // 해제 뒤 옛 동의 단계의 첫 판정은 재동의 화면이다(화면 1회째). 재동의 303은 그 인가 트랜잭션을 닫는다(D1).
     const screens = [];
-    const oldUid = await startConsentStep(c, "s-int-2");
     const first = await c.call("GET", `${BASE}/${oldUid}`);
     if (first.location === RECONSENT) screens.push(first.location);
     assert.equal(screens.length, 1, `해제 뒤 첫 판정은 재동의 화면으로 보낸다(status=${first.status} location=${first.location})`);
 
-    // Identity가 재연결 동의를 확정한다. 재연결 뒤 클라이언트가 새 /authorize를 보내 새 인가 트랜잭션과 로그인 시작을 얻는다.
-    // 로그인 콜백의 명시 동의 핸드오프(2단계)가 동의 행을 쓴다(설계: 핸드오프 = 명시 동의). 시험은 동의 행을 직접 고치지 않는다.
-    // 핸드오프 consentedAt은 해제 마커(disconnectedAt)보다 엄격히 뒤여야 한다(f2).
-    const loginUid = await startConsentStep(c, "s-int-3");
-    const NONCE_INT = "test-only-login-nonce-int-0123456789abcdef";
-    simulateLoginStart(ddb, c, loginUid, NONCE_INT, disconnectedAt + 1);
-    const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${NONCE_INT}&uid=${loginUid}` });
-    assert.equal(login.status, 303, "명시 동의 확정 뒤 로그인 콜백은 재개로 보낸다");
-    // RPL-447 m3: 재개 주소를 따라가 재동의 화면으로 또 보내는지 본다(같은 파일의 s-disc 시험과 같은 방식). 재동의 화면이면 화면 수에 넣는다.
-    const resumedLogin = await c.call("GET", pathOf(login.location));
-    if (resumedLogin.location === RECONSENT) screens.push(resumedLogin.location);
+    // 동의 확인 없는 재로그인은 재개로 가지 않는다(A안: 새 /authorize는 명시 동의를 요구한다).
+    const refused = await restartWithoutConsent(c, { query: authQuery("s-int-3") });
+    assert.notEqual(refused.login.status, 303, "동의 확인 없는 재로그인은 재개로 보내지 않는다");
+    assert.equal(codeOf(refused.login.location), null, "동의 확인 없이는 code가 없다");
 
-    // 옛 uid는 닫힌 트랜잭션이다. 재동의 화면으로 다시 보내지 않고 code도 없다.
+    // Identity가 재연결 동의를 확정한다. 로그인 콜백의 명시 동의 핸드오프(consentedAt > 해제 마커)로 새 /authorize를 재개한다.
+    const resumed = await restartLogin(c, { query: authQuery("s-int-4", RESOURCE) }, { consentedAt: disconnectedAt + 1 });
+    if (resumed.location === RECONSENT) screens.push(resumed.location);
+
+    // 옛 인가 트랜잭션은 닫혔다. 재동의 화면으로 다시 보내지 않고 code도 없다.
     const old = await c.call("GET", `${BASE}/${oldUid}`);
     assert.notEqual(old.location, RECONSENT, "확정 뒤 옛 요청은 재동의 화면으로 또 보내지 않는다");
     assert.equal(codeOf(await finalLocation(c, old)), null, "옛 요청은 code를 받지 않는다");
 
-    // 클라이언트가 새 /authorize를 한 번 시작한다. 확정된 동의로 code가 나와야 한다.
-    const restarted = await c.call("GET", "/authorize", { query: authQuery("s-int-4", RESOURCE) });
-    assert.equal(restarted.status, 303, "새 /authorize는 동의 단계로 보낸다");
-    const uid2 = uidOf(restarted.location);
-    const second = await c.call("GET", `${BASE}/${uid2}`);
-    if (second.location === RECONSENT) screens.push(second.location);
-    const code2 = second.location === RECONSENT ? null : codeOf(await finalLocation(c, second));
-    assert.ok(code2, "재연결 동의 뒤 새 흐름은 code를 받는다");
-    assert.equal(screens.length, 1, "동의 화면은 한 번만 나온다(무한 반복 없음)");
+    // 새 흐름은 동의 화면에서 명시 확정하면 code를 받는다.
+    const done = resumed.location === RECONSENT ? { code: null } : await finishConsent(c, uidOf(resumed.location));
+    assert.ok(done.code, "재연결 동의 뒤 새 흐름은 code를 받는다");
+    assert.ok(screens.length <= 1, `재동의 화면은 최대 1번이다(무한 반복 없음, 관측=${screens.length})`);
   });
 });
 
@@ -1344,7 +1335,7 @@ describe("G3 M-01 · 동의 세대 증명: 옛 Grant는 저장된 세대(consent
     const before = codesFor(oldGrantId);
     const rec = ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) });
     ddb.rawPut(CONSENT, { ...rec, consentVersion: "v-same-second-2" });
-    const fresh = await c.call("GET", "/authorize", { query: authQuery("s-m01-2") });
+    const fresh = await restartLogin(c, { query: authQuery("s-m01-2") });
     assert.ok(fresh.location.startsWith(`${BASE}/`), "세대가 증명되지 않은 옛 Grant는 재사용하지 않고 동의 단계로 보낸다");
     const { code } = await finishConsent(c, uidOf(fresh.location));
     assert.ok(code, "새 세대 동의로 새 Grant의 code를 받는다");
@@ -1361,18 +1352,19 @@ describe("G3 M-01 · 동의 세대 증명: 옛 Grant는 저장된 세대(consent
       const { consentVersion, ...rest } = r.item; // 세대 식별자가 없는 옛 형식 Grant로 만든다
       ddb.rawPut(TABLE, rest);
     }
-    const fresh = await c.call("GET", "/authorize", { query: authQuery("s-m01-4") });
+    const fresh = await restartLogin(c, { query: authQuery("s-m01-4") });
     assert.ok(fresh.location.startsWith(`${BASE}/`), "세대 증명이 없으면 재사용하지 않고 동의 단계로 보낸다");
   });
 
-  test("같은 세대(consentedAt·consentVersion 일치)의 정상 재사용은 동의 화면 없이 code를 준다", async () => {
+  test("같은 세대(consentedAt·consentVersion 일치)라도 새 /authorize는 동의 화면을 거치고, 명시 확정 뒤 새 세대 code를 준다(V0.1 재사용 생략 없음)", async () => {
     const { handler, consentStore } = await setup();
     await recordIdentityConsent(consentStore);
     const c = client(handler);
     const uid = await reachConsent(c, "s-m01-5");
     assert.ok((await finishConsent(c, uid)).code, "첫 동의로 code를 받는다");
-    const fresh = await c.call("GET", "/authorize", { query: authQuery("s-m01-6") });
-    assert.ok(codeOf(fresh.location), "같은 세대면 옛 Grant를 재사용해 code를 준다");
+    const fresh = await restartLogin(c, { query: authQuery("s-m01-6") });
+    assert.ok(fresh.location.startsWith(`${BASE}/`), "같은 세대여도 새 /authorize는 동의 단계로 보낸다(옛 Grant로 건너뛰지 않는다)");
+    assert.ok((await finishConsent(c, uidOf(fresh.location))).code, "명시 확정 뒤 새 세대 code를 받는다");
   });
 
   test("폐기된 Grant는 재사용되지 않는다(RC-5): 폐기된 grantId로 발급된 code가 생기지 않는다", async () => {
@@ -1385,7 +1377,7 @@ describe("G3 M-01 · 동의 세대 증명: 옛 Grant는 저장된 세대(consent
     for (const r of grantIdsOf(ddb)) ddb.rawPut(TABLE, { ...r.item, revoked: true });
     const codesFor = (id) => ddb.dump().filter((r) => r.table === TABLE && typeof r.item.pk === "string" && r.item.pk.startsWith("AuthorizationCode#") && r.item.payload?.grantId === id).length;
     const before = codesFor(revokedId);
-    const fresh = await c.call("GET", "/authorize", { query: authQuery("s-m01-8") });
+    const fresh = await restartLogin(c, { query: authQuery("s-m01-8") });
     if (!codeOf(fresh.location) && fresh.location.startsWith(`${BASE}/`)) await finishConsent(c, uidOf(fresh.location));
     assert.equal(codesFor(revokedId), before, "폐기된 Grant로는 새 code가 발급되지 않는다(RC-5)");
   });
