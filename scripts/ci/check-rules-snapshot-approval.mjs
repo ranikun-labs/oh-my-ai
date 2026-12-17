@@ -22,11 +22,14 @@ import { fileURLToPath } from "node:url";
 
 export const SNAPSHOT_PATH = "scripts/fixtures/git-rules-section.snapshot.md";
 // Changing any of these requires Owner approval, because they define or enforce the rule snapshot.
+// RPL-264: config/review-policy.json 은 통합 브랜치·ADVISORY 등급을 정하는 보호 정책이다. 이 파일만 바꾼 PR 도
+// Owner 승인 없이 병합되지 않도록 넣는다(이전에는 등급 하한 검사만 걸려 정책 완화 PR 이 Owner 승인 없이 통과할 수 있었다).
 export const PROTECTED_PATHS = [
   SNAPSHOT_PATH,
   "scripts/ci/check-rules-snapshot-approval.mjs",
   ".github/workflows/rules-snapshot-owner-approval.yml",
   "scripts/test-git-rules-contract.mjs",
+  "config/review-policy.json",
 ];
 const DECISIVE_STATES = new Set(["APPROVED", "CHANGES_REQUESTED", "DISMISSED"]);
 const LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,38})$/;

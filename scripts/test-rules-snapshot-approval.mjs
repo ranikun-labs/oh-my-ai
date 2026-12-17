@@ -40,6 +40,7 @@ const UNCHANGED = [file("instructions/harness.md")];
 const CHECK_SCRIPT = "scripts/ci/check-rules-snapshot-approval.mjs";
 const WORKFLOW = ".github/workflows/rules-snapshot-owner-approval.yml";
 const CONTRACT_TEST = "scripts/test-git-rules-contract.mjs";
+const REVIEW_POLICY = "config/review-policy.json";
 
 const cases = [
   {
@@ -80,6 +81,20 @@ const cases = [
     env: env(OWNER),
     expectOk: false,
     mustMention: CONTRACT_TEST,
+  },
+  {
+    // RPL-264 FAIL→PASS: 정책 파일만 바꾼 PR 은 Owner 승인이 없으면 실패해야 한다(이전 코드에서는 통과했다).
+    name: "review policy changed alone, no approval -> fail (RPL-264)",
+    api: { files: [file(REVIEW_POLICY)] },
+    env: env(OWNER),
+    expectOk: false,
+    mustMention: REVIEW_POLICY,
+  },
+  {
+    name: "review policy changed alone, owner approval on head -> pass (RPL-264)",
+    api: { files: [file(REVIEW_POLICY)], reviews: [review(OWNER, "APPROVED")] },
+    env: env(OWNER),
+    expectOk: true,
   },
   {
     name: "contract test changed, owner approval on head -> pass",
