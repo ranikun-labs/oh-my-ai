@@ -8,9 +8,9 @@ A parent Writer's requested model, reasoning effort, or Fast mode must not silen
 
 - `scripts/lib/agent-manifest-guard.mjs`: pure `validateAgentManifest`, `preflightDispatch`, `verifyDispatchEvidence`.
 - `scripts/validate-agent-manifest.mjs`: JSON **shape-only** CLI. Exit 0 means a well-formed manifest, **not approved/supported/dispatched**.
-- `scripts/test-agent-manifest-fixtures.mjs`: 50 synthetic `FX-AGM-*` cases. Positive callback stubs are **not real runtime attestations**.
+- `scripts/test-agent-manifest-fixtures.mjs`: 59 synthetic `FX-AGM-*` cases (RPL-482 research authority: 070 allowed, 071–087 denials). Positive callback stubs are **not real runtime attestations**.
 - `make test-agent-manifest-fixtures`: run just these fixtures. Existing `FX-CAP-*` checks cover **static** runtime declarations and are intentionally separate.
-- Optional model-policy gate: `preflightDispatch(manifest, capability, { modelPolicy, modelPolicyEnv, requireModelPolicy, runtimeModelCapabilities })`. Inactive by default. `modelPolicy` takes a policy object the trusted caller already loaded. `modelPolicyEnv` makes the guard read only the execution location via `loadExecutionPolicy` (drafts blocked as `POLICY_NOT_APPROVED`). No separate loader exists. The gate applies to writer and reviewer manifests only. Coordinator and research are blocked before this gate, so a model-policy pass (including `roles.research`) never grants dispatch. Details in `docs/contracts/model-policy.md`.
+- Optional model-policy gate: `preflightDispatch(manifest, capability, { modelPolicy, modelPolicyEnv, requireModelPolicy, runtimeModelCapabilities })`. Inactive by default. `modelPolicy` takes a policy object the trusted caller already loaded. `modelPolicyEnv` makes the guard read only the execution location via `loadExecutionPolicy` (drafts blocked as `POLICY_NOT_APPROVED`). No separate loader exists. The gate applies to writer, reviewer, and research manifests. Coordinator is blocked before this gate. A model-policy pass (including `roles.research`) never grants dispatch by itself; research also needs the RPL-482 authority conditions. Details in `docs/contracts/model-policy.md`.
 - `compareEffective({ requested, effective })`: MATCH / MISMATCH / UNKNOWN for model, effort, mode. UNKNOWN is reported as `UNVERIFIED_CONFIG`, never as a match.
 
 ## Manifest input (public generic role contract)
@@ -36,6 +36,18 @@ A parent Writer's requested model, reasoning effort, or Fast mode must not silen
 }
 ```
 
+A research manifest (RPL-482 Role Target/Authority contract) is allowed only when all of these hold. Any miss returns `CAPABILITY_BLOCKED` with the unmet reasons:
+
+- `permissions` is `read-only`, and `authorization.scope` is exactly `read-only`.
+- `authorization.evidence_ref` is the Owner-approved Jira key of the dispatch order (`RPL-<number>`). The field name stays `evidence_ref` (existing contract field), not `ref`.
+- `target` has `repo` (`owner/name`) and `read_paths` (non-empty list of relative paths, no absolute path, no `..` segment). No `branch` or `primary_jira` is needed, because a read-only agent does not write to a branch.
+- `agent_definition` names a `research-*` agent. Its `tools:` line in `.claude/agents/<name>.md` must be non-empty and only `Read`, `Grep`, `Glob`, `WebSearch`, `WebFetch`. A missing or unreadable file blocks.
+- A model-policy source is supplied (`modelPolicy`, `modelPolicyEnv`, or `requireModelPolicy: true`). This is stricter than the three Owner conditions: research never gets a model permission without a policy check (fail-closed).
+
+Shape errors still come first: an empty or missing `authorization.scope` fails `validateAgentManifest` with `F4_PROMPT_INVALID`, before the research gate runs. Coordinator stays `CAPABILITY_BLOCKED` regardless of inputs.
+
+Runtime enforcement of the read-only tool list (the adapter must actually restrict tools at spawn) is Slice 4 and is NOT_IMPLEMENTED here. The guard only checks the declared definition.
+
 A Reviewer needs `read-only` permission, fixed 40-hex `target.base_sha` and `target.head_sha`, and a distinct `reviewing_agent_id` (Writer being reviewed). The reviewed Base/HEAD must be inside the runtime-verified attestation; caller-supplied `observation.reviewed` is not trusted. The requester must provide an actual valid model/reasoning/Fast setting; public source **must not** hard-code a particular person's preferred model. A text `authorization.evidence_ref` or `authorization.status=approved` is only a claim: the caller must check its authority against the real permission system before dispatch.
 
 Writer manifests require `target.repo`, `target.branch`, and `target.primary_jira`. The current requested reasoning allowlist is `low`, `medium`, `high`, and `max`; `xhigh` and `ultra` are rejected until runtime-specific semantics are defined, with no automatic mapping.
@@ -46,7 +58,7 @@ Writer manifests require `target.repo`, `target.branch`, and `target.primary_jir
 | --- | --- |
 | `F4_PROMPT_INVALID` | Required Agent Manifest field, role, permission, or fixed HEAD is missing/invalid |
 | `APPROVAL_BLOCKED` | Manifest lacks approved scope claim |
-| `CAPABILITY_BLOCKED` | Verified runtime model/reasoning/Fast override or reviewer isolation support unavailable, or coordinator/research Target and Authority contracts are unapproved |
+| `CAPABILITY_BLOCKED` | Verified runtime model/reasoning/Fast override or reviewer isolation support unavailable, or the coordinator Target and Authority contract is unapproved, or a research authority condition is unmet (scope, Jira ref, target, read-only definition, model policy) |
 | `READY_TO_DISPATCH` | Eligible for an adapter to **attempt** dispatch, not an agent-creation or settings proof |
 | `NOT_RUN`, `ROUTING_UNVERIFIED` | No actual dispatch or trusted attestation |
 | `SETTING_MISMATCH` | Effective model/reasoning/Fast differs from requested; no silent fallback |
@@ -55,9 +67,9 @@ Writer manifests require `target.repo`, `target.branch`, and `target.primary_jir
 
 ## Current evidence and remaining gate
 
-Run `make test-agent-manifest-fixtures` and `node --check` for the 3 script files. These tests use synthetic adapter capability objects and an intentionally fake positive verifier; **50/50 fixtures do not prove real Codex/ChatGPT setting control**.
+Run `make test-agent-manifest-fixtures` and `node --check` for the 3 script files. These tests use synthetic adapter capability objects and an intentionally fake positive verifier; **59/59 fixtures do not prove real Codex/ChatGPT setting control**.
 
-Until an approved Role Target/Authority contract exists, `preflightDispatch` returns `CAPABILITY_BLOCKED` for coordinator and research roles, including when `target` is missing, empty, arbitrary, or paired with a caller-supplied synthetic capability. Research `roles.research` in the model policy only permits a model/effort/mode selection; it is not dispatch authority, a target contract, or a read-only grant. This gate does not define a target schema or grant permissions for either role. Contract decision still needed: owner must define the research Role Target/Authority schema (target shape, read-only enforcement, approver) before any research READY path can exist.
+`preflightDispatch` returns `CAPABILITY_BLOCKED` for coordinator in every case. For research it returns READY only when the authority conditions above hold (RPL-482, Owner decision 2026-12-17). The model policy's `roles.research` still grants only a model/effort/mode selection. It never grants dispatch alone: research also needs the scope, ref, target, and definition checks. Coordinator's target/authority contract is still unapproved and remains blocked.
 
 The repository's current V1 CLI/work-start flow does **not** itself spawn independent subagents. **Dispatch integration remains NOT_IMPLEMENTED** until a real controllable/verifiable Runtime Adapter entry point exists and the Guard is invoked before *every* agent creation path. Unknown effective model/reasoning/Fast or unsupported reviewer isolation => **do not auto-dispatch the Reviewer**; hand off fixed Base/HEAD to a separately controlled, verified Standard session. Actual Writer→Reviewer E2E and independent PR review are **NOT_RUN** for this Draft.
 

@@ -3,6 +3,9 @@
  * This module validates evidence; it does NOT create agents or query runtimes.
  * It cannot attest effective model settings without a trusted runtime verifier.
  */
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { loadExecutionPolicy, resolveModelSelection } from "./model-policy.mjs";
 
 const ROLES = new Set(["coordinator", "writer", "reviewer", "research"]);
@@ -105,13 +108,66 @@ export function compareEffective({ requested, effective } = {}) {
   return { status, label, fields };
 }
 
+// RPL-482 research Role Target/Authority contract (docs/contracts/agent-manifest-guard.md).
+// Research dispatch is allowed only when every condition below holds; any miss stays CAPABILITY_BLOCKED.
+const RESEARCH_TOOLS = new Set(["Read", "Grep", "Glob", "WebSearch", "WebFetch"]);
+const RESEARCH_DEFINITION = /^research-[a-z][a-z0-9-]*$/;
+const OWNER_JIRA_KEY = /^RPL-[1-9][0-9]*$/;
+const REPO_SLUG = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const DEFAULT_AGENT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../.claude/agents");
+
+// Reads the `tools:` allowlist from .claude/agents/<name>.md frontmatter. Returns null when unreadable.
+function readAgentDefinitionTools(name, agentDir) {
+  let source;
+  try { source = fs.readFileSync(path.join(agentDir, name + ".md"), "utf8"); }
+  catch { return null; }
+  const frontmatter = source.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!frontmatter) return null;
+  const line = frontmatter[1].split(/\r?\n/).find(entry => entry.startsWith("tools:"));
+  if (line === undefined) return null;
+  return line.slice("tools:".length).split(",").map(tool => tool.trim()).filter(Boolean);
+}
+
+// Returns the list of unmet research conditions (empty = allowed by the authority contract).
+function researchAuthorityReasons(manifest, options) {
+  const reasons = [];
+  if (manifest.permissions !== "read-only") reasons.push("research requires read-only permission");
+  if (manifest.authorization.scope !== "read-only") reasons.push("research authorization.scope must be read-only");
+  if (!OWNER_JIRA_KEY.test(String(manifest.authorization.evidence_ref))) {
+    reasons.push("research authorization.evidence_ref must be an Owner-approved Jira key (RPL-<number>)");
+  }
+  const target = manifest.target;
+  const paths = record(target) ? target.read_paths : undefined;
+  if (!record(target) || !REPO_SLUG.test(String(target.repo))) reasons.push("research target.repo must be owner/name");
+  if (!Array.isArray(paths) || paths.length === 0
+      || !paths.every(p => present(p) && !path.isAbsolute(p) && !p.includes("\\") && !p.split("/").includes(".."))) {
+    reasons.push("research target.read_paths must be a non-empty list of relative paths without traversal");
+  }
+  if (!RESEARCH_DEFINITION.test(String(manifest.agent_definition))) {
+    reasons.push("research agent_definition must name a research-* agent");
+  } else {
+    const tools = readAgentDefinitionTools(manifest.agent_definition, options.agentDefinitionsDir ?? DEFAULT_AGENT_DIR);
+    if (!tools || tools.length === 0 || !tools.every(tool => RESEARCH_TOOLS.has(tool))) {
+      reasons.push("research agent definition tools must be a subset of Read, Grep, Glob, WebSearch, WebFetch");
+    }
+  }
+  // Model-policy pass is mandatory for research (fail-closed): no policy source means no model permission.
+  const hasPolicySource = (options.modelPolicy !== undefined && options.modelPolicy !== null)
+    || (options.modelPolicyEnv !== undefined && options.modelPolicyEnv !== null)
+    || options.requireModelPolicy === true;
+  if (!hasPolicySource) reasons.push("research requires a model policy gate");
+  return reasons;
+}
+
 /**
  * capability must be obtained at dispatch time from a trusted adapter.
  * A static capability-registry declaration is not a runtime setting proof.
- * options (optional): { modelPolicy, modelPolicyEnv, requireModelPolicy, runtimeModelCapabilities }.
- * Model-policy loading reuses checkModelPolicy only (no separate loader). It applies to writer and
- * reviewer. coordinator and research are blocked before the policy gate, so the policy never grants them dispatch.
- * With no options the behavior is unchanged from RPL-116.
+ * options (optional): { modelPolicy, modelPolicyEnv, requireModelPolicy, runtimeModelCapabilities, agentDefinitionsDir }.
+ * Model-policy loading reuses checkModelPolicy only (no separate loader). It applies to writer, reviewer and research.
+ * coordinator is always blocked. research passes only with the RPL-482 authority conditions (read-only scope,
+ * Owner Jira key, repo + read_paths target, read-only agent definition, model policy gate); any miss is CAPABILITY_BLOCKED.
+ * A model-policy pass alone never grants dispatch.
+ * With no options the writer/reviewer behavior is unchanged from RPL-116.
  */
 export function preflightDispatch(manifest, capability, options = {}) {
   const checked = validateAgentManifest(manifest);
@@ -119,10 +175,12 @@ export function preflightDispatch(manifest, capability, options = {}) {
   if (manifest.authorization.status !== "approved") {
     return result("BLOCKED", "APPROVAL_BLOCKED", ["explicit scope approval absent"]);
   }
-  // coordinator and research have no approved Role Target/Authority contract (docs/contracts/agent-manifest-guard.md).
-  // A model-policy pass grants model permission only, never dispatch authority, so both stay blocked here.
-  if (manifest.role === "coordinator" || manifest.role === "research") {
-    return result("BLOCKED", "CAPABILITY_BLOCKED", [manifest.role + " dispatch target/authority contract not approved"]);
+  if (manifest.role === "coordinator") {
+    return result("BLOCKED", "CAPABILITY_BLOCKED", ["coordinator dispatch target/authority contract not approved"]);
+  }
+  if (manifest.role === "research") {
+    const reasons = researchAuthorityReasons(manifest, options);
+    if (reasons.length) return result("BLOCKED", "CAPABILITY_BLOCKED", reasons);
   }
   if (!record(capability) || capability.runtime_id !== manifest.runtime.id || !present(capability.verification_ref)) {
     return result("BLOCKED", "CAPABILITY_BLOCKED", ["runtime-specific capability evidence missing or mismatched"]);

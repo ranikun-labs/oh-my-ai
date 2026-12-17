@@ -8,7 +8,7 @@ Model, effort, and mode choices must be changeable by the Owner without editing 
 
 - `scripts/lib/model-policy.mjs`: `validateModelPolicy`, `resolveModelSelection`, `selectDefault`, `loadExecutionPolicy`, `describeActivePolicy`, `readPolicyFile`, `diffPolicies`, `applyPolicy`, `rollbackPolicy`.
 - `scripts/model-policy.mjs`: `status | validate | check | diff | apply | rollback` CLI.
-- `scripts/lib/agent-manifest-guard.mjs`: optional gate in `preflightDispatch`, and `compareEffective`.
+- `scripts/lib/agent-manifest-guard.mjs`: optional gate in `preflightDispatch`, and `compareEffective`. For research the gate is mandatory (RPL-482) and runs after the read-only authority conditions in `agent-manifest-guard.md`. A policy pass alone never dispatches research.
 - Not in scope: evaluation data loading, runtime queries, automatic fallback, cost enforcement, dispatch, AI-based selection.
 
 ## Evaluation is not the active policy
