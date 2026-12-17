@@ -91,8 +91,13 @@ async function authorizeInBrowser(user, { scope = "mcp:read", state = "s", pk = 
       await page.getByRole("button", { name: /허용|동의|연결/ }).first().click();
     } else if (u.pathname.startsWith("/session/end") && !steps.includes("session_end")) {
       // OAuth 세션 종료 확인 화면(53c250c 이후 관측). 실제 사용자처럼 확인 버튼을 누르고 화면 문구(비밀 없음)를 기록한다.
-      steps.push("session_end"); endNote = (await page.locator("body").innerText().catch(() => "")).replace(/\s+/g, " ").slice(0, 100);
-      await page.getByRole("button", { name: /예|확인|로그아웃|종료|계속|yes|sign/i }).first().click().catch(() => {});
+      steps.push("session_end");
+      const endText = (await page.locator("body").innerText().catch(() => "")).replace(/\s+/g, " ").slice(0, 100);
+      const btnTexts = (await page.getByRole("button").allInnerTexts().catch(() => [])).map((x) => x.trim()).filter(Boolean);
+      const target = page.getByRole("button", { name: /예|확인|로그아웃|종료|계속|yes|sign/i }).first();
+      const label = await target.innerText({ timeout: 1500 }).catch(() => null);
+      endNote = `화면=${endText} 화면의 버튼=${JSON.stringify(btnTexts)} 누른 버튼=${label ? label.trim() : "없음(눌러야 할 버튼을 찾지 못함)"}`;
+      if (label) await target.click().catch(() => {});
     } else await page.waitForTimeout(700);
     if (i === 13 && !captured) steps.push(`stuck@${u.host}${u.pathname}`);
   }
@@ -360,8 +365,17 @@ try {
       const ecTry = await exch(ec.code, ec.pk);
       const snapD = await snapState(subE);
       const ecIds = snapA.codes.map((c) => c.id), ecNow = snapD.codes.filter((c) => ecIds.includes(c.id));
-      rec("B-OWNER E-1 두 번째 인가 뒤 먼저 받은 미교환 코드(ec): 400 invalid_grant이고 소비되지 않음(계약 L1364 b·c, L1697)", ecTry.status === 400 && ecTry.json?.error === "invalid_grant" && ecNow.length > 0 && ecNow.every((c) => !c.consumed) ? "PASS" : "FAIL", `교환=${ecTry.status}/${ecTry.json?.error ?? "-"}/${ecTry.json?.error_description ?? "-"} ec 항목 수=${ecNow.length} 소비됨=${ecNow.filter((c) => c.consumed).length}`);
-      if (!ec2.code) blocked(["B-OWNER E", "B-F5", "B-F5b"], "두 번째 코드(ec2) 발급 불가");
+      const genChanged = d1.epoch !== d2.epoch || String(d1.consent).split(" ")[0] !== String(d2.consent).split(" ")[0]; // 세대 전환: ClientEpoch 또는 consentVersion 변화
+      const ec2Ids = snapB.codes.map((c) => c.id).filter((id) => !ecIds.includes(id));
+      let e1Done = false;
+      const emitE1 = (afterControl) => {
+        e1Done = true;
+        const controlOk = afterControl?.controlOk === true;
+        const note = `교환=${ecTry.status}/${ecTry.json?.error ?? "-"}(error_description 기록만: ${ecTry.json?.error_description ?? "-"}) ec 항목 수=${ecNow.length} 소비됨=${ecNow.filter((c) => c.consumed).length} / 소비 표시 대조(성공한 ec2 항목의 consumed 속성)=${afterControl ? `${afterControl.consumedSeen}/${afterControl.total}` : "대조 불가"} / 세대 전환=${genChanged}(Epoch ${d1.epoch} -> ${d2.epoch}, consentVersion ${String(d1.consent).split(" ")[0]} -> ${String(d2.consent).split(" ")[0]})`;
+        if (!controlOk) rec("B-OWNER E-1 두 번째 인가 뒤 먼저 받은 미교환 코드(ec): 400 invalid_grant이고 소비되지 않음(계약 L1364 b·c, L1697)", "BLOCKED", `소비 표시 대조가 되지 않아 "미소비" 판정을 믿을 수 없다. ${note}`);
+        else rec("B-OWNER E-1 두 번째 인가 뒤 먼저 받은 미교환 코드(ec): 400 invalid_grant이고 소비되지 않음(계약 L1364 b·c, L1697)", ecTry.status === 400 && ecTry.json?.error === "invalid_grant" && ecNow.length > 0 && ecNow.every((c) => !c.consumed) && genChanged ? "PASS" : "FAIL", note);
+      };
+      if (!ec2.code) { emitE1(null); blocked(["B-OWNER E", "B-F5", "B-F5b"], "두 번째 코드(ec2) 발급 불가"); }
       else {
         // E: ec2를 올바른 resource로 교환하면 성공하고 새 AccessToken의 accountId가 E의 sub와 같아야 한다(진단용 resource 불일치 교환을 앞에 두지 않는다. 그 시도가 코드를 소비한다).
         const okTok = await withOwnerCheck("E", E, () => exch(ec2.code, ec2.pk));
@@ -370,6 +384,10 @@ try {
         const post5 = await F.mcpCall(okTok.json?.access_token, rpc(11, "tools/list"));
         rec("B-F5 인증 코드 재사용 거부(교환에 성공한 ec2를 다시 사용)", okTok.status === 200 && reuseCode.status === 400 ? "PASS" : "FAIL", `첫 교환=${okTok.status} 재사용=${reuseCode.status} err=${reuseCode.json?.error ?? "-"}`);
         rec("B-F5b 코드 재사용 탐지 뒤 먼저 발급된 토큰 회수(관측)", post5.status === 401 && pre5.status === 200 ? "PASS" : "INFO", `재사용 전=${pre5.status} 후=${post5.status}`);
+        // 대조: 교환에 성공한 ec2의 코드 항목이 같은 방식(consumed 속성)으로 소비됨으로 보이는지 본다. 안 보이면 ec의 "미소비" 판정은 근거가 없다.
+        const snapE = await snapState(subE);
+        const ec2Now = snapE.codes.filter((c) => ec2Ids.includes(c.id));
+        emitE1({ controlOk: okTok.status === 200 && ec2Now.length > 0 && ec2Now.every((c) => c.consumed), consumedSeen: ec2Now.filter((c) => c.consumed).length, total: ec2Now.length });
       }
       // F7: resource 불일치. 앞 단계가 코드를 소비·무효화하므로 새 코드(ec3)로 한다.
       const ec3 = await obtainCode(E);
@@ -449,6 +467,7 @@ try {
       if (owner.startsWith("X")) rec("B-ACCT-SWITCH 계정 전환 뒤 연결: 이전 계정으로 코드 발급(계정 혼동, 계약 판단 대기)", "FAIL", note);
       else if (owner.startsWith("Y") || loginRequired) rec("B-ACCT-SWITCH 계정 전환 뒤 연결: 새 계정으로 발급되거나 로그인을 다시 요구", "PASS", note);
       else rec("B-ACCT-SWITCH 계정 전환 뒤 연결(관측)", "INFO", note);
+      rec("B-ACCT-SWITCH-NO 세션 종료 확인 화면에서 '아니오'(계속 로그인 유지) 경로(진단)", "INFO", `NOT_RUN: ${sw.steps.includes("session_end") ? `이번 실행의 확인 화면 정보=${sw.endNote}. 화면에 선택할 버튼이 없거나 '아니오' 버튼이 확인되지 않으면 시험할 수 없다. 버튼이 확인되면 같은 흐름에서 그 버튼을 누르는 별도 실행이 필요하다(이번에는 구현하지 않음)` : "세션 종료 확인 화면에 도달하지 않음"}`);
     }
   }
 
@@ -496,8 +515,9 @@ try {
         // 옛 refresh 쿠키를 되돌려 같은 Family를 다시 쓴다. 로그아웃이 서버 Family를 폐기했다면 거부되어야 한다.
         await context.clearCookies(); await context.addCookies(beforeLogout);
         const replay = await post0("/session/refresh", {});
-        if (beforeLogout.length === 0) rec("B-FE-LOGOUT-FAMILY FE 로그아웃 뒤 옛 refresh 쿠키로 refresh 요청이 거부됨(서버 Family 폐기)(실행기 탐침, FE 경로 아님)", "BLOCKED", `로그아웃 직전 쿠키를 한 개도 확보하지 못해 옛 쿠키 재사용을 시험할 수 없다(쿠키 없이 401은 증거가 아니다). 옛 쿠키 없이 요청=${replay.status}`);
-        else rec("B-FE-LOGOUT-FAMILY FE 로그아웃 뒤 옛 refresh 쿠키로 refresh 요청이 거부됨(서버 Family 폐기)(실행기 탐침, FE 경로 아님)", ctl.status === 200 && [400, 401, 403].includes(replay.status) ? "PASS" : "FAIL", `대조(로그아웃 전 같은 탐침)=${ctl.status} 옛 쿠키 재사용(FE 로그아웃 뒤)=${replay.status} 되돌린 쿠키 수=${beforeLogout.length}`);
+        const refreshCookieNames = beforeLogout.map((c) => c.name);
+        if (!refreshCookieNames.includes("__Secure-devai_refresh")) rec("B-FE-LOGOUT-FAMILY FE 로그아웃 뒤 옛 refresh 쿠키로 refresh 요청이 거부됨(서버 Family 폐기)(실행기 탐침, FE 경로 아님)", "BLOCKED", `로그아웃 직전에 이름이 __Secure-devai_refresh인 쿠키를 확보하지 못해 옛 쿠키 재사용을 시험할 수 없다(다른 쿠키로 401은 증거가 아니다). 확보한 쿠키 이름=${refreshCookieNames.join(",") || "(없음)"} 옛 쿠키 없이 요청=${replay.status}`);
+        else rec("B-FE-LOGOUT-FAMILY FE 로그아웃 뒤 옛 refresh 쿠키로 refresh 요청이 거부됨(서버 Family 폐기)(실행기 탐침, FE 경로 아님)", ctl.status === 200 && [400, 401, 403].includes(replay.status) ? "PASS" : "FAIL", `대조(로그아웃 전 같은 탐침)=${ctl.status} 옛 쿠키 재사용(FE 로그아웃 뒤)=${replay.status} 되돌린 쿠키 수=${beforeLogout.length} 이름=${refreshCookieNames.join(",")} __Secure-devai_refresh 포함=true`);
       }
     } catch (e) {
       rec("B-FE-EXC FE 클라이언트 경로 실행 중 예외(모듈 import 실패 포함)", "FAIL", String(e).split("\n")[0].slice(0, 200));
