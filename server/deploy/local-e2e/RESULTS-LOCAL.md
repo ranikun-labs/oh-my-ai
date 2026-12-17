@@ -281,3 +281,24 @@ DEV E2E로 남는 것: 실제 SES, IAM, API Gateway(CORS 포함), SnapStart, 배
 - 하네스 쪽 교훈(결함 아님): 인증 코드 재사용은 먼저 발급된 토큰을 회수한다(B-F5b). 시나리오 순서에 영향.
 
 DEV E2E로 남는 것: 실제 SES, IAM, API Gateway(CORS 포함), SnapStart, 배포 도메인, 실제 Claude/ChatGPT 클라이언트(첫 흐름 access_denied 뒤 자동 재시작 여부 UNKNOWN), 실제 FE 배포 호스트.
+
+### 4차 후속 (하네스 기대값 정정, 같은 고정 HEAD)
+
+실행 환경: 4차와 같은 고정 HEAD. 연결 해제 스위치를 로컬에서만 켰다: OAuth `OAUTH_DISCONNECT_ENABLED=true`(게이트웨이 환경, LOCAL_DISCONNECT=true일 때), Identity `PLATFORM_IDENTITY_DISCONNECT_ENABLED=true`(run-identity.sh). 기본값은 꺼짐.
+오염 점검: OAuth 조사 쪽 실행이 같은 포트를 써서 겹쳤다. 겹친 실행 결과는 버리고 포트가 비어 있음을 확인한 뒤 새로 띄워 이 결과를 얻었다.
+최종 실행: PASS 23, INFO 1, BLOCKED 2 (FAIL 0).
+
+바뀐 판정
+| ID | 이전 | 이후 | 이유 |
+|---|---|---|---|
+| B-N9c 로그아웃 뒤 MCP | FAIL (기대: 거부) | PASS (기대: 유지, 200) | 계약 T58·DEC-159(L96, L452, L1053): 로그아웃은 현재 Dev AI 로그인 Family만 폐기, MCP는 별개 Use Case. 기대값이 계약과 달랐다. FAIL을 숨긴 것이 아니라 기대값을 계약에 맞춤 |
+| B-N9d 로그아웃 뒤 OAuth refresh | FAIL | PASS (기대: 유지, 200) | 위와 같음 |
+| B-N5b-1 첫 흐름 | PASS(재동의 URL 허용) | PASS (기대: redirect_uri 콜백에 error=access_denied와 원래 state, 계약 RC-2(b)) | 관측: error=access_denied, state 일치. 이전 `settings/connectors` 관측은 하네스가 첫 번째 요청이 아닌 마지막 요청을 읽은 탓이다(서버 응답이 아님) |
+| B-D1 연결 해제 뒤 MCP·refresh 거부 | NOT_RUN(D-12 오해) | BLOCKED | 아래 |
+| B-D2 연결 해제 consume 대 refresh 동시 | NOT_RUN | BLOCKED | 아래 |
+| D-11 | 결함 후보 | 결함 아님(기대값 오류) | 위 |
+| D-12 | 결함 후보 | 결함 아님. /token/revocation은 계약에 없고 회수 경로는 연결 해제 | |
+
+B-D1/B-D2 BLOCKED 이유(재현 근거): OAuth 연결 해제 시작(`GET /disconnect/start`)은 303 Location 조각(#)으로 interactionUid·bindingHash를 정상 반환했다. 그 다음 Identity 해제 핸드오프 발급(`POST /api/v1/auth/dev-ai/disconnect/handoff`, Dev AI JWT)이 빈 본문 404였다. 이 컨트롤러는 IdentityHttpConfiguration에 속하고, 이 설정은 `platform.identity.auth.enabled=true`(Redis·JPA 제품 스택)일 때만 마운트되는데, 그 값은 Dev AI 동의 경로와 함께 켤 수 없다(O1, 기동 거부). 스위치 PLATFORM_IDENTITY_DISCONNECT_ENABLED=true는 켜졌지만 경로가 마운트되지 않는다. 즉 Dev AI 단독 구성에서는 연결 해제 핸드오프를 발급할 방법이 없다(통합 결함 후보 D-13: Dev AI 구성에 해제 핸드오프 경로 부재). 핸드오프 레코드를 직접 DynamoDB에 써서 우회하면 발명한 토큰이 되므로 하지 않았다. 따라서 연결 해제 뒤 MCP 거부·refresh 거부, 연결 해제 대 refresh 경쟁은 이번 구성에서 검증하지 못했다.
+
+외부 접속 차단: Chromium에 `MAP claude.ai ~NOTFOUND`(이름 해석 실패)와 route abort를 둘 다 적용했다. 로그: 응답을 받은 claude.ai 요청 0건, 시도한 경로는 /api/mcp/auth_callback 하나(이름 해석 실패). 실제 claude.ai의 settings/connectors 이동은 외부 서비스 동작이므로 관측 대상이 아니다.

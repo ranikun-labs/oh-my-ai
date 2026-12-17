@@ -60,6 +60,8 @@ Object.assign(process.env, {
   OAUTH_CONSENT_PATH: "/interaction",
   OAUTH_IDENTITY_LOGIN_URL: E.OAUTH_IDENTITY_LOGIN_URL ?? `https://${HOSTS.app}/login`,
   OAUTH_ORIGIN,
+  // 연결 해제 스위치(계약 §10.2.b). 로컬 하네스에서만 켠다(LOCAL_DISCONNECT=true). 기본 꺼짐.
+  OAUTH_DISCONNECT_ENABLED: E.LOCAL_DISCONNECT === "true" ? "true" : "false",
   OAUTH_DISCONNECT_RETURN_URL: `https://${HOSTS.app}/oauth/disconnect`,
   // MCP: OAuth Bearer 모드. 고정 토큰 경로는 쓰지 않는다.
   OAUTH_MCP_AUTH: "on",

@@ -19,17 +19,19 @@ const rows = [];
 const rec = (id, status, note) => { rows.push({ id, status }); console.log(`${status.padEnd(8)} ${id} | ${note ?? ""}`); };
 const ok = (id, cond, note) => rec(id, cond ? "PASS" : "FAIL", note);
 
-const rules = ["devai", "api.devai", "oauth.devai", "mcp.devai"].map((h) => `MAP ${h}.ranikunlabs.com 127.0.0.1`).join(", ");
+const rules = ["devai", "api.devai", "oauth.devai", "mcp.devai"].map((h) => `MAP ${h}.ranikunlabs.com 127.0.0.1`).join(", ") + ", MAP claude.ai ~NOTFOUND, MAP *.claude.ai ~NOTFOUND"; // 실제 claude.ai 접속 차단(이름 해석 실패)
 const browser = await chromium.launch({ env: { ...process.env, HTTPS_PROXY: "", https_proxy: "", HTTP_PROXY: "", http_proxy: "", ALL_PROXY: "", all_proxy: "" }, args: [`--host-resolver-rules=${rules}`, "--no-proxy-server"] });
 const context = await browser.newContext({ ignoreHTTPSErrors: true, locale: "ko-KR" });
 const page = await context.newPage();
 let captured = null; let trace = [];
 await page.route(/^https:\/\/claude\.ai\//, (route) => route.abort());
-let allowReconsent = true;
-const cap = (url) => { const u = new URL(url); if (u.origin === "https://claude.ai" && (u.pathname === "/api/mcp/auth_callback" || (allowReconsent && u.pathname === "/settings/connectors"))) captured = url; };
+
+const claudeSeen = []; let claudeResponses = 0;
+const cap = (url) => { const u = new URL(url); if (u.origin === "https://claude.ai") { if (!claudeSeen.includes(`${u.pathname}`)) claudeSeen.push(u.pathname); if (!captured) captured = url; } };
 page.on("requestfailed", (r) => cap(r.url()));
 page.on("requestfailed", (r) => { const u = new URL(r.url()); trace.push(`FAILED ${u.host}${u.pathname} ${r.failure()?.errorText ?? ""}`); });
 page.on("request", (r) => cap(r.url()));
+page.on("response", (r) => { if (new URL(r.url()).origin === "https://claude.ai") claudeResponses++; });
 page.on("response", (r) => { const loc = r.headers()["location"]; if (loc && loc.startsWith("https://claude.ai/")) cap(loc); const u = new URL(r.url()); if (/^(api|oauth|mcp)\.devai/.test(u.host)) trace.push(`${r.request().method()} ${u.host.split(".")[0]}${u.pathname} ${r.status()}`); });
 
 const peek = async (email) => { const r = await F.shim(`/__local-e2e/mailbox?email=${encodeURIComponent(email)}`); try { return JSON.parse(r.text).code ?? null; } catch { return null; } };
@@ -41,7 +43,7 @@ const post0 = (p, body) => page.evaluate(async ({ url, body }) => {
 
 /** 브라우저로 /authorize를 시작해 FE 화면(로그인, 동의)을 필요한 만큼 조작하고, claude.ai 도착 요청의 쿼리를 돌려준다. */
 async function authorizeInBrowser(user, { scope = "mcp:read", state = "s", pk = F.pkce(), resource = F.RESOURCE, reconsent = true } = {}) {
-  await page.goto("about:blank"); await page.waitForTimeout(1200); allowReconsent = reconsent;
+  await page.goto("about:blank").catch(() => {}); await page.waitForTimeout(1500); await page.goto("about:blank").catch(() => {}); 
   captured = null; trace = [];
   const q = new URLSearchParams({ client_id: F.CLIENT_ID, response_type: "code", redirect_uri: F.REDIRECT_URI, scope, resource, code_challenge: pk.challenge, code_challenge_method: "S256", state });
   await page.goto(`${OAUTH}/authorize?${q}`, { waitUntil: "load" }).catch(() => {});
@@ -98,7 +100,7 @@ try {
   // ---- 첫 흐름: access_denied 기대, 같은 브라우저 새 /authorize 1회 → 코드 (계약 해석 근거, 검수 판정 대기) ----
   const first = await authorizeInBrowser(A, { state: "first" });
   rec("B-N2 FE 로그인 화면 입력 + 동의 화면 허용 클릭", first.steps.includes("login") && first.steps.includes("consent") ? "PASS" : "FAIL", `steps=${first.steps.join(",")} api=${first.trace.filter((t) => /consent|login/.test(t)).join(" | ")}`);
-  rec("B-N5b-1 첫 흐름(계약 해석 근거, 검수 판정 대기: 기대=access_denied)", (first.error === "access_denied" || first.trace.some((t) => t.startsWith("FAILED claude.ai/settings/connectors"))) ? "PASS" : (first.code ? "INFO" : "FAIL"), `final=${first.finalUrl} error=${first.error ?? "-"} code=${first.code ? "있음" : "없음"} desc=${first.errorDescription ?? "-"} oauth=${first.trace.filter((t) => t.includes(" oauth/")).map((t) => t.split(" ").pop()).join(">")} failed=${first.trace.filter((t) => t.startsWith("FAILED")).join(";")}`);
+  rec("B-N5b-1 첫 흐름: redirect_uri 콜백에 error=access_denied와 원래 state(계약 RC-2(b))", first.error === "access_denied" && first.stateBack === "first" ? "PASS" : "FAIL", `final=${first.finalUrl} error=${first.error ?? "-"} code=${first.code ? "있음" : "없음"} desc=${first.errorDescription ?? "-"} oauth=${first.trace.filter((t) => t.includes(" oauth/")).map((t) => t.split(" ").pop()).join(">")} failed=${first.trace.filter((t) => t.startsWith("FAILED")).join(";")}`);
   let sec = first;
   if (!first.code) {
     sec = await authorizeInBrowser(A, { state: "second", reconsent: false });
@@ -148,9 +150,9 @@ try {
       ok("B-N9b 로그아웃 뒤 Identity refresh 거부", idr2.status === 401 || idr2.status === 403, `status=${idr2.status}`);
       await new Promise((r) => setTimeout(r, 1500));
       const after = await F.mcpCall(t3.json?.access_token, rpc(6, "tools/list"));
-      rec("B-N9c 로그아웃 직전 MCP 가능 → 직후 거부", before.status === 200 && after.status === 401 ? "PASS" : "FAIL", `before=${before.status} after=${after.status}`);
+      rec("B-N9c 로그아웃 뒤에도 MCP 유지(계약 T58·DEC-159: 세션 분리)", before.status === 200 && after.status === 200 ? "PASS" : "FAIL", `before=${before.status} after=${after.status}`);
       const rtAfter = await refresh(t3.json?.refresh_token);
-      rec("B-N9d 로그아웃 뒤 OAuth refresh 거부", rtAfter.status === 400 ? "PASS" : "FAIL", `status=${rtAfter.status} err=${rtAfter.json?.error ?? "-"}`);
+      rec("B-N9d 로그아웃 뒤에도 OAuth refresh 유지(계약 T58·DEC-159)", rtAfter.status === 200 ? "PASS" : "FAIL", `status=${rtAfter.status} err=${rtAfter.json?.error ?? "-"}`);
     }
 
     // ---- 회수 경쟁, 만료 (새 사용자) ----
@@ -166,16 +168,34 @@ try {
       const surv = [a, b].find((x) => x.status === 200);
       if (surv) { const f = await refresh(surv.json.refresh_token); rec("B-F3b 경쟁 뒤 살아남은 refresh 상태(관측)", "INFO", `status=${f.status} err=${f.json?.error ?? "-"}`); }
 
-      const C = newUser(); await registerVerified(C);
-      const cc = await obtainCode(C);
-      if (cc.code) {
+      // ---- 연결 해제(계약 §10.2.b 1~5단계). 로컬 하네스에서만 스위치 OAUTH_DISCONNECT_ENABLED, PLATFORM_IDENTITY_DISCONNECT_ENABLED를 켠다. ----
+      for (const mode of ["seq", "race"]) {
+        const tag = mode === "seq" ? "B-D1 연결 해제 뒤 MCP·refresh 거부" : "B-D2 회수 경쟁(해제 consume과 OAuth refresh 동시)";
+        const C = newUser(); await registerVerified(C);
+        const cc = await obtainCode(C);
+        if (!cc.code) { rec(tag, "BLOCKED", "코드 발급 불가"); continue; }
         const tc = await exch(cc.code, cc.pk);
-        const rev = () => F.req(F.HOST.oauth, "POST", "/token/revocation", { body: new URLSearchParams({ token: tc.json.refresh_token, token_type_hint: "refresh_token", client_id: F.CLIENT_ID }).toString(), headers: { "content-type": "application/x-www-form-urlencoded" } });
-        const [rv, rf] = await Promise.all([rev(), refresh(tc.json.refresh_token)]);
-        const after = await refresh(rf.json?.refresh_token ?? tc.json.refresh_token);
-        const mcp = await F.mcpCall(rf.json?.access_token ?? tc.json.access_token, rpc(7, "tools/list"));
-        rec("B-F3c 회수 대 refresh 동시: 회수 뒤 새 refresh 거부", rv.status === 200 && after.status === 400 ? "PASS" : (rv.status === 404 ? "NOT_RUN" : "FAIL"), `revoke=${rv.status} concurrentRefresh=${rf.status} afterRefresh=${after.status} mcp=${mcp.status}`);
-      } else rec("B-F3c 회수 대 refresh 동시", "BLOCKED", "코드 발급 불가");
+        const pre = await F.mcpCall(tc.json?.access_token, rpc(20, "tools/list"));
+        const { access } = await F.login(C);
+        const jar = new F.Jar();
+        const key = randomBytes(16).toString("hex");
+        const st = await F.req(F.HOST.oauth, "GET", `/disconnect/start?clientId=${F.CLIENT_ID}&disconnectKey=${key}`, { jar });
+        const loc = st.location ? new URL(st.location, "https://x.invalid") : null; const frag = new URLSearchParams(loc?.hash?.replace(/^#/, "") ?? "");
+        const bindingHash = st.json?.bindingHash ?? frag.get("bindingHash");
+        const interactionUid = st.json?.interactionUid ?? frag.get("interactionUid");
+        if (!bindingHash || !interactionUid) { rec(tag, "BLOCKED", `해제 시작 응답에서 bindingHash·interactionUid를 얻지 못함: status=${st.status} err=${st.json?.error ?? "-"}`); continue; }
+        const hf = await F.req(F.HOST.api, "POST", "/api/v1/auth/dev-ai/disconnect/handoff", { json: { clientId: F.CLIENT_ID, disconnectKey: key, bindingHash, interactionUid }, headers: { authorization: `Bearer ${access}`, origin: F.FE_ORIGIN } });
+        if (hf.status !== 200 || !hf.json?.nonce) { rec(tag, "BLOCKED", `Identity 해제 핸드오프 발급 실패: status=${hf.status} err=${hf.json?.error ?? "-"} (Dev AI JWT로 /api/v1/auth/dev-ai/disconnect/handoff 호출. 빈 본문 404: 이 경로는 platform.identity.auth.enabled=true(Redis·JPA 제품 스택)에서만 마운트되고 Dev AI 동의 경로와 동시에 켤 수 없다(O1))`); continue; }
+        const consume = () => F.req(F.HOST.oauth, "POST", "/disconnect/consume", { json: { nonce: hf.json.nonce, interactionUid }, jar, headers: { origin: OAUTH } });
+        let cs, rf;
+        if (mode === "seq") cs = await consume(); else [cs, rf] = await Promise.all([consume(), refresh(tc.json.refresh_token)]);
+        await F.sleep(500);
+        const mcpAfter = await F.mcpCall(tc.json?.access_token, rpc(21, "tools/list"));
+        const rtAfter = await refresh(tc.json.refresh_token);
+        const rfSurvivor = rf?.status === 200 ? { mcp: (await F.mcpCall(rf.json.access_token, rpc(22, "tools/list"))).status, rt: (await refresh(rf.json.refresh_token)).status } : null;
+        const good = pre.status === 200 && cs.status === 200 && mcpAfter.status === 401 && rtAfter.status === 400 && (!rfSurvivor || (rfSurvivor.mcp === 401 && rfSurvivor.rt === 400));
+        rec(tag, good ? "PASS" : "FAIL", `해제 전 MCP=${pre.status} start=${st.status} handoff=${hf.status} consume=${cs.status}/${cs.json?.status ?? cs.json?.error ?? "-"} 해제 뒤 MCP=${mcpAfter.status} refresh=${rtAfter.status}${rf ? ` 동시refresh=${rf.status}` : ""}${rfSurvivor ? ` 동시refresh로 받은 토큰: MCP=${rfSurvivor.mcp} refresh=${rfSurvivor.rt}` : ""}`);
+      }
 
       // 만료: 발급 TTL을 설정할 수 없어, 저장된 실제 토큰의 만료 필드를 DynamoDB Local에서 직접 과거로 바꾼다(대체 절차).
       const D = newUser(); await registerVerified(D);
@@ -209,6 +229,7 @@ try {
   console.log(`FAIL     B-EXC 예외 | ${String(e).split("\n")[0].slice(0, 200)}`);
   rows.push({ id: "B-EXC", status: "FAIL" });
 } finally {
+  console.log(`INFO     B-X claude.ai 외부 접속 | 이름 해석 차단 + route abort. 응답 받은 claude.ai 요청=${claudeResponses}건, 시도한 경로=${claudeSeen.join(",") || "-"}`);
   const c = {}; for (const r of rows) c[r.status] = (c[r.status] ?? 0) + 1;
   console.log(JSON.stringify(c));
   await browser.close();

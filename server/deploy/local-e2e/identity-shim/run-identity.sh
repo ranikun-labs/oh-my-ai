@@ -12,6 +12,8 @@ export AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local AWS_REGION=ap-northea
 export PLATFORM_IDENTITY_ACCOUNT_STATUS_REGION=ap-northeast-2
 # P1(예정): lambda가 PLATFORM_ENVIRONMENT=dev 정확 일치를 요구한다. 지금 값을 넣어 둔다(로컬은 DEV 값을 흉내 낼 뿐 DEV 검증이 아니다).
 export PLATFORM_ENVIRONMENT=dev
+# 연결 해제 핸드오프 스위치(계약 §10.2.b 2·3단계). LOCAL_DISCONNECT=true일 때만 켠다.
+[ "${LOCAL_DISCONNECT:-false}" = "true" ] && export PLATFORM_IDENTITY_DISCONNECT_ENABLED=true
 export PLATFORM_IDENTITY_ACCOUNT_STATUS_TABLE="${LOCAL_TABLE_PREFIX:-local}-platform-account-status"
 export PLATFORM_IDENTITY_HANDOFF_TABLE="${LOCAL_TABLE_PREFIX:-local}-platform-identity-handoff"
 export PLATFORM_IDENTITY_ACCOUNT_STATUS_CLOCK_SKEW_SECONDS=30
