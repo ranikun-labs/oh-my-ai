@@ -423,3 +423,43 @@ INFO 3건: B-N5b-1i(계약 판단 대기), B-N5b-1ii(RC-2(c) 해당 판단, 검�
    - `B-FE-LOGOUT-FAMILY`만 실행기가 보낸다: FE 로그아웃 뒤 옛 refresh 쿠키를 되돌려 refresh를 요청해 거부되는지 본다(FE 함수는 로그아웃 상태에서 요청을 보내지 않는다). 탐침이 유효한지 로그아웃 전 대조 호출(200 기대)을 같이 본다. 이 탐침과 대조 호출은 FE 경로 증명이 아니다.
    - 기존 B-N8b, B-N9a, B-N9b는 지우지 않고 이름에 "API 직접 호출"을 붙였다.
 4. 하네스 한계: `attempts-e2e.mjs`는 이번에 고치지 않았다(998210e 기준 재확인 NOT_RUN).
+
+## 7차 전체 실행 결과 (run14, 2026-12-17)
+
+### 조합과 방식
+- 고정 SHA: 인증 API 998210e + Lambda 실행부 914c76c(로컬 통합 `integ/RPL-446-local-auth9` 9df0b2d, push 금지), OAuth·MCP 53c250c8e120835b459128a9564c2247d0f69062(코드는 2c7fe1ac와 같고 문서만 바뀜), FE ffa8889722f2d5b0f4e63615f88d2dfef57b3f4c. 하네스 HEAD는 실행 시점 1a91ab89.
+- 기동: `down.sh` -> `up.sh`로 새로 띄운 환경 1회. **Identity 기동 방식은 `lambda`(우회 없음)** 였다(`$RUN_DIR/identity-mode`=lambda, 활성 프로필 "lambda" 하나, SHIM_PROFILE_ONLY·SPRING_CONFIG_IMPORT 없음). 첫 기동에 성공해 bypass 방식은 실행하지 않았다(NOT_RUN). 기동 로그에 오류 0건, readiness UP.
+- 실행 끝에 `down.sh`로 정리했다.
+- 하네스 보조 클래스는 `-Dlocal.e2e.enabled=true`로 켰고 컴파일(javac)과 기동이 통과했다.
+
+### 결과
+| 실행 | PASS | FAIL | INFO | 비고 |
+|---|---|---|---|---|
+| browser-full-e2e | 42 | 1 | 5 | B-LOCK은 이 실행에서 PASS 4 + INFO 1(아래 거짓 PASS 점검 참고) |
+| auth-e2e | 23 | 0 | 0 | F1c를 `===`로 고친 판정으로 PASS(이메일 중복 쪽 notice 0->2, 로그인 ID 중복 쪽 0->1) |
+| lock-e2e(B-LOCK 단독, 같은 환경) | 4 | 0 | 1 | 거짓 PASS 방지(코드 확보·카운터 0 이상 확인)를 넣은 판정으로 재실행 |
+
+주요 항목
+- B-D1 PASS(start 303, handoff 200, consume 200 `completed`, 해제 뒤 MCP 401, refresh 400). B-D2 PASS(동시 refresh 200이 살아남았으나 그 토큰의 MCP 401, refresh 400).
+- B-F1a~f 모두 PASS: 신규·이메일 중복·로그인 ID 중복 응답이 모두 201 `{"status":"verification_required"}`, noticeCount 0->1, 중복 쪽 자격 로그인 401, 인증 메일 수 불변, 기존 계정 자격은 200.
+- B-FE-LOGIN, B-FE-REFRESH, B-FE-LOGOUT PASS: FE 모듈 함수가 보낸 요청이 모두 POST 200, Content-Type=application/json, 본문 2바이트(refresh·logout), login은 55바이트. FE 수정(ffa8889)으로 본문 없는 요청이 아니라 `{}` JSON을 보낸다. 415는 나오지 않았다.
+- **B-FE-LOGOUT-FAMILY: PASS로 찍혔으나 증거로 인정하지 않는다(미확인).** 노트의 "되돌린 쿠키 수=0"이 보여 주듯, 로그아웃 직전 쿠키를 한 개도 확보하지 못했다(`context.cookies(API)`가 URL 경로와 맞는 쿠키만 돌려주는데 refresh 쿠키는 세션 경로 한정이라 빠졌다). 옛 쿠키 없이 보낸 요청의 401은 Family 폐기의 증거가 아니다. 대조 호출(로그아웃 전 같은 탐침 200)은 정상이었다. 하네스 결함이며 고쳤다(호스트로 쿠키를 거르고, 0개면 BLOCKED로 기록). 고친 판정은 아직 실행하지 않았다(NOT_RUN, 다음 실행에서 확인). 서버 쪽 로그아웃 뒤 Family 폐기는 API 직접 호출 항목(B-N9b, auth-e2e A8·F4b)이 확인한다.
+- B-OWNER B, C(seq), C(race), D PASS(새 토큰 항목 1, 일치 1).
+- B-ACCT-SWITCH PASS(조건 충족: 로그인 재요구)이나 근거가 약하다. 흐름이 `oauth.devai.../session/end/confirm`(OAuth 세션 종료 확인 화면)에서 멈췄고 코드는 발급되지 않았다(steps=login,consent,stuck@session/end/confirm, 동의 화면 표시 계정 X·Y 모두 false). 이전 계정으로 코드가 나가지는 않았다는 것만 확인했다. 새 OAuth(53c250c)의 세션 종료 확인 단계를 하네스가 처리하지 않는다. 이 화면을 처리해 Y 코드 발급까지 보는 보강은 하지 않았다(범위 밖, 후속).
+- B-LOCK-1~4 PASS, B-LOCK-5 INFO(900초 경과는 앞당길 수 없음). 거짓 PASS 점검(검수 MINOR-1): 이 실행의 B-LOCK-1은 우편함에서 실제 코드를 꺼냈음(`실제 코드 확보=true`)을 조건에 포함한 PASS였고 카운터는 sent 1->1(0 이상)이었다. 따라서 B-LOCK-2~4의 "맞는 코드 거부(400)"와 "메일 수·코드 불변"은 실제 값 비교였다. 단독 재실행에서도 같다. 실제 코드나 카운터를 못 얻으면 이제 B-LOCK-2~5가 BLOCKED로 기록된다. 재발급 대기는 `RESEND_COOLDOWN_SECONDS`+1초로 바꿨다(이번 단독 실행 2초).
+- INFO 5건: B-N5b-1i(첫 흐름 access_denied, 계약 판단 대기), B-N5b-1ii(종료된 uid 재접근 403, RC-2(c) 판단 대기), B-F3b(관측), B-F5b(아래 FAIL과 연관), B-LOCK-5.
+- B-X PASS(claude.ai 응답 0건).
+
+### FAIL 1건
+| 항목 | 기대 | 실제 | 최초 실패 단계 | 구분 |
+|---|---|---|---|---|
+| B-OWNER E | 사용자 E의 `/token` 교환으로 새 AccessToken 항목 1개가 생기고 accountId가 E의 JWT sub와 같음 | 새 토큰 항목 0개 | E 사용자 블록: 같은 브라우저로 `/authorize`를 두 번 해서 코드 `ec`, `ec2`를 얻은 뒤(`ec2`는 resource 불일치 교환에 씀) `ec`를 교환하는 단계 | **미확정**(제품 변경 가능성과 하네스 시나리오 가정 모두 열려 있음) |
+
+- 증거: DynamoDB Local 읽기 전용 조회에서 E 계정(2ab931)의 코드가 2개(grant gBk7SJ는 소비됨, EXolDH는 미소비)이고 AccessToken 항목이 없다. B-F5b는 `ec` 교환 직후 MCP가 401이었다(이전 실행 run13에서는 같은 단계가 PASS였고 그때 OAuth는 5f38f5f). 같은 계정이 새로 `/authorize`해서 새 grant가 생기면 이전 grant의 토큰이 쓸 수 없게 되는 동작이 53c250c(login-once 등 변경 포함)에서 들어왔을 가능성이 있다. 교환 응답의 상태·오류는 기록하지 않았다.
+- 조치: 순서를 바꾸거나 시나리오를 빼지 않았다. 다음 실행에서 원인을 가르도록 B-OWNER 노트에 교환 응답 상태·오류 코드를 넣었다(NOT_RUN). OAuth 검수자의 판단이 필요하다(새 `/authorize`가 같은 계정의 이전 미교환 코드·grant를 무효화하는 것이 의도인지).
+- 영향: 같은 블록의 B-F5(코드 재사용 거부 400 invalid_grant)와 B-F7(resource 불일치 400 invalid_target)은 PASS이나, B-F5는 `ec`가 처음부터 무효였다면 재사용 거부의 증거가 약하다. B-F5b는 INFO다.
+
+### 하네스 수정 (이번 실행 뒤, 제품 코드 수정 없음)
+- B-LOCK을 `lock-block.mjs`로 분리(browser-full과 단독 `lock-e2e.mjs`가 공유), 거짓 PASS 방지와 쿨다운 대기 수정.
+- B-FE-LOGOUT-FAMILY: 항목 이름에 "(실행기 탐침, FE 경로 아님)" 추가, 쿠키 수집 결함 수정, 0개면 BLOCKED.
+- auth-e2e F1c `===`. B-OWNER 노트에 교환 응답 기록.

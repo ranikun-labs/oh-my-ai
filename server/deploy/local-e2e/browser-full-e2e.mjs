@@ -6,6 +6,7 @@
 import { createRequire } from "node:module";
 import { randomBytes } from "node:crypto";
 import * as F from "./lib-flow.mjs";
+import { runLock } from "./lock-block.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
@@ -125,9 +126,10 @@ const newTokenOwners = async (before) => (await scanTokens()).filter((i) => !bef
 async function withOwnerCheck(label, user, fn) {
   const before = new Set((await scanTokens()).map((i) => i.pk.S));
   const res = await fn();
+  const exchNote = `교환 응답=${res?.status ?? "-"}/${res?.json?.error ?? "-"}`; // 토큰이 안 생긴 이유를 가르기 위한 진단 기록(값은 없다)
   const sub = jwtSub((await F.login(user)).access);
   const owners = await newTokenOwners(before);
-  rec(`B-OWNER ${label} 발급 토큰의 계정이 로그인 사용자의 sub와 같음`, owners.length > 0 && owners.every((o) => o === sub) ? "PASS" : "FAIL", `새 토큰 항목=${owners.length} 일치=${owners.filter((o) => o === sub).length}`);
+  rec(`B-OWNER ${label} 발급 토큰의 계정이 로그인 사용자의 sub와 같음`, owners.length > 0 && owners.every((o) => o === sub) ? "PASS" : "FAIL", `새 토큰 항목=${owners.length} 일치=${owners.filter((o) => o === sub).length} ${exchNote}`);
   return res;
 }
 
@@ -377,7 +379,7 @@ try {
     const onFail = (q) => { const u = new URL(q.url()); if (wantPath.test(u.pathname)) calls.push({ op: u.pathname.split("/").pop(), method: q.method(), status: `요청 실패(${q.failure()?.errorText ?? "-"})`, ct: q.headers()["content-type"] ?? "(없음)", bodyLen: (q.postData() ?? "").length }); };
     page.on("response", onResp); page.on("requestfailed", onFail);
     const fmt = (op, from) => calls.slice(from).filter((c) => c.op === op).map((c) => `${c.method} ${c.status} Content-Type=${c.ct} 본문=${c.bodyLen}바이트`).join(" | ") || "(요청 없음)";
-    const apiCookies = async () => context.cookies(API);
+    const apiCookies = async () => (await context.cookies()).filter((c) => c.domain.replace(/^\./, "") === F.HOST.api); // context.cookies(API)는 URL 경로와 맞는 쿠키만 줘서 경로가 한정된 refresh 쿠키가 빠졌다(6차 실행: 0개). 호스트로 거른다
     const feCall = async (fn, arg) => { const r = await page.evaluate(fn, arg); await page.waitForTimeout(300); return r; }; // 네트워크 이벤트가 evaluate 결과보다 늦게 오는 경우를 흡수한다
     try {
       const m0 = calls.length;
@@ -407,45 +409,16 @@ try {
         // 옛 refresh 쿠키를 되돌려 같은 Family를 다시 쓴다. 로그아웃이 서버 Family를 폐기했다면 거부되어야 한다.
         await context.clearCookies(); await context.addCookies(beforeLogout);
         const replay = await post0("/session/refresh", {});
-        rec("B-FE-LOGOUT-FAMILY FE 로그아웃 뒤 옛 refresh 쿠키로 refresh 요청이 거부됨(서버 Family 폐기)", ctl.status === 200 && [400, 401, 403].includes(replay.status) ? "PASS" : "FAIL", `대조(로그아웃 전 같은 탐침)=${ctl.status} 옛 쿠키 재사용(FE 로그아웃 뒤)=${replay.status} 되돌린 쿠키 수=${beforeLogout.length}`);
+        if (beforeLogout.length === 0) rec("B-FE-LOGOUT-FAMILY FE 로그아웃 뒤 옛 refresh 쿠키로 refresh 요청이 거부됨(서버 Family 폐기)(실행기 탐침, FE 경로 아님)", "BLOCKED", `로그아웃 직전 쿠키를 한 개도 확보하지 못해 옛 쿠키 재사용을 시험할 수 없다(쿠키 없이 401은 증거가 아니다). 옛 쿠키 없이 요청=${replay.status}`);
+        else rec("B-FE-LOGOUT-FAMILY FE 로그아웃 뒤 옛 refresh 쿠키로 refresh 요청이 거부됨(서버 Family 폐기)(실행기 탐침, FE 경로 아님)", ctl.status === 200 && [400, 401, 403].includes(replay.status) ? "PASS" : "FAIL", `대조(로그아웃 전 같은 탐침)=${ctl.status} 옛 쿠키 재사용(FE 로그아웃 뒤)=${replay.status} 되돌린 쿠키 수=${beforeLogout.length}`);
       }
     } catch (e) {
       rec("B-FE-EXC FE 클라이언트 경로 실행 중 예외(모듈 import 실패 포함)", "FAIL", String(e).split("\n")[0].slice(0, 200));
     } finally { page.off("response", onResp); page.off("requestfailed", onFail); }
   }
 
-  // ---- B-LOCK: 인증 코드 시도 상한 뒤 15분 임시 제한(인증 API 998210e) ----
-  // 시도 상한 도달 -> 맞는 코드도 거부 -> 재발급해도 메일이 늘지 않음. 15분(기본 900초) 경과는 시간을 앞당길 수 없어 INFO다.
-  // 인증 서버를 ATTEMPT_LOCKOUT_SECONDS(짧은 값)로 띄우고 같은 값을 이 실행기에도 주면 경과 뒤 재발급·인증까지 실제로 확인한다(기본값 검증은 아니다).
-  {
-    const L = newUser();
-    await F.apiPost("/signup", L);
-    await F.apiPost("/email-verification/request", { loginId: L.loginId });
-    const real = await peek(L.email);
-    const c0 = await counts(L.email);
-    const maxAttempts = Number(process.env.MAX_ATTEMPTS ?? 5);
-    const wrong = real === "000000" ? "111111" : "000000";
-    const wrongs = [];
-    for (let i = 0; i < maxAttempts; i++) wrongs.push((await F.apiPost("/email-verification/confirm", { loginId: L.loginId, code: wrong })).status);
-    ok("B-LOCK-1 틀린 코드를 시도 상한(MAX_ATTEMPTS)만큼 제출하면 모두 거부", real !== null && wrongs.every((x) => x >= 400), `상한=${maxAttempts} 응답=${wrongs.join(",")}`);
-    const good = await F.apiPost("/email-verification/confirm", { loginId: L.loginId, code: real });
-    ok("B-LOCK-2 상한 도달 뒤에는 맞는 코드도 거부", good.status >= 400, `status=${good.status}`);
-    await F.sleep(1500); // 재발급 쿨다운(기본 1초)을 넘긴다. 쿨다운이 아니라 임시 제한 때문에 막히는지 보기 위함이다.
-    const re = await F.apiPost("/email-verification/request", { loginId: L.loginId });
-    const c1 = await counts(L.email);
-    ok("B-LOCK-3 임시 제한 중 재발급 요청에도 새 메일이 나가지 않고 코드가 그대로임", c1.sent === c0.sent && (await peek(L.email)) === real, `재발급 응답=${re.status} 메일 수 ${c0.sent}->${c1.sent}`);
-    const good2 = await F.apiPost("/email-verification/confirm", { loginId: L.loginId, code: real });
-    ok("B-LOCK-4 재발급 요청 뒤에도 맞는 코드가 거부됨(재발급으로 제한이 풀리지 않음)", good2.status >= 400, `status=${good2.status}`);
-    const lockSec = Number(process.env.ATTEMPT_LOCKOUT_SECONDS ?? 0);
-    if (lockSec > 0 && lockSec <= 120) {
-      await F.sleep((lockSec + 2) * 1000);
-      await F.apiPost("/email-verification/request", { loginId: L.loginId });
-      const c2 = await counts(L.email);
-      const fresh = await peek(L.email);
-      const done = fresh && fresh !== real ? await F.apiPost("/email-verification/confirm", { loginId: L.loginId, code: fresh }) : { status: 0 };
-      ok(`B-LOCK-5 임시 제한 경과(서버를 ${lockSec}초로 줄여 띄운 구성) 뒤 새 코드 발급·인증 성공`, c2.sent === c1.sent + 1 && done.status === 200, `메일 수 ${c1.sent}->${c2.sent} 새 코드 인증=${done.status}(기본 900초 값 검증은 아니다)`);
-    } else rec("B-LOCK-5 15분(900초) 경과 뒤 새 코드 발급·재시도", "INFO", "시간을 앞당길 수 없어 이번 실행에서 확인하지 않음. 서버·실행기에 ATTEMPT_LOCKOUT_SECONDS를 줄여 주면 경과 구간만 별도로 확인할 수 있다");
-  }
+  // ---- B-LOCK: 인증 코드 시도 상한 뒤 15분 임시 제한(인증 API 998210e). 본문은 lock-block.mjs(단독 실행은 lock-e2e.mjs) ----
+  await runLock({ F, rec, ok, peek, counts, newUser, blocked });
 } catch (e) {
   console.log(`FAIL     B-EXC 예외 | ${String(e).split("\n")[0].slice(0, 200)}`);
   rows.push({ id: "B-EXC", status: "FAIL" });

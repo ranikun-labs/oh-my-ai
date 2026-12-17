@@ -95,7 +95,7 @@ const nd0 = await peekCounts(otherEmail);
 r = await call("POST", `${BASE}/signup`, { body: { loginId, email: otherEmail, password: otherPw } });
 const nd1 = await peekCounts(otherEmail);
 check("F1b", "같은 이메일·같은 로그인 ID 각각 새 가입과 같은 응답(201 verification_required)", s1 === 201 && same1 && r.status === 201 && JSON.stringify(r.json) === JSON.stringify(newBody), `sameEmail=${s1} sameLoginId=${r.status}`);
-check("F1c", "중복마다 DEV 우편함 noticeCount가 1 늘어남(안내 메일)", nc1.notice >= nc0.notice + 2 && nd1.notice === nd0.notice + 1, `이메일 중복 쪽 notice ${nc0.notice}->${nc1.notice}(2건 제출: 같은 이메일 2회) 로그인 ID 중복 쪽 notice ${nd0.notice}->${nd1.notice}`);
+check("F1c", "중복마다 DEV 우편함 noticeCount가 1 늘어남(안내 메일)", nc1.notice === nc0.notice + 2 && nd1.notice === nd0.notice + 1, `이메일 중복 쪽 notice ${nc0.notice}->${nc1.notice}(2건 제출: 같은 이메일 2회) 로그인 ID 중복 쪽 notice ${nd0.notice}->${nd1.notice}`);
 r = await call("POST", `${BASE}/session/login`, { body: { loginId: otherLogin, password: otherPw } });
 const dupLogin = r.status;
 r = await call("POST", `${BASE}/session/login`, { body: { loginId, password: otherPw } });
