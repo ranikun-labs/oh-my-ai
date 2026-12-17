@@ -1,18 +1,14 @@
 #!/usr/bin/env node
 // RPL-534: PR에서 테스트를 숨기는 변경을 찾는 보조 장치(보안 경계가 아니다).
-//  - 테스트 파일 삭제, 실행 대상 밖으로 이름 변경(rename), 테스트 케이스(test/it/describe) 수 감소
-//  - skip/only/todo 추가: test.skip·it.only 형태와 node:test 옵션 객체({ skip, only, todo })
-//  - 기대값(assert/expect 줄)만 바뀌고 다른 코드는 없는 변경(휴리스틱)
-//
-// 판정은 고정 Base·HEAD의 실제 파일 원문으로 한다(주석·문자열·정규식 원문을 그대로 둔다).
-// diff는 변경 위치만 준다(HEAD 기준 추가 줄 번호와 삭제 위치). 줄을 이어 붙이거나 주석을 지우지 않는다.
-// 위반으로 치는 조건(이번 변경으로 생긴 것만):
-//  - HEAD 원문에서 패턴이 맞은 구간이 추가된 줄과 겹친다.
-//  - 또는 그 구간 안에 삭제 위치가 들어 있다(줄 삭제로 실행 표현이 새로 이어진 경우).
-//  - 또는 HEAD의 패턴 수가 Base보다 많다.
-// 변경되지 않은 기존 skip은 위반이 아니다. 순수 주석 변경도 패턴이 있으면 검사 대상이다(수용된 오탐).
-// 근거 줄 "테스트 계약 변경 근거: <사유>"가 같은 줄에 있으면 통과한다(PR 전체 커밋 범위, 알려진 한계).
-// 근거 줄은 PR 작성자가 쓰므로 실수 방지 장치이지 보안 경계가 아니다.
+// 등급은 두 가지다. 강제 범위는 Owner 결정(B안)으로 줄였다.
+//  - BLOCK(CI 실패): 테스트 파일 삭제, 실행 대상(scripts/test-*) 밖으로 이름 변경.
+//    판정은 Git 변경 메타데이터(git diff -M --name-status)만 쓴다.
+//  - ADVISORY(안내, exit 0): 테스트 케이스 수 감소, skip/only/todo 추가, 기대값 줄만 바뀐 변경 등 휴리스틱.
+//    휴리스틱 로직은 그대로 두고 등급만 낮췄다. 테스트 실행 의미 전체를 정규식으로 분석하지 않는다.
+// 판정 입력은 고정 Base(merge-base)와 HEAD의 실제 파일 원문이다. diff는 변경 위치만 준다.
+// 근거 줄 "테스트 계약 변경 근거: <사유>"(같은 줄에 사유)는 BLOCK만 면제한다.
+//  - 근거 줄은 PR 작성자가 쓰는 자기 선언이다. 독립 승인이 아니며 보안 경계도 아니다.
+//  - PR 전체 커밋 범위를 본다(알려진 한계).
 //
 // 사용법: node scripts/ci/check-test-contract-changes.mjs --base <sha> --head <sha>
 import { spawnSync } from 'node:child_process';
@@ -31,6 +27,8 @@ const SKIP_CALL = /\b(?:describe|it|test|suite)\s*\.\s*(?:skip|only)\s*\(|\b(?:x
 const SKIP_OPTION = /\b(?:skip|only|todo)\s*:\s*(?!false\b)\S|\{\s*(?:skip|only|todo)\s*[,}]/g;
 const CASE_START = /\b(?:test|it|describe)\s*\(/g;
 const ASSERT_LIKE = /\b(?:assert|expect|equal|deepEqual|strictEqual|deepStrictEqual|match|ok)\b|===|!==|\.toBe\(|\.toEqual\(/;
+// BLOCK으로 치는 코드. 나머지 코드는 ADVISORY다(Owner 결정 B안).
+const BLOCK_CODES = new Set(['TEST_FILE_DELETED', 'TEST_FILE_MOVED_OUT']);
 const HUNK_HEADER = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
 
 function isBlank(line) {
@@ -143,8 +141,12 @@ export function analyzeTestContractChanges(files, commitMessages = []) {
     }
   }
   const justified = commitMessages.some(message => JUSTIFICATION.test(message));
-  if (violations.length === 0) return { status: 'PASS', violations, justified };
-  return { status: justified ? 'PASS_JUSTIFIED' : 'FAIL', violations, justified };
+  const graded = violations.map(v => ({ ...v, severity: BLOCK_CODES.has(v.code) ? 'BLOCK' : 'ADVISORY' }));
+  const blockCount = graded.filter(v => v.severity === 'BLOCK').length;
+  const advisoryCount = graded.length - blockCount;
+  // 근거 줄은 BLOCK만 면제한다. ADVISORY만 있으면 근거와 무관하게 PASS다.
+  if (blockCount === 0) return { status: 'PASS', violations: graded, justified, blockCount, advisoryCount };
+  return { status: justified ? 'PASS_JUSTIFIED' : 'FAIL', violations: graded, justified, blockCount, advisoryCount };
 }
 
 // `git diff -M --unified=0` 출력을 파일별로 나눈다.
@@ -215,6 +217,29 @@ export function parseUnifiedDiff(text) {
   return files;
 }
 
+// `git diff -M --name-status` 출력을 새 경로 기준 맵으로 만든다. BLOCK 판정의 메타데이터 근거다.
+// 형식: M\t경로, A\t경로, D\t경로, R<점수>\t옛경로\t새경로. 복사(C)는 추가로 본다.
+export function parseNameStatus(text) {
+  const map = new Map();
+  for (const line of text.split('\n')) {
+    if (line.length === 0) continue;
+    const parts = line.split('\t');
+    const code = parts[0].charAt(0);
+    if (code === 'R') {
+      map.set(parts[2], { status: 'renamed', oldPath: parts[1] });
+    } else if (code === 'C') {
+      map.set(parts[2], { status: 'added', oldPath: parts[2] });
+    } else if (code === 'D') {
+      map.set(parts[1], { status: 'deleted', oldPath: parts[1] });
+    } else if (code === 'A') {
+      map.set(parts[1], { status: 'added', oldPath: parts[1] });
+    } else {
+      map.set(parts[1], { status: 'modified', oldPath: parts[1] });
+    }
+  }
+  return map;
+}
+
 function gitIn(cwd, args) {
   const result = spawnSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   if (result.status !== 0) {
@@ -234,11 +259,16 @@ export function checkRange({ cwd = repoRoot, base, head }) {
   const mergeBase = gitIn(cwd, ['merge-base', base, head]).trim();
   const diff = gitIn(cwd, ['diff', '-M', '--unified=0', '--no-color', mergeBase, head]);
   const messages = gitIn(cwd, ['log', '--format=%B%x00', `${mergeBase}..${head}`]).split('\0');
-  const files = parseUnifiedDiff(diff).map(file => ({
-    ...file,
-    headText: file.status === 'deleted' ? null : showOrNull(cwd, head, file.path),
-    baseText: file.status === 'added' ? null : showOrNull(cwd, mergeBase, file.oldPath),
-  }));
+  // 삭제·이름 변경·추가 여부는 --name-status -M 메타데이터를 기준으로 덮어쓴다.
+  const meta = parseNameStatus(gitIn(cwd, ['diff', '-M', '--name-status', '--no-color', mergeBase, head]));
+  const files = parseUnifiedDiff(diff).map(parsed => {
+    const file = meta.has(parsed.path) ? { ...parsed, ...meta.get(parsed.path) } : parsed;
+    return {
+      ...file,
+      headText: file.status === 'deleted' ? null : showOrNull(cwd, head, file.path),
+      baseText: file.status === 'added' ? null : showOrNull(cwd, mergeBase, file.oldPath),
+    };
+  });
   return analyzeTestContractChanges(files, messages);
 }
 
@@ -258,15 +288,15 @@ function main() {
   const opts = parseArgs(process.argv.slice(2));
   const result = checkRange({ cwd: opts.repo, base: opts.base, head: opts.head });
   for (const v of result.violations) {
-    console.log(`[${v.code}] ${v.path}: ${v.detail}`);
+    console.log(`[${v.severity}] ${v.code} ${v.path}: ${v.detail}`);
   }
+  console.log(`test-contract check: ${result.status} (block ${result.blockCount}, advisory ${result.advisoryCount})`);
   if (result.status === 'FAIL') {
     console.error(
-      '::error::테스트 계약 변경이 감지됐다. 커밋 본문에 "테스트 계약 변경 근거: <사유>" 줄을 같은 줄 사유와 함께 추가하거나 변경을 되돌려라.',
+      '::error::테스트 파일 삭제 또는 실행 대상 밖 이동이 감지됐다. 되돌리거나 커밋 본문에 "테스트 계약 변경 근거: <사유>" 줄을 같은 줄 사유와 함께 추가하라(작성자 자기 선언).',
     );
     process.exit(1);
   }
-  console.log(`test-contract check: ${result.status} (${result.violations.length} finding(s))`);
 }
 
 const isDirectRun = (() => {
