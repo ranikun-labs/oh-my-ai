@@ -31,7 +31,11 @@ const COOKIE_PARAM = "/test/oauth/cookie-keys";
 const ORIGIN = "https://oauth.example.invalid";
 const RETURN_URL = "https://app.example.invalid/settings";
 const ISSUER_DEFAULT = "https://oauth.devai.ranikunlabs.com";
-const REQUIRED_ENV = ["OAUTH_ISSUER", "OAUTH_RESOURCE_ID", "OAUTH_CLIENT_ID", "OAUTH_TOKEN_TABLE", "OAUTH_ACCOUNT_STATUS_TABLE", "OAUTH_CONSENT_TABLE", "OAUTH_PROVIDER_JWK_PARAM", "OAUTH_COOKIE_KEYS_PARAM"];
+const REQUIRED_ENV = ["OAUTH_ISSUER", "OAUTH_RESOURCE_ID", "OAUTH_CLIENT_ID", "OAUTH_TOKEN_TABLE", "OAUTH_ACCOUNT_STATUS_TABLE", "OAUTH_CONSENT_TABLE", "OAUTH_PROVIDER_JWK_PARAM", "OAUTH_COOKIE_KEYS_PARAM", "OAUTH_CONSENT_PATH", "OAUTH_IDENTITY_LOGIN_URL", "OAUTH_HANDOFF_TABLE"];
+// RPL-447 G3 로그인 설정 예시값(시험 전용 example 도메인. 운영 값은 코드·커밋에 넣지 않는다).
+const CONSENT_PATH = "/oauth/interaction";
+const IDENTITY_LOGIN_URL = "https://identity.example.invalid/login";
+const TABLE_HANDOFF = "test-handoff-table";
 const HEAD_SHA = spawnSync("git", ["-C", ROOT, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
 
 // 가짜 aws. 호출 줄을 기록하고, 상태는 $FAKE_STATE 아래 표식 파일로 흉내 낸다.
@@ -163,6 +167,9 @@ function run(ctx, args, { enable = true, fnExists = 0, url = 0, roleExists = 1, 
     OAUTH_CONSENT_TABLE: TABLE_CONSENT,
     OAUTH_PROVIDER_JWK_PARAM: JWK_PARAM,
     OAUTH_COOKIE_KEYS_PARAM: COOKIE_PARAM,
+    OAUTH_CONSENT_PATH: CONSENT_PATH,
+    OAUTH_IDENTITY_LOGIN_URL: IDENTITY_LOGIN_URL,
+    OAUTH_HANDOFF_TABLE: TABLE_HANDOFF,
     ...extraEnv,
   };
   for (const k of omitEnv) delete env[k];
@@ -324,7 +331,7 @@ test("ON: OAUTH_RESOURCE_ID가 https가 아니면 AWS 호출 없이 중단한다
   assert.equal(r.calls, "");
 });
 
-test("ON: 환경변수 값은 stdout·stderr·호출 인자에 나오지 않고, 함수 환경 파일에는 조립이 읽는 이름 8개만 있다", () => {
+test("ON: 환경변수 값은 stdout·stderr·호출 인자에 나오지 않고, 함수 환경 파일에는 조립이 읽는 이름 11개만 있다", () => {
   const ctx = setup();
   const r = run(ctx, ["deploy", "--account", ACCOUNT]);
   assert.equal(r.status, 0, r.stderr);
@@ -340,7 +347,7 @@ test("ON: 환경변수 값은 stdout·stderr·호출 인자에 나오지 않고,
   assert.equal(env.Variables.OAUTH_PROVIDER_JWK_PARAM, JWK_PARAM); // Parameter 이름만, 비밀값 아님
 });
 
-test("ON: OAUTH_ORIGIN과 OAUTH_DISCONNECT_RETURN_URL을 함께 주면 10개가 들어가고, 하나만 주면 AWS 호출 없이 중단한다", () => {
+test("ON: OAUTH_ORIGIN과 OAUTH_DISCONNECT_RETURN_URL을 함께 주면 13개가 들어가고, 하나만 주면 AWS 호출 없이 중단한다", () => {
   const ctx = setup();
   const r = run(ctx, ["deploy", "--account", ACCOUNT], { extraEnv: { OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL } });
   assert.equal(r.status, 0, r.stderr);
