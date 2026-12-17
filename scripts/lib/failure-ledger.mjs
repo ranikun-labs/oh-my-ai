@@ -4,6 +4,7 @@
 // 실패 이력을 기록한다. 판정은 decideTwoFailureStop을 그대로 호출한다(새 판정기 없음).
 // 저장은 user-local 상태 루트의 worktree별 파일이며, 쓰기는 withPhysicalStateLock 아래에서만 한다.
 // 이벤트는 수정·삭제하지 않는다(append-only 논리). 물리 파일은 락 아래에서 원자적으로 다시 쓴다.
+// 읽을 때마다 모든 이벤트를 검증한다. 하나라도 어긋나면 덮어쓰지 않고 손상으로 멈춘다(fail closed).
 import {
   decideTwoFailureStop,
 } from "./f4-execution-capability.mjs";
@@ -18,11 +19,22 @@ export const LEDGER_FILE = "diagnostics/failure-ledger.json";
 export const LEDGER_VERSION = 1;
 export const MAX_EVENTS_PER_SCOPE = 200;
 
-const SCOPE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+// Jira 키는 대문자 그대로 쓴다. 그 밖의 scope는 소문자로 정규화한다.
+// 소문자 Jira 형태(예: rpl-534)와 task-12 같은 형태는 Jira 키로 보고 거부한다(계약 문서 참조).
+const JIRA_SCOPE_PATTERN = /^[A-Z][A-Z0-9]+-[0-9]+$/;
+const JIRA_SHAPED_ANY_CASE_PATTERN = /^[a-z][a-z0-9]+-[0-9]+$/i;
+const TASK_SCOPE_PATTERN = /^[a-z0-9][a-z0-9._:/-]{0,127}$/;
 const INVARIANT_KEY_PATTERN = /^[a-z0-9:_-]{1,128}$/;
 const CLASS_PATTERN = /^[a-z][a-z_]{0,31}$/;
 const SHA_PATTERN = /^[0-9a-f]{7,64}$/;
 const SOURCES = new Set(["writer", "review", "ci"]);
+const KINDS = new Set(["failure", "approach_change", "clear"]);
+// 저장 대상 필드 목록. 이 밖의 필드가 있으면 손상으로 본다.
+const EVENT_FIELDS = {
+  failure: ["seq", "ts", "scope", "kind", "invariant_key", "source", "class", "strategy", "head_sha"],
+  approach_change: ["seq", "ts", "scope", "kind", "invariant_key", "by", "reason", "new_strategy", "ref"],
+  clear: ["seq", "ts", "scope", "kind", "by", "reason"],
+};
 // 비밀처럼 보이는 문자열은 저장하지 않는다. 자유 텍스트는 길이 상한과 한 줄 규칙도 적용한다.
 const SENSITIVE_PATTERN = /(password|passwd|secret|api[_-]?key|authorization)\s*[:=]|bearer\s+[A-Za-z0-9._-]{8,}|-----BEGIN|gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}/i;
 
@@ -58,11 +70,21 @@ function requiredOneLine(name, value, maxLength) {
   return text;
 }
 
-function validateScope(scope) {
-  if (typeof scope !== "string" || !SCOPE_PATTERN.test(scope)) {
-    throw fail("scope_invalid", "scope must be a task id or Jira key (letters, digits, . _ : / -)");
+// scope 정규화 계약: 대문자 Jira 키는 그대로, 그 밖의 형식은 소문자로 바꾼 뒤 허용 문자만 받는다.
+function normalizeScope(scope) {
+  if (typeof scope !== "string") {
+    throw fail("scope_invalid", "scope must be a string");
   }
-  return scope;
+  const text = scope.trim();
+  if (JIRA_SCOPE_PATTERN.test(text)) return text;
+  if (JIRA_SHAPED_ANY_CASE_PATTERN.test(text)) {
+    throw fail("scope_invalid", "Jira 형태 scope는 대문자로 입력해야 합니다(예: RPL-534)");
+  }
+  const lowered = text.toLowerCase();
+  if (!TASK_SCOPE_PATTERN.test(lowered)) {
+    throw fail("scope_invalid", "scope must be a Jira key (e.g. RPL-534) or a task id (letters, digits, . _ : / -)");
+  }
+  return lowered;
 }
 
 // 누락은 null(UNKNOWN 처리 대상), 형식 위반은 예외다. 누락을 STOP으로 바꾸지 않는다.
@@ -101,6 +123,57 @@ function readClass(value) {
   return value;
 }
 
+function normalizeStrategy(text) {
+  return text.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function isOneLineText(value, maxLength) {
+  return typeof value === "string" && value.trim() !== "" && value.length <= maxLength && !/[\r\n\0]/.test(value);
+}
+
+function corrupt(detail) {
+  return fail("ledger_corrupt", `the failure ledger is invalid (${detail}); it was not modified. Owner 수동 복구 절차 필요`);
+}
+
+// 이벤트 하나하나를 검증한다. 하나라도 어긋나면 판정에 쓰지 않고 멈춘다.
+function validateStoredEvents(events) {
+  events.forEach((event, index) => {
+    const label = `event ${index + 1}`;
+    if (event === null || typeof event !== "object" || Array.isArray(event)) {
+      throw corrupt(`${label} is not an object`);
+    }
+    if (!KINDS.has(event.kind)) throw corrupt(`${label} has an unknown kind`);
+    const allowed = EVENT_FIELDS[event.kind];
+    const keys = Object.keys(event);
+    if (keys.length !== allowed.length || keys.some(key => !allowed.includes(key))) {
+      throw corrupt(`${label} has unexpected fields`);
+    }
+    if (event.seq !== index + 1) throw corrupt(`${label} has a non-sequential seq`);
+    if (typeof event.ts !== "string" || Number.isNaN(Date.parse(event.ts))) throw corrupt(`${label} has an invalid ts`);
+    try {
+      if (normalizeScope(event.scope) !== event.scope) throw new Error("not canonical");
+    } catch {
+      throw corrupt(`${label} has an invalid scope`);
+    }
+    if (event.kind === "failure") {
+      if (!INVARIANT_KEY_PATTERN.test(event.invariant_key ?? "")) throw corrupt(`${label} has an invalid invariant_key`);
+      if (!SOURCES.has(event.source)) throw corrupt(`${label} has an invalid source`);
+      if (!isOneLineText(event.strategy, 300)) throw corrupt(`${label} has an invalid strategy`);
+      if (event.class !== null && !CLASS_PATTERN.test(event.class ?? "")) throw corrupt(`${label} has an invalid class`);
+      if (event.head_sha !== null && !SHA_PATTERN.test(event.head_sha ?? "")) throw corrupt(`${label} has an invalid head_sha`);
+    } else if (event.kind === "approach_change") {
+      if (!INVARIANT_KEY_PATTERN.test(event.invariant_key ?? "")) throw corrupt(`${label} has an invalid invariant_key`);
+      if (!isOneLineText(event.by, 64)) throw corrupt(`${label} has an invalid by`);
+      if (!isOneLineText(event.reason, 300)) throw corrupt(`${label} has an invalid reason`);
+      if (!isOneLineText(event.new_strategy, 300)) throw corrupt(`${label} has an invalid new_strategy`);
+      if (!isOneLineText(event.ref, 300)) throw corrupt(`${label} has an invalid ref`);
+    } else {
+      if (!isOneLineText(event.by, 64)) throw corrupt(`${label} has an invalid by`);
+      if (!isOneLineText(event.reason, 300)) throw corrupt(`${label} has an invalid reason`);
+    }
+  });
+}
+
 function loadState(location) {
   const text = readUserLocalState(location);
   if (text === null) return { version: LEDGER_VERSION, events: [] };
@@ -109,11 +182,15 @@ function loadState(location) {
     parsed = JSON.parse(text);
   } catch {
     // 손상된 장부를 빈 장부로 덮어쓰면 정지 이력이 사라진다. 실패 닫힘(fail closed)으로 멈춘다.
-    throw fail("ledger_corrupt", "the failure ledger is not valid JSON; it was not modified");
+    throw corrupt("not valid JSON");
   }
-  if (!parsed || parsed.version !== LEDGER_VERSION || !Array.isArray(parsed.events)) {
-    throw fail("ledger_corrupt", "the failure ledger has an unexpected shape; it was not modified");
+  if (!parsed || typeof parsed !== "object" || parsed.version !== LEDGER_VERSION || !Array.isArray(parsed.events)) {
+    throw corrupt("unexpected top-level shape");
   }
+  if (Object.keys(parsed).some(key => key !== "version" && key !== "events")) {
+    throw corrupt("unexpected top-level fields");
+  }
+  validateStoredEvents(parsed.events);
   return parsed;
 }
 
@@ -125,6 +202,7 @@ function locate(cwd, options) {
 }
 
 // scope의 마지막 clear 이후, 같은 key의 마지막 approach-change 이후 실패만 센다.
+// clear 기록은 더 이상 만들지 않는다(recordClear는 거부). 이전 형식이 남아 있을 때만 읽는다.
 function countWindow(events, scope, key) {
   const scoped = events.filter(event => event.scope === scope);
   let clearIndex = -1;
@@ -139,6 +217,17 @@ function countWindow(events, scope, key) {
     .slice(startIndex)
     .filter(event => event.kind === "failure" && event.invariant_key === key);
   return { failures, lastChange };
+}
+
+// 같은 scope·key에서 지금까지 시도했거나 승인된 전략 전체(정규화). 전략 중복 판정에 쓴다.
+function historicalStrategies(events, scope, key) {
+  const seen = new Set();
+  for (const event of events) {
+    if (event.scope !== scope || event.invariant_key !== key) continue;
+    if (event.kind === "failure") seen.add(normalizeStrategy(event.strategy));
+    if (event.kind === "approach_change") seen.add(normalizeStrategy(event.new_strategy));
+  }
+  return seen;
 }
 
 function decide(events, scope, key) {
@@ -209,12 +298,18 @@ function unknownResult(scope, key) {
   };
 }
 
-function appendEvent(location, scope, event) {
+// guard는 같은 락 안에서 기록 직전에 실행된다. 판정과 기록 사이에 다른 프로세스가 끼어들지 못한다.
+function appendEvent(location, scope, event, guard) {
   return withPhysicalStateLock(location, () => {
     const state = loadState(location);
+    if (guard) guard(state);
     const scopedCount = state.events.filter(item => item.scope === scope).length;
     if (scopedCount >= MAX_EVENTS_PER_SCOPE) {
-      throw fail("scope_entry_limit", `the scope already has ${MAX_EVENTS_PER_SCOPE} ledger events`);
+      // 자동 삭제하지 않는다. 기존 기록은 그대로 보존하고 Owner 수동 복구로만 넘긴다.
+      throw fail(
+        "scope_entry_limit",
+        `CRITICAL: scope 장부가 상한(${MAX_EVENTS_PER_SCOPE}건)에 도달해 새 기록을 막았습니다. 기존 기록은 보존됩니다(자동 삭제 없음). Owner 수동 복구 절차 필요(계약 문서 "반복 실패 장부").`,
+      );
     }
     const stored = { seq: state.events.length + 1, ...event };
     state.events.push(stored);
@@ -227,7 +322,7 @@ function appendEvent(location, scope, event) {
  * 실패 1건을 기록하고 판정을 돌려준다. invariant_key가 없으면 저장하지 않고 UNKNOWN을 돌려준다.
  */
 export function recordFailure(cwd, input = {}, options = {}) {
-  const scope = validateScope(input.scope);
+  const scope = normalizeScope(input.scope);
   // 키 누락은 다른 필드 검증보다 먼저 UNKNOWN으로 끝낸다. 저장하지 않는다.
   const key = readInvariantKey(input.invariantKey);
   if (key === null) return unknownResult(scope, key);
@@ -254,16 +349,20 @@ export function recordFailure(cwd, input = {}, options = {}) {
 
 /** 저장된 장부에서 scope와 key의 최신 실패를 판정한다. 기록은 하지 않는다. */
 export function evaluateFailure(cwd, input = {}, options = {}) {
-  const scope = validateScope(input.scope);
+  const scope = normalizeScope(input.scope);
   const key = readInvariantKey(input.invariantKey);
   if (key === null) return unknownResult(scope, key);
   const location = locate(cwd, options);
   return withPhysicalStateLock(location, () => decide(loadState(location).events, scope, key));
 }
 
-/** 전략을 바꿨음을 감사 기록으로 남긴다. 이후 같은 key의 카운트는 새 전략 기준으로 다시 센다. */
+/**
+ * 전략 변경을 감사 기록으로 남긴다. 두 가지는 거부한다(fail closed).
+ * - 현재 판정이 CHECKPOINT: 독립 설계 재검토 상태이므로 전략 변경으로 풀 수 없다.
+ * - new_strategy가 이전에 시도·승인한 전략과 같다(정규화 비교).
+ */
 export function recordApproachChange(cwd, input = {}, options = {}) {
-  const scope = validateScope(input.scope);
+  const scope = normalizeScope(input.scope);
   const key = requireInvariantKey(input.invariantKey);
   const by = requiredOneLine("by", input.by, 64);
   const reason = requiredOneLine("reason", input.reason, 300);
@@ -279,22 +378,31 @@ export function recordApproachChange(cwd, input = {}, options = {}) {
     reason,
     new_strategy: newStrategy,
     ref,
+  }, state => {
+    const current = decide(state.events, scope, key);
+    if (current.status === "CHECKPOINT") {
+      throw fail(
+        "approach_change_checkpoint_active",
+        "CHECKPOINT 상태입니다. 전략 변경으로 해제할 수 없습니다. Owner 수동 복구 절차 필요(계약 문서 참조).",
+      );
+    }
+    if (historicalStrategies(state.events, scope, key).has(normalizeStrategy(newStrategy))) {
+      throw fail(
+        "approach_change_duplicate_strategy",
+        "new_strategy가 이전에 시도하거나 승인한 전략과 같습니다. 다른 전략을 쓰세요.",
+      );
+    }
   });
   return { status: "RECORDED", kind: "approach_change", seq: stored.seq, scope, invariant_key: key };
 }
 
-/** scope의 장부를 비운 것으로 표시한다. 기존 이벤트는 지우지 않고 감사 기록을 추가한다. */
-export function recordClear(cwd, input = {}, options = {}) {
-  const scope = validateScope(input.scope);
-  const by = requiredOneLine("by", input.by, 64);
-  const reason = requiredOneLine("reason", input.reason, 300);
-  const location = locate(cwd, options);
-  const { stored } = appendEvent(location, scope, {
-    kind: "clear",
-    ts: new Date().toISOString(),
-    scope,
-    by,
-    reason,
-  });
-  return { status: "CLEARED", kind: "clear", seq: stored.seq, scope };
+/**
+ * clear는 거부한다. 신뢰된 승인 경로가 없어서 by 문자열은 권한 증거가 될 수 없다.
+ * 장부 복구는 Owner가 계약 문서의 수동 절차로만 한다(AI 실행 금지).
+ */
+export function recordClear() {
+  throw fail(
+    "clear_owner_recovery_required",
+    "clear는 AI가 실행할 수 없습니다. 장부 파일 복구는 Owner 수동 복구 절차(계약 문서 \"반복 실패 장부\")로만 합니다.",
+  );
 }

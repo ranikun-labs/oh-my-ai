@@ -171,25 +171,88 @@ check("[기존 상태 실패 시나리오] invariant_key 누락은 STOP이 아�
   assert.equal(library.recorded, false);
 });
 
-check("[기존 상태 실패 시나리오] clear는 감사 기록을 남기고 카운트를 리셋하되 기존 이벤트는 지우지 않는다", () => {
+check("[기존 926c16f 시나리오] by 문자열만으로는 clear가 장부를 비우지 못하고 기록도 남기지 않는다", () => {
+  // 기존 코드는 clear가 성공해 STOP 이력을 리셋했다. 수정 후에는 lib와 CLI 모두 종료 1로 거부한다.
   const scope = "RPL-534-T6";
   recordCli(scope, "clear-key", "전략 X");
   assert.equal(recordCli(scope, "clear-key", "전략 X 재시도").status, 2);
   const beforeCount = readEvents().length;
 
   const cleared = runCli(["clear", "--scope", scope, "--by", "owner-test", "--reason", "테스트용 초기화"]);
-  assert.equal(cleared.status, 0, cleared.stderr);
+  assert.equal(cleared.status, 1, cleared.stdout);
+  assert.ok(cleared.stderr.includes("clear_owner_recovery_required"));
+  assert.ok(cleared.stderr.includes("Owner 수동 복구"));
+  assert.throws(() => recordClear(repository, { scope, by: "owner-test", reason: "x" }, { stateRootOverride: stateRoot }),
+    error => error.code === "clear_owner_recovery_required");
+  assert.equal(readEvents().length, beforeCount, "거부된 clear는 어떤 이벤트도 남기지 않는다");
 
-  const events = readEvents();
-  assert.equal(events.length, beforeCount + 1, "기존 이벤트를 지우면 안 된다");
-  const audit = events[events.length - 1];
-  assert.equal(audit.kind, "clear");
-  assert.equal(audit.by, "owner-test");
-  assert.equal(audit.reason, "테스트용 초기화");
+  const stillStopped = recordCli(scope, "clear-key", "초기화 시도 후 재실패");
+  assert.equal(stillStopped.status, 2, "초기화가 거부됐으므로 같은 키는 계속 정지 판정을 받는다");
+});
 
-  const afterClear = recordCli(scope, "clear-key", "초기화 후 첫 실패");
-  assert.equal(afterClear.status, 0, afterClear.stdout);
-  assert.match(afterClear.stdout, /ALLOW \(FIRST_OCCURRENCE\): 기록 1회/);
+check("[기존 926c16f 시나리오] CHECKPOINT 상태에서는 approach-change가 거부되고 CHECKPOINT가 유지된다", () => {
+  // 기존 코드는 approach-change로 CHECKPOINT를 풀 수 있었다. 수정 후에는 거부한다.
+  const scope = "RPL-534-T14";
+  recordCli(scope, "cp-hold", "전략 P");
+  assert.equal(recordCli(scope, "cp-hold", "전략 P 재시도").status, 2);
+  assert.equal(runCli(["approach-change", "--scope", scope, "--invariant-key", "cp-hold", "--by", "o", "--reason", "r", "--new-strategy", "전략 Q", "--ref", "ref"]).status, 0);
+  assert.equal(recordCli(scope, "cp-hold", "전략 Q 적용").status, 0);
+  assert.equal(recordCli(scope, "cp-hold", "전략 Q 재시도").status, 2);
+
+  const blocked = runCli(["approach-change", "--scope", scope, "--invariant-key", "cp-hold", "--by", "o", "--reason", "r", "--new-strategy", "전략 R", "--ref", "ref"]);
+  assert.equal(blocked.status, 1, blocked.stdout);
+  assert.ok(blocked.stderr.includes("approach_change_checkpoint_active"));
+
+  const evaluated = runCli(["evaluate", "--scope", scope, "--invariant-key", "cp-hold"]);
+  assert.equal(evaluated.status, 2);
+  assert.ok(evaluated.stdout.includes("CHECKPOINT (STRATEGY_REPEATED_CHECKPOINT)"));
+});
+
+check("[기존 926c16f 시나리오] STOP 후 approach-change라도 직전 전략과 정규화하면 같으면 거부한다", () => {
+  // 기존 코드는 같은 전략을 새 전략으로 받아들여 카운트만 리셋했다. 수정 후에는 공백·대소문자 차이를 무시하고 거부한다.
+  const scope = "RPL-534-T15";
+  recordCli(scope, "dup-key", "  전략   Z ");
+  assert.equal(recordCli(scope, "dup-key", "전략 z 재시도").status, 2);
+  const duplicate = runCli(["approach-change", "--scope", scope, "--invariant-key", "dup-key", "--by", "o", "--reason", "r", "--new-strategy", "전략 Z", "--ref", "ref"]);
+  assert.equal(duplicate.status, 1, duplicate.stdout);
+  assert.ok(duplicate.stderr.includes("approach_change_duplicate_strategy"));
+  const fresh = runCli(["approach-change", "--scope", scope, "--invariant-key", "dup-key", "--by", "o", "--reason", "r", "--new-strategy", "완전히 다른 전략", "--ref", "ref"]);
+  assert.equal(fresh.status, 0, fresh.stderr);
+});
+
+check("[기존 926c16f 시나리오] 손상 이벤트(키 누락·알 수 없는 kind·추가 필드)는 거짓 ALLOW가 아니라 손상으로 멈춘다", () => {
+  // 기존 코드는 invariant_key가 없는 이벤트를 조용히 무시해 ALLOW를 냈다. 수정 후에는 전체 파일을 거부한다.
+  const original = readRawLedger() ?? JSON.stringify({ version: 1, events: [] });
+  const base = JSON.parse(original);
+  const seqBase = base.events.length;
+  const injections = [
+    { seq: seqBase + 1, ts: new Date().toISOString(), scope: "rpl-534-t16", kind: "failure", source: "ci", class: null, strategy: "키 없음", head_sha: null },
+    { seq: seqBase + 1, ts: new Date().toISOString(), scope: "rpl-534-t16", kind: "allow", invariant_key: "x", strategy: "y" },
+    { seq: seqBase + 1, ts: new Date().toISOString(), scope: "rpl-534-t16", kind: "failure", invariant_key: "x", source: "ci", class: null, strategy: "y", head_sha: null, extra: "unexpected" },
+  ];
+  try {
+    for (const injected of injections) {
+      publishUserLocalStateAtomically(ledgerLocation(), JSON.stringify({ version: 1, events: [...base.events, injected] }));
+      const before = readRawLedger();
+      const outcome = recordCli("RPL-534-T16", "dmg-key", "손상 주입 후 기록");
+      assert.equal(outcome.status, 1, `손상 이벤트가 거부되지 않았다: ${JSON.stringify(injected)}`);
+      assert.ok(outcome.stderr.includes("ledger_corrupt"));
+      assert.equal(readRawLedger(), before, "손상된 파일을 덮어쓰면 안 된다");
+    }
+  } finally {
+    publishUserLocalStateAtomically(ledgerLocation(), original);
+  }
+});
+
+check("scope 정규화: 대문자 Jira 키는 그대로, 소문자 Jira 형태는 거부, 그 밖은 소문자로 저장한다", () => {
+  assert.throws(() => recordFailure(repository, { scope: "rpl-534", source: "ci", invariantKey: "scope-norm-a", strategy: "x" },
+    { stateRootOverride: stateRoot }), error => error.code === "scope_invalid");
+  const jira = recordFailure(repository, { scope: "RPL-534", source: "ci", invariantKey: "scope-norm-b", strategy: "x" },
+    { stateRootOverride: stateRoot });
+  assert.equal(jira.scope, "RPL-534");
+  const task = recordFailure(repository, { scope: "Task.A", source: "ci", invariantKey: "scope-norm-c", strategy: "x" },
+    { stateRootOverride: stateRoot });
+  assert.equal(task.scope, "task.a");
 });
 
 check("[기존 상태 실패 시나리오] 두 프로세스가 동시에 record해도 기록이 유실되지 않는다", async () => {
@@ -263,14 +326,26 @@ check("scope당 상한을 넘기면 기록을 거부한다", () => {
   for (let index = 0; index < MAX_EVENTS_PER_SCOPE; index += 1) {
     recordFailure(repository, { scope, source: "ci", invariantKey: `cap-${index}`, strategy: "상한 테스트" }, { stateRootOverride: stateRoot });
   }
+  const before = readEvents().length;
   assert.throws(() => recordFailure(repository, {
     scope, source: "ci", invariantKey: "cap-over", strategy: "상한 초과",
-  }, { stateRootOverride: stateRoot }), error => error.code === "scope_entry_limit");
+  }, { stateRootOverride: stateRoot }), error => error.code === "scope_entry_limit"
+    && error.message.includes("CRITICAL")
+    && error.message.includes("자동 삭제 없음")
+    && error.message.includes("Owner 수동 복구"));
+  assert.equal(readEvents().length, before, "상한 도달 시 기존 기록을 건드리면 안 된다");
 });
 
-check("clear 인자 누락은 감사 기록 없이 실패한다", () => {
-  assert.throws(() => recordClear(repository, { scope: "RPL-534-T13", by: "o" }, { stateRootOverride: stateRoot }),
-    error => error.code === "field_required");
+check("[기존 926c16f 시나리오] 같은 scope·같은 키를 두 프로세스가 동시에 record하면 하나는 ALLOW, 하나는 STOP이다", async () => {
+  // 기존 코드는 같은 키의 두 기록이 판정 없이 저장될 수 있었다. 락 아래 판정·기록으로 정확히 하나만 정지가 나온다.
+  const scope = "RPL-534-N1";
+  const outcomes = await Promise.all([
+    spawnCli(["record", "--scope", scope, "--source", "writer", "--invariant-key", "n1-race", "--strategy", "경쟁 A"]),
+    spawnCli(["record", "--scope", scope, "--source", "writer", "--invariant-key", "n1-race", "--strategy", "경쟁 B"]),
+  ]);
+  assert.deepEqual(outcomes.map(item => item.status).sort(), [0, 2], JSON.stringify(outcomes));
+  const events = readEvents().filter(event => event.scope === "rpl-534-n1" && event.invariant_key === "n1-race");
+  assert.equal(events.length, 2);
 });
 
 try {
