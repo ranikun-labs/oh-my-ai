@@ -121,3 +121,55 @@ describe("계정 전환 · 로그인 완료 콜백은 이전 브라우저 세션
     assert.deepEqual(order, ["step2", `detach:${CB_UID}`, "finish:acct-y"]);
   });
 });
+
+// 사용자별 변경 표식(ms): 흐름 자신이 남긴 쓰기는 제외하고, 다른 흐름의 쓰기는 판정한다(RPL-447 2차, 가 방식).
+import { createConsentStore } from "../oauth/consent-store.mjs";
+describe("사용자별 변경 표식 · 흐름 자신의 쓰기는 제외하고, 다른 흐름의 변경은 판정한다", () => {
+  const TBL = "b-pq-marker-consent";
+  const BASE_MS = 1_900_000_000_000;
+  const SEC = 1_900_000_000;
+  function setupStore() {
+    const ddb = createFakeDynamo({ schemas: { [TBL]: Object.freeze(["pk"]) } });
+    let ms = BASE_MS;
+    const store = createConsentStore({ client: ddb.client, commands, tableName: TBL, now: () => SEC, nowMs: () => ms, syncState: () => "synced" });
+    return { store, setMs: (v) => { ms = v; } };
+  }
+  const recordArgs = (consentRef, consentedAt, transactionId) => ({ accountId: "acct-m", clientId: CLIENT, resource: RES, scope: "mcp:read", consentedAt, consentRef, ...(transactionId ? { transactionId } : {}) });
+  async function pinOf(store, tx, rec) {
+    const t = await store.getAuthorizationTransaction(tx);
+    return store.pinAuthorizationBinding({ transactionId: tx, accountId: "acct-m", clientId: CLIENT, consentRef: rec.consentRef, consentedAt: rec.consentedAt, version: rec.consentVersion, epochAtStart: t.epochAtStart, at: SEC });
+  }
+
+  test("같은 흐름의 기록은 그 흐름의 고정을 막지 않는다(자기 쓰기 제외)", async () => {
+    const { store, setMs } = setupStore();
+    await store.record(recordArgs("ref-m0", SEC - 10));
+    setMs(BASE_MS + 10);
+    await store.markAuthorizationStart({ transactionId: "tx-m-selfwrite01", clientId: CLIENT, startedAt: SEC, expiresIn: 300 });
+    setMs(BASE_MS + 20);
+    const w = await store.record(recordArgs("ref-m1", SEC - 5, "tx-m-selfwrite01"));
+    assert.equal(w.written, true);
+    const rec = await store.get({ accountId: "acct-m", clientId: CLIENT });
+    assert.equal((await pinOf(store, "tx-m-selfwrite01", rec)).pinned, true, "자기 쓰기는 고정을 막지 않는다");
+  });
+
+  test("다른 흐름이 시작 뒤에 쓴 변경은 이 흐름의 고정을 막는다(같은 ms 포함)", async () => {
+    const { store, setMs } = setupStore();
+    await store.record(recordArgs("ref-m2", SEC - 10));
+    setMs(BASE_MS + 10);
+    await store.markAuthorizationStart({ transactionId: "tx-m-otherflow01", clientId: CLIENT, startedAt: SEC, expiresIn: 300 });
+    setMs(BASE_MS + 20);
+    await store.record(recordArgs("ref-m3", SEC - 5, "tx-m-someone-else01"));
+    const rec = await store.get({ accountId: "acct-m", clientId: CLIENT });
+    assert.equal((await pinOf(store, "tx-m-otherflow01", rec)).pinned, false, "다른 흐름의 시작 뒤 변경은 막는다");
+  });
+
+  test("같은 ms에 쓴 변경은 시작과 같은 시각으로 보고 거부한다(fail-closed)", async () => {
+    const { store, setMs } = setupStore();
+    await store.record(recordArgs("ref-m4", SEC - 10));
+    setMs(BASE_MS + 50);
+    await store.record(recordArgs("ref-m5", SEC - 5));
+    await store.markAuthorizationStart({ transactionId: "tx-m-same-ms0001", clientId: CLIENT, startedAt: SEC, expiresIn: 300 });
+    const rec = await store.get({ accountId: "acct-m", clientId: CLIENT });
+    assert.equal((await pinOf(store, "tx-m-same-ms0001", rec)).pinned, false, "같은 ms는 거부한다");
+  });
+});

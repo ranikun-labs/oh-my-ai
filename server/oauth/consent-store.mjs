@@ -45,7 +45,37 @@ async function readClientEpochAt(client, commands, tableName, clientId) {
   const e = out?.Item?.epoch;
   return typeof e === "number" && Number.isFinite(e) ? e : 0;
 }
-// 동의 세대 전환(RPL-448 R7 MAJOR-01, #110 F110-R7M01): 클라이언트 에폭 증가와 Consent# 전환을 한 TransactWriteItems로 쓴다.
+// RPL-447 B-PQ: 사용자별 변경 표식. record()·disconnect()는 Consent# 행에 changedAt(서버 시계, 초)을 남긴다.
+// 클라이언트 에폭은 올리지 않는다(사용자 범위 사건이 같은 클라이언트의 다른 사용자 AuthTx를 거부하지 않게 한다).
+// 판정: 표식이 AuthTx 시작 시각보다 같거나 늦으면 "시작 뒤에 바뀜"이다(fail-closed, 같은 초도 포함). 표식이 없는 옛 행은 바뀌지 않은 것으로 본다.
+export const CHANGED_AT_ATTR = "changedAt";
+// 시작 시각(ms). AuthTx에 startedAtMs가 없는 옛 행은 startedAt(초)×1000으로 본다.
+export function startedAtMsOf(item) {
+  if (isNumber(item?.startedAtMs)) return item.startedAtMs;
+  if (isNumber(item?.startedAt)) return item.startedAt * 1000;
+  return undefined;
+}
+// 사용자별 변경 표식 판정(ms). 표식이 시작 시각 이상이면 시작 뒤에 바뀐 것이다(같으면 거부, fail-closed).
+// 그 흐름 자신이 남긴 쓰기(changedBy === transactionId)는 제외한다. 표식이 없는 옛 행은 바뀌지 않은 것으로 본다.
+export function changedAfterStart(record, startedAtMs, transactionId) {
+  if (!isNumber(startedAtMs)) return true;
+  if (typeof transactionId === "string" && transactionId !== "" && record?.changedBy === transactionId) return false;
+  if (!isNumber(record?.changedAt)) return false;
+  return record.changedAt >= startedAtMs;
+}
+export function withChangedAt(update, atMs, transactionId) {
+  const names = { ...update.ExpressionAttributeNames, "#chg": CHANGED_AT_ATTR };
+  const values = { ...update.ExpressionAttributeValues, ":chg": atMs };
+  let expr = `${update.UpdateExpression}, #chg = :chg`;
+  if (typeof transactionId === "string" && transactionId !== "") {
+    expr += ", #cby = :cby";
+    names["#cby"] = "changedBy";
+    values[":cby"] = transactionId;
+  }
+  return { ...update, UpdateExpression: expr, ExpressionAttributeNames: names, ExpressionAttributeValues: values };
+}
+
+// 동의 세대 전환(RPL-448 R7 MAJOR-01, #110 F110-R7M01): Consent# 전환을 한 TransactWriteItems로 쓴다. 에폭은 읽은 값 조건만 본다(RPL-447 B-PQ, 사용자 범위는 에폭을 올리지 않는다).
 // 에폭만 오르고 Consent#가 옛 값인 중간 상태는 어떤 쓰기에도 남지 않는다. 고정·예약·발급은 같은 세대 안에서만 읽힌다.
 // 반환: {written:true} | {conflict:"epoch"|"consent"|"contention"}. 조건 실패 사유를 항목 순서(0=에폭, 1=동의)로 구분한다.
 // 그 밖의 실패(타임아웃 포함)는 StorageUnavailableError로 던진다. 호출자가 재조회로 적용 여부를 구분한다.
@@ -59,13 +89,12 @@ async function writeConsentGeneration(client, commands, tableName, clientId, con
   try {
     await client.send(new commands.TransactWriteCommand({
       TransactItems: [
-        { Update: {
+        { ConditionCheck: {
           TableName: tableName,
           Key: { pk: clientEpochKey(clientId) },
-          UpdateExpression: "SET #e = :next",
           ConditionExpression: cur === 0 ? "attribute_not_exists(#e)" : "#e = :cur",
           ExpressionAttributeNames: { "#e": "epoch" },
-          ExpressionAttributeValues: cur === 0 ? { ":next": 1 } : { ":next": cur + 1, ":cur": cur },
+          ...(cur === 0 ? {} : { ExpressionAttributeValues: { ":cur": cur } }),
         } },
         { Update: { TableName: tableName, ...consentUpdate } },
       ],
@@ -327,7 +356,7 @@ export function createFamilyCompletion({ enumerate, confirmRevoked }) {
 
 // 주입 클라이언트 요구사항(계약 (f) W 정의): Consent 쓰기는 SDK 자동 재시도를 끄고(maxAttempts 1) 1회만 보낸다.
 // 실제 클라이언트 생성 옵션은 연결 PR이 maxAttempts: 1로 만든다. 미설정·1이 아닌 숫자는 생성 시 거부하고, 함수(Provider)·retryStrategy는 첫 쓰기 전 await로 판독해 1이 아니거나 판독 불가면 거부한다(fail-closed). 실제 SDK v3 provider 값의 판독은 UNKNOWN이며 연결 PR에서 실측한다.
-export function createConsentStore({ client, commands, tableName, now = defaultNow, syncState, familyComplete }) {
+export function createConsentStore({ client, commands, tableName, now = defaultNow, nowMs = () => Date.now(), syncState, familyComplete }) {
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   if (familyComplete !== undefined && typeof familyComplete !== "function") throw new Error("폐기 완료 확인 주입이 함수가 아니다");
   // 생성 시점에 숫자로 노출된 값은 바로 검사한다. 미설정·숫자 아님·1이 아니면 거부한다(fail-closed).
@@ -387,7 +416,7 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
      * S6(Q-447-1): 해제 마커가 있으면 `familyComplete`가 참일 때만 쓴다. 아니면 "처리 중"(disconnect_in_progress)이나 상태 불명(disconnect_state_unknown)으로 거부한다. 확인한 마커 값은 쓰기 조건에 함께 넣는다.
      * @returns {Promise<{written: true, idempotent: boolean} | {written: false, reason: "stale" | "write_unknown" | "read_failed" | "clock_unknown" | "clock_reversed" | "client_unverified" | "disconnect_in_progress" | "disconnect_state_unknown"}>}
      */
-    async record({ accountId, clientId, resource, scope = DEFAULT_SCOPE, consentedAt, consentRef }) {
+    async record({ accountId, clientId, resource, scope = DEFAULT_SCOPE, consentedAt, consentRef, transactionId }) {
       try { await verifyClient(); } catch { return { written: false, reason: "client_unverified" }; }
       if (!isNumber(consentedAt)) throw new Error("consentedAt은 숫자여야 한다");
       if (typeof consentRef !== "string" || consentRef === "") throw new Error("consentRef가 없다");
@@ -428,13 +457,13 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
       };
       let outcome;
       try {
-        outcome = await writeConsentGenerationRetrying(client, commands, tableName, clientId, {
+        outcome = await writeConsentGenerationRetrying(client, commands, tableName, clientId, withChangedAt({
           Key: { pk },
           UpdateExpression: "SET #ca = :new, #ttl = :ttl, #aid = :acc, #cid = :cli, #res = :res, #scp = :scp, #cr = :ref, #bt = :true, #vt = :vt",
           ConditionExpression: `(attribute_not_exists(#ca) OR #ca < :new) AND (attribute_not_exists(#dc) OR #dc < :new) AND ${dcCondition}`,
           ExpressionAttributeNames: { "#ca": "consentedAt", "#ttl": "ttl", "#aid": "accountId", "#cid": "clientId", "#res": "resource", "#scp": "scope", "#dc": "disconnectedAt", "#cr": "consentRef", "#bt": "backlinkTracked", "#vt": "consentVersion" },
           ExpressionAttributeValues: { ":new": consentedAt, ":ttl": consentTtl(consentedAt), ":acc": accountId, ":cli": clientId, ":res": resource, ":scp": scope, ":ref": consentRef, ":true": true, ":vt": vt, ...(seenDc === undefined ? {} : { ":seenDc": seenDc }) },
-        }, recheckFreshness);
+        }, nowMs(), transactionId), recheckFreshness);
       } catch (err) {
         // 결과 불명(타임아웃 등)은 재조회로 적용 여부를 본다. 세대 전환은 한 트랜잭션이라 동의가 적용됐으면 에폭도 함께 올랐다.
         void err;
@@ -514,13 +543,13 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
         if (!old.ok) return { markerOk: false, markerWritten: false, reason: "unverified_old_item" };
         if (!markerPasses(old.item, marker)) return { markerOk: true, markerWritten: false }; // 같거나 더 늦은 마커(확인된 값): 멱등 성공
         const plan = plans[chooseDisconnectBranch(old.item, floor)];
-        const outcome = await writeConsentGeneration(client, commands, tableName, clientId, {
+        const outcome = await writeConsentGeneration(client, commands, tableName, clientId, withChangedAt({
           Key: { pk },
           UpdateExpression: plan.set,
           ConditionExpression: plan.cond,
           ExpressionAttributeNames: Object.fromEntries(plan.names.map((n) => [n, ALL_DISCONNECT_NAMES[n]])),
           ExpressionAttributeValues: plan.values,
-        });
+        }, nowMs()));
         if (outcome.written) return { markerOk: true, markerWritten: true };
       }
       return { markerOk: false, markerWritten: false, reason: "unsettled" };
@@ -548,10 +577,10 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
           TableName: tableName,
           Key: { pk },
           // expiresAt은 논리 만료(조건식에서 검사)다. ttl은 물리 삭제를 돕는 보조 장치일 뿐이다(R5-M02).
-          UpdateExpression: "SET #st = :st, #ttl = :ttl, #ex = :ex, #ea = :ea",
+          UpdateExpression: "SET #st = :st, #ttl = :ttl, #ex = :ex, #ea = :ea, #sm = :sm",
           ConditionExpression: "attribute_not_exists(#pk)",
-          ExpressionAttributeNames: { "#pk": "pk", "#st": "startedAt", "#ttl": "ttl", "#ex": "expiresAt", "#ea": "epochAtStart" },
-          ExpressionAttributeValues: { ":st": startedAt, ":ttl": startedAt + expiresIn, ":ex": startedAt + expiresIn, ":ea": epochAtStart },
+          ExpressionAttributeNames: { "#pk": "pk", "#st": "startedAt", "#ttl": "ttl", "#ex": "expiresAt", "#ea": "epochAtStart", "#sm": "startedAtMs" },
+          ExpressionAttributeValues: { ":st": startedAt, ":ttl": startedAt + expiresIn, ":ex": startedAt + expiresIn, ":ea": epochAtStart, ":sm": nowMs() },
         }));
       } catch (err) {
         if (err?.name === "ConditionalCheckFailedException") return { recorded: false };
@@ -575,6 +604,7 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
         : undefined;
       return {
         startedAt: item.startedAt,
+        startedAtMs: startedAtMsOf(item),
         epochAtStart: isNumber(item.epochAtStart) ? item.epochAtStart : undefined,
         expiresAt: isNumber(item.expiresAt) ? item.expiresAt : 0,
         closedAt: isNumber(item.closedAt) ? item.closedAt : undefined,
@@ -600,11 +630,19 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
       try {
         // 한 트랜잭션에서 (1) 에폭이 시작 때와 같고 (2) 동의 기록이 이 식별값·버전이며 (3) 트랜잭션이 미고정·열림·미발급·미만료일 때만 고정한다.
         // 세 조건 중 하나라도 실패하면 아무것도 쓰지 않는다. 호출자 검사에 기대지 않는다(R6).
-        const epochCond = epochAtStart === 0 ? "(attribute_not_exists(#ep) OR #ep = :ea)" : "#ep = :ea";
+        // 사용자별 변경 표식(RPL-447 B-PQ): 이 기록이 인가 시작 뒤에 바뀌었으면 고정하지 않는다. 시작 시각을 저장소에서 읽는다.
+      let startedAt;
+      try {
+        startedAt = startedAtMsOf((await client.send(new commands.GetCommand({ TableName: tableName, Key: { pk: authTxKey(transactionId) }, ConsistentRead: true })))?.Item);
+      } catch (err) {
+        throw new StorageUnavailableError(err);
+      }
+      if (!isNumber(startedAt)) return { pinned: false };
+      const epochCond = epochAtStart === 0 ? "(attribute_not_exists(#ep) OR #ep = :ea)" : "#ep = :ea";
         await client.send(new commands.TransactWriteCommand({
           TransactItems: [
             { ConditionCheck: { TableName: tableName, Key: { pk: clientEpochKey(clientId) }, ConditionExpression: epochCond, ExpressionAttributeNames: { "#ep": "epoch" }, ExpressionAttributeValues: { ":ea": epochAtStart } } },
-            { ConditionCheck: { TableName: tableName, Key: { pk: consentKey(accountId, clientId) }, ConditionExpression: CONSENT_IDENTITY_CONDITION, ExpressionAttributeNames: CONSENT_IDENTITY_NAMES, ExpressionAttributeValues: { ":cr": consentRef, ":ca": consentedAt, ":vt": version } } },
+            { ConditionCheck: { TableName: tableName, Key: { pk: consentKey(accountId, clientId) }, ConditionExpression: `${CONSENT_IDENTITY_CONDITION} AND (attribute_not_exists(#chg) OR #chg < :st OR #cby = :tx)`, ExpressionAttributeNames: { ...CONSENT_IDENTITY_NAMES, "#chg": CHANGED_AT_ATTR, "#cby": "changedBy" }, ExpressionAttributeValues: { ":cr": consentRef, ":ca": consentedAt, ":vt": version, ":st": startedAt, ":tx": transactionId } } },
             { Update: {
               TableName: tableName,
               Key: { pk: authTxKey(transactionId) },
