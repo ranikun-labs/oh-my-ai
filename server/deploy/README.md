@@ -4,6 +4,7 @@
 스크립트는 `lambda-pilot.sh` 하나이고, 명령은 `deploy`, `status`, `stop`, `resume`, `delete-url`, `destroy`, `fetch-token`이다.
 이 문서는 배포 절차가 아니라 **긴급 정지 절차**와 **각 단계가 실제로 하는 일**, 그리고 **알아 두어야 할 한계**를 적는다.
 배포 후 연결 절차는 `docs/architecture/remote-harness-local-client-test.md` 13절을 본다.
+커스텀 도메인(API Gateway HTTP API, `--custom-domain`)과 Function URL 잠금(`--function-url-lockdown`)은 기본 꺼짐이며 절차는 `CUSTOM-DOMAIN.md`를 본다.
 
 ## 먼저 알아 둘 사실
 

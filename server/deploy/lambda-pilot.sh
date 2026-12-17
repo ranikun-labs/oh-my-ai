@@ -34,6 +34,11 @@ ARCHITECTURE="arm64"
 HANDLER="server/src/lambda.handler"
 PERMISSION_SID="pilot-public-url"          # lambda:InvokeFunctionUrl (FunctionUrlAuthType NONE)
 PERMISSION_SID_INVOKE="pilot-invoke-via-url" # lambda:InvokeFunction (--invoked-via-function-url)
+# 커스텀 도메인 (RPL-521). 기본 꺼짐. --custom-domain 또는 LAMBDA_PILOT_CUSTOM_DOMAIN=1일 때만 쓴다. 절차는 CUSTOM-DOMAIN.md.
+# oauth 도메인은 뺐다: OAuth Lambda(server/oauth/lambda-entry.mjs)를 배포하는 스크립트 경로가 없다 (RPL-521 F4).
+CUSTOM_HOSTS=(api.devai.ranikunlabs.com mcp.devai.ranikunlabs.com)
+CUSTOM_HOSTS_CSV="$(IFS=,; printf '%s' "${CUSTOM_HOSTS[*]}")"
+PERMISSION_SID_APIGW="pilot-apigw-invoke"    # lambda:InvokeFunction (principal apigateway.amazonaws.com, API 범위 source ARN)
 BUDGET_REGION="us-east-1"  # Budgets API 호출 리전 (실행 전 확인 필요: UNKNOWN)
 PACKAGE_PATHS=(server/src server/oauth server/package.json server/package-lock.json scripts/lib \
   scripts/f1-report-advisory.mjs \
@@ -54,6 +59,9 @@ BUDGET_HIGH_USD="5"
 TOKEN_FILE="${HOME}/.config/remote-harness/pilot-token"
 ASSUME_YES=0
 SKIP_ROLE_WRITE=0
+CUSTOM_DOMAIN="${LAMBDA_PILOT_CUSTOM_DOMAIN:-0}"   # 1이면 커스텀 도메인도 맞춘다 (RPL-521). 기본 0.
+# Function URL 처리 (RPL-521). 비움=기존 동작(NONE, 공개). iam=AWS_IAM으로 바꾸고 공개 권한 제거. delete=URL 삭제(--yes와 커스텀 도메인 필요).
+FUNCTION_URL_LOCKDOWN="${LAMBDA_PILOT_FUNCTION_URL_LOCKDOWN:-}"
 
 # 실행 중 상태 (set_names가 리전 포함 이름을 채운다)
 COMMAND=""
@@ -66,6 +74,9 @@ ROLE_ARN=""
 LOG_GROUP=""
 BUDGET_LOW_NAME=""
 BUDGET_HIGH_NAME=""
+API_NAME=""             # 커스텀 도메인용 HTTP API 이름 (set_names)
+API_ID=""
+CERT_ARN=""
 TOKEN=""
 GITHUB_TOKEN_VALUE=""   # 선택: knowledge_resolve 읽기 토큰(OHMYAI_GITHUB_TOKEN). 값은 출력하지 않는다.
 KNOW_ALLOWLIST=""       # 공개 베타 허용 목록(OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST, owner/repo 쉼표 목록). 값은 출력하지 않고 개수만 남긴다 (RPL-357)
@@ -101,6 +112,10 @@ usage() {
   --token-file P     fetch-token 저장 경로, 기본 ~/.config/remote-harness/pilot-token
   --skip-role-write  deploy가 실행 역할을 만들거나 고치지 않는다 (역할이 미리 있고 소유 태그가 맞아야 하며, 아니면 변경 전에 중단).
                      CI처럼 IAM 쓰기 권한이 없는 배포용. 기본은 꺼짐.
+  --custom-domain    (deploy·destroy) 커스텀 도메인 3개(API Gateway HTTP API)도 맞추거나 지운다. 기본 꺼짐 (LAMBDA_PILOT_CUSTOM_DOMAIN=1과 같다).
+                     켜면 DNS 검증 CNAME 입력이 필요하다. 절차는 server/deploy/CUSTOM-DOMAIN.md.
+  --function-url-lockdown M  (deploy) iam: Function URL을 AWS_IAM으로 바꾸고 공개 권한 2개를 뺀다.
+                     delete: Function URL을 지운다 (--yes와 --custom-domain 필요). 기본 꺼짐 (LAMBDA_PILOT_FUNCTION_URL_LOCKDOWN과 같다).
   --yes              destroy 확인 문구를 생략한다
 EOF
 }
@@ -656,6 +671,326 @@ ensure_budgets() {
   warn "Budgets 태그 필터는 비용 할당 태그 'Project' 활성화가 있어야 동작한다 (Billing 콘솔에서 켜야 하고 반영까지 최대 24시간)."
 }
 
+# ---- 커스텀 도메인 (RPL-521). CUSTOM_DOMAIN=1일 때만 호출한다. ----
+# 순서: 소유 확인(쓰기 전) → ACM 인증서(DNS 검증, ISSUED여야 진행) → HTTP API(Lambda 프록시, $default 라우트·스테이지)
+#       → 공개 권한 1개(이 API만) → 도메인 3개 → API 매핑 3개 → Cloudflare에 넣을 CNAME 대상 출력.
+# 함수 URL은 건드리지 않는다. 함수 URL 경로와 커스텀 도메인 경로는 같은 함수를 가리킨다.
+
+# 허용 호스트: 커스텀 도메인 모드가 켜지면 함수 URL 호스트 뒤에 커스텀 3개를 붙인다.
+# 서버는 Host 헤더를 허용 목록과 정확히 비교하므로(request-guard.mjs) 이 목록에 없으면 요청이 거부된다.
+# 끄면 기본(URL 호스트만)으로 돌아간다. 이때 커스텀 호스트는 허용 목록에서 빠진다 (CUSTOM-DOMAIN.md 주의).
+desired_hosts() {
+  local parts="$1"
+  if [ "$CUSTOM_DOMAIN" = "1" ]; then
+    parts="${parts:+$parts,}$CUSTOM_HOSTS_CSV"
+  fi
+  printf '%s' "$parts"
+}
+
+# iam: URL이 있으면 인증 방식만 AWS_IAM으로 바꾸고, 없으면 AWS_IAM으로 만든다. 공개 권한 2개는 뺀다.
+# 끝에 ensure_url을 불러 URL 호스트를 읽는다(URL이 이미 있으므로 새로 만들지 않는다).
+lock_url_iam() {
+  local cur
+  if url_exists; then
+    cur="$(aws_probe aws_cli lambda get-function-url-config --function-name "$NAME" --query AuthType --output text)" \
+      || die "Function URL 인증 방식을 읽지 못했습니다."
+    if [ "$cur" != "AWS_IAM" ]; then
+      aws_cli lambda update-function-url-config --function-name "$NAME" --auth-type AWS_IAM >/dev/null
+      record "Function URL 인증 방식 AWS_IAM (기존 $cur)"
+    fi
+  else
+    aws_cli lambda create-function-url-config --function-name "$NAME" --auth-type AWS_IAM >/dev/null
+    record "Function URL (AWS_IAM)"
+  fi
+  remove_permission_if_any "$PERMISSION_SID"
+  remove_permission_if_any "$PERMISSION_SID_INVOKE"
+  ensure_url
+}
+
+# 인증서 SAN 목록을 정렬한 쉼표 문자열로 낸다. 비교용.
+cert_sans() {
+  local raw
+  raw="$(aws_probe aws_cli acm describe-certificate --certificate-arn "$1" --query Certificate.SubjectAlternativeNames --output text)" \
+    || die "인증서 정보를 읽지 못했습니다."
+  printf '%s' "$raw" | tr '\t' '\n' | sort | paste -sd, -
+}
+
+cert_owned() {
+  local p m
+  p="$(aws_probe aws_cli acm list-tags-for-certificate --certificate-arn "$1" --query "Tags[?Key=='Project'].Value | [0]" --output text)" || die "인증서 태그를 읽지 못했습니다."
+  m="$(aws_probe aws_cli acm list-tags-for-certificate --certificate-arn "$1" --query "Tags[?Key=='ManagedBy'].Value | [0]" --output text)" || die "인증서 태그를 읽지 못했습니다."
+  [ "$p" = "$TAG_PROJECT" ] && [ "$m" = "$TAG_MANAGED" ]
+}
+
+# 같은 이름 HTTP API를 찾는다. 없으면 빈 문자열.
+find_api_id() {
+  local id
+  id="$(aws_probe aws_cli apigatewayv2 get-apis --query "Items[?Name=='$API_NAME'].ApiId | [0]" --output text)" \
+    || die "HTTP API 목록을 읽지 못했습니다."
+  if [ "$id" = "None" ]; then id=""; fi
+  printf '%s' "$id"
+}
+
+api_owned() {
+  local p m
+  p="$(aws_probe aws_cli apigatewayv2 get-api --api-id "$1" --query Tags.Project --output text)" || die "HTTP API 태그를 읽지 못했습니다."
+  m="$(aws_probe aws_cli apigatewayv2 get-api --api-id "$1" --query Tags.ManagedBy --output text)" || die "HTTP API 태그를 읽지 못했습니다."
+  [ "$p" = "$TAG_PROJECT" ] && [ "$m" = "$TAG_MANAGED" ]
+}
+
+domain_owned() {
+  local p m
+  p="$(aws_probe aws_cli apigatewayv2 get-domain-name --domain-name "$1" --query Tags.Project --output text)" || die "도메인 태그를 읽지 못했습니다."
+  m="$(aws_probe aws_cli apigatewayv2 get-domain-name --domain-name "$1" --query Tags.ManagedBy --output text)" || die "도메인 태그를 읽지 못했습니다."
+  [ "$p" = "$TAG_PROJECT" ] && [ "$m" = "$TAG_MANAGED" ]
+}
+
+# 도메인의 API 매핑이 가리키는 API ID 목록(없으면 빈 문자열). 조회 오류는 중단한다.
+domain_mapped_apis() {
+  local v
+  v="$(aws_probe aws_cli apigatewayv2 get-api-mappings --domain-name "$1" --query "Items[].ApiId" --output text)" \
+    || die "API 매핑을 읽지 못했습니다."
+  if [ "$v" = "None" ]; then v=""; fi
+  printf '%s' "$v"
+}
+
+assert_custom_owned() {
+  local id d
+  id="$(find_api_id)"
+  if [ -n "$id" ]; then api_owned "$id" || owned_fail "HTTP API $API_NAME"; fi
+  for d in "${CUSTOM_HOSTS[@]}"; do
+    if exists_by aws_cli apigatewayv2 get-domain-name --domain-name "$d" --query DomainName --output text; then
+      domain_owned "$d" || owned_fail "도메인 $d"
+    fi
+  done
+}
+
+# 쓰기 전 점검: 소유 확인 + 기존 도메인이 다른 API에 붙어 있는지. 아무것도 바꾸지 않는다.
+preflight_custom_domain() {
+  local id d mapped
+  assert_custom_owned
+  id="$(find_api_id)"
+  for d in "${CUSTOM_HOSTS[@]}"; do
+    if exists_by aws_cli apigatewayv2 get-domain-name --domain-name "$d" --query DomainName --output text; then
+      mapped="$(domain_mapped_apis "$d")"
+      if [ -n "$mapped" ] && [ "$mapped" != "$id" ]; then
+        die "도메인 $d이(가) 다른 API에 연결돼 있습니다. 아무것도 바꾸지 않았습니다."
+      fi
+    fi
+  done
+}
+
+# 검증 CNAME을 출력한다. 레코드가 아직 없으면(ACM이 채우는 중) 그렇다고 말한다.
+print_validation_records() {
+  local rows d n t v
+  rows="$(aws_probe aws_cli acm describe-certificate --certificate-arn "$CERT_ARN" \
+    --query 'Certificate.DomainValidationOptions[].[DomainName,ResourceRecord.Name,ResourceRecord.Type,ResourceRecord.Value]' \
+    --output text)" || die "검증 레코드를 읽지 못했습니다."
+  if [ -z "$rows" ] || [ "$rows" = "None" ]; then
+    log "검증 레코드가 아직 없습니다. 몇 초 뒤 같은 명령을 다시 실행하세요."
+    return 0
+  fi
+  log "Cloudflare에 넣을 ACM 검증 CNAME (DNS only, 회색 구름):"
+  while IFS=$'\t' read -r d n t v; do
+    if [ "$n" = "None" ]; then log "  $d: 아직 없음 (잠시 뒤 다시 실행)"; continue; fi
+    log "  $d"
+    log "    이름: $n"
+    log "    종류: $t"
+    log "    값: $v"
+  done <<EOF_VAL
+$rows
+EOF_VAL
+}
+
+# 이름이 정확히 같고 소유 태그가 맞는 인증서 ARN을 낸다. 없으면 빈 문자열. 쓰기 호출은 없다.
+find_owned_cert() {
+  local want found="" arn list sans
+  want="$(printf '%s\n' "${CUSTOM_HOSTS[@]}" | sort | paste -sd, -)"
+  list="$(aws_probe aws_cli acm list-certificates --certificate-statuses PENDING_VALIDATION ISSUED \
+    --query "CertificateSummaryList[?DomainName=='${CUSTOM_HOSTS[0]}'].CertificateArn" --output text)" \
+    || die "인증서 목록을 읽지 못했습니다."
+  for arn in $list; do
+    if [ "$arn" = "None" ]; then continue; fi
+    # 조회 실패를 빈 값(=불일치)으로 바꾸지 않도록 대입을 따로 한다.
+    sans="$(cert_sans "$arn")" || die "인증서 SAN을 읽지 못했습니다."
+    if [ "$sans" = "$want" ] && cert_owned "$arn"; then found="$arn"; break; fi
+  done
+  printf '%s' "$found"
+}
+
+# 인증서를 찾거나 요청한다. ISSUED가 아니면 검증 CNAME을 출력하고 중단한다(그 뒤 단계는 하지 않는다).
+ensure_cert() {
+  local status found
+  found="$(find_owned_cert)"
+  if [ -n "$found" ]; then
+    CERT_ARN="$found"
+    log "인증서 재사용: $CERT_ARN (소유 확인 통과)"
+  else
+    CERT_ARN="$(aws_cli acm request-certificate --domain-name "${CUSTOM_HOSTS[0]}" \
+      --subject-alternative-names "${CUSTOM_HOSTS[@]:1}" \
+      --validation-method DNS \
+      --tags "Key=Project,Value=$TAG_PROJECT" "Key=ManagedBy,Value=$TAG_MANAGED" \
+      --query CertificateArn --output text)"
+    record "ACM 인증서 (DNS 검증, ${CUSTOM_HOSTS[*]})"
+    log "인증서 요청: $CERT_ARN"
+  fi
+  status="$(aws_probe aws_cli acm describe-certificate --certificate-arn "$CERT_ARN" --query Certificate.Status --output text)" \
+    || die "인증서 상태를 읽지 못했습니다."
+  if [ "$status" != "ISSUED" ]; then
+    print_validation_records
+    die "인증서가 아직 ISSUED가 아닙니다 (상태: $status). 위 CNAME을 Cloudflare에 DNS only로 넣고, 인증서가 발급된 뒤 같은 명령을 다시 실행하세요. 함수·Function URL 배포는 이미 끝났습니다."
+  fi
+  log "인증서 ISSUED 확인"
+}
+
+# F1: Function URL 잠금(iam·delete) 전에 커스텀 도메인이 준비됐는지 읽기만 한다.
+# 인증서 ISSUED, HTTP API 소유, 도메인 3개 소유 + 이 API에 매핑. 하나라도 아니면 잠금 호출 전에 중단한다.
+custom_domain_ready_or_die() {
+  local arn status id d mapped why=""
+  arn="$(find_owned_cert)"
+  if [ -z "$arn" ]; then
+    why="인증서가 없다"
+  else
+    status="$(aws_probe aws_cli acm describe-certificate --certificate-arn "$arn" --query Certificate.Status --output text)" \
+      || die "인증서 상태를 읽지 못했습니다."
+    if [ "$status" != "ISSUED" ]; then why="인증서가 ISSUED가 아니다 (상태: $status)"; fi
+  fi
+  id="$(find_api_id)"
+  if [ -z "$id" ]; then
+    why="${why:+$why; }HTTP API가 없다"
+  elif ! api_owned "$id"; then
+    owned_fail "HTTP API $API_NAME"
+  fi
+  for d in "${CUSTOM_HOSTS[@]}"; do
+    if ! exists_by aws_cli apigatewayv2 get-domain-name --domain-name "$d" --query DomainName --output text; then
+      why="${why:+$why; }도메인 $d가 없다"
+      continue
+    fi
+    domain_owned "$d" || owned_fail "도메인 $d"
+    mapped="$(domain_mapped_apis "$d")"
+    if [ -z "$id" ] || [ "$mapped" != "$id" ]; then
+      why="${why:+$why; }도메인 $d가 이 API에 매핑돼 있지 않다"
+    fi
+  done
+  if [ -n "$why" ]; then
+    die "커스텀 도메인이 아직 준비되지 않아 Function URL 잠금을 건너뛰었습니다. 아무것도 바꾸지 않았습니다 ($why). 커스텀 도메인 구성을 먼저 끝내세요."
+  fi
+  log "커스텀 도메인 준비 확인 (인증서 ISSUED, API·도메인 매핑 확인)"
+}
+
+# HTTP API 하나: 같은 이름이면 소유 확인 후 재사용. 통합(AWS_PROXY, payload 2.0)·$default 라우트·$default 스테이지(auto-deploy)를 맞춘다.
+ensure_http_api() {
+  local lambda_arn="arn:aws:lambda:$REGION:$ACCOUNT:function:$NAME" integ route
+  API_ID="$(find_api_id)"
+  if [ -n "$API_ID" ]; then
+    log "HTTP API 재사용: $API_ID (소유 확인 통과)"
+  else
+    # 기본 execute-api 주소를 끈다. 이 API는 커스텀 도메인으로만 들어온다 (우회 경로 차단).
+    API_ID="$(aws_cli apigatewayv2 create-api --name "$API_NAME" --protocol-type HTTP \
+      --disable-execute-api-endpoint \
+      --tags "Project=$TAG_PROJECT,ManagedBy=$TAG_MANAGED" --query ApiId --output text)"
+    record "HTTP API $API_NAME ($API_ID, execute-api 주소 끔)"
+  fi
+  # 재사용한 API도 같은 설정으로 맞춘다. 이미 꺼져 있어도 같은 값을 쓰므로 여러 번 실행해도 결과가 같다.
+  aws_cli apigatewayv2 update-api --api-id "$API_ID" --disable-execute-api-endpoint >/dev/null
+  integ="$(aws_probe aws_cli apigatewayv2 get-integrations --api-id "$API_ID" \
+    --query "Items[?IntegrationType=='AWS_PROXY'].IntegrationId | [0]" --output text)" || die "통합을 읽지 못했습니다."
+  if [ "$integ" = "None" ] || [ -z "$integ" ]; then
+    integ="$(aws_cli apigatewayv2 create-integration --api-id "$API_ID" --integration-type AWS_PROXY \
+      --integration-uri "$lambda_arn" --payload-format-version 2.0 --query IntegrationId --output text)"
+    record "API 통합 (Lambda 프록시, payload 2.0)"
+  fi
+  route="$(aws_probe aws_cli apigatewayv2 get-routes --api-id "$API_ID" \
+    --query "Items[?RouteKey=='\$default'].RouteId | [0]" --output text)" || die "라우트를 읽지 못했습니다."
+  if [ "$route" = "None" ] || [ -z "$route" ]; then
+    aws_cli apigatewayv2 create-route --api-id "$API_ID" --route-key '$default' --target "integrations/$integ" >/dev/null
+    record "\$default 라우트"
+  fi
+  if exists_by aws_cli apigatewayv2 get-stage --api-id "$API_ID" --stage-name '$default' --query StageName --output text; then
+    log "\$default 스테이지 존재"
+  else
+    aws_cli apigatewayv2 create-stage --api-id "$API_ID" --stage-name '$default' --auto-deploy >/dev/null
+    record "\$default 스테이지 (auto-deploy)"
+  fi
+}
+
+# 이 API만 호출하도록 Lambda 권한을 하나 둔다. source ARN은 API ID로 좁힌다.
+# 끝의 /*/* 는 스테이지·메서드 전체를 뜻한다(HTTP API가 쓰는 형식). 계정·리전·API ID는 고정이다.
+ensure_apigw_permission() {
+  add_permission_once "$PERMISSION_SID_APIGW" --action lambda:InvokeFunction \
+    --principal apigateway.amazonaws.com --source-arn "arn:aws:execute-api:$REGION:$ACCOUNT:$API_ID/*/*"
+}
+
+# 도메인 3개와 API 매핑. 매핑 키는 비워 둔다: 키를 주면 그 접두사가 잘려 Lambda가 /mcp를 / 로 받는다.
+ensure_custom_domains() {
+  local d apis
+  for d in "${CUSTOM_HOSTS[@]}"; do
+    if exists_by aws_cli apigatewayv2 get-domain-name --domain-name "$d" --query DomainName --output text; then
+      log "도메인 존재: $d (소유 확인 통과)"
+    else
+      aws_cli apigatewayv2 create-domain-name --domain-name "$d" \
+        --domain-name-configurations "CertificateArn=$CERT_ARN,EndpointType=REGIONAL,SecurityPolicy=TLS_1_2" \
+        --tags "Project=$TAG_PROJECT,ManagedBy=$TAG_MANAGED" >/dev/null
+      record "도메인 $d"
+    fi
+    apis="$(domain_mapped_apis "$d")"
+    if [ -z "$apis" ]; then
+      aws_cli apigatewayv2 create-api-mapping --domain-name "$d" --api-id "$API_ID" --stage '$default' >/dev/null
+      record "API 매핑 $d"
+    elif [ "$apis" != "$API_ID" ]; then
+      die "도메인 $d이(가) 다른 API에 연결돼 있습니다. 중간에 바꾸지 않았습니다."
+    fi
+  done
+}
+
+print_domain_targets() {
+  local d t
+  log "Cloudflare에 넣을 도메인 CNAME (DNS only, 회색 구름):"
+  for d in "${CUSTOM_HOSTS[@]}"; do
+    t="$(aws_probe aws_cli apigatewayv2 get-domain-name --domain-name "$d" \
+      --query "DomainNameConfigurations[0].ApiGatewayDomainName" --output text)" || die "도메인 대상 이름을 읽지 못했습니다."
+    log "  $d → $t"
+  done
+}
+
+ensure_custom_domain() {
+  ensure_cert
+  ensure_http_api
+  ensure_apigw_permission
+  ensure_custom_domains
+  print_domain_targets
+  log "커스텀 도메인 구성 완료. 도메인 CNAME을 넣은 뒤 CUSTOM-DOMAIN.md의 확인 절차를 실행하세요."
+}
+
+# destroy 전용: 매핑 → 도메인 → API 순서. 인증서는 남긴다(사용 중이면 지워지지 않고, 남겨도 비용이 없다).
+destroy_custom_domain() {
+  local id d ids mid remaining
+  id="$(find_api_id)"
+  for d in "${CUSTOM_HOSTS[@]}"; do
+    if exists_by aws_cli apigatewayv2 get-domain-name --domain-name "$d" --query DomainName --output text; then
+      # F5: 이 API의 매핑만 지운다. 다른 API를 가리키는 매핑은 건드리지 않는다.
+      ids="$(aws_probe aws_cli apigatewayv2 get-api-mappings --domain-name "$d" \
+        --query "Items[?ApiId=='$id'].ApiMappingId" --output text)" || die "API 매핑을 읽지 못했습니다."
+      if [ "$ids" = "None" ]; then ids=""; fi
+      for mid in $ids; do
+        aws_cli apigatewayv2 delete-api-mapping --domain-name "$d" --api-mapping-id "$mid"
+      done
+      remaining="$(domain_mapped_apis "$d")"
+      if [ -n "$remaining" ]; then
+        log "도메인 $d에 다른 API 매핑이 남아 있어 도메인은 지우지 않는다 (다른 API는 건드리지 않았다)"
+        continue
+      fi
+      aws_cli apigatewayv2 delete-domain-name --domain-name "$d"
+      log "도메인 삭제: $d"
+    fi
+  done
+  if [ -n "$id" ]; then
+    aws_cli apigatewayv2 delete-api --api-id "$id"
+    log "HTTP API 삭제: $id"
+  fi
+  log "ACM 인증서는 지우지 않는다 (콘솔에서 직접 지운다)."
+}
+
 print_deploy_summary() {
   local arn conc
   arn="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" --query FunctionArn --output text)" \
@@ -663,7 +998,11 @@ print_deploy_summary() {
   conc="$(read_concurrency)"
   log "배포 결과 (리전 $REGION)"
   log "  함수 ARN: $arn"
-  log "  Function URL: https://$URL_HOST/"
+  if [ -n "$URL_HOST" ]; then
+    log "  Function URL: https://$URL_HOST/"
+  else
+    log "  Function URL: 없음 (--function-url-lockdown delete로 삭제됨)"
+  fi
   log "  동시 실행 상한(reserved): $conc"
   log "  토큰: 출력하지 않는다. 로컬 파일은 fetch-token으로 만든다."
   log "  배포 SHA: src=$DEPLOY_SHA"
@@ -676,6 +1015,8 @@ cmd_deploy() {
   DEPLOY_SHA="$(deploy_source_sha)"
   check_package_inputs_clean
   preflight_deploy_ownership
+  if [ "$CUSTOM_DOMAIN" = "1" ]; then preflight_custom_domain; fi
+  if [ -n "$FUNCTION_URL_LOCKDOWN" ]; then custom_domain_ready_or_die; fi   # F1: 잠금은 준비 뒤에만
   if function_exists; then guard_not_stopped; fi
   # 공개 베타 설정은 쓰기 전에 정한다(빈 허용 목록 거부 포함). 함수 존재 여부는 읽기만 한다.
   local know_exists=0
@@ -713,14 +1054,20 @@ cmd_deploy() {
     record "동시 실행 상한 $RESERVED_CONCURRENCY"
   fi
 
-  ensure_url
-  ensure_url_permission
+  case "$FUNCTION_URL_LOCKDOWN" in
+    "") ensure_url; ensure_url_permission ;;   # 기존 동작 (OFF)
+    iam) lock_url_iam ;;
+    delete) delete_url; URL_HOST="" ;;         # validate_common이 --custom-domain과 --yes를 먼저 확인했다
+  esac
 
   # URL 호스트가 허용 목록과 다르면 맞춘다. 허용 목록이 비어 있는 동안 핸들러는 고정 500을 낸다 (fail closed).
-  if [ "$URL_HOST" != "$CUR_HOSTS" ]; then
-    write_env_file "$URL_HOST"
+  # 커스텀 도메인을 켠 경우 목록에 커스텀 호스트 3개도 같이 든다 (끄면 URL 호스트만: desired_hosts).
+  local want_hosts
+  want_hosts="$(desired_hosts "$URL_HOST")"
+  if [ "$want_hosts" != "$CUR_HOSTS" ]; then
+    write_env_file "$want_hosts"
     apply_config
-    CUR_HOSTS="$URL_HOST"
+    CUR_HOSTS="$want_hosts"
   fi
 
   ensure_budgets
@@ -732,6 +1079,7 @@ cmd_deploy() {
     die_safe "배포 중 정지가 들어왔다. 동시 실행 0을 그대로 둔다 (deploy는 정지를 풀지 않는다). 해제하려면 resume을 명시적으로 실행하라."
   fi
   print_deploy_summary
+  if [ "$CUSTOM_DOMAIN" = "1" ]; then ensure_custom_domain; fi
 }
 
 cmd_status() {
@@ -842,11 +1190,13 @@ cmd_destroy() {
   for b in "$BUDGET_LOW_NAME" "$BUDGET_HIGH_NAME"; do
     if budget_exists "$b"; then assert_budget_owned "$b"; fi
   done
+  if [ "$CUSTOM_DOMAIN" = "1" ]; then assert_custom_owned; fi
 
   delete_url
   aws_cli lambda delete-function --function-name "$NAME" >/dev/null
   if function_exists; then die "함수 삭제 후에도 남아 있습니다. 역할·로그 그룹·Budgets는 건드리지 않았습니다."; fi
   log "함수 삭제 확인 (조회 시 없음)"
+  if [ "$CUSTOM_DOMAIN" = "1" ]; then destroy_custom_domain; fi
 
   # 전역에 가까운 리소스(역할·Budgets)는 함수 삭제를 확인한 뒤에만 지운다.
   if log_group_exists; then
@@ -918,6 +1268,8 @@ parse_options() {
       --token-file) need_value "$@"; TOKEN_FILE="$2"; shift 2 ;;
       --skip-role-write) SKIP_ROLE_WRITE=1; shift ;;
       --yes) ASSUME_YES=1; shift ;;
+      --custom-domain) CUSTOM_DOMAIN=1; shift ;;
+      --function-url-lockdown) need_value "$@"; FUNCTION_URL_LOCKDOWN="$2"; shift 2 ;;
       -h|--help) usage; exit 0 ;;
       *) die "알 수 없는 옵션입니다 (값은 출력하지 않는다). 사용법은 -h로 확인하세요." ;;
     esac
@@ -936,6 +1288,19 @@ validate_common() {
     die "OHMYAI_GITHUB_TOKEN 형식이 올바르지 않습니다(영숫자·밑줄만). 값은 출력하지 않았습니다."
   fi
   if [ -n "$BUDGET_EMAIL" ]; then validate_email "$BUDGET_EMAIL"; fi
+  [[ "$CUSTOM_DOMAIN" =~ ^[01]$ ]] || die "LAMBDA_PILOT_CUSTOM_DOMAIN은 0 또는 1이어야 합니다."
+  case "$FUNCTION_URL_LOCKDOWN" in
+    "") ;;
+    iam)
+      [ "$CUSTOM_DOMAIN" = "1" ] || die "--function-url-lockdown iam은 --custom-domain과 함께 써야 합니다 (잠금 전에 커스텀 도메인이 준비돼야 한다). 아무것도 바꾸지 않았습니다."
+      ;;
+    delete)
+      # URL을 지우면 커스텀 도메인 말고는 접근 경로가 없다. 그래서 커스텀 도메인과 --yes를 함께 요구한다.
+      [ "$CUSTOM_DOMAIN" = "1" ] || die "--function-url-lockdown delete는 --custom-domain과 함께 써야 합니다 (URL을 지우면 접근 경로가 없어진다). 아무것도 바꾸지 않았습니다."
+      [ "$ASSUME_YES" -eq 1 ] || die "--function-url-lockdown delete는 Function URL을 지우므로 --yes가 필요합니다. 아무것도 바꾸지 않았습니다."
+      ;;
+    *) die "--function-url-lockdown은 iam 또는 delete여야 합니다." ;;
+  esac
   require_cmd aws
 }
 
@@ -945,6 +1310,7 @@ set_names() {
   LOG_GROUP="/aws/lambda/$NAME"
   BUDGET_LOW_NAME="$NAME-$REGION-budget-low"
   BUDGET_HIGH_NAME="$NAME-$REGION-budget-high"
+  API_NAME="$NAME-http-api"
   [ "${#ROLE}" -le 64 ] || die "--name이 너무 깁니다 (역할 이름 64자 제한)."
 }
 
