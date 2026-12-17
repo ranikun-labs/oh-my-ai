@@ -19,8 +19,24 @@ export const PROTECTED_AUTO_PATHS = Object.freeze([
 ]);
 
 const SCOPES = Object.freeze(["PR", "TASK", "F4"]);
+// 고정 HEAD 는 기존 계약과 같은 소문자 40자 전체 SHA 만 인정한다.
+const FULL_SHA = /^[0-9a-f]{40}$/;
 
-// 모드 해석. AUTO 는 환경 변수가 AUTO 이고, 위임 범위(scope·id·owner)가 모두 있을 때만 성립한다. 그 밖은 MANUAL.
+// 위임 범위 검증. 모드 해석(resolveAutoReviewMode)과 실행 가드(guardAutoReview)가 이 함수 하나만 쓴다(M-01).
+// 반환: { ok, reason }. 빈 객체·필드 누락·알 수 없는 scope 는 모두 ok:false.
+export function validateDelegation(d) {
+  if (!d || typeof d !== "object") return { ok: false, reason: "위임 범위 없음" };
+  if (!SCOPES.includes(d.scope)) return { ok: false, reason: "위임 scope 가 PR·TASK·F4 가 아님" };
+  if (typeof d.id !== "string" || d.id.trim() === "") return { ok: false, reason: "위임 id 누락" };
+  if (typeof d.owner !== "string" || d.owner.trim() === "") return { ok: false, reason: "위임 owner 누락" };
+  return { ok: true, reason: `Owner 위임 범위 ${d.scope}:${d.id}` };
+}
+
+// 로컬(프로세스 내) 진행 중 키 집합. 동시 호출 중복 방지의 최소 구현이다.
+// 프로세스 간·재시작 간 중복 방지는 Adapter 책임이다(docs/contracts/auto-review.md §4). Redis·DB·분산 락은 쓰지 않는다.
+const localInFlight = new Set();
+
+// 모드 해석. AUTO 는 환경 변수가 AUTO 이고, 위임 검증이 통과할 때만 성립한다. 그 밖은 MANUAL.
 export function resolveAutoReviewMode(env = {}, delegation = null) {
   const raw = env?.[AUTO_REVIEW_ENV];
   const v = typeof raw === "string" ? raw.trim().toUpperCase() : "";
@@ -28,10 +44,9 @@ export function resolveAutoReviewMode(env = {}, delegation = null) {
     return { value: DEFAULT_AUTO_REVIEW_MODE, reason: v === "" ? "기본값(MANUAL)" : `알 수 없는 값(${raw})은 MANUAL 로 대체` };
   }
   if (v === "MANUAL") return { value: "MANUAL", reason: "명시 MANUAL" };
-  const d = delegation ?? {};
-  const ok = SCOPES.includes(d.scope) && typeof d.id === "string" && d.id !== "" && typeof d.owner === "string" && d.owner !== "";
-  if (!ok) return { value: DEFAULT_AUTO_REVIEW_MODE, reason: "위임 범위(scope·id·owner)가 없어 MANUAL" };
-  return { value: "AUTO", reason: `Owner 위임 범위 ${d.scope}:${d.id}` };
+  const dv = validateDelegation(delegation);
+  if (!dv.ok) return { value: DEFAULT_AUTO_REVIEW_MODE, reason: `${dv.reason} → MANUAL` };
+  return { value: "AUTO", reason: dv.reason };
 }
 
 function isProtected(p) {
@@ -42,15 +57,20 @@ function isProtected(p) {
 export function guardAutoReview(input = {}) {
   const blocked = [];
   if (input.mode !== "AUTO") blocked.push("모드가 AUTO 가 아님(MANUAL)");
-  if (!input.delegation) blocked.push("Owner 위임 범위 없음");
+  const dv = validateDelegation(input.delegation);
+  if (!dv.ok) blocked.push(`위임 검증 실패: ${dv.reason}`);
   const head = input.headSha;
-  if (typeof head !== "string" || head === "" || head !== input.expectedHeadSha) blocked.push("고정 HEAD 불일치 또는 확인 불가");
+  if (typeof head !== "string" || !FULL_SHA.test(head) || head !== input.expectedHeadSha) blocked.push("고정 HEAD 불일치·형식 오류 또는 확인 불가(소문자 40자 전체 SHA 필요)");
   const paths = Array.isArray(input.changedPaths) ? input.changedPaths : [];
   if (paths.length === 0 || paths.some((p) => typeof p !== "string" || p === "")) blocked.push("변경 파일 확인 불가");
   const prot = paths.filter(isProtected);
   if (prot.length > 0) blocked.push(`보호 경로 포함(AUTO 불가): ${prot.slice(0, 3).join(", ")}`);
   if (!input.writerId || !input.reviewerId || input.writerId === input.reviewerId) blocked.push("Reviewer 가 Writer 와 같거나 식별 불가(독립성)");
-  if (Array.isArray(input.inFlightKeys) && input.inFlightKeys.includes(input.dedupeKey)) blocked.push("같은 검수 키가 진행 중(중복 실행 방지)");
+  // 키 상태를 알 수 없으면 차단한다(M-02). 호출자가 준 진행 키 목록이 배열이 아니거나 dedupeKey 가 없으면 판정 불가다.
+  if (typeof input.dedupeKey !== "string" || input.dedupeKey === "") blocked.push("중복 검사 키 없음(판정 불가)");
+  if (!Array.isArray(input.inFlightKeys)) blocked.push("진행 중 키 상태 확인 불가(판정 불가)");
+  else if (input.inFlightKeys.includes(input.dedupeKey)) blocked.push("같은 검수 키가 진행 중(중복 실행 방지)");
+  if (typeof input.dedupeKey === "string" && localInFlight.has(input.dedupeKey)) blocked.push("같은 검수 키가 이 프로세스에서 진행 중(중복 실행 방지)");
   const b = input.budget ?? {};
   if (!(Number.isFinite(b.used) && Number.isFinite(b.limit)) || b.used >= b.limit) blocked.push("API 예산 상한 도달 또는 확인 불가");
   return blocked.length === 0
@@ -66,6 +86,8 @@ export async function runAutoReview({ transport, ...input }) {
     return { status: "BLOCKED", advisory: true, reason: g.reason, blocked: g.blocked, transportCalls: 0 };
   }
   const req = { headSha: input.headSha, scope: input.delegation, changedPaths: input.changedPaths };
+  // 키 선점은 await 전에 동기적으로 한다. 같은 키의 두 번째 호출은 위 가드에서 막힌다(M-02). 성공·실패 모두 finally 에서 해제한다.
+  localInFlight.add(input.dedupeKey);
   try {
     const res = await transport(req);
     return {
@@ -91,15 +113,22 @@ export async function runAutoReview({ transport, ...input }) {
       failureKind: "API_OR_USAGE",
       reason: `transport 실패: ${String(e?.message ?? e).split("\n")[0]}`,
     };
+  } finally {
+    localInFlight.delete(input.dedupeKey);
   }
 }
 
 // 향후 독립 검수 증거 인정 조건. PoC 에서는 riskGradeApproved 가 false 라 항상 인정하지 않는다.
 // 조건: 관측 모델·강도(runtime_observed), 고정 HEAD 결속, Writer 와 다른 주체, 예산·중복 방지 증거, 승인된 위험 등급.
+// UNKNOWN 문자열은 관측 증거가 아니다(빈 값과 같이 누락으로 본다).
+// 이 함수는 "미래 적격성 계산"이다. 현재 PoC 결과의 인정은 아래 CURRENT_ADVISORY_STATUS 로 고정되며 이 함수로 바꾸지 않는다.
+export const CURRENT_ADVISORY_STATUS = "ADVISORY_NOT_ACCEPTED";
+const isObserved = (v) => typeof v === "string" && v.trim() !== "" && v.trim().toUpperCase() !== "UNKNOWN";
+
 export function evaluateEvidenceAcceptance(evidence = {}, { riskGradeApproved = false } = {}) {
   const missing = [];
-  if (typeof evidence.observedModel !== "string" || evidence.observedModel === "") missing.push("runtime_observed_model");
-  if (typeof evidence.observedReasoning !== "string" || evidence.observedReasoning === "") missing.push("runtime_observed_reasoning");
+  if (!isObserved(evidence.observedModel)) missing.push("runtime_observed_model");
+  if (!isObserved(evidence.observedReasoning)) missing.push("runtime_observed_reasoning");
   if (typeof evidence.headSha !== "string" || evidence.headSha === "") missing.push("pinned_head");
   if (!evidence.writerId || !evidence.reviewerId || evidence.writerId === evidence.reviewerId) missing.push("independent_reviewer");
   if (evidence.budgetEvidence !== true) missing.push("budget_evidence");
