@@ -278,15 +278,17 @@ export function normalizeOldItem(raw, needed = NEEDED_OLD_ATTRIBUTES) {
 }
 
 // 실효 재시도 수 판독(I-M02). 값이 함수(Provider)면 await로 실제 값을 읽는다. 판독할 수 없으면 거부한다.
-const resolveSetting = async (setting) => (typeof setting === "function" ? await setting() : setting);
+// 실제 SDK의 설정 Provider(예: retryStrategy)는 this를 쓴다. 분리해서 부르면 "maxAttemptsProvider" 읽기 오류로 던져
+// 정상 설정(maxAttempts 1)도 거부된다(로컬 E2E D-14: 연결 해제 마커가 client_unverified로 incomplete). 그래서 소유 객체를 this로 묶어 부른다.
+const resolveSetting = async (setting, owner) => (typeof setting === "function" ? await setting.call(owner) : setting);
 async function effectiveAttempts(client) {
   const cfg = client?.config;
   if (cfg?.maxAttempts === undefined) throw new Error("maxAttempts 미설정(판독 불가)");
-  const top = await resolveSetting(cfg.maxAttempts);
+  const top = await resolveSetting(cfg.maxAttempts, cfg);
   if (top !== 1) throw new Error("실효 maxAttempts가 1이 아니다");
   if (cfg.retryStrategy !== undefined) {
-    const strategy = await resolveSetting(cfg.retryStrategy);
-    const inner = await resolveSetting(strategy?.maxAttempts);
+    const strategy = await resolveSetting(cfg.retryStrategy, cfg);
+    const inner = await resolveSetting(strategy?.maxAttempts, strategy);
     if (inner !== 1) throw new Error("retryStrategy의 실효 maxAttempts가 1이 아니거나 판독할 수 없다");
   }
 }
