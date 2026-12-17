@@ -11,7 +11,7 @@
 //     행이 있고 재사용할 수 없으면 재동의로 보고 새 consentVersion·consentRef·consentedAt을 적용한다(b). 클라이언트 에폭은 올리지 않는다.
 // 세대 값은 OAuth 서버 기록에서만 읽는다. 핸드오프와 호출자가 준 값은 권위가 아니다.
 // 실패는 모두 같은 거부(Step2RejectedError)다. 어떤 행도 바뀌지 않는다(한 TransactWrite). 저장소 장애는 StorageUnavailableError(503)다.
-import { consentKey, authTxKey, clientEpochKey, newConsentVersion, consentTtl, CONSENT_FRESHNESS_SECONDS, CONSENT_REUSE_WINDOW_SECONDS, changedAfterStart, startedAtMsOf, CHANGED_AT_ATTR } from "./consent-store.mjs";
+import { continuationTxId, consentKey, authTxKey, clientEpochKey, newConsentVersion, consentTtl, CONSENT_FRESHNESS_SECONDS, CONSENT_REUSE_WINDOW_SECONDS, changedAfterStart, startedAtMsOf, CHANGED_AT_ATTR } from "./consent-store.mjs";
 import { pkFor, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
 export class Step2RejectedError extends Error {
@@ -198,6 +198,18 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
           ExpressionAttributeNames: { "#pk": "pk", "#cl": "closedAt", "#ex": "expiresAt", "#br": "boundRef", "#ba": "boundAt", "#bv": "boundVersion" },
           ExpressionAttributeValues: { ":now": now, ":br": bound.consentRef, ":ba": bound.consentedAt, ":bv": bound.consentVersion } };
       ops.push({ Update: { TableName: consentTable, Key: { pk: authTxKey(transactionId) }, ...authTxUpdate } });
+      // (ii) 재인증 뒤 재개용 새 인가 트랜잭션. 같은 쓰기에서 옛 트랜잭션을 닫으므로 둘 중 하나만 반영되는 상태가 없다.
+      // 새 트랜잭션은 같은 상호작용(uid)·재인증된 계정·클라이언트·resource·scope에 묶인다. 1회용(발급 기록 전까지)이며 수명은 옛 트랜잭션과 같다.
+      // 동의 표식의 주인은 옛 트랜잭션(parentCid)이므로, 이 쓰기가 남긴 표식은 새 트랜잭션의 자기 쓰기로 본다.
+      ops.push({ Put: {
+        TableName: consentTable,
+        Item: {
+          pk: authTxKey(continuationTxId(transactionId)), startedAt: now, startedAtMs: changedAt, epochAtStart: curEpoch,
+          expiresAt: tx.expiresAt, parentCid: transactionId, loginUid: interactionUid, accountId, clientId, resource, scope,
+        },
+        ConditionExpression: "attribute_not_exists(#pk)",
+        ExpressionAttributeNames: { "#pk": "pk" },
+      } });
 
       // (f3) 쓰기 직전 재검사: 판정 때의 시각과 별도로 시계를 다시 읽어 신선도를 본다. 통과하지 못하면 쓰지 않는다(fail-closed).
       // 값끼리 비교라 조건식이 아니라 JS로 본다. 남는 창: 이 재검사와 DynamoDB 커밋 사이(짧은 지연).

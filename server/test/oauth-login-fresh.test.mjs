@@ -27,14 +27,14 @@ describe("로그인 신선도: 세션이 있어도 오래된 로그인은 Identi
     assert.ok(reason, "세션이 있다는 이유로 Identity 로그인을 건너뛰면 안 된다");
   });
 
-  test("방금(신선도 창 안) 로그인으로 만든 세션은 로그인을 다시 요구하지 않는다(계약 L1322 (c)의 새 /authorize 한 번)", async () => {
+  test("방금(신선도 창 안) 로그인으로 만든 세션도 새 /authorize는 로그인을 다시 요구한다(R5-m1 (a), 1회 예외 폐지)", async () => {
     const policy = buildInteractionPolicy(consent, { now: () => NOW, loginOnce });
-    assert.equal(await loginPromptRequested(policy, ctxOf({ accountId: "account-A", loginTs: NOW - 10 })), false);
+    assert.ok(await loginPromptRequested(policy, ctxOf({ accountId: "account-A", loginTs: NOW - 10 })), "창 안이어도 세션만으로 계정을 정하지 않는다");
   });
 
-  test("경계: 창과 같으면 허용, 1초 넘으면 요청한다", async () => {
+  test("경계: 창과 같아도 새 /authorize는 로그인을 요청하고, 1초 넘으면 요청한다(R5-m1 (a))", async () => {
     const policy = buildInteractionPolicy(consent, { now: () => NOW, loginOnce });
-    assert.equal(await loginPromptRequested(policy, ctxOf({ accountId: "a", loginTs: NOW - LOGIN_FRESH_SECONDS_DEFAULT })), false);
+    assert.ok(await loginPromptRequested(policy, ctxOf({ accountId: "a", loginTs: NOW - LOGIN_FRESH_SECONDS_DEFAULT })));
     assert.ok(await loginPromptRequested(policy, ctxOf({ accountId: "a", loginTs: NOW - LOGIN_FRESH_SECONDS_DEFAULT - 1 })));
   });
 

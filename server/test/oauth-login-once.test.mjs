@@ -43,18 +43,18 @@ describe("로그인 1회용 표식", () => {
     const client = memory(); const lo = once(client); const policy = buildInteractionPolicy({ hasReusableConsent: async () => true }, { loginOnce: lo, now: () => NOW });
     const secretA = newBindSecret();
     await lo.arm({ bindSecretHash: hashOf(secretA), accountId: "account-A", clientId: CLIENT }); // A의 로그인 콜백
-    assert.equal(await loginPrompt(policy, { accountId: "account-A", secret: secretA }), false, "정상 흐름: step2 뒤 새 /authorize 1회는 재사용");
+    assert.ok(await loginPrompt(policy, { accountId: "account-A", secret: secretA }), "R5-m1 (a): step2 뒤에도 새 /authorize는 Identity 로그인을 다시 거친다(표식으로 재사용하지 않음)");
     // FE 로그아웃(AS 세션은 남음). C가 같은 기기에서 새 인가를 시작한다. C의 로그인은 아직 끝나지 않았다.
     const secretC = newBindSecret(); // 로그아웃으로 쿠키가 바뀌었거나, 같은 쿠키여도 표식은 이미 소비됐다
     assert.ok(await loginPrompt(policy, { accountId: "account-A", secret: secretC }), "다른 쿠키: A 세션 재사용 금지");
     assert.ok(await loginPrompt(policy, { accountId: "account-A", secret: secretA }), "같은 쿠키여도 두 번째는 재사용 금지");
   });
 
-  test("정상 흐름은 반복 로그인 루프에 빠지지 않는다: 로그인(arm) → 새 /authorize 1회 통과 → 이후 재개(resume)는 막지 않는다", async () => {
+  test("정상 흐름은 반복 로그인 루프에 빠지지 않는다: 로그인 뒤 재개(resume)는 막지 않는다(새 /authorize는 로그인을 다시 거친다)", async () => {
     const client = memory(); const lo = once(client); const policy = buildInteractionPolicy({ hasReusableConsent: async () => true }, { loginOnce: lo, now: () => NOW });
     const secret = newBindSecret();
     await lo.arm({ bindSecretHash: hashOf(secret), accountId: "a", clientId: CLIENT });
-    assert.equal(await loginPrompt(policy, { accountId: "a", secret }), false);
+    assert.ok(await loginPrompt(policy, { accountId: "a", secret }), "R5-m1 (a): 새 /authorize는 로그인을 다시 요구한다");
     // 같은 /authorize가 동의 화면을 거쳐 재개되면 result가 있고, 이미 소비된 표식 때문에 로그인을 다시 요구하면 안 된다.
     const resumeCtx = { oidc: { session: { accountId: "a", loginTs: NOW - 5 }, client: { clientId: CLIENT }, params: {}, entities: {}, result: { consent: {} } }, cookies: { get: () => secret } };
     for (const check of policy.get("login").checks) if (check.reason === "login_not_fresh") assert.equal(await check.check(resumeCtx), false);

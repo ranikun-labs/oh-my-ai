@@ -12,7 +12,7 @@
 // 승인 POST나 CSRF 토큰은 없다. 이 경로는 상태를 바꾸는 입력을 받지 않는다(동의 기록은 Identity만 쓴다).
 import { RECONNECT_GUIDE } from "./user-guide.mjs";
 import { readCookie, INTERACTION_COOKIE } from "./identity-bridge.mjs";
-import { changedAfterStart, isValidConsent } from "./consent-store.mjs";
+import { changedAfterStart, continuationTxId, isValidConsent } from "./consent-store.mjs";
 import { judgeAccount } from "./account-policy.mjs";
 import { DEFAULT_CLOCK_SKEW_SECONDS, grantConsentScope, issuanceKey, issuanceSnapshotScope, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
@@ -60,7 +60,7 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     const scope = details.params?.scope;
     const resource = details.params?.resource;
     // 인가 트랜잭션 식별자는 서버가 만든 cid다(D6). 없으면 이 요청을 식별할 수 없으니 거부한다.
-    const transactionId = details.cid;
+    let transactionId = details.cid;
     if (typeof accountId !== "string" || accountId === "" || typeof clientId !== "string" || typeof scope !== "string" || typeof resource !== "string"
       || typeof transactionId !== "string" || transactionId === "") {
       return DENIED();
@@ -74,6 +74,14 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
       status = await accountStatusOf(accountId);
       record = await consentStore.get({ accountId, clientId });
       tx = await consentStore.getAuthorizationTransaction(transactionId);
+      // (ii) 재인증 뒤 재개: step2가 옛 트랜잭션을 닫으면서 연 재개 트랜잭션이 있으면 그것으로만 동의 단계를 진행한다.
+      // 옛 트랜잭션은 이미 닫혀 있으므로 옛 키로는 code가 나오지 않는다(G1 (c)).
+      const contId = typeof details.cid === "string" && details.cid !== "" ? continuationTxId(details.cid) : undefined;
+      const cont = contId !== undefined ? await consentStore.getAuthorizationTransaction(contId) : undefined;
+      if (cont !== undefined && cont.parentCid === details.cid) {
+        transactionId = contId;
+        tx = cont;
+      }
     } catch (err) {
       if (err instanceof StorageUnavailableError) return UNAVAILABLE();
       throw err;
@@ -94,8 +102,11 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
       ? record.consentRef === tx.bound.consentRef && record.consentedAt === tx.bound.consentedAt && record.consentVersion === tx.bound.version
       : typeof record.consentVersion === "string" && record.consentVersion !== "");
     // RPL-447 B-PQ: 고정 전 AuthTx는 시작 뒤에 바뀐 동의로 발급하지 않는다(같은 계정 변경만 본다. 다른 계정은 이 행을 보지 않는다).
-    const changedSinceStart = tx?.bound === undefined && changedAfterStart(record, tx?.startedAtMs, transactionId);
-    const consentOk = accountOk && txOpen && identityOk && !changedSinceStart && isValidConsent(record, status, { now: at, accountId, clientId, resource, scope, forReuse: true });
+    // 재개 트랜잭션은 옛 트랜잭션이 남긴 동의 표식(parentCid)을 자기 쓰기로 본다.
+    const changedSinceStart = tx?.bound === undefined && changedAfterStart(record, tx?.startedAtMs, tx?.parentCid ?? transactionId);
+    // 재개 트랜잭션은 재인증된 계정·클라이언트·resource·scope에 묶인다. 다른 계정 세션이나 다른 요청 값으로는 열리지 않는다.
+    const boundOk = tx?.parentCid === undefined || (tx.accountId === accountId && tx.clientId === clientId && tx.resource === resource && tx.scope === scope);
+    const consentOk = accountOk && txOpen && boundOk && identityOk && !changedSinceStart && isValidConsent(record, status, { now: at, accountId, clientId, resource, scope, forReuse: true });
     const deny = async () => {
       // 발급 불가 상태를 원자적으로 닫는다(D7). 이미 닫혔으면(동시 요청 또는 재접근) 재동의 안내 없이 access_denied로 끝낸다.
       // 만료 판정 시각은 쓰기 직전에 새로 읽는다(R6-M02). 핸들러 시작 때의 at을 다시 쓰지 않는다.
@@ -126,7 +137,7 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
         if (!isNumber(tx.epochAtStart)) return deny();
         await consentStore.pinAuthorizationBinding({
           transactionId, accountId, clientId, consentRef: record.consentRef, consentedAt: record.consentedAt,
-          version: record.consentVersion, epochAtStart: tx.epochAtStart,
+          version: record.consentVersion, epochAtStart: tx.epochAtStart, selfTxId: tx.parentCid ?? transactionId,
         });
         pinned = await consentStore.getAuthorizationTransaction(transactionId);
       }

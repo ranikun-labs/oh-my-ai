@@ -159,9 +159,8 @@ describe("G3 로그인 시작: 필수 설정이 모두 있을 때", () => {
     assert.ok(!login.location.includes(nonce), "이동 주소에 nonce가 없다");
     const resumed = await c.call("GET", pathOf(login.location));
     assert.ok(resumed.location.startsWith(`${BASE}/`), "로그인 뒤 동의 프롬프트로 간다");
-    // 로그인 핸드오프 2단계가 동의 기록을 쓴 뒤, 클라이언트는 새 /authorize를 한 번 시작한다(계약 G1 (c)).
-    const restarted = await c.call("GET", "/authorize", { query: authQuery("g3-c") });
-    const back = await c.call("GET", pathOf(restarted.location));
+    // 로그인 핸드오프 2단계가 같은 쓰기에서 재개 인가 트랜잭션을 연다. 재개 주소로 그 트랜잭션의 동의 단계를 이어 간다(R5-m1 (ii)).
+    const back = await c.call("GET", pathOf(resumed.location));
     assert.equal(back.status, 303);
     const done = await c.call("GET", pathOf(back.location));
     assert.ok(codeOf(done.location), "code가 나온다");
