@@ -279,7 +279,11 @@ const rpl366Requirements = [
   ["dev-main-flow codex/external paths stay separate", flow, "Codex and external reviews are outside that Claude-subagent procedure"],
   ["dev-main-flow codex record points to agent-review section 8", flow, "`--codex-runner-result` requirement in `skills/agent-review/SKILL.md` section 8"],
   ["dev-main-flow external points to agent-review section 8b", flow, "external reviews follow `skills/agent-review/SKILL.md` section 8b"],
-  ["dev-main-flow codex/external requests carry writer, reviewer and full HEAD", flow, "Codex and external review requests also include the Writer id, the Reviewer id, and the full fixed HEAD SHA"],
+  ["dev-main-flow codex/external requests carry writer id and full HEAD", flow, "Codex and external review requests also include the Writer id and the full fixed HEAD SHA"],
+  ["dev-main-flow codex reviewer id source (runner binding, no bind)", flow, "passes the same value as `reviewBinding.reviewerId` in the runner request and as `--reviewer-id` to `record`"],
+  ["dev-main-flow external uses external-reviewer label, not reviewer-id", flow, "Pass `--external-reviewer <label>` instead; `--reviewer-id` is rejected"],
+  ["template PR placeholder owner/repo#number (bind needle)", reviewTemplate, "`owner/repo#번호`"],
+  ["template PR example in R1 and Delta", reviewTemplate, "- PR: {PR} (형식 `owner/repo#번호`, 예: `ranikun-labs/oh-my-ai#512`)"],
 ];
 // RPL-401 후속: 실재하지 않는 모호한 경로 문구(괄호 안 "Codex review path")가 다시 들어오지 않게 막는다.
 assert.ok(!flow.includes("Each follows its own existing path"), "vague Codex/external path wording must not return");

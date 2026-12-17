@@ -8,6 +8,7 @@
 자리표시자: `{PR}` `{HEAD}` `{BASE}` `{PREV_HEAD}` `{PREV_FINDINGS}` `{CHECKS}` `{PREFLIGHT_SUMMARY}` `{SCOPE}` `{REVIEWER_ID}` `{WRITER_ID}` `{NONCE}`
 
 필수 항목(빠지면 디스패치하지 않는다): PR, 고정 HEAD 전체 SHA, Base 전체 SHA와 ref, 검수자 id(`{REVIEWER_ID}`), Writer id(`{WRITER_ID}`), nonce(`{NONCE}`), 검수 범위.
+PR 자리표시자 `{PR}`은 반드시 `owner/repo#번호` 형식으로 채운다(예: `ranikun-labs/oh-my-ai#512`). 결합 검사(`bind`)가 지시문에서 `owner/repo#번호` 문자열을 그대로 찾는다. 이 형식이 없으면 bind가 "검수 지시문에 nonce·대상 PR·HEAD·Writer 가 없습니다"로 거부한다(`scripts/lib/review-receipt-agent-binding.mjs`).
 검수자 id와 Writer id는 판정 기록(`record --reviewer-id/--writer-id`)에 그대로 쓰인다(RPL-401).
 nonce는 Main이 `review-receipt.mjs nonce`로 요청마다 새로 발급한 값이다. 검수자는 판정 기록의 `--reviewer-id`에 이 값을 넣는다. 실행 ID와의 결합은 Main이 `bind`로 한다. nonce는 신원 증명이 아니다.
 
@@ -24,7 +25,7 @@ Preflight: senior 1회 완료
 - 시간 제한: 25분. 넘으면 지금까지의 근거로 판정하고 미확인 항목을 남긴다.
 
 대상
-- PR: {PR}
+- PR: {PR} (형식 `owner/repo#번호`, 예: `ranikun-labs/oh-my-ai#512`)
 - 고정 HEAD(전체 SHA): {HEAD}
 - Base(전체 SHA와 ref): {BASE}
 - 검수자 id: {REVIEWER_ID}
@@ -64,7 +65,7 @@ Preflight: senior 1회 완료
 - 시간 제한: 15분.
 
 대상
-- PR: {PR}
+- PR: {PR} (형식 `owner/repo#번호`, 예: `ranikun-labs/oh-my-ai#512`)
 - 이전 HEAD: {PREV_HEAD}
 - 고정 HEAD(전체 SHA): {HEAD}
 - Base(전체 SHA와 ref): {BASE}
