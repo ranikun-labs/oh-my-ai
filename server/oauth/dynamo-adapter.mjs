@@ -351,6 +351,9 @@ class DynamoAdapter {
       scope.pendingConsume = null;
       const oldRow = await this.rawGet(old.pk);
       const chain = typeof oldRow?.chain === "string" ? oldRow.chain : undefined;
+      // O472-R18: chain 표식이 없는 legacy 행은 폐기 사슬을 보장할 수 없으므로 회전을 거부한다(fail-closed).
+      // 재사용 탐지가 아니므로 grant는 폐기하지 않는다. 아무것도 쓰지 않고 닫는다.
+      if (oldRow !== undefined && chain === undefined) throw new errors.InvalidGrant({ detail: "사슬 표식이 없는 legacy refresh token은 회전할 수 없다" });
       if (chain !== undefined) item.chain = chain;
       // O472-R16-G01: 사슬 폐기 표식이 있으면 이 회전은 쓰지 않는다(끝 RT 갱신 차단).
       const chainItems = chain === undefined ? [] : [{ ConditionCheck: { TableName: this.tableName, Key: { pk: pkFor("RevokedChain", chain) }, ConditionExpression: "attribute_not_exists(#pk)", ExpressionAttributeNames: { "#pk": "pk" } } }];

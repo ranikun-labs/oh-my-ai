@@ -9,7 +9,7 @@ import { consentKey, createConsentStore } from "../oauth/consent-store.mjs";
 import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
 import { DISCONNECT_PAGE_HTML, buildDisconnectPageHtml, disconnectPageResponse } from "../oauth/disconnect-page.mjs";
 import { createBacklinkEnumerator } from "../oauth/backlink-proof.mjs";
-import { createDynamoAdapterFactory, grantConsentScope, issuanceKey, issuanceSnapshotScope } from "../oauth/dynamo-adapter.mjs";
+import { createDynamoAdapterFactory, grantConsentScope, issuanceKey, issuanceSnapshotScope, pkFor } from "../oauth/dynamo-adapter.mjs";
 import { createDisconnectService, createFamilyRevoke } from "../oauth/disconnect.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
@@ -962,5 +962,39 @@ describe("O472-R17 · 폐기 도중 실패와 재시도 사이 갱신 차단 (HT
     assert.equal(third.status, 200, "완료 뒤 반복 요청도 성공이다(멱등)");
     assert.deepEqual(third.body, second.body, "응답 본문이 같다");
     assert.equal(liveR17(ddb).length, 0, "반복 뒤에도 상태가 바뀌지 않는다");
+  });
+});
+
+// O472-R18 · chain 표식이 없는 legacy RT 행은 회전을 거부한다(fail-closed). grant와 다른 사슬은 그대로 남는다.
+describe("O472-R18 · legacy RT 행(chain 표식 없음)의 회전은 거부되고 grant는 남는다 (HTTP)", () => {
+  test("R18-L1 legacy 행을 회전하면 invalid_grant로 거부되고, 모든 grant와 다른 사슬의 RT는 그대로 남는다", async () => {
+    const ddb = newDynamo();
+    await seed(ddb);
+    const env = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW });
+    await env.consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-r18" });
+    const { handler, service, consentStore } = env;
+    const issue = async () => {
+      const { code, verifier } = await mintCode(service, consentStore);
+      const r = await form(handler, "/token", { grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: CLAUDE_CALLBACK_URI, client_id: CLIENT_ID, resource: RESOURCE });
+      assert.equal(r.status, 200, "코드 교환으로 사슬을 만든다");
+      return r.body.refresh_token;
+    };
+    const legacyRt = await issue();
+    const otherRt = await issue();
+    const liveRows = () => ddb.dump().filter((r) => r.table === TABLE && String(r.item.pk).startsWith("RefreshToken#") && r.item.consumed === undefined);
+    assert.equal(liveRows().length, 2, "전제: 살아 있는 RT가 2개");
+    const legacyRow = { item: ddb.rawGet(TABLE, { pk: pkFor("RefreshToken", legacyRt) }) };
+    assert.notEqual(legacyRow.item, undefined, "전제: 토큰에서 저장 행을 찾는다");
+    const { chain: _drop, ...legacyItem } = legacyRow.item; // 수정 전 코드가 만든 행을 모사: chain 표식 없음
+    ddb.rawPut(TABLE, legacyItem);
+    const grantsBefore = ddb.dump().filter((r) => r.table === TABLE && String(r.item.pk).startsWith("Grant#")).map((r) => ({ pk: r.item.pk, revoked: r.item.revoked }));
+    const refused = await form(handler, "/token", { grant_type: "refresh_token", refresh_token: legacyRt, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.equal(refused.status >= 400, true, "chain 표식이 없는 legacy RT는 회전할 수 없다");
+    assert.equal(refused.body.error, "invalid_grant", "invalid_grant로 거부한다");
+    const grantsAfter = ddb.dump().filter((r) => r.table === TABLE && String(r.item.pk).startsWith("Grant#")).map((r) => ({ pk: r.item.pk, revoked: r.item.revoked }));
+    assert.deepEqual(grantsAfter, grantsBefore, "grant를 폐기하지 않는다(재사용 탐지 아님)");
+    assert.equal(ddb.dump().find((r) => r.table === TABLE && r.item.pk === legacyRow.item.pk)?.item.consumed, undefined, "legacy 행은 소비되지 않는다");
+    const other = await form(handler, "/token", { grant_type: "refresh_token", refresh_token: otherRt, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.equal(other.status, 200, "다른 사슬의 RT는 계속 갱신된다");
   });
 });
