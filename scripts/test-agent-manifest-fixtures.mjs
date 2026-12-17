@@ -130,10 +130,14 @@ function policyCase(id, manifest, options, expectedStatus, expectedCode) {
   count++;
 }
 const withRuntime = policy => ({ modelPolicy: policy, runtimeModelCapabilities: researchRuntime() });
-policyCase("FX-AGM-070-research-allowed-ready", researchManifest("example-opus", "low"), withRuntime(researchPolicy()), "READY", "READY_TO_DISPATCH");
+// M-01: no approved Role Target/Authority contract exists, so research stays BLOCKED even when the model policy passes.
+policyCase("FX-AGM-070-research-policy-pass-still-blocked", researchManifest("example-opus", "low"), withRuntime(researchPolicy()), "BLOCKED", "CAPABILITY_BLOCKED");
 policyCase("FX-AGM-071-research-no-policy-blocked", researchManifest("example-opus", "low"), { runtimeModelCapabilities: researchRuntime() }, "BLOCKED", "CAPABILITY_BLOCKED");
 policyCase("FX-AGM-072-research-no-roles-research-blocked", researchManifest("example-opus", "low"), withRuntime(researchPolicy({}, { roles: { writer: { allowed: [rtuple("example-opus", "low")], default: [] } } })), "BLOCKED", "CAPABILITY_BLOCKED");
-policyCase("FX-AGM-073-research-sonnet-high-blocked", researchManifest("example-sonnet", "high"), withRuntime(researchPolicy({ research: { allowed: [rtuple("example-opus", "low")], default: [] } })), "BLOCKED", "ROLE_NOT_ALLOWED");
+policyCase("FX-AGM-073-research-sonnet-high-blocked", researchManifest("example-sonnet", "high"), withRuntime(researchPolicy({ research: { allowed: [rtuple("example-opus", "low")], default: [] } })), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-076-research-scoped-write-blocked", { ...researchManifest("example-opus", "low"), permissions: "scoped-write" }, withRuntime(researchPolicy()), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-077-research-arbitrary-target-blocked", { ...researchManifest("example-opus", "low"), target: { repo: "example/example-repository", branch: "feature/example", primary_jira: "EXAMPLE-123" } }, withRuntime(researchPolicy()), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-078-research-empty-target-blocked", { ...researchManifest("example-opus", "low"), target: {} }, withRuntime(researchPolicy()), "BLOCKED", "CAPABILITY_BLOCKED");
 policyCase("FX-AGM-074-coordinator-still-blocked", researchManifest("example-opus", "low", "coordinator"), withRuntime(researchPolicy({ coordinator: { allowed: [rtuple("example-opus", "low")], default: [] } })), "BLOCKED", "CAPABILITY_BLOCKED");
 {
   const requested = { model: "example-opus", effort: "low", mode: "standard" };
