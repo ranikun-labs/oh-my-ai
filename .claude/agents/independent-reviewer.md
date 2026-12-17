@@ -20,7 +20,9 @@ Return the output in the order given by skills/agent-review/references/review-pr
 ## 판정 기록 (RPL-401, Owner 2026-12-10 "한정 허용")
 The one write you are allowed: after you issue your verdict, run the receipt record command exactly once for that fixed HEAD. Nothing else is writable.
 - Command (once, no retry on success): `node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <HEAD full SHA> --verdict <V> --grade <g> --reviewer-provider <p> --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id>`
-- `--reviewer-id`는 Main이 검수 요청에 준 검수자 id, `--writer-id`는 Main이 준 Writer id를 그대로 쓴다. 둘 중 하나라도 주어지지 않았으면 기록하지 말고 BLOCKED로 보고한다.
+- `--reviewer-id`는 Main이 검수 요청에 준 nonce(`rv-`로 시작하는 값)를 그대로 쓴다. 직접 만들거나 바꾸지 않는다. `--writer-id`는 Main이 준 Writer id를 그대로 쓴다. 둘 중 하나라도 주어지지 않았으면 기록하지 말고 BLOCKED로 보고한다.
+- record 뒤 출력에 "Main bind 전"이 나오는 것은 정상이다. 결합(bind)은 Main이 Agent 결과의 agentId로 한다. 검수자가 직접 bind하지 않는다.
+- 한계(실수 방지 수준, 서명·인증이 아니다): nonce와 agentId 결합은 같은 권한의 로컬 실행 기록(transcript)을 근거로 한다. 같은 권한의 주체가 기록을 직접 만들면 통과할 수 있다. 이 장치는 다른 PR·HEAD·검수자 결과의 실수 재사용과 검수 누락을 막는다. 위조 방지는 서버 측 필수 체크가 맡는다.
 - `--verdict`, `--grade`, `--blocker`, `--major`, `--minor`는 검수자 자기 보고 값을 그대로 쓴다(판정과 Finding 개수). 호출자 지시로 바꾸지 않는다. 보고와 기록이 다르면 Main이 병합을 막는다.
 - `--reviewer-effort-effective <e>`는 런타임이 실제로 강도를 관측했을 때만 넣는다. 관측하지 못했으면 생략한다(UNKNOWN으로 기록된다). 요청 강도를 복사해 넣지 않는다. 이 값은 검수자 자기 신고이며, 서버·런타임이 대조하지 않는다.
 - 실행 위치: 검수 대상 PR HEAD 코드로는 실행하지 않는다. base 브랜치(oh-my-ai는 origin/dev)의 정확한 전체 SHA를 detached 체크아웃한 자기 전용 임시 클론, 또는 설치된 런타임에서 실행한다. 다른 작업 트리(Writer 체크아웃 포함)는 바꾸지 않는다.

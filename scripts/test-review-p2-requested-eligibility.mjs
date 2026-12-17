@@ -8,6 +8,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as RR from "./lib/review-receipt.mjs";
+import { writeBoundReceipt, fixtureClaudeConfigDir } from "./lib/claude-binding-test-fixture.mjs";
 
 const REPO = "ranikun-labs/oh-my-ai";
 const PR = 9;
@@ -34,6 +35,8 @@ const env = { ...process.env, XDG_STATE_HOME: stateHome, XDG_CONFIG_HOME: cfg, H
 delete env.OH_MY_AI_STATE_ROOT;
 delete env.OH_MY_AI_MODEL_POLICY;
 const ROOT = RR.receiptRoot(env);
+// RPL-401: Claude 영수증은 검수 실행 결합이 필요하다. 결합 fixture 는 임시 루트 아래에만 만든다(실제 ~/.claude 금지).
+env.CLAUDE_CONFIG_DIR = fixtureClaudeConfigDir(ROOT);
 
 const base = {
   repo: REPO, pr: PR, head_sha: SHA, verdict: "MERGE_READY", grade: "gate",
@@ -54,8 +57,8 @@ const facts = (sha, files) => ({
 // 기록(들)을 쓰고 병합 경로로 판정한다. history 는 먼저 쓰는 full 기록들이다.
 const verifyWith = ({ history = [], latest, sha = SHA, files = ["docs/context/x.md"] }) => {
   rmSync(join(ROOT, "ranikun-labs"), { recursive: true, force: true });
-  for (const h of history) RR.writeReviewReceipt(h, { root: ROOT });
-  RR.writeReviewReceipt(latest, { root: ROOT });
+  for (const h of history) writeBoundReceipt(h, { root: ROOT });
+  writeBoundReceipt(latest, { root: ROOT });
   return RR.verifyReviewReceipt({
     repo: REPO, pr: PR, sha, env, root: ROOT, base: "master", baseSha: BASE,
     prFacts: () => facts(sha, files),

@@ -10,6 +10,7 @@ import { DEFAULT_POLICY_PATH, EVIDENCE_PATH, checkReceipt, loadBranchPolicy, loa
 import { loadReviewPolicyTrusted, externalEligibilityForPr, harnessSnapshot, changedPathsBetween, readHarnessFileAt, RECEIPT_REASON } from "./lib/review-receipt.mjs";
 import { parseCliArgs, runRecord, runVerify } from "./review-receipt.mjs";
 import { evaluateMergeReceiptGuard } from "./lib/review-receipt-merge-guard.mjs";
+import { writeBoundReceipt, fixtureClaudeConfigDir } from "./lib/claude-binding-test-fixture.mjs";
 
 const policy = loadReviewPolicy(DEFAULT_POLICY_PATH);
 const REPO = "ranikun-labs/fake-repo";
@@ -166,6 +167,8 @@ t("MAJOR-2-3. 다른 HEAD 의 판정 재사용·요약과 필드 불일치·PR b
 // CLI 경로: record(외부 플래그) → verify. 기록·검증 파일 모두 임시 상태 루트에 둔다.
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rpl511-ext-"));
 const env = { ...process.env, OH_MY_AI_STATE_ROOT: tmp };
+// RPL-401: 내부 Claude 영수증은 검수 실행 결합이 필요하다. 결합 fixture 는 임시 receipt root 아래에만 만든다(실제 ~/.claude 금지).
+env.CLAUDE_CONFIG_DIR = fixtureClaudeConfigDir(receiptRoot(env));
 const vfile = path.join(tmp, "verdict.txt");
 fs.writeFileSync(vfile, VERDICT);
 const SUMMARY_ARGS = ["--summary-base", "dev", "--summary-note", "0"];
@@ -240,8 +243,8 @@ function localPrFacts(cwd, sha, baseSha, baseRef = "dev") {
   const D = commit("docs/context/d.md", "d\n");
   const root = receiptRoot(env);
   let pr = 100;
-  const full = (p, sha, o = {}) => writeReviewReceipt(ext({ pr: p, head_sha: sha, ...o }), { root });
-  const delta = (p, sha, base, o = {}) => writeReviewReceipt(ext({ pr: p, head_sha: sha, review_kind: "delta", base_sha: base, delta_grade: "low", ...o }), { root });
+  const full = (p, sha, o = {}) => writeBoundReceipt(ext({ pr: p, head_sha: sha, ...o }), { root });
+  const delta = (p, sha, base, o = {}) => writeBoundReceipt(ext({ pr: p, head_sha: sha, review_kind: "delta", base_sha: base, delta_grade: "low", ...o }), { root });
   // 테스트는 작업 트리 정책을 명시한다(gate 규칙은 아직 신뢰 ref(origin/dev)에 없다). 신뢰 ref 경로는 아래 RPL-366-14 에서 따로 본다.
   const v = (p, sha) => verifyReviewReceipt({ repo: REPO, pr: p, sha, env, root, cwd: repoDir, base: "dev", baseSha: R0, policyTrust: "file", branchPolicy: bp, prFacts: () => localPrFacts(repoDir, sha, R0) });
   // RPL-526 M-02 대조군: PR 사실을 얻지 못하면 외부 검수 경로도 거부한다(fail-closed). 같은 영수증·같은 경로에서 사실만 없앤다.
@@ -429,8 +432,8 @@ const GB = gcommit("docs/context/b.md", "b\n");
 const GC = gcommit("scripts/lib/review-receipt.mjs", "// changed\n");
 const gRoot = receiptRoot(env);
 let gpr = 600;
-const gfull = (p, sha, o = {}) => writeReviewReceipt(gate({ pr: p, head_sha: sha, ...o }), { root: gRoot });
-const gdelta = (p, sha, base, o = {}) => writeReviewReceipt(gate({ pr: p, head_sha: sha, review_kind: "delta", base_sha: base, delta_grade: "low", ...o }), { root: gRoot });
+const gfull = (p, sha, o = {}) => writeBoundReceipt(gate({ pr: p, head_sha: sha, ...o }), { root: gRoot });
+const gdelta = (p, sha, base, o = {}) => writeBoundReceipt(gate({ pr: p, head_sha: sha, review_kind: "delta", base_sha: base, delta_grade: "low", ...o }), { root: gRoot });
 const gverify = (p, sha, base = "dev", baseSha = GR0) => verifyReviewReceipt({ repo: GREPO, pr: p, sha, env, root: gRoot, cwd: grepoDir, base, baseSha, policyTrust: "file", branchPolicy: bp, prFacts: () => localPrFacts(grepoDir, sha, baseSha, base) });
 
 t("RPL-366-7. gate 외부 Delta: 기준 gate full 이 MERGE_READY 이고 조상이며 경계 밖이면 통과, 경계 파일이면 거부", () => {
@@ -494,8 +497,8 @@ t("RPL-366-11 (MAJOR-02 FAIL→PASS). API base SHA 와 로컬 추적 ref 가 다
 });
 t("RPL-366-12 (MAJOR-03). 외부 full 기준의 내부 Delta 가 조상 관계가 아니면 거부", () => {
   const p = ++gpr;
-  writeReviewReceipt(ext({ repo: GREPO, pr: p, head_sha: GB, grade: "standard" }), { root: gRoot });
-  writeReviewReceipt(ext({
+  writeBoundReceipt(ext({ repo: GREPO, pr: p, head_sha: GB, grade: "standard" }), { root: gRoot });
+  writeBoundReceipt(ext({
     repo: GREPO, pr: p, head_sha: GA, grade: "standard", review_kind: "delta", base_sha: GB, delta_grade: "standard",
     reviewer_provider: "claude", reviewer_model: "opus", reviewer_effort: "low", reviewer_effort_requested: "low", reviewer_id: "int-rev",
     external_reviewer: undefined, owner_confirmation: undefined, recorded_by: undefined, verdict_text: undefined, verdict_text_sha256: undefined,
@@ -534,7 +537,7 @@ const mkRepo = (name, { withRef, withConfig }) => {
 t("RPL-366-14 (D-M01). 정책 파일이 없는 대상 저장소(origin/dev 는 있음)에서도 내부 검수 영수증은 통과한다", () => {
   const r = mkRepo("no-config-internal", { withRef: true, withConfig: false });
   const p = ++pr;
-  writeReviewReceipt(ext({ pr: p, head_sha: r.head, grade: "standard", reviewer_provider: "claude", reviewer_model: "opus", reviewer_effort: "low", reviewer_effort_requested: "low", reviewer_id: "int-rev", external_reviewer: undefined, owner_confirmation: undefined, recorded_by: undefined, verdict_text: undefined, verdict_text_sha256: undefined, reviewer_effort_effective: "low", effort_evidence: "runtime_observed" }), { root });
+  writeBoundReceipt(ext({ pr: p, head_sha: r.head, grade: "standard", reviewer_provider: "claude", reviewer_model: "opus", reviewer_effort: "low", reviewer_effort_requested: "low", reviewer_id: "int-rev", external_reviewer: undefined, owner_confirmation: undefined, recorded_by: undefined, verdict_text: undefined, verdict_text_sha256: undefined, reviewer_effort_effective: "low", effort_evidence: "runtime_observed" }), { root });
   const out = verifyReviewReceipt({ repo: REPO, pr: p, sha: r.head, env, root, cwd: r.dir, base: "dev", baseSha: r.base0, branchPolicy: bp, prFacts: () => localPrFacts(r.dir, r.head, r.base0) });
   assert.equal(out.ok, true, out.message);
 });
@@ -563,7 +566,7 @@ t("RPL-366-17 (A). 로컬 신뢰 SHA 가 API dev SHA 와 다르거나 조회에 
   const snap = harnessSnapshot();
   const r = mkRepo("fresh-ext", { withRef: true, withConfig: false });
   const p = ++pr;
-  writeReviewReceipt(ext({ pr: p, head_sha: r.head }), { root });
+  writeBoundReceipt(ext({ pr: p, head_sha: r.head }), { root });
   const args = { repo: REPO, pr: p, sha: r.head, env, root, cwd: r.dir, base: "dev", baseSha: r.base0, branchPolicy: bp, prFacts: () => localPrFacts(r.dir, r.head, r.base0) };
   const stale = verifyReviewReceipt({ ...args, harnessDevSha: "0".repeat(40) });
   assert.equal(stale.ok, false);
