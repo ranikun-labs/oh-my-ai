@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Identity(실제 StreamLambdaHandler)를 로컬 API Gateway 대역으로 띄운다 (RPL-547). 비밀값은 만들지도 쓰지도 않는다.
-# (서명·이메일 키는 local 프로필 보조 클래스가 프로세스 안에서 무작위로 만든다.)
+# (서명·이메일 키는 하네스 보조 클래스(local.e2e.enabled 프로퍼티로 켠다)가 프로세스 안에서 무작위로 만든다.)
 # 사용: RUN_DIR=<run> [AUTH=1] bash run-identity.sh   (백그라운드 실행은 호출자가 한다)
 #   AUTH=1: 인증 API 설정(platform.identity.dev-ai-auth.*)을 켠다. 인증 API 브랜치가 조합되어 있을 때만 의미가 있다.
 # 값은 DEV Lambda와 같은 환경변수 경로(Spring relaxed binding)로 넣는다. issuer·audience·Origin은 로컬 가정이다.
@@ -21,10 +21,25 @@ export PLATFORM_IDENTITY_ACCOUNT_STATUS_ENDPOINT_OVERRIDE="${DDB_ENDPOINT:-http:
 CP="$X:$X/lib/*"
 if [ "${AUTH:-0}" = "1" ]; then
   CP="$CP:$RUN_DIR/local-profile"
-  export SHIM_PROFILE_ONLY=local   # lambda 프로필 대신 local 하나만(결함 D-6). lambda 설정은 아래 import로 가져온다.
-  export SPRING_CONFIG_IMPORT=classpath:application-lambda.yml
+  # 기동 방식(LOCAL_IDENTITY_MODE). 실행한 방식은 $RUN_DIR/identity-mode에 남기고 RUN-LOG 머리말로 옮겨진다(RESULTS에 적는다).
+  #   lambda(기본): 우회 없음. 제품 진입점(StreamLambdaHandler, lambda 프로필) 그대로 + PLATFORM_ENVIRONMENT=dev + dev-ai-auth.environment=dev.
+  #   bypass: 기존 우회 경로(결함 D-6 우회). SHIM_PROFILE_ONLY=local + SPRING_CONFIG_IMPORT. 비교·재현용으로 남겨 둔다.
+  MODE="${LOCAL_IDENTITY_MODE:-lambda}"
+  case "$MODE" in
+    lambda) DEVAI_ENV=dev ;;
+    bypass)
+      export SHIM_PROFILE_ONLY=local   # lambda 프로필 대신 local 하나만(결함 D-6). lambda 설정은 아래 import로 가져온다.
+      export SPRING_CONFIG_IMPORT=classpath:application-lambda.yml
+      DEVAI_ENV=local ;;
+    *) echo "LOCAL_IDENTITY_MODE는 lambda 또는 bypass여야 한다: $MODE" >&2; exit 2 ;;
+  esac
+  echo "$MODE" > "$RUN_DIR/identity-mode"
+  # 하네스 보조 클래스(SecretFetcher, 우편함 진단)는 프로필이 아니라 이 시스템 프로퍼티로 켠다.
+  JAVA_OPTS_LOCAL="-Dlocal.e2e.enabled=true"
   export PLATFORM_IDENTITY_DEVAIAUTH_ENABLED=true
-  export PLATFORM_IDENTITY_DEVAIAUTH_ENVIRONMENT=local
+  export PLATFORM_IDENTITY_DEVAIAUTH_ENVIRONMENT="$DEVAI_ENV"
+  # 인증 코드 시도 상한 뒤 임시 제한 시간(998210e 이상, 기본 900). 지정했을 때만 넘긴다(기본값을 흉내 내지 않는다).
+  [ -n "${ATTEMPT_LOCKOUT_SECONDS:-}" ] && export PLATFORM_IDENTITY_DEVAIAUTH_ATTEMPTLOCKOUTSECONDS="$ATTEMPT_LOCKOUT_SECONDS"
   export PLATFORM_IDENTITY_DEVAIAUTH_IDENTITYTABLE="${LOCAL_TABLE_PREFIX:-local}-platform-identity"
   # 확정안 값(Owner 문자열 확인 전). 로컬 가정으로 쓴다.
   export PLATFORM_IDENTITY_DEVAIAUTH_ISSUER=urn:ranikunlabs:identity:devai
@@ -46,4 +61,4 @@ if [ "${AUTH:-0}" = "1" ]; then
   export PLATFORM_IDENTITY_DEVAI_CONSENTCLIENTS_0_NAME="Local E2E Test Client"
   export PLATFORM_IDENTITY_DEVAI_CONSENTCLIENTS_0_SCOPESCAP="mcp:read"
 fi
-exec java -cp "$CP" "$HERE/LocalApiGatewayShim.java" "${IDENTITY_SHIM_PORT:-18081}"
+exec java ${JAVA_OPTS_LOCAL:-} -cp "$CP" "$HERE/LocalApiGatewayShim.java" "${IDENTITY_SHIM_PORT:-18081}"

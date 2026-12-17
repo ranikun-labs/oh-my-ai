@@ -24,6 +24,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const logLines = [];
+/** run-identity.sh가 RUN_DIR에 남긴 기동 방식(lambda|bypass). RESULTS에 어느 쪽으로 실행했는지 적기 위해 RUN-LOG 머리말에 옮긴다. */
+const identityMode = () => { try { return fs.readFileSync(path.join(process.env.LOCAL_E2E_RUN_DIR ?? "", "identity-mode"), "utf8").trim() || "(기록 없음)"; } catch { return "(기록 없음)"; } };
 /** 비밀값을 지운 URL(code, nonce, 토큰류 쿼리 값은 가린다). */
 const safeUrl = (raw) => { try { const u = new URL(raw); for (const k of ["code", "nonce", "token", "access_token", "refresh_token"]) if (u.searchParams.has(k)) u.searchParams.set(k, "<가림>"); return u.toString(); } catch { return String(raw).slice(0, 120); } };
 const { DynamoDBClient, ScanCommand, UpdateItemCommand } = serverRequire("@aws-sdk/client-dynamodb");
@@ -59,11 +61,13 @@ page.on("response", (r) => { const loc = r.headers()["location"]; if (loc && loc
 const peek = async (email) => { const r = await F.shim(`/__local-e2e/mailbox?email=${encodeURIComponent(email)}`); try { return JSON.parse(r.text).code ?? null; } catch { return null; } };
 // 직전 탐색(차단된 claude.ai 등)의 중단 이벤트와 겹치면 이동이 실패할 수 있어 최대 3번 다시 시도한다(하네스 안정화).
 async function gotoApp() { for (let i = 0; i < 3; i++) { try { await page.goto("about:blank").catch(() => {}); await page.waitForTimeout(800); await page.goto(`${APP}/`, { waitUntil: "load" }); return; } catch (e) { if (i === 2) throw e; await page.waitForTimeout(1000); } } }
-const post = async (p, body) => { if (new URL(page.url()).origin !== APP) await gotoApp(); return post0(p, body); };
-const post0 = (p, body) => page.evaluate(async ({ url, body }) => {
+const post = async (p, body, withText = false) => { if (new URL(page.url()).origin !== APP) await gotoApp(); return post0(p, body, withText); };
+// withText는 가입 응답처럼 비밀이 없는 본문만 읽을 때 쓴다(세션 응답 본문에는 Access 토큰이 있어 읽지 않는다).
+const post0 = (p, body, withText = false) => page.evaluate(async ({ url, body, withText }) => {
   const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, credentials: "include", body: JSON.stringify(body) });
-  return { status: r.status };
-}, { url: `${API}/api/v1/auth/dev-ai${p}`, body });
+  return withText ? { status: r.status, text: (await r.text()).slice(0, 200) } : { status: r.status };
+}, { url: `${API}/api/v1/auth/dev-ai${p}`, body, withText });
+const counts = async (email) => { const r = await F.shim(`/__local-e2e/mailbox-counts?email=${encodeURIComponent(email)}`); try { const j = JSON.parse(r.text); return { sent: j.sent, notice: j.notice }; } catch { return { sent: -1, notice: -1 }; } };
 
 /** 브라우저로 /authorize를 시작해 FE 화면(로그인, 동의)을 필요한 만큼 조작하고, claude.ai 도착 요청의 쿼리를 돌려준다. */
 let consentMentions = [];
@@ -96,7 +100,7 @@ const newUser = () => { const s = randomBytes(4).toString("hex"); return { login
 async function registerVerified(u, { keepCookies = false } = {}) {
   if (!keepCookies) await context.clearCookies(); // 새 사용자마다 쿠키를 비운다. 이전 사용자의 OAuth·Identity 세션이 남으면 코드가 이전 계정으로 발급된다(진단으로 확인된 하네스 결함).
   await gotoApp();
-  const s = await post("/signup", u);
+  const s = await post("/signup", u, true);
   await post("/email-verification/request", { loginId: u.loginId });
   const v = await post("/email-verification/confirm", { loginId: u.loginId, code: await peek(u.email) });
   return { s, v };
@@ -131,9 +135,36 @@ try {
   // ---- 가입, 중복, 인증 ----
   const A = newUser();
   const { s, v } = await registerVerified(A);
-  ok("B-N1 가입 + 이메일 인증(하네스 우편함 진단 경로로 코드 조회)", [200, 201, 202].includes(s.status) && v.status === 200, `signup=${s.status} verify=${v.status}`);
-  const dup = await post("/signup", A);
-  ok("B-F1 중복 가입 거부", dup.status === 409 || dup.status === 400, `status=${dup.status}`);
+  ok("B-N1 가입 + 이메일 인증(하네스 우편함 진단 경로로 코드 조회)", s.status === 201 && /verification_required/.test(s.text ?? "") && v.status === 200, `signup=${s.status} ${s.text} verify=${v.status}`);
+  // 가입 응답 동일화(인증 API 998210e): 신규·이메일 중복·로그인 ID 중복이 모두 201 {"status":"verification_required"}이고 409는 없다(계정 존재 비노출).
+  // 중복 쪽은 계정이 만들어지지 않아야 하고(그 자격으로 인증·로그인 불가), DEV 우편함 noticeCount가 1 늘어야 한다.
+  // 아래 F.apiPost는 브라우저 쿠키를 건드리지 않는 하네스 쪽 호출이다(서버 상태 확인용 탐침, FE 경로 증명이 아니다).
+  const sfx = () => randomBytes(4).toString("hex"), pwd = () => `Pw-${randomBytes(9).toString("base64url")}!`;
+  const sameResp = (x) => x.status === s.status && x.text === s.text;
+  {
+    const D1 = { loginId: `bf-${sfx()}`, email: A.email, password: pwd() }; // 같은 이메일, 다른 로그인 ID
+    const n0 = await counts(A.email);
+    const dupE = await post("/signup", D1, true);
+    const n1 = await counts(A.email);
+    ok("B-F1a 중복 이메일 가입 응답이 새 가입 응답과 같음(상태·본문, 계정 존재 비노출)", sameResp(dupE), `새 가입=${s.status} ${s.text} / 중복 이메일=${dupE.status} ${dupE.text}`);
+    ok("B-F1b 중복 이메일: DEV 우편함 noticeCount가 1 늘어남", n1.notice === n0.notice + 1, `notice ${n0.notice}->${n1.notice} sent ${n0.sent}->${n1.sent}`);
+    await F.apiPost("/email-verification/request", { loginId: D1.loginId });
+    const n2 = await counts(A.email);
+    const cD1 = await F.apiPost("/email-verification/confirm", { loginId: D1.loginId, code: await peek(A.email) });
+    const lD1 = await F.apiPost("/session/login", { loginId: D1.loginId, password: D1.password });
+    ok("B-F1c 중복 이메일 쪽 자격(로그인 ID·비밀번호)으로 인증·로그인 불가(두 번째 계정 미생성)", cD1.status >= 400 && [401, 403].includes(lD1.status) && n2.sent === n1.sent, `인증 코드 제출=${cD1.status} 로그인=${lD1.status} 인증 메일 수 ${n1.sent}->${n2.sent}`);
+    const D2 = { loginId: A.loginId, email: `bf-${sfx()}@example.test`, password: pwd() }; // 같은 로그인 ID, 다른 이메일
+    const m0 = await counts(D2.email);
+    const dupL = await post("/signup", D2, true);
+    const m1 = await counts(D2.email);
+    ok("B-F1d 중복 로그인 ID 가입 응답이 새 가입 응답과 같음(상태·본문)", sameResp(dupL), `새 가입=${s.status} ${s.text} / 중복 로그인 ID=${dupL.status} ${dupL.text}`);
+    ok("B-F1e 중복 로그인 ID: 제출한 이메일의 DEV 우편함 noticeCount가 1 늘어남", m1.notice === m0.notice + 1, `notice ${m0.notice}->${m1.notice} sent ${m0.sent}->${m1.sent}`);
+    await F.apiPost("/email-verification/request", { loginId: D2.loginId });
+    const lD2 = await F.apiPost("/session/login", { loginId: A.loginId, password: D2.password });
+    const lA = await F.apiPost("/session/login", { loginId: A.loginId, password: A.password });
+    const m2 = await counts(D2.email);
+    ok("B-F1f 중복 로그인 ID 쪽 자격으로 로그인 불가·기존 계정 자격은 그대로·새 이메일로 인증 코드 미발송", [401, 403].includes(lD2.status) && lA.status === 200 && (await peek(D2.email)) === null && m2.sent === m0.sent, `새 비밀번호 로그인=${lD2.status} 기존 자격 로그인=${lA.status} 새 이메일 인증 메일 수 ${m0.sent}->${m2.sent}`);
+  }
 
   // ---- 첫 흐름: access_denied 기대, 같은 브라우저 새 /authorize 1회 → 코드 (계약 해석 근거, 검수 판정 대기) ----
   const first = await authorizeInBrowser(A, { state: "first" });
@@ -167,7 +198,7 @@ try {
     rec("B-N5b-2 같은 브라우저 새 /authorize 1회 → 코드(계약 해석 근거, 검수 판정 대기)", sec.code ? "PASS" : "FAIL", `failed=${sec.trace.filter((t) => t.startsWith("FAILED")).join(";")} final=${sec.finalUrl} steps=${sec.steps.join(",") || "(화면 조작 없음)"} error=${sec.error ?? "-"} desc=${sec.errorDescription ?? "-"} oauth=${sec.trace.filter((t) => t.includes(" oauth/")).map((t) => t.split(" ").pop()).join(">")}`);
   }
   if (!sec.code) {
-    blocked(["B-N6 /token", "B-N7 MCP tools/list·tools/call", "B-N8 OAuth refresh", "B-N8b Identity refresh", "B-N9 로그아웃·회수 뒤 거부", "B-F2 refresh 재사용 Family 폐기", "B-F3 회수 경쟁", "B-F4 만료 토큰 거부"], "코드 발급 불가");
+    blocked(["B-N6 /token", "B-N7 MCP tools/list·tools/call", "B-N8 OAuth refresh", "B-N8b Identity refresh(API 직접 호출)", "B-N9 로그아웃·회수 뒤 거부(API 직접 호출)", "B-F2 refresh 재사용 Family 폐기", "B-F3 회수 경쟁", "B-F4 만료 토큰 거부"], "코드 발급 불가");
   } else {
     const t = await exch(sec.code, sec.pk);
     ok("B-N6 /token 코드 교환(PKCE, resource)", t.status === 200 && !!t.json?.access_token && !!t.json?.refresh_token, `status=${t.status} err=${t.json?.error ?? "-"} scope=${t.json?.scope ?? "-"} expires_in=${t.json?.expires_in ?? "-"}`);
@@ -209,16 +240,16 @@ try {
 
     // ---- Identity refresh, 로그아웃, 회수 (같은 브라우저 쿠키) ----
     const third = await obtainCode(A);
-    if (!third.code) { blocked(["B-N8b Identity refresh", "B-N9 로그아웃·회수 뒤 거부"], "추가 코드 발급 불가"); }
+    if (!third.code) { blocked(["B-N8b Identity refresh(API 직접 호출)", "B-N9 로그아웃·회수 뒤 거부(API 직접 호출)"], "추가 코드 발급 불가"); }
     else {
       const t3 = await exch(third.code, third.pk);
       const idr = await post("/session/refresh", {});
-      ok("B-N8b Identity refresh(브라우저 쿠키)", idr.status === 200, `status=${idr.status}`);
+      ok("B-N8b Identity refresh(API 직접 호출: 실행기가 {} 본문을 붙여 호출. FE 클라이언트 경로 증명은 B-FE-REFRESH)", idr.status === 200, `status=${idr.status}`);
       const before = await F.mcpCall(t3.json?.access_token, rpc(5, "tools/list"));
       const lo = await post("/session/logout", {});
-      ok("B-N9a 로그아웃 200", lo.status === 200 || lo.status === 204, `status=${lo.status}`);
+      ok("B-N9a 로그아웃 200(API 직접 호출: 실행기가 {} 본문을 붙여 호출. FE 클라이언트 경로 증명은 B-FE-LOGOUT)", lo.status === 200 || lo.status === 204, `status=${lo.status}`);
       const idr2 = await post("/session/refresh", {});
-      ok("B-N9b 로그아웃 뒤 Identity refresh 거부", idr2.status === 401 || idr2.status === 403, `status=${idr2.status}`);
+      ok("B-N9b 로그아웃 뒤 Identity refresh 거부(API 직접 호출)", idr2.status === 401 || idr2.status === 403, `status=${idr2.status}`);
       await new Promise((r) => setTimeout(r, 1500));
       const after = await F.mcpCall(t3.json?.access_token, rpc(6, "tools/list"));
       rec("B-N9c 로그아웃 뒤에도 MCP 유지(계약 T58·DEC-159: 세션 분리)", before.status === 200 && after.status === 200 ? "PASS" : "FAIL", `before=${before.status} after=${after.status}`);
@@ -331,6 +362,90 @@ try {
       else rec("B-ACCT-SWITCH 계정 전환 뒤 연결(관측)", "INFO", note);
     }
   }
+
+  // ---- B-FE-*: FE 클라이언트 함수 경로(refresh·로그아웃) ----
+  // 기존 B-N8b·B-N9a/b는 실행기가 {} 본문을 붙여 직접 호출해 FE 코드 경로를 증명하지 못했다. 여기서는 브라우저 안에서 FE 소스 모듈
+  // (src/lib/devai-auth, FE 개발 서버가 내주는 그 모듈)의 login·refreshSession·logout 함수를 호출하고, 그 함수가 실제로 보낸 요청의
+  // 상태 코드와 Content-Type을 브라우저 네트워크 이벤트에서 읽는다. 판정은 그 실제 응답으로만 한다(실행기가 대신 호출하지 않는다).
+  // 예외 하나: 로그아웃 뒤 서버 Family 폐기 확인은 "옛 refresh 쿠키로 다시 refresh를 요청하면 거부되는가"이고, FE 함수는 로그아웃 상태에서
+  // 요청을 보내지 않으므로 이 탐침만 실행기가 보낸다(서버 상태 확인용이며 FE 경로 증명이 아니다. 대조 호출로 탐침 자체가 유효한지 먼저 본다).
+  {
+    const U = newUser(); await registerVerified(U); // 쿠키를 비우고 FE 출처 페이지에서 시작한다
+    const calls = [];
+    const wantPath = /\/api\/v1\/auth\/dev-ai\/session\/(login|refresh|logout)$/;
+    const onResp = (r) => { const q = r.request(), u = new URL(r.url()); if (wantPath.test(u.pathname)) calls.push({ op: u.pathname.split("/").pop(), method: q.method(), status: r.status(), ct: q.headers()["content-type"] ?? "(없음)", bodyLen: (q.postData() ?? "").length }); };
+    const onFail = (q) => { const u = new URL(q.url()); if (wantPath.test(u.pathname)) calls.push({ op: u.pathname.split("/").pop(), method: q.method(), status: `요청 실패(${q.failure()?.errorText ?? "-"})`, ct: q.headers()["content-type"] ?? "(없음)", bodyLen: (q.postData() ?? "").length }); };
+    page.on("response", onResp); page.on("requestfailed", onFail);
+    const fmt = (op, from) => calls.slice(from).filter((c) => c.op === op).map((c) => `${c.method} ${c.status} Content-Type=${c.ct} 본문=${c.bodyLen}바이트`).join(" | ") || "(요청 없음)";
+    const apiCookies = async () => context.cookies(API);
+    const feCall = async (fn, arg) => { const r = await page.evaluate(fn, arg); await page.waitForTimeout(300); return r; }; // 네트워크 이벤트가 evaluate 결과보다 늦게 오는 경우를 흡수한다
+    try {
+      const m0 = calls.length;
+      const lg = await feCall(async ({ loginId, password }) => {
+        const m = await import("/src/lib/devai-auth/index.ts");
+        const r = await m.devAiAuth.login({ loginId, password });
+        return { kind: r.kind, reason: r.reason ?? null, status: m.devAiAuth.getStatus() };
+      }, { loginId: U.loginId, password: U.password });
+      const loginReq = calls.slice(m0).filter((c) => c.op === "login" && c.method === "POST").pop();
+      if (lg.kind !== "ok" || lg.status !== "signed_in") {
+        rec("B-FE-LOGIN FE 클라이언트 login 함수", "FAIL", `result=${lg.kind}/${lg.reason ?? "-"} 요청=${fmt("login", m0)}`);
+        blocked(["B-FE-REFRESH", "B-FE-LOGOUT", "B-FE-LOGOUT-FAMILY"], "FE 클라이언트 login 실패");
+      } else {
+        rec("B-FE-LOGIN FE 클라이언트 login 함수(이후 단계의 전제)", loginReq && loginReq.status >= 200 && loginReq.status < 300 ? "PASS" : "FAIL", `요청=${fmt("login", m0)}`);
+        // refresh: FE 함수 refreshSession(). 보호된 요청이 401일 때 FE가 쓰는 바로 그 복구 함수다.
+        const r0 = calls.length;
+        const rf = await feCall(async () => { const m = await import("/src/lib/devai-auth/index.ts"); const ok = await m.devAiAuth.refreshSession(); return { ok, status: m.devAiAuth.getStatus() }; });
+        const rfPost = calls.slice(r0).filter((c) => c.op === "refresh" && c.method === "POST").pop();
+        rec("B-FE-REFRESH FE refreshSession() 실행: 실제 refresh 요청이 2xx이고 FE가 로그인 상태를 유지", rf.ok === true && rf.status === "signed_in" && rfPost && rfPost.status >= 200 && rfPost.status < 300 ? "PASS" : "FAIL", `FE 반환=${rf.ok}/${rf.status} 네트워크=${fmt("refresh", r0)}`);
+        // 대조 호출: 탐침({} 본문 직접 호출)이 살아 있는 Family에서는 통과하는지 본다. 이 호출은 FE 경로 증명이 아니다.
+        const ctl = await post0("/session/refresh", {});
+        const beforeLogout = await apiCookies(); // 로그아웃 요청 직전 쿠키(옛 refresh 쿠키). 값은 출력하지 않는다.
+        const o0 = calls.length;
+        const lo = await feCall(async () => { const m = await import("/src/lib/devai-auth/index.ts"); const r = await m.devAiAuth.logout(); return { kind: r.kind, reason: r.reason ?? null, status: m.devAiAuth.getStatus() }; });
+        const loPost = calls.slice(o0).filter((c) => c.op === "logout" && c.method === "POST").pop();
+        rec("B-FE-LOGOUT FE logout() 실행: 실제 logout 요청이 2xx", lo.kind === "ok" && loPost && loPost.status >= 200 && loPost.status < 300 ? "PASS" : "FAIL", `FE 반환=${lo.kind}/${lo.reason ?? "-"} 로컬 상태=${lo.status} 네트워크=${fmt("logout", o0)}`);
+        // 옛 refresh 쿠키를 되돌려 같은 Family를 다시 쓴다. 로그아웃이 서버 Family를 폐기했다면 거부되어야 한다.
+        await context.clearCookies(); await context.addCookies(beforeLogout);
+        const replay = await post0("/session/refresh", {});
+        rec("B-FE-LOGOUT-FAMILY FE 로그아웃 뒤 옛 refresh 쿠키로 refresh 요청이 거부됨(서버 Family 폐기)", ctl.status === 200 && [400, 401, 403].includes(replay.status) ? "PASS" : "FAIL", `대조(로그아웃 전 같은 탐침)=${ctl.status} 옛 쿠키 재사용(FE 로그아웃 뒤)=${replay.status} 되돌린 쿠키 수=${beforeLogout.length}`);
+      }
+    } catch (e) {
+      rec("B-FE-EXC FE 클라이언트 경로 실행 중 예외(모듈 import 실패 포함)", "FAIL", String(e).split("\n")[0].slice(0, 200));
+    } finally { page.off("response", onResp); page.off("requestfailed", onFail); }
+  }
+
+  // ---- B-LOCK: 인증 코드 시도 상한 뒤 15분 임시 제한(인증 API 998210e) ----
+  // 시도 상한 도달 -> 맞는 코드도 거부 -> 재발급해도 메일이 늘지 않음. 15분(기본 900초) 경과는 시간을 앞당길 수 없어 INFO다.
+  // 인증 서버를 ATTEMPT_LOCKOUT_SECONDS(짧은 값)로 띄우고 같은 값을 이 실행기에도 주면 경과 뒤 재발급·인증까지 실제로 확인한다(기본값 검증은 아니다).
+  {
+    const L = newUser();
+    await F.apiPost("/signup", L);
+    await F.apiPost("/email-verification/request", { loginId: L.loginId });
+    const real = await peek(L.email);
+    const c0 = await counts(L.email);
+    const maxAttempts = Number(process.env.MAX_ATTEMPTS ?? 5);
+    const wrong = real === "000000" ? "111111" : "000000";
+    const wrongs = [];
+    for (let i = 0; i < maxAttempts; i++) wrongs.push((await F.apiPost("/email-verification/confirm", { loginId: L.loginId, code: wrong })).status);
+    ok("B-LOCK-1 틀린 코드를 시도 상한(MAX_ATTEMPTS)만큼 제출하면 모두 거부", real !== null && wrongs.every((x) => x >= 400), `상한=${maxAttempts} 응답=${wrongs.join(",")}`);
+    const good = await F.apiPost("/email-verification/confirm", { loginId: L.loginId, code: real });
+    ok("B-LOCK-2 상한 도달 뒤에는 맞는 코드도 거부", good.status >= 400, `status=${good.status}`);
+    await F.sleep(1500); // 재발급 쿨다운(기본 1초)을 넘긴다. 쿨다운이 아니라 임시 제한 때문에 막히는지 보기 위함이다.
+    const re = await F.apiPost("/email-verification/request", { loginId: L.loginId });
+    const c1 = await counts(L.email);
+    ok("B-LOCK-3 임시 제한 중 재발급 요청에도 새 메일이 나가지 않고 코드가 그대로임", c1.sent === c0.sent && (await peek(L.email)) === real, `재발급 응답=${re.status} 메일 수 ${c0.sent}->${c1.sent}`);
+    const good2 = await F.apiPost("/email-verification/confirm", { loginId: L.loginId, code: real });
+    ok("B-LOCK-4 재발급 요청 뒤에도 맞는 코드가 거부됨(재발급으로 제한이 풀리지 않음)", good2.status >= 400, `status=${good2.status}`);
+    const lockSec = Number(process.env.ATTEMPT_LOCKOUT_SECONDS ?? 0);
+    if (lockSec > 0 && lockSec <= 120) {
+      await F.sleep((lockSec + 2) * 1000);
+      await F.apiPost("/email-verification/request", { loginId: L.loginId });
+      const c2 = await counts(L.email);
+      const fresh = await peek(L.email);
+      const done = fresh && fresh !== real ? await F.apiPost("/email-verification/confirm", { loginId: L.loginId, code: fresh }) : { status: 0 };
+      ok(`B-LOCK-5 임시 제한 경과(서버를 ${lockSec}초로 줄여 띄운 구성) 뒤 새 코드 발급·인증 성공`, c2.sent === c1.sent + 1 && done.status === 200, `메일 수 ${c1.sent}->${c2.sent} 새 코드 인증=${done.status}(기본 900초 값 검증은 아니다)`);
+    } else rec("B-LOCK-5 15분(900초) 경과 뒤 새 코드 발급·재시도", "INFO", "시간을 앞당길 수 없어 이번 실행에서 확인하지 않음. 서버·실행기에 ATTEMPT_LOCKOUT_SECONDS를 줄여 주면 경과 구간만 별도로 확인할 수 있다");
+  }
 } catch (e) {
   console.log(`FAIL     B-EXC 예외 | ${String(e).split("\n")[0].slice(0, 200)}`);
   rows.push({ id: "B-EXC", status: "FAIL" });
@@ -340,7 +455,7 @@ try {
   const sum = JSON.stringify(c);
   logLines.push(sum);
   try {
-    const head = `# 브라우저 전체 실행 로그 요약 (RPL-547, ${new Date().toISOString()})\n비밀값(토큰·코드·쿠키·동의토큰)은 넣지 않았다. URL의 code·nonce는 가렸다. 재동의 URL 설정: ${RECONSENT_CONFIGURED ? process.env.LOCAL_RECONSENT_URL : "(미설정)"}\n\n`;
+    const head = `# 브라우저 전체 실행 로그 요약 (RPL-547, ${new Date().toISOString()})\n비밀값(토큰·코드·쿠키·동의토큰)은 넣지 않았다. URL의 code·nonce는 가렸다. 재동의 URL 설정: ${RECONSENT_CONFIGURED ? process.env.LOCAL_RECONSENT_URL : "(미설정)"}\nIdentity 기동 방식: ${identityMode()} (lambda=우회 없음, bypass=D-6 우회 경로)\n\n`;
     const outDir = process.env.LOCAL_E2E_RUN_DIR; // 실행 로그는 RUN_DIR에만 쓴다(커밋된 RUN-LOG.md를 덮어쓰지 않는다)
     if (outDir) fs.writeFileSync(path.join(outDir, "RUN-LOG.md"), head + "```\n" + logLines.join("\n") + "\n```\n");
   } catch (e) { console.log(`INFO     B-LOG RUN-LOG.md 기록 실패: ${String(e).slice(0, 80)}`); }

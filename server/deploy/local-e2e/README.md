@@ -43,7 +43,7 @@ FE는 `https://api.devai.ranikunlabs.com` 문자열과 정확히 같은 API Orig
 - CORS: 현재 코드·인프라에는 Identity Lambda 경로의 CORS 설정이 없다(`RESULTS-LOCAL.md` 결함 D-1). 기본은 CORS 없음이고, `CORS=1`(`LOCAL_GATEWAY_CORS=1`)은 **"DEV HTTP API에 이렇게 켠다"는 가정**을 게이트웨이에서 흉내 낸다(정확한 FE Origin 하나, credentials 허용, POST·Content-Type). 이 가정은 DEV 설정이 아니며 Owner 결정(G-9) 전이다.
 - Lambda Function URL/함수 호출: OAuth·MCP는 이벤트를 핸들러에 직접 넘긴다(콜드 스타트·SnapStart·IAM 없음).
 - SSM/Secrets Manager: OAuth 키 2개는 실행 시 생성한 값을 `getParameter`로 주입한다. Identity 서명·이메일 키는 하네스 보조 클래스(`identity-shim/local-profile`)가 실행마다 무작위 48바이트로 만든다. 저장소 소스는 고치지 않았고, Spring Boot AutoConfiguration 파일을 classpath에 얹는 방식이다. 값은 파일·로그에 쓰지 않는다.
-- 이메일: 시험 전용 우편함. 진단 경로(`GET /__local-e2e/mailbox`)는 하네스 classpath에만 있고 local 프로필에서만 열리며 게이트웨이가 공개 호스트로 전달하지 않는다(shim 18081 직접 접속만). 제품 코드에 코드 반환 엔드포인트를 추가하지 않았다.
+- 이메일: 시험 전용 우편함. 진단 경로(`GET /__local-e2e/mailbox`, 카운터 `GET /__local-e2e/mailbox-counts`)는 하네스 classpath에만 있고 시스템 프로퍼티 `-Dlocal.e2e.enabled=true`(run-identity.sh가 넣는다)가 있을 때만 열리며 게이트웨이가 공개 호스트로 전달하지 않는다(shim 18081 직접 접속만). 제품 코드에 코드 반환 엔드포인트를 추가하지 않았다.
 - 재시작: 컨테이너 `-inMemory`라 DynamoDB Local을 내리면 데이터가 사라진다.
 
 ## 테이블 정의 출처
@@ -96,5 +96,7 @@ Identity 단독 시험(실제 DynamoDB 엔진): `./gradlew -p platform-core :ide
 - `LOCAL_DISCONNECT=true bash up.sh`: 연결 해제 스위치를 켠다(OAuth `OAUTH_DISCONNECT_ENABLED`, Identity `PLATFORM_IDENTITY_DISCONNECT_ENABLED`). 인증 API 66ee051부터 Dev AI 단독 구성에서도 핸드오프가 열린다(`RESULTS-LOCAL.md`).
 - `LOCAL_RECONSENT_URL=https://devai.ranikunlabs.com/reconsent bash up.sh`: OAuth `OAUTH_RECONSENT_URL`을 설정한다. 로컬로 해석되는 https 주소만 쓴다(외부 주소 금지). 브라우저 시험은 같은 값을 환경변수로 받아 판정을 나눈다.
 - 브라우저 시험은 `OMA_SERVER_DIR=<SRC_DIR>/oh-my-ai/server`가 필수다(기본 경로 없음). 실행 요약은 `$LOCAL_E2E_RUN_DIR/RUN-LOG.md`에 쓰인다(비밀값 제외). 저장소의 `RUN-LOG.md`는 그 요약을 수동으로 옮긴 것이다.
+- `LOCAL_IDENTITY_MODE=lambda|bypass bash up.sh`: Identity 기동 방식. 기본 `lambda`는 우회 없이 제품 진입점(StreamLambdaHandler, lambda 프로필)을 그대로 쓰고 `PLATFORM_ENVIRONMENT=dev`, `dev-ai-auth.environment=dev`로 가드를 통과한다(하네스 보조 클래스는 프로필이 아니라 `-Dlocal.e2e.enabled=true`로 켠다). `bypass`는 기존 D-6 우회(`SHIM_PROFILE_ONLY=local` + `SPRING_CONFIG_IMPORT`)를 그대로 남긴 경로다. 실행한 방식은 `$RUN_DIR/identity-mode`에 남고 브라우저 시험의 `RUN-LOG.md` 머리말로 옮겨진다. RESULTS에는 그 값을 적는다. `lambda`로 실제 기동한 적은 아직 없다(NOT_RUN, 첫 실행에서 확인).
+- `ATTEMPT_LOCKOUT_SECONDS=<초> bash up.sh`(인증 API 998210e 이상): 인증 코드 시도 상한 뒤 임시 제한 시간(제품 기본 900초)을 줄여 경과 구간을 확인한다. 브라우저 시험에도 같은 값을 주면 B-LOCK-5가 경과 뒤 재발급·인증까지 확인한다. 값을 주지 않으면 B-LOCK-5는 INFO다. `MAX_ATTEMPTS`(기본 5)는 서버와 시험이 같은 값이어야 한다.
 - compose 프로젝트 이름은 `rpl547-<RUN_DIR 이름>`이다. `down.sh`는 pid 파일의 프로세스 cmdline이 맞을 때만 종료한다.
 - 예전 compose 이름(`rpl547-local-e2e`)으로 남은 컨테이너는 `docker compose -p rpl547-local-e2e down -v`로 정리한다.

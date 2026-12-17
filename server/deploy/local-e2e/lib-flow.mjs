@@ -75,6 +75,8 @@ export function pkce() {
 
 const A = "/api/v1/auth/dev-ai";
 const apiJson = (p, json, extra = {}) => req(HOST.api, "POST", `${A}${p}`, { json, headers: { origin: FE_ORIGIN, ...(extra.headers ?? {}) }, jar: extra.jar });
+/** 인증 API POST(쿠키 없음, FE Origin 헤더). 브라우저 상태를 건드리지 않는 서버 상태 확인용 호출이다. 전체 응답을 돌려준다(본문에 토큰이 있을 수 있어 호출자가 출력하지 않는다). */
+export const apiPost = (p, json) => apiJson(p, json);
 
 /** 가입 → 코드 확인 → 로그인. 실제 API만 쓴다. */
 export async function newVerifiedUser() {

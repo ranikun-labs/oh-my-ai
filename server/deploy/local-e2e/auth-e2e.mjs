@@ -74,14 +74,32 @@ const only = new Set((process.env.ONLY ?? "").split(",").filter(Boolean));
 let r = await call("POST", `${BASE}/signup`, { body: { loginId, email, password } });
 check("A1", "가입 요청", r.status === 201 && r.json?.status === "verification_required", `status=${r.status} body.status=${r.json?.status ?? r.json?.error}`);
 
-// F1 중복 가입(같은 loginId·email)
+// F1 중복 가입: 인증 API 998210e부터 신규·이메일 중복·로그인 ID 중복이 모두 201 {"status":"verification_required"}이고 409는 없다(계정 존재 비노출).
+// 중복 쪽은 계정이 만들어지지 않아야 하고(그 자격으로 로그인 불가) DEV 우편함 noticeCount가 1 늘어야 한다.
+const newBody = r.json;
+const peekCounts = (em) => new Promise((resolve, reject) => {
+  http.get({ host: "127.0.0.1", port: SHIM_PORT, path: `/__local-e2e/mailbox-counts?email=${encodeURIComponent(em)}` }, (res) => {
+    const chunks = []; res.on("data", (c) => chunks.push(c));
+    res.on("end", () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString())); } catch (e) { reject(e); } });
+  }).on("error", reject);
+});
+const nc0 = await peekCounts(email);
 r = await call("POST", `${BASE}/signup`, { body: { loginId, email, password } });
-check("F1", "중복 가입 거부", r.status === 409 && r.json?.error === "CONFLICT", `status=${r.status} error=${r.json?.error}`);
+check("F1", "같은 이메일·같은 로그인 ID 중복 가입 응답이 새 가입 응답과 같음(409 없음)", r.status === 201 && JSON.stringify(r.json) === JSON.stringify(newBody), `status=${r.status} body.status=${r.json?.status ?? r.json?.error}`);
 // F1b 같은 email 다른 loginId, 같은 loginId 다른 email
-r = await call("POST", `${BASE}/signup`, { body: { loginId: `x-${suffix}`, email, password } });
-const s1 = r.status;
-r = await call("POST", `${BASE}/signup`, { body: { loginId, email: `other-${suffix}@example.test`, password } });
-check("F1b", "같은 이메일·같은 로그인 ID 각각 중복 거부", s1 === 409 && r.status === 409, `sameEmail=${s1} sameLoginId=${r.status}`);
+const otherLogin = `x-${suffix}`, otherPw = `Pw-${randomBytes(9).toString("base64url")}!`, otherEmail = `other-${suffix}@example.test`;
+r = await call("POST", `${BASE}/signup`, { body: { loginId: otherLogin, email, password: otherPw } });
+const s1 = r.status, same1 = JSON.stringify(r.json) === JSON.stringify(newBody);
+const nc1 = await peekCounts(email);
+const nd0 = await peekCounts(otherEmail);
+r = await call("POST", `${BASE}/signup`, { body: { loginId, email: otherEmail, password: otherPw } });
+const nd1 = await peekCounts(otherEmail);
+check("F1b", "같은 이메일·같은 로그인 ID 각각 새 가입과 같은 응답(201 verification_required)", s1 === 201 && same1 && r.status === 201 && JSON.stringify(r.json) === JSON.stringify(newBody), `sameEmail=${s1} sameLoginId=${r.status}`);
+check("F1c", "중복마다 DEV 우편함 noticeCount가 1 늘어남(안내 메일)", nc1.notice >= nc0.notice + 2 && nd1.notice === nd0.notice + 1, `이메일 중복 쪽 notice ${nc0.notice}->${nc1.notice}(2건 제출: 같은 이메일 2회) 로그인 ID 중복 쪽 notice ${nd0.notice}->${nd1.notice}`);
+r = await call("POST", `${BASE}/session/login`, { body: { loginId: otherLogin, password: otherPw } });
+const dupLogin = r.status;
+r = await call("POST", `${BASE}/session/login`, { body: { loginId, password: otherPw } });
+check("F1d", "중복 가입이 만든 계정은 없음: 중복 쪽 자격으로 로그인 불가", [401, 403].includes(dupLogin) && [401, 403].includes(r.status), `다른 로그인 ID 로그인=${dupLogin} 같은 로그인 ID+새 비밀번호 로그인=${r.status}`);
 
 // 2) 인증 전 로그인 거부
 r = await call("POST", `${BASE}/session/login`, { body: { loginId, password } });

@@ -402,3 +402,24 @@ INFO 3건: B-N5b-1i(계약 판단 대기), B-N5b-1ii(RC-2(c) 해당 판단, 검�
 - dump-state의 disconnectId, family, clientId도 앞 6자만 출력한다.
 - 근거: 진단 차수의 최종 실행(run13)은 `down.sh` 뒤 `up.sh`로 새로 기동한 환경에서 했다. 다음 최종 실행도 down -> up으로 새로 기동한 환경에서 하고 그 사실을 여기에 기록한다.
 - 진단 중에 제품 함수를 직접 호출했다: 5차 진단에서 `createBacklinkEnumerator`, `createFamilyRevoke`, `createConsentStore().disconnect`를 하네스 밖의 진단 스크립트로 같은 DynamoDB Local 테이블에 직접 호출했다(레코드를 심지 않았고, 조회와 제품이 쓰는 폐기·마커 쓰기만 발생). 결과를 근거로 쓴 것은 열거 완료 여부뿐이며, 연결 해제 PASS 판정은 이 직접 호출이 아니라 실제 HTTP 흐름(consume `completed`)에 근거한다.
+
+## 6차 추가 과제 (정적 수정, 아직 실행하지 않음)
+
+실행 전이라 아래는 모두 NOT_RUN이다. 다음 전체 실행에서 처음 쓰인다.
+
+1. 인증 API 998210e 반영
+   - lock.env: `PS_AUTH_API_SHA` 1071f83 -> 998210ed088edd63ae860669448d1a92f7151186. 로컬 통합 브랜치 `integ/RPL-446-local-auth9`(998210e 위에 Lambda 실행부 914c76c merge, 충돌 없음, push 금지) `9df0b2d91ca950881bbf70b5150927e5fcbfa7c1`.
+   - 가입 응답 동일화: 신규·이메일 중복·로그인 ID 중복이 모두 201 `{"status":"verification_required"}`이고 409는 없다. `B-F1`(409 기대)을 `B-F1a`~`B-F1f`로 바꿨다(삭제하지 않고 기대값 변경). 두 응답의 상태·본문 동일, DEV 우편함 noticeCount +1, 중복 쪽 자격으로 인증·로그인 불가(두 번째 계정 미생성), 중복 쪽 새 이메일로 인증 메일 미발송. `auth-e2e.mjs`의 F1·F1b도 같은 기대로 바꾸고 F1c·F1d를 더했다.
+   - 시도 상한 뒤 임시 제한(`B-LOCK-1`~`5`): 상한 도달, 맞는 코드도 거부, 재발급해도 메일 수·코드 불변, 재발급 뒤에도 거부. 15분(900초) 경과는 시간을 앞당길 수 없어 INFO다. 서버·시험에 `ATTEMPT_LOCKOUT_SECONDS`를 줄여 주면 경과 뒤 재발급·인증까지 확인하지만, 그 경우 기본 900초 값을 검증한 것은 아니다.
+   - 우편함 진단에 `GET /__local-e2e/mailbox-counts`(sent, notice 카운터)를 더했다. 코드 값은 없다.
+2. 우회 없이 기동(D-6)
+   - 하네스 보조 클래스(SecretFetcher, 우편함 진단)의 활성 조건을 `@Profile("local")`에서 `-Dlocal.e2e.enabled=true` 프로퍼티로 바꿨다. lambda 프로필 그대로도 기존 우회 경로도 같은 클래스로 뜬다.
+   - `LOCAL_IDENTITY_MODE`(기본 `lambda`=우회 없음, `bypass`=기존 우회). 실행한 방식은 `$RUN_DIR/identity-mode`에 남고 RUN-LOG 머리말에 "Identity 기동 방식"으로 옮겨진다. 다음 실행 결과를 적을 때 그 값을 쓴다.
+   - 근거: 제품 가드는 lambda 프로필에서 `PLATFORM_ENVIRONMENT=dev`와 `dev-ai-auth.environment`가 dev·local·test 중 하나일 것을 요구한다(`DevAiEnvironmentGuard`). lambda 모드는 `dev-ai-auth.environment`를 dev로 준다(bypass는 local).
+   - 컴파일·기동 확인은 NOT_RUN이다(gradle 빌드와 기동을 하지 않았다).
+3. FE 클라이언트 경로 항목(`B-FE-LOGIN`, `B-FE-REFRESH`, `B-FE-LOGOUT`, `B-FE-LOGOUT-FAMILY`)
+   - 이유: 기존 B-N8b·B-N9a/b는 실행기가 `{}` 본문을 붙여 직접 호출해 FE 클라이언트 코드 경로를 증명하지 못했다. FE client.ts는 본문 없는 refresh·logout 요청에 Content-Type을 싣지 않는다. 서버가 이를 415로 거부하는지는 아직 관측하지 않았다(UNKNOWN).
+   - 방법: 브라우저 안에서 FE 개발 서버가 내주는 FE 모듈(`/src/lib/devai-auth/index.ts`)의 `login`, `refreshSession`, `logout` 함수를 호출하고, 그 함수가 보낸 요청의 상태 코드·Content-Type·본문 길이를 브라우저 네트워크 이벤트에서 읽는다. 판정은 그 응답으로만 한다. 화면 버튼은 아직 없어(auth-session.ts 주석) 화면 조작이 아니라 FE 모듈 함수 호출이다.
+   - `B-FE-LOGOUT-FAMILY`만 실행기가 보낸다: FE 로그아웃 뒤 옛 refresh 쿠키를 되돌려 refresh를 요청해 거부되는지 본다(FE 함수는 로그아웃 상태에서 요청을 보내지 않는다). 탐침이 유효한지 로그아웃 전 대조 호출(200 기대)을 같이 본다. 이 탐침과 대조 호출은 FE 경로 증명이 아니다.
+   - 기존 B-N8b, B-N9a, B-N9b는 지우지 않고 이름에 "API 직접 호출"을 붙였다.
+4. 하네스 한계: `attempts-e2e.mjs`는 이번에 고치지 않았다(998210e 기준 재확인 NOT_RUN).
