@@ -234,6 +234,38 @@ t("영수증 digest 는 JSON 내용에 따라 달라진다(결합 기록의 비�
   assert.equal(typeof agentBindingProblem, "function");
 });
 
+// RPL-401 후속 회귀: 검수 실행 agentId 가 Writer id 와 같으면 거부한다.
+// bind(:299)와 verify(:338) 두 검사를 각각 직접 친다. 부모·서브 transcript 와 프롬프트는 픽스처가 같은 값으로 맞춘다.
+t("Writer=Reviewer 차단(bind): agentId 가 writer_id 와 같으면 bind 가 거부하고 원장을 쓰지 않는다", () => {
+  clear();
+  const base = good();
+  const agentId = writeAgentTranscripts(base, { root: ROOT });
+  const same = { ...base, writer_id: agentId };
+  writeAgentTranscripts(same, { root: ROOT });
+  RR.writeReviewReceipt(same, { root: ROOT });
+  assert.throws(() => bindClaudeReviewer({
+    root: ROOT, projectsRoot: PROJECTS, repo: REPO, pr: PR, sha: SHA, nonce: same.reviewer_id, agentId, receipt: same,
+  }), /Writer 와 Reviewer 가 같은 실행입니다/);
+  assert.equal(existsSync(join(bindingRoot(ROOT), "nonces", `${nonceDigest(same.reviewer_id)}.json`)), false, "거부된 bind 는 nonce 원장을 남기지 않는다");
+  assert.equal(existsSync(join(bindingRoot(ROOT), "agents", `${agentId}.json`)), false, "거부된 bind 는 agent 원장을 남기지 않는다");
+});
+
+t("Writer=Reviewer 차단(verify): 원장과 영수증을 같은 Writer 로 맞춰 바꿔도 verify 가 거부한다", () => {
+  clear();
+  writeBoundReceipt(good(), { root: ROOT });
+  const rec = ledgerNonce();
+  const cur = JSON.parse(readFileSync(latestFile(), "utf8"));
+  // 영수증 writer 와 원장 writer 를 agentId 로 맞추고, 원장의 영수증 해시도 새 내용에 맞춘다(위조 흉내).
+  const changed = { ...cur, writer_id: rec.agent_id };
+  writeFileSync(latestFile(), JSON.stringify(changed));
+  writeFileSync(join(RR.fullsDirPath(ROOT, REPO, PR), `00000001-${SHA}.json`), JSON.stringify(changed));
+  const ledgerFile = join(bindingRoot(ROOT), "nonces", `${nonceDigest(cur.reviewer_id)}.json`);
+  writeFileSync(ledgerFile, JSON.stringify({ ...rec, writer_id: rec.agent_id, receipt_sha256: receiptDigest(changed) }));
+  const r = verify();
+  assert.equal(r.ok, false);
+  assert.match(r.message, /Writer 와 Reviewer 가 같은 실행입니다/);
+});
+
 clear();
 rmSync(stateHome, { recursive: true, force: true });
 console.log(`all ${n} agent-binding checks passed`);

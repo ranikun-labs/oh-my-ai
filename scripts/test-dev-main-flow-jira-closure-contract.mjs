@@ -277,7 +277,12 @@ const rpl366Requirements = [
   ["agent-review 8a nonce reuse check", agentReviewSkill, "같은 nonce를 재사용하지 않았는지"],
   ["dev-main-flow internal-scope request wording", flow, "Build every internal (Claude subagent) independent review request only through"],
   ["dev-main-flow codex/external paths stay separate", flow, "Codex and external reviews are outside that Claude-subagent procedure"],
+  ["dev-main-flow codex record points to agent-review section 8", flow, "`--codex-runner-result` requirement in `skills/agent-review/SKILL.md` section 8"],
+  ["dev-main-flow external points to agent-review section 8b", flow, "external reviews follow `skills/agent-review/SKILL.md` section 8b"],
+  ["dev-main-flow codex/external requests carry writer, reviewer and full HEAD", flow, "Codex and external review requests also include the Writer id, the Reviewer id, and the full fixed HEAD SHA"],
 ];
+// RPL-401 후속: 실재하지 않는 모호한 경로 문구(괄호 안 "Codex review path")가 다시 들어오지 않게 막는다.
+assert.ok(!flow.includes("Each follows its own existing path"), "vague Codex/external path wording must not return");
 for (const [name, text, needle] of rpl366Requirements) {
   assert.ok(text.includes(needle), `RPL-366 missing: ${name}: ${needle}`);
 }
