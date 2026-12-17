@@ -404,20 +404,20 @@ describe("h. 진입점: loadProviderKeys를 거친 키만 Provider 설정으로 
 });
 
 // ---------- 2차 검수 지적 (MAJOR-1, MINOR-2, MINOR-3, NOTE-2) ----------
-describe("MAJOR-1: 겹친 트랜잭션 충돌(TransactionConflict)도 소비 경쟁으로 처리한다", () => {
-  test("회전 트랜잭션이 TransactionConflict로 취소되면 invalid_grant이고 grant가 revoked다 (수정 전 FAIL: 500, grant 미폐기)", async () => {
+describe("MAJOR-1: 겹친 트랜잭션 충돌(TransactionConflict)은 상대를 판별한 뒤에만 grant를 폐기한다 (O472-M01)", () => {
+  test("회전 트랜잭션이 TransactionConflict로 취소되고 상대 판별이 불가하면 503이고 grant·AT를 유지하며 새 RT를 만들지 않는다 (O472-M01)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
     ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
+    const before = tokenRows(ddb);
     ddb.client.txConflictNext = 1;
     const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
     ddb.client.txConflictNext = 0;
-    assert.equal(r1.status, 400, JSON.stringify(r1.body));
-    assert.equal(r1.body?.error, "invalid_grant");
-    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, true);
+    assert.equal(r1.status, 503, JSON.stringify(r1.body));
+    assertUndecidedKeptState(ddb, before, r0.grantId);
     const v = verifyMod.createAccessVerifier({ store: env.readStore, resourceId: RESOURCE, requiredScope: "mcp:read", now });
-    assert.equal((await v(r0.body.access_token)).ok, false);
+    assert.equal((await v(r0.body.access_token)).ok, true, "기존 AT는 유지된다");
   });
 
   test("grant 폐기 확정 쓰기는 스로틀·충돌을 상한까지 재시도한 뒤 성공한다 (수정 전 FAIL: 재시도 없음)", async () => {
@@ -505,16 +505,29 @@ describe("NOTE-1: 스로틀로 취소된 회전은 경쟁 패배가 아니다 (g
     assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, undefined, "스로틀은 grant를 폐기하면 안 된다");
   });
 
-  test("경쟁 패배(TransactionConflict)는 여전히 grant를 폐기하고 400 invalid_grant다 (대조)", async () => {
+  test("TransactionConflict가 판별 불가면 503이고 grant를 폐기하지 않는다 (대조, O472-M01)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
     ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
+    const before = tokenRows(ddb);
     ddb.client.txConflictNext = 1;
     const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
     ddb.client.txConflictNext = 0;
-    assert.equal(r1.status, 400);
-    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, true);
+    assert.equal(r1.status, 503, JSON.stringify(r1.body));
+    assertUndecidedKeptState(ddb, before, r0.grantId);
+  });
+
+  test("짝 케이스: 재조회 중 상대 소비가 보이면 TransactionConflict도 grant를 폐기하고 400 invalid_grant다 (O472-M01 재사용 탐지 유지)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
+    const r0 = await codeExchange(env);
+    ddb.client.txReasonsNext = consumedDuringRecheck(ddb, "TransactionConflict", "None");
+    const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
+    assert.equal(r1.status, 400, JSON.stringify(r1.body));
+    assert.equal(r1.body.error, "invalid_grant");
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, true, "재사용 탐지는 grant를 폐기해야 한다");
   });
 
   test("RT 조회가 스로틀되면 인증이 통과하지 않고 503이다 (수정 전 FAIL: 500)", async () => {
@@ -617,6 +630,30 @@ function reasonsFor(consumeCode, grantCode) {
   });
 }
 
+// O472-M01 (Owner 2026-12-17 "짧게 재조회 후 503"): 판별 불가 TransactionConflict는 Grant·AT를 남기고,
+// 새 RT를 저장하지 않으며, 옛 RT를 소비하지 않는다.
+function tokenRows(ddb) {
+  const rows = ddb.dump().filter((r) => r.table === TABLE).map((r) => r.item);
+  return { rt: rows.filter((i) => i.model === "RefreshToken"), at: rows.filter((i) => i.model === "AccessToken") };
+}
+function assertUndecidedKeptState(ddb, before, grantId) {
+  const after = tokenRows(ddb);
+  assert.ok(before.rt.length >= 1, "전제: 회전 전 RT 행이 있어야 한다");
+  assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${grantId}` })?.revoked, undefined, "Grant를 폐기하지 않는다");
+  assert.equal(after.rt.length, before.rt.length, "새 RT를 저장하지 않는다");
+  assert.equal(after.at.length, before.at.length, "새 AT를 발급하지 않는다");
+  assert.ok(after.rt.every((i) => i.consumed === undefined), "옛 RT를 소비하지 않는다");
+}
+// 짝 케이스 주입: 재조회 시점에 상대가 소비를 확정했다. 판별이 consumed로 끝나 재사용 경로(grant 폐기)를 탄다.
+function consumedDuringRecheck(ddb, consumeCode, grantCode) {
+  const base = reasonsFor(consumeCode, grantCode);
+  return (items) => {
+    const rt = ddb.dump().find((r) => r.table === TABLE && r.item.model === "RefreshToken" && r.item.consumed === undefined);
+    if (rt) ddb.rawPut(TABLE, { ...rt.item, consumed: 1 });
+    return base(items);
+  };
+}
+
 describe("R1 F1: 소비 경쟁 사유는 스로틀 혼합과 무관하게 grant를 폐기한다 (수정 전 FAIL: 503, 미폐기)", () => {
   test("재사용(ConditionalCheckFailed) + grant 확인 스로틀 혼합 → revoked, 400 invalid_grant", async () => {
     const ddb = createFakeDynamo();
@@ -630,16 +667,28 @@ describe("R1 F1: 소비 경쟁 사유는 스로틀 혼합과 무관하게 grant�
     assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, true, "재사용 탐지는 grant를 폐기해야 한다");
   });
 
-  test("TransactionConflict + grant 확인 스로틀 혼합 → revoked, 400 invalid_grant", async () => {
+  test("TransactionConflict(판별 불가) + grant 확인 스로틀 혼합 → 503이고 grant·AT를 유지한다 (O472-M01)", async () => {
     const ddb = createFakeDynamo();
     const env = await startProvider({ ddb });
     ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
     const r0 = await codeExchange(env);
+    const before = tokenRows(ddb);
     ddb.client.txReasonsNext = reasonsFor("TransactionConflict", "ThrottlingError");
+    const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
+    assert.equal(r1.status, 503, JSON.stringify(r1.body));
+    assertUndecidedKeptState(ddb, before, r0.grantId);
+  });
+
+  test("짝 케이스: TransactionConflict + 스로틀 혼합에서 재조회 소비가 보이면 revoked, 400 invalid_grant다 (R1 F1 재사용 탐지, O472-M01)", async () => {
+    const ddb = createFakeDynamo();
+    const env = await startProvider({ ddb });
+    ddb.rawPut(STATUS_TABLE, { accountId: "acct-h", accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
+    const r0 = await codeExchange(env);
+    ddb.client.txReasonsNext = consumedDuringRecheck(ddb, "TransactionConflict", "ThrottlingError");
     const r1 = await token(env.base, { grant_type: "refresh_token", refresh_token: r0.body.refresh_token });
     assert.equal(r1.status, 400, JSON.stringify(r1.body));
     assert.equal(r1.body.error, "invalid_grant");
-    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, true);
+    assert.equal(ddb.rawGet(TABLE, { pk: `Grant#${r0.grantId}` })?.revoked, true, "스로틀이 섞여도 재사용 탐지는 grant를 폐기해야 한다");
   });
 
   test("소비 사유 None + grant 확인 스로틀 → 503이고 미폐기 (대조: NOTE-1 유지)", async () => {
