@@ -70,6 +70,13 @@ TOKEN=""
 GITHUB_TOKEN_VALUE=""   # 선택: knowledge_resolve 읽기 토큰(OHMYAI_GITHUB_TOKEN). 값은 출력하지 않는다.
 KNOW_ALLOWLIST=""       # 공개 베타 허용 목록(OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST, owner/repo 쉼표 목록). 값은 출력하지 않고 개수만 남긴다 (RPL-357)
 BETA_MODE_VALUE=""      # 공개 베타 모드(OH_MY_AI_BETA_MODE). 값은 출력하지 않는다 (RPL-357)
+# MCP OAuth 설정 5개 (RPL-545). 값은 출력하지 않는다. 키 이름은 server/src/lambda.mjs·server/oauth/runtime-verifier.mjs가 읽는다.
+OAUTH_KEYS=(OAUTH_MCP_AUTH OAUTH_RESOURCE_METADATA_URL OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_RESOURCE_ID)
+OAUTH_VAL_OAUTH_MCP_AUTH=""
+OAUTH_VAL_OAUTH_RESOURCE_METADATA_URL=""
+OAUTH_VAL_OAUTH_TOKEN_TABLE=""
+OAUTH_VAL_OAUTH_ACCOUNT_STATUS_TABLE=""
+OAUTH_VAL_OAUTH_RESOURCE_ID=""
 CUR_HOSTS=""
 URL_HOST=""
 DEPLOY_SHA=""           # deploy가 패키지로 만드는 git HEAD 전체 SHA. 함수 Description "src=<SHA>"로 남긴다
@@ -297,6 +304,11 @@ write_env_file() {
   if [ -n "$GITHUB_TOKEN_VALUE" ]; then extra="$extra,\"OHMYAI_GITHUB_TOKEN\":\"$GITHUB_TOKEN_VALUE\""; fi
   if [ -n "$KNOW_ALLOWLIST" ]; then extra="$extra,\"OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST\":\"$KNOW_ALLOWLIST\""; fi
   if [ -n "$BETA_MODE_VALUE" ]; then extra="$extra,\"OH_MY_AI_BETA_MODE\":\"$BETA_MODE_VALUE\""; fi
+  local k v
+  for k in "${OAUTH_KEYS[@]}"; do
+    v="OAUTH_VAL_$k"; v="${!v}"
+    if [ -n "$v" ]; then extra="$extra,\"$k\":\"$v\""; fi
+  done
   (
     umask 077
     printf '{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"%s","REMOTE_HARNESS_ALLOWED_HOSTS":"%s"%s}}' \
@@ -353,6 +365,68 @@ resolve_knowledge_env() {
   else
     log "OH_MY_AI_BETA_MODE: 없음 (Beta 모드 꺼짐)"
   fi
+}
+
+# MCP OAuth 설정 5개를 정한다 (RPL-545). 우선순위: 실행 환경 값 > 함수에 이미 있는 값 > 없음.
+# 입력이 없으면 기존 값을 유지하므로 재배포로 설정이 사라지지 않는다. 입력도 기존 값도 없으면 키를 넣지 않는다(고정 토큰 경로 유지).
+# OAUTH_MCP_AUTH가 켜지면 나머지 4개를 모두 검사한다. 하나라도 비었거나 형식이 틀리면 AWS 쓰기 전에 중단한다.
+# 켜져 있던 OAuth를 입력이 끄려 하면, ALLOW_OAUTH_DISABLE=1이 없는 한 거부한다(조용히 지우지 않는다).
+# 값은 출력하지 않는다(키 이름과 상태만 남긴다). $1: 함수가 이미 있으면 1.
+resolve_oauth_env() {
+  local exists="$1" k in_v cur_v val mode cur_on
+  OAUTH_CUR_MODE=""
+  for k in "${OAUTH_KEYS[@]}"; do
+    in_v="${!k:-}"
+    cur_v=""
+    if [ "$exists" = "1" ]; then cur_v="$(existing_var "$k")"; fi
+    val="$in_v"
+    if [ -z "$val" ]; then val="$cur_v"; fi
+    printf -v "OAUTH_VAL_$k" '%s' "$val"
+    if [ "$k" = "OAUTH_MCP_AUTH" ]; then OAUTH_CUR_MODE="$cur_v"; fi
+  done
+  mode="$(printf '%s' "$OAUTH_VAL_OAUTH_MCP_AUTH" | tr '[:upper:]' '[:lower:]')"
+  case "$OAUTH_CUR_MODE" in on|ON|On|true|TRUE|True|1) cur_on=1 ;; *) cur_on=0 ;; esac
+  if [ -n "$OAUTH_VAL_OAUTH_MCP_AUTH" ]; then
+    case "$mode" in on|true|1|off|false|0) ;; *) die "OAUTH_MCP_AUTH 값이 올바르지 않습니다(on·off·true·false·1·0). 값은 출력하지 않았습니다." ;; esac
+  fi
+  case "$mode" in
+    on|true|1)
+      local tbl='^[A-Za-z0-9_.-]{3,255}$' url='^https://[A-Za-z0-9._~:/%?&=+,!-]+$'
+      [[ "$OAUTH_VAL_OAUTH_RESOURCE_METADATA_URL" =~ $url ]] \
+        || die "OAUTH_MCP_AUTH가 켜졌는데 OAUTH_RESOURCE_METADATA_URL이 비었거나 https 주소 형식이 아닙니다. 값은 출력하지 않았습니다."
+      [[ "$OAUTH_VAL_OAUTH_RESOURCE_ID" =~ $url ]] \
+        || die "OAUTH_MCP_AUTH가 켜졌는데 OAUTH_RESOURCE_ID가 비었거나 https MCP 주소 형식이 아닙니다. 값은 출력하지 않았습니다."
+      [[ "$OAUTH_VAL_OAUTH_TOKEN_TABLE" =~ $tbl ]] \
+        || die "OAUTH_MCP_AUTH가 켜졌는데 OAUTH_TOKEN_TABLE이 비었거나 형식이 올바르지 않습니다. 값은 출력하지 않았습니다."
+      [[ "$OAUTH_VAL_OAUTH_ACCOUNT_STATUS_TABLE" =~ $tbl ]] \
+        || die "OAUTH_MCP_AUTH가 켜졌는데 OAUTH_ACCOUNT_STATUS_TABLE이 비었거나 형식이 올바르지 않습니다. 값은 출력하지 않았습니다."
+      log "MCP OAuth: 켬. 설정 5개 검증 통과 (값은 출력하지 않는다)"
+      ;;
+    *)
+      if [ "$cur_on" = "1" ] && [ "${ALLOW_OAUTH_DISABLE:-0}" != "1" ]; then
+        die "함수에 켜져 있는 MCP OAuth를 이번 입력이 끄려 합니다. 의도했다면 ALLOW_OAUTH_DISABLE=1을 주고 다시 실행하세요. 아무것도 바꾸지 않았습니다."
+      fi
+      if [ "$cur_on" = "1" ]; then warn "ALLOW_OAUTH_DISABLE=1: 함수의 MCP OAuth를 끕니다(고정 토큰 경로로 돌아감)."; fi
+      # 꺼진 상태에서 남은 값이 있으면 형식 검증 없이 그대로 두지 않는다: 켜지 않은 설정은 쓰지 않는다.
+      if [ -n "$OAUTH_VAL_OAUTH_RESOURCE_METADATA_URL$OAUTH_VAL_OAUTH_TOKEN_TABLE$OAUTH_VAL_OAUTH_ACCOUNT_STATUS_TABLE$OAUTH_VAL_OAUTH_RESOURCE_ID" ] && [ -z "$OAUTH_VAL_OAUTH_MCP_AUTH" ]; then
+        die "OAUTH_MCP_AUTH 없이 OAuth 설정 값만 있습니다. OAUTH_MCP_AUTH=on 또는 off를 함께 주세요. 값은 출력하지 않았습니다."
+      fi
+      log "MCP OAuth: 꺼짐 또는 설정 없음 (고정 토큰 경로)"
+      ;;
+  esac
+}
+
+# 배포 뒤 OAuth 키가 함수에 있는지 키 이름만 확인한다(값은 출력하지 않는다). 켜진 상태일 때만 5개 전부를 요구한다.
+verify_oauth_env() {
+  local k v want="" mode
+  mode="$(printf '%s' "$OAUTH_VAL_OAUTH_MCP_AUTH" | tr '[:upper:]' '[:lower:]')"
+  case "$mode" in on|true|1) want=1 ;; esac
+  [ -n "$want" ] || return 0
+  for k in "${OAUTH_KEYS[@]}"; do
+    v="$(existing_var "$k")"
+    [ -n "$v" ] || die_safe "배포 뒤 확인 실패: 함수에 $k 키가 없습니다."
+  done
+  log "MCP OAuth: 배포 뒤 키 5개 존재 확인 (값은 출력하지 않는다)"
 }
 
 # 패키지 입력에 커밋되지 않은 변경이나 추적되지 않은 파일이 있으면 배포하지 않는다 (패키지는 HEAD 기준).
@@ -681,6 +755,7 @@ cmd_deploy() {
   local know_exists=0
   if function_exists; then know_exists=1; fi
   resolve_knowledge_env "$know_exists"
+  resolve_oauth_env "$know_exists"
   build_package
   smoke_check_package
   WROTE_ANY=1   # 역할·로그 그룹 쓰기가 시작된다. 이후 실패 문구는 "갱신됐을 수 있다"를 쓴다.
@@ -725,6 +800,7 @@ cmd_deploy() {
 
   ensure_budgets
   verify_deploy_sha
+  verify_oauth_env
   # 상태 역전 방지: 코드·설정 갱신 뒤 다시 읽는다. 배포 중 정지가 들어왔으면 0을 그대로 두고 중단한다.
   local end_conc
   end_conc="$(read_concurrency_strict)"

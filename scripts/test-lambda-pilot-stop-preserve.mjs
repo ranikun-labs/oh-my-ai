@@ -61,6 +61,7 @@ case "$SVC:$SUB" in
       *Environment.Variables.OHMYAI_GITHUB_TOKEN*) echo None ;;
       *Environment.Variables.OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST*) echo None ;;
       *Environment.Variables.OH_MY_AI_BETA_MODE*) echo None ;;
+      *Environment.Variables.OAUTH_*) echo None ;;
       *) echo "Active Successful nodejs22.x arm64 256 10 src/lambda.handler" ;;
     esac; exit 0 ;;
   lambda:list-tags)

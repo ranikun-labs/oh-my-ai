@@ -41,6 +41,9 @@ for a in "$@"; do
         if grep -q OHMYAI_GITHUB_TOKEN "$f"; then echo ENV_HAS_GH_TOKEN >> "$FAKE_LOG"; fi
         if grep -q OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST "$f"; then echo ENV_HAS_KNOW_ALLOWLIST >> "$FAKE_LOG"; fi
         if grep -q OH_MY_AI_BETA_MODE "$f"; then echo ENV_HAS_BETA >> "$FAKE_LOG"; fi
+        for ok in OAUTH_MCP_AUTH OAUTH_RESOURCE_METADATA_URL OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_RESOURCE_ID; do
+          if grep -q "\\"$ok\\"" "$f"; then echo "ENV_HAS_$ok" >> "$FAKE_LOG"; fi
+        done
         if [ -n "$FAKE_KNOW_EXPECT" ] && grep -qF -- "$(printf '"OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST":"%s"' "$FAKE_KNOW_EXPECT")" "$f"; then echo ENV_KNOW_EXACT >> "$FAKE_LOG"; fi
       fi ;;
   esac
@@ -111,6 +114,11 @@ case "$SVC" in
           *Environment.Variables.OHMYAI_GITHUB_TOKEN*) echo "$FAKE_GH_TOKEN" ;;
           *Environment.Variables.OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST*) echo "$FAKE_KNOW" ;;
           *Environment.Variables.OH_MY_AI_BETA_MODE*) echo "$FAKE_BETA" ;;
+          *Environment.Variables.OAUTH_MCP_AUTH*) echo "$FAKE_OAUTH_MCP_AUTH" ;;
+          *Environment.Variables.OAUTH_RESOURCE_METADATA_URL*) echo "$FAKE_OAUTH_RESOURCE_METADATA_URL" ;;
+          *Environment.Variables.OAUTH_TOKEN_TABLE*) echo "$FAKE_OAUTH_TOKEN_TABLE" ;;
+          *Environment.Variables.OAUTH_ACCOUNT_STATUS_TABLE*) echo "$FAKE_OAUTH_ACCOUNT_STATUS_TABLE" ;;
+          *Environment.Variables.OAUTH_RESOURCE_ID*) echo "$FAKE_OAUTH_RESOURCE_ID" ;;
           *FunctionArn*) echo "arn:aws:lambda:ap-northeast-2:123456789012:function:$NAME" ;;
           *Description*) if [ -f "$S/desc" ]; then cat "$S/desc"; else echo "$FAKE_DESC"; fi ;;
           *--query*) echo "Active Successful nodejs22.x arm64 256 10 src/lambda.handler" ;;
@@ -211,6 +219,11 @@ function run(ctx, args, { account = ACCOUNT, fnExists = 0, stdin = "", extraEnv 
     FAKE_KNOW: "",
     FAKE_KNOW_EXPECT: KNOW_VALUE,
     FAKE_BETA: "",
+    FAKE_OAUTH_MCP_AUTH: "",
+    FAKE_OAUTH_RESOURCE_METADATA_URL: "",
+    FAKE_OAUTH_TOKEN_TABLE: "",
+    FAKE_OAUTH_ACCOUNT_STATUS_TABLE: "",
+    FAKE_OAUTH_RESOURCE_ID: "",
     FAKE_HOSTS: "abc123.lambda-url.ap-northeast-2.on.aws",
     FAKE_FN_EXISTS: String(fnExists),
     FAKE_TAG_PROJECT: "remote-harness-pilot",
@@ -787,4 +800,82 @@ test("RPL-357 K7 FAIL→PASS: 허용 목록의 쉼표 뒤 공백은 정규화해
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.calls, /ENV_KNOW_EXACT/);
   assert.match(r.stderr, /레포 2개/);
+});
+
+// ---- RPL-545: MCP OAuth 설정 5개가 재배포로 사라지지 않게 한다. 값은 시험용 가짜다. ----
+const OAUTH_IN = {
+  OAUTH_MCP_AUTH: "on",
+  OAUTH_RESOURCE_METADATA_URL: "https://oauth.example.invalid/.well-known/oauth-protected-resource",
+  OAUTH_RESOURCE_ID: "https://mcp.example.invalid",
+  OAUTH_TOKEN_TABLE: "test-token-table-zzz",
+  OAUTH_ACCOUNT_STATUS_TABLE: "test-status-table-zzz",
+};
+const OAUTH_FAKE = Object.fromEntries(Object.entries(OAUTH_IN).map(([k, v]) => [`FAKE_${k}`, v]));
+const OAUTH_KEY_LIST = Object.keys(OAUTH_IN);
+const noLeak = r => {
+  for (const v of Object.values(OAUTH_IN).filter(x => x !== "on")) {
+    for (const t of [r.stdout, r.stderr, r.calls]) assert.equal(t.includes(v), false, "OAuth 값이 출력에 있다");
+  }
+};
+
+test("RPL-545 O1: OAuth 입력도 기존 값도 없으면 OAUTH 키를 넣지 않는다(기존 동작)", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.calls, /ENV_HAS_OAUTH/);
+});
+
+test("RPL-545 O2: OAuth 입력이 있으면 5개 키를 함수 환경변수에 넣고 값은 출력하지 않는다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { ...OAUTH_IN, ...OAUTH_FAKE } });
+  assert.equal(r.status, 0, r.stderr);
+  for (const k of OAUTH_KEY_LIST) assert.match(r.calls, new RegExp(`ENV_HAS_${k}\\b`));
+  assert.match(r.stderr, /배포 뒤 키 5개 존재 확인/);
+  noLeak(r);
+});
+
+test("RPL-545 O3: 입력 없이 재배포해도 함수에 있던 OAuth 5개를 유지한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: OAUTH_FAKE });
+  assert.equal(r.status, 0, r.stderr);
+  for (const k of OAUTH_KEY_LIST) assert.match(r.calls, new RegExp(`ENV_HAS_${k}\\b`));
+  noLeak(r);
+});
+
+test("RPL-545 O4: 켠 상태에서 필수 값이 비거나 형식이 틀리면 AWS 쓰기 전에 실패한다", () => {
+  const bad = [
+    { OAUTH_RESOURCE_METADATA_URL: "" },
+    { OAUTH_RESOURCE_METADATA_URL: "http://oauth.example.invalid/x" },
+    { OAUTH_RESOURCE_ID: "mcp.example.invalid" },
+    { OAUTH_TOKEN_TABLE: "" },
+    { OAUTH_ACCOUNT_STATUS_TABLE: "bad name;rm" },
+  ];
+  for (const override of bad) {
+    const ctx = setup();
+    const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 0, extraEnv: { ...OAUTH_IN, ...override } });
+    assert.notEqual(r.status, 0, JSON.stringify(Object.keys(override)));
+    assert.match(r.stderr, /OAUTH_MCP_AUTH가 켜졌는데/);
+    assert.doesNotMatch(r.calls, /create-function|update-function|create-role|put-function/);
+    noLeak(r);
+  }
+});
+
+test("RPL-545 O5: 켜져 있는 OAuth를 입력이 끄려 하면 거부하고, ALLOW_OAUTH_DISABLE=1일 때만 진행한다", () => {
+  const ctx = setup();
+  const refused = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { ...OAUTH_FAKE, OAUTH_MCP_AUTH: "off" } });
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /ALLOW_OAUTH_DISABLE=1/);
+  assert.doesNotMatch(refused.calls, /update-function/);
+  const ctx2 = setup();
+  const ok = run(ctx2, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { ...OAUTH_FAKE, OAUTH_MCP_AUTH: "off", ALLOW_OAUTH_DISABLE: "1" } });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stderr, /MCP OAuth를 끕니다/);
+});
+
+test("RPL-545 O6: 모드 없이 OAuth 값만 있는 반쪽 설정은 거부한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 0, extraEnv: { OAUTH_TOKEN_TABLE: OAUTH_IN.OAUTH_TOKEN_TABLE } });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /OAUTH_MCP_AUTH 없이/);
+  assert.doesNotMatch(r.calls, /create-function/);
 });
