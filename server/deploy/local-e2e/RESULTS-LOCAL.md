@@ -490,7 +490,7 @@ INFO 3건: B-N5b-1i(계약 판단 대기), B-N5b-1ii(RC-2(c) 해당 판단, 검�
 ### 조합과 방식
 - 인증 API 998210e(+914c76c, 통합 9df0b2d), OAuth ea1290c24b41eba45ac05ce9c7b326689829fc1b(코드는 53c250c와 같음), FE ffa8889. 하네스 HEAD(실행 시점) `47b4a101a533e04d6f9a8e0448d27987ae4b8f39`.
 - `down.sh` -> `up.sh`로 새로 띄운 환경 1회, **Identity 기동 방식 `lambda`(우회 없음)**. browser-full-e2e 1회, auth-e2e 1회 실행, 끝에 `down.sh`로 정리했다.
-- 결과: browser-full-e2e **PASS 45, FAIL 0, INFO 10**. auth-e2e **PASS 23, FAIL 0**.
+- 결과(당시 표기, **정정됨: 거짓 성공 표기, 11차 참고**): browser-full-e2e **PASS 45, FAIL 0, INFO 10**. auth-e2e **PASS 23, FAIL 0**.
 
 ### B-OWNER E 기대값 정정
 - 정정 근거: OAuth 검수자의 정적 분석(확신도 높음)과 계약 platform-v2-auth-contract L1364 (b)(c), L1697(한 인가는 한 동의 세대에 속함). 같은 계정·클라이언트의 두 번째 `/authorize`는 재동의로 처리되어 새 Grant와 새 동의 세대(consentVersion)가 생기고 ClientEpoch가 +1 된다. 아직 교환하지 않은 첫 코드는 세션 결합(grantId 불일치)으로 `invalid_grant`가 되고 소비되지 않는다.
@@ -531,9 +531,30 @@ INFO 3건: B-N5b-1i(계약 판단 대기), B-N5b-1ii(RC-2(c) 해당 판단, 검�
 
 Delta 검수(4b6bbca, MERGE_READY standard, MINOR 4건) 반영. 하네스 HEAD(실행 시점) `9fd25cb04ff7f70c57bebc3482972151d938e99c`. 같은 조합(인증 API 998210e + 914c76c 통합 9df0b2d, OAuth ea1290c, FE ffa8889), `down.sh` -> `up.sh` lambda 모드(우회 없음) -> browser-full-e2e 1회 -> `down.sh`. auth-e2e는 바뀐 것이 없어 다시 돌리지 않았다(9차 PASS 23 유지).
 
-결과: browser-full-e2e **PASS 45, FAIL 0, BLOCKED 0, INFO 11**(INFO는 9차 10건 + B-ACCT-SWITCH-NO 1건).
+> **정정(11차): 이 10차 요약의 "PASS 45, FAIL 0"과 9차의 "PASS 45, FAIL 0"은 거짓 성공 표기였다.** B-ACCT-SWITCH를 "로그인을 다시 요구하면 PASS"로 집계해, 세션 종료 화면의 403 origin_not_allowed 막다른 화면과 Y로 코드가 발급되지 않은 실제 연결 실패(제품 결함 MAJOR)를 가렸다. 11차에서 판정을 SAFE와 COMPLETE로 나눠 고쳤다. 최종 결과는 아래 11차를 본다.
+
+결과(당시 표기, 정정 전): browser-full-e2e **PASS 45, FAIL 0, BLOCKED 0, INFO 11**(INFO는 9차 10건 + B-ACCT-SWITCH-NO 1건).
 
 - **E-1(MINOR-1, 2) PASS, 이제 세 조건을 모두 확인**: (a) 첫 코드 ec 교환 400 `invalid_grant`이고 ec 항목 소비됨 0, (b) 소비 표시 대조: 교환에 성공한 ec2의 코드 항목이 어댑터가 쓰는 숫자 속성 `consumed`로 소비됨으로 보임(1/1) — 따라서 ec의 "미소비"는 같은 방식으로 소비를 읽을 수 있는 조건에서 나온 판정이다, (c) 같은 실행에서 세대 전환 관측: ClientEpoch 3 -> 4, consentVersion `0rNrDKaw` -> `z5FIwJXA`. `error_description`("grant request is invalid")은 기록만 한다. 대조가 안 되면 BLOCKED로 기록하게 했다.
 - **B-FE-LOGOUT-FAMILY(MINOR-3) PASS**: 판정 조건을 쿠키 개수가 아니라 `__Secure-devai_refresh` 쿠키 존재로 바꿨다. 되돌린 쿠키 수=1, 이름=`__Secure-devai_refresh`(실제로 refresh 쿠키였다), 대조 200, 옛 쿠키 재사용 401. 9차(run16) 로그에는 쿠키 이름이 남아 있지 않아 그때의 1개가 무엇이었는지는 로그로 확인할 수 없다(UNKNOWN). 이번 실행에서 확인했다.
 - **B-ACCT-SWITCH(MINOR-4) PASS(로그인 재요구)이나 근거는 약함, 변화 없음**: 세션 종료 화면은 JSON `{"error":"origin_not_allowed",...}`이고 **화면의 버튼은 없다**(버튼 목록 `[]`, 누른 버튼=없음). 그래서 사용자처럼 누를 수 있는 것이 없었고 코드는 발급되지 않았다. "아니오" 경로(B-ACCT-SWITCH-NO)는 선택할 버튼이 없어 시험할 수 없으므로 INFO(NOT_RUN)로 두었다. 원인(제품의 Origin 검사인지 하네스 경로인지)은 여전히 미확정(UNKNOWN)이다.
 - B-PQ-2: 같은 결과(Q 재연결 뒤 P가 `login_denied` JSON 화면에서 멈춤, ClientEpoch 5 -> 6). B-D1, B-D2, B-F5(재사용 400), B-F5b(401), B-F7, B-OWNER B·C·D·E PASS는 9차와 같다.
+
+## 11차 최종 로컬 E2E 결과 (run18, 2026-12-17) — 이번 Goal의 최종 로컬 결과
+
+Delta 검수(82019c7 NOT_READY, MAJOR 1건) 반영. 하네스 HEAD(실행 시점) `0998091252c12af01382099191167ce61a7fb4ce`. 조합(인증 API 998210e + 914c76c 통합 9df0b2d, OAuth ea1290c, FE ffa8889)과 방식(`down.sh` -> `up.sh` lambda 모드(우회 없음) -> browser-full-e2e 1회 -> `down.sh`)은 10차와 같다. auth-e2e는 바뀐 것이 없어 다시 돌리지 않았다(9차 PASS 23).
+
+### 정정
+- 9차와 10차의 "PASS 45, FAIL 0"은 **거짓 성공 표기**였다. B-ACCT-SWITCH가 "로그인을 다시 요구하면 PASS"로 집계되어, 세션 종료 화면의 403 `origin_not_allowed` 막다른 화면과 Y로 코드가 발급되지 않은 실제 연결 실패를 가렸다. OAuth 검수자는 이를 제품 결함 MAJOR로 판정했다(oidc-provider가 form_post로 자동 POST하는데 lambda-entry가 Origin을 이유로 403을 냄).
+- 판정을 둘로 나눴다. `B-ACCT-SWITCH-SAFE`: 이전 계정 X로 코드·토큰이 발급되지 않으면 PASS. `B-ACCT-SWITCH-COMPLETE`: Y로 코드가 발급되고 교환한 토큰의 accountId가 Y의 sub와 같을 때만 PASS이고 그 외에는 FAIL이다. 결함이 고쳐지기 전에는 INFO·BLOCKED로 낮추지 않는다.
+- `genChanged`(E-1의 세대 전환 조건)는 ClientEpoch와 consentVersion이 **둘 다** 바뀌었을 때만 참이 되게 했다. 이번 실행에서 둘 다 바뀌었다(Epoch 3 -> 4, consentVersion `B24bp1jA` -> `BFLE0hcQ`), E-1은 PASS다.
+
+### 결과: browser-full-e2e PASS 45, FAIL 1, BLOCKED 0, INFO 11
+FAIL 1건
+| 항목 | 기대 | 실제 | 구분 |
+|---|---|---|---|
+| B-ACCT-SWITCH-COMPLETE | Y로 코드 발급, 토큰 교환 200, 토큰 accountId가 Y의 sub | 코드 없음, 교환 없음. 종착 요청 `POST oauth/session/end/confirm 403`, 화면 JSON `{"error":"origin_not_allowed","error_description":"허용되지 않은 Origin이어서 거부합니다."}`, 버튼 없음(막다른 화면). 동의 화면 표시 계정은 확인하지 못함 | **제품 결함 MAJOR**(OAuth 검수 판정: lambda-entry Origin 403). 하네스 결함 아님(요청은 브라우저가 보낸 form_post 이동이며 하네스는 누를 버튼이 없었다) |
+
+- B-ACCT-SWITCH-SAFE PASS: 이전 계정 X로 코드·토큰이 발급되지 않았다(코드 없음).
+- B-ACCT-SWITCH-NO INFO(NOT_RUN): 선택할 버튼이 없는 화면이라 시험할 수 없다.
+- 나머지는 10차와 같다: B-D1, B-D2, B-FE-LOGIN·REFRESH·LOGOUT·LOGOUT-FAMILY(쿠키 `__Secure-devai_refresh` 1개), B-OWNER B·C·D·E와 E-1(소비 대조 1/1, 세대 전환 둘 다), B-F5, B-F5b, B-F7, B-F1a~f, B-LOCK-1~4 PASS. INFO 11건은 B-N5b-1i, B-N5b-1ii, B-F3b, B-LOCK-5, B-OWNER-E-DIAG-1, -2, -6, -7, B-PQ-1, B-PQ-2와 B-ACCT-SWITCH-NO다.
