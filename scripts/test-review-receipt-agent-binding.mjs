@@ -3,7 +3,7 @@
 // 임시 디렉터리만 쓴다. 실제 ~/.claude·GitHub 에는 접근하지 않는다(CLAUDE_CONFIG_DIR 을 임시 루트로 고정).
 // 한계: 이 테스트는 같은 권한의 로컬 파일로 만든 결합을 통과시킨다(서명이 없어 위조 방지가 아니다).
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as RR from "./lib/review-receipt.mjs";
@@ -181,6 +181,52 @@ t("가드는 부모 세션을 다시 읽지 않는다(bind 전용): 결합 뒤 �
   writeFileSync(parentOf(rec), "not-json\n");
   const r = verify();
   assert.equal(r.ok, true, r.message);
+});
+
+// RPL-401 MAJOR-1 회귀: 실측 189MB 규모의 부모 세션 transcript 도 bind 가 성공해야 한다.
+// 수정 전에는 32MB 상한 때문에 "부모 세션 transcript 가 없습니다"로 거부되었다(FAIL). 수정 뒤 PASS.
+t("RPL-401 MAJOR-1: 32MB 를 넘는 부모 세션 transcript 도 bind 가 성공한다(수정 전 FAIL·수정 후 PASS)", () => {
+  clear();
+  const rec = good();
+  RR.writeReviewReceipt(rec, { root: ROOT });
+  const agentId = writeAgentTranscripts(rec, { root: ROOT });
+  const [hit] = findSubagentFiles(PROJECTS, agentId);
+  const parentFile = join(PROJECTS, `${hit.projectDir}.jsonl`);
+  const filler = `${JSON.stringify({ sessionId: hit.session, type: "user", message: { role: "user", content: "x".repeat(1024 * 1024) } })}\n`;
+  writeFileSync(parentFile, readFileSync(parentFile, "utf8") + filler.repeat(40));
+  assert.ok(statSync(parentFile).size > 32 * 1024 * 1024, "픽스처 부모 transcript 가 32MB 를 넘어야 한다");
+  bindClaudeReviewer({ root: ROOT, projectsRoot: PROJECTS, repo: REPO, pr: PR, sha: SHA, nonce: rec.reviewer_id, agentId, receipt: rec });
+  assert.equal(verify().ok, true);
+});
+
+t("RPL-401 MAJOR-1: 부모 상한은 주입할 수 있고, 넘으면 fail-closed 로 bind 를 거부한다", () => {
+  clear();
+  const rec = good();
+  RR.writeReviewReceipt(rec, { root: ROOT });
+  const agentId = writeAgentTranscripts(rec, { root: ROOT });
+  assert.throws(() => bindClaudeReviewer({
+    root: ROOT, projectsRoot: PROJECTS, repo: REPO, pr: PR, sha: SHA, nonce: rec.reviewer_id, agentId, receipt: rec, parentMaxBytes: 10,
+  }), /상한을 넘었습니다|없거나/);
+  assert.equal(existsSync(join(bindingRoot(ROOT), "nonces", `${nonceDigest(rec.reviewer_id)}.json`)), false);
+});
+
+// RPL-401 MINOR-2: nonce 형식은 CLI 발급 형식(16자리 hex)으로 고정한다.
+t("RPL-401 MINOR-2: nonce 뒤 부분은 16자리 hex 만 인정한다", () => {
+  assert.notEqual(parseReviewerNonce("rv-12-bbbbbbbbbbbb-r2-0123456789abcdef"), null);
+  assert.equal(parseReviewerNonce("rv-12-bbbbbbbbbbbb-r2-abcdef12"), null, "8자리는 거부");
+  assert.equal(parseReviewerNonce("rv-12-bbbbbbbbbbbb-r2-0123456789ABCDEF"), null, "대문자는 거부");
+});
+
+// RPL-401 MINOR-3: grep 같은 다른 명령에 record 문자열만 들어간 경우는 record 로 세지 않는다.
+t("RPL-401 MINOR-3: grep 명령에 record 문자열만 있으면 record 호출 0회로 거부한다", () => {
+  clear();
+  writeBoundReceipt(good(), { root: ROOT });
+  const rec = ledgerNonce();
+  const text = readFileSync(transcriptOf(rec), "utf8").replace("node scripts/review-receipt.mjs record", "grep -c review-receipt.mjs record");
+  writeFileSync(transcriptOf(rec), text);
+  const r = verify();
+  assert.equal(r.ok, false);
+  assert.match(r.message, /record 호출이 0회/);
 });
 
 t("영수증 digest 는 JSON 내용에 따라 달라진다(결합 기록의 비교 기준)", () => {
