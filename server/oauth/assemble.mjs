@@ -15,14 +15,16 @@
 import { createOAuthService } from "./handler.mjs";
 import { createOAuthLambdaHandler } from "./lambda-entry.mjs";
 import { CONSENT_REUSE_WINDOW_SECONDS, clientEpochKey, consentKey, createConsentStore, createFamilyCompletion, createGrantBacklink, createGrantSeal, grantIdsOf, isValidConsent } from "./consent-store.mjs";
-import { createDynamoAdapterFactory, createDynamoReadStore, issuanceKey, issuanceSnapshotScope, pkFor } from "./dynamo-adapter.mjs";
+import { createDynamoAdapterFactory, createDynamoReadStore, issuanceKey, issuanceSnapshotScope, pkFor, StorageUnavailableError } from "./dynamo-adapter.mjs";
 import { CHATGPT_CALLBACK_URI, CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider-config.mjs";
 import { judgeAccount } from "./account-policy.mjs";
 import { createDisconnectService, createFamilyRevoke } from "./disconnect.mjs";
 import { createDisconnectConsume, createDisconnectStart } from "./disconnect-flow.mjs";
 import { createBacklinkEnumerator } from "./backlink-proof.mjs";
-import { createLoginInteractionHandler } from "./identity-bridge.mjs";
+import { createLoginBridgeConsumer, createLoginInteractionHandler, LOGIN_CALLBACK_PATH, LOGIN_NONCE_PARAM } from "./identity-bridge.mjs";
 import { createConsentHandler } from "./consent-flow.mjs";
+import { createHandoffStep2 } from "./handoff-step2.mjs";
+import { createLoginStart, identityLoginTarget, LOGIN_INTERACTION_PREFIX } from "./login-start.mjs";
 
 // 선택 설정(없어도 조립은 된다). 없으면 동의 경로가 꺼져 승인을 받을 수 없다(fail-closed).
 // 연결 해제 기능 스위치. "true"일 때만 /disconnect/start·/disconnect/consume을 연다. 기본은 꺼짐(P1–P4 활성화 차단).
@@ -31,11 +33,16 @@ export const OAUTH_DISCONNECT_ENV_NAME = "OAUTH_DISCONNECT_ENABLED";
 // 해제 전용 선택 설정. 연결 해제 시작은 이 값이 없으면 503이다(fail-closed).
 //   OAUTH_DISCONNECT_RETURN_URL: FE 복귀 주소(https, query·fragment 없음). 303 Location의 기반이다. 요청값은 쓰지 않는다.
 //   OAUTH_ORIGIN: OAuth 호스트 origin(https://host, 경로 없음). POST /disconnect/consume은 Origin이 이 값과 같을 때만 허용한다.
+// 로그인 설정(RPL-447 G3). 셋 다 있어야 로그인 시작·콜백이 열린다. 하나라도 없으면 해당 단계는 503이다(fail-closed).
+//   OAUTH_CONSENT_PATH: 상호작용 주소 기준(배포 필수). OAUTH_IDENTITY_LOGIN_URL: Identity 로그인 주소(https, query 없음).
+//   OAUTH_HANDOFF_TABLE: Identity 핸드오프 테이블 이름(Core가 쓰고 OAuth가 1회 소비한다).
 export const OAUTH_OPTIONAL_ENV_NAMES = Object.freeze({
   consentPath: "OAUTH_CONSENT_PATH",
   reconsentUrl: "OAUTH_RECONSENT_URL",
   disconnectReturnUrl: "OAUTH_DISCONNECT_RETURN_URL",
   origin: "OAUTH_ORIGIN",
+  identityLoginUrl: "OAUTH_IDENTITY_LOGIN_URL",
+  handoffTable: "OAUTH_HANDOFF_TABLE",
 });
 
 const plainHttpsUrl = (raw) => {
@@ -108,7 +115,41 @@ export function readOAuthEnv(env) {
   const origin = originRaw === null ? null : httpsOrigin(originRaw);
   // OAUTH_ORIGIN이 주어졌는데 형식이 틀리면 설정 오류다. 호출자는 모든 요청을 403으로 닫는다.
   const originInvalid = originRaw !== null && origin === null;
-  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, consentPath, reconsentUrl, disconnectReturnUrl, origin, originInvalid };
+  // 로그인 주소가 형식이 틀리면 로그인 시작을 열지 않는다(null → 로그인 단계 503).
+  const identityLoginRaw = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.identityLoginUrl);
+  let identityLoginUrl = null;
+  if (identityLoginRaw !== null) {
+    try { identityLoginUrl = identityLoginTarget(identityLoginRaw); } catch { identityLoginUrl = null; }
+  }
+  const handoffTable = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.handoffTable);
+  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, consentPath, reconsentUrl, disconnectReturnUrl, origin, originInvalid, identityLoginUrl, handoffTable };
+}
+
+/**
+ * 로그인 의존성(핸드오프 소비·interaction 읽기·2단계)을 env로 만든다(RPL-447 G1). 필수 설정이 없으면 빈 객체다(콜백은 503).
+ * defaultLoadDeps(lambda-handler.mjs)가 운영 클라이언트로 부르고, 시험도 같은 함수로 조립한다.
+ * @returns {object} loginBridge·loginCallbackPath·loginNonceParam·loginLoadInteraction·loginStep2 (없으면 {})
+ */
+export function loginDepsFromEnv(env, { client, commands, now = () => Math.floor(Date.now() / 1000) }) {
+  const tokenTable = nonEmpty(env ?? {}, OAUTH_ENV_NAMES.tokenTable);
+  const consentTable = nonEmpty(env ?? {}, OAUTH_ENV_NAMES.consentTable);
+  const statusTable = nonEmpty(env ?? {}, OAUTH_ENV_NAMES.accountStatusTable);
+  const handoffTable = nonEmpty(env ?? {}, OAUTH_OPTIONAL_ENV_NAMES.handoffTable);
+  if (!client || !commands || tokenTable === null || consentTable === null || statusTable === null || handoffTable === null) return {};
+  const readStore = createDynamoReadStore({ client, commands, tableName: tokenTable, accountStatusTable: statusTable });
+  return {
+    loginBridge: createLoginBridgeConsumer({ client, commands, tableName: handoffTable, now, accountStatusOf: (id) => readStore.getAccountStatus(id) }),
+    loginCallbackPath: LOGIN_CALLBACK_PATH,
+    loginNonceParam: LOGIN_NONCE_PARAM,
+    loginLoadInteraction: async (uid) => {
+      try {
+        return (await client.send(new commands.GetCommand({ TableName: tokenTable, Key: { pk: `${LOGIN_INTERACTION_PREFIX}${uid}` }, ConsistentRead: true })))?.Item;
+      } catch (err) {
+        throw new StorageUnavailableError(err);
+      }
+    },
+    loginStep2: createHandoffStep2({ client, commands, stateTable: tokenTable, consentTable, interactionKey: (uid) => `${LOGIN_INTERACTION_PREFIX}${uid}` }),
+  };
 }
 
 function unavailableHandler() {
@@ -265,9 +306,13 @@ export async function assembleOAuthLambda(env, deps) {
       })
       : undefined;
     // 동의 경로: 설정(OAUTH_CONSENT_PATH)이 있을 때만 만든다. 없으면 동의 화면과 승인 POST는 모두 거부된다.
+    // 로그인 시작(G3): 상호작용 주소, Identity 로그인 주소, 핸드오프 테이블이 모두 있어야 연다. 하나라도 없으면 로그인 프롬프트는 503이다.
+    const loginStart = cfg.consentPath && cfg.identityLoginUrl && cfg.handoffTable
+      ? createLoginStart({ client, commands, tableName: cfg.tokenTable, identityLoginUrl: cfg.identityLoginUrl, now })
+      : undefined;
     const consentHandler = cfg.consentPath
       ? createConsentHandler({
-        provider: service.provider, base: cfg.consentPath, consentStore, accountStatusOf: (id) => readStore.getAccountStatus(id), now, reconsentUrl: cfg.reconsentUrl,
+        provider: service.provider, base: cfg.consentPath, consentStore, accountStatusOf: (id) => readStore.getAccountStatus(id), now, reconsentUrl: cfg.reconsentUrl, loginStart,
       })
       : undefined;
     const interactionHandler = deps.interactionHandler ?? (async (ctx) => {
@@ -279,6 +324,7 @@ export async function assembleOAuthLambda(env, deps) {
       service, issuer: cfg.issuer, resourceId: cfg.resourceId, interactionHandler, disconnectStart, disconnectConsume, disconnectOrigin: cfg.origin ?? undefined,
       disconnectReturnUrl: cfg.disconnectReturnUrl ?? undefined,
       interactionPrefix: cfg.consentPath ?? "/interaction",
+      loginCallbackPath: deps.loginCallbackPath,
     });
     // O472-R15-M01: 요청마다 스냅샷 Map을 새로 만든다. 재사용 판정(hasReusableConsent)과 고정 지점이 채우고, 발급 쓰기가 읽는다.
     const scopedHandler = (event, context) => issuanceSnapshotScope.run(new Map(), () => handler(event, context));
