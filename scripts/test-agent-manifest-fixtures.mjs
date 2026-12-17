@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // FX-AGM: deterministic synthetic fixtures. NOT real runtime/subagent E2E.
 import assert from "node:assert/strict";
-import { validateAgentManifest, preflightDispatch, verifyDispatchEvidence } from "./lib/agent-manifest-guard.mjs";
+import { validateAgentManifest, preflightDispatch, verifyDispatchEvidence, compareEffective } from "./lib/agent-manifest-guard.mjs";
 
 const BASE = "a".repeat(40);
 const HEAD = "b".repeat(40);
@@ -104,4 +104,45 @@ runFrom("FX-AGM-057-writer-primary-jira-required",writer,m=>{delete m.target.pri
 runFrom("FX-AGM-058-writer-target-contract-valid",writer,null,preflight,"READY_TO_DISPATCH");
 run("FX-AGM-059-reasoning-xhigh-not-aliased",m=>{m.requested.reasoning="xhigh"},syntax,"F4_PROMPT_INVALID");
 run("FX-AGM-060-reasoning-ultra-not-aliased",m=>{m.requested.reasoning="ultra"},syntax,"F4_PROMPT_INVALID");
+// RPL-482: research dispatch gate (synthetic policy; provider = runtime id, no real model names).
+const RP = "synthetic-runtime";
+const rtuple = (model, effort, mode = "standard") => ({ provider: RP, model, effort, mode });
+const effortsOn = { low: true, medium: true, high: true, xhigh: false, max: false };
+const modelRow = (id, family) => ({ provider: RP, family, version: "1", id, enabled: true, efforts: effortsOn, modes: { standard: true, fast: false } });
+const researchPolicy = (extraRoles = {}, overrides = {}) => ({
+  schema_version: 1, policy_version: "rpl-482-fixture", previous_version: null,
+  status: "ACTIVE", approved_by: "owner-fixture", approved_at: "2026-12-17T00:00:00Z",
+  models: [modelRow("example-opus", "fixture-opus"), modelRow("example-sonnet", "fixture-sonnet")],
+  roles: { research: { allowed: [rtuple("example-opus", "low")], default: [] }, ...extraRoles },
+  cost_limits: {}, substitutions: [], evaluation_ref: "eval-ref-rpl-482", ...overrides,
+});
+const researchRuntime = () => ({ [RP]: { models: ["example-opus", "example-sonnet"], efforts: ["low", "medium", "high"], modes: ["standard"] } });
+const researchManifest = (model, reasoning, role = "research") => ({
+  agent_id: role + "-482", role, task: "Read-only fixture research", permissions: "read-only",
+  requested: { model, reasoning, fast: false }, runtime: { id: RP },
+  authorization: { status: "approved", scope: "read-only research fixture", evidence_ref: "owner-scope-482" },
+});
+function policyCase(id, manifest, options, expectedStatus, expectedCode) {
+  const actual = preflightDispatch(manifest, capability(), options);
+  assert.equal(actual.status, expectedStatus, id + ": " + JSON.stringify(actual));
+  assert.equal(actual.code, expectedCode, id + ": " + JSON.stringify(actual));
+  console.log("PASS " + id + ": " + actual.status + "/" + actual.code);
+  count++;
+}
+const withRuntime = policy => ({ modelPolicy: policy, runtimeModelCapabilities: researchRuntime() });
+policyCase("FX-AGM-070-research-allowed-ready", researchManifest("example-opus", "low"), withRuntime(researchPolicy()), "READY", "READY_TO_DISPATCH");
+policyCase("FX-AGM-071-research-no-policy-blocked", researchManifest("example-opus", "low"), { runtimeModelCapabilities: researchRuntime() }, "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-072-research-no-roles-research-blocked", researchManifest("example-opus", "low"), withRuntime(researchPolicy({}, { roles: { writer: { allowed: [rtuple("example-opus", "low")], default: [] } } })), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-073-research-sonnet-high-blocked", researchManifest("example-sonnet", "high"), withRuntime(researchPolicy({ research: { allowed: [rtuple("example-opus", "low")], default: [] } })), "BLOCKED", "ROLE_NOT_ALLOWED");
+policyCase("FX-AGM-074-coordinator-still-blocked", researchManifest("example-opus", "low", "coordinator"), withRuntime(researchPolicy({ coordinator: { allowed: [rtuple("example-opus", "low")], default: [] } })), "BLOCKED", "CAPABILITY_BLOCKED");
+{
+  const requested = { model: "example-opus", effort: "low", mode: "standard" };
+  const mismatch = compareEffective({ requested, effective: { model: "example-opus", effort: "high", mode: "standard" } });
+  const unknown = compareEffective({ requested, effective: { model: "example-opus", effort: "UNKNOWN", mode: "standard" } });
+  assert.equal(mismatch.status, "MISMATCH");
+  assert.equal(unknown.status, "UNKNOWN");
+  assert.equal(unknown.label, "UNVERIFIED_CONFIG");
+  console.log("PASS FX-AGM-075-effective-mismatch-and-unknown: MISMATCH/UNKNOWN");
+  count++;
+}
 console.log("FX-AGM: "+count+"/"+count+" synthetic fixtures passed");

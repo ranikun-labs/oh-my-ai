@@ -1,8 +1,8 @@
 ---
 name: research-analyst
 description: Read-only deep technical research, comparison and adoption analysis with evidence and concrete recommendations. Not a publication or independent review agent.
-model: sonnet
-effort: medium
+model: opus
+effort: low
 tools: Read, Grep, Glob, WebSearch, WebFetch
 disallowedTools: Agent, Bash, Write, Edit, NotebookEdit
 ---

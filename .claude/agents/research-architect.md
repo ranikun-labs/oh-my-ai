@@ -1,8 +1,8 @@
 ---
 name: research-architect
 description: Read-only complex architecture and high-impact technical decision analysis. Evaluates contracts, risks and trade-offs; never an independent Reviewer.
-model: sonnet
-effort: high
+model: opus
+effort: medium
 tools: Read, Grep, Glob, WebSearch, WebFetch
 disallowedTools: Agent, Bash, Write, Edit, NotebookEdit
 ---
