@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Masker, STEPS, buildPlan, finalize, main, runE2E, validateConfig } from "../deploy/scripts/open-beta-e2e.mjs";
+import { isSafePath, Masker, STEPS, buildPlan, finalize, main, runE2E, validateConfig } from "../deploy/scripts/open-beta-e2e.mjs";
 
 const SCRIPT = fileURLToPath(new URL("../deploy/scripts/open-beta-e2e.mjs", import.meta.url));
 const PASSWORD = "pw-FAKE-0123456789";
@@ -20,6 +20,7 @@ const RAW = {
   accessTokenPath: "data.accessToken",
   errorCodeField: "error",
   refreshCookieName: "rt_cookie",
+  alpha: { mcpUrl: "https://mcp.example.test/mcp" },
   requests: {
     signup: { method: "POST", path: "/t/signup", okStatus: [202], body: { email: "${email}", password: "${password}" } },
     verify: { method: "POST", path: "/t/verify", okStatus: [200], body: { email: "${email}", code: "${code}" } },
@@ -68,10 +69,11 @@ function mockServer(opts = {}) {
   return { fetch, st };
 }
 
+const SMOKE_PASS = async () => [{ step: "x", status: "PASS" }];
 const cfgOf = (raw = RAW) => validateConfig(raw);
 async function execute(srv, { code = CODE, attest = true, manual = NON_AUTO_MANUAL_S4, raw = RAW } = {}) {
   const masker = new Masker();
-  const r = await runE2E(cfgOf(raw), { fetch: srv.fetch, masker, secrets: { email: EMAIL, password: PASSWORD }, getHumanInput: async () => code ?? undefined, attest: { sesRealPath: attest }, manual });
+  const r = await runE2E(cfgOf(raw), { fetch: srv.fetch, masker, secrets: { email: EMAIL, password: PASSWORD }, runSmoke: SMOKE_PASS, getHumanInput: async () => code ?? undefined, attest: { sesRealPath: attest }, manual });
   return { r, masker, text: masker.scrub(JSON.stringify(r)) };
 }
 const byId = (r) => Object.fromEntries(r.steps.map((s) => [s.id, s]));
@@ -143,7 +145,7 @@ describe("실행과 집계", () => {
     assert.deepEqual(s.S9a.evidence.unknownCases, [2, 3, 4]);
     assert.equal(r.verdict, "HOLD");
     assert.match(r.verdictReason, /loopback/);
-    assert.equal(s.S0.status, "NOT_RUN"); // alpha 설정 없음
+    assert.equal(s.S0.status, "PASS");
   });
   test("토큰·쿠키·코드·비밀번호·이메일이 출력에 없다", async () => {
     const { text } = await execute(mockServer());
@@ -160,7 +162,7 @@ describe("실행과 집계", () => {
       writeFileSync(c, JSON.stringify(RAW));
       writeFileSync(i, JSON.stringify({ email: EMAIL, password: PASSWORD, code: CODE, sesRealPathConfirmed: true, manual: NON_AUTO_MANUAL_S4 }));
       const out = []; const srv = mockServer();
-      const code = await main(["--config", c, "--execute", "--inputs", i], {}, { out: (s) => out.push(s), err: () => {} }, srv.fetch);
+      const code = await main(["--config", c, "--execute", "--inputs", i], {}, { out: (s) => out.push(s), err: () => {} }, srv.fetch, { runSmoke: SMOKE_PASS });
       const text = out.join("\n");
       assert.equal(code, 1); // loopback → HOLD
       for (const secret of ["AT-SECRET", "RT-SECRET", PASSWORD, CODE, EMAIL]) assert.ok(!text.includes(secret), secret);
@@ -211,14 +213,94 @@ describe("실행과 집계", () => {
     assert.equal(srv.st.calls.length, 0);
     assert.equal(r.verdict, "HOLD");
   });
-  test("S0 단독 성공(smoke만)은 로그인·E2E 성공으로 집계되지 않는다", async () => {
-    const raw = { ...RAW, alpha: { mcpUrl: "https://mcp.example.test/mcp" } };
+  test("S0이 PASS가 아니면(NOT_RUN: alpha 설정 없음) S1부터 호출 없이 BLOCKED", async () => {
+    const raw = structuredClone(RAW); delete raw.alpha;
     const srv = mockServer();
-    const fetch = async (url, init) => new URL(url).host === "mcp.example.test" ? new Response(null, { status: 404 }) : srv.fetch(url, init);
-    const r = await runE2E(cfgOf(raw), { fetch, masker: new Masker(), secrets: { email: EMAIL, password: PASSWORD }, getHumanInput: async () => undefined, attest: {}, manual: {} });
-    assert.equal(byId(r).S4.status, "NOT_RUN");
-    assert.equal(byId(r).S1.status === "PASS" || byId(r).S1.status === "NOT_RUN", true);
+    const r = await runE2E(cfgOf(raw), { fetch: srv.fetch, masker: new Masker(), secrets: { email: EMAIL, password: PASSWORD }, getHumanInput: async () => CODE, attest: { sesRealPath: true }, manual: {} });
+    assert.equal(byId(r).S0.status, "NOT_RUN");
+    for (const id of ["S1", "S2", "S3", "S4", "S9"]) { assert.equal(byId(r)[id].status, "NOT_RUN", id); assert.match(byId(r)[id].reason, /BLOCKED: S0 PASS 아님/); }
+    assert.equal(srv.st.calls.length, 0);
     assert.equal(r.verdict, "HOLD");
+  });
+  test("smoke가 일부 NOT_RUN만 있어도 S0은 PASS가 아니라 S1을 시작하지 않는다", async () => {
+    const srv = mockServer();
+    const r = await runE2E(cfgOf(), { fetch: srv.fetch, runSmoke: async () => [{ status: "PASS" }, { status: "NOT_RUN" }], masker: new Masker(), secrets: { email: EMAIL, password: PASSWORD }, getHumanInput: async () => CODE, attest: { sesRealPath: true }, manual: {} });
+    assert.equal(byId(r).S1.status, "NOT_RUN");
+    assert.equal(srv.st.calls.length, 0);
+  });
+});
+
+describe("경로 경계 (F1-1)", () => {
+  test("백슬래시·%2f·%5c·이중 슬래시·공백 경로는 설정 검사에서 거부된다", () => {
+    for (const bad of ["/\\evil.example/s", "/a%2fb", "/a%5Cb", "//evil.example/s", "/a b", "/a\nb"]) {
+      assert.equal(isSafePath(bad), false, bad);
+      const raw = structuredClone(RAW); raw.requests.login.path = bad;
+      assert.ok(validateConfig(raw).missing.includes("requests.login"), bad);
+    }
+    assert.equal(isSafePath("/t/login"), true);
+  });
+  test("검사를 통과한 경로가 설정 Origin 밖으로 해석되면 호출 전에 막는다", async () => {
+    // validateConfig를 우회해 직접 만든 설정으로 2차 방어를 확인한다.
+    const cfg = cfgOf(); cfg.config.requests.signup.path = "/\\evil.example/s";
+    const srv = mockServer();
+    const r = await runE2E(cfg, { fetch: srv.fetch, runSmoke: SMOKE_PASS, masker: new Masker(), secrets: { email: EMAIL, password: PASSWORD }, getHumanInput: async () => undefined, attest: {}, manual: {} });
+    assert.equal(srv.st.calls.length, 0);
+    assert.equal(byId(r).S1.status, "FAIL");
+  });
+});
+
+describe("manual 서약 집계 (F1-2)", () => {
+  const nonAuto = STEPS.map((s) => s[0]).filter((id) => !["S0", "S1", "S2", "S3", "S4", "S7-W", "S8-W", "S9a", "S9"].includes(id));
+  test("manual PASS가 있으면 counts를 나누고 verdictReason에 서약 건수를 적는다", () => {
+    const res = Object.fromEntries(STEPS.map(([id]) => [id, { status: "PASS" }]));
+    res.S6 = { status: "PASS", source: "manual" }; res.S5 = { status: "PASS", source: "manual" };
+    const f = finalize(res, { cfg: { loopback: false } });
+    assert.equal(f.verdict, "PASS");
+    assert.equal(f.counts.PASS_manual, 2);
+    assert.equal(f.counts.PASS_auto, STEPS.length - 2);
+    assert.match(f.verdictReason, new RegExp(`자동 ${STEPS.length - 2}건 \\+ 운영자 서약 2건`));
+  });
+  test("manual이 없으면 verdictReason에 서약 문구가 없다", () => {
+    const res = Object.fromEntries(STEPS.map(([id]) => [id, { status: "PASS" }]));
+    assert.doesNotMatch(finalize(res, { cfg: { loopback: false } }).verdictReason, /서약/);
+  });
+  test("note가 없는 manual.S4는 S4를 PASS로 만들지 않는다", async () => {
+    const { r } = await execute(mockServer(), { manual: { S4: { status: "PASS" } } });
+    assert.equal(byId(r).S4.status, "NOT_RUN");
+  });
+  test("note가 없는 manual 단계는 NOT_RUN이다", async () => {
+    const { r } = await execute(mockServer(), { manual: { ...NON_AUTO_MANUAL_S4, S5: { status: "PASS" } } });
+    assert.equal(byId(r).S5.status, "NOT_RUN");
+  });
+  test("manual FAIL 뒤의 manual 단계는 BLOCKED이고, 뒤의 manual PASS는 반영되지 않는다", async () => {
+    const manual = { ...NON_AUTO_MANUAL_S4, S5: { status: "FAIL", note: "동의 화면 오류(시험용)" }, S6: { status: "PASS", note: "x" }, S12: { status: "PASS", note: "x" } };
+    const { r } = await execute(mockServer(), { manual });
+    assert.equal(byId(r).S5.status, "FAIL");
+    assert.equal(byId(r).S6.status, "NOT_RUN"); assert.match(byId(r).S6.reason, /BLOCKED: S5 FAIL/);
+    assert.equal(byId(r).S12.status, "NOT_RUN");
+    assert.equal(r.verdict, "HOLD");
+    void nonAuto;
+  });
+  test("실행 결과의 counts는 PASS_auto·PASS_manual을 따로 가진다", async () => {
+    const { r } = await execute(mockServer(), { manual: { ...NON_AUTO_MANUAL_S4, S5: { status: "PASS", note: "시험용" } } });
+    assert.ok(r.counts.PASS_manual >= 2); assert.ok(r.counts.PASS_auto >= 5);
+    assert.equal(r.counts.PASS, undefined);
+  });
+});
+
+describe("오류 처리 (F1-5)", () => {
+  test("fetch가 예외를 던져도 stack·비밀 없이 종료 코드 1로 끝난다", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "obe-"));
+    try {
+      const c = path.join(dir, "c.json"); const i = path.join(dir, "i.json");
+      writeFileSync(c, JSON.stringify(RAW)); writeFileSync(i, JSON.stringify({ email: EMAIL, password: PASSWORD, manual: { S4: null, S5: 5 } }));
+      const errs = []; const outs = [];
+      // runSmoke는 주입 불가한 경로이므로 manual의 비정상 값으로 예외를 유도한다
+      const code = await main(["--config", c, "--execute", "--inputs", i], {}, { out: (x) => outs.push(x), err: (x) => errs.push(x) }, async () => { throw new TypeError("boom"); }, { runSmoke: SMOKE_PASS });
+      assert.equal(code, 1);
+      assert.ok(!errs.join("\n").includes("at "));
+      assert.ok(!errs.join("\n").includes(PASSWORD));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
 

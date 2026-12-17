@@ -18,6 +18,7 @@
 
 import { readFileSync, realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { Writable } from "node:stream";
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { runAlphaSmoke } from "../alpha-smoke.mjs";
@@ -77,6 +78,18 @@ const NOT_AUTOMATED_REASON = {
 
 function isLoopbackHost(h) { return h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1"; }
 
+/** 경로는 "/"로 시작하는 단일 호스트 상대 경로만 허용한다. 백슬래시·인코딩된 슬래시(%2f·%5c)·"//"·제어문자는 거부한다. */
+export function isSafePath(p) {
+  return p.startsWith("/") && !p.includes("//") && !p.includes("\\") && !/%2f|%5c/i.test(p) && !/[\u0000-\u001f\u007f\s]/.test(p);
+}
+
+/** 설정한 Origin 밖으로 나가는 URL이면 던진다. */
+function resolveUrl(path, origin) {
+  const u = new URL(path, origin);
+  if (u.origin !== origin) throw new Error("요청 경로가 설정한 Origin 밖을 가리킨다");
+  return u;
+}
+
 function parseOrigin(raw, name) {
   let u;
   try { u = new URL(raw); } catch { throw new Error(`${name}이 올바른 URL이 아니다`); }
@@ -103,7 +116,7 @@ export function validateConfig(cfg) {
   else missing.push("feOrigin");
   for (const name of ["signup", "verify", "login", "refresh", "logout"]) {
     const r = cfg.requests?.[name];
-    if (r && typeof r.path === "string" && r.path.startsWith("/") && !r.path.includes("//") && typeof r.method === "string") {
+    if (r && typeof r.path === "string" && isSafePath(r.path) && typeof r.method === "string") {
       out.requests[name] = {
         method: r.method.toUpperCase(), path: r.path, body: r.body ?? null,
         okStatus: Array.isArray(r.okStatus) && r.okStatus.length ? r.okStatus : null,
@@ -166,7 +179,7 @@ async function call(ctx, reqName, { headers = {}, vars = {}, cookie, bearer, ori
   if (bearer) { ctx.masker.add(bearer); h.authorization = `Bearer ${bearer}`; }
   let res;
   try {
-    res = await ctx.fetch(new URL(r.path, ctx.cfg.identity), {
+    res = await ctx.fetch(resolveUrl(r.path, ctx.cfg.identity), {
       method: r.method, headers: h, redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS),
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
@@ -232,17 +245,20 @@ export async function runE2E(cfgResult, deps) {
   const loginForLogout = { cookie: null, access: null };
 
   const record = (id, r) => { results[id] = r; if (r.status === "FAIL" && !blocker) blocker = id; };
-  const guard = (id) => { if (blocker) { results[id] = notRun(`BLOCKED: ${blocker} FAIL`); return true; } return false; };
+  const blockedMsg = () => (blocker === "S0" && results.S0.status !== "FAIL" ? "BLOCKED: S0 PASS 아님" : `BLOCKED: ${blocker} FAIL`);
+  const guard = (id) => { if (blocker) { results[id] = notRun(blockedMsg()); return true; } return false; };
 
   // S0
   if (ctx.cfg.alpha) {
     try {
-      const rs = await runAlphaSmoke({ ALPHA_MCP_URL: ctx.cfg.alpha.mcpUrl, ALPHA_OAUTH_URL: ctx.cfg.alpha.oauthUrl, ALPHA_EXPECT_FLAG: ctx.cfg.alpha.expectFlag }, ctx.fetch);
+      const rs = await (deps.runSmoke ?? runAlphaSmoke)({ ALPHA_MCP_URL: ctx.cfg.alpha.mcpUrl, ALPHA_OAUTH_URL: ctx.cfg.alpha.oauthUrl, ALPHA_EXPECT_FLAG: ctx.cfg.alpha.expectFlag }, ctx.fetch);
       const n = (s) => rs.filter((x) => x.status === s).length;
       const evd = { pass: n("PASS"), fail: n("FAIL"), notRun: n("NOT_RUN") };
       record("S0", n("FAIL") > 0 ? fail("smoke 항목 FAIL", evd) : n("PASS") === 0 ? notRun("smoke PASS 항목 0건") : n("NOT_RUN") > 0 ? notRun("smoke 일부 NOT_RUN(OAuth 주소 누락 등)") : pass(evd));
     } catch { record("S0", fail("smoke 설정 오류", {})); }
   } else record("S0", notRun("alpha 설정 없음"));
+  // S0이 PASS가 아니면(FAIL이든 NOT_RUN이든) 시작 조건 미충족이다. S1 이후는 호출하지 않는다.
+  if (results.S0.status !== "PASS" && !blocker) blocker = "S0";
 
   // S1 가입
   if (!guard("S1")) {
@@ -281,14 +297,17 @@ export async function runE2E(cfgResult, deps) {
     const good = ok(ctx, "login", r) && r.hasAccess && rc && miss.length === 0;
     record("S4", good ? pass({ ...ev(r), refreshCookieAttrs: rc.attrs }) : fail(!rc ? "refresh 쿠키 없음" : miss.length ? `쿠키 속성 누락: ${miss.join(",")}` : !r.hasAccess ? "access 없음" : "로그인 응답이 기대 상태가 아님", ev(r)));
     // access의 저장 위치(JS 저장소)는 브라우저 점검이라 이 실행기가 판정하지 않는다 → S4는 PASS여도 manual S4-storage 입력 필요
-    if (results.S4.status === "PASS" && manual.S4?.status !== "PASS") results.S4 = notRun("HTTP 속성은 통과, access 저장 위치(브라우저 점검)는 manual 입력 없음");
+    if (results.S4.status === "PASS") {
+      if (manual.S4?.status === "PASS" && typeof manual.S4.note === "string" && manual.S4.note) results.S4 = { ...results.S4, source: "auto+manual" };
+      else results.S4 = notRun("HTTP 속성은 통과, access 저장 위치(브라우저 점검)는 manual 입력(note 필수) 없음");
+    }
   }
   const rt1 = login ? login.cookies.find((c) => c.name === ctx.cfg.fields.refreshCookieName) : null;
   const loggedIn = Boolean(rt1);
 
   // S7-W 회전
   let rt2 = null;
-  if (!loggedIn) results["S7-W"] = notRun(blocker ? `BLOCKED: ${blocker} FAIL` : "BLOCKED: 로그인 쿠키 없음");
+  if (!loggedIn) results["S7-W"] = notRun(blocker ? blockedMsg() : "BLOCKED: 로그인 쿠키 없음");
   else if (!guard("S7-W")) {
     const r = await call(ctx, "refresh", { cookie: rt1, origin: ctx.cfg.feOrigin });
     rt2 = r.cookies.find((c) => c.name === ctx.cfg.fields.refreshCookieName) ?? null;
@@ -297,7 +316,7 @@ export async function runE2E(cfgResult, deps) {
     record("S7-W", ok(ctx, "refresh", r) && r.hasAccess && rotated && noStore ? pass({ ...ev(r), cacheControl: "no-store" }) : fail(!rotated ? "RT가 회전되지 않음" : !noStore ? "Cache-Control no-store 없음" : "refresh 응답이 기대 상태가 아님", ev(r)));
   }
   // S8-W 재사용 감지
-  if (!rt2) results["S8-W"] = notRun(blocker ? `BLOCKED: ${blocker} FAIL` : "BLOCKED: S7-W 미완료");
+  if (!rt2) results["S8-W"] = notRun(blocker ? blockedMsg() : "BLOCKED: S7-W 미완료");
   else if (!guard("S8-W")) {
     const a = await call(ctx, "refresh", { cookie: rt1, origin: ctx.cfg.feOrigin });
     const b = await call(ctx, "refresh", { cookie: rt2, origin: ctx.cfg.feOrigin });
@@ -313,7 +332,7 @@ export async function runE2E(cfgResult, deps) {
       const r = await call(ctx, "login", { vars, origin: ctx.cfg.feOrigin });
       s9aCookie = r.cookies.find((c) => c.name === ctx.cfg.fields.refreshCookieName) ?? null; s9aAccess = r.access;
     }
-    if (!s9aCookie) results.S9a = notRun(blocker ? `BLOCKED: ${blocker} FAIL` : "BLOCKED: 재로그인 실패 또는 선행 미완료");
+    if (!s9aCookie) results.S9a = notRun(blocker ? blockedMsg() : "BLOCKED: 재로그인 실패 또는 선행 미완료");
     else {
       const bad = "https://other-origin.invalid";
       const a = await call(ctx, "refresh", { cookie: s9aCookie, origin: bad });
@@ -326,7 +345,7 @@ export async function runE2E(cfgResult, deps) {
     }
   }
   // S9 로그아웃 후 refresh 거부
-  if (!loginForLogout.cookie) results.S9 = notRun(blocker ? `BLOCKED: ${blocker} FAIL` : "BLOCKED: 로그인 세션 없음");
+  if (!loginForLogout.cookie) results.S9 = notRun(blocker ? blockedMsg() : "BLOCKED: 로그인 세션 없음");
   else if (!guard("S9")) {
     const lo = await call(ctx, "logout", { cookie: loginForLogout.cookie, bearer: loginForLogout.access, origin: ctx.cfg.feOrigin });
     const rf = await call(ctx, "refresh", { cookie: loginForLogout.cookie, origin: ctx.cfg.feOrigin });
@@ -336,13 +355,17 @@ export async function runE2E(cfgResult, deps) {
   }
 
   // 자동화하지 않는 단계: manual 입력(운영자 서약)만 반영한다. 서약은 source=manual로 표시한다.
+  // 순서상 앞 단계가 FAIL이면(자동이든 manual이든) 뒤 manual 입력은 반영하지 않고 BLOCKED로 둔다.
+  let earlierFail = null;
   for (const [id] of STEPS) {
-    if (results[id]) continue;
-    const m = manual[id];
-    if (m && (m.status === "PASS" || m.status === "FAIL") && typeof m.note === "string" && m.note) results[id] = { status: m.status, source: "manual", evidence: { note: m.note } };
-    else results[id] = notRun(NOT_AUTOMATED_REASON[id] ?? "실행되지 않음");
+    if (!results[id]) {
+      const m = manual[id];
+      if (earlierFail) results[id] = notRun(`BLOCKED: ${earlierFail} FAIL`);
+      else if (m && (m.status === "PASS" || m.status === "FAIL") && typeof m.note === "string" && m.note) results[id] = { status: m.status, source: "manual", evidence: { note: m.note } };
+      else results[id] = notRun(NOT_AUTOMATED_REASON[id] ?? "실행되지 않음");
+    }
+    if (results[id].status === "FAIL" && !earlierFail) earlierFail = id;
   }
-  for (const [id] of STEPS) if (results[id].status === "FAIL" && !blocker) blocker = id;
   return finalize(results, ctx);
 }
 export function finalize(results, ctx) {
@@ -350,11 +373,11 @@ export function finalize(results, ctx) {
   const allPass = rows.every((r) => r.status === "PASS");
   const loopback = Boolean(ctx.cfg.loopback);
   const verdict = allPass && !loopback ? "PASS" : "HOLD";
-  const counts = { PASS: 0, FAIL: 0, NOT_RUN: 0 };
-  for (const r of rows) counts[r.status] += 1;
+  const counts = { PASS_auto: 0, PASS_manual: 0, FAIL: 0, NOT_RUN: 0 };
+  for (const r of rows) counts[r.status === "PASS" ? ((r.source ?? "").includes("manual") ? "PASS_manual" : "PASS_auto") : r.status] += 1;
   return {
     mode: "execute", counts, verdict,
-    verdictReason: verdict === "PASS" ? "필수 단계 전부 실제 PASS" : loopback ? "loopback(모의) 대상은 출시 판정에 쓸 수 없음" : "PASS가 아닌 필수 단계가 있음",
+    verdictReason: verdict === "PASS" ? (counts.PASS_manual > 0 ? `자동 ${counts.PASS_auto}건 + 운영자 서약 ${counts.PASS_manual}건(실행기가 검증하지 않은 값 포함)` : "필수 단계 전부 자동 PASS") : loopback ? "loopback(모의) 대상은 출시 판정에 쓸 수 없음" : "PASS가 아닌 필수 단계가 있음",
     steps: rows,
   };
 }
@@ -374,7 +397,9 @@ function parseArgs(argv) {
 
 function promptLine(question) {
   return new Promise((resolve) => {
-    const rl = createInterface({ input: process.stdin, output: process.stderr, terminal: false });
+    // TTY면 입력을 화면에 되울리지 않는다(출력 스트림을 버리는 쪽으로 보낸다). TTY가 아니면(파이프) 되울림이 없다.
+    const sink = new Writable({ write(_c, _e, cb) { cb(); } });
+    const rl = createInterface({ input: process.stdin, output: sink, terminal: Boolean(process.stdin.isTTY) });
     process.stderr.write(question);
     rl.once("line", (l) => { rl.close(); resolve(l.trim()); });
     rl.once("close", () => resolve(undefined));
@@ -384,7 +409,7 @@ function promptLine(question) {
 /** 출력 직전 마스킹을 거쳐 JSON 한 덩어리로 낸다. */
 export function render(obj, masker) { return masker.scrub(JSON.stringify(obj, null, 2)); }
 
-export async function main(argv, env = process.env, io = { out: (s) => process.stdout.write(s + "\n"), err: (s) => process.stderr.write(s + "\n") }, fetchImpl = globalThis.fetch) {
+export async function main(argv, env = process.env, io = { out: (s) => process.stdout.write(s + "\n"), err: (s) => process.stderr.write(s + "\n") }, fetchImpl = globalThis.fetch, extraDeps = {}) {
   const masker = new Masker();
   let args;
   try { args = parseArgs(argv); } catch (e) { io.err(e.message); return 1; }
@@ -412,9 +437,12 @@ export async function main(argv, env = process.env, io = { out: (s) => process.s
   masker.add(email); masker.add(password);
   const getHumanInput = async (kind) => {
     if (kind === "code" && typeof inputs.code === "string" && inputs.code) return inputs.code;
-    return promptLine("이메일로 받은 인증 코드를 입력하세요(화면에 출력되지 않음): ");
+    return promptLine("이메일로 받은 인증 코드를 입력하세요(화면에 표시되지 않는다. 입력 파일 사용을 권장): ");
   };
-  const result = await runE2E(cfgResult, { fetch: fetchImpl, masker, secrets: { email, password }, getHumanInput, attest: { sesRealPath: inputs.sesRealPathConfirmed === true }, manual: inputs.manual ?? {} });
+  let result;
+  try {
+    result = await runE2E(cfgResult, { fetch: fetchImpl, masker, secrets: { email, password }, getHumanInput, attest: { sesRealPath: inputs.sesRealPathConfirmed === true }, manual: inputs.manual ?? {}, ...extraDeps });
+  } catch { io.err("설정 오류 또는 실행 중 오류로 중단했다(상세 값은 출력하지 않는다)"); return 1; }
   io.out(render(result, masker));
   return result.verdict === "PASS" ? 0 : 1;
 }
@@ -425,5 +453,5 @@ export function isEntrypoint(moduleUrl, argv1) {
 }
 
 if (isEntrypoint(import.meta.url, process.argv[1])) {
-  main(process.argv.slice(2)).then((c) => { process.exitCode = c; });
+  main(process.argv.slice(2)).then((c) => { process.exitCode = c; }, () => { process.stderr.write("설정 오류\n"); process.exitCode = 1; });
 }

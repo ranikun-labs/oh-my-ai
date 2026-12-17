@@ -307,7 +307,7 @@ S8a-W는 웹 경로(계약 §4.8 "재사용과 동시 패자", "판정 불가"),
 | S0 | 설정에 `alpha`가 있으면 `alpha-smoke.mjs`를 호출. smoke 성공은 시작 조건일 뿐 다른 단계를 PASS로 만들지 않는다 |
 | S1, S2, S4, S7-W, S8-W, S9 | 자동 호출·판정 |
 | S3 | 인증 코드는 사람이 입력한다(프롬프트 또는 입력 파일 `code`). 입력 파일에 `sesRealPathConfirmed: true`(실제 SES 경로·시험 Adapter 아님을 사람이 확인)가 없으면 NOT_RUN |
-| S4 | HTTP 속성(쿠키 HttpOnly·Secure·SameSite, 응답의 access)만 자동 확인. access 저장 위치(브라우저 점검)는 `manual.S4`가 없으면 NOT_RUN |
+| S4 | HTTP 속성(쿠키 HttpOnly·Secure·SameSite, 응답의 access)만 자동 확인. access 저장 위치(브라우저 점검)는 `manual.S4`(PASS + note 필수)가 없으면 NOT_RUN |
 | S9a | 확정 항목(다른 Origin 거부)만 관측한다. 2~4번은 계약 미확정(UNKNOWN)이라 이 단계는 PASS가 될 수 없고 NOT_RUN으로 남는다 |
 | 나머지(S3a, S5, S5a, S5b, S6, S7-M, S8-M, S8a, S8b, S10, S10a, S11, S12) | 사람·Claude 앱·타 서비스 단계. `manual.<단계>` 입력(PASS/FAIL + note)이 없으면 NOT_RUN. manual 값은 `source: manual`로 표시되고 실행기가 검증한 것이 아니다 |
 
@@ -345,6 +345,9 @@ OBE_EMAIL=<TEST_EMAIL_REF의 실제 값> OBE_PASSWORD=<테스트 비밀번호> \
 
 - 경로·본문 필드·기대 상태·Origin은 설정으로만 받는다. 실행기에 계약 값의 기본값이 없다. 계약 §4.9·§10.2 확정 전에는 설정을 채우지 않는다(채우는 값이 곧 가정이다).
 - 출력은 단계별 PASS/FAIL/NOT_RUN, 상태 코드, 오류 코드, 쿠키 속성 이름뿐이다. 토큰·쿠키·인증 코드·비밀번호·이메일은 출력하지 않고, 출력 직전 값 일치 마스킹도 한 번 더 한다.
-- 앞 단계가 FAIL이면 뒤 단계는 `NOT_RUN (BLOCKED: <단계> FAIL)`이다.
+- 앞 단계가 FAIL이면 뒤 단계(manual 입력 포함)는 `NOT_RUN (BLOCKED: <단계> FAIL)`이다. S0이 PASS가 아니면 S1부터 `BLOCKED: S0 PASS 아님`이라 호출하지 않는다.
+- 결과 집계는 자동 PASS(`PASS_auto`)와 운영자 서약 PASS(`PASS_manual`, S4의 브라우저 점검 포함)를 나눠 보여 주고, 서약이 섞인 PASS는 verdictReason에 건수를 적는다.
+- 설정 경로는 `\`, `%2f`, `%5c`, `//`, 공백을 거부하고, 요청 직전에 해석된 URL이 설정 Origin과 같은지 다시 확인한다.
+- 인증 코드 프롬프트는 TTY에서 입력을 되울리지 않지만 환경에 따라 보일 수 있으므로 입력 파일 사용을 권장한다.
 - 출시 판정은 모든 필수 단계가 PASS일 때만 PASS이고, 아니면 HOLD다. `identityOrigin`이 loopback(모의 서버)이면 항상 HOLD다.
 - 자동 우회(인증 코드 자동 취득, 시험 Adapter 사용)는 하지 않는다.
