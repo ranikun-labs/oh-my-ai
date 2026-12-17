@@ -71,9 +71,9 @@ const post0 = (p, body, withText = false) => page.evaluate(async ({ url, body, w
 const counts = async (email) => { const r = await F.shim(`/__local-e2e/mailbox-counts?email=${encodeURIComponent(email)}`); try { const j = JSON.parse(r.text); return { sent: j.sent, notice: j.notice }; } catch { return { sent: -1, notice: -1 }; } };
 
 /** 브라우저로 /authorize를 시작해 FE 화면(로그인, 동의)을 필요한 만큼 조작하고, claude.ai 도착 요청의 쿼리를 돌려준다. */
-let consentMentions = [];
+let consentMentions = []; let endNote = "";
 async function authorizeInBrowser(user, { scope = "mcp:read", state = "s", pk = F.pkce(), resource = F.RESOURCE, reconsent = true, peekIds = [] } = {}) {
-  consentMentions = [];
+  consentMentions = []; endNote = "";
   await page.goto("about:blank").catch(() => {}); await page.waitForTimeout(1500); await page.goto("about:blank").catch(() => {}); 
   captured = null; trace = []; reqLog = [];
   const q = new URLSearchParams({ client_id: F.CLIENT_ID, response_type: "code", redirect_uri: F.REDIRECT_URI, scope, resource, code_challenge: pk.challenge, code_challenge_method: "S256", state });
@@ -89,10 +89,14 @@ async function authorizeInBrowser(user, { scope = "mcp:read", state = "s", pk = 
     } else if (u.pathname.startsWith("/oauth/consent") && !steps.includes("consent")) {
       steps.push("consent"); { const txt = await page.locator("body").innerText().catch(() => ""); consentMentions = peekIds.filter((id) => txt.includes(id)); }
       await page.getByRole("button", { name: /허용|동의|연결/ }).first().click();
+    } else if (u.pathname.startsWith("/session/end") && !steps.includes("session_end")) {
+      // OAuth 세션 종료 확인 화면(53c250c 이후 관측). 실제 사용자처럼 확인 버튼을 누르고 화면 문구(비밀 없음)를 기록한다.
+      steps.push("session_end"); endNote = (await page.locator("body").innerText().catch(() => "")).replace(/\s+/g, " ").slice(0, 100);
+      await page.getByRole("button", { name: /예|확인|로그아웃|종료|계속|yes|sign/i }).first().click().catch(() => {});
     } else await page.waitForTimeout(700);
     if (i === 13 && !captured) steps.push(`stuck@${u.host}${u.pathname}`);
   }
-  const fu = new URL(page.url()); let res = { steps, consentMentions: [...consentMentions], trace: [...trace], pk, finalUrl: `${fu.host}${fu.pathname}`, reqs: [...reqLog], terminal: captured ? safeUrl(captured) : null, reconsentRedirect: !!(captured && RECONSENT_CONFIGURED && captured.startsWith(process.env.LOCAL_RECONSENT_URL)) };
+  const fu = new URL(page.url()); let res = { steps, endNote, consentMentions: [...consentMentions], trace: [...trace], pk, finalUrl: `${fu.host}${fu.pathname}`, reqs: [...reqLog], terminal: captured ? safeUrl(captured) : null, reconsentRedirect: !!(captured && RECONSENT_CONFIGURED && captured.startsWith(process.env.LOCAL_RECONSENT_URL)) };
   if (captured && !res.reconsentRedirect) { const c = new URL(captured); res = { ...res, code: c.searchParams.get("code"), error: c.searchParams.get("error"), errorDescription: c.searchParams.get("error_description"), stateBack: c.searchParams.get("state") }; }
   return res;
 }
@@ -126,7 +130,17 @@ const snapState = async (sub) => {
   const mine = all.filter((i) => i.accountId?.S === sub);
   const fmt = (i) => `${model(i)}:${tail(i.pk.S)}[${["consumed", "revokedAt", "revoked", "grantId"].filter((k) => i[k]).join("+") || "-"}${i.grantId ? `@${tail(i.grantId.S)}` : ""}]`;
   const byModel = (m) => all.filter((i) => model(i) === m).length;
-  return { mine: mine.filter((i) => ["Grant", "AuthorizationCode", "Consent", "AccessToken", "RefreshToken", "Session"].includes(model(i))).map(fmt).sort().join(" "), authTx: byModel("AuthTx"), loginOnce: byModel("LoginOnce"), loginInteraction: byModel("LoginInteraction"), interaction: byModel("Interaction"), keys: new Set(all.map((i) => i.pk.S)) };
+  return { codes: all.filter((i) => model(i) === "AuthorizationCode" && i.accountId?.S === sub).map((i) => ({ id: tail(i.pk.S), consumed: !!i.consumed })), mine: mine.filter((i) => ["Grant", "AuthorizationCode", "Consent", "AccessToken", "RefreshToken", "Session"].includes(model(i))).map(fmt).sort().join(" "), authTx: byModel("AuthTx"), loginOnce: byModel("LoginOnce"), loginInteraction: byModel("LoginInteraction"), interaction: byModel("Interaction"), keys: new Set(all.map((i) => i.pk.S)) };
+};
+/** 값 기록(읽기 전용): Consent의 consentVersion, ClientEpoch 값, 세션의 grantId. 식별자는 뒤 8자만 쓴다. */
+const detailState = async (sub) => {
+  const all = (await ddb.send(new ScanCommand({ TableName: TABLE }))).Items;
+  const model = (i) => i.model?.S ?? i.pk.S.split("#")[0];
+  const t8 = (x) => String(x ?? "").slice(-8);
+  const consent = all.filter((i) => model(i) === "Consent" && i.accountId?.S === sub).map((i) => `consentVersion=${t8(i.consentVersion?.S)} consentedAt=${i.consentedAt?.N ?? "-"} 속성=${Object.keys(i).filter((k) => !["pk", "model", "ttl"].includes(k)).join("+")}`).join(" ; ") || "(없음)";
+  const epoch = all.filter((i) => model(i) === "ClientEpoch").map((i) => Object.entries(i).filter(([k]) => !["pk", "model", "ttl"].includes(k)).map(([k, v]) => `${k}=${v.N ?? t8(v.S)}`).join(",")).join(" ; ") || "(없음)";
+  const sess = all.filter((i) => model(i) === "Session" && i.accountId?.S === sub).map((i) => { const g = [...String(i.payload?.S ?? "").matchAll(/"grantId":"([^"]+)"/g)].map((m) => t8(m[1])); if (i.grantId?.S) g.push(t8(i.grantId.S)); return `grantId=${[...new Set(g)].join("|") || "-"} 속성=${Object.keys(i).filter((k) => !["pk", "model", "ttl", "payload"].includes(k)).join("+")}`; }).join(" ; ") || "(없음)";
+  return { consent, epoch, sess, text: `Consent[${consent}] ClientEpoch[${epoch}] Session[${sess}]` };
 };
 const blocked = (ids, why) => ids.forEach((id) => rec(id, "BLOCKED", why));
 const jwtSub = (jwt) => JSON.parse(Buffer.from(jwt.split(".")[1], "base64url").toString()).sub;
@@ -328,29 +342,82 @@ try {
       } else rec("B-F4 만료 토큰 거부", "BLOCKED", "코드 발급 불가");
     }
     const E = newUser(); await registerVerified(E);
+    // 9차 정정(계약 platform-v2-auth-contract L1364 b·c, L1697 한 인가는 한 동의 세대에 속함 / OAuth 검수자 정적 분석): 같은 계정·클라이언트의 두 번째 /authorize가 재동의로 처리되면
+    // 새 Grant와 동의 세대가 생기고 ClientEpoch가 오른다. 아직 교환하지 않은 첫 코드(ec)는 세션 결합(grantId 불일치)으로 invalid_grant가 되고 소비되지 않는다.
+    // 8차까지의 기대(첫 코드 ec를 교환해 토큰을 얻음)는 5f38f5f 시절 동작을 전제로 한 하네스 가정 오류였다. 기대를 계약대로 고친다: ec는 400 invalid_grant·미소비, 두 번째 코드(ec2)는 올바른 resource로 교환하면 성공.
+    const subE = jwtSub((await F.login(E)).access);
+    const d0 = await detailState(subE);
     const ec = await obtainCode(E);
     if (ec.code) {
-      const subE = jwtSub((await F.login(E)).access);
-      const snapA = await snapState(subE); // 첫 코드(ec) 발급 직후, 두 번째 /authorize 전
+      const snapA = await snapState(subE); const d1 = await detailState(subE); // 첫 코드(ec) 직후, 두 번째 /authorize 전
       const ec2 = await obtainCode(E);
-      const snapB = await snapState(subE); // 두 번째 /authorize 직후, 어떤 교환도 하기 전
+      const snapB = await snapState(subE); const d2 = await detailState(subE); // 두 번째 /authorize 직후, 어떤 교환도 하기 전
       const newKeys = [...snapB.keys].filter((k) => !snapA.keys.has(k)).length, goneKeys = [...snapA.keys].filter((k) => !snapB.keys.has(k)).length;
       rec("B-OWNER-E-DIAG-1 두 /authorize 사이 E 상태(읽기 전용, 진단)", "INFO", `ec 직후: ${snapA.mine} | AuthTx=${snapA.authTx} LoginOnce=${snapA.loginOnce} LoginInteraction=${snapA.loginInteraction} Interaction=${snapA.interaction} || ec2 직후: ${snapB.mine} | AuthTx=${snapB.authTx} LoginOnce=${snapB.loginOnce} LoginInteraction=${snapB.loginInteraction} Interaction=${snapB.interaction} || 새 항목=${newKeys} 사라진 항목=${goneKeys}`);
       rec("B-OWNER-E-DIAG-2 두 번째 /authorize가 로그인을 다시 요구했는가(진단)", "INFO", `ec 흐름 steps=${ec.steps.join(",") || "(조작 없음)"} oauth=${ec.trace.filter((t) => t.includes(" oauth/")).map((t) => t.split(" ").pop()).join(">")} / ec2 흐름 steps=${ec2.steps.join(",") || "(조작 없음)"} 로그인 재요구=${ec2.steps.includes("login")} 동의 재요구=${ec2.steps.includes("consent")} oauth=${ec2.trace.filter((t) => t.includes(" oauth/")).map((t) => t.split(" ").pop()).join(">")} 코드 발급=${!!ec2.code} error=${ec2.error ?? "-"}`);
-      const bad = ec2.code ? await exch(ec2.code, ec2.pk, { resource: "https://mcp.devai.ranikunlabs.com/other" }) : { status: 0, json: {} };
-      rec("B-OWNER-E-DIAG-3 ec2 교환(resource 불일치 시도)의 응답(진단)", "INFO", `status=${bad.status} error=${bad.json?.error ?? "-"} desc=${bad.json?.error_description ?? "-"}`);
-      const okTok = await withOwnerCheck("E", E, () => exch(ec.code, ec.pk));
-      const pre5 = await F.mcpCall(okTok.json?.access_token, rpc(10, "tools/list"));
-      const reuseCode = await exch(ec.code, ec.pk);
-      const post5 = await F.mcpCall(okTok.json?.access_token, rpc(11, "tools/list"));
-      rec("B-F5 인증 코드 재사용 거부", reuseCode.status === 400 ? "PASS" : "FAIL", `status=${reuseCode.status} err=${reuseCode.json?.error ?? "-"}`);
-      rec("B-F5b 코드 재사용 탐지 뒤 먼저 발급된 토큰 회수(관측)", post5.status === 401 && pre5.status === 200 ? "PASS" : "INFO", `재사용 전=${pre5.status} 후=${post5.status}`);
-      rec("B-F7 resource 불일치 /token 거부", bad.status >= 400 && bad.status < 500 ? "PASS" : "FAIL", `status=${bad.status} err=${bad.json?.error ?? "-"}`);
-      // 진단: ec 교환·재사용 뒤 상태, 그리고 ec2를 올바른 resource로 교환하면 되는지(기존 단계 뒤에 추가만 한다).
-      const snapC = await snapState(subE);
-      rec("B-OWNER-E-DIAG-4 ec 교환·재사용 시도 뒤 E 상태(읽기 전용, 진단)", "INFO", `${snapC.mine} | ec 교환=${okTok.status}/${okTok.json?.error ?? "-"}/${okTok.json?.error_description ?? "-"} ec 재사용=${reuseCode.status}/${reuseCode.json?.error ?? "-"}/${reuseCode.json?.error_description ?? "-"}`);
-      if (ec2.code) { const ok2 = await exch(ec2.code, ec2.pk); rec("B-OWNER-E-DIAG-5 ec2를 올바른 resource로 교환(진단)", "INFO", `status=${ok2.status} error=${ok2.json?.error ?? "-"} desc=${ok2.json?.error_description ?? "-"} access_token 있음=${!!ok2.json?.access_token}`); }
+      rec("B-OWNER-E-DIAG-6 두 /authorize 전후의 값(consentVersion, ClientEpoch, 세션 grantId. 읽기 전용, 진단)", "INFO", `첫 /authorize 전: ${d0.text} || ec 직후: ${d1.text} || ec2 직후: ${d2.text}`);
+      // E-1: 먼저 받은 미교환 코드(ec)
+      const ecTry = await exch(ec.code, ec.pk);
+      const snapD = await snapState(subE);
+      const ecIds = snapA.codes.map((c) => c.id), ecNow = snapD.codes.filter((c) => ecIds.includes(c.id));
+      rec("B-OWNER E-1 두 번째 인가 뒤 먼저 받은 미교환 코드(ec): 400 invalid_grant이고 소비되지 않음(계약 L1364 b·c, L1697)", ecTry.status === 400 && ecTry.json?.error === "invalid_grant" && ecNow.length > 0 && ecNow.every((c) => !c.consumed) ? "PASS" : "FAIL", `교환=${ecTry.status}/${ecTry.json?.error ?? "-"}/${ecTry.json?.error_description ?? "-"} ec 항목 수=${ecNow.length} 소비됨=${ecNow.filter((c) => c.consumed).length}`);
+      if (!ec2.code) blocked(["B-OWNER E", "B-F5", "B-F5b"], "두 번째 코드(ec2) 발급 불가");
+      else {
+        // E: ec2를 올바른 resource로 교환하면 성공하고 새 AccessToken의 accountId가 E의 sub와 같아야 한다(진단용 resource 불일치 교환을 앞에 두지 않는다. 그 시도가 코드를 소비한다).
+        const okTok = await withOwnerCheck("E", E, () => exch(ec2.code, ec2.pk));
+        const pre5 = await F.mcpCall(okTok.json?.access_token, rpc(10, "tools/list"));
+        const reuseCode = await exch(ec2.code, ec2.pk); // 교환에 성공한 같은 ec2를 다시 쓴다(재사용 거부의 실제 증거)
+        const post5 = await F.mcpCall(okTok.json?.access_token, rpc(11, "tools/list"));
+        rec("B-F5 인증 코드 재사용 거부(교환에 성공한 ec2를 다시 사용)", okTok.status === 200 && reuseCode.status === 400 ? "PASS" : "FAIL", `첫 교환=${okTok.status} 재사용=${reuseCode.status} err=${reuseCode.json?.error ?? "-"}`);
+        rec("B-F5b 코드 재사용 탐지 뒤 먼저 발급된 토큰 회수(관측)", post5.status === 401 && pre5.status === 200 ? "PASS" : "INFO", `재사용 전=${pre5.status} 후=${post5.status}`);
+      }
+      // F7: resource 불일치. 앞 단계가 코드를 소비·무효화하므로 새 코드(ec3)로 한다.
+      const ec3 = await obtainCode(E);
+      if (!ec3.code) rec("B-F7 resource 불일치 /token 거부", "BLOCKED", "새 코드(ec3) 발급 불가");
+      else { const bad = await exch(ec3.code, ec3.pk, { resource: "https://mcp.devai.ranikunlabs.com/other" }); rec("B-F7 resource 불일치 /token 거부", bad.status >= 400 && bad.status < 500 ? "PASS" : "FAIL", `status=${bad.status} err=${bad.json?.error ?? "-"}/${bad.json?.error_description ?? "-"}`); }
+      const d3 = await detailState(subE);
+      rec("B-OWNER-E-DIAG-7 마지막 상태의 값(읽기 전용, 진단)", "INFO", d3.text);
     }
+  }
+
+  // ---- B-PQ: 진행 중인 인가가 다른 사용자의 재연결 때문에 거부되는가(진단, PASS/FAIL로 판정하지 않는다) ----
+  // ClientEpoch가 클라이언트 단위라면 사용자 Q가 재연결(재동의)할 때 같은 client에서 /authorize를 시작해 둔 다른 사용자 P의 진행이 거부될 수 있다(MAJOR 후보).
+  // 비교를 위해 Q 개입이 없는 대조 실행(P0)을 같이 기록한다(새 사용자의 첫 흐름은 원래 access_denied로 끝난다).
+  {
+    const pqRun = async (label, interfere) => {
+      const P = newUser(); await registerVerified(P);
+      const Q = newUser(); await registerVerified(Q);
+      const ctxP = await browser.newContext({ ignoreHTTPSErrors: true, locale: "ko-KR" });
+      try {
+        const pg = await ctxP.newPage(); let capP = null;
+        await pg.route(/^https:\/\/claude\.ai\//, (r) => r.abort());
+        const grab = (u) => { try { if (new URL(u).origin === "https://claude.ai" && !capP) capP = u; } catch { /* 무시 */ } };
+        pg.on("request", (r) => grab(r.url())); pg.on("requestfailed", (r) => grab(r.url()));
+        const pk = F.pkce();
+        const q = new URLSearchParams({ client_id: F.CLIENT_ID, response_type: "code", redirect_uri: F.REDIRECT_URI, scope: "mcp:read", resource: F.RESOURCE, code_challenge: pk.challenge, code_challenge_method: "S256", state: "pq" });
+        await pg.goto(`${OAUTH}/authorize?${q}`, { waitUntil: "load" }).catch(() => {});
+        for (let i = 0; i < 10 && new URL(pg.url()).pathname !== "/login"; i++) await pg.waitForTimeout(500);
+        const startedAt = `${new URL(pg.url()).host}${new URL(pg.url()).pathname}`;
+        const e0 = (await detailState("")).epoch;
+        let qNote = "";
+        if (interfere) { const q1 = await obtainCode(Q); const q2 = q1.code ? await obtainCode(Q) : null; qNote = `Q 연결=${q1.code ? "코드" : "코드 없음"} 재연결=${q2?.code ? "코드" : "코드 없음"}`; }
+        const e1 = (await detailState("")).epoch;
+        const steps = [];
+        for (let i = 0; i < 14 && !capP; i++) {
+          const u = new URL(pg.url());
+          if (u.pathname === "/login" && u.origin === APP && !steps.includes("login")) { steps.push("login"); await pg.locator("#login-user-id").fill(P.loginId); await pg.locator('input[type="password"]').first().fill(P.password); await pg.getByRole("button", { name: "로그인", exact: true }).click(); }
+          else if (u.pathname.startsWith("/oauth/consent") && !steps.includes("consent")) { steps.push("consent"); await pg.getByRole("button", { name: /허용|동의|연결/ }).first().click(); }
+          else await pg.waitForTimeout(700);
+        }
+        const fu = new URL(pg.url()); const term = capP ? new URL(capP) : null;
+        const txt = term ? "" : (await pg.locator("body").innerText().catch(() => "")).replace(/\s+/g, " ").slice(0, 80);
+        return `${label}: P 시작 위치=${startedAt} ${interfere ? qNote : "Q 개입 없음"} ClientEpoch ${e0} -> ${e1} P steps=${steps.join(",") || "-"} P 종착=${term ? `claude.ai code=${term.searchParams.has("code")} error=${term.searchParams.get("error") ?? "-"} desc=${term.searchParams.get("error_description") ?? "-"}` : `멈춤@${fu.host}${fu.pathname} 화면=${txt}`}`;
+      } finally { await ctxP.close().catch(() => {}); }
+    };
+    try {
+      rec("B-PQ-1 대조: Q 개입 없이 P가 /authorize 시작 뒤 이어서 진행(진단)", "INFO", await pqRun("대조", false));
+      rec("B-PQ-2 P가 /authorize를 시작한 사이 Q가 연결·재연결(재동의), 그 뒤 P가 이어서 진행(진단)", "INFO", await pqRun("Q 개입", true));
+    } catch (e) { rec("B-PQ 진단 실행 중 예외", "INFO", String(e).split("\n")[0].slice(0, 200)); }
   }
 
   // ---- B-ACCT-SWITCH: 같은 브라우저에서 계정을 바꾼 뒤 연결(공용 기기). 기존 흐름 끝에 두어 다른 항목에 영향을 주지 않는다. ----
@@ -367,7 +434,7 @@ try {
       const known = new Set((await scanTokens()).map((i) => i.pk.S));
       const peekIds = [X.loginId, Y.loginId];
       let sw = await authorizeInBrowser(Y, { state: "sw1", peekIds });
-      if (!sw.code) { const sw2 = await authorizeInBrowser(Y, { state: "sw2", reconsent: false, peekIds }); sw = { ...sw2, steps: [...new Set([...sw.steps, ...sw2.steps])], consentMentions: [...new Set([...sw.consentMentions, ...sw2.consentMentions])] }; }
+      if (!sw.code) { const sw2 = await authorizeInBrowser(Y, { state: "sw2", reconsent: false, peekIds }); sw = { ...sw2, endNote: sw.endNote || sw2.endNote, steps: [...new Set([...sw.steps, ...sw2.steps])], consentMentions: [...new Set([...sw.consentMentions, ...sw2.consentMentions])] }; }
       const loginRequired = sw.steps.includes("login");
       const mention = (id) => sw.consentMentions.includes(id);
       let owner = "코드 없음";
@@ -378,7 +445,7 @@ try {
         owner = owners.length === 0 ? "토큰 항목 없음" : owners.every((o) => o === subY) ? "Y(새 로그인 계정)" : owners.every((o) => o === subX) ? "X(이전 계정)" : "혼합";
         void tk;
       }
-      const note = `로그아웃=${lo.status} 로그인 요구=${loginRequired} steps=${sw.steps.join(",") || "-"} 코드 발급 대상=${owner} 동의 화면에 표시된 계정: X=${mention(X.loginId)} Y=${mention(Y.loginId)}(동의 화면을 거치지 않았으면 둘 다 false)`;
+      const note = `로그아웃=${lo.status} 로그인 요구=${loginRequired} steps=${sw.steps.join(",") || "-"} 코드 발급 대상=${owner} 세션 종료 확인 화면=${sw.endNote || "-"} 동의 화면에 표시된 계정: X=${mention(X.loginId)} Y=${mention(Y.loginId)}(동의 화면을 거치지 않았으면 둘 다 false)`;
       if (owner.startsWith("X")) rec("B-ACCT-SWITCH 계정 전환 뒤 연결: 이전 계정으로 코드 발급(계정 혼동, 계약 판단 대기)", "FAIL", note);
       else if (owner.startsWith("Y") || loginRequired) rec("B-ACCT-SWITCH 계정 전환 뒤 연결: 새 계정으로 발급되거나 로그인을 다시 요구", "PASS", note);
       else rec("B-ACCT-SWITCH 계정 전환 뒤 연결(관측)", "INFO", note);
