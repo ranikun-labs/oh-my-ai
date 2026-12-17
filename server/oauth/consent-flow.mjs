@@ -29,8 +29,9 @@ const UNAVAILABLE = () => ({ statusCode: 503, headers: { ...NO_STORE, "retry-aft
  * @param {(accountId: string) => Promise<object|undefined|null>} deps.accountStatusOf 계정 상태 읽기(ConsistentRead)
  * @param {() => number} deps.now OAuth 시계(초)
  * @param {string|null} [deps.reconsentUrl] Identity 재동의 경로(https). 없으면 재동의 필요 시 access_denied로 끝낸다.
+ * @param {Function} [deps.loginStart] 로그인 시작(login-start.mjs). 없으면 로그인 프롬프트는 503이다.
  */
-export function createConsentHandler({ provider, base, consentStore, accountStatusOf, now, reconsentUrl = null }) {
+export function createConsentHandler({ provider, base, consentStore, accountStatusOf, now, reconsentUrl = null, loginStart = null }) {
   if (!provider || typeof base !== "string" || !base.startsWith("/") || base.endsWith("/")) throw new Error("동의 경로 설정이 없다");
   if (!consentStore || typeof consentStore.get !== "function") throw new Error("동의 저장소가 없다");
   if (typeof accountStatusOf !== "function") throw new Error("계정 상태 읽기 주입이 없다");
@@ -50,6 +51,8 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
       return DENIED();
     }
     if (!details || details.uid !== uid) return DENIED();
+    // 로그인 프롬프트(세션 없음): 로그인 시작으로 넘긴다(G3). 설정이 없으면 아래와 같이 503이다.
+    if (details.prompt?.name === "login" && typeof loginStart === "function") return loginStart({ uid, details, headers });
     if (details.prompt?.name !== "consent") return json(503, { error: "LoginUnavailable", error_description: "동의 단계가 아니다." });
     const accountId = details.session?.accountId;
     const clientId = details.params?.client_id;

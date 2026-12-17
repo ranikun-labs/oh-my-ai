@@ -22,6 +22,7 @@ export const PRM_PATH = "/.well-known/oauth-protected-resource";
 export const INTERACTION_PREFIX = "/interaction";
 export const DISCONNECT_CONSUME_PATH = "/disconnect/consume";
 export const DISCONNECT_START_PATH = "/disconnect/start";
+// 로그인 콜백은 계약 고정 경로(loginCallbackPath)로 들어오며 interactionHandler로 보낸다.
 export const STORAGE_UNAVAILABLE = "StorageUnavailable";
 export const RESPONSE_DEADLINE_MS = 9000; // 10초 목표에 1초 여유
 export const MAX_OAUTH_BODY_BYTES = 64 * 1024;
@@ -139,7 +140,7 @@ function decodeBody(event) {
  * @param {number} [options.deadlineMs]
  */
 export function createOAuthLambdaHandler(options) {
-  const { service, issuer, resourceId, interactionHandler, disconnectStart, disconnectConsume, disconnectOrigin, disconnectReturnUrl, interactionPrefix = INTERACTION_PREFIX, deadlineMs = RESPONSE_DEADLINE_MS } = options ?? {};
+  const { service, issuer, resourceId, interactionHandler, disconnectStart, disconnectConsume, disconnectOrigin, disconnectReturnUrl, interactionPrefix = INTERACTION_PREFIX, loginCallbackPath, deadlineMs = RESPONSE_DEADLINE_MS } = options ?? {};
   if (!service || typeof service.callback !== "function") throw new Error("OAuth 서비스 객체가 없다");
   if (typeof issuer !== "string" || issuer === "") throw new Error("issuer가 없다");
   if (typeof resourceId !== "string" || resourceId === "") throw new Error("resourceId가 없다");
@@ -193,7 +194,7 @@ export function createOAuthLambdaHandler(options) {
       return { statusCode: r.statusCode, headers: r.headers, cookies: r.cookies ?? [], body: r.body, isBase64Encoded: false };
     }
 
-    if (path === interactionPrefix || path.startsWith(`${interactionPrefix}/`)) {
+    if (path === interactionPrefix || path.startsWith(`${interactionPrefix}/`) || (typeof loginCallbackPath === "string" && path === loginCallbackPath)) {
       if (typeof interactionHandler !== "function") {
         return jsonResult(503, { error: "LoginUnavailable", error_description: "로그인 연결이 아직 없다." });
       }
@@ -212,7 +213,8 @@ export function createOAuthLambdaHandler(options) {
           deadlineMs,
           () => storageUnavailable(),
         );
-        return { statusCode: r.statusCode, headers: { "cache-control": "no-store", ...(r.headers ?? {}) }, cookies: r.cookies ?? [], body: r.body ?? "" };
+        // 민감 응답(로그인·동의·콜백)은 캐시와 Referer 누출을 막는다(계약 §10.2 민감 응답 캐시 금지).
+        return { statusCode: r.statusCode, headers: { "cache-control": "no-store", "referrer-policy": "no-referrer", ...(r.headers ?? {}) }, cookies: r.cookies ?? [], body: r.body ?? "" };
       } catch {
         return jsonResult(500, { error: "server_error" });
       }

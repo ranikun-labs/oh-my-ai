@@ -1,0 +1,196 @@
+// 로그인 시작 G3 조립 시험 (RPL-447). 계약 platform-v2-auth-contract.md §10.2 G3·M-9·쿠키 규칙·로그인 콜백 계약.
+// 실제 oidc-provider와 가짜 DynamoDB·Parameter만 쓴다. Identity는 가짜다(핸드오프를 직접 넣고 콜백을 호출한다).
+// 로그인 시작(LoginInteraction 기록, __Host-devai_bind 발급, Identity로 302)은 조립 설정에서 만들어져야 한다.
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { describe, test } from "node:test";
+import { assembleOAuthLambda, loginDepsFromEnv, OAUTH_ENV_NAMES, OAUTH_OPTIONAL_ENV_NAMES } from "../oauth/assemble.mjs";
+import { LOGIN_BRIDGE_PURPOSE } from "../oauth/identity-bridge.mjs";
+import { BIND_COOKIE_NAME, bindingHash, storedBindSecretHash } from "../oauth/bind.mjs";
+import { sha256Hex } from "../oauth/dynamo-adapter.mjs";
+import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
+import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
+
+const ISSUER = "https://auth.example.test";
+const RESOURCE = "https://mcp.example.test/mcp";
+const CLIENT_ID = "rpl447-g3-client";
+const ACCOUNT = "acct-g3-1";
+const TOKEN = "g3-token-table"; // OAUTH_TOKEN_TABLE(oidc Interaction과 LoginInteraction 레코드가 함께 있다)
+const STATUS = "g3-status-table";
+const CONSENT = "g3-consent-table";
+const HANDOFF = "g3-handoff-table";
+const JWK_PARAM = "g3-jwk";
+const COOKIE_PARAM = "g3-cookie-keys";
+const BASE = "/oauth-consent"; // OAUTH_CONSENT_PATH
+const IDENTITY_LOGIN = "https://identity.example.test/login"; // OAUTH_IDENTITY_LOGIN_URL
+const LOGIN_CB = "/oauth/login/callback"; // 계약 고정 콜백 경로
+const now = () => Math.floor(Date.now() / 1000);
+
+const fullEnv = {
+  [OAUTH_ENV_NAMES.issuer]: ISSUER,
+  [OAUTH_ENV_NAMES.resourceId]: RESOURCE,
+  [OAUTH_ENV_NAMES.clientId]: CLIENT_ID,
+  [OAUTH_ENV_NAMES.tokenTable]: TOKEN,
+  [OAUTH_ENV_NAMES.accountStatusTable]: STATUS,
+  [OAUTH_ENV_NAMES.consentTable]: CONSENT,
+  [OAUTH_ENV_NAMES.providerJwkParam]: JWK_PARAM,
+  [OAUTH_ENV_NAMES.cookieKeysParam]: COOKIE_PARAM,
+  [OAUTH_OPTIONAL_ENV_NAMES.consentPath]: BASE,
+  [OAUTH_OPTIONAL_ENV_NAMES.identityLoginUrl]: IDENTITY_LOGIN,
+  [OAUTH_OPTIONAL_ENV_NAMES.handoffTable]: HANDOFF,
+};
+
+async function parameterStore() {
+  const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const jwk = { ...privateKey.export({ format: "jwk" }), kid: "g3-kid", alg: "ES256", use: "sig" };
+  const values = { [JWK_PARAM]: JSON.stringify(jwk), [COOKIE_PARAM]: JSON.stringify([crypto.randomBytes(32).toString("base64url")]) };
+  return async (name) => values[name];
+}
+
+const b64u = (buf) => Buffer.from(buf).toString("base64url");
+const authQuery = (state) => new URLSearchParams({
+  client_id: CLIENT_ID, response_type: "code", redirect_uri: CLAUDE_CALLBACK_URI, scope: "mcp:read",
+  resource: RESOURCE, code_challenge: b64u(crypto.createHash("sha256").update(`v-${state}`).digest()), code_challenge_method: "S256", state,
+}).toString();
+const uidOf = (loc) => new URL(loc, ISSUER).pathname.split("/").pop();
+const pathOf = (loc) => { const u = new URL(loc, ISSUER); return `${u.pathname}${u.search}`; };
+const codeOf = (loc) => { try { return new URL(loc).searchParams.get("code"); } catch { return null; } };
+
+/** 환경변수에서 키를 뺀 설정으로 조립한다. 로그인 의존성은 운영과 같은 방식(loginDepsFromEnv)으로 만든다. */
+async function setup({ drop = [] } = {}) {
+  const ddb = createFakeDynamo({ schemas: { [TOKEN]: Object.freeze(["pk"]), [STATUS]: Object.freeze(["accountId"]), [CONSENT]: Object.freeze(["pk"]), [HANDOFF]: Object.freeze(["nonceHash"]) } });
+  ddb.rawPut(STATUS, { accountId: ACCOUNT, accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
+  const env = { ...fullEnv };
+  for (const k of drop) delete env[k];
+  const deps = {
+    getParameter: await parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now,
+    ...loginDepsFromEnv(env, { client: ddb.client, commands, now }),
+  };
+  const { handler, consentStore } = await assembleOAuthLambda(env, deps);
+  return { ddb, handler, consentStore };
+}
+
+/** 쿠키 주머니가 있는 클라이언트. 받은 Set-Cookie 원문도 모두 남긴다(속성 검사용). */
+function client(handler) {
+  const jar = new Map();
+  const setCookies = [];
+  const call = async (method, path, { query = "", headers = {} } = {}) => {
+    const res = await handler({
+      rawPath: path, rawQueryString: query, headers, body: "", isBase64Encoded: false,
+      cookies: [...jar].map(([k, v]) => `${k}=${v}`),
+      requestContext: { http: { method, sourceIp: "203.0.113.40" } },
+    });
+    for (const c of res.cookies ?? []) {
+      setCookies.push(c);
+      const pair = c.split(";")[0];
+      const i = pair.indexOf("=");
+      if (i > 0) jar.set(pair.slice(0, i), pair.slice(i + 1));
+    }
+    let body = {};
+    try { body = res.body ? JSON.parse(res.body) : {}; } catch { body = {}; }
+    return { status: res.statusCode, location: res.headers?.location ?? "", headers: res.headers ?? {}, body };
+  };
+  return { call, setCookies, cookieValue: (name) => jar.get(name) };
+}
+
+describe("G3 로그인 시작: 필수 설정이 모두 있을 때", () => {
+  test("동의 단계에서 로그인 프롬프트는 Identity 로그인 주소로 302하고, 쿼리는 3개뿐이며, 쿠키와 서버 레코드를 만든다", async () => {
+    const { ddb, handler } = await setup();
+    const c = client(handler);
+    const started = await c.call("GET", "/authorize", { query: authQuery("g3-a") });
+    assert.equal(started.status, 303, "/authorize는 상호작용 주소로 보낸다");
+    const uid = uidOf(started.location);
+    const step = await c.call("GET", pathOf(started.location));
+    assert.equal(step.status, 302, "로그인 프롬프트는 Identity로 302한다");
+    const loc = new URL(step.location);
+    assert.equal(`${loc.origin}${loc.pathname}`, IDENTITY_LOGIN, "목적지는 설정값 하나뿐이다");
+    assert.deepEqual([...loc.searchParams.keys()].sort(), ["bindingHash", "clientId", "interactionUid"], "쿼리는 세 개뿐이다");
+    assert.equal(loc.searchParams.get("clientId"), CLIENT_ID);
+    assert.equal(loc.searchParams.get("interactionUid"), uid);
+    const bind = c.cookieValue(BIND_COOKIE_NAME);
+    assert.match(bind ?? "", /^[A-Za-z0-9_-]{43}$/, "__Host-devai_bind 쿠키가 발급된다");
+    assert.equal(loc.searchParams.get("bindingHash"), bindingHash(bind, uid), "bindingHash는 쿠키와 uid로 계산한 값이다");
+    const bindHeader = c.setCookies.find((s) => s.startsWith(`${BIND_COOKIE_NAME}=`));
+    assert.match(bindHeader, /; Path=\/; Max-Age=600; HttpOnly; Secure; SameSite=Lax$/);
+    assert.ok(!/Domain=/i.test(bindHeader), "Domain 속성이 없다");
+    const rec = (await ddb.client.send(new commands.GetCommand({ TableName: TOKEN, Key: { pk: `LoginInteraction#${uid}` }, ConsistentRead: true })))?.Item;
+    assert.ok(rec, "LoginInteraction 레코드가 생긴다");
+    assert.equal(rec.purpose, "login");
+    assert.equal(rec.uid, uid);
+    assert.equal(rec.cid !== undefined && rec.cid !== "", true, "cid가 기록된다");
+    assert.equal(rec.clientId, CLIENT_ID);
+    assert.equal(rec.resource, RESOURCE);
+    assert.equal(rec.scope, "mcp:read");
+    assert.equal(rec.bindSecretHash, storedBindSecretHash(bind), "저장값은 쿠키 비밀의 해시뿐이다");
+    assert.ok(rec.expiresAt > now() && rec.expiresAt <= now() + 600);
+  });
+
+  test("같은 상호작용 주소를 다시 열면 같은 쿠키일 때만 같은 결합값으로 다시 302한다", async () => {
+    const { handler } = await setup();
+    const c = client(handler);
+    const started = await c.call("GET", "/authorize", { query: authQuery("g3-b") });
+    const first = await c.call("GET", pathOf(started.location));
+    const again = await c.call("GET", pathOf(started.location));
+    assert.equal(again.status, 302);
+    assert.equal(new URL(again.location).searchParams.get("bindingHash"), new URL(first.location).searchParams.get("bindingHash"));
+    const other = client(handler);
+    const denied = await other.call("GET", pathOf(started.location), { headers: {} });
+    assert.equal(denied.status, 403, "쿠키 없는 다른 브라우저는 거부된다");
+  });
+
+  test("콜백 → 로그인 완료 → 동의 → code까지 이어진다(fake Identity가 핸드오프를 넣고 콜백을 호출한다)", async () => {
+    const { ddb, handler } = await setup();
+    const c = client(handler);
+    const started = await c.call("GET", "/authorize", { query: authQuery("g3-c") });
+    const uid = uidOf(started.location);
+    await c.call("GET", pathOf(started.location));
+    const bind = c.cookieValue(BIND_COOKIE_NAME);
+    // Core 확정 API가 쓰는 핸드오프 모양(G2). 결합값은 쿠키와 uid로 계산한다.
+    const nonce = crypto.randomBytes(32).toString("base64url");
+    ddb.rawPut(HANDOFF, {
+      nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: bindingHash(bind, uid),
+      createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
+    });
+    const login = await c.call("GET", LOGIN_CB, { query: `?nonce=${nonce}&uid=${uid}` });
+    assert.equal(login.status, 303, "콜백은 nonce를 소비하고 재개로 보낸다");
+    assert.ok(!login.location.includes(nonce), "이동 주소에 nonce가 없다");
+    const resumed = await c.call("GET", pathOf(login.location));
+    assert.ok(resumed.location.startsWith(`${BASE}/`), "로그인 뒤 동의 프롬프트로 간다");
+    // 로그인 핸드오프 2단계가 동의 기록을 쓴 뒤, 클라이언트는 새 /authorize를 한 번 시작한다(계약 G1 (c)).
+    const restarted = await c.call("GET", "/authorize", { query: authQuery("g3-c") });
+    const back = await c.call("GET", pathOf(restarted.location));
+    assert.equal(back.status, 303);
+    const done = await c.call("GET", pathOf(back.location));
+    assert.ok(codeOf(done.location), "code가 나온다");
+    assert.ok(done.location.startsWith(CLAUDE_CALLBACK_URI));
+    // 재사용 방지: 같은 nonce로 콜백을 다시 치면 거부된다.
+    const replay = await client(handler).call("GET", LOGIN_CB, { query: `?nonce=${nonce}&uid=${uid}` });
+    assert.equal(replay.status, 403);
+  });
+
+  test("응답은 민감 캐시를 금지하고 Referrer를 막는다", async () => {
+    const { handler } = await setup();
+    const c = client(handler);
+    const started = await c.call("GET", "/authorize", { query: authQuery("g3-d") });
+    const step = await c.call("GET", pathOf(started.location));
+    assert.equal(step.headers["cache-control"], "no-store");
+    assert.equal(step.headers["referrer-policy"], "no-referrer");
+  });
+});
+
+describe("G3 로그인 시작: 필수 설정이 하나라도 없으면 503이고, 아무 것도 기록하지 않는다", () => {
+  for (const key of [OAUTH_OPTIONAL_ENV_NAMES.consentPath, OAUTH_OPTIONAL_ENV_NAMES.identityLoginUrl, OAUTH_OPTIONAL_ENV_NAMES.handoffTable]) {
+    test(`${key} 가 없으면 로그인 단계는 503이고 Identity로 가지 않으며 레코드·쿠키를 만들지 않는다`, async () => {
+      const { ddb, handler } = await setup({ drop: [key] });
+      const c = client(handler);
+      const started = await c.call("GET", "/authorize", { query: authQuery(`g3-x-${key}`) });
+      const uid = uidOf(started.location);
+      const step = await c.call("GET", pathOf(started.location));
+      assert.equal(step.status, 503);
+      assert.ok(!new URL(step.location || "https://x.invalid/").href.startsWith(IDENTITY_LOGIN), "Identity로 가지 않는다");
+      assert.equal(c.cookieValue(BIND_COOKIE_NAME), undefined, "bind 쿠키를 만들지 않는다");
+      const rec = (await ddb.client.send(new commands.GetCommand({ TableName: TOKEN, Key: { pk: `LoginInteraction#${uid}` }, ConsistentRead: true })))?.Item;
+      assert.equal(rec, undefined, "LoginInteraction 레코드를 만들지 않는다");
+    });
+  }
+});
