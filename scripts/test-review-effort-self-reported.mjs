@@ -43,9 +43,13 @@ for (const grade of ["gate", "high"]) {
   assert.equal(r.ok, false, `${grade}: self_reported 는 관측 강도로 인정하지 않아 거부해야 한다`);
   assert.equal(r.reason, RECEIPT_REASON.evidence, `${grade}: 거부 사유는 EVIDENCE_INSUFFICIENT 여야 한다`);
 }
-const standardSelf = checkReceipt(claudeReceipt("standard", "self_reported"), expect, policy, null, null, opts);
-assert.equal(standardSelf.ok, true, "standard(ADVISORY) 의 self_reported 는 기존 동작과 같이 통과해야 한다(대조군)");
-n++; console.log("ok - RPL-544 (b): gate·high 의 self_reported 는 EVIDENCE_INSUFFICIENT 로 거부, standard(ADVISORY)는 기존 동작 유지");
+// RPL-544 P2 기대값 변경: 자기 신고는 관측 강도로 쓰지 않으므로 standard 도 더는 자기 신고 값으로 통과하지 않는다.
+// 병합 경로와 같은 요청 적격성 옵션으로 판정할 때만 통과한다(요청 강도 standard 가 정책에 맞는 경우). 옵션 없는 판정은 UNKNOWN 으로 거부한다.
+const standardNoOpt = checkReceipt(claudeReceipt("standard", "self_reported"), expect, policy, null, null, opts);
+assert.equal(standardNoOpt.ok, false, "요청 적격성 옵션 없이는 자기 신고 standard 도 관측 강도로 인정하지 않는다(RPL-544 P2)");
+const standardSelf = checkReceipt(claudeReceipt("standard", "self_reported"), expect, policy, null, null, { ...opts, eligibilityEffort: "requested" });
+assert.equal(standardSelf.ok, true, "standard 의 self_reported 는 요청 적격성(병합 경로)으로 통과해야 한다(RPL-544 P2 대조군)");
+n++; console.log("ok - RPL-544 (b): gate·high 의 self_reported 는 EVIDENCE_INSUFFICIENT 로 거부, standard 는 요청 적격성으로만 통과(P2)");
 
 // (c) Codex 실행 결과 바인딩이 맞는 관측은 runtime_observed 로 인정한다(러너 경로 대조군).
 const runnerResult = { status: "SUCCEEDED", threadId: "thr-1", turnId: "turn-1", processTreeExitConfirmed: true,
@@ -67,7 +71,7 @@ n++; console.log("ok - RPL-544 (c): Codex 실행 결과 바인딩이 맞으면 r
 const legacy = claudeReceipt("gate", "runtime_observed");
 assert.equal(receiptShapeProblem(legacy), null, "기존 형식 레코드는 형식 오류 없이 읽혀야 한다");
 assert.equal(effortFields(legacy).evidence, "self_reported", "기존 claude runtime_observed(바인딩 없음)는 self_reported 로 읽혀야 한다");
-assert.equal(effortFields(legacy, { strict: true }).effective, "UNKNOWN", "STRICT 등급(gate)에서는 그 자기 신고 강도를 관측 강도로 인정하지 않아야 한다");
+assert.equal(effortFields(legacy).effective, "UNKNOWN", "자기 신고 강도는 등급과 무관하게 관측 강도로 인정하지 않아야 한다(RPL-544 P2)");
 const legacyGate = checkReceipt(legacy, expect, policy, null, null, opts);
 assert.equal(legacyGate.ok, false, "기존 claude runtime_observed(바인딩 없음) gate 영수증은 거부되어야 한다");
 assert.equal(legacyGate.reason, RECEIPT_REASON.evidence);

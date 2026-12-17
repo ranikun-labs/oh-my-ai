@@ -4,12 +4,12 @@
 //   요청 모델·요청 강도 적격성, 독립성, 판정, HEAD, 등급 하향, Delta 규칙은 현행과 같다(같은 checkReceipt 를 그대로 쓴다).
 //   요청 강도를 판단할 수 없으면(형식 밖·UNKNOWN) 후보 규칙도 적용하지 않는다(자동 적격 처리 금지).
 //   외부 검수 기록은 대상이 아니다(현행 외부 규칙 그대로).
-// 이 규칙은 이 파일 안에서만 쓴다. 병합 경로(verifyReviewReceipt·병합 가드·pr-finish)에 연결하지 않는다.
+// RPL-544 P2 이후 같은 규칙(요청 적격성)이 병합 경로(verifyReviewReceipt)에도 쓰인다. 이 파일은 그 전후 차이를 읽기 전용으로 비교할 뿐이다.
 // 오프라인 사실만 쓴다: 파일 쓰기·GitHub 호출 없음. PR 실제 HEAD·base·CI·Owner 승인은 확인하지 않으므로 UNKNOWN(오프라인)이다.
 import fs from "node:fs";
 import path from "node:path";
 import { EFFORT_LEVELS } from "./model-policy.mjs";
-import { checkReceipt, buildCheckContext, effortFields, requestedEligibilityApplies, EFFORT_UNKNOWN, EXTERNAL_PROVIDER, RECEIPT_REASON, EVIDENCE_PATH } from "./review-receipt.mjs";
+import { checkReceipt, buildCheckContext, effortFields, requestedEligibilityApplies, EFFORT_UNKNOWN, EXTERNAL_PROVIDER, RECEIPT_REASON } from "./review-receipt.mjs";
 
 export const OFFLINE_UNKNOWN = "UNKNOWN(오프라인)";
 // 과거 예외 병합 기록. 재평가 결과와 무관하게 "정상 검수 완료"로 표기하지 않는다.
@@ -55,8 +55,7 @@ export function replayReceipts({ entries, policy, privatePolicy = null, branchPo
         || (r.review_kind === "delta" && Array.isArray(ctx?.fulls) && ctx.fulls.some(requestedEligibilityApplies));
       candidate = brief(checkReceipt(r, expect, policy, privatePolicy, ctx, { ...opts, eligibilityEffort: "requested" }));
       candidate.basis = usesRequested ? "requested-eligibility" : "current";
-      // 요청 적격성으로 통과한 결과에 관측 증거 라벨이 붙지 않게 한다(관측은 UNKNOWN 그대로).
-      if (candidate.ok && usesRequested && candidate.evidence !== EVIDENCE_PATH.unknownAdvisory) candidate.evidence = EVIDENCE_PATH.unknownNoCondition;
+      // 요청 적격 라벨(requested-eligible)은 checkReceipt 가 낸다. 관측 강도는 UNKNOWN 그대로다.
     } catch (err) {
       items.push({ file: e.file ?? null, pr: r.pr, error: err.message, category: "error", intended: false, weakening: [] });
       continue;
