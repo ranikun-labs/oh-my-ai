@@ -10,6 +10,7 @@
 //      없으면 access_denied로 끝낸다(fail-closed).
 // 로그인 성공이나 handoff의 consentedAt만으로는 허용하지 않는다. 판정은 동의 기록을 직접 읽어 한다.
 // 승인 POST나 CSRF 토큰은 없다. 이 경로는 상태를 바꾸는 입력을 받지 않는다(동의 기록은 Identity만 쓴다).
+import { RECONNECT_GUIDE } from "./user-guide.mjs";
 import { readCookie, INTERACTION_COOKIE } from "./identity-bridge.mjs";
 import { isValidConsent } from "./consent-store.mjs";
 import { judgeAccount } from "./account-policy.mjs";
@@ -18,7 +19,7 @@ import { DEFAULT_CLOCK_SKEW_SECONDS, grantConsentScope, issuanceKey, issuanceSna
 const isNumber = (v) => typeof v === "number" && Number.isFinite(v);
 const NO_STORE = { "content-type": "application/json", "cache-control": "no-store" };
 const json = (statusCode, payload) => ({ statusCode, headers: NO_STORE, body: JSON.stringify(payload) });
-const DENIED = () => json(403, { error: "consent_denied" });
+const DENIED = () => json(403, { error: "consent_denied", guide: RECONNECT_GUIDE });
 const UNAVAILABLE = () => ({ statusCode: 503, headers: { ...NO_STORE, "retry-after": "5" }, body: JSON.stringify({ error: "StorageUnavailable", error_description: "저장소가 일시적으로 응답하지 않는다. 잠시 후 다시 시도한다." }) });
 
 /**

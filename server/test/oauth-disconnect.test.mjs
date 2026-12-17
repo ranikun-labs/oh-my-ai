@@ -175,7 +175,9 @@ describe("연결 해제 소비(서비스): completed는 Family 폐기 증명과 
     fam.failRevokeIds.clear(); // 재시도에서는 폐기 장애가 풀렸다고 가정
     clock.t = 2000; // 재시도 시각은 다르지만 저장된 :d(1000)를 써야 한다
     const retry = await svc.consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY });
-    assert.equal(retry.status, "completed");
+    // MINOR-A: 범위 안 A는 폐기됐지만 B가 살아 있으므로 "완료"가 아니다(새로 해제를 안내한다). B는 여전히 폐기하지 않는다.
+    assert.equal(retry.status, "incomplete");
+    assert.equal(retry.newerConnection, true);
     assert.equal(retry.disconnectId, first.disconnectId);
     assert.ok(fam.revoked.has("g-A"));
     assert.equal(fam.revoked.has("g-B"), false, "B는 해제 시각 이후 발급이므로 보존");
@@ -573,7 +575,9 @@ describe("라운드 12 · 폐기 범위는 마커와 같은 :d(= 해제 시각 +
     fam.add(ACCOUNT, CLIENT, "at-d", 1010);
     fam.add(ACCOUNT, CLIENT, "after-d", 1011);
     const r = await service({ client, consent, familyRevoke: fam.familyRevoke, clock }).consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY });
-    assert.equal(r.status, "completed");
+    // MINOR-A: 범위 밖(:d + 1) grant가 살아 있으므로 "완료"가 아니다. 보존 자체(폐기하지 않음)는 그대로다.
+    assert.equal(r.status, "incomplete");
+    assert.equal(r.newerConnection, true);
     assert.deepEqual([...fam.revoked], ["at-d"]);
     assert.equal(consent.calls[0].disconnectedAt, 1000, "마커 인자는 해제 시각이고, 가산은 기록 쪽이 한다");
   });
