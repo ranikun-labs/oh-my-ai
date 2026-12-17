@@ -205,6 +205,14 @@ ledger is that missing history.
   `invariant_key`, `class`, `strategy` (one line), optional `head_sha`, and a
   timestamp. Prompts, command output, and secrets are not stored. Unknown fields
   are dropped. Each scope has an entry cap.
+- `scope` normalization: an uppercase Jira key (`RPL-534`) is kept as is. A
+  lowercase Jira-shaped value (`rpl-534`, `task-12`) is rejected (`scope_invalid`).
+  Any other value is lowercased (`Task.A` -> `task.a`).
+- Stored events are validated on every read. Each `kind` allows only its own
+  fields, with a sequential `seq`, a parseable `ts`, and the same value and
+  format rules as on write. Any mismatch means the whole file is treated as
+  corrupt (`ledger_corrupt`). The file is not overwritten and no decision is
+  made from it. There is no path that silently ignores a bad event as ALLOW.
 - `invariant_key` format: lowercase letters, digits, `:`, `-`, `_`, with a length
   cap. A missing key returns `UNKNOWN` (key missing). It is not a STOP.
 - Counting is per `(scope, invariant_key)`. Different keys never count against
@@ -217,7 +225,26 @@ ledger is that missing history.
     event. It restarts the count for that key from the new strategy.
   - 2nd occurrence of the same key under the new strategy: `CHECKPOINT`
     (independent design review), not a retry.
-- `clear` (by, reason) is an audit event. It starts a new segment for the scope.
+- `approach-change` is rejected in two cases (exit code 1, nothing recorded):
+  - The current decision is `CHECKPOINT`. A strategy change cannot clear a
+    CHECKPOINT (`approach_change_checkpoint_active`).
+  - `new_strategy` equals a strategy already tried or approved for the same
+    `(scope, invariant_key)`, compared after trim, whitespace collapse, and
+    lowercasing (`approach_change_duplicate_strategy`).
+- `clear` is rejected for every caller (`clear_owner_recovery_required`). A `by`
+  string is not authorization, and no trusted approval path exists yet.
+- Owner manual recovery (AI must not run these steps):
+  1. Owner stops the Writer and any runs for the affected scope.
+  2. Owner moves the ledger file (`diagnostics/failure-ledger.json` under the
+     worktree namespace of the user-local state root) to a private archive.
+     The archive is kept, not deleted, so the history can be audited.
+  3. Owner records the reason in the Jira ticket. Then the next Writer starts
+     from an empty ledger, with a new Owner-approved strategy in the brief.
+  Moving the file also clears a CHECKPOINT. Use it only with Owner approval.
+- Cap (`scope_entry_limit`, 200 events per scope): when the cap is reached, the
+  ledger refuses new records and exits 1 with a CRITICAL message. Existing
+  events are kept. Nothing is deleted automatically. Recovery is the Owner manual
+  procedure above.
 - A CRITICAL_REPORT is an input for the Owner. It is not a request for Owner
   approval. The new strategy is the `approach-change` value, or
   "미정 — 다음 위임 전 approach-change 필요" if none exists.
