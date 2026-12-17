@@ -196,8 +196,14 @@ rule (`decideTwoFailureStop`) needs the previous failures as input, but no
 component stored them, so a repeat of the same invariant was never seen. The
 ledger is that missing history.
 
-- Storage: `scripts/lib/failure-ledger.mjs` writes one file per worktree under the
-  user-local state root (`resolveUserLocalStateLocation`). Writes run under
+- Storage: `scripts/lib/failure-ledger.mjs` writes one file per repository under the
+  user-local state root (`resolveUserLocalStateLocation`). The anchor is the main
+  worktree root (`dirname(git-common-dir)`), so every linked worktree, Resume, and
+  session of the same repository reads and writes the same ledger (RPL-542).
+  The anchor is resolved by `resolveLedgerAnchor`; a non-standard common dir
+  (bare repo, separate git dir) fails closed with `ledger_anchor_unavailable`.
+  Legacy per-worktree files written before RPL-542 are not migrated. The CLI gate
+  also reads the current worktree's legacy file (see "CLI 정지 게이트"). Writes run under
   `withPhysicalStateLock`. The events are logically append-only: nothing is
   edited or deleted. The physical file is rewritten atomically under the lock.
   Read compatibility: a `clear` event written by an older build is still read and
@@ -236,10 +242,10 @@ ledger is that missing history.
 - `clear` is rejected for every caller (`clear_owner_recovery_required`). A `by`
   string is not authorization, and no trusted approval path exists yet.
 - Owner manual recovery (AI must not run these steps):
-  - Impact scope: one ledger file holds every scope of one worktree
-    (`diagnostics/failure-ledger.json` under the worktree namespace of the
-    user-local state root). Moving that file affects all scopes in the worktree,
-    not only the scope being recovered.
+  - Impact scope: one ledger file holds every scope of one repository
+    (`diagnostics/failure-ledger.json` under the repository namespace of the
+    user-local state root, anchored at the main worktree). Moving that file affects
+    all scopes in the repository, not only the scope being recovered.
   - Whole-file move: allowed only when the Owner has checked every active STOP
     and CHECKPOINT in that file, and has stopped every run that depends on them.
     Then:
@@ -262,6 +268,23 @@ ledger is that missing history.
 - A CRITICAL_REPORT is an input for the Owner. It is not a request for Owner
   approval. The new strategy is the `approach-change` value, or
   "미정 — 다음 위임 전 approach-change 필요" if none exists.
+- CLI gate (RPL-542, `scripts/cross-runtime-codex-run.mjs`). This is the real Codex
+  execution path. The gate runs before any Writer spawn:
+  - It evaluates every invariant key of `writerLease.taskId` in the anchor ledger
+    and in the current worktree's legacy ledger. If any key is `STOP` or
+    `CHECKPOINT`, the request is `BLOCKED` (`FAILURE_LEDGER_STOP` or
+    `FAILURE_LEDGER_CHECKPOINT`, exit 3). Nothing is spawned.
+  - A read error, corrupt ledger, or unresolvable anchor is `BLOCKED`
+    (`FAILURE_LEDGER_UNAVAILABLE`, exit 3). It is never treated as PASS.
+  - Trade-off: the gate blocks the whole task scope, not only the failing key,
+    because the next run's key is unknown before it runs. Other tasks are not
+    affected. The gate does not key on SHA, Resume, or Writer identity, so those
+    changes do not reset the count.
+  - After a Writer `FAILED` result, when the recorded decision is `STOP` or
+    `CHECKPOINT`, the CLI exits 2 and adds `criticalReport` to the result. This is
+    the CRITICAL_REPORT input for the Owner.
+  - Known limit: failures recorded before RPL-542 in a legacy worktree file are not
+    counted in the anchor ledger. Only their active STOP/CHECKPOINT state blocks.
 - Limits: the ledger does not run a retry, does not read Git or CI state, and
   does not prove the root cause. It only counts what callers record. The state
   lives in the user-local directory, so it is not shared across machines.
