@@ -233,7 +233,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | `OAUTH_ACCOUNT_STATUS_TABLE` | `runtime-verifier.mjs:33` | 스크립트가 필수로 받는다 |
 | `OAUTH_RESOURCE_ID` | `runtime-verifier.mjs:34`, `:37` (https 형식) | 스크립트가 필수로 받는다 |
 | `OAUTH_ISSUER` | `assemble.mjs` (RPL-448) | 필수. 기본 `https://oauth.devai.ranikunlabs.com` |
-| `OAUTH_CLIENT_ID` | `assemble.mjs` | 필수. 공개 클라이언트 식별자 |
+| `OAUTH_CLIENT_ID` | `assemble.mjs` | 필수. 공개 클라이언트 식별자. 형식은 `^[A-Za-z0-9_-]{1,64}$`(G3 로그인 쿼리 형식과 같다, 배포 스크립트가 검사) |
 | `OAUTH_CONSENT_TABLE` | `assemble.mjs` | 필수. 기본값 `dev-platform-oauth-state`(동의 기록·인가 트랜잭션 공용). IAM §3에 추가 필요, 연결 PR |
 | `OAUTH_PROVIDER_JWK_PARAM` | `assemble.mjs` | 필수. SSM Parameter **이름**만 전달한다 (값 아님) |
 | `OAUTH_COOKIE_KEYS_PARAM` | `assemble.mjs` | 필수. SSM Parameter **이름**만 전달한다 (값 아님) |

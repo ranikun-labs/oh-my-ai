@@ -91,12 +91,13 @@ describe("G1 콜백 통합 · 실패 경로(세션을 만들지 않고, 새 /aut
     assert.equal(ddb.rawGet(STATE, { pk: pkFor("Interaction", UID) }).handoffConsumedAt, undefined);
   });
 
-  test("uid 불일치: 쿼리 uid가 쿠키 uid와 다르면 403, 아무것도 쓰지 않는다", async () => {
-    const { ddb, handler, req, finished } = setup();
+  // RPL-447 D1(Main 판단): 쿼리 uid는 판정에 쓰지 않는다. 쿠키 uid가 기준이므로 쿼리 uid가 달라도 쿠키 uid로 진행한다.
+  test("쿼리 uid가 쿠키 uid와 달라도 쿠키 uid로 진행한다(판정에 쓰지 않는다)", async () => {
+    const { handler, req, finished } = setup();
     const res = await handler(req(`?bridge=${NONCE}&uid=uid-other`));
-    assert.equal(res.statusCode, 403);
-    assert.equal(finished.length, 0);
-    assert.equal(handoffRow(ddb).consumedAt, undefined);
+    assert.equal(res.statusCode, 302);
+    assert.equal(finished.length, 1);
+    assert.equal(finished[0].uid, UID);
   });
 
   test("세대 불일치: 고정 세대가 저장된 동의와 다르면 2단계가 거부한다. 403과 새 /authorize 안내, 동의·AuthTx·Interaction은 그대로다", async () => {

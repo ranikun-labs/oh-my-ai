@@ -168,18 +168,20 @@ describe("interactionHandler: uid·쿠키 게이트 → 소비 → 세션 완료
     assert.equal(calls.n, 0);
   });
 
-  test("uid 불일치면 403이고 소비하지 않는다", async () => {
+  // RPL-447 D1(Main 판단, 계약 §10.2 콜백 쿼리는 nonce 하나): 쿼리 uid는 판정에 쓰지 않는다. 쿠키 uid가 기준이다.
+  test("쿼리 uid가 달라도 쿠키 uid로 판정하고 소비한다(finishInteraction이 없으니 503)", async () => {
     const calls = { n: 0 };
     const res = await make(okConsumer(calls))(req(`?bridge=${NONCE}&uid=other-uid`));
-    assert.equal(res.statusCode, 403);
-    assert.equal(calls.n, 0);
+    assert.equal(res.statusCode, 503);
+    assert.equal(calls.n, 1);
+    assert.equal(calls.args.bindingHash, bindingHash(BIND_SECRET, UID));
   });
 
-  test("uid 파라미터가 없어도 403이다", async () => {
+  test("쿼리 uid가 없어도 쿠키 uid로 판정하고 소비한다(finishInteraction이 없으니 503)", async () => {
     const calls = { n: 0 };
     const res = await make(okConsumer(calls))(req(`?bridge=${NONCE}`));
-    assert.equal(res.statusCode, 403);
-    assert.equal(calls.n, 0);
+    assert.equal(res.statusCode, 503);
+    assert.equal(calls.n, 1);
   });
 
   test("소비가 거부되면 403 login_denied이고 finishInteraction을 부르지 않는다", async () => {
