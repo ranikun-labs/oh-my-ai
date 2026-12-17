@@ -94,7 +94,7 @@ function client(handler) {
 }
 
 describe("G3 로그인 시작: 필수 설정이 모두 있을 때", () => {
-  test("동의 단계에서 로그인 프롬프트는 Identity 로그인 주소로 302하고, 쿼리는 3개뿐이며, 쿠키와 서버 레코드를 만든다", async () => {
+  test("동의 단계에서 로그인 프롬프트는 Identity 로그인 주소로 302하고, 쿼리는 4개뿐이며, 쿠키와 서버 레코드를 만든다", async () => {
     const { ddb, handler } = await setup();
     const c = client(handler);
     const started = await c.call("GET", "/authorize", { query: authQuery("g3-a") });
@@ -104,7 +104,8 @@ describe("G3 로그인 시작: 필수 설정이 모두 있을 때", () => {
     assert.equal(step.status, 302, "로그인 프롬프트는 Identity로 302한다");
     const loc = new URL(step.location);
     assert.equal(`${loc.origin}${loc.pathname}`, IDENTITY_LOGIN, "목적지는 설정값 하나뿐이다");
-    assert.deepEqual([...loc.searchParams.keys()].sort(), ["bindingHash", "clientId", "interactionUid"], "쿼리는 세 개뿐이다");
+    assert.deepEqual([...loc.searchParams.keys()].sort(), ["bindingHash", "clientId", "interactionUid", "scope"], "쿼리는 네 개뿐이다(계약 #116 G3)");
+    assert.equal(loc.searchParams.get("scope"), "mcp:read", "scope는 정규화된 interaction 저장값이다");
     assert.equal(loc.searchParams.get("clientId"), CLIENT_ID);
     assert.equal(loc.searchParams.get("interactionUid"), uid);
     const bind = c.cookieValue(BIND_COOKIE_NAME);
@@ -133,6 +134,7 @@ describe("G3 로그인 시작: 필수 설정이 모두 있을 때", () => {
     const again = await c.call("GET", pathOf(started.location));
     assert.equal(again.status, 302);
     assert.equal(new URL(again.location).searchParams.get("bindingHash"), new URL(first.location).searchParams.get("bindingHash"));
+    assert.equal(new URL(again.location).searchParams.get("scope"), new URL(first.location).searchParams.get("scope"), "재진입도 같은 scope를 보낸다");
     const other = client(handler);
     const denied = await other.call("GET", pathOf(started.location), { headers: {} });
     assert.equal(denied.status, 403, "쿠키 없는 다른 브라우저는 거부된다");
@@ -149,7 +151,7 @@ describe("G3 로그인 시작: 필수 설정이 모두 있을 때", () => {
     const nonce = crypto.randomBytes(32).toString("base64url");
     ddb.rawPut(HANDOFF, {
       nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: bindingHash(bind, uid),
-      createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
+      createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, scope: "mcp:read", consentedAt: now() - 1,
     });
     // 계약 §10.2: 콜백 쿼리는 nonce 하나다. uid는 보내지 않는다(결합은 쿠키 uid와 bindingHash가 맡는다).
     const login = await c.call("GET", LOGIN_CB, { query: `?nonce=${nonce}` });
@@ -179,7 +181,7 @@ describe("G3 로그인 시작: 필수 설정이 모두 있을 때", () => {
     const nonce = crypto.randomBytes(32).toString("base64url");
     ddb.rawPut(HANDOFF, {
       nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: bindingHash(bind, uid),
-      createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
+      createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, scope: "mcp:read", consentedAt: now() - 1,
     });
     const login = await c.call("GET", LOGIN_CB, { query: `?nonce=${nonce}&uid=uid-from-query` });
     assert.equal(login.status, 303, "쿼리 uid는 무시하고 쿠키 uid로 진행한다");
@@ -200,7 +202,7 @@ describe("G3 로그인 시작: 필수 설정이 모두 있을 때", () => {
       const nonce = crypto.randomBytes(32).toString("base64url");
       ddb.rawPut(HANDOFF, {
         nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: bindingHash(bind, uid),
-        createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
+        createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, scope: "mcp:read", consentedAt: now() - 1,
       });
       mutate(c);
       const login = await c.call("GET", LOGIN_CB, { query: `?nonce=${nonce}` });

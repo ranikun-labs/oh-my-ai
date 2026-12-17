@@ -27,7 +27,7 @@ const COOKIE = `_interaction=${UID}; __Host-devai_bind=${BIND_SECRET}`;
 function setup({ cookie = COOKIE, pinned = false, consentVersion } = {}) {
   const ddb = createFakeDynamo({ schemas: { [HANDOFF]: Object.freeze(["nonceHash"]), [STATE]: Object.freeze(["pk"]), [CONS]: Object.freeze(["pk"]) } });
   ddb.rawPut(HANDOFF, {
-    nonceHash: sha256Hex(NONCE), purpose: LOGIN_BRIDGE_PURPOSE, accountId: ACCOUNT, clientId: CLIENT, interactionUid: UID,
+    nonceHash: sha256Hex(NONCE), purpose: LOGIN_BRIDGE_PURPOSE, scope: "mcp:read", accountId: ACCOUNT, clientId: CLIENT, interactionUid: UID,
     bindingHash: bindingHash(BIND_SECRET, UID), createdAt: NOW - 1, expiresAt: NOW + 60, consentedAt: NOW - 2,
   });
   ddb.rawPut(STATE, { pk: pkFor("Interaction", UID), uid: UID });
@@ -38,7 +38,7 @@ function setup({ cookie = COOKIE, pinned = false, consentVersion } = {}) {
   if (consentVersion !== undefined) {
     ddb.rawPut(CONS, { pk: consentKey(ACCOUNT, CLIENT), accountId: ACCOUNT, clientId: CLIENT, consentRef: "ref-old", consentedAt: NOW - 100, consentVersion });
   }
-  const consumer = createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF, now: () => NOW });
+  const consumer = createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF, now: () => NOW, accountStatusOf: async () => ({ accountStatus: "ACTIVE", devAiAccess: "GRANTED" }) });
   const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS });
   const finished = [];
   const handler = createLoginInteractionHandler({

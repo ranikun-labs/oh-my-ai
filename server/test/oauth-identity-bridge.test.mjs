@@ -19,8 +19,9 @@ function setup({ purpose = LOGIN_BRIDGE_PURPOSE, expiresAt = NOW + 60, consented
   if (purpose !== null) item.purpose = purpose; // null이면 purpose 속성을 넣지 않는다
   if (consented) item.consentedAt = NOW - 2;
   if (consumedAt !== undefined) item.consumedAt = consumedAt;
+  if (purpose === LOGIN_BRIDGE_PURPOSE) item.scope = "mcp:read";
   ddb.rawPut(HANDOFF, item);
-  const consumer = createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF, now: () => NOW });
+  const consumer = createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF, now: () => NOW, accountStatusOf: async () => ({ accountStatus: "ACTIVE", devAiAccess: "GRANTED" }) });
   return { ddb, consumer };
 }
 
@@ -74,7 +75,7 @@ describe("login_bridge 소비 (계약 §10.2 4단계, §17.2.b 조건식 + purpo
   test("Identity·저장소 장애(스로틀)는 503 StorageUnavailable 오류다", async () => {
     const { ddb } = setup();
     const throttled = { config: ddb.client.config, send: async () => { throw Object.assign(new Error("t"), { name: "ProvisionedThroughputExceededException" }); } };
-    const consumer = createLoginBridgeConsumer({ client: throttled, commands, tableName: HANDOFF, now: () => NOW });
+    const consumer = createLoginBridgeConsumer({ client: throttled, commands, tableName: HANDOFF, now: () => NOW, accountStatusOf: async () => ({ accountStatus: "ACTIVE", devAiAccess: "GRANTED" }) });
     await assert.rejects(consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT_ID }), (err) => err instanceof StorageUnavailableError);
   });
 
@@ -91,7 +92,7 @@ describe("interactionHandler: uid·쿠키 게이트 → 소비 → 세션 완료
   const OTHER_SECRET = "other-browser-secret-".padEnd(43, "y");
   const interactionRec = (over = {}) => ({ purpose: "login", uid: UID, cid: "tx-bridge-000000001", clientId: CLIENT_ID, resource: "https://mcp.example.test/mcp", scope: "mcp:read", bindSecretHash: storedBindSecretHash(BIND_SECRET), expiresAt: NOW + 600, ...over });
   const COOKIE = `_interaction=${UID}; __Host-devai_bind=${BIND_SECRET}`;
-  const okConsumer = (calls) => ({ consume: async (args) => { calls.n += 1; calls.args = args; return { ok: true, accountId: ACCOUNT, clientId: CLIENT_ID, consentedAt: NOW, interactionUid: UID }; } });
+  const okConsumer = (calls) => ({ consume: async (args) => { calls.n += 1; calls.args = args; return { ok: true, accountId: ACCOUNT, clientId: CLIENT_ID, consentedAt: NOW, interactionUid: UID, scope: "mcp:read" }; } });
   const make = (consumer, extra = {}) => createLoginInteractionHandler({
     consumer, callbackPath: CB, nonceParam: "bridge",
     loadInteraction: async () => interactionRec(),
@@ -250,7 +251,8 @@ describe("disconnect 핸드오프 소비 (계약 §10.2.b purpose = disconnect �
     const ddb = createFakeDynamo({ schemas: { [HANDOFF]: Object.freeze(["nonceHash"]) } });
     const item = { nonceHash: sha256Hex(NONCE), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: BINDING, createdAt: NOW - 1, expiresAt: NOW + 60, purpose, interactionUid: "iuid-1" };
     if (withKey) item.disconnectKey = disconnectKey;
-    ddb.rawPut(HANDOFF, item);
+    if (purpose === LOGIN_BRIDGE_PURPOSE) item.scope = "mcp:read";
+  ddb.rawPut(HANDOFF, item);
     return createDisconnectHandoffConsumer({ client: ddb.client, commands, tableName: HANDOFF, now: () => NOW });
   }
 
@@ -276,5 +278,56 @@ describe("disconnect 핸드오프 소비 (계약 §10.2.b purpose = disconnect �
   test("disconnectKey가 없는 핸드오프는 거부다", async () => {
     const consumer = setupDisconnect({ withKey: false });
     assert.deepEqual(await consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT_ID }), DENIED);
+  });
+});
+
+describe("scope 결합 (계약 §10.2 #116 G5, 미발효 · RPL-447)", () => {
+  const UID = "test-only-interaction-uid";
+  const CB = "/interaction/login-callback";
+  const BIND_SECRET = "test-only-bind-secret-".padEnd(43, "x");
+  const COOKIE = `_interaction=${UID}; __Host-devai_bind=${BIND_SECRET}`;
+  const rec = (scope) => ({ purpose: "login", uid: UID, cid: "tx-bridge-000000001", clientId: CLIENT_ID, resource: "https://mcp.example.test/mcp", scope, bindSecretHash: storedBindSecretHash(BIND_SECRET), expiresAt: NOW + 600 });
+  const run = async (handoffScope, interactionScope) => {
+    const counts = { step2: 0, finish: 0 };
+    const handler = createLoginInteractionHandler({
+      consumer: { consume: async () => ({ ok: true, accountId: ACCOUNT, clientId: CLIENT_ID, consentedAt: NOW, interactionUid: UID, scope: handoffScope }) },
+      callbackPath: CB, nonceParam: "bridge", loadInteraction: async () => rec(interactionScope),
+      step2: { commit: async () => { counts.step2 += 1; return { ok: true }; } },
+      finishInteraction: async () => { counts.finish += 1; return { statusCode: 302, headers: {} }; },
+      now: () => NOW,
+    });
+    const res = await handler({ path: CB, query: `?bridge=${NONCE}`, headers: { cookie: COOKIE } });
+    return { res, counts };
+  };
+  test("scope가 같으면 통과한다(순서·중복이 달라도 정규화 후 같으면 통과)", async () => {
+    assert.equal((await run("mcp:read", "mcp:read")).res.statusCode, 302);
+    const r = await run("a:x b:y", "b:y a:x a:x");
+    assert.equal(r.res.statusCode, 302);
+  });
+  test("scope가 다르면 restartDenied이고 step2(동의 세대·Grant 경로)와 세션 완료를 부르지 않는다", async () => {
+    const { res, counts } = await run("mcp:read mcp:write", "mcp:read");
+    assert.equal(res.statusCode, 403);
+    assert.match(JSON.parse(res.body).error_description, /처음부터/);
+    assert.deepEqual(counts, { step2: 0, finish: 0 });
+  });
+  test("핸드오프에 scope가 없으면 restartDenied이고 step2·세션 완료를 부르지 않는다", async () => {
+    for (const hs of [undefined, "", "bad scope!"]) {
+      const { res, counts } = await run(hs, "mcp:read");
+      assert.equal(res.statusCode, 403);
+      assert.deepEqual(counts, { step2: 0, finish: 0 });
+    }
+  });
+  test("소비자는 핸드오프의 scope를 돌려주고, 없으면 undefined다", async () => {
+    const { consumer } = setup();
+    assert.equal((await consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT_ID })).scope, "mcp:read");
+    const { ddb } = setup({ purpose: LOGIN_BRIDGE_PURPOSE });
+    ddb.rawPut(HANDOFF, { nonceHash: sha256Hex(NONCE), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: BINDING, createdAt: NOW - 1, expiresAt: NOW + 60, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: NOW - 2 });
+    const c2 = createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF, now: () => NOW, accountStatusOf: async () => ({ accountStatus: "ACTIVE", devAiAccess: "GRANTED" }) });
+    assert.equal((await c2.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT_ID })).scope, undefined);
+  });
+  test("accountStatusOf 주입이 없으면 소비자 생성 단계에서 던진다(fail-closed)", () => {
+    const ddb = createFakeDynamo({ schemas: { [HANDOFF]: Object.freeze(["nonceHash"]) } });
+    assert.throws(() => createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF }), /계정 상태/);
+    assert.throws(() => createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF, accountStatusOf: "x" }), /계정 상태/);
   });
 });

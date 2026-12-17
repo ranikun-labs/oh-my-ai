@@ -105,7 +105,7 @@ function client(handler) {
 function seedHandoff(ddb, nonce) {
   ddb.rawPut(HANDOFF, {
     nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: bindingHash(BIND_SECRET, "x"),
-    createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
+    createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, scope: "mcp:read", consentedAt: now() - 1,
   });
 }
 
@@ -114,7 +114,7 @@ function simulateLoginStart(ddb, c, uid, nonce = NONCE) {
   ddb.rawPut(INTERACTION, { pk: `LoginInteraction#${uid}`, purpose: "login", clientId: CLIENT_ID, bindSecretHash: storedBindSecretHash(BIND_SECRET), expiresAt: now() + 600 });
   ddb.rawPut(HANDOFF, {
     nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: bindingHash(BIND_SECRET, uid),
-    createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
+    createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, scope: "mcp:read", consentedAt: now() - 1,
   });
   c.setCookie("__Host-devai_bind", BIND_SECRET);
 }
