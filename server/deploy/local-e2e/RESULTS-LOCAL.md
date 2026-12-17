@@ -484,3 +484,45 @@ INFO 3건: B-N5b-1i(계약 판단 대기), B-N5b-1ii(RC-2(c) 해당 판단, 검�
 
 ### B-ACCT-SWITCH
 - 7차와 같다: PASS(로그인 재요구 true)이나 흐름이 `oauth/session/end/confirm`에서 멈추고 코드는 발급되지 않았다. 이전 계정 X로 코드가 나가지 않은 것만 확인했다.
+
+## 9차 최종 로컬 E2E 결과 (run16, 2026-12-17) — 이번 Goal의 최종 로컬 결과
+
+### 조합과 방식
+- 인증 API 998210e(+914c76c, 통합 9df0b2d), OAuth ea1290c24b41eba45ac05ce9c7b326689829fc1b(코드는 53c250c와 같음), FE ffa8889. 하네스 HEAD(실행 시점) `47b4a101a533e04d6f9a8e0448d27987ae4b8f39`.
+- `down.sh` -> `up.sh`로 새로 띄운 환경 1회, **Identity 기동 방식 `lambda`(우회 없음)**. browser-full-e2e 1회, auth-e2e 1회 실행, 끝에 `down.sh`로 정리했다.
+- 결과: browser-full-e2e **PASS 45, FAIL 0, INFO 10**. auth-e2e **PASS 23, FAIL 0**.
+
+### B-OWNER E 기대값 정정
+- 정정 근거: OAuth 검수자의 정적 분석(확신도 높음)과 계약 platform-v2-auth-contract L1364 (b)(c), L1697(한 인가는 한 동의 세대에 속함). 같은 계정·클라이언트의 두 번째 `/authorize`는 재동의로 처리되어 새 Grant와 새 동의 세대(consentVersion)가 생기고 ClientEpoch가 +1 된다. 아직 교환하지 않은 첫 코드는 세션 결합(grantId 불일치)으로 `invalid_grant`가 되고 소비되지 않는다.
+- 이전 기대(첫 코드를 교환해 토큰을 얻음)는 OAuth 5f38f5f 시절 동작을 전제로 한 하네스 가정 오류였다. 8차 관측도 이 경로와 일치한다. 제품 동작이며 제품 결함으로 보지 않는다(계약과 맞음).
+- 새 기대와 결과(순서는 유지, 진단용 resource 불일치 교환은 올바른 교환 뒤로 옮김):
+  - B-OWNER E-1 PASS: 첫 코드 ec 교환은 400 `invalid_grant`, ec 항목 1개가 소비되지 않음(소비됨 0).
+  - B-OWNER E PASS: 두 번째 코드 ec2를 올바른 resource로 교환해 200, 새 AccessToken 1개의 accountId가 E의 sub와 같음.
+  - B-F5 PASS(이제 실제 증거): 교환에 성공한 같은 ec2를 다시 쓰면 400 `invalid_grant`. B-F5b PASS(관측): 재사용 전 MCP 200, 후 401.
+  - B-F7 PASS: resource 불일치 교환은 새 코드(ec3)로 하고 400 `invalid_target`(resource 불일치 시도가 코드를 소비하므로 다른 단계 앞에 두지 않는다).
+
+### consentVersion, ClientEpoch, 세션 grantId 전후 값 (E, 읽기 전용)
+| 시점 | consentVersion(뒤 8자) | ClientEpoch | 세션 grantId |
+|---|---|---|---|
+| 첫 /authorize 전 | Consent 없음 | epoch=3 | 세션 없음 |
+| ec 직후(첫 연결) | rBhsYqMw | epoch=3 | 세션 항목에 grantId 속성 없음(속성: accountId, uid, issuedAt, expiresAt) |
+| ec2 직후(두 번째 /authorize) | BtxnknsA(세대 바뀜) | epoch=4(+1) | 같음(grantId 속성 없음) |
+| 마지막(세 번째 /authorize 뒤) | -0ZYVa4A(또 바뀜) | epoch=5(+1) | 같음 |
+- 첫 연결은 Epoch를 올리지 않고(3 -> 3), 재연결(두 번째 이후 /authorize)마다 consentVersion이 새로 바뀌고 Epoch가 +1 이다. 검수자의 판단(재동의 때 Epoch +1)과 일치한다. 8차의 "Consent 그대로"는 항목 개수만 본 기록이었다.
+- 세션 항목에는 grantId 속성이 없어(속성은 accountId, uid, issuedAt, expiresAt) 세션의 grantId는 이 조회로 가를 수 없다(UNKNOWN). 새 Grant는 `icyXk5` -> `YgfN6r`로 생겼고 세션 id가 `op4ub5` -> `PQXD4O`로 바뀐 것은 관측했다.
+- ClientEpoch는 값이 하나뿐인 클라이언트 단위 행이다(E뿐 아니라 이전 사용자들의 재연결로도 3까지 올라와 있었다).
+
+### B-PQ: 진행 중인 인가가 다른 사용자의 재연결로 거부되는가 (진단, INFO, 판정 아님)
+- 방법: 사용자 P가 별도 브라우저 컨텍스트에서 `/authorize`를 시작해 로그인 화면까지 가고(AuthTx 고정), 그 사이 사용자 Q가 연결·재연결한 뒤(ClientEpoch 5 -> 6) P가 로그인·동의를 이어서 진행한다. 대조는 Q 개입 없이 같은 순서(B-PQ-1).
+- 대조(Q 없음): P는 로그인·동의 뒤 `claude.ai`로 `error=access_denied`("동의를 다시 받아야 한다")로 리다이렉트된다(새 사용자의 첫 흐름이 원래 이렇게 끝난다).
+- Q 개입: P는 `claude.ai`로 돌아가지 못하고 **`oauth.devai.../oauth/login/callback`에 JSON `{"error":"login_denied","guide":"연결이 완료되지 않았어요. Claude로 돌아가 다시 연결해 주세요."...}` 화면에서 멈췄다.** 즉 Q의 재연결(Epoch 상승) 뒤 P의 진행 중 인가는 클라이언트로 오류를 돌려주는 정상 종결이 아니라 다른 종착으로 거부되었다.
+- 한계: 대조 P도 첫 흐름이라 어느 쪽이든 코드는 받지 못한다. 그래서 "Q가 없었다면 P가 성공했을 것"까지는 증명하지 못한다. 이미 한 번 연결한 사용자 P(재연결 흐름)로 같은 시험을 하면 더 분명해진다(미실행, 후속). 관측된 것은 종착이 다르다는 점(클라이언트 리다이렉트 없는 JSON 거부 화면)이다. 클라이언트 단위 ClientEpoch 때문에 다른 사용자의 진행이 거부되는 MAJOR 후보는 이 관측과 모순되지 않는다. 판정은 OAuth 검수자 몫이다.
+
+### B-ACCT-SWITCH (보강 결과)
+- PASS(로그인 재요구 true)이나 근거는 여전히 약하다. 이번에는 세션 종료 확인 화면(`/session/end/confirm`)을 실제 사용자처럼 처리하려 했다. 그런데 그 화면은 버튼이 있는 확인 화면이 아니라 JSON `{"error":"origin_not_allowed","error_description":"허용되지 않은 Origin이어서 거부합니다."}`였다. 코드는 발급되지 않았고 Y 발급 여부와 동의 화면 표시 계정은 확인하지 못했다(X, Y 모두 false).
+- 원인은 미확정이다(UNKNOWN). 브라우저 최상위 이동에 Origin 헤더가 없어 제품이 거부하는 것일 수도 있고, 하네스 경로(게이트웨이)의 영향일 수도 있다. 이 판단과 보강은 OAuth 검수자와 후속 작업으로 넘긴다. 이전 계정 X로 코드가 나가지 않은 것만 확인했다.
+
+### 그 밖의 결과
+- B-D1 PASS, B-D2 PASS(7차와 같은 수치). B-FE-LOGIN·REFRESH·LOGOUT PASS. **B-FE-LOGOUT-FAMILY PASS, 되돌린 쿠키 수=1**(대조 200, 옛 쿠키 재사용 401).
+- B-F1a~f, B-LOCK-1~4 PASS, B-LOCK-5 INFO. B-X PASS(claude.ai 응답 0건).
+- INFO 10건: B-N5b-1i, B-N5b-1ii, B-F3b, B-LOCK-5(기존 4건)와 진단 6건(B-OWNER-E-DIAG-1, -2, -6, -7, B-PQ-1, B-PQ-2).
