@@ -463,3 +463,24 @@ INFO 3건: B-N5b-1i(계약 판단 대기), B-N5b-1ii(RC-2(c) 해당 판단, 검�
 - B-LOCK을 `lock-block.mjs`로 분리(browser-full과 단독 `lock-e2e.mjs`가 공유), 거짓 PASS 방지와 쿨다운 대기 수정.
 - B-FE-LOGOUT-FAMILY: 항목 이름에 "(실행기 탐침, FE 경로 아님)" 추가, 쿠키 수집 결함 수정, 0개면 BLOCKED.
 - auth-e2e F1c `===`. B-OWNER 노트에 교환 응답 기록.
+
+## 8차 진단 재실행 결과 (run15, 2026-12-17, browser-full-e2e 1회)
+
+- 조합: 인증 API 998210e(+914c76c, 통합 9df0b2d), OAuth ea1290c24b41eba45ac05ce9c7b326689829fc1b(문서만 바뀜, 코드는 53c250c와 같음), FE ffa8889. 하네스 HEAD 63fcb8d3. `down.sh` -> `up.sh`로 새로 띄웠고 Identity 기동 방식은 `lambda`(우회 없음)였다. 끝에 `down.sh`로 정리했다. auth-e2e는 실행하지 않았다.
+- 결과: PASS 42, FAIL 1, INFO 10(기존 INFO 5 + 진단 INFO 5).
+
+### B-FE-LOGOUT-FAMILY: 처음으로 유효하게 확인됨
+- PASS. 로그아웃 전 대조 호출 200, FE `logout()` 뒤 옛 refresh 쿠키를 되돌려 refresh 요청 401, **되돌린 쿠키 수=1**. 쿠키를 실제로 되돌렸으므로 서버 Family 폐기의 증거로 인정한다. 단 이 요청은 실행기 탐침이고 FE 경로 증명은 아니다(FE 경로는 B-FE-LOGOUT의 POST 200).
+
+### B-OWNER E: 원인 판단
+증거(읽기 전용 조회와 응답)
+- 두 번째 `/authorize`는 로그인도 동의도 다시 요구하지 않고 바로 새 코드를 냈다(steps 없음, oauth 303>303>303, LoginOnce 항목 0개로 소비 여부는 관측 불가). 새 Grant가 생겼다(첫 코드 `b54f76`/Grant `NirlM8`, 두 번째 코드 `7ddfc5`/Grant `Ex2whu`). 첫 Grant와 첫 코드는 사라지지 않고 남아 있다(코드는 미소비). Consent 항목은 계정당 1개(client)로 그대로다. AuthTx는 14에서 16, LoginInteraction은 7에서 8, Session은 새 것으로 교체(khgRKz -> ZjrYDp).
+- 첫 코드 `ec` 교환은 **400 `invalid_grant` "grant request is invalid"** 이고, 코드는 소비되지 않았다. 재사용 시도도 같은 응답이다(첫 코드가 처음부터 교환 불가). 그래서 토큰이 생기지 않았다.
+- 두 번째 코드 `ec2`를 resource 불일치로 교환하면 400 `invalid_target` "resource indicator is missing, or unknown"이고, 이 시도가 코드를 소비한다(`consumed`). 이어서 올바른 resource로 교환하면 `invalid_grant`가 나오는데, 이는 이미 소비된 탓이라 새 증거가 아니다(DIAG-5는 코드 소비 뒤 시도였다).
+판단
+- 하네스 결함이 아니라 **새 OAuth 동작과 하네스 시나리오 가정의 충돌**이다. 같은 계정·클라이언트로 두 번째 `/authorize`가 새 Grant를 만들면 아직 교환하지 않은 첫 코드는 `invalid_grant`가 된다(이전 OAuth 5f38f5f에서는 같은 단계가 PASS였다). 어느 저장 항목이나 검사가 첫 코드를 거부하는지(Grant 상태, Consent의 현재 grant 목록 등)는 읽기 전용 조회로 가르지 못했다(UNKNOWN).
+- 실제 클라이언트가 코드를 받기 전에 두 번째 `/authorize`를 하는 일은 드물어 영향은 작지만, 이것이 의도된 동작인지는 OAuth 검수자 판단이 필요하다. 의도라면 하네스를 "코드를 받으면 곧바로 교환"하는 순서로 바꾸는 것이 맞는데, 순서 변경은 여기서 하지 않았다(PASS를 만들기 위한 변경 금지 원칙).
+- 영향 항목: B-OWNER E FAIL 유지. B-F5는 첫 코드가 처음부터 무효라 "재사용 거부" 증거로 약하고, B-F5b는 INFO다.
+
+### B-ACCT-SWITCH
+- 7차와 같다: PASS(로그인 재요구 true)이나 흐름이 `oauth/session/end/confirm`에서 멈추고 코드는 발급되지 않았다. 이전 계정 X로 코드가 나가지 않은 것만 확인했다.
