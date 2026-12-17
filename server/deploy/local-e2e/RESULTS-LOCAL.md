@@ -200,3 +200,35 @@ D-6 우회(하네스 쪽): `SHIM_PROFILE_ONLY=local`로 같은 `SpringBootLambda
 | 시도 상한·쿨다운·만료 | 6(+INFO 3) | 0 | 0 |
 | 집계 health | 0 | 1 | 0 |
 | 동의 이후(코드·토큰·MCP 호출·OAuth refresh·회수) | 0 | 0 | BLOCKED(FE 동의 화면 준비 중 + Identity 동의 Bearer 미연결) |
+
+## 3차 (인증 API ca13f10 + #107 재병합, FE 24702174, OAuth 035af491) — API 수준
+
+고정: PS_AUTH_API_SHA=ca13f10435b9b0e21deb4fa995570e7aee27b412, integ 로컬 브랜치 integ/RPL-446-local-auth3 (085ef4b8, push 안 함).
+동의 설정(런북 dev-ai-auth-config.md): CONSENTCONFIRM_ENABLED=true, FEORIGIN, CONSENTCLIENTS_0_CLIENTID=local-e2e-test-client(로컬 테스트 전용), SCOPESCAP=mcp:read.
+D-6 우회(SHIM_PROFILE_ONLY=local + SPRING_CONFIG_IMPORT)는 이번에도 사용했다.
+실행: `LOCAL_E2E_RUN_DIR=<run> node full-flow-e2e.mjs` (실제 HTTP, 실제 DynamoDB Local, 가짜 응답 없음).
+
+| ID | 결과 | 근거 |
+|---|---|---|
+| N1 로그인 → Dev AI JWT | PASS | |
+| N2 OAuth 시작 uid·bindingHash | PASS | |
+| N3 consent/token(G4) | PASS | 200, expiresIn 300 |
+| N4 consent/confirm(G2) | PASS | 200 + nonce |
+| F-CT 동의 토큰 재사용 | PASS | 403 CSRF_INVALID |
+| F-SC confirm 범위 불일치, F-SC2 token 범위 상한 초과 | PASS | 400, 400 |
+| F-CL 미등록 clientId | PASS | 400 |
+| F-AU Bearer 없음 | PASS | 401 |
+| F-MCP0 MCP 무토큰 | PASS | 401 |
+| N5a 로그인 콜백(브라우저 쿠키 Path 규칙) | FAIL (결함 D-8) | 403 login_denied |
+| N5b 대조(첫 요청만 Path 무시) | BLOCKED (결함 D-9) | 303 3회 후 claude.ai로 error=access_denied, "동의를 다시 받아야 한다". 코드 없음 |
+| N6 토큰 교환, N7 MCP 도구, N8 refresh, N9 회수 후 거부 | BLOCKED | 코드 발급 불가 |
+| F-RR refresh 재사용, F-RC 회수 경쟁, F-EX 만료 토큰 | BLOCKED | 코드 발급 불가 |
+| 브라우저 수준 동의 | BLOCKED | FE 동의 버튼 "준비 중"(FE 수정 대기) |
+| D-2 집계 health | 여전히 503 | 변동 없음 |
+
+새 결함(수정하지 않고 보고만):
+- D-8 (OAuth identity-bridge.mjs createLoginInteractionHandler): `_interaction` 쿠키는 Path=/interaction/<uid>인데 콜백은 /oauth/login/callback이라 브라우저가 쿠키를 보내지 않는다. 쿠키가 없으면 login_denied. 실제 브라우저에서도 실패할 가능성이 높다.
+- D-9 (OAuth consent-flow.mjs deny 경로와 Identity 동의 기록): D-8을 우회해 콜백을 통과시켜도 로그인 뒤 동의 판정에서 access_denied. DynamoDB에는 Consent# 기록이 있고 AuthTx는 boundAt, boundRef까지 고정된 뒤 closedAt이 찍혔다. 고정 비교 또는 발급 예약(claimAuthorizationIssue)에서 거부된 것으로 보이나 정확한 분기는 UNKNOWN.
+- 만료 토큰 시험은 OAuth access TTL(30분)을 설정할 수 없어 DynamoDB Local의 저장된 토큰 만료 필드를 직접 수정하는 방식으로만 가능하다(실행 시 그렇게 표기). 이번 라운드는 코드 미발급으로 미실행.
+
+DEV E2E로 남는 것: 실제 SES, IAM, API Gateway(CORS 포함), SnapStart, 배포 도메인, 실제 외부 OAuth 클라이언트(Claude/ChatGPT).
