@@ -118,7 +118,7 @@ PASS는 **실제 DEV 대상에서 실행한 결과를 관측값으로 기록했�
 
 ### S5. Claude MCP OAuth 연결
 
-- 전제: S4 PASS. 플래그 ON. 동의 확정 API(G2, `POST /api/v1/auth/dev-ai/consent/confirm`)와 동의 확인 토큰(G4, `POST /api/v1/auth/dev-ai/consent/token`)은 계약 §10.2 #116 통합 블록을 따른다. G2는 Bearer 인증, 확인 토큰 검증·소비, 계정 상태 확인을 거쳐 핸드오프를 기록하며, 실패는 계약 오류 표(401·403·409·410·503·500)로 응답한다. 실행 전 해당 절과 대조한다.
+- 전제: S4 PASS. 플래그 ON. 동의 확정 API(G2, `POST /api/v1/auth/dev-ai/consent/confirm`)와 동의 확인 토큰(G4, `POST /api/v1/auth/dev-ai/consent/token`)은 계약 §10.2 #116 통합 블록을 따른다. G2 처리 순서: (1) Bearer 인증과 `accountId`·`jti` 확인 → (2) `account_status = ACTIVE`·`devAiAccess = GRANTED` 확인 → (2-a) 시계 검사 1차 → (3) G4 토큰 검증과 원자 1회 소비 → (3-a) 시계 검사 2차 → (4) 핸드오프 PutItem. 오류 표: 400·401·403·410·503·500(§10.2 #116 G2 오류 표). 실행 전 해당 절과 대조한다.
 - 절차:
   1. Claude 앱에서 커넥터 연결을 시작한다.
   2. 로그인 후 동의 화면에서 승인한다.
