@@ -1,0 +1,54 @@
+# 런타임별 규칙 강제 범위 매트릭스 (RPL-534 AC4)
+
+## 목적
+
+하네스 규칙 7개가 런타임마다 **실제로 막히는지**, **문서 안내뿐인지**를 한 표에서 확인한다.
+Owner와 AI가 "이 규칙은 기계가 막는가, 사람이 지켜야 하는가"를 같은 기준으로 보기 위한 표다.
+
+## 칸 값 범례
+
+| 값 | 뜻 |
+|---|---|
+| 강제 | 훅·가드·CLI가 실행 중 실제로 막는다. 강제 수단 칸에 `파일:줄` 근거가 있다. |
+| 서버 강제 | GitHub 규칙(ruleset)·필수 체크가 막는다. 어느 런타임에서 올려도 같은 결과다. |
+| 안내 | 문서·스킬 지시뿐이다. 기계가 막지 않는다. |
+| UNKNOWN | 이 작업에서 확인하지 못했다. 추정하지 않는다. |
+
+## 검증 수준 (각주)
+
+- 이 표의 모든 칸은 **정적 분석**이다. 설정 파일과 소스 줄을 읽어 근거를 잡았다.
+- 훅·CLI를 실제 실행해 차단을 관찰한 결과는 **런타임 관찰 NOT_RUN**이다. 이 작업에서는 실행하지 않았다.
+- 서버 측 칸은 2026-12-17에 `gh api` GET으로 ruleset을 직접 읽어 확인했다. RPL-534 코멘트의 기록은 작업 브리프 인용이며 원문 재확인은 NOT_RUN이다.
+- `protect-master-ref` ruleset은 활성 목록만 확인했고 세부 규칙은 NOT_RUN이다.
+
+## 매트릭스
+
+| 규칙 | 근거 Jira | Claude Code | Codex | ChatGPT(웹/앱, 하네스 훅 없음) | 강제 수단(파일:줄) | 비고 |
+|---|---|---|---|---|---|---|
+| 1. 같은 원인 2회 반복 시 정지 (실패 장부·CRITICAL_REPORT) | RPL-534, RPL-543(App Server 장부) | 안내 | 강제 | 안내 | scripts/lib/f4-execution-capability.mjs:526-549 (decideTwoFailureStop, 같은 invariant_key 2회면 STOP) / scripts/cross-runtime-codex-run.mjs:125-126 (FAILURE_LEDGER_STOP 차단) / scripts/cross-runtime-codex-run.mjs:131-132 (STOP·CHECKPOINT → exit 2) | Codex 강제는 `cross-runtime-codex-run.mjs` 러너 경유 실행에만 해당한다. Claude 설정(.claude/settings.json)에는 이 판정을 부르는 훅이 없다. App Server 경로(RPL-543)는 NOT_RUN. |
+| 2. 테스트 은폐 검사 (#486 테스트 계약 검사기) | #486 (Jira 키 UNKNOWN) | 서버 강제 | 서버 강제 | 서버 강제 | scripts/ci/check-test-contract-changes.mjs:311-315 (FAIL이면 exit 1) / .github/workflows/baseline-all-tests.yml:42-47 (PR 단계 실행) / ruleset 28459557·29543779·29543771의 필수 체크 "All scripts/test-* on Node 22" | PR 단계에서만 돈다(`if: pull_request`). 커밋 본문의 "테스트 계약 변경 근거" 자기 선언으로 우회 가능하다(check-test-contract-changes.mjs:313). 이 한계는 알려진 한계로 기록한다. |
+| 3. F4 시간 한도 Checkpoint | RPL-149(F4 역할 격리), 시간 한도 자체 근거 UNKNOWN | 안내 | UNKNOWN | 안내 | scripts/prompt-preflight-hook.mjs:14-15,58 (프롬프트에 시간 제한 문구가 없으면 경고만 한다. "차단하지 않는 안내"라고 명시) / scripts/lib/f4-execution-capability.mjs:611-626 (assessCheckpointResume, 재개 가능 여부 판정. 시간 한도 판정 아님) | 시간 한도(분)를 넘으면 자동으로 멈추는 코드는 찾지 못했다. Codex 쪽 시간 한도 강제 경로는 확인하지 못해 UNKNOWN으로 둔다. 프롬프트 훅의 연결 경로는 NOT_RUN. |
+| 4. 검수 영수증 병합 가드 (RPL-366·401 bind) | RPL-366, RPL-401 | 강제 | 안내 | 안내 | scripts/oh-my-ai.mjs:237-240 (Claude PreToolUse → evaluateMergeReceiptGuard) / scripts/lib/review-receipt-merge-guard.mjs:448-456 (deny 출력), :542 (verifyReviewReceipt 실패 시 deny) / .claude/settings.json:49-68 (Bash PreToolUse 등록) | Codex: codex/hooks.json:3-53에 PreToolUse가 없다. scripts/pr-finish.mjs에서 병합 가드 호출을 찾지 못했다. 서버 측에는 영수증 검사가 없다(ruleset 28459557 승인 수 0). ChatGPT 웹 병합은 방식만 rebase로 제한된다. |
+| 5. master/main 직접 push 차단 | RPL-185, RPL-264(dev 보호), RPL-534(ruleset) | 강제 | 서버 강제 | 서버 강제 | .claude/settings.json:25-41 (deny 문자열) / .claude/settings.json:50-66 (Bash PreToolUse → push-guard-hook.mjs) / scripts/push-guard-hook.mjs:16-20 (deny 출력) / scripts/lib/push-guard.mjs:19,224,235 (보호 브랜치 목록·차단) / ruleset 28459557(protect-master), 29543779(protect-dev), 29543771(protect-main): deletion·non_fast_forward·pull_request, bypass_actors 없음 | Codex 로컬에는 훅이 없다. 원격 규칙만 적용된다. 훅은 한 줄 명령 기준이므로 스크립트 파일·alias 경유는 못 본다(push-guard.mjs:11 자체 한계 명시). |
+| 6. Writer --role 검증 (RPL-542) | RPL-542 | 안내 | 강제 | 안내 | scripts/cross-runtime-codex-run.mjs:103 (--role → modelPolicyRole) / scripts/lib/model-policy.mjs:299-305 (역할 없음·미허용 시 DENY ROLE_NOT_ALLOWED) / scripts/lib/cross-runtime-codex-runner.mjs:198 (정책 입력으로 role 전달) | 역할은 정책 입력일 뿐 권한을 주지 않는다(cross-runtime-codex-run.mjs:95 주석). Claude 쪽 agent-manifest 역할 검사(scripts/lib/agent-manifest-guard.mjs:11,26)는 훅에 연결되지 않고 검증 스크립트 수동 실행과 테스트에서만 쓰인다. |
+| 7. 즉시 크리티컬 보고 | RPL-534 | 안내 | 강제 | 안내 | scripts/cross-runtime-codex-run.mjs:130-134 (STOP·CHECKPOINT인 FAILED 실행 → exit 2 + criticalReport 생성) / scripts/failure-ledger.mjs:4,64 (종료 코드 2 = CRITICAL_REPORT 출력) | 크리티컬 보고는 승인 요청이 아니다(cross-runtime-codex-run.mjs:73). 보고를 Owner에게 전달하는 단계는 기계 강제가 아니라 안내다. |
+
+## 요약
+
+- 기계가 실제로 막는 칸(강제): 규칙 1(Codex 러너 경유), 4(Claude), 5(Claude), 6(Codex 러너), 7(Codex 러너).
+- 서버가 막는 칸(서버 강제): 규칙 2(전 런타임), 5(Codex·ChatGPT 원격 기준).
+- 안내만 있는 칸: 규칙 3(Claude·ChatGPT), 규칙 4(Codex·ChatGPT), 규칙 1·6·7의 Claude·ChatGPT 칸.
+- 확인 못 한 칸(UNKNOWN): 규칙 3의 Codex.
+- Owner 결정 필요: 규칙 4의 서버 측 영수증 검사가 없다는 점. 필요하면 별도 티켓으로 올린다.
+
+## 서버 측 근거 (2026-12-17 GET 확인)
+
+| ruleset | 대상 | enforcement | bypass_actors | 필수 체크 | 병합 방식 |
+|---|---|---|---|---|---|
+| 28459557 protect-master | master (기본 브랜치) | active | 없음 | validate-source, All scripts/test-* on Node 22 | rebase만 |
+| 29543779 protect-dev | dev | active | 없음 | validate-source, All scripts/test-* on Node 22 | rebase만 |
+| 29543771 protect-main | main | active | 없음 | validate-source, All scripts/test-* on Node 22 | merge만 |
+| 29543776 protect-master-ref | master ref | active | 세부 NOT_RUN | 세부 NOT_RUN | 세부 NOT_RUN |
+
+- 공통: required_approving_review_count 0 (승인 수 0). 승인은 서버 규칙으로 요구하지 않는다. 승인 검사는 하네스 스크립트 영역이다.
+- 공통: `current_user_can_bypass`는 `never`로 응답했다.
