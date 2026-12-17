@@ -103,7 +103,7 @@ For a small approved low-risk scope, the authorized Writer completes the whole a
 
 Build every internal (Claude subagent) independent review request only through the `skills/agent-review` Main procedure and `skills/agent-review/references/review-prompt-template.md`; Writer id and Reviewer id are required in that prompt. The template's read-only rule forbids source, policy, and Jira edits only; it does not forbid recording the review receipt.
 
-Codex and external reviews are outside that Claude-subagent procedure. Each follows its own existing path (Codex review path, or the external review path in `skills/agent-review` 8b). Do not apply the `skills/agent-review` nonce/bind steps to them unless that path says so.
+Codex and external reviews are outside that Claude-subagent procedure. Codex review records must follow the `--codex-runner-result` requirement in `skills/agent-review/SKILL.md` section 8; external reviews follow `skills/agent-review/SKILL.md` section 8b. Codex and external review requests also include the Writer id, the Reviewer id, and the full fixed HEAD SHA. Do not apply the Claude nonce/bind steps of `skills/agent-review` to them.
 
 A Slice in `adaptive-goal-closure` is one READY task run as one batch. Each batch's Writer return must state: fixed HEAD (full SHA) or immutable patch; changed files; test and CI commands run with results (CI run link or ID); impact check; root causes fixed; NOT_RUN items with reason. Writer self-verification and CI PASS are separate from the independent Review and do not replace it.
 
