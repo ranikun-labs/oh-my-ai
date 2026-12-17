@@ -299,16 +299,26 @@ ledger is that missing history.
     - A FAILED run that records STOP or CHECKPOINT exits 2 with `criticalReport` (decision and
       occurrences). The report is an input for the Owner, not an approval request.
     - The Owner recovery boundary (whole-file move, single-scope edit) is unchanged.
-  - Operational verification boundary (RPL-542 m-01):
-    - `scripts/test-cli-failure-gate.mjs` is an integration test with injected deps. Its
-      wrapper adds `modelPolicyRole` and `runtimeCapabilities`. Those names are test-only.
-    - The operational CLI entry (`main` with default deps) does not supply
-      `modelPolicyRole` or `runtimeCapabilities`. The model policy gate in
-      `scripts/lib/model-policy.mjs` then returns DENY (`ROLE_NOT_ALLOWED` or
-      `RUNTIME_UNSUPPORTED`) before spawn. This wiring is not connected yet.
-    - So the operational check is NOT_RUN. A pass in the injected-deps test does not prove
-      the operational path. The fix is not to bypass the model policy or to invent
-      capabilities. The source of role and runtime evidence needs a separate decision.
+  - Role and runtime evidence on the operational path (RPL-542, Owner approved):
+    - `--role <R>` is required. A missing or empty value is a usage error (exit 2). The
+      CLI never infers a role from the lease or defaults one. The role is only the
+      model-policy input (`modelPolicyRole`). It grants no sandbox or lease right.
+      A role outside the policy is `ROLE_NOT_ALLOWED`, before spawn.
+    - Runtime capabilities come from the installed file through
+      `readInstalledCapabilities` (the same reader as `scripts/model-policy.mjs`). The CLI
+      does not take a capabilities file argument. `--runtime-capabilities` is a usage
+      error (exit 2).
+      - absent: `runtimeCapabilities` is undefined, so the runner returns
+        `RUNTIME_UNSUPPORTED` before spawn.
+      - invalid: `BLOCKED RUNTIME_CAPABILITIES_INVALID`, exit 3, before spawn.
+      - valid: passed to the runner as the runtime input.
+    - Writer Lease and owner approval checks are unchanged. They stay in the runner.
+    - `scripts/test-cli-failure-gate.mjs` drives the operational `main` with CLI args
+      and an installed-file fixture under `XDG_CONFIG_HOME`. It injects no runner deps.
+      It covers: STOP on the third run with two spawns, absent and invalid capabilities,
+      missing role, unknown role, and the rejected capabilities flag.
+    - Still NOT_RUN: a real Codex binary run. The tests use a stub Codex (`fake-codex.mjs`).
+      Real Claude and Codex execution and Resume are verified in a separate task.
 - Limits: the ledger does not run a retry, does not read Git or CI state, and
   does not prove the root cause. It only counts what callers record. The state
   lives in the user-local directory, so it is not shared across machines.

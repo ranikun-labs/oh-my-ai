@@ -399,16 +399,16 @@ try {
   await test("CLI entry dispatches a lease to Writer mode and no lease to the read-only contract", async () => {
     const f = fixture();
     const writerJson = JSON.stringify({ ...f.request, promptText: undefined });
-    const writer = await main(["--request", "r.json", "--prompt", "p.txt"],
-      request => runCodexRequest(request, f.deps), file => file === "r.json" ? writerJson : "prompt");
+    const writer = await main(["--request", "r.json", "--prompt", "p.txt", "--role", "writer"],
+      request => runCodexRequest(request, f.deps), file => file === "r.json" ? writerJson : "prompt", { env: f.deps.env });
     assert.equal(writer.exitCode, 0, JSON.stringify(writer.result));
     assert.equal(writer.result.status, "SUCCEEDED");
     assert.ok(writer.result.writer);
     const readOnlyJson = JSON.stringify({ mode: "NEW", model: "test-model", effort: "low", sandbox: "workspace-write",
       cwd: f.repo.wt, worktreeRoots: [f.repo.wt], timeoutMs: 5000, usageCeilingPercent: 80,
       configuredExecutablePath: node });
-    const readOnly = await main(["--request", "r.json", "--prompt", "p.txt"],
-      request => runCodexRequest(request, f.deps), file => file === "r.json" ? readOnlyJson : "prompt");
+    const readOnly = await main(["--request", "r.json", "--prompt", "p.txt", "--role", "writer"],
+      request => runCodexRequest(request, f.deps), file => file === "r.json" ? readOnlyJson : "prompt", { env: f.deps.env });
     assert.equal(readOnly.exitCode, 3);
     assert.equal(readOnly.result.code, "WRITER_LEASE_REQUIRED");
   });

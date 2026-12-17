@@ -12,6 +12,7 @@ import { main } from "./cross-runtime-codex-run.mjs";
 import { runCodexRequest, ownerApprovalDigest } from "./lib/cross-runtime-codex-runner.mjs";
 import { recordApproachChange } from "./lib/failure-ledger.mjs";
 import { resolveUserLocalStateLocation } from "./lib/user-local-state.mjs";
+import { CAPABILITIES_FILE } from "./lib/model-policy.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cli-failure-gate-"));
 const fake = fileURLToPath(new URL("./fake-codex.mjs", import.meta.url));
@@ -31,10 +32,14 @@ function activePolicy() {
 }
 const runtimeEvidence = () => ({ openai: { models: ["test-model"], efforts: ["low", "medium", "high"],
   modes: ["standard"], by_model: { "test-model": { efforts: ["low", "medium", "high"], modes: ["standard"] } } } });
-function policyFixture(dir) {
+// The operational CLI reads the installed files only: model-policy.json and runtime-capabilities.json under XDG_CONFIG_HOME.
+// capState: "valid" installs the evidence, "absent" installs nothing, "invalid" installs a file that is not JSON.
+function policyFixture(dir, capState = "valid") {
   const xdg = fs.mkdtempSync(path.join(dir, "xdg-"));
   fs.mkdirSync(path.join(xdg, "oh-my-ai"));
   fs.writeFileSync(path.join(xdg, "oh-my-ai", "model-policy.json"), JSON.stringify(activePolicy()));
+  if (capState === "valid") fs.writeFileSync(path.join(xdg, "oh-my-ai", CAPABILITIES_FILE), JSON.stringify(runtimeEvidence()));
+  if (capState === "invalid") fs.writeFileSync(path.join(xdg, "oh-my-ai", CAPABILITIES_FILE), "{not json");
   return xdg;
 }
 
@@ -68,7 +73,7 @@ function makeRepo() {
 }
 
 // One fixture per case. The spawn shim counts every Codex spawn in f.calls.
-function fixture(scenario, task) {
+function fixture(scenario, task, capState = "valid") {
   const repo = makeRepo();
   const revision = git(repo.wt, "rev-parse", "HEAD");
   const ownerApproval = { taskId: task, worktreePath: repo.wt, revision, scope: ["src/"] };
@@ -78,7 +83,7 @@ function fixture(scenario, task) {
   const record = path.join(root, `record-${++seq}.json`);
   const state = { scenario };
   const calls = [];
-  const env = { ...process.env, CODEX_HOME: home, XDG_CONFIG_HOME: policyFixture(root) };
+  const env = { ...process.env, CODEX_HOME: home, XDG_CONFIG_HOME: policyFixture(root, capState) };
   const shim = (exe, args, options) => {
     // Only a Codex run (`exec`) counts as a CLI call. Git helpers and the App Server probe pass through uncounted.
     if (exe !== node) return spawn(exe, args, options);
@@ -87,9 +92,10 @@ function fixture(scenario, task) {
       env: { ...options.env, FAKE_CODEX_SCENARIO: state.scenario, FAKE_CODEX_RECORD: record,
         FAKE_CODEX_PUSH_REMOTE: repo.remote } });
   };
+  // No modelPolicyRole or runtimeCapabilities here: the CLI supplies them from --role and the installed file.
   const deps = { spawn: shim, env, codexHome: home, tmpDir: root,
     killTree: async ({ child }) => { try { child.kill("SIGKILL"); } catch {} return true; },
-    stateRoot, modelPolicyRole: "writer", runtimeCapabilities: runtimeEvidence() };
+    stateRoot };
   const request = { writerLease: { taskId: task, attemptId: "attempt-1", worktreePath: repo.wt, ownerApproval,
     ownerApprovalRef: ownerApprovalDigest(ownerApproval) }, mode: "NEW", model: "test-model", effort: "low",
     timeoutMs: 5000, usageCeilingPercent: 80, configuredExecutablePath: node };
@@ -114,7 +120,8 @@ function withTask(request, task) {
 // Runs the real operational entry main() with the real runner. Ledger options are the only thing injected
 // besides the spawn stub, so the CLI, not the test, decides the ledger location.
 // `wrap` may replace the injected runner deps. The race case uses it to observe the ledger record call.
-async function cli(f, request = f.request, wrap = deps => deps) {
+// argTail defaults to the operator's role flag. Pass [] or other tails to test the CLI's own argument handling.
+async function cli(f, request = f.request, wrap = deps => deps, argTail = ["--role", "writer"]) {
   // A failed Writer leaves its out-of-scope edit in the worktree, and the existing dirty check then blocks
   // the next run. An operator would clean it first, so the helper does the same before each CLI call.
   const worktree = request.writerLease.worktreePath;
@@ -129,9 +136,10 @@ async function cli(f, request = f.request, wrap = deps => deps) {
   const promptPath = path.join(dir, "prompt.txt");
   fs.writeFileSync(requestPath, JSON.stringify(request));
   fs.writeFileSync(promptPath, "gate prompt");
-  const run = (req, ledgerDeps) => runCodexRequest(req, wrap({ ...f.deps, ...(ledgerDeps || {}) }));
-  return main(["--request", requestPath, "--prompt", promptPath], run, undefined,
-    { stateRootOverride: f.ledgerRoot, env: process.env });
+  // cliDeps carries the role and installed capabilities that the CLI derived; they are the only source here.
+  const run = (req, cliDeps) => runCodexRequest(req, wrap({ ...f.deps, ...(cliDeps || {}) }));
+  return main(["--request", requestPath, "--prompt", promptPath, ...argTail], run, undefined,
+    { stateRootOverride: f.ledgerRoot, env: f.deps.env });
 }
 
 const spawnCount = f => f.calls.length;
@@ -273,6 +281,60 @@ await test("RPL-542 a new HEAD SHA does not reset the count", async () => {
   const r = await cli(f, next);
   assert.equal(r.result.code, "FAILURE_LEDGER_STOP", JSON.stringify(r.result));
   assert.equal(spawnCount(f), before, "a new SHA must not spawn");
+});
+
+// RPL-542 operational-path cases (CLI args and installed-file fixtures only; no runner deps injected).
+await test("RPL-542 CLI: two FAILED runs spawn, the third is blocked by FAILURE_LEDGER_STOP and spawns nothing", async () => {
+  const f = fixture("edit_out_of_scope_worktree", "RPL-GATE-20");
+  await cli(f);
+  await cli(f);
+  assert.equal(spawnCount(f), 2, "the first two runs must spawn");
+  const r3 = await cli(f);
+  assert.equal(r3.exitCode, 3, JSON.stringify(r3.result));
+  assert.equal(r3.result.code, "FAILURE_LEDGER_STOP", JSON.stringify(r3.result));
+  assert.equal(spawnCount(f), 2, "the third run must not spawn");
+});
+
+await test("RPL-542 CLI: absent installed capabilities give RUNTIME_UNSUPPORTED before any spawn", async () => {
+  const f = fixture("ok", "RPL-GATE-21", "absent");
+  const r = await cli(f);
+  assert.equal(r.exitCode, 3, JSON.stringify(r.result));
+  assert.equal(r.result.code, "RUNTIME_UNSUPPORTED", JSON.stringify(r.result));
+  assert.equal(spawnCount(f), 0, "no spawn without capabilities");
+});
+
+await test("RPL-542 CLI: invalid installed capabilities give RUNTIME_CAPABILITIES_INVALID before any spawn", async () => {
+  const f = fixture("ok", "RPL-GATE-22", "invalid");
+  const r = await cli(f);
+  assert.equal(r.exitCode, 3, JSON.stringify(r.result));
+  assert.equal(r.result.status, "BLOCKED");
+  assert.equal(r.result.code, "RUNTIME_CAPABILITIES_INVALID", JSON.stringify(r.result));
+  assert.equal(spawnCount(f), 0, "no spawn with invalid capabilities");
+});
+
+await test("RPL-542 CLI: a missing --role is a usage error (exit 2) and spawns nothing", async () => {
+  const f = fixture("ok", "RPL-GATE-23");
+  const r = await cli(f, f.request, undefined, []);
+  assert.equal(r.exitCode, 2, JSON.stringify(r.result));
+  assert.ok(r.error && r.error.includes("--role"), "usage must name the role flag");
+  const empty = await cli(f, f.request, undefined, ["--role", ""]);
+  assert.equal(empty.exitCode, 2, "an empty role is a usage error too");
+  assert.equal(spawnCount(f), 0, "no spawn without a role");
+});
+
+await test("RPL-542 CLI: a role outside the policy is ROLE_NOT_ALLOWED before any spawn", async () => {
+  const f = fixture("ok", "RPL-GATE-24");
+  const r = await cli(f, f.request, undefined, ["--role", "ghost"]);
+  assert.equal(r.exitCode, 3, JSON.stringify(r.result));
+  assert.equal(r.result.code, "ROLE_NOT_ALLOWED", JSON.stringify(r.result));
+  assert.equal(spawnCount(f), 0, "no spawn for a role outside the policy");
+});
+
+await test("RPL-542 CLI: --runtime-capabilities is refused as a usage error and spawns nothing", async () => {
+  const f = fixture("ok", "RPL-GATE-25");
+  const r = await cli(f, f.request, undefined, ["--role", "writer", "--runtime-capabilities", "/tmp/unused.json"]);
+  assert.equal(r.exitCode, 2, JSON.stringify(r.result));
+  assert.equal(spawnCount(f), 0, "no file argument may replace the installed capabilities");
 });
 
 console.log(`cli failure gate tests passed: ${count}`);
