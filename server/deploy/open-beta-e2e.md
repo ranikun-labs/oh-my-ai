@@ -19,7 +19,7 @@ PASS는 **실제 DEV 대상에서 실행한 결과를 관측값으로 기록했�
 - DEV 시험 Adapter(인증 코드를 화면·응답·로그로 바로 보여주는 경로)를 거친 인증.
 - 자동 smoke의 읽기 전용 PASS만으로 대신하는 것(S0은 시작 조건일 뿐이다).
 
-필수 시나리오(S0~S12, S3a·S5a·S5b·S8a·S10a 포함)가 **전부 실제 PASS**여야 출시 판정이 된다. 하나라도 FAIL·BLOCKED·NOT_RUN이면 출시하지 않는다.
+필수 시나리오(S0~S12, S3a·S5a·S5b·S7-W·S7-M·S8a·S8b·S9a·S10a 포함)가 **전부 실제 PASS**여야 출시 판정이 된다. UNKNOWN으로 남은 항목이 있으면 출시 판정을 하지 않는다. 하나라도 FAIL·BLOCKED·NOT_RUN이면 출시하지 않는다.
 
 ### 표기
 
@@ -44,12 +44,14 @@ PASS는 **실제 DEV 대상에서 실행한 결과를 관측값으로 기록했�
 | G-2 | DEV 인프라 apply 완료 (Identity·Gateway·OAuth·MCP) | 대상 저장소 CD 실행 기록의 DEV apply 성공 | NOT_RUN (미확인) |
 | G-3 | `iss`·`aud` 값 확정 (DEV, 서비스별) | 계약 spec과 배포 설정이 같은 값인지 대조. 값 자체는 적지 않고 일치 여부만 기록 | NOT_RUN (미확인) |
 | G-4 | 기능 플래그 상태 확인 (`OAUTH_MCP_AUTH` 등) | `alpha-smoke.mjs`를 `ALPHA_EXPECT_FLAG=on`으로 실행 (S0) | NOT_RUN |
-| G-5 | DEV 코드 발송 Adapter 설정이 DEV 전용인지 확인 | Adapter 종류가 DEV 전용 경로이고 PROD 설정에 없음을 설정 파일로 대조 | NOT_RUN (미확인) |
+| G-5 | DEV 코드 발송 Adapter가 PROD에서 쓰이지 않음을 확인 | (a) PROD 설정 파일에 Adapter 키가 없는지 대조, (b) PROD 배포물에 Adapter 코드가 없는지 빌드 산출물로 확인, (c) 시험: PROD 설정 값을 넣었을 때 기동이 실패하는지 확인하고 기록. 계약 근거 조항은 확인 전 UNKNOWN | NOT_RUN (미확인) |
 | G-6 | 실제 SES 발신 경로 준비 (S3 1회 전용) | 발신 도메인 검증 상태와 테스트 수신함 준비. 발송 허용 범위 확인 | NOT_RUN (미확인) |
 | G-7 | 테스트 계정 준비 (실제 개인 이메일 금지, 전용 수신함) | 테스트 전용 수신함 1개와 자리표시자 식별자 | NOT_RUN |
 | G-8 | FE 연동 값 ON (DEV 대상 프로젝트, 모의 금지) | FE 설정에서 DEV API 주소가 실제 DEV를 가리키고 page.route 모의가 없는지 확인 | NOT_RUN (미확인) |
+| G-9 | Dev AI 경로 CORS credentials 허용 여부 결정 | 계약 §4.9 기준 Owner 결정이 필요한 미결 항목이다. 허용하면 허용 Origin은 `DEV_AI_FE_ORIGIN` 하나로 고정(wildcard 금지). 결정 전까지 S9a는 BLOCKED | NOT_RUN (Owner 미결) |
 
 - G-1~G-3 중 하나라도 미충족이면 **모든 시나리오는 BLOCKED**로 적고 실행하지 않는다.
+- G-9가 미결이면 S4(쿠키 전달)와 S9a(CORS·CSRF)는 BLOCKED로 적는다.
 - 현재 기준 상태: 계약 발효, DEV apply, 플래그, FE 연동 값이 확인되지 않았다. 실행 가능 여부는 확인 전까지 알 수 없다.
 
 ## 2. 시나리오
@@ -83,7 +85,8 @@ PASS는 **실제 DEV 대상에서 실행한 결과를 관측값으로 기록했�
 
 ### S3. 실제 SES 이메일 인증 (1회)
 
-- 전제: G-5·G-6 충족. **이 시나리오만 실제 SES 발송 경로를 쓴다.** DEV 시험 Adapter(코드를 응답·화면에 노출하는 경로)는 쓰지 않는다. DEV 코드 발송 Adapter는 PROD에서 쓸 수 없다.
+- 전제: G-5·G-6 충족. **이 시나리오만 실제 SES 발송 경로를 쓴다.** DEV 시험 Adapter(코드를 응답·화면에 노출하는 경로)는 쓰지 않는다.
+- 사전 점검(PROD 불가 확인, G-5와 같은 항목): (a) PROD 설정 파일에 Adapter 키가 없다, (b) PROD 배포물에 Adapter 코드가 없다, (c) PROD 설정 값을 넣은 시험 기동이 실패한다. 셋 중 하나라도 확인 못 하면 S3은 BLOCKED다.
 - 절차:
   1. 테스트 수신함에서 인증 메일을 받는다(SES 발송 확인).
   2. 메일의 인증 링크 또는 코드를 제출한다.
@@ -115,7 +118,7 @@ PASS는 **실제 DEV 대상에서 실행한 결과를 관측값으로 기록했�
 
 ### S5. Claude MCP OAuth 연결
 
-- 전제: S4 PASS. 플래그 ON. 원 초안의 "G4·G2" 표기는 게이트 ID의 의미가 확인되지 않았으므로, 실행 전 해당 게이트 정의와 대조한다.
+- 전제: S4 PASS. 플래그 ON. G2(로그인 Bridge 확정 API)와 G4(동의 확인 토큰)의 정의는 계약 §10.2.b를 따른다. 실행 전 해당 절과 대조한다.
 - 절차:
   1. Claude 앱에서 커넥터 연결을 시작한다.
   2. 로그인 후 동의 화면에서 승인한다.
@@ -128,8 +131,8 @@ PASS는 **실제 DEV 대상에서 실행한 결과를 관측값으로 기록했�
 
 - 전제: S5 PASS, 연결된 grant의 access 토큰 사본을 쓴다(사본은 시험 후 폐기).
 - 절차: access 토큰의 서명 또는 payload 일부를 변조해 `/mcp`를 호출한다.
-- 기대 결과: **403**으로 거부된다(초안 기준). 변조된 토큰으로 도구 목록이나 호출이 되지 않는다.
-- 증거: 상태 코드, 오류 코드. 토큰 원문 없음.
+- 기대 결과: 거부된다. 변조된 토큰으로 도구 목록이나 호출이 되지 않는다. 거부 상태 코드와 오류 코드는 계약 확인 후 기재한다. 계약에서 확인되지 않으면 UNKNOWN으로 기록하고 "거부됨" 자체만 판정한다.
+- 증거: 상태 코드, 오류 코드(또는 UNKNOWN), 토큰 원문 없음.
 - 실패 판정: 200 또는 도구 응답이 나오면 FAIL (출시 차단).
 
 ### S5b. 토큰 갱신 후 재시작 유지
@@ -148,29 +151,76 @@ PASS는 **실제 DEV 대상에서 실행한 결과를 관측값으로 기록했�
 - 증거: MCP 요청 상태 코드, 도구 오류 코드(없음). 호출 로그에 토큰 원문·인가 코드가 없어야 한다.
 - 실패 판정: 호출 실패, 로그에 토큰·인가 코드 노출이면 FAIL (즉시 중단).
 
-### S7. refresh 회전
+### S7. refresh 회전 (웹 쿠키 경로와 MCP OAuth 경로를 따로 판정)
 
-- 전제: S4 또는 S5 PASS로 얻은 refresh 토큰 RT1.
-- 절차: `/token`에 `grant_type=refresh_token`으로 RT1을 보낸다. 응답의 새 RT2를 저장한다.
-- 기대 결과: 새 access와 새 RT2가 발급된다. RT1은 이후 사용할 수 없다(회전, grace 없음).
+S7-W와 S7-M은 같은 규칙을 두 경로에 각각 적용한다. 두 경로의 family 키 공간은 분리되어 있다(계약 §4.9 MCP 와의 경계).
+
+#### S7-W. 웹 Dev AI refresh (HttpOnly 쿠키)
+
+- 전제: S4 PASS. 쿠키의 refresh를 RT1로 기록한다. G-9 충족.
+- 절차: 브라우저가 refresh 엔드포인트를 호출하게 한다(쿠키 자동 전송). 응답 쿠키의 새 값을 RT2로 기록한다.
+- 기대 결과: 새 access와 새 RT2가 발급된다. RT1은 이후 쓸 수 없다(회전, grace 없음). 응답에 `Cache-Control: no-store`가 있다.
+- 증거: 응답 상태 코드, Set-Cookie 속성 이름(값 제외), `Cache-Control` 값.
+- 실패 판정: 회전되지 않거나 RT1이 계속 통과하면 FAIL.
+
+#### S7-M. MCP OAuth refresh
+
+- 전제: S5 PASS. MCP 발급 RT를 M1으로 기록한다.
+- 절차: `/token`에 `grant_type=refresh_token`으로 M1을 보낸다. 응답의 새 RT M2를 기록한다.
+- 기대 결과: 새 access와 M2가 발급된다. M1은 이후 쓸 수 없다(회전, grace 없음).
 - 증거: 응답 상태 코드, 새 RT 발급 여부(값 제외).
-- 실패 판정: RT가 회전되지 않거나 RT1이 계속 통과하면 FAIL.
+- 실패 판정: M1이 계속 통과하면 FAIL.
 
-### S8. 재사용 감지 시 family 폐기
+### S8. 재사용 감지 시 family 폐기 (경로별)
 
-- 전제: S7 PASS (RT1은 이미 사용됨, RT2 보유).
-- 절차: 이미 사용한 RT1을 다시 `/token`에 보낸다. 그 뒤 RT2로 refresh를 시도한다.
-- 기대 결과: RT1 재사용은 `invalid_grant`로 거부된다. 같은 family의 RT2도 거부된다(family 전체 폐기). access는 계약에 정한 시점에 거부된다(즉시 여부는 계약 spec으로 확인, 추정 금지).
+#### S8-W. 웹 경로 재사용
+
+- 전제: S7-W PASS. RT1(사용됨)과 RT2(유효)를 보유한다.
+- 절차: RT1을 다시 refresh 엔드포인트에 보낸 뒤, RT2로 refresh를 시도한다.
+- 기대 결과: RT1 재사용은 거부된다(계약 §4.4 재사용 규칙). 같은 family의 RT2도 거부된다(family 전체 폐기). access의 즉시 거부 여부는 계약 확인 전 UNKNOWN으로 기록한다.
 - 증거: 각 요청의 상태 코드와 오류 코드, family 폐기 기록 존재 여부(항목 존재만).
-- 실패 판정: RT2가 통과하면 FAIL. 재사용 시도가 성공하면 FAIL.
+- 실패 판정: RT2가 통과하면 FAIL. RT1 재사용이 성공하면 FAIL.
 
-### S8a. 동시 refresh 제출
+#### S8-M. MCP 경로 재사용
 
-- 전제: 같은 RT를 가진 상태(새 시험 grant 권장).
-- 절차: 같은 RT로 refresh 요청 2개를 동시에 보낸다.
-- 기대 결과: 성공은 최대 1개다. 나머지는 거부된다. 결과와 무관하게 family 정합성이 유지된다.
-- 증거: 두 응답의 상태 코드(성공 개수), 발생 시각.
-- 실패 판정: 성공이 2개 이상이면 FAIL (회전 경계 위반).
+- 전제: S7-M PASS. M1(사용됨)과 M2(유효)를 보유한다.
+- 절차: M1을 `/token`에 보낸 뒤 M2로 refresh를 시도한다.
+- 기대 결과: M1 재사용은 `invalid_grant`다. M2도 `invalid_grant`다(family 폐기). access의 즉시 거부 여부는 계약 확인 전 UNKNOWN으로 기록한다.
+- 증거: 상태 코드, 오류 코드, family 폐기 기록 존재 여부(항목 존재만).
+- 실패 판정: M2가 통과하면 FAIL.
+
+### S8a. 동시 refresh 제출 (MAJOR-2 반영)
+
+- 전제: 같은 RT를 가진 시험 grant를 새로 만든다.
+- 절차: 같은 RT로 refresh 요청 2개를 동시에 보낸다. 이긴 요청의 새 RT로 한 번 더 refresh한다.
+- 기대 결과:
+  - 이긴 요청은 성공하고 새 RT를 받는다. 진 요청은 `invalid_grant`다(계약 §4.3 6단계, 패자는 grant 폐기 경로를 호출).
+  - 이긴 요청의 새 RT로 다시 refresh하면 거부된다(진 요청의 패자 처리로 family가 폐기되었기 때문이다).
+  - 판정 불가로 재시도 가능한 `503`(`temporarily_unavailable`)이 나오면 family는 폐기되지 않아야 한다. 재시도 가능 상태를 기록한다.
+- 증거: 두 응답의 상태 코드와 오류 코드, 성공 개수, 후속 refresh 응답 코드, 503 발생 여부와 family 폐기 여부(항목 존재만).
+- 실패 판정: 성공이 2개 이상이면 FAIL (회전 경계 위반). 진 요청이 성공하거나 후속 refresh가 통과하면 FAIL. 503에서 family가 폐기되면 FAIL.
+
+### S8b. 교차 경로 제출 거부
+
+- 전제: S7-W와 S7-M에서 각각 얻은 RT가 있다.
+- 절차: 웹 RT를 MCP `/token`에, MCP RT를 웹 refresh 엔드포인트에 각각 보낸다.
+- 기대 결과: 두 경우 모두 거부된다. 다른 경로의 family를 refresh Use Case가 받아들이지 않는다(계약 §4.9 MCP 와의 경계).
+- 증거: 각 요청의 상태 코드와 오류 코드.
+- 실패 판정: 어느 한쪽이라도 성공하면 FAIL (출시 차단).
+
+### S9a. CSRF·Origin 거부 (MAJOR-1 반영)
+
+- 전제: G-9 충족(CORS credentials 허용 여부 결정). S4 PASS.
+- 절차: 웹 refresh와 로그아웃 엔드포인트에 아래 요청을 각각 보낸다.
+  1. `Origin`이 `DEV_AI_FE_ORIGIN`과 다른 값
+  2. `Origin` 헤더 없음
+  3. CSRF 토큰 없음(계약에 정한 방식 기준)
+  4. 허용 Origin이지만 CSRF 토큰이 틀림
+- 기대 결과: 네 경우 모두 거부된다. 쿠키는 갱신되지 않는다. 로그아웃도 실행되지 않는다.
+- CORS 확인: 응답의 `Access-Control-Allow-Origin`은 `DEV_AI_FE_ORIGIN` 정확 일치 값이고 `*`가 아니다. credentials 허용을 쓰는 경우 `Access-Control-Allow-Credentials`만 허용 Origin 고정과 함께 있어야 한다.
+- 응답 확인: refresh·로그인·로그아웃 응답에 `Cache-Control: no-store`가 있다.
+- 증거: 네 요청의 상태 코드와 오류 코드, CORS 헤더 값(Origin 자체는 자리표시자로 기록), Cache-Control 값.
+- 실패 판정: 네 경우 중 하나라도 성공하면 FAIL (CSRF 경계 위반, 출시 차단). `*` 응답이면 FAIL. Cache-Control 누락이면 FAIL.
 
 ### S9. 로그아웃
 
@@ -192,9 +242,9 @@ PASS는 **실제 DEV 대상에서 실행한 결과를 관측값으로 기록했�
 
 - 전제: G-1 발효 확인. 발효 전이면 NOT_RUN.
 - 절차: RT 1개를 OAuth `/revoke`에 보낸다(RFC 7009 방식).
-- 기대 결과: `/revoke`는 200을 돌려준다. 그 RT로 refresh하면 `invalid_grant`다. 같은 grant의 access는 계약 spec의 만료 시점까지 통과할 수 있고 그 뒤 401이다(RT 1개 폐기는 grant 전체를 지우지 않는다).
+- 기대 결과: `/revoke`는 200을 돌려준다. 그 RT로 refresh하면 `invalid_grant`다. 같은 grant의 access가 만료 전에 통과하는지는 계약 §10.2.d 범위 조항으로 판정하고, 확인 전에는 UNKNOWN으로 적는다.
 - 증거: `/revoke` 응답 상태 코드, refresh 오류 코드, access 만료 뒤 `/mcp` 상태 코드.
-- 실패 판정: 같은 grant의 access가 만료 전에 거부되면 FAIL. `/revoke`가 MCP 주소에서 200이면 FAIL (OAuth 주소에만 있어야 한다).
+- 실패 판정: 계약이 확인된 뒤 그 기대와 다르면 FAIL. 계약 확인 전에는 판정하지 않고 UNKNOWN으로 기록한다. `/revoke`가 MCP 주소에서 200이면 FAIL (OAuth 주소에만 있어야 한다).
 
 ### S11. 회수 후 로그인·refresh 거부
 
