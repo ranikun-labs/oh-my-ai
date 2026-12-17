@@ -185,7 +185,7 @@ export function readCookie(headers, name) {
  *   서버 interaction 레코드 읽기(ConsistentRead, 주입). 없으면 undefined. 저장소 오류는 StorageUnavailableError로 던진다.
  * @param {() => number} [opts.now] 시계(초)
  */
-export function createLoginInteractionHandler({ consumer, callbackPath, nonceParam, finishInteraction, loadInteraction, step2, now = () => Math.floor(Date.now() / 1000) }) {
+export function createLoginInteractionHandler({ consumer, callbackPath, nonceParam, finishInteraction, loadInteraction, step2, loginOnce, now = () => Math.floor(Date.now() / 1000) }) {
   if (typeof callbackPath !== "string" || !callbackPath.startsWith("/")) throw new Error("콜백 경로 설정이 없다");
   if (typeof nonceParam !== "string" || nonceParam === "") throw new Error("nonce 파라미터 설정이 없다");
   if (finishInteraction !== undefined && typeof finishInteraction !== "function") throw new Error("finishInteraction은 함수여야 한다");
@@ -253,6 +253,15 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
       if (err?.name === "Step2RejectedError") return restartDenied();
       if (err instanceof StorageUnavailableError) return storageUnavailableResponse();
       throw err;
+    }
+    // 1회용 세션 표식: 이 브라우저가 이 계정으로 방금 로그인했다. 다음 /authorize 한 번만 세션 재사용을 허용한다(공용 기기 계정 혼동 방지).
+    // 표식을 쓰지 못하면 세션을 완료하지 않는다(표식 없이는 다음 /authorize가 로그인으로 가므로 사용자는 처음부터 다시 시작한다).
+    if (loginOnce) {
+      try {
+        await loginOnce.arm({ bindSecretHash: rec.bindSecretHash, accountId: result.accountId, clientId: result.clientId });
+      } catch {
+        return storageUnavailableResponse();
+      }
     }
     const done = await finishInteraction({ uid: cookieUid, accountId: result.accountId, clientId: result.clientId, invokeNode });
     // 콜백 전용 쿠키 사본은 쓰임이 끝났으므로 지운다(원래 경로 쿠키는 provider가 지운다).

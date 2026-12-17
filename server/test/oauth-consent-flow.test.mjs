@@ -111,6 +111,8 @@ function client(handler) {
     }
   };
   const call = async (method, path, { query = "", body = "", headers = {}, cookies = true } = {}) => {
+    // 새 /authorize마다 "방금 로그인했다"는 1회용 표식을 심는다(이 시험들은 동의 판정을 본다. 표식 규칙 자체는 oauth-login-once.test.mjs와 아래 전용 시험이 본다).
+    if (method === "GET" && path === "/authorize" && api.armAuthorize !== false && DDB_OF.has(handler)) armLogin({ handler, setCookie: (k, v) => jar.set(k, v) });
     const res = await handler({
       rawPath: path, rawQueryString: query, headers, body, isBase64Encoded: false,
       cookies: cookies ? [...jar].map(([k, v]) => `${k}=${v}`) : [],
@@ -120,7 +122,8 @@ function client(handler) {
     return { status: res.statusCode, location: res.headers?.location ?? "", body: parseJson(res.body) };
   };
   const setCookie = (name, value) => { jar.set(name, value); };
-  return { call, setCookie, handler };
+  const api = { call, setCookie, handler, armAuthorize: true };
+  return api;
 }
 
 const pathOf = (loc) => { const u = new URL(loc, ISSUER); return `${u.pathname}${u.search}`; };
@@ -158,6 +161,17 @@ function simulateLoginStart(ddb, c, uid, nonce = NONCE, consentedAt = undefined)
     nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, interactionUid: uid, bindingHash: bindingHash(BIND_SECRET, uid),
     createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, scope: "mcp:read", consentedAt,
   });
+  c.setCookie("__Host-devai_bind", BIND_SECRET);
+}
+
+/**
+ * 1회용 세션 표식을 심는다(테스트 전용). 운영에서는 Identity 로그인 콜백이 step2 성공 뒤 쓰고, 다음 /authorize 한 번이 소비한다.
+ * 이 시험들은 "세션이 있을 때 동의 판정이 어떻게 되는가"를 보므로, 새 /authorize마다 방금 로그인했다는 표식을 심어 그 경로를 연다.
+ * 표식이 없을 때 재사용되지 않는 것은 oauth-login-once.test.mjs가 따로 증명한다.
+ */
+function armLogin(c) {
+  const ddb = DDB_OF.get(c.handler); const pk = `LoginOnce#${storedBindSecretHash(BIND_SECRET)}`;
+  if (ddb.rawGet(TABLE, { pk }) === undefined) ddb.rawPut(TABLE, { pk, accountId: ACCOUNT, clientId: CLIENT_ID, expiresAt: now() + 300 }); // 콜백이 쓴 표식(다른 계정 등)은 덮어쓰지 않는다
   c.setCookie("__Host-devai_bind", BIND_SECRET);
 }
 
@@ -649,6 +663,22 @@ describe("설계 검수 · 인가 트랜잭션 단위 재동의와 닫힘 (실�
 });
 
 // 테스트 3의 다른 계정 변형: 같은 파라미터(같은 state·resource)로 두 계정이 요청해도 동의·트랜잭션이 섞이지 않는다.
+describe("로그인 1회용 표식: 조립 경로에서 공용 기기 계정 혼동을 막는다 (실제 provider)", () => {
+  const promptOf = (ddb, uid) => ddb.rawGet(TABLE, { pk: `Interaction#${uid}` })?.payload?.prompt?.name;
+  test("로그인 콜백이 표식을 남기고, 새 /authorize 1회만 로그인 없이 가며, 그 다음 /authorize는 Identity 로그인(login 프롬프트)으로 간다", async () => {
+    const { ddb, handler } = await setup();
+    const c = client(handler); c.armAuthorize = false; // 표식은 실제 콜백이 쓴 것만 쓴다
+    const uid1 = await reachConsent(c);
+    assert.equal(promptOf(ddb, uid1), "consent", "step2 뒤 새 /authorize 1회는 로그인 없이 동의 단계로 간다(루프 없음)");
+    assert.ok((await finishConsent(c, uid1)).code, "그 1회로 code가 나온다");
+    // 같은 기기에서 FE 로그아웃 뒤 다음 사용자가 새 인가를 시작한다. AS 세션은 남아 있지만 표식은 이미 소비됐다.
+    const second = await c.call("GET", "/authorize", { query: authQuery("s-shared-2") });
+    assert.equal(second.status, 303);
+    assert.equal(promptOf(ddb, uidOf(second.location)), "login", "세션이 있어도 Identity 로그인으로 보낸다");
+    assert.equal(codeOf(second.location), null, "code를 바로 주지 않는다");
+  });
+});
+
 describe("설계 검수 · 테스트 3 다른 계정 변형 (실제 provider)", () => {
   const ACC2 = "acct-consent-2";
   // 로그인 핸드오프를 계정 지정으로 흉내 낸다(simulateLoginStart는 ACCOUNT 고정이라 쓰지 않는다).

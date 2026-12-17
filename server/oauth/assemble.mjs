@@ -24,6 +24,7 @@ import { createBacklinkEnumerator } from "./backlink-proof.mjs";
 import { createDisconnectHandoffConsumer, createLoginBridgeConsumer, createLoginInteractionHandler, LOGIN_CALLBACK_PATH, LOGIN_NONCE_PARAM } from "./identity-bridge.mjs";
 import { createConsentHandler } from "./consent-flow.mjs";
 import { createHandoffStep2 } from "./handoff-step2.mjs";
+import { createLoginOnce } from "./login-once.mjs";
 import { createLoginStart, identityLoginTarget, LOGIN_INTERACTION_PREFIX } from "./login-start.mjs";
 
 // 선택 설정(없어도 조립은 된다). 없으면 동의 경로가 꺼져 승인을 받을 수 없다(fail-closed).
@@ -252,6 +253,8 @@ export async function assembleOAuthLambda(env, deps) {
         return ok;
       },
     };
+    // 로그인 1회용 세션 표식(공용 기기 계정 혼동 방지). 로그인 콜백이 쓰고 /authorize가 한 번만 소비한다.
+    const loginOnce = createLoginOnce({ client, commands, tableName: cfg.tokenTable, now });
     const service = await createOAuthService({
       issuer: cfg.issuer,
       clients,
@@ -262,6 +265,7 @@ export async function assembleOAuthLambda(env, deps) {
       consent,
       // /authorize가 인가 요청을 처음 볼 때 시작 시각을 요청 키에 묶는다(O472-M01).
       authStartRecorder: (args) => consentStore.markAuthorizationStart(args),
+      loginOnce,
       grantBacklink,
       grantSeal,
       // O472-R13-M01: 코드 발급 쓰기 조건. 근거 동의 세대가 그대로이고, 해제되지 않았고, 8시간 상한 안이고, 계정 상태 cutoff가 지나지 않았을 때만 쓴다.
@@ -321,6 +325,7 @@ export async function assembleOAuthLambda(env, deps) {
         nonceParam: deps.loginNonceParam,
         loadInteraction: deps.loginLoadInteraction,
         step2: deps.loginStep2,
+        loginOnce,
         now,
         finishInteraction: ({ accountId, invokeNode }) => {
           if (typeof invokeNode !== "function") throw new Error("invokeNode가 없다");

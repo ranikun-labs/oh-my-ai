@@ -41,7 +41,7 @@ export async function createOAuthService(deps) {
     client: deps.dynamo.client, commands: deps.dynamo.commands, tableName: deps.dynamo.tableName, accountStatusTable: deps.dynamo.accountStatusTable,
   });
   const config = createProviderConfig({
-    clients: deps.clients, resourceId: deps.resourceId, keys, adapter: adapterFor, consent: deps.consent, accountStore: readStore, now, interactionBase: deps.interactionBase, authStartRecorder: deps.authStartRecorder,
+    clients: deps.clients, resourceId: deps.resourceId, keys, adapter: adapterFor, consent: deps.consent, accountStore: readStore, now, interactionBase: deps.interactionBase, authStartRecorder: deps.authStartRecorder, loginOnce: deps.loginOnce,
   });
   const provider = new Provider(deps.issuer, config);
   const providerCallback = provider.callback();
