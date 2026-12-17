@@ -704,6 +704,18 @@ export function effortFields(r) {
   return { requested, effective: evidence === "runtime_observed" && runnerBindingMatches(r) ? declared : EFFORT_UNKNOWN, evidence };
 }
 
+// RPL-544 R2 M-01: 재평가(replay) 전용 "요청 적격성" 판정. 관측 강도가 UNKNOWN 인 내부 기록에서, 요청 강도가 정해진 단계 값일 때만 참이다.
+// 이 경로는 요청한 모델·강도가 등급 정책에 맞는지만 본다. 관측 증거가 아니며 기록의 effective·evidence 필드를 바꾸지 않는다.
+// checkReceipt 는 opts.eligibilityEffort === "requested" 일 때만 이 값을 쓴다. 병합 경로(verifyReviewReceipt·서버 판정)는 이 옵션을 넘기지 않는다.
+export function requestedEligibilityApplies(r) {
+  if (!r || typeof r !== "object" || r.reviewer_provider === EXTERNAL_PROVIDER) return false;
+  const ef = effortFields(r);
+  return ef.effective === EFFORT_UNKNOWN && typeof ef.requested === "string" && EFFORT_LEVELS.includes(ef.requested);
+}
+function coverEffort(r, opts = {}) {
+  return opts.eligibilityEffort === "requested" && requestedEligibilityApplies(r) ? effortFields(r).requested : effortFields(r).effective;
+}
+
 // RPL-401: Codex 실행 결과에서 온 관측 강도는 그 결과가 가리킨 검수(repo·PR·HEAD·검수자)와 영수증이 같을 때만 인정한다.
 // 바인딩이 있는데 어긋나거나 깨졌으면 UNKNOWN 으로 낮춘다(fail-closed). 바인딩이 없는 수동 관측 기록은 기존 동작을 유지한다.
 function runnerBindingMatches(r) {
@@ -747,7 +759,9 @@ export function receiptSource(r) {
   if (!s || typeof s !== "object" || Array.isArray(s)) return { kind: "unspecified", ref: null };
   return { kind: SOURCE_KINDS.includes(s.kind) ? s.kind : "unspecified", ref: typeof s.ref === "string" && s.ref !== "" ? s.ref : null };
 }
-function sourceShapeProblem(s) {
+// R2 m-01: 기록 시점(writeReviewReceipt·CLI)에만 쓰는 형식 검사다. 판정 형식 검사(receiptShapeProblem)는 source 를 보지 않는다.
+// 그래서 source 가 없거나 잘못돼도 기존 영수증의 핵심 판정은 바뀌지 않는다(읽을 때는 receiptSource 가 unspecified 로 다룬다).
+export function sourceShapeProblem(s) {
   if (s === undefined) return null;
   if (!s || typeof s !== "object" || Array.isArray(s)) return "source는 {kind, ref} 객체여야 합니다";
   if (!SOURCE_KINDS.includes(s.kind)) return `source.kind는 ${SOURCE_KINDS.join("|")} 중 하나여야 합니다`;
@@ -803,8 +817,6 @@ export function receiptShapeProblem(r) {
   if (!r.findings || typeof r.findings !== "object") return "findings 누락";
   for (const k of FINDING_FIELDS) if (!isCount(r.findings[k])) return `findings.${k}는 0 이상의 정수여야 합니다`;
   if (typeof r.recorded_at !== "string" || Number.isNaN(Date.parse(r.recorded_at))) return "recorded_at 형식 오류";
-  const sourceProblem = sourceShapeProblem(r.source);
-  if (sourceProblem) return sourceProblem;
   return null;
 }
 
@@ -1107,7 +1119,7 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
   const cover = base.reviewer_provider === EXTERNAL_PROVIDER
     ? externalCover(base, base.grade, opts, policy)
     : reviewerCovers(
-      { provider: base.reviewer_provider, model: base.reviewer_model, effort: effortFields(base).effective, requested: effortFields(base).requested },
+      { provider: base.reviewer_provider, model: base.reviewer_model, effort: coverEffort(base, opts), requested: effortFields(base).requested },
       base.grade, policy, privatePolicy, opts,
     );
   if (!cover.ok) return fail(cover.reason, `기준 full 검수 기록 검수자가 현재 정책을 통과하지 않습니다: ${cover.message}`);
@@ -1433,7 +1445,7 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   const cover = external
     ? externalCover(receipt, grade, opts, policy)
     : reviewerCovers(
-      { provider: receipt.reviewer_provider ?? DEFAULT_PROVIDER, model: receipt.reviewer_model, effort: effortFields(receipt).effective, requested: effortFields(receipt).requested },
+      { provider: receipt.reviewer_provider ?? DEFAULT_PROVIDER, model: receipt.reviewer_model, effort: coverEffort(receipt, opts), requested: effortFields(receipt).requested },
       grade, policy, privatePolicy, opts,
     );
   if (!cover.ok) return cover;
@@ -1605,6 +1617,8 @@ function writeJsonAtomic(file, value) {
 export function writeReviewReceipt(receipt, { root }) {
   const shape = receiptShapeProblem(receipt);
   if (shape) throw new ReceiptError(RECEIPT_REASON.invalid, `검수 기록 형식 오류: ${shape}`);
+  const sourceProblem = sourceShapeProblem(receipt.source);
+  if (sourceProblem) throw new ReceiptError(RECEIPT_REASON.invalid, `검수 기록 형식 오류: ${sourceProblem}`);
   const file = receiptFilePath(root, receipt.repo, receipt.pr);
   // N2: full 은 이력에 먼저 추가하고 최신 파일을 나중에 쓴다. 중간에 끊겨도 최신이 이력보다 앞서지 않는다.
   if (receipt.review_kind !== "delta") appendFullReceipt(root, receipt);

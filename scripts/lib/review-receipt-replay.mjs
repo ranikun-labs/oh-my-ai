@@ -9,21 +9,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { EFFORT_LEVELS } from "./model-policy.mjs";
-import { checkReceipt, buildCheckContext, effortFields, EFFORT_UNKNOWN, EXTERNAL_PROVIDER, RECEIPT_REASON } from "./review-receipt.mjs";
+import { checkReceipt, buildCheckContext, effortFields, requestedEligibilityApplies, EFFORT_UNKNOWN, EXTERNAL_PROVIDER, RECEIPT_REASON, EVIDENCE_PATH } from "./review-receipt.mjs";
 
 export const OFFLINE_UNKNOWN = "UNKNOWN(오프라인)";
 // 과거 예외 병합 기록. 재평가 결과와 무관하게 "정상 검수 완료"로 표기하지 않는다.
 export const HISTORICAL_EXCEPTION_PRS = Object.freeze([490, 491]);
 
-// 후보 규칙용 사본. 원본은 바꾸지 않는다. 적용 대상이 아니면 원본 객체를 그대로 돌려준다.
-export function candidateReceipt(r) {
-  if (!r || typeof r !== "object" || r.reviewer_provider === EXTERNAL_PROVIDER) return r;
-  const ef = effortFields(r);
-  if (ef.effective !== EFFORT_UNKNOWN) return r;
-  if (typeof ef.requested !== "string" || !EFFORT_LEVELS.includes(ef.requested)) return r;
-  // 옛 기록(강도 필드 1개)은 requested 필드가 없으므로 형식 규칙(requested === reviewer_effort)에 맞게 함께 채운다.
-  return { ...r, reviewer_effort_requested: ef.requested, reviewer_effort_effective: ef.requested, effort_evidence: "runtime_observed" };
-}
+// R2 M-01: 후보 판정은 기록 사본을 만들지 않는다(요청 강도를 관측 필드에 넣어 runtime_observed 처럼 보이게 하지 않는다).
+// 대신 checkReceipt 에 eligibilityEffort:"requested" 를 넘겨, 관측 UNKNOWN 인 현재 기록·Delta 기준 full 의 검수자 판정에만 요청 강도를 쓴다.
+// 관측 강도는 출력에서 그대로 UNKNOWN 이다. 후보 결과 basis 는 "requested-eligibility"(요청 적격성) 또는 "current"(현행과 같은 판정)다.
+export { requestedEligibilityApplies };
 
 // 분류: a(이전 차단 → 신규 허용), b(이전 허용 → 신규 차단), same-allow, same-block.
 // intended: a 이면서 현행 차단 사유가 증거 부족(강도 미확인)이고 관측 강도가 UNKNOWN 인 내부 기록일 때만 참.
@@ -56,8 +51,12 @@ export function replayReceipts({ entries, policy, privatePolicy = null, branchPo
     let candidate;
     try {
       current = brief(checkReceipt(r, expect, policy, privatePolicy, ctx, opts));
-      const ctxC = ctx ? { ...ctx, fulls: ctx.fulls.map(candidateReceipt) } : null;
-      candidate = brief(checkReceipt(candidateReceipt(r), expect, policy, privatePolicy, ctxC, opts));
+      const usesRequested = requestedEligibilityApplies(r)
+        || (r.review_kind === "delta" && Array.isArray(ctx?.fulls) && ctx.fulls.some(requestedEligibilityApplies));
+      candidate = brief(checkReceipt(r, expect, policy, privatePolicy, ctx, { ...opts, eligibilityEffort: "requested" }));
+      candidate.basis = usesRequested ? "requested-eligibility" : "current";
+      // 요청 적격성으로 통과한 결과에 관측 증거 라벨이 붙지 않게 한다(관측은 UNKNOWN 그대로).
+      if (candidate.ok && usesRequested && candidate.evidence !== EVIDENCE_PATH.unknownAdvisory) candidate.evidence = EVIDENCE_PATH.unknownNoCondition;
     } catch (err) {
       items.push({ file: e.file ?? null, pr: r.pr, error: err.message, category: "error", intended: false, weakening: [] });
       continue;
@@ -65,6 +64,7 @@ export function replayReceipts({ entries, policy, privatePolicy = null, branchPo
     const c = classifyReplay(r, current, candidate);
     items.push({
       file: e.file ?? null, pr: r.pr, head_sha: r.head_sha, grade: r.grade, provider: r.reviewer_provider ?? "claude",
+      observedEffort: effortFields(r).effective, requestedEffort: effortFields(r).requested ?? null,
       current, candidate, ...c,
       historicalException: HISTORICAL_EXCEPTION_PRS.includes(r.pr),
       offline: { head: e.expect ? "fixture" : OFFLINE_UNKNOWN, base: OFFLINE_UNKNOWN, ci: OFFLINE_UNKNOWN, ownerApproval: OFFLINE_UNKNOWN },
@@ -126,7 +126,7 @@ export function formatReplay(result, target) {
     if (i.historicalException) lines.push(`#${i.pr}: 과거 예외 병합 기록. 재평가 결과와 무관하게 정상 검수 완료로 표기하지 않음 (현행 ${i.current?.ok ? "허용" : "차단"} / 후보 ${i.candidate?.ok ? "허용" : "차단"})`);
   }
   for (const i of result.items.filter((x) => x.category === "a" || x.category === "b")) {
-    lines.push(`#${i.pr} ${i.category} [${i.grade}/${i.provider}] 현행: ${i.current.ok ? "허용" : `${i.current.reason}`} → 후보: ${i.candidate.ok ? "허용" : `${i.candidate.reason}`}`);
+    lines.push(`#${i.pr} ${i.category} [${i.grade}/${i.provider}] 관측 강도 ${i.observedEffort} · 현행: ${i.current.ok ? "허용" : `${i.current.reason}`} → 후보(${i.candidate.basis === "requested-eligibility" ? "요청 적격성, 관측 증거 아님" : "현행 판정"}): ${i.candidate.ok ? "허용" : `${i.candidate.reason}`}`);
   }
   return lines.join("\n");
 }

@@ -37,6 +37,12 @@
 | main 승격·Source Merge Owner Gate | `:1386-1389`(비통합 base 거부), `instructions/harness.md:64`, `:66` |
 | 병합 방식 rebase + SHA 고정 | `scripts/pr-finish.mjs:262`, `scripts/lib/review-receipt-merge-guard.mjs:511` |
 | Writer·Reviewer 분리, 동일 세션 자체 점검은 독립 검수 아님 | Foundation `ai-session-governance.md:198-212` |
+| Codex 실행 결과 바인딩(repo·PR·HEAD·검수자) 불일치 거부, 불일치 시 관측 강도 불인정 | `review-receipt.mjs:1377-1379`, `runnerBindingMatches :709-714`, `effortFields :700-705`, CLI `scripts/review-receipt.mjs:118-137` |
+| full 이력 정합(최신 기록 = 이력 마지막 full, append-only, 깨진 이력 전체 거부) | `:1390-1392`, `buildCheckContext :867-882`, `loadPrHistory :849-864`, `writeReviewReceipt :1586-1611` |
+| base 가 통합 브랜치(oh-my-ai master·dev, 승격 이름 불가, 신뢰 정책 못 읽으면 fail-safe 기준) | `:1386-1389`, `isIntegrationBase :365-371`, `FAILSAFE_INTEGRATION_BASES :97-100`, 병합 판정 base 필수 `:1483-1485` |
+| 경로 허용 목록(목록 밖 파일 = Owner 확인, 목록 깨지면 통합 브랜치 축소) | `pathGuardProblem :482-488`, `:1495-1498`, `loadBranchPolicy :249-274` |
+| 외부 검수 원문 sha256·구조화 요약 해시·Owner 확인이 요약 해시를 가리킴(Delta 기준 외부 full 포함) | `:1441-1446`, `externalSummaryProblem :1145-1158`, `ownerReferencesSummary :1160-1164`, Delta 기준 `:1072-1079` |
+| AUTO 검수 결과는 Advisory(독립 검수 증거로 기록 안 함, `advisory: true`), 명시 위임 시에만 실행, 보호 경로는 AUTO 불가 | RPL-541 `feat/RPL-541-auto-review-poc:docs/contracts/auto-review.md` §1·§4·§5 (#493 Advisory 유지) |
 
 ## 4. 검사 분류표
 
@@ -44,7 +50,7 @@
 
 | 검사 | 위치 | 분류 | 메모 |
 |---|---|---|---|
-| 형식 검사 | `review-receipt.mjs:742-790` | 필수 불변 | P1에서 `source` 선택 필드 형식만 추가 |
+| 형식 검사 | `review-receipt.mjs:742-790` | 필수 불변 | P1 R2: `source` 형식은 판정 형식 검사에 넣지 않고 기록 시점(`sourceShapeProblem`, `writeReviewReceipt`, CLI)에만 검사한다. 판정은 잘못된 source 를 unspecified 로 읽는다 |
 | HEAD·repo·PR 일치 | `:1380-1385` | 필수 불변 | |
 | 판정·BLOCKER·MAJOR | `:1396-1402` | 필수 불변 | |
 | 등급 하향 금지 | `:1405-1410` | 필수 불변 | |
@@ -89,7 +95,7 @@
 | 단계 | 내용 | 병합 동작 변경 | Rollback |
 |---|---|---|---|
 | P0 | 이 문서 | 없음 | 문서 커밋 revert |
-| P1 | `source{kind,ref}` 선택 필드, `replay` 읽기 전용 재평가 | 없음(판정은 source 를 쓰지 않음, replay 는 병합 경로 미연결) | P1 커밋 revert. 기존 기록에 `source` 가 없으므로 데이터 영향 없음. `source` 를 넣어 기록한 영수증은 revert 후 형식 검사에서 무시된다(알 수 없는 키는 형식 오류가 아님) |
+| P1 | `source{kind,ref}` 선택 필드, `replay` 읽기 전용 재평가. 후보 판정은 "요청 적격성"(`checkReceipt` 의 `eligibilityEffort:"requested"`, 재평가 전용)이며 관측 증거로 표시하지 않는다. 관측 강도는 UNKNOWN 그대로 출력한다. Delta 기준 full 에도 같은 계약 | 없음(판정은 source 를 쓰지 않음, 병합 경로는 `eligibilityEffort` 를 넘기지 않음) | P1 커밋 revert. 기존 기록에 `source` 가 없으므로 데이터 영향 없음. `source` 를 넣어 기록한 영수증은 revert 후 형식 검사에서 무시된다(알 수 없는 키는 형식 오류가 아님) |
 | P2 | RPL-544 A-1(`fix/RPL-544-effort-self-reported`) 재사용. self_reported/runtime_observed 구분, 관측 UNKNOWN 만으로의 차단 제거, 요청 적격성 유지. #490·#491 자료를 회귀 테스트에 재사용 | 있음(별도 독립 검수) | P2 PR revert 로 현행 판정 복귀. 과거 기록은 수정하지 않으므로 재평가 결과만 바뀐다 |
 | P3 | RPL-511·RPL-541 계약을 `source.kind` 기준으로 통합. 출처 문자열은 증거 아님. AUTO 는 명시 호출만 | 있음(별도 독립 검수) | P3 PR revert |
 | P4 | 실제 중복·미사용 코드만 제거 | 없어야 함 | P4 PR revert. 삭제 범위는 사전 제시 후 별도 승인 |
