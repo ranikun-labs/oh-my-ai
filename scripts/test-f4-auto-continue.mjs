@@ -5,7 +5,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { createContinuationLedger, createF4AutoContinue } from "./lib/f4-auto-continue.mjs";
+import { evaluateFailure, recordFailure } from "./lib/failure-ledger.mjs";
 import { createF4ScopePreservingCheckpoint } from "./lib/f4-scope-preservation-checkpoint.mjs";
 import { createF4SourceObserver } from "./lib/f4-source-observer.mjs";
 import { ownerApprovalDigest } from "./lib/cross-runtime-codex-runner.mjs";
@@ -45,7 +47,7 @@ const observationsOf = statuses => Object.keys(statuses).map(id => ({ id, status
 
 // statuses: initial source truth per task id. plan: per-task runner behavior (default SUCCEEDED).
 // A SUCCEEDED runner run also marks its task DONE in the source, as a real completed Writer would.
-function build({ statuses, plan = {} }) {
+function build({ statuses, plan = {}, failureGate }) {
   const ledger = createContinuationLedger(fs.mkdtempSync(path.join(root, "state-")));
   // Owner-recorded approvals, all at the current HEAD (the approval gate passes unless a test changes these).
   const head = { value: HEAD0 };
@@ -105,6 +107,7 @@ function build({ statuses, plan = {} }) {
     readOwnerApproval: async ({ taskId }) => approvals[taskId] ?? null,
     readWorktreeHead: async () => head.value,
     runner,
+    ...(failureGate ? { failureGate } : {}),
     newAttemptId: () => `attempt-${++attempts}`,
     writer: "codex-writer",
   });
@@ -586,6 +589,122 @@ await test("R4 legacy attempt: completedBy 없이 기록된 이전 버전의 COM
     assert.equal(h.calls.length, 1, `${state}: runner not called for B`);
     assert.equal(h.ledger.readAttempt("A").state, "COMPLETED", `${state}: attempt left as found`);
   }
+});
+
+// RPL-534: the repeated-failure ledger gate, backed by the real ledger file (temp git repo, temp state root).
+const KEY = "writer:runner_failed";
+function findFile(dir, name) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const hit = findFile(full, name);
+      if (hit) return hit;
+    } else if (entry.name === name) return full;
+  }
+  return null;
+}
+function ledgerFixture() {
+  const repo = fs.mkdtempSync(path.join(root, "ledger-repo-"));
+  assert.equal(spawnSync("git", ["init", "-q", repo], { encoding: "utf8" }).status, 0);
+  const opts = { stateRootOverride: fs.mkdtempSync(path.join(root, "ledger-state-")) };
+  return {
+    record: (scope, invariantKey) => recordFailure(repo, { scope, source: "writer", invariantKey,
+      strategy: `시도 ${invariantKey}` }, opts),
+    gate: ({ taskId, invariantKey }) => evaluateFailure(repo, { scope: taskId, invariantKey }, opts),
+    file: () => findFile(opts.stateRootOverride, "failure-ledger.json"),
+  };
+}
+// Same new-observation steps as the explicit re-dispatch test above: store B's new READY revision first.
+async function observeNew(f) {
+  const observed = await f.source.observe();
+  const current = f.store.value;
+  const projected = createF4ScopePreservingCheckpoint({ approvedScope, currentCheckpoint: current,
+    expectedCheckpointRevision: current.checkpointRevision, refresh: observed,
+    recentExecution: current.recentExecution, nextReadyId: null, stopReason: null });
+  assert.equal(projected.ok, true, `projection refused: ${projected.reason ?? ""}`);
+  const saved = await f.store.compareAndSetCheckpoint({ objectiveId: "RPL-112",
+    expectedRevision: current.checkpointRevision, checkpoint: projected.checkpoint });
+  assert.equal(saved.ok, true, "new observation saved");
+}
+
+await test("F1 장부 STOP: 같은 원인으로 2회 실패한 B는 자동 이어가기 전에 멈추고 runner를 부르지 않는다", async () => {
+  const lf = ledgerFixture();
+  lf.record("B", KEY);
+  lf.record("B", KEY);
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" }, failureGate: lf.gate });
+  h.ledger.createAttempt("B", { taskId: "B", attemptId: "old-b", sourceRevision: "rev-old", state: "FAILED",
+    invariantKey: KEY });
+  const res = await h.engine.onCompletion(await startA(h));
+  assert.equal(res.steps[0].status, "STOPPED", JSON.stringify(res.steps[0]));
+  assert.equal(res.steps[0].code, "FAILURE_LEDGER_STOP");
+  assert.equal(res.steps[0].blockingTaskId, "B");
+  assert.equal(h.calls.length, 1, "runner not called for B (only the seed A run)");
+  assert.equal(h.ledger.readAttempt("B").attemptId, "old-b", "B Attempt left as found");
+});
+
+await test("F2 장부 손상: 장부를 읽을 수 없으면 B를 이어 가지 않고 FAILURE_LEDGER_UNAVAILABLE로 멈추며 파일을 건드리지 않는다", async () => {
+  const lf = ledgerFixture();
+  lf.record("B", KEY);
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" }, failureGate: lf.gate });
+  h.ledger.createAttempt("B", { taskId: "B", attemptId: "old-b", sourceRevision: "rev-old", state: "FAILED",
+    invariantKey: KEY });
+  assert.ok(lf.file(), "ledger file exists before corruption");
+  const corrupt = "{ corrupted";
+  fs.writeFileSync(lf.file(), corrupt);
+  const res = await h.engine.onCompletion(await startA(h));
+  assert.equal(res.steps[0].code, "FAILURE_LEDGER_UNAVAILABLE", JSON.stringify(res.steps[0]));
+  assert.equal(h.calls.length, 1, "runner not called for B");
+  assert.equal(fs.readFileSync(lf.file(), "utf8"), corrupt, "corrupt ledger left untouched");
+});
+
+await test("F3 키 없는 FAILED Attempt: 판정할 원인 키가 없으면 FAILURE_LEDGER_UNAVAILABLE로 멈춘다", async () => {
+  const lf = ledgerFixture();
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" }, failureGate: lf.gate });
+  h.ledger.createAttempt("B", { taskId: "B", attemptId: "old-b", sourceRevision: "rev-old", state: "FAILED" });
+  const res = await h.engine.onCompletion(await startA(h));
+  assert.equal(res.steps[0].code, "FAILURE_LEDGER_UNAVAILABLE", JSON.stringify(res.steps[0]));
+  assert.equal(h.calls.length, 1);
+});
+
+await test("F4 장부 ALLOW: 한 번만 실패한 B는 정지되지 않고 기존 규칙(ALREADY_DISPATCHED)을 따른다", async () => {
+  const lf = ledgerFixture();
+  lf.record("B", KEY);
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" }, failureGate: lf.gate });
+  h.ledger.createAttempt("B", { taskId: "B", attemptId: "old-b", sourceRevision: "rev-old", state: "FAILED",
+    invariantKey: KEY });
+  const res = await h.engine.onCompletion(await startA(h));
+  assert.equal(res.steps[0].status, "CONTINUED", JSON.stringify(res.steps[0]));
+  assert.equal(res.steps[0].dispatched.code, "ALREADY_DISPATCHED", "no ledger stop on the automatic chain");
+});
+
+await test("F5 명시 재dispatch: 같은 원인 2회째 실패 뒤 새 관측이 있어도 장부 STOP이면 Attempt를 바꾸지 않고 멈춘다", async () => {
+  const lf = ledgerFixture();
+  lf.record("B", KEY);
+  const f = build({ statuses: { A: "READY", B: "READY", C: "WAITING" }, failureGate: lf.gate,
+    plan: { B: () => ({ status: "FAILED", ledgerKey: KEY }) } });
+  const failed = await f.engine.onCompletion(await startA(f));
+  assert.equal(failed.steps[0].dispatched.code, "RUNNER_FAILED");
+  assert.equal(f.ledger.readAttempt("B").invariantKey, KEY, "failed Attempt keeps the ledger key");
+  const failedAttemptId = f.ledger.readAttempt("B").attemptId;
+  lf.record("B", KEY);
+  await observeNew(f);
+  const stopped = await f.engine.dispatch("B", f.store.value);
+  assert.equal(stopped.status, "STOPPED", JSON.stringify(stopped));
+  assert.equal(stopped.code, "FAILURE_LEDGER_STOP");
+  assert.equal(f.calls.length, 2, "no runner call after the stop (seed A + first B)");
+  assert.equal(f.ledger.readAttempt("B").attemptId, failedAttemptId, "settled Attempt not replaced");
+});
+
+await test("F6 명시 재dispatch 허용: 장부가 1회 실패만 보여 주면 새 관측 뒤 B를 다시 실행한다", async () => {
+  const lf = ledgerFixture();
+  lf.record("B", KEY);
+  const f = build({ statuses: { A: "READY", B: "READY", C: "WAITING" }, failureGate: lf.gate,
+    plan: { B: () => ({ status: "FAILED", ledgerKey: KEY }) } });
+  await f.engine.onCompletion(await startA(f));
+  await observeNew(f);
+  const again = await f.engine.dispatch("B", f.store.value);
+  assert.notEqual(again.code, "FAILURE_LEDGER_STOP", JSON.stringify(again));
+  assert.equal(f.calls.length, 3, "ALLOW: runner called again for B");
 });
 
 process.stdout.write(`\n${count} passed, ${failed} failed\n`);

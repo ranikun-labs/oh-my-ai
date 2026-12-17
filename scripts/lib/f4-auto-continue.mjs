@@ -74,9 +74,27 @@ export function createContinuationLedger(stateRoot, { fs = fsDefault } = {}) {
  */
 export function createF4AutoContinue(deps) {
   const { ledger, checkpointStore, approvedScope, observeSource, buildRequest, runner, newAttemptId } = deps;
-  const { readOwnerApproval, readWorktreeHead } = deps;
+  const { readOwnerApproval, readWorktreeHead, failureGate } = deps;
   for (const [name, fn] of [["readOwnerApproval", readOwnerApproval], ["readWorktreeHead", readWorktreeHead]]) {
     if (typeof fn !== "function") throw new TypeError(`createF4AutoContinue: ${name} is required`);
+  }
+  if (failureGate !== undefined && typeof failureGate !== "function") {
+    throw new TypeError("createF4AutoContinue: failureGate must be a function when provided");
+  }
+
+  // RPL-534: a FAILED Attempt may be dispatched again only if the repeated-failure ledger still allows it.
+  // The ledger is read for the Attempt's own invariant key. Only ALLOW passes; STOP/CHECKPOINT stop it, and any
+  // reader error or unknown answer (including ledger_corrupt) fails closed. Non-FAILED Attempts are not gated here.
+  async function failureStop(taskId, prior) {
+    if (!failureGate || prior?.state !== "FAILED") return null;
+    let decision;
+    try { decision = await failureGate({ taskId, invariantKey: prior.invariantKey ?? null }); }
+    catch { return { status: "STOPPED", code: "FAILURE_LEDGER_UNAVAILABLE", taskId }; }
+    if (decision?.status === "ALLOW") return null;
+    if (decision?.status === "STOP" || decision?.status === "CHECKPOINT") {
+      return { status: "STOPPED", code: "FAILURE_LEDGER_STOP", taskId, ledgerCode: decision.code ?? null };
+    }
+    return { status: "STOPPED", code: "FAILURE_LEDGER_UNAVAILABLE", taskId };
   }
   const objectiveId = approvedScope.objectiveId;
   const writer = deps.writer || "codex-writer";
@@ -201,6 +219,9 @@ export function createF4AutoContinue(deps) {
       if (!prior || !redispatchable) {
         return { status: "STOPPED", code: "ALREADY_DISPATCHED", taskId, attemptId: prior?.attemptId ?? null };
       }
+      // RPL-534: the same root cause that failed twice stops here, before any Attempt is replaced.
+      const ledgerStop = await failureStop(taskId, prior);
+      if (ledgerStop) return ledgerStop;
       // The approval read above is an await: the order may have changed while this call waited for the task lock
       // and the approval reader. Re-check it against the stored Checkpoint before replacing the settled Attempt.
       if (guard) {
@@ -231,8 +252,10 @@ export function createF4AutoContinue(deps) {
       return { status: "STOPPED", code: "RESULT_UNKNOWN", taskId, attemptId };
     }
     if (result.status === "FAILED") {
-      settle("FAILED");
-      return { status: "STOPPED", code: "RUNNER_FAILED", taskId, attemptId };
+      // RPL-534: keep the ledger key on the Attempt so a later re-dispatch can ask the ledger about this failure.
+      settle("FAILED", typeof result.ledgerKey === "string" ? { invariantKey: result.ledgerKey } : {});
+      return { status: "STOPPED", code: "RUNNER_FAILED", taskId, attemptId,
+        ...(result.failureLedger ? { ledgerCode: result.failureLedger.code ?? null } : {}) };
     }
     if (result.status === "BLOCKED") {
       // The runner's last check failed before the Writer started: approval or HEAD changed after the engine's checks.
@@ -340,6 +363,11 @@ export function createF4AutoContinue(deps) {
       if (advanced.status === "GOAL_DONE") move(cursor, "CONTINUED", { next: null });
       return { status: advanced.status, code: advanced.code ?? null, taskId: event.taskId };
     }
+    // RPL-534: the automatic chain asks the repeated-failure ledger before it decides to continue to the next READY task.
+    const nextId = advanced.checkpoint.nextReadyId;
+    const ledgerStop = await failureStop(nextId, ledger.readAttempt(nextId));
+    if (ledgerStop) return { status: "STOPPED", code: ledgerStop.code, taskId: event.taskId, blockingTaskId: nextId,
+      ledgerCode: ledgerStop.ledgerCode ?? null, checkpointRevision: advanced.checkpoint.checkpointRevision };
     const link = next => move(cursor, "CONTINUED", { next });
     const dispatched = await dispatch(advanced.checkpoint.nextReadyId, advanced.checkpoint, link,
       { allowRedispatch: false });
