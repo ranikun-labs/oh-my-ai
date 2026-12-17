@@ -209,6 +209,27 @@
 - **CLI completion 전달 누락**: `dispatch()`가 돌려준 CLI completion을 호출자가 `onCompletion()`에 넘기지 않으면 Attempt는 `DISPATCHED`로 남는다. 이 경우 `resume(completion)`으로 저장된 결과를 처리할 수 있고, runner는 다시 부르지 않는다.
 - 위 규칙의 단위 검증은 `scripts/test-f4-auto-continue.mjs`(fake runner/source, 실제 ledger 파일)로 한다. 실제 App Server 연동은 여전히 NOT_RUN이다.
 
+## 반복 실패 장부 연결 (RPL-534)
+
+장부 계약은 [F4 Execution Capability](f4-execution-capability.md)의 "반복 실패 장부"를 따른다. 장부 API(`recordFailure`, `evaluateFailure`)와 판정 `decideTwoFailureStop`은 그대로 쓰고 새 판정기를 만들지 않는다. 이 절은 장부를 실행 경로 두 곳에 연결하는 규칙만 정한다.
+
+- **기록 (Writer 실행 실패)**: `runCodexWriter`가 결과 `status: "FAILED"`를 돌려주기 직전에, `deps.failureLedger.record`가 주입된 경우에만 장부에 1건을 기록한다.
+  - scope는 `writerLease.taskId`, source는 `writer`다.
+  - invariant_key는 `writer:<결과 code 소문자>`다. 같은 code의 실패를 같은 원인으로 센다. 원인이 다른데 code가 같으면 과잉 정지가 날 수 있다(알려진 한계).
+  - 성공(`SUCCEEDED`), `BLOCKED`, `INDETERMINATE`는 기록하지 않는다. 결과를 알 수 없는 실패를 "실패 횟수"로 세지 않기 위해서다.
+  - 기록 결과는 결과 객체에 `ledgerKey`(기록한 key)와 `failureLedger`(판정 status·code·occurrences)로 붙는다.
+  - 기록이 throw하면(예: scope 형식 거부, 장부 손상) 결과를 `INDETERMINATE / FAILURE_LEDGER_WRITE_FAILED`(`retryAllowed: false`)로 바꾼다. 기록되지 않은 실패를 재시도 가능으로 두지 않는다(fail closed).
+- **정지 (자동 이어가기 전 확인)**: `deps.failureGate({taskId, invariantKey})`가 주입된 경우 다음 두 지점에서 장부를 읽는다.
+  1. `continueFrom`: 다음 READY 업무를 dispatch하기 전. 그 업무의 Attempt가 `FAILED`일 때만 검사한다.
+  2. `dispatchLocked`의 재dispatch 분기: 새 READY 관측으로 `FAILED` Attempt를 다시 시작하기 전.
+  - 판정 `STOP` 또는 `CHECKPOINT`면 `STOPPED / FAILURE_LEDGER_STOP`으로 멈춘다. runner를 부르지 않는다. 자동 재시도 금지 원칙과 같다.
+  - `ALLOW`(같은 원인 1회)면 기존 규칙을 그대로 따른다.
+  - 장부 읽기가 throw하거나(`ledger_corrupt` 포함) `UNKNOWN`(key 없음), 그 밖의 판정이면 `STOPPED / FAILURE_LEDGER_UNAVAILABLE`로 멈춘다. 손상된 장부를 빈 장부로 보고 이어가지 않는다(fail closed).
+  - `FAILED` Attempt에 `invariantKey`가 없으면(이 연결 이전 기록) 판정 불가이므로 같은 방식으로 멈춘다.
+- **Attempt 기록**: runner가 `FAILED`를 돌려주면 Attempt에 `invariantKey`(결과의 `ledgerKey`가 있을 때만)를 함께 기록해 정지 판정이 key를 찾을 수 있게 한다.
+- **기본값**: `deps.failureLedger`와 `deps.failureGate`가 모두 없으면 기존 동작과 같다. 운영 진입점은 두 의존성을 장부 경로(`cwd`, `stateRootOverride`)로 주입해야 연결된다. 진입점 주입은 이 PR 범위 밖이며 NOT_RUN이다.
+- **범위 밖**: 승인 레벨 Owner Gate, 전역 설치, 훅 연결(Slice 3·4)은 포함하지 않는다.
+
 ## RPL-164 대응 관계
 
 [RPL-164](https://ranikunlabs.atlassian.net/browse/RPL-164)의 목표는 승인된 Goal의 사전 점검, 다음 업무 실행, 최종 보고를 사용자가 매번 다시 요청하지 않아도 이어지게 하는 것입니다. 이 문서가 다루는 범위는 그중 F3·F4의 "완료 뒤 다음 승인 READY 선택"입니다.
