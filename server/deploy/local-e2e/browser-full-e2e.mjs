@@ -92,6 +92,7 @@ async function authorizeInBrowser(user, { scope = "mcp:read", state = "s", pk = 
 
 const newUser = () => { const s = randomBytes(4).toString("hex"); return { loginId: `bf-${s}`, email: `bf-${s}@example.test`, password: `Pw-${randomBytes(9).toString("base64url")}!` }; };
 async function registerVerified(u) {
+  await context.clearCookies(); // 새 사용자마다 쿠키를 비운다. 이전 사용자의 OAuth·Identity 세션이 남으면 코드가 이전 계정으로 발급된다(진단으로 확인된 하네스 결함).
   await gotoApp();
   const s = await post("/signup", u);
   await post("/email-verification/request", { loginId: u.loginId });
@@ -243,6 +244,7 @@ try {
         if (!bindingHash || !interactionUid) { rec(tag, "BLOCKED", `해제 시작 응답에서 bindingHash·interactionUid를 얻지 못함: status=${st.status} err=${st.json?.error ?? "-"}`); continue; }
         const hf = await F.req(F.HOST.api, "POST", "/api/v1/auth/dev-ai/disconnect/handoff", { json: { clientId: F.CLIENT_ID, disconnectKey: key, bindingHash, interactionUid }, headers: { authorization: `Bearer ${access}`, origin: F.FE_ORIGIN } });
         if (hf.status !== 200 || !hf.json?.nonce) { rec(tag, "BLOCKED", `Identity 해제 핸드오프 발급 실패: status=${hf.status} err=${hf.json?.error ?? "-"} (Dev AI JWT로 /api/v1/auth/dev-ai/disconnect/handoff 호출. 빈 본문 404: 이 경로는 platform.identity.auth.enabled=true(Redis·JPA 제품 스택)에서만 마운트되고 Dev AI 동의 경로와 동시에 켤 수 없다(O1))`); continue; }
+        if (process.env.DIAG_DUMP) await (await import("./dump-state.mjs")).dumpState(`browser-${mode}`, access);
         const consume = () => F.req(F.HOST.oauth, "POST", "/disconnect/consume", { json: { nonce: hf.json.nonce, interactionUid }, jar, headers: { origin: OAUTH } });
         let cs, rf;
         if (mode === "seq") cs = await consume(); else [cs, rf] = await Promise.all([consume(), refresh(tc.json.refresh_token)]);

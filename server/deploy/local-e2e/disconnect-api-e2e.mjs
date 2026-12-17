@@ -19,6 +19,7 @@ const jar = new F.Jar(); const key = randomBytes(16).toString("hex");
 const s = await F.req(F.HOST.oauth, "GET", `/disconnect/start?clientId=${F.CLIENT_ID}&disconnectKey=${key}`, { jar });
 const frag = new URLSearchParams(new URL(s.location, "https://x.invalid").hash.replace(/^#/, ""));
 const hf = await F.req(F.HOST.api, "POST", "/api/v1/auth/dev-ai/disconnect/handoff", { json: { clientId: F.CLIENT_ID, disconnectKey: key, bindingHash: frag.get("bindingHash"), interactionUid: frag.get("interactionUid") }, headers: { authorization: `Bearer ${access}`, origin: F.FE_ORIGIN } });
+if (process.env.DIAG_DUMP) await (await import("./dump-state.mjs")).dumpState("api", access);
 const cs = await F.req(F.HOST.oauth, "POST", "/disconnect/consume", { json: { nonce: hf.json.nonce, interactionUid: frag.get("interactionUid") }, jar, headers: { origin: `https://${F.HOST.oauth}` } });
 console.log("start", s.status, "handoff", hf.status, "consume", cs.status, cs.json?.status);
 console.log("MCP 해제 뒤:", (await m(tok.json.access_token)).status);

@@ -370,3 +370,27 @@ B-N5b-1ii 판정 변경: FAIL → INFO(계약 RC-2(c) 해당 판단, 독립 검�
 - B-D2 FAIL, 판정 불가(consume이 incomplete로 끝남). 새 race 판정식(살아남은 토큰의 MCP와 refresh)은 실행됐으나 결과(MCP=200, refresh=200)는 consume이 incomplete라는 사실의 반영이다. API 수준의 race는 이번에 돌리지 않았다(NOT_RUN).
 
 새 하네스 수정: 게이트웨이에 해제 경로 진단 로그, `disconnect-api-e2e.mjs` 추가, `gotoApp()` 재시도로 이동 경쟁 예외를 줄임.
+
+
+## 5차 진단: 브라우저 흐름의 연결 해제 incomplete 원인 (하네스 결함, 해결)
+
+결론: 원인은 제품이 아니라 **하네스 결함**이었다. 브라우저 컨텍스트(쿠키)를 사용자 사이에서 비우지 않아, 새 사용자의 로그인 이후에도 이전 사용자의 OAuth 인가 서버 세션이 남아 있었다. 그래서 OAuth 코드·토큰이 새 사용자(C)가 아니라 이전 사용자 계정으로 발급됐다. 연결 해제는 Identity JWT의 계정(C)으로 요청했는데 C에는 OAuth 쪽 Grant가 하나도 없어 폐기 열거가 `grant_ids_malformed`로 실패했고(consume `incomplete`), 이전 계정의 토큰은 그대로 살아 있었다. 그래서 5차의 B-D1 FAIL과 B-D2 판정 불가는 제품 결함이 아니다(5차 표의 해당 두 줄을 이 절로 정정한다).
+
+증거
+- 해제 직전 DynamoDB Local 읽기 전용 덤프(`dump-state.mjs`, DIAG_DUMP=1):
+  - 수정 전 브라우저 실행: 해제 요청 계정(JWT sub)에 대해 accountId가 일치하는 OAuth 항목 0개(Grant, Consent, AccessToken 모두 없음). 계정 상태만 있음.
+  - API 실행: Consent 1개(grantIds 1), Grant 1개(계정 일치)가 있고 consume이 `completed`.
+  - 수정 후 브라우저 실행: API 실행과 같은 구조(Consent 1, grantIds 1, Grant 1)이고 consume이 `completed`.
+- incomplete를 낸 분기(커밋하지 않은 로컬 임시 로그로 확인): `disconnect.mjs` consume의 familyRevoke 결과가 `{ok:false, reason:"grant_ids_malformed"}`(마커 쓰기는 통과). 임시 로그는 확인 뒤 `git checkout`으로 되돌렸다(OAuth worktree는 5f38f5f 그대로, 변경 없음).
+- 같은 게이트웨이에서 API 흐름(쿠키 항상 새로 시작)은 처음부터 completed였고, 브라우저 흐름만 사용자 사이 쿠키가 남아 있었다.
+- 수정(하네스): `registerVerified`가 시작할 때 `context.clearCookies()`를 호출한다.
+
+수정 뒤 전체 실행 1회: PASS 25, INFO 3, FAIL 0.
+| ID | 이전(5차) | 이후 |
+|---|---|---|
+| B-D1 연결 해제 뒤 MCP·refresh 거부 | FAIL | PASS (start 303, handoff 200, consume 200 `completed`, 해제 뒤 MCP 401, refresh 400) |
+| B-D2 회수 경쟁(해제 consume과 refresh 동시) | FAIL(판정 불가) | PASS (동시 refresh 200이 살아남았으나 그 토큰의 MCP 401, refresh 400) |
+INFO 3건: B-N5b-1i(계약 판단 대기), B-N5b-1ii(RC-2(c) 해당 판단, 검수 대기), B-F3b(관측).
+
+이전 실행의 영향: 1~5차의 다른 항목은 사용자 A의 흐름이거나 새 사용자 쿠키 영향이 판정에 영향이 없는 것들이다. 다만 4차까지의 B-F3a(동시 refresh), B-F4(만료), B-F5/F5b/F7(코드 재사용, resource 불일치)는 새 사용자 흐름이므로 이번 수정 뒤 실행에서 모두 PASS를 다시 확인했다.
+`dump-state.mjs`(진단용 읽기 전용)와 `DIAG_DUMP` 훅을 추가했다.
