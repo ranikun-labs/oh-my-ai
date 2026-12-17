@@ -526,3 +526,14 @@ INFO 3건: B-N5b-1i(계약 판단 대기), B-N5b-1ii(RC-2(c) 해당 판단, 검�
 - B-D1 PASS, B-D2 PASS(7차와 같은 수치). B-FE-LOGIN·REFRESH·LOGOUT PASS. **B-FE-LOGOUT-FAMILY PASS, 되돌린 쿠키 수=1**(대조 200, 옛 쿠키 재사용 401).
 - B-F1a~f, B-LOCK-1~4 PASS, B-LOCK-5 INFO. B-X PASS(claude.ai 응답 0건).
 - INFO 10건: B-N5b-1i, B-N5b-1ii, B-F3b, B-LOCK-5(기존 4건)와 진단 6건(B-OWNER-E-DIAG-1, -2, -6, -7, B-PQ-1, B-PQ-2).
+
+## 10차 증거력 보강 재실행 (run17, 2026-12-17, 9차 결과를 대체하는 최종 로컬 결과)
+
+Delta 검수(4b6bbca, MERGE_READY standard, MINOR 4건) 반영. 하네스 HEAD(실행 시점) `9fd25cb04ff7f70c57bebc3482972151d938e99c`. 같은 조합(인증 API 998210e + 914c76c 통합 9df0b2d, OAuth ea1290c, FE ffa8889), `down.sh` -> `up.sh` lambda 모드(우회 없음) -> browser-full-e2e 1회 -> `down.sh`. auth-e2e는 바뀐 것이 없어 다시 돌리지 않았다(9차 PASS 23 유지).
+
+결과: browser-full-e2e **PASS 45, FAIL 0, BLOCKED 0, INFO 11**(INFO는 9차 10건 + B-ACCT-SWITCH-NO 1건).
+
+- **E-1(MINOR-1, 2) PASS, 이제 세 조건을 모두 확인**: (a) 첫 코드 ec 교환 400 `invalid_grant`이고 ec 항목 소비됨 0, (b) 소비 표시 대조: 교환에 성공한 ec2의 코드 항목이 어댑터가 쓰는 숫자 속성 `consumed`로 소비됨으로 보임(1/1) — 따라서 ec의 "미소비"는 같은 방식으로 소비를 읽을 수 있는 조건에서 나온 판정이다, (c) 같은 실행에서 세대 전환 관측: ClientEpoch 3 -> 4, consentVersion `0rNrDKaw` -> `z5FIwJXA`. `error_description`("grant request is invalid")은 기록만 한다. 대조가 안 되면 BLOCKED로 기록하게 했다.
+- **B-FE-LOGOUT-FAMILY(MINOR-3) PASS**: 판정 조건을 쿠키 개수가 아니라 `__Secure-devai_refresh` 쿠키 존재로 바꿨다. 되돌린 쿠키 수=1, 이름=`__Secure-devai_refresh`(실제로 refresh 쿠키였다), 대조 200, 옛 쿠키 재사용 401. 9차(run16) 로그에는 쿠키 이름이 남아 있지 않아 그때의 1개가 무엇이었는지는 로그로 확인할 수 없다(UNKNOWN). 이번 실행에서 확인했다.
+- **B-ACCT-SWITCH(MINOR-4) PASS(로그인 재요구)이나 근거는 약함, 변화 없음**: 세션 종료 화면은 JSON `{"error":"origin_not_allowed",...}`이고 **화면의 버튼은 없다**(버튼 목록 `[]`, 누른 버튼=없음). 그래서 사용자처럼 누를 수 있는 것이 없었고 코드는 발급되지 않았다. "아니오" 경로(B-ACCT-SWITCH-NO)는 선택할 버튼이 없어 시험할 수 없으므로 INFO(NOT_RUN)로 두었다. 원인(제품의 Origin 검사인지 하네스 경로인지)은 여전히 미확정(UNKNOWN)이다.
+- B-PQ-2: 같은 결과(Q 재연결 뒤 P가 `login_denied` JSON 화면에서 멈춤, ClientEpoch 5 -> 6). B-D1, B-D2, B-F5(재사용 400), B-F5b(401), B-F7, B-OWNER B·C·D·E PASS는 9차와 같다.
