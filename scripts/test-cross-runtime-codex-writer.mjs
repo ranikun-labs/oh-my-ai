@@ -966,8 +966,8 @@ try {
   await test("RPL-534 FAILED Writer result is recorded with the writer key and the task scope", async () => {
     const f = fixture({ scenario: "edit_out_of_scope_worktree" });
     const recorded = [];
-    f.deps.failureLedger = { record: input => { recorded.push(input); return { status: "ALLOW", code: "FIRST_OCCURRENCE",
-      occurrences: 1 }; } };
+    f.deps.failureLedger = { record: input => { recorded.push(input); return { recorded: true, status: "ALLOW",
+      code: "FIRST_OCCURRENCE", occurrences: 1 }; } };
     const result = await run(f);
     assert.equal(result.status, "FAILED", JSON.stringify(result));
     assert.equal(result.code, "WRITER_SCOPE_VIOLATION");
@@ -1002,6 +1002,33 @@ try {
     assert.equal(result.status, "INDETERMINATE", JSON.stringify(result));
     assert.equal(result.code, "FAILURE_LEDGER_WRITE_FAILED");
     assert.equal(result.priorCode, "WRITER_SCOPE_VIOLATION");
+    assert.equal(result.retryAllowed, false);
+  });
+  // RPL-543 MINOR 1: the ledger write is awaited, and only recorded === true counts as a recorded failure.
+  await test("RPL-543 a ledger answer without recorded === true turns the FAILED result into INDETERMINATE", async () => {
+    const f = fixture({ scenario: "edit_out_of_scope_worktree" });
+    f.deps.failureLedger = { record: () => ({ status: "ALLOW", code: "FIRST_OCCURRENCE", occurrences: 1 }) };
+    const result = await run(f);
+    assert.equal(result.status, "INDETERMINATE", JSON.stringify(result));
+    assert.equal(result.code, "FAILURE_LEDGER_WRITE_FAILED");
+    assert.equal(result.priorCode, "WRITER_SCOPE_VIOLATION");
+    assert.equal(result.retryAllowed, false);
+  });
+  await test("RPL-543 an async ledger write is awaited and its decision is reported, not a pending promise", async () => {
+    const f = fixture({ scenario: "edit_out_of_scope_worktree" });
+    f.deps.failureLedger = { record: async () => ({ recorded: true, status: "STOP", code: "SECOND_OCCURRENCE",
+      occurrences: 2 }) };
+    const result = await run(f);
+    assert.equal(result.status, "FAILED", JSON.stringify(result));
+    assert.equal(result.failureLedger.status, "STOP", JSON.stringify(result));
+    assert.equal(result.failureLedger.occurrences, 2);
+  });
+  await test("RPL-543 an async ledger write that rejects turns the FAILED result into INDETERMINATE", async () => {
+    const f = fixture({ scenario: "edit_out_of_scope_worktree" });
+    f.deps.failureLedger = { record: async () => { throw new Error("ledger unavailable"); } };
+    const result = await run(f);
+    assert.equal(result.status, "INDETERMINATE", JSON.stringify(result));
+    assert.equal(result.code, "FAILURE_LEDGER_WRITE_FAILED");
     assert.equal(result.retryAllowed, false);
   });
   await test("RPL-534 a SUCCEEDED Writer result is not recorded in the failure ledger", async () => {
