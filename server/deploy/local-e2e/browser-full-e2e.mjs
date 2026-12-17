@@ -80,7 +80,7 @@ const counts = async (email) => { const r = await F.shim(`/__local-e2e/mailbox-c
 let consentMentions = []; let endNote = ""; let endButtons = []; const callbackUrls = [];
 async function authorizeInBrowser(user, { scope = "mcp:read", state = "s", pk = F.pkce(), resource = F.RESOURCE, reconsent = true, peekIds = [], endChoice = "yes" } = {}) {
   consentMentions = []; endNote = ""; endButtons = [];
-  await page.goto("about:blank").catch(() => {}); await page.waitForTimeout(1500); await page.goto("about:blank").catch(() => {}); 
+  await page.goto("about:blank").catch(() => {}); await page.waitForTimeout(1500); await page.goto("about:blank").catch(() => {});
   captured = null; trace = []; reqLog = [];
   const q = new URLSearchParams({ client_id: F.CLIENT_ID, response_type: "code", redirect_uri: F.REDIRECT_URI, scope, resource, code_challenge: pk.challenge, code_challenge_method: "S256", state });
   await page.goto(`${OAUTH}/authorize?${q}`, { waitUntil: "load" }).catch(() => {});

@@ -12,7 +12,7 @@ INFO     B-N5b-1i 첫 흐름 (i) 재동의 URL 설정 구성: 재동의 303 미�
 INFO     B-N5b-1ii 첫 흐름 (ii) 이미 종료된 uid 재접근(INFO: 403은 계약 RC-2(c) 해당 판단, 독립 검수 대기) | terminal=- error=- state=- oauth=403
 PASS     B-N5b-2 같은 브라우저 새 /authorize 1회 → 코드(계약 해석 근거, 검수 판정 대기) | failed=FAILED claude.ai/api/mcp/auth_callback net::ERR_NAME_NOT_RESOLVED final=blank steps=(화면 조작 없음) error=- desc=- oauth=303>303>303
 PASS     B-N6 /token 코드 교환(PKCE, resource) | status=200 err=- scope=mcp:read expires_in=1800
-PASS     B-N7a MCP tools/list(토큰 사용) | status=200 tools=model_policy,tech_hive_check_draft,knowledge_resolve,harness_route,harness_procedure,harness_check wwwAuth=- body={"result":{"tools":[{"name":"model_policy","description":"승인된 모델 정책으로 역할·위험도에 맞는 기본 모델을 고르거나(default), 요청한 모델 조합이 허용되는지 
+PASS     B-N7a MCP tools/list(토큰 사용) | status=200 tools=model_policy,tech_hive_check_draft,knowledge_resolve,harness_route,harness_procedure,harness_check wwwAuth=- body={"result":{"tools":[{"name":"model_policy","description":"승인된 모델 정책으로 역할·위험도에 맞는 기본 모델을 고르거나(default), 요청한 모델 조합이 허용되는지
 PASS     B-N7b MCP tools/call 1건(스키마 기반 인자, isError!==true) | tool=harness_route args=request status=200
 PASS     B-F6 잘못된 토큰 MCP 거부 | status=401
 PASS     B-N8 OAuth refresh(회전) | status=200 err=- desc=-
