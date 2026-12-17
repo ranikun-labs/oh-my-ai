@@ -151,6 +151,13 @@ export function clearInteractionCallbackCookies(callbackPath) {
   return [`${INTERACTION_COOKIE}=; ${attrs}`, `${INTERACTION_SIG_COOKIE}=; ${attrs}`];
 }
 
+// oidc-provider 브라우저 세션 쿠키(기본 이름 _session, 서명 _session.sig). provider-config의 cookies 설정은 이름을 바꾸지 않는다.
+const BROWSER_SESSION_COOKIE_ATTRS = "Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax";
+/** 이전 브라우저 세션 쿠키를 만료시킨다. 세션 레코드는 건드리지 않는다(Grant 폐기 없음). */
+export function clearBrowserSessionCookies() {
+  return [`_session=; ${BROWSER_SESSION_COOKIE_ATTRS}`, `_session.sig=; ${BROWSER_SESSION_COOKIE_ATTRS}`];
+}
+
 /** Cookie 헤더에서 이름이 같은 값만 꺼낸다. 없으면 undefined. */
 export function readCookie(headers, name) {
   const raw = typeof headers?.cookie === "string" ? headers.cookie : "";
@@ -183,9 +190,11 @@ export function readCookie(headers, name) {
  * @param {(ctx: {uid: string, accountId: string, clientId: string}) => Promise<{statusCode: number, headers?: object, body?: string}>} [opts.finishInteraction]
  * @param {(uid: string) => Promise<{purpose: string, clientId: string, bindSecretHash: string, expiresAt: number}|undefined>} opts.loadInteraction
  *   서버 interaction 레코드 읽기(ConsistentRead, 주입). 없으면 undefined. 저장소 오류는 StorageUnavailableError로 던진다.
+ * @param {({uid: string}) => Promise<void>} [opts.detachBrowserSession] 완료 직전에 이 상호작용의 이전 브라우저 세션 연결을 끊는다(RPL-447 계정 전환).
+ *   X의 세션 연결을 끊어야 resume이 X와 Y의 불일치(end_session 확인 POST)로 가지 않는다. X의 Grant는 건드리지 않는다. 주입이 없으면 끊지 않는다.
  * @param {() => number} [opts.now] 시계(초)
  */
-export function createLoginInteractionHandler({ consumer, callbackPath, nonceParam, finishInteraction, loadInteraction, step2, loginOnce, now = () => Math.floor(Date.now() / 1000) }) {
+export function createLoginInteractionHandler({ consumer, callbackPath, nonceParam, finishInteraction, loadInteraction, step2, loginOnce, detachBrowserSession, now = () => Math.floor(Date.now() / 1000) }) {
   if (typeof callbackPath !== "string" || !callbackPath.startsWith("/")) throw new Error("콜백 경로 설정이 없다");
   if (typeof nonceParam !== "string" || nonceParam === "") throw new Error("nonce 파라미터 설정이 없다");
   if (finishInteraction !== undefined && typeof finishInteraction !== "function") throw new Error("finishInteraction은 함수여야 한다");
@@ -263,8 +272,20 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
         return storageUnavailableResponse();
       }
     }
+    // 계정 전환(RPL-447): 이 브라우저에 남은 이전 세션(_session)을 분리한다. 세션 쓰기 실패면 세션을 완료하지 않는다(fail-closed).
+    // 분리 대상은 브라우저 세션 연결뿐이다. Grant·Consent·AuthTx는 건드리지 않는다.
+    let detachedCookies = [];
+    if (typeof detachBrowserSession === "function") {
+      try {
+        await detachBrowserSession({ uid: cookieUid });
+      } catch (err) {
+        if (err instanceof StorageUnavailableError) return storageUnavailableResponse();
+        throw err;
+      }
+      detachedCookies = clearBrowserSessionCookies();
+    }
     const done = await finishInteraction({ uid: cookieUid, accountId: result.accountId, clientId: result.clientId, invokeNode });
     // 콜백 전용 쿠키 사본은 쓰임이 끝났으므로 지운다(원래 경로 쿠키는 provider가 지운다).
-    return { ...done, cookies: [...(Array.isArray(done?.cookies) ? done.cookies : []), ...clearInteractionCallbackCookies(callbackPath)] };
+    return { ...done, cookies: [...(Array.isArray(done?.cookies) ? done.cookies : []), ...detachedCookies, ...clearInteractionCallbackCookies(callbackPath)] };
   };
 }
