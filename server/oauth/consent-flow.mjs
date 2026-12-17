@@ -156,11 +156,15 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     // 6) 요청된 scope·resource만 담은 grant. 라이브러리 동의 분기와 같은 방식으로 누락분(details)만 더한다.
     //    백링크(upsert)가 실패하면 save가 던진다. 백링크는 방금 검증한 consentRef·consentedAt과 기록이 같을 때만 연결된다(O472-M01).
     try {
-      const grant = details.grantId
-        ? await provider.Grant.find(details.grantId)
-        : new provider.Grant({ accountId, clientId });
+      // 옛 세대 Grant(consentedAt이 고정된 동의와 다름)는 이어 쓰지 않는다. 새 Grant를 만들어 새 세대에 결합한다(계약 1163행 Family 구분).
+      const existing = details.grantId ? await provider.Grant.find(details.grantId) : undefined;
+      const storedAt = existing ? await provider.Grant.adapter.grantConsentedAt(details.grantId) : undefined;
+      const stale = existing !== undefined && storedAt !== pinned.bound.consentedAt;
+      const grant = !details.grantId || stale ? new provider.Grant({ accountId, clientId }) : existing;
       if (!grant || grant.accountId !== accountId || grant.clientId !== clientId) return DENIED();
-      const missing = details.prompt?.details ?? {}; // 누락분은 prompt.details에 있다
+      // 누락분은 prompt.details에 있다. 옛 세대 Grant를 버리고 새 Grant를 만들 때는 prompt.details가 옛 Grant 기준이라 요청 범위 전체를 더한다.
+      const requested = { missingOIDCScope: String(scope).split(" "), missingResourceScopes: { [resource]: String(scope).split(" ") } };
+      const missing = stale ? { ...(details.prompt?.details ?? {}), ...requested } : details.prompt?.details ?? {};
       if (missing.missingOIDCScope) grant.addOIDCScope(missing.missingOIDCScope.join(" "));
       if (missing.missingOIDCClaims) grant.addOIDCClaims(missing.missingOIDCClaims);
       if (missing.missingResourceScopes) {
