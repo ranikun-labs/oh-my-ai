@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import vm from "node:vm";
 import { describe, test } from "node:test";
 import { assembleOAuthLambda, OAUTH_ENV_NAMES, readOAuthEnv } from "../oauth/assemble.mjs";
-import { createConsentStore } from "../oauth/consent-store.mjs";
+import { consentKey, createConsentStore } from "../oauth/consent-store.mjs";
 import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
 import { DISCONNECT_PAGE_HTML, buildDisconnectPageHtml, disconnectPageResponse } from "../oauth/disconnect-page.mjs";
 import { createBacklinkEnumerator } from "../oauth/backlink-proof.mjs";
@@ -799,5 +799,117 @@ describe("O472-R14-M03 · 의도 쓰기 실패 → 경합 회전 → /revoke 재
     assert.equal(liveRows().length, 0, "재요청은 후속 RT를 지워 거짓 성공을 내지 않는다");
     assert.equal(ddb.dump().find((r) => r.table === TABLE && String(r.item.pk).startsWith("Grant#"))?.item.revoked, undefined, "정상 /revoke는 grant를 폐기하지 않는다(R10-m01)");
     assert.ok(rotatedAccess, "경합 회전이 AT를 발급했다");
+  });
+});
+
+// O472-R15-REVOKE · 폐기 사슬 필수 검증(HTTP). Owner 결정 2026-12-17: 제시 RT와 같은 회전 사슬의 후속 RT만 폐기하고,
+// 기존 AT·다른 Family·로그인 세션·Grant·동의는 유지한다. 성공은 사슬 폐기가 끝났을 때만 답한다(RFC 7009 멱등 응답은 유지).
+describe("O472-R15-REVOKE · 폐기 사슬 필수 검증 (HTTP, 가짜 저장소)", () => {
+  // 코드 교환으로 family 1개(RT·AT)를 만든다.
+  async function issueFamily(service, handler, consentStore) {
+    const { code, verifier } = await mintCode(service, consentStore);
+    const issued = await form(handler, "/token", { grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: CLAUDE_CALLBACK_URI, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.equal(issued.status, 200, "코드 교환으로 family를 만든다");
+    return { rt: issued.body.refresh_token, at: issued.body.access_token };
+  }
+  const refreshWith = (handler, rt) => form(handler, "/token", { grant_type: "refresh_token", refresh_token: rt, client_id: CLIENT_ID, resource: RESOURCE });
+  const revokeWith = (handler, token, client = CLIENT_ID) => form(handler, "/revoke", { token, token_type_hint: "refresh_token", client_id: client });
+  const rows = (ddb, prefix) => ddb.dump().filter((r) => r.table === TABLE && String(r.item.pk).startsWith(prefix));
+  const liveRts = (ddb) => rows(ddb, "RefreshToken#").filter((r) => r.item.consumed === undefined);
+
+  async function setupAssembly() {
+    const ddb = newDynamo();
+    await seed(ddb);
+    const env = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW });
+    await env.consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-r15-rev" });
+    return { ddb, ...env };
+  }
+
+  test("R15-R1 소비된 RT를 폐기하면 후속 RT까지 사슬이 닫혀 그 RT로 갱신할 수 없다", async () => {
+    const { ddb, handler, service, consentStore } = await setupAssembly();
+    const fam = await issueFamily(service, handler, consentStore);
+    const rot = await refreshWith(handler, fam.rt);
+    assert.equal(rot.status, 200);
+    const rt1 = rot.body.refresh_token;
+    assert.equal((await revokeWith(handler, fam.rt)).status, 200, "소비된 RT의 폐기는 성공으로 답한다");
+    assert.equal(liveRts(ddb).length, 0, "후속 RT까지 사슬이 닫힌다");
+    assert.notEqual((await refreshWith(handler, rt1)).status, 200, "후속 RT로는 갱신할 수 없다");
+  });
+
+  test("R15-R2 활성 RT를 직접 폐기하면 그 RT로 갱신할 수 없고, 기존 AT는 살아 있으며 Grant는 폐기되지 않는다", async () => {
+    const { ddb, handler, service, consentStore } = await setupAssembly();
+    const fam = await issueFamily(service, handler, consentStore);
+    assert.equal((await revokeWith(handler, fam.rt)).status, 200);
+    assert.notEqual((await refreshWith(handler, fam.rt)).status, 200, "폐기된 활성 RT로는 갱신할 수 없다");
+    assert.equal((await service.verifyAccess(fam.at)).ok, true, "기존 AT는 살아 있다(Owner 결정: AT 유지)");
+    const grants = rows(ddb, "Grant#");
+    assert.ok(grants.length >= 1, "전제: Grant가 있다");
+    assert.ok(grants.every((r) => r.item.revoked !== true), "Grant는 폐기되지 않는다");
+  });
+
+  test("R15-R3 같은 폐기 요청을 반복해도 응답이 같고 상태가 바뀌지 않는다(멱등)", async () => {
+    const { ddb, handler, service, consentStore } = await setupAssembly();
+    const fam = await issueFamily(service, handler, consentStore);
+    const first = await revokeWith(handler, fam.rt);
+    const second = await revokeWith(handler, fam.rt);
+    const third = await revokeWith(handler, fam.rt);
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    assert.equal(third.status, 200);
+    assert.deepEqual(second.body, first.body, "응답 본문이 같다");
+    assert.equal(liveRts(ddb).length, 0, "세 번째 뒤에도 살아 있는 RT가 없다");
+  });
+
+  test("R15-R4 다른 Family는 영향이 없다: 다른 RT는 계속 갱신되고, AT·Grant·동의 기록이 그대로다", async () => {
+    const { ddb, handler, service, consentStore } = await setupAssembly();
+    const famA = await issueFamily(service, handler, consentStore);
+    await refreshWith(handler, famA.rt); // A: rt0 소비, rt1 후속
+    const famB = await issueFamily(service, handler, consentStore);
+    const consentRow = () => JSON.stringify(ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) }));
+    const consentBefore = consentRow();
+    const grantKeysBefore = rows(ddb, "Grant#").map((r) => r.item.pk).sort();
+    assert.equal((await revokeWith(handler, famA.rt)).status, 200);
+    assert.equal(liveRts(ddb).length, 1, "A의 후속 RT만 사라지고 B의 RT는 남는다");
+    assert.equal((await service.verifyAccess(famB.at)).ok, true, "B의 AT는 살아 있다");
+    assert.deepEqual(rows(ddb, "Grant#").map((r) => r.item.pk).sort(), grantKeysBefore, "Grant 목록이 그대로다");
+    assert.ok(rows(ddb, "Grant#").every((r) => r.item.revoked !== true), "Grant가 폐기되지 않는다");
+    assert.equal(consentRow(), consentBefore, "동의 기록은 그대로다");
+    assert.equal((await refreshWith(handler, famB.rt)).status, 200, "B의 RT는 계속 갱신된다");
+  });
+
+  test("R15-R5 RFC 7009 특성 고정: 모르는 토큰의 /revoke는 기존과 같이 200으로 답하고 상태를 바꾸지 않는다", async () => {
+    const { ddb, handler, service, consentStore } = await setupAssembly();
+    const fam = await issueFamily(service, handler, consentStore);
+    const before = liveRts(ddb).length;
+    assert.equal((await revokeWith(handler, "unknown-token-r15-characterization")).status, 200);
+    assert.equal(liveRts(ddb).length, before, "모르는 토큰 폐기는 기존 RT를 건드리지 않는다");
+    assert.equal((await refreshWith(handler, fam.rt)).status, 200, "기존 RT는 그대로 갱신된다");
+  });
+
+  test("R15-R6 RFC 7009 특성 고정: 다른 client_id로 보낸 /revoke는 토큰을 지우지 않고 원래 클라이언트의 RT는 계속 갱신된다", async () => {
+    const { ddb, handler, service, consentStore } = await setupAssembly();
+    const fam = await issueFamily(service, handler, consentStore);
+    const r = await revokeWith(handler, fam.rt, "some-other-client-r15");
+    assert.equal(liveRts(ddb).length, 1, "다른 클라이언트의 폐기 요청은 RT를 지우지 않는다");
+    assert.equal((await refreshWith(handler, fam.rt)).status, 200, "원래 클라이언트의 RT는 계속 갱신된다");
+    assert.ok(r.status >= 200 && r.status < 500, `응답 상태를 기록한다(실제 ${r.status})`);
+  });
+
+  test("R15-R7 64홉 상한에 걸린 첫 /revoke는 성공으로 답하지 않고, 재시도하면 사슬 끝 RT까지 닫힌다", async () => {
+    const { ddb, handler, service, consentStore } = await setupAssembly();
+    const fam = await issueFamily(service, handler, consentStore);
+    let cur = fam.rt;
+    for (let i = 0; i < 70; i += 1) { // 실제 회전 70회: 소비 70개, 끝 RT 1개 → 상한(64홉) 초과
+      const r = await refreshWith(handler, cur);
+      assert.equal(r.status, 200, `회전 ${i + 1}`);
+      cur = r.body.refresh_token;
+    }
+    const first = await revokeWith(handler, fam.rt);
+    assert.notEqual(first.status, 200, "상한에서 멈춘 첫 요청은 성공으로 답하지 않는다");
+    assert.equal(liveRts(ddb).length >= 1, true, "첫 요청 뒤에도 끝 RT가 남아 있다");
+    const second = await revokeWith(handler, fam.rt);
+    assert.equal(second.status, 200, "재시도는 멈춘 곳에서 끝낸다");
+    assert.equal(liveRts(ddb).length, 0, "사슬 끝 RT까지 닫힌다");
+    assert.notEqual((await refreshWith(handler, cur)).status, 200, "끝 RT로는 더 이상 갱신할 수 없다");
   });
 });
