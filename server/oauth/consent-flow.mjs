@@ -13,7 +13,7 @@
 import { readCookie, INTERACTION_COOKIE } from "./identity-bridge.mjs";
 import { isValidConsent } from "./consent-store.mjs";
 import { judgeAccount } from "./account-policy.mjs";
-import { DEFAULT_CLOCK_SKEW_SECONDS, grantConsentScope, StorageUnavailableError } from "./dynamo-adapter.mjs";
+import { DEFAULT_CLOCK_SKEW_SECONDS, grantConsentScope, issuanceKey, issuanceSnapshotScope, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
 const isNumber = (v) => typeof v === "number" && Number.isFinite(v);
 const NO_STORE = { "content-type": "application/json", "cache-control": "no-store" };
@@ -141,6 +141,8 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
       if (err instanceof StorageUnavailableError) return UNAVAILABLE();
       throw err;
     }
+    // O472-R15-M01: 발급 쓰기가 같은 고정 버전·에폭을 확인하도록 고정 값을 요청 스냅샷에 남긴다(AuthTx 고정과 같은 값).
+    if (isNumber(tx.epochAtStart)) issuanceSnapshotScope.getStore()?.set(issuanceKey(accountId, clientId), { version: pinned.bound.version, epoch: tx.epochAtStart });
     if (!claimed.issued) {
       const r = await invokeNode((req, res) => provider.interactionFinished(
         req, res, { error: "access_denied", error_description: "동의를 다시 받아야 한다" }, { mergeWithLastSubmission: false },

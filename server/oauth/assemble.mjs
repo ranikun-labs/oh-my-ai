@@ -14,8 +14,8 @@
 //   OAUTH_COOKIE_KEYS_PARAM    쿠키 Keygrip 키 Parameter 이름
 import { createOAuthService } from "./handler.mjs";
 import { createOAuthLambdaHandler } from "./lambda-entry.mjs";
-import { CONSENT_REUSE_WINDOW_SECONDS, consentKey, createConsentStore, createFamilyCompletion, createGrantBacklink, createGrantSeal, grantIdsOf, isValidConsent } from "./consent-store.mjs";
-import { createDynamoAdapterFactory, createDynamoReadStore, pkFor } from "./dynamo-adapter.mjs";
+import { CONSENT_REUSE_WINDOW_SECONDS, clientEpochKey, consentKey, createConsentStore, createFamilyCompletion, createGrantBacklink, createGrantSeal, grantIdsOf, isValidConsent } from "./consent-store.mjs";
+import { createDynamoAdapterFactory, createDynamoReadStore, issuanceKey, issuanceSnapshotScope, pkFor } from "./dynamo-adapter.mjs";
 import { CHATGPT_CALLBACK_URI, CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider-config.mjs";
 import { judgeAccount } from "./account-policy.mjs";
 import { createDisconnectService, createFamilyRevoke } from "./disconnect.mjs";
@@ -178,7 +178,12 @@ export async function assembleOAuthLambda(env, deps) {
         const record = await consentStore.get({ accountId, clientId });
         const status = await readStore.getAccountStatus(accountId);
         if (judgeAccount(status, { at: now() }).ok !== true) return false;
-        return isValidConsent(record, status, { now: now(), accountId, clientId, resource, scope, forReuse: true });
+        const ok = isValidConsent(record, status, { now: now(), accountId, clientId, resource, scope, forReuse: true });
+        // O472-R15-M01: 재사용을 판정한 동의 버전과 현재 에폭을 같은 요청의 스냅샷에 남긴다. 발급 쓰기가 이 값과 같은지 조건으로 본다.
+        if (ok === true && typeof record.consentVersion === "string" && record.consentVersion !== "") {
+          issuanceSnapshotScope.getStore()?.set(issuanceKey(accountId, clientId), { version: record.consentVersion, epoch: await consentStore.readClientEpoch(clientId) });
+        }
+        return ok;
       },
     };
     const service = await createOAuthService({
@@ -194,11 +199,16 @@ export async function assembleOAuthLambda(env, deps) {
       grantBacklink,
       grantSeal,
       // O472-R13-M01: 코드 발급 쓰기 조건. 근거 동의 세대가 그대로이고, 해제되지 않았고, 8시간 상한 안이고, 계정 상태 cutoff가 지나지 않았을 때만 쓴다.
-      issueGuard: ({ accountId, clientId, grantConsentedAt, now: t }) => [
+      issueGuard: ({ accountId, clientId, grantConsentedAt, now: t, pinnedVersion, pinnedEpoch }) => [
+        // O472-R15-M01(계약 §10.2.c-4): 동의 세대(consentVersion)·활성 조건과 클라이언트 에폭을 코드 쓰기와 같은 트랜잭션에서 고정 값과 비교한다.
         { ConditionCheck: { TableName: cfg.consentTable, Key: { pk: consentKey(accountId, clientId) },
-          ConditionExpression: "#ca = :gen AND (attribute_not_exists(#dc) OR #dc < :gen) AND #ca > :floor",
-          ExpressionAttributeNames: { "#ca": "consentedAt", "#dc": "disconnectedAt" },
-          ExpressionAttributeValues: { ":gen": grantConsentedAt, ":floor": t - CONSENT_REUSE_WINDOW_SECONDS } } },
+          ConditionExpression: "#ca = :gen AND (attribute_not_exists(#dc) OR #dc < :gen) AND #ca > :floor AND #vt = :ver",
+          ExpressionAttributeNames: { "#ca": "consentedAt", "#dc": "disconnectedAt", "#vt": "consentVersion" },
+          ExpressionAttributeValues: { ":gen": grantConsentedAt, ":floor": t - CONSENT_REUSE_WINDOW_SECONDS, ":ver": pinnedVersion } } },
+        { ConditionCheck: { TableName: cfg.consentTable, Key: { pk: clientEpochKey(clientId) },
+          ConditionExpression: pinnedEpoch === 0 ? "(attribute_not_exists(#ep) OR #ep = :ep)" : "#ep = :ep",
+          ExpressionAttributeNames: { "#ep": "epoch" },
+          ExpressionAttributeValues: { ":ep": pinnedEpoch } } },
         { ConditionCheck: { TableName: cfg.accountStatusTable, Key: { accountId },
           ConditionExpression: "attribute_not_exists(#mr) OR #mr < :gen",
           ExpressionAttributeNames: { "#mr": "mcpRevokedAfter" },
@@ -269,7 +279,9 @@ export async function assembleOAuthLambda(env, deps) {
       disconnectReturnUrl: cfg.disconnectReturnUrl ?? undefined,
       interactionPrefix: cfg.consentPath ?? "/interaction",
     });
-    return { handler, service, consentStore };
+    // O472-R15-M01: 요청마다 스냅샷 Map을 새로 만든다. 재사용 판정(hasReusableConsent)과 고정 지점이 채우고, 발급 쓰기가 읽는다.
+    const scopedHandler = (event, context) => issuanceSnapshotScope.run(new Map(), () => handler(event, context));
+    return { handler: scopedHandler, service, consentStore };
   } catch {
     // 조립 실패(키 누락·형식 오류 등)는 모든 요청을 503으로 닫는다. 원인 문자열은 응답에 넣지 않는다.
     return { handler: unavailableHandler(), service: null };
