@@ -476,6 +476,97 @@ const cliCases = [
     assert.equal(run.status, 0, run.stdout + run.stderr);
     assert.match(run.stdout, /test-contract check: PASS \(block 0, advisory 0\)/);
   }],
+
+  // D-R6-M01 검증: BLOCK은 git diff --name-status -z -M -C 메타데이터만으로 판정한다. 실제 git 저장소 + CLI 종료 코드.
+  ['FX-RPL534-R6-RENAME-OUT-TO-IN-EXIT0', () => {
+    const run = runRealCli({ 'scripts/lib/test-o2i.mjs': ["test('o', () => {});"] }, dir => {
+      gitIn(dir, ['mv', 'scripts/lib/test-o2i.mjs', 'scripts/test-o2i.mjs']);
+    });
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    assert.match(run.stdout, /test-contract check: PASS \(block 0, advisory 0\)/);
+  }],
+  ['FX-RPL534-R6-COPY-SOURCE-KEPT-INSIDE-EXIT0', () => {
+    const body = ["test('c', () => {});", "test('c2', () => {});"];
+    const run = runRealCli({ 'scripts/test-c-src.mjs': ["test('c', () => {});"] }, dir => {
+      writeLines(dir, 'scripts/test-c-src.mjs', body);
+      writeLines(dir, 'scripts/test-c-dst.mjs', body);
+    });
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    assert.match(run.stdout, /test-contract check: PASS \(block 0, advisory \d+\)/);
+    assert.doesNotMatch(run.stdout, /\[BLOCK\]/);
+  }],
+  ['FX-RPL534-R6-COPY-SOURCE-KEPT-OUTSIDE-EXIT0', () => {
+    const body = ["test('c', () => {});", "test('c2', () => {});"];
+    const run = runRealCli({ 'scripts/test-c-src2.mjs': ["test('c', () => {});"] }, dir => {
+      writeLines(dir, 'scripts/test-c-src2.mjs', body);
+      writeLines(dir, 'scripts/lib/test-c-out.mjs', body);
+    });
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    assert.doesNotMatch(run.stdout, /\[BLOCK\]/);
+  }],
+  ['FX-RPL534-R6-DELETE-PLUS-ADD-LOW-SIMILARITY-EXIT1', () => {
+    const base = Array.from({ length: 30 }, (_, i) => `test('case-${i}', () => {});`);
+    const run = runRealCli({ 'scripts/test-da.mjs': base }, dir => {
+      gitIn(dir, ['rm', '-q', 'scripts/test-da.mjs']);
+      writeLines(dir, 'scripts/test-da-new.mjs', ['const unrelated = 1;', 'const other = 2;']);
+    });
+    assert.equal(run.status, 1, run.stdout + run.stderr);
+    assert.match(run.stdout, /\[BLOCK\] TEST_FILE_DELETED scripts\/test-da\.mjs/);
+  }],
+  ['FX-RPL534-R6-DELETE-PLUS-ADD-OUTSIDE-EXIT1', () => {
+    const base = Array.from({ length: 30 }, (_, i) => `test('case-${i}', () => {});`);
+    const run = runRealCli({ 'scripts/test-da2.mjs': base }, dir => {
+      gitIn(dir, ['rm', '-q', 'scripts/test-da2.mjs']);
+      writeLines(dir, 'scripts/lib/other-da2.mjs', ['const unrelated = 1;', 'const other = 2;']);
+    });
+    assert.equal(run.status, 1, run.stdout + run.stderr);
+    assert.match(run.stdout, /\[BLOCK\] TEST_FILE_DELETED scripts\/test-da2\.mjs/);
+  }],
+  // 대소문자만 다른 경로 변경: 실행 대상 판정(정규식)은 대소문자를 구분한다. 결과를 그대로 기록한다.
+  ['FX-RPL534-R6-CASE-ONLY-SUFFIX-EXIT0', () => {
+    const run = runRealCli({ 'scripts/test-Foo.mjs': ["test('f', () => {});"] }, dir => {
+      gitIn(dir, ['mv', 'scripts/test-Foo.mjs', 'scripts/test-foo.mjs']);
+    });
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    assert.doesNotMatch(run.stdout, /\[BLOCK\]/);
+  }],
+  ['FX-RPL534-R6-CASE-ONLY-PREFIX-EXIT1', () => {
+    const run = runRealCli({ 'scripts/test-case-x.mjs': ["test('x', () => {});"] }, dir => {
+      gitIn(dir, ['mv', 'scripts/test-case-x.mjs', 'scripts/Test-case-x.mjs']);
+    });
+    assert.equal(run.status, 1, run.stdout + run.stderr);
+    assert.match(run.stdout, /\[BLOCK\] TEST_FILE_MOVED_OUT scripts\/Test-case-x\.mjs/);
+  }],
+  // 공백·한글·따옴표가 든 인용 경로의 삭제
+  ['FX-RPL534-R6-QUOTED-KOREAN-SPACE-DELETE-EXIT1', () => {
+    const name = 'scripts/test-한글 "인용" 공백.mjs';
+    const run = runRealCli({ [name]: ["test('q', () => {});"] }, dir => {
+      gitIn(dir, ['rm', '-q', name]);
+    });
+    assert.equal(run.status, 1, run.stdout + run.stderr);
+    assert.match(run.stdout, /\[BLOCK\] TEST_FILE_DELETED/);
+  }],
+  // BLOCK은 name-status 입력만 따른다: 파서가 수정으로 보여도 name-status가 D면 FAIL.
+  ['FX-RPL534-R6-BLOCK-FROM-NAME-STATUS-DELETE-FAIL', () => {
+    const modified = parseUnifiedDiff(fileDiff('scripts/test-r6-meta2.mjs', ["test('x', () => {});"], ["test('x', () => {});"]));
+    const result = analyzeTestContractChanges(modified, [], [
+      { code: 'D', oldPath: 'scripts/test-r6-meta2.mjs', path: 'scripts/test-r6-meta2.mjs' },
+    ]);
+    assert.equal(result.status, 'FAIL');
+    assert.equal(hasCode(result, 'TEST_FILE_DELETED'), true);
+  }],
+  // 반대로 파서가 삭제로 보여도 name-status가 M이면 BLOCK이 아니다.
+  ['FX-RPL534-R6-BLOCK-FROM-NAME-STATUS-MODIFY-PASS', () => {
+    const deletedHeader = parseUnifiedDiff([
+      'diff --git a/scripts/test-r6-meta.mjs b/scripts/test-r6-meta.mjs',
+      'deleted file mode 100644',
+    ].join('\n'));
+    const result = analyzeTestContractChanges(deletedHeader, [], [
+      { code: 'M', oldPath: 'scripts/test-r6-meta.mjs', path: 'scripts/test-r6-meta.mjs' },
+    ]);
+    assert.equal(result.status, 'PASS');
+    assert.equal(result.blockCount, 0);
+  }],
 ];
 
 const failures = [];
