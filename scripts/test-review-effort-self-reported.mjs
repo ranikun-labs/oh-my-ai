@@ -66,7 +66,8 @@ n++; console.log("ok - RPL-544 (c): Codex 실행 결과 바인딩이 맞으면 r
 // (d) 기존 저장 형식(claude + runtime_observed + 바인딩 없음)은 읽을 때 self_reported 로 해석한다. 파일은 다시 쓰지 않는다.
 const legacy = claudeReceipt("gate", "runtime_observed");
 assert.equal(receiptShapeProblem(legacy), null, "기존 형식 레코드는 형식 오류 없이 읽혀야 한다");
-assert.equal(effortFields(legacy).effective, "UNKNOWN", "기존 claude runtime_observed(바인딩 없음)는 gate 에서 관측 강도로 인정하지 않아야 한다");
+assert.equal(effortFields(legacy).evidence, "self_reported", "기존 claude runtime_observed(바인딩 없음)는 self_reported 로 읽혀야 한다");
+assert.equal(effortFields(legacy, { strict: true }).effective, "UNKNOWN", "STRICT 등급(gate)에서는 그 자기 신고 강도를 관측 강도로 인정하지 않아야 한다");
 const legacyGate = checkReceipt(legacy, expect, policy, null, null, opts);
 assert.equal(legacyGate.ok, false, "기존 claude runtime_observed(바인딩 없음) gate 영수증은 거부되어야 한다");
 assert.equal(legacyGate.reason, RECEIPT_REASON.evidence);

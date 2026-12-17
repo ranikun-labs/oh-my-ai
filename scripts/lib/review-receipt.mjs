@@ -75,7 +75,7 @@ export const GATE_OWNER_TRUST_ROOTS = Object.freeze([
 export const FALLBACK_EVIDENCE_MODE = Object.freeze({ default: "STRICT", grades: Object.freeze({ low: "ADVISORY" }) });
 // 판정 세 갈래 라벨(결과 evidence 필드): observed(관측 강도로 판정), policy-proof(관측 강도 + 비공개 정책 대조),
 // unknown-advisory(강도 미확인, ADVISORY 허용, 경고 1회), unknown-no-condition(강도 조건 없는 등급이라 UNKNOWN 무관).
-export const EVIDENCE_PATH = Object.freeze({ observed: "observed", policyProof: "policy-proof", unknownAdvisory: "unknown-advisory", unknownNoCondition: "unknown-no-condition" });
+export const EVIDENCE_PATH = Object.freeze({ observed: "observed", selfReported: "self-reported", policyProof: "policy-proof", unknownAdvisory: "unknown-advisory", unknownNoCondition: "unknown-no-condition" });
 export function advisoryVia(grade) {
   return grade === "low" ? UNKNOWN_ALLOW_LABEL : `ADVISORY+${grade}`;
 }
@@ -495,7 +495,8 @@ export function globMatches(glob, file) {
 }
 // RPL-495 후속: 통합 브랜치가 아닌 base(main 승격 포함)로 가는 병합은 영수증이 있어도 AI가 하지 않는다.
 export const OWNER_CONFIRM_BASE_MESSAGE = "main 승격·비통합 브랜치 병합은 Owner 확인 대상(AI 병합 금지)";
-export const EFFORT_EVIDENCE = Object.freeze(["runtime_observed", "requested_only"]);
+// RPL-544: runtime_observed 는 Codex 실행 결과 바인딩이 있는 runner 관측만 쓴다. self_reported 는 수동 플래그(검수자 자기 신고)다.
+export const EFFORT_EVIDENCE = Object.freeze(["runtime_observed", "self_reported", "requested_only"]);
 const EFFORT_EVIDENCE_KEYS = ["reviewer_effort_requested", "reviewer_effort_effective", "effort_evidence"];
 // 거부 사유(RECEIPT_REASON.evidence)는 검수 실패(rejected)와 구분된다. 메시지도 EVIDENCE_INSUFFICIENT 로 표시한다.
 const EVIDENCE_TAG = "증거 부족(EVIDENCE_INSUFFICIENT)";
@@ -697,11 +698,23 @@ export function effortRank(policy, effort) {
 
 // RPL-460: 영수증의 강도 세 값. 옛 영수증(필드 1개: reviewer_effort)은 requested=reviewer_effort, effective=UNKNOWN, evidence=requested_only 로 읽는다.
 // 관측 강도(effective 값)는 evidence 가 runtime_observed 일 때만 인정한다. 그 밖에는 UNKNOWN 으로 낮춘다(fail-closed).
-export function effortFields(r) {
-  const requested = r.reviewer_effort_requested ?? r.reviewer_effort;
+// RPL-544 읽기 호환(저장 파일은 다시 쓰지 않는다): 바인딩 없는 runtime_observed 는 수동 플래그로 들어온 옛 기록이므로 self_reported 로 읽는다.
+//   self_reported 는 ADVISORY 등급(strict=false)에서만 declared 값을 쓰고, STRICT 등급(strict=true)에서는 UNKNOWN 으로 낮춘다.
+export function effortEvidenceOf(r) {
   const evidence = r.effort_evidence ?? "requested_only";
+  if (evidence === "runtime_observed" && r.codex_runner_binding === undefined) return "self_reported";
+  return evidence;
+}
+export function effortFields(r, { strict = false } = {}) {
+  const requested = r.reviewer_effort_requested ?? r.reviewer_effort;
+  const evidence = effortEvidenceOf(r);
   const declared = r.reviewer_effort_effective ?? EFFORT_UNKNOWN;
-  return { requested, effective: evidence === "runtime_observed" && runnerBindingMatches(r) ? declared : EFFORT_UNKNOWN, evidence };
+  const trusted = evidence === "runtime_observed" ? runnerBindingMatches(r) : evidence === "self_reported" && !strict;
+  return { requested, effective: trusted ? declared : EFFORT_UNKNOWN, evidence };
+}
+// RPL-544: 등급이 STRICT(high·gate 등)면 자기 신고 강도를 인정하지 않는다. ADVISORY 등급은 기존 동작을 유지한다.
+export function strictEffortFor(opts, grade) {
+  return evidenceModeFor(opts?.branchPolicy ?? null, grade) === "STRICT";
 }
 
 // RPL-401: Codex 실행 결과에서 온 관측 강도는 그 결과가 가리킨 검수(repo·PR·HEAD·검수자)와 영수증이 같을 때만 인정한다.
@@ -766,9 +779,10 @@ export function receiptShapeProblem(r) {
     const effortOk = r.reviewer_effort_effective === EFFORT_UNKNOWN || (typeof r.reviewer_effort_effective === "string" && EFFORT_LEVELS.includes(r.reviewer_effort_effective));
     if (!effortOk) return `reviewer_effort_effective는 ${EFFORT_LEVELS.join("|")} 또는 ${EFFORT_UNKNOWN} 이어야 합니다`;
     if (!EFFORT_EVIDENCE.includes(r.effort_evidence)) return `effort_evidence는 ${EFFORT_EVIDENCE.join("|")} 중 하나여야 합니다`;
-    // UNKNOWN 은 요청만 있다는 뜻이고, 관측 강도는 runtime_observed 와 짝이어야 한다.
-    if ((r.reviewer_effort_effective === EFFORT_UNKNOWN) !== (r.effort_evidence === "requested_only")) {
-      return "effort_evidence와 reviewer_effort_effective가 맞지 않습니다(UNKNOWN은 requested_only, 관측 강도는 runtime_observed)";
+    // UNKNOWN 은 requested_only 와 짝이고, 값이 있는 강도는 runtime_observed(runner 관측) 또는 self_reported(수동 자기 신고)와 짝이어야 한다.
+    const hasValue = r.effort_evidence === "runtime_observed" || r.effort_evidence === "self_reported";
+    if ((r.reviewer_effort_effective === EFFORT_UNKNOWN) === hasValue) {
+      return "effort_evidence와 reviewer_effort_effective가 맞지 않습니다(UNKNOWN은 requested_only, 관측 강도는 runtime_observed 또는 self_reported)";
     }
   }
   if (r.reviewer_provider === EXTERNAL_PROVIDER) {
@@ -1088,7 +1102,7 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
   const cover = base.reviewer_provider === EXTERNAL_PROVIDER
     ? externalCover(base, base.grade, opts, policy)
     : reviewerCovers(
-      { provider: base.reviewer_provider, model: base.reviewer_model, effort: effortFields(base).effective, requested: effortFields(base).requested },
+      { provider: base.reviewer_provider, model: base.reviewer_model, effort: effortFields(base, { strict: strictEffortFor(opts, base.grade) }).effective, requested: effortFields(base).requested },
       base.grade, policy, privatePolicy, opts,
     );
   if (!cover.ok) return fail(cover.reason, `기준 full 검수 기록 검수자가 현재 정책을 통과하지 않습니다: ${cover.message}`);
@@ -1414,7 +1428,7 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   const cover = external
     ? externalCover(receipt, grade, opts, policy)
     : reviewerCovers(
-      { provider: receipt.reviewer_provider ?? DEFAULT_PROVIDER, model: receipt.reviewer_model, effort: effortFields(receipt).effective, requested: effortFields(receipt).requested },
+      { provider: receipt.reviewer_provider ?? DEFAULT_PROVIDER, model: receipt.reviewer_model, effort: effortFields(receipt, { strict: strictEffortFor(opts, grade) }).effective, requested: effortFields(receipt).requested },
       grade, policy, privatePolicy, opts,
     );
   if (!cover.ok) return cover;
@@ -1450,9 +1464,11 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   // 강도 조건이 없는 등급의 UNKNOWN 통과는 unknown-no-condition 이다.
   if (cover.via) return { ok: true, via: cover.via, evidence: EVIDENCE_PATH.unknownAdvisory, warning: cover.warning ?? advisoryWarning(grade) };
   // RPL-401 F2: 라벨은 저장 필드가 아니라 실제로 인정한 강도(effortFields, 바인딩·출처 검사 통과 값)로 정한다.
-  const observed = effortFields(receipt).effective !== EFFORT_UNKNOWN;
-  const evidence = !observed
+  // RPL-544: 자기 신고(self_reported)로 인정한 강도는 관측(observed)이라고 쓰지 않는다.
+  const fields = effortFields(receipt, { strict: strictEffortFor(opts, grade) });
+  const evidence = fields.effective === EFFORT_UNKNOWN
     ? EVIDENCE_PATH.unknownNoCondition
+    : fields.evidence === "self_reported" ? EVIDENCE_PATH.selfReported
     : privatePolicy !== null && privatePolicy !== undefined ? EVIDENCE_PATH.policyProof : EVIDENCE_PATH.observed;
   return { ok: true, evidence };
 }
