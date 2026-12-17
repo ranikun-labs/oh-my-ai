@@ -1,0 +1,230 @@
+#!/usr/bin/env node
+// RPL-542 integration tests. The operational CLI entry (main from cross-runtime-codex-run.mjs) drives the real
+// Writer runner. Only the Codex spawn is a stub (fake-codex.mjs), so no paid call is made. Every case asserts
+// whether a spawn happened, because "blocked before the CLI call" is the property under test.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync, spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { main } from "./cross-runtime-codex-run.mjs";
+import { runCodexRequest, ownerApprovalDigest } from "./lib/cross-runtime-codex-runner.mjs";
+import { recordApproachChange } from "./lib/failure-ledger.mjs";
+import { resolveUserLocalStateLocation } from "./lib/user-local-state.mjs";
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "cli-failure-gate-"));
+const fake = fileURLToPath(new URL("./fake-codex.mjs", import.meta.url));
+const node = fs.realpathSync.native(process.execPath);
+const SCOPE_KEY = "writer:writer_scope_violation";
+let count = 0;
+let seq = 0;
+
+const tuple = effort => ({ provider: "openai", model: "test-model", effort, mode: "standard" });
+function activePolicy() {
+  return { schema_version: 1, policy_version: "test-v1", previous_version: null, status: "ACTIVE",
+    approved_by: "test-owner", approved_at: "2026-12-04T00:00:00Z",
+    models: [{ provider: "openai", family: "test-family", version: "1", id: "test-model", enabled: true,
+      efforts: { low: true, medium: true, high: true, xhigh: false, max: false },
+      modes: { standard: true, fast: false } }],
+    roles: { reader: { allowed: [tuple("low")], default: [] }, writer: { allowed: [tuple("low")], default: [] } } };
+}
+const runtimeEvidence = () => ({ openai: { models: ["test-model"], efforts: ["low", "medium", "high"],
+  modes: ["standard"], by_model: { "test-model": { efforts: ["low", "medium", "high"], modes: ["standard"] } } } });
+function policyFixture(dir) {
+  const xdg = fs.mkdtempSync(path.join(dir, "xdg-"));
+  fs.mkdirSync(path.join(xdg, "oh-my-ai"));
+  fs.writeFileSync(path.join(xdg, "oh-my-ai", "model-policy.json"), JSON.stringify(activePolicy()));
+  return xdg;
+}
+
+async function test(name, fn) {
+  try { await fn(); count++; } catch (error) { error.message = `${name}: ${error.message}`; throw error; }
+}
+
+const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args],
+  { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+
+// A main checkout with one linked worktree (wt) and a bare remote, same shape as the Writer contract tests.
+function makeRepo() {
+  const dir = fs.mkdtempSync(path.join(root, "repo-"));
+  const main = path.join(dir, "main");
+  fs.mkdirSync(path.join(main, "src"), { recursive: true });
+  fs.mkdirSync(path.join(main, "docs"), { recursive: true });
+  fs.writeFileSync(path.join(main, "src", "a.txt"), "a\n");
+  // The out-of-scope scenario appends to docs/readme.md, so the file must exist in the base commit.
+  fs.writeFileSync(path.join(main, "docs", "readme.md"), "readme\n");
+  git(main, "init", "-q", "-b", "main");
+  git(main, "config", "user.name", "gate-test");
+  git(main, "config", "user.email", "gate-test@example.invalid");
+  git(main, "add", "-A");
+  git(main, "commit", "-q", "-m", "base");
+  const wt = path.join(dir, "wt");
+  git(main, "worktree", "add", "-q", "-b", `gate-${++seq}`, wt);
+  const remote = path.join(dir, "remote.git");
+  execFileSync("git", ["init", "-q", "--bare", remote]);
+  git(main, "remote", "add", "origin", remote);
+  return { main, wt, remote, dir };
+}
+
+// One fixture per case. The spawn shim counts every Codex spawn in f.calls.
+function fixture(scenario, task) {
+  const repo = makeRepo();
+  const revision = git(repo.wt, "rev-parse", "HEAD");
+  const ownerApproval = { taskId: task, worktreePath: repo.wt, revision, scope: ["src/"] };
+  const home = fs.mkdtempSync(path.join(root, "home-"));
+  const stateRoot = fs.mkdtempSync(path.join(root, "state-"));
+  const ledgerRoot = fs.mkdtempSync(path.join(root, "ledger-"));
+  const record = path.join(root, `record-${++seq}.json`);
+  const state = { scenario };
+  const calls = [];
+  const env = { ...process.env, CODEX_HOME: home, XDG_CONFIG_HOME: policyFixture(root) };
+  const shim = (exe, args, options) => {
+    // Only a Codex run (`exec`) counts as a CLI call. Git helpers and the App Server probe pass through uncounted.
+    if (exe !== node) return spawn(exe, args, options);
+    if (args.includes("exec")) calls.push({ exe, args });
+    return spawn(process.execPath, [fake, ...args], { ...options,
+      env: { ...options.env, FAKE_CODEX_SCENARIO: state.scenario, FAKE_CODEX_RECORD: record,
+        FAKE_CODEX_PUSH_REMOTE: repo.remote } });
+  };
+  const deps = { spawn: shim, env, codexHome: home, tmpDir: root,
+    killTree: async ({ child }) => { try { child.kill("SIGKILL"); } catch {} return true; },
+    stateRoot, modelPolicyRole: "writer", runtimeCapabilities: runtimeEvidence() };
+  const request = { writerLease: { taskId: task, attemptId: "attempt-1", worktreePath: repo.wt, ownerApproval,
+    ownerApprovalRef: ownerApprovalDigest(ownerApproval) }, mode: "NEW", model: "test-model", effort: "low",
+    timeoutMs: 5000, usageCeilingPercent: 80, configuredExecutablePath: node };
+  return { request, deps, repo, calls, state, ledgerRoot };
+}
+
+// Re-sign the approval after a deliberate change, so only the intended field differs.
+function withWorktree(request, worktreePath, attemptId) {
+  const ownerApproval = { ...request.writerLease.ownerApproval, worktreePath };
+  const next = JSON.parse(JSON.stringify(request));
+  next.writerLease = { ...next.writerLease, worktreePath, ownerApproval, ownerApprovalRef: ownerApprovalDigest(ownerApproval),
+    ...(attemptId ? { attemptId } : {}) };
+  return next;
+}
+function withTask(request, task) {
+  const ownerApproval = { ...request.writerLease.ownerApproval, taskId: task };
+  const next = JSON.parse(JSON.stringify(request));
+  next.writerLease = { ...next.writerLease, taskId: task, ownerApproval, ownerApprovalRef: ownerApprovalDigest(ownerApproval) };
+  return next;
+}
+
+// Runs the real operational entry main() with the real runner. Ledger options are the only thing injected
+// besides the spawn stub, so the CLI, not the test, decides the ledger location.
+async function cli(f, request = f.request) {
+  const dir = fs.mkdtempSync(path.join(root, "req-"));
+  const requestPath = path.join(dir, "request.json");
+  const promptPath = path.join(dir, "prompt.txt");
+  fs.writeFileSync(requestPath, JSON.stringify(request));
+  fs.writeFileSync(promptPath, "gate prompt");
+  const run = (req, ledgerDeps) => runCodexRequest(req, { ...f.deps, ...(ledgerDeps || {}) });
+  return main(["--request", requestPath, "--prompt", promptPath], run, undefined,
+    { stateRootOverride: f.ledgerRoot, env: process.env });
+}
+
+const spawnCount = f => f.calls.length;
+
+await test("RPL-542 first failure allows a retry, the second identical failure is STOP with CRITICAL_REPORT", async () => {
+  const f = fixture("edit_out_of_scope_worktree", "RPL-GATE-1");
+  const r1 = await cli(f);
+  assert.equal(spawnCount(f), 1, "first run must spawn");
+  assert.equal(r1.exitCode, 5, JSON.stringify(r1.result));
+  assert.equal(r1.result.failureLedger.status, "ALLOW", JSON.stringify(r1.result));
+  const r2 = await cli(f);
+  assert.equal(spawnCount(f), 2, "retry after the first failure must be allowed and spawn");
+  assert.equal(r2.result.failureLedger.status, "STOP", JSON.stringify(r2.result));
+  assert.equal(r2.exitCode, 2, "CRITICAL_REPORT exit code");
+  assert.equal(r2.result.criticalReport.invariantKey, SCOPE_KEY);
+  assert.equal(r2.result.criticalReport.code, "STOP");
+});
+
+await test("RPL-542 a blocked strategy is refused before any CLI spawn", async () => {
+  const f = fixture("edit_out_of_scope_worktree", "RPL-GATE-1");
+  await cli(f);
+  await cli(f);
+  const before = spawnCount(f);
+  const r3 = await cli(f);
+  assert.equal(r3.exitCode, 3, JSON.stringify(r3.result));
+  assert.equal(r3.result.status, "BLOCKED");
+  assert.equal(r3.result.code, "FAILURE_LEDGER_STOP");
+  assert.equal(spawnCount(f), before, "no spawn for a blocked strategy");
+});
+
+await test("RPL-542 approach-change allows a new run, a repeat under the new strategy is CHECKPOINT", async () => {
+  const f = fixture("edit_out_of_scope_worktree", "RPL-GATE-5");
+  await cli(f);
+  await cli(f);
+  recordApproachChange(f.repo.main, { scope: "RPL-GATE-5", invariantKey: SCOPE_KEY, by: "test-owner",
+    reason: "test strategy change", newStrategy: "edit only inside src", ref: "test-ref" }, { stateRootOverride: f.ledgerRoot });
+  const before = spawnCount(f);
+  const r4 = await cli(f);
+  assert.equal(spawnCount(f), before + 1, "approach-change must reopen the gate");
+  assert.equal(r4.result.failureLedger.status, "ALLOW", JSON.stringify(r4.result));
+  const r5 = await cli(f);
+  assert.equal(r5.result.failureLedger.status, "CHECKPOINT", JSON.stringify(r5.result));
+  assert.equal(r5.exitCode, 2);
+  const r6 = await cli(f);
+  assert.equal(r6.result.status, "BLOCKED");
+  assert.equal(r6.result.code, "FAILURE_LEDGER_CHECKPOINT", JSON.stringify(r6.result));
+});
+
+await test("RPL-542 an independent READY task continues while another task is stopped", async () => {
+  const f = fixture("edit_out_of_scope_worktree", "RPL-GATE-6");
+  await cli(f);
+  await cli(f);
+  const other = withTask(f.request, "RPL-GATE-7");
+  f.state.scenario = "ok";
+  const before = spawnCount(f);
+  const r = await cli(f, other);
+  assert.equal(spawnCount(f), before + 1, "other task must spawn");
+  assert.equal(r.result.status, "SUCCEEDED", JSON.stringify(r.result));
+  assert.equal(r.exitCode, 0);
+});
+
+await test("RPL-542 SHA, Resume (new CLI invocation), attempt and linked worktree changes do not reset the count", async () => {
+  const f = fixture("edit_out_of_scope_worktree", "RPL-GATE-8");
+  await cli(f);
+  await cli(f);
+  const before = spawnCount(f);
+  const r1 = await cli(f, withWorktree(f.request, f.request.writerLease.worktreePath, "attempt-2"));
+  assert.equal(r1.result.code, "FAILURE_LEDGER_STOP", JSON.stringify(r1.result));
+  assert.equal(spawnCount(f), before, "changed attempt must not reset");
+  const linked = path.join(f.repo.dir, "wt2");
+  git(f.repo.main, "worktree", "add", "-q", "-b", `gate-wt2-${++seq}`, linked);
+  const r2 = await cli(f, withWorktree(f.request, linked, "attempt-3"));
+  assert.equal(r2.result.code, "FAILURE_LEDGER_STOP", JSON.stringify(r2.result));
+  assert.equal(spawnCount(f), before, "a different linked worktree must not reset");
+  const anchored = resolveUserLocalStateLocation(f.repo.main, "diagnostics/failure-ledger.json",
+    { stateRootOverride: f.ledgerRoot });
+  assert.ok(fs.existsSync(anchored.filePath), "failures from the first worktree live in the anchor ledger");
+});
+
+await test("RPL-542 a corrupt ledger is BLOCKED, not PASS, and is not overwritten", async () => {
+  const f = fixture("edit_out_of_scope_worktree", "RPL-GATE-9");
+  await cli(f);
+  const location = resolveUserLocalStateLocation(f.repo.main, "diagnostics/failure-ledger.json",
+    { stateRootOverride: f.ledgerRoot });
+  fs.writeFileSync(location.filePath, "{not json");
+  const before = spawnCount(f);
+  const r = await cli(f);
+  assert.equal(r.exitCode, 3, JSON.stringify(r.result));
+  assert.equal(r.result.status, "BLOCKED");
+  assert.equal(r.result.code, "FAILURE_LEDGER_UNAVAILABLE");
+  assert.equal(spawnCount(f), before, "no spawn on an unreadable ledger");
+  assert.equal(fs.readFileSync(location.filePath, "utf8"), "{not json", "the corrupt file must be left as is");
+});
+
+await test("RPL-542 a worktree without a usable repository anchor is BLOCKED before spawn", async () => {
+  const f = fixture("ok", "RPL-GATE-10");
+  const outside = fs.mkdtempSync(path.join(root, "not-git-"));
+  const r = await cli(f, withWorktree(f.request, outside));
+  assert.equal(r.exitCode, 3, JSON.stringify(r.result));
+  assert.equal(r.result.status, "BLOCKED");
+  assert.equal(r.result.code, "FAILURE_LEDGER_UNAVAILABLE");
+  assert.equal(spawnCount(f), 0, "no spawn without an anchor");
+});
+
+console.log(`cli failure gate tests passed: ${count}`);
+fs.rmSync(root, { recursive: true, force: true });
