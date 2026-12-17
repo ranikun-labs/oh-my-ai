@@ -90,7 +90,7 @@ function client(handler) {
     try { body = res.body ? JSON.parse(res.body) : {}; } catch { body = {}; }
     return { status: res.statusCode, location: res.headers?.location ?? "", headers: res.headers ?? {}, body };
   };
-  return { call, setCookies, cookieValue: (name) => jar.get(name) };
+  return { call, setCookies, cookieValue: (name) => jar.get(name), setCookie: (name, value) => jar.set(name, value), dropCookie: (name) => jar.delete(name) };
 }
 
 describe("G3 로그인 시작: 필수 설정이 모두 있을 때", () => {
@@ -151,7 +151,8 @@ describe("G3 로그인 시작: 필수 설정이 모두 있을 때", () => {
       nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: bindingHash(bind, uid),
       createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
     });
-    const login = await c.call("GET", LOGIN_CB, { query: `?nonce=${nonce}&uid=${uid}` });
+    // 계약 §10.2: 콜백 쿼리는 nonce 하나다. uid는 보내지 않는다(결합은 쿠키 uid와 bindingHash가 맡는다).
+    const login = await c.call("GET", LOGIN_CB, { query: `?nonce=${nonce}` });
     assert.equal(login.status, 303, "콜백은 nonce를 소비하고 재개로 보낸다");
     assert.ok(!login.location.includes(nonce), "이동 주소에 nonce가 없다");
     const resumed = await c.call("GET", pathOf(login.location));
@@ -164,9 +165,50 @@ describe("G3 로그인 시작: 필수 설정이 모두 있을 때", () => {
     assert.ok(codeOf(done.location), "code가 나온다");
     assert.ok(done.location.startsWith(CLAUDE_CALLBACK_URI));
     // 재사용 방지: 같은 nonce로 콜백을 다시 치면 거부된다.
-    const replay = await client(handler).call("GET", LOGIN_CB, { query: `?nonce=${nonce}&uid=${uid}` });
+    const replay = await client(handler).call("GET", LOGIN_CB, { query: `?nonce=${nonce}` });
     assert.equal(replay.status, 403);
   });
+
+  test("쿼리 uid가 따로 와도 판정에 쓰지 않는다(쿠키 uid가 기준)", async () => {
+    const { ddb, handler } = await setup();
+    const c = client(handler);
+    const started = await c.call("GET", "/authorize", { query: authQuery("g3-e") });
+    const uid = uidOf(started.location);
+    await c.call("GET", pathOf(started.location));
+    const bind = c.cookieValue(BIND_COOKIE_NAME);
+    const nonce = crypto.randomBytes(32).toString("base64url");
+    ddb.rawPut(HANDOFF, {
+      nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: bindingHash(bind, uid),
+      createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
+    });
+    const login = await c.call("GET", LOGIN_CB, { query: `?nonce=${nonce}&uid=uid-from-query` });
+    assert.equal(login.status, 303, "쿼리 uid는 무시하고 쿠키 uid로 진행한다");
+  });
+
+  // 쿠키 uid가 바뀌었거나 없으면 핸드오프를 소비하지 않는다(결합 강도 유지).
+  for (const [label, mutate] of [
+    ["쿠키 uid를 다른 값으로 바꾸면", (c) => c.setCookie("_interaction", "some-other-uid-000000")],
+    ["_interaction 쿠키가 없으면", (c) => c.dropCookie("_interaction")],
+  ]) {
+    test(`${label} 403이고 핸드오프를 소비하지 않는다`, async () => {
+      const { ddb, handler } = await setup();
+      const c = client(handler);
+      const started = await c.call("GET", "/authorize", { query: authQuery("g3-f") });
+      const uid = uidOf(started.location);
+      await c.call("GET", pathOf(started.location));
+      const bind = c.cookieValue(BIND_COOKIE_NAME);
+      const nonce = crypto.randomBytes(32).toString("base64url");
+      ddb.rawPut(HANDOFF, {
+        nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: bindingHash(bind, uid),
+        createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
+      });
+      mutate(c);
+      const login = await c.call("GET", LOGIN_CB, { query: `?nonce=${nonce}` });
+      assert.equal(login.status, 403);
+      const row = (await ddb.client.send(new commands.GetCommand({ TableName: HANDOFF, Key: { nonceHash: sha256Hex(nonce) }, ConsistentRead: true })))?.Item;
+      assert.equal(row.consumedAt, undefined, "핸드오프는 소비되지 않는다");
+    });
+  }
 
   test("응답은 민감 캐시를 금지하고 Referrer를 막는다", async () => {
     const { handler } = await setup();

@@ -131,7 +131,7 @@ export function readCookie(headers, name) {
  * OAuth Lambda의 interactionHandler를 만든다. 콜백 경로 한 곳만 받아들이고, 나머지는 404로 닫는다.
  * 순서(fail-closed). 해제 경로(disconnect-flow)와 같은 방식이다.
  *   1) 상호작용 쿠키(_interaction)의 uid가 없으면 403. 소비하지 않는다.
- *   2) 콜백 쿼리의 uid가 쿠키 uid와 다르면 403. 소비하지 않는다.
+ *   2) 콜백 쿼리는 nonce 하나다(계약 §10.2). 쿼리의 uid는 읽지도 판정에 쓰지도 않는다. 결합은 쿠키 uid로만 한다.
  *   3) __Host-devai_bind 쿠키가 없거나 형식이 틀리면 403. 소비하지 않는다.
  *   4) 서버 interaction 레코드(loadInteraction)를 읽는다. 없거나, purpose가 login이 아니거나, 만료됐거나,
  *      쿠키 bindSecret이 저장된 해시와 다르면 403. 소비하지 않는다. clientId도 이 레코드에서만 가져온다.
@@ -145,16 +145,14 @@ export function readCookie(headers, name) {
  * @param {{consume: Function}} opts.consumer createLoginBridgeConsumer 결과
  * @param {string} opts.callbackPath 콜백 경로(설정 주입, 기본값 없음)
  * @param {string} opts.nonceParam nonce 쿼리 파라미터 이름(설정 주입, 기본값 없음)
- * @param {string} [opts.uidParam="uid"] 콜백 쿼리의 interaction uid 파라미터 이름
  * @param {(ctx: {uid: string, accountId: string, clientId: string}) => Promise<{statusCode: number, headers?: object, body?: string}>} [opts.finishInteraction]
  * @param {(uid: string) => Promise<{purpose: string, clientId: string, bindSecretHash: string, expiresAt: number}|undefined>} opts.loadInteraction
  *   서버 interaction 레코드 읽기(ConsistentRead, 주입). 없으면 undefined. 저장소 오류는 StorageUnavailableError로 던진다.
  * @param {() => number} [opts.now] 시계(초)
  */
-export function createLoginInteractionHandler({ consumer, callbackPath, nonceParam, uidParam = "uid", finishInteraction, loadInteraction, step2, now = () => Math.floor(Date.now() / 1000) }) {
+export function createLoginInteractionHandler({ consumer, callbackPath, nonceParam, finishInteraction, loadInteraction, step2, now = () => Math.floor(Date.now() / 1000) }) {
   if (typeof callbackPath !== "string" || !callbackPath.startsWith("/")) throw new Error("콜백 경로 설정이 없다");
   if (typeof nonceParam !== "string" || nonceParam === "") throw new Error("nonce 파라미터 설정이 없다");
-  if (typeof uidParam !== "string" || uidParam === "") throw new Error("uid 파라미터 설정이 없다");
   if (finishInteraction !== undefined && typeof finishInteraction !== "function") throw new Error("finishInteraction은 함수여야 한다");
   if (typeof loadInteraction !== "function") throw new Error("서버 interaction 읽기 주입이 없다");
   // 세션 완료 전에는 2단계(동의 세대·interaction 원자 쓰기)가 반드시 있어야 한다. 없이 세션을 만들면 계약 G1을 건너뛴다(fail-closed).
@@ -171,7 +169,6 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
     const cookieUid = readCookie(headers, INTERACTION_COOKIE);
     if (typeof cookieUid !== "string" || cookieUid === "") return denied();
     const params = new URLSearchParams(query.replace(/^\?/, ""));
-    if (params.get(uidParam) !== cookieUid) return denied();
     const bindCookie = readCookie(headers, BIND_COOKIE_NAME);
     if (!isWellFormedBindCookie(bindCookie)) return denied();
     let rec;
