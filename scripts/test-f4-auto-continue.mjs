@@ -47,7 +47,7 @@ const observationsOf = statuses => Object.keys(statuses).map(id => ({ id, status
 
 // statuses: initial source truth per task id. plan: per-task runner behavior (default SUCCEEDED).
 // A SUCCEEDED runner run also marks its task DONE in the source, as a real completed Writer would.
-function build({ statuses, plan = {}, failureGate }) {
+function build({ statuses, plan = {}, failureGate, failureLedger }) {
   const ledger = createContinuationLedger(fs.mkdtempSync(path.join(root, "state-")));
   // Owner-recorded approvals, all at the current HEAD (the approval gate passes unless a test changes these).
   const head = { value: HEAD0 };
@@ -108,6 +108,7 @@ function build({ statuses, plan = {}, failureGate }) {
     readWorktreeHead: async () => head.value,
     runner,
     ...(failureGate ? { failureGate } : {}),
+    ...(failureLedger ? { failureLedger } : {}),
     newAttemptId: () => `attempt-${++attempts}`,
     writer: "codex-writer",
   });
@@ -611,6 +612,8 @@ function ledgerFixture() {
     record: (scope, invariantKey) => recordFailure(repo, { scope, source: "writer", invariantKey,
       strategy: `시도 ${invariantKey}` }, opts),
     gate: ({ taskId, invariantKey }) => evaluateFailure(repo, { scope: taskId, invariantKey }, opts),
+    // The deps.failureLedger shape the engine calls for an App Server FAILED completion (RPL-543).
+    writeDep: { record: input => recordFailure(repo, input, opts) },
     file: () => findFile(opts.stateRootOverride, "failure-ledger.json"),
   };
 }
@@ -705,6 +708,83 @@ await test("F6 명시 재dispatch 허용: 장부가 1회 실패만 보여 주면
   const again = await f.engine.dispatch("B", f.store.value);
   assert.notEqual(again.code, "FAILURE_LEDGER_STOP", JSON.stringify(again));
   assert.equal(f.calls.length, 3, "ALLOW: runner called again for B");
+});
+
+// RPL-543: App Server FAILED completion is recorded in the repeated-failure ledger before the Attempt is settled.
+// A is finished by its CLI completion, which dispatches B. B's runner returns a non-terminal status, so B stays
+// DISPATCHED and waits for its App Server completion event, as in production.
+function appServerFailed(dispatched, eventId) {
+  return { source: "app-server", eventId, taskId: "B", attemptId: dispatched.attemptId,
+    sourceRevision: dispatched.sourceRevision, status: "FAILED", prHead: null };
+}
+async function startAThenB(h) {
+  const res = await h.engine.onCompletion(await startA(h));
+  assert.equal(res.steps[0].status, "CONTINUED", JSON.stringify(res.steps[0]));
+  assert.equal(res.steps[0].dispatched.status, "DISPATCHED", JSON.stringify(res.steps[0]));
+  return res.steps[0].dispatched;
+}
+const STARTED_B = { B: () => ({ status: "STARTED" }) };
+
+await test("T1 App Server FAILED 완료: 장부에 1건이 기록되고 attempt에 invariantKey가 저장되며, 새 관측 뒤 dispatch는 게이트를 통과한다", async () => {
+  const lf = ledgerFixture();
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" }, failureGate: lf.gate,
+    failureLedger: lf.writeDep, plan: STARTED_B });
+  const b1 = await startAThenB(h);
+  const stopped = await h.engine.onCompletion(appServerFailed(b1, "as-b-1"));
+  assert.equal(stopped.steps[0].status, "STOPPED", JSON.stringify(stopped.steps[0]));
+  assert.equal(stopped.steps[0].code, "PREDECESSOR_NOT_SUCCEEDED", JSON.stringify(stopped.steps[0]));
+  const attempt = h.ledger.readAttempt("B");
+  assert.equal(attempt.state, "FAILED");
+  assert.equal(attempt.invariantKey, "appserver:failed", "key normalized from the App Server event");
+  const decision = lf.gate({ taskId: "B", invariantKey: "appserver:failed" });
+  assert.equal(decision.evidence.length, 1, "exactly one failure recorded");
+  assert.equal(decision.status, "ALLOW", "one failure is allowed");
+  await observeNew(h);
+  const again = await h.engine.dispatch("B", h.store.value);
+  assert.equal(again.status, "DISPATCHED", JSON.stringify(again));
+  assert.notEqual(again.code, "FAILURE_LEDGER_STOP");
+  assert.equal(h.calls.length, 3, "gate passed: B runner called again (seed A, B, B again)");
+});
+
+await test("T2 같은 키 App Server FAILED 2회: 2회째 뒤 다음 dispatch는 FAILURE_LEDGER_STOP으로 막히고 runner를 부르지 않는다", async () => {
+  const lf = ledgerFixture();
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" }, failureGate: lf.gate,
+    failureLedger: lf.writeDep, plan: STARTED_B });
+  const b1 = await startAThenB(h);
+  await h.engine.onCompletion(appServerFailed(b1, "as-b-1"));
+  await observeNew(h);
+  const b2 = await h.engine.dispatch("B", h.store.value);
+  assert.equal(b2.status, "DISPATCHED", JSON.stringify(b2));
+  await h.engine.onCompletion(appServerFailed(b2, "as-b-2"));
+  await observeNew(h);
+  const stopped = await h.engine.dispatch("B", h.store.value);
+  assert.equal(stopped.status, "STOPPED", JSON.stringify(stopped));
+  assert.equal(stopped.code, "FAILURE_LEDGER_STOP", JSON.stringify(stopped));
+  assert.equal(h.calls.length, 3, "no runner call after the stop (seed A, B, B again)");
+  assert.equal(h.ledger.readAttempt("B").attemptId, b2.attemptId, "settled Attempt not replaced");
+});
+
+await test("T3 장부 기록 실패: record가 throw하거나 recorded가 아니면 FAILURE_LEDGER_WRITE_FAILED로 멈추고 재시도·연속 실행이 없다", async () => {
+  const badLedgers = [
+    { name: "throw", dep: { record: () => { throw new Error("ledger unavailable"); } } },
+    { name: "unrecorded", dep: { record: () => ({ status: "ALLOW" }) } },
+  ];
+  for (const { name, dep } of badLedgers) {
+    const lf = ledgerFixture();
+    const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" }, failureGate: lf.gate,
+      failureLedger: dep, plan: STARTED_B });
+    const b1 = await startAThenB(h);
+    const res = await h.engine.onCompletion(appServerFailed(b1, "as-b-1"));
+    assert.equal(res.steps.length, 1, `${name}: no continuation step`);
+    assert.equal(res.steps[0].status, "STOPPED", `${name}: ${JSON.stringify(res.steps[0])}`);
+    assert.equal(res.steps[0].code, "FAILURE_LEDGER_WRITE_FAILED", `${name}: ${JSON.stringify(res.steps[0])}`);
+    assert.equal(h.ledger.readAttempt("B").state, "UNKNOWN", `${name}: needsRecovery state`);
+    const retry = await h.engine.dispatch("B", h.store.value);
+    assert.notEqual(retry.status, "DISPATCHED", `${name}: no re-dispatch`);
+    const resumed = await h.engine.resume(appServerFailed(b1, "as-b-1"));
+    assert.equal(resumed.code, "RECOVERY_REQUIRED", `${name}: ${JSON.stringify(resumed)}`);
+    assert.equal(h.calls.length, 2, `${name}: runner called only for seed A and B`);
+  }
 });
 
 process.stdout.write(`\n${count} passed, ${failed} failed\n`);
