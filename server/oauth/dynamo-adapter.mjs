@@ -542,6 +542,17 @@ class DynamoAdapter {
     return item === undefined;
   }
 
+  /**
+   * Grant의 저장된 동의 세대 시각(consentedAt)을 ConsistentRead로 읽는다. oidc 모델 payload에는 이 값이 없어서 따로 둔다.
+   * 없거나 폐기됐으면 undefined다. 호출자는 undefined를 "세대 정보 없음"으로 보고 세대 비교를 건너뛴다(발급 쓰기의 가드가 최종 판정한다).
+   */
+  async grantConsentedAt(id) {
+    if (this.model !== "Grant" || typeof id !== "string") return undefined;
+    const item = (await this.send(new this.c.GetCommand({ TableName: this.tableName, Key: { pk: pkFor("Grant", id) }, ConsistentRead: true })))?.Item;
+    if (!item || item.revoked !== undefined || typeof item.consentedAt !== "number") return undefined;
+    return item.consentedAt;
+  }
+
   async find(id) {
     const pk = pkFor(this.model, id);
     const res = await this.send(new this.c.GetCommand({

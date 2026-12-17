@@ -172,6 +172,16 @@ async function reachConsent(c, state = "s-1", resource = RESOURCE, nonce = NONCE
   return uidOf(restarted.location);
 }
 
+/** 재개 주소를 따라가 클라이언트 콜백(또는 더 이상 redirect가 없는 곳)까지 간다. 최대 3홉. */
+async function endOfFlow(c, loc) {
+  let cur = loc;
+  for (let i = 0; i < 3 && cur && !cur.startsWith(CLAUDE_CALLBACK_URI); i++) {
+    const h = await c.call("GET", pathOf(cur));
+    cur = h.location;
+  }
+  return cur;
+}
+
 /** 동의 단계를 처리하고 재개해서 code를 얻는다(없으면 null). */
 async function finishConsent(c, uid) {
   const step = await c.call("GET", `${BASE}/${uid}`);
@@ -268,9 +278,17 @@ describe("동의 단계: 로그인 + 유효한 기존 동의가 있어야만 cod
     simulateLoginStart(ddb, c, consentUid, NONCE2, disconnectedAt + 1);
     const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${NONCE2}&uid=${consentUid}` });
     assert.equal(login.status, 303, "명시 동의 확정 뒤 로그인 콜백은 재개로 보낸다");
-    // 재개는 동의 화면 없이 끝난다: 재연결 동의가 유효하므로 code가 바로 나온다(반복 없음).
+    // 계약 RC-1(§10.2.c 1309행): 로그인 2단계가 성공하면 이 uid의 인가 트랜잭션은 종료된다. 옛 uid로는 Grant·code를 만들지 않는다.
+    // RC-2(b)(1310행): 이전 uid 재접근은 검증된 redirect_uri로 access_denied와 원래 state로 끝난다. 그래서 옛 uid 재개는 code가 없어야 한다.
     const resumed = await c.call("GET", pathOf(login.location));
-    assert.ok(codeOf(resumed.location), "재연결 동의 뒤에는 동의 화면 없이 code가 나온다");
+    const endOfOld = await endOfFlow(c, resumed.location);
+    assert.equal(codeOf(endOfOld), null, "종료된 옛 uid로는 code가 없다(RC-1)");
+    assert.equal(new URL(endOfOld).searchParams.get("error"), "access_denied", "옛 uid 재접근은 access_denied로 끝난다(RC-2 b)");
+    assert.equal(new URL(endOfOld).searchParams.get("state"), "s-disc-3", "원래 state를 돌려준다(RC-2 b)");
+    // 계약 RC-3(1311행): 새 /authorize는 클라이언트가 보낸다. 재연결 동의 뒤에는 새 uid로 code가 나온다.
+    const fresh = await c.call("GET", "/authorize", { query: authQuery("s-disc-4") });
+    const freshCode = fresh.location.startsWith(CLAUDE_CALLBACK_URI) ? codeOf(fresh.location) : (await finishConsent(c, uidOf(fresh.location))).code;
+    assert.ok(freshCode, "재연결 뒤 새 /authorize는 새 동의로 code를 받는다(RC-3)");
   });
 });
 
