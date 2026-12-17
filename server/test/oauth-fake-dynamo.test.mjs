@@ -2,7 +2,10 @@
 // 범용 에뮬레이터를 검증하는 것이 아니라, 이 저장소 테스트가 쓰는 식이 DynamoDB 의미대로 평가되는지 확인한다.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { commands, createFakeDynamo, UnsupportedConditionError, __testing } from "./oauth/fake-dynamo.mjs";
+import { assertExpressionRefs, commands, createFakeDynamo, UnsupportedConditionError, __testing } from "./oauth/fake-dynamo.mjs";
+import { createHandoffStep2 } from "../oauth/handoff-step2.mjs";
+import { authTxKey, consentKey } from "../oauth/consent-store.mjs";
+import { pkFor } from "../oauth/dynamo-adapter.mjs";
 
 const { evalCondition } = __testing;
 const has = (name) => (item) => item !== undefined && item[name] !== undefined;
@@ -165,4 +168,117 @@ describe("핸드오프 소비 조건식(§17.2.b)이 실제 의미대로 평가�
   test("동의 증거(consentedAt) 없음은 거짓", () => assert.equal(evalCondition(cond, { ...good, consentedAt: undefined }, names, values), false));
   test("레코드 없음은 거짓", () => assert.equal(evalCondition(cond, undefined, names, values), false));
   test("has()로 만든 속성 존재 판정과 같은 결과", () => assert.equal(has("nonceHash")(good), true));
+});
+
+// RPL-447: 식 자리표시자 엄격화. 실제 DynamoDB는 식에서 쓰지 않는 값(:lower 류)·정의되지 않은 참조·빈 맵을 ValidationException으로 거부한다.
+describe("RPL-447 · 식 자리표시자 엄격화: 미사용·미정의·빈 맵은 ValidationException이고 아무것도 쓰지 않는다", () => {
+  const T = "rpl447-table";
+  const isValidation = (err) => err?.name === "ValidationException";
+  const fresh = () => {
+    const ddb = createFakeDynamo({ schemas: { [T]: Object.freeze(["pk"]) } });
+    ddb.rawPut(T, { pk: "k1", v: 1 });
+    return ddb;
+  };
+
+  test("UpdateItem: 식에서 쓰지 않는 값(:lower)이면 거부하고 항목을 바꾸지 않는다", async () => {
+    const ddb = fresh();
+    await assert.rejects(
+      ddb.client.send(new commands.UpdateCommand({ TableName: T, Key: { pk: "k1" }, UpdateExpression: "SET #v = :v", ExpressionAttributeNames: { "#v": "v" }, ExpressionAttributeValues: { ":v": 2, ":lower": 1 } })),
+      isValidation,
+    );
+    assert.equal(ddb.rawGet(T, { pk: "k1" }).v, 1, "거부된 쓰기는 아무것도 바꾸지 않는다");
+  });
+
+  test("UpdateItem·Query·Get: 쓰지 않는 이름, 정의되지 않은 참조, 빈 맵을 거부한다", async () => {
+    const ddb = fresh();
+    const bad = [
+      new commands.UpdateCommand({ TableName: T, Key: { pk: "k1" }, UpdateExpression: "SET #v = :v", ExpressionAttributeNames: { "#v": "v", "#unused": "x" }, ExpressionAttributeValues: { ":v": 2 } }),
+      new commands.UpdateCommand({ TableName: T, Key: { pk: "k1" }, UpdateExpression: "SET #v = :v", ExpressionAttributeNames: { "#v": "v" }, ExpressionAttributeValues: { ":v": 2, ":w": 3 } }),
+      new commands.UpdateCommand({ TableName: T, Key: { pk: "k1" }, UpdateExpression: "SET #v = :v", ExpressionAttributeNames: { "#v": "v" }, ExpressionAttributeValues: { ":v": 2, ":lower": 1 } }),
+      new commands.UpdateCommand({ TableName: T, Key: { pk: "k1" }, UpdateExpression: "SET #v = :missing", ExpressionAttributeNames: { "#v": "v" }, ExpressionAttributeValues: { ":v": 2 } }),
+      new commands.UpdateCommand({ TableName: T, Key: { pk: "k1" }, UpdateExpression: "SET #v = :v", ExpressionAttributeNames: {}, ExpressionAttributeValues: { ":v": 2 } }),
+      new commands.UpdateCommand({ TableName: T, Key: { pk: "k1" }, UpdateExpression: "SET #v = :v", ExpressionAttributeNames: { "#v": "v" }, ExpressionAttributeValues: {} }),
+      new commands.GetCommand({ TableName: T, Key: { pk: "k1" }, ConsistentRead: true, ProjectionExpression: "#v", ExpressionAttributeNames: { "#v": "v", "#x": "x" } }),
+    ];
+    for (const cmd of bad) await assert.rejects(ddb.client.send(cmd), isValidation);
+    assert.equal(ddb.rawGet(T, { pk: "k1" }).v, 1, "거부된 명령은 아무것도 바꾸지 않는다");
+  });
+
+  test("TransactWrite: 한 항목에 미사용 값이 있으면 다른 항목 조건이 참이어도 전체를 거부하고 아무것도 쓰지 않는다", async () => {
+    const ddb = fresh();
+    await assert.rejects(
+      ddb.client.send(new commands.TransactWriteCommand({ TransactItems: [
+        { Put: { TableName: T, Item: { pk: "new1", v: 9 }, ConditionExpression: "attribute_not_exists(#pk)", ExpressionAttributeNames: { "#pk": "pk" } } },
+        { Update: { TableName: T, Key: { pk: "k1" }, UpdateExpression: "SET #v = :v", ConditionExpression: "attribute_exists(#pk)", ExpressionAttributeNames: { "#v": "v", "#pk": "pk" }, ExpressionAttributeValues: { ":v": 2, ":lower": 1 } } },
+      ] })),
+      isValidation,
+    );
+    assert.equal(ddb.rawGet(T, { pk: "new1" }), undefined, "다른 항목도 쓰지 않는다(전체 원자성)");
+    assert.equal(ddb.rawGet(T, { pk: "k1" }).v, 1);
+  });
+
+  test("strictExpressions:false 옵션은 미사용 값을 통과시킨다(임시 제외용, 기본값은 거부)", async () => {
+    const ddb = createFakeDynamo({ schemas: { [T]: Object.freeze(["pk"]) }, strictExpressions: false });
+    ddb.rawPut(T, { pk: "k1", v: 1 });
+    await ddb.client.send(new commands.UpdateCommand({ TableName: T, Key: { pk: "k1" }, UpdateExpression: "SET #v = :v", ExpressionAttributeNames: { "#v": "v" }, ExpressionAttributeValues: { ":v": 2, ":lower": 1 } }));
+    assert.equal(ddb.rawGet(T, { pk: "k1" }).v, 2);
+  });
+
+  test("assertExpressionRefs: 식이 없고 값 맵도 없으면 통과하고, 맵만 있으면 거부한다", () => {
+    assert.doesNotThrow(() => assertExpressionRefs({ expressions: [undefined, undefined] }));
+    assert.throws(() => assertExpressionRefs({ expressions: [undefined], values: { ":a": 1 } }), isValidation);
+  });
+});
+
+// RPL-447 회귀: 2단계(handoff-step2)가 SDK에 실제로 보내는 TransactWrite 입력을 잡아 식 자리표시자를 검사한다(합성 입력만 쓰지 않는다).
+describe("RPL-447 회귀 · 2단계가 보내는 실제 TransactWrite 입력은 식 자리표시자가 정확히 맞다", () => {
+  const STATE = "rpl447-oauth-state";
+  const CONS = "rpl447-consent";
+  const ACCT = "acct-rpl447-1";
+  const CLIENT = "rpl447-client";
+  const RES = "https://mcp.example.test/mcp";
+  const UID = "uid-rpl447-1";
+  const TX = "tx-rpl447-0000000001";
+  const NOW = 1_000_000;
+
+  // 2단계 시험 한 번을 돌리고, 보낸 TransactWrite 입력을 복사해 돌려준다(저장소 쓰기는 가짜가 실제로 한다).
+  async function captureStep2(consentRow) {
+    const ddb = createFakeDynamo({ schemas: { [STATE]: Object.freeze(["pk"]), [CONS]: Object.freeze(["pk"]) } });
+    ddb.rawPut(STATE, { pk: pkFor("Interaction", UID) });
+    ddb.rawPut(CONS, { pk: authTxKey(TX), startedAt: NOW - 5, expiresAt: NOW + 300, epochAtStart: 0 });
+    if (consentRow) ddb.rawPut(CONS, consentRow);
+    const sent = [];
+    const send = ddb.client.send.bind(ddb.client);
+    ddb.client.send = (cmd) => {
+      if (cmd instanceof commands.TransactWriteCommand) sent.push(structuredClone(cmd.input));
+      return send(cmd);
+    };
+    const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW });
+    await step2.commit({
+      cookieUid: UID, interactionUid: UID, transactionId: TX, accountId: ACCT, clientId: CLIENT,
+      consentedAt: NOW - 3, consentRef: "ref-rpl447-new", resource: RES, scope: "mcp:read", now: NOW,
+    });
+    assert.equal(sent.length, 1, "2단계는 TransactWrite 한 번으로 쓴다");
+    return sent[0];
+  }
+  const specOf = (op) => op.Update ?? op.Put ?? op.Delete ?? op.ConditionCheck;
+
+  test("새 동의(행 부재) 경로의 실제 요청은 DynamoDB 규칙을 통과한다", async () => {
+    const input = await captureStep2(undefined);
+    for (const op of input.TransactItems) {
+      const s = specOf(op);
+      assert.doesNotThrow(() => assertExpressionRefs({ expressions: [s.UpdateExpression, s.ConditionExpression], names: s.ExpressionAttributeNames, values: s.ExpressionAttributeValues }));
+    }
+  });
+
+  test("재동의(행 존재) 경로의 실제 요청은 DynamoDB 규칙을 통과하고, 미사용 :lower를 되살리면 거부된다", async () => {
+    const row = { pk: consentKey(ACCT, CLIENT), accountId: ACCT, clientId: CLIENT, resource: RES, scope: "mcp:read", consentRef: "ref-rpl447-old", consentedAt: NOW - 100, consentVersion: "v-rpl447-old" };
+    const input = await captureStep2(row);
+    const renew = input.TransactItems.map(specOf).find((s) => typeof s.ConditionExpression === "string" && s.ConditionExpression.includes(":ov"));
+    assert.ok(renew, "재동의 Update가 요청에 있다");
+    assert.doesNotThrow(() => assertExpressionRefs({ expressions: [renew.UpdateExpression, renew.ConditionExpression], names: renew.ExpressionAttributeNames, values: renew.ExpressionAttributeValues }));
+    // 회귀 재현: 미사용 :lower를 다시 넣으면 같은 검사가 실패한다(FAIL 근거).
+    const reintroduced = { ...renew, ExpressionAttributeValues: { ...renew.ExpressionAttributeValues, ":lower": NOW - 70 } };
+    assert.throws(() => assertExpressionRefs({ expressions: [reintroduced.UpdateExpression, reintroduced.ConditionExpression], names: reintroduced.ExpressionAttributeNames, values: reintroduced.ExpressionAttributeValues }), (err) => err?.name === "ValidationException");
+  });
 });
