@@ -63,13 +63,14 @@
     - 작업 브랜치 → dev 통합 브랜치(oh-my-ai는 master)를 API로 병합할 때는 `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/merge`에 `merge_method=rebase`와 `sha=<검수 고정 HEAD 전체 SHA>`를 항상 함께 넘긴다. `merge_method`를 생략하면 GitHub 기본값인 merge commit이 생긴다.
     - dev → main 승격은 `merge_method=merge`(merge commit)로 하며, 위 rebase 규칙이 아니라 Owner 확인을 받은 PR로만 진행한다.
     - 아래 Owner 확인 대상이 아니다.
-    - Owner 확인 대상은 되돌리기 어렵거나 실제 영향이 있는 변경만이다: 운영 배포·운영 설정, PROD DB 마이그레이션(DEV는 사전 검사 통과 시 CD 자동 적용, 파괴적 변경은 승인 주석 필수), main 승격, 보호 규칙 파일, 실제 제품(서비스)의 보안·권한·인증, 비밀값(secret). (정본: Jira RPL-387, 2026-12-08 Owner 결정) 이 목록 밖의 변경은 하네스 가드·훅, 하네스 승인 경계 문구, 내부 데이터 안전 로직, CI 테스트·계약 테스트 변경이어도 Owner에게 묻지 않고 병합 후 보고한다. 단 보호 규칙 파일로 지정된 계약 테스트·규칙 파일(예: `scripts/test-git-rules-contract.mjs`)은 이 예외에서 제외하며 Owner 확인 대상이다.
+    - Owner 확인 대상은 되돌리기 어렵거나 실제 영향이 있는 변경만이다: 운영 배포·운영 설정, PROD DB 마이그레이션(DEV는 사전 검사 통과 시 CD 자동 적용, 파괴적 변경은 승인 주석 필수), main 승격, 보호 규칙 파일, 실제 제품(서비스)의 보안·권한·인증, 비밀값(secret). (정본: 목록 전체는 Jira RPL-316, 2026-12-07 Owner 결정. PROD DB 마이그레이션 항목과 PROD 판정 기준은 Jira RPL-387, 2026-12-08 Owner 결정) 이 목록 밖의 변경은 하네스 승인 경계 문구(instructions·skills·docs/contracts), 내부 데이터 안전 로직, 일반 테스트·계약 테스트, advisory 훅 변경이어도 Owner에게 묻지 않고 병합 후 보고한다. 단 아래 "코드가 지키는 보호 목록"에 걸린 파일(예: `scripts/test-git-rules-contract.mjs`, 병합·승인 가드와 훅)은 이 예외에서 제외하며 Owner 확인 대상이다.
+    - 코드가 지키는 보호 목록(자기 보호): 병합 가드는 다음 파일을 Owner 확인 대상으로 막는다. 보호 규칙 파일(`scripts/fixtures/git-rules-section.snapshot.md`, `scripts/ci/check-rules-snapshot-approval.mjs`, `.github/workflows/rules-snapshot-owner-approval.yml`, `scripts/test-git-rules-contract.mjs`), 신뢰 루트(검수 기록 모듈 `scripts/lib/review-receipt*.mjs`·`scripts/review-receipt*.mjs`, `config/review-policy.json`, `scripts/ci/**`, `.github/workflows/**`, `hooks/**`), `config/review-policy.json`의 `delta.owner_confirm_paths`(병합·승인·신원·Jira 가드와 훅, 런타임 설정·훅 등록, `pr-finish`·CLI·모델 정책, `*-check.mjs` 검사기), 경로에 `auth`·`permission`·`migration`·`secret`이 들어간 파일. 이 파일들은 하네스가 자기 승인 경계를 스스로 풀 수 있는 곳이라, 되돌릴 수 있는 코드라도 보호 규칙 게이트 약화와 같이 본다. `owner_confirm_exceptions`에 근거와 함께 등록된 advisory 항목만 예외이고, 보호 규칙 파일·신뢰 루트는 예외로 풀 수 없다. 판정 정본은 코드(`scripts/lib/review-receipt.mjs`의 `isOwnerConfirmPath`)이고, 문장과 코드가 다르면 더 엄격한 쪽을 따른다.
     - PROD = 운영 트래픽·운영 데이터를 가진 DB. PROD와 같은 DB·클러스터를 공유하거나 판정이 애매하면 PROD로 본다.
     - DEV 자동 적용은 해당 저장소 CD에 사전 검사가 있을 때만 한다. 없으면 Owner 확인.
     - dev 병합은 PROD 적용 승인이 아니다.
     - 등급(low·standard·high·gate)은 검수 깊이만 정한다. Owner 직접 병합 여부는 위 고정 목록과 실제 변경 영향으로 정하며, 등급이 높다는 사실만으로 Owner 병합 사유가 되지 않는다. 필수 독립 검수·고정 HEAD·CI·보호 규칙·권한 증거는 등급과 무관하게 그대로 요구한다.
-    - 등급은 검수 깊이만 정한다. Owner 확인은 보호 목록(보호 규칙 파일·신뢰 루트·보안 키워드)에 걸린 파일로 정한다. 실제 변경 영향과 판단이 불명확하면 Owner 확인으로 본다.
-    - 보호 목록이 바뀐 PR은 Owner 승인 병합을 켠 저장소에서 같은 HEAD의 신뢰 Owner GitHub APPROVED가 있어야 AI가 병합한다. 승인이 없거나 철회됐거나 다른 HEAD에 대한 것이면 거부한다.
+    - 등급은 검수 깊이만 정한다. Owner 확인은 위 보호 목록(보호 규칙 파일·신뢰 루트·`owner_confirm_paths`·보안 키워드)에 걸린 파일로 정한다. 실제 변경 영향과 판단이 불명확하면 Owner 확인으로 본다.
+    - 보호 목록이 바뀐 PR은 Owner 승인 병합을 켠 저장소에서 같은 HEAD의 신뢰 Owner GitHub APPROVED가 있어야 AI가 병합한다. 승인이 없거나 철회됐거나 다른 HEAD에 대한 것이면 거부한다. Owner 승인 병합이 꺼진 저장소(`owner_approval.logins`가 빈 경우 포함)에서는 AI가 병합하지 않고 Owner가 직접 병합한다.
     - AI는 승인을 만들거나 본인 승인으로 대체하지 않는다. 승인 판정은 병합 직전 GitHub 사실로 다시 한다.
     - 순수 동기화(main → 통합 브랜치) PR만 merge commit(`merge_method=merge`)을 허용한다. 가드가 GitHub 사실로 같은 저장소, head가 main의 현재 끝, 충돌 없음, 가져올 커밋 있음, 경계 파일 없음을 모두 확인할 때만 연다. 독립 검수 기록 요구와 승격(dev → main)의 Owner 확인은 그대로다.
     - 필수 체크나 보호 규칙 게이트(필수 워크플로 비활성화·삭제, rules-snapshot 승인 워크플로·스크립트 등)를 없애거나 약화하는 변경은 보호 규칙 파일처럼 Owner 확인 대상이다.

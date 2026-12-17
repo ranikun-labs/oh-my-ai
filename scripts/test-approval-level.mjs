@@ -272,6 +272,7 @@ ok("AP-003 RPL-326 level rows exist and fixed floor is unchanged", () => {
     "- DEV 자동 적용은 해당 저장소 CD에 사전 검사가 있을 때만 한다. 없으면 Owner 확인.",
     "- dev 병합은 PROD 적용 승인이 아니다.",
     "- 필수 체크나 보호 규칙 게이트를 없애거나 약화하는 변경",
+    "- 병합 가드가 Owner 확인 경로로 판정하는 파일(보호 규칙 파일·신뢰 루트·`owner_confirm_paths`·보안 키워드). 정본은 `instructions/harness.md` \"보고만 하는 병합\"과 코드(`isOwnerConfirmPath`)다.",
     "- 해당 여부가 애매한 경우 (Owner 확인으로 본다)",
     "- 독립 검수는 항상 필요하다. 세션 간 전달(relay)은 병합 승인을 만들지 않는다(RPL-296). senior의 MAJOR 규칙도 그대로다.",
   ];
