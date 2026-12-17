@@ -13,6 +13,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as RR from "./lib/review-receipt.mjs";
 import { runRecord } from "./review-receipt.mjs";
+import { writeBoundReceipt, fixtureClaudeConfigDir } from "./lib/claude-binding-test-fixture.mjs";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_SLUG = "ranikun-labs/oh-my-ai";
@@ -38,6 +39,8 @@ const env = { ...process.env, XDG_CONFIG_HOME: cfg, OH_MY_AI_STATE_ROOT: join(T,
 delete env.OH_MY_AI_MODEL_POLICY;
 const bp = RR.loadBranchPolicy(join(REPO_ROOT, "config/review-policy.json"), { trust: "file" });
 const root = RR.receiptRoot(env);
+// RPL-401: Claude 영수증은 검수 실행 결합이 필요하다. 결합 fixture 는 이 임시 루트 아래에만 만든다(실제 ~/.claude 금지).
+env.CLAUDE_CONFIG_DIR = fixtureClaudeConfigDir(root);
 
 // 기록 후 판정. 수정 전 버그는 이 판정이 ok=true 로 나왔다.
 function verdict(name, overrides, base = "dev") {
@@ -48,7 +51,7 @@ function verdict(name, overrides, base = "dev") {
     reviewer_effort_effective: "high", effort_evidence: "runtime_observed", round: 1,
     findings: { blocker: 0, major: 0, minor: 0 }, reviewer_id: "r", writer_id: "w", recorded_at: new Date().toISOString(), ...overrides,
   };
-  RR.writeReviewReceipt(r, { root });
+  writeBoundReceipt(r, { root });
   // RPL-526: 병합 판정은 PR 사실을 대조한다. 같은 base 의 고정 사실(문서만 변경)을 주입한다.
   const prFacts = () => ({ headSha: r.head_sha, baseRef: base, baseSha: BASE_SHA, files: ["docs/context/x.md"], prAuthor: "ai-writer" });
   return RR.verifyReviewReceipt({ repo: r.repo, pr: 7, sha: r.head_sha, env, root, base, baseSha: BASE_SHA, prFacts, branchPolicy: bp, cwd: REPO_ROOT });

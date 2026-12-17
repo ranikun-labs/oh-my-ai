@@ -4,7 +4,8 @@
 // 임시 XDG_STATE_HOME만 쓴다. 실제 GitHub·실제 ~/.local·~/.claude 에는 접근하지 않는다.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync, readFileSync } from "node:fs";
+import { writeAgentTranscripts, fixtureClaudeConfigDir } from "./lib/claude-binding-test-fixture.mjs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,16 +47,31 @@ env.PATH = `${fakeBin}${delimiter}${env.PATH ?? ""}`;
 env.FAKE_GH_HARNESS_DEV = harnessSnapshot().sha;
 env.FAKE_GH_BASE_SHA = "3".repeat(40);
 const ROOT = receiptRoot(env);
+// RPL-401: Claude 검수 실행 결합 fixture 는 임시 루트 아래에만 만든다(실제 ~/.claude 금지).
+env.CLAUDE_CONFIG_DIR = fixtureClaudeConfigDir(ROOT);
 
 const clear = () => rmSync(join(ROOT, REPO.split("/")[0]), { recursive: true, force: true });
 const base = (sha) => ["--repo", REPO, "--pr", String(PR), "--sha", sha];
 
-// 검수 기록 1회(record CLI). 기본 픽스처는 기존 테스트와 같은 "통과 가능한" 기록이다.
-function record(sha, { reviewerId = "reviewer-a", writerId = "writer-b" } = {}) {
+// 요청별 nonce 를 CLI nonce 로 받는다(Main 의 발급 단계와 같다).
+function nonceFor(sha) {
+  const r = spawnSync(process.execPath, [CLI, "nonce", ...base(sha), "--round", "1"], { encoding: "utf8", env });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout.trim();
+}
+// 검수 기록 1회(record CLI). 기본 픽스처는 "통과 가능한" 기록이다(reviewer = 발급 nonce).
+function record(sha, { reviewerId, writerId = "writer-b" } = {}) {
   return spawnSync(process.execPath, [CLI, "record", ...base(sha), "--verdict", "MERGE_READY", "--grade", "gate",
     "--reviewer-model", "opus", "--reviewer-effort", "medium", "--reviewer-effort-effective", "medium", "--round", "1",
-    "--blocker", "0", "--major", "0", "--minor", "0", "--reviewer-id", reviewerId, "--writer-id", writerId],
+    "--blocker", "0", "--major", "0", "--minor", "0", "--reviewer-id", reviewerId ?? nonceFor(sha), "--writer-id", writerId],
   { encoding: "utf8", env });
+}
+// 방금 기록된 영수증을 검수 실행(transcript 픽스처)에 결합한다(bind CLI). Main 이 Agent 결과 agentId 로 하는 단계와 같다.
+function bindLatest() {
+  const rec = JSON.parse(readFileSync(receiptFilePath(ROOT, REPO, PR), "utf8"));
+  const agentId = writeAgentTranscripts(rec, { root: ROOT });
+  const r = spawnSync(process.execPath, [CLI, "bind", ...base(rec.head_sha), "--nonce", rec.reviewer_id, "--agent-id", agentId], { encoding: "utf8", env });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
 }
 // 병합 직전 검증(verify CLI). 0 = 통과, 1 = 거부.
 // RPL-526: 모의 gh 가 PR HEAD 를 검증 대상 SHA 와 같게 답해야 사실 대조를 통과한다(거부 사유는 그대로 판정된다).
@@ -88,6 +104,7 @@ t("새 HEAD 기록이 최신이면 이전 HEAD는 더 이상 통과하지 않는
   clear();
   assert.equal(record(OLD_SHA).status, 0);
   assert.equal(record(NEW_SHA).status, 0);
+  bindLatest();
   assert.equal(verify(NEW_SHA).status, 0);
   const stale = verify(OLD_SHA);
   assert.equal(stale.status, 1, stale.stdout + stale.stderr);
@@ -110,11 +127,23 @@ t("한계: 영수증 파일을 손으로 써도 판정 로직은 파일 내용�
   // 최신 파일만 위조하면 append-only 이력(.fulls)과 맞지 않아 거부된다.
   const onlyLatest = verify(NEW_SHA);
   assert.equal(onlyLatest.status, 1, onlyLatest.stdout + onlyLatest.stderr);
-  // 이력 파일까지 같은 내용으로 쓰면 통과한다. 서명이나 서버 대조가 없어서 로컬 쓰기 권한이 있으면 만들 수 있다.
+  // RPL-401: 이력 파일까지 같은 내용으로 써도 검수 실행 결합이 없으면 거부한다(reviewer_id 가 nonce 가 아니다).
   const histDir = fullsDirPath(ROOT, REPO, PR);
   mkdirSync(histDir, { recursive: true });
   writeFileSync(join(histDir, `00000001-${NEW_SHA}.json`), JSON.stringify(forged));
-  assert.equal(verify(NEW_SHA).status, 0);
+  const unbound = verify(NEW_SHA);
+  assert.equal(unbound.status, 1, unbound.stdout + unbound.stderr);
+  assert.match(unbound.stdout, /검수자 실행 ID 결합 확인 실패/);
+  // 한계 기록(RPL-401): 같은 로컬 권한으로 발급 nonce·검수 실행 transcript·원장까지 직접 만들면 통과한다.
+  // 서명이 없으므로 이 가드는 위조 방지 장치가 아니라 실수 방지 장치다. 강제는 서버 측 필수 체크가 맡는다.
+  const ownNonce = nonceFor(NEW_SHA);
+  const selfMade = { ...forged, reviewer_id: ownNonce };
+  writeFileSync(receiptFilePath(ROOT, REPO, PR), JSON.stringify(selfMade));
+  writeFileSync(join(histDir, `00000001-${NEW_SHA}.json`), JSON.stringify(selfMade));
+  const agentId = writeAgentTranscripts(selfMade, { root: ROOT });
+  const selfBind = spawnSync(process.execPath, [CLI, "bind", ...base(NEW_SHA), "--nonce", ownNonce, "--agent-id", agentId], { encoding: "utf8", env });
+  assert.equal(selfBind.status, 0, selfBind.stderr + selfBind.stdout);
+  assert.equal(verify(NEW_SHA).status, 0, "한계 기록: 같은 권한의 자가 제작 결합은 통과한다(서명 없음)");
 });
 
 clear();

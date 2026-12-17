@@ -20,7 +20,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadActiveBranchPolicy, loadBranchPolicy, harnessSnapshot, loadReviewPolicyTrusted, externalEligibilityForPr, RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN, recordModelFields, SOURCE_KINDS } from "./lib/review-receipt.mjs";
+import { loadActiveBranchPolicy, loadBranchPolicy, harnessSnapshot, loadReviewPolicyTrusted, externalEligibilityForPr, RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN, recordModelFields, SOURCE_KINDS, loadPrHistory, receiptFilePath } from "./lib/review-receipt.mjs";
+import { bindClaudeReviewer, claudeProjectsRoot, makeReviewerNonce, parseReviewerNonce } from "./lib/review-receipt-agent-binding.mjs";
 import { replayReceipts, loadReplayEntries, formatReplay } from "./lib/review-receipt-replay.mjs";
 import { EFFORT_LEVELS } from "./lib/model-policy.mjs";
 import { prBaseRef, prBaseSha, prHarnessDevSha } from "./lib/review-receipt-merge-guard.mjs";
@@ -318,7 +319,60 @@ export function runReplay(argv, { env = process.env } = {}) {
   return formatReplay(result, target);
 }
 
+// RPL-401: nonce 발급과 bind 는 기록 형식(parseCliArgs)과 별개의 작은 하위 명령이다.
+function parseFlagPairs(argv, allowed) {
+  const out = {};
+  for (let i = 0; i < argv.length; i += 2) {
+    if (!allowed.includes(argv[i])) throw new Error(`알 수 없는 옵션: ${argv[i]}`);
+    if (i + 1 >= argv.length) throw new Error(`${argv[i]} 값이 필요합니다`);
+    out[argv[i].slice(2)] = argv[i + 1];
+  }
+  return out;
+}
+
+function checkPrSha(f) {
+  if (!isValidRepo(f.repo)) throw new Error("--repo <owner/repo> 가 필요합니다");
+  if (!/^[1-9][0-9]*$/.test(f.pr ?? "")) throw new Error("--pr <번호> 는 양의 정수여야 합니다");
+  if (!SHA_RE.test(f.sha ?? "")) throw new Error("--sha 는 40자리 소문자 hex 전체 SHA여야 합니다");
+}
+
+// nonce: 요청별 고유 값을 출력만 한다(기록하지 않는다). Main 이 독립 검수 Agent 디스패치 전에 쓴다.
+function runNonceCli(argv) {
+  const f = parseFlagPairs(argv, ["--repo", "--pr", "--sha", "--round"]);
+  checkPrSha(f);
+  if (!/^[1-9][0-9]*$/.test(f.round ?? "")) throw new Error("--round 는 1 이상의 정수여야 합니다");
+  console.log(makeReviewerNonce({ pr: Number(f.pr), sha: f.sha, round: Number(f.round) }));
+}
+
+// bind: Main 이 검수 Agent 결과로 받은 agentId 를 영수증 1건에 묶는다. 영수증 파일 자체는 바꾸지 않는다.
+function runBindCli(argv, env) {
+  const f = parseFlagPairs(argv, ["--repo", "--pr", "--sha", "--nonce", "--agent-id"]);
+  checkPrSha(f);
+  if (parseReviewerNonce(f.nonce) === null) throw new Error("--nonce 형식이 맞지 않습니다");
+  if (typeof f["agent-id"] !== "string" || f["agent-id"] === "") throw new Error("--agent-id 가 필요합니다(검수 Agent 결과의 agentId)");
+  const root = receiptRoot(env);
+  const pr = Number(f.pr);
+  const candidates = loadPrHistory(root, f.repo, pr);
+  const latest = receiptFilePath(root, f.repo, pr);
+  if (fs.existsSync(latest)) candidates.push(JSON.parse(fs.readFileSync(latest, "utf8")));
+  const matches = candidates.filter((r) => r.reviewer_id === f.nonce);
+  const distinct = new Set(matches.map((r) => JSON.stringify(r)));
+  if (distinct.size !== 1) throw new Error(`nonce 에 해당하는 영수증이 ${distinct.size}건입니다(정확히 1건이어야 합니다). record 를 먼저 실행했는지 확인하세요`);
+  const out = bindClaudeReviewer({ root, projectsRoot: claudeProjectsRoot(env), repo: f.repo, pr, sha: f.sha, nonce: f.nonce, agentId: f["agent-id"], receipt: matches[0] });
+  console.log(`검수 실행 결합 기록 완료: PR #${pr} HEAD ${f.sha.slice(0, 12)} agent=${out.agentId}\n이 결과는 결합 기록일 뿐 병합 허가가 아닙니다.`);
+}
+
 async function main() {
+  if (process.argv[2] === "nonce" || process.argv[2] === "bind") {
+    try {
+      if (process.argv[2] === "nonce") runNonceCli(process.argv.slice(3));
+      else runBindCli(process.argv.slice(3), process.env);
+      process.exit(0);
+    } catch (e) {
+      console.error(`${process.argv[2]} 실패: ${e.message}`);
+      process.exit(2);
+    }
+  }
   if (process.argv[2] === "replay") {
     try {
       console.log(runReplay(process.argv.slice(3)));
@@ -343,6 +397,10 @@ async function main() {
     if (opts.cmd === "record") {
       const r = runRecord(opts);
       console.log(`기록 완료: ${r.file}\n${r.message}`);
+      // RPL-401: Claude 검수 기록은 Main 의 bind(검수 실행 결합)가 끝나야 병합 가드를 통과한다.
+      if (parseReviewerNonce(opts.reviewer_id) !== null && (opts.reviewer_provider ?? "claude") === "claude") {
+        console.log("Main bind 전: 이 기록만으로는 병합 불가 예상입니다(검수 실행 결합 필요).");
+      }
       if (opts.codex_runner_observation && !opts.codex_runner_observation.ok) {
         console.log(`Codex 실행 결과 미채택(강도 UNKNOWN 유지): ${opts.codex_runner_observation.code}`);
       }

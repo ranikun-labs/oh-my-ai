@@ -12,6 +12,7 @@ import { evaluateMergeReceiptGuard } from "./lib/review-receipt-merge-guard.mjs"
 import { verifyReviewReceipt, writeReviewReceipt, receiptRoot, receiptFilePath, loadPrHistory, isValidRepo, isBoundaryPath, DEFAULT_POLICY_PATH } from "./lib/review-receipt.mjs";
 import { finishPr, EXIT, exitCodeFor } from "./pr-finish.mjs";
 import { parseCliArgs, runRecord } from "./review-receipt.mjs";
+import { writeBoundReceipt, writeAgentTranscripts, fixtureClaudeConfigDir } from "./lib/claude-binding-test-fixture.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const CLI = resolve(here, "review-receipt.mjs");
@@ -26,6 +27,8 @@ const stateHome = mkdtempSync(join(tmpdir(), "rpl366-state-"));
 // RPL-395: 실제 개인 모델 정책(XDG_CONFIG_HOME)을 읽지 않도록 빈 설정 디렉터리를 쓴다. 이 기본 env는 legacy 판정이다.
 const emptyConfig = join(stateHome, "no-policy-config");
 const env = { ...process.env, XDG_STATE_HOME: stateHome, XDG_CONFIG_HOME: emptyConfig, HOME: stateHome };
+// RPL-401: Claude 영수증은 검수 실행(agentId) 결합이 필요하다. 결합 fixture 는 이 임시 설정 디렉터리에 만든다.
+env.CLAUDE_CONFIG_DIR = fixtureClaudeConfigDir(receiptRoot(env));
 delete env.OH_MY_AI_STATE_ROOT;
 // RPL-366 D-m01: CLI verify 는 PR base 와 하네스 dev SHA 를 GitHub API 에서 받는다. 테스트는 PATH 앞의 모의 gh 로만 답하게 한다.
 // 모의 gh 는 base 이름·base SHA·하네스 dev SHA(로컬 신뢰 ref 와 같은 값)만 준다. 거부 조건은 그대로다.
@@ -83,8 +86,8 @@ const oldStyle = (o = {}) => {
   return r;
 };
 // oldStyle 결과를 그대로 저장한다(putReceipt 는 good()을 다시 씌우므로 옛 모양이 사라진다).
-const putLegacy = (r) => writeReviewReceipt(r, { root: ROOT });
-const putReceipt = (o = {}) => writeReviewReceipt(good(o), { root: ROOT });
+const putLegacy = (r) => writeBoundReceipt(r, { root: ROOT });
+const putReceipt = (o = {}) => writeBoundReceipt(good(o), { root: ROOT });
 // 쓰기 쪽 형식 검사를 우회해 깨진 영수증 파일을 그대로 둔다(읽기 쪽 검사를 시험하려는 용도).
 const putRaw = (o) => {
   const file = receiptFilePath(ROOT, REPO, PR);
@@ -760,15 +763,28 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   console.log("ok - pr-finish: 영수증이 맞으면 기존 경로대로 병합한다");
 }
 
-// ---- 5. CLI record/verify 왕복 ----
+// ---- 5. CLI 왕복: nonce 발급 → record → (검수 실행 transcript) → bind → verify (RPL-401) ----
 {
   clearReceipts();
   const base = ["--repo", REPO, "--pr", String(PR), "--sha", SHA];
+  const nonceRun = spawnSync(process.execPath, [CLI, "nonce", ...base, "--round", "1"], { encoding: "utf8", env });
+  assert.equal(nonceRun.status, 0, nonceRun.stderr);
+  const NONCE = nonceRun.stdout.trim();
   const rec = spawnSync(process.execPath, [CLI, "record", ...base, "--verdict", "MERGE_READY", "--grade", "gate",
     "--reviewer-model", "opus", "--reviewer-effort", "medium", "--reviewer-effort-effective", "medium", "--round", "1",
-    "--blocker", "0", "--major", "0", "--minor", "0", "--reviewer-id", "r1", "--writer-id", "w1"],
+    "--blocker", "0", "--major", "0", "--minor", "0", "--reviewer-id", NONCE, "--writer-id", "w1"],
   { encoding: "utf8", env });
   assert.equal(rec.status, 0, rec.stderr);
+  assert.match(rec.stdout, /Main bind 전/, "RPL-401: 결합 전 record 는 병합 불가 예상을 알려야 한다");
+  const preBind = spawnSync(process.execPath, [CLI, "verify", ...base], { encoding: "utf8", env });
+  assert.notEqual(preBind.status, 0, "RPL-401: bind 전 verify 는 거부해야 한다");
+  assert.match(preBind.stdout, /결합 기록이 없습니다/, preBind.stdout);
+  const recorded = JSON.parse(readFileSync(receiptFilePath(ROOT, REPO, PR), "utf8"));
+  const agentId = writeAgentTranscripts(recorded, { root: ROOT });
+  const bind = spawnSync(process.execPath, [CLI, "bind", ...base, "--nonce", NONCE, "--agent-id", agentId], { encoding: "utf8", env });
+  assert.equal(bind.status, 0, bind.stderr + bind.stdout);
+  const bindAgain = spawnSync(process.execPath, [CLI, "bind", ...base, "--nonce", NONCE, "--agent-id", agentId], { encoding: "utf8", env });
+  assert.equal(bindAgain.status, 0, "RPL-401: 같은 내용 재bind 는 멱등이어야 한다");
   const ver = spawnSync(process.execPath, [CLI, "verify", ...base], { encoding: "utf8", env });
   assert.equal(ver.status, 0, ver.stdout + ver.stderr);
   const bad = spawnSync(process.execPath, [CLI, "verify", "--repo", REPO, "--pr", String(PR), "--sha", OTHER], { encoding: "utf8", env });
@@ -1155,8 +1171,8 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   // N2: 최신 파일이 이력보다 뒤처진 상태(이력 기록 후 최신 파일 기록 전 중단, 또는 순서 뒤집힘)는 거부한다.
   clearReceipts();
   const inOrder = [good({ head_sha: A, grade: "gate" }), good({ head_sha: B, grade: "gate" })];
-  writeReviewReceipt(inOrder[0], { root: ROOT });
-  writeReviewReceipt(inOrder[1], { root: ROOT });
+  writeBoundReceipt(inOrder[0], { root: ROOT });
+  writeBoundReceipt(inOrder[1], { root: ROOT });
   assert.equal(dverify(B).ok, true, "N2: 순서대로 기록된 최신(B)은 통과한다");
   writeFileSync(receiptFilePath(ROOT, REPO, PR), JSON.stringify(inOrder[0]));  // 최신 파일만 뒤처진 상태
   const n2tail = dverify(A);
@@ -1562,7 +1578,7 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   };
 
   // (a) oh-my-ai(REPO)의 master 대상은 허용한다(신뢰 기준 정책 기준).
-  clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
+  clearReceipts(); writeBoundReceipt(unknownLegacy(), { root: ROOT });
   let r = verifyWithBase("master");
   assert.equal(r.ok, true, `oh-my-ai master 대상 UNKNOWN 은 통과해야 한다: ${r.message}`);
   n++; console.log("ok - RPL-495 (a): oh-my-ai 의 master 대상이면 강도 미확인(UNKNOWN) 영수증을 허용한다");
@@ -1574,7 +1590,7 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   n++; console.log("ok - RPL-495 (a0, RPL-544 P2): 요청 적격으로 통과한 UNKNOWN 판정은 requested-eligible 근거 라벨을 단다");
 
   // (a1) 표 행: master + gate + UNKNOWN 은 거부한다(gate 는 완화 대상이 아니다).
-  clearReceipts(); writeReviewReceipt(unknownLegacy({ grade: "gate" }), { root: ROOT });
+  clearReceipts(); writeBoundReceipt(unknownLegacy({ grade: "gate" }), { root: ROOT });
   // RPL-544 P2 기대값 변경(Owner 확인 대상 정책 변화): 요청 강도 medium 은 이 opus 모델에서 gate 적격이므로 요청 적격으로 통과한다.
   // RPL-495 의 "gate 는 UNKNOWN 완화 대상 아님" 표 행은 관측 UNKNOWN 완화 경로에 대한 것이었다. P2 는 요청 강도 적격 경로를 쓴다.
   // 요청 강도는 기록자가 적은 값이다(신뢰 한계 1: 요청값 입력은 검증되지 않는다). Owner 가 이 판정 변화를 확인해야 한다.
@@ -1590,7 +1606,7 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   //      (4) high·gate 는 정책과 무관하게 STRICT 라서 dev 대상이어도 거부한다.
   const withBranchPolicy = (base, branchPolicy) => verifyBased({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, base, branchPolicy });
   // (1) master 만 주는 정책
-  clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
+  clearReceipts(); writeBoundReceipt(unknownLegacy(), { root: ROOT });
   const masterOnlyPolicy = join(stateHome, "rpl264-a2-master-only.json");
   writeFileSync(masterOnlyPolicy, JSON.stringify({ version: 2, integration_branches: { default: ["dev"], repos: { [REPO]: ["master"] } } }));
   r = withBranchPolicy("dev", RR.loadBranchPolicy(masterOnlyPolicy, { trust: "file" }));
@@ -1602,23 +1618,23 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   const devPolicyFile = join(stateHome, "rpl499-a2-master-dev.json");
   writeFileSync(devPolicyFile, JSON.stringify({ version: 2, integration_branches: { default: ["dev"], repos: { [REPO]: ["master", "dev"] } } }));
   const devPolicy = RR.loadBranchPolicy(devPolicyFile, { trust: "file" });
-  clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
+  clearReceipts(); writeBoundReceipt(unknownLegacy(), { root: ROOT });
   r = withBranchPolicy("dev", devPolicy);
   assert.equal(r.ok, true, `정책에 dev 가 있으면 oh-my-ai 의 dev 대상 low UNKNOWN 은 허용해야 한다: ${r.message}`);
   // (3) main 을 정책에 넣어도 승격 대상은 거부한다
   const mainPolicyFile = join(stateHome, "rpl499-a2-with-main.json");
   writeFileSync(mainPolicyFile, JSON.stringify({ version: 2, integration_branches: { default: ["dev"], repos: { [REPO]: ["master", "dev", "main"] } } }));
-  clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
+  clearReceipts(); writeBoundReceipt(unknownLegacy(), { root: ROOT });
   r = withBranchPolicy("main", RR.loadBranchPolicy(mainPolicyFile, { trust: "file" }));
   assert.equal(r.ok, false, "main 은 정책 파일에 넣어도 승격이라 UNKNOWN 을 거부해야 한다");
   // (4) high·gate 는 dev 대상이어도 STRICT 로 거부한다
   // RPL-544 P2 기대값 변경(Owner 확인 대상): UNKNOWN 완화(RPL-495)는 여전히 low 한정이다.
   // 그러나 요청 강도가 그 등급에 적격이면(gate: opus medium) P2 요청 적격 경로로 통과한다. high 는 이 모델에서 적격이 아니라 막힌다.
-  clearReceipts(); writeReviewReceipt(unknownLegacy({ grade: "high" }), { root: ROOT });
+  clearReceipts(); writeBoundReceipt(unknownLegacy({ grade: "high" }), { root: ROOT });
   r = withBranchPolicy("dev", devPolicy);
   assert.equal(r.ok, false, "dev 대상이라도 high 등급 요청 강도 미달은 거부해야 한다");
   assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message);
-  clearReceipts(); writeReviewReceipt(unknownLegacy({ grade: "gate" }), { root: ROOT });
+  clearReceipts(); writeBoundReceipt(unknownLegacy({ grade: "gate" }), { root: ROOT });
   r = withBranchPolicy("dev", devPolicy);
   assert.equal(r.ok, true, `요청 적격 gate 는 dev 대상이라도 통과한다(P2, Owner 확인 대상): ${r.message}`);
   assert.equal(r.evidence, "requested-eligible");
@@ -1626,7 +1642,7 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
 
   // (b) main(승격)·그 밖의 브랜치·base 를 알 수 없음이면 거부한다(fail-closed). 표 행: main + low + UNKNOWN 은 거부.
   for (const base of ["main", "release"]) {
-    clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
+    clearReceipts(); writeBoundReceipt(unknownLegacy(), { root: ROOT });
     r = verifyWithBase(base);
     assert.equal(r.ok, false, `base ${base} 의 UNKNOWN 영수증은 거부해야 한다: ${r.evidence} ${r.stopped_reason} ${r.message}`);
     // 명시한 비통합 base 는 base 검사(insufficient)에서 막힌다.
@@ -1634,47 +1650,47 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   }
   // RPL-544 P2 기대값 변경: base 를 모르는 진단 호출(mergeIntent 없음)은 요청 적격 판정까지 가서 requested-eligible 로 나올 수 있다.
   // 병합 판정은 base 없이 거부한다(mergeIntent 필수 fail-closed). 진단 결과는 병합 허가가 아니다.
-  clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
+  clearReceipts(); writeBoundReceipt(unknownLegacy(), { root: ROOT });
   r = verifyReviewReceipt({ repo: REPO, pr: PR, sha: SHA, env, root: ROOT, mergeIntent: true });
   assert.equal(r.ok, false, "병합 판정은 base 가 없으면 거부해야 한다");
   assert.equal(r.stopped_reason, "review_receipt_invalid", r.message);
   n++; console.log("ok - RPL-495 (b, RPL-544 P2): base 가 main·그 밖의 브랜치이면 UNKNOWN 을 거부하고, 병합 판정은 base 없으면 거부한다");
 
   // (c) 고정 HEAD 가 MERGE_READY 가 아니면 master 대상이어도 거부한다(사유는 rejected).
-  clearReceipts(); writeReviewReceipt(unknownLegacy({ verdict: "CHANGES_REQUESTED", findings: { blocker: 0, major: 1, minor: 0 } }), { root: ROOT });
+  clearReceipts(); writeBoundReceipt(unknownLegacy({ verdict: "CHANGES_REQUESTED", findings: { blocker: 0, major: 1, minor: 0 } }), { root: ROOT });
   r = verifyWithBase("master");
   assert.equal(r.ok, false, "MERGE_READY 가 아니면 UNKNOWN 이어도 거부해야 한다");
   assert.equal(r.stopped_reason, "review_receipt_rejected", r.message);
   n++; console.log("ok - RPL-495 (c): MERGE_READY 가 아니면 master 대상이어도 UNKNOWN 을 거부한다(사유 rejected)");
 
   // (d) 검수 HEAD 와 병합 요청 SHA 가 다르면 master 대상이어도 거부한다.
-  clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
+  clearReceipts(); writeBoundReceipt(unknownLegacy(), { root: ROOT });
   r = verifyWithBase("master", OTHER);
   assert.equal(r.ok, false, "SHA 가 다르면 UNKNOWN 이어도 거부해야 한다");
   assert.equal(r.stopped_reason, "review_receipt_mismatch", r.message);
   n++; console.log("ok - RPL-495 (d): 검수 HEAD 와 SHA 가 다르면 master 대상이어도 거부한다");
 
   // (f) 다른 저장소: 그 저장소의 dev 는 허용, master 승격은 거부한다(oh-my-ai 의 master 완화가 번지지 않는다).
-  clearReceipts(); writeReviewReceipt(unknownLegacy({ repo: OTHER_REPO }), { root: ROOT });
+  clearReceipts(); writeBoundReceipt(unknownLegacy({ repo: OTHER_REPO }), { root: ROOT });
   r = verifyWithBase("master", SHA, OTHER_REPO);
   assert.equal(r.ok, false, "다른 저장소의 master(승격) 대상 UNKNOWN 은 거부해야 한다");
   assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message); // RPL-495 후속: 비통합 base 는 base 검사에서 막힌다
-  clearReceipts(); writeReviewReceipt(unknownLegacy({ repo: OTHER_REPO }), { root: ROOT });
+  clearReceipts(); writeBoundReceipt(unknownLegacy({ repo: OTHER_REPO }), { root: ROOT });
   r = verifyWithBase("dev", SHA, OTHER_REPO);
   assert.equal(r.ok, true, `다른 저장소의 dev 대상 UNKNOWN 은 허용해야 한다: ${r.message}`);
   n++; console.log("ok - RPL-495 (f): 다른 저장소는 dev 대상만 허용하고 master 승격은 거부한다");
 
   // (g) 훅: base 는 필요할 때만 조회한다. oh-my-ai 는 master 허용, main 차단, 조회 실패 차단.
-  clearReceipts(); writeReviewReceipt(unknownLegacy(), { root: ROOT });
+  clearReceipts(); writeBoundReceipt(unknownLegacy(), { root: ROOT });
   const hookWith = (resolveBase) => evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command: apiMerge(SHA) }, cwd: "/tmp" }, env, { resolveBase, resolveBaseSha: () => HOOK_SHA_BASE, prFacts: () => ({ headSha: SHA, baseRef: resolveBase(), baseSha: HOOK_SHA_BASE, files: ["docs/context/x.md"], prAuthor: "ai-writer" }) });
   assert.equal(hookWith(() => "master"), null, "훅: oh-my-ai master 대상 low UNKNOWN 은 허용");
   assert.notEqual(hookWith(() => "main"), null, "훅: main 대상 UNKNOWN 은 차단");
   assert.notEqual(hookWith(() => null), null, "훅: base 조회 실패(null)면 차단");
-  clearReceipts(); writeReviewReceipt(unknownLegacy({ grade: "gate" }), { root: ROOT });
+  clearReceipts(); writeBoundReceipt(unknownLegacy({ grade: "gate" }), { root: ROOT });
   // RPL-544 P2 기대값 변경(Owner 확인 대상, a1 과 같은 판정): 요청 강도 medium 이 gate 적격이면 훅도 요청 적격으로 허용한다.
   assert.equal(hookWith(() => "master"), null, "훅: master 대상 gate 등급 UNKNOWN 은 요청 적격이면 허용(P2)");
   // RPL-495 후속: 관측 강도 영수증도 base 를 조회하고, main 이면 영수증이 맞아도 거부한다.
-  clearReceipts(); writeReviewReceipt(good({ grade: "gate" }), { root: ROOT });
+  clearReceipts(); writeBoundReceipt(good({ grade: "gate" }), { root: ROOT });
   let asked = false;
   assert.notEqual(hookWith(() => { asked = true; return "main"; }), null, "관측 강도 영수증이라도 main 대상은 거부");
   assert.equal(asked, true, "모든 병합 대상은 base 를 조회한다");
@@ -1703,7 +1719,7 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   const verifyAt = (base, env2 = e) => verifyBased({ repo: REPO, pr: PR, sha: SHA, env: env2, root: ROOT, base });
 
   // (1) 상한 모델 + expert 영수증 + UNKNOWN + dev 계열(oh-my-ai는 master) → 거부. 완화가 등급 상한을 넘지 못한다.
-  clearReceipts(); writeReviewReceipt(unk("prov-cap-m9", "expert"), { root: ROOT });
+  clearReceipts(); writeBoundReceipt(unk("prov-cap-m9", "expert"), { root: ROOT });
   let r = verifyAt("master");
   assert.equal(r.ok, false, `상한 모델(low)로 expert 를 통과하면 안 된다: ${r.message}`);
   // RPL-544 P2 사유 변경: 요청 강도(high)가 이 상한 모델의 expert 적격이 아니므로 등급 미달(insufficient)로 막힌다. 차단 자체는 그대로다.
@@ -1711,13 +1727,13 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   n++; console.log("ok - RPL-495 MAJOR-1: 완화 상태에서도 모델 등급 상한(low)을 넘는 expert 영수증은 거부한다");
 
   // (2) 같은 상한 모델이 low 영수증이면 통과한다(상한 이내).
-  clearReceipts(); writeReviewReceipt(unk("prov-cap-m9", "low"), { root: ROOT });
+  clearReceipts(); writeBoundReceipt(unk("prov-cap-m9", "low"), { root: ROOT });
   r = verifyAt("master");
   assert.equal(r.ok, true, `상한 이내(low)의 UNKNOWN 은 통과해야 한다: ${r.message}`);
   n++; console.log("ok - RPL-495 MAJOR-1: 상한 이내 등급(low)의 UNKNOWN 은 완화 대상에서 통과한다");
 
   // (3) 상한 없는 모델이 expert 영수증이면 통과한다. 완화(dev+low)가 아니라 RPL-460 정책 증명 경로(모든 켜진 강도가 expert 이상)로 통과한다.
-  clearReceipts(); writeReviewReceipt(unk("prov-ok-m10", "expert"), { root: ROOT });
+  clearReceipts(); writeBoundReceipt(unk("prov-ok-m10", "expert"), { root: ROOT });
   r = verifyAt("master");
   assert.equal(r.ok, true, `상한 없는 모델의 expert UNKNOWN 은 통과해야 한다: ${r.message}`);
   n++; console.log("ok - RPL-495 MAJOR-1: 상한 없는 모델의 expert UNKNOWN 은 정책 증명 경로로 master 대상에서 통과한다");
@@ -1968,7 +1984,7 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   });
   const vb = (e, base = "dev", sha = SHA) => verifyBased({ repo: REPO, pr: PR, sha, env: e, root: ROOT, base });
   const EVID = "review_receipt_evidence_insufficient";
-  const put511 = (o) => { clearReceipts(); writeReviewReceipt(unk(o), { root: ROOT }); };
+  const put511 = (o) => { clearReceipts(); writeBoundReceipt(unk(o), { root: ROOT }); };
   const check511 = (name, fn) => { fn(); n++; console.log(`ok - ${name}`); };
 
   // 판정 표(입력 → 결과). 모든 케이스가 같은 fixture 정책·같은 base 규칙을 쓴다.
@@ -2290,7 +2306,7 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
 
   // (m-02) 양성 경로: 유효한 검수 기록 + docs 만 바뀐 develop PR 은 실제 허용 판정까지 간다.
   clearReceipts();
-  writeReviewReceipt(good({ repo: PI_REPO, pr: PI_PR, head_sha: DOCS_SHA, grade: "low", reviewer_model: "claude-opus-4", reviewer_effort: "medium" }), { root: ROOT });
+  writeBoundReceipt(good({ repo: PI_REPO, pr: PI_PR, head_sha: DOCS_SHA, grade: "low", reviewer_model: "claude-opus-4", reviewer_effort: "medium" }), { root: ROOT });
   const docsFacts = mkFacts({ files: ["docs/a.md"], headRef: "feat-docs", headSha: DOCS_SHA });
   const docsVerify = RR.verifyReviewReceipt({ repo: PI_REPO, pr: PI_PR, sha: DOCS_SHA, env, root: ROOT, base: "develop", baseSha: DEV_TIP, policyPath: repoPolicy, policyTrust: "file", branchPolicy: piPolicy, prFacts: () => docsFacts });
   assert.equal(docsVerify.ok, true, `docs 만 바뀐 develop PR 은 유효 검수 기록으로 허용된다(거부 사유: ${docsVerify.message ?? ""})`);
@@ -2346,7 +2362,7 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
     assert.equal(r, null, "조회 전후 changed_files 변경은 사실로 쓰지 않는다");
   });
   check("m-02: 순수 동기화 판정 + 유효 검수 기록 + merge 방식이 가드에서 허용된다", () => {
-    writeReviewReceipt(good({ repo: PI_REPO, pr: PI_PR, head_sha: MAIN_TIP, grade: "low", reviewer_model: "claude-opus-4", reviewer_effort: "medium" }), { root: ROOT });
+    writeBoundReceipt(good({ repo: PI_REPO, pr: PI_PR, head_sha: MAIN_TIP, grade: "low", reviewer_model: "claude-opus-4", reviewer_effort: "medium" }), { root: ROOT });
     const syncDet = { state: "open", changed_files: 1, mergeable: true, mergeable_state: "clean", base: { ref: "develop", sha: DEV_TIP, repo: { full_name: PI_REPO } }, head: { ref: "main", sha: MAIN_TIP, repo: { full_name: PI_REPO } } };
     const facts = RR.buildPrMergeFacts({ detailBefore: syncDet, detailAfter: syncDet, mainTipSha: MAIN_TIP, compareStatus: "diverged", filesText: "docs/guide.md\t\n" });
     const out = evaluateMergeReceiptGuard({ tool_name: "Bash", tool_input: { command: `gh api -X PUT repos/${PI_REPO}/pulls/${PI_PR}/merge -f merge_method=merge -f sha=${MAIN_TIP}` }, cwd: "/tmp" }, env, { policyPath: repoPolicy, policyTrust: "file", delta, resolveBase: () => "develop", resolveBaseSha: () => DEV_TIP, prFacts: () => facts });

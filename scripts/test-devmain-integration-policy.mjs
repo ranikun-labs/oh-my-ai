@@ -17,6 +17,7 @@ import {
   writeReviewReceipt,
 } from "./lib/review-receipt.mjs";
 import { PROTECTED_BRANCHES } from "./lib/push-guard.mjs";
+import { writeBoundReceipt, fixtureClaudeConfigDir } from "./lib/claude-binding-test-fixture.mjs";
 import { rebaseAutoBases } from "./lib/gh-merge-allow.mjs";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -30,6 +31,8 @@ const env = { ...process.env, XDG_STATE_HOME: stateHome, XDG_CONFIG_HOME: join(s
 delete env.OH_MY_AI_STATE_ROOT;
 delete env.OH_MY_AI_MODEL_POLICY;
 const ROOT = join(stateHome, "receipts");
+// RPL-401: Claude 영수증은 검수 실행 결합이 필요하다. 결합 fixture 는 임시 루트 아래에만 만든다(실제 ~/.claude 금지).
+env.CLAUDE_CONFIG_DIR = fixtureClaudeConfigDir(ROOT);
 
 // 통합 브랜치 판정 대상: UNKNOWN 강도 low 영수증(RPL-495 완화 경로). 통합 브랜치 판정만 바뀌면 허용 여부가 바뀐다.
 const lowUnknown = () => ({
@@ -53,7 +56,7 @@ const lowUnknown = () => ({
 const verifyAt = (base, branchPolicy) => {
   // 영수증 파일은 테스트마다 새로 쓴다(이력 디렉터리 충돌 방지).
   rmSync(ROOT, { recursive: true, force: true });
-  writeReviewReceipt(lowUnknown(), { root: ROOT });
+  writeBoundReceipt(lowUnknown(), { root: ROOT });
   // RPL-526: 병합 판정은 PR 사실(HEAD·Base 이름·Base SHA)을 대조한다. 같은 base 의 고정 사실을 주입한다(기대값·단언은 그대로).
   const baseSha = "4".repeat(40);
   const prFacts = () => ({ headSha: SHA, baseRef: base, baseSha, files: ["docs/context/x.md"], prAuthor: "ai-writer" });

@@ -9,6 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveUserLocalStateRoot } from "./user-local-state.mjs";
+import { agentBindingProblem, claudeProjectsRoot } from "./review-receipt-agent-binding.mjs";
 import { loadExecutionPolicy, resolveReviewGrade, REVIEW_GRADES, EFFORT_LEVELS } from "./model-policy.mjs";
 // RPL-366: 보호 규칙 파일 목록은 병합 Owner 승인 검사기가 정본이다. 이 모듈을 가져와도 부작용은 없다(main 가드만 실행).
 import { PROTECTED_PATHS, evaluateApproval } from "../ci/check-rules-snapshot-approval.mjs";
@@ -1655,6 +1656,15 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   // RPL-544 P2: 병합 경로는 관측 강도 UNKNOWN 만으로 차단하지 않고 요청 강도로 적격을 판정한다(훅·pr-finish·CLI 공통).
   const result = checkReceipt(receipt, { repo, pr, sha }, policy, privatePolicy, ctx, { base, repo, branchPolicy: bp, externalChanged, externalReason, eligibilityEffort: "requested" });
   if (!result.ok) return { ok: false, stopped_reason: result.reason, message: result.message };
+  // RPL-401: Claude 검수 영수증(reviewer_provider 생략 또는 claude)은 검수 실행(agentId)에 결합되어야 한다.
+  // 대상은 현재 영수증과, delta 면 기준 full(이력의 마지막 항목)이다. 결합 없음은 날짜와 무관하게 거부한다(fail-closed).
+  const bindTargets = [receipt];
+  if (receipt.review_kind === "delta" && ctx.fulls.length > 0) bindTargets.push(ctx.fulls[ctx.fulls.length - 1]);
+  for (const target of bindTargets) {
+    if ((target.reviewer_provider ?? DEFAULT_PROVIDER) !== DEFAULT_PROVIDER) continue;
+    const bindProblem = agentBindingProblem(target, { root: rootDir, projectsRoot: claudeProjectsRoot(env) });
+    if (bindProblem) return { ok: false, stopped_reason: RECEIPT_REASON.rejected, message: `검수자 실행 ID 결합 확인 실패: ${bindProblem}` };
+  }
   // RPL-495: UNKNOWN 이 허용 사유로 통과했으면 판정 출력에 그 사유를 명시한다(요청값을 실제 강도로 기록하지 않는다).
   // RPL-511: 판정 라벨(evidence)과 경고(warning, 한 번만 출력)를 함께 돌려준다.
   const out = { ok: true, receipt, evidence: result.evidence };
