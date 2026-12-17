@@ -22,6 +22,26 @@ export const DEFAULT_MAX_BODY_BYTES = 4096;
 const EMAIL_MAX_LENGTH = 254;
 const GENERIC_MESSAGE = "요청을 처리할 수 없다";
 const JSON_CONTENT_TYPE = /^application\/json\s*(;|$)/i;
+// CORS(Owner 결정 2026-12-16 B안, Infra #97 계약). 허용 Origin은 BETA_ALLOWED_ORIGINS(쉼표 구분)에서 호출 계층이 넘긴다.
+export const CORS_MAX_AGE_SECONDS = 300;
+const CORS_ALLOW_METHODS = "POST";
+const CORS_ALLOW_HEADERS = "content-type";
+// 정확한 https Origin만 받는다: 소문자 호스트, 점 하나 이상, 와일드카드·http·끝점·경로·Punycode(xn--) 없음.
+const ORIGIN_PATTERN = /^https:\/\/((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})(:[0-9]{1,5})?$/;
+
+/** 허용 Origin 한 개를 검증한다. 형식이 맞지 않으면 던진다(설정 오류는 시작 시 바로 드러낸다). */
+export function validateBetaOrigin(origin) {
+  const match = typeof origin === "string" ? ORIGIN_PATTERN.exec(origin) : null;
+  if (match === null) throw new Error("허용 Origin 형식이 맞지 않다");
+  if (match[1].split(".").some((label) => label.startsWith("xn--"))) throw new Error("허용 Origin에 Punycode 호스트를 쓸 수 없다");
+  return origin;
+}
+
+/** BETA_ALLOWED_ORIGINS 값(쉼표 구분)을 목록으로 바꾼다. 빈 값이면 빈 목록이며, 빈 목록이면 CORS 헤더를 붙이지 않는다(fail-closed). */
+export function parseBetaAllowedOrigins(value) {
+  if (typeof value !== "string" || value.trim() === "") return [];
+  return value.split(",").map((s) => s.trim()).filter((s) => s !== "").map(validateBetaOrigin);
+}
 
 const SECURITY_HEADERS = Object.freeze({
   "Cache-Control": "no-store",
@@ -106,12 +126,48 @@ export function createBetaHttpHandlers({ stores, flags, allowedOrigins = [], max
   if (!stores?.applicationStore || !stores?.inviteStore) throw new Error("저장소 주입이 없다");
   // 수락은 반드시 가입 예약 게이트(signup-gate.mjs)를 거친다. 게이트가 없으면 티켓을 쿠키로 내보낼 수 없다(fail-closed).
   if (typeof stores.acceptInvite !== "function") throw new Error("acceptInvite(가입 예약 게이트) 주입이 없다");
-  const origins = new Set(allowedOrigins);
+  const origins = new Set(allowedOrigins.map(validateBetaOrigin));
   const enabled = () => flags?.BETA_PUBLIC_API === true;
   const { applicationStore, inviteStore, acceptInvite } = stores;
 
+  // CORS 헤더는 요청 Origin이 허용 목록과 정확히 일치할 때만 붙인다. 그 밖(불일치·없음·목록 없음)은 헤더 없음이다.
+  const corsFor = (event) => {
+    const origin = header(event, "origin");
+    if (typeof origin !== "string" || !origins.has(origin)) return {};
+    return {
+      Vary: "Origin",
+      "Access-Control-Allow-Origin": origin,
+      "Access-Control-Allow-Credentials": "true",
+      "Access-Control-Allow-Methods": CORS_ALLOW_METHODS,
+      "Access-Control-Allow-Headers": CORS_ALLOW_HEADERS,
+    };
+  };
+  // 정상·오류 응답 모두 같은 CORS 정책을 붙인다. 응답 본문과 상태는 바꾸지 않는다.
+  const withCors = (event, res) => {
+    const cors = corsFor(event);
+    if (Object.keys(cors).length === 0) return res;
+    return { ...res, headers: { ...res.headers, ...cors } };
+  };
+  // OPTIONS(사전 요청). 저장소·비즈니스 로직을 실행하지 않는다. 스위치 확인 뒤에만 호출된다.
+  // 허용 Origin이면 204와 CORS 헤더, 아니면 403(헤더 없음)이다.
+  const preflight = (event) => {
+    const cors = corsFor(event);
+    if (cors["Access-Control-Allow-Origin"] === undefined) return genericError(403);
+    return {
+      statusCode: 204,
+      headers: { ...SECURITY_HEADERS, ...cors, "Access-Control-Max-Age": String(CORS_MAX_AGE_SECONDS) },
+      body: "",
+    };
+  };
+
   /** POST /beta/apply. 신청 접수. 응답은 최초·재신청·처리 완료 모두 같은 모양이다. */
   async function handleApply(event) {
+    if (!enabled()) return genericError(404);
+    if (methodOf(event) === "OPTIONS") return preflight(event);
+    return withCors(event, await applyPost(event));
+  }
+
+  async function applyPost(event) {
     if (!enabled()) return genericError(404);
     if (methodOf(event) !== "POST") return genericError(405);
     if (!originAllowed(event, origins)) return genericError(403);
@@ -137,6 +193,12 @@ export function createBetaHttpHandlers({ stores, flags, allowedOrigins = [], max
    */
   async function handleInspect(event) {
     if (!enabled()) return genericError(404);
+    if (methodOf(event) === "OPTIONS") return preflight(event);
+    return withCors(event, await inspectPost(event));
+  }
+
+  async function inspectPost(event) {
+    if (!enabled()) return genericError(404);
     if (methodOf(event) !== "POST") return genericError(405);
     if (!originAllowed(event, origins)) return genericError(403);
     if (hasTokenInQuery(event)) return genericError(400);
@@ -159,6 +221,12 @@ export function createBetaHttpHandlers({ stores, flags, allowedOrigins = [], max
    * 실패(사유 무관): 같은 일반 오류 응답 하나. 같은 이름 쿠키가 둘 이상이면 소비 전에 거부한다.
    */
   async function handleAccept(event) {
+    if (!enabled()) return genericError(404);
+    if (methodOf(event) === "OPTIONS") return preflight(event);
+    return withCors(event, await acceptPost(event));
+  }
+
+  async function acceptPost(event) {
     if (!enabled()) return genericError(404);
     if (methodOf(event) !== "POST") return genericError(405);
     if (!originAllowed(event, origins)) return genericError(403);
