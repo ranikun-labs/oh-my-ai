@@ -3,11 +3,14 @@
 //   1) 상호작용 정보(uid·cid·clientId·resource·scope)는 consent-flow가 interactionDetails에서 읽어 넘긴다. 여기서 형식을 다시 본다.
 //   2) 서버 LoginInteraction 레코드를 쓴다(purpose=login, bindSecretHash, expiresAt = now + 600). 원문 비밀은 저장하지 않는다.
 //   3) __Host-devai_bind 쿠키를 발급한다(새 bindSecret, M-9).
-//   4) 302로 Identity 로그인 주소에 쿼리 세 개(clientId, interactionUid, bindingHash)만 실어 보낸다.
+//   4) 302로 Identity 로그인 주소에 쿼리 네 개(clientId, interactionUid, bindingHash, scope)만 실어 보낸다.
+//      scope는 /authorize 요청의 scope를 정규화(scope-normalize.mjs)해 interaction 레코드에 저장한 값이다(계약 §10.2 #116 G3·G5, 미발효).
+//      쿼리 값은 서명되지 않는다. 위변조 방지는 소비 단계의 scope 정확 일치(identity-bridge, login 콜백)가 맡는다.
 // 같은 uid를 다시 열었을 때는 쿠키 비밀이 저장된 해시와 맞고 만료 전일 때만 같은 값으로 다시 302한다. 아니면 403이다(처음부터 다시 시작).
 // 저장소 장애는 503이다. 응답 본문과 로그에는 nonce·쿠키 값·bindingHash 원문을 넣지 않는다.
 import { BIND_COOKIE_NAME, bindCookieHeader, bindingHash, matchesStoredBindSecret, newBindSecret, storedBindSecretHash } from "./bind.mjs";
 import { readCookie, LOGIN_INTERACTION_PURPOSE } from "./identity-bridge.mjs";
+import { normalizeScope } from "./scope-normalize.mjs";
 
 export const LOGIN_INTERACTION_PREFIX = "LoginInteraction#";
 export const LOGIN_INTERACTION_TTL_SECONDS = 600; // 쿠키 Max-Age와 같다
@@ -46,11 +49,12 @@ export function createLoginStart({ client, commands, tableName, identityLoginUrl
   const target = identityLoginTarget(identityLoginUrl);
   if (typeof now !== "function") throw new Error("시계 주입이 없다");
 
-  const redirect = (uid, clientId, secret, cookies) => {
+  const redirect = (uid, clientId, scope, secret, cookies) => {
     const loc = new URL(target);
     loc.searchParams.set("clientId", clientId);
     loc.searchParams.set("interactionUid", uid);
     loc.searchParams.set("bindingHash", bindingHash(secret, uid));
+    loc.searchParams.set("scope", scope);
     return { statusCode: 302, headers: { location: loc.href, ...SAFE_HEADERS }, cookies, body: "" };
   };
 
@@ -63,7 +67,8 @@ export function createLoginStart({ client, commands, tableName, identityLoginUrl
   return async function loginStart({ uid, details, headers }) {
     const clientId = details?.params?.client_id;
     const resource = details?.params?.resource;
-    const scope = details?.params?.scope;
+    const rawScope = details?.params?.scope;
+    const scope = normalizeScope(rawScope); // 규칙 위반이면 null → 아래에서 거부(고쳐 받지 않는다)
     const cid = details?.cid;
     if (typeof uid !== "string" || uid === "" || uid.length > MAX_UID || !PRINTABLE.test(uid)) return denied();
     if (typeof clientId !== "string" || !CLIENT_ID_RE.test(clientId) || typeof resource !== "string" || resource === ""
@@ -84,7 +89,9 @@ export function createLoginStart({ client, commands, tableName, identityLoginUrl
       // 이미 시작된 상호작용: 같은 브라우저(쿠키 비밀이 저장 해시와 같음)이고 만료 전일 때만 같은 값으로 다시 보낸다.
       const sameBrowser = rec.purpose === LOGIN_INTERACTION_PURPOSE && rec.clientId === clientId
         && typeof rec.expiresAt === "number" && rec.expiresAt > at && matchesStoredBindSecret(existingCookie, rec.bindSecretHash);
-      return sameBrowser ? redirect(uid, clientId, existingCookie, []) : denied();
+      // 재진입도 저장된 rec.scope를 그대로 보낸다(요청 값으로 다시 만들지 않는다). 저장값이 정규 형태가 아니면 거부한다.
+      if (sameBrowser && normalizeScope(rec.scope) !== rec.scope) return denied();
+      return sameBrowser ? redirect(uid, clientId, rec.scope, existingCookie, []) : denied();
     }
 
     const secret = newSecret();
@@ -110,6 +117,6 @@ export function createLoginStart({ client, commands, tableName, identityLoginUrl
       if (err?.name === "ConditionalCheckFailedException") return denied(); // 동시에 다른 요청이 먼저 썼다
       return unavailable();
     }
-    return redirect(uid, clientId, secret, [bindCookieHeader(secret)]);
+    return redirect(uid, clientId, scope, secret, [bindCookieHeader(secret)]);
   };
 }

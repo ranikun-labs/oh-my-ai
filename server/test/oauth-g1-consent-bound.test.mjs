@@ -15,7 +15,7 @@ const NOW = 1_000_000;
 
 function seed(consentedAt, extra = {}) {
   const ddb = createFakeDynamo();
-  seedHandoff(ddb, { ...makeHandoffRecord({ nonce: NONCE, accountId: "acct-1", clientId: CLIENT, bindingHash: BINDING, createdAt: NOW, consentedAt }), purpose: "login_bridge", ...extra });
+  seedHandoff(ddb, { ...makeHandoffRecord({ nonce: NONCE, accountId: "acct-1", clientId: CLIENT, bindingHash: BINDING, createdAt: NOW, consentedAt }), purpose: "login_bridge", scope: "mcp:read", ...extra });
   return ddb;
 }
 
@@ -37,7 +37,7 @@ describe("G1 1단계 · 핸드오프 consentedAt 미래 시각 거부(O-2 = 10�
 
   test("login_bridge consume: consentedAt이 now+11초면 일반 거부(403)를 돌려준다", async () => {
     const ddb = seed(NOW + 11);
-    const consumer = createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF_TABLE, now: () => NOW });
+    const consumer = createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF_TABLE, now: () => NOW, accountStatusOf: async () => ({ accountStatus: "ACTIVE", devAiAccess: "GRANTED" }) });
     const out = await consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT });
     assert.equal(out.ok, false);
     assert.equal(out.status, 403);
@@ -45,7 +45,7 @@ describe("G1 1단계 · 핸드오프 consentedAt 미래 시각 거부(O-2 = 10�
 
   test("login_bridge consume: consentedAt이 now+10초면 통과한다(경계)", async () => {
     const ddb = seed(NOW + 10);
-    const consumer = createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF_TABLE, now: () => NOW });
+    const consumer = createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF_TABLE, now: () => NOW, accountStatusOf: async () => ({ accountStatus: "ACTIVE", devAiAccess: "GRANTED" }) });
     const out = await consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT });
     assert.equal(out.ok, true);
     assert.equal(out.accountId, "acct-1");

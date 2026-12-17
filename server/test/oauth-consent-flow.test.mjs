@@ -76,7 +76,7 @@ async function setup({ extraEnv = {}, status = { accountId: ACCOUNT, accountStat
   };
   ddb.rawPut(HANDOFF, {
     nonceHash: sha256Hex(NONCE), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: BINDING,
-    createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
+    createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, scope: "mcp:read", consentedAt: now() - 1,
   });
   const loginBridge = createLoginBridgeConsumer({
     client: ddb.client, commands, tableName: HANDOFF, now, accountStatusOf: async () => status,
@@ -135,7 +135,7 @@ const authQuery = (state, resource = RESOURCE) => new URLSearchParams({
 function seedHandoff(ddb, nonce) {
   ddb.rawPut(HANDOFF, {
     nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: BINDING,
-    createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
+    createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, scope: "mcp:read", consentedAt: now() - 1,
   });
 }
 
@@ -156,7 +156,7 @@ function simulateLoginStart(ddb, c, uid, nonce = NONCE, consentedAt = undefined)
   });
   ddb.rawPut(HANDOFF, {
     nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, interactionUid: uid, bindingHash: bindingHash(BIND_SECRET, uid),
-    createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt,
+    createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, scope: "mcp:read", consentedAt,
   });
   c.setCookie("__Host-devai_bind", BIND_SECRET);
 }
@@ -662,7 +662,7 @@ describe("설계 검수 · 테스트 3 다른 계정 변형 (실제 provider)", 
     });
     ddb.rawPut(HANDOFF, {
       nonceHash: sha256Hex(nonce), accountId, clientId: CLIENT_ID, interactionUid: uid, bindingHash: bindingHash(BIND_SECRET, uid),
-      createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
+      createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, scope: "mcp:read", consentedAt: now() - 1,
     });
     c.setCookie("__Host-devai_bind", BIND_SECRET);
     const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${nonce}&uid=${uid}` });

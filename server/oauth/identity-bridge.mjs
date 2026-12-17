@@ -1,6 +1,10 @@
 // Identity Bridge 로그인 핸드오프 소비 (RPL-448 2단계, YOU-CORE). interactionHandler 주입점에 붙는 어댑터다.
 // 계약: harness-foundation-docs platform-v2-auth-contract.md §10.2 4단계, §10.2.b purpose 조건식, §17.2.b 소비 조건.
 //
+// Dev AI Access JWT는 이 Lambda가 검증하지 않는다. 근거 두 가지: (1) 계약 §10.2가 G2 확정 API의 Bearer 검증을 Identity에 둔다.
+// (2) 작성자 확정안 aud=devai-identity-api이므로 OAuth Lambda는 이 토큰의 수신자가 아니다. 이 Lambda는 Identity가 쓴 핸드오프만 소비한다.
+// scope 결합(계약 §10.2 #116 G3·G5)은 아직 발효되지 않은 계약에 의존한다(Draft). 정규화 상수는 scope-normalize.mjs 한 곳이다.
+//
 // 이 모듈은 1회용 login_bridge 핸드오프를 소비하고 결과만 돌려준다. AS 세션 생성(oidc-provider interaction 완료)은 아직 연결하지 않는다(NOT_RUN).
 // 실패는 모두 같은 거부 응답이다. 소비됨·만료·purpose 불일치·결합값 불일치를 구분해 알려주지 않는다(존재·상태 누설 방지, fail-closed).
 // 저장소 장애(스로틀·읽기 실패)는 503 StorageUnavailable이다.
@@ -9,6 +13,7 @@
 //   - Identity 로그인 URL과 서버 간 호출 인증 방식: D-2 미정(§3.11.9). 이 어댑터는 호출하지 않는다.
 //   - 콜백 경로와 nonce 파라미터 이름: 계약에 없다. OAUTH_LOGIN_CALLBACK_PATH, OAUTH_LOGIN_NONCE_PARAM으로 받는다.
 import { StorageUnavailableError, sha256Hex } from "./dynamo-adapter.mjs";
+import { normalizeScope } from "./scope-normalize.mjs";
 import { judgeAccount } from "./account-policy.mjs";
 import { BIND_COOKIE_NAME, bindingHash as computeBindingHash, isWellFormedBindCookie, matchesStoredBindSecret } from "./bind.mjs";
 
@@ -25,6 +30,8 @@ const GENERIC_DENIED = { ok: false, status: 403, error: "login_denied" };
 export function createLoginBridgeConsumer({ client, commands, tableName, now = () => Math.floor(Date.now() / 1000), accountStatusOf }) {
   if (!client || typeof client.send !== "function") throw new Error("Identity 핸드오프 클라이언트 주입이 없다");
   if (typeof tableName !== "string" || tableName === "") throw new Error("Identity 핸드오프 테이블 이름이 없다");
+  // 계정 상태 재확인은 계약 §10.2 4단계 필수다. 주입이 없으면 검사 없이 통과시키지 않고 생성 단계에서 막는다(createConsentHandler와 같은 방식).
+  if (typeof accountStatusOf !== "function") throw new Error("계정 상태 읽기 주입이 없다");
 
   return {
     /**
@@ -62,12 +69,13 @@ export function createLoginBridgeConsumer({ client, commands, tableName, now = (
       }
       // 계약 §10.2 4단계: 소비 뒤 account_status와 devAiAccess를 다시 확인한다. 실패하면 세션을 만들지 않는다.
       // 계정 상태 읽기 실패는 503으로 던진다(없음으로 보지 않는다).
-      if (typeof accountStatusOf === "function") {
+      {
         let status;
         try { status = await accountStatusOf(item.accountId); } catch (err) { throw new StorageUnavailableError(err); }
         if (!judgeAccount(status, { at, stateOnly: true }).ok) return GENERIC_DENIED;
       }
-      return { ok: true, accountId: item.accountId, clientId: item.clientId, consentedAt: item.consentedAt, interactionUid: item.interactionUid };
+      // scope는 Identity가 G2에서 핸드오프에 쓴 G5 정규화 값이다(계약 §10.2 #116 §17.2.b, 미발효). 비교는 호출자(콜백)가 interaction 값과 한다.
+      return { ok: true, accountId: item.accountId, clientId: item.clientId, consentedAt: item.consentedAt, interactionUid: item.interactionUid, scope: typeof item.scope === "string" ? item.scope : undefined };
     },
   };
 }
@@ -197,6 +205,13 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
     }
     if (!result.ok) return denied();
     if (typeof finishInteraction !== "function") return unavailable();
+    // 계약 §10.2 #116 G5 (4): 핸드오프 scope와 interaction scope가 정규화 후 정확히 같아야 한다. 핸드오프에 scope가 없거나 다르면
+    // 세션·Grant·동의 세대 쓰기 없이 처음부터 다시 시작시킨다(fail-closed). 이 시점에 step2는 아직 호출되지 않았다.
+    {
+      const hs = typeof result.scope === "string" ? normalizeScope(result.scope) : null;
+      const is = typeof rec.scope === "string" ? normalizeScope(rec.scope) : null;
+      if (hs === null || is === null || hs !== is) return restartDenied();
+    }
     // 계약 §10.2 G1 2단계: interaction·AuthTx·동의 세대를 한 TransactWrite로 정한다. 실패하면 세션을 만들지 않는다.
     // interactionUid는 쿠키 uid다. 핸드오프 행은 uid를 싣지 않는다(G2 필드 목록). 결합은 bindingHash(uid 포함)가 맡는다.
     if (typeof rec.cid !== "string" || rec.cid === "" || typeof cookieUid !== "string"
