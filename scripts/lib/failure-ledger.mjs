@@ -127,10 +127,6 @@ function normalizeStrategy(text) {
   return text.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
-function isOneLineText(value, maxLength) {
-  return typeof value === "string" && value.trim() !== "" && value.length <= maxLength && !/[\r\n\0]/.test(value);
-}
-
 function corrupt(detail) {
   return fail("ledger_corrupt", `the failure ledger is invalid (${detail}); it was not modified. Owner 수동 복구 절차 필요`);
 }
@@ -155,23 +151,37 @@ function validateStoredEvents(events) {
     } catch {
       throw corrupt(`${label} has an invalid scope`);
     }
+    // 읽기 검증은 쓰기 검증 함수를 그대로 재사용한다. 반환값이 저장값과 다르면(정규화·누락 포함) 손상이다.
+    // 정규식에 조건을 덧붙이지 않는다. 비문자열(배열·숫자)은 각 쓰기 함수가 거부하고, 여기서 손상으로 바꾼다.
     if (event.kind === "failure") {
-      if (!INVARIANT_KEY_PATTERN.test(event.invariant_key ?? "")) throw corrupt(`${label} has an invalid invariant_key`);
-      if (!SOURCES.has(event.source)) throw corrupt(`${label} has an invalid source`);
-      if (!isOneLineText(event.strategy, 300)) throw corrupt(`${label} has an invalid strategy`);
-      if (event.class !== null && !CLASS_PATTERN.test(event.class ?? "")) throw corrupt(`${label} has an invalid class`);
-      if (event.head_sha !== null && !SHA_PATTERN.test(event.head_sha ?? "")) throw corrupt(`${label} has an invalid head_sha`);
+      checkStoredField(label, "invariant_key", event.invariant_key, requireInvariantKey);
+      checkStoredField(label, "source", event.source, readSource);
+      checkStoredField(label, "strategy", event.strategy, value => requiredOneLine("strategy", value, 300));
+      checkStoredField(label, "class", event.class, readClass);
+      checkStoredField(label, "head_sha", event.head_sha, readHeadSha);
     } else if (event.kind === "approach_change") {
-      if (!INVARIANT_KEY_PATTERN.test(event.invariant_key ?? "")) throw corrupt(`${label} has an invalid invariant_key`);
-      if (!isOneLineText(event.by, 64)) throw corrupt(`${label} has an invalid by`);
-      if (!isOneLineText(event.reason, 300)) throw corrupt(`${label} has an invalid reason`);
-      if (!isOneLineText(event.new_strategy, 300)) throw corrupt(`${label} has an invalid new_strategy`);
-      if (!isOneLineText(event.ref, 300)) throw corrupt(`${label} has an invalid ref`);
+      checkStoredField(label, "invariant_key", event.invariant_key, requireInvariantKey);
+      checkStoredField(label, "by", event.by, value => requiredOneLine("by", value, 64));
+      checkStoredField(label, "reason", event.reason, value => requiredOneLine("reason", value, 300));
+      checkStoredField(label, "new_strategy", event.new_strategy, value => requiredOneLine("new_strategy", value, 300));
+      checkStoredField(label, "ref", event.ref, value => requiredOneLine("ref", value, 300));
     } else {
-      if (!isOneLineText(event.by, 64)) throw corrupt(`${label} has an invalid by`);
-      if (!isOneLineText(event.reason, 300)) throw corrupt(`${label} has an invalid reason`);
+      // 이전 형식의 clear 이벤트는 읽기만 호환한다. 새 clear 기록은 recordClear가 거부한다.
+      checkStoredField(label, "by", event.by, value => requiredOneLine("by", value, 64));
+      checkStoredField(label, "reason", event.reason, value => requiredOneLine("reason", value, 300));
     }
   });
+}
+
+// 저장된 값을 쓰기 검증 함수에 통과시킨다. 예외가 나거나 반환값이 저장값과 다르면 손상이다.
+function checkStoredField(label, field, stored, validate) {
+  let normalized;
+  try {
+    normalized = validate(stored);
+  } catch {
+    throw corrupt(`${label} has an invalid ${field}`);
+  }
+  if (normalized !== stored) throw corrupt(`${label} has an invalid ${field}`);
 }
 
 function loadState(location) {

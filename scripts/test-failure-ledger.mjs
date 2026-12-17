@@ -348,6 +348,53 @@ check("[기존 926c16f 시나리오] 같은 scope·같은 키를 두 프로세�
   assert.equal(events.length, 2);
 });
 
+check("[기존 97328e6 시나리오] 배열·숫자 필드는 RegExp 통과로 ALLOW가 되지 않고 손상으로 멈추며 파일은 불변이다", () => {
+  // 기존 코드는 RegExp.test()가 배열을 문자열로 바꿔 통과시켜, 키가 count에서 빠지고 ALLOW(종료 0)가 나왔다.
+  const original = readRawLedger() ?? JSON.stringify({ version: 1, events: [] });
+  const base = JSON.parse(original);
+  const common = { seq: base.events.length + 1, ts: new Date().toISOString(), scope: "rpl-534-r3a", kind: "failure" };
+  const injections = [
+    { ...common, invariant_key: ["repeat-key"], source: "ci", class: null, strategy: "배열 키", head_sha: null },
+    { ...common, invariant_key: 12345, source: "ci", class: null, strategy: "숫자 키", head_sha: null },
+    { ...common, invariant_key: "repeat-key", source: "ci", class: ["code"], strategy: "배열 class", head_sha: null },
+    { ...common, invariant_key: "repeat-key", source: "ci", class: null, strategy: "숫자 sha", head_sha: 1234567 },
+  ];
+  try {
+    for (const injected of injections) {
+      publishUserLocalStateAtomically(ledgerLocation(), JSON.stringify({ version: 1, events: [...base.events, injected] }));
+      const before = readRawLedger();
+      const outcome = recordCli("RPL-534-R3A", "repeat-key", "배열·숫자 손상 주입 후 기록");
+      assert.equal(outcome.status, 1, `손상 필드가 통과했다: ${JSON.stringify(injected)} / stdout=${outcome.stdout}`);
+      assert.ok(outcome.stderr.includes("ledger_corrupt"));
+      assert.equal(readRawLedger(), before, "손상된 파일을 덮어쓰면 안 된다");
+    }
+  } finally {
+    publishUserLocalStateAtomically(ledgerLocation(), original);
+  }
+});
+
+check("[기존 97328e6 시나리오] 같은 키 2건 중 하나가 배열로 손상되면 ALLOW가 아니라 종료 1이다", () => {
+  const original = readRawLedger() ?? JSON.stringify({ version: 1, events: [] });
+  const base = JSON.parse(original);
+  const seq = base.events.length;
+  const ts = new Date().toISOString();
+  const scope = "rpl-534-r3b";
+  const valid = { seq: seq + 1, ts, scope, kind: "failure", invariant_key: "pair-key", source: "ci", class: null, strategy: "정상 1", head_sha: null };
+  const broken = { seq: seq + 2, ts, scope, kind: "failure", invariant_key: ["pair-key"], source: "ci", class: null, strategy: "손상 2", head_sha: null };
+  try {
+    publishUserLocalStateAtomically(ledgerLocation(), JSON.stringify({ version: 1, events: [...base.events, valid, broken] }));
+    const before = readRawLedger();
+    const evaluated = runCli(["evaluate", "--scope", "RPL-534-R3B", "--invariant-key", "pair-key"]);
+    assert.equal(evaluated.status, 1, `손상 이벤트가 있는데 판정이 나왔다: ${evaluated.stdout}`);
+    assert.ok(evaluated.stderr.includes("ledger_corrupt"));
+    const recorded = recordCli("RPL-534-R3B", "pair-key", "정상 3");
+    assert.equal(recorded.status, 1, `기록이 ALLOW(종료 0)로 통과했다: ${recorded.stdout}`);
+    assert.equal(readRawLedger(), before, "손상된 파일을 덮어쓰면 안 된다");
+  } finally {
+    publishUserLocalStateAtomically(ledgerLocation(), original);
+  }
+});
+
 try {
   fs.mkdirSync(repository, { recursive: true });
   const init = spawnSync("git", ["init", "-q", repository], { encoding: "utf8" });
