@@ -14,7 +14,7 @@
 //   OAUTH_COOKIE_KEYS_PARAM    쿠키 Keygrip 키 Parameter 이름
 import { createOAuthService } from "./handler.mjs";
 import { createOAuthLambdaHandler } from "./lambda-entry.mjs";
-import { createConsentStore, createFamilyCompletion, createGrantBacklink, createGrantSeal, grantIdsOf, isValidConsent } from "./consent-store.mjs";
+import { CONSENT_REUSE_WINDOW_SECONDS, consentKey, createConsentStore, createFamilyCompletion, createGrantBacklink, createGrantSeal, grantIdsOf, isValidConsent } from "./consent-store.mjs";
 import { createDynamoAdapterFactory, createDynamoReadStore, pkFor } from "./dynamo-adapter.mjs";
 import { CHATGPT_CALLBACK_URI, CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider-config.mjs";
 import { judgeAccount } from "./account-policy.mjs";
@@ -193,6 +193,17 @@ export async function assembleOAuthLambda(env, deps) {
       authStartRecorder: (args) => consentStore.markAuthorizationStart(args),
       grantBacklink,
       grantSeal,
+      // O472-R13-M01: 코드 발급 쓰기 조건. 근거 동의 세대가 그대로이고, 해제되지 않았고, 8시간 상한 안이고, 계정 상태 cutoff가 지나지 않았을 때만 쓴다.
+      issueGuard: ({ accountId, clientId, grantConsentedAt, now: t }) => [
+        { ConditionCheck: { TableName: cfg.consentTable, Key: { pk: consentKey(accountId, clientId) },
+          ConditionExpression: "#ca = :gen AND (attribute_not_exists(#dc) OR #dc < :gen) AND #ca > :floor",
+          ExpressionAttributeNames: { "#ca": "consentedAt", "#dc": "disconnectedAt" },
+          ExpressionAttributeValues: { ":gen": grantConsentedAt, ":floor": t - CONSENT_REUSE_WINDOW_SECONDS } } },
+        { ConditionCheck: { TableName: cfg.accountStatusTable, Key: { accountId },
+          ConditionExpression: "attribute_not_exists(#mr) OR #mr < :gen",
+          ExpressionAttributeNames: { "#mr": "mcpRevokedAfter" },
+          ExpressionAttributeValues: { ":gen": grantConsentedAt } } },
+      ],
       interactionBase: cfg.consentPath ?? undefined,
       now,
     });

@@ -1026,7 +1026,11 @@ describe("O472-R12 · 기존 Grant가 있어도 유효 동의가 없으면 동�
 
   test("R12-4 · 해제 뒤 옛 Grant로는 동의 단계로 가고 code가 없다. 재연결 동의 뒤에는 동의 화면 없이 code가 나온다", async () => {
     const { ddb, consentStore, c } = await established();
-    const marker = now();
+    // 해제 마커는 저장 시 +10초(O-2)가 붙는다. 재연결 동의(마커+1)가 두 번째 /authorize 시작 시각보다 앞서도록 과거 시각으로 잡는다.
+    // 옛 동의는 해제 마커보다 앞서야 한다(그래야 해제가 옛 동의를 무효로 만든다). 옛 동의를 60초 전으로 둔다.
+    const oldRow = ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) });
+    ddb.rawPut(CONSENT, { ...oldRow, consentedAt: now() - 60 });
+    const marker = now() - 20;
     await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectId: "dx-r12", disconnectedAt: marker });
     const out = await reauthorize(c, "s-r12-4");
     assert.equal(out.step, "consent", "해제 뒤 옛 Grant로 code를 주면 안 된다");
@@ -1037,7 +1041,10 @@ describe("O472-R12 · 기존 Grant가 있어도 유효 동의가 없으면 동�
     // 저장된 해제 마커(disconnectedAt = 요청 시각 + 시계 오차 10초)보다 엄격히 뒤의 확정 시각만 유효하다.
     const cur = ddb.rawGet(CONSENT, key);
     ddb.rawPut(CONSENT, { ...cur, consentedAt: cur.disconnectedAt + 1, consentRef: "ref-r12-reconnect", consentVersion: "ver-r12-reconnect-000000000" });
-    // 해제로 옛 Grant가 폐기됐으므로 이 /authorize는 상호작용 한 번(동의 단계 판정)을 거쳐 code를 받는다.
+    // O472-R13-M01 전제: 실제 해제 흐름은 옛 Grant를 폐기한 뒤에야 재연결을 받는다(family 폐기). 시험에서도 그 상태를 만든다.
+    // 폐기된 Grant는 재사용되지 않으므로 이 /authorize는 상호작용 한 번(동의 단계 판정)을 거쳐 새 Grant로 code를 받는다.
+    const oldGrantId = [...(await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID })).grantIds][0];
+    ddb.rawPut(TABLE, { ...ddb.rawGet(TABLE, { pk: pkFor("Grant", oldGrantId) }), revoked: now() });
     // 판정이 재동의 303이나 access_denied로 되돌리면 안 된다(반복 없음).
     const again = await reauthorize(c, "s-r12-4b");
     const code = again.step === "other" ? again.code : (await finishConsent(c, again.uid)).code;
@@ -1050,4 +1057,38 @@ describe("O472-R12 · 기존 Grant가 있어도 유효 동의가 없으면 동�
     assert.equal(again.step, "other", "동의 화면이 반복되면 안 된다");
     assert.ok(again.code, "유효 동의 재사용은 code를 바로 준다");
   });
+
+  // O472-R13-M01 · 재사용 판정과 코드 쓰기 사이에 동의가 바뀌면 코드를 내지 않는다(같은 쓰기 조건, 계약 §10.2 G1).
+  const isCodeWrite = (input) => (input?.Item && typeof input.Item.pk === "string" && input.Item.pk.startsWith("AuthorizationCode#"))
+    || (Array.isArray(input?.TransactItems) && input.TransactItems.some((i) => String(i?.Put?.Item?.pk ?? "").startsWith("AuthorizationCode#")));
+
+  test("판정은 통과하고 코드 쓰기 직전에 동의가 새 세대로 바뀌면 code가 나오지 않는다", async () => {
+    const { ddb, consentStore, c } = await established();
+    let raced = false;
+    ddb.client.hook = async (name, input) => {
+      if (raced || !isCodeWrite(input)) return;
+      raced = true;
+      // 판정 뒤, 코드 쓰기 직전: 동의를 새 세대로 다시 기록한다(재동의).
+      await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now(), consentRef: "ref-r13-race" });
+    };
+    const r = await reauthorize(c, "s-r13-race");
+    ddb.client.hook = null;
+    assert.equal(raced, true, "코드 쓰기 직전에 동의 변경이 실제로 끼어들었다");
+    assert.equal(r.step === "other" ? r.code : null, null, "옛 Grant 세대로는 코드를 내지 않는다");
+  });
+
+  test("판정 뒤 코드 쓰기 직전에 해제 마커가 생기면 code가 나오지 않는다", async () => {
+    const { ddb, consentStore, c } = await established();
+    let raced = false;
+    ddb.client.hook = async (name, input) => {
+      if (raced || !isCodeWrite(input)) return;
+      raced = true;
+      await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectId: "dx-r13-race", disconnectedAt: now() });
+    };
+    const r = await reauthorize(c, "s-r13-disc");
+    ddb.client.hook = null;
+    assert.equal(raced, true, "코드 쓰기 직전에 해제가 실제로 끼어들었다");
+    assert.equal(r.step === "other" ? r.code : null, null, "해제된 동의로는 코드를 내지 않는다");
+  });
 });
+

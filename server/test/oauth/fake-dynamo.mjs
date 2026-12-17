@@ -191,7 +191,7 @@ function applyUpdateExpression(input, existing) {
   const values = input.ExpressionAttributeValues ?? {};
   const expr = String(input.UpdateExpression ?? "");
   // SET, ADD(집합 값만), REMOVE 조합을 지원한다. 그 밖의 갱신식은 UnsupportedConditionError다.
-  const m = expr.match(/^(?:SET (.*?))?(?: ?ADD (.*?))?(?: ?REMOVE (#\w+))?$/);
+  const m = expr.match(/^(?:SET (.*?))?(?: ?ADD (.*?))?(?: ?REMOVE ((?:#\w+)(?:, ?#\w+)*))?$/);
   if (!m || (m[1] === undefined && m[2] === undefined && m[3] === undefined)) throw new UnsupportedConditionError(`갱신식 ${expr}`);
   const next = { ...(existing ? structuredClone(existing) : { ...input.Key }) };
   if (m[1] !== undefined) {
@@ -210,8 +210,10 @@ function applyUpdateExpression(input, existing) {
     }
   }
   if (m[3] !== undefined) {
-    if (!(m[3] in names)) throw validation(`정의되지 않은 이름 자리표시자 ${m[3]}`);
-    delete next[names[m[3]]];
+    for (const ph of m[3].split(",").map((x) => x.trim())) {
+      if (!(ph in names)) throw validation(`정의되지 않은 이름 자리표시자 ${ph}`);
+      delete next[names[ph]];
+    }
   }
   return next;
 }

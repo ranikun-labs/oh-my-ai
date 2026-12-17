@@ -124,3 +124,51 @@ describe("D472-R10-m01 · /revoke 경쟁은 grant를 죽이지 않는다", () =>
     assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") })?.revoked, undefined, "정리는 Grant를 폐기하지 않는다");
   });
 });
+
+// O472-R13-M02 · 폐기 상태 기계: 의도 우선 기록, 홉마다 커서, 끝에서만 완료. 가짜 DynamoDB만 쓴다.
+describe("O472-R13-M02 · /revoke 정리는 의도 뒤 실패에서 이어지고, 완료 전에는 끝났다고 보지 않는다", () => {
+  test("R13-A 실제 경합(표식 미리 넣지 않음): 삭제 직전 회전이 후속 RT를 만들면 후속 RT를 지우고 완료 표식을 남기지 않는다", async () => {
+    const { ddb, factory } = setup();
+    const client = rotateDuringFirstDelete(ddb, factory, "rt-new", "rt-newer");
+    const unconsumedOld = ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-new") });
+    assert.notEqual(unconsumedOld, undefined);
+    // rt-old는 이미 소비됐다. 경합은 rt-new의 삭제 직전 회전으로 만든다.
+    const adapter = createDynamoAdapterFactory({ client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await runInRevocationScope(() => adapter.destroy("rt-new"));
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-newer") }), undefined, "경합으로 생긴 후속 RT까지 지운다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "grant는 살아 있다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-new") }).revokeRequested, undefined, "완료 뒤 폐기 의도 표식이 남지 않는다");
+  });
+
+  test("R13-B 의도 쓰기 실패는 부작용이 없다: 미소비 RT는 지워지지 않고 오류로 닫힌다", async () => {
+    const ddb = createFakeDynamo({ schemas: { [TOK]: Object.freeze(["pk"]) } });
+    ddb.rawPut(TOK, { pk: pkFor("RefreshToken", "rt-x"), model: "RefreshToken", grantId: "g-x", accountId: ACC, clientId: CLI });
+    const failingIntent = {
+      send: (cmd) => {
+        if (cmd instanceof fakeCommands.UpdateCommand && cmd.input.Key.pk === pkFor("RefreshToken", "rt-x")) return Promise.reject(new Error("intent write failed"));
+        return ddb.client.send(cmd);
+      },
+    };
+    const adapter = createDynamoAdapterFactory({ client: failingIntent, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await assert.rejects(() => runInRevocationScope(() => adapter.destroy("rt-x")), /intent write failed/);
+    assert.notEqual(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-x") }), undefined, "의도 전 실패면 RT를 지우지 않는다");
+  });
+
+  test("R13-C 64홉을 넘는 사슬: 첫 시도는 재시도 가능한 오류로 멈추고, 같은 요청 재시도는 멈춘 곳에서 끝까지 간다", async () => {
+    const ddb = createFakeDynamo({ schemas: { [TOK]: Object.freeze(["pk"]) } });
+    ddb.rawPut(TOK, { pk: pkFor("Grant", "g-r10"), model: "Grant", grantId: "g-r10", accountId: ACC, clientId: CLI, consentedAt: T });
+    const N = 70; // 소비된 RT 69개와 끝 미소비 RT 1개
+    ddb.rawPut(TOK, { pk: pkFor("RefreshToken", "rt-old"), model: "RefreshToken", grantId: "g-r10", accountId: ACC, clientId: CLI, consumed: T + 1, successor: pkFor("RefreshToken", "c1") });
+    for (let i = 1; i < N; i += 1) {
+      ddb.rawPut(TOK, { pk: pkFor("RefreshToken", `c${i}`), model: "RefreshToken", grantId: "g-r10", accountId: ACC, clientId: CLI, consumed: T + 1, successor: pkFor("RefreshToken", `c${i + 1}`) });
+    }
+    ddb.rawPut(TOK, { pk: pkFor("RefreshToken", `c${N}`), model: "RefreshToken", grantId: "g-r10", accountId: ACC, clientId: CLI });
+    const adapter = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await assert.rejects(() => runInRevocationScope(() => adapter.destroy("rt-old")), "첫 시도는 상한에서 멈춘다");
+    assert.notEqual(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", `c${N}`) }), undefined, "첫 시도에서는 끝 RT가 아직 남는다");
+    await runInRevocationScope(() => adapter.destroy("rt-old")); // 같은 /revoke 재요청
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", `c${N}`) }), undefined, "재시도는 멈춘 커서부터 끝 RT를 지운다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-old") }).revokeRequested, undefined, "끝난 뒤 의도 표식을 지운다");
+    assert.notEqual(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-old") }), undefined, "소비 기록은 남긴다");
+  });
+});
