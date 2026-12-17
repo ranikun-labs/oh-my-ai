@@ -12,7 +12,9 @@ import { pkFor, sha256Hex } from "../oauth/dynamo-adapter.mjs";
 import { bindingHash, storedBindSecretHash } from "../oauth/bind.mjs";
 import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
-import { clientEpochKey, consentKey } from "../oauth/consent-store.mjs";
+import { revokeUpdateInput } from "../oauth/dynamo-adapter.mjs";
+import { clientEpochKey, consentKey, createFamilyCompletion } from "../oauth/consent-store.mjs";
+import { createBacklinkEnumerator } from "../oauth/backlink-proof.mjs";
 
 const ISSUER = "https://auth.example.test";
 const RESOURCE = "https://mcp.example.test/mcp";
@@ -82,7 +84,15 @@ async function setup({ extraEnv = {}, status = { accountId: ACCOUNT, accountStat
   const { handler, consentStore, service } = await assembleOAuthLambda({ ...fullEnv, ...extraEnv }, {
     getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: clock ?? now,
     loginBridge, loginCallbackPath: LOGIN_CB, loginNonceParam: "bridge",
-    loginLoadInteraction, loginStep2: createHandoffStep2({ client: ddb.client, commands, stateTable: INTERACTION, consentTable: CONSENT, interactionKey: (uid) => `LoginInteraction#${uid}` }),
+    loginLoadInteraction, loginStep2: createHandoffStep2({ client: ddb.client, commands, stateTable: INTERACTION, consentTable: CONSENT, interactionKey: (uid) => `LoginInteraction#${uid}`,
+      // 운영 loginDepsFromEnv와 같은 S6 확인기(열거 증명 + revoked 확인). 주입이 없으면 해제 마커가 있는 재동의는 거부된다(fail-closed).
+      familyComplete: createFamilyCompletion({
+        enumerate: createBacklinkEnumerator({ client: ddb.client, commands, grantTable: TABLE, consentTable: CONSENT }),
+        confirmRevoked: async (grantId) => {
+          const out = await ddb.client.send(new commands.GetCommand({ TableName: TABLE, Key: { pk: pkFor("Grant", grantId) }, ConsistentRead: true }));
+          return !out?.Item || out.Item.revoked === true;
+        },
+      }) }),
   });
   DDB_OF.set(handler, ddb); globalThis.__dbgClient = ddb.client; globalThis.__dbgCmds = commands; globalThis.__dbgTable = CONSENT;
   return { ddb, handler, consentStore, service };
@@ -134,7 +144,12 @@ function seedHandoff(ddb, nonce) {
  * 서버 interaction 레코드(purpose login, bindSecret 해시)를 쓰고, 쿠키 __Host-devai_bind를 브라우저에 두고,
  * 같은 bindSecret·uid로 계산한 bindingHash를 핸드오프에 넣는다. 서버 검증은 이 값이 맞아야 통과한다.
  */
-function simulateLoginStart(ddb, c, uid, nonce = NONCE, consentedAt = now() - 1) {
+function simulateLoginStart(ddb, c, uid, nonce = NONCE, consentedAt = undefined) {
+  // 픽스처 시각: 핸드오프는 기존 동의보다 엄격히 새것이어야 한다(계약 (f1) 단조 증가). 호출자가 시각을 주지 않으면 기존 행보다 1초 뒤로 맞춘다.
+  if (consentedAt === undefined) {
+    const row = ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) });
+    consentedAt = typeof row?.consentedAt === "number" ? Math.max(now() + 1, row.consentedAt + 1) : now() + 1;
+  }
   ddb.rawPut(INTERACTION, {
     pk: `LoginInteraction#${uid}`, purpose: "login", clientId: CLIENT_ID,
     bindSecretHash: storedBindSecretHash(BIND_SECRET), expiresAt: now() + 600,
@@ -267,6 +282,9 @@ describe("동의 단계: 로그인 + 유효한 기존 동의가 있어야만 cod
     const marker = now();
     await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectId: "dx-test", disconnectedAt: marker });
     assert.equal((await finishConsent(c, await startConsentStep(c, "s-disc-2"))).code, null, "해제 뒤 옛 동의로는 code가 없다");
+    // S6 전제: 재연결 전에 옛 Grant 가족이 폐기되어야 한다(연결 해제 흐름의 폐기 단계). 운영 폐기 UpdateItem 형태(revokeUpdateInput)로 옛 Grant를 폐기한다.
+    const oldGrantId1 = [...(await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID })).grantIds][0];
+    await ddb.client.send(new commands.UpdateCommand(revokeUpdateInput(TABLE, oldGrantId1)));
     // Identity가 재연결 동의를 확정한다(핸드오프 consentedAt이 해제 마커보다 뒤다).
     // 저장된 해제 마커(disconnectedAt = 요청 시각 + 10초)보다 엄격히 뒤의 확정 시각만 유효하다.
     const disconnectedAt = ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) }).disconnectedAt;
@@ -701,7 +719,7 @@ describe("N01 · 첫 판정 303은 건너뛰지 않고, 발급과 종료는 배�
     const c = client(handler);
     const uid = await reachConsent(c, "s-n01-newer");
     // 시작 뒤에 쓰인 기록은 이 요청에 묶인 동의가 아니므로 첫 판정은 재동의다.
-    await recordIdentityConsent(consentStore, { consentedAt: now() });
+    await recordIdentityConsent(consentStore, { consentedAt: now() + 2 }); // 로그인 핸드오프(now+1)보다 엄격히 새 기록(계약 f1)
     const first = await c.call("GET", `${BASE}/${uid}`);
     assert.equal(first.location, RECONSENT, "더 새 기록이 있어도 첫 판정은 303을 보낸다");
   });
@@ -826,7 +844,7 @@ describe("R6 · 에폭 앵커 고정과 버전 토큰 발급 (실제 provider)",
 
   test("6 · 시계 오차: 기록이 요청 시작보다 미래여도 시간 비교 없이 버전으로 판정하며, 고정이 에폭과 맞으면 흐름은 안전하게 끝난다", async () => {
     const { handler, consentStore } = await setup();
-    await recordIdentityConsent(consentStore, { consentedAt: now() + 300 });
+    await recordIdentityConsent(consentStore, { consentedAt: now() + 5 }); // 요청 시작보다 미래(O-2 허용폭 10초 안)
     const c = client(handler);
     const uid = await reachConsent(c, "s-r6-skew");
     const { code } = await finishConsent(c, uid);
@@ -1004,7 +1022,7 @@ describe("R7 MAJOR-02 · 실제 Grant 저장 경계에서 인가 만료·동의 
       if (raced || !isGrantLinkWrite(name, input)) return;
       raced = true;
       // 기존 행의 consentedAt(로그인 핸드오프 now-1)보다 엄격히 새 값이어야 쓰기가 된다(#ca < :new).
-      const w = await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now(), consentRef: "ref-r7c-new" });
+      const w = await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now() + 2, consentRef: "ref-r7c-new" });
       assert.equal(w.written, true, `옛 동의를 새 동의로 바꾸는 쓰기가 실제로 적용돼야 한다(reason=${w.reason ?? "-"})`);
     };
     const { code } = await finishConsent(c, uid);
@@ -1020,7 +1038,7 @@ describe("R7 MAJOR-02 · 실제 Grant 저장 경계에서 인가 만료·동의 
     const first = client(handler);
     const uid1 = await reachConsent(first, "s-r7d-1");
     assert.ok((await finishConsent(first, uid1)).code, "대조: 첫 인가는 code를 받는다");
-    await recordIdentityConsent(consentStore, { consentRef: "ref-r7d-new", consentedAt: now() }); // 첫 인가의 핸드오프(now-1)보다 엄격히 새 값
+    await recordIdentityConsent(consentStore, { consentRef: "ref-r7d-new", consentedAt: now() + 2 }); // 첫 인가의 핸드오프(now+1)보다 엄격히 새 값(계약 f1)
     const second = client(handler);
     const uid2 = await reachConsent(second, "s-r7d-2", RESOURCE, "test-only-r7d-nonce-0123456789abcdef");
     const { code } = await finishConsent(second, uid2);
@@ -1144,7 +1162,7 @@ describe("O472-R12 · 기존 Grant가 있어도 유효 동의가 없으면 동�
       if (raced || !isCodeWrite(input)) return;
       raced = true;
       // 판정 뒤, 코드 쓰기 직전: 동의를 새 세대로 다시 기록한다(재동의).
-      await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now(), consentRef: "ref-r13-race" });
+      await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now() + 2, consentRef: "ref-r13-race" });
     };
     const r = await reauthorize(c, "s-r13-race");
     ddb.client.hook = null;
@@ -1210,6 +1228,9 @@ describe("통합 · 정상 재연결은 동의 화면이 무한 반복되지 않
     const marker = now();
     await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectId: "dx-int-reconnect", disconnectedAt: marker });
     await sleepSec(); // 재연결 확정 시각(해제 마커 뒤, 시계 오차 10초 이내)을 만들기 위해 잠깐 기다린다.
+    // S6 전제: 재연결 확정 전에 옛 Grant 가족을 폐기한다(운영 폐기 UpdateItem 형태, revokeUpdateInput).
+    const oldGrantId2 = [...(await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID })).grantIds][0];
+    await ddb.client.send(new commands.UpdateCommand(revokeUpdateInput(TABLE, oldGrantId2)));
 
     const c2 = client(handler);
     const NONCE_INT = "test-only-login-nonce-int-0123456789abcdef";

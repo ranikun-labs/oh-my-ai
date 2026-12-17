@@ -10,7 +10,7 @@
 //     행이 있으면 재동의로 보고 새 consentVersion·consentRef·consentedAt과 에폭 +1을 같은 쓰기에서 적용한다(b, 세대 전환).
 // 세대 값은 OAuth 서버 기록에서만 읽는다. 핸드오프와 호출자가 준 값은 권위가 아니다.
 // 실패는 모두 같은 거부(Step2RejectedError)다. 어떤 행도 바뀌지 않는다(한 TransactWrite). 저장소 장애는 StorageUnavailableError(503)다.
-import { consentKey, authTxKey, clientEpochKey, newConsentVersion } from "./consent-store.mjs";
+import { consentKey, authTxKey, clientEpochKey, newConsentVersion, consentTtl, CONSENT_FRESHNESS_SECONDS } from "./consent-store.mjs";
 import { pkFor, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
 export class Step2RejectedError extends Error {
@@ -32,7 +32,7 @@ const isStr = (v) => typeof v === "string" && v !== "";
  * @param {(uid: string) => string} [options.interactionKey] interaction 행의 pk. 기본은 oidc-provider 어댑터 키 Interaction#uid다.
  *   로그인 콜백이 읽는 행과 같은 키여야 한다(주입 계약). 다르면 2단계는 거부한다(행을 찾지 못한다).
  */
-export function createHandoffStep2({ client, commands, stateTable, consentTable, interactionKey = (uid) => pkFor("Interaction", uid) }) {
+export function createHandoffStep2({ client, commands, stateTable, consentTable, interactionKey = (uid) => pkFor("Interaction", uid), familyComplete, clock = () => Math.floor(Date.now() / 1000) }) {
   if (typeof interactionKey !== "function") throw new Error("interaction 키 함수가 없다");
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   if (typeof stateTable !== "string" || stateTable === "" || typeof consentTable !== "string" || consentTable === "") throw new Error("테이블 이름이 없다");
@@ -91,6 +91,11 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
       let bound;
       let renewed = false;
 
+      // 동의 쓰기 조건(계약 §10.2 (f)·(f1)·(f2)·(f3), 동의 유효성 (k)). 행이 있거나 없거나 모두 같은 조건을 쓴다.
+      // (f3) 신선도: 핸드오프 consentedAt이 now − 70초보다 새것이어야 한다. 쓰기 조건에도 넣어 쓰기 직전에 다시 본다.
+      const lower = now - CONSENT_FRESHNESS_SECONDS;
+      if (!pinned && !(consentedAt > lower)) throw new Step2RejectedError();
+
       // 세대 결정(§10.2 G1 (b)·계정 확정 경로).
       if (pinned) {
         // 계정 확정 경로: AuthTx가 세대 S(boundRef·boundAt·boundVersion)를 이미 고정했다. Consent#가 셋 모두 같을 때만 통과한다.
@@ -110,25 +115,42 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
         // (b) 행 부재: 새 128비트 세대, 핸드오프 nonce 해시(consentRef), 핸드오프 consentedAt으로 만든다.
         const consentVersion = newConsentVersion();
         bound = { consentRef, consentedAt, consentVersion };
-        ops.push({ Put: {
+        // DEC-141: Consent 기록에는 PutItem을 주지 않는다. 행 부재 조건부 UpdateItem으로 만든다(같은 조건·같은 항목 집합).
+        ops.push({ Update: {
           TableName: consentTable,
-          Item: { pk: consentKey(accountId, clientId), accountId, clientId, resource, scope, consentRef, consentedAt, consentVersion },
+          Key: { pk: consentKey(accountId, clientId) },
+          UpdateExpression: "SET #acc = :acc, #cid = :cid, #res = :res, #scp = :scp, #cr = :cr, #ca = :ca, #vt = :vt, #ttl = :ttl, #bt = :true",
           ConditionExpression: "attribute_not_exists(#pk)",
-          ExpressionAttributeNames: { "#pk": "pk" },
+          ExpressionAttributeNames: { "#pk": "pk", "#acc": "accountId", "#cid": "clientId", "#res": "resource", "#scp": "scope", "#cr": "consentRef", "#ca": "consentedAt", "#vt": "consentVersion", "#ttl": "ttl", "#bt": "backlinkTracked" },
+          ExpressionAttributeValues: { ":acc": accountId, ":cid": clientId, ":res": resource, ":scp": scope, ":cr": consentRef, ":ca": consentedAt, ":vt": consentVersion, ":ttl": consentTtl(consentedAt), ":true": true, ":lower": lower },
         } });
       } else {
         // (b) 재동의: 기존 행이 있다. 계약 문장 그대로 새 세대와 에폭 +1을 같은 쓰기에서 적용한다(세대 전환 불변식).
         // 핸드오프는 Core 명시 동의 확정(G2)에서만 생기므로 consume 자체가 명시 동의다. 시작 시각 비교는 넣지 않는다.
         renewed = true;
+        // (f2)·S6: 해제 마커가 있으면 Family 폐기 확정(familyComplete)이 참일 때만 재동의한다. 확인기가 없거나 실패하면 거부한다.
+        if (consent.disconnectedAt !== undefined) {
+          if (typeof familyComplete !== "function") throw new Step2RejectedError();
+          let done;
+          try {
+            done = await familyComplete({ accountId, clientId, disconnectedAt: consent.disconnectedAt });
+          } catch {
+            throw new Step2RejectedError(); // 확인 실패는 거부(fail-closed)
+          }
+          if (done !== true) throw new Step2RejectedError(); // 처리 중이면 거부
+        }
+        // (f1) 단조 증가: 기존 동의보다 오래된 핸드오프는 거부한다(예: 옛 핸드오프가 새 동의를 덮지 못한다).
+        if (isNum(consent.consentedAt) && !(consent.consentedAt < consentedAt)) throw new Step2RejectedError();
         const consentVersion = newConsentVersion();
         bound = { consentRef, consentedAt, consentVersion };
         ops.push({ Update: {
           TableName: consentTable,
           Key: { pk: consentKey(accountId, clientId) },
-          UpdateExpression: "SET #cr = :cr, #ca = :ca, #vt = :nv, #res = :res, #scp = :scp",
-          ConditionExpression: "#vt = :ov",
-          ExpressionAttributeNames: { "#cr": "consentRef", "#ca": "consentedAt", "#vt": "consentVersion", "#res": "resource", "#scp": "scope" },
-          ExpressionAttributeValues: { ":cr": consentRef, ":ca": consentedAt, ":nv": consentVersion, ":ov": consent.consentVersion, ":res": resource, ":scp": scope },
+          UpdateExpression: "SET #cr = :cr, #ca = :ca, #vt = :nv, #res = :res, #scp = :scp, #ttl = :ttl, #bt = :true",
+          // 쓰기 조건: 세대(:ov), 단조 증가(f1), 해제 마커보다 새 값(f2). 신선도(f3)는 값끼리의 비교라 조건식으로 쓸 수 없어 위의 판정으로 둔다(record()와 같은 방식).
+          ConditionExpression: "#vt = :ov AND (attribute_not_exists(#ca) OR #ca < :ca) AND (attribute_not_exists(#dc) OR #dc < :ca)",
+          ExpressionAttributeNames: { "#cr": "consentRef", "#ca": "consentedAt", "#vt": "consentVersion", "#res": "resource", "#scp": "scope", "#ttl": "ttl", "#bt": "backlinkTracked", "#dc": "disconnectedAt" },
+          ExpressionAttributeValues: { ":cr": consentRef, ":ca": consentedAt, ":nv": consentVersion, ":ov": consent.consentVersion, ":res": resource, ":scp": scope, ":ttl": consentTtl(consentedAt), ":true": true, ":lower": lower },
         } });
         ops.push({ Update: {
           TableName: consentTable,
@@ -169,6 +191,13 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
           ExpressionAttributeValues: { ":now": now, ":br": bound.consentRef, ":ba": bound.consentedAt, ":bv": bound.consentVersion } };
       ops.push({ Update: { TableName: consentTable, Key: { pk: authTxKey(transactionId) }, ...authTxUpdate } });
 
+      // (f3) 쓰기 직전 재검사: 판정 때의 시각과 별도로 시계를 다시 읽어 신선도를 본다. 통과하지 못하면 쓰지 않는다(fail-closed).
+      // 값끼리 비교라 조건식이 아니라 JS로 본다. 남는 창: 이 재검사와 DynamoDB 커밋 사이(짧은 지연).
+      if (!pinned) {
+        let at;
+        try { at = clock(); } catch { throw new Step2RejectedError(); }
+        if (!isNum(at) || !(consentedAt > at - CONSENT_FRESHNESS_SECONDS)) throw new Step2RejectedError();
+      }
       try {
         await client.send(new commands.TransactWriteCommand({ TransactItems: ops }));
       } catch (err) {
