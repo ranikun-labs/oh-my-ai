@@ -602,19 +602,35 @@ class DynamoAdapter {
    * 실패 구간: 의도 전(부작용 없음, 재시도는 처음부터), 의도 뒤(의도·커서가 남아 재요청이 이어감), 완료 쓰기 실패(재요청이 끝 확인을 다시 한다).
    */
   async revokeRefreshTokenRequest(pk) {
-    try {
-      await this.send(new this.c.UpdateCommand({
-        TableName: this.tableName, Key: { pk },
-        UpdateExpression: "SET #rr = :t", ConditionExpression: "attribute_exists(#pk)",
-        ExpressionAttributeNames: { "#pk": "pk", "#rr": "revokeRequested" }, ExpressionAttributeValues: { ":t": this.now() },
-      }));
-    } catch (err) {
-      if (err?.name === "ConditionalCheckFailedException") return; // RT가 이미 없다
-      throw err; // 의도 전 실패: 아무것도 바뀌지 않았다
-    }
-    // O472-R16-G01: 의도 뒤·삭제 전에 사슬 표식을 쓴다. 이후 이 사슬의 회전은 표식 검사로 거부된다.
+    // O472-R19: 폐기 의도와 사슬 차단 표식은 한 트랜잭션으로 함께 확정한다(둘 다 쓰이거나 둘 다 쓰이지 않는다).
+    // 표식을 따로 쓰면 의도만 남고 표식이 실패하는 구간에서 후속 RT가 회전될 수 있다(외부 검수 O472-R18-M01).
     const presented = await this.rawGet(pk);
-    if (typeof presented?.chain === "string") await this.markChainRevoked(presented.chain);
+    if (presented === undefined) return; // RT가 이미 없다
+    const chain = typeof presented.chain === "string" ? presented.chain : undefined;
+    const now = this.now();
+    const items = [{ Update: {
+      TableName: this.tableName, Key: { pk },
+      UpdateExpression: "SET #rr = :t", ConditionExpression: "attribute_exists(#pk)",
+      ExpressionAttributeNames: { "#pk": "pk", "#rr": "revokeRequested" }, ExpressionAttributeValues: { ":t": now },
+    } }];
+    if (chain !== undefined) {
+      // 같은 사슬 표식이 이미 있으면 성공으로 본다(멱등). 다른 값이 있을 수 없으므로 chain 값으로 충분하다.
+      items.push({ Put: {
+        TableName: this.tableName,
+        Item: { pk: pkFor("RevokedChain", chain), model: "RevokedChain", chain, ttl: now + REFRESH_ABSOLUTE_SECONDS + this.clockSkewSeconds },
+        ConditionExpression: "attribute_not_exists(#pk) OR #ch = :c",
+        ExpressionAttributeNames: { "#pk": "pk", "#ch": "chain" }, ExpressionAttributeValues: { ":c": chain },
+      } });
+    }
+    try {
+      await this.send(new this.c.TransactWriteCommand({ TransactItems: items }));
+    } catch (err) {
+      // 조건 실패(첫 항목)는 RT가 그 사이 사라졌다는 뜻이다. 아무것도 쓰이지 않았으므로 멱등 성공이다.
+      if (err?.name === "TransactionCanceledException" && err.CancellationReasons?.[0]?.Code === "ConditionalCheckFailed") return;
+      // 그 밖의 모든 실패(스로틀·충돌·표식 조건·주입된 장애)는 폐기 미접수다. 트랜잭션은 전부 아니면 전무이므로
+      // 부분 상태가 없다. 재시도 가능한 오류로 닫고, 같은 요청 재시도는 멱등하다.
+      throw new StorageUnavailableError(err);
+    }
     try {
       await this.send(new this.c.DeleteCommand({
         TableName: this.tableName, Key: { pk },
@@ -626,14 +642,6 @@ class DynamoAdapter {
       if (err?.name !== "ConditionalCheckFailedException") throw err;
     }
     await this.discardRacingChain(pk);
-  }
-
-  /** O472-R16-G01: 사슬 폐기 표식. TTL은 그 사슬 RT의 절대 수명 뒤로 둔다(정리용, 판정은 키 존재로 한다). */
-  async markChainRevoked(chain) {
-    await this.send(new this.c.PutCommand({
-      TableName: this.tableName,
-      Item: { pk: pkFor("RevokedChain", chain), model: "RevokedChain", chain, ttl: this.now() + REFRESH_ABSOLUTE_SECONDS + this.clockSkewSeconds },
-    }));
   }
 
   /** I4: 커서를 전진시킨다. 의도가 이미 지워졌으면 false(다른 시도가 완료했다). */

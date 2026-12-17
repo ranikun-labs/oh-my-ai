@@ -780,7 +780,8 @@ describe("O472-R14-M03 · 의도 쓰기 실패 → 경합 회전 → /revoke 재
     let raced = false;
     let rotatedAccess = null;
     ddb.client.hook = async (name, input) => {
-      if (raced || !(input?.Key?.pk === rt0Pk && name === "UpdateCommand")) return;
+      // O472-R19: 의도는 확정 트랜잭션 안에 있으므로 주입 지점을 그 트랜잭션으로 옮긴다(불변식은 그대로).
+      if (raced || !(name === "TransactWriteCommand" && input?.TransactItems?.some((i) => i.Update?.Key?.pk === rt0Pk && i.Update?.ExpressionAttributeNames?.["#rr"] === "revokeRequested"))) return;
       raced = true;
       const rot = await form(handler, "/token", { grant_type: "refresh_token", refresh_token: rt0, client_id: CLIENT_ID, resource: RESOURCE });
       assert.equal(rot.status, 200, "경합 회전은 성공한다");

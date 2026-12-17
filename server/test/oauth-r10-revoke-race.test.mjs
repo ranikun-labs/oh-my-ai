@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { createFakeDynamo, commands as fakeCommands } from "./oauth/fake-dynamo.mjs";
-import { createDynamoAdapterFactory, pkFor, runInRevocationScope, runInRotationScope } from "../oauth/dynamo-adapter.mjs";
+import { createDynamoAdapterFactory, pkFor, runInRevocationScope, runInRotationScope, StorageUnavailableError } from "../oauth/dynamo-adapter.mjs";
 
 const TOK = "r10-token-table";
 const ACC = "test-only-account";
@@ -166,15 +166,17 @@ describe("O472-R13-M02 · /revoke 정리는 의도 뒤 실패에서 이어지고
   test("R13-B 의도 쓰기 실패는 부작용이 없다: 미소비 RT는 지워지지 않고 오류로 닫힌다", async () => {
     const ddb = createFakeDynamo({ schemas: { [TOK]: Object.freeze(["pk"]) } });
     ddb.rawPut(TOK, { pk: pkFor("RefreshToken", "rt-x"), model: "RefreshToken", grantId: "g-x", accountId: ACC, clientId: CLI });
+    // O472-R19: 의도는 확정 트랜잭션 안에 있으므로 실패 주입 지점을 그 트랜잭션으로 옮긴다(불변식은 그대로).
     const failingIntent = {
       send: (cmd) => {
-        if (cmd instanceof fakeCommands.UpdateCommand && cmd.input.Key.pk === pkFor("RefreshToken", "rt-x")) return Promise.reject(new Error("intent write failed"));
+        if (cmd instanceof fakeCommands.TransactWriteCommand && cmd.input.TransactItems.some((i) => i.Update?.Key?.pk === pkFor("RefreshToken", "rt-x") && i.Update?.ExpressionAttributeNames?.["#rr"] === "revokeRequested")) return Promise.reject(new Error("intent write failed"));
         return ddb.client.send(cmd);
       },
     };
     const adapter = createDynamoAdapterFactory({ client: failingIntent, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
-    await assert.rejects(() => runInRevocationScope(() => adapter.destroy("rt-x")), /intent write failed/);
+    await assert.rejects(() => runInRevocationScope(() => adapter.destroy("rt-x")), (e) => e instanceof StorageUnavailableError);
     assert.notEqual(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-x") }), undefined, "의도 전 실패면 RT를 지우지 않는다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-x") }).revokeRequested, undefined, "확정이 실패하면 폐기 의도도 남지 않는다");
   });
 
   test("R13-C 64홉을 넘는 사슬: 첫 시도는 재시도 가능한 오류로 멈추고, 같은 요청 재시도는 멈춘 곳에서 끝까지 간다", async () => {
@@ -220,5 +222,128 @@ describe("O472-R16 · 체인 범위 폐기 (adapter)", () => {
     await assert.rejects(() => runInRevocationScope(() => adapter.destroy("old")), "후속을 알 수 없으면 성공으로 닫지 않는다");
     assert.notEqual(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "live") }), undefined, "같은 grant의 다른 RT는 지우지 않는다");
     assert.equal(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "old") }).revokeRequested !== undefined, true, "의도는 남아 재시도 대상이다");
+  });
+});
+
+// O472-R19 · 확정 트랜잭션(폐기 의도 + 사슬 표식)의 원자성과 확정 전·후 경쟁을 분리해 검증한다.
+const isMarkerWrite = (cmd) => (cmd instanceof fakeCommands.TransactWriteCommand && cmd.input.TransactItems.some((i) => i.Put?.Item?.model === "RevokedChain"))
+  || (cmd instanceof fakeCommands.PutCommand && cmd.input.Item?.model === "RevokedChain");
+
+async function rotationAttemptR19(ddb, consumeId, successorId) {
+  const factory = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: TOK, now: () => T });
+  try {
+    await runInRotationScope(async () => {
+      await factory("RefreshToken").consume(consumeId);
+      await factory("RefreshToken").upsert(successorId, { grantId: "g-r10", accountId: ACC, clientId: CLI }, 3600);
+    });
+    return "rotated";
+  } catch (err) {
+    return err.name;
+  }
+}
+
+function r19Setup(chainRows) {
+  const ddb = createFakeDynamo({ schemas: { [TOK]: Object.freeze(["pk"]) } });
+  ddb.rawPut(TOK, { pk: pkFor("Grant", "g-r10"), model: "Grant", grantId: "g-r10", accountId: ACC, clientId: CLI, consentedAt: T });
+  for (const row of chainRows) ddb.rawPut(TOK, { model: "RefreshToken", grantId: "g-r10", accountId: ACC, clientId: CLI, ...row });
+  return ddb;
+}
+const rtPk = (id) => pkFor("RefreshToken", id);
+
+describe("O472-R19 · 확정 트랜잭션과 확정 전·후 경쟁 (adapter)", () => {
+  test("R19-V1 확정 트랜잭션에 실패를 주입하면 부분 상태는 0건이고 응답은 재시도 가능 오류이며, 재시도는 완료한다", async () => {
+    const ddb = r19Setup([{ pk: rtPk("rt-new"), chain: rtPk("rt-new") }]);
+    let failing = true;
+    const client = { send: async (cmd) => {
+      if (failing && isMarkerWrite(cmd)) throw Object.assign(new Error("injected confirmation failure"), { name: "InternalServerError" });
+      return ddb.client.send(cmd);
+    } };
+    const adapter = createDynamoAdapterFactory({ client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    let err;
+    try { await runInRevocationScope(() => adapter.destroy("rt-new")); } catch (e) { err = e; }
+    assert.ok(err, "확정이 실패하면 폐기 요청은 성공으로 답하지 않는다");
+    assert.equal(err instanceof StorageUnavailableError, true, "재시도 가능한 오류로 닫는다");
+    const row = ddb.rawGet(TOK, { pk: rtPk("rt-new") });
+    assert.notEqual(row, undefined, "RT 행은 그대로 있다");
+    assert.equal(row.revokeRequested, undefined, "폐기 의도도 남지 않는다(부분 상태 0건)");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("RevokedChain", rtPk("rt-new")) }), undefined, "사슬 표식도 남지 않는다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "grant는 살아 있다");
+    failing = false;
+    await runInRevocationScope(() => adapter.destroy("rt-new"));
+    assert.equal(ddb.rawGet(TOK, { pk: rtPk("rt-new") }), undefined, "같은 요청 재시도는 완료한다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "재시도 뒤에도 grant는 살아 있다");
+  });
+
+  test("R19-V2a 확정 뒤 끝 RT 삭제 실패: 재시도 전에도 끝 RT 회전은 거부된다", async () => {
+    const ddb = r19Setup([
+      { pk: rtPk("rt-old"), chain: rtPk("rt-old"), consumed: T + 1, successor: rtPk("rt-new") },
+      { pk: rtPk("rt-new"), chain: rtPk("rt-old") },
+    ]);
+    let failing = true;
+    const client = { send: async (cmd) => {
+      if (failing && cmd instanceof fakeCommands.DeleteCommand && cmd.input.Key.pk === rtPk("rt-new")) throw Object.assign(new Error("injected delete failure"), { name: "InternalServerError" });
+      return ddb.client.send(cmd);
+    } };
+    const adapter = createDynamoAdapterFactory({ client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await assert.rejects(() => runInRevocationScope(() => adapter.destroy("rt-old")), "삭제 실패는 오류로 닫는다");
+    assert.equal(await rotationAttemptR19(ddb, "rt-new", "rt-n3"), "InvalidGrant", "확정 뒤 정리가 멈춰도 끝 RT 회전은 거부된다");
+    assert.notEqual(ddb.rawGet(TOK, { pk: rtPk("rt-new") }), undefined, "정리가 멈췄으므로 끝 RT는 아직 있다(회전 거부로만 막힌다)");
+  });
+
+  test("R19-V2b 확정 뒤 커서 전진 실패: 재시도 전에도 중간 이후 RT 회전은 거부된다", async () => {
+    const ddb = r19Setup([
+      { pk: rtPk("rt-old"), chain: rtPk("rt-old"), consumed: T + 1, successor: rtPk("rt-mid") },
+      { pk: rtPk("rt-mid"), chain: rtPk("rt-old"), consumed: T + 1, successor: rtPk("rt-new") },
+      { pk: rtPk("rt-new"), chain: rtPk("rt-old") },
+    ]);
+    let failing = true;
+    const client = { send: async (cmd) => {
+      if (failing && cmd instanceof fakeCommands.UpdateCommand && Object.values(cmd.input.ExpressionAttributeNames ?? {}).includes("revokeCursor")) throw Object.assign(new Error("injected cursor failure"), { name: "InternalServerError" });
+      return ddb.client.send(cmd);
+    } };
+    const adapter = createDynamoAdapterFactory({ client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await assert.rejects(() => runInRevocationScope(() => adapter.destroy("rt-old")), "커서 실패는 오류로 닫는다");
+    assert.equal(await rotationAttemptR19(ddb, "rt-new", "rt-n3"), "InvalidGrant", "커서가 멈춰도 사슬 끝 RT 회전은 거부된다");
+    failing = false;
+    await runInRevocationScope(() => adapter.destroy("rt-old"));
+    assert.equal(ddb.rawGet(TOK, { pk: rtPk("rt-new") }), undefined, "재시도는 끝 RT까지 지운다");
+  });
+
+  test("R19-V3a (d-pre) 확정 전 경쟁: 표식이 생기기 전 경쟁 회전이 만든 후속 RT도 폐기 정리가 지운다", async () => {
+    const ddb = r19Setup([
+      { pk: rtPk("rt-old"), chain: rtPk("rt-old"), consumed: T + 1, successor: rtPk("rt-new") },
+      { pk: rtPk("rt-new"), chain: rtPk("rt-old") },
+    ]);
+    let raced = false;
+    const client = { send: async (cmd) => {
+      if (!raced && isMarkerWrite(cmd)) {
+        raced = true;
+        assert.equal(await rotationAttemptR19(ddb, "rt-new", "rt-n2"), "rotated", "전제: 확정 전 경쟁 회전은 성공한다(표식 없음)");
+      }
+      return ddb.client.send(cmd);
+    } };
+    const adapter = createDynamoAdapterFactory({ client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await runInRevocationScope(() => adapter.destroy("rt-old"));
+    assert.equal(raced, true, "경쟁 회전이 확정 직전에 실제로 일어났다");
+    assert.equal(ddb.rawGet(TOK, { pk: rtPk("rt-n2") }), undefined, "확정 전 경쟁으로 생긴 후속 RT(rt-n2)도 폐기된다");
+    assert.notEqual(ddb.rawGet(TOK, { pk: rtPk("rt-new") }), undefined, "회전으로 소비된 rt-new 기록은 남는다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "grant는 살아 있다");
+  });
+
+  test("R19-V3b R13-A-pre 확정 전 경쟁: 현재 RT의 삭제 직전이 아니라 확정 직전에 회전이 끼어도 후속 RT를 지운다", async () => {
+    const ddb = r19Setup([{ pk: rtPk("rt-new"), chain: rtPk("rt-new") }]);
+    let raced = false;
+    const client = { send: async (cmd) => {
+      if (!raced && isMarkerWrite(cmd)) {
+        raced = true;
+        assert.equal(await rotationAttemptR19(ddb, "rt-new", "rt-newer"), "rotated", "전제: 확정 전 경쟁 회전은 성공한다");
+      }
+      return ddb.client.send(cmd);
+    } };
+    const adapter = createDynamoAdapterFactory({ client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await runInRevocationScope(() => adapter.destroy("rt-new"));
+    assert.equal(raced, true, "경쟁 회전이 확정 직전에 실제로 일어났다");
+    assert.equal(ddb.rawGet(TOK, { pk: rtPk("rt-newer") }), undefined, "확정 전 경쟁으로 생긴 후속 RT(rt-newer)를 지운다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "grant는 살아 있다");
   });
 });
