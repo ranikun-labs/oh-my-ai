@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 // FX-AGM: deterministic synthetic fixtures. NOT real runtime/subagent E2E.
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { validateAgentManifest, preflightDispatch, verifyDispatchEvidence, compareEffective } from "./lib/agent-manifest-guard.mjs";
 
 const BASE = "a".repeat(40);
@@ -117,11 +120,22 @@ const researchPolicy = (extraRoles = {}, overrides = {}) => ({
   cost_limits: {}, substitutions: [], evaluation_ref: "eval-ref-rpl-482", ...overrides,
 });
 const researchRuntime = () => ({ [RP]: { models: ["example-opus", "example-sonnet"], efforts: ["low", "medium", "high"], modes: ["standard"] } });
+// Research authority contract (RPL-482): scope "read-only", Owner Jira key ref, repo + read_paths target,
+// agent_definition whose .claude/agents tools are read-only. Caller may override fields per case.
 const researchManifest = (model, reasoning, role = "research") => ({
   agent_id: role + "-482", role, task: "Read-only fixture research", permissions: "read-only",
   requested: { model, reasoning, fast: false }, runtime: { id: RP },
-  authorization: { status: "approved", scope: "read-only research fixture", evidence_ref: "owner-scope-482" },
+  authorization: { status: "approved", scope: "read-only", evidence_ref: "RPL-482" },
+  target: { repo: "example/example-repository", read_paths: ["docs/", "README.md"] },
+  agent_definition: "research-collector",
 });
+// Synthetic agent-definition directory (temp, removed at exit): one read-only, one with a write tool.
+const AGENT_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "fx-agm-482-"));
+const agentDef = (name, tools) => fs.writeFileSync(path.join(AGENT_DIR, name + ".md"),
+  "---\nname: " + name + "\ndescription: fixture\nmodel: haiku\neffort: low\ntools: " + tools + "\ndisallowedTools: Agent\n---\nbody\n");
+agentDef("research-readonly", "Read, Grep, Glob, WebSearch, WebFetch");
+agentDef("research-writer", "Read, Grep, Glob, Edit, Write");
+const withAgentDir = { agentDefinitionsDir: AGENT_DIR };
 function policyCase(id, manifest, options, expectedStatus, expectedCode) {
   const actual = preflightDispatch(manifest, capability(), options);
   assert.equal(actual.status, expectedStatus, id + ": " + JSON.stringify(actual));
@@ -129,16 +143,31 @@ function policyCase(id, manifest, options, expectedStatus, expectedCode) {
   console.log("PASS " + id + ": " + actual.status + "/" + actual.code);
   count++;
 }
-const withRuntime = policy => ({ modelPolicy: policy, runtimeModelCapabilities: researchRuntime() });
-// M-01: no approved Role Target/Authority contract exists, so research stays BLOCKED even when the model policy passes.
-policyCase("FX-AGM-070-research-policy-pass-still-blocked", researchManifest("example-opus", "low"), withRuntime(researchPolicy()), "BLOCKED", "CAPABILITY_BLOCKED");
+const withRuntime = (policy, extra = {}) => ({ modelPolicy: policy, runtimeModelCapabilities: researchRuntime(), ...extra });
+const withResearch = (manifest, changes) => ({ ...manifest, ...changes });
+// 070: the only research READY case. All conditions hold: read-only scope, RPL-<n> ref, repo + read_paths target,
+// read-only definition (real .claude/agents/research-collector.md), model policy pass. Still requires capability evidence.
+policyCase("FX-AGM-070-research-all-conditions-allowed", researchManifest("example-opus", "low"), withRuntime(researchPolicy()), "READY", "READY_TO_DISPATCH");
+// 071-074: model-policy denials and coordinator stay blocked (code = model-policy verdict or CAPABILITY_BLOCKED).
 policyCase("FX-AGM-071-research-no-policy-blocked", researchManifest("example-opus", "low"), { runtimeModelCapabilities: researchRuntime() }, "BLOCKED", "CAPABILITY_BLOCKED");
-policyCase("FX-AGM-072-research-no-roles-research-blocked", researchManifest("example-opus", "low"), withRuntime(researchPolicy({}, { roles: { writer: { allowed: [rtuple("example-opus", "low")], default: [] } } })), "BLOCKED", "CAPABILITY_BLOCKED");
-policyCase("FX-AGM-073-research-sonnet-high-blocked", researchManifest("example-sonnet", "high"), withRuntime(researchPolicy({ research: { allowed: [rtuple("example-opus", "low")], default: [] } })), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-072-research-no-roles-research-blocked", researchManifest("example-opus", "low"), withRuntime(researchPolicy({}, { roles: { writer: { allowed: [rtuple("example-opus", "low")], default: [] } } })), "BLOCKED", "ROLE_NOT_ALLOWED");
+policyCase("FX-AGM-073-research-sonnet-high-blocked", researchManifest("example-sonnet", "high"), withRuntime(researchPolicy({ research: { allowed: [rtuple("example-opus", "low")], default: [] } })), "BLOCKED", "ROLE_NOT_ALLOWED");
+policyCase("FX-AGM-074-coordinator-still-blocked", researchManifest("example-opus", "low", "coordinator"), withRuntime(researchPolicy({ coordinator: { allowed: [rtuple("example-opus", "low")], default: [] } })), "BLOCKED", "CAPABILITY_BLOCKED");
+// 076-078: write permission, target without read_paths, empty target.
 policyCase("FX-AGM-076-research-scoped-write-blocked", { ...researchManifest("example-opus", "low"), permissions: "scoped-write" }, withRuntime(researchPolicy()), "BLOCKED", "CAPABILITY_BLOCKED");
 policyCase("FX-AGM-077-research-arbitrary-target-blocked", { ...researchManifest("example-opus", "low"), target: { repo: "example/example-repository", branch: "feature/example", primary_jira: "EXAMPLE-123" } }, withRuntime(researchPolicy()), "BLOCKED", "CAPABILITY_BLOCKED");
 policyCase("FX-AGM-078-research-empty-target-blocked", { ...researchManifest("example-opus", "low"), target: {} }, withRuntime(researchPolicy()), "BLOCKED", "CAPABILITY_BLOCKED");
-policyCase("FX-AGM-074-coordinator-still-blocked", researchManifest("example-opus", "low", "coordinator"), withRuntime(researchPolicy({ coordinator: { allowed: [rtuple("example-opus", "low")], default: [] } })), "BLOCKED", "CAPABILITY_BLOCKED");
+// 079-087 (RPL-482 authority conditions, one miss each). Definitions come from a temp dir unless noted.
+policyCase("FX-AGM-079-research-scope-not-read-only-blocked", withResearch(researchManifest("example-opus", "low"), { authorization: { status: "approved", scope: "approved bounded change", evidence_ref: "RPL-482" } }), withRuntime(researchPolicy(), withAgentDir), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-080-research-ref-not-jira-blocked", withResearch(researchManifest("example-opus", "low"), { authorization: { status: "approved", scope: "read-only", evidence_ref: "owner-scope-482" } }), withRuntime(researchPolicy(), withAgentDir), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-081-research-ref-malformed-key-blocked", withResearch(researchManifest("example-opus", "low"), { authorization: { status: "approved", scope: "read-only", evidence_ref: "rpl-482" } }), withRuntime(researchPolicy(), withAgentDir), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-082-research-write-tool-definition-blocked", withResearch(researchManifest("example-opus", "low"), { agent_definition: "research-writer" }), withRuntime(researchPolicy(), withAgentDir), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-083-research-definition-missing-blocked", withResearch(researchManifest("example-opus", "low"), { agent_definition: "research-missing" }), withRuntime(researchPolicy(), withAgentDir), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-084-research-path-traversal-blocked", withResearch(researchManifest("example-opus", "low"), { target: { repo: "example/example-repository", read_paths: ["docs/../../secret"] } }), withRuntime(researchPolicy(), withAgentDir), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-085-research-repo-format-blocked", withResearch(researchManifest("example-opus", "low"), { target: { repo: "example", read_paths: ["docs/"] } }), withRuntime(researchPolicy(), withAgentDir), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-086-research-definition-field-missing-blocked", (() => { const m = researchManifest("example-opus", "low"); delete m.agent_definition; return m; })(), withRuntime(researchPolicy(), withAgentDir), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-087-research-injected-readonly-definition-allowed", withResearch(researchManifest("example-opus", "low"), { agent_definition: "research-readonly" }), withRuntime(researchPolicy(), withAgentDir), "READY", "READY_TO_DISPATCH");
+fs.rmSync(AGENT_DIR, { recursive: true, force: true });
 {
   const requested = { model: "example-opus", effort: "low", mode: "standard" };
   const mismatch = compareEffective({ requested, effective: { model: "example-opus", effort: "high", mode: "standard" } });
