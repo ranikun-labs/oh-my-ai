@@ -756,3 +756,43 @@ describe("라운드 12 · oidc-provider 재사용 실행 확인: 같은 grantId 
     assert.equal(again, grantId, "같은 grantId로 재저장된다(details.grantId 재사용 경로)");
   });
 });
+
+// O472-R14-M03 · 의도 쓰기가 실패한 /revoke 뒤 경합 회전이 후속 RT를 만들면, 재요청은 거짓 성공(200 no-op)을 내지 않고 후속 RT를 지운다.
+describe("O472-R14-M03 · 의도 쓰기 실패 → 경합 회전 → /revoke 재요청: 후속 RT가 살아 있는데 성공을 내지 않는다", () => {
+  test("HTTP /revoke: 첫 요청의 의도 쓰기가 실패하고 그 사이 회전이 후속 RT를 만들면, 재요청이 후속 RT를 지우고 200을 낸다", async () => {
+    const ddb = newDynamo();
+    await seed(ddb);
+    const { handler, service, consentStore } = await assembleOAuthLambda(fullEnv, {
+      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW,
+    });
+    await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-r14-m03" });
+    const { code, verifier } = await mintCode(service, consentStore);
+    const issued = await form(handler, "/token", { grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: CLAUDE_CALLBACK_URI, client_id: CLIENT_ID, resource: RESOURCE });
+    const rt0 = issued.body.refresh_token;
+    const rt0Pk = ddb.dump().find((r) => r.table === TABLE && String(r.item.pk).startsWith("RefreshToken#") && r.item.consumed === undefined)?.item.pk;
+    assert.ok(rt0Pk, "발급된 미소비 RT가 있다");
+    // 첫 /revoke: 의도 쓰기 직전에 회전이 rt0를 소비해 후속 RT를 만들고, 의도 쓰기는 실패한다.
+    let raced = false;
+    let rotatedAccess = null;
+    ddb.client.hook = async (name, input) => {
+      if (raced || !(input?.Key?.pk === rt0Pk && name === "UpdateCommand")) return;
+      raced = true;
+      const rot = await form(handler, "/token", { grant_type: "refresh_token", refresh_token: rt0, client_id: CLIENT_ID, resource: RESOURCE });
+      assert.equal(rot.status, 200, "경합 회전은 성공한다");
+      rotatedAccess = rot.body.access_token;
+      throw new Error("intent write failed");
+    };
+    const first = await form(handler, "/revoke", { token: rt0, token_type_hint: "refresh_token", client_id: CLIENT_ID });
+    ddb.client.hook = null;
+    assert.equal(raced, true, "의도 쓰기 직전에 경합 회전이 실제로 끼어들었다");
+    assert.notEqual(first.status, 200, "의도 쓰기가 실패한 첫 /revoke는 성공으로 답하지 않는다");
+    const liveRows = () => ddb.dump().filter((r) => r.table === TABLE && String(r.item.pk).startsWith("RefreshToken#") && r.item.consumed === undefined);
+    assert.equal(liveRows().length, 1, "경합으로 후속 RT가 하나 살아 있다");
+    // 같은 /revoke 재요청(클라이언트가 가진 소비된 RT).
+    const retry = await form(handler, "/revoke", { token: rt0, token_type_hint: "refresh_token", client_id: CLIENT_ID });
+    assert.equal(retry.status, 200);
+    assert.equal(liveRows().length, 0, "재요청은 후속 RT를 지워 거짓 성공을 내지 않는다");
+    assert.equal(ddb.dump().find((r) => r.table === TABLE && String(r.item.pk).startsWith("Grant#"))?.item.revoked, undefined, "정상 /revoke는 grant를 폐기하지 않는다(R10-m01)");
+    assert.ok(rotatedAccess, "경합 회전이 AT를 발급했다");
+  });
+});

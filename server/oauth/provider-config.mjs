@@ -214,12 +214,10 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
         // clientId 검사는 라이브러리 기본과 같다. 이 클라이언트는 인증 방식 none이므로 불일치는 거부다.
         allowedPolicy: async (ctx, client, token) => {
           if (token.clientId !== client.clientId) return false;
-          // O472-R11-M02: 폐기 요청이 정리를 시작한 소비 RT는 재요청을 받아 후속 RT 정리를 끝까지 한다.
-          // oidc 토큰 객체는 알 수 없는 속성을 옮기지 않으므로 표식은 저장소에서 직접 읽는다(jti = 저장 id).
-          if (token.kind === "RefreshToken" && token.consumed) {
-            const stored = await adapter("RefreshToken").find(token.jti);
-            if (stored?.revokeRequested !== true) return false;
-          }
+          // O472-R14-M03: 소비된 RT의 /revoke도 항상 정리 경로로 보낸다(의도를 먼저 쓰고 후속 사슬을 따라간다).
+          // 표식이 없어도 no-op으로 답하지 않는다. 첫 요청의 의도 쓰기가 실패한 뒤 경합 회전이 후속 RT를 만들었어도
+          // 재요청이 그 후속 RT를 지운다(거짓 성공 금지). 정리할 후속이 없으면 정리는 바로 끝난다.
+          // 주의: 같은 소비 RT의 정상 /revoke도 살아 있는 후속 RT를 지운다(제시 토큰 1개 정책에서의 의도적 이동, 보고 참조).
           return true;
         },
       },
