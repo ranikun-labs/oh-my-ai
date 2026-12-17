@@ -50,7 +50,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | E19 | 서명 키 (Parameter Store) | `server/oauth/keys.mjs:21-28`, `:52` (`getParameter` 호출), `server/oauth/handler.mjs:25` | 조립 후 (SSM 기본 구현 연결됨) | `getParameter`는 주입이며, 운영 기본값은 `lambda-handler.mjs`의 `defaultLoadGetParameter`(`@aws-sdk/client-ssm`)다. SSM 읽기 권한은 IAM 적용 때 §3-F에 추가해야 한다 |
 | E20 | 함수 자체 로그 | AWS Lambda 기본 실행 로그 (코드에 명시 호출 없음) | 예 | 로그 그룹 `/aws/lambda/<이름>`에 `CreateLogStream`·`PutLogEvents` 필요 |
 | E21 | 저장소 테이블 이름 (`oauth-state`) | `server/deploy/README.md:153` (`oauth-state`의 sparse GSI `revoke-retry-index`) | — | 테이블 이름 자체는 환경변수로 받는다 |
-| E22 | 로그인 1회용 세션 표식 (`LoginOnce#`) 쓰기·소비 | `server/oauth/login-once.mjs` (`arm`: PutItem, `consume`: 조건부 DeleteItem), 호출 `identity-bridge.mjs`(로그인 콜백, step2 성공 뒤), `provider-config.mjs`(`/authorize` 로그인 신선도 검사) | 예 | 키 `LoginOnce#<bindSecret 해시>`. 속성 `accountId`·`clientId`·`expiresAt`·`ttl`(TTL 속성, 논리 만료 뒤 60초). **이 키의 `PutItem`과 `DeleteItem`이 없으면 표식 소비가 항상 실패해 `/authorize`가 매번 로그인으로 가는 반복 루프가 된다.** |
+| E22 | (폐기, DEC-168) 로그인 1회용 세션 표식 (`LoginOnce#`) | 런타임 호출 없음. `server/oauth/login-once.mjs`는 시험과 함께 남긴 폐기 모듈이다 | 아니오 | 새 `/authorize`는 Identity 재로그인을 거치므로 표식을 쓰지 않는다. `LoginOnce#`의 `PutItem`·`DeleteItem` 권한은 필요 없다(최소 권한). 로그인 2단계의 연속 인가 트랜잭션(`AuthTx#`, `UpdateItem`)이 그 자리를 대신한다. |
 
 ### 계약 문서 검색 결과 (#100 계약)
 
@@ -91,7 +91,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | `LoginInteraction#` | 토큰 | Get, Put, Update | 예(로그인 step2 트랜잭션의 Update) | `login-start.mjs:100`(Put), `:85`(Get), `handoff-step2.mjs:177`(Update, `:204` TransactWrite), `assemble.mjs`의 `loginLoadInteraction`(Get)·`loginStep2`(`interactionKey`) |
 | `DisconnectInteraction#` | 토큰 | Put, Get, Delete | 아니오 | `disconnect-flow.mjs:62`(Put), `:115`(Get), `:145`(Delete) |
 | `DisconnectOp#` | 토큰 | Put(조건부), Get, Update | 아니오 | `disconnect.mjs:131`(Put), `:142`(Get), `:153`(Update). `dynamo-adapter.mjs:183`은 접두사 상수(폐기 표식의 `disconnectKey` 검사) |
-| `LoginOnce#` | 토큰 | Put, Delete(조건부) | 아니오 | `login-once.mjs:24`(Put), `:36`(Delete). E22 |
+| `LoginOnce#` | (폐기, DEC-168) | 없음 | 아니오 | 런타임 미사용. 권한을 주지 않는다. E22 |
 | `Consent#` | 동의 | Get, Update, ConditionCheck | 예 | `consent-store.mjs:197`·`:374`(Get), `:60-70`·`:604-608`·`:667-670`(TransactWrite), `:705`(ConditionCheck). 토큰 테이블 코드 발급 트랜잭션에서 `issueGuard`가 ConditionCheck(`assemble.mjs` `issueGuard`). `backlink-proof.mjs:32`·`:113`(Get) |
 | `AuthTx#` | 동의 | Get, Update, ConditionCheck | 예 | `consent-store.mjs:547`(`markAuthorizationStart` Update), `:636`(`closeAuthorizationTransaction` Update), `:604-608`·`:667-670`(TransactWrite), `:148`(백링크 ConditionCheck), `handoff-step2.mjs:194`(Update) |
 | `ClientEpoch#` | 동의 | Get, Update, ConditionCheck | 예 | `consent-store.mjs:44`(Get), `:60-70`(TransactWrite Update), `:606`(ConditionCheck), `assemble.mjs` `issueGuard`(토큰 테이블 트랜잭션의 ConditionCheck) |
@@ -119,7 +119,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
       "dynamodb:LeadingKeys": [
         "AccessToken#*", "RefreshToken#*", "AuthorizationCode#*",
         "Grant#*", "RevokeRetry#*", "RevokedChain#*", "Session#*", "Interaction#*",
-        "LoginInteraction#*", "DisconnectInteraction#*", "DisconnectOp#*", "LoginOnce#*",
+        "LoginInteraction#*", "DisconnectInteraction#*", "DisconnectOp#*",
         "Consent#*", "AuthTx#*", "ClientEpoch#*"
       ]
     }
@@ -134,8 +134,8 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 **`DeleteItem` 좁히기 안내는 보류한다.** 이전 문구("드레인을 연결하지 않으면 `DeleteItem`을 `AccessToken#*`, `RefreshToken#*`, `AuthorizationCode#*`(와 `LoginOnce#*`)로 좁힐 수 있다")는 철회한다. 이유:
 - oidc-provider가 `Interaction#`·`Session#`를 어댑터 `destroy`로 지운다. 확인한 호출: `resume.js:73`(`interactionSession.destroy()`), `end_session.js:169`(`session.destroy()`). 어댑터 `destroy`는 `Grant#`가 아니면 `DeleteCommand`를 보낸다(`dynamo-adapter.mjs:650`).
-- `DisconnectInteraction#`(`disconnect-flow.mjs:145`)와 `LoginOnce#`(`login-once.mjs:36`)도 `DeleteItem`을 쓴다. 빠지면 해제 interaction 정리 실패, 로그인 반복 루프가 된다.
-- 지금까지 코드로 확인한 `DeleteItem` 필요 접두사는 `AccessToken#`, `RefreshToken#`, `AuthorizationCode#`, `RevokeRetry#`(드레인), `Session#`, `Interaction#`, `DisconnectInteraction#`, `LoginOnce#`이다. oidc-provider의 `destroy` 호출을 모두 확인하지 못했으므로 이 목록이 전부라고 보지 않는다. 좁히는 것은 호출을 모두 확인한 뒤 Owner가 정한다. 지금은 좁히지 않는다.
+- `DisconnectInteraction#`(`disconnect-flow.mjs:145`)도 `DeleteItem`을 쓴다. 빠지면 해제 interaction 정리가 실패한다. (`LoginOnce#`는 DEC-168 폐기로 목록에서 뺐다.)
+- 지금까지 코드로 확인한 `DeleteItem` 필요 접두사는 `AccessToken#`, `RefreshToken#`, `AuthorizationCode#`, `RevokeRetry#`(드레인), `Session#`, `Interaction#`, `DisconnectInteraction#`이다. oidc-provider의 `destroy` 호출을 모두 확인하지 못했으므로 이 목록이 전부라고 보지 않는다. 좁히는 것은 호출을 모두 확인한 뒤 Owner가 정한다. 지금은 좁히지 않는다.
 
 #### A-2. 동의 테이블 공용·분리 (이 문서에서 정하지 않는다)
 
@@ -144,7 +144,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | 경우 | 토큰 테이블에 필요한 접두사 | 동의 테이블에 필요한 접두사 | 추가로 필요한 것 |
 |---|---|---|---|
 | 공용(같은 테이블, 현재 기본 `dev-platform-oauth-state`) | A-1 표의 모든 접두사 | (같은 테이블) | 정책 하나. GSI(`grantId-index`·`uid-index`·`userCode-index`·`revoke-retry-index`)도 이 테이블 것이다 |
-| 분리(다른 테이블) | `AccessToken#`, `RefreshToken#`, `AuthorizationCode#`, `Grant#`, `RevokeRetry#`, `RevokedChain#`, `Session#`, `Interaction#`, `LoginInteraction#`, `DisconnectInteraction#`, `DisconnectOp#`, `LoginOnce#` | `Consent#`, `AuthTx#`, `ClientEpoch#` (`GetItem`, `UpdateItem`, `ConditionCheckItem`, `TransactWriteItems`) | 토큰 테이블 트랜잭션이 동의 테이블 항목을 `ConditionCheck`하므로(`issueGuard`), 토큰 테이블을 쓰는 이 Lambda 역할에 **동의 테이블의 `ConditionCheckItem`도** 필요하다. 로그인 step2도 두 테이블에 쓴다. 코드는 동의 테이블에 `Put`·`Delete`를 보내지 않는다(`consent-store.mjs`, `handoff-step2.mjs`, `backlink-proof.mjs`의 명령 종류 검색으로 확인) |
+| 분리(다른 테이블) | `AccessToken#`, `RefreshToken#`, `AuthorizationCode#`, `Grant#`, `RevokeRetry#`, `RevokedChain#`, `Session#`, `Interaction#`, `LoginInteraction#`, `DisconnectInteraction#`, `DisconnectOp#` | `Consent#`, `AuthTx#`, `ClientEpoch#` (`GetItem`, `UpdateItem`, `ConditionCheckItem`, `TransactWriteItems`) | 토큰 테이블 트랜잭션이 동의 테이블 항목을 `ConditionCheck`하므로(`issueGuard`), 토큰 테이블을 쓰는 이 Lambda 역할에 **동의 테이블의 `ConditionCheckItem`도** 필요하다. 로그인 step2도 두 테이블에 쓴다. 코드는 동의 테이블에 `Put`·`Delete`를 보내지 않는다(`consent-store.mjs`, `handoff-step2.mjs`, `backlink-proof.mjs`의 명령 종류 검색으로 확인) |
 
 - 분리 때의 실제 동작은 이 저장소의 시험이나 배포로 확인하지 않았다. 코드가 두 테이블 이름을 따로 받는다는 점(`grantTable`/`consentTable`, `stateTable`/`consentTable` 인자)만 확인했다 (**UNKNOWN**: 분리 시험 NOT_RUN).
 - `createBacklinkProof`(`backlink-proof.mjs:69`)는 토큰 테이블 `Scan`(`:86`)과 동의 테이블 `GetItem`을 쓴다. 이 HEAD에서 운영 코드의 호출처는 없다(활성화 전 점검 도구, `assemble.mjs:292` 주석). 이 점검을 돌리는 주체의 권한은 Lambda 실행 역할이 아니며, 이 문서는 그 정책을 정하지 않는다.
