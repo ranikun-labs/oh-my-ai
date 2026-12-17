@@ -988,7 +988,13 @@ describe("R7 MAJOR-01 · 에폭과 동의 변경은 한 덩어리로 바뀌고, 
     ddb.client.hook = async (name, input) => {
       if (startedInGap || !isConsentGenerationWrite(name, input)) return;
       startedInGap = true; // 동의 기록 쓰기 직전(수정 전: 에폭은 이미 올랐고 동의는 아직 옛 값)에 인가가 시작된다
-      await consentStore.markAuthorizationStart({ transactionId: "r7-tx-a-0001", clientId: CLIENT_ID, startedAt: now(), expiresIn: HOUR });
+      // 쓰기의 변경 표식(ms)은 쓰기 구성 시점에 이미 정해졌다. 같은 ms 경계에 기대지 않도록 시작 시계를 1초 앞으로 둬 '쓰기 전 시작'을 결정적으로 만든다(플레이크 수정, 단언 불변).
+      MS_SHIFT = -1000;
+      try {
+        await consentStore.markAuthorizationStart({ transactionId: "r7-tx-a-0001", clientId: CLIENT_ID, startedAt: now(), expiresIn: HOUR });
+      } finally {
+        MS_SHIFT = 0;
+      }
     };
     const written = await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now() - 1, consentRef: "ref-r7a-new" });
     ddb.client.hook = null;
