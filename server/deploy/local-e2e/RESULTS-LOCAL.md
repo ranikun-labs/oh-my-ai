@@ -631,3 +631,9 @@ FAIL 1건
 - bypass 모드(이번에도 lambda 모드만 실행).
 - 동시 로그인 실패 시 503 경합이 의도된 응답인지(2회차에서 1건 관측, 3회차 0건).
 - 계약 L1364 b·c 해석(변경 2).
+
+### 13차 재실행 (검수 MINOR 2건 수정 후, 이전 수치는 위에 그대로 둔다)
+- 실행 커밋: `c9c245f475588baaea796d83172f6258a80f8e5b`(작업 트리 깨끗함, RUN-LOG 머리말에 실제 SHA와 작업 트리 상태가 찍힘). 조합 lock.env는 그대로(인증 API 6fec103, OAuth 7db9d3b, FE ffa8889), lambda 모드. 커밋된 `RUN-LOG.md`는 이 재실행 로그다.
+- browser-full-e2e 1회: PASS 56, FAIL 0, BLOCKED 0, UNKNOWN 0, INFO 13, NOT_RUN 2(B-ACCT-SWITCH-NO, B-RATE. 사유는 위와 같다). auth-e2e·lock-e2e는 이 수정과 무관해 다시 돌리지 않았다(NOT_RUN, 위 수치 유효).
+- B-OWNER E-1 판정 수정: 옛 = 에폭·consentVersion이 둘 다 바뀌어야 "세대 전환"(consentVersion만 바뀌면 "미전환"으로 보아 교환 200을 PASS로 셀 수 있음). 새 = 둘 다 같을 때만 같은 세대. 같은 세대면 200 + E 계정 PASS(400이면 FAIL). 하나라도 바뀌면 400 invalid_grant + 미소비 PASS, 200 FAIL, 그 밖은 UNKNOWN. 관측: 두 값 모두 동일, 교환 200, E 계정 일치 → PASS.
+- 계약 근거: §10.2.c-4 "모든 인가 시작은 정확히 한 동의 세대에 속한다"(88c8e3e 기준 L1737). 이 해석은 발효 묶음 A19·A20(hfd #120) 발효 대기다(앞 절의 "계약 판단 대기"를 이 문구로 대체한다).
