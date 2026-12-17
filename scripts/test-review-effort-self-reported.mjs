@@ -8,12 +8,15 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseCliArgs } from "./review-receipt.mjs";
-import { checkReceipt, effortFields, loadReviewPolicy, receiptShapeProblem, RECEIPT_REASON, DEFAULT_POLICY_PATH } from "./lib/review-receipt.mjs";
+import { checkReceipt, effortFields, loadBranchPolicy, loadReviewPolicy, receiptShapeProblem, RECEIPT_REASON, DEFAULT_POLICY_PATH } from "./lib/review-receipt.mjs";
 
 const REPO = "ranikun-labs/oh-my-ai";
 const PR = 7;
 const SHA = "a".repeat(40);
 const policy = loadReviewPolicy(DEFAULT_POLICY_PATH);
+// 등급별 ADVISORY/STRICT 는 저장소 정책 파일(evidence_mode)을 그대로 쓴다(standard=ADVISORY, gate·high=STRICT).
+const branchPolicy = loadBranchPolicy(DEFAULT_POLICY_PATH, { trust: "file" });
+const opts = { branchPolicy };
 const expect = { repo: REPO, pr: PR, sha: SHA };
 const tmp = mkdtempSync(join(tmpdir(), "rpl544-effort-"));
 let n = 0;
@@ -36,11 +39,11 @@ const claudeReceipt = (grade, effortEvidence, extra = {}) => ({
   reviewer_id: "reviewer-a", writer_id: "writer-b", recorded_at: new Date().toISOString(), ...extra,
 });
 for (const grade of ["gate", "high"]) {
-  const r = checkReceipt(claudeReceipt(grade, "self_reported"), expect, policy, null, null);
+  const r = checkReceipt(claudeReceipt(grade, "self_reported"), expect, policy, null, null, opts);
   assert.equal(r.ok, false, `${grade}: self_reported 는 관측 강도로 인정하지 않아 거부해야 한다`);
   assert.equal(r.reason, RECEIPT_REASON.evidence, `${grade}: 거부 사유는 EVIDENCE_INSUFFICIENT 여야 한다`);
 }
-const standardSelf = checkReceipt(claudeReceipt("standard", "self_reported"), expect, policy, null, null);
+const standardSelf = checkReceipt(claudeReceipt("standard", "self_reported"), expect, policy, null, null, opts);
 assert.equal(standardSelf.ok, true, "standard(ADVISORY) 의 self_reported 는 기존 동작과 같이 통과해야 한다(대조군)");
 n++; console.log("ok - RPL-544 (b): gate·high 의 self_reported 는 EVIDENCE_INSUFFICIENT 로 거부, standard(ADVISORY)는 기존 동작 유지");
 
@@ -64,7 +67,7 @@ n++; console.log("ok - RPL-544 (c): Codex 실행 결과 바인딩이 맞으면 r
 const legacy = claudeReceipt("gate", "runtime_observed");
 assert.equal(receiptShapeProblem(legacy), null, "기존 형식 레코드는 형식 오류 없이 읽혀야 한다");
 assert.equal(effortFields(legacy).effective, "UNKNOWN", "기존 claude runtime_observed(바인딩 없음)는 gate 에서 관측 강도로 인정하지 않아야 한다");
-const legacyGate = checkReceipt(legacy, expect, policy, null, null);
+const legacyGate = checkReceipt(legacy, expect, policy, null, null, opts);
 assert.equal(legacyGate.ok, false, "기존 claude runtime_observed(바인딩 없음) gate 영수증은 거부되어야 한다");
 assert.equal(legacyGate.reason, RECEIPT_REASON.evidence);
 n++; console.log("ok - RPL-544 (d): 기존 claude runtime_observed(바인딩 없음) 레코드는 self_reported 로 해석되어 STRICT 에서 거부된다");
