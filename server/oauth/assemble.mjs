@@ -137,6 +137,14 @@ export function loginDepsFromEnv(env, { client, commands, now = () => Math.floor
   const handoffTable = nonEmpty(env ?? {}, OAUTH_OPTIONAL_ENV_NAMES.handoffTable);
   if (!client || !commands || tokenTable === null || consentTable === null || statusTable === null || handoffTable === null) return {};
   const readStore = createDynamoReadStore({ client, commands, tableName: tokenTable, accountStatusTable: statusTable });
+  // S6(계약 §10.2.a S6): 재동의 Step2도 해제 마커가 있으면 Family 폐기 확정을 확인한 뒤에만 쓴다(assembleOAuthLambda와 같은 확인기).
+  const familyComplete = createFamilyCompletion({
+    enumerate: createBacklinkEnumerator({ client, commands, grantTable: tokenTable, consentTable }),
+    confirmRevoked: async (grantId) => {
+      const out = await client.send(new commands.GetCommand({ TableName: tokenTable, Key: { pk: pkFor("Grant", grantId) }, ConsistentRead: true }));
+      return !out?.Item || out.Item.revoked === true;
+    },
+  });
   return {
     loginBridge: createLoginBridgeConsumer({ client, commands, tableName: handoffTable, now, accountStatusOf: (id) => readStore.getAccountStatus(id) }),
     loginCallbackPath: LOGIN_CALLBACK_PATH,
@@ -148,7 +156,7 @@ export function loginDepsFromEnv(env, { client, commands, now = () => Math.floor
         throw new StorageUnavailableError(err);
       }
     },
-    loginStep2: createHandoffStep2({ client, commands, stateTable: tokenTable, consentTable, interactionKey: (uid) => `${LOGIN_INTERACTION_PREFIX}${uid}` }),
+    loginStep2: createHandoffStep2({ client, commands, stateTable: tokenTable, consentTable, interactionKey: (uid) => `${LOGIN_INTERACTION_PREFIX}${uid}`, familyComplete, clock: now }),
   };
 }
 
