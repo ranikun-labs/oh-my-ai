@@ -227,3 +227,32 @@ for (const [name, text, needle] of rpl290Requirements) {
   assert.ok(text.includes(needle), `RPL-290 missing: ${name}: ${needle}`);
 }
 console.log("passed: RPL-290 low-risk merge exception wording (" + rpl290Requirements.length + " assertions)");
+
+// RPL-366 review request: the prompt must carry the Writer id and Reviewer id,
+// must tell the reviewer to record the verdict, and must not forbid that record.
+const agentReviewSkill = fs.readFileSync(new URL("../skills/agent-review/SKILL.md", import.meta.url), "utf8");
+const reviewTemplate = fs.readFileSync(new URL("../skills/agent-review/references/review-prompt-template.md", import.meta.url), "utf8");
+const rpl366Requirements = [
+  ["template reviewer id placeholder", reviewTemplate, "{REVIEWER_ID}"],
+  ["template writer id placeholder", reviewTemplate, "{WRITER_ID}"],
+  ["template record contract", reviewTemplate, "검수 결과를 계약대로 record 한다"],
+  ["template read-only is not a receipt ban", reviewTemplate, "검수 증거(영수증) 기록까지 금지하지 않는다"],
+  ["template record uses the supplied ids", reviewTemplate, "`--writer-id`에는 위 Writer id를 그대로 쓴다"],
+  ["dev-main-flow points to agent-review template", flow, "skills/agent-review/references/review-prompt-template.md"],
+  ["dev-main-flow requires writer and reviewer ids", flow, "Writer id and Reviewer id are required"],
+  ["dev-main-flow read-only is not a receipt ban", flow, "does not forbid recording the review receipt"],
+  ["agent-review writer id supply rule", agentReviewSkill, "Main이 이미 아는 실제 실행 식별자"],
+  ["agent-review reviewer nonce format", agentReviewSkill, "rv-<pr>-<head12>-r<round>-<무작위>"],
+  ["agent-review nonce is not identity proof", agentReviewSkill, "nonce는 신원 증명이 아니다"],
+  ["agent-review 8a nonce match check", agentReviewSkill, "영수증 reviewer_id가 요청 때 준 nonce와 같은지"],
+  ["agent-review 8a nonce reuse check", agentReviewSkill, "같은 nonce를 재사용하지 않았는지"],
+];
+for (const [name, text, needle] of rpl366Requirements) {
+  assert.ok(text.includes(needle), `RPL-366 missing: ${name}: ${needle}`);
+}
+const forbiddenReceiptBans = ["영수증은 기록하지 않", "검수자의 영수증 기록", "기록 금지", "기록하지 않는다"];
+for (const phrase of forbiddenReceiptBans) {
+  assert.ok(!reviewTemplate.includes(phrase), `RPL-366 template must not forbid receipt recording: ${phrase}`);
+  assert.ok(!flow.includes(phrase), `RPL-366 dev-main-flow must not forbid receipt recording: ${phrase}`);
+}
+console.log("passed: RPL-366 review request id and receipt-record wording (" + (rpl366Requirements.length + forbiddenReceiptBans.length * 2) + " assertions)");
