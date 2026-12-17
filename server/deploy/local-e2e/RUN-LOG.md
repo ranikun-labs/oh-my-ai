@@ -7,7 +7,7 @@ PASS     B-N1 가입 + 이메일 인증(하네스 우편함 진단 경로로 코
 PASS     B-F1 중복 가입 거부 | status=409
 PASS     B-N2 FE 로그인 화면 입력 + 동의 화면 허용 클릭 + 세 API(login, consent/token, consent/confirm) 200 | steps=login,consent api=POST api/api/v1/auth/dev-ai/session/login 200 | POST api/api/v1/auth/dev-ai/consent/token 200 | POST api/api/v1/auth/dev-ai/consent/confirm 200 | GET oauth/oauth/login/callback 303
   [원문 체인 (i)] GET oauth.devai.ranikunlabs.com/authorize?client_id=local-e2e-test-client&response_type=code&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&scope=mcp%3Aread&resource=https%3A%2F%2Fmcp.devai.ranikunlabs.com%2Fmcp&code_challenge=3v1tS9thQI-3KFPEfwKEnyfkJtaHzEdBPPl_DPsmdwg&code_challenge_method=S256&state=first -> GET oauth.devai.ranikunlabs.com/interaction/FLvlyIPG8l--WHToYnF24LgTWsZL4tUyaoDzX1URcjb -> GET oauth.devai.ranikunlabs.com/oauth/login/callback?nonce=%3C%EA%B0%80%EB%A6%BC%3E -> GET oauth.devai.ranikunlabs.com/authorize/FLvlyIPG8l--WHToYnF24LgTWsZL4tUyaoDzX1URcjb -> GET oauth.devai.ranikunlabs.com/interaction/VI2b58XMH42ytxIKLr7BrLnv8LUrl7-od-brFYANBAl -> GET oauth.devai.ranikunlabs.com/authorize/VI2b58XMH42ytxIKLr7BrLnv8LUrl7-od-brFYANBAl -> GET claude.ai/api/mcp/auth_callback?error=access_denied&error_description=%EB%8F%99%EC%9D%98%EB%A5%BC+%EB%8B%A4%EC%8B%9C+%EB%B0%9B%EC%95%84%EC%95%BC+%ED%95%9C%EB%8B%A4&state=first&iss=https%3A%2F%2Foauth.devai.ranikunlabs.com
-PASS     B-N5b-1i 첫 흐름 (i) 로그인 직후 같은 uid 재개, 재동의 URL 설정됨: access_denied+state(계약 RC-2(b)) | terminal=https://claude.ai/api/mcp/auth_callback?error=access_denied&error_description=%EB%8F%99%EC%9D%98%EB%A5%BC+%EB%8B%A4%EC%8B%9C+%EB%B0%9B%EC%95%84%EC%95%BC+%ED%95%9C%EB%8B%A4&state=first&iss=https%3A%2F%2Foauth.devai.ranikunlabs.com error=access_denied desc=동의를 다시 받아야 한다 state=first oauth=303>302>303>303>303>303
+PASS     B-N5b-1i 첫 흐름 (i) 로그인 직후 같은 uid 재개, 재동의 URL 설정됨: access_denied+state(계약 RC-2(b)) | terminal=https://claude.ai/api/mcp/auth_callback?error=access_denied&error_description=%EB%8F%99%EC%9D%98%EB%A5%BC+%EB%8B%A4%EC%8B%9C+%EB%B0%9B%EC%95%84%EC%95%BC+%ED%95%9C%EB%8B%A4&state=first&iss=https%3A%2F%2Foauth.devai.ranikunlabs.com error=access_denied desc=동의를 다시 받아야 한다 state=first oauth=303>302>303>303>303>303 (정정 전 라벨)
   [원문 체인 (ii)] GET oauth.devai.ranikunlabs.com/interaction/VI2b58XMH42ytxIKLr7BrLnv8LUrl7-od-brFYANBAl
 FAIL     B-N5b-1ii 첫 흐름 (ii) 이미 종료된 uid 재접근: access_denied+state 기대 | terminal=- error=- state=- oauth=403
 PASS     B-N5b-2 같은 브라우저 새 /authorize 1회 → 코드(계약 해석 근거, 검수 판정 대기) | failed=FAILED claude.ai/api/mcp/auth_callback net::ERR_NAME_NOT_RESOLVED final=blank steps=(화면 조작 없음) error=- desc=- oauth=303>303>303
@@ -33,5 +33,5 @@ PASS     B-F5 인증 코드 재사용 거부 | status=400 err=invalid_grant
 PASS     B-F5b 코드 재사용 탐지 뒤 먼저 발급된 토큰 회수(관측) | 재사용 전=200 후=401
 PASS     B-F7 resource 불일치 /token 거부 | status=400 err=invalid_target
 PASS     B-X claude.ai 외부 접속(응답 받은 요청 수 0이어야 함) | 이름 해석 차단 + route abort. 응답 받은 claude.ai 요청=0건, 시도한 경로=/api/mcp/auth_callback
-{"PASS":24,"FAIL":3,"INFO":1}
+{"PASS":24,"FAIL":3,"INFO":1} (정정 전 라벨, 새 라벨로는 PASS 23 / INFO 2)
 ```

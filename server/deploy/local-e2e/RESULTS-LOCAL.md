@@ -307,7 +307,7 @@ B-D1/B-D2 BLOCKED 이유(재현 근거): OAuth 연결 해제 시작(`GET /discon
 ### 4차 검수 반영 + D-13 수정 HEAD (같은 하네스, 인증 API 66ee051)
 
 고정: platform-services 인증 API `66ee051f1a4ca1181753f0f73bac5a772b8411ec`(D-13 수정, 동의 CORS 정렬) + #107 `914c76c` 병합(로컬 `integ/RPL-446-local-auth7` = `bccbc708`, push 안 함). OAuth `f3cb5ed`, FE `81c434e`는 그대로.
-실행: LOCAL_RECONSENT_URL=https://devai.ranikunlabs.com/reconsent(로컬 FE 호스트, 외부 아님), LOCAL_DISCONNECT=true(OAuth OAUTH_DISCONNECT_ENABLED, Identity PLATFORM_IDENTITY_DISCONNECT_ENABLED). 요약 로그 원문은 `RUN-LOG.md`(비밀값 제외). 최종 1회: PASS 24, FAIL 3, INFO 1. 이 HEAD에서도 동의 구간(G4, G2)은 회귀 없이 200이다. 기동은 PLATFORM_ENVIRONMENT=dev, SHIM_PROFILE_ONLY=local 우회 유지.
+실행: LOCAL_RECONSENT_URL=https://devai.ranikunlabs.com/reconsent(로컬 FE 호스트, 외부 아님), LOCAL_DISCONNECT=true(OAuth OAUTH_DISCONNECT_ENABLED, Identity PLATFORM_IDENTITY_DISCONNECT_ENABLED). 요약 로그 원문은 `RUN-LOG.md`(비밀값 제외). 최종 1회: PASS 24, FAIL 3, INFO 1 (정정 전 라벨 기준, 새 라벨로는 PASS 23 / INFO 2). 이 HEAD에서도 동의 구간(G4, G2)은 회귀 없이 200이다. 기동은 PLATFORM_ENVIRONMENT=dev, SHIM_PROFILE_ONLY=local 우회 유지.
 
 M1 실행 결과: 재동의 URL이 설정된 상태에서 첫 흐름(로그인 직후 같은 uid 재개)의 종착은 재동의 URL이 아니라 `https://claude.ai/api/mcp/auth_callback?error=access_denied&error_description=...&state=first&iss=https%3A%2F%2Foauth.devai.ranikunlabs.com`이었다(브라우저 요청 URL 체인의 해석값). 재동의 URL 303은 나오지 않았고 access_denied+state가 나왔다. 관측만 기록한다(B-N5b-1i INFO, 계약 판단 대기). RC-2(b)는 이전 uid에 다시 접근하는 경우의 규칙이고, 관측된 것은 uid를 처음 방문했을 때의 응답이라 어느 계약 분기를 탔는지는 OAuth Writer 조사 결과를 기다린다. 재동의 URL 미설정 구성의 이전 관측(같은 access_denied+state)은 INFO.
 (ii) 이미 종료된 uid에 같은 브라우저로 다시 접근: access_denied+state가 아니라 OAuth가 403을 냈다(B-N5b-1ii FAIL). 계약 판단 필요: 종료된 interaction 재접근이 403이어도 되는지. 본문은 브라우저 수준이라 기록하지 못했다.

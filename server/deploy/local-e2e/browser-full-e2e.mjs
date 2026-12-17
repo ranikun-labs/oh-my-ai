@@ -248,9 +248,10 @@ try {
         const mcpAfter = await F.mcpCall(tc.json?.access_token, rpc(21, "tools/list"));
         const rtAfter = mode === "seq" ? await refresh(tc.json.refresh_token) : { status: "-" }; // race 모드는 원래 refresh를 다시 쓰지 않는다
         const rfSurvivor = rf?.status === 200 ? { mcp: (await F.mcpCall(rf.json.access_token, rpc(22, "tools/list"))).status, rt: null } : null; // 살아남은 토큰만 판정한다(원래 refresh를 다시 쓰지 않는다: 재사용 탐지로 Family가 폐기되는 부작용을 막는다)
-        const good = pre.status === 200 && cs.status === 200 && mcpAfter.status === 401 && (mode === "seq" ? rtAfter.status === 400 : true) && (!rfSurvivor || rfSurvivor.mcp === 401);
+        const rfSurvivorRt = rfSurvivor && rf?.json?.refresh_token ? (await refresh(rf.json.refresh_token)).status : null; // 새로 받은 refresh라 재사용 탐지와 무관하다. 해제가 확정되면 400이어야 한다
+        const good = pre.status === 200 && cs.status === 200 && mcpAfter.status === 401 && (mode === "seq" ? rtAfter.status === 400 : true) && (!rfSurvivor || (rfSurvivor.mcp === 401 && rfSurvivorRt === 400));
         const d14 = cs.json?.status === "incomplete" ? " [경쟁 판정 불가(D-14): consume이 incomplete로 끝나 회수 효력이 없다]" : "";
-        rec(tag, good ? "PASS" : "FAIL", `해제 전 MCP=${pre.status} start=${st.status} handoff=${hf.status} consume=${cs.status}/${cs.json?.status ?? cs.json?.error ?? "-"} 해제 뒤 MCP=${mcpAfter.status} refresh=${rtAfter.status}${rf ? ` 동시refresh=${rf.status}` : ""}${rfSurvivor ? ` 동시refresh로 받은 토큰: MCP=${rfSurvivor.mcp}` : ""}${mode === "race" ? d14 : ""}`);
+        rec(tag, good ? "PASS" : "FAIL", `해제 전 MCP=${pre.status} start=${st.status} handoff=${hf.status} consume=${cs.status}/${cs.json?.status ?? cs.json?.error ?? "-"} 해제 뒤 MCP=${mcpAfter.status} refresh=${rtAfter.status}${rf ? ` 동시refresh=${rf.status}` : ""}${rfSurvivor ? ` 동시refresh로 받은 토큰: MCP=${rfSurvivor.mcp} refresh=${rfSurvivorRt ?? "-"}` : ""}${mode === "race" ? d14 : ""}`);
       }
 
       // 만료: 발급 TTL을 설정할 수 없어, 저장된 실제 토큰의 만료 필드를 DynamoDB Local에서 직접 과거로 바꾼다(대체 절차).
