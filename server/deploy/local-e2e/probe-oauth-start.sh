@@ -23,6 +23,17 @@ echo "step2 location host/path: $(echo "$LOC2" | sed -E 's/\?.*//')"
 echo "step2 query keys: $(echo "$LOC2" | sed -n 's/^[^?]*?//p' | tr '&' '\n' | cut -d= -f1 | sort | tr '\n' ' ')"
 echo "step2 cookies set (names only): $(echo "$H2" | tr -d '\r' | sed -n 's/^set-cookie: \([^=]*\)=.*/\1/Ip' | tr '\n' ' ')"
 echo "$H2" | head -1 | grep -q ' 302' || fail "로그인 리다이렉트(302)가 아니다"
-echo "$LOC2" | grep -q '^https://devai.ranikunlabs.com/devai/login?' || fail "로그인 주소가 설정과 다르다"
+echo "$LOC2" | grep -q '^https://devai.ranikunlabs.com/login?' || fail "로그인 주소가 설정과 다르다"
 echo "$H2" | tr -d '\r' | grep -qi '^set-cookie: __Host-devai_bind=' || fail "바인딩 쿠키가 없다"
 echo "PASS step2: /interaction -> 302 Identity 로그인 주소 + __Host-devai_bind 쿠키"
+
+# L-MCP-1: MCP는 OAuth Bearer 없이는 열리지 않는다(실제 Lambda 핸들러 + 실제 DynamoDB Local 검증기). 토큰을 지어내지 않는다.
+M1="$(bash "$DIR/curl-local.sh" -D - -o /dev/null -X POST -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+  https://mcp.devai.ranikunlabs.com/mcp -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')"
+echo "$M1" | head -1 | grep -q ' 401' || fail "MCP 무토큰이 401이 아니다"
+echo "$M1" | tr -d '\r' | grep -qi '^www-authenticate: Bearer resource_metadata="https://oauth.devai.ranikunlabs.com/.well-known/oauth-protected-resource"' || fail "WWW-Authenticate PRM 안내가 없다"
+echo "PASS mcp-1: 무토큰 401 + PRM 안내"
+M2="$(bash "$DIR/curl-local.sh" -D - -o /dev/null -X POST -H 'authorization: Bearer not-a-real-token' -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+  https://mcp.devai.ranikunlabs.com/mcp -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')"
+echo "$M2" | head -1 | grep -q ' 401' || fail "MCP 잘못된 토큰이 401이 아니다: $(echo "$M2" | head -1)"
+echo "PASS mcp-2: 존재하지 않는 토큰 401(DynamoDB Local 조회 후 거부)"

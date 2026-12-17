@@ -58,9 +58,9 @@ Object.assign(process.env, {
   OAUTH_PROVIDER_JWK_PARAM: "local-e2e/provider-jwk",
   OAUTH_COOKIE_KEYS_PARAM: "local-e2e/cookie-keys",
   OAUTH_CONSENT_PATH: "/interaction",
-  OAUTH_IDENTITY_LOGIN_URL: E.OAUTH_IDENTITY_LOGIN_URL ?? `https://${HOSTS.app}/devai/login`,
+  OAUTH_IDENTITY_LOGIN_URL: E.OAUTH_IDENTITY_LOGIN_URL ?? `https://${HOSTS.app}/login`,
   OAUTH_ORIGIN,
-  OAUTH_DISCONNECT_RETURN_URL: `https://${HOSTS.app}/devai/disconnect`,
+  OAUTH_DISCONNECT_RETURN_URL: `https://${HOSTS.app}/oauth/disconnect`,
   // MCP: OAuth Bearer 모드. 고정 토큰 경로는 쓰지 않는다.
   OAUTH_MCP_AUTH: "on",
   OAUTH_RESOURCE_METADATA_URL: `${OAUTH_ORIGIN}/.well-known/oauth-protected-resource`,
@@ -148,6 +148,17 @@ const server = https.createServer({ key: fs.readFileSync(keyPath), cert: fs.read
     if (host === HOSTS.api) {
       // 로컬 전용 진단 경로(/__local-e2e/*)는 공개 호스트로 전달하지 않는다. shim 포트에 직접 접속해서만 쓴다.
       if ((req.url ?? "").startsWith("/__local-e2e")) { res.writeHead(404); return res.end(); }
+      // LOCAL_GATEWAY_CORS=1: DEV의 API Gateway HTTP API CORS 설정을 "이렇게 켠다"는 가정으로 흉내 낸다(정확한 FE Origin 하나,
+      // credentials 허용, POST·Content-Type만). 기본은 꺼짐 = 현재 코드·인프라에 있는 그대로(CORS 헤더 없음). 이 가정은 DEV 설정이 아니다(G-9 Owner 결정 전).
+      if (E.LOCAL_GATEWAY_CORS === "1" && req.headers.origin === `https://${HOSTS.app}`) {
+        const cors = { "access-control-allow-origin": req.headers.origin, "access-control-allow-credentials": "true", vary: "Origin" };
+        if (req.method === "OPTIONS") {
+          res.writeHead(204, { ...cors, "access-control-allow-methods": "POST", "access-control-allow-headers": "content-type", "access-control-max-age": "60" });
+          return res.end();
+        }
+        const orig = res.writeHead.bind(res);
+        res.writeHead = (code, headers) => orig(code, { ...(headers ?? {}), ...cors });
+      }
       return proxy(req, res, UPSTREAM.api);
     }
     if (host === HOSTS.app) return proxy(req, res, UPSTREAM.app);
