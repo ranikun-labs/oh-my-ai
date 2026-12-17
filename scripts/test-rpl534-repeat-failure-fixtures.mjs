@@ -87,14 +87,17 @@ const sha = (ch) => ch.repeat(40);
     '+assert.equal(result.status, "READY");',
   ].join('\n');
   const files = parseUnifiedDiff(diffText);
+  // B안(Owner 결정): 기대값 변경은 ADVISORY다. 근거 줄 유무와 무관하게 CI는 통과하고 finding만 출력한다.
   const noReason = analyzeTestContractChanges(files, ['fix: adjust expectation']);
-  assert.equal(noReason.status, 'FAIL');
+  assert.equal(noReason.status, 'PASS');
   assert.equal(noReason.violations[0].code, 'EXPECTATION_ONLY_CHANGE');
+  assert.equal(noReason.violations[0].severity, 'ADVISORY');
   const withReason = analyzeTestContractChanges(files, [
     'fix: adjust expectation\n\n테스트 계약 변경 근거: 정책 변경으로 기대 상태가 바뀜\n',
   ]);
-  assert.equal(withReason.status, 'PASS_JUSTIFIED');
-  pass('FX-RPL534-EXPECTATION-ONLY', '기대값만 바뀐 테스트 변경은 근거 없으면 FAIL, 근거 줄이 있으면 통과');
+  assert.equal(withReason.status, 'PASS');
+  assert.equal(withReason.violations[0].severity, 'ADVISORY');
+  pass('FX-RPL534-EXPECTATION-ONLY', '기대값만 바뀐 테스트 변경은 ADVISORY finding으로 출력하고 CI는 통과(B안 정합화)');
 }
 
 // 시나리오 4: CI가 실패한 뒤 같은 지시로 재시도한다. 코드(tree)가 그대로면 재시도하지 않는다.
