@@ -559,6 +559,11 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
     },
 
     /** 인가 트랜잭션을 읽는다(ConsistentRead). 시작 기록이 없으면(만료 포함) undefined다. */
+    /** O472-R15-M01: 클라이언트 에폭을 강한 일관성으로 읽는다(없으면 0). 재사용 판정의 스냅샷과 발급 조건에 쓴다. */
+    async readClientEpoch(clientId) {
+      return readClientEpochAt(client, commands, tableName, clientId);
+    },
+
     async getAuthorizationTransaction(transactionId) {
       const item = await readItem(authTxKey(transactionId));
       if (!item || !isNumber(item.startedAt)) return undefined;

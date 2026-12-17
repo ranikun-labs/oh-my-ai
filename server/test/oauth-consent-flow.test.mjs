@@ -11,7 +11,7 @@ import { pkFor, sha256Hex } from "../oauth/dynamo-adapter.mjs";
 import { bindingHash, storedBindSecretHash } from "../oauth/bind.mjs";
 import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
-import { consentKey } from "../oauth/consent-store.mjs";
+import { clientEpochKey, consentKey } from "../oauth/consent-store.mjs";
 
 const ISSUER = "https://auth.example.test";
 const RESOURCE = "https://mcp.example.test/mcp";
@@ -1089,5 +1089,37 @@ describe("O472-R12 · 기존 Grant가 있어도 유효 동의가 없으면 동�
     ddb.client.hook = null;
     assert.equal(raced, true, "코드 쓰기 직전에 해제가 실제로 끼어들었다");
     assert.equal(r.step === "other" ? r.code : null, null, "해제된 동의로는 코드를 내지 않는다");
+  });
+
+  // O472-R15-M01 · 버전과 에폭을 각각 따로 바꾸는 경쟁. 둘 중 하나만 바뀌어도 코드를 내지 않는다(계약 §10.2.c-4).
+  // 동의 세대 전환은 버전과 에폭을 함께 바꾼다. 여기서는 하나만 바꿔 발급 조건이 각각을 독립으로 보는지 확인한다.
+  test("R15-V 버전만 바뀐다(에폭·consentedAt·해제 마커는 그대로): 판정 뒤 코드 쓰기 직전에 버전이 바뀌면 code가 나오지 않는다", async () => {
+    const { ddb, c } = await established();
+    let raced = false;
+    ddb.client.hook = async (name, input) => {
+      if (raced || !isCodeWrite(input)) return;
+      raced = true;
+      const row = ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) });
+      ddb.rawPut(CONSENT, { ...row, consentVersion: "ver-r15-version-only-0000000000" }); // consentedAt·해제 마커는 그대로
+    };
+    const r = await reauthorize(c, "s-r15-ver");
+    ddb.client.hook = null;
+    assert.equal(raced, true, "코드 쓰기 직전에 버전 변경이 실제로 끼어들었다");
+    assert.equal(r.step === "other" ? r.code : null, null, "고정한 버전과 다르면 코드를 내지 않는다");
+  });
+
+  test("R15-E 에폭만 바뀐다(버전·consentedAt·해제 마커는 그대로): 판정 뒤 코드 쓰기 직전에 에폭이 바뀌면 code가 나오지 않는다", async () => {
+    const { ddb, c } = await established();
+    let raced = false;
+    ddb.client.hook = async (name, input) => {
+      if (raced || !isCodeWrite(input)) return;
+      raced = true;
+      const ep = ddb.rawGet(CONSENT, { pk: clientEpochKey(CLIENT_ID) });
+      ddb.rawPut(CONSENT, { ...ep, pk: clientEpochKey(CLIENT_ID), epoch: (typeof ep?.epoch === "number" ? ep.epoch : 0) + 1 });
+    };
+    const r = await reauthorize(c, "s-r15-epoch");
+    ddb.client.hook = null;
+    assert.equal(raced, true, "코드 쓰기 직전에 에폭 변경이 실제로 끼어들었다");
+    assert.equal(r.step === "other" ? r.code : null, null, "고정한 에폭과 다르면 코드를 내지 않는다");
   });
 });

@@ -65,6 +65,10 @@ const rotationScope = new AsyncLocalStorage();
 // Grant 발급 요청이 검증한 동의의 결합값({consentRef, consentedAt}). consent-flow가 grant.save()를 이 범위 안에서 부른다.
 // 백링크는 이 값이 기록과 같을 때만 연결한다(RPL-448 O472-M01). 범위 밖의 Grant 쓰기는 백링크 단계에서 거부된다.
 export const grantConsentScope = new AsyncLocalStorage();
+// O472-R15-M01: 인가 한 요청 안에서 "고정한 동의 버전·클라이언트 에폭"을 발급 쓰기까지 넘긴다(계약 §10.2.c-4).
+// 키는 accountId·clientId다. 요청마다 Map을 새로 만들고(assemble의 핸들러 래퍼), 재사용 판정과 고정 지점이 값을 채운다.
+export const issuanceSnapshotScope = new AsyncLocalStorage();
+export const issuanceKey = (accountId, clientId) => `${accountId}\n${clientId}`;
 
 /** 요청 하나의 회전 범위를 연다. 서버 콜백을 이 함수로 감싼다. */
 export function runInRotationScope(fn) {
@@ -430,7 +434,15 @@ class DynamoAdapter {
     if (typeof grantId !== "string") throw new errors.InvalidGrant({ detail: "grant 없이 코드를 발급할 수 없다" });
     const gc = (await this.send(new this.c.GetCommand({ TableName: this.tableName, Key: { pk: grantPk(grantId) }, ConsistentRead: true })))?.Item;
     if (!gc || gc.revoked !== undefined || typeof gc.consentedAt !== "number") throw new errors.InvalidGrant({ detail: "발급할 grant가 없거나 폐기됐다" });
-    const guards = this.issueGuard({ accountId: payload.accountId, clientId: payload.clientId, grantConsentedAt: gc.consentedAt, now: this.now() });
+    // O472-R15-M01: 같은 요청에서 고정한 버전·에폭이 없으면 발급하지 않는다(fail-closed). 호출자 검사에 기대지 않고 쓰기 조건으로 본다.
+    const snap = issuanceSnapshotScope.getStore()?.get(issuanceKey(payload.accountId, payload.clientId));
+    if (!snap || typeof snap.version !== "string" || snap.version === "" || !Number.isInteger(snap.epoch)) {
+      throw new errors.InvalidGrant({ detail: "동의 버전·에폭이 고정되지 않아 코드를 발급할 수 없다" });
+    }
+    const guards = this.issueGuard({
+      accountId: payload.accountId, clientId: payload.clientId, grantConsentedAt: gc.consentedAt, now: this.now(),
+      pinnedVersion: snap.version, pinnedEpoch: snap.epoch,
+    });
     try {
       await this.send(new this.c.TransactWriteCommand({ TransactItems: [
         { ConditionCheck: { TableName: this.tableName, Key: { pk: grantPk(grantId) },

@@ -9,7 +9,7 @@ import { createConsentStore } from "../oauth/consent-store.mjs";
 import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
 import { DISCONNECT_PAGE_HTML, buildDisconnectPageHtml, disconnectPageResponse } from "../oauth/disconnect-page.mjs";
 import { createBacklinkEnumerator } from "../oauth/backlink-proof.mjs";
-import { createDynamoAdapterFactory, grantConsentScope } from "../oauth/dynamo-adapter.mjs";
+import { createDynamoAdapterFactory, grantConsentScope, issuanceKey, issuanceSnapshotScope } from "../oauth/dynamo-adapter.mjs";
 import { createDisconnectService, createFamilyRevoke } from "../oauth/disconnect.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
@@ -87,7 +87,12 @@ async function mintCode(service, consentStore = null) {
     accountId: ACCOUNT, clientId: CLIENT_ID, grantId, redirectUri: CLAUDE_CALLBACK_URI, scope: "mcp:read",
     codeChallenge: challenge, codeChallengeMethod: "S256", resource: RESOURCE, sessionUid: `s-${crypto.randomUUID()}`,
   });
-  return { code: await code.save(), verifier };
+  // O472-R15-M01: 실제 경로는 재사용 판정이나 동의 고정이 버전·에폭을 요청 스냅샷에 남긴 뒤 코드를 쓴다. 이 도우미는 그 고정 값을 같은 방식으로 준다.
+  const snapshot = new Map();
+  if (rec && typeof rec.consentVersion === "string" && rec.consentVersion !== "") {
+    snapshot.set(issuanceKey(ACCOUNT, CLIENT_ID), { version: rec.consentVersion, epoch: await consentStore.readClientEpoch(CLIENT_ID) });
+  }
+  return { code: await issuanceSnapshotScope.run(snapshot, () => code.save()), verifier };
 }
 
 async function seed(ddb) {
