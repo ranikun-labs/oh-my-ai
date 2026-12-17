@@ -37,3 +37,41 @@ export async function runLock({ F, rec, ok, peek, counts, newUser, blocked }) {
     ok(`B-LOCK-5 임시 제한 경과(서버를 ${lockSec}초로 줄여 띄운 구성) 뒤 새 코드 발급·인증 성공`, c2.sent === c1.sent + 1 && done.status === 200, `메일 수 ${c1.sent}->${c2.sent} 새 코드 인증=${done.status}(기본 900초 값 검증은 아니다)`);
   } else rec("B-LOCK-5 15분(900초) 경과 뒤 새 코드 발급·재시도", "INFO", "시간을 앞당길 수 없어 이번 실행에서 확인하지 않음. 서버·실행기에 ATTEMPT_LOCKOUT_SECONDS를 줄여 주면 경과 구간만 별도로 확인할 수 있다");
 }
+
+// B-LOGIN-LOCK: 로그인 비밀번호 실패 10회 → 900초 잠금(인증 API a7ca0e6). 원자 예약이라 상한에 닿은 뒤(11번째부터)는 맞는 비밀번호도 거부된다.
+// 기본 상한은 서버 기본값(loginFailureLimit=10)을 쓴다. 다른 값으로 띄웠다면 LOGIN_FAILURE_LIMIT로 같은 값을 준다. 900초 경과는 시간을 앞당길 수 없어 INFO다.
+export async function runLoginLock({ F, rec, ok, peek, newUser, blocked }) {
+  const limit = Number(process.env.LOGIN_FAILURE_LIMIT ?? 10);
+  const verified = async () => {
+    const u = newUser();
+    await F.apiPost("/signup", u);
+    await F.apiPost("/email-verification/request", { loginId: u.loginId });
+    const code = await peek(u.email);
+    if (typeof code !== "string" || code === "") return null;
+    const c = await F.apiPost("/email-verification/confirm", { loginId: u.loginId, code });
+    return c.status === 200 ? u : null;
+  };
+  const wrongPw = (u) => F.apiPost("/session/login", { loginId: u.loginId, password: `${u.password}-x` });
+  const U = await verified(); const W = await verified(); const V = await verified();
+  if (!U || !W || !V) return blocked(["B-LOGIN-LOCK-1", "B-LOGIN-LOCK-2", "B-LOGIN-LOCK-3"], "확인 불가: 인증된 시험 계정을 만들지 못함(우편함 코드 없음 또는 인증 실패)");
+  const ctl = await F.apiPost("/session/login", { loginId: U.loginId, password: U.password });
+  const seq = [];
+  for (let i = 0; i < limit; i++) seq.push((await wrongPw(U)).status);
+  const after = await F.apiPost("/session/login", { loginId: U.loginId, password: U.password });
+  ok(`B-LOGIN-LOCK-1 틀린 비밀번호 ${limit}회 뒤(${limit + 1}번째) 맞는 비밀번호도 거부됨`, ctl.status === 200 && seq.every((x) => x === 401) && after.status >= 400 && after.status !== 200, `대조(맞는 비밀번호, 실패 전)=${ctl.status} 실패 응답=${seq.join(",")} 상한 뒤 맞는 비밀번호=${after.status}`);
+  const other = await F.apiPost("/session/login", { loginId: V.loginId, password: V.password });
+  ok("B-LOGIN-LOCK-2 잠금은 그 계정만이다(다른 계정의 맞는 비밀번호는 200)", other.status === 200, `다른 계정=${other.status}`);
+  // 원자 예약: 틀린 비밀번호를 동시에 보낸다. 동시 경쟁으로 일부가 503(경합, 실패로 세지 않음)이 될 수 있어(13차 첫 관측: 10건 중 401 9 + 503 1 → 아직 9회라 맞는 비밀번호 200은 제품 설계상 정상),
+  // 401 응답(실패로 센 시도 또는 이미 잠금)이 합계 상한 이상이 될 때까지 최대 3번 동시에 보낸다. 합계가 상한 이상이면 이후 맞는 비밀번호는 거부되어야 한다.
+  let ok401 = 0, c503 = 0; const bursts = [];
+  for (let b = 0; b < 3 && ok401 < limit; b++) {
+    const par = await Promise.all(Array.from({ length: limit }, () => wrongPw(W)));
+    ok401 += par.filter((r) => r.status === 401).length; c503 += par.filter((r) => r.status === 503).length;
+    bursts.push(par.map((r) => r.status).join(","));
+  }
+  const afterW = await F.apiPost("/session/login", { loginId: W.loginId, password: W.password });
+  if (ok401 < limit) rec("B-LOGIN-LOCK-3 틀린 비밀번호를 동시에 보내도 이후 맞는 비밀번호는 거부됨(원자 예약)", "UNKNOWN", `확인 불가: 3번 동시 전송에도 401 합계가 상한 미만(${ok401}<${limit}). 응답=${bursts.join(" | ")} 이후=${afterW.status}`);
+  else ok(`B-LOGIN-LOCK-3 틀린 비밀번호를 동시에 보내 401 합계가 상한(${limit}) 이상이 된 뒤 맞는 비밀번호는 거부됨(원자 예약)`, afterW.status >= 400 && afterW.status !== 200, `동시 응답=${bursts.join(" | ")} 401 합계=${ok401} 이후 맞는 비밀번호=${afterW.status}`);
+  rec("B-LOGIN-LOCK-3-OBS 동시 틀린 비밀번호 요청 중 503(경합) 건수(관측)", "INFO", `503=${c503}건(전체 동시 요청 중). 503은 실패로 세지 않으므로 상한 도달이 한 번 더 늦어진다. 제품이 의도한 경합 응답인지는 인증 API 검수 판단 대기`);
+  rec("B-LOGIN-LOCK-4 900초 경과 뒤 로그인 재허용", "INFO", "시간을 앞당길 수 없어 이번 실행에서 확인하지 않음(경과 구간은 서버 LOGIN_LOCKOUT 설정을 줄여야 확인 가능)");
+}

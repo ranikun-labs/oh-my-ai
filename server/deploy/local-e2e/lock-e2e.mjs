@@ -3,7 +3,7 @@
 // 사용: LOCAL_E2E_RUN_DIR=<run> [MAX_ATTEMPTS=5] [RESEND_COOLDOWN_SECONDS=1] [ATTEMPT_LOCKOUT_SECONDS=<초>] node lock-e2e.mjs
 import { randomBytes } from "node:crypto";
 import * as F from "./lib-flow.mjs";
-import { runLock } from "./lock-block.mjs";
+import { runLock, runLoginLock } from "./lock-block.mjs";
 
 const rows = [];
 const rec = (id, status, note) => { rows.push({ id, status }); console.log(`${status.padEnd(8)} ${id} | ${note ?? ""}`); };
@@ -14,5 +14,7 @@ const counts = async (email) => { const r = await F.shim(`/__local-e2e/mailbox-c
 const newUser = () => { const s = randomBytes(4).toString("hex"); return { loginId: `bf-${s}`, email: `bf-${s}@example.test`, password: `Pw-${randomBytes(9).toString("base64url")}!` }; };
 
 await runLock({ F, rec, ok, peek, counts, newUser, blocked });
+await runLoginLock({ F, rec, ok, peek, newUser, blocked });
 const c = {}; for (const r of rows) c[r.status] = (c[r.status] ?? 0) + 1;
 console.log(JSON.stringify(c));
+if ((c.FAIL ?? 0) >= 1) process.exitCode = 1;

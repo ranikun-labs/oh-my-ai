@@ -579,3 +579,55 @@ FAIL 1건
 | B-ENUM-1~3 | 계정 열거 방지: 로그인, 인증 코드 재발급 요청, 코드 제출에서 존재하는 계정과 없는 계정의 응답(상태·본문)이 같은지. 가입은 B-F1a~f를 재사용 | 신규, NOT_RUN |
 | Refresh rotation·reuse | auth-e2e의 A6(회전), F6(옛 refresh 재사용 거부), F6b(가족 폐기), F4a(동시 8회 중 1회)와 browser-full의 B-N8, B-F2a~c가 이미 확인한다. 새로 만들지 않았고 INFO 안내 행만 둔다(B-REFRESH-REGRESSION) | 재사용 |
 | 속도 제한 | 로컬 API Gateway 대역은 스로틀을 재현하지 못한다. NOT_RUN(B-RATE). 앱 계층 잠금은 B-LOCK을 재사용 | NOT_RUN |
+
+## 13차 실행 (출시 차단 결함 수정 포함 최종 조합, Identity lambda 모드)
+
+로컬 통합 E2E다. 실제 AWS DEV E2E가 아니다(SES, IAM, API Gateway, SnapStart, 배포 도메인, 실제 Claude·ChatGPT 클라이언트는 DEV E2E 항목이며 PASS로 적지 않는다).
+
+### 조합(lock.env에 고정)
+- 인증 API: platform-services `feat/RPL-446-devai-auth-api` `a7ca0e65b73704deb76642d1554248622bc54c76` + Lambda 실행부 `914c76c1…` 로컬 통합 `integ/RPL-446-local-auth10` = `6fec1036463faa8e867a4796078e05be094fa945`(충돌 없음, push 안 함). 이메일 HMAC 키(`email-key-secret-id`)는 기존 로컬 SecretFetcher(무작위 키, 값은 기록하지 않음)가 제공한다.
+- OAuth: oh-my-ai `feat/RPL-447-oauth-devai-login-binding` `7db9d3bf26636c2e7a45dd70775d6ab566d7c8f7`
+- FE: `ffa8889722f2d5b0f4e63615f88d2dfef57b3f4c`(이전과 같음)
+- 하네스 코드: RUN-LOG 머리말의 HEAD(`da595a27…`)로 실행했다. 이 값은 실행 시점의 로컬 커밋이며 푸시 전 한 커밋으로 합쳤다(하네스 코드 트리는 같고 이 문서·README만 다르다). 푸시된 HEAD는 보고서에 적는다.
+
+### 실행 결과(최종 하네스, 같은 기동 1회, run19)
+| 실행 | PASS | FAIL | BLOCKED | UNKNOWN | INFO | NOT_RUN |
+|---|---|---|---|---|---|---|
+| browser-full-e2e | 56 | 0 | 0 | 0 | 13 | 2 |
+| auth-e2e | 23 | 0 | 0 | 0 | 0 | 0 |
+| lock-e2e(단독) | 7 | 0 | 0 | 0 | 3 | 0 |
+
+- NOT_RUN 2건: B-ACCT-SWITCH-NO(세션 종료 확인 화면이 이제 나타나지 않아 '아니오' 버튼이 없다), B-RATE(로컬 API Gateway 대역은 스로틀을 재현하지 못한다, DEV E2E 항목).
+- 관측만(INFO) 중 판정 대기: B-N5b-1ii(종료된 uid 재접근 403, 계약 RC-2(c) 해당 판단은 검수 대기), B-LOCK-5·B-LOGIN-LOCK-4(900초 경과는 시간을 앞당길 수 없어 확인하지 않음), B-PQ-1·B-PQ-2(진단. 이번엔 ClientEpoch가 없고 두 흐름 모두 코드로 끝남).
+- B-ACCT-SWITCH-COMPLETE는 관측으로 PASS: 로그인(login) → 동의(consent) 흐름에서 Y로 코드 발급, 교환 200, 토큰 accountId가 Y의 sub와 같다. 세션 종료 확인 화면(옛 403 지점)은 나타나지 않았다(이전 세션 분리가 서버에서 처리됨).
+- 이 PASS 수는 같은 기동에서 3번째 실행 값이다. 앞선 두 번의 실행에서 FAIL이 있었고 아래에 모두 적는다(숨기지 않는다).
+
+### 앞선 실행(같은 조합, 기대값 변경 전/중간 하네스)과 원인 분류
+| 회차 | 항목 | 결과 | 원인 분류 |
+|---|---|---|---|
+| 1회차 | B-N5b-1i | FAIL | 하네스 기대값(제품 동작 변경). 아래 변경 1 |
+| 1회차 | B-OWNER E-1 | FAIL | 하네스 기대값(제품 동작 변경). 아래 변경 2 |
+| 2회차 | B-OWNER E-1 | FAIL | 하네스 결함: 새 기대의 소유자 확인에 OAuth access_token을 JWT로 읽었다(JWT가 아님). 토큰 항목의 accountId로 판정하도록 고침 |
+| 2회차 | B-LOGIN-LOCK-3 | FAIL | 하네스 기대 과도(신규 시나리오 첫 작성): 동시 10건 중 401 9건 + 503 1건이면 실패로 센 시도가 9회라 맞는 비밀번호 200은 설계상 정상. 401 합계가 상한 이상일 때만 판정하고 못 채우면 UNKNOWN으로 바꿈. 503 경합 건수는 B-LOGIN-LOCK-3-OBS(INFO)로 남김. 3회차에서는 503 0건 |
+
+### 기대값 변경 목록(옛 → 새, 근거. 약화하지 않았다)
+1. B-N5b-1i 첫 흐름: 옛 = 새 사용자의 첫 /authorize는 access_denied로 끝나고 두 번째 /authorize에서 코드. 새 = 로그인 + 명시 동의(DEC-168)가 같은 흐름에서 이어져 state를 유지한 채 코드로 끝남(PASS는 `code`, `state=first`, 단계에 login·consent가 모두 있을 때만). 근거: 7db9d3b R5-m1 (ii) 재개 트랜잭션(`continuationTxId`), DEC-168(새 /authorize마다 Identity 재로그인 + 명시 동의). access_denied 분기와 "기대하지 않은 종착 = FAIL" 분기는 그대로 남아 있다.
+2. B-OWNER E-1 두 번째 인가 뒤 먼저 받은 미교환 코드(ec): 옛 = 항상 400 invalid_grant, 미소비(두 번째 /authorize가 동의 세대를 바꾼다는 전제, 계약 L1364 b·c, L1697). 새 = 세대(ClientEpoch·consentVersion)가 실제로 안 바뀐 재인가에서는 ec가 유효하고 E 계정으로 교환됨. 관측: Epoch (없음)→(없음), consentVersion 동일, ec 교환 200. 근거: 7db9d3b `consent-store.mjs`("클라이언트 에폭은 올리지 않는다", B-PQ), 이미 유효한 동의는 다시 쓰지 않음. 세대가 바뀐 경우의 옛 기대는 삭제하지 않고 새 시나리오 B-GEN-CHANGE-CODE(해제 → 재연결 뒤 먼저 받은 미교환 코드가 400 invalid_grant)로 계속 확인한다(PASS). **계약 L1364 b·c가 "세대가 안 바뀐 재인가에서 옛 코드를 유지"를 허용하는지는 계약 판단 대기다(이 하네스가 정하지 않는다).**
+3. B-ACCT-SWITCH-COMPLETE: 옛 = FAIL 기록(제품 결함 MAJOR, session/end/confirm 403). 새 = PASS 기대. 판정 조건은 그대로(코드·교환 200·accountId=Y)이며 관측으로 PASS.
+4. 로그인 1회 표식 제거: B-REPLAY의 LoginOnce 0→0 확인은 그대로이고 B-OWNER-E-DIAG의 `LoginOnce=0`이 이 변경과 일치한다.
+
+### 신규 시나리오(13차 추가)
+- B-LOGIN-LOCK-1~4(lock-block.mjs `runLoginLock`): 틀린 비밀번호 10회 뒤 11번째에 맞는 비밀번호도 거부(PASS, 실패 전 대조 200), 다른 계정은 200(PASS), 동시 전송으로도 상한 뒤 거부(PASS), 900초 경과는 INFO.
+- B-GEN-CHANGE-CODE(extra-scenarios.mjs): 위 변경 2 참고(PASS).
+
+### 검수 MINOR 3건 반영
+- RUN-LOG 머리말에 차수(`LOCAL_E2E_ROUND`)와 하네스 HEAD를 넣는다. 커밋된 `RUN-LOG.md`를 이 13차 실행(run19, browser-full 최종 3회차)의 로그로 교체했다(구판 11차 요약 대체). 줄 끝 공백만 제거했고 내용은 그대로다.
+- FAIL이 1건 이상이면 browser-full-e2e와 lock-e2e의 종료 코드가 1이다(auth-e2e는 원래 그렇다).
+- 집계 검사(PASS 수 = PASS 행 수)는 같은 배열을 두 번 세는 항등 점검이므로 코드 주석에 "보조 점검(독립 판정 아님)"으로 명시했다.
+
+### 아직 확인하지 않은 것(NOT_RUN/UNKNOWN)
+- 실제 SES·IAM·API Gateway 스로틀·SnapStart·배포 도메인·실제 외부 클라이언트(DEV E2E).
+- 로그인 잠금 900초 경과 뒤 재허용, 인증 코드 15분 경과(시간을 앞당길 수 없음).
+- bypass 모드(이번에도 lambda 모드만 실행).
+- 동시 로그인 실패 시 503 경합이 의도된 응답인지(2회차에서 1건 관측, 3회차 0건).
+- 계약 L1364 b·c 해석(변경 2).

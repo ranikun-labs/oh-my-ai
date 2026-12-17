@@ -83,6 +83,21 @@ export async function runExtra(H) {
     else ok("B-PQ-3 P의 재연결·재동의·해제가 진행 중인 Q에 영향을 주지 않음(Q 완료 200, sub=Q)", r.done, `${r.note} 대조 완료=${ctl.done ?? "-"}(대조도 완료되지 않으면 이 FAIL의 원인이 P 개입인지 가를 수 없다)`);
   });
 
+  // ---- B-GEN-CHANGE-CODE: 동의 세대가 실제로 바뀐 뒤(해제 → 재연결) 먼저 받은 미교환 코드는 400 invalid_grant ----
+  // B-OWNER E-1의 옛 기대(세대 전환 뒤 옛 코드 무효)를 세대가 확실히 바뀌는 경로(해제 consume 뒤 재연결)로 계속 확인한다.
+  await guard("B-GEN-CHANGE-CODE", async () => {
+    const G = newUser(); await registerVerified(G);
+    const c1 = await obtainCode(G);
+    if (!c1.code) return rec("B-GEN-CHANGE-CODE", "BLOCKED", "확인 불가: 첫 코드 발급 불가");
+    const d = await prepareDisconnect(G);
+    if (d.err) return rec("B-GEN-CHANGE-CODE", "BLOCKED", `확인 불가: 해제 준비 실패 ${d.err}`);
+    const cs = await d.consume();
+    const c2 = await obtainCode(G);
+    if (!c2.code) return rec("B-GEN-CHANGE-CODE", "BLOCKED", `확인 불가: 재연결 코드 없음(해제=${cs.status})`);
+    const old = await exch(c1.code, c1.pk);
+    rec("B-GEN-CHANGE-CODE 해제 → 재연결(세대 전환) 뒤 먼저 받은 미교환 코드는 400 invalid_grant", cs.status === 200 && old.status === 400 && old.json?.error === "invalid_grant" ? "PASS" : "FAIL", `해제=${cs.status}/${cs.json?.status ?? cs.json?.error ?? "-"} 옛 코드 교환=${old.status}/${old.json?.error ?? "-"} 재연결 코드=발급`);
+  });
+
   // ---- B-REVOKE-RACE: 재동의와 동의 철회 경쟁 ----
   // 사용자 R의 기존 토큰(Grant g1)이 있는 상태에서 철회(disconnect consume)와 재연결(재동의)을 동시에 한다. 철회 뒤 g1의 Access와 Refresh는 거부되어야 한다.
   await guard("B-REVOKE-RACE", async () => {
