@@ -285,6 +285,30 @@ ledger is that missing history.
     the CRITICAL_REPORT input for the Owner.
   - Known limit: failures recorded before RPL-542 in a legacy worktree file are not
     counted in the anchor ledger. Only their active STOP/CHECKPOINT state blocks.
+  - Order under the Writer lock (RPL-542 M-01): the runner takes the existing task and
+    worktree locks, re-checks the ledger right before spawn (`deps.failureGate`), and
+    records a FAILED result (`deps.failureLedger`) before it releases the locks. A run
+    that takes the lock next therefore always sees the failure. The pre-spawn CLI gate
+    runs earlier, outside the lock, and is only a fast refusal. No new lock is added.
+    A record failure stays `INDETERMINATE / FAILURE_LEDGER_WRITE_FAILED` (retryAllowed false).
+  - STOP and CHECKPOINT differ in the follow-up (exit code 3 in both cases, BLOCKED):
+    - STOP: `nextAction` says the Owner may record a new strategy with `approach-change`.
+      After that the task is allowed again. AI does not run this step.
+    - CHECKPOINT: `nextAction` says an independent design review is needed.
+      `approach-change` cannot clear it. AI does not retry.
+    - A FAILED run that records STOP or CHECKPOINT exits 2 with `criticalReport` (decision and
+      occurrences). The report is an input for the Owner, not an approval request.
+    - The Owner recovery boundary (whole-file move, single-scope edit) is unchanged.
+  - Operational verification boundary (RPL-542 m-01):
+    - `scripts/test-cli-failure-gate.mjs` is an integration test with injected deps. Its
+      wrapper adds `modelPolicyRole` and `runtimeCapabilities`. Those names are test-only.
+    - The operational CLI entry (`main` with default deps) does not supply
+      `modelPolicyRole` or `runtimeCapabilities`. The model policy gate in
+      `scripts/lib/model-policy.mjs` then returns DENY (`ROLE_NOT_ALLOWED` or
+      `RUNTIME_UNSUPPORTED`) before spawn. This wiring is not connected yet.
+    - So the operational check is NOT_RUN. A pass in the injected-deps test does not prove
+      the operational path. The fix is not to bypass the model policy or to invent
+      capabilities. The source of role and runtime evidence needs a separate decision.
 - Limits: the ledger does not run a retry, does not read Git or CI state, and
   does not prove the root cause. It only counts what callers record. The state
   lives in the user-local directory, so it is not shared across machines.
