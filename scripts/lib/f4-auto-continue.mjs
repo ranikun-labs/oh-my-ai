@@ -397,8 +397,28 @@ export function createF4AutoContinue(deps) {
       return { status: "REJECTED", code: "STALE_CALLBACK", taskId: event.taskId };
     }
     const finalState = event.status === "SUCCEEDED" ? "COMPLETED" : "FAILED";
+    // RPL-543: a FAILED App Server completion is written to the repeated-failure ledger first, under this task lock.
+    // Only a confirmed record (recorded === true) lets the Attempt settle as FAILED with its key. Otherwise the
+    // Attempt goes to UNKNOWN (a state needsRecovery reads), so nothing retries it automatically.
+    let failedKey = null;
+    if (finalState === "FAILED" && typeof deps.failureLedger?.record === "function") {
+      const invariantKey = appServerInvariantKeyOf(event);
+      let recorded = false;
+      try {
+        const decision = await deps.failureLedger.record({ scope: event.taskId, source: "writer", invariantKey,
+          strategy: `App Server 실행 실패: ${invariantKey}`, headSha: headOf(event) });
+        recorded = decision?.recorded === true;
+      } catch { recorded = false; }
+      if (!recorded) {
+        ledger.updateAttempt(event.taskId, attempt, { ...attempt, state: "UNKNOWN", code: "FAILURE_LEDGER_WRITE_FAILED" });
+        move(cursor, "STOPPED");
+        return { status: "STOPPED", code: "FAILURE_LEDGER_WRITE_FAILED", taskId: event.taskId, attemptId: event.attemptId };
+      }
+      failedKey = invariantKey;
+    }
     // completedBy names the one event allowed to finish this Attempt's Checkpoint save on resume (see resumeLocked).
-    const completed = finalState === "COMPLETED" ? { ...attempt, state: finalState, completedBy: key } : { ...attempt, state: finalState };
+    const completed = finalState === "COMPLETED" ? { ...attempt, state: finalState, completedBy: key }
+      : { ...attempt, state: finalState, ...(failedKey ? { invariantKey: failedKey } : {}) };
     if (!ledger.updateAttempt(event.taskId, attempt, completed)) {
       return { status: "REJECTED", code: "STALE_CALLBACK", taskId: event.taskId };
     }
@@ -583,6 +603,13 @@ function normalizeEvent(event) {
 
 function sameEvent(stored, event) {
   return stored !== undefined && stored !== null && EVENT_FIELDS.every(field => stored[field] === event[field]);
+}
+
+// RPL-543: invariant key for an App Server FAILED completion, "appserver:<event.code or failed>", lowercased and
+// limited to the ledger's INVARIANT_KEY_PATTERN (^[a-z0-9:_-]{1,128}$). Other characters become "_".
+function appServerInvariantKeyOf(event) {
+  const code = typeof event.code === "string" && event.code.trim() !== "" ? event.code : "failed";
+  return `appserver:${code}`.toLowerCase().replace(/[^a-z0-9:_-]/g, "_").slice(0, 128);
 }
 
 function headOf(event) {
