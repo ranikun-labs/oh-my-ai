@@ -436,14 +436,17 @@ export async function runCodexWriter(input, deps = {}) {
 
 // RPL-542 M-01: the record happens while the Writer lock is still held. A run that takes the lock next therefore
 // always sees the failure. Writing it after the release would let that run spawn on a stale ledger.
-function recordWriterFailure(outcome, deps = {}) {
+// RPL-543 M-1: the record may be async (adapter). It is awaited, and only recorded === true counts as written.
+// A rejected write, a missing answer, or recorded !== true is the same as an unrecorded failure: INDETERMINATE.
+async function recordWriterFailure(outcome, deps = {}) {
   if (outcome?.status !== "FAILED" || typeof deps.failureLedger?.record !== "function") return outcome;
   const code = typeof outcome.code === "string" ? outcome.code : "FAILED";
   const invariantKey = `writer:${code.toLowerCase()}`;
   const headSha = /^[0-9a-f]{40}$/.test(outcome.writer?.postHead ?? "") ? outcome.writer.postHead : null;
   try {
-    const decision = deps.failureLedger.record({ scope: outcome.writer?.taskId, source: "writer", invariantKey,
+    const decision = await deps.failureLedger.record({ scope: outcome.writer?.taskId, source: "writer", invariantKey,
       strategy: `writer 실행 실패: ${code}`, headSha });
+    if (decision?.recorded !== true) throw new Error("ledger did not confirm the record");
     return { ...outcome, ledgerKey: invariantKey,
       failureLedger: { status: decision?.status ?? null, code: decision?.code ?? null,
         occurrences: decision?.occurrences ?? null } };
@@ -691,7 +694,7 @@ async function runCodexWriterCore(input, deps = {}) {
     return outcome;
     })();
     // RPL-542 M-01: the failure record is written here, before the finally below releases the Writer lock.
-    return recordWriterFailure(settled, deps);
+    return await recordWriterFailure(settled, deps);
   } finally {
     if (report.processTreeUnconfirmed) rewrite({ ...processRecord(), processTreeUnconfirmed: true }); else release();
   }
