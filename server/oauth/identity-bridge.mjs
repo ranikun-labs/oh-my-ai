@@ -109,6 +109,9 @@ export function createDisconnectHandoffConsumer({ client, commands, tableName, n
   };
 }
 
+// 로그인 콜백 고정 경로와 nonce 파라미터(계약 §10.2 로그인 콜백 계약, D4). 설정으로 바꾸지 않는다(열린 리다이렉트·임의 콜백 금지).
+export const LOGIN_CALLBACK_PATH = "/oauth/login/callback";
+export const LOGIN_NONCE_PARAM = "nonce";
 export const INTERACTION_COOKIE = "_interaction";
 // 서버 interaction 레코드의 purpose(로그인 경로). 해제 경로의 "disconnect"와 구분한다.
 export const LOGIN_INTERACTION_PURPOSE = "login";
@@ -198,11 +201,12 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
     if (!result.ok) return denied();
     if (typeof finishInteraction !== "function") return unavailable();
     // 계약 §10.2 G1 2단계: interaction·AuthTx·동의 세대를 한 TransactWrite로 정한다. 실패하면 세션을 만들지 않는다.
-    if (typeof rec.cid !== "string" || rec.cid === "" || typeof result.interactionUid !== "string"
+    // interactionUid는 쿠키 uid다. 핸드오프 행은 uid를 싣지 않는다(G2 필드 목록). 결합은 bindingHash(uid 포함)가 맡는다.
+    if (typeof rec.cid !== "string" || rec.cid === "" || typeof cookieUid !== "string"
       || typeof rec.resource !== "string" || rec.resource === "" || typeof rec.scope !== "string" || rec.scope === "") return restartDenied();
     try {
       await step2.commit({
-        cookieUid, interactionUid: result.interactionUid, transactionId: rec.cid, accountId: result.accountId,
+        cookieUid, interactionUid: cookieUid, transactionId: rec.cid, accountId: result.accountId,
         clientId: result.clientId, consentedAt: result.consentedAt, consentRef: sha256Hex(nonce),
         resource: rec.resource, scope: rec.scope, now: now(),
       });

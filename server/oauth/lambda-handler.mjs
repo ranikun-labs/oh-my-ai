@@ -38,11 +38,14 @@ export async function defaultLoadGetParameter() {
 }
 
 // 운영 의존성 묶음. syncState는 시계 판독기(clock-sync.mjs)를 쓴다. 판독기가 "unknown"이면 동의·발급·해제 쓰기가 거부된다(fail-closed).
-export async function defaultLoadDeps(clock) {
+// 로그인 의존성(핸드오프 소비·interaction 읽기·2단계)은 env에서 만든다(RPL-447 G1). 로그인 설정이 없으면 빈 채로 두고, 그 단계는 503이다.
+export async function defaultLoadDeps(clock, env = {}) {
   const { defaultLoadSdk } = await import("./runtime-verifier.mjs");
+  const { loginDepsFromEnv } = await import("./assemble.mjs");
   const sdk = await defaultLoadSdk();
   const getParameter = await defaultLoadGetParameter();
-  return { dynamoClient: sdk.client, commands: sdk.commands, getParameter, syncState: () => clock.state() };
+  const login = loginDepsFromEnv(env, { client: sdk.client, commands: sdk.commands });
+  return { dynamoClient: sdk.client, commands: sdk.commands, getParameter, syncState: () => clock.state(), ...login };
 }
 
 // 콜드 스타트에 한 번 만든다. 요청마다 beginInvocation으로 기준점을 다시 잡는다(동결된 실행 환경의 시간 공백을 역행·불연속으로 오판하지 않도록).
@@ -84,4 +87,4 @@ export function createOAuthLambdaEntry({ env, loadDeps, assemble = lazyAssemble,
 }
 
 // 배포 진입점: process.env로 한 번 조립한다.
-export const handler = createOAuthLambdaEntry({ env: process.env, loadDeps: () => defaultLoadDeps(clock), clock });
+export const handler = createOAuthLambdaEntry({ env: process.env, loadDeps: () => defaultLoadDeps(clock, process.env), clock });
