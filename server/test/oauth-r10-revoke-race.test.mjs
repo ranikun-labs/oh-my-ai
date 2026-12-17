@@ -347,3 +347,34 @@ describe("O472-R19 · 확정 트랜잭션과 확정 전·후 경쟁 (adapter)", 
     assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "grant는 살아 있다");
   });
 });
+
+// O472-R20 · 확정과 회전 충돌은 회전만 거부하고 grant를 남긴다. 확정 뒤 삭제의 일반 오류는 재시도 가능한 오류로 닫는다.
+describe("O472-R20 · 확정과 회전 충돌 → invalid_grant, grant 보존 / 확정 뒤 일반 오류 → 재시도 가능 (adapter)", () => {
+  test("R20-M01 확정(폐기 의도)과 회전이 같은 미소비 RT에서 충돌하면 회전만 invalid_grant로 거부하고 grant는 남긴다(재사용 탐지 아님)", async () => {
+    const ddb = r19Setup([{ pk: rtPk("rt-x"), chain: rtPk("rt-x"), revokeRequested: T }]);
+    // 확정된 폐기 의도와 회전의 쓰기가 rt-x 레코드에서 충돌하는 사유를 주입한다(아무것도 쓰지 않음).
+    ddb.client.txReasonsNext = (items) => items.map((i) => (i.Update?.Key?.pk === rtPk("rt-x") ? "TransactionConflict" : "None"));
+    const factory = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: TOK, now: () => T });
+    let err;
+    try {
+      await runInRotationScope(async () => {
+        await factory("RefreshToken").consume("rt-x");
+        await factory("RefreshToken").upsert("rt-y", { grantId: "g-r10", accountId: ACC, clientId: CLI }, 3600);
+      });
+    } catch (e) { err = e; }
+    assert.equal(err?.name, "InvalidGrant", "확정과 충돌한 회전은 invalid_grant로 거부한다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "grant를 폐기하지 않는다(재사용 탐지 아님)");
+    assert.notEqual(ddb.rawGet(TOK, { pk: rtPk("rt-x") }), undefined, "폐기 진행 중 RT 기록은 그대로다");
+  });
+
+  test("R20-N1 확정 뒤 미소비 RT 삭제가 일반 오류로 실패하면 재시도 가능한 오류(StorageUnavailableError)로 닫는다", async () => {
+    const ddb = r19Setup([{ pk: rtPk("rt-x"), chain: rtPk("rt-x") }]);
+    const client = { send: async (cmd) => {
+      if (cmd instanceof fakeCommands.DeleteCommand && cmd.input.Key.pk === rtPk("rt-x")) throw Object.assign(new Error("injected delete failure"), { name: "InternalServerError" });
+      return ddb.client.send(cmd);
+    } };
+    const adapter = createDynamoAdapterFactory({ client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await assert.rejects(() => runInRevocationScope(() => adapter.destroy("rt-x")), (e) => e instanceof StorageUnavailableError);
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "grant는 살아 있다");
+  });
+});

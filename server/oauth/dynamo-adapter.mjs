@@ -486,8 +486,16 @@ class DynamoAdapter {
       if (consumeCode && consumeCode !== "None" && !isThrottle(consumeCode)) {
         // O472-R11-M01: 소비할 RT가 없어졌다면(/revoke로 삭제된 RT의 회전 요청) 재사용 증거가 아니다.
         // 이 경우 추가 발급만 거부하고 Grant·AT는 건드리지 않는다(계약 맞춤). 소비 기록이 있거나 미소비 경합이면 기존대로 폐기한다.
-        if (consumePk !== undefined && await this.rtAbsent(consumePk)) {
-          throw new errors.InvalidGrant({ detail: "폐기된 refresh token으로 회전할 수 없다" });
+        if (consumePk !== undefined) {
+          // O472-R20-M01: 폐기 진행 중인(의도 또는 사슬 표식이 있는) 미소비 RT의 회전 경합은 재사용 탐지가 아니다.
+          // grant를 폐기하지 않고 회전만 거부한다. 소비된 RT의 재사용은 아래 기존 경로(grant 폐기)를 그대로 탄다.
+          const row = await this.rawGet(consumePk);
+          if (row === undefined) throw new errors.InvalidGrant({ detail: "폐기된 refresh token으로 회전할 수 없다" });
+          const chain = typeof row.chain === "string" ? row.chain : undefined;
+          const chainMarked = chain !== undefined && (await this.rawGet(pkFor("RevokedChain", chain))) !== undefined;
+          if (row.consumed === undefined && (row.revokeRequested !== undefined || chainMarked)) {
+            throw new errors.InvalidGrant({ detail: "폐기 진행 중인 refresh token의 회전을 거부한다(grant 유지)" });
+          }
         }
         await this.revokeGrantRecord(grantId);
         throw new ConsumeConflictError();
@@ -639,7 +647,7 @@ class DynamoAdapter {
       }));
       return; // 미소비 RT를 지웠다. 의도 표식도 함께 사라진다.
     } catch (err) {
-      if (err?.name !== "ConditionalCheckFailedException") throw err;
+      if (err?.name !== "ConditionalCheckFailedException") throw new StorageUnavailableError(err); // O472-R20-N1: 재시도 가능 오류(503)
     }
     await this.discardRacingChain(pk);
   }
