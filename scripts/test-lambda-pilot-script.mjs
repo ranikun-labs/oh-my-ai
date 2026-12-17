@@ -41,6 +41,8 @@ for a in "$@"; do
         if grep -q OHMYAI_GITHUB_TOKEN "$f"; then echo ENV_HAS_GH_TOKEN >> "$FAKE_LOG"; fi
         if grep -q OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST "$f"; then echo ENV_HAS_KNOW_ALLOWLIST >> "$FAKE_LOG"; fi
         if grep -q OH_MY_AI_BETA_MODE "$f"; then echo ENV_HAS_BETA >> "$FAKE_LOG"; fi
+        if grep -q OAUTH_MCP_AUTH "$f"; then echo ENV_HAS_MCP_AUTH >> "$FAKE_LOG"; fi
+        if grep -q OAUTH_RESOURCE_METADATA_URL "$f"; then echo ENV_HAS_PRM_URL >> "$FAKE_LOG"; fi
         if [ -n "$FAKE_KNOW_EXPECT" ] && grep -qF -- "$(printf '"OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST":"%s"' "$FAKE_KNOW_EXPECT")" "$f"; then echo ENV_KNOW_EXACT >> "$FAKE_LOG"; fi
       fi ;;
   esac
@@ -787,4 +789,32 @@ test("RPL-357 K7 FAIL→PASS: 허용 목록의 쉼표 뒤 공백은 정규화해
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.calls, /ENV_KNOW_EXACT/);
   assert.match(r.stderr, /레포 2개/);
+});
+
+// ---- RPL-525: 선택 OAuth 입력 두 개는 입력이 있을 때만 함수 환경에 넣는다(기본 OFF).
+test("RPL-525 P1 FAIL→PASS: OAUTH_MCP_AUTH 입력이 없으면 함수 환경에 키를 넣지 않는다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.calls, /ENV_HAS_MCP_AUTH/);
+  assert.doesNotMatch(r.calls, /ENV_HAS_PRM_URL/);
+});
+
+test("RPL-525 P2 FAIL→PASS: OAUTH_MCP_AUTH·OAUTH_RESOURCE_METADATA_URL 입력이 있으면 함수 환경에 전달한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], {
+    fnExists: 1,
+    extraEnv: { OAUTH_MCP_AUTH: "on", OAUTH_RESOURCE_METADATA_URL: "https://mcp.example.invalid/.well-known/oauth-protected-resource" },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls, /ENV_HAS_MCP_AUTH/);
+  assert.match(r.calls, /ENV_HAS_PRM_URL/);
+  assert.equal(r.stdout.includes("on") && r.stdout.includes("mcp.example.invalid"), false, "값은 출력하지 않는다");
+});
+
+test("RPL-525 P3: OAUTH_MCP_AUTH 값이 on/off가 아니면 AWS 쓰기 전에 중단한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { OAUTH_MCP_AUTH: "on;rm" } });
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, WRITE_CALL);
 });

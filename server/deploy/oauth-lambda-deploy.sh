@@ -23,22 +23,23 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-TAG_PROJECT="remote-harness-pilot"
-TAG_MANAGED="script"
+# 소유 태그 기대값(키·값 한 쌍). DEV 실제 AWS 실행 역할의 태그는 RanikunRuntime=password-dev 하나뿐이다 (RPL-525).
+# 다르면 OAUTH_TAG_KEY·OAUTH_TAG_VALUE로 넘긴다. 태그가 기대값과 다르면 지금처럼 거부한다.
+TAG_KEY="${OAUTH_TAG_KEY:-RanikunRuntime}"
+TAG_VALUE="${OAUTH_TAG_VALUE:-password-dev}"
 TAG_COMPONENT="oauth-lambda"
 FUNCTION_TIMEOUT=10        # 초. lambda-entry.mjs의 응답 목표 10초와 맞춘다 (RESPONSE_DEADLINE_MS 9000)
 FUNCTION_MEMORY=256        # MB
 RUNTIME="nodejs22.x"
 ARCHITECTURE="arm64"
 HANDLER="server/oauth/lambda-handler.handler"
-LOG_RETENTION_DAYS=7
 # 패키지 입력. lambda-pilot.sh의 PACKAGE_PATHS 중 OAuth 핸들러가 import하는 범위만 담는다(server/oauth는 server/ 밖을 import하지 않는다).
 PACKAGE_PATHS=(server/oauth server/package.json server/package-lock.json)
 
 ACCOUNT="${LAMBDA_PILOT_ACCOUNT:-}"
 REGION="${LAMBDA_PILOT_REGION:-ap-northeast-2}"
 PROFILE="${LAMBDA_PILOT_PROFILE:-}"
-NAME="${LAMBDA_PILOT_OAUTH_NAME:-ranikun-remote-harness-pilot-oauth}"
+NAME="${LAMBDA_PILOT_OAUTH_NAME:-dev-platform-oauth}"
 ENABLED="${OAUTH_LAMBDA_ENABLE:-0}"
 
 COMMAND=""
@@ -68,7 +69,7 @@ usage() {
   --account A        AWS 계정 ID (또는 LAMBDA_PILOT_ACCOUNT)
   --region R         리전, 기본 ap-northeast-2 (또는 LAMBDA_PILOT_REGION)
   --profile P        AWS 프로필 (또는 LAMBDA_PILOT_PROFILE)
-  --name N           함수 이름, 기본 ranikun-remote-harness-pilot-oauth (또는 LAMBDA_PILOT_OAUTH_NAME)
+  --name N           함수 이름, 기본 dev-platform-oauth (또는 LAMBDA_PILOT_OAUTH_NAME). 실행 역할은 OAUTH_EXEC_ROLE로 준다
 환경변수(값은 출력하지 않는다): 필수 OAUTH_ISSUER(기본 https://oauth.devai.ranikunlabs.com) OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM, 선택 OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL
 EOF
 }
@@ -149,7 +150,15 @@ validate_inputs() {
   [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || die "--account(또는 LAMBDA_PILOT_ACCOUNT)는 12자리 계정 ID여야 합니다."
   [[ "$REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || die "리전 형식이 올바르지 않습니다."
   [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,39}$ ]] || die "--name은 영문·숫자·하이픈 40자 이내여야 합니다."
+  # 실행 역할 이름: 입력(OAUTH_EXEC_ROLE)이 있으면 그 이름, 없으면 기존 규칙 <함수명>-<리전>-exec (RPL-525).
   local role="$NAME-$REGION-exec"
+  if [ -n "${OAUTH_EXEC_ROLE:-}" ]; then
+    [[ "$OAUTH_EXEC_ROLE" =~ ^[A-Za-z0-9+=,.@_-]{1,64}$ ]] || die "OAUTH_EXEC_ROLE 형식이 올바르지 않습니다(IAM 역할 이름 문자만, 64자 이내)."
+    role="$OAUTH_EXEC_ROLE"
+  fi
+  # 키는 따옴표·공백이 없어야 JMESPath 질의에 안전하게 넣을 수 있다.
+  [[ "$TAG_KEY" =~ ^[A-Za-z0-9_.:/+=@-]{1,128}$ ]] || die "OAUTH_TAG_KEY 형식이 올바르지 않습니다."
+  [[ "$TAG_VALUE" =~ ^[A-Za-z0-9._:/=+@-]{1,256}$ ]] || die "OAUTH_TAG_VALUE 형식이 올바르지 않습니다."
   [ "${#role}" -le 64 ] || die "--name이 너무 깁니다 (역할 이름 64자 제한)."
   [[ "$OAUTH_TOKEN_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_TOKEN_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
   [[ "$OAUTH_ACCOUNT_STATUS_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_ACCOUNT_STATUS_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
@@ -157,6 +166,8 @@ validate_inputs() {
   [[ "$OAUTH_ISSUER" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "환경변수 OAUTH_ISSUER가 https origin 형식이 아닙니다 (값은 출력하지 않음)."
   [[ "$OAUTH_CLIENT_ID" =~ ^[A-Za-z0-9_.:-]{3,128}$ ]] || die "환경변수 OAUTH_CLIENT_ID가 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
   [[ "$OAUTH_CONSENT_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_CONSENT_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
+  # 정본 M-2와 IAM 범위는 oauth-state 한 테이블이다. 다른 테이블을 넣으면 실행 중에 IAM 거부가 난다. 여기서 미리 막는다.
+  [ "$OAUTH_CONSENT_TABLE" = "$OAUTH_TOKEN_TABLE" ] || die "OAUTH_CONSENT_TABLE과 OAUTH_TOKEN_TABLE은 같은 테이블이어야 합니다 (값은 출력하지 않음)."
   [[ "$OAUTH_PROVIDER_JWK_PARAM" =~ ^/?[A-Za-z0-9_./-]{1,512}$ ]] || die "환경변수 OAUTH_PROVIDER_JWK_PARAM이 없거나 Parameter 이름 형식이 아닙니다 (값은 출력하지 않음)."
   [[ "$OAUTH_COOKIE_KEYS_PARAM" =~ ^/?[A-Za-z0-9_./-]{1,512}$ ]] || die "환경변수 OAUTH_COOKIE_KEYS_PARAM이 없거나 Parameter 이름 형식이 아닙니다 (값은 출력하지 않음)."
   # 연결 해제용 두 값은 함께 있거나 함께 없어야 한다.
@@ -194,27 +205,24 @@ log_group_exists() {
 }
 
 function_owned() {
-  local arn p m
+  local arn v
   arn="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" --query FunctionArn --output text)" \
     || die "함수 ARN을 읽지 못했습니다."
-  p="$(aws_probe aws_cli lambda list-tags --resource "$arn" --query Tags.Project --output text)" || die "함수 태그를 읽지 못했습니다."
-  m="$(aws_probe aws_cli lambda list-tags --resource "$arn" --query Tags.ManagedBy --output text)" || die "함수 태그를 읽지 못했습니다."
-  [ "$p" = "$TAG_PROJECT" ] && [ "$m" = "$TAG_MANAGED" ]
+  v="$(aws_probe aws_cli lambda list-tags --resource "$arn" --query "Tags.\"$TAG_KEY\"" --output text)" || die "함수 태그를 읽지 못했습니다."
+  [ "$v" = "$TAG_VALUE" ]
 }
 
 role_owned() {
-  local p m
-  p="$(aws_probe aws_cli iam list-role-tags --role-name "$ROLE" --query "Tags[?Key=='Project'].Value | [0]" --output text)" || die "역할 태그를 읽지 못했습니다."
-  m="$(aws_probe aws_cli iam list-role-tags --role-name "$ROLE" --query "Tags[?Key=='ManagedBy'].Value | [0]" --output text)" || die "역할 태그를 읽지 못했습니다."
-  [ "$p" = "$TAG_PROJECT" ] && [ "$m" = "$TAG_MANAGED" ]
+  local v
+  v="$(aws_probe aws_cli iam list-role-tags --role-name "$ROLE" --query "Tags[?Key=='$TAG_KEY'].Value | [0]" --output text)" || die "역할 태그를 읽지 못했습니다."
+  [ "$v" = "$TAG_VALUE" ]
 }
 
 log_group_owned() {
-  local arn p m
+  local arn v
   arn="arn:aws:logs:$REGION:$ACCOUNT:log-group:$LOG_GROUP"
-  p="$(aws_probe aws_cli logs list-tags-for-resource --resource-arn "$arn" --query tags.Project --output text)" || die "로그 그룹 태그를 읽지 못했습니다."
-  m="$(aws_probe aws_cli logs list-tags-for-resource --resource-arn "$arn" --query tags.ManagedBy --output text)" || die "로그 그룹 태그를 읽지 못했습니다."
-  [ "$p" = "$TAG_PROJECT" ] && [ "$m" = "$TAG_MANAGED" ]
+  v="$(aws_probe aws_cli logs list-tags-for-resource --resource-arn "$arn" --query "tags.\"$TAG_KEY\"" --output text)" || die "로그 그룹 태그를 읽지 못했습니다."
+  [ "$v" = "$TAG_VALUE" ]
 }
 
 # 쓰기 전 점검. 하나라도 어긋나면 아무것도 바꾸지 않고 중단한다.
@@ -227,9 +235,9 @@ preflight_oauth() {
   fi
   role_exists || die "실행 역할 $ROLE 이(가) 없습니다. server/deploy/OAUTH-LAMBDA.md의 Owner 게이트로 먼저 만드세요. 아무것도 바꾸지 않았습니다."
   role_owned || die "실행 역할 $ROLE 의 소유 태그가 다릅니다. 아무것도 바꾸지 않았습니다."
-  if log_group_exists; then
-    log_group_owned || die "로그 그룹 $LOG_GROUP 의 소유 태그가 다릅니다. 아무것도 바꾸지 않았습니다."
-  fi
+  # 로그 그룹은 Terraform이 소유한다. 스크립트는 만들거나 태그·보존 기간을 바꾸지 않고 읽기 확인만 한다 (RPL-525).
+  log_group_exists || die "로그 그룹 $LOG_GROUP 이(가) 없습니다. Terraform이 먼저 만들어야 합니다. 아무것도 바꾸지 않았습니다."
+  log_group_owned || die "로그 그룹 $LOG_GROUP 의 소유 태그가 다릅니다. 아무것도 바꾸지 않았습니다."
   ROLE_ARN="$(aws_probe aws_cli iam get-role --role-name "$ROLE" --query Role.Arn --output text)" || die "역할 ARN을 읽지 못했습니다."
   log "사전 점검 통과 (함수·역할·로그 그룹 소유 확인, 공개 URL 없음)"
 }
@@ -280,17 +288,6 @@ SMOKE_JS
   log "OAuth 핸들러 실행 점검 통과 (기본 응답 503)"
 }
 
-ensure_log_group() {
-  if log_group_exists; then
-    log "로그 그룹 존재: $LOG_GROUP (소유 확인 통과)"
-  else
-    aws_cli logs create-log-group --log-group-name "$LOG_GROUP" \
-      --tags "Project=$TAG_PROJECT,ManagedBy=$TAG_MANAGED" >/dev/null
-    record "로그 그룹 $LOG_GROUP"
-  fi
-  aws_cli logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$LOG_RETENTION_DAYS" >/dev/null
-}
-
 # 환경변수 파일. 조립이 읽는 이름만 넣는다. 값은 형식 검사를 통과한 문자열이라 JSON에 그대로 넣어도 안전하다.
 write_env_file() {
   ENV_FILE="$TMP_DIR/env.json"
@@ -314,7 +311,7 @@ create_function() {
     --role "$ROLE_ARN" --runtime "$RUNTIME" --handler "$HANDLER" \
     --architectures "$ARCHITECTURE" --memory-size "$FUNCTION_MEMORY" --timeout "$FUNCTION_TIMEOUT" \
     --zip-file "fileb://$PKG_ZIP" --environment "file://$ENV_FILE" --description "src=$DEPLOY_SHA" \
-    --tags "Project=$TAG_PROJECT,ManagedBy=$TAG_MANAGED,Component=$TAG_COMPONENT" >/dev/null \
+    --tags "$TAG_KEY=$TAG_VALUE,Component=$TAG_COMPONENT" >/dev/null \
     || die "함수 생성 실패. 자세한 오류는 위 AWS 출력을 보세요."
   record "Lambda 함수 $NAME (공개 URL 없음, 동시 실행 상한 없음)"
   aws_cli lambda wait function-active --function-name "$NAME"
@@ -348,7 +345,6 @@ cmd_deploy_oauth() {
   preflight_oauth
   build_package
   smoke_check_oauth
-  ensure_log_group
   write_env_file
   if function_exists; then
     update_function

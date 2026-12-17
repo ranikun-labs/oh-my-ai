@@ -27,8 +27,7 @@ function setup(identityFor) {
   const invites = createInviteStore(opts);
   const accounts = new Map();
   const identityPort = identityFor ? identityFor(accounts) : {
-    async getSignupState(id) { return accounts.has(id) ? "completed" : "not_started"; },
-    async findAccountByApplicationId(id) { return accounts.has(id) ? { accountId: accounts.get(id) } : null; },
+    async getSignupState(id) { return { state: accounts.has(id) ? "completed" : "not_started", accountId: accounts.get(id) }; },
   };
   const signup = createSignupStore({ ...opts, identityPort });
   const dump = () => JSON.stringify(fake.dump());
@@ -101,11 +100,10 @@ test("정상 가입 완료: 조회 중에 여유 구간에 들어가면 쓰기 �
   assert.equal(consumed.ok, true);
   const { createSignupStore: make } = await import("../beta/signup-store.mjs");
   const racing = make({ client: s.fake.client, commands, tableName: TABLE, now: s.now, identityPort: {
-    async getSignupState() { return "completed"; },
-    async findAccountByApplicationId() {
+    async getSignupState() {
       // 사전 검사(판정 시각)는 통과한 뒤, 계정 조회 중에 시계가 여유 구간 진입 시점에 닿는다.
       s.setTime(consumed.signupTicketExpiresAt - D);
-      return { accountId: "acct-grace-race" };
+      return { state: "completed", accountId: "acct-grace-race" };
     },
   } });
   s.setTime(consumed.signupTicketExpiresAt - D - 10);
@@ -121,8 +119,7 @@ test("정상 가입 완료: 여유 구간 진입 1초 전에 쓰면 성공한다
   assert.equal(consumed.ok, true);
   const { createSignupStore: make } = await import("../beta/signup-store.mjs");
   const store = make({ client: s.fake.client, commands, tableName: TABLE, now: s.now, identityPort: {
-    async getSignupState() { return "completed"; },
-    async findAccountByApplicationId() { return { accountId: "acct-grace-3" }; },
+    async getSignupState() { return { state: "completed", accountId: "acct-grace-3" }; },
   } });
   s.setTime(consumed.signupTicketExpiresAt - D - 1);
   assert.deepEqual(await store.completeSignup({ ticket: consumed.signupTicket }), { ok: true, changed: true, status: "signed_up" });
@@ -136,8 +133,7 @@ test("부분 실패 복구: 쓰기가 여유 구간에서 막혀도 계정·권�
   assert.equal(consumed.ok, true);
   const { createSignupStore: make } = await import("../beta/signup-store.mjs");
   const failing = make({ client: s.fake.client, commands, tableName: TABLE, now: s.now, identityPort: {
-    async getSignupState() { s.setTime(consumed.signupTicketExpiresAt - D); return "completed"; },
-    async findAccountByApplicationId() { return { accountId: "acct-partial-grace" }; },
+    async getSignupState() { s.setTime(consumed.signupTicketExpiresAt - D); return { state: "completed", accountId: "acct-partial-grace" }; },
   } });
   assert.deepEqual(await failing.completeSignup({ ticket: consumed.signupTicket }), { ok: false, reason: "ticket_expired" });
   assert.equal(s.appRecord().signupState, "signup_pending", "실패 뒤 상태는 대기 그대로");
@@ -145,8 +141,7 @@ test("부분 실패 복구: 쓰기가 여유 구간에서 막혀도 계정·권�
 
   // 확정 증거(completed)가 있으면 만료 뒤에도 복구로 정리한다. 이 경로는 새 계정을 만들지 않고 기존 계정 ID만 기록한다.
   const recovering = make({ client: s.fake.client, commands, tableName: TABLE, now: s.now, identityPort: {
-    async getSignupState() { return "completed"; },
-    async findAccountByApplicationId() { return { accountId: "acct-partial-grace" }; },
+    async getSignupState() { return { state: "completed", accountId: "acct-partial-grace" }; },
   } });
   s.setTime(consumed.signupTicketExpiresAt + 3600);
   assert.deepEqual(await recovering.resolveSignupState({ ticket: consumed.signupTicket }), { action: "login" });
@@ -242,8 +237,7 @@ test("정상 가입 완료도 재시도 켜진 클라이언트에서는 쓰기 �
   assert.equal(consumed.ok, true);
   const { createSignupStore: make } = await import("../beta/signup-store.mjs");
   const store = make({ client: { send: (cmd) => s.fake.client.send(cmd), config: { maxAttempts: 2 } }, commands, tableName: TABLE, now: s.now, identityPort: {
-    async getSignupState() { return "completed"; },
-    async findAccountByApplicationId() { return { accountId: "acct-retry-guard" }; },
+    async getSignupState() { return { state: "completed", accountId: "acct-retry-guard" }; },
   } });
   const writesBefore = writes(s);
   assert.deepEqual(await store.completeSignup({ ticket: consumed.signupTicket }), { ok: false, reason: "client_unverified" });

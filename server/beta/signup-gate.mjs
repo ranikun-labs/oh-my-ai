@@ -46,6 +46,7 @@ function isConfirmedReserveResponse(res, { ticketHash, ticketExpiresAt, at }) {
 export function createSignupGate({ inviteStore, identityPort, now = nowSeconds }) {
   if (typeof inviteStore?.consumeInvite !== "function") throw new Error("inviteStore.consumeInvite 주입이 없다");
   if (typeof identityPort?.reserveSignup !== "function") throw new Error("identityPort.reserveSignup 주입이 없다");
+  if (typeof inviteStore?.recordReservedGeneration !== "function") throw new Error("inviteStore.recordReservedGeneration 주입이 없다");
 
   async function acceptInvite({ token }) {
     const consumed = await inviteStore.consumeInvite({ token });
@@ -69,6 +70,14 @@ export function createSignupGate({ inviteStore, identityPort, now = nowSeconds }
     if (!isConfirmedReserveResponse(res, { ticketHash, ticketExpiresAt: signupTicketExpiresAt, at: now() })) {
       return { ok: false, reason: "reserve_unconfirmed" };
     }
+    // 세대를 신청 항목에 남긴 뒤에만 티켓을 돌려준다. 기록하지 못하면 티켓을 주지 않는다(fail-closed, 복구는 Owner 재발급).
+    let recorded = false;
+    try {
+      recorded = await inviteStore.recordReservedGeneration({ email, applicationId, ticketHash, generation: res.generation });
+    } catch {
+      recorded = false;
+    }
+    if (recorded !== true) return { ok: false, reason: "reserve_unconfirmed" };
     return { ok: true, email, name, signupTicket, signupTicketExpiresAt, generation: res.generation };
   }
 

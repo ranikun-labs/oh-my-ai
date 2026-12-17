@@ -7,7 +7,7 @@
 OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 꺼짐 상태로 배포할 수 있는 경로를 추가했다.
 
 - 스크립트: `server/deploy/oauth-lambda-deploy.sh`. `--enable` 또는 `OAUTH_LAMBDA_ENABLE=1`이 있을 때만 동작한다. 없으면 AWS를 한 번도 부르지 않고 0으로 끝난다.
-- 함수 이름 기본값: `ranikun-remote-harness-pilot-oauth`. 핸들러: `server/oauth/lambda-handler.handler`.
+- 함수 이름 기본값: `dev-platform-oauth`(DEV 실제 대상, RPL-525). 핸들러: `server/oauth/lambda-handler.handler`.
 - MCP 배포(`server/deploy/lambda-pilot.sh`)와 그 CI workflow는 바꾸지 않았다. OAuth 경로는 CI에 연결되어 있지 않다.
 
 ### 공개 URL은 만들지 않는다 (의도)
@@ -152,7 +152,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 }
 ```
 
-- E20. 로그 그룹 생성은 배포 역할이 한다 (스크립트의 `ensure_log_group`). 실행 역할에는 없다. MCP 역할과 같은 방식이다.
+- E20. 로그 그룹 `/aws/lambda/<이름>`은 Terraform이 만든다(보존 14일, 태그 `RanikunRuntime=password-dev`). 배포 스크립트는 만들거나 태그·보존 기간을 바꾸지 않고, 없으면 중단하며 소유 태그만 읽어 확인한다. 실행 역할에는 로그 그룹 생성 권한이 없다.
 
 ### E. 현재 허용하지 않는 것
 
@@ -221,7 +221,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 주의:
 - 배포 역할에 IAM 쓰기 권한은 넣지 않는다. 실행 역할은 Owner가 미리 만든다 (스크립트가 역할을 만들지 않는다).
-- 실행 역할 `ranikun-remote-harness-pilot-oauth-<리전>-exec`의 DynamoDB·로그 정책(§3)도 Owner가 미리 적용해야 한다. 이 스크립트는 역할 정책을 쓰지 않는다.
+- 실행 역할 `dev-platform-oauth-exec`의 DynamoDB·로그 정책(§3)도 Owner가 미리 적용해야 한다. 이 스크립트는 역할 정책을 쓰지 않는다.
 - `LogGroupDescribe` 문장의 리소스 형태는 **UNKNOWN**이다 (기존 문서와 같은 한계).
 
 ## 5. 환경변수 (이름만)
@@ -261,3 +261,20 @@ Owner 승인 전 필요한 것:
 - MCP 함수에 `OAUTH_MCP_AUTH`를 켜면 MCP 함수도 토큰·계정 테이블을 읽는다 (`server/src/lambda.mjs`, `server/oauth/runtime-verifier.mjs`). 그 권한은 MCP 실행 역할 쪽의 별도 초안이 필요하다. 이 문서는 OAuth 함수만 다룬다.
 - 커스텀 도메인(PR #465)은 이 경로와 겹치지 않는다. 그 PR의 `lambda-pilot.sh` 변경과 충돌하지 않도록 이 경로는 별도 스크립트로 만들었다. 공개 노출 연결은 후속 PR이다.
 - 드레인 (`scheduled-drain.mjs`) 연결은 CICD 몫이다 (NOT_RUN).
+
+## 7. DEV 함수 이름과 실행 역할 입력 예 (RPL-525)
+
+- 실제 DEV 함수 이름은 `dev-platform-oauth`이고, 실행 역할은 `dev-platform-oauth-exec`다(Infra 확인, 2026-12-16 Apply로 생성).
+- 기본 규칙(`<함수명>-<리전>-exec`)은 이 역할을 찾지 못한다(`dev-platform-oauth-ap-northeast-2-exec`를 찾는다). 그래서 `OAUTH_EXEC_ROLE`로 역할 이름을 준다. 역할을 빼먹으면 그 이름을 찾다가 없어서 쓰기 전에 중단한다.
+- 함수 이름 기본값은 `dev-platform-oauth`로 바꿨다(RPL-525). 이름을 생략하면 DEV 함수가 대상이다. 다른 함수를 가리키려면 `--name`을 명시한다.
+- 예시(값은 운영 세션에서 채운다, 계정 ID는 여기에 쓰지 않는다):
+
+```bash
+OAUTH_EXEC_ROLE=dev-platform-oauth-exec \
+server/deploy/oauth-lambda-deploy.sh deploy --enable --account <AWS 계정 ID> --name dev-platform-oauth
+```
+
+- 태그 기대값: 스크립트 기본은 `RanikunRuntime=password-dev`다(DEV 실제 실행 역할 태그를 AWS에서 확인한 값, RPL-525). 키·값은 `OAUTH_TAG_KEY`, `OAUTH_TAG_VALUE`로 넘긴다. 기대값과 다르면 거부한다.
+- 테이블: `OAUTH_CONSENT_TABLE`과 `OAUTH_TOKEN_TABLE`은 같은 테이블(oauth-state)이어야 하며, 다르면 배포 전에 거부한다.
+- 확인된 불일치(보고용): platform-infra `origin/main`의 `devai-api-domains.tf:136`은 OAuth 허용 ARN을 아직 `ranikun-remote-harness-pilot-oauth`로 고정한다. `dev-platform-oauth`와 맞지 않는다. 라우트 연결 전에 Infra가 맞춰야 한다.
+- 입력이 없으면 기존 규칙을 그대로 쓴다. 역할 이름 형식이 잘못되면 AWS 쓰기 전에 중단한다.

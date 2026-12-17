@@ -24,10 +24,8 @@ function setup({ identity } = {}) {
   const accounts = new Map();
   const identityPort = identity ?? {
     async getSignupState(applicationId) {
-      return accounts.has(applicationId) ? "completed" : "not_started";
-    },
-    async findAccountByApplicationId(applicationId) {
-      return accounts.has(applicationId) ? { accountId: accounts.get(applicationId) } : null;
+      if (!accounts.has(applicationId)) return { state: "not_started" };
+      return { state: "completed", accountId: accounts.get(applicationId) };
     },
   };
   const signup = createSignupStore({ ...opts, identityPort });
@@ -131,10 +129,9 @@ test("티켓 만료 경계와 가입 완료가 경합하면 만료 뒤의 완료
   const { ticket, ticketExpiresAt } = await s.consumed();
   // Identity 조회 중에 시계가 만료 시각에 도달하는 상황을 만든다.
   const racingIdentity = {
-    async getSignupState() { return "completed"; },
-    async findAccountByApplicationId() {
+    async getSignupState() {
       s.setTime(ticketExpiresAt);
-      return { accountId: "acct-boundary-1" };
+      return { state: "completed", accountId: "acct-boundary-1" };
     },
   };
   const { createSignupStore: make } = await import("../beta/signup-store.mjs");
@@ -148,10 +145,9 @@ test("만료 여유 구간 진입 1초 전(판정 + δ < 만료)에 조회가 �
   const s = setup();
   const { ticket, ticketExpiresAt } = await s.consumed();
   const justBefore = {
-    async getSignupState() { return "completed"; },
-    async findAccountByApplicationId() {
+    async getSignupState() {
       s.setTime(ticketExpiresAt - EXPIRY_GRACE_SECONDS - 1);
-      return { accountId: "acct-boundary-2" };
+      return { state: "completed", accountId: "acct-boundary-2" };
     },
   };
   const { createSignupStore: make } = await import("../beta/signup-store.mjs");

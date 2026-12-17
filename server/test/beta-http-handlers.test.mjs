@@ -31,6 +31,7 @@ function setup({ flagOn = true, counting = false } = {}) {
   const countedInvite = {
     inspectInvite: (...a) => { calls.inspect += 1; return inviteStore.inspectInvite(...a); },
     consumeInvite: (...a) => { calls.consume += 1; return inviteStore.consumeInvite(...a); },
+    recordReservedGeneration: (...a) => inviteStore.recordReservedGeneration(...a),
   };
   const gateInvite = counting ? countedInvite : inviteStore;
   const gate = createSignupGate({ inviteStore: gateInvite, identityPort: okIdentity(), now: () => t });

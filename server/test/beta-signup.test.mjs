@@ -29,13 +29,10 @@ function setup() {
     malformed: false,
     async getSignupState(applicationId) {
       if (this.fail) throw new Error("identity unavailable");
-      return accounts.has(applicationId) ? "completed" : "not_started";
-    },
-    async findAccountByApplicationId(applicationId) {
+      if (!accounts.has(applicationId)) return { state: "not_started" };
       this.calls.push(applicationId);
-      if (this.fail) throw new Error("identity unavailable");
-      if (this.malformed) return { accountId: "bad id with spaces@example.com" };
-      return accounts.has(applicationId) ? { accountId: accounts.get(applicationId) } : null;
+      if (this.malformed) return { state: "completed", accountId: "bad id with spaces@example.com" };
+      return { state: "completed", accountId: accounts.get(applicationId) };
     },
   };
   const signup = createSignupStore({ ...opts, identityPort });

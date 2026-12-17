@@ -21,15 +21,13 @@ function scriptedIdentity(states, accounts) {
   const seen = [];
   return {
     seen,
-    async getSignupState(applicationId) {
-      seen.push(applicationId);
+    async getSignupState(applicationId, ownerEmail) {
+      seen.push({ applicationId, ownerEmail });
       const v = states[Math.min(i, states.length - 1)];
       i += 1;
       if (v instanceof Error) throw v;
-      return v;
-    },
-    async findAccountByApplicationId(applicationId) {
-      return accounts.has(applicationId) ? { accountId: accounts.get(applicationId) } : null;
+      if (v === "completed") return { state: v, accountId: accounts.get(applicationId) ?? null };
+      return { state: v };
     },
   };
 }
@@ -133,14 +131,25 @@ test("경합 C: 조회 none → 새 티켓 기록 → 재조회도 none이면 �
   assert.equal((await s.signup.resolveSignupState({ ticket: r.ticket })).action, "resume_signup");
 });
 
-test("Owner 복구는 identity.getSignupState를 신청 ID로만 부른다(이메일을 넘기지 않는다)", async () => {
+// 계약 origin/main 482행: 소유권 검증 입력은 ownerEmail(정규화 이메일)이 필수(MUST)다. 신청 ID와 함께 넘긴다.
+test("Owner 복구는 identity.getSignupState에 신청 ID와 정규화 이메일을 함께 넘긴다(계약 482행)", async () => {
   const s = setup(["not_started", "not_started"]);
   const { applicationId } = await s.consumedExpired();
   await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
-  for (const id of s.identityPort.seen) {
-    assert.equal(id, applicationId);
-    assert.equal(id.includes("@"), false);
+  assert.ok(s.identityPort.seen.length >= 1);
+  for (const call of s.identityPort.seen) {
+    assert.equal(call.applicationId, applicationId);
+    assert.equal(call.ownerEmail, EMAIL.toLowerCase());
   }
+});
+
+// 소유 이메일은 Identity 호출 입력으로만 쓴다. Identity가 실패해도 오류 메시지에 이메일 원문이 나오면 안 된다.
+test("Identity 조회가 실패해도 오류 응답에 이메일 원문이 나오지 않는다", async () => {
+  const s = setup([new Error(`identity down for ${EMAIL}`)]);
+  await s.consumedExpired();
+  const r = await s.operator.recoverSignupTicket(s.owner, { email: EMAIL });
+  assert.equal(r.ok, false);
+  assert.equal(JSON.stringify(r).includes(EMAIL), false);
 });
 
 // B-DM01: 롤백은 티켓 세대 전체(해시·만료·발급)를 되돌려야 한다. 만료된 티켓 A가 새 유효기간을 얻어 살아나면 안 된다.

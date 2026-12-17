@@ -14,7 +14,7 @@
 // 상태 순서: consumed(초대 토큰 소비) → signup_pending(가입 티켓) → signed_up(계정 연결 기록). 앞으로만 간다.
 //
 // 기능별 IAM 분리는 인프라 PR의 몫이다. 이 모듈은 주입받은 DynamoDB 클라이언트와 identityPort만 쓴다.
-import { SIGNUP_STATE, createTable, isLive, lookupAccount, lookupSignupState, markSignedUp, nowSeconds, signupTicketPk, verifyNoRetryClient } from "./common.mjs";
+import { SIGNUP_STATE, createTable, isLive, lookupSignupState, markSignedUp, normalizeEmail, nowSeconds, signupTicketPk, verifyNoRetryClient } from "./common.mjs";
 import { hashInviteToken, isWellFormedInviteToken } from "./invite-token.mjs";
 
 export function createSignupStore({ client, commands, tableName, identityPort, now = nowSeconds }) {
@@ -48,20 +48,16 @@ export function createSignupStore({ client, commands, tableName, identityPort, n
     if (app.signupState === SIGNUP_STATE.SIGNED_UP) return { action: "login" };
     if (app.signupState !== SIGNUP_STATE.PENDING) return { action: "invalid", reason: "not_pending" };
 
-    let state;
+    let looked;
     try {
-      state = await lookupSignupState(identityPort, app.applicationId);
+      looked = await lookupSignupState(identityPort, app.applicationId, normalizeEmail(app.email));
     } catch {
       return { action: "unavailable" };
     }
+    const state = looked.state;
     if (state === "completed") {
-      // 부분 실패 복구: 확정 증거가 있을 때만 계정 ID를 받아 상태만 정리한다. 만료 검사는 하지 않는다.
-      let accountId;
-      try {
-        accountId = await lookupAccount(identityPort, app.applicationId);
-      } catch {
-        return { action: "unavailable" };
-      }
+      // 부분 실패 복구: 확정 증거(completed 응답의 계정 ID)가 있을 때만 상태만 정리한다. 만료 검사는 하지 않는다.
+      const accountId = looked.accountId;
       if (!accountId) return { action: "unavailable", reason: "evidence_missing" };
       if (!(await verifyNoRetryClient(client))) return { action: "unavailable", reason: "client_unverified" };
       const marked = await markSignedUp(table, app, accountId, now, { requireLiveTicket: false, applicationId: app.applicationId });
@@ -94,14 +90,13 @@ export function createSignupStore({ client, commands, tableName, identityPort, n
     if (app.signupState !== SIGNUP_STATE.PENDING) return { ok: false, reason: "not_pending" };
     if (!isLive(now(), app.signupTicketExpiresAt)) return { ok: false, reason: "ticket_expired" };
 
-    let state;
-    let accountId;
+    let looked;
     try {
-      state = await lookupSignupState(identityPort, app.applicationId);
-      if (state === "completed") accountId = await lookupAccount(identityPort, app.applicationId);
+      looked = await lookupSignupState(identityPort, app.applicationId, normalizeEmail(app.email));
     } catch {
       return { ok: false, reason: "identity_unavailable" };
     }
+    const { state, accountId } = looked;
     if (state !== "completed") return { ok: false, reason: state === "none" ? "account_not_found" : `identity_${state}` };
     if (!accountId) return { ok: false, reason: "account_not_found" };
     if (!isLive(now(), app.signupTicketExpiresAt)) return { ok: false, reason: "ticket_expired" };

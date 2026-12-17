@@ -27,9 +27,9 @@ function setup(script) {
   const identityPort = {
     async getSignupState() {
       log.calls += 1;
-      return script(log.calls, log);
+      const v = await script(log.calls, log);
+      return typeof v === "string" ? { state: v } : v;
     },
-    async findAccountByApplicationId() { return null; },
   };
   const operator = createOperator({ ...opts, identityPort });
   const record = () => fake.dump().find((r) => r.item.pk.startsWith("BetaApplication#")).item;
@@ -66,9 +66,8 @@ function raceScenario(aSecondState) {
   const aPort = {
     async getSignupState() {
       if (!bP) bP = bOperator.recoverSignupTicket(owner, { email: EMAIL }); // B는 A의 CAS 전에 시작한다
-      return "not_started";
+      return { state: "not_started" };
     },
-    async findAccountByApplicationId() { return null; },
   };
   let aCalls = 0;
   const aPort2 = {
@@ -77,17 +76,15 @@ function raceScenario(aSecondState) {
       if (aCalls === 1) return aPort.getSignupState();
       resolveASwap(); // A가 CAS를 이긴 뒤: 이제 B의 CAS가 진다
       const bResult = await bP;
-      return aSecondState(bResult);
+      return { state: aSecondState(bResult) };
     },
-    async findAccountByApplicationId() { return null; },
   };
   const bPort = {
     async getSignupState() {
       resolveBRead(); // B는 만료 티켓을 읽었다
       await aSwapDone;
-      return "not_started";
+      return { state: "not_started" };
     },
-    async findAccountByApplicationId() { return null; },
   };
   const operator = createOperator({ ...opts, identityPort: aPort2 });
   bOperator = createOperator({ ...opts, identityPort: bPort });
@@ -177,7 +174,7 @@ const retryingClient = (fake) => ({ send: (c) => fake.client.send(c), config: { 
 test("재시도 켜진 클라이언트: 재발급(reissueInvite)은 쓰기 전에 client_unverified로 거부한다", async () => {
   const s = setup(() => "not_started");
   await s.consumedExpired();
-  const op = createOperator({ ...s.opts, client: retryingClient(s.fake), identityPort: { getSignupState: async () => "not_started", findAccountByApplicationId: async () => null } });
+  const op = createOperator({ ...s.opts, client: retryingClient(s.fake), identityPort: { getSignupState: async () => ({ state: "not_started" }) } });
   const before = JSON.stringify(s.fake.dump());
   const calls = s.fake.client.calls.length;
   assert.deepEqual(await op.reissueInvite(s.owner, { email: EMAIL }), { ok: false, reason: "client_unverified" });
@@ -188,7 +185,7 @@ test("재시도 켜진 클라이언트: 재발급(reissueInvite)은 쓰기 전�
 test("재시도 켜진 클라이언트: 가입 티켓 복구(recoverSignupTicket)는 쓰기 전에 client_unverified로 거부한다", async () => {
   const s = setup(() => "not_started");
   await s.consumedExpired();
-  const op = createOperator({ ...s.opts, client: retryingClient(s.fake), identityPort: { getSignupState: async () => "not_started", findAccountByApplicationId: async () => null } });
+  const op = createOperator({ ...s.opts, client: retryingClient(s.fake), identityPort: { getSignupState: async () => ({ state: "not_started" }) } });
   const before = JSON.stringify(s.fake.dump());
   assert.deepEqual(await op.recoverSignupTicket(s.owner, { email: EMAIL }), { ok: false, reason: "client_unverified" });
   assert.equal(JSON.stringify(s.fake.dump()), before, "새 티켓도 롤백 흔적도 남지 않는다");
@@ -263,7 +260,7 @@ test("살아 있는 정상 티켓이 있어도 운영자 재발급(not_started)�
   assert.equal(r.issued, true);
   assert.equal(typeof r.ticket, "string");
   const { createSignupStore } = await import("../beta/signup-store.mjs");
-  const store = createSignupStore({ ...s.opts, identityPort: { getSignupState: async () => "not_started", findAccountByApplicationId: async () => null } });
+  const store = createSignupStore({ ...s.opts, identityPort: { getSignupState: async () => ({ state: "not_started" }) } });
   assert.equal((await store.resolveSignupState({ ticket })).action, "invalid", "이전 티켓은 즉시 거부된다");
   assert.equal((await store.resolveSignupState({ ticket: r.ticket })).action, "resume_signup", "새 티켓은 유효하다");
 });

@@ -376,3 +376,43 @@ test("OAuth 핸들러 진입점: handler export가 있고, 서비스 연결 전�
   assert.match(r.body, /OAuthUnavailable/);
   assert.equal(r.url, undefined);
 });
+
+// ---- RPL-525 수정: 실행 역할 이름과 태그 기대값을 입력으로 받는다(입력이 없으면 기존 규칙).
+test("R1 FAIL→PASS: OAUTH_EXEC_ROLE 입력이 있으면 그 이름의 역할을 찾는다(기본 규칙은 찾지 않는다)", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { extraEnv: { OAUTH_EXEC_ROLE: "dev-platform-oauth-exec" } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls, /iam get-role --role-name dev-platform-oauth-exec/);
+  assert.doesNotMatch(r.calls, new RegExp(`iam get-role --role-name ${ROLE}\\b`));
+});
+
+test("R2: 역할 입력이 없으면 기존 기본 규칙(<함수명>-<리전>-exec)을 그대로 쓴다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls, new RegExp(`iam get-role --role-name ${ROLE}\\b`));
+});
+
+test("R3: 역할 이름 형식이 잘못되면 AWS 쓰기 전에 중단한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { extraEnv: { OAUTH_EXEC_ROLE: "bad role;x" } });
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, / lambda create-function | lambda update-function-code | iam /);
+});
+
+test("R4 FAIL→PASS: OAUTH_TAG_PROJECT 입력이 기대값이 되어, 역할 태그와 다르면 쓰기 전에 중단한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { extraEnv: { OAUTH_TAG_PROJECT: "some-other-project" } });
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, / lambda create-function | lambda update-function-code /);
+});
+
+test("D1 FAIL→PASS: DEV 함수 이름 dev-platform-oauth와 역할 입력을 같이 주면 그 이름으로 생성한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--name", "dev-platform-oauth"], {
+    extraEnv: { OAUTH_EXEC_ROLE: "dev-platform-oauth-exec" },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls, / lambda create-function --function-name dev-platform-oauth /);
+  assert.match(r.calls, /iam get-role --role-name dev-platform-oauth-exec/);
+});

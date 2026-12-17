@@ -14,7 +14,7 @@
 import crypto from "node:crypto";
 import {
   APPLICATION_STATUS, BetaInputError, SIGNUP_STATE, SIGNUP_TICKET_TTL_SECONDS, applicationPk, createTable, generationCondition,
-  isLive, isRetentionExpired, retentionCondition, sameGeneration, lookupAccount, lookupSignupState, markSignedUp, nowSeconds, normalizeEmail, signupTicketPk, tokenLookupPk, verifyNoRetryClient,
+  isLive, isRetentionExpired, retentionCondition, sameGeneration, lookupSignupState, markSignedUp, nowSeconds, normalizeEmail, signupTicketPk, tokenLookupPk, verifyNoRetryClient,
 } from "./common.mjs";
 import { INVITE_TTL_SECONDS, issueInviteToken } from "./invite-token.mjs";
 
@@ -223,16 +223,14 @@ export function createOperator({
     // 미확정(U) 티켓은 만료 시각과 무관하게 성공 처리하지 않는다. 이긴 요청이 재조회·확정·롤백 중일 수 있다.
     if (app.signupTicketConfirmed === false) return { ok: false, reason: "state_unconfirmed" };
 
-    const readState = async () => lookupSignupState(identityPort, app.applicationId);
-    const readAccount = async () => lookupAccount(identityPort, app.applicationId);
-
-    let state;
+    let looked;
     try {
-      state = await readState();
+      looked = await lookupSignupState(identityPort, app.applicationId, normalizeEmail(app.email));
     } catch {
       return { ok: false, reason: "identity_unavailable" };
     }
-    if (state === "completed") return completeFromIdentity(app, readAccount, now, table);
+    const state = looked.state;
+    if (state === "completed") return completeFromIdentity(app, async () => looked.accountId, now, table);
     // 재발급은 not_started일 때만 허용한다(D-6). none, in_progress, unknown은 거부한다.
     if (state !== "not_started") return { ok: false, reason: `identity_${state}` };
 
@@ -273,13 +271,14 @@ export function createOperator({
       // 내 해시가 기록돼 있다 = 응답 유실로 적용됨. 이 세대로 계속 진행한다.
     }
 
-    let after;
+    let afterLooked;
     try {
-      after = await readState();
+      afterLooked = await lookupSignupState(identityPort, app.applicationId, normalizeEmail(app.email));
     } catch {
       const rolledBack = await rollbackTicket(pk, app, ticket.tokenHash);
       return rolledBack ?? { ok: false, reason: "identity_unavailable" };
     }
+    const after = afterLooked.state;
     if (after === "not_started") {
       const c = await confirmOwnTicket(pk, ticket.tokenHash, app.applicationId);
       if (c === "confirmed") return { ok: true, action: "resume_signup", issued: true, ticket: ticket.token, expiresAt };
@@ -290,7 +289,7 @@ export function createOperator({
       // 충돌 또는 재조회 실패: 롤백하지 않고 성공도 돌려주지 않는다.
       return c === "unknown" ? { ok: false, reason: "state_unconfirmed", applied: "unknown" } : { ok: false, reason: "state_unconfirmed" };
     }
-    if (after === "completed") return completeFromIdentity(app, readAccount, now, table);
+    if (after === "completed") return completeFromIdentity(app, async () => afterLooked.accountId, now, table);
     const rolledBack = await rollbackTicket(pk, app, ticket.tokenHash);
     return rolledBack ?? { ok: false, reason: `identity_${after}` };
   }
