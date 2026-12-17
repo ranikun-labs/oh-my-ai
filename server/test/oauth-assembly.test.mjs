@@ -916,3 +916,51 @@ describe("O472-R15-REVOKE · 폐기 사슬 필수 검증 (HTTP, 가짜 저장소
     assert.notEqual((await refreshWith(handler, cur)).status, 200, "끝 RT로는 더 이상 갱신할 수 없다");
   });
 });
+
+// O472-R17 · 폐기 도중 실패 주입 → 재시도 사이 갱신 차단 → 재시도 완료 → 멱등(HTTP).
+describe("O472-R17 · 폐기 도중 실패와 재시도 사이 갱신 차단 (HTTP)", () => {
+  async function issueFamilyR17(service, handler, consentStore) {
+    const { code, verifier } = await mintCode(service, consentStore);
+    const issued = await form(handler, "/token", { grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: CLAUDE_CALLBACK_URI, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.equal(issued.status, 200);
+    return issued.body.refresh_token;
+  }
+  const refreshR17 = (handler, rt) => form(handler, "/token", { grant_type: "refresh_token", refresh_token: rt, client_id: CLIENT_ID, resource: RESOURCE });
+  const revokeR17 = (handler, token) => form(handler, "/revoke", { token, token_type_hint: "refresh_token", client_id: CLIENT_ID });
+  const liveR17 = (ddb) => ddb.dump().filter((r) => r.table === TABLE && String(r.item.pk).startsWith("RefreshToken#") && r.item.consumed === undefined);
+
+  test("R17-F1 폐기가 사슬 끝 삭제에서 실패하면: 재시도 전 끝 RT 갱신은 거부되고, 재시도는 끝까지 완료하며, 반복은 멱등이다", async () => {
+    const ddb = newDynamo();
+    await seed(ddb);
+    const env = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW });
+    await env.consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-r17" });
+    const { handler, service, consentStore } = env;
+    const rt0 = await issueFamilyR17(service, handler, consentStore);
+    let cur = rt0;
+    for (let i = 0; i < 3; i += 1) { // rt0 → rt1 → rt2 → rt3(활성 끝 RT)
+      const r = await refreshR17(handler, cur);
+      assert.equal(r.status, 200, `회전 ${i + 1}`);
+      cur = r.body.refresh_token;
+    }
+    const tailPk = liveR17(ddb)[0].item.pk;
+    let injected = false;
+    ddb.client.hook = async (name, input) => {
+      if (!injected && name === "DeleteCommand" && input?.Key?.pk === tailPk) {
+        injected = true;
+        throw Object.assign(new Error("injected delete failure"), { name: "InternalServerError" });
+      }
+    };
+    const first = await revokeR17(handler, rt0);
+    assert.equal(injected, true, "전제: 끝 RT 삭제 단계에 실패를 주입했다");
+    assert.notEqual(first.status, 200, "삭제 실패한 첫 요청은 성공으로 답하지 않는다");
+    assert.equal((await refreshR17(handler, cur)).body.error, "invalid_grant", "재시도 전에도 끝 RT 갱신은 invalid_grant로 거부된다");
+    ddb.client.hook = null;
+    const second = await revokeR17(handler, rt0);
+    assert.equal(second.status, 200, "재시도는 끝까지 완료한다");
+    assert.equal(liveR17(ddb).length, 0, "살아 있는 RT가 없다");
+    const third = await revokeR17(handler, rt0);
+    assert.equal(third.status, 200, "완료 뒤 반복 요청도 성공이다(멱등)");
+    assert.deepEqual(third.body, second.body, "응답 본문이 같다");
+    assert.equal(liveR17(ddb).length, 0, "반복 뒤에도 상태가 바뀌지 않는다");
+  });
+});
