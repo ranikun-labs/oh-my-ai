@@ -72,7 +72,7 @@ describe("G1 2단계 · 성공 경로", () => {
     assert.equal(ddb.rawGet(CONS, { pk: consentKey("acct-1", CLIENT) }).consentVersion, "v-cur");
   });
 
-  test("재동의: 행이 있고 고정이 없으면 새 세대와 에폭 +1을 같은 쓰기에서 적용한다", async () => {
+  test("재동의: 행이 있고 고정이 없으면 새 세대를 적용하고 클라이언트 에폭은 올리지 않는다(RPL-447 B-PQ)", async () => {
     const { ddb, step2 } = setup({ consentPresent: true, consentVersion: "v-old" });
     const out = await step2.commit(args());
     assert.equal(out.renewed, true);
@@ -80,7 +80,7 @@ describe("G1 2단계 · 성공 경로", () => {
     assert.notEqual(consent.consentVersion, "v-old");
     assert.equal(consent.consentVersion, out.consentVersion);
     assert.equal(consent.consentedAt, HANDOFF_CONSENTED);
-    assert.equal(ddb.rawGet(CONS, { pk: clientEpochKey(CLIENT) }).epoch, 1);
+    assert.equal(ddb.rawGet(CONS, { pk: clientEpochKey(CLIENT) }), undefined, "사용자 범위 재동의는 클라이언트 에폭을 올리지 않는다");
   });
 });
 

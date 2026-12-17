@@ -272,7 +272,8 @@ describe("RPL-447 회귀 · 2단계가 보내는 실제 TransactWrite 입력은 
   });
 
   test("재동의(행 존재) 경로의 실제 요청은 DynamoDB 규칙을 통과하고, 미사용 :lower를 되살리면 거부된다", async () => {
-    const row = { pk: consentKey(ACCT, CLIENT), accountId: ACCT, clientId: CLIENT, resource: RES, scope: "mcp:read", consentRef: "ref-rpl447-old", consentedAt: NOW - 100, consentVersion: "v-rpl447-old" };
+    // 재사용 상한(8시간)을 넘긴 기존 동의여야 재동의 Update가 생긴다(유효 동의는 A안으로 재사용되어 Update가 없다).
+    const row = { pk: consentKey(ACCT, CLIENT), accountId: ACCT, clientId: CLIENT, resource: RES, scope: "mcp:read", consentRef: "ref-rpl447-old", consentedAt: NOW - 9 * 3600, consentVersion: "v-rpl447-old" };
     const input = await captureStep2(row);
     const renew = input.TransactItems.map(specOf).find((s) => typeof s.ConditionExpression === "string" && s.ConditionExpression.includes(":ov"));
     assert.ok(renew, "재동의 Update가 요청에 있다");
