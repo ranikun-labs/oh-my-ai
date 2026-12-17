@@ -738,6 +738,23 @@ export function fullsDirPath(root, repo, pr) {
 
 const isCount = (v) => Number.isInteger(v) && v >= 0;
 
+// RPL-544 P1: 검수 출처(source) 선택 필드. 내부 Agent·외부 전달·CI/API 검수를 같은 기록 형식으로 남기기 위한 메타데이터다.
+// 주의: 출처 문자열은 증거가 아니다. 기록자가 적은 값일 뿐이며, 판정(checkReceipt·verifyReviewReceipt)은 아직 source 를 쓰지 않는다.
+// 없으면 읽을 때 unspecified 로 본다(기존 기록 호환). 값이 있을 때만 kind 가 허용 목록인지 형식 검사한다.
+export const SOURCE_KINDS = Object.freeze(["internal_agent", "external_relay", "ci_api", "unspecified"]);
+export function receiptSource(r) {
+  const s = r?.source;
+  if (!s || typeof s !== "object" || Array.isArray(s)) return { kind: "unspecified", ref: null };
+  return { kind: SOURCE_KINDS.includes(s.kind) ? s.kind : "unspecified", ref: typeof s.ref === "string" && s.ref !== "" ? s.ref : null };
+}
+function sourceShapeProblem(s) {
+  if (s === undefined) return null;
+  if (!s || typeof s !== "object" || Array.isArray(s)) return "source는 {kind, ref} 객체여야 합니다";
+  if (!SOURCE_KINDS.includes(s.kind)) return `source.kind는 ${SOURCE_KINDS.join("|")} 중 하나여야 합니다`;
+  if (s.ref !== undefined && s.ref !== null && typeof s.ref !== "string") return "source.ref는 문자열이어야 합니다";
+  return null;
+}
+
 // 저장 형식 검사. 문제가 있으면 사유 문자열, 없으면 null.
 export function receiptShapeProblem(r) {
   if (!r || typeof r !== "object" || Array.isArray(r)) return "객체가 아닙니다";
@@ -786,6 +803,8 @@ export function receiptShapeProblem(r) {
   if (!r.findings || typeof r.findings !== "object") return "findings 누락";
   for (const k of FINDING_FIELDS) if (!isCount(r.findings[k])) return `findings.${k}는 0 이상의 정수여야 합니다`;
   if (typeof r.recorded_at !== "string" || Number.isNaN(Date.parse(r.recorded_at))) return "recorded_at 형식 오류";
+  const sourceProblem = sourceShapeProblem(r.source);
+  if (sourceProblem) return sourceProblem;
   return null;
 }
 

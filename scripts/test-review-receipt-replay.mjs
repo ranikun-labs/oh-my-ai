@@ -133,6 +133,13 @@ test("replay: 이전 허용·신규 차단은 (b)", () => {
   const c = classifyReplay(gateUnknown(), { ok: true }, { ok: false, reason: RR.RECEIPT_REASON.rejected });
   assert.equal(c.category, "b");
 });
+test("replay: 옛 기록(강도 필드 1개)도 후보 규칙에서 형식 오류가 나지 않는다", () => {
+  const r = gateUnknown();
+  delete r.reviewer_effort_requested; delete r.reviewer_effort_effective; delete r.effort_evidence;
+  const it = run(r);
+  assert.equal(it.candidate.ok, true, JSON.stringify(it.candidate));
+  assert.equal(it.category, "a");
+});
 test("replay: 입력 기록을 바꾸지 않는다(읽기 전용)", () => {
   const r = gateUnknown();
   const before = JSON.stringify(r);
