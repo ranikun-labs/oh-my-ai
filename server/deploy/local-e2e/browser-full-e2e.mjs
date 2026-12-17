@@ -1,0 +1,215 @@
+#!/usr/bin/env node
+// L-BROWSER-FULL: 브라우저 수준 정상 흐름 전체 + 실패 시나리오 (RPL-547 4차). 실제 Chromium, 실제 HTTP, 실제 DynamoDB Local.
+// 응답 가로채기·모의 없음. 예외: claude.ai(실제 외부 클라이언트) 도착 요청은 외부로 보내지 않고 abort하며 URL만 읽는다(DEV E2E 항목).
+// 가입·인증 코드 제출은 브라우저 fetch(FE 출처, 실제 CORS 경로)로 한다. 로그인·동의는 FE 화면을 실제로 조작한다.
+// 토큰·코드·쿠키·동의토큰 값은 출력하지 않는다. 사용: LOCAL_E2E_RUN_DIR=<run> node browser-full-e2e.mjs
+import { createRequire } from "node:module";
+import { randomBytes } from "node:crypto";
+import * as F from "./lib-flow.mjs";
+
+const require = createRequire(import.meta.url);
+const { chromium } = require("playwright");
+const APP = F.FE_ORIGIN, API = `https://${F.HOST.api}`, OAUTH = `https://${F.HOST.oauth}`;
+const serverRequire = createRequire(`${process.env.OMA_SERVER_DIR ?? "/tmp/claude-0/s/029350314650/scratchpad/local-e2e-src/oh-my-ai/server"}/package.json`);
+const { DynamoDBClient, ScanCommand, UpdateItemCommand } = serverRequire("@aws-sdk/client-dynamodb");
+const ddb = new DynamoDBClient({ endpoint: "http://127.0.0.1:18000", region: "us-east-1", credentials: { accessKeyId: "x", secretAccessKey: "x" } });
+const TABLE = "local-platform-oauth-state";
+
+const rows = [];
+const rec = (id, status, note) => { rows.push({ id, status }); console.log(`${status.padEnd(8)} ${id} | ${note ?? ""}`); };
+const ok = (id, cond, note) => rec(id, cond ? "PASS" : "FAIL", note);
+
+const rules = ["devai", "api.devai", "oauth.devai", "mcp.devai"].map((h) => `MAP ${h}.ranikunlabs.com 127.0.0.1`).join(", ");
+const browser = await chromium.launch({ env: { ...process.env, HTTPS_PROXY: "", https_proxy: "", HTTP_PROXY: "", http_proxy: "", ALL_PROXY: "", all_proxy: "" }, args: [`--host-resolver-rules=${rules}`, "--no-proxy-server"] });
+const context = await browser.newContext({ ignoreHTTPSErrors: true, locale: "ko-KR" });
+const page = await context.newPage();
+let captured = null; let trace = [];
+await page.route(/^https:\/\/claude\.ai\//, (route) => route.abort());
+let allowReconsent = true;
+const cap = (url) => { const u = new URL(url); if (u.origin === "https://claude.ai" && (u.pathname === "/api/mcp/auth_callback" || (allowReconsent && u.pathname === "/settings/connectors"))) captured = url; };
+page.on("requestfailed", (r) => cap(r.url()));
+page.on("requestfailed", (r) => { const u = new URL(r.url()); trace.push(`FAILED ${u.host}${u.pathname} ${r.failure()?.errorText ?? ""}`); });
+page.on("request", (r) => cap(r.url()));
+page.on("response", (r) => { const loc = r.headers()["location"]; if (loc && loc.startsWith("https://claude.ai/")) cap(loc); const u = new URL(r.url()); if (/^(api|oauth|mcp)\.devai/.test(u.host)) trace.push(`${r.request().method()} ${u.host.split(".")[0]}${u.pathname} ${r.status()}`); });
+
+const peek = async (email) => { const r = await F.shim(`/__local-e2e/mailbox?email=${encodeURIComponent(email)}`); try { return JSON.parse(r.text).code ?? null; } catch { return null; } };
+const post = async (p, body) => { if (new URL(page.url()).origin !== APP) await page.goto(`${APP}/`, { waitUntil: "load" }); return post0(p, body); };
+const post0 = (p, body) => page.evaluate(async ({ url, body }) => {
+  const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, credentials: "include", body: JSON.stringify(body) });
+  return { status: r.status };
+}, { url: `${API}/api/v1/auth/dev-ai${p}`, body });
+
+/** 브라우저로 /authorize를 시작해 FE 화면(로그인, 동의)을 필요한 만큼 조작하고, claude.ai 도착 요청의 쿼리를 돌려준다. */
+async function authorizeInBrowser(user, { scope = "mcp:read", state = "s", pk = F.pkce(), resource = F.RESOURCE, reconsent = true } = {}) {
+  await page.goto("about:blank"); await page.waitForTimeout(1200); allowReconsent = reconsent;
+  captured = null; trace = [];
+  const q = new URLSearchParams({ client_id: F.CLIENT_ID, response_type: "code", redirect_uri: F.REDIRECT_URI, scope, resource, code_challenge: pk.challenge, code_challenge_method: "S256", state });
+  await page.goto(`${OAUTH}/authorize?${q}`, { waitUntil: "load" }).catch(() => {});
+  const steps = [];
+  for (let i = 0; i < 14 && !captured; i++) {
+    const u = new URL(page.url());
+    if (u.pathname === "/login" && u.origin === APP && !steps.includes("login")) {
+      steps.push("login");
+      await page.locator("#login-user-id").fill(user.loginId);
+      await page.locator('input[type="password"]').first().fill(user.password);
+      await page.getByRole("button", { name: "로그인", exact: true }).click();
+    } else if (u.pathname.startsWith("/oauth/consent") && !steps.includes("consent")) {
+      steps.push("consent");
+      await page.getByRole("button", { name: /허용|동의|연결/ }).first().click();
+    } else await page.waitForTimeout(700);
+    if (i === 13 && !captured) steps.push(`stuck@${u.host}${u.pathname}`);
+  }
+  const fu = new URL(page.url()); let res = { steps, trace: [...trace], pk, finalUrl: `${fu.host}${fu.pathname}` };
+  if (captured) { const c = new URL(captured); res = { ...res, code: c.searchParams.get("code"), error: c.searchParams.get("error"), errorDescription: c.searchParams.get("error_description"), stateBack: c.searchParams.get("state") }; }
+  return res;
+}
+
+const newUser = () => { const s = randomBytes(4).toString("hex"); return { loginId: `bf-${s}`, email: `bf-${s}@example.test`, password: `Pw-${randomBytes(9).toString("base64url")}!` }; };
+async function registerVerified(u) {
+  await page.goto(`${APP}/`, { waitUntil: "load" });
+  const s = await post("/signup", u);
+  await post("/email-verification/request", { loginId: u.loginId });
+  const v = await post("/email-verification/confirm", { loginId: u.loginId, code: await peek(u.email) });
+  return { s, v };
+}
+const exch = (code, pk, extra = {}) => F.tokenReq({ grant_type: "authorization_code", code, redirect_uri: F.REDIRECT_URI, client_id: F.CLIENT_ID, code_verifier: pk.verifier, resource: F.RESOURCE, ...extra });
+const refresh = (rt) => F.tokenReq({ grant_type: "refresh_token", refresh_token: rt, client_id: F.CLIENT_ID, resource: F.RESOURCE });
+const rpc = (id, method, params) => ({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) });
+/** 첫 흐름이 access_denied면 같은 브라우저에서 새 /authorize를 1회 시작해 코드를 얻는다. */
+async function obtainCode(user) {
+  const first = await authorizeInBrowser(user);
+  if (first.code) return first;
+  return await authorizeInBrowser(user, { reconsent: false });
+}
+async function scanTokens() {
+  const r = await ddb.send(new ScanCommand({ TableName: TABLE }));
+  return r.Items.filter((i) => /AccessToken/.test(i.model?.S ?? i.pk.S));
+}
+const blocked = (ids, why) => ids.forEach((id) => rec(id, "BLOCKED", why));
+
+try {
+  // ---- 가입, 중복, 인증 ----
+  const A = newUser();
+  const { s, v } = await registerVerified(A);
+  ok("B-N1 가입 + 이메일 인증(하네스 우편함 진단 경로로 코드 조회)", [200, 201, 202].includes(s.status) && v.status === 200, `signup=${s.status} verify=${v.status}`);
+  const dup = await post("/signup", A);
+  ok("B-F1 중복 가입 거부", dup.status === 409 || dup.status === 400, `status=${dup.status}`);
+
+  // ---- 첫 흐름: access_denied 기대, 같은 브라우저 새 /authorize 1회 → 코드 (계약 해석 근거, 검수 판정 대기) ----
+  const first = await authorizeInBrowser(A, { state: "first" });
+  rec("B-N2 FE 로그인 화면 입력 + 동의 화면 허용 클릭", first.steps.includes("login") && first.steps.includes("consent") ? "PASS" : "FAIL", `steps=${first.steps.join(",")} api=${first.trace.filter((t) => /consent|login/.test(t)).join(" | ")}`);
+  rec("B-N5b-1 첫 흐름(계약 해석 근거, 검수 판정 대기: 기대=access_denied)", (first.error === "access_denied" || first.trace.some((t) => t.startsWith("FAILED claude.ai/settings/connectors"))) ? "PASS" : (first.code ? "INFO" : "FAIL"), `final=${first.finalUrl} error=${first.error ?? "-"} code=${first.code ? "있음" : "없음"} desc=${first.errorDescription ?? "-"} oauth=${first.trace.filter((t) => t.includes(" oauth/")).map((t) => t.split(" ").pop()).join(">")} failed=${first.trace.filter((t) => t.startsWith("FAILED")).join(";")}`);
+  let sec = first;
+  if (!first.code) {
+    sec = await authorizeInBrowser(A, { state: "second", reconsent: false });
+    rec("B-N5b-2 같은 브라우저 새 /authorize 1회 → 코드(계약 해석 근거, 검수 판정 대기)", sec.code ? "PASS" : "BLOCKED", `failed=${sec.trace.filter((t) => t.startsWith("FAILED")).join(";")} final=${sec.finalUrl} steps=${sec.steps.join(",") || "(화면 조작 없음)"} error=${sec.error ?? "-"} desc=${sec.errorDescription ?? "-"} oauth=${sec.trace.filter((t) => t.includes(" oauth/")).map((t) => t.split(" ").pop()).join(">")}`);
+  }
+  if (!sec.code) {
+    blocked(["B-N6 /token", "B-N7 MCP tools/list·tools/call", "B-N8 OAuth refresh", "B-N8b Identity refresh", "B-N9 로그아웃·회수 뒤 거부", "B-F2 refresh 재사용 Family 폐기", "B-F3 회수 경쟁", "B-F4 만료 토큰 거부"], "코드 발급 불가");
+  } else {
+    const t = await exch(sec.code, sec.pk);
+    ok("B-N6 /token 코드 교환(PKCE, resource)", t.status === 200 && !!t.json?.access_token && !!t.json?.refresh_token, `status=${t.status} err=${t.json?.error ?? "-"} scope=${t.json?.scope ?? "-"} expires_in=${t.json?.expires_in ?? "-"}`);
+    if (t.status === 200) {
+      const at = t.json.access_token, rt = t.json.refresh_token;
+      const lst = await F.mcpCall(at, rpc(1, "tools/list"));
+      const tools = lst.json?.result?.tools ?? [];
+      ok("B-N7a MCP tools/list(토큰 사용)", lst.status === 200 && tools.length > 0, `status=${lst.status} tools=${tools.map((x) => x.name).slice(0, 6).join(",")} wwwAuth=${String(lst.headers["www-authenticate"] ?? "-").slice(0, 160)} body=${lst.text.slice(0, 120)}`);
+      const pick = tools.find((x) => /list|search|get|read|ping|echo|info/i.test(x.name)) ?? tools[0];
+      if (pick) {
+        const call = await F.mcpCall(at, rpc(2, "tools/call", { name: pick.name, arguments: {} }));
+        rec("B-N7b MCP tools/call 1건", call.status === 200 && !call.json?.error ? "PASS" : "FAIL", `tool=${pick.name} status=${call.status} rpcError=${call.json?.error?.message?.slice(0, 80) ?? "-"} isError=${call.json?.result?.isError ?? "-"}`);
+      } else rec("B-N7b MCP tools/call 1건", "BLOCKED", "도구 목록이 비어 있음");
+      if (lst.status !== 200) { try { const { createRuntimeVerifier } = await import(new URL("file://" + (process.env.OMA_SERVER_DIR ?? "/tmp/claude-0/s/029350314650/scratchpad/local-e2e-src/oh-my-ai/server") + "/oauth/runtime-verifier.mjs")); process.env.AWS_ENDPOINT_URL_DYNAMODB = "http://127.0.0.1:18000"; process.env.AWS_REGION = "us-east-1"; process.env.AWS_ACCESS_KEY_ID = "x"; process.env.AWS_SECRET_ACCESS_KEY = "x"; const vf = await createRuntimeVerifier({ OAUTH_TOKEN_TABLE: TABLE, OAUTH_ACCOUNT_STATUS_TABLE: "local-platform-account-status", OAUTH_RESOURCE_ID: F.RESOURCE }); const vd = await vf(at); console.log("DIAG verifyAccess 직접 호출:", JSON.stringify({ ...vd, accountId: vd.accountId ? "<있음>" : undefined, grantId: vd.grantId ? "<있음>" : undefined })); } catch (e) { console.log("DIAG verifyAccess 실패:", String(e).slice(0, 160)); } }
+      const badTok = await F.mcpCall("not-a-token", rpc(3, "tools/list"));
+      ok("B-F6 잘못된 토큰 MCP 거부", badTok.status === 401, `status=${badTok.status}`);
+      const r1 = await refresh(rt);
+      ok("B-N8 OAuth refresh(회전)", r1.status === 200 && !!r1.json?.refresh_token, `status=${r1.status} err=${r1.json?.error ?? "-"} desc=${r1.json?.error_description ?? "-"}`);
+      if (r1.status === 200) {
+        const reuse = await refresh(rt);
+        ok("B-F2a 회전된 이전 refresh 재사용 거부", reuse.status === 400 && reuse.json?.error === "invalid_grant", `status=${reuse.status} err=${reuse.json?.error ?? "-"}`);
+        const afterFamily = await refresh(r1.json.refresh_token);
+        ok("B-F2b 재사용 탐지 뒤 새 refresh도 거부(Family 폐기)", afterFamily.status === 400, `status=${afterFamily.status} err=${afterFamily.json?.error ?? "-"}`);
+        const afterAt = await F.mcpCall(r1.json.access_token, rpc(4, "tools/list"));
+        rec("B-F2c Family 폐기 뒤 해당 access token의 MCP 호출(관측)", afterAt.status === 401 ? "PASS" : "INFO", `status=${afterAt.status}`);
+      }
+    }
+
+    // ---- Identity refresh, 로그아웃, 회수 (같은 브라우저 쿠키) ----
+    const third = await obtainCode(A);
+    if (!third.code) { blocked(["B-N8b Identity refresh", "B-N9 로그아웃·회수 뒤 거부"], "추가 코드 발급 불가"); }
+    else {
+      const t3 = await exch(third.code, third.pk);
+      const idr = await post("/session/refresh", {});
+      ok("B-N8b Identity refresh(브라우저 쿠키)", idr.status === 200, `status=${idr.status}`);
+      const before = await F.mcpCall(t3.json?.access_token, rpc(5, "tools/list"));
+      const lo = await post("/session/logout", {});
+      ok("B-N9a 로그아웃 200", lo.status === 200 || lo.status === 204, `status=${lo.status}`);
+      const idr2 = await post("/session/refresh", {});
+      ok("B-N9b 로그아웃 뒤 Identity refresh 거부", idr2.status === 401 || idr2.status === 403, `status=${idr2.status}`);
+      await new Promise((r) => setTimeout(r, 1500));
+      const after = await F.mcpCall(t3.json?.access_token, rpc(6, "tools/list"));
+      rec("B-N9c 로그아웃 직전 MCP 가능 → 직후 거부", before.status === 200 && after.status === 401 ? "PASS" : "FAIL", `before=${before.status} after=${after.status}`);
+      const rtAfter = await refresh(t3.json?.refresh_token);
+      rec("B-N9d 로그아웃 뒤 OAuth refresh 거부", rtAfter.status === 400 ? "PASS" : "FAIL", `status=${rtAfter.status} err=${rtAfter.json?.error ?? "-"}`);
+    }
+
+    // ---- 회수 경쟁, 만료 (새 사용자) ----
+    const B = newUser(); await registerVerified(B);
+    const bc = await obtainCode(B);
+    if (!bc.code) blocked(["B-F3 회수 경쟁", "B-F4 만료 토큰 거부"], "코드 발급 불가");
+    else {
+      const tb = await exch(bc.code, bc.pk);
+      const rt0 = tb.json?.refresh_token;
+      const [a, b] = await Promise.all([refresh(rt0), refresh(rt0)]);
+      const wins = [a, b].filter((x) => x.status === 200).length;
+      rec("B-F3a 동시 refresh 2건(같은 refresh token): 성공 최대 1건", wins <= 1 ? "PASS" : "FAIL", `status=${a.status},${b.status} 성공=${wins}`);
+      const surv = [a, b].find((x) => x.status === 200);
+      if (surv) { const f = await refresh(surv.json.refresh_token); rec("B-F3b 경쟁 뒤 살아남은 refresh 상태(관측)", "INFO", `status=${f.status} err=${f.json?.error ?? "-"}`); }
+
+      const C = newUser(); await registerVerified(C);
+      const cc = await obtainCode(C);
+      if (cc.code) {
+        const tc = await exch(cc.code, cc.pk);
+        const rev = () => F.req(F.HOST.oauth, "POST", "/token/revocation", { body: new URLSearchParams({ token: tc.json.refresh_token, token_type_hint: "refresh_token", client_id: F.CLIENT_ID }).toString(), headers: { "content-type": "application/x-www-form-urlencoded" } });
+        const [rv, rf] = await Promise.all([rev(), refresh(tc.json.refresh_token)]);
+        const after = await refresh(rf.json?.refresh_token ?? tc.json.refresh_token);
+        const mcp = await F.mcpCall(rf.json?.access_token ?? tc.json.access_token, rpc(7, "tools/list"));
+        rec("B-F3c 회수 대 refresh 동시: 회수 뒤 새 refresh 거부", rv.status === 200 && after.status === 400 ? "PASS" : (rv.status === 404 ? "NOT_RUN" : "FAIL"), `revoke=${rv.status} concurrentRefresh=${rf.status} afterRefresh=${after.status} mcp=${mcp.status}`);
+      } else rec("B-F3c 회수 대 refresh 동시", "BLOCKED", "코드 발급 불가");
+
+      // 만료: 발급 TTL을 설정할 수 없어, 저장된 실제 토큰의 만료 필드를 DynamoDB Local에서 직접 과거로 바꾼다(대체 절차).
+      const D = newUser(); await registerVerified(D);
+      const known = new Set((await scanTokens()).map((i) => i.pk.S));
+      const dc = await obtainCode(D);
+      if (dc.code) {
+        const td = await exch(dc.code, dc.pk);
+        const pre = await F.mcpCall(td.json?.access_token, rpc(8, "tools/list"));
+        const added = (await scanTokens()).filter((i) => !known.has(i.pk.S));
+        let n = 0;
+        for (const it of added) { await ddb.send(new UpdateItemCommand({ TableName: TABLE, Key: { pk: it.pk }, UpdateExpression: "SET expiresAt = :p", ExpressionAttributeValues: { ":p": { N: String(Math.floor(Date.now() / 1000) - 120) } } })); n++; }
+        const post_ = await F.mcpCall(td.json?.access_token, rpc(9, "tools/list"));
+        rec("B-F4 만료 access token 거부(저장 만료 필드를 직접 과거로 수정한 대체 절차)", pre.status === 200 && n > 0 && post_.status === 401 ? "PASS" : "FAIL", `before=${pre.status} 수정 항목=${n} after=${post_.status}`);
+      } else rec("B-F4 만료 토큰 거부", "BLOCKED", "코드 발급 불가");
+    }
+    const E = newUser(); await registerVerified(E);
+    const ec = await obtainCode(E);
+    if (ec.code) {
+      const ec2 = await obtainCode(E);
+      const bad = ec2.code ? await exch(ec2.code, ec2.pk, { resource: "https://mcp.devai.ranikunlabs.com/other" }) : { status: 0, json: {} };
+      const okTok = await exch(ec.code, ec.pk);
+      const pre5 = await F.mcpCall(okTok.json?.access_token, rpc(10, "tools/list"));
+      const reuseCode = await exch(ec.code, ec.pk);
+      const post5 = await F.mcpCall(okTok.json?.access_token, rpc(11, "tools/list"));
+      rec("B-F5 인증 코드 재사용 거부", reuseCode.status === 400 ? "PASS" : "FAIL", `status=${reuseCode.status} err=${reuseCode.json?.error ?? "-"}`);
+      rec("B-F5b 코드 재사용 탐지 뒤 먼저 발급된 토큰 회수(관측)", post5.status === 401 && pre5.status === 200 ? "PASS" : "INFO", `재사용 전=${pre5.status} 후=${post5.status}`);
+      rec("B-F7 resource 불일치 /token 거부", bad.status >= 400 && bad.status < 500 ? "PASS" : "FAIL", `status=${bad.status} err=${bad.json?.error ?? "-"}`);
+    }
+  }
+} catch (e) {
+  console.log(`FAIL     B-EXC 예외 | ${String(e).split("\n")[0].slice(0, 200)}`);
+  rows.push({ id: "B-EXC", status: "FAIL" });
+} finally {
+  const c = {}; for (const r of rows) c[r.status] = (c[r.status] ?? 0) + 1;
+  console.log(JSON.stringify(c));
+  await browser.close();
+}

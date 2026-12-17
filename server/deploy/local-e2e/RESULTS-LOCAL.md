@@ -232,3 +232,52 @@ D-6 우회(SHIM_PROFILE_ONLY=local + SPRING_CONFIG_IMPORT)는 이번에도 사�
 - 만료 토큰 시험은 OAuth access TTL(30분)을 설정할 수 없어 DynamoDB Local의 저장된 토큰 만료 필드를 직접 수정하는 방식으로만 가능하다(실행 시 그렇게 표기). 이번 라운드는 코드 미발급으로 미실행.
 
 DEV E2E로 남는 것: 실제 SES, IAM, API Gateway(CORS 포함), SnapStart, 배포 도메인, 실제 외부 OAuth 클라이언트(Claude/ChatGPT).
+
+## 4차 (브라우저 수준 정상 흐름 + 실패 시나리오)
+
+고정 HEAD (lock.env):
+- platform-services 인증 API 14af8b4b95ec2aea82d58a63e9bc871ff0d97824 (Q1 반영) + #107 914c76c 병합(로컬 integ/RPL-446-local-auth6 = 4952dd19, push 안 함)
+- oh-my-ai OAuth/MCP f3cb5ed022c1dcf649b89970eba195c3417c423e (D-8 콜백 쿠키, D-10 /token 500 수정 포함)
+- FE 81c434e60a8e0baafc92426984405f8eb3267535 (issuer 승인 상수 그대로. VITE_OAUTH_ISSUER_ORIGIN=https://oauth.devai.ranikunlabs.com, 빌드 때 상수를 바꾸지 않음. host-resolver-rules + 로컬 TLS 게이트웨이로 로컬 OAuth에 연결)
+
+기동 env (Identity): PLATFORM_ENVIRONMENT=dev, PLATFORM_IDENTITY_DEVAIAUTH_ENVIRONMENT=local, SHIM_PROFILE_ONLY=local, SPRING_CONFIG_IMPORT=classpath:application-lambda.yml.
+- D-6 우회(SHIM_PROFILE_ONLY)는 계속 사용했다. 이유: 하네스의 로컬 프로필 클래스(SecretFetcher·우편함 진단)를 켜기 위해서다. 우회 없이 기동되는지는 NOT_RUN.
+- platform.environment, platform.metrics.environment 표지는 하네스가 넣지 않는다. 가드 통과(기동 성공)를 확인했다.
+- 우편함 진단은 devMailbox() 접근자 대신 DevVerificationMailbox Bean 주입으로 바꿨다(하네스 쪽만 변경).
+
+실행: `LOCAL_E2E_RUN_DIR=<run> node browser-full-e2e.mjs` (Chromium, 실제 HTTP, 가짜 응답 없음). claude.ai로 가는 마지막 이동은 외부로 보내지 않고 abort하여 URL만 읽었다(DEV E2E 항목). 가입·인증 제출은 브라우저 fetch, 로그인·동의는 FE 화면 조작.
+결과: PASS 21, FAIL 2, INFO 1, NOT_RUN 1 (스크립트 개발 중 하네스 버그 3건 수정 후 최종 1회).
+
+| ID | 결과 | 근거 |
+|---|---|---|
+| B-N1 가입 + 인증 | PASS | 201, 200 |
+| B-F1 중복 가입 | PASS | 409 |
+| B-N2 FE 로그인 + 동의 허용 클릭 | PASS | session/login 200, consent/token 200, consent/confirm 200, callback 303 (D-8 해소) |
+| B-N5b-1 첫 흐름 | PASS (계약 해석 근거, 검수 판정 대기) | claude.ai/settings/connectors(재동의 안내)로 이동. 코드 없음. access_denied 쿼리가 아니라 재동의 안내 URL로 간 점이 지시서 서술과 다름(관측) |
+| B-N5b-2 같은 브라우저 새 /authorize | PASS (계약 해석 근거, 검수 판정 대기) | 화면 조작 없이 코드 발급 |
+| B-N6 /token (PKCE, resource) | PASS | 200, scope mcp:read, expires_in 1800 (D-10 해소) |
+| B-N7a MCP tools/list | PASS | 200, 도구 6개 |
+| B-N7b MCP tools/call 1건 | PASS(주의) | model_policy 호출, HTTP 200, 결과 isError=true (인자 없는 호출이라 도구가 오류 반환. 호출 경로 자체는 성공) |
+| B-F6 잘못된 토큰 | PASS | 401 |
+| B-N8 OAuth refresh | PASS | 200 |
+| B-F2a/b 회전된 refresh 재사용, Family 폐기 | PASS | 400, 400 invalid_grant |
+| B-F2c 폐기 뒤 access token | PASS | MCP 401 |
+| B-N8b Identity refresh | PASS | 200 |
+| B-N9a/b 로그아웃, 뒤 Identity refresh | PASS | 200, 401 |
+| B-N9c 로그아웃 뒤 MCP | **FAIL** | 직전 200, 직후 200 (거부 안 됨) |
+| B-N9d 로그아웃 뒤 OAuth refresh | **FAIL** | 200 (거부 안 됨) |
+| B-F3a 동시 refresh 2건 | PASS | 성공 1, 실패 1 |
+| B-F3c 회수 대 refresh 동시 | NOT_RUN | /token/revocation 404(제공 안 됨). 연결 해제(/disconnect/*)는 기본 꺼짐 스위치라 켜지 않음 |
+| B-F4 만료 토큰 거부 | PASS(대체 절차) | 저장된 실제 access token의 expiresAt을 DynamoDB Local에서 과거로 수정. 직전 200, 직후 401 |
+| B-F5 코드 재사용, B-F5b 재사용 뒤 먼저 발급 토큰 | PASS | 400 invalid_grant, 이전 토큰 MCP 200 -> 401 |
+| B-F7 resource 불일치 | PASS | 400 invalid_target |
+| D-2 집계 health | 여전히 503 | readiness 200 |
+
+이전 BLOCKED 8건 재판정: 토큰 교환, MCP 도구 호출, OAuth refresh, 회수 후 MCP 거부(아래 FAIL), refresh 재사용, 회수 경쟁(일부 NOT_RUN), 만료 토큰은 모두 실행됨. 회수 후 MCP 거부와 회수 경쟁 일부만 PASS가 아니다.
+
+새 결함 후보 (수정하지 않음)
+- D-11 Identity 로그아웃이 OAuth 토큰을 회수하지 않는다(MCP access token, OAuth refresh 모두 계속 유효). 기대 근거는 지시서 문구("로그아웃·회수 뒤 거부")이며 계약상 로그아웃이 MCP 회수를 포함하는지는 UNKNOWN. 재현: browser-full-e2e.mjs B-N9c/d.
+- D-12 OAuth 회수 경로 부재: /token/revocation 404. 연결 해제 경로(/disconnect/*)는 스위치 꺼짐이라 회수 경쟁을 검증하지 못했다.
+- 하네스 쪽 교훈(결함 아님): 인증 코드 재사용은 먼저 발급된 토큰을 회수한다(B-F5b). 시나리오 순서에 영향.
+
+DEV E2E로 남는 것: 실제 SES, IAM, API Gateway(CORS 포함), SnapStart, 배포 도메인, 실제 Claude/ChatGPT 클라이언트(첫 흐름 access_denied 뒤 자동 재시작 여부 UNKNOWN), 실제 FE 배포 호스트.

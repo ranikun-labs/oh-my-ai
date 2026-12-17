@@ -1,6 +1,6 @@
 package locale2e;
 
-import com.ranikunlabs.platform.identity.DevAiAuthConfiguration.DevAiAuthServices;
+import com.ranikunlabs.platform.identity.adapter.devai.DevVerificationMailbox;
 import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider.SecretFetcher;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
@@ -57,27 +57,27 @@ public class LocalE2eAutoConfiguration {
     }
 
     @Bean
-    @ConditionalOnBean(DevAiAuthServices.class)
-    MailboxDiagnostic localE2eMailboxDiagnostic(DevAiAuthServices services) {
-        return new MailboxDiagnostic(services);
+    @ConditionalOnBean(DevVerificationMailbox.class)
+    MailboxDiagnostic localE2eMailboxDiagnostic(DevVerificationMailbox mailbox) {
+        return new MailboxDiagnostic(mailbox);
     }
 }
 
 /** 우편함 진단 컨트롤러. 별도 최상위 클래스다(자동 구성 클래스의 중첩 클래스는 자동 등록되어 매핑이 겹친다). */
 @RestController
 class MailboxDiagnostic {
-    private final DevAiAuthServices services;
+    private final DevVerificationMailbox mailbox;
 
-    MailboxDiagnostic(DevAiAuthServices services) {
-        this.services = services;
+    MailboxDiagnostic(DevVerificationMailbox mailbox) {
+        this.mailbox = mailbox;
     }
 
     @GetMapping("/__local-e2e/mailbox")
     public ResponseEntity<Map<String, String>> peek(@RequestParam("email") String normalizedEmail) {
-        if (services.devMailbox() == null) {
+        if (mailbox == null) {
             return ResponseEntity.status(404).body(Map.of("error", "mailbox disabled"));
         }
-        return services.devMailbox().peek(normalizedEmail)
+        return mailbox.peek(normalizedEmail)
                 .map(code -> ResponseEntity.ok(Map.of("code", code)))
                 .orElseGet(() -> ResponseEntity.status(404).body(Map.of("error", "no code")));
     }
