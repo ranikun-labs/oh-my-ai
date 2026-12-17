@@ -37,6 +37,8 @@ const TABLE = "local-platform-oauth-state";
 
 const rows = [];
 /** 이 하네스 브랜치의 HEAD(RUN-LOG 머리말용). git이 없거나 실패하면 UNKNOWN. */
+/** 작업 트리가 깨끗한가(git status --porcelain 비어 있음). 확인할 수 없으면 UNKNOWN. 하네스 디렉터리 기준이다. */
+function harnessDirty() { try { return execFileSync("git", ["-C", path.dirname(new URL(import.meta.url).pathname), "status", "--porcelain", "--", "."], { encoding: "utf8" }).trim() === "" ? "깨끗함" : "수정됨(dirty)"; } catch { return "UNKNOWN"; } }
 function harnessHead() { try { return execFileSync("git", ["-C", path.dirname(new URL(import.meta.url).pathname), "rev-parse", "HEAD"], { encoding: "utf8" }).trim(); } catch { return "UNKNOWN"; } }
 const STATUSES = new Set(["PASS", "FAIL", "INFO", "BLOCKED", "UNKNOWN", "NOT_RUN"]);
 // 거짓 PASS 방지: 알 수 없는 판정 값은 거부하고, PASS인데 노트가 "확인 불가"를 말하면 UNKNOWN으로 낮춘다. 집계의 PASS는 명시적 PASS 행만 센다(INFO·UNKNOWN·BLOCKED·NOT_RUN은 따로 센다).
@@ -378,20 +380,28 @@ try {
       const ecOwners = await newTokenOwners(ecBefore); // 이 교환으로 새로 생긴 토큰 항목의 accountId(소유자). OAuth access_token은 JWT가 아니라 항목에서 읽는다.
       const snapD = await snapState(subE);
       const ecIds = snapA.codes.map((c) => c.id), ecNow = snapD.codes.filter((c) => ecIds.includes(c.id));
-      const genChanged = d1.epoch !== d2.epoch && String(d1.consent).split(" ")[0] !== String(d2.consent).split(" ")[0]; // 세대 전환: ClientEpoch와 consentVersion이 둘 다 변함
+      // 세대 판정(13차 재수정): ClientEpoch와 consentVersion 중 하나라도 바뀌면 "세대 전환", 둘 다 같을 때만 "같은 세대"다.
+      // 사용자별 변경 표식 설계(A20)에서는 에폭은 그대로이고 Consent# 세대(consentVersion)만 바뀔 수 있다. 그 경우를 "미전환"으로 보면 거짓 PASS가 된다.
+      const cv1 = String(d1.consent).split(" ")[0], cv2 = String(d2.consent).split(" ")[0];
+      const sameGen = d1.epoch === d2.epoch && cv1 === cv2;
+      const genChanged = !sameGen; // 하나라도 바뀜
       const ec2Ids = snapB.codes.map((c) => c.id).filter((id) => !ecIds.includes(id));
       let e1Done = false;
       const emitE1 = (afterControl) => {
         e1Done = true;
         const controlOk = afterControl?.controlOk === true;
         const note = `교환=${ecTry.status}/${ecTry.json?.error ?? "-"}(error_description 기록만: ${ecTry.json?.error_description ?? "-"}) ec 항목 수=${ecNow.length} 소비됨=${ecNow.filter((c) => c.consumed).length} / 소비 표시 대조(성공한 ec2 항목의 consumed 속성)=${afterControl ? `${afterControl.consumedSeen}/${afterControl.total}` : "대조 불가"} / 세대 전환=${genChanged}(Epoch ${d1.epoch} -> ${d2.epoch}, consentVersion ${String(d1.consent).split(" ")[0]} -> ${String(d2.consent).split(" ")[0]})`;
-        if (!genChanged && d1.epoch !== undefined && d2.epoch !== undefined && ecTry.status === 200 && typeof ecTry.json?.access_token === "string") {
-          // 13차 기대값 변경(옛 → 새): 옛 = 두 번째 /authorize가 항상 동의 세대를 바꾸고 ec는 400 invalid_grant. 새 = 세대(ClientEpoch·consentVersion)가 실제로 바뀌지 않은 재인가에서는 ec가 유효하다.
-          // 근거: 7db9d3b consent-store.mjs "클라이언트 에폭은 올리지 않는다"(B-PQ), 이미 유효한 동의는 다시 쓰지 않음. 세대가 바뀐 경우의 400은 아래 B-GEN-CHANGE-CODE(extra-scenarios)가 계속 확인한다. 계약 L1364 b·c 해당 여부는 계약 판단 대기.
-          rec("B-OWNER E-1 두 번째 인가 뒤 먼저 받은 미교환 코드(ec): 세대가 바뀌지 않았으면 유효하고 E 계정으로 교환됨(13차 기대값, 옛 기대는 B-GEN-CHANGE-CODE로 이동)", ecOwners.length > 0 && ecOwners.every((o) => o === subE) ? "PASS" : "FAIL", `${note} 새 토큰 항목=${ecOwners.length} E 계정 일치=${ecOwners.filter((o) => o === subE).length}`);
-        }
-        else if (!controlOk) rec("B-OWNER E-1 두 번째 인가 뒤 먼저 받은 미교환 코드(ec): 400 invalid_grant이고 소비되지 않음(계약 L1364 b·c, L1697)", "BLOCKED", `소비 표시 대조가 되지 않아 "미소비" 판정을 믿을 수 없다. ${note}`);
-        else rec("B-OWNER E-1 두 번째 인가 뒤 먼저 받은 미교환 코드(ec): 400 invalid_grant이고 소비되지 않음(계약 L1364 b·c, L1697)", ecTry.status === 400 && ecTry.json?.error === "invalid_grant" && ecNow.length > 0 && ecNow.every((c) => !c.consumed) && genChanged ? "PASS" : "FAIL", note);
+        // 계약 근거: §10.2.c-4 "모든 인가 시작은 정확히 한 동의 세대에 속한다"(88c8e3e 기준 L1737). 같은 세대 안의 미교환 코드는 유효하고, 세대 전환 뒤에는 무효다.
+        // 이 해석은 발효 묶음 A19·A20(hfd #120) 발효 대기다. 옛 기대(항상 400)는 7db9d3b 이전 동작(두 번째 인가가 에폭을 올림)이었다.
+        // 세대가 바뀐 뒤의 거부는 B-GEN-CHANGE-CODE(extra-scenarios)도 해제 → 재연결 경로로 확인한다.
+        const T = "B-OWNER E-1 두 번째 인가 뒤 먼저 받은 미교환 코드(ec)";
+        if (sameGen) {
+          if (ecTry.status === 200 && typeof ecTry.json?.access_token === "string") rec(`${T}: 세대(에폭·consentVersion 둘 다 동일)가 같으면 유효하고 E 계정으로 교환됨(13차 기대값)`, ecOwners.length > 0 && ecOwners.every((o) => o === subE) ? "PASS" : "FAIL", `${note} 새 토큰 항목=${ecOwners.length} E 계정 일치=${ecOwners.filter((o) => o === subE).length}`);
+          else rec(`${T}: 세대(에폭·consentVersion 둘 다 동일)가 같으면 유효하고 E 계정으로 교환됨(13차 기대값)`, ecTry.status === 400 || ecTry.status === 401 ? "FAIL" : "UNKNOWN", `같은 세대인데 교환이 성공하지 않았다(FAIL) 또는 판단 불가(UNKNOWN). ${note}`);
+        } else if (!controlOk) rec(`${T}: 세대 전환 뒤 400 invalid_grant이고 소비되지 않음(계약 §10.2.c-4)`, "BLOCKED", `소비 표시 대조가 되지 않아 "미소비" 판정을 믿을 수 없다. ${note}`);
+        else if (ecTry.status === 400 && ecTry.json?.error === "invalid_grant") rec(`${T}: 세대 전환 뒤 400 invalid_grant이고 소비되지 않음(계약 §10.2.c-4)`, ecNow.length > 0 && ecNow.every((c) => !c.consumed) ? "PASS" : "FAIL", note);
+        else if (ecTry.status === 200) rec(`${T}: 세대 전환 뒤 400 invalid_grant이고 소비되지 않음(계약 §10.2.c-4)`, "FAIL", `전환된 세대의 옛 코드가 교환됨. ${note}`);
+        else rec(`${T}: 세대 전환 뒤 400 invalid_grant이고 소비되지 않음(계약 §10.2.c-4)`, "UNKNOWN", `확인 불가: 예상 밖 응답. ${note}`);
       };
       if (!ec2.code) { emitE1(null); blocked(["B-OWNER E", "B-F5", "B-F5b"], "두 번째 코드(ec2) 발급 불가"); }
       else {
@@ -588,7 +598,7 @@ try {
   const sum = JSON.stringify(c);
   logLines.push(sum);
   try {
-    const head = `# 브라우저 전체 실행 로그 요약 (RPL-547, ${process.env.LOCAL_E2E_ROUND ? process.env.LOCAL_E2E_ROUND + "차, " : ""}하네스 HEAD ${harnessHead()}, ${new Date().toISOString()})\n비밀값(토큰·코드·쿠키·동의토큰)은 넣지 않았다. URL의 code·nonce는 가렸다. 재동의 URL 설정: ${RECONSENT_CONFIGURED ? process.env.LOCAL_RECONSENT_URL : "(미설정)"}\nIdentity 기동 방식: ${identityMode()} (lambda=우회 없음, bypass=D-6 우회 경로)\n\n`;
+    const head = `# 브라우저 전체 실행 로그 요약 (RPL-547, ${process.env.LOCAL_E2E_ROUND ? process.env.LOCAL_E2E_ROUND + "차, " : ""}하네스 HEAD ${harnessHead()} 작업 트리 ${harnessDirty()}, ${new Date().toISOString()})\n비밀값(토큰·코드·쿠키·동의토큰)은 넣지 않았다. URL의 code·nonce는 가렸다. 재동의 URL 설정: ${RECONSENT_CONFIGURED ? process.env.LOCAL_RECONSENT_URL : "(미설정)"}\nIdentity 기동 방식: ${identityMode()} (lambda=우회 없음, bypass=D-6 우회 경로)\n\n`;
     const outDir = process.env.LOCAL_E2E_RUN_DIR; // 실행 로그는 RUN_DIR에만 쓴다(커밋된 RUN-LOG.md를 덮어쓰지 않는다)
     if (outDir) fs.writeFileSync(path.join(outDir, "RUN-LOG.md"), head + "```\n" + logLines.join("\n") + "\n```\n");
   } catch (e) { console.log(`INFO     B-LOG RUN-LOG.md 기록 실패: ${String(e).slice(0, 80)}`); }
