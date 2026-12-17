@@ -50,6 +50,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | E19 | 서명 키 (Parameter Store) | `server/oauth/keys.mjs:21-28`, `:52` (`getParameter` 호출), `server/oauth/handler.mjs:25` | 조립 후 (SSM 기본 구현 연결됨) | `getParameter`는 주입이며, 운영 기본값은 `lambda-handler.mjs`의 `defaultLoadGetParameter`(`@aws-sdk/client-ssm`)다. SSM 읽기 권한은 IAM 적용 때 §3-F에 추가해야 한다 |
 | E20 | 함수 자체 로그 | AWS Lambda 기본 실행 로그 (코드에 명시 호출 없음) | 예 | 로그 그룹 `/aws/lambda/<이름>`에 `CreateLogStream`·`PutLogEvents` 필요 |
 | E21 | 저장소 테이블 이름 (`oauth-state`) | `server/deploy/README.md:153` (`oauth-state`의 sparse GSI `revoke-retry-index`) | — | 테이블 이름 자체는 환경변수로 받는다 |
+| E22 | 로그인 1회용 세션 표식 (`LoginOnce#`) 쓰기·소비 | `server/oauth/login-once.mjs` (`arm`: PutItem, `consume`: 조건부 DeleteItem), 호출 `identity-bridge.mjs`(로그인 콜백, step2 성공 뒤), `provider-config.mjs`(`/authorize` 로그인 신선도 검사) | 예 | 키 `LoginOnce#<bindSecret 해시>`. 속성 `accountId`·`clientId`·`expiresAt`·`ttl`(TTL 속성, 논리 만료 뒤 60초). **이 키의 `PutItem`과 `DeleteItem`이 없으면 표식 소비가 항상 실패해 `/authorize`가 매번 로그인으로 가는 반복 루프가 된다.** |
 
 ### 계약 문서 검색 결과 (#100 계약)
 
@@ -66,8 +67,9 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 ### A. `oauth-state` 테이블 (항목 단위 동작, 키 접두사 제한)
 
-허용 키 접두사 (`dynamodb:LeadingKeys`): `AccessToken#*`, `RefreshToken#*`, `AuthorizationCode#*`, `Grant#*`, `RevokeRetry#*`, `Session#*`, `Interaction#*`.
+허용 키 접두사 (`dynamodb:LeadingKeys`): `AccessToken#*`, `RefreshToken#*`, `AuthorizationCode#*`, `Grant#*`, `RevokeRetry#*`, `Session#*`, `Interaction#*`, `LoginOnce#*`.
 
+- `LoginOnce#*`: 로그인 1회용 세션 표식(E22). `PutItem`(표식 쓰기)과 `DeleteItem`(조건부 소비)이 모두 필요하다. 빼면 로그인 반복 루프가 된다.
 - `Session#*`, `Interaction#*`: oidc-provider 내부 모델. 호출 여부는 **UNKNOWN** (E16). 실행 로그로 확인한 뒤 줄일 수 있다.
 - 동작은 E5–E11의 실제 호출과 맞춘다.
 
@@ -88,7 +90,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
     "ForAllValues:StringLike": {
       "dynamodb:LeadingKeys": [
         "AccessToken#*", "RefreshToken#*", "AuthorizationCode#*",
-        "Grant#*", "RevokeRetry#*", "Session#*", "Interaction#*"
+        "Grant#*", "RevokeRetry#*", "Session#*", "Interaction#*", "LoginOnce#*"
       ]
     }
   }
@@ -98,7 +100,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 검증 필요 (**UNKNOWN**):
 - `dynamodb:LeadingKeys`가 `TransactWriteItems` 항목 전체에 적용되는지 AWS 서비스 권한 참조에서 확인해야 한다. 적용되지 않으면 이 문장은 넓어진다. 그 경우 Owner가 허용 범위를 다시 정한다.
 - `TransactWriteItems` 자체 동작 권한이 별도로 필요한지 확인해야 한다.
-- `DeleteItem`은 E9 (토큰·정리)와 `RevokeRetry#` 삭제 (E18, 드레인 전용)가 쓴다. 요청 경로의 `RevokeRetry#` 삭제는 없다. 드레인을 연결하지 않으면 `DeleteItem`은 `AccessToken#*`, `RefreshToken#*`, `AuthorizationCode#*`로 더 좁힐 수 있다.
+- `DeleteItem`은 E9 (토큰·정리)와 `RevokeRetry#` 삭제 (E18, 드레인 전용)가 쓴다. 요청 경로의 `RevokeRetry#` 삭제는 없다. 드레인을 연결하지 않으면 `DeleteItem`은 `AccessToken#*`, `RefreshToken#*`, `AuthorizationCode#*`, `LoginOnce#*`(E22, 표식 소비에 필수)로 더 좁힐 수 있다.
 
 ### B. `oauth-state` 인덱스 질의 (좁힐 수 없음)
 
