@@ -44,6 +44,19 @@ export function installNumericConditions(fake) {
     const stripped = { ...input };
     if (rest.length === 0) delete stripped.ConditionExpression;
     else stripped.ConditionExpression = rest.join(" AND ");
+    // RPL-447: 떼어낸 숫자 절에만 쓰인 이름·값 자리표시자는 fake의 식 엄격화(미사용 거부)에 걸리므로 함께 뺀다.
+    // 남은 식에서 쓰는 자리표시자만 남긴다. 운영 요청의 형태는 바꾸지 않고 테스트 쪽 전달 형태만 맞춘다.
+    const referenced = new Set([stripped.UpdateExpression, stripped.ConditionExpression, stripped.KeyConditionExpression, stripped.FilterExpression, stripped.ProjectionExpression]
+      .flatMap((e) => (typeof e === "string" ? e.match(/[#:]\w+/g) ?? [] : [])));
+    const keepOnly = (map) => Object.fromEntries(Object.entries(map).filter(([k]) => referenced.has(k)));
+    if (stripped.ExpressionAttributeNames) {
+      const kept = keepOnly(stripped.ExpressionAttributeNames);
+      if (Object.keys(kept).length) stripped.ExpressionAttributeNames = kept; else delete stripped.ExpressionAttributeNames;
+    }
+    if (stripped.ExpressionAttributeValues) {
+      const kept = keepOnly(stripped.ExpressionAttributeValues);
+      if (Object.keys(kept).length) stripped.ExpressionAttributeValues = kept; else delete stripped.ExpressionAttributeValues;
+    }
     const saved = client.hook;
     client.hook = null;
     try {
