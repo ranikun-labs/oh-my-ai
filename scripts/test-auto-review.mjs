@@ -148,6 +148,96 @@ await check("인정: 승인된 위험 등급에서 모든 증거가 있으면 �
   assert.deepEqual(r.missing, []);
 });
 
+// R2: 위임 경계(M-01). 빈 객체·필드 누락·잘못된 scope 는 모드 해석과 실행 모두에서 막힌다.
+for (const [label, d] of [
+  ["빈 객체", {}],
+  ["scope 누락", { id: "1", owner: "o" }],
+  ["id 누락", { scope: "PR", owner: "o" }],
+  ["owner 누락", { scope: "PR", id: "1" }],
+  ["잘못된 scope", { scope: "FOO", id: "1", owner: "o" }],
+]) {
+  await check(`위임 경계: ${label} 이면 transport 0회`, async () => {
+    const calls = [];
+    const r = await runAutoReview({ ...base({ delegation: d }), transport: fakeTransport(calls) });
+    assert.equal(calls.length, 0);
+    assert.equal(r.status, "BLOCKED");
+  });
+  await check(`위임 경계: ${label} 이면 모드는 MANUAL`, () => {
+    assert.equal(resolveAutoReviewMode({ HARNESS_AUTO_REVIEW: "AUTO" }, d).value, "MANUAL");
+  });
+}
+
+// R2: 고정 HEAD 형식(M-MINOR). 40자 소문자 hex 전체 SHA 가 아니면 막는다.
+await check("고정 HEAD: 40자 미만 SHA 는 transport 0회", async () => {
+  const calls = [];
+  const r = await runAutoReview({ ...base({ headSha: "abc123", expectedHeadSha: "abc123" }), transport: fakeTransport(calls) });
+  assert.equal(calls.length, 0);
+  assert.equal(r.status, "BLOCKED");
+});
+await check("고정 HEAD: 대문자 hex 는 transport 0회(기존 계약: 소문자 40자)", async () => {
+  const up = "A".repeat(40);
+  const calls = [];
+  const r = await runAutoReview({ ...base({ headSha: up, expectedHeadSha: up, dedupeKey: `PR:123:${up}` }), transport: fakeTransport(calls) });
+  assert.equal(calls.length, 0);
+  assert.equal(r.status, "BLOCKED");
+});
+
+// R2: 중복 실행 경계(M-02). 키 상태를 알 수 없으면 차단하고, 같은 키 동시 호출은 transport 를 한 번만 부른다.
+await check("중복: inFlightKeys 가 없으면(상태 확인 불가) transport 0회", async () => {
+  const calls = [];
+  const r = await runAutoReview({ ...base({ inFlightKeys: undefined }), transport: fakeTransport(calls) });
+  assert.equal(calls.length, 0);
+  assert.equal(r.status, "BLOCKED");
+});
+await check("중복: dedupeKey 가 없으면 transport 0회", async () => {
+  const calls = [];
+  const r = await runAutoReview({ ...base({ dedupeKey: undefined }), transport: fakeTransport(calls) });
+  assert.equal(calls.length, 0);
+  assert.equal(r.status, "BLOCKED");
+});
+await check("중복: 같은 키 동시 호출이면 transport 는 1회만 호출된다", async () => {
+  const calls = [];
+  let release;
+  const gate = new Promise((res) => (release = res));
+  const slow = async (req) => {
+    calls.push(req);
+    await gate;
+    return { model: "requested-model-x", observedModel: null, text: "" };
+  };
+  const key = `PR:concurrent:${HEAD}`;
+  const p1 = runAutoReview({ ...base({ dedupeKey: key }), transport: slow });
+  const p2 = runAutoReview({ ...base({ dedupeKey: key }), transport: slow });
+  const r2 = await p2;
+  release();
+  const r1 = await p1;
+  assert.equal(calls.length, 1, `transport 호출 ${calls.length}회`);
+  assert.equal(r1.status, "COMPLETED");
+  assert.equal(r2.status, "BLOCKED");
+});
+await check("중복: 진행이 끝난 뒤 같은 키는 다시 실행할 수 있다(진행 중 키만 막음)", async () => {
+  const key = `PR:sequential:${HEAD}`;
+  const calls = [];
+  await runAutoReview({ ...base({ dedupeKey: key }), transport: fakeTransport(calls) });
+  await runAutoReview({ ...base({ dedupeKey: key }), transport: fakeTransport(calls) });
+  assert.equal(calls.length, 2);
+});
+await check("중복: 실패로 끝난 호출도 진행 키를 해제한다", async () => {
+  const key = `PR:failrelease:${HEAD}`;
+  const calls = [];
+  await runAutoReview({ ...base({ dedupeKey: key }), transport: fakeTransport(calls, { throws: new Error("x") }) });
+  const r = await runAutoReview({ ...base({ dedupeKey: key }), transport: fakeTransport(calls) });
+  assert.equal(calls.length, 2);
+  assert.equal(r.status, "COMPLETED");
+});
+
+// R2: UNKNOWN 은 관측 증거가 아니다.
+await check("인정: 관측 모델 값이 UNKNOWN 이면 관측 증거로 보지 않는다", () => {
+  const r = evaluateEvidenceAcceptance({ observedModel: "UNKNOWN", observedReasoning: "UNKNOWN", headSha: HEAD, writerId: "w", reviewerId: "r", budgetEvidence: true, dedupeEvidence: true }, { riskGradeApproved: true });
+  assert.equal(r.accepted, false);
+  assert.ok(r.missing.includes("runtime_observed_model"));
+  assert.ok(r.missing.includes("runtime_observed_reasoning"));
+});
+
 if (failures > 0) {
   console.log(`FAILED: ${failures}`);
   process.exit(1);
