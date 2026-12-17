@@ -1539,7 +1539,9 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
       ? { ok: true, evidence: EVIDENCE_PATH.requestedEligible, warning: REQUESTED_INTEGRATION_WARNING }
       : { ok: true, evidence: EVIDENCE_PATH.requestedEligible };
   }
-  const observed = effortFields(receipt).effective !== EFFORT_UNKNOWN;
+  // RPL-544 R2 MINOR 3: 라벨은 판정이 실제로 쓴 관측 강도와 같은 해석을 따른다(원격 미러는 remoteObservedEffort). 판정 결과는 바꾸지 않는다.
+  const observedValue = opts.skipReviewerPolicy === true ? remoteObservedEffort(receipt) : effortFields(receipt).effective;
+  const observed = observedValue !== EFFORT_UNKNOWN;
   const evidence = !observed
     ? EVIDENCE_PATH.unknownNoCondition
     : privatePolicy !== null && privatePolicy !== undefined ? EVIDENCE_PATH.policyProof : EVIDENCE_PATH.observed;

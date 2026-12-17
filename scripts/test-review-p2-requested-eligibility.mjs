@@ -193,6 +193,18 @@ t("P2 RPL-511 경고: 통합 브랜치(master) 대상 high 등급 요청 적격 
   assert.match(r.warning ?? "", /경고/, "통합 브랜치 high 요청 적격 통과는 ADVISORY 경고를 남겨야 한다");
 });
 
+// ---- RPL-544 R2 MINOR 3: 원격 미러(skipReviewerPolicy)가 관측으로 인정한 강도와 evidence 라벨을 일치시킨다(판정 결과는 그대로) ----
+// 바인딩 없는 runtime_observed 는 원격 미러에서 관측 강도로 쓰인다(A-1 이전 해석). 라벨도 observed 여야 하며 unknown-no-condition 이면 안 된다.
+t("MINOR 3: 원격 미러가 관측으로 인정한 바인딩 없는 runtime_observed 의 evidence 라벨은 observed 다(판정은 통과 그대로)", () => {
+  const rec = {
+    ...base, grade: "gate", reviewer_model: "opus", reviewer_effort: "high", reviewer_effort_requested: "high",
+    reviewer_effort_effective: "high", effort_evidence: "runtime_observed",
+  };
+  const r = RR.checkReceipt(rec, { repo: REPO, pr: PR, sha: SHA }, RR.loadReviewPolicy(RR.DEFAULT_POLICY_PATH), null, null, { skipReviewerPolicy: true });
+  assert.equal(r.ok, true, r.message);
+  assert.equal(r.evidence, RR.EVIDENCE_PATH.observed);
+});
+
 // ---- RPL-544 R2 MINOR 1: 같은 정책·모델·관측 UNKNOWN 에서 요청 강도만 바꿔 HIGH·GATE 결과를 비교한다(역전 여부) ----
 // 현재 정책: high 는 low 이상, gate 는 medium 이상. 역전(gate 통과 · high 차단)이 없어야 한다.
 // 이 표는 현재 동작을 고정한다(동작 변경 없음). 비공개 review_grades 경로이며 legacy 기준은 HIGH 를 인정하지 않는다(비공개 정책 필요).
