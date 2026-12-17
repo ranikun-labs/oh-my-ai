@@ -96,13 +96,12 @@ t("P2 (b) 요청 강도 값이 정책 단계 밖(ultra)이면 low(ADVISORY 완�
 });
 
 // 사유 코드는 정책 조회 결과(미등록 → insufficient, 강도 단계 밖 → evidence)에 따라 다르므로 차단 여부만 본다.
-// RPL-544 P2 기대값 변경(Owner 확인 대상): 요청 모델이 미등록이어도 low 의 기존 RPL-511 ADVISORY 허용(통합 브랜치, 경고)은 유지한다.
-// 요청 적격 경로는 미등록 모델을 적격으로 보지 않지만, 관측 UNKNOWN 의 기존 완화 경로는 그대로 둔다(기존 test-review-receipt RPL-511 (2) 와 같은 계약).
-t("P2 (b) 요청 모델이 정책에 없으면 요청 적격으로 통과하지 않는다(low 는 기존 ADVISORY 허용 + 경고로만 통과)", () => {
+// RPL-544 R2 M-01: 요청 적격 경로에서 정책에 없는 모델은 fail closed 한다. 관측 UNKNOWN 의 ADVISORY 완화(기존 RPL-511 (2))로 빠져나가지 않는다.
+// 반례는 수정 전 FAIL(ok:true, 완화 경고로 통과), 수정 후 PASS(차단)를 기록한다.
+t("P2 (b) 요청 모델이 정책에 없으면 요청 적격으로도 완화로도 통과하지 않는다(low, fail closed)", () => {
   const r = verify({ ...base, grade: "low", reviewer_model: "fx-unknown-9", ...requestedOnly("medium") });
+  assert.equal(r.ok, false, `미등록 모델이 통과함: ${r.message}`);
   assert.notEqual(r.evidence, "requested-eligible", "미등록 모델은 요청 적격 라벨을 받지 않는다");
-  assert.equal(r.ok, true, r.message);
-  assert.match(r.warning ?? "", /경고/);
 });
 
 t("불변식: 요청 강도가 정책에서 꺼진 값(xhigh)이면 gate 는 차단한다", () => {
