@@ -119,6 +119,15 @@ async function scanTokens() {
   const r = await ddb.send(new ScanCommand({ TableName: TABLE }));
   return r.Items.filter((i) => /AccessToken/.test(i.model?.S ?? i.pk.S));
 }
+const snapState = async (sub) => {
+  const all = (await ddb.send(new ScanCommand({ TableName: TABLE }))).Items;
+  const model = (i) => i.model?.S ?? i.pk.S.split("#")[0];
+  const tail = (x) => String(x ?? "").slice(-6);
+  const mine = all.filter((i) => i.accountId?.S === sub);
+  const fmt = (i) => `${model(i)}:${tail(i.pk.S)}[${["consumed", "revokedAt", "revoked", "grantId"].filter((k) => i[k]).join("+") || "-"}${i.grantId ? `@${tail(i.grantId.S)}` : ""}]`;
+  const byModel = (m) => all.filter((i) => model(i) === m).length;
+  return { mine: mine.filter((i) => ["Grant", "AuthorizationCode", "Consent", "AccessToken", "RefreshToken", "Session"].includes(model(i))).map(fmt).sort().join(" "), authTx: byModel("AuthTx"), loginOnce: byModel("LoginOnce"), loginInteraction: byModel("LoginInteraction"), interaction: byModel("Interaction"), keys: new Set(all.map((i) => i.pk.S)) };
+};
 const blocked = (ids, why) => ids.forEach((id) => rec(id, "BLOCKED", why));
 const jwtSub = (jwt) => JSON.parse(Buffer.from(jwt.split(".")[1], "base64url").toString()).sub;
 const newTokenOwners = async (before) => (await scanTokens()).filter((i) => !before.has(i.pk.S)).map((i) => i.accountId?.S);
@@ -126,7 +135,7 @@ const newTokenOwners = async (before) => (await scanTokens()).filter((i) => !bef
 async function withOwnerCheck(label, user, fn) {
   const before = new Set((await scanTokens()).map((i) => i.pk.S));
   const res = await fn();
-  const exchNote = `교환 응답=${res?.status ?? "-"}/${res?.json?.error ?? "-"}`; // 토큰이 안 생긴 이유를 가르기 위한 진단 기록(값은 없다)
+  const exchNote = `교환 응답=${res?.status ?? "-"}/${res?.json?.error ?? "-"}/${res?.json?.error_description ?? "-"}`; // 토큰이 안 생긴 이유를 가르기 위한 진단 기록(값은 없다)
   const sub = jwtSub((await F.login(user)).access);
   const owners = await newTokenOwners(before);
   rec(`B-OWNER ${label} 발급 토큰의 계정이 로그인 사용자의 sub와 같음`, owners.length > 0 && owners.every((o) => o === sub) ? "PASS" : "FAIL", `새 토큰 항목=${owners.length} 일치=${owners.filter((o) => o === sub).length} ${exchNote}`);
@@ -321,8 +330,15 @@ try {
     const E = newUser(); await registerVerified(E);
     const ec = await obtainCode(E);
     if (ec.code) {
+      const subE = jwtSub((await F.login(E)).access);
+      const snapA = await snapState(subE); // 첫 코드(ec) 발급 직후, 두 번째 /authorize 전
       const ec2 = await obtainCode(E);
+      const snapB = await snapState(subE); // 두 번째 /authorize 직후, 어떤 교환도 하기 전
+      const newKeys = [...snapB.keys].filter((k) => !snapA.keys.has(k)).length, goneKeys = [...snapA.keys].filter((k) => !snapB.keys.has(k)).length;
+      rec("B-OWNER-E-DIAG-1 두 /authorize 사이 E 상태(읽기 전용, 진단)", "INFO", `ec 직후: ${snapA.mine} | AuthTx=${snapA.authTx} LoginOnce=${snapA.loginOnce} LoginInteraction=${snapA.loginInteraction} Interaction=${snapA.interaction} || ec2 직후: ${snapB.mine} | AuthTx=${snapB.authTx} LoginOnce=${snapB.loginOnce} LoginInteraction=${snapB.loginInteraction} Interaction=${snapB.interaction} || 새 항목=${newKeys} 사라진 항목=${goneKeys}`);
+      rec("B-OWNER-E-DIAG-2 두 번째 /authorize가 로그인을 다시 요구했는가(진단)", "INFO", `ec 흐름 steps=${ec.steps.join(",") || "(조작 없음)"} oauth=${ec.trace.filter((t) => t.includes(" oauth/")).map((t) => t.split(" ").pop()).join(">")} / ec2 흐름 steps=${ec2.steps.join(",") || "(조작 없음)"} 로그인 재요구=${ec2.steps.includes("login")} 동의 재요구=${ec2.steps.includes("consent")} oauth=${ec2.trace.filter((t) => t.includes(" oauth/")).map((t) => t.split(" ").pop()).join(">")} 코드 발급=${!!ec2.code} error=${ec2.error ?? "-"}`);
       const bad = ec2.code ? await exch(ec2.code, ec2.pk, { resource: "https://mcp.devai.ranikunlabs.com/other" }) : { status: 0, json: {} };
+      rec("B-OWNER-E-DIAG-3 ec2 교환(resource 불일치 시도)의 응답(진단)", "INFO", `status=${bad.status} error=${bad.json?.error ?? "-"} desc=${bad.json?.error_description ?? "-"}`);
       const okTok = await withOwnerCheck("E", E, () => exch(ec.code, ec.pk));
       const pre5 = await F.mcpCall(okTok.json?.access_token, rpc(10, "tools/list"));
       const reuseCode = await exch(ec.code, ec.pk);
@@ -330,6 +346,10 @@ try {
       rec("B-F5 인증 코드 재사용 거부", reuseCode.status === 400 ? "PASS" : "FAIL", `status=${reuseCode.status} err=${reuseCode.json?.error ?? "-"}`);
       rec("B-F5b 코드 재사용 탐지 뒤 먼저 발급된 토큰 회수(관측)", post5.status === 401 && pre5.status === 200 ? "PASS" : "INFO", `재사용 전=${pre5.status} 후=${post5.status}`);
       rec("B-F7 resource 불일치 /token 거부", bad.status >= 400 && bad.status < 500 ? "PASS" : "FAIL", `status=${bad.status} err=${bad.json?.error ?? "-"}`);
+      // 진단: ec 교환·재사용 뒤 상태, 그리고 ec2를 올바른 resource로 교환하면 되는지(기존 단계 뒤에 추가만 한다).
+      const snapC = await snapState(subE);
+      rec("B-OWNER-E-DIAG-4 ec 교환·재사용 시도 뒤 E 상태(읽기 전용, 진단)", "INFO", `${snapC.mine} | ec 교환=${okTok.status}/${okTok.json?.error ?? "-"}/${okTok.json?.error_description ?? "-"} ec 재사용=${reuseCode.status}/${reuseCode.json?.error ?? "-"}/${reuseCode.json?.error_description ?? "-"}`);
+      if (ec2.code) { const ok2 = await exch(ec2.code, ec2.pk); rec("B-OWNER-E-DIAG-5 ec2를 올바른 resource로 교환(진단)", "INFO", `status=${ok2.status} error=${ok2.json?.error ?? "-"} desc=${ok2.json?.error_description ?? "-"} access_token 있음=${!!ok2.json?.access_token}`); }
     }
   }
 
