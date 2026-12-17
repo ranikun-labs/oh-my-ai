@@ -92,7 +92,7 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
       let renewed = false;
 
       // 동의 쓰기 조건(계약 §10.2 (f)·(f1)·(f2)·(f3), 동의 유효성 (k)). 행이 있거나 없거나 모두 같은 조건을 쓴다.
-      // (f3) 신선도: 핸드오프 consentedAt이 now − 70초보다 새것이어야 한다. 쓰기 조건에도 넣어 쓰기 직전에 다시 본다.
+      // (f3) 신선도: 핸드오프 consentedAt이 now − 70초보다 새것이어야 한다. 이 판정과 쓰기 직전 JS 재검사(TransactWrite 직전)로 본다. 조건식으로는 쓰지 않는다(값끼리 비교).
       const lower = now - CONSENT_FRESHNESS_SECONDS;
       if (!pinned && !(consentedAt > lower)) throw new Step2RejectedError();
 
