@@ -50,7 +50,8 @@ function blockedBeforeSpawn(code, decision) {
 function criticalReport(scope, result) {
   return { kind: "CRITICAL_REPORT", scope, invariantKey: result.ledgerKey ?? null,
     decision: result.failureLedger.status, occurrences: result.failureLedger.occurrences ?? null,
-    nextStep: "Owner 입력 필요: approach-change로 새 전략을 기록하기 전까지 이 작업의 Writer 실행은 차단된다. 승인 요청이 아니다." };
+    // Same follow-up text as the pre-spawn block (STOP vs CHECKPOINT). The report is an Owner input, not an approval request.
+    nextStep: `${NEXT_ACTION[result.failureLedger.status]} (CRITICAL_REPORT는 승인 요청이 아니다.)` };
 }
 
 export async function main(args, run = runCodexRequest, read = readFileSync, options = {}) {
