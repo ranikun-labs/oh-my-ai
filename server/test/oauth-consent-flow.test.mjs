@@ -37,6 +37,11 @@ const BINDING = "test-only-binding-hash"; // 핸드오프 기본 시드 값(실�
 const BIND_SECRET = "consent-flow-bind-secret-".padEnd(43, "x"); // 로그인 시작이 발급하는 쿠키 값(43자 base64url)
 const HOUR = 3600;
 const now = () => Math.floor(Date.now() / 1000);
+// RPL-447 시계 주입: 사용자별 변경 표식(ms)의 시계. 픽스처 기록은 인가 시작보다 앞(MS_SHIFT<0)으로 둬서 결정적으로 통과시킨다.
+let MS_SHIFT = 0;
+const nowMs = () => Date.now() + MS_SHIFT;
+// 같은 ms에 쓴 기록과 인가 시작은 같은 시각으로 보고 거부한다(fail-closed). 시험에서 앞뒤를 가르려면 2ms 기다린다.
+const tick = () => new Promise((r) => setTimeout(r, 2));
 
 const fullEnv = {
   [OAUTH_ENV_NAMES.issuer]: ISSUER,
@@ -82,7 +87,7 @@ async function setup({ extraEnv = {}, status = { accountId: ACCOUNT, accountStat
     client: ddb.client, commands, tableName: HANDOFF, now, accountStatusOf: async () => status,
   });
   const { handler, consentStore, service } = await assembleOAuthLambda({ ...fullEnv, ...extraEnv }, {
-    getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: clock ?? now,
+    getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: clock ?? now, nowMs,
     loginBridge, loginCallbackPath: LOGIN_CB, loginNonceParam: "bridge",
     loginLoadInteraction, loginStep2: createHandoffStep2({ client: ddb.client, commands, stateTable: INTERACTION, consentTable: CONSENT, interactionKey: (uid) => `LoginInteraction#${uid}`,
       // 운영 loginDepsFromEnv와 같은 S6 확인기(열거 증명 + revoked 확인). 주입이 없으면 해제 마커가 있는 재동의는 거부된다(fail-closed).
@@ -221,10 +226,18 @@ async function finishConsent(c, uid) {
 
 /** Identity가 명시 동의를 받아 기록한 상태를 흉내 낸다. consentedAt은 기본적으로 지금이다. */
 async function recordIdentityConsent(consentStore, overrides = {}) {
-  const r = await consentStore.record({
-    accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read",
-    consentedAt: now() - 1, consentRef: "ref-identity-1", ...overrides, // 인가 요청 시작 이전의 동의로 둔다(O472-M01)
-  });
+  // 기본: 인가 시작 이전에 쓰인 동의(표식을 10초 앞으로). beforeStart:false면 실제 시각(시작 뒤 변경을 흉내 낸다).
+  const { beforeStart = true, ...rest } = overrides;
+  MS_SHIFT = beforeStart ? -10_000 : 0;
+  let r;
+  try {
+    r = await consentStore.record({
+      accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read",
+      consentedAt: now() - 1, consentRef: "ref-identity-1", ...rest, // 인가 요청 시작 이전의 동의로 둔다(O472-M01)
+    });
+  } finally {
+    MS_SHIFT = 0;
+  }
   assert.equal(r.written, true, `테스트용 동의 기록이 저장돼야 한다(reason=${r.reason ?? "-"})`);
 }
 
@@ -749,7 +762,7 @@ describe("N01 · 첫 판정 303은 건너뛰지 않고, 발급과 종료는 배�
     const c = client(handler);
     const uid = await reachConsent(c, "s-n01-newer");
     // 시작 뒤에 쓰인 기록은 이 요청에 묶인 동의가 아니므로 첫 판정은 재동의다.
-    await recordIdentityConsent(consentStore, { consentedAt: now() + 2 }); // 로그인 핸드오프(now+1)보다 엄격히 새 기록(계약 f1)
+    await recordIdentityConsent(consentStore, { consentedAt: now() + 2, beforeStart: false }); // 로그인 핸드오프(now+1)보다 엄격히 새 기록(계약 f1). 시작 뒤 변경
     const first = await c.call("GET", `${BASE}/${uid}`);
     assert.equal(first.location, RECONSENT, "더 새 기록이 있어도 첫 판정은 303을 보낸다");
   });
@@ -833,6 +846,7 @@ describe("R6 · 에폭 앵커 고정과 버전 토큰 발급 (실제 provider)",
     // 기록을 v2로 바꾼 뒤 새 트랜잭션을 고정하고, 고정 뒤 v3로 또 바꾼다.
     const v2 = await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now(), consentRef: "ref-r6-v2" });
     assert.equal(v2.written, true, "v2 기록");
+    await tick();
     const t = await startStoreTx(consentStore, "r6-version-chg");
     assert.equal((await consentStore.pinAuthorizationBinding(pinArgs("r6-version-chg", t))).pinned, true);
     const v3 = await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now() + 1, consentRef: "ref-r6-v3" });
@@ -989,7 +1003,7 @@ describe("R7 MAJOR-01 · 에폭과 동의 변경은 한 덩어리로 바뀌고, 
     assert.equal(pinned.pinned, false, "중간 상태(에폭 변경, 동의 미변경)에서 시작한 인가는 새 세대에 고정되지 않는다");
   });
 
-  test("(e) 같은 클라이언트의 다른 사용자가 동의를 바꾸면 옛 요청은 고정되지 않는다(가용성 비용, 인증 경계 위반 없음)", async () => {
+  test("(e) 같은 클라이언트의 다른 사용자가 동의를 바꿔도 옛 요청은 고정된다(RPL-447 B-PQ 사용자별 판정). 같은 계정의 변경은 막는다", async () => {
     // 알려진 한계: 에폭은 클라이언트 단위다. 다른 계정의 동의 변경도 진행 중인 요청을 거부한다(재시도 필요).
     // 인증 경계 위반이 없다는 확인: 옛 요청은 다른 계정의 동의로 고정되지 않는다.
     const { consentStore } = await setup();
@@ -1004,9 +1018,11 @@ describe("R7 MAJOR-01 · 에폭과 동의 변경은 한 덩어리로 바뀌고, 
       transactionId: "r7-tx-e-old", accountId: ACCOUNT, clientId: CLIENT_ID, consentRef: mine.consentRef,
       consentedAt: mine.consentedAt, version: mine.consentVersion, epochAtStart: oldTx.epochAtStart, at: now(),
     });
-    assert.equal(pinned.pinned, false, "옛 요청은 거부된다(알려진 가용성 비용)");
+    // RPL-447 B-PQ: 판정은 사용자별이다. 다른 사용자의 변경은 옛 요청을 막지 않는다(이전의 가용성 비용을 없앴다).
+    // 옛 요청은 여전히 자기 계정의 동의로만 고정된다(인증 경계는 그대로다).
+    assert.equal(pinned.pinned, true, "다른 계정의 동의 변경은 옛 요청을 막지 않는다(사용자별 판정)");
     const after = await consentStore.getAuthorizationTransaction("r7-tx-e-old");
-    assert.equal(after.bound, undefined, "옛 요청은 다른 계정의 동의로 고정되지 않는다(인증 경계 위반 없음)");
+    assert.equal(after.bound?.consentRef, mine.consentRef, "옛 요청은 자기 계정의 동의로 고정된다");
     // 새 요청은 같은 클라이언트에서 다시 고정된다(재연결 비용은 옛 요청에만 든다).
     await consentStore.markAuthorizationStart({ transactionId: "r7-tx-e-new", clientId: CLIENT_ID, startedAt: now(), expiresIn: HOUR });
     const newTx = await consentStore.getAuthorizationTransaction("r7-tx-e-new");
@@ -1015,6 +1031,18 @@ describe("R7 MAJOR-01 · 에폭과 동의 변경은 한 덩어리로 바뀌고, 
       consentedAt: mine.consentedAt, version: mine.consentVersion, epochAtStart: newTx.epochAtStart, at: now(),
     });
     assert.equal(r.pinned, true, "대조: 변경 뒤 시작한 새 요청은 고정된다");
+    // 대조: 같은 계정의 시작 뒤 변경은 여전히 막는다.
+    await tick();
+    await consentStore.markAuthorizationStart({ transactionId: "r7-tx-e-same", clientId: CLIENT_ID, startedAt: now(), expiresIn: HOUR });
+    const sameTx = await consentStore.getAuthorizationTransaction("r7-tx-e-same");
+    await tick();
+    await recordIdentityConsent(consentStore, { consentRef: "ref-r7e-same-later", consentedAt: now() + 1, beforeStart: false });
+    const mineLater = await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID });
+    const sameBlocked = await consentStore.pinAuthorizationBinding({
+      transactionId: "r7-tx-e-same", accountId: ACCOUNT, clientId: CLIENT_ID, consentRef: mineLater.consentRef,
+      consentedAt: mineLater.consentedAt, version: mineLater.consentVersion, epochAtStart: sameTx.epochAtStart, at: now(),
+    });
+    assert.equal(sameBlocked.pinned, false, "대조: 같은 계정의 시작 뒤 동의 변경은 막는다(사용자별 판정의 반대쪽)");
   });
 });
 

@@ -275,7 +275,9 @@ describe("O472-DM01 · ExpressionAttributeNames·Values의 모든 키는 식에�
     const violations = [];
     const client = checkedClient(ddb, violations);
     const D = 100000;
-    const store = createConsentStore({ client, commands, tableName: TB, now: () => D, syncState: () => "synced" });
+    // RPL-447: 사용자별 변경 표식은 ms 시계다. 기록은 시작(D초)보다 앞선 ms에 쓴다(시계를 직접 쥔다).
+    let msNow = (D - 1) * 1000;
+    const store = createConsentStore({ client, commands, tableName: TB, now: () => D, nowMs: () => msNow, syncState: () => "synced" });
     // 기록 후 h1: 기존 ttl이 하한 이상
     await store.record({ accountId: "a1", clientId: "c1", resource: "r", consentedAt: D - 60, consentRef: "ref-1" });
     await store.disconnect({ accountId: "a1", clientId: "c1", disconnectId: "dx-1", disconnectedAt: D });
@@ -291,6 +293,7 @@ describe("O472-DM01 · ExpressionAttributeNames·Values의 모든 키는 식에�
     // 백링크 전제(R7 MAJOR-02): 인가 트랜잭션을 시작·고정·예약하는 저장소 API를 거친다. 같은 규칙 검사를 이 경로에도 건다.
     const txId = "dm01-tx-0001";
     const rec4 = await store.get({ accountId: "a4", clientId: "c4" });
+    msNow = D * 1000;
     await store.markAuthorizationStart({ transactionId: txId, clientId: "c4", startedAt: D, expiresIn: HOUR });
     const { epochAtStart } = await store.getAuthorizationTransaction(txId);
     await store.pinAuthorizationBinding({ transactionId: txId, accountId: "a4", clientId: "c4", consentRef: "ref-4", consentedAt: D - 60, version: rec4.consentVersion, epochAtStart });

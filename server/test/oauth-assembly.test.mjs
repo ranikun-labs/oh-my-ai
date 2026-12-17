@@ -64,6 +64,8 @@ async function form(handler, path, fields) {
 // 기록이 있으면 시작 → 고정 → 발급 예약을 저장소 API로 거쳐 결합값을 돌려준다(백링크 전제, R7 MAJOR-02).
 async function bindAuthTx(consentStore, rec) {
   const transactionId = `tx-asm-${crypto.randomUUID()}`;
+  // RPL-447: 기록 시각(ms)을 인가 시작(ms)보다 확실히 앞으로 둔다(같은 ms면 같은 시각으로 보고 거부한다, fail-closed).
+  await new Promise((r) => setTimeout(r, 2));
   await consentStore.markAuthorizationStart({ transactionId, clientId: CLIENT_ID, startedAt: NOW(), expiresIn: 600 });
   const { epochAtStart } = await consentStore.getAuthorizationTransaction(transactionId);
   const pinned = await consentStore.pinAuthorizationBinding({ transactionId, accountId: ACCOUNT, clientId: CLIENT_ID, consentRef: rec.consentRef, consentedAt: rec.consentedAt, version: rec.consentVersion, epochAtStart });

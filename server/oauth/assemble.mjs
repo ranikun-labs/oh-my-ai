@@ -131,7 +131,7 @@ export function readOAuthEnv(env) {
  * defaultLoadDeps(lambda-handler.mjs)가 운영 클라이언트로 부르고, 시험도 같은 함수로 조립한다.
  * @returns {object} loginBridge·loginCallbackPath·loginNonceParam·loginLoadInteraction·loginStep2 (없으면 {})
  */
-export function loginDepsFromEnv(env, { client, commands, now = () => Math.floor(Date.now() / 1000) }) {
+export function loginDepsFromEnv(env, { client, commands, now = () => Math.floor(Date.now() / 1000), nowMs = () => Date.now() }) {
   const tokenTable = nonEmpty(env ?? {}, OAUTH_ENV_NAMES.tokenTable);
   const consentTable = nonEmpty(env ?? {}, OAUTH_ENV_NAMES.consentTable);
   const statusTable = nonEmpty(env ?? {}, OAUTH_ENV_NAMES.accountStatusTable);
@@ -157,7 +157,7 @@ export function loginDepsFromEnv(env, { client, commands, now = () => Math.floor
         throw new StorageUnavailableError(err);
       }
     },
-    loginStep2: createHandoffStep2({ client, commands, stateTable: tokenTable, consentTable, interactionKey: (uid) => `${LOGIN_INTERACTION_PREFIX}${uid}`, familyComplete, clock: now }),
+    loginStep2: createHandoffStep2({ client, commands, stateTable: tokenTable, consentTable, nowMs, interactionKey: (uid) => `${LOGIN_INTERACTION_PREFIX}${uid}`, familyComplete, clock: now }),
   };
 }
 
@@ -212,7 +212,7 @@ export async function assembleOAuthLambda(env, deps) {
         return !out?.Item || out.Item.revoked === true;
       },
     });
-    const consentStore = createConsentStore({ client, commands, tableName: cfg.consentTable, now, syncState: deps.syncState, familyComplete });
+    const consentStore = createConsentStore({ client, commands, tableName: cfg.consentTable, now, nowMs: deps.nowMs, syncState: deps.syncState, familyComplete });
     // Grant 발급 백링크: 동의 기록의 grantIds에 grantId를 조건부로 추가한다. 실패하면 발급을 막는다(fail-closed).
     // R9-M02: 같은 시계 판독기를 쓴다. 판독이 synced가 아니면 백링크·Grant 쓰기를 하지 않는다.
     const grantBacklink = createGrantBacklink({ client, commands, tableName: cfg.consentTable, now, syncState: deps.syncState });

@@ -12,7 +12,7 @@
 // 승인 POST나 CSRF 토큰은 없다. 이 경로는 상태를 바꾸는 입력을 받지 않는다(동의 기록은 Identity만 쓴다).
 import { RECONNECT_GUIDE } from "./user-guide.mjs";
 import { readCookie, INTERACTION_COOKIE } from "./identity-bridge.mjs";
-import { isValidConsent } from "./consent-store.mjs";
+import { changedAfterStart, isValidConsent } from "./consent-store.mjs";
 import { judgeAccount } from "./account-policy.mjs";
 import { DEFAULT_CLOCK_SKEW_SECONDS, grantConsentScope, issuanceKey, issuanceSnapshotScope, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
@@ -93,7 +93,9 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     const identityOk = recordOk && (tx?.bound !== undefined
       ? record.consentRef === tx.bound.consentRef && record.consentedAt === tx.bound.consentedAt && record.consentVersion === tx.bound.version
       : typeof record.consentVersion === "string" && record.consentVersion !== "");
-    const consentOk = accountOk && txOpen && identityOk && isValidConsent(record, status, { now: at, accountId, clientId, resource, scope, forReuse: true });
+    // RPL-447 B-PQ: 고정 전 AuthTx는 시작 뒤에 바뀐 동의로 발급하지 않는다(같은 계정 변경만 본다. 다른 계정은 이 행을 보지 않는다).
+    const changedSinceStart = tx?.bound === undefined && changedAfterStart(record, tx?.startedAtMs, transactionId);
+    const consentOk = accountOk && txOpen && identityOk && !changedSinceStart && isValidConsent(record, status, { now: at, accountId, clientId, resource, scope, forReuse: true });
     const deny = async () => {
       // 발급 불가 상태를 원자적으로 닫는다(D7). 이미 닫혔으면(동시 요청 또는 재접근) 재동의 안내 없이 access_denied로 끝낸다.
       // 만료 판정 시각은 쓰기 직전에 새로 읽는다(R6-M02). 핸들러 시작 때의 at을 다시 쓰지 않는다.
