@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import { randomBytes } from "node:crypto";
 import * as F from "./lib-flow.mjs";
 import { runLock } from "./lock-block.mjs";
+import { runExtra } from "./extra-scenarios.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
@@ -34,8 +35,12 @@ const ddb = new DynamoDBClient({ endpoint: "http://127.0.0.1:18000", region: "us
 const TABLE = "local-platform-oauth-state";
 
 const rows = [];
-const rec = (id, status, note) => { rows.push({ id, status }); const line = `${status.padEnd(8)} ${id} | ${note ?? ""}`; logLines.push(line); console.log(line); };
+const STATUSES = new Set(["PASS", "FAIL", "INFO", "BLOCKED", "UNKNOWN", "NOT_RUN"]);
+// 거짓 PASS 방지: 알 수 없는 판정 값은 거부하고, PASS인데 노트가 "확인 불가"를 말하면 UNKNOWN으로 낮춘다. 집계의 PASS는 명시적 PASS 행만 센다(INFO·UNKNOWN·BLOCKED·NOT_RUN은 따로 센다).
+const rec = (id, status, note) => { if (!STATUSES.has(status)) throw new Error(`알 수 없는 판정 값: ${status}`); if (status === "PASS" && /확인 불가/.test(note ?? "")) { note = `(PASS에서 UNKNOWN으로 낮춤: 노트가 확인 불가를 말함) ${note}`; status = "UNKNOWN"; } rows.push({ id, status }); const line = `${status.padEnd(8)} ${id} | ${note ?? ""}`; logLines.push(line); console.log(line); };
 const ok = (id, cond, note) => rec(id, cond ? "PASS" : "FAIL", note);
+// 증거(응답 본문·카운터 등)를 얻지 못했으면 PASS·FAIL 대신 BLOCKED로 기록한다("확인 불가").
+const okIf = (evidence, id, cond, note) => evidence ? ok(id, cond, note) : rec(id, "BLOCKED", `확인 불가: 판정에 필요한 증거(응답 본문 또는 우편함 카운터)를 얻지 못했다. ${note ?? ""}`);
 
 const rules = ["devai", "api.devai", "oauth.devai", "mcp.devai"].map((h) => `MAP ${h}.ranikunlabs.com 127.0.0.1`).join(", ") + ", MAP claude.ai ~NOTFOUND, MAP *.claude.ai ~NOTFOUND"; // 실제 claude.ai 접속 차단(이름 해석 실패)
 const browser = await chromium.launch({ env: { ...process.env, HTTPS_PROXY: "", https_proxy: "", HTTP_PROXY: "", http_proxy: "", ALL_PROXY: "", all_proxy: "" }, args: [`--host-resolver-rules=${rules}`, "--no-proxy-server"] });
@@ -56,6 +61,7 @@ page.on("request", (r) => { const u = new URL(r.url()); if (/^(oauth\.devai|api\
 page.on("requestfailed", (r) => cap(r.url()));
 page.on("requestfailed", (r) => { const u = new URL(r.url()); trace.push(`FAILED ${u.host}${u.pathname} ${r.failure()?.errorText ?? ""}`); });
 page.on("request", (r) => cap(r.url()));
+page.on("request", (r) => { try { if (new URL(r.url()).pathname === "/oauth/login/callback") callbackUrls.push(r.url()); } catch { /* 무시 */ } }); // 콜백 재생 시험용(값은 출력하지 않는다)
 page.on("response", (r) => { if (new URL(r.url()).origin === "https://claude.ai") claudeResponses++; });
 page.on("response", (r) => { const loc = r.headers()["location"]; if (loc && loc.startsWith("https://claude.ai/")) cap(loc); const u = new URL(r.url()); if (/^(api|oauth|mcp)\.devai/.test(u.host)) trace.push(`${r.request().method()} ${u.host.split(".")[0]}${u.pathname} ${r.status()}`); });
 
@@ -71,9 +77,9 @@ const post0 = (p, body, withText = false) => page.evaluate(async ({ url, body, w
 const counts = async (email) => { const r = await F.shim(`/__local-e2e/mailbox-counts?email=${encodeURIComponent(email)}`); try { const j = JSON.parse(r.text); return { sent: j.sent, notice: j.notice }; } catch { return { sent: -1, notice: -1 }; } };
 
 /** 브라우저로 /authorize를 시작해 FE 화면(로그인, 동의)을 필요한 만큼 조작하고, claude.ai 도착 요청의 쿼리를 돌려준다. */
-let consentMentions = []; let endNote = "";
-async function authorizeInBrowser(user, { scope = "mcp:read", state = "s", pk = F.pkce(), resource = F.RESOURCE, reconsent = true, peekIds = [] } = {}) {
-  consentMentions = []; endNote = "";
+let consentMentions = []; let endNote = ""; let endButtons = []; const callbackUrls = [];
+async function authorizeInBrowser(user, { scope = "mcp:read", state = "s", pk = F.pkce(), resource = F.RESOURCE, reconsent = true, peekIds = [], endChoice = "yes" } = {}) {
+  consentMentions = []; endNote = ""; endButtons = [];
   await page.goto("about:blank").catch(() => {}); await page.waitForTimeout(1500); await page.goto("about:blank").catch(() => {}); 
   captured = null; trace = []; reqLog = [];
   const q = new URLSearchParams({ client_id: F.CLIENT_ID, response_type: "code", redirect_uri: F.REDIRECT_URI, scope, resource, code_challenge: pk.challenge, code_challenge_method: "S256", state });
@@ -94,14 +100,15 @@ async function authorizeInBrowser(user, { scope = "mcp:read", state = "s", pk = 
       steps.push("session_end");
       const endText = (await page.locator("body").innerText().catch(() => "")).replace(/\s+/g, " ").slice(0, 100);
       const btnTexts = (await page.getByRole("button").allInnerTexts().catch(() => [])).map((x) => x.trim()).filter(Boolean);
-      const target = page.getByRole("button", { name: /예|확인|로그아웃|종료|계속|yes|sign/i }).first();
+      endButtons = btnTexts;
+      const target = page.getByRole("button", { name: endChoice === "no" ? /아니|취소|유지|no\b|stay|cancel/i : /예|확인|로그아웃|종료|계속|yes|sign/i }).first();
       const label = await target.innerText({ timeout: 1500 }).catch(() => null);
       endNote = `화면=${endText} 화면의 버튼=${JSON.stringify(btnTexts)} 누른 버튼=${label ? label.trim() : "없음(눌러야 할 버튼을 찾지 못함)"}`;
       if (label) await target.click().catch(() => {});
     } else await page.waitForTimeout(700);
     if (i === 13 && !captured) steps.push(`stuck@${u.host}${u.pathname}`);
   }
-  const fu = new URL(page.url()); let res = { steps, endNote, consentMentions: [...consentMentions], trace: [...trace], pk, finalUrl: `${fu.host}${fu.pathname}`, reqs: [...reqLog], terminal: captured ? safeUrl(captured) : null, reconsentRedirect: !!(captured && RECONSENT_CONFIGURED && captured.startsWith(process.env.LOCAL_RECONSENT_URL)) };
+  const fu = new URL(page.url()); let res = { steps, endNote, endButtons: [...endButtons], consentMentions: [...consentMentions], trace: [...trace], pk, finalUrl: `${fu.host}${fu.pathname}`, reqs: [...reqLog], terminal: captured ? safeUrl(captured) : null, reconsentRedirect: !!(captured && RECONSENT_CONFIGURED && captured.startsWith(process.env.LOCAL_RECONSENT_URL)) };
   if (captured && !res.reconsentRedirect) { const c = new URL(captured); res = { ...res, code: c.searchParams.get("code"), error: c.searchParams.get("error"), errorDescription: c.searchParams.get("error_description"), stateBack: c.searchParams.get("state") }; }
   return res;
 }
@@ -176,24 +183,24 @@ try {
     const n0 = await counts(A.email);
     const dupE = await post("/signup", D1, true);
     const n1 = await counts(A.email);
-    ok("B-F1a 중복 이메일 가입 응답이 새 가입 응답과 같음(상태·본문, 계정 존재 비노출)", sameResp(dupE), `새 가입=${s.status} ${s.text} / 중복 이메일=${dupE.status} ${dupE.text}`);
-    ok("B-F1b 중복 이메일: DEV 우편함 noticeCount가 1 늘어남", n1.notice === n0.notice + 1, `notice ${n0.notice}->${n1.notice} sent ${n0.sent}->${n1.sent}`);
+    okIf(typeof s.text === "string" && s.text.includes("verification_required"), "B-F1a 중복 이메일 가입 응답이 새 가입 응답과 같음(상태·본문, 계정 존재 비노출)", sameResp(dupE), `새 가입=${s.status} ${s.text} / 중복 이메일=${dupE.status} ${dupE.text}`);
+    okIf(n0.notice >= 0 && n1.notice >= 0, "B-F1b 중복 이메일: DEV 우편함 noticeCount가 1 늘어남", n1.notice === n0.notice + 1, `notice ${n0.notice}->${n1.notice} sent ${n0.sent}->${n1.sent}`);
     await F.apiPost("/email-verification/request", { loginId: D1.loginId });
     const n2 = await counts(A.email);
     const cD1 = await F.apiPost("/email-verification/confirm", { loginId: D1.loginId, code: await peek(A.email) });
     const lD1 = await F.apiPost("/session/login", { loginId: D1.loginId, password: D1.password });
-    ok("B-F1c 중복 이메일 쪽 자격(로그인 ID·비밀번호)으로 인증·로그인 불가(두 번째 계정 미생성)", cD1.status >= 400 && [401, 403].includes(lD1.status) && n2.sent === n1.sent, `인증 코드 제출=${cD1.status} 로그인=${lD1.status} 인증 메일 수 ${n1.sent}->${n2.sent}`);
+    okIf(n1.sent >= 0 && n2.sent >= 0, "B-F1c 중복 이메일 쪽 자격(로그인 ID·비밀번호)으로 인증·로그인 불가(두 번째 계정 미생성)", cD1.status >= 400 && [401, 403].includes(lD1.status) && n2.sent === n1.sent, `인증 코드 제출=${cD1.status} 로그인=${lD1.status} 인증 메일 수 ${n1.sent}->${n2.sent}`);
     const D2 = { loginId: A.loginId, email: `bf-${sfx()}@example.test`, password: pwd() }; // 같은 로그인 ID, 다른 이메일
     const m0 = await counts(D2.email);
     const dupL = await post("/signup", D2, true);
     const m1 = await counts(D2.email);
-    ok("B-F1d 중복 로그인 ID 가입 응답이 새 가입 응답과 같음(상태·본문)", sameResp(dupL), `새 가입=${s.status} ${s.text} / 중복 로그인 ID=${dupL.status} ${dupL.text}`);
-    ok("B-F1e 중복 로그인 ID: 제출한 이메일의 DEV 우편함 noticeCount가 1 늘어남", m1.notice === m0.notice + 1, `notice ${m0.notice}->${m1.notice} sent ${m0.sent}->${m1.sent}`);
+    okIf(typeof s.text === "string" && s.text.includes("verification_required"), "B-F1d 중복 로그인 ID 가입 응답이 새 가입 응답과 같음(상태·본문)", sameResp(dupL), `새 가입=${s.status} ${s.text} / 중복 로그인 ID=${dupL.status} ${dupL.text}`);
+    okIf(m0.notice >= 0 && m1.notice >= 0, "B-F1e 중복 로그인 ID: 제출한 이메일의 DEV 우편함 noticeCount가 1 늘어남", m1.notice === m0.notice + 1, `notice ${m0.notice}->${m1.notice} sent ${m0.sent}->${m1.sent}`);
     await F.apiPost("/email-verification/request", { loginId: D2.loginId });
     const lD2 = await F.apiPost("/session/login", { loginId: A.loginId, password: D2.password });
     const lA = await F.apiPost("/session/login", { loginId: A.loginId, password: A.password });
     const m2 = await counts(D2.email);
-    ok("B-F1f 중복 로그인 ID 쪽 자격으로 로그인 불가·기존 계정 자격은 그대로·새 이메일로 인증 코드 미발송", [401, 403].includes(lD2.status) && lA.status === 200 && (await peek(D2.email)) === null && m2.sent === m0.sent, `새 비밀번호 로그인=${lD2.status} 기존 자격 로그인=${lA.status} 새 이메일 인증 메일 수 ${m0.sent}->${m2.sent}`);
+    okIf(m0.sent >= 0 && m2.sent >= 0, "B-F1f 중복 로그인 ID 쪽 자격으로 로그인 불가·기존 계정 자격은 그대로·새 이메일로 인증 코드 미발송", [401, 403].includes(lD2.status) && lA.status === 200 && (await peek(D2.email)) === null && m2.sent === m0.sent, `새 비밀번호 로그인=${lD2.status} 기존 자격 로그인=${lA.status} 새 이메일 인증 메일 수 ${m0.sent}->${m2.sent}`);
   }
 
   // ---- 첫 흐름: access_denied 기대, 같은 브라우저 새 /authorize 1회 → 코드 (계약 해석 근거, 검수 판정 대기) ----
@@ -441,36 +448,51 @@ try {
   // ---- B-ACCT-SWITCH: 같은 브라우저에서 계정을 바꾼 뒤 연결(공용 기기). 기존 흐름 끝에 두어 다른 항목에 영향을 주지 않는다. ----
   // 순서: X 연결 -> Dev AI 로그아웃 -> Y 가입·인증(쿠키 유지) -> 쿠키를 지우지 않고 /authorize.
   // 판정: Y로 발급되거나 다시 로그인을 요구하면 PASS. X로 발급되면 FAIL(계정 혼동, OAuth 검수자의 계약 판단이 오면 라벨 확정).
-  {
+  const acctRun = async (endChoice) => {
     const X = newUser(); await registerVerified(X);
     const xc = await obtainCode(X);
-    if (!xc.code) rec("B-ACCT-SWITCH 사전 단계(X 연결)", "BLOCKED", "X의 코드 발급 불가");
+    if (!xc.code) return { blocked: "X의 코드 발급 불가" };
+    const lo = await post("/session/logout", {});
+    const Y = newUser();
+    await registerVerified(Y, { keepCookies: true });
+    const known = new Set((await scanTokens()).map((i) => i.pk.S));
+    const peekIds = [X.loginId, Y.loginId];
+    let sw = await authorizeInBrowser(Y, { state: "sw1", peekIds, endChoice });
+    if (!sw.code) { const sw2 = await authorizeInBrowser(Y, { state: "sw2", reconsent: false, peekIds, endChoice }); sw = { ...sw2, endNote: sw.endNote || sw2.endNote, endButtons: sw.endButtons?.length ? sw.endButtons : sw2.endButtons, trace: [...(sw.trace ?? []), ...(sw2.trace ?? [])], steps: [...new Set([...sw.steps, ...sw2.steps])], consentMentions: [...new Set([...sw.consentMentions, ...sw2.consentMentions])] }; }
+    const loginRequired = sw.steps.includes("login");
+    const mention = (id) => sw.consentMentions.includes(id);
+    let owner = "코드 없음"; let tkStatus = null;
+    if (sw.code) {
+      const tk = await exch(sw.code, sw.pk); tkStatus = tk.status;
+      const subX = jwtSub((await F.login(X)).access), subY = jwtSub((await F.login(Y)).access);
+      const owners = (await newTokenOwners(known));
+      owner = owners.length === 0 ? "토큰 항목 없음" : owners.every((o) => o === subY) ? "Y(새 로그인 계정)" : owners.every((o) => o === subX) ? "X(이전 계정)" : "혼합";
+    }
+    const note = `로그아웃=${lo.status} 로그인 요구=${loginRequired} steps=${sw.steps.join(",") || "-"} 코드 발급 대상=${owner} 세션 종료 확인 화면=${sw.endNote || "-"} 동의 화면에 표시된 계정: X=${mention(X.loginId)} Y=${mention(Y.loginId)}(동의 화면을 거치지 않았으면 둘 다 false)`;
+    return { sw, owner, tkStatus, note, endHops: (sw.trace ?? []).filter((t) => t.includes("session/end")).join(" | ") || "-" };
+  };
+  {
+    const r = await acctRun("yes");
+    if (r.blocked) { rec("B-ACCT-SWITCH 사전 단계(X 연결)", "BLOCKED", r.blocked); rec("B-ACCT-SWITCH-SAFE 계정 전환 뒤 이전 계정 X로 코드·토큰이 발급되지 않음", "BLOCKED", `확인 불가: ${r.blocked}`); rec("B-ACCT-SWITCH-COMPLETE 계정 전환 뒤 새 계정 Y로 연결이 끝나고 토큰의 accountId가 Y의 sub와 같음", "BLOCKED", `확인 불가: ${r.blocked}`); }
     else {
-      const lo = await post("/session/logout", {});
-      const Y = newUser();
-      await registerVerified(Y, { keepCookies: true });
-      const known = new Set((await scanTokens()).map((i) => i.pk.S));
-      const peekIds = [X.loginId, Y.loginId];
-      let sw = await authorizeInBrowser(Y, { state: "sw1", peekIds });
-      if (!sw.code) { const sw2 = await authorizeInBrowser(Y, { state: "sw2", reconsent: false, peekIds }); sw = { ...sw2, endNote: sw.endNote || sw2.endNote, trace: [...(sw.trace ?? []), ...(sw2.trace ?? [])], steps: [...new Set([...sw.steps, ...sw2.steps])], consentMentions: [...new Set([...sw.consentMentions, ...sw2.consentMentions])] }; }
-      const loginRequired = sw.steps.includes("login");
-      const mention = (id) => sw.consentMentions.includes(id);
-      let owner = "코드 없음"; let tkStatus = null;
-      if (sw.code) {
-        const tk = await exch(sw.code, sw.pk); tkStatus = tk.status;
-        const subX = jwtSub((await F.login(X)).access), subY = jwtSub((await F.login(Y)).access);
-        const owners = (await newTokenOwners(known));
-        owner = owners.length === 0 ? "토큰 항목 없음" : owners.every((o) => o === subY) ? "Y(새 로그인 계정)" : owners.every((o) => o === subX) ? "X(이전 계정)" : "혼합";
-        void tk;
-      }
-      const note = `로그아웃=${lo.status} 로그인 요구=${loginRequired} steps=${sw.steps.join(",") || "-"} 코드 발급 대상=${owner} 세션 종료 확인 화면=${sw.endNote || "-"} 동의 화면에 표시된 계정: X=${mention(X.loginId)} Y=${mention(Y.loginId)}(동의 화면을 거치지 않았으면 둘 다 false)`;
-      // SAFE: 이전 계정 X로 코드나 토큰이 발급되지 않아야 한다(발급되면 계정 혼동).
-      rec("B-ACCT-SWITCH-SAFE 계정 전환 뒤 이전 계정 X로 코드·토큰이 발급되지 않음", owner.startsWith("X") || owner === "혼합" ? "FAIL" : "PASS", note);
+      const { sw, owner, tkStatus, note, endHops } = r;
+      // SAFE: 코드가 없으면 어느 계정에도 발급되지 않았으므로 PASS. 코드가 있는데 교환 결과로 발급 대상을 확인할 수 없으면 PASS가 아니라 UNKNOWN이다.
+      const determinable = !!sw.code && tkStatus === 200 && (owner.startsWith("X") || owner.startsWith("Y") || owner === "혼합");
+      if (!sw.code) rec("B-ACCT-SWITCH-SAFE 계정 전환 뒤 이전 계정 X로 코드·토큰이 발급되지 않음", "PASS", note);
+      else if (!determinable) rec("B-ACCT-SWITCH-SAFE 계정 전환 뒤 이전 계정 X로 코드·토큰이 발급되지 않음", "UNKNOWN", `발급 대상 확인 불가: 코드는 있으나 교환=${tkStatus ?? "-"} 토큰 대상=${owner}. ${note}`);
+      else rec("B-ACCT-SWITCH-SAFE 계정 전환 뒤 이전 계정 X로 코드·토큰이 발급되지 않음", owner.startsWith("X") || owner === "혼합" ? "FAIL" : "PASS", note);
       // COMPLETE: Y로 코드가 발급되고 교환한 토큰의 accountId가 Y의 sub와 같을 때만 PASS. 사용자에게 보이는 연결 실패를 가리지 않도록 그 밖은 모두 FAIL이다.
-      const endHops = (sw.trace ?? []).filter((t) => t.includes("session/end")).join(" | ") || "-";
       const completeOk = !!sw.code && owner.startsWith("Y") && tkStatus === 200;
       rec("B-ACCT-SWITCH-COMPLETE 계정 전환 뒤 새 계정 Y로 연결이 끝나고 토큰의 accountId가 Y의 sub와 같음", completeOk ? "PASS" : "FAIL", completeOk ? note : `기대=Y로 코드 발급 + 교환 200 + 토큰 accountId가 Y의 sub. 실제=코드 ${sw.code ? "발급" : "없음"}, 교환=${tkStatus ?? "-"}, 토큰 대상=${owner}. 종착 요청=${endHops} 종착 화면=${sw.endNote || "-"}. 제품 결함 MAJOR(OAuth 검수: oidc-provider가 form_post로 자동 POST하는데 lambda-entry가 Origin을 이유로 403을 냄, 막다른 화면). 결함이 고쳐지기 전에는 INFO·BLOCKED로 낮추지 않는다. 상세: ${note}`);
-      rec("B-ACCT-SWITCH-NO 세션 종료 확인 화면에서 '아니오'(계속 로그인 유지) 경로(진단)", "INFO", `NOT_RUN: ${sw.steps.includes("session_end") ? `이번 실행의 확인 화면 정보=${sw.endNote}. 화면에 선택할 버튼이 없거나 '아니오' 버튼이 확인되지 않으면 시험할 수 없다. 버튼이 확인되면 같은 흐름에서 그 버튼을 누르는 별도 실행이 필요하다(이번에는 구현하지 않음)` : "세션 종료 확인 화면에 도달하지 않음"}`);
+      // NO: 세션 종료 확인 화면에 '아니오' 성격의 버튼이 있으면 그 버튼을 눌러 같은 흐름을 한 번 더 실행한다. 버튼이 없으면 NOT_RUN이다(제품 수정으로 버튼이 생기면 자동으로 실행된다).
+      const negative = (sw.endButtons ?? []).filter((t) => /아니|취소|유지|no\b|stay|cancel/i.test(t));
+      if (!sw.steps.includes("session_end")) rec("B-ACCT-SWITCH-NO 세션 종료 확인 화면에서 '아니오' 경로", "NOT_RUN", "세션 종료 확인 화면에 도달하지 않음");
+      else if (negative.length === 0) rec("B-ACCT-SWITCH-NO 세션 종료 확인 화면에서 '아니오' 경로", "NOT_RUN", `화면에 '아니오' 성격의 버튼이 없음(버튼 목록=${JSON.stringify(sw.endButtons ?? [])} 화면=${sw.endNote}). 제품 수정으로 버튼이 생기면 이 항목이 자동으로 실행된다`);
+      else {
+        const rn = await acctRun("no");
+        if (rn.blocked) rec("B-ACCT-SWITCH-NO 세션 종료 확인 화면에서 '아니오' 경로", "BLOCKED", `확인 불가: ${rn.blocked}`);
+        else rec("B-ACCT-SWITCH-NO 세션 종료 확인 화면에서 '아니오' 경로(관측: 이전 계정으로 발급되면 FAIL)", rn.owner.startsWith("X") ? "FAIL" : "INFO", `누른 버튼 후보=${JSON.stringify(negative)} ${rn.note}`);
+      }
     }
   }
 
@@ -527,6 +549,18 @@ try {
     } finally { page.off("response", onResp); page.off("requestfailed", onFail); }
   }
 
+  // ---- 12차 추가 시나리오(extra-scenarios.mjs): B-PQ-3, B-REVOKE-RACE, B-REPLAY, B-ENUM, B-RATE ----
+  await runExtra({ F, rec, ok, browser, APP, OAUTH, newUser, registerVerified, obtainCode, exch, refresh, rpc, scanTokens, newTokenOwners, jwtSub, callbackUrls,
+    countModel: async (m) => (await ddb.send(new ScanCommand({ TableName: TABLE }))).Items.filter((i) => (i.model?.S ?? i.pk.S.split("#")[0]) === m).length,
+    replayCallback: async (url) => { // 같은 브라우저(쿠키 유지)로 콜백을 다시 요청하고 종착을 읽는다
+      captured = null; trace = [];
+      await page.goto("about:blank").catch(() => {}); await page.waitForTimeout(500);
+      await page.goto(url, { waitUntil: "load" }).catch(() => {}); await page.waitForTimeout(2500);
+      const term = captured ? new URL(captured) : null;
+      const text = term ? "" : (await page.locator("body").innerText().catch(() => "")).replace(/\s+/g, " ").slice(0, 80);
+      return { code: term?.searchParams.get("code") ?? null, error: term?.searchParams.get("error") ?? null, sawClaude: !!term, text, statuses: trace.filter((t) => t.includes(" oauth/")).map((t) => Number(t.split(" ").pop())).filter(Number.isFinite) };
+    } });
+
   // ---- B-LOCK: 인증 코드 시도 상한 뒤 15분 임시 제한(인증 API 998210e). 본문은 lock-block.mjs(단독 실행은 lock-e2e.mjs) ----
   await runLock({ F, rec, ok, peek, counts, newUser, blocked });
 } catch (e) {
@@ -535,6 +569,7 @@ try {
 } finally {
   rec("B-X claude.ai 외부 접속 차단 확인(안전장치 확인 항목, 기능 시험이 아님. 응답 받은 요청 0이어야 함)", claudeResponses === 0 ? "PASS" : "FAIL", `이름 해석 차단 + route abort. 응답 받은 claude.ai 요청=${claudeResponses}건, 시도한 경로=${claudeSeen.join(",") || "-"}`);
   const c = {}; for (const r of rows) c[r.status] = (c[r.status] ?? 0) + 1;
+  if ((c.PASS ?? 0) !== rows.filter((r) => r.status === "PASS").length) throw new Error("집계 오류: PASS 수가 명시적 PASS 행 수와 다르다");
   const sum = JSON.stringify(c);
   logLines.push(sum);
   try {

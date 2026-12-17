@@ -558,3 +558,24 @@ FAIL 1건
 - B-ACCT-SWITCH-SAFE PASS: 이전 계정 X로 코드·토큰이 발급되지 않았다(코드 없음).
 - B-ACCT-SWITCH-NO INFO(NOT_RUN): 선택할 버튼이 없는 화면이라 시험할 수 없다.
 - 나머지는 10차와 같다: B-D1, B-D2, B-FE-LOGIN·REFRESH·LOGOUT·LOGOUT-FAMILY(쿠키 `__Secure-devai_refresh` 1개), B-OWNER B·C·D·E와 E-1(소비 대조 1/1, 세대 전환 둘 다), B-F5, B-F5b, B-F7, B-F1a~f, B-LOCK-1~4 PASS. INFO 11건은 B-N5b-1i, B-N5b-1ii, B-F3b, B-LOCK-5, B-OWNER-E-DIAG-1, -2, -6, -7, B-PQ-1, B-PQ-2와 B-ACCT-SWITCH-NO다.
+
+## 12차 시나리오 추가 (정적 수정, 아직 실행하지 않음)
+
+실행하지 않았다(node --check와 import 확인만). 아래는 모두 NOT_RUN이고, 제품 수정(OAuth 계정 전환, ClientEpoch A안)이 끝난 뒤 별도 지시로 전체 실행한다. 제품 수정 전에는 일부가 FAIL이어도 된다(결함을 드러내는 시나리오).
+
+### 거짓 PASS 방지(코드로 보장)
+- 판정 값은 `PASS, FAIL, INFO, BLOCKED, UNKNOWN, NOT_RUN`만 허용한다(그 밖은 예외). 집계의 PASS는 명시적 PASS 행만 세고, INFO·UNKNOWN·BLOCKED·NOT_RUN은 따로 센다(집계 끝에서 PASS 수와 PASS 행 수가 같은지 검사한다).
+- PASS인데 노트가 "확인 불가"를 말하면 자동으로 UNKNOWN으로 낮춘다.
+- `B-ACCT-SWITCH-SAFE`(검수 MINOR-1): 코드가 있는데 교환 결과로 발급 대상을 확인할 수 없으면(교환 실패, 새 토큰 항목 없음) PASS 대신 UNKNOWN("발급 대상 확인 불가")이다. 코드가 없으면 PASS, X로 발급되면 FAIL이다.
+- 같은 패턴 점검: `B-F1a~f`는 응답 본문(`s.text`)이나 우편함 카운터(-1)를 못 얻었을 때 비교가 우연히 참이 될 수 있었다. 증거를 못 얻으면 BLOCKED("확인 불가")로 기록하게 했다(`okIf`). 나머지 PASS 조건은 응답 상태 코드·실제 항목 존재를 직접 요구해 같은 위험이 없음을 확인했다(B-LOCK은 이미 11차에서 같은 방식으로 고침).
+
+### 추가·재사용 시나리오
+| 항목 | 내용과 판정 조건 | 상태 |
+|---|---|---|
+| B-PQ-3 | 같은 client에서 재연결 이력이 있는 P·Q. Q가 로그인 화면에서 멈춘 진행 중 인가를 둔 사이 P가 재연결·재동의·해제. 판정: Q가 같은 흐름에서 코드를 받아 교환 200, 새 토큰 accountId가 Q의 sub일 때만 PASS. 대조(P 개입 없음)는 B-PQ-3-CONTROL(INFO)로 같이 기록 | 신규, NOT_RUN |
+| B-REVOKE-RACE | 기존 토큰이 있는 사용자의 철회(disconnect consume)와 재연결을 동시에. 판정: consume `completed`, 철회 뒤 이전 Grant의 MCP 401, refresh 400 | 신규, NOT_RUN |
+| B-REPLAY | 완료된 첫 흐름의 로그인 콜백(AuthTx·LoginOnce 표식)을 같은 브라우저로 재생. 판정: 새 코드가 나오면 FAIL, 코드 없이 오류 종착이면 PASS, 관측 못 하면 UNKNOWN. 이미 있는 B-N5b-1ii(종료된 interaction uid 재접근 403)는 그대로 재사용 | 신규, NOT_RUN |
+| B-ACCT-SWITCH-NO | 세션 종료 확인 화면에 '아니오' 성격 버튼이 있으면 그 버튼을 눌러 같은 흐름을 다시 실행(이전 계정으로 발급되면 FAIL, 아니면 INFO). 버튼이 없으면 NOT_RUN. 제품 수정으로 버튼이 생기면 자동 실행 | 기존 개선, 실행 전 |
+| B-ENUM-1~3 | 계정 열거 방지: 로그인, 인증 코드 재발급 요청, 코드 제출에서 존재하는 계정과 없는 계정의 응답(상태·본문)이 같은지. 가입은 B-F1a~f를 재사용 | 신규, NOT_RUN |
+| Refresh rotation·reuse | auth-e2e의 A6(회전), F6(옛 refresh 재사용 거부), F6b(가족 폐기), F4a(동시 8회 중 1회)와 browser-full의 B-N8, B-F2a~c가 이미 확인한다. 새로 만들지 않았고 INFO 안내 행만 둔다(B-REFRESH-REGRESSION) | 재사용 |
+| 속도 제한 | 로컬 API Gateway 대역은 스로틀을 재현하지 못한다. NOT_RUN(B-RATE). 앱 계층 잠금은 B-LOCK을 재사용 | NOT_RUN |
