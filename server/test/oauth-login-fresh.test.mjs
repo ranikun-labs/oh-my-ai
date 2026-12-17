@@ -6,6 +6,7 @@ import { describe, test } from "node:test";
 import { buildInteractionPolicy, LOGIN_FRESH_SECONDS_DEFAULT } from "../oauth/provider-config.mjs";
 
 const NOW = 1_800_000_000;
+const loginOnce = { consume: async () => true }; // 표식이 있는 경우의 대역(1회용 규칙은 oauth-login-once.test.mjs가 본다)
 const consent = { hasReusableConsent: async () => true }; // 동의 재사용은 유효하다고 둔다(화면 생략 경로)
 
 /** 로그인 프롬프트의 모든 검사를 돌려, 하나라도 프롬프트를 요청하면 true. */
@@ -17,7 +18,7 @@ async function loginPromptRequested(policy, ctx) {
   }
   return false;
 }
-const ctxOf = (session, extra = {}) => ({ oidc: { session, params: {}, entities: {}, ...extra } });
+const ctxOf = (session, extra = {}) => ({ oidc: { session, client: { clientId: "c" }, params: {}, entities: {}, ...extra } });
 
 describe("로그인 신선도: 세션이 있어도 오래된 로그인은 Identity 로그인을 다시 거친다", () => {
   test("A 연결 → 로그아웃 → C 로그인 → /authorize: A의 오래된 세션(1시간 전)은 로그인 프롬프트를 요청한다", async () => {
@@ -27,12 +28,12 @@ describe("로그인 신선도: 세션이 있어도 오래된 로그인은 Identi
   });
 
   test("방금(신선도 창 안) 로그인으로 만든 세션은 로그인을 다시 요구하지 않는다(계약 L1322 (c)의 새 /authorize 한 번)", async () => {
-    const policy = buildInteractionPolicy(consent, { now: () => NOW });
+    const policy = buildInteractionPolicy(consent, { now: () => NOW, loginOnce });
     assert.equal(await loginPromptRequested(policy, ctxOf({ accountId: "account-A", loginTs: NOW - 10 })), false);
   });
 
   test("경계: 창과 같으면 허용, 1초 넘으면 요청한다", async () => {
-    const policy = buildInteractionPolicy(consent, { now: () => NOW });
+    const policy = buildInteractionPolicy(consent, { now: () => NOW, loginOnce });
     assert.equal(await loginPromptRequested(policy, ctxOf({ accountId: "a", loginTs: NOW - LOGIN_FRESH_SECONDS_DEFAULT })), false);
     assert.ok(await loginPromptRequested(policy, ctxOf({ accountId: "a", loginTs: NOW - LOGIN_FRESH_SECONDS_DEFAULT - 1 })));
   });
