@@ -315,6 +315,16 @@ test("ON: 환경변수가 하나라도 없으면 AWS를 한 번도 부르지 않
   }
 });
 
+// RPL-447 D3(Main 판단): OAUTH_CLIENT_ID는 G3 형식 ^[A-Za-z0-9_-]{1,64}$ 와 같아야 한다. 아니면 AWS를 부르기 전에 중단한다.
+test("ON: OAUTH_CLIENT_ID가 G3 형식(영문·숫자·_·-, 1~64자)이 아니면 AWS 호출 없이 중단한다", () => {
+  for (const bad of ["bad.client", "bad:client", "a".repeat(65), "has space"]) {
+    const ctx = setup();
+    const r = run(ctx, ["deploy", "--account", ACCOUNT], { extraEnv: { OAUTH_CLIENT_ID: bad } });
+    assert.notEqual(r.status, 0, bad);
+    assert.equal(r.calls, "", `${bad}: AWS 호출이 있었다`);
+  }
+});
+
 test("ON: OAUTH_CONSENT_TABLE을 빼면 기본 dev-platform-oauth-state로 배포한다(Consent B)", () => {
   const ctx = setup();
   const r = run(ctx, ["deploy", "--account", ACCOUNT], { omitEnv: ["OAUTH_CONSENT_TABLE"] });
