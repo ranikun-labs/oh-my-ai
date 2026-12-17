@@ -16,6 +16,7 @@ import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { isOriginAllowed } from "../src/request-guard.mjs";
 import { disconnectPageResponse } from "./disconnect-page.mjs";
+import { reconnectHtmlResponse, wantsHtml } from "./user-guide.mjs";
 import { StorageUnavailableError } from "./dynamo-adapter.mjs";
 
 export const PRM_PATH = "/.well-known/oauth-protected-resource";
@@ -160,6 +161,8 @@ export function createOAuthLambdaHandler(options) {
       ? typeof disconnectOrigin === "string" && disconnectOrigin !== "" && headers.origin === disconnectOrigin
       : isOriginAllowed(headers.origin, []);
     if (!originOk) {
+      // 판정은 그대로다. 브라우저가 직접 연 요청에는 재연결 안내 화면을, 그 밖에는 기존 JSON을 준다(RPL-447 2차).
+      if (wantsHtml(headers)) return reconnectHtmlResponse(403);
       return jsonResult(403, { error: "origin_not_allowed", error_description: "허용되지 않은 Origin이어서 거부합니다." });
     }
     // 로그인 쿠키: 함수 URL은 쿠키를 event.cookies 배열로 따로 준다. provider는 cookie 헤더만 읽으므로 한 줄로 합친다.
