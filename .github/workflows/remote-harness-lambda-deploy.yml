@@ -57,6 +57,8 @@ jobs:
       # RPL-545: MCP OAuth 설정(비밀 아님, environment lambda-pilot의 변수로만 준다). 비어 있으면 스크립트가 함수의 기존 값을 유지한다.
       # OAUTH_MCP_AUTH가 켜지면 5개가 모두 맞아야 하며, 아니면 스크립트가 AWS 쓰기 전에 배포를 막는다. 값은 스크립트 출력에 쓰지 않는다.
       # 켜져 있는 OAuth를 끄는 입력은 거부한다(ALLOW_OAUTH_DISABLE는 workflow에 연결하지 않는다). 이 workflow는 DEV 함수만 다룬다.
+      # 사용자 지정 MCP 도메인(쉼표 목록). Function URL 호스트와 함께 허용 호스트에 쓴다. 비어 있으면 기존 목록의 사용자 지정 도메인을 유지한다.
+      MCP_EXTRA_ALLOWED_HOSTS: ${{ vars.MCP_EXTRA_ALLOWED_HOSTS }}
       OAUTH_MCP_AUTH: ${{ vars.OAUTH_MCP_AUTH }}
       OAUTH_RESOURCE_METADATA_URL: ${{ vars.OAUTH_RESOURCE_METADATA_URL }}
       OAUTH_RESOURCE_ID: ${{ vars.OAUTH_RESOURCE_ID }}
