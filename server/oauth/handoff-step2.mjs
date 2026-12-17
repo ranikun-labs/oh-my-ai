@@ -4,13 +4,14 @@
 //     동의 결합값(consentRef·consentedAt·consentVersion)을 고정해 S3 결합 검사로 넘긴다(§17.2.c).
 //   - AuthTx(consent 테이블): 에폭이 시작 시점과 같을 때만 통과하고, 같은 쓰기에서 종료(closedAt)한다(c).
 //     세대가 아직 고정되지 않았으면 같은 쓰기에서 boundRef·boundAt·boundVersion을 고정한다.
-//   - ClientEpoch: 시작 시점 에폭과 같을 때만 통과한다(세대 기준 a).
+//   - ClientEpoch: 시작 시점 에폭과 같을 때만 통과한다(세대 기준 a). 사용자 범위 재동의는 에폭을 올리지 않는다(읽은 값 조건만).
 //   - Consent#: 고정된 세대(AuthTx.bound*)가 있으면 셋 모두 같을 때만 통과한다.
 //     행이 없으면 새 consentVersion과 consentRef(핸드오프 nonce 해시, §10.2.a (f)·(i))·consentedAt(핸드오프 값)으로 만든다(b).
-//     행이 있으면 재동의로 보고 새 consentVersion·consentRef·consentedAt과 에폭 +1을 같은 쓰기에서 적용한다(b, 세대 전환).
+//     행이 있고 재사용할 수 있으면(해제 없음, 8시간 안, resource·scope 같음) 기존 세대에 고정하고 행을 바꾸지 않는다(A안, RPL-447 B-PQ).
+//     행이 있고 재사용할 수 없으면 재동의로 보고 새 consentVersion·consentRef·consentedAt을 적용한다(b). 클라이언트 에폭은 올리지 않는다.
 // 세대 값은 OAuth 서버 기록에서만 읽는다. 핸드오프와 호출자가 준 값은 권위가 아니다.
 // 실패는 모두 같은 거부(Step2RejectedError)다. 어떤 행도 바뀌지 않는다(한 TransactWrite). 저장소 장애는 StorageUnavailableError(503)다.
-import { consentKey, authTxKey, clientEpochKey, newConsentVersion, consentTtl, CONSENT_FRESHNESS_SECONDS } from "./consent-store.mjs";
+import { consentKey, authTxKey, clientEpochKey, newConsentVersion, consentTtl, CONSENT_FRESHNESS_SECONDS, CONSENT_REUSE_WINDOW_SECONDS } from "./consent-store.mjs";
 import { pkFor, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
 export class Step2RejectedError extends Error {
@@ -124,8 +125,21 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
           ExpressionAttributeNames: { "#pk": "pk", "#acc": "accountId", "#cid": "clientId", "#res": "resource", "#scp": "scope", "#cr": "consentRef", "#ca": "consentedAt", "#vt": "consentVersion", "#ttl": "ttl", "#bt": "backlinkTracked" },
           ExpressionAttributeValues: { ":acc": accountId, ":cid": clientId, ":res": resource, ":scp": scope, ":cr": consentRef, ":ca": consentedAt, ":vt": consentVersion, ":ttl": consentTtl(consentedAt), ":true": true },
         } });
+      } else if (consent.disconnectedAt === undefined && isNum(consent.consentedAt) && consent.consentedAt > now - CONSENT_REUSE_WINDOW_SECONDS
+        && consent.resource === resource && consent.scope === scope && isStr(consent.consentRef) && isStr(consent.consentVersion)) {
+        // (A안, RPL-447 B-PQ) 유효한 기존 동의가 있으면 재동의 쓰기와 세대 전환을 생략한다. 기존 Consent#의 세대에 그대로 고정한다.
+        // 해제 마커가 없고, 재사용 창(8시간) 안이고, resource·scope가 같을 때만이다. 행을 바꾸지 않으므로 다른 사용자에게 영향이 없다.
+        bound = { consentRef: consent.consentRef, consentedAt: consent.consentedAt, consentVersion: consent.consentVersion };
+        ops.push({ ConditionCheck: {
+          TableName: consentTable,
+          Key: { pk: consentKey(accountId, clientId) },
+          ConditionExpression: "#cr = :cr AND #ca = :ca AND #vt = :vt AND attribute_not_exists(#dc)",
+          ExpressionAttributeNames: { "#cr": "consentRef", "#ca": "consentedAt", "#vt": "consentVersion", "#dc": "disconnectedAt" },
+          ExpressionAttributeValues: { ":cr": bound.consentRef, ":ca": bound.consentedAt, ":vt": bound.consentVersion },
+        } });
       } else {
-        // (b) 재동의: 기존 행이 있다. 계약 문장 그대로 새 세대와 에폭 +1을 같은 쓰기에서 적용한다(세대 전환 불변식).
+        // (b) 재동의: 기존 행이 있고 재사용할 수 없다. 새 세대를 적용한다. 클라이언트 에폭은 올리지 않는다(RPL-447 B-PQ).
+        // 에폭을 올리면 같은 클라이언트의 다른 사용자 AuthTx가 전부 거부된다. 이 사용자의 세대는 Consent# 행의 consentVersion이 맡는다.
         // 핸드오프는 Core 명시 동의 확정(G2)에서만 생기므로 consume 자체가 명시 동의다. 시작 시각 비교는 넣지 않는다.
         renewed = true;
         // (f2)·S6: 해제 마커가 있으면 Family 폐기 확정(familyComplete)이 참일 때만 재동의한다. 확인기가 없거나 실패하면 거부한다.
@@ -152,26 +166,15 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
           ExpressionAttributeNames: { "#cr": "consentRef", "#ca": "consentedAt", "#vt": "consentVersion", "#res": "resource", "#scp": "scope", "#ttl": "ttl", "#bt": "backlinkTracked", "#dc": "disconnectedAt" },
           ExpressionAttributeValues: { ":cr": consentRef, ":ca": consentedAt, ":nv": consentVersion, ":ov": consent.consentVersion, ":res": resource, ":scp": scope, ":ttl": consentTtl(consentedAt), ":true": true },
         } });
-        ops.push({ Update: {
-          TableName: consentTable,
-          Key: { pk: clientEpochKey(clientId) },
-          UpdateExpression: "SET #ep = :next",
-          ConditionExpression: epochCond,
-          ExpressionAttributeNames: epochNames,
-          ExpressionAttributeValues: { ":next": curEpoch + 1, ...epochValues },
-        } });
       }
-      // 세대 기준 (a): 에폭 확인. 재동의에서는 에폭을 올리는 Update가 같은 조건을 검사하므로 중복으로 넣지 않는다
-      // (한 TransactWriteItems 안에서 같은 항목에 두 연산을 넣을 수 없다).
-      if (!renewed) {
-        ops.push({ ConditionCheck: {
-          TableName: consentTable,
-          Key: { pk: clientEpochKey(clientId) },
-          ConditionExpression: epochCond,
-          ExpressionAttributeNames: epochNames,
-          ...(curEpoch === 0 ? {} : { ExpressionAttributeValues: epochValues }),
-        } });
-      }
+      // 세대 기준 (a): 클라이언트 에폭이 시작 시점과 같은지만 본다. 사용자 범위 재동의는 에폭을 올리지 않으므로 항상 ConditionCheck로 넣는다.
+      ops.push({ ConditionCheck: {
+        TableName: consentTable,
+        Key: { pk: clientEpochKey(clientId) },
+        ConditionExpression: epochCond,
+        ExpressionAttributeNames: epochNames,
+        ...(curEpoch === 0 ? {} : { ExpressionAttributeValues: epochValues }),
+      } });
       // interaction: 부재면 고정, 있으면 정확 일치. 이미 소비됐으면 거부(경합 재소비). 동의 결합값을 함께 고정한다.
       ops.push({ Update: {
         TableName: stateTable,
