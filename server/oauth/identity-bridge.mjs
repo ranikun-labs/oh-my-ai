@@ -67,7 +67,7 @@ export function createLoginBridgeConsumer({ client, commands, tableName, now = (
         try { status = await accountStatusOf(item.accountId); } catch (err) { throw new StorageUnavailableError(err); }
         if (!judgeAccount(status, { at, stateOnly: true }).ok) return GENERIC_DENIED;
       }
-      return { ok: true, accountId: item.accountId, clientId: item.clientId, consentedAt: item.consentedAt };
+      return { ok: true, accountId: item.accountId, clientId: item.clientId, consentedAt: item.consentedAt, interactionUid: item.interactionUid };
     },
   };
 }
@@ -148,14 +148,20 @@ export function readCookie(headers, name) {
  *   서버 interaction 레코드 읽기(ConsistentRead, 주입). 없으면 undefined. 저장소 오류는 StorageUnavailableError로 던진다.
  * @param {() => number} [opts.now] 시계(초)
  */
-export function createLoginInteractionHandler({ consumer, callbackPath, nonceParam, uidParam = "uid", finishInteraction, loadInteraction, now = () => Math.floor(Date.now() / 1000) }) {
+export function createLoginInteractionHandler({ consumer, callbackPath, nonceParam, uidParam = "uid", finishInteraction, loadInteraction, step2, now = () => Math.floor(Date.now() / 1000) }) {
   if (typeof callbackPath !== "string" || !callbackPath.startsWith("/")) throw new Error("콜백 경로 설정이 없다");
   if (typeof nonceParam !== "string" || nonceParam === "") throw new Error("nonce 파라미터 설정이 없다");
   if (typeof uidParam !== "string" || uidParam === "") throw new Error("uid 파라미터 설정이 없다");
   if (finishInteraction !== undefined && typeof finishInteraction !== "function") throw new Error("finishInteraction은 함수여야 한다");
   if (typeof loadInteraction !== "function") throw new Error("서버 interaction 읽기 주입이 없다");
+  // 세션 완료 전에는 2단계(동의 세대·interaction 원자 쓰기)가 반드시 있어야 한다. 없이 세션을 만들면 계약 G1을 건너뛴다(fail-closed).
+  if (finishInteraction !== undefined && (step2 === null || typeof step2 !== "object" || typeof step2.commit !== "function")) {
+    throw new Error("2단계(step2) 주입 없이 세션 완료를 연결할 수 없다");
+  }
   const denied = () => ({ statusCode: 403, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "login_denied" }) });
   const storageUnavailableResponse = () => ({ statusCode: 503, headers: { "content-type": "application/json", "retry-after": "5" }, body: JSON.stringify({ error: "StorageUnavailable", error_description: "저장소가 일시적으로 응답하지 않는다. 잠시 후 다시 시도한다." }) });
+  // 2단계 실패: 상태를 바꾸지 않고, 새 /authorize에서 처음부터 다시 시작하라고만 안내한다(계약 §10.2 G1 (c)).
+  const restartDenied = () => ({ statusCode: 403, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "login_denied", error_description: "처음부터 다시 시작한다(새 /authorize)" }) });
   const unavailable = () => ({ statusCode: 503, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "LoginUnavailable", error_description: "로그인 세션 연결이 아직 없다." }) });
   return async function loginInteraction({ path, query, headers, invokeNode }) {
     if (path !== callbackPath) return { statusCode: 404, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "not_found" }) };
@@ -174,6 +180,8 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
     }
     if (!rec || rec.purpose !== LOGIN_INTERACTION_PURPOSE || typeof rec.clientId !== "string" || rec.clientId === ""
       || typeof rec.expiresAt !== "number" || rec.expiresAt <= now()) return denied();
+    // 로그인 레코드의 uid와 oidc Interaction의 uid가 같아야 한다. 다르면 거부한다(fail-closed).
+    if (rec.uid !== cookieUid) return denied();
     if (!matchesStoredBindSecret(bindCookie, rec.bindSecretHash)) return denied();
     // bindingHash는 서버가 쿠키와 uid로 다시 계산한다. 요청 쿼리 값은 비교 대상일 뿐 신뢰 근거가 아니다.
     const serverBinding = computeBindingHash(bindCookie, cookieUid);
@@ -189,6 +197,20 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
     }
     if (!result.ok) return denied();
     if (typeof finishInteraction !== "function") return unavailable();
+    // 계약 §10.2 G1 2단계: interaction·AuthTx·동의 세대를 한 TransactWrite로 정한다. 실패하면 세션을 만들지 않는다.
+    if (typeof rec.cid !== "string" || rec.cid === "" || typeof result.interactionUid !== "string"
+      || typeof rec.resource !== "string" || rec.resource === "" || typeof rec.scope !== "string" || rec.scope === "") return restartDenied();
+    try {
+      await step2.commit({
+        cookieUid, interactionUid: result.interactionUid, transactionId: rec.cid, accountId: result.accountId,
+        clientId: result.clientId, consentedAt: result.consentedAt, consentRef: sha256Hex(nonce),
+        resource: rec.resource, scope: rec.scope, now: now(),
+      });
+    } catch (err) {
+      if (err?.name === "Step2RejectedError") return restartDenied();
+      if (err instanceof StorageUnavailableError) return storageUnavailableResponse();
+      throw err;
+    }
     return finishInteraction({ uid: cookieUid, accountId: result.accountId, clientId: result.clientId, invokeNode });
   };
 }
