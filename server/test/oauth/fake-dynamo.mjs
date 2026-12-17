@@ -241,9 +241,36 @@ export const DEFAULT_TABLE_SCHEMAS = Object.freeze({
   "test-platform-identity-handoff": Object.freeze(["nonceHash"]),
 });
 
+// 식 자리표시자 엄격화(RPL-447). 실제 DynamoDB는 다음을 ValidationException으로 거부한다.
+//   - 식에서 쓰지 않는 ExpressionAttributeNames·ExpressionAttributeValues 항목(미사용 :lower 류)
+//   - 정의되지 않은 #이름·:값 참조
+//   - 빈 맵 ExpressionAttributeNames·ExpressionAttributeValues
+// 검사 대상 식: UpdateExpression, ConditionExpression, KeyConditionExpression, FilterExpression, ProjectionExpression.
+// 식 문법은 보지 않는다(문법은 evalCondition·applyUpdateExpression이 맡는다).
+const NAME_REF = /#[A-Za-z0-9_]+/g;
+const VALUE_REF = /:[A-Za-z0-9_]+/g;
+export function assertExpressionRefs({ expressions = [], names, values } = {}) {
+  if (names !== undefined && Object.keys(names).length === 0) throw validation("ExpressionAttributeNames must not be empty");
+  if (values !== undefined && Object.keys(values).length === 0) throw validation("ExpressionAttributeValues must not be empty");
+  const usedNames = new Set();
+  const usedValues = new Set();
+  for (const expr of expressions) {
+    if (typeof expr !== "string") continue;
+    for (const m of expr.matchAll(NAME_REF)) usedNames.add(m[0]);
+    for (const m of expr.matchAll(VALUE_REF)) usedValues.add(m[0]);
+  }
+  const definedNames = names ?? {};
+  const definedValues = values ?? {};
+  for (const n of usedNames) if (!(n in definedNames)) throw validation(`정의되지 않은 이름 자리표시자 ${n}`);
+  for (const v of usedValues) if (!(v in definedValues)) throw validation(`정의되지 않은 값 자리표시자 ${v}`);
+  for (const n of Object.keys(definedNames)) if (!usedNames.has(n)) throw validation(`식에서 쓰지 않는 이름 자리표시자 ${n}`);
+  for (const v of Object.keys(definedValues)) if (!usedValues.has(v)) throw validation(`식에서 쓰지 않는 값 자리표시자 ${v}`);
+}
+
 // allOldShape: ALL_OLD 예외 Item의 형태. "plain"(기본)은 일반 JS 값이다.
 // "attribute-value"는 실제 SDK 저수준 형태({N:"1500"}, {S:"..."})다. "unrecognized"는 ttl을 알 수 없는 형태({BOOL:true})로 준다.
-export function createFakeDynamo({ gsiLagMs = 0, schemas = {}, allOldShape = "plain" } = {}) {
+// strictExpressions(기본 true): 식 자리표시자 엄격화. false는 특정 시험 파일에서만 임시로 끄는 용도이며 티켓 키를 주석에 남긴다.
+export function createFakeDynamo({ gsiLagMs = 0, schemas = {}, allOldShape = "plain", strictExpressions = true } = {}) {
   const toWire = (item) => {
     const out = {};
     for (const [k, v] of Object.entries(item)) {
@@ -256,6 +283,15 @@ export function createFakeDynamo({ gsiLagMs = 0, schemas = {}, allOldShape = "pl
   };
   // schemas 옵션은 기본 표를 덮어쓴다(같은 이름이면 옵션이 이긴다).
   const keySchemas = { ...DEFAULT_TABLE_SCHEMAS, ...schemas };
+  // 명령 하나의 식 자리표시자를 검사한다(strictExpressions가 켜진 경우만). 식이 없으면 아무 일도 하지 않는다.
+  const strictCheck = (spec) => {
+    if (!strictExpressions) return;
+    assertExpressionRefs({
+      expressions: [spec.UpdateExpression, spec.ConditionExpression, spec.KeyConditionExpression, spec.FilterExpression, spec.ProjectionExpression],
+      names: spec.ExpressionAttributeNames,
+      values: spec.ExpressionAttributeValues,
+    });
+  };
   // key: `${TableName}|${키 JSON}` -> { item, writtenAt }
   const tables = new Map();
   const table = (name) => {
@@ -310,11 +346,13 @@ export function createFakeDynamo({ gsiLagMs = 0, schemas = {}, allOldShape = "pl
       if (command instanceof GetCommand) {
         if (input.ConsistentRead !== true) throw new Error("fake-dynamo: 모든 GetCommand는 ConsistentRead: true여야 한다");
         checkKey(input.TableName, input.Key);
+        strictCheck(input);
         const rec = table(input.TableName).get(keyOf(input.TableName, input.Key));
         return { Item: clone(rec?.item) };
       }
       if (command instanceof PutCommand) {
         const Key = keyFromItem(input.TableName, input.Item); // 스키마 확인을 먼저 한다(없는 테이블이면 여기서 던진다)
+        strictCheck(input);
         const t = table(input.TableName);
         const k = keyOf(input.TableName, Key);
         if (input.ConditionExpression && !evalCondition(input.ConditionExpression, t.get(k)?.item, input.ExpressionAttributeNames ?? {}, input.ExpressionAttributeValues ?? {})) {
@@ -325,6 +363,7 @@ export function createFakeDynamo({ gsiLagMs = 0, schemas = {}, allOldShape = "pl
       }
       if (command instanceof UpdateCommand) {
         checkKey(input.TableName, input.Key); // 스키마 확인을 먼저 한다
+        strictCheck(input);
         const t = table(input.TableName);
         const k = keyOf(input.TableName, input.Key);
         const existing = t.get(k)?.item;
@@ -342,6 +381,7 @@ export function createFakeDynamo({ gsiLagMs = 0, schemas = {}, allOldShape = "pl
       }
       if (command instanceof DeleteCommand) {
         checkKey(input.TableName, input.Key);
+        strictCheck(input);
         const dt = table(input.TableName);
         const dk = keyOf(input.TableName, input.Key);
         if (!evalCondition(input.ConditionExpression, dt.get(dk)?.item, input.ExpressionAttributeNames ?? {}, input.ExpressionAttributeValues ?? {})) {
@@ -352,6 +392,7 @@ export function createFakeDynamo({ gsiLagMs = 0, schemas = {}, allOldShape = "pl
       }
       if (command instanceof QueryCommand) {
         if (input.ConsistentRead) throw new Error("fake-dynamo: GSI 질의는 ConsistentRead를 쓸 수 없다");
+        strictCheck(input);
         if (input.IndexName === "revoke-retry-index") {
           // sparse GSI(PK retryPending, SK nextAt, KEYS_ONLY). 조건: "#rp = :p AND #nx <= :now". 페이지는 Limit·ExclusiveStartKey.
           const m2 = input.KeyConditionExpression.match(/^(#\w+) = (:\w+) AND (#\w+) <= (:\w+)$/);
@@ -389,6 +430,8 @@ export function createFakeDynamo({ gsiLagMs = 0, schemas = {}, allOldShape = "pl
         return { Items: input.Limit ? items.slice(0, input.Limit) : items };
       }
       if (command instanceof TransactWriteCommand) {
+        // 항목 검사: 조건 평가와 장애 주입보다 먼저 전체 항목을 본다. 위반이면 ValidationException이고 아무것도 쓰지 않는다.
+        for (const op of input.TransactItems) strictCheck(op.Put ?? op.Update ?? op.Delete ?? op.ConditionCheck ?? {});
         // 장애 주입: 겹친 트랜잭션 충돌. 아무것도 쓰지 않고 TransactionConflict 사유로 취소한다.
         if (client.txThrottleNext > 0) {
           client.txThrottleNext -= 1;
