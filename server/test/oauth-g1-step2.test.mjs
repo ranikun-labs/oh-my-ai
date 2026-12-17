@@ -18,7 +18,7 @@ const REF = "ref-h-1"; // 핸드오프 nonce 해시(§10.2.a (f)·(i)) 자리표
 
 function setup({ interactionAcct, pinned, consentPresent = false, consentVersion = "v-cur", epochAtStart = 0, epoch = 0 } = {}) {
   const ddb = createFakeDynamo({ schemas: { [STATE]: Object.freeze(["pk"]), [CONS]: Object.freeze(["pk"]) } });
-  ddb.rawPut(STATE, { pk: pkFor("Interaction", UID), ...(interactionAcct ? { accountId: interactionAcct } : {}) });
+  ddb.rawPut(STATE, { pk: pkFor("Interaction", UID), scope: "mcp:read", ...(interactionAcct ? { accountId: interactionAcct } : {}) });
   ddb.rawPut(CONS, {
     pk: authTxKey(TX), startedAt: NOW - 5, expiresAt: NOW + 300, epochAtStart,
     ...(pinned ? { boundVersion: pinned, boundRef: "ref-1", boundAt: NOW - 100 } : {}),
