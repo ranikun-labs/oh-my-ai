@@ -10,7 +10,7 @@
 //     원자 조건은 attribute_exists(#x), attribute_not_exists(#x), #x = :v, #x < :v, #x > :v, #x <= :v, #x >= :v, 그리고 속성끼리 비교 #x = #y, #x < #y, #x > #y 만 지원한다.
 //     UpdateItem 조건 실패 시 ReturnValuesOnConditionCheckFailure=ALL_OLD면 기존 항목을 err.Item으로 준다.
 //     그 밖의 연산자(<=, >=, <>, IN, BETWEEN 등)와 함수(begins_with, contains, size 등)는 UnsupportedConditionError로 던진다.
-//   - 갱신식: SET 항목은 `#x = :v`, `#x = if_not_exists(#x, :v)`, `#x = if_not_exists(#x, :z) + :one` 만 지원한다. REMOVE는 `REMOVE #x` 하나만 지원한다.
+//   - 갱신식: SET 항목은 `#x = :v`, `#x = if_not_exists(#x, :v)`, `#x = if_not_exists(#x, :z) + :one` 만 지원한다. REMOVE는 `REMOVE #x`와 중첩 경로 `REMOVE #p.#s`(상위 맵이 있을 때)를 지원한다.
 //   - ReturnValues: ALL_NEW면 갱신 뒤 항목을 Attributes로 돌려준다.
 // 장애 주입: client.hook(name, input)(매 명령 전), txConflictNext, txThrottleNext, txReasonsNext, gsiLagMs.
 // 명령 본체는 조건 검사와 쓰기를 await 없이 한 동기 구간에서 끝내므로 동시 호출도 원자적이다.
@@ -191,7 +191,7 @@ function applyUpdateExpression(input, existing) {
   const values = input.ExpressionAttributeValues ?? {};
   const expr = String(input.UpdateExpression ?? "");
   // SET, ADD(집합 값만), REMOVE 조합을 지원한다. 그 밖의 갱신식은 UnsupportedConditionError다.
-  const m = expr.match(/^(?:SET (.*?))?(?: ?ADD (.*?))?(?: ?REMOVE ((?:#\w+)(?:, ?#\w+)*))?$/);
+  const m = expr.match(/^(?:SET (.*?))?(?: ?ADD (.*?))?(?: ?REMOVE ((?:#\w+(?:\.#\w+)*)(?:, ?#\w+(?:\.#\w+)*)*))?$/);
   if (!m || (m[1] === undefined && m[2] === undefined && m[3] === undefined)) throw new UnsupportedConditionError(`갱신식 ${expr}`);
   const next = { ...(existing ? structuredClone(existing) : { ...input.Key }) };
   if (m[1] !== undefined) {
@@ -211,8 +211,16 @@ function applyUpdateExpression(input, existing) {
   }
   if (m[3] !== undefined) {
     for (const ph of m[3].split(",").map((x) => x.trim())) {
-      if (!(ph in names)) throw validation(`정의되지 않은 이름 자리표시자 ${ph}`);
-      delete next[names[ph]];
+      // 중첩 경로(#p.#s)는 상위 맵이 있어야 한다. 실제 DynamoDB처럼 상위가 없으면 검증 오류다.
+      const parts = ph.split(".");
+      for (const part of parts) if (!(part in names)) throw validation(`정의되지 않은 이름 자리표시자 ${part}`);
+      let parent = next;
+      for (const part of parts.slice(0, -1)) {
+        const child = parent[names[part]];
+        if (child === null || typeof child !== "object" || Array.isArray(child)) throw validation("문서 경로가 없다");
+        parent = child;
+      }
+      delete parent[names[parts[parts.length - 1]]];
     }
   }
   return next;
