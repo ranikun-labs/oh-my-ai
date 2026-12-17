@@ -203,7 +203,7 @@ const rpl290Requirements = [
   ["harness writer self-grade rejected", harnessText, "Writer·Main의 자기 판정은 인정하지 않는다"],
   ["harness ambiguous means Owner confirm", harnessText, "Owner 확인 대상 해당 여부가 애매하면 Owner 확인 대상으로 본다"],
   ["harness Owner-confirm list", harnessText, "운영 배포·운영 설정, PROD DB 마이그레이션(DEV는 사전 검사 통과 시 CD 자동 적용, 파괴적 변경은 승인 주석 필수), main 승격, 보호 규칙 파일, 실제 제품(서비스)의 보안·권한·인증, 비밀값(secret)"],
-  ["harness internal changes are report-only", harnessText, "하네스 승인 경계 문구(instructions·skills·docs/contracts), 내부 데이터 안전 로직, 일반 테스트·계약 테스트, advisory 훅 변경이어도 Owner에게 묻지 않고 병합 후 보고한다"],
+  ["harness internal changes are report-only", harnessText, "하네스 승인 경계 문구(instructions·skills·docs/contracts), 내부 데이터 안전 로직, 일반 테스트·계약 테스트, `owner_confirm_exceptions`에 등록된 advisory 훅 변경이어도 Owner에게 묻지 않고 병합 후 보고한다"],
   ["harness code-owned protection list is canonical", harnessText, "판정 정본은 코드(`scripts/lib/review-receipt.mjs`의 `isOwnerConfirmPath`)이고, 문장과 코드가 다르면 더 엄격한 쪽을 따른다"],
   ["harness self-protection explains approval boundary", harnessText, "하네스가 자기 승인 경계를 스스로 풀 수 있는 곳이라"],
   ["harness weakening required check stays Owner confirm", harnessText, "없애거나 약화하는 변경은 보호 규칙 파일처럼 Owner 확인 대상이다"],
@@ -229,6 +229,30 @@ for (const [name, text, needle] of rpl290Requirements) {
   assert.ok(text.includes(needle), `RPL-290 missing: ${name}: ${needle}`);
 }
 console.log("passed: RPL-290 low-risk merge exception wording (" + rpl290Requirements.length + " assertions)");
+
+// RPL-540: the English Core skill copies must state the same Owner-confirm scope as harness.md.
+// The narrow wording below previously said harness guard/hook changes are report-only; that contradicts
+// the code-owned list (owner_confirm_paths, trust roots). Keep the negative checks so it cannot come back.
+const adaptiveSkill = fs.readFileSync(new URL("../skills/adaptive-goal-closure/SKILL.md", import.meta.url), "utf8");
+const scopeRequirements = [
+  ["adaptive-goal-closure report-only scope lists approval-boundary wording", adaptiveSkill, "Approval-boundary wording in instructions, skills and docs/contracts"],
+  ["adaptive-goal-closure advisory exception is registered-only", adaptiveSkill, "advisory hooks listed in `owner_confirm_exceptions`"],
+  ["adaptive-goal-closure trust roots stay Owner-confirm", adaptiveSkill, "trust roots (hooks/**, scripts/ci/**, owner_confirm_paths) are Owner-confirm"],
+  ["dev-main-flow not-Owner-confirm scope lists approval-boundary wording", flow, "Approval-boundary wording in instructions, skills and docs/contracts"],
+  ["dev-main-flow advisory exception is registered-only", flow, "advisory hooks listed in `owner_confirm_exceptions`"],
+  ["dev-main-flow trust roots stay Owner-confirm", flow, "trust roots (hooks/**, scripts/ci/**, owner_confirm_paths) are Owner-confirm"],
+];
+const scopeForbidden = [
+  ["adaptive-goal-closure narrow wording (guard/hook report-only)", adaptiveSkill, "Harness guard/hook, approval-boundary wording, internal data-safety, and CI-test/contract-test changes are merged without asking"],
+  ["dev-main-flow narrow wording (guard/hook not Owner-confirm)", flow, "Harness guard/hook changes, harness approval-boundary wording, internal data-safety logic, and CI-test or contract-test changes are not Owner-confirm by themselves"],
+];
+for (const [name, text, needle] of scopeRequirements) {
+  assert.ok(text.includes(needle), `RPL-540 scope missing: ${name}: ${needle}`);
+}
+for (const [name, text, needle] of scopeForbidden) {
+  assert.ok(!text.includes(needle), `RPL-540 scope narrowed again: ${name}: ${needle}`);
+}
+console.log("passed: RPL-540 English skill copies Owner-confirm scope (" + (scopeRequirements.length + scopeForbidden.length) + " assertions)");
 
 // RPL-366 review request: the prompt must carry the Writer id and Reviewer id,
 // must tell the reviewer to record the verdict, and must not forbid that record.
