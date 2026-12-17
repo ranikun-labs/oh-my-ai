@@ -1249,6 +1249,9 @@ describe("통합 · 정상 재연결은 동의 화면이 무한 반복되지 않
     simulateLoginStart(ddb, c, loginUid, NONCE_INT, disconnectedAt + 1);
     const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${NONCE_INT}&uid=${loginUid}` });
     assert.equal(login.status, 303, "명시 동의 확정 뒤 로그인 콜백은 재개로 보낸다");
+    // RPL-447 m3: 재개 주소를 따라가 재동의 화면으로 또 보내는지 본다(같은 파일의 s-disc 시험과 같은 방식). 재동의 화면이면 화면 수에 넣는다.
+    const resumedLogin = await c.call("GET", pathOf(login.location));
+    if (resumedLogin.location === RECONSENT) screens.push(resumedLogin.location);
 
     // 옛 uid는 닫힌 트랜잭션이다. 재동의 화면으로 다시 보내지 않고 code도 없다.
     const old = await c.call("GET", `${BASE}/${oldUid}`);
