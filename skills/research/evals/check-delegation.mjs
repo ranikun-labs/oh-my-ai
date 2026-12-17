@@ -8,8 +8,8 @@ const root = fileURLToPath(new URL('../../../', import.meta.url));
 const read = p => fs.readFileSync(path.join(root, p), 'utf8');
 const expected = [
   ['research-collector', 'haiku', 'medium'],
-  ['research-analyst', 'sonnet', 'medium'],
-  ['research-architect', 'sonnet', 'high'],
+  ['research-analyst', 'opus', 'low'],
+  ['research-architect', 'opus', 'medium'],
 ];
 const allowed = 'Read, Grep, Glob, WebSearch, WebFetch';
 const denied = 'Agent, Bash, Write, Edit, NotebookEdit';
@@ -40,7 +40,7 @@ for (const [name, model, effort] of expected) {
   checkAgent(source, name, model, effort);
   assert.throws(() => checkAgent(source.replace('tools: ' + allowed, 'tools: ' + allowed + ', Bash'), name, model, effort));
   assert.throws(() => checkAgent(source.replace('model: ' + model, 'model: inherit'), name, model, effort));
-  assert.throws(() => checkAgent(source.replace('effort: ' + effort, 'effort: low'), name, model, effort));
+  assert.throws(() => checkAgent(source.replace('effort: ' + effort, 'effort: ' + (effort === 'low' ? 'high' : 'low')), name, model, effort));
 }
 for (const skill of ['research','tech-hive']) {
   const source = read('skills/' + skill + '/SKILL.md');
