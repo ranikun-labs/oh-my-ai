@@ -345,6 +345,8 @@ class DynamoAdapter {
     if (this.model === "RefreshToken") item.chain = item.pk;
     // 연결 해제 판정용: 이 grant가 근거로 삼은 동의 시각(백링크 원자 조건에서 읽음). 발급 시각과 다르다.
     if (this.model === "Grant" && this.grantBacklink && typeof grantConsentScope.getStore()?.consentedAt === "number") item.consentedAt = grantConsentScope.getStore().consentedAt;
+    // 동의 세대 증명(M-01): consentedAt은 같은 초에 세대가 바뀌면 같을 수 있다. 그래서 세대 식별자(consentVersion)도 함께 남긴다.
+    if (this.model === "Grant" && this.grantBacklink && typeof grantConsentScope.getStore()?.version === "string") item.consentVersion = grantConsentScope.getStore().version;
     const scope = rotationScope.getStore();
     const grantId = payload.grantId;
 
@@ -543,14 +545,18 @@ class DynamoAdapter {
   }
 
   /**
-   * Grant의 저장된 동의 세대 시각(consentedAt)을 ConsistentRead로 읽는다. oidc 모델 payload에는 이 값이 없어서 따로 둔다.
-   * 없거나 폐기됐으면 undefined다. 호출자는 undefined를 "세대 정보 없음"으로 보고 세대 비교를 건너뛴다(발급 쓰기의 가드가 최종 판정한다).
+   * Grant의 저장된 동의 세대를 ConsistentRead로 읽는다. oidc 모델 payload에는 이 값이 없어서 따로 둔다.
+   * 반환: null = Grant가 없거나 폐기됐다. 객체 = Grant가 있다. consentedAt·consentVersion은 없을 수 있다(세대 증명 부재).
+   * 호출자는 세대가 증명되지 않으면 재사용하지 않는다(M-01·m-01). 발급 가드(issueCodeGuarded)는 바꾸지 않는다.
    */
-  async grantConsentedAt(id) {
-    if (this.model !== "Grant" || typeof id !== "string") return undefined;
+  async grantGeneration(id) {
+    if (this.model !== "Grant" || typeof id !== "string") return null;
     const item = (await this.send(new this.c.GetCommand({ TableName: this.tableName, Key: { pk: pkFor("Grant", id) }, ConsistentRead: true })))?.Item;
-    if (!item || item.revoked !== undefined || typeof item.consentedAt !== "number") return undefined;
-    return item.consentedAt;
+    if (!item || item.revoked !== undefined) return null;
+    return {
+      consentedAt: typeof item.consentedAt === "number" ? item.consentedAt : undefined,
+      consentVersion: typeof item.consentVersion === "string" && item.consentVersion !== "" ? item.consentVersion : undefined,
+    };
   }
 
   async find(id) {
