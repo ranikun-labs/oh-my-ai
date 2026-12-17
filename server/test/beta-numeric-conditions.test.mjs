@@ -6,6 +6,8 @@
 //
 // 원자성: fake의 send는 hook이 없으면 await 없이 끝까지 동기로 실행된다. 도우미도 평가와 쓰기를 한 동기 구간에서 한다.
 // 한계: 이 도우미는 테스트용 에뮬레이션이다. 운영 DynamoDB 동작을 증명하지 않는다(NOT_RUN 항목).
+import { assertExpressionRefs } from "./oauth/fake-dynamo.mjs";
+
 export function installNumericConditions(fake) {
   const client = fake.client;
   // 베타 쓰기는 SDK 자동 재시도를 끈 클라이언트(maxAttempts 1)여야 한다(common.mjs verifyNoRetryClient). 테스트 기본값이며, 재시도 테스트는 이 값을 바꾼다.
@@ -15,6 +17,12 @@ export function installNumericConditions(fake) {
 
   client.send = async function numericAwareSend(command) {
     const input = command?.input ?? {};
+    // RPL-447 m1: 떼어내기 전에 원본 요청 전체를 먼저 검사한다. 숫자 절을 떼면 그 절의 자리표시자가 남지 않아 미사용 값이 가려진다.
+    assertExpressionRefs({
+      expressions: [input.UpdateExpression, input.ConditionExpression, input.KeyConditionExpression, input.FilterExpression, input.ProjectionExpression],
+      names: input.ExpressionAttributeNames,
+      values: input.ExpressionAttributeValues,
+    });
     const expr = input.ConditionExpression;
     if (typeof expr !== "string" || !expr.includes(" > :") && !/^#\w+ > :/.test(expr)) {
       return original(command);
