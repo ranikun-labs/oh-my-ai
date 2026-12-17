@@ -1237,3 +1237,66 @@ describe("통합 · 정상 재연결은 동의 화면이 무한 반복되지 않
     assert.equal(screens.length, 1, "동의 화면은 한 번만 나온다(무한 반복 없음)");
   });
 });
+
+// M-01·m-01·m-02: 옛 세대 Grant 재사용 판정. 실제 조립 경로(assembleOAuthLambda)로 시험한다(복제한 가드를 쓰지 않는다).
+describe("G3 M-01 · 동의 세대 증명: 옛 Grant는 저장된 세대(consentedAt·consentVersion)가 현재와 같을 때만 재사용한다", () => {
+  const grantIdsOf = (ddb) => ddb.dump().filter((r) => r.table === TABLE && typeof r.item.pk === "string" && r.item.pk.startsWith("Grant#")).map((r) => r);
+
+  test("같은 초 세대 전환: consentedAt은 같고 consentVersion만 다르면 옛 Grant를 재사용하지 않고 동의 화면으로 보낸다(M-01 반례)", async () => {
+    const { ddb, handler, consentStore } = await setup();
+    await recordIdentityConsent(consentStore);
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-m01-1");
+    assert.ok((await finishConsent(c, uid)).code, "첫 동의로 code를 받는다");
+    // 같은 초 안의 세대 전환: consentedAt은 그대로 두고 consentVersion만 바꾼다.
+    const oldGrantId = grantIdsOf(ddb)[0].item.payload?.grantId ?? grantIdsOf(ddb)[0].item.payload?.jti;
+    const codesFor = (id) => ddb.dump().filter((r) => r.table === TABLE && typeof r.item.pk === "string" && r.item.pk.startsWith("AuthorizationCode#") && r.item.payload?.grantId === id).length;
+    const before = codesFor(oldGrantId);
+    const rec = ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) });
+    ddb.rawPut(CONSENT, { ...rec, consentVersion: "v-same-second-2" });
+    const fresh = await c.call("GET", "/authorize", { query: authQuery("s-m01-2") });
+    assert.ok(fresh.location.startsWith(`${BASE}/`), "세대가 증명되지 않은 옛 Grant는 재사용하지 않고 동의 단계로 보낸다");
+    const { code } = await finishConsent(c, uidOf(fresh.location));
+    assert.ok(code, "새 세대 동의로 새 Grant의 code를 받는다");
+    assert.equal(codesFor(oldGrantId), before, "옛 세대 Grant로는 새 code가 발급되지 않는다(발급 경계)");
+  });
+
+  test("세대 정보가 없는 기존 Grant는 재사용하지 않는다(세대 증명 부재, m-01)", async () => {
+    const { ddb, handler, consentStore } = await setup();
+    await recordIdentityConsent(consentStore);
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-m01-3");
+    assert.ok((await finishConsent(c, uid)).code, "첫 동의로 code를 받는다");
+    for (const r of grantIdsOf(ddb)) {
+      const { consentVersion, ...rest } = r.item; // 세대 식별자가 없는 옛 형식 Grant로 만든다
+      ddb.rawPut(TABLE, rest);
+    }
+    const fresh = await c.call("GET", "/authorize", { query: authQuery("s-m01-4") });
+    assert.ok(fresh.location.startsWith(`${BASE}/`), "세대 증명이 없으면 재사용하지 않고 동의 단계로 보낸다");
+  });
+
+  test("같은 세대(consentedAt·consentVersion 일치)의 정상 재사용은 동의 화면 없이 code를 준다", async () => {
+    const { handler, consentStore } = await setup();
+    await recordIdentityConsent(consentStore);
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-m01-5");
+    assert.ok((await finishConsent(c, uid)).code, "첫 동의로 code를 받는다");
+    const fresh = await c.call("GET", "/authorize", { query: authQuery("s-m01-6") });
+    assert.ok(codeOf(fresh.location), "같은 세대면 옛 Grant를 재사용해 code를 준다");
+  });
+
+  test("폐기된 Grant는 재사용되지 않는다(RC-5): 폐기된 grantId로 발급된 code가 생기지 않는다", async () => {
+    const { ddb, handler, consentStore } = await setup();
+    await recordIdentityConsent(consentStore);
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-m01-7");
+    assert.ok((await finishConsent(c, uid)).code, "첫 동의로 code를 받는다");
+    const revokedId = grantIdsOf(ddb).map((r) => r.item.payload?.grantId ?? r.item.payload?.jti)[0];
+    for (const r of grantIdsOf(ddb)) ddb.rawPut(TABLE, { ...r.item, revoked: true });
+    const codesFor = (id) => ddb.dump().filter((r) => r.table === TABLE && typeof r.item.pk === "string" && r.item.pk.startsWith("AuthorizationCode#") && r.item.payload?.grantId === id).length;
+    const before = codesFor(revokedId);
+    const fresh = await c.call("GET", "/authorize", { query: authQuery("s-m01-8") });
+    if (!codeOf(fresh.location) && fresh.location.startsWith(`${BASE}/`)) await finishConsent(c, uidOf(fresh.location));
+    assert.equal(codesFor(revokedId), before, "폐기된 Grant로는 새 code가 발급되지 않는다(RC-5)");
+  });
+});

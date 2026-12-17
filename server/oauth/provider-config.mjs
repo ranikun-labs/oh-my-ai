@@ -107,11 +107,12 @@ function buildInteractionPolicy(consent) {
         // 세션에 남은 Grant의 동의 세대(consentedAt)를 함께 넘긴다. 세대가 다르면 재사용 불가(계약 §10.2 (c), 1163행).
         // 재개 중이면 이 상호작용이 방금 확정한 Grant(result.consent.grantId)를 본다. 아니면 세션의 Grant를 본다.
         const sessionGrantId = ctx.oidc.result?.consent?.grantId || ctx.oidc.session?.grantIdFor?.(clientId);
+        // undefined = 세션에 Grant id가 없음. null = 있지만 없거나 폐기됨. 객체 = 저장된 세대(없는 필드는 undefined).
         const grantAdapter = ctx.oidc.provider.Grant.adapter;
-        const grantConsentedAt = typeof sessionGrantId === "string" && typeof grantAdapter?.grantConsentedAt === "function"
-          ? await grantAdapter.grantConsentedAt(sessionGrantId) : undefined;
+        const grantGeneration = typeof sessionGrantId === "string" && typeof grantAdapter?.grantGeneration === "function"
+          ? await grantAdapter.grantGeneration(sessionGrantId) : undefined;
         const ok = await consent.hasReusableConsent({
-          accountId, clientId, resource: ctx.oidc.params?.resource, scope: ctx.oidc.params?.scope, grantConsentedAt,
+          accountId, clientId, resource: ctx.oidc.params?.resource, scope: ctx.oidc.params?.scope, grantGeneration,
         });
         return ok !== true; // true면 프롬프트를 요청한다
       } catch {

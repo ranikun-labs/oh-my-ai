@@ -158,8 +158,10 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     try {
       // 옛 세대 Grant(consentedAt이 고정된 동의와 다름)는 이어 쓰지 않는다. 새 Grant를 만들어 새 세대에 결합한다(계약 1163행 Family 구분).
       const existing = details.grantId ? await provider.Grant.find(details.grantId) : undefined;
-      const storedAt = existing ? await provider.Grant.adapter.grantConsentedAt(details.grantId) : undefined;
-      const stale = existing !== undefined && storedAt !== pinned.bound.consentedAt;
+      const gen = existing ? await provider.Grant.adapter.grantGeneration(details.grantId) : undefined;
+      // 재사용은 저장된 세대가 고정된 동의(consentedAt과 consentVersion)와 같다고 증명될 때만 한다(M-01).
+      const sameGeneration = gen !== undefined && gen !== null && gen.consentedAt === pinned.bound.consentedAt && gen.consentVersion === pinned.bound.version;
+      const stale = existing !== undefined && !sameGeneration;
       const grant = !details.grantId || stale ? new provider.Grant({ accountId, clientId }) : existing;
       if (!grant || grant.accountId !== accountId || grant.clientId !== clientId) return DENIED();
       // 누락분은 prompt.details에 있다. 옛 세대 Grant를 버리고 새 Grant를 만들 때는 prompt.details가 옛 Grant 기준이라 요청 범위 전체를 더한다.
