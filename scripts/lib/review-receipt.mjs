@@ -1077,12 +1077,10 @@ function reviewerCovers(tuple, grade, policy, privatePolicy, opts = {}) {
     const canonical = { ...tuple, model: alias.id ?? tuple.model };
     if (unknownEffort) return effortIndependentCover(canonical, grade, policy, privatePolicy, relaxed);
     // RPL-511: 미등록·식별 불가 모델은 ADVISORY 완화에서만 경고로 통과한다. 후보가 0개(unmatched)일 때만 여기에 온다.
-    // RPL-544 P2: 요청 적격성으로 판정할 때는 미등록 모델을 완화로 통과시키지 않는다(정책 밖 모델 = 차단).
-    // RPL-544 P2: 요청 모델이 미등록이면 요청 적격을 쓸 수 없으므로(부적격) 관측 UNKNOWN 과 같은 기존 완화 경로로 되돌린다.
-    // 그 경로가 허용하지 않는 등급(high·gate·expert 등)이면 effortIndependentCover 가 차단한다. 요청값으로 미등록 모델을 통과시키지 않는다.
-    // 완화 대상(relaxed)이 아니면 그대로 아래 허용 목록 판정으로 가서 차단한다(fail-closed).
-    if (tuple.requestedMode && relaxed && !isRegisteredModel(privatePolicy, policyProvider, canonical.model)) {
-      return effortIndependentCover({ ...canonical, effort: EFFORT_UNKNOWN }, grade, policy, privatePolicy, relaxed);
+    // RPL-544 R2 M-01: 요청 적격 경로(requestedMode)에서 정책에 없는 모델은 fail closed 한다.
+    // 관측 UNKNOWN 의 ADVISORY 완화(아래 relaxed 분기)로 되돌리지 않는다. 요청 적격을 쓸 수 없으면 완화로도 통과하지 않는다.
+    if (tuple.requestedMode && !isRegisteredModel(privatePolicy, policyProvider, canonical.model)) {
+      return fail(RECEIPT_REASON.insufficient, `요청 검수자 모델 ${canonical.model}는 비공개 정책에 없어 요청 강도로도 판정하지 않습니다(fail closed)`);
     }
     if (relaxed && !isRegisteredModel(privatePolicy, policyProvider, canonical.model)) {
       return { ok: true, via: `${advisoryVia(grade)} · 모델 미등록`, warning: unregisteredWarning(grade, provider, canonical.model) };

@@ -1979,12 +1979,15 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
     assert.equal(r.ok, true, `통과해야 한다: ${r.message}`);
     assert.match(r.warning ?? "", /경고/, "ADVISORY 통과는 경고를 남겨야 한다");
   });
-  // (2) 미등록 모델 + standard + dev → 통과(경고).
-  check511("RPL-511: 미등록 모델 + standard + dev + UNKNOWN 은 경고와 함께 통과한다", () => {
+  // (2) 미등록 모델 + standard + dev + 요청 강도 medium → 차단(fail closed).
+  // RPL-544 R2 M-01 (Owner 승인 B안, 2026-12-17): 요청 적격성(eligibilityEffort="requested") 경로에서는 정책에 없는 모델을
+  // 관측 UNKNOWN 의 ADVISORY 완화로 통과시키지 않는다. 기대값 변경 이유: 요청값만으로 정책 밖 모델을 통과시키는 우회 경로였다.
+  // 이 케이스는 병합 경로(요청 적격 경로)만 바뀐다. P2 가 적용되지 않는 기존 ADVISORY 경로(요청 적격 옵션 없는 checkReceipt, 서버 판정)는 그대로다.
+  check511("RPL-511 (2, RPL-544 M-01): 미등록 모델 + standard + dev + 요청 강도 UNKNOWN 관측은 요청 적격 경로에서 fail closed 로 차단한다", () => {
     put511({ reviewer_model: "fx-unknown-7" });
     const r = vb(r511Env);
-    assert.equal(r.ok, true, `통과해야 한다: ${r.message}`);
-    assert.match(r.warning ?? "", /비공개 정책에서 찾지 못해/);
+    assert.equal(r.ok, false, `차단해야 한다(Owner 승인 B안): ${r.message}`);
+    assert.equal(r.stopped_reason, "review_receipt_insufficient", r.message);
   });
   // (3) enabled:false 모델(정식 ID) → standard 에서도 차단.
   check511("RPL-511: 비활성(enabled:false) 모델은 standard 에서도 차단한다", () => {
