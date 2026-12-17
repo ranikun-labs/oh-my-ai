@@ -227,7 +227,7 @@
   - 장부 읽기가 throw하거나(`ledger_corrupt` 포함) `UNKNOWN`(key 없음), 그 밖의 판정이면 `STOPPED / FAILURE_LEDGER_UNAVAILABLE`로 멈춘다. 손상된 장부를 빈 장부로 보고 이어가지 않는다(fail closed).
   - `FAILED` Attempt에 `invariantKey`가 없으면(이 연결 이전 기록) 판정 불가이므로 같은 방식으로 멈춘다.
 - **Attempt 기록**: runner가 `FAILED`를 돌려주면 Attempt에 `invariantKey`(결과의 `ledgerKey`가 있을 때만)를 함께 기록해 정지 판정이 key를 찾을 수 있게 한다.
-- **기본값**: `deps.failureLedger`와 `deps.failureGate`가 모두 없으면 기존 동작과 같다. 운영 진입점은 두 의존성을 장부 경로(`cwd`, `stateRootOverride`)로 주입해야 연결된다. 진입점 주입은 이 PR 범위 밖이며 NOT_RUN이다.
+- **기본값**: `deps.failureLedger`와 `deps.failureGate`가 모두 없으면 기존 동작과 같다. 운영에서 F4 자동 이어가기를 만드는 진입점은 현재 없다(테스트에서만 생성). Writer 실행 경로의 정지 게이트는 RPL-542에서 `scripts/cross-runtime-codex-run.mjs`에 연결했다. 장부 경로는 저장소 단위 anchor(main worktree)이며 계약은 `f4-execution-capability.md` "CLI gate"를 따른다.
 - **범위 밖**: 승인 레벨 Owner Gate, 전역 설치, 훅 연결(Slice 3·4)은 포함하지 않는다.
 
 ## RPL-164 대응 관계
