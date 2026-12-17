@@ -95,5 +95,6 @@ Identity 단독 시험(실제 DynamoDB 엔진): `./gradlew -p platform-core :ide
 
 - `LOCAL_DISCONNECT=true bash up.sh`: 연결 해제 스위치를 켠다(OAuth `OAUTH_DISCONNECT_ENABLED`, Identity `PLATFORM_IDENTITY_DISCONNECT_ENABLED`). 인증 API 66ee051부터 Dev AI 단독 구성에서도 핸드오프가 열린다(`RESULTS-LOCAL.md`).
 - `LOCAL_RECONSENT_URL=https://devai.ranikunlabs.com/reconsent bash up.sh`: OAuth `OAUTH_RECONSENT_URL`을 설정한다. 로컬로 해석되는 https 주소만 쓴다(외부 주소 금지). 브라우저 시험은 같은 값을 환경변수로 받아 판정을 나눈다.
-- 브라우저 시험은 `OMA_SERVER_DIR=<SRC_DIR>/oh-my-ai/server`가 필수다(기본 경로 없음). 실행 요약은 `RUN-LOG.md`에 남는다(비밀값 제외).
+- 브라우저 시험은 `OMA_SERVER_DIR=<SRC_DIR>/oh-my-ai/server`가 필수다(기본 경로 없음). 실행 요약은 `$LOCAL_E2E_RUN_DIR/RUN-LOG.md`에 쓰인다(비밀값 제외). 저장소의 `RUN-LOG.md`는 그 요약을 수동으로 옮긴 것이다.
 - compose 프로젝트 이름은 `rpl547-<RUN_DIR 이름>`이다. `down.sh`는 pid 파일의 프로세스 cmdline이 맞을 때만 종료한다.
+- 예전 compose 이름(`rpl547-local-e2e`)으로 남은 컨테이너는 `docker compose -p rpl547-local-e2e down -v`로 정리한다.

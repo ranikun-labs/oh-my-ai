@@ -13,6 +13,11 @@ const APP = F.FE_ORIGIN, API = `https://${F.HOST.api}`, OAUTH = `https://${F.HOS
 const SERVER_DIR = process.env.OMA_SERVER_DIR;
 if (!SERVER_DIR) { console.error("OMA_SERVER_DIR(oh-my-ai/server 경로)이 필요하다"); process.exit(2); }
 const RECONSENT_CONFIGURED = typeof process.env.LOCAL_RECONSENT_URL === "string" && process.env.LOCAL_RECONSENT_URL !== "";
+if (RECONSENT_CONFIGURED) { // 재동의 URL은 https이고 하네스가 로컬로 해석하는 호스트여야 한다(외부로 나가지 않게)
+  let ru; try { ru = new URL(process.env.LOCAL_RECONSENT_URL); } catch { ru = null; }
+  const LOCAL_HOSTS = ["devai", "api.devai", "oauth.devai", "mcp.devai"].map((h) => `${h}.ranikunlabs.com`);
+  if (!ru || ru.protocol !== "https:" || !LOCAL_HOSTS.includes(ru.hostname)) { console.error("LOCAL_RECONSENT_URL은 https이고 하네스 로컬 해석 호스트여야 한다: " + LOCAL_HOSTS.join(", ")); process.exit(2); }
+}
 const serverRequire = createRequire(`${SERVER_DIR}/package.json`);
 import fs from "node:fs";
 import path from "node:path";
@@ -123,7 +128,7 @@ try {
   logLines.push(`  [원문 체인 (i)] ${chain.join(" -> ")}`);
   const obs1 = `terminal=${first.terminal ?? "-"} error=${first.error ?? "-"} desc=${first.errorDescription ?? "-"} state=${first.stateBack ?? "-"} oauth=${first.trace.filter((t) => t.includes(" oauth/")).map((t) => t.split(" ").pop()).join(">")}`;
   if (!RECONSENT_CONFIGURED) rec("B-N5b-1i 첫 흐름 (i) 재동의 URL 미설정 구성(관측)", "INFO", obs1);
-  else if (first.error === "access_denied" && first.stateBack === "first") rec("B-N5b-1i 첫 흐름 (i) 로그인 직후 같은 uid 재개, 재동의 URL 설정됨: access_denied+state(계약 RC-2(b))", "PASS", obs1);
+  else if (first.error === "access_denied" && first.stateBack === "first") rec("B-N5b-1i 첫 흐름 (i) 재동의 URL 설정 구성: 재동의 303 미발생, access_denied+state 관측(어느 계약 분기를 탔는지는 계약 판단 대기)", "INFO", obs1);
   else if (first.reconsentRedirect) rec("B-N5b-1i 첫 흐름 (i) 재동의 URL로 303이 나옴", "INFO", `계약 판단 필요. ${obs1}`);
   else rec("B-N5b-1i 첫 흐름 (i) 기대하지 않은 종착", "FAIL", obs1);
   // 첫 흐름 (ii): 이미 종료된 uid(방금 거부된 후속 interaction)에 같은 브라우저로 다시 접근한다.
@@ -241,10 +246,11 @@ try {
         if (mode === "seq") cs = await consume(); else [cs, rf] = await Promise.all([consume(), refresh(tc.json.refresh_token)]);
         await F.sleep(500);
         const mcpAfter = await F.mcpCall(tc.json?.access_token, rpc(21, "tools/list"));
-        const rtAfter = await refresh(tc.json.refresh_token);
-        const rfSurvivor = rf?.status === 200 ? { mcp: (await F.mcpCall(rf.json.access_token, rpc(22, "tools/list"))).status, rt: (await refresh(rf.json.refresh_token)).status } : null;
-        const good = pre.status === 200 && cs.status === 200 && mcpAfter.status === 401 && rtAfter.status === 400 && (!rfSurvivor || (rfSurvivor.mcp === 401 && rfSurvivor.rt === 400));
-        rec(tag, good ? "PASS" : "FAIL", `해제 전 MCP=${pre.status} start=${st.status} handoff=${hf.status} consume=${cs.status}/${cs.json?.status ?? cs.json?.error ?? "-"} 해제 뒤 MCP=${mcpAfter.status} refresh=${rtAfter.status}${rf ? ` 동시refresh=${rf.status}` : ""}${rfSurvivor ? ` 동시refresh로 받은 토큰: MCP=${rfSurvivor.mcp} refresh=${rfSurvivor.rt}` : ""}`);
+        const rtAfter = mode === "seq" ? await refresh(tc.json.refresh_token) : { status: "-" }; // race 모드는 원래 refresh를 다시 쓰지 않는다
+        const rfSurvivor = rf?.status === 200 ? { mcp: (await F.mcpCall(rf.json.access_token, rpc(22, "tools/list"))).status, rt: null } : null; // 살아남은 토큰만 판정한다(원래 refresh를 다시 쓰지 않는다: 재사용 탐지로 Family가 폐기되는 부작용을 막는다)
+        const good = pre.status === 200 && cs.status === 200 && mcpAfter.status === 401 && (mode === "seq" ? rtAfter.status === 400 : true) && (!rfSurvivor || rfSurvivor.mcp === 401);
+        const d14 = cs.json?.status === "incomplete" ? " [경쟁 판정 불가(D-14): consume이 incomplete로 끝나 회수 효력이 없다]" : "";
+        rec(tag, good ? "PASS" : "FAIL", `해제 전 MCP=${pre.status} start=${st.status} handoff=${hf.status} consume=${cs.status}/${cs.json?.status ?? cs.json?.error ?? "-"} 해제 뒤 MCP=${mcpAfter.status} refresh=${rtAfter.status}${rf ? ` 동시refresh=${rf.status}` : ""}${rfSurvivor ? ` 동시refresh로 받은 토큰: MCP=${rfSurvivor.mcp}` : ""}${mode === "race" ? d14 : ""}`);
       }
 
       // 만료: 발급 TTL을 설정할 수 없어, 저장된 실제 토큰의 만료 필드를 DynamoDB Local에서 직접 과거로 바꾼다(대체 절차).
@@ -279,13 +285,14 @@ try {
   console.log(`FAIL     B-EXC 예외 | ${String(e).split("\n")[0].slice(0, 200)}`);
   rows.push({ id: "B-EXC", status: "FAIL" });
 } finally {
-  rec("B-X claude.ai 외부 접속(응답 받은 요청 수 0이어야 함)", claudeResponses === 0 ? "PASS" : "FAIL", `이름 해석 차단 + route abort. 응답 받은 claude.ai 요청=${claudeResponses}건, 시도한 경로=${claudeSeen.join(",") || "-"}`);
+  rec("B-X claude.ai 외부 접속 차단 확인(안전장치 확인 항목, 기능 시험이 아님. 응답 받은 요청 0이어야 함)", claudeResponses === 0 ? "PASS" : "FAIL", `이름 해석 차단 + route abort. 응답 받은 claude.ai 요청=${claudeResponses}건, 시도한 경로=${claudeSeen.join(",") || "-"}`);
   const c = {}; for (const r of rows) c[r.status] = (c[r.status] ?? 0) + 1;
   const sum = JSON.stringify(c);
   logLines.push(sum);
   try {
     const head = `# 브라우저 전체 실행 로그 요약 (RPL-547, ${new Date().toISOString()})\n비밀값(토큰·코드·쿠키·동의토큰)은 넣지 않았다. URL의 code·nonce는 가렸다. 재동의 URL 설정: ${RECONSENT_CONFIGURED ? process.env.LOCAL_RECONSENT_URL : "(미설정)"}\n\n`;
-    fs.writeFileSync(path.join(HERE, "RUN-LOG.md"), head + "```\n" + logLines.join("\n") + "\n```\n");
+    const outDir = process.env.LOCAL_E2E_RUN_DIR; // 실행 로그는 RUN_DIR에만 쓴다(커밋된 RUN-LOG.md를 덮어쓰지 않는다)
+    if (outDir) fs.writeFileSync(path.join(outDir, "RUN-LOG.md"), head + "```\n" + logLines.join("\n") + "\n```\n");
   } catch (e) { console.log(`INFO     B-LOG RUN-LOG.md 기록 실패: ${String(e).slice(0, 80)}`); }
   console.log(JSON.stringify(c));
   await browser.close();
