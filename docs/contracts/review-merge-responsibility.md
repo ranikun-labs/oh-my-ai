@@ -95,7 +95,7 @@
 | 단계 | 내용 | 병합 동작 변경 | Rollback |
 |---|---|---|---|
 | P0 | 이 문서 | 없음 | 문서 커밋 revert |
-| P1 | `source{kind,ref}` 선택 필드, `replay` 읽기 전용 재평가. 후보 판정은 "요청 적격성"(`checkReceipt` 의 `eligibilityEffort:"requested"`, 재평가 전용)이며 관측 증거로 표시하지 않는다. 관측 강도는 UNKNOWN 그대로 출력한다. Delta 기준 full 에도 같은 계약 | 없음(판정은 source 를 쓰지 않음, 병합 경로는 `eligibilityEffort` 를 넘기지 않음) | P1 커밋 revert. 기존 기록에 `source` 가 없으므로 데이터 영향 없음. `source` 를 넣어 기록한 영수증은 revert 후 형식 검사에서 무시된다(알 수 없는 키는 형식 오류가 아님) |
+| P1 | `source{kind,ref}` 선택 필드, `replay` 읽기 전용 재평가. 후보 판정은 "요청 적격성"(`checkReceipt` 의 `eligibilityEffort:"requested"`, 재평가 전용)이며 관측 증거로 표시하지 않는다. 관측 강도는 UNKNOWN 그대로 출력한다. Delta 기준 full 에도 같은 계약 | P1 당시: 없음(판정은 source 를 쓰지 않음, 병합 경로는 `eligibilityEffort` 를 넘기지 않음). 현재(P2 이후): 병합 경로는 `eligibilityEffort: "requested"` 를 넘긴다(§6-1). 이 P1 서술은 역사 기록이다 | P1 커밋 revert. 기존 기록에 `source` 가 없으므로 데이터 영향 없음. `source` 를 넣어 기록한 영수증은 revert 후 형식 검사에서 무시된다(알 수 없는 키는 형식 오류가 아님) |
 | P2 | RPL-544 A-1(`fix/RPL-544-effort-self-reported`) 재사용. self_reported/runtime_observed 구분, 관측 UNKNOWN 만으로의 차단 제거, 요청 적격성 유지. #490·#491 자료를 회귀 테스트에 재사용 | 있음(별도 독립 검수) | P2 PR revert 로 현행 판정 복귀. 과거 기록은 수정하지 않으므로 재평가 결과만 바뀐다 |
 | P3 | RPL-511·RPL-541 계약을 `source.kind` 기준으로 통합. 출처 문자열은 증거 아님. AUTO 는 명시 호출만 | 있음(별도 독립 검수) | P3 PR revert |
 | P4 | 실제 중복·미사용 코드만 제거 | 없어야 함 | P4 PR revert. 삭제 범위는 사전 제시 후 별도 승인 |
@@ -115,6 +115,15 @@ P4 삭제 후보(후보일 뿐, 확정 아님):
 - Codex 실행 결과가 SUCCEEDED 가 아니면(NOT_SUCCEEDED, PROCESS_TREE_UNCONFIRMED, THREAD_ID_MISSING, TURN_ID_MISSING, EFFECTIVE_MISSING, BINDING_MISSING, MODEL_MISMATCH, EFFORT_MISMATCH 등) 요청 적격성으로도 통과하지 않는다. 이 경우 기록의 `codex_runner_observation.ok` 가 참이 아니므로 차단한다.
 - 통합 브랜치(oh-my-ai master·dev) 대상 통과에는 RPL-511 ADVISORY 경고(`REQUESTED_INTEGRATION_WARNING`)를 붙인다. 통과 자체를 막지는 않는다.
 - 서버 미러(원격 `skipReviewerPolicy` 경로)는 P2 규칙을 받지 않고 기존 해석을 유지한다(D5 범위). 로컬 병합 가드보다 엄격하다.
+
+P2 현재 동작 요약(코드 기준):
+
+- 병합 경로(`verifyReviewReceipt`, `scripts/lib/review-receipt.mjs` 약 1656행)는 `eligibilityEffort: "requested"` 를 넘겨 요청 적격성을 판정한다. 기록 직후 사전 판정(`scripts/review-receipt.mjs` 약 239행)도 같은 기준을 쓴다.
+- 정책에 등록되지 않은 모델은 요청 적격 경로에서 차단한다(478ab93 에서 ADVISORY 완화 통과를 막았다). 비활성·금지 모델, 별칭, 정책에 없는 강도도 차단한다.
+- 관측 강도가 UNKNOWN 이라는 이유만으로는 차단하지 않는다. 요청 강도가 정책상 적격이면 `requested-eligible` 라벨로 통과하고, 관측 값은 UNKNOWN 으로 남긴다.
+- 원격 서버 판정(`skipReviewerPolicy`)은 기존 관측 기준을 그대로 쓴다.
+- 런타임에서 이 판정을 끄는 장치(kill switch)는 없다. 되돌릴 때는 P2 커밋을 revert 한다.
+- 이 문서는 설치본(로컬 설치된 하네스)에 이 동작이 실제로 반영됐는지 보증하지 않는다. 설치본 반영 여부는 별도로 확인한다.
 
 P2 에서 바뀐 기대값(테스트 수정, 근거 주석 포함, 약화 없음):
 
