@@ -21,7 +21,22 @@ run_isolated_check() {
   fi
 }
 
+# 진단 전용(RPL-538). 실패 직전의 REPO 작업 트리 상태와 임시 디렉터리 목록을 stderr에 남긴다.
+# 검사 결과, 종료 코드, 복제 입력은 바꾸지 않는다. 실패 경로에서만 실행된다.
+diagnose() {
+  {
+    echo "diagnostic: REPO=$REPO HEAD=$(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo unknown)"
+    echo "diagnostic: REPO status (untracked files listed, first 30):"
+    git -C "$REPO" status --porcelain --untracked-files=all 2>/dev/null | head -30
+    echo "diagnostic: REPO untracked non-ignored files with cksum (first 60):"
+    git -C "$REPO" ls-files --others --exclude-standard -z 2>/dev/null | xargs -0 -r cksum 2>/dev/null | head -60
+    echo "diagnostic: TEMP_ROOT entries (depth 2, first 40):"
+    find "$TEMP_ROOT" -maxdepth 2 2>/dev/null | head -40
+  } >&2 || true
+}
+
 fail() {
+  diagnose
   echo "fixture failure: $*" >&2
   exit 1
 }
@@ -33,7 +48,8 @@ require_file() {
 require_fixed() {
   local text="$1"
   local value="$2"
-  printf '%s\n' "$value" | grep -q -F -- "$text" || fail "missing text '$text'"
+  # 진단 전용: 실패 시 검사 대상 출력의 끝 30줄을 남긴다(RPL-538).
+  printf '%s\n' "$value" | grep -q -F -- "$text" || { printf '%s\n' "$value" | tail -n 30 | sed 's/^/diagnostic output: /' >&2; fail "missing text '$text'"; }
 }
 
 require_not_fixed() {
