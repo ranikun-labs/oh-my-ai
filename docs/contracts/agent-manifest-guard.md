@@ -8,7 +8,7 @@ A parent Writer's requested model, reasoning effort, or Fast mode must not silen
 
 - `scripts/lib/agent-manifest-guard.mjs`: pure `validateAgentManifest`, `preflightDispatch`, `verifyDispatchEvidence`.
 - `scripts/validate-agent-manifest.mjs`: JSON **shape-only** CLI. Exit 0 means a well-formed manifest, **not approved/supported/dispatched**.
-- `scripts/test-agent-manifest-fixtures.mjs`: 59 synthetic `FX-AGM-*` cases (RPL-482 research authority: 070 allowed, 071–087 denials). Positive callback stubs are **not real runtime attestations**.
+- `scripts/test-agent-manifest-fixtures.mjs`: 67 synthetic `FX-AGM-*` cases (RPL-482 research authority: 070 and 087 allowed, 071–095 denials). Positive callback stubs are **not real runtime attestations**.
 - `make test-agent-manifest-fixtures`: run just these fixtures. Existing `FX-CAP-*` checks cover **static** runtime declarations and are intentionally separate.
 - Optional model-policy gate: `preflightDispatch(manifest, capability, { modelPolicy, modelPolicyEnv, requireModelPolicy, runtimeModelCapabilities })`. Inactive by default. `modelPolicy` takes a policy object the trusted caller already loaded. `modelPolicyEnv` makes the guard read only the execution location via `loadExecutionPolicy` (drafts blocked as `POLICY_NOT_APPROVED`). No separate loader exists. The gate applies to writer, reviewer, and research manifests. Coordinator is blocked before this gate. A model-policy pass (including `roles.research`) never grants dispatch by itself; research also needs the RPL-482 authority conditions. Details in `docs/contracts/model-policy.md`.
 - `compareEffective({ requested, effective })`: MATCH / MISMATCH / UNKNOWN for model, effort, mode. UNKNOWN is reported as `UNVERIFIED_CONFIG`, never as a match.
@@ -41,7 +41,9 @@ A research manifest (RPL-482 Role Target/Authority contract) is allowed only whe
 - `permissions` is `read-only`, and `authorization.scope` is exactly `read-only`.
 - `authorization.evidence_ref` is the Owner-approved Jira key of the dispatch order (`RPL-<number>`). The field name stays `evidence_ref` (existing contract field), not `ref`.
 - `target` has `repo` (`owner/name`) and `read_paths` (non-empty list of relative paths, no absolute path, no `..` segment). No `branch` or `primary_jira` is needed, because a read-only agent does not write to a branch.
-- `agent_definition` names a `research-*` agent. Its `tools:` line in `.claude/agents/<name>.md` must be non-empty and only `Read`, `Grep`, `Glob`, `WebSearch`, `WebFetch`. A missing or unreadable file blocks.
+- `agent_definition` names a `research-*` agent. Its `.claude/agents/<name>.md` frontmatter is parsed strictly and fails closed: only the keys `name`, `description`, `model`, `effort`, `tools`, `disallowedTools`, `color` are allowed; each key appears once; `tools` is a single line whose list is non-empty and only `Read`, `Grep`, `Glob`, `WebSearch`, `WebFetch`. An indented continuation line, a duplicate key, an unknown key (for example `hooks`, `mcpServers`, `permissionMode`), a missing file, or malformed frontmatter blocks.
+- `target.repo`, `target.read_paths` entries, `agent_definition`, and `evidence_ref` must be strings. Arrays or other types are rejected, not coerced.
+- Check scope: the definition checked is the oh-my-ai canonical definition. Whether the runtime resolves a spawned agent to that same file is confirmed in Slice 4.
 - A model-policy source is supplied (`modelPolicy`, `modelPolicyEnv`, or `requireModelPolicy: true`). This is stricter than the three Owner conditions: research never gets a model permission without a policy check (fail-closed).
 
 Shape errors still come first: an empty or missing `authorization.scope` fails `validateAgentManifest` with `F4_PROMPT_INVALID`, before the research gate runs. Coordinator stays `CAPABILITY_BLOCKED` regardless of inputs.
@@ -67,7 +69,7 @@ Writer manifests require `target.repo`, `target.branch`, and `target.primary_jir
 
 ## Current evidence and remaining gate
 
-Run `make test-agent-manifest-fixtures` and `node --check` for the 3 script files. These tests use synthetic adapter capability objects and an intentionally fake positive verifier; **59/59 fixtures do not prove real Codex/ChatGPT setting control**.
+Run `make test-agent-manifest-fixtures` and `node --check` for the 3 script files. These tests use synthetic adapter capability objects and an intentionally fake positive verifier; **67/67 fixtures do not prove real Codex/ChatGPT setting control**.
 
 `preflightDispatch` returns `CAPABILITY_BLOCKED` for coordinator in every case. For research it returns READY only when the authority conditions above hold (RPL-482, Owner decision 2026-12-17). The model policy's `roles.research` still grants only a model/effort/mode selection. It never grants dispatch alone: research also needs the scope, ref, target, and definition checks. Coordinator's target/authority contract is still unapproved and remains blocked.
 

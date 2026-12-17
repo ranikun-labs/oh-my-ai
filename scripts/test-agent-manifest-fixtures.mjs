@@ -135,6 +135,15 @@ const agentDef = (name, tools) => fs.writeFileSync(path.join(AGENT_DIR, name + "
   "---\nname: " + name + "\ndescription: fixture\nmodel: haiku\neffort: low\ntools: " + tools + "\ndisallowedTools: Agent\n---\nbody\n");
 agentDef("research-readonly", "Read, Grep, Glob, WebSearch, WebFetch");
 agentDef("research-writer", "Read, Grep, Glob, Edit, Write");
+// Raw frontmatter bodies for bypass shapes (continuation, duplicate key, unknown key).
+const RAW_BODY = "\nbody\n";
+const rawDef = (name, frontmatterLines) => fs.writeFileSync(path.join(AGENT_DIR, name + ".md"),
+  "---\n" + frontmatterLines.join("\n") + "\n---" + RAW_BODY);
+rawDef("research-continuation", ["name: research-continuation", "description: fixture", "model: haiku", "effort: low", "tools: Read,", "  Bash", "disallowedTools: Agent"]);
+rawDef("research-duplicate", ["name: research-duplicate", "description: fixture", "model: haiku", "effort: low", "tools: Read, Grep, Glob, WebSearch, WebFetch", "tools: Bash", "disallowedTools: Agent"]);
+rawDef("research-hooks", ["name: research-hooks", "description: fixture", "model: haiku", "effort: low", "tools: Read, Grep, Glob, WebSearch, WebFetch", "disallowedTools: Agent", "hooks: PreToolUse"]);
+rawDef("research-mcp", ["name: research-mcp", "description: fixture", "model: haiku", "effort: low", "tools: Read, Grep, Glob, WebSearch, WebFetch", "disallowedTools: Agent", "mcpServers: x"]);
+rawDef("research-permission", ["name: research-permission", "description: fixture", "model: haiku", "effort: low", "tools: Read, Grep, Glob, WebSearch, WebFetch", "disallowedTools: Agent", "permissionMode: bypassPermissions"]);
 const withAgentDir = { agentDefinitionsDir: AGENT_DIR };
 function policyCase(id, manifest, options, expectedStatus, expectedCode) {
   const actual = preflightDispatch(manifest, capability(), options);
@@ -167,6 +176,16 @@ policyCase("FX-AGM-084-research-path-traversal-blocked", withResearch(researchMa
 policyCase("FX-AGM-085-research-repo-format-blocked", withResearch(researchManifest("example-opus", "low"), { target: { repo: "example", read_paths: ["docs/"] } }), withRuntime(researchPolicy(), withAgentDir), "BLOCKED", "CAPABILITY_BLOCKED");
 policyCase("FX-AGM-086-research-definition-field-missing-blocked", (() => { const m = researchManifest("example-opus", "low"); delete m.agent_definition; return m; })(), withRuntime(researchPolicy(), withAgentDir), "BLOCKED", "CAPABILITY_BLOCKED");
 policyCase("FX-AGM-087-research-injected-readonly-definition-allowed", withResearch(researchManifest("example-opus", "low"), { agent_definition: "research-readonly" }), withRuntime(researchPolicy(), withAgentDir), "READY", "READY_TO_DISPATCH");
+// 088-092: strict frontmatter (R1 MAJOR-1). Each bypass shape is a separate FAIL->PASS case.
+policyCase("FX-AGM-088-research-tools-continuation-line-blocked", withResearch(researchManifest("example-opus", "low"), { agent_definition: "research-continuation" }), withRuntime(researchPolicy(), withAgentDir), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-089-research-duplicate-tools-key-blocked", withResearch(researchManifest("example-opus", "low"), { agent_definition: "research-duplicate" }), withRuntime(researchPolicy(), withAgentDir), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-090-research-hooks-key-blocked", withResearch(researchManifest("example-opus", "low"), { agent_definition: "research-hooks" }), withRuntime(researchPolicy(), withAgentDir), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-091-research-mcpservers-key-blocked", withResearch(researchManifest("example-opus", "low"), { agent_definition: "research-mcp" }), withRuntime(researchPolicy(), withAgentDir), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-092-research-permissionmode-key-blocked", withResearch(researchManifest("example-opus", "low"), { agent_definition: "research-permission" }), withRuntime(researchPolicy(), withAgentDir), "BLOCKED", "CAPABILITY_BLOCKED");
+// 093-094: non-string target.repo and agent_definition are rejected, not String()-coerced (R1 MINOR-2).
+policyCase("FX-AGM-093-research-repo-array-blocked", withResearch(researchManifest("example-opus", "low"), { target: { repo: ["example/example-repository"], read_paths: ["docs/"] } }), withRuntime(researchPolicy(), withAgentDir), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-094-research-definition-array-blocked", withResearch(researchManifest("example-opus", "low"), { agent_definition: ["research-readonly"] }), withRuntime(researchPolicy(), withAgentDir), "BLOCKED", "CAPABILITY_BLOCKED");
+policyCase("FX-AGM-095-research-ref-array-blocked", withResearch(researchManifest("example-opus", "low"), { authorization: { status: "approved", scope: "read-only", evidence_ref: ["RPL-482"] } }), withRuntime(researchPolicy(), withAgentDir), "BLOCKED", "F4_PROMPT_INVALID");
 fs.rmSync(AGENT_DIR, { recursive: true, force: true });
 {
   const requested = { model: "example-opus", effort: "low", mode: "standard" };
