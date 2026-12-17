@@ -394,3 +394,11 @@ INFO 3건: B-N5b-1i(계약 판단 대기), B-N5b-1ii(RC-2(c) 해당 판단, 검�
 
 이전 실행의 영향: 1~5차의 다른 항목은 사용자 A의 흐름이거나 새 사용자 쿠키 영향이 판정에 영향이 없는 것들이다. 다만 4차까지의 B-F3a(동시 refresh), B-F4(만료), B-F5/F5b/F7(코드 재사용, resource 불일치)는 새 사용자 흐름이므로 이번 수정 뒤 실행에서 모두 PASS를 다시 확인했다.
 `dump-state.mjs`(진단용 읽기 전용)와 `DIAG_DUMP` 훅을 추가했다.
+
+### 5차 진단 후속 (하네스 Delta 검수 MINOR 반영, 정적 수정, 아직 실행하지 않음)
+
+- B-ACCT-SWITCH 추가(기존 흐름 끝, 다른 항목에 영향 없음): X 연결 -> Dev AI 로그아웃 -> Y 가입·인증(쿠키 유지) -> 쿠키를 지우지 않고 /authorize. 기록: 코드가 실제로 어느 계정에 발급되는지(토큰 항목 accountId와 두 계정 JWT sub 비교), 로그인 재요구 여부, 동의 화면에 계정 식별자가 보이는지. 판정: Y로 발급되거나 로그인을 다시 요구하면 PASS, X로 발급되면 FAIL(계정 혼동, OAuth 검수자의 계약 판단이 오면 라벨 확정), 그 밖은 INFO. 사용자 사이 쿠키를 비우는 수정은 사용자 분리를 바로잡은 것이고, 공용 기기에서 계정을 바꾸는 시나리오는 제품 위험으로 별도 항목에 그대로 남긴다.
+- B-OWNER 추가: 새 사용자 흐름(B, C, D, E)에서 발급된 토큰 항목의 accountId가 그 사용자의 Dev AI JWT sub와 같은지 단언한다.
+- dump-state의 disconnectId, family, clientId도 앞 6자만 출력한다.
+- 근거: 진단 차수의 최종 실행(run13)은 `down.sh` 뒤 `up.sh`로 새로 기동한 환경에서 했다. 다음 최종 실행도 down -> up으로 새로 기동한 환경에서 하고 그 사실을 여기에 기록한다.
+- 진단 중에 제품 함수를 직접 호출했다: 5차 진단에서 `createBacklinkEnumerator`, `createFamilyRevoke`, `createConsentStore().disconnect`를 하네스 밖의 진단 스크립트로 같은 DynamoDB Local 테이블에 직접 호출했다(레코드를 심지 않았고, 조회와 제품이 쓰는 폐기·마커 쓰기만 발생). 결과를 근거로 쓴 것은 열거 완료 여부뿐이며, 연결 해제 PASS 판정은 이 직접 호출이 아니라 실제 HTTP 흐름(consume `completed`)에 근거한다.

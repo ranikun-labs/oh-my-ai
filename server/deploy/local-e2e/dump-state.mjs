@@ -20,7 +20,7 @@ export async function dumpState(label, accessJwt) {
   const grantIds = new Set(consent.flatMap((c) => c.grantIds?.SS ?? []));
   const grants = items.filter((i) => (v(i.model) === "Grant" || /^Grant[#:]/.test(v(i.pk))));
   const mineGrants = grants.filter((g) => v(g.accountId) === sub);
-  const f = (i, keys) => Object.fromEntries(keys.map((k) => [k, k === "pk" || k === "grantId" ? short(v(i[k])) : v(i[k])]).filter(([, x]) => x !== undefined));
+  const f = (i, keys) => Object.fromEntries(keys.map((k) => [k, ["pk", "grantId", "disconnectId", "family", "clientId"].includes(k) ? short(v(i[k])) : v(i[k])]).filter(([, x]) => x !== undefined));
   console.log(`DUMP[${label}] sub=${short(sub)} 항목수(accountId 일치)=${JSON.stringify(byModel)} 계정상태=${status ? JSON.stringify(f(status, ["accountStatus", "devAiAccess", "version", "mcpRevokedAfter", "updatedAt"])) : "없음"}`);
   for (const c of consent) console.log(`DUMP[${label}] Consent ${JSON.stringify(f(c, ["consentedAt", "disconnectedAt", "disconnectId", "backlinkTracked", "scope", "ttl"]))} grantIds=${c.grantIds?.SS?.length ?? 0}`);
   const listed = [...grantIds].map((id) => grants.find((g) => v(g.grantId) === id || v(g.pk).endsWith(id)));

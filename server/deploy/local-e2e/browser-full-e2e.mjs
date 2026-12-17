@@ -66,7 +66,9 @@ const post0 = (p, body) => page.evaluate(async ({ url, body }) => {
 }, { url: `${API}/api/v1/auth/dev-ai${p}`, body });
 
 /** 브라우저로 /authorize를 시작해 FE 화면(로그인, 동의)을 필요한 만큼 조작하고, claude.ai 도착 요청의 쿼리를 돌려준다. */
-async function authorizeInBrowser(user, { scope = "mcp:read", state = "s", pk = F.pkce(), resource = F.RESOURCE, reconsent = true } = {}) {
+let consentMentions = [];
+async function authorizeInBrowser(user, { scope = "mcp:read", state = "s", pk = F.pkce(), resource = F.RESOURCE, reconsent = true, peekIds = [] } = {}) {
+  consentMentions = [];
   await page.goto("about:blank").catch(() => {}); await page.waitForTimeout(1500); await page.goto("about:blank").catch(() => {}); 
   captured = null; trace = []; reqLog = [];
   const q = new URLSearchParams({ client_id: F.CLIENT_ID, response_type: "code", redirect_uri: F.REDIRECT_URI, scope, resource, code_challenge: pk.challenge, code_challenge_method: "S256", state });
@@ -80,19 +82,19 @@ async function authorizeInBrowser(user, { scope = "mcp:read", state = "s", pk = 
       await page.locator('input[type="password"]').first().fill(user.password);
       await page.getByRole("button", { name: "로그인", exact: true }).click();
     } else if (u.pathname.startsWith("/oauth/consent") && !steps.includes("consent")) {
-      steps.push("consent");
+      steps.push("consent"); { const txt = await page.locator("body").innerText().catch(() => ""); consentMentions = peekIds.filter((id) => txt.includes(id)); }
       await page.getByRole("button", { name: /허용|동의|연결/ }).first().click();
     } else await page.waitForTimeout(700);
     if (i === 13 && !captured) steps.push(`stuck@${u.host}${u.pathname}`);
   }
-  const fu = new URL(page.url()); let res = { steps, trace: [...trace], pk, finalUrl: `${fu.host}${fu.pathname}`, reqs: [...reqLog], terminal: captured ? safeUrl(captured) : null, reconsentRedirect: !!(captured && RECONSENT_CONFIGURED && captured.startsWith(process.env.LOCAL_RECONSENT_URL)) };
+  const fu = new URL(page.url()); let res = { steps, consentMentions: [...consentMentions], trace: [...trace], pk, finalUrl: `${fu.host}${fu.pathname}`, reqs: [...reqLog], terminal: captured ? safeUrl(captured) : null, reconsentRedirect: !!(captured && RECONSENT_CONFIGURED && captured.startsWith(process.env.LOCAL_RECONSENT_URL)) };
   if (captured && !res.reconsentRedirect) { const c = new URL(captured); res = { ...res, code: c.searchParams.get("code"), error: c.searchParams.get("error"), errorDescription: c.searchParams.get("error_description"), stateBack: c.searchParams.get("state") }; }
   return res;
 }
 
 const newUser = () => { const s = randomBytes(4).toString("hex"); return { loginId: `bf-${s}`, email: `bf-${s}@example.test`, password: `Pw-${randomBytes(9).toString("base64url")}!` }; };
-async function registerVerified(u) {
-  await context.clearCookies(); // 새 사용자마다 쿠키를 비운다. 이전 사용자의 OAuth·Identity 세션이 남으면 코드가 이전 계정으로 발급된다(진단으로 확인된 하네스 결함).
+async function registerVerified(u, { keepCookies = false } = {}) {
+  if (!keepCookies) await context.clearCookies(); // 새 사용자마다 쿠키를 비운다. 이전 사용자의 OAuth·Identity 세션이 남으면 코드가 이전 계정으로 발급된다(진단으로 확인된 하네스 결함).
   await gotoApp();
   const s = await post("/signup", u);
   await post("/email-verification/request", { loginId: u.loginId });
@@ -113,6 +115,17 @@ async function scanTokens() {
   return r.Items.filter((i) => /AccessToken/.test(i.model?.S ?? i.pk.S));
 }
 const blocked = (ids, why) => ids.forEach((id) => rec(id, "BLOCKED", why));
+const jwtSub = (jwt) => JSON.parse(Buffer.from(jwt.split(".")[1], "base64url").toString()).sub;
+const newTokenOwners = async (before) => (await scanTokens()).filter((i) => !before.has(i.pk.S)).map((i) => i.accountId?.S);
+/** 새 사용자 흐름에서 발급된 토큰의 계정이 그 사용자의 Dev AI JWT sub와 같은지 단언한다(계정 혼동 방지). fn은 /token 교환 등 토큰을 만드는 동작이다. */
+async function withOwnerCheck(label, user, fn) {
+  const before = new Set((await scanTokens()).map((i) => i.pk.S));
+  const res = await fn();
+  const sub = jwtSub((await F.login(user)).access);
+  const owners = await newTokenOwners(before);
+  rec(`B-OWNER ${label} 발급 토큰의 계정이 로그인 사용자의 sub와 같음`, owners.length > 0 && owners.every((o) => o === sub) ? "PASS" : "FAIL", `새 토큰 항목=${owners.length} 일치=${owners.filter((o) => o === sub).length}`);
+  return res;
+}
 
 try {
   // ---- 가입, 중복, 인증 ----
@@ -218,7 +231,7 @@ try {
     const bc = await obtainCode(B);
     if (!bc.code) blocked(["B-F3 회수 경쟁", "B-F4 만료 토큰 거부"], "코드 발급 불가");
     else {
-      const tb = await exch(bc.code, bc.pk);
+      const tb = await withOwnerCheck("B", B, () => exch(bc.code, bc.pk));
       const rt0 = tb.json?.refresh_token;
       const [a, b] = await Promise.all([refresh(rt0), refresh(rt0)]);
       const wins = [a, b].filter((x) => x.status === 200).length;
@@ -232,7 +245,7 @@ try {
         const C = newUser(); await registerVerified(C);
         const cc = await obtainCode(C);
         if (!cc.code) { rec(tag, "BLOCKED", "코드 발급 불가"); continue; }
-        const tc = await exch(cc.code, cc.pk);
+        const tc = await withOwnerCheck(`C(${mode})`, C, () => exch(cc.code, cc.pk));
         const pre = await F.mcpCall(tc.json?.access_token, rpc(20, "tools/list"));
         const { access } = await F.login(C);
         const jar = new F.Jar();
@@ -263,7 +276,7 @@ try {
       const known = new Set((await scanTokens()).map((i) => i.pk.S));
       const dc = await obtainCode(D);
       if (dc.code) {
-        const td = await exch(dc.code, dc.pk);
+        const td = await withOwnerCheck("D", D, () => exch(dc.code, dc.pk));
         const pre = await F.mcpCall(td.json?.access_token, rpc(8, "tools/list"));
         const added = (await scanTokens()).filter((i) => !known.has(i.pk.S));
         let n = 0;
@@ -277,13 +290,45 @@ try {
     if (ec.code) {
       const ec2 = await obtainCode(E);
       const bad = ec2.code ? await exch(ec2.code, ec2.pk, { resource: "https://mcp.devai.ranikunlabs.com/other" }) : { status: 0, json: {} };
-      const okTok = await exch(ec.code, ec.pk);
+      const okTok = await withOwnerCheck("E", E, () => exch(ec.code, ec.pk));
       const pre5 = await F.mcpCall(okTok.json?.access_token, rpc(10, "tools/list"));
       const reuseCode = await exch(ec.code, ec.pk);
       const post5 = await F.mcpCall(okTok.json?.access_token, rpc(11, "tools/list"));
       rec("B-F5 인증 코드 재사용 거부", reuseCode.status === 400 ? "PASS" : "FAIL", `status=${reuseCode.status} err=${reuseCode.json?.error ?? "-"}`);
       rec("B-F5b 코드 재사용 탐지 뒤 먼저 발급된 토큰 회수(관측)", post5.status === 401 && pre5.status === 200 ? "PASS" : "INFO", `재사용 전=${pre5.status} 후=${post5.status}`);
       rec("B-F7 resource 불일치 /token 거부", bad.status >= 400 && bad.status < 500 ? "PASS" : "FAIL", `status=${bad.status} err=${bad.json?.error ?? "-"}`);
+    }
+  }
+
+  // ---- B-ACCT-SWITCH: 같은 브라우저에서 계정을 바꾼 뒤 연결(공용 기기). 기존 흐름 끝에 두어 다른 항목에 영향을 주지 않는다. ----
+  // 순서: X 연결 -> Dev AI 로그아웃 -> Y 가입·인증(쿠키 유지) -> 쿠키를 지우지 않고 /authorize.
+  // 판정: Y로 발급되거나 다시 로그인을 요구하면 PASS. X로 발급되면 FAIL(계정 혼동, OAuth 검수자의 계약 판단이 오면 라벨 확정).
+  {
+    const X = newUser(); await registerVerified(X);
+    const xc = await obtainCode(X);
+    if (!xc.code) rec("B-ACCT-SWITCH 사전 단계(X 연결)", "BLOCKED", "X의 코드 발급 불가");
+    else {
+      const lo = await post("/session/logout", {});
+      const Y = newUser();
+      await registerVerified(Y, { keepCookies: true });
+      const known = new Set((await scanTokens()).map((i) => i.pk.S));
+      const peekIds = [X.loginId, Y.loginId];
+      let sw = await authorizeInBrowser(Y, { state: "sw1", peekIds });
+      if (!sw.code) { const sw2 = await authorizeInBrowser(Y, { state: "sw2", reconsent: false, peekIds }); sw = { ...sw2, steps: [...new Set([...sw.steps, ...sw2.steps])], consentMentions: [...new Set([...sw.consentMentions, ...sw2.consentMentions])] }; }
+      const loginRequired = sw.steps.includes("login");
+      const mention = (id) => sw.consentMentions.includes(id);
+      let owner = "코드 없음";
+      if (sw.code) {
+        const tk = await exch(sw.code, sw.pk);
+        const subX = jwtSub((await F.login(X)).access), subY = jwtSub((await F.login(Y)).access);
+        const owners = (await newTokenOwners(known));
+        owner = owners.length === 0 ? "토큰 항목 없음" : owners.every((o) => o === subY) ? "Y(새 로그인 계정)" : owners.every((o) => o === subX) ? "X(이전 계정)" : "혼합";
+        void tk;
+      }
+      const note = `로그아웃=${lo.status} 로그인 요구=${loginRequired} steps=${sw.steps.join(",") || "-"} 코드 발급 대상=${owner} 동의 화면에 표시된 계정: X=${mention(X.loginId)} Y=${mention(Y.loginId)}(동의 화면을 거치지 않았으면 둘 다 false)`;
+      if (owner.startsWith("X")) rec("B-ACCT-SWITCH 계정 전환 뒤 연결: 이전 계정으로 코드 발급(계정 혼동, 계약 판단 대기)", "FAIL", note);
+      else if (owner.startsWith("Y") || loginRequired) rec("B-ACCT-SWITCH 계정 전환 뒤 연결: 새 계정으로 발급되거나 로그인을 다시 요구", "PASS", note);
+      else rec("B-ACCT-SWITCH 계정 전환 뒤 연결(관측)", "INFO", note);
     }
   }
 } catch (e) {
