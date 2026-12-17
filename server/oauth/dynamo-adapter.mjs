@@ -60,6 +60,16 @@ export const KIND_BY_MODEL = Object.freeze({
   RefreshToken: "mcp-refresh",
   AuthorizationCode: "mcp-code",
 });
+/** 평범한 객체·배열 안의 undefined 속성을 제거한다(배열 원소는 그대로 둔다). 다른 값(Date 등)은 건드리지 않는다. */
+function dropUndefined(v) {
+  if (Array.isArray(v)) return v.map((x) => (x && typeof x === "object" ? dropUndefined(x) : x));
+  if (v !== null && typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype) {
+    const out = {};
+    for (const [k, x] of Object.entries(v)) if (x !== undefined) out[k] = x !== null && typeof x === "object" ? dropUndefined(x) : x;
+    return out;
+  }
+  return v;
+}
 const TOP_LEVEL_FIELDS = ["accountId", "clientId", "grantId", "resource", "scope"];
 const rotationScope = new AsyncLocalStorage();
 // Grant 발급 요청이 검증한 동의의 결합값({consentRef, consentedAt}). consent-flow가 grant.save()를 이 범위 안에서 부른다.
@@ -297,7 +307,9 @@ class DynamoAdapter {
   }
 
   buildItem(id, payload, expiresIn, issuedAt) {
-    const stored = { ...payload };
+    // oidc-provider는 payload에 값이 undefined인 속성(예: AccessToken의 extra)을 둘 수 있다. 실제 DynamoDB 문서 클라이언트는
+    // removeUndefinedValues가 없으면 marshall에서 던진다(로컬 E2E에서 /token 500으로 재현). 저장 전에 undefined 속성을 깊이 제거한다.
+    const stored = dropUndefined({ ...payload });
     if (this.hashed && stored.jti === id) stored.jti = sha256Hex(id);
     const item = { pk: pkFor(this.model, id), model: this.model, payload: stored, issuedAt };
     if (KIND_BY_MODEL[this.model]) item.kind = KIND_BY_MODEL[this.model];
