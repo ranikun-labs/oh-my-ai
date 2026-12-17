@@ -18,8 +18,10 @@
 // 종료 코드: verify 통과 0, 거부 1, 사용법 오류 2.
 // 저장 위치: ${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/review-receipts/ (OH_MY_AI_STATE_ROOT 로 덮어쓸 수 있다).
 import fs from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadActiveBranchPolicy, loadBranchPolicy, harnessSnapshot, loadReviewPolicyTrusted, externalEligibilityForPr, RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN, recordModelFields } from "./lib/review-receipt.mjs";
+import { loadActiveBranchPolicy, loadBranchPolicy, harnessSnapshot, loadReviewPolicyTrusted, externalEligibilityForPr, RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN, recordModelFields, SOURCE_KINDS } from "./lib/review-receipt.mjs";
+import { replayReceipts, loadReplayEntries, formatReplay } from "./lib/review-receipt-replay.mjs";
 import { EFFORT_LEVELS } from "./lib/model-policy.mjs";
 import { prBaseRef, prBaseSha, prHarnessDevSha } from "./lib/review-receipt-merge-guard.mjs";
 import { receiptEffortFromRunnerResult } from "./lib/cross-runtime-codex-observe.mjs";
@@ -30,7 +32,9 @@ const USAGE = `사용법:
   node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard> --reviewer-provider external --external-reviewer <label> --owner-confirmation <text> --recorded-by <id> --verdict-text-file <path> --round <n> --blocker <n> --major <n> --minor <n> --writer-id <id>   (RPL-511 외부 검수)
   node scripts/review-receipt.mjs summary <record 와 같은 외부 검수 옵션, --owner-confirmation 제외> --summary-base <PR base 브랜치> --summary-note <NOTE 개수>   (구조화 요약과 해시만 출력)
   node scripts/review-receipt.mjs verify --repo <o/r> --pr <n> --sha <40hex>
-  node scripts/review-receipt.mjs eligibility --repo <o/r> --pr <n> --sha <40hex> --grade <g> --base <PR base 브랜치> [--review-kind delta]   (쓰기 없음)`;
+  node scripts/review-receipt.mjs eligibility --repo <o/r> --pr <n> --sha <40hex> --grade <g> --base <PR base 브랜치> [--review-kind delta]   (쓰기 없음)
+  node scripts/review-receipt.mjs replay [--dir <영수증 디렉터리>]   (RPL-544 P1: 저장 기록 재평가 분류만 출력, 쓰기·GitHub 호출 없음, 병합 판정 아님)
+  record·summary 선택: [--source-kind <internal_agent|external_relay|ci_api|unspecified>] [--source-ref <참조>]   (출처 기록용 메타데이터, 증거 아님)`;
 
 const VALUE_FLAGS = {
   "--repo": "repo", "--pr": "pr", "--sha": "sha", "--verdict": "verdict", "--grade": "grade",
@@ -42,6 +46,7 @@ const VALUE_FLAGS = {
   "--external-reviewer": "external_reviewer", "--owner-confirmation": "owner_confirmation",
   "--recorded-by": "recorded_by", "--verdict-text-file": "verdict_text_file",
   "--summary-base": "summary_base", "--summary-note": "summary_note", "--base": "base",
+  "--source-kind": "source_kind", "--source-ref": "source_ref",
 };
 
 export function parseCliArgs(argv) {
@@ -58,6 +63,9 @@ export function parseCliArgs(argv) {
   if (!/^[1-9][0-9]*$/.test(raw.pr ?? "")) throw new Error("--pr <번호> 는 양의 정수여야 합니다");
   if (!SHA_RE.test(raw.sha ?? "")) throw new Error("--sha 는 40자리 소문자 hex 전체 SHA여야 합니다");
   const base = { cmd, repo: raw.repo, pr: Number(raw.pr), sha: raw.sha };
+  if ((cmd === "verify" || cmd === "eligibility") && (raw.source_kind !== undefined || raw.source_ref !== undefined)) {
+    throw new Error("--source-kind·--source-ref 는 record·summary 에서만 쓸 수 있습니다");
+  }
   if (cmd !== "eligibility" && raw.base !== undefined) throw new Error("--base 는 eligibility 에서만 쓸 수 있습니다");
   if (cmd === "eligibility") {
     if (!GRADE_ORDER.includes(raw.grade)) throw new Error(`--grade 는 ${GRADE_ORDER.join("|")} 중 하나여야 합니다`);
@@ -70,6 +78,14 @@ export function parseCliArgs(argv) {
     return { ...base, grade: raw.grade, base_branch: raw.base, review_kind: kind };
   }
   if (cmd === "verify") return base;
+  // RPL-544 P1: 검수 출처는 선택 기록이다. 증거가 아니며 판정에 쓰지 않는다. --source-ref 만 주면 kind 는 unspecified.
+  let sourceField;
+  if (raw.source_kind !== undefined || raw.source_ref !== undefined) {
+    const kind = raw.source_kind ?? "unspecified";
+    if (!SOURCE_KINDS.includes(kind)) throw new Error(`--source-kind 는 ${SOURCE_KINDS.join("|")} 중 하나여야 합니다`);
+    if (raw.source_ref !== undefined && raw.source_ref.trim() === "") throw new Error("--source-ref 는 비어 있으면 안 됩니다");
+    sourceField = { kind, ref: raw.source_ref ?? null };
+  }
   if (raw.reviewer_provider !== undefined && !RECEIPT_PROVIDERS.includes(raw.reviewer_provider)) {
     throw new Error(`--reviewer-provider 는 ${RECEIPT_PROVIDERS.join("|")} 중 하나여야 합니다`);
   }
@@ -166,6 +182,7 @@ export function parseCliArgs(argv) {
     writer_id: raw.writer_id ?? null,
     ...(runnerBinding ? { codex_runner_binding: runnerBinding } : {}),
     ...(runnerObservation ? { codex_runner_observation: runnerObservation } : {}),
+    ...(sourceField ? { source: sourceField } : {}),
   };
   if (isExternal) {
     // 구조화 요약과 그 해시를 만든다. Owner 확인은 이 해시를 가리켜야 한다(summary 명령으로 먼저 보여 주고 확인받는다).
@@ -209,6 +226,7 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
     ...(opts.reviewer_provider === "external"
       ? { external_reviewer: opts.external_reviewer, owner_confirmation: opts.owner_confirmation, recorded_by: opts.recorded_by, verdict_text: opts.verdict_text, verdict_text_sha256: opts.verdict_text_sha256, structured_summary: opts.structured_summary, structured_summary_sha256: opts.structured_summary_sha256 }
       : {}),
+    ...(opts.source ? { source: opts.source } : {}),
     recorded_at: now().toISOString(),
   };
   const file = writeReviewReceipt(receipt, { root: receiptRoot(env) });
@@ -277,7 +295,35 @@ export function runVerify(opts, { env = process.env, policyPath = DEFAULT_POLICY
   return verifyReviewReceipt({ repo: opts.repo, pr: opts.pr, sha: opts.sha, env, cwd, policyPath, base: pi.base, baseSha: pi.baseSha, harnessDevSha: pi.harnessDevSha });
 }
 
+// RPL-544 P1: 저장된 검수 기록을 현행 판정과 P2 후보 규칙으로 다시 평가해 분류만 출력한다(읽기 전용).
+// 파일 쓰기·GitHub 호출 없음. 병합 경로(verify·병합 가드·pr-finish)와 연결하지 않는다.
+export function runReplay(argv, { env = process.env } = {}) {
+  let dir = null;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--dir" && i + 1 < argv.length) dir = argv[++i];
+    else throw new Error(`replay 는 --dir <영수증 디렉터리> 만 받습니다: ${argv[i]}`);
+  }
+  const target = dir ?? path.join(receiptRoot(env), "ranikun-labs", "oh-my-ai");
+  const entries = loadReplayEntries(target);
+  const result = replayReceipts({
+    entries,
+    policy: loadReviewPolicy(DEFAULT_POLICY_PATH),
+    privatePolicy: loadPrivateReviewGrades(env),
+    branchPolicy: loadBranchPolicy(DEFAULT_POLICY_PATH, { trust: "file" }),
+  });
+  return formatReplay(result, target);
+}
+
 async function main() {
+  if (process.argv[2] === "replay") {
+    try {
+      console.log(runReplay(process.argv.slice(3)));
+      process.exit(0);
+    } catch (e) {
+      console.error(`replay 실패: ${e.message}`);
+      process.exit(2);
+    }
+  }
   let opts;
   try {
     opts = parseCliArgs(process.argv.slice(2));
