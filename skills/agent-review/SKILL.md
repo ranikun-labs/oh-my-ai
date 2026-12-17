@@ -36,6 +36,7 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
 8a. 검수자 본인 기록과 Main 확인(RPL-401, Owner 2026-12-10 "한정 허용"): 검수 기록은 독립 검수 AI(`independent-reviewer`)가 판정 직후 고정 HEAD에 대해 `record`를 1회만 실행해 직접 쓴다. Main은 기록을 대신 만들지 않는다. 검수자의 쓰기 허용과 금지 목록은 `.claude/agents/independent-reviewer.md`의 "판정 기록" 절이 정본이다. 거부되면 검수자는 원문을 보고하고 멈춘다. Main은 우회하지 않는다.
    - Main은 병합 전에 `node scripts/review-receipt.mjs verify --repo <o/r> --pr <n> --sha <HEAD 전체 SHA>`를 읽기로만 실행하고 아래 항목을 확인한다. 쓰기 명령을 붙이지 않는다.
      - 검수 주체: 기록의 reviewer id가 Main이 준 검수자 id이고, writer id와 다르다.
+     - 검수자 id(nonce): 영수증 reviewer_id가 요청 때 준 nonce와 같은지 확인한다. 같은 nonce를 재사용하지 않았는지도 확인한다.
      - HEAD: 기록의 SHA가 병합 대상 HEAD 전체 SHA와 같다. 이전 HEAD 기록이면 거부된다.
      - 등급: 기록 등급이 PR의 최대 등급과 같고, `config/review-policy.json`(또는 비공개 정책)의 등급 기준을 충족한다.
      - 모델: 기록 모델이 등급의 허용 목록에 있다. 서버는 모델 정책을 검증하지 않으므로 이 확인은 로컬 Main의 몫이다.
@@ -65,6 +66,13 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
    - 기본값 `INTERNAL`이므로 이중 검수(내부+외부)를 강제하지 않는다. 8b와 같은 기본값이다(외부는 선택).
    - 검수 전 확인: `node scripts/review-receipt.mjs eligibility --repo <o/r> --pr <n> --sha <HEAD> --grade <g> --base <PR base> [--review-kind delta]`는 쓰기 없이 외부 인정 가능 여부와 사유를 출력한다. 판정은 verify와 같은 함수를 쓴다.
    - 현재 모드 표시: `scripts/lib/review-mode.mjs`의 `reviewModeStatusLine(env, { repoRoot })`. 읽는 순서는 환경 변수 → `profiles/local/<HARNESS_PROFILE>/PROFILE.md`의 `HARNESS_REVIEW_MODE=` 한 줄 → 기본 `INTERNAL`이다.
+
+## 검수 요청 id 공급 (RPL-366)
+- Writer id: Main이 이미 아는 실제 실행 식별자를 쓴다. harness-writer 서브에이전트는 Agent 도구가 돌려준 agentId, Codex는 runner threadId, Main이 직접 작성한 경우는 세션 id다. 값을 지어내거나 바꿔 적지 않는다.
+- Reviewer id: Main이 요청 직전에 요청별 고유 nonce를 만들어 쓴다. 형식: `rv-<pr>-<head12>-r<round>-<무작위>`. 같은 nonce를 두 요청에 쓰지 않는다.
+- 요청을 보낸 뒤 Main은 실제 검수자 agentId와 그 nonce의 짝을 보고에 남긴다.
+- nonce는 신원 증명이 아니다. nonce와 실제 실행 식별자의 결합(binding) 검증은 후속 구현 대상이다.
+- 두 id 중 하나라도 없으면 디스패치하지 않는다(템플릿 필수 항목).
 
 ## 검수 프롬프트 필수 요소
 템플릿에 이미 들어 있으며, 빠뜨리면 디스패치하지 않는다.
