@@ -116,16 +116,31 @@ const OWNER_JIRA_KEY = /^RPL-[1-9][0-9]*$/;
 const REPO_SLUG = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const DEFAULT_AGENT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../.claude/agents");
 
-// Reads the `tools:` allowlist from .claude/agents/<name>.md frontmatter. Returns null when unreadable.
+// Frontmatter keys an agent definition may use. Any other key (hooks, mcpServers, permissionMode, ...) fails closed.
+const DEFINITION_KEYS = new Set(["name", "description", "model", "effort", "tools", "disallowedTools", "color"]);
+
+// Strict parse of .claude/agents/<name>.md frontmatter. Returns the single-line `tools` list, or null
+// when the file is unreadable, malformed, has a continuation line, a duplicate or unknown key, or no tools key.
 function readAgentDefinitionTools(name, agentDir) {
   let source;
   try { source = fs.readFileSync(path.join(agentDir, name + ".md"), "utf8"); }
   catch { return null; }
-  const frontmatter = source.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  const frontmatter = source.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
   if (!frontmatter) return null;
-  const line = frontmatter[1].split(/\r?\n/).find(entry => entry.startsWith("tools:"));
-  if (line === undefined) return null;
-  return line.slice("tools:".length).split(",").map(tool => tool.trim()).filter(Boolean);
+  const seen = new Set();
+  let tools = null;
+  for (const entry of frontmatter[1].split(/\r?\n/)) {
+    if (entry.trim() === "") continue;
+    if (/^\s/.test(entry)) return null; // indented continuation (multi-line value or nested block)
+    const parsed = entry.match(/^([A-Za-z][A-Za-z0-9_-]*):(.*)$/);
+    if (!parsed) return null;
+    const key = parsed[1];
+    if (!DEFINITION_KEYS.has(key) || seen.has(key)) return null;
+    seen.add(key);
+    if (key === "tools") tools = parsed[2].trim();
+  }
+  if (tools === null) return null;
+  return tools.split(",").map(tool => tool.trim());
 }
 
 // Returns the list of unmet research conditions (empty = allowed by the authority contract).
@@ -133,17 +148,17 @@ function researchAuthorityReasons(manifest, options) {
   const reasons = [];
   if (manifest.permissions !== "read-only") reasons.push("research requires read-only permission");
   if (manifest.authorization.scope !== "read-only") reasons.push("research authorization.scope must be read-only");
-  if (!OWNER_JIRA_KEY.test(String(manifest.authorization.evidence_ref))) {
+  if (!present(manifest.authorization.evidence_ref) || !OWNER_JIRA_KEY.test(manifest.authorization.evidence_ref)) {
     reasons.push("research authorization.evidence_ref must be an Owner-approved Jira key (RPL-<number>)");
   }
   const target = manifest.target;
   const paths = record(target) ? target.read_paths : undefined;
-  if (!record(target) || !REPO_SLUG.test(String(target.repo))) reasons.push("research target.repo must be owner/name");
+  if (!record(target) || !present(target.repo) || !REPO_SLUG.test(target.repo)) reasons.push("research target.repo must be owner/name");
   if (!Array.isArray(paths) || paths.length === 0
       || !paths.every(p => present(p) && !path.isAbsolute(p) && !p.includes("\\") && !p.split("/").includes(".."))) {
     reasons.push("research target.read_paths must be a non-empty list of relative paths without traversal");
   }
-  if (!RESEARCH_DEFINITION.test(String(manifest.agent_definition))) {
+  if (!present(manifest.agent_definition) || !RESEARCH_DEFINITION.test(manifest.agent_definition)) {
     reasons.push("research agent_definition must name a research-* agent");
   } else {
     const tools = readAgentDefinitionTools(manifest.agent_definition, options.agentDefinitionsDir ?? DEFAULT_AGENT_DIR);
