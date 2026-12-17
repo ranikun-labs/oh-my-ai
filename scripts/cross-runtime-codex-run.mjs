@@ -15,24 +15,36 @@ function createCliFailureLedger(lease, options) {
   const anchor = resolveLedgerAnchor(worktreePath);
   const ledgerOptions = { stateRootOverride: options.stateRootOverride, env: options.env };
   const scope = lease.taskId;
+  // Returns the first STOP or CHECKPOINT decision, or null when the Writer run may start. Throws on any read error.
+  const gate = () => {
+    for (const cwd of [anchor, worktreePath]) {
+      const decision = evaluateScopeFailures(cwd, { scope }, ledgerOptions);
+      if (decision.status !== "ALLOW") return decision;
+    }
+    return null;
+  };
   return {
-    // Returns the first STOP or CHECKPOINT decision, or null when the Writer run may start. Throws on any read error.
-    gate() {
-      for (const cwd of [anchor, worktreePath]) {
-        const decision = evaluateScopeFailures(cwd, { scope }, ledgerOptions);
-        if (decision.status !== "ALLOW") return decision;
-      }
-      return null;
-    },
+    gate,
     deps: {
       failureLedger: { record: input => recordFailure(anchor, input, ledgerOptions) },
+      // RPL-542 M-01: the runner calls this again while it holds the Writer lock, right before spawn.
+      failureGate: gate,
     },
   };
 }
 
+// STOP and CHECKPOINT differ in what happens next (the same CLI exit code 3 for both):
+// STOP: approach-change with a new strategy reopens the task (Owner records it). CHECKPOINT: approach-change cannot
+// clear it; an independent design review is needed first. Neither path is run by an AI.
+const NEXT_ACTION = {
+  STOP: "Owner: 새 전략을 approach-change로 기록하면 이 작업의 Writer 실행이 다시 허용된다. AI는 실행하지 않는다.",
+  CHECKPOINT: "독립 설계 재검토 필요: approach-change로 해제할 수 없다. AI는 재시도하지 않는다.",
+};
+
 function blockedBeforeSpawn(code, decision) {
   return { status: "BLOCKED", code, ...(decision ? { scope: decision.scope, invariantKey: decision.invariant_key,
-    decision: decision.status, occurrences: decision.occurrences } : {}), attemptBoundary: BLOCKED_BOUNDARY };
+    decision: decision.status, occurrences: decision.occurrences, nextAction: NEXT_ACTION[decision.status] } : {}),
+    attemptBoundary: BLOCKED_BOUNDARY };
 }
 
 function criticalReport(scope, result) {
@@ -81,6 +93,11 @@ export async function main(args, run = runCodexRequest, read = readFileSync, opt
   }
   try {
     const result = await run(request, ledger?.deps);
+    // A gate block that the runner found under the Writer lock gets the same follow-up text as the pre-spawn block.
+    if (result.status === "BLOCKED" && result.code === "FAILURE_LEDGER_STOP") result.nextAction = NEXT_ACTION.STOP;
+    if (result.status === "BLOCKED" && result.code === "FAILURE_LEDGER_CHECKPOINT") {
+      result.nextAction = NEXT_ACTION.CHECKPOINT;
+    }
     let exitCode = { SUCCEEDED: 0, BLOCKED: 3, INDETERMINATE: 4, FAILED: 5 }[result.status] ?? 4;
     // A FAILED run whose recorded decision is STOP or CHECKPOINT is the CRITICAL_REPORT input for the Owner (exit 2).
     if (result.status === "FAILED" && STOP_DECISIONS.has(result.failureLedger?.status)) {

@@ -429,8 +429,14 @@ function releaseIfUnchanged(fs, file, expected) {
 // RPL-534: a FAILED Writer result is appended to the repeated-failure ledger when deps.failureLedger is injected.
 // Only FAILED is recorded; SUCCEEDED, BLOCKED and INDETERMINATE are not counted as failures.
 // A ledger write that throws turns the result into INDETERMINATE: an unrecorded failure must not be retried.
+// RPL-542 M-01: this runs inside runCodexWriterCore, before the Writer lock is released (see recordWriterFailure).
 export async function runCodexWriter(input, deps = {}) {
-  const outcome = await runCodexWriterCore(input, deps);
+  return runCodexWriterCore(input, deps);
+}
+
+// RPL-542 M-01: the record happens while the Writer lock is still held. A run that takes the lock next therefore
+// always sees the failure. Writing it after the release would let that run spawn on a stale ledger.
+function recordWriterFailure(outcome, deps = {}) {
   if (outcome?.status !== "FAILED" || typeof deps.failureLedger?.record !== "function") return outcome;
   const code = typeof outcome.code === "string" ? outcome.code : "FAILED";
   const invariantKey = `writer:${code.toLowerCase()}`;
@@ -600,6 +606,7 @@ async function runCodexWriterCore(input, deps = {}) {
     }
   };
   try {
+    const settled = await (async () => {
     let preHead;
     try { preHead = head(); } catch { return blocked("WRITER_WORKTREE_INVALID"); }
     if (preHead !== ownerApproval.revision) return blocked("REVISION_MISMATCH");
@@ -623,6 +630,18 @@ async function runCodexWriterCore(input, deps = {}) {
     let spawnHead;
     try { spawnHead = head(); } catch { return blocked("WRITER_WORKTREE_INVALID"); }
     if (spawnHead !== ownerApproval.revision) return blocked("REVISION_MISMATCH");
+
+    // RPL-542 M-01: the failure ledger is read again while the Writer lock is held, right before spawn. A STOP or
+    // CHECKPOINT recorded by the run that held the lock before this one is visible here. The gate returns null
+    // when the run may start. A throw, or any unknown answer, fails closed.
+    if (typeof deps.failureGate === "function") {
+      let decision;
+      try { decision = deps.failureGate(); } catch { return blocked("FAILURE_LEDGER_UNAVAILABLE"); }
+      if (decision !== null && decision !== undefined) {
+        if (decision.status !== "STOP" && decision.status !== "CHECKPOINT") return blocked("FAILURE_LEDGER_UNAVAILABLE");
+        return blocked(`FAILURE_LEDGER_${decision.status}`);
+      }
+    }
 
     const roots = Array.isArray(request.worktreeRoots) ? request.worktreeRoots : [];
     // Owner approval re-check, awaited by runCodex after its async prep and right before the exec spawn.
@@ -670,6 +689,9 @@ async function runCodexWriterCore(input, deps = {}) {
       return commitVerified(outcome, ownerApproval.scope);
     }
     return outcome;
+    })();
+    // RPL-542 M-01: the failure record is written here, before the finally below releases the Writer lock.
+    return recordWriterFailure(settled, deps);
   } finally {
     if (report.processTreeUnconfirmed) rewrite({ ...processRecord(), processTreeUnconfirmed: true }); else release();
   }
