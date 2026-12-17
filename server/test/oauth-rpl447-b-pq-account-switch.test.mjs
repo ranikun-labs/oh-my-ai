@@ -173,3 +173,53 @@ describe("사용자별 변경 표식 · 흐름 자신의 쓰기는 제외하고,
     assert.equal((await pinOf(store, "tx-m-same-ms0001", rec)).pinned, false, "같은 ms는 거부한다");
   });
 });
+
+// 실패 안내 화면(RPL-447 2차): Origin·CSRF 판정은 그대로다. 브라우저 요청(Accept: text/html)에는 같은 상태 코드로 안내 화면을, 그 밖에는 기존 JSON을 준다.
+import { createOAuthLambdaHandler } from "../oauth/lambda-entry.mjs";
+import { RECONNECT_HTML } from "../oauth/user-guide.mjs";
+describe("실패 안내 · 브라우저에는 재연결 안내 화면, 그 밖에는 기존 JSON(같은 상태 코드)", () => {
+  const ISSUER = "https://oauth.example.test";
+  const RESOURCE = "https://mcp.example.test/mcp";
+  const evt = (headers) => ({ rawPath: "/token", rawQueryString: "", headers, body: "", isBase64Encoded: false, requestContext: { http: { method: "POST", sourceIp: "203.0.113.9" } } });
+
+  test("Origin 403: Accept가 text/html이면 같은 403으로 안내 화면을 주고, 아니면 기존 JSON을 준다", async () => {
+    const handler = createOAuthLambdaHandler({ service: { callback: async () => {} }, issuer: ISSUER, resourceId: RESOURCE });
+    const html = await handler(evt({ origin: "https://evil.example", accept: "text/html,application/xhtml+xml" }));
+    assert.equal(html.statusCode, 403);
+    assert.match(html.headers["content-type"], /text\/html/);
+    assert.equal(html.body, RECONNECT_HTML);
+    assert.equal(html.headers["cache-control"], "no-store");
+    const json = await handler(evt({ origin: "https://evil.example", accept: "application/json" }));
+    assert.equal(json.statusCode, 403);
+    assert.equal(JSON.parse(json.body).error, "origin_not_allowed", "브라우저가 아니면 기존 JSON을 그대로 준다");
+  });
+
+  test("login_denied: 쿠키가 없을 때 브라우저에는 같은 403 안내 화면, 그 밖에는 기존 JSON", async () => {
+    const h = createLoginInteractionHandler({
+      consumer: { consume: async () => ({ ok: false }) }, callbackPath: CB, nonceParam: "bridge",
+      loadInteraction: async () => undefined, step2: { commit: async () => ({ ok: true }) }, now: () => NOW,
+    });
+    const page = await h({ path: CB, query: "?bridge=x", headers: { accept: "text/html" }, invokeNode: undefined });
+    assert.equal(page.statusCode, 403);
+    assert.equal(page.body, RECONNECT_HTML);
+    assert.equal(page.headers["referrer-policy"], "no-referrer");
+    const json = await h({ path: CB, query: "?bridge=x", headers: { accept: "application/json" }, invokeNode: undefined });
+    assert.equal(json.statusCode, 403);
+    assert.equal(JSON.parse(json.body).error, "login_denied");
+  });
+
+  test("저장소 장애 503: 브라우저에는 같은 503 안내 화면과 retry-after를, 그 밖에는 기존 JSON을 준다", async () => {
+    const h = createLoginInteractionHandler({
+      consumer: { consume: async () => { throw new StorageUnavailableError(new Error("throttled")); } }, callbackPath: CB, nonceParam: "bridge",
+      loadInteraction: async () => ({ purpose: "login", uid: CB_UID, cid: TX_B, clientId: CLIENT, resource: RES, scope: "mcp:read", bindSecretHash: storedBindSecretHash(BIND_SECRET), expiresAt: NOW + 600 }),
+      step2: { commit: async () => ({ ok: true }) }, now: () => NOW,
+    });
+    const page = await h({ path: CB, query: "?bridge=x", headers: { accept: "text/html", cookie: `_interaction=${CB_UID}; __Host-devai_bind=${BIND_SECRET}` }, invokeNode: undefined });
+    assert.equal(page.statusCode, 503);
+    assert.equal(page.body, RECONNECT_HTML);
+    assert.equal(page.headers["retry-after"], "5");
+    const json = await h({ path: CB, query: "?bridge=x", headers: { accept: "application/json", cookie: `_interaction=${CB_UID}; __Host-devai_bind=${BIND_SECRET}` }, invokeNode: undefined });
+    assert.equal(json.statusCode, 503);
+    assert.equal(JSON.parse(json.body).error, "StorageUnavailable");
+  });
+});

@@ -12,7 +12,7 @@
 // 미확정 값(UNKNOWN, 주입 설정으로만 받는다. 이 파일에 기본값이 없다):
 //   - Identity 로그인 URL과 서버 간 호출 인증 방식: D-2 미정(§3.11.9). 이 어댑터는 호출하지 않는다.
 //   - 콜백 경로와 nonce 파라미터 이름: 계약에 없다. OAUTH_LOGIN_CALLBACK_PATH, OAUTH_LOGIN_NONCE_PARAM으로 받는다.
-import { RECONNECT_GUIDE } from "./user-guide.mjs";
+import { RECONNECT_GUIDE, reconnectHtmlResponse, wantsHtml } from "./user-guide.mjs";
 import { StorageUnavailableError, sha256Hex } from "./dynamo-adapter.mjs";
 import { normalizeScope } from "./scope-normalize.mjs";
 import { judgeAccount } from "./account-policy.mjs";
@@ -203,12 +203,13 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
   if (finishInteraction !== undefined && (step2 === null || typeof step2 !== "object" || typeof step2.commit !== "function")) {
     throw new Error("2단계(step2) 주입 없이 세션 완료를 연결할 수 없다");
   }
-  const denied = () => ({ statusCode: 403, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "login_denied", guide: RECONNECT_GUIDE }) });
-  const storageUnavailableResponse = () => ({ statusCode: 503, headers: { "content-type": "application/json", "retry-after": "5" }, body: JSON.stringify({ error: "StorageUnavailable", error_description: "저장소가 일시적으로 응답하지 않는다. 잠시 후 다시 시도한다." }) });
+  // failureHtml: 브라우저 요청이면 재연결 안내 화면으로 바꾸는 표식이다. 바깥 경계(loginInteraction 래퍼)가 떼고 바꾼다.
+  const denied = () => ({ statusCode: 403, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "login_denied", guide: RECONNECT_GUIDE }), failureHtml: true });
+  const storageUnavailableResponse = () => ({ statusCode: 503, headers: { "content-type": "application/json", "retry-after": "5" }, body: JSON.stringify({ error: "StorageUnavailable", error_description: "저장소가 일시적으로 응답하지 않는다. 잠시 후 다시 시도한다." }), failureHtml: true });
   // 2단계 실패: 상태를 바꾸지 않고, 새 /authorize에서 처음부터 다시 시작하라고만 안내한다(계약 §10.2 G1 (c)).
-  const restartDenied = () => ({ statusCode: 403, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "login_denied", guide: RECONNECT_GUIDE, error_description: "처음부터 다시 시작한다(새 /authorize)" }) });
+  const restartDenied = () => ({ statusCode: 403, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "login_denied", guide: RECONNECT_GUIDE, error_description: "처음부터 다시 시작한다(새 /authorize)" }), failureHtml: true });
   const unavailable = () => ({ statusCode: 503, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "LoginUnavailable", error_description: "로그인 세션 연결이 아직 없다." }) });
-  return async function loginInteraction({ path, query, headers, invokeNode }) {
+  const run = async function loginInteraction({ path, query, headers, invokeNode }) {
     if (path !== callbackPath) return { statusCode: 404, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "not_found" }) };
     const cookieUid = readCookie(headers, INTERACTION_COOKIE);
     if (typeof cookieUid !== "string" || cookieUid === "") return denied();
@@ -287,5 +288,14 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
     const done = await finishInteraction({ uid: cookieUid, accountId: result.accountId, clientId: result.clientId, invokeNode });
     // 콜백 전용 쿠키 사본은 쓰임이 끝났으므로 지운다(원래 경로 쿠키는 provider가 지운다).
     return { ...done, cookies: [...(Array.isArray(done?.cookies) ? done.cookies : []), ...detachedCookies, ...clearInteractionCallbackCookies(callbackPath)] };
+  };
+  // 바깥 경계: 실패 응답의 표식을 떼고, 브라우저 요청(Accept: text/html)이면 재연결 안내 화면으로 바꾼다. 상태 코드는 그대로다.
+  return async function loginInteraction(input) {
+    const r = await run(input);
+    if (!r || r.failureHtml !== true) return r;
+    const { failureHtml, ...plain } = r;
+    if (!wantsHtml(input.headers)) return plain;
+    const retry = plain.headers?.["retry-after"];
+    return reconnectHtmlResponse(plain.statusCode, retry !== undefined ? { "retry-after": retry } : {});
   };
 }
