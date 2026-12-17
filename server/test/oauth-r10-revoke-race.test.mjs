@@ -423,3 +423,29 @@ describe("O472-R20-F2 · 정리 미완료 사슬에 다른 RT로 /revoke (adapte
     assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "grant는 살아 있다");
   });
 });
+
+// O472-R20-A · 레코드가 없는 RT의 /revoke는 200(멱등)이지만, 같은 사슬에 표식이 있으면 후속 갱신을 막고, 다른 Family는 건드리지 않는다.
+describe("O472-R20-A · 레코드 없는 RT 폐기 멱등 응답의 안전 조건 (adapter)", () => {
+  test("R20-A1 제시 RT 레코드가 없어도 같은 사슬 표식이 있으면 활성 후속 RT 회전은 거부되고, 응답은 멱등 성공이다", async () => {
+    const ddb = r19Setup([
+      { pk: rtPk("rt-tail"), chain: rtPk("rt-1") },
+      { pk: pkFor("RevokedChain", rtPk("rt-1")), model: "RevokedChain", chain: rtPk("rt-1") },
+    ]);
+    const adapter = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await runInRevocationScope(() => adapter.destroy("rt-1")); // 제시 RT(rt-1)는 레코드가 없다 → 멱등 성공
+    assert.notEqual(ddb.rawGet(TOK, { pk: rtPk("rt-tail") }), undefined, "레코드 없는 RT 폐기는 같은 사슬의 다른 RT를 지우지 않는다(표식 검사는 회전에서 한다)");
+    assert.equal(await rotationAttemptR19(ddb, "rt-tail", "rt-n9"), "InvalidGrant", "사슬 표식이 있으면 활성 후속 RT의 회전은 거부된다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r10") }).revoked, undefined, "grant는 살아 있다");
+  });
+
+  test("R20-A2 레코드 없는 RT 폐기는 표식을 새로 쓰지 않으며 다른 Family의 RT·grant·표식을 바꾸지 않는다", async () => {
+    const ddb = r19Setup([
+      { pk: rtPk("rt-other"), chain: rtPk("rt-other") },
+    ]);
+    const before = JSON.stringify(ddb.dump());
+    const adapter = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await runInRevocationScope(() => adapter.destroy("rt-absent"));
+    assert.equal(JSON.stringify(ddb.dump()), before, "없는 RT 폐기는 아무 행도 바꾸지 않는다");
+    assert.equal(await rotationAttemptR19(ddb, "rt-other", "rt-o2"), "rotated", "다른 사슬의 RT는 그대로 회전된다");
+  });
+});
