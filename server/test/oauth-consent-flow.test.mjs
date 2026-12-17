@@ -1225,36 +1225,44 @@ describe("통합 · 정상 재연결은 동의 화면이 무한 반복되지 않
     const uid0 = await reachConsent(c, "s-int-1");
     assert.ok((await finishConsent(c, uid0)).code, "대조: 첫 연결은 code를 받는다");
 
+    // 해제 마커는 현재 시각이다(저장 시 요청 시각 + 10초). 그 뒤 재연결 동의 확정만 유효하다.
     const marker = now();
     await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectId: "dx-int-reconnect", disconnectedAt: marker });
-    await sleepSec(); // 재연결 확정 시각(해제 마커 뒤, 시계 오차 10초 이내)을 만들기 위해 잠깐 기다린다.
     // S6 전제: 재연결 확정 전에 옛 Grant 가족을 폐기한다(운영 폐기 UpdateItem 형태, revokeUpdateInput).
+    await sleepSec();
     const oldGrantId2 = [...(await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID })).grantIds][0];
     await ddb.client.send(new commands.UpdateCommand(revokeUpdateInput(TABLE, oldGrantId2)));
+    const disconnectedAt = ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) }).disconnectedAt;
 
-    const c2 = client(handler);
-    const NONCE_INT = "test-only-login-nonce-int-0123456789abcdef";
-    // 로그인(기본 핸드오프, 동의 확정 전)까지 거친 뒤 첫 판정은 해제 이전 기록이라 재동의 화면이다.
-    const uid = await reachConsent(c2, "s-int-2");
+    // 해제 뒤 옛 인가 요청의 동의 단계: 첫 판정은 재동의 화면이다(화면 1회째). 재동의 303은 그 인가 트랜잭션을 닫는다(D1).
     const screens = [];
-    const first = await c2.call("GET", `${BASE}/${uid}`);
+    const oldUid = await startConsentStep(c, "s-int-2");
+    const first = await c.call("GET", `${BASE}/${oldUid}`);
     if (first.location === RECONSENT) screens.push(first.location);
     assert.equal(screens.length, 1, `해제 뒤 첫 판정은 재동의 화면으로 보낸다(status=${first.status} location=${first.location})`);
 
-    // Identity가 재연결 동의를 확정한다(해제 마커보다 뒤). record()는 해제 흐름이 끝나야 쓰므로 R12-4와 같이 기록 행을 직접 시드한다(해제 마커 유지).
-    const row = ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) });
-    ddb.rawPut(CONSENT, { ...row, consentedAt: row.disconnectedAt + 1, consentRef: "ref-int-reconnect", consentVersion: "ver-int-reconnect-0000000000" });
+    // Identity가 재연결 동의를 확정한다. 재연결 뒤 클라이언트가 새 /authorize를 보내 새 인가 트랜잭션과 로그인 시작을 얻는다.
+    // 로그인 콜백의 명시 동의 핸드오프(2단계)가 동의 행을 쓴다(설계: 핸드오프 = 명시 동의). 시험은 동의 행을 직접 고치지 않는다.
+    // 핸드오프 consentedAt은 해제 마커(disconnectedAt)보다 엄격히 뒤여야 한다(f2).
+    const loginUid = await startConsentStep(c, "s-int-3");
+    const NONCE_INT = "test-only-login-nonce-int-0123456789abcdef";
+    simulateLoginStart(ddb, c, loginUid, NONCE_INT, disconnectedAt + 1);
+    const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${NONCE_INT}&uid=${loginUid}` });
+    assert.equal(login.status, 303, "명시 동의 확정 뒤 로그인 콜백은 재개로 보낸다");
 
-    // 옛 요청은 닫힌 트랜잭션이라 code가 없다(R1). 클라이언트는 새 /authorize를 한 번 시작한다.
-    const old = await c2.call("GET", `${BASE}/${uid}`);
+    // 옛 uid는 닫힌 트랜잭션이다. 재동의 화면으로 다시 보내지 않고 code도 없다.
+    const old = await c.call("GET", `${BASE}/${oldUid}`);
     assert.notEqual(old.location, RECONSENT, "확정 뒤 옛 요청은 재동의 화면으로 또 보내지 않는다");
-    assert.equal(codeOf(await finalLocation(c2, old)), null, "옛 요청은 code를 받지 않는다");
-    const restarted = await c2.call("GET", "/authorize", { query: authQuery("s-int-3", RESOURCE) });
+    assert.equal(codeOf(await finalLocation(c, old)), null, "옛 요청은 code를 받지 않는다");
+
+    // 클라이언트가 새 /authorize를 한 번 시작한다. 확정된 동의로 code가 나와야 한다.
+    const restarted = await c.call("GET", "/authorize", { query: authQuery("s-int-4", RESOURCE) });
     assert.equal(restarted.status, 303, "새 /authorize는 동의 단계로 보낸다");
     const uid2 = uidOf(restarted.location);
-    const done = await finishConsent(c2, uid2);
-    if (done.location === RECONSENT) screens.push(done.location);
-    assert.ok(done.code, "재연결 동의 뒤 새 흐름은 code를 받는다");
+    const second = await c.call("GET", `${BASE}/${uid2}`);
+    if (second.location === RECONSENT) screens.push(second.location);
+    const code2 = second.location === RECONSENT ? null : codeOf(await finalLocation(c, second));
+    assert.ok(code2, "재연결 동의 뒤 새 흐름은 code를 받는다");
     assert.equal(screens.length, 1, "동의 화면은 한 번만 나온다(무한 반복 없음)");
   });
 });
