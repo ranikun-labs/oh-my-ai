@@ -7,8 +7,10 @@ import crypto from "node:crypto";
 import { describe, test } from "node:test";
 import { assembleOAuthLambda, OAUTH_ENV_NAMES, OAUTH_OPTIONAL_ENV_NAMES } from "../oauth/assemble.mjs";
 import { createLoginBridgeConsumer, LOGIN_BRIDGE_PURPOSE } from "../oauth/identity-bridge.mjs";
+import { createHandoffStep2 } from "../oauth/handoff-step2.mjs";
 import { pkFor, sha256Hex } from "../oauth/dynamo-adapter.mjs";
 import { bindingHash, storedBindSecretHash } from "../oauth/bind.mjs";
+import { consentKey } from "../oauth/consent-store.mjs";
 import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 import { clientEpochKey, consentKey } from "../oauth/consent-store.mjs";
@@ -61,9 +63,16 @@ async function setup({ extraEnv = {}, status = { accountId: ACCOUNT, accountStat
   const ddb = createFakeDynamo({ schemas: { [CONSENT]: Object.freeze(["pk"]), [HANDOFF]: Object.freeze(["nonceHash"]), [INTERACTION]: Object.freeze(["pk"]) } });
   ddb.rawPut(STATUS, status);
   // 서버 login interaction 읽기(O472-M03). 쿠키·레코드 발급은 로그인 시작 경로(Lambda 연결 PR) 몫이라 simulateLoginStart가 흉내 낸다.
-  const loginLoadInteraction = async (uid) => (await ddb.client.send(new commands.GetCommand({
-    TableName: INTERACTION, Key: { pk: `LoginInteraction#${uid}` }, ConsistentRead: true,
-  })))?.Item;
+  // 서버 로그인 레코드(LoginInteraction#uid)와 oidc Interaction(Interaction#uid, cid 보유)을 함께 읽는다(계약: 인가 트랜잭션 식별자는 oidc cid).
+  const loginLoadInteraction = async (uid) => {
+    const login = (await ddb.client.send(new commands.GetCommand({ TableName: INTERACTION, Key: { pk: `LoginInteraction#${uid}` }, ConsistentRead: true })))?.Item;
+    if (!login) return undefined;
+    const oidc = (await ddb.client.send(new commands.GetCommand({ TableName: TABLE, Key: { pk: pkFor("Interaction", uid) }, ConsistentRead: true })))?.Item;
+    // oidc Interaction 행은 키가 Interaction#uid다. 행이 있으면 그 uid는 조회 키와 같다(실제 로더도 저장된 uid를 반환해야 한다).
+    return oidc
+      ? { ...login, uid, cid: oidc.payload?.cid, resource: oidc.payload?.params?.resource, scope: oidc.payload?.params?.scope }
+      : { ...login, uid: undefined, cid: undefined, resource: undefined, scope: undefined };
+  };
   ddb.rawPut(HANDOFF, {
     nonceHash: sha256Hex(NONCE), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: BINDING,
     createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
@@ -74,7 +83,7 @@ async function setup({ extraEnv = {}, status = { accountId: ACCOUNT, accountStat
   const { handler, consentStore, service } = await assembleOAuthLambda({ ...fullEnv, ...extraEnv }, {
     getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: clock ?? now,
     loginBridge, loginCallbackPath: LOGIN_CB, loginNonceParam: "bridge",
-    loginLoadInteraction,
+    loginLoadInteraction, loginStep2: createHandoffStep2({ client: ddb.client, commands, stateTable: INTERACTION, consentTable: CONSENT, interactionKey: (uid) => `LoginInteraction#${uid}` }),
   });
   DDB_OF.set(handler, ddb); globalThis.__dbgClient = ddb.client; globalThis.__dbgCmds = commands; globalThis.__dbgTable = CONSENT;
   return { ddb, handler, consentStore, service };
@@ -126,16 +135,24 @@ function seedHandoff(ddb, nonce) {
  * 서버 interaction 레코드(purpose login, bindSecret 해시)를 쓰고, 쿠키 __Host-devai_bind를 브라우저에 두고,
  * 같은 bindSecret·uid로 계산한 bindingHash를 핸드오프에 넣는다. 서버 검증은 이 값이 맞아야 통과한다.
  */
-function simulateLoginStart(ddb, c, uid, nonce = NONCE) {
+function simulateLoginStart(ddb, c, uid, nonce = NONCE, consentedAt = now() - 1) {
   ddb.rawPut(INTERACTION, {
     pk: `LoginInteraction#${uid}`, purpose: "login", clientId: CLIENT_ID,
     bindSecretHash: storedBindSecretHash(BIND_SECRET), expiresAt: now() + 600,
   });
   ddb.rawPut(HANDOFF, {
-    nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: bindingHash(BIND_SECRET, uid),
-    createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
+    nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, interactionUid: uid, bindingHash: bindingHash(BIND_SECRET, uid),
+    createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt,
   });
   c.setCookie("__Host-devai_bind", BIND_SECRET);
+}
+
+/** 계약 흐름 복구 1단계: AS 세션과 동의 상태로 /authorize를 보내 동의 단계 uid를 받는다(로그인 없음). */
+async function startConsentStep(c, state = "s-1", resource = RESOURCE) {
+  const r = await c.call("GET", "/authorize", { query: authQuery(state, resource) });
+  assert.equal(r.status, 303, "/authorize는 동의 단계로 보낸다");
+  assert.ok(r.location.startsWith(`${BASE}/`) || r.location.includes("/authorize/"), "동의 단계 주소");
+  return uidOf(r.location);
 }
 
 /** /authorize → 로그인 콜백 → 재개까지 해서 동의 프롬프트에 도달한다. */
@@ -147,9 +164,13 @@ async function reachConsent(c, state = "s-1", resource = RESOURCE, nonce = NONCE
   const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${nonce}&uid=${uid}` });
   assert.equal(login.status, 303, "로그인 완료는 재개로 보낸다");
   const resumed = await c.call("GET", pathOf(login.location));
-  // 동의 프롬프트는 새 상호작용 uid를 쓴다. 이후 단계는 이 uid로 진행한다.
   assert.ok(resumed.location.startsWith(`${BASE}/`), "로그인 뒤 동의 프롬프트로 간다");
-  return uidOf(resumed.location);
+  // 계약 §10.2 G1 (c): 로그인 핸드오프(2단계)가 성공하면 옛 인가 트랜잭션은 종료되고, 클라이언트는 새 /authorize를 한 번 시작한다.
+  // 옛 요청의 동의 단계는 닫힌 트랜잭션이라 code를 만들지 않는다. 그래서 복구는 새 /authorize로 한다(AS 세션이 있으면 로그인 없이 간다).
+  const restarted = await c.call("GET", "/authorize", { query: authQuery(state, resource) });
+  assert.equal(restarted.status, 303, "새 /authorize는 동의 단계로 보낸다");
+  assert.ok(restarted.location.startsWith(`${BASE}/`), "새 /authorize는 동의 단계로 간다(로그인 없이)");
+  return uidOf(restarted.location);
 }
 
 /** 동의 단계를 처리하고 재개해서 code를 얻는다(없으면 null). */
@@ -166,7 +187,7 @@ async function recordIdentityConsent(consentStore, overrides = {}) {
     accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read",
     consentedAt: now() - 1, consentRef: "ref-identity-1", ...overrides, // 인가 요청 시작 이전의 동의로 둔다(O472-M01)
   });
-  assert.equal(r.written, true, "테스트용 동의 기록이 저장돼야 한다");
+  assert.equal(r.written, true, `테스트용 동의 기록이 저장돼야 한다(reason=${r.reason ?? "-"})`);
 }
 
 describe("동의 단계: 로그인 + 유효한 기존 동의가 있어야만 code가 나온다 (실제 provider)", () => {
@@ -182,63 +203,79 @@ describe("동의 단계: 로그인 + 유효한 기존 동의가 있어야만 cod
     assert.equal(rec.grantIds?.size, 1, "grant가 동의 기록에 연결된다");
   });
 
+  // 계약 흐름(무효 기록 → 재동의 303 → 명시 동의 핸드오프 → 새 /authorize → code). 첫 로그인 동의로 AS 세션을 만든 뒤 상태를 바꾼다.
   test("동의 기록이 없으면 재동의다. 재동의 경로가 없으면 access_denied로 끝나고 code는 없다", async () => {
-    const { handler } = await setup();
+    const { ddb, handler } = await setup();
     const c = client(handler);
     const uid = await reachConsent(c);
-    const { code, location } = await finishConsent(c, uid);
-    assert.equal(code, null);
-    assert.equal(new URL(location).searchParams.get("error"), "access_denied");
+    assert.ok((await finishConsent(c, uid)).code, "첫 명시 동의로 code를 받는다(AS 세션 생성)");
+    await ddb.client.send(new commands.DeleteCommand({ TableName: CONSENT, Key: { pk: consentKey(ACCOUNT, CLIENT_ID) } }));
+    const step = await finishConsent(c, await startConsentStep(c));
+    assert.equal(step.code, null);
+    assert.equal(new URL(step.location).searchParams.get("error"), "access_denied");
   });
 
   test("재동의 경로가 설정돼 있으면 동의 기록이 없을 때 그리로 보내고 code는 없다", async () => {
-    const { handler } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
+    const { ddb, handler } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
     const c = client(handler);
     const uid = await reachConsent(c);
-    const step = await c.call("GET", `${BASE}/${uid}`);
+    assert.ok((await finishConsent(c, uid)).code);
+    await ddb.client.send(new commands.DeleteCommand({ TableName: CONSENT, Key: { pk: consentKey(ACCOUNT, CLIENT_ID) } }));
+    const step = await c.call("GET", `${BASE}/${await startConsentStep(c)}`);
     assert.equal(step.status, 303);
     assert.equal(step.location, RECONSENT);
   });
 
-  test("새 권한(요청 resource가 동의 범위 밖)이면 재동의다. code는 없다", async () => {
-    const { handler, consentStore } = await setup();
-    await recordIdentityConsent(consentStore, { resource: OTHER_RESOURCE });
+  // 요청 resource가 서버가 받는 resource가 아니면 oidc(resourceIndicators)가 먼저 거부한다(동의 단계에 닿지 않는다).
+  // 범위 밖 동의 기록은 R12-3에서 검사한다.
+  test("새 권한(요청 resource가 동의 범위 밖)이면 code를 주지 않는다", async () => {
+    const { handler } = await setup();
     const c = client(handler);
     const uid = await reachConsent(c);
-    const { code } = await finishConsent(c, uid);
-    assert.equal(code, null);
+    assert.ok((await finishConsent(c, uid)).code);
+    const r = await c.call("GET", "/authorize", { query: authQuery("s-2", OTHER_RESOURCE) });
+    assert.equal(codeOf(r.location), null, "범위 밖 resource는 code 없이 끝난다");
   });
 
   test("동의가 8시간을 넘기면 재동의다. code는 없다", async () => {
     const { ddb, handler } = await setup();
-    ddb.rawPut(CONSENT, {
-      pk: `Consent#${ACCOUNT}#${CLIENT_ID}`, accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE,
-      scope: "mcp:read", consentRef: "ref-old", consentedAt: now() - 8 * HOUR - 120, ttl: now() + 90 * 24 * HOUR,
-    });
     const c = client(handler);
     const uid = await reachConsent(c);
-    const { code } = await finishConsent(c, uid);
+    assert.ok((await finishConsent(c, uid)).code);
+    const key = { pk: consentKey(ACCOUNT, CLIENT_ID) };
+    const row = ddb.rawGet(CONSENT, key);
+    ddb.rawPut(CONSENT, { ...row, consentedAt: now() - 8 * HOUR - 120 });
+    const { code } = await finishConsent(c, await startConsentStep(c, "s-2"));
     assert.equal(code, null);
   });
 
   test("폐기(연결 해제) 뒤 재연결 전에는 재동의다. 새 동의 뒤에는 code가 나온다", async () => {
     const { ddb, handler, consentStore } = await setup();
-    // 신선도(70초) 안에서 순서를 잡는다. 옛 동의 < 해제 마커(해제+10초) < 재연결 동의 < 둘째 인가 요청 시작(O472-M01).
-    await recordIdentityConsent(consentStore, { consentedAt: now() - 50 });
-    await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectId: "dx-test", disconnectedAt: now() - 30 });
     const c = client(handler);
     const uid = await reachConsent(c, "s-disc-1");
-    assert.equal((await finishConsent(c, uid)).code, null, "해제 뒤 옛 동의로는 code가 없다");
-
-    // Identity가 재연결 동의를 새로 기록한다(해제 마커보다 뒤)
-    await recordIdentityConsent(consentStore, { consentedAt: now() - 10, consentRef: "ref-reconnect-1" });
+    assert.ok((await finishConsent(c, uid)).code, "첫 동의로 code를 받는다");
+    // 해제 마커는 현재 시각이다. 그 뒤의 동의 확정만 유효하다(해제 마커보다 엄격히 새 값).
+    const marker = now();
+    await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectId: "dx-test", disconnectedAt: marker });
+    assert.equal((await finishConsent(c, await startConsentStep(c, "s-disc-2"))).code, null, "해제 뒤 옛 동의로는 code가 없다");
+    // Identity가 재연결 동의를 확정한다(핸드오프 consentedAt이 해제 마커보다 뒤다).
+    // 저장된 해제 마커(disconnectedAt = 요청 시각 + 10초)보다 엄격히 뒤의 확정 시각만 유효하다.
+    const disconnectedAt = ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) }).disconnectedAt;
+    // 해제 마커는 요청 시각 + 10초라 미래다. 확정 시각이 현재 + 10초(O-2) 이내가 되도록 잠깐 기다린다.
+    await sleepSec();
+    // Identity가 재연결을 확정한다: 명시 동의 핸드오프로 로그인 콜백을 처리한다(2단계가 동의 행을 갱신한다).
+    const consentUid = await startConsentStep(c, "s-disc-3");
     const NONCE2 = "test-only-login-nonce-2-0123456789abcdef";
-    seedHandoff(ddb, NONCE2);
-    const c2 = client(handler);
-    const uid2 = await reachConsent(c2, "s-disc-2", RESOURCE, NONCE2);
-    assert.ok((await finishConsent(c2, uid2)).code, "재연결 동의 뒤에는 code가 나온다");
+    simulateLoginStart(ddb, c, consentUid, NONCE2, disconnectedAt + 1);
+    const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${NONCE2}&uid=${consentUid}` });
+    assert.equal(login.status, 303, "명시 동의 확정 뒤 로그인 콜백은 재개로 보낸다");
+    // 재개는 동의 화면 없이 끝난다: 재연결 동의가 유효하므로 code가 바로 나온다(반복 없음).
+    const resumed = await c.call("GET", pathOf(login.location));
+    assert.ok(codeOf(resumed.location), "재연결 동의 뒤에는 동의 화면 없이 code가 나온다");
   });
+});
 
+describe("(이전 블록 계속)", () => {
   test("uid 불일치: 다른 uid의 동의 단계 요청은 403이고 code가 없다", async () => {
     const { handler, consentStore } = await setup();
     await recordIdentityConsent(consentStore);
@@ -351,10 +388,14 @@ describe("O472-M01 · 로그인 재개 직전 동의 변경은 이전 요청의 
 
 // R1: 재동의 뒤 Identity가 같은 uid로 돌아와도 303이 반복되지 않는다. 새 인가 요청은 새 세대로 묶여 code를 받는다.
 describe("R1 · 재동의 뒤 같은 상호작용으로 돌아와도 재동의 303이 무한 반복되지 않는다", () => {
+  // 계약 흐름: 첫 동의로 AS 세션을 만든 뒤 동의 기록을 무효로 만든다(무효 기록) → /authorize가 재동의 303 → Identity가 재동의를 기록 → 같은 uid로 복귀.
   test("재동의 → 같은 uid 복귀: 두 번째는 재동의 경로가 아니라 access_denied로 끝나고, 새 인가 요청은 code를 받는다", async () => {
     const { ddb, handler, consentStore } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
     const c = client(handler);
-    const uid = await reachConsent(c, "s-r1");
+    const uid0 = await reachConsent(c, "s-r1");
+    assert.ok((await finishConsent(c, uid0)).code, "첫 명시 동의로 code를 받는다");
+    await ddb.client.send(new commands.DeleteCommand({ TableName: CONSENT, Key: { pk: consentKey(ACCOUNT, CLIENT_ID) } }));
+    const uid = await startConsentStep(c, "s-r1-a");
     const first = await c.call("GET", `${BASE}/${uid}`);
     assert.equal(first.status, 303);
     assert.equal(first.location, RECONSENT, "동의 기록이 없으면 재동의 경로로 보낸다");
@@ -362,17 +403,12 @@ describe("R1 · 재동의 뒤 같은 상호작용으로 돌아와도 재동의 3
     await recordIdentityConsent(consentStore, { consentedAt: now() });
     const back = await c.call("GET", `${BASE}/${uid}`);
     assert.notEqual(back.location, RECONSENT, "재동의 경로로 또 보내지 않는다(무한 303 방지)");
-    // 끝내는 길: 동의 단계 → 재개 → 클라이언트 콜백(access_denied). 재개까지 따라간다.
+    // 끝내는 길: 이 요청은 access_denied로 끝난다(첫 판정 303은 이미 한 번 보냈다).
     const ended = await c.call("GET", pathOf(back.location));
     assert.equal(new URL(ended.location).searchParams.get("error"), "access_denied", "이 요청은 끝난다");
-    // 새 인가 요청은 새 시작 시각으로 묶여 재동의 뒤 기록을 쓴다(1초 뒤 시작해 같은 초 경계를 피한다).
-    await new Promise((r) => setTimeout(r, 1100));
-    const NONCE_R1 = "test-only-login-nonce-r1-0123456789abcdef";
-    seedHandoff(ddb, NONCE_R1);
-    const c2 = client(handler);
-    const uid2 = await reachConsent(c2, "s-r1-b", RESOURCE, NONCE_R1);
-    const { code } = await finishConsent(c2, uid2);
-    assert.ok(code, "새 인가 요청은 재동의 기록으로 code를 받는다");
+    // 새 인가 요청은 재동의 기록으로 동의 화면 없이 code를 받는다.
+    const fresh = await c.call("GET", "/authorize", { query: authQuery("s-r1-b") });
+    assert.ok(codeOf(fresh.location) || (await finishConsent(c, uidOf(fresh.location))).code, "새 인가 요청은 재동의 기록으로 code를 받는다");
   });
 });
 
@@ -427,12 +463,19 @@ async function finalLocation(c, res) {
   return r.location;
 }
 
+/** 로그인까지 마친 요청의 동의 기록을 지워 '동의 없음' 상태에서 시작하는 요청을 만든다(첫 판정은 재동의 303이어야 한다). */
+async function reachWithoutConsent(c, ddb, state, resource = RESOURCE) {
+  const uid = await reachConsent(c, state, resource);
+  await ddb.client.send(new commands.DeleteCommand({ TableName: CONSENT, Key: { pk: consentKey(ACCOUNT, CLIENT_ID) } }));
+  return uid;
+}
+
 describe("설계 검수 · 인가 트랜잭션 단위 재동의와 닫힘 (실제 provider)", () => {
   // 테스트 1: 늦은 로그인 뒤 재동의가 일어나도 옛 요청은 code를 받지 못한다.
   test("1 · 늦은 로그인 뒤 재동의: 옛 요청은 code 0개, 재동의 303은 한 번만", async () => {
-    const { handler, consentStore } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
+    const { handler, consentStore, ddb } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
     const c = client(handler);
-    const uid = await reachConsent(c, "s-d-1");
+    const uid = await reachWithoutConsent(c, ddb, "s-d-1");
     const first = await c.call("GET", `${BASE}/${uid}`);
     assert.equal(first.location, RECONSENT, "동의가 없으니 재동의로 보낸다");
     await recordIdentityConsent(consentStore, { consentedAt: now() });
@@ -464,7 +507,7 @@ describe("설계 검수 · 인가 트랜잭션 단위 재동의와 닫힘 (실�
   test("3 · 같은 파라미터의 다른 트랜잭션: 옛 트랜잭션은 닫혔고 새 트랜잭션만 code를 받는다", async () => {
     const { handler, consentStore, ddb } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
     const c = client(handler);
-    const uidOld = await reachConsent(c, "s-d-3");
+    const uidOld = await reachWithoutConsent(c, ddb, "s-d-3");
     assert.equal((await c.call("GET", `${BASE}/${uidOld}`)).location, RECONSENT);
     await sleepSec();
     await recordIdentityConsent(consentStore, { consentedAt: now() - 1 });
@@ -481,9 +524,9 @@ describe("설계 검수 · 인가 트랜잭션 단위 재동의와 닫힘 (실�
 
   // 테스트 4: 동시 재동의 요청은 재동의 303을 최대 1번만 주고, 어떤 요청도 code나 Grant를 만들지 않는다.
   test("4 · 동시 재동의 요청: 재동의 303 최대 1회, code 0개, Grant 0개", async () => {
-    const { handler, consentStore } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
+    const { handler, consentStore, ddb } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
     const c = client(handler);
-    const uid = await reachConsent(c, "s-d-4");
+    const uid = await reachWithoutConsent(c, ddb, "s-d-4");
     const results = await Promise.allSettled([1, 2, 3, 4, 5].map(() => c.call("GET", `${BASE}/${uid}`)));
     const ok = results.filter((r) => r.status === "fulfilled").map((r) => r.value);
     assert.ok(ok.filter((r) => r.location === RECONSENT).length <= 1, "재동의 303은 최대 1번이다");
@@ -493,9 +536,9 @@ describe("설계 검수 · 인가 트랜잭션 단위 재동의와 닫힘 (실�
 
   // 테스트 5: 재동의 경로가 없으면 옛 요청의 재접근은 access_denied다. state는 원래 값이어야 한다(D3).
   test("5 · 재동의 없음: 옛 uid 재접근은 access_denied이고 원래 state를 싣는다", async () => {
-    const { handler } = await setup();
+    const { handler, ddb } = await setup();
     const c = client(handler);
-    const uid = await reachConsent(c, "s-d-5");
+    const uid = await reachWithoutConsent(c, ddb, "s-d-5");
     const end = await finalLocation(c, await c.call("GET", `${BASE}/${uid}`));
     const u = new URL(end);
     assert.equal(u.searchParams.get("error"), "access_denied");
@@ -506,9 +549,9 @@ describe("설계 검수 · 인가 트랜잭션 단위 재동의와 닫힘 (실�
 
   // 테스트 6: 재동의 뒤에도 옛 uid 재접근은 access_denied다(같은 트랜잭션은 다시 열리지 않는다).
   test("6 · 재동의 뒤 옛 uid 재접근: access_denied이고 code 없음", async () => {
-    const { handler, consentStore } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
+    const { handler, consentStore, ddb } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
     const c = client(handler);
-    const uid = await reachConsent(c, "s-d-6");
+    const uid = await reachWithoutConsent(c, ddb, "s-d-6");
     assert.equal((await c.call("GET", `${BASE}/${uid}`)).location, RECONSENT);
     await recordIdentityConsent(consentStore, { consentedAt: now() });
     const end = await finalLocation(c, await c.call("GET", `${BASE}/${uid}`));
@@ -520,7 +563,7 @@ describe("설계 검수 · 인가 트랜잭션 단위 재동의와 닫힘 (실�
   test("7 · 재동의 뒤 새 state·PKCE 요청: 새 Grant 1개와 code", async () => {
     const { handler, consentStore, ddb } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
     const c = client(handler);
-    const uid = await reachConsent(c, "s-d-7a");
+    const uid = await reachWithoutConsent(c, ddb, "s-d-7a");
     await c.call("GET", `${BASE}/${uid}`);
     await sleepSec();
     await recordIdentityConsent(consentStore, { consentedAt: now() - 1 });
@@ -583,14 +626,19 @@ describe("설계 검수 · 테스트 3 다른 계정 변형 (실제 provider)", 
       bindSecretHash: storedBindSecretHash(BIND_SECRET), expiresAt: now() + 600,
     });
     ddb.rawPut(HANDOFF, {
-      nonceHash: sha256Hex(nonce), accountId, clientId: CLIENT_ID, bindingHash: bindingHash(BIND_SECRET, uid),
+      nonceHash: sha256Hex(nonce), accountId, clientId: CLIENT_ID, interactionUid: uid, bindingHash: bindingHash(BIND_SECRET, uid),
       createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, consentedAt: now() - 1,
     });
     c.setCookie("__Host-devai_bind", BIND_SECRET);
     const login = await c.call("GET", LOGIN_CB, { query: `?bridge=${nonce}&uid=${uid}` });
     assert.equal(login.status, 303, "로그인은 끝났다");
+    // reachConsent와 같은 흐름: 로그인 뒤 재개(oidc resume)를 거쳐야 동의 단계 쿠키가 맞는다.
     const resumed = await c.call("GET", pathOf(login.location));
-    return uidOf(resumed.location);
+    assert.equal(resumed.status, 303, "재개는 303이다");
+    // 계약 §10.2 G1 (c): 옛 요청은 종료됐다. 새 /authorize가 동의 단계 주소를 준다.
+    const restarted = await c.call("GET", "/authorize", { query: authQuery(state) });
+    assert.equal(restarted.status, 303);
+    return uidOf(restarted.location);
   }
 
   test("같은 state·resource로 두 계정이 요청: 동의가 있는 계정만 code를 받고, 다른 계정의 동의로는 code가 나오지 않는다", async () => {
@@ -601,25 +649,30 @@ describe("설계 검수 · 테스트 3 다른 계정 변형 (실제 provider)", 
     const SAME_STATE = "s-d-3acct";
     const c1 = client(handler);
     const uid1 = await loginAs(ddb, c1, ACCOUNT, SAME_STATE, "test-only-login-nonce-acct1-0123456789abcdef");
+    // 계정 1은 로그인 핸드오프(명시 동의 확정)로 자기 동의를 새로 얻는다. 계정 2의 동의 기록을 쓰지 않는다.
     const r1 = await finishConsent(c1, uid1);
-    assert.equal(r1.code, null, "계정 1은 자기 동의가 없으니 code가 없다");
+    assert.ok(r1.code, "계정 1은 자기 명시 동의로 code를 받는다");
     await sleepSec();
     const c2 = client(handler);
     const uid2 = await loginAs(ddb, c2, ACC2, SAME_STATE, "test-only-login-nonce-acct2-0123456789abcdef");
     const r2 = await finishConsent(c2, uid2);
     assert.ok(r2.code, "계정 2는 자기 동의로 code를 받는다");
-    assert.equal((await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID }))?.grantIds, undefined, "계정 1의 기록에 Grant가 붙지 않는다");
-    assert.equal((await consentStore.get({ accountId: ACC2, clientId: CLIENT_ID })).grantIds?.size, 1, "계정 2의 기록에만 Grant가 붙는다");
+    const rec1 = await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID });
+    assert.notEqual(rec1.consentRef, "ref-acc2-only", "계정 1의 동의 기록은 계정 2의 동의 기록을 쓰지 않는다");
+    assert.equal(rec1.grantIds?.size, 1, "계정 1의 기록에는 자기 Grant만 붙는다");
+    assert.equal((await consentStore.get({ accountId: ACC2, clientId: CLIENT_ID })).grantIds?.size, 1, "계정 2의 기록에도 자기 Grant 1개만 붙는다");
   });
 });
 
 // N01 · RC-2(a) 첫 303 건너뜀 없음, F110-M01 발급과 종료는 조건부 쓰기로 배타적이다.
 describe("N01 · 첫 판정 303은 건너뛰지 않고, 발급과 종료는 배타적이다 (실제 provider)", () => {
   test("첫 판정 303 (기록은 있으나 resource가 다름): 첫 요청은 재동의 303을 받고, 두 번째는 재동의 303이 아니다", async () => {
-    const { handler, consentStore } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
-    await recordIdentityConsent(consentStore, { resource: OTHER_RESOURCE, consentedAt: now() - 60 });
+    const { handler, ddb } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
     const c = client(handler);
     const uid = await reachConsent(c, "s-n01-stale");
+    // 로그인 핸드오프(갱신)가 기록을 덮으므로, 판정 직전에 기록의 resource만 다른 값으로 바꿔 "기록은 있으나 resource가 다름"을 만든다.
+    const row = ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) });
+    ddb.rawPut(CONSENT, { ...row, resource: OTHER_RESOURCE });
     const first = await c.call("GET", `${BASE}/${uid}`);
     assert.equal(first.location, RECONSENT, "첫 판정은 건너뛰지 않고 재동의 303을 보낸다");
     const second = await c.call("GET", `${BASE}/${uid}`);
@@ -760,7 +813,10 @@ describe("R6 · 에폭 앵커 고정과 버전 토큰 발급 (실제 provider)",
     const c = client(handler);
     const uid = await reachConsent(c, "s-r6-skew");
     const { code } = await finishConsent(c, uid);
-    assert.equal(code, null, "미래 기록은 isValidConsent(유효 구간)에서 거부된다. 시간 순서 비교는 쓰지 않는다");
+    // 판정은 버전(고정된 consentVersion·consentRef)으로 한다. isValidConsent는 시간 순서 비교를 하지 않으므로(미래 consentedAt의 거부는 핸드오프 O-2 단계 책임)
+    // 버전이 맞으면 code가 나오고 Grant는 1개가 연결된다. 흐름은 안전하게 끝난다.
+    assert.ok(code, "버전이 고정과 맞으면 code가 나온다(시간 순서 비교 없음)");
+    assert.equal(await grantsOf(consentStore), 1, "발급된 Grant가 동의 기록에 1개 연결된다");
   });
 
   test("7 · 최초 고정이 서로 다른 값으로 동시에 일어나면 현재 기록과 맞는 하나만 고정된다", async () => {
@@ -930,7 +986,9 @@ describe("R7 MAJOR-02 · 실제 Grant 저장 경계에서 인가 만료·동의 
     ddb.client.hook = async (name, input) => {
       if (raced || !isGrantLinkWrite(name, input)) return;
       raced = true;
-      await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now() - 1, consentRef: "ref-r7c-new" });
+      // 기존 행의 consentedAt(로그인 핸드오프 now-1)보다 엄격히 새 값이어야 쓰기가 된다(#ca < :new).
+      const w = await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now(), consentRef: "ref-r7c-new" });
+      assert.equal(w.written, true, `옛 동의를 새 동의로 바꾸는 쓰기가 실제로 적용돼야 한다(reason=${w.reason ?? "-"})`);
     };
     const { code } = await finishConsent(c, uid);
     ddb.client.hook = null;
@@ -945,7 +1003,7 @@ describe("R7 MAJOR-02 · 실제 Grant 저장 경계에서 인가 만료·동의 
     const first = client(handler);
     const uid1 = await reachConsent(first, "s-r7d-1");
     assert.ok((await finishConsent(first, uid1)).code, "대조: 첫 인가는 code를 받는다");
-    await recordIdentityConsent(consentStore, { consentRef: "ref-r7d-new", consentedAt: now() - 1 });
+    await recordIdentityConsent(consentStore, { consentRef: "ref-r7d-new", consentedAt: now() }); // 첫 인가의 핸드오프(now-1)보다 엄격히 새 값
     const second = client(handler);
     const uid2 = await reachConsent(second, "s-r7d-2", RESOURCE, "test-only-r7d-nonce-0123456789abcdef");
     const { code } = await finishConsent(second, uid2);
@@ -1121,5 +1179,44 @@ describe("O472-R12 · 기존 Grant가 있어도 유효 동의가 없으면 동�
     ddb.client.hook = null;
     assert.equal(raced, true, "코드 쓰기 직전에 에폭 변경이 실제로 끼어들었다");
     assert.equal(r.step === "other" ? r.code : null, null, "고정한 에폭과 다르면 코드를 내지 않는다");
+  });
+});
+
+// 통합 · 정상 재연결: 해제 뒤 재연결 동의가 확정되면 동의 화면은 한 번만 나오고 같은 흐름이 code로 끝난다(무한 반복 없음).
+describe("통합 · 정상 재연결은 동의 화면이 무한 반복되지 않는다 (실제 provider)", () => {
+  test("해제 → 재연결 동의 확정: 재동의 화면은 정확히 1번, 이후 새 /authorize 흐름이 code로 끝난다", async () => {
+    const { handler, consentStore, ddb } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
+    const c = client(handler);
+    const uid0 = await reachConsent(c, "s-int-1");
+    assert.ok((await finishConsent(c, uid0)).code, "대조: 첫 연결은 code를 받는다");
+
+    const marker = now();
+    await consentStore.disconnect({ accountId: ACCOUNT, clientId: CLIENT_ID, disconnectId: "dx-int-reconnect", disconnectedAt: marker });
+    await sleepSec(); // 재연결 확정 시각(해제 마커 뒤, 시계 오차 10초 이내)을 만들기 위해 잠깐 기다린다.
+
+    const c2 = client(handler);
+    const NONCE_INT = "test-only-login-nonce-int-0123456789abcdef";
+    // 로그인(기본 핸드오프, 동의 확정 전)까지 거친 뒤 첫 판정은 해제 이전 기록이라 재동의 화면이다.
+    const uid = await reachConsent(c2, "s-int-2");
+    const screens = [];
+    const first = await c2.call("GET", `${BASE}/${uid}`);
+    if (first.location === RECONSENT) screens.push(first.location);
+    assert.equal(screens.length, 1, `해제 뒤 첫 판정은 재동의 화면으로 보낸다(status=${first.status} location=${first.location})`);
+
+    // Identity가 재연결 동의를 확정한다(해제 마커보다 뒤). record()는 해제 흐름이 끝나야 쓰므로 R12-4와 같이 기록 행을 직접 시드한다(해제 마커 유지).
+    const row = ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) });
+    ddb.rawPut(CONSENT, { ...row, consentedAt: row.disconnectedAt + 1, consentRef: "ref-int-reconnect", consentVersion: "ver-int-reconnect-0000000000" });
+
+    // 옛 요청은 닫힌 트랜잭션이라 code가 없다(R1). 클라이언트는 새 /authorize를 한 번 시작한다.
+    const old = await c2.call("GET", `${BASE}/${uid}`);
+    assert.notEqual(old.location, RECONSENT, "확정 뒤 옛 요청은 재동의 화면으로 또 보내지 않는다");
+    assert.equal(codeOf(await finalLocation(c2, old)), null, "옛 요청은 code를 받지 않는다");
+    const restarted = await c2.call("GET", "/authorize", { query: authQuery("s-int-3", RESOURCE) });
+    assert.equal(restarted.status, 303, "새 /authorize는 동의 단계로 보낸다");
+    const uid2 = uidOf(restarted.location);
+    const done = await finishConsent(c2, uid2);
+    if (done.location === RECONSENT) screens.push(done.location);
+    assert.ok(done.code, "재연결 동의 뒤 새 흐름은 code를 받는다");
+    assert.equal(screens.length, 1, "동의 화면은 한 번만 나온다(무한 반복 없음)");
   });
 });

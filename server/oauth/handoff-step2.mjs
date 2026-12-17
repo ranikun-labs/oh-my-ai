@@ -52,13 +52,16 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
      * @param {string} p.clientId 핸드오프 레코드의 clientId
      * @param {number} p.consentedAt 핸드오프 레코드의 consentedAt(Core 서버 시계 값, 그대로 저장)
      * @param {string} p.consentRef 핸드오프의 nonce 해시(§10.2.a (f)·(i)). 핸드오프로 새로 기록한 동의의 consentRef다.
+     * @param {string} p.resource 인가 요청의 resource(서버 interaction 파라미터). 새로 기록하는 동의의 범위다.
+     * @param {string} p.scope 인가 요청의 scope(서버 interaction 파라미터).
      * @param {number} p.now OAuth 서버 시계(epoch 초)
      * @returns {Promise<{ok: true, accountId: string, consentRef: string, consentedAt: number, consentVersion: string, renewed: boolean}>}
      */
-    async commit({ cookieUid, interactionUid, transactionId, accountId, clientId, consentedAt, consentRef, now }) {
+    async commit({ cookieUid, interactionUid, transactionId, accountId, clientId, consentedAt, consentRef, resource, scope, now }) {
       // 쿠키 없음·uid 불일치: 저장소를 건드리지 않는다.
       if (typeof cookieUid !== "string" || cookieUid === "" || cookieUid !== interactionUid) throw new Step2RejectedError();
-      if (!isStr(interactionUid) || !isStr(accountId) || !isStr(clientId) || !isStr(consentRef) || !isNum(consentedAt) || !isNum(now)) {
+      if (!isStr(interactionUid) || !isStr(accountId) || !isStr(clientId) || !isStr(consentRef) || !isStr(resource) || !isStr(scope)
+          || !isNum(consentedAt) || !isNum(now)) {
         throw new Step2RejectedError();
       }
 
@@ -109,22 +112,23 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
         bound = { consentRef, consentedAt, consentVersion };
         ops.push({ Put: {
           TableName: consentTable,
-          Item: { pk: consentKey(accountId, clientId), accountId, clientId, consentRef, consentedAt, consentVersion },
+          Item: { pk: consentKey(accountId, clientId), accountId, clientId, resource, scope, consentRef, consentedAt, consentVersion },
           ConditionExpression: "attribute_not_exists(#pk)",
           ExpressionAttributeNames: { "#pk": "pk" },
         } });
       } else {
-        // (b) 재동의: 기존 행이 있다. 새 세대와 에폭 +1을 같은 쓰기에서 적용한다(세대 전환 불변식).
+        // (b) 재동의: 기존 행이 있다. 계약 문장 그대로 새 세대와 에폭 +1을 같은 쓰기에서 적용한다(세대 전환 불변식).
+        // 핸드오프는 Core 명시 동의 확정(G2)에서만 생기므로 consume 자체가 명시 동의다. 시작 시각 비교는 넣지 않는다.
         renewed = true;
         const consentVersion = newConsentVersion();
         bound = { consentRef, consentedAt, consentVersion };
         ops.push({ Update: {
           TableName: consentTable,
           Key: { pk: consentKey(accountId, clientId) },
-          UpdateExpression: "SET #cr = :cr, #ca = :ca, #vt = :nv",
+          UpdateExpression: "SET #cr = :cr, #ca = :ca, #vt = :nv, #res = :res, #scp = :scp",
           ConditionExpression: "#vt = :ov",
-          ExpressionAttributeNames: { "#cr": "consentRef", "#ca": "consentedAt", "#vt": "consentVersion" },
-          ExpressionAttributeValues: { ":cr": consentRef, ":ca": consentedAt, ":nv": consentVersion, ":ov": consent.consentVersion },
+          ExpressionAttributeNames: { "#cr": "consentRef", "#ca": "consentedAt", "#vt": "consentVersion", "#res": "resource", "#scp": "scope" },
+          ExpressionAttributeValues: { ":cr": consentRef, ":ca": consentedAt, ":nv": consentVersion, ":ov": consent.consentVersion, ":res": resource, ":scp": scope },
         } });
         ops.push({ Update: {
           TableName: consentTable,

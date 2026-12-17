@@ -89,12 +89,13 @@ describe("interactionHandler: uid·쿠키 게이트 → 소비 → 세션 완료
   const CB = "/interaction/login-callback";
   const BIND_SECRET = "test-only-bind-secret-".padEnd(43, "x"); // 43자 base64url 형식
   const OTHER_SECRET = "other-browser-secret-".padEnd(43, "y");
-  const interactionRec = (over = {}) => ({ purpose: "login", clientId: CLIENT_ID, bindSecretHash: storedBindSecretHash(BIND_SECRET), expiresAt: NOW + 600, ...over });
+  const interactionRec = (over = {}) => ({ purpose: "login", uid: UID, cid: "tx-bridge-000000001", clientId: CLIENT_ID, resource: "https://mcp.example.test/mcp", scope: "mcp:read", bindSecretHash: storedBindSecretHash(BIND_SECRET), expiresAt: NOW + 600, ...over });
   const COOKIE = `_interaction=${UID}; __Host-devai_bind=${BIND_SECRET}`;
-  const okConsumer = (calls) => ({ consume: async (args) => { calls.n += 1; calls.args = args; return { ok: true, accountId: ACCOUNT, clientId: CLIENT_ID, consentedAt: NOW }; } });
+  const okConsumer = (calls) => ({ consume: async (args) => { calls.n += 1; calls.args = args; return { ok: true, accountId: ACCOUNT, clientId: CLIENT_ID, consentedAt: NOW, interactionUid: UID }; } });
   const make = (consumer, extra = {}) => createLoginInteractionHandler({
     consumer, callbackPath: CB, nonceParam: "bridge",
     loadInteraction: async () => interactionRec(),
+    step2: { commit: async () => ({ ok: true }) },
     now: () => NOW,
     ...extra,
   });

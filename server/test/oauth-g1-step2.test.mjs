@@ -30,7 +30,7 @@ function setup({ interactionAcct, pinned, consentPresent = false, consentVersion
 }
 
 function args(over = {}) {
-  return { cookieUid: UID, interactionUid: UID, transactionId: TX, accountId: "acct-1", clientId: CLIENT, consentedAt: HANDOFF_CONSENTED, consentRef: REF, now: NOW, ...over };
+  return { cookieUid: UID, interactionUid: UID, transactionId: TX, accountId: "acct-1", clientId: CLIENT, consentedAt: HANDOFF_CONSENTED, consentRef: REF, resource: "https://mcp.example.test/mcp", scope: "mcp:read", now: NOW, ...over };
 }
 
 // 실패 뒤 행이 그대로인지 본다: 상호작용에 소비 표식이 없고, AuthTx가 열려 있고, 동의 행이 있으면 그 값 그대로다.
