@@ -244,7 +244,7 @@ describe("RPL-447 회귀 · 2단계가 보내는 실제 TransactWrite 입력은 
   // 2단계 시험 한 번을 돌리고, 보낸 TransactWrite 입력을 복사해 돌려준다(저장소 쓰기는 가짜가 실제로 한다).
   async function captureStep2(consentRow) {
     const ddb = createFakeDynamo({ schemas: { [STATE]: Object.freeze(["pk"]), [CONS]: Object.freeze(["pk"]) } });
-    ddb.rawPut(STATE, { pk: pkFor("Interaction", UID) });
+    ddb.rawPut(STATE, { pk: pkFor("Interaction", UID), scope: "mcp:read" });
     ddb.rawPut(CONS, { pk: authTxKey(TX), startedAt: NOW - 5, expiresAt: NOW + 300, epochAtStart: 0 });
     if (consentRow) ddb.rawPut(CONS, consentRow);
     const sent = [];

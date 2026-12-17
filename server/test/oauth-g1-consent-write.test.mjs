@@ -19,7 +19,7 @@ const REF = "ref-w-1";
 
 function setup({ consent } = {}) {
   const ddb = createFakeDynamo({ schemas: { [STATE]: Object.freeze(["pk"]), [CONS]: Object.freeze(["pk"]) } });
-  ddb.rawPut(STATE, { pk: pkFor("Interaction", UID) });
+  ddb.rawPut(STATE, { pk: pkFor("Interaction", UID), scope: "mcp:read" });
   ddb.rawPut(CONS, { pk: authTxKey(TX), startedAt: NOW - 5, expiresAt: NOW + 300, epochAtStart: 0 });
   if (consent) ddb.rawPut(CONS, { pk: consentKey(ACC, CLIENT), accountId: ACC, clientId: CLIENT, ...consent });
   // 시험 시계는 fixture의 NOW와 같은 축을 쓴다(기본 Date.now를 쓰면 1.7e9초 기준과 어긋나 전부 거부된다).
@@ -84,7 +84,7 @@ describe("G1 2단계 · 동의 저장 조건(f1·f2·f3·S6·TTL)", () => {
 
   test("쓰기 직전 재검사(f3): 판정 때는 69초(통과), 전송 직전 시계는 70초가 되면 거부하고 아무것도 쓰지 않는다", async () => {
     const ddb = createFakeDynamo({ schemas: { [STATE]: Object.freeze(["pk"]), [CONS]: Object.freeze(["pk"]) } });
-    ddb.rawPut(STATE, { pk: pkFor("Interaction", UID) });
+    ddb.rawPut(STATE, { pk: pkFor("Interaction", UID), scope: "mcp:read" });
     ddb.rawPut(CONS, { pk: authTxKey(TX), startedAt: NOW - 5, expiresAt: NOW + 300, epochAtStart: 0 });
     let calls = 0;
     // 판정은 요청의 now(NOW)로 한다: consentedAt = NOW−69 는 통과한다.
@@ -119,7 +119,7 @@ describe("RPL-447 m2 · 해제 마커가 있는 재동의: 확인기 결과와 �
   const disconnectedRow = (disconnectedAt = DISC) => ({ consentRef: "ref-old", consentedAt: NOW - 100, consentVersion: "v-old", disconnectedAt });
   function withFamily(familyComplete, consent = disconnectedRow()) {
     const ddb = createFakeDynamo({ schemas: { [STATE]: Object.freeze(["pk"]), [CONS]: Object.freeze(["pk"]) } });
-    ddb.rawPut(STATE, { pk: pkFor("Interaction", UID) });
+    ddb.rawPut(STATE, { pk: pkFor("Interaction", UID), scope: "mcp:read" });
     ddb.rawPut(CONS, { pk: authTxKey(TX), startedAt: NOW - 5, expiresAt: NOW + 300, epochAtStart: 0 });
     ddb.rawPut(CONS, { pk: consentKey(ACC, CLIENT), accountId: ACC, clientId: CLIENT, ...consent });
     const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW, familyComplete });
@@ -168,7 +168,7 @@ describe("RPL-447 m2 · 조립(loginDepsFromEnv)이 2단계에 familyComplete와
       [TOKEN]: Object.freeze(["pk"]), [CONS]: Object.freeze(["pk"]), [STATUS]: Object.freeze(["accountId"]), [HANDOFF]: Object.freeze(["nonceHash"]),
     } });
     // 로그인 상호작용 행과 열린 인가 트랜잭션(조립 경로의 저장소 이름을 쓴다).
-    ddb.rawPut(TOKEN, { pk: `LoginInteraction#${UID}`, purpose: "login", clientId: CLIENT });
+    ddb.rawPut(TOKEN, { pk: `LoginInteraction#${UID}`, purpose: "login", scope: "mcp:read", clientId: CLIENT });
     ddb.rawPut(CONS, { pk: authTxKey(TX), startedAt: NOW - 5, expiresAt: NOW + 300, epochAtStart: 0 });
     // 해제 마커가 있는 동의 행. backlinkTracked와 grantIds 부재는 "증명된 빈 Family"다(Grant 없음 → 확인 완료).
     ddb.rawPut(CONS, { pk: consentKey(ACC, CLIENT), accountId: ACC, clientId: CLIENT, consentRef: "ref-old", consentedAt: NOW - 100, consentVersion: "v-old", disconnectedAt: NOW - 200, backlinkTracked: true });

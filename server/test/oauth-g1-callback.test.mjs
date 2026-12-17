@@ -30,7 +30,7 @@ function setup({ cookie = COOKIE, pinned = false, consentVersion } = {}) {
     nonceHash: sha256Hex(NONCE), purpose: LOGIN_BRIDGE_PURPOSE, scope: "mcp:read", accountId: ACCOUNT, clientId: CLIENT, interactionUid: UID,
     bindingHash: bindingHash(BIND_SECRET, UID), createdAt: NOW - 1, expiresAt: NOW + 60, consentedAt: NOW - 2,
   });
-  ddb.rawPut(STATE, { pk: pkFor("Interaction", UID), uid: UID });
+  ddb.rawPut(STATE, { pk: pkFor("Interaction", UID), scope: "mcp:read", uid: UID });
   ddb.rawPut(CONS, {
     pk: authTxKey(TX), startedAt: NOW - 5, expiresAt: NOW + 300, epochAtStart: 0,
     ...(pinned ? { boundRef: "ref-old", boundAt: NOW - 100, boundVersion: "v-old" } : {}),

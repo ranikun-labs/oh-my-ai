@@ -177,9 +177,11 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
         TableName: stateTable,
         Key: { pk: interactionKey(interactionUid) },
         UpdateExpression: "SET #hc = :now, #acc = :acct, #cr = :cr, #ca = :ca, #vt = :vt",
-        ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#hc) AND (attribute_not_exists(#acc) OR #acc = :acct)",
-        ExpressionAttributeNames: { "#pk": "pk", "#hc": "handoffConsumedAt", "#acc": "accountId", "#cr": "consentRef", "#ca": "consentedAt", "#vt": "consentVersion" },
-        ExpressionAttributeValues: { ":now": now, ":acct": accountId, ":cr": bound.consentRef, ":ca": bound.consentedAt, ":vt": bound.consentVersion },
+        // MINOR-B1: 이 행(운영 조립에서는 LoginInteraction#uid, 로그인 시작이 정규화 scope를 최상위 속성으로 저장)의 scope가
+        // 이번 2단계가 근거로 삼은 scope와 정확히 같아야 한다. 다르거나 없으면 거부한다(fail-closed).
+        ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#hc) AND (attribute_not_exists(#acc) OR #acc = :acct) AND #sc = :scp",
+        ExpressionAttributeNames: { "#pk": "pk", "#hc": "handoffConsumedAt", "#acc": "accountId", "#cr": "consentRef", "#ca": "consentedAt", "#vt": "consentVersion", "#sc": "scope" },
+        ExpressionAttributeValues: { ":now": now, ":acct": accountId, ":cr": bound.consentRef, ":ca": bound.consentedAt, ":vt": bound.consentVersion, ":scp": scope },
       } });
       // (c) AuthTx 종료와 세대 고정. 이 쓰기가 성공해야 AS 세션을 만들 수 있다. 실패하면 새 /authorize로만 복구한다.
       const authTxUpdate = pinned

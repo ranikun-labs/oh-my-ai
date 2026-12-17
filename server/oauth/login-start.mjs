@@ -9,7 +9,7 @@
 // 같은 uid를 다시 열었을 때는 쿠키 비밀이 저장된 해시와 맞고 만료 전일 때만 같은 값으로 다시 302한다. 아니면 403이다(처음부터 다시 시작).
 // 저장소 장애는 503이다. 응답 본문과 로그에는 nonce·쿠키 값·bindingHash 원문을 넣지 않는다.
 import { BIND_COOKIE_NAME, bindCookieHeader, bindingHash, matchesStoredBindSecret, newBindSecret, storedBindSecretHash } from "./bind.mjs";
-import { readCookie, LOGIN_INTERACTION_PURPOSE } from "./identity-bridge.mjs";
+import { readCookie, LOGIN_INTERACTION_PURPOSE, LOGIN_CALLBACK_PATH, interactionCallbackCookies } from "./identity-bridge.mjs";
 import { normalizeScope } from "./scope-normalize.mjs";
 
 export const LOGIN_INTERACTION_PREFIX = "LoginInteraction#";
@@ -91,7 +91,7 @@ export function createLoginStart({ client, commands, tableName, identityLoginUrl
         && typeof rec.expiresAt === "number" && rec.expiresAt > at && matchesStoredBindSecret(existingCookie, rec.bindSecretHash);
       // 재진입도 저장된 rec.scope를 그대로 보낸다(요청 값으로 다시 만들지 않는다). 저장값이 정규 형태가 아니면 거부한다.
       if (sameBrowser && normalizeScope(rec.scope) !== rec.scope) return denied();
-      return sameBrowser ? redirect(uid, clientId, rec.scope, existingCookie, []) : denied();
+      return sameBrowser ? redirect(uid, clientId, rec.scope, existingCookie, interactionCallbackCookies(headers, LOGIN_CALLBACK_PATH, LOGIN_INTERACTION_TTL_SECONDS)) : denied();
     }
 
     const secret = newSecret();
@@ -117,6 +117,6 @@ export function createLoginStart({ client, commands, tableName, identityLoginUrl
       if (err?.name === "ConditionalCheckFailedException") return denied(); // 동시에 다른 요청이 먼저 썼다
       return unavailable();
     }
-    return redirect(uid, clientId, scope, secret, [bindCookieHeader(secret)]);
+    return redirect(uid, clientId, scope, secret, [bindCookieHeader(secret), ...interactionCallbackCookies(headers, LOGIN_CALLBACK_PATH, LOGIN_INTERACTION_TTL_SECONDS)]);
   };
 }

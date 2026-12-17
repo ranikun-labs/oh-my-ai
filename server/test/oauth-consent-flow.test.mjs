@@ -151,7 +151,7 @@ function simulateLoginStart(ddb, c, uid, nonce = NONCE, consentedAt = undefined)
     consentedAt = typeof row?.consentedAt === "number" ? Math.max(now() + 1, row.consentedAt + 1) : now() + 1;
   }
   ddb.rawPut(INTERACTION, {
-    pk: `LoginInteraction#${uid}`, purpose: "login", clientId: CLIENT_ID,
+    pk: `LoginInteraction#${uid}`, purpose: "login", scope: "mcp:read", clientId: CLIENT_ID,
     bindSecretHash: storedBindSecretHash(BIND_SECRET), expiresAt: now() + 600,
   });
   ddb.rawPut(HANDOFF, {
@@ -657,7 +657,7 @@ describe("설계 검수 · 테스트 3 다른 계정 변형 (실제 provider)", 
     assert.equal(started.status, 303);
     const uid = uidOf(started.location);
     ddb.rawPut(INTERACTION, {
-      pk: `LoginInteraction#${uid}`, purpose: "login", clientId: CLIENT_ID,
+      pk: `LoginInteraction#${uid}`, purpose: "login", scope: "mcp:read", clientId: CLIENT_ID,
       bindSecretHash: storedBindSecretHash(BIND_SECRET), expiresAt: now() + 600,
     });
     ddb.rawPut(HANDOFF, {

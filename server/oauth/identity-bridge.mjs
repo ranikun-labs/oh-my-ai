@@ -124,6 +124,32 @@ export const INTERACTION_COOKIE = "_interaction";
 // 서버 interaction 레코드의 purpose(로그인 경로). 해제 경로의 "disconnect"와 구분한다.
 export const LOGIN_INTERACTION_PURPOSE = "login";
 
+export const INTERACTION_SIG_COOKIE = "_interaction.sig";
+const COOKIE_VALUE_RE = /^[A-Za-z0-9_-]{1,512}$/;
+const CALLBACK_COOKIE_ATTRS = "HttpOnly; Secure; SameSite=Lax";
+
+/**
+ * 로그인 콜백 전용 interaction 쿠키 사본(D-8). oidc-provider는 _interaction 쿠키의 Path를 상호작용 화면 경로(/interaction/<uid>)로 정해서,
+ * 고정 콜백 경로(/oauth/login/callback, 계약 §10.2 로그인 콜백 계약 D4)로 돌아오는 브라우저 요청에는 이 쿠키가 실리지 않는다.
+ * 그래서 로그인 시작 응답(상호작용 경로 위, 브라우저가 쿠키 두 개를 보낸 요청)에서 받은 서명 쿠키 값을 **그대로** 콜백 경로 한 곳에만 다시 내린다.
+ * 서명은 건드리지 않으므로 새로 만드는 값이 없다. 원래 쿠키의 Path는 넓히지 않고, __Host-devai_bind(Path=/) 결합과 bindingHash 재계산은 그대로다.
+ * 값 형식이 이상하거나 한쪽이 없으면 빈 배열이다(콜백이 쿠키 없음으로 403 — fail-closed).
+ * @returns {string[]} Set-Cookie 문자열 목록
+ */
+export function interactionCallbackCookies(headers, callbackPath, maxAgeSeconds) {
+  const uid = readCookie(headers, INTERACTION_COOKIE);
+  const sig = readCookie(headers, INTERACTION_SIG_COOKIE);
+  if (typeof uid !== "string" || typeof sig !== "string" || !COOKIE_VALUE_RE.test(uid) || !COOKIE_VALUE_RE.test(sig)) return [];
+  const attrs = `Path=${callbackPath}; Max-Age=${maxAgeSeconds}; ${CALLBACK_COOKIE_ATTRS}`;
+  return [`${INTERACTION_COOKIE}=${uid}; ${attrs}`, `${INTERACTION_SIG_COOKIE}=${sig}; ${attrs}`];
+}
+
+/** 콜백이 끝난 뒤 위 사본을 지운다. */
+export function clearInteractionCallbackCookies(callbackPath) {
+  const attrs = `Path=${callbackPath}; Max-Age=0; ${CALLBACK_COOKIE_ATTRS}`;
+  return [`${INTERACTION_COOKIE}=; ${attrs}`, `${INTERACTION_SIG_COOKIE}=; ${attrs}`];
+}
+
 /** Cookie 헤더에서 이름이 같은 값만 꺼낸다. 없으면 undefined. */
 export function readCookie(headers, name) {
   const raw = typeof headers?.cookie === "string" ? headers.cookie : "";
@@ -227,6 +253,8 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
       if (err instanceof StorageUnavailableError) return storageUnavailableResponse();
       throw err;
     }
-    return finishInteraction({ uid: cookieUid, accountId: result.accountId, clientId: result.clientId, invokeNode });
+    const done = await finishInteraction({ uid: cookieUid, accountId: result.accountId, clientId: result.clientId, invokeNode });
+    // 콜백 전용 쿠키 사본은 쓰임이 끝났으므로 지운다(원래 경로 쿠키는 provider가 지운다).
+    return { ...done, cookies: [...(Array.isArray(done?.cookies) ? done.cookies : []), ...clearInteractionCallbackCookies(callbackPath)] };
   };
 }
