@@ -35,10 +35,24 @@ public final class LocalApiGatewayShim {
     public static void main(String[] args) throws Exception {
         int port = Integer.parseInt(args.length > 0 ? args[0] : "18081");
         // 실제 핸들러를 리플렉션으로 만든다(클래스 초기화 때 Spring 컨텍스트가 뜬다. Lambda init 단계와 같다).
-        Class<?> type = Class.forName("com.ranikunlabs.platform.core.lambda.StreamLambdaHandler");
-        Object handler = type.getDeclaredConstructor().newInstance();
-        var invoke = type.getMethod("handleRequest", java.io.InputStream.class, java.io.OutputStream.class,
-                Class.forName("com.amazonaws.services.lambda.runtime.Context"));
+        Class<?> ctxType = Class.forName("com.amazonaws.services.lambda.runtime.Context");
+        String profile = System.getenv("SHIM_PROFILE_ONLY");
+        Object handler;
+        java.lang.reflect.Method invoke;
+        if (profile == null || profile.isBlank()) {
+            Class<?> type = Class.forName("com.ranikunlabs.platform.core.lambda.StreamLambdaHandler");
+            handler = type.getDeclaredConstructor().newInstance();
+            invoke = type.getMethod("handleRequest", java.io.InputStream.class, java.io.OutputStream.class, ctxType);
+        } else {
+            // SHIM_PROFILE_ONLY=<name>: StreamLambdaHandler가 강제하는 lambda 프로필을 쓰지 않고 같은 컨테이너(SpringBootLambdaContainerHandler)를
+            // 지정한 프로필 하나로 만든다. DEV 전용 발송 어댑터 가드가 "모든 활성 프로필이 dev·local·test"를 요구해 lambda 프로필과 함께는 기동하지 못하기 때문이다
+            // (RESULTS-LOCAL 결함 D-6). lambda 설정 파일은 SPRING_CONFIG_IMPORT로 가져온다.
+            Class<?> app = Class.forName("com.ranikunlabs.platform.core.PlatformCoreApplication");
+            Class<?> c = Class.forName("com.amazonaws.serverless.proxy.spring.SpringBootLambdaContainerHandler");
+            handler = c.getMethod("getAwsProxyHandler", Class.class, String[].class).invoke(null, app, new String[] {profile});
+            invoke = c.getMethod("proxyStream", java.io.InputStream.class, java.io.OutputStream.class, ctxType);
+        }
+        var invokeFinal = invoke;
         Object context = context();
 
         HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 0);
@@ -48,7 +62,7 @@ public final class LocalApiGatewayShim {
                 byte[] event = toEvent(exchange);
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
                 try {
-                    invoke.invoke(handler, new ByteArrayInputStream(event), out, context);
+                    invokeFinal.invoke(handler, new ByteArrayInputStream(event), out, context);
                 } catch (java.lang.reflect.InvocationTargetException e) {
                     respond(exchange, 502, "{\"shim\":\"handler threw\"}".getBytes(StandardCharsets.UTF_8), Map.of());
                     return;

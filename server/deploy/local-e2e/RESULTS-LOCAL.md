@@ -123,3 +123,80 @@ CORS 없음(현재 코드·인프라 그대로, `CORS=0`): B3a(브라우저 fetc
 
 - 인증 코드 만료·최대 시도 횟수 초과·재발송 쿨다운, refresh 만료, Access 만료: 시간 경과 또는 시간 주입이 필요하다. `MAX_ATTEMPTS`·`CODE_TTL_SECONDS`·`RESEND_COOLDOWN_SECONDS` 환경변수로 짧게 줄여 후속 실행할 수 있다(`run-identity.sh`).
 - 가입 후 `pending-window`(미인증 계정 선점 해제) 경과 시나리오.
+
+---
+
+# 2차 결과 (새 HEAD)
+
+- 조합한 SHA: platform-services 인증 API `e1a30ca09fb8d6a05ff101a634bc0488037cc4a6` + Lambda 실행부 `914c76c1`의 로컬 merge `356722f993165e20c8836097dfee3862caa69240`(`integ/RPL-446-local-auth2`, 충돌 없음, push 안 함) / FE `24702174847fb8c74334255832cc5e3267627995` / oh-my-ai 서버 `035af491`(1차와 같음). `lock.env`가 이 값이다.
+- 게이트웨이는 `CORS=0`(CORS 가정 끔)로 띄웠다. 로컬 게이트웨이는 CORS 헤더를 덧붙이지 않는다.
+- 1차 결과(위)는 그대로 둔다. 1차와 2차 사이에 인증 API가 바뀐 사항: CORS를 Identity가 직접 응답, 인증 코드 시도 상한·쿨다운 추가.
+
+## 2.1 D-1 CORS 해결 여부: 해결됨 (LOCAL 기준)
+
+| ID | 확인 | 결과 | 근거 |
+|---|---|---|---|
+| R2-CORS-1 | 게이트웨이가 CORS 헤더를 덧붙이지 않고, 응답 헤더가 중복되지 않음 | PASS | `CORS=0`로 curl: 허용 Origin의 프리플라이트 200에 `access-control-allow-origin`·`-credentials: true`·`-methods: POST,OPTIONS`·`-headers: content-type`·`-max-age: 600`이 각 1개씩. 실제 POST(401)에도 ACAO 1개 |
+| R2-CORS-2 | 허용되지 않은 Origin | PASS | 프리플라이트 403, POST 403 평문 `Invalid CORS request`, ACAO 없음 |
+| R2-CORS-3 | CORS 가정 없이 브라우저 가입부터 로그아웃까지 | PASS | 아래 2.3(B3a~B5c 전부 PASS) |
+
+변경 관측: 허용되지 않은 Origin의 응답이 이전의 JSON `CSRF_INVALID`에서 CORS 필터의 평문 403으로 바뀌었다(Origin 없는 요청 F2b는 이전처럼 403). 시험 F2 기준을 "403 + 쿠키 없음 + ACAO 없음"으로 바꿨다(거부 판정은 같고 응답 형식 변경에 맞춘 것). 계약이 `CSRF_INVALID` 본문을 요구하면 불일치다(계약 확인 필요).
+
+## 2.2 인증 HTTP API 다시 실행 (`auth-e2e.mjs`): 21/21 PASS
+
+1차와 같은 21건이 모두 PASS했다(가입, 중복 가입 3종, 인증 전 거부, 틀린 코드, 인증, 틀린 비밀번호, Origin 거부 2종, 로그인·쿠키 속성·JWT 형식, refresh 회전, 옛 refresh 재사용과 가족 폐기, 로그아웃과 그 뒤 거부, 동시 refresh 8회 중 200 정확히 1회, 로그아웃·refresh 경쟁). F4b가 약한 증거라는 점도 같다.
+
+## 2.3 브라우저 (`fe-browser-e2e.mjs`, CORS 가정 끔): 11/11 PASS
+
+| ID | 결과 | 비고 |
+|---|---|---|
+| B1·B2·B2b | PASS | 1차와 같음 |
+| B2c FE가 OAuth 진입 쿼리(scope 포함)를 받아들임 | **PASS** (1차 FAIL) | 알려진 결함 K-1 해결 확인 |
+| B3a·B3b 브라우저 fetch 가입·인증 | PASS | CORS 가정 없이 통과 |
+| B4a 로그인 제출 → refresh 쿠키 | PASS | HttpOnly·Secure·SameSite=Lax·Path=/api/v1/auth/dev-ai/session |
+| B4b 로그인 뒤 `/oauth/consent` 이동 | **PASS** (1차 NOT_RUN) | OAuth 진입값이 FE까지 이어짐 |
+| B5a~c refresh·로그아웃·로그아웃 뒤 거부 | PASS | 200, 쿠키 삭제, 401 |
+
+OAuth 시작 구간(`probe-oauth-start.sh`)도 4건 PASS(1차와 같음).
+
+## 2.4 시도 상한·쿨다운·코드 만료 (`attempts-e2e.mjs`, MAX_ATTEMPTS=3, COOLDOWN=1초, CODE_TTL=6초)
+
+| ID | 시나리오 | 결과 | 근거 |
+|---|---|---|---|
+| T1a | 동시 오답 9회 | PASS | 전부 400 |
+| T1b | 상한(3회) 소진 뒤 올바른 코드 | PASS | 400(거부) |
+| T2a~c | 소진 뒤 재발급 시도 | 관측(INFO) | 쿨다운 경과 후 재요청은 202지만 **새 코드가 발급되지 않았고**, 그 뒤 올바른 코드 확인은 400. 코드 TTL이 지난 뒤 재요청·확인도 복구되지 않았다. 즉 상한을 소진한 계정은 이 관측 시간(약 8초 이상) 안에서 재발급으로 풀리지 않는다("재발급 뒤에도 누적" 쪽). 영구 잠금인지는 확인하지 못했다 |
+| T3a | 쿨다운 안 즉시 재요청 | PASS | 202, 코드 불변 |
+| T3b | 쿨다운 경과 뒤 재요청 | PASS | 코드 변경 |
+| T4a | 코드 만료(6초) 뒤 올바른 코드 | PASS | 400 |
+| T4b | 대조군: 만료 전 올바른 코드 | PASS | 200 |
+
+## 2.5 OAuth 동의 단계 (한 번만 시도, `consent-attempt.mjs`): BLOCKED
+
+- 브라우저로 OAuth 시작 → 로그인(UI) → `/oauth/consent` 도착까지 PASS(`authorize 303 → interaction 302 → session/login 200`).
+- 동의 화면의 버튼이 `허용하기 · 준비 중`, `거부하기 · 준비 중`으로 **비활성**이다. 클릭이 30초 타임아웃으로 실패했고, 그 사이 브라우저는 동의 관련 API·OAuth 요청을 한 번도 보내지 않았다. 즉 막힌 구간은 FE 동의 화면의 준비 중 상태(FE 가용성 상수 계열, 이 하네스는 해당 상수를 켜지 않았다)이며 Identity 동의 컨트롤러까지 가지 못했다.
+- 따라서 Identity 동의 컨트롤러(Bearer 연결 미완)는 이번에도 도달하지 못했다. 이후(코드 발급·토큰·MCP 도구 호출·OAuth refresh·회수)는 BLOCKED이며 진단을 반복하지 않았다.
+
+## 2.6 D-2 집계 health: 그대로 (FAIL)
+
+`/actuator/health` 503, liveness·readiness는 UP. 1차와 같다.
+
+## 2.7 2차에서 새로 찾은 결함
+
+| ID | 위치 | 증상 | 추정 원인 |
+|---|---|---|---|
+| D-6 | platform-services `DevAiEnvironmentGuard` × `StreamLambdaHandler` | `StreamLambdaHandler`가 lambda 프로필을 강제하는데, 새 인증 API는 `sender=dev`일 때 "모든 활성 프로필이 dev·local·test"를 요구한다. 그래서 **Lambda 핸들러 그대로는 `sender=dev`로 기동하지 못한다**(메시지: the DEV-only verification sender must not start unless every active profile is dev, local, or test). DEV Lambda에서 시험 전용 발송 어댑터를 쓰는 경로가 이대로는 불가능하다 | 프로필 목록이 lambda 하나로 고정됨. 해결은 제품 쪽 설계 몫이다 |
+| D-7 | 인증 API 시도 상한 | 시도 상한을 소진하면 재요청(202)에도 새 코드가 나가지 않고 확인이 계속 거부된다(관측 약 8초). 영구 잠금이면 loginId를 아는 제3자가 미인증 계정을 잠가 가입을 방해할 수 있다 | 확인 필요(계약의 잠금 해제 조건) |
+
+D-6 우회(하네스 쪽): `SHIM_PROFILE_ONLY=local`로 같은 `SpringBootLambdaContainerHandler`를 local 프로필 하나로 만들고 `SPRING_CONFIG_IMPORT=classpath:application-lambda.yml`로 lambda 설정을 가져왔다. 이 실행은 `StreamLambdaHandler` 클래스 자체가 아니라 같은 컨테이너·같은 앱을 쓴다.
+
+## 2.8 2차 요약
+
+| 구간 | PASS | FAIL | NOT_RUN/BLOCKED |
+|---|---|---|---|
+| 인증 API | 21 | 0 | 0 |
+| 브라우저(CORS 가정 끔) | 11 | 0 | 0 |
+| OAuth 시작·MCP 거부 | 4 | 0 | 0 |
+| 시도 상한·쿨다운·만료 | 6(+INFO 3) | 0 | 0 |
+| 집계 health | 0 | 1 | 0 |
+| 동의 이후(코드·토큰·MCP 호출·OAuth refresh·회수) | 0 | 0 | BLOCKED(FE 동의 화면 준비 중 + Identity 동의 Bearer 미연결) |

@@ -101,7 +101,8 @@ check("A4", "올바른 코드로 인증 완료", r.status === 200 && r.json?.sta
 r = await call("POST", `${BASE}/session/login`, { body: { loginId, password: `${password}x` } });
 check("F3", "틀린 비밀번호 거부", r.status === 401, `status=${r.status} error=${r.json?.error}`);
 r = await call("POST", `${BASE}/session/login`, { body: { loginId, password }, origin: "https://evil.example" });
-check("F2", "승인되지 않은 Origin 거부(CSRF)", r.status === 403 && r.json?.error === "CSRF_INVALID" && !refreshPair(r.setCookie), `status=${r.status} error=${r.json?.error}`);
+check("F2", "승인되지 않은 Origin 거부(403, 쿠키 없음, CORS 허용 헤더 없음)", r.status === 403 && !refreshPair(r.setCookie) && !r.headers["access-control-allow-origin"],
+  `status=${r.status} error=${r.json?.error ?? "(JSON 본문 없음: 인증 API의 CORS 필터가 먼저 거부, 본문은 평문)"} ACAO=${r.headers["access-control-allow-origin"] ?? "none"}`);
 r = await call("POST", `${BASE}/session/login`, { body: { loginId, password }, origin: null });
 check("F2b", "Origin 없는 로그인 거부", r.status === 403, `status=${r.status}`);
 
