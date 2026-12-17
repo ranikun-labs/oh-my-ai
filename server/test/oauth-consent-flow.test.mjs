@@ -1091,4 +1091,3 @@ describe("O472-R12 · 기존 Grant가 있어도 유효 동의가 없으면 동�
     assert.equal(r.step === "other" ? r.code : null, null, "해제된 동의로는 코드를 내지 않는다");
   });
 });
-
