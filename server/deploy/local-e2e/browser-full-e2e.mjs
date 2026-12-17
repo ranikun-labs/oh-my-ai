@@ -365,7 +365,7 @@ try {
       const ecTry = await exch(ec.code, ec.pk);
       const snapD = await snapState(subE);
       const ecIds = snapA.codes.map((c) => c.id), ecNow = snapD.codes.filter((c) => ecIds.includes(c.id));
-      const genChanged = d1.epoch !== d2.epoch || String(d1.consent).split(" ")[0] !== String(d2.consent).split(" ")[0]; // 세대 전환: ClientEpoch 또는 consentVersion 변화
+      const genChanged = d1.epoch !== d2.epoch && String(d1.consent).split(" ")[0] !== String(d2.consent).split(" ")[0]; // 세대 전환: ClientEpoch와 consentVersion이 둘 다 변함
       const ec2Ids = snapB.codes.map((c) => c.id).filter((id) => !ecIds.includes(id));
       let e1Done = false;
       const emitE1 = (afterControl) => {
@@ -452,21 +452,24 @@ try {
       const known = new Set((await scanTokens()).map((i) => i.pk.S));
       const peekIds = [X.loginId, Y.loginId];
       let sw = await authorizeInBrowser(Y, { state: "sw1", peekIds });
-      if (!sw.code) { const sw2 = await authorizeInBrowser(Y, { state: "sw2", reconsent: false, peekIds }); sw = { ...sw2, endNote: sw.endNote || sw2.endNote, steps: [...new Set([...sw.steps, ...sw2.steps])], consentMentions: [...new Set([...sw.consentMentions, ...sw2.consentMentions])] }; }
+      if (!sw.code) { const sw2 = await authorizeInBrowser(Y, { state: "sw2", reconsent: false, peekIds }); sw = { ...sw2, endNote: sw.endNote || sw2.endNote, trace: [...(sw.trace ?? []), ...(sw2.trace ?? [])], steps: [...new Set([...sw.steps, ...sw2.steps])], consentMentions: [...new Set([...sw.consentMentions, ...sw2.consentMentions])] }; }
       const loginRequired = sw.steps.includes("login");
       const mention = (id) => sw.consentMentions.includes(id);
-      let owner = "코드 없음";
+      let owner = "코드 없음"; let tkStatus = null;
       if (sw.code) {
-        const tk = await exch(sw.code, sw.pk);
+        const tk = await exch(sw.code, sw.pk); tkStatus = tk.status;
         const subX = jwtSub((await F.login(X)).access), subY = jwtSub((await F.login(Y)).access);
         const owners = (await newTokenOwners(known));
         owner = owners.length === 0 ? "토큰 항목 없음" : owners.every((o) => o === subY) ? "Y(새 로그인 계정)" : owners.every((o) => o === subX) ? "X(이전 계정)" : "혼합";
         void tk;
       }
       const note = `로그아웃=${lo.status} 로그인 요구=${loginRequired} steps=${sw.steps.join(",") || "-"} 코드 발급 대상=${owner} 세션 종료 확인 화면=${sw.endNote || "-"} 동의 화면에 표시된 계정: X=${mention(X.loginId)} Y=${mention(Y.loginId)}(동의 화면을 거치지 않았으면 둘 다 false)`;
-      if (owner.startsWith("X")) rec("B-ACCT-SWITCH 계정 전환 뒤 연결: 이전 계정으로 코드 발급(계정 혼동, 계약 판단 대기)", "FAIL", note);
-      else if (owner.startsWith("Y") || loginRequired) rec("B-ACCT-SWITCH 계정 전환 뒤 연결: 새 계정으로 발급되거나 로그인을 다시 요구", "PASS", note);
-      else rec("B-ACCT-SWITCH 계정 전환 뒤 연결(관측)", "INFO", note);
+      // SAFE: 이전 계정 X로 코드나 토큰이 발급되지 않아야 한다(발급되면 계정 혼동).
+      rec("B-ACCT-SWITCH-SAFE 계정 전환 뒤 이전 계정 X로 코드·토큰이 발급되지 않음", owner.startsWith("X") || owner === "혼합" ? "FAIL" : "PASS", note);
+      // COMPLETE: Y로 코드가 발급되고 교환한 토큰의 accountId가 Y의 sub와 같을 때만 PASS. 사용자에게 보이는 연결 실패를 가리지 않도록 그 밖은 모두 FAIL이다.
+      const endHops = (sw.trace ?? []).filter((t) => t.includes("session/end")).join(" | ") || "-";
+      const completeOk = !!sw.code && owner.startsWith("Y") && tkStatus === 200;
+      rec("B-ACCT-SWITCH-COMPLETE 계정 전환 뒤 새 계정 Y로 연결이 끝나고 토큰의 accountId가 Y의 sub와 같음", completeOk ? "PASS" : "FAIL", completeOk ? note : `기대=Y로 코드 발급 + 교환 200 + 토큰 accountId가 Y의 sub. 실제=코드 ${sw.code ? "발급" : "없음"}, 교환=${tkStatus ?? "-"}, 토큰 대상=${owner}. 종착 요청=${endHops} 종착 화면=${sw.endNote || "-"}. 제품 결함 MAJOR(OAuth 검수: oidc-provider가 form_post로 자동 POST하는데 lambda-entry가 Origin을 이유로 403을 냄, 막다른 화면). 결함이 고쳐지기 전에는 INFO·BLOCKED로 낮추지 않는다. 상세: ${note}`);
       rec("B-ACCT-SWITCH-NO 세션 종료 확인 화면에서 '아니오'(계속 로그인 유지) 경로(진단)", "INFO", `NOT_RUN: ${sw.steps.includes("session_end") ? `이번 실행의 확인 화면 정보=${sw.endNote}. 화면에 선택할 버튼이 없거나 '아니오' 버튼이 확인되지 않으면 시험할 수 없다. 버튼이 확인되면 같은 흐름에서 그 버튼을 누르는 별도 실행이 필요하다(이번에는 구현하지 않음)` : "세션 종료 확인 화면에 도달하지 않음"}`);
     }
   }
