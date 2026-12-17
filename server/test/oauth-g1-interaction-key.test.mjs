@@ -29,7 +29,7 @@ describe("G1 2단계 · Interaction 행 키 일치", () => {
     await adapter.upsert(UID, { clientId: CLIENT, purpose: "login" }, 600);
     ddb.rawPut(CONS, { pk: authTxKey(TX), startedAt: NOW - 5, expiresAt: NOW + 300, epochAtStart: 0 });
     const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS });
-    await step2.commit({ cookieUid: UID, interactionUid: UID, transactionId: TX, accountId: "acct-1", clientId: CLIENT, consentedAt: NOW - 3, consentRef: "ref-key-1", now: NOW });
+    await step2.commit({ cookieUid: UID, interactionUid: UID, transactionId: TX, accountId: "acct-1", clientId: CLIENT, consentedAt: NOW - 3, consentRef: "ref-key-1", resource: "https://mcp.example.test/mcp", scope: "mcp:read", now: NOW });
     const row = ddb.rawGet(STATE, { pk: `Interaction#${UID}` });
     assert.equal(row.handoffConsumedAt, NOW);
     assert.equal(row.accountId, "acct-1");

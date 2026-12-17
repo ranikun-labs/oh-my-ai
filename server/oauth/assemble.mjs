@@ -248,12 +248,13 @@ export async function assembleOAuthLambda(env, deps) {
     // 로그인 완료: login_bridge 소비자와 경로·nonce 파라미터 설정이 모두 있을 때만 연결한다. 없으면 interaction 경로는 503이다.
     // 완료는 provider.interactionFinished를 Node req·res로 호출해 303 응답(세션 쿠키 포함)을 받는다.
     // 서버 interaction 읽기(loginLoadInteraction)는 필수다. 로그인 시작 경로가 쿠키와 레코드를 발급하는 일은 Lambda 연결 PR 범위다.
-    const loginHandler = deps.loginBridge && deps.loginCallbackPath && deps.loginNonceParam && typeof deps.loginLoadInteraction === "function"
+    const loginHandler = deps.loginBridge && deps.loginCallbackPath && deps.loginNonceParam && typeof deps.loginLoadInteraction === "function" && deps.loginStep2
       ? createLoginInteractionHandler({
         consumer: deps.loginBridge,
         callbackPath: deps.loginCallbackPath,
         nonceParam: deps.loginNonceParam,
         loadInteraction: deps.loginLoadInteraction,
+        step2: deps.loginStep2,
         now,
         finishInteraction: ({ accountId, invokeNode }) => {
           if (typeof invokeNode !== "function") throw new Error("invokeNode가 없다");
