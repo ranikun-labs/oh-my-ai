@@ -189,6 +189,42 @@ rejects a new Attempt for that Candidate/action even if the Claim is cleared and
 the Candidate revision changes. UNKNOWN stays blocked pending authoritative
 outcome reconciliation and an approved Result/Checkpoint contract.
 
+## 반복 실패 장부 (Repeated failure ledger)
+
+Purpose: stop a Writer from re-fixing the same root cause in a loop. The earlier
+rule (`decideTwoFailureStop`) needs the previous failures as input, but no
+component stored them, so a repeat of the same invariant was never seen. The
+ledger is that missing history.
+
+- Storage: `scripts/lib/failure-ledger.mjs` writes one file per worktree under the
+  user-local state root (`resolveUserLocalStateLocation`). Writes run under
+  `withPhysicalStateLock`. The events are logically append-only: nothing is
+  edited or deleted. `clear` appends an audit event instead of removing rows.
+  The physical file is rewritten atomically under the lock.
+- Entry fields: `scope` (task or Jira key), `source` (`writer` | `review` | `ci`),
+  `invariant_key`, `class`, `strategy` (one line), optional `head_sha`, and a
+  timestamp. Prompts, command output, and secrets are not stored. Unknown fields
+  are dropped. Each scope has an entry cap.
+- `invariant_key` format: lowercase letters, digits, `:`, `-`, `_`, with a length
+  cap. A missing key returns `UNKNOWN` (key missing). It is not a STOP.
+- Counting is per `(scope, invariant_key)`. Different keys never count against
+  each other, so a new independent defect is not a stop. There is no mechanical
+  round limit.
+- The decision is always `decideTwoFailureStop`. It is not reimplemented.
+  - 2nd occurrence of the same key under the same strategy: `STOP`, with a
+    CRITICAL_REPORT from the CLI (exit code 2).
+  - `approach-change` (by, reason, new_strategy, ref) is recorded as an audit
+    event. It restarts the count for that key from the new strategy.
+  - 2nd occurrence of the same key under the new strategy: `CHECKPOINT`
+    (independent design review), not a retry.
+- `clear` (by, reason) is an audit event. It starts a new segment for the scope.
+- A CRITICAL_REPORT is an input for the Owner. It is not a request for Owner
+  approval. The new strategy is the `approach-change` value, or
+  "미정 — 다음 위임 전 approach-change 필요" if none exists.
+- Limits: the ledger does not run a retry, does not read Git or CI state, and
+  does not prove the root cause. It only counts what callers record. The state
+  lives in the user-local directory, so it is not shared across machines.
+
 ## Checkpoint evidence reuse
 
 assessCheckpointResume(checkpoint, current, verifier) is eligible only when:
