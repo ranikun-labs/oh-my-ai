@@ -271,7 +271,8 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
       try {
         await detachBrowserSession({ uid: cookieUid });
       } catch (err) {
-        if (err instanceof StorageUnavailableError) return storageUnavailableResponse();
+        // 2단계는 이미 커밋됐다. 저장소 장애면 재시도가 성공하지 못하므로 503 대신 재연결 안내(403)로 닫는다(새 /authorize로 다시 시작).
+        if (err instanceof StorageUnavailableError) return restartDenied();
         throw err;
       }
       detachedCookies = clearBrowserSessionCookies();

@@ -107,10 +107,11 @@ describe("계정 전환 · 로그인 완료 콜백은 이전 브라우저 세션
     assert.ok(expired.every((c) => /Max-Age=0/.test(c) && /Path=\//.test(c) && /Secure/.test(c) && /HttpOnly/.test(c)));
   });
 
-  test("분리 저장 실패: 세션을 완료하지 않고 503으로 닫는다(JSON 세션 없음, 이전 계정으로 코드 없음)", async () => {
+  test("분리 저장 실패: 세션을 완료하지 않고 재연결 안내(403, 브라우저면 HTML)로 닫는다(JSON 세션 없음, 이전 계정으로 코드 없음)", async () => {
+    // 2단계는 이미 커밋됐으므로 503 재시도는 성공하지 못한다. 그래서 새 /authorize 재시작 안내(403)로 바꿨다(RPL-447 MINOR-6).
     const { handler, order } = callbackHarness({ detach: async () => { throw new StorageUnavailableError(new Error("throttled")); } });
     const r = await handler(cbInput("; _session=OLD"));
-    assert.equal(r.statusCode, 503);
+    assert.equal(r.statusCode, 403);
     assert.ok(!order.some((x) => x.startsWith("finish")), "분리 실패면 세션 완료 주입을 부르지 않는다");
   });
 

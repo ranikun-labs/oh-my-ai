@@ -201,14 +201,15 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
       // (ii) 재인증 뒤 재개용 새 인가 트랜잭션. 같은 쓰기에서 옛 트랜잭션을 닫으므로 둘 중 하나만 반영되는 상태가 없다.
       // 새 트랜잭션은 같은 상호작용(uid)·재인증된 계정·클라이언트·resource·scope에 묶인다. 1회용(발급 기록 전까지)이며 수명은 옛 트랜잭션과 같다.
       // 동의 표식의 주인은 옛 트랜잭션(parentCid)이므로, 이 쓰기가 남긴 표식은 새 트랜잭션의 자기 쓰기로 본다.
-      ops.push({ Put: {
+      // 새 권한(PutItem)을 늘리지 않으려고 UpdateItem + attribute_not_exists로 쓴다(markAuthorizationStart와 같은 방식, DEC-141).
+      // ttl은 물리 삭제 보조용이고, 논리 만료 판정은 expiresAt 조건으로 한다.
+      ops.push({ Update: {
         TableName: consentTable,
-        Item: {
-          pk: authTxKey(continuationTxId(transactionId)), startedAt: now, startedAtMs: changedAt, epochAtStart: curEpoch,
-          expiresAt: tx.expiresAt, parentCid: transactionId, loginUid: interactionUid, accountId, clientId, resource, scope,
-        },
+        Key: { pk: authTxKey(continuationTxId(transactionId)) },
+        UpdateExpression: "SET #st = :st, #sm = :sm, #ea = :ea, #ex = :ex, #ttl = :ttl, #pc = :pc, #lu = :lu, #ac = :ac, #cl = :cl, #rs = :rs, #sc = :sc",
         ConditionExpression: "attribute_not_exists(#pk)",
-        ExpressionAttributeNames: { "#pk": "pk" },
+        ExpressionAttributeNames: { "#pk": "pk", "#st": "startedAt", "#sm": "startedAtMs", "#ea": "epochAtStart", "#ex": "expiresAt", "#ttl": "ttl", "#pc": "parentCid", "#lu": "loginUid", "#ac": "accountId", "#cl": "clientId", "#rs": "resource", "#sc": "scope" },
+        ExpressionAttributeValues: { ":st": now, ":sm": changedAt, ":ea": curEpoch, ":ex": tx.expiresAt, ":ttl": tx.expiresAt, ":pc": transactionId, ":lu": interactionUid, ":ac": accountId, ":cl": clientId, ":rs": resource, ":sc": scope },
       } });
 
       // (f3) 쓰기 직전 재검사: 판정 때의 시각과 별도로 시계를 다시 읽어 신선도를 본다. 통과하지 못하면 쓰지 않는다(fail-closed).

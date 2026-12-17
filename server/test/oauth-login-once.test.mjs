@@ -1,3 +1,4 @@
+// [폐기: DEC-168, 런타임 미사용] 이 시험은 폐기된 1회용 표식 모듈(oauth/login-once.mjs)을 검증한다. 런타임 경로와 무관하다. 이력 보존용으로 남긴다.
 // 로그인 1회용 세션 표식 시험 (RPL-447, 독립 검수 MAJOR 보강): 창(300초) 안에서도 직전 사용자의 세션이 재사용되면 안 된다.
 // 시나리오: A 연결 → 즉시 FE 로그아웃 → C 로그인 → /authorize. A 계정으로 code가 발급되지 않아야 한다.
 import assert from "node:assert/strict";
