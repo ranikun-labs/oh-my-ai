@@ -170,6 +170,34 @@ describe("G3 로그인 시작: 필수 설정이 모두 있을 때", () => {
     assert.equal(replay.status, 403);
   });
 
+  test("R5-m1 통합 · code를 받은 뒤 새 /authorize의 상호작용 GET은 Identity 로그인으로 302한다(로그인 검사 회귀 방지, A안)", async () => {
+    const { ddb, handler } = await setup();
+    const c = client(handler);
+    const started = await c.call("GET", "/authorize", { query: authQuery("g3-d1") });
+    const uid = uidOf(started.location);
+    await c.call("GET", pathOf(started.location));
+    const bind = c.cookieValue(BIND_COOKIE_NAME);
+    const nonce = crypto.randomBytes(32).toString("base64url");
+    ddb.rawPut(HANDOFF, {
+      nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: bindingHash(bind, uid),
+      createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, scope: "mcp:read", consentedAt: now() - 1,
+    });
+    const login = await c.call("GET", LOGIN_CB, { query: `?nonce=${nonce}` });
+    assert.equal(login.status, 303, "첫 로그인 콜백은 재개로 보낸다");
+    const resumed = await c.call("GET", pathOf(login.location));
+    const back = await c.call("GET", pathOf(resumed.location));
+    const done = await c.call("GET", pathOf(back.location));
+    assert.ok(codeOf(done.location), "첫 흐름은 code를 받는다(대조)");
+    // 새 /authorize: 같은 기기·같은 세션이어도 재로그인을 거쳐야 한다. 로그인 검사를 우회하면 code나 동의 단계로 가서 이 단언이 깨진다.
+    const again = await c.call("GET", "/authorize", { query: authQuery("g3-d2") });
+    assert.equal(again.status, 303, "새 /authorize는 상호작용 주소로 보낸다");
+    const prompt = await c.call("GET", pathOf(again.location));
+    assert.equal(prompt.status, 302, "새 /authorize의 상호작용 GET은 Identity 로그인으로 302한다");
+    const loc = new URL(prompt.location);
+    assert.equal(`${loc.origin}${loc.pathname}`, IDENTITY_LOGIN, "목적지는 Identity 로그인 설정값이다");
+    assert.equal(codeOf(prompt.location), null, "로그인 없이는 code가 없다");
+  });
+
   test("쿼리 uid가 따로 와도 판정에 쓰지 않는다(쿠키 uid가 기준)", async () => {
     const { ddb, handler } = await setup();
     const c = client(handler);

@@ -342,7 +342,7 @@ describe("동의 단계: 로그인 + 유효한 기존 동의가 있어야만 cod
     const resumed = await c.call("GET", pathOf(login.location));
     const endOf = await endOfFlow(c, resumed.location);
     assert.ok(codeOf(endOf), "재연결 명시 동의 뒤 같은 요청은 새 동의로 code를 받는다");
-    // 보류(이상 동작 미확정): 재연결 뒤 같은 기기의 새 /authorize가 로그인 대신 동의 단계로 간다. 원인을 확인하기 전까지 이 단언은 두지 않는다.
+    // 재연결 뒤 새 /authorize가 로그인 검사를 거치는지는 g3 시험(R5-m1 통합)에서 Identity 302로 확인한다.
   });
 });
 
@@ -967,6 +967,7 @@ describe("R6 · 에폭 앵커 고정과 버전 토큰 발급 (실제 provider)",
 
 // R7 MAJOR-01·02 (RPL-448). 동의 세대 전환의 원자성과 실제 Grant 저장 경계를 행동으로 검증한다.
 // 기대값은 바꾸지 않는다. 실패는 수정 전 코드에서 FAIL로 재현한 뒤 수정으로 PASS가 되어야 한다.
+// 알려진 한계(RPL-447 MINOR-5): 표식 시각을 정한 뒤 DynamoDB 커밋 사이의 같은 계정 창은 이 시험이 다루지 않는다. 세대 고정·버전 조건이 그 창을 막으며, 경계 우회는 아니다.
 const isConsentGenerationWrite = (name, input) => {
   const ops = name === "UpdateCommand" ? [input] : name === "TransactWriteCommand" ? (input.TransactItems ?? []).map((o) => o.Update).filter(Boolean) : [];
   return ops.some((u) => typeof u.Key?.pk === "string" && u.Key.pk.startsWith("Consent#") && /^SET #ca /.test(u.UpdateExpression ?? ""));
