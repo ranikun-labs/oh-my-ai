@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # OAuth Lambda(server/oauth/lambda-handler.mjs) 배포 경로 (RPL-521 part 2). 기본 꺼짐. MCP 배포(lambda-pilot.sh)와 따로 돈다.
 #
-# 사용법: server/deploy/oauth-lambda-deploy.sh deploy --enable --account <AWS 계정 ID 12자리> [--region R] [--profile P] [--name N]
+# 사용법: server/deploy/oauth-lambda-deploy.sh deploy --enable --account <AWS 계정 ID 12자리> [--region R] [--profile P]
 #   --enable 또는 OAUTH_LAMBDA_ENABLE=1 이 있어야 실행된다. 없으면 아무것도 하지 않고 0으로 끝난다(AWS 호출 0건).
 #
 # 안전 규칙
 # - 공개 URL을 만들지 않는다. create-function-url-config·add-permission을 부르지 않는다.
 #   함수에 공개 URL이 이미 있으면 바꾸기 전에 중단한다. 커스텀 도메인 연결은 후속 PR이다.
-# - IAM 쓰기를 하지 않는다. 실행 역할은 미리 있어야 하고(소유 태그 RanikunRuntime=password-dev, OAUTH_TAG_KEY·OAUTH_TAG_VALUE로 바꿀 수 있음),
+# - IAM 쓰기를 하지 않는다. 실행 역할은 미리 있어야 하고(소유 태그 RanikunRuntime=password-dev 고정, 함수 이름 dev-platform-oauth 고정. 환경변수로 바꿀 수 없고 거부한다),
 #   없으면 아무것도 바꾸지 않고 중단한다. 역할 정책은 server/deploy/OAUTH-LAMBDA.md의 Owner 게이트로 따로 적용한다.
 # - 동시 실행 상한을 쓰지 않는다(put-function-concurrency 없음). 정지 기능도 없다.
 # - 환경변수는 RPL-448 조립(server/oauth/assemble.mjs)이 읽는 이름만 넣는다. 필수 8개 + 연결 해제용 선택 2개. 값은 출력하지 않는다.
@@ -79,7 +79,6 @@ usage() {
   --account A        AWS 계정 ID (또는 LAMBDA_PILOT_ACCOUNT)
   --region R         리전, 기본 ap-northeast-2 (또는 LAMBDA_PILOT_REGION)
   --profile P        AWS 프로필 (또는 LAMBDA_PILOT_PROFILE)
-  --name N           함수 이름, 기본 dev-platform-oauth (또는 LAMBDA_PILOT_OAUTH_NAME)
 환경변수(값은 출력하지 않는다): 필수 OAUTH_ISSUER(기본 https://oauth.devai.ranikunlabs.com) OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM, 선택 OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL
 EOF
 }
@@ -160,7 +159,7 @@ validate_inputs() {
   [[ "$REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || die "리전 형식이 올바르지 않습니다."
   # Terraform(platform-infra lambda-dynamodb-iam.tf)이 만드는 역할 이름은 <함수 이름>-exec이며 리전을 붙이지 않는다.
   local role="$NAME-exec"
-  [ "${#role}" -le 64 ] || die "--name이 너무 깁니다 (역할 이름 64자 제한)."
+  [ "${#role}" -le 64 ] || die "함수 이름이 너무 깁니다 (역할 이름 64자 제한)."
   [[ "$OAUTH_TOKEN_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_TOKEN_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
   [[ "$OAUTH_ACCOUNT_STATUS_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_ACCOUNT_STATUS_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
   [[ "$OAUTH_RESOURCE_ID" =~ ^https://[A-Za-z0-9._/-]+$ ]] || die "환경변수 OAUTH_RESOURCE_ID가 없거나 https URL 형식이 아닙니다 (값은 출력하지 않음)."

@@ -36,7 +36,7 @@ export async function createOAuthService(deps) {
   const now = deps.now ?? (() => Math.floor(Date.now() / 1000));
   if (typeof deps.issuer !== "string" || deps.issuer === "") throw new Error("issuer가 없다");
   const keys = await loadProviderKeys({ getParameter: deps.getParameter, names: deps.names });
-  const adapterFor = createDynamoAdapterFactory({ client: deps.dynamo.client, commands: deps.dynamo.commands, tableName: deps.dynamo.tableName, now, grantBacklink: deps.grantBacklink ?? null, grantSeal: deps.grantSeal ?? null });
+  const adapterFor = createDynamoAdapterFactory({ client: deps.dynamo.client, commands: deps.dynamo.commands, tableName: deps.dynamo.tableName, now, grantBacklink: deps.grantBacklink ?? null, issueGuard: deps.issueGuard ?? null, grantSeal: deps.grantSeal ?? null });
   const readStore = createDynamoReadStore({
     client: deps.dynamo.client, commands: deps.dynamo.commands, tableName: deps.dynamo.tableName, accountStatusTable: deps.dynamo.accountStatusTable,
   });
