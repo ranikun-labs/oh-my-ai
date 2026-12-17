@@ -193,6 +193,20 @@ t("P2 RPL-511 경고: 통합 브랜치(master) 대상 high 등급 요청 적격 
   assert.match(r.warning ?? "", /경고/, "통합 브랜치 high 요청 적격 통과는 ADVISORY 경고를 남겨야 한다");
 });
 
+// ---- RPL-544 R2 MINOR 1: 같은 정책·모델·관측 UNKNOWN 에서 요청 강도만 바꿔 HIGH·GATE 결과를 비교한다(역전 여부) ----
+// 현재 정책: high 는 low 이상, gate 는 medium 이상. 역전(gate 통과 · high 차단)이 없어야 한다.
+// 이 표는 현재 동작을 고정한다(동작 변경 없음). 비공개 review_grades 경로이며 legacy 기준은 HIGH 를 인정하지 않는다(비공개 정책 필요).
+t("P2 등급 비교(MINOR 1): 같은 정책·모델·관측 UNKNOWN 에서 gate 가 통과하면 high 도 통과한다(역전 없음)", () => {
+  const table = {};
+  for (const eff of ["low", "medium"]) {
+    const g = verify({ ...base, grade: "gate", ...requestedOnly(eff) });
+    const h = verify({ ...base, grade: "high", ...requestedOnly(eff) });
+    table[eff] = { gate: g.ok, high: h.ok };
+    if (g.ok) assert.equal(h.ok, true, `역전: 요청 ${eff} 에서 gate 통과·high 차단 (${h.message})`);
+  }
+  assert.deepEqual(table, { low: { gate: false, high: true }, medium: { gate: true, high: true } });
+});
+
 if (fails.length > 0) {
   console.log(`FAIL ${fails.length}/${n + fails.length} RPL-544 P2 requested eligibility`);
   process.exit(1);
