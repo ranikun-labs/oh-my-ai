@@ -48,7 +48,7 @@ PASS는 **실제 DEV 대상에서 실행한 결과를 관측값으로 기록했�
 | G-6 | 실제 SES 발신 경로 준비 (S3 1회 전용) | 발신 도메인 검증 상태와 테스트 수신함 준비. 발송 허용 범위 확인 | NOT_RUN (미확인) |
 | G-7 | 테스트 계정 준비 (실제 개인 이메일 금지, 전용 수신함) | 테스트 전용 수신함 1개와 자리표시자 식별자 | NOT_RUN |
 | G-8 | FE 연동 값 ON (DEV 대상 프로젝트, 모의 금지) | FE 설정에서 DEV API 주소가 실제 DEV를 가리키고 page.route 모의가 없는지 확인 | NOT_RUN (미확인) |
-| G-9 | Dev AI 경로 CORS credentials 허용 여부 결정 | 계약 §4.9 기준 Owner 결정이 필요한 미결 항목이다. 허용하면 허용 Origin은 `DEV_AI_FE_ORIGIN` 하나로 고정(wildcard 금지). 결정 전까지 S9a는 BLOCKED | NOT_RUN (Owner 미결) |
+| G-9 | Dev AI 경로 CORS credentials 허용 여부 결정 | 계약 §4.9 CORS credentials 항목(작성자 제안, Owner 확인 전 활성화 금지) 기준 Owner 결정이 필요한 미결 항목이다. 허용하면 허용 Origin은 `DEV_AI_FE_ORIGIN` 하나로 고정(wildcard 금지). 결정 전까지 S9a는 BLOCKED | NOT_RUN (Owner 미결) |
 
 - G-1~G-3 중 하나라도 미충족이면 **모든 시나리오는 BLOCKED**로 적고 실행하지 않는다.
 - G-9가 미결이면 S4(쿠키 전달)와 S9a(CORS·CSRF)는 BLOCKED로 적는다.
@@ -118,7 +118,7 @@ PASS는 **실제 DEV 대상에서 실행한 결과를 관측값으로 기록했�
 
 ### S5. Claude MCP OAuth 연결
 
-- 전제: S4 PASS. 플래그 ON. G2(로그인 Bridge 확정 API)와 G4(동의 확인 토큰)의 정의는 계약 §10.2.b를 따른다. 실행 전 해당 절과 대조한다.
+- 전제: S4 PASS. 플래그 ON. 동의 확정 API(G2, `POST /api/v1/auth/dev-ai/consent/confirm`)와 동의 확인 토큰(G4, `POST /api/v1/auth/dev-ai/consent/token`)은 계약 §10.2 #116 통합 블록을 따른다. G2는 Bearer 인증, 확인 토큰 검증·소비, 계정 상태 확인을 거쳐 핸드오프를 기록하며, 실패는 계약 오류 표(401·403·409·410·503·500)로 응답한다. 실행 전 해당 절과 대조한다.
 - 절차:
   1. Claude 앱에서 커넥터 연결을 시작한다.
   2. 로그인 후 동의 화면에서 승인한다.
@@ -153,7 +153,7 @@ PASS는 **실제 DEV 대상에서 실행한 결과를 관측값으로 기록했�
 
 ### S7. refresh 회전 (웹 쿠키 경로와 MCP OAuth 경로를 따로 판정)
 
-S7-W와 S7-M은 같은 규칙을 두 경로에 각각 적용한다. 두 경로의 family 키 공간은 분리되어 있다(계약 §4.9 MCP 와의 경계).
+S7-W와 S7-M은 같은 규칙을 두 경로에 각각 적용한다. 두 경로의 family 키 공간은 분리되어 있다(계약 §4.8 "MCP 와의 경계").
 
 #### S7-W. 웹 Dev AI refresh (HttpOnly 쿠키)
 
@@ -177,7 +177,7 @@ S7-W와 S7-M은 같은 규칙을 두 경로에 각각 적용한다. 두 경로�
 
 - 전제: S7-W PASS. RT1(사용됨)과 RT2(유효)를 보유한다.
 - 절차: RT1을 다시 refresh 엔드포인트에 보낸 뒤, RT2로 refresh를 시도한다.
-- 기대 결과: RT1 재사용은 거부된다(계약 §4.4 재사용 규칙). 같은 family의 RT2도 거부된다(family 전체 폐기). access의 즉시 거부 여부는 계약 확인 전 UNKNOWN으로 기록한다.
+- 기대 결과: RT1 재사용은 거부된다(계약 §4.8 "재사용과 동시 패자"). 같은 family의 RT2도 거부된다(family 전체 폐기). access의 즉시 거부 여부는 계약 확인 전 UNKNOWN으로 기록한다.
 - 증거: 각 요청의 상태 코드와 오류 코드, family 폐기 기록 존재 여부(항목 존재만).
 - 실패 판정: RT2가 통과하면 FAIL. RT1 재사용이 성공하면 FAIL.
 
@@ -189,38 +189,52 @@ S7-W와 S7-M은 같은 규칙을 두 경로에 각각 적용한다. 두 경로�
 - 증거: 상태 코드, 오류 코드, family 폐기 기록 존재 여부(항목 존재만).
 - 실패 판정: M2가 통과하면 FAIL.
 
-### S8a. 동시 refresh 제출 (MAJOR-2 반영)
+### S8a. 동시 refresh 제출 (경로별)
 
-- 전제: 같은 RT를 가진 시험 grant를 새로 만든다.
+S8a-W는 웹 경로(계약 §4.8 "재사용과 동시 패자", "판정 불가"), S8a-M은 MCP 경로(계약 §4.3 4·5·6단계)를 각각 판정한다. 두 경로의 판정 규칙을 섞지 않는다.
+
+#### S8a-W. 웹 경로 동시 제출
+
+- 전제: 같은 웹 RT를 가진 시험 grant를 새로 만든다.
 - 절차: 같은 RT로 refresh 요청 2개를 동시에 보낸다. 이긴 요청의 새 RT로 한 번 더 refresh한다.
-- 기대 결과:
-  - 이긴 요청은 성공하고 새 RT를 받는다. 진 요청은 `invalid_grant`다(계약 §4.3 6단계, 패자는 grant 폐기 경로를 호출).
-  - 이긴 요청의 새 RT로 다시 refresh하면 거부된다(진 요청의 패자 처리로 family가 폐기되었기 때문이다).
-  - 판정 불가로 재시도 가능한 `503`(`temporarily_unavailable`)이 나오면 family는 폐기되지 않아야 한다. 재시도 가능 상태를 기록한다.
+- 기대 결과: 진 요청은 family를 폐기하고 `invalid_grant`다. 이긴 요청의 새 RT로 다시 refresh하면 거부된다(family 폐기). 판정 불가로 재시도 가능한 `503`(`temporarily_unavailable`)이 나오면 family는 폐기되지 않아야 하고, 재시도 가능 상태를 기록한다.
 - 증거: 두 응답의 상태 코드와 오류 코드, 성공 개수, 후속 refresh 응답 코드, 503 발생 여부와 family 폐기 여부(항목 존재만).
-- 실패 판정: 성공이 2개 이상이면 FAIL (회전 경계 위반). 진 요청이 성공하거나 후속 refresh가 통과하면 FAIL. 503에서 family가 폐기되면 FAIL.
+- 실패 판정: 성공이 2개 이상이면 FAIL. 진 요청이 성공하거나 후속 refresh가 통과하면 FAIL. 503에서 family가 폐기되면 FAIL.
+
+#### S8a-M. MCP 경로 동시 제출
+
+- 전제: 같은 MCP RT를 가진 시험 grant를 새로 만든다.
+- 절차: 같은 RT로 `/token` 요청 2개를 동시에 보낸다. 이긴 요청의 새 RT로 한 번 더 refresh한다.
+- 기대 결과: 조건부 쓰기에서 진 요청은 grant 폐기 경로를 호출하고 `invalid_grant`를 반환한다(계약 §4.3 6단계). 이긴 요청의 새 RT로 다시 refresh하면 거부된다. 표식 조건 실패나 폐기 진행 중(`revokeRequested`) 상태는 패자 처리가 아니므로 이 시험에서 판정하지 않는다. 판정 불가로 재시도 가능한 `503`이 나오면 grant는 폐기되지 않아야 한다(계약 §4.3 6단계).
+- 증거: 두 응답의 상태 코드와 오류 코드, 성공 개수, 후속 refresh 응답 코드, 503 발생 여부와 grant 폐기 여부(항목 존재만).
+- 실패 판정: 성공이 2개 이상이면 FAIL. 진 요청이 성공하거나 후속 refresh가 통과하면 FAIL. 503에서 grant가 폐기되면 FAIL.
 
 ### S8b. 교차 경로 제출 거부
 
 - 전제: S7-W와 S7-M에서 각각 얻은 RT가 있다.
 - 절차: 웹 RT를 MCP `/token`에, MCP RT를 웹 refresh 엔드포인트에 각각 보낸다.
-- 기대 결과: 두 경우 모두 거부된다. 다른 경로의 family를 refresh Use Case가 받아들이지 않는다(계약 §4.9 MCP 와의 경계).
+- 기대 결과: 두 경우 모두 거부된다. 다른 경로의 family를 refresh Use Case가 받아들이지 않는다(계약 §4.8 "MCP 와의 경계").
 - 증거: 각 요청의 상태 코드와 오류 코드.
 - 실패 판정: 어느 한쪽이라도 성공하면 FAIL (출시 차단).
 
-### S9a. CSRF·Origin 거부 (MAJOR-1 반영)
+### S9a. CSRF·Origin 거부
 
 - 전제: G-9 충족(CORS credentials 허용 여부 결정). S4 PASS.
 - 절차: 웹 refresh와 로그아웃 엔드포인트에 아래 요청을 각각 보낸다.
   1. `Origin`이 `DEV_AI_FE_ORIGIN`과 다른 값
   2. `Origin` 헤더 없음
-  3. CSRF 토큰 없음(계약에 정한 방식 기준)
+  3. CSRF 토큰 없음
   4. 허용 Origin이지만 CSRF 토큰이 틀림
-- 기대 결과: 네 경우 모두 거부된다. 쿠키는 갱신되지 않는다. 로그아웃도 실행되지 않는다.
-- CORS 확인: 응답의 `Access-Control-Allow-Origin`은 `DEV_AI_FE_ORIGIN` 정확 일치 값이고 `*`가 아니다. credentials 허용을 쓰는 경우 `Access-Control-Allow-Credentials`만 허용 Origin 고정과 함께 있어야 한다.
-- 응답 확인: refresh·로그인·로그아웃 응답에 `Cache-Control: no-store`가 있다.
+- 기대 결과(확정 항목):
+  - 1번(다른 Origin)은 거부된다(계약 §4.9: Origin 정확 일치, wildcard 금지).
+  - 쿠키는 갱신되지 않고 로그아웃도 실행되지 않는다.
+- 미확정 항목(UNKNOWN, 계약 확정 전):
+  - 2번(Origin 헤더 없음)의 거부 여부는 계약 §4.9의 작성자 제안 문구다. 확정 전에는 UNKNOWN으로 기록하고 FAIL로 단정하지 않는다.
+  - 3번(CSRF 토큰 없음)과 4번(허용 Origin이지만 CSRF 토큰 틀림)은 CSRF 확인 방식이 계약에서 미정이다. CSRF 방어가 필수라는 점만 확정이고, 확정 전에는 UNKNOWN으로 기록한다.
+- CORS 확인(확정 항목): 응답의 `Access-Control-Allow-Origin`은 `DEV_AI_FE_ORIGIN` 정확 일치 값이고 `*`가 아니다. credentials 허용을 쓰는 경우 `Access-Control-Allow-Credentials`는 허용 Origin 고정과 함께 있어야 한다.
+- 응답 확인(확정 항목): refresh·로그아웃 응답에 `Cache-Control: no-store`가 있다.
 - 증거: 네 요청의 상태 코드와 오류 코드, CORS 헤더 값(Origin 자체는 자리표시자로 기록), Cache-Control 값.
-- 실패 판정: 네 경우 중 하나라도 성공하면 FAIL (CSRF 경계 위반, 출시 차단). `*` 응답이면 FAIL. Cache-Control 누락이면 FAIL.
+- 실패 판정: 확정 항목(1번) 요청이 성공하면 FAIL (Origin 경계 위반, 출시 차단). `*` 응답이면 FAIL. Cache-Control 누락이면 FAIL. 2번·3번·4번은 계약 확정 전까지 판정하지 않고 UNKNOWN으로 기록한다.
 
 ### S9. 로그아웃
 
@@ -264,7 +278,7 @@ S7-W와 S7-M은 같은 규칙을 두 경로에 각각 적용한다. 두 경로�
 
 ## 3. 출시 판정
 
-- 출시 가능: S0~S12(S3a·S5a·S5b·S8a·S10a 포함) 전부 실제 DEV에서 PASS, 선행 Gate G-1~G-8 충족.
+- 출시 가능: S0~S12(S3a·S5a·S5b·S8a·S10a 포함) 전부 실제 DEV에서 PASS, 선행 Gate G-1~G-9 충족.
 - 출시 보류: 하나라도 FAIL·BLOCKED·NOT_RUN. 보류 사유와 실패 단계를 적는다.
 - 이 문서 작성 시점의 판정: **출시 판정 불가(전 시나리오 NOT_RUN).**
 
