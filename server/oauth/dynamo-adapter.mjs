@@ -80,6 +80,8 @@ export function runInRotationScope(fn) {
 const revocationScope = new AsyncLocalStorage();
 // O472-R13-M02: /revoke 한 요청이 따라갈 수 있는 후속 RT 홉 수. 넘으면 커서를 남기고 다시 시도하게 한다.
 const REVOKE_HOP_BUDGET = 64;
+// O472-R16-G02: 후속을 알 수 없는 소비 RT(legacy). 같은 grant의 다른 사슬을 지우지 않고 재시도 가능한 오류로 닫는다.
+const unverifiableChain = () => new StorageUnavailableError(new Error("chain tail not verifiable: consumed RT without successor; intent kept"));
 export function runInRevocationScope(fn) {
   return revocationScope.run(true, fn);
 }
@@ -336,6 +338,8 @@ class DynamoAdapter {
     }
     const issuedAt = this.now();
     const item = this.buildItem(id, payload, expiresIn, issuedAt);
+    // O472-R16-G01: 새 사슬의 뿌리. 회전은 이 값을 이어받는다(아래 회전 분기).
+    if (this.model === "RefreshToken") item.chain = item.pk;
     // 연결 해제 판정용: 이 grant가 근거로 삼은 동의 시각(백링크 원자 조건에서 읽음). 발급 시각과 다르다.
     if (this.model === "Grant" && this.grantBacklink && typeof grantConsentScope.getStore()?.consentedAt === "number") item.consentedAt = grantConsentScope.getStore().consentedAt;
     const scope = rotationScope.getStore();
@@ -345,6 +349,11 @@ class DynamoAdapter {
     if (this.model === "RefreshToken" && scope?.pendingConsume && grantId !== undefined) {
       const old = scope.pendingConsume;
       scope.pendingConsume = null;
+      const oldRow = await this.rawGet(old.pk);
+      const chain = typeof oldRow?.chain === "string" ? oldRow.chain : undefined;
+      if (chain !== undefined) item.chain = chain;
+      // O472-R16-G01: 사슬 폐기 표식이 있으면 이 회전은 쓰지 않는다(끝 RT 갱신 차단).
+      const chainItems = chain === undefined ? [] : [{ ConditionCheck: { TableName: this.tableName, Key: { pk: pkFor("RevokedChain", chain) }, ConditionExpression: "attribute_not_exists(#pk)", ExpressionAttributeNames: { "#pk": "pk" } } }];
       await this.transact([
         // D472-R10-m01 후속: 소비 기록에 후속 RT의 pk를 같은 트랜잭션으로 남긴다.
         // /revoke 정리가 GSI 질의 없이 강한 일관성 읽기로 후속 RT를 따라갈 수 있게 한다.
@@ -356,7 +365,8 @@ class DynamoAdapter {
         { ConditionCheck: { TableName: this.tableName, Key: { pk: grantPk(grantId) },
           ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#rv)",
           ExpressionAttributeNames: { "#pk": "pk", "#rv": "revoked" } } },
-      ], { consumeIndex: 0, grantCheckIndex: 2, grantId, consumePk: old.pk });
+        ...chainItems,
+      ], { consumeIndex: 0, grantCheckIndex: 2, grantId, consumePk: old.pk, chainCheckIndex: chain === undefined ? -1 : 3 });
       return;
     }
 
@@ -459,7 +469,7 @@ class DynamoAdapter {
     }
   }
 
-  async transact(items, { consumeIndex, grantCheckIndex, grantId, consumePk }) {
+  async transact(items, { consumeIndex, grantCheckIndex, grantId, consumePk, chainCheckIndex = -1 }) {
     try {
       await this.send(new this.c.TransactWriteCommand({ TransactItems: items }));
     } catch (err) {
@@ -482,6 +492,10 @@ class DynamoAdapter {
       // 2) 소비 사유가 None이거나 스로틀이고, 트랜잭션의 어느 항목이든 스로틀이면 503. grant는 폐기하지 않는다(NOTE-1).
       //    모든 항목을 본다(G1). 새 RT·토큰 Put만 스로틀이어도 일시 오류로 닫는다.
       if (reasons.some((r) => isThrottle(r?.Code))) throw new StorageUnavailableError(err);
+      // O472-R16-G01: 사슬 폐기 표식이 있으면 이 RT 사슬의 회전은 거부한다(폐기 진행 중인 사슬).
+      if (chainCheckIndex >= 0 && reasons[chainCheckIndex] && reasons[chainCheckIndex].Code !== "None") {
+        throw new errors.InvalidGrant({ detail: "폐기 중인 refresh token 사슬로 회전할 수 없다" });
+      }
       // 3) grant 확인 사유가 경쟁 사유(ConditionalCheckFailed 등)면 폐기된 grant다.
       if (grantCheckIndex >= 0 && reasons[grantCheckIndex] && reasons[grantCheckIndex].Code !== "None") {
         throw new errors.InvalidGrant({ detail: "폐기된 grant다" });
@@ -595,6 +609,9 @@ class DynamoAdapter {
       if (err?.name === "ConditionalCheckFailedException") return; // RT가 이미 없다
       throw err; // 의도 전 실패: 아무것도 바뀌지 않았다
     }
+    // O472-R16-G01: 의도 뒤·삭제 전에 사슬 표식을 쓴다. 이후 이 사슬의 회전은 표식 검사로 거부된다.
+    const presented = await this.rawGet(pk);
+    if (typeof presented?.chain === "string") await this.markChainRevoked(presented.chain);
     try {
       await this.send(new this.c.DeleteCommand({
         TableName: this.tableName, Key: { pk },
@@ -606,6 +623,14 @@ class DynamoAdapter {
       if (err?.name !== "ConditionalCheckFailedException") throw err;
     }
     await this.discardRacingChain(pk);
+  }
+
+  /** O472-R16-G01: 사슬 폐기 표식. TTL은 그 사슬 RT의 절대 수명 뒤로 둔다(정리용, 판정은 키 존재로 한다). */
+  async markChainRevoked(chain) {
+    await this.send(new this.c.PutCommand({
+      TableName: this.tableName,
+      Item: { pk: pkFor("RevokedChain", chain), model: "RevokedChain", chain, ttl: this.now() + REFRESH_ABSOLUTE_SECONDS + this.clockSkewSeconds },
+    }));
   }
 
   /** I4: 커서를 전진시킨다. 의도가 이미 지워졌으면 false(다른 시도가 완료했다). */
@@ -644,6 +669,7 @@ class DynamoAdapter {
     const a = await this.rawGet(aPk);
     if (!a || a.revokeRequested === undefined) return; // 의도가 없다: 정리할 것이 없다
     let cursor = typeof a.revokeCursor === "string" ? a.revokeCursor : a.successor;
+    if (typeof cursor !== "string" && a.consumed !== undefined) throw unverifiableChain();
     for (let hops = 0; hops < REVOKE_HOP_BUDGET; hops += 1) {
       if (typeof cursor !== "string") return this.completeRevokeRequest(aPk);
       const rec = await this.rawGet(cursor);
@@ -661,46 +687,11 @@ class DynamoAdapter {
           continue; // 방금 회전이 소비했다. 같은 커서를 다시 읽어 후속을 따라간다.
         }
       }
-      if (!rec.successor) {
-        if (rec.grantId) await this.discardRacingRefreshTokens(rec.grantId); // 이전 기록의 legacy 정리
-        return this.completeRevokeRequest(aPk);
-      }
+      if (!rec.successor) throw unverifiableChain();
       cursor = rec.successor;
       if (!(await this.setRevokeCursor(aPk, cursor))) return; // 의도가 사라졌다: 다른 시도가 끝냈다
     }
     throw new StorageUnavailableError(new Error("revocation chain budget exhausted; cursor persisted"));
-  }
-
-  /**
-   * D472-R10-m01: /revoke 경쟁 정리(legacy 전용). 같은 grant의 미소비 RefreshToken만 지운다.
-   * Grant·AccessToken·소비된 RT(재사용 탐지 증거, 계약 §4.5)는 건드리지 않는다.
-   */
-  async discardRacingRefreshTokens(grantId) {
-    let startKey;
-    do {
-      const res = await this.send(new this.c.QueryCommand({
-        TableName: this.tableName,
-        IndexName: "grantId-index",
-        KeyConditionExpression: "#g = :g",
-        ExpressionAttributeNames: { "#g": "grantId" },
-        ExpressionAttributeValues: { ":g": grantId },
-        ExclusiveStartKey: startKey,
-      }));
-      for (const item of res?.Items ?? []) {
-        if (!String(item.pk).startsWith("RefreshToken#")) continue;
-        try {
-          await this.send(new this.c.DeleteCommand({
-            TableName: this.tableName,
-            Key: { pk: item.pk },
-            ConditionExpression: "attribute_not_exists(#consumed)",
-            ExpressionAttributeNames: { "#consumed": "consumed" },
-          }));
-        } catch (err) {
-          if (err?.name !== "ConditionalCheckFailedException") throw err; // 소비된 RT: 보존
-        }
-      }
-      startKey = res?.LastEvaluatedKey;
-    } while (startKey);
   }
 
   /**

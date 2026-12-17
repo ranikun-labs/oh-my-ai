@@ -907,6 +907,9 @@ describe("O472-R15-REVOKE · 폐기 사슬 필수 검증 (HTTP, 가짜 저장소
     const first = await revokeWith(handler, fam.rt);
     assert.notEqual(first.status, 200, "상한에서 멈춘 첫 요청은 성공으로 답하지 않는다");
     assert.equal(liveRts(ddb).length >= 1, true, "첫 요청 뒤에도 끝 RT가 남아 있다");
+    // O472-R16-G01: 첫 /revoke가 실패한 뒤, 끝 RT로 갱신하면 거부되어야 한다(재시도 전 창).
+    const tailRefresh = await refreshWith(handler, cur);
+    assert.equal(tailRefresh.body.error, "invalid_grant", "실패한 폐기 뒤 끝 RT 갱신은 invalid_grant로 거부된다(O472-R16-G01)");
     const second = await revokeWith(handler, fam.rt);
     assert.equal(second.status, 200, "재시도는 멈춘 곳에서 끝낸다");
     assert.equal(liveRts(ddb).length, 0, "사슬 끝 RT까지 닫힌다");

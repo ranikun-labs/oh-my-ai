@@ -172,3 +172,30 @@ describe("O472-R13-M02 · /revoke 정리는 의도 뒤 실패에서 이어지고
     assert.notEqual(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "rt-old") }), undefined, "소비 기록은 남긴다");
   });
 });
+
+// O472-R16 · 체인 범위 폐기(adapter). 같은 grant 안의 다른 사슬은 건드리지 않고, 후속이 없는 소비 RT는 가족 전체를 쓸지 않고 닫힌다.
+describe("O472-R16 · 체인 범위 폐기 (adapter)", () => {
+  test("R16-A 같은 grant의 다른 사슬은 폐기되지 않는다(Family 1:N 사슬)", async () => {
+    const ddb = createFakeDynamo({ schemas: { [TOK]: Object.freeze(["pk"]) } });
+    ddb.rawPut(TOK, { pk: pkFor("Grant", "g-r16"), model: "Grant", grantId: "g-r16", accountId: ACC, clientId: CLI, consentedAt: T });
+    ddb.rawPut(TOK, { pk: pkFor("RefreshToken", "a0"), model: "RefreshToken", grantId: "g-r16", accountId: ACC, clientId: CLI, consumed: T + 1, successor: pkFor("RefreshToken", "a1") });
+    ddb.rawPut(TOK, { pk: pkFor("RefreshToken", "a1"), model: "RefreshToken", grantId: "g-r16", accountId: ACC, clientId: CLI });
+    ddb.rawPut(TOK, { pk: pkFor("RefreshToken", "c0"), model: "RefreshToken", grantId: "g-r16", accountId: ACC, clientId: CLI });
+    const adapter = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await runInRevocationScope(() => adapter.destroy("a0"));
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "a1") }), undefined, "A 사슬의 후속은 지운다");
+    assert.notEqual(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "c0") }), undefined, "같은 grant의 다른 사슬 RT는 남는다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("Grant", "g-r16") }).revoked, undefined, "Grant는 폐기하지 않는다");
+  });
+
+  test("R16-B 후속 없는 소비 RT(legacy)의 /revoke는 가족 전체를 쓸지 않고 오류로 닫힌다(거짓 성공 금지)", async () => {
+    const ddb = createFakeDynamo({ schemas: { [TOK]: Object.freeze(["pk"]) } });
+    ddb.rawPut(TOK, { pk: pkFor("Grant", "g-r16b"), model: "Grant", grantId: "g-r16b", accountId: ACC, clientId: CLI, consentedAt: T });
+    ddb.rawPut(TOK, { pk: pkFor("RefreshToken", "old"), model: "RefreshToken", grantId: "g-r16b", accountId: ACC, clientId: CLI, consumed: T + 1 });
+    ddb.rawPut(TOK, { pk: pkFor("RefreshToken", "live"), model: "RefreshToken", grantId: "g-r16b", accountId: ACC, clientId: CLI });
+    const adapter = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: TOK, now: () => T })("RefreshToken");
+    await assert.rejects(() => runInRevocationScope(() => adapter.destroy("old")), "후속을 알 수 없으면 성공으로 닫지 않는다");
+    assert.notEqual(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "live") }), undefined, "같은 grant의 다른 RT는 지우지 않는다");
+    assert.equal(ddb.rawGet(TOK, { pk: pkFor("RefreshToken", "old") }).revokeRequested !== undefined, true, "의도는 남아 재시도 대상이다");
+  });
+});
