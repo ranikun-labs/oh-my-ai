@@ -139,6 +139,12 @@ function privEnvWith(policyObj, name) {
 const privEnv = privEnvWith(privPolicy(), "ok");
 const verifyIn = (e, sha = SHA) => verifyReviewReceipt({ repo: REPO, pr: PR, sha, env: e, root: ROOT });
 const codexGate = (o = {}) => good({ grade: "gate", reviewer_provider: "codex", reviewer_model: "prov-a-m1", reviewer_effort: "high", ...o });
+// RPL-401 MAJOR-2: codex 영수증은 실행 결과 바인딩(repo·PR·HEAD·검수자)과 성공 관측이 있어야 병합 경로를 통과한다.
+const codexRunnerBound = {
+  codex_runner_binding: { repo: REPO, pr: PR, sha: SHA, reviewer_id: "reviewer-a", thread_id: "thr-1", turn_id: "turn-1" },
+  codex_runner_observation: { ok: true },
+};
+const codexGateBound = (o = {}) => codexGate({ ...codexRunnerBound, ...o });
 
 // ---- 0b. RPL-421: 영수증 provider(claude|codex) → 비공개 정책 provider(anthropic|openai) 매핑 ----
 // 실패를 세며 끝까지 돌린다(master 에서 FAIL→PASS 건수를 셀 수 있게). 마지막에 실패가 0이어야 통과한다.
@@ -184,9 +190,12 @@ const codexGate = (o = {}) => good({ grade: "gate", reviewer_provider: "codex", 
     assert.equal(g.stopped_reason, "review_receipt_insufficient");
     assert.match(g.message, /high 등급까지만 허용됩니다/);
   });
-  check421("RPL-421 codex(openai) fx-sol-6 medium 은 gate 영수증을 통과한다", () => {
+  // RPL-401 MAJOR-2: Codex 실행 결과(바인딩 + 성공 관측) 없이 기록한 codex 영수증은 gate 여도 병합 경로에서 거부한다(강화).
+  check421("RPL-421 codex(openai) fx-sol-6 medium 은 Codex 실행 결과 없이는 gate 영수증이어도 거부한다(RPL-401 MAJOR-2)", () => {
     const r = rec({ grade: "gate", reviewer_provider: "codex", reviewer_model: "fx-sol-6", reviewer_effort: "medium" });
-    assert.equal(r.ok, true, r.message);
+    assert.equal(r.ok, false);
+    assert.equal(r.stopped_reason, "review_receipt_rejected");
+    assert.match(r.message, /Codex 실행 결합 없음/);
   });
   check421("RPL-421 정책에 없는 provider 조합은 거부한다(codex 라벨에 anthropic 모델을 섞을 수 없다)", () => {
     const r = rec({ grade: "gate", reviewer_provider: "codex", reviewer_model: "fx-opus-5", reviewer_effort: "medium" });
@@ -812,9 +821,17 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
 {
   const reasonOf2 = (r) => r.stopped_reason;
   // 허용 목록 조합이 등급과 맞으면 통과한다.
+  clearReceipts(); putReceipt(codexGateBound());
+  assert.equal(verifyIn(privEnv).ok, true, "codex 검수자 gate 검수 기록은 실행 결합이 있으면 비공개 정책에서 통과해야 한다");
+  n++; console.log("ok - RPL-395: codex 검수자 gate는 실행 결합·성공 관측이 있으면 비공개 정책 fixture에서 통과한다");
+
+  // RPL-401 MAJOR-2: 같은 조합이라도 실행 결합(codex_runner_binding)이 없으면 거부한다.
   clearReceipts(); putReceipt(codexGate());
-  assert.equal(verifyIn(privEnv).ok, true, "codex 검수자 gate 검수 기록은 비공개 정책에서 통과해야 한다");
-  n++; console.log("ok - RPL-395: codex 검수자 gate는 비공개 정책 fixture에서 통과한다");
+  const codexUnbound = verifyIn(privEnv);
+  assert.equal(codexUnbound.ok, false);
+  assert.equal(codexUnbound.stopped_reason, "review_receipt_rejected");
+  assert.match(codexUnbound.message, /Codex 실행 결합 없음/);
+  n++; console.log("ok - RPL-401: codex 영수증에 실행 결합이 없으면 거부한다");
 
   // 같은 등급 다른 Provider 대체(claude prov-b-m2@high 는 gate 목록에 있다)는 하향이 아니므로 통과한다.
   clearReceipts(); putReceipt(good({ grade: "gate", reviewer_provider: "claude", reviewer_model: "prov-b-m2", reviewer_effort: "high" }));
@@ -822,17 +839,17 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   n++; console.log("ok - RPL-395: 같은 등급 다른 Provider 대체 검수자(claude)는 통과한다");
 
   // 하향 거부: standard 로만 허용된 조합(codex prov-a-m1@low)으로 gate 영수증을 내면 거부한다.
-  clearReceipts(); putReceipt(codexGate({ reviewer_effort: "low" }));
+  clearReceipts(); putReceipt(codexGateBound({ reviewer_effort: "low" }));
   assert.equal(reasonOf2(verifyIn(privEnv)), "review_receipt_insufficient");
   n++; console.log("ok - RPL-395: 하위 등급으로만 허용된 검수자의 gate 영수증은 거부한다(하향 금지)");
 
   // 강도 오류: 목록에 없는 강도(max)는 거부한다.
-  clearReceipts(); putReceipt(codexGate({ reviewer_effort: "max" }));
+  clearReceipts(); putReceipt(codexGateBound({ reviewer_effort: "max" }));
   assert.equal(reasonOf2(verifyIn(privEnv)), "review_receipt_insufficient");
   n++; console.log("ok - RPL-395: 허용 목록에 없는 강도는 거부한다");
 
   // 알 수 없는 모델은 거부한다.
-  clearReceipts(); putReceipt(codexGate({ reviewer_model: "prov-z-m9" }));
+  clearReceipts(); putReceipt(codexGateBound({ reviewer_model: "prov-z-m9" }));
   assert.equal(reasonOf2(verifyIn(privEnv)), "review_receipt_insufficient");
   n++; console.log("ok - RPL-395: 정책에 없는 모델은 거부한다");
 
@@ -855,12 +872,12 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   n++; console.log("ok - RPL-395: 비공개 정책이 없으면 EXPERT 영수증도 거부한다");
 
   // HIGH 는 비공개 정책이 있으면 허용 목록대로 통과한다.
-  clearReceipts(); putReceipt(codexGate({ grade: "high", reviewer_effort: "medium" }));
+  clearReceipts(); putReceipt(codexGateBound({ grade: "high", reviewer_effort: "medium" }));
   assert.equal(verifyIn(privEnv).ok, true);
   n++; console.log("ok - RPL-395: 비공개 정책이 있으면 HIGH 허용 조합은 통과한다");
 
   // EXPERT 영수증을 gate 조합으로 내면 거부한다(상위 등급 승격 금지).
-  clearReceipts(); putReceipt(codexGate({ grade: "expert" }));
+  clearReceipts(); putReceipt(codexGateBound({ grade: "expert" }));
   assert.equal(verifyIn(privEnv).stopped_reason, "review_receipt_insufficient");
   n++; console.log("ok - RPL-395: gate 조합으로 expert 영수증을 내면 거부한다");
 
@@ -1187,13 +1204,14 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
 // effective=UNKNOWN 은 어떤 강도로도 간주하지 않는다. 강도와 무관하게 허용되는 등급만 통과하고, 나머지는 EVIDENCE_INSUFFICIENT 로 막는다.
 {
   const EVIDENCE = "review_receipt_evidence_insufficient";
+  // RPL-401 MAJOR-2: codex 영수증은 실행 결합(codexRunnerBound)을 함께 둔다.
   const unknownGate = () => good({
     grade: "gate", reviewer_provider: "codex", reviewer_model: "prov-a-m1", reviewer_effort: "high",
-    reviewer_effort_requested: "high", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only",
+    reviewer_effort_requested: "high", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only", ...codexRunnerBound,
   });
   const observed = (effective) => good({
     grade: "gate", reviewer_provider: "codex", reviewer_model: "prov-a-m1", reviewer_effort: "high",
-    reviewer_effort_requested: "high", reviewer_effort_effective: effective, effort_evidence: "runtime_observed",
+    reviewer_effort_requested: "high", reviewer_effort_effective: effective, effort_evidence: "runtime_observed", ...codexRunnerBound,
   });
   const verifyPriv = (e = privEnv) => verifyIn(e);
 
@@ -1250,7 +1268,7 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   const fullEnv = privEnvWith(privPolicy({ models: [...PRIV_MODELS, FULL_MODEL], review_grades: fullGrades(ALL) }), "rpl460-full");
   const partialEnv = privEnvWith(privPolicy({ models: [...PRIV_MODELS, FULL_MODEL], review_grades: fullGrades(ALL.filter((e) => e !== "max")) }), "rpl460-partial");
   const dUnknown = () => good({ grade: "gate", reviewer_provider: "codex", reviewer_model: "prov-d-m4", reviewer_effort: "high",
-    reviewer_effort_requested: "high", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only" });
+    reviewer_effort_requested: "high", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only", ...codexRunnerBound });
   clearReceipts(); putReceipt(dUnknown());
   r = verifyPriv(fullEnv);
   assert.equal(r.ok, true, `모든 강도가 gate 이상이면 UNKNOWN 도 통과해야 한다: ${r.message}`);
@@ -1315,20 +1333,19 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   assert.throws(() => parseCliArgs([...cliBase, "--reviewer-effort-effective", "ultra"]), /reviewer-effort-effective/);
   n++; console.log("ok - RPL-460: CLI 기본값은 UNKNOWN·requested_only, --reviewer-effort-effective 를 줄 때만 runtime_observed 가 된다");
 
-  // (9) CLI 기록 경로 end-to-end.
-  // RPL-544 P2 기대값 변경: 관측 강도가 없어도 요청 강도(high, 정책상 gate 적격)가 적격이면 기록·병합 검증을 통과한다.
-  // 통과 라벨은 관측(runtime_observed)이 아니라 requested-eligible 이어야 한다(관측 증거 위조 경로가 생기지 않았음을 단언).
+  // (9) CLI 기록 경로 end-to-end. RPL-401 MAJOR-2: codex 기록은 --codex-runner-result 없이는 병합 검증을 통과하지 못한다.
+  // 기록 자체는 되지만(record ok), 병합 검증은 실행 결합 없음으로 거부한다. 통과 경로는 9b(--codex-runner-result)에서 본다.
   clearReceipts();
   const recNo = runRecord(parseCliArgs(cliBase), { env: privEnv });
-  assert.equal(recNo.ok, true, `요청 적격 기록은 통과해야 한다(P2): ${recNo.message}`);
+  assert.equal(recNo.ok, true, `codex 기록 자체는 통과해야 한다: ${recNo.message}`);
   const verNo = verifyPriv();
-  assert.equal(verNo.ok, true, "요청 적격 기록은 병합 검증을 통과한다(P2)");
-  assert.equal(verNo.evidence, "requested-eligible");
+  assert.equal(verNo.ok, false, "실행 결합 없는 codex 기록은 병합 검증을 통과하면 안 된다(RPL-401 MAJOR-2)");
+  assert.match(verNo.message, /Codex 실행 결합 없음/);
   clearReceipts();
   const recYes = runRecord(parseCliArgs([...cliBase, "--reviewer-effort-effective", "high"]), { env: privEnv });
   assert.equal(recYes.ok, true, recYes.message);
-  assert.equal(verifyPriv().ok, true, "수동 관측(자기 신고) 기록도 요청 적격이면 통과한다");
-  n++; console.log("ok - RPL-460·RPL-544 P2: CLI 기록 경로: 요청 적격이면 관측 강도 없이도 통과하며 라벨은 requested-eligible 이다");
+  assert.equal(verifyPriv().ok, false, "수동 관측(자기 신고)만으로는 codex 병합 검증을 통과하지 못한다(RPL-401 MAJOR-2)");
+  n++; console.log("ok - RPL-460·RPL-401: CLI codex 기록은 기록되지만 실행 결합이 없으면 병합 검증에서 거부된다");
 }
 
 
@@ -1445,8 +1462,8 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   assert.equal(badBind.ok, false, "바인딩 HEAD 가 영수증과 다르면 gate 검증은 거부되어야 한다");
   assert.match(JSON.stringify(badBind), /review_receipt_mismatch/);
   clearReceipts();
-  putReceipt(codexGate({ reviewer_id: "reviewer-a", writer_id: "writer-b", codex_runner_binding: { ...boundTo } }));
-  assert.equal(verifyIn(privEnv).ok, true, "바인딩이 영수증과 같으면 관측 강도로 통과해야 한다(대조군)");
+  putReceipt(codexGate({ reviewer_id: "reviewer-a", writer_id: "writer-b", codex_runner_binding: { ...boundTo }, codex_runner_observation: { ok: true } }));
+  assert.equal(verifyIn(privEnv).ok, true, "바인딩이 영수증과 같고 실행이 성공이면 관측 강도로 통과해야 한다(대조군)");
   n++; console.log("ok - RPL-401: verify 는 저장된 바인딩이 영수증과 어긋나면 관측 강도를 인정하지 않고, 같으면 통과시킨다");
   clearReceipts();
 
@@ -1474,7 +1491,7 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   const EVIDENCE = "review_receipt_evidence_insufficient";
   const unk = (model) => good({
     grade: "gate", reviewer_provider: "codex", reviewer_model: model, reviewer_effort: "high",
-    reviewer_effort_requested: "high", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only",
+    reviewer_effort_requested: "high", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only", ...codexRunnerBound,
   });
   const runCase = (name, model, reviewGrades) => {
     const e = privEnvWith(privPolicy({ models: [...PRIV_MODELS, FX_PART, FX_DISABLED, FX_ALL_OFF], review_grades: reviewGrades }), name);
@@ -1714,7 +1731,7 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   const e = privEnvWith(privPolicy({ models: [...PRIV_MODELS, CAP, OK], review_grades: grades }), "rpl495-cap");
   const unk = (model, grade) => good({
     grade, reviewer_provider: "codex", reviewer_model: model, reviewer_effort: "high",
-    reviewer_effort_requested: "high", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only",
+    reviewer_effort_requested: "high", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only", ...codexRunnerBound,
   });
   const verifyAt = (base, env2 = e) => verifyBased({ repo: REPO, pr: PR, sha: SHA, env: env2, root: ROOT, base });
 

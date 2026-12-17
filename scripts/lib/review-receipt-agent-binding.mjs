@@ -14,11 +14,17 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
-const NONCE_RE = /^rv-(\d+)-([0-9a-f]{12})-r(\d+)-([a-z0-9]{6,32})$/;
+// nonce 형식은 makeReviewerNonce(CLI nonce 발급)가 만드는 형식과 같아야 한다: rv-<pr>-<sha12>-r<round>-<hex16>.
+const NONCE_RE = /^rv-(\d+)-([0-9a-f]{12})-r(\d+)-([0-9a-f]{16})$/;
 const AGENT_ID_RE = /^a[0-9a-f]{16}$/;
 const PROJECT_DIR_RE = /^[^/\\]+\/[^/\\]+$/;
-const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
+// 검수 실행 transcript(검수자 jsonl·meta)는 한 번에 읽는다. 실측 381KB 였으므로 256MB 상한이면 충분한 여유다.
+const MAX_SUBAGENT_BYTES = 256 * 1024 * 1024;
+// 부모 세션 transcript 는 bind 에서만 읽고 줄 단위 스트리밍으로 처리한다(실측 189MB). 메모리는 청크 크기로 고정된다.
+export const MAX_PARENT_BYTES_DEFAULT = 4 * 1024 * 1024 * 1024;
+const STREAM_CHUNK_BYTES = 1024 * 1024;
 const RECORD_OK_TEXT = "기록 완료:";
 
 export class BindError extends Error {}
@@ -53,7 +59,7 @@ export function makeReviewerNonce({ pr, sha, round }) {
 }
 
 // 파일이 projects 루트 아래의 일반 파일인지 본다(심볼릭 링크·루트 밖·과대 파일은 null).
-function safeTranscript(projectsRoot, file) {
+function safeTranscript(projectsRoot, file, maxBytes = MAX_SUBAGENT_BYTES) {
   let rootReal;
   let real;
   try {
@@ -64,8 +70,32 @@ function safeTranscript(projectsRoot, file) {
   }
   if (!real.startsWith(rootReal + path.sep)) return null;
   const st = fs.lstatSync(file);
-  if (!st.isFile() || st.isSymbolicLink() || st.size > MAX_TRANSCRIPT_BYTES) return null;
+  if (!st.isFile() || st.isSymbolicLink() || st.size > maxBytes) return null;
   return file;
+}
+
+// 파일을 청크로 읽으며 줄마다 콜백을 부른다(전체를 메모리에 올리지 않는다). 콜백이 false 를 주면 멈춘다.
+function forEachLineSync(file, onLine) {
+  const fd = fs.openSync(file, "r");
+  const buf = Buffer.alloc(STREAM_CHUNK_BYTES);
+  // StringDecoder 는 청크 경계에 걸친 다중 바이트 문자(한글 등)를 깨뜨리지 않는다.
+  const decoder = new StringDecoder("utf8");
+  let carry = "";
+  try {
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      const parts = (carry + decoder.write(buf.subarray(0, n))).split("\n");
+      carry = parts.pop();
+      for (const line of parts) {
+        if (onLine(line) === false) return;
+      }
+    }
+    carry += decoder.end();
+    if (carry !== "") onLine(carry);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function readJsonFile(file) {
@@ -151,12 +181,18 @@ export function subagentProblem({ projectsRoot, projectDir, agentId, nonce, repo
     return "검수 지시문에 nonce·대상 PR·HEAD·Writer 가 없습니다";
   }
   // record 실행 증거
+  // record 호출 판별: 토큰 순서 "node" · "…review-receipt.mjs" · "record" 가 연속으로 있어야 한다.
+  // grep 같은 다른 명령에 문자열만 들어간 경우는 세지 않는다.
+  const isRecordCommand = (command) => {
+    const tk = command.split(/\s+/);
+    return tk.some((t, i) => t === "node" && tk[i + 1] !== undefined && /(^|\/)review-receipt\.mjs$/.test(tk[i + 1]) && tk[i + 2] === "record");
+  };
   const recordCalls = [];
   for (const l of lines) {
     const c = l.message?.content;
     if (!Array.isArray(c)) continue;
     for (const b of c) {
-      if (b?.type === "tool_use" && b.name === "Bash" && typeof b.input?.command === "string" && /review-receipt\.mjs\s+record(\s|$)/.test(b.input.command)) {
+      if (b?.type === "tool_use" && b.name === "Bash" && typeof b.input?.command === "string" && isRecordCommand(b.input.command)) {
         recordCalls.push(b);
       }
     }
@@ -191,36 +227,42 @@ export function subagentProblem({ projectsRoot, projectDir, agentId, nonce, repo
 }
 
 // bind 전용: 부모 세션 transcript 에서 nonce 를 담은 독립 검수 Agent 호출과 결과 agentId 가 같은지 본다.
-// 186MB 규모 파일을 한 번에 읽는다(스트리밍 아님). bind 한 번에만 쓰므로 가드 경로에는 넣지 않는다.
-export function parentAgentProblem({ projectsRoot, projectDir, toolUseId, agentId, nonce }) {
-  const parent = safeTranscript(projectsRoot, path.join(projectsRoot, `${projectDir}.jsonl`));
-  if (!parent) return "부모 세션 transcript 가 없습니다(결합 확인 불가, fail-closed)";
+// 부모 transcript 는 줄 단위로 스트리밍한다(실측 189MB 를 전부 메모리에 올리지 않는다). toolUseId 를 포함한 줄만 파싱한다.
+// 상한(parentMaxBytes)은 주입할 수 있다. 기본값은 MAX_PARENT_BYTES_DEFAULT(4GiB). bind 한 번에만 쓰므로 가드 경로에는 넣지 않는다.
+export function parentAgentProblem({ projectsRoot, projectDir, toolUseId, agentId, nonce, parentMaxBytes = MAX_PARENT_BYTES_DEFAULT }) {
+  const parent = safeTranscript(projectsRoot, path.join(projectsRoot, `${projectDir}.jsonl`), parentMaxBytes);
+  if (!parent) return "부모 세션 transcript 가 없거나 상한을 넘었습니다(결합 확인 불가, fail-closed)";
   let callOk = false;
   let resultAgentId;
-  for (const raw of fs.readFileSync(parent, "utf8").split("\n")) {
-    if (!raw.includes(toolUseId)) continue;
+  forEachLineSync(parent, (raw) => {
+    if (!raw.includes(toolUseId)) return true;
     let l;
     try {
       l = JSON.parse(raw);
     } catch {
-      continue;
+      return true;
     }
     const c = l.message?.content;
-    if (!Array.isArray(c)) continue;
+    if (!Array.isArray(c)) return true;
     for (const b of c) {
       if (b?.type === "tool_use" && b.id === toolUseId && b.name === "Agent" && b.input?.subagent_type === "independent-reviewer" && String(b.input.prompt ?? "").includes(nonce)) callOk = true;
       if (b?.type === "tool_result" && b.tool_use_id === toolUseId) resultAgentId = l.toolUseResult?.agentId;
     }
-  }
+    return true;
+  });
   if (!callOk) return "부모 세션에 이 nonce 를 담은 독립 검수 Agent 호출이 없습니다";
   if (resultAgentId !== agentId) return `부모 세션의 Agent 결과 agentId(${resultAgentId ?? "없음"})가 결합 대상과 다릅니다`;
   return null;
 }
 
+// 원장 항목을 원자적으로 새로 만든다: 임시 파일에 완성된 내용을 쓴 뒤 link 로 최종 이름을 만든다.
+// link 는 최종 이름이 이미 있으면 실패하므로(EEXIST) 덮어쓰기가 없다. 반쯤 쓰인 파일이 보이지 않는다.
 function writeOnce(file, value) {
   const text = `${JSON.stringify(value, null, 2)}\n`;
+  const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, text, { flag: "wx", mode: 0o600 });
   try {
-    fs.writeFileSync(file, text, { flag: "wx", mode: 0o600 });
+    fs.linkSync(tmp, file);
   } catch (e) {
     if (e.code !== "EEXIST") throw e;
     let prev = null;
@@ -231,11 +273,13 @@ function writeOnce(file, value) {
     }
     if (prev === text) return;
     throw new BindError("이미 다른 내용으로 결합된 nonce 또는 agentId 입니다(재사용 거부)");
+  } finally {
+    fs.rmSync(tmp, { force: true });
   }
 }
 
 // bind: 영수증 1건을 검수 실행 1건에 묶는 원장을 쓴다. 실패하면 BindingError 를 던진다(원장 미기록).
-export function bindClaudeReviewer({ root, projectsRoot, repo, pr, sha, nonce, agentId, receipt }) {
+export function bindClaudeReviewer({ root, projectsRoot, repo, pr, sha, nonce, agentId, receipt, parentMaxBytes = MAX_PARENT_BYTES_DEFAULT }) {
   const parsed = parseReviewerNonce(nonce);
   if (!parsed) throw new BindError("nonce 형식이 맞지 않습니다");
   if (parsed.pr !== pr || parsed.sha12 !== sha.slice(0, 12) || parsed.round !== receipt.round) throw new BindError("nonce 가 PR·HEAD·round 와 맞지 않습니다");
@@ -250,7 +294,7 @@ export function bindClaudeReviewer({ root, projectsRoot, repo, pr, sha, nonce, a
   if (typeof toolUseId !== "string" || toolUseId === "") throw new BindError("검수 실행 meta 에 toolUseId 가 없습니다");
   const sub = subagentProblem({ projectsRoot, projectDir, agentId, nonce, repo, pr, sha, writerId: receipt.writer_id, receipt });
   if (sub) throw new BindError(sub);
-  const parent = parentAgentProblem({ projectsRoot, projectDir, toolUseId, agentId, nonce });
+  const parent = parentAgentProblem({ projectsRoot, projectDir, toolUseId, agentId, nonce, parentMaxBytes });
   if (parent) throw new BindError(parent);
   if (agentId === receipt.writer_id) throw new BindError("Writer 와 Reviewer 가 같은 실행입니다");
   const dir = bindingRoot(root);

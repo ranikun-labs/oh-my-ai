@@ -768,6 +768,15 @@ function runnerBindingMatches(r) {
   return b.repo === r.repo && b.pr === r.pr && b.sha === r.head_sha && b.reviewer_id === r.reviewer_id;
 }
 
+// RPL-401 병합 경로: Codex 영수증은 Codex 실행 결과가 있어야 한다(바인딩 존재 + 일치 + 성공 관측).
+// 바인딩이 없는 영수증(--codex-runner-result 없이 기록)은 병합 경로에서 거부한다. checkReceipt 의 판정은 그대로다.
+function codexRunBindingProblem(r) {
+  if (r.codex_runner_binding === undefined) return "codex_runner_binding 이 없습니다(--codex-runner-result 로 기록해야 합니다)";
+  if (!runnerBindingMatches(r)) return "Codex 실행 결과의 바인딩이 영수증(repo·PR·HEAD·검수자)과 다릅니다";
+  if (!r.codex_runner_observation || r.codex_runner_observation.ok !== true) return "Codex 실행 결과가 성공(ok)이 아닙니다";
+  return null;
+}
+
 // 정책이 아는 강도 전체. 판정 근거가 되는 강도 목록을 빠뜨리지 않도록 정책 서열과 모델 강도 목록을 합친다.
 // 서버 측 정책은 형식 검사가 얕으므로(isPolicyShape) 배열이 아니면 빈 목록으로 둔다. 그래도 EFFORT_LEVELS 는 항상 들어간다.
 const knownEffortLevels = (policy) => [...new Set([...EFFORT_LEVELS, ...(Array.isArray(policy?.effort_order) ? policy.effort_order : [])])];
@@ -1657,11 +1666,18 @@ export function verifyReviewReceipt({ repo, pr, sha, env = process.env, policyPa
   const result = checkReceipt(receipt, { repo, pr, sha }, policy, privatePolicy, ctx, { base, repo, branchPolicy: bp, externalChanged, externalReason, eligibilityEffort: "requested" });
   if (!result.ok) return { ok: false, stopped_reason: result.reason, message: result.message };
   // RPL-401: Claude 검수 영수증(reviewer_provider 생략 또는 claude)은 검수 실행(agentId)에 결합되어야 한다.
+  // Codex 영수증은 Codex 실행 결과(바인딩 + 성공 관측)가 있어야 한다. 외부(external) 영수증은 기존 규칙을 그대로 쓴다.
   // 대상은 현재 영수증과, delta 면 기준 full(이력의 마지막 항목)이다. 결합 없음은 날짜와 무관하게 거부한다(fail-closed).
   const bindTargets = [receipt];
   if (receipt.review_kind === "delta" && ctx.fulls.length > 0) bindTargets.push(ctx.fulls[ctx.fulls.length - 1]);
   for (const target of bindTargets) {
-    if ((target.reviewer_provider ?? DEFAULT_PROVIDER) !== DEFAULT_PROVIDER) continue;
+    const provider = target.reviewer_provider ?? DEFAULT_PROVIDER;
+    if (provider === "codex") {
+      const codexProblem = codexRunBindingProblem(target);
+      if (codexProblem) return { ok: false, stopped_reason: RECEIPT_REASON.rejected, message: `Codex 실행 결합 없음: ${codexProblem}` };
+      continue;
+    }
+    if (provider !== DEFAULT_PROVIDER) continue;
     const bindProblem = agentBindingProblem(target, { root: rootDir, projectsRoot: claudeProjectsRoot(env) });
     if (bindProblem) return { ok: false, stopped_reason: RECEIPT_REASON.rejected, message: `검수자 실행 ID 결합 확인 실패: ${bindProblem}` };
   }

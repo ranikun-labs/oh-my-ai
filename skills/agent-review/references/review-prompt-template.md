@@ -5,10 +5,11 @@
 기준(R1·Delta 정의, 심각도, MAJOR 4유형, Finding 판정 CLOSED/OPEN/UNKNOWN, 재검수 범위)은 `skills/senior/SKILL.md`가 정본이다.
 판정 어휘(`MERGE_READY` / `CHANGES_REQUIRED` / `BLOCKED`)와 저위험 병합 조건은 `instructions/harness.md` 저위험 병합 절과 `skills/dev-main-flow/SKILL.md`가 정본이다. 이 템플릿은 기준을 복사하지 않고 참조만 한다.
 
-자리표시자: `{PR}` `{HEAD}` `{BASE}` `{PREV_HEAD}` `{PREV_FINDINGS}` `{CHECKS}` `{PREFLIGHT_SUMMARY}` `{SCOPE}` `{REVIEWER_ID}` `{WRITER_ID}`
+자리표시자: `{PR}` `{HEAD}` `{BASE}` `{PREV_HEAD}` `{PREV_FINDINGS}` `{CHECKS}` `{PREFLIGHT_SUMMARY}` `{SCOPE}` `{REVIEWER_ID}` `{WRITER_ID}` `{NONCE}`
 
-필수 항목(빠지면 디스패치하지 않는다): PR, 고정 HEAD 전체 SHA, Base 전체 SHA와 ref, 검수자 id(`{REVIEWER_ID}`), Writer id(`{WRITER_ID}`), 검수 범위.
+필수 항목(빠지면 디스패치하지 않는다): PR, 고정 HEAD 전체 SHA, Base 전체 SHA와 ref, 검수자 id(`{REVIEWER_ID}`), Writer id(`{WRITER_ID}`), nonce(`{NONCE}`), 검수 범위.
 검수자 id와 Writer id는 판정 기록(`record --reviewer-id/--writer-id`)에 그대로 쓰인다(RPL-401).
+nonce는 Main이 `review-receipt.mjs nonce`로 요청마다 새로 발급한 값이다. 검수자는 판정 기록의 `--reviewer-id`에 이 값을 넣는다. 실행 ID와의 결합은 Main이 `bind`로 한다. nonce는 신원 증명이 아니다.
 
 ---
 
@@ -28,6 +29,7 @@ Preflight: senior 1회 완료
 - Base(전체 SHA와 ref): {BASE}
 - 검수자 id: {REVIEWER_ID}
 - Writer id: {WRITER_ID}
+- nonce(Main 발급, 판정 기록의 --reviewer-id 로 그대로 쓴다): {NONCE}
 - 필수 CI 상태(같은 HEAD): {CHECKS}
 - 검수 범위: {SCOPE}
 
@@ -65,6 +67,7 @@ Preflight: senior 1회 완료
 - Base(전체 SHA와 ref): {BASE}
 - 검수자 id: {REVIEWER_ID}
 - Writer id: {WRITER_ID}
+- nonce(Main 발급, 판정 기록의 --reviewer-id 로 그대로 쓴다): {NONCE}
 - 필수 CI 상태(같은 HEAD): {CHECKS}
 - 검수 범위: {SCOPE}
 
