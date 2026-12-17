@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { runCodexRequest, releaseWriterLock } from "./lib/cross-runtime-codex-runner.mjs";
 import { evaluateScopeFailures, recordFailure, resolveLedgerAnchor } from "./lib/failure-ledger.mjs";
+import { readInstalledCapabilities } from "./lib/model-policy.mjs";
 
 const BLOCKED_BOUNDARY = { claim_status: "NOT_ACQUIRED", dispatch_status: "NOT_RUN" };
 const STOP_DECISIONS = new Set(["STOP", "CHECKPOINT"]);
@@ -41,6 +42,24 @@ const NEXT_ACTION = {
   CHECKPOINT: "독립 설계 재검토 필요: approach-change로 해제할 수 없다. AI는 재시도하지 않는다.",
 };
 
+const RUN_USAGE = "Usage: node scripts/cross-runtime-codex-run.mjs --request <json> --prompt <txt> --role <role>";
+const RUN_FLAGS = new Set(["--request", "--prompt", "--role"]);
+
+// RPL-542: the three run flags, each exactly once with a value. Any other flag (for example --runtime-capabilities)
+// is refused, so a file argument can never replace the installed capabilities. Returns null on any usage error.
+function parseRunArgs(args) {
+  const values = {};
+  for (let i = 0; i < args.length; i += 2) {
+    const flag = args[i];
+    const value = args[i + 1];
+    if (!RUN_FLAGS.has(flag) || values[flag] !== undefined) return null;
+    if (typeof value !== "string" || value === "" || value.startsWith("--")) return null;
+    values[flag] = value;
+  }
+  if (![...RUN_FLAGS].every(flag => values[flag] !== undefined)) return null;
+  return values;
+}
+
 function blockedBeforeSpawn(code, decision) {
   return { status: "BLOCKED", code, ...(decision ? { scope: decision.scope, invariantKey: decision.invariant_key,
     decision: decision.status, occurrences: decision.occurrences, nextAction: NEXT_ACTION[decision.status] } : {}),
@@ -63,17 +82,25 @@ export async function main(args, run = runCodexRequest, read = readFileSync, opt
     const result = releaseWriterLock(args[1], { by: args[3], reason: args[5] });
     return { exitCode: result.status === "RELEASED" ? 0 : 3, result };
   }
-  if (args.length !== 4 || args[0] !== "--request" || args[2] !== "--prompt") {
-    return { exitCode: 2, error: "Usage: node scripts/cross-runtime-codex-run.mjs --request <json> --prompt <txt>" };
-  }
+  const parsed = parseRunArgs(args);
+  if (!parsed) return { exitCode: 2, error: RUN_USAGE };
   let request;
   try {
-    request = JSON.parse(read(args[1], "utf8"));
-    request.promptText = read(args[3], "utf8");
+    request = JSON.parse(read(parsed["--request"], "utf8"));
+    request.promptText = read(parsed["--prompt"], "utf8");
   } catch {
     return { exitCode: 3, result: { status: "BLOCKED", code: "REQUEST_INVALID",
       attemptBoundary: { claim_status: "NOT_ACQUIRED", dispatch_status: "NOT_RUN" } } };
   }
+  // RPL-542: the requested role is only the policy input (modelPolicyRole). It grants no sandbox or lease rights;
+  // Writer Lease and owner approval checks stay in the runner.
+  // Installed capabilities: absent stays undefined (the runner fails closed with RUNTIME_UNSUPPORTED); invalid is refused here.
+  const installed = readInstalledCapabilities(options.env);
+  if (installed.state === "invalid") {
+    return { exitCode: 3, result: { status: "BLOCKED", code: "RUNTIME_CAPABILITIES_INVALID", reasons: installed.errors,
+      attemptBoundary: BLOCKED_BOUNDARY } };
+  }
+  const cliDeps = { modelPolicyRole: parsed["--role"], runtimeCapabilities: installed.value };
   let ledger = null;
   if (request.writerLease !== undefined) {
     // Gate before any spawn. A ledger read error or an unresolvable anchor is BLOCKED, never PASS (fail closed).
@@ -93,7 +120,7 @@ export async function main(args, run = runCodexRequest, read = readFileSync, opt
     }
   }
   try {
-    const result = await run(request, ledger?.deps);
+    const result = await run(request, { ...cliDeps, ...(ledger?.deps ?? {}) });
     // A gate block that the runner found under the Writer lock gets the same follow-up text as the pre-spawn block.
     if (result.status === "BLOCKED" && result.code === "FAILURE_LEDGER_STOP") result.nextAction = NEXT_ACTION.STOP;
     if (result.status === "BLOCKED" && result.code === "FAILURE_LEDGER_CHECKPOINT") {

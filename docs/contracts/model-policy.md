@@ -319,6 +319,7 @@ Tests: FX-MP-032 to FX-MP-053 in `scripts/test-model-policy.mjs` (fixture git re
 - Present and valid: used as the runtime input for the normal policy and runtime checks.
 - Present but unreadable, not JSON, schema-invalid, or missing `by_model` / a listed model's entry (strict rule above): `DENY RUNTIME_CAPABILITIES_INVALID` (exit 1), with the reasons. Nothing is inferred.
 - An explicit `--runtime-capabilities FILE` still overrides the installed file.
+- Execution CLI entry (RPL-542): `scripts/cross-runtime-codex-run.mjs` reads the installed file through the same `readInstalledCapabilities`, and only there. Absent gives `RUNTIME_UNSUPPORTED` before spawn. Invalid gives `BLOCKED RUNTIME_CAPABILITIES_INVALID` (exit 3) before spawn. The CLI takes no capabilities file argument. There is no automatic read in the runner or the policy resolver: they only receive the value through deps from the entry.
 
 **What this proves and what it does not.** This file is an **Owner declaration** of what the runtime supports, approved by the same trusted-source path as the policy. It is not runtime proof. A declared model is not evidence that a live session actually ran that model at that effort. Effective-model evidence comes from usage observation (RPL-419), not from this file. A wrong declaration is caught only by that observation, so the Owner review of the file is the approval step and usage observation is the later check.
 

@@ -222,7 +222,7 @@ try {
     const request = path.join(root, "request.json"), prompt = path.join(root, "prompt.txt");
     fs.writeFileSync(request, JSON.stringify({ sandbox: "workspace-write" })); fs.writeFileSync(prompt, "secret");
     assert.equal(spawnSync(process.execPath, ["scripts/cross-runtime-codex-run.mjs", "--request", request,
-      "--prompt", prompt]).status, 3);
+      "--prompt", prompt, "--role", "writer"]).status, 3);
   });
   await test("resume with new turn", async () => {
     const f = fixture(); assert.equal((await run(f)).status, "SUCCEEDED");
@@ -235,11 +235,13 @@ try {
     assert.equal((await run(f)).code, "TURN_COUNT_UNEXPECTED");
   });
   await test("CLI status mappings", async () => {
-    const args = ["--request", "r", "--prompt", "p"];
+    const args = ["--request", "r", "--prompt", "p", "--role", "writer"];
     const read = file => file === "r" ? "{}" : "prompt";
+    // An empty XDG fixture: no installed capabilities, so the CLI passes through and the stub decides the status.
+    const options = { env: { ...process.env, XDG_CONFIG_HOME: policyFixture(root) } };
     for (const [status, code] of [["SUCCEEDED", 0], ["BLOCKED", 3], ["INDETERMINATE", 4], ["FAILED", 5]]) {
       const result = await main(args, async request => { assert.equal(request.promptText, "prompt");
-        return { status }; }, read);
+        return { status }; }, read, options);
       assert.equal(result.exitCode, code);
     }
   });
