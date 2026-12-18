@@ -156,9 +156,9 @@ function userPromptText(line) {
   return null;
 }
 
-// 따옴표 밖의 셸 구분자(; & | ( ) ` < > 줄바꿈)를 만나면 그 앞까지만 돌려준다(RPL-556).
-// 이전에는 "--writer-id w1; echo" 의 값이 "w1;" 로 읽혀 영수증과 달라졌다. 따옴표 안의 구분자는 그대로 둔다.
-function recordSegment(command) {
+// 따옴표 밖의 셸 구분자(; & | ( ) ` < > 줄바꿈)에서 record 명령을 머리(인자)와 꼬리(후행 명령)로 나눈다(RPL-556).
+// 이전에는 "--writer-id w1; echo" 의 값이 "w1;" 로 읽혀 영수증과 달라졌다. 따옴표 안의 구분자는 나누지 않는다.
+function splitRecordCommand(command) {
   let quote = null;
   for (let i = 0; i < command.length; i++) {
     const ch = command[i];
@@ -178,9 +178,9 @@ function recordSegment(command) {
       quote = ch;
       continue;
     }
-    if (";&|()`<>\n\r".includes(ch)) return command.slice(0, i);
+    if (";&|()`<>\n\r".includes(ch)) return { head: command.slice(0, i), tail: command.slice(i) };
   }
-  return command;
+  return { head: command, tail: "" };
 }
 
 // 검수자 실행 증거를 검사한다. 통과하면 null, 아니면 사람이 읽을 사유를 돌려준다.
@@ -232,7 +232,11 @@ export function subagentProblem({ projectsRoot, projectDir, agentId, nonce, repo
   // 인자는 첫 셸 구분자 앞까지만 읽는다. 뒤의 후행 명령(; echo exit=$? 등)은 인자 값에 섞이지 않는다.
   // 자르는 쪽을 고른 이유: 거부하면 이미 실행된 record 를 다시 기록할 수 없어(1회 규칙) 검수 라운드를 새로 해야 한다.
   // 값은 항상 "첫 구분자 앞"의 값만 쓰므로, 뒤에 붙인 다른 Writer 값은 영수증과 비교되지 않는다.
-  const tokens = recordSegment(recordCommand).split(/\s+/);
+  const { head: recordHead, tail: recordTail } = splitRecordCommand(recordCommand);
+  // 꼬리(후행 명령)가 성공 문구를 만들 수 있으면 거부한다. 따옴표·역슬래시·공백을 걷어낸 뒤 검사해
+  // "기록" "완료" 로 쪼개 쓴 경우도 막는다. 정상 꼬리(예: ; echo exit=$?)에는 이 단어가 없다.
+  if (/기록|완료/.test(recordTail.replace(/["'\\\s]/g, ""))) return "record 명령 뒤의 후행 명령이 성공 문구를 만들 수 있어 거부합니다";
+  const tokens = recordHead.split(/\s+/);
   const value = (flag) => {
     const i = tokens.indexOf(flag);
     return i >= 0 ? tokens[i + 1] : undefined;
@@ -256,7 +260,12 @@ export function subagentProblem({ projectsRoot, projectDir, agentId, nonce, repo
   const resultLine = lines.find((l) => Array.isArray(l.message?.content) && l.message.content.some((b) => b?.type === "tool_result" && b.tool_use_id === recordCalls[0].id));
   const result = resultLine ? resultLine.message.content.find((b) => b?.type === "tool_result" && b.tool_use_id === recordCalls[0].id) : null;
   const resultText = typeof result?.content === "string" ? result.content : Array.isArray(result?.content) ? result.content.map((b) => b?.text ?? "").join("\n") : "";
-  if (!result || result.is_error === true || !resultText.includes(RECORD_OK_TEXT)) return "record 실행 결과가 성공이 아닙니다";
+  // 성공 문구는 출력의 첫 비어 있지 않은 줄이 시작할 때만 인정한다(record 는 성공 시 stdout 첫 줄에 쓴다).
+  // 본 검사만으로는 부족하다: 실패한 record 뒤 echo 가 같은 문구를 찍으면 is_error 는 false 가 된다(위 꼬리 검사가 함께 막는다).
+  // 성공 문구는 출력의 첫 비어 있지 않은 줄이 시작할 때만 인정한다(record 는 성공 시 stdout 첫 줄에 쓴다).
+  // 본 검사만으로는 부족하다: 실패한 record 뒤 echo 가 같은 문구를 찍으면 is_error 는 false 가 된다(위 꼬리 검사가 함께 막는다).
+  const firstLine = resultText.split("\n").find((x) => x.trim() !== "") ?? "";
+  if (!result || result.is_error === true || !firstLine.trimStart().startsWith(RECORD_OK_TEXT)) return "record 실행 결과가 성공이 아닙니다";
   return null;
 }
 
