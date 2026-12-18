@@ -1,0 +1,13 @@
+# 로컬 통합 E2E 컨테이너 (RPL-547). 실제 AWS를 호출하지 않는다. 모든 포트는 127.0.0.1에만 연다.
+# 이미지는 lock.env의 값을 쓴다: docker compose --env-file lock.env -f compose.yml up -d
+services:
+  dynamodb:
+    image: ${DDB_LOCAL_IMAGE:?lock.env를 --env-file로 넘긴다}
+    # inMemory: 컨테이너를 내리면 데이터가 사라진다(시험 간 격리). sharedDb: 자격증명·리전이 달라도 한 DB를 본다.
+    command: ["-jar", "DynamoDBLocal.jar", "-sharedDb", "-inMemory"]
+    ports: ["127.0.0.1:18000:8000"]
+  valkey:
+    image: ${VALKEY_IMAGE:?lock.env를 --env-file로 넘긴다}
+    # platform-services docker-compose.identity-e2e.yml과 같은 설정(저장 없음, noeviction).
+    command: ["valkey-server", "--save", "", "--appendonly", "no", "--maxmemory", "96mb", "--maxmemory-policy", "noeviction"]
+    ports: ["127.0.0.1:16379:6379"]

@@ -1,0 +1,26 @@
+// L-DISCONNECT-API: API 수준(브라우저 없음) 연결 해제 흐름. browser-full-e2e.mjs의 B-D1과 결과를 대조하기 위한 진단용이다. 비밀값은 출력하지 않는다.
+import * as F from "./lib-flow.mjs";
+import { randomBytes } from "node:crypto";
+const u = await F.newVerifiedUser(); const { access } = await F.login(u);
+const st = await F.startAuthorization({ state: "first" });
+const t = await F.consentToken(access, { clientId: st.clientId, interactionUid: st.uid, scope: st.scope });
+const c = await F.consentConfirm(access, { clientId: st.clientId, interactionUid: st.uid, bindingHash: st.bindingHash, consentToken: t.json?.consentToken, scope: st.scope });
+const f1 = await F.followToCode(st.jar, `/oauth/login/callback?nonce=${encodeURIComponent(c.json?.nonce ?? "")}`);
+console.log("첫 흐름:", f1.error ?? f1.final?.status);
+const pk = F.pkce();
+const q = new URLSearchParams({ client_id: F.CLIENT_ID, response_type: "code", redirect_uri: F.REDIRECT_URI, scope: "mcp:read", resource: F.RESOURCE, code_challenge: pk.challenge, code_challenge_method: "S256", state: "second" });
+const f2 = await F.followToCode(st.jar, `/authorize?${q}`);
+console.log("두 번째:", f2.code ? "code 있음" : f2.error);
+const tok = await F.tokenReq({ grant_type: "authorization_code", code: f2.code, redirect_uri: F.REDIRECT_URI, client_id: F.CLIENT_ID, code_verifier: pk.verifier, resource: F.RESOURCE });
+console.log("token:", tok.status);
+const m = (a) => F.mcpCall(a, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+console.log("MCP 해제 전:", (await m(tok.json.access_token)).status);
+const jar = new F.Jar(); const key = randomBytes(16).toString("hex");
+const s = await F.req(F.HOST.oauth, "GET", `/disconnect/start?clientId=${F.CLIENT_ID}&disconnectKey=${key}`, { jar });
+const frag = new URLSearchParams(new URL(s.location, "https://x.invalid").hash.replace(/^#/, ""));
+const hf = await F.req(F.HOST.api, "POST", "/api/v1/auth/dev-ai/disconnect/handoff", { json: { clientId: F.CLIENT_ID, disconnectKey: key, bindingHash: frag.get("bindingHash"), interactionUid: frag.get("interactionUid") }, headers: { authorization: `Bearer ${access}`, origin: F.FE_ORIGIN } });
+if (process.env.DIAG_DUMP) await (await import("./dump-state.mjs")).dumpState("api", access);
+const cs = await F.req(F.HOST.oauth, "POST", "/disconnect/consume", { json: { nonce: hf.json.nonce, interactionUid: frag.get("interactionUid") }, jar, headers: { origin: `https://${F.HOST.oauth}` } });
+console.log("start", s.status, "handoff", hf.status, "consume", cs.status, cs.json?.status);
+console.log("MCP 해제 뒤:", (await m(tok.json.access_token)).status);
+console.log("refresh 해제 뒤:", (await F.tokenReq({ grant_type: "refresh_token", refresh_token: tok.json.refresh_token, client_id: F.CLIENT_ID, resource: F.RESOURCE })).status);
