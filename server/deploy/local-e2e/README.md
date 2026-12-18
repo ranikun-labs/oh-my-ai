@@ -98,5 +98,6 @@ Identity 단독 시험(실제 DynamoDB 엔진): `./gradlew -p platform-core :ide
 - 브라우저 시험은 `OMA_SERVER_DIR=<SRC_DIR>/oh-my-ai/server`가 필수다(기본 경로 없음). 실행 요약은 `$LOCAL_E2E_RUN_DIR/RUN-LOG.md`에 쓰인다(비밀값 제외). 저장소의 `RUN-LOG.md`는 그 요약을 수동으로 옮긴 것이다.
 - `LOCAL_IDENTITY_MODE=lambda|bypass bash up.sh`: Identity 기동 방식. 기본 `lambda`는 우회 없이 제품 진입점(StreamLambdaHandler, lambda 프로필)을 그대로 쓰고 `PLATFORM_ENVIRONMENT=dev`, `dev-ai-auth.environment=dev`로 가드를 통과한다(하네스 보조 클래스는 프로필이 아니라 `-Dlocal.e2e.enabled=true`로 켠다). `bypass`는 기존 D-6 우회(`SHIM_PROFILE_ONLY=local` + `SPRING_CONFIG_IMPORT`)를 그대로 남긴 경로다. 실행한 방식은 `$RUN_DIR/identity-mode`에 남고 브라우저 시험의 `RUN-LOG.md` 머리말로 옮겨진다. RESULTS에는 그 값을 적는다. `lambda`로 실제 기동한 적은 아직 없다(NOT_RUN, 첫 실행에서 확인).
 - `ATTEMPT_LOCKOUT_SECONDS=<초> bash up.sh`(인증 API 998210e 이상): 인증 코드 시도 상한 뒤 임시 제한 시간(제품 기본 900초)을 줄여 경과 구간을 확인한다. 브라우저 시험에도 같은 값을 주면 B-LOCK-5가 경과 뒤 재발급·인증까지 확인한다. 값을 주지 않으면 B-LOCK-5는 INFO다. `MAX_ATTEMPTS`(기본 5)는 서버와 시험이 같은 값이어야 한다.
+- `LOGIN_LOCKOUT_SECONDS=<초> ATTEMPT_LOCKOUT_SECONDS=<초> bash up.sh`(a7ca0e65 이상, 기본 꺼짐): 로그인 실패 잠금·인증 코드 시도 잠금 시간을 줄여 띄운다. 같은 값으로 `lock-e2e.mjs`를 실행하면 기본 시나리오 대신 만료 시나리오(B-LOGIN-LOCK-EXPIRE, B-LOCK-EXPIRE)만 실행한다. 900초 자체 경과 검증은 아니다(5 이상 60 이하만 허용).
 - compose 프로젝트 이름은 `rpl547-<RUN_DIR 이름>`이다. `down.sh`는 pid 파일의 프로세스 cmdline이 맞을 때만 종료한다.
 - 예전 compose 이름(`rpl547-local-e2e`)으로 남은 컨테이너는 `docker compose -p rpl547-local-e2e down -v`로 정리한다.

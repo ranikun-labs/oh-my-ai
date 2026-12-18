@@ -40,6 +40,8 @@ if [ "${AUTH:-0}" = "1" ]; then
   export PLATFORM_IDENTITY_DEVAIAUTH_ENVIRONMENT="$DEVAI_ENV"
   # 인증 코드 시도 상한 뒤 임시 제한 시간(998210e 이상, 기본 900). 지정했을 때만 넘긴다(기본값을 흉내 내지 않는다).
   [ -n "${ATTEMPT_LOCKOUT_SECONDS:-}" ] && export PLATFORM_IDENTITY_DEVAIAUTH_ATTEMPTLOCKOUTSECONDS="$ATTEMPT_LOCKOUT_SECONDS"
+  # 로그인 비밀번호 실패 잠금 시간(a7ca0e65 이상, 기본 900, 최소 1). 14차 잠금 만료 시험 전용 스위치이며 기본은 꺼짐(지정했을 때만 넘긴다).
+  [ -n "${LOGIN_LOCKOUT_SECONDS:-}" ] && export PLATFORM_IDENTITY_DEVAIAUTH_LOGINLOCKOUTSECONDS="$LOGIN_LOCKOUT_SECONDS"
   export PLATFORM_IDENTITY_DEVAIAUTH_IDENTITYTABLE="${LOCAL_TABLE_PREFIX:-local}-platform-identity"
   # 확정안 값(Owner 문자열 확인 전). 로컬 가정으로 쓴다.
   export PLATFORM_IDENTITY_DEVAIAUTH_ISSUER=urn:ranikunlabs:identity:devai

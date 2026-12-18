@@ -75,3 +75,68 @@ export async function runLoginLock({ F, rec, ok, peek, newUser, blocked }) {
   rec("B-LOGIN-LOCK-3-OBS 동시 틀린 비밀번호 요청 중 503(경합) 건수(관측)", "INFO", `503=${c503}건(전체 동시 요청 중). 503은 실패로 세지 않으므로 상한 도달이 한 번 더 늦어진다. 제품이 의도한 경합 응답인지는 인증 API 검수 판단 대기`);
   rec("B-LOGIN-LOCK-4 900초 경과 뒤 로그인 재허용", "INFO", "시간을 앞당길 수 없어 이번 실행에서 확인하지 않음(경과 구간은 서버 LOGIN_LOCKOUT 설정을 줄여야 확인 가능)");
 }
+
+// 14차 잠금 만료 보강: 잠금 시간을 줄인 별도 기동(LOGIN_LOCKOUT_SECONDS / ATTEMPT_LOCKOUT_SECONDS, 기본 꺼짐)에서 경과 뒤 재허용을 실제로 확인한다.
+// 확인하는 것은 "설정값 N초로 단축한 기동에서의 경과 동작"이며 900초 자체 경과가 아니다. 서버를 N초로 띄우지 않았으면(900초면) 만료 확인이 실패하므로 값 불일치가 PASS로 새지 않는다.
+const SHORT_OK = (n) => Number.isFinite(n) && n >= 5 && n <= 60;
+export async function runLockExpire({ F, rec, ok, peek, counts, newUser, blocked }) {
+  const loginSec = Number(process.env.LOGIN_LOCKOUT_SECONDS ?? 0);
+  const attemptSec = Number(process.env.ATTEMPT_LOCKOUT_SECONDS ?? 0);
+  const limit = Number(process.env.LOGIN_FAILURE_LIMIT ?? 10);
+  const maxAttempts = Number(process.env.MAX_ATTEMPTS ?? 5);
+  const cooldown = Number(process.env.RESEND_COOLDOWN_SECONDS ?? 1);
+  const verified = async () => {
+    const u = newUser();
+    await F.apiPost("/signup", u);
+    await F.apiPost("/email-verification/request", { loginId: u.loginId });
+    const code = await peek(u.email);
+    if (typeof code !== "string" || code === "") return null;
+    const c = await F.apiPost("/email-verification/confirm", { loginId: u.loginId, code });
+    return c.status === 200 ? u : null;
+  };
+  const LI = "B-LOGIN-LOCK-EXPIRE 로그인 잠금 경과 뒤 재허용", AT = "B-LOCK-EXPIRE 인증 코드 시도 잠금 경과 뒤 재발송·인증";
+  // ---- 로그인 잠금 ----
+  if (!SHORT_OK(loginSec)) rec(LI, "NOT_RUN", `LOGIN_LOCKOUT_SECONDS가 없거나 범위(5~60) 밖(${process.env.LOGIN_LOCKOUT_SECONDS ?? "미지정"}): 단축 기동이 아니다`);
+  else {
+    const U = await verified();
+    if (!U) rec(LI, "BLOCKED", "확인 불가: 인증된 시험 계정을 만들지 못함");
+    else {
+      const login = (pw) => F.apiPost("/session/login", { loginId: U.loginId, password: pw });
+      const wrong = `${U.password}-x`;
+      const ctl = await login(U.password);
+      const seq = []; for (let i = 0; i < limit; i++) seq.push((await login(wrong)).status);
+      const t0 = Date.now();
+      const locked = await login(U.password);
+      await F.sleep(loginSec * 1000 + 2000 - (Date.now() - t0));
+      const after = await login(U.password); // 경과 뒤 맞는 비밀번호
+      const w1 = await login(wrong); const ok1 = await login(U.password); // 카운터 초기화: 틀린 1회 뒤 맞는 것이 200
+      const note = `설정값 ${loginSec}초로 단축한 기동에서 확인; 900초 자체 경과는 아님. 대조(실패 전)=${ctl.status} 실패 응답=${seq.join(",")} 잠금 직후 맞는 비밀번호=${locked.status} ${loginSec + 2}초 경과 뒤=${after.status} 이후 틀린 1회=${w1.status} 뒤 맞는 비밀번호=${ok1.status}`;
+      ok(`${LI}(맞는 비밀번호 잠금 직후 거부 → 경과 뒤 200 → 틀린 1회 뒤 맞는 비밀번호 200으로 카운터 초기화)`, ctl.status === 200 && seq.every((x) => x === 401) && locked.status >= 400 && locked.status !== 200 && after.status === 200 && w1.status === 401 && ok1.status === 200, note);
+    }
+  }
+  // ---- 인증 코드 시도 잠금 ----
+  if (!SHORT_OK(attemptSec)) rec(AT, "NOT_RUN", `ATTEMPT_LOCKOUT_SECONDS가 없거나 범위(5~60) 밖(${process.env.ATTEMPT_LOCKOUT_SECONDS ?? "미지정"}): 단축 기동이 아니다`);
+  else if (attemptSec <= cooldown + 2) blocked([AT], "확인 불가: 잠금 시간이 재발급 쿨다운 대기와 겹쳐 쿨다운과 잠금을 가를 수 없다");
+  else {
+    const L = newUser();
+    await F.apiPost("/signup", L);
+    await F.apiPost("/email-verification/request", { loginId: L.loginId });
+    const real = await peek(L.email); const c0 = await counts(L.email);
+    if (typeof real !== "string" || real === "" || c0.sent < 0) blocked([AT], "확인 불가: 우편함 코드 또는 카운터를 얻지 못함(거짓 PASS 방지)");
+    else {
+      const bad = real === "000000" ? "111111" : "000000";
+      const wrongs = []; for (let i = 0; i < maxAttempts; i++) wrongs.push((await F.apiPost("/email-verification/confirm", { loginId: L.loginId, code: bad })).status);
+      const t0 = Date.now();
+      const good = await F.apiPost("/email-verification/confirm", { loginId: L.loginId, code: real });
+      await F.sleep((cooldown + 1) * 1000);
+      await F.apiPost("/email-verification/request", { loginId: L.loginId }); // 경과 전 재발송 요청
+      const c1 = await counts(L.email); const same = await peek(L.email);
+      await F.sleep(attemptSec * 1000 + 2000 - (Date.now() - t0));
+      await F.apiPost("/email-verification/request", { loginId: L.loginId }); // 경과 뒤 재발송
+      const c2 = await counts(L.email); const fresh = await peek(L.email);
+      const done = typeof fresh === "string" && fresh !== "" && fresh !== real ? await F.apiPost("/email-verification/confirm", { loginId: L.loginId, code: fresh }) : { status: 0 };
+      const note = `설정값 ${attemptSec}초로 단축한 기동에서 확인; 900초 자체 경과는 아님. 시도 초과 응답=${wrongs.join(",")} 잠금 중 맞는 코드=${good.status} 경과 전 재발송 뒤 메일 수 ${c0.sent}->${c1.sent} 코드 유지=${same === real} 경과 뒤 메일 수 ${c1.sent}->${c2.sent} 새 코드=${typeof fresh === "string" && fresh !== real} 새 코드 인증=${done.status}`;
+      ok(`${AT}(경과 전 재발송 거부 → 경과 뒤 새 코드 발급·인증 200)`, wrongs.every((x) => x >= 400) && good.status >= 400 && c1.sent === c0.sent && same === real && c2.sent === c1.sent + 1 && done.status === 200, note);
+    }
+  }
+}
