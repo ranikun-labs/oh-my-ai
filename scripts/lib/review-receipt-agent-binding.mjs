@@ -25,6 +25,8 @@ const MAX_SUBAGENT_BYTES = 256 * 1024 * 1024;
 // 부모 세션 transcript 는 bind 에서만 읽고 줄 단위 스트리밍으로 처리한다(실측 189MB). 메모리는 청크 크기로 고정된다.
 export const MAX_PARENT_BYTES_DEFAULT = 4 * 1024 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 1024 * 1024;
+// record 뒤에 허용하는 후행 명령 하나(RPL-556 4차). 그 밖의 꼬리는 record 결과를 알 수 없으므로 거부한다.
+const RECORD_TAIL_ALLOWED = /^;\s*echo\s+"?exit=\$\?"?\s*$/;
 
 export class BindError extends Error {}
 
@@ -232,9 +234,6 @@ export function subagentProblem({ projectsRoot, projectDir, agentId, nonce, repo
   // 자르는 쪽을 고른 이유: 거부하면 이미 실행된 record 를 다시 기록할 수 없어(1회 규칙) 검수 라운드를 새로 해야 한다.
   // 값은 항상 "첫 구분자 앞"의 값만 쓰므로, 뒤에 붙인 다른 Writer 값은 영수증과 비교되지 않는다.
   const { head: recordHead, tail: recordTail } = splitRecordCommand(recordCommand);
-  // 보조 거부 규칙(성공 근거 아님): 꼬리(후행 명령)에 성공 문구를 만들 재료('기록'·'완료')가 있으면 거부한다.
-  // 따옴표·역슬래시·공백을 걷어낸 뒤 검사해 쪼갠 경우도 막는다. 정상 꼬리(예: ; echo exit=$?)에는 이 단어가 없다.
-  if (/기록|완료/.test(recordTail.replace(/["'\\\s]/g, ""))) return "record 명령 뒤의 후행 명령이 성공 문구를 만들 수 있어 거부합니다";
   const tokens = recordHead.split(/\s+/);
   const value = (flag) => {
     const i = tokens.indexOf(flag);
@@ -258,12 +257,18 @@ export function subagentProblem({ projectsRoot, projectDir, agentId, nonce, repo
   }
   const resultLine = lines.find((l) => Array.isArray(l.message?.content) && l.message.content.some((b) => b?.type === "tool_result" && b.tool_use_id === recordCalls[0].id));
   const result = resultLine ? resultLine.message.content.find((b) => b?.type === "tool_result" && b.tool_use_id === recordCalls[0].id) : null;
-  // 성공 근거(RPL-556 3차, Owner 지시): 저장된 영수증이 record 인자와 모두 일치하는 것(위 expected 비교)이다.
-  // 출력 텍스트는 성공의 근거가 아니다(echo 가 무엇을 찍어도 영수증이 맞아야 통과한다).
-  // 단독 record(후행 명령 없음)는 종료 결과(is_error)가 record 자신의 것이므로 종료 0 을 함께 본다.
-  // 후행 명령이 있으면 종료 결과는 후행 명령의 것이라 근거로 쓰지 않는다. 이 경우 성공은 영수증만으로 판정한다.
+  // 판정(RPL-556 4차): 영수증이 record 인자와 전부 일치하는 것(위 expected 비교)과 아래 종료 확인을 둘 다 요구한다.
   if (!result) return "record 실행 결과가 없습니다";
-  if (recordTail.trim() === "" && result.is_error === true) return "record 실행 결과가 성공이 아닙니다";
+  // 꼬리가 없으면 record 자신의 종료 결과(is_error)를 본다.
+  if (recordTail.trim() === "") {
+    return result.is_error === true ? "record 실행 결과가 성공이 아닙니다" : null;
+  }
+  // 꼬리가 있으면 허용 형태(; echo exit=$?) 하나만 인정한다. 그 밖의 후행 명령은 record 결과를 알 수 없으므로 거부한다.
+  if (!RECORD_TAIL_ALLOWED.test(recordTail)) return "record 명령 뒤의 후행 명령이 허용 형태(; echo exit=$?)가 아닙니다";
+  // 허용 꼬리의 $? 는 record 의 종료 코드다. 출력의 마지막 비어 있지 않은 줄이 정확히 exit=0 이어야 한다.
+  const outText = typeof result.content === "string" ? result.content : Array.isArray(result.content) ? result.content.map((b) => b?.text ?? "").join("\n") : "";
+  const lastLine = (outText.split("\n").filter((x) => x.trim() !== "").pop() ?? "").trim();
+  if (lastLine !== "exit=0") return "record 후행 출력의 마지막 줄이 exit=0 이 아닙니다(record 성공을 확인할 수 없습니다)";
   return null;
 }
 
