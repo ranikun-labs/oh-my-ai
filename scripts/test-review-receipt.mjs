@@ -13,6 +13,7 @@ import { verifyReviewReceipt, writeReviewReceipt, receiptRoot, receiptFilePath, 
 import { finishPr, EXIT, exitCodeFor } from "./pr-finish.mjs";
 import { parseCliArgs, runRecord } from "./review-receipt.mjs";
 import { writeBoundReceipt, writeAgentTranscripts, fixtureClaudeConfigDir } from "./lib/claude-binding-test-fixture.mjs";
+import { bindClaudeReviewer, findSubagentFiles, makeReviewerNonce } from "./lib/review-receipt-agent-binding.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const CLI = resolve(here, "review-receipt.mjs");
@@ -803,6 +804,72 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   assert.equal(usage.status, 2);
   n++;
   console.log("ok - CLI record 후 verify 통과, 다른 SHA는 거부(종료 1), 잘못된 인자는 종료 2");
+}
+
+// ---- 5b. RPL-556: bind 가 검수자 transcript 의 record 명령을 읽을 때 후행 셸 명령(; echo exit=$?)을 값에 섞지 않는다 ----
+{
+  const projectsRoot = join(fixtureClaudeConfigDir(ROOT), "projects");
+  // 영수증 1건과 검수 실행 transcript 를 만든 뒤 transcript 줄만 바꾸고 bind 를 호출한다. 성공이면 null, 거부면 사유를 돌려준다.
+  const bindOutcome = ({ writerId = "w2", editLines = (l) => l } = {}) => {
+    clearReceipts();
+    const nonce = makeReviewerNonce({ pr: PR, sha: SHA, round: 1 });
+    const rec = good({ reviewer_id: nonce, writer_id: writerId });
+    writeReviewReceipt(rec, { root: ROOT });
+    const agentId = writeAgentTranscripts(rec, { root: ROOT });
+    const [hit] = findSubagentFiles(projectsRoot, agentId);
+    const file = join(projectsRoot, hit.projectDir, "subagents", `agent-${agentId}.jsonl`);
+    const lines = editLines(readFileSync(file, "utf8").split("\n").filter((x) => x !== "").map((x) => JSON.parse(x)));
+    writeFileSync(file, lines.map((l) => `${JSON.stringify(l)}\n`).join(""));
+    try {
+      bindClaudeReviewer({ root: ROOT, projectsRoot, repo: REPO, pr: PR, sha: SHA, nonce, agentId, receipt: rec });
+      return null;
+    } catch (e) {
+      return e.message;
+    }
+  };
+  // lines[1] 은 record 명령이 든 검수자 assistant 줄이다(writeAgentTranscripts 구조).
+  const withRecordCommand = (fn) => (lines) => lines.map((l, i) => (i === 1
+    ? { ...l, message: { ...l.message, content: [{ ...l.message.content[0], input: { command: fn(l.message.content[0].input.command) } }] } }
+    : l));
+  const failures556 = [];
+  const check556 = (name, fn) => {
+    try {
+      fn();
+      n++;
+      console.log(`ok - ${name}`);
+    } catch (e) {
+      failures556.push(name);
+      console.log(`FAIL - ${name}: ${e.message.split("\n")[0]}`);
+    }
+  };
+  check556("RPL-556: record 뒤 `; echo exit=$?` 가 붙어도 영수증과 결합된다(후행 명령은 값에 섞이지 않는다)", () => {
+    const msg = bindOutcome({ editLines: withRecordCommand((c) => `${c}; echo exit=$?`) });
+    assert.equal(msg, null, `결합이 거부되었다: ${msg}`);
+  });
+  check556("RPL-556 음성: 따옴표 밖 구분자로 다른 Writer 값을 끼워 넣으면 통과하지 않는다", () => {
+    // 영수증은 w2, 명령은 앞부분 w1 과 뒷부분 w2 를 담는다. 앞의 w1 을 읽으면 거부되어야 한다.
+    const msg = bindOutcome({ writerId: "w2", editLines: withRecordCommand((c) => c.replace("--writer-id w2", "--writer-id w1; --writer-id w2")) });
+    assert.notEqual(msg, null, "구분자로 Writer 를 바꿔치기한 명령이 통과했다");
+    assert.match(msg, /record 인자/);
+  });
+  check556("RPL-556 음성: 한 명령 안에 record 가 2회 있으면 거부한다(구분자 뒤 두 번째 기록 포함)", () => {
+    const msg = bindOutcome({ editLines: withRecordCommand((c) => `${c}; ${c}`) });
+    assert.notEqual(msg, null);
+    assert.match(msg, /2회/);
+  });
+  check556("RPL-556 유지: 따옴표 안의 구분자 문자는 명령을 자르지 않는다", () => {
+    const msg = bindOutcome({ editLines: withRecordCommand((c) => `${c} --note "a;b"`) });
+    assert.equal(msg, null, `따옴표 안 구분자 때문에 거부되었다: ${msg}`);
+  });
+  check556("RPL-556 유지: 검수 지시문에 양식 라벨이 없으면 bind 를 거부한다", () => {
+    const msg = bindOutcome({ editLines: (lines) => lines.map((l, i) => (i === 0 ? { ...l, message: { ...l.message, content: "검수해 주세요" } } : l)) });
+    assert.match(msg ?? "", /검수 지시문/);
+  });
+  check556("RPL-556 유지: record 호출이 2회(별도 줄)면 bind 를 거부한다", () => {
+    const msg = bindOutcome({ editLines: (lines) => [...lines, lines[1]] });
+    assert.match(msg ?? "", /record 호출이 2회/);
+  });
+  assert.deepEqual(failures556, [], "RPL-556: 실패한 케이스가 있다");
 }
 
 // 정책 파일이 실제로 읽히고 legacy(DEC-077) 등급 기준이 Owner 확정 표와 같은지 고정한다.
