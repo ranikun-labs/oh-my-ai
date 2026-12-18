@@ -831,6 +831,11 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   const withRecordCommand = (fn) => (lines) => lines.map((l, i) => (i === 1
     ? { ...l, message: { ...l.message, content: [{ ...l.message.content[0], input: { command: fn(l.message.content[0].input.command) } }] } }
     : l));
+  // 결과 줄(lines[2])의 출력 본문을 바꾸고, 명령과 함께 적용한다.
+  const withResultText = (text) => (lines) => lines.map((l, i) => (i === 2
+    ? { ...l, message: { ...l.message, content: [{ ...l.message.content[0], content: text }] } }
+    : l));
+  const both = (f, g) => (lines) => g(f(lines));
   const failures556 = [];
   const check556 = (name, fn) => {
     try {
@@ -843,7 +848,8 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
     }
   };
   check556("RPL-556: record 뒤 `; echo exit=$?` 가 붙어도 영수증과 결합된다(후행 명령은 값에 섞이지 않는다)", () => {
-    const msg = bindOutcome({ editLines: withRecordCommand((c) => `${c}; echo exit=$?`) });
+    // 실제 `; echo exit=$?` 는 마지막 줄에 exit=N 을 찍으므로 출력도 그렇게 맞춘다(4차: 허용 꼬리는 exit=0 줄을 요구).
+    const msg = bindOutcome({ editLines: both(withRecordCommand((c) => `${c}; echo exit=$?`), withResultText("기록 완료: x/pr-7.json\nexit=0")) });
     assert.equal(msg, null, `결합이 거부되었다: ${msg}`);
   });
   check556("RPL-556 음성: 따옴표 밖 구분자로 다른 Writer 값을 끼워 넣으면 통과하지 않는다", () => {
@@ -869,11 +875,6 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
     const msg = bindOutcome({ editLines: (lines) => [...lines, lines[1]] });
     assert.match(msg ?? "", /record 호출이 2회/);
   });
-  // 결과 줄(lines[2])의 출력 본문을 바꾸고, 명령과 함께 적용한다.
-  const withResultText = (text) => (lines) => lines.map((l, i) => (i === 2
-    ? { ...l, message: { ...l.message, content: [{ ...l.message.content[0], content: text }] } }
-    : l));
-  const both = (f, g) => (lines) => g(f(lines));
   check556("RPL-556 R2 정상: record 성공 뒤 `; echo exit=$?` 출력이 붙어도 첫 줄이 성공 문구면 결합된다", () => {
     const msg = bindOutcome({ editLines: both(withRecordCommand((c) => `${c}; echo exit=$?`), withResultText("기록 완료: x/pr-7.json\nexit=0")) });
     assert.equal(msg, null, `정상 결합이 거부되었다: ${msg}`);
@@ -927,6 +928,25 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   check556("RPL-556 정상(d): 단독 record 가 종료 0 이고 영수증이 맞으면 결합된다", () => {
     const r = cliBind({ receiptWriter: "w2", edit: withResultText("기록 완료: x/pr-7.json") });
     assert.equal(r.status, 0, r.stdout + r.stderr);
+  });
+  // 4차(검수 MAJOR): 꼬리는 허용 형태 하나만 인정하고, 정상 꼬리의 출력 마지막 줄이 exit=0 이어야 한다.
+  check556("RPL-556 (e) 꼬리 `; echo exit=$?` 에서 출력이 exit=1 이면 영수증이 맞아도 거부한다(record 실패)", () => {
+    const r = cliBind({ receiptWriter: "w2", edit: both(withRecordCommand((c) => `${c}; echo exit=$?`), withResultText("record 실패: 저장 전 오류\nexit=1")) });
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.match(r.stderr, /exit=0/);
+  });
+  check556("RPL-556 (f) 허용 외 꼬리(`; true`)는 영수증이 맞아도 거부한다", () => {
+    const r = cliBind({ receiptWriter: "w2", edit: both(withRecordCommand((c) => `${c}; true`), withResultText("기록 완료: x/pr-7.json")) });
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.match(r.stderr, /후행 명령/);
+  });
+  check556("RPL-556 (g) 꼬리 `; echo exit=$?` 에서 마지막 줄이 exit=0x 이면 거부한다", () => {
+    const r = cliBind({ receiptWriter: "w2", edit: both(withRecordCommand((c) => `${c}; echo exit=$?`), withResultText("기록 완료: x/pr-7.json\nexit=0x")) });
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+  });
+  check556("RPL-556 (g2) 꼬리 `; echo exit=$?` 에서 exit=0 뒤에 다른 줄이 오면 거부한다", () => {
+    const r = cliBind({ receiptWriter: "w2", edit: both(withRecordCommand((c) => `${c}; echo exit=$?`), withResultText("기록 완료: x/pr-7.json\nexit=0\n추가 줄")) });
+    assert.equal(r.status, 2, r.stdout + r.stderr);
   });
   assert.deepEqual(failures556, [], "RPL-556: 실패한 케이스가 있다");
 }
