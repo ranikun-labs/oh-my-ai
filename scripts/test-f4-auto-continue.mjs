@@ -787,6 +787,62 @@ await test("T3 장부 기록 실패: record가 throw하거나 recorded가 아니
   }
 });
 
+// RPL-543 키 분리: 장부 키에 App Server 원인 code를 넣어, 서로 다른 원인의 실패가 같은 키로 과차단되지 않게 한다.
+await test("T4 서로 다른 code의 App Server FAILED 각 1회: 원인별 키로 나뉘어 장부 STOP되지 않는다", async () => {
+  const lf = ledgerFixture();
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" }, failureGate: lf.gate,
+    failureLedger: lf.writeDep, plan: STARTED_B });
+  const b1 = await startAThenB(h);
+  await h.engine.onCompletion({ ...appServerFailed(b1, "as-b-1"), code: "quota_exceeded" });
+  assert.equal(h.ledger.readAttempt("B").invariantKey, "appserver:quota_exceeded", "key carries the App Server code");
+  await observeNew(h);
+  const b2 = await h.engine.dispatch("B", h.store.value);
+  assert.equal(b2.status, "DISPATCHED", JSON.stringify(b2));
+  await h.engine.onCompletion({ ...appServerFailed(b2, "as-b-2"), code: "sandbox_denied" });
+  assert.equal(h.ledger.readAttempt("B").invariantKey, "appserver:sandbox_denied", "a different cause gets its own key");
+  await observeNew(h);
+  const b3 = await h.engine.dispatch("B", h.store.value);
+  assert.notEqual(b3.code, "FAILURE_LEDGER_STOP", JSON.stringify(b3));
+  assert.equal(b3.status, "DISPATCHED", JSON.stringify(b3));
+});
+
+await test("T5 같은 code App Server FAILED 2회: 원인이 같으면 2회째 뒤 다음 dispatch가 FAILURE_LEDGER_STOP으로 막힌다", async () => {
+  const lf = ledgerFixture();
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" }, failureGate: lf.gate,
+    failureLedger: lf.writeDep, plan: STARTED_B });
+  const b1 = await startAThenB(h);
+  await h.engine.onCompletion({ ...appServerFailed(b1, "as-b-1"), code: "quota_exceeded" });
+  await observeNew(h);
+  const b2 = await h.engine.dispatch("B", h.store.value);
+  assert.equal(b2.status, "DISPATCHED", JSON.stringify(b2));
+  await h.engine.onCompletion({ ...appServerFailed(b2, "as-b-2"), code: "quota_exceeded" });
+  await observeNew(h);
+  const stopped = await h.engine.dispatch("B", h.store.value);
+  assert.equal(stopped.code, "FAILURE_LEDGER_STOP", JSON.stringify(stopped));
+  assert.equal(h.calls.length, 3, "no runner call after the stop (seed A, B, B again)");
+});
+
+await test("T6 code 정규화: code가 없거나 비정상이면 appserver:failed로 fallback하고, 있으면 안전 문자만 남겨 64자로 자른다", async () => {
+  const cases = [
+    { code: undefined, key: "appserver:failed" },
+    { code: 42, key: "appserver:failed" },
+    { code: "", key: "appserver:failed" },
+    { code: "   ", key: "appserver:failed" },
+    { code: "Rate Limit/429.x", key: "appserver:rate_limit_429_x" },
+    { code: "c".repeat(100), key: `appserver:${"c".repeat(64)}` },
+  ];
+  for (const { code, key } of cases) {
+    const lf = ledgerFixture();
+    const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" }, failureGate: lf.gate,
+      failureLedger: lf.writeDep, plan: STARTED_B });
+    const b1 = await startAThenB(h);
+    const event = { ...appServerFailed(b1, "as-b-1") };
+    if (code !== undefined) event.code = code;
+    await h.engine.onCompletion(event);
+    assert.equal(h.ledger.readAttempt("B").invariantKey, key, `code ${JSON.stringify(code)}`);
+  }
+});
+
 process.stdout.write(`\n${count} passed, ${failed} failed\n`);
 fs.rmSync(root, { recursive: true, force: true });
 process.exitCode = failed === 0 ? 0 : 1;

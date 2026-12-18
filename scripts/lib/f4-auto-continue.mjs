@@ -596,20 +596,25 @@ function eventKeyOf(event) {
   return `${event.source}:${event.eventId}`;
 }
 
+// RPL-543: an App Server failure code is carried through so the ledger key can name the cause. It is not in
+// EVENT_FIELDS, so a resume copy without it still matches the stored event.
 function normalizeEvent(event) {
   return { source: event.source, eventId: event.eventId, taskId: event.taskId, attemptId: event.attemptId,
-    sourceRevision: event.sourceRevision ?? null, status: event.status, prHead: event.prHead ?? null };
+    sourceRevision: event.sourceRevision ?? null, status: event.status, prHead: event.prHead ?? null,
+    ...(typeof event.code === "string" ? { code: event.code } : {}) };
 }
 
 function sameEvent(stored, event) {
   return stored !== undefined && stored !== null && EVENT_FIELDS.every(field => stored[field] === event[field]);
 }
 
-// RPL-543: invariant key for an App Server FAILED completion, "appserver:<event.code or failed>", lowercased and
-// limited to the ledger's INVARIANT_KEY_PATTERN (^[a-z0-9:_-]{1,128}$). Other characters become "_".
+// RPL-543: invariant key for an App Server FAILED completion, "appserver:<event.code or failed>". The code is
+// normalized to [a-z0-9_-] ("." is excluded too, because the ledger's INVARIANT_KEY_PATTERN rejects it), capped at
+// 64 chars. A missing, blank or non-string code falls back to "failed" so unrelated failures are not over-blocked.
 function appServerInvariantKeyOf(event) {
-  const code = typeof event.code === "string" && event.code.trim() !== "" ? event.code : "failed";
-  return `appserver:${code}`.toLowerCase().replace(/[^a-z0-9:_-]/g, "_").slice(0, 128);
+  const raw = typeof event.code === "string" ? event.code.trim() : "";
+  const code = raw === "" ? "failed" : raw.replace(/[^A-Za-z0-9_-]/g, "_").toLowerCase().slice(0, 64);
+  return `appserver:${code}`;
 }
 
 function headOf(event) {
