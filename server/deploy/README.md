@@ -172,3 +172,30 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
 - 공개 URL을 만들지 않는다. 외부 노출은 후속 PR의 커스텀 도메인 경로에서 한다.
 - 실행 역할·배포 역할 정책 초안과 근거 표는 `server/deploy/OAUTH-LAMBDA.md`에 있다. 전부 Owner 게이트이고 아직 적용하지 않았다.
 - 시험: `scripts/test-oauth-lambda-deploy.mjs` (가짜 aws, AWS 호출 없음).
+
+## MCP OAuth 설정 배포 (RPL-545, 기본 꺼짐)
+
+MCP 함수가 OAuth Access Token을 DynamoDB로 검증하게 하는 설정을 `lambda-pilot.sh`로 넣고 유지한다. 재배포해도 OAuth 값이 지워지지 않는다. 새 배포 시스템은 없다.
+
+- 켜는 방법: 환경변수 `OAUTH_MCP_AUTH=on`과 아래 4개(값은 DEV 운영 설정에서 받는다, 코드·문서에 실제 값을 적지 않는다). 함수 이름은 `--name`으로, 실행 역할은 `--role-arn`으로 직접 준다. 기본값이 없다.
+  - `OAUTH_RESOURCE_ID`: MCP 주소 (https, query·fragment 없음)
+  - `OAUTH_RESOURCE_METADATA_URL`: Protected Resource Metadata 주소 (https)
+  - `OAUTH_TOKEN_TABLE`, `OAUTH_ACCOUNT_STATUS_TABLE`: DynamoDB 테이블 이름
+- 실행 역할은 `--role-arn`으로 이미 있는 역할을 지정한다(예: platform-infra U-10 `mcp_resource` 역할). 지정하면 스크립트는 역할을 만들거나 정책을 쓰지 않고, `destroy`도 그 역할을 지우지 않는다. 이 역할에는 토큰 검증용 DynamoDB 읽기 권한이 있어야 한다. 이 스크립트는 그 권한을 확인하지 않는다(Owner 확인 필요).
+- 쓰기 전 거부: 켜진 상태에서 위 5개 중 하나가 없거나 형식이 틀리거나, `--role-arn`·`--name`이 없으면 AWS 쓰기 없이 중단한다. 역할 계정이 `--account`와 다르면 AWS를 부르기 전에 중단한다.
+- 끄기: `OAUTH_MCP_AUTH=off`로 배포하면 OAuth 키를 넣지 않는다. 플래그를 주지 않으면 함수에 있던 설정을 유지한다.
+- 꺼진 기본 경로: 환경 파일은 기존과 같다(토큰·허용 호스트·허용 목록만). 시험이 이를 확인한다.
+
+배포 전 확인 (AWS 쓰기 없음):
+
+```
+server/deploy/lambda-pilot.sh check-config --account <ID> --name <함수 이름> --role-arn <역할 ARN>
+```
+
+배포 뒤 확인:
+
+1. `lambda-pilot.sh status --account <ID> --name <함수 이름>`으로 함수·URL·동시 실행을 본다. 함수 환경변수 값은 `status`에 나오지 않는다.
+2. 배포 SHA가 `src=<HEAD>`인지 스크립트 출력으로 확인한다(배포 스크립트가 자동 검사한다).
+3. OAuth 인증 없이 MCP를 호출하면 401이 나오는지 확인한다(`WWW-Authenticate`에 Protected Resource Metadata 주소가 있어야 한다). 실제 호출은 Owner 승인 뒤 DEV에서 한다.
+
+시험: `scripts/test-lambda-pilot-oauth.mjs` (가짜 aws, AWS 호출 없음). 실제 AWS 배포와 실제 URL 호출은 이 시험에 없다 (NOT_RUN).
