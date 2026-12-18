@@ -148,6 +148,15 @@ test("doctor: prints the four keys with current value and source (RPL-350)", () 
   assert.match(r.stdout, /HARNESS_RUN_MODE=goal \(env\)/);
 });
 
+test("RPL-511 doctor: config.json 키 3개를 값과 출처와 함께 보여 준다", () => {
+  const sb = makeFixture("doctor-rpl511");
+  fs.mkdirSync(sb.claude, { recursive: true });
+  const r = cli(sb, ["doctor"]);
+  assert.match(r.stdout, /update\.policy\s+CHECK \(default\)/);
+  assert.match(r.stdout, /context\.inject\s+on \(default\)/);
+  assert.match(r.stdout, /context\.preload\s+0개 \(default\)/);
+});
+
 test("config: set/get/list, validation, file mode 0600, atomic", () => {
   const sb = makeFixture("config");
   assert.equal(cli(sb, ["config", "set", "update.policy", "AUTO"]).status, 0);

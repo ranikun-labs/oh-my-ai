@@ -955,6 +955,9 @@ function cmdDoctor(repoRoot, env, args, { out, err }) {
   out("");
   out("=== policy (값 / 출처: env | profile | preset | default) ===");
   for (const line of policyLines(repoRoot, env)) out(line);
+  // RPL-511: status와 같은 config.json 키 3개 줄을 재사용한다(새 형식 없음).
+  const cfg = safeConfig(env);
+  for (const line of configKeyLines({ config: cfg.error ? { error: cfg.error } : cfg.values, config_sources: cfg.sources ?? {} })) out(line);
   const guarantee = safeHookGuarantee(repoRoot, env);
   out("");
   out("=== 안전 훅 보장 (등록 ≠ 보장) ===");
