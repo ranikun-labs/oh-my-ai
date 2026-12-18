@@ -23,7 +23,7 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
 
 ## Main 절차
 1. HEAD 고정: `gh api repos/<owner>/<repo>/pulls/<n>`로 `head.sha`(전체 SHA)와 `base.sha`·`base.ref`를 읽고, `gh api repos/<owner>/<repo>/commits/<sha>/check-runs`로 CI를 읽는다. Writer가 보고한 SHA와 다르면 디스패치하지 않고 BLOCKED로 보고한다.
-2. 프롬프트 작성: `references/review-prompt-template.md`의 첫 검수 또는 Delta 템플릿에 자리표시자를 채운다. 건네기 전 `senior` Prompt Preflight를 1회 실행하고 `Preflight: senior 1회 완료` 줄을 남긴다.
+2. 프롬프트 작성: `references/review-prompt-template.md`의 첫 검수 또는 Delta 템플릿에 자리표시자를 채운다. 양식 라벨(`PR:`, `고정 HEAD(전체 SHA):`, `검수자 id:`, `Writer id:`, `nonce(…):`)은 지우거나 바꾸지 않는다(RPL-556). 건네기 전 `senior` Prompt Preflight를 1회 실행하고 `Preflight: senior 1회 완료` 줄을 남긴다.
 3. 등급과 검수자 지정: 디스패치 전에 Main이 잠정 등급(low/standard/high/gate/expert, `harness.md` 위험도별 검수 깊이 기준, 등급별 기준은 `config/review-policy.json`의 `grades`)을 정한다. 그 등급의 검수자(provider·model·effort)는 비공개 모델 정책의 `review_grades` 허용 목록에서 고른다. 공개 문서에는 모델 이름을 적지 않는다. 허용 목록 밖이거나 더 높은 검수자는 위험 사유를 기록할 때만 쓴다. Reviewer는 등급을 올릴 수만 있고, 올리면 새 등급의 허용 검수자로 다시 검수한다.
 3a. 한도 오류와 같은 등급 대체: 검수자가 사용 한도(usage limit) 오류를 내면 같은 호출을 반복하지 않는다. 같은 등급의 다른 Provider 허용 검수자가 활성 비공개 정책에서 허용되고, 독립 실행이 가능하며, 요청 강도가 적용되고, Writer·Main과 독립이며, 같은 고정 HEAD를 보는 경우에만 그 검수자로 한 번 넘긴다. 같은 등급 대체는 하향이 아니다. 대체가 없으면 그 검수 Lane만 BLOCKED로 보고하고 다른 Lane은 계속한다.
 4. 디스패치: `independent-reviewer` 에이전트를 백그라운드로 띄운다. PR이 여러 개면 PR당 1개씩 병렬로 띄운다. 같은 HEAD에 대해 중복 디스패치하지 않는다.

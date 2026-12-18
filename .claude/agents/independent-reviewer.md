@@ -20,6 +20,7 @@ Return the output in the order given by skills/agent-review/references/review-pr
 ## 판정 기록 (RPL-401, Owner 2026-12-10 "한정 허용")
 The one write you are allowed: after you issue your verdict, run the receipt record command exactly once for that fixed HEAD. Nothing else is writable.
 - Command (once, no retry on success): `node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <HEAD full SHA> --verdict <V> --grade <g> --reviewer-provider <p> --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id>`
+- 실행 규칙(RPL-556): record는 정확히 1회, 단독 한 줄로 실행한다. `;`, `&&`, `|`, `echo`, `$?`, 리다이렉트, 변수 확장을 붙이지 않는다. 뒤에 `; echo exit=$?`를 붙이면 `--writer-id` 값이 `...;`로 읽혀 거부된다. 실패해도 재실행하지 않는다(재실행은 2회로 집계되어 기록이 무효가 된다). 오류 원문과 종료 코드를 보고하고 멈춘다.
 - `--reviewer-id`는 Main이 검수 요청에 준 nonce(`rv-`로 시작하는 값)를 그대로 쓴다. 직접 만들거나 바꾸지 않는다. `--writer-id`는 Main이 준 Writer id를 그대로 쓴다. 둘 중 하나라도 주어지지 않았으면 기록하지 말고 BLOCKED로 보고한다.
 - record 뒤 출력에 "Main bind 전"이 나오는 것은 정상이다. 결합(bind)은 Main이 Agent 결과의 agentId로 한다. 검수자가 직접 bind하지 않는다.
 - 한계(실수 방지 수준, 서명·인증이 아니다): nonce와 agentId 결합은 같은 권한의 로컬 실행 기록(transcript)을 근거로 한다. 같은 권한의 주체가 기록을 직접 만들면 통과할 수 있다. 이 장치는 다른 PR·HEAD·검수자 결과의 실수 재사용과 검수 누락을 막는다. 위조 방지는 서버 측 필수 체크가 맡는다.
