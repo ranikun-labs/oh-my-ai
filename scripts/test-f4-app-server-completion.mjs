@@ -428,6 +428,26 @@ await test("14 cause code: 캡처된 failed 원문은 modelNotFound를 code로 �
   assert.equal(seen[0].status, "FAILED");
 });
 
+// RPL-543: the schema's last anyOf accepts any string or object, so an unregistered codexErrorInfo can really
+// arrive. Each run may word it differently; only the allowlisted values keep their own code.
+await test("15 cause code allowlist: 미등록 문자열·미등록 단일 key는 unclassified로 모이고, 등록 값은 그대로 둔다", async () => {
+  const cases = [
+    [failedWith({ message: "m", codexErrorInfo: "weird-123" }), "unclassified"],
+    [failedWith({ message: "m", codexErrorInfo: "weird-456" }), "unclassified"],
+    [failedWith({ message: "m", codexErrorInfo: " modelNotFound" }), "unclassified"],
+    [failedWith({ message: "m", codexErrorInfo: { weirdKey: { x: 1 } } }), "unclassified"],
+    [failedWith({ message: "m", codexErrorInfo: "modelNotFound" }), "modelNotFound"],
+    [failedWith({ message: "m", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 502 } } }), "httpConnectionFailed"],
+    [failedWith({ message: "m", codexErrorInfo: { a: 1, b: 2 } }), undefined],
+  ];
+  for (const [message, expected] of cases) {
+    const { run, seen } = codeEventsOf([message]);
+    await run();
+    assert.equal(seen[0].code, expected, JSON.stringify(message.params.turn.error));
+    if (expected === undefined) assert.equal(Object.hasOwn(seen[0], "code"), false, "no code key at all");
+  }
+});
+
 process.stdout.write(`\n${count} passed, ${failed} failed\n`);
 fs.rmSync(root, { recursive: true, force: true });
 process.exitCode = failed === 0 ? 0 : 1;

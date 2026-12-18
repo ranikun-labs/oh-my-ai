@@ -400,8 +400,12 @@ export function createF4AutoContinue(deps) {
     // RPL-543: a FAILED App Server completion is written to the repeated-failure ledger first, under this task lock.
     // Only a confirmed record (recorded === true) lets the Attempt settle as FAILED with its key. Otherwise the
     // Attempt goes to UNKNOWN (a state needsRecovery reads), so nothing retries it automatically.
+    // Only event.source "app-server" with status "FAILED" is recorded. A cli-runner FAILED or another non-SUCCEEDED
+    // status still settles FAILED, but it is not counted in this ledger.
     let failedKey = null;
-    if (finalState === "FAILED" && typeof deps.failureLedger?.record === "function") {
+    const recordsInLedger = finalState === "FAILED" && event.source === "app-server" && event.status === "FAILED"
+      && typeof deps.failureLedger?.record === "function";
+    if (recordsInLedger) {
       const invariantKey = appServerInvariantKeyOf(event);
       let recorded = false;
       try {
@@ -410,7 +414,11 @@ export function createF4AutoContinue(deps) {
         recorded = decision?.recorded === true;
       } catch { recorded = false; }
       if (!recorded) {
-        ledger.updateAttempt(event.taskId, attempt, { ...attempt, state: "UNKNOWN", code: "FAILURE_LEDGER_WRITE_FAILED" });
+        // The UNKNOWN write is checked too: a concurrent change since the read above makes it refuse, and that
+        // refusal is a stale callback, not a ledger failure (same handling as the settle write below).
+        if (!ledger.updateAttempt(event.taskId, attempt, { ...attempt, state: "UNKNOWN", code: "FAILURE_LEDGER_WRITE_FAILED" })) {
+          return { status: "REJECTED", code: "STALE_CALLBACK", taskId: event.taskId };
+        }
         move(cursor, "STOPPED");
         return { status: "STOPPED", code: "FAILURE_LEDGER_WRITE_FAILED", taskId: event.taskId, attemptId: event.attemptId };
       }
