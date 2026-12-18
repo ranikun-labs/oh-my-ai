@@ -45,17 +45,34 @@ function statusOf(raw) {
   return nonEmpty(raw) && Object.hasOwn(TERMINAL_STATUS, raw) ? TERMINAL_STATUS[raw] : null;
 }
 
+// RPL-543: codexErrorInfo values from `codex app-server generate-json-schema` on codex-cli 0.175.0 (CodexErrorInfo).
+// The schema's last anyOf also accepts any string or object, so an unlisted value can arrive. Unlisted values are
+// not trusted as a stable key (each run may word them differently), so they collapse into UNCLASSIFIED_CODE.
+const KNOWN_ERROR_INFO_STRINGS = Object.freeze(new Set([
+  "contextWindowExceeded", "sessionBudgetExceeded", "usageLimitExceeded", "apiKeySpendLimitExceeded",
+  "projectSpendLimitExceeded", "organizationSpendLimitExceeded", "rateLimitExceeded", "flexUnavailable",
+  "serverOverloaded", "modelNotFound", "policyCapacityUnavailable", "cyberPolicy", "bioPolicy",
+  "misalignmentPolicyViolation", "tooManyDenials", "internalServerError", "unauthorized", "badRequest",
+  "threadRollbackFailed", "sandboxError", "other", "inferenceHookDenied",
+]));
+const KNOWN_ERROR_INFO_KEYS = Object.freeze(new Set([
+  "httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected",
+  "responseTooManyFailedAttempts", "activeTurnNotSteerable",
+]));
+const UNCLASSIFIED_CODE = "unclassified";
+
 // RPL-543: cause code for a FAILED turn, passed on so the engine can count repeats per cause.
-// - codexErrorInfo non-empty string -> that string (raw; normalization is the engine's job)
-// - codexErrorInfo a plain object with exactly one own key -> that key name
+// - codexErrorInfo non-empty string -> that string if allowlisted, else "unclassified"
+// - codexErrorInfo a plain object with exactly one own key -> that key if allowlisted, else "unclassified"
+// - codexErrorInfo a multi-key object, a non-string/non-object value or a blank string -> no code
 // - otherwise, if the raw turn status is "interrupted" -> "interrupted"
 // - otherwise null: no code is attached and the engine falls back to appserver:failed
 function failureCodeOf(message, rawStatus) {
   const info = readPath(message, ERROR_INFO_PATH);
-  if (nonEmpty(info)) return info;
+  if (nonEmpty(info)) return KNOWN_ERROR_INFO_STRINGS.has(info) ? info : UNCLASSIFIED_CODE;
   if (isPlainObject(info)) {
     const keys = Object.keys(info);
-    if (keys.length === 1) return keys[0];
+    if (keys.length === 1) return KNOWN_ERROR_INFO_KEYS.has(keys[0]) ? keys[0] : UNCLASSIFIED_CODE;
   }
   return rawStatus === "interrupted" ? "interrupted" : null;
 }

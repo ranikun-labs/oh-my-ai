@@ -10,6 +10,7 @@ import { createContinuationLedger, createF4AutoContinue } from "./lib/f4-auto-co
 import { evaluateFailure, recordFailure } from "./lib/failure-ledger.mjs";
 import { createF4ScopePreservingCheckpoint } from "./lib/f4-scope-preservation-checkpoint.mjs";
 import { createF4SourceObserver } from "./lib/f4-source-observer.mjs";
+import { createAppServerCompletionAdapter } from "./lib/f4-app-server-completion.mjs";
 import { ownerApprovalDigest } from "./lib/cross-runtime-codex-runner.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "f4-auto-continue-tests-"));
@@ -840,6 +841,106 @@ await test("T6 code 정규화: code가 없거나 비정상이면 appserver:faile
     if (code !== undefined) event.code = code;
     await h.engine.onCompletion(event);
     assert.equal(h.ledger.readAttempt("B").invariantKey, key, `code ${JSON.stringify(code)}`);
+  }
+});
+
+// RPL-543: adapter -> engine -> failure ledger. Each run words the same unregistered codexErrorInfo differently;
+// the adapter must collapse both into one key so the second FAILED stops the chain.
+function appServerTurnFailed(threadId, turnId, codexErrorInfo) {
+  return { method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed",
+    error: { message: "m", codexErrorInfo } } } };
+}
+async function adapterFor(h, bound) {
+  return createAppServerCompletionAdapter({
+    autoContinue: h.engine,
+    lookupAttempt: async () => ({ taskId: "B", attemptId: bound.attempt.attemptId,
+      sourceRevision: bound.attempt.sourceRevision, turnId: bound.turnId }),
+  });
+}
+
+await test("T9 어댑터 연결: 실행마다 다른 미등록 codexErrorInfo 문자열 2회는 같은 unclassified 키로 모여 2회째 뒤 정지한다", async () => {
+  const lf = ledgerFixture();
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" }, failureGate: lf.gate,
+    failureLedger: lf.writeDep, plan: STARTED_B });
+  const b1 = await startAThenB(h);
+  const bound = { attempt: b1, turnId: "turn-1" };
+  const adapter = await adapterFor(h, bound);
+  const first = await adapter.handleNotification(appServerTurnFailed("th-1", "turn-1", "weird-123"));
+  assert.equal(first.status, "FORWARDED", JSON.stringify(first));
+  assert.equal(h.ledger.readAttempt("B").invariantKey, "appserver:unclassified");
+  await observeNew(h);
+  const b2 = await h.engine.dispatch("B", h.store.value);
+  assert.equal(b2.status, "DISPATCHED", JSON.stringify(b2));
+  bound.attempt = b2;
+  bound.turnId = "turn-2";
+  const second = await adapter.handleNotification(appServerTurnFailed("th-1", "turn-2", "weird-456"));
+  assert.equal(second.status, "FORWARDED", JSON.stringify(second));
+  assert.equal(h.ledger.readAttempt("B").invariantKey, "appserver:unclassified");
+  await observeNew(h);
+  const stopped = await h.engine.dispatch("B", h.store.value);
+  assert.equal(stopped.code, "FAILURE_LEDGER_STOP", JSON.stringify(stopped));
+  assert.equal(h.calls.length, 3, "no runner call after the stop (seed A, B, B again)");
+});
+
+await test("T10 어댑터 연결: 등록 값 modelNotFound와 단일 key httpConnectionFailed는 각자의 키를 쓴다", async () => {
+  const cases = [
+    // The engine lowercases the code when it builds the key (appServerInvariantKeyOf), so the key is lowercase.
+    [{ codexErrorInfo: "modelNotFound" }, "appserver:modelnotfound"],
+    [{ codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 502 } } }, "appserver:httpconnectionfailed"],
+  ];
+  for (const [error, key] of cases) {
+    const lf = ledgerFixture();
+    const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" }, failureGate: lf.gate,
+      failureLedger: lf.writeDep, plan: STARTED_B });
+    const b1 = await startAThenB(h);
+    const bound = { attempt: b1, turnId: "turn-1" };
+    const adapter = await adapterFor(h, bound);
+    const message = appServerTurnFailed("th-1", "turn-1", error.codexErrorInfo);
+    const out = await adapter.handleNotification(message);
+    assert.equal(out.status, "FORWARDED", JSON.stringify(out));
+    assert.equal(h.ledger.readAttempt("B").invariantKey, key, JSON.stringify(error));
+  }
+});
+
+// RPL-543 (a): the UNKNOWN write after a failed record must be checked. A concurrent settle between the read and the
+// write makes updateAttempt return false; the engine then rejects STALE_CALLBACK instead of reporting a ledger failure.
+await test("T7 UNKNOWN 전환 거부: 장부 기록 실패 뒤 동시 갱신으로 UNKNOWN 쓰기가 막히면 STALE_CALLBACK으로 거부하고 기존 상태를 덮어쓰지 않는다", async () => {
+  const lf = ledgerFixture();
+  let h;
+  const failureLedger = { record: () => {
+    const current = h.ledger.readAttempt("B");
+    h.ledger.updateAttempt("B", current, { ...current, state: "COMPLETED" });
+    return { recorded: false };
+  } };
+  h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" }, failureGate: lf.gate,
+    failureLedger, plan: STARTED_B });
+  const b1 = await startAThenB(h);
+  const res = await h.engine.onCompletion(appServerFailed(b1, "as-b-1"));
+  assert.equal(res.steps[0].status, "REJECTED", JSON.stringify(res.steps[0]));
+  assert.equal(res.steps[0].code, "STALE_CALLBACK", JSON.stringify(res.steps[0]));
+  assert.equal(h.ledger.readAttempt("B").state, "COMPLETED", "the concurrent settle is kept, not overwritten");
+});
+
+// RPL-543 (b): only an App Server FAILED completion is written to the repeated-failure ledger. A cli-runner FAILED
+// or an App Server non-SUCCEEDED status (for example BLOCKED) still settles FAILED, but without a ledger record.
+await test("T8 장부 기록 범위: app-server FAILED만 장부에 쓰고, cli-runner FAILED와 app-server BLOCKED는 장부 없이 FAILED로 정착한다", async () => {
+  const cases = [
+    { name: "cli-runner FAILED", make: b => ({ ...appServerFailed(b, "cli:x"), source: "cli-runner" }) },
+    { name: "app-server BLOCKED", make: b => ({ ...appServerFailed(b, "as-b-1"), status: "BLOCKED" }) },
+  ];
+  for (const { name, make } of cases) {
+    const lf = ledgerFixture();
+    let records = 0;
+    const failureLedger = { record: input => { records += 1; return lf.writeDep.record(input); } };
+    const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" }, failureGate: lf.gate,
+      failureLedger, plan: STARTED_B });
+    const b1 = await startAThenB(h);
+    const res = await h.engine.onCompletion(make(b1));
+    assert.equal(records, 0, `${name}: no ledger write`);
+    assert.equal(res.steps[0].code, "PREDECESSOR_NOT_SUCCEEDED", `${name}: ${JSON.stringify(res.steps[0])}`);
+    const attempt = h.ledger.readAttempt("B");
+    assert.equal(attempt.state, "FAILED", name);
+    assert.equal(attempt.invariantKey, undefined, `${name}: no invariant key`);
   }
 });
 
