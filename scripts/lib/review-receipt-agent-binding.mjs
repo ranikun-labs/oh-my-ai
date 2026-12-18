@@ -156,6 +156,33 @@ function userPromptText(line) {
   return null;
 }
 
+// 따옴표 밖의 셸 구분자(; & | ( ) ` < > 줄바꿈)를 만나면 그 앞까지만 돌려준다(RPL-556).
+// 이전에는 "--writer-id w1; echo" 의 값이 "w1;" 로 읽혀 영수증과 달라졌다. 따옴표 안의 구분자는 그대로 둔다.
+function recordSegment(command) {
+  let quote = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (";&|()`<>\n\r".includes(ch)) return command.slice(0, i);
+  }
+  return command;
+}
+
 // 검수자 실행 증거를 검사한다. 통과하면 null, 아니면 사람이 읽을 사유를 돌려준다.
 // 검사: meta 의 agentType, transcript 의 agentId·sessionId 일관성, 첫 프롬프트(nonce·대상·SHA·Writer),
 // record 실행 증거(정확히 1회, 인자가 영수증과 같음, 결과 성공).
@@ -182,23 +209,30 @@ export function subagentProblem({ projectsRoot, projectDir, agentId, nonce, repo
   }
   // record 실행 증거
   // record 호출 판별: 토큰 순서 "node" · "…review-receipt.mjs" · "record" 가 연속으로 있어야 한다.
+  // 셸 구분자(; & | ( ) ` < > 줄바꿈)는 공백으로 보고 센다. 구분자 뒤에 숨긴 두 번째 기록도 세야 "정확히 1회" 규칙이 지켜진다.
   // grep 같은 다른 명령에 문자열만 들어간 경우는 세지 않는다.
-  const isRecordCommand = (command) => {
-    const tk = command.split(/\s+/);
-    return tk.some((t, i) => t === "node" && tk[i + 1] !== undefined && /(^|\/)review-receipt\.mjs$/.test(tk[i + 1]) && tk[i + 2] === "record");
+  const countRecordInvocations = (command) => {
+    const tk = command.replace(/[;&|()`<>\n\r]/g, " ").split(/\s+/);
+    return tk.filter((t, i) => t === "node" && tk[i + 1] !== undefined && /(^|\/)review-receipt\.mjs$/.test(tk[i + 1]) && tk[i + 2] === "record").length;
   };
   const recordCalls = [];
   for (const l of lines) {
     const c = l.message?.content;
     if (!Array.isArray(c)) continue;
     for (const b of c) {
-      if (b?.type === "tool_use" && b.name === "Bash" && typeof b.input?.command === "string" && isRecordCommand(b.input.command)) {
+      if (b?.type === "tool_use" && b.name === "Bash" && typeof b.input?.command === "string" && countRecordInvocations(b.input.command) > 0) {
         recordCalls.push(b);
       }
     }
   }
   if (recordCalls.length !== 1) return `검수 실행의 record 호출이 ${recordCalls.length}회입니다(정확히 1회여야 합니다)`;
-  const tokens = recordCalls[0].input.command.split(/\s+/);
+  const recordCommand = recordCalls[0].input.command;
+  const invocations = countRecordInvocations(recordCommand);
+  if (invocations !== 1) return `검수 실행의 한 명령 안에 record 가 ${invocations}회 있습니다(정확히 1회여야 합니다)`;
+  // 인자는 첫 셸 구분자 앞까지만 읽는다. 뒤의 후행 명령(; echo exit=$? 등)은 인자 값에 섞이지 않는다.
+  // 자르는 쪽을 고른 이유: 거부하면 이미 실행된 record 를 다시 기록할 수 없어(1회 규칙) 검수 라운드를 새로 해야 한다.
+  // 값은 항상 "첫 구분자 앞"의 값만 쓰므로, 뒤에 붙인 다른 Writer 값은 영수증과 비교되지 않는다.
+  const tokens = recordSegment(recordCommand).split(/\s+/);
   const value = (flag) => {
     const i = tokens.indexOf(flag);
     return i >= 0 ? tokens[i + 1] : undefined;
