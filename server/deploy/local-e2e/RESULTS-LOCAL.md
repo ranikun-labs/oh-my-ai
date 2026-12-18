@@ -637,3 +637,15 @@ FAIL 1건
 - browser-full-e2e 1회: PASS 56, FAIL 0, BLOCKED 0, UNKNOWN 0, INFO 13, NOT_RUN 2(B-ACCT-SWITCH-NO, B-RATE. 사유는 위와 같다). auth-e2e·lock-e2e는 이 수정과 무관해 다시 돌리지 않았다(NOT_RUN, 위 수치 유효).
 - B-OWNER E-1 판정 수정: 옛 = 에폭·consentVersion이 둘 다 바뀌어야 "세대 전환"(consentVersion만 바뀌면 "미전환"으로 보아 교환 200을 PASS로 셀 수 있음). 새 = 둘 다 같을 때만 같은 세대. 같은 세대면 200 + E 계정 PASS(400이면 FAIL). 하나라도 바뀌면 400 invalid_grant + 미소비 PASS, 200 FAIL, 그 밖은 UNKNOWN. 관측: 두 값 모두 동일, 교환 200, E 계정 일치 → PASS.
 - 계약 근거: §10.2.c-4 "모든 인가 시작은 정확히 한 동의 세대에 속한다"(88c8e3e 기준 L1737). 이 해석은 발효 묶음 A19·A20(hfd #120) 발효 대기다(앞 절의 "계약 판단 대기"를 이 문구로 대체한다).
+
+## 14차 (잠금 만료 보강)
+
+로컬 통합 E2E다. **잠금 시간을 5초로 줄여 띄운 별도 기동에서 경과 동작을 확인한 것이며, 900초 자체 경과를 확인한 것이 아니다.** 기본(900초) 기동의 B-LOGIN-LOCK-4·B-LOCK-5는 계속 INFO이고 판정을 바꾸지 않았다.
+
+- 실행 커밋: `d7f4f281ab1722c70d1ade827f5bd368a473d00c`(작업 트리 깨끗함, 실행 로그 `RUN-LOG-lock-expire.md` 머리말에 SHA와 상태가 찍힘). 조합 lock.env 그대로(인증 API 6fec103, OAuth 7db9d3b, FE ffa8889), lambda 모드.
+- 기동: `LOGIN_LOCKOUT_SECONDS=5`(`PLATFORM_IDENTITY_DEVAIAUTH_LOGINLOCKOUTSECONDS`), `ATTEMPT_LOCKOUT_SECONDS=5`. 스위치는 환경변수뿐이고 기본은 꺼짐이다.
+- lock-e2e 1회: PASS 2, FAIL 0, BLOCKED 0, UNKNOWN 0, INFO 0, NOT_RUN 0.
+  - B-LOGIN-LOCK-EXPIRE PASS: 실패 전 대조 200, 틀린 10회(401) 뒤 맞는 비밀번호 401(잠금), 7초 경과 뒤 200, 이후 틀린 1회 401 뒤 맞는 비밀번호 200(카운터 초기화).
+  - B-LOCK-EXPIRE PASS: 시도 5회 초과 뒤 맞는 코드 400, 경과 전 재발송은 메일 수 1→1·코드 유지, 경과 뒤 재발송은 1→2와 새 코드, 새 코드 인증 200.
+- 거짓 PASS 방지: 서버가 단축되지 않은 900초 기동이면 "경과 뒤 200"이 맞지 않아 FAIL이 된다. 우편함 코드·카운터를 못 얻으면 BLOCKED다. 잠금 시간이 재발급 쿨다운 대기와 겹치는 값은 NOT_RUN/BLOCKED로 처리한다.
+- 아직 확인하지 않은 것: 실제 900초 경과(DEV 또는 장시간 실행), 잠금 중 운영자 해제 절차(제품에 있는지 확인 대기), 단축 기동에서 기본 시나리오 전체를 다시 돌리지 않음(기본 기동 결과 13차가 유효).
