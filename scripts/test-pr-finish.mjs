@@ -2,6 +2,10 @@
 // RPL-330: pr-finish 테스트. 가짜 gh만 사용하며 실제 GitHub에는 접근하지 않는다.
 import assert from "node:assert/strict";
 import { finishPr, parseArgs, parseSchedule, exitCodeFor, renderText, EXIT } from "./pr-finish.mjs";
+import { loadBranchPolicy } from "./lib/review-receipt.mjs";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const SHA = "a".repeat(40);
 const OTHER = "b".repeat(40);
@@ -391,6 +395,35 @@ await t("RPL-522: 잘못된 --interval-sec 값은 오류", async () => {
   for (const bad of ["", "0", "-3", "abc", "NaN", "Infinity"]) {
     assert.throws(() => parseArgs([...base, "--interval-sec", bad]), /--interval-sec/, JSON.stringify(bad));
   }
+});
+
+// RPL-511: 병합 방식은 정책 파일의 통합 브랜치 값에서 온다. 허용 목록 밖 값은 loadBranchPolicy 가 rebase 로 되돌리고 경고하며,
+// pr-finish 는 그 값을 병합 호출 인자로 그대로 넘긴다(코드에 고정하지 않는다).
+const MERGE_PATH = "repos/o/r/pulls/7/merge";
+const mergeArgs = (method) => ["api", "-X", "PUT", MERGE_PATH, "-f", `merge_method=${method}`, "-f", `sha=${SHA}`];
+{
+  const dir = mkdtempSync(join(tmpdir(), "rpl511-pf-"));
+  try {
+    const policyFile = join(dir, "review-policy.json");
+    writeFileSync(policyFile, JSON.stringify({ merge_methods: { integration: "squash" } }));
+    const bp = loadBranchPolicy(policyFile);
+    const f = fake({ prs: [pr()], runs: [[run("ci", "completed", "success")]] });
+    await t("RPL-511: 정책의 squash(허용 밖)는 rebase 로 되돌려 병합 인자에 쓴다(FAIL→PASS 대상)", async () => {
+      assert.equal(bp.mergeMethod, "rebase");
+      assert.ok(bp.warnings.some((w) => /merge_methods/.test(w)), "경고가 있어야 한다");
+      const r = await finishPr(base, { ...f, branchPolicy: bp });
+      assert.equal(r.merged, true);
+      assert.deepEqual(merges(f)[0], mergeArgs("rebase"));
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+await t("RPL-511: 병합 방식 값은 하드코딩되지 않고 branchPolicy.mergeMethod 에서 그대로 흐른다", async () => {
+  const f = fake({ prs: [pr()], runs: [[run("ci", "completed", "success")]] });
+  const r = await finishPr(base, { ...f, branchPolicy: { mergeMethod: "rebase" } });
+  assert.equal(r.merged, true);
+  assert.deepEqual(merges(f)[0], mergeArgs("rebase"));
 });
 
 console.log(`pr-finish: ${n} tests passed`);

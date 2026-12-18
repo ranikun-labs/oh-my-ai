@@ -157,6 +157,15 @@ test("RPL-511 doctor: config.json 키 3개를 값과 출처와 함께 보여 준
   assert.match(r.stdout, /context\.preload\s+0개 \(default\)/);
 });
 
+test("RPL-511 doctor: 통합 브랜치·병합 방식·정책 파일 경로 줄을 보여 준다", () => {
+  const sb = makeFixture("doctor-rpl511-policy");
+  fs.mkdirSync(sb.claude, { recursive: true });
+  const r = cli(sb, ["doctor"]);
+  assert.match(r.stdout, /integration\s+default: dev\b/);
+  assert.match(r.stdout, /merge method\s+rebase \(/);
+  assert.match(r.stdout, /review policy\s+\S*config[\\/]review-policy\.json \(기준: /);
+});
+
 test("config: set/get/list, validation, file mode 0600, atomic", () => {
   const sb = makeFixture("config");
   assert.equal(cli(sb, ["config", "set", "update.policy", "AUTO"]).status, 0);
