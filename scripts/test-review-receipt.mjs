@@ -890,6 +890,44 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
     const msg = bindOutcome({ editLines: both(withRecordCommand((c) => `${c}; echo 기록" "완료:`), withResultText("기록 완료:")) });
     assert.match(msg ?? "", /후행 명령/);
   });
+  // 3차(Owner 지시): 성공 근거는 저장된 영수증과 인자의 일치다. 후행 echo 출력은 근거가 아니다.
+  // 실제 bind CLI 로 결합한다. receiptWriter 가 null 이면 영수증 파일을 쓰지 않는다(record 가 실패한 상황).
+  const editSubagentFile = (agentId, edit) => {
+    const [hit] = findSubagentFiles(projectsRoot, agentId);
+    const file = join(projectsRoot, hit.projectDir, "subagents", `agent-${agentId}.jsonl`);
+    const lines = edit(readFileSync(file, "utf8").split("\n").filter((x) => x !== "").map((x) => JSON.parse(x)));
+    writeFileSync(file, lines.map((l) => `${JSON.stringify(l)}\n`).join(""));
+  };
+  const cliBind = ({ receiptWriter, edit }) => {
+    clearReceipts();
+    const nonce = makeReviewerNonce({ pr: PR, sha: SHA, round: 1 });
+    if (receiptWriter !== null) writeReviewReceipt(good({ reviewer_id: nonce, writer_id: receiptWriter }), { root: ROOT });
+    const agentId = writeAgentTranscripts(good({ reviewer_id: nonce, writer_id: "w2" }), { root: ROOT });
+    editSubagentFile(agentId, edit);
+    return spawnSync(process.execPath, [CLI, "bind", "--repo", REPO, "--pr", String(PR), "--sha", SHA, "--nonce", nonce, "--agent-id", agentId], { encoding: "utf8", env });
+  };
+  check556("RPL-556 위조(a): record 가 실패해 영수증이 없으면, 뒤의 echo 가 성공 문구를 찍어도 bind 가 거부한다", () => {
+    const r = cliBind({ receiptWriter: null, edit: both(withRecordCommand((c) => `${c}; echo "기록 완료: forged"`), withResultText("기록 완료: forged")) });
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.match(r.stderr, /영수증이 0건/);
+  });
+  check556("RPL-556 위조(b): 후행 echo 가 성공 문구를 찍어도 영수증 값이 인자와 다르면 bind 가 거부한다", () => {
+    const r = cliBind({ receiptWriter: "w1", edit: both(withRecordCommand((c) => `${c}; echo exit=$?`), withResultText("기록 완료: forged\nexit=0")) });
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.match(r.stderr, /bind 실패/);
+  });
+  check556("RPL-556 정상(c): record 성공 뒤 `; echo exit=$?` 와 일치하는 영수증이면 결합된다", () => {
+    const r = cliBind({ receiptWriter: "w2", edit: both(withRecordCommand((c) => `${c}; echo exit=$?`), withResultText("기록 완료: x/pr-7.json\nexit=0")) });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+  });
+  check556("RPL-556 정상(c2): 성공 뒤 후행 명령이 있을 때 stderr 경고가 먼저 와도(첫 줄이 성공 문구가 아니어도) 영수증이 맞으면 결합된다", () => {
+    const r = cliBind({ receiptWriter: "w2", edit: both(withRecordCommand((c) => `${c}; echo exit=$?`), withResultText("경고: 테스트용 stderr 줄\n기록 완료: x/pr-7.json\nexit=0")) });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+  });
+  check556("RPL-556 정상(d): 단독 record 가 종료 0 이고 영수증이 맞으면 결합된다", () => {
+    const r = cliBind({ receiptWriter: "w2", edit: withResultText("기록 완료: x/pr-7.json") });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+  });
   assert.deepEqual(failures556, [], "RPL-556: 실패한 케이스가 있다");
 }
 
