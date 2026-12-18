@@ -17,11 +17,13 @@ const isPlainObject = value => value !== null && typeof value === "object" && !A
 //   Captured statuses: "completed" (PONG turn) and "failed" (unsupported model, error.codexErrorInfo
 //   "modelNotFound"). The notification carries no "jsonrpc" key, so it is not required here.
 //   "interrupted" was not captured; its handling rests on the schema only.
+//   FAILED cause code (RPL-543): params.turn.error.codexErrorInfo, read by failureCodeOf() below.
 export const TURN_COMPLETED_FIELDS = Object.freeze({
   threadId: Object.freeze(["params", "threadId"]),
   turnId: Object.freeze(["params", "turn", "id"]),
   status: Object.freeze(["params", "turn", "status"]),
 });
+const ERROR_INFO_PATH = Object.freeze(["params", "turn", "error", "codexErrorInfo"]);
 
 // TurnStatus (codex-cli 0.172.0) -> F4 completion status. turn/start's own response returns
 // status "inProgress" (captured), which is why a non-terminal value must never count as completion. "inProgress" is not terminal, so it is not
@@ -41,6 +43,21 @@ function readPath(root, path) {
 // completed -> SUCCEEDED; failed/interrupted -> FAILED; inProgress, unknown or missing -> null (not forwarded).
 function statusOf(raw) {
   return nonEmpty(raw) && Object.hasOwn(TERMINAL_STATUS, raw) ? TERMINAL_STATUS[raw] : null;
+}
+
+// RPL-543: cause code for a FAILED turn, passed on so the engine can count repeats per cause.
+// - codexErrorInfo non-empty string -> that string (raw; normalization is the engine's job)
+// - codexErrorInfo a plain object with exactly one own key -> that key name
+// - otherwise, if the raw turn status is "interrupted" -> "interrupted"
+// - otherwise null: no code is attached and the engine falls back to appserver:failed
+function failureCodeOf(message, rawStatus) {
+  const info = readPath(message, ERROR_INFO_PATH);
+  if (nonEmpty(info)) return info;
+  if (isPlainObject(info)) {
+    const keys = Object.keys(info);
+    if (keys.length === 1) return keys[0];
+  }
+  return rawStatus === "interrupted" ? "interrupted" : null;
 }
 
 const validAttempt = attempt => isPlainObject(attempt) && nonEmpty(attempt.taskId) && nonEmpty(attempt.attemptId) &&
@@ -72,7 +89,8 @@ export function createAppServerCompletionAdapter({ autoContinue, lookupAttempt }
     const turnId = readPath(message, TURN_COMPLETED_FIELDS.turnId);
     if (!nonEmpty(threadId) || !nonEmpty(turnId)) return { status: "REJECTED", code: "EVENT_INVALID" };
 
-    const status = statusOf(readPath(message, TURN_COMPLETED_FIELDS.status));
+    const rawStatus = readPath(message, TURN_COMPLETED_FIELDS.status);
+    const status = statusOf(rawStatus);
     // No terminal status (missing, inProgress, unknown value): the outcome is unknown, so nothing is forwarded.
     if (status === null) return { status: "REJECTED", code: "STATUS_UNKNOWN", threadId };
 
@@ -83,6 +101,8 @@ export function createAppServerCompletionAdapter({ autoContinue, lookupAttempt }
     if (!hasTurnId(attempt)) return { status: "REJECTED", code: "UNKNOWN_TURN", threadId, turnId };
     if (attempt.turnId !== turnId) return { status: "REJECTED", code: "TURN_MISMATCH", threadId, turnId };
 
+    // RPL-543: only a FAILED completion carries its cause; SUCCEEDED never has a code.
+    const failureCode = status === "FAILED" ? failureCodeOf(message, rawStatus) : null;
     const event = {
       source: "app-server",
       eventId: `${threadId}:${turnId}`,
@@ -91,6 +111,7 @@ export function createAppServerCompletionAdapter({ autoContinue, lookupAttempt }
       sourceRevision: attempt.sourceRevision,
       status,
       prHead: null, // not in turn/completed as far as the repo shows; the engine treats null as "no prHead"
+      ...(failureCode !== null ? { code: failureCode } : {}),
     };
     const result = await autoContinue.onCompletion(event);
     return { status: "FORWARDED", eventId: event.eventId, taskId: event.taskId, attemptId: event.attemptId, result };

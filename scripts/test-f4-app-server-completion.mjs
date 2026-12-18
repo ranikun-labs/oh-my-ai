@@ -369,6 +369,65 @@ await test("11 turnId 없음: lookup 결과에 turnId가 없으면 UNKNOWN_TURN�
   assert.equal(h.calls.length, 1);
 });
 
+// RPL-543: the FAILED event carries the cause code; the engine keys its repeat ledger on it.
+// A stub engine records what the adapter forwards, so only the adapter's event shape is checked here.
+function codeEventsOf(messages, turnId = "turn-A-1") {
+  const seen = [];
+  const adapter = createAppServerCompletionAdapter({
+    autoContinue: { onCompletion: async event => { seen.push(event); return { steps: [] }; } },
+    lookupAttempt: async () => ({ taskId: "A", attemptId: "attempt-1", sourceRevision: null, turnId }),
+  });
+  return { adapter, seen, run: async () => { for (const m of messages) await adapter.handleNotification(m); return seen; } };
+}
+const failedWith = (error, status = "failed") => {
+  const message = turnCompleted({ status });
+  message.params.turn.error = error;
+  return message;
+};
+
+await test("12 cause code: FAILED의 codexErrorInfo 문자열·단일 key 객체는 code로 전달되고, 여러 key·없음은 code가 없다", async () => {
+  const cases = [
+    [failedWith({ message: "m", codexErrorInfo: "modelNotFound" }), "modelNotFound"],
+    [failedWith({ message: "m", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 502 } } }), "httpConnectionFailed"],
+    [failedWith({ message: "m", codexErrorInfo: { a: 1, b: 2 } }), undefined],
+    [failedWith({ message: "m", codexErrorInfo: 42 }), undefined],
+    [failedWith({ message: "m", codexErrorInfo: "   " }), undefined],
+    [failedWith({ message: "m" }), undefined],
+    [failedWith(null), undefined],
+  ];
+  for (const [message, expected] of cases) {
+    const { run, seen } = codeEventsOf([message]);
+    await run();
+    assert.equal(seen.length, 1, JSON.stringify(message.params.turn.error));
+    assert.equal(seen[0].status, "FAILED");
+    assert.equal(seen[0].code, expected, JSON.stringify(message.params.turn.error));
+    if (expected === undefined) assert.equal(Object.hasOwn(seen[0], "code"), false, "no code key at all");
+  }
+});
+
+await test("13 cause code: interrupted는 codexErrorInfo가 없을 때만 code \"interrupted\"이고, completed는 code가 없다", async () => {
+  const interrupted = codeEventsOf([turnCompleted({ status: "interrupted" })]);
+  await interrupted.run();
+  assert.equal(interrupted.seen[0].status, "FAILED");
+  assert.equal(interrupted.seen[0].code, "interrupted");
+
+  const interruptedWithInfo = codeEventsOf([failedWith({ codexErrorInfo: "usageLimitExceeded" }, "interrupted")]);
+  await interruptedWithInfo.run();
+  assert.equal(interruptedWithInfo.seen[0].code, "usageLimitExceeded", "the specific cause wins over interrupted");
+
+  const completed = codeEventsOf([failedWith({ codexErrorInfo: "modelNotFound" }, "completed")]);
+  await completed.run();
+  assert.equal(completed.seen[0].status, "SUCCEEDED");
+  assert.equal(Object.hasOwn(completed.seen[0], "code"), false, "SUCCEEDED never carries a code");
+});
+
+await test("14 cause code: 캡처된 failed 원문은 modelNotFound를 code로 전달한다", async () => {
+  const { run, seen } = codeEventsOf([structuredClone(CAPTURED.failed)], CAPTURED.failed.params.turn.id);
+  await run();
+  assert.equal(seen[0].code, "modelNotFound");
+  assert.equal(seen[0].status, "FAILED");
+});
+
 process.stdout.write(`\n${count} passed, ${failed} failed\n`);
 fs.rmSync(root, { recursive: true, force: true });
 process.exitCode = failed === 0 ? 0 : 1;
