@@ -1,0 +1,229 @@
+#!/usr/bin/env node
+// RPL-120 F4 E2E driver. A thin assembly of existing F4 engine functions (createF4AutoContinue,
+// createContinuationLedger, createF4ScopePreservingCheckpoint, ownerApprovalDigest). It owns no scheduler,
+// queue, or state store of its own. The engine enforces the Owner-approval gate (approval revision must equal
+// the worktree HEAD read right before each runner call), so B after A stops with OWNER_APPROVAL_STALE when the
+// approval was recorded against another HEAD.
+//
+// Default is a dry run: it prints the plan and the gate verdict for the first task, and calls no runner and
+// writes no file. --execute needs an injected checkpoint store, observer and runner; from the CLI they are not
+// wired, so --execute returns BLOCKED (EXECUTE_WIRING_REQUIRED) and nothing is run.
+//
+// Input JSON: { objective, approvals, requestedTaskIds?, stateRoot, runDir }.
+//   objective: the approved scope in the RPL-120 approvedScope shape (objectiveId, scopeRevision, source,
+//              requiredSources, items[{id, primaryJira?, owner?}]).
+//   approvals: Owner-recorded approvals [{taskId, worktreePath, revision, scope}].
+// Evidence is written to <runDir>/f4-e2e-evidence.json and holds ids, states and codes only (no request
+// bodies, prompts or tokens).
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { createContinuationLedger, createF4AutoContinue } from "./lib/f4-auto-continue.mjs";
+import { createF4ScopePreservingCheckpoint } from "./lib/f4-scope-preservation-checkpoint.mjs";
+import { ownerApprovalDigest } from "./lib/cross-runtime-codex-runner.mjs";
+
+const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+const OBJECTIVE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/;
+const EVIDENCE_FILE = "f4-e2e-evidence.json";
+const SHA40 = /^[0-9a-f]{40}$/i;
+
+export function defaultReadWorktreeHead({ worktreePath }) {
+  if (typeof worktreePath !== "string" || worktreePath.length === 0) throw new Error("WORKTREE_PATH_MISSING");
+  const result = spawnSync("git", ["-C", worktreePath, "rev-parse", "--verify", "HEAD"], { encoding: "utf8" });
+  if (result.status !== 0 || !SHA40.test(result.stdout.trim())) throw new Error("WORKTREE_HEAD_UNREADABLE");
+  return result.stdout.trim();
+}
+
+function approvalsFor(list) {
+  return new Map((Array.isArray(list) ? list : [])
+    .filter(entry => entry && typeof entry.taskId === "string")
+    .map(entry => [entry.taskId, entry]));
+}
+
+function validateObjective(objective) {
+  if (!objective || typeof objective !== "object") return "OBJECTIVE_INVALID";
+  if (typeof objective.objectiveId !== "string" || !OBJECTIVE_ID.test(objective.objectiveId)) return "OBJECTIVE_INVALID";
+  if (typeof objective.scopeRevision !== "string" || objective.scopeRevision.trim() === "") return "OBJECTIVE_INVALID";
+  if (!objective.source || typeof objective.source !== "object" || !Array.isArray(objective.requiredSources)) {
+    return "OBJECTIVE_INVALID";
+  }
+  if (!Array.isArray(objective.items) || objective.items.length === 0) return "OBJECTIVE_INVALID";
+  const ids = objective.items.map(item => item?.id);
+  if (ids.some(id => typeof id !== "string" || !TASK_ID.test(id)) || new Set(ids).size !== ids.length) {
+    return "OBJECTIVE_INVALID";
+  }
+  return null;
+}
+
+// Same verdict order as the engine's checkOwnerApproval (approval -> HEAD). Used for the dry-run report only;
+// the engine re-checks everything before the runner.
+async function gateFor(taskId, approval, readWorktreeHead) {
+  if (!approval || typeof approval !== "object") return "REQUIRED";
+  if (approval.taskId !== taskId) return "MISMATCH";
+  let head;
+  try { head = await readWorktreeHead({ worktreePath: approval.worktreePath }); } catch { return "REQUIRED"; }
+  return head === approval.revision ? "OK" : "STALE";
+}
+
+// Dry run: validation, out-of-scope check and the first task's gate. Calls no runner, writes nothing.
+export async function planF4E2e({ objective, approvals = [], requestedTaskIds = [],
+  readWorktreeHead = defaultReadWorktreeHead }) {
+  const invalid = validateObjective(objective);
+  if (invalid) return { status: "STOPPED", code: invalid, runnerCalls: 0 };
+  const ids = objective.items.map(item => item.id);
+  const outside = requestedTaskIds.find(id => !ids.includes(id));
+  if (outside !== undefined) return { status: "STOPPED", code: "OUT_OF_SCOPE", taskId: outside, runnerCalls: 0 };
+  const recorded = approvalsFor(approvals);
+  const firstGate = await gateFor(ids[0], recorded.get(ids[0]) ?? null, readWorktreeHead);
+  return {
+    status: "PLANNED",
+    firstTaskGate: firstGate,
+    steps: ids.map((taskId, index) => ({
+      order: index + 1,
+      taskId,
+      approval: recorded.has(taskId) ? "RECORDED" : "MISSING",
+      gate: index === 0 ? firstGate : "AFTER_PREDECESSOR",
+    })),
+    runnerCalls: 0,
+  };
+}
+
+function pick(record, keys) {
+  if (!record || typeof record !== "object") return null;
+  return Object.fromEntries(keys.filter(key => record[key] !== undefined).map(key => [key, record[key]]));
+}
+
+function summarizeSteps(steps) {
+  return steps.map(step => ({
+    status: step.status,
+    code: step.code ?? null,
+    taskId: step.taskId ?? null,
+    dispatched: step.dispatched ? pick(step.dispatched, ["status", "code", "taskId", "attemptId"]) : null,
+  }));
+}
+
+// Execute: seed the Checkpoint if absent, dispatch the first task, feed its completion to the engine, which
+// saves the Checkpoint and dispatches the next READY task only when the approval gate passes.
+export async function runF4E2e({ objective, approvals = [], requestedTaskIds = [], stateRoot, runDir,
+  execute = false, deps = {} }) {
+  const readWorktreeHead = deps.readWorktreeHead ?? defaultReadWorktreeHead;
+  const plan = await planF4E2e({ objective, approvals, requestedTaskIds, readWorktreeHead });
+  if (!execute) return { ...plan, mode: "DRY_RUN" };
+  if (plan.status !== "PLANNED") return { ...plan, mode: "EXECUTE" };
+  const wired = typeof deps.checkpointStore?.readCheckpoint === "function"
+    && typeof deps.checkpointStore?.compareAndSetCheckpoint === "function"
+    && typeof deps.observeSource === "function" && typeof deps.runner === "function"
+    && typeof stateRoot === "string" && stateRoot.length > 0 && typeof runDir === "string" && runDir.length > 0;
+  if (!wired) return { status: "BLOCKED", code: "EXECUTE_WIRING_REQUIRED", mode: "EXECUTE", runnerCalls: 0 };
+
+  const { checkpointStore } = deps;
+  const objectiveId = objective.objectiveId;
+  const ids = objective.items.map(item => item.id);
+  const recorded = approvalsFor(approvals);
+  const readOwnerApproval = deps.readOwnerApproval
+    ?? (async ({ taskId }) => recorded.get(taskId) ?? null);
+  const runnerCalls = [];
+  const runner = async request => {
+    runnerCalls.push({ taskId: request.taskId, attemptId: request.attemptId });
+    return deps.runner(request);
+  };
+
+  const stored = await checkpointStore.readCheckpoint({ objectiveId });
+  if (stored?.ok !== true) return { status: "BLOCKED", code: "CHECKPOINT_UNAVAILABLE", mode: "EXECUTE", runnerCalls: 0 };
+  if (stored.value === null) {
+    const observed = await deps.observeSource({ taskId: ids[0] });
+    const seed = createF4ScopePreservingCheckpoint({ approvedScope: objective, currentCheckpoint: null,
+      expectedCheckpointRevision: null, refresh: observed, recentExecution: null, nextReadyId: null, stopReason: null });
+    if (!seed.ok) return { status: "STOPPED", code: "CHECKPOINT_SEED_REJECTED", mode: "EXECUTE", runnerCalls: 0 };
+    const saved = await checkpointStore.compareAndSetCheckpoint({ objectiveId, expectedRevision: null,
+      checkpoint: seed.checkpoint });
+    if (saved?.ok !== true) return { status: "STOPPED", code: "CHECKPOINT_SEED_FAILED", mode: "EXECUTE", runnerCalls: 0 };
+  }
+  const current = await checkpointStore.readCheckpoint({ objectiveId });
+  if (current?.ok !== true || !current.value) return { status: "BLOCKED", code: "CHECKPOINT_UNAVAILABLE", mode: "EXECUTE", runnerCalls: 0 };
+
+  const ledger = createContinuationLedger(stateRoot);
+  const engine = createF4AutoContinue({
+    ledger,
+    checkpointStore,
+    approvedScope: objective,
+    observeSource: deps.observeSource,
+    buildRequest: deps.buildRequest ?? (({ taskId, attemptId, sourceRevision, checkpoint }) => {
+      const approval = recorded.get(taskId) ?? null;
+      return {
+        taskId, attemptId, sourceRevision, checkpointRevision: checkpoint.checkpointRevision,
+        writerLease: { taskId, attemptId, worktreePath: approval?.worktreePath ?? null,
+          ownerApproval: approval ?? undefined, ownerApprovalRef: approval ? ownerApprovalDigest(approval) : null },
+      };
+    }),
+    readOwnerApproval,
+    readWorktreeHead,
+    runner,
+    ...(deps.failureGate ? { failureGate: deps.failureGate } : {}),
+    newAttemptId: deps.newAttemptId ?? (() => randomUUID()),
+    writer: deps.writer ?? "codex-writer",
+  });
+
+  const dispatched = await engine.dispatch(ids[0], current.value);
+  let steps = [];
+  if (dispatched.status === "DISPATCHED") steps = (await engine.onCompletion(dispatched.completion)).steps;
+  const last = steps.at(-1) ?? null;
+  // A chained step whose own dispatch was refused is reported with that refusal, not as a plain CONTINUED.
+  const refused = steps.find(step => step.dispatched && step.dispatched.status !== "DISPATCHED");
+  const outcome = dispatched.status !== "DISPATCHED"
+    ? { status: "STOPPED", code: dispatched.code ?? null }
+    : refused
+      ? { status: "STOPPED", code: refused.dispatched.code ?? null }
+      : { status: last?.status ?? "NO_STEP", code: last?.code ?? null };
+
+  const after = await checkpointStore.readCheckpoint({ objectiveId });
+  const evidence = {
+    schema: "f4-e2e-evidence/v1",
+    objectiveId,
+    outcome,
+    dispatch: pick(dispatched, ["status", "code", "taskId", "attemptId"]),
+    steps: summarizeSteps(steps),
+    attempts: ids.map(taskId => ({ taskId, ...(pick(ledger.readAttempt(taskId),
+      ["attemptId", "state", "code", "approvalRevision", "runnerStatus", "sourceRevision"]) ?? { state: null }) })),
+    runnerCalls,
+    checkpoint: after?.ok && after.value
+      ? { checkpointRevision: after.value.checkpointRevision, nextReadyId: after.value.nextReadyId ?? null }
+      : null,
+  };
+  fs.mkdirSync(runDir, { recursive: true });
+  const evidencePath = path.join(runDir, EVIDENCE_FILE);
+  fs.writeFileSync(evidencePath, `${JSON.stringify(evidence, null, 2)}\n`);
+  return {
+    mode: "EXECUTE", status: outcome.status, code: outcome.code, runnerCalls: runnerCalls.length,
+    evidencePath, dispatch: dispatched,
+    // Re-delivers a completion to the same engine (duplicate and resume checks). Not part of the JSON output.
+    session: Object.freeze({ onCompletion: completion => engine.onCompletion(completion), inspect: engine.inspect }),
+  };
+}
+
+function parseArgs(argv) {
+  const out = { input: null, execute: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === "--execute") out.execute = true;
+    else if (argv[i] === "--input") { out.input = argv[i + 1] ?? null; i += 1; }
+  }
+  return out;
+}
+
+export async function main(argv, deps = {}) {
+  const args = parseArgs(argv);
+  if (!args.input) return { status: "BLOCKED", code: "INPUT_REQUIRED" };
+  let input;
+  try { input = JSON.parse(fs.readFileSync(args.input, "utf8")); } catch { return { status: "BLOCKED", code: "INPUT_INVALID" }; }
+  return runF4E2e({ objective: input.objective, approvals: input.approvals ?? [],
+    requestedTaskIds: input.requestedTaskIds ?? [], stateRoot: input.stateRoot, runDir: input.runDir,
+    execute: args.execute, deps });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  const result = await main(process.argv.slice(2));
+  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  process.exitCode = result.status === "BLOCKED" ? 2 : 0;
+}
