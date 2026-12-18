@@ -33,13 +33,13 @@ require_file() {
 require_fixed() {
   local text="$1"
   local value="$2"
-  printf '%s\n' "$value" | grep -q -F -- "$text" || fail "missing text '$text'"
+  grep -q -F -- "$text" <<<"$value" || fail "missing text '$text'"
 }
 
 require_not_fixed() {
   local text="$1"
   local value="$2"
-  if printf '%s\n' "$value" | grep -q -F -- "$text"; then fail "unexpected text '$text'"; fi
+  if grep -q -F -- "$text" <<<"$value"; then fail "unexpected text '$text'"; fi
 }
 
 clone_fixture_repo() {
@@ -270,7 +270,7 @@ assert_post_execution_hook_not_suppressed() {
   local output="$1"
   local runtime="$2"
 
-  printf '%s\n' "$output" | grep -q -F -- 'Suggested by oh-my-ai: Work-start' \
+  grep -q -F -- 'Suggested by oh-my-ai: Work-start' <<<"$output" \
     || fail "$runtime hook was incorrectly suppressed: $output"
 }
 
@@ -319,7 +319,7 @@ check_fresh_install() {
   run_setup "$clone" "$home_dir" --install-shared >/dev/null
   assert_shared_install "$clone" "$home_dir"
   doctor_output="$(run_setup "$clone" "$home_dir" --doctor --strict)"
-  if printf '%s\n' "$doctor_output" | grep -q -E '^dangling:'; then
+  if grep -q -E '^dangling:' <<<"$doctor_output"; then
     fail "healthy fresh install reported a dangling symlink"
   fi
 
@@ -366,7 +366,7 @@ check_healthy_doctor() {
   output="$(run_setup "$clone" "$home_dir" --doctor --strict)"
 
   require_fixed "=== oh-my-ai doctor (read-only) ===" "$output"
-  if printf '%s\n' "$output" | grep -q -E '^dangling:'; then
+  if grep -q -E '^dangling:' <<<"$output"; then
     fail "healthy doctor reported a dangling symlink"
   fi
 
@@ -453,7 +453,7 @@ check_dangling_link_recovery() {
   require_fixed "dangling: $link_path" "$output"
   require_fixed "source $clone/claude/agents is also missing" "$output"
   require_fixed "to clear it: rm '$link_path'" "$output"
-  if printf '%s\n' "$output" | grep -q -E "source exists; run: make install-shared to relink"; then
+  if grep -q -E "source exists; run: make install-shared to relink" <<<"$output"; then
     fail "case B: doctor recommended install-shared although the source is missing"
   fi
   [ "$(doctor_strict_status "$clone" "$home_dir")" = "1" ] || fail "case B: strict doctor did not fail on dangling link"
@@ -901,7 +901,7 @@ check_installed_work_start_e2e() {
   # Claude Code) so it cannot outrank the Codex runtime this call simulates.
   output="$(cd "$target" && unset CLAUDE_CODE_SESSION_ID CLAUDE_CODE_CHILD_SESSION && HOME="$home_dir" OH_MY_AI_WORK_START_INVOCATION_LOG="$invocation_log" OH_MY_AI_WORK_START_SESSION_ID=codex-installed-e2e "$clone/scripts/codex-work-start-entry.sh" "$task")"
   assert_work_start_artifact "$target" "$clone" "$output" "$invocation_log"
-  if printf '%s\n' "$output" | grep -q -F -- '$work-start quoted'; then
+  if grep -q -F -- '$work-start quoted' <<<"$output"; then
     fail "Codex entry leaked the explicit invocation token into its artifact"
   fi
   grep -r -q -F -- 'quoted task: preserve "spaces" $ dollar ; semicolon * star 한글 work-start' "$target/.oh-my-ai/work-start" \
@@ -958,7 +958,7 @@ JSON
       NOTICE_MANIFEST_URL="file://$manifest" \
       "$home_dir/.local/bin/oh-my-ai" work-start -- "first notice run"
   )"
-  printf '%s\n' "$output" | grep -q -F -- "oh-my-ai notice:" \
+  grep -q -F -- "oh-my-ai notice:" <<<"$output" \
     && fail "external repository first Work-start displayed a newly refreshed Notice"
   first_artifact="$(printf '%s\n' "$output" | sed -n 's/^work-start artifact created: //p' | tail -1)"
   [ -n "$first_artifact" ] || fail "external repository first Work-start did not report an artifact"
@@ -984,11 +984,11 @@ JSON
       NOTICE_MANIFEST_URL="file://$manifest" \
       "$home_dir/.local/bin/oh-my-ai" work-start -- "second notice run"
   )"
-  printf '%s\n' "$output" | grep -q -F -- "oh-my-ai notice:" \
+  grep -q -F -- "oh-my-ai notice:" <<<"$output" \
     || fail "external repository second Work-start did not display the cached Notice"
-  printf '%s\n' "$output" | grep -q -F -- "fixture: v1.1.0 update available." \
+  grep -q -F -- "fixture: v1.1.0 update available." <<<"$output" \
     || fail "external repository second Work-start omitted the Notice message"
-  printf '%s\n' "$output" | grep -q -F -- "https://github.com/aixion1506/oh-my-ai/releases/tag/v1.1.0" \
+  grep -q -F -- "https://github.com/aixion1506/oh-my-ai/releases/tag/v1.1.0" <<<"$output" \
     || fail "external repository second Work-start omitted the Notice action URL"
   [ "$(printf '%s\n' "$output" | tail -4 | sed -n '1p')" = "oh-my-ai notice:" ] \
     || fail "external repository Notice was not emitted at the Work-start output tail"
@@ -1069,7 +1069,7 @@ check_work_start_post_execution_boundary() {
   rm -f -- "$state_a_sugg"
 
   continuation_output="$(run_installed_prompt_hook "$target_a" "$home_dir/.local/bin/oh-my-ai" claude 'Gather Context로 진행해줘.' "$session_a")"
-  if printf '%s\n' "$continuation_output" | grep -q -F -- 'Suggested by oh-my-ai: Work-start'; then
+  if grep -q -F -- 'Suggested by oh-my-ai: Work-start' <<<"$continuation_output"; then
     fail "explicit continuation prompt was re-routed to Work-start"
   fi
   [ "$(engine_invocation_count "$invocation_log")" = "2" ] || fail "continuation prompt invoked the Engine"
@@ -1116,7 +1116,7 @@ NODE
   printf '%s\n' '{ malformed state' >"$legacy_b_exec"
   output="$(run_installed_prompt_hook "$target_b" "$home_dir/.local/bin/oh-my-ai" claude "$other_task" "$session_a")"
   assert_post_execution_hook_not_suppressed "$output" "Claude malformed state"
-  printf '%s\n' "$output" | grep -q -F -- 'state_error_code=state_legacy_corrupt' \
+  grep -q -F -- 'state_error_code=state_legacy_corrupt' <<<"$output" \
     || fail "malformed legacy state did not produce a sanitized warning"
   rm -f -- "$state_b_sugg"
   output="$(run_installed_work_start "$target_b" "$home_dir/.local/bin/oh-my-ai" "$other_task" "$invocation_log" claude "$session_a" 2>"$engine_state_error_log")"
@@ -1296,7 +1296,7 @@ check_work_start_consent_boundary() {
   after="$(artifact_directory_count "$target/.oh-my-ai/work-start")"
   [ "$before" = "$after" ] || fail "natural-language suggestion crossed the Work-start consent boundary"
   [ "$(engine_invocation_count "$invocation_log")" = "0" ] || fail "natural-language suggestion invoked the Engine"
-  printf '%s\n' "$output" | grep -q -F -- "Suggested by oh-my-ai: Work-start" \
+  grep -q -F -- "Suggested by oh-my-ai: Work-start" <<<"$output" \
     || fail "natural-language prompt did not produce a Work-start suggestion"
   echo "passed: FX-WS-E2E-006 consent boundary"
 }
@@ -1391,9 +1391,9 @@ check_dev_main_flow_codex_installer() {
   [ ! -e "$agents_dir/skills/work-record-sync" ] || fail "optional record Skill installed without opt-in"
   [ ! -e "$home_dir/.claude" ] && [ ! -e "$home_dir/.codex" ] && [ ! -e "$home_dir/.local/bin" ] \
     || fail "dev-main-flow target performed shared Runtime or CLI installation"
-  printf '%s\n' "$output" | grep -q -F -- "render-instructions.sh" \
+  grep -q -F -- "render-instructions.sh" <<<"$output" \
     && fail "dev-main-flow Make target invoked instruction generation"
-  printf '%s\n' "$output" | grep -q -F -- "install-shared" \
+  grep -q -F -- "install-shared" <<<"$output" \
     && fail "dev-main-flow Make target invoked the shared installer"
 
   output="$(env HOME="$home_dir" AGENT_DIR="$agents_dir" make --no-print-directory -C "$REPO" install-dev-main-flow 2>&1)" \
@@ -1527,7 +1527,7 @@ check_skill_doctor_per_skill() {
   require_fixed "Codex skill links ($home_dir/.agents/skills):" "$output"
   require_fixed "  work-start: ready" "$output"
   require_fixed "not installed:" "$output"
-  if printf '%s\n' "$output" | grep -q -F "legacy-dir-link"; then
+  if grep -q -F "legacy-dir-link" <<<"$output"; then
     fail "per-skill install reported a legacy directory link"
   fi
   [ "$(doctor_strict_status "$clone" "$home_dir")" = "0" ] || fail "healthy per-skill install failed strict doctor"
@@ -1569,7 +1569,7 @@ check_legacy_dir_link_warning() {
   require_fixed "legacy-dir-link: $home_dir/.claude/skills -> $clone/skills" "$output"
   require_fixed "legacy-dir-link: $home_dir/.agents/skills -> $clone/skills" "$output"
   require_fixed "grouped dirs core/ and library/ would be exposed as bogus skills" "$output"
-  if printf '%s\n' "$output" | grep -q -F "installed:"; then
+  if grep -q -F "installed:" <<<"$output"; then
     fail "doctor listed per-skill statuses under a legacy directory link"
   fi
   [ "$(readlink "$home_dir/.claude/skills")" = "$clone/skills" ] || fail "doctor changed the Claude legacy directory link"
@@ -1740,7 +1740,7 @@ check_shared_install_exposes_core_skills_to_claude() {
   status=0
   output="$(run_setup "$clone" "$home_dir" --install-shared 2>&1)" || status=$?
   [ "$status" -eq 0 ] || fail "second install-shared exited $status"
-  if printf '%s\n' "$output" | grep -q '^linked: Claude \(dev-main-flow\|senior\|batch-report\)'; then
+  if grep -q '^linked: Claude \(dev-main-flow\|senior\|batch-report\)' <<<"$output"; then
     fail "second install-shared relinked Core skills (not idempotent)"
   fi
   [ ! -L "$user_dir" ] || fail "user f1 skill replaced on re-run"
