@@ -2,7 +2,7 @@
 # 원격 하네스 시범 서버(server/)를 AWS Lambda Function URL로 배포·정지·삭제한다 (RPL-292).
 #
 # 사용법: server/deploy/lambda-pilot.sh <명령> --account <AWS 계정 ID 12자리> [옵션]
-# 명령: deploy | status | stop | resume | delete-url | destroy | fetch-token
+# 명령: deploy | status | stop | resume | delete-url | destroy | fetch-token | check-config
 # 계정·리전·프로필·이름은 옵션 또는 환경변수(LAMBDA_PILOT_ACCOUNT, LAMBDA_PILOT_REGION,
 # LAMBDA_PILOT_PROFILE, LAMBDA_PILOT_NAME)로 준다. 계정 ID는 저장소에 적지 않는다.
 #
@@ -69,6 +69,13 @@ BUDGET_HIGH_NAME=""
 TOKEN=""
 GITHUB_TOKEN_VALUE=""   # 선택: knowledge_resolve 읽기 토큰(OHMYAI_GITHUB_TOKEN). 값은 출력하지 않는다.
 KNOW_ALLOWLIST=""       # 공개 베타 허용 목록(OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST, owner/repo 쉼표 목록). 값은 출력하지 않고 개수만 남긴다 (RPL-357)
+# OAuth MCP 인증 설정 (RPL-545). 기본은 꺼짐이며, 꺼진 배포는 환경변수 줄을 기존과 같게 쓴다.
+OAUTH_ON=0              # 1이면 이번 배포가 OAuth 모드를 켠다 (OAUTH_MCP_AUTH가 on·true·1)
+OAUTH_EXTRA=""          # 환경변수 JSON 조각(앞쪽 쉼표 포함). 꺼짐이면 빈 문자열
+NAME_EXPLICIT=0         # 1이면 함수 이름을 --name 또는 LAMBDA_PILOT_NAME으로 직접 줬다 (OAuth 모드는 기본값을 허용하지 않는다)
+[ -n "${LAMBDA_PILOT_NAME:-}" ] && NAME_EXPLICIT=1
+EXTERNAL_ROLE_ARN=""    # --role-arn: 이미 있는 실행 역할 ARN. 지정하면 역할을 만들거나 정책을 쓰지 않는다 (U-10 역할 등)
+EXTERNAL_ROLE=0         # 1이면 EXTERNAL_ROLE_ARN을 쓴다
 BETA_MODE_VALUE=""      # 공개 베타 모드(OH_MY_AI_BETA_MODE). 값은 출력하지 않는다 (RPL-357)
 CUR_HOSTS=""
 URL_HOST=""
@@ -89,6 +96,7 @@ usage() {
   delete-url    Function URL과 공개 호출 권한 2개 제거
   destroy       함수·URL·로그 그룹·역할·Budgets 삭제 (확인 문구 또는 --yes 필요)
   fetch-token   Lambda 환경변수의 토큰을 로컬 파일에 쓴다 (stdout에는 아무것도 쓰지 않는다)
+  check-config  배포 전 설정 검사. AWS 읽기만 하고 아무것도 쓰지 않는다 (OAuth 설정 포함)
 
 옵션
   --account ID       기대 계정 (필수, 또는 LAMBDA_PILOT_ACCOUNT). 실제 계정이 다르면 중단한다.
@@ -101,7 +109,17 @@ usage() {
   --token-file P     fetch-token 저장 경로, 기본 ~/.config/remote-harness/pilot-token
   --skip-role-write  deploy가 실행 역할을 만들거나 고치지 않는다 (역할이 미리 있고 소유 태그가 맞아야 하며, 아니면 변경 전에 중단).
                      CI처럼 IAM 쓰기 권한이 없는 배포용. 기본은 꺼짐.
+  --role-arn ARN     이미 있는 실행 역할 ARN(계정 일치). 지정하면 역할을 만들거나 정책을 쓰지 않고, destroy도 지우지 않는다.
+                     OAuth 모드에서는 필수다 (DynamoDB 읽기 권한이 있는 역할, 예: U-10 mcp_resource 역할).
   --yes              destroy 확인 문구를 생략한다
+
+OAuth MCP 설정 (RPL-545, 기본 꺼짐). 환경변수로 준다. 값은 출력하지 않는다.
+  OAUTH_MCP_AUTH=on                        켜기 (on·true·1). off면 끈다. 없으면 함수에 있던 값을 유지한다.
+  OAUTH_RESOURCE_ID=https://...            MCP 리소스 주소 (MCP URL과 같다)
+  OAUTH_RESOURCE_METADATA_URL=https://...  Protected Resource Metadata 주소
+  OAUTH_TOKEN_TABLE=<테이블>               토큰·grant 테이블 이름
+  OAUTH_ACCOUNT_STATUS_TABLE=<테이블>      계정 상태 테이블 이름
+  켜진 상태에서 위 5개 중 하나라도 없거나 형식이 틀리면, 또는 --role-arn이나 --name이 없으면 AWS 쓰기 전에 중단한다.
 EOF
 }
 
@@ -299,8 +317,8 @@ write_env_file() {
   if [ -n "$BETA_MODE_VALUE" ]; then extra="$extra,\"OH_MY_AI_BETA_MODE\":\"$BETA_MODE_VALUE\""; fi
   (
     umask 077
-    printf '{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"%s","REMOTE_HARNESS_ALLOWED_HOSTS":"%s"%s}}' \
-      "$TOKEN" "$hosts" "$extra" > "$ENV_FILE"
+    printf '{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"%s","REMOTE_HARNESS_ALLOWED_HOSTS":"%s"%s%s}}' \
+      "$TOKEN" "$hosts" "$extra" "$OAUTH_EXTRA" > "$ENV_FILE"
   )
 }
 
@@ -353,6 +371,53 @@ resolve_knowledge_env() {
   else
     log "OH_MY_AI_BETA_MODE: 없음 (Beta 모드 꺼짐)"
   fi
+}
+
+# OAuth MCP 인증 설정 (RPL-545). 기본은 끔이다. 켜면 MCP 함수가 Access Token을 DynamoDB로 검증한다.
+# 우선순위: 실행 환경 값 > 함수에 이미 있는 값 > 없음. 그래서 재배포해도 OAuth 설정이 사라지지 않는다.
+# 켜진 상태에서는 아래를 모두 AWS 쓰기 전에 확인하고, 하나라도 없거나 형식이 틀리면 중단한다 (fail-closed).
+#   - 실행 역할을 --role-arn으로 지정해야 한다 (생성되는 기본 역할에는 토큰 검증용 DynamoDB 읽기 권한이 없다)
+#   - 함수 이름을 --name 또는 LAMBDA_PILOT_NAME으로 직접 줘야 한다 (기본값 없음)
+#   - OAUTH_MCP_AUTH·OAUTH_RESOURCE_ID·OAUTH_RESOURCE_METADATA_URL·OAUTH_TOKEN_TABLE·OAUTH_ACCOUNT_STATUS_TABLE
+# 값은 출력하지 않는다. 형식 검사로 안전한 문자만 통과하므로 JSON 조각에 그대로 넣어도 깨지지 않는다.
+# $1: 함수가 이미 있으면 1.
+resolve_oauth_env() {
+  local exists="$1" flag_in flag rid meta tok acct
+  flag_in="${OAUTH_MCP_AUTH:-}"
+  if [ -z "$flag_in" ] && [ "$exists" = "1" ]; then flag_in="$(existing_var OAUTH_MCP_AUTH)"; fi
+  flag="$(printf '%s' "$flag_in" | tr '[:upper:]' '[:lower:]')"
+  case "$flag" in
+    ""|off|0|false)
+      OAUTH_ON=0
+      OAUTH_EXTRA=""
+      if [ -n "$flag" ]; then log "OAUTH_MCP_AUTH: 끔 (OAuth 설정을 넣지 않는다)"; else log "OAUTH_MCP_AUTH: 없음 (OAuth 모드 꺼짐)"; fi
+      return 0 ;;
+    on|true|1) ;;
+    *) die "OAUTH_MCP_AUTH 값이 올바르지 않습니다 (on 또는 off). 값은 출력하지 않았습니다." ;;
+  esac
+  OAUTH_ON=1
+  [ "$NAME_EXPLICIT" -eq 1 ] || die "OAuth 모드는 함수 이름을 --name 또는 LAMBDA_PILOT_NAME으로 직접 줘야 합니다 (기본값 없음). 아무것도 바꾸지 않았습니다."
+  [ "$EXTERNAL_ROLE" -eq 1 ] || die "OAuth 모드는 실행 역할을 --role-arn으로 지정해야 합니다 (토큰 검증용 DynamoDB 읽기 권한이 있는 역할). 아무것도 바꾸지 않았습니다."
+
+  rid="${OAUTH_RESOURCE_ID:-}"; meta="${OAUTH_RESOURCE_METADATA_URL:-}"
+  tok="${OAUTH_TOKEN_TABLE:-}"; acct="${OAUTH_ACCOUNT_STATUS_TABLE:-}"
+  if [ "$exists" = "1" ]; then
+    [ -n "$rid" ] || rid="$(existing_var OAUTH_RESOURCE_ID)"
+    [ -n "$meta" ] || meta="$(existing_var OAUTH_RESOURCE_METADATA_URL)"
+    [ -n "$tok" ] || tok="$(existing_var OAUTH_TOKEN_TABLE)"
+    [ -n "$acct" ] || acct="$(existing_var OAUTH_ACCOUNT_STATUS_TABLE)"
+  fi
+  [[ "$rid" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$ ]] \
+    || die "OAUTH_RESOURCE_ID가 없거나 https 주소 형식이 아닙니다 (query·fragment 없이). 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
+  [[ "$meta" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$ ]] \
+    || die "OAUTH_RESOURCE_METADATA_URL이 없거나 https 주소 형식이 아닙니다 (query·fragment 없이). 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
+  [[ "$tok" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] \
+    || die "OAUTH_TOKEN_TABLE이 없거나 테이블 이름 형식이 아닙니다. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
+  [[ "$acct" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] \
+    || die "OAUTH_ACCOUNT_STATUS_TABLE이 없거나 테이블 이름 형식이 아닙니다. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
+
+  OAUTH_EXTRA=",\"OAUTH_MCP_AUTH\":\"on\",\"OAUTH_RESOURCE_ID\":\"$rid\",\"OAUTH_RESOURCE_METADATA_URL\":\"$meta\",\"OAUTH_TOKEN_TABLE\":\"$tok\",\"OAUTH_ACCOUNT_STATUS_TABLE\":\"$acct\""
+  log "OAuth MCP 설정: 켬 (값 5개 확인, 값은 출력하지 않는다)"
 }
 
 # 패키지 입력에 커밋되지 않은 변경이나 추적되지 않은 파일이 있으면 배포하지 않는다 (패키지는 HEAD 기준).
@@ -427,7 +492,14 @@ SMOKE_JS
 # 배포 전 소유 확인. 기존 리소스가 하나라도 남의 것이면 아무것도 만들거나 바꾸지 않는다.
 preflight_deploy_ownership() {
   if function_exists; then assert_function_owned; fi
-  if [ "$SKIP_ROLE_WRITE" -eq 1 ]; then
+  if [ "$EXTERNAL_ROLE" -eq 1 ]; then
+    # 지정 역할: 이 스크립트가 만들지도 고치지도 않는다. 있고 ARN이 입력과 같을 때만 쓴다.
+    role_exists || die "지정한 실행 역할 $ROLE 이(가) 없습니다 (--role-arn). 아무것도 바꾸지 않았습니다."
+    local actual_arn
+    actual_arn="$(aws_probe aws_cli iam get-role --role-name "$ROLE" --query Role.Arn --output text)" \
+      || die "지정한 실행 역할을 읽지 못했습니다. 아무것도 바꾸지 않았습니다."
+    [ "$actual_arn" = "$EXTERNAL_ROLE_ARN" ] || die "지정한 역할 ARN과 실제 역할이 다릅니다. 아무것도 바꾸지 않았습니다."
+  elif [ "$SKIP_ROLE_WRITE" -eq 1 ]; then
     # 역할을 만들지 않는 모드: 역할이 없거나 남의 것이면 아무것도 바꾸기 전에 중단한다.
     role_exists || die "--skip-role-write: 실행 역할 $ROLE 이(가) 없습니다. 먼저 CloudFormation 스택으로 만드세요. 아무것도 바꾸지 않았습니다."
     assert_role_owned
@@ -444,6 +516,12 @@ preflight_deploy_ownership() {
 }
 
 ensure_role() {
+  if [ "$EXTERNAL_ROLE" -eq 1 ]; then
+    # 지정 역할: create-role·put-role-policy를 부르지 않는다. 존재·ARN은 preflight에서 확인했다.
+    ROLE_ARN="$EXTERNAL_ROLE_ARN"
+    log "지정한 실행 역할 사용(역할·정책 쓰기 없음): $ROLE"
+    return 0
+  fi
   if [ "$SKIP_ROLE_WRITE" -eq 1 ]; then
     # create-role·tag-role·put-role-policy를 부르지 않는다. 존재·소유는 preflight에서 확인했다.
     ROLE_ARN="$(aws_cli iam get-role --role-name "$ROLE" --query Role.Arn --output text)"
@@ -681,6 +759,7 @@ cmd_deploy() {
   local know_exists=0
   if function_exists; then know_exists=1; fi
   resolve_knowledge_env "$know_exists"
+  resolve_oauth_env "$know_exists"
   build_package
   smoke_check_package
   WROTE_ANY=1   # 역할·로그 그룹 쓰기가 시작된다. 이후 실패 문구는 "갱신됐을 수 있다"를 쓴다.
@@ -732,6 +811,20 @@ cmd_deploy() {
     die_safe "배포 중 정지가 들어왔다. 동시 실행 0을 그대로 둔다 (deploy는 정지를 풀지 않는다). 해제하려면 resume을 명시적으로 실행하라."
   fi
   print_deploy_summary
+}
+
+# 배포 전 설정 검사 (RPL-545). AWS 읽기만 하고 아무것도 쓰지 않는다.
+cmd_check_config() {
+  check_account
+  local exists=0
+  if function_exists; then exists=1; fi
+  preflight_deploy_ownership
+  resolve_oauth_env "$exists"
+  if [ "$OAUTH_ON" -eq 1 ]; then
+    log "설정 검사 통과 (AWS 쓰기 없음): OAuth MCP 켬, 실행 역할 지정, 함수 $NAME (리전 $REGION)"
+  else
+    log "설정 검사 통과 (AWS 쓰기 없음): OAuth MCP 끔"
+  fi
 }
 
 cmd_status() {
@@ -836,7 +929,7 @@ cmd_destroy() {
   confirm_destroy
   # 지우기 전에 소유를 전부 확인한다. 일부만 지워진 상태를 막는다.
   assert_function_owned
-  if role_exists; then assert_role_owned; fi
+  if [ "$EXTERNAL_ROLE" -eq 0 ] && role_exists; then assert_role_owned; fi
   if log_group_exists; then assert_log_group_owned; fi
   local b
   for b in "$BUDGET_LOW_NAME" "$BUDGET_HIGH_NAME"; do
@@ -853,7 +946,9 @@ cmd_destroy() {
     aws_cli logs delete-log-group --log-group-name "$LOG_GROUP"
     log "로그 그룹 삭제"
   fi
-  if role_exists; then
+  if [ "$EXTERNAL_ROLE" -eq 1 ]; then
+    log "지정한 실행 역할 $ROLE 은(는) 이 명령이 지우지 않는다 (--role-arn). 필요하면 역할 소유자가 직접 지운다."
+  elif role_exists; then
     local cfn_stack
     cfn_stack="$(role_cfn_stack)"
     if [ -n "$cfn_stack" ]; then
@@ -911,11 +1006,12 @@ parse_options() {
       --account) need_value "$@"; ACCOUNT="$2"; shift 2 ;;
       --region) need_value "$@"; REGION="$2"; shift 2 ;;
       --profile) need_value "$@"; PROFILE="$2"; shift 2 ;;
-      --name) need_value "$@"; NAME="$2"; shift 2 ;;
+      --name) need_value "$@"; NAME="$2"; NAME_EXPLICIT=1; shift 2 ;;
       --budget-email) need_value "$@"; BUDGET_EMAIL="$2"; shift 2 ;;
       --budget-low) need_value "$@"; BUDGET_LOW_USD="$2"; shift 2 ;;
       --budget-high) need_value "$@"; BUDGET_HIGH_USD="$2"; shift 2 ;;
       --token-file) need_value "$@"; TOKEN_FILE="$2"; shift 2 ;;
+      --role-arn) need_value "$@"; EXTERNAL_ROLE_ARN="$2"; shift 2 ;;
       --skip-role-write) SKIP_ROLE_WRITE=1; shift ;;
       --yes) ASSUME_YES=1; shift ;;
       -h|--help) usage; exit 0 ;;
@@ -936,12 +1032,19 @@ validate_common() {
     die "OHMYAI_GITHUB_TOKEN 형식이 올바르지 않습니다(영숫자·밑줄만). 값은 출력하지 않았습니다."
   fi
   if [ -n "$BUDGET_EMAIL" ]; then validate_email "$BUDGET_EMAIL"; fi
+  if [ -n "$EXTERNAL_ROLE_ARN" ]; then
+    [[ "$EXTERNAL_ROLE_ARN" =~ ^arn:aws:iam::([0-9]{12}):role/([A-Za-z0-9+=,.@_-]{1,64})$ ]] \
+      || die "--role-arn 형식이 올바르지 않습니다 (경로 없는 역할 ARN)."
+    [ "${BASH_REMATCH[1]}" = "$ACCOUNT" ] || die "--role-arn의 계정이 --account와 다릅니다. 아무 변경도 하지 않았습니다."
+    EXTERNAL_ROLE=1
+    ROLE="${BASH_REMATCH[2]}"
+  fi
   require_cmd aws
 }
 
 # 리전을 넣은 이름. 역할과 Budgets가 리전끼리 서로 덮어쓰지 않게 한다.
 set_names() {
-  ROLE="$NAME-$REGION-exec"
+  if [ "$EXTERNAL_ROLE" -eq 0 ]; then ROLE="$NAME-$REGION-exec"; fi
   LOG_GROUP="/aws/lambda/$NAME"
   BUDGET_LOW_NAME="$NAME-$REGION-budget-low"
   BUDGET_HIGH_NAME="$NAME-$REGION-budget-high"
@@ -967,6 +1070,7 @@ main() {
     delete-url) cmd_delete_url ;;
     destroy) cmd_destroy ;;
     fetch-token) cmd_fetch_token ;;
+    check-config) cmd_check_config ;;
     *) usage; die "알 수 없는 명령입니다." ;;
   esac
 }

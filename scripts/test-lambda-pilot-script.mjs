@@ -111,6 +111,7 @@ case "$SVC" in
           *Environment.Variables.OHMYAI_GITHUB_TOKEN*) echo "$FAKE_GH_TOKEN" ;;
           *Environment.Variables.OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST*) echo "$FAKE_KNOW" ;;
           *Environment.Variables.OH_MY_AI_BETA_MODE*) echo "$FAKE_BETA" ;;
+          *Environment.Variables.*) echo None ;;
           *FunctionArn*) echo "arn:aws:lambda:ap-northeast-2:123456789012:function:$NAME" ;;
           *Description*) if [ -f "$S/desc" ]; then cat "$S/desc"; else echo "$FAKE_DESC"; fi ;;
           *--query*) echo "Active Successful nodejs22.x arm64 256 10 src/lambda.handler" ;;
