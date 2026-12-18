@@ -1,0 +1,194 @@
+#!/usr/bin/env node
+// RPL-120 F4 E2E driver fixture tests. Fake runner, in-memory Checkpoint store with revision CAS, fake source
+// observer, and a temp state root. No Codex binary, network, or Jira/GitHub call. One real git repo (temp) is
+// used only for the dry-run HEAD check.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { runF4E2e } from "./f4-e2e-driver.mjs";
+
+const ISSUE_URI = "https://ranikunlabs.atlassian.net/rest/api/3/search";
+const HEAD0 = "a".repeat(40);
+const POST_A = "c".repeat(40);
+const WRONG = "e".repeat(40);
+const POST = { A: POST_A, B: "d".repeat(40), C: "9".repeat(40) };
+
+function objectiveFixture() {
+  return {
+    objectiveId: "RPL-120-E2E-FIXTURE",
+    scopeRevision: "fixture/rev-1",
+    source: { uri: "https://ranikunlabs.atlassian.net/browse/RPL-120", revision: "fixture/rev-1", coverage: "COMPLETE" },
+    requiredSources: [{ uri: ISSUE_URI }],
+    items: [
+      { id: "A", primaryJira: "A", owner: "A" },
+      { id: "B", primaryJira: "B", owner: "B" },
+      { id: "C", primaryJira: "C", owner: "C" },
+    ],
+  };
+}
+
+function fixture({ statuses = { A: "READY", B: "READY", C: "WAITING" }, approvals, failing = {} } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f4-e2e-driver-"));
+  const stateRoot = path.join(dir, "state");
+  const runDir = path.join(dir, "run");
+  const wt = path.join(dir, "wt");
+  const head = { value: HEAD0 };
+  const board = { ...statuses };
+  const runs = [];
+  const store = {
+    value: null,
+    saveCalls: 0,
+    async readCheckpoint() { return { ok: true, value: store.value }; },
+    async compareAndSetCheckpoint({ expectedRevision, checkpoint }) {
+      store.saveCalls += 1;
+      if ((store.value?.checkpointRevision ?? null) !== expectedRevision) return { ok: false };
+      store.value = checkpoint;
+      return { ok: true };
+    },
+  };
+  let revision = 0;
+  const observeSource = async () => {
+    revision += 1;
+    const prior = store.value?.sourceCoverage?.find(row => row.uri === ISSUE_URI)?.revision ?? null;
+    return { sourceUri: ISSUE_URI, sourceRevision: `jira-snapshot/rev-${revision}`, expectedPriorRevision: prior,
+      refreshScope: "FULL_SOURCE", coverage: "COMPLETE", partialReasons: [],
+      observations: Object.keys(board).map(id => ({ id, status: board[id] })) };
+  };
+  const runner = async request => {
+    runs.push(request.taskId);
+    if (failing[request.taskId] === "THROW") throw new Error("runner result lost");
+    board[request.taskId] = "DONE";
+    head.value = POST[request.taskId];
+    return { status: "SUCCEEDED", writer: { postHead: POST[request.taskId] } };
+  };
+  const defaultApprovals = [
+    { taskId: "A", worktreePath: wt, revision: HEAD0, scope: ["scripts/"] },
+    { taskId: "B", worktreePath: wt, revision: POST_A, scope: ["scripts/"] },
+  ];
+  let attempt = 0;
+  const deps = {
+    checkpointStore: store,
+    observeSource,
+    runner,
+    readWorktreeHead: async () => head.value,
+    newAttemptId: () => `attempt-${++attempt}`,
+  };
+  return {
+    objective: objectiveFixture(),
+    approvals: approvals ?? defaultApprovals,
+    stateRoot, runDir, deps, runs, store, head, board,
+  };
+}
+
+function runInput(f, extra = {}) {
+  return { objective: f.objective, approvals: f.approvals, stateRoot: f.stateRoot, runDir: f.runDir, ...extra };
+}
+
+function readEvidence(f) {
+  return JSON.parse(fs.readFileSync(path.join(f.runDir, "f4-e2e-evidence.json"), "utf8"));
+}
+
+test("(a) A 성공 후 B는 승인 revision이 A postHead와 같을 때만 진행한다", async () => {
+  const f = fixture();
+  const r = await runF4E2e(runInput(f, { execute: true, deps: f.deps }));
+  assert.deepEqual(f.runs, ["A", "B"]);
+  const ev = readEvidence(f);
+  assert.equal(ev.attempts.find(a => a.taskId === "B").state, "COMPLETED");
+  assert.equal(r.mode, "EXECUTE");
+});
+
+test("(b) B 승인 revision이 A postHead와 다르면 STALE로 멈추고 B runner는 호출되지 않는다", async () => {
+  const f = fixture({
+    approvals: [
+      { taskId: "A", worktreePath: "unused", revision: HEAD0, scope: ["scripts/"] },
+      { taskId: "B", worktreePath: "unused", revision: WRONG, scope: ["scripts/"] },
+    ],
+  });
+  const r = await runF4E2e(runInput(f, { execute: true, deps: f.deps }));
+  assert.deepEqual(f.runs, ["A"]);
+  assert.equal(r.status, "STOPPED");
+  assert.equal(r.code, "OWNER_APPROVAL_STALE");
+  const b = readEvidence(f).attempts.find(a => a.taskId === "B");
+  assert.equal(b.state, "BLOCKED");
+  assert.equal(b.code, "OWNER_APPROVAL_STALE");
+});
+
+test("(c) B 승인 레코드가 없으면 멈추고 B runner는 호출되지 않는다", async () => {
+  const f = fixture({
+    approvals: [{ taskId: "A", worktreePath: "unused", revision: HEAD0, scope: ["scripts/"] }],
+  });
+  const r = await runF4E2e(runInput(f, { execute: true, deps: f.deps }));
+  assert.deepEqual(f.runs, ["A"]);
+  assert.equal(r.status, "STOPPED");
+  const b = readEvidence(f).attempts.find(a => a.taskId === "B");
+  assert.equal(b.state, "BLOCKED");
+  assert.equal(b.code, "OWNER_APPROVAL_REQUIRED");
+});
+
+test("(d) 같은 completion을 두 번 넘기면 두 번째는 중복으로 무시하고 runner를 다시 부르지 않는다", async () => {
+  const f = fixture();
+  const r = await runF4E2e(runInput(f, { execute: true, deps: f.deps }));
+  assert.deepEqual(f.runs, ["A", "B"]);
+  const again = await r.session.onCompletion(r.dispatch.completion);
+  assert.equal(again.steps[0].code, "DUPLICATE_EVENT");
+  assert.deepEqual(f.runs, ["A", "B"]);
+  // A second process run over the same state root must not re-dispatch anything either.
+  const rerun = await runF4E2e(runInput(f, { execute: true, deps: f.deps }));
+  assert.notEqual(rerun.status, "DISPATCHED");
+  assert.deepEqual(f.runs, ["A", "B"]);
+});
+
+test("(e) runner 결과가 유실되면 UNKNOWN으로 멈추고 같은 state에서도 자동 재dispatch하지 않는다", async () => {
+  const f = fixture({ failing: { A: "THROW" } });
+  const r = await runF4E2e(runInput(f, { execute: true, deps: f.deps }));
+  assert.equal(r.status, "STOPPED");
+  assert.equal(r.code, "RESULT_UNKNOWN");
+  assert.deepEqual(f.runs, ["A"]);
+  assert.equal(readEvidence(f).attempts.find(a => a.taskId === "A").state, "UNKNOWN");
+  const rerun = await runF4E2e(runInput(f, { execute: true, deps: f.deps }));
+  assert.notEqual(rerun.status, "DISPATCHED");
+  assert.deepEqual(f.runs, ["A"]);
+});
+
+test("(f) 승인 범위 밖 작업 요청은 runner와 Checkpoint 저장 전에 멈춘다", async () => {
+  const f = fixture();
+  const r = await runF4E2e(runInput(f, { requestedTaskIds: ["X"], execute: true, deps: f.deps }));
+  assert.equal(r.status, "STOPPED");
+  assert.equal(r.code, "OUT_OF_SCOPE");
+  assert.deepEqual(f.runs, []);
+  assert.equal(f.store.saveCalls, 0);
+  assert.equal(fs.existsSync(f.runDir), false);
+});
+
+test("(g) dry-run은 runner와 Checkpoint 저장과 파일 쓰기를 하지 않는다", async () => {
+  const f = fixture();
+  const r = await runF4E2e(runInput(f, { execute: false, deps: f.deps }));
+  assert.equal(r.mode, "DRY_RUN");
+  assert.equal(r.status, "PLANNED");
+  assert.equal(r.runnerCalls, 0);
+  assert.equal(r.firstTaskGate, "OK");
+  assert.deepEqual(f.runs, []);
+  assert.equal(f.store.saveCalls, 0);
+  assert.equal(fs.existsSync(f.runDir), false);
+});
+
+test("(h) dry-run 기본 HEAD 판정은 실제 git worktree HEAD와 승인 revision을 비교한다", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f4-e2e-driver-git-"));
+  const wt = path.join(dir, "wt");
+  fs.mkdirSync(wt);
+  const git = ["-C", wt, "-c", "user.name=f4-e2e-fixture", "-c", "user.email=f4-e2e-fixture@example.invalid",
+    "-c", "commit.gpgsign=false"];
+  assert.equal(spawnSync("git", ["init", "-q", wt]).status, 0);
+  assert.equal(spawnSync("git", [...git, "commit", "-q", "--allow-empty", "--no-verify", "-m", "fixture"]).status, 0);
+  const head = spawnSync("git", ["-C", wt, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  const objective = objectiveFixture();
+  const ok = await runF4E2e({ objective, approvals: [{ taskId: "A", worktreePath: wt, revision: head, scope: [] }],
+    execute: false });
+  assert.equal(ok.firstTaskGate, "OK");
+  const stale = await runF4E2e({ objective, approvals: [{ taskId: "A", worktreePath: wt, revision: "0".repeat(40), scope: [] }],
+    execute: false });
+  assert.equal(stale.firstTaskGate, "STALE");
+});
