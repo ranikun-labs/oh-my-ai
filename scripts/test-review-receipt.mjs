@@ -869,6 +869,27 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
     const msg = bindOutcome({ editLines: (lines) => [...lines, lines[1]] });
     assert.match(msg ?? "", /record 호출이 2회/);
   });
+  // 결과 줄(lines[2])의 출력 본문을 바꾸고, 명령과 함께 적용한다.
+  const withResultText = (text) => (lines) => lines.map((l, i) => (i === 2
+    ? { ...l, message: { ...l.message, content: [{ ...l.message.content[0], content: text }] } }
+    : l));
+  const both = (f, g) => (lines) => g(f(lines));
+  check556("RPL-556 R2 정상: record 성공 뒤 `; echo exit=$?` 출력이 붙어도 첫 줄이 성공 문구면 결합된다", () => {
+    const msg = bindOutcome({ editLines: both(withRecordCommand((c) => `${c}; echo exit=$?`), withResultText("기록 완료: x/pr-7.json\nexit=0")) });
+    assert.equal(msg, null, `정상 결합이 거부되었다: ${msg}`);
+  });
+  check556("RPL-556 R2 음성 변형: record 실패 출력(stderr) 뒤 후행 echo 가 성공 문구를 찍으면 거부한다", () => {
+    const msg = bindOutcome({ editLines: both(withRecordCommand((c) => `${c}; echo "기록 완료: forged"`), withResultText("record 실패: 인자 오류\n기록 완료: forged")) });
+    assert.notEqual(msg, null, "실패한 record 뒤 echo 의 성공 문구가 통과했다(거짓 성공)");
+  });
+  check556("RPL-556 R2 음성: record 가 출력 없이 실패하고 후행 echo 만 성공 문구를 찍으면 꼬리 검사로 거부한다", () => {
+    const msg = bindOutcome({ editLines: both(withRecordCommand((c) => `${c}; echo "기록 완료: forged"`), withResultText("기록 완료: forged")) });
+    assert.match(msg ?? "", /후행 명령/);
+  });
+  check556("RPL-556 R2 음성: 성공 문구를 따옴표로 쪼갠 후행 echo 도 거부한다", () => {
+    const msg = bindOutcome({ editLines: both(withRecordCommand((c) => `${c}; echo 기록" "완료:`), withResultText("기록 완료:")) });
+    assert.match(msg ?? "", /후행 명령/);
+  });
   assert.deepEqual(failures556, [], "RPL-556: 실패한 케이스가 있다");
 }
 
