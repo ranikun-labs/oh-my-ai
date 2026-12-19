@@ -44,8 +44,10 @@ RUNTIME="nodejs22.x"
 ARCHITECTURE="arm64"
 HANDLER="server/oauth/lambda-handler.handler"
 LOG_RETENTION_DAYS=7
-# 패키지 입력. lambda-pilot.sh의 PACKAGE_PATHS 중 OAuth 핸들러가 import하는 범위만 담는다(server/oauth는 server/ 밖을 import하지 않는다).
-PACKAGE_PATHS=(server/oauth server/package.json server/package-lock.json)
+# 패키지 입력. lambda-pilot.sh의 PACKAGE_PATHS 중 OAuth 핸들러가 import하는 범위만 담는다.
+# server/oauth는 server/src/request-guard.mjs 하나를 server/ 밖에서 import한다(lambda-entry.mjs). 그 파일을 함께 담는다.
+# 새 상대 import가 생기면 scripts/test-oauth-lambda-package-closure.mjs가 실패시킨다.
+PACKAGE_PATHS=(server/oauth server/src/request-guard.mjs server/package.json server/package-lock.json)
 
 ACCOUNT="${LAMBDA_PILOT_ACCOUNT:-}"
 REGION="${LAMBDA_PILOT_REGION:-ap-northeast-2}"
@@ -281,7 +283,22 @@ build_package() {
 # 서비스 조립이 붙으면(후속 PR) 이 점검의 기대값도 함께 바꾼다.
 smoke_check_oauth() {
   local stage="$TMP_DIR/stage" smoke_file="$TMP_DIR/smoke.mjs"
+  # 1) 패키지 안의 server/oauth/*.mjs 전부를 동적으로 읽는다. 모듈 해석 실패(누락된 상대 import, 빠진 의존성)를
+  #    배포 전에 잡는다. 과거 RPL-447: request-guard.mjs가 패키지에 없어 핸들러 조립이 실패했는데 503 점검이 이를 통과시켰다.
+  # 2) 그다음 핸들러가 env 없이 503 OAuthUnavailable을 돌려주는지 본다.
   cat > "$smoke_file" <<'SMOKE_JS'
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const oauthDir = path.join(process.cwd(), "server", "oauth");
+for (const f of fs.readdirSync(oauthDir).filter((n) => n.endsWith(".mjs")).sort()) {
+  try {
+    await import(pathToFileURL(path.join(oauthDir, f)).href);
+  } catch (e) {
+    console.error("smoke failed: module " + f + " (" + (e && e.code ? e.code : "load error") + ")");
+    process.exit(1);
+  }
+}
 const mod = await import(process.env.SMOKE_OAUTH_URL);
 const r = await mod.handler({ rawPath: "/authorize", requestContext: { http: { method: "GET", sourceIp: "127.0.0.1" } }, headers: {} });
 if (r.statusCode !== 503 || !String(r.body).includes("OAuthUnavailable")) {

@@ -111,9 +111,18 @@ esac
 exit 0
 `;
 
+// 가짜 npm. 배포 점검(smoke)이 server/oauth/*.mjs를 모두 읽으므로, 정적 import되는 외부 패키지(oidc-provider)만
+// 이름 자리를 채운 스텁으로 둔다. 실제 패키지는 받지 않는다. @aws-sdk는 함수 안 동적 import라 스텁이 필요 없다.
 const FAKE_NPM = `#!/usr/bin/env bash
 echo "NPM $*" >> "$FAKE_LOG"
-mkdir -p node_modules
+mkdir -p node_modules/oidc-provider
+echo '{"name":"oidc-provider","version":"0.0.0-test","main":"index.mjs"}' > node_modules/oidc-provider/package.json
+cat > node_modules/oidc-provider/index.mjs <<'STUB'
+const cache = new Map();
+export const errors = new Proxy({}, { get: (_t, name) => { if (!cache.has(name)) cache.set(name, class extends Error {}); return cache.get(name); } });
+export const interactionPolicy = { base: () => ({ get: () => ({ checks: { add() {} } }) }), Check: class {} };
+export default class Provider {}
+STUB
 `;
 
 const FAKE_ZIP = `#!/usr/bin/env bash
@@ -412,7 +421,9 @@ test("MCP 배포 스크립트의 핸들러와 OAuth 패키지 입력은 바뀌�
   const mcpPaths = pathsOf(mcp);
   const oauthPaths = pathsOf(sibling);
   assert.ok(oauthPaths.length > 0);
-  for (const p of oauthPaths) assert.ok(mcpPaths.includes(p), `${p} 가 MCP 패키지 입력에 없다`);
+  // MCP 쪽은 디렉터리 항목(server/src)으로 덮을 수 있다. 같은 경로이거나 디렉터리 항목 아래면 포함으로 본다.
+  const coveredByMcp = (p) => mcpPaths.some((q) => p === q || p.startsWith(`${q}/`));
+  for (const p of oauthPaths) assert.ok(coveredByMcp(p), `${p} 가 MCP 패키지 입력에 없다`);
   assert.ok(sibling.includes(`HANDLER="${HANDLER}"`));
 });
 
