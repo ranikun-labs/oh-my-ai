@@ -11,6 +11,10 @@ const GATE_KEYWORDS = [
   ["main_promotion", /main\s*(으로|에)?\s*(승격|병합|머지)|승격/i],
   ["secret_or_prod_deploy", /secret|시크릿|비밀값|\bprod\b|프로덕션|PROD|운영\s*(배포|반영|적용)/i],
   ["protected_path_merge", /보호\s*(경로|규칙|파일)|protected/i],
+  // PR 병합 승인 요청(RPL-555 후속 b). "병합"·"머지"·"merge" 는 어떤 PR 병합이든 Owner 가 정하는 행동으로 본다.
+  ["pr_merge", /병합|머지|\bmerge\b/i],
+  // 되돌리기 어려운 git 작업(RPL-555 후속 b): force push, 히스토리 재작성·rebase·amend, hard reset, 브랜치 삭제.
+  ["irreversible_git_op", /force[\s-]*push|포스\s*푸시|히스토리.{0,3}(재작성|변경)|history\s*rewrite|rebase|리베이스|\bamend\b|reset\s*--hard|hard\s*reset|브랜치.{0,4}(삭제|지우)|branch\s*(삭제|delete)/i],
   ["product_security", /보안|인증|auth/i],
   ["product_decision", /제품\s*(결정|방향)|가격|요금/],
   ["cost_payment", /비용|결제|유료|과금/],
