@@ -13,6 +13,7 @@ import {
   MAX_EVENTS_PER_SCOPE,
   recordApproachChange,
   checkReleaseBlocker,
+  evaluateScopeFailures,
   recordClear,
   recordFailure,
 } from "./lib/failure-ledger.mjs";
@@ -483,6 +484,58 @@ check("[RPL-534 사례 5] checkReleaseBlocker는 scope에 표식이 있을 때�
   assert.equal(after.code, "RELEASE_BLOCKER");
   const other = checkReleaseBlocker(repository, { scope: "RPL-534-RB3-OTHER" }, { stateRootOverride: stateRoot });
   assert.equal(other.status, "ALLOW");
+});
+
+// RPL-534 사례 6: 사전 게이트(evaluateScopeFailures)는 scope에 남은 출시 차단을 실행 전에 STOP으로 막는다.
+// 같은 scope의 approach-change로 풀리지 않고, CHECKPOINT가 함께 있으면 CHECKPOINT가 우선한다.
+const gateOptions = { stateRootOverride: stateRoot };
+function recordGateFailure(scope, key, strategy, extra = {}) {
+  return recordFailure(repository, { scope, source: "writer", invariantKey: key, strategy, ...extra }, gateOptions);
+}
+
+check("[RPL-534 사례 6] 출시 차단이 기록된 scope는 사전 게이트 판정이 RELEASE_BLOCKER STOP이다", () => {
+  const scope = "RPL-534-G1";
+  recordGateFailure(scope, "g1-key", "출시 차단 기록", { releaseBlocker: true });
+  const decision = evaluateScopeFailures(repository, { scope }, gateOptions);
+  assert.equal(decision.status, "STOP");
+  assert.equal(decision.code, "RELEASE_BLOCKER");
+  assert.equal(decision.scope, "rpl-534-g1", "scope는 정규화(소문자)되어 판정에 실린다");
+});
+
+check("[RPL-534 사례 6] approach-change를 기록해도 출시 차단 STOP은 풀리지 않는다", () => {
+  const scope = "RPL-534-G2";
+  recordGateFailure(scope, "g2-key", "출시 차단 기록", { releaseBlocker: true });
+  recordApproachChange(repository, { scope, invariantKey: "g2-key", by: "owner", reason: "새 전략",
+    newStrategy: "새 접근", ref: "RPL-534" }, gateOptions);
+  const decision = evaluateScopeFailures(repository, { scope }, gateOptions);
+  assert.equal(decision.status, "STOP");
+  assert.equal(decision.code, "RELEASE_BLOCKER");
+});
+
+check("[RPL-534 사례 6] 출시 차단과 CHECKPOINT가 함께 있으면 CHECKPOINT가 우선한다", () => {
+  const scope = "RPL-534-G3";
+  recordGateFailure(scope, "g3-key", "전략 A");
+  recordGateFailure(scope, "g3-key", "전략 B");
+  recordApproachChange(repository, { scope, invariantKey: "g3-key", by: "owner", reason: "새 전략",
+    newStrategy: "전략 C", ref: "RPL-534" }, gateOptions);
+  recordGateFailure(scope, "g3-key", "전략 D");
+  recordGateFailure(scope, "g3-key", "전략 E");
+  recordGateFailure(scope, "g3-rb", "출시 차단 기록", { releaseBlocker: true });
+  const decision = evaluateScopeFailures(repository, { scope }, gateOptions);
+  assert.equal(decision.status, "CHECKPOINT");
+  assert.equal(decision.code, "STRATEGY_REPEATED_CHECKPOINT");
+});
+
+check("[RPL-534 사례 6] 출시 차단이 없는 기존 판정은 바뀌지 않는다", () => {
+  const scope = "RPL-534-G4";
+  recordGateFailure(scope, "g4-key", "전략 A");
+  recordGateFailure(scope, "g4-key", "전략 B");
+  const stop = evaluateScopeFailures(repository, { scope }, gateOptions);
+  assert.equal(stop.status, "STOP");
+  assert.notEqual(stop.code, "RELEASE_BLOCKER");
+  const none = evaluateScopeFailures(repository, { scope: "RPL-534-G4-EMPTY" }, gateOptions);
+  assert.equal(none.status, "ALLOW");
+  assert.equal(none.code, "NO_ACTIVE_STOP");
 });
 
 try {

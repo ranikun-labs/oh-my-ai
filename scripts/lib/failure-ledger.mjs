@@ -398,18 +398,22 @@ export function checkReleaseBlocker(cwd, input = {}, options = {}) {
   const location = locate(cwd, options);
   return withPhysicalStateLock(location, () => {
     const events = loadState(location).events;
-    const blockers = events.filter(event => event.scope === scope && event.kind === "failure"
-      && event.release_blocker === true);
-    if (blockers.length === 0) {
-      return { status: "ALLOW", code: "NO_RELEASE_BLOCKER", scope, invariant_key: null, occurrences: 0,
-        evidence: [], approach_change: null };
-    }
-    const key = blockers[blockers.length - 1].invariant_key;
-    const failures = events.filter(event => event.scope === scope && event.kind === "failure"
-      && event.invariant_key === key);
-    return { status: "STOP", code: "RELEASE_BLOCKER", scope, invariant_key: key, occurrences: failures.length,
-      evidence: failures.map(evidenceOf), approach_change: null, retry_allowed: false };
+    return releaseBlockerOf(events, scope) ?? { status: "ALLOW", code: "NO_RELEASE_BLOCKER", scope,
+      invariant_key: null, occurrences: 0, evidence: [], approach_change: null };
   });
+}
+
+// RPL-534 사례 6: scope에 release_blocker 실패가 있으면 STOP/RELEASE_BLOCKER 판정을, 없으면 null을 돌려준다.
+// approach-change를 보지 않는다(표식은 approach-change로 풀리지 않는다). 읽기 전용 순수 함수.
+function releaseBlockerOf(events, scope) {
+  const blockers = events.filter(event => event.scope === scope && event.kind === "failure"
+    && event.release_blocker === true);
+  if (blockers.length === 0) return null;
+  const key = blockers[blockers.length - 1].invariant_key;
+  const failures = events.filter(event => event.scope === scope && event.kind === "failure"
+    && event.invariant_key === key);
+  return { status: "STOP", code: "RELEASE_BLOCKER", scope, invariant_key: key, occurrences: failures.length,
+    evidence: failures.map(evidenceOf), approach_change: null, retry_allowed: false };
 }
 
 /**
@@ -454,6 +458,11 @@ export function evaluateScopeFailures(cwd, input = {}, options = {}) {
         worst = decision;
       }
     }
+    if (worst?.status === "CHECKPOINT") return worst;
+    // RPL-534 사례 6: 출시 차단 표식은 key별 판정과 approach-change와 무관하게 scope 전체를 STOP으로 막는다.
+    // 그래서 STOP 판정 중 가장 먼저 본다. CHECKPOINT는 위에서 이미 우선 반환한다.
+    const releaseBlocker = releaseBlockerOf(events, scope);
+    if (releaseBlocker) return releaseBlocker;
     return worst ?? { status: "ALLOW", code: "NO_ACTIVE_STOP", scope, invariant_key: null, occurrences: 0,
       evidence: [], approach_change: null };
   });

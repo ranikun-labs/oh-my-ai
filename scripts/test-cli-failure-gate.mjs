@@ -10,7 +10,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { main } from "./cross-runtime-codex-run.mjs";
 import { runCodexRequest, ownerApprovalDigest } from "./lib/cross-runtime-codex-runner.mjs";
-import { recordApproachChange } from "./lib/failure-ledger.mjs";
+import { recordApproachChange, recordFailure } from "./lib/failure-ledger.mjs";
 import { resolveUserLocalStateLocation } from "./lib/user-local-state.mjs";
 import { CAPABILITIES_FILE } from "./lib/model-policy.mjs";
 
@@ -335,6 +335,21 @@ await test("RPL-542 CLI: --runtime-capabilities is refused as a usage error and 
   const r = await cli(f, f.request, undefined, ["--role", "writer", "--runtime-capabilities", "/tmp/unused.json"]);
   assert.equal(r.exitCode, 2, JSON.stringify(r.result));
   assert.equal(spawnCount(f), 0, "no file argument may replace the installed capabilities");
+});
+
+await test("RPL-534 사례 6 CLI: a release blocker blocks before any spawn, approach-change does not reopen it, and the text says so", async () => {
+  const f = fixture("ok", "RPL-GATE-26");
+  const ledgerOptions = { stateRootOverride: f.ledgerRoot };
+  recordFailure(f.repo.main, { scope: "RPL-GATE-26", source: "writer", invariantKey: "writer:release",
+    strategy: "출시 차단 기록", releaseBlocker: true }, ledgerOptions);
+  recordApproachChange(f.repo.main, { scope: "RPL-GATE-26", invariantKey: "writer:release", by: "test-owner",
+    reason: "test strategy change", newStrategy: "new approach", ref: "test-ref" }, ledgerOptions);
+  const r = await cli(f);
+  assert.equal(r.exitCode, 3, JSON.stringify(r.result));
+  assert.equal(r.result.code, "FAILURE_LEDGER_STOP", JSON.stringify(r.result));
+  assert.match(r.result.nextAction, /출시 차단/, "the release blocker text must replace the approach-change text");
+  assert.doesNotMatch(r.result.nextAction, /approach-change/, "approach-change must not be offered as the way out");
+  assert.equal(spawnCount(f), 0, "no spawn while a release blocker is recorded");
 });
 
 console.log(`cli failure gate tests passed: ${count}`);
