@@ -557,6 +557,52 @@ repo_skill_names() {
   node "$REPO/scripts/lib/skill-discovery.mjs" --list --format names --root "$REPO"
 }
 
+# RPL-259 안내 전용 헬퍼. 파일·폴더를 자동으로 지우거나 옮기지 않고, 사람이 실행할 명령만 출력한다.
+
+# 예전 설치 흔적(옛 디렉터리 링크)을 고치는 명령 안내. 인자: 루트 경로.
+legacy_link_fix_hint() {
+  root="$1"
+  say "      fix (직접 실행): rm \"$root\"   # 링크만 지운다. -r 옵션은 쓰지 않는다"
+  say "                      mkdir -p \"$root\""
+}
+
+# skill discovery 실패 원인과 조치를 출력한다. SKILL.md 없는 폴더(예: 데스크톱 동기화 폴더)는 저장소 밖으로 옮기라고 안내한다.
+discovery_failure_guidance() {
+  command -v node >/dev/null 2>&1 || return 0
+  discovery_errors="$(node "$REPO/scripts/lib/skill-discovery.mjs" --check --root "$REPO" 2>&1 >/dev/null || true)"
+  printf '%s\n' "$discovery_errors" | while IFS= read -r error_line; do
+    case "$error_line" in
+      "error: skills/"*"/: directory has no SKILL.md"*)
+        dir_name="${error_line#error: skills/}"
+        dir_name="${dir_name%%/: directory has no SKILL.md*}"
+        say "  원인: skills/$dir_name/ 에 SKILL.md가 없어 Skill 탐색이 여기서 멈춤 (예: 데스크톱 동기화 폴더)"
+        say "  조치: 저장소 밖으로 옮긴 뒤 설치를 다시 실행 (자동 이동·삭제 없음)"
+        say "      mkdir -p \"$HOME/oh-my-ai-moved\" && mv \"$REPO/skills/$dir_name\" \"$HOME/oh-my-ai-moved/$(basename "$dir_name")\""
+        ;;
+      "error: "*)
+        say "  원인: ${error_line#error: }"
+        ;;
+    esac
+  done
+  return 0
+}
+
+# CONFLICT 안내. 대상 위치에 실제 폴더·파일이 있을 때 구분한다.
+# 같은 이름의 하네스 Skill(SKILL.md의 name이 같음)이면 예전 복사본: 백업 후 제거를 권장한다.
+# 그 밖이면 외부 스킬: 그대로 둬도 된다. 링크(심링크)는 여기서 다루지 않는다.
+conflict_guidance() {
+  runtime_label="$1"
+  dest="$2"
+  skill_id="$3"
+  [ -e "$dest" ] && [ ! -L "$dest" ] || return 0
+  if [ -f "$dest/SKILL.md" ] && grep -Eq "^name:[[:space:]]*${skill_id}[[:space:]]*\$" "$dest/SKILL.md" 2>/dev/null; then
+    say "      구분: 하네스 Skill과 같은 이름의 예전 복사본으로 보임. 백업 후 제거를 권장 (자동 삭제 없음)"
+    say "      백업 (직접 실행): mkdir -p \"$HOME/oh-my-ai-backup\" && mv \"$dest\" \"$HOME/oh-my-ai-backup/$runtime_label-$skill_id\""
+  else
+    say "      구분: 외부 스킬로 보임 (하네스 Skill과 이름 또는 내용이 다름). 그대로 둬도 됨"
+  fi
+}
+
 # 한 Skill ID의 노출 링크 상태 (read-only). 출력: ready | absent | stale-source | dangling | conflict
 skill_link_state() {
   dest="$1"
@@ -588,6 +634,7 @@ doctor_skill_links() {
   if is_legacy_dir_link "$root"; then
     say "  legacy-dir-link: $root -> $(readlink "$root") (warning: grouped dirs core/ and library/ would be exposed as bogus skills)"
     say "      per-skill links are not checked under a directory link; remove that link yourself, then re-run install (doctor never changes it)"
+    legacy_link_fix_hint "$root"
     return 0
   fi
   if ! skill_names="$(repo_skill_names 2>/dev/null)"; then
@@ -697,7 +744,7 @@ doctor() {
 install_shared_core_skills() {
   command -v node >/dev/null 2>&1 || { say "warn: node is missing; Core skills were not linked into $CLAUDE_DIR/skills"; return 0; }
   core_names="$(node "$REPO/scripts/lib/skill-discovery.mjs" --list --tier core --format names --root "$REPO" 2>/dev/null)" \
-    || { say "warn: skill discovery failed; Core skills were not linked (run: node scripts/lib/skill-discovery.mjs --check)"; return 0; }
+    || { say "warn: skill discovery failed; Core skills were not linked (run: node scripts/lib/skill-discovery.mjs --check)"; discovery_failure_guidance; return 0; }
   root="$CLAUDE_DIR/skills"
   # 파이프라인은 subshell 이므로 CORE_FAIL 등 부모 상태를 바꾸지 않는다. FAIL 줄만 warn 으로 낮춘다.
   {
@@ -775,6 +822,7 @@ core_root_check() {
   # 루트가 막히면 그 런타임의 Core 링크는 전부 건너뛰므로, 실패 1건으로 집계해 exit 1 이 되게 한다.
   if is_legacy_dir_link "$root"; then
     say "FAIL: $label skills root is a legacy directory link ($root -> $(readlink "$root")); remove that link yourself, then re-run install"
+    legacy_link_fix_hint "$root"
     CORE_FAIL=$((CORE_FAIL + 1))
     return 1
   fi
@@ -843,6 +891,7 @@ core_link_one() {
     *)
       CORE_FAIL=$((CORE_FAIL + 1))
       say "FAIL: $runtime $skill_id $state at $dest (not overwritten; move or remove it yourself, then re-run install)"
+      conflict_guidance "$runtime" "$dest" "$skill_id"
       ;;
   esac
   return 0
@@ -856,6 +905,7 @@ install_core_skills() {
   fi
   if ! core_names="$(node "$REPO/scripts/lib/skill-discovery.mjs" --list --tier core --format names --root "$REPO" 2>/dev/null)"; then
     say "FAIL: skill discovery failed (run: node scripts/lib/skill-discovery.mjs --check)"
+    discovery_failure_guidance
     return 1
   fi
   ids="$(printf '%s\n%s\n' "$core_names" "$WITH_IDS" | sed '/^$/d' | sort -u)"
@@ -1171,6 +1221,7 @@ owner_root_check() {
   root="$2"
   if [ -L "$root" ]; then
     say "FAIL: $label skills root is a symlink ($root -> $(readlink "$root")); not linked (remove that link yourself, then re-run)"
+    legacy_link_fix_hint "$root"
     return 1
   fi
   if [ -e "$root" ] && [ ! -d "$root" ]; then
@@ -1350,6 +1401,7 @@ owner_link_one() {
       else
         OWNER_CONFLICT=$((OWNER_CONFLICT + 1))
         say "CONFLICT: $runtime $skill_id exists as a real $( [ -d "$dest" ] && echo directory || echo file ) at $dest; preserved (never replaced)"
+        conflict_guidance "$runtime" "$dest" "$skill_id"
       fi
       ;;
   esac
@@ -1362,6 +1414,7 @@ install_owner_skills() {
   say "Existing real directories/files are never overwritten. FORCE=1 (--force) replaces conflicting symlinks only."
   if ! skill_names="$(repo_skill_names 2>/dev/null)" || [ -z "$skill_names" ]; then
     say "FAIL: skill discovery failed or found no skills (run: node scripts/lib/skill-discovery.mjs --check)"
+    discovery_failure_guidance
     return 1
   fi
   claude_root="$CLAUDE_DIR/skills"

@@ -1579,7 +1579,69 @@ check_legacy_dir_link_warning() {
   [ "$(doctor_strict_status "$clone" "$home_dir")" = "$(doctor_strict_status "$clone" "$bare_home")" ] \
     || fail "legacy directory link changed strict doctor status; it must be a warning only"
 
+  # RPL-259: 안내만 하지 않고 사람이 실행할 조치 명령까지 출력해야 한다.
+  require_fixed "fix (직접 실행): rm \"$home_dir/.claude/skills\"" "$output"
+  require_fixed "mkdir -p \"$home_dir/.claude/skills\"" "$output"
+  require_fixed "mkdir -p \"$home_dir/.agents/skills\"" "$output"
+
   echo "passed: FX-INS-120 legacy-dir-link"
+}
+
+check_discovery_blocked_guidance() {
+  local fixture="$FIXTURE_ROOT/FX-INS-130-discovery-blocked-by-non-skill-dir"
+  local clone home_dir output status
+
+  check_fixture_metadata "$fixture"
+  clone="$(clone_fixture_repo discovery-blocked-guidance)"
+  mkdir -p "$clone/skills/synced"
+  printf '%s\n' 'desktop sync placeholder' >"$clone/skills/synced/note.txt"
+  home_dir="$TEMP_ROOT/discovery-blocked-guidance/home"
+  mkdir -p "$home_dir"
+
+  set +e
+  output="$(run_setup "$clone" "$home_dir" --install-core 2>&1)"
+  status=$?
+  set -e
+  [ "$status" -eq 1 ] || fail "discovery-blocked install exit code was $status, expected 1"
+  require_fixed "FAIL: skill discovery failed" "$output"
+  require_fixed "원인: skills/synced/ 에 SKILL.md가 없어 Skill 탐색이 여기서 멈춤" "$output"
+  require_fixed "mv \"$clone/skills/synced\" \"$home_dir/oh-my-ai-moved/synced\"" "$output"
+  # 안내만 한다: 원본 폴더는 그대로 있어야 하고 이동 대상 폴더는 만들어지지 않아야 한다.
+  [ -f "$clone/skills/synced/note.txt" ] || fail "installer moved or removed the non-skill directory"
+  [ ! -e "$home_dir/oh-my-ai-moved" ] || fail "installer created the move target"
+
+  echo "passed: FX-INS-130 discovery-blocked guidance"
+}
+
+check_conflict_guidance() {
+  local fixture="$FIXTURE_ROOT/FX-INS-140-conflict-guidance"
+  local clone home_dir output status
+
+  check_fixture_metadata "$fixture"
+  clone="$(clone_fixture_repo conflict-guidance)"
+  home_dir="$TEMP_ROOT/conflict-guidance/home"
+  # 같은 이름의 하네스 Skill 예전 복사본(SKILL.md name 일치)
+  mkdir -p "$home_dir/.claude/skills/work-start"
+  printf '%s\n' '---' 'name: work-start' '---' 'old copy' >"$home_dir/.claude/skills/work-start/SKILL.md"
+  # 외부 폴더(이름만 하네스 ID와 같고 SKILL.md 없음)
+  mkdir -p "$home_dir/.claude/skills/senior"
+  printf '%s\n' 'external notes' >"$home_dir/.claude/skills/senior/notes.txt"
+
+  set +e
+  output="$(run_setup "$clone" "$home_dir" --install-owner-skills 2>&1)"
+  status=$?
+  set -e
+  [ "$status" -eq 1 ] || fail "conflict install exit code was $status, expected 1"
+  require_fixed "CONFLICT: Claude work-start exists as a real directory" "$output"
+  require_fixed "구분: 하네스 Skill과 같은 이름의 예전 복사본으로 보임" "$output"
+  require_fixed "mv \"$home_dir/.claude/skills/work-start\" \"$home_dir/oh-my-ai-backup/Claude-work-start\"" "$output"
+  require_fixed "CONFLICT: Claude senior exists as a real directory" "$output"
+  require_fixed "구분: 외부 스킬로 보임" "$output"
+  # 둘 다 그대로 보존되어야 한다.
+  require_fixed "old copy" "$(cat "$home_dir/.claude/skills/work-start/SKILL.md")"
+  require_fixed "external notes" "$(cat "$home_dir/.claude/skills/senior/notes.txt")"
+
+  echo "passed: FX-INS-140 conflict guidance"
 }
 
 if [ "${1:-}" = "--dev-main-flow-only" ]; then
@@ -1712,6 +1774,8 @@ check_doctor_flags_missing_core_skill() {
 
 run_isolated_check check_skill_doctor_per_skill
 run_isolated_check check_legacy_dir_link_warning
+run_isolated_check check_discovery_blocked_guidance
+run_isolated_check check_conflict_guidance
 run_isolated_check check_default_core_install_includes_work_assignment
 run_isolated_check check_default_shared_install_links_work_assignment
 run_isolated_check check_shared_install_exposes_core_skills_to_claude

@@ -1,0 +1,3 @@
+id: FX-INS-130
+name: discovery blocked by non-skill directory
+purpose: A skills/ folder without SKILL.md (for example a desktop sync folder) stops discovery; the installer names the folder and prints a move command without moving it.
