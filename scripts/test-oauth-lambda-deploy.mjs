@@ -435,3 +435,40 @@ test("OAuth 핸들러 진입점: handler export가 있고, 서비스 연결 전�
   assert.match(r.body, /OAuthUnavailable/);
   assert.equal(r.url, undefined);
 });
+
+// 가짜 node. 점검 프로세스(…smoke.mjs 호출)일 때만 자기 환경을 기록하고, 필요하면 패키지에서 request-guard를 빼서
+// "빠진 파일이 있는 패키지"를 흉내 낸 뒤 진짜 node로 넘긴다. 경로는 생성 시 박아 넣는다(env -i에서도 동작하도록).
+function fakeNode(ctx, { dropRequestGuard = false } = {}) {
+  const envFile = path.join(ctx.state, "smoke-env.txt");
+  const lines = [
+    "#!/usr/bin/env bash",
+    'case "$1" in',
+    "  *smoke.mjs)",
+    `    env > ${JSON.stringify(envFile)}`,
+  ];
+  if (dropRequestGuard) lines.push("    rm -f server/src/request-guard.mjs");
+  lines.push("    ;;", "esac", `exec ${JSON.stringify(process.execPath)} "$@"`, "");
+  fs.writeFileSync(path.join(ctx.bin, "node"), lines.join("\n"), { mode: 0o755 });
+  return envFile;
+}
+
+test("배포 전 점검은 격리 환경에서 돈다: 부모 환경의 OAUTH_*·AWS_* 값이 점검 프로세스에 넘어가지 않고 점검은 503으로 통과한다", () => {
+  const ctx = setup();
+  const envFile = fakeNode(ctx);
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], {
+    extraEnv: { AWS_ACCESS_KEY_ID: "test-fake-access-key", AWS_PROFILE: "test-fake-profile" },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /실행 점검 통과 \(기본 응답 503\)/);
+  const leaked = fs.readFileSync(envFile, "utf8").split("\n").filter((l) => /^(OAUTH_|AWS_)/.test(l));
+  assert.deepEqual(leaked, [], "점검 프로세스에 OAUTH_·AWS_ 환경변수가 넘어갔다(값은 출력하지 않음)");
+});
+
+test("패키지에 request-guard가 빠진 채 점검하면 배포를 막고, 쓰기 호출(함수·코드·로그)은 한 번도 나가지 않는다", () => {
+  const ctx = setup();
+  fakeNode(ctx, { dropRequestGuard: true });
+  const r = run(ctx, ["deploy", "--account", ACCOUNT]);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /OAuth 핸들러 실행 점검 실패/);
+  assert.doesNotMatch(r.calls, writeCalls);
+});

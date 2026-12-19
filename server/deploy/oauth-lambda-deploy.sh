@@ -285,7 +285,7 @@ smoke_check_oauth() {
   local stage="$TMP_DIR/stage" smoke_file="$TMP_DIR/smoke.mjs"
   # 1) 패키지 안의 server/oauth/*.mjs 전부를 동적으로 읽는다. 모듈 해석 실패(누락된 상대 import, 빠진 의존성)를
   #    배포 전에 잡는다. 과거 RPL-447: request-guard.mjs가 패키지에 없어 핸들러 조립이 실패했는데 503 점검이 이를 통과시켰다.
-  # 2) 그다음 핸들러가 env 없이 503 OAuthUnavailable을 돌려주는지 본다.
+  # 2) 그다음 핸들러가 env 없이 503 OAuthUnavailable을 돌려주는지 본다(아래 env -i로 강제).
   cat > "$smoke_file" <<'SMOKE_JS'
 import fs from "node:fs";
 import path from "node:path";
@@ -306,7 +306,9 @@ if (r.statusCode !== 503 || !String(r.body).includes("OAuthUnavailable")) {
   process.exit(1);
 }
 SMOKE_JS
-  if ! ( cd "$stage" && SMOKE_OAUTH_URL="file://$stage/server/oauth/lambda-handler.mjs" node "$smoke_file" >&2 ); then
+  # 점검은 격리 환경(env -i)에서 돈다. 배포 쉘의 OAUTH_*·AWS_* 값이 넘어가면 조립이 실제 SSM·DynamoDB를 읽고
+  # /authorize가 503이 아닌 값(예: 400)을 돌려줄 수 있다. 그래서 PATH·HOME과 점검 URL만 넘기고, 자격증명 경로(HOME 아래 ~/.aws)도 빈 임시 디렉터리로 바꾼다.
+  if ! ( cd "$stage" && env -i PATH="$PATH" HOME="$TMP_DIR" SMOKE_OAUTH_URL="file://$stage/server/oauth/lambda-handler.mjs" node "$smoke_file" >&2 ); then
     die "OAuth 핸들러 실행 점검 실패. 배포를 중단했습니다."
   fi
   log "OAuth 핸들러 실행 점검 통과 (기본 응답 503)"
