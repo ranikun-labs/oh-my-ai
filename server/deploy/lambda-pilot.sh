@@ -24,7 +24,7 @@ SERVER_DIR="$REPO_DIR/server"
 
 TAG_PROJECT="remote-harness-pilot"
 TAG_MANAGED="script"
-# OAuth 모드에서만 인정하는 인프라(Terraform) 소유 로그 그룹 태그 (RPL-446). oauth-lambda-deploy.sh의 소유 기준과 같다.
+# OAuth 모드에서만 인정하는 인프라(Terraform) 소유 로그 그룹 태그 (RPL-446). OAuth 배포 스크립트의 소유 기준과 같다.
 OAUTH_TF_TAG_KEY="RanikunRuntime"
 OAUTH_TF_TAG_VALUE="password-dev"
 RESERVED_CONCURRENCY=2     # 동시 실행 상한. 비용 상한이 아니다 (README 참고).
@@ -680,6 +680,8 @@ verify_deploy_sha() {
 # 허용 호스트 입력 검사 (RPL-446). 값은 출력하지 않는다. 호스트 문자(영숫자·점·하이픈)와 쉼표만 통과한다.
 validate_allowed_hosts_input() {
   [ -n "$ALLOWED_HOSTS_IN" ] || return 0
+  # 호스트명은 대소문자를 구분하지 않는다. 소문자로 맞춰야 mask_host가 같은 값을 가린다.
+  ALLOWED_HOSTS_IN="$(printf '%s' "$ALLOWED_HOSTS_IN" | tr '[:upper:]' '[:lower:]')"
   [[ "$ALLOWED_HOSTS_IN" =~ ^[A-Za-z0-9.-]+(,[A-Za-z0-9.-]+)*$ ]] \
     || die "허용 호스트 형식이 올바르지 않습니다 (호스트명을 쉼표로 구분). 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
   mask_host "$ALLOWED_HOSTS_IN"
@@ -694,8 +696,20 @@ validate_url_mode() {
 
 # URL 생략 모드에서 Function URL이 남아 있으면 중단한다. 공개 URL을 그대로 두지 않는다. 읽기만 한다.
 preflight_url_mode() {
-  if [ "$NO_FUNCTION_URL" -eq 1 ] && url_exists; then
+  [ "$NO_FUNCTION_URL" -eq 1 ] || return 0
+  if url_exists; then
     die "--no-function-url인데 Function URL이 이미 있습니다. 공개 URL을 남기지 않으려면 먼저 delete-url로 지우세요. 아무것도 바꾸지 않았습니다."
+  fi
+  # 이전 배포가 남긴 공개 호출 권한(이 스크립트의 두 Sid)이 있으면 그대로 두지 않는다 (RPL-446).
+  local pol rc=0
+  pol="$(aws_probe aws_cli lambda get-policy --function-name "$NAME" --query Policy --output text)" || rc=$?
+  case "$rc" in
+    0) ;;
+    3) return 0 ;;
+    *) exit "$rc" ;;
+  esac
+  if printf '%s' "$pol" | grep -Eq "\"Sid\":\"($PERMISSION_SID|$PERMISSION_SID_INVOKE)\""; then
+    die "--no-function-url인데 이 스크립트가 남긴 공개 호출 권한이 있습니다. 공개 권한을 남기지 않으려면 먼저 delete-url로 지우세요. 아무것도 바꾸지 않았습니다."
   fi
 }
 
