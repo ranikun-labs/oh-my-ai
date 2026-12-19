@@ -12,6 +12,9 @@ import {
   findTranscript,
   judgeCase,
   makeIsolatedConfig,
+  extractResponseText,
+  trustPathsFor,
+  TRUST_WARNING_RE,
 } from "./run-strategy-routing-eval.mjs";
 
 let failures = 0;
@@ -123,6 +126,45 @@ check("makeIsolatedConfig writes only a trust entry for the repo root", () => {
   } finally {
     fs.rmSync(cfg, { recursive: true, force: true });
   }
+});
+
+check("makeIsolatedConfig gives every attempt its own dir and each dir can be removed alone (RPL-560)", () => {
+  const a = makeIsolatedConfig(["/tmp/example-repo-root", "/tmp/example-main-root"]);
+  const b = makeIsolatedConfig(["/tmp/example-repo-root", "/tmp/example-main-root"]);
+  try {
+    assert.notEqual(a, b);
+    const data = JSON.parse(fs.readFileSync(path.join(a, ".claude.json"), "utf8"));
+    assert.equal(data.projects["/tmp/example-main-root"].hasTrustDialogAccepted, true);
+    fs.rmSync(a, { recursive: true, force: true });
+    assert.equal(fs.existsSync(a), false);
+    assert.equal(fs.existsSync(b), true);
+  } finally {
+    fs.rmSync(a, { recursive: true, force: true });
+    fs.rmSync(b, { recursive: true, force: true });
+  }
+});
+
+check("trustPathsFor includes the main checkout path when run from a worktree (RPL-560)", () => {
+  const here = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const paths = trustPathsFor(here);
+  assert.equal(paths[0], fs.realpathSync(here));
+  assert.ok(paths.length >= 1);
+});
+
+check("extractResponseText returns assistant text blocks in order and ignores tool_use", () => {
+  const text = [
+    initLine("sid-2"),
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Skill", input: { skill: "strategy" } }] } }),
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "직접 답변입니다." }] } }),
+  ].join("\n");
+  assert.equal(extractResponseText(text), "직접 답변입니다.");
+  assert.equal(extractResponseText(JSON.stringify({ type: "result", result: "최종" })), "최종");
+  assert.equal(extractResponseText("broken"), "");
+});
+
+check("trust warning regex matches the CLI notice and not unrelated text", () => {
+  assert.equal(TRUST_WARNING_RE.test("Ignoring 20 permissions.allow entries: this workspace has not been trusted."), true);
+  assert.equal(TRUST_WARNING_RE.test("exit 0"), false);
 });
 
 if (failures > 0) {

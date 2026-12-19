@@ -1,0 +1,41 @@
+{
+  "run_utc": "2026-12-19T15:51:57.032Z",
+  "model": "claude-haiku-5-5",
+  "cli_version": "2.1.353 (Claude Code)",
+  "criteria_version": "v2",
+  "criteria_note": "v1(이전 결과 파일에는 필드 없음): 모든 케이스 첫 Skill tool_use 만 집계. v2: 명시 슬래시 케이스는 tool_use 또는 transcript command-name 주입 중 하나면 호출. 자연어 케이스는 v1 과 같음.",
+  "cases_file": "skills/strategy/evals/holdout-cases.json",
+  "isolated_config": true,
+  "isolated_config_scope": "per_attempt",
+  "trust_paths": [
+    "/tmp/claude-0/-home-user/4aae0444-6b66-5ec9-883b-62190dcaf0b8/scratchpad/wt-560-eval",
+    "/home/user/oh-my-ai"
+  ],
+  "command": "claude -p \"<prompt>\" --model claude-haiku-5-5 --output-format stream-json --verbose --max-turns 2 --allowedTools Skill",
+  "timeout_seconds": 120,
+  "attempts_per_case": 1,
+  "results": [
+    {
+      "id": "H05",
+      "prompt": "팀을 기능 단위로 나눌지 고객군 단위로 나눌지 장단점을 보고 우리가 가져갈 쪽을 추천해줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "strategy_brief_with_recommendation",
+      "observed_skill": "none",
+      "observed_via": "none",
+      "skill_calls": [],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": false,
+      "started_at": "2026-12-19T15:51:36.423Z",
+      "exit_code": 0,
+      "reason": null,
+      "expected_label": "strategy",
+      "response_excerpt": "**결론: 특별한 사정이 없다면 기능(제품 영역) 단위로 나누고, 고객군은 PM·GTM·CS 쪽에서 맡기는 것을 추천합니다.** 고객군별 요구가 코드와 로드맵을 갈라놓을 만큼 다르다면 고객군 단위로 바꾸는 편이 낫습니다. 제가 팀 규모, 제품 형태, 고객군 수를 모르는 상태라 아래는 일반론이고, 마지막에 몇 가지를 여쭤보겠습니다.\n\n## 장단점 비교\n\n| 기준 | 기능 단위 팀 | 고객군 단위 팀 |\n|---|---|---|\n| 코드 소유권 | 명확함. 한 모듈을 한 팀이 책임짐 | 같은 모듈을 여러 팀이 건드려 충돌이 잦음 |\n|",
+      "trust_warning": false
+    }
+  ]
+}

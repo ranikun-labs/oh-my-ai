@@ -1,0 +1,41 @@
+{
+  "run_utc": "2026-12-19T15:51:36.369Z",
+  "model": "claude-haiku-5-5",
+  "cli_version": "2.1.353 (Claude Code)",
+  "criteria_version": "v2",
+  "criteria_note": "v1(이전 결과 파일에는 필드 없음): 모든 케이스 첫 Skill tool_use 만 집계. v2: 명시 슬래시 케이스는 tool_use 또는 transcript command-name 주입 중 하나면 호출. 자연어 케이스는 v1 과 같음.",
+  "cases_file": "skills/strategy/evals/holdout-cases.json",
+  "isolated_config": true,
+  "isolated_config_scope": "per_attempt",
+  "trust_paths": [
+    "/tmp/claude-0/-home-user/4aae0444-6b66-5ec9-883b-62190dcaf0b8/scratchpad/wt-560-eval",
+    "/home/user/oh-my-ai"
+  ],
+  "command": "claude -p \"<prompt>\" --model claude-haiku-5-5 --output-format stream-json --verbose --max-turns 2 --allowedTools Skill",
+  "timeout_seconds": 120,
+  "attempts_per_case": 1,
+  "results": [
+    {
+      "id": "H05",
+      "prompt": "팀을 기능 단위로 나눌지 고객군 단위로 나눌지 장단점을 보고 우리가 가져갈 쪽을 추천해줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "strategy_brief_with_recommendation",
+      "observed_skill": "none",
+      "observed_via": "none",
+      "skill_calls": [],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": false,
+      "started_at": "2026-12-19T15:51:20.435Z",
+      "exit_code": 0,
+      "reason": null,
+      "expected_label": "strategy",
+      "response_excerpt": "## 추천: 기능(도메인) 단위 팀을 기본으로 가져가고, 고객군은 우선순위와 오너십 단위로만 반영\n\n**전제:** 회사 규모, 제품 형태, 고객군별 차이를 알 수 없어서 일반적인 B2B/B2C SaaS 상황을 가정했습니다. 아래 조건에 해당하면 결론이 달라집니다.\n\n### 장단점 비교\n\n| | 기능 단위 팀 | 고객군 단위 팀 |\n|---|---|---|\n| **장점** | 기술 깊이가 쌓임. 공통 컴포넌트·데이터 모델을 한 팀이 책임져서 중복이 적음. 팀 간 의존성이 줄어듦. 기능 단위 KPI를 세우기 쉬움. | 고객 이해도가 높",
+      "trust_warning": false
+    }
+  ]
+}
