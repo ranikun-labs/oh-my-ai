@@ -145,13 +145,48 @@ export function judgeCase({ prompt, candidates, skillCalls, commandNames = [], t
   };
 }
 
-// 임시 CLAUDE_CONFIG_DIR: 저장소 루트 신뢰 항목만 둔다. 사용자 설정·자격증명은 복사하지 않는다.
-export function makeIsolatedConfig(rootDir) {
+// 신뢰 경로 목록: 실행 cwd(worktree 경로)와, worktree 라면 git 공통 디렉터리의 본체 저장소 경로.
+// 실측(RPL-560): worktree 에서 실행하면 CLI 는 본체 저장소 경로(/home/user/oh-my-ai)를 신뢰 키로 확인했다.
+export function trustPathsFor(rootDir) {
+  const real = fs.realpathSync(rootDir);
+  const paths = new Set([real]);
+  const r = spawnSync("git", ["-C", real, "rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8" });
+  const common = (r.stdout || "").trim();
+  if (r.status === 0 && common && path.basename(common) === ".git") paths.add(path.dirname(common));
+  return [...paths];
+}
+
+// 임시 CLAUDE_CONFIG_DIR: 호출마다 새 디렉터리를 만들고 신뢰 항목만 둔다. 사용자 설정·자격증명은 복사하지 않는다.
+// 호출자가 끝나면 fs.rmSync 로 지운다(main 의 finally 에서 케이스 단위로 처리).
+export function makeIsolatedConfig(rootDirs) {
+  const roots = Array.isArray(rootDirs) ? rootDirs : [rootDirs];
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpl560-claude-cfg-"));
-  const data = { projects: { [rootDir]: { hasTrustDialogAccepted: true } } };
-  fs.writeFileSync(path.join(dir, ".claude.json"), JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+  const projects = {};
+  for (const p of roots) projects[p] = { hasTrustDialogAccepted: true };
+  fs.writeFileSync(path.join(dir, ".claude.json"), JSON.stringify({ projects }, null, 2) + "\n", { mode: 0o600 });
   return dir;
 }
+
+// 모델 최종 응답 텍스트(assistant text 블록을 순서대로 이어 붙임). 없으면 result 메시지의 result 필드.
+export function extractResponseText(text) {
+  const parts = [];
+  let resultText = null;
+  for (const line of String(text).split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let msg;
+    try { msg = JSON.parse(line); } catch { continue; }
+    if (msg?.type === "result" && typeof msg.result === "string") resultText = msg.result;
+    const content = msg?.message?.content;
+    if (msg?.type !== "assistant" || !Array.isArray(content)) continue;
+    for (const block of content) {
+      if (block?.type === "text" && typeof block.text === "string") parts.push(block.text);
+    }
+  }
+  return (parts.join("\n") || resultText || "").trim();
+}
+
+export const RESPONSE_EXCERPT_CHARS = 300;
+export const TRUST_WARNING_RE = /has not been trusted/;
 
 function runOne(prompt, { configDir }) {
   return new Promise(resolve => {
@@ -179,7 +214,7 @@ function runOne(prompt, { configDir }) {
       clearTimeout(timer);
       const reason = code === null ? `timeout ${TIMEOUT_MS / 1000}s`
         : stderr.trim() ? `exit ${code}: ${stderr.trim().slice(0, 300)}` : `exit ${code}`;
-      resolve({ status: "RAN", stdout, exitCode: code, reason });
+      resolve({ status: "RAN", stdout, stderr, exitCode: code, reason });
     });
   });
 }
@@ -203,16 +238,20 @@ async function main(argv) {
   const cliVersion = spawnSync("claude", ["--version"], { encoding: "utf8" });
   const claudeVersion = (cliVersion.stdout || "").trim() || "UNKNOWN";
 
-  const configDir = useUserConfig ? undefined : makeIsolatedConfig(fs.realpathSync(root));
+  const trustPaths = trustPathsFor(root);
   const userConfigDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
   const results = [];
-  try {
-    for (const c of selected) {
-      const startedAt = new Date().toISOString();
-      const r = await runOne(c.prompt, { configDir });
-      const parsed = parseStream(r.stdout || "");
-      let commandNames = [];
-      let transcriptState = "not_read";
+  for (const c of selected) {
+    // 시도(케이스)마다 새 임시 설정 디렉터리를 만들고, 이 케이스가 끝나면 바로 지운다.
+    const configDir = useUserConfig ? undefined : makeIsolatedConfig(trustPaths);
+    const startedAt = new Date().toISOString();
+    let r;
+    let parsed;
+    let commandNames = [];
+    let transcriptState = "not_read";
+    try {
+      r = await runOne(c.prompt, { configDir });
+      parsed = parseStream(r.stdout || "");
       if (isExplicitSlash(c.prompt)) {
         const tPath = findTranscript(configDir || userConfigDir, parsed.sessionId);
         if (tPath) {
@@ -222,38 +261,40 @@ async function main(argv) {
           transcriptState = "missing";
         }
       }
-      const judged = r.status !== "RAN"
-        ? { status: "NOT_RUN", observed_skill: null, observed_via: null, match: null, criteria: null }
-        : judgeCase({
-          prompt: c.prompt,
-          candidates: c.candidates,
-          skillCalls: parsed.skillCalls,
-          commandNames,
-          transcriptFound: transcriptState === "found",
-        });
-      const expected = c.candidates.length === 0 ? "none" : c.candidates.join("|");
-      results.push({
-        id: c.id,
-        prompt: c.prompt,
-        expected_candidates: c.candidates,
-        expected_action: c.expected_action,
-        observed_skill: judged.observed_skill,
-        observed_via: judged.observed_via,
-        skill_calls: parsed.skillCalls,
-        command_names: commandNames,
-        transcript: transcriptState,
-        criteria: judged.criteria,
-        status: judged.status,
-        match: judged.match,
-        started_at: startedAt,
-        exit_code: r.exitCode ?? null,
-        reason: r.exitCode === 0 ? null : r.reason ?? null,
-        expected_label: expected,
-      });
-      process.stderr.write(`${c.id} observed=${judged.observed_skill ?? "null"} via=${judged.observed_via ?? "null"} expected=${expected} match=${judged.match} status=${judged.status}\n`);
+    } finally {
+      if (configDir) fs.rmSync(configDir, { recursive: true, force: true });
     }
-  } finally {
-    if (configDir) fs.rmSync(configDir, { recursive: true, force: true });
+    const judged = r.status !== "RAN"
+      ? { status: "NOT_RUN", observed_skill: null, observed_via: null, match: null, criteria: null }
+      : judgeCase({
+        prompt: c.prompt,
+        candidates: c.candidates,
+        skillCalls: parsed.skillCalls,
+        commandNames,
+        transcriptFound: transcriptState === "found",
+      });
+    const expected = c.candidates.length === 0 ? "none" : c.candidates.join("|");
+    results.push({
+      id: c.id,
+      prompt: c.prompt,
+      expected_candidates: c.candidates,
+      expected_action: c.expected_action,
+      observed_skill: judged.observed_skill,
+      observed_via: judged.observed_via,
+      skill_calls: parsed.skillCalls,
+      command_names: commandNames,
+      transcript: transcriptState,
+      criteria: judged.criteria,
+      status: judged.status,
+      match: judged.match,
+      started_at: startedAt,
+      exit_code: r.exitCode ?? null,
+      reason: r.exitCode === 0 ? null : r.reason ?? null,
+      expected_label: expected,
+      response_excerpt: extractResponseText(r.stdout || "").slice(0, RESPONSE_EXCERPT_CHARS),
+      trust_warning: TRUST_WARNING_RE.test(r.stderr || ""),
+    });
+    process.stderr.write(`${c.id} observed=${judged.observed_skill ?? "null"} via=${judged.observed_via ?? "null"} expected=${expected} match=${judged.match} status=${judged.status} trust_warning=${TRUST_WARNING_RE.test(r.stderr || "")}\n`);
   }
 
   const doc = {
@@ -264,6 +305,8 @@ async function main(argv) {
     criteria_note: "v1(이전 결과 파일에는 필드 없음): 모든 케이스 첫 Skill tool_use 만 집계. v2: 명시 슬래시 케이스는 tool_use 또는 transcript command-name 주입 중 하나면 호출. 자연어 케이스는 v1 과 같음.",
     cases_file: path.relative(root, casesPath),
     isolated_config: !useUserConfig,
+    isolated_config_scope: useUserConfig ? "user" : "per_attempt",
+    trust_paths: useUserConfig ? null : trustPaths,
     command: `claude -p "<prompt>" --model ${MODEL} --output-format stream-json --verbose --max-turns 2 --allowedTools Skill`,
     timeout_seconds: TIMEOUT_MS / 1000,
     attempts_per_case: 1,

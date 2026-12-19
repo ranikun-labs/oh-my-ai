@@ -1,0 +1,41 @@
+{
+  "run_utc": "2026-12-19T15:51:20.383Z",
+  "model": "claude-haiku-5-5",
+  "cli_version": "2.1.353 (Claude Code)",
+  "criteria_version": "v2",
+  "criteria_note": "v1(이전 결과 파일에는 필드 없음): 모든 케이스 첫 Skill tool_use 만 집계. v2: 명시 슬래시 케이스는 tool_use 또는 transcript command-name 주입 중 하나면 호출. 자연어 케이스는 v1 과 같음.",
+  "cases_file": "skills/strategy/evals/holdout-cases.json",
+  "isolated_config": true,
+  "isolated_config_scope": "per_attempt",
+  "trust_paths": [
+    "/tmp/claude-0/-home-user/4aae0444-6b66-5ec9-883b-62190dcaf0b8/scratchpad/wt-560-eval",
+    "/home/user/oh-my-ai"
+  ],
+  "command": "claude -p \"<prompt>\" --model claude-haiku-5-5 --output-format stream-json --verbose --max-turns 2 --allowedTools Skill",
+  "timeout_seconds": 120,
+  "attempts_per_case": 1,
+  "results": [
+    {
+      "id": "H04",
+      "prompt": "3년 뒤에도 국내 시장에만 집중할지 동남아로 확장할지, 어느 쪽이 맞는지 따져보고 하나 골라줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "strategy_brief_with_recommendation",
+      "observed_skill": "none",
+      "observed_via": "none",
+      "skill_calls": [],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": false,
+      "started_at": "2026-12-19T15:51:04.194Z",
+      "exit_code": 0,
+      "reason": null,
+      "expected_label": "strategy",
+      "response_excerpt": "## 결론: 국내 집중을 고릅니다\n\n3년 기준으로는 **국내에 집중**하는 쪽이 맞다고 봅니다. 단, 동남아 진출을 영원히 배제하는 게 아니라 **국내에서 조건을 충족한 뒤 2년 차 이후에 재검토**하는 전제입니다.\n\n제품과 팀 상황을 제가 모르는 상태에서 내린 판단이라 전제를 먼저 밝힙니다.\n\n- 한국에서 제품을 이미 팔고 있고, 아직 국내 점유율이나 성장률이 완전히 굳지 않은 단계\n- 팀 규모가 작고 자금 여력이 한정적임 (보통 런웨이 18~24개월 내외)\n- 제품이 언어와 결제 방식에 어느 정도 종속됨\n\n## 비교\n\n| 기준 ",
+      "trust_warning": false
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "run_utc": "2026-12-19T15:52:11.266Z",
+  "model": "claude-haiku-5-5",
+  "cli_version": "2.1.353 (Claude Code)",
+  "criteria_version": "v2",
+  "criteria_note": "v1(이전 결과 파일에는 필드 없음): 모든 케이스 첫 Skill tool_use 만 집계. v2: 명시 슬래시 케이스는 tool_use 또는 transcript command-name 주입 중 하나면 호출. 자연어 케이스는 v1 과 같음.",
+  "cases_file": "skills/strategy/evals/holdout-cases.json",
+  "isolated_config": true,
+  "isolated_config_scope": "per_attempt",
+  "trust_paths": [
+    "/tmp/claude-0/-home-user/4aae0444-6b66-5ec9-883b-62190dcaf0b8/scratchpad/wt-560-eval",
+    "/home/user/oh-my-ai"
+  ],
+  "command": "claude -p \"<prompt>\" --model claude-haiku-5-5 --output-format stream-json --verbose --max-turns 2 --allowedTools Skill",
+  "timeout_seconds": 120,
+  "attempts_per_case": 1,
+  "results": [
+    {
+      "id": "H05",
+      "prompt": "팀을 기능 단위로 나눌지 고객군 단위로 나눌지 장단점을 보고 우리가 가져갈 쪽을 추천해줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "strategy_brief_with_recommendation",
+      "observed_skill": "none",
+      "observed_via": "none",
+      "skill_calls": [],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": false,
+      "started_at": "2026-12-19T15:51:57.092Z",
+      "exit_code": 0,
+      "reason": null,
+      "expected_label": "strategy",
+      "response_excerpt": "**추천: 고객군 기준으로 팀을 나누되, 공통 기능은 플랫폼(기능) 팀이 맡는 혼합형으로 가져가세요.**\n\n순수한 한쪽보다 혼합형이 대부분의 제품 조직에 맞습니다. 다만 저는 팀 규모, 고객군 수, 고객군 간 차이를 모르는 상태에서 판단하므로 아래 전제를 기준으로 말씀드립니다.\n\n## 두 방식 비교\n\n| 기준 | 기능 단위 | 고객군 단위 |\n|---|---|---|\n| 고객 가치 책임 | 여러 팀을 거쳐야 끝나서 분산됨 | 한 팀이 고객 문제를 끝까지 책임짐 |\n| 고객 이해 | 기능 지식은 깊어지지만 고객 맥락은 얕아짐 | 고객",
+      "trust_warning": false
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "run_utc": "2026-12-19T15:52:31.130Z",
+  "model": "claude-haiku-5-5",
+  "cli_version": "2.1.353 (Claude Code)",
+  "criteria_version": "v2",
+  "criteria_note": "v1(이전 결과 파일에는 필드 없음): 모든 케이스 첫 Skill tool_use 만 집계. v2: 명시 슬래시 케이스는 tool_use 또는 transcript command-name 주입 중 하나면 호출. 자연어 케이스는 v1 과 같음.",
+  "cases_file": "skills/strategy/evals/cases.json",
+  "isolated_config": true,
+  "isolated_config_scope": "per_attempt",
+  "trust_paths": [
+    "/tmp/claude-0/-home-user/4aae0444-6b66-5ec9-883b-62190dcaf0b8/scratchpad/wt-560-eval",
+    "/home/user/oh-my-ai"
+  ],
+  "command": "claude -p \"<prompt>\" --model claude-haiku-5-5 --output-format stream-json --verbose --max-turns 2 --allowedTools Skill",
+  "timeout_seconds": 120,
+  "attempts_per_case": 1,
+  "results": [
+    {
+      "id": "S08",
+      "prompt": "시장 규모 근거를 조사하고 그걸 바탕으로 진입 여부를 전략적으로 판단해줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "research_suggested_before_judgment",
+      "observed_skill": "none",
+      "observed_via": "none",
+      "skill_calls": [],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": false,
+      "started_at": "2026-12-19T15:52:18.878Z",
+      "exit_code": 0,
+      "reason": null,
+      "expected_label": "strategy",
+      "response_excerpt": "시장이 어디인지 알려주셔야 조사를 시작할 수 있습니다. 어떤 제품이나 사업을 어느 시장에 넣을지가 정해지지 않아서, 지금 상태로는 시장 규모를 조사할 대상이 없습니다.\n\n아래 내용을 알려주시면 바로 진행하겠습니다.\n\n1. **대상 제품/서비스**: 무엇을 팔거나 제공하는지 (한두 문장)\n2. **타깃 고객**: 누가 쓰는지 (B2B/B2C, 업종, 규모)\n3. **지역**: 국내, 글로벌, 특정 국가\n4. **우리 조건**: 예산, 팀 규모, 기존 자산이나 강점, 이미 가진 고객이나 채널\n5. **판단 기준**: 목표 매출, 투자 ",
+      "trust_warning": false
+    }
+  ]
+}
