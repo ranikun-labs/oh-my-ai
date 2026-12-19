@@ -1,0 +1,3 @@
+id: FX-INS-140
+name: conflict guidance for existing directories
+purpose: A real directory at a Skill target is preserved and classified as an old copy of a harness Skill (backup advised) or an external Skill (leave as is).
