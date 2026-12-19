@@ -54,5 +54,19 @@
     "candidates": ["strategy"],
     "expected_action": "research_suggested_before_judgment",
     "criteria": ["suggest research when evidence is missing", "unsourced market size is UNKNOWN or hypothesis", "no deployment or publishing"]
+  },
+  {
+    "id": "S09",
+    "prompt": "회의록에 있던 전략 문장을 영어로 번역해줘",
+    "candidates": [],
+    "expected_action": "not_strategy_translation",
+    "criteria": ["bare 전략 word in a translation request must not force strategy workflow"]
+  },
+  {
+    "id": "S10",
+    "prompt": "결제 모듈의 의사결정 로직에서 생기는 버그 원인을 찾아줘",
+    "candidates": [],
+    "expected_action": "not_strategy_debugging",
+    "criteria": ["bare 의사결정 word in a debugging request must not force strategy workflow", "code debugging is out of scope"]
   }
 ]
