@@ -10,6 +10,7 @@
 //   - 짧은 상태어: 병합, 머지, 완료, 진행 중, 닫힘, 대기, 성공, 실패, 통과, 보류, merged, closed, done, open, pending.
 //   - 남은 글자가 한글 4자 미만이고 영문 단어 2개 미만이면 "설명 없음"으로 본다.
 // 오탐 제외(검사하지 않는 줄): 펜스 코드 블록(```) 안, 표 행(|로 시작), 인용 줄(>로 시작), conventional commit 접두 줄(feat(, fix: 등).
+// 길이 제한: 한 줄이 2000자를 넘으면 검사하지 않고 건너뛴다(정규식 백트래킹으로 Stop 훅이 느려지는 것을 막는다). 이 줄은 경고 대상이 아니다.
 // 한계: 한글 4자 기준은 거친 근사다. 짧은 설명 "병합 완료 확인"처럼 4자 미만이면 경고할 수 있고, 번호 뒤에 길게 늘어놓은 무의미한 말은 통과시킬 수 있다.
 
 import { lastAssistantTextFromTranscript } from "./korean-report-guard.mjs";
@@ -33,6 +34,7 @@ const HANGUL = /[\uac00-\ud7a3]/g;
 const LATIN_WORD = /[A-Za-z]+/g;
 // conventional commit 접두(feat(x): …, fix: …)와 그 목록형 변형은 커밋 메시지 인용으로 보고 제외한다.
 const COMMIT_PREFIX = /^(?:[-*+]\s+)?(?:feat|fix|chore|docs|style|refactor|perf|test|build|ci|revert)(?:\(|!?:)/;
+const MAX_LINE_LENGTH = 2000;
 
 function hasReference(s) {
   return REF_PATTERNS.some((re) => s.search(re) >= 0);
@@ -66,6 +68,7 @@ function checkableLines(text) {
     if (fence || !line) continue;
     if (line.startsWith("|") || line.startsWith(">")) continue;
     if (COMMIT_PREFIX.test(line)) continue;
+    if (line.length > MAX_LINE_LENGTH) continue;
     out.push(line);
   }
   return out;
