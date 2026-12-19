@@ -59,6 +59,13 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
    - 소급 등록(이미 받은 외부 전체 검수 + Delta): 순서는 "이전 HEAD에 외부 full 영수증 기록 → 새 HEAD에 Delta 영수증 기록"이다. 이전 전체 검수도 같은 절차(Main 구조화 → Owner 요약 해시 1회 확인 → record)로 `--sha <이전 HEAD>` full 기록한다. 원문에도 Owner 확인에도 필수 값이 없으면 UNKNOWN으로 두고 병합 근거로 쓰지 않는다. 이전 HEAD에 유효한 full이 없으면 Delta 기록은 거부된다.
    - 한계: `owner_confirmation`은 비어 있으면 거부하지만 내용의 진위는 확인하지 않는다(서명 없는 로컬 기록). 서버 측 검증은 PR base를 알 수 없어 외부 영수증을 항상 거부한다(안전한 방향). 외부 검수 기록에는 `--reviewer-id`를 쓸 수 없다(`--external-reviewer`만 쓴다).
    - Owner 확인은 판정의 출처와 수용을 확인하는 것이지 모델·강도를 관측한 것이 아니다. 전달(relay)은 Owner Gate 대상(main 승격·보호 규칙 파일 등)의 병합 승인이 되지 않는다.
+   - 묶음 규칙(RPL-531): 한 시점에 대기 중인 외부 검수 요청은 PR별 파일로 흩지 않고 한 문서로 묶어 Owner에게 전달한다. 목적은 Owner가 한 번에 훑고 원문을 붙여 넣는 부담을 줄이는 것이다. 묶음은 전달 편의이고 검수 계약을 바꾸지 않는다.
+     - 문서 안에서 PR마다 항목을 나눈다. 항목마다 PR별 고정 HEAD(전체 SHA), Delta 범위(full이면 full, delta면 이전 HEAD와 범위), 위험 등급, 개별 판정 출력(판정·BLOCKER/MAJOR/MINOR 개수)을 따로 적는다.
+     - 검수 결과는 기존 계약대로 PR별 고정 HEAD에 묶인다. 기록(`record`·`summary`)도 PR·HEAD마다 따로 한다. Owner 확인 1회로 여러 PR을 묶더라도 각 기록의 요약 해시는 자기 PR·HEAD를 가리켜야 한다.
+     - 묶음 판정 하나로 여러 PR을 통과시키지 않는다. "전체 MERGE_READY" 같은 합산 판정은 쓰지 않는다. 한 PR의 판정은 다른 PR에 전파되지 않는다.
+     - 항목 하나가 HEAD 불일치·필드 누락·거부 조건(8b)에 걸리면 그 PR만 UNKNOWN 또는 BLOCKED로 두고, 나머지 PR의 판정은 바꾸지 않는다.
+     - 보호 규칙 파일·경계 파일이 바뀐 PR은 묶음에 들어가도 외부 인정 대상이 아니다. 8b 거부 조건을 그대로 따른다.
+     - 문구 테스트는 런타임 강제의 증거가 아니다. 이 단락은 지침이며, 실제 강제는 영수증 `record`·`verify`의 HEAD 고정과 PR별 판정 규칙이 맡는다(`scripts/test-agent-review-external-bundle.mjs`는 문구 회귀만 본다).
 
 8c. 검수 실행 모드(RPL-511): 위험 등급과 별개 축으로 "어느 검수자를 쓸지"를 고른다. 환경 변수 `HARNESS_REVIEW_MODE`(`INTERNAL`|`EXTERNAL`|`ADAPTIVE`, 기본 `INTERNAL`, 알 수 없는 값은 `INTERNAL`)로 정하고, 해석은 `scripts/lib/review-mode.mjs`가 한다.
    - `INTERNAL`: 기존 내부 독립 검수 그대로다.
