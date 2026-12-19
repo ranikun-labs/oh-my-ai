@@ -17,6 +17,7 @@ import {
 } from "./lib/context-checkpoint-state.mjs";
 import { rememberWorkStartExecution } from "./lib/work-start-execution-state.mjs";
 import { evaluateKoreanReportGuard } from "./lib/korean-report-guard.mjs";
+import { evaluateOwnerHandoffAdvisory } from "./lib/owner-handoff-stop-advisory.mjs";
 import { appendHookFailure } from "./lib/hook-failure-state.mjs";
 import { evaluateJiraCreateGuard } from "./lib/jira-create-field-guard.mjs";
 import { handleJiraTicketRuntimeInput } from "./lib/jira-ticket-runtime-entry.mjs";
@@ -282,8 +283,11 @@ function runHook(args) {
     const block = evaluateKoreanReportGuard(input, process.env);
     // RPL-389: 기록 안 된 Owner 결정 알림. Stop에서는 hookSpecificOutput을 쓰지 않고 systemMessage로만 보인다(advisory, 막지 않음).
     const decisionNotice = decisionNoticeFor(input);
+    // RPL-555: 실행 가능한 실무를 Owner 질문으로 넘긴 턴에 경고 1줄만 낸다(advisory, 차단 없음, 끄기: HARNESS_OWNER_HANDOFF_ADVISORY=off).
+    const handoffNotice = evaluateOwnerHandoffAdvisory(input, process.env);
     const stopOutput = { ...(block || {}) };
     if (decisionNotice) stopOutput.systemMessage = [stopOutput.systemMessage, decisionNotice].filter(Boolean).join("\n");
+    if (handoffNotice) stopOutput.systemMessage = [stopOutput.systemMessage, handoffNotice.systemMessage].filter(Boolean).join("\n");
     if (Object.keys(stopOutput).length > 0) process.stdout.write(`${JSON.stringify(stopOutput)}\n`);
     process.exit(0);
   }
