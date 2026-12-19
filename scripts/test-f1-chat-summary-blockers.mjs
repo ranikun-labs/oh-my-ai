@@ -175,4 +175,36 @@ for (const c of cases4) {
   }
 }
 
-console.log(`f1-chat-summary-blockers: PASS (${cases.length + cases2.length} fixture + mixed-option CLI + example + 회귀(f)(g)(h))`);
+// (i) 양성(RPL-119 후속): 과거 판정을 인용해 "쉬운 말(원어)" 형식으로 쓴 줄은 막힘이 아니므로 🔴 "없음"과 함께 통과해야 한다.
+// 소통 규격 §1.1: 원어 상태값은 괄호 안에만 둔다. 괄호 안 인용을 막힘으로 세면 사실을 지워야만 통과하게 된다.
+const quotedPastFailureInLater = cleanNone.replace("- 없음", "- Owner 가독성 판정은 기준 미달(FAIL)이었고 이번에 고쳤습니다.");
+const quotedPastFailureInTable = cleanNone.replace(
+  "| 2 | 로컬 검증 재실행 | PASS · Main 직접 확인 |",
+  "| 2 | 가독성 재검수 | 기준 미달 (FAIL) 후 수정 · PASS |",
+);
+// (j) 음성(범위 고정): 괄호 안 인용만 제외한다. 괄호 앞에 쉬운 말이 없는 원어 단독 칸, 괄호 밖 BLOCKED·FAIL은 계속 막혀야 한다.
+const bareParenBlockedCell = cleanNone.replace(
+  "| 2 | 로컬 검증 재실행 | PASS · Main 직접 확인 |",
+  "| 2 | 배포 | (BLOCKED) |",
+);
+const outsideBlockedCell = cleanNone.replace(
+  "| 2 | 로컬 검증 재실행 | PASS · Main 직접 확인 |",
+  "| 2 | 배포 | BLOCKED |",
+);
+const failOutsideParenInLater = cleanNone.replace("- 없음", "- 테스트 FAIL");
+const cases5 = [
+  { name: "정상(i): ⚪ 과거 판정 인용 기준 미달(FAIL) + 🔴 없음은 통과", md: quotedPastFailureInLater, valid: true },
+  { name: "정상(i-2): 🟡 상태 칸 쉬운 말 (FAIL) + 🔴 없음은 통과", md: quotedPastFailureInTable, valid: true },
+  { name: "회귀(j-1): 괄호 앞 쉬운 말 없는 (BLOCKED) 단독 칸은 막힘", md: bareParenBlockedCell, valid: false, errorIncludes: "🔴" },
+  { name: "회귀(j-2): 괄호 밖 BLOCKED 칸은 막힘", md: outsideBlockedCell, valid: false, errorIncludes: "🔴" },
+  { name: "회귀(j-3): 괄호 밖 테스트 FAIL은 막힘", md: failOutsideParenInLater, valid: false, errorIncludes: "🔴" },
+];
+for (const c of cases5) {
+  const result = validateChatSummary(c.md);
+  assert.equal(result.valid, c.valid, `${c.name}: ${JSON.stringify(result.errors)}`);
+  if (!c.valid) {
+    assert.ok(result.errors.some((e) => e.includes(c.errorIncludes)), `${c.name}: error must point at 🔴 (${JSON.stringify(result.errors)})`);
+  }
+}
+
+console.log(`f1-chat-summary-blockers: PASS (${cases.length + cases2.length} fixture + mixed-option CLI + example + 회귀(f)(g)(h) + 괄호 인용(i)(j))`);
