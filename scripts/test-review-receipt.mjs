@@ -504,6 +504,42 @@ t("명령 치환·백틱·경로 탈출이 섞이면 차단한다 (RPL-457)", ()
   assert.equal(denied(`gh api "repos/$REPO/../../graphql" --jq .`), true);
 });
 
+// RPL-530: 경로 중간·끝에 따옴표 변수가 있는 읽기 전용 GET 과 gh 도움말은 통과시킨다(오탐 완화).
+// 쓰기 형태(PUT·본문 플래그·merge 엔드포인트 변수·명령 위치 변수)는 기존처럼 계속 차단한다.
+t("RPL-530: 경로 중간·끝 따옴표 변수 GET 은 통과시킨다", () => {
+  clearReceipts();
+  assert.equal(hook(`gh api "repos/o/r/pulls/$n"`), null);
+  assert.equal(hook(`gh api "repos/o/r/pulls/$n" --jq .head.sha`), null);
+  assert.equal(hook(`gh api "repos/o/r/commits/$s/check-runs"`), null);
+  assert.equal(hook(`gh api -X GET "repos/o/r/pulls/$n/files"`), null);
+  assert.equal(hook(`gh api --method get "repos/o/r/commits/$s/check-runs" --jq .total_count`), null);
+  assert.equal(hook(`gh api "https://api.github.com/repos/o/r/pulls/$n"`), null);
+});
+
+t("RPL-530: gh --version 과 gh --help 는 통과시킨다", () => {
+  clearReceipts();
+  assert.equal(hook(`gh --version`), null);
+  assert.equal(hook(`gh --help`), null);
+});
+
+t("RPL-530: 같은 경로라도 PUT·본문 플래그·merge 변수 경로는 계속 차단한다", () => {
+  clearReceipts();
+  assert.equal(denied(`gh api -X PUT "repos/o/r/pulls/$n" -f title=x`), true);
+  assert.equal(denied(`gh api "repos/o/r/pulls/$n" -f title=x`), true);
+  assert.equal(denied(`gh api "repos/o/r/pulls/$n" --raw-field title=x`), true);
+  assert.equal(denied(`gh api "repos/o/r/pulls/$n/merge"`), true);
+  assert.equal(denied(`gh api -X PUT "repos/o/r/pulls/$n/merge" -f sha=${SHA}`), true);
+});
+
+t("RPL-530: 명령 위치 변수와 판정 불가 gh 명령은 계속 차단한다", () => {
+  clearReceipts();
+  assert.equal(denied(`$CMD api "repos/o/r/pulls/$n"`), true);
+  assert.equal(denied(`gh $SUB "repos/o/r/pulls/$n"`), true);
+  assert.equal(denied(`gh api "users/$u"`), true);
+  assert.equal(denied(`gh api "orgs/$o/repos"`), true);
+  assert.equal(denied(`gh --version && gh api -X PUT repos/o/r/pulls/1/merge -f sha=${SHA}`), true);
+});
+
 t("체인된 명령 안의 병합도 차단한다", () => {
   clearReceipts();
   const out = hook(`cd /tmp && ${apiMerge(SHA)}`);

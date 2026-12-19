@@ -35,7 +35,7 @@
 | 필수 CI | `scripts/pr-finish.mjs` 체크 확인 후 `:170`, `:248` |
 | Owner 승인(보호 경로 변경 시 같은 HEAD APPROVED) | `:1499-1514`, `config/review-policy.json:18-24` |
 | main 승격·Source Merge Owner Gate | `:1386-1389`(비통합 base 거부), `instructions/harness.md:64`, `:66` |
-| 병합 방식 rebase + SHA 고정 | `scripts/pr-finish.mjs:262`, `scripts/lib/review-receipt-merge-guard.mjs:511` |
+| 병합 방식 rebase + SHA 고정 | `scripts/pr-finish.mjs:262`, `scripts/lib/review-receipt-merge-guard.mjs:516` |
 | Writer·Reviewer 분리, 동일 세션 자체 점검은 독립 검수 아님 | Foundation `ai-session-governance.md:198-212` |
 | Codex 실행 결과 바인딩(repo·PR·HEAD·검수자) 불일치 거부, 불일치 시 관측 강도 불인정 | `review-receipt.mjs:1377-1379`, `runnerBindingMatches :709-714`, `effortFields :700-705`, CLI `scripts/review-receipt.mjs:118-137` |
 | full 이력 정합(최신 기록 = 이력 마지막 full, append-only, 깨진 이력 전체 거부) | `:1390-1392`, `buildCheckContext :867-882`, `loadPrHistory :849-864`, `writeReviewReceipt :1586-1611` |

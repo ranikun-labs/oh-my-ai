@@ -166,7 +166,9 @@ function resolveRepo(explicit, ctx) {
 // 묶음 안의 메서드·본문 플래그를 정확히 풀 수 없으므로 판정 불가로 보고 차단한다(fail-closed).
 const isBundledShort = (t) => /^-[^-]/.test(t) && t.length >= 3 && !/^-[XfFHpqtR]/.test(t);
 const READONLY_HEADER_RE = /method|override/i;
-const VAR_ENDPOINT_PREFIX_RE = /^(?:https?:\/\/[^/]+\/)?\/?repos\/$/;
+// RPL-530: 변수 앞의 리터럴 부분은 repos/<o>/<r>/... 형태면 허용한다(예: repos/o/r/pulls/$n). 쿼리·조각 문자는 뺀다.
+// 변수 값은 GET 만 허용되므로 쓰기 경로가 되지 않는다. 쓰기 판정은 메서드·본문 검사가 맡는다.
+const VAR_ENDPOINT_PREFIX_RE = /^(?:https?:\/\/[^/]+\/)?\/?repos\/[^?#]*$/;
 const varInDoubleQuotesOnly = (tok) => tok.dyn && !tok.udyn && !tok.v.includes("$SUB") && !tok.v.includes("`");
 function isProvenReadOnlyApi(args) {
   let method = null;
@@ -225,6 +227,7 @@ function isProvenReadOnlyApi(args) {
     const k = endpoint.v.search(/[$`]/);
     if (!VAR_ENDPOINT_PREFIX_RE.test(endpoint.v.slice(0, k))) return false;
     if (/\.\.|%|\\/.test(endpoint.v)) return false;
+    if (/merge/i.test(endpoint.v)) return false; // RPL-530: 병합 엔드포인트 변수 호출은 읽기로도 확정하지 않는다(fail-closed).
   }
   return true;
 }
@@ -325,6 +328,8 @@ function analyzePrMerge(args, ctx) {
 function analyzeGh(args, ctx) {
   if (args.length === 0) return [];
   const a0 = args[0];
+  // RPL-530: 도움말·버전 출력만 하는 단독 호출은 병합과 무관하다(인자가 더 붙으면 기존 판정으로 간다).
+  if (args.length === 1 && !a0.dyn && (a0.v === "--version" || a0.v === "--help")) return [];
   if (a0.dyn) return block("gh 하위 명령이 변수·치환이라 병합 여부를 판정할 수 없습니다");
   const sub = a0.v;
   if (sub.startsWith("-")) return block(`gh 앞쪽 플래그(${sub})는 허용하지 않습니다`);
