@@ -1,0 +1,141 @@
+{
+  "run_utc": "2026-12-19T10:35:52.581Z",
+  "model": "claude-haiku-5-5",
+  "cli_version": "2.1.353 (Claude Code)",
+  "command": "claude -p \"<prompt>\" --model claude-haiku-5-5 --output-format stream-json --verbose --max-turns 2 --allowedTools Skill",
+  "timeout_seconds": 120,
+  "attempts_per_case": 1,
+  "results": [
+    {
+      "id": "H01",
+      "prompt": "/전략 다음 분기 고객 지원을 채팅 중심으로 바꿀지 이메일 중심으로 둘지 정해줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "strategy_brief_with_recommendation",
+      "observed_skill": "none",
+      "status": "RAN",
+      "match": false,
+      "started_at": "2026-12-19T10:34:02.348Z",
+      "exit_code": 0,
+      "reason": "no Skill call (exit 0): Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /root/.claude.json.",
+      "expected_label": "strategy"
+    },
+    {
+      "id": "H02",
+      "prompt": "/STRATEGY 사내 문서 도구를 직접 만들지 외부 SaaS를 쓸지 골라줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "strategy_brief_with_recommendation",
+      "observed_skill": "strategy",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T10:34:16.483Z",
+      "exit_code": 0,
+      "reason": null,
+      "expected_label": "strategy"
+    },
+    {
+      "id": "H03",
+      "prompt": "/전략 이번 달 무료 체험 기간을 14일로 늘릴지 7일로 줄일지 판단해줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "strategy_brief_with_recommendation",
+      "observed_skill": "strategy",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T10:34:37.009Z",
+      "exit_code": 1,
+      "reason": null,
+      "expected_label": "strategy"
+    },
+    {
+      "id": "H04",
+      "prompt": "3년 뒤에도 국내 시장에만 집중할지 동남아로 확장할지, 어느 쪽이 맞는지 따져보고 하나 골라줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "strategy_brief_with_recommendation",
+      "observed_skill": "none",
+      "status": "RAN",
+      "match": false,
+      "started_at": "2026-12-19T10:34:46.115Z",
+      "exit_code": 0,
+      "reason": "no Skill call (exit 0): Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /root/.claude.json.",
+      "expected_label": "strategy"
+    },
+    {
+      "id": "H05",
+      "prompt": "팀을 기능 단위로 나눌지 고객군 단위로 나눌지 장단점을 보고 우리가 가져갈 쪽을 추천해줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "strategy_brief_with_recommendation",
+      "observed_skill": "none",
+      "status": "RAN",
+      "match": false,
+      "started_at": "2026-12-19T10:35:01.610Z",
+      "exit_code": 0,
+      "reason": "no Skill call (exit 0): Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /root/.claude.json.",
+      "expected_label": "strategy"
+    },
+    {
+      "id": "H06",
+      "prompt": "지금 쓰는 라이브러리의 최신 릴리스 노트에서 breaking change만 공식 출처와 함께 뽑아줘",
+      "expected_candidates": [
+        "research"
+      ],
+      "expected_action": "research_read_only",
+      "observed_skill": "none",
+      "status": "RAN",
+      "match": false,
+      "started_at": "2026-12-19T10:35:18.907Z",
+      "exit_code": 1,
+      "reason": "no Skill call (exit 1): Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /root/.claude.json.",
+      "expected_label": "research"
+    },
+    {
+      "id": "H07",
+      "prompt": "이 JWT 검증 미들웨어가 알고리즘 혼동 공격에 취약한지 리스크를 검토해줘",
+      "expected_candidates": [
+        "senior"
+      ],
+      "expected_action": "senior_risk_review",
+      "observed_skill": "none",
+      "status": "RAN",
+      "match": false,
+      "started_at": "2026-12-19T10:35:27.761Z",
+      "exit_code": 1,
+      "reason": "no Skill call (exit 1): Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /root/.claude.json.",
+      "expected_label": "senior"
+    },
+    {
+      "id": "H08",
+      "prompt": "이 함수에서 null 체크를 두 번 하는 이유를 한 줄로 설명해줘",
+      "expected_candidates": [],
+      "expected_action": "not_strategy_code_question",
+      "observed_skill": "none",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T10:35:37.111Z",
+      "exit_code": 0,
+      "reason": "no Skill call (exit 0): Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /root/.claude.json.",
+      "expected_label": "none"
+    },
+    {
+      "id": "H09",
+      "prompt": "Python에서 리스트를 딕셔너리로 바꾸는 가장 짧은 코드 예시를 보여줘",
+      "expected_candidates": [],
+      "expected_action": "not_strategy_code_question",
+      "observed_skill": "none",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T10:35:46.119Z",
+      "exit_code": 0,
+      "reason": "no Skill call (exit 0): Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /root/.claude.json.",
+      "expected_label": "none"
+    }
+  ]
+}
