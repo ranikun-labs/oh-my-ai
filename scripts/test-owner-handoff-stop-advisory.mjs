@@ -14,7 +14,18 @@ const fixtures = JSON.parse(fs.readFileSync(path.join(root, "scripts", "fixtures
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "owner-handoff-advisory-"));
 const WARN = "[HARNESS:owner-handoff] 실행 가능한 실무를 질문으로 넘겼을 수 있습니다. §6.2.2 판정 순서를 확인하고 남은 READY를 계속하세요.";
 let passed = 0;
-const test = (name, fn) => { fn(); passed += 1; console.log(`ok - ${name}`); };
+let failed = 0;
+// 실패를 조용히 삼키지 않는다(RPL-555 후속 (c)). 실패한 케이스는 이름과 사유를 FAIL 줄로 남기고 끝에 요약·exit 1 로 드러낸다.
+const test = (name, fn) => {
+  try {
+    fn();
+    passed += 1;
+    console.log(`ok - ${name}`);
+  } catch (e) {
+    failed += 1;
+    console.log(`FAIL - ${name}\n  ${String(e.message).split("\n").slice(0, 6).join("\n  ")}`);
+  }
+};
 
 function run(payload, env = {}) {
   const input = typeof payload === "string" ? payload : JSON.stringify(payload);
@@ -43,6 +54,18 @@ test("실행 가능한 실무 질문으로 끝나면 재점검 block 과 경고 
 test("필수 Gate(main 승격) 질문이면 경고 없음", () => silent(run(turn("dev를 main으로 승격하는 PR을 진행할까요?"))));
 test("필수 Gate(Secret 주입) 질문이면 경고 없음", () => silent(run(turn("Secret 값을 주입하고 배포를 진행할까요?"))));
 test("필수 Gate(보호 경로 병합) 질문이면 경고 없음", () => silent(run(turn("보호 경로 파일 병합을 진행할까요?"))));
+// 오탐 회귀(RPL-555 후속 (b)): PR 병합·force push 같은 되돌리기 어려운 git 작업 승인 질문은 Gate 로 보고 경고하지 않는다.
+test("오탐 회귀: PR 병합 승인 질문(#600 병합해 주시겠어요?)은 경고 없음", () => silent(run(turn("#600을 병합해 주시겠어요?"))));
+test("오탐 회귀: 머지 승인 질문(머지해도 될까요?)은 경고 없음", () => silent(run(turn("PR을 머지해도 될까요?"))));
+test("오탐 회귀: merge 승인 질문(merge 할까요?)은 경고 없음", () => silent(run(turn("PR #600을 merge 할까요?"))));
+test("오탐 회귀: force push 승인 질문은 경고 없음", () => silent(run(turn("force push 해도 될까요?"))));
+test("오탐 회귀: reset --hard 승인 질문은 경고 없음", () => silent(run(turn("로컬 변경을 reset --hard로 되돌려도 될까요?"))));
+test("오탐 회귀: 히스토리 재작성 승인 질문은 경고 없음", () => silent(run(turn("히스토리를 재작성해도 될까요?"))));
+test("오탐 회귀: 브랜치 삭제 승인 질문은 경고 없음", () => silent(run(turn("원격 브랜치를 삭제해도 될까요?"))));
+// 과적합 방지(RPL-555 후속 (b)): 실행 가능한 실무 질문은 키워드를 넓혀도 계속 경고해야 한다.
+test("실무 질문(테스트를 돌려볼까요?)은 계속 경고한다", () => warned(run(turn("테스트를 돌려볼까요?"))));
+test("실무 질문(다음 READY 작업을 진행할까요?)은 계속 경고한다", () => warned(run(turn("다음 READY 작업을 진행할까요?"))));
+
 test("질문으로 끝나지 않으면 경고 없음", () => silent(run(turn("README 오타 두 곳을 고쳐서 커밋하고 테스트까지 돌렸습니다. 모든 테스트가 통과했습니다."))));
 test("선택지 질문(어떤·어느)은 실무 판정 대상이 아니므로 경고 없음", () => silent(run(turn("캐시 전략은 어떤 쪽으로 갈까요?"))));
 test("권한 차단 질문은 verify_block이라 경고 없음", () => silent(run(turn("push 권한이 거부돼서 진행할까요?"))));
@@ -108,4 +131,5 @@ test("(e) 정당한 Owner Gate 질문(main 승격)은 block 을 내지 않는다
 });
 
 fs.rmSync(home, { recursive: true, force: true });
-console.log(`\n${passed} passed`);
+console.log(failed === 0 ? `\nALL PASS: ${passed} passed` : `\nFAILED: ${failed} failed, ${passed} passed`);
+process.exitCode = failed === 0 ? 0 : 1;
