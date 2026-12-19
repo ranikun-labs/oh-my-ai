@@ -91,7 +91,7 @@ ok("OH-SPEC 턴 종료 규칙 조건 (a)(b)", () => {
   for (const phrase of [
     "턴 종료 규칙",
     "(a) 승인 범위 안 READY가 남지 않았고",
-    "(b) bounded coverage 점검을 한 번 마쳤다",
+    "(b) bounded coverage 점검을 한 번 마쳤어야 한다",
     "질문은 Checkpoint에서 한 번에 묻는다",
   ]) assert.ok(spec.includes(phrase), `spec §6.2.2 must contain: ${phrase}`);
 });

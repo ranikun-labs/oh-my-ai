@@ -175,6 +175,8 @@ Keep existing valid approvals; do not ask again merely because a new session or 
 A selected goal is not YOU-CORE delegation, Actor dispatch, Jira mutation, or Git-write approval.
 Unknown original Writer Task/branch/worktree custody blocks writes to that original scope, not an isolated local candidate authorized under section 4 or other safe READY work.
 Do not create Jira, reassign a Writer, or edit another Writer's worktree.
+Before asking the Owner, apply the decision order in `docs/harness/communication-spec.md` §6.2.2.
+During a goal run, do not end the turn with a question while READY work remains or before bounded coverage; bundle the question and continue with the next READY item.
 
 ## Existing F4 gates (apply during full continuation)
 
