@@ -94,6 +94,9 @@ case "$SVC:$SUB" in
     touch "$S/url"; echo '{}' ;;
   lambda:get-function-concurrency)
     echo 2 ;;
+  lambda:get-policy)
+    # FAKE_PERM=1이면 이 스크립트가 남긴 공개 호출 권한이 있는 것처럼 돌려준다 (RPL-446).
+    if [ "$FAKE_PERM" = "1" ]; then echo '{"Statement":[{"Sid":"pilot-public-url"}]}'; else fail; fi ;;
   lambda:put-function-concurrency|lambda:add-permission)
     : ;;
   iam:get-role)
@@ -173,6 +176,7 @@ function run(ctx, args, { fnExists = 0, url = 0, extraEnv = {} } = {}) {
     FAKE_LG_EXISTS: "0",
     FAKE_LOG_TF: "0",
     FAKE_LOG_TF_VALUE: "password-dev",
+    FAKE_PERM: "0",
     FAKE_DESC: `src=${HEAD_SHA}`,
     ...extraEnv,
   };
@@ -412,4 +416,20 @@ test("B3 FAIL→PASS: 허용 호스트 입력(환경변수)도 같은 결과를 
   const r = run(ctx, ["deploy", "--account", ACCOUNT, "--name", NAME, "--no-function-url"], { extraEnv: { LAMBDA_PILOT_ALLOWED_HOSTS: API_HOST } });
   assert.equal(r.status, 0, r.out);
   assert.equal(r.written.REMOTE_HARNESS_ALLOWED_HOSTS, API_HOST);
+});
+
+test("B2 보강: --no-function-url인데 이전 공개 호출 권한이 남아 있으면 쓰기 전에 중단한다 (RPL-446 MINOR)", () => {
+  const ctx = setup();
+  const r = run(ctx, NO_URL_DEPLOY, { extraEnv: { FAKE_PERM: "1" } });
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, WRITE);
+  assert.doesNotMatch(r.calls, IAM_WRITE);
+  assert.equal(r.written, null);
+});
+
+test("B3 보강: 허용 호스트 입력은 소문자로 정규화해 쓴다 (RPL-446 MINOR)", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--name", NAME, "--no-function-url", "--allowed-hosts", "MCP.Devai.Example.INVALID"]);
+  assert.equal(r.status, 0, r.out);
+  assert.equal(r.written.REMOTE_HARNESS_ALLOWED_HOSTS, "mcp.devai.example.invalid");
 });
