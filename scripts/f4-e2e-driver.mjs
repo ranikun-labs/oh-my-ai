@@ -23,6 +23,7 @@ import { pathToFileURL } from "node:url";
 import { createContinuationLedger, createF4AutoContinue } from "./lib/f4-auto-continue.mjs";
 import { createF4ScopePreservingCheckpoint } from "./lib/f4-scope-preservation-checkpoint.mjs";
 import { ownerApprovalDigest } from "./lib/cross-runtime-codex-runner.mjs";
+import { renderCriticalReport } from "./lib/failure-ledger.mjs";
 
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const OBJECTIVE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/;
@@ -122,6 +123,18 @@ export async function runF4E2e({ objective, approvals = [], requestedTaskIds = [
   const objectiveId = objective.objectiveId;
   const ids = objective.items.map(item => item.id);
   const recorded = approvalsFor(approvals);
+  // RPL-534 사례 5: 출시 차단 표식이 있는 대상이 승인 범위에 있으면 dispatch 전에 멈춘다(runner 호출 0회).
+  // 범위 전체를 먼저 본다. 체인 중간의 차단도 그 전에 잡히므로 일부만 실행되는 일을 막는다.
+  const releaseLedger = deps.failureLedger;
+  if (typeof releaseLedger?.releaseBlocker === "function") {
+    for (const taskId of ids) {
+      const blocked = await releaseLedger.releaseBlocker({ scope: taskId });
+      if (blocked?.code === "RELEASE_BLOCKER") {
+        return { mode: "EXECUTE", status: "STOPPED", code: "RELEASE_BLOCKER", taskId, runnerCalls: 0,
+          immediateReport: renderCriticalReport(blocked, {}) };
+      }
+    }
+  }
   const readOwnerApproval = deps.readOwnerApproval
     ?? (async ({ taskId }) => recorded.get(taskId) ?? null);
   const runnerCalls = [];
@@ -134,9 +147,15 @@ export async function runF4E2e({ objective, approvals = [], requestedTaskIds = [
   // RPL-534 (b): 장부 연결. deps.failureLedger는 record(엔진이 app-server FAILED에만 호출)와 check(다음 시도 전 판정)를 준다.
   // check는 실패 시도의 키와 현재 worktree HEAD(다음 시도의 tree 후보)로 SAME_CODE_TREE 등을 판정한다.
   const ledgerDep = deps.failureLedger;
+  // RPL-534 사례 5: 게이트가 RELEASE_BLOCKER를 주면 그 판정을 기억해 결과 JSON의 immediateReport로 낸다.
+  let releaseDecision = null;
   const failureGate = deps.failureGate ?? (typeof ledgerDep?.check === "function"
-    ? async ({ taskId, invariantKey }) => ledgerDep.check({ scope: taskId, invariantKey,
-      candidateHeadSha: await readWorktreeHead({ worktreePath: recorded.get(taskId)?.worktreePath }) })
+    ? async ({ taskId, invariantKey }) => {
+      const decision = await ledgerDep.check({ scope: taskId, invariantKey,
+        candidateHeadSha: await readWorktreeHead({ worktreePath: recorded.get(taskId)?.worktreePath }) });
+      if (decision?.code === "RELEASE_BLOCKER") releaseDecision = decision;
+      return decision;
+    }
     : undefined);
 
   const stored = await checkpointStore.readCheckpoint({ objectiveId });
@@ -217,6 +236,9 @@ export async function runF4E2e({ objective, approvals = [], requestedTaskIds = [
   return {
     mode: "EXECUTE", status: outcome.status, code: outcome.code, runnerCalls: runnerCalls.length,
     evidencePath, dispatch: dispatched,
+    // RPL-534 사례 5: 출시 차단으로 멈춘 경우에만 채운다. 즉시 보고 본문(CRITICAL_REPORT)을 담는다.
+    ledgerCode: releaseDecision ? "RELEASE_BLOCKER" : null,
+    immediateReport: releaseDecision ? renderCriticalReport(releaseDecision, {}) : null,
     // Re-delivers a completion to the same engine (duplicate and resume checks). Not part of the JSON output.
     session: Object.freeze({ onCompletion: completion => engine.onCompletion(completion), inspect: engine.inspect }),
   };

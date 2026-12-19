@@ -12,6 +12,7 @@ import {
   LEDGER_FILE,
   MAX_EVENTS_PER_SCOPE,
   recordApproachChange,
+  checkReleaseBlocker,
   recordClear,
   recordFailure,
 } from "./lib/failure-ledger.mjs";
@@ -433,6 +434,55 @@ check("[RPL-534 (a)] retry-check는 후보 tree 없이 실행할 수 없고 장�
   assert.equal(lib.status, "STOP");
   assert.equal(lib.code, "SAME_CODE_TREE");
   assert.equal(lib.retry_allowed, false);
+});
+
+// RPL-534 사례 5: 출시 핵심 경로 차단(release_blocker)은 묶음 종료를 기다리지 않고 즉시 CRITICAL_REPORT로 보고한다.
+check("[RPL-534 사례 5] --release-blocker 기록은 CRITICAL_REPORT를 내고 exit 2로 끝나며 표식을 저장한다", () => {
+  const scope = "RPL-534-RB1";
+  const result = recordCli(scope, "rb-key-1", "출시 차단 원인 기록", ["--release-blocker", "--pr", "451", "--impact", "출시 핵심 경로 차단"]);
+  assert.equal(result.status, 2, result.stdout + result.stderr);
+  for (const expected of [
+    "CRITICAL_REPORT",
+    "판정: STOP (RELEASE_BLOCKER)",
+    "- PR: 451",
+    "- 영향: 출시 핵심 경로 차단",
+    "- 근본 원인 확인: UNKNOWN",
+  ]) {
+    assert.ok(result.stdout.includes(expected), `${expected} 누락: ${result.stdout}`);
+  }
+  const stored = readEvents().find(event => event.scope === scope.toLowerCase());
+  assert.equal(stored.release_blocker, true, "표식이 저장 항목에 남아야 한다");
+});
+
+check("[RPL-534 사례 5] 표식이 없는 기록은 기존대로 exit 0이고 표식 필드를 남기지 않는다", () => {
+  const scope = "RPL-534-RB0";
+  const result = recordCli(scope, "rb-key-0", "일반 실패 기록");
+  assert.equal(result.status, 0, result.stdout);
+  assert.ok(!result.stdout.includes("CRITICAL_REPORT"));
+  const stored = readEvents().find(event => event.scope === scope.toLowerCase());
+  assert.ok(!("release_blocker" in stored), "표식 없는 기록에 필드가 생기면 안 된다");
+});
+
+check("[RPL-534 사례 5] 표식이 남은 키는 retry-check가 다른 tree 후보여도 RELEASE_BLOCKER로 STOP하고 CRITICAL_REPORT를 낸다", () => {
+  const scope = "RPL-534-RB2";
+  const recorded = recordCli(scope, "rb-key-2", "출시 차단 기록", ["--release-blocker"]);
+  assert.equal(recorded.status, 2, recorded.stdout);
+  const retry = runCli(["retry-check", "--scope", scope, "--invariant-key", "rb-key-2", "--candidate-head-sha", TREE_B]);
+  assert.equal(retry.status, 2, retry.stdout);
+  assert.match(retry.stdout, /CRITICAL_REPORT/);
+  assert.match(retry.stdout, /판정: STOP \(RELEASE_BLOCKER\)/);
+});
+
+check("[RPL-534 사례 5] checkReleaseBlocker는 scope에 표식이 있을 때만 RELEASE_BLOCKER를 돌려준다", () => {
+  const scope = "RPL-534-RB3";
+  const before = checkReleaseBlocker(repository, { scope }, { stateRootOverride: stateRoot });
+  assert.equal(before.code, "NO_RELEASE_BLOCKER");
+  recordCli(scope, "rb-key-3", "출시 차단 기록", ["--release-blocker"]);
+  const after = checkReleaseBlocker(repository, { scope }, { stateRootOverride: stateRoot });
+  assert.equal(after.status, "STOP");
+  assert.equal(after.code, "RELEASE_BLOCKER");
+  const other = checkReleaseBlocker(repository, { scope: "RPL-534-RB3-OTHER" }, { stateRootOverride: stateRoot });
+  assert.equal(other.status, "ALLOW");
 });
 
 try {

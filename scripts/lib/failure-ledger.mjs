@@ -39,6 +39,11 @@ const EVENT_FIELDS = {
   approach_change: ["seq", "ts", "scope", "kind", "invariant_key", "by", "reason", "new_strategy", "ref"],
   clear: ["seq", "ts", "scope", "kind", "by", "reason"],
 };
+// RPL-534 사례 5: 출시 차단 표식은 표식이 있을 때만 저장한다(없으면 필드가 없다). 이전 기록과 호환하려고 선택 필드다.
+// 읽기 측은 값이 정확히 true인 경우만 허용한다.
+const OPTIONAL_EVENT_FIELDS = {
+  failure: ["release_blocker"],
+};
 // 비밀처럼 보이는 문자열은 저장하지 않는다. 자유 텍스트는 길이 상한과 한 줄 규칙도 적용한다.
 const SENSITIVE_PATTERN = /(password|passwd|secret|api[_-]?key|authorization)\s*[:=]|bearer\s+[A-Za-z0-9._-]{8,}|-----BEGIN|gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}/i;
 
@@ -144,9 +149,14 @@ function validateStoredEvents(events) {
     }
     if (!KINDS.has(event.kind)) throw corrupt(`${label} has an unknown kind`);
     const allowed = EVENT_FIELDS[event.kind];
+    const optional = OPTIONAL_EVENT_FIELDS[event.kind] ?? [];
     const keys = Object.keys(event);
-    if (keys.length !== allowed.length || keys.some(key => !allowed.includes(key))) {
+    if (allowed.some(key => !keys.includes(key))
+      || keys.some(key => !allowed.includes(key) && !optional.includes(key))) {
       throw corrupt(`${label} has unexpected fields`);
+    }
+    if ("release_blocker" in event && event.release_blocker !== true) {
+      throw corrupt(`${label} has an invalid release_blocker`);
     }
     if (event.seq !== index + 1) throw corrupt(`${label} has a non-sequential seq`);
     if (typeof event.ts !== "string" || Number.isNaN(Date.parse(event.ts))) throw corrupt(`${label} has an invalid ts`);
@@ -344,6 +354,9 @@ export function recordFailure(cwd, input = {}, options = {}) {
   const strategy = requiredOneLine("strategy", input.strategy, 300);
   const headSha = readHeadSha(input.headSha);
   const cls = readClass(input.class);
+  if (input.releaseBlocker !== undefined && typeof input.releaseBlocker !== "boolean") {
+    throw fail("field_invalid", "releaseBlocker must be a boolean");
+  }
 
   const location = locate(cwd, options);
   const at = new Date().toISOString();
@@ -356,9 +369,47 @@ export function recordFailure(cwd, input = {}, options = {}) {
     class: cls,
     strategy,
     head_sha: headSha,
+    ...(input.releaseBlocker === true ? { release_blocker: true } : {}),
   });
   const result = decide(state.events, scope, key);
+  if (input.releaseBlocker === true) {
+    // RPL-534 사례 5: 출시 차단 표식이 달린 기록은 판정과 무관하게 즉시 STOP(RELEASE_BLOCKER)으로 보고한다.
+    return { ...result, status: "STOP", code: "RELEASE_BLOCKER", release_blocker: true, recorded: true };
+  }
   return { ...result, recorded: true };
+}
+
+function evidenceOf(event) {
+  return {
+    seq: event.seq,
+    ts: event.ts,
+    source: event.source,
+    strategy: event.strategy,
+    head_sha: event.head_sha ?? null,
+  };
+}
+
+/**
+ * RPL-534 사례 5: scope에 출시 차단 표식(release_blocker)이 남았는지 본다. 읽기만 한다.
+ * 키와 무관하게 scope 전체를 본다. 차단이 기록되면 자동 진행은 키와 상관없이 멈춘다.
+ */
+export function checkReleaseBlocker(cwd, input = {}, options = {}) {
+  const scope = normalizeScope(input.scope);
+  const location = locate(cwd, options);
+  return withPhysicalStateLock(location, () => {
+    const events = loadState(location).events;
+    const blockers = events.filter(event => event.scope === scope && event.kind === "failure"
+      && event.release_blocker === true);
+    if (blockers.length === 0) {
+      return { status: "ALLOW", code: "NO_RELEASE_BLOCKER", scope, invariant_key: null, occurrences: 0,
+        evidence: [], approach_change: null };
+    }
+    const key = blockers[blockers.length - 1].invariant_key;
+    const failures = events.filter(event => event.scope === scope && event.kind === "failure"
+      && event.invariant_key === key);
+    return { status: "STOP", code: "RELEASE_BLOCKER", scope, invariant_key: key, occurrences: failures.length,
+      evidence: failures.map(evidenceOf), approach_change: null, retry_allowed: false };
+  });
 }
 
 /**
@@ -427,6 +478,11 @@ export function checkCodeRetry(cwd, input = {}, options = {}) {
     if (failures.length === 0) {
       return { status: "ALLOW", code: "FIRST_ATTEMPT", scope, invariant_key: key, occurrences: 0,
         retry_allowed: true, evidence: [], approach_change: null };
+    }
+    // RPL-534 사례 5: 같은 키에 출시 차단 표식이 있으면 tree가 달라도 재시도하지 않는다(가장 먼저 판정).
+    if (failures.some(event => event.release_blocker === true)) {
+      return { status: "STOP", code: "RELEASE_BLOCKER", scope, invariant_key: key, occurrences: failures.length,
+        retry_allowed: false, evidence: failures.map(evidenceOf), approach_change: null };
     }
     const latest = failures[failures.length - 1];
     const tree = decideRepeatFailure({
@@ -497,6 +553,49 @@ export function recordApproachChange(cwd, input = {}, options = {}) {
  * clear는 거부한다. 신뢰된 승인 경로가 없어서 by 문자열은 권한 증거가 될 수 없다.
  * 장부 복구는 Owner가 계약 문서의 수동 절차로만 한다(AI 실행 금지).
  */
+// 이미 시도한 수정 전략 목록(중복 제거). 근거가 없으면 UNKNOWN.
+function priorStrategies(evidence) {
+  const unique = [...new Set(evidence.map(item => item.strategy))];
+  return unique.length > 0 ? unique.join(" / ") : "UNKNOWN";
+}
+
+/**
+ * RPL-534 크리티컬 보고 본문. CLI와 F4 드라이버가 같은 형식을 쓴다.
+ * meta: { pr, task, impact, ownerDecisionRequired }. 입력에 없는 값은 UNKNOWN(지어내지 않는다).
+ * 크리티컬 보고는 Owner 승인 요청이 아니다. 기계가 반복 실패를 근거로 자동 진행을 멈췄다는 기록이다.
+ */
+export function renderCriticalReport(result, meta = {}) {
+  const approach = result.approach_change;
+  const newStrategy = approach
+    ? approach.new_strategy
+    : "미정 — 다음 위임 전 approach-change 필요";
+  const impact = typeof meta.impact === "string" && meta.impact.trim() !== "" ? meta.impact.trim() : "UNKNOWN";
+  const headShas = [...new Set(result.evidence.map(item => item.head_sha).filter(Boolean))];
+  const lines = [
+    "CRITICAL_REPORT",
+    `- 판정: ${result.status} (${result.code})`,
+    `- 대상(scope): ${result.scope}`,
+    `- PR: ${meta.pr ?? "UNKNOWN"}`,
+    `- Task: ${meta.task ?? "UNKNOWN"}`,
+    `- HEAD: ${headShas.length > 0 ? headShas.join(", ") : "UNKNOWN"}`,
+    `- 문제: 같은 원인(invariant_key: ${result.invariant_key})의 반복 실패`,
+    `- 반복 횟수: ${result.occurrences ?? 0}회 (invariant_key: ${result.invariant_key})`,
+    "- 동일 유형 근거:",
+    ...result.evidence.map(item => (
+      `  - #${item.seq} ${item.ts} source=${item.source} head_sha=${item.head_sha ?? "UNKNOWN"} strategy=${item.strategy}`
+    )),
+    `- 기존 수정 전략: ${priorStrategies(result.evidence)}`,
+    `- 영향: ${impact}`,
+    `- 중단 범위: ${result.code === "RELEASE_BLOCKER" ? "이 대상(scope)의 자동 진행 전체" : "같은 원인(invariant_key)의 자동 재시도"}`,
+    "- 근본 원인 확인: UNKNOWN (장부에 확인 여부 입력 항목이 없음)",
+    `- 새 해결 전략: ${newStrategy}`,
+    `- Owner 결정 필요: ${meta.ownerDecisionRequired === true}`,
+    "- 이 보고는 Owner 승인 요청이 아닙니다. 같은 원인의 반복 실패로 자동 재시도를 멈췄다는 기계 생성 기록입니다.",
+    "- 다음 위임 전 approach-change(전략 변경 기록)가 필요합니다. 같은 전략으로 다시 수정하지 마십시오.",
+  ];
+  return lines.join("\n");
+}
+
 export function recordClear() {
   throw fail(
     "clear_owner_recovery_required",
