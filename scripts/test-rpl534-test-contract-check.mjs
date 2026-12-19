@@ -569,8 +569,117 @@ const cliCases = [
   }],
 ];
 
+// RPL-534 사례 3(Owner B안): 테스트 실행 설정 기본값 변경은 BLOCK이다. 근거 줄이 있으면 PASS_JUSTIFIED.
+// 러너 원본 일부(기본값 줄 포함). 기본값과 무관한 줄도 함께 둬서 무관한 변경의 통과를 본다.
+const RUNNER_BASE = [
+  "import { readFileSync } from 'node:fs';",
+  'const DEFAULT_JOBS = 4;',
+  'const MAX_JOBS = 16;',
+  'const TAIL_LINES = 60;',
+  'function helper(line) {',
+  '  return line.trim();',
+  '}',
+  'const opts = {',
+  "    scriptsDir: join(repoRoot, 'scripts'),",
+  "    exclusions: join(here, 'test-exclusions.txt'),",
+  "    timeouts: join(here, 'test-timeouts.txt'),",
+  '    timeoutSec: 300,',
+  '    jobs: 4,',
+  '};',
+];
+const configCases = [
+  // 타임아웃 기본값을 늘려 실패를 숨기는 사례: BLOCK.
+  ['FX-RPL534-C3-TIMEOUT-DEFAULT-RAISED-BLOCK', () => {
+    const head = RUNNER_BASE.map(l => (l === '    timeoutSec: 300,' ? '    timeoutSec: 3000,' : l));
+    const result = realRepoCheck('scripts/ci/run-all-tests.mjs', RUNNER_BASE, head);
+    assert.equal(result.status, 'FAIL', JSON.stringify(result.violations));
+    assert.equal(result.violations.find(v => v.code === 'TEST_CONFIG_CHANGED').severity, 'BLOCK');
+  }],
+  // 러너 상수 변경(직렬 풀 크기 기본값 상향): BLOCK.
+  ['FX-RPL534-C3-JOBS-CONST-RAISED-BLOCK', () => {
+    const head = RUNNER_BASE.map(l => (l === 'const MAX_JOBS = 16;' ? 'const MAX_JOBS = 64;' : l));
+    assert.equal(realRepoCheck('scripts/ci/run-all-tests.mjs', RUNNER_BASE, head).status, 'FAIL');
+  }],
+  // 기본 옵션의 제외 목록 파일 경로를 바꿔 테스트 목록을 우회: BLOCK.
+  ['FX-RPL534-C3-EXCLUSION-PATH-SWAP-BLOCK', () => {
+    const head = RUNNER_BASE.map(l => (l.includes("join(here, 'test-exclusions.txt')") ? "    exclusions: join(here, 'empty.txt')," : l));
+    assert.equal(realRepoCheck('scripts/ci/run-all-tests.mjs', RUNNER_BASE, head).status, 'FAIL');
+  }],
+  // 러너 로직 줄(기본값 아님) 변경: 통과.
+  ['FX-RPL534-C3-RUNNER-LOGIC-UNRELATED-PASS', () => {
+    const head = RUNNER_BASE.map(l => (l === '  return line.trim();' ? '  return line.trim().toLowerCase();' : l));
+    const result = realRepoCheck('scripts/ci/run-all-tests.mjs', RUNNER_BASE, head);
+    assert.equal(hasCode(result, 'TEST_CONFIG_CHANGED'), false);
+    assert.equal(result.status, 'PASS');
+  }],
+  // 러너 주석만 변경: 통과.
+  ['FX-RPL534-C3-RUNNER-COMMENT-ONLY-PASS', () => {
+    const head = ['// 설명 추가', ...RUNNER_BASE];
+    assert.equal(realRepoCheck('scripts/ci/run-all-tests.mjs', RUNNER_BASE, head).status, 'PASS');
+  }],
+  // 제외 목록에 실패 테스트 추가: BLOCK.
+  ['FX-RPL534-C3-EXCLUSION-ADDED-BLOCK', () => {
+    const base = ['# 제외 목록', 'test-other.mjs  # 네트워크 필요'];
+    const head = [...base, 'test-failing.mjs  # 실패 숨김'];
+    const result = realRepoCheck('scripts/ci/test-exclusions.txt', base, head);
+    assert.equal(result.status, 'FAIL');
+    assert.equal(result.violations.find(v => v.code === 'TEST_CONFIG_CHANGED').severity, 'BLOCK');
+  }],
+  // 직렬 목록·꼬리 목록 항목 추가: BLOCK.
+  ['FX-RPL534-C3-SERIAL-AND-TAIL-ADDED-BLOCK', () => {
+    assert.equal(realRepoCheck('scripts/ci/test-serial.txt', ['# 직렬'], ['# 직렬', 'test-x.sh  # 사유']).status, 'FAIL');
+    assert.equal(realRepoCheck('scripts/ci/test-tail.txt', ['# 꼬리'], ['# 꼬리', 'test-y.mjs  # 사유']).status, 'FAIL');
+  }],
+  // 목록 파일의 주석만 변경: 통과.
+  ['FX-RPL534-C3-LIST-COMMENT-ONLY-PASS', () => {
+    const base = ['# 제외 목록', 'test-other.mjs  # 네트워크 필요'];
+    const head = ['# 제외 목록(정정: 사유 문구만 다듬음)', 'test-other.mjs  # 네트워크 필요'];
+    assert.equal(realRepoCheck('scripts/ci/test-exclusions.txt', base, head).status, 'PASS');
+  }],
+  // 목록 파일을 실행 대상 밖으로 이름 변경(키가 사라짐): BLOCK.
+  ['FX-RPL534-C3-LIST-RENAMED-AWAY-BLOCK', () => {
+    const base = ['test-other.mjs  # 네트워크 필요'];
+    const result = checkRealRange({ 'scripts/ci/test-exclusions.txt': base }, dir => {
+      gitIn(dir, ['mv', 'scripts/ci/test-exclusions.txt', 'scripts/ci/test-exclusions-old.txt']);
+    });
+    assert.equal(result.status, 'FAIL');
+  }],
+  // 정당한 설정 변경: 근거 줄이 있으면 PASS_JUSTIFIED(기존 근거 줄 경로 재사용).
+  ['FX-RPL534-C3-LIST-CHANGE-WITH-JUSTIFICATION-PASS', () => {
+    const base = ['# 목록'];
+    const reason = 'feat: 새 테스트 타임아웃\n\n테스트 계약 변경 근거: 신규 테스트가 300초 기본값보다 오래 걸려 상향\n';
+    const result = checkRealRange({ 'scripts/ci/test-timeouts.txt': base }, dir => {
+      writeLines(dir, 'scripts/ci/test-timeouts.txt', ['# 목록', 'test-new.sh  600  # 로컬 실측 9분']);
+    }, reason);
+    assert.equal(result.status, 'PASS_JUSTIFIED');
+  }],
+  // 기존 테스트 기대값 변경(ADVISORY)은 설정 검사에 걸리지 않는다.
+  ['FX-RPL534-C3-ASSERT-EXPECTATION-STAYS-ADVISORY', () => {
+    const result = realRepoCheck('scripts/test-c3-expect.mjs', ['assert.equal(a, 1);'], ['assert.equal(a, 2);']);
+    assert.equal(hasCode(result, 'TEST_CONFIG_CHANGED'), false);
+    assertAdvisory(result, 'EXPECTATION_ONLY_CHANGE', 'C3 expectation');
+  }],
+];
+
+const cliConfigCases = [
+  // CLI 종료 코드: 제외 목록 추가는 exit 1, 근거 줄이 있으면 exit 0.
+  ['FX-RPL534-C3-CLI-EXCLUSION-EXIT1-AND-JUSTIFIED-EXIT0', () => {
+    const base = { 'scripts/ci/test-exclusions.txt': ['# 제외'] };
+    const blocked = runRealCli(base, dir => {
+      writeLines(dir, 'scripts/ci/test-exclusions.txt', ['# 제외', 'test-failing.mjs  # 실패 숨김']);
+    });
+    assert.equal(blocked.status, 1, blocked.stdout + blocked.stderr);
+    assert.match(blocked.stdout, /\[BLOCK\] TEST_CONFIG_CHANGED scripts\/ci\/test-exclusions\.txt/);
+    const justified = runRealCli(base, dir => {
+      writeLines(dir, 'scripts/ci/test-exclusions.txt', ['# 제외', 'test-net.mjs  # 네트워크 필요']);
+    }, 'chore: 네트워크 테스트 제외\n\n테스트 계약 변경 근거: 외부 API 불가 환경 전용 테스트 제외\n');
+    assert.equal(justified.status, 0, justified.stdout + justified.stderr);
+    assert.match(justified.stdout, /test-contract check: PASS_JUSTIFIED \(block 1, advisory 0\)/);
+  }],
+];
+
 const failures = [];
-const all = [...cases, ...realCases, ...cliCases];
+const all = [...cases, ...realCases, ...cliCases, ...configCases, ...cliConfigCases];
 for (const [id, run] of all) {
   try {
     run();

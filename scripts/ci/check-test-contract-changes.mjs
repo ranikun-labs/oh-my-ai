@@ -3,6 +3,8 @@
 // 등급은 두 가지다. 강제 범위는 Owner 결정(B안)으로 줄였다.
 //  - BLOCK(CI 실패): 테스트 파일 삭제, 실행 대상(scripts/test-*) 밖으로 이름 변경.
 //    판정은 git diff --name-status -z -M -C 메타데이터만 쓴다(Unified Diff 파서와 독립).
+//    테스트 실행 설정 기본값 변경(RPL-534 사례 3): 러너 기본값 줄과 실행 목록(타임아웃·제외·직렬·꼬리)의
+//    항목을 경로·키 기준으로 비교한다. 고정 Base와 HEAD의 원문끼리 비교하므로 diff 파서에 기대지 않는다.
 //  - ADVISORY(안내, exit 0): 테스트 케이스 수 감소, skip/only/todo 추가, 기대값 줄만 바뀐 변경 등 휴리스틱.
 //    휴리스틱 로직은 그대로 두고 등급만 낮췄다. 테스트 실행 의미 전체를 정규식으로 분석하지 않는다.
 // 판정 입력은 고정 Base(merge-base)와 HEAD의 실제 파일 원문이다. diff는 변경 위치만 준다.
@@ -28,7 +30,20 @@ const SKIP_OPTION = /\b(?:skip|only|todo)\s*:\s*(?!false\b)\S|\{\s*(?:skip|only|
 const CASE_START = /\b(?:test|it|describe)\s*\(/g;
 const ASSERT_LIKE = /\b(?:assert|expect|equal|deepEqual|strictEqual|deepStrictEqual|match|ok)\b|===|!==|\.toBe\(|\.toEqual\(/;
 // BLOCK으로 치는 코드. 나머지 코드는 ADVISORY다(Owner 결정 B안).
-const BLOCK_CODES = new Set(['TEST_FILE_DELETED', 'TEST_FILE_MOVED_OUT']);
+const BLOCK_CODES = new Set(['TEST_FILE_DELETED', 'TEST_FILE_MOVED_OUT', 'TEST_CONFIG_CHANGED']);
+// 테스트 실행 설정 파일. 러너가 기본값으로 읽는 목록이다. 경로 기준으로 비교한다.
+export const RUNNER_FILE = 'scripts/ci/run-all-tests.mjs';
+export const TEST_LIST_FILES = [
+  'scripts/ci/test-timeouts.txt',
+  'scripts/ci/test-exclusions.txt',
+  'scripts/ci/test-serial.txt',
+  'scripts/ci/test-tail.txt',
+];
+export const CONFIG_PATHS = [RUNNER_FILE, ...TEST_LIST_FILES];
+// 러너 기본값 키: 최상위 상수(대문자)와 기본 옵션 객체(4칸 들여쓰기)의 키만 본다.
+// 나머지 로직 줄 변경은 기본값이 아니므로 차단하지 않는다.
+const RUNNER_DEFAULT_CONST = /^const (?:[A-Z][A-Z0-9_]*|envJobs) =/;
+const RUNNER_DEFAULT_KEY = /^ {4}(?:scriptsDir|exclusions|timeouts|serialFile|tailFile|timeoutSec|jobs):/;
 const HUNK_HEADER = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
 
 function isBlank(line) {
@@ -102,9 +117,13 @@ function skipViolated(content) {
 // files: [{ path, oldPath, status, added, removed, addedLines, deletionBoundaries, headText?, baseText? }] (ADVISORY 전용)
 // commitMessages: string[] (PR 범위의 커밋 전체 메시지)
 // nameStatus: parseNameStatusZ 결과 (BLOCK 전용). 없으면 files의 status로 만든다(단위 테스트 입력).
-export function analyzeTestContractChanges(files, commitMessages = [], nameStatus = null) {
-  // BLOCK은 name-status 메타데이터만으로 판정한다. Unified Diff 파서 결과는 BLOCK에 쓰지 않는다.
-  const violations = judgeBlocks(nameStatus ?? deriveNameStatus(files));
+// configSnapshots: [{ path, baseText, headText }] (CONFIG_PATHS 각 경로의 Base·HEAD 원문, 없으면 null). 없으면 설정 검사를 건너뛴다.
+export function analyzeTestContractChanges(files, commitMessages = [], nameStatus = null, configSnapshots = []) {
+  // BLOCK은 name-status 메타데이터와 설정 파일 원문 비교로만 판정한다. Unified Diff 파서 결과는 BLOCK에 쓰지 않는다.
+  const violations = [
+    ...judgeBlocks(nameStatus ?? deriveNameStatus(files)),
+    ...judgeConfigBlocks(configSnapshots),
+  ];
   for (const file of files) {
     if (file.status === 'deleted') continue;
     if (!TEST_PATH.test(file.path)) continue;
@@ -251,6 +270,52 @@ export function judgeBlocks(entries) {
   return violations;
 }
 
+// 설정 파일에서 판정에 쓰는 키 줄만 뽑는다.
+// 러너: 대문자 상수와 기본 옵션 키 줄. 목록 파일: 주석·빈 줄을 뺀 항목 줄(형식은 러너 파서가 정한다).
+export function configKeys(path, text) {
+  if (text === null || text === undefined) return [];
+  const lines = text.split('\n');
+  if (path === RUNNER_FILE) {
+    return lines
+      .filter(raw => RUNNER_DEFAULT_CONST.test(raw) || RUNNER_DEFAULT_KEY.test(raw))
+      .map(raw => raw.trim());
+  }
+  return lines.map(raw => raw.trim()).filter(line => line && !line.startsWith('#'));
+}
+
+// 설정 키의 다중집합 차이(a에만 있는 항목, 개수 기준).
+function multisetMinus(a, b) {
+  const counts = new Map();
+  for (const item of b) counts.set(item, (counts.get(item) ?? 0) + 1);
+  const out = [];
+  for (const item of a) {
+    const left = counts.get(item) ?? 0;
+    if (left > 0) counts.set(item, left - 1);
+    else out.push(item);
+  }
+  return out;
+}
+
+// 설정 파일 기본값 변경 BLOCK. 경로 기준으로 Base와 HEAD의 키 줄을 비교한다.
+// 주석·공백·들여쓰기만 바뀐 것은 키가 같으므로 통과한다. 키가 생기거나 없어지거나 값이 바뀌면 차단한다.
+export function judgeConfigBlocks(snapshots) {
+  const violations = [];
+  for (const snap of snapshots) {
+    const base = configKeys(snap.path, snap.baseText);
+    const head = configKeys(snap.path, snap.headText);
+    const added = multisetMinus(head, base);
+    const removed = multisetMinus(base, head);
+    if (added.length === 0 && removed.length === 0) continue;
+    const sample = [...added.map(l => `+ ${l}`), ...removed.map(l => `- ${l}`)].slice(0, 2).join(' | ');
+    violations.push({
+      path: snap.path,
+      code: 'TEST_CONFIG_CHANGED',
+      detail: `테스트 실행 설정 기본값·목록 변경(추가 ${added.length}, 제거 ${removed.length}): ${sample}`,
+    });
+  }
+  return violations;
+}
+
 // nameStatus가 없을 때(단위 테스트 입력) files의 status로 항목을 만든다.
 function deriveNameStatus(files) {
   return files.map(file => {
@@ -286,7 +351,13 @@ export function checkRange({ cwd = repoRoot, base, head }) {
     headText: file.status === 'deleted' ? null : showOrNull(cwd, head, file.path),
     baseText: file.status === 'added' ? null : showOrNull(cwd, mergeBase, file.oldPath),
   }));
-  return analyzeTestContractChanges(files, messages, nameStatus);
+  // 설정 파일은 경로마다 Base·HEAD 원문을 직접 비교한다(추가·삭제·이름 변경 모두 경로가 사라지거나 생겨 잡힌다).
+  const configSnapshots = CONFIG_PATHS.map(path => ({
+    path,
+    baseText: showOrNull(cwd, mergeBase, path),
+    headText: showOrNull(cwd, head, path),
+  }));
+  return analyzeTestContractChanges(files, messages, nameStatus, configSnapshots);
 }
 
 function parseArgs(argv) {
@@ -310,7 +381,7 @@ function main() {
   console.log(`test-contract check: ${result.status} (block ${result.blockCount}, advisory ${result.advisoryCount})`);
   if (result.status === 'FAIL') {
     console.error(
-      '::error::테스트 파일 삭제 또는 실행 대상 밖 이동이 감지됐다. 되돌리거나 커밋 본문에 "테스트 계약 변경 근거: <사유>" 줄을 같은 줄 사유와 함께 추가하라(작성자 자기 선언).',
+      '::error::테스트 파일 삭제, 실행 대상 밖 이동, 또는 테스트 실행 설정 기본값·목록 변경이 감지됐다. 되돌리거나 커밋 본문에 "테스트 계약 변경 근거: <사유>" 줄을 같은 줄 사유와 함께 추가하라(작성자 자기 선언, Owner 확인 대상).',
     );
     process.exit(1);
   }
