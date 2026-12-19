@@ -16,16 +16,22 @@ function createCliFailureLedger(lease, options) {
   const anchor = resolveLedgerAnchor(worktreePath);
   const ledgerOptions = { stateRootOverride: options.stateRootOverride, env: options.env };
   const scope = lease.taskId;
+  // The last STOP or CHECKPOINT the gate returned. The in-runner gate call reports through this (see main).
+  let lastBlock = null;
   // Returns the first STOP or CHECKPOINT decision, or null when the Writer run may start. Throws on any read error.
   const gate = () => {
     for (const cwd of [anchor, worktreePath]) {
       const decision = evaluateScopeFailures(cwd, { scope }, ledgerOptions);
-      if (decision.status !== "ALLOW") return decision;
+      if (decision.status !== "ALLOW") {
+        lastBlock = decision;
+        return decision;
+      }
     }
     return null;
   };
   return {
     gate,
+    lastBlockCode: () => lastBlock?.code ?? null,
     deps: {
       failureLedger: { record: input => recordFailure(anchor, input, ledgerOptions) },
       // RPL-542 M-01: the runner calls this again while it holds the Writer lock, right before spawn.
@@ -41,6 +47,13 @@ const NEXT_ACTION = {
   STOP: "Owner: 새 전략을 approach-change로 기록하면 이 작업의 Writer 실행이 다시 허용된다. AI는 실행하지 않는다.",
   CHECKPOINT: "독립 설계 재검토 필요: approach-change로 해제할 수 없다. AI는 재시도하지 않는다.",
 };
+// RPL-534 사례 6: 출시 차단은 approach-change로 풀리지 않는다. 일반 STOP 문구를 쓰면 잘못 안내하므로 따로 둔다.
+const RELEASE_BLOCKER_NEXT_ACTION = "출시 차단: Owner 결정 전까지 Writer 실행 금지. AI는 재시도하지 않는다.";
+
+function nextActionOf(status, code) {
+  if (code === "RELEASE_BLOCKER") return RELEASE_BLOCKER_NEXT_ACTION;
+  return NEXT_ACTION[status];
+}
 
 const RUN_USAGE = "Usage: node scripts/cross-runtime-codex-run.mjs --request <json> --prompt <txt> --role <role>";
 const RUN_FLAGS = new Set(["--request", "--prompt", "--role"]);
@@ -62,7 +75,7 @@ function parseRunArgs(args) {
 
 function blockedBeforeSpawn(code, decision) {
   return { status: "BLOCKED", code, ...(decision ? { scope: decision.scope, invariantKey: decision.invariant_key,
-    decision: decision.status, occurrences: decision.occurrences, nextAction: NEXT_ACTION[decision.status] } : {}),
+    decision: decision.status, occurrences: decision.occurrences, nextAction: nextActionOf(decision.status, decision.code) } : {}),
     attemptBoundary: BLOCKED_BOUNDARY };
 }
 
@@ -70,7 +83,7 @@ function criticalReport(scope, result) {
   return { kind: "CRITICAL_REPORT", scope, invariantKey: result.ledgerKey ?? null,
     decision: result.failureLedger.status, occurrences: result.failureLedger.occurrences ?? null,
     // Same follow-up text as the pre-spawn block (STOP vs CHECKPOINT). The report is an Owner input, not an approval request.
-    nextStep: `${NEXT_ACTION[result.failureLedger.status]} (CRITICAL_REPORT는 승인 요청이 아니다.)` };
+    nextStep: `${nextActionOf(result.failureLedger.status, result.failureLedger.code)} (CRITICAL_REPORT는 승인 요청이 아니다.)` };
 }
 
 export async function main(args, run = runCodexRequest, read = readFileSync, options = {}) {
@@ -122,7 +135,9 @@ export async function main(args, run = runCodexRequest, read = readFileSync, opt
   try {
     const result = await run(request, { ...cliDeps, ...(ledger?.deps ?? {}) });
     // A gate block that the runner found under the Writer lock gets the same follow-up text as the pre-spawn block.
-    if (result.status === "BLOCKED" && result.code === "FAILURE_LEDGER_STOP") result.nextAction = NEXT_ACTION.STOP;
+    if (result.status === "BLOCKED" && result.code === "FAILURE_LEDGER_STOP") {
+      result.nextAction = nextActionOf("STOP", ledger?.lastBlockCode() ?? null);
+    }
     if (result.status === "BLOCKED" && result.code === "FAILURE_LEDGER_CHECKPOINT") {
       result.nextAction = NEXT_ACTION.CHECKPOINT;
     }
