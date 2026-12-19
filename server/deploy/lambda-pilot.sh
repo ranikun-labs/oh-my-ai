@@ -24,6 +24,9 @@ SERVER_DIR="$REPO_DIR/server"
 
 TAG_PROJECT="remote-harness-pilot"
 TAG_MANAGED="script"
+# OAuth 모드에서만 인정하는 인프라(Terraform) 소유 로그 그룹 태그 (RPL-446). oauth-lambda-deploy.sh의 소유 기준과 같다.
+OAUTH_TF_TAG_KEY="RanikunRuntime"
+OAUTH_TF_TAG_VALUE="password-dev"
 RESERVED_CONCURRENCY=2     # 동시 실행 상한. 비용 상한이 아니다 (README 참고).
 LOG_RETENTION_DAYS=7
 FUNCTION_TIMEOUT=10        # 초. 근거: Tech Hive 검사 Worker 시간 제한 2초 + 콜드 스타트·직렬화 여유 (런북 §13)
@@ -76,6 +79,8 @@ NAME_EXPLICIT=0         # 1이면 함수 이름을 --name 또는 LAMBDA_PILOT_NA
 [ -n "${LAMBDA_PILOT_NAME:-}" ] && NAME_EXPLICIT=1
 EXTERNAL_ROLE_ARN=""    # --role-arn: 이미 있는 실행 역할 ARN. 지정하면 역할을 만들거나 정책을 쓰지 않는다 (U-10 역할 등)
 EXTERNAL_ROLE=0         # 1이면 EXTERNAL_ROLE_ARN을 쓴다
+NO_FUNCTION_URL=0       # 1이면 Function URL과 공개 호출 권한을 만들지 않는다 (API Gateway 뒤에 둘 때). 허용 호스트를 꼭 준다 (RPL-446)
+ALLOWED_HOSTS_IN="${LAMBDA_PILOT_ALLOWED_HOSTS:-}"   # 허용 호스트 입력(쉼표 목록). 주면 Function URL 호스트 대신 이 값을 쓴다 (RPL-446)
 BETA_MODE_VALUE=""      # 공개 베타 모드(OH_MY_AI_BETA_MODE). 값은 출력하지 않는다 (RPL-357)
 CUR_HOSTS=""
 URL_HOST=""
@@ -112,6 +117,10 @@ usage() {
   --role-arn ARN     이미 있는 실행 역할 ARN(계정 일치). 지정하면 역할을 만들거나 정책을 쓰지 않고, destroy도 지우지 않는다.
                      OAuth 모드에서는 필수다 (DynamoDB 읽기 권한이 있는 역할, 예: U-10 mcp_resource 역할).
   --yes              destroy 확인 문구를 생략한다
+  --no-function-url  Function URL과 공개 호출 권한을 만들지 않는다 (API Gateway 뒤에 둘 때). --allowed-hosts가 필요하다.
+                     Function URL이 이미 있으면 중단한다 (공개 URL을 남기지 않는다. 먼저 delete-url로 지운다).
+  --allowed-hosts H  허용 호스트(쉼표 목록, 또는 LAMBDA_PILOT_ALLOWED_HOSTS). 주면 Function URL 호스트 대신 이 값을 쓴다.
+                     Function URL을 함께 쓰면 그 호스트도 이 목록에 넣어야 한다. 값은 출력하지 않는다.
 
 OAuth MCP 설정 (RPL-545, 기본 꺼짐). 환경변수로 준다. 값은 출력하지 않는다.
   OAUTH_MCP_AUTH=on                        켜기 (on·true·1). off면 끈다. 없으면 함수에 있던 값을 유지한다.
@@ -261,13 +270,26 @@ role_owned() {
   [ "$p" = "$TAG_PROJECT" ] && [ "$m" = "$TAG_MANAGED" ]
 }
 
-log_group_owned() {
+# 이 스크립트가 만든 로그 그룹(Project·ManagedBy 태그).
+log_group_pilot_owned() {
   local arn p m
   arn="arn:aws:logs:$REGION:$ACCOUNT:log-group:$LOG_GROUP"
   p="$(aws_probe aws_cli logs list-tags-for-resource --resource-arn "$arn" --query tags.Project --output text)" || die "로그 그룹 태그를 읽지 못했습니다."
   m="$(aws_probe aws_cli logs list-tags-for-resource --resource-arn "$arn" --query tags.ManagedBy --output text)" || die "로그 그룹 태그를 읽지 못했습니다."
   [ "$p" = "$TAG_PROJECT" ] && [ "$m" = "$TAG_MANAGED" ]
 }
+
+# OAuth 모드에서만: Terraform이 만든 로그 그룹(RanikunRuntime=password-dev 태그)을 소유로 인정한다 (RPL-446).
+# 보관 기간 쓰기는 ensure_log_group이 따로 막는다.
+log_group_oauth_tf_owned() {
+  local arn r
+  [ "$OAUTH_ON" -eq 1 ] || return 1
+  arn="arn:aws:logs:$REGION:$ACCOUNT:log-group:$LOG_GROUP"
+  r="$(aws_probe aws_cli logs list-tags-for-resource --resource-arn "$arn" --query "tags.$OAUTH_TF_TAG_KEY" --output text)" || die "로그 그룹 태그를 읽지 못했습니다."
+  [ "$r" = "$OAUTH_TF_TAG_VALUE" ]
+}
+
+log_group_owned() { log_group_pilot_owned || log_group_oauth_tf_owned; }
 
 # Budgets는 이름과 필터(TagKeyValue)가 모두 맞아야 소유로 본다.
 budget_owned() {
@@ -551,6 +573,11 @@ EOF
 ensure_log_group() {
   if log_group_exists; then
     log "로그 그룹 존재: $LOG_GROUP (소유 확인 통과)"
+    if ! log_group_pilot_owned; then
+      # Terraform 소유(OAuth 모드)면 보관 기간을 바꾸지 않는다. 인프라 쪽 값이 정본이다 (RPL-446).
+      log "인프라 소유 로그 그룹: 보관 기간은 기존 값을 그대로 둔다"
+      return 0
+    fi
   else
     aws_cli logs create-log-group --log-group-name "$LOG_GROUP" \
       --tags "Project=$TAG_PROJECT,ManagedBy=$TAG_MANAGED"
@@ -650,6 +677,28 @@ verify_deploy_sha() {
   log "배포 SHA 확인 통과: src=$DEPLOY_SHA"
 }
 
+# 허용 호스트 입력 검사 (RPL-446). 값은 출력하지 않는다. 호스트 문자(영숫자·점·하이픈)와 쉼표만 통과한다.
+validate_allowed_hosts_input() {
+  [ -n "$ALLOWED_HOSTS_IN" ] || return 0
+  [[ "$ALLOWED_HOSTS_IN" =~ ^[A-Za-z0-9.-]+(,[A-Za-z0-9.-]+)*$ ]] \
+    || die "허용 호스트 형식이 올바르지 않습니다 (호스트명을 쉼표로 구분). 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
+  mask_host "$ALLOWED_HOSTS_IN"
+}
+
+# URL 없는 배포는 허용 호스트가 필수다. Function URL 호스트로 대신할 수 없다 (RPL-446). 쓰기 전에 확인한다.
+validate_url_mode() {
+  if [ "$NO_FUNCTION_URL" -eq 1 ] && [ -z "$ALLOWED_HOSTS_IN" ]; then
+    die "--no-function-url에는 --allowed-hosts(또는 LAMBDA_PILOT_ALLOWED_HOSTS)가 필요합니다. 아무것도 바꾸지 않았습니다."
+  fi
+}
+
+# URL 생략 모드에서 Function URL이 남아 있으면 중단한다. 공개 URL을 그대로 두지 않는다. 읽기만 한다.
+preflight_url_mode() {
+  if [ "$NO_FUNCTION_URL" -eq 1 ] && url_exists; then
+    die "--no-function-url인데 Function URL이 이미 있습니다. 공개 URL을 남기지 않으려면 먼저 delete-url로 지우세요. 아무것도 바꾸지 않았습니다."
+  fi
+}
+
 ensure_url() {
   if ! url_exists; then
     aws_cli lambda create-function-url-config --function-name "$NAME" --auth-type NONE >/dev/null
@@ -741,7 +790,11 @@ print_deploy_summary() {
   conc="$(read_concurrency)"
   log "배포 결과 (리전 $REGION)"
   log "  함수 ARN: $arn"
-  log "  Function URL: https://$URL_HOST/"
+  if [ -n "$URL_HOST" ]; then
+    log "  Function URL: https://$URL_HOST/"
+  else
+    log "  Function URL: 없음 (--no-function-url)"
+  fi
   log "  동시 실행 상한(reserved): $conc"
   log "  토큰: 출력하지 않는다. 로컬 파일은 fetch-token으로 만든다."
   log "  배포 SHA: src=$DEPLOY_SHA"
@@ -753,13 +806,19 @@ cmd_deploy() {
   require_cmd aws zip npm node openssl git tar
   DEPLOY_SHA="$(deploy_source_sha)"
   check_package_inputs_clean
+  validate_allowed_hosts_input
+  validate_url_mode
+  # OAuth 설정은 소유 확인 전에 정한다. TF 소유 로그 그룹 인정 여부가 OAuth 모드에 달려 있다 (RPL-446). 읽기만 한다.
+  local oauth_exists=0
+  if function_exists; then oauth_exists=1; fi
+  resolve_oauth_env "$oauth_exists"
   preflight_deploy_ownership
+  preflight_url_mode
   if function_exists; then guard_not_stopped; fi
   # 공개 베타 설정은 쓰기 전에 정한다(빈 허용 목록 거부 포함). 함수 존재 여부는 읽기만 한다.
   local know_exists=0
   if function_exists; then know_exists=1; fi
   resolve_knowledge_env "$know_exists"
-  resolve_oauth_env "$know_exists"
   build_package
   smoke_check_package
   WROTE_ANY=1   # 역할·로그 그룹 쓰기가 시작된다. 이후 실패 문구는 "갱신됐을 수 있다"를 쓴다.
@@ -780,7 +839,9 @@ cmd_deploy() {
   fi
 
   resolve_github_token "$exists"
-  write_env_file "$cur_host"
+  # 시작 시점 허용 호스트: 입력이 있으면 그 값, 없으면 함수에 있던 값. URL 모드에서 입력이 없으면 아래에서 URL 호스트로 맞춘다.
+  if [ -n "$ALLOWED_HOSTS_IN" ]; then CUR_HOSTS="$ALLOWED_HOSTS_IN"; fi
+  write_env_file "$CUR_HOSTS"
   if [ "$exists" -eq 1 ]; then
     # 코드 업로드 직전 한 번 더 확인한다. 시작 확인 뒤 정지가 들어온 경쟁 구간을 줄인다.
     guard_not_stopped
@@ -792,14 +853,18 @@ cmd_deploy() {
     record "동시 실행 상한 $RESERVED_CONCURRENCY"
   fi
 
-  ensure_url
-  ensure_url_permission
-
-  # URL 호스트가 허용 목록과 다르면 맞춘다. 허용 목록이 비어 있는 동안 핸들러는 고정 500을 낸다 (fail closed).
-  if [ "$URL_HOST" != "$CUR_HOSTS" ]; then
-    write_env_file "$URL_HOST"
-    apply_config
-    CUR_HOSTS="$URL_HOST"
+  if [ "$NO_FUNCTION_URL" -eq 1 ]; then
+    log "Function URL 생략 (--no-function-url): 공개 호출 URL·권한을 만들지 않는다"
+  else
+    ensure_url
+    ensure_url_permission
+    # 입력이 없을 때만 Function URL 호스트를 허용 목록으로 맞춘다. 입력이 있으면 그 값을 그대로 쓴다 (RPL-446).
+    # 허용 목록이 비어 있는 동안 핸들러는 고정 500을 낸다 (fail closed).
+    if [ -z "$ALLOWED_HOSTS_IN" ] && [ "$URL_HOST" != "$CUR_HOSTS" ]; then
+      write_env_file "$URL_HOST"
+      apply_config
+      CUR_HOSTS="$URL_HOST"
+    fi
   fi
 
   ensure_budgets
@@ -816,10 +881,13 @@ cmd_deploy() {
 # 배포 전 설정 검사 (RPL-545). AWS 읽기만 하고 아무것도 쓰지 않는다.
 cmd_check_config() {
   check_account
+  validate_allowed_hosts_input
+  validate_url_mode
   local exists=0
   if function_exists; then exists=1; fi
-  preflight_deploy_ownership
   resolve_oauth_env "$exists"
+  preflight_deploy_ownership
+  preflight_url_mode
   if [ "$OAUTH_ON" -eq 1 ]; then
     log "설정 검사 통과 (AWS 쓰기 없음): OAuth MCP 켬, 실행 역할 지정, 함수 $NAME (리전 $REGION)"
   else
@@ -1013,6 +1081,8 @@ parse_options() {
       --token-file) need_value "$@"; TOKEN_FILE="$2"; shift 2 ;;
       --role-arn) need_value "$@"; EXTERNAL_ROLE_ARN="$2"; shift 2 ;;
       --skip-role-write) SKIP_ROLE_WRITE=1; shift ;;
+      --no-function-url) NO_FUNCTION_URL=1; shift ;;
+      --allowed-hosts) need_value "$@"; ALLOWED_HOSTS_IN="$2"; shift 2 ;;
       --yes) ASSUME_YES=1; shift ;;
       -h|--help) usage; exit 0 ;;
       *) die "알 수 없는 옵션입니다 (값은 출력하지 않는다). 사용법은 -h로 확인하세요." ;;

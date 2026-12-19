@@ -24,6 +24,7 @@ const TABLE_ACCOUNT = "example-account-status-table";
 const MCP_HOST = "abc123.lambda-url.ap-northeast-2.on.aws"; // 가짜 Function URL 호스트 (fake aws가 돌려준다)
 const EXISTING_TOKEN = "existing-token-for-test-0001";
 const ALLOWLIST = "example-owner/example-repo";
+const API_HOST = "mcp.example.invalid"; // 커스텀 도메인 시험 값 (RPL-446: API Gateway 뒤 호스트)
 const HEAD_SHA = spawnSync("git", ["-C", ROOT, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
 
 const ONE = {
@@ -103,9 +104,14 @@ case "$SVC:$SUB" in
   iam:create-role|iam:put-role-policy|iam:delete-role|iam:delete-role-policy)
     touch "$S/iam-write"; echo '{}' ;;
   logs:describe-log-groups)
-    if [ -f "$S/lg" ]; then echo "$FAKE_LOG_GROUP"; fi ;;
+    if [ "$FAKE_LG_EXISTS" = "1" ] || [ -f "$S/lg" ]; then echo "$FAKE_LOG_GROUP"; fi ;;
   logs:list-tags-for-resource)
-    case "$*" in *ManagedBy*) echo script ;; *) echo remote-harness-pilot ;; esac ;;
+    # FAKE_LOG_TF=1이면 Terraform 소유 로그 그룹(RanikunRuntime 태그만 있음)을 흉내 낸다 (RPL-446).
+    if [ "$FAKE_LOG_TF" = "1" ]; then
+      case "$*" in *RanikunRuntime*) echo "$FAKE_LOG_TF_VALUE" ;; *) echo None ;; esac
+    else
+      case "$*" in *ManagedBy*) echo script ;; *) echo remote-harness-pilot ;; esac
+    fi ;;
   logs:create-log-group)
     touch "$S/lg" ;;
   logs:put-retention-policy)
@@ -164,6 +170,9 @@ function run(ctx, args, { fnExists = 0, url = 0, extraEnv = {} } = {}) {
     FAKE_ROLE_EXISTS: "1",
     FAKE_ROLE_NAME: NAME,
     FAKE_LOG_GROUP: `/aws/lambda/${NAME}`,
+    FAKE_LG_EXISTS: "0",
+    FAKE_LOG_TF: "0",
+    FAKE_LOG_TF_VALUE: "password-dev",
     FAKE_DESC: `src=${HEAD_SHA}`,
     ...extraEnv,
   };
@@ -311,4 +320,96 @@ test("지정한 역할 ARN과 실제 역할이 다르면 쓰기 전에 중단한
   assert.notEqual(r.status, 0);
   assert.doesNotMatch(r.calls, WRITE);
   assert.doesNotMatch(r.calls, IAM_WRITE);
+});
+
+// RPL-446: Owner 배포 경로 차단 3건(B1·B2·B3)의 FAIL→PASS 시험.
+const TF_LOG = { FAKE_LG_EXISTS: "1", FAKE_LOG_TF: "1" };
+
+test("B1 FAIL→PASS: OAuth 모드에서 Terraform 소유 로그 그룹(RanikunRuntime 태그)을 허용하고 보관 기간은 건드리지 않는다", () => {
+  const ctx = setup();
+  const r = run(ctx, DEPLOY, { extraEnv: { ...ONE, ...TF_LOG } });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /인프라 소유 로그 그룹/);
+  assert.doesNotMatch(r.calls, /CALL .* logs create-log-group/, "기존 로그 그룹을 새로 만들면 안 된다");
+  assert.doesNotMatch(r.calls, /CALL .* logs put-retention-policy/, "인프라 소유 로그 그룹의 보관 기간을 바꾸면 안 된다");
+  assert.match(r.calls, /CALL .* create-function /, "함수 생성 경로까지 가야 한다");
+});
+
+test("B1 경계: 같은 TF 로그 그룹이라도 태그 값이 다르면 OAuth 모드에서도 거부한다 (쓰기 전 중단)", () => {
+  const ctx = setup();
+  const r = run(ctx, DEPLOY, { extraEnv: { ...ONE, ...TF_LOG, FAKE_LOG_TF_VALUE: "other-runtime" } });
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, WRITE);
+  assert.doesNotMatch(r.calls, IAM_WRITE);
+});
+
+test("B1 경계: OAuth를 끈 기본 경로는 TF 소유 로그 그룹을 여전히 거부한다 (쓰기 전 중단)", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--name", NAME], { extraEnv: TF_LOG });
+  assert.notEqual(r.status, 0);
+  assert.match(r.out, /이 스크립트가 만든 리소스가 아닙니다/);
+  assert.doesNotMatch(r.calls, WRITE);
+  assert.doesNotMatch(r.calls, IAM_WRITE);
+});
+
+const NO_URL_DEPLOY = ["deploy", "--account", ACCOUNT, "--name", NAME, "--no-function-url", "--allowed-hosts", API_HOST];
+
+test("B2 FAIL→PASS: --no-function-url이면 Function URL·공개 호출 권한을 만들지 않는다", () => {
+  const ctx = setup();
+  const r = run(ctx, NO_URL_DEPLOY);
+  assert.equal(r.status, 0, r.out);
+  assert.doesNotMatch(r.calls, /CALL .* lambda create-function-url-config/, "URL 설정을 만들면 안 된다");
+  assert.doesNotMatch(r.calls, /CALL .* lambda add-permission/, "공개 호출 권한을 추가하면 안 된다");
+  assert.match(r.out, /Function URL 생략/);
+  assert.match(r.calls, /CALL .* create-function /, "함수 생성은 그대로 한다");
+});
+
+test("B2 기본 경로: --no-function-url을 주지 않으면 URL과 공개 권한을 그대로 만든다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--name", NAME]);
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.calls, /CALL .* lambda create-function-url-config/);
+  assert.match(r.calls, /CALL .* lambda add-permission/);
+});
+
+test("B2/B3: --no-function-url에 허용 호스트가 없으면 쓰기 전에 중단한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--name", NAME, "--no-function-url"]);
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, WRITE);
+  assert.doesNotMatch(r.calls, IAM_WRITE);
+  assert.equal(r.written, null);
+});
+
+test("B2: --no-function-url인데 Function URL이 이미 있으면 쓰기 전에 중단한다 (공개 URL 방치 금지)", () => {
+  const ctx = setup();
+  const r = run(ctx, NO_URL_DEPLOY, { url: 1 });
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, WRITE);
+  assert.doesNotMatch(r.calls, IAM_WRITE);
+  assert.equal(r.written, null);
+});
+
+test("B2/B3 값 검사: 허용 호스트 형식이 틀리면 쓰기 전에 중단하고 값을 출력하지 않는다", () => {
+  const ctx = setup();
+  const bad = "bad host;drop";
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--name", NAME, "--allowed-hosts", bad]);
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, WRITE);
+  assert.equal(r.out.includes(bad), false, "오류 문구에 입력 값이 나오면 안 된다");
+});
+
+test("B3 FAIL→PASS: 허용 호스트 입력이 있으면 Function URL 호스트로 덮어쓰지 않는다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--name", NAME, "--allowed-hosts", API_HOST]);
+  assert.equal(r.status, 0, r.out);
+  assert.equal(r.written.REMOTE_HARNESS_ALLOWED_HOSTS, API_HOST, "입력 호스트가 허용 목록이어야 한다");
+  assert.doesNotMatch(r.calls, /CALL .* update-function-configuration/, "입력 값이 이미 들어갔으니 URL 호스트로 다시 쓰지 않는다");
+});
+
+test("B3 FAIL→PASS: 허용 호스트 입력(환경변수)도 같은 결과를 낸다 (URL 생략 모드)", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--name", NAME, "--no-function-url"], { extraEnv: { LAMBDA_PILOT_ALLOWED_HOSTS: API_HOST } });
+  assert.equal(r.status, 0, r.out);
+  assert.equal(r.written.REMOTE_HARNESS_ALLOWED_HOSTS, API_HOST);
 });
