@@ -40,6 +40,7 @@
 - `skills/work-record-sync/` — 기존 Jira·Confluence 기록을 승인·동시성 확인·범위 읽기 후 제한적으로 갱신
 - `skills/work-start/` — 작업 시작 시 외부 맥락 회수 → repo 컨텍스트 수집 → 중간 점검 → 컨펌의 conversation-native 플레이북
 - `skills/worklog-note/` — Optional Notion 업무일지 정리 workflow
+- `skills/전략/` — /전략 명시 호출을 strategy Skill로 연결하는 얇은 별칭(본문 복제 없음)
 - `skills/한글화/` — 의미·수치·코드·링크·구조를 보존한 채 문장을 자연스러운 한국어로 변환
 
 ### 외부 파생 (외부 베이스 + 사용자 context, 승격됨)

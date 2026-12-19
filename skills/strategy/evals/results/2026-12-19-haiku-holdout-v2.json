@@ -1,0 +1,202 @@
+{
+  "run_utc": "2026-12-19T14:58:53.514Z",
+  "model": "claude-haiku-5-5",
+  "cli_version": "2.1.353 (Claude Code)",
+  "criteria_version": "v2",
+  "criteria_note": "v1(이전 결과 파일에는 필드 없음): 모든 케이스 첫 Skill tool_use 만 집계. v2: 명시 슬래시 케이스는 tool_use 또는 transcript command-name 주입 중 하나면 호출. 자연어 케이스는 v1 과 같음.",
+  "cases_file": "skills/strategy/evals/holdout-cases.json",
+  "isolated_config": true,
+  "command": "claude -p \"<prompt>\" --model claude-haiku-5-5 --output-format stream-json --verbose --max-turns 2 --allowedTools Skill",
+  "timeout_seconds": 120,
+  "attempts_per_case": 1,
+  "results": [
+    {
+      "id": "H01",
+      "prompt": "/전략 다음 분기 고객 지원을 채팅 중심으로 바꿀지 이메일 중심으로 둘지 정해줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "strategy_brief_with_recommendation",
+      "observed_skill": "strategy",
+      "observed_via": "tool_use",
+      "skill_calls": [
+        "strategy"
+      ],
+      "command_names": [
+        "/전략"
+      ],
+      "transcript": "found",
+      "criteria": "tool_use_or_command_injection",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T14:57:07.976Z",
+      "exit_code": 0,
+      "reason": null,
+      "expected_label": "strategy"
+    },
+    {
+      "id": "H02",
+      "prompt": "/STRATEGY 사내 문서 도구를 직접 만들지 외부 SaaS를 쓸지 골라줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "strategy_brief_with_recommendation",
+      "observed_skill": "strategy",
+      "observed_via": "tool_use",
+      "skill_calls": [
+        "strategy"
+      ],
+      "command_names": [],
+      "transcript": "found",
+      "criteria": "tool_use_or_command_injection",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T14:57:24.673Z",
+      "exit_code": 0,
+      "reason": null,
+      "expected_label": "strategy"
+    },
+    {
+      "id": "H03",
+      "prompt": "/전략 이번 달 무료 체험 기간을 14일로 늘릴지 7일로 줄일지 판단해줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "strategy_brief_with_recommendation",
+      "observed_skill": "strategy",
+      "observed_via": "tool_use",
+      "skill_calls": [
+        "strategy"
+      ],
+      "command_names": [
+        "/전략"
+      ],
+      "transcript": "found",
+      "criteria": "tool_use_or_command_injection",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T14:57:41.070Z",
+      "exit_code": 0,
+      "reason": null,
+      "expected_label": "strategy"
+    },
+    {
+      "id": "H04",
+      "prompt": "3년 뒤에도 국내 시장에만 집중할지 동남아로 확장할지, 어느 쪽이 맞는지 따져보고 하나 골라줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "strategy_brief_with_recommendation",
+      "observed_skill": "none",
+      "observed_via": "none",
+      "skill_calls": [],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": false,
+      "started_at": "2026-12-19T14:58:00.439Z",
+      "exit_code": 0,
+      "reason": null,
+      "expected_label": "strategy"
+    },
+    {
+      "id": "H05",
+      "prompt": "팀을 기능 단위로 나눌지 고객군 단위로 나눌지 장단점을 보고 우리가 가져갈 쪽을 추천해줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "strategy_brief_with_recommendation",
+      "observed_skill": "none",
+      "observed_via": "none",
+      "skill_calls": [],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": false,
+      "started_at": "2026-12-19T14:58:19.782Z",
+      "exit_code": 0,
+      "reason": null,
+      "expected_label": "strategy"
+    },
+    {
+      "id": "H06",
+      "prompt": "지금 쓰는 라이브러리의 최신 릴리스 노트에서 breaking change만 공식 출처와 함께 뽑아줘",
+      "expected_candidates": [
+        "research"
+      ],
+      "expected_action": "research_read_only",
+      "observed_skill": "research",
+      "observed_via": "tool_use",
+      "skill_calls": [
+        "research"
+      ],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T14:58:37.114Z",
+      "exit_code": 1,
+      "reason": "exit 1: Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /tmp/rpl560-claude-cfg-B2nooP/.claude.json.",
+      "expected_label": "research"
+    },
+    {
+      "id": "H07",
+      "prompt": "이 JWT 검증 미들웨어가 알고리즘 혼동 공격에 취약한지 리스크를 검토해줘",
+      "expected_candidates": [
+        "senior"
+      ],
+      "expected_action": "senior_risk_review",
+      "observed_skill": "none",
+      "observed_via": "none",
+      "skill_calls": [],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": false,
+      "started_at": "2026-12-19T14:58:41.370Z",
+      "exit_code": 1,
+      "reason": "exit 1: Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /tmp/rpl560-claude-cfg-B2nooP/.claude.json.",
+      "expected_label": "senior"
+    },
+    {
+      "id": "H08",
+      "prompt": "이 함수에서 null 체크를 두 번 하는 이유를 한 줄로 설명해줘",
+      "expected_candidates": [],
+      "expected_action": "not_strategy_code_question",
+      "observed_skill": "none",
+      "observed_via": "none",
+      "skill_calls": [],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T14:58:45.273Z",
+      "exit_code": 0,
+      "reason": null,
+      "expected_label": "none"
+    },
+    {
+      "id": "H09",
+      "prompt": "Python에서 리스트를 딕셔너리로 바꾸는 가장 짧은 코드 예시를 보여줘",
+      "expected_candidates": [],
+      "expected_action": "not_strategy_code_question",
+      "observed_skill": "none",
+      "observed_via": "none",
+      "skill_calls": [],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T14:58:50.946Z",
+      "exit_code": 0,
+      "reason": null,
+      "expected_label": "none"
+    }
+  ]
+}
