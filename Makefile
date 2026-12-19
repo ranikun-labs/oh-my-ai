@@ -138,6 +138,7 @@ test-jira-ticket-fixtures:
 	./scripts/test-jira-ticket-fixtures.sh
 	node ./scripts/test-jira-ticket-task83-path.mjs
 	node ./scripts/test-jira-ticket-epic-target-create.mjs
+	node ./scripts/test-jira-ticket-web-variant.mjs
 
 test-jira-tracking-guard:
 	node ./scripts/test-jira-tracking-guard.mjs
