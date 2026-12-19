@@ -7,13 +7,14 @@
 // 네트워크·실제 정책을 쓰지 않는다. 모델 이름과 키는 모두 가짜이며 임시 디렉터리에만 쓴다.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as RR from "./lib/review-receipt.mjs";
 import { runRecord } from "./review-receipt.mjs";
 import { writeBoundReceipt, fixtureClaudeConfigDir } from "./lib/claude-binding-test-fixture.mjs";
+import { makeReviewerNonce } from "./lib/review-receipt-agent-binding.mjs";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_SLUG = "ranikun-labs/oh-my-ai";
@@ -122,7 +123,11 @@ check("MAJOR-03 E2E: 별칭 정규화된 gate 기준 full 위의 Delta 는 거�
   const B = commit("docs/b.md", "b\n");
   const common = { repo: REPO_SLUG, pr: 7, verdict: "MERGE_READY", reviewer_provider: "claude", reviewer_effort: "high", reviewer_effort_effective: "high",
     effort_evidence: "runtime_observed", round: 1, findings: { blocker: 0, major: 0, minor: 0 }, writer_id: "writer-b" };
-  runRecord({ ...common, sha: A, grade: "gate", reviewer_model: "opus", reviewer_id: "reviewer-a", review_kind: "full" }, { env });
+  // RPL-556: 별칭 STRICT 기록은 record 단계에서 거부되므로, 이미 저장된 기준 영수증(별칭 정규화 형태)은 기록 경로를 거치지 않고 같은 형식으로 만든다.
+  writeBoundReceipt({ repo: REPO_SLUG, pr: 7, head_sha: A, verdict: "MERGE_READY", grade: "gate", review_kind: "full", reviewer_provider: "claude",
+    reviewer_model: "fx-opus-5", reviewer_model_requested: "opus", reviewer_model_resolution: "ALIAS", reviewer_effort: "high", reviewer_effort_requested: "high",
+    reviewer_effort_effective: "high", effort_evidence: "runtime_observed", round: 1, findings: { blocker: 0, major: 0, minor: 0 }, reviewer_id: "reviewer-a",
+    writer_id: "writer-b", recorded_at: new Date().toISOString() }, { root });
   const hist = RR.loadPrHistory(root, REPO_SLUG, 7);
   assert.equal(hist.length, 1, "기준 full 이 기록되어야 한다");
   assert.equal(hist[0].reviewer_model_resolution, "ALIAS", "기준 full 은 별칭 정규화 영수증이어야 한다");
@@ -131,6 +136,51 @@ check("MAJOR-03 E2E: 별칭 정규화된 gate 기준 full 위의 Delta 는 거�
   const v = RR.verifyReviewReceipt({ repo: REPO_SLUG, pr: 7, sha: B, env, root, cwd: repoDir, base: "dev", baseSha: BASE_SHA, prFacts, branchPolicy: bp });
   assert.equal(v.ok, false, `별칭 정규화 기준 full 위의 Delta 는 거부해야 한다: ${v.message}`);
   assert.match(v.message, /기준 full|별칭|STRICT/);
+});
+
+// RPL-556: 기록 생성 전 사전 실패. 거부가 확실한 기록은 파일을 쓰지 않고 실패해야 하고, 같은 nonce 의 중복 기록은 막아야 한다.
+const P556 = 7;
+const A556 = "e".repeat(40);
+const B556 = "f".repeat(40);
+const common556 = { repo: REPO_SLUG, pr: P556, verdict: "MERGE_READY", reviewer_provider: "claude", reviewer_effort: "medium", reviewer_effort_effective: "medium",
+  effort_evidence: "runtime_observed", round: 1, findings: { blocker: 0, major: 0, minor: 0 }, writer_id: "writer-b" };
+const fresh556 = () => rmSync(root, { recursive: true, force: true });
+const anyRecordStored556 = () => existsSync(RR.receiptFilePath(root, REPO_SLUG, P556)) || RR.loadPrHistory(root, REPO_SLUG, P556).length > 0;
+
+check("RPL-556 (1) 별칭 모델 STRICT(gate) 기록은 파일을 만들지 않고 실패한다(수정 전 저장 후 경고만 남김)", () => {
+  fresh556();
+  assert.throws(() => runRecord({ ...common556, sha: A556, grade: "gate", reviewer_model: "opus", reviewer_id: "reviewer-a", review_kind: "full" }, { env }), /별칭/);
+  assert.equal(anyRecordStored556(), false, "거부된 기록이 저장되면 안 된다");
+});
+
+check("RPL-556 (2) 같은 nonce 의 두 번째 기록은 실패하고 첫 파일과 이력은 그대로다(수정 전 영수증 2건)", () => {
+  fresh556();
+  const nonce = makeReviewerNonce({ pr: P556, sha: A556, round: 1 });
+  const first = { ...common556, sha: A556, grade: "standard", reviewer_model: "fx-opus-5", reviewer_id: nonce, review_kind: "full" };
+  const r1 = runRecord(first, { env });
+  const before = readFileSync(r1.file, "utf8");
+  const histBefore = RR.loadPrHistory(root, REPO_SLUG, P556).length;
+  assert.equal(histBefore, 1);
+  assert.throws(() => runRecord({ ...first, reviewer_model: "fx-opus-5" }, { env }), /새 nonce/);
+  assert.equal(readFileSync(r1.file, "utf8"), before, "기존 최신 파일은 덮어쓰면 안 된다");
+  assert.equal(RR.loadPrHistory(root, REPO_SLUG, P556).length, histBefore, "이력에 두 번째 항목이 생기면 안 된다");
+});
+
+check("RPL-556 (3) 정상 nonce 기록(PR·HEAD·round 일치, 정식 모델)은 여전히 저장된다", () => {
+  fresh556();
+  const nonce = makeReviewerNonce({ pr: P556, sha: A556, round: 1 });
+  const r = runRecord({ ...common556, sha: A556, grade: "standard", reviewer_model: "fx-opus-5", reviewer_id: nonce, review_kind: "full" }, { env });
+  assert.equal(existsSync(r.file), true);
+  assert.equal(RR.loadPrHistory(root, REPO_SLUG, P556).length, 1);
+});
+
+check("RPL-556 (4) nonce 의 PR·HEAD·round 가 --pr·--sha·--round 와 다르면 실패하고 기록하지 않는다", () => {
+  fresh556();
+  const base = { ...common556, grade: "standard", reviewer_model: "fx-opus-5", review_kind: "full" };
+  assert.throws(() => runRecord({ ...base, sha: A556, reviewer_id: makeReviewerNonce({ pr: 8, sha: A556, round: 1 }) }, { env }), /nonce/);
+  assert.throws(() => runRecord({ ...base, sha: A556, reviewer_id: makeReviewerNonce({ pr: P556, sha: B556, round: 1 }) }, { env }), /nonce/);
+  assert.throws(() => runRecord({ ...base, sha: A556, reviewer_id: makeReviewerNonce({ pr: P556, sha: A556, round: 2 }) }, { env }), /nonce/);
+  assert.equal(anyRecordStored556(), false, "불일치 nonce 기록이 저장되면 안 된다");
 });
 
 rmSync(T, { recursive: true, force: true });

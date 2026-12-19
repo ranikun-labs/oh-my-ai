@@ -26,6 +26,7 @@ import { replayReceipts, loadReplayEntries, formatReplay } from "./lib/review-re
 import { EFFORT_LEVELS } from "./lib/model-policy.mjs";
 import { prBaseRef, prBaseSha, prHarnessDevSha } from "./lib/review-receipt-merge-guard.mjs";
 import { receiptEffortFromRunnerResult } from "./lib/cross-runtime-codex-observe.mjs";
+import { strictAliasProblem } from "./lib/review-receipt.mjs";
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 const USAGE = `사용법:
@@ -200,6 +201,41 @@ export function parseCliArgs(argv) {
   return result;
 }
 
+// RPL-556: 저장된 영수증 최신 파일(pr-N.json)을 읽는다. 없으면 null, 깨졌으면 기록을 막는다(fail-closed).
+function readLatestReceipt(root, repo, pr) {
+  const file = receiptFilePath(root, repo, pr);
+  if (!fs.existsSync(file)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (e) {
+    throw new Error(`기존 검수 기록을 읽지 못해 새로 기록하지 않았습니다: ${e.message}`);
+  }
+}
+
+// RPL-556: 저장 전 사전 실패 판정. 인자·정책·기존 기록만으로 확실히 거부될 항목만 본다.
+// bind 이전 단계에서 당연히 실패하는 항목(검수 실행 결합 없음, 바인딩 누락 등)은 여기 넣지 않는다. 그런 기록까지 막으면 정상 흐름이 깨진다.
+// 범위: Claude 검수 기록(reviewer_provider 가 claude)의 nonce 형식 reviewer_id 에만 중복·PR/HEAD 검사를 건다.
+//       Codex·external 과 nonce 가 아닌 reviewer_id 는 기존 동작을 그대로 둔다(같은 reviewer_id 가 여러 HEAD 에 쓰이는 기존 기록 호환).
+function recordPreflightProblem(receipt, opts, root) {
+  // (A) STRICT 등급의 별칭 정규화 모델. 병합 검증(checkReceipt → strictAliasProblem)이 같은 이유로 거부한다. 근거: review-receipt.mjs runRecord 의 check 와 같은 함수.
+  const alias = strictAliasProblem(receipt, {});
+  if (alias) return alias;
+  if ((opts.reviewer_provider ?? "claude") !== "claude") return null;
+  const parsed = parseReviewerNonce(receipt.reviewer_id);
+  if (parsed === null) return null;
+  // (C) nonce 의 PR·HEAD 앞 12자·round 가 이 기록의 --pr·--sha·--round 와 같아야 한다. bindClaudeReviewer 가 같은 조건으로 거부한다(lib/review-receipt-agent-binding.mjs).
+  if (parsed.pr !== receipt.pr || parsed.sha12 !== receipt.head_sha.slice(0, 12) || parsed.round !== receipt.round) {
+    return "nonce 가 이 기록의 PR·HEAD·round 와 맞지 않습니다(--pr·--sha·--round 를 nonce 와 맞추거나 nonce 명령으로 다시 발급하세요)";
+  }
+  // (B) 같은 PR 에 같은 nonce 의 영수증이 이력(fulls) 또는 최신 파일에 이미 있으면 중복이다. 기존 파일은 지우거나 덮어쓰지 않는다.
+  const latest = readLatestReceipt(root, receipt.repo, receipt.pr);
+  const stored = [...loadPrHistory(root, receipt.repo, receipt.pr), ...(latest ? [latest] : [])];
+  if (stored.some((r) => r.reviewer_id === receipt.reviewer_id)) {
+    return "이 nonce 의 검수 기록이 이 PR 에 이미 있습니다. 기존 기록은 그대로 두고 새 nonce 를 발급(nonce 명령)해 검수를 다시 기록하세요";
+  }
+  return null;
+}
+
 export function runRecord(opts, { env = process.env, now = () => new Date(), policyPath = DEFAULT_POLICY_PATH } = {}) {
   const isExternal = opts.reviewer_provider === "external";
   // RPL-511: 별칭(opus 등)은 비공개 정책의 정식 ID 로 정규화해 저장하고, 입력 원문은 reviewer_model_requested 에 남긴다.
@@ -233,6 +269,11 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
     ...(opts.source ? { source: opts.source } : {}),
     recorded_at: now().toISOString(),
   };
+  // RPL-556: 거부가 확실한 기록은 저장하기 전에 실패한다. 저장 후 경고만 하면 거부된 파일이 남아 같은 nonce 재기록이 bind 를 영구히 막는다.
+  if (!isExternal) {
+    const preflight = recordPreflightProblem(receipt, opts, receiptRoot(env));
+    if (preflight) throw new Error(`검수 기록을 저장하지 않았습니다(사전 거부): ${preflight}`);
+  }
   const file = writeReviewReceipt(receipt, { root: receiptRoot(env) });
   // 저장은 기록일 뿐이다. 통과 여부는 같은 기준으로 바로 알려 준다(거부된 영수증도 감사용으로 남긴다).
   const ctx = buildCheckContext(receipt, { root: receiptRoot(env), cwd: process.cwd() });
