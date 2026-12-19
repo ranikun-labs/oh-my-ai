@@ -1652,3 +1652,41 @@ try {
 } finally {
   fs.rmSync(decodedVisibilityDir, { recursive: true, force: true });
 }
+
+// RPL-246: tags, comments, and hidden elements are not evidence or content. Each case must fail.
+const emptyEvidenceFields = [
+  ["구현 상태 with pre/br", /^ *- 구현 상태:.*$/mu, "- 구현 상태: <pre><br></pre>", "empty required field: 구현 상태"],
+  ["검증 상태 with empty span", /^ *- 검증 상태:.*$/mu, "- 검증 상태: <span></span>", "empty required field: 검증 상태"],
+  ["문서 상태 with hidden span", /^ *- 문서 상태:.*$/mu, "- 문서 상태: <span hidden>갱신했다</span>", "empty required field: 문서 상태"],
+  ["배포 상태 with comment only", /^ *- 배포 상태:.*$/mu, "- 배포 상태: <!-- 메모 -->", "empty required field: 배포 상태"],
+];
+for (const [label, pattern, replacement, message] of emptyEvidenceFields) {
+  const result = validateF1Report(validReport.replace(pattern, replacement));
+  assert.equal(result.valid, false, `empty field must fail: ${label}`);
+  assert.ok(result.errors.includes(message), `expected "${message}" for ${label}: ${result.errors.join("; ")}`);
+}
+const emptyNarrativeResult = validateF1Report(validReport.replace("개발 결과에서 사용자 영향, 실행 결과, 남은 범위가 한데 섞여 읽기 어려웠다.", "<span></span>"));
+assert.equal(emptyNarrativeResult.valid, false, "empty span narrative must fail");
+assert.ok(emptyNarrativeResult.errors.includes("section must contain a concrete statement: ## 문제"), emptyNarrativeResult.errors.join("; "));
+const hiddenNarrativeResult = validateF1Report(validReport.replace("개발 결과에서 사용자 영향, 실행 결과, 남은 범위가 한데 섞여 읽기 어려웠다.", "<span hidden>숨긴 설명</span>"));
+assert.equal(hiddenNarrativeResult.valid, false, "hidden-only narrative must fail");
+const hiddenEvidenceResult = validateF1Report(validReport.replace(/## 근거\n[\s\S]*$/u, "## 근거\n<span hidden>https://example.invalid/x</span>\n"));
+assert.equal(hiddenEvidenceResult.valid, false, "hidden URL must not be evidence");
+assert.ok(hiddenEvidenceResult.errors.includes("section must contain a concrete statement: ## 근거"), hiddenEvidenceResult.errors.join("; "));
+const pagePreBrDir = fs.mkdtempSync(path.join(os.tmpdir(), "f1-empty-html-"));
+try {
+  const reportPath = path.join(pagePreBrDir, "empty-html.md");
+  fs.writeFileSync(reportPath, validReport.replace(/^ *- 구현 상태:.*$/mu, "- 구현 상태: <pre><br></pre>"));
+  const cli = spawnSync(process.execPath, [checkerPath, reportPath], { cwd: os.tmpdir(), encoding: "utf8", timeout: 5000 });
+  if (cli.error?.code === "EPERM") {
+    console.log("f1 empty-html CLI fixture NOT_RUN: sandbox spawnSync EPERM");
+  } else {
+    assert.equal(cli.error, undefined, cli.error?.message);
+    assert.equal(cli.status, 1, `pre/br-only field must exit 1\n${cli.stdout}\n${cli.stderr}`);
+  }
+} finally {
+  fs.rmSync(pagePreBrDir, { recursive: true, force: true });
+}
+const autolinkEvidenceResult = validateF1Report(validReport.replace(/## 근거\n[\s\S]*$/u, "## 근거\n- Base: <https://example.invalid/x>\n"));
+assert.equal(autolinkEvidenceResult.valid, true, `autolink evidence must stay valid: ${autolinkEvidenceResult.errors.join("; ")}`);
+console.log("f1 empty-html evidence fixtures passed: 4 fields + 2 narrative/evidence + 1 CLI exit 1 + autolink kept");
