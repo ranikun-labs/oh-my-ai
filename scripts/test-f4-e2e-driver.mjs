@@ -8,7 +8,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { runF4E2e } from "./f4-e2e-driver.mjs";
+import { checkCodeRetry, recordFailure } from "./lib/failure-ledger.mjs";
 
 const ISSUE_URI = "https://ranikunlabs.atlassian.net/rest/api/3/search";
 const HEAD0 = "a".repeat(40);
@@ -62,6 +64,9 @@ function fixture({ statuses = { A: "READY", B: "READY", C: "WAITING" }, approval
     if (failing[request.taskId] === "THROW") throw new Error("runner result lost");
     if (failing[request.taskId] === "FAILED") return { status: "FAILED", code: "CLI_FAILED" };
     // App Server는 실행을 넘기고(DISPATCHED), 나중에 FAILED 완료 이벤트가 온다.
+    if (failing[request.taskId] === "APP_FAILED_HEAD") {
+      return { status: "DISPATCHED", writer: { postHead: head.value }, completion: { status: "FAILED", code: "APP_TIMEOUT" } };
+    }
     if (failing[request.taskId] === "APP_FAILED") {
       return { status: "DISPATCHED", completion: { status: "FAILED", code: "APP_TIMEOUT" } };
     }
@@ -243,4 +248,68 @@ test("(b4) --execute CLI 경로는 주입이 없으면 여전히 EXECUTE_WIRING_
   const r = await runF4E2e({ objective: f.objective, approvals: f.approvals, requestedTaskIds: [], execute: true });
   assert.equal(r.code, "EXECUTE_WIRING_REQUIRED");
   assert.equal(r.runnerCalls, 0);
+});
+
+// RPL-534 (i)(ii)(iii): 재디스패치 전제는 "새 READY 관찰(다른 sourceRevision)"이다. 드라이버 재실행은 체크포인트를
+// 갱신하지 않으므로 테스트가 체크포인트 inventory의 A 행을 새 관찰로 바꾼다(엔진 동작은 바꾸지 않는다).
+// 장부는 실제 lib(recordFailure·checkCodeRetry)를 쓰고, 저장 위치만 임시 state root로 돌린다.
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+function realLedger(stateRootOverride) {
+  return {
+    record: input => recordFailure(REPO, input, { stateRootOverride }),
+    check: input => checkCodeRetry(REPO, input, { stateRootOverride }),
+  };
+}
+function newObservation(f, rev) {
+  const v = f.store.value;
+  f.store.value = { ...v, inventory: v.inventory.map(row => (row.id === "A"
+    ? { ...row, status: "READY", sourceRevision: rev } : row)) };
+}
+function runA(f) {
+  f.approvals = [{ taskId: "A", worktreePath: "unused", revision: f.head.value, scope: ["scripts/"] }];
+  return runF4E2e(runInput(f, { execute: true, deps: f.deps }));
+}
+function failingA(mode) {
+  const f = fixture({ failing: { A: mode } });
+  f.deps.completionSource = "app-server";
+  f.deps.failureLedger = realLedger(path.join(f.stateRoot, "ledger"));
+  return f;
+}
+
+test("(i) 다른 tree에서 같은 키가 2회 실패하면 3번째 시도는 FAILURE_LEDGER_STOP이다", async () => {
+  const POST_B = "b".repeat(40);
+  const f = failingA("APP_FAILED_HEAD");
+  f.head.value = HEAD0;
+  await runA(f);
+  f.head.value = POST_A;
+  newObservation(f, "rev-2");
+  await runA(f);
+  f.head.value = POST_B;
+  newObservation(f, "rev-3");
+  const third = await runA(f);
+  assert.equal(third.code, "FAILURE_LEDGER_STOP", JSON.stringify(third));
+  assert.equal(third.dispatch.ledgerCode, "TWO_FAILURE_STOP");
+  assert.deepEqual(f.runs, ["A", "A"]);
+});
+
+test("(ii) 실패한 tree와 같은 tree로 재시도하면 SAME_CODE_TREE로 멈추고 runner를 다시 부르지 않는다", async () => {
+  const f = failingA("APP_FAILED_HEAD");
+  f.head.value = HEAD0;
+  await runA(f);
+  newObservation(f, "rev-2");
+  const second = await runA(f);
+  assert.equal(second.code, "FAILURE_LEDGER_STOP", JSON.stringify(second));
+  assert.equal(second.dispatch.ledgerCode, "SAME_CODE_TREE");
+  assert.deepEqual(f.runs, ["A"]);
+});
+
+test("(iii) 실패 tree를 알 수 없으면(prHead 없음) CODE_TREE_UNKNOWN으로 멈추고 runner를 다시 부르지 않는다", async () => {
+  const f = failingA("APP_FAILED");
+  f.head.value = HEAD0;
+  await runA(f);
+  newObservation(f, "rev-2");
+  const second = await runA(f);
+  assert.equal(second.code, "FAILURE_LEDGER_STOP", JSON.stringify(second));
+  assert.equal(second.dispatch.ledgerCode, "CODE_TREE_UNKNOWN");
+  assert.deepEqual(f.runs, ["A"]);
 });
