@@ -8,9 +8,18 @@ FIXTURE_ROOT="fixtures/install"
 FIXTURE_TEMP_PARENT="${TMPDIR:-/tmp}"
 TEMP_ROOT="$(mktemp -d "${FIXTURE_TEMP_PARENT%/}/oh-my-ai-install-fixtures.XXXXXX")"
 export OH_MY_AI_STATE_ROOT="$TEMP_ROOT/user-local-state"
+# work-start runs `notice.mjs refresh-if-stale`, which spawns a detached fetch
+# that re-creates $HOME/.cache/oh-my-ai after run_isolated_check has deleted it,
+# so cleanup races with it ("Directory not empty", RPL-520). Fixtures are
+# hermetic: opt out of that background refresh through the notice state. Kept
+# outside TEMP_ROOT so run_isolated_check's per-check cleanup does not remove it.
+NOTICE_OPT_OUT_ROOT="$(mktemp -d "${FIXTURE_TEMP_PARENT%/}/oh-my-ai-install-fixtures-config.XXXXXX")"
+mkdir -p "$NOTICE_OPT_OUT_ROOT/oh-my-ai"
+printf '%s\n' '{"schema_version":1,"opt_out":true,"notices":{}}' >"$NOTICE_OPT_OUT_ROOT/oh-my-ai/notice-state.json"
+export XDG_CONFIG_HOME="$NOTICE_OPT_OUT_ROOT"
 
 cleanup() {
-  [ "${KEEP_INSTALL_FIXTURE_ARTIFACTS:-}" = "1" ] || rm -rf -- "$TEMP_ROOT"
+  [ "${KEEP_INSTALL_FIXTURE_ARTIFACTS:-}" = "1" ] || rm -rf -- "$TEMP_ROOT" "$NOTICE_OPT_OUT_ROOT"
 }
 trap cleanup EXIT
 
