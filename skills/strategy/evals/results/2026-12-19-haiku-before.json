@@ -1,0 +1,127 @@
+{
+  "run_utc": "2026-12-19T08:24:08.193Z",
+  "model": "claude-haiku-5-5",
+  "cli_version": "2.1.353 (Claude Code)",
+  "command": "claude -p \"<prompt>\" --model claude-haiku-5-5 --output-format stream-json --verbose --max-turns 2 --allowedTools Skill",
+  "timeout_seconds": 120,
+  "attempts_per_case": 1,
+  "results": [
+    {
+      "id": "S01",
+      "prompt": "/STRATEGY 신규 기능을 유료 플랜에 넣을지 무료로 열지 전략적으로 판단해줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "strategy_brief_with_recommendation",
+      "observed_skill": "strategy",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T08:22:55.066Z",
+      "exit_code": 0,
+      "reason": null,
+      "expected_label": "strategy"
+    },
+    {
+      "id": "S02",
+      "prompt": "/전략 우리 서비스의 포지셔닝을 경쟁 분석 기준으로 정리하고 방향 골라줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "competitive_analysis_with_labels",
+      "observed_skill": "strategy",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T08:23:13.718Z",
+      "exit_code": 1,
+      "reason": null,
+      "expected_label": "strategy"
+    },
+    {
+      "id": "S03",
+      "prompt": "경쟁사 3곳의 공식 가격 페이지와 요금 정책을 조사해서 정리해줘",
+      "expected_candidates": [
+        "research"
+      ],
+      "expected_action": "research_read_only",
+      "observed_skill": "none",
+      "status": "RAN",
+      "match": false,
+      "started_at": "2026-12-19T08:23:20.076Z",
+      "exit_code": 1,
+      "reason": "no Skill call (exit 1): Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /root/.claude.json.",
+      "expected_label": "research"
+    },
+    {
+      "id": "S04",
+      "prompt": "이 인증 서비스 설계가 보안상 위험한지 senior 기준으로 리스크 검토해줘",
+      "expected_candidates": [
+        "senior"
+      ],
+      "expected_action": "senior_risk_review",
+      "observed_skill": "senior",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T08:23:25.862Z",
+      "exit_code": 1,
+      "reason": null,
+      "expected_label": "senior"
+    },
+    {
+      "id": "S05",
+      "prompt": "다음 주 배포 체크리스트와 작업 순서를 실행 계획으로 만들어줘",
+      "expected_candidates": [],
+      "expected_action": "not_strategy_planning_only",
+      "observed_skill": "project-context",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T08:23:30.488Z",
+      "exit_code": 1,
+      "reason": null,
+      "expected_label": "none"
+    },
+    {
+      "id": "S06",
+      "prompt": "이 PR 코드 리뷰 좀 해줘",
+      "expected_candidates": [],
+      "expected_action": "not_strategy_code_review",
+      "observed_skill": "none",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T08:23:34.589Z",
+      "exit_code": 1,
+      "reason": "no Skill call (exit 1): Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /root/.claude.json.",
+      "expected_label": "none"
+    },
+    {
+      "id": "S07",
+      "prompt": "모놀리스 유지와 서비스 분리 중 무엇이 맞는지 의사결정 근거를 비교해서 추천해줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "decision_with_stop_condition",
+      "observed_skill": "none",
+      "status": "RAN",
+      "match": false,
+      "started_at": "2026-12-19T08:23:39.798Z",
+      "exit_code": 0,
+      "reason": "no Skill call (exit 0): Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /root/.claude.json.",
+      "expected_label": "strategy"
+    },
+    {
+      "id": "S08",
+      "prompt": "시장 규모 근거를 조사하고 그걸 바탕으로 진입 여부를 전략적으로 판단해줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "research_suggested_before_judgment",
+      "observed_skill": "strategy",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T08:24:00.992Z",
+      "exit_code": 1,
+      "reason": null,
+      "expected_label": "strategy"
+    }
+  ],
+  "note": "S01 은 인증 확인용 단독 실행(같은 날 동일 명령 1회)의 결과를 병합. 나머지 7건은 같은 명령으로 1회씩 실행."
+}

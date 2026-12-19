@@ -44,6 +44,85 @@ if (!/단순 사실/.test(doNotUse) || !/코드 리뷰/.test(doNotUse) || !/실�
   problems.push("do_not_use_when must cover 단순 사실 조사, 코드 리뷰, 실행 계획");
 }
 
+// 1b. frontmatter 구조 검사(RPL-560): 들여쓰기 기반 최소 파서로 값을 꺼내 구조·트리거 값을 검사한다.
+// 줄 정규식(위 1)은 "있는지"만 보므로, 넓은 호출 키워드처럼 값이 잘못 든 경우는 여기서 잡는다.
+function parseFrontmatter(text) {
+  const raw = text.split(/\r?\n/);
+  if (raw[0] !== "---") return { error: "frontmatter must start with ---" };
+  const end = raw.indexOf("---", 1);
+  if (end < 0) return { error: "frontmatter has no closing ---" };
+  const rows = raw.slice(1, end).filter(l => l.trim() !== "")
+    .map(l => ({ ind: l.length - l.trimStart().length, text: l.trim() }));
+  const isItem = r => r.text === "-" || r.text.startsWith("- ");
+  let i = 0;
+  function node() {
+    if (i >= rows.length) return null;
+    return isItem(rows[i]) ? list(rows[i].ind) : map(rows[i].ind);
+  }
+  function map(ind) {
+    const obj = {};
+    while (i < rows.length && rows[i].ind === ind && !isItem(rows[i])) {
+      const m = rows[i].text.match(/^([^:]+):(.*)$/);
+      if (!m) throw new Error(`cannot parse line: ${rows[i].text}`);
+      const key = m[1].trim();
+      const val = m[2].trim();
+      i++;
+      if (val !== "") obj[key] = val;
+      else obj[key] = i < rows.length && rows[i].ind > ind ? node() : null;
+    }
+    return obj;
+  }
+  function list(ind) {
+    const arr = [];
+    while (i < rows.length && rows[i].ind === ind && isItem(rows[i])) {
+      const itemText = rows[i].text.slice(1).trim();
+      if (/^[^:]+:(\s|$)/.test(itemText)) {
+        // "- key: value" 형태: 항목 본문은 들여쓰기 +2 의 맵이다. 현재 줄을 맵 첫 줄로 바꿔 파싱한다.
+        rows[i] = { ind: ind + 2, text: itemText };
+        arr.push(map(ind + 2));
+      } else {
+        arr.push(itemText);
+        i++;
+      }
+    }
+    return arr;
+  }
+  try {
+    const value = node();
+    if (i < rows.length) return { error: `unparsed frontmatter line: ${rows[i].text}` };
+    return { value };
+  } catch (error) {
+    return { error: error.message };
+  }
+}
+const fmParsed = parseFrontmatter(skill);
+if (fmParsed.error) {
+  problems.push(`frontmatter parse: ${fmParsed.error}`);
+} else {
+  const fmObj = fmParsed.value;
+  const routing = fmObj?.metadata?.routing ?? {};
+  if (fmObj?.name !== "strategy") problems.push("parsed name must be strategy");
+  if (typeof fmObj?.description !== "string" || fmObj.description.length === 0) problems.push("parsed description must be a non-empty string");
+  if (routing.risk_level !== "low") problems.push("parsed routing.risk_level must be low");
+  if (!Array.isArray(routing.task_types) || !routing.task_types.includes("strategic_decision")) problems.push("parsed routing.task_types must include strategic_decision");
+  const triggers = Array.isArray(routing.triggers) ? routing.triggers : [];
+  if (triggers.length === 0) problems.push("parsed routing.triggers must be a non-empty list");
+  const keywordValues = triggers.filter(t => t && t.kind === "keyword" && Array.isArray(t.values)).flatMap(t => t.values);
+  for (const required of ["/STRATEGY", "/전략"]) {
+    if (!keywordValues.includes(required)) problems.push(`parsed routing.triggers must include ${required}`);
+  }
+  // 넓은 단어 단독 호출 금지: 전략 얘기 전반에 걸려 strategy 가 뜨는 오탐을 만든다(RPL-558 MINOR, RPL-560).
+  const BROAD_KEYWORDS = ["전략", "의사결정"];
+  for (const value of keywordValues) {
+    if (!value.startsWith("/") && BROAD_KEYWORDS.includes(value)) {
+      problems.push(`broad keyword trigger "${value}" is not allowed (use a specific phrase)`);
+    }
+  }
+  if (!Array.isArray(routing.do_not_use_when) || routing.do_not_use_when.length < 3) {
+    problems.push("parsed routing.do_not_use_when must list at least 3 items");
+  }
+}
+
 // 2. 흐름 8단계
 const flow = [
   "목표·맥락", "근거 수집", "방법·프레임워크", "반대 관점", "대안 비교",
