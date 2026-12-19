@@ -1640,9 +1640,12 @@ const CHAT_NEGATED_BLOCKER = /(?:\bBLOCKED\b|\bblocker\b|블로커|막힘|막힌
 const CHAT_RESOLVED_FAILURE = /(?:\bCI\s*)?(?:실패|FAIL(?:ED|URE|S)?)\s*(?:원인\s*)?(?:은|는|이|가)?\s*(?:수정|해결|복구)\s*(?:완료|됨|했습니다|함)/giu;
 // 굵게·기울임·코드 표시를 걷어낸 뒤 "없음"/"none"인지 본다(예: **없음**).
 const stripChatEmphasis = (text) => String(text).replace(/[*_`]/gu, "").trim();
+// 소통 규격 §1.1: 쉬운 말 뒤 괄호 안에 원어 상태값을 둔다(예: "기준 미달(FAIL)"). 과거 판정을 인용한 이 원어는 막힘이 아니므로 먼저 걷는다.
+// 범위는 한글 글자 바로 뒤(공백 허용)의 괄호 안 단일 상태 원어로 한정한다. 괄호 앞 쉬운 말이 없는 "(BLOCKED)" 단독 칸이나 괄호 밖 원어는 그대로 막힘이다.
+const CHAT_QUOTED_STATUS = /(?<=[가-힣][ \t]*)[(（]\s*(?:FAIL(?:ED|URE|S)?|BLOCKED|blocker|fail(?:ed|ure)?)\s*[)）]/giu;
 // 줄에 막힘 표지가 남는지: 막힘 없음 서술은 먼저 걷고, PASS 근거가 붙은 "수정 완료"만 해결된 실패로 본다.
 function blockerIn(line) {
-  let scanned = String(line).replace(CHAT_NEGATED_BLOCKER, " ");
+  let scanned = String(line).replace(CHAT_QUOTED_STATUS, "").replace(CHAT_NEGATED_BLOCKER, " ");
   if (/\bPASS\b/u.test(line)) scanned = scanned.replace(CHAT_RESOLVED_FAILURE, " ");
   return CHAT_BLOCKER_MARKER.test(scanned);
 }
