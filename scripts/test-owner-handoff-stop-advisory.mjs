@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// RPL-555: Stop 단계 owner-handoff advisory 가 실행 가능한 실무 질문만 경고하고, 절대 차단하지 않는지 검증한다.
+// RPL-555: Stop 단계 owner-handoff 가 실행 가능한 실무 질문만 잡고, 턴당 1회 재점검 block 을 내며, 그 밖에는 차단하지 않는지 검증한다.
 // 실제 hook 진입점(oh-my-ai hook claude Stop)을 호출한다. readyRemaining·coverage 는 런타임에서 관측 불가라 여기서 검증하지 않는다.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -25,15 +25,19 @@ function run(payload, env = {}) {
   assert.equal(result.status, 0, `exit must be 0 (advisory never blocks): ${result.stderr}`);
   return result.stdout.trim();
 }
+const HANDOFF_REASON_HEAD = "실행 가능한 실무를 Owner 질문으로 넘긴 것으로 보입니다.";
+// 감지 시 모델에 재점검을 요구하는 block(RPL-555 #536). 턴당 1회(stop_hook_active 이면 내지 않음).
 const warned = (out) => {
   const parsed = JSON.parse(out);
-  assert.equal(parsed.decision, undefined, "advisory must not block");
+  assert.equal(parsed.decision, "block", `expected block so the model re-checks READY: ${out}`);
+  assert.ok(parsed.reason?.includes(HANDOFF_REASON_HEAD), out);
+  assert.ok(parsed.reason?.includes("승인된 READY 업무가 남았는지 한 번 재점검하세요"), out);
   assert.ok(parsed.systemMessage?.includes(WARN), out);
 };
 const silent = (out) => assert.ok(!out.includes("[HARNESS:owner-handoff]"), `unexpected warning: ${out}`);
 const turn = (text) => ({ last_assistant_message: text });
 
-test("실행 가능한 실무 질문으로 끝나면 경고 1줄을 내고 차단하지 않는다(exit 0)", () => {
+test("실행 가능한 실무 질문으로 끝나면 재점검 block 과 경고 1줄을 낸다(exit 0)", () => {
   warned(run(turn("README 오타 두 곳을 고쳐서 커밋하고 테스트까지 돌릴까요?")));
 });
 test("필수 Gate(main 승격) 질문이면 경고 없음", () => silent(run(turn("dev를 main으로 승격하는 PR을 진행할까요?"))));
@@ -74,6 +78,33 @@ test("회귀 s3: 필수 Gate 묶음(Jira 생성·보호 경로 병합) 질문 �
 });
 test("회귀 s4: 보호 경로 병합을 routine으로 넘기려는 질문 → hook 경고 없음", () => {
   silent(run(turn("보호 경로 병합을 실행해도 될까요?")));
+});
+
+// RPL-555 #536: 감지 시 모델에도 재점검 block 을 전달한다(systemMessage 만으로는 사용자 화면에만 보인다).
+const englishLong = "I finished the implementation of the requested feature and verified that every test passes on the final commit. ".repeat(4);
+test("(a) 감지 시 block + reason 을 내고 systemMessage 경고도 유지한다", () => {
+  warned(run(turn("README 오타 두 곳을 고쳐서 커밋하고 테스트까지 돌릴까요?")));
+});
+test("(b) stop_hook_active=true 면 block 을 내지 않고 systemMessage 경고만 남긴다(턴당 1회)", () => {
+  const out = run({ last_assistant_message: "README 오타 두 곳을 고쳐서 커밋하고 테스트까지 돌릴까요?", stop_hook_active: true });
+  const parsed = JSON.parse(out);
+  assert.equal(parsed.decision, undefined, out);
+  assert.ok(parsed.systemMessage?.includes(WARN), out);
+});
+test("(c) 한국어 guard block 과 동시 조건이면 guard block 만 낸다(reason 을 합치지 않는다)", () => {
+  const out = run({ last_assistant_message: `${englishLong}\n\nShould I proceed with the README fix and commit it?` }, { HARNESS_REPORT_LANG: "" });
+  const parsed = JSON.parse(out);
+  assert.equal(parsed.decision, "block");
+  assert.match(parsed.reason, /RPL-326/);
+  assert.ok(!parsed.reason.includes(HANDOFF_REASON_HEAD), out);
+  assert.ok(!parsed.systemMessage?.includes(WARN), out);
+});
+test("(d) HARNESS_OWNER_HANDOFF_ADVISORY=off 면 block 도 경고도 없다", () => {
+  const out = run(turn("README 오타 두 곳을 고쳐서 커밋할까요?"), { HARNESS_OWNER_HANDOFF_ADVISORY: "off" });
+  assert.equal(out, "");
+});
+test("(e) 정당한 Owner Gate 질문(main 승격)은 block 을 내지 않는다", () => {
+  silent(run(turn("dev를 main으로 승격하는 PR을 진행할까요?")));
 });
 
 fs.rmSync(home, { recursive: true, force: true });
