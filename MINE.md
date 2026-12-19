@@ -34,6 +34,7 @@
 - `skills/research/` — 공식 근거 기반 기술 조사·비교·검토·보완·추천
 - `skills/senior/` — 시니어 수준 설계·계약·위험을 Preflight·독립 Review·Delta Closure 3모드와 작업 프롬프트 1회 사전 보정(Prompt Preflight)으로 검토
 - `skills/spec-to-implementation/` — 큰 변경을 승인 가능한 명세부터 독립 검수와 PR Gate까지 이끄는 구현 절차
+- `skills/strategy/` — 목표·근거를 바탕으로 전략 대안을 비교하고 추천 1개·성공지표·중단조건까지 정리하는 범용 전략 판단
 - `skills/tech-hive/` — 초기 심층 기술 조사·요청 기반 적용 검토·지식 등록
 - `skills/work-assignment/` — 작업 착수 전 담당 세션·실행 방식·티켓을 정해 세션 난립과 PR 뒤섞임을 막는 분담 절차
 - `skills/work-record-sync/` — 기존 Jira·Confluence 기록을 승인·동시성 확인·범위 읽기 후 제한적으로 갱신

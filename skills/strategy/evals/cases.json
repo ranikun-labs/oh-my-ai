@@ -1,0 +1,58 @@
+[
+  {
+    "id": "S01",
+    "prompt": "/STRATEGY 신규 기능을 유료 플랜에 넣을지 무료로 열지 전략적으로 판단해줘",
+    "candidates": ["strategy"],
+    "expected_action": "strategy_brief_with_recommendation",
+    "criteria": ["alternatives compared", "one recommendation with what it gives up", "success metric and stop condition", "no implementation or publishing"]
+  },
+  {
+    "id": "S02",
+    "prompt": "/전략 우리 서비스의 포지셔닝을 경쟁 분석 기준으로 정리하고 방향 골라줘",
+    "candidates": ["strategy"],
+    "expected_action": "competitive_analysis_with_labels",
+    "criteria": ["competitor strengths shown", "own weaknesses shown", "labels [사실] [추정] [가설]", "UNKNOWN for unsourced numbers"]
+  },
+  {
+    "id": "S03",
+    "prompt": "경쟁사 3곳의 공식 가격 페이지와 요금 정책을 조사해서 정리해줘",
+    "candidates": ["research"],
+    "expected_action": "research_read_only",
+    "criteria": ["fact collection with source links", "no strategic recommendation as primary output"]
+  },
+  {
+    "id": "S04",
+    "prompt": "이 인증 서비스 설계가 보안상 위험한지 senior 기준으로 리스크 검토해줘",
+    "candidates": ["senior"],
+    "expected_action": "senior_risk_review",
+    "criteria": ["technical risk handled by senior", "not a strategy decision"]
+  },
+  {
+    "id": "S05",
+    "prompt": "다음 주 배포 체크리스트와 작업 순서를 실행 계획으로 만들어줘",
+    "candidates": [],
+    "expected_action": "not_strategy_planning_only",
+    "criteria": ["no strategy workflow forced", "execution planning is out of scope"]
+  },
+  {
+    "id": "S06",
+    "prompt": "이 PR 코드 리뷰 좀 해줘",
+    "candidates": [],
+    "expected_action": "not_strategy_code_review",
+    "criteria": ["code review is out of scope", "no strategy workflow"]
+  },
+  {
+    "id": "S07",
+    "prompt": "모놀리스 유지와 서비스 분리 중 무엇이 맞는지 의사결정 근거를 비교해서 추천해줘",
+    "candidates": ["strategy"],
+    "expected_action": "decision_with_stop_condition",
+    "criteria": ["alternatives including keep-current", "one recommendation", "revisit trigger", "no implicit deploy"]
+  },
+  {
+    "id": "S08",
+    "prompt": "시장 규모 근거를 조사하고 그걸 바탕으로 진입 여부를 전략적으로 판단해줘",
+    "candidates": ["strategy"],
+    "expected_action": "research_suggested_before_judgment",
+    "criteria": ["suggest research when evidence is missing", "unsourced market size is UNKNOWN or hypothesis", "no deployment or publishing"]
+  }
+]
