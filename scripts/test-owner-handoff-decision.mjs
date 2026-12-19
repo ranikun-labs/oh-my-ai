@@ -56,7 +56,7 @@ for (const c of fixture.cases) {
 
 // 필수 사례가 빠지지 않았는지 확인한다.
 ok("OH-FIX required RPL-555 / 코멘트 11754 / 2026-12-19 사례 포함", () => {
-  for (const id of ["r1", "r2", "r3", "r4", "r5", "r6", "c1", "s1", "s2", "s3", "s4"]) {
+  for (const id of ["r1", "r2", "r3", "r4", "r5", "r6", "c1", "s1", "s2", "s3", "s4", "g1", "g2", "g3", "g4"]) {
     assert.ok(ids.has(id), `missing required fixture ${id}`);
   }
 });
@@ -77,13 +77,52 @@ ok("OH-SPEC §6.2.2 절이 §6.2.1 뒤, §6.3 앞에 있다", () => {
 ok("OH-SPEC 판정 순서 4단계와 핵심 문장", () => {
   const spec = read(SPEC);
   for (const phrase of [
-    "① 승인 범위 안에서 실행 가능",
-    "② 권한 부족",
-    "③ 필수 Gate",
     "④ 답을 기다리는 동안 독립 READY를 계속한다",
     "Checkpoint 묶음 질문",
     "실제 차단 근거",
   ]) assert.ok(spec.includes(phrase), `spec §6.2.2 must contain: ${phrase}`);
+});
+
+ok("OH-SPEC 판정 순서: 필수 Gate가 첫 단계이고 실행은 그 뒤다 (RPL-555 R1 MAJOR)", () => {
+  const spec = read(SPEC);
+  const steps = [
+    "① 필수 Gate에 해당하거나 승인 범위 밖이면",
+    "② 승인 범위 안이고 차단 근거가 없으면 묻지 않고 실행한다",
+    "③ 실행 중 권한 부족으로 막히면",
+    "④ 답을 기다리는 동안 독립 READY를 계속한다",
+  ];
+  let prev = -1;
+  for (const step of steps) {
+    const i = spec.indexOf(step);
+    assert.ok(i >= 0, `spec §6.2.2 must contain step: ${step}`);
+    assert.ok(i > prev, `step order violated at: ${step}`);
+    prev = i;
+  }
+});
+
+ok("OH-SPEC Gate 목록은 예시이며 harness.md Owner 확인 대상과 dev-main-flow 승인 경계를 포함한다", () => {
+  const spec = read(SPEC);
+  for (const phrase of [
+    "instructions/harness.md",
+    "dev-main-flow",
+    "애매하면 Gate로 본다",
+    "main 승격",
+    "실제 제품 보안·권한·인증",
+    "Actor dispatch·Writer 재배정",
+  ]) assert.ok(spec.includes(phrase), `spec §6.2.2 must contain: ${phrase}`);
+});
+
+ok("OH-SPEC ② 쓰기 행동은 명시 승인된 쓰기 범위 안에서만, goal 선택은 쓰기 승인이 아니다", () => {
+  const spec = read(SPEC);
+  assert.ok(spec.includes("명시 승인된 쓰기 범위 안에서만"));
+  assert.ok(spec.includes("goal 선택 자체는 Git·Jira 쓰기 승인이 아니다"));
+});
+
+ok("OH-GATE REQUIRED_GATES에 main 승격·실제 제품 보안·Actor dispatch가 포함된다", () => {
+  const gates = needMod().REQUIRED_GATES;
+  for (const g of ["main_promotion", "product_security", "actor_dispatch", "secret_or_prod_deploy"]) {
+    assert.ok(gates.includes(g), `REQUIRED_GATES must include ${g}`);
+  }
 });
 
 ok("OH-SPEC 턴 종료 규칙 조건 (a)(b)", () => {
