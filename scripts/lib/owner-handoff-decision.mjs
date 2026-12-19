@@ -2,7 +2,8 @@
 // 정본은 docs/harness/communication-spec.md §6.2.2. 이 모듈은 문서 규칙을 결정적으로 재현할 뿐,
 // Runtime이 실제로 이 규칙을 강제한다는 증명이 아니다.
 
-// 필수 Gate(§6.2.2 ③). 목록 밖 이름은 모두 bundle_gate로 보수 처리한다.
+// 필수 Gate(§6.2.2 ①). 예시이며 instructions/harness.md Owner 확인 대상과 dev-main-flow 승인 경계를 포함한다.
+// 목록 밖 이름과 애매한 입력은 모두 bundle_gate로 보수 처리한다.
 export const REQUIRED_GATES = Object.freeze([
   "product_decision",        // 제품 결정
   "permission_config",       // 권한·설정 변경
@@ -11,15 +12,18 @@ export const REQUIRED_GATES = Object.freeze([
   "secret_or_prod_deploy",   // Secret·운영 배포·PROD
   "jira_create_preview",     // Jira 신규 생성 미리보기 승인
   "you_core_delegation",     // YOU-CORE 위임
+  "main_promotion",          // main 승격
+  "product_security",        // 실제 제품 보안·권한·인증
+  "actor_dispatch",          // Actor dispatch·Writer 재배정
 ]);
 
 const GATE_SET = new Set(REQUIRED_GATES);
 
-// 판정 순서(§6.2.2 ①~③)를 위에서부터 적용한다. 애매하면 bundle_gate다.
-//  1) gate 필드가 있거나 kind가 gate면 필수 Gate → bundle_gate (실행 우회 금지)
-//  2) 권한 부족(kind permission) 또는 차단 근거(blockEvidence) → verify_block
-//  3) 승인 범위 밖 → 새 Owner 승인 필요 → bundle_gate
-//  4) 승인 범위 안 routine → execute
+// 판정 순서(§6.2.2 ①~③)를 위에서부터 적용한다. 앞 단계에서 걸리면 뒤로 내려가지 않는다. 애매하면 bundle_gate다.
+//  1) gate 필드가 있거나 kind가 gate면 필수 Gate → bundle_gate (승인 범위 안이어도 실행 금지)
+//  2) 승인 범위 밖 → 새 Owner 승인 필요 → bundle_gate
+//  3) 권한 부족(kind permission) 또는 차단 근거(blockEvidence) → verify_block (근거 없으면 확인 먼저)
+//  4) 승인 범위 안 routine, 차단 근거 없음 → execute
 //  그 밖의 kind는 보수적으로 bundle_gate다.
 export function classifyOwnerAsk(ask) {
   const a = ask ?? {};
@@ -33,6 +37,12 @@ export function classifyOwnerAsk(ask) {
         : `Gate 이름이 목록에 없거나 불명확(${a.gate ?? "미지정"}): 보수적으로 Checkpoint 묶음 질문에 넣는다`,
     };
   }
+  if (a.inApprovedScope !== true) {
+    return {
+      decision: "bundle_gate",
+      reason: "승인 범위 밖 행동: 새 Owner 승인이 필요하므로 Checkpoint 묶음 질문에 넣는다",
+    };
+  }
   const hasEvidence = typeof a.blockEvidence === "string" && a.blockEvidence.trim().length > 0;
   if (a.kind === "permission" || hasEvidence) {
     if (!hasEvidence) {
@@ -44,12 +54,6 @@ export function classifyOwnerAsk(ask) {
     return {
       decision: "verify_block",
       reason: "차단 근거 확인됨: 근거와 필요한 Owner 행동을 함께 보고한다",
-    };
-  }
-  if (a.inApprovedScope !== true) {
-    return {
-      decision: "bundle_gate",
-      reason: "승인 범위 밖 행동: 새 Owner 승인이 필요하므로 Checkpoint 묶음 질문에 넣는다",
     };
   }
   if (a.kind === "routine") {
