@@ -548,6 +548,25 @@ parse_artifact_from_output() {
   sed -n 's/^work-start artifact created: //p' | tail -1
 }
 
+dump_concurrent_work_start_diagnostics() {
+  # RPL-212: CI-only evidence for a flaky concurrent work-start run. Everything goes to
+  # stderr so it lands in the CI log; the caller fails right after this.
+  local sandbox="$1" name
+  {
+    echo "--- concurrent work-start diagnostics ---"
+    for name in first.out second.out mkdir-trace.log; do
+      echo "[$name]"
+      if [ -f "$sandbox/$name" ]; then cat "$sandbox/$name"; else echo "(없음)"; fi
+    done
+    echo "[find product/.oh-my-ai -maxdepth 3]"
+    if [ -d "$sandbox/product/.oh-my-ai" ]; then
+      find "$sandbox/product/.oh-my-ai" -maxdepth 3
+    else
+      echo "(없음)"
+    fi
+  } >&2
+}
+
 check_concurrent_work_start() {
   # $1: strict (mkdir reports EEXIST correctly) or lying (mkdir exits 0 when the
   # directory already exists, as the uutils coreutils 0.10.0 mkdir on the GitHub
@@ -579,11 +598,14 @@ if [ "$WORK_START_MKDIR_MODE" = lying ]; then
   "$WORK_START_REAL_MKDIR" "$@" 2>/dev/null
   status=$?
   if [ "$status" != 0 ] && [ -d "${!#}" ]; then
-    exit 0
+    status=0
   fi
-  exit "$status"
+else
+  "$WORK_START_REAL_MKDIR" "$@"
+  status=$?
 fi
-exec "$WORK_START_REAL_MKDIR" "$@"
+printf '%s %s %s\n' "$$" "$*" "$status" >> "$WORK_START_BARRIER/mkdir-trace.log"
+exit "$status"
 BASH
   chmod +x "$sandbox/bin/date" "$sandbox/bin/mkdir"
   real_mkdir="$(command -v mkdir)"
@@ -599,7 +621,7 @@ BASH
     wait "$first_pid" || first_status=$?
     wait "$second_pid" || second_status=$?
     if [ "$first_status" != 0 ] || [ "$second_status" != 0 ]; then
-      cat "$sandbox/first.out" "$sandbox/second.out" >&2
+      dump_concurrent_work_start_diagnostics "$sandbox"
       fail "concurrent Work-start ($mkdir_mode mkdir) failed: $first_status/$second_status"
     fi
   )
@@ -607,15 +629,25 @@ BASH
   path_b="$(parse_artifact_from_output < "$sandbox/second.out")"
   case "$path_a $path_b" in
     "$first_path $first_path-2"|"$first_path-2 $first_path") ;;
-    *) fail "concurrent Work-start ($mkdir_mode mkdir) returned unexpected artifact paths: $path_a / $path_b" ;;
+    *)
+      dump_concurrent_work_start_diagnostics "$sandbox"
+      fail "concurrent Work-start ($mkdir_mode mkdir) returned unexpected artifact paths: $path_a / $path_b"
+      ;;
   esac
-  require_fixed "$first_task" "$sandbox/product/$path_a/handoff-candidate.md"
-  require_fixed "$second_task" "$sandbox/product/$path_b/handoff-candidate.md"
+  for pair in "$first_task:$path_a" "$second_task:$path_b"; do
+    if ! grep -q -F -- "${pair%%:*}" "$sandbox/product/${pair#*:}/handoff-candidate.md"; then
+      dump_concurrent_work_start_diagnostics "$sandbox"
+      fail "missing text '${pair%%:*}' in $sandbox/product/${pair#*:}/handoff-candidate.md"
+    fi
+  done
   for artifact in "$path_a" "$path_b"; do
-    [ "$(sed -n 's/^- handoff_ref: //p' "$sandbox/product/$artifact/handoff-candidate.md")" = "handoff-${artifact##*/}" ] \
-      || fail "concurrent Work-start produced an unexpected handoff_ref for $artifact"
+    if [ "$(sed -n 's/^- handoff_ref: //p' "$sandbox/product/$artifact/handoff-candidate.md")" != "handoff-${artifact##*/}" ]; then
+      dump_concurrent_work_start_diagnostics "$sandbox"
+      fail "concurrent Work-start produced an unexpected handoff_ref for $artifact"
+    fi
     # Scratch files must not leak into the Candidate directory (no fixed-name .tmp or .head leftovers).
     if find "$sandbox/product/$artifact" -maxdepth 1 \( -name '.*.tmp*' -o -name '*.head' \) | grep -q .; then
+      dump_concurrent_work_start_diagnostics "$sandbox"
       fail "concurrent Work-start left scratch files in $artifact"
     fi
   done
@@ -955,6 +987,22 @@ require_file "skills/work-start/SKILL.md"
 
 check_concurrent_work_start strict
 check_concurrent_work_start lying concurrent-work-start-lying-mkdir
+
+check_concurrent_work_start_diagnostics() {
+  local sandbox="$STATE_ROOT/concurrent-work-start-diagnostics" diag
+  mkdir -p "$sandbox/product/.oh-my-ai/work-start"
+  printf '%s\n' "FIRST-OUT-MARKER" > "$sandbox/first.out"
+  printf '%s\n' "SECOND-OUT-MARKER" > "$sandbox/second.out"
+  printf '%s\n' "4242 .oh-my-ai/work-start/20261119T000000Z-task 1" > "$sandbox/mkdir-trace.log"
+  diag="$(dump_concurrent_work_start_diagnostics "$sandbox" 2>&1)"
+  printf '%s\n' "$diag" | grep -q -F -- "--- concurrent work-start diagnostics ---" || fail "diagnostics missing header"
+  printf '%s\n' "$diag" | grep -q -F -- "FIRST-OUT-MARKER" || fail "diagnostics missing first.out content"
+  printf '%s\n' "$diag" | grep -q -F -- "SECOND-OUT-MARKER" || fail "diagnostics missing second.out content"
+  printf '%s\n' "$diag" | grep -q -F -- "4242 .oh-my-ai/work-start/20261119T000000Z-task 1" || fail "diagnostics missing mkdir-trace.log content"
+  echo "passed: concurrent work-start diagnostics dump"
+}
+
+check_concurrent_work_start_diagnostics
 check_mixed_version_work_start
 check_claim_fifo_work_start
 run_fixture "$FIXTURE_ROOT/FX-WSH-001-positive-doc-task"
