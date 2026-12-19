@@ -1003,7 +1003,8 @@ function validateRequiredReportFields(sectionScan) {
       continue;
     }
 
-    const value = occurrence.match[1].trim();
+    // Only visible text is a value: "<pre><br></pre>" or "<span hidden>x</span>" leaves the field empty.
+    const value = visibleTextOf(occurrence.match[1]).trim();
     if (value.replaceAll(String.fromCharCode(96), "").trim().length === 0) {
       errors.push("empty required field: " + field.label);
       continue;
@@ -1256,7 +1257,8 @@ function validateAiStatus(markdown, options = {}) {
 
 function hasUsableContent(body) {
   if (!body) return false;
-  const lines = body.split("\n").map((line) => line.trim()).filter(Boolean);
+  // Tags, comments, and hidden elements are not content: "<span></span>" or "<span hidden>x</span>" is empty.
+  const lines = visibleTextOf(body).split("\n").map((line) => line.trim()).filter((line) => isVisibleCharacter(line));
   return lines.some((line) => {
     if (/^[-*][ \t]*(?:\[\s*\][ \t]*)?$/.test(line)) return false;
     return !/^[-*]?\s*(none|없음|미정|n\/a)\.?$/i.test(line);
@@ -1450,7 +1452,9 @@ function validateF1Report(markdown, options = {}) {
   const evidenceLines = sectionScan.fieldSections.get("근거") ?? [];
   const sourceText = readSourceEvidenceText(evidenceLines);
   const hasLinkedSourceUrl = evidenceLines.some(({ referenceLabels }) => hasLinkedReferenceUrl(referenceLabels, linkReferences));
-  if (hasUsableContent(evidence) && !hasHttpUrl(sourceText) && !hasLinkedSourceUrl && !/\b[a-f0-9]{7,40}\b/i.test(sourceText)) {
+  // Only visible text can be a URL or SHA: a hidden or commented-out reference does not count.
+  const visibleSourceText = visibleTextOf(sourceText);
+  if (hasUsableContent(evidence) && !hasHttpUrl(visibleSourceText) && !hasLinkedSourceUrl && !/\b[a-f0-9]{7,40}\b/i.test(visibleSourceText)) {
     errors.push("근거 must include a URL or a source SHA");
   }
 
