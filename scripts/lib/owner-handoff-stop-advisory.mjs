@@ -1,5 +1,5 @@
-// RPL-555: Stop 단계 owner-handoff advisory. 마지막 assistant 메시지가 "실행 가능한 실무" 질문으로 끝나면 경고 1줄만 낸다.
-// 판정은 owner-handoff-decision.mjs 의 classifyOwnerAsk 를 재사용한다. 차단하지 않으며 모든 오류는 fail-open(null)이다.
+// RPL-555: Stop 단계 owner-handoff. 마지막 assistant 메시지가 "실행 가능한 실무" 질문으로 끝나면 systemMessage 경고와
+// 모델용 재점검 block(reason)을 낸다. 판정은 owner-handoff-decision.mjs 의 classifyOwnerAsk 를 재사용한다. 모든 오류는 fail-open(null)이다.
 // 한계: 질문 문장에서 gate·kind 를 키워드로 추정한다. READY 수·coverage 는 런타임에서 관측 불가이므로 쓰지 않는다.
 import { classifyOwnerAsk } from "./owner-handoff-decision.mjs";
 import { lastAssistantTextFromTranscript } from "./korean-report-guard.mjs";
@@ -52,6 +52,11 @@ export function askFromSentence(sentence) {
   return { kind: "routine", inApprovedScope: true };
 }
 
+// 모델에게 재점검을 요구하는 block 사유(RPL-555 #536). Stop decision:"block"의 reason은 Claude에게 계속할 이유로 전달된다.
+export const OWNER_HANDOFF_BLOCK_REASON = "실행 가능한 실무를 Owner 질문으로 넘긴 것으로 보입니다. 승인된 READY 업무가 남았는지 한 번 재점검하세요. 남았으면 질문 대신 다음 READY를 계속 실행하고, 필수 Owner Gate만 묶어 보고하세요. 남은 READY가 없으면 그 근거를 한 줄로 적고 마치세요.";
+
+// 반환: null 또는 { systemMessage, decision?: "block", reason? }.
+// stop_hook_active === true 면 이미 훅으로 계속 중이므로 block 을 내지 않고 systemMessage 만 낸다(턴당 최대 1회, 루프 없음).
 export function evaluateOwnerHandoffAdvisory(input, env = process.env) {
   try {
     if (env.HARNESS_OWNER_HANDOFF_ADVISORY === "off") return null;
@@ -65,7 +70,9 @@ export function evaluateOwnerHandoffAdvisory(input, env = process.env) {
     const sentence = questionSentenceOf(text);
     if (!sentence) return null;
     const decision = classifyOwnerAsk(askFromSentence(sentence)).decision;
-    return decision === "execute" ? { systemMessage: OWNER_HANDOFF_WARNING } : null;
+    if (decision !== "execute") return null;
+    if (event.stop_hook_active === true) return { systemMessage: OWNER_HANDOFF_WARNING };
+    return { systemMessage: OWNER_HANDOFF_WARNING, decision: "block", reason: OWNER_HANDOFF_BLOCK_REASON };
   } catch {
     return null;
   }

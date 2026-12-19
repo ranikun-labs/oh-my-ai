@@ -283,11 +283,18 @@ function runHook(args) {
     const block = evaluateKoreanReportGuard(input, process.env);
     // RPL-389: 기록 안 된 Owner 결정 알림. Stop에서는 hookSpecificOutput을 쓰지 않고 systemMessage로만 보인다(advisory, 막지 않음).
     const decisionNotice = decisionNoticeFor(input);
-    // RPL-555: 실행 가능한 실무를 Owner 질문으로 넘긴 턴에 경고 1줄만 낸다(advisory, 차단 없음, 끄기: HARNESS_OWNER_HANDOFF_ADVISORY=off).
-    const handoffNotice = evaluateOwnerHandoffAdvisory(input, process.env);
+    // RPL-555 #536: 실행 가능한 실무를 Owner 질문으로 넘긴 턴은 모델에게 READY 재점검을 block reason으로 전달한다.
+    // 턴당 1회(stop_hook_active면 systemMessage만), 한국어 guard block이 있으면 그것만 낸다(block 하나 유지). 끄기: HARNESS_OWNER_HANDOFF_ADVISORY=off.
+    const handoff = block ? null : evaluateOwnerHandoffAdvisory(input, process.env);
     const stopOutput = { ...(block || {}) };
     if (decisionNotice) stopOutput.systemMessage = [stopOutput.systemMessage, decisionNotice].filter(Boolean).join("\n");
-    if (handoffNotice) stopOutput.systemMessage = [stopOutput.systemMessage, handoffNotice.systemMessage].filter(Boolean).join("\n");
+    if (handoff) {
+      stopOutput.systemMessage = [stopOutput.systemMessage, handoff.systemMessage].filter(Boolean).join("\n");
+      if (handoff.decision === "block") {
+        stopOutput.decision = handoff.decision;
+        stopOutput.reason = handoff.reason;
+      }
+    }
     if (Object.keys(stopOutput).length > 0) process.stdout.write(`${JSON.stringify(stopOutput)}\n`);
     process.exit(0);
   }
