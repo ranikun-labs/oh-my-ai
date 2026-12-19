@@ -1689,6 +1689,66 @@ function validateChatSummary(markdown) {
   return { valid: errors.length === 0, errors, scope: "CHAT_SUMMARY_BLOCKERS" };
 }
 
+// 쉬운 말 advisory(RPL-119): 채팅 요약의 문구를 본다. 정본 규칙(소통 규격 §1.1)을 문구로 확인할 뿐이며
+// Runtime 강제가 아니다. 이 결과는 valid 판정과 종료 코드를 바꾸지 않는다.
+// 상태값 목록 근거: 소통 규격 §1.1 표(PASS·FAIL·NOT_RUN·UNKNOWN·BLOCKED·PENDING·MERGE_READY),
+// engineering-communication-ko 상태 목록(APPROVED·NOT_REQUIRED), Owner 지정 목록(CHANGES_REQUIRED·DONE_CANDIDATE·OWNER_GATE·REVIEW_ONLY).
+const CHAT_PLAIN_STATUS_TOKENS = [
+  "PASS", "FAIL", "NOT_RUN", "UNKNOWN", "BLOCKED", "PENDING", "MERGE_READY",
+  "APPROVED", "NOT_REQUIRED", "CHANGES_REQUIRED", "DONE_CANDIDATE", "OWNER_GATE", "REVIEW_ONLY",
+];
+const CHAT_PLAIN_STATUS_PATTERN = new RegExp(`(?<![A-Za-z_])(?:${CHAT_PLAIN_STATUS_TOKENS.join("|")})(?![A-Za-z_])`, "gu");
+// 정본(소통 규격)에 줄 길이 수치가 없어 임시 상한 120자를 쓴다(문자 수 기준). 수치가 정해지면 이 상수만 바꾼다.
+const CHAT_LINE_MAX_CHARS = 120;
+// 원어는 괄호 안에만 둔다. 한 단계 괄호(반각·전각)를 먼저 걷어낸 뒤 본다.
+const CHAT_PARENTHESIZED = /\([^()]*\)|（[^（）]*）/gu;
+const CHAT_LINK_OR_URL = /\]\(|https?:\/\//u;
+
+/**
+ * 채팅 요약 문구 advisory: 괄호 밖 내부 상태값(STATUS_BARE)과 표·코드블록·링크를 뺀 긴 줄(LINE_TOO_LONG)을 지적한다.
+ * 코드 블록(``` 또는 ~~~) 안은 검사하지 않는다. 문구 검사이며 사실 진위는 보지 않는다.
+ */
+export function checkChatPlainLanguage(markdown) {
+  const lines = String(markdown).split(/\r?\n/u);
+  const advisories = [];
+  let openFence = null;
+  lines.forEach((line, index) => {
+    const lineNo = index + 1;
+    if (openFence) {
+      const close = /^\s*(`{3,}|~{3,})\s*$/u.exec(line);
+      if (close && close[1][0] === openFence.char && close[1].length >= openFence.length) openFence = null;
+      return;
+    }
+    const open = /^ {0,3}(?:[-*+]|\d{1,9}[.)])?[ \t]*(`{3,}|~{3,})/u.exec(line);
+    if (open && !(open[1][0] === "`" && line.slice(open[0].length).includes("`"))) {
+      openFence = { char: open[1][0], length: open[1].length };
+      return;
+    }
+
+    const outside = line.replace(CHAT_PARENTHESIZED, " ");
+    const tokens = [...new Set(outside.match(CHAT_PLAIN_STATUS_PATTERN) ?? [])];
+    if (tokens.length > 0) {
+      advisories.push({
+        line: lineNo,
+        kind: "STATUS_BARE",
+        detail: `${tokens.join(", ")} 원어가 괄호 밖에 있음 — 쉬운 말 (원어) 형식으로 고친다`,
+      });
+    }
+
+    const isTableRow = /^\s*\|/u.test(line);
+    const isLinkLine = CHAT_LINK_OR_URL.test(line);
+    const length = [...line.trimEnd()].length;
+    if (!isTableRow && !isLinkLine && length > CHAT_LINE_MAX_CHARS) {
+      advisories.push({
+        line: lineNo,
+        kind: "LINE_TOO_LONG",
+        detail: `${length}자 > ${CHAT_LINE_MAX_CHARS}자 — 한 줄에 사실 하나만 남기고 나머지는 다음 줄로 내린다`,
+      });
+    }
+  });
+  return { advisories };
+}
+
 /**
  * 문자열 입력 순수 판정 함수 (CLI와 MCP harness_check가 같이 쓴다). 파일·표준입력을 읽지 않는다.
  * options.aiStatusOnly: AI 실행 현황 절만 검사. chatSummary: 채팅 요약의 🔴 막힘 표지 검사.
@@ -1806,12 +1866,15 @@ function main() {
   const markdown = fs.readFileSync(file, "utf8");
   if (parsed.chatSummary) {
     const chat = validateChatSummary(markdown);
+    const plain = checkChatPlainLanguage(markdown);
     if (!chat.valid) {
       for (const error of chat.errors) console.error(`invalid: ${error}`);
+      for (const advisory of plain.advisories) console.log(`advisory_plain_language: line ${advisory.line}: ${advisory.kind} — ${advisory.detail}`);
       console.error("advisory_only: chat summary structure only; facts, URLs, SHAs, and review independence are not verified");
       process.exit(1);
     }
     console.log(`f1_chat_summary_blockers_valid: ${file}`);
+    for (const advisory of plain.advisories) console.log(`advisory_plain_language: line ${advisory.line}: ${advisory.kind} — ${advisory.detail}`);
     console.log("advisory_only: chat summary structure only; this does not mean the eight-section F1 is valid");
     return;
   }
