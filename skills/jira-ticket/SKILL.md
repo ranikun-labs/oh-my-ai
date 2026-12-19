@@ -346,6 +346,7 @@ bundle_create_result -> 다음 create_required 또는 종료 보고
 Node·Shell을 실행할 수 없는 Runtime(ChatGPT Web, Claude Web)에서만 쓴다. 진입 근거와 단계는 `references/web-connector-variant.md`를 따른다.
 Node·Shell 실행이 가능한 Runtime에서는 쓰지 않고 로컬 경로(`oh-my-ai jira-ticket --json`)를 쓴다.
 RPL 단건 생성만 허용한다. 묶음 생성, G3 Target Create, §8.3 Task 경로, 하위 작업 생성은 금지한다.
+허용 Issue Type은 Task, Feature, Story, Bug, Research, Tech Debt다. Epic은 이 경로에서 금지이며 BLOCKED로 보고한다.
 결과는 `NOT_RUN`·`UNVERIFIED`로 표기하고 PASS·DONE으로 쓰지 않는다.
 
 ## F. Result verification

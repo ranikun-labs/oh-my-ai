@@ -10,18 +10,23 @@ Owner 조건부 승인(RPL-118, 2026-12-19)에 따른다.
 
 진입하려면 아래 둘 중 하나가 기록돼야 한다.
 
-- (a) `node --version` 실행 오류 원문
+- (a) `node --version` 실행 오류 원문 — Node 미설치로 인한 오류만 인정한다.
 - (b) 현재 Runtime에 Node·Shell 실행 Capability(도구)가 없다는 확인
 
+(a)에서 권한 거부, sandbox 거부, 일시 오류는 (a)로 인정하지 않는다.
 둘 다 없으면 진입하지 않는다. 기존 로컬 경로로 돌린다.
 
-Node·Shell 실행이 가능한 Runtime(Claude Code, Codex 등)에서는 이 경로를 사용하지 않는다.
+Runtime 이름이나 Shell 보유 여부 판정이 (a)보다 우선한다.
+Node·Shell 실행이 가능한 Runtime(Claude Code, Codex 등)에서는 (a)가 있어도 이 경로를 사용하지 않는다.
 로컬 경로(`oh-my-ai jira-ticket --json`)가 의무다.
 이 경로는 로컬 경로를 우회하는 수단이 아니다.
 
 ## 1. 허용 범위
 
 - RPL 프로젝트 티켓 단건 생성만 한다.
+- 허용 Issue Type: Task, Feature, Story, Bug, Research, Tech Debt.
+- 허용 목록 밖의 Issue Type은 Create 0이다.
+- Epic은 이 경로에서 금지다. Epic 요청은 BLOCKED로 보고하고 Search·Create를 하지 않는다.
 - 금지: 묶음 생성(Bundle Create, RPL-286).
 - 금지: G3 Target Create(E.1).
 - 금지: §8.3 일반 Task 경로(E.2).
@@ -31,13 +36,14 @@ Node·Shell 실행이 가능한 Runtime(Claude Code, Codex 등)에서는 이 경
 ## 2. 단계 순서
 
 1. 진입 근거(0절)를 기록한다.
-2. 커넥터 중복 검색을 한다.
-3. Ticket Contract 14필드와 Preview 전문을 보여준다.
-4. 사용자의 명시 승인을 받는다.
-5. 생성 직전 검사를 한다.
-6. Create를 1회 호출한다.
-7. Read-back으로 검증한다.
-8. 보고 표기를 붙인다.
+2. SKILL.md의 Ticket Contract gate(막는 표시값 포함)를 그대로 적용한다.
+3. 커넥터 중복 검색을 한다.
+4. Ticket Contract 14필드와 Preview 전문을 보여준다.
+5. 사용자의 명시 승인을 받는다.
+6. 생성 직전 검사를 한다.
+7. Create를 1회 호출한다.
+8. Read-back으로 검증한다.
+9. 보고 표기를 붙인다.
 
 ## 3. 중복 검색 (커넥터)
 
@@ -57,7 +63,10 @@ Node·Shell 실행이 가능한 Runtime(Claude Code, Codex 등)에서는 이 경
 
 ## 5. 생성 직전 검사
 
-- 최소 입력 필드 8종을 확인한다: Project, Issue Type, Summary, Assignee, Priority, Product, Primary Repository, Area.
+- 최소 입력은 SKILL.md E절 목록을 그대로 따른다.
+- 최소 입력 7종: Project, Issue Type, Summary, Assignee, Priority, Product, Primary Repository.
+- Area는 최소 입력이 아니다.
+- Area가 없으면 Description에 Not Verifiable로 적고, Create를 차단하지 않는다.
 - 필수 필드 누락 시 Create 0이다.
 - 실제 생성 요청 값이 승인된 Preview 원문과 일치하는지 대조한다.
 - 불일치하면 Create 0이고 재승인을 받는다.
