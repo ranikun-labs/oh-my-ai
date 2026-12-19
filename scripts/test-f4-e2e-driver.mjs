@@ -60,6 +60,11 @@ function fixture({ statuses = { A: "READY", B: "READY", C: "WAITING" }, approval
   const runner = async request => {
     runs.push(request.taskId);
     if (failing[request.taskId] === "THROW") throw new Error("runner result lost");
+    if (failing[request.taskId] === "FAILED") return { status: "FAILED", code: "CLI_FAILED" };
+    // App Server는 실행을 넘기고(DISPATCHED), 나중에 FAILED 완료 이벤트가 온다.
+    if (failing[request.taskId] === "APP_FAILED") {
+      return { status: "DISPATCHED", completion: { status: "FAILED", code: "APP_TIMEOUT" } };
+    }
     board[request.taskId] = "DONE";
     head.value = POST[request.taskId];
     return { status: "SUCCEEDED", writer: { postHead: POST[request.taskId] } };
@@ -191,4 +196,51 @@ test("(h) dry-run 기본 HEAD 판정은 실제 git worktree HEAD와 승인 revis
   const stale = await runF4E2e({ objective, approvals: [{ taskId: "A", worktreePath: wt, revision: "0".repeat(40), scope: [] }],
     execute: false });
   assert.equal(stale.firstTaskGate, "STALE");
+});
+
+// RPL-534 (b): 장부 연결. 주입된 장부는 app-server 완료의 FAILED만 기록하고, 다음 시도 전에 check(SAME_CODE_TREE 등)로 막는다.
+function ledgerFake({ checkStatus = ({ count }) => (count >= 2
+  ? { status: "STOP", code: "SECOND_OCCURRENCE" } : { status: "ALLOW", code: "FIRST_OCCURRENCE" }) } = {}) {
+  const records = [];
+  const checks = [];
+  const counts = new Map();
+  return {
+    records, checks,
+    async record(input) {
+      records.push(input);
+      const n = (counts.get(input.invariantKey) ?? 0) + 1;
+      counts.set(input.invariantKey, n);
+      return { recorded: true, status: n >= 2 ? "STOP" : "ALLOW", code: n >= 2 ? "SECOND_OCCURRENCE" : "FIRST_OCCURRENCE", occurrences: n };
+    },
+    async check(input) { checks.push(input); return checkStatus({ ...input, count: counts.get(input.invariantKey) ?? 0 }); },
+  };
+}
+
+test("(b1) app-server 완료를 주입하면 FAILED가 장부에 1건 기록된다(키 appserver:<code>)", async () => {
+  const f = fixture({ approvals: [{ taskId: "A", worktreePath: "unused", revision: HEAD0, scope: ["scripts/"] }],
+    failing: { A: "APP_FAILED" } });
+  const ledger = ledgerFake();
+  f.deps.completionSource = "app-server";
+  f.deps.failureLedger = ledger;
+  await runF4E2e(runInput(f, { execute: true, deps: f.deps }));
+  assert.equal(ledger.records.length, 1);
+  assert.equal(ledger.records[0].invariantKey, "appserver:app_timeout");
+  assert.equal(ledger.records[0].scope, "A");
+});
+
+test("(b2) 주입이 없으면(cli-runner만) FAILED는 장부에 기록하지 않는다", async () => {
+  const f = fixture({ approvals: [{ taskId: "A", worktreePath: "unused", revision: HEAD0, scope: ["scripts/"] }],
+    failing: { A: "FAILED" } });
+  const ledger = ledgerFake();
+  f.deps.failureLedger = ledger;
+  await runF4E2e(runInput(f, { execute: true, deps: f.deps }));
+  await runF4E2e(runInput(f, { execute: true, deps: f.deps }));
+  assert.equal(ledger.records.length, 0);
+});
+
+test("(b4) --execute CLI 경로는 주입이 없으면 여전히 EXECUTE_WIRING_REQUIRED다", async () => {
+  const f = fixture();
+  const r = await runF4E2e({ objective: f.objective, approvals: f.approvals, requestedTaskIds: [], execute: true });
+  assert.equal(r.code, "EXECUTE_WIRING_REQUIRED");
+  assert.equal(r.runnerCalls, 0);
 });

@@ -125,10 +125,19 @@ export async function runF4E2e({ objective, approvals = [], requestedTaskIds = [
   const readOwnerApproval = deps.readOwnerApproval
     ?? (async ({ taskId }) => recorded.get(taskId) ?? null);
   const runnerCalls = [];
+  let lastRunnerResult = null;
   const runner = async request => {
     runnerCalls.push({ taskId: request.taskId, attemptId: request.attemptId });
-    return deps.runner(request);
+    lastRunnerResult = await deps.runner(request);
+    return lastRunnerResult;
   };
+  // RPL-534 (b): 장부 연결. deps.failureLedger는 record(엔진이 app-server FAILED에만 호출)와 check(다음 시도 전 판정)를 준다.
+  // check는 실패 시도의 키와 현재 worktree HEAD(다음 시도의 tree 후보)로 SAME_CODE_TREE 등을 판정한다.
+  const ledgerDep = deps.failureLedger;
+  const failureGate = deps.failureGate ?? (typeof ledgerDep?.check === "function"
+    ? async ({ taskId, invariantKey }) => ledgerDep.check({ scope: taskId, invariantKey,
+      candidateHeadSha: await readWorktreeHead({ worktreePath: recorded.get(taskId)?.worktreePath }) })
+    : undefined);
 
   const stored = await checkpointStore.readCheckpoint({ objectiveId });
   if (stored?.ok !== true) return { status: "BLOCKED", code: "CHECKPOINT_UNAVAILABLE", mode: "EXECUTE", runnerCalls: 0 };
@@ -161,14 +170,24 @@ export async function runF4E2e({ objective, approvals = [], requestedTaskIds = [
     readOwnerApproval,
     readWorktreeHead,
     runner,
-    ...(deps.failureGate ? { failureGate: deps.failureGate } : {}),
+    ...(failureGate ? { failureGate } : {}),
+    ...(typeof ledgerDep?.record === "function" ? { failureLedger: ledgerDep } : {}),
     newAttemptId: deps.newAttemptId ?? (() => randomUUID()),
     writer: deps.writer ?? "codex-writer",
   });
 
   const dispatched = await engine.dispatch(ids[0], current.value);
   let steps = [];
-  if (dispatched.status === "DISPATCHED") steps = (await engine.onCompletion(dispatched.completion)).steps;
+  if (dispatched.status === "DISPATCHED") {
+    // 기본은 CLI Runner의 동기 완료다(장부 기록 대상 아님). completionSource가 "app-server"면 runner가 넘긴
+    // completion(status·code)을 app-server 완료 이벤트로 엔진에 넘긴다. 실제 App Server 연결이 아니라 주입 지점이며,
+    // 장부 기록 조건(app-server + FAILED)은 엔진이 판정한다.
+    const completion = deps.completionSource === "app-server"
+      ? { ...dispatched.completion, source: "app-server", eventId: `app-server:${dispatched.attemptId}`,
+        status: lastRunnerResult?.completion?.status ?? null, code: lastRunnerResult?.completion?.code ?? null }
+      : dispatched.completion;
+    steps = (await engine.onCompletion(completion)).steps;
+  }
   const last = steps.at(-1) ?? null;
   // A chained step whose own dispatch was refused is reported with that refusal, not as a plain CONTINUED.
   const refused = steps.find(step => step.dispatched && step.dispatched.status !== "DISPATCHED");
