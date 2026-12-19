@@ -18,6 +18,7 @@ import {
 import { rememberWorkStartExecution } from "./lib/work-start-execution-state.mjs";
 import { evaluateKoreanReportGuard } from "./lib/korean-report-guard.mjs";
 import { evaluateOwnerHandoffAdvisory } from "./lib/owner-handoff-stop-advisory.mjs";
+import { evaluateBareReferenceAdvisory } from "./lib/bare-reference-stop-advisory.mjs";
 import { appendHookFailure } from "./lib/hook-failure-state.mjs";
 import { evaluateJiraCreateGuard } from "./lib/jira-create-field-guard.mjs";
 import { handleJiraTicketRuntimeInput } from "./lib/jira-ticket-runtime-entry.mjs";
@@ -295,6 +296,9 @@ function runHook(args) {
         stopOutput.reason = handoff.reason;
       }
     }
+    // RPL-351: 설명 없이 번호만 쓴 참조를 경고한다(advisory, 막지 않음). 끄기: HARNESS_BARE_REF_ADVISORY=off.
+    const bareRef = evaluateBareReferenceAdvisory(input, process.env);
+    if (bareRef) stopOutput.systemMessage = [stopOutput.systemMessage, bareRef.systemMessage].filter(Boolean).join("\n");
     if (Object.keys(stopOutput).length > 0) process.stdout.write(`${JSON.stringify(stopOutput)}\n`);
     process.exit(0);
   }
