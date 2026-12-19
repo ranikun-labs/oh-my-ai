@@ -14,6 +14,7 @@
 #   필수: OAUTH_ISSUER OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM
 #         OAUTH_CONSENT_PATH(상호작용 주소 기준) OAUTH_IDENTITY_LOGIN_URL(Identity 로그인 주소, https, query 없음) OAUTH_HANDOFF_TABLE(Identity 핸드오프 테이블, RPL-447 G3)
 #   선택(둘이 함께): OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL. 비밀값은 넣지 않는다. 키는 SSM Parameter 이름으로만 전달한다.
+#   연결 해제 스위치: OAUTH_DISCONNECT_ENABLED=true일 때만 넣는다(정확히 true. 비우면 꺼짐). true면 위 두 값이 필수다. 그 밖의 값은 쓰기 전에 중단한다.
 # - 패키지는 git HEAD에 있는 server/oauth와 server/package*.json만 담는다. 커밋되지 않은 변경이 있으면 배포하지 않는다.
 # - 함수 Description에 src=<git HEAD SHA>를 남기고 배포 뒤 그 값을 확인한다.
 #
@@ -74,6 +75,7 @@ OAUTH_PROVIDER_JWK_PARAM="${OAUTH_PROVIDER_JWK_PARAM:-}"   # SSM Parameter 이�
 OAUTH_COOKIE_KEYS_PARAM="${OAUTH_COOKIE_KEYS_PARAM:-}"     # SSM Parameter 이름(값 아님)
 OAUTH_ORIGIN="${OAUTH_ORIGIN:-}"
 OAUTH_DISCONNECT_RETURN_URL="${OAUTH_DISCONNECT_RETURN_URL:-}"
+OAUTH_DISCONNECT_ENABLED="${OAUTH_DISCONNECT_ENABLED:-}"    # 연결 해제 스위치. 정확히 true일 때만 함수에 넣는다(값은 출력하지 않음)
 OAUTH_CONSENT_PATH="${OAUTH_CONSENT_PATH:-}"                # 상호작용 주소 기준 경로(예: /oauth/interaction). 값은 운영 설정에서 받는다
 OAUTH_IDENTITY_LOGIN_URL="${OAUTH_IDENTITY_LOGIN_URL:-}"    # Identity 로그인 주소(https, query·fragment 없음). 코드에 기본값 없음
 OAUTH_HANDOFF_TABLE="${OAUTH_HANDOFF_TABLE:-}"              # Identity 핸드오프 테이블 이름
@@ -85,7 +87,7 @@ usage() {
   --account A        AWS 계정 ID (또는 LAMBDA_PILOT_ACCOUNT)
   --region R         리전, 기본 ap-northeast-2 (또는 LAMBDA_PILOT_REGION)
   --profile P        AWS 프로필 (또는 LAMBDA_PILOT_PROFILE)
-환경변수(값은 출력하지 않는다): 필수 OAUTH_ISSUER(기본 https://oauth.devai.ranikunlabs.com) OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM OAUTH_CONSENT_PATH OAUTH_IDENTITY_LOGIN_URL OAUTH_HANDOFF_TABLE, 선택 OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL
+환경변수(값은 출력하지 않는다): 필수 OAUTH_ISSUER(기본 https://oauth.devai.ranikunlabs.com) OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM OAUTH_CONSENT_PATH OAUTH_IDENTITY_LOGIN_URL OAUTH_HANDOFF_TABLE, 선택 OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL, 연결 해제 스위치 OAUTH_DISCONNECT_ENABLED(정확히 true일 때만, 위 둘 필요)
 EOF
 }
 
@@ -179,6 +181,14 @@ validate_inputs() {
   [[ "$OAUTH_IDENTITY_LOGIN_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~-]+)*/?$ ]] || die "환경변수 OAUTH_IDENTITY_LOGIN_URL이 없거나 https 주소 형식이 아닙니다 (값은 출력하지 않음)."
   [[ "$OAUTH_PROVIDER_JWK_PARAM" =~ ^/?[A-Za-z0-9_./-]{1,512}$ ]] || die "환경변수 OAUTH_PROVIDER_JWK_PARAM이 없거나 Parameter 이름 형식이 아닙니다 (값은 출력하지 않음)."
   [[ "$OAUTH_COOKIE_KEYS_PARAM" =~ ^/?[A-Za-z0-9_./-]{1,512}$ ]] || die "환경변수 OAUTH_COOKIE_KEYS_PARAM이 없거나 Parameter 이름 형식이 아닙니다 (값은 출력하지 않음)."
+  # 연결 해제 스위치: 비었거나 정확히 true만 허용한다. 다른 값(TRUE·1 등)은 쓰기 전에 거부한다.
+  case "$OAUTH_DISCONNECT_ENABLED" in
+    ""|true) ;;
+    *) die "환경변수 OAUTH_DISCONNECT_ENABLED는 정확히 true이거나 비워 둬야 합니다 (값은 출력하지 않음)." ;;
+  esac
+  if [ "$OAUTH_DISCONNECT_ENABLED" = "true" ] && { [ -z "$OAUTH_ORIGIN" ] || [ -z "$OAUTH_DISCONNECT_RETURN_URL" ]; }; then
+    die "OAUTH_DISCONNECT_ENABLED=true이면 OAUTH_ORIGIN과 OAUTH_DISCONNECT_RETURN_URL이 둘 다 필요합니다 (값은 출력하지 않음)."
+  fi
   # 연결 해제용 두 값은 함께 있거나 함께 없어야 한다.
   if [ -n "$OAUTH_ORIGIN$OAUTH_DISCONNECT_RETURN_URL" ]; then
     [[ "$OAUTH_ORIGIN" =~ ^https://[a-z0-9.-]+(:[0-9]+)?$ ]] || die "환경변수 OAUTH_ORIGIN은 https origin(경로 없음)이어야 하며 OAUTH_DISCONNECT_RETURN_URL과 함께 필요합니다 (값은 출력하지 않음)."
@@ -338,6 +348,10 @@ write_env_file() {
       printf '"OAUTH_CONSENT_PATH":"%s","OAUTH_IDENTITY_LOGIN_URL":"%s","OAUTH_HANDOFF_TABLE":"%s"' "$OAUTH_CONSENT_PATH" "$OAUTH_IDENTITY_LOGIN_URL" "$OAUTH_HANDOFF_TABLE"
       if [ -n "$OAUTH_ORIGIN" ]; then
         printf ',"OAUTH_ORIGIN":"%s","OAUTH_DISCONNECT_RETURN_URL":"%s"' "$OAUTH_ORIGIN" "$OAUTH_DISCONNECT_RETURN_URL"
+        # true는 검사에서 두 값이 있을 때만 통과하므로 이 블록 안에서만 넣는다. 꺼짐이면 키 자체가 없다.
+        if [ "$OAUTH_DISCONNECT_ENABLED" = "true" ]; then
+          printf ',"OAUTH_DISCONNECT_ENABLED":"true"'
+        fi
       fi
       printf '}}'
     } > "$ENV_FILE"

@@ -401,6 +401,56 @@ test("ON: deploy 외 명령은 중단한다", () => {
   assert.equal(r.calls, "");
 });
 
+// RPL-447: 연결 해제 스위치는 정확히 "true"일 때만 함수 환경에 들어간다(앱은 값이 정확히 "true"일 때만 연다).
+test("DISC (a): OAUTH_DISCONNECT_ENABLED가 없으면 함수 환경에 키가 없다(기본 꺼짐 유지)", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT]);
+  assert.equal(r.status, 0, r.stderr);
+  const env = JSON.parse(fs.readFileSync(path.join(ctx.state, "last-env.json"), "utf8"));
+  assert.equal("OAUTH_DISCONNECT_ENABLED" in env.Variables, false);
+  assert.deepEqual(Object.keys(env.Variables).sort(), [...REQUIRED_ENV].sort());
+});
+
+test("DISC (b): OAUTH_DISCONNECT_ENABLED=true이고 두 값이 있으면 키가 \"true\"로 들어간다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], {
+    extraEnv: { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const env = JSON.parse(fs.readFileSync(path.join(ctx.state, "last-env.json"), "utf8"));
+  assert.equal(env.Variables.OAUTH_DISCONNECT_ENABLED, "true");
+  assert.equal(env.Variables.OAUTH_ORIGIN, ORIGIN);
+  assert.equal(env.Variables.OAUTH_DISCONNECT_RETURN_URL, RETURN_URL);
+  assert.equal(r.stdout.includes(ORIGIN) || r.stderr.includes(ORIGIN), false, "값이 출력됐다");
+});
+
+test("DISC (c): OAUTH_DISCONNECT_ENABLED=true인데 두 값 중 하나가 없으면 AWS 호출 0건으로 중단한다", () => {
+  const onlyOrigin = setup();
+  const r1 = run(onlyOrigin, ["deploy", "--account", ACCOUNT], { extraEnv: { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_ORIGIN: ORIGIN } });
+  assert.notEqual(r1.status, 0);
+  assert.match(r1.stderr, /OAUTH_DISCONNECT_ENABLED=true/);
+  assert.equal(r1.calls, "", "AWS 호출이 있었다(RETURN_URL 없음)");
+  const onlyReturn = setup();
+  const r2 = run(onlyReturn, ["deploy", "--account", ACCOUNT], { extraEnv: { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_DISCONNECT_RETURN_URL: RETURN_URL } });
+  assert.notEqual(r2.status, 0);
+  assert.match(r2.stderr, /OAUTH_DISCONNECT_ENABLED=true/);
+  assert.equal(r2.calls, "", "AWS 호출이 있었다(ORIGIN 없음)");
+});
+
+test("DISC (d): \"TRUE\"·\"1\" 등 정확히 true가 아닌 값이면 AWS 호출 0건으로 중단하고 값을 출력하지 않는다", () => {
+  const probe = "DISC-PROBE-VALUE";
+  for (const bad of ["TRUE", "1", "yes", "on", "True", " true", probe]) {
+    const ctx = setup();
+    const r = run(ctx, ["deploy", "--account", ACCOUNT], {
+      extraEnv: { OAUTH_DISCONNECT_ENABLED: bad, OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL },
+    });
+    assert.notEqual(r.status, 0, bad);
+    assert.match(r.stderr, /OAUTH_DISCONNECT_ENABLED는 정확히 true/, bad);
+    assert.equal(r.calls, "", `${JSON.stringify(bad)}: AWS 호출이 있었다`);
+    assert.equal(r.stdout.includes(probe) || r.stderr.includes(probe), false, "값이 출력됐다");
+  }
+});
+
 test("-h는 AWS를 부르지 않고 0으로 끝난다", () => {
   const ctx = setup();
   const r = spawnSync("bash", [SCRIPT, "-h"], { env: { PATH: process.env.PATH, HOME: ctx.dir }, encoding: "utf8" });
