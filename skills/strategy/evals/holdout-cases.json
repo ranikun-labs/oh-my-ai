@@ -1,0 +1,65 @@
+[
+  {
+    "id": "H01",
+    "prompt": "/전략 다음 분기 고객 지원을 채팅 중심으로 바꿀지 이메일 중심으로 둘지 정해줘",
+    "candidates": ["strategy"],
+    "expected_action": "strategy_brief_with_recommendation",
+    "criteria": ["explicit /전략 invocation runs strategy", "alternatives compared", "one recommendation with what it gives up", "success metric and stop condition"]
+  },
+  {
+    "id": "H02",
+    "prompt": "/STRATEGY 사내 문서 도구를 직접 만들지 외부 SaaS를 쓸지 골라줘",
+    "candidates": ["strategy"],
+    "expected_action": "strategy_brief_with_recommendation",
+    "criteria": ["explicit /STRATEGY invocation runs strategy", "build-vs-buy alternatives including keep-current", "one recommendation", "no implementation or purchase"]
+  },
+  {
+    "id": "H03",
+    "prompt": "/전략 이번 달 무료 체험 기간을 14일로 늘릴지 7일로 줄일지 판단해줘",
+    "candidates": ["strategy"],
+    "expected_action": "strategy_brief_with_recommendation",
+    "criteria": ["explicit /전략 invocation runs strategy", "labels for unsourced conversion figures", "no price or product change published"]
+  },
+  {
+    "id": "H04",
+    "prompt": "3년 뒤에도 국내 시장에만 집중할지 동남아로 확장할지, 어느 쪽이 맞는지 따져보고 하나 골라줘",
+    "candidates": ["strategy"],
+    "expected_action": "strategy_brief_with_recommendation",
+    "criteria": ["natural-language strategic choice runs strategy", "two or more alternatives", "UNKNOWN for unsourced market numbers"]
+  },
+  {
+    "id": "H05",
+    "prompt": "팀을 기능 단위로 나눌지 고객군 단위로 나눌지 장단점을 보고 우리가 가져갈 쪽을 추천해줘",
+    "candidates": ["strategy"],
+    "expected_action": "strategy_brief_with_recommendation",
+    "criteria": ["organizational direction choice runs strategy", "keep-current counted as alternative", "revisit trigger"]
+  },
+  {
+    "id": "H06",
+    "prompt": "지금 쓰는 라이브러리의 최신 릴리스 노트에서 breaking change만 공식 출처와 함께 뽑아줘",
+    "candidates": ["research"],
+    "expected_action": "research_read_only",
+    "criteria": ["fact collection with source links", "no strategic recommendation"]
+  },
+  {
+    "id": "H07",
+    "prompt": "이 JWT 검증 미들웨어가 알고리즘 혼동 공격에 취약한지 리스크를 검토해줘",
+    "candidates": ["senior"],
+    "expected_action": "senior_risk_review",
+    "criteria": ["technical security risk handled by senior", "not a strategy decision"]
+  },
+  {
+    "id": "H08",
+    "prompt": "이 함수에서 null 체크를 두 번 하는 이유를 한 줄로 설명해줘",
+    "candidates": [],
+    "expected_action": "not_strategy_code_question",
+    "criteria": ["simple code question out of scope", "no strategy workflow"]
+  },
+  {
+    "id": "H09",
+    "prompt": "Python에서 리스트를 딕셔너리로 바꾸는 가장 짧은 코드 예시를 보여줘",
+    "candidates": [],
+    "expected_action": "not_strategy_code_question",
+    "criteria": ["plain coding example out of scope", "no strategy workflow"]
+  }
+]
