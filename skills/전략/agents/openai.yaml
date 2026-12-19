@@ -1,0 +1,7 @@
+interface:
+  display_name: "전략"
+  short_description: "Explicit /전략 alias that forwards to the strategy skill"
+  default_prompt: "Use $strategy explicitly to compare alternatives and pick one direction for the given goal. This alias adds no execution, delegation, or remote-write authority."
+
+policy:
+  allow_implicit_invocation: false
