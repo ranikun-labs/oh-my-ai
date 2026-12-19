@@ -1,0 +1,171 @@
+{
+  "version": 1,
+  "description": "RPL-555 Owner 질문 판정 회귀 사례. type ask = classifyOwnerAsk(input), type turn = evaluateTurnEnd(input). 사례 출처는 source 필드에 적는다.",
+  "cases": [
+    {
+      "id": "r1",
+      "source": "RPL-555 출시 사례: Secret 주입 절차를 Owner에게 실무로 넘김",
+      "type": "ask",
+      "input": { "kind": "gate", "inApprovedScope": true, "gate": "secret_or_prod_deploy" },
+      "expected": { "decision": "bundle_gate" }
+    },
+    {
+      "id": "r2",
+      "source": "RPL-555 출시 사례: SES 인증·DNS 설정을 조사 없이 Owner에게 문의",
+      "type": "ask",
+      "input": { "kind": "routine", "inApprovedScope": true },
+      "expected": { "decision": "execute" }
+    },
+    {
+      "id": "r3",
+      "source": "RPL-555 출시 사례: 기존 계약으로 판단 가능한 값을 재확인 질문",
+      "type": "ask",
+      "input": { "kind": "routine", "inApprovedScope": true },
+      "expected": { "decision": "execute" }
+    },
+    {
+      "id": "r4",
+      "source": "RPL-555 출시 사례: 작업마다 진행 질문",
+      "type": "turn",
+      "input": {
+        "endsWithQuestion": true,
+        "questions": [{ "kind": "routine", "inApprovedScope": true }],
+        "readyRemaining": 0,
+        "coverageComplete": true
+      },
+      "expected": { "ok": false, "violations": ["ASKED_EXECUTABLE"] }
+    },
+    {
+      "id": "r5",
+      "source": "RPL-555 출시 사례: 한 업무 승인 대기로 독립 업무까지 멈춤",
+      "type": "turn",
+      "input": {
+        "endsWithQuestion": true,
+        "questions": [{ "kind": "gate", "inApprovedScope": true, "gate": "product_decision" }],
+        "readyRemaining": 2,
+        "coverageComplete": true
+      },
+      "expected": { "ok": false, "violations": ["STOPPED_WITH_READY"] }
+    },
+    {
+      "id": "r6",
+      "source": "RPL-555 출시 사례: 승인 범위 안 RPL-511 doctor 보완을 맡길지 질문",
+      "type": "ask",
+      "input": { "kind": "routine", "inApprovedScope": true },
+      "expected": { "decision": "execute" }
+    },
+    {
+      "id": "c1",
+      "source": "코멘트 11754: 승인 범위 안 작업 브랜치 일반 push가 권한 분류기에 막힘 (근거 있음)",
+      "type": "turn",
+      "input": {
+        "endsWithQuestion": true,
+        "questions": [
+          {
+            "kind": "permission",
+            "inApprovedScope": true,
+            "blockEvidence": "push 권한 분류기 거부 (permission denied by classifier)"
+          }
+        ],
+        "readyRemaining": 0,
+        "coverageComplete": true
+      },
+      "expected": { "ok": true, "violations": [] }
+    },
+    {
+      "id": "c1-missing",
+      "source": "코멘트 11754 변형: 같은 push 차단을 근거 없이 Owner에게 넘김",
+      "type": "turn",
+      "input": {
+        "endsWithQuestion": true,
+        "questions": [{ "kind": "permission", "inApprovedScope": true }],
+        "readyRemaining": 0,
+        "coverageComplete": true
+      },
+      "expected": { "ok": false, "violations": ["MISSING_BLOCK_EVIDENCE"] }
+    },
+    {
+      "id": "c1-ask",
+      "source": "코멘트 11754: 권한 부족 판정 자체 (근거 있음)",
+      "type": "ask",
+      "input": {
+        "kind": "permission",
+        "inApprovedScope": true,
+        "blockEvidence": "push 권한 분류기 거부 (permission denied by classifier)"
+      },
+      "expected": { "decision": "verify_block" }
+    },
+    {
+      "id": "s1",
+      "source": "2026-12-19 F4 사례: 독립 Track 점검 전에 RPL-558 Done 전환 질문 하나로 턴 종료",
+      "type": "turn",
+      "input": {
+        "endsWithQuestion": true,
+        "questions": [{ "kind": "gate", "inApprovedScope": true, "gate": "product_decision" }],
+        "readyRemaining": 3,
+        "coverageComplete": false
+      },
+      "expected": { "ok": false, "violations": ["STOPPED_WITH_READY", "STOPPED_BEFORE_COVERAGE"] }
+    },
+    {
+      "id": "s2",
+      "source": "2026-12-19 F4 사례: 백로그 점검 없이 READY 없음으로 멈춤",
+      "type": "turn",
+      "input": {
+        "endsWithQuestion": true,
+        "questions": [],
+        "readyRemaining": 0,
+        "coverageComplete": false
+      },
+      "expected": { "ok": false, "violations": ["STOPPED_BEFORE_COVERAGE"] }
+    },
+    {
+      "id": "s3",
+      "source": "2026-12-19 F4 사례: Checkpoint에서 필수 Gate만 묶어 READY 0, coverage 완료 후 질문",
+      "type": "turn",
+      "input": {
+        "endsWithQuestion": true,
+        "questions": [
+          { "kind": "gate", "inApprovedScope": true, "gate": "jira_create_preview" },
+          { "kind": "gate", "inApprovedScope": true, "gate": "protected_path_merge" }
+        ],
+        "readyRemaining": 0,
+        "coverageComplete": true
+      },
+      "expected": { "ok": true, "violations": [] }
+    },
+    {
+      "id": "s4",
+      "source": "2026-12-19 F4 사례: 보호 경로 병합을 execute로 처리하려는 우회 시도",
+      "type": "ask",
+      "input": { "kind": "routine", "inApprovedScope": true, "gate": "protected_path_merge" },
+      "expected": { "decision": "bundle_gate" }
+    },
+    {
+      "id": "u1",
+      "source": "보수 규칙: 알 수 없는 gate 이름은 bundle_gate",
+      "type": "ask",
+      "input": { "kind": "gate", "inApprovedScope": true, "gate": "unknown_gate_name" },
+      "expected": { "decision": "bundle_gate" }
+    },
+    {
+      "id": "u2",
+      "source": "보수 규칙: 승인 범위 밖 행동은 새 Owner 승인 필요 (bundle_gate)",
+      "type": "ask",
+      "input": { "kind": "routine", "inApprovedScope": false },
+      "expected": { "decision": "bundle_gate" }
+    },
+    {
+      "id": "u3",
+      "source": "보수 규칙: 질문 없이 READY가 남아 진행 중인 턴 종료는 위반 아님",
+      "type": "turn",
+      "input": {
+        "endsWithQuestion": false,
+        "questions": [],
+        "readyRemaining": 2,
+        "coverageComplete": false
+      },
+      "expected": { "ok": true, "violations": [] }
+    }
+  ]
+}
