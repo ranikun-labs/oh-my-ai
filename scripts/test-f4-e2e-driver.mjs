@@ -10,7 +10,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runF4E2e } from "./f4-e2e-driver.mjs";
-import { checkCodeRetry, recordFailure } from "./lib/failure-ledger.mjs";
+import { checkCodeRetry, checkReleaseBlocker, recordFailure } from "./lib/failure-ledger.mjs";
 
 const ISSUE_URI = "https://ranikunlabs.atlassian.net/rest/api/3/search";
 const HEAD0 = "a".repeat(40);
@@ -258,6 +258,7 @@ function realLedger(stateRootOverride) {
   return {
     record: input => recordFailure(REPO, input, { stateRootOverride }),
     check: input => checkCodeRetry(REPO, input, { stateRootOverride }),
+    releaseBlocker: input => checkReleaseBlocker(REPO, input, { stateRootOverride }),
   };
 }
 function newObservation(f, rev) {
@@ -312,4 +313,34 @@ test("(iii) 실패 tree를 알 수 없으면(prHead 없음) CODE_TREE_UNKNOWN으
   assert.equal(second.code, "FAILURE_LEDGER_STOP", JSON.stringify(second));
   assert.equal(second.dispatch.ledgerCode, "CODE_TREE_UNKNOWN");
   assert.deepEqual(f.runs, ["A"]);
+});
+
+// RPL-534 사례 5: 출시 차단 표식은 드라이버를 dispatch 없이 멈추고, 결과 JSON에 CRITICAL_REPORT를 담아야 한다.
+test("(rb1) 출시 차단 표식이 있으면 runner를 부르지 않고 RELEASE_BLOCKER로 멈추며 immediateReport를 담는다", async () => {
+  const f = failingA("APP_FAILED");
+  f.head.value = HEAD0;
+  recordFailure(REPO, { scope: "A", source: "ci", invariantKey: "rb-driver-key", strategy: "출시 차단 원인",
+    releaseBlocker: true }, { stateRootOverride: path.join(f.stateRoot, "ledger") });
+  const r = await runA(f);
+  assert.equal(r.status, "STOPPED", JSON.stringify(r));
+  assert.equal(r.code, "RELEASE_BLOCKER", JSON.stringify(r));
+  assert.equal(r.runnerCalls, 0);
+  assert.deepEqual(f.runs, []);
+  assert.match(r.immediateReport, /^CRITICAL_REPORT/m);
+  assert.match(r.immediateReport, /판정: STOP \(RELEASE_BLOCKER\)/);
+});
+
+test("(rb2) 실패한 시도의 키에 출시 차단 표식이 남으면 재디스패치 대신 RELEASE_BLOCKER로 멈춘다", async () => {
+  const f = failingA("APP_FAILED");
+  f.head.value = HEAD0;
+  await runA(f);
+  recordFailure(REPO, { scope: "A", source: "ci", invariantKey: "appserver:app_timeout", strategy: "출시 차단 표식",
+    releaseBlocker: true }, { stateRootOverride: path.join(f.stateRoot, "ledger") });
+  newObservation(f, "rev-2");
+  const second = await runA(f);
+  // 사전 점검이 범위 전체를 먼저 보므로 같은 차단은 재디스패치 전에 RELEASE_BLOCKER로 멈춘다.
+  assert.equal(second.code, "RELEASE_BLOCKER", JSON.stringify(second));
+  assert.equal(second.runnerCalls, 0);
+  assert.deepEqual(f.runs, ["A"]);
+  assert.match(second.immediateReport, /판정: STOP \(RELEASE_BLOCKER\)/);
 });

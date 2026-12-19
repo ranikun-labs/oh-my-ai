@@ -10,16 +10,19 @@ import {
   recordApproachChange,
   recordClear,
   recordFailure,
+  renderCriticalReport,
 } from "./lib/failure-ledger.mjs";
 
 const USAGE = `사용법:
-  node scripts/failure-ledger.mjs record --scope <task|RPL-키> --source <writer|review|ci> --invariant-key <key> --strategy "<수정 전략 한 줄>" [--class <class>] [--head-sha <sha>] [--pr <번호>] [--task <task>] [--impact "<영향>"] [--owner-decision-required <true|false>] [--cwd <dir>]
+  node scripts/failure-ledger.mjs record --scope <task|RPL-키> --source <writer|review|ci> --invariant-key <key> --strategy "<수정 전략 한 줄>" [--class <class>] [--head-sha <sha>] [--pr <번호>] [--task <task>] [--impact "<영향>"] [--owner-decision-required <true|false>] [--release-blocker] [--cwd <dir>]
   node scripts/failure-ledger.mjs evaluate --scope <scope> --invariant-key <key> [--pr <번호>] [--task <task>] [--impact "<영향>"] [--owner-decision-required <true|false>] [--cwd <dir>]
   node scripts/failure-ledger.mjs approach-change --scope <scope> --invariant-key <key> --by <담당> --reason "<사유>" --new-strategy "<새 전략>" --ref <근거 링크> [--cwd <dir>]
   node scripts/failure-ledger.mjs retry-check --scope <scope> --invariant-key <key> --candidate-head-sha <다음 시도 tree sha> [--cwd <dir>]
   node scripts/failure-ledger.mjs clear --scope <scope> --by <담당> --reason "<사유>" [--cwd <dir>]`;
 
 const BOOLEAN_VALUES = new Set(["true", "false"]);
+// 값 없이 쓰는 표식 플래그. 주면 "true"로 저장한다.
+const BARE_FLAGS = new Set(["release-blocker"]);
 
 function parseArgs(argv) {
   const [command, ...rest] = argv;
@@ -28,6 +31,10 @@ function parseArgs(argv) {
     const flag = rest[index];
     if (!flag.startsWith("--")) throw new UsageError(`알 수 없는 인자: ${flag}`);
     const name = flag.slice(2);
+    if (BARE_FLAGS.has(name)) {
+      values[name] = "true";
+      continue;
+    }
     const value = rest[index + 1];
     if (value === undefined || value.startsWith("--")) throw new UsageError(`값이 필요합니다: ${flag}`);
     values[name] = value;
@@ -50,42 +57,18 @@ function ownerDecisionRequired(values) {
   return raw === "true";
 }
 
-// 이미 시도한 수정 전략 목록(중복 제거). 근거가 없으면 UNKNOWN.
-function priorStrategies(evidence) {
-  const unique = [...new Set(evidence.map(item => item.strategy))];
-  return unique.length > 0 ? unique.join(" / ") : "UNKNOWN";
-}
-
-function renderCriticalReport(result, values) {
-  const approach = result.approach_change;
-  const newStrategy = approach
-    ? approach.new_strategy
-    : "미정 — 다음 위임 전 approach-change 필요";
-  const impact = values.impact && values.impact.trim() !== "" ? values.impact.trim() : "UNKNOWN";
-  const lines = [
-    "CRITICAL_REPORT",
-    `- 판정: ${result.status} (${result.code})`,
-    `- 대상(scope): ${result.scope}`,
-    `- PR: ${values.pr ?? "미지정"}`,
-    `- Task: ${values.task ?? "미지정"}`,
-    `- 반복 횟수: ${result.occurrences}회 (invariant_key: ${result.invariant_key})`,
-    "- 동일 유형 근거:",
-    ...result.evidence.map(item => (
-      `  - #${item.seq} ${item.ts} source=${item.source} head_sha=${item.head_sha ?? "UNKNOWN"} strategy=${item.strategy}`
-    )),
-    `- 기존 수정 전략: ${priorStrategies(result.evidence)}`,
-    `- 영향: ${impact}`,
-    `- 새 해결 전략: ${newStrategy}`,
-    `- Owner 결정 필요: ${ownerDecisionRequired(values)}`,
-    "- 이 보고는 Owner 승인 요청이 아닙니다. 같은 원인의 반복 실패로 자동 재시도를 멈췄다는 기계 생성 기록입니다.",
-    "- 다음 위임 전 approach-change(전략 변경 기록)가 필요합니다. 같은 전략으로 다시 수정하지 마십시오.",
-  ];
-  return lines.join("\n");
+function reportMeta(values) {
+  return {
+    pr: values.pr,
+    task: values.task,
+    impact: values.impact,
+    ownerDecisionRequired: ownerDecisionRequired(values),
+  };
 }
 
 function reportDecision(result, values) {
   if (result.status === "STOP" || result.status === "CHECKPOINT") {
-    process.stdout.write(`${renderCriticalReport(result, values)}\n`);
+    process.stdout.write(`${renderCriticalReport(result, reportMeta(values))}\n`);
     return 2;
   }
   if (result.status === "UNKNOWN") {
@@ -111,6 +94,7 @@ function run(argv) {
         class: values.class,
         strategy: values.strategy,
         headSha: values["head-sha"],
+        releaseBlocker: values["release-blocker"] === "true",
       });
       return reportDecision(result, values);
     }
