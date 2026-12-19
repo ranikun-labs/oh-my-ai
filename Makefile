@@ -60,6 +60,7 @@ test-routing-fixtures:
 	node ./skills/research/evals/check-delegation.mjs
 	node ./scripts/test-writer-agent-tools.mjs
 	node ./scripts/test-strategy-skill-contract.mjs
+	node ./scripts/test-strategy-routing-eval.mjs
 
 .PHONY: test-communication-spec
 test-communication-spec:
