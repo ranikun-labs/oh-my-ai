@@ -16,6 +16,7 @@ import {
   evaluateScopeFailures,
   recordClear,
   recordFailure,
+  renderCriticalReport,
 } from "./lib/failure-ledger.mjs";
 import {
   publishUserLocalStateAtomically,
@@ -536,6 +537,23 @@ check("[RPL-534 사례 6] 출시 차단이 없는 기존 판정은 바뀌지 않
   const none = evaluateScopeFailures(repository, { scope: "RPL-534-G4-EMPTY" }, gateOptions);
   assert.equal(none.status, "ALLOW");
   assert.equal(none.code, "NO_ACTIVE_STOP");
+});
+
+// RPL-534 요구 3: 출시 차단 보고는 반복 실패 문구 대신 출시 차단 문구를 쓴다. 일반 STOP 보고는 그대로다.
+check("[RPL-534 요구 3] 출시 차단 보고는 반복 문구 없이 차단 사실·Writer 금지·재시도 금지를 말한다", () => {
+  const blocked = { status: "STOP", code: "RELEASE_BLOCKER", scope: "RPL-REPORT-1", invariant_key: "rb-report",
+    occurrences: 1, evidence: [{ seq: 1, ts: "2026-12-19T00:00:00.000Z", source: "ci", head_sha: null, strategy: "차단" }],
+    approach_change: null, retry_allowed: false };
+  const text = renderCriticalReport(blocked, {});
+  assert.match(text, /출시 차단\(RELEASE_BLOCKER\)/);
+  assert.match(text, /Owner 결정 전까지 Writer 실행 금지/);
+  assert.match(text, /AI는 재시도하지 않는다/);
+  assert.doesNotMatch(text, /같은 원인\(invariant_key: rb-report\)의 반복 실패/);
+  assert.doesNotMatch(text, /반복 횟수/);
+  const repeat = { ...blocked, code: "STOP", retry_allowed: undefined };
+  const plain = renderCriticalReport(repeat, {});
+  assert.match(plain, /같은 원인\(invariant_key: rb-report\)의 반복 실패/);
+  assert.match(plain, /반복 횟수: 1회/);
 });
 
 try {
