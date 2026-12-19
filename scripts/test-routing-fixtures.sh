@@ -230,5 +230,6 @@ assert_tech_hive_candidate "FX-RT-051" '`테크하이브 스킬 사용`이라고
 echo "passed: FX-RT-050/051-tech-hive-natural-language-trigger"
 
 node scripts/test-agent-return-routing.mjs
+node scripts/test-complaint-signal-routing.mjs
 
 echo "all routing fixtures passed"

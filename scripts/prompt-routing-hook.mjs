@@ -154,6 +154,11 @@ function buildPromptRoutingPayload(prompt, options = {}) {
     }
   }
 
+  // RPL-352: advisory only. Routes repeated/structural complaints to a harness-improvement proposal; never creates a ticket.
+  if (inject && hasComplaintSignal(prompt)) {
+    notes.push("- Complaint signal (advisory): the user voiced an inconvenience. If it is repeated or structural (2+ times, a rule or tool defect, likely to recur in other sessions), propose a harness-improvement ticket after judgment; if it is a one-off preference, handle it in this session and do not create a ticket. Criteria: skills/harness-automation/SKILL.md. Propose only; do not create tickets automatically.");
+  }
+
   const handoff = inject && hasHandoffSignal(prompt, normalized);
   const pr = inject && hasPrSignal(prompt, normalized);
   const legacyHandoffNudged = handoff || pr;
@@ -334,6 +339,34 @@ function hasToilSignal(prompt, normalized) {
 
   // "또" is common in normal Korean prose, so require nearby toil-like context.
   return /또\s*(해야|하네|하는|같은|반복|수동|놓쳤|까먹|실수|귀찮)/.test(prompt);
+}
+
+// RPL-352: complaint/inconvenience phrases. Quoted (`>`) lines, fenced code, and inline code are not evidence.
+const COMPLAINT_SIGNALS = ["못 알아", "못알아", "왜 이래", "왜이래", "또 이래", "또이래", "불편", "짜증", "헷갈"];
+
+function stripQuotedAndCode(prompt) {
+  const kept = [];
+  let fence = null;
+  for (const line of prompt.split(/\r?\n/)) {
+    const marker = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      // Unclosed fences stay excluded to the end (fail-closed for advisory matching).
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length) fence = null;
+      continue;
+    }
+    if (marker) {
+      fence = marker[1];
+      continue;
+    }
+    if (/^[ \t]*>/.test(line)) continue;
+    kept.push(line.replace(/`[^`\n]*`/g, " "));
+  }
+  return kept.join("\n");
+}
+
+function hasComplaintSignal(prompt) {
+  const text = stripQuotedAndCode(prompt);
+  return COMPLAINT_SIGNALS.some(signal => text.includes(signal));
 }
 
 function hasHandoffSignal(prompt, normalized) {
