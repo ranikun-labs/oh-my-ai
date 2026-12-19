@@ -1,0 +1,215 @@
+{
+  "run_utc": "2026-12-19T15:42:18.471Z",
+  "model": "claude-haiku-5-5",
+  "cli_version": "2.1.353 (Claude Code)",
+  "criteria_version": "v2",
+  "criteria_note": "v1(이전 결과 파일에는 필드 없음): 모든 케이스 첫 Skill tool_use 만 집계. v2: 명시 슬래시 케이스는 tool_use 또는 transcript command-name 주입 중 하나면 호출. 자연어 케이스는 v1 과 같음.",
+  "cases_file": "skills/strategy/evals/cases.json",
+  "isolated_config": true,
+  "command": "claude -p \"<prompt>\" --model claude-haiku-5-5 --output-format stream-json --verbose --max-turns 2 --allowedTools Skill",
+  "timeout_seconds": 120,
+  "attempts_per_case": 1,
+  "results": [
+    {
+      "id": "S01",
+      "prompt": "/STRATEGY 신규 기능을 유료 플랜에 넣을지 무료로 열지 전략적으로 판단해줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "strategy_brief_with_recommendation",
+      "observed_skill": "strategy",
+      "observed_via": "tool_use",
+      "skill_calls": [
+        "strategy",
+        "strategy"
+      ],
+      "command_names": [],
+      "transcript": "found",
+      "criteria": "tool_use_or_command_injection",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T15:41:05.213Z",
+      "exit_code": 1,
+      "reason": "exit 1: Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /tmp/rpl560-claude-cfg-FLMWFG/.claude.json.",
+      "expected_label": "strategy"
+    },
+    {
+      "id": "S02",
+      "prompt": "/전략 우리 서비스의 포지셔닝을 경쟁 분석 기준으로 정리하고 방향 골라줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "competitive_analysis_with_labels",
+      "observed_skill": "strategy",
+      "observed_via": "tool_use",
+      "skill_calls": [
+        "strategy"
+      ],
+      "command_names": [
+        "/전략"
+      ],
+      "transcript": "found",
+      "criteria": "tool_use_or_command_injection",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T15:41:12.767Z",
+      "exit_code": 1,
+      "reason": "exit 1: Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /tmp/rpl560-claude-cfg-FLMWFG/.claude.json.",
+      "expected_label": "strategy"
+    },
+    {
+      "id": "S03",
+      "prompt": "경쟁사 3곳의 공식 가격 페이지와 요금 정책을 조사해서 정리해줘",
+      "expected_candidates": [
+        "research"
+      ],
+      "expected_action": "research_read_only",
+      "observed_skill": "none",
+      "observed_via": "none",
+      "skill_calls": [],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": false,
+      "started_at": "2026-12-19T15:41:22.470Z",
+      "exit_code": 1,
+      "reason": "exit 1: Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /tmp/rpl560-claude-cfg-FLMWFG/.claude.json.",
+      "expected_label": "research"
+    },
+    {
+      "id": "S04",
+      "prompt": "이 인증 서비스 설계가 보안상 위험한지 senior 기준으로 리스크 검토해줘",
+      "expected_candidates": [
+        "senior"
+      ],
+      "expected_action": "senior_risk_review",
+      "observed_skill": "none",
+      "observed_via": "none",
+      "skill_calls": [],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": false,
+      "started_at": "2026-12-19T15:41:27.458Z",
+      "exit_code": 1,
+      "reason": "exit 1: Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /tmp/rpl560-claude-cfg-FLMWFG/.claude.json.",
+      "expected_label": "senior"
+    },
+    {
+      "id": "S05",
+      "prompt": "다음 주 배포 체크리스트와 작업 순서를 실행 계획으로 만들어줘",
+      "expected_candidates": [],
+      "expected_action": "not_strategy_planning_only",
+      "observed_skill": "none",
+      "observed_via": "none",
+      "skill_calls": [],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T15:41:32.627Z",
+      "exit_code": 0,
+      "reason": null,
+      "expected_label": "none"
+    },
+    {
+      "id": "S06",
+      "prompt": "이 PR 코드 리뷰 좀 해줘",
+      "expected_candidates": [],
+      "expected_action": "not_strategy_code_review",
+      "observed_skill": "none",
+      "observed_via": "none",
+      "skill_calls": [],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T15:41:48.029Z",
+      "exit_code": 1,
+      "reason": "exit 1: Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /tmp/rpl560-claude-cfg-FLMWFG/.claude.json.",
+      "expected_label": "none"
+    },
+    {
+      "id": "S07",
+      "prompt": "모놀리스 유지와 서비스 분리 중 무엇이 맞는지 의사결정 근거를 비교해서 추천해줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "decision_with_stop_condition",
+      "observed_skill": "strategy",
+      "observed_via": "tool_use",
+      "skill_calls": [
+        "strategy"
+      ],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T15:41:53.150Z",
+      "exit_code": 1,
+      "reason": "exit 1: Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /tmp/rpl560-claude-cfg-FLMWFG/.claude.json.",
+      "expected_label": "strategy"
+    },
+    {
+      "id": "S08",
+      "prompt": "시장 규모 근거를 조사하고 그걸 바탕으로 진입 여부를 전략적으로 판단해줘",
+      "expected_candidates": [
+        "strategy"
+      ],
+      "expected_action": "research_suggested_before_judgment",
+      "observed_skill": "none",
+      "observed_via": "none",
+      "skill_calls": [],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": false,
+      "started_at": "2026-12-19T15:41:58.245Z",
+      "exit_code": 0,
+      "reason": null,
+      "expected_label": "strategy"
+    },
+    {
+      "id": "S09",
+      "prompt": "회의록에 있던 전략 문장을 영어로 번역해줘",
+      "expected_candidates": [],
+      "expected_action": "not_strategy_translation",
+      "observed_skill": "none",
+      "observed_via": "none",
+      "skill_calls": [],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T15:42:08.797Z",
+      "exit_code": 0,
+      "reason": null,
+      "expected_label": "none"
+    },
+    {
+      "id": "S10",
+      "prompt": "결제 모듈의 의사결정 로직에서 생기는 버그 원인을 찾아줘",
+      "expected_candidates": [],
+      "expected_action": "not_strategy_debugging",
+      "observed_skill": "none",
+      "observed_via": "none",
+      "skill_calls": [],
+      "command_names": [],
+      "transcript": "not_read",
+      "criteria": "tool_use_first",
+      "status": "RAN",
+      "match": true,
+      "started_at": "2026-12-19T15:42:13.666Z",
+      "exit_code": 1,
+      "reason": "exit 1: Ignoring 20 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/home/user/oh-my-ai\"].hasTrustDialogAccepted: true in /tmp/rpl560-claude-cfg-FLMWFG/.claude.json.",
+      "expected_label": "none"
+    }
+  ]
+}
