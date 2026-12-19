@@ -352,5 +352,26 @@ await test("RPL-534 사례 6 CLI: a release blocker blocks before any spawn, app
   assert.equal(spawnCount(f), 0, "no spawn while a release blocker is recorded");
 });
 
+// RPL-534 요구 4: FAILED 실행의 크리티컬 보고는 자기 키만 보지 않고 범위의 출시 차단을 반영한다.
+// 게이트는 실행 전 차단을 먼저 보므로, 차단은 실행 중(기록 직후)에 생기도록 기록 호출을 감싼다.
+await test("RPL-534 요구 4 CLI: a FAILED run whose scope gets a release blocker reports the release blocker, not the resume text", async () => {
+  const f = fixture("edit_out_of_scope_worktree", "RPL-GATE-40");
+  const ledgerOptions = { stateRootOverride: f.ledgerRoot };
+  const r1 = await cli(f);
+  assert.equal(r1.exitCode, 5, JSON.stringify(r1.result));
+  const r2 = await cli(f, f.request, deps => ({ ...deps, failureLedger: {
+    record: input => {
+      const decision = deps.failureLedger.record(input);
+      recordFailure(f.repo.main, { scope: "RPL-GATE-40", source: "ci", invariantKey: "writer:other-release",
+        strategy: "출시 차단 기록", releaseBlocker: true }, ledgerOptions);
+      return decision;
+    } } }));
+  assert.equal(r2.result.status, "FAILED", JSON.stringify(r2.result));
+  assert.equal(r2.exitCode, 2, JSON.stringify(r2.result));
+  assert.equal(r2.result.criticalReport.releaseBlocker, true, JSON.stringify(r2.result.criticalReport));
+  assert.match(r2.result.criticalReport.nextStep, /출시 차단/);
+  assert.doesNotMatch(r2.result.criticalReport.nextStep, /approach-change/, "no resume text when the scope is released-blocked");
+});
+
 console.log(`cli failure gate tests passed: ${count}`);
 fs.rmSync(root, { recursive: true, force: true });

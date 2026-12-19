@@ -344,3 +344,50 @@ test("(rb2) 실패한 시도의 키에 출시 차단 표식이 남으면 재디�
   assert.deepEqual(f.runs, ["A"]);
   assert.match(second.immediateReport, /판정: STOP \(RELEASE_BLOCKER\)/);
 });
+
+// RPL-534 (x): 종료 상태 전파와 출시 차단 우선 판정.
+test("(x1) 출시 차단 조회 장치가 있으면 배선이 없어도 RELEASE_BLOCKER가 먼저 나오고 runner는 0회다", async () => {
+  const f = fixture();
+  const lookups = [];
+  const failureLedger = { releaseBlocker: async ({ scope }) => {
+    lookups.push(scope);
+    return scope === "B" ? { status: "STOP", code: "RELEASE_BLOCKER", scope, invariant_key: "rb-x1", occurrences: 1,
+      evidence: [], approach_change: null } : { status: "ALLOW", code: "NO_RELEASE_BLOCKER", scope };
+  } };
+  const r = await runF4E2e(runInput(f, { execute: true, deps: { failureLedger } }));
+  assert.equal(r.status, "STOPPED", JSON.stringify(r));
+  assert.equal(r.code, "RELEASE_BLOCKER", JSON.stringify(r));
+  assert.equal(r.taskId, "B");
+  assert.equal(r.runnerCalls, 0);
+  assert.deepEqual(lookups, ["A", "B"], "the whole scope is checked up to the first blocker, before wiring");
+  assert.match(r.immediateReport, /판정: STOP \(RELEASE_BLOCKER\)/);
+});
+
+test("(x2) 배선도 출시 차단 조회도 없으면 EXECUTE_WIRING_REQUIRED이고 확인하지 않았다(NOT_RUN)고 드러낸다", async () => {
+  const f = fixture();
+  const r = await runF4E2e(runInput(f, { execute: true }));
+  assert.equal(r.code, "EXECUTE_WIRING_REQUIRED");
+  assert.equal(r.releaseBlockerCheck, "NOT_RUN");
+  assert.equal(r.runnerCalls, 0);
+});
+
+test("(x3) CLI: 범위 밖 요청으로 멈춘 실행은 exit 2이고 성공(0)으로 끝나지 않는다", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f4-e2e-driver-exit-"));
+  const f = fixture();
+  const input = path.join(dir, "input.json");
+  fs.writeFileSync(input, JSON.stringify({ objective: f.objective, approvals: [], requestedTaskIds: ["Z"],
+    stateRoot: f.stateRoot, runDir: f.runDir }));
+  const r = spawnSync(process.execPath, [path.join(REPO, "scripts/f4-e2e-driver.mjs"), "--input", input], { encoding: "utf8" });
+  assert.equal(r.status, 2, "stopped run must exit 2: " + r.stdout + r.stderr);
+  assert.match(r.stdout, /"code": "OUT_OF_SCOPE"/);
+});
+
+test("(x4) CLI: 계획만 한 dry-run은 exit 0을 유지한다", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f4-e2e-driver-plan-"));
+  const f = fixture();
+  const input = path.join(dir, "input.json");
+  fs.writeFileSync(input, JSON.stringify({ objective: f.objective, approvals: [], stateRoot: f.stateRoot, runDir: f.runDir }));
+  const r = spawnSync(process.execPath, [path.join(REPO, "scripts/f4-e2e-driver.mjs"), "--input", input], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /"status": "PLANNED"/);
+});

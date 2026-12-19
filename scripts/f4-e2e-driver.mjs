@@ -9,6 +9,11 @@
 // writes no file. --execute needs an injected checkpoint store, observer and runner; from the CLI they are not
 // wired, so --execute returns BLOCKED (EXECUTE_WIRING_REQUIRED) and nothing is run.
 //
+// Exit code (CLI only): 0 = PLANNED or a run that did not stop; 2 = BLOCKED or STOPPED, including RELEASE_BLOCKER.
+// 2 is the existing stop/CRITICAL_REPORT code of failure-ledger.mjs (STOP·CHECKPOINT) and of
+// cross-runtime-codex-run.mjs (FAILED with STOP), and this driver already used 2 for BLOCKED, so no caller changes.
+// 3 is reserved for the runner's pre-spawn refusal and is not used here. A stop must never exit 0 (RPL-534 false success).
+//
 // Input JSON: { objective, approvals, requestedTaskIds?, stateRoot, runDir }.
 //   objective: the approved scope in the RPL-120 approvedScope shape (objectiveId, scopeRevision, source,
 //              requiredSources, items[{id, primaryJira?, owner?}]).
@@ -113,20 +118,13 @@ export async function runF4E2e({ objective, approvals = [], requestedTaskIds = [
   const plan = await planF4E2e({ objective, approvals, requestedTaskIds, readWorktreeHead });
   if (!execute) return { ...plan, mode: "DRY_RUN" };
   if (plan.status !== "PLANNED") return { ...plan, mode: "EXECUTE" };
-  const wired = typeof deps.checkpointStore?.readCheckpoint === "function"
-    && typeof deps.checkpointStore?.compareAndSetCheckpoint === "function"
-    && typeof deps.observeSource === "function" && typeof deps.runner === "function"
-    && typeof stateRoot === "string" && stateRoot.length > 0 && typeof runDir === "string" && runDir.length > 0;
-  if (!wired) return { status: "BLOCKED", code: "EXECUTE_WIRING_REQUIRED", mode: "EXECUTE", runnerCalls: 0 };
-
-  const { checkpointStore } = deps;
-  const objectiveId = objective.objectiveId;
   const ids = objective.items.map(item => item.id);
-  const recorded = approvalsFor(approvals);
   // RPL-534 사례 5: 출시 차단 표식이 있는 대상이 승인 범위에 있으면 dispatch 전에 멈춘다(runner 호출 0회).
-  // 범위 전체를 먼저 본다. 체인 중간의 차단도 그 전에 잡히므로 일부만 실행되는 일을 막는다.
+  // 범위 전체를 먼저 보고, 체인 중간의 차단도 그 전에 잡아 일부만 실행되는 일을 막는다.
+  // 출시 차단 조회는 배선 확인보다 먼저 한다. 배선이 없어도 차단이 기록돼 있으면 그 사실이 먼저 드러나야 한다.
   const releaseLedger = deps.failureLedger;
-  if (typeof releaseLedger?.releaseBlocker === "function") {
+  const releaseLookup = typeof releaseLedger?.releaseBlocker === "function";
+  if (releaseLookup) {
     for (const taskId of ids) {
       const blocked = await releaseLedger.releaseBlocker({ scope: taskId });
       if (blocked?.code === "RELEASE_BLOCKER") {
@@ -135,6 +133,19 @@ export async function runF4E2e({ objective, approvals = [], requestedTaskIds = [
       }
     }
   }
+  const wired = typeof deps.checkpointStore?.readCheckpoint === "function"
+    && typeof deps.checkpointStore?.compareAndSetCheckpoint === "function"
+    && typeof deps.observeSource === "function" && typeof deps.runner === "function"
+    && typeof stateRoot === "string" && stateRoot.length > 0 && typeof runDir === "string" && runDir.length > 0;
+  // releaseBlockerCheck: CLEAR = 조회했고 차단 없음, NOT_RUN = 조회 장치가 주입되지 않아 확인하지 않음(CLI 경로).
+  if (!wired) {
+    return { status: "BLOCKED", code: "EXECUTE_WIRING_REQUIRED", mode: "EXECUTE", runnerCalls: 0,
+      releaseBlockerCheck: releaseLookup ? "CLEAR" : "NOT_RUN" };
+  }
+
+  const { checkpointStore } = deps;
+  const objectiveId = objective.objectiveId;
+  const recorded = approvalsFor(approvals);
   const readOwnerApproval = deps.readOwnerApproval
     ?? (async ({ taskId }) => recorded.get(taskId) ?? null);
   const runnerCalls = [];
@@ -266,5 +277,6 @@ export async function main(argv, deps = {}) {
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const result = await main(process.argv.slice(2));
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-  process.exitCode = result.status === "BLOCKED" ? 2 : 0;
+  // STOPPED(출시 차단 포함)도 2다. 예전엔 STOPPED가 0으로 끝나 멈춤이 성공처럼 보였다.
+  process.exitCode = result.status === "BLOCKED" || result.status === "STOPPED" ? 2 : 0;
 }

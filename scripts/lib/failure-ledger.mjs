@@ -574,10 +574,12 @@ function priorStrategies(evidence) {
  * 크리티컬 보고는 Owner 승인 요청이 아니다. 기계가 반복 실패를 근거로 자동 진행을 멈췄다는 기록이다.
  */
 export function renderCriticalReport(result, meta = {}) {
+  // RPL-534: 출시 차단은 반복 횟수 문구가 아니다. 무엇이 막혔는지, Writer 금지, 재시도 금지를 말한다.
+  const releaseBlocked = result.code === "RELEASE_BLOCKER";
   const approach = result.approach_change;
-  const newStrategy = approach
-    ? approach.new_strategy
-    : "미정 — 다음 위임 전 approach-change 필요";
+  const newStrategy = releaseBlocked
+    ? "미정 — Owner 결정 필요(approach-change로는 풀리지 않는다)"
+    : approach ? approach.new_strategy : "미정 — 다음 위임 전 approach-change 필요";
   const impact = typeof meta.impact === "string" && meta.impact.trim() !== "" ? meta.impact.trim() : "UNKNOWN";
   const headShas = [...new Set(result.evidence.map(item => item.head_sha).filter(Boolean))];
   const lines = [
@@ -587,20 +589,32 @@ export function renderCriticalReport(result, meta = {}) {
     `- PR: ${meta.pr ?? "UNKNOWN"}`,
     `- Task: ${meta.task ?? "UNKNOWN"}`,
     `- HEAD: ${headShas.length > 0 ? headShas.join(", ") : "UNKNOWN"}`,
-    `- 문제: 같은 원인(invariant_key: ${result.invariant_key})의 반복 실패`,
-    `- 반복 횟수: ${result.occurrences ?? 0}회 (invariant_key: ${result.invariant_key})`,
+    releaseBlocked
+      ? `- 문제: 출시 차단(RELEASE_BLOCKER) 표식이 달린 실패가 있어 이 대상(scope)의 Writer 실행을 멈췄다`
+      : `- 문제: 같은 원인(invariant_key: ${result.invariant_key})의 반복 실패`,
+    releaseBlocked
+      ? `- 기록된 실패: ${result.occurrences ?? 0}건 (invariant_key: ${result.invariant_key})`
+      : `- 반복 횟수: ${result.occurrences ?? 0}회 (invariant_key: ${result.invariant_key})`,
     "- 동일 유형 근거:",
     ...result.evidence.map(item => (
       `  - #${item.seq} ${item.ts} source=${item.source} head_sha=${item.head_sha ?? "UNKNOWN"} strategy=${item.strategy}`
     )),
     `- 기존 수정 전략: ${priorStrategies(result.evidence)}`,
     `- 영향: ${impact}`,
-    `- 중단 범위: ${result.code === "RELEASE_BLOCKER" ? "이 대상(scope)의 자동 진행 전체" : "같은 원인(invariant_key)의 자동 재시도"}`,
+    `- 중단 범위: ${releaseBlocked ? "이 대상(scope)의 자동 진행 전체" : "같은 원인(invariant_key)의 자동 재시도"}`,
     "- 근본 원인 확인: UNKNOWN (장부에 확인 여부 입력 항목이 없음)",
     `- 새 해결 전략: ${newStrategy}`,
     `- Owner 결정 필요: ${meta.ownerDecisionRequired === true}`,
-    "- 이 보고는 Owner 승인 요청이 아닙니다. 같은 원인의 반복 실패로 자동 재시도를 멈췄다는 기계 생성 기록입니다.",
-    "- 다음 위임 전 approach-change(전략 변경 기록)가 필요합니다. 같은 전략으로 다시 수정하지 마십시오.",
+    ...(releaseBlocked
+      ? [
+        "- 출시 차단: Owner 결정 전까지 Writer 실행 금지. AI는 재시도하지 않는다.",
+        "- 이 보고는 Owner 승인 요청이 아닙니다. 출시 차단 표식을 근거로 이 대상의 자동 진행을 멈췄다는 기계 생성 기록입니다.",
+        "- approach-change로는 해제되지 않는다. 해제 방법은 Owner 결정으로만 정한다.",
+      ]
+      : [
+        "- 이 보고는 Owner 승인 요청이 아닙니다. 같은 원인의 반복 실패로 자동 재시도를 멈췄다는 기계 생성 기록입니다.",
+        "- 다음 위임 전 approach-change(전략 변경 기록)가 필요합니다. 같은 전략으로 다시 수정하지 마십시오.",
+      ]),
   ];
   return lines.join("\n");
 }

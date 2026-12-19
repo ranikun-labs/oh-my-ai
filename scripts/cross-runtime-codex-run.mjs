@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { runCodexRequest, releaseWriterLock } from "./lib/cross-runtime-codex-runner.mjs";
-import { evaluateScopeFailures, recordFailure, resolveLedgerAnchor } from "./lib/failure-ledger.mjs";
+import { checkReleaseBlocker, evaluateScopeFailures, recordFailure, resolveLedgerAnchor } from "./lib/failure-ledger.mjs";
 import { readInstalledCapabilities } from "./lib/model-policy.mjs";
 
 const BLOCKED_BOUNDARY = { claim_status: "NOT_ACQUIRED", dispatch_status: "NOT_RUN" };
@@ -29,8 +29,21 @@ function createCliFailureLedger(lease, options) {
     }
     return null;
   };
+  // RPL-534 사례 6: scope에 출시 차단 표식이 남았는지. 읽기 오류는 null이 아니라 "UNREADABLE"로 돌려 재개 안내를 막는다.
+  const releaseBlocker = () => {
+    try {
+      for (const cwd of [anchor, worktreePath]) {
+        const decision = checkReleaseBlocker(cwd, { scope }, ledgerOptions);
+        if (decision.code === "RELEASE_BLOCKER") return decision;
+      }
+      return null;
+    } catch {
+      return "UNREADABLE";
+    }
+  };
   return {
     gate,
+    releaseBlocker,
     lastBlockCode: () => lastBlock?.code ?? null,
     deps: {
       failureLedger: { record: input => recordFailure(anchor, input, ledgerOptions) },
@@ -79,7 +92,19 @@ function blockedBeforeSpawn(code, decision) {
     attemptBoundary: BLOCKED_BOUNDARY };
 }
 
-function criticalReport(scope, result) {
+// blocker: the scope's release-blocker decision, null when none, or "UNREADABLE" when the ledger could not be read.
+// RPL-534 사례 6(요구 4): 범위에 출시 차단이 있으면 재개 안내 대신 출시 차단 안내를 낸다. 읽기 실패도 재개 안내를 내지 않는다.
+function criticalReport(scope, result, blocker) {
+  if (blocker === "UNREADABLE") {
+    return { kind: "CRITICAL_REPORT", scope, invariantKey: result.ledgerKey ?? null, decision: "UNKNOWN",
+      occurrences: null, releaseBlocker: "UNKNOWN",
+      nextStep: "장부를 읽지 못해 출시 차단 여부를 확인할 수 없다. Owner 확인 전까지 재시도 금지. AI는 재시도하지 않는다. (CRITICAL_REPORT는 승인 요청이 아니다.)" };
+  }
+  if (blocker) {
+    return { kind: "CRITICAL_REPORT", scope, invariantKey: blocker.invariant_key ?? null, decision: blocker.status,
+      occurrences: blocker.occurrences ?? null, releaseBlocker: true,
+      nextStep: `${RELEASE_BLOCKER_NEXT_ACTION} (CRITICAL_REPORT는 승인 요청이 아니다.)` };
+  }
   return { kind: "CRITICAL_REPORT", scope, invariantKey: result.ledgerKey ?? null,
     decision: result.failureLedger.status, occurrences: result.failureLedger.occurrences ?? null,
     // Same follow-up text as the pre-spawn block (STOP vs CHECKPOINT). The report is an Owner input, not an approval request.
@@ -145,7 +170,7 @@ export async function main(args, run = runCodexRequest, read = readFileSync, opt
     // A FAILED run whose recorded decision is STOP or CHECKPOINT is the CRITICAL_REPORT input for the Owner (exit 2).
     if (result.status === "FAILED" && STOP_DECISIONS.has(result.failureLedger?.status)) {
       exitCode = 2;
-      result.criticalReport = criticalReport(request.writerLease.taskId, result);
+      result.criticalReport = criticalReport(request.writerLease.taskId, result, ledger?.releaseBlocker() ?? null);
     }
     return { exitCode, result };
   } catch {
