@@ -4,6 +4,7 @@
 // 종료 코드: 0 = ALLOW/UNKNOWN, 2 = STOP/CHECKPOINT(CRITICAL_REPORT 출력), 1 = 사용법·입력·장부 오류.
 import process from "node:process";
 import {
+  checkCodeRetry,
   evaluateFailure,
   FailureLedgerError,
   recordApproachChange,
@@ -15,6 +16,7 @@ const USAGE = `사용법:
   node scripts/failure-ledger.mjs record --scope <task|RPL-키> --source <writer|review|ci> --invariant-key <key> --strategy "<수정 전략 한 줄>" [--class <class>] [--head-sha <sha>] [--pr <번호>] [--task <task>] [--impact "<영향>"] [--owner-decision-required <true|false>] [--cwd <dir>]
   node scripts/failure-ledger.mjs evaluate --scope <scope> --invariant-key <key> [--pr <번호>] [--task <task>] [--impact "<영향>"] [--owner-decision-required <true|false>] [--cwd <dir>]
   node scripts/failure-ledger.mjs approach-change --scope <scope> --invariant-key <key> --by <담당> --reason "<사유>" --new-strategy "<새 전략>" --ref <근거 링크> [--cwd <dir>]
+  node scripts/failure-ledger.mjs retry-check --scope <scope> --invariant-key <key> --candidate-head-sha <다음 시도 tree sha> [--cwd <dir>]
   node scripts/failure-ledger.mjs clear --scope <scope> --by <담당> --reason "<사유>" [--cwd <dir>]`;
 
 const BOOLEAN_VALUES = new Set(["true", "false"]);
@@ -116,6 +118,14 @@ function run(argv) {
       const result = evaluateFailure(cwd, {
         scope: requireValue(values, "scope"),
         invariantKey: values["invariant-key"],
+      });
+      return reportDecision(result, values);
+    }
+    case "retry-check": {
+      const result = checkCodeRetry(cwd, {
+        scope: requireValue(values, "scope"),
+        invariantKey: values["invariant-key"],
+        candidateHeadSha: requireValue(values, "candidate-head-sha"),
       });
       return reportDecision(result, values);
     }

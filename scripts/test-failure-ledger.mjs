@@ -7,6 +7,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
+  checkCodeRetry,
   evaluateFailure,
   LEDGER_FILE,
   MAX_EVENTS_PER_SCOPE,
@@ -393,6 +394,45 @@ check("[기존 97328e6 시나리오] 같은 키 2건 중 하나가 배열로 손
   } finally {
     publishUserLocalStateAtomically(ledgerLocation(), original);
   }
+});
+
+// RPL-534 (a): SAME_CODE_TREE를 장부 게이트에 연결한다. 실패한 tree와 다음 시도 tree가 같으면 재시도를 멈춘다.
+const TREE_A = "a".repeat(40);
+const TREE_B = "b".repeat(40);
+check("[RPL-534 (a)] 같은 tree로 다시 시도하려 하면 retry-check가 SAME_CODE_TREE로 멈춘다", () => {
+  const scope = "RPL-534-SAMETREE";
+  const recorded = runCli(["record", "--scope", scope, "--source", "writer", "--invariant-key", "tree-key",
+    "--strategy", "첫 시도", "--head-sha", TREE_A]);
+  assert.equal(recorded.status, 0, recorded.stderr);
+  const same = runCli(["retry-check", "--scope", scope, "--invariant-key", "tree-key", "--candidate-head-sha", TREE_A]);
+  assert.equal(same.status, 2, same.stdout);
+  assert.match(same.stdout, /SAME_CODE_TREE/);
+  assert.match(same.stdout, /판정: STOP \(SAME_CODE_TREE\)/);
+});
+
+check("[RPL-534 (a)] 다른 tree 후보는 retry-check를 통과(ALLOW)하고, 실패 기록이 없으면 ALLOW다", () => {
+  const scope = "RPL-534-SAMETREE-DIFF";
+  const none = runCli(["retry-check", "--scope", scope, "--invariant-key", "tree-key", "--candidate-head-sha", TREE_B]);
+  assert.equal(none.status, 0, none.stdout);
+  assert.match(none.stdout, /ALLOW/);
+  runCli(["record", "--scope", scope, "--source", "writer", "--invariant-key", "tree-key",
+    "--strategy", "첫 시도", "--head-sha", TREE_A]);
+  const diff = runCli(["retry-check", "--scope", scope, "--invariant-key", "tree-key", "--candidate-head-sha", TREE_B]);
+  assert.equal(diff.status, 0, diff.stdout);
+  assert.match(diff.stdout, /ALLOW/);
+});
+
+check("[RPL-534 (a)] retry-check는 후보 tree 없이 실행할 수 없고 장부 판정 함수가 같은 결과를 준다", () => {
+  const scope = "RPL-534-SAMETREE-LIB";
+  const missing = runCli(["retry-check", "--scope", scope, "--invariant-key", "tree-key"]);
+  assert.equal(missing.status, 1, missing.stdout);
+  runCli(["record", "--scope", scope, "--source", "writer", "--invariant-key", "tree-key",
+    "--strategy", "첫 시도", "--head-sha", TREE_A]);
+  const lib = checkCodeRetry(repository, { scope, invariantKey: "tree-key", candidateHeadSha: TREE_A },
+    { stateRootOverride: stateRoot });
+  assert.equal(lib.status, "STOP");
+  assert.equal(lib.code, "SAME_CODE_TREE");
+  assert.equal(lib.retry_allowed, false);
 });
 
 try {

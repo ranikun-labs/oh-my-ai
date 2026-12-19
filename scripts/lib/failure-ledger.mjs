@@ -9,6 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import {
+  decideRepeatFailure,
   decideTwoFailureStop,
 } from "./f4-execution-capability.mjs";
 import {
@@ -404,6 +405,42 @@ export function evaluateScopeFailures(cwd, input = {}, options = {}) {
     }
     return worst ?? { status: "ALLOW", code: "NO_ACTIVE_STOP", scope, invariant_key: null, occurrences: 0,
       evidence: [], approach_change: null };
+  });
+}
+
+// RPL-534 (a): 같은 코드 tree로 재시도하는지 장부에서 판정한다. 기록하지 않는다.
+// 최신 실패의 head_sha(실패가 난 tree)와 다음 시도의 candidateHeadSha를 f4-execution-capability의
+// decideRepeatFailure에 넘긴다. 같은 tree(SAME_CODE_TREE)나 tree를 알 수 없는 경우(CODE_TREE_UNKNOWN)는 STOP,
+// 그 밖에는 기존 반복 횟수 판정(decide)을 그대로 따른다.
+const NO_CLAIM_NO_DISPATCH = Object.freeze({ claim_status: "NOT_ACQUIRED", dispatch_status: "NOT_RUN" });
+
+export function checkCodeRetry(cwd, input = {}, options = {}) {
+  const scope = normalizeScope(input.scope);
+  const key = readInvariantKey(input.invariantKey);
+  if (key === null) return unknownResult(scope, key);
+  const candidateHeadSha = readHeadSha(input.candidateHeadSha);
+  const location = locate(cwd, options);
+  return withPhysicalStateLock(location, () => {
+    const events = loadState(location).events;
+    const failures = events.filter(event => event.scope === scope && event.kind === "failure"
+      && event.invariant_key === key);
+    if (failures.length === 0) {
+      return { status: "ALLOW", code: "FIRST_ATTEMPT", scope, invariant_key: key, occurrences: 0,
+        retry_allowed: true, evidence: [], approach_change: null };
+    }
+    const latest = failures[failures.length - 1];
+    const tree = decideRepeatFailure({
+      attempt_boundary: NO_CLAIM_NO_DISPATCH,
+      failure: { class: "code", failure_fingerprint: latest.strategy, invariant_key: key, tree_sha: latest.head_sha },
+      candidate: { tree_sha: candidateHeadSha },
+      previous_failures: [],
+    });
+    if (tree.code === "SAME_CODE_TREE" || tree.code === "CODE_TREE_UNKNOWN") {
+      return { status: "STOP", code: tree.code, scope, invariant_key: key, occurrences: failures.length,
+        retry_allowed: false, evidence: [], approach_change: null };
+    }
+    const decision = decide(events, scope, key);
+    return { ...decision, retry_allowed: decision.status === "ALLOW" };
   });
 }
 
