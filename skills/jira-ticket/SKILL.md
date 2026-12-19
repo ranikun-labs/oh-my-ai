@@ -341,6 +341,13 @@ bundle_create_result -> 다음 create_required 또는 종료 보고
 - 첫 실패에서 멈춘다. 결과는 `created`(Key 목록), `failed`(호출 전 거부, 변경 0), `possibly_applied`(모호, 자동 재시도 금지), `not_attempted`, `skipped`로 나눠 보고한다. 다음 실행은 중복 검색부터 시작한다.
 - 남은 일: 자식별 병렬 생성, 실패 뒤 계속 진행 정책, Target Create 묶음은 후속이다.
 
+## E.3 Web 커넥터 전용 대체 경로 (RPL-118)
+
+Node·Shell을 실행할 수 없는 Runtime(ChatGPT Web, Claude Web)에서만 쓴다. 진입 근거와 단계는 `references/web-connector-variant.md`를 따른다.
+Node·Shell 실행이 가능한 Runtime에서는 쓰지 않고 로컬 경로(`oh-my-ai jira-ticket --json`)를 쓴다.
+RPL 단건 생성만 허용한다. 묶음 생성, G3 Target Create, §8.3 Task 경로, 하위 작업 생성은 금지한다.
+결과는 `NOT_RUN`·`UNVERIFIED`로 표기하고 PASS·DONE으로 쓰지 않는다.
+
 ## F. Result verification
 
 Accept success only when the returned Create result—not a local guess—contains
