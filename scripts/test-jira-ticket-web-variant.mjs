@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // RPL-118 Web 커넥터 전용 대체 경로 계약 테스트 (문자열 기반, offline).
-// 확인하는 것: reference와 SKILL.md에 필수 불변식이 있는지. 실행 결과(Jira 호출)는 검사하지 않는다.
+// 확인하는 것: reference·SKILL.md·openai.yaml에 필수 불변식 문장이 있는지.
+// 실행 결과(Jira 호출)는 검사하지 않는다. 각 정규식은 한 줄 안에서만 매칭한다([^\n]).
 // 실행: node scripts/test-jira-ticket-web-variant.mjs
 import fs from "node:fs";
 import path from "node:path";
@@ -26,58 +27,66 @@ const skill = read(SKILL_REL);
 const openai = read(OPENAI_REL);
 
 // 각 불변식은 [이름, 대상 텍스트, 정규식] 형태다. 대상이 비면 해당 검사는 FAIL이다.
+// 정규식은 불변식을 드러내는 한 줄만 맞춘다. 줄을 지우면 해당 검사가 FAIL해야 한다.
 const checks = [
-  // 1. 진입 근거 2종
-  ["진입 근거 (a): node --version 실행 오류 원문", ref, /node --version/],
-  ["진입 근거 (a): 실행 오류 원문 기록", ref, /실행 오류 원문/],
-  ["진입 근거 (b): Node·Shell 실행 Capability 없음 확인", ref, /Node·Shell 실행 (Capability|도구)[^\n]*없/],
-  ["진입 근거 둘 중 하나 필수", ref, /둘 중 하나/],
-  // 2. 로컬 실행 가능 시 사용 금지
+  // 0. 진입 근거와 우선순위
+  ["(a) node --version 실행 오류 원문", ref, /`node --version` 실행 오류 원문/],
+  ["(a) Node 미설치 오류만 인정", ref, /\(a\)[^\n]*Node 미설치[^\n]*인정/],
+  ["(a) 권한·sandbox 거부·일시 오류 제외", ref, /권한[^\n]*sandbox[^\n]*(제외|인정하지)/],
+  ["(b) Node·Shell 실행 Capability 없음 확인", ref, /\(b\)[^\n]*Node·Shell 실행 Capability[^\n]*없/],
+  ["진입 근거 둘 중 하나 필수", ref, /둘 중 하나가 기록돼야/],
+  ["Shell 보유 Runtime 판정이 (a)보다 우선", ref, /Shell 보유[^\n]*(우선)/],
+  // 1. 로컬 경로 우선
   ["로컬 경로 명령 명시", ref, /oh-my-ai jira-ticket --json/],
-  ["로컬 실행 가능 시 이 경로 사용 금지", ref, /(Node|로컬)[^\n]*(실행 가능|가능)[^\n]*(금지|사용하지)/],
+  ["Shell 실행 가능 Runtime에서 이 경로 사용 금지", ref, /Node·Shell 실행이 가능한 Runtime[^\n]*사용하지 않는다/],
   ["로컬 경로가 의무", ref, /로컬 경로[^\n]*의무/],
-  // 3. RPL 프로젝트 단건만
-  ["RPL 프로젝트 단건 생성", ref, /RPL[^\n]*단건/],
-  // 4. 금지 경로 4종
-  ["금지: 묶음 생성(Bundle Create)", ref, /묶음 생성[^\n]*금지|금지[^\n]*묶음 생성/],
-  ["금지: G3 Target Create (E.1)", ref, /G3 Target Create[^\n]*\(E\.1\)|E\.1[^\n]*금지/],
-  ["금지: §8.3 일반 Task 경로 (E.2)", ref, /§8\.3[^\n]*\(E\.2\)|E\.2[^\n]*금지/],
-  ["금지: 하위 작업 생성", ref, /하위 작업[^\n]*금지|금지[^\n]*하위 작업/],
+  // 2. 허용 범위: RPL 단건, 금지 경로 4종
+  ["RPL 프로젝트 티켓 단건 생성", ref, /RPL 프로젝트 티켓 단건 생성만/],
+  ["금지: 묶음 생성(Bundle Create)", ref, /금지: 묶음 생성/],
+  ["금지: G3 Target Create (E.1)", ref, /금지: G3 Target Create\(E\.1\)/],
+  ["금지: §8.3 일반 Task 경로 (E.2)", ref, /금지: §8\.3 일반 Task 경로\(E\.2\)/],
+  ["금지: 하위 작업 생성", ref, /금지: 하위 작업 생성/],
+  // 3. Issue Type: 허용 목록과 Epic 금지
+  ["허용 Issue Type 목록 (Task·Feature·Story·Bug·Research·Tech Debt)", ref, /허용 Issue Type[^\n]*Task[^\n]*Feature[^\n]*Story[^\n]*Bug[^\n]*Research[^\n]*Tech Debt/],
+  ["Epic 금지 문구", ref, /Epic은 이 경로에서 금지/],
+  ["Epic 금지 시 BLOCKED 보고", ref, /Epic[^\n]*BLOCKED/],
+  ["허용 목록 밖 Issue Type은 Create 0", ref, /허용 목록 밖[^\n]*Create 0/],
+  // 4. 최소 입력은 SKILL.md E절을 그대로 따른다 (Area 제외)
+  ["m-3: Ticket Contract gate 그대로 적용", ref, /Ticket Contract gate[^\n]*그대로 적용/],
+  ["최소 입력은 SKILL.md E절 참조", ref, /최소 입력[^\n]*SKILL\.md E절[^\n]*그대로 따른다/],
+  ["최소 입력 7종 나열 (Project·Issue Type·Summary·Assignee·Priority·Product·Primary Repository)", ref, /Project, Issue Type, Summary, Assignee, Priority, Product, Primary Repository/],
+  ["Area는 최소 입력이 아니다", ref, /Area는 최소 입력이 아니다/],
+  ["Area 없으면 Not Verifiable 기록, Create 차단 아님", ref, /Area[^\n]*Not Verifiable[^\n]*차단하지 않/],
   // 5. 중복 검색·승인·재시도 금지·BLOCKED
-  ["중복 검색 커넥터 검색 필수", ref, /중복 검색/],
-  ["불완전 검색이면 Create 0", ref, /불완전[^\n]*Create 0|Create 0[^\n]*불완전/],
-  ["정확한 Preview 전문 승인", ref, /Preview 전문[^\n]*승인/],
-  ["일반적 긍정 승인 불인정", ref, /일반적 긍정[^\n]*(불인정|인정하지)/],
-  ["Preview 변경 시 재승인", ref, /Preview[^\n]*바뀌[^\n]*재승인|재승인/],
-  ["생성 1회", ref, /1회/],
-  ["Read-back 검증과 Key 정규식", ref, /\^RPL-\[1-9\]\[0-9\]\*\$/],
-  ["Read-back 대상 Project·Summary·URL", ref, /Read-back[^\n]*URL|URL[^\n]*Read-back/],
-  ["불명확 응답 자동 재시도 금지", ref, /자동 재시도 금지/],
-  ["불명확 시 재검색 후 BLOCKED", ref, /BLOCKED/],
+  ["중복 검색 커넥터 검색", ref, /커넥터 검색으로 Summary 키워드/],
+  ["검색 결과 페이지 끝까지 읽기", ref, /결과 페이지를 끝까지 읽는다/],
+  ["불완전 검색이면 Create 0", ref, /검색이 불완전하면 Create 0/],
+  ["정확한 Preview 전문 명시 승인", ref, /Preview 전문에 대한 명시 승인만 인정/],
+  ["이전 대화 승인 불인정", ref, /이전 대화 승인[^\n]*불인정/],
+  ["Preview가 바뀌면 재승인", ref, /Preview가 바뀌면 재승인/],
+  ["생성 호출은 1회만", ref, /생성 호출은 1회만/],
+  ["Read-back Key 정규식", ref, /\^RPL-\[1-9\]\[0-9\]\*\$/],
+  ["Read-back 대상 Project·Summary·URL", ref, /Read-back[^\n]*Project[^\n]*Summary[^\n]*URL/],
+  ["불명확 응답 자동 재시도 금지", ref, /응답이 불명확하면 자동 재시도 금지/],
+  ["재검색 후에도 불명확하면 BLOCKED", ref, /재검색 후에도 불명확하면 BLOCKED/],
   ["보상 생성 금지", ref, /보상 생성 금지/],
-  // 6. 생성 직전 검사: 최소 필드 8종과 Preview 원문 대조
-  ["최소 입력 필드 Project", ref, /Project/],
-  ["최소 입력 필드 Issue Type", ref, /Issue Type/],
-  ["최소 입력 필드 Summary", ref, /Summary/],
-  ["최소 입력 필드 Assignee", ref, /Assignee/],
-  ["최소 입력 필드 Priority", ref, /Priority/],
-  ["최소 입력 필드 Product", ref, /Product/],
-  ["최소 입력 필드 Primary Repository", ref, /Primary Repository/],
-  ["최소 입력 필드 Area", ref, /Area/],
-  ["누락 시 Create 0", ref, /누락[^\n]*Create 0|Create 0[^\n]*누락/],
-  ["Preview 원문 대조, 불일치 시 재승인", ref, /Preview 원문[^\n]*일치|일치[^\n]*Preview 원문/],
+  // 6. 생성 직전 검사: Preview 원문 대조
+  ["필수 필드 누락 시 Create 0", ref, /필수 필드 누락 시 Create 0/],
+  ["Preview 원문 일치 대조", ref, /승인된 Preview 원문과 일치하는지 대조/],
+  ["Preview 불일치 시 Create 0과 재승인", ref, /불일치하면 Create 0이고 재승인/],
   // 7. 보고 표기
-  ["보고: preview_id 해시 결합 NOT_RUN", ref, /preview_id[^\n]*NOT_RUN/],
-  ["보고: Create 1회 Ledger UNVERIFIED", ref, /Ledger[^\n]*UNVERIFIED/],
-  ["보고: 필수 필드 Hook NOT_RUN", ref, /Hook[^\n]*NOT_RUN/],
-  ["보고: 최종 상태 문구", ref, /생성됨 · 1회 보장 미검증\(UNVERIFIED\)/],
-  ["PASS·DONE 금지", ref, /PASS[^\n]*DONE[^\n]*금지|금지[^\n]*PASS[^\n]*DONE/],
-  ["동등 주장 금지", ref, /동등[^\n]*(쓰지 않|주장하지|금지)|(쓰지 않|주장하지|금지)[^\n]*동등/],
-  // SKILL.md 연결 절
+  ["보고: preview_id 해시 결합 NOT_RUN", ref, /preview_id 해시 결합: NOT_RUN/],
+  ["보고: Create 1회 Ledger UNVERIFIED", ref, /Create 1회 Ledger: UNVERIFIED/],
+  ["보고: 필수 필드 Hook NOT_RUN", ref, /필수 필드 Hook: NOT_RUN/],
+  ["보고: 최종 상태 문구", ref, /최종 상태: 생성됨 · 1회 보장 미검증\(UNVERIFIED\)/],
+  ["PASS·DONE 표기 금지", ref, /PASS·DONE 표기는 금지/],
+  ["동등 주장 금지", ref, /로컬 경로와 동등하다고 쓰지 않는다/],
+  // SKILL.md E.3 연결 절
   ["SKILL.md: E.3 절 제목", skill, /## E\.3 Web 커넥터 전용 대체 경로 \(RPL-118\)/],
   ["SKILL.md: reference 링크", skill, /references\/web-connector-variant\.md/],
-  ["SKILL.md: 기존 로컬 경로 우선 문구", skill, /E\.3[\s\S]*Node·Shell[\s\S]*로컬/],
-  // openai.yaml: 필요 시 한 문장 추가 (추가하지 않았다면 이 검사는 건너뛴다)
+  ["SKILL.md: E.3 로컬 경로 우선 문구", skill, /E\.3[\s\S]*Node·Shell 실행이 가능한 Runtime[\s\S]*로컬 경로/],
+  ["SKILL.md: E.3 Epic 금지", skill, /## E\.3[\s\S]*Epic[^\n]*금지/],
+  // openai.yaml: 어댑터 판단으로 추가한 한 문장
   ["openai.yaml: Web 경로는 Node·Shell이 없을 때만", openai, /Node·Shell이 없을 때만 references\/web-connector-variant\.md/],
 ];
 
@@ -89,10 +98,15 @@ for (const [name, target, pattern] of checks) {
   if (!pattern.test(target)) failures.push(name);
 }
 
-// 금지된 단언: 동등 주장이 긍정 문장으로 들어가면 안 된다.
-const forbiddenClaims = [/기존 로컬 경로와 동등하다/, /로컬 경로와 동등하게/, /PASS\s*\(?DONE/];
-for (const pattern of forbiddenClaims) {
-  if (pattern.test(ref)) failures.push(`금지 표현 존재: ${pattern}`);
+// 금지 표현: 동등 주장의 긍정 문장, PASS/DONE 단정, Epic 허용 목록 포함.
+const forbidden = [
+  [/기존 로컬 경로와 동등하다/, ref],
+  [/로컬 경로와 동등하게/, ref],
+  [/PASS\s*\(?DONE/, ref],
+  [/허용 Issue Type[^\n]*Epic/, ref],
+];
+for (const [pattern, target] of forbidden) {
+  if (pattern.test(target)) failures.push(`금지 표현 존재: ${pattern}`);
 }
 
 if (failures.length > 0) {
