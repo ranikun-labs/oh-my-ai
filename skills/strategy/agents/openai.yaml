@@ -1,0 +1,6 @@
+interface:
+  display_name: Strategy
+  short_description: Compare strategic options and recommend one with evidence labels and stop conditions
+  default_prompt: Use $strategy to frame the decision, compare alternatives with labeled evidence, recommend one option with success metrics and stop conditions. Stay read-only; do not implement or publish.
+policy:
+  allow_implicit_invocation: true
