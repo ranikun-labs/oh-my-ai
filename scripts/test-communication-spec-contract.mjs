@@ -370,4 +370,14 @@ for (const [label, phrase] of [
   ]) assert.ok(spec.includes(phrase), `spec must keep expiry split: ${phrase}`);
 }
 
+// 17. RPL-549: PR 상한은 권고다. 예전 강제 문구("새 PR은 열지 않고")가 다시 들어오면 실패한다.
+{
+  for (const stale of ["새 PR은 열지 않고", "PR 상한 같은 차단", "PR 상한에 도달하면 병합 또는 닫기 전까지"]) {
+    const hit = spec.includes(stale);
+    assert.ok(!hit, `spec must not restore the old forced PR cap wording: ${stale}`);
+  }
+  assert.ok(spec.includes("권고 PR 상한"), "spec must describe the PR cap as advisory (권고 PR 상한)");
+  assert.ok(spec.includes("Owner 병합 대기"), "spec must exclude Owner-merge-waiting PRs from the WIP count");
+}
+
 console.log("communication spec contract: PASS");
