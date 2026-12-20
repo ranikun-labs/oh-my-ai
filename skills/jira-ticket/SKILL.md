@@ -385,16 +385,17 @@ Never run it for `possibly_applied`, `not_verifiable`, or a Create 0 stop.
    The work item stays the delegated parent Primary: 작업 대상은 위임된 parent Primary 그대로다.
    The new ticket is a tracking reference only; the Writer's Jira writes, branch,
    and PR key stay on the parent Primary (Foundation harness-foundation-docs docs/governance/ai-session-governance.md §3, §4.1: one Writer session,
-   one Primary Jira issue). A separate run whose Primary is the new ticket continues
-   without new approval when 기존 Owner 승인 원문이 그 하위 작업을 포함하면 (the existing
-   Owner text already covers this child work). The same Writer handles one Primary at a
-   time: finish the parent work, then switch Primary (한 번에 Primary 하나만 수정).
-   Parallel work needs another Writer, which breaks the Writer condition, so ask once.
-   One child work item is one PR (하위 작업 1개는 PR 1개다). If the Owner text does not
-   include this child work, ask for new Owner approval.
+   one Primary Jira issue). A separate run whose Primary is the new ticket is a new Writer
+   assignment (새 Writer 배정, work-assignment); one Writer session never changes Primary.
+   If 기존 Owner 승인 원문이 그 하위 작업을 포함하면, assign and proceed without a new Owner
+   approval or start question, and keep the Owner 원문 인용 1줄과 출처(Jira 코멘트 ID 또는 대화 위치)
+   as evidence. If it is not included, or cannot be quoted (포함하지 않거나 인용할 수 없으면 새 Owner 승인),
+   ask for new Owner approval once.
+   One child work item is one PR (하위 작업 1개는 PR 1개다). This separate run is independent of
+   the Writer-same condition, which applies only to linking to the parent Primary.
    Claude continues with `/dev-main-flow`. Codex has `allow_implicit_invocation: false`,
    so propose one explicit dev-main-flow invocation and wait.
-4. If any condition cannot be confirmed, do not connect. Report the ticket and ask
+4. If any condition cannot be confirmed or the Owner 원문 cannot be quoted (확인 또는 인용 불가), do not connect. Report the ticket and ask
    1회 묻는다 whether to start, for that Key.
    The CLI's `allowed_next_step` ("Report the verified Jira Issue and stop") is the
    CLI의 stop 안내는 F.1 판정 전 단계의 안내이며, 네 조건 판정 후에만 연결한다.
