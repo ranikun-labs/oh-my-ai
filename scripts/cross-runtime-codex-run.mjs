@@ -68,6 +68,15 @@ function nextActionOf(status, code) {
   return NEXT_ACTION[status];
 }
 
+// RPL-534 사례 6: a Writer run stopped by its time limit is recorded as "시간 초과" and needs a checkpoint, not a retry.
+const TIMEOUT_NEXT_ACTION = "시간 초과: 자동 재시도 금지. 독립 설계 재검토 후 Checkpoint로 재개 여부를 정한다. AI는 재시도하지 않는다.";
+
+function timeoutReport(scope, result) {
+  return { kind: "CRITICAL_REPORT", scope, invariantKey: result.ledgerKey ?? null, decision: "CHECKPOINT_REQUIRED",
+    occurrences: result.failureLedger?.occurrences ?? null,
+    nextStep: `${TIMEOUT_NEXT_ACTION} (CRITICAL_REPORT는 승인 요청이 아니다.)` };
+}
+
 const RUN_USAGE = "Usage: node scripts/cross-runtime-codex-run.mjs --request <json> --prompt <txt> --role <role>";
 const RUN_FLAGS = new Set(["--request", "--prompt", "--role"]);
 
@@ -171,6 +180,13 @@ export async function main(args, run = runCodexRequest, read = readFileSync, opt
     if (result.status === "FAILED" && STOP_DECISIONS.has(result.failureLedger?.status)) {
       exitCode = 2;
       result.criticalReport = criticalReport(request.writerLease.taskId, result, ledger?.releaseBlocker() ?? null);
+    }
+    // RPL-534 사례 6: a Writer run killed by its time limit exits 2 with CHECKPOINT_REQUIRED. The runner already
+    // recorded it as "시간 초과" under the Writer lock (recordWriterFailure), so a failed record never reaches here.
+    if (result.status === "INDETERMINATE" && result.code === "TIMEOUT" && request.writerLease !== undefined) {
+      exitCode = 2;
+      result.nextAction = TIMEOUT_NEXT_ACTION;
+      result.criticalReport = timeoutReport(request.writerLease.taskId, result);
     }
     return { exitCode, result };
   } catch {

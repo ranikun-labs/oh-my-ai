@@ -438,14 +438,20 @@ export async function runCodexWriter(input, deps = {}) {
 // always sees the failure. Writing it after the release would let that run spawn on a stale ledger.
 // RPL-543 M-1: the record may be async (adapter). It is awaited, and only recorded === true counts as written.
 // A rejected write, a missing answer, or recorded !== true is the same as an unrecorded failure: INDETERMINATE.
+// RPL-534 사례 6: a Writer run killed by its time limit (INDETERMINATE/TIMEOUT) is recorded too, as "시간 초과".
+// It is not a FAILED result, so the retry rule stays INDETERMINATE (retryAllowed false). Only the record is added.
+const isRecordableWriterOutcome = outcome => outcome?.status === "FAILED" ||
+  (outcome?.status === "INDETERMINATE" && outcome?.code === "TIMEOUT");
+
 async function recordWriterFailure(outcome, deps = {}) {
-  if (outcome?.status !== "FAILED" || typeof deps.failureLedger?.record !== "function") return outcome;
+  if (!isRecordableWriterOutcome(outcome) || typeof deps.failureLedger?.record !== "function") return outcome;
   const code = typeof outcome.code === "string" ? outcome.code : "FAILED";
   const invariantKey = `writer:${code.toLowerCase()}`;
+  const strategy = code === "TIMEOUT" ? "writer 실행 시간 초과(TIMEOUT): 시간 한도에 걸려 강제 종료" : `writer 실행 실패: ${code}`;
   const headSha = /^[0-9a-f]{40}$/.test(outcome.writer?.postHead ?? "") ? outcome.writer.postHead : null;
   try {
     const decision = await deps.failureLedger.record({ scope: outcome.writer?.taskId, source: "writer", invariantKey,
-      strategy: `writer 실행 실패: ${code}`, headSha });
+      strategy, headSha });
     if (decision?.recorded !== true) throw new Error("ledger did not confirm the record");
     return { ...outcome, ledgerKey: invariantKey,
       failureLedger: { status: decision?.status ?? null, code: decision?.code ?? null,
