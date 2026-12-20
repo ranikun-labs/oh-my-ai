@@ -10,7 +10,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { main } from "./cross-runtime-codex-run.mjs";
 import { runCodexRequest, ownerApprovalDigest } from "./lib/cross-runtime-codex-runner.mjs";
-import { recordApproachChange, recordFailure } from "./lib/failure-ledger.mjs";
+import { evaluateFailure, recordApproachChange, recordFailure } from "./lib/failure-ledger.mjs";
 import { resolveUserLocalStateLocation } from "./lib/user-local-state.mjs";
 import { CAPABILITIES_FILE } from "./lib/model-policy.mjs";
 
@@ -371,6 +371,24 @@ await test("RPL-534 요구 4 CLI: a FAILED run whose scope gets a release blocke
   assert.equal(r2.result.criticalReport.releaseBlocker, true, JSON.stringify(r2.result.criticalReport));
   assert.match(r2.result.criticalReport.nextStep, /출시 차단/);
   assert.doesNotMatch(r2.result.criticalReport.nextStep, /approach-change/, "no resume text when the scope is released-blocked");
+});
+
+// RPL-534 사례 6: Writer 실행이 시간 한도(timeoutMs)에 걸려 강제 종료되면, 장부에 "시간 초과"로 남기고
+// CHECKPOINT_REQUIRED 보고와 exit 2를 낸다. 가짜 codex(hang)만 쓰며 실제 Codex나 유료 API는 호출하지 않는다.
+await test("RPL-534 사례 6 CLI: a Writer run killed by its time limit is recorded as a timeout and exits 2 with CHECKPOINT_REQUIRED", async () => {
+  const f = fixture("hang", "RPL-GATE-50");
+  f.request.timeoutMs = 300;
+  const r = await cli(f);
+  assert.equal(spawnCount(f), 1, "the run must spawn once");
+  assert.equal(r.result.code, "TIMEOUT", JSON.stringify(r.result));
+  assert.equal(r.exitCode, 2, JSON.stringify(r.result));
+  assert.equal(r.result.criticalReport.decision, "CHECKPOINT_REQUIRED", JSON.stringify(r.result.criticalReport));
+  assert.equal(r.result.criticalReport.invariantKey, "writer:timeout");
+  assert.match(r.result.nextAction, /재시도하지/);
+  const ledger = evaluateFailure(f.repo.main, { scope: "RPL-GATE-50", invariantKey: "writer:timeout" },
+    { stateRootOverride: f.ledgerRoot });
+  assert.equal(ledger.occurrences, 1, JSON.stringify(ledger));
+  assert.match(ledger.evidence[0].strategy, /시간 초과/);
 });
 
 console.log(`cli failure gate tests passed: ${count}`);
