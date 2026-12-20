@@ -62,6 +62,36 @@ check("old delegate sentence is gone from source and generated instructions", ()
   }
 });
 
+// RPL-225 (2026-12-20): a child ticket's independent run is not a new approval when the Owner's original text already covers that kind of child work.
+// The stale wording below ("always a new Writer assignment needing new Owner approval") must not come back.
+const STALE_CHILD_RULE = [
+  "새 Writer 배정이며 새 Owner 승인 대상이다",
+  "새 Writer 배정으로 새 Owner 승인 대상",
+  "a new Writer assignment and needs new Owner approval",
+  "항상 새 Owner 승인",
+];
+check("stale child-ticket 'always new Owner approval' wording is gone from all sources", () => {
+  for (const doc of [harness, policy, spec, ticketSkill, devFlow, ...generated]) {
+    for (const stale of STALE_CHILD_RULE) {
+      assert.ok(!doc.includes(stale), `stale wording still present: ${stale}`);
+    }
+  }
+});
+
+// The new rule's core phrases must appear in each of the five places.
+const CHILD_RULE_CORE = [
+  "기존 Owner 승인 원문이 그 하위 작업을 포함하면",
+  "한 번에 Primary 하나만 수정",
+  "하위 작업 1개는 PR 1개다",
+];
+for (const [place, text] of Object.entries(places)) {
+  check(`${place}: child-ticket approval scope rule (existing approval covers it, one Primary per Writer, one PR per child) is stated`, () => {
+    for (const phrase of CHILD_RULE_CORE) {
+      assert.ok(text.includes(phrase), `${place} is missing: ${phrase}`);
+    }
+  });
+}
+
 check("harness.md ticket rule: reuse without asking, new ticket needs preview_id approval", () => {
   const line = harness.split("\n").find((l) => l.includes("티켓 먼저 제안"));
   assert.ok(line, "ticket line missing");
