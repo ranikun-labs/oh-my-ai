@@ -385,8 +385,13 @@ Never run it for `possibly_applied`, `not_verifiable`, or a Create 0 stop.
    The work item stays the delegated parent Primary: 작업 대상은 위임된 parent Primary 그대로다.
    The new ticket is a tracking reference only; the Writer's Jira writes, branch,
    and PR key stay on the parent Primary (Foundation harness-foundation-docs docs/governance/ai-session-governance.md §3, §4.1: one Writer session,
-   one Primary Jira issue). A separate work item whose Primary is the new ticket is
-   a new Writer assignment and needs new Owner approval.
+   one Primary Jira issue). A separate run whose Primary is the new ticket continues
+   without new approval when 기존 Owner 승인 원문이 그 하위 작업을 포함하면 (the existing
+   Owner text already covers this child work). The same Writer handles one Primary at a
+   time: finish the parent work, then switch Primary (한 번에 Primary 하나만 수정).
+   Parallel work needs another Writer, which breaks the Writer condition, so ask once.
+   One child work item is one PR (하위 작업 1개는 PR 1개다). If the Owner text does not
+   include this child work, ask for new Owner approval.
    Claude continues with `/dev-main-flow`. Codex has `allow_implicit_invocation: false`,
    so propose one explicit dev-main-flow invocation and wait.
 4. If any condition cannot be confirmed, do not connect. Report the ticket and ask
