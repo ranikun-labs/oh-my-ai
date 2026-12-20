@@ -513,4 +513,21 @@ test("update --apply: refuses while another worktree has uncommitted changes; --
   assert.equal(git(sb.clone, ["rev-parse", "HEAD"]), git(sb.clone, ["rev-parse", "origin/master"]));
 });
 
+// RPL-150: Windows Native에서 install·doctor·update --apply는 UNSUPPORTED로 종료 1이며(docs/harness/cli.md 플랫폼 절),
+// 임시 HOME 안에 아무 파일도 만들지 않아야 한다. process.platform 덮어쓰기는 자식 프로세스에만 건다(실제 설치 없음).
+const WIN32_PRELOAD = "data:text/javascript,Object.defineProperty(process,'platform',{value:'win32'});";
+test("RPL-150 Windows Native: install·doctor·update --apply 는 UNSUPPORTED 로 종료 1, 홈에 아무것도 만들지 않는다", () => {
+  const sb = makeFixture("rpl150-win32-unsupported");
+  const listHome = () => fs.readdirSync(sb.home, { recursive: true }).sort();
+  const before = listHome();
+  for (const args of [["install"], ["doctor"], ["update", "--apply"]]) {
+    const r = spawnSync(process.execPath, ["--import", WIN32_PRELOAD, path.join(sb.clone, "scripts", "oh-my-ai.mjs"), ...args], {
+      cwd: sb.clone, env: envFor(sb), encoding: "utf8",
+    });
+    assert.equal(r.status, 1, `${args.join(" ")}: 종료 코드는 1이어야 한다\nstdout=${r.stdout}\nstderr=${r.stderr}`);
+    assert.match(r.stderr, /UNSUPPORTED/, `${args.join(" ")}: stderr에 UNSUPPORTED가 있어야 한다`);
+  }
+  assert.deepEqual(listHome(), before, "Windows Native 시도로 홈 디렉터리에 파일이 생기면 안 된다");
+});
+
 finish("oh-my-ai cli tests (A)");
