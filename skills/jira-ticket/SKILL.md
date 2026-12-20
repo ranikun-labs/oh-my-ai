@@ -319,7 +319,14 @@ Applies only to RPL Task (`issuetype` 10010) after §8.3 is effective. The runti
 - **Create:** exactly once. Product, Component, and Concern go only in `fields`, never in Description. No pass-through of arbitrary custom fields. The 14-field Ticket Contract is kept in Description.
 - **Read back:** GET the returned key and confirm Issue Type 10010 and the saved option IDs. On any mismatch, absence, or unclear result: `possibly_applied`, quarantine, no automatic retry, no regeneration, no Legacy fallback.
 - **Request ID:** derive `request_id` deterministically from the registration request. A retry reuses the same ID and must never generate a new one. A new ID on retry would bypass the duplicate reservation.
-- **Ledger limit:** the request-ID reservation ledger is local to one host (`OH_MY_AI_JIRA_TASK83_LEDGER_DIR`, default under the user state directory). It does not prevent duplicates across hosts. A multi-host deployment needs a shared durable ledger, which this PR does not provide.
+- **Ledger limit (RPL-213, V0.1 same-host scope):** supported only when the Preview approval and the Create run on the same host.
+  - The request-ID reservation ledger is local to one host (`OH_MY_AI_JIRA_TASK83_LEDGER_DIR`, default under the user state directory).
+  - After a restart on the same host, reusing the same Preview stays blocked.
+  - Using the same Preview from a different host is unsupported.
+  - Residual risk: if two hosts create from the same Preview at nearly the same time, both duplicate Searches can report "none" and two duplicate Issues can result.
+  - The pre-Create Jira duplicate Search is kept, but it is not an atomic duplicate guard (원자적 중복 방지가 아니다).
+  - If a Search result is ambiguous, re-run the Search without an automatic retry.
+  - Distributed ledger, DB, or locking is out of scope for V0.1.
 - **Metadata verification limit:** offline tests use fixture metadata. The live Create Metadata lookup is not exercised here. The runtime adapter must supply real metadata.
 - Other Issue Types, Migration issues, and high-risk work keep their existing contracts. This path needs no external Intent/Origin ledger and no time-limited Activation.
 - **Bundle (RPL-286) excludes §8.3:** a bundle child carrying `metadata.task_83` is rejected before Search, Preview, and Create. It is never sent down the Legacy Create path. Create such requests as single items.

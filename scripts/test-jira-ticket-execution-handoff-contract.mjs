@@ -153,6 +153,29 @@ check("jira-ticket F.1 drops the unverifiable scope tests and keeps the approval
   assert.ok(ticketSkill.includes("Creation approval is not implementation"), "approval boundary sentence missing");
 });
 
+// RPL-213 (Owner 2026-12-20): V0.1 duplicate guard is same-host scope only; not an atomic guard.
+// The Ledger limit entry spans sub-bullets; take the block up to the next top-level bullet.
+const ledgerLine = section(ticketSkill, "- **Ledger limit", "\n- **Metadata verification limit");
+check("jira-ticket Ledger limit states the same-host scope (RPL-213)", () => {
+  assert.ok(ledgerLine.length > 0, "Ledger limit block missing");
+  assert.match(ledgerLine, /같은 호스트|same host/);
+});
+
+check("jira-ticket Ledger limit states the cross-host residual duplicate risk (RPL-213)", () => {
+  assert.match(ledgerLine, /두 호스트|two hosts|multiple hosts|across hosts/);
+  assert.match(ledgerLine, /중복|duplicate/);
+});
+
+check("jira-ticket Ledger limit disclaims atomic duplicate prevention (RPL-213)", () => {
+  assert.match(ledgerLine, /원자적 중복 방지(가|로)? (아니다|아닙니다)|not (an )?atomic/);
+});
+
+check("jira-ticket does not claim atomic or guaranteed duplicate prevention anywhere", () => {
+  assert.ok(!/원자적 중복 방지(를|을|가)? (제공|보장|한다|된다|합니다)/.test(ticketSkill), "atomic duplicate-prevention claim present");
+  assert.ok(!/중복[^\n]{0,20}(막는다|막습니다|방지한다|방지합니다|보장한다|보장합니다)/.test(ticketSkill), "duplicate prevention claim present");
+  assert.ok(!/\b(guarantees?|ensures?)\b[^\n]{0,40}\bduplicates?\b/i.test(ticketSkill), "duplicate guarantee claim present");
+});
+
 check("PR/Jira write row mentions Preview approval for new Jira creation", () => {
   const row = policy.split("\n").find((l) => l.startsWith("| PR 생성·병합·Jira 쓰기 "));
   assert.ok(row, "row missing");
