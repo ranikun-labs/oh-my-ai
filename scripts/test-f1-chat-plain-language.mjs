@@ -74,6 +74,17 @@ assert.equal(lengthHits(longTableRow).length, 0, "표 행은 길이 검사에서
 assert.equal(lengthHits(longLink).length, 0, "링크 줄은 길이 검사에서 제외한다");
 assert.equal(lengthHits(exact120).length, 0, "정확히 120자 줄은 지적하지 않는다");
 
+// 음성 6: 긴 줄이라도 SHA(40자 16진수)를 포함하면 길이 검사에서 제외한다(RPL-119 예외: SHA).
+const shaLine = `${base}기준 HEAD ${"9aba9ceddcee3d81daae141bf478d61b92a4993a"} 에서 검증했고 나머지 설명은 ${"가".repeat(90)}\n`;
+// 음성 7: 긴 줄이라도 파일 경로(확장자 포함)를 포함하면 길이 검사에서 제외한다(RPL-119 예외: 경로).
+const pathLine = `${base}변경 파일은 skills/engineering-communication-ko/SKILL.md 이고 나머지 설명은 ${"가".repeat(90)}\n`;
+// 양성 4: SHA·경로 예외는 해당 토큰이 없는 긴 한글 문장에는 적용하지 않는다(기존 121자 양성 유지).
+const sha = "9aba9ceddcee3d81daae141bf478d61b92a4993a";
+assert.equal(sha.length, 40, "테스트 SHA 길이 확인");
+assert.equal(lengthHits(shaLine).length, 0, "SHA가 포함된 긴 줄은 길이 검사에서 제외한다");
+assert.equal(lengthHits(pathLine).length, 0, "파일 경로가 포함된 긴 줄은 길이 검사에서 제외한다");
+assert.equal(lengthHits(longProse).length, 1, "SHA·경로가 없는 121자 한글 줄은 여전히 지적한다");
+
 // 기존 검사 결과 보존: advisory가 생겨도 valid는 바뀌지 않는다.
 assert.equal(validateChatSummary(bareStatus).valid, true, "쉬운 말 advisory는 valid를 바꾸지 않는다");
 assert.equal(validateChatSummary(longProse).valid, true, "긴 줄 advisory는 valid를 바꾸지 않는다");

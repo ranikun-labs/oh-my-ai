@@ -1740,6 +1740,9 @@ const CHAT_LINE_MAX_CHARS = 120;
 // 원어는 괄호 안에만 둔다. 한 단계 괄호(반각·전각)를 먼저 걷어낸 뒤 본다.
 const CHAT_PARENTHESIZED = /\([^()]*\)|（[^（）]*）/gu;
 const CHAT_LINK_OR_URL = /\]\(|https?:\/\//u;
+// 길이 예외(RPL-119 Owner 결정): 40자 16진수 SHA, 확장자가 있는 파일 경로를 담은 줄은 줄 길이로 지적하지 않는다.
+const CHAT_SHA_TOKEN = /(?<![0-9a-fA-F])[0-9a-f]{40}(?![0-9a-fA-F])/u;
+const CHAT_PATH_TOKEN = /(?<![\p{L}\p{N}_.-])(?:\.{0,2}\/)?[\p{L}\p{N}_.-]+(?:\/[\p{L}\p{N}_.-]+)+\.[A-Za-z0-9]{1,8}(?![\p{L}\p{N}_-])/u;
 
 /**
  * 채팅 요약 문구 advisory: 괄호 밖 내부 상태값(STATUS_BARE)과 표·코드블록·링크를 뺀 긴 줄(LINE_TOO_LONG)을 지적한다.
@@ -1773,9 +1776,9 @@ export function checkChatPlainLanguage(markdown) {
     }
 
     const isTableRow = /^\s*\|/u.test(line);
-    const isLinkLine = CHAT_LINK_OR_URL.test(line);
+    const isExemptLine = CHAT_LINK_OR_URL.test(line) || CHAT_SHA_TOKEN.test(line) || CHAT_PATH_TOKEN.test(line);
     const length = [...line.trimEnd()].length;
-    if (!isTableRow && !isLinkLine && length > CHAT_LINE_MAX_CHARS) {
+    if (!isTableRow && !isExemptLine && length > CHAT_LINE_MAX_CHARS) {
       advisories.push({
         line: lineNo,
         kind: "LINE_TOO_LONG",
