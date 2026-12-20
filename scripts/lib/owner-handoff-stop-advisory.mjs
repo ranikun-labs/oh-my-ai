@@ -32,8 +32,13 @@ const QUESTION_ENDING = /(할까요|할지요|될까요|되나요|하시겠습�
 // RPL-555 보고형 조기 종료(정적 문장 패턴 — Runtime 강제 증명 아님): 마지막 문단에 차단 단어와 종료 단어가 함께 있으면 보고형 조기 종료로 본다.
 const REPORT_BLOCK_WORDS = /차단|거부|권한|대기|상한|막혀|막힘/;
 const REPORT_STOP_WORDS = /종료|중단|멈춥|멈춤|마무리|마칩/;
-// 정당한 종료 사유 단어(5종 중 하나를 가리킨다). 하나라도 있으면 보고형으로 보지 않는다.
-const LEGIT_STOP_WORDS = /한도|소진|사용량|안전상|Owner 요청|Owner가 중단|명시 중단|시간 초과/;
+// 정당한 종료 사유 단어(5종 중 하나를 가리킨다, 또는 정상 완료 표현). 하나라도 있으면 보고형으로 보지 않는다.
+// 사용량은 한도·상한·도달 같은 실제 한도 표현일 때만 정당 사유다(단독 "사용량 여유"는 아님).
+const LEGIT_STOP_WORDS = /한도|소진|사용량\s*(한도|상한|도달|초과|소진)|안전상|Owner\s*요청|Owner가 중단|명시 중단|시간 초과|Objective\s*완료|완료로\s*종료|종료 사유\s*:/;
+// 부정 표현이 든 문장은 차단 단어로 세지 않는다("변경 없음", "재실행하지 않고", "없이").
+const NEGATION_WORDS = /없음|없이|없다|않고|않아|않으|않는|않았|아니/;
+// CI·체크·빌드·테스트 대기는 외부 결과를 기다리는 상태라 Lane 차단이 아니다.
+const NON_BLOCK_WAIT = /(CI|체크|빌드|테스트)\s*대기/g;
 
 function lastParagraph(text) {
   const paragraphs = String(text).split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
@@ -66,13 +71,19 @@ export const OWNER_HANDOFF_BLOCK_REASON = "실행 가능한 실무를 Owner 질�
 
 export const OWNER_HANDOFF_REPORT_WARNING = "[HARNESS:owner-handoff] 개별 Lane 차단을 전체 종료 사유로 보고했을 수 있습니다. §6.2.2와 5종 종료 사유를 확인하고 읽기 전용 업무와 독립 READY를 계속하세요.";
 
-export const OWNER_HANDOFF_REPORT_BLOCK_REASON = "보고형 조기 종료로 보입니다. 개별 차단은 해당 Lane만 BLOCKED로 두고, 읽기 전용 업무와 다른 Track을 재탐색하세요. 전체 종료하려면 5종 사유와 기록 필드를 적고 마치세요. 5종은 시간 한도, 승인 READY 소진, 사용량·Runtime 한도, 필수 안전상 전체 중단, Owner 명시 중단입니다. 기록 필드는 종료 사유, 남은 READY·BLOCKED·OWNER_GATE 개수, 사용 시간과 한도입니다.";
+export const OWNER_HANDOFF_REPORT_BLOCK_REASON = "보고형 조기 종료로 보입니다. 개별 차단은 해당 Lane만 BLOCKED로 두고, 승인 범위 안의 읽기 전용 업무와 다른 Track을 재탐색하세요. 전체 종료하려면 5종 사유와 기록 필드를 적고 마치세요. 5종은 시간 한도, 승인 READY 소진, 사용량·Runtime 한도, 필수 안전상 전체 중단, Owner 명시 중단입니다. 기록 필드는 종료 사유, 남은 READY·BLOCKED·OWNER_GATE 개수, 사용 시간과 한도입니다.";
 
 // 마지막 문단이 보고형 조기 종료(차단 + 종료, 정당 사유 없음)인지 본다. 정적 문장 패턴이며 Runtime 강제 증명이 아니다.
 export function isEarlyStopReport(text) {
   const para = lastParagraph(text);
   if (!para) return false;
-  return REPORT_BLOCK_WORDS.test(para) && REPORT_STOP_WORDS.test(para) && !LEGIT_STOP_WORDS.test(para);
+  if (LEGIT_STOP_WORDS.test(para)) return false;
+  // 문장 단위로 본다. 같은 문장 안에 차단 단어와 종료 단어가 함께 있어야 하고, 부정 문장과 CI 대기는 제외한다.
+  return para.split(/(?<=[.!?。？])\s+/).some((sentence) => {
+    if (NEGATION_WORDS.test(sentence)) return false;
+    const blockable = sentence.replace(NON_BLOCK_WAIT, "");
+    return REPORT_BLOCK_WORDS.test(blockable) && REPORT_STOP_WORDS.test(sentence);
+  });
 }
 
 // 반환: null 또는 { systemMessage, decision?: "block", reason? }.
