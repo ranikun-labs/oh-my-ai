@@ -71,7 +71,7 @@ shared 기본값은 `patch-with-approval`이다. (`HARNESS_PRESET`을 쓰면 묶
 
 | 항목 | careful (꼼꼼) | report (보고형, 기본) | delegate (위임) |
 |---|---|---|---|
-| PR 생성·병합·Jira 쓰기 | 매번 Owner 확인 | 고정 목록만 확인. 나머지는 독립 Reviewer의 MERGE_READY와 같은 HEAD의 필수 체크 통과 후 병합하고 보고 | report와 같음 (병합 확인 범위는 같다) |
+| PR 생성·병합·Jira 쓰기 | 매번 Owner 확인 | 고정 목록만 확인. 나머지는 독립 Reviewer의 MERGE_READY와 같은 HEAD의 필수 체크 통과 후 병합하고 보고. Jira 신규 생성은 Preview 승인(아래 Jira 티켓 생성 계약) | report와 같음 (병합 확인 범위는 같다). Jira 신규 생성은 Preview 승인(아래 Jira 티켓 생성 계약) |
 | 보고 시점 | 단계마다 | batch 끝 | batch 끝 |
 | 결정 질문 | 하나씩 | 묶어서 | 되돌릴 수 있는 설계 선택은 AI 추천안으로 정하고 보고 |
 | Jira 후속 티켓 | 확인 후 생성 | 제안 후 생성 | 기존 티켓 재사용은 묻지 않음. 신규 생성은 Preview 승인(preview_id) 후 생성 |
@@ -117,7 +117,7 @@ AI는 레벨을 바꾸지 않는다. 레벨 변경은 Owner만 한다. AI가 파
 1. 기존 티켓 검색과 재사용은 묻지 않는다. 같은 범위의 티켓이 있으면 그 번호를 쓴다(Owner 승인 2026-12-20).
 2. 신규 생성은 `jira-ticket`의 Preview와 현재 `preview_id` 승인이 있어야 한다. `careful`·`report`·`delegate` 모두 같다. `delegate`는 신규 생성의 확인을 없애지 않는다.
 3. 생성 승인은 구현 승인이 아니다. 생성 후 반환 Key를 read-back으로 확인하고, 실행 권한은 따로 판정한다.
-4. 실행 권한 판정: 이미 Owner가 승인한 Objective 또는 위임 범위 안의 티켓이면 착수 질문 없이 `dev-main-flow`로 잇는다. 범위 밖이면 티켓 번호와 함께 구현 승인을 따로 묻는다.
+4. 실행 권한 판정(연결 조건, 셋 모두 충족): (a) 승인된 Preview의 parent 키가 현재 위임된 Objective의 Primary Jira와 같다, (b) 그 Objective에 대한 Owner 원문(승인 기록)이 이 하위 작업 종류를 포함한다, (c) Repo가 같다. 셋이 모두 확인되면 착수 질문 없이 `dev-main-flow`로 잇는다. 하나라도 확인하지 못하면 연결하지 않고 티켓 번호와 함께 착수 여부를 1회 묻는다. 이 조건은 `docs/harness/communication-spec.md` 6.2.1 좁은 예외와 같다.
 5. 이 연결은 권한을 늘리지 않는다. 고정 목록(보호 경로·보안·권한·인증·PROD 등)과 Owner Gate는 그대로 적용된다.
 6. Codex에서는 `dev-main-flow` 암묵 호출이 금지이므로(`allow_implicit_invocation: false`), 이어서 실행할 명시 호출을 1회 제안하고 기다린다.
 

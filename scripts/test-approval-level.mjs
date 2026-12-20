@@ -115,7 +115,7 @@ ok("PS-006 no preset relaxes the fixed Owner-confirmation list; doc table equals
   // preset 은 3개 키만 정한다. 고정 목록·병합 확인 범위를 가리키는 키는 없다.
   for (const m of Object.values(PRESETS)) assert.deepEqual(Object.keys(m).sort(), ["HARNESS_APPROVAL_LEVEL", "HARNESS_EXECUTION_MODE", "HARNESS_RUN_MODE"]);
   // 고정 목록 문구는 그대로이고 레벨 표의 병합 확인 범위는 delegate 도 report 와 같다.
-  assert.match(doc, /\| PR 생성·병합·Jira 쓰기 \|[^\n]*\| report와 같음 \(병합 확인 범위는 같다\) \|/);
+  assert.match(doc, /\| PR 생성·병합·Jira 쓰기 \|[^\n]*\| report와 같음 \(병합 확인 범위는 같다\)[^|\n]*\|/);
   const floor = doc.split("### 모든 레벨의 고정 목록")[1]?.split("###")[0] ?? "";
   assert.match(floor, /보호 규칙 파일/);
 });
