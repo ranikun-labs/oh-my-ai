@@ -367,17 +367,22 @@ for `possibly_applied`, `not_verifiable`, or a Create 0 stop.
 
 1. Report the verified Issue Key and URL first.
 2. Decide execution authority from existing approval only. This step creates no
-   new approval:
-   - the work is inside an Owner-approved Objective or delegated scope (the
-     scope names this RPL key, or the Objective explicitly covers the new ticket);
-   - no fixed Gate applies (protected paths, product security/permission/auth,
-     PROD, secrets, main promotion, required checks or protection weakening).
-3. If both hold, hand off to `dev-main-flow` with the verified Key as the work
-   item and ask no separate start question. Claude continues with
+   new approval. Connect to `dev-main-flow` only when all three connection
+   conditions hold (the same wording is in `instructions/execution-policy.md`
+   "Jira 티켓 생성 계약" and `docs/harness/communication-spec.md` 6.2.1):
+   - parent: the approved Preview's parent key equals the Primary Jira of the
+     currently delegated Objective;
+   - Owner 원문: the Owner's original approval text for that Objective includes
+     this kind of child work;
+   - Repo: the ticket's Repo equals the Repo of that Objective.
+   A fixed Gate still stops the flow (protected paths, product security/permission/
+   auth, PROD, secrets, main promotion, required checks or protection weakening).
+3. If all conditions hold, hand off to `dev-main-flow` with the verified Key as the
+   work item and ask no separate start question. Claude continues with
    `/dev-main-flow`. Codex has `allow_implicit_invocation: false`, so propose one
    explicit dev-main-flow invocation and wait.
-4. If either fails, stop after reporting the ticket and ask one separate
-   implementation-approval question for that Key.
+4. If any condition cannot be confirmed, do not connect. Report the ticket and ask
+   once whether to start, for that Key.
 5. The handoff does not widen authority. Creation approval is not implementation
    approval. The ticket approves no integration step, no Jira status transition,
    and no protected-path change. Approval level limits and the Owner Gate still apply.

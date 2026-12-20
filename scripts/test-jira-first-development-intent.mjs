@@ -371,6 +371,15 @@ const ticketHandoffCases = [
   ["Jira 티켓 만들어서 구현까지 가능해?", false],
   ["Jira 생성하고 작업 시작하지 마", false],
   ["Jira 티켓이 뭔지 설명해줘", false],
+  // RPL-225 review m-1: spacing and particle variants of the same negation stay non-requests.
+  ["Jira 티켓 만들어서 작업 시작 하지 마", false],
+  ["티켓 만들어서 구현까지 하지 마", false],
+  ["Jira 생성하고 작업 시작은 하지 마세요", false],
+  ["티켓 만들어서 바로 구현은 안 돼", false],
+  ["Jira 티켓 만들어서 구현까지는 필요 없어", false],
+  ["티켓 만들어서 작업 시작 안 해도 돼", false],
+  ["Jira 티켓 만들어서 작업 시작 금지", false],
+  ["로그인 기능 구현까지 하지 마", false],
 ];
 cases.push(...ticketHandoffCases);
 
