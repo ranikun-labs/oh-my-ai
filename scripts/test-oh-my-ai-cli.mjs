@@ -530,4 +530,13 @@ test("RPL-150 Windows Native: install·doctor·update --apply 는 UNSUPPORTED �
   assert.deepEqual(listHome(), before, "Windows Native 시도로 홈 디렉터리에 파일이 생기면 안 된다");
 });
 
+test("RPL-150 Windows Native: status 는 종료 코드 0, instructions 는 WARN (unsupported) 로 끝난다", () => {
+  const sb = makeFixture("rpl150-win32-status");
+  const r = spawnSync(process.execPath, ["--import", WIN32_PRELOAD, path.join(sb.clone, "scripts", "oh-my-ai.mjs"), "status"], {
+    cwd: sb.clone, env: envFor(sb), encoding: "utf8",
+  });
+  assert.equal(r.status, 0, `status 종료 코드는 0이어야 한다\nstdout=${r.stdout}\nstderr=${r.stderr}`);
+  assert.match(r.stdout, /instructions\s+WARN \(unsupported\)/, `stdout에 instructions WARN (unsupported)가 있어야 한다\n${r.stdout}`);
+});
+
 finish("oh-my-ai cli tests (A)");
