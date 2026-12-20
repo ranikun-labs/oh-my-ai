@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createFakeJiraMcpAdapter } from "./lib/jira-ticket-fake-mcp-adapter.mjs";
 import { CONTRACT_FIELDS, applyJiraPreviewApproval, applyJiraSearchResult, beginJiraTicketCreateWorkflow, runJiraTicketCreateWorkflow } from "./lib/jira-ticket-create-workflow.mjs";
 import * as jiraWorkflow from "./lib/jira-ticket-create-workflow.mjs";
@@ -28,6 +30,39 @@ const readyCapabilities = {
   "jira.search": { available: true, connection_verified: true },
   "jira.create": { available: true, connection_verified: true },
 };
+
+// RPL-213: 재시작 fixture의 자식 프로세스 모드. 부모 테스트(아래 마지막 블록)가 같은 원장 디렉터리로 자식을 따로 띄운다.
+// consume: Preview를 발행하고 승인 전 저장본을 남긴 뒤, 승인·Create까지 진행하고 종료한다.
+// reapprove: 그 승인 전 저장본을 새 프로세스에서 다시 읽어 같은 Preview를 재승인한다.
+const restartChildIndex = process.argv.indexOf("--restart-child");
+if (restartChildIndex !== -1) {
+  const [phase, ledgerStateFile] = process.argv.slice(restartChildIndex + 1);
+  const runtimeEvidence = { jira_site_origin: "https://jira.example" };
+  if (phase === "consume") {
+    const adapter = createFakeJiraMcpAdapter({
+      runtime: "codex", capabilities: readyCapabilities, runtime_evidence: runtimeEvidence,
+      search: { status: "none" },
+      create: { kind: "created", key: "RPL-213", url: "https://jira.example/browse/RPL-213", project: "RPL", summary: contract.Summary },
+    });
+    let step = jiraWorkflow.beginJiraTicketCreateWorkflow({ runtime: adapter.runtime, contract, metadata, capabilities: readyCapabilities, runtime_evidence: runtimeEvidence });
+    step = jiraWorkflow.applyJiraSearchResult(step.state, await adapter.search(step.required_action.request));
+    fs.writeFileSync(ledgerStateFile, JSON.stringify(step.state));
+    step = jiraWorkflow.applyJiraPreviewApproval(step.state, { status: "approved", preview_id: step.state.preview_id });
+    const created = step.required_action?.type === "jira.create_required" ? await adapter.create(step.required_action.request) : null;
+    console.log(JSON.stringify({ phase, required_action: step.required_action?.type ?? null, create_calls: created ? 1 : 0, mutation_status: created ? "requested" : "none" }));
+    process.exit(0);
+  }
+  if (phase === "reapprove") {
+    const saved = JSON.parse(fs.readFileSync(ledgerStateFile, "utf8"));
+    const step = jiraWorkflow.applyJiraPreviewApproval(saved, { status: "approved", preview_id: saved.preview_id });
+    console.log(JSON.stringify({
+      phase, preview_status: saved.preview_status, required_action: step.required_action?.type ?? null,
+      approval_status: step.report.approval_status, allowed_next_step: step.report.allowed_next_step ?? null,
+    }));
+    process.exit(0);
+  }
+  throw new Error(`unknown restart child phase: ${phase}`);
+}
 
 for (const scenario of fixture.scenarios) {
   let searchCalls = 0;
@@ -338,6 +373,36 @@ const REJECTED_BEFORE_CALL = { tool_call_count: 0, mutation_status: "not_started
     assert.ok(report.write_evidence.some((line) => /conflict/i.test(line)), `late ${late.kind} must be recorded as a conflict`);
   }
   console.log("passed: late-create-conflict-keeps-verified-issue");
+}
+
+// RPL-213: 소비 기록은 프로세스가 끝나도 남아야 한다. 같은 원장 디렉터리를 쓰는 별도 프로세스 A(발행·승인·Create)와 B(저장본 재승인)를 띄운다.
+// 대조군: 같은 저장본을 빈 원장 디렉터리로 읽으면 허가돼야 한다. 그래야 B의 차단이 원장 때문임을 확인한다.
+{
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "rpl213-restart-"));
+  const ledgerDir = path.join(work, "ledger");
+  const freshLedgerDir = path.join(work, "fresh-ledger");
+  const stateFile = path.join(work, "preview-before-approval.json");
+  const runChild = (phase, dir) => {
+    const out = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--restart-child", phase, stateFile], {
+      env: { ...process.env, OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR: dir }, encoding: "utf8",
+    });
+    assert.equal(out.status, 0, `${phase} child failed: ${out.stderr}`);
+    const lines = out.stdout.trim().split("\n");
+    return JSON.parse(lines[lines.length - 1]);
+  };
+  const a = runChild("consume", ledgerDir);
+  assert.equal(a.required_action, "jira.create_required", "A: 승인된 Preview는 Create 1회를 허가해야 한다");
+  assert.equal(a.create_calls, 1, "A: Create는 정확히 1회");
+  assert.equal(fs.readdirSync(ledgerDir).length, 1, "A: 소비 기록 파일이 원장에 정확히 1개 남아야 한다");
+  const b = runChild("reapprove", ledgerDir);
+  assert.equal(b.preview_status, "published", "B: 재로드한 저장본은 승인 전 상태다(인메모리 소비 표지 없음)");
+  assert.equal(b.required_action, null, "B: 재시작 후 같은 Preview 재승인으로 jira.create_required가 나오면 안 된다");
+  assert.equal(b.approval_status, "blocked", "B: 재승인은 blocked");
+  assert.ok(b.allowed_next_step?.includes("소비 원장"), `B: 차단 사유가 소비 원장 기록이어야 한다: ${b.allowed_next_step}`);
+  const control = runChild("reapprove", freshLedgerDir);
+  assert.equal(control.required_action, "jira.create_required", "대조군: 빈 원장이면 같은 저장본이 허가돼야 차단 원인이 원장임이 확인된다");
+  fs.rmSync(work, { recursive: true, force: true });
+  console.log("passed: restarted-process-reapproval-of-consumed-preview-blocked");
 }
 
 console.log("jira-ticket MCP-backed Create Workflow fixtures passed");
