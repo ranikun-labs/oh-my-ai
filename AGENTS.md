@@ -84,7 +84,12 @@ This file is generated from the shared oh-my-ai instruction source.
     - FAIL→PASS 회귀 테스트는 Writer가 Delta 재검수에 내는 근거이지, 재검수를 대체하지 않는다.
     - 검수 생략은 HEAD가 바뀌지 않았고 필수 검수 조건이 이미 충족된 경우에만 허용한다.
   - **추가 수정 기준.** 병합 전에 고쳐야 하는 지적은 BLOCKER와 게이트의 MAJOR뿐이다. MINOR는 PR의 알려진 한계로 기록하고 병합한다. 이는 추가 수정 사이클의 기준이며, HEAD가 바뀌면 "검수와 HEAD"의 Delta 재검수는 그대로 적용된다.
-  - **동시 진행 PR 상한.** 한 워크스트림에서 열린 PR은 3개 이하로 둔다. 이 상한은 "같은 공유 파일을 고치는 PR은 동시에 1개" 규칙과 함께 적용된다. 다른 PR 위에 쌓는 PR(stacked)은 피하고, 머지 후 다음을 연다.
+  - **동시 진행 PR 상한 (권고, RPL-549, Owner 승인 2026-12-20).** 한 워크스트림에서 실행 중인 PR은 3개 이하를 권고 기준으로 둔다.
+    - 검수·CI가 끝나 Owner 병합만 기다리는 PR은 실행 중 WIP에서 뺀다.
+    - 전체 PR 개수만으로 독립 업무와 CI를 막지 않는다.
+    - 같은 범위에서 Writer가 충돌하지 않게 한다. 같은 공유 파일을 고치는 PR은 동시에 1개만 연다.
+    - 실제 동시 실행량과 미완료 업무량을 관리한다. PR을 무제한으로 만들거나 방치하지 않는다.
+    - 다른 PR 위에 쌓는 PR(stacked)은 피하고, 머지 후 다음을 연다.
   - **승인 레벨 (RPL-317).** 승인 레벨(`careful`·`report`·`delegate`)에 따라 확인 범위가 달라진다. 정의는 `instructions/execution-policy.md` 승인 레벨. 고정 목록(실제 제품 보안·권한·인증 포함)과 아래 "보고만 하는 병합"의 Owner 확인 대상은 모든 레벨에서 적용되고, 레벨은 그 밖에 무엇을 묻는지만 바꾼다.
   - **보고만 하는 병합 (RPL-290, RPL-316, standing Owner approval).** Owner 확인 대상(아래 목록)이 아니고 아래 조건을 모두 충족하면 Owner에게 묻지 않고 병합한 뒤 결과만 보고한다. 정본: Jira RPL-290 코멘트 11107·11108, RPL-316(2026-12-07 Owner 결정: 되돌리기 어려운 것만 확인).
     - 대상이 저장소별 통합 브랜치다(`config/review-policy.json` 목록: oh-my-ai는 master·dev, platform-infra는 develop). oh-my-ai는 dev가 없어 master가 dev 역할을 하므로 master 대상 PR도 포함한다. 승격 이름(main 등)은 목록에 있어도 통합 브랜치가 아니다.
