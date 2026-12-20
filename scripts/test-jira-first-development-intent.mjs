@@ -356,6 +356,24 @@ const englishImperativeCases = [
 ];
 cases.push(...englishImperativeCases);
 
+// RPL-225: compound requests that create a Jira ticket and then start implementation are Jira-first development.
+// A plain ticket-creation request without a development continuation stays outside this advisory.
+const ticketHandoffCases = [
+  ["티켓 만들어서 바로 구현까지", true],
+  ["Jira 티켓 만들어서 바로 구현까지 해줘", true],
+  ["Jira 생성하고 작업 시작", true],
+  ["Jira 티켓 생성하고 작업 시작해줘", true],
+  ["RPL-225 티켓 만들어서 구현까지 진행해", true],
+  ["Jira 티켓 만들지 말고 로그인 API 구현해줘", true],
+  ["Jira 티켓 만들어줘", false],
+  ["Jira 티켓 만들지 마", false],
+  ["Jira 티켓 만들어서 구현까지 필요한지 설명만 해줘", false],
+  ["Jira 티켓 만들어서 구현까지 가능해?", false],
+  ["Jira 생성하고 작업 시작하지 마", false],
+  ["Jira 티켓이 뭔지 설명해줘", false],
+];
+cases.push(...ticketHandoffCases);
+
 // Quoted or fenced examples (blockquotes, fences inside list items) are data, not instructions.
 // A new unquoted request after the quote is still an instruction.
 const fencedExampleCases = [
