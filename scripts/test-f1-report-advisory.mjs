@@ -916,6 +916,16 @@ expectInvalid(
   replaceNativeStatus(["<!--", "- Native Test: PASS — node fake-test.mjs 1/1", "-->"].join("\n")),
   "Native Test must have exactly one explicit status line"
 );
+// Comment text is removed before reading status evidence, so text after a comment that starts a line counts.
+// A comment that opens a list item stays a raw HTML block (see the "- <!--" cases above).
+const commentSuffixStatusCases = [
+  ["comment before a status line on the same line", "<!-- 메모 --> - Native Test: PASS — node fake-test.mjs 1/1"],
+  ["text after a closed multi-line comment", "<!--\n메모\n--> - Native Test: PASS — node fake-test.mjs 1/1"],
+];
+for (const [description, replacement] of commentSuffixStatusCases) {
+  const result = validateF1Report(replaceNativeStatus(replacement));
+  assert.equal(result.valid, true, `${description}: ${result.errors.join("; ")}`);
+}
 expectInvalid(
   "fenced status inside verification section is not evidence",
   replaceNativeStatus(["```text", "- Native Test: PASS — node fake-test.mjs 1/1", "```"].join("\n")),
