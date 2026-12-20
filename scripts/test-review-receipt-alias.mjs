@@ -7,7 +7,7 @@
 // 네트워크·실제 정책을 쓰지 않는다. 모델 이름과 키는 모두 가짜이며 임시 디렉터리에만 쓴다.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -181,6 +181,78 @@ check("RPL-556 (4) nonce 의 PR·HEAD·round 가 --pr·--sha·--round 와 다르
   assert.throws(() => runRecord({ ...base, sha: A556, reviewer_id: makeReviewerNonce({ pr: P556, sha: B556, round: 1 }) }, { env }), /nonce/);
   assert.throws(() => runRecord({ ...base, sha: A556, reviewer_id: makeReviewerNonce({ pr: P556, sha: A556, round: 2 }) }, { env }), /nonce/);
   assert.equal(anyRecordStored556(), false, "불일치 nonce 기록이 저장되면 안 된다");
+});
+
+// RPL-556 사전 검증(T1~T6): 저장 전에 거부가 확실한 기록(등급 하향, 허용 목록 밖 검수자)은 파일을 만들지 않고 실패해야 한다.
+// 사전 실패는 파일을 남기지 않으므로 같은 nonce 로 인자만 고쳐 다시 기록할 수 있어야 한다. 정상 기록의 저장 동작은 바꾸지 않는다.
+const nonce556 = makeReviewerNonce({ pr: P556, sha: A556, round: 1 });
+const rec556 = (o) => ({ repo: REPO_SLUG, pr: P556, verdict: "MERGE_READY", reviewer_provider: "claude", round: 1, findings: { blocker: 0, major: 0, minor: 0 }, writer_id: "writer-b", review_kind: "full", reviewer_effort_effective: "UNKNOWN", effort_evidence: "requested_only", ...o });
+const snapshot556 = () => {
+  const dir = RR.fullsDirPath(root, REPO_SLUG, P556);
+  const fulls = existsSync(dir) ? readdirSync(dir).sort().map((n) => [n, readFileSync(join(dir, n), "utf8")]) : [];
+  const latestFile = RR.receiptFilePath(root, REPO_SLUG, P556);
+  return JSON.stringify({ fulls, latest: existsSync(latestFile) ? readFileSync(latestFile, "utf8") : null });
+};
+const runNonce556 = (args) => execFileSync(process.execPath, [join(REPO_ROOT, "scripts/review-receipt.mjs"), "nonce", ...args], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+const nonceArgs556 = (extra = []) => ["--repo", REPO_SLUG, "--pr", String(P556), "--sha", A556, "--round", "1", ...extra];
+
+check("RPL-556 T1 허용 목록 밖 검수자(gate 에 fx-sonnet-2@high)는 저장 전에 실패하고 파일을 만들지 않는다(수정 전 저장됨)", () => {
+  fresh556();
+  assert.throws(() => runRecord(rec556({ sha: A556, grade: "gate", reviewer_model: "fx-sonnet-2", reviewer_effort: "high", reviewer_id: nonce556 }), { env }), /허용/);
+  assert.equal(anyRecordStored556(), false, "거부된 기록이 저장되면 안 된다");
+});
+
+check("RPL-556 T2 T1 직후 같은 nonce 로 올바른 검수자(gate 에 fx-opus-5@high)를 쓰면 저장된다(수정 전에는 nonce 가 소진돼 실패)", () => {
+  const r = runRecord(rec556({ sha: A556, grade: "gate", reviewer_model: "fx-opus-5", reviewer_effort: "high", reviewer_id: nonce556 }), { env });
+  assert.equal(existsSync(r.file), true, "사전 실패 뒤 같은 nonce 로 재기록할 수 있어야 한다");
+});
+
+check("RPL-556 T3 gate 이력이 있는 PR 에 standard 로 하향 기록하면 저장 전에 실패하고 기존 이력은 바이트 동일하다(수정 전 저장됨)", () => {
+  fresh556();
+  const nA = makeReviewerNonce({ pr: P556, sha: A556, round: 1 });
+  runRecord(rec556({ sha: A556, grade: "gate", reviewer_model: "fx-opus-5", reviewer_effort: "high", reviewer_id: nA }), { env });
+  const before = snapshot556();
+  const nB = makeReviewerNonce({ pr: P556, sha: B556, round: 1 });
+  assert.throws(() => runRecord(rec556({ sha: B556, grade: "standard", reviewer_model: "fx-opus-5", reviewer_effort: "medium", reviewer_id: nB }), { env }), /등급/);
+  assert.equal(snapshot556(), before, "거부된 하향 기록 때문에 이력이나 최신 파일이 바뀌면 안 된다");
+});
+
+check("RPL-556 T4 유지: CHANGES_REQUIRED 또는 BLOCKER≥1 기록은 허용 밖 검수자라도 저장된다", () => {
+  fresh556();
+  const r = runRecord(rec556({ sha: A556, verdict: "CHANGES_REQUIRED", findings: { blocker: 1, major: 0, minor: 0 }, grade: "gate", reviewer_model: "fx-sonnet-2", reviewer_effort: "high", reviewer_id: nonce556 }), { env });
+  assert.equal(existsSync(r.file), true, "지적 기록은 감사용으로 저장되어야 한다");
+});
+
+check("RPL-556 T5 유지: --reviewer-effort-effective 미지정이면 요청 강도(high)로 적격을 보고 관측 강도는 UNKNOWN 으로 구분 저장된다", () => {
+  fresh556();
+  const r = runRecord(rec556({ sha: A556, grade: "gate", reviewer_model: "fx-opus-5", reviewer_effort: "high", reviewer_id: nonce556 }), { env });
+  const saved = JSON.parse(readFileSync(r.file, "utf8"));
+  assert.equal(saved.reviewer_effort_requested, "high");
+  assert.equal(RR.effortFields(saved).effective, "UNKNOWN", "관측 강도를 요청 강도로 위장하면 안 된다");
+});
+
+check("RPL-556 T6a nonce --grade 없으면 출력은 nonce 한 줄이다(기존 출력 불변)", () => {
+  const lines = runNonce556(nonceArgs556()).trimEnd().split("\n");
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^rv-7-/);
+});
+
+check("RPL-556 T6b nonce --grade gate 는 첫 줄 nonce 와 그대로 쓸 record 템플릿을 낸다(템플릿에 강도 자리표시 금지·effective 미포함)", () => {
+  const out = runNonce556(nonceArgs556(["--grade", "gate"]));
+  const lines = out.trimEnd().split("\n");
+  assert.match(lines[0], /^rv-7-/);
+  const tpl = lines.find((l) => l.includes(" record "));
+  assert.ok(tpl, "record 템플릿이 있어야 한다");
+  assert.ok(tpl.includes(`--reviewer-id ${lines[0]}`), "템플릿의 reviewer-id 는 발급된 nonce 여야 한다");
+  assert.ok(tpl.includes("--grade gate") && tpl.includes("--reviewer-model fx-opus-5") && tpl.includes("--reviewer-effort high"), "등급·검수자·강도가 정책에서 채워져야 한다");
+  assert.doesNotMatch(out, /--reviewer-effort-effective/, "템플릿에 effective 를 넣으면 관측 위장 경로가 된다");
+});
+
+check("RPL-556 T6c nonce --grade 의 확정 등급은 이력 최대 등급과 요청 등급 중 큰 쪽이다(이력 gate + standard 요청 → gate)", () => {
+  fresh556();
+  runRecord(rec556({ sha: A556, grade: "gate", reviewer_model: "fx-opus-5", reviewer_effort: "high", reviewer_id: nonce556 }), { env });
+  const out = runNonce556(nonceArgs556(["--grade", "standard"]));
+  assert.ok(out.split("\n").some((l) => l.includes("--grade gate")), "확정 등급 gate 로 템플릿을 만들어야 한다(하향 기록 방지)");
 });
 
 rmSync(T, { recursive: true, force: true });

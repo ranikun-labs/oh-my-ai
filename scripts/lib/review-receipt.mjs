@@ -919,6 +919,22 @@ export function maxGrade(receipts) {
   return receipts.reduce((m, r) => (RANK(r.grade) > RANK(m) ? r.grade : m), receipts.length ? receipts[0].grade : null);
 }
 
+// RPL-556: full 기록의 등급은 이 PR 이력의 최대 등급과 같아야 한다(하향 금지). 병합 판정(checkReceipt)과 기록 전 사전 검증(recordPreflightProblem)이 같은 함수를 쓴다. 일치하면 null.
+export function gradeMismatchProblem(grade, fulls) {
+  const prGrade = maxGrade(fulls);
+  if (grade === prGrade) return null;
+  return `검수 기록 등급 ${grade}이 이 PR의 최대 등급 ${prGrade}과 다릅니다(등급 하향 기록 금지, 기준 full 검수 기록 등급 ${prGrade})`;
+}
+
+// RPL-556: 기록 전 검수자 허용 판정. 병합 판정(checkReceipt)과 같은 reviewerCovers 를 같은 요청 강도 옵션으로 부른다. 통과하면 null, 거부하면 사유 문구다.
+export function recordCoverProblem(receipt, grade, policy, privatePolicy) {
+  const cover = reviewerCovers(coverTuple(receipt, { eligibilityEffort: "requested" }), grade, policy, privatePolicy, { eligibilityEffort: "requested" });
+  if (cover.ok) return null;
+  // 관측 증거 부족(EVIDENCE: 실행 결과 불일치·미관측)은 기존 계약대로 감사용 기록으로 남기고 병합 판정이 거부한다(RPL-544 P2).
+  // 저장 전에 막는 것은 허용 목록·등급 위반(INSUFFICIENT)뿐이다.
+  return cover.reason === RECEIPT_REASON.insufficient ? cover.message : null;
+}
+
 function readJsonStrict(file) {
   const st = fs.lstatSync(file);
   if (st.isSymbolicLink() || !st.isFile()) throw new ReceiptError(RECEIPT_REASON.invalid, `검수 기록 이력 파일이 일반 파일이 아닙니다: ${path.basename(file)}`);
@@ -1496,10 +1512,9 @@ export function checkReceipt(receipt, expect, policy, privatePolicy = null, ctx 
   // D1(c): 이 PR의 full 이력 최대 등급이 영수증 등급과 같아야 한다. 같은 SHA 재기록·하향 기록은 여기서 막힌다.
   const fulls = ctx ? ctx.fulls : [receipt];
   if (fulls.length === 0) return fail(RECEIPT_REASON.insufficient, "기준 full 검수 기록이 없습니다. 이 PR의 full 검수 기록이 먼저 있어야 합니다");
+  const gradeProblem = gradeMismatchProblem(receipt.grade, fulls);
+  if (gradeProblem) return fail(RECEIPT_REASON.insufficient, gradeProblem);
   const prGrade = maxGrade(fulls);
-  if (receipt.grade !== prGrade) {
-    return fail(RECEIPT_REASON.insufficient, `검수 기록 등급 ${receipt.grade}이 이 PR의 최대 등급 ${prGrade}과 다릅니다(등급 하향 기록 금지, 기준 full 검수 기록 등급 ${prGrade})`);
-  }
   // delta 는 검수자가 delta 등급을 판정했는지 본다. PR 등급 자체는 full 이력이 증명한다.
   const grade = isDelta ? receipt.delta_grade : receipt.grade;
   const external = receipt.reviewer_provider === EXTERNAL_PROVIDER;
