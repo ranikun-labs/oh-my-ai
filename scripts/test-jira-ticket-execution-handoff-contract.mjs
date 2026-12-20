@@ -64,13 +64,19 @@ check("old delegate sentence is gone from source and generated instructions", ()
 
 // RPL-225 (2026-12-20): a child ticket's independent run is not a new approval when the Owner's original text already covers that kind of child work.
 // The stale wording below ("always a new Writer assignment needing new Owner approval") must not come back.
+// Stale wording: "always new Owner approval" (first pass) and "switch Primary" (second pass, conflicts with Foundation §3:
+// one Writer session modifies one Primary Jira issue). Neither may come back in any source.
 const STALE_CHILD_RULE = [
   "새 Writer 배정이며 새 Owner 승인 대상이다",
   "새 Writer 배정으로 새 Owner 승인 대상",
   "a new Writer assignment and needs new Owner approval",
   "항상 새 Owner 승인",
+  "Primary를 전환",
+  "switch Primary",
+  "한 번에 Primary 하나만",
+  "동시에 하려면 다른 Writer",
 ];
-check("stale child-ticket 'always new Owner approval' wording is gone from all sources", () => {
+check("stale child-ticket wording (always new approval, switch Primary, parallel-writer question) is gone from all sources", () => {
   for (const doc of [harness, policy, spec, ticketSkill, devFlow, ...generated]) {
     for (const stale of STALE_CHILD_RULE) {
       assert.ok(!doc.includes(stale), `stale wording still present: ${stale}`);
@@ -78,14 +84,16 @@ check("stale child-ticket 'always new Owner approval' wording is gone from all s
   }
 });
 
-// The new rule's core phrases must appear in each of the five places.
+// The new rule's core phrases must appear in each of the five places:
+// new Writer assignment, existing Owner text covers the child work, not-covered-or-unquotable asks new approval, one child = one PR.
 const CHILD_RULE_CORE = [
+  "새 Writer 배정",
   "기존 Owner 승인 원문이 그 하위 작업을 포함하면",
-  "한 번에 Primary 하나만 수정",
+  "포함하지 않거나 인용할 수 없으면 새 Owner 승인",
   "하위 작업 1개는 PR 1개다",
 ];
 for (const [place, text] of Object.entries(places)) {
-  check(`${place}: child-ticket approval scope rule (existing approval covers it, one Primary per Writer, one PR per child) is stated`, () => {
+  check(`${place}: child-ticket rule (new Writer assignment, existing approval covers it, unquotable or uncovered asks approval, one PR per child) is stated`, () => {
     for (const phrase of CHILD_RULE_CORE) {
       assert.ok(text.includes(phrase), `${place} is missing: ${phrase}`);
     }
