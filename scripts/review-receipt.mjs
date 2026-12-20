@@ -23,10 +23,10 @@ import { fileURLToPath } from "node:url";
 import { loadActiveBranchPolicy, loadBranchPolicy, harnessSnapshot, loadReviewPolicyTrusted, externalEligibilityForPr, RECEIPT_REASON, ReceiptError, isValidRepo, checkReceipt, loadReviewPolicy, loadPrivateReviewGrades, buildCheckContext, receiptRoot, verifyReviewReceipt, writeReviewReceipt, DEFAULT_POLICY_PATH, REVIEWER_PROVIDERS, EXTERNAL_PROVIDER, RECEIPT_PROVIDERS, buildExternalSummary, canonicalSummary, sha256Hex, REVIEW_KINDS, GRADE_ORDER, EFFORT_UNKNOWN, recordModelFields, SOURCE_KINDS, loadPrHistory, receiptFilePath } from "./lib/review-receipt.mjs";
 import { bindClaudeReviewer, claudeProjectsRoot, makeReviewerNonce, parseReviewerNonce } from "./lib/review-receipt-agent-binding.mjs";
 import { replayReceipts, loadReplayEntries, formatReplay } from "./lib/review-receipt-replay.mjs";
-import { EFFORT_LEVELS } from "./lib/model-policy.mjs";
+import { EFFORT_LEVELS, reviewerDefaults } from "./lib/model-policy.mjs";
 import { prBaseRef, prBaseSha, prHarnessDevSha } from "./lib/review-receipt-merge-guard.mjs";
 import { receiptEffortFromRunnerResult } from "./lib/cross-runtime-codex-observe.mjs";
-import { strictAliasProblem } from "./lib/review-receipt.mjs";
+import { strictAliasProblem, gradeMismatchProblem, recordCoverProblem, maxGrade } from "./lib/review-receipt.mjs";
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 const USAGE = `사용법:
@@ -216,10 +216,27 @@ function readLatestReceipt(root, repo, pr) {
 // bind 이전 단계에서 당연히 실패하는 항목(검수 실행 결합 없음, 바인딩 누락 등)은 여기 넣지 않는다. 그런 기록까지 막으면 정상 흐름이 깨진다.
 // 범위: Claude 검수 기록(reviewer_provider 가 claude)의 nonce 형식 reviewer_id 에만 중복·PR/HEAD 검사를 건다.
 //       Codex·external 과 nonce 가 아닌 reviewer_id 는 기존 동작을 그대로 둔다(같은 reviewer_id 가 여러 HEAD 에 쓰이는 기존 기록 호환).
-function recordPreflightProblem(receipt, opts, root) {
+// RPL-556 (D)(E): 병합 판정(checkReceipt)과 같은 함수로, 통과 판정이 될 기록 중 거부가 확실한 것만 막는다.
+// MERGE_READY 가 아니거나 BLOCKER/MAJOR 가 있는 기록(지적 기록)은 감사용으로 그대로 저장한다.
+function recordPolicyProblem(receipt, root, policy, privatePolicy) {
+  if (receipt.verdict !== "MERGE_READY" || receipt.findings.blocker > 0 || receipt.findings.major > 0) return null;
+  if (receipt.review_kind !== "delta") {
+    // (D) full 기록은 이력 최대 등급보다 낮을 수 없다. 이력에 새 기록을 더한 최대 등급이 기록 등급과 같아야 한다.
+    const fulls = loadPrHistory(root, receipt.repo, receipt.pr);
+    const gradeProblem = gradeMismatchProblem(receipt.grade, [...fulls, { grade: receipt.grade }]);
+    if (gradeProblem) return gradeProblem;
+  }
+  // (E) 검수자(모델·강도)가 등급의 허용 목록에 있어야 한다. delta 는 delta 등급으로 본다.
+  const grade = receipt.review_kind === "delta" ? receipt.delta_grade : receipt.grade;
+  return recordCoverProblem(receipt, grade, policy, privatePolicy);
+}
+
+function recordPreflightProblem(receipt, opts, { root, policy, privatePolicy }) {
   // (A) STRICT 등급의 별칭 정규화 모델. 병합 검증(checkReceipt → strictAliasProblem)이 같은 이유로 거부한다. 근거: review-receipt.mjs runRecord 의 check 와 같은 함수.
   const alias = strictAliasProblem(receipt, {});
   if (alias) return alias;
+  const policyProblem = recordPolicyProblem(receipt, root, policy, privatePolicy);
+  if (policyProblem) return policyProblem;
   if ((opts.reviewer_provider ?? "claude") !== "claude") return null;
   const parsed = parseReviewerNonce(receipt.reviewer_id);
   if (parsed === null) return null;
@@ -271,7 +288,7 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
   };
   // RPL-556: 거부가 확실한 기록은 저장하기 전에 실패한다. 저장 후 경고만 하면 거부된 파일이 남아 같은 nonce 재기록이 bind 를 영구히 막는다.
   if (!isExternal) {
-    const preflight = recordPreflightProblem(receipt, opts, receiptRoot(env));
+    const preflight = recordPreflightProblem(receipt, opts, { root: receiptRoot(env), policy: loadReviewPolicy(policyPath), privatePolicy: loadPrivateReviewGrades(env) });
     if (preflight) throw new Error(`검수 기록을 저장하지 않았습니다(사전 거부): ${preflight}`);
   }
   const file = writeReviewReceipt(receipt, { root: receiptRoot(env) });
@@ -378,11 +395,38 @@ function checkPrSha(f) {
 }
 
 // nonce: 요청별 고유 값을 출력만 한다(기록하지 않는다). Main 이 독립 검수 Agent 디스패치 전에 쓴다.
-function runNonceCli(argv) {
-  const f = parseFlagPairs(argv, ["--repo", "--pr", "--sha", "--round"]);
+// RPL-556: --grade 를 주면 둘째 줄부터 확정 등급의 허용 검수자와 그대로 쓸 record 명령 템플릿을 덧붙인다. --grade 가 없으면 출력은 nonce 한 줄 그대로다.
+function runNonceCli(argv, env = process.env) {
+  const f = parseFlagPairs(argv, ["--repo", "--pr", "--sha", "--round", "--grade"]);
   checkPrSha(f);
   if (!/^[1-9][0-9]*$/.test(f.round ?? "")) throw new Error("--round 는 1 이상의 정수여야 합니다");
-  console.log(makeReviewerNonce({ pr: Number(f.pr), sha: f.sha, round: Number(f.round) }));
+  const nonce = makeReviewerNonce({ pr: Number(f.pr), sha: f.sha, round: Number(f.round) });
+  const extra = f.grade === undefined ? [] : gradeTemplateLines(f, nonce, env);
+  console.log([nonce, ...extra].join("\n"));
+}
+
+// RPL-556: 확정 등급 = max(이력 최대 등급, 요청 등급). 기록 등급이 이력보다 낮으면 사전 거부되므로 템플릿도 이 값으로 채운다.
+// 강도는 요청 강도(정책 허용 목록의 값)만 넣고, 관측 강도(--reviewer-effort-effective)는 넣지 않는다.
+function gradeTemplateLines(f, nonce, env) {
+  if (!GRADE_ORDER.includes(f.grade)) throw new Error(`--grade 는 ${GRADE_ORDER.join("|")} 중 하나여야 합니다`);
+  const fulls = loadPrHistory(receiptRoot(env), f.repo, Number(f.pr));
+  const confirmed = maxGrade([...fulls, { grade: f.grade }]);
+  const privatePolicy = loadPrivateReviewGrades(env);
+  const tuples = privatePolicy ? reviewerDefaults(privatePolicy, confirmed) : [];
+  const receiptProviderOf = { anthropic: "claude", openai: "codex" };
+  const allowed = tuples.filter((t) => receiptProviderOf[t.provider] !== undefined);
+  const lines = [`확정 등급: ${confirmed}(요청 ${f.grade}, 이력 최대 ${fulls.length > 0 ? maxGrade(fulls) : "없음"}). 기록 등급은 이 값과 같아야 합니다`];
+  if (allowed.length === 0) {
+    lines.push(`허용 검수자 없음: ${confirmed} 등급에 등록된 검수자가 없습니다(비공개 정책이 없거나 이 등급 목록이 비어 있음). 정책을 먼저 확인하세요`);
+    return lines;
+  }
+  for (const t of allowed) lines.push(`허용 검수자(${confirmed}): ${receiptProviderOf[t.provider]} ${t.model}@${t.effort}`);
+  for (const t of allowed) {
+    const provider = receiptProviderOf[t.provider];
+    lines.push(`record 명령(${provider} ${t.model}@${t.effort}):`);
+    lines.push(`node scripts/review-receipt.mjs record --repo ${f.repo} --pr ${f.pr} --sha ${f.sha} --verdict <판정> --grade ${confirmed} --reviewer-provider ${provider} --reviewer-model ${t.model} --reviewer-effort ${t.effort} --round ${f.round} --blocker <BLOCKER 수> --major <MAJOR 수> --minor <MINOR 수> --reviewer-id ${nonce} --writer-id <Writer ID>`);
+  }
+  return lines;
 }
 
 // bind: Main 이 검수 Agent 결과로 받은 agentId 를 영수증 1건에 묶는다. 영수증 파일 자체는 바꾸지 않는다.

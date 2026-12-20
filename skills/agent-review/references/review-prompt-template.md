@@ -12,6 +12,7 @@
 PR 자리표시자 `{PR}`은 반드시 `owner/repo#번호` 형식으로 채운다(예: `ranikun-labs/oh-my-ai#512`). 결합 검사(`bind`)가 지시문에서 `owner/repo#번호` 문자열을 그대로 찾는다. 이 형식이 없으면 bind가 "검수 지시문에 nonce·대상 PR·HEAD·Writer 가 없습니다"로 거부한다(`scripts/lib/review-receipt-agent-binding.mjs`).
 검수자 id와 Writer id는 판정 기록(`record --reviewer-id/--writer-id`)에 그대로 쓰인다(RPL-401).
 nonce는 Main이 `review-receipt.mjs nonce`로 요청마다 새로 발급한 값이다. 검수자는 판정 기록의 `--reviewer-id`에 이 값을 넣는다. 실행 ID와의 결합은 Main이 `bind`로 한다. nonce는 신원 증명이 아니다.
+Main은 nonce를 `nonce --grade <등급>`으로 발급하고, 출력 둘째 줄부터의 record 명령 템플릿을 검수 지시문에 그대로 붙여 넣는다(RPL-556). 검수자는 템플릿의 `<…>` 자리만 채우고 등급·검수자·강도·nonce는 바꾸지 않는다.
 
 ---
 
