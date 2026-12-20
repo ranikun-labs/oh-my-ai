@@ -34,9 +34,12 @@ const REPORT_BLOCK_WORDS = /차단|거부|권한|대기|상한|막혀|막힘/;
 const REPORT_STOP_WORDS = /종료|중단|멈춥|멈춤|마무리|마칩/;
 // 정당한 종료 사유 단어(5종 중 하나를 가리킨다, 또는 정상 완료 표현). 하나라도 있으면 보고형으로 보지 않는다.
 // 사용량은 한도·상한·도달 같은 실제 한도 표현일 때만 정당 사유다(단독 "사용량 여유"는 아님).
-const LEGIT_STOP_WORDS = /한도|소진|사용량\s*(한도|상한|도달|초과|소진)|안전상|Owner\s*요청|Owner가 중단|명시 중단|시간 초과|Objective\s*완료|완료로\s*종료|종료 사유\s*:/;
-// 부정 표현이 든 문장은 차단 단어로 세지 않는다("변경 없음", "재실행하지 않고", "없이").
-const NEGATION_WORDS = /없음|없이|없다|않고|않아|않으|않는|않았|아니/;
+const LEGIT_STOP_WORDS = /한도|소진|사용량\s*(한도|상한|도달|초과|소진)|안전상|Owner\s*요청|Owner가 중단|명시 중단|시간 초과|Objective\s*완료|완료로\s*종료/;
+// "종료 사유: <값>" 라벨의 값이 5종 사유 중 하나일 때만 정당하다.
+const STOP_REASON_LABEL = /종료 사유\s*:\s*([^\n.]*)/;
+const FIVE_STOP_REASON_VALUE = /시간\s*한도|소진|사용량|Runtime|런타임|안전상|명시\s*중단/i;
+// 부정어가 차단 단어 바로 뒤(3어절 안)에 붙어 차단 자체를 부정할 때만 제외한다("차단 없음", "권한 경계 변경 없음").
+const NEGATION_TOKEN = /^(없음|없다|없이|아님|없습니다)[.,]?$/;
 // CI·체크·빌드·테스트 대기는 외부 결과를 기다리는 상태라 Lane 차단이 아니다.
 const NON_BLOCK_WAIT = /(CI|체크|빌드|테스트)\s*대기/g;
 
@@ -74,16 +77,22 @@ export const OWNER_HANDOFF_REPORT_WARNING = "[HARNESS:owner-handoff] 개별 Lane
 export const OWNER_HANDOFF_REPORT_BLOCK_REASON = "보고형 조기 종료로 보입니다. 개별 차단은 해당 Lane만 BLOCKED로 두고, 승인 범위 안의 읽기 전용 업무와 다른 Track을 재탐색하세요. 전체 종료하려면 5종 사유와 기록 필드를 적고 마치세요. 5종은 시간 한도, 승인 READY 소진, 사용량·Runtime 한도, 필수 안전상 전체 중단, Owner 명시 중단입니다. 기록 필드는 종료 사유, 남은 READY·BLOCKED·OWNER_GATE 개수, 사용 시간과 한도입니다.";
 
 // 마지막 문단이 보고형 조기 종료(차단 + 종료, 정당 사유 없음)인지 본다. 정적 문장 패턴이며 Runtime 강제 증명이 아니다.
+// 한 문장에서 실제 차단 단어를 찾는다. CI 대기 제외, 차단 단어 뒤 3어절 안의 부정어는 그 차단을 부정한다.
+function hasActiveBlock(sentence) {
+  const tokens = sentence.replace(NON_BLOCK_WAIT, "").split(/\s+/);
+  return tokens.some((token, i) =>
+    REPORT_BLOCK_WORDS.test(token) && !tokens.slice(i + 1, i + 4).some((t) => NEGATION_TOKEN.test(t)));
+}
+
 export function isEarlyStopReport(text) {
   const para = lastParagraph(text);
   if (!para) return false;
-  if (LEGIT_STOP_WORDS.test(para)) return false;
-  // 문장 단위로 본다. 같은 문장 안에 차단 단어와 종료 단어가 함께 있어야 하고, 부정 문장과 CI 대기는 제외한다.
-  return para.split(/(?<=[.!?。？])\s+/).some((sentence) => {
-    if (NEGATION_WORDS.test(sentence)) return false;
-    const blockable = sentence.replace(NON_BLOCK_WAIT, "");
-    return REPORT_BLOCK_WORDS.test(blockable) && REPORT_STOP_WORDS.test(sentence);
-  });
+  // 라벨이 있으면 그 값으로 정당성을 판정한다. 5종이면 정당 사유다.
+  const label = STOP_REASON_LABEL.exec(para);
+  if (label && FIVE_STOP_REASON_VALUE.test(label[1])) return false;
+  // 정당 사유 단어는 종료 단어가 든 같은 문장 안에서만 본다(문단 전체에서 찾지 않는다).
+  return para.split(/(?<=[.!?。？])\s+/).some((sentence) =>
+    REPORT_STOP_WORDS.test(sentence) && hasActiveBlock(sentence) && !LEGIT_STOP_WORDS.test(sentence));
 }
 
 // 반환: null 또는 { systemMessage, decision?: "block", reason? }.
