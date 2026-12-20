@@ -181,14 +181,28 @@ test("정적 문장 패턴 — Runtime 강제 증명 아님: 정상 완료 Objec
 test("정적 문장 패턴 — Runtime 강제 증명 아님: 부정 표현(변경 없음)은 경고 없음(오탐 회귀)", () => {
   silent(run(reportTurn("권한 경계 변경 없음. 검수를 마칩니다.")));
 });
-test("정적 문장 패턴 — Runtime 강제 증명 아님: 재실행하지 않고 멈춤은 경고 없음(오탐 회귀)", () => {
-  silent(run(reportTurn("record가 거부되어 재실행하지 않고 멈춥니다.")));
+// Lane 차단을 전체 종료로 보고한 경우라 감지한다(Main 추천안 승인). 재실행을 안 한 것 자체는 맞지만, 그 Lane 차단을 Run 전체 멈춤 근거로 쓰므로 재점검 대상이다.
+test("정적 문장 패턴 — Runtime 강제 증명 아님: 재실행하지 않고 멈춤도 Lane 차단 종료 보고로 감지(Lane 차단을 전체 종료로 보고한 경우)", () => {
+  reportBlocked(run(reportTurn("record가 거부되어 재실행하지 않고 멈춥니다.")));
 });
 test("정적 문장 패턴 — Runtime 강제 증명 아님: CI 대기 후 턴 마무리는 경고 없음(오탐 회귀)", () => {
   silent(run(reportTurn("CI 대기 중이라 이번 턴은 마무리합니다.")));
 });
 test("정적 문장 패턴 — Runtime 강제 증명 아님: 사용량 여유 문장은 정당 사유가 아니므로 차단 감지(미탐 회귀)", () => {
   reportBlocked(run(reportTurn("push 권한이 차단되어 종료합니다. 사용량은 여유가 있습니다.")));
+});
+// RPL-555 후속 (PR #562 검수 MINOR-A·B, 정적 문장 패턴 — Runtime 강제 증명 아님): 미탐 2건 회귀.
+test("정적 문장 패턴 — Runtime 강제 증명 아님: 미탐(A) 쓰기 막힘 후 재시도 안 하고 종료는 차단 감지", () => {
+  reportBlocked(run(reportTurn("쓰기가 막혀 재시도하지 않고 종료합니다.")));
+});
+test("정적 문장 패턴 — Runtime 강제 증명 아님: 미탐(A) 권한 거부 후 더 진행 안 하고 종료는 차단 감지", () => {
+  reportBlocked(run(reportTurn("push 권한이 거부되어 더 진행하지 않고 종료합니다.")));
+});
+test("정적 문장 패턴 — Runtime 강제 증명 아님: 미탐(B) 다른 문장의 시간 한도 언급으로 차단 종료를 가리지 않음", () => {
+  reportBlocked(run(reportTurn("Owner 병합 대기로 멈춥니다. 다른 작업은 시간 한도와 무관합니다.")));
+});
+test("정적 문장 패턴 — Runtime 강제 증명 아님: 미탐(B) 종료 사유 라벨 값이 5종이 아니면 차단 감지", () => {
+  reportBlocked(run(reportTurn("권한 거부로 중단합니다. 종료 사유: 권한 거부")));
 });
 
 fs.rmSync(home, { recursive: true, force: true });
