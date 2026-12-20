@@ -338,6 +338,23 @@ function findHtmlPreCloseOutsideComment(line, insideHtmlComment) {
   return { end: null, insideHtmlComment, hasContent: hasContent() };
 }
 
+// A visible line that only carries status text, e.g. the text after a closed HTML comment.
+function statusOnlyLine(statusText, lineIndex) {
+  return {
+    text: "",
+    lineIndex,
+    statusText,
+    fieldText: "",
+    tableText: "",
+    heading: null,
+    atxHeading: false,
+    isProse: false,
+    nestedReportEvidence: false,
+    referenceLabels: [],
+    quotedLeaf: null,
+  };
+}
+
 function visibleMarkdownLines(markdown, statusEvidenceOnly = false, onOpaqueEvidence, classifyProse = false, linkReferences) {
   const sourceLines = String(markdown).split(/\r?\n/);
   const visibleLines = [];
@@ -379,7 +396,12 @@ function visibleMarkdownLines(markdown, statusEvidenceOnly = false, onOpaqueEvid
         // A raw HTML block cannot outlive the list item containing it.
         rawHtmlBlock = null;
       } else if (rawHtmlBlock.endPattern) {
-        if (rawHtmlBlock.endPattern.test(line)) rawHtmlBlock = null;
+        if (rawHtmlBlock.endPattern.test(line)) {
+          // A multi-line comment's closing line can carry status text after "-->".
+          const afterClose = rawHtmlBlock.comment ? line.slice(line.indexOf("-->") + 3) : "";
+          if (visibleTextOf(afterClose).trim()) visibleLines.push(statusOnlyLine(afterClose, lineIndex));
+          rawHtmlBlock = null;
+        }
         continue;
       } else if (hasContent) {
         // Evidence reader only: a plain HTML block body is visible text, so
@@ -497,8 +519,16 @@ function visibleMarkdownLines(markdown, statusEvidenceOnly = false, onOpaqueEvid
       const preserveCommentSuffix = onOpaqueEvidence && htmlLine.trimStart().startsWith("<!--");
       const rawEnd = preserveCommentSuffix ? null : findRawHtmlBlockEnd(htmlLine);
       if (rawEnd) {
+        // Text after a comment closed on this line is outside the comment. Keep it as status
+        // evidence; parseStatusLines removes the comment itself. A comment opening a list item
+        // stays a raw HTML block, so only a comment at the start of the line counts here.
+        const opensComment = blockLine.trimStart().startsWith("<!--");
+        const commentStatus = opensComment && rawEnd.test(htmlLine) && visibleTextOf(blockLine).trim()
+          ? blockLine
+          : undefined;
         if (onOpaqueEvidence) visibleLines.push({ text: htmlLine, lineIndex });
-        if (!rawEnd.test(htmlLine)) rawHtmlBlock = { endPattern: rawEnd, listIndent: htmlIndent };
+        else if (commentStatus !== undefined) visibleLines.push(statusOnlyLine(commentStatus, lineIndex));
+        if (!rawEnd.test(htmlLine)) rawHtmlBlock = { endPattern: rawEnd, listIndent: htmlIndent, comment: opensComment };
         setextParagraph = null;
         inTopLevelTable = false;
         quotedParagraphDepth = 0;
