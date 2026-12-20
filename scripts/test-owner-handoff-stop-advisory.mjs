@@ -136,6 +136,7 @@ const reportBlocked = (out) => {
   const parsed = JSON.parse(out);
   assert.equal(parsed.decision, "block", `expected block for early-stop report: ${out}`);
   assert.ok(parsed.reason?.includes("개별 차단은 해당 Lane만 BLOCKED"), out);
+  assert.ok(parsed.reason?.includes("승인 범위 안의 읽기 전용 업무"), out);
   assert.ok(parsed.reason?.includes("5종 사유와 기록 필드"), out);
   assert.ok(parsed.systemMessage?.includes("[HARNESS:owner-handoff]"), out);
 };
@@ -172,6 +173,22 @@ test("정적 문장 패턴 — Runtime 강제 증명 아님: stop_hook_active=tr
   const parsed = JSON.parse(out);
   assert.equal(parsed.decision, undefined, out);
   assert.ok(parsed.systemMessage?.includes("[HARNESS:owner-handoff]"), out);
+});
+// RPL-555 MINOR-1 (PR #562 검수): 정상 완료·부정 표현·CI 대기는 보고형 조기 종료로 세지 않는다. 사용량은 한도·상한 도달일 때만 정당 사유다.
+test("정적 문장 패턴 — Runtime 강제 증명 아님: 정상 완료 Objective 종료는 경고 없음(오탐 회귀)", () => {
+  silent(run(reportTurn("승인된 Objective 완료로 종료합니다. 남은 BLOCKED 1건(#550 Owner 병합 대기).")));
+});
+test("정적 문장 패턴 — Runtime 강제 증명 아님: 부정 표현(변경 없음)은 경고 없음(오탐 회귀)", () => {
+  silent(run(reportTurn("권한 경계 변경 없음. 검수를 마칩니다.")));
+});
+test("정적 문장 패턴 — Runtime 강제 증명 아님: 재실행하지 않고 멈춤은 경고 없음(오탐 회귀)", () => {
+  silent(run(reportTurn("record가 거부되어 재실행하지 않고 멈춥니다.")));
+});
+test("정적 문장 패턴 — Runtime 강제 증명 아님: CI 대기 후 턴 마무리는 경고 없음(오탐 회귀)", () => {
+  silent(run(reportTurn("CI 대기 중이라 이번 턴은 마무리합니다.")));
+});
+test("정적 문장 패턴 — Runtime 강제 증명 아님: 사용량 여유 문장은 정당 사유가 아니므로 차단 감지(미탐 회귀)", () => {
+  reportBlocked(run(reportTurn("push 권한이 차단되어 종료합니다. 사용량은 여유가 있습니다.")));
 });
 
 fs.rmSync(home, { recursive: true, force: true });
