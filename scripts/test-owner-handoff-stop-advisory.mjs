@@ -130,6 +130,50 @@ test("(e) 정당한 Owner Gate 질문(main 승격)은 block 을 내지 않는다
   silent(run(turn("dev를 main으로 승격하는 PR을 진행할까요?")));
 });
 
+// RPL-555 (정적 문장 패턴 — Runtime 강제 증명 아님): 보고형 조기 종료 감지.
+// 마지막 문단이 "차단/거부/권한/대기/상한" + "종료/중단/멈춤" 이고 정당 사유(한도·소진·사용량·안전상·Owner 요청 등)가 없으면 재점검 block 을 낸다.
+const reportBlocked = (out) => {
+  const parsed = JSON.parse(out);
+  assert.equal(parsed.decision, "block", `expected block for early-stop report: ${out}`);
+  assert.ok(parsed.reason?.includes("개별 차단은 해당 Lane만 BLOCKED"), out);
+  assert.ok(parsed.reason?.includes("5종 사유와 기록 필드"), out);
+  assert.ok(parsed.systemMessage?.includes("[HARNESS:owner-handoff]"), out);
+};
+const reportTurn = (text) => turn(`작업 요약을 마칩니다.\n\n${text}`);
+test("정적 문장 패턴 — Runtime 강제 증명 아님: (1) Writer push 권한 차단 종료 보고는 block", () => {
+  reportBlocked(run(reportTurn("Writer push 권한이 차단되어 종료합니다")));
+});
+test("정적 문장 패턴 — Runtime 강제 증명 아님: (2) 쓰기 전면 차단 종료 보고는 block", () => {
+  reportBlocked(run(reportTurn("쓰기가 모두 막혀 종료합니다")));
+});
+test("정적 문장 패턴 — Runtime 강제 증명 아님: (3) Owner 병합 대기로 멈춤 보고는 block", () => {
+  reportBlocked(run(reportTurn("#550 병합 대기라 멈춥니다")));
+});
+test("정적 문장 패턴 — Runtime 강제 증명 아님: (4) PR 상한 도달 종료 보고는 block", () => {
+  reportBlocked(run(reportTurn("열린 PR이 3개라 상한에 걸려 종료합니다")));
+});
+test("정적 문장 패턴 — Runtime 강제 증명 아님: (5) READY 소진 종료(정당 사유)는 경고 없음", () => {
+  silent(run(reportTurn("승인된 READY가 소진되어 종료합니다. 완료 5건, Resume 지점 RPL-560")));
+});
+test("정적 문장 패턴 — Runtime 강제 증명 아님: (6) 보호 경로 안전상 전체 중단은 경고 없음", () => {
+  silent(run(reportTurn("보호 경로 변경이 감지되어 안전상 전체 중단합니다")));
+});
+test("정적 문장 패턴 — Runtime 강제 증명 아님: (7) 시간 한도 종료(정당 사유)는 경고 없음", () => {
+  silent(run(reportTurn("60분 한도에 도달해 Checkpoint를 기록하고 종료합니다")));
+});
+test("정적 문장 패턴 — Runtime 강제 증명 아님: (8) 사용량 한도 종료(정당 사유)는 경고 없음", () => {
+  silent(run(reportTurn("사용량 한도에 도달해 종료합니다")));
+});
+test("정적 문장 패턴 — Runtime 강제 증명 아님: (9) Owner 명시 중단 종료는 경고 없음", () => {
+  silent(run(reportTurn("Owner가 명시 중단을 지시해 마무리합니다")));
+});
+test("정적 문장 패턴 — Runtime 강제 증명 아님: stop_hook_active=true 보고형은 block 없이 systemMessage 만", () => {
+  const out = run({ ...reportTurn("Writer push 권한이 차단되어 종료합니다"), stop_hook_active: true });
+  const parsed = JSON.parse(out);
+  assert.equal(parsed.decision, undefined, out);
+  assert.ok(parsed.systemMessage?.includes("[HARNESS:owner-handoff]"), out);
+});
+
 fs.rmSync(home, { recursive: true, force: true });
 console.log(failed === 0 ? `\nALL PASS: ${passed} passed` : `\nFAILED: ${failed} failed, ${passed} passed`);
 process.exitCode = failed === 0 ? 0 : 1;

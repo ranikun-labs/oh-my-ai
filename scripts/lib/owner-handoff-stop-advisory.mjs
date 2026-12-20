@@ -29,6 +29,11 @@ const BLOCK_KEYWORDS = /거부|차단|막힘|permission|denied|blocked/i;
 const CHOICE_KEYWORDS = /어떤|어느|무엇|어떻게|which|what/i;
 // 실행 제안형 종결 표현. 마지막 문장이 이 중 하나로 끝나거나 물음표로 끝나야 질문으로 본다.
 const QUESTION_ENDING = /(할까요|할지요|될까요|되나요|하시겠습니까|원하시나요|괜찮을까요|진행할까요)\s*[?？.]?\s*$/;
+// RPL-555 보고형 조기 종료(정적 문장 패턴 — Runtime 강제 증명 아님): 마지막 문단에 차단 단어와 종료 단어가 함께 있으면 보고형 조기 종료로 본다.
+const REPORT_BLOCK_WORDS = /차단|거부|권한|대기|상한|막혀|막힘/;
+const REPORT_STOP_WORDS = /종료|중단|멈춥|멈춤|마무리|마칩/;
+// 정당한 종료 사유 단어(5종 중 하나를 가리킨다). 하나라도 있으면 보고형으로 보지 않는다.
+const LEGIT_STOP_WORDS = /한도|소진|사용량|안전상|Owner 요청|Owner가 중단|명시 중단|시간 초과/;
 
 function lastParagraph(text) {
   const paragraphs = String(text).split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
@@ -59,6 +64,17 @@ export function askFromSentence(sentence) {
 // 모델에게 재점검을 요구하는 block 사유(RPL-555 #536). Stop decision:"block"의 reason은 Claude에게 계속할 이유로 전달된다.
 export const OWNER_HANDOFF_BLOCK_REASON = "실행 가능한 실무를 Owner 질문으로 넘긴 것으로 보입니다. 승인된 READY 업무가 남았는지 한 번 재점검하세요. 남았으면 질문 대신 다음 READY를 계속 실행하고, 필수 Owner Gate만 묶어 보고하세요. 남은 READY가 없으면 그 근거를 한 줄로 적고 마치세요.";
 
+export const OWNER_HANDOFF_REPORT_WARNING = "[HARNESS:owner-handoff] 개별 Lane 차단을 전체 종료 사유로 보고했을 수 있습니다. §6.2.2와 5종 종료 사유를 확인하고 읽기 전용 업무와 독립 READY를 계속하세요.";
+
+export const OWNER_HANDOFF_REPORT_BLOCK_REASON = "보고형 조기 종료로 보입니다. 개별 차단은 해당 Lane만 BLOCKED로 두고, 읽기 전용 업무와 다른 Track을 재탐색하세요. 전체 종료하려면 5종 사유와 기록 필드를 적고 마치세요. 5종은 시간 한도, 승인 READY 소진, 사용량·Runtime 한도, 필수 안전상 전체 중단, Owner 명시 중단입니다. 기록 필드는 종료 사유, 남은 READY·BLOCKED·OWNER_GATE 개수, 사용 시간과 한도입니다.";
+
+// 마지막 문단이 보고형 조기 종료(차단 + 종료, 정당 사유 없음)인지 본다. 정적 문장 패턴이며 Runtime 강제 증명이 아니다.
+export function isEarlyStopReport(text) {
+  const para = lastParagraph(text);
+  if (!para) return false;
+  return REPORT_BLOCK_WORDS.test(para) && REPORT_STOP_WORDS.test(para) && !LEGIT_STOP_WORDS.test(para);
+}
+
 // 반환: null 또는 { systemMessage, decision?: "block", reason? }.
 // stop_hook_active === true 면 이미 훅으로 계속 중이므로 block 을 내지 않고 systemMessage 만 낸다(턴당 최대 1회, 루프 없음).
 export function evaluateOwnerHandoffAdvisory(input, env = process.env) {
@@ -72,11 +88,16 @@ export function evaluateOwnerHandoffAdvisory(input, env = process.env) {
     }
     if (!text) return null;
     const sentence = questionSentenceOf(text);
-    if (!sentence) return null;
-    const decision = classifyOwnerAsk(askFromSentence(sentence)).decision;
-    if (decision !== "execute") return null;
-    if (event.stop_hook_active === true) return { systemMessage: OWNER_HANDOFF_WARNING };
-    return { systemMessage: OWNER_HANDOFF_WARNING, decision: "block", reason: OWNER_HANDOFF_BLOCK_REASON };
+    if (sentence && classifyOwnerAsk(askFromSentence(sentence)).decision === "execute") {
+      if (event.stop_hook_active === true) return { systemMessage: OWNER_HANDOFF_WARNING };
+      return { systemMessage: OWNER_HANDOFF_WARNING, decision: "block", reason: OWNER_HANDOFF_BLOCK_REASON };
+    }
+    // 보고형 조기 종료(RPL-555): 질문이 아니어도 "차단 + 종료"만 있고 정당 사유가 없으면 같은 턴 1회 재점검을 요구한다.
+    if (isEarlyStopReport(text)) {
+      if (event.stop_hook_active === true) return { systemMessage: OWNER_HANDOFF_REPORT_WARNING };
+      return { systemMessage: OWNER_HANDOFF_REPORT_WARNING, decision: "block", reason: OWNER_HANDOFF_REPORT_BLOCK_REASON };
+    }
+    return null;
   } catch {
     return null;
   }
