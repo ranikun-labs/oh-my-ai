@@ -367,14 +367,17 @@ for `possibly_applied`, `not_verifiable`, or a Create 0 stop.
 
 1. Report the verified Issue Key and URL first.
 2. Decide execution authority from existing approval only. This step creates no
-   new approval. Connect to `dev-main-flow` only when all three connection
+   new approval. Connect to `dev-main-flow` only when all four connection
    conditions hold (the same wording is in `instructions/execution-policy.md`
    "Jira 티켓 생성 계약" and `docs/harness/communication-spec.md` 6.2.1):
    - parent: the approved Preview's parent key equals the Primary Jira of the
      currently delegated Objective;
    - Owner 원문: the Owner's original approval text for that Objective includes
      this kind of child work;
-   - Repo: the ticket's Repo equals the Repo of that Objective.
+   - Repo: the ticket's Repo equals the Repo of that Objective;
+   - Writer: the Writer that will do the work equals the Writer of that Objective.
+   연결할 때 보고에 Owner 원문 인용 1줄과 출처(Jira 코멘트 ID 또는 대화 위치)를 남긴다.
+   인용할 수 없으면 확인 못 함으로 보고하고 1회 묻는다.
    A fixed Gate still stops the flow (protected paths, product security/permission/
    auth, PROD, secrets, main promotion, required checks or protection weakening).
 3. If all conditions hold, hand off to `dev-main-flow` with the verified Key as the

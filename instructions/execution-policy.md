@@ -117,7 +117,7 @@ AI는 레벨을 바꾸지 않는다. 레벨 변경은 Owner만 한다. AI가 파
 1. 기존 티켓 검색과 재사용은 묻지 않는다. 같은 범위의 티켓이 있으면 그 번호를 쓴다(Owner 승인 2026-12-20).
 2. 신규 생성은 `jira-ticket`의 Preview와 현재 `preview_id` 승인이 있어야 한다. `careful`·`report`·`delegate` 모두 같다. `delegate`는 신규 생성의 확인을 없애지 않는다.
 3. 생성 승인은 구현 승인이 아니다. 생성 후 반환 Key를 read-back으로 확인하고, 실행 권한은 따로 판정한다.
-4. 실행 권한 판정(연결 조건, 셋 모두 충족): (a) 승인된 Preview의 parent 키가 현재 위임된 Objective의 Primary Jira와 같다, (b) 그 Objective에 대한 Owner 원문(승인 기록)이 이 하위 작업 종류를 포함한다, (c) Repo가 같다. 셋이 모두 확인되면 착수 질문 없이 `dev-main-flow`로 잇는다. 하나라도 확인하지 못하면 연결하지 않고 티켓 번호와 함께 착수 여부를 1회 묻는다. 이 조건은 `docs/harness/communication-spec.md` 6.2.1 좁은 예외와 같다.
+4. 실행 권한 판정(연결 조건, 네 가지 모두 충족): (a) 승인된 Preview의 parent 키가 현재 위임된 Objective의 Primary Jira와 같다, (b) 그 Objective에 대한 Owner 원문(승인 기록)이 이 하위 작업 종류를 포함한다. 연결할 때 보고에 Owner 원문 인용 1줄과 출처(Jira 코멘트 ID 또는 대화 위치)를 남기고, 인용할 수 없으면 확인 못 함으로 보고하고 1회 묻는다. (c) Repo가 같다. (d) 작업할 Writer가 위임된 Objective의 Writer와 같다. 넷이 모두 확인되면 착수 질문 없이 `dev-main-flow`로 잇는다. 하나라도 확인하지 못하면 연결하지 않고 티켓 번호와 함께 착수 여부를 1회 묻는다. 이 조건은 `docs/harness/communication-spec.md` 6.2.1 좁은 예외와 같다.
 5. 이 연결은 권한을 늘리지 않는다. 고정 목록(보호 경로·보안·권한·인증·PROD 등)과 Owner Gate는 그대로 적용된다.
 6. Codex에서는 `dev-main-flow` 암묵 호출이 금지이므로(`allow_implicit_invocation: false`), 이어서 실행할 명시 호출을 1회 제안하고 기다린다.
 

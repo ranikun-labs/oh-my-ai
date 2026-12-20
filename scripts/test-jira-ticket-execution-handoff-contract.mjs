@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // RPL-225: Jira 티켓 생성 → dev-main-flow 연결 계약의 문구 일치 테스트.
-// 문구 계약 테스트이며 Runtime 실행 증명이 아니다. 실제 연결이 동작하는지는 증명하지 않는다.
-// 확인하는 것: 여러 정본 문서가 같은 연결 조건(preview_id 승인, parent=Primary Jira, Owner 원문, Repo 동일,
-// 생성 승인 ≠ 구현 승인)을 같은 말로 쓰고 서로 참조하는지, 옛 문장("delegate면 후속 티켓은 묻지 않고 생성")이 없는지.
+// 문구 계약 테스트이며 Runtime 실행 증명이 아니다. 실제 연결이 동작하는지는 증명하지 않는다(실행 경로는 test-jira-ticket-handoff-path.mjs).
+// 확인하는 것: 다섯 곳(communication-spec 6.2.1, communication-spec 1.3, execution-policy 계약, jira-ticket F.1, dev-main-flow 진입)이
+// 같은 네 조건(parent=Primary Jira, Owner 원문 포함, Repo 동일, Writer 동일)을 각각 쓰고, Owner 원문 근거 인용 규칙을 쓰는지,
+// 옛 문장("delegate면 후속 티켓은 묻지 않고 생성")이 없는지.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -10,15 +11,39 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
+// Returns the text from the first marker up to (not including) the end marker. Missing markers fail the test.
+function section(doc, startMarker, endMarker) {
+  const start = doc.indexOf(startMarker);
+  assert.ok(start >= 0, `start marker missing: ${startMarker}`);
+  const end = endMarker ? doc.indexOf(endMarker, start + startMarker.length) : doc.length;
+  assert.ok(end > start, `end marker missing: ${endMarker}`);
+  return doc.slice(start, end);
+}
 
 const harness = read("instructions/harness.md");
 const policy = read("instructions/execution-policy.md");
 const spec = read("docs/harness/communication-spec.md");
 const ticketSkill = read("skills/jira-ticket/SKILL.md");
 const devFlow = read("skills/dev-main-flow/SKILL.md");
-
 const OLD = "후속 티켓은 묻지 않고 생성";
 const generated = ["CLAUDE.md", "AGENTS.md", "claude/CLAUDE.md"].map(read);
+
+// The five places and the slice of each that states the connection conditions.
+const places = {
+  "communication-spec 6.2.1": section(spec, "좁은 예외(RPL-225)", "\n- **범위 확장 금지.**"),
+  "communication-spec 1.3": section(spec, "생성 권한이 있으면:", "\n- **생성 권한이 없거나"),
+  "execution-policy 계약": section(policy, "## Jira 티켓 생성 계약 (RPL-225)", "## 진행 방식 (Run mode)"),
+  "jira-ticket F.1": section(ticketSkill, "## F.1 Execution handoff", "## G. Ambiguous"),
+  "dev-main-flow 진입": section(devFlow, "A ticket created through `jira-ticket`", "Otherwise ask once."),
+};
+
+// Four connection conditions, each as a pattern that must match inside every place.
+const CONDITIONS = {
+  "parent=Primary Jira": /parent[^\n]{0,40}Primary Jira/,
+  "Owner 원문 포함": /Owner(?: 원문|'s original approval)[^\n]{0,120}(포함|includes)/,
+  "Repo 동일": /Repo[^\n]{0,12}(같다|동일|equals|matches)/,
+  "Writer 동일": /Writer[^\n]{0,60}(같다|same as|equals)/,
+};
 
 let failures = 0;
 function check(name, fn) {
@@ -33,7 +58,7 @@ function check(name, fn) {
 
 check("old delegate sentence is gone from source and generated instructions", () => {
   for (const doc of [harness, policy, spec, ticketSkill, devFlow, ...generated]) {
-    assert.ok(!doc.includes(OLD), `old sentence still present`);
+    assert.ok(!doc.includes(OLD), "old sentence still present");
   }
 });
 
@@ -44,40 +69,31 @@ check("harness.md ticket rule: reuse without asking, new ticket needs preview_id
   assert.match(line, /preview_id/);
 });
 
-check("execution-policy has the contract section with the three connection conditions", () => {
-  assert.match(policy, /## Jira 티켓 생성 계약 \(RPL-225\)/);
-  for (const phrase of ["parent 키", "Primary Jira", "Owner 원문", "Repo가 같다", "구현 승인", "6.2.1"]) {
-    assert.ok(policy.includes(phrase), `execution-policy missing: ${phrase}`);
+for (const [place, text] of Object.entries(places)) {
+  check(`${place}: all four connection conditions are stated`, () => {
+    for (const [name, pattern] of Object.entries(CONDITIONS)) {
+      assert.match(text, pattern, `${place} is missing condition: ${name}`);
+    }
+  });
+}
+
+check("Owner 원문 citation rule is in jira-ticket F.1 and execution-policy 4(b)", () => {
+  for (const [place, text] of [["jira-ticket F.1", places["jira-ticket F.1"]], ["execution-policy 계약", places["execution-policy 계약"]]]) {
+    assert.match(text, /Owner 원문 인용[^\n]{0,80}/, `${place}: Owner 원문 quote rule missing`);
+    assert.match(text, /(Jira 코멘트 ID|대화 위치)/, `${place}: citation source missing`);
+    assert.match(text, /확인 못 함/, `${place}: unverifiable fallback missing`);
   }
 });
 
-check("communication-spec 6.2.1 has the narrow exception and cross-reference to jira-ticket F.1", () => {
-  assert.match(spec, /좁은 예외\(RPL-225\)/);
-  assert.match(spec, /parent 키가 그 Objective의 Primary Jira와 같고/);
-  assert.match(spec, /Owner 원문이 이 하위 작업 종류를 포함하며/);
-  assert.match(spec, /Repo가 같다/);
-  assert.match(spec, /Writer가 바뀌면 예외가 아니다/);
-  assert.match(spec, /skills\/jira-ticket` F\.1/);
+check("execution-policy 계약 and communication-spec 6.2.1 cross-reference each other", () => {
+  assert.match(places["execution-policy 계약"], /6\.2\.1/);
+  assert.match(places["communication-spec 6.2.1"], /skills\/jira-ticket` F\.1/);
 });
 
-check("communication-spec 1.3 points to the same three conditions", () => {
-  assert.match(spec, /preview_id/);
-  assert.match(spec, /parent 키 = Primary Jira, Owner 원문 포함, Repo 동일/);
-});
-
-check("jira-ticket F.1 uses the three conditions and drops the unverifiable scope test", () => {
-  assert.match(ticketSkill, /## F\.1 Execution handoff/);
-  for (const phrase of ["parent:", "Primary Jira", "Owner 원문", "Repo:", "Creation approval is not implementation"]) {
-    assert.ok(ticketSkill.includes(phrase), `jira-ticket missing: ${phrase}`);
-  }
+check("jira-ticket F.1 drops the unverifiable scope tests and keeps the approval boundary", () => {
   assert.ok(!ticketSkill.includes("the scope names this RPL key"), "unverifiable scope test still present");
   assert.ok(!ticketSkill.includes("explicitly covers the new ticket"), "unverifiable coverage test still present");
-});
-
-check("dev-main-flow entry condition uses the same three conditions and references jira-ticket", () => {
-  for (const phrase of ["parent key", "Primary Jira", "Owner's original approval", "Repo matches", "jira-ticket"]) {
-    assert.ok(devFlow.includes(phrase), `dev-main-flow missing: ${phrase}`);
-  }
+  assert.ok(ticketSkill.includes("Creation approval is not implementation"), "approval boundary sentence missing");
 });
 
 check("PR/Jira write row mentions Preview approval for new Jira creation", () => {
