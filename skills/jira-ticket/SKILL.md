@@ -190,7 +190,8 @@ The `preview_id` is SHA-256 over canonical Contract, Create Metadata (including
 Technical Labels), duplicate
 search/reuse result, Branch/PR/HEAD, runtime, and capability evidence. A
 Contract, Metadata, or search-result change invalidates earlier approval.
-Do not infer approval from general positivity, a previous session, Contract
+Approval level (`delegate` included, `instructions/execution-policy.md`) never replaces this
+object. Do not infer approval from general positivity, a previous session, Contract
 edits, `검토해줘`, or `계속해`. Rejected, missing, or stale approval leaves
 `Create Attempted: false` and `Mutation: 0`.
 
@@ -359,6 +360,28 @@ it is a Create result rather than a search hit. The Key must match
 Adapter. Also report the normalized Tool Call Count. A partial Key or URL is
 preserved as Evidence but remains `possibly_applied / not_verifiable`.
 
+## F.1 Execution handoff after verified Create (RPL-225)
+
+Runs only after section F accepts the returned Issue Key and URL. Never run it
+for `possibly_applied`, `not_verifiable`, or a Create 0 stop.
+
+1. Report the verified Issue Key and URL first.
+2. Decide execution authority from existing approval only. This step creates no
+   new approval:
+   - the work is inside an Owner-approved Objective or delegated scope (the
+     scope names this RPL key, or the Objective explicitly covers the new ticket);
+   - no fixed Gate applies (protected paths, product security/permission/auth,
+     PROD, secrets, main promotion, required checks or protection weakening).
+3. If both hold, hand off to `dev-main-flow` with the verified Key as the work
+   item and ask no separate start question. Claude continues with
+   `/dev-main-flow`. Codex has `allow_implicit_invocation: false`, so propose one
+   explicit dev-main-flow invocation and wait.
+4. If either fails, stop after reporting the ticket and ask one separate
+   implementation-approval question for that Key.
+5. The handoff does not widen authority. Creation approval is not implementation
+   approval. The ticket approves no integration step, no Jira status transition,
+   and no protected-path change. Approval level limits and the Owner Gate still apply.
+
 ## G. Ambiguous result and idempotency
 
 Timeout, connection reset, missing response, a success message without Key,
@@ -380,6 +403,8 @@ Create or automatic rollback.
 
 Report only observed evidence: Capability Gate, Search Attempted/Search Result,
 Duplicate Status, Approval Status, Create Attempted/Create Call Count, Mutation
-Status, Actual Issue Key/URL, Verification Status, and Allowed Next Step. Do
+Status, Actual Issue Key/URL, Verification Status, Execution Handoff (dev-main-flow
+connected, waiting for implementation approval, or not connected, with reason), and
+Allowed Next Step. Do
 not claim a Jira mutation, Issue Key, URL, comment, transition, branch, code,
 commit, push, PR, or merge without returned evidence.

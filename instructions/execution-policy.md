@@ -74,13 +74,13 @@ shared 기본값은 `patch-with-approval`이다. (`HARNESS_PRESET`을 쓰면 묶
 | PR 생성·병합·Jira 쓰기 | 매번 Owner 확인 | 고정 목록만 확인. 나머지는 독립 Reviewer의 MERGE_READY와 같은 HEAD의 필수 체크 통과 후 병합하고 보고 | report와 같음 (병합 확인 범위는 같다) |
 | 보고 시점 | 단계마다 | batch 끝 | batch 끝 |
 | 결정 질문 | 하나씩 | 묶어서 | 되돌릴 수 있는 설계 선택은 AI 추천안으로 정하고 보고 |
-| Jira 후속 티켓 | 확인 후 생성 | 제안 후 생성 | 묻지 않고 생성 |
+| Jira 후속 티켓 | 확인 후 생성 | 제안 후 생성 | 기존 티켓 재사용은 묻지 않음. 신규 생성은 Preview 승인(preview_id) 후 생성 |
 | 다음 작업 | 매번 확인 | 확인 | 같은 승인 Objective 안의 READY 작업은 자동으로 이어감 |
-| MINOR 후속 티켓 | 건별 질문 | 묶어서 1회 질문 | 자동 생성 후 보고 |
+| MINOR 후속 티켓 | 건별 질문 | 묶어서 1회 질문 | 재사용은 묻지 않음. 신규 생성은 Preview 승인 후 생성하고 보고 |
 | 진행 보고 빈도 | 단계마다 | 묶음 끝에 1회 | 묶음 끝에 1회 |
 | Writer·검수 모델 | 활성 모델 정책(개인 정책 파일)을 따름 | 활성 모델 정책을 따름 | 활성 모델 정책을 따름 |
 
-`report`는 `instructions/harness.md`의 "보고만 하는 병합"(RPL-316) 규칙과 같고, `delegate`도 병합 확인 범위는 같다. `delegate`가 더 넓히는 것은 Jira 후속 티켓 생성, 같은 Objective 안의 다음 READY 작업 자동 진행, 되돌릴 수 있는 설계 선택뿐이다.
+`report`는 `instructions/harness.md`의 "보고만 하는 병합"(RPL-316) 규칙과 같고, `delegate`도 병합 확인 범위는 같다. `delegate`가 더 넓히는 것은 기존 티켓 재사용, 같은 Objective 안의 다음 READY 작업 자동 진행, 되돌릴 수 있는 설계 선택뿐이다. 신규 티켓 생성은 `delegate`에서도 Preview 승인이 필요하다(아래 Jira 티켓 생성 계약).
 
 위 세 행(RPL-326)은 반복 질문을 기본값으로 정한 것이다. 진행 보고 빈도에서도 즉시 보고 경계(`docs/harness/batch-report-composition.md`)는 모든 레벨에서 유지한다. 모델은 개인 정책 파일 내용을 이 문서에 옮기지 않고 정책을 따른다는 사실만 둔다. 이 기본값 중 어느 것도 아래 고정 목록을 건너뛰게 하지 못하고, 새 세션 생성은 모든 레벨에서 Owner만 한다.
 
@@ -109,6 +109,17 @@ shared 기본값은 `patch-with-approval`이다. (`HARNESS_PRESET`을 쓰면 묶
 AI는 레벨을 바꾸지 않는다. 레벨 변경은 Owner만 한다. AI가 파일 편집이나 셸 명령으로 `HARNESS_APPROVAL_LEVEL`에 값을 대입하려 하면 Claude PreToolUse 훅(`scripts/lib/approval-level-guard.mjs`)이 거부한다. 키를 읽거나 검색하는 것은 허용한다.
 
 이 훅은 실수 방지용 advisory이며 보안 경계가 아니다. base64 디코드·`eval`·스크립트 안에서 키 이름을 조립하는 간접 쓰기, 다른 도구나 MCP를 통한 쓰기는 막지 못한다.
+
+## Jira 티켓 생성 계약 (RPL-225)
+
+승인 레벨과 무관하게 적용한다. 정본 절차는 `skills/jira-ticket/SKILL.md`다. 이 절은 세 문서가 같은 말을 하도록 정한 요약이다.
+
+1. 기존 티켓 검색과 재사용은 묻지 않는다. 같은 범위의 티켓이 있으면 그 번호를 쓴다(Owner 승인 2026-12-20).
+2. 신규 생성은 `jira-ticket`의 Preview와 현재 `preview_id` 승인이 있어야 한다. `careful`·`report`·`delegate` 모두 같다. `delegate`는 신규 생성의 확인을 없애지 않는다.
+3. 생성 승인은 구현 승인이 아니다. 생성 후 반환 Key를 read-back으로 확인하고, 실행 권한은 따로 판정한다.
+4. 실행 권한 판정: 이미 Owner가 승인한 Objective 또는 위임 범위 안의 티켓이면 착수 질문 없이 `dev-main-flow`로 잇는다. 범위 밖이면 티켓 번호와 함께 구현 승인을 따로 묻는다.
+5. 이 연결은 권한을 늘리지 않는다. 고정 목록(보호 경로·보안·권한·인증·PROD 등)과 Owner Gate는 그대로 적용된다.
+6. Codex에서는 `dev-main-flow` 암묵 호출이 금지이므로(`allow_implicit_invocation: false`), 이어서 실행할 명시 호출을 1회 제안하고 기다린다.
 
 ## 진행 방식 (Run mode)
 

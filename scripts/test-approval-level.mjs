@@ -260,7 +260,9 @@ ok("AP-002 RPL-326 common rules in harness.md", () => {
 
 ok("AP-003 RPL-326 level rows exist and fixed floor is unchanged", () => {
   const doc = fs.readFileSync(path.join(root, "instructions", "execution-policy.md"), "utf8");
-  assert.match(doc, /\| MINOR 후속 티켓 \| 건별 질문 \| 묶어서 1회 질문 \| 자동 생성 후 보고 \|/);
+  // RPL-225: delegate reuses existing tickets without asking, but a new ticket still needs Preview approval.
+  assert.match(doc, /\| MINOR 후속 티켓 \| 건별 질문 \| 묶어서 1회 질문 \| 재사용은 묻지 않음\. 신규 생성은 Preview 승인 후 생성하고 보고 \|/);
+  assert.match(doc, /## Jira 티켓 생성 계약 \(RPL-225\)/);
   assert.match(doc, /\| 진행 보고 빈도 \| 단계마다 \| 묶음 끝에 1회 \| 묶음 끝에 1회 \|/);
   assert.match(doc, /\| Writer·검수 모델 \|[^\n]*활성 모델 정책/);
   assert.match(doc, /즉시 보고 경계/);
