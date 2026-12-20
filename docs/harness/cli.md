@@ -18,8 +18,12 @@ ohmyai status                             # 설치 결과 확인 (또는 node sc
 - **PATH 확인**: 링크는 `~/.local/bin`(`LOCAL_BIN`으로 변경 가능)에 만들어진다.
   `echo $PATH` 에 이 디렉터리가 없으면 셸 설정(`~/.bashrc`, `~/.zshrc` 등)에 추가하고 새 셸을 연다.
   `ohmyai status` 의 `PATH` 줄이 이 상태를 보여 준다.
-- **플랫폼**: `install`, `doctor`, `update --apply`, `status` 의 drift 확인은 bash가 필요하다.
-  Windows Native에서는 `UNSUPPORTED`로 종료한다(조용히 실패하지 않는다). **Windows에서는 WSL 안에서 위 절차를 실행한다.**
+- **플랫폼**: `install`, `doctor`, `update --apply` 는 bash가 필요하다.
+  - Windows Native에서는 `UNSUPPORTED`를 출력하고 종료 코드 1로 끝난다(조용히 실패하지 않는다).
+- `status` 는 Windows Native에서도 동작한다.
+  - 생성물 drift 확인만 건너뛰고 `instructions WARN (unsupported)`로 표시하며 종료 코드는 0이다.
+  - drift까지 보려면 WSL을 쓴다.
+- **Windows에서는 WSL 안에서 위 절차를 실행한다.**
 - `ohmyai doctor` 는 진입점 링크(`ohmyai`, `oh-my-ai`)가 둘 다 없으면 이 부트스트랩 안내를 함께 출력한다.
 
 ## 설치 링크
@@ -192,9 +196,11 @@ Library 는 기본으로 링크하지 않고 `--with <id>` 로만 추가한다. 
 ## 플랫폼
 
 - 순수 Node로 구현된 명령: `version`, `status`(drift 제외), `skills`, `config`, `help`.
-- `doctor`, `install`, `update --apply`, `status` 의 drift 확인은 bash·sh 가 필요하다.
-- Windows Native에서는 해당 명령이 `UNSUPPORTED` 를 출력하고 종료 코드 1로 끝난다. 조용히 실패하지 않는다.
-  Windows에서는 WSL을 쓴다.
+- `doctor`, `install`, `update --apply` 는 bash·sh 가 필요하다.
+- Windows Native에서 `doctor`, `install`, `update --apply` 는 `UNSUPPORTED` 를 출력하고 종료 코드 1로 끝난다. 조용히 실패하지 않는다.
+- `status` 는 Windows Native에서도 종료 코드 0으로 끝난다(`--json` 포함).
+- `status` 의 drift 확인은 bash·sh 가 필요하다. Windows Native에서는 `instructions WARN (unsupported)` 로 표시한다.
+- drift까지 확인하려면 WSL을 쓴다.
 
 ## 테스트
 
