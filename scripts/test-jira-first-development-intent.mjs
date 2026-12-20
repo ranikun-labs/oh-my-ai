@@ -380,6 +380,9 @@ const ticketHandoffCases = [
   ["티켓 만들어서 작업 시작 안 해도 돼", false],
   ["Jira 티켓 만들어서 작업 시작 금지", false],
   ["로그인 기능 구현까지 하지 마", false],
+  // RPL-225 review m-4: "안" must not match inside 안전·안정화 (word boundary).
+  ["로그인 기능 구현까지 안전하게 해줘", true],
+  ["결제 버그 바로 구현 안정화까지 해줘", true],
 ];
 cases.push(...ticketHandoffCases);
 

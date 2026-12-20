@@ -78,7 +78,7 @@ Owner가 정해야 하는 일은 문단 속에 묻지 않고 질문 박스로 �
 
 - **생성 권한이 있으면:** `jira-ticket`으로 Preview(제목·유형·상위 티켓·완료 기준·중복 검색 결과)를 만들고, 질문 박스(1.2)로 그 Preview의 `preview_id` 승인을 받는다. 승인 전에는 만들지 않는다.
   - 기존 티켓 재사용은 묻지 않는다. 신규 생성은 승인 레벨(`delegate` 포함)과 무관하게 Preview 승인이 필요하다.
-  - 생성 승인은 구현 승인이 아니다. 생성 후 `dev-main-flow` 연결은 6.2.1 좁은 예외의 네 조건(parent 키 = Primary Jira, Owner 원문 포함, Repo 동일, Writer가 같다)을 모두 만족할 때만 착수 질문 없이 잇고, 아니면 착수 여부를 1회 묻는다(`instructions/execution-policy.md` Jira 티켓 생성 계약).
+  - 생성 승인은 구현 승인이 아니다. 생성 후 `dev-main-flow` 연결은 6.2.1 좁은 예외의 네 조건(parent 키 = Primary Jira, Owner 원문 포함, Repo 동일, Writer가 같다)을 모두 만족할 때만 착수 질문 없이 잇는다. 작업 대상은 위임된 parent Primary 그대로다(Foundation harness-foundation-docs docs/governance/ai-session-governance.md §3, §4.1). Owner 원문 인용 1줄과 출처(Jira 코멘트 ID 또는 대화 위치)를 보고에 남기고, 인용할 수 없거나 조건을 확인하지 못하면 확인 못 함으로 보고하고 1회 묻는다. 예외 대상은 jira-ticket Preview 승인으로 생성·read-back 확인된 티켓이다(`instructions/execution-policy.md` Jira 티켓 생성 계약, `skills/jira-ticket` F.1).
 - **생성 권한이 없거나 이번 오더 범위 밖이면:** 아래 "티켓 요청 표"를 보고에 넣어 오더(작업을 맡긴 세션)에 전달한다.
 
 ```markdown
@@ -226,7 +226,7 @@ Order가 하위 세션에 승인을 전달할 때는 아래 일곱 항목을 모
   - 6.2의 전달 불가 목록(금지 목록)에 걸리지 않고, 애매하지 않다.
   - push할 변경 파일이 보호 경로를 건드리지 않는다. 보호 경로는 `scripts/fixtures/git-rules-section.snapshot.md`, `scripts/ci/check-rules-snapshot-approval.mjs`, `.github/workflows/rules-snapshot-owner-approval.yml`, `scripts/test-git-rules-contract.mjs`, `config/review-policy.json`이다. 하나라도 건드리면 위임으로 진행할 수 없고 멈춰 Owner 직접 승인을 요청한다.
 - **반복 작업.** 같은 Objective·같은 범위의 반복 READY 작업은 재승인 없이 진행한다. "같은 범위"는 같은 Jira 키, 같은 Repo, 같은 Writer이고, Owner가 승인한 작업 종류의 집합 안에 있을 때만이다. 위임 대상(조사→구현→테스트→Commit→Push→PR 생성·갱신)의 각 단계마다 재승인은 필요 없다. 최초 승인 범위 밖의 행동만 새 Owner 승인이 필요하다. Jira 키·Repo·Writer 중 하나라도 다르면 같은 범위가 아니며 새 Owner 승인이 필요하다(단 아래 좁은 예외의 하위 티켓은 제외).
-- **좁은 예외(RPL-225).** 승인된 Objective의 하위 티켓이 다음 네 조건을 모두 만족하면 같은 범위로 본다: parent 키가 그 Objective의 Primary Jira와 같고, Owner 원문이 이 하위 작업 종류를 포함하며, Repo가 같다, 작업할 Writer가 위임된 Objective의 Writer와 같다(`skills/jira-ticket` F.1 참조). Writer가 바뀌면 예외가 아니다. 그 밖의 새 Jira 키는 여전히 새 Owner 승인이 필요하다. 병합·배포·고정 목록은 이 예외 대상이 아니다.
+- **좁은 예외(RPL-225).** 승인된 Objective의 하위 티켓은 다음 네 조건을 모두 만족하고 jira-ticket Preview 승인으로 생성·read-back 확인된 티켓일 때만 같은 범위로 본다: parent 키가 그 Objective의 Primary Jira와 같고, Owner 원문이 이 하위 작업 종류를 포함하며, Repo가 같다, 작업할 Writer가 위임된 Objective의 Writer와 같다. 작업 대상은 위임된 parent Primary 그대로다. 새 하위 티켓은 추적·기록용 참조로만 연결하고, Writer의 Jira 쓰기·브랜치·PR 키는 parent Primary 기준이다. 새 하위 티켓을 자기 Primary로 하는 별도 작업은 새 Writer 배정이며 새 Owner 승인 대상이다(예외 아님; Foundation harness-foundation-docs docs/governance/ai-session-governance.md §3, §4.1). 연결할 때는 Owner 원문 인용 1줄과 출처(Jira 코멘트 ID 또는 대화 위치)를 보고에 남기고, 인용할 수 없거나 조건을 확인하지 못하면 확인 못 함으로 보고하고 1회 묻는다(`skills/jira-ticket` F.1 참조). Writer가 바뀌면 예외가 아니다. 그 밖의 새 Jira 키는 여전히 새 Owner 승인이 필요하다. 병합·배포·고정 목록은 이 예외 대상이 아니다.
 - **범위 확장 금지.** 새 Objective, 새 Jira 범위, 위임 대상 밖 행동은 위임에 포함되지 않는다. 새 Owner 승인이 필요하다.
 - **병합은 위임 대상이 아니다.** 병합은 계속 6.2의 "병합은 전달로 만들 수 없다"와 RPL-290 조건으로만 처리한다. 위임은 병합·master·main push를 만들지 않는다.
 - **고비용 모델·높은 추론 강도 전환은 위임에서 제외한다.** 기존대로 Owner 직접 승인이 필요하며, 위임으로도 승인 전달로도 만들 수 없다.

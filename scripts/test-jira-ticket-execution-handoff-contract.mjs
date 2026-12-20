@@ -77,6 +77,25 @@ for (const [place, text] of Object.entries(places)) {
   });
 }
 
+// RPL-225 R4: the work item stays the delegated parent Primary (Foundation ai-session-governance §3, §4.1), in all five places.
+const COMMON = {
+  "작업 대상 = parent Primary 유지": /작업 대상은 위임된 parent Primary 그대로/,
+  "Foundation §3 출처 인용": /ai-session-governance\.md §3/,
+  "Owner 원문 인용 + 출처": /Owner 원문 인용[^\n]{0,120}\(Jira 코멘트 ID 또는 대화 위치\)/,
+  "인용 불가 시 확인 못 함 + 1회 질문": /확인 못 함[^\n]{0,40}1회 묻는다/,
+  "예외 대상 = Preview 승인 + read-back 확인 티켓": /Preview 승인으로 생성·read-back 확인된 티켓/,
+};
+for (const [place, text] of Object.entries(places)) {
+  check(`${place}: common scope, source, citation, and restriction rules are stated`, () => {
+    for (const [name, pattern] of Object.entries(COMMON)) {
+      assert.match(text, pattern, `${place} is missing: ${name}`);
+    }
+  });
+}
+check("jira-ticket F.1 explains the CLI stop hint is before the four-condition decision", () => {
+  assert.match(places["jira-ticket F.1"], /CLI의 stop 안내는 F\.1 판정 전 단계/);
+});
+
 check("Owner 원문 citation rule is in jira-ticket F.1 and execution-policy 4(b)", () => {
   for (const [place, text] of [["jira-ticket F.1", places["jira-ticket F.1"]], ["execution-policy 계약", places["execution-policy 계약"]]]) {
     assert.match(text, /Owner 원문 인용[^\n]{0,80}/, `${place}: Owner 원문 quote rule missing`);

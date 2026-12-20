@@ -362,30 +362,37 @@ preserved as Evidence but remains `possibly_applied / not_verifiable`.
 
 ## F.1 Execution handoff after verified Create (RPL-225)
 
-Runs only after section F accepts the returned Issue Key and URL. Never run it
-for `possibly_applied`, `not_verifiable`, or a Create 0 stop.
+Runs only after section F accepts the returned Issue Key and URL. It applies only to a
+ticket created through a jira-ticket Preview approval (`preview_id`) that read-back confirmed:
+예외 대상은 jira-ticket Preview 승인으로 생성·read-back 확인된 티켓이다.
+Never run it for `possibly_applied`, `not_verifiable`, or a Create 0 stop.
 
 1. Report the verified Issue Key and URL first.
 2. Decide execution authority from existing approval only. This step creates no
    new approval. Connect to `dev-main-flow` only when all four connection
    conditions hold (the same wording is in `instructions/execution-policy.md`
-   "Jira 티켓 생성 계약" and `docs/harness/communication-spec.md` 6.2.1):
+   "Jira 티켓 생성 계약", `docs/harness/communication-spec.md` 6.2.1 and 1.3):
    - parent: the approved Preview's parent key equals the Primary Jira of the
      currently delegated Objective;
    - Owner 원문: the Owner's original approval text for that Objective includes
      this kind of child work;
    - Repo: the ticket's Repo equals the Repo of that Objective;
    - Writer: the Writer that will do the work equals the Writer of that Objective.
-   연결할 때 보고에 Owner 원문 인용 1줄과 출처(Jira 코멘트 ID 또는 대화 위치)를 남긴다.
-   인용할 수 없으면 확인 못 함으로 보고하고 1회 묻는다.
+   When connecting, the report gives one Owner 원문 인용 line with its source (Jira 코멘트 ID 또는 대화 위치). If it cannot be quoted, report 확인 못 함 and ask 1회 묻는다.
    A fixed Gate still stops the flow (protected paths, product security/permission/
    auth, PROD, secrets, main promotion, required checks or protection weakening).
-3. If all conditions hold, hand off to `dev-main-flow` with the verified Key as the
-   work item and ask no separate start question. Claude continues with
-   `/dev-main-flow`. Codex has `allow_implicit_invocation: false`, so propose one
-   explicit dev-main-flow invocation and wait.
+3. If all four hold, hand off to `dev-main-flow` and ask no separate start question.
+   The work item stays the delegated parent Primary: 작업 대상은 위임된 parent Primary 그대로다.
+   The new ticket is a tracking reference only; the Writer's Jira writes, branch,
+   and PR key stay on the parent Primary (Foundation harness-foundation-docs docs/governance/ai-session-governance.md §3, §4.1: one Writer session,
+   one Primary Jira issue). A separate work item whose Primary is the new ticket is
+   a new Writer assignment and needs new Owner approval.
+   Claude continues with `/dev-main-flow`. Codex has `allow_implicit_invocation: false`,
+   so propose one explicit dev-main-flow invocation and wait.
 4. If any condition cannot be confirmed, do not connect. Report the ticket and ask
-   once whether to start, for that Key.
+   1회 묻는다 whether to start, for that Key.
+   The CLI's `allowed_next_step` ("Report the verified Jira Issue and stop") is the
+   CLI의 stop 안내는 F.1 판정 전 단계의 안내이며, 네 조건 판정 후에만 연결한다.
 5. The handoff does not widen authority. Creation approval is not implementation
    approval. The ticket approves no integration step, no Jira status transition,
    and no protected-path change. Approval level limits and the Owner Gate still apply.
