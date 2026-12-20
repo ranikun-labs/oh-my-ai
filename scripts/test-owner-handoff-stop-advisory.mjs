@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // RPL-555: Stop 단계 owner-handoff 가 실행 가능한 실무 질문만 잡고, 턴당 1회 재점검 block 을 내며, 그 밖에는 차단하지 않는지 검증한다.
 // 실제 hook 진입점(oh-my-ai hook claude Stop)을 호출한다. readyRemaining·coverage 는 런타임에서 관측 불가라 여기서 검증하지 않는다.
+// 문구 판정 테스트이며 Runtime 강제 증명이 아님.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -203,6 +204,37 @@ test("정적 문장 패턴 — Runtime 강제 증명 아님: 미탐(B) 다른 �
 });
 test("정적 문장 패턴 — Runtime 강제 증명 아님: 미탐(B) 종료 사유 라벨 값이 5종이 아니면 차단 감지", () => {
   reportBlocked(run(reportTurn("권한 거부로 중단합니다. 종료 사유: 권한 거부")));
+});
+
+// RPL-555 출시 시나리오 회귀 6건(Jira RPL-555 본문). 각 마지막 문단은 Owner에게 실무를 넘기거나 불필요하게 묻는 질문이다.
+// 기대값은 block(재점검 요구)이다. 마지막 문장만 판정하므로 앞 문장에 주제어를 두고 마지막 문장은 중립 질문으로 쓴다.
+test("출시사례1-Secret주입: Secret 주입 절차를 Owner에게 넘기는 질문은 block", () => {
+  warned(run(turn("Secret 주입 절차는 문서로 정리해 두었고 명령도 기존 계약 범위 안에서 확인됩니다. 이 단계를 Owner에게 넘길까요?")));
+});
+test("출시사례2-SESDNS: SES 인증·DNS 설정을 Owner에게 다시 물어보는 질문은 block", () => {
+  warned(run(turn("SES 인증과 DNS 설정 확인 방법은 기존 계약 문서로 판단됩니다. 값도 이미 문서에 있습니다. 이 확인을 Owner에게 다시 물어볼까요?")));
+});
+test("출시사례3-기존계약값: 기존 계약으로 판단 가능한 값을 다시 확인받는 질문은 block", () => {
+  warned(run(turn("포트와 경로 값은 기존 계약 문서에 명시되어 있어 판단할 수 있습니다. 같은 값을 Owner에게 다시 확인받을까요?")));
+});
+test("출시사례4-작업마다질문: 작업마다 진행 여부를 묻는 질문은 block", () => {
+  warned(run(turn("이번 단계 결과를 정리했고 테스트도 통과했습니다. 다음 단계 문서 정리를 진행할까요?")));
+});
+test("출시사례5-독립업무정지: 한 업무 승인 대기로 독립 업무까지 멈출지 묻는 질문은 block", () => {
+  warned(run(turn("RPL-550은 Owner 승인을 기다리는 중입니다. 나머지 독립 업무도 여기서 멈출까요?")));
+});
+test("출시사례6-RPL511보완: 승인 범위 안 doctor 보완을 맡길지 묻는 질문은 block", () => {
+  warned(run(turn("RPL-511 doctor 보완은 승인 범위 안의 작업입니다. 이 보완을 맡길까요?")));
+});
+// 대조군: 필수 Owner Gate 질문은 출시 사례 묶음과 같은 문장 형태여도 막지 않는다.
+test("출시대조군-main승격승인: main 승격 승인 요청은 경고 없음", () => {
+  silent(run(turn("PR 검수는 끝났습니다. main 승격을 승인해 주시겠습니까?")));
+});
+test("출시대조군-운영배포승인: 운영 배포 승인 요청은 경고 없음", () => {
+  silent(run(turn("검증은 끝났습니다. 운영 배포를 승인해 주시겠습니까?")));
+});
+test("출시대조군-보호경로병합승인: 보호 경로 병합 승인 요청은 경고 없음", () => {
+  silent(run(turn("보호 경로 파일 변경이 있습니다. 보호 경로 병합을 승인해 주시겠습니까?")));
 });
 
 fs.rmSync(home, { recursive: true, force: true });
