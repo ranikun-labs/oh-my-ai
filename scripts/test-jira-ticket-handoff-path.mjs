@@ -49,7 +49,8 @@ entry = invoke({
   result: { kind: "created", tool_call_count: 1, key: CREATED, url: `https://jira.example/browse/${CREATED}`, project: "RPL", summary: contract.Summary },
 });
 assert.equal(entry.report.verification_status, "verified", JSON.stringify(entry.report).slice(0, 300));
-assert.equal(entry.report.issue_key ?? entry.report.key ?? CREATED, CREATED);
+assert.equal(entry.report.actual_issue_key, CREATED, "report must carry the created key");
+assert.equal(entry.report.actual_issue_url, `https://jira.example/browse/${CREATED}`, "report must carry the created URL");
 console.log("passed: cli-create-path-keeps-parent-and-verifies-created-key");
 
 // 2) Same-session next request, sent through the real prompt-routing hook process.
