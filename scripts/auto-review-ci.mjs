@@ -16,8 +16,8 @@ import { isValidRepo } from "./lib/auto-review-advisory.mjs";
 
 export const API_URL = "https://api.anthropic.com/v1/messages";
 export const ANTHROPIC_VERSION = "2023-06-01";
-// 모델: config/review-policy.json 에는 모델 이름이 없다(비공개 정책이 정본). 확인 불가이므로 Sonnet 계열로 고정한다.
-export const REQUEST_MODEL = "claude-sonnet-5-5";
+// 모델: 코드에 고정하지 않는다. 모델 선택은 비공개 정책과 Environment 변수 AI_REVIEW_MODEL 몫이다. 미설정·형식 오류면 호출하지 않는다(NOT_RUN).
+export const MODEL_FORMAT = /^claude-[a-z0-9.-]{1,64}$/;
 export const MAX_TOKENS = 1024;
 export const MAX_INPUT_BYTES = 200000;
 const FULL_SHA = /^[0-9a-f]{40}$/;
@@ -40,7 +40,7 @@ function base(extra) {
     verdict: null,
     findings: null,
     findings_count: null,
-    model: { requested: REQUEST_MODEL, observed: null },
+    model: { requested: null, observed: null },
     effort: { requested: null, observed: null },
     usage: { input_tokens: null, output_tokens: null },
     cost: "UNKNOWN",
@@ -80,7 +80,11 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, env = {}, fe
     return out({ status: "BLOCKED", reason: `보호 경로 포함(AUTO 불가, MANUAL): ${prot.slice(0, 3).map((f) => f.path).join(", ")}` });
   }
 
-  const built = buildReviewRequest({ pr: ctx.pr, headSha, files, model: REQUEST_MODEL, maxInputBytes: MAX_INPUT_BYTES, maxTokens: MAX_TOKENS });
+  const model = typeof env.AI_REVIEW_MODEL === "string" ? env.AI_REVIEW_MODEL.trim() : "";
+  if (!MODEL_FORMAT.test(model)) return out({ status: "NOT_RUN", reason: "모델 미설정(AI_REVIEW_MODEL)" });
+  ctx.model = { requested: model, observed: null };
+
+  const built = buildReviewRequest({ pr: ctx.pr, headSha, files, model, maxInputBytes: MAX_INPUT_BYTES, maxTokens: MAX_TOKENS });
   if (built.blocked) return out({ status: "BLOCKED", reason: built.reason });
 
   if (key === "") return out({ status: "NOT_RUN", reason: "키 없음(ANTHROPIC_API_KEY 미설정)" });
@@ -113,7 +117,7 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, env = {}, fe
   const intOrNull = (v) => (Number.isInteger(v) && v >= 0 ? v : null);
   const usage = { input_tokens: intOrNull(payload?.usage?.input_tokens), output_tokens: intOrNull(payload?.usage?.output_tokens) };
   if (parsed.status !== "OK") {
-    return out({ status: "ERROR", reason: `응답 검증 실패: ${parsed.reason}`, api_calls: 1, usage, model: { requested: REQUEST_MODEL, observed: parsed.model } });
+    return out({ status: "ERROR", reason: `응답 검증 실패: ${parsed.reason}`, api_calls: 1, usage, model: { requested: model, observed: parsed.model } });
   }
   const c = parsed.counts;
   return out({
@@ -124,7 +128,7 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, env = {}, fe
     findings: c,
     findings_count: c.blocker + c.major + c.minor,
     // 관측 모델은 응답 model 필드만, 관측 강도는 항상 null(UNKNOWN).
-    model: { requested: REQUEST_MODEL, observed: parsed.model },
+    model: { requested: model, observed: parsed.model },
     effort: { requested: null, observed: parsed.effortObserved },
     usage,
   });
@@ -137,6 +141,8 @@ const show = (v) => (v === null || v === undefined ? "UNKNOWN" : String(v));
 
 export function renderComment(r) {
   return [
+    // 숨은 마커: 워크플로가 같은 HEAD 의 재호출을 막는 데 쓴다.
+    `<!-- auto-review-advisory head=${show(r.head_sha)} -->`,
     ADVISORY_HEADLINE,
     "",
     `- 상태: ${r.status}${r.reason ? ` (${r.reason})` : ""}`,

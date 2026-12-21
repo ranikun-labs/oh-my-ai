@@ -3,12 +3,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { API_URL, REQUEST_MODEL, exitCodeFor, renderComment, runAutoReviewCi } from "./auto-review-ci.mjs";
+import { API_URL, exitCodeFor, renderComment, runAutoReviewCi } from "./auto-review-ci.mjs";
 
 const HEAD = "a".repeat(40);
 const BASE = "b".repeat(40);
 const KEY = "sk-ant-FAKE-KEY-FOR-TEST-ONLY-123456";
 const REPO = "ranikun-labs/oh-my-ai";
+// 형식만 맞는 가짜 값이다(실제 모델 ID 아님). 모델은 Environment 변수 AI_REVIEW_MODEL 로만 들어온다.
+const REQUEST_MODEL = "claude-test-model";
 
 let passed = 0;
 async function t(name, fn) {
@@ -41,18 +43,43 @@ function harness(response, paths = ["src/foo.mjs"]) {
     if (response instanceof Error) throw response;
     return response;
   };
-  const run = (env = { ANTHROPIC_API_KEY: KEY }, p = paths) =>
+  const run = (env = { ANTHROPIC_API_KEY: KEY, AI_REVIEW_MODEL: REQUEST_MODEL }, p = paths) =>
     runAutoReviewCi({ repo: REPO, pr: 541, headSha: HEAD, baseSha: BASE, env, fetchImpl, git: fakeGit(p) });
   return { calls, run };
 }
 
 await t("키가 없으면 호출 0회, NOT_RUN", async () => {
   const h = harness(okResponse(["src/foo.mjs"]));
-  const r = await h.run({});
+  const r = await h.run({ AI_REVIEW_MODEL: REQUEST_MODEL });
   assert.equal(h.calls.length, 0);
   assert.equal(r.status, "NOT_RUN");
   assert.match(r.reason, /키 없음/);
   assert.equal(r.advisory, true);
+});
+
+await t("모델 미설정이면 호출 0회, NOT_RUN", async () => {
+  const h = harness(okResponse(["src/foo.mjs"]));
+  const r = await h.run({ ANTHROPIC_API_KEY: KEY });
+  assert.equal(h.calls.length, 0);
+  assert.equal(r.status, "NOT_RUN");
+  assert.equal(r.reason, "모델 미설정(AI_REVIEW_MODEL)");
+  assert.equal(r.model.requested, null);
+});
+
+await t("모델 형식 오류면 호출 0회, NOT_RUN", async () => {
+  for (const bad of ["gpt-4", "claude-", "claude-UPPER", "claude-x y", `claude-${"a".repeat(65)}`, ""]) {
+    const h = harness(okResponse(["src/foo.mjs"]));
+    const r = await h.run({ ANTHROPIC_API_KEY: KEY, AI_REVIEW_MODEL: bad });
+    assert.equal(h.calls.length, 0, bad);
+    assert.equal(r.status, "NOT_RUN", bad);
+  }
+});
+
+await t("마커가 renderComment 첫 줄에 HEAD 와 함께 들어간다", async () => {
+  const r = await harness(okResponse(["src/foo.mjs"])).run();
+  const lines = renderComment(r).split("\n");
+  assert.equal(lines[0], `<!-- auto-review-advisory head=${HEAD} -->`);
+  assert.equal(lines[1], "ADVISORY — 병합 자격 없음, 독립 검수 영수증 아님");
 });
 
 await t("보호 경로면 호출 0회, BLOCKED", async () => {
@@ -66,7 +93,7 @@ await t("보호 경로면 호출 0회, BLOCKED", async () => {
 
 await t("잘못된 입력(짧은 SHA)은 호출 0회, BLOCKED", async () => {
   const calls = [];
-  const r = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: "abc", baseSha: BASE, env: { ANTHROPIC_API_KEY: KEY }, fetchImpl: async () => calls.push(1), git: fakeGit(["src/foo.mjs"]) });
+  const r = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: "abc", baseSha: BASE, env: { ANTHROPIC_API_KEY: KEY, AI_REVIEW_MODEL: REQUEST_MODEL }, fetchImpl: async () => calls.push(1), git: fakeGit(["src/foo.mjs"]) });
   assert.equal(calls.length, 0);
   assert.equal(r.status, "BLOCKED");
 });
@@ -97,7 +124,7 @@ await t("정상 응답이면 호출 1회, advisory 결과", async () => {
   assert.equal(r.cost, "UNKNOWN");
   assert.equal(r.api_calls, 1);
   const md = renderComment(r);
-  assert.equal(md.split("\n")[0], "ADVISORY — 병합 자격 없음, 독립 검수 영수증 아님");
+  assert.equal(md.split("\n")[1], "ADVISORY — 병합 자격 없음, 독립 검수 영수증 아님");
   assert.match(md, /추론 강도: UNKNOWN/);
 });
 
@@ -167,6 +194,13 @@ await t("워크플로 YAML 정적 단언", async () => {
   assert.match(code, /permissions:\n  contents: read\n  pull-requests: write\n/);
   assert.equal((code.match(/^permissions:/gm) ?? []).length, 1);
   assert.match(code, /timeout-minutes: 10/);
+  // 자격 증명 비보존, 같은 HEAD 재호출 방지, 모델은 Environment 변수에서만.
+  assert.match(code, /persist-credentials: false/);
+  assert.match(code, /id: dedupe/);
+  assert.match(code, /auto-review-advisory head=\$\{HEAD_SHA\}/);
+  assert.ok((code.match(/steps\.dedupe\.outputs\.skip != 'true'/g) ?? []).length >= 3);
+  assert.match(code, /AI_REVIEW_MODEL: \$\{\{ vars\.AI_REVIEW_MODEL \}\}/);
+  assert.ok(!/claude-[a-z0-9]+-[0-9]/.test(yml), "워크플로에 구체 모델 ID 금지");
   assert.match(code, /cancel-in-progress: false/);
   assert.match(code, /node-version: 22/);
   assert.equal((code.match(/secrets\./g) ?? []).length, 1);
