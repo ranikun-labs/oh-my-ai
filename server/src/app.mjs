@@ -11,7 +11,7 @@ import {
   runTechHiveCheck, summaryLine as techHiveSummaryLine, validateToolInput as validateTechHiveInput,
   ToolTimeoutError, ToolBusyError,
 } from "./tools/tech-hive-check.mjs";
-import { buildKnowledgeToolDef, TOOL_NAME as KNOWLEDGE_TOOL_NAME } from "./tools/knowledge-resolve.mjs";
+import { buildKnowledgeToolDef } from "./tools/knowledge-resolve.mjs";
 import {
   TOOL_NAME as HARNESS_ROUTE_TOOL_NAME, loadToolContract as loadHarnessRouteContract,
   outputErrors as harnessRouteOutputErrors, runHarnessRoute, validateToolInput as validateHarnessRouteInput,
@@ -34,9 +34,16 @@ export const BETA_MODE_ENV = "OH_MY_AI_BETA_MODE";
 const BETA_OFF_VALUES = new Set(["", "0", "false"]);
 // 베타 모드에서 허용하는 도구 목록. 여기 없는 도구는 tools/list에도, tools/call에도 나오지 않는다 (RPL-277 베타 노출).
 // 새 도구를 넣으려면 이 목록과 시험을 같이 바꾼다. 기존 비허용 도구(model_policy, tech_hive_check_draft)는 계속 막는다.
+// knowledge_resolve는 공개 베타에 넣지 않는다(Owner 결정, RPL-357). 노출은 아래 KNOWLEDGE_TOOL_ENV 게이트로만 켠다.
 export const BETA_TOOL_NAMES = new Set([
-  KNOWLEDGE_TOOL_NAME, HARNESS_ROUTE_TOOL_NAME, HARNESS_PROCEDURE_TOOL_NAME, HARNESS_CHECK_TOOL_NAME,
+  HARNESS_ROUTE_TOOL_NAME, HARNESS_PROCEDURE_TOOL_NAME, HARNESS_CHECK_TOOL_NAME,
 ]);
+// knowledge_resolve 내부 검증 노출 게이트(RPL-357). 값이 정확히 "on"일 때만 등록한다.
+// 미설정·빈 값·대소문자 다른 값·공백 포함 값은 모두 미등록이다(fail-closed). 베타 모드에서는 이 값과 무관하게 미등록이다.
+export const KNOWLEDGE_TOOL_ENV = "OHMYAI_KNOWLEDGE_TOOL";
+export function isKnowledgeToolEnabled(env) {
+  return env?.[KNOWLEDGE_TOOL_ENV] === "on";
+}
 export function isBetaMode(env) {
   const raw = env?.[BETA_MODE_ENV];
   if (raw === undefined || raw === null) return false;
@@ -51,11 +58,14 @@ export function buildTools({
 } = {}) {
   const contract = loadToolContract();
   // knowledge_resolve는 격리한다: 계약·허용 목록을 못 읽어도(예: 배포 패키지 누락) 다른 도구는 계속 등록된다.
+  // 노출 게이트(OHMYAI_KNOWLEDGE_TOOL=on, 베타 모드 꺼짐)를 통과하지 못하면 아예 만들지 않는다.
   let knowledgeTool = null;
-  try {
-    knowledgeTool = buildKnowledgeToolDef({ repos: knowledgeRepos, env, fetchImpl: knowledgeFetch, readOptions: knowledgeReadOptions });
-  } catch {
-    knowledgeTool = null;
+  if (isKnowledgeToolEnabled(env) && !isBetaMode(env)) {
+    try {
+      knowledgeTool = buildKnowledgeToolDef({ repos: knowledgeRepos, env, fetchImpl: knowledgeFetch, readOptions: knowledgeReadOptions });
+    } catch {
+      knowledgeTool = null;
+    }
   }
   const all = [
     {
@@ -116,7 +126,7 @@ export function buildTools({
       validateOutput: harnessCheckOutputErrors,
     },
   ];
-  // 베타 모드면 BETA_TOOL_NAMES(knowledge_resolve와 하네스 도구 3개)만 남긴다. 목록에서 빠진 도구는 tools/call에서도 "알 수 없는 도구"가 된다.
+  // 베타 모드면 BETA_TOOL_NAMES(하네스 도구 3개)만 남긴다. 목록에서 빠진 도구는 tools/call에서도 "알 수 없는 도구"가 된다.
   if (isBetaMode(env)) return all.filter(tool => BETA_TOOL_NAMES.has(tool.name));
   return all;
 }

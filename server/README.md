@@ -23,7 +23,7 @@
 - F4(목표 연속 실행)는 서버가 실행하지 않는다. `harness_procedure`는 절차 요약만 준다.
 - `harness_route`는 공개 절차 6개에 연결된 것만 추천한다(`callable: true`, `next`는 `harness_procedure`). 연결 절차가 없는 스킬은 추천하지 않는다.
 - 매칭은 단순 키워드·의도 일치다. 의미 이해나 순위 학습은 없다.
-- 베타 모드(`OH_MY_AI_BETA_MODE`)에서는 허용 목록(`BETA_TOOL_NAMES`: `knowledge_resolve`와 하네스 도구 3개)만 보인다. `model_policy`와 `tech_hive_check_draft`는 목록에도 호출에도 나오지 않는다. 자연어 4문장 시험은 서버의 키워드 연결만 확인하며, Host가 실제로 고르는지는 증명하지 않는다.
+- 베타 모드(`OH_MY_AI_BETA_MODE`)에서는 허용 목록(`BETA_TOOL_NAMES`: 하네스 도구 3개)만 보인다. `knowledge_resolve`는 공개 베타에 넣지 않는다(RPL-357). `model_policy`와 `tech_hive_check_draft`는 목록에도 호출에도 나오지 않는다. 자연어 4문장 시험은 서버의 키워드 연결만 확인하며, Host가 실제로 고르는지는 증명하지 않는다.
 - 배포 패키지에는 `skills/skill-index.json`, `capabilities/runtime-capabilities.json`, 새 계약 파일과 `scripts/f1-report-advisory.mjs`를 넣었다. 실제 배포는 하지 않았다 (NOT_RUN).
 
 ## 도구: tech_hive_check_draft (Tech Hive 게시 전 검사)
@@ -54,7 +54,8 @@ docs 레포 4개(`config/knowledge-repos.json`, 입력으로 바꿀 수 없음)�
 - 토큰: 환경변수 `OHMYAI_GITHUB_TOKEN`이 있으면 `Authorization: Bearer`로만 보낸다. 없으면 비인증(공개 레포 한도가 낮다). 토큰은 응답·오류·로그에 나오지 않는다.
 - 공개 베타 설정(RPL-357):
   - `OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST`: 쉼표로 구분한 `owner/repo` 목록. 기본은 빈 값이며 빈 값이면 모든 레포를 거부한다. 형식이 틀린 항목은 버린다.
-  - `OH_MY_AI_BETA_MODE`: `1` 또는 `true`면 허용 목록 4개(`BETA_TOOL_NAMES`: `knowledge_resolve`, `harness_route`, `harness_procedure`, `harness_check`)만 노출한다. `harness_check`는 요청마다 Worker를 실행한다(2초 제한, 동시 2개). 미설정·빈 값·`0`·`false`만 끈 상태이고, 그 밖의 값은 켠 것으로 본다(fail-closed).
+  - `OH_MY_AI_BETA_MODE`: `1` 또는 `true`면 허용 목록 3개(`BETA_TOOL_NAMES`: `harness_route`, `harness_procedure`, `harness_check`)만 노출한다. `harness_check`는 요청마다 Worker를 실행한다(2초 제한, 동시 2개). 미설정·빈 값·`0`·`false`만 끈 상태이고, 그 밖의 값은 켠 것으로 본다(fail-closed).
+  - `OHMYAI_KNOWLEDGE_TOOL` (RPL-357 노출 게이트): 값이 정확히 `on`일 때만 `knowledge_resolve`를 등록한다. 미설정·`ON`·`true`·`1`·공백 포함 값은 모두 미등록이다(fail-closed). 베타 모드가 켜지면 이 값과 무관하게 미등록이다. 내부 개발·검증 경로에서만 켠다. 공개 베타 배포에는 설정하지 않는다.
 - 호출은 GET만 한다. 쓰기 경로(`knowledge_init`)는 구현하지 않았다.
 - 한계: 이 도구는 Lambda에서 실행하지 않았다(람다 배포·함수 URL 확인은 NOT_RUN, 4단계). 4개 실제 레포 조회도 실행하지 않았다(테스트는 모두 가짜 fetch).
 
