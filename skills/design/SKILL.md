@@ -41,11 +41,12 @@ metadata:
 
 1. 사용자가 `profile=external`을 명시하면 항상 `external`이다. 다른 모든 조건보다 우선한다(안전 쪽 우선).
 2. internal 후보 판단(후보 여부만 본다, 최종 결정 아님):
-   - 대상이 git이고 `origin`이 있으면 origin URL(https 또는 `git@` 형식 모두)의 host가 정확히 `github.com`이고 owner가 정확히 `ranikun-labs`일 때만 후보다. `gitlab.com/ranikun-labs`, `evil.example/ranikun-labs`, `ranikun-labs-fork`는 후보가 아니다. 반대로 `git@github.com:ranikun-labs/<repo>.git`(ssh 형식)은 host가 `github.com`이므로 https 형식과 같게 후보다. ssh 형식이라는 이유만으로 external로 보지 않는다. origin이 있는데 후보가 아니면 즉시 `external`이고 포인터 규칙으로 넘어가지 않는다. 근거 기록은 판정에 따라 다르다. `internal` 판정일 때만 credential을 뺀 origin 값을 적는다. `external` 판정이면 origin 값 대신 "origin 후보 조건 불충족" 또는 "고정 URL 접근 확인 실패"처럼 중립 문구를 쓴다.
+   - 대상이 git이고 `origin`이 있으면 origin URL(https 또는 `git@` 형식 모두)의 host가 정확히 `github.com`이고 owner가 정확히 `ranikun-labs`일 때만 후보다. `gitlab.com/ranikun-labs`, `evil.example/ranikun-labs`, `ranikun-labs-fork`는 후보가 아니다. 반대로 `git@github.com:ranikun-labs/<repo>.git`(ssh 형식)은 host가 `github.com`이므로 https 형식과 같게 후보다. ssh 형식이라는 이유만으로 external로 보지 않는다. origin이 있는데 후보가 아니면 즉시 `external`이고 포인터 규칙으로 넘어가지 않는다. 근거 기록은 판정에 따라 다르다. `internal` 판정일 때만 credential을 뺀 origin 값을 적는다. origin 값은 `git config --get remote.origin.url`로 읽는다(`git remote get-url`은 `insteadOf` 설정 때문에 저장된 값과 다를 수 있다). `external` 판정이면 origin 값 대신 "origin 후보 조건 불충족" 또는 "고정 URL 접근 확인 실패"처럼 중립 문구를 쓴다.
    - git이 아니거나 origin이 없을 때만 프로젝트 지침 파일(`AGENTS.md`, `CLAUDE.md`, `AI_START_HERE.md`)에 `ranikun-labs/design-system` 정본 포인터가 있으면 후보다. 근거에는 파일:줄을 적는다.
 3. 최종 조건(후보 여부와 무관하게 항상 필요): `https://github.com/ranikun-labs/design-system.git`에 대한 인증된 접근(`git ls-remote` 또는 동등한 인증 읽기)이 성공해야 `internal`이다. 이 URL을 고정한다. 사용자나 포인터가 준 다른 URL의 성공은 근거가 아니다. 실패하면 `external`이고 근거 1줄("internal 정본 접근 확인 실패, URL 고정")을 남긴다. 확인 명령은 비대화식·짧은 타임아웃으로 실행한다: `GIT_TERMINAL_PROMPT=0 timeout 30 git ls-remote https://github.com/ranikun-labs/design-system.git HEAD`. `timeout`이 없으면(macOS 등) `gtimeout 30`을 쓰고, 둘 다 없으면 timeout 없이 `GIT_TERMINAL_PROMPT=0 git ls-remote ...`로 실행한다. 명령 부재·타임아웃·인증 실패 등 어떤 실패든 `external`로 떨어진다.
 4. 우선순위 예: fork 저장소(origin owner가 다름)에서 사용자가 internal을 명시하고 접근이 성공해도 후보가 아니므로 `external`이다. 근거 1줄을 남긴다. 후보이면서 접근이 실패해도 `external`이다.
 5. 후보이고 3번 접근이 성공한 경우에만 `internal`이다. 그 밖의 모든 경우는 `external`(기본값)이다. 근거는 확인한 사실만 적는다(예: "origin 후보 아님", "정본 접근 실패").
+6. 산출물 판별 우선: 산출물이 §1-B 기준 외부 산출물이면(사용자가 외부 프로젝트라고 말했거나 제품 지침이 ranikun-labs 제품이 아님), 프로필 판정이 `internal`이어도 출력 첫 줄과 형식은 `external`로 쓴다. 근거 줄은 "외부 산출물 기준 적용(사용자 진술)"처럼 중립 문구로 쓰고 origin 값·내부 owner·내부 경로를 넣지 않는다. internal 판정 근거(origin 값 포함)는 산출물 본문이 아니라 사용자와 나누는 작업 응답에만 남긴다.
 
 안내(external 처리):
 - external 근거 줄에는 내부 owner 문자열을 인용하지 않는다. "후보 조건 미충족"처럼 중립으로 쓴다.
