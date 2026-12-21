@@ -137,7 +137,7 @@ assert.equal(s.required_action, null);
 console.log("passed: bundle-missing-required-stops-before-search");
 
 // 6. 단건 경로 불변: 기존 start는 그대로 단건 search action
-const single = run({ event: "start", runtime: "codex", contract: mkContract("Single"), metadata: mkItem("Single").metadata, capabilities, runtime_evidence });
+const single = run({ event: "start", runtime: "codex", contract: mkContract("Single"), metadata: { ...mkItem("Single").metadata, create_metadata: { source: "live_jira_create_metadata", project: "RPL", issue_type: "Task", issue_type_id: "10010", observed_at: new Date().toISOString(), can_create: true, fields: {} } }, capabilities, runtime_evidence });
 assert.equal(single.required_action.type, "jira.search_required");
 console.log("passed: single-path-unchanged");
 

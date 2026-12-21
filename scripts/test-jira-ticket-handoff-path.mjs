@@ -19,7 +19,23 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PRIMARY = "RPL-200";
 const CREATED = "RPL-612";
 const contract = Object.fromEntries(CONTRACT_FIELDS.map((field) => [field, field === "Summary" ? "Handoff path fixture ticket" : `Verified ${field}`]));
+// RPL-569: Legacy 경로는 실제 Jira Create Metadata 증거(live_jira_create_metadata)가 있어야 Search를 한다.
+const liveTaskCreateMetadata = () => ({
+  source: "live_jira_create_metadata", project: "RPL", issue_type: "Task", issue_type_id: "10010",
+  observed_at: new Date().toISOString(), can_create: true,
+  fields: {
+    summary: { required: true, hasDefaultValue: false, defaultValue: null, schema: { type: "string" } },
+    project: { required: true, hasDefaultValue: false, defaultValue: null, schema: { type: "project" } },
+    issuetype: { required: true, hasDefaultValue: false, defaultValue: null, schema: { type: "issuetype" } },
+    description: { required: false, hasDefaultValue: false, defaultValue: null, schema: { type: "string" } },
+    assignee: { required: false, hasDefaultValue: false, defaultValue: null, schema: { type: "user" } },
+    priority: { required: false, hasDefaultValue: true, defaultValue: { id: "3" }, schema: { type: "priority" },
+      allowedValues: [{ id: "2", name: "Highest" }, { id: "3", name: "High" }, { id: "4", name: "Medium" }] },
+    labels: { required: false, hasDefaultValue: false, defaultValue: null, schema: { type: "array", items: "string" } },
+  },
+});
 const metadata = {
+  create_metadata: liveTaskCreateMetadata(),
   project: "RPL", issue_type: "Task", assignee: "Park", priority: "High", product: "Dev Harness",
   repository: "ranikun-labs/oh-my-ai", area: "Jira Workflow", branch: "fix/RPL-225-jira-first-delegate-contract",
   pr: "#570", current_head: "e0263fa", parent: PRIMARY,
