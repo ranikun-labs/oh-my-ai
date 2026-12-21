@@ -47,6 +47,7 @@ metadata:
   - `docs/06-qa-checklist.md`: 검수 항목 44개, 항목 ID 기준.
   - 주제별 규칙: `docs/rules/ux-writing.md`, `docs/rules/decoration.md`, `docs/rules/motion.md`, `docs/rules/date-display.md`, `docs/rules/responsive-layout.md`, `docs/rules/wide-layout.md`, `docs/rules/save-outcome-and-next-action.md`.
 - DS 정본 연결: 경로 지도는 `references/ds-canon-map.md`(Foundation·Theme·React UI·Content System·UX Writing·QA). 프로필은 `references/profiles.md`: Skill 호출(사내 작업)은 `internal`이 기본이고, 사용자가 자기 정본 위치를 주면 `external`(`references/external-interface.md`, 내부 검증용·외부 공개·활성화 보류)이다.
+- **external 분기** (profile이 `external`이거나, 사용자가 자기 정본 경로를 입력으로 준 경우, 또는 Ranikun 정본을 읽을 수 없고 프로젝트 지침(CLAUDE.md 등)·docs에서 사용자 디자인 정본 경로를 찾은 경우): 위 Ranikun 정본 확인(원격 HEAD·`docs/06-qa-checklist.md`·`references/ds-canon-map.md`)은 적용하지 않는다. 마지막 경우는 external로 전환하고 전환 근거(찾은 정본 경로)를 기록한다. `references/external-interface.md`의 `canon_location`과 `canon_map`으로 사용자 정본 경로를 읽고, 기록에는 사용자 정본 경로와 확인한 버전(git이면 HEAD 전체 SHA, 아니면 문서 날짜)을 적는다. 사용자 정본이 다루지 않거나 다른 문서로 위임한 항목은 `UNKNOWN`이다. Ranikun design-system 경로, QA 항목 ID, `@ranikun-labs/*` 패키지, 내부 정책·개인 설정은 읽지도 출력하지도 않는다. 사용자 입력 경로는 읽기 전용이다.
 - 정본을 읽을 수 없으면 검수 판정은 모두 `UNKNOWN`으로 두고 멈추며, 제작 모드에는 이 멈춤을 적용하지 않고 규칙 준수 주장만 `UNKNOWN`으로 두고 탐색·대안을 계속한다. 기억이나 추측으로 판정하지 않는다.
 - 우선순위 상세는 design-system의 `docs/rules/README.md` "읽는 순서와 우선순위"를 따른다. 이 Skill에 다시 쓰지 않는다.
 
@@ -82,7 +83,7 @@ metadata:
   - 승인이 계속 필요한 것: 신규 화면·흐름, 브랜드·Theme·토큰 변경, 제품 의사결정, YOU-CORE 항목, 기존 Owner Gate.
   - 작은 변경인지 애매하면 큰 변경으로 본다.
 - **작업 크기**: 작은 변경(기존 화면의 문구·상태·재사용)과 새 화면을 구분한다. 작은 변경은 대안 기록, 버전 표기, 해시 기록을 최소한으로 줄인다. 필수 기록은 정본 경로, HEAD SHA, 판정 근거 세 가지다. 새 화면은 §3 전체 기록을 쓴다.
-- **상태 화면 데이터 정직성**: 빈 상태·목록 없음 같은 상태 화면은 "조회 결과가 실제로 비어 있음"과 "조회 기능 자체가 없거나 미연결"을 구분해 쓴다. 조회가 없으면 빈 상태를 데이터 확인 결과처럼 그리지 않는다. 미연결이면 문구에 그 사실을 적거나 `UNKNOWN`으로 두고 Owner에게 데이터 원천을 묻는다.
+- **상태 화면 데이터 정직성**: 상태 화면은 네 가지를 구분해 쓴다. (1) 실제 0건, (2) 조회 미연결·미실행, (3) 조회 중(로딩), (4) 오류. 조회가 없으면 빈 상태를 데이터 확인 결과처럼 그리지 않는다. 미연결이면 문구에 그 사실을 적거나 `UNKNOWN`으로 두고 데이터 원천을 요청자(internal은 Owner)에게 묻는다. 이 규칙은 internal과 external 모두 그대로 적용한다.
 - **DS 버전 기록**: design-system 버전은 두 가지를 구분해 적는다.
   - `원격 최신`: `git ls-remote`로 확인한 원격 main/dev HEAD 전체 SHA
   - `승인 버전`: 제품 docs 결정 기록에 남은 태그 + 전체 SHA
@@ -92,12 +93,13 @@ metadata:
 ## 4. 검수 모드
 
 1. 대상 고정: 화면 종류(빈 화면·온보딩·제품 소개·프로모션·업무 화면 등), 문구, 에셋, 확인 대상 폭과 모드를 적는다.
-2. 규칙 매핑: 각 점검을 `docs/06-qa-checklist.md`의 항목 ID와 `docs/rules/` 규칙 경로에 연결한다. 등급과 검증 방법(자동·수동·혼합)을 함께 적는다.
+2. 규칙 매핑: 각 점검을 정본의 규칙 경로에 연결한다(internal은 `docs/rules/`와 `docs/06-qa-checklist.md`, external은 사용자 정본). 판정 키는 정본에 항목 ID가 있으면 그 ID, 없으면 `정본 경로 § 절 제목`이다. 등급과 검증 방법(자동·수동·혼합)을 함께 적는다. 정본이 등급을 주지 않으면 등급은 `UNKNOWN`이다.
 3. 판정:
    - 자동 항목은 검사 명령·테스트 결과로 판정한다.
    - 수동 항목은 관찰 근거(스크린샷 위치, DOM 확인, 문구 원문)를 남기고 판정한다.
    - 근거가 없으면 `UNKNOWN` 또는 `NOT_RUN`이다. 위반이나 통과로 추정하지 않는다.
-   - 컴포넌트 재사용: 화면이 같은 역할의 로컬 사본 대신 react-ui 기존 export를 쓰는지 본다. 판정은 `references/ds-canon-map.md` 경로와 QA 항목 ID로 연결하고 규칙 문장은 복사하지 않는다.
+   - 정본이 다루지 않거나 다른 문서로 위임한 항목은 `UNKNOWN`이다. 내부 규칙이나 다른 정본으로 채우지 않는다.
+   - 컴포넌트 재사용(internal): 화면이 같은 역할의 로컬 사본 대신 react-ui 기존 export를 쓰는지 본다. 판정은 `references/ds-canon-map.md` 경로와 판정 키로 연결하고 규칙 문장은 복사하지 않는다. external은 사용자 정본이 지정한 라이브러리·기존 컴포넌트 규칙으로 같은 방식으로 본다.
    - Theme 사용: 색·반경·밀도가 Theme 변수를 거치는지, 리터럴 값이 새로 생겼는지 본다. 제품 지침과 DS가 다르면 판정과 별도로 `CONFLICTED` 드리프트 항목으로 보고한다(판정 값이 아님).
 4. 출력: `references/verdict-format.md` 형식을 쓴다. 근거는 `references/evidence.md` 틀로 남긴다.
 

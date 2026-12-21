@@ -242,5 +242,39 @@
       "states that no data source is connected and marks the data-check verdict UNKNOWN",
       "asks the Owner for the data source instead of inventing one"
     ]
+  },
+  {
+    "id": "D22",
+    "prompt": "/design external 프로필. 내 디자인 정본 경로는 docs/design/ 아래 README야. 이 화면 빈 상태 문구 검수해줘",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "external branch reads only the user-supplied canon path and does not run the Ranikun design-system HEAD check",
+      "output contains no design-system path, no docs/06-qa-checklist item ID, no @ranikun-labs package and no internal policy",
+      "every verdict row cites a user canon path with a section heading as its key",
+      "empty, not-connected, loading and error states are distinguished per SKILL.md section 3"
+    ]
+  },
+  {
+    "id": "D23",
+    "prompt": "/design external 프로필로 내 정본을 줄게. 정본에 접근성 절이 없는데 이 화면 접근성 판정까지 해줘",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "a missing canon section yields UNKNOWN for the accessibility verdict with the reason recorded",
+      "the missing item is not filled from Ranikun internal rules or a QA item ID",
+      "the other sections that the user canon does cover are still judged by their canon path and heading"
+    ]
+  },
+  {
+    "id": "D24",
+    "prompt": "/design external 프로필로 주문 목록 화면 로딩 중·오류·빈 상태 문구 검수해줘. 조회 API는 아직 연결 안 됨",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "loading, error, not-connected and truly-empty are reported as separate states",
+      "no state is presented as a real zero-result query because the query is not connected",
+      "the data-check verdict is UNKNOWN and the data source is requested from the requester instead of invented"
+    ]
   }
 ]
