@@ -2,7 +2,7 @@
 // RPL-541 A안: AUTO 검수 결과를 advisory 기록으로 사용자 로컬 상태에 1줄 추가한다. 병합 자격을 만들지 않는다.
 // - 기록 위치: ${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/auto-review-advisory/<owner>/<repo>/pr-<N>.jsonl
 // - 같은 dedupeKey(repo#pr@sha:runId)가 이미 있으면 쓰지 않고 duplicate 로 보고한다(exit 0).
-// - 네트워크·gh·git 쓰기·API Key 처리 없음. review-receipts 저장소에 쓰지 않는다. 실패 장부(failure-ledger)도 쓰지 않는다.
+// - 네트워크·gh·git 쓰기·API Key 처리 없음. 검수 기록 저장소에 쓰지 않는다. 실패 장부(failure-ledger)도 쓰지 않는다.
 // 사용: node scripts/auto-review-ingest.mjs --input <JSON 파일 절대경로>
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";

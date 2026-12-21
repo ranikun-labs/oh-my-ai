@@ -29,7 +29,7 @@ import { FACADE_COMMANDS, runFacade } from "./lib/oh-my-ai-facade.mjs";
 import { runUsageCommand } from "./lib/claude-session-usage.mjs";
 import { buildPreloadBlock, loadContextConfig } from "./lib/oh-my-ai-context.mjs";
 import { evaluateApprovalLevelGuard } from "./lib/approval-level-guard.mjs";
-import { evaluateMergeReceiptGuard } from "./lib/review-receipt-merge-guard.mjs";
+import { evaluateMergeBoundaryGuard } from "./lib/merge-boundary-guard.mjs";
 import { evaluatePushGuard } from "./lib/push-guard.mjs";
 import { ciWatchNotice } from "./lib/ci-watch-notice.mjs";
 import { clearOwnerDecisions, decisionQueuePostToolUse, formatDecisionNotice, pendingOwnerDecisions } from "./lib/owner-decision-queue.mjs";
@@ -237,9 +237,9 @@ function runHook(args) {
   const input = readStdin();
 
   if (runtime === "claude" && eventName === "PreToolUse") {
-    // RPL-366: PR 병합 명령은 같은 PR·HEAD의 독립 검수 영수증이 있어야 통과한다. 가드 오류는 fail-open(병합 판정 실패는 가드 내부에서 차단).
+    // RPL-401: PR 병합 명령은 병합 경계(통합 브랜치·rebase·SHA 고정·Owner 확인 경로, required 저장소는 같은 HEAD 검수 결과)를 통과해야 한다. 가드 오류는 fail-open(병합 판정 실패는 가드 내부에서 차단).
     try {
-      const mergeDeny = evaluateMergeReceiptGuard(parseHookEvent(input), process.env);
+      const mergeDeny = evaluateMergeBoundaryGuard(parseHookEvent(input), process.env);
       if (mergeDeny) {
         process.stdout.write(`${JSON.stringify(mergeDeny)}\n`);
         process.exit(0);

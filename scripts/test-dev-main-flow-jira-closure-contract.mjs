@@ -199,15 +199,15 @@ console.log("passed: Jira closure draft source contract and " + count + " deleti
 // protected-workflow high-risk items must be stated in harness.md and dev-main-flow.
 const harnessText = fs.readFileSync(new URL("../instructions/harness.md", import.meta.url), "utf8");
 const rpl290Requirements = [
-  ["harness reviewer-owned risk grade", harnessText, "위험 등급은 독립 Reviewer가 고정 HEAD 검수 결과에 명시한 것만 인정한다"],
+  ["harness risk grade is a recommendation", harnessText, "위험 등급은 추천 기준이다"],
   ["harness writer self-grade rejected", harnessText, "Writer·Main의 자기 판정은 인정하지 않는다"],
   ["harness ambiguous means Owner confirm", harnessText, "Owner 확인 대상 해당 여부가 애매하면 Owner 확인 대상으로 본다"],
   ["harness Owner-confirm list", harnessText, "운영 배포·운영 설정, PROD DB 마이그레이션(DEV는 사전 검사 통과 시 CD 자동 적용, 파괴적 변경은 승인 주석 필수), main 승격, 보호 규칙 파일, 실제 제품(서비스)의 보안·권한·인증, 비밀값(secret)"],
   ["harness internal changes are report-only", harnessText, "하네스 승인 경계 문구(instructions·skills·docs/contracts), 내부 데이터 안전 로직, 일반 테스트·계약 테스트, `owner_confirm_exceptions`에 등록된 advisory 훅 변경이어도 Owner에게 묻지 않고 병합 후 보고한다"],
-  ["harness code-owned protection list is canonical", harnessText, "판정 정본은 코드(`scripts/lib/review-receipt.mjs`의 `isOwnerConfirmPath`)이고, 문장과 코드가 다르면 더 엄격한 쪽을 따른다"],
+  ["harness code-owned protection list is canonical", harnessText, "판정 정본은 코드(`scripts/lib/merge-boundary.mjs`의 `isOwnerConfirmPath`)이고, 문장과 코드가 다르면 더 엄격한 쪽을 따른다"],
   ["harness self-protection explains approval boundary", harnessText, "하네스가 자기 승인 경계를 스스로 풀 수 있는 곳이라"],
   ["harness weakening required check stays Owner confirm", harnessText, "없애거나 약화하는 변경은 보호 규칙 파일처럼 Owner 확인 대상이다"],
-  ["harness report-only MERGE_READY same-HEAD pinned rebase", harnessText, "독립 Reviewer의 고정 HEAD 판정이 MERGE_READY이고, 같은 HEAD에서 필수 체크가 모두 성공"],
+  ["harness report-only: advisory needs no review result", harnessText, "검수 모드가 advisory인 저장소는 독립 검수 결과를 병합 조건으로 요구하지 않는다"],
   ["harness relay never approves merge", harnessText, "전달(세션 간 relay)로는 병합 승인을 만들 수 없다(RPL-296"],
   ["harness cites RPL-316", harnessText, "RPL-316"],
   ["harness required checks and rules wording", harnessText, "같은 HEAD에서 필수 체크가 모두 성공하고 저장소 규칙을 충족한다"],
@@ -218,7 +218,7 @@ const rpl290Requirements = [
   ["dev-main-flow omitted merge_method is merge commit", flow, "omitting `merge_method` makes GitHub create a merge commit"],
   ["harness dev-to-main promotion uses merge_method=merge", harnessText, "dev → main 승격은 `merge_method=merge`(merge commit)로 하며"],
   ["dev-main-flow dev-to-main promotion excluded from rebase exception", flow, "A dev-to-main promotion is not covered by this exception: it uses `merge_method=merge` (merge commit)"],
-  ["dev-main-flow reviewer-owned risk grade", flow, "independent Reviewer's fixed-HEAD verdict"],
+  ["dev-main-flow advisory by default", flow, "Independent review is ADVISORY by default"],
   ["dev-main-flow ambiguous means Owner confirm", flow, "ambiguous Owner-confirm items are Owner-confirm"],
   ["dev-main-flow Owner-confirm list", flow, "production deployment or production configuration, PROD DB migration (DEV is auto-applied by CD after pre-checks; destructive changes require an approval annotation), main promotion, protected rule files, security/permission/authentication of a real product (service), and secrets"],
   ["dev-main-flow weakening required check stays Owner confirm", flow, "removes or weakens a required check or the protected-rule gate"],
@@ -254,60 +254,40 @@ for (const [name, text, needle] of scopeForbidden) {
 }
 console.log("passed: RPL-540 English skill copies Owner-confirm scope (" + (scopeRequirements.length + scopeForbidden.length) + " assertions)");
 
-// RPL-366 review request: the prompt must carry the Writer id and Reviewer id,
-// must tell the reviewer to record the verdict, and must not forbid that record.
+// RPL-401: 검수 증명 체계 제거 후 문서 계약. 검수는 ADVISORY 기본이고, required 는 PR 작성자와 다른 검수 주체의 승인 판정을 요구한다.
+// 영수증·nonce·binding·모델 강도 증명 문구는 다시 들어오면 안 된다.
 const agentReviewSkill = fs.readFileSync(new URL("../skills/agent-review/SKILL.md", import.meta.url), "utf8");
 const reviewTemplate = fs.readFileSync(new URL("../skills/agent-review/references/review-prompt-template.md", import.meta.url), "utf8");
-const rpl366Requirements = [
+const reviewerAgent = fs.readFileSync(new URL("../.claude/agents/independent-reviewer.md", import.meta.url), "utf8");
+const policyText = fs.readFileSync(new URL("../config/review-policy.json", import.meta.url), "utf8");
+const rpl401Requirements = [
   ["template reviewer id placeholder", reviewTemplate, "{REVIEWER_ID}"],
   ["template writer id placeholder", reviewTemplate, "{WRITER_ID}"],
-  ["template record contract", reviewTemplate, "검수 결과를 계약대로 record 한다"],
-  ["template read-only is not a receipt ban", reviewTemplate, "검수 증거(영수증) 기록까지 금지하지 않는다"],
-  ["template record uses the supplied ids", reviewTemplate, "`--writer-id`에는 위 Writer id를 그대로 쓴다"],
-  ["dev-main-flow points to agent-review template", flow, "skills/agent-review/references/review-prompt-template.md"],
-  ["dev-main-flow requires writer and reviewer ids", flow, "Writer id and Reviewer id are required"],
-  ["dev-main-flow read-only is not a receipt ban", flow, "does not forbid recording the review receipt"],
-  ["agent-review writer id supply rule", agentReviewSkill, "Main이 이미 아는 실제 실행 식별자"],
-  ["agent-review reviewer nonce issued by command", agentReviewSkill, "node scripts/review-receipt.mjs nonce --repo <o/r> --pr <n> --sha <HEAD 전체 SHA> --round <n>"],
-  ["agent-review reviewer nonce format (hex16)", agentReviewSkill, "rv-<pr>-<head12>-r<round>-<hex16>"],
-  ["agent-review nonce is not identity proof", agentReviewSkill, "nonce는 신원 증명이 아니다"],
-  ["agent-review binding is implemented (RPL-401)", agentReviewSkill, "결합(binding)은 구현됐다(RPL-401, #508)"],
-  ["agent-review codex runner-result requirement", agentReviewSkill, "`--codex-runner-result <json>`"],
-  ["agent-review 8a nonce match check", agentReviewSkill, "영수증 reviewer_id가 요청 때 준 nonce와 같은지"],
-  ["agent-review 8a nonce reuse check", agentReviewSkill, "같은 nonce를 재사용하지 않았는지"],
-  ["dev-main-flow internal-scope request wording", flow, "Build every internal (Claude subagent) independent review request only through"],
-  ["dev-main-flow codex/external paths stay separate", flow, "Codex and external reviews are outside that Claude-subagent procedure"],
-  ["dev-main-flow codex record points to agent-review section 8", flow, "`--codex-runner-result` requirement in `skills/agent-review/SKILL.md` section 8"],
-  ["dev-main-flow external points to agent-review section 8b", flow, "external reviews follow `skills/agent-review/SKILL.md` section 8b"],
-  ["dev-main-flow codex/external requests carry writer id and full HEAD", flow, "Codex and external review requests also include the Writer id and the full fixed HEAD SHA"],
-  ["dev-main-flow codex reviewer id source (runner binding, no bind)", flow, "passes the same value as `reviewBinding.reviewerId` in the runner request and as `--reviewer-id` to `record`"],
-  ["dev-main-flow external uses external-reviewer label, not reviewer-id", flow, "Pass `--external-reviewer <label>` instead; `--reviewer-id` is rejected"],
-  ["dev-main-flow record stores codex receipt without runner binding (gate rejects)", flow, "`record` stores a Codex receipt even without `--codex-runner-result`"],
-  ["dev-main-flow codex nonce check evidence is agentBindingProblem", flow, "The nonce format is checked by `agentBindingProblem`"],
-  ["template PR placeholder owner/repo#number (bind needle)", reviewTemplate, "`owner/repo#번호`"],
+  ["agent-review PR record format", agentReviewSkill, "Review: MERGE_READY | CHANGES_REQUIRED | BLOCKED | NOT_RUN | SKIPPED"],
+  ["agent-review PR record HEAD line", agentReviewSkill, "HEAD: <전체 SHA>"],
+  ["agent-review PR comment is a record only", agentReviewSkill, "이 코멘트는 기록이다. 병합 판정에 쓰지 않는다"],
+  ["reviewer agent has no file write", reviewerAgent, "이 에이전트는 파일·PR·이슈에 쓰지 않는다"],
+  ["policy review mode default advisory", policyText, "\"mode\": \"advisory\""],
 ];
-// RPL-401 M-3: PR 형식 예시는 R1 과 Delta 두 블록 모두에 있어야 한다(includes 1회로는 한 블록만 있어도 통과하므로 출현 횟수로 확인).
+for (const [name, text, needle] of rpl401Requirements) {
+  assert.ok(text.includes(needle), `RPL-401 missing: ${name}: ${needle}`);
+}
+// PR 형식 예시는 R1 과 Delta 두 블록 모두에 있어야 한다(출현 횟수로 확인).
 const prExampleLine = "- PR: {PR} (형식 `owner/repo#번호`, 예: `ranikun-labs/oh-my-ai#512`)";
 const prExampleCount = reviewTemplate.split(prExampleLine).length - 1;
 assert.ok(prExampleCount >= 2, `RPL-401 template PR example must appear in both R1 and Delta blocks (found ${prExampleCount})`);
-// RPL-401 후속: 실재하지 않는 모호한 경로 문구(괄호 안 "Codex review path")가 다시 들어오지 않게 막는다.
-assert.ok(!flow.includes("Each follows its own existing path"), "vague Codex/external path wording must not return");
-for (const [name, text, needle] of rpl366Requirements) {
-  assert.ok(text.includes(needle), `RPL-366 missing: ${name}: ${needle}`);
-}
-// RPL-401 follow-up: the pre-#508 "binding is a later implementation" wording and the
-// over-broad "every independent review request" scope must not come back.
-const staleReviewPhrases = [
-  ["agent-review binding still listed as follow-up", agentReviewSkill, "결합(binding) 검증은 후속 구현 대상이다"],
-  ["agent-review random nonce instruction", agentReviewSkill, "<무작위>"],
-  ["dev-main-flow over-broad review scope", flow, "Build every independent review request only through"],
+// 증명 체계 문구(영수증·nonce·binding·모델 강도 증명)는 문서에 다시 들어오면 안 된다.
+const proofPhrases = [
+  ["receipt script", "scripts/review-receipt.mjs"],
+  ["nonce command", "review-receipt.mjs nonce"],
+  ["reviewBinding field", "reviewBinding"],
+  ["binding step", "결합(binding)은 구현됐다"],
+  ["record step", "검수 결과를 계약대로 record 한다"],
+  ["receipt record ban", "영수증 기록까지 금지하지 않는다"],
 ];
-for (const [name, text, needle] of staleReviewPhrases) {
-  assert.ok(!text.includes(needle), `RPL-401 stale wording present: ${name}: ${needle}`);
+for (const [name, needle] of proofPhrases) {
+  for (const [label, text] of [["agent-review", agentReviewSkill], ["template", reviewTemplate], ["flow", flow], ["reviewer", reviewerAgent]]) {
+    assert.ok(!text.includes(needle), `RPL-401 proof wording must be gone: ${name} in ${label}`);
+  }
 }
-const forbiddenReceiptBans = ["영수증은 기록하지 않", "검수자의 영수증 기록", "기록 금지", "기록하지 않는다"];
-for (const phrase of forbiddenReceiptBans) {
-  assert.ok(!reviewTemplate.includes(phrase), `RPL-366 template must not forbid receipt recording: ${phrase}`);
-  assert.ok(!flow.includes(phrase), `RPL-366 dev-main-flow must not forbid receipt recording: ${phrase}`);
-}
-console.log("passed: RPL-366 review request id and receipt-record wording (" + (rpl366Requirements.length + forbiddenReceiptBans.length * 2) + " assertions)");
+console.log("passed: RPL-401 review request and proof-removal wording (" + (rpl401Requirements.length + proofPhrases.length * 4) + " assertions)");

@@ -19,7 +19,7 @@ import {
   writeConfigFile,
 } from "./oh-my-ai-config.mjs";
 import { runKnowledge } from "./knowledge.mjs";
-import { DEFAULT_POLICY_PATH, loadActiveBranchPolicy } from "./review-receipt.mjs";
+import { DEFAULT_POLICY_PATH, loadActiveBranchPolicy } from "./merge-boundary.mjs";
 
 export const FACADE_COMMANDS = Object.freeze([
   "version", "--version", "status", "doctor", "install", "update", "config", "skills", "models", "knowledge", "help", "--help", "-h",

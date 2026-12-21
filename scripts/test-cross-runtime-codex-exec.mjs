@@ -11,8 +11,7 @@ import { spawn } from "node:child_process";
 import { buildCodexExecArgs as buildArgs, resolveCodexExecutable, buildSpawnEnv, classifyLoginStatus,
   classifyUsage, RUNNER_PRECONDITIONS } from "./lib/cross-runtime-codex-exec.mjs";
 import { summarizeExecEvents, extractEffectiveSettings, evaluateExecOutcome, normalizeSandbox,
-  usageDelta, receiptEffortFromRunnerResult } from "./lib/cross-runtime-codex-observe.mjs";
-import { parseCliArgs as parseReceiptArgs } from "./review-receipt.mjs";
+  usageDelta } from "./lib/cross-runtime-codex-observe.mjs";
 
 function buildCodexExecArgs(request) {
   return buildArgs(request, "linux");
@@ -365,99 +364,6 @@ test("optional usage delta", () => assert.deepEqual(usageDelta(
 test("optional usage decreases", () => assert.equal(usageDelta(
   { ...validTokens, reasoning_output_tokens: 2 }, { ...validTokens, reasoning_output_tokens: 1 }), "UNKNOWN"));
 
-// RPL-401: 합성 fixture 기반 관측 강도 변환 테스트. 실제 Codex 실행 증거가 아니다.
-{
-  const receiptRequested = { model: request.model, effort: "low", sandbox: "read-only", cwd: request.cwd };
-  const receiptEvents = summarizeExecEvents([started, turnStarted, completed].join("\n"));
-  const receiptEffective = extractEffectiveSettings(fixture("rollout-terra-low.jsonl"));
-  const receiptOutcome = evaluateExecOutcome({ requested: receiptRequested, exitCode: 0, timedOut: false,
-    events: receiptEvents, effective: receiptEffective });
-  const runnerShape = (overrides = {}) => ({ ...receiptOutcome, threadId: receiptEvents.threadId,
-    turnId: receiptEffective.turnId, requested: receiptRequested,
-    effective: { model: receiptEffective.model, effort: receiptEffective.effort,
-      sandbox: normalizeSandbox(receiptEffective.sandbox), cwd: receiptEffective.cwd,
-      modelProvider: receiptEffective.modelProvider },
-    processTreeExitConfirmed: true, retryAllowed: true,
-    reviewBinding: { repo: "ranikun-labs/oh-my-ai", pr: 1, headSha: "1234567890abcdef1234567890abcdef12345678", reviewerId: "r1" },
-    ...overrides });
-  const expectation = { expectedModel: request.model, expectedEffort: "low", expectedRepo: "ranikun-labs/oh-my-ai",
-    expectedPr: 1, expectedSha: "1234567890abcdef1234567890abcdef12345678", expectedReviewerId: "r1" };
-  const SHA40 = "1234567890abcdef1234567890abcdef12345678";
-  // RPL-544 P2 회귀 수정: 유효한 Codex 바인딩 결과는 실제 경로(--codex-runner-result)로 넘겨야 runtime_observed 가 된다.
-  // 수동 플래그(--reviewer-effort-effective)는 A-1 이후 자기 신고(self_reported)이므로 여기서 쓰지 않는다. 기대값은 바꾸지 않았다.
-  const runnerFileFor = () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "rpl544-runner-"));
-    const file = path.join(dir, "runner-result.json");
-    writeFileSync(file, JSON.stringify(runnerShape()));
-    return file;
-  };
-  const receiptArgv = conv => ["record", "--repo", "ranikun-labs/oh-my-ai", "--pr", "1", "--sha", SHA40,
-    "--verdict", "MERGE_READY", "--grade", "standard", "--reviewer-provider", "codex",
-    "--reviewer-model", conv.model ?? request.model, "--reviewer-effort", conv.effortRequested ?? "low",
-    ...(conv.ok ? ["--codex-runner-result", runnerFileFor()] : []),
-    "--round", "1", "--blocker", "0", "--major", "0", "--minor", "0", "--reviewer-id", "r1", "--writer-id", "w1"];
-
-  test("RPL-401 synthetic fixture converts to observed effort", () => {
-    assert.equal(receiptOutcome.status, "SUCCEEDED");
-    assert.deepEqual(receiptEffortFromRunnerResult(runnerShape(), expectation), { ok: true, provider: "codex",
-      model: request.model, effortRequested: "low", effortEffective: "low", threadId: receiptEvents.threadId,
-      turnId: receiptEffective.turnId, repo: "ranikun-labs/oh-my-ai", pr: 1, sha: SHA40, reviewerId: "r1" });
-  });
-  test("RPL-401 converted result records runtime_observed through receipt parser", () => {
-    const conv = receiptEffortFromRunnerResult(runnerShape(), expectation);
-    const opts = parseReceiptArgs(receiptArgv(conv));
-    assert.equal(opts.effort_evidence, "runtime_observed");
-    assert.equal(opts.reviewer_effort_effective, "low");
-  });
-  test("RPL-401 rejected conversion leaves effort UNKNOWN in receipt parser", () => {
-    const conv = receiptEffortFromRunnerResult(runnerShape({ processTreeExitConfirmed: false }), expectation);
-    assert.equal(conv.ok, false);
-    const opts = parseReceiptArgs(receiptArgv(conv));
-    assert.equal(opts.effort_evidence, "requested_only");
-    assert.equal(opts.reviewer_effort_effective, "UNKNOWN");
-  });
-  for (const [label, overrides, code] of [
-    ["indeterminate status", { status: "INDETERMINATE", code: "EXIT_UNKNOWN" }, "NOT_SUCCEEDED"],
-    ["failed status", { status: "FAILED" }, "NOT_SUCCEEDED"],
-    ["effort null", { effective: { model: request.model, effort: null, sandbox: "read-only", cwd: request.cwd,
-      modelProvider: "openai" } }, "EFFORT_MISMATCH"],
-    ["effort UNKNOWN from null-effort rollout", { effective: { ...extractEffectiveSettings(
-      fixture("rollout-null-effort.jsonl")), model: request.model, cwd: request.cwd, modelProvider: "openai",
-      sandbox: "read-only" } }, "EFFORT_MISMATCH"],
-    ["effort outside policy range", { effective: { model: request.model, effort: "ultra", sandbox: "read-only",
-      cwd: request.cwd, modelProvider: "openai" } }, "EFFORT_MISMATCH"],
-    ["process tree unconfirmed", { processTreeExitConfirmed: false }, "PROCESS_TREE_UNCONFIRMED"],
-    ["empty thread id", { threadId: "" }, "THREAD_ID_MISSING"],
-    ["empty turn id", { turnId: "" }, "TURN_ID_MISSING"],
-    ["binding for another PR", { reviewBinding: { repo: "ranikun-labs/oh-my-ai", pr: 2,
-      headSha: "1234567890abcdef1234567890abcdef12345678", reviewerId: "r1" } }, "BINDING_MISMATCH"],
-    ["binding for another HEAD", { reviewBinding: { repo: "ranikun-labs/oh-my-ai", pr: 1,
-      headSha: "f".repeat(40), reviewerId: "r1" } }, "BINDING_MISMATCH"],
-    ["binding for another reviewer", { reviewBinding: { repo: "ranikun-labs/oh-my-ai", pr: 1,
-      headSha: "1234567890abcdef1234567890abcdef12345678", reviewerId: "r2" } }, "BINDING_MISMATCH"],
-    ["binding field missing", { reviewBinding: { repo: "ranikun-labs/oh-my-ai", pr: 1, reviewerId: "r1" } }, "BINDING_MALFORMED"],
-    ["binding not an object", { reviewBinding: "r1" }, "BINDING_MALFORMED"],
-    ["binding absent", { reviewBinding: undefined }, "BINDING_MISSING"],
-  ]) {
-    test(`RPL-401 rejects ${label}`, () => {
-      const result = receiptEffortFromRunnerResult(runnerShape(overrides), expectation);
-      assert.deepEqual(result, { ok: false, code });
-      assert.ok(!("finalMessage" in result) && !("usage" in result));
-    });
-  }
-  test("RPL-401 rejects a missing expected review target", () => {
-    const { expectedRepo, ...withoutRepo } = expectation;
-    assert.deepEqual(receiptEffortFromRunnerResult(runnerShape(), withoutRepo), { ok: false, code: "EXPECTED_INVALID" });
-    assert.deepEqual(receiptEffortFromRunnerResult(runnerShape(), { ...expectation, expectedPr: 0 }),
-      { ok: false, code: "EXPECTED_INVALID" });
-    assert.deepEqual(receiptEffortFromRunnerResult(runnerShape(), { ...expectation, expectedReviewerId: "" }),
-      { ok: false, code: "EXPECTED_INVALID" });
-  });
-  test("RPL-401 rejects out-of-range expected effort", () => assert.deepEqual(
-    receiptEffortFromRunnerResult(runnerShape({ effective: { model: request.model, effort: "ultra",
-      sandbox: "read-only", cwd: request.cwd, modelProvider: "openai" } }),
-    { expectedModel: request.model, expectedEffort: "ultra" }), { ok: false, code: "EXPECTED_INVALID" }));
-}
 
 const directory = mkdtempSync(path.join(tmpdir(), "fake-codex-"));
 async function runFake(scenario, timeoutMs, record = true) {

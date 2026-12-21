@@ -276,7 +276,7 @@ ok("AP-003 RPL-326 level rows exist and fixed floor is unchanged", () => {
     "- 필수 체크나 보호 규칙 게이트를 없애거나 약화하는 변경",
     "- 병합 가드가 Owner 확인 경로로 판정하는 파일(보호 규칙 파일·신뢰 루트·`owner_confirm_paths`·보안 키워드). 정본은 `instructions/harness.md` \"보고만 하는 병합\"과 코드(`isOwnerConfirmPath`)다.",
     "- 해당 여부가 애매한 경우 (Owner 확인으로 본다)",
-    "- 독립 검수는 항상 필요하다. 세션 간 전달(relay)은 병합 승인을 만들지 않는다(RPL-296). senior의 MAJOR 규칙도 그대로다.",
+    "- 독립 검수는 권장(ADVISORY 기본)이다. 저장소가 `review.mode=required`를 켜면 같은 HEAD의 승인 판정(GitHub 리뷰 또는 허용된 App check)이 필수다. 검수를 하지 않으면 NOT_RUN/SKIPPED로 적고 PASS·MERGE_READY로 쓰지 않는다. 세션 간 전달(relay)은 병합 승인을 만들지 않는다(RPL-296). senior의 MAJOR 규칙도 그대로다.",
   ];
   const lines = floor.split("\n").map((l) => l.trim()).filter((l) => l.startsWith("- "));
   assert.deepEqual(lines, expected);

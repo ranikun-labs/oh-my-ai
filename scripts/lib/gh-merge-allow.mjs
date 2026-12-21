@@ -12,7 +12,7 @@
 
 import { execFileSync } from "node:child_process";
 import { tokenizeShellWords } from "./gh-api-read-allow.mjs";
-import { isPromotionBranchName, loadActiveBranchPolicy } from "./review-receipt.mjs";
+import { isPromotionBranchName, loadActiveBranchPolicy } from "./merge-boundary.mjs";
 
 const REPO = "ranikun-labs/oh-my-ai";
 const FETCH_TIMEOUT_MS = 4000;

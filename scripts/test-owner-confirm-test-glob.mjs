@@ -2,11 +2,11 @@
 // RPL-540 D1: 일반 가드 테스트(scripts/test-*.mjs)만 Owner 확인 판정에서 뺀다. 회귀 기준 1~7(설계: proposal-dev-merge-protection.md).
 // 보호 규칙 파일·신뢰 루트·검수 기록 테스트·가드 본체는 계속 Owner 확인이어야 한다. 이 파일은 파일 시스템·GitHub 에 접근하지 않는다(정책 파일만 읽는다).
 import assert from "node:assert/strict";
-import * as RR from "./lib/review-receipt.mjs";
+import * as RR from "./lib/merge-boundary.mjs";
 
 const REPO = "ranikun-labs/oh-my-ai";
 const bp = RR.loadBranchPolicy(RR.DEFAULT_POLICY_PATH, { trust: "file" });
-const policy = { ...RR.loadReviewPolicyTrusted(RR.DEFAULT_POLICY_PATH, { trust: "file" }), fresh: true };
+const policy = RR.loadDeltaPolicy(RR.DEFAULT_POLICY_PATH, { trust: "file" });
 const failures = [];
 const check = (name, fn) => {
   try { fn(); console.log(`ok - ${name}`); } catch (e) { failures.push(name); console.log(`FAIL - ${name}: ${e.message}`); }
@@ -32,9 +32,9 @@ check("기준1: 보호 규칙 파일 4개는 계속 Owner 확인이다", () => {
 });
 check("기준1: 신뢰 루트 글롭(검수 기록 모듈·정책·ci·workflows·hooks)은 계속 Owner 확인이다", () => {
   for (const f of [
-    "scripts/review-receipt.mjs",
-    "scripts/lib/review-receipt.mjs",
-    "scripts/lib/review-receipt-merge-guard.mjs",
+    "scripts/merge-boundary.mjs",
+    "scripts/lib/merge-boundary.mjs",
+    "scripts/lib/merge-boundary-guard.mjs",
     "config/review-policy.json",
     "scripts/ci/run-all-tests.mjs",
     ".github/workflows/baseline-all-tests.yml",
@@ -43,8 +43,8 @@ check("기준1: 신뢰 루트 글롭(검수 기록 모듈·정책·ci·workflows
 });
 
 // 기준 2: 검수 기록 테스트와 보호 규칙 계약 테스트는 계속 Owner 확인이다.
-check("기준2: test-git-rules-contract.mjs 와 test-review-receipt*.mjs 는 계속 Owner 확인이다", () => {
-  for (const f of ["scripts/test-git-rules-contract.mjs", "scripts/test-review-receipt.mjs", "scripts/test-review-receipt-external.mjs", "scripts/test-review-receipt-agent-binding.mjs"]) {
+check("기준2: test-git-rules-contract.mjs 와 test-merge-boundary*.mjs 는 계속 Owner 확인이다", () => {
+  for (const f of ["scripts/test-git-rules-contract.mjs", "scripts/test-merge-boundary.mjs", "scripts/test-merge-boundary-external.mjs", "scripts/test-merge-boundary-agent-binding.mjs"]) {
     assert.equal(RR.isOwnerConfirmPath(f, policy), true, f);
     assert.equal(RR.ownerTestGlobExcluded(f, policy.delta), false, f);
   }
@@ -59,7 +59,7 @@ check("기준3: test-jira-ticket-duplicate-guard.mjs 는 Owner 확인이 아니�
 
 // 기준 4: 가드 본체·훅·push 가드는 계속 Owner 확인이다.
 check("기준4: scripts/lib/*guard*.mjs 와 push-guard-hook.mjs 는 계속 Owner 확인이다", () => {
-  for (const f of ["scripts/lib/jira-tracking-guard.mjs", "scripts/lib/review-receipt-merge-guard.mjs", "scripts/lib/approval-level-guard.mjs", "scripts/push-guard-hook.mjs", "scripts/lib/push-guard.mjs"]) {
+  for (const f of ["scripts/lib/jira-tracking-guard.mjs", "scripts/lib/merge-boundary-guard.mjs", "scripts/lib/approval-level-guard.mjs", "scripts/push-guard-hook.mjs", "scripts/lib/push-guard.mjs"]) {
     assert.equal(RR.isOwnerConfirmPath(f, policy), true, f);
   }
 });
@@ -92,15 +92,16 @@ check("기준6: 키가 빈 배열이면 제외가 없어 가드 테스트도 기
 });
 
 // 기준 7: 외부 gate 검수의 보호 경로 거부 결과는 그대로다.
-const cover = (paths, grade = "gate") => RR.externalCoverProblem({ repo: REPO, base: "dev", policy, branchPolicy: bp, grade, prGrade: grade, changedPaths: paths });
-check("기준7: 보호 규칙 테스트·신뢰 루트·가드 본체가 섞이면 외부 gate 검수는 Owner 보호 경로로 거부한다", () => {
-  for (const paths of [["scripts/test-git-rules-contract.mjs"], ["config/review-policy.json"], ["scripts/lib/review-receipt-merge-guard.mjs"], ["scripts/push-guard-hook.mjs"], ["scripts/test-review-receipt.mjs"]]) {
+// RPL-401: 검수 외부 허용이 없어졌으므로 보호 경로 판정 결과만 본다.
+const cover = (paths) => (paths.some((p) => RR.isOwnerConfirmPath(p, policy)) ? "Owner 확인 경로" : null);
+check("기준7: 보호 규칙 테스트·신뢰 루트·가드 본체가 섞이면 Owner 보호 경로로 판정한다", () => {
+  for (const paths of [["scripts/test-git-rules-contract.mjs"], ["config/review-policy.json"], ["scripts/lib/merge-boundary-guard.mjs"], ["scripts/push-guard-hook.mjs"], ["scripts/test-merge-boundary.mjs"]]) {
     const r = cover(paths);
     assert.notEqual(r, null, paths.join(","));
     assert.match(r, /Owner 확인 경로/, paths.join(","));
   }
 });
-check("기준7: 일반 가드 테스트만 바뀐 gate 외부 검수는 Owner 보호 거부가 아니다", () => {
+check("기준7: 일반 가드 테스트만 바뀐 PR 은 Owner 보호 거부가 아니다", () => {
   const r = cover(["scripts/test-jira-ticket-duplicate-guard.mjs"]);
   assert.doesNotMatch(String(r), /Owner 확인 경로/);
 });
@@ -117,15 +118,9 @@ check("MAJOR-2: 제외되는 -check·pre-push 테스트도 boundary 다(FAIL→P
     assert.equal(RR.isBoundaryPath(f, policy.delta), true, f);
   }
 });
-check("MAJOR-2: 제외된 테스트만 바뀐 standard 외부 검수는 경계 거부된다(FAIL→PASS)", () => {
-  const r = RR.externalCoverProblem({ repo: REPO, base: "dev", policy, branchPolicy: bp, grade: "standard", prGrade: "standard", changedPaths: ["scripts/test-jira-tracking-pre-push.mjs"] });
-  assert.notEqual(r, null);
-  assert.match(r, /안전 경계/);
-});
-
 // 설계 기준 확인: 이 PR 의 변경 파일은 새 정책으로도 Owner 확인이다(자기 예외 금지).
-check("자기 PR: review-receipt.mjs 와 review-policy.json 은 새 정책으로도 Owner 확인이다", () => {
-  assert.equal(RR.isOwnerConfirmPath("scripts/lib/review-receipt.mjs", policy), true);
+check("자기 PR: merge-boundary.mjs 와 review-policy.json 은 새 정책으로도 Owner 확인이다", () => {
+  assert.equal(RR.isOwnerConfirmPath("scripts/lib/merge-boundary.mjs", policy), true);
   assert.equal(RR.isOwnerConfirmPath("config/review-policy.json", policy), true);
 });
 

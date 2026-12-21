@@ -77,8 +77,8 @@ await check("가드: 보호 경로 목록은 정책 파일 4개를 모두 포함
   }
 });
 // RPL-541 보호 경로 정본 교체: 정책 파일(owner_confirm_paths·신뢰 루트·경계 키워드) 기반 판정으로 바뀌어야 한다.
-await check("보호 경로 정본: hooks·review-receipt·workflow·정책 파일은 보호, 일반 문서는 비보호", () => {
-  for (const p of ["hooks/x.sh", "scripts/lib/review-receipt.mjs", ".github/workflows/a.yml", "config/review-policy.json"]) {
+await check("보호 경로 정본: hooks·merge-boundary·workflow·정책 파일은 보호, 일반 문서는 비보호", () => {
+  for (const p of ["hooks/x.sh", "scripts/lib/merge-boundary.mjs", ".github/workflows/a.yml", "config/review-policy.json"]) {
     assert.equal(isProtectedAutoPath(p), true, `보호여야 함: ${p}`);
   }
   assert.equal(isProtectedAutoPath("docs/readme.md"), false);

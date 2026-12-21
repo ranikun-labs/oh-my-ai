@@ -4,12 +4,12 @@
 // - 이 모듈은 네트워크·API Key·실제 모델 호출을 하지 않는다. 실제 호출은 호출자가 주입한 transport 가 한다(테스트는 가짜 transport).
 // - 실행 전 가드가 모두 통과해야 transport 를 부른다. 하나라도 실패하면 호출하지 않는다(fail-closed).
 // - 결과는 항상 advisory 다. 이 PoC 는 독립 검수 증거로 인정하지 않는다. 인정 조건은 evaluateEvidenceAcceptance 로만 계산한다(정책 파일은 바꾸지 않는다).
-// - 외부 검수 인정 조건(externalCoverProblem)과 Review Receipt 는 건드리지 않는다.
+// - 병합 경계(merge-boundary)와 검수 증명 체계는 이 PoC 가 건드리지 않는다(RPL-401 에서 영수증은 제거됨).
 
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-// 보호 경로 판정 정본(RPL-541). 읽기 전용으로만 쓴다. review-receipt.mjs 자체는 수정하지 않는다.
-import { isOwnerConfirmPath, isBoundaryPath } from "./review-receipt.mjs";
+// 보호 경로 판정 정본(RPL-541). 읽기 전용으로만 쓴다. merge-boundary.mjs 자체는 수정하지 않는다.
+import { isOwnerConfirmPath, isBoundaryPath } from "./merge-boundary.mjs";
 
 export const AUTO_REVIEW_ENV = "HARNESS_AUTO_REVIEW";
 export const AUTO_REVIEW_MODES = Object.freeze(["MANUAL", "AUTO"]);

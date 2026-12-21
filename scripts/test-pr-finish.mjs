@@ -2,7 +2,7 @@
 // RPL-330: pr-finish 테스트. 가짜 gh만 사용하며 실제 GitHub에는 접근하지 않는다.
 import assert from "node:assert/strict";
 import { finishPr, parseArgs, parseSchedule, exitCodeFor, renderText, EXIT } from "./pr-finish.mjs";
-import { loadBranchPolicy } from "./lib/review-receipt.mjs";
+import { loadBranchPolicy } from "./lib/merge-boundary.mjs";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,8 +26,8 @@ function fake({ prs, runs, statuses = [[]] }) {
     throw new Error(`unexpected ${args}`);
   };
   let slept = 0;
-  // RPL-366: 영수증 검증은 test-review-receipt.mjs에서 따로 검증한다. 여기서는 CI·병합 로직만 본다.
-  return { gh, calls, sleep: async () => { slept++; }, slept: () => slept, verifyReceipt: () => ({ ok: true }) };
+  // RPL-401: 병합 경계 판정은 test-merge-boundary.mjs 가 검증한다. 여기서는 CI·병합 로직만 본다.
+  return { gh, calls, sleep: async () => { slept++; }, slept: () => slept, verifyBoundary: () => ({ ok: true }) };
 }
 const pr = (o = {}) => ({ state: "open", base: { ref: "master" }, head: { sha: SHA }, mergeable: true, ...o });
 const run = (name, status, conclusion = null) => ({ name, status, conclusion });
@@ -53,36 +53,31 @@ await t("CI 대기 중 base SHA 만 바뀌어도 병합하지 않는다", async 
   assert.equal((await finishPr(base, f)).stopped_reason, "base_changed");
   assert.equal(merges(f).length, 0);
 });
-await t("병합 직전 영수증을 현재 base 로 다시 검증해 거부되면 병합하지 않는다", async () => {
+await t("병합 직전 경계를 현재 base 로 다시 검증해 거부되면 병합하지 않는다", async () => {
   const f0 = fake({ prs: [pr({ base: { ref: "dev", sha: "1".repeat(40) } })], runs: [[run("ci", "completed", "success")]] });
   let calls = 0;
-  const f = { ...f0, verifyReceipt: () => (++calls === 1 ? { ok: true } : { ok: false, stopped_reason: "review_receipt_rejected", message: "재검증 거부" }) };
+  const f = { ...f0, verifyBoundary: () => (++calls === 1 ? { ok: true } : { ok: false, stopped_reason: "boundary_refused", message: "재검증 거부" }) };
   const r = await finishPr(base, f);
-  assert.equal(r.stopped_reason, "review_receipt_rejected");
+  assert.equal(r.stopped_reason, "boundary_refused");
   assert.equal(merges(f).length, 0);
   assert.equal(calls, 2);
 });
 
-await t("RPL-366 F-02: CI 대기 중 하네스 dev SHA 가 바뀌면 병합 직전 검증이 새 SHA 로 다시 판정하고 병합하지 않는다", async () => {
+await t("RPL-401: 병합 직전 경계 판정은 CI 대기 뒤 현재 base 와 SHA 로 다시 호출되고, 거부되면 병합하지 않는다", async () => {
   const f0 = fake({ prs: [pr()], runs: [[run("ci", "completed", "success")]] });
-  const first = "d".repeat(40);
-  const second = "e".repeat(40);
-  let lookups = 0;
   const seen = [];
   const f = {
     ...f0,
-    harnessDevShaLookup: () => (lookups++ === 0 ? first : second),
-    verifyReceipt: (args) => {
-      seen.push(args.harnessDevSha);
-      return args.harnessDevSha === first
-        ? { ok: true }
-        : { ok: false, stopped_reason: "review_receipt_policy_invalid", message: "하네스 dev 최신성 불일치" };
+    verifyBoundary: (args) => {
+      seen.push({ base: args.base, baseSha: args.baseSha, sha: args.sha });
+      return seen.length === 1 ? { ok: true } : { ok: false, stopped_reason: "boundary_refused", message: "병합 직전 거부" };
     },
   };
   const r = await finishPr(base, f);
-  assert.deepEqual(seen, [first, second], "최종 검증은 병합 직전에 다시 조회한 하네스 dev SHA 를 받아야 한다");
-  assert.equal(r.stopped_reason, "review_receipt_policy_invalid");
-  assert.equal(merges(f).length, 0, "최종 검증이 거부되면 병합 요청이 0건이어야 한다");
+  assert.equal(seen.length, 2, "시작 시와 병합 직전에 두 번 판정해야 한다");
+  assert.equal(seen[1].sha, seen[0].sha);
+  assert.equal(r.stopped_reason, "boundary_refused");
+  assert.equal(merges(f).length, 0, "최종 판정이 거부되면 병합 요청이 0건이어야 한다");
 });
 await t("시작 시 SHA 불일치는 병합하지 않는다", async () => {
   const f = fake({ prs: [pr({ head: { sha: OTHER } })], runs: [[]] });
@@ -202,7 +197,7 @@ function pagedFake(all, totalCount = all.length, statusBody = { statuses: [] }) 
     if (path.endsWith("/status")) return JSON.stringify(statusBody);
     throw new Error(`unexpected ${args}`);
   };
-  return { gh, calls, sleep: async () => {}, verifyReceipt: () => ({ ok: true }) };
+  return { gh, calls, sleep: async () => {}, verifyBoundary: () => ({ ok: true }) };
 }
 const many = (n, failAt = -1) => Array.from({ length: n }, (_, i) => run(`c${i}`, "completed", i === failAt ? "failure" : "success"));
 
@@ -282,11 +277,10 @@ await t("RPL-342: 병합 실패 경로에는 후속 안내가 없고 종료 코�
 
 // RPL-460: 강도 증거 부족(EVIDENCE_INSUFFICIENT)은 일반 검수 거부(23)와 구분되는 전용 종료 코드로 보고된다. 알 수 없는 사유로 묻히지 않는다.
 {
-  const r = { pr: 7, reviewed_sha: SHA, merged: false, merge_sha: null, stopped_reason: "review_receipt_evidence_insufficient" };
-  assert.equal(exitCodeFor(r), EXIT.review_receipt_evidence_insufficient);
-  assert.equal(EXIT.review_receipt_evidence_insufficient, 25);
-  assert.notEqual(EXIT.review_receipt_evidence_insufficient, EXIT.review_receipt_insufficient);
-  n++; console.log("ok - RPL-460: 증거 부족 사유는 전용 종료 코드 25로 보고된다");
+  const r = { pr: 7, reviewed_sha: SHA, merged: false, merge_sha: null, stopped_reason: "boundary_refused" };
+  assert.equal(exitCodeFor(r), EXIT.boundary_refused);
+  assert.equal(EXIT.boundary_refused, 19);
+  n++; console.log("ok - RPL-401: 병합 경계 거부는 전용 종료 코드 19로 보고된다");
 }
 
 // RPL-522: CI 대기 일정. sleep 인자를 기록해 간격 순서·상한·하위 호환을 검증한다. 실제 대기는 하지 않는다.

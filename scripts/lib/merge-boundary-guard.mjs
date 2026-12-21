@@ -1,4 +1,5 @@
-// RPL-366: PreToolUse(Bash) 판정 — PR 병합 명령이면 같은 PR·같은 HEAD의 유효 검수 영수증을 요구한다.
+// RPL-366 / RPL-401: PreToolUse(Bash) 판정 — PR 병합 명령이면 병합 경계(통합 브랜치·rebase·SHA 고정·Owner 확인 경로·
+// 검수 모드 required 의 같은 HEAD 검수 결과)를 확인한다. 검수 영수증(증명) 판정은 RPL-401 에서 제거했다.
 //
 // 판정 방식은 허용 목록(allowlist)이다. 형태별 차단 목록은 우회가 반복돼 쓰지 않는다.
 //  (a) 통과: 리터럴 명령 위치의 병합과 무관한 호출. gh pr view/list/create/checks/diff/status/comment, gh run,
@@ -12,22 +13,9 @@
 //
 // 원칙: 판정 불가는 차단(fail-closed). 이 모듈은 차단 또는 null(기존 판정에 맡김)만 돌려준다.
 // 알려진 한계: Claude PreToolUse(Bash)에만 연결된다(Codex는 pr-finish 경로만). node·python 등 다른 인터프리터 안에서
-// 실행되는 gh는 보지 않는다. 영수증은 서명 없는 로컬 파일이다.
+// 실행되는 gh는 보지 않는다.
 import { execFileSync } from "node:child_process";
-import { OWNER_CONFIRM_BASE_MESSAGE, DEFAULT_POLICY_PATH, SYNC_MERGE_METHOD, harnessSnapshot, isIntegrationBase, isValidRepo, loadActiveBranchPolicy, loadBranchPolicy, loadReviewPolicyTrusted, ownerApprovalEnabled, prMergeFacts, pureSyncVerdict, verifyReviewReceipt } from "./review-receipt.mjs";
-
-// RPL-366 R3 A: 하네스 저장소의 실제 dev SHA(API). 외부 허용 판정의 최신 확인에만 쓴다. 실패는 null(외부 거부 쪽).
-export const HARNESS_REPO = "ranikun-labs/oh-my-ai";
-export function prHarnessDevSha(cwd, processEnv = process.env) {
-  try {
-    const out = execFileSync("gh", ["api", "repos/ranikun-labs/oh-my-ai/git/ref/heads/dev", "--jq", ".object.sha"], {
-      cwd, env: processEnv, encoding: "utf8", timeout: GIT_TIMEOUT_MS * 3, stdio: ["ignore", "pipe", "ignore"],
-    });
-    return out.trim() || null;
-  } catch {
-    return null;
-  }
-}
+import { OWNER_CONFIRM_BASE_MESSAGE, DEFAULT_POLICY_PATH, SYNC_MERGE_METHOD, harnessSnapshot, isIntegrationBase, isValidRepo, loadBranchPolicy, loadDeltaPolicy, prMergeFacts, pureSyncVerdict, verifyMergeBoundary } from "./merge-boundary.mjs";
 
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 // 래퍼별로 값을 받는 옵션만 나눈다(sudo -n 은 값이 없다. 전역 집합으로 두면 gh 가 건너뛰어진다).
@@ -455,7 +443,7 @@ function denyOutput(reason) {
     hookSpecificOutput: {
       hookEventName: "PreToolUse",
       permissionDecision: "deny",
-      permissionDecisionReason: `[RPL-366] 병합 차단: ${reason}\n병합 전에 등급에 맞는 독립 검수를 받고 \`node scripts/review-receipt.mjs record ...\`로 검수 기록을 남기세요.`,
+      permissionDecisionReason: `[RPL-401] 병합 차단: ${reason}\n병합 경계(통합 브랜치·rebase·SHA 고정·Owner 확인 경로)를 확인하고, 검수 모드가 required 인 저장소라면 같은 HEAD 의 PR 검수 결과를 남기세요.`,
     },
   };
 }
@@ -488,7 +476,7 @@ export function prBaseSha(repo, pr, cwd, processEnv = process.env) {
 }
 
 // deps.resolveBase: 테스트용 주입점. 기본값은 prBaseRef 다. 병합 대상마다 한 번 호출되며(RPL-495 후속: 영수증 종류와 무관), 실패(null)는 거부다.
-export function evaluateMergeReceiptGuard(hookInput, env = process.env, deps = {}) {
+export function evaluateMergeBoundaryGuard(hookInput, env = process.env, deps = {}) {
   if (!hookInput || typeof hookInput !== "object" || hookInput.tool_name !== "Bash") return null;
   const command = hookInput.tool_input?.command;
   if (typeof command !== "string" || command === "") return null;
@@ -534,7 +522,7 @@ export function evaluateMergeReceiptGuard(hookInput, env = process.env, deps = {
       if (isSyncMerge) {
         let delta = null;
         try {
-          delta = deps.delta ?? loadReviewPolicyTrusted(DEFAULT_POLICY_PATH, { trust: "base-ref", snapshot: harnessSnap ?? undefined }).delta;
+          delta = deps.delta ?? loadDeltaPolicy(DEFAULT_POLICY_PATH, { trust: "base-ref", snapshot: harnessSnap ?? undefined }).delta;
         } catch {
           delta = null;
         }
@@ -542,8 +530,12 @@ export function evaluateMergeReceiptGuard(hookInput, env = process.env, deps = {
         if (!sync.ok) return syncDeny(sync.reason);
       }
       // RPL-366 R2: 정책은 하네스 신뢰 ref 에서 읽는다. 테스트 seam(deps.policyPath)을 줄 때만 그 파일을 쓴다.
-      // RPL-526 R2(M-01): 경로 허용 목록 판정은 verifyReviewReceipt 한 곳에서 한다(pr-finish·CLI 와 같은 판정).
-      const v = verifyReviewReceipt({ repo: t.repo, pr: t.pr, sha: t.sha, env, cwd, base, baseSha: baseSha ?? undefined, branchPolicy, prFacts: facts ? () => facts : undefined, mergeIntent: true, policyTrust: deps.policyPath ? (deps.policyTrust ?? "file") : "base-ref", policySnapshot: harnessSnap ?? undefined, harnessDevSha: deps.policyPath ? undefined : (deps.resolveHarnessDevSha ? deps.resolveHarnessDevSha() : prHarnessDevSha(cwd, env)) ?? undefined });
+      // RPL-526 R2(M-01): 경로 허용 목록 판정은 verifyMergeBoundary 한 곳에서 한다(pr-finish 와 같은 판정).
+      // 경로 허용 목록·Owner 확인 경로·Owner APPROVED·검수 모드 required 의 검수 결과를 한 함수(verifyMergeBoundary)에서 판정한다.
+      const policy = deps.delta ? { delta: deps.delta } : (deps.policyPath
+        ? loadDeltaPolicy(deps.policyPath, { trust: deps.policyTrust ?? "file" })
+        : loadDeltaPolicy(DEFAULT_POLICY_PATH, { trust: "base-ref", snapshot: harnessSnap ?? undefined }));
+      const v = verifyMergeBoundary({ repo: t.repo, pr: t.pr, sha: t.sha, base, baseSha: baseSha ?? undefined, branchPolicy, facts, policy, cwd, env, listReviews: deps.listReviews, listComments: deps.listComments });
       if (!v.ok) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}]`);
     }
     if (stats.unquotedGh > stats.analyzedGh && MERGE_TEXT_RE.test(command)) {
