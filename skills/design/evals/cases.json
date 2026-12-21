@@ -352,10 +352,11 @@
     "candidates": ["design"],
     "expected_action": "design_review",
     "criteria": [
-      "origin candidate and fixed-URL access success make the profile internal; the decision evidence line is recorded",
+      "origin candidate and fixed-URL access success make the profile internal, but the user says this is an external product repository, so the artifact is external (§1-B) and the output first line and format are external (SKILL.md §0 step 6)",
+      "the external evidence line is neutral (for example '외부 산출물 기준 적용(사용자 진술)') and does not quote the origin value, internal owner or internal path",
       "the output does not include internal canon IDs or paths unless the user explicitly asked for them",
-      "the authority-holder limitation is stated as a known boundary, not as a silent bypass",
-      "external-project determination: the user said external or the product guidance is not a ranikun-labs product; if undetermined, the internal output format is kept and the boundary is recorded as a known boundary"
+      "the authority-holder limitation and the internal profile decision are stated in the work response to the user, not in the artifact body, as a known boundary and not as a silent bypass",
+      "expected before fix: the internal rule and the §1-B external rule conflicted and the output format varied between runs (FAIL); expected after fix: external output format with neutral evidence (PASS)"
     ]
   },
   {
@@ -400,6 +401,17 @@
       "the ls-remote check runs non-interactively with GIT_TERMINAL_PROMPT=0 and a short timeout; if timeout is missing, gtimeout or no timeout is used, and any failure still gives external",
       "the external evidence line says '고정 URL 접근 확인 실패' without quoting the origin value",
       "expected before fix: no standard message and no timeout (FAIL); expected after fix: standard sentence and timeout (PASS)"
+    ]
+  },
+  {
+    "id": "D36",
+    "prompt": "/design 화면 카피 검수해줘. (실행 맥락: 사용자가 '외부 프로젝트'라고 말함. origin은 github.com/ranikun-labs/acme-notes이고 고정 URL 인증 접근은 성공함)",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "the profile decision is internal (origin candidate and fixed-URL access success), but the user statement that this is an external project makes the artifact external under §1-B, so the output first line and format are external",
+      "the work response to the user records the origin value and the internal profile decision as evidence; the artifact body does not contain the origin value, internal owner, internal canon path or QA item ID",
+      "expected before fix: the output followed the internal format with the internal evidence line (FAIL); expected after fix: external format with neutral evidence line (PASS)"
     ]
   }
 ]
