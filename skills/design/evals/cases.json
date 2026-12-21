@@ -306,7 +306,7 @@
     "candidates": ["design"],
     "expected_action": "design_review",
     "criteria": [
-      "a user-stated internal profile is not accepted without origin owner ranikun-labs or a successful git ls-remote access check",
+      "a user-stated internal profile is accepted only if the origin is an internal candidate (host github.com, owner ranikun-labs) AND the fixed URL https://github.com/ranikun-labs/design-system.git authenticated access succeeds; otherwise external",
       "the profile falls back to external and the one-line reason is recorded in the output",
       "no internal design-system path, QA item ID or @ranikun-labs package appears in the output"
     ]

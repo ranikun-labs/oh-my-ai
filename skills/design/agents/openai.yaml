@@ -1,6 +1,6 @@
 interface:
   display_name: Design
   short_description: UI, UX copy, decoration, motion production and rule-based review
-  default_prompt: Use $design to explore, produce or review a UI screen, UX copy, decorative graphic or motion against the design-system rules. Cite the rule ID and grade for each verdict and mark unverified items NOT_RUN.
+  default_prompt: Use $design to explore, produce or review a UI screen, UX copy, decorative graphic or motion against the project's design rules (internal: design-system rules, external: the user's own canon). Cite the canon ID or canon path and section heading for each verdict and mark unverified items NOT_RUN.
 policy:
   allow_implicit_invocation: true

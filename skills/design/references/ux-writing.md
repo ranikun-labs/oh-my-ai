@@ -1,6 +1,6 @@
 # UX 문구 작업 참조
 
-정본: design-system `docs/rules/ux-writing.md` (규칙 목록은 `docs/rules/README.md`).
+정본(internal): design-system `docs/rules/ux-writing.md`. external이면 사용자 정본의 UX Writing 절 (규칙 목록은 `docs/rules/README.md`).
 
 이 파일은 경로와 판단 기준만 둔다. 말투·금지어·상태별 틀의 구체 문구는 정본에서 읽는다.
 
@@ -10,7 +10,7 @@
 2. 정본의 상태별 틀을 고른다. 틀에 없는 상태는 임의로 만들지 말고 `UNKNOWN`으로 적는다.
 3. 금지어와 내부 용어(기술 용어, 시스템 사정)가 없는지 본다. 이 항목은 필수다.
 4. 말투(짧게, 다음 행동 하나, 사용자 탓 금지)는 정성 판단이다. 권장으로 보고 예외 근거는 화면 README에 남긴다.
-5. 같은 뜻 안내 문장을 한 화면에 반복하지 않는다(`docs/06-qa-checklist.md` D2, 문구 검토).
+5. 같은 뜻 안내 문장을 한 화면에 반복하지 않는다(internal: `docs/06-qa-checklist.md` D2, 문구 검토. external이면 사용자 정본 절).
 
 ## 검수 시 주의
 

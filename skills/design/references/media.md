@@ -1,6 +1,6 @@
 # 미디어·영상 작업 참조
 
-design-system 정본에는 미디어·영상 전용 규칙 문서가 확인되지 않았다(`docs/rules/` 목록에 없음).
+(internal) design-system 정본에는 미디어·영상 전용 규칙 문서가 확인되지 않았다(`docs/rules/` 목록에 없음).
 
 ## 현재 처리
 
