@@ -37,7 +37,7 @@ const readyCapabilities = {
 const restartChildIndex = process.argv.indexOf("--restart-child");
 if (restartChildIndex !== -1) {
   const [phase, ledgerStateFile] = process.argv.slice(restartChildIndex + 1);
-  const runtimeEvidence = { jira_site_origin: "https://jira.example" };
+  const runtimeEvidence = { jira_site_origin: "https://jira.example", jira_site_origin_source: "mcp_resource" };
   if (phase === "consume") {
     const adapter = createFakeJiraMcpAdapter({
       runtime: "codex", capabilities: readyCapabilities, runtime_evidence: runtimeEvidence,
@@ -71,7 +71,7 @@ for (const scenario of fixture.scenarios) {
   const adapter = createFakeJiraMcpAdapter({
     runtime: scenario.runtime ?? "codex",
     capabilities: scenario.capabilities === "ready" ? readyCapabilities : scenario.capabilities,
-    runtime_evidence: { jira_site_origin: "https://jira.example" },
+    runtime_evidence: { jira_site_origin: "https://jira.example", jira_site_origin_source: "mcp_resource" },
     search: () => {
       searchCalls += 1;
       if (scenario.search === "throw") throw new Error("fixture search failure");
@@ -117,7 +117,7 @@ for (const scenario of fixture.scenarios) {
   const run = async (metadataOverrides) => {
     let seen = null; let creates = 0; let searches = 0;
     const adapter = createFakeJiraMcpAdapter({
-      runtime: "codex", capabilities: readyCapabilities, runtime_evidence: { jira_site_origin: "https://jira.example" },
+      runtime: "codex", capabilities: readyCapabilities, runtime_evidence: { jira_site_origin: "https://jira.example", jira_site_origin_source: "mcp_resource" },
       search: () => { searches += 1; return { status: "none" }; },
       create: (request) => { creates += 1; seen = request; return { kind: "created", key: "RPL-22", url: "https://jira.example/browse/RPL-22", project: "RPL", summary: "MCP-backed Jira Create Workflow" }; },
     });
@@ -134,7 +134,7 @@ for (const scenario of fixture.scenarios) {
   for (const field of CONTRACT_FIELDS) assert.ok(d.includes(`## ${field}\n`), `14개 계약 필드 보존: ${field}`);
   // 카드는 승인 Preview에 묶인다: 카드 내용이 다르면 preview_id도 다르다(승인 뒤 변경 불가).
   // attempt_id가 해시에 섞이므로 시도와 무관한 payload 본문(attempt_id 제외)으로 비교한다.
-  const previewFor = (c) => { const st = beginJiraTicketCreateWorkflow({ runtime: "codex", contract, metadata: { ...metadata, ...(c ? { card: c } : {}) }, capabilities: readyCapabilities, runtime_evidence: { jira_site_origin: "https://jira.example" } }).state; const { attempt_id, ...rest } = jiraWorkflow.previewPayload(st, { status: "none" }); return JSON.stringify(rest); };
+  const previewFor = (c) => { const st = beginJiraTicketCreateWorkflow({ runtime: "codex", contract, metadata: { ...metadata, ...(c ? { card: c } : {}) }, capabilities: readyCapabilities, runtime_evidence: { jira_site_origin: "https://jira.example", jira_site_origin_source: "mcp_resource" } }).state; const { attempt_id, ...rest } = jiraWorkflow.previewPayload(st, { status: "none" }); return JSON.stringify(rest); };
   assert.notEqual(previewFor(card), previewFor({ ...card, now: "🟢 진행 중" }), "카드 변경은 Preview 해시를 바꾼다");
   assert.notEqual(previewFor(card), previewFor(null), "카드 유무는 Preview 해시를 바꾼다");
   // 카드가 일부만 있으면 Search·Create 전에 멈춘다.
@@ -172,7 +172,7 @@ for (const scenario of fixture.scenarios) {
     const adapter = createFakeJiraMcpAdapter({
       runtime: "codex",
       capabilities: readyCapabilities,
-      runtime_evidence: { jira_site_origin: "https://jira.example" },
+      runtime_evidence: { jira_site_origin: "https://jira.example", jira_site_origin_source: "mcp_resource" },
       search: () => ({ status: "none" }),
       create: (request) => {
         createCount += 1;
@@ -216,7 +216,7 @@ for (const scenario of fixture.scenarios) {
     const adapter = createFakeJiraMcpAdapter({
       runtime: "codex",
       capabilities: readyCapabilities,
-      runtime_evidence: { jira_site_origin: "https://jira.example" },
+      runtime_evidence: { jira_site_origin: "https://jira.example", jira_site_origin_source: "mcp_resource" },
       search: () => { searchCalls += 1; return { status: "none" }; },
       create: () => { createCalls += 1; return { kind: "created", key: "RPL-40", url: "https://jira.example/browse/RPL-40", project: "RPL", summary: "MCP-backed Jira Create Workflow" }; },
     });
@@ -234,7 +234,7 @@ for (const scenario of fixture.scenarios) {
 // 레거시 Preview 승인은 한 번만 Create를 허가한다. 발행된 Preview를 두 번 소비하거나 발행 전 승인을 받으면 안 된다.
 {
   const legacyAdapterCaps = readyCapabilities;
-  const runtimeEvidence = { jira_site_origin: "https://jira.example" };
+  const runtimeEvidence = { jira_site_origin: "https://jira.example", jira_site_origin_source: "mcp_resource" };
   const previewState = () => {
     const begun = beginJiraTicketCreateWorkflow({ runtime: "codex", contract, metadata, capabilities: legacyAdapterCaps, runtime_evidence: runtimeEvidence });
     return applyJiraSearchResult(begun.state, { status: "none", tool_call_count: 1 });
@@ -270,7 +270,7 @@ for (const scenario of fixture.scenarios) {
 // 회귀(MAJOR): 승인 ID는 시도(attempt)에 묶여야 한다. 내용이 같은 Preview는 시도 A·B에서 같은 preview_id를 가지므로,
 // 시도 A의 승인이 시도 B의 Create를 허가하면 안 된다. (재현: 같은 내용, 서로 다른 시도)
 {
-  const runtimeEvidence = { jira_site_origin: "https://jira.example" };
+  const runtimeEvidence = { jira_site_origin: "https://jira.example", jira_site_origin_source: "mcp_resource" };
   const publishedPreview = () => {
     const begun = beginJiraTicketCreateWorkflow({ runtime: "codex", contract, metadata, capabilities: readyCapabilities, runtime_evidence: runtimeEvidence });
     return applyJiraSearchResult(begun.state, { status: "none", tool_call_count: 1 });
@@ -295,7 +295,7 @@ for (const scenario of fixture.scenarios) {
 {
   let adapterCalls = 0;
   const adapter = createFakeJiraMcpAdapter({
-    runtime: "codex", capabilities: readyCapabilities, runtime_evidence: { jira_site_origin: "https://jira.example" },
+    runtime: "codex", capabilities: readyCapabilities, runtime_evidence: { jira_site_origin: "https://jira.example", jira_site_origin_source: "mcp_resource" },
     search: () => ({ status: "none" }),
     create: () => {
       adapterCalls += 1;
@@ -312,7 +312,7 @@ for (const scenario of fixture.scenarios) {
 }
 
 // Reproduction helpers: drive the pure stages to the point where Create is next.
-const SITE_EVIDENCE = { jira_site_origin: "https://jira.example" };
+const SITE_EVIDENCE = { jira_site_origin: "https://jira.example", jira_site_origin_source: "mcp_resource" };
 function stateAwaitingCreate() {
   let step = jiraWorkflow.beginJiraTicketCreateWorkflow({ runtime: "codex", contract, metadata, capabilities: readyCapabilities, runtime_evidence: SITE_EVIDENCE });
   step = jiraWorkflow.applyJiraSearchResult(step.state, { status: "none", tool_call_count: 1 });

@@ -16,7 +16,7 @@ process.env.OH_MY_AI_JIRA_TASK83_LEDGER_DIR = fs.mkdtempSync(path.join(os.tmpdir
 
 const fixture = JSON.parse(fs.readFileSync(new URL("../fixtures/jira-ticket/task-83-path-fixtures.json", import.meta.url), "utf8"));
 const contract = Object.fromEntries(CONTRACT_FIELDS.map((f) => [f, f === "Summary" ? "§8.3 일반 Task 경로 테스트" : `Verified ${f}`]));
-const SITE = { jira_site_origin: "https://jira.example" };
+const SITE = { jira_site_origin: "https://jira.example", jira_site_origin_source: "mcp_resource" };
 const CAPS = {
   "jira.search": { available: true, connection_verified: true },
   "jira.create": { available: true, connection_verified: true },

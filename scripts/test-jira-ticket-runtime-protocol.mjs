@@ -19,7 +19,7 @@ const fixture = JSON.parse(fs.readFileSync(new URL("../fixtures/jira-ticket/runt
 const contract = Object.fromEntries(CONTRACT_FIELDS.map((field) => [field, field === "Summary" ? "Runtime protocol ticket" : `Verified ${field}`]));
 const metadata = { project: "RPL", issue_type: "Task", assignee: "Park", priority: "High", product: "Dev Harness", repository: "aixion1506/oh-my-ai", area: "Jira Workflow", branch: "feat/RPL-21", pr: "#75", current_head: "4a6f967" };
 const capabilities = { "jira.search": { available: true, connection_verified: true }, "jira.create": { available: true, connection_verified: true } };
-const runtimeEvidence = { jira_site_origin: "https://jira.example", adapter: "codex" };
+const runtimeEvidence = { jira_site_origin: "https://jira.example", jira_site_origin_source: "mcp_resource", adapter: "codex" };
 const searchNone = { status: "none", tool_call_count: 1 };
 
 function previewState(overrides = {}) {
@@ -719,5 +719,29 @@ for (const empty of [null, []]) {
   assert.equal(Object.hasOwn(current.required_action.request.verified_fields, "duedate"), false);
 }
 console.log("passed: read-requires-present-concern-and-origin-claims-only-read-fields");
+
+// RPL-568: 수동 입력 Site Origin은 결과 URL이 같은 origin이어도 Create 결과를 확인됨으로 만들지 못한다.
+// 신뢰 출처(mcp_resource)가 있을 때만 verified가 된다. 증거(key·URL)는 보존한다.
+const wrongOrigin = "https://wrong.atlassian.net";
+function createResultWithOriginEvidence(originEvidence) {
+  let s = beginJiraTicketCreateWorkflow({ runtime: "codex", contract, metadata, capabilities, runtime_evidence: originEvidence });
+  s = applyJiraSearchResult(s.state, searchNone);
+  s = applyJiraPreviewApproval(s.state, { status: "approved", preview_id: s.state.preview_id });
+  assert.equal(s.required_action?.type, "jira.create_required");
+  return applyJiraCreateResult(s.state, { kind: "created", tool_call_count: 1, key: "RPL-568", url: `${wrongOrigin}/browse/RPL-568`, project: "RPL", summary: contract.Summary });
+}
+for (const [name, evidence] of [
+  ["manual-source", { jira_site_origin: wrongOrigin, jira_site_origin_source: "manual" }],
+  ["missing-source", { jira_site_origin: wrongOrigin }],
+]) {
+  const result = createResultWithOriginEvidence(evidence);
+  assert.notEqual(result.report.verification_status, "verified", `wrong origin must not verify (${name})`);
+  assert.equal(result.report.verification_status, "not_verifiable", name);
+  assert.equal(result.report.actual_issue_key, "RPL-568", `${name} keeps key evidence`);
+  assert.equal(result.report.actual_issue_url, `${wrongOrigin}/browse/RPL-568`, `${name} keeps URL evidence`);
+}
+const trusted = createResultWithOriginEvidence({ jira_site_origin: wrongOrigin, jira_site_origin_source: "mcp_resource" });
+assert.equal(trusted.report.verification_status, "verified", "mcp_resource origin keeps the verified path");
+console.log("passed: manual-or-missing-origin-source-is-not-verified-RPL-568");
 
 console.log("jira-ticket runtime protocol fixtures passed");

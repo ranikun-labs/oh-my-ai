@@ -17,7 +17,7 @@ process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR ??= mkdtempSync(join(tmpdir(), "jir
 const contract = Object.fromEntries(CONTRACT_FIELDS.map((field) => [field, field === "Summary" ? "Duplicate guard ticket" : `Verified ${field}`]));
 const metadata = { project: "RPL", issue_type: "Task", assignee: "Park", priority: "High", product: "Dev Harness", repository: "aixion1506/oh-my-ai", area: "Jira Workflow", branch: "feat/RPL-21", pr: "#75", current_head: "4a6f967" };
 const capabilities = { "jira.search": { available: true, connection_verified: true }, "jira.create": { available: true, connection_verified: true } };
-const runtime_evidence = { jira_site_origin: "https://jira.example", adapter: "codex" };
+const runtime_evidence = { jira_site_origin: "https://jira.example", jira_site_origin_source: "mcp_resource", adapter: "codex" };
 const searchNone = { status: "none", tool_call_count: 1 };
 const handle = (input) => handleJiraTicketRuntimeInput(input);
 

@@ -9,7 +9,7 @@ import {
 } from "./lib/jira-ticket-create-workflow.mjs";
 
 const contract = Object.fromEntries(CONTRACT_FIELDS.map((f) => [f, f === "Summary" ? "Epic target 생성 테스트" : `Verified ${f}`]));
-const SITE = { jira_site_origin: "https://jira.example" };
+const SITE = { jira_site_origin: "https://jira.example", jira_site_origin_source: "mcp_resource" };
 const CAPABILITY_IDS = ["jira.search", "jira.create", "jira.read", "jira.intent.persist", "jira.origin.persist"];
 const CAPS = Object.fromEntries(CAPABILITY_IDS.map((id) => [id, { available: true, connection_verified: true }]));
 const SEARCH_NONE = { status: "none", tool_call_count: 1 };

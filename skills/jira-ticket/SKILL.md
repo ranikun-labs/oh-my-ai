@@ -145,6 +145,15 @@ Codex·Claude adapters execute the actual MCP/Plugin Tool between these steps
 and return `tool_call_count`, capability evidence, and Jira Site Origin; the
 Core never receives a runtime Tool function name.
 
+Jira Site Origin source (RPL-568): pass the origin as `runtime_evidence.jira_site_origin`
+with `runtime_evidence.jira_site_origin_source`. Only `mcp_resource` (read from the
+connected Atlassian resource, not typed by a person) counts as verification evidence;
+`manual` or a missing source makes the Create result `not_verifiable` even when its
+URL matches the origin. Claude adapter procedure: take the origin from the `url` of
+`getAccessibleAtlassianResources` and use the Create response `self`/`webUrl` only as
+a cross-check, then pass `jira_site_origin_source: "mcp_resource"`. Trade-off: a
+cross-check against the same Create response does not independently prove the origin.
+
 If either capability is unavailable or connection evidence is missing, stop:
 
 ```text
@@ -366,6 +375,9 @@ it is a Create result rather than a search hit. The Key must match
 `/browse/<returned-key>` URL on the Jira Site Origin verified by the Runtime
 Adapter. Also report the normalized Tool Call Count. A partial Key or URL is
 preserved as Evidence but remains `possibly_applied / not_verifiable`.
+A matching URL is not enough: when `jira_site_origin_source` is not `mcp_resource`
+(RPL-568), the result stays `possibly_applied / not_verifiable` while the Key and URL
+are kept as Evidence. A hand-entered Site Origin is never verification evidence.
 
 ## F.1 Execution handoff after verified Create (RPL-225)
 
