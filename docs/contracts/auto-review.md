@@ -8,7 +8,10 @@
 - 기본 경로는 MANUAL(기존 외부 독립 검수)이다. AUTO는 명시 위임이 있을 때만 열린다.
 - 이번 단계에서 하지 않는 것: API Key 등록, 실제 유료 API 호출, GitHub 설정 변경, Required Check 지정, 검수 적격성 정책(`config/review-policy.json`) 변경.
 - 선택형 CI 실증(Owner 2026-12-21, RPL-541 HOLD 해제 범위): `.github/workflows/auto-review-advisory.yml`(PR에 `ai-review` 라벨을 달 때만, 포크 제외)과 `scripts/auto-review-ci.mjs`(Messages API 1회, 재시도 0회)가 추가됐다. 결과는 PR 코멘트 advisory뿐이며 영수증을 쓰지 않고 required check가 아니다. 키 등록과 유료 호출은 Owner 승인 대기이고, 실제 호출은 아직 NOT_RUN이다. 키가 없으면 job은 성공으로 끝나고 NOT_RUN 사유만 남긴다.
-- 보안: 키를 쓰는 스크립트는 PR이 아니라 base 커밋에서 가져온다. 보호 경로가 하나라도 있으면 호출하지 않는다(BLOCKED → MANUAL).
+- 보안(실제 보장 범위): 트리거는 `pull_request_target`이라 워크플로 정의(YAML)는 PR이 아니라 base 브랜치 것이 실행된다. 키를 쓰는 스크립트도 base 커밋에서 가져오고, PR head는 git 객체로만 fetch해 diff 계산에만 쓴다(head 코드 실행 없음). 키는 Environment `ai-review`의 secret으로만 둔다. 저장소 secret에는 등록하지 않는다. job이 `environment: ai-review`를 지정하므로 Environment 보호 규칙이 키 접근을 막는다.
+- 운영 세션(RPL-400) 몫(이 PR은 GitHub 설정을 바꾸지 않는다): Environment `ai-review` 생성, secret 등록, 보호 브랜치 제한(배포 브랜치는 dev만), 필수 reviewer. 이 설정 전에는 키가 없어 NOT_RUN으로 끝난다. 이 설정이 없으면 위 보장은 성립하지 않는다.
+- 보호 경로가 하나라도 있으면 호출하지 않는다(BLOCKED → MANUAL).
+- 종료 코드: 결과 status가 ERROR이면 스크립트 종료 코드가 0이 아니다(job 실패로 보인다). NOT_RUN·BLOCKED는 0이다. 코멘트 step은 `if: always()`라 실패해도 남는다.
 
 ## 2. 검수 모드
 

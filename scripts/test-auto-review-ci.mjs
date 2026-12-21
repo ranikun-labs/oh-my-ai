@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { API_URL, REQUEST_MODEL, renderComment, runAutoReviewCi } from "./auto-review-ci.mjs";
+import { API_URL, REQUEST_MODEL, exitCodeFor, renderComment, runAutoReviewCi } from "./auto-review-ci.mjs";
 
 const HEAD = "a".repeat(40);
 const BASE = "b".repeat(40);
@@ -158,8 +158,10 @@ await t("키 문자열이 결과·코멘트·stdout 어디에도 없다", async 
 await t("워크플로 YAML 정적 단언", async () => {
   const yml = readFileSync(fileURLToPath(new URL("../.github/workflows/auto-review-advisory.yml", import.meta.url)), "utf8");
   const code = yml.split("\n").filter((l) => !l.trim().startsWith("#")).join("\n");
-  assert.match(code, /on:\n  pull_request:\n    types: \[labeled\]\n/);
-  assert.ok(!/\n  (push|workflow_dispatch|pull_request_target|schedule):/.test(code));
+  // MAJOR-1: pull_request 는 PR 쪽 YAML 을 실행하므로 쓰지 않는다. pull_request_target(base 의 YAML 실행)만 쓴다.
+  assert.match(code, /on:\n  pull_request_target:\n    types: \[labeled\]\n/);
+  assert.ok(!/\n  (push|workflow_dispatch|pull_request|schedule):/.test(code));
+  assert.match(code, /\n    environment: ai-review\n/);
   assert.match(code, /github\.event\.label\.name == 'ai-review'/);
   assert.match(code, /github\.event\.pull_request\.head\.repo\.full_name == github\.repository/);
   assert.match(code, /permissions:\n  contents: read\n  pull-requests: write\n/);
@@ -173,6 +175,13 @@ await t("워크플로 YAML 정적 단언", async () => {
   const steps = code.split(/\n      - /);
   assert.equal(steps.filter((s) => s.includes("ANTHROPIC_API_KEY")).length, 1);
   assert.ok(steps.find((s) => s.includes("ANTHROPIC_API_KEY")).includes("auto-review-ci.mjs"));
+});
+
+await t("MINOR-1: status ERROR 만 종료 코드가 0 이 아니다", async () => {
+  assert.equal(exitCodeFor({ status: "ERROR" }), 1);
+  for (const status of ["COMPLETED", "NOT_RUN", "BLOCKED"]) assert.equal(exitCodeFor({ status }), 0);
+  const h = harness(failResponse(429));
+  assert.equal(exitCodeFor(await h.run()), 1);
 });
 
 console.log(`OK ${passed} tests`);
