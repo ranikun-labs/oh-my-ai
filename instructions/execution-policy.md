@@ -29,7 +29,7 @@
 
 - `careful`의 실행 모드가 `suggest-only`가 아닌 이유: 묶음은 "자주 묻는" 쪽이지 "AI가 파일을 못 고치는" 쪽이 아니다. 파일을 아예 고치지 않게 하려면 `HARNESS_EXECUTION_MODE=suggest-only`를 따로 지정한다.
 - 개별 키를 지정하면 묶음보다 우선한다. 예: `HARNESS_PRESET=delegate`와 `HARNESS_RUN_MODE=step`을 함께 쓰면 진행 방식은 `step`이고 나머지는 `delegate` 묶음 값이다.
-- **어떤 묶음도 아래 승인 레벨 절의 고정 Owner 확인 목록, 보호 규칙 파일 규칙, 독립 검수 필수 규칙을 완화하지 않는다.** 묶음은 위 3개 키의 기본값만 정한다. 테스트(`scripts/test-approval-level.mjs`)가 이 사실과 표의 값이 코드(`PRESETS`)와 같음을 고정한다.
+- **어떤 묶음도 아래 승인 레벨 절의 고정 Owner 확인 목록, 보호 규칙 파일 규칙, 병합 경계(통합 브랜치·rebase·SHA 고정·Owner 확인 경로)를 완화하지 않는다. 검수 결과 요구는 저장소의 `review.mode=required`가 정한다(RPL-401).** 묶음은 위 3개 키의 기본값만 정한다. 테스트(`scripts/test-approval-level.mjs`)가 이 사실과 표의 값이 코드(`PRESETS`)와 같음을 고정한다.
 - 알 수 없는 값은 `standard`로 취급하고 `ohmyai status`·`doctor`가 경고한다. 알 수 없는 값을 `delegate`로 올리지 않는다.
 - 묶음 결정 순서: 환경 변수 `HARNESS_PRESET` > 프로필의 `HARNESS_PRESET=<값>` 줄 > 기본값 `standard`.
 - 변경 금지: AI는 이 값을 바꾸지 않는다. 승인 레벨 가드(`scripts/lib/approval-level-guard.mjs`)가 `HARNESS_PRESET` 대입도 같은 방식으로 거부하고 읽기·검색은 허용한다. 이 훅도 advisory이며 보안 경계가 아니다.
@@ -71,7 +71,7 @@ shared 기본값은 `patch-with-approval`이다. (`HARNESS_PRESET`을 쓰면 묶
 
 | 항목 | careful (꼼꼼) | report (보고형, 기본) | delegate (위임) |
 |---|---|---|---|
-| PR 생성·병합·Jira 쓰기 | 매번 Owner 확인 | 고정 목록만 확인. 나머지는 독립 Reviewer의 MERGE_READY와 같은 HEAD의 필수 체크 통과 후 병합하고 보고. Jira 신규 생성은 Preview 승인(아래 Jira 티켓 생성 계약) | report와 같음 (병합 확인 범위는 같다). Jira 신규 생성은 Preview 승인(아래 Jira 티켓 생성 계약) |
+| PR 생성·병합·Jira 쓰기 | 매번 Owner 확인 | 고정 목록만 확인. 나머지는 같은 HEAD의 필수 체크 통과 후 병합하고 보고(검수 모드가 required인 저장소는 같은 HEAD의 PR 작성자와 다른 검수 주체의 승인 판정도 필요). Jira 신규 생성은 Preview 승인(아래 Jira 티켓 생성 계약) | report와 같음 (병합 확인 범위는 같다). Jira 신규 생성은 Preview 승인(아래 Jira 티켓 생성 계약) |
 | 보고 시점 | 단계마다 | batch 끝 | batch 끝 |
 | 결정 질문 | 하나씩 | 묶어서 | 되돌릴 수 있는 설계 선택은 AI 추천안으로 정하고 보고 |
 | Jira 후속 티켓 | 확인 후 생성 | 제안 후 생성 | 기존 티켓 재사용은 묻지 않음. 신규 생성은 Preview 승인(preview_id) 후 생성 |
@@ -93,7 +93,7 @@ shared 기본값은 `patch-with-approval`이다. (`HARNESS_PRESET`을 쓰면 묶
 - 필수 체크나 보호 규칙 게이트를 없애거나 약화하는 변경
 - 병합 가드가 Owner 확인 경로로 판정하는 파일(보호 규칙 파일·신뢰 루트·`owner_confirm_paths`·보안 키워드). 정본은 `instructions/harness.md` "보고만 하는 병합"과 코드(`isOwnerConfirmPath`)다.
 - 해당 여부가 애매한 경우 (Owner 확인으로 본다)
-- 독립 검수는 항상 필요하다. 세션 간 전달(relay)은 병합 승인을 만들지 않는다(RPL-296). senior의 MAJOR 규칙도 그대로다.
+- 독립 검수는 권장(ADVISORY 기본)이다. 저장소가 `review.mode=required`를 켜면 같은 HEAD의 승인 판정(GitHub 리뷰 또는 허용된 App check)이 필수다. 검수를 하지 않으면 NOT_RUN/SKIPPED로 적고 PASS·MERGE_READY로 쓰지 않는다. 세션 간 전달(relay)은 병합 승인을 만들지 않는다(RPL-296). senior의 MAJOR 규칙도 그대로다.
 
 ### 레벨 결정 순서
 
@@ -163,7 +163,7 @@ goal의 연속 실행은 Owner가 승인한 Objective에만 적용한다. 명시
 
 - 진행 방식은 승인 범위를 넓히지 않는다.
 - 승인 레벨이 `careful`이면 단계마다 확인한다. 두 설정이 부딪히면 더 자주 멈추는 쪽을 따른다.
-- 위 고정 목록, 즉시 보고 경계(`docs/harness/batch-report-composition.md`), 독립 검수 필수, senior MAJOR 규칙, 세션 간 전달(relay) 규칙은 모든 값에서 그대로다.
+- 위 고정 목록, 즉시 보고 경계(`docs/harness/batch-report-composition.md`), required 저장소의 독립 검수 승인 요구, senior MAJOR 규칙, 세션 간 전달(relay) 규칙은 모든 값에서 그대로다.
 - 하위 세션이 승인된 Objective 안의 일반 개발을 이어가는 규칙(위임)은 `docs/harness/communication-spec.md` §6.2.1이 정본이다. `goal`·`delegate`의 "같은 Objective 안의 READY 작업은 이어감"과 같은 뜻이며, 전달의 "1회용"은 같은 전달 ID 재실행 금지이지 업무 범위 소진이 아니다. 병합·고정 목록은 위임 대상이 아니다.
 - 알려진 비용: 검수를 끝에 몰면 앞 작업의 결함을 늦게 발견해 재작업이 커질 수 있다. 서로 의존하는 작업이 많으면 Owner가 `step`을 고를 수 있다.
 

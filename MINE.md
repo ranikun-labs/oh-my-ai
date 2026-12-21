@@ -10,7 +10,7 @@
 
 ### born-here (처음부터 이 레포에서 만든 것)
 - `skills/adaptive-goal-closure/` — 승인된 목표를 READY→실행→검증→독립 검수→재개까지 이어가는 F4 명시 호출 플레이북
-- `skills/agent-review/` — Codex 없이 Claude 서브에이전트(independent-reviewer)로 고정 HEAD 독립 검수를 senior 기준에 맞춰 디스패치하고 결과를 받는다
+- `skills/agent-review/` — Codex 없이 Claude 서브에이전트(independent-reviewer)로 고정 HEAD 독립 검수를 senior 기준에 맞춰 디스패치하고 결과를 PR 기록 형식으로 남긴다
 - `skills/batch-report/` — 병렬 에이전트 결과를 Main이 검증하고 다음 판단을 내릴 수 있도록 근거를 보존해 묶고, 사용자에게 종합 1개로 전달
 - `skills/ci-watch/` — push·PR 생성 뒤 CI 완료를 백그라운드로 기다리고, 이미 병합 조건을 충족한 PR만 검수 SHA에 고정해 마무리하는 절차
 - `skills/cloud-local-session-bridge/` — 클라우드 세션과 로컬(Mac·Windows) 세션 사이 연결이 막힐 때 막힌 방향을 진단하고 필요한 승인만 받아 인계하는 플레이북

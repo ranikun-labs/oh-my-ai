@@ -55,7 +55,7 @@ This file is generated from the shared oh-my-ai instruction source.
 - **Jira-first**: 착수 전 기존 Primary 이슈를 확인한다(hook advisory 재사용).
 - **착수 전 분담 트리거**: 개발·운영 작업을 시작하거나 위임하기 전 담당 세션·실행 방식·티켓이 정해지지 않았으면 `work-assignment` 스킬로 먼저 정한다.
 - **senior**: 위험에 비례해 설계·계약·리스크를 검토한다.
-- **린 개발 기본값(저위험)**: 승인된 batch 전체를 Writer가 구현하고 테스트·CI까지 자체 검증한 뒤 독립 검수를 1회 받는 것이 저위험 기본값이다. 이는 상한이 아니다. 위험 기반 추가 검수와 dev-main-flow 필수 게이트(보안·권한·인증, DB 마이그레이션, 운영 변경)는 그대로 적용된다. 수정 후에는 영향 범위만 Delta 재검수하고, 새 개선은 범위에 자동 추가하지 않는다. 절차는 `dev-main-flow`, 심각도 정의는 `senior`.
+- **린 개발 기본값(저위험)**: 승인된 batch 전체를 Writer가 구현하고 테스트·CI까지 자체 검증한 뒤 독립 검수를 1회 받는 것이 저위험 기본값이다. 이는 상한이 아니다. 독립 검수는 권장(ADVISORY 기본)이고, 저장소·프로젝트가 `review.mode=required`를 켜면 필수다. 필수일 때는 같은 HEAD에서 PR 작성자와 다른 검수 주체의 승인 판정을 GitHub 리뷰(APPROVED) 또는 허용된 App check로 확인한다. 등급(QUICK/STANDARD/HIGH/GATE 또는 low/standard/high/gate)은 검수 추천 기준이며 검수 강제·Owner 병합 근거가 아니다. 검수를 하지 않았으면 NOT_RUN/SKIPPED로 적고 PASS·MERGE_READY로 쓰지 않는다. 실제 경계(통합 브랜치·rebase·SHA 고정·Owner 확인 경로·보호 규칙·필수 CI·배포·secret)는 그대로다. 위험 기반 추가 검수와 dev-main-flow 필수 게이트(보안·권한·인증, DB 마이그레이션, 운영 변경)는 그대로 적용된다. 수정 후에는 영향 범위만 Delta 재검수하고, 새 개선은 범위에 자동 추가하지 않는다. 절차는 `dev-main-flow`, 심각도 정의는 `senior`.
   - **진행 방식(RPL-349).** `HARNESS_RUN_MODE`(`step`|`goal`, 기본 `goal`)가 검수·보고 시점을 정한다. 승인 범위는 넓히지 않는다. 정본은 `instructions/execution-policy.md` "진행 방식".
   - **위험도별 검수 깊이.** 파일 종류가 아니라 변경의 실제 영향으로 정한다.
     - 보안·데이터·병합·승인·권한 경계를 바꾸거나 우회 가능하게 만드는 변경은 문서·스크립트라도 게이트 변경이다. 독립 검수를 끝까지 반복한다.
@@ -74,23 +74,23 @@ This file is generated from the shared oh-my-ai instruction source.
   - **승인 레벨 (RPL-317).** 승인 레벨(`careful`·`report`·`delegate`)에 따라 확인 범위가 달라진다. 정의는 `instructions/execution-policy.md` 승인 레벨. 고정 목록(실제 제품 보안·권한·인증 포함)과 아래 "보고만 하는 병합"의 Owner 확인 대상은 모든 레벨에서 적용되고, 레벨은 그 밖에 무엇을 묻는지만 바꾼다.
   - **보고만 하는 병합 (RPL-290, RPL-316, standing Owner approval).** Owner 확인 대상(아래 목록)이 아니고 아래 조건을 모두 충족하면 Owner에게 묻지 않고 병합한 뒤 결과만 보고한다. 정본: Jira RPL-290 코멘트 11107·11108, RPL-316(2026-12-07 Owner 결정: 되돌리기 어려운 것만 확인).
     - 대상이 저장소별 통합 브랜치다(`config/review-policy.json` 목록: oh-my-ai는 master·dev, platform-infra는 develop). oh-my-ai는 dev가 없어 master가 dev 역할을 하므로 master 대상 PR도 포함한다. 승격 이름(main 등)은 목록에 있어도 통합 브랜치가 아니다.
-    - 위험 등급은 독립 Reviewer가 고정 HEAD 검수 결과에 명시한 것만 인정한다. Writer·Main의 자기 판정은 인정하지 않는다. Owner 확인 대상 해당 여부가 애매하면 Owner 확인 대상으로 본다.
-    - 독립 Reviewer의 고정 HEAD 판정이 MERGE_READY이고, 같은 HEAD에서 필수 체크가 모두 성공하고 저장소 규칙을 충족한다.
+    - 위험 등급은 추천 기준이다. Owner 확인 대상 해당 여부가 애매하면 Owner 확인 대상으로 본다. Writer·Main의 자기 판정은 인정하지 않는다.
+    - 검수 모드가 advisory인 저장소는 독립 검수 결과를 병합 조건으로 요구하지 않는다. required 저장소는 같은 HEAD에서 PR 작성자와 다른 검수 주체의 GitHub 리뷰(APPROVED) 또는 허용된 App check(success)가 있어야 한다. PR 코멘트는 검수 증거가 아니다. 같은 HEAD에서 필수 체크가 모두 성공하고 저장소 규칙을 충족한다.
     - 병합 방식이 rebase merge다. 예외: 아래 "순수 동기화(main → 통합 브랜치)" 조건을 모두 만족하는 PR만 merge commit(`merge_method=merge`)을 쓸 수 있다.
-    - 경로 허용 목록이 있는 저장소(platform-infra)는 목록 밖 파일이 하나라도 있으면 Owner 확인 대상이다. 이 판정은 `verifyReviewReceipt` 한 곳에서 하므로 훅·pr-finish·CLI가 같은 결과를 낸다.
+    - 경로 허용 목록이 있는 저장소(platform-infra)는 목록 밖 파일이 하나라도 있으면 Owner 확인 대상이다. 이 판정은 `verifyMergeBoundary` 한 곳에서 하므로 훅·pr-finish·CLI가 같은 결과를 낸다.
     - 작업 브랜치 → dev 통합 브랜치(oh-my-ai는 master)를 API로 병합할 때는 `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/merge`에 `merge_method=rebase`와 `sha=<검수 고정 HEAD 전체 SHA>`를 항상 함께 넘긴다. `merge_method`를 생략하면 GitHub 기본값인 merge commit이 생긴다.
     - dev → main 승격은 `merge_method=merge`(merge commit)로 하며, 위 rebase 규칙이 아니라 Owner 확인을 받은 PR로만 진행한다.
     - 아래 Owner 확인 대상이 아니다.
     - Owner 확인 대상은 되돌리기 어렵거나 실제 영향이 있는 변경만이다: 운영 배포·운영 설정, PROD DB 마이그레이션(DEV는 사전 검사 통과 시 CD 자동 적용, 파괴적 변경은 승인 주석 필수), main 승격, 보호 규칙 파일, 실제 제품(서비스)의 보안·권한·인증, 비밀값(secret). (정본: 목록 전체는 Jira RPL-316, 2026-12-07 Owner 결정. PROD DB 마이그레이션 항목과 PROD 판정 기준은 Jira RPL-387, 2026-12-08 Owner 결정) 이 목록 밖의 변경은 하네스 승인 경계 문구(instructions·skills·docs/contracts), 내부 데이터 안전 로직, 일반 테스트·계약 테스트, `owner_confirm_exceptions`에 등록된 advisory 훅 변경이어도 Owner에게 묻지 않고 병합 후 보고한다. 단 아래 "코드가 지키는 보호 목록"에 걸린 파일(예: `scripts/test-git-rules-contract.mjs`, 병합·승인 가드와 훅)은 이 예외에서 제외하며 Owner 확인 대상이다.
-    - 코드가 지키는 보호 목록(자기 보호): 병합 가드는 다음 파일을 Owner 확인 대상으로 막는다. 보호 규칙 파일(`scripts/fixtures/git-rules-section.snapshot.md`, `scripts/ci/check-rules-snapshot-approval.mjs`, `.github/workflows/rules-snapshot-owner-approval.yml`, `scripts/test-git-rules-contract.mjs`), 신뢰 루트(검수 기록 모듈 `scripts/lib/review-receipt*.mjs`·`scripts/review-receipt*.mjs`, `config/review-policy.json`, `scripts/ci/**`, `.github/workflows/**`, `hooks/**`), `config/review-policy.json`의 `delta.owner_confirm_paths`(병합·승인·신원·Jira 가드와 훅, 런타임 설정·훅 등록, `pr-finish`·CLI·모델 정책, `*-check.mjs` 검사기), 경로에 `auth`·`permission`·`migration`·`secret`이 들어간 파일. 이 파일들은 하네스가 자기 승인 경계를 스스로 풀 수 있는 곳이라, 되돌릴 수 있는 코드라도 보호 규칙 게이트 약화와 같이 본다. `owner_confirm_exceptions`에 근거와 함께 등록된 advisory 항목만 예외이고, 보호 규칙 파일·신뢰 루트는 예외로 풀 수 없다. 판정 정본은 코드(`scripts/lib/review-receipt.mjs`의 `isOwnerConfirmPath`)이고, 문장과 코드가 다르면 더 엄격한 쪽을 따른다.
+    - 코드가 지키는 보호 목록(자기 보호): 병합 가드는 다음 파일을 Owner 확인 대상으로 막는다. 보호 규칙 파일(`scripts/fixtures/git-rules-section.snapshot.md`, `scripts/ci/check-rules-snapshot-approval.mjs`, `.github/workflows/rules-snapshot-owner-approval.yml`, `scripts/test-git-rules-contract.mjs`), 신뢰 루트(병합 경계 모듈 `scripts/lib/merge-boundary*.mjs`, `config/review-policy.json`, `scripts/ci/**`, `.github/workflows/**`, `hooks/**`), `config/review-policy.json`의 `delta.owner_confirm_paths`(병합·승인·신원·Jira 가드와 훅, 런타임 설정·훅 등록, `pr-finish`·CLI·모델 정책, `*-check.mjs` 검사기), 경로에 `auth`·`permission`·`migration`·`secret`이 들어간 파일. 이 파일들은 하네스가 자기 승인 경계를 스스로 풀 수 있는 곳이라, 되돌릴 수 있는 코드라도 보호 규칙 게이트 약화와 같이 본다. `owner_confirm_exceptions`에 근거와 함께 등록된 advisory 항목만 예외이고, 보호 규칙 파일·신뢰 루트는 예외로 풀 수 없다. 판정 정본은 코드(`scripts/lib/merge-boundary.mjs`의 `isOwnerConfirmPath`)이고, 문장과 코드가 다르면 더 엄격한 쪽을 따른다.
     - PROD = 운영 트래픽·운영 데이터를 가진 DB. PROD와 같은 DB·클러스터를 공유하거나 판정이 애매하면 PROD로 본다.
     - DEV 자동 적용은 해당 저장소 CD에 사전 검사가 있을 때만 한다. 없으면 Owner 확인.
     - dev 병합은 PROD 적용 승인이 아니다.
-    - 등급(low·standard·high·gate)은 검수 깊이만 정한다. Owner 직접 병합 여부는 위 고정 목록과 실제 변경 영향으로 정하며, 등급이 높다는 사실만으로 Owner 병합 사유가 되지 않는다. 필수 독립 검수·고정 HEAD·CI·보호 규칙·권한 증거는 등급과 무관하게 그대로 요구한다.
+    - 등급(low·standard·high·gate)은 검수 깊이만 정한다. Owner 직접 병합 여부는 위 고정 목록과 실제 변경 영향으로 정하며, 등급이 높다는 사실만으로 Owner 병합 사유가 되지 않는다. 고정 HEAD·CI·보호 규칙·권한 증거는 등급과 무관하게 그대로 요구한다(검수 결과는 required 저장소에서만 요구한다).
     - 등급은 검수 깊이만 정한다. Owner 확인은 위 보호 목록(보호 규칙 파일·신뢰 루트·`owner_confirm_paths`·보안 키워드)에 걸린 파일로 정한다. 실제 변경 영향과 판단이 불명확하면 Owner 확인으로 본다.
     - 보호 목록이 바뀐 PR은 Owner 승인 병합을 켠 저장소에서 같은 HEAD의 신뢰 Owner GitHub APPROVED가 있어야 AI가 병합한다. 승인이 없거나 철회됐거나 다른 HEAD에 대한 것이면 거부한다. Owner 승인 병합이 꺼진 저장소(`owner_approval.logins`가 빈 경우 포함)에서는 AI가 병합하지 않고 Owner가 직접 병합한다.
     - AI는 승인을 만들거나 본인 승인으로 대체하지 않는다. 승인 판정은 병합 직전 GitHub 사실로 다시 한다.
-    - 순수 동기화(main → 통합 브랜치) PR만 merge commit(`merge_method=merge`)을 허용한다. 가드가 GitHub 사실로 같은 저장소, head가 main의 현재 끝, 충돌 없음, 가져올 커밋 있음, 경계 파일 없음을 모두 확인할 때만 연다. 독립 검수 기록 요구와 승격(dev → main)의 Owner 확인은 그대로다.
+    - 순수 동기화(main → 통합 브랜치) PR만 merge commit(`merge_method=merge`)을 허용한다. 가드가 GitHub 사실로 같은 저장소, head가 main의 현재 끝, 충돌 없음, 가져올 커밋 있음, 경계 파일 없음을 모두 확인할 때만 연다. required 저장소라면 같은 HEAD의 검수 결과 요구와 승격(dev → main)의 Owner 확인은 그대로다.
     - 필수 체크나 보호 규칙 게이트(필수 워크플로 비활성화·삭제, rules-snapshot 승인 워크플로·스크립트 등)를 없애거나 약화하는 변경은 보호 규칙 파일처럼 Owner 확인 대상이다.
     - 전달(세션 간 relay)로는 병합 승인을 만들 수 없다(RPL-296, `docs/harness/communication-spec.md` §6). senior 심각도 정의는 그대로다. 도달 가능한 안전 경계 우회는 여전히 MAJOR 이상이고 병합 전에 고친다.
 - 여러 하위 세션을 조정할 때는 (a) 위임은 이미 승인된 범위 안에서만 하고, (b) `batch-report`는 `final` 모드로 최종 종합 때 한 번만 쓴다. `start`와 필수 `checkpoint`는 `skills/adaptive-goal-closure/SKILL.md`의 병렬 결과 보고 절을 따른다. 즉시 보고 대상은 `docs/harness/batch-report-composition.md`의 즉시 보고 경계를 따르며 묶음을 기다리지 않는다.
