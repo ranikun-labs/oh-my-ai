@@ -63,8 +63,8 @@ metadata:
 ### 1-B. internal 블록 (profile = internal일 때만)
 
 - 정본 저장소: `ranikun-labs/design-system`. 고정 SHA를 쓰지 않는다. 작업 시작 시 (a) 제품 기준 브랜치와 (b) design-system의 main/dev HEAD를 확인해 작업 기록에 전체 SHA로 남긴다.
-  - 원격 HEAD는 `git ls-remote`로 확인한다. 로컬 checkout은 origin이 `ranikun-labs/design-system`인 신뢰 가능한 경로만 쓰고, `git -C <경로> rev-parse HEAD`로 SHA를 확인한다. 기록에는 경로, 로컬 HEAD SHA, 원격과 같은지(확인 가능할 때)를 남긴다. `knowledge-resolve`의 리졸버는 docs 레포 대상이라 design-system 정본 확인에 쓰지 않는다.
-  - 원격에 닿지 않으면 로컬 SHA를 기록하고 계속 진행한다. 이때 원격 최신성은 `UNKNOWN`으로 적는다. 작업 전체를 막지 않는다.
+  - 원격 HEAD는 `git ls-remote`로 확인한다. 로컬 checkout은 §0 최종 조건을 통과한 뒤에만 쓰고(origin 값만으로 신뢰하지 않는다), `git -C <경로> rev-parse HEAD`로 SHA를 확인한다. 기록에는 경로, 로컬 HEAD SHA, 원격과 같은지(확인 가능할 때)를 남긴다. `knowledge-resolve`의 리졸버는 docs 레포 대상이라 design-system 정본 확인에 쓰지 않는다.
+  - 인증 접근이 안 되면 §0에서 이미 `external`로 판정된다(오프라인 내부 사용자 포함). 이 블록은 internal 확정 후에만 적용한다. 원격 최신성을 확인하지 못하면 `UNKNOWN`으로 적는다.
   - 원격을 확인할 수 있고 로컬 checkout이 원격 최신보다 뒤처졌으면 보고하고, 최신 HEAD 기준으로 다시 확인하기 전까지 판정은 `UNKNOWN`으로 둔다.
   - 로컬·원격 어느 쪽에서도 정본을 읽을 수 없으면 규칙 준수 주장은 모두 `UNKNOWN`이다. 규칙을 기억이나 추측으로 만들지 않는다.
 - 읽을 경로(필요한 것만, 작업 시작 시 읽는다):
@@ -108,7 +108,7 @@ metadata:
   - 작은 변경인지 애매하면 큰 변경으로 본다.
 - **작업 크기**: 작은 변경(기존 화면의 문구·상태·재사용)과 새 화면을 구분한다. 작은 변경은 대안 기록, 버전 표기, 해시 기록을 최소한으로 줄인다. 필수 기록은 정본 경로, HEAD SHA, 판정 근거 세 가지다. 새 화면은 §3 전체 기록을 쓴다.
 - **상태 화면 데이터 정직성**: 상태 화면은 네 가지를 구분해 쓴다. (1) 실제 0건, (2) 조회 미연결·미실행, (3) 조회 중(로딩), (4) 오류. 조회가 없으면 빈 상태를 데이터 확인 결과처럼 그리지 않는다. 미연결이면 문구에 그 사실을 적거나 `UNKNOWN`으로 두고 데이터 원천을 요청자(internal은 Owner)에게 묻는다. 이 규칙은 internal과 external 모두 그대로 적용한다.
-- **DS 버전 기록**: design-system 버전은 두 가지를 구분해 적는다.
+- **DS 버전 기록(internal 블록 적용 시에만)**: design-system 버전은 두 가지를 구분해 적는다.
   - `원격 최신`: `git ls-remote`로 확인한 원격 main/dev HEAD 전체 SHA
   - `승인 버전`: 제품 docs 결정 기록에 남은 태그 + 전체 SHA
   - 원격 최신이 바뀌어도 승인 버전을 자동으로 올리지 않는다. 승격은 Owner 결정 기록이 있을 때만 한다.
@@ -141,8 +141,8 @@ metadata:
 
 아래는 과잉 지적이 아니라 실제 위반이다.
 
-- 업무 화면(분석·조회·입력·결과·설정·기록 상세)에 장식 그래픽이 있는 것. `docs/rules/decoration.md` §1 기준 필수 위반이다.
-- 장식 아이콘이나 카드 그림자·테두리가 있는 것(`docs/06-qa-checklist.md` D1). 자동 검사로 본다.
+- 업무 화면(분석·조회·입력·결과·설정·기록 상세)에 장식 그래픽이 있는 것. internal이면 `docs/rules/decoration.md` §1 기준 필수 위반이다. external이면 사용자 정본의 장식 규칙 절을 키로 판정한다.
+- 장식 아이콘이나 카드 그림자·테두리가 있는 것. internal이면 `docs/06-qa-checklist.md` D1(자동 검사)로 본다. external이면 사용자 정본 절로 판정한다.
 - 필수 규칙 위반(금지어, 상태별 문구 틀 누락 등).
 
 ## 5. 외부 design 플러그인 (실행 도구)
@@ -177,7 +177,7 @@ metadata:
 - `references/ds-canon-map.md`, `references/profiles.md`, `references/external-interface.md`: DS 정본 연결·프로필·외부 입출력 계약. 제작 전 연결 확인과 external 요청 때만 읽는다
 - `references/exploration-log.md`, `references/verdict-format.md`, `references/evidence.md`: 산출물을 쓸 때만
 
-## 8. 사례 연동 (design-system `docs/cases/README.md`)
+## 8. 사례 연동 (internal 전용, design-system `docs/cases/README.md`. external이면 적용하지 않는다)
 
 - 사례 목록은 참고용이며 규칙이 아니다. 규범과 계약의 정본은 §1 경로가 맡는다.
 - 시작 시: 작업 시점의 design-system 최신 HEAD를 확인해 전체 SHA를 기록한 뒤, 해당 제품·주제의 사례만 `docs/cases/README.md`에서 조회한다. 목록 전체를 읽지 않는다. 조회 절차는 `references/case-index.md`를 먼저 본다.

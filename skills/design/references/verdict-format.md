@@ -6,7 +6,7 @@
 
 | 항목 ID | 규칙 경로 | 등급 | 검증 방법 | 근거 | 판정 |
 |---|---|---|---|---|---|
-| D3 | `docs/06-qa-checklist.md` D3, `docs/rules/decoration.md` §1 | 필수 | 수동(사람 판정) | 화면 종류와 렌더 화면 대조 관찰(`evidence.md` 틀) | PASS / FAIL / 예외(README 근거) / NOT_RUN / UNKNOWN |
+| D3 (internal 예시) | `docs/06-qa-checklist.md` D3, `docs/rules/decoration.md` §1 | 필수 | 수동(사람 판정) | 화면 종류와 렌더 화면 대조 관찰(`evidence.md` 틀) | PASS / FAIL / 예외(README 근거) / NOT_RUN / UNKNOWN |
 | `<사용자 정본 경로> § <절 제목>` (external 예, 문구 내용 항목) | `<사용자 정본 경로>` § `<절 제목>` | 정본 등급 그대로 또는 `UNKNOWN`(등급 없음) | 수동 · 소스 확인 | 문구 원문과 정본 절 대조(근거 종류: 소스 확인) | PASS / FAIL / NOT_RUN / UNKNOWN(정본 절 없음 또는 위임) |
 | `<사용자 정본 경로> § <절 제목>` (external 예, 배치 항목) | 같은 형식 | 정본 등급 그대로 또는 `UNKNOWN` | 수동 · 렌더 관찰 | 렌더 캡처 위치, 폭, 모드(근거 종류: 렌더 관찰). 없으면 NOT_RUN | PASS / FAIL / NOT_RUN / UNKNOWN |
 | 장식 오인 점검 | `references/graphic.md` 판단 순서 5 (정본 항목 ID 없으면 `UNKNOWN`으로 표기) | 정본 등급 그대로 | 수동 관찰 | 렌더 캡처 위치와 로딩·아바타·버튼과 대조한 관찰 | PASS / FAIL / NOT_RUN / UNKNOWN |
@@ -16,7 +16,7 @@
 - 등급은 정본 등급 그대로 쓴다. 이 표에서 바꾸지 않는다.
 - 판정은 PASS, FAIL, 예외(README 근거), NOT_RUN, UNKNOWN 중 하나다. 권장 위반은 `NOTE`로 따로 적는다.
 - 수동 항목의 근거 종류는 `소스 확인` 또는 `렌더 관찰`이다. 배치·시각·DOM 위치·줄바꿈·강조 항목은 `렌더 관찰`이 없으면 PASS로 쓰지 않는다(NOT_RUN 또는 UNKNOWN). 문구 내용, react-ui export 사용, Theme 변수 경유, 상태 분기 항목은 `소스 확인`으로 PASS할 수 있다. SKILL.md §4 3번과 같은 기준이다.
-- `예외(README 근거)`는 정본이 화면 README 예외를 허용한 항목에만 쓴다. D3(지정 화면 밖 장식)과 D1 자동 항목은 README 예외로 풀리지 않으므로 FAIL이다.
+- `예외(README 근거)`는 정본이 화면 README 예외를 허용한 항목에만 쓴다. internal 정본의 D3(지정 화면 밖 장식)과 D1 자동 항목은 README 예외로 풀리지 않으므로 FAIL이다.
 - 비규범 후보는 표에 넣지 않고 맨 아래 "참고(비규범)" 한 줄로만 적는다.
 - 판정 맨 위에 "FAIL 개수, 예외 개수, NOT_RUN 개수, UNKNOWN 개수"를 한 줄로 적는다.
 

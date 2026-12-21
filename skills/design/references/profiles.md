@@ -15,7 +15,7 @@
 - Ranikun 내부 정책, 개인 설정, 비공개 경로, 계정 정보, 자격 증명을 출력·예시·근거에 쓰지 않는다.
 - 사용자 정본이 없으면 검수 판정은 `UNKNOWN`이고, 제작 범위를 대안·와이어로 축소한다.
 - 이 Skill은 규칙을 만들어 주지 않는다. 사용자 정본의 규칙을 찾아 가리키고 적용한다.
-- 프로필 기본값은 `external`이다. 결정 규칙은 SKILL.md §0을 따른다. internal은 origin owner `ranikun-labs` 또는 `git ls-remote` 접근 성공으로 확인된 경우에만 적용하고, 사용자 명시만으로는 받아들이지 않는다.
+- 프로필 기본값은 `external`이다. 결정 규칙은 SKILL.md §0만 정본으로 본다(이 문서는 복제하지 않는다). internal은 §0의 후보 조건(origin host `github.com`, owner `ranikun-labs`)과 고정 URL(`https://github.com/ranikun-labs/design-system.git`) 인증 접근 성공을 모두 만족할 때만 적용한다. 사용자 명시만으로는 받아들이지 않는다.
 - 사용자 정본이 다루지 않는 항목, 또는 다른 문서·저장소로 위임한 항목은 `UNKNOWN(정본 미포함 또는 위임: 항목명)`으로 쓴다. Ranikun 정본이나 내부 규칙으로 채우지 않는다.
 - external의 판정 키는 `정본 경로 § 절 제목`이다. 사용자 정본에 없는 항목 ID 체계를 만들어 주지 않는다.
 - 상태 화면 구분(실제 0건·미연결·로딩·오류)은 SKILL.md §3 규칙을 internal과 같이 적용한다.

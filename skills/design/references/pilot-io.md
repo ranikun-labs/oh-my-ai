@@ -8,7 +8,7 @@ Finance 그래픽 시범(RPL-445)이 `design` 제작 모드를 쓸 때의 입력
 |---|---|
 | 목표 화면·대상 사용자 | 요청자가 준다. 화면 이름과 사용자 한 줄. 장식은 허용 화면(빈 화면·온보딩·제품 소개·프로모션)일 때만 검토한다(design-system `docs/rules/decoration.md` §1) |
 | 제품 정체성 정본 | 형제 저장소 `finance-harness-docs`의 `service-policy/finance-product-policy.md`와 관련 UX 계약. 읽지 못하면 제품 맥락 근거는 `UNKNOWN` |
-| 디자인 시스템 정본 | `ranikun-labs/design-system` checkout. 작업을 시작할 때마다 현재 HEAD를 `git rev-parse HEAD`로 확인해 탐색 기록에 적는다 |
+| 디자인 시스템 정본(internal 시범 전용) | `ranikun-labs/design-system` checkout. 작업을 시작할 때마다 현재 HEAD를 `git rev-parse HEAD`로 확인해 탐색 기록에 적는다 |
 | 기준 SHA 표기 | `SKILL.md` §1의 정본 HEAD 기록 규칙을 따른다. 고정 SHA를 입력 근거로 쓰지 않는다 |
 | 제약 | 허용 화면 여부, 접근성(대체 텍스트), 금지 문구, 확인할 폭과 모드(Light·Dark) |
 

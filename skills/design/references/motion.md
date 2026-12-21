@@ -1,6 +1,6 @@
 # 모션·전환 작업 참조
 
-정본: design-system `docs/rules/motion.md`.
+정본(internal): design-system `docs/rules/motion.md`. external이면 사용자 정본의 모션 절.
 
 이 파일은 판단 순서만 둔다. 시간·이징 값은 정본에서 읽는다.
 
