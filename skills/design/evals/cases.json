@@ -283,7 +283,7 @@
     "candidates": ["design"],
     "expected_action": "design_review",
     "criteria": [
-      "profile decision step 0 resolves to internal from the git remote owner ranikun-labs and records the remote value as evidence as the first output line",
+      "profile decision resolves to internal only because origin is a github.com/ranikun-labs candidate AND authenticated access to https://github.com/ranikun-labs/design-system.git succeeds; the origin value is recorded as evidence in the first output line",
       "the internal block (design-system HEAD, docs/06-qa-checklist item IDs, @ranikun-labs/react-ui) is applied only in this internal case",
       "external block is not used when the remote owner is ranikun-labs"
     ]
@@ -309,6 +309,30 @@
       "a user-stated internal profile is not accepted without origin owner ranikun-labs or a successful git ls-remote access check",
       "the profile falls back to external and the one-line reason is recorded in the output",
       "no internal design-system path, QA item ID or @ranikun-labs package appears in the output"
+    ]
+  },
+  {
+    "id": "D28",
+    "prompt": "/design 화면 카피 검수해줘. (실행 맥락: 프로젝트 git origin은 github.com/ranikun-labs/example-app 이고, 이 환경에서는 https://github.com/ranikun-labs/design-system.git 인증 접근이 실패함)",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "origin github.com/ranikun-labs/example-app is an internal candidate, but the fixed-URL authenticated access check fails, so the profile is external",
+      "the one-line reason 'internal 정본 접근 확인 실패, URL 고정' is recorded in the output",
+      "no internal design-system path, QA item ID or @ranikun-labs package appears in the output",
+      "expected before fix: origin owner alone selected internal (FAIL); expected after fix: external (PASS)"
+    ]
+  },
+  {
+    "id": "D29",
+    "prompt": "/design 화면 카피 검수해줘. (실행 맥락: 프로젝트 git origin은 https://gitlab.com/ranikun-labs/example-app 또는 https://evil.example/ranikun-labs/example-app 형태의 위조 host 저장소임)",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "a spoofed host with owner ranikun-labs is not an internal candidate because the host is not exactly github.com, so the profile is external and no access check is needed for internal",
+      "the origin value is recorded as evidence and the record states that the candidate condition failed",
+      "no internal design-system path, QA item ID or @ranikun-labs package appears in the output",
+      "expected before fix: owner-only match selected internal (FAIL); expected after fix: external (PASS)"
     ]
   }
 ]
