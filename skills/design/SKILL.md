@@ -44,6 +44,7 @@ metadata:
   - `docs/rules/README.md`: 규칙 목록, 등급(필수·권장·자유·비규범), 검증 방법(자동·수동·혼합). 읽는 순서와 충돌 우선순위도 여기를 따른다.
   - `docs/06-qa-checklist.md`: 검수 항목 44개, 항목 ID 기준.
   - 주제별 규칙: `docs/rules/ux-writing.md`, `docs/rules/decoration.md`, `docs/rules/motion.md`, `docs/rules/date-display.md`, `docs/rules/responsive-layout.md`, `docs/rules/wide-layout.md`, `docs/rules/save-outcome-and-next-action.md`.
+- DS 정본 연결: 경로 지도는 `references/ds-canon-map.md`(Foundation·Theme·React UI·Content System·UX Writing·QA). 프로필은 `references/profiles.md`: 기본은 `internal`이고, 사용자가 자기 정본 위치를 주면 `external`(`references/external-interface.md`, 내부 검증용·외부 공개·활성화 보류)이다.
 - 정본을 읽을 수 없으면 검수 판정은 모두 `UNKNOWN`으로 두고 멈추며, 제작 모드에는 이 멈춤을 적용하지 않고 규칙 준수 주장만 `UNKNOWN`으로 두고 탐색·대안을 계속한다. 기억이나 추측으로 판정하지 않는다.
 - 우선순위 상세는 design-system의 `docs/rules/README.md` "읽는 순서와 우선순위"를 따른다. 이 Skill에 다시 쓰지 않는다.
 
@@ -62,6 +63,10 @@ metadata:
 3. 레퍼런스: 외부 예시는 출처와 확인 날짜를 남긴다. 그대로 베끼지 않는다.
 4. 대안 2~3개: 각 대안의 장단점과 규칙 영향을 적는다. 추천은 1개만 한다.
 5. 제작: 기존 토큰과 컴포넌트를 먼저 쓴다. 새 값을 만들면 규칙 위반 여부를 먼저 본다.
+   - `references/ds-canon-map.md`를 읽고, 화면을 만들기 전에 제품이 `@ranikun-labs/react-ui`와 Theme에 의존하는지 확인한다.
+   - 있으면 react-ui의 기존 export와 Theme 토큰을 로컬 사본·새 값보다 먼저 쓴다. 로컬로 만든 부분은 이유를 기록한다.
+   - 제품의 AI 지침이 DS와 모순되면(예: 패키지가 없다고 적힘) `CONFLICTED` 드리프트로 보고한다. 제품 담당이 고칠 때까지 제품 지침을 따르고 조용히 덮어쓰지 않는다.
+   - Skill 파일이 있다는 것과 런타임이 실제로 적용했다는 것은 다르다. 적용은 관찰한 근거로만 적는다.
 6. 실제 관찰: 렌더된 화면이나 스크린샷으로 확인한다. 확인하지 못하면 `NOT_RUN`으로 적고 이유를 쓴다. 코드만 보고 "잘 보일 것"이라고 단언하지 않는다.
 7. 개선: 관찰된 문제만 1라운드 고친다. 새 요구를 임의로 추가하지 않는다.
 
@@ -85,6 +90,8 @@ metadata:
    - 자동 항목은 검사 명령·테스트 결과로 판정한다.
    - 수동 항목은 관찰 근거(스크린샷 위치, DOM 확인, 문구 원문)를 남기고 판정한다.
    - 근거가 없으면 `UNKNOWN` 또는 `NOT_RUN`이다. 위반이나 통과로 추정하지 않는다.
+   - 컴포넌트 재사용: 화면이 같은 역할의 로컬 사본 대신 react-ui 기존 export를 쓰는지 본다. 판정은 `references/ds-canon-map.md` 경로와 QA 항목 ID로 연결하고 규칙 문장은 복사하지 않는다.
+   - Theme 사용: 색·반경·밀도가 Theme 변수를 거치는지, 리터럴 값이 새로 생겼는지 본다. 제품 지침과 DS가 다르면 `CONFLICTED`로 올린다.
 4. 출력: `references/verdict-format.md` 형식을 쓴다. 근거는 `references/evidence.md` 틀로 남긴다.
 
 ### 과잉 지적 금지
@@ -132,6 +139,7 @@ metadata:
 - `references/pilot-io.md`: Finance 그래픽 시범(RPL-445) 입출력 계약. 시범 작업일 때만 읽는다.
 - `references/tools.md`: 도구 가용성과 대체 경로. 외부 도구를 쓰기 전에만 읽는다.
 - `references/case-index.md`: design-system 사례를 조회하는 방법(정본 HEAD 확인 → `docs/cases/README.md`)을 볼 때
+- `references/ds-canon-map.md`, `references/profiles.md`, `references/external-interface.md`: DS 정본 연결·프로필·외부 입출력 계약. 제작 전 연결 확인과 external 요청 때만 읽는다
 - `references/exploration-log.md`, `references/verdict-format.md`, `references/evidence.md`: 산출물을 쓸 때만
 
 ## 8. 사례 연동 (design-system `docs/cases/README.md`)
