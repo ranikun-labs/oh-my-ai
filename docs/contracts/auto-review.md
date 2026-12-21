@@ -37,7 +37,7 @@
 1. 모드가 AUTO이고 위임 범위(scope·id·owner)가 있다.
 1-1. 위임 검증은 `validateDelegation` 하나만 쓴다. 모드 해석과 실행 가드가 같은 함수를 공유한다. 빈 객체, `scope`·`id`·`owner` 누락, `PR·TASK·F4` 밖의 scope는 모두 MANUAL이며 transport 0회다. 신규 인증 시스템은 도입하지 않는다.
 2. 고정 HEAD: 검수 대상 HEAD SHA가 `expectedHeadSha`와 정확히 같고, 기존 계약대로 소문자 40자 전체 SHA여야 한다. 형식이 다르거나 확인 불가면 거부.
-3. 보호 경로 금지: 변경 파일이 보호 경로에 하나라도 걸리면 AUTO로 검수하지 않는다. 판정 정본은 `isProtectedAutoPath`다(RPL-541 비보호 준비 코드). `config/review-policy.json`의 `owner_confirm_paths`·신뢰 루트·경계 키워드를 `isOwnerConfirmPath`로 판정하고, legacy 4개 경로(`scripts/ci/`, `.github/workflows/`, `config/review-policy.json`, `scripts/test-git-rules-contract.mjs`, `scripts/lib/auto-review*.mjs`)는 항상 보호로 남긴다. 경계 판정(`isBoundaryPath`: instructions, docs/contracts, skills 등)에 걸린 경로도 보호한다. 정책을 못 읽거나 형식이 틀리거나 판정이 예외를 내면 모든 경로를 보호로 본다. 절대 경로·`..`·역슬래시·빈 세그먼트·대소문자 변형도 보호로 본다. 이 경로는 Owner 확인 대상이다.
+3. 보호 경로 금지: 변경 파일이 보호 경로에 하나라도 걸리면 AUTO로 검수하지 않는다. 판정 정본은 `isProtectedAutoPath`다(RPL-541 비보호 준비 코드). `config/review-policy.json`의 `owner_confirm_paths`·신뢰 루트·경계 키워드를 `isOwnerConfirmPath`로 판정하고, legacy 하한 경로(`scripts/ci/`, `.github/workflows/`, `config/review-policy.json`, `scripts/test-git-rules-contract.mjs`, `scripts/lib/auto-review*.mjs`)는 원형과 소문자 모두에 적용해 항상 보호로 남긴다. 목록의 개수는 코드(`PROTECTED_AUTO_PATHS`)가 정본이다. 경계 판정(`isBoundaryPath`: instructions, docs/contracts, skills 등)에 걸린 경로도 보호한다. 정책을 못 읽거나 형식이 틀리거나 판정이 예외를 내면 모든 경로를 보호로 본다. 절대 경로·`..`·역슬래시·빈 세그먼트·대소문자 변형도 보호로 본다. 이 경로는 Owner 확인 대상이다.
 4. 변경 파일 목록이 비어 있거나 확인 불가면 거부(판정 불가를 통과로 보지 않는다).
 5. 독립성: Writer ID와 Reviewer ID가 같거나 식별 불가면 거부.
 6. 중복 실행 방지(M-02): 같은 `dedupeKey`(범위 + HEAD)가 진행 중이면 거부한다. 키가 없거나, 호출자가 준 진행 키 목록을 알 수 없으면 판정 불가로 거부한다.
