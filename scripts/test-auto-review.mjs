@@ -96,6 +96,19 @@ await check("보호 경로 정본: 비정규 경로(절대·상위 이동·역�
 await check("보호 경로 정본: 대소문자 변형(Hooks/)도 보호한다", () => {
   assert.equal(isProtectedAutoPath("Hooks/x.sh"), true);
 });
+// RPL-541 MINOR-1: 경계 경로(instructions·계약·스킬)와 AUTO 가드 자신(scripts/lib/auto-review*.mjs)도 보호한다.
+await check("보호 경로 MINOR-1: 경계 경로(instructions·docs/contracts·skills)와 AUTO 가드 파일은 보호", () => {
+  for (const p of ["instructions/harness.md", "docs/contracts/x.md", "skills/senior/SKILL.md", "skills/dev-main-flow/SKILL.md", "skills/agent-review/SKILL.md", "scripts/lib/auto-review.mjs", "scripts/lib/auto-review-request.mjs"]) {
+    assert.equal(isProtectedAutoPath(p), true, `보호여야 함: ${p}`);
+  }
+});
+await check("보호 경로 MINOR-1: 경계가 아닌 일반 문서 docs/readme.md 는 비보호", () => {
+  assert.equal(isProtectedAutoPath("docs/readme.md"), false);
+});
+await check("보호 경로 MINOR-1: 정책 경계 판정이 예외를 내면 보호로 본다(fail-closed)", () => {
+  const broken = { delta: { boundary_paths: "not-array", boundary_path_keywords: [], owner_confirm_paths: [] } };
+  assert.equal(isProtectedAutoPath("docs/readme.md", broken), true);
+});
 
 await check("가드: 변경 파일이 비어 있으면 실행하지 않는다(판정 불가)", () => {
   assert.equal(guardAutoReview(base({ changedPaths: [] })).run, false);

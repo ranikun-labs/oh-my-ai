@@ -88,20 +88,49 @@ const parseError = (reason) => ({
 
 // 응답 검증(엄격). 응답 본문은 텍스트 블록 1개여야 하고, 판정 JSON 은 정해진 필드만 가져야 한다.
 // 오류 사유에는 응답 본문을 넣지 않는다.
+// 판정 JSON 원문의 최상위 키 목록(디코드 후). JSON.parse 는 중복 키를 마지막 값으로 덮어쓰므로 따로 센다.
+// 문자열 안의 따옴표·이스케이프를 건너뛰고, 깊이 1에서 "키:" 형태만 모은다. 입력은 이미 JSON.parse 가 통과한 텍스트다.
+function topLevelKeys(text) {
+  const keys = [];
+  let depth = 0;
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      const rawKey = text.slice(i + 1, j);
+      let k = j + 1;
+      while (k < text.length && /\s/.test(text[k])) k += 1;
+      if (depth === 1 && text[k] === ":") keys.push(JSON.parse(`"${rawKey}"`));
+      i = j + 1;
+      continue;
+    }
+    if (c === "{" || c === "[") depth += 1;
+    else if (c === "}" || c === "]") depth -= 1;
+    i += 1;
+  }
+  return keys;
+}
+
 export function parseReviewResponse(responseJson, changedPaths) {
   if (!responseJson || typeof responseJson !== "object" || !Array.isArray(responseJson.content)) return parseError("응답 형식 오류");
-  if (responseJson.stop_reason === "max_tokens") return parseError("응답이 토큰 한도로 잘림");
+  // RPL-541 MINOR-3: 정상 종료(end_turn)만 인정한다. max_tokens·refusal·pause_turn·null·누락은 모두 ERROR.
+  if (responseJson.stop_reason !== "end_turn") return parseError("stop_reason 이 end_turn 이 아님");
   const blocks = responseJson.content;
   if (blocks.length !== 1 || !blocks[0] || blocks[0].type !== "text" || typeof blocks[0].text !== "string") {
     return parseError("텍스트 블록 1개가 아닌 응답(도구 사용 또는 빈 응답 포함)");
   }
+  const raw = blocks[0].text.trim();
   let body;
   try {
-    body = JSON.parse(blocks[0].text.trim());
+    body = JSON.parse(raw);
   } catch {
     return parseError("판정 JSON 파싱 실패");
   }
   if (!body || typeof body !== "object" || Array.isArray(body)) return parseError("판정이 JSON 객체가 아님");
+  const keyList = topLevelKeys(raw);
+  if (new Set(keyList).size !== keyList.length) return parseError("판정 최상위 키가 중복됨");
   const keys = Object.keys(body);
   if (keys.length !== VERDICT_KEYS.length || !VERDICT_KEYS.every((k) => keys.includes(k))) return parseError("판정 필드 집합이 정확히 맞지 않음");
   if (!VERDICTS.includes(body.verdict)) return parseError("알 수 없는 verdict 값");
@@ -130,15 +159,19 @@ export function parseReviewResponse(responseJson, changedPaths) {
   };
 }
 
-// API 실패 분류. 모두 environment(환경·사용량) 실패로 보고, 코드 결함 반복 횟수에는 넣지 않는다.
-// 입력의 오류 메시지 원문은 결과에 싣지 않는다(키·내부 정보 노출 방지).
+// API 실패 분류(RPL-541 MINOR-2). environment 는 명시 목록뿐이다.
+//  - environment·API_OR_USAGE: 잔액·한도 400(spend limit 등), 402, 429, 5xx(529 포함), 네트워크 오류.
+//  - environment·API_ACCESS: 401·403(접근 거절, 키·권한 문제라 같은 요청 반복으로 고쳐지지 않는다).
+//  - code·REQUEST_DEFECT: 그 밖의 4xx(400 invalid_request, 404, 413, 422 등). 요청을 고쳐야 하므로 결함 반복 횟수에 센다.
+//  - code·UNCLASSIFIED: 상태 코드가 없는 예외({} 포함)와 그 밖의 상태 코드. 판정 불가이므로 결함으로 센다.
+// 결과의 invariantKey 는 고정 형식이다. 입력의 오류 메시지 원문은 결과에 싣지 않는다(키·내부 정보 노출 방지).
 export function classifyApiFailure({ status, message, networkError } = {}) {
-  const usage = (key) => ({ failureClass: "environment", kind: "API_OR_USAGE", invariantKey: key });
-  if (networkError === true) return usage("auto-review:api:network");
-  if (!Number.isInteger(status)) return { failureClass: "environment", kind: "UNCLASSIFIED", invariantKey: null };
-  if (status === 400 && SPEND_LIMIT_RE.test(String(message ?? ""))) return usage("auto-review:api:400");
-  if (status === 402 || status === 429 || status === 529 || (status >= 500 && status <= 599)) return usage(`auto-review:api:${status}`);
-  // 잔액·spend 가 아닌 400 과 그 밖의 4xx 는 요청 거절이다. 같은 요청을 반복해도 고쳐지지 않으므로 결함 반복 횟수에 넣지 않는다.
-  if (status >= 400 && status <= 499) return { failureClass: "environment", kind: "REQUEST_REJECTED", invariantKey: null };
-  return { failureClass: "environment", kind: "UNCLASSIFIED", invariantKey: null };
+  const environment = (kind, key) => ({ failureClass: "environment", kind, invariantKey: key });
+  if (networkError === true) return environment("API_OR_USAGE", "auto-review:api:network");
+  if (!Number.isInteger(status)) return { failureClass: "code", kind: "UNCLASSIFIED", invariantKey: "auto-review:request:unclassified" };
+  if (status === 400 && SPEND_LIMIT_RE.test(String(message ?? ""))) return environment("API_OR_USAGE", "auto-review:api:400");
+  if (status === 402 || status === 429 || status === 529 || (status >= 500 && status <= 599)) return environment("API_OR_USAGE", `auto-review:api:${status}`);
+  if (status === 401 || status === 403) return environment("API_ACCESS", `auto-review:api:${status}`);
+  if (status >= 400 && status <= 499) return { failureClass: "code", kind: "REQUEST_DEFECT", invariantKey: `auto-review:request:${status}` };
+  return { failureClass: "code", kind: "UNCLASSIFIED", invariantKey: "auto-review:request:unclassified" };
 }
