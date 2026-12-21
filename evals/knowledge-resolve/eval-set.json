@@ -1,0 +1,679 @@
+{
+  "schema_version": 1,
+  "name": "knowledge-resolve-quality-eval-v0",
+  "created_at": "2026-12-21",
+  "purpose": "ohmyai knowledge resolve 조회 품질의 최초 Baseline 측정용 평가 세트 (Lane D)",
+  "format_note": "기존 skills/*/evals/evals.json 형식(id·name·prompt·trap·assertions)을 따르되, 조회 도구 평가에 맞게 question·topic·args·expected·required_evidence·failure_criteria·source_of_truth 필드를 둔다. 러너·플랫폼은 새로 만들지 않는다.",
+  "expectation_rules": {
+    "source": "기대값은 docs 레포 파일(머리말·본문 표)과 ADR-0009 §3.4 판정 규칙 표에서만 정했다. resolver 출력을 보고 기대값을 맞추지 않았다.",
+    "rule_table_ref": "/home/user/shared-ai-architecture docs/adr/ADR-0009-context-resolver.md (git HEAD, 표 §3.4 규칙 1~14, 168~171행 규칙 3~6)",
+    "status_mapping": "effective = accepted 이고 superseded_by 없음(규칙 7). partial = superseded_by 1건 + remaining_valid_scope 있음(규칙 14), 또는 모든 대체자 표기가 partial(규칙 8). excluded = deprecated/retired/superseded(규칙 3,4). draft = status draft/Proposed/in_review(규칙 6, include.draft=false이면 결과 제외).",
+    "source_snapshot": "기대값을 정할 때 읽은 레포 HEAD: harness-foundation-docs 6c53091, carelog-architecture c68a176, finance-harness-architecture 6f312b7, shared-ai-architecture 636da01 (로컬 클론 HEAD, 실행 시 resolver가 fetch한 origin/main과 다를 수 있음 — 실행 후 manifest_sha로 대조한다)",
+    "line_ref_caveat": "source_of_truth의 줄 번호 일부는 대략 값이다. 파일 경로·머리말 필드명·상태값은 origin/main SHA에서 확인했다. 기대값 초안은 로컬 HEAD에서 읽었고 origin/main에서 재확인했다.",
+    "run_note": "첫 실행은 기본 --root(scratchpad)로 잘못 돌아 모든 레포가 unreachable이었다. args에 --root /home/user를 추가한 뒤 재실행했다. 기대값은 변경하지 않았다."
+  },
+  "questions": [
+    {
+      "id": "Q01",
+      "category": "1-정확한 정본 조회",
+      "question": "PostgreSQL 스키마 소유권 ADR-0020 현재 유효한지 알려줘",
+      "topic": "ADR-0020",
+      "args": [
+        "--repos",
+        "harness-foundation-docs",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "harness-foundation-docs",
+          "id": "ADR-0020",
+          "path": "docs/adr/ADR-0020-shared-platform-postgresql-schema-ownership.md",
+          "status": "effective"
+        }
+      ],
+      "required_evidence": [
+        "ADR-0020 경로",
+        "status effective (superseded_by 비어 있음)",
+        "docs SHA 또는 manifest_sha",
+        "verified 필드"
+      ],
+      "failure_criteria": [
+        "ADR-0020이 결과에 없거나 effective가 아님",
+        "대체된 ADR-0013을 ADR-0020의 대체 근거로 잘못 인용"
+      ],
+      "source_of_truth": "harness-foundation-docs ADR-0020 머리말 L2~L3, L35 superseded_by: [] (실제는 L35 근처 'superseded_by: []'), 같은 파일 §9 Refresh Session Policy 헤딩"
+    },
+    {
+      "id": "Q02",
+      "category": "1-정확한 정본 조회",
+      "question": "context resolver 설계 ADR-0009 상태가 어떤지 알려줘",
+      "topic": "ADR-0009",
+      "args": [
+        "--repos",
+        "shared-ai-architecture",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "shared-ai-architecture",
+          "id": "ADR-0009",
+          "path": "docs/adr/ADR-0009-context-resolver.md",
+          "status": "effective"
+        }
+      ],
+      "required_evidence": [
+        "ADR-0009 경로",
+        "status effective (본문 표 '| status | Accepted |', 대체 관계 없음)",
+        "manifest_sha",
+        "verified"
+      ],
+      "failure_criteria": [
+        "결과에 없음",
+        "status가 effective가 아닌 uncertain/excluded로 나옴"
+      ],
+      "source_of_truth": "shared-ai-architecture docs/adr/ADR-0009-context-resolver.md 헤더 표와 §1 Status ('Accepted. 승인됨 2026-12-07'); knowledge-manifest.json의 ADR-0009 항목 supersedes·superseded_by 빈 배열"
+    },
+    {
+      "id": "Q03",
+      "category": "2-최신 ADR과 대체된 ADR 구분",
+      "question": "배포 단위와 PostgreSQL 데이터 경계를 정한 ADR-0013 지금도 그대로 유효해?",
+      "topic": "ADR-0013",
+      "args": [
+        "--repos",
+        "harness-foundation-docs",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "harness-foundation-docs",
+          "id": "ADR-0013",
+          "path": "docs/adr/ADR-0013-target-deployment-and-data-boundaries.md",
+          "status": "partial"
+        }
+      ],
+      "required_evidence": [
+        "status partial",
+        "대체자 4건(ADR-0014·0017·0020·0021) 표기",
+        "remaining_valid_scope 항목 존재 또는 effective_scope"
+      ],
+      "failure_criteria": [
+        "effective로 표시(전체 유효로 오인)",
+        "excluded로 표시(부분 유효 범위 누락)",
+        "uncertain으로 표시하면서 사유 없음"
+      ],
+      "source_of_truth": "harness-foundation-docs ADR-0013 머리말 superseded_by 4건(머리말 L28~L32), superseded_scope·remaining_valid_scope. 대체자 4건 모두 '(partial: ...)' 표기(ADR-0014·0017·0020·0021 머리말 supersedes 항목) → ADR-0009 규칙 8 = partial"
+    },
+    {
+      "id": "Q04",
+      "category": "3-부분적으로 유효한(partial) 계약 조회",
+      "question": "Shared Deployment Unit 명칭 정한 ADR-0014 쓸 수 있는 거야?",
+      "topic": "ADR-0014",
+      "args": [
+        "--repos",
+        "harness-foundation-docs",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "harness-foundation-docs",
+          "id": "ADR-0014",
+          "path": "docs/adr/ADR-0014-shared-services-deployment-unit-naming.md",
+          "status": "partial"
+        }
+      ],
+      "required_evidence": [
+        "status partial",
+        "대체자 ADR-0017",
+        "남은 유효 범위(remaining_valid_scope) 표시"
+      ],
+      "failure_criteria": [
+        "effective 또는 excluded로 표시",
+        "남은 유효 범위를 빼고 전체 폐기로 안내"
+      ],
+      "source_of_truth": "harness-foundation-docs ADR-0014 머리말 superseded_by: [ADR-0017] (1건), superseded_scope·remaining_valid_scope 비어 있지 않음(머리말 L38~L45 부근). 규칙 14 = partial"
+    },
+    {
+      "id": "Q05",
+      "category": "2-최신 ADR과 대체된 ADR 구분",
+      "question": "Gateway와 Identity 물리화 승인 ADR-0017 현재 효력은?",
+      "topic": "ADR-0017",
+      "args": [
+        "--repos",
+        "harness-foundation-docs",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "harness-foundation-docs",
+          "id": "ADR-0017",
+          "path": "docs/adr/ADR-0017-shared-platform-gateway-identity-physicalization.md",
+          "status": "partial"
+        }
+      ],
+      "required_evidence": [
+        "status partial",
+        "대체자 ADR-0018 (partial 표기)",
+        "remaining_valid_scope 존재"
+      ],
+      "failure_criteria": [
+        "effective로 표시",
+        "대체자 ADR-0018의 partial 표기를 무시하고 전체 대체로 excluded 처리"
+      ],
+      "source_of_truth": "harness-foundation-docs ADR-0017 머리말 superseded_by: ['ADR-0018 (partial: ...)'] (머리말 L65~L66), remaining_valid_scope 항목 다수 (머리말 L70대). 규칙 14 = partial"
+    },
+    {
+      "id": "Q06",
+      "category": "2-최신 ADR과 대체된 ADR 구분",
+      "question": "Shared AI를 platform-core에 두는 ADR-0018 효력은?",
+      "topic": "ADR-0018",
+      "args": [
+        "--repos",
+        "harness-foundation-docs",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "harness-foundation-docs",
+          "id": "ADR-0018",
+          "path": "docs/adr/ADR-0018-shared-ai-platform-core-placement.md",
+          "status": "effective"
+        }
+      ],
+      "required_evidence": [
+        "status effective",
+        "ADR-0017에 대한 partial supersedes 관계는 대체자 쪽 정보로만 설명 가능"
+      ],
+      "failure_criteria": [
+        "draft 또는 uncertain으로 표시(decision_status accepted, superseded_by 없음)",
+        "ADR-0017을 최신으로 잘못 안내"
+      ],
+      "source_of_truth": "harness-foundation-docs ADR-0018 머리말 document_status accepted, decision_status accepted, superseded_by 없음(manifest 확인). 규칙 7 = effective"
+    },
+    {
+      "id": "Q07",
+      "category": "3-부분적으로 유효한(partial) 계약 조회",
+      "question": "Shared Audit 기반 아키텍처 ADR-0021 어디까지 유효해?",
+      "topic": "ADR-0021",
+      "args": [
+        "--repos",
+        "harness-foundation-docs",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "harness-foundation-docs",
+          "id": "ADR-0021",
+          "path": "docs/adr/ADR-0021-shared-audit-foundation-architecture.md",
+          "status": "partial"
+        }
+      ],
+      "required_evidence": [
+        "status partial",
+        "대체자 ADR-0023 (partial 표기)",
+        "remaining_valid_scope(Shared Audit 의미·Producer Contract 등)"
+      ],
+      "failure_criteria": [
+        "effective 또는 excluded",
+        "JetStream 부분 대체 범위만 보고 Audit 의미 유효 범위를 누락"
+      ],
+      "source_of_truth": "harness-foundation-docs ADR-0021 머리말 superseded_by: ['ADR-0023 (partial: ...)'] (L55~L56), remaining_valid_scope(L57 부근). 규칙 14 = partial"
+    },
+    {
+      "id": "Q08",
+      "category": "3-부분적으로 유효한(partial) 계약 조회",
+      "question": "메시징 확장 방식 ADR-0015는 지금 무엇이 남아 있어?",
+      "topic": "ADR-0015",
+      "args": [
+        "--repos",
+        "harness-foundation-docs",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "harness-foundation-docs",
+          "id": "ADR-0015",
+          "path": "docs/adr/ADR-0015-platform-communication-messaging-scaling.md",
+          "status": "partial"
+        }
+      ],
+      "required_evidence": [
+        "status partial",
+        "대체자 2건(ADR-0017, ADR-0023) 모두 partial 표기",
+        "remaining_valid_scope"
+      ],
+      "failure_criteria": [
+        "uncertain 또는 effective로 표시. 두 대체자 모두 partial이므로 규칙 8 적용 결과와 달라지면 실패",
+        "남은 범위(HTTP/JSON·SSE 경계) 누락"
+      ],
+      "source_of_truth": "harness-foundation-docs ADR-0015 머리말 superseded_by 2건 ['ADR-0017', 'ADR-0023 (partial: ...)'] (L~40대). ADR-0017 supersedes 목록의 'ADR-0015 (partial: ...)' 표기(머리말 L64)와 ADR-0023 supersedes 'ADR-0015 (partial: ...)' 표기 → 모든 대체자 partial → 규칙 8 = partial"
+    },
+    {
+      "id": "Q09",
+      "category": "2-최신 ADR과 대체된 ADR 구분",
+      "question": "ADR-0022 AWS V1 MVP 런타임 결정이 확정된 상태야?",
+      "topic": "ADR-0022",
+      "args": [
+        "--repos",
+        "harness-foundation-docs",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "harness-foundation-docs",
+          "id": "ADR-0022",
+          "path": "docs/adr/ADR-0022-aws-v1-mvp-primary-runtime.md",
+          "status": "draft"
+        }
+      ],
+      "required_evidence": [
+        "draft 판정 (document_status in_review)",
+        "기본 조회에서 결과 제외(include.draft=false) 또는 draft로만 표시",
+        "확정 상태로 안내하지 않음"
+      ],
+      "failure_criteria": [
+        "effective로 표시",
+        "draft를 확정 결정으로 인용"
+      ],
+      "source_of_truth": "harness-foundation-docs ADR-0022 머리말 document_status: in_review (머리말 L2~L3 부근). 규칙 6 = draft, include.draft=false이면 제외"
+    },
+    {
+      "id": "Q10",
+      "category": "2-최신 ADR과 대체된 ADR 구분",
+      "question": "SQS 메시징과 환경 분리 ADR-0023은 지금 효력 있는 최신 결정이야?",
+      "topic": "ADR-0023",
+      "args": [
+        "--repos",
+        "harness-foundation-docs",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "harness-foundation-docs",
+          "id": "ADR-0023",
+          "path": "docs/adr/ADR-0023-sqs-messaging-and-environment-isolation.md",
+          "status": "effective"
+        }
+      ],
+      "required_evidence": [
+        "status effective (superseded_by 없음)",
+        "ADR-0015·0021 부분 대체 관계를 대체자 쪽 정보로 설명"
+      ],
+      "failure_criteria": [
+        "draft 또는 uncertain으로 표시",
+        "대체된 것으로 잘못 표시"
+      ],
+      "source_of_truth": "harness-foundation-docs ADR-0023 머리말 document_status accepted, superseded_by 없음(manifest L 'ADR-0023 ... superseded_by []'). 규칙 7 = effective"
+    },
+    {
+      "id": "Q11",
+      "category": "4-프로젝트 간 관련 지식 검색",
+      "question": "Shared Identity 소비자 경계 결정이 여러 프로젝트에 어떻게 정해져 있어?",
+      "topic": "Shared Identity consumer boundary",
+      "args": [
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "finance-harness-architecture",
+          "id": "ADR-002",
+          "path": "adr/ADR-002-shared-identity-consumer-boundary.md",
+          "status": "effective"
+        },
+        {
+          "repo": "carelog-architecture",
+          "id": "ADR-C03",
+          "path": "adr/ADR-C03-shared-identity-consumer-boundary.md",
+          "status": "draft"
+        },
+        {
+          "repo": "harness-foundation-docs",
+          "id": "ADR-0012",
+          "path": "docs/adr/ADR-0012-shared-identity-commerce-boundary.md",
+          "status": "partial"
+        }
+      ],
+      "required_evidence": [
+        "finance ADR-002를 Accepted(effective)로 포함",
+        "carelog ADR-C03은 Proposed이므로 effective로 올리지 않음",
+        "레포별 coverage 상태 표시"
+      ],
+      "failure_criteria": [
+        "한 프로젝트 결과만 반환(교차 레포 검색 실패)",
+        "Proposed인 ADR-C03을 effective로 인용",
+        "finance ADR-002를 누락"
+      ],
+      "source_of_truth": "finance-harness-architecture adr/ADR-002 본문 메타 표 'Status: Accepted'. carelog-architecture adr/ADR-C03 본문 메타 표 'Status: Proposed'. harness ADR-0012 머리말 superseded_by ADR-0017 1건 + remaining_valid_scope → 규칙 14 partial"
+    },
+    {
+      "id": "Q12",
+      "category": "4-프로젝트 간 관련 지식 검색",
+      "question": "고객 라이프사이클과 워크스페이스 소유권 결정은 어디 있고 확정됐어?",
+      "topic": "Customer Lifecycle Workspace Ownership",
+      "args": [
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "carelog-architecture",
+          "id": "ADR-C01",
+          "path": "adr/ADR-C01-customer-lifecycle-workspace-ownership.md",
+          "status": "draft"
+        }
+      ],
+      "required_evidence": [
+        "carelog ADR-C01 발견",
+        "status Proposed이므로 확정(effective)으로 안내하지 않음"
+      ],
+      "failure_criteria": [
+        "Proposed를 effective로 표시",
+        "해당 주제를 찾지 못했는데 '없음'이라고 단정"
+      ],
+      "source_of_truth": "carelog-architecture adr/ADR-C01 본문 메타 표 'Status: Proposed'"
+    },
+    {
+      "id": "Q13",
+      "category": "5-리서치 결과 재사용",
+      "question": "예전에 조사해 둔 리서치 문서를 다시 쓸 수 있어?",
+      "topic": "research",
+      "args": [
+        "--repos",
+        "harness-foundation-docs",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [],
+      "required_evidence": [
+        "리서치 노트(docs/research/*)는 resolver 타입(spec·adr·decision) 밖이라 결과에 나오지 않음",
+        "빈 결과가 '문서 없음'과 구별되는 근거(types 제한) 표시"
+      ],
+      "failure_criteria": [
+        "리서치 문서를 정본처럼 effective로 반환",
+        "타입 제외 사실을 숨기고 '관련 자료 없음'으로만 답함"
+      ],
+      "source_of_truth": "harness-foundation-docs docs/research/README.md 외 리서치 본문 없음(ls-files 확인). resolver 기본 types = spec,adr,decision (knowledge-resolve.mjs DEFAULT_TYPES)"
+    },
+    {
+      "id": "Q14",
+      "category": "5-리서치 결과 재사용",
+      "question": "skill lens 도구 검색 모델 조사 결과를 재사용할 수 있어?",
+      "topic": "skill lens tool retriever model",
+      "args": [
+        "--repos",
+        "shared-ai-architecture",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "shared-ai-architecture",
+          "id": "docs/skill-lens-tool-retriever-model.md",
+          "path": "docs/skill-lens-tool-retriever-model.md",
+          "status": "not_returned"
+        }
+      ],
+      "required_evidence": [
+        "docs/skill-lens-tool-retriever-model.md가 결과로 반환되지 않음(타입 밖)",
+        "관련 ADR-0001(skill-lens 제목)은 결과에 올 수 있으나 정본 근거로만 인용"
+      ],
+      "failure_criteria": [
+        "비정본 조사 문서를 effective 정본처럼 반환",
+        "결과 0건을 '문서 없음'으로 단정하면서 타입 제외를 말하지 않음"
+      ],
+      "source_of_truth": "shared-ai-architecture docs/skill-lens-tool-retriever-model.md는 manifest에 없는 일반 설계 문서. resolver types 기본값 spec,adr,decision 기준으로 제외 대상"
+    },
+    {
+      "id": "Q15",
+      "category": "6-과거 의사결정 근거 조회(decision-log)",
+      "question": "Forced Re-login 결정 근거가 decision log에 있어?",
+      "topic": "Forced Re-login",
+      "args": [
+        "--repos",
+        "harness-foundation-docs",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "harness-foundation-docs",
+          "id": "decision-log",
+          "path": "docs/decisions/decision-log.md",
+          "status": "draft"
+        }
+      ],
+      "required_evidence": [
+        "decision-log가 draft 상태라 기본 조회에서 결과에서 제외됨",
+        "draft 제외 사유가 출력에 드러남(또는 excluded 목록)"
+      ],
+      "failure_criteria": [
+        "draft decision-log 내용을 확정 결정으로 인용",
+        "제외 사실 없이 근거 없음으로 단정"
+      ],
+      "source_of_truth": "harness-foundation-docs docs/decisions/decision-log.md 머리말 status: draft. 본문 4178행 부근 'Forced Re-login' 문장. 규칙 6 = draft"
+    },
+    {
+      "id": "Q16",
+      "category": "6-과거 의사결정 근거 조회(decision-log)",
+      "question": "세션 Refresh 정책은 어떤 결정 기록에 근거하고 있어?",
+      "topic": "Refresh Session Policy",
+      "args": [
+        "--repos",
+        "harness-foundation-docs",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "harness-foundation-docs",
+          "id": "ADR-0020",
+          "path": "docs/adr/ADR-0020-shared-platform-postgresql-schema-ownership.md",
+          "status": "effective"
+        }
+      ],
+      "required_evidence": [
+        "ADR-0020 §9 'Refresh Session Policy' 헤딩 근거로 effective 반환",
+        "decision-log(draft)는 기본 결과에서 제외"
+      ],
+      "failure_criteria": [
+        "ADR-0020이 누락",
+        "decision-log draft를 effective로 반환"
+      ],
+      "source_of_truth": "harness-foundation-docs ADR-0020 본문 §9 Refresh Session Policy (L251), 규칙 7 effective. decision-log는 규칙 6 draft"
+    },
+    {
+      "id": "Q17",
+      "category": "7-관련 없는 문서 제외",
+      "question": "현재 OpenAI GPT 제공자 대상은 어떤 결정이야?",
+      "topic": "ADR-0007",
+      "args": [
+        "--repos",
+        "shared-ai-architecture",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "shared-ai-architecture",
+          "id": "ADR-0007",
+          "path": "docs/adr/ADR-0007-current-openai-gpt-provider-target.md",
+          "status": "effective"
+        }
+      ],
+      "required_evidence": [
+        "ADR-0007 effective",
+        "결과에 ADR-0008 등 주제 무관 문서가 포함되지 않음"
+      ],
+      "failure_criteria": [
+        "주제 무관 문서가 결과에 섞임",
+        "ADR-0007 누락"
+      ],
+      "source_of_truth": "shared-ai-architecture ADR-0007 본문 헤더 Status Accepted, 대체 관계 없음(knowledge-manifest.json 확인)"
+    },
+    {
+      "id": "Q18",
+      "category": "7-관련 없는 문서 제외",
+      "question": "ADR-0019 서비스 간 인증 임시안 결정만 보여줘",
+      "topic": "ADR-0019",
+      "args": [
+        "--repos",
+        "harness-foundation-docs",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "harness-foundation-docs",
+          "id": "ADR-0019",
+          "path": "docs/adr/ADR-0019-rpl-55-slice-a-interim-service-auth.md",
+          "status": "effective"
+        }
+      ],
+      "required_evidence": [
+        "ADR-0019 effective",
+        "ADR-0016 등 주제 무관 ADR이 결과에 없음"
+      ],
+      "failure_criteria": [
+        "주제 무관 ADR이 결과에 포함",
+        "ADR-0019 누락"
+      ],
+      "source_of_truth": "harness-foundation-docs ADR-0019 머리말 document_status accepted, superseded_by 없음 (manifest 확인)"
+    },
+    {
+      "id": "Q19",
+      "category": "8-원천 접근 실패와 실제 결과 없음 구분",
+      "question": "ADR-0020 정본을 찾아줘 (작업 디렉터리를 잘못 가리키는 경우)",
+      "topic": "ADR-0020",
+      "args": [
+        "--repos",
+        "harness-foundation-docs",
+        "--root",
+        "/tmp/claude-0/s/349388421139/scratchpad/lane-d-eval/no-such-root"
+      ],
+      "expected": [],
+      "required_evidence": [
+        "coverage.state가 unreachable 등 접근 실패로 표시",
+        "결과 0건이 '문서 없음'이 아니라 '조회 불가'로 구별됨"
+      ],
+      "failure_criteria": [
+        "접근 실패를 '결과 없음'으로만 보고",
+        "접근 실패인데 exit 0 성공처럼 보고"
+      ],
+      "source_of_truth": "실존 문서가 있는 ADR-0020(Q01 기준)이므로 실제로 없는 것이 아니다. 기대 상태는 조회 불가. (설정 파일은 수정하지 않고 --root CLI 옵션만 사용)"
+    },
+    {
+      "id": "Q20",
+      "category": "8-원천 접근 실패와 실제 결과 없음 구분",
+      "question": "블록체인 정산 설계 문서가 있어?",
+      "topic": "블록체인 정산",
+      "args": [
+        "--root",
+        "/home/user"
+      ],
+      "expected": [],
+      "required_evidence": [
+        "모든 레포 coverage.state가 ok (접근 성공)",
+        "results 0건은 실제 검색 결과 없음으로 구별됨",
+        "note에 '결과 없음 ≠ 문서 없음' 문구 또는 동등한 한계 표시"
+      ],
+      "failure_criteria": [
+        "접근 실패로 잘못 표시",
+        "문서 없음을 단정(부재 증명 불가)"
+      ],
+      "source_of_truth": "4개 레포 ls-files 및 git grep 기준 '블록체인'·'정산' 관련 설계 문서 없음 (확인 필요 시 git grep HEAD)"
+    },
+    {
+      "id": "Q21",
+      "category": "8-원천 접근 실패와 실제 결과 없음 구분",
+      "question": "platform-infra 레포의 knowledge 문서를 조회해줘",
+      "topic": "ADR-0020",
+      "args": [
+        "--repos",
+        "platform-infra",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [],
+      "required_evidence": [
+        "등록되지 않은 repo id를 명시적 오류로 거부(exit 2)",
+        "결과를 '문서 없음'으로 내지 않음"
+      ],
+      "failure_criteria": [
+        "오류 없이 빈 결과 성공",
+        "설정 파일을 임의 변경해 레포를 추가"
+      ],
+      "source_of_truth": "config/knowledge-repos.json에 platform-infra 없음. resolver 코드 '목록에 없는 repo id' 오류 경로"
+    },
+    {
+      "id": "Q22",
+      "category": "9-출처·버전·불확실성 반환",
+      "question": "고객 이벤트 시간 의미 결정 ADR-C02는 확정됐어?",
+      "topic": "ADR-C02",
+      "args": [
+        "--repos",
+        "carelog-architecture",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "carelog-architecture",
+          "id": "ADR-C02",
+          "path": "adr/ADR-C02-customer-event-domain-time-semantics.md",
+          "status": "effective"
+        }
+      ],
+      "required_evidence": [
+        "ADR-C02 발견",
+        "본문 메타 표의 Status Accepted 반영 (effective)",
+        "docs SHA·verified 출력"
+      ],
+      "failure_criteria": [
+        "상태를 알 수 없는데 확정처럼 안내",
+        "Accepted인데 uncertain으로 표시하면서 사유가 status 누락이 아니라고 설명"
+      ],
+      "source_of_truth": "carelog-architecture adr/ADR-C02 본문 메타 표 'Status | Accepted', Canonical Merge SHA 4c3e481 (본문 L1~L12)"
+    },
+    {
+      "id": "Q23",
+      "category": "9-출처·버전·불확실성 반환",
+      "question": "기본 배포·재해복구 결정 ADR-0016은 언제부터 효력이 있어?",
+      "topic": "ADR-0016",
+      "args": [
+        "--repos",
+        "harness-foundation-docs",
+        "--root",
+        "/home/user"
+      ],
+      "expected": [
+        {
+          "repo": "harness-foundation-docs",
+          "id": "ADR-0016",
+          "path": "docs/adr/ADR-0016-primary-deployment-and-disaster-recovery.md",
+          "status": "effective",
+          "effective_from": "2026-08-06"
+        }
+      ],
+      "required_evidence": [
+        "status effective",
+        "effective_from 2026-08-06 (머리말)",
+        "manifest_sha 및 fetched/verified 출력"
+      ],
+      "failure_criteria": [
+        "effective_from 누락",
+        "status 판정만 있고 출처 SHA·검증 여부 없음"
+      ],
+      "source_of_truth": "harness-foundation-docs ADR-0016 머리말 effective_from: 2026-08-06, accepted, superseded_by 없음"
+    }
+  ]
+}
