@@ -8,8 +8,9 @@
 // RPL-357 2단계: 판정 코어는 knowledge-core.mjs, 로컬 fs·git 읽기는 knowledge-local.mjs 가 맡는다. 이 파일은 CLI 조합·init·보고만 한다.
 import fs from "node:fs";
 import path from "node:path";
-import { MANIFEST_FILE, TEMPLATE_FILE, UNLISTED_REASONS, bodyAfterFrontmatter, buildManifestFromSource, coverageLine, serializeManifest } from "./knowledge-core.mjs";
+import { MANIFEST_FILE, UNLISTED_REASONS, buildManifestFromSource, coverageLine, serializeManifest } from "./knowledge-core.mjs";
 import { createLocalSource } from "./knowledge-local.mjs";
+import { INIT_PROBE_PATHS, planInitFromSnapshot } from "./knowledge-init-plan.mjs";
 import { runKnowledgeResolve } from "./knowledge-resolve.mjs";
 
 // 기존 공개 이름 유지(외부 import 호환).
@@ -22,23 +23,6 @@ export function buildManifest(rootInput) {
 
 // ---------- init ----------
 
-function findDir(root, name) {
-  for (const base of ["", "docs"]) {
-    const rel = base ? `${base}/${name}` : name;
-    const st = safeLstat(path.join(root, rel));
-    if (st?.isDirectory()) return rel;
-  }
-  return null;
-}
-
-function findFile(root, name) {
-  for (const base of ["", "docs"]) {
-    const rel = base ? `${base}/${name}` : name;
-    if (safeLstat(path.join(root, rel))?.isFile()) return rel;
-  }
-  return null;
-}
-
 function safeLstat(p) {
   try {
     return fs.lstatSync(p);
@@ -47,85 +31,27 @@ function safeLstat(p) {
   }
 }
 
-const SLOT_README = {
-  adr: "# ADR\n\n설계 결정 기록. 확정 후 본문은 바꾸지 않는다. 바꿀 땐 새 ADR을 쓰고 기존 ADR은 `status: superseded`, 새 ADR은 `supersedes: [<기존 id>]`.\n",
-  decisions: "# Decisions\n\nOwner 의사결정 로그. 추가만 한다. 한 줄 형식: 날짜 · 결정 · 근거 링크 · Jira 키.\n",
-  history: "# History\n\n폐기안·조사 기록. 추가만 한다.\n",
-};
+// init 계획은 순수 함수(knowledge-init-plan.mjs)가 판정한다. 여기서는 로컬 fs 로 스냅샷만 만든다(RPL-506 u1a).
+export { FRONTMATTER_TEMPLATE } from "./knowledge-init-plan.mjs";
 
-export const FRONTMATTER_TEMPLATE = `---
-id: <레포 안에서 유일. 예: ADR-0001, DEC-0001, spec.auth-token>
-type: <spec | adr | decision | history>
-status: <draft | accepted | superseded | deprecated>
-owner: <책임 역할 또는 팀>
-supersedes: []
----
-
-<!--
-oh-my-ai knowledge 머리말 템플릿 (RPL-295).
-- id 가 있는 문서만 knowledge-manifest.json 에 들어간다. adr/·decisions/·history/ 의 문서는 id 가 없으면 파일명에서 추론한다.
-- 기존 키도 그대로 읽는다: adr_id·decision_id·document_id → id, document_status·lifecycle_status → status, artifact_type → type.
-- superseded_by 는 적지 않는다. 목록 생성 때 supersedes 로부터 계산한다.
-- 목록 갱신: ohmyai knowledge manifest <docs-repo> --apply / 검사: ohmyai knowledge check <docs-repo>
--->
-`;
-
-const README_FIRST_LINE = /^이 레포는 .+의 정본 spec이다\.?$/;
+function lstatKind(root, rel) {
+  const st = safeLstat(path.join(root, rel));
+  if (!st) return null;
+  if (st.isDirectory()) return "dir";
+  if (st.isFile()) return "file";
+  if (st.isSymbolicLink()) return "symlink";
+  return "other";
+}
 
 // 반환: { root, actions: [{kind:"create"|"exists"|"manual", path, note, content?}], errors, warnings }
 export function planInit(rootInput) {
   const root = path.resolve(rootInput);
-  const actions = [];
-  const st = safeLstat(root);
-  if (!st?.isDirectory()) return { root, actions, errors: [`not a directory: ${rootInput}`], warnings: [] };
-  const base = safeLstat(path.join(root, "docs"))?.isDirectory() ? "docs" : "";
-  const at = name => (base ? `${base}/${name}` : name);
-
-  actions.push({ kind: "exists", path: ".", note: "정본: 현재 위치 유지 (이동하지 않음)" });
-  for (const slot of ["adr", "decisions", "history"]) {
-    const dir = findDir(root, slot);
-    if (dir) {
-      actions.push({ kind: "exists", path: `${dir}/`, note: `${slot} 칸: 기존 폴더 사용` });
-      continue;
-    }
-    if (slot === "decisions") {
-      const log = findFile(root, "decision-log.md");
-      if (log) {
-        actions.push({ kind: "exists", path: log, note: "decisions 칸: 기존 decision-log.md 사용" });
-        continue;
-      }
-    }
-    actions.push({ kind: "create", path: `${at(slot)}/README.md`, note: `${slot} 칸 신설`, content: SLOT_README[slot] });
+  const kinds = {};
+  for (const rel of INIT_PROBE_PATHS) {
+    const kind = lstatKind(root, rel);
+    if (kind) kinds[rel] = kind;
   }
-
-  const readme = safeLstat(path.join(root, "README.md"));
-  const repoName = path.basename(root);
-  if (!readme) {
-    actions.push({
-      kind: "create",
-      path: "README.md",
-      note: "README 첫 줄 안내",
-      content: `이 레포는 ${repoName}의 정본 spec이다.\n\n# ${repoName}\n\n문서 머리말 형식: \`${TEMPLATE_FILE}\`. 문서 목록: \`${MANIFEST_FILE}\`.\n`,
-    });
-  } else {
-    // 맨 앞 YAML 머리말을 건너뛴 뒤 첫 비어 있지 않은 줄로 판단한다(RPL-306).
-    const first = bodyAfterFrontmatter(fs.readFileSync(path.join(root, "README.md"), "utf8")).find(l => l.trim()) ?? "";
-    if (README_FIRST_LINE.test(first.trim())) actions.push({ kind: "exists", path: "README.md", note: "README 첫 줄 안내 있음" });
-    else actions.push({ kind: "manual", path: "README.md", note: `첫 줄에 "이 레포는 <제품>의 정본 spec이다." 추가 필요 (덮어쓰지 않음)` });
-  }
-
-  if (safeLstat(path.join(root, TEMPLATE_FILE))) actions.push({ kind: "exists", path: TEMPLATE_FILE, note: "머리말 템플릿 있음" });
-  else actions.push({ kind: "create", path: TEMPLATE_FILE, note: "머리말 템플릿", content: FRONTMATTER_TEMPLATE });
-
-  const built = buildManifest(root);
-  if (safeLstat(path.join(root, MANIFEST_FILE))) {
-    actions.push({ kind: "exists", path: MANIFEST_FILE, note: "문서 목록 있음 (갱신은 knowledge manifest --apply)" });
-  } else if (built.errors.length > 0) {
-    actions.push({ kind: "manual", path: MANIFEST_FILE, note: `구조 오류 ${built.errors.length}건으로 목록 생성 보류 (knowledge check 참고)` });
-  } else {
-    actions.push({ kind: "create", path: MANIFEST_FILE, note: `문서 목록 (${built.manifest.documents.length}건)`, content: serializeManifest(built.manifest) });
-  }
-  return { root, actions, errors: [], warnings: built.warnings, coverage: built.coverage };
+  return planInitFromSnapshot({ root, label: rootInput, repoName: path.basename(root), kinds, source: createLocalSource(root) });
 }
 
 // 없는 파일만 만든다. 쓰기 전에 모든 대상의 부모 경로가 레포 안인지 먼저 확인한다(심볼릭 링크로 밖으로 나가면 전부 거부, 부분 쓰기 없음).
