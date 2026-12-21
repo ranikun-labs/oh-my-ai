@@ -27,6 +27,10 @@ const approvedScope = {
   ],
 };
 const succeed = () => ({ status: "SUCCEEDED" });
+// RPL-168: dependsOn is read only by the continuation module. The Checkpoint projection gets the scope without it.
+const projectable = scope => ({ ...scope, items: scope.items.map(({ dependsOn, ...item }) => item) });
+const scopeWithDeps = rows => ({ ...approvedScope, items: rows.map(([id, dependsOn]) => ({ id, primaryJira: id, owner: id,
+  ...(dependsOn === undefined ? {} : { dependsOn }) })) });
 const WT = "/nonexistent/wt";
 const HEAD0 = "a".repeat(40);
 const approvalFor = (taskId, revision) => ({ taskId, worktreePath: WT, revision, scope: ["scripts/"] });
@@ -48,7 +52,7 @@ const observationsOf = statuses => Object.keys(statuses).map(id => ({ id, status
 
 // statuses: initial source truth per task id. plan: per-task runner behavior (default SUCCEEDED).
 // A SUCCEEDED runner run also marks its task DONE in the source, as a real completed Writer would.
-function build({ statuses, plan = {}, failureGate, failureLedger }) {
+function build({ statuses, plan = {}, failureGate, failureLedger, scope = approvedScope }) {
   const ledger = createContinuationLedger(fs.mkdtempSync(path.join(root, "state-")));
   // Owner-recorded approvals, all at the current HEAD (the approval gate passes unless a test changes these).
   const head = { value: HEAD0 };
@@ -98,7 +102,7 @@ function build({ statuses, plan = {}, failureGate, failureLedger }) {
     return outcome;
   };
   const makeEngine = runner => createF4AutoContinue({
-    ledger, checkpointStore: store, approvedScope, observeSource: source.observe,
+    ledger, checkpointStore: store, approvedScope: scope, observeSource: source.observe,
     buildRequest: ({ taskId, attemptId, sourceRevision, checkpoint }) => {
       const ownerApproval = approvals[taskId];
       return { taskId, attemptId, sourceRevision, checkpointRevision: checkpoint.checkpointRevision,
@@ -120,7 +124,7 @@ function build({ statuses, plan = {}, failureGate, failureLedger }) {
     return { engine: makeEngine(makeRunner({}, log)), calls: log };
   };
   const seed = createF4ScopePreservingCheckpoint({
-    approvedScope, currentCheckpoint: null, expectedCheckpointRevision: null,
+    approvedScope: projectable(scope), currentCheckpoint: null, expectedCheckpointRevision: null,
     refresh: { sourceUri: ISSUE_URI, sourceRevision: "jira-snapshot/rev-0", expectedPriorRevision: null,
       refreshScope: "FULL_SOURCE", coverage: "COMPLETE", partialReasons: [],
       observations: observationsOf(statuses) },
@@ -942,6 +946,64 @@ await test("T8 장부 기록 범위: app-server FAILED만 장부에 쓰고, cli-
     assert.equal(attempt.state, "FAILED", name);
     assert.equal(attempt.invariantKey, undefined, `${name}: no invariant key`);
   }
+});
+
+// RPL-168 regression: a blocked READY task no longer stops the chain when another READY task explicitly
+// declares it does not depend on the blocked one. The blocked task is never re-run.
+const SCOPE_INDEP = scopeWithDeps([["A", []], ["B", []], ["C", ["B"]], ["D", []], ["E", undefined]]);
+const READY_ALL = { A: "READY", B: "READY", C: "READY", D: "READY", E: "READY" };
+const blockedB = code => ({ B: () => ({ status: "BLOCKED", code }) });
+
+await test("RPL-168 막힌 B + 독립 D: B는 재시도 없이 막히고 D가 dispatch되며, B 의존 C와 의존 미확인 E는 실행되지 않는다", async () => {
+  const h = build({ scope: SCOPE_INDEP, statuses: { ...READY_ALL }, plan: blockedB("WRITER_LEASE_HELD") });
+  const res = await h.engine.onCompletion(await startA(h));
+  const first = res.steps[0];
+  assert.equal(first.status, "CONTINUED", JSON.stringify(first));
+  assert.equal(first.dispatched.status, "DISPATCHED", JSON.stringify(first));
+  assert.equal(first.dispatched.taskId, "D");
+  assert.deepEqual(first.blocked.map(item => [item.taskId, item.code]), [["B", "WRITER_CONFLICT"]]);
+  assert.equal(h.ledger.readAttempt("B").state, "BLOCKED");
+  assert.equal(h.calls.filter(request => request.taskId === "B").length, 1, "B is never re-run");
+  assert.equal(h.calls.some(request => request.taskId === "C" || request.taskId === "E"), false,
+    "C depends on B; E has no declared dependency");
+  assert.equal(h.ledger.readAttempt("C"), null);
+  assert.equal(h.ledger.readAttempt("E"), null);
+  const last = res.steps.at(-1);
+  assert.equal(last.stopCode, "NO_INDEPENDENT_READY", JSON.stringify(last));
+  assert.deepEqual(last.blocked.map(item => item.taskId), ["B"]);
+  // Replaying D's completion (a duplicate callback or a resume) must not re-run the blocked B automatically.
+  await h.engine.resume(first.dispatched.completion);
+  assert.equal(h.calls.filter(request => request.taskId === "B").length, 1, "automatic chain never re-runs B");
+  assert.equal(h.ledger.readAttempt("B").state, "BLOCKED", "B stays BLOCKED after the replay");
+});
+
+await test("RPL-168 막힌 B + B 의존 C만 READY: 독립 후보가 없으면 C는 실행되지 않고 BLOCKED 목록과 함께 멈춘다", async () => {
+  const scope = scopeWithDeps([["A", []], ["B", []], ["C", ["B"]], ["E", undefined]]);
+  const h = build({ scope, statuses: { A: "READY", B: "READY", C: "READY", E: "READY" },
+    plan: blockedB("WRITER_WORKTREE_HELD") });
+  const res = await h.engine.onCompletion(await startA(h));
+  const first = res.steps[0];
+  assert.equal(first.dispatched.code, "WRITER_CONFLICT", JSON.stringify(first));
+  assert.equal(first.stopCode, "NO_INDEPENDENT_READY");
+  assert.deepEqual(first.blocked.map(item => item.taskId), ["B"]);
+  const skipped = Object.fromEntries(first.skipped.map(item => [item.taskId, item.reason]));
+  assert.equal(skipped.C, "DEPENDS_ON_UNFINISHED");
+  assert.equal(skipped.E, "DEPENDENCY_UNKNOWN");
+  assert.equal(h.calls.some(request => request.taskId === "C" || request.taskId === "E"), false);
+  assert.equal(h.calls.filter(request => request.taskId === "B").length, 1);
+});
+
+await test("RPL-168 의존 정보 없음: 막힌 B 뒤의 READY E에 의존 정보가 없으면 E를 독립으로 보지 않고 멈춘다", async () => {
+  const scope = scopeWithDeps([["A", []], ["B", []], ["E", undefined]]);
+  const h = build({ scope, statuses: { A: "READY", B: "READY", E: "READY" },
+    plan: { B: () => { throw new Error("connection reset"); } } });
+  const res = await h.engine.onCompletion(await startA(h));
+  const first = res.steps[0];
+  assert.equal(first.dispatched.code, "RESULT_UNKNOWN", JSON.stringify(first));
+  assert.equal(first.stopCode, "NO_INDEPENDENT_READY");
+  assert.equal(h.calls.some(request => request.taskId === "E"), false, "E is not dispatched without dependency info");
+  assert.equal(h.ledger.readAttempt("B").state, "UNKNOWN");
+  assert.equal(h.calls.filter(request => request.taskId === "B").length, 1, "UNKNOWN B is never retried");
 });
 
 process.stdout.write(`\n${count} passed, ${failed} failed\n`);

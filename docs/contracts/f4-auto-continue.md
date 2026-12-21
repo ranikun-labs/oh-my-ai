@@ -237,6 +237,27 @@
 - **기본값**: `deps.failureLedger`와 `deps.failureGate`가 모두 없으면 기존 동작과 같다. 운영에서 F4 자동 이어가기를 만드는 진입점은 현재 없다(테스트에서만 생성). Writer 실행 경로의 정지 게이트는 RPL-542에서 `scripts/cross-runtime-codex-run.mjs`에 연결했다. 장부 경로는 저장소 단위 anchor(main worktree)이며 계약은 `f4-execution-capability.md` "CLI gate"를 따른다.
 - **범위 밖**: 승인 레벨 Owner Gate, 전역 설치, 훅 연결(Slice 3·4)은 포함하지 않는다.
 
+## 막힌 업무 분리 (RPL-168)
+
+완료 뒤 다음 READY 업무의 dispatch가 막히면(`WRITER_CONFLICT`, `RUNNER_BLOCKED`, `RESULT_UNKNOWN`, `RUNNER_FAILED`, `OWNER_APPROVAL_*`) 전체를 멈추지 않고 그 업무만 막힌 것으로 본다.
+
+- 막힌 업무의 Attempt는 `BLOCKED`/`UNKNOWN`/`FAILED`로 남고, 자동 체인은 그 업무를 다시 dispatch하지 않는다. `RESULT_UNKNOWN`도 자동 재시도하지 않는다.
+- 다음 후보는 승인 범위 안의 `READY` 업무 중에서 고른다. 한 업무는 **`dependsOn` 배열이 명시되어 있고, 그 안의 모든 업무가 저장된 Checkpoint에서 `DONE`일 때만** 실행한다.
+  - `dependsOn`이 없거나 형식이 잘못된 업무 → `DEPENDENCY_UNKNOWN`으로 건너뛰고 실행하지 않는다 (의존 관계가 확인되지 않으면 독립으로 보지 않는다).
+  - `dependsOn`에 아직 `DONE`이 아닌 업무가 있으면 → `DEPENDS_ON_UNFINISHED`로 건너뛴다 (막힌 업무에 의존하는 업무도 여기 해당한다).
+  - 관측(source)에서 `READY`가 아니면 → `NOT_READY_IN_SOURCE`로 건너뛴다.
+- 후보가 없으면 `stopCode: "NO_INDEPENDENT_READY"`로 멈추고, `blocked`(막힌 업무 목록)와 `skipped`(건너뛴 업무와 사유)를 반환한다. `dispatched`는 기존 호출자 호환을 위해 처음 막힌 결과를 그대로 담는다.
+- `dependsOn`은 승인 범위(`approvedScope.items[]`)의 선택 필드이며 이 모듈만 읽는다. Checkpoint 투영에는 전달하지 않는다 (RPL-120 스키마 불변).
+- 장부 정지 규칙(RPL-534)은 그대로다. 첫 후보가 `FAILED`였던 Attempt이면 `FAILURE_LEDGER_*` 판정을 먼저 받는다. 이 판정이 `ALLOW`여도 `FAILED` 업무는 재실행하지 않는다.
+- 명시 `dispatch()`(Owner/운영자)의 재dispatch 규칙(새 READY 관측 필요)은 바꾸지 않는다. 자동 체인만 막힌 업무를 건너뛴다.
+
+한계:
+
+- **Checkpoint 행 상태는 `READY`로 남는다.** `BLOCKED` 기록은 Attempt 장부(`attempt-<taskId>.json`의 `state`, `code`)에만 있다. Checkpoint 행의 `status`는 신뢰된 source 관측으로만 바뀌므로, 이 모듈이 직접 `BLOCKED`로 바꾸지 않는다. 행 상태를 BLOCKED로 남기는 것은 Owner 결정 사항이다.
+- 막힌 업무에 대한 approval 재관측이나 Writer lock 해제는 자동으로 일어나지 않는다.
+- 독립성은 `dependsOn`으로만 판정한다. 명시되지 않은 파일 충돌·공유 worktree는 판정하지 않는다. 같은 worktree에 두 업무를 동시에 두지 않는 것은 #239 Writer lock이 막는다.
+- 실제 App Server·Codex 연동에서의 동작은 검증하지 않았다 (NOT_RUN).
+
 ## RPL-164 대응 관계
 
 [RPL-164](https://ranikunlabs.atlassian.net/browse/RPL-164)의 목표는 승인된 Goal의 사전 점검, 다음 업무 실행, 최종 보고를 사용자가 매번 다시 요청하지 않아도 이어지게 하는 것입니다. 이 문서가 다루는 범위는 그중 F3·F4의 "완료 뒤 다음 승인 READY 선택"입니다.
@@ -247,7 +268,7 @@
 | 일반 질문·인용·에이전트 반환에는 실행하지 않음 | 처리하는 입력은 완료 이벤트(app-server, cli-runner)뿐 | 부분 |
 | 기존 실행기·승인·체크포인트 재사용 | RPL-120 Checkpoint와 CAS, #239 Runner·Writer 잠금 재사용 | 충족(대역 시험) |
 | 완료 뒤 다음 승인 READY 선택 | `onCompletion` → `advance` → `dispatch` | 충족(대역 시험) |
-| 막힌 작업을 분리하고 독립 작업 계속 | 막히면(WRITER_CONFLICT, RESULT_UNKNOWN 등) 멈춤. 다른 READY로 우회하지 않음 | 남은 범위 |
+| 막힌 작업을 분리하고 독립 작업 계속 | 막힌 업무는 Attempt에 BLOCKED/UNKNOWN으로 남기고 재실행하지 않는다. `dependsOn`으로 독립이 명시된 READY만 dispatch (아래 "막힌 업무 분리" 절) | 충족(대역 시험) |
 | 테스트·독립 검수·인수/병합·기록 확인 | 하지 않음. merge 금지는 유지 | 남은 범위 |
 | 중요 차단 즉시 전달, 최종 F1 1회 (F1·F6) | 차단은 STOPPED 결과로 반환만 함. F1 취합 연결 없음 | 남은 범위 |
 | 별도 실행기·Coordinator 추가 금지 | 추가 없음 | 충족 |
