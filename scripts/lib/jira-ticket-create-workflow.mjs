@@ -90,14 +90,19 @@ export function liveCreateMetadataError(metadata, now = Date.now()) {
   if (live.can_create !== true) return "Create 권한 증거 없음";
   const fields = live.fields;
   if (!fields || typeof fields !== "object" || Array.isArray(fields)) return "Create Metadata 필드 목록 없음";
+  // 이 경로가 보내는 Create 필드(summary·project·issuetype)는 실제 Metadata에 필수로 있어야 한다. 빈 fields({})는 증거가 아니다.
+  for (const id of ["summary", "project", "issuetype"]) {
+    if (fields[id]?.required !== true) return `Create 필드(${id})가 실제 Metadata에 필수로 없다 — 증거 불충분`;
+  }
   for (const [id, field] of Object.entries(fields)) {
     if (field?.required === true && !LEGACY_COVERED_REQUIRED.has(id))
       return `필수 필드(${id})를 이 경로가 채우지 않는다 — 추측하지 않고 차단`;
   }
-  // Priority는 실제 허용 옵션 목록에 있는 이름이어야 한다(옵션 불일치를 Preview 전에 막는다).
+  // 보내는 Priority는 실제 허용 옵션 목록(allowedValues)에 있어야 한다. 목록이 없으면 확인할 수 없으므로 차단한다.
   const priority = fields.priority;
-  if (Array.isArray(priority?.allowedValues) && priority.allowedValues.length
-    && !priority.allowedValues.some(option => option?.name === metadata.priority))
+  if (!Array.isArray(priority?.allowedValues) || priority.allowedValues.length === 0)
+    return "Priority 허용 옵션 증거 없음 — Preview 전 차단";
+  if (!priority.allowedValues.some(option => option?.name === metadata.priority))
     return "Priority 값이 실제 허용 옵션과 불일치 — Preview 전 차단";
   return null;
 }

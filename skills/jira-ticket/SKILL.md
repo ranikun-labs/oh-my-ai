@@ -260,6 +260,8 @@ Product and Repository remain required Description facts; Area is an optional
 Description fact. Generic Labels do not replace them. Append all 14 Contract fields to the Description. Record the
 actual invocation only in Write Evidence.
 
+**Legacy Create evidence (RPL-569).** The default Legacy path also needs live Create Metadata before Search. The runtime adapter must fill `metadata.create_metadata` from the actual Jira Create Metadata: `source=live_jira_create_metadata`, `project`, `issue_type` and `issue_type_id` (known Type ID only), `observed_at` (60-minute max age), `can_create=true`, and `fields` that include `summary`, `project`, and `issuetype` as required, plus `priority.allowedValues` containing the sent Priority. Any other required field the path does not fill blocks. A required field that this path does not fill blocks whether or not Jira gives it a default; a default alone never passes. Missing or empty evidence (`fields: {}`) is BLOCKED before Search, and the evidence is checked again at approval. Bundle children follow the same rule.
+
 ## E.0 Ticket writing rules (RPL-198)
 
 Card format and body order: `docs/harness/communication-spec.md` §4 (the only
