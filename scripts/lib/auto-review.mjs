@@ -49,7 +49,8 @@ export function resolveAutoReviewMode(env = {}, delegation = null) {
   return { value: "AUTO", reason: dv.reason };
 }
 
-function isProtected(p) {
+// 보호 경로 판정. dry-run 리포트도 같은 판정을 쓰도록 export 한다(RPL-541 dry-run).
+export function isProtectedAutoPath(p) {
   return PROTECTED_AUTO_PATHS.some((x) => (x.endsWith("/") ? p.startsWith(x) : p === x));
 }
 
@@ -63,7 +64,7 @@ export function guardAutoReview(input = {}) {
   if (typeof head !== "string" || !FULL_SHA.test(head) || head !== input.expectedHeadSha) blocked.push("고정 HEAD 불일치·형식 오류 또는 확인 불가(소문자 40자 전체 SHA 필요)");
   const paths = Array.isArray(input.changedPaths) ? input.changedPaths : [];
   if (paths.length === 0 || paths.some((p) => typeof p !== "string" || p === "")) blocked.push("변경 파일 확인 불가");
-  const prot = paths.filter(isProtected);
+  const prot = paths.filter(isProtectedAutoPath);
   if (prot.length > 0) blocked.push(`보호 경로 포함(AUTO 불가): ${prot.slice(0, 3).join(", ")}`);
   if (!input.writerId || !input.reviewerId || input.writerId === input.reviewerId) blocked.push("Reviewer 가 Writer 와 같거나 식별 불가(독립성)");
   // 키 상태를 알 수 없으면 차단한다(M-02). 호출자가 준 진행 키 목록이 배열이 아니거나 dedupeKey 가 없으면 판정 불가다.

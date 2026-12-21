@@ -90,3 +90,21 @@ PoC 단계 규칙:
 - 변경 전 FAIL 증거(2차, R2 반례): 위임 빈 객체·필드 누락 9건, 고정 HEAD 형식 2건, 키 상태·키 없음 2건이 FAIL. 같은 키 동시 호출은 두 호출이 모두 transport에 들어가 대기하다 교착(FAIL).
 - 기존 MANUAL 기본값, advisory 표시, 실패 분류(API_OR_USAGE)는 유지하며 PASS로 확인됨.
 - NOT_RUN: 실제 API 호출, 실제 workflow 실행, 실제 모델 추론 강도 확인(외부 비용·승인 경계).
+
+## 8. dry-run (RPL-541, `scripts/auto-review-dry-run.mjs`)
+
+PR 한 건의 입력(PR 번호, 고정 HEAD, 변경 파일, 위임 범위, Writer·Reviewer, 예산)을 받아 §4 흐름을 끝까지 한 번 돌리고 단계별 판정을 JSON으로 출력한다.
+
+- 실행: `node scripts/auto-review-dry-run.mjs --input <JSON 파일 절대경로>` (환경 변수 `HARNESS_AUTO_REVIEW`로 모드 선택, 기본 MANUAL).
+- transport는 가짜(`dry-run-fake`)다. 네트워크 호출, API Key 읽기, 실제 모델 호출이 없다. 출력은 항상 `dry_run: true`, `api_called: false`, `receipt_recorded: false`다.
+- 실제 Messages API 호출 경로는 없다. `transport`가 `dry-run`이 아니거나, `apiKey`·`secret`·`token`·`password` 류 필드가 있거나, `--input` 외 옵션이 있으면 거부한다(종료 코드 2).
+- 검증하는 단계: 모드 해석, 위임 범위, 실행 전 가드(고정 HEAD·독립성·중복 키·예산), 보호 경로, 비용 상한, 가짜 transport 실행, 증거 인정 조건.
+- dry-run 결과는 검수 영수증으로 기록하지 않는다. 영수증·병합 가드 코드는 바꾸지 않는다.
+- 증거 인정은 항상 누락이다. 예산·중복 방지 영속 증거는 Adapter 책임이라 dry-run이 만들지 않고, `approved_risk_grade`는 Owner 승인 전이다.
+- NOT_RUN: 실제 API 호출, API Key 발급·등록, 실제 모델 추론 강도 관측, workflow 실행, 영수증 기록.
+
+남은 Owner Gate 4개(dry-run으로 대신하지 못하는 것):
+1. API Key 발급·등록.
+2. 실제 유료 API 호출 승인.
+3. `.github/workflows` 추가(workflow_dispatch 연결).
+4. 위험 등급별 `approved_risk_grade` 인정 승인.
