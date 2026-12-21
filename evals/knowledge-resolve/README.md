@@ -6,8 +6,16 @@
 
 ## 재실행 방법
 1. oh-my-ai를 비교할 커밋에 맞춘다.
-2. 문항의 `--root /home/user`는 docs 클론 부모 경로다. 다른 머신이면 `eval-set.json`의 `args`를 로컬 경로로 바꾸고, 바꾼 사실을 결과에 기록한다.
+2. docs 클론 부모 디렉터리를 정한다. 클론 경로는 `<루트>/<레포 id>`여야 한다.
    필요한 클론: `harness-foundation-docs`, `shared-ai-architecture`, `carelog-architecture`, `finance-harness-architecture` (`config/knowledge-repos.json` 등록 4개).
-3. 실행: `node evals/knowledge-resolve/run-eval.mjs --out <결과 디렉터리>` (CI에서 실행하지 않는다.)
-4. 결과 디렉터리의 stdout을 기대값과 대조해 PASS/PARTIAL/FAIL을 기록한다. 판정 기준은 baseline 문서의 "판정 기준"을 따른다.
-5. 실행 중 resolver가 docs 레포에 `git fetch`를 하므로 원격 추적 ref가 갱신된다. 작업 파일은 바뀌지 않는다.
+3. 실행 (CI에서 실행하지 않는다):
+   - `node evals/knowledge-resolve/run-eval.mjs --root <루트> --out <결과 디렉터리>`
+   - 또는 `OHMYAI_EVAL_ROOT=<루트> node evals/knowledge-resolve/run-eval.mjs --out <결과 디렉터리>`
+   - `eval-set.json`은 고치지 않는다. 러너가 실행 시 문항의 `--root /home/user` 값만 `<루트>`로 바꾼다.
+   - 문항 Q19는 의도적으로 없는 경로를 쓰므로 바뀌지 않는다.
+4. 모든 docs 레포가 접근 불가인 문항이 있으면 러너가 WARN을 내고 종료 코드 1로 끝난다. 이 실행 결과는 기준점과 비교하지 않는다. 클론 위치를 고친 뒤 다시 실행한다.
+5. 결과 디렉터리의 stdout을 기대값과 대조해 PASS/PARTIAL/FAIL을 기록한다. 판정 기준은 baseline 문서의 "판정 기준"을 따른다.
+6. 실행 중 resolver가 docs 레포에 `git fetch`를 하므로 원격 추적 ref가 갱신된다. 작업 파일은 바뀌지 않는다.
+
+## 단위 테스트
+- `node scripts/test-knowledge-eval-runner.mjs`: 러너의 루트 재지정과 접근 불가 판정 로직만 검사한다. docs 클론과 네트워크가 필요 없다.
