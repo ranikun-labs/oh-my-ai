@@ -39,10 +39,11 @@ metadata:
 
 출력 첫 줄에 `프로필: <internal|external> · 근거: <값>`을 적는다. 모델 판단으로 정하지 않고 아래 순서로 정한다.
 
-1. 사용자가 `profile`을 명시했으면 그 값을 쓴다.
-2. 대상 프로젝트가 git이면 `git remote get-url origin`의 owner가 `ranikun-labs`일 때만 `internal`이다. 근거에는 credential을 뺀 remote 값을 적는다.
-3. 1·2에 해당하지 않으면 프로젝트 지침 파일(`AGENTS.md`, `CLAUDE.md`, `AI_START_HERE.md`)에 `ranikun-labs/design-system` 정본 포인터가 명시된 경우에만 `internal`이다. 근거에는 파일:줄을 적는다.
-4. 그 외는 모두 `external`(기본값)이다. 근거는 "remote owner 없음, Ranikun 정본 포인터 없음"처럼 확인한 사실을 적는다.
+1. 대상 프로젝트가 git이고 `origin` remote가 있으면 origin 기준으로만 판단한다(여러 remote여도 origin만 본다). owner가 `ranikun-labs`이면 `internal`, 그 외 owner면 즉시 `external`이다. 포인터 규칙으로 넘어가지 않는다. 근거에는 credential을 뺀 origin 값을 적는다.
+2. 1에 해당하지 않을 때만(git이 아니거나 origin이 없을 때) 프로젝트 지침 파일(`AGENTS.md`, `CLAUDE.md`, `AI_START_HERE.md`)에 `ranikun-labs/design-system` 정본 포인터가 있으면 `internal` 후보다. 근거에는 파일:줄을 적는다.
+3. `internal`은 (a) origin owner가 `ranikun-labs`이거나 (b) `git ls-remote`로 내부 정본 접근이 성공한 경우에만 적용한다. 사용자가 `profile=internal`을 명시해도 (a)·(b)가 없으면 `external`을 적용하고, 근거 1줄("internal 명시를 접근 확인 없이 받아들이지 않음")을 남긴다.
+4. 그 외는 모두 `external`(기본값)이다. 근거는 "origin 없음(또는 owner 외부), 내부 정본 포인터 없음"처럼 확인한 사실을 적는다.
+5. 사용자가 `profile=external`을 명시하면 그대로 `external`이다.
 
 결정 후에는 해당 프로필의 블록만 읽고 적용한다. external이면 §1-B(internal 블록)를 읽지도 인용하지도 않는다.
 
@@ -117,7 +118,9 @@ metadata:
 2. 규칙 매핑: 각 점검을 정본의 규칙 경로에 연결한다(internal은 `docs/rules/`와 `docs/06-qa-checklist.md`, external은 사용자 정본). 판정 키는 정본에 항목 ID가 있으면 그 ID, 없으면 `정본 경로 § 절 제목`이다. 등급과 검증 방법(자동·수동·혼합)을 함께 적는다. 정본이 등급을 주지 않으면 등급은 `UNKNOWN`이다.
 3. 판정:
    - 자동 항목은 검사 명령·테스트 결과로 판정한다.
-   - 수동 항목은 관찰 근거(스크린샷 위치, DOM 확인, 문구 원문)를 남기고 판정한다.
+   - 수동 항목은 근거 종류를 `소스 확인`(문구 원문·코드 분기 대조) 또는 `렌더 관찰`(스크린샷 위치·DOM 확인)으로 구분해 적는다.
+     - 문구 내용 자체 항목(금지어, 말투, 상태별 문구 틀의 내용)만 `소스 확인`만으로 PASS할 수 있다.
+     - 배치·시각·DOM 위치·줄바꿈·강조 같은 항목은 `렌더 관찰`이 없으면 `UNKNOWN` 또는 `NOT_RUN`이다. 소스만으로 PASS하지 않는다.
    - 근거가 없으면 `UNKNOWN` 또는 `NOT_RUN`이다. 위반이나 통과로 추정하지 않는다.
    - 정본이 다루지 않거나 다른 문서로 위임한 항목은 `UNKNOWN`이다. 내부 규칙이나 다른 정본으로 채우지 않는다.
    - 컴포넌트 재사용(internal): 화면이 같은 역할의 로컬 사본 대신 react-ui 기존 export를 쓰는지 본다. 판정은 `references/ds-canon-map.md` 경로와 판정 키로 연결하고 규칙 문장은 복사하지 않는다. external은 사용자 정본이 지정한 라이브러리·기존 컴포넌트 규칙으로 같은 방식으로 본다.
