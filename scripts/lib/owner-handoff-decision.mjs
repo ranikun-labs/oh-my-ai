@@ -16,7 +16,7 @@ export const REQUIRED_GATES = Object.freeze([
   "main_promotion",          // main 승격
   "product_security",        // 실제 제품 보안·권한·인증
   "actor_dispatch",          // Actor dispatch·Writer 재배정
-  "pr_merge",                // PR 병합 승인 요청(main 여부와 무관)
+  "pr_merge",                // PR 병합 승인 요청(대상 불명확 또는 Owner 확인 대상. 일반 dev 통합 브랜치 병합은 Gate 아님, RPL-555)
   "irreversible_git_op",     // force push·히스토리 재작성·hard reset·브랜치 삭제 등 되돌리기 어려운 git 작업
 ]);
 
