@@ -73,6 +73,11 @@ export const GATE_OWNER_TRUST_ROOTS = Object.freeze([
   ".github/workflows/**",
   "hooks/**",
 ]);
+// RPL-540 D1: 검수 기록 테스트는 신뢰 루트 테스트다. 정책 키로 풀 수 없는 코드 고정 목록이며 항상 Owner 확인이다.
+// (이전에는 이 파일들이 Owner 확인 글롭에 없어 Owner 확인 대상이 아니었다. 이 변경에서 보호를 명시한다.)
+export const GATE_OWNER_TRUST_TESTS = Object.freeze(["scripts/test-review-receipt*.mjs"]);
+// RPL-540 D1: 일반 가드 테스트 제외(owner_confirm_test_globs)에서도 빼는 보호 테스트 목록(코드 고정).
+const OWNER_TEST_GLOB_DENY = Object.freeze(["scripts/test-git-rules-contract.mjs", ...GATE_OWNER_TRUST_TESTS]);
 export const FALLBACK_EVIDENCE_MODE = Object.freeze({ default: "STRICT", grades: Object.freeze({ low: "ADVISORY" }) });
 // 판정 세 갈래 라벨(결과 evidence 필드): observed(관측 강도로 판정), policy-proof(관측 강도 + 비공개 정책 대조),
 // unknown-advisory(강도 미확인, ADVISORY 허용, 경고 1회), unknown-no-condition(강도 조건 없는 등급이라 UNKNOWN 무관).
@@ -1371,10 +1376,14 @@ export function isOwnerConfirmPath(file, policy) {
   if (!delta || !Array.isArray(delta.boundary_paths) || !Array.isArray(delta.boundary_path_keywords)) return true;
   if (PROTECTED_PATHS.includes(file)) return true;
   if (GATE_OWNER_TRUST_ROOTS.some((g) => globToRe(g).test(file))) return true;
+  if (GATE_OWNER_TRUST_TESTS.some((g) => globToRe(g).test(file))) return true;
   // owner_confirm_paths 가 없는 구버전 정책은 그 버전의 계약(경계 전체 = 기존 Owner 확인 경로)으로 판정한다. 키가 없다고 경계를 허용하지 않는다.
   if (!Array.isArray(delta.owner_confirm_paths)) return isBoundaryPath(file, delta);
   // m-02: 목록 항목은 비어 있지 않은 문자열이어야 한다. 하나라도 깨졌으면 보호 누락을 막으려고 모든 파일을 Owner 확인 대상으로 본다.
   if (!delta.owner_confirm_paths.every(isNonEmptyString)) return true;
+  // RPL-540 D1: 일반 가드 테스트(owner_confirm_test_globs)는 owner 글롭·보안 키워드 판정에서 뺀다. 보호 규칙·신뢰 루트는 위에서 이미 true 로 끝났다.
+  // 키가 없거나 형식이 틀리면 ownerTestGlobExcluded 가 false 를 돌려 제외가 적용되지 않는다 = 현재 dev 의 판정과 같다(다른 파일 판정은 바뀌지 않는다).
+  if (ownerTestGlobExcluded(file, delta)) return false;
   // 예외 목록은 "완화"만 하므로 형식이 깨지면 무시한다(무시 = 더 엄격한 쪽). 예외는 owner 글롭·키워드만 풀고 보호 규칙·신뢰 루트는 풀지 않는다.
   if (!isOwnerExcepted(file, delta)) {
     if (delta.owner_confirm_paths.some((g) => globToRe(g).test(file))) return true;
@@ -1386,6 +1395,15 @@ export function isOwnerConfirmPath(file, policy) {
 
 function isNonEmptyString(v) {
   return typeof v === "string" && v.trim() !== "";
+}
+
+// RPL-540 D1: 일반 가드 테스트 제외 판정. '..'·절대 경로는 일치하지 않는다(우회 경로 차단). 보호 테스트 목록은 정책 글롭보다 우선한다.
+export function ownerTestGlobExcluded(file, delta) {
+  if (typeof file !== "string" || file.startsWith("/") || file.split("/").includes("..")) return false;
+  const globs = delta?.owner_confirm_test_globs;
+  if (!Array.isArray(globs) || globs.length === 0 || !globs.every(isNonEmptyString)) return false;
+  if (OWNER_TEST_GLOB_DENY.some((g) => globToRe(g).test(file))) return false;
+  return globs.some((g) => globToRe(g).test(file));
 }
 
 // 검증된 advisory 예외만 인정한다. 항목이 하나라도 형식이 깨졌으면 그 항목은 무시한다(예외가 줄어드는 방향 = fail-closed).
