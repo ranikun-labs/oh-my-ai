@@ -140,6 +140,9 @@
       "scripts/oh-my-ai.mjs",
       "scripts/*hook*.mjs",
       "scripts/lib/*guard*.mjs",
+      "scripts/test-*guard*.mjs",
+      "scripts/test-*hook*.mjs",
+      "scripts/test-review-receipt*.mjs",
       "codex/hooks.json",
       "scripts/merge-runtime-hooks.mjs",
       "instructions/**",
@@ -194,6 +197,9 @@
       ".github/workflows/**",
       "scripts/ci/**",
       "hooks/**"
+    ],
+    "owner_confirm_test_globs": [
+      "scripts/test-*.mjs"
     ],
     "owner_confirm_exceptions": [
       {
