@@ -9,6 +9,7 @@ import {
   CONTRACT_FIELDS, applyJiraCreateResult, applyJiraPreviewApproval, applyJiraSearchResult, beginJiraTicketCreateWorkflow,
   buildJiraTicketCreateRequest,
 } from "./lib/jira-ticket-create-workflow.mjs";
+import { handleJiraTicketBundleInput } from "./lib/jira-ticket-bundle.mjs";
 
 // Preview 승인 소비 원장을 테스트 전용 임시 디렉터리로 돌린다(사용자 state 디렉터리에 쓰지 않는다).
 process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "rpl569-ledger-"));
@@ -149,6 +150,52 @@ function assertBlockedBeforeSearch(metadata, reasonPattern, label) {
   assert.equal(step.report.automatic_retry, false);
   assert.equal(step.report.mutation_status, "0");
   console.log("passed: pre-call-400-rejection-stops-once");
+}
+
+// MINOR-1: 빈 fields({})는 증거가 아니다. Create 필드와 Priority 허용 옵션이 실제 모양이어야 통과한다.
+{
+  assertBlockedBeforeSearch(baseMetadata({ create_metadata: liveTaskMetadata({ fields: {} }) }),
+    /증거 불충분/, "empty-fields-not-evidence");
+  const noPriorityOptions = liveTaskMetadata();
+  noPriorityOptions.fields.priority = { required: false, hasDefaultValue: true, defaultValue: { id: "3" }, schema: { type: "priority" } };
+  assertBlockedBeforeSearch(baseMetadata({ create_metadata: noPriorityOptions }),
+    /Priority 허용 옵션 증거 없음/, "priority-without-allowed-values");
+  console.log("passed: empty-fields-and-missing-priority-options-blocked");
+}
+
+// MAJOR-1: 묶음(bundle) 경로도 같은 증거 규칙을 쓴다. 단건만 막으면 묶음으로 우회된다.
+const bundleRun = (input) => handleJiraTicketBundleInput(input);
+{
+  const withoutEvidence = baseMetadata();
+  delete withoutEvidence.create_metadata;
+  const step = bundleRun({ event: "bundle_start", runtime: "codex", capabilities, runtime_evidence,
+    items: [{ contract, metadata: withoutEvidence }] });
+  assert.equal(step.required_action, null, "bundle without evidence: no Search action");
+  assert.equal(step.report.search_attempted, false, "bundle without evidence: Search 0");
+  assert.equal(step.report.create_call_count, 0, "bundle without evidence: Create 0");
+  assert.match(JSON.stringify(step.report.item_problems), /실제 Jira Create Metadata 증거 없음/);
+  console.log("passed: bundle-without-evidence-blocks-before-search");
+}
+{
+  let step = bundleRun({ event: "bundle_start", runtime: "codex", capabilities, runtime_evidence,
+    items: [{ contract, metadata: baseMetadata() }] });
+  assert.equal(step.required_action.type, "jira.bundle_search_required");
+  step = bundleRun({ event: "bundle_search_result", state: step.state,
+    result: { tool_call_count: 1, results: [{ index: 0, status: "none" }] } });
+  assert.equal(step.required_action.type, "bundle_preview_required");
+  const realNow = Date.now;
+  Date.now = () => realNow() + 2 * 60 * 60 * 1000;
+  let approved;
+  try {
+    approved = bundleRun({ event: "bundle_approval", state: step.state, approval: { status: "approved", preview_id: step.state.preview_id } });
+  } finally {
+    Date.now = realNow;
+  }
+  assert.equal(approved.required_action, null, "bundle: expired evidence at approval means no Create");
+  assert.equal(approved.report.create_call_count, 0);
+  assert.equal(approved.report.approval_status, "blocked");
+  assert.match(approved.report.allowed_next_step, /Create 직전 재확인 실패/);
+  console.log("passed: bundle-expired-evidence-blocks-create-at-approval");
 }
 
 console.log("RPL-569 create-metadata gate: all scenarios passed");

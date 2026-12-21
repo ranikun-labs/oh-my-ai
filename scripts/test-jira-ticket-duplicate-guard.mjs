@@ -16,7 +16,7 @@ process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR ??= mkdtempSync(join(tmpdir(), "jir
 
 const contract = Object.fromEntries(CONTRACT_FIELDS.map((field) => [field, field === "Summary" ? "Duplicate guard ticket" : `Verified ${field}`]));
 // RPL-569: Legacy 경로는 실제 Create Metadata 증거가 있어야 Search를 한다. 아래는 데이터(증거)만 추가했고 단언은 바꾸지 않았다.
-const metadata = { create_metadata: { source: "live_jira_create_metadata", project: "RPL", issue_type: "Task", issue_type_id: "10010", observed_at: new Date().toISOString(), can_create: true, fields: {} }, project: "RPL", issue_type: "Task", assignee: "Park", priority: "High", product: "Dev Harness", repository: "aixion1506/oh-my-ai", area: "Jira Workflow", branch: "feat/RPL-21", pr: "#75", current_head: "4a6f967" };
+const metadata = { create_metadata: { source: "live_jira_create_metadata", project: "RPL", issue_type: "Task", issue_type_id: "10010", observed_at: new Date().toISOString(), can_create: true, fields: { summary: { required: true }, project: { required: true }, issuetype: { required: true }, priority: { required: false, allowedValues: [{ id: "3", name: "High" }] } } }, project: "RPL", issue_type: "Task", assignee: "Park", priority: "High", product: "Dev Harness", repository: "aixion1506/oh-my-ai", area: "Jira Workflow", branch: "feat/RPL-21", pr: "#75", current_head: "4a6f967" };
 const capabilities = { "jira.search": { available: true, connection_verified: true }, "jira.create": { available: true, connection_verified: true } };
 const runtime_evidence = { jira_site_origin: "https://jira.example", jira_site_origin_source: "mcp_resource", adapter: "codex" };
 const searchNone = { status: "none", tool_call_count: 1 };

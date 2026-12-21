@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   CONTRACT_FIELDS, claimLegacyConsumption, buildJiraTicketCreateRequest, hasCapability, hasValidContract,
-  isSubIssue, issueUrlMatches, missingCreateMetadata, previewId, previewPayload, searchRequest, trustedSiteOrigin, validSiteOrigin,
+  isSubIssue, issueUrlMatches, liveCreateMetadataError, missingCreateMetadata, previewId, previewPayload, searchRequest, trustedSiteOrigin, validSiteOrigin,
 } from "./jira-ticket-create-workflow.mjs";
 
 // RPL-286 묶음 생성: 기존 단건 프로토콜(검색 → Preview → 승인 → Create → 검증)을 N건으로 확장한다.
@@ -32,6 +32,9 @@ function itemProblem(item) {
   if (metadata.task_83 != null) return "묶음 생성은 §8.3 경로를 지원하지 않는다";
   const missing = missingCreateMetadata(contract, metadata);
   if (missing.length) return `누락 Metadata: ${missing.join(", ")}`;
+  // RPL-569: 묶음 자식도 Search 전에 실제 Create Metadata 증거를 요구한다(Legacy 단건과 같은 규칙).
+  const liveProblem = liveCreateMetadataError(metadata);
+  if (liveProblem) return liveProblem;
   if (!hasValidContract(contract)) return "Ticket Contract 검증 실패";
   if (metadata.project !== "RPL") return "Project가 RPL이 아니다";
   if (metadata.parent != null && !(typeof metadata.parent === "string" && /^RPL-[0-9]+$/.test(metadata.parent))) return "상위 이슈 키 형식 오류";
@@ -129,6 +132,12 @@ export function applyJiraBundleApproval(state, approval) {
   if (approval?.status !== "approved" || !approval.preview_id || approval.preview_id !== state.preview_id
     || approval.preview_id !== current || stored !== current) {
     return blocked(state, "현재 묶음 Preview를 다시 승인", { approval_status: "stale_or_missing" });
+  }
+  // RPL-569: 승인 시점에 Create 자식 각각의 증거가 아직 유효한지 다시 확인한다(시간 경과 만료 포함). 소비 원장 claim 전에 막는다.
+  for (const entry of state.preview.items) {
+    if (entry.action !== "create") continue;
+    const problem = liveCreateMetadataError(state.items[entry.index]?.metadata);
+    if (problem) return blocked(state, `${problem} (Create 직전 재확인 실패, 묶음 #${entry.index})`, { approval_status: "blocked" });
   }
   const claim = claimLegacyConsumption(state, state.preview_id);
   if (claim !== "claimed") return blocked(state, claim === "consumed"
