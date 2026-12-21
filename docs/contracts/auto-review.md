@@ -80,7 +80,7 @@ PoC 단계 규칙:
 - 이 함수는 **미래 적격성 계산**이다. 현재 AUTO 결과는 `CURRENT_ADVISORY_STATUS`(`ADVISORY_NOT_ACCEPTED`)로 고정되며, 이 함수 결과로 현재 결과를 인정하지 않는다.
 - 보호 경로 목록의 완전성(정책 파일 경로를 빠짐없이 덮는지)은 실제 Adapter 연결 및 증거 인정 전 필수 조건이다. 현재 목록은 PoC 기준이며 완전하다고 보지 않는다.
 - `approved_risk_grade`는 Owner 승인 전까지 항상 누락이다. 따라서 PoC 결과는 인정되지 않는다.
-- 위 조건은 **인정 조건 계산**만 한다. 기존 외부 검수 인정 조건(`externalCoverProblem`)과 Review Receipt 정책은 바꾸지 않는다.
+- 위 조건은 **인정 조건 계산**만 한다. 기존 외부 검수 인정 조건(`externalCoverProblem`)과 REQUIRED PR 코멘트 검수 기록 규칙은 바꾸지 않는다.
 - 보호 경로·Owner Gate 대상은 AUTO로 열리지 않는다(조건 3번과 가드 3번). 이 경로는 어떤 승인이 있어도 AUTO 증거로 인정하지 않는다는 점을 별도 결정으로 확정해야 한다.
 
 ## 6. 남은 Owner Gate
@@ -111,9 +111,9 @@ PR 한 건의 입력(PR 번호, 고정 HEAD, 변경 파일, 위임 범위, Write
 - 실제 Messages API 호출 경로는 없다. `transport`가 `dry-run`이 아니거나, `apiKey`·`secret`·`token`·`password` 류 필드가 중첩 객체·배열 안까지 있거나, `--input` 외 옵션이 있으면 거부한다(종료 코드 2). 거부 메시지에는 필드 경로만 쓰고 값은 쓰지 않는다.
 - 입력 JSON 파싱 실패는 고정 문구 `입력 JSON 파싱 실패`만 출력한다(파서 오류 원문에 입력 일부가 섞일 수 있어서).
 - 검증하는 단계: 모드 해석, 위임 범위, 실행 전 가드(고정 HEAD·독립성·중복 키·예산), 보호 경로, 비용 상한, 가짜 transport 실행, 증거 인정 조건.
-- dry-run 결과는 검수 영수증으로 기록하지 않는다. 영수증·병합 가드 코드는 바꾸지 않는다.
+- dry-run 결과는 PR 검수 기록(코멘트)으로 남기지 않는다. 병합 가드 코드는 바꾸지 않는다.
 - 증거 인정은 항상 누락이다. 예산·중복 방지 영속 증거는 Adapter 책임이라 dry-run이 만들지 않고, `approved_risk_grade`는 Owner 승인 전이다.
-- NOT_RUN: 실제 API 호출, API Key 발급·등록, 실제 모델 추론 강도 관측, workflow 실행, 영수증 기록.
+- NOT_RUN: 실제 API 호출, API Key 발급·등록, 실제 모델 추론 강도 관측, workflow 실행, PR 검수 기록 작성.
 
 남은 Owner Gate 4개(dry-run으로 대신하지 못하는 것):
 1. API Key 발급·등록.
@@ -134,7 +134,7 @@ Owner 승인 전 준비 단계다. 네트워크 호출·환경 변수 읽기·AP
 NOT_RUN (Owner 승인 전, 이번 범위 밖):
 - 실제 Messages API 호출, API Key 읽기·등록.
 - workflow 추가·실행, GitHub 설정 변경.
-- 검수 영수증 기록, 실패 장부(RPL-534) 쓰기.
+- PR 검수 기록 작성, 실패 장부(RPL-534) 쓰기.
 - 실제 모델 추론 강도 관측(`effortObserved`는 항상 null).
 - 이 경로 결과를 독립 검수 증거로 인정하는 것(`CURRENT_ADVISORY_STATUS` 유지).
 
@@ -146,7 +146,7 @@ Owner 조건(지켜야 하는 경계):
 1. 기존 병합 가드(`scripts/lib/merge-boundary*.mjs`; RPL-401로 영수증 체계 제거됨)·신뢰 루트(`config/review-policy.json`, `hooks/**`, `scripts/ci/**`, `.github/**`)는 바꾸지 않는다. `review-receipts` 저장소에 쓰지 않는다.
 2. AUTO 결과는 advisory로만 기록한다. low·standard라는 이유만으로 병합 자격을 주지 않는다. 기록의 `mergeEligible`은 항상 `false`다.
 3. 증거 검증은 기존 `evaluateEvidenceAcceptance`를 재사용한다(관측 모델·추론 강도, Reviewer 독립성, 고정 HEAD, 위임 `validateDelegation`, 예산, 중복 방지).
-4. 증거가 부족하거나 UNKNOWN이면 `MANUAL_REQUIRED`다. 정식 검수 영수증으로 승격하지 않는다.
+4. 증거가 부족하거나 UNKNOWN이면 `MANUAL_REQUIRED`다. 정식 검수 기록(PR 코멘트)으로 승격하지 않는다.
 5. high·gate 등급과 보호 경로(`isProtectedAutoPath`)가 하나라도 있으면 인정 범위에서 제외하고 `MANUAL_REQUIRED`다.
 6. 보호 경로 수정이 필요해 보이면 우회하지 말고 멈춘다. 기존 Owner Gate를 유지한다.
 
