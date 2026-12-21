@@ -14,7 +14,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { allReposUnreachable, applyRootOverride, nonAccessStates, resolveRootOverride } from './eval-runner-lib.mjs';
+import { applyRootOverride, nonAccessStates, noRepoProducedResults, resolveRootOverride } from './eval-runner-lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '..', '..');
@@ -62,20 +62,20 @@ for (const q of evalSet.questions) {
   writeFileSync(join(outDir, `${q.id}.stderr.txt`), run.stderr ?? '', 'utf8');
   writeFileSync(join(outDir, `${q.id}.meta.json`), JSON.stringify({ id: q.id, exit: run.status, args }, null, 1), 'utf8');
   console.log(`${q.id} exit=${run.status}`);
-  // 재지정 대상 문항에서 모든 레포가 실제로 접근 불가(unreachable)면 클론이 없는 실행이다. 정상 결과로 보이지 않게 한다.
-  if (targetsRoot && allReposUnreachable(stdout) === true) unreachableIds.push(q.id);
-  // offline·stale_clone 등 일시적 상태는 실패로 보지 않고 요약 경고만 남긴다.
-  const others = nonAccessStates(stdout);
-  if (others.length > 0) staleIds.set(q.id, others);
+  // 재지정 대상 문항에서 결과를 낸 레포가 하나도 없으면(접근 불가·구성 문제로 전부 제외) 정상 결과로 보이지 않게 실패로 본다.
+  if (targetsRoot && noRepoProducedResults(stdout) === true) unreachableIds.push(q.id);
+  // offline·stale_clone(일시적 연결 문제)은 결과가 있으므로 실패가 아니라 요약 NOTE만 남긴다.
+  const transient = nonAccessStates(stdout).filter(s => s === 'offline' || s === 'stale_clone');
+  if (transient.length > 0) staleIds.set(q.id, transient);
 }
 
 if (staleIds.size > 0) {
   const summary = [...staleIds].map(([id, st]) => `${id}(${st.join('/')})`).join(', ');
-  console.error(`NOTE: 최신 원격과 대조되지 않았거나 조건이 다른 레포가 있는 문항 ${staleIds.size}개(접근 불가 아님, 실행은 계속): ${summary}`);
+  console.error(`NOTE: 최신 원격과 대조되지 않은 레포(offline·stale_clone)가 있는 문항 ${staleIds.size}개(결과는 로컬 기준, 실행은 계속): ${summary}`);
 }
 
 if (unreachableIds.length > 0) {
-  console.error(`WARN: 모든 docs 레포가 접근 불가인 문항 ${unreachableIds.length}개: ${unreachableIds.join(', ')}`);
+  console.error(`WARN: 결과를 낸 docs 레포가 없는 문항 ${unreachableIds.length}개(접근 불가·구성 문제로 모두 제외): ${unreachableIds.join(', ')}`);
   console.error('WARN: docs 클론이 루트 아래에 있는지 확인한다(<루트>/<레포 id>). 이 실행 결과는 기준점과 비교하지 않는다.');
   if (!allowUnreachable) process.exit(1);
 }

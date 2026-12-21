@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { allReposUnreachable, applyRootOverride, nonAccessStates, RECORDED_ROOT, resolveRootOverride } from '../evals/knowledge-resolve/eval-runner-lib.mjs';
+import { allReposUnreachable, applyRootOverride, nonAccessStates, noRepoProducedResults, RECORDED_ROOT, resolveRootOverride } from '../evals/knowledge-resolve/eval-runner-lib.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 let failures = 0;
@@ -77,6 +77,19 @@ check('drift·remote_mismatch 등은 접근 불가가 아니고, unreachable만 
   assert.equal(allReposUnreachable(out), false);
   assert.deepEqual(nonAccessStates(out), ['remote_mismatch']);
   assert.equal(allReposUnreachable(JSON.stringify({ coverage: { a: { state: 'drift' } } })), false);
+});
+
+check('모든 레포가 remote_mismatch면 결과를 낸 레포가 없어 실패(종료 1 경로)', () => {
+  const out = JSON.stringify({ coverage: { a: { state: 'remote_mismatch' }, b: { state: 'remote_mismatch' } }, results: [] });
+  assert.equal(noRepoProducedResults(out), true);
+});
+
+check('offline·stale_clone은 결과를 낸 것으로 보아 실패가 아니다', () => {
+  assert.equal(noRepoProducedResults(JSON.stringify({ coverage: { a: { state: 'offline' }, b: { state: 'stale_clone' } } })), false);
+});
+
+check('ok 레포가 하나라도 있으면 결과를 낸 것이다', () => {
+  assert.equal(noRepoProducedResults(JSON.stringify({ coverage: { a: { state: 'unreachable' }, b: { state: 'ok' } } })), false);
 });
 
 check('JSON이 아니거나 coverage가 없으면 null(판정 불가)', () => {
