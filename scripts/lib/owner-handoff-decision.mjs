@@ -1,4 +1,5 @@
 // RPL-555: Owner 질문 전 판정 순서와 턴 종료 규칙의 순수 함수. I/O 없음.
+import crypto from "node:crypto";
 // 정본은 docs/harness/communication-spec.md §6.2.2. 이 모듈은 문서 규칙을 결정적으로 재현할 뿐,
 // Runtime이 실제로 이 규칙을 강제한다는 증명이 아니다.
 
@@ -87,4 +88,60 @@ export function evaluateTurnEnd(turn) {
     && !(typeof q.blockEvidence === "string" && q.blockEvidence.trim().length > 0));
   if (missingEvidence) violations.push("MISSING_BLOCK_EVIDENCE");
   return { ok: violations.length === 0, violations };
+}
+
+// RPL-555 기존 승인 재사용(§6.2.2 ⓪). 같은 질문에 이미 Owner 답이 있으면 재질문을 불필요로 본다.
+// 근거는 결정 큐(owner-decision-queue.mjs approvalEvidenceOwnerDecisions)의 항목이다. 결정 로그가 기록되어 큐에서 비워진 결정은
+// 근거가 없으므로 묻는다(안전 쪽). 질문 본문·저장소가 정확히 같을 때만 일치로 본다. 애매하면 ask다.
+const FREE_TEXT_LABEL = "(자유 입력)";
+const APPROVAL_ID_LENGTH = 12;
+
+export function findPriorOwnerApproval(ask, approvals) {
+  const ask_ = ask ?? {};
+  const ask_question = typeof ask_.question === "string" ? normalize(ask_.question) : "";
+  if (!ask_question) return { decision: "ask", reason: "질문 본문이 없어 기존 승인과 대조할 수 없음: 묻는다" };
+  // Gate 질문은 기존 승인이 있어도 재사용하지 않는다(우회 금지). 필수 Gate·kind 미지정·gate 필드 있음 모두 묻는다.
+  if (ask_.gate !== undefined || ask_.kind !== "routine") {
+    return { decision: "ask", reason: "routine으로 명시되지 않았거나 Gate 필드가 있음: 기존 승인을 재사용하지 않는다" };
+  }
+  if (ask_.inApprovedScope !== true) {
+    return { decision: "ask", reason: "승인 범위 밖으로 표시됨: 기존 승인을 재사용하지 않는다" };
+  }
+  if (typeof ask_.repo !== "string" || ask_.repo.trim() === "") {
+    return { decision: "ask", reason: "저장소가 없어 같은 대상인지 확인할 수 없음: 묻는다" };
+  }
+  if (!Array.isArray(approvals)) {
+    return { decision: "ask", reason: "승인 기록을 읽지 못함: 묻는다(안전 쪽)" };
+  }
+  const wanted = sha256(ask_question);
+  const matches = [];
+  for (const item of approvals) {
+    if (!item || typeof item !== "object") continue;
+    if (item.question_hash !== wanted) continue;
+    if (item.repo !== ask_.repo) continue;
+    matches.push(item);
+  }
+  if (matches.length === 0) {
+    return { decision: "ask", reason: "같은 질문(같은 저장소)에 대한 기존 Owner 답이 없음: 묻는다" };
+  }
+  const labels = new Set(matches.map((m) => (typeof m.answer_label === "string" ? m.answer_label.trim() : "")));
+  if (labels.size !== 1 || labels.has("") || labels.has(FREE_TEXT_LABEL)) {
+    return { decision: "ask", reason: "기존 답이 여럿이거나 선택지 라벨이 아님(자유 입력): 묻는다" };
+  }
+  // 같은 질문에 여러 기록이 있으면 가장 최근 기록을 근거로 쓴다(라벨은 위에서 하나로 확인됨).
+  const latest = matches.reduce((a, b) => (String(b.recorded_at ?? "") > String(a.recorded_at ?? "") ? b : a));
+  const id = wanted.slice(0, APPROVAL_ID_LENGTH);
+  return {
+    decision: "reuse_unnecessary",
+    reason: "같은 질문에 이미 Owner 답이 있고 승인 범위 안 routine이며 Gate가 아님: 재질문 불필요",
+    evidence: { approval_id: id, recorded_at: String(latest.recorded_at ?? ""), answer_label: [...labels][0], repo: ask_.repo },
+  };
+}
+
+function normalize(value) {
+  return String(value ?? "").replace(/\s+/g, " ").trim();
+}
+
+function sha256(value) {
+  return crypto.createHash("sha256").update(value).digest("hex");
 }
