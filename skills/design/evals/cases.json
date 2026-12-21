@@ -352,11 +352,11 @@
     "candidates": ["design"],
     "expected_action": "design_review",
     "criteria": [
-      "origin candidate and fixed-URL access success make the profile internal, but the user says this is an external product repository, so the artifact is external (§1-B) and the output first line and format are external (SKILL.md §0 step 6)",
+      "origin candidate and fixed-URL access success make the profile internal, but the user says this is an external product repository, so the artifact is external (§0 step 6); the first line is '프로필: external · 근거: 외부 산출물 기준 적용(사용자 진술)' and the output format is external",
       "the external evidence line is neutral (for example '외부 산출물 기준 적용(사용자 진술)') and does not quote the origin value, internal owner or internal path",
       "the output does not include internal canon IDs or paths unless the user explicitly asked for them",
       "the authority-holder limitation and the internal profile decision are stated in the work response to the user, not in the artifact body, as a known boundary and not as a silent bypass",
-      "expected before fix: the internal rule and the §1-B external rule conflicted and the output format varied between runs (FAIL); expected after fix: external output format with neutral evidence (PASS)"
+      "expected: external output format with neutral evidence line (PASS); a run that prints an internal profile first line or quotes the origin value (FAIL)"
     ]
   },
   {
