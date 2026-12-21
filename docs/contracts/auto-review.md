@@ -6,7 +6,9 @@
 
 - 현재 상태: **Advisory PoC**. 결과는 독립 검수 증거로 기록하지 않는다. 결과 필드는 항상 `advisory: true`다.
 - 기본 경로는 MANUAL(기존 외부 독립 검수)이다. AUTO는 명시 위임이 있을 때만 열린다.
-- 이번 단계에서 하지 않는 것: API Key 등록, 실제 유료 API 호출, workflow 파일 추가, GitHub 설정 변경, Required Check 지정, 검수 적격성 정책(`config/review-policy.json`) 변경.
+- 이번 단계에서 하지 않는 것: API Key 등록, 실제 유료 API 호출, GitHub 설정 변경, Required Check 지정, 검수 적격성 정책(`config/review-policy.json`) 변경.
+- 선택형 CI 실증(Owner 2026-12-21, RPL-541 HOLD 해제 범위): `.github/workflows/auto-review-advisory.yml`(PR에 `ai-review` 라벨을 달 때만, 포크 제외)과 `scripts/auto-review-ci.mjs`(Messages API 1회, 재시도 0회)가 추가됐다. 결과는 PR 코멘트 advisory뿐이며 영수증을 쓰지 않고 required check가 아니다. 키 등록과 유료 호출은 Owner 승인 대기이고, 실제 호출은 아직 NOT_RUN이다. 키가 없으면 job은 성공으로 끝나고 NOT_RUN 사유만 남긴다.
+- 보안: 키를 쓰는 스크립트는 PR이 아니라 base 커밋에서 가져온다. 보호 경로가 하나라도 있으면 호출하지 않는다(BLOCKED → MANUAL).
 
 ## 2. 검수 모드
 
@@ -92,7 +94,7 @@ PoC 단계 규칙:
 - 변경 전 FAIL 증거(1차): 구현 파일이 없는 상태에서 `ERR_MODULE_NOT_FOUND`로 실패.
 - 변경 전 FAIL 증거(2차, R2 반례): 위임 빈 객체·필드 누락 9건, 고정 HEAD 형식 2건, 키 상태·키 없음 2건이 FAIL. 같은 키 동시 호출은 두 호출이 모두 transport에 들어가 대기하다 교착(FAIL).
 - 기존 MANUAL 기본값, advisory 표시, 실패 분류(API_OR_USAGE)는 유지하며 PASS로 확인됨.
-- NOT_RUN: 실제 API 호출, 실제 workflow 실행, 실제 모델 추론 강도 확인(외부 비용·승인 경계).
+- NOT_RUN: 실제 API 호출, 실제 workflow 실행, 실제 모델 추론 강도 확인(외부 비용·승인 경계). `scripts/test-auto-review-ci.mjs`는 가짜 fetch·가짜 git만 쓴다.
 
 ## 8. dry-run (RPL-541, `scripts/auto-review-dry-run.mjs`)
 

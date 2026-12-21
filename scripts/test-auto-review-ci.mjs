@@ -1,0 +1,178 @@
+#!/usr/bin/env node
+// RPL-541: CI transport(scripts/auto-review-ci.mjs) 테스트. 가짜 fetch·가짜 git 만 쓴다. 네트워크·실제 키·모델 호출 없음.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { API_URL, REQUEST_MODEL, renderComment, runAutoReviewCi } from "./auto-review-ci.mjs";
+
+const HEAD = "a".repeat(40);
+const BASE = "b".repeat(40);
+const KEY = "sk-ant-FAKE-KEY-FOR-TEST-ONLY-123456";
+const REPO = "ranikun-labs/oh-my-ai";
+
+let passed = 0;
+async function t(name, fn) {
+  await fn();
+  passed += 1;
+  console.log(`PASS ${name}`);
+}
+
+// 가짜 git: name-only 호출이면 경로 목록(NUL 구분), 아니면 patch 문자열.
+const fakeGit = (paths) => (args) => (args.includes("--name-only") ? paths.join("\0") + "\0" : `+change in ${args[args.length - 1]}\n`);
+const goodVerdict = (paths, over = {}) =>
+  JSON.stringify({ verdict: "MERGE_READY", blocker: 0, major: 0, minor: 0, reviewed_files: paths, ...over });
+const okResponse = (paths, over = {}) => ({
+  ok: true,
+  status: 200,
+  json: async () => ({
+    model: "claude-observed-model",
+    stop_reason: "end_turn",
+    content: [{ type: "text", text: goodVerdict(paths) }],
+    usage: { input_tokens: 1234, output_tokens: 56 },
+    ...over,
+  }),
+});
+const failResponse = (status, message = "x") => ({ ok: false, status, json: async () => ({ error: { message } }) });
+
+function harness(response, paths = ["src/foo.mjs"]) {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    if (response instanceof Error) throw response;
+    return response;
+  };
+  const run = (env = { ANTHROPIC_API_KEY: KEY }, p = paths) =>
+    runAutoReviewCi({ repo: REPO, pr: 541, headSha: HEAD, baseSha: BASE, env, fetchImpl, git: fakeGit(p) });
+  return { calls, run };
+}
+
+await t("키가 없으면 호출 0회, NOT_RUN", async () => {
+  const h = harness(okResponse(["src/foo.mjs"]));
+  const r = await h.run({});
+  assert.equal(h.calls.length, 0);
+  assert.equal(r.status, "NOT_RUN");
+  assert.match(r.reason, /키 없음/);
+  assert.equal(r.advisory, true);
+});
+
+await t("보호 경로면 호출 0회, BLOCKED", async () => {
+  const p = ["src/foo.mjs", ".github/workflows/x.yml"];
+  const h = harness(okResponse(p), p);
+  const r = await h.run();
+  assert.equal(h.calls.length, 0);
+  assert.equal(r.status, "BLOCKED");
+  assert.match(r.reason, /보호 경로/);
+});
+
+await t("잘못된 입력(짧은 SHA)은 호출 0회, BLOCKED", async () => {
+  const calls = [];
+  const r = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: "abc", baseSha: BASE, env: { ANTHROPIC_API_KEY: KEY }, fetchImpl: async () => calls.push(1), git: fakeGit(["src/foo.mjs"]) });
+  assert.equal(calls.length, 0);
+  assert.equal(r.status, "BLOCKED");
+});
+
+await t("정상 응답이면 호출 1회, advisory 결과", async () => {
+  const h = harness(okResponse(["src/foo.mjs"]));
+  const r = await h.run();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0].url, API_URL);
+  const { init } = h.calls[0];
+  assert.equal(init.method, "POST");
+  assert.equal(init.headers["x-api-key"], KEY);
+  assert.equal(init.headers["anthropic-version"], "2023-06-01");
+  assert.equal(init.headers["content-type"], "application/json");
+  const body = JSON.parse(init.body);
+  assert.equal(body.model, REQUEST_MODEL);
+  assert.ok(Number.isInteger(body.max_tokens) && body.max_tokens <= 2048);
+  assert.equal(body.tools, undefined);
+  assert.equal(body.effort, undefined);
+  assert.equal(r.status, "COMPLETED");
+  assert.equal(r.verdict, "MERGE_READY");
+  assert.equal(r.advisory, true);
+  assert.equal(r.receipt_recorded, false);
+  assert.equal(r.effort.observed, null);
+  assert.equal(r.model.requested, REQUEST_MODEL);
+  assert.equal(r.model.observed, "claude-observed-model");
+  assert.deepEqual(r.usage, { input_tokens: 1234, output_tokens: 56 });
+  assert.equal(r.cost, "UNKNOWN");
+  assert.equal(r.api_calls, 1);
+  const md = renderComment(r);
+  assert.equal(md.split("\n")[0], "ADVISORY — 병합 자격 없음, 독립 검수 영수증 아님");
+  assert.match(md, /추론 강도: UNKNOWN/);
+});
+
+for (const [status, kind] of [[429, "API_OR_USAGE"], [401, "API_ACCESS"]]) {
+  await t(`${status} 는 ${kind} 로 분류되고 PASS 가 아니다`, async () => {
+    const h = harness(failResponse(status, `secret-body-${KEY}`));
+    const r = await h.run();
+    assert.equal(h.calls.length, 1);
+    assert.equal(r.status, "ERROR");
+    assert.equal(r.failure.kind, kind);
+    assert.equal(r.verdict, null);
+    assert.ok(!JSON.stringify(r).includes("secret-body"));
+  });
+}
+
+await t("잘린 응답(max_tokens)은 ERROR 이고 PASS 가 아니다", async () => {
+  const h = harness(okResponse(["src/foo.mjs"], { stop_reason: "max_tokens" }));
+  const r = await h.run();
+  assert.equal(r.status, "ERROR");
+  assert.equal(r.verdict, null);
+  assert.equal(h.calls.length, 1);
+});
+
+await t("네트워크 오류는 재시도 없이 ERROR", async () => {
+  const h = harness(new Error(`boom ${KEY}`));
+  const r = await h.run();
+  assert.equal(h.calls.length, 1);
+  assert.equal(r.status, "ERROR");
+  assert.equal(r.failure.kind, "API_OR_USAGE");
+  assert.ok(!JSON.stringify(r).includes(KEY));
+});
+
+await t("키 문자열이 결과·코멘트·stdout 어디에도 없다", async () => {
+  let written = "";
+  const orig = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (s) => {
+    written += s;
+    return true;
+  };
+  let results;
+  try {
+    results = [
+      await harness(okResponse(["src/foo.mjs"])).run(),
+      await harness(failResponse(401, KEY)).run(),
+      await harness(new Error(KEY)).run(),
+      await harness(okResponse(["src/foo.mjs"], { model: KEY })).run(),
+    ];
+  } finally {
+    process.stdout.write = orig;
+  }
+  for (const r of results) {
+    assert.ok(!JSON.stringify(r).includes(KEY));
+    assert.ok(!renderComment(r).includes(KEY));
+  }
+  assert.ok(!written.includes(KEY));
+});
+
+await t("워크플로 YAML 정적 단언", async () => {
+  const yml = readFileSync(fileURLToPath(new URL("../.github/workflows/auto-review-advisory.yml", import.meta.url)), "utf8");
+  const code = yml.split("\n").filter((l) => !l.trim().startsWith("#")).join("\n");
+  assert.match(code, /on:\n  pull_request:\n    types: \[labeled\]\n/);
+  assert.ok(!/\n  (push|workflow_dispatch|pull_request_target|schedule):/.test(code));
+  assert.match(code, /github\.event\.label\.name == 'ai-review'/);
+  assert.match(code, /github\.event\.pull_request\.head\.repo\.full_name == github\.repository/);
+  assert.match(code, /permissions:\n  contents: read\n  pull-requests: write\n/);
+  assert.equal((code.match(/^permissions:/gm) ?? []).length, 1);
+  assert.match(code, /timeout-minutes: 10/);
+  assert.match(code, /cancel-in-progress: false/);
+  assert.match(code, /node-version: 22/);
+  assert.equal((code.match(/secrets\./g) ?? []).length, 1);
+  assert.match(code, /ANTHROPIC_API_KEY: \$\{\{ secrets\.ANTHROPIC_API_KEY \}\}/);
+  // 키는 검수 step 의 env 에만 있다. 다른 step 에는 없다.
+  const steps = code.split(/\n      - /);
+  assert.equal(steps.filter((s) => s.includes("ANTHROPIC_API_KEY")).length, 1);
+  assert.ok(steps.find((s) => s.includes("ANTHROPIC_API_KEY")).includes("auto-review-ci.mjs"));
+});
+
+console.log(`OK ${passed} tests`);

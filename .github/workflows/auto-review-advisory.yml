@@ -1,0 +1,57 @@
+# RPL-541: Owner 가 'ai-review' 라벨을 단 PR 에만 AI 검수를 1회 실행한다. 결과는 병합 자격 없는 advisory 코멘트다.
+# required check 가 아니다. 기본값은 MANUAL 이다.
+name: auto-review-advisory
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: auto-review-advisory-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  advisory-review:
+    if: github.event.label.name == 'ai-review' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # 보안: 키를 쓰는 스크립트는 PR 이 바꿀 수 없도록 base 커밋에서 가져온다. PR head 는 git 객체로만 가져와 diff 에만 쓴다(코드 실행 없음).
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 고정 HEAD 가져오기
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/pull/${PR_NUMBER}"
+          test "$(git rev-parse "refs/remotes/pull/${PR_NUMBER}")" = "${HEAD_SHA}"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: AI 검수 1회 실행
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          OUT_DIR: ${{ runner.temp }}
+        run: node scripts/auto-review-ci.mjs --repo "$REPO" --pr "$PR_NUMBER" --head "$HEAD_SHA" --base "$BASE_SHA" --out-json "$OUT_DIR/auto-review.json" --out-md "$OUT_DIR/auto-review.md" > /dev/null
+      - name: PR 코멘트
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          OUT_DIR: ${{ runner.temp }}
+        run: |
+          if [ -f "$OUT_DIR/auto-review.md" ]; then
+            gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$OUT_DIR/auto-review.md"
+          fi
