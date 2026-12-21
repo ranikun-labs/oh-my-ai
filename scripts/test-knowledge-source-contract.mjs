@@ -1,0 +1,321 @@
+#!/usr/bin/env node
+// RPL-575: 원천 공통 계약 테스트 (Knowledge source contract). 테스트만 추가한다. 제품 코드는 바꾸지 않는다.
+//
+// 대상 원천: 파일 원천 4-메서드 인터페이스(listMarkdown·readFile·exists·isIgnored)를 구현하는 두 가지.
+//   - 로컬 Git 원천: scripts/lib/knowledge-local.mjs (임시 git 디렉터리 픽스처, 실제 git check-ignore 사용)
+//   - GitHub 원천: scripts/lib/knowledge-github.mjs (가짜 fetch, 네트워크 호출 없음, 토큰은 더미 값)
+// 공통 스위트(sourceContract)는 원천 팩토리 하나를 받아 같은 불변식을 두 원천에 적용한다.
+// 이미 고정된 계약만 검사한다. 불변식이 현재 코드와 어긋나면 코드를 고치지 않고 KNOWN_GAP(사유와 함께 건너뜀)으로 보고한다.
+//
+// 적용한 불변식 (INV 번호는 RPL-573 기준, 계약 근거는 각 테스트 주석의 file:line):
+//   INV-01 접근 실패는 '결과 없음'이 아니다: 목록·읽기·무시 판정 실패는 예외로 전파되고, GitHub 실패는 unreachable 상태다.
+//   INV-05 잘린 원천 응답은 부분 결과를 내지 않는다: GitHub truncated 트리 → structure_error.
+//   INV-06 허용 목록·공개 여부 확인 전에는 원천을 읽지 않는다: GitHub requirePublic 거부 시 ref·트리·blob 호출 0건.
+//   INV-09 토큰 값은 오류·사유·URL·스택에 나오지 않는다: GitHub 고정 문구만 낸다.
+//   INV-10 knowledge-core는 fs·프로세스·네트워크를 import 하지 않는다: 기존 scripts/test-knowledge-core.mjs 검사를 더 넓은 목록으로 재확인.
+//   INV-11 CLI 출력·manifest 바이트: serializeManifest 골든 바이트 픽스처.
+//   INV-12 무시 판정 실패: 서버(GitHub)는 fail-closed(structure_error), CLI(로컬)는 경고 후 계속(fail-open).
+//   INV-13 계약에 맞지 않는 출력은 돌려주지 않는다: knowledge_resolve 출력 검사(app.mjs 차단 분기는 아래 NOT_RUN 참고).
+//
+// NOT_RUN (이 테스트에서 검사하지 않음, 사유 포함):
+//   - INV-02, INV-03, INV-04, INV-07, INV-08, INV-14: 새 Owner 결정이 필요하다(RPL-573 대기). 구현하지 않았다.
+//   - INV-05 로컬 원천: 로컬 디렉터리 순회는 '잘림' 개념이 없다(해당 없음).
+//   - INV-06 로컬 원천: 허용 목록은 GitHub 원천 전용이다(해당 없음).
+//   - INV-09 로컬 원천: 로컬 원천은 토큰을 받지 않는다(해당 없음).
+//   - INV-13 app.mjs 차단 분기 실행: createMcpServer를 띄우려면 MCP SDK 설치(server/node_modules)가 필요해 이 작업 트리에서 실행하지 않았다.
+//     여기서는 app.mjs가 같이 쓰는 검사 함수(outputErrors)가 위반 출력을 거르는지만 본다.
+//   - 외부 문서·내장 Knowledge 원천: 어댑터가 없어 픽스처를 만들지 않았다(NOT_RUN, PASS로 치지 않는다).
+//
+// 실행: node scripts/test-knowledge-source-contract.mjs (scripts/test-*.mjs 패턴이라 run-all-tests가 자동으로 고른다)
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildManifestFromSource, serializeManifest } from "./lib/knowledge-core.mjs";
+import { createLocalSource } from "./lib/knowledge-local.mjs";
+import { GithubReadError, clearGithubSnapshotCache, readGithubSnapshot } from "./lib/knowledge-github.mjs";
+import { runKnowledgeResolve, outputErrors } from "../server/src/tools/knowledge-resolve.mjs";
+import { buildRepoFixture, fakeGithub } from "../server/test/fixtures/fake-github.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const DUMMY_TOKEN = "dummy-token-value";
+const SPEC = { id: "docs-a", remote: "https://github.com/acme/docs-a", branch: "main" };
+const BASE_FILES = {
+  "README.md": "# docs\n",
+  "adr/ADR-0001-x.md": "---\nid: ADR-0001\nstatus: accepted\n---\n# ADR-0001 x\n",
+};
+let failed = 0;
+let passed = 0;
+const knownGaps = [];
+
+// 실패가 확인된 불변식을 건너뛰면서 사유를 남긴다. 현재 코드와 어긋나는 항목은 여기에 적는다.
+function knownGap(name, reason) {
+  knownGaps.push({ name, reason });
+  console.log(`KNOWN_GAP ${name} — ${reason}`);
+}
+
+async function test(name, fn) {
+  try {
+    await fn();
+    passed += 1;
+    console.log(`PASS ${name}`);
+  } catch (e) {
+    failed += 1;
+    console.log(`FAIL ${name}\n${e.stack}`);
+  }
+}
+
+// ---------- 원천 팩토리 ----------
+
+// 로컬 원천: 임시 디렉터리에 파일을 쓰고 git 저장소로 만든다. 무시 판정은 실제 git check-ignore 가 한다.
+function localFixture(files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpl575-local-"));
+  for (const [rel, text] of Object.entries(files)) {
+    const abs = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, text);
+  }
+  const init = spawnSync("git", ["-C", dir, "init", "-q"], { encoding: "utf8" });
+  assert.equal(init.status, 0, `git init 실패: ${init.stderr}`);
+  return { source: createLocalSource(dir), cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+}
+
+// GitHub 원천: 가짜 fetch로 고정 SHA를 읽는다. 호출 기록(record)과 장애 주입(faults)을 받는다.
+async function githubFixture(files, { overrides = {}, faults = {}, record = [], token, timeoutMs } = {}) {
+  clearGithubSnapshotCache();
+  const repo = buildRepoFixture({ files, ...overrides });
+  const gh = fakeGithub({ "acme/docs-a": repo }, { faults, record });
+  const opened = await readGithubSnapshot(SPEC, { fetchImpl: gh.fetchImpl, token, timeoutMs });
+  return { source: opened.source, cleanup: () => {} };
+}
+
+const SOURCES = [
+  { name: "local-git", open: files => localFixture(files) },
+  { name: "github-fake", open: files => githubFixture(files) },
+];
+
+// 원천을 감싸 특정 메서드만 바꾼다. 나머지는 원래 원천 그대로 둔다.
+const wrap = (source, over) => ({ ...source, ...over });
+
+// ---------- 공통 스위트: 두 원천에 같은 불변식을 적용한다 ----------
+
+for (const { name, open } of SOURCES) {
+  await test(`[${name}] INV-01 목록 실패는 빈 결과로 바뀌지 않고 전파된다 (core buildManifestFromSource)`, async () => {
+    // 근거: scripts/lib/knowledge-core.mjs:399 source.listMarkdown() 호출에 try 가 없다.
+    const { source, cleanup } = await open(BASE_FILES);
+    try {
+      const broken = wrap(source, { listMarkdown: () => { throw new Error("list-fail"); } });
+      assert.throws(() => buildManifestFromSource(broken), /list-fail/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  await test(`[${name}] INV-01 읽기 실패는 빈 manifest가 아니라 예외로 전파된다`, async () => {
+    // 근거: scripts/lib/knowledge-core.mjs:412 source.readFile(rel) 예외를 가리지 않는다.
+    const { source, cleanup } = await open(BASE_FILES);
+    try {
+      const broken = wrap(source, {
+        readFile(rel) {
+          if (rel === "adr/ADR-0001-x.md") throw new Error("read-fail");
+          return source.readFile(rel);
+        },
+      });
+      assert.throws(() => buildManifestFromSource(broken), /read-fail/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  await test(`[${name}] INV-12 무시 판정 예외는 가리지 않고 전파된다 (서버 fail-closed 경로)`, async () => {
+    // 근거: scripts/lib/knowledge-core.mjs:402 무시 판정 예외는 그대로 전파한다(주석 "원천의 예외는 가리지 않고 그대로 전파한다").
+    const { source, cleanup } = await open(BASE_FILES);
+    try {
+      const broken = wrap(source, { isIgnored() { throw new Error("ignore-fail"); } });
+      assert.throws(() => buildManifestFromSource(broken), /ignore-fail/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  await test(`[${name}] 호출 순서: 무시된 파일은 readFile을 받지 않고 unlisted(ignored)로만 남는다`, async () => {
+    // 근거: scripts/lib/knowledge-core.mjs:6-7 헤더 계약("무시된 파일은 readFile 을 받지 않는다"), :403 unlisted ignored.
+    const files = { ...BASE_FILES, ".gitignore": "secret-draft.md\n", "secret-draft.md": "---\nid: ADR-0099\nstatus: accepted\n---\n# secret\n" };
+    const { source, cleanup } = await open(files);
+    try {
+      const reads = [];
+      const counting = wrap(source, {
+        readFile(rel) {
+          reads.push(rel);
+          return source.readFile(rel);
+        },
+      });
+      const built = buildManifestFromSource(counting);
+      assert.ok(!reads.includes("secret-draft.md"), `무시된 파일을 읽었다: ${reads.join(", ")}`);
+      assert.deepEqual(built.unlisted.filter(u => u.reason === "ignored").map(u => u.path), ["secret-draft.md"]);
+      assert.ok(!built.manifest.documents.some(d => d.path === "secret-draft.md"), "무시된 파일이 목록에 들어갔다");
+    } finally {
+      cleanup();
+    }
+  });
+}
+
+// ---------- 로컬 Git 원천 전용 ----------
+
+await test("[local-git] INV-12 CLI fail-open: git 작업 트리가 아니면 경고만 남기고 거르지 않는다", async () => {
+  // 근거: scripts/lib/knowledge-local.mjs:41-44 (rev-parse 실패 → warn 후 빈 무시 목록), :2 헤더(fail-open).
+  // 임시 디렉터리를 git init 하지 않는다. 그래서 무시 판정 경고가 남고 파일은 계속 목록에 남아야 한다.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpl575-nogit-"));
+  try {
+    fs.writeFileSync(path.join(dir, "a.md"), "# a\n");
+    const built = buildManifestFromSource(createLocalSource(dir));
+    assert.ok(built.warnings.some(w => /not a git work tree: \.gitignore filtering skipped/.test(w)), `경고 없음: ${built.warnings}`);
+    assert.deepEqual(built.unlisted.filter(u => u.reason === "ignored"), []);
+    assert.ok(built.warnItems.some(w => w.path === null), "경고 항목에 path null 이 없다");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------- GitHub 원천 전용 ----------
+
+await test("[github-fake] INV-05 truncated 트리는 부분 결과 없이 structure_error로 실패한다", async () => {
+  // 근거: scripts/lib/knowledge-github.mjs:288 tree?.truncated === true → tree_truncated, :50 GITHUB_REASONS.tree_truncated structure_error.
+  const repo = buildRepoFixture({ files: BASE_FILES, truncated: true });
+  const gh = fakeGithub({ "acme/docs-a": repo });
+  const err = await readGithubSnapshot(SPEC, { fetchImpl: gh.fetchImpl }).then(() => null, e => e);
+  assert.ok(err instanceof GithubReadError, "GithubReadError 가 아니다");
+  assert.equal(err.reason, "tree_truncated");
+  assert.equal(err.state, "structure_error");
+});
+
+await test("[github-fake] INV-06 비공개 레포는 ref·트리·blob을 읽기 전에 거부한다 (호출 0건 검사)", async () => {
+  // 근거: scripts/lib/knowledge-github.mjs:266-270 requirePublic 확인이 ref(:275 부근)보다 먼저 온다. 거부 사유 repo_not_public.
+  const repo = buildRepoFixture({ files: BASE_FILES, visibility: "private" });
+  const record = [];
+  const gh = fakeGithub({ "acme/docs-a": repo }, { record });
+  const err = await readGithubSnapshot(SPEC, { fetchImpl: gh.fetchImpl, requirePublic: true }).then(() => null, e => e);
+  assert.equal(err?.reason, "repo_not_public");
+  assert.equal(err?.state, "unreachable");
+  const paths = record.map(r => new URL(r.url).pathname);
+  assert.deepEqual(paths, ["/repos/acme/docs-a"], `레포 메타 확인 외 호출이 있다: ${paths.join(", ")}`);
+});
+
+await test("[github-fake] INV-01 접근 실패 상태는 모두 unreachable 이고 '문서 없음'이라고 말하지 않는다", async () => {
+  // 근거: scripts/lib/knowledge-github.mjs:40-56 GITHUB_REASONS 는 모두 state unreachable 또는 structure_error, 고정 문구에 '문서 없음…아니다'.
+  const cases = [
+    { status: 401, reason: "github_unauthorized" },
+    { status: 403, reason: "github_forbidden" },
+    { status: 404, reason: "github_not_found" },
+    { status: 429, reason: "github_rate_limited" },
+    { status: 500, reason: "github_unavailable" },
+  ];
+  for (const { status, reason } of cases) {
+    const faults = { "/repos/acme/docs-a/git/ref/": { status, body: "{}" } };
+    const err = await githubFixture(BASE_FILES, { faults }).then(() => null, e => e);
+    assert.equal(err?.reason, reason, `status ${status}`);
+    assert.equal(err?.state, "unreachable", `status ${status} state`);
+    assert.match(err.message, /문서 없음.*아니다/, `status ${status} 문구`);
+  }
+  const net = await githubFixture(BASE_FILES, { faults: { "/repos/acme/docs-a/git/ref/": { networkError: true } } }).then(() => null, e => e);
+  assert.equal(net?.reason, "network_error");
+  assert.equal(net?.state, "unreachable");
+  const hung = await githubFixture(BASE_FILES, { faults: { "/repos/acme/docs-a/git/ref/": { hang: true } }, timeoutMs: 50 }).then(() => null, e => e);
+  assert.equal(hung?.reason, "timeout");
+  assert.equal(hung?.state, "unreachable");
+});
+
+await test("[github-fake] INV-09 토큰 값은 오류 메시지·사유·URL·스택 어디에도 나오지 않는다", async () => {
+  // 근거: scripts/lib/knowledge-github.mjs:39 GITHUB_REASONS 고정 문구만 쓴다(응답 본문·헤더·토큰·URL 미포함, 헤더 주석).
+  const record = [];
+  const faultsList = [
+    { "/repos/acme/docs-a/git/ref/": { status: 401, body: `{"message":"Bad credentials ${DUMMY_TOKEN}"}` } },
+    { "/repos/acme/docs-a/git/ref/": { status: 403, body: DUMMY_TOKEN } },
+    { "/repos/acme/docs-a/git/ref/": { status: 429, body: "{}", headers: { "retry-after": "60", "x-ratelimit-reset": "1800000000" } } },
+    { "/repos/acme/docs-a/git/ref/": { status: 500, body: DUMMY_TOKEN } },
+    { "/repos/acme/docs-a/git/ref/": { networkError: true } },
+  ];
+  for (const faults of faultsList) {
+    const err = await githubFixture(BASE_FILES, { faults, record, token: DUMMY_TOKEN }).then(() => null, e => e);
+    assert.ok(err instanceof GithubReadError, "GithubReadError 가 아니다");
+    const surface = [err.message, err.reason, err.state, String(err.retryAt), String(err.stack), String(err)].join("\n");
+    assert.ok(!surface.includes(DUMMY_TOKEN), `오류 표면에 토큰이 있다: ${err.reason}`);
+  }
+  assert.ok(record.length > 0, "호출 기록이 비었다");
+  for (const r of record) assert.ok(!r.url.includes(DUMMY_TOKEN), "요청 URL에 토큰이 있다");
+});
+
+await test("[github-fake] INV-12 서버 fail-closed: 해석 못 하는 .gitignore 는 structure_error로 실패한다", async () => {
+  // 근거: scripts/lib/knowledge-github.mjs:124 부정(!) 규칙 → gitignore_unsupported, GITHUB_REASONS.gitignore_unsupported structure_error.
+  const err = await githubFixture({ ...BASE_FILES, ".gitignore": "!keep.md\n" }).then(() => null, e => e);
+  assert.equal(err?.reason, "gitignore_unsupported");
+  assert.equal(err?.state, "structure_error");
+});
+
+await test("[github-fake] INV-12 하위 .gitignore 가 있으면 fail-closed (nested_gitignore)", async () => {
+  // 근거: scripts/lib/knowledge-github.mjs 4) 단계 nested_gitignore 검사.
+  const err = await githubFixture({ ...BASE_FILES, "adr/.gitignore": "*.tmp\n" }).then(() => null, e => e);
+  assert.equal(err?.reason, "nested_gitignore");
+  assert.equal(err?.state, "structure_error");
+});
+
+// ---------- 코어 (원천과 무관) ----------
+
+await test("[core] INV-11 manifest 직렬화 바이트 골든: 고정 입력은 고정 바이트를 낸다", () => {
+  // 근거: scripts/lib/knowledge-core.mjs:525-527 serializeManifest = JSON.stringify(m, null, 2) + "\n".
+  const fixed = { schema: 1, documents: [{ id: "ADR-0001", path: "adr/ADR-0001-x.md", title: "ADR-0001 x" }] };
+  const golden = [
+    "{",
+    '  "schema": 1,',
+    '  "documents": [',
+    "    {",
+    '      "id": "ADR-0001",',
+    '      "path": "adr/ADR-0001-x.md",',
+    '      "title": "ADR-0001 x"',
+    "    }",
+    "  ]",
+    "}",
+    "",
+  ].join("\n");
+  assert.equal(serializeManifest(fixed), golden);
+});
+
+await test("[core] INV-10 knowledge-core 는 fs·프로세스·네트워크를 import 하거나 전역 fetch·process 를 쓰지 않는다", () => {
+  // 근거: scripts/lib/knowledge-core.mjs 헤더 1행("파일시스템·git·프로세스를 import 하지 않는다"). 기존 검사(test-knowledge-core.mjs:194)보다 넓은 목록.
+  const text = fs.readFileSync(path.join(here, "lib", "knowledge-core.mjs"), "utf8");
+  const code = text.split("\n").filter(l => !/^\s*\/\//.test(l));
+  const bad = code.filter(l => /^\s*import\b/.test(l) || /require\(|\bfetch\(|\bprocess\./.test(l));
+  assert.deepEqual(bad, []);
+});
+
+await test("[core] INV-13 계약에 맞지 않는 출력은 검사에서 걸린다 (양성 대조 포함)", async () => {
+  // 근거: server/src/tools/knowledge-resolve.mjs:79-82 outputErrors, server/src/app.mjs:163 validateOutput 이 같은 함수를 쓴다.
+  const env = { OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST: "acme/docs-a" };
+  const gh = fakeGithub({ "acme/docs-a": buildRepoFixture({ files: BASE_FILES }) });
+  const out = await runKnowledgeResolve({ topic: "x" }, {
+    repos: [{ id: "docs-a", remote: "https://github.com/acme/docs-a", branch: "main" }],
+    env, fetchImpl: gh.fetchImpl, readOptions: { timeoutMs: 200 },
+  });
+  assert.deepEqual(outputErrors(out), [], "양성 대조(정상 출력)가 거부됐다");
+  const bad = structuredClone(out);
+  bad.results = [{ repo: "docs-a" }];
+  assert.ok(outputErrors(bad).length > 0, "results 항목 필수 키 위반 출력이 걸러지지 않았다");
+  const missing = structuredClone(out);
+  delete missing.coverage;
+  assert.ok(outputErrors(missing).length > 0, "필수 키 누락 출력이 걸러지지 않았다");
+});
+
+// 근거: contracts/knowledge-resolve.schema.json 의 output.coverage 는 {"type":"object"} 뿐이라 state 값 범위를 강제하지 않는다.
+// 서버 코드 쪽에서도 state 값을 검사하지 않는다(server/src/tools/knowledge-resolve.mjs:79-82 는 스키마만 본다). 고정 목록 검사는 없다.
+knownGap("[core] INV-13 coverage.state 값 범위 검사", "출력 계약이 coverage.state 값을 제한하지 않는다(schema coverage {type: object}). 계약 보강은 별도 결정이 필요하다.");
+
+// ---------- 결과 ----------
+
+console.log(`\nSUMMARY passed=${passed} failed=${failed} known_gap=${knownGaps.length}`);
+console.log("NOT_RUN INV-02, INV-03, INV-04, INV-07, INV-08, INV-14: 새 Owner 결정 필요(RPL-573 대기), 구현하지 않음");
+console.log("NOT_RUN INV-05·INV-06·INV-09 로컬 원천: 해당 개념 없음");
+console.log("NOT_RUN INV-13 app.mjs 차단 분기: MCP SDK 미설치 작업 트리, outputErrors 검사만 실행");
+console.log("NOT_RUN 외부 문서·내장 Knowledge 원천: 어댑터 없음, 픽스처 미작성");
+if (failed > 0) process.exit(1);
