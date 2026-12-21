@@ -388,22 +388,15 @@ never names the models; the names live only here, in the private file.
 - Grades, low to high: `low`, `standard`, `high`, `gate`, `expert`. The public criteria are in `config/review-policy.json`.
 - Shape: `review_grades: { <grade>: [ { provider, model, effort }, ... ] }`. Keys are optional. An absent key means the feature is not in use.
 - Validation (`validateModelPolicy`): every tuple must name a model in the same policy, that model must be `enabled`, and the effort must be `true` for that model. Unknown grade keys, duplicates inside one grade, and non-object values are rejected. The `mode` is not part of a reviewer tuple.
-- Provider (RPL-436): a tuple's `provider` must be `anthropic` or `openai`. Any other value is a validation error. This rule covers `review_grades` tuples only; `models[].provider` is not restricted by it. The error comes from `validateModelPolicy`, so the whole policy becomes `POLICY_INVALID`. `resolveModelSelection` and `selectDefault` then deny runtime model checks as well, not only review grading. In the merge receipt path, an invalid policy is not used and the legacy rule applies (see below). The receipt's `claude`/`codex` names are mapped to these two in `scripts/lib/review-receipt.mjs` (RPL-421).
+- Provider (RPL-436): a tuple's `provider` must be `anthropic` or `openai`. Any other value is a validation error. This rule covers `review_grades` tuples only; `models[].provider` is not restricted by it. The error comes from `validateModelPolicy`, so the whole policy becomes `POLICY_INVALID`. `resolveModelSelection` and `selectDefault` then deny runtime model checks as well, not only review grading. RPL-401로 검수 영수증 체계는 제거됐다(영수증 경로의 legacy 규칙·provider 매핑도 함께 제거).
 - `resolveReviewGrade(policy, {provider, model, effort})` returns the highest grade whose list contains the tuple, or `null`. Use it only on a policy that passed validation (`loadExecutionPolicy`).
 - `reviewerDefaults(policy, grade)` returns a copy of that grade's tuples (`[]` when absent). An unknown grade name throws.
 - Only an ACTIVE policy counts. A DRAFT file that carries `review_grades` is ignored for execution (`POLICY_NOT_APPROVED`).
 
-How the merge receipt uses it (`scripts/lib/review-receipt.mjs`):
-
-- If a valid ACTIVE policy with `review_grades` loads, the receipt's reviewer tuple (provider, model, effort) must resolve to a grade at or above the receipt grade. An unlisted tuple is denied (`review_receipt_insufficient`), and so is a tuple that is only listed at a lower grade (no downgrade).
-- If no such policy loads, the legacy block of `config/review-policy.json` (DEC-077) decides `low`, `standard`, and `gate` exactly as before. Legacy judges Claude reviewers only. `high` and `expert` are denied with "HIGH/EXPERT 등급은 비공개 review_grades가 필요합니다".
-- A policy file that exists but fails validation is not used for the decision. The receipt then falls back to legacy. Known edge: a broken private policy therefore lets `gate` fall back to the legacy Claude rule. Repair or remove the file to get the strict path back.
+RPL-401로 검수 영수증 체계는 제거됐다. 병합 판정은 `scripts/lib/merge-boundary.mjs`와 `scripts/lib/merge-boundary-guard.mjs`가 한다.
 
 Same-grade substitution: another provider's tuple listed at the same grade is not a downgrade. Conditions (also in `config/review-policy.json` `rules`): the active private policy allows it, the reviewer runs independently, the requested effort is applied, the reviewer is independent of Writer and Main, and it reviews the same pinned HEAD. On a usage-limit error, do not repeat the same call. Use one same-grade substitute; if none exists, mark that review lane BLOCKED.
 
-Receipts: `scripts/review-receipt.mjs record --reviewer-provider <codex|claude>` stores the provider. A receipt without the field is treated as `claude`.
-
-Delta receipts (RPL-395 Delta, `config/review-policy.json` `delta`): `--review-kind delta --base-sha <full SHA> --delta-grade <grade>`. The `grade` field stays the PR's full grade.
 - A delta is accepted only on top of a stored full receipt for the same PR at `base_sha` (its verdict is MERGE_READY or CHANGES_REQUIRED, its grade is at least the PR grade, and its reviewer still passes the current policy).
 - The delta reviewer must satisfy `delta_grade` (same private or legacy rules).
 - `delta_grade` below the PR grade is allowed only when every changed file (`git -c core.quotePath=false diff --no-renames --name-only -z base_sha head_sha`, run in the guard's working directory) matches `delta.low_risk_paths` and matches no boundary path. The low-risk list is only `docs/context/**` and `docs/examples/**`. Wider low-risk lists (for example other docs, fixtures, or non-boundary skills) are a follow-up, not in this PR, because gate-relevant documents and skills live under those directories. Any other file is a boundary (fail-closed allowlist). If the changed files cannot be determined (no git, unknown SHA), the delta cannot go below the PR grade.

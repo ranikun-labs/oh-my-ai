@@ -143,7 +143,7 @@ NOT_RUN (Owner 승인 전, 이번 범위 밖):
 Owner 결정(2026-12-21)에 따른 비보호 준비 단계다. AUTO 검수 결과를 **병합 자격 없는 advisory 기록**으로만 남긴다. 구현은 `scripts/lib/auto-review-advisory.mjs`(순수 함수 `buildAdvisoryRecord`)와 `scripts/auto-review-ingest.mjs`(CLI)다.
 
 Owner 조건(지켜야 하는 경계):
-1. 기존 병합 가드·Review Receipt(`scripts/lib/review-receipt*.mjs`, `scripts/review-receipt*.mjs`)·신뢰 루트(`config/review-policy.json`, `hooks/**`, `scripts/ci/**`, `.github/**`)는 바꾸지 않는다. `review-receipts` 저장소에 쓰지 않는다.
+1. 기존 병합 가드(`scripts/lib/merge-boundary*.mjs`; RPL-401로 영수증 체계 제거됨)·신뢰 루트(`config/review-policy.json`, `hooks/**`, `scripts/ci/**`, `.github/**`)는 바꾸지 않는다. `review-receipts` 저장소에 쓰지 않는다.
 2. AUTO 결과는 advisory로만 기록한다. low·standard라는 이유만으로 병합 자격을 주지 않는다. 기록의 `mergeEligible`은 항상 `false`다.
 3. 증거 검증은 기존 `evaluateEvidenceAcceptance`를 재사용한다(관측 모델·추론 강도, Reviewer 독립성, 고정 HEAD, 위임 `validateDelegation`, 예산, 중복 방지).
 4. 증거가 부족하거나 UNKNOWN이면 `MANUAL_REQUIRED`다. 정식 검수 영수증으로 승격하지 않는다.

@@ -24,24 +24,22 @@ Ranikun 기본 동작을 유지한다. 정책 파일의 값은 코드 기본값�
 바꾸려면 코드 변경이 필요하고, 그 변경은 Owner 확인 대상이다.
 
 - 승격 이름(`main`, `master`, `release*`, `prod*`, `production*`)은 통합 브랜치가 될 수 없다. 예외는 기준 표에 이미 있는 oh-my-ai의 `master` 하나뿐이다.
-  - 근거: `scripts/lib/review-receipt.mjs` `PROMOTION_NAME_RE`(111행), `isPromotionBranchName`(112행), `FALLBACK_INTEGRATION_BASES`(96행).
-- 목록 밖 base 브랜치는 거부한다. 근거: `scripts/lib/review-receipt.mjs` `isIntegrationBase`(369행).
-- 통합 브랜치 병합 방식은 `rebase`만 허용한다. 다른 값(squash, merge, 오타)은 경고하고 `rebase`로 처리하며 넓히지 않는다. 근거: `MERGE_METHODS`(108행), `review-receipt.mjs` 병합 방식 파싱(280-290행).
-- 병합 방식을 생략하거나 다른 방식을 쓰면 병합 가드가 거부한다. 근거: `scripts/lib/review-receipt-merge-guard.mjs` 511행, 520행.
+  - 근거: `scripts/lib/merge-boundary.mjs` `isPromotionBranchName`, `FALLBACK_INTEGRATION_BASES`. RPL-401로 영수증 체계는 제거됨.
+- 목록 밖 base 브랜치는 거부한다. 근거: `scripts/lib/merge-boundary.mjs` `isIntegrationBase`.
+- 통합 브랜치 병합 방식은 `rebase`만 허용한다. 다른 값(squash, merge, 오타)은 경고하고 `rebase`로 처리하며 넓히지 않는다. 근거: `scripts/lib/merge-boundary.mjs` `MERGE_METHODS`.
+- 병합 방식을 생략하거나 다른 방식을 쓰면 병합 가드가 거부한다. 근거: `scripts/lib/merge-boundary-guard.mjs`.
 - 병합 시 검수 고정 HEAD SHA를 함께 넘긴다(`sha=`). 근거: `scripts/pr-finish.mjs` 262행.
 
 ### O (조직 정책): `config/review-policy.json`에 둠
 
-병합 판정은 신뢰 기준 `origin/dev`의 버전을 읽는다(`BASE_REF`, `review-receipt.mjs` 122행). PR head의 수정본은 병합 판정에 쓰지 않는다.
+병합 판정은 신뢰 기준 `origin/dev`의 버전을 읽는다(`BASE_REF`, `scripts/lib/merge-boundary.mjs`). PR head의 수정본은 병합 판정에 쓰지 않는다.
 정책 파일 자체가 `owner_confirm_paths` 대상이므로, 정책 값을 바꾸는 PR도 Owner 확인을 거친다.
 
 - `integration_branches`: 저장소별 통합 브랜치 목록(`config/review-policy.json` 4행). 기본값은 `["dev"]`.
 - `merge_methods.integration`: 통합 브랜치 병합 방식(33행). 값은 `rebase`만 유효하다.
 - `integration_path_guard.repos.<repo>.allow_globs`: 경로 허용 목록(11행). `platform-infra`는 `docs/**`, `README.md`만 허용한다. 목록 밖 파일이 있으면 Owner 확인 대상이다.
 - `owner_approval.repos.<repo>.logins`: Owner 승인 병합 켜기(18행). 빈 목록은 꺼짐이며, 이 경우 AI는 병합하지 않고 Owner가 직접 병합한다.
-- `external_review`: 외부 검수 허용 등급과 gate 저장소 목록(25행).
-- `evidence_mode`: 등급별 ADVISORY·STRICT 값(36행). 코드 상한(`ADVISORY_CEILING`)을 넘는 값은 무시한다.
-- `delta.boundary_paths`, `delta.owner_confirm_paths`, `delta.owner_confirm_exceptions`: 경계 파일과 Owner 확인 경로 목록(125행, 158행, 198행). 실제 판정 정본은 코드(`isOwnerConfirmPath`, `review-receipt.mjs` 1324행)다. 문장과 코드가 다르면 더 엄격한 쪽을 따른다.
+- `delta.boundary_paths`, `delta.owner_confirm_paths`, `delta.owner_confirm_exceptions`: 경계 파일과 Owner 확인 경로 목록(125행, 158행, 198행). 실제 판정 정본은 코드(`isOwnerConfirmPath`, `scripts/lib/merge-boundary.mjs`)다. 문장과 코드가 다르면 더 엄격한 쪽을 따른다.
 
 규칙:
 
@@ -90,9 +88,9 @@ Ranikun 기본 동작을 유지한다. 정책 파일의 값은 코드 기본값�
 | `instructions/harness.md` | 66-73 | 보고만 하는 병합, 보호 목록, Owner 확인 조건 |
 | `config/review-policy.json` | 4, 11, 18, 25, 33, 36 | O 값 (통합 브랜치, 경로 허용, Owner 승인, 외부 검수, 병합 방식, 증거 모드) |
 | `config/review-policy.json` | 125, 158, 198 | 경계 파일, Owner 확인 경로, 예외 목록 |
-| `scripts/lib/review-receipt.mjs` | 96-124 | 기준 표, fail-safe 기준, 병합 방식, 승격 이름 규칙, `BASE_REF` |
-| `scripts/lib/review-receipt.mjs` | 197, 280-290, 369, 1324 | 정책 로딩, 병합 방식 파싱, 통합 base 판정, Owner 확인 경로 판정 |
-| `scripts/lib/review-receipt-merge-guard.mjs` | 494-520 | 통합 브랜치 병합 방식 검사, 순수 동기화 예외 |
+| `scripts/lib/merge-boundary.mjs` | (줄 번호 생략) | 기준 표, fail-safe 기준, 병합 방식, 승격 이름 규칙, `BASE_REF` |
+| `scripts/lib/merge-boundary.mjs` | (줄 번호 생략) | 정책 로딩, 병합 방식 파싱, 통합 base 판정, Owner 확인 경로 판정 |
+| `scripts/lib/merge-boundary-guard.mjs` | (줄 번호 생략) | 통합 브랜치 병합 방식 검사, 순수 동기화 예외 |
 | `scripts/pr-finish.mjs` | 261-262 | 병합 방식과 SHA 전달 |
 | `scripts/lib/oh-my-ai-facade.mjs` | 799-846 | `status`·`doctor` 표시 (값과 출처) |
 | `scripts/test-rpl511-preset-defaults.mjs` | 전체 | 정책 파일 값과 코드 기본값 일치 검사 |
