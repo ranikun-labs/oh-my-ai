@@ -129,3 +129,33 @@ NOT_RUN (Owner 승인 전, 이번 범위 밖):
 - 검수 영수증 기록, 실패 장부(RPL-534) 쓰기.
 - 실제 모델 추론 강도 관측(`effortObserved`는 항상 null).
 - 이 경로 결과를 독립 검수 증거로 인정하는 것(`CURRENT_ADVISORY_STATUS` 유지).
+
+## 10. advisory 기록 (A안, RPL-541)
+
+Owner 결정(2026-12-21)에 따른 비보호 준비 단계다. AUTO 검수 결과를 **병합 자격 없는 advisory 기록**으로만 남긴다. 구현은 `scripts/lib/auto-review-advisory.mjs`(순수 함수 `buildAdvisoryRecord`)와 `scripts/auto-review-ingest.mjs`(CLI)다.
+
+Owner 조건(지켜야 하는 경계):
+1. 기존 병합 가드·Review Receipt(`scripts/lib/review-receipt*.mjs`, `scripts/review-receipt*.mjs`)·신뢰 루트(`config/review-policy.json`, `hooks/**`, `scripts/ci/**`, `.github/**`)는 바꾸지 않는다. `review-receipts` 저장소에 쓰지 않는다.
+2. AUTO 결과는 advisory로만 기록한다. low·standard라는 이유만으로 병합 자격을 주지 않는다. 기록의 `mergeEligible`은 항상 `false`다.
+3. 증거 검증은 기존 `evaluateEvidenceAcceptance`를 재사용한다(관측 모델·추론 강도, Reviewer 독립성, 고정 HEAD, 위임 `validateDelegation`, 예산, 중복 방지).
+4. 증거가 부족하거나 UNKNOWN이면 `MANUAL_REQUIRED`다. 정식 검수 영수증으로 승격하지 않는다.
+5. high·gate 등급과 보호 경로(`isProtectedAutoPath`)가 하나라도 있으면 인정 범위에서 제외하고 `MANUAL_REQUIRED`다.
+6. 보호 경로 수정이 필요해 보이면 우회하지 말고 멈춘다. 기존 Owner Gate를 유지한다.
+
+판정 규칙:
+- `ADVISORY_ONLY`는 검수 응답이 `MERGE_READY`이고, 파일 목록이 변경 파일과 같고, 위임·고정 HEAD·독립성·예산·중복 방지 증거가 모두 충족되고, 등급이 low·standard이고, 보호 경로가 없을 때만 나온다. 그 밖은 모두 `MANUAL_REQUIRED`다.
+- `approved_risk_grade`는 Owner가 따로 승인하는 항목이라 `missing` 목록에서 뺀다. 대신 `riskGradeApproved: false`로 따로 적는다. 넣으면 어떤 입력에서도 `ADVISORY_ONLY`가 나올 수 없어 기록의 의미가 없어지기 때문이다.
+- 관측 모델은 검수 응답의 `model`에서만, 관측 추론 강도는 검수 응답의 `effortObserved`에서만 온다. 호출자가 준 증거 필드로는 바꿀 수 없다.
+- `budgetEvidence`는 입력 JSON의 자기 선언이다. 이 CLI는 예산 사용량을 검증하지 않는다. 실제 예산 증거의 출처는 UNKNOWN이다.
+- `dedupeKey`는 `repo#pr@sha:runId`다. 같은 키가 기록에 있으면 다시 쓰지 않고 `duplicate`로 보고한다.
+
+현재 한계(NOT_RUN: 강도 관측 방법):
+- 현재 `parseReviewResponse`는 `effortObserved`를 항상 `null`로 낸다. 이 경로에서는 추론 강도를 관측하지 못한다. 그래서 현재 파이프라인으로 만든 실제 기록은 전부 `MANUAL_REQUIRED`다. `ADVISORY_ONLY`는 테스트 입력에서만 나온다.
+- 강도를 관측하는 방법이 확정되기 전까지 이 경로의 실제 `ADVISORY_ONLY`는 없다.
+
+저장 위치와 연결 범위:
+- 기록은 사용자 로컬 상태 `${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/auto-review-advisory/<owner>/<repo>/pr-<N>.jsonl`에만 쓴다.
+- 실패 장부(`scripts/lib/failure-ledger.mjs`)는 연결하지 않았다(NOT_RUN). 이 모듈은 저장소 안 `diagnostics/failure-ledger.json`에 쓰므로 사용자 로컬 상태 원칙과 맞지 않는다.
+
+정식 영수증 승격:
+- advisory 기록을 정식 검수 영수증으로 승격하는 것은 별도 판정이다. 실제 증거(강도 관측, 예산 출처)와 기존 계약의 정합성을 검증한 뒤 Owner가 따로 결정한다. 이 절은 승격을 허용하지 않는다.
