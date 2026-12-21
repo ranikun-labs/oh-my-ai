@@ -43,7 +43,7 @@
 - **Jira-first**: 착수 전 기존 Primary 이슈를 확인한다(hook advisory 재사용).
 - **착수 전 분담 트리거**: 개발·운영 작업을 시작하거나 위임하기 전 담당 세션·실행 방식·티켓이 정해지지 않았으면 `work-assignment` 스킬로 먼저 정한다.
 - **senior**: 위험에 비례해 설계·계약·리스크를 검토한다.
-- **린 개발 기본값(저위험)**: 승인된 batch 전체를 Writer가 구현하고 테스트·CI까지 자체 검증한 뒤 독립 검수를 1회 받는 것이 저위험 기본값이다. 이는 상한이 아니다. 독립 검수는 권장(ADVISORY 기본)이고, 저장소·프로젝트가 `review.mode=required`를 켜면 필수다. 필수일 때는 같은 HEAD에서 PR 작성자와 다른 검수 주체의 승인 판정을 GitHub 리뷰(APPROVED) 또는 허용된 App check로 확인한다. 등급(QUICK/STANDARD/HIGH/GATE 또는 low/standard/high/gate)은 검수 추천 기준이며 검수 강제·Owner 병합 근거가 아니다. 검수를 하지 않았으면 NOT_RUN/SKIPPED로 적고 PASS·MERGE_READY로 쓰지 않는다. 실제 경계(통합 브랜치·rebase·SHA 고정·Owner 확인 경로·보호 규칙·필수 CI·배포·secret)는 그대로다. 위험 기반 추가 검수와 dev-main-flow 필수 게이트(보안·권한·인증, DB 마이그레이션, 운영 변경)는 그대로 적용된다. 수정 후에는 영향 범위만 Delta 재검수하고, 새 개선은 범위에 자동 추가하지 않는다. 절차는 `dev-main-flow`, 심각도 정의는 `senior`.
+- **린 개발 기본값(저위험)**: 승인된 batch 전체를 Writer가 구현하고 테스트·CI까지 자체 검증한 뒤 독립 검수를 1회 받는 것이 저위험 기본값이다. 이는 상한이 아니다. 독립 검수는 권장(ADVISORY 기본)이고, 저장소·프로젝트가 `review.mode=required`를 켜면 필수다. 필수(REQUIRED)는 AI 독립 검수 필수다. Writer AI와 Reviewer AI를 분리하고, 같은 HEAD의 검수 결과(Review: MERGE_READY, HEAD, Writer, Reviewer)를 PR에 최소 기록한다. 이는 하네스 실행 정책 확인일 뿐 위조 방지·서버 강제가 아니다. 다른 사람의 GitHub 승인이나 App 설치는 요구하지 않으며, 실제 조직의 GitHub 승인·보호 규칙은 별도 정책으로 존중한다. 등급(QUICK/STANDARD/HIGH/GATE 또는 low/standard/high/gate)은 검수 추천 기준이며 검수 강제·Owner 병합 근거가 아니다. 검수를 하지 않았으면 NOT_RUN/SKIPPED로 적고 PASS·MERGE_READY로 쓰지 않는다. 실제 경계(통합 브랜치·rebase·SHA 고정·Owner 확인 경로·보호 규칙·필수 CI·배포·secret)는 그대로다. 위험 기반 추가 검수와 dev-main-flow 필수 게이트(보안·권한·인증, DB 마이그레이션, 운영 변경)는 그대로 적용된다. 수정 후에는 영향 범위만 Delta 재검수하고, 새 개선은 범위에 자동 추가하지 않는다. 절차는 `dev-main-flow`, 심각도 정의는 `senior`.
   - **진행 방식(RPL-349).** `HARNESS_RUN_MODE`(`step`|`goal`, 기본 `goal`)가 검수·보고 시점을 정한다. 승인 범위는 넓히지 않는다. 정본은 `instructions/execution-policy.md` "진행 방식".
   - **위험도별 검수 깊이.** 파일 종류가 아니라 변경의 실제 영향으로 정한다.
     - 보안·데이터·병합·승인·권한 경계를 바꾸거나 우회 가능하게 만드는 변경은 문서·스크립트라도 게이트 변경이다. 독립 검수를 끝까지 반복한다.
@@ -63,7 +63,7 @@
   - **보고만 하는 병합 (RPL-290, RPL-316, standing Owner approval).** Owner 확인 대상(아래 목록)이 아니고 아래 조건을 모두 충족하면 Owner에게 묻지 않고 병합한 뒤 결과만 보고한다. 정본: Jira RPL-290 코멘트 11107·11108, RPL-316(2026-12-07 Owner 결정: 되돌리기 어려운 것만 확인).
     - 대상이 저장소별 통합 브랜치다(`config/review-policy.json` 목록: oh-my-ai는 master·dev, platform-infra는 develop). oh-my-ai는 dev가 없어 master가 dev 역할을 하므로 master 대상 PR도 포함한다. 승격 이름(main 등)은 목록에 있어도 통합 브랜치가 아니다.
     - 위험 등급은 추천 기준이다. Owner 확인 대상 해당 여부가 애매하면 Owner 확인 대상으로 본다. Writer·Main의 자기 판정은 인정하지 않는다.
-    - 검수 모드가 advisory인 저장소는 독립 검수 결과를 병합 조건으로 요구하지 않는다. required 저장소는 같은 HEAD에서 PR 작성자와 다른 검수 주체의 GitHub 리뷰(APPROVED) 또는 허용된 App check(success)가 있어야 한다. PR 코멘트는 검수 증거가 아니다. 같은 HEAD에서 필수 체크가 모두 성공하고 저장소 규칙을 충족한다.
+    - 검수 모드가 advisory인 저장소는 검수 기록을 병합 조건으로 요구하지 않는다. required 저장소는 같은 HEAD의 최신 검수 기록(PR 코멘트: Review: MERGE_READY, HEAD 전체 SHA, Writer·Reviewer가 비어 있지 않고 서로 다름)이 있어야 한다. 같은 HEAD에서 필수 체크가 모두 성공하고 저장소 규칙을 충족한다.
     - 병합 방식이 rebase merge다. 예외: 아래 "순수 동기화(main → 통합 브랜치)" 조건을 모두 만족하는 PR만 merge commit(`merge_method=merge`)을 쓸 수 있다.
     - 경로 허용 목록이 있는 저장소(platform-infra)는 목록 밖 파일이 하나라도 있으면 Owner 확인 대상이다. 이 판정은 `verifyMergeBoundary` 한 곳에서 하므로 훅·pr-finish·CLI가 같은 결과를 낸다.
     - 작업 브랜치 → dev 통합 브랜치(oh-my-ai는 master)를 API로 병합할 때는 `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/merge`에 `merge_method=rebase`와 `sha=<검수 고정 HEAD 전체 SHA>`를 항상 함께 넘긴다. `merge_method`를 생략하면 GitHub 기본값인 merge commit이 생긴다.

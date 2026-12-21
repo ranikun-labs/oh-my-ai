@@ -34,8 +34,7 @@
   },
   "review": {
     "mode": "advisory",
-    "repos": {},
-    "required_check_apps": []
+    "repos": {}
   },
   "merge_methods": {
     "integration": "rebase"

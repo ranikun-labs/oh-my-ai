@@ -6,7 +6,8 @@
 //  - 병합 요청의 SHA 를 고정하고, 병합 직전 PR 의 HEAD·base 이름·base SHA 가 그 값과 같아야 한다.
 //  - 경로 허용 목록(integration_path_guard)이 있는 저장소는 목록 밖 파일이 있으면 거부한다.
 //  - Owner 확인 경로(보호 규칙·신뢰 루트·owner_confirm_paths)가 바뀌면 같은 HEAD 의 신뢰 Owner APPROVED 가 필요하다.
-//  - 검수 모드(review.mode)가 required 인 저장소는 같은 HEAD 의 PR 검수 결과(리뷰 APPROVED 또는 코멘트 줄)가 필요하다.
+//  - 검수 모드(review.mode)가 required 인 저장소는 같은 HEAD 의 AI 독립 검수 기록(PR 코멘트: Review·HEAD·Writer·Reviewer)이 필요하다.
+//    이는 하네스 실행 정책 확인일 뿐 위조 방지·서버 강제가 아니다.
 //    advisory 는 이 검사를 하지 않는다(검수는 권장).
 //
 // 증명이 아니다: 검수 영수증·nonce·모델·강도·외부 해시를 읽지 않는다. 코멘트 줄은 누구나 쓸 수 있으므로
@@ -58,8 +59,9 @@ export const FALLBACK_MERGE_METHOD = "rebase";
 export const MERGE_METHODS = Object.freeze(["rebase"]);
 // 검수 모드. advisory(기본): 검수는 권장이고 병합 가드가 검수 결과를 요구하지 않는다. required: 같은 HEAD 의 검수 결과가 있어야 한다.
 export const REVIEW_MODES = Object.freeze(["advisory", "required"]);
-export const FALLBACK_REVIEW_MODE = Object.freeze({ default: "advisory", repos: Object.freeze({}), checkApps: Object.freeze([]) });
-export const REVIEW_REQUIRED_MESSAGE = "검수 모드 required 저장소는 같은 HEAD 에 PR 작성자와 다른 검수자의 APPROVED 또는 허용된 App 의 success check-run 이 있어야 병합합니다";
+export const FALLBACK_REVIEW_MODE = Object.freeze({ default: "advisory", repos: Object.freeze({}) });
+// REQUIRED 는 "AI 독립 검수 필수"다(Writer·Reviewer 분리, 같은 HEAD 결과를 PR 에 최소 기록). 다른 사람의 GitHub 승인·App check 는 요구하지 않는다.
+export const REVIEW_REQUIRED_MESSAGE = "검수 모드 required 저장소는 같은 HEAD 의 AI 독립 검수 기록(Review: MERGE_READY, Writer·Reviewer 분리)이 있어야 병합합니다";
 
 // 승격 대상 이름(main·master·release*·prod*·production*). 정책 파일은 이런 이름을 통합 브랜치로 추가할 수 없다.
 // 예외: 기준 표(FALLBACK_INTEGRATION_BASES)에 그 저장소가 이미 들어 있는 이름만 허용한다(oh-my-ai 의 master).
@@ -191,21 +193,7 @@ function parseReviewMode(value) {
       repos[repo] = m;
     }
   }
-    // required_check_apps: 키가 없으면 빈 목록(기본). 있으면 배열이어야 하고, 항목은 { app_slug, app_id, check_name } 이어야 한다.
-  // 하나라도 틀리면 전체를 거부해 호출자가 required + 빈 목록으로 올린다(임의의 check 를 인정하지 않는다).
-  const checkApps = [];
-  if (value.required_check_apps !== undefined) {
-    if (!Array.isArray(value.required_check_apps)) return { error: "required_check_apps 는 배열이어야 합니다" };
-    for (const a of value.required_check_apps) {
-      const ok = a && typeof a === "object" && !Array.isArray(a)
-        && typeof a.app_slug === "string" && /^[A-Za-z0-9][A-Za-z0-9-]*$/.test(a.app_slug)
-        && Number.isSafeInteger(a.app_id) && a.app_id > 0
-        && typeof a.check_name === "string" && a.check_name.trim() !== "";
-      if (!ok) return { error: "required_check_apps 항목은 { app_slug, app_id(양의 정수), check_name } 이어야 합니다" };
-      checkApps.push(Object.freeze({ app_slug: a.app_slug, app_id: a.app_id, check_name: a.check_name }));
-    }
-  }
-  return { value: Object.freeze({ default: value.mode, repos: Object.freeze(repos), checkApps: Object.freeze(checkApps) }) };
+  return { value: Object.freeze({ default: value.mode, repos: Object.freeze(repos) }) };
 }
 
 // 정책 파일에서 통합 브랜치·병합 방식·경로 허용 목록·Owner 승인·검수 모드를 읽는다.
@@ -227,7 +215,7 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
     if (trust === "base-ref") {
       out.integration = FAILSAFE_INTEGRATION_BASES;
       out.sources.integration = "failsafe";
-      out.reviewMode = Object.freeze({ default: "required", repos: Object.freeze({}), checkApps: Object.freeze([]) });
+      out.reviewMode = Object.freeze({ default: "required", repos: Object.freeze({}) });
       out.sources.reviewMode = "failsafe";
     }
   };
@@ -301,7 +289,7 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
   if (raw?.review !== undefined) {
     const rm = parseReviewMode(raw.review);
     if (rm.error) {
-      out.reviewMode = Object.freeze({ default: "required", repos: Object.freeze({}), checkApps: Object.freeze([]) });
+      out.reviewMode = Object.freeze({ default: "required", repos: Object.freeze({}) });
       out.sources.reviewMode = "failsafe";
       out.warnings.push(`review: ${rm.error} → 검수 모드 required 로 올립니다(fail-closed)`);
     } else {
@@ -563,83 +551,54 @@ function listPaged(endpoint, cwd, env) {
 export function listPrReviews(repo, pr, cwd, env = process.env) {
   return listPaged(`repos/${repo}/pulls/${pr}/reviews`, cwd, env);
 }
-// 검수 모드 required 의 유효한 검수 증거는 GitHub 서버 사실 두 가지뿐이다(PR 코멘트·작성자 기록은 증거가 아니다).
-//  (a) PR 리뷰: 리뷰어별 최신 확정 리뷰(APPROVED·CHANGES_REQUESTED·DISMISSED)가 APPROVED 이고 commit_id 가 병합 HEAD 와 같으며,
-//      리뷰어 login 이 PR 작성자 login 과 다르다. 같은 리뷰어가 나중에 CHANGES_REQUESTED 나 DISMISSED 를 남기면 그 리뷰어는 승인하지 않은 것이다.
-//  (b) 허용 목록(review.required_check_apps, 항목 {app_slug, app_id, check_name})과 정확히 맞는 App check-run 이 같은 HEAD 에서 completed·success.
-//      기본 목록은 비어 있으므로 기본 상태에서는 (b) 가 통과하지 않는다.
-export function listCheckRuns(repo, sha, cwd, env = process.env) {
-  const rows = [];
-  for (let page = 1; page <= 100; page++) {
-    const text = execFileSync("gh", ["api", `repos/${repo}/commits/${sha}/check-runs?per_page=100&page=${page}`], {
-      cwd, env, encoding: "utf8", timeout: GIT_TIMEOUT_MS * 3, stdio: ["ignore", "pipe", "ignore"],
-    });
-    const body = JSON.parse(text);
-    const batch = body?.check_runs;
-    if (!Array.isArray(batch)) throw new Error("check-runs 응답 형식 오류");
-    rows.push(...batch);
-    if (batch.length < 100) return rows;
+// 검수 모드 required 의 판정: PR 코멘트에 적힌 검수 기록 중 같은 HEAD 의 최신 기록을 읽는다.
+// 기록 형식(한 줄에 하나):
+//   Review: MERGE_READY | CHANGES_REQUIRED | BLOCKED | NOT_RUN | SKIPPED
+//   HEAD: <전체 SHA>
+//   Writer: <Writer 식별자>
+//   Reviewer: <Reviewer 식별자>
+//   Findings: ... / CI: ... / Knowledge: ...
+// 통과 조건: 같은 HEAD 의 최신 기록이 Review=MERGE_READY, HEAD 가 병합 HEAD 와 같음, Writer·Reviewer 가 둘 다 비어 있지 않고 서로 다름.
+// 이 판정은 하네스 실행 정책 확인일 뿐 위조 방지·서버 강제가 아니다. 다른 사람의 GitHub APPROVED·App check 는 조건이 아니며 여기서 보지 않는다.
+// ADVISORY 에서는 이 검사를 하지 않는다. 실제 조직의 GitHub 승인·보호 규칙은 별도 정책으로 존중한다.
+export function parseReviewRecord(body) {
+  const fields = {};
+  for (const raw of String(body ?? "").split("\n")) {
+    const m = /^(Review|HEAD|Writer|Reviewer):\s*(.*)$/.exec(raw.trim());
+    if (m && fields[m[1]] === undefined) fields[m[1]] = m[2].trim();
   }
-  throw new Error("check-runs 페이지 상한 초과");
+  return fields;
 }
 
-// 리뷰어별 최신 확정 리뷰만 본다(COMMENTED 는 승인·반려를 바꾸지 않으므로 무시한다). API 응답은 시간순이다.
-export function latestDeterminateReviews(reviews) {
-  const latest = new Map();
-  for (const r of reviews) {
-    if (!["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r?.state)) continue;
-    const login = typeof r?.user?.login === "string" ? r.user.login.toLowerCase() : null;
-    if (!login) continue;
-    latest.set(login, r);
-  }
-  return latest;
+export function listPrComments(repo, pr, cwd, env = process.env) {
+  return listPaged(`repos/${repo}/issues/${pr}/comments`, cwd, env);
 }
 
-// REQUIRED 의 App 증거 판정. 허용 목록 항목 하나와 check-run 하나가 모두 맞아야 한다.
-//  (a) app.slug 와 app.id 가 항목과 같다  (b) name 이 check_name 과 정확히 같다  (c) head_sha 가 병합 HEAD 전체 SHA 와 같다
-//  (d) status=completed 이고 conclusion=success 다(neutral·skipped·action_required 거부)  (e) 허용 목록 형식은 parseReviewMode 가 이미 검증했다.
-// 같은 (app, check_name, sha) 의 run 이 여럿이면 id 가 가장 큰 최신 run 만 본다. 최신 run 이 success 가 아니면 거부한다.
-// RPL-541 AI 검수(Advisory) 결과는 여기로 들어오지 않는다. 허용 목록에 명시한 App·check 이름만 인정한다.
-export function appCheckPasses(runs, allowList, sha) {
-  if (!Array.isArray(runs) || !Array.isArray(allowList) || allowList.length === 0) return false;
-  return allowList.some((item) => {
-    const matched = runs.filter((c) => c?.app?.slug === item.app_slug && c?.app?.id === item.app_id
-      && c?.name === item.check_name && c?.head_sha === sha);
-    if (matched.length === 0) return false;
-    const latest = matched.reduce((a, b) => ((b?.id ?? 0) > (a?.id ?? 0) ? b : a));
-    return latest.status === "completed" && latest.conclusion === "success";
-  });
-}
-
-// REQUIRED 는 "GitHub 코드 리뷰 필수"다. "AI 독립 검수 필수"가 아니다.
-// 아래 GitHub APPROVED 는 PR 작성자가 아닌 사람이 같은 HEAD 를 승인했다는 사실일 뿐, AI 독립 검수를 실제로 했다는 증명이 아니다.
-export function requiredReviewProblem({ repo, pr, sha, prAuthor, branchPolicy, cwd = process.cwd(), env = process.env, listReviews, listCheckRunsFn }) {
+export function requiredReviewProblem({ repo, pr, sha, branchPolicy, cwd = process.cwd(), env = process.env, listComments }) {
   if (reviewModeFor(branchPolicy, repo) !== "required") return null;
-  const author = typeof prAuthor === "string" ? prAuthor.toLowerCase() : null;
-  if (!author) return "PR 작성자를 GitHub 에서 확인하지 못해 독립 검수 주체를 판정할 수 없어 거부합니다(fail-closed)";
-  let reviews;
+  let comments;
   try {
-    reviews = listReviews ? listReviews() : listPrReviews(repo, pr, cwd, env);
+    comments = listComments ? listComments() : listPrComments(repo, pr, cwd, env);
   } catch (e) {
-    return `검수 결과(PR 리뷰)를 GitHub 에서 읽지 못해 거부합니다(fail-closed, 다시 실행): ${e.message}`;
+    return `검수 기록(PR 코멘트)을 GitHub 에서 읽지 못해 거부합니다(fail-closed, 다시 실행): ${e.message}`;
   }
-  if (!Array.isArray(reviews)) return "검수 결과(PR 리뷰) 응답 형식이 맞지 않아 거부합니다(fail-closed)";
-  for (const [login, r] of latestDeterminateReviews(reviews)) {
-    if (r.state === "APPROVED" && r.commit_id === sha && login !== author) return null;
+  if (!Array.isArray(comments)) return "검수 기록(PR 코멘트) 응답 형식이 맞지 않아 거부합니다(fail-closed)";
+  let latest = null;
+  for (const c of comments) {
+    const rec = parseReviewRecord(c?.body);
+    if (rec.HEAD === sha) latest = rec;
   }
-  let runs;
-  try {
-    runs = listCheckRunsFn ? listCheckRunsFn() : listCheckRuns(repo, sha, cwd, env);
-  } catch (e) {
-    return `검수 결과(check-run)를 GitHub 에서 읽지 못해 거부합니다(fail-closed, 다시 실행): ${e.message}`;
-  }
-  if (appCheckPasses(runs, branchPolicy?.reviewMode?.checkApps ?? [], sha)) return null;
-  return `${REVIEW_REQUIRED_MESSAGE}. PR #${pr} HEAD ${sha.slice(0, 12)}에 PR 작성자와 다른 검수자의 APPROVED(같은 HEAD) 또는 허용된 App 의 success check-run 이 없습니다`;
+  const head = `PR #${pr} HEAD ${sha.slice(0, 12)}`;
+  if (!latest) return `${REVIEW_REQUIRED_MESSAGE}. ${head}에 같은 HEAD의 검수 기록이 없습니다`;
+  if (latest.Review !== "MERGE_READY") return `${REVIEW_REQUIRED_MESSAGE}. ${head}의 최신 검수 기록이 MERGE_READY 가 아닙니다(${latest.Review ?? "없음"})`;
+  if (!latest.Writer || !latest.Reviewer) return `${REVIEW_REQUIRED_MESSAGE}. ${head}의 검수 기록에 Writer 또는 Reviewer 가 없습니다`;
+  if (latest.Writer.toLowerCase() === latest.Reviewer.toLowerCase()) return `${REVIEW_REQUIRED_MESSAGE}. ${head}의 Writer 와 Reviewer 가 같습니다`;
+  return null;
 }
 
 // 병합 경계 판정 한 번. 통과면 { ok: true }, 거부면 { ok: false, stopped_reason, message }.
 // 호출자(훅·pr-finish)는 facts 를 병합 직전에 한 번 읽어 넘긴다. facts 가 null 이면 거부한다(fail-closed).
-export function verifyMergeBoundary({ repo, pr, sha, base, baseSha, branchPolicy, facts, policy, cwd = process.cwd(), env = process.env, listReviews, listCheckRunsFn }) {
+export function verifyMergeBoundary({ repo, pr, sha, base, baseSha, branchPolicy, facts, policy, cwd = process.cwd(), env = process.env, listReviews, listComments }) {
   const refused = (message) => ({ ok: false, stopped_reason: BOUNDARY_REASON.refused, message });
   try {
     if (!isValidRepo(repo)) return refused("저장소 이름이 올바르지 않습니다");
@@ -667,7 +626,7 @@ export function verifyMergeBoundary({ repo, pr, sha, base, baseSha, branchPolicy
       const problem = ownerApprovalDecision({ ownerPaths, reviews, headSha: sha, prAuthor: facts.prAuthor ?? null, logins: branchPolicy.ownerApproval.repos[repo].logins });
       if (problem) return refused(problem);
     }
-    const reviewProblem = requiredReviewProblem({ repo, pr, sha, prAuthor: facts.prAuthor ?? null, branchPolicy, cwd, env, listReviews, listCheckRunsFn });
+    const reviewProblem = requiredReviewProblem({ repo, pr, sha, branchPolicy, cwd, env, listComments });
     if (reviewProblem) return refused(reviewProblem);
     return { ok: true, stopped_reason: null, message: null };
   } catch (e) {

@@ -207,7 +207,7 @@ const rpl290Requirements = [
   ["harness code-owned protection list is canonical", harnessText, "판정 정본은 코드(`scripts/lib/merge-boundary.mjs`의 `isOwnerConfirmPath`)이고, 문장과 코드가 다르면 더 엄격한 쪽을 따른다"],
   ["harness self-protection explains approval boundary", harnessText, "하네스가 자기 승인 경계를 스스로 풀 수 있는 곳이라"],
   ["harness weakening required check stays Owner confirm", harnessText, "없애거나 약화하는 변경은 보호 규칙 파일처럼 Owner 확인 대상이다"],
-  ["harness report-only: advisory needs no review result", harnessText, "검수 모드가 advisory인 저장소는 독립 검수 결과를 병합 조건으로 요구하지 않는다"],
+  ["harness report-only: advisory needs no review result", harnessText, "검수 모드가 advisory인 저장소는 검수 기록을 병합 조건으로 요구하지 않는다"],
   ["harness relay never approves merge", harnessText, "전달(세션 간 relay)로는 병합 승인을 만들 수 없다(RPL-296"],
   ["harness cites RPL-316", harnessText, "RPL-316"],
   ["harness required checks and rules wording", harnessText, "같은 HEAD에서 필수 체크가 모두 성공하고 저장소 규칙을 충족한다"],
@@ -265,7 +265,7 @@ const rpl401Requirements = [
   ["template writer id placeholder", reviewTemplate, "{WRITER_ID}"],
   ["agent-review PR record format", agentReviewSkill, "Review: MERGE_READY | CHANGES_REQUIRED | BLOCKED | NOT_RUN | SKIPPED"],
   ["agent-review PR record HEAD line", agentReviewSkill, "HEAD: <전체 SHA>"],
-  ["agent-review PR comment is a record only", agentReviewSkill, "이 코멘트는 기록이다. 병합 판정에 쓰지 않는다"],
+  ["agent-review PR comment is the gate-read record (same HEAD, Writer and Reviewer split)", agentReviewSkill, "이 코멘트가 병합 가드가 읽는 검수 기록이다"],
   ["reviewer agent has no file write", reviewerAgent, "이 에이전트는 파일·PR·이슈에 쓰지 않는다"],
   ["policy review mode default advisory", policyText, "\"mode\": \"advisory\""],
 ];

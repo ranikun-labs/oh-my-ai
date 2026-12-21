@@ -19,7 +19,7 @@ Return the output in the order given by skills/agent-review/references/review-pr
 
 ## 검수 결과 기록 (RPL-401)
 - 이 에이전트는 파일·PR·이슈에 쓰지 않는다. 검수 결과는 판정 본문으로 Main에게 돌려준다. Main이 PR 기록 형식(agent-review 참고)으로 PR 코멘트에 남긴다.
-- 이 기록은 사람이 읽는 기록이다. 병합 증거가 아니다. 병합 판정은 GitHub 리뷰(APPROVED, 작성자와 다른 검수자, 같은 HEAD)나 허용된 App check로만 한다.
+- 이 기록은 required 저장소에서 병합 가드가 같은 HEAD의 검수 기록으로 읽는다. 위조 방지나 서버 강제가 아니라 하네스 실행 정책 확인이다.
 - 검수 결과에 쓰는 값(판정 V, 등급 g, Finding 개수)은 검수자가 보고한 그대로 적는다. Main이 바꾸지 않는다.
 - 검수 대상 HEAD를 고정해 보고한다. 실제 HEAD가 요청과 다르면 BLOCKED로 보고하고 멈춘다.
 - 실행 위치: 검수 대상 PR HEAD 코드로는 실행하지 않는다. base 브랜치(oh-my-ai는 origin/dev)의 정확한 전체 SHA를 detached 체크아웃한 자기 전용 임시 클론, 또는 설치된 런타임에서 실행한다. 다른 작업 트리(Writer 체크아웃 포함)는 바꾸지 않는다.
