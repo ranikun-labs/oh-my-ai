@@ -4,7 +4,7 @@
 // 설계: docs/architecture/knowledge-mcp-tools.md §5.2. 제안: RPL-506 코멘트 12081 §1·§4.2.
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
-import { planInitFromSnapshot } from "../../../scripts/lib/knowledge-init-plan.mjs";
+import { manifestCheckFromSnapshot, planInitFromSnapshot } from "../../../scripts/lib/knowledge-init-plan.mjs";
 import { planToResponse, validateInitInput } from "../../../scripts/lib/knowledge-init-contract.mjs";
 import { schemaErrors } from "./json-schema-lite.mjs";
 
@@ -43,10 +43,13 @@ export async function runKnowledgeInitDryRun(args, { allowedRepoIds, loadSnapsho
   let response;
   try {
     const plan = planInitFromSnapshot(loaded.snapshot);
+    // 구조 검사는 계획 오류가 없을 때만 한다. 계획 오류가 있으면 planToResponse가 structure_error로 낸다.
+    const manifest = plan.errors.length === 0 ? manifestCheckFromSnapshot(loaded.snapshot) : null;
     response = planToResponse(plan, {
       repo: args.repo,
       sourceKind: loaded.source_kind ?? "git",
       sourceRevision: loaded.source_revision,
+      manifest,
     });
   } catch {
     return { ok: false, errors: ["plan: failed"] };

@@ -58,14 +58,18 @@ export function computePlanHash(actions) {
 // 판정 코드(planInitFromSnapshot 문구)를 고정 코드로 바꾼다. 원문 메시지·경로는 응답에 넣지 않는다.
 const mapError = msg => (typeof msg === "string" && msg.startsWith("not a directory") ? "root_not_directory" : "plan_error");
 const mapWarning = () => "plan_warning";
+// 매니페스트 구조 오류(중복 id, 목록 불일치 등)는 원문 대신 이 코드 하나로 낸다.
+const MANIFEST_ERROR = "manifest_structure_error";
 
 /**
  * planInitFromSnapshot 결과 → 응답 계약(knowledge-init-plan.schema.json)의 객체.
  * - create 항목의 content는 제거하고 content_sha256·content_bytes만 남긴다.
  * - exists·manual 항목에 content가 있으면 던진다(manual은 자동 작성하지 않는다는 규칙).
  * - source_revision은 40자 소문자 SHA만 받는다. 한 응답 안에서 SHA를 섞지 않는다.
+ * - manifest: manifestCheckFromSnapshot 결과({errors}). 구조 오류가 하나라도 있으면 state structure_error, verified false.
+ *   plan.errors가 있어 검사를 건너뛴 경우에만 null을 허용한다. 그 밖의 null은 던진다(근거 없는 검증 성공 금지).
  */
-export function planToResponse(plan, { repo, sourceKind, sourceRevision }) {
+export function planToResponse(plan, { repo, sourceKind, sourceRevision, manifest = null }) {
   if (!REPO_RE.test(repo ?? "")) throw new TypeError("planToResponse: invalid repo id");
   if (!SOURCE_KINDS.includes(sourceKind)) throw new TypeError("planToResponse: unsupported source kind");
   if (!SHA40_RE.test(sourceRevision ?? "")) throw new TypeError("planToResponse: source_revision must be 40 lowercase hex");
@@ -84,10 +88,20 @@ export function planToResponse(plan, { repo, sourceKind, sourceRevision }) {
   });
 
   const planHash = computePlanHash(actions);
-  const errors = [...new Set((plan.errors ?? []).map(mapError))];
+  // F1: 매니페스트 구조 오류(중복 id 등)는 plan.errors가 아니라 manifest 검사 결과에만 나온다.
+  // manifest가 없으면(검사 안 함) 검증 성공을 만들지 않는다. plan.errors가 있어 검사를 건너뛴 경우만 null을 허용한다.
+  const planErrors = plan.errors ?? [];
+  const checked = manifest !== null && manifest !== undefined;
+  if (!checked && planErrors.length === 0) throw new TypeError("planToResponse: manifest check result required");
+  if (checked && !Array.isArray(manifest.errors)) throw new TypeError("planToResponse: manifest.errors must be an array");
+  const manifestErrors = checked ? manifest.errors : [];
+  const errors = [...new Set([
+    ...planErrors.map(mapError),
+    ...(manifestErrors.length > 0 ? [MANIFEST_ERROR] : []),
+  ])];
   const warnings = (plan.warnings ?? []).map(mapWarning);
   const count = kind => actions.filter(a => a.kind === kind).length;
-  const state = errors.length === 0 ? "ok" : "structure_error";
+  const state = errors.length === 0 && checked ? "ok" : "structure_error";
 
   return {
     schema_version: SCHEMA_VERSION,
@@ -101,7 +115,8 @@ export function planToResponse(plan, { repo, sourceKind, sourceRevision }) {
     counts: { create: count("create"), exists: count("exists"), manual: count("manual") },
     errors,
     warnings,
-    coverage: { state, manifest_sha: sourceRevision, verified: state === "ok" },
+    // manifest_sha: 이 PR은 knowledge-manifest.json 파일 내용의 해시를 확인하지 않는다. 근거 없이 채우지 않고 null로 둔다.
+    coverage: { state, manifest_sha: null, verified: state === "ok" },
     note: DRY_RUN_NOTE,
   };
 }

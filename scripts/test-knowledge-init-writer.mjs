@@ -30,7 +30,7 @@ const makePlan = () => planToResponse(
     errors: [],
     warnings: [],
   },
-  { repo: "docs-two", sourceKind: "git", sourceRevision: SRC },
+  { repo: "docs-two", sourceKind: "git", sourceRevision: SRC, manifest: { errors: [] } },
 );
 
 const http = (status, msg) => Object.assign(new Error(msg ?? `http ${status}`), { status });

@@ -92,6 +92,20 @@ test("계약 음성: 본문 필드·잘못된 해시·잘못된 source.kind·잘
   assert.ok(outputErrors(extraTop).length > 0, "추가 최상위 필드는 거부");
 });
 
+test("F1 회귀: 매니페스트 중복 id가 있으면 structure_error, verified false, manifest_sha null (거짓 성공 금지)", async () => {
+  const dupSnapshot = memorySnapshot({
+    dirs: ["docs/adr", "docs/decisions"],
+    files: { "README.md": README_OK, "docs/adr/a.md": fm("ADR-0001"), "docs/decisions/b.md": fm("ADR-0001", "decision") },
+  });
+  const out = await runKnowledgeInitDryRun({ repo: "docs-two" }, { allowedRepoIds: ALLOWED, loadSnapshot: loaderFor(dupSnapshot) });
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.deepEqual(outputErrors(out.response), []);
+  assert.equal(out.response.coverage.state, "structure_error");
+  assert.equal(out.response.coverage.verified, false);
+  assert.equal(out.response.coverage.manifest_sha, null);
+  assert.ok(out.response.errors.length > 0, "구조 오류가 응답 errors에 나와야 한다");
+});
+
 test("입력 거부: base·ref 같은 추가 입력과 허용 목록 밖 repo는 원천을 읽기 전에 거부된다", async () => {
   const counter = { n: 0 };
   const loader = loaderFor(snapshotFixture(), counter);

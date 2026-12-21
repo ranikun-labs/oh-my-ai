@@ -93,7 +93,7 @@ test("응답 변환: create는 content 대신 해시·길이만, 나머지는 co
     errors: ["not a directory: /abs/secret/path"],
     warnings: ["not a git work tree: skip"],
   };
-  const res = planToResponse({ ...plan, errors: [] }, { repo: "docs-two", sourceKind: "git", sourceRevision: SHA });
+  const res = planToResponse({ ...plan, errors: [] }, { repo: "docs-two", sourceKind: "git", sourceRevision: SHA, manifest: { errors: [] } });
   const json = JSON.stringify(res);
   assert.equal(json.includes("# ADR"), false, "본문이 응답에 남으면 안 된다");
   const create = res.actions.find(a => a.kind === "create");
@@ -106,12 +106,31 @@ test("응답 변환: create는 content 대신 해시·길이만, 나머지는 co
   assert.equal(res.plan_hash, computePlanHash(res.actions));
   assert.equal(res.source.kind, "git");
 
-  const bad = planToResponse(plan, { repo: "docs-two", sourceKind: "git", sourceRevision: SHA });
+  const bad = planToResponse(plan, { repo: "docs-two", sourceKind: "git", sourceRevision: SHA, manifest: null });
   assert.deepEqual(bad.errors, ["root_not_directory"]);
   assert.equal(bad.coverage.state, "structure_error");
   assert.equal(bad.coverage.verified, false);
   assert.equal(JSON.stringify(bad).includes("/abs/secret/path"), false, "원문 경로가 응답에 남으면 안 된다");
   assert.deepEqual(bad.warnings, ["plan_warning"]);
+});
+
+test("F1: 매니페스트 구조 오류가 있으면 structure_error, verified false, manifest_sha null, 검사 결과 없으면 던진다", () => {
+  const opts = { repo: "docs-two", sourceKind: "git", sourceRevision: SHA };
+  const plan = { actions: [{ kind: "exists", path: ".", note: "x" }], errors: [], warnings: [] };
+  const broken = planToResponse(plan, { ...opts, manifest: { errors: ["duplicate id \"ADR-0001\": docs/adr/a.md, docs/decisions/b.md"] } });
+  assert.equal(broken.coverage.state, "structure_error");
+  assert.equal(broken.coverage.verified, false);
+  assert.equal(broken.coverage.manifest_sha, null);
+  assert.deepEqual(broken.errors, ["manifest_structure_error"]);
+  assert.equal(JSON.stringify(broken).includes("ADR-0001"), false, "구조 오류 원문이 응답에 남으면 안 된다");
+
+  const clean = planToResponse(plan, { ...opts, manifest: { errors: [] } });
+  assert.equal(clean.coverage.state, "ok");
+  assert.equal(clean.coverage.verified, true);
+  assert.equal(clean.coverage.manifest_sha, null, "매니페스트 파일 해시를 확인하지 않았으므로 채우지 않는다");
+
+  assert.throws(() => planToResponse(plan, opts), /manifest check result required/, "검사 결과 없이 검증 성공을 만들면 안 된다");
+  assert.throws(() => planToResponse(plan, { ...opts, manifest: { errors: "x" } }), /must be an array/);
 });
 
 test("응답 변환 거부: 잘못된 SHA·kind·repo·exists에 본문·create에 본문 없음", () => {

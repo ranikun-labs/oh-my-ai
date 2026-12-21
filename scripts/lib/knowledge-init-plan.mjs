@@ -123,3 +123,10 @@ export function planInitFromSnapshot(snapshot) {
   }
   return { root, actions, errors: [], warnings: built.warnings, coverage: built.coverage };
 }
+
+// RPL-506 F1: 매니페스트 구조 검사 결과만 따로 낸다. planInitFromSnapshot 출력은 바꾸지 않는다(골든 테스트가 전체 출력을 비교한다).
+// 중복 id 같은 구조 오류는 planInitFromSnapshot에서 manual 메모로만 남으므로, 응답 계약은 이 결과로 검증 상태를 정한다.
+export function manifestCheckFromSnapshot(snapshot) {
+  const built = buildManifestFromSource(snapshot.source);
+  return { errors: built.errors.slice(), warnings: built.warnings.slice() };
+}
