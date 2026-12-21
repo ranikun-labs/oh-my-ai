@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oh-my-ai.local/contracts/knowledge-init-plan.schema.json",
+  "title": "knowledge_init 계획 응답 계약 (tool_schema_version 1, dry-run 전용, 쓰기 없음)",
+  "description": "설계 docs/architecture/knowledge-mcp-tools.md §5.2의 기계 판독 사본이자 RPL-506 제안 §1·§5. 파일 본문은 응답에 넣지 않고 content_sha256·content_bytes만 넣는다. 배열의 중복·경로 안전성·source_revision과 plan_hash의 계산 일치는 서버 코드(scripts/lib/knowledge-init-contract.mjs)가 따로 검사한다. 확장 지점: source.kind의 새 값은 이 enum과 SOURCE_KINDS를 함께 바꾸고 Owner 승인을 받은 뒤에만 추가한다. 'builtin' 등은 예약만 하고 구현하지 않는다.",
+  "tool_name": "knowledge_init",
+  "tool_schema_version": 1,
+  "input": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["repo"],
+    "properties": {
+      "repo": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9][a-z0-9-]*$" }
+    }
+  },
+  "output": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["schema_version", "tool_schema_version", "plan_version", "repo", "source", "source_revision", "plan_hash", "actions", "counts", "errors", "warnings", "coverage", "note"],
+    "properties": {
+      "schema_version": { "type": "number", "const": 1 },
+      "tool_schema_version": { "type": "number", "const": 1 },
+      "plan_version": { "type": "number", "const": 1 },
+      "repo": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9][a-z0-9-]*$" },
+      "source": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind"],
+        "properties": {
+          "kind": { "type": "string", "enum": ["git"] }
+        }
+      },
+      "source_revision": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+      "plan_hash": { "type": "string", "pattern": "^[0-9a-f]{12,64}$" },
+      "actions": { "type": "array", "maxItems": 500, "items": { "$ref": "#/$defs/action" } },
+      "counts": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["create", "exists", "manual"],
+        "properties": {
+          "create": { "type": "number" },
+          "exists": { "type": "number" },
+          "manual": { "type": "number" }
+        }
+      },
+      "errors": { "type": "array", "maxItems": 50, "items": { "type": "string", "maxLength": 100 } },
+      "warnings": { "type": "array", "maxItems": 50, "items": { "type": "string", "maxLength": 100 } },
+      "coverage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["state", "manifest_sha", "verified"],
+        "properties": {
+          "state": { "type": "string", "enum": ["ok", "manifest_missing", "drift", "structure_error", "unreachable"] },
+          "manifest_sha": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$" },
+          "verified": { "type": "boolean" }
+        }
+      },
+      "note": { "type": "string", "maxLength": 300 }
+    }
+  },
+  "$defs": {
+    "action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "path", "note"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["create", "exists", "manual"] },
+        "path": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "note": { "type": "string", "maxLength": 300 },
+        "content_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "content_bytes": { "type": "number" }
+      }
+    }
+  }
+}

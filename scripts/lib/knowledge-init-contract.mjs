@@ -1,0 +1,143 @@
+// RPL-506 A단계: knowledge_init 계획 응답·브랜치명·입력 검사의 순수 함수.
+// 파일 시스템·네트워크·child_process를 import 하지 않는다(테스트가 정적으로 확인한다). node:crypto는 결정적 해시 계산에만 쓴다.
+// 설계: docs/architecture/knowledge-mcp-tools.md §5.2. 제안: RPL-506 코멘트 12081 §1·§2·§5.
+// 이 모듈은 쓰지 않는다. 쓰기 순서는 knowledge-init-writer.mjs(주입된 client만 호출)가 맡는다.
+import crypto from "node:crypto";
+
+export const PLAN_VERSION = 1;
+export const TOOL_SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 1;
+// 확장 지점(source.kind). 지금은 "git"만 구현한다. 새 값은 계약 파일 enum과 함께 Owner 승인 후에만 추가한다.
+export const SOURCE_KINDS = Object.freeze(["git"]);
+export const ACTION_KINDS = Object.freeze(["create", "exists", "manual"]);
+export const COVERAGE_STATES = Object.freeze(["ok", "manifest_missing", "drift", "structure_error", "unreachable"]);
+export const BRANCH_PREFIX = "knowledge-init/";
+export const BRANCH_MAX_LENGTH = 40;
+export const INPUT_KEYS = Object.freeze(["repo"]);
+export const DRY_RUN_NOTE = "dry-run 계획이다. 쓰지 않았다. README는 생성만 하고 기존 README는 덮어쓰지 않는다.";
+
+const REPO_RE = /^[a-z0-9][a-z0-9-]*$/;
+const SHA40_RE = /^[0-9a-f]{40}$/;
+const HASH_RE = /^[0-9a-f]{12,64}$/;
+const BRANCH_RE = /^knowledge-init\/[a-z0-9-]+$/;
+const MAX_PATH = 300;
+
+const sha256Hex = text => crypto.createHash("sha256").update(text, "utf8").digest("hex");
+const byteLength = text => new TextEncoder().encode(text).length;
+
+/**
+ * 레포 안 상대 경로만 허용한다. 절대 경로·`..`·빈 세그먼트·역슬래시·NUL·드라이브 문자는 거부한다.
+ * "."(루트)과 끝의 "/"(폴더 표기)는 허용한다.
+ */
+export function isSafeRelPath(p) {
+  if (typeof p !== "string" || p.length === 0 || p.length > MAX_PATH) return false;
+  if (p === ".") return true;
+  if (p.startsWith("/") || p.includes("\\") || p.includes("\0") || /^[A-Za-z]:/.test(p)) return false;
+  const body = p.endsWith("/") ? p.slice(0, -1) : p;
+  return body.split("/").every(seg => seg.length > 0 && seg !== "." && seg !== "..");
+}
+
+/**
+ * 계획 본질 해시. kind·path·content_sha256을 path 오름차순 정규화 JSON으로 해시한다. note는 넣지 않는다(문구만 바꿔도 브랜치가 바뀌지 않게).
+ * 같은 path가 두 번 나오면 던진다(계획이 모호하다).
+ */
+export function computePlanHash(actions) {
+  if (!Array.isArray(actions)) throw new TypeError("computePlanHash: actions must be an array");
+  const rows = actions.map(a => {
+    if (!ACTION_KINDS.includes(a?.kind)) throw new TypeError("computePlanHash: invalid action kind");
+    if (!isSafeRelPath(a.path)) throw new TypeError("computePlanHash: unsafe path");
+    return { kind: a.kind, path: a.path, content_sha256: a.content_sha256 ?? null };
+  });
+  rows.sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
+  for (let i = 1; i < rows.length; i++) {
+    if (rows[i].path === rows[i - 1].path) throw new TypeError("computePlanHash: duplicate path");
+  }
+  return sha256Hex(JSON.stringify(rows));
+}
+
+// 판정 코드(planInitFromSnapshot 문구)를 고정 코드로 바꾼다. 원문 메시지·경로는 응답에 넣지 않는다.
+const mapError = msg => (typeof msg === "string" && msg.startsWith("not a directory") ? "root_not_directory" : "plan_error");
+const mapWarning = () => "plan_warning";
+
+/**
+ * planInitFromSnapshot 결과 → 응답 계약(knowledge-init-plan.schema.json)의 객체.
+ * - create 항목의 content는 제거하고 content_sha256·content_bytes만 남긴다.
+ * - exists·manual 항목에 content가 있으면 던진다(manual은 자동 작성하지 않는다는 규칙).
+ * - source_revision은 40자 소문자 SHA만 받는다. 한 응답 안에서 SHA를 섞지 않는다.
+ */
+export function planToResponse(plan, { repo, sourceKind, sourceRevision }) {
+  if (!REPO_RE.test(repo ?? "")) throw new TypeError("planToResponse: invalid repo id");
+  if (!SOURCE_KINDS.includes(sourceKind)) throw new TypeError("planToResponse: unsupported source kind");
+  if (!SHA40_RE.test(sourceRevision ?? "")) throw new TypeError("planToResponse: source_revision must be 40 lowercase hex");
+  if (!plan || !Array.isArray(plan.actions)) throw new TypeError("planToResponse: plan.actions missing");
+
+  const actions = plan.actions.map(a => {
+    if (!ACTION_KINDS.includes(a?.kind)) throw new TypeError("planToResponse: invalid action kind");
+    if (!isSafeRelPath(a.path)) throw new TypeError("planToResponse: unsafe path");
+    if (typeof a.note !== "string") throw new TypeError("planToResponse: note must be a string");
+    if (a.kind === "create") {
+      if (typeof a.content !== "string") throw new TypeError("planToResponse: create action needs content");
+      return { kind: a.kind, path: a.path, note: a.note, content_sha256: sha256Hex(a.content), content_bytes: byteLength(a.content) };
+    }
+    if (a.content !== undefined) throw new TypeError("planToResponse: only create may carry content");
+    return { kind: a.kind, path: a.path, note: a.note };
+  });
+
+  const planHash = computePlanHash(actions);
+  const errors = [...new Set((plan.errors ?? []).map(mapError))];
+  const warnings = (plan.warnings ?? []).map(mapWarning);
+  const count = kind => actions.filter(a => a.kind === kind).length;
+  const state = errors.length === 0 ? "ok" : "structure_error";
+
+  return {
+    schema_version: SCHEMA_VERSION,
+    tool_schema_version: TOOL_SCHEMA_VERSION,
+    plan_version: PLAN_VERSION,
+    repo,
+    source: { kind: sourceKind },
+    source_revision: sourceRevision,
+    plan_hash: planHash,
+    actions,
+    counts: { create: count("create"), exists: count("exists"), manual: count("manual") },
+    errors,
+    warnings,
+    coverage: { state, manifest_sha: sourceRevision, verified: state === "ok" },
+    note: DRY_RUN_NOTE,
+  };
+}
+
+/**
+ * 브랜치명: knowledge-init/<source_revision 앞 7자>-<plan_hash 앞 12자>. 35자(상한 40자).
+ * 같은 입력이면 같은 이름이다. 형식·길이를 벗어나면 던진다.
+ */
+export function initBranchName(sourceRevision, planHash) {
+  if (!SHA40_RE.test(sourceRevision ?? "")) throw new TypeError("initBranchName: source_revision must be 40 lowercase hex");
+  if (!HASH_RE.test(planHash ?? "")) throw new TypeError("initBranchName: plan_hash must be 12-64 lowercase hex");
+  const name = `${BRANCH_PREFIX}${sourceRevision.slice(0, 7)}-${planHash.slice(0, 12)}`;
+  if (name.length > BRANCH_MAX_LENGTH || !BRANCH_RE.test(name)) throw new TypeError("initBranchName: invalid branch name");
+  return name;
+}
+
+/**
+ * 입력 검사. 반환: 오류 코드 배열(빈 배열이면 통과). 입력 값은 오류 문구에 넣지 않는다.
+ * repo 하나만 받는다. base·ref·branch·path·root·offline 같은 추가 키는 모두 거부한다.
+ * allowedRepoIds 밖의 repo는 GitHub 호출 전에 거부한다.
+ */
+export function validateInitInput(input, { allowedRepoIds }) {
+  const errors = [];
+  if (!Array.isArray(allowedRepoIds)) return ["input.allowlist: invalid"];
+  if (input === null || typeof input !== "object" || Array.isArray(input)) return ["input: object_required"];
+  for (const key of Object.keys(input)) {
+    if (!INPUT_KEYS.includes(key)) errors.push("input.unknown_field");
+  }
+  if (!Object.prototype.hasOwnProperty.call(input, "repo")) {
+    errors.push("input.repo: required");
+  } else if (typeof input.repo !== "string") {
+    errors.push("input.repo: type");
+  } else if (input.repo.length === 0 || input.repo.length > 64 || !REPO_RE.test(input.repo)) {
+    errors.push("input.repo: pattern");
+  } else if (!allowedRepoIds.includes(input.repo)) {
+    errors.push("input.repo: not_allowed");
+  }
+  return [...new Set(errors)];
+}
