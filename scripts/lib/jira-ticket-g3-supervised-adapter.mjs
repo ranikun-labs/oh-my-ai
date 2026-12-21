@@ -108,7 +108,8 @@ export function createG3SupervisedAdapter({ jira, ledger, verifyGate, siteOrigin
   }
   return {
     runtime,
-    // RPL-568: G3 Site Origin은 connector가 cloud ID와 함께 검증한 신뢰 출처다(mcp_resource).
+    // RPL-568: 주입된 검증 capability 증거의 origin과 일치하는 값이다(capabilities가 있을 때만 cloud ID 대조).
+    // 출처는 mcp_resource로 표시한다.
     runtime_evidence: { jira_site_origin: siteOrigin, jira_site_origin_source: "mcp_resource" },
     capabilities,
     async search(request) {

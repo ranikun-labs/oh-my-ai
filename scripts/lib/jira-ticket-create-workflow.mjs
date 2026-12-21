@@ -529,7 +529,7 @@ function validSiteOrigin(origin) {
 // RPL-568: 결과 URL과 맞춰 볼 Site Origin은 신뢰 출처(MCP 리소스)에서 얻은 값만 쓴다.
 // 사람이 넣은 값(manual)이나 출처 누락은 결과 URL이 같은 origin이어도 확인 근거가 아니다.
 export const TRUSTED_SITE_ORIGIN_SOURCE = "mcp_resource";
-function trustedSiteOrigin(runtimeEvidence) {
+export function trustedSiteOrigin(runtimeEvidence) {
   return runtimeEvidence?.jira_site_origin_source === TRUSTED_SITE_ORIGIN_SOURCE ? runtimeEvidence.jira_site_origin : null;
 }
 
