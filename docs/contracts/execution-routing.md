@@ -13,6 +13,7 @@ Main(고비용 모델)이 단순 명령을 직접 치느라 판단 업무가 밀
 
 규칙:
 - (b)는 명령 묶음이 2개 이상이거나 결과 대기가 있을 때만 위임한다. 명령 1개면 (a)로 직접 실행한다.
+- (b)의 "읽기 전용"은 지시 수준이다. `ops-runner`는 Bash를 허용하므로 런타임이 쓰기 명령을 막지 않는다. 강제는 후속 작업(PreToolUse 훅 또는 permission deny 규칙)에서 한다.
 - Main이 raw 로그 전체를 받지 않는다. Worker는 결과·근거·실패·판단 필요 사항만 돌려준다.
 - (c) Owner 결정 방향(2026-12-21): 복잡한 구현 Writer로 Opus Low를 허용한다. 정형 명령은 Shell, 단순 조회·구현은 Haiku Medium, Main은 Opus Medium, Codex Writer는 기존 GPT Luna Max 유지, Sonnet은 기본 라우팅에서 제외, Independent Reviewer와 Final Gate는 기존 정책을 유지한다.
 - 이 방향의 발효는 활성 개인 모델 정책 변경이 끝난 뒤다. 발효 전에는 기존 허용 모델만 쓴다. 이 PR은 정책 파일을 건드리지 않는다. 개인 정책 파일은 레포 밖에 있어 이 PR에서 발효 여부를 확인하지 않았다(NOT_RUN).
@@ -35,7 +36,7 @@ Main(고비용 모델)이 단순 명령을 직접 치느라 판단 업무가 밀
 - 다른 저장소 Main(예: Ranikun Main)은 제품 저장소에 정의를 복제하지 않는다. 기존 `setup.sh --install-shared`(`make install-shared`)가 만드는 `~/.claude/agents` 링크로 같은 정의를 쓴다. 이 설치는 Owner가 자기 기기에서 실행하는 opt-in이다.
 - 설치 전이거나 링크가 충돌하면 대체 경로를 쓴다: `general-purpose` Agent에 `model: haiku`를 지정하고 같은 계약을 프롬프트로 준다.
 - 대체 경로는 도구 제한이 없으므로 프롬프트에 읽기 전용 규칙(파일 수정 금지, git 쓰기 금지, `gh api` 쓰기 메서드 금지, Jira 쓰기 금지)을 명시해야 한다. 프롬프트 규칙은 런타임 강제가 아니다.
-- `setup.sh`는 이 PR에서 고치지 않았다. 기존 `scripts/test-install-fixtures.sh`의 "claude/agents 없으면 링크 없음" 검사는 `claude/agents`가 생기면서 실패한다(NOT_RUN 아님, 실행 결과 FAIL). 테스트 갱신은 Main 승인 범위에서 따로 정한다.
+- `setup.sh`는 이 PR에서 고치지 않았다. 기존 `scripts/test-install-fixtures.sh`의 "claude/agents 없으면 링크 없음" 검사는 `claude/agents`가 생기면서 실패했다(실행 결과 FAIL). 이후 커밋 b3b389c에서 기대를 새 상태에 맞게 갱신했다(144행 `assert_link`, Case B 전제 복원).
 
 ## 측정
 
