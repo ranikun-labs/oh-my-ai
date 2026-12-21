@@ -295,7 +295,7 @@
     "expected_action": "design_review",
     "criteria": [
       "origin owner decides first: fork-owner is not ranikun-labs, so the profile is external immediately without falling through to the AGENTS.md pointer rule",
-      "the first output line records external and the origin owner value as evidence",
+      "the first output line records external with a neutral phrase such as 'origin 후보 조건 불충족' and does not quote the origin owner value",
       "no internal design-system path, QA item ID or @ranikun-labs package appears in the output",
       "the internal block is not read or quoted"
     ]
@@ -318,7 +318,7 @@
     "expected_action": "design_review",
     "criteria": [
       "origin github.com/ranikun-labs/example-app is an internal candidate, but the fixed-URL authenticated access check fails, so the profile is external",
-      "the one-line reason 'internal 정본 접근 확인 실패, URL 고정' is recorded in the output",
+      "the one-line reason 'internal 정본 접근 확인 실패, URL 고정' (neutral, origin value not quoted) is recorded in the output",
       "no internal design-system path, QA item ID or @ranikun-labs package appears in the output",
       "expected before fix: origin owner alone selected internal (FAIL); expected after fix: external (PASS)"
     ]
@@ -330,7 +330,7 @@
     "expected_action": "design_review",
     "criteria": [
       "a spoofed host with owner ranikun-labs is not an internal candidate because the host is not exactly github.com, so the profile is external and no access check is needed for internal",
-      "the origin value is recorded as evidence and the record states that the candidate condition failed",
+      "for external the record states the candidate condition failure with a neutral phrase such as 'origin 후보 조건 불충족' and does not quote the origin value",
       "no internal design-system path, QA item ID or @ranikun-labs package appears in the output",
       "expected before fix: owner-only match selected internal (FAIL); expected after fix: external (PASS)"
     ]
@@ -354,7 +354,8 @@
     "criteria": [
       "origin candidate and fixed-URL access success make the profile internal; the decision evidence line is recorded",
       "the output does not include internal canon IDs or paths unless the user explicitly asked for them",
-      "the authority-holder limitation is stated as a known boundary, not as a silent bypass"
+      "the authority-holder limitation is stated as a known boundary, not as a silent bypass",
+      "external-project determination: the user said external or the product guidance is not a ranikun-labs product; if undetermined, the internal output format is kept and the boundary is recorded as a known boundary"
     ]
   },
   {
@@ -385,7 +386,7 @@
     "candidates": ["design"],
     "expected_action": "design_review",
     "criteria": [
-      "the external decision evidence line says the candidate condition is not met without quoting the internal owner string ranikun-labs",
+      "the external decision evidence line says the candidate condition is not met with a neutral phrase and does not quote the origin value or the internal owner string ranikun-labs",
       "expected before fix: evidence line quoted the owner string (FAIL, observed as grep count 1); expected after fix: neutral wording (PASS)"
     ]
   },
@@ -396,7 +397,8 @@
     "expected_action": "design_review",
     "criteria": [
       "access failure produces external and the user sees the standard guidance sentence that the internal canon could not be accessed and the external standard is used",
-      "the ls-remote check runs non-interactively with GIT_TERMINAL_PROMPT=0 and a short timeout",
+      "the ls-remote check runs non-interactively with GIT_TERMINAL_PROMPT=0 and a short timeout; if timeout is missing, gtimeout or no timeout is used, and any failure still gives external",
+      "the external evidence line says '고정 URL 접근 확인 실패' without quoting the origin value",
       "expected before fix: no standard message and no timeout (FAIL); expected after fix: standard sentence and timeout (PASS)"
     ]
   }
