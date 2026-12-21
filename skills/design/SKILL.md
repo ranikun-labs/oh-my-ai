@@ -44,7 +44,7 @@ metadata:
   - `docs/rules/README.md`: 규칙 목록, 등급(필수·권장·자유·비규범), 검증 방법(자동·수동·혼합). 읽는 순서와 충돌 우선순위도 여기를 따른다.
   - `docs/06-qa-checklist.md`: 검수 항목 44개, 항목 ID 기준.
   - 주제별 규칙: `docs/rules/ux-writing.md`, `docs/rules/decoration.md`, `docs/rules/motion.md`, `docs/rules/date-display.md`, `docs/rules/responsive-layout.md`, `docs/rules/wide-layout.md`, `docs/rules/save-outcome-and-next-action.md`.
-- DS 정본 연결: 경로 지도는 `references/ds-canon-map.md`(Foundation·Theme·React UI·Content System·UX Writing·QA). 프로필은 `references/profiles.md`: 기본은 `internal`이고, 사용자가 자기 정본 위치를 주면 `external`(`references/external-interface.md`, 내부 검증용·외부 공개·활성화 보류)이다.
+- DS 정본 연결: 경로 지도는 `references/ds-canon-map.md`(Foundation·Theme·React UI·Content System·UX Writing·QA). 프로필은 `references/profiles.md`: Skill 호출(사내 작업)은 `internal`이 기본이고, 사용자가 자기 정본 위치를 주면 `external`(`references/external-interface.md`, 내부 검증용·외부 공개·활성화 보류)이다.
 - 정본을 읽을 수 없으면 검수 판정은 모두 `UNKNOWN`으로 두고 멈추며, 제작 모드에는 이 멈춤을 적용하지 않고 규칙 준수 주장만 `UNKNOWN`으로 두고 탐색·대안을 계속한다. 기억이나 추측으로 판정하지 않는다.
 - 우선순위 상세는 design-system의 `docs/rules/README.md` "읽는 순서와 우선순위"를 따른다. 이 Skill에 다시 쓰지 않는다.
 
@@ -91,7 +91,7 @@ metadata:
    - 수동 항목은 관찰 근거(스크린샷 위치, DOM 확인, 문구 원문)를 남기고 판정한다.
    - 근거가 없으면 `UNKNOWN` 또는 `NOT_RUN`이다. 위반이나 통과로 추정하지 않는다.
    - 컴포넌트 재사용: 화면이 같은 역할의 로컬 사본 대신 react-ui 기존 export를 쓰는지 본다. 판정은 `references/ds-canon-map.md` 경로와 QA 항목 ID로 연결하고 규칙 문장은 복사하지 않는다.
-   - Theme 사용: 색·반경·밀도가 Theme 변수를 거치는지, 리터럴 값이 새로 생겼는지 본다. 제품 지침과 DS가 다르면 `CONFLICTED`로 올린다.
+   - Theme 사용: 색·반경·밀도가 Theme 변수를 거치는지, 리터럴 값이 새로 생겼는지 본다. 제품 지침과 DS가 다르면 판정과 별도로 `CONFLICTED` 드리프트 항목으로 보고한다(판정 값이 아님).
 4. 출력: `references/verdict-format.md` 형식을 쓴다. 근거는 `references/evidence.md` 틀로 남긴다.
 
 ### 과잉 지적 금지
