@@ -135,7 +135,7 @@ const listOff = await postOff({ jsonrpc: "2.0", id: 4, method: "tools/list", par
 const callOff = await postOff({ jsonrpc: "2.0", id: 5, method: "tools/call",
   params: { name: "knowledge_resolve", arguments: { topic: "retriever" } } });
 const offOk = listOff.statusCode === 200 && !listOff.body.includes('"knowledge_resolve"')
-  && (callOff.statusCode !== 200 || callOff.body.includes('"isError":true'));
+  && callOff.body.includes('"isError":true') && callOff.body.includes("알 수 없는 도구: knowledge_resolve");
 if (!ok || !offOk) {
   console.error("smoke failed: " + [list.statusCode, check.statusCode, policy.statusCode].join(" ")
     + " off: " + [listOff.statusCode, listOff.body.includes('"knowledge_resolve"'), callOff.statusCode].join(" "));

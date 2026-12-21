@@ -145,7 +145,8 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
   - 의도한 빈 목록이면 로컬에서 `ALLOW_EMPTY_KNOWLEDGE_ALLOWLIST=1`을 주고 deploy를 실행한다. workflow에는 이 변수를 연결하지 않는다.
 - 형식 검사: 허용 목록은 `owner/repo` 쉼표 목록만 받고, Beta 값은 영숫자만 받는다. 어긋나면 AWS를 바꾸기 전에 중단하고 값을 출력하지 않는다.
 - 주의: 이 설정을 넣기 전에 허용 목록이 없는 함수를 재배포하면 중단한다. 먼저 `OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST` 변수를 설정한다.
-- 주의(RPL-357): `knowledge_resolve`는 `OHMYAI_KNOWLEDGE_TOOL=on`이 없으면 등록되지 않는다. 배포 스모크 점검(`lambda-pilot.sh`·`scripts/deploy/build-package.sh`가 tools/list에 `knowledge_resolve`가 있는지 본다)은 그 값이 없으면 실패한다. 이 점검과 운영 값 설정은 Owner Gate다. 이 변경은 점검 스크립트와 workflow를 바꾸지 않는다.
+- 패키지 점검(RPL-357, `lambda-pilot.sh`의 `smoke_check_package`와 `scripts/deploy/build-package.sh --smoke`): 점검 프로세스 안에서만 `OHMYAI_KNOWLEDGE_TOOL=on`을 주고 ON 상태에서 `knowledge_resolve`가 목록에 있는지 확인한다. 같은 점검에서 플래그 없는 OFF 상태도 확인한다. OFF에서는 목록에 `knowledge_resolve`가 없고, 직접 호출은 `알 수 없는 도구: knowledge_resolve`로 거부돼야 한다.
+- 운영 함수 환경 갱신 파일(`write_env_file`)에는 `OHMYAI_KNOWLEDGE_TOOL`을 넣지 않는다(정적 시험으로 고정). 운영 베타 함수는 OFF가 정상 상태다. 운영 함수에서 이 플래그를 켜는 것은 별도 Owner 결정이며 이 변경의 범위가 아니다.
 
 ## RevokeRetry 예약 실행 (RPL-448 M-20, 계약 §17.2.c.1)
 

@@ -84,6 +84,40 @@ describe("배포 패키지 목록 (lambda-pilot.sh)", () => {
   });
 });
 
+// RPL-357: 노출 게이트 플래그는 점검 프로세스 안에만 있다. 운영 함수 환경 갱신 파일에는 절대 넣지 않는다.
+describe("Knowledge 노출 플래그 경계 (정적 검사, AWS 없음)", () => {
+  const buildScript = fs.readFileSync(path.join(repoRoot, "scripts", "deploy", "build-package.sh"), "utf8");
+  const smokeStart = script.indexOf("smoke_check_package() {");
+  const smokeEnd = script.indexOf("\n}\n", smokeStart);
+  const smokeBody = script.slice(smokeStart, smokeEnd);
+  const envStart = script.indexOf("write_env_file() {");
+  const envBody = script.slice(envStart, script.indexOf("\n}\n", envStart));
+
+  test("운영 함수 환경 갱신 파일(write_env_file)에는 OHMYAI_KNOWLEDGE_TOOL이 없다", () => {
+    assert.ok(envStart > 0, "write_env_file 을 찾지 못했다");
+    assert.equal(envBody.includes("OHMYAI_KNOWLEDGE_TOOL"), false);
+  });
+
+  test("OHMYAI_KNOWLEDGE_TOOL=on은 lambda-pilot.sh 패키지 점검 안에서만 설정된다", () => {
+    assert.ok(smokeStart > 0, "smoke_check_package 를 찾지 못했다");
+    assert.equal(smokeBody.includes('OHMYAI_KNOWLEDGE_TOOL: "on"'), true, "ON 점검이 플래그를 주지 않는다");
+    // 스크립트 전체에서 이 플래그를 켜는 곳은 점검 한 곳뿐이다.
+    assert.equal(script.split('OHMYAI_KNOWLEDGE_TOOL: "on"').length - 1, 1);
+    assert.equal(script.includes("OHMYAI_KNOWLEDGE_TOOL=on"), false, "셸 변수로 플래그를 켜는 경로가 있다");
+  });
+
+  test("lambda-pilot.sh와 build-package.sh 모두 OFF 점검이 '알 수 없는 도구' 거부 사유를 확인한다", () => {
+    for (const text of [smokeBody, buildScript]) {
+      assert.ok(text.includes("callOff.body.includes(\"알 수 없는 도구: knowledge_resolve\")"), "OFF 거부 사유 단언이 없다");
+      assert.ok(text.includes("!listOff.body.includes('\"knowledge_resolve\"')"), "OFF 목록 미노출 단언이 없다");
+    }
+  });
+
+  test("build-package.sh 패키지 점검도 플래그 ON 점검을 가진다(모듈 포함 확인)", () => {
+    assert.equal(buildScript.includes('OHMYAI_KNOWLEDGE_TOOL: "on"'), true);
+  });
+});
+
 describe("GitHub 읽기 토큰 전달 (정적 검사, 값은 다루지 않는다)", () => {
   const lines = script.split("\n");
   const tokenLines = lines.map((l, i) => [l, i]).filter(([l]) => /OHMYAI_GITHUB_TOKEN|GITHUB_TOKEN_VALUE/.test(l));
