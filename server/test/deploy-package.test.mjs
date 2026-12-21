@@ -165,7 +165,8 @@ describe("임시 스테이지에서 실제 등록 확인 (AWS 없음)", () => {
     fs.symlinkSync(nm, path.join(stage, "server", "node_modules"), "dir");
 
     const app = await import(pathToFileURL(path.join(stage, "server", "src", "app.mjs")).href);
-    const tools = app.buildTools({ env: {} }).map(t => t.name);
+    // knowledge_resolve는 노출 게이트(OHMYAI_KNOWLEDGE_TOOL=on) 뒤에 있으므로 검사 환경에서 켠다.
+    const tools = app.buildTools({ env: { OHMYAI_KNOWLEDGE_TOOL: "on" } }).map(t => t.name);
     for (const name of ["model_policy", "tech_hive_check_draft", "knowledge_resolve"]) {
       assert.ok(tools.includes(name), `스테이지에서 도구가 빠졌다: ${name} (목록: ${tools.join(", ")})`);
     }

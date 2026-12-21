@@ -484,13 +484,13 @@ describe("/revoke (RFC 7009): 토큰 폐기와 grant 폐기", () => {
 describe("결합 테스트 (실제 기능을 켜기 전 통과 조건)", () => {
   beforeEach(() => clearGithubSnapshotCache());
 
-  // 인증 게이트 시험 기대값은 Owner가 승인한 베타 허용 목록(knowledge_resolve + 하네스 도구 3개)에 맞춘다 (RPL-277).
+  // 인증 게이트 시험 기대값은 Owner가 승인한 베타 허용 목록(하네스 도구 3개)에 맞춘다 (RPL-277, knowledge_resolve는 RPL-357에서 뺌).
   // 인증 판정 로직은 바꾸지 않는다. 이 시험은 허용 목록 반영과 인증 거부가 그대로인지만 본다.
-  test("Beta ON + OAuth ON: tools/list와 tools/call은 허용 목록(knowledge_resolve + 하네스 3개)만 보이고, model_policy·tech_hive_check_draft는 list와 call 모두에서 거부된다", async () => {
+  test("Beta ON + OAuth ON: tools/list와 tools/call은 허용 목록(하네스 3개)만 보이고, model_policy·tech_hive_check_draft는 list와 call 모두에서 거부된다", async () => {
     const verifyAccess = async () => ({ ok: true, accountId: ACCOUNT, clientId: CLIENT_ID, grantId: "g", scope: "mcp:read" });
     const handler = createLambdaHandler({ ...liveEnv(), OH_MY_AI_BETA_MODE: "1" }, { verifyAccess });
     const list = JSON.parse((await handler(mcpEvent({ auth: "Bearer good", body: LIST_BODY }))).body);
-    assert.deepEqual(list.result.tools.map((t) => t.name).sort(), ["harness_check", "harness_procedure", "harness_route", "knowledge_resolve"]);
+    assert.deepEqual(list.result.tools.map((t) => t.name).sort(), ["harness_check", "harness_procedure", "harness_route"]);
     for (const hidden of ["model_policy", "tech_hive_check_draft"]) {
       const call = JSON.parse((await handler(mcpEvent({
         auth: "Bearer good",

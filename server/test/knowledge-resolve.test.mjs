@@ -247,8 +247,8 @@ describe("MCP 등록 (tools/list·tools/call)", () => {
   const knowledgeRepos = REPOS;
   const repoFixtures = { "acme/docs-a": fixtureA(), "acme/docs-b": fixtureB() };
 
-  test("buildTools에 읽기 전용 knowledge_resolve가 있고 knowledge_init은 없다", () => {
-    const tools = buildTools({ knowledgeRepos, env: {} });
+  test("노출 게이트(OHMYAI_KNOWLEDGE_TOOL=on)를 켜면 buildTools에 읽기 전용 knowledge_resolve가 있고 knowledge_init은 없다", () => {
+    const tools = buildTools({ knowledgeRepos, env: { OHMYAI_KNOWLEDGE_TOOL: "on" } });
     const t = tools.find(x => x.name === "knowledge_resolve");
     assert.ok(t, "knowledge_resolve 가 없다");
     assert.equal(t.annotations.readOnlyHint, true);
@@ -257,14 +257,14 @@ describe("MCP 등록 (tools/list·tools/call)", () => {
   });
 
   test("계약·허용 목록을 못 읽으면 knowledge_resolve만 빠지고 기존 도구는 남는다(배포 패키지 누락 대비)", () => {
-    const tools = buildTools({ knowledgeRepos: "not-a-list", env: {} });
+    const tools = buildTools({ knowledgeRepos: "not-a-list", env: { OHMYAI_KNOWLEDGE_TOOL: "on" } });
     assert.equal(tools.some(t => t.name === "knowledge_resolve"), false);
     assert.ok(tools.some(t => t.name === "model_policy"), "model_policy 가 빠졌다");
     assert.ok(tools.some(t => t.name === "tech_hive_check_draft"), "tech_hive_check_draft 가 빠졌다");
   });
 
   test("tools/list에 나오고, tools/call이 구조화 결과와 한 줄 요약을 준다", async () => {
-    const server = createMcpServer({ knowledgeRepos, knowledgeFetch: fakeGithub(repoFixtures).fetchImpl, env: ALLOW_ENV });
+    const server = createMcpServer({ knowledgeRepos, knowledgeFetch: fakeGithub(repoFixtures).fetchImpl, env: { ...ALLOW_ENV, OHMYAI_KNOWLEDGE_TOOL: "on" } });
     const [clientT, serverT] = InMemoryTransport.createLinkedPair();
     await server.connect(serverT);
     const client = new Client({ name: "knowledge-test", version: "0.0.0" });

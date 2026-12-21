@@ -207,8 +207,8 @@ describe("자연어 4문장 → 절차 연결 fixture", () => {
 });
 
 describe("베타 허용 목록 (tools/list와 tools/call이 같은 범위)", () => {
-  test("베타 허용 목록은 knowledge_resolve와 하네스 도구 3개뿐이다", () => {
-    assert.deepEqual([...BETA_TOOL_NAMES].sort(), ["harness_check", "harness_procedure", "harness_route", "knowledge_resolve"]);
+  test("베타 허용 목록은 하네스 도구 3개뿐이다 (knowledge_resolve는 공개 베타에서 뺀다, RPL-357)", () => {
+    assert.deepEqual([...BETA_TOOL_NAMES].sort(), ["harness_check", "harness_procedure", "harness_route"]);
   });
 
   test("베타에서 tools/list는 허용 도구만 보이고, 숨긴 도구 이름 직접 호출은 거부된다", async () => {
@@ -219,7 +219,7 @@ describe("베타 허용 목록 (tools/list와 tools/call이 같은 범위)", () 
     await client.connect(clientT);
     try {
       const { tools } = await client.listTools();
-      assert.deepEqual(tools.map(t => t.name).sort(), ["harness_check", "harness_procedure", "harness_route", "knowledge_resolve"]);
+      assert.deepEqual(tools.map(t => t.name).sort(), ["harness_check", "harness_procedure", "harness_route"]);
       for (const hiddenName of ["model_policy", "tech_hive_check_draft"]) {
         const res = await client.callTool({ name: hiddenName, arguments: {} });
         assert.equal(res.isError, true, `${hiddenName} 호출이 거부되지 않았다`);
@@ -234,7 +234,7 @@ describe("베타 허용 목록 (tools/list와 tools/call이 같은 범위)", () 
 
   test("베타 모드를 끄는 값이 아니면 허용 목록 밖 도구는 등록되지 않는다", () => {
     const names = buildTools({ env: { OH_MY_AI_BETA_MODE: "1" } }).map(t => t.name).sort();
-    assert.deepEqual(names, ["harness_check", "harness_procedure", "harness_route", "knowledge_resolve"]);
+    assert.deepEqual(names, ["harness_check", "harness_procedure", "harness_route"]);
   });
 });
 
