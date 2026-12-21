@@ -1,6 +1,7 @@
 # 지식 도구의 MCP 노출: knowledge_resolve·knowledge_init 설계 초안
 
 - 상태: **Draft — 설계 초안.** 구현 승인, 배포 승인, 비밀값 등록 승인, 쓰기 도구 허용 승인이 아니다.
+- 예외(절 단위): §12 "원천 계약 v2"는 2026-12-21 Owner 승인(RPL-573)된 **계약**이다. 구현 위임이 아니다. 문서의 나머지 절은 Draft 그대로다.
 - 작성: 2026-12-08, RPL-357 Writer 세션. 개정: 같은 날, 독립 검수(PR #347, CHANGES_REQUIRED) 지적 반영.
 - 근거 수준: 레포 코드 읽기, `knowledge resolve` 실행(온라인·오프라인), ADR-0009·ADR-0003 제목·해당 절 읽기. 실제 GitHub API 호출과 람다 실행은 하지 않았다.
 - 범위: 기술 구조만 다룬다. 가격·사업 판단은 공개 레포에 쓰지 않는다.
@@ -186,3 +187,106 @@ ADR-0009 §3.1 입력 계약은 `offline: bool`(기본 false, 로컬 `origin/*` 
 - 서버 도구 등록 방식: `server/src/app.mjs` `buildTools`(19행), 요청 앞단 검사 `server/src/request-guard.mjs`(Host·Origin·경로·메서드·크기·토큰·한도 순서).
 - 서버 경계 검사: `server/` 밖 코드가 `server/`를 import하면 실패한다(`server/README.md` 테스트 절). 서버가 `scripts/lib`를 import하는 방향은 허용된다(기존 model-policy 도구가 그렇게 한다).
 - 저장 경계: 저장소 본문 조작은 로컬이 맡고 서버에는 판정용 요약만 보낸다(`remote-harness-server.md` §10.3). 이 설계의 `knowledge_resolve`는 공개 docs 레포 본문을 읽으므로 이 원칙과 충돌하지 않는다. 비공개 docs 레포를 추가하면 다시 검토한다.
+
+## 12. 원천 계약 v2 (Owner 승인 2026-12-21, RPL-573)
+
+- 상태: **Owner 승인 — 계약만.** 아래 규칙은 구현 PR이 따를 기준이다. 이 절 승인은 구현 위임이 아니다. 구현은 별도 위임 뒤 진행한다.
+- 기준 코드: `origin/dev` `88ad491e`. 파일:행은 이 SHA 기준이다.
+- 용어: "v1"은 `tool_schema_version` 1(현재), "v2"는 이 절이 정한 다음 버전이다.
+
+### 12.1 승인된 결정 4건
+
+| # | 결정 | 승인 내용 |
+|---|---|---|
+| D-1 | 스키마 v2 | `effective_from` 추가와 `tool_schema_version` 2 승인 |
+| D-2 | 원천 상태값 | `coverage.state` 5개 고정 승인(12.4) |
+| D-3 | 정렬 | 관련도 정렬은 선택 옵션이며 기본 정렬은 그대로 둔다(12.5) |
+| D-4 | 본문 검색 | 현재 구현안 채택 안 함. 재설계(12.6) |
+
+- 결정 기록: 결정 기록 위치 미정(이 저장소에는 결정 로그 파일이 없다). 기록 위치가 정해지면 한 줄씩 추가한다.
+
+### 12.2 스키마 v2 호환 규칙
+
+1. 버전: `tool_schema_version`은 1에서 2로 올린다. 현재 값은 1이다(`server/src/tools/knowledge-resolve.mjs:16`, `contracts/knowledge-resolve.schema.json:7`).
+2. v2 변경은 **추가만** 허용한다. 기존 필드의 이름·타입·의미는 그대로 둔다. 필드 제거, 이름 변경, 타입 변경, 의미 변경은 v3에서만 한다.
+3. 왜 버전을 올리나: v1 스키마의 item은 `additionalProperties: false`다(`contracts/knowledge-resolve.schema.json:68`). 서버는 출력을 이 계약으로 검사하므로(`server/src/tools/knowledge-resolve.mjs:79–81`) v1 상태에서는 item에 필드를 하나도 더할 수 없다.
+4. 소비자 규칙: 소비자는 자기가 선언한 버전의 계약만 받아들인다. 선언과 다른 `tool_schema_version`은 거부한다. 구버전을 조용히 해석하지 않는다.
+5. 서버 규칙: 서버는 v1 필드를 제거하지 않는다. v2 전환은 한 번에 한다. 요청 인자나 설정으로 v1·v2를 골라 주는 기능은 이 계약에 없다.
+6. v1 소비자는 전환 전에 v2를 받아들이도록 먼저 올려야 한다. v1 소비자 목록과 수는 확인 못 했다(UNKNOWN). 공존 기간은 12.8 Q3에서 정한다.
+7. 입력 필드 추가(`rank`, 12.5)도 추가 변경이므로 v2에 포함한다. 입력 스키마도 `additionalProperties: false`다(`contracts/knowledge-resolve.schema.json:10`).
+8. CLI JSON: 로컬 CLI는 `schema_version` 1을 출력하고 `tool_schema_version`은 출력하지 않는다(`scripts/lib/knowledge-resolve.mjs:278`). v2 전환은 **MCP 도구 출력에만** 적용한다. CLI JSON과 골든 출력은 이 전환으로 바뀌지 않는다. CLI에 `effective_from`을 넣을지는 12.8 Q2다.
+
+### 12.3 effective_from (발효일)
+
+1. 출처: 문서 frontmatter의 `effective_from` 키 하나만 읽는다.
+2. 읽지 않는 곳: 본문, 상태 셀("Accepted — effective 2026-08-26" 같은 문구), git 커밋 날짜, 파일명. 상태 셀의 날짜는 지금도 `status_raw` 원문으로만 남는다(`scripts/lib/knowledge-core.mjs:266`, `:295`).
+3. 형식: ISO 날짜 `YYYY-MM-DD`. 잘못된 형식 처리는 12.8 Q4다.
+4. 키가 없는 문서: 값은 `null`이다. 기존 문서는 모두 `null`로 시작한다. 판정은 지금처럼 status 기반(`eligibility`)으로 한다.
+5. 미래 날짜: v2에서 날짜만으로 유효성을 바꾸지 않는다. `effective_from`은 값을 보여 줄 뿐 `eligibility`를 바꾸지 않는다. 이 규칙은 Owner 승인 범위에 명시적으로 넣는다. 다르게 하려면 12.8 Q5에서 따로 결정한다.
+6. 현재 코드에는 날짜 기반 판정이 없다(`scripts/lib/knowledge-core.mjs`에 `effective_from` 처리 없음). 따라서 v2 전환이 기존 결과의 `eligibility`를 바꾸면 안 된다.
+
+### 12.4 coverage.state (원천 상태 5종)
+
+`coverage[레포].state`는 아래 5개 값 중 하나만 쓴다. 다른 값은 계약이 거부한다. 값을 추가하려면 스키마 버전을 올려야 한다.
+
+| state | 뜻 | 현재 발생 위치 | 그 레포의 항목 | 경고 코드 | 소비자 행동 |
+|---|---|---|---|---|---|
+| `ok` | 고정 SHA에서 목록·구조·drift 검사를 통과했다 | 서버 `scripts/lib/knowledge-core.mjs:713`(판정 반환), 서버 `server/src/tools/knowledge-resolve.mjs:117`, CLI `scripts/lib/knowledge-resolve.mjs:138` | 결과에 포함 | `manifest_warning`, `doc_missing` 등 | 결과를 쓴다. `verified=true`는 이번 요청의 고정 SHA 기준이다 |
+| `manifest_missing` | 목록 파일이 없다 | `knowledge-core.mjs:689` | 없음(결과·제외 모두) | `manifest_missing` | "문서 없음"으로 결론 내리지 않는다. 목록 생성 안내를 한다 |
+| `drift` | 커밋된 목록이 원본과 다르다 | `knowledge-core.mjs:698` | 없음 | `drift` | 결론 내리지 않는다. 목록 재생성 안내를 한다 |
+| `structure_error` | 목록 구조 오류, 트리 잘림, `.gitignore` 해석 불가, 상한 초과 등 | `knowledge-core.mjs:695`; 서버 `scripts/lib/knowledge-github.mjs:40–60`(`tree_truncated`, `gitignore_unsupported`, `nested_gitignore`, `too_large`, `internal_error`, `unsupported_remote`) | 없음 | 원인 코드 | 결론 내리지 않는다. 원천 구조를 고친다 |
+| `unreachable` | 읽지 못했다(권한, 401·403·404, 429, 5xx, 연결·시간 초과, 허용 목록 밖, 공개 아님) | `knowledge-github.mjs:40–60`(`github_*`, `network_error`, `timeout`, `repo_not_allowed`, `repo_not_public`); CLI `knowledge-resolve.mjs:145`, `:148`, `:150`, `:170`, `:182` | 없음 | 원인 코드, 재시도 가능 시각(있으면) | "문서 없음"이 아니다. 권한·네트워크를 확인하고 나중에 다시 조회한다 |
+
+공통 규칙:
+- 비-`ok` 레포의 항목은 `results`와 `excluded` 어디에도 넣지 않는다.
+- 경고 코드는 원인 코드다. 소비자 판단은 `coverage.state`로 한다.
+- 레포 상태가 `ok`가 아니면 `verified`는 `false`다.
+
+### 12.5 정렬
+
+1. 기본 정렬은 바꾸지 않는다. 문서 목록은 지금처럼 `id`, 그다음 `path` 사전순이다(`scripts/lib/knowledge-core.mjs:502`). 기본 출력은 v1과 바이트 단위로 같다.
+2. 관련도 정렬은 선택 옵션이다. 입력 `rank`(`"default"` | `"relevance"`, 생략 시 `"default"`)와 CLI `--rank relevance`로 켠다.
+3. `rank`를 생략하거나 `default`이면 출력이 바뀌지 않는다. 관련도 정렬 결과는 별도 골든으로 고정한다.
+4. 관련도 점수를 어떤 신호로 계산할지는 12.6 재설계 결과를 본 뒤 정한다. 이 절은 점수 방식을 정하지 않는다.
+
+### 12.6 본문 검색
+
+1. 현재 구현안은 채택하지 않는다(Owner 결정 D-4).
+2. 평가 결과(RPL-574 코멘트 12017, 기존 23문항과 기준점 유지): PASS 16→4, 응답 크기 +104%, 12문항 회귀. 이 수치는 RPL-574 평가 기록을 인용한 것이다. 이 PR에서 다시 측정하지 않았다.
+3. 재설계 제약: Vector DB, 임베딩(embedding), 별도 검색 인프라를 도입하지 않는다. 현재 단계에서 Owner가 승인하지 않은 항목이다.
+4. 재설계 비교 대상(후보이며 결정 아님): 제목·메타데이터 우선 검색, 관련 문단 단위 검색, 후보 문서 재평가, 응답 크기와 토큰 비용 상한.
+5. 재설계 결과가 나오기 전에는 본문 검색을 계약에 넣지 않는다. 기준은 기존 23문항과 기준점이다.
+
+### 12.7 불변식 (후속 구현 테스트가 강제)
+
+1. INV-01: 접근 실패는 "결과 없음"이 아니다. 근거: `server/test/beta-knowledge-source-contract.test.mjs:7`.
+2. INV-13: `coverage.state`는 5종 enum이고, 그 밖의 값은 스키마가 거부한다. 현재 이 테스트는 `KNOWN_GAP`으로 skip된다(`server/test/beta-knowledge-source-contract.test.mjs:11`, `:45`). 구현 PR은 이 skip을 활성화해야 한다. skip은 PASS로 세지 않는다.
+3. 비-`ok` 레포의 항목은 `results`와 `excluded`에 없다.
+4. v2 출력의 v1 필드는 이름·타입·의미가 같다. 스냅샷으로 비교한다.
+5. `rank` 생략 시 출력은 v1 기본 출력과 같다.
+6. `effective_from`이 없으면 `null`이다. git 날짜나 파일명에서 온 값은 없다.
+7. 미래 `effective_from`은 `eligibility`를 바꾸지 않는다.
+8. CLI JSON 골든 출력은 이 전환으로 바뀌지 않는다.
+9. 서버는 출력 스키마 검사를 통과한 응답만 보낸다(`server/src/tools/knowledge-resolve.mjs:79–81`).
+10. 본문 검색 재설계에서 벡터 DB, 임베딩, 새 검색 인프라 의존은 0건이다.
+
+### 12.8 열린 질문과 확인된 차이 (결정하지 않음)
+
+- 확인된 차이 A (CLI 전용 상태 3종, 5종 밖): `remote_mismatch`(`scripts/lib/knowledge-resolve.mjs:156`, `:160`), `stale_clone`(`:173`), `offline`(`:176`). 서버는 이 값을 내지 않는다. 추천: MCP 계약에는 넣지 않는다. CLI 이름은 유지한다. 5종 매핑은 Q1로 Owner가 정한다.
+- 확인된 차이 B (coverage 객체 모양): 서버는 `{state, reason, manifest_sha, verified}`를 낸다(`server/src/tools/knowledge-resolve.mjs:100`, `:112`, `:117`). CLI는 `{state, manifest_sha, fetched}`를 낸다(`scripts/lib/knowledge-resolve.mjs:138`). 스키마의 `coverage`는 자유 객체다(`contracts/knowledge-resolve.schema.json:39`). 그래서 enum이 강제되지 않는다. v2에서 coverage 필드 목록을 고정해야 한다(Q7).
+- 확인된 차이 C (실패 처리 방식): CLI의 `.gitignore` 판정은 실패하면 경고 후 필터를 건너뛴다(fail-open). 서버는 그 레포를 `structure_error`로 제외한다(fail-closed). 설계 §3에 기록된 차이이며, CLI 동작은 유지한다.
+
+- Q1. 5종 밖 CLI 상태(`remote_mismatch`, `stale_clone`, `offline`)를 MCP에서 어떻게 할지. 추천: MCP는 5종만 노출하고 CLI 이름은 유지. 대안: `stale_clone`·`offline`을 `ok`+`verified=false`로 매핑.
+- Q2. CLI JSON에 `effective_from`·`rank`를 넣을지, CLI `schema_version`을 2로 올릴지. 추천: 이번 전환에서는 넣지 않는다(골든 불변).
+- Q3. v1 소비자 수와 공존 기간. 추천: 소비자 확인 후 한 번에 전환(설계 대안 B). 공존 기간 UNKNOWN.
+- Q4. `effective_from` 형식 오류(ISO가 아니거나 없는 날짜). 추천: 그 레포를 `structure_error`로 제외한다(fail-closed). 대안: 해당 문서만 `null`로 두고 경고.
+- Q5. 미래 `effective_from`의 표시 방식. 12.3-5는 "표시만, 유효성 불변"이다. status가 `accepted`인데 미래 날짜일 때 소비자에게 어떻게 보여 줄지는 정하지 않았다.
+- Q6. `doc_missing`을 `excluded`(`source_removed`)로 옮길지. 추천: v2 전환과 같은 시점에 묶는다. 현재는 경고만 낸다.
+- Q7. coverage 객체 필드 목록(`manifest_sha`, `verified`, `reason`, `fetched`)을 v2에서 고정할 범위.
+- Q8. 응답 `query`에 `rank`를 되돌려 보여 줄지.
+
+### 12.9 구현 PR이 지킬 점 (요약)
+
+- 스키마 v2를 먼저 머지한다. 코드는 그 다음이다.
+- 골든 두 종(기본 MCP 출력, CLI JSON)은 전환 전후 같아야 한다.
+- 5종 밖 값이 생기면 스키마 버전을 올린다. 조용히 추가하지 않는다.
