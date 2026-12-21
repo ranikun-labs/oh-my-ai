@@ -26,6 +26,10 @@ export function applyRootOverride(args, override) {
   return { args: next, targetsRoot: true };
 }
 
+// 결과를 낼 수 있었던 상태. ok는 최신 결과, offline·stale_clone은 로컬 기준 결과다(일시적 연결 문제, 결과는 있음).
+// 코어는 그 밖의 상태(unreachable·remote_mismatch·drift·structure_error·manifest_missing 등)의 레포를 결과에서 뺀다.
+const RESULT_STATES = new Set(['ok', 'offline', 'stale_clone']);
+
 // 접근 불가로 셀 coverage.state. 코어(scripts/lib/knowledge-resolve.mjs)가 실제로 unreachable을 쓰는 경우만 해당한다.
 // offline·stale_clone(일시적 연결 문제)·drift·remote_mismatch 등은 접근 불가가 아니다.
 const ACCESS_UNREACHABLE_STATE = 'unreachable';
@@ -47,6 +51,15 @@ export function allReposUnreachable(stdout) {
   const states = parseCoverageStates(stdout);
   if (states === null) return null;
   return states.every(s => s === ACCESS_UNREACHABLE_STATE);
+}
+
+// 결과를 낸 레포가 하나도 없는지 판정한다(실패 기준). coverage의 모든 레포가 RESULT_STATES 밖이면 true.
+// 접근 불가뿐 아니라 remote_mismatch·drift 등으로 전부 제외된 실행도 결과 0건이므로 같이 실패로 본다.
+// JSON이 아니거나 coverage가 없으면 null(판정 불가).
+export function noRepoProducedResults(stdout) {
+  const states = parseCoverageStates(stdout);
+  if (states === null) return null;
+  return states.every(s => !RESULT_STATES.has(s));
 }
 
 // 접근 불가는 아니지만 결과를 그대로 믿기 어려운 레포 상태(offline, stale_clone, drift, remote_mismatch 등)를 중복 없이 돌려준다.
