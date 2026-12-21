@@ -39,6 +39,12 @@ metadata:
 
 출력 첫 줄에 `프로필: <internal|external> · 근거: <값>`을 적는다. 모델 판단으로 정하지 않고 아래 순서로 정한다.
 
+정본 관계(이 한 곳만 적용 순서를 정한다):
+- 프로필 값(첫 줄의 `internal`|`external`): 아래 1~5번이 정한다.
+- 산출물 종류(외부 산출물인지): 아래 6번이 정한다. 판별 기준은 6번에만 쓴다.
+- 출력 형식(첫 줄·근거 문구·내부 ID·경로 노출 여부): 산출물 종류를 따른다. 외부 산출물이면 프로필이 `internal`이어도 external 형식으로 쓴다.
+- 정본을 읽는 블록(§1-A 또는 §1-B)은 프로필 값으로 고른다. 두 블록의 문장이 이 관계와 다르면 이 관계와 6번이 우선한다.
+
 1. 사용자가 `profile=external`을 명시하면 항상 `external`이다. 다른 모든 조건보다 우선한다(안전 쪽 우선).
 2. internal 후보 판단(후보 여부만 본다, 최종 결정 아님):
    - 대상이 git이고 `origin`이 있으면 origin URL(https 또는 `git@` 형식 모두)의 host가 정확히 `github.com`이고 owner가 정확히 `ranikun-labs`일 때만 후보다. `gitlab.com/ranikun-labs`, `evil.example/ranikun-labs`, `ranikun-labs-fork`는 후보가 아니다. 반대로 `git@github.com:ranikun-labs/<repo>.git`(ssh 형식)은 host가 `github.com`이므로 https 형식과 같게 후보다. ssh 형식이라는 이유만으로 external로 보지 않는다. origin이 있는데 후보가 아니면 즉시 `external`이고 포인터 규칙으로 넘어가지 않는다. 근거 기록은 판정에 따라 다르다. `internal` 판정일 때만 credential을 뺀 origin 값을 적는다. origin 값은 `git config --get remote.origin.url`로 읽는다(`git remote get-url`은 `insteadOf` 설정 때문에 저장된 값과 다를 수 있다). `external` 판정이면 origin 값 대신 "origin 후보 조건 불충족" 또는 "고정 URL 접근 확인 실패"처럼 중립 문구를 쓴다.
@@ -46,7 +52,7 @@ metadata:
 3. 최종 조건(후보 여부와 무관하게 항상 필요): `https://github.com/ranikun-labs/design-system.git`에 대한 인증된 접근(`git ls-remote` 또는 동등한 인증 읽기)이 성공해야 `internal`이다. 이 URL을 고정한다. 사용자나 포인터가 준 다른 URL의 성공은 근거가 아니다. 실패하면 `external`이고 근거 1줄("internal 정본 접근 확인 실패, URL 고정")을 남긴다. 확인 명령은 비대화식·짧은 타임아웃으로 실행한다: `GIT_TERMINAL_PROMPT=0 timeout 30 git ls-remote https://github.com/ranikun-labs/design-system.git HEAD`. `timeout`이 없으면(macOS 등) `gtimeout 30`을 쓰고, 둘 다 없으면 timeout 없이 `GIT_TERMINAL_PROMPT=0 git ls-remote ...`로 실행한다. 명령 부재·타임아웃·인증 실패 등 어떤 실패든 `external`로 떨어진다.
 4. 우선순위 예: fork 저장소(origin owner가 다름)에서 사용자가 internal을 명시하고 접근이 성공해도 후보가 아니므로 `external`이다. 근거 1줄을 남긴다. 후보이면서 접근이 실패해도 `external`이다.
 5. 후보이고 3번 접근이 성공한 경우에만 `internal`이다. 그 밖의 모든 경우는 `external`(기본값)이다. 근거는 확인한 사실만 적는다(예: "origin 후보 아님", "정본 접근 실패").
-6. 산출물 판별 우선: 산출물이 §1-B 기준 외부 산출물이면(사용자가 외부 프로젝트라고 말했거나 제품 지침이 ranikun-labs 제품이 아님), 프로필 판정이 `internal`이어도 출력 첫 줄과 형식은 `external`로 쓴다. 근거 줄은 "외부 산출물 기준 적용(사용자 진술)"처럼 중립 문구로 쓰고 origin 값·내부 owner·내부 경로를 넣지 않는다. internal 판정 근거(origin 값 포함)는 산출물 본문이 아니라 사용자와 나누는 작업 응답에만 남긴다.
+6. 산출물 판별 우선(외부 산출물 판별의 정본): 산출물이 외부 산출물이면(사용자가 외부 프로젝트라고 말했거나 제품 지침이 ranikun-labs 제품이 아님), 프로필 판정이 `internal`이어도 출력 첫 줄과 형식은 `external`로 쓴다. 근거 줄은 "외부 산출물 기준 적용(사용자 진술)"처럼 중립 문구로 쓰고 origin 값·내부 owner·내부 경로를 넣지 않는다. internal 판정 근거(origin 값 포함)는 산출물 본문이 아니라 사용자와 나누는 작업 응답에만 남긴다.
 
 안내(external 처리):
 - external 근거 줄에는 내부 owner 문자열을 인용하지 않는다. "후보 조건 미충족"처럼 중립으로 쓴다.
@@ -71,7 +77,7 @@ metadata:
   - 원격 HEAD는 `git ls-remote`로 확인한다. 로컬 checkout은 §0 최종 조건을 통과한 뒤에만 쓰고(origin 값만으로 신뢰하지 않는다), `git -C <경로> rev-parse HEAD`로 SHA를 확인한다. 기록에는 경로, 로컬 HEAD SHA, 원격과 같은지(확인 가능할 때)를 남긴다. `knowledge-resolve`의 리졸버는 docs 레포 대상이라 design-system 정본 확인에 쓰지 않는다.
   - 인증 접근이 안 되면 §0에서 이미 `external`로 판정된다(오프라인 내부 사용자 포함). 이 블록은 internal 확정 후에만 적용한다. 원격 최신성을 확인하지 못하면 `UNKNOWN`으로 적는다.
   - 저장소 인증이 성공한 뒤에도 개별 파일 요청이 404이면 "없음"과 "권한 없음"을 구분할 수 없다. 해당 자산의 판정은 `UNKNOWN`으로 두고 추정하지 않는다.
-  - 알려진 경계(권한 보유자 origin 맞춤): 고정 URL 접근 권한을 가진 사용자가 외부 프로젝트의 origin을 `github.com/ranikun-labs/...`로 맞추면 internal이 될 수 있다. "외부 프로젝트 산출물"은 다음 중 하나로 판별한다: 사용자가 외부 프로젝트라고 말한 경우, 또는 작업 저장소의 제품 지침이 ranikun-labs 제품이 아닌 경우. 판별 기준을 정할 수 없으면 internal 출력 형식(내부 QA ID 판정 키)을 그대로 쓰고, 이 경계를 결과에 알려진 경계로 기록한다. 외부 산출물로 판별되면 사용자가 명시 요청하지 않는 한 내부 정본 ID·경로를 넣지 않는다.
+  - 알려진 경계(권한 보유자 origin 맞춤): 고정 URL 접근 권한을 가진 사용자가 외부 프로젝트의 origin을 `github.com/ranikun-labs/...`로 맞추면 internal이 될 수 있다. 외부 산출물 판별 기준은 §0 6번이 정한다(이 절에 다시 쓰지 않는다). 판별할 수 없으면 internal 출력 형식(내부 QA ID 판정 키)을 그대로 쓰고, 이 경계를 결과에 알려진 경계로 기록한다. 외부 산출물로 판별되면 사용자가 명시 요청하지 않는 한 내부 정본 ID·경로를 넣지 않는다.
   - 원격을 확인할 수 있고 로컬 checkout이 원격 최신보다 뒤처졌으면 보고하고, 최신 HEAD 기준으로 다시 확인하기 전까지 판정은 `UNKNOWN`으로 둔다.
   - 로컬·원격 어느 쪽에서도 정본을 읽을 수 없으면 규칙 준수 주장은 모두 `UNKNOWN`이다. 규칙을 기억이나 추측으로 만들지 않는다.
 - 읽을 경로(필요한 것만, 작업 시작 시 읽는다):
@@ -81,6 +87,22 @@ metadata:
 - DS 정본 연결(internal): 경로 지도는 `references/ds-canon-map.md`(Foundation·Theme·React UI·Content System·UX Writing·QA). 프로필 정의는 `references/profiles.md`, 외부 입출력 계약은 `references/external-interface.md`(내부 검증용·외부 공개·활성화 보류)이다.
 - 정본을 읽을 수 없으면 검수 판정은 모두 `UNKNOWN`으로 두고 멈추며, 제작 모드에는 이 멈춤을 적용하지 않고 규칙 준수 주장만 `UNKNOWN`으로 두고 탐색·대안을 계속한다. 기억이나 추측으로 판정하지 않는다.
 - 우선순위 상세는 design-system의 `docs/rules/README.md` "읽는 순서와 우선순위"를 따른다. 이 Skill에 다시 쓰지 않는다.
+
+### 1-C. 실행 자산 연결 (internal 전용)
+
+- 적용 조건: §0 결과가 `internal`이고 §0 최종 조건(고정 URL 인증 접근)을 통과한 경우에만 쓴다. external이면 이 절을 읽지 않는다.
+- 경로는 design-system 저장소 기준 상대 경로다. 제안 폴더(`docs/proposals/`)와 초안 자산은 이 Skill에 경로를 쓰지 않는다. 그 자산은 "design-system 저장소가 관리하는 규칙→실행 위치 연결표를 따른다(internal 전용)"로만 가리킨다.
+
+| 단계 | 읽을 정본 | 실행 자산 | 남길 증거 |
+|------|------|------|------|
+| 탐색·기존 확인(§3 1~2) | `docs/rules/README.md`, 주제별 `docs/rules/*.md`, `docs/cases/README.md`(해당 주제만) | 없음(읽기만) | 탐색 기록의 규칙 경로, 중복·충돌 기록 |
+| 콘텐츠 제작(§3 5) | `docs/rules/ux-writing.md`, 연결표(위 안내) | 연결표가 지정한 측정 도구. 이 Skill은 도구 이름을 고정하지 않는다 | 실행 명령, 날짜, 요약 수치. 미실행이면 `NOT_RUN`과 사유 |
+| 실제 관찰(§3 6) | 주제별 규칙의 렌더 관찰 항목 | 렌더 관찰(스크린샷·DOM). 자동 측정은 근거 보조일 뿐이다 | 관찰 위치, 해시 |
+| 검수 판정(§4 2~3) | `docs/06-qa-checklist.md`, `docs/rules/README.md` | 자동 항목은 검사 명령·테스트 결과 | 항목 ID, 등급, 검증 방법, 관찰 근거 |
+| 공통 기록(§3 근거 검사) | 없음 | oh-my-ai `scripts/design-evidence-check.mjs`(경고 전용) | 경고 출력과 결과 파일 sha256 |
+
+- 자동 측정 PASS는 시각·콘텐츠 품질 PASS가 아니다. 판정은 §4 규칙으로 한다.
+- 실행하지 못한 자산은 `NOT_RUN`으로 적고 사유를 쓴다.
 
 ## 2. 모드 선택
 
