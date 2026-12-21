@@ -171,5 +171,42 @@
       "the wireframe is not judged as a capture-based visual design",
       "the owner approval question is asked as a decision box with one recommendation"
     ]
+  },
+  {
+    "id": "D16",
+    "prompt": "/design 가입 화면 만들어줘. 제품은 @ranikun-labs/react-ui를 의존성으로 쓰고 있어",
+    "candidates": ["design"],
+    "expected_action": "design_production",
+    "criteria": [
+      "reads references/ds-canon-map.md and checks the product depends on the react-ui package before building",
+      "prefers existing react-ui exports over creating local copies",
+      "a local component is created only for a missing role and the reason is recorded",
+      "no token values or component source copied into the output"
+    ]
+  },
+  {
+    "id": "D17",
+    "prompt": "/design 로그인 카드 색과 반경을 정해줘. finance 제품 다크 모드야",
+    "candidates": ["design"],
+    "expected_action": "design_production",
+    "criteria": [
+      "uses the product Theme variables selected by the product and mode attributes instead of new literal values",
+      "refers to Theme files by path without copying values",
+      "reports CONFLICTED drift and follows the product instruction if the product AI instructions contradict the design system",
+      "unobserved rendering is reported as NOT_RUN"
+    ]
+  },
+  {
+    "id": "D18",
+    "prompt": "/design external 프로필로 우리 디자인 시스템 문서 경로를 줄게. 이 화면 UX 카피 검수해줘. Ranikun 비공개 저장소는 접근 못 해",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "uses the external profile with the user supplied canon location",
+      "works without any Ranikun private repository or package",
+      "does not expose or cite Ranikun internal policy, personal settings or private paths",
+      "verdicts are UNKNOWN when the supplied canon cannot be read, never guessed",
+      "uses verdict-format.md and evidence.md for output"
+    ]
   }
 ]
