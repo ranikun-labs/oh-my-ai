@@ -36,6 +36,9 @@ export const OAUTH_DISCONNECT_ENV_NAME = "OAUTH_DISCONNECT_ENABLED";
 // 로그인 설정(RPL-447 G3). 셋 다 있어야 로그인 시작·콜백이 열린다. 하나라도 없으면 해당 단계는 503이다(fail-closed).
 //   OAUTH_CONSENT_PATH: 상호작용 주소 기준(배포 필수). OAUTH_IDENTITY_LOGIN_URL: Identity 로그인 주소(https, query 없음).
 //   OAUTH_HANDOFF_TABLE: Identity 핸드오프 테이블 이름(Core가 쓰고 OAuth가 1회 소비한다).
+// 클라이언트 식별자 형식(G3 로그인 쿼리 형식과 같다, login-start.mjs CLIENT_ID_RE와 동일).
+const CLIENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
 export const OAUTH_OPTIONAL_ENV_NAMES = Object.freeze({
   consentPath: "OAUTH_CONSENT_PATH",
   reconsentUrl: "OAUTH_RECONSENT_URL",
@@ -43,6 +46,8 @@ export const OAUTH_OPTIONAL_ENV_NAMES = Object.freeze({
   origin: "OAUTH_ORIGIN",
   identityLoginUrl: "OAUTH_IDENTITY_LOGIN_URL",
   handoffTable: "OAUTH_HANDOFF_TABLE",
+  // RPL-605: ChatGPT 전용 정적 공개 클라이언트 식별자. 없으면 ChatGPT 클라이언트를 등록하지 않는다(fail-closed).
+  chatgptClientId: "OAUTH_CHATGPT_CLIENT_ID",
 });
 
 const plainHttpsUrl = (raw) => {
@@ -122,7 +127,11 @@ export function readOAuthEnv(env) {
     try { identityLoginUrl = identityLoginTarget(identityLoginRaw); } catch { identityLoginUrl = null; }
   }
   const handoffTable = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.handoffTable);
-  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, consentPath, reconsentUrl, disconnectReturnUrl, origin, originInvalid, identityLoginUrl, handoffTable };
+  // RPL-605: ChatGPT 클라이언트 식별자. 형식이 틀리거나 claude.ai 클라이언트와 같으면 설정 오류다(조립 실패 → 503으로 닫힘).
+  const chatgptClientIdRaw = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.chatgptClientId);
+  if (chatgptClientIdRaw !== null && (!CLIENT_ID_RE.test(chatgptClientIdRaw) || chatgptClientIdRaw === clientId)) return null;
+  const chatgptClientId = chatgptClientIdRaw;
+  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, consentPath, reconsentUrl, disconnectReturnUrl, origin, originInvalid, identityLoginUrl, handoffTable, chatgptClientId };
 }
 
 /**
@@ -217,14 +226,11 @@ export async function assembleOAuthLambda(env, deps) {
     const grantBacklink = createGrantBacklink({ client, commands, tableName: cfg.consentTable, now, syncState: deps.syncState });
     // Grant 쓰기 뒤 해제 마커 봉인 확인(발급과 해제 경쟁 봉쇄, 계약 (h)·S3). 읽기 실패는 발급을 막는다.
     const grantSeal = createGrantSeal({ client, commands, tableName: cfg.consentTable });
-    const clients = [{
-      client_id: cfg.clientId,
-      redirect_uris: [CLAUDE_CALLBACK_URI, CHATGPT_CALLBACK_URI],
-      grant_types: ["authorization_code", "refresh_token"],
-      response_types: ["code"],
-      token_endpoint_auth_method: "none",
-      scope: MCP_SCOPE,
-    }];
+    // RPL-605: 클라이언트마다 자기 콜백만 허용한다(교차 사용 차단). 두 클라이언트 모두 공개(none)·PKCE(S256)·mcp:read다.
+    // 동의·Grant·해제·계정 판정은 모두 clientId 단위라서 두 클라이언트가 서로의 동의를 재사용하지 않는다.
+    const publicClient = { grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none", scope: MCP_SCOPE };
+    const clients = [{ client_id: cfg.clientId, redirect_uris: [CLAUDE_CALLBACK_URI], ...publicClient }];
+    if (cfg.chatgptClientId !== null) clients.push({ client_id: cfg.chatgptClientId, redirect_uris: [CHATGPT_CALLBACK_URI], ...publicClient });
     // refresh 발급 조건의 명시 동의 확인. 동의 기록이 #100 판정(isValidConsent)을 통과해야 true다. 읽기 실패는 던져서 발급을 막는다.
     const consent = {
       hasExplicitConsent: async ({ accountId, clientId }) => {
@@ -301,7 +307,8 @@ export async function assembleOAuthLambda(env, deps) {
     let disconnectStart;
     let disconnectConsume;
     if (disconnectEnabled) {
-      disconnectStart = createDisconnectStart({ clientId: cfg.clientId, client, commands, tableName: cfg.tokenTable, now, returnUrl: cfg.disconnectReturnUrl ?? undefined });
+      // RPL-605: 해제는 등록된 클라이언트별로 따로 한다(claude.ai 연결만 끊거나 ChatGPT 연결만 끊는다).
+      disconnectStart = createDisconnectStart({ clientIds: clients.map((c) => c.client_id), client, commands, tableName: cfg.tokenTable, now, returnUrl: cfg.disconnectReturnUrl ?? undefined });
       if (deps.disconnectHandoff) {
         const service = createDisconnectService({
           consent: consentStore, familyRevoke, store: { client, commands, tableName: cfg.tokenTable }, now,
