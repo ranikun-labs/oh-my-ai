@@ -177,3 +177,30 @@ assert.equal(task83Start.report.create_attempted, false);
 assert.equal(task83Start.report.approval_status, "blocked");
 assert.ok(task83Start.report.item_problems.some((p) => p.index === 0 && /§8\.3/.test(p.reason)), JSON.stringify(task83Start.report.item_problems));
 console.log("passed: bundle-rejects-task83-child");
+
+// RPL-568 (bundle 경로): 수동 입력 origin 또는 출처 누락은 같은 origin URL이어도 verified가 되지 않는다.
+// Key·URL은 증거로 보존한다. mcp_resource만 확인 근거다.
+const wrongOrigin = "https://wrong.atlassian.net";
+function bundleOneWith(evidence) {
+  const one = [mkItem("Bundle RPL-568")];
+  let b = run({ event: "bundle_start", runtime: "codex", items: one, capabilities, runtime_evidence: evidence });
+  b = run({ event: "bundle_search_result", state: b.state, result: none(1) });
+  b = run({ event: "bundle_approval", state: b.state, approval: { status: "approved", preview_id: b.state.preview_id } });
+  assert.equal(b.required_action.type, "jira.create_required");
+  return run({ event: "bundle_create_result", state: b.state, result: { kind: "created", tool_call_count: 1, key: "RPL-100", url: `${wrongOrigin}/browse/RPL-100`, project: "RPL", summary: one[0].contract.Summary } });
+}
+for (const [name, evidence] of [
+  ["manual-source", { jira_site_origin: wrongOrigin, jira_site_origin_source: "manual", adapter: "codex" }],
+  ["missing-source", { jira_site_origin: wrongOrigin, adapter: "codex" }],
+]) {
+  const out = bundleOneWith(evidence);
+  assert.notEqual(out.report.verification_status, "verified", name);
+  assert.equal(out.report.verification_status, "not_verifiable", name);
+  assert.equal(out.report.created.length, 0, name + " not counted as created");
+  const kept = out.report.possibly_applied.find((p) => p.index === 0);
+  assert.equal(kept?.partial_key, "RPL-100", name + " keeps key evidence");
+  assert.equal(kept?.partial_url, `${wrongOrigin}/browse/RPL-100`, name + " keeps URL evidence");
+}
+const trustedOut = bundleOneWith({ jira_site_origin: wrongOrigin, jira_site_origin_source: "mcp_resource", adapter: "codex" });
+assert.equal(trustedOut.report.verification_status, "verified", "mcp_resource keeps the verified bundle path");
+console.log("passed: bundle-manual-or-missing-origin-source-not-verified-RPL-568");

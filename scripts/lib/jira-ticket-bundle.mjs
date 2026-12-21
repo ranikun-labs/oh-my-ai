@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   CONTRACT_FIELDS, claimLegacyConsumption, buildJiraTicketCreateRequest, hasCapability, hasValidContract,
-  isSubIssue, issueUrlMatches, missingCreateMetadata, previewId, previewPayload, searchRequest, validSiteOrigin,
+  isSubIssue, issueUrlMatches, missingCreateMetadata, previewId, previewPayload, searchRequest, trustedSiteOrigin, validSiteOrigin,
 } from "./jira-ticket-create-workflow.mjs";
 
 // RPL-286 묶음 생성: 기존 단건 프로토콜(검색 → Preview → 승인 → Create → 검증)을 N건으로 확장한다.
@@ -218,7 +218,7 @@ export function applyJiraBundleCreateResult(state, raw) {
   const payload = snap.payload;
   const verified = raw?.kind === "created" && raw.tool_call_count === 1 && /^RPL-[1-9][0-9]*$/.test(raw.key ?? "")
     && raw.project === "RPL" && raw.summary === payload.contract.Summary
-    && issueUrlMatches(raw.url, state.runtime_evidence.jira_site_origin, raw.key);
+    && issueUrlMatches(raw.url, trustedSiteOrigin(state.runtime_evidence), raw.key);
   if (!verified) {
     r.mutation_status = "possibly_applied";
     return stopAfterFailure(state, { status: "possibly_applied", reason: "Create 결과 미검증(Key/URL/Summary 불일치 또는 응답 없음)",
