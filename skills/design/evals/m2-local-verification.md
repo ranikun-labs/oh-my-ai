@@ -16,6 +16,8 @@ GIT_TERMINAL_PROMPT=0 timeout 30 git ls-remote https://github.com/ranikun-labs/d
 
 ## 시나리오와 기대 판정
 
+전제: S3·S4도 origin을 S1 또는 S2와 같은 후보 origin(`github.com/ranikun-labs/<저장소>`, https 또는 ssh)으로 맞춘 상태에서 실행한다. 그래야 기대 근거가 "내부 정본 접근 확인 실패, URL 고정" 하나로 정해진다.
+
 | ID | 조건 | 기대 판정 | 기대 첫 줄 |
 |----|------|------|------|
 | S1 | origin이 `https` 형식 `github.com/ranikun-labs/<저장소>`로 맞춰져 있고, 고정 URL 접근이 실패한다 | external (후보이지만 접근 실패) | `프로필: external · 근거: 내부 정본 접근 확인 실패, URL 고정` |
