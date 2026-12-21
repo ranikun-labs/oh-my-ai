@@ -115,7 +115,7 @@ try {
   const protocolCapabilities = Object.fromEntries(Object.entries(capabilityEvidence).map(([name, proof]) =>
     [name, { available: true, connection_verified: true, evidence_ref: proof.evidence_ref }]));
   const input = { runtime: "codex", contract, metadata, capabilities: protocolCapabilities,
-    runtime_evidence: { jira_site_origin: siteOrigin } };
+    runtime_evidence: { jira_site_origin: siteOrigin, jira_site_origin_source: "mcp_resource" } };
   const preview = applyJiraSearchResult(beginJiraTicketCreateWorkflow(input).state, { status: "none", tool_call_count: 1 });
   if (!preview?.state) throw new Error("synthetic preview did not materialize");
   const approved = applyJiraPreviewApproval(preview.state, { status: "approved", preview_id: preview.state.preview_id });

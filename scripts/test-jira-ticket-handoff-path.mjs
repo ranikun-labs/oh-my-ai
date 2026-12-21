@@ -25,7 +25,7 @@ const metadata = {
   pr: "#570", current_head: "e0263fa", parent: PRIMARY,
 };
 const capabilities = { "jira.search": { available: true, connection_verified: true }, "jira.create": { available: true, connection_verified: true } };
-const runtimeEvidence = { jira_site_origin: "https://jira.example", adapter: "claude" };
+const runtimeEvidence = { jira_site_origin: "https://jira.example", jira_site_origin_source: "mcp_resource", adapter: "claude" };
 
 function invoke(input) {
   // Runs the real CLI entry point. The adapter supplies normalized results; no Jira request is made here.

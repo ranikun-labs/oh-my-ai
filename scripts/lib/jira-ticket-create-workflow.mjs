@@ -343,7 +343,7 @@ function approvedTargetSnapshotError(state, revalidateLive = false) {
   if (["await_read", "await_origin"].includes(state.stage)
     && (state.created_issue?.key !== state.report.actual_issue_key
       || state.created_issue?.url !== state.report.actual_issue_url
-      || !issueUrlMatches(state.created_issue?.url, snapshot.runtime_evidence?.jira_site_origin,
+      || !issueUrlMatches(state.created_issue?.url, trustedSiteOrigin(snapshot.runtime_evidence),
         state.created_issue?.key))) return "Created Issue identity differs from Create evidence";
   if (!["jira.search", "jira.create", "jira.intent.persist", "jira.read", "jira.origin.persist"]
     .every(capability => hasCapability(state, capability))) return "Target capability no longer verified";
@@ -524,6 +524,13 @@ export function buildJiraTicketCreateRequest(snapshot) {
 
 function validSiteOrigin(origin) {
   try { return new URL(origin).origin === origin; } catch { return false; }
+}
+
+// RPL-568: 결과 URL과 맞춰 볼 Site Origin은 신뢰 출처(MCP 리소스)에서 얻은 값만 쓴다.
+// 사람이 넣은 값(manual)이나 출처 누락은 결과 URL이 같은 origin이어도 확인 근거가 아니다.
+export const TRUSTED_SITE_ORIGIN_SOURCE = "mcp_resource";
+function trustedSiteOrigin(runtimeEvidence) {
+  return runtimeEvidence?.jira_site_origin_source === TRUSTED_SITE_ORIGIN_SOURCE ? runtimeEvidence.jira_site_origin : null;
 }
 
 function issueUrlMatches(url, siteOrigin, key) {
@@ -813,9 +820,9 @@ export function applyJiraCreateResult(state, rawCreated) {
   const keyValid = /^RPL-[1-9][0-9]*$/.test(created?.key ?? "");
   const verified = created?.kind === "created" && created?.tool_call_count === 1 && keyValid
     && created.project === "RPL" && created.summary === state.approved_snapshot?.contract?.Summary
-    && issueUrlMatches(created.url, targetExpected
-      ? state.approved_snapshot?.runtime_evidence?.jira_site_origin
-      : state.runtime_evidence.jira_site_origin, created.key);
+    && issueUrlMatches(created.url, trustedSiteOrigin(targetExpected
+      ? state.approved_snapshot?.runtime_evidence
+      : state.runtime_evidence), created.key);
   if (targetExpected && state.target_mode !== true)
     return targetQuarantine(state, "Target classification stage flag tampered");
   if (task83) {

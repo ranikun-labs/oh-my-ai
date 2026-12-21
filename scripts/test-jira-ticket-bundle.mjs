@@ -10,7 +10,7 @@ import { CONTRACT_FIELDS } from "./lib/jira-ticket-create-workflow.mjs";
 process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-ledger-"));
 const origin = "https://jira.example";
 const capabilities = { "jira.search": { available: true, connection_verified: true }, "jira.create": { available: true, connection_verified: true } };
-const runtime_evidence = { jira_site_origin: origin, adapter: "codex" };
+const runtime_evidence = { jira_site_origin: origin, jira_site_origin_source: "mcp_resource", adapter: "codex" };
 const mkContract = (s) => Object.fromEntries(CONTRACT_FIELDS.map((f) => [f, f === "Summary" ? s : `Verified ${f}`]));
 const mkItem = (s, extra = {}) => ({ contract: mkContract(s), metadata: { project: "RPL", issue_type: "Task", assignee: "Park", priority: "High", product: "Dev Harness", repository: "ranikun-labs/oh-my-ai", area: "Jira Workflow", parent: "RPL-286", ...extra } });
 const run = (input) => {

@@ -108,7 +108,8 @@ export function createG3SupervisedAdapter({ jira, ledger, verifyGate, siteOrigin
   }
   return {
     runtime,
-    runtime_evidence: { jira_site_origin: siteOrigin },
+    // RPL-568: G3 Site Origin은 connector가 cloud ID와 함께 검증한 신뢰 출처다(mcp_resource).
+    runtime_evidence: { jira_site_origin: siteOrigin, jira_site_origin_source: "mcp_resource" },
     capabilities,
     async search(request) {
       const searchRequest = structuredClone(request);
