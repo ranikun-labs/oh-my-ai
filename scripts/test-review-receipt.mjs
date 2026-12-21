@@ -1212,9 +1212,63 @@ const finishWithFacts = (opts, f) => finishPr(opts, {
   assert.match(cliDelta.stdout, /병합 검증 통과 가능/);
   n++; console.log("ok - RPL-395 Delta: CLI --review-kind delta 기록이 기준 full 과 경계 판정을 거쳐 통과한다");
 
+  // RPL-556: --base-sha 를 생략하면 사용법 오류가 아니라 이 PR의 최신 full 기준으로 자동 계산해 저장한다(기존 영수증은 읽기만 한다).
   const cliNoBase = spawnSync(process.execPath, [CLI, "record", ...cliBase, "--review-kind", "delta", "--delta-grade", "low"], { encoding: "utf8", env, cwd: repoDir });
-  assert.equal(cliNoBase.status, 2);
-  n++; console.log("ok - RPL-395 Delta: CLI delta 기록에 --base-sha 가 없으면 사용법 오류(종료 2)다");
+  assert.equal(cliNoBase.status, 0, cliNoBase.stdout + cliNoBase.stderr);
+  assert.equal(JSON.parse(readFileSync(receiptFilePath(ROOT, REPO, PR), "utf8")).base_sha, A);
+  n++; console.log("ok - RPL-556: CLI delta 기록에서 --base-sha 를 생략하면 최신 full 의 SHA 를 자동 계산해 저장한다");
+
+  // ---- 8c. RPL-556: delta 기준 SHA 자동 계산과 저장 전 사전 거부 ----
+  // 저장된 영수증 파일 수를 센다. 사전 거부된 기록은 파일을 하나도 만들지 않아야 한다.
+  const countJson = (dir) => (existsSync(dir)
+    ? readdirSync(dir, { withFileTypes: true }).reduce((s, e) => s + (e.isDirectory() ? countJson(join(dir, e.name)) : (e.name.endsWith(".json") ? 1 : 0)), 0)
+    : 0);
+  const runDelta = (head, extra) => spawnSync(process.execPath, [CLI, "record", "--repo", REPO, "--pr", String(PR), "--sha", head, "--verdict", "MERGE_READY", "--grade", "gate",
+    "--reviewer-model", "sonnet", "--reviewer-effort", "low", "--reviewer-effort-effective", "low", "--round", "1", "--blocker", "0", "--major", "0", "--minor", "0",
+    "--reviewer-id", "r9", "--writer-id", "w9", "--review-kind", "delta", "--delta-grade", "low", ...extra], { encoding: "utf8", env, cwd: repoDir });
+
+  // 8c-1. 자동 계산 성공: 최신 full(A) 이 기준이 된다.
+  clearReceipts();
+  putReceipt(good({ head_sha: A, grade: "gate" }));
+  const autoOk = runDelta(B, []);
+  assert.equal(autoOk.status, 0, autoOk.stdout + autoOk.stderr);
+  assert.equal(JSON.parse(readFileSync(receiptFilePath(ROOT, REPO, PR), "utf8")).base_sha, A);
+  n++; console.log("ok - RPL-556: 자동 계산 base 가 최신 full 과 같으면 delta 를 저장한다");
+
+  // 8c-2. 잘못된 명시 base(기록 없는 C): 저장 0건, 종료 1. 이전 구현은 저장한 뒤 verify 에서만 거부했다(FAIL→PASS).
+  clearReceipts();
+  putReceipt(good({ head_sha: A, grade: "gate" }));
+  const beforeWrong = countJson(ROOT);
+  const wrongBase = runDelta(B, ["--base-sha", C]);
+  assert.equal(wrongBase.status, 1, wrongBase.stdout + wrongBase.stderr);
+  assert.match(wrongBase.stderr, /저장하지 않았습니다/);
+  assert.equal(countJson(ROOT), beforeWrong, "잘못된 base 기록은 파일을 하나도 남기지 않아야 한다");
+  n++; console.log("ok - RPL-556: 잘못된 명시 --base-sha 는 저장하지 않고 종료 1 로 거부한다(저장 0건)");
+
+  // 8c-3. 기록 없음: 자동 계산할 근거가 없으면 거부하고 파일을 남기지 않는다(fail-closed).
+  clearReceipts();
+  const beforeNone = countJson(ROOT);
+  const noHistory = runDelta(B, []);
+  assert.equal(noHistory.status, 1, noHistory.stdout + noHistory.stderr);
+  assert.match(noHistory.stderr, /기록이 없어/);
+  assert.equal(countJson(ROOT), beforeNone);
+  n++; console.log("ok - RPL-556: 기준 full 기록이 없으면 자동 계산하지 않고 거부한다(저장 0건)");
+
+  // 8c-4. 후보 애매: 최신 MERGE_READY(A) 와 최신 full(C, CHANGES_REQUIRED) 이 다르면 자동으로 고르지 않는다.
+  clearReceipts();
+  putReceipt(good({ head_sha: A, grade: "gate" }));
+  putReceipt(good({ head_sha: C, grade: "gate", verdict: "CHANGES_REQUIRED", findings: { blocker: 0, major: 1, minor: 0 } }));
+  const beforeAmbig = countJson(ROOT);
+  const ambiguous = runDelta(B, []);
+  assert.equal(ambiguous.status, 1, ambiguous.stdout + ambiguous.stderr);
+  assert.match(ambiguous.stderr, /후보/);
+  assert.equal(countJson(ROOT), beforeAmbig);
+  n++; console.log("ok - RPL-556: 기준 SHA 후보가 둘이면 자동으로 고르지 않고 명시 입력을 요구한다(저장 0건)");
+
+  // 8c-5. 명시 base 가 맞으면 같은 상황에서 통과한다(후보 애매 상황의 명시 입력 경로).
+  const explicitOk = runDelta(B, ["--base-sha", C]);
+  assert.equal(explicitOk.status, 0, explicitOk.stdout + explicitOk.stderr);
+  n++; console.log("ok - RPL-556: 후보가 애매해도 맞는 명시 --base-sha 는 저장한다");
   // ---- 8b. RPL-395 Delta 리뷰 지적(N1~N4) 회귀 ----
   // N1: recorder 가 준 grade 를 믿지 않는다. PR 등급은 기준 full 영수증 등급이다.
   clearReceipts();
