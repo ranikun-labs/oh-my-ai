@@ -6,7 +6,7 @@
 
 | 입력 | 필수 | 설명 |
 |---|---|---|
-| `profile` | 예 | `internal` 또는 `external` (`references/profiles.md`) |
+| `profile` | 예 | `internal` 또는 `external` (`references/profiles.md`). internal 입력도 SKILL.md §0 검증(origin 후보 + 고정 URL 인증 접근)을 거치며, 통과하지 못하면 external로 적용한다 |
 | `canon_location` | external은 예 | 사용자의 디자인 시스템 위치(경로 또는 저장소). 읽기 가능해야 한다 |
 | `canon_map` | 권장 | 사용자 정본 안의 주제별 경로. 주제: 정체성·디자인 철학, 브랜드·Theme·타이포, 컴포넌트·기술 스택, UX Writing·용어·String 규칙, 반응형 텍스트 규칙, 결정·변경 이력. 없는 주제는 정본 목차에서 찾고, 그래도 없으면 해당 항목 `UNKNOWN` |
 | `product_context_path` | 권장 | 제품 정책·용어·AI 지침 문서 경로. 못 읽으면 `UNKNOWN` |
