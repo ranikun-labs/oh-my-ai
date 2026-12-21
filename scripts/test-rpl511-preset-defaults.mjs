@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import {
   DEFAULT_POLICY_PATH, FALLBACK_INTEGRATION_BASES, FAILSAFE_INTEGRATION_BASES,
   FALLBACK_MERGE_METHOD, MERGE_METHODS, isPromotionBranchName, loadBranchPolicy,
-} from "./lib/review-receipt.mjs";
+} from "./lib/merge-boundary.mjs";
 
 const HARNESS_REPO = "ranikun-labs/oh-my-ai";
 const policy = JSON.parse(readFileSync(DEFAULT_POLICY_PATH, "utf8"));

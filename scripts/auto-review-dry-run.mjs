@@ -2,7 +2,7 @@
 // RPL-541: AUTO 독립 검수 dry-run CLI.
 // - 네트워크·API Key·실제 모델 호출을 하지 않는다. transport 는 가짜(dry-run-fake)만 주입한다.
 // - 실제 Messages API 호출 경로는 만들지 않는다. transport 필드가 dry-run 이 아니거나 API Key 로 보이는 입력은 거부한다.
-// - 결과는 검수 영수증(review-receipt)으로 기록하지 않는다. 출력은 항상 dry_run: true, api_called: false, receipt_recorded: false.
+// - 결과는 검수 기록으로 남기지 않는다(RPL-401 에서 영수증 제거). 출력은 항상 dry_run: true, api_called: false, receipt_recorded: false.
 // 사용: node scripts/auto-review-dry-run.mjs --input <JSON 파일 절대경로>
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";

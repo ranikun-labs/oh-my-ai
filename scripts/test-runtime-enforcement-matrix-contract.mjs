@@ -20,7 +20,7 @@ const RULE_KEYWORDS = [
   /같은 원인 2회/u,
   /테스트 은폐/u,
   /F4 시간 한도/u,
-  /검수 영수증/u,
+  /병합 경계 가드/u,
   /master\/main 직접 push/u,
   /--role/u,
   /즉시 크리티컬 보고/u,

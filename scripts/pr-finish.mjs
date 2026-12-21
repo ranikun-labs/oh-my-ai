@@ -1,11 +1,10 @@
 #!/usr/bin/env node
 // RPL-330: 이미 승인된 PR을 마무리하는 실행 보조 도구.
 // CI 완료를 기다린 뒤, 검수한 SHA에 고정해 rebase merge 한다.
-// 병합 "허용 여부"(검수 등급, Owner 확인 대상)는 판단하지 않는다. 그 판단은 기존 규칙의 몫이다.
+// 병합 직전에 병합 경계(통합 브랜치·Owner 확인 경로·검수 모드 required 의 같은 HEAD 결과)만 판정한다(RPL-401). 검수 등급은 판단하지 않는다.
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_POLICY_PATH, RECEIPT_REASON, harnessSnapshot, loadActiveBranchPolicy, loadBranchPolicy, verifyReviewReceipt } from "./lib/review-receipt.mjs";
-import { prHarnessDevSha } from "./lib/review-receipt-merge-guard.mjs";
+import { BOUNDARY_REASON, DEFAULT_POLICY_PATH, harnessSnapshot, loadActiveBranchPolicy, loadBranchPolicy, loadDeltaPolicy, prMergeFacts, verifyMergeBoundary } from "./lib/merge-boundary.mjs";
 
 export const EXIT = {
   merged: 0,
@@ -19,15 +18,9 @@ export const EXIT = {
   merge_failed: 16,
   no_checks: 17,
   api_error: 18,
-  // RPL-366: 독립 검수 영수증이 없거나 맞지 않으면 병합 API를 부르지 않는다.
-  review_receipt_missing: 19,
-  review_receipt_invalid: 20,
-  review_receipt_mismatch: 21,
-  review_receipt_rejected: 22,
-  review_receipt_insufficient: 23,
-  review_receipt_policy_invalid: 24,
-  // RPL-460: 검수 강도를 런타임에서 확인하지 못해(UNKNOWN) 그 강도가 필요한 등급을 인정할 수 없다.
-  review_receipt_evidence_insufficient: 25,
+  // RPL-401: 병합 경계 거부(통합 브랜치 아님·PR 사실 불일치·경로 허용 목록 밖·Owner 승인 없음·required 검수 결과 없음)는 병합 API를 부르지 않는다.
+  // 정책 파일 오류는 boundary_policy_invalid 로 기록되고 종료 코드는 api_error(18)다.
+  boundary_refused: 19,
 };
 
 const OK_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);
@@ -105,13 +98,22 @@ export function realGh(args) {
 
 const realSleep = (ms) => new Promise((res) => setTimeout(res, ms));
 
-// RPL-366 F-02: 병합 직전 하네스 스냅샷. 읽지 못하면 정책 거부로 멈춘다(병합 요청 없음).
-function finalHarnessSnapshot() {
+// RPL-401: 병합 경계 판정 한 번. 하네스 신뢰 기준(origin/dev)의 스냅샷 하나에서 정책을 읽고, PR 사실을 이 호출에서 새로 읽는다.
+// 정책을 읽지 못하면 병합 요청 없이 거부한다(fail-closed). 통과하면 판정에 쓴 통합 브랜치 정책을 돌려준다(병합 방식).
+function boundaryFor({ repo, pr, sha, p, env }) {
+  let snap;
+  let branchPolicy;
+  let policy;
   try {
-    return harnessSnapshot(DEFAULT_POLICY_PATH);
+    snap = harnessSnapshot(DEFAULT_POLICY_PATH);
+    branchPolicy = loadBranchPolicy(DEFAULT_POLICY_PATH, { trust: "base-ref", snapshot: snap });
+    policy = loadDeltaPolicy(DEFAULT_POLICY_PATH, { trust: "base-ref", snapshot: snap });
   } catch (e) {
-    throw new Stop(e.reason ?? RECEIPT_REASON.policy, e.message);
+    return { ok: false, stopped_reason: e.reason ?? BOUNDARY_REASON.policy, message: e.message };
   }
+  const facts = prMergeFacts(repo, pr, process.cwd(), env);
+  const v = verifyMergeBoundary({ repo, pr, sha, base: p.base?.ref, baseSha: p.base?.sha, branchPolicy, facts, policy, cwd: process.cwd(), env });
+  return v.ok ? { ...v, branchPolicy } : v;
 }
 
 export async function finishPr(opts, deps = {}) {
@@ -142,12 +144,10 @@ export async function finishPr(opts, deps = {}) {
     }
   };
   const log = deps.log ?? (() => {});
-  const verifyReceipt = deps.verifyReceipt ?? verifyReviewReceipt;
-  // RPL-366 R3 A: 하네스 dev 의 실제 SHA(API)는 외부 허용 판정의 최신 확인에 쓴다. 주입된 검증기(테스트)에서는 조회하지 않는다.
-  // RPL-366 F-02: 조회는 호출할 때마다 다시 한다(CI 대기 전·병합 직전). 테스트는 deps.harnessDevShaLookup 으로 바꾼다.
-  const lookupHarnessDevSha = deps.harnessDevShaLookup
-    ?? (deps.verifyReceipt ? () => undefined : () => prHarnessDevSha(process.cwd(), deps.env ?? process.env) ?? undefined);
-  const harnessDevSha = lookupHarnessDevSha();
+  // RPL-401: 병합 경계 판정. 테스트는 deps.verifyBoundary 로 바꾼다(주입되면 실제 GitHub 조회·정책 읽기를 하지 않는다).
+  const verifyBoundary = (p) => (deps.verifyBoundary
+    ? deps.verifyBoundary({ repo, pr, sha, base: p.base?.ref, baseSha: p.base?.sha })
+    : boundaryFor({ repo, pr, sha, p, env: deps.env ?? process.env }));
 
   const checkPr = () => {
     const p = getJson(`repos/${repo}/pulls/${pr}`);
@@ -165,12 +165,9 @@ export async function finishPr(opts, deps = {}) {
     // 진단용 verify(CLI, 병합 아님)는 base 없이도 기존 동작을 유지한다. 공통 판정은 mergeIntent 로 같은 거부를 한다.
     if (!prInfo.base?.ref) throw new Stop("base_missing", "PR base 브랜치 이름을 확인하지 못해 병합하지 않습니다(fail-closed)");
 
-    // RPL-366: 체크를 기다리기 전에 검수 영수증부터 확인한다. 없거나 맞지 않으면 병합하지 않는다.
-    // RPL-495: base 는 UNKNOWN 강도 영수증의 dev·master 완화 판정에만 쓴다(main 은 거부).
-    const receipt = verifyReceipt({ repo, pr, sha, env: deps.env ?? process.env, base: prInfo.base?.ref, baseSha: prInfo.base?.sha, harnessDevSha, mergeIntent: true });
-    if (!receipt.ok) throw new Stop(receipt.stopped_reason, receipt.message);
-    // RPL-495: UNKNOWN 이 허용 사유로 통과했으면 판정 출력에 사유를 남긴다.
-    if (receipt.note) result.receipt_note = receipt.note;
+    // RPL-401: 체크를 기다리기 전에 병합 경계부터 확인한다. 거부면 병합하지 않는다.
+    const early = verifyBoundary(prInfo);
+    if (!early.ok) throw new Stop(early.stopped_reason, early.message);
 
     let elapsed = 0;
     for (;;) {
@@ -238,16 +235,10 @@ export async function finishPr(opts, deps = {}) {
     if (p.base?.ref !== prInfo.base?.ref || p.base?.sha !== prInfo.base?.sha) {
       throw new Stop("base_changed", `PR base 가 체크 대기 중 바뀌었습니다(처음 ${prInfo.base?.ref}@${String(prInfo.base?.sha).slice(0, 12)} / 현재 ${p.base?.ref}@${String(p.base?.sha).slice(0, 12)}). 병합하지 않습니다`);
     }
-    // RPL-366 F-02: 병합 직전에 하네스 dev SHA 를 다시 조회한다. 영수증 판정과 병합 방식은 같은 하네스 스냅샷에서 정한다.
-    const harnessDevShaNow = lookupHarnessDevSha();
-    const finalSnap = deps.verifyReceipt ? undefined : finalHarnessSnapshot();
-    const finalBranchPolicy = deps.branchPolicy
-      ?? (finalSnap ? loadBranchPolicy(DEFAULT_POLICY_PATH, { trust: "base-ref", snapshot: finalSnap }) : loadActiveBranchPolicy());
-    const receiptAgain = verifyReceipt({
-      repo, pr, sha, env: deps.env ?? process.env, base: p.base?.ref, baseSha: p.base?.sha,
-      harnessDevSha: harnessDevShaNow, policySnapshot: finalSnap, branchPolicy: finalBranchPolicy, mergeIntent: true,
-    });
-    if (!receiptAgain.ok) throw new Stop(receiptAgain.stopped_reason, receiptAgain.message);
+    // RPL-401: 병합 직전에 경계를 다시 판정한다(PR 사실은 이 호출에서 새로 읽는다). 병합 방식도 이 판정의 정책 값을 쓴다.
+    const finalCheck = verifyBoundary(p);
+    if (!finalCheck.ok) throw new Stop(finalCheck.stopped_reason, finalCheck.message);
+    const finalBranchPolicy = finalCheck.branchPolicy ?? deps.branchPolicy ?? loadActiveBranchPolicy();
 
     if (opts.dryRun) {
       result.stopped_reason = null;
@@ -289,7 +280,6 @@ export function exitCodeFor(result) {
 export function renderText(result) {
   const lines = [];
   for (const c of result.checks) lines.push(`- 체크 ${c.name}: ${c.conclusion}`);
-  if (result.receipt_note) lines.push(result.receipt_note);
   if (result.merged) {
     lines.push(`병합 완료: PR #${result.pr} (검수 SHA ${result.reviewed_sha}, 결과 SHA ${result.merge_sha})`);
     if (result.jira_followup) lines.push(`Jira 후속: ${result.jira_followup.key} 상태를 완료로 전환해야 합니다(자동 전환 안 함)`);
