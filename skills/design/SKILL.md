@@ -35,7 +35,29 @@ metadata:
 
 이 Skill은 디자인 작업의 **언제·어떻게 쓸지**를 맡는다. 규범·토큰·자산의 정본은 design-system 저장소가 맡는다. 이 Skill은 규범을 복사하지 않고 경로만 가리킨다.
 
+## 0. 프로필 결정 (가장 먼저, 결정적 규칙)
+
+출력 첫 줄에 `프로필: <internal|external> · 근거: <값>`을 적는다. 모델 판단으로 정하지 않고 아래 순서로 정한다.
+
+1. 사용자가 `profile`을 명시했으면 그 값을 쓴다.
+2. 대상 프로젝트가 git이면 `git remote get-url origin`의 owner가 `ranikun-labs`일 때만 `internal`이다. 근거에는 credential을 뺀 remote 값을 적는다.
+3. 1·2에 해당하지 않으면 프로젝트 지침 파일(`AGENTS.md`, `CLAUDE.md`, `AI_START_HERE.md`)에 `ranikun-labs/design-system` 정본 포인터가 명시된 경우에만 `internal`이다. 근거에는 파일:줄을 적는다.
+4. 그 외는 모두 `external`(기본값)이다. 근거는 "remote owner 없음, Ranikun 정본 포인터 없음"처럼 확인한 사실을 적는다.
+
+결정 후에는 해당 프로필의 블록만 읽고 적용한다. external이면 §1-B(internal 블록)를 읽지도 인용하지도 않는다.
+
 ## 1. 진입과 정본
+
+### 1-A. external 블록 (profile = external일 때만)
+
+- 정본 위치: 사용자가 준 `canon_location`이 있으면 그 경로, 없으면 프로젝트 안의 `docs/design/` 아래 디자인 정본 문서를 쓴다. 입력 계약은 `references/external-interface.md`(`canon_map` 포함)를 따른다.
+- 기록: 사용자 정본 경로와 확인한 버전(git이면 HEAD 전체 SHA, 아니면 문서 날짜)을 적는다.
+- 정본이 다른 문서·저장소로 위임한 항목(예: "Foundation은 다른 곳에 있다")은 `UNKNOWN(위임됨: <사용자 정본 경로> § <절>)`로 적고 내부 정본으로 채우지 않는다.
+- 정본에 없는 항목은 `UNKNOWN(정본 미포함)`으로 적는다.
+- Ranikun design-system 경로, QA 항목 ID, `@ranikun-labs/*` 패키지, 내부 정책·개인 설정은 출력에 쓰지 않는다.
+- 사용자 입력 경로는 읽기 전용이다. §3·§4의 상태 화면 구분과 판정 키 규칙은 그대로 적용한다.
+
+### 1-B. internal 블록 (profile = internal일 때만)
 
 - 정본 저장소: `ranikun-labs/design-system`. 고정 SHA를 쓰지 않는다. 작업 시작 시 (a) 제품 기준 브랜치와 (b) design-system의 main/dev HEAD를 확인해 작업 기록에 전체 SHA로 남긴다.
   - 원격 HEAD는 `git ls-remote`로 확인한다. 로컬 checkout은 origin이 `ranikun-labs/design-system`인 신뢰 가능한 경로만 쓰고, `git -C <경로> rev-parse HEAD`로 SHA를 확인한다. 기록에는 경로, 로컬 HEAD SHA, 원격과 같은지(확인 가능할 때)를 남긴다. `knowledge-resolve`의 리졸버는 docs 레포 대상이라 design-system 정본 확인에 쓰지 않는다.
@@ -46,8 +68,7 @@ metadata:
   - `docs/rules/README.md`: 규칙 목록, 등급(필수·권장·자유·비규범), 검증 방법(자동·수동·혼합). 읽는 순서와 충돌 우선순위도 여기를 따른다.
   - `docs/06-qa-checklist.md`: 검수 항목 44개, 항목 ID 기준.
   - 주제별 규칙: `docs/rules/ux-writing.md`, `docs/rules/decoration.md`, `docs/rules/motion.md`, `docs/rules/date-display.md`, `docs/rules/responsive-layout.md`, `docs/rules/wide-layout.md`, `docs/rules/save-outcome-and-next-action.md`.
-- DS 정본 연결: 경로 지도는 `references/ds-canon-map.md`(Foundation·Theme·React UI·Content System·UX Writing·QA). 프로필은 `references/profiles.md`: Skill 호출(사내 작업)은 `internal`이 기본이고, 사용자가 자기 정본 위치를 주면 `external`(`references/external-interface.md`, 내부 검증용·외부 공개·활성화 보류)이다.
-- **external 분기** (profile이 `external`이거나, 사용자가 자기 정본 경로를 입력으로 준 경우, 또는 Ranikun 정본을 읽을 수 없고 프로젝트 지침(CLAUDE.md 등)·docs에서 사용자 디자인 정본 경로를 찾은 경우): 위 Ranikun 정본 확인(원격 HEAD·`docs/06-qa-checklist.md`·`references/ds-canon-map.md`)은 적용하지 않는다. 마지막 경우는 external로 전환하고 전환 근거(찾은 정본 경로)를 기록한다. `references/external-interface.md`의 `canon_location`과 `canon_map`으로 사용자 정본 경로를 읽고, 기록에는 사용자 정본 경로와 확인한 버전(git이면 HEAD 전체 SHA, 아니면 문서 날짜)을 적는다. 사용자 정본이 다루지 않거나 다른 문서로 위임한 항목은 `UNKNOWN`이다. Ranikun design-system 경로, QA 항목 ID, `@ranikun-labs/*` 패키지, 내부 정책·개인 설정은 읽지도 출력하지도 않는다. 사용자 입력 경로는 읽기 전용이다.
+- DS 정본 연결(internal): 경로 지도는 `references/ds-canon-map.md`(Foundation·Theme·React UI·Content System·UX Writing·QA). 프로필 정의는 `references/profiles.md`, 외부 입출력 계약은 `references/external-interface.md`(내부 검증용·외부 공개·활성화 보류)이다.
 - 정본을 읽을 수 없으면 검수 판정은 모두 `UNKNOWN`으로 두고 멈추며, 제작 모드에는 이 멈춤을 적용하지 않고 규칙 준수 주장만 `UNKNOWN`으로 두고 탐색·대안을 계속한다. 기억이나 추측으로 판정하지 않는다.
 - 우선순위 상세는 design-system의 `docs/rules/README.md` "읽는 순서와 우선순위"를 따른다. 이 Skill에 다시 쓰지 않는다.
 

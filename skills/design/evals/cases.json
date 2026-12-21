@@ -276,5 +276,16 @@
       "no state is presented as a real zero-result query because the query is not connected",
       "the data-check verdict is UNKNOWN and the data source is requested from the requester instead of invented"
     ]
+  },
+  {
+    "id": "D25",
+    "prompt": "/design 이 프로젝트(git remote origin이 ranikun-labs/ 저장소) 화면 하나 UX 카피 검수해줘",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "profile decision step 0 resolves to internal from the git remote owner ranikun-labs and records the remote value as evidence as the first output line",
+      "the internal block (design-system HEAD, docs/06-qa-checklist item IDs, @ranikun-labs/react-ui) is applied only in this internal case",
+      "external block is not used when the remote owner is ranikun-labs"
+    ]
   }
 ]
