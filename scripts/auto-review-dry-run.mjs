@@ -20,12 +20,31 @@ import {
 const DRY_TRANSPORT = "dry-run-fake";
 const SECRET_KEY_NAME = /api[_-]?key|secret|token|password/i;
 
+// 중첩 객체·배열까지 재귀로 비밀값 필드명을 찾는다. 반환: 첫 번째 경로 문자열(값은 반환하지 않는다) 또는 null.
+function findSecretKeyPath(value, path = "$") {
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const hit = findSecretKeyPath(value[i], `${path}[${i}]`);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (value && typeof value === "object") {
+    for (const k of Object.keys(value)) {
+      if (SECRET_KEY_NAME.test(k)) return `${path}.${k}`;
+      const hit = findSecretKeyPath(value[k], `${path}.${k}`);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
 // 입력을 검사한다. 실제 호출 경로·비밀값으로 보이는 필드는 파싱 단계에서 거부한다.
 function validateInput(input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("입력은 JSON 객체여야 한다");
-  for (const k of Object.keys(input)) {
-    if (SECRET_KEY_NAME.test(k)) throw new Error(`비밀값으로 보이는 입력 필드 거부(${k}): dry-run 은 비밀값을 받지 않는다`);
-  }
+  const secretPath = findSecretKeyPath(input);
+  // 거부 메시지에는 필드 경로(키 이름)만 쓴다. 값은 어디에도 쓰지 않는다.
+  if (secretPath) throw new Error(`비밀값으로 보이는 입력 필드 거부(${secretPath}): dry-run 은 비밀값을 받지 않는다`);
   if (input.transport !== undefined && input.transport !== DRY_TRANSPORT) {
     throw new Error(`실제 호출 경로 거부(transport=${String(input.transport)}): dry-run 은 ${DRY_TRANSPORT} 만 허용한다`);
   }
@@ -129,7 +148,19 @@ async function main(argv) {
   }
   let input;
   try {
-    input = JSON.parse(readFileSync(args[1], "utf8"));
+    input = readFileSync(args[1], "utf8");
+  } catch {
+    console.error("입력 파일 읽기 실패");
+    return 2;
+  }
+  // RPL-541 MINOR-2: JSON.parse 오류 원문에는 입력 일부가 섞일 수 있으므로 고정 문구만 출력한다.
+  try {
+    input = JSON.parse(input);
+  } catch {
+    console.error("입력 JSON 파싱 실패");
+    return 2;
+  }
+  try {
     validateInput(input);
   } catch (e) {
     console.error(`입력 오류: ${String(e?.message ?? e).split("\n")[0]}`);

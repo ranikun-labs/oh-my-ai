@@ -3,7 +3,7 @@
 // 가짜 transport 만 쓴다. 실제 API 호출·네트워크·API Key 를 쓰지 않는다.
 // 검증 대상: 모드 선택(MANUAL 기본), 실행 전 가드(고정 HEAD·보호 경로·독립성·중복·예산), 실패 분류, 인정 조건(PoC 에서는 인정 안 함).
 import assert from "node:assert/strict";
-import { resolveAutoReviewMode, guardAutoReview, runAutoReview, evaluateEvidenceAcceptance, PROTECTED_AUTO_PATHS } from "./lib/auto-review.mjs";
+import { resolveAutoReviewMode, guardAutoReview, runAutoReview, evaluateEvidenceAcceptance, PROTECTED_AUTO_PATHS, isProtectedAutoPath } from "./lib/auto-review.mjs";
 
 const HEAD = "a".repeat(40);
 const SCOPE = { scope: "PR", id: "123", owner: "owner-login" };
@@ -76,6 +76,27 @@ await check("가드: 보호 경로 목록은 정책 파일 4개를 모두 포함
     assert.ok(PROTECTED_AUTO_PATHS.some((x) => x === p || x === p.replace(/\/$/, "") || p.startsWith(x)), `목록에 없음: ${p}`);
   }
 });
+// RPL-541 보호 경로 정본 교체: 정책 파일(owner_confirm_paths·신뢰 루트·경계 키워드) 기반 판정으로 바뀌어야 한다.
+await check("보호 경로 정본: hooks·review-receipt·workflow·정책 파일은 보호, 일반 문서는 비보호", () => {
+  for (const p of ["hooks/x.sh", "scripts/lib/review-receipt.mjs", ".github/workflows/a.yml", "config/review-policy.json"]) {
+    assert.equal(isProtectedAutoPath(p), true, `보호여야 함: ${p}`);
+  }
+  assert.equal(isProtectedAutoPath("docs/readme.md"), false);
+});
+await check("보호 경로 정본: 정책을 못 읽거나 형식이 틀리면 모든 경로를 보호로 본다(fail-closed)", () => {
+  for (const pol of [null, {}, { delta: {} }, "not-object"]) {
+    assert.equal(isProtectedAutoPath("docs/readme.md", pol), true, `정책 ${JSON.stringify(pol)} 에서 통과함`);
+  }
+});
+await check("보호 경로 정본: 비정규 경로(절대·상위 이동·역슬래시·빈 값)는 보호로 본다", () => {
+  for (const p of ["/etc/x", "../x", "docs\\x.md", "docs//x.md", ""]) {
+    assert.equal(isProtectedAutoPath(p), true, `통과함: ${JSON.stringify(p)}`);
+  }
+});
+await check("보호 경로 정본: 대소문자 변형(Hooks/)도 보호한다", () => {
+  assert.equal(isProtectedAutoPath("Hooks/x.sh"), true);
+});
+
 await check("가드: 변경 파일이 비어 있으면 실행하지 않는다(판정 불가)", () => {
   assert.equal(guardAutoReview(base({ changedPaths: [] })).run, false);
 });
