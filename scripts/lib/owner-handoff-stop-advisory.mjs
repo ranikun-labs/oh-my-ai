@@ -9,13 +9,17 @@ export const OWNER_HANDOFF_WARNING = "[HARNESS:owner-handoff] 실행 가능한 �
 // 질문 문장 키워드 → 필수 Gate(REQUIRED_GATES 와 같은 이름). 하나라도 걸리면 Gate 로 보고 경고하지 않는다(보수 처리).
 const GATE_KEYWORDS = [
   ["main_promotion", /main\s*(으로|에)?\s*(승격|병합|머지)|승격/i],
-  ["secret_or_prod_deploy", /secret|시크릿|비밀값|\bprod\b|프로덕션|PROD|운영\s*(배포|반영|적용)/i],
-  ["protected_path_merge", /보호\s*(경로|규칙|파일)|protected/i],
-  // PR 병합 승인 요청(RPL-555 후속 b). "병합"·"머지"·"merge" 는 어떤 PR 병합이든 Owner 가 정하는 행동으로 본다.
+  // migration 은 RPL-555 Lane C 에서 추가: 운영 DB 변경 가능성이 있어 PR 병합 질문과 함께 와도 Gate 로 본다.
+  ["secret_or_prod_deploy", /secret|시크릿|비밀값|\bprod\b|프로덕션|PROD|운영\s*(배포|반영|적용)|migration|마이그레이션/i],
+  // 신뢰 루트·Owner 확인 대상(config/review-policy.json owner_confirm_paths 계열)을 키워드로도 Gate 로 본다.
+  ["protected_path_merge", /보호\s*(경로|규칙|파일)|protected|신뢰\s*루트|Owner\s*확인\s*대상|owner[_-]confirm|review[-_]policy|\bhooks\/|scripts\/ci\//i],
+  // PR 병합 승인 요청(RPL-555 후속 b). "병합"·"머지"·"merge" 는 Gate 후보다.
+  // 단, 대상이 일반 dev 통합 브랜치로 명시된 병합은 Gate 가 아니다(RPL-555 Lane C, isGeneralIntegrationMerge).
   // "나머지"(the rest)의 "머지"는 병합이 아니므로 제외한다(출시사례5 미탐 원인).
   ["pr_merge", /병합|(?<!나)머지|\bmerge\b/i],
-  // 되돌리기 어려운 git 작업(RPL-555 후속 b): force push, 히스토리 재작성·rebase·amend, hard reset, 브랜치 삭제.
-  ["irreversible_git_op", /force[\s-]*push|포스\s*푸시|히스토리.{0,3}(재작성|변경)|history\s*rewrite|rebase|리베이스|\bamend\b|reset\s*--hard|hard\s*reset|브랜치.{0,4}(삭제|지우)|branch\s*(삭제|delete)/i],
+  // 되돌리기 어려운 git 작업(RPL-555 후속 b): force push, 히스토리 재작성, amend, hard reset, 브랜치 삭제.
+  // rebase 단독은 일반 dev 병합 방식(rebase merge)이므로 Gate 근거에서 뺐다(RPL-555 Lane C).
+  ["irreversible_git_op", /force[\s-]*push|포스\s*푸시|히스토리.{0,3}(재작성|변경)|history\s*rewrite|\bamend\b|reset\s*--hard|hard\s*reset|브랜치.{0,4}(삭제|지우)|branch\s*(삭제|delete)/i],
   ["product_security", /보안|인증|auth/i],
   ["product_decision", /제품\s*(결정|방향)|가격|요금/],
   ["cost_payment", /비용|결제|유료|과금/],
@@ -59,10 +63,22 @@ export function questionSentenceOf(text) {
   return sentences[sentences.length - 1];
 }
 
+// RPL-555 Lane C: 일반 dev 통합 브랜치로 명시된 PR 병합 질문인지 본다. 대상이 dev·develop·통합 브랜치이고
+// main·master·release·승격·프로모션 신호가 없을 때만 true다. 대상이 없으면 애매하므로 false(Gate 유지).
+// "dev-main-flow" 처럼 하이픈으로 이어진 이름은 브랜치가 아니므로 제외한다(lookaround).
+const INTEGRATION_TARGET = /(?<![\w-])(dev|develop)(?![\w-])|통합\s*브랜치/i;
+const PROMOTION_TARGET = /(?<![\w-])(main|master|release)(?![\w-])|승격|릴리즈|promot/i;
+function isGeneralIntegrationMerge(sentence) {
+  return INTEGRATION_TARGET.test(sentence) && !PROMOTION_TARGET.test(sentence);
+}
+
 // 질문 문장 → classifyOwnerAsk 입력. 키워드로 gate 를 추정하고, 없으면 실행 제안형 routine 으로 본다.
 export function askFromSentence(sentence) {
   for (const [gate, pattern] of GATE_KEYWORDS) {
-    if (pattern.test(sentence)) return { kind: "gate", inApprovedScope: true, gate };
+    if (!pattern.test(sentence)) continue;
+    // 일반 dev 통합 브랜치 병합만 pr_merge Gate 에서 뺀다. 다른 Gate 키워드는 계속 이 루프에서 잡힌다.
+    if (gate === "pr_merge" && isGeneralIntegrationMerge(sentence)) continue;
+    return { kind: "gate", inApprovedScope: true, gate };
   }
   if (BLOCK_KEYWORDS.test(sentence)) return { kind: "permission", inApprovedScope: true };
   if (CHOICE_KEYWORDS.test(sentence)) return { kind: "choice", inApprovedScope: true };

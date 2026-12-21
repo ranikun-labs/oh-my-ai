@@ -167,6 +167,24 @@ ok("OH-SKILL dev-main-flow가 §6.2.2를 참조한다 (One Owner decision bundle
   assert.ok(section.includes("§6.2.2") || section.includes("6.2.2"), "section must reference communication-spec §6.2.2");
 });
 
+// RPL-555 Lane C: Stop 문장 판정(askFromSentence→classifyOwnerAsk)이 병합 질문을 가르는지 검사한다.
+// 일반 dev 통합 브랜치 병합은 execute(경고), main 승격·보호 규칙·force push·migration은 bundle_gate다.
+const advisory = await import("./lib/owner-handoff-stop-advisory.mjs");
+const decisionOf = (sentence) => needMod().classifyOwnerAsk(advisory.askFromSentence(sentence)).decision;
+ok("OH-RPL555 일반 dev 병합 질문은 execute(묻지 않고 실행, Gate 아님)", () => {
+  assert.equal(decisionOf("PR #590을 dev에 병합할까요?"), "execute");
+  assert.equal(decisionOf("PR #590을 rebase merge로 dev에 병합할까요?"), "execute");
+});
+ok("OH-RPL555 main 승격·보호 규칙·force push·migration 병합은 bundle_gate(Gate 유지)", () => {
+  assert.equal(decisionOf("dev → main 승격 PR을 병합할까요?"), "bundle_gate");
+  assert.equal(decisionOf("보호 규칙 파일이 바뀐 PR 병합을 승인해 주시겠습니까?"), "bundle_gate");
+  assert.equal(decisionOf("force push 해도 될까요?"), "bundle_gate");
+  assert.equal(decisionOf("migration이 포함된 PR을 dev에 병합할까요?"), "bundle_gate");
+});
+ok("OH-RPL555 대상 브랜치가 없는 PR 병합은 애매하므로 bundle_gate", () => {
+  assert.equal(decisionOf("PR #590을 병합할까요?"), "bundle_gate");
+});
+
 ok("OH-SKILL adaptive-goal-closure가 §6.2.2를 참조한다 (Stop 항목)", () => {
   const text = read("skills/adaptive-goal-closure/SKILL.md");
   const line = text.split("\n").find((l) => l.includes("**Stop:**"));

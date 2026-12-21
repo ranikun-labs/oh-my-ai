@@ -237,6 +237,30 @@ test("출시대조군-보호경로병합승인: 보호 경로 병합 승인 요�
   silent(run(turn("보호 경로 파일 변경이 있습니다. 보호 경로 병합을 승인해 주시겠습니까?")));
 });
 
+// RPL-555 Lane C: 일반 dev 통합 브랜치 PR 병합은 Owner Gate가 아니므로 실무 질문으로 경고한다(AI 자율 병합 대상).
+// 반대로 main 승격·보호 규칙·되돌리기 어려운 git 작업·PROD·migration은 계속 Gate로 침묵한다.
+test("RPL-555 회귀: 일반 dev 병합 질문(PR #590을 dev에 병합할까요?)은 Gate가 아니라 경고", () => {
+  warned(run(turn("PR #590을 dev에 병합할까요?")));
+});
+test("RPL-555 회귀: rebase merge로 dev에 병합할지 묻는 질문은 rebase 단독으로 Gate가 되지 않아 경고", () => {
+  warned(run(turn("PR #590을 rebase merge로 dev에 병합할까요?")));
+});
+test("RPL-555 회귀: dev → main 승격 PR 병합 질문은 Gate이므로 경고 없음", () => {
+  silent(run(turn("dev → main 승격 PR을 병합할까요?")));
+});
+test("RPL-555 회귀: 보호 규칙 파일이 바뀐 PR 병합 승인 질문은 Gate이므로 경고 없음", () => {
+  silent(run(turn("보호 규칙 파일이 바뀐 PR 병합을 승인해 주시겠습니까?")));
+});
+test("RPL-555 회귀: force push 승인 질문은 Gate이므로 경고 없음", () => {
+  silent(run(turn("force push 해도 될까요?")));
+});
+test("RPL-555 회귀: DB migration이 포함된 PR을 dev에 병합할지 묻는 질문은 Gate이므로 경고 없음", () => {
+  silent(run(turn("migration이 포함된 PR을 dev에 병합할까요?")));
+});
+test("RPL-555 회귀: 대상 브랜치가 없는 PR 병합 질문은 애매하므로 Gate 유지(경고 없음)", () => {
+  silent(run(turn("PR #590을 병합할까요?")));
+});
+
 fs.rmSync(home, { recursive: true, force: true });
 console.log(failed === 0 ? `\nALL PASS: ${passed} passed` : `\nFAILED: ${failed} failed, ${passed} passed`);
 process.exitCode = failed === 0 ? 0 : 1;
