@@ -35,14 +35,16 @@ const REDIRECT_HEADERS = (location) => ({ location, "cache-control": "no-store",
 /**
  * 해제 시작 핸들러.
  * @param {object} deps
- * @param {string} deps.clientId 설정된 클라이언트 식별자. 다른 값은 거부한다.
+ * @param {string} [deps.clientId] 설정된 클라이언트 식별자 하나(clientIds가 없을 때 쓴다). 다른 값은 거부한다.
+ * @param {string[]} [deps.clientIds] 해제를 허용할 클라이언트 식별자 목록(RPL-605: claude.ai·ChatGPT 각각). 목록 밖 값은 거부한다.
  * @param {{send: Function}} deps.client DynamoDB 문서 클라이언트
  * @param {object} deps.commands DynamoDB 명령 묶음(PutCommand 필요)
  * @param {string} deps.tableName 토큰(oauth-state) 테이블
  * @param {() => number} deps.now 시계(초)
  */
-export function createDisconnectStart({ clientId, client, commands, tableName, now, returnUrl, newUid = () => newBindSecret(), newSecret = newBindSecret }) {
-  if (typeof clientId !== "string" || clientId === "") throw new Error("클라이언트 식별자가 없다");
+export function createDisconnectStart({ clientId, clientIds, client, commands, tableName, now, returnUrl, newUid = () => newBindSecret(), newSecret = newBindSecret }) {
+  const allowed = clientIds === undefined ? [clientId] : clientIds;
+  if (!Array.isArray(allowed) || allowed.length === 0 || allowed.some((c) => typeof c !== "string" || c === "")) throw new Error("클라이언트 식별자가 없다");
   if (!client || typeof client.send !== "function" || typeof tableName !== "string" || tableName === "") throw new Error("해제 시작 저장소가 없다");
   return async function disconnectStart({ method, query, headers }) {
     if (method !== "GET") return json(405, { error: "method_not_allowed" });
@@ -51,7 +53,7 @@ export function createDisconnectStart({ clientId, client, commands, tableName, n
     const params = new URLSearchParams(String(query ?? "").replace(/^\?/, ""));
     const reqClient = params.get("clientId");
     const disconnectKey = params.get("disconnectKey");
-    if (reqClient !== clientId || !wellFormedField(disconnectKey)) return json(400, { error: "invalid_request" });
+    if (reqClient === null || !allowed.includes(reqClient) || !wellFormedField(disconnectKey)) return json(400, { error: "invalid_request" });
 
     const existing = readCookie(headers, BIND_COOKIE_NAME);
     const reuse = isWellFormedBindCookie(existing);
@@ -64,7 +66,7 @@ export function createDisconnectStart({ clientId, client, commands, tableName, n
         Item: {
           pk: `${DISCONNECT_INTERACTION_PREFIX}${uid}`,
           purpose: "disconnect",
-          clientId,
+          clientId: reqClient, // RPL-605: 허용 목록에서 확인한 클라이언트(claude.ai 또는 ChatGPT)
           disconnectKey,
           bindSecretHash: storedBindSecretHash(secret),
           createdAt: at,
