@@ -165,5 +165,5 @@ Owner 조건(지켜야 하는 경계):
 - 기록은 사용자 로컬 상태 `${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/auto-review-advisory/<owner>/<repo>/pr-<N>.jsonl`에만 쓴다.
 - 실패 장부(`scripts/lib/failure-ledger.mjs`)는 연결하지 않았다(NOT_RUN). 이 모듈은 저장소 안 `diagnostics/failure-ledger.json`에 쓰므로 사용자 로컬 상태 원칙과 맞지 않는다.
 
-정식 영수증 승격:
-- advisory 기록을 정식 검수 영수증으로 승격하는 것은 별도 판정이다. 실제 증거(강도 관측, 예산 출처)와 기존 계약의 정합성을 검증한 뒤 Owner가 따로 결정한다. 이 절은 승격을 허용하지 않는다.
+정식 검수 기록 승격(영수증 체계는 RPL-401로 제거됨):
+- advisory 기록을 정식 검수 기록으로 승격하는 것은 별도 판정이다. 실제 증거(강도 관측, 예산 출처)와 기존 계약의 정합성을 검증한 뒤 Owner가 따로 결정한다. 이 절은 승격을 허용하지 않는다.

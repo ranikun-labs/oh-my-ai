@@ -35,11 +35,11 @@ Ranikun 기본 동작을 유지한다. 정책 파일의 값은 코드 기본값�
 병합 판정은 신뢰 기준 `origin/dev`의 버전을 읽는다(`BASE_REF`, `scripts/lib/merge-boundary.mjs`). PR head의 수정본은 병합 판정에 쓰지 않는다.
 정책 파일 자체가 `owner_confirm_paths` 대상이므로, 정책 값을 바꾸는 PR도 Owner 확인을 거친다.
 
-- `integration_branches`: 저장소별 통합 브랜치 목록(`config/review-policy.json` 4행). 기본값은 `["dev"]`.
-- `merge_methods.integration`: 통합 브랜치 병합 방식(33행). 값은 `rebase`만 유효하다.
-- `integration_path_guard.repos.<repo>.allow_globs`: 경로 허용 목록(11행). `platform-infra`는 `docs/**`, `README.md`만 허용한다. 목록 밖 파일이 있으면 Owner 확인 대상이다.
-- `owner_approval.repos.<repo>.logins`: Owner 승인 병합 켜기(18행). 빈 목록은 꺼짐이며, 이 경우 AI는 병합하지 않고 Owner가 직접 병합한다.
-- `delta.boundary_paths`, `delta.owner_confirm_paths`, `delta.owner_confirm_exceptions`: 경계 파일과 Owner 확인 경로 목록(125행, 158행, 198행). 실제 판정 정본은 코드(`isOwnerConfirmPath`, `scripts/lib/merge-boundary.mjs`)다. 문장과 코드가 다르면 더 엄격한 쪽을 따른다.
+- `integration_branches`: 저장소별 통합 브랜치 목록. 기본값은 `["dev"]`.
+- `merge_methods.integration`: 통합 브랜치 병합 방식. 값은 `rebase`만 유효하다.
+- `integration_path_guard.repos.<repo>.allow_globs`: 경로 허용 목록. `platform-infra`는 `docs/**`, `README.md`만 허용한다. 목록 밖 파일이 있으면 Owner 확인 대상이다.
+- `owner_approval.repos.<repo>.logins`: Owner 승인 병합 켜기. 빈 목록은 꺼짐이며, 이 경우 AI는 병합하지 않고 Owner가 직접 병합한다.
+- `delta.boundary_paths`, `delta.owner_confirm_paths`, `delta.owner_confirm_exceptions`: 경계 파일과 Owner 확인 경로 목록. 실제 판정 정본은 코드(`isOwnerConfirmPath`, `scripts/lib/merge-boundary.mjs`)다. 문장과 코드가 다르면 더 엄격한 쪽을 따른다.
 
 규칙:
 
@@ -86,8 +86,8 @@ Ranikun 기본 동작을 유지한다. 정책 파일의 값은 코드 기본값�
 | `instructions/execution-policy.md` | 87-96 | 모든 레벨의 고정 목록 |
 | `instructions/execution-policy.md` | 174-190 | S/O/U 분류와 우선순위 (요약 정본) |
 | `instructions/harness.md` | 66-73 | 보고만 하는 병합, 보호 목록, Owner 확인 조건 |
-| `config/review-policy.json` | 4, 11, 18, 25, 33, 36 | O 값 (통합 브랜치, 경로 허용, Owner 승인, 외부 검수, 병합 방식, 증거 모드) |
-| `config/review-policy.json` | 125, 158, 198 | 경계 파일, Owner 확인 경로, 예외 목록 |
+| `config/review-policy.json` | `integration_branches`, `integration_path_guard`, `owner_approval`, `merge_methods` | O 값 (통합 브랜치, 경로 허용, Owner 승인, 병합 방식) |
+| `config/review-policy.json` | `delta.boundary_paths`, `delta.owner_confirm_paths`, `delta.owner_confirm_exceptions` | 경계 파일, Owner 확인 경로, 예외 목록 |
 | `scripts/lib/merge-boundary.mjs` | (줄 번호 생략) | 기준 표, fail-safe 기준, 병합 방식, 승격 이름 규칙, `BASE_REF` |
 | `scripts/lib/merge-boundary.mjs` | (줄 번호 생략) | 정책 로딩, 병합 방식 파싱, 통합 base 판정, Owner 확인 경로 판정 |
 | `scripts/lib/merge-boundary-guard.mjs` | (줄 번호 생략) | 통합 브랜치 병합 방식 검사, 순수 동기화 예외 |
@@ -98,4 +98,3 @@ Ranikun 기본 동작을 유지한다. 정책 파일의 값은 코드 기본값�
 ## 미확인
 
 - 승인 레벨이 병합 전 Owner 질문 범위를 정하는 방식과 "U는 병합 게이트에 영향 없음" 문장의 정확한 경계는 이 문서에서 한 문장으로 확정하지 않았다.
-- 정책 파일의 `evidence_mode`와 `external_review` 값이 실제 병합 판정에 쓰이는 전체 경로는 이 문서에서 추적하지 않았다. 문서는 값의 위치와 기본값만 정리한다.
