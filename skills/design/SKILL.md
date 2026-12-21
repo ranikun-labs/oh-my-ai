@@ -77,6 +77,23 @@ metadata:
   - 원격 최신이 바뀌어도 승인 버전을 자동으로 올리지 않는다. 승격은 Owner 결정 기록이 있을 때만 한다.
 - **근거 검사 스크립트(경고 전용)**: oh-my-ai 저장소의 `scripts/design-evidence-check.mjs`로 결과 파일 존재, sha256 일치, PASS 근거, DS 버전 구분 표기를 확인한다. `node scripts/design-evidence-check.mjs <산출물 디렉터리> <기록 파일>`. 경고만 내며 PASS 판정이나 독립 검수를 대체하지 않는다.
 
+### 3.5 실행 자산 연결 (내부 판정일 때만)
+
+- 적용 범위: 산출물이 ranikun-labs 제품(Finance·Carelog·Dev AI)의 화면·문구·에셋이고, 사용자가 외부 프로젝트라고 말하지 않은 경우에만 이 절을 쓴다. 외부 산출물이면 이 표의 경로와 자산 이름을 산출물과 근거 기록에 쓰지 않는다.
+- 경로는 design-system 저장소 기준 상대 경로만 쓴다. 제안 문서(`docs/proposals/`)는 비규범이다. 이 경로의 자동 검사 PASS는 시각·콘텐츠 품질 PASS가 아니며, 판정은 §4 규칙으로 한다.
+
+| 단계 | 읽을 정본 (design-system 기준) | 실행 자산 | 남길 증거 |
+|------|------|------|------|
+| 1. 탐색 | `docs/rules/README.md`, 주제별 `docs/rules/*.md` | 없음(읽기만) | 탐색 기록의 규칙 경로 |
+| 2. 기존 확인 | `docs/cases/README.md` (해당 주제만) | 없음 | 중복·충돌 기록 |
+| 4. 대안 | `docs/proposals/2026-12-ds-v2/explore/exploration.md` (비교 방법, 제안) | 없음 | 대안별 화면·폭·모드·데이터 고정 기록 |
+| 5. 콘텐츠 제작 | `docs/proposals/2026-12-ds-v2/content/design/content-design-system.md`, `docs/proposals/2026-12-ds-v2/content/design/rule-execution-map.md` (규칙→실행 위치 표) | `docs/proposals/2026-12-ds-v2/content/verify.js` (1회 렌더: 넘침·대비·JS 오류) | 실행 날짜, 명령, 요약 수치. 미실행이면 NOT_RUN과 사유 |
+| 6. 실제 관찰 | `docs/proposals/2026-12-ds-v2/content/responsive/` 폴더 안 측정 기준 | `docs/proposals/2026-12-ds-v2/content/responsive/measure.js` (1회 실행, 설치된 playwright 경로 필요) | `results.json`·`summary.json`의 sha256 |
+| 검수 3. 판정 | `docs/06-qa-checklist.md`, `docs/rules/README.md` | 자동 항목은 검사 명령·테스트 결과 | 항목 ID, 등급, 검증 방법, 관찰 근거 |
+| 제작·검수 공통 기록 | 없음 | `scripts/design-evidence-check.mjs` (oh-my-ai, 경고 전용) | 경고 출력과 결과 파일 sha256 |
+
+- 실행 자산을 못 돌리면 `NOT_RUN`으로 적고 사유를 쓴다. 측정 결과 파일을 근거로 인용하기 전에 실행 날짜와 명령을 같이 적는다.
+
 ## 4. 검수 모드
 
 1. 대상 고정: 화면 종류(빈 화면·온보딩·제품 소개·프로모션·업무 화면 등), 문구, 에셋, 확인 대상 폭과 모드를 적는다.
