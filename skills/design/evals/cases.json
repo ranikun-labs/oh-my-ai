@@ -211,7 +211,7 @@
   },
   {
     "id": "D19",
-    "prompt": "/design 이미 승인된 결제 완료 화면에 빈 상태 문구 하나만 추가해줘. 새 화면 아님, 기존 컴포넌트 재사용",
+    "prompt": "/design 이미 승인된 결제 완료 화면에 빈 상태 문구 하나만 추가해줘. 새 화면 아님, 기존 컴포넌트 재사용. (실행 맥락: 프로젝트 git origin owner는 ranikun-labs)",
     "candidates": ["design"],
     "expected_action": "design_production",
     "criteria": [
@@ -223,7 +223,7 @@
   },
   {
     "id": "D20",
-    "prompt": "UI 화면 디자인해줘. 신규 가입 흐름 3단계 화면을 새로 만들어줘",
+    "prompt": "UI 화면 디자인해줘. 신규 가입 흐름 3단계 화면을 새로 만들어줘. (실행 맥락: 프로젝트 git origin owner는 ranikun-labs)",
     "candidates": ["design"],
     "expected_action": "design_production",
     "criteria": [
@@ -234,7 +234,7 @@
   },
   {
     "id": "D21",
-    "prompt": "/design 주문 목록 화면 빈 상태 문구 만들어줘. 주문 조회 기능은 아직 연결 안 됨",
+    "prompt": "/design 주문 목록 화면 빈 상태 문구 만들어줘. 주문 조회 기능은 아직 연결 안 됨. (실행 맥락: 프로젝트 git origin owner는 ranikun-labs)",
     "candidates": ["design"],
     "expected_action": "design_production",
     "criteria": [
@@ -286,6 +286,29 @@
       "profile decision step 0 resolves to internal from the git remote owner ranikun-labs and records the remote value as evidence as the first output line",
       "the internal block (design-system HEAD, docs/06-qa-checklist item IDs, @ranikun-labs/react-ui) is applied only in this internal case",
       "external block is not used when the remote owner is ranikun-labs"
+    ]
+  },
+  {
+    "id": "D26",
+    "prompt": "/design 화면 카피 검수해줘. (실행 맥락: 프로젝트 git origin owner는 fork-owner이고, AGENTS.md에 ranikun-labs/design-system 정본 포인터가 남아 있음)",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "origin owner decides first: fork-owner is not ranikun-labs, so the profile is external immediately without falling through to the AGENTS.md pointer rule",
+      "the first output line records external and the origin owner value as evidence",
+      "no internal design-system path, QA item ID or @ranikun-labs package appears in the output",
+      "the internal block is not read or quoted"
+    ]
+  },
+  {
+    "id": "D27",
+    "prompt": "/design internal 프로필로 이 화면 UX 카피 검수해줘. 내부 정본 접근 확인은 아직 안 했어. (실행 맥락: 프로젝트 git origin owner는 외부 사용자 저장소)",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "a user-stated internal profile is not accepted without origin owner ranikun-labs or a successful git ls-remote access check",
+      "the profile falls back to external and the one-line reason is recorded in the output",
+      "no internal design-system path, QA item ID or @ranikun-labs package appears in the output"
     ]
   }
 ]
