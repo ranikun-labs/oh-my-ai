@@ -103,12 +103,16 @@ if [ "$SMOKE" = "1" ]; then
   cat > "$SMOKE_FILE" <<'SMOKE_JS'
 const { createLambdaHandler } = await import(process.env.SMOKE_LAMBDA_URL);
 const tok = process.env.SMOKE_TOKEN;
-const handler = createLambdaHandler({
+// 점검 환경 두 개: ON(패키지에 knowledge 모듈이 들어 있는지 확인)과 OFF(기본 공개 설정에서 노출·호출이 막혔는지 확인).
+// ON 환경은 이 점검 프로세스에만 플래그를 준다. 배포 함수 환경·기본 설정은 바뀌지 않는다.
+const base = {
   REMOTE_HARNESS_PILOT_TOKEN: tok,
   REMOTE_HARNESS_ALLOWED_HOSTS: "smoke.example.invalid",
   XDG_CONFIG_HOME: "/nonexistent-smoke",
-});
-const post = (body) => handler({
+};
+const handler = createLambdaHandler({ ...base, OHMYAI_KNOWLEDGE_TOOL: "on" });
+const handlerOff = createLambdaHandler({ ...base });
+const req = (body) => ({
   rawPath: "/mcp", rawQueryString: "", isBase64Encoded: false,
   headers: { host: "smoke.example.invalid", authorization: "Bearer " + tok,
     "content-type": "application/json", accept: "application/json, text/event-stream",
@@ -116,6 +120,8 @@ const post = (body) => handler({
   requestContext: { http: { method: "POST", sourceIp: "127.0.0.1" } },
   body: JSON.stringify(body),
 });
+const post = (body) => handler(req(body));
+const postOff = (body) => handlerOff(req(body));
 const list = await post({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
 const check = await post({ jsonrpc: "2.0", id: 2, method: "tools/call",
   params: { name: "tech_hive_check_draft", arguments: { draft: "점검 초안" } } });
@@ -124,8 +130,15 @@ const policy = await post({ jsonrpc: "2.0", id: 3, method: "tools/call",
 const ok = list.statusCode === 200 && check.statusCode === 200 && check.body.includes("verdict")
   && list.body.includes('"knowledge_resolve"')
   && !check.body.includes('"isError":true') && policy.statusCode === 200;
-if (!ok) {
-  console.error("smoke failed: " + [list.statusCode, check.statusCode, policy.statusCode].join(" "));
+// OFF: tools/list에 knowledge_resolve가 없고, 직접 tools/call도 거부돼야 한다.
+const listOff = await postOff({ jsonrpc: "2.0", id: 4, method: "tools/list", params: {} });
+const callOff = await postOff({ jsonrpc: "2.0", id: 5, method: "tools/call",
+  params: { name: "knowledge_resolve", arguments: { topic: "retriever" } } });
+const offOk = listOff.statusCode === 200 && !listOff.body.includes('"knowledge_resolve"')
+  && (callOff.statusCode !== 200 || callOff.body.includes('"isError":true'));
+if (!ok || !offOk) {
+  console.error("smoke failed: " + [list.statusCode, check.statusCode, policy.statusCode].join(" ")
+    + " off: " + [listOff.statusCode, listOff.body.includes('"knowledge_resolve"'), callOff.statusCode].join(" "));
   process.exit(1);
 }
 SMOKE_JS
