@@ -379,6 +379,35 @@ test("ON: OAUTH_ORIGIN과 OAUTH_DISCONNECT_RETURN_URL을 함께 주면 13개가 
   assert.equal(r2.calls, "");
 });
 
+// RPL-605: ChatGPT 클라이언트 식별자는 배포 때마다 함수 환경을 통째로 쓰므로 스크립트가 받아야 다음 배포에 지워지지 않는다.
+const CHATGPT_ID = "test-chatgpt-client";
+test("ON: OAUTH_CHATGPT_CLIENT_ID를 주면 함수 환경에 넣고, 값은 stdout·stderr·호출 인자에 나오지 않는다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { extraEnv: { OAUTH_CHATGPT_CLIENT_ID: CHATGPT_ID } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.includes(CHATGPT_ID) || r.stderr.includes(CHATGPT_ID) || r.calls.includes(CHATGPT_ID), false);
+  const env = JSON.parse(fs.readFileSync(path.join(ctx.state, "last-env.json"), "utf8"));
+  assert.deepEqual(Object.keys(env.Variables).sort(), [...REQUIRED_ENV, "OAUTH_CHATGPT_CLIENT_ID"].sort());
+  assert.equal(env.Variables.OAUTH_CHATGPT_CLIENT_ID, CHATGPT_ID);
+});
+
+test("ON: OAUTH_CHATGPT_CLIENT_ID를 주지 않으면 함수 환경에 넣지 않는다 (ChatGPT 꺼짐 상태 유지)", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT]);
+  assert.equal(r.status, 0, r.stderr);
+  const env = JSON.parse(fs.readFileSync(path.join(ctx.state, "last-env.json"), "utf8"));
+  assert.equal("OAUTH_CHATGPT_CLIENT_ID" in env.Variables, false);
+});
+
+test("ON: OAUTH_CHATGPT_CLIENT_ID가 형식 오류이거나 OAUTH_CLIENT_ID와 같으면 AWS 호출 없이 중단한다", () => {
+  for (const bad of ["bad.chatgpt", "has space", "a".repeat(65), CLIENT_ID]) {
+    const ctx = setup();
+    const r = run(ctx, ["deploy", "--account", ACCOUNT], { extraEnv: { OAUTH_CHATGPT_CLIENT_ID: bad } });
+    assert.notEqual(r.status, 0, bad);
+    assert.equal(r.calls, "", `${bad}: AWS 호출이 있었다`);
+  }
+});
+
 test("ON: 배포 뒤 Description의 src가 이번 HEAD와 다르면 실패한다 (SHA 확인)", () => {
   const ctx = setup();
   // 함수가 설명을 저장하지 않는 상황(FAKE_DESC_STICKY=1)을 만든다. 확인 단계가 다른 값을 잡아야 한다.

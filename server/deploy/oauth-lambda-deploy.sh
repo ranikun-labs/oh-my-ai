@@ -13,7 +13,8 @@
 # - 환경변수는 RPL-448 조립(server/oauth/assemble.mjs)이 읽는 이름만 넣는다. 필수 11개 + 연결 해제용 선택 2개. 값은 출력하지 않는다.
 #   필수: OAUTH_ISSUER OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM
 #         OAUTH_CONSENT_PATH(상호작용 주소 기준) OAUTH_IDENTITY_LOGIN_URL(Identity 로그인 주소, https, query 없음) OAUTH_HANDOFF_TABLE(Identity 핸드오프 테이블, RPL-447 G3)
-#   선택(둘이 함께): OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL. 비밀값은 넣지 않는다. 키는 SSM Parameter 이름으로만 전달한다.
+#   선택(둘이 함께): OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL.
+#   선택: OAUTH_CHATGPT_CLIENT_ID (RPL-605, ChatGPT 전용 클라이언트. 값이 있을 때만 함수 환경에 넣는다. 없으면 ChatGPT는 꺼진 상태). 비밀값은 넣지 않는다. 키는 SSM Parameter 이름으로만 전달한다.
 # - 패키지는 git HEAD에 있는 server/oauth와 server/package*.json만 담는다. 커밋되지 않은 변경이 있으면 배포하지 않는다.
 # - 함수 Description에 src=<git HEAD SHA>를 남기고 배포 뒤 그 값을 확인한다.
 #
@@ -77,6 +78,7 @@ OAUTH_DISCONNECT_RETURN_URL="${OAUTH_DISCONNECT_RETURN_URL:-}"
 OAUTH_CONSENT_PATH="${OAUTH_CONSENT_PATH:-}"                # 상호작용 주소 기준 경로(예: /oauth/interaction). 값은 운영 설정에서 받는다
 OAUTH_IDENTITY_LOGIN_URL="${OAUTH_IDENTITY_LOGIN_URL:-}"    # Identity 로그인 주소(https, query·fragment 없음). 코드에 기본값 없음
 OAUTH_HANDOFF_TABLE="${OAUTH_HANDOFF_TABLE:-}"              # Identity 핸드오프 테이블 이름
+OAUTH_CHATGPT_CLIENT_ID="${OAUTH_CHATGPT_CLIENT_ID:-}"      # RPL-605: ChatGPT 전용 클라이언트 식별자(선택). 값이 없으면 함수 환경에 넣지 않는다
 
 usage() {
   cat <<'EOF'
@@ -85,7 +87,7 @@ usage() {
   --account A        AWS 계정 ID (또는 LAMBDA_PILOT_ACCOUNT)
   --region R         리전, 기본 ap-northeast-2 (또는 LAMBDA_PILOT_REGION)
   --profile P        AWS 프로필 (또는 LAMBDA_PILOT_PROFILE)
-환경변수(값은 출력하지 않는다): 필수 OAUTH_ISSUER(기본 https://oauth.devai.ranikunlabs.com) OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM OAUTH_CONSENT_PATH OAUTH_IDENTITY_LOGIN_URL OAUTH_HANDOFF_TABLE, 선택 OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL
+환경변수(값은 출력하지 않는다): 필수 OAUTH_ISSUER(기본 https://oauth.devai.ranikunlabs.com) OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM OAUTH_CONSENT_PATH OAUTH_IDENTITY_LOGIN_URL OAUTH_HANDOFF_TABLE, 선택 OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL OAUTH_CHATGPT_CLIENT_ID
 EOF
 }
 
@@ -171,6 +173,11 @@ validate_inputs() {
   [[ "$OAUTH_RESOURCE_ID" =~ ^https://[A-Za-z0-9._/-]+$ ]] || die "환경변수 OAUTH_RESOURCE_ID가 없거나 https URL 형식이 아닙니다 (값은 출력하지 않음)."
   [[ "$OAUTH_ISSUER" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "환경변수 OAUTH_ISSUER가 https origin 형식이 아닙니다 (값은 출력하지 않음)."
   [[ "$OAUTH_CLIENT_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "환경변수 OAUTH_CLIENT_ID가 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
+  # RPL-605: 선택 변수. 배포 때마다 함수 환경을 통째로 쓰므로 여기서 받지 않으면 다음 배포에 ChatGPT 설정이 지워진다.
+  if [ -n "$OAUTH_CHATGPT_CLIENT_ID" ]; then
+    [[ "$OAUTH_CHATGPT_CLIENT_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "환경변수 OAUTH_CHATGPT_CLIENT_ID의 형식이 올바르지 않습니다 (값은 출력하지 않음)."
+    [ "$OAUTH_CHATGPT_CLIENT_ID" != "$OAUTH_CLIENT_ID" ] || die "환경변수 OAUTH_CHATGPT_CLIENT_ID가 OAUTH_CLIENT_ID와 같습니다 (값은 출력하지 않음)."
+  fi
   [[ "$OAUTH_CONSENT_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_CONSENT_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
   [[ "$OAUTH_HANDOFF_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_HANDOFF_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
   # 상호작용 주소 기준 경로: 슬래시로 나뉜 영문·숫자·-·_ 조각만 쓴다(query·fragment·.. 없음).
@@ -336,6 +343,9 @@ write_env_file() {
       printf '"OAUTH_TOKEN_TABLE":"%s","OAUTH_ACCOUNT_STATUS_TABLE":"%s","OAUTH_CONSENT_TABLE":"%s",' "$OAUTH_TOKEN_TABLE" "$OAUTH_ACCOUNT_STATUS_TABLE" "$OAUTH_CONSENT_TABLE"
       printf '"OAUTH_PROVIDER_JWK_PARAM":"%s","OAUTH_COOKIE_KEYS_PARAM":"%s",' "$OAUTH_PROVIDER_JWK_PARAM" "$OAUTH_COOKIE_KEYS_PARAM"
       printf '"OAUTH_CONSENT_PATH":"%s","OAUTH_IDENTITY_LOGIN_URL":"%s","OAUTH_HANDOFF_TABLE":"%s"' "$OAUTH_CONSENT_PATH" "$OAUTH_IDENTITY_LOGIN_URL" "$OAUTH_HANDOFF_TABLE"
+      if [ -n "$OAUTH_CHATGPT_CLIENT_ID" ]; then
+        printf ',"OAUTH_CHATGPT_CLIENT_ID":"%s"' "$OAUTH_CHATGPT_CLIENT_ID"
+      fi
       if [ -n "$OAUTH_ORIGIN" ]; then
         printf ',"OAUTH_ORIGIN":"%s","OAUTH_DISCONNECT_RETURN_URL":"%s"' "$OAUTH_ORIGIN" "$OAUTH_DISCONNECT_RETURN_URL"
       fi
