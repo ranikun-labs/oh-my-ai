@@ -1,10 +1,13 @@
 # 검수 판정 출력 형식
 
-한 항목당 한 줄. 항목 ID 기준으로 정렬한다.
+한 항목당 한 줄. 판정 키 기준으로 정렬한다.
+
+판정 키(표의 '항목 ID' 칸): 정본에 항목 ID가 있으면 그 ID(internal의 `docs/06-qa-checklist.md` ID 등), 없으면 `정본 경로 § 절 제목`이다. external은 항상 두 번째 형식을 쓴다. 표 헤더 이름은 검사기 호환을 위해 '항목 ID'로 유지한다.
 
 | 항목 ID | 규칙 경로 | 등급 | 검증 방법 | 근거 | 판정 |
 |---|---|---|---|---|---|
 | D3 | `docs/06-qa-checklist.md` D3, `docs/rules/decoration.md` §1 | 필수 | 수동(사람 판정) | 화면 종류와 렌더 화면 대조 관찰(`evidence.md` 틀) | PASS / FAIL / 예외(README 근거) / NOT_RUN / UNKNOWN |
+| `<사용자 정본 경로> § <절 제목>` (external 예) | `<사용자 정본 경로>` § `<절 제목>` | 정본 등급 그대로 또는 `UNKNOWN`(등급 없음) | 수동 관찰 | 렌더 캡처 위치, 폭, 모드와 정본 절 원문 대조 | PASS / FAIL / NOT_RUN / UNKNOWN(정본 절 없음 또는 위임) |
 | 장식 오인 점검 | `references/graphic.md` 판단 순서 5 (정본 항목 ID 없으면 `UNKNOWN`으로 표기) | 정본 등급 그대로 | 수동 관찰 | 렌더 캡처 위치와 로딩·아바타·버튼과 대조한 관찰 | PASS / FAIL / NOT_RUN / UNKNOWN |
 
 규칙:
