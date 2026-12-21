@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { allReposUnreachable, applyRootOverride, RECORDED_ROOT } from '../evals/knowledge-resolve/eval-runner-lib.mjs';
+import { allReposUnreachable, applyRootOverride, nonAccessStates, RECORDED_ROOT, resolveRootOverride } from '../evals/knowledge-resolve/eval-runner-lib.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 let failures = 0;
@@ -56,6 +56,27 @@ check('모든 coverage가 unreachable이면 true', () => {
 check('하나라도 ok면 false (결과 0건인 정상 실행과 구분)', () => {
   const out = JSON.stringify({ coverage: { a: { state: 'unreachable' }, b: { state: 'ok' } }, results: [] });
   assert.equal(allReposUnreachable(out), false);
+});
+
+check('상대 경로 --root는 한 번 절대 경로로 정규화되고, 확인·실행이 같은 값을 쓴다', () => {
+  const abs = resolveRootOverride('docs-root', '/work/runner-cwd');
+  assert.equal(abs, '/work/runner-cwd/docs-root');
+  const r = applyRootOverride(['--root', RECORDED_ROOT], abs);
+  assert.deepEqual(r.args, ['--root', '/work/runner-cwd/docs-root']);
+  assert.equal(resolveRootOverride('/abs/docs', '/work/runner-cwd'), '/abs/docs');
+});
+
+check('offline·stale_clone만 있으면 접근 불가가 아니다(일시적 연결 문제는 따로 표시)', () => {
+  const out = JSON.stringify({ coverage: { a: { state: 'offline' }, b: { state: 'stale_clone' } } });
+  assert.equal(allReposUnreachable(out), false);
+  assert.deepEqual(nonAccessStates(out), ['offline', 'stale_clone']);
+});
+
+check('drift·remote_mismatch 등은 접근 불가가 아니고, unreachable만 접근 불가로 센다', () => {
+  const out = JSON.stringify({ coverage: { a: { state: 'unreachable' }, b: { state: 'remote_mismatch' } } });
+  assert.equal(allReposUnreachable(out), false);
+  assert.deepEqual(nonAccessStates(out), ['remote_mismatch']);
+  assert.equal(allReposUnreachable(JSON.stringify({ coverage: { a: { state: 'drift' } } })), false);
 });
 
 check('JSON이 아니거나 coverage가 없으면 null(판정 불가)', () => {

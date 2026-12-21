@@ -14,7 +14,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { allReposUnreachable, applyRootOverride } from './eval-runner-lib.mjs';
+import { allReposUnreachable, applyRootOverride, nonAccessStates, resolveRootOverride } from './eval-runner-lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '..', '..');
@@ -37,11 +37,12 @@ if (rootOpt === null) {
   console.error('error: --root 뒤에 디렉터리 경로가 필요하다.');
   process.exit(2);
 }
-const override = rootOpt ?? process.env.OHMYAI_EVAL_ROOT ?? null;
+// 상대 경로는 여기서 한 번만 절대 경로로 바꾼다. 아래 존재 확인과 자식 프로세스 인자가 같은 값을 쓴다.
+const rawOverride = rootOpt ?? process.env.OHMYAI_EVAL_ROOT ?? null;
+const override = rawOverride === null ? null : resolveRootOverride(rawOverride, process.cwd());
 if (override !== null) {
-  const abs = resolve(override);
-  if (!existsSync(abs) || !statSync(abs).isDirectory()) {
-    console.error(`error: docs 루트가 디렉터리가 아니다: ${abs}`);
+  if (!existsSync(override) || !statSync(override).isDirectory()) {
+    console.error(`error: docs 루트가 디렉터리가 아니다: ${override}`);
     process.exit(2);
   }
 }
@@ -51,6 +52,7 @@ mkdirSync(outDir, { recursive: true });
 
 const evalSet = JSON.parse(readFileSync(join(repoRoot, 'evals/knowledge-resolve/eval-set.json'), 'utf8'));
 const unreachableIds = [];
+const staleIds = new Map();
 for (const q of evalSet.questions) {
   const { args: rootArgs, targetsRoot } = applyRootOverride(q.args, override);
   const args = ['scripts/oh-my-ai.mjs', 'knowledge', 'resolve', ...rootArgs, '--topic', q.topic, '--format', 'json'];
@@ -60,8 +62,16 @@ for (const q of evalSet.questions) {
   writeFileSync(join(outDir, `${q.id}.stderr.txt`), run.stderr ?? '', 'utf8');
   writeFileSync(join(outDir, `${q.id}.meta.json`), JSON.stringify({ id: q.id, exit: run.status, args }, null, 1), 'utf8');
   console.log(`${q.id} exit=${run.status}`);
-  // 재지정 대상 문항에서 모든 레포가 접근 불가면 클론이 없는 실행이다. 정상 결과로 보이지 않게 한다.
+  // 재지정 대상 문항에서 모든 레포가 실제로 접근 불가(unreachable)면 클론이 없는 실행이다. 정상 결과로 보이지 않게 한다.
   if (targetsRoot && allReposUnreachable(stdout) === true) unreachableIds.push(q.id);
+  // offline·stale_clone 등 일시적 상태는 실패로 보지 않고 요약 경고만 남긴다.
+  const others = nonAccessStates(stdout);
+  if (others.length > 0) staleIds.set(q.id, others);
+}
+
+if (staleIds.size > 0) {
+  const summary = [...staleIds].map(([id, st]) => `${id}(${st.join('/')})`).join(', ');
+  console.error(`NOTE: 최신 원격과 대조되지 않았거나 조건이 다른 레포가 있는 문항 ${staleIds.size}개(접근 불가 아님, 실행은 계속): ${summary}`);
 }
 
 if (unreachableIds.length > 0) {
