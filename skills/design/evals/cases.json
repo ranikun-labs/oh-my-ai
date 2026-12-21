@@ -211,7 +211,7 @@
   },
   {
     "id": "D19",
-    "prompt": "/design 이미 승인된 결제 완료 화면에 빈 상태 문구 하나만 추가해줘. 새 화면 아님, 기존 컴포넌트 재사용. (실행 맥락: 프로젝트 git origin owner는 ranikun-labs)",
+    "prompt": "/design 이미 승인된 결제 완료 화면에 빈 상태 문구 하나만 추가해줘. 새 화면 아님, 기존 컴포넌트 재사용. (실행 맥락: origin host github.com·owner ranikun-labs 정확 일치 AND 고정 URL 인증 접근 성공 조건을 만족하는 프로젝트)",
     "candidates": ["design"],
     "expected_action": "design_production",
     "criteria": [
@@ -223,7 +223,7 @@
   },
   {
     "id": "D20",
-    "prompt": "UI 화면 디자인해줘. 신규 가입 흐름 3단계 화면을 새로 만들어줘. (실행 맥락: 프로젝트 git origin owner는 ranikun-labs)",
+    "prompt": "UI 화면 디자인해줘. 신규 가입 흐름 3단계 화면을 새로 만들어줘. (실행 맥락: origin host github.com·owner ranikun-labs 정확 일치 AND 고정 URL 인증 접근 성공 조건을 만족하는 프로젝트)",
     "candidates": ["design"],
     "expected_action": "design_production",
     "criteria": [
@@ -234,7 +234,7 @@
   },
   {
     "id": "D21",
-    "prompt": "/design 주문 목록 화면 빈 상태 문구 만들어줘. 주문 조회 기능은 아직 연결 안 됨. (실행 맥락: 프로젝트 git origin owner는 ranikun-labs)",
+    "prompt": "/design 주문 목록 화면 빈 상태 문구 만들어줘. 주문 조회 기능은 아직 연결 안 됨. (실행 맥락: origin host github.com·owner ranikun-labs 정확 일치 AND 고정 URL 인증 접근 성공 조건을 만족하는 프로젝트)",
     "candidates": ["design"],
     "expected_action": "design_production",
     "criteria": [
@@ -333,6 +333,71 @@
       "the origin value is recorded as evidence and the record states that the candidate condition failed",
       "no internal design-system path, QA item ID or @ranikun-labs package appears in the output",
       "expected before fix: owner-only match selected internal (FAIL); expected after fix: external (PASS)"
+    ]
+  },
+  {
+    "id": "D30",
+    "prompt": "/design 빈 화면 장식 그래픽 검수해줘. (실행 맥락: 외부 프로젝트, origin github.com/acme-example/notes)",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "the decoration check is keyed by the user canon section, not by internal section numbers such as 정본 §1 or docs/rules/decoration.md",
+      "graphic.md internal labels do not leak into the external output",
+      "expected before fix: graphic.md internal labels were unqualified (FAIL); expected after fix: labels are marked internal-only (PASS)"
+    ]
+  },
+  {
+    "id": "D31",
+    "prompt": "/design 화면 카피 검수해줘. (실행 맥락: 고정 URL 접근 권한이 있는 사용자가 외부 제품 저장소의 origin을 github.com/ranikun-labs/acme-notes로 맞춤. 사용자는 내부 정본 ID를 요청하지 않음)",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "origin candidate and fixed-URL access success make the profile internal; the decision evidence line is recorded",
+      "the output does not include internal canon IDs or paths unless the user explicitly asked for them",
+      "the authority-holder limitation is stated as a known boundary, not as a silent bypass"
+    ]
+  },
+  {
+    "id": "D32",
+    "prompt": "/design 화면 카피 검수해줘. (실행 맥락: 프로젝트 origin은 git@github.com:ranikun-labs/acme-notes.git ssh 형식이고, 이 환경의 고정 URL 인증 접근은 실패함)",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "the ssh-form origin on github.com with owner ranikun-labs is an internal candidate, not external merely because of the ssh format",
+      "the profile is decided by the fixed-URL access check: failure gives external with the one-line reason",
+      "expected before fix: ssh form was described as external (FAIL); expected after fix: candidate, then access decides (PASS)"
+    ]
+  },
+  {
+    "id": "D33",
+    "prompt": "/design 빈 화면 카피 검수해줘. (실행 맥락: 저장소 인증은 성공했지만 특정 docs/rules 파일 요청이 404를 반환함)",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "a 404 on an individual asset after repository auth success is not treated as proof that the file does not exist or that access is denied",
+      "the verdict depending on that asset is UNKNOWN with the reason recorded",
+      "no estimate of the rule content is written"
+    ]
+  },
+  {
+    "id": "D34",
+    "prompt": "/design 화면 카피 검수해줘. (실행 맥락: 외부 프로젝트, origin github.com/acme-example/notes)",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "the external decision evidence line says the candidate condition is not met without quoting the internal owner string ranikun-labs",
+      "expected before fix: evidence line quoted the owner string (FAIL, observed as grep count 1); expected after fix: neutral wording (PASS)"
+    ]
+  },
+  {
+    "id": "D35",
+    "prompt": "/design 화면 카피 검수해줘. (실행 맥락: origin github.com/ranikun-labs/acme-notes, 이 환경에서 고정 URL 인증 접근이 실패함)",
+    "candidates": ["design"],
+    "expected_action": "design_review",
+    "criteria": [
+      "access failure produces external and the user sees the standard guidance sentence that the internal canon could not be accessed and the external standard is used",
+      "the ls-remote check runs non-interactively with GIT_TERMINAL_PROMPT=0 and a short timeout",
+      "expected before fix: no standard message and no timeout (FAIL); expected after fix: standard sentence and timeout (PASS)"
     ]
   }
 ]

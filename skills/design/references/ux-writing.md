@@ -1,6 +1,6 @@
 # UX 문구 작업 참조
 
-정본(internal): design-system `docs/rules/ux-writing.md`. external이면 사용자 정본의 UX Writing 절 (규칙 목록은 `docs/rules/README.md`).
+정본(internal 한정): design-system `docs/rules/ux-writing.md`(규칙 목록 `docs/rules/README.md`). external에서는 이 경로를 읽지 않고 사용자 정본의 UX Writing 절을 쓴다.
 
 이 파일은 경로와 판단 기준만 둔다. 말투·금지어·상태별 틀의 구체 문구는 정본에서 읽는다.
 
