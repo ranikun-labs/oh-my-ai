@@ -22,6 +22,10 @@ const OPEN_ATTEMPT_STATES = new Set(["STARTING", "DISPATCHED", "UNKNOWN"]);
 // Owner records a different approval revision, never because the source observation changed.
 const OWNER_APPROVAL_CODES = new Set(["OWNER_APPROVAL_REQUIRED", "OWNER_APPROVAL_STALE", "OWNER_APPROVAL_MISMATCH",
   "OWNER_APPROVAL_INVALID"]);
+// RPL-168: a block stops only its own task. The chain may move on to a task that is explicitly independent of it, but
+// never re-runs the blocked task (RESULT_UNKNOWN included). Other stops (ledger, recovery, order) still stop the chain.
+const BLOCK_CODES = new Set(["WRITER_CONFLICT", "RUNNER_BLOCKED", "RESULT_UNKNOWN", "RUNNER_FAILED", ...OWNER_APPROVAL_CODES]);
+const BLOCKING_STATES = new Set(["BLOCKED", "UNKNOWN", "FAILED", "STARTING"]);
 const approvalFields = approval => ({ taskId: approval.taskId, worktreePath: approval.worktreePath,
   revision: approval.revision, scope: approval.scope });
 
@@ -99,6 +103,11 @@ export function createF4AutoContinue(deps) {
   const objectiveId = approvedScope.objectiveId;
   const writer = deps.writer || "codex-writer";
   const maxSteps = approvedScope.items.length;
+  // RPL-168: dependsOn is read only here. A missing or malformed value is null, which means "dependency unknown":
+  // such a task is never treated as independent. The Checkpoint projection receives the scope without it.
+  const dependsById = new Map(approvedScope.items.map(item => [item.id,
+    Array.isArray(item.dependsOn) && item.dependsOn.every(dep => nonEmpty(dep)) ? item.dependsOn : null]));
+  const projectionScope = { ...approvedScope, items: approvedScope.items.map(({ dependsOn, ...item }) => item) };
 
   // Owner approval gate. The Owner-recorded approval is the only source of truth; the request must carry exactly
   // it, and its revision must still be the worktree HEAD. Any reader error fails closed as REQUIRED.
@@ -306,7 +315,7 @@ export function createF4AutoContinue(deps) {
       }
     }
     if (checkpoint === null) {
-      const projected = createF4ScopePreservingCheckpoint({ approvedScope, currentCheckpoint: current,
+      const projected = createF4ScopePreservingCheckpoint({ approvedScope: projectionScope, currentCheckpoint: current,
         expectedCheckpointRevision: currentRevision, refresh,
         recentExecution: { primaryJira: primaryJiraOf(event.taskId), writer, prHead: headOf(event) },
         nextReadyId: null, stopReason: null });
@@ -353,7 +362,45 @@ export function createF4AutoContinue(deps) {
       return { status: "STOPPED", code: "NEXT_NOT_READY", taskId: checkpoint.nextReadyId,
         checkpointRevision: checkpoint.checkpointRevision };
     }
-    return { status: "NEXT", checkpoint };
+    return { status: "NEXT", checkpoint, observed };
+  }
+
+  function blockOf(taskId, attempt) {
+    return { taskId, code: attempt.code ?? attempt.state, attemptId: attempt.attemptId ?? null };
+  }
+
+  // RPL-168: the next READY task that may run while the `blocked` tasks are unfinished, or null.
+  // A READY task with no Attempt runs only if its dependsOn is declared and every listed task is DONE in the stored
+  // Checkpoint. Anything else is skipped with a reason. A READY task whose Attempt is blocked is recorded in `blocked`
+  // and never dispatched again. Any other open Attempt ends the scan (null), so the chain never runs ahead of it.
+  function nextIndependentReady(checkpoint, observed, visited, blocked, skipped) {
+    const statusOf = id => checkpoint.inventory.find(row => row.scopeMember && row.id === id)?.status ?? null;
+    for (const row of checkpoint.inventory) {
+      if (!row.scopeMember || row.status !== "READY" || visited.has(row.id)) continue;
+      visited.add(row.id);
+      const prior = ledger.readAttempt(row.id);
+      if (prior !== null) {
+        if (!BLOCKING_STATES.has(prior.state)) return null;
+        blocked.push(blockOf(row.id, prior));
+        continue;
+      }
+      if (!(observed.observations ?? []).some(item => item.id === row.id && item.status === "READY")) {
+        skipped.push({ taskId: row.id, reason: "NOT_READY_IN_SOURCE" });
+        continue;
+      }
+      const deps = dependsById.get(row.id);
+      if (deps === null || deps === undefined) {
+        skipped.push({ taskId: row.id, reason: "DEPENDENCY_UNKNOWN" });
+        continue;
+      }
+      const unmet = deps.filter(dep => statusOf(dep) !== "DONE");
+      if (unmet.length > 0) {
+        skipped.push({ taskId: row.id, reason: "DEPENDS_ON_UNFINISHED", dependsOn: unmet });
+        continue;
+      }
+      return row.id;
+    }
+    return null;
   }
 
   async function continueFrom(cursor) {
@@ -363,16 +410,49 @@ export function createF4AutoContinue(deps) {
       if (advanced.status === "GOAL_DONE") move(cursor, "CONTINUED", { next: null });
       return { status: advanced.status, code: advanced.code ?? null, taskId: event.taskId };
     }
-    // RPL-534: the automatic chain asks the repeated-failure ledger before it decides to continue to the next READY task.
-    const nextId = advanced.checkpoint.nextReadyId;
-    const ledgerStop = await failureStop(nextId, ledger.readAttempt(nextId));
-    if (ledgerStop) return { status: "STOPPED", code: ledgerStop.code, taskId: event.taskId, blockingTaskId: nextId,
-      ledgerCode: ledgerStop.ledgerCode ?? null, checkpointRevision: advanced.checkpoint.checkpointRevision };
+    const { checkpoint, observed } = advanced;
     const link = next => move(cursor, "CONTINUED", { next });
-    const dispatched = await dispatch(advanced.checkpoint.nextReadyId, advanced.checkpoint, link,
-      { allowRedispatch: false });
-    return { status: "CONTINUED", taskId: event.taskId, checkpointRevision: advanced.checkpoint.checkpointRevision,
-      dispatched };
+    const blocked = [];
+    const skipped = [];
+    const visited = new Set();
+    let firstBlock = null;
+    let result = null;
+    let candidate = checkpoint.nextReadyId;
+    for (let isFirst = true; candidate !== null; isFirst = false) {
+      visited.add(candidate);
+      const prior = ledger.readAttempt(candidate);
+      // A BLOCKED or UNKNOWN Attempt is never dispatched again. A FAILED one is only re-checked on the first candidate,
+      // where the repeated-failure ledger decides as before (RPL-534).
+      if (prior !== null && (prior.state === "BLOCKED" || prior.state === "UNKNOWN"
+        || (!isFirst && prior.state === "FAILED"))) {
+        blocked.push(blockOf(candidate, prior));
+        // Same answer dispatch would give for this Attempt, so an existing caller still sees ALREADY_DISPATCHED.
+        firstBlock ??= { status: "STOPPED", code: "ALREADY_DISPATCHED", taskId: candidate, attemptId: prior.attemptId ?? null };
+      } else {
+        // RPL-534: the automatic chain asks the repeated-failure ledger before it dispatches a READY task.
+        const ledgerStop = await failureStop(candidate, prior);
+        if (ledgerStop) return { status: "STOPPED", code: ledgerStop.code, taskId: event.taskId, blockingTaskId: candidate,
+          ledgerCode: ledgerStop.ledgerCode ?? null, checkpointRevision: checkpoint.checkpointRevision };
+        const dispatched = await dispatch(candidate, checkpoint, link, { allowRedispatch: false });
+        if (dispatched.status !== "STOPPED" || !BLOCK_CODES.has(dispatched.code)) {
+          result = dispatched;
+          break;
+        }
+        blocked.push({ taskId: candidate, code: dispatched.code, attemptId: dispatched.attemptId ?? null });
+        firstBlock ??= dispatched;
+      }
+      candidate = nextIndependentReady(checkpoint, observed, visited, blocked, skipped);
+    }
+    const extra = blocked.length > 0 ? { blocked, skipped } : {};
+    if (result !== null) {
+      return { status: "CONTINUED", taskId: event.taskId, checkpointRevision: checkpoint.checkpointRevision,
+        dispatched: result, ...extra };
+    }
+    // No independent READY task is left: the chain stops here, with every blocked task listed. `dispatched` keeps the
+    // first block so existing callers still see why the chain stopped.
+    return { status: "CONTINUED", taskId: event.taskId, checkpointRevision: checkpoint.checkpointRevision,
+      dispatched: firstBlock ?? { status: "STOPPED", code: "NO_INDEPENDENT_READY", taskId: event.taskId },
+      stopCode: "NO_INDEPENDENT_READY", ...extra };
   }
 
   // Process one event under the task lock. Runs the ledger transitions for that event only.
