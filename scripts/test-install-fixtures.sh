@@ -141,7 +141,7 @@ assert_shared_install() {
     || fail "Claude managed hooks are not ready"
   assert_managed_hooks_once claude "$home_dir/.claude/settings.json"
   assert_link "$home_dir/.claude/skills/work-start" "$clone/skills/work-start"
-  [ ! -L "$home_dir/.claude/agents" ] || fail "install created a link for a missing Claude agents source"
+  assert_link "$home_dir/.claude/agents" "$clone/claude/agents"
   assert_link "$home_dir/.codex/AGENTS.md" "$clone/AGENTS.md"
   [ -f "$home_dir/.codex/hooks.json" ] || fail "missing Codex hooks config"
   [ ! -L "$home_dir/.codex/hooks.json" ] || fail "Codex hooks must be merged, not linked"
@@ -445,6 +445,7 @@ check_dangling_link_recovery() {
   # --- Case B: an optional managed source is absent, so install-shared cannot help.
   # Core runtime readiness remains healthy after the user follows the printed
   # guidance, which makes this a host pre-existing dangling-link check.
+  rm -rf -- "$clone/claude/agents" "$home_dir/.claude/agents" # TEMP_ROOT 아래 fixture 복제본·home에서만 소스 부재 전제를 되살리고 Case A 링크를 치운다
   link_path="$home_dir/.claude/agents"
   ln -s "$clone/claude/agents.missing" "$link_path"
 
