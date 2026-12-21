@@ -9,19 +9,31 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 // 보호 경로 판정 정본(RPL-541). 읽기 전용으로만 쓴다. review-receipt.mjs 자체는 수정하지 않는다.
-import { isOwnerConfirmPath } from "./review-receipt.mjs";
+import { isOwnerConfirmPath, isBoundaryPath } from "./review-receipt.mjs";
 
 export const AUTO_REVIEW_ENV = "HARNESS_AUTO_REVIEW";
 export const AUTO_REVIEW_MODES = Object.freeze(["MANUAL", "AUTO"]);
 export const DEFAULT_AUTO_REVIEW_MODE = "MANUAL";
 
-// 보호 경로 하한선(legacy 4개). 정본 판정(isOwnerConfirmPath)에 더해 항상 보호로 남긴다.
+// 보호 경로 하한선(legacy). 정본 판정(isOwnerConfirmPath·isBoundaryPath)에 더해 항상 보호로 남긴다.
+// 끝이 "/"면 디렉터리 접두사, "*"가 있으면 세그먼트 안에서만 매칭하는 글롭, 그 밖은 정확한 파일 경로다.
+// scripts/lib/auto-review*.mjs 는 AUTO 가드 자신이다. 이 파일을 바꾸는 PR을 AUTO 로 검수하지 않는다(RPL-541 MINOR-1).
 export const PROTECTED_AUTO_PATHS = Object.freeze([
   "scripts/ci/",
   ".github/workflows/",
   "config/review-policy.json",
   "scripts/test-git-rules-contract.mjs",
+  "scripts/lib/auto-review*.mjs",
 ]);
+
+function legacyMatch(p, entry) {
+  if (entry.endsWith("/")) return p.startsWith(entry);
+  if (entry.includes("*")) {
+    const re = new RegExp("^" + entry.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*") + "$");
+    return re.test(p);
+  }
+  return p === entry;
+}
 
 const SCOPES = Object.freeze(["PR", "TASK", "F4"]);
 // 고정 HEAD 는 기존 계약과 같은 소문자 40자 전체 SHA 만 인정한다.
@@ -80,9 +92,18 @@ export function isProtectedAutoPath(p, policy = defaultPolicy()) {
   if (typeof p !== "string" || p === "") return true;
   // 절대 경로·상위 이동·역슬래시·빈 세그먼트는 정규화 없이 판정할 수 없으므로 보호로 본다.
   if (p.startsWith("/") || p.includes("\\") || p.split("/").some((s) => s === "" || s === "." || s === "..")) return true;
-  if (PROTECTED_AUTO_PATHS.some((x) => (x.endsWith("/") ? p.startsWith(x) : p === x))) return true;
+  if (PROTECTED_AUTO_PATHS.some((x) => legacyMatch(p, x))) return true;
   if (!policy || typeof policy !== "object") return true;
-  return isOwnerConfirmPath(p, policy) || isOwnerConfirmPath(p.toLowerCase(), policy);
+  const forms = [p, p.toLowerCase()];
+  return forms.some((f) => {
+    if (isOwnerConfirmPath(f, policy)) return true;
+    // 경계 판정(instructions·계약·스킬 등)도 보호와 같이 본다. 판정이 예외를 내면 보호로 본다(fail-closed).
+    try {
+      return isBoundaryPath(f, policy.delta) === true;
+    } catch {
+      return true;
+    }
+  });
 }
 
 // 실행 전 가드. 반환: { run, reason, blocked: [사유...] }. 모든 조건을 다 본 뒤 결정한다(사유를 빠뜨리지 않기 위해).

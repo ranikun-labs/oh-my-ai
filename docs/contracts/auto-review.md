@@ -37,7 +37,7 @@
 1. 모드가 AUTO이고 위임 범위(scope·id·owner)가 있다.
 1-1. 위임 검증은 `validateDelegation` 하나만 쓴다. 모드 해석과 실행 가드가 같은 함수를 공유한다. 빈 객체, `scope`·`id`·`owner` 누락, `PR·TASK·F4` 밖의 scope는 모두 MANUAL이며 transport 0회다. 신규 인증 시스템은 도입하지 않는다.
 2. 고정 HEAD: 검수 대상 HEAD SHA가 `expectedHeadSha`와 정확히 같고, 기존 계약대로 소문자 40자 전체 SHA여야 한다. 형식이 다르거나 확인 불가면 거부.
-3. 보호 경로 금지: 변경 파일이 보호 경로에 하나라도 걸리면 AUTO로 검수하지 않는다. 판정 정본은 `isProtectedAutoPath`다(RPL-541 비보호 준비 코드). `config/review-policy.json`의 `owner_confirm_paths`·신뢰 루트·경계 키워드를 `isOwnerConfirmPath`로 판정하고, legacy 4개 경로(`scripts/ci/`, `.github/workflows/`, `config/review-policy.json`, `scripts/test-git-rules-contract.mjs`)는 항상 보호로 남긴다. 정책을 못 읽거나 형식이 틀리면 모든 경로를 보호로 본다. 절대 경로·`..`·역슬래시·빈 세그먼트·대소문자 변형도 보호로 본다. 이 경로는 Owner 확인 대상이다.
+3. 보호 경로 금지: 변경 파일이 보호 경로에 하나라도 걸리면 AUTO로 검수하지 않는다. 판정 정본은 `isProtectedAutoPath`다(RPL-541 비보호 준비 코드). `config/review-policy.json`의 `owner_confirm_paths`·신뢰 루트·경계 키워드를 `isOwnerConfirmPath`로 판정하고, legacy 4개 경로(`scripts/ci/`, `.github/workflows/`, `config/review-policy.json`, `scripts/test-git-rules-contract.mjs`, `scripts/lib/auto-review*.mjs`)는 항상 보호로 남긴다. 경계 판정(`isBoundaryPath`: instructions, docs/contracts, skills 등)에 걸린 경로도 보호한다. 정책을 못 읽거나 형식이 틀리거나 판정이 예외를 내면 모든 경로를 보호로 본다. 절대 경로·`..`·역슬래시·빈 세그먼트·대소문자 변형도 보호로 본다. 이 경로는 Owner 확인 대상이다.
 4. 변경 파일 목록이 비어 있거나 확인 불가면 거부(판정 불가를 통과로 보지 않는다).
 5. 독립성: Writer ID와 Reviewer ID가 같거나 식별 불가면 거부.
 6. 중복 실행 방지(M-02): 같은 `dedupeKey`(범위 + HEAD)가 진행 중이면 거부한다. 키가 없거나, 호출자가 준 진행 키 목록을 알 수 없으면 판정 불가로 거부한다.
@@ -85,8 +85,9 @@ PoC 단계 규칙:
 
 ## 7. 검증 상태
 
-- 직접 실행 PASS: `scripts/test-auto-review.mjs` 46개 항목(가짜 transport만 사용, transport 호출 횟수 직접 단언).
-- RPL-541 비보호 준비(§9): `scripts/test-auto-review-request.mjs` 36개 항목(가짜 응답 객체만 사용).
+- 직접 실행 PASS: `scripts/test-auto-review.mjs`(가짜 transport만 사용, transport 호출 횟수 직접 단언). 항목 수는 실행 출력의 PASS 줄 수가 기준이며 이 문서에 고정하지 않는다.
+- RPL-541 비보호 준비(§9): `scripts/test-auto-review-request.mjs`(가짜 응답 객체만 사용). 항목 수는 실행 출력의 PASS 줄 수가 기준이며 이 문서에 고정하지 않는다.
+- RPL-541 MINOR 처리(후속 수정): 경계 경로 보호(MINOR-1), 4xx 결함 분류·401/403 접근 거절 분류(MINOR-2), `end_turn` 한정과 최상위 키 중복 거부(MINOR-3)를 반영했다. 각 항목에 수정 전 FAIL 과 수정 후 PASS 테스트가 있다.
 - RPL-541 보호 경로 교체·MINOR 2건 FAIL→PASS: 수정 전 `test-auto-review.mjs` 4건 FAIL(`hooks/x.sh`, 정책 null fail-closed, 비정규 경로, 대소문자), `test-auto-review-dry-run.mjs` 3건 FAIL(중첩 비밀값 2건, 파싱 실패 고정 문구). 수정 후 세 파일 모두 OK.
 - 변경 전 FAIL 증거(1차): 구현 파일이 없는 상태에서 `ERR_MODULE_NOT_FOUND`로 실패.
 - 변경 전 FAIL 증거(2차, R2 반례): 위임 빈 객체·필드 누락 9건, 고정 HEAD 형식 2건, 키 상태·키 없음 2건이 FAIL. 같은 키 동시 호출은 두 호출이 모두 transport에 들어가 대기하다 교착(FAIL).
@@ -118,8 +119,8 @@ Owner 승인 전 준비 단계다. 네트워크 호출·환경 변수 읽기·AP
 
 - `buildReviewRequest`: 고정 HEAD의 patch만으로 Messages API 요청 객체를 만든다. 도구 0개, PR 제목·본문·커밋 메시지 미포함, diff는 무작위 경계로 감싸 "신뢰할 수 없는 데이터"로 표시한다. 입력 바이트 상한 초과, patch 누락·비어 있음·잘림 표시는 `{blocked: true, reason}`로 돌려준다(BLOCKED → MANUAL).
 - 추론 강도(effort)는 요청 본문에 싣지 않는다. API 파라미터를 이 저장소에서 검증하지 못했기 때문이다. 요청 강도는 `meta.requestedEffort`에만 기록한다.
-- `parseReviewResponse`: 텍스트 블록 1개 안의 판정 JSON만 받는다(코드 펜스·추가 필드·도구 블록 거부). verdict는 MERGE_READY·CHANGES_REQUIRED·BLOCKED 중 하나다. MERGE_READY인데 blocker 또는 major가 0이 아니면 ERROR다. `reviewed_files`는 실제 변경 파일과 집합이 같아야 한다. 응답 `model`은 있으면 기록하고, 관측 강도는 항상 null(UNKNOWN)이다.
-- `classifyApiFailure`: 400 잔액·spend limit 메시지, 402, 429, 529, 5xx, 네트워크 오류는 `environment`·`API_OR_USAGE`다. 그 밖의 400·4xx는 `environment`·`REQUEST_REJECTED`이며 코드 결함 반복 횟수에 넣지 않는다(`invariantKey: null`). 결과에 오류 메시지 원문을 싣지 않는다.
+- `parseReviewResponse`: `stop_reason`이 `end_turn`일 때만 받는다(max_tokens·refusal·pause_turn·null·누락은 ERROR). 텍스트 블록 1개 안의 판정 JSON만 받는다(코드 펜스·추가 필드·도구 블록 거부). 최상위 키가 중복되면(디코드 후 비교) ERROR다. JSON.parse가 마지막 값으로 덮어써 통과시키는 것을 막는다. verdict는 MERGE_READY·CHANGES_REQUIRED·BLOCKED 중 하나다. MERGE_READY인데 blocker 또는 major가 0이 아니면 ERROR다. `reviewed_files`는 실제 변경 파일과 집합이 같아야 한다. 응답 `model`은 있으면 기록하고, 관측 강도는 항상 null(UNKNOWN)이다.
+- `classifyApiFailure`: `environment`는 명시 목록뿐이다. 잔액·한도 400(spend limit 등), 402, 429, 5xx(529 포함), 네트워크 오류는 `API_OR_USAGE`다. 401·403은 `API_ACCESS`다. 그 밖의 4xx(400 invalid_request, 404, 413, 422 등)는 `code`·`REQUEST_DEFECT`이고 `auto-review:request:<status>`로 센다. 상태 코드 없는 예외(`{}` 포함)와 그 밖의 상태 코드는 `code`·`UNCLASSIFIED`이고 `auto-review:request:unclassified`로 센다. 결과에 오류 메시지 원문을 싣지 않는다.
 - 보호 경로 정본: `isProtectedAutoPath(p, policy)`(§4-3). 정책 파일 로드는 `loadAutoReviewPolicy`가 한다. 실패하면 null이고 모든 경로가 보호된다.
 
 NOT_RUN (Owner 승인 전, 이번 범위 밖):

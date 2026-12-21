@@ -21,7 +21,8 @@ function base(over = {}) {
     delegation: OK_DELEGATION,
     headSha: HEAD,
     expectedHeadSha: HEAD,
-    changedPaths: ["docs/contracts/auto-review.md"],
+    // 일반 문서 경로(비경계). docs/contracts 는 MINOR-1 이후 경계 경로라 보호로 판정되므로 고정 입력으로 쓰지 않는다.
+    changedPaths: ["docs/readme.md"],
     writerId: "writer-1",
     reviewerId: "reviewer-1",
     budget: { used: 0, limit: 5 },
