@@ -6,11 +6,16 @@
 // - 결과는 항상 advisory 다. 이 PoC 는 독립 검수 증거로 인정하지 않는다. 인정 조건은 evaluateEvidenceAcceptance 로만 계산한다(정책 파일은 바꾸지 않는다).
 // - 외부 검수 인정 조건(externalCoverProblem)과 Review Receipt 는 건드리지 않는다.
 
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+// 보호 경로 판정 정본(RPL-541). 읽기 전용으로만 쓴다. review-receipt.mjs 자체는 수정하지 않는다.
+import { isOwnerConfirmPath } from "./review-receipt.mjs";
+
 export const AUTO_REVIEW_ENV = "HARNESS_AUTO_REVIEW";
 export const AUTO_REVIEW_MODES = Object.freeze(["MANUAL", "AUTO"]);
 export const DEFAULT_AUTO_REVIEW_MODE = "MANUAL";
 
-// 보호 경로: AUTO 검수 대상으로 열리지 않는다(Owner Gate·게이트 규칙 파일). 접두사(디렉터리)·정확한 파일 모두 이 목록으로 막는다.
+// 보호 경로 하한선(legacy 4개). 정본 판정(isOwnerConfirmPath)에 더해 항상 보호로 남긴다.
 export const PROTECTED_AUTO_PATHS = Object.freeze([
   "scripts/ci/",
   ".github/workflows/",
@@ -49,9 +54,35 @@ export function resolveAutoReviewMode(env = {}, delegation = null) {
   return { value: "AUTO", reason: dv.reason };
 }
 
-// 보호 경로 판정. dry-run 리포트도 같은 판정을 쓰도록 export 한다(RPL-541 dry-run).
-export function isProtectedAutoPath(p) {
-  return PROTECTED_AUTO_PATHS.some((x) => (x.endsWith("/") ? p.startsWith(x) : p === x));
+export const DEFAULT_REVIEW_POLICY_PATH = fileURLToPath(new URL("../../config/review-policy.json", import.meta.url));
+
+// 정책 파일을 읽는다. 읽기 실패·JSON 형식 오류면 null 을 돌려준다(호출자는 null 을 fail-closed 로 처리한다).
+// 이 함수는 파일 내용을 오류 메시지로 노출하지 않는다.
+export function loadAutoReviewPolicy(policyPath = DEFAULT_REVIEW_POLICY_PATH) {
+  try {
+    const parsed = JSON.parse(readFileSync(policyPath, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+let defaultPolicyCache;
+function defaultPolicy() {
+  if (defaultPolicyCache === undefined) defaultPolicyCache = loadAutoReviewPolicy();
+  return defaultPolicyCache;
+}
+
+// 보호 경로 판정(정본). policy 를 생략하면 config/review-policy.json 을 쓴다. null·형식 오류면 모든 경로를 보호로 본다(fail-closed).
+// 판정 순서: 비정규 경로 → legacy 하한선 → 정책의 isOwnerConfirmPath(대소문자 원형·소문자 모두).
+// dry-run 리포트도 같은 판정을 쓰도록 export 한다(RPL-541 dry-run).
+export function isProtectedAutoPath(p, policy = defaultPolicy()) {
+  if (typeof p !== "string" || p === "") return true;
+  // 절대 경로·상위 이동·역슬래시·빈 세그먼트는 정규화 없이 판정할 수 없으므로 보호로 본다.
+  if (p.startsWith("/") || p.includes("\\") || p.split("/").some((s) => s === "" || s === "." || s === "..")) return true;
+  if (PROTECTED_AUTO_PATHS.some((x) => (x.endsWith("/") ? p.startsWith(x) : p === x))) return true;
+  if (!policy || typeof policy !== "object") return true;
+  return isOwnerConfirmPath(p, policy) || isOwnerConfirmPath(p.toLowerCase(), policy);
 }
 
 // 실행 전 가드. 반환: { run, reason, blocked: [사유...] }. 모든 조건을 다 본 뒤 결정한다(사유를 빠뜨리지 않기 위해).
@@ -64,7 +95,7 @@ export function guardAutoReview(input = {}) {
   if (typeof head !== "string" || !FULL_SHA.test(head) || head !== input.expectedHeadSha) blocked.push("고정 HEAD 불일치·형식 오류 또는 확인 불가(소문자 40자 전체 SHA 필요)");
   const paths = Array.isArray(input.changedPaths) ? input.changedPaths : [];
   if (paths.length === 0 || paths.some((p) => typeof p !== "string" || p === "")) blocked.push("변경 파일 확인 불가");
-  const prot = paths.filter(isProtectedAutoPath);
+  const prot = paths.filter((p) => isProtectedAutoPath(p, input.policy));
   if (prot.length > 0) blocked.push(`보호 경로 포함(AUTO 불가): ${prot.slice(0, 3).join(", ")}`);
   if (!input.writerId || !input.reviewerId || input.writerId === input.reviewerId) blocked.push("Reviewer 가 Writer 와 같거나 식별 불가(독립성)");
   // 키 상태를 알 수 없으면 차단한다(M-02). 호출자가 준 진행 키 목록이 배열이 아니거나 dedupeKey 가 없으면 판정 불가다.

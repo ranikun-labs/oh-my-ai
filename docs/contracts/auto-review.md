@@ -27,7 +27,7 @@
 | 방식 | 장점 | 단점·위험 | 판정 |
 |---|---|---|---|
 | workflow_dispatch + Messages API | 고정 HEAD를 워크플로 입력으로 넘기기 쉽고, Secret은 Actions 환경에만 둔다. 실행 로그가 남는다 | API Key 등록과 workflow 추가가 필요해 별도 승인 경계. 비용이 Actions와 API 두 곳에서 발생 | 1순위 후보(승인 후) |
-| Agent SDK | 도구 호출·추론 설정을 코드로 통제 | 실행 환경이 로컬에 묶여 감사 로그와 Secret 격리가 약하다 | 보류 |
+| Agent SDK | 도구 호출·추론 설정을 코드로 통제 | 도구 실행 위험·비결정성으로 보류 | 보류 |
 | `claude -p` | 설치가 단순하다 | 추론 강도·실제 적용 모델을 런타임에서 확인하기 어렵다(RPL-544 문제 재발) | 제외 |
 
 ## 4. 보호 장치 (완료 조건 2, 구현 위치: `scripts/lib/auto-review.mjs`)
@@ -37,7 +37,7 @@
 1. 모드가 AUTO이고 위임 범위(scope·id·owner)가 있다.
 1-1. 위임 검증은 `validateDelegation` 하나만 쓴다. 모드 해석과 실행 가드가 같은 함수를 공유한다. 빈 객체, `scope`·`id`·`owner` 누락, `PR·TASK·F4` 밖의 scope는 모두 MANUAL이며 transport 0회다. 신규 인증 시스템은 도입하지 않는다.
 2. 고정 HEAD: 검수 대상 HEAD SHA가 `expectedHeadSha`와 정확히 같고, 기존 계약대로 소문자 40자 전체 SHA여야 한다. 형식이 다르거나 확인 불가면 거부.
-3. 보호 경로 금지: `scripts/ci/`, `.github/workflows/`, `config/review-policy.json`, `scripts/test-git-rules-contract.mjs`가 변경 파일에 하나라도 있으면 AUTO로 검수하지 않는다. 이 경로는 Owner 확인 대상이다.
+3. 보호 경로 금지: 변경 파일이 보호 경로에 하나라도 걸리면 AUTO로 검수하지 않는다. 판정 정본은 `isProtectedAutoPath`다(RPL-541 비보호 준비 코드). `config/review-policy.json`의 `owner_confirm_paths`·신뢰 루트·경계 키워드를 `isOwnerConfirmPath`로 판정하고, legacy 4개 경로(`scripts/ci/`, `.github/workflows/`, `config/review-policy.json`, `scripts/test-git-rules-contract.mjs`)는 항상 보호로 남긴다. 정책을 못 읽거나 형식이 틀리면 모든 경로를 보호로 본다. 절대 경로·`..`·역슬래시·빈 세그먼트·대소문자 변형도 보호로 본다. 이 경로는 Owner 확인 대상이다.
 4. 변경 파일 목록이 비어 있거나 확인 불가면 거부(판정 불가를 통과로 보지 않는다).
 5. 독립성: Writer ID와 Reviewer ID가 같거나 식별 불가면 거부.
 6. 중복 실행 방지(M-02): 같은 `dedupeKey`(범위 + HEAD)가 진행 중이면 거부한다. 키가 없거나, 호출자가 준 진행 키 목록을 알 수 없으면 판정 불가로 거부한다.
@@ -86,6 +86,8 @@ PoC 단계 규칙:
 ## 7. 검증 상태
 
 - 직접 실행 PASS: `scripts/test-auto-review.mjs` 46개 항목(가짜 transport만 사용, transport 호출 횟수 직접 단언).
+- RPL-541 비보호 준비(§9): `scripts/test-auto-review-request.mjs` 36개 항목(가짜 응답 객체만 사용).
+- RPL-541 보호 경로 교체·MINOR 2건 FAIL→PASS: 수정 전 `test-auto-review.mjs` 4건 FAIL(`hooks/x.sh`, 정책 null fail-closed, 비정규 경로, 대소문자), `test-auto-review-dry-run.mjs` 3건 FAIL(중첩 비밀값 2건, 파싱 실패 고정 문구). 수정 후 세 파일 모두 OK.
 - 변경 전 FAIL 증거(1차): 구현 파일이 없는 상태에서 `ERR_MODULE_NOT_FOUND`로 실패.
 - 변경 전 FAIL 증거(2차, R2 반례): 위임 빈 객체·필드 누락 9건, 고정 HEAD 형식 2건, 키 상태·키 없음 2건이 FAIL. 같은 키 동시 호출은 두 호출이 모두 transport에 들어가 대기하다 교착(FAIL).
 - 기존 MANUAL 기본값, advisory 표시, 실패 분류(API_OR_USAGE)는 유지하며 PASS로 확인됨.
@@ -97,7 +99,8 @@ PR 한 건의 입력(PR 번호, 고정 HEAD, 변경 파일, 위임 범위, Write
 
 - 실행: `node scripts/auto-review-dry-run.mjs --input <JSON 파일 절대경로>` (환경 변수 `HARNESS_AUTO_REVIEW`로 모드 선택, 기본 MANUAL).
 - transport는 가짜(`dry-run-fake`)다. 네트워크 호출, API Key 읽기, 실제 모델 호출이 없다. 출력은 항상 `dry_run: true`, `api_called: false`, `receipt_recorded: false`다.
-- 실제 Messages API 호출 경로는 없다. `transport`가 `dry-run`이 아니거나, `apiKey`·`secret`·`token`·`password` 류 필드가 있거나, `--input` 외 옵션이 있으면 거부한다(종료 코드 2).
+- 실제 Messages API 호출 경로는 없다. `transport`가 `dry-run`이 아니거나, `apiKey`·`secret`·`token`·`password` 류 필드가 중첩 객체·배열 안까지 있거나, `--input` 외 옵션이 있으면 거부한다(종료 코드 2). 거부 메시지에는 필드 경로만 쓰고 값은 쓰지 않는다.
+- 입력 JSON 파싱 실패는 고정 문구 `입력 JSON 파싱 실패`만 출력한다(파서 오류 원문에 입력 일부가 섞일 수 있어서).
 - 검증하는 단계: 모드 해석, 위임 범위, 실행 전 가드(고정 HEAD·독립성·중복 키·예산), 보호 경로, 비용 상한, 가짜 transport 실행, 증거 인정 조건.
 - dry-run 결과는 검수 영수증으로 기록하지 않는다. 영수증·병합 가드 코드는 바꾸지 않는다.
 - 증거 인정은 항상 누락이다. 예산·중복 방지 영속 증거는 Adapter 책임이라 dry-run이 만들지 않고, `approved_risk_grade`는 Owner 승인 전이다.
@@ -108,3 +111,20 @@ PR 한 건의 입력(PR 번호, 고정 HEAD, 변경 파일, 위임 범위, Write
 2. 실제 유료 API 호출 승인.
 3. `.github/workflows` 추가(workflow_dispatch 연결).
 4. 위험 등급별 `approved_risk_grade` 인정 승인.
+
+## 9. Adapter 준비 코드 (RPL-541, 비보호 경로, `scripts/lib/auto-review-request.mjs`)
+
+Owner 승인 전 준비 단계다. 네트워크 호출·환경 변수 읽기·API Key 처리를 하지 않는다. 실제 호출 Adapter가 이 함수들을 쓴다.
+
+- `buildReviewRequest`: 고정 HEAD의 patch만으로 Messages API 요청 객체를 만든다. 도구 0개, PR 제목·본문·커밋 메시지 미포함, diff는 무작위 경계로 감싸 "신뢰할 수 없는 데이터"로 표시한다. 입력 바이트 상한 초과, patch 누락·비어 있음·잘림 표시는 `{blocked: true, reason}`로 돌려준다(BLOCKED → MANUAL).
+- 추론 강도(effort)는 요청 본문에 싣지 않는다. API 파라미터를 이 저장소에서 검증하지 못했기 때문이다. 요청 강도는 `meta.requestedEffort`에만 기록한다.
+- `parseReviewResponse`: 텍스트 블록 1개 안의 판정 JSON만 받는다(코드 펜스·추가 필드·도구 블록 거부). verdict는 MERGE_READY·CHANGES_REQUIRED·BLOCKED 중 하나다. MERGE_READY인데 blocker 또는 major가 0이 아니면 ERROR다. `reviewed_files`는 실제 변경 파일과 집합이 같아야 한다. 응답 `model`은 있으면 기록하고, 관측 강도는 항상 null(UNKNOWN)이다.
+- `classifyApiFailure`: 400 잔액·spend limit 메시지, 402, 429, 529, 5xx, 네트워크 오류는 `environment`·`API_OR_USAGE`다. 그 밖의 400·4xx는 `environment`·`REQUEST_REJECTED`이며 코드 결함 반복 횟수에 넣지 않는다(`invariantKey: null`). 결과에 오류 메시지 원문을 싣지 않는다.
+- 보호 경로 정본: `isProtectedAutoPath(p, policy)`(§4-3). 정책 파일 로드는 `loadAutoReviewPolicy`가 한다. 실패하면 null이고 모든 경로가 보호된다.
+
+NOT_RUN (Owner 승인 전, 이번 범위 밖):
+- 실제 Messages API 호출, API Key 읽기·등록.
+- workflow 추가·실행, GitHub 설정 변경.
+- 검수 영수증 기록, 실패 장부(RPL-534) 쓰기.
+- 실제 모델 추론 강도 관측(`effortObserved`는 항상 null).
+- 이 경로 결과를 독립 검수 증거로 인정하는 것(`CURRENT_ADVISORY_STATUS` 유지).

@@ -155,6 +155,15 @@ await check("입력에 API Key 로 보이는 필드가 있으면 거부한다(�
   await assert.rejects(runDryRun(base({ apiKey: SENTINEL }), AUTO_ENV), /비밀값/);
 });
 
+// RPL-541 MINOR-1: 비밀값 필드 검사는 중첩 객체·배열까지 재귀로 한다. 거부 메시지에 값은 없어야 한다.
+const rejectsSecretWithoutValue = (e) => /비밀값/.test(e.message) && !e.message.includes(SENTINEL);
+await check("MINOR-1: 중첩 객체 안의 API Key 필드도 거부하고 값을 출력하지 않는다", async () => {
+  await assert.rejects(runDryRun(base({ delegation: { ...OK_DELEGATION, meta: { apiKey: SENTINEL } } }), AUTO_ENV), rejectsSecretWithoutValue);
+});
+await check("MINOR-1: 배열 안 객체의 password 필드도 거부한다", async () => {
+  await assert.rejects(runDryRun(base({ notes: [{ items: [{ password: SENTINEL }] }] }), AUTO_ENV), rejectsSecretWithoutValue);
+});
+
 await check("환경 변수에 API Key가 있어도 읽지 않는다(접근 키 추적)", async () => {
   const accessed = [];
   const env = new Proxy(
@@ -185,6 +194,22 @@ await check("CLI 실행: API Key 환경 변수가 있어도 출력에 값이 없
     const r = JSON.parse(out);
     assertInvariants(r);
     assert.equal(r.transport_calls, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// RPL-541 MINOR-2: JSON 파싱 실패 시 오류 원문(입력 일부가 섞일 수 있음) 대신 고정 문구만 출력한다.
+await check("MINOR-2: JSON 파싱 실패 시 고정 문구만 출력하고 입력 내용을 출력하지 않는다", () => {
+  const dir = mkdtempSync(join(tmpdir(), "auto-review-dry-run-"));
+  try {
+    const bad = join(dir, "bad.json");
+    writeFileSync(bad, `{"note": "${SENTINEL}", broken`);
+    const res = spawnSync(process.execPath, [CLI, "--input", bad], { encoding: "utf8", env: { PATH: process.env.PATH } });
+    assert.equal(res.status, 2);
+    assert.match(res.stderr, /입력 JSON 파싱 실패/);
+    assert.ok(!res.stderr.includes(SENTINEL), "파싱 실패 출력에 입력 내용이 있다");
+    assert.ok(!res.stderr.includes("broken"), "파싱 실패 출력에 입력 원문 조각이 있다");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
