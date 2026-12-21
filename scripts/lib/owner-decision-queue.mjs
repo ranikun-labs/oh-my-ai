@@ -72,6 +72,30 @@ export function pendingOwnerDecisions(cwd) {
 }
 
 /**
+ * RPL-555: read-only approval evidence for reuse checks (owner-handoff-decision.findPriorOwnerApproval).
+ * Returns the pending items with question_hash, which the view above strips. Any failure reads as an empty list (fail-open:
+ * the caller then asks, which is the safe side). Never writes.
+ */
+export function approvalEvidenceOwnerDecisions(cwd) {
+  try {
+    return readQueue(queueLocation(cwd)).items.map(item => ({
+      header: item.header,
+      question_hash: item.question_hash,
+      answer_label: item.answer_label,
+      repo: item.repo ?? "",
+      recorded_at: item.recorded_at,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+/** Same normalization and hash as recordOwnerDecisions. Exported so tests can prove the two stay in sync. */
+export function ownerQuestionHash(question) {
+  return sha256(normalizeSpace(question));
+}
+
+/**
  * Clear the queue. Without beforeMs it empties everything (manual command).
  * With beforeMs it removes only items recorded strictly before that instant (verified commit or push).
  * Known limit: a partial decision-log commit still clears every earlier item; per-decision matching is not done.
