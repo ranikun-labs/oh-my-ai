@@ -14,7 +14,23 @@ process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR ??= fs.mkdtempSync(path.join(os.tmp
 
 const fixture = JSON.parse(fs.readFileSync(new URL("../fixtures/jira-ticket/mcp-create-workflow-fixtures.json", import.meta.url), "utf8"));
 const contract = Object.fromEntries(CONTRACT_FIELDS.map((field) => [field, field === "Summary" ? "MCP-backed Jira Create Workflow" : `Verified ${field}`]));
+// RPL-569: Legacy 경로는 실제 Jira Create Metadata 증거(live_jira_create_metadata)가 있어야 Search를 한다.
+const liveTaskCreateMetadata = () => ({
+  source: "live_jira_create_metadata", project: "RPL", issue_type: "Task", issue_type_id: "10010",
+  observed_at: new Date().toISOString(), can_create: true,
+  fields: {
+    summary: { required: true, hasDefaultValue: false, defaultValue: null, schema: { type: "string" } },
+    project: { required: true, hasDefaultValue: false, defaultValue: null, schema: { type: "project" } },
+    issuetype: { required: true, hasDefaultValue: false, defaultValue: null, schema: { type: "issuetype" } },
+    description: { required: false, hasDefaultValue: false, defaultValue: null, schema: { type: "string" } },
+    assignee: { required: false, hasDefaultValue: false, defaultValue: null, schema: { type: "user" } },
+    priority: { required: false, hasDefaultValue: true, defaultValue: { id: "3" }, schema: { type: "priority" },
+      allowedValues: [{ id: "2", name: "Highest" }, { id: "3", name: "High" }, { id: "4", name: "Medium" }] },
+    labels: { required: false, hasDefaultValue: false, defaultValue: null, schema: { type: "array", items: "string" } },
+  },
+});
 const metadata = {
+  create_metadata: liveTaskCreateMetadata(),
   project: "RPL",
   product: "Dev Harness",
   repository: "aixion1506/oh-my-ai",

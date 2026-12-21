@@ -262,6 +262,6 @@ console.log("PASS: area-unverifiable-normalized-in-fingerprint-and-blank-area-no
 // 6) 일반 Task 회귀: Area가 없어도 검색으로 진행한다(Area는 최소 입력이 아니다).
 const task = beginJiraTicketCreateWorkflow({ runtime: "codex", contract, capabilities: CAPS, runtime_evidence: SITE,
   metadata: { project: "RPL", issue_type: "Task", assignee: "Park", priority: "High", product: "Dev Harness",
-    repository: "ranikun-labs/oh-my-ai" } });
+    repository: "ranikun-labs/oh-my-ai", create_metadata: { source: "live_jira_create_metadata", project: "RPL", issue_type: "Task", issue_type_id: "10010", observed_at: new Date().toISOString(), can_create: true, fields: {} } } });
 assert.equal(task.required_action?.type, "jira.search_required", "ordinary Task without Area still searches");
 console.log("PASS: ordinary-task-without-area-still-searches");
