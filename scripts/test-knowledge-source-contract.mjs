@@ -104,6 +104,13 @@ let failed = 0;
 let passed = 0;
 const knownGaps = [];
 
+// 전제를 만들 수 없어 검사를 돌리지 못한 항목. PASS로 세지 않고 SKIP 사유를 남기며 요약에 센다.
+let skipped = 0;
+function skip(name, reason) {
+  skipped += 1;
+  console.log(`SKIP ${name} — ${reason}`);
+}
+
 // 실패가 확인된 불변식을 건너뛰면서 사유를 남긴다. 현재 코드와 어긋나는 항목은 여기에 적는다.
 function knownGap(name, reason) {
   knownGaps.push({ name, reason });
@@ -220,15 +227,26 @@ for (const { name, open } of SOURCES) {
 
 await test("[local-git] INV-12 CLI fail-open: git 작업 트리가 아니면 경고만 남기고 거르지 않는다", async () => {
   // 근거: scripts/lib/knowledge-local.mjs:41-44 (rev-parse 실패 → warn 후 빈 무시 목록), :2 헤더(fail-open).
-  // 임시 디렉터리를 git init 하지 않는다. 그래서 무시 판정 경고가 남고 파일은 계속 목록에 남아야 한다.
+  // 전제: 임시 디렉터리가 git 작업 트리 밖이어야 한다. 상위 디렉터리에 저장소가 있으면 전제가 깨진다.
+  // GIT_CEILING_DIRECTORIES 로 git 이 임시 디렉터리의 부모(상위)를 넘어 올라가지 못하게 하고,
+  // 같은 환경에서 실제로 작업 트리가 아닌지 먼저 확인한다. 확인이 안 되면 PASS 하지 않고 SKIP 사유를 남긴다.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpl575-nogit-"));
+  const savedCeiling = process.env.GIT_CEILING_DIRECTORIES;
   try {
+    process.env.GIT_CEILING_DIRECTORIES = path.dirname(dir);
+    const probe = spawnSync("git", ["-C", dir, "rev-parse", "--is-inside-work-tree"], { encoding: "utf8" });
+    if (probe.status === 0) {
+      skip("[local-git] INV-12 CLI fail-open", "임시 디렉터리가 git 작업 트리 안이라 전제를 만들 수 없다(환경 의존, 검사 미실행)");
+      return;
+    }
     fs.writeFileSync(path.join(dir, "a.md"), "# a\n");
     const built = buildManifestFromSource(createLocalSource(dir));
     assert.ok(built.warnings.some(w => /not a git work tree: \.gitignore filtering skipped/.test(w)), `경고 없음: ${built.warnings}`);
     assert.deepEqual(built.unlisted.filter(u => u.reason === "ignored"), []);
     assert.ok(built.warnItems.some(w => w.path === null), "경고 항목에 path null 이 없다");
   } finally {
+    if (savedCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+    else process.env.GIT_CEILING_DIRECTORIES = savedCeiling;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -336,18 +354,67 @@ await test("[core] INV-11 manifest 직렬화 바이트 골든: 고정 입력은 
   assert.equal(serializeManifest(fixed), golden);
 });
 
-await test("[core] INV-10 knowledge-core 는 fs·프로세스·네트워크를 import 하거나 전역 fetch·process 를 쓰지 않는다", () => {
-  // 근거: scripts/lib/knowledge-core.mjs 헤더 1행("파일시스템·git·프로세스를 import 하지 않는다"). 기존 검사(test-knowledge-core.mjs:194)보다 넓은 목록.
+// INV-10 판정기. 주석을 지우고 코드 텍스트에서 금지 패턴을 찾는다(보수적: 오탐은 허용, 누락은 막는다).
+// 금지: 정적·동적 import, require, createRequire, eval, new Function, 전역 객체(globalThis·global·process·fetch·Function 생성자),
+// 금지 모듈 지정자(fs·child_process·net·http·https·dns·tls·dgram·worker_threads·cluster·vm·module·v8·inspector·process, node: 접두사 포함).
+const FORBIDDEN_SPECIFIER = "(?:node:)?(?:fs|fs/promises|child_process|net|http|https|dns|tls|dgram|worker_threads|cluster|vm|module|inspector|v8|process)";
+const IMPURE_PATTERNS = [
+  [/^\s*import\b/m, "정적 import 문"],
+  [/\bimport\s*\(/, "동적 import()"],
+  [/\brequire\s*\(/, "require()"],
+  [/\bcreateRequire\b/, "createRequire"],
+  [/\beval\s*\(/, "eval()"],
+  [/\bFunction\b/, "Function 생성자(new Function 포함)"],
+  [/\bglobalThis\b|\bglobal\b/, "전역 객체(globalThis·global)"],
+  [/\bprocess\b/, "process 참조(getBuiltinModule 포함)"],
+  [/\bfetch\b/, "fetch 참조"],
+  [new RegExp(`["'\`]${FORBIDDEN_SPECIFIER}["'\`]`), "금지 모듈 지정자 문자열"],
+];
+export function impureUses(text) {
+  const noBlock = text.replace(/\/\*[\s\S]*?\*\//g, "");
+  const code = noBlock.split("\n").filter(l => !/^\s*\/\//.test(l)).join("\n");
+  const found = [];
+  for (const [re, label] of IMPURE_PATTERNS) if (re.test(code)) found.push(label);
+  return found;
+}
+
+await test("[core] INV-10 knowledge-core 는 fs·프로세스·네트워크를 import 하거나 동적으로 얻지 않는다 (강화 판정기)", () => {
+  // 근거: scripts/lib/knowledge-core.mjs 헤더 1행("파일시스템·git·프로세스를 import 하지 않는다"). 기존 검사(test-knowledge-core.mjs:194)보다 넓다.
   const text = fs.readFileSync(path.join(here, "lib", "knowledge-core.mjs"), "utf8");
-  const code = text.split("\n").filter(l => !/^\s*\/\//.test(l));
-  const bad = code.filter(l => /^\s*import\b/.test(l) || /require\(|\bfetch\(|\bprocess\./.test(l));
-  assert.deepEqual(bad, []);
+  assert.deepEqual(impureUses(text), [], "knowledge-core 에 금지 패턴이 있다");
+});
+
+// 음성 픽스처: 판정기가 각 패턴을 실제로 잡는지 확인한다. 각 줄은 한 패턴만 가리킨다.
+const NEGATIVE_FIXTURES = [
+  ['import fs from "node:fs";', "정적 import 문"],
+  ['const m = await import("node:fs");', "동적 import()"],
+  ['const x = require("fs");', "require()"],
+  ['const r = createRequire(import.meta.url);', "createRequire"],
+  ['const v = eval("1");', "eval()"],
+  ['const g = new Function("return 1");', "Function 생성자(new Function 포함)"],
+  ['const p = globalThis.process;', "전역 객체(globalThis·global)"],
+  ['const f = process.getBuiltinModule("node:fs");', "process 참조(getBuiltinModule 포함)"],
+  ['await fetch("https://example.invalid/");', "fetch 참조"],
+  ['const t = globalThis.fetch;', "전역 객체(globalThis·global)"],
+  ['export { x } from "node:child_process";', "금지 모듈 지정자 문자열"],
+  ['const z = "child_process";', "금지 모듈 지정자 문자열"],
+];
+await test("[core] INV-10 판정기 음성 픽스처: 금지 패턴 각각을 잡는다", () => {
+  for (const [snippet, label] of NEGATIVE_FIXTURES) {
+    const found = impureUses(snippet);
+    assert.ok(found.includes(label), `패턴을 놓쳤다: "${snippet}" → 판정 ${JSON.stringify(found)}, 기대 ${label}`);
+  }
+});
+
+await test("[core] INV-10 판정기 양성 대조: 주석·순수 코드는 위반으로 세지 않는다", () => {
+  const clean = '// import fs from "node:fs"; fetch(x)\n/* require("fs") */\nexport const add = (a, b) => a + b;\n';
+  assert.deepEqual(impureUses(clean), []);
 });
 
 
 // ---------- 결과 ----------
 
-console.log(`\nSUMMARY passed=${passed} failed=${failed} known_gap=${knownGaps.length}`);
+console.log(`\nSUMMARY passed=${passed} failed=${failed} skipped=${skipped} known_gap=${knownGaps.length}`);
 console.log("NOT_RUN INV-02, INV-03, INV-04, INV-07, INV-08, INV-14: 새 Owner 결정 필요(RPL-573 대기), 구현하지 않음");
 console.log("NOT_RUN INV-05·INV-06·INV-09 로컬 원천: 해당 개념 없음");
 console.log("INV-13·INV-01(서버 매핑)·INV-06(서버)·INV-09(서버)는 server/test/beta-knowledge-source-contract.test.mjs 로 옮겼다(server/ 경계).");
