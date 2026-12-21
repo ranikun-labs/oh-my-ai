@@ -130,6 +130,9 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, env = {}, fe
   });
 }
 
+// ERROR 만 종료 코드 1(코멘트 step 은 if: always() 라 그래도 실행된다). NOT_RUN·BLOCKED 는 정상 종료다.
+export const exitCodeFor = (result) => (result?.status === "ERROR" ? 1 : 0);
+
 const show = (v) => (v === null || v === undefined ? "UNKNOWN" : String(v));
 
 export function renderComment(r) {
@@ -179,6 +182,7 @@ async function main() {
   if (a["out-json"]) writeFileSync(a["out-json"], json);
   if (a["out-md"]) writeFileSync(a["out-md"], renderComment(result));
   process.stdout.write(json);
+  process.exitCode = exitCodeFor(result);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) await main();
