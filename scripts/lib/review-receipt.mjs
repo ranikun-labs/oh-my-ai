@@ -1341,14 +1341,15 @@ export function externalCoverProblem({ grade, prGrade = grade, repo, base, chang
     return pathsReason ?? "외부 검수는 PR 의 변경 파일을 확인할 수 있을 때만 인정됩니다(변경 파일 확인 불가, base 불명 또는 서버 판정, fail-closed)";
   }
   const bp = branchPolicy ?? loadActiveBranchPolicy();
-  // MAJOR-1: 경계 파일이 있으면 거부한다(full·delta 공통). 예외는 GATE 일반 경계 허용(Owner 결정 11610)뿐이다.
-  // 그 예외도 Owner 보호 경로(아래 owner 검사)는 막는다. LOW·STANDARD 의 경계 거부는 그대로다.
-  const boundary = paths.filter((f) => isBoundaryPath(f, policy.delta));
-  if (boundary.length > 0 && !gateGeneralBoundaryApplies(bp, repo, base, grade, prGrade)) {
-    return `안전 경계 파일이 바뀐 PR 은 외부 검수로 인정하지 않습니다(${boundary.slice(0, 3).join(", ")}). 관측 가능한 독립 검수가 필요합니다`;
-  }
   // RPL-366 MAJOR-01: Owner 확인 경로(보호 규칙 파일·신뢰 루트)는 모든 등급의 외부 검수 공통 경로에서 막는다.
   const owner = paths.filter((f) => isOwnerConfirmPath(f, policy));
+  // MAJOR-1: 경계 파일이 있으면 거부한다(full·delta 공통). 예외는 GATE 일반 경계 허용(Owner 결정 11610)뿐이다.
+  // LOW·STANDARD 의 경계 거부는 그대로다. RPL-540: 보호 경로는 경계이기도 하므로 메시지에 Owner 확인 경로를 함께 적는다(거부 결과는 그대로).
+  const boundary = paths.filter((f) => isBoundaryPath(f, policy.delta));
+  if (boundary.length > 0 && !gateGeneralBoundaryApplies(bp, repo, base, grade, prGrade)) {
+    const ownerNote = owner.length > 0 ? ` 또한 Owner 확인 경로(보호 규칙 파일·신뢰 루트, ${owner.slice(0, 3).join(", ")})가 포함되어 있습니다.` : "";
+    return `안전 경계 파일이 바뀐 PR 은 외부 검수로 인정하지 않습니다(${boundary.slice(0, 3).join(", ")}).${ownerNote} 관측 가능한 독립 검수가 필요합니다`;
+  }
   if (owner.length > 0) {
     return `외부 검수는 Owner 확인 경로(보호 규칙 파일·신뢰 루트)가 바뀐 PR 에서 인정하지 않습니다(${owner.slice(0, 3).join(", ")}). 관측 가능한 독립 검수가 필요합니다`;
   }
@@ -1381,12 +1382,12 @@ export function isOwnerConfirmPath(file, policy) {
   if (!Array.isArray(delta.owner_confirm_paths)) return isBoundaryPath(file, delta);
   // m-02: 목록 항목은 비어 있지 않은 문자열이어야 한다. 하나라도 깨졌으면 보호 누락을 막으려고 모든 파일을 Owner 확인 대상으로 본다.
   if (!delta.owner_confirm_paths.every(isNonEmptyString)) return true;
-  // RPL-540 D1: 일반 가드 테스트(owner_confirm_test_globs)는 owner 글롭·보안 키워드 판정에서 뺀다. 보호 규칙·신뢰 루트는 위에서 이미 true 로 끝났다.
+  // RPL-540 D1: 일반 가드 테스트(owner_confirm_test_globs)는 owner 글롭 판정에서만 뺀다. 보안 키워드 판정은 테스트 파일에도 그대로 적용한다(MAJOR-1).
   // 키가 없거나 형식이 틀리면 ownerTestGlobExcluded 가 false 를 돌려 제외가 적용되지 않는다 = 현재 dev 의 판정과 같다(다른 파일 판정은 바뀌지 않는다).
-  if (ownerTestGlobExcluded(file, delta)) return false;
+  const testGlobExcluded = ownerTestGlobExcluded(file, delta);
   // 예외 목록은 "완화"만 하므로 형식이 깨지면 무시한다(무시 = 더 엄격한 쪽). 예외는 owner 글롭·키워드만 풀고 보호 규칙·신뢰 루트는 풀지 않는다.
   if (!isOwnerExcepted(file, delta)) {
-    if (delta.owner_confirm_paths.some((g) => globToRe(g).test(file))) return true;
+    if (!testGlobExcluded && delta.owner_confirm_paths.some((g) => globToRe(g).test(file))) return true;
     const lower = file.toLowerCase();
     if (delta.boundary_path_keywords.some((k) => lower.includes(k))) return true;
   }

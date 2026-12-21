@@ -2,10 +2,6 @@
 // RPL-540 D1: 일반 가드 테스트(scripts/test-*.mjs)만 Owner 확인 판정에서 뺀다. 회귀 기준 1~7(설계: proposal-dev-merge-protection.md).
 // 보호 규칙 파일·신뢰 루트·검수 기록 테스트·가드 본체는 계속 Owner 확인이어야 한다. 이 파일은 파일 시스템·GitHub 에 접근하지 않는다(정책 파일만 읽는다).
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import * as RR from "./lib/review-receipt.mjs";
 
 const REPO = "ranikun-labs/oh-my-ai";
@@ -107,6 +103,24 @@ check("기준7: 보호 규칙 테스트·신뢰 루트·가드 본체가 섞이�
 check("기준7: 일반 가드 테스트만 바뀐 gate 외부 검수는 Owner 보호 거부가 아니다", () => {
   const r = cover(["scripts/test-jira-ticket-duplicate-guard.mjs"]);
   assert.doesNotMatch(String(r), /Owner 확인 경로/);
+});
+
+// MAJOR-1: 테스트 파일이라도 보안 키워드(auth·permission·migration·secret)가 들어가면 제외되지 않고 Owner 확인이다.
+check("MAJOR-1: 보안 키워드가 든 테스트 파일은 제외되지 않고 Owner 확인이다(FAIL→PASS)", () => {
+  for (const f of ["scripts/test-oauth-lambda-deploy.mjs", "scripts/test-lambda-pilot-oauth.mjs", "scripts/test-pending-handoff-secret-provider-fixtures.mjs"]) {
+    assert.equal(RR.isOwnerConfirmPath(f, policy), true, f);
+  }
+});
+// MAJOR-2: 제외되는 모든 테스트 파일은 경계(boundary)에도 들어가 gate 독립 검수 대상으로 남는다.
+check("MAJOR-2: 제외되는 -check·pre-push 테스트도 boundary 다(FAIL→PASS)", () => {
+  for (const f of ["scripts/test-jira-tracking-pre-push.mjs", "scripts/test-pr-body-key-check.mjs", "scripts/test-rpl534-test-contract-check.mjs", "scripts/test-tech-hive-publish-check.mjs"]) {
+    assert.equal(RR.isBoundaryPath(f, policy.delta), true, f);
+  }
+});
+check("MAJOR-2: 제외된 테스트만 바뀐 standard 외부 검수는 경계 거부된다(FAIL→PASS)", () => {
+  const r = RR.externalCoverProblem({ repo: REPO, base: "dev", policy, branchPolicy: bp, grade: "standard", prGrade: "standard", changedPaths: ["scripts/test-jira-tracking-pre-push.mjs"] });
+  assert.notEqual(r, null);
+  assert.match(r, /안전 경계/);
 });
 
 // 설계 기준 확인: 이 PR 의 변경 파일은 새 정책으로도 Owner 확인이다(자기 예외 금지).
