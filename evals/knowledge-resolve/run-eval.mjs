@@ -1,29 +1,71 @@
 #!/usr/bin/env node
 // RPL-574 조회 품질 평가 러너 (수동 실행 전용).
-// CI 대상이 아니다. 로컬 docs 클론(문항 args의 --root 경로)이 있어야 실행된다.
-// 사용: node evals/knowledge-resolve/run-eval.mjs --out <결과 디렉터리>
-// 각 문항의 args·topic을 그대로 `knowledge resolve`에 넘기고, 원시 stdout·stderr·종료 코드를 저장한다.
-// PASS/PARTIAL/FAIL 판정은 사람이 기대값과 대조해 baseline 문서에 기록한다. 이 러너는 판정하지 않는다.
+// CI 대상이 아니다. docs 클론이 있는 루트가 필요하다.
+//
+// 사용:
+//   node evals/knowledge-resolve/run-eval.mjs --root <docs 클론 부모 디렉터리> --out <결과 디렉터리>
+//   또는 환경 변수 OHMYAI_EVAL_ROOT=<루트> node evals/knowledge-resolve/run-eval.mjs --out <결과 디렉터리>
+//   --allow-unreachable: 모든 레포 접근 불가 문항이 있어도 종료 코드 0으로 끝낸다(기본은 1).
+//
+// 각 문항의 args·topic을 `knowledge resolve`에 넘기고 원시 stdout·stderr·종료 코드를 저장한다.
+// eval-set.json은 읽기만 한다. 실행 시 --root 값(기록된 /home/user)만 지정한 루트로 바꾼다.
+// PASS/PARTIAL/FAIL 판정은 사람이 기대값과 대조해 baseline 문서에 기록한다. 러너는 판정하지 않는다.
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { allReposUnreachable, applyRootOverride } from './eval-runner-lib.mjs';
 
-const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const outIndex = process.argv.indexOf('--out');
-if (outIndex === -1 || !process.argv[outIndex + 1]) {
-  console.error('usage: node evals/knowledge-resolve/run-eval.mjs --out <결과 디렉터리>');
+const here = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(here, '..', '..');
+
+function optionValue(name) {
+  const i = process.argv.indexOf(name);
+  if (i === -1) return undefined;
+  const v = process.argv[i + 1];
+  return v && !v.startsWith('--') ? v : null;
+}
+
+const outOpt = optionValue('--out');
+if (!outOpt) {
+  console.error('usage: node evals/knowledge-resolve/run-eval.mjs [--root <docs 루트>] --out <결과 디렉터리> [--allow-unreachable]');
+  console.error('       또는 OHMYAI_EVAL_ROOT=<docs 루트>');
   process.exit(2);
 }
-const outDir = resolve(process.argv[outIndex + 1]);
+const rootOpt = optionValue('--root');
+if (rootOpt === null) {
+  console.error('error: --root 뒤에 디렉터리 경로가 필요하다.');
+  process.exit(2);
+}
+const override = rootOpt ?? process.env.OHMYAI_EVAL_ROOT ?? null;
+if (override !== null) {
+  const abs = resolve(override);
+  if (!existsSync(abs) || !statSync(abs).isDirectory()) {
+    console.error(`error: docs 루트가 디렉터리가 아니다: ${abs}`);
+    process.exit(2);
+  }
+}
+const allowUnreachable = process.argv.includes('--allow-unreachable');
+const outDir = resolve(outOpt);
 mkdirSync(outDir, { recursive: true });
 
 const evalSet = JSON.parse(readFileSync(join(repoRoot, 'evals/knowledge-resolve/eval-set.json'), 'utf8'));
+const unreachableIds = [];
 for (const q of evalSet.questions) {
-  const args = ['scripts/oh-my-ai.mjs', 'knowledge', 'resolve', ...q.args, '--topic', q.topic, '--format', 'json'];
+  const { args: rootArgs, targetsRoot } = applyRootOverride(q.args, override);
+  const args = ['scripts/oh-my-ai.mjs', 'knowledge', 'resolve', ...rootArgs, '--topic', q.topic, '--format', 'json'];
   const run = spawnSync('node', args, { cwd: repoRoot, encoding: 'utf8', timeout: 300000 });
-  writeFileSync(join(outDir, `${q.id}.stdout.json`), run.stdout ?? '', 'utf8');
+  const stdout = run.stdout ?? '';
+  writeFileSync(join(outDir, `${q.id}.stdout.json`), stdout, 'utf8');
   writeFileSync(join(outDir, `${q.id}.stderr.txt`), run.stderr ?? '', 'utf8');
   writeFileSync(join(outDir, `${q.id}.meta.json`), JSON.stringify({ id: q.id, exit: run.status, args }, null, 1), 'utf8');
   console.log(`${q.id} exit=${run.status}`);
+  // 재지정 대상 문항에서 모든 레포가 접근 불가면 클론이 없는 실행이다. 정상 결과로 보이지 않게 한다.
+  if (targetsRoot && allReposUnreachable(stdout) === true) unreachableIds.push(q.id);
+}
+
+if (unreachableIds.length > 0) {
+  console.error(`WARN: 모든 docs 레포가 접근 불가인 문항 ${unreachableIds.length}개: ${unreachableIds.join(', ')}`);
+  console.error('WARN: docs 클론이 루트 아래에 있는지 확인한다(<루트>/<레포 id>). 이 실행 결과는 기준점과 비교하지 않는다.');
+  if (!allowUnreachable) process.exit(1);
 }
