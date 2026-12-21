@@ -41,14 +41,13 @@ metadata:
 
 1. 사용자가 `profile=external`을 명시하면 항상 `external`이다. 다른 모든 조건보다 우선한다(안전 쪽 우선).
 2. internal 후보 판단(후보 여부만 본다, 최종 결정 아님):
-   - 대상이 git이고 `origin`이 있으면 origin URL(https 또는 `git@` 형식 모두)의 host가 정확히 `github.com`이고 owner가 정확히 `ranikun-labs`일 때만 후보다. `gitlab.com/ranikun-labs`, `evil.example/ranikun-labs`, `ranikun-labs-fork`는 후보가 아니다. 반대로 `git@github.com:ranikun-labs/<repo>.git`(ssh 형식)은 host가 `github.com`이므로 https 형식과 같게 후보다. ssh 형식이라는 이유만으로 external로 보지 않는다. origin이 있는데 후보가 아니면 즉시 `external`이고 포인터 규칙으로 넘어가지 않는다. 근거에는 credential을 뺀 origin 값을 적는다.
+   - 대상이 git이고 `origin`이 있으면 origin URL(https 또는 `git@` 형식 모두)의 host가 정확히 `github.com`이고 owner가 정확히 `ranikun-labs`일 때만 후보다. `gitlab.com/ranikun-labs`, `evil.example/ranikun-labs`, `ranikun-labs-fork`는 후보가 아니다. 반대로 `git@github.com:ranikun-labs/<repo>.git`(ssh 형식)은 host가 `github.com`이므로 https 형식과 같게 후보다. ssh 형식이라는 이유만으로 external로 보지 않는다. origin이 있는데 후보가 아니면 즉시 `external`이고 포인터 규칙으로 넘어가지 않는다. 근거 기록은 판정에 따라 다르다. `internal` 판정일 때만 credential을 뺀 origin 값을 적는다. `external` 판정이면 origin 값 대신 "origin 후보 조건 불충족" 또는 "고정 URL 접근 확인 실패"처럼 중립 문구를 쓴다.
    - git이 아니거나 origin이 없을 때만 프로젝트 지침 파일(`AGENTS.md`, `CLAUDE.md`, `AI_START_HERE.md`)에 `ranikun-labs/design-system` 정본 포인터가 있으면 후보다. 근거에는 파일:줄을 적는다.
-3. 최종 조건(후보 여부와 무관하게 항상 필요): `https://github.com/ranikun-labs/design-system.git`에 대한 인증된 접근(`git ls-remote` 또는 동등한 인증 읽기)이 성공해야 `internal`이다. 이 URL을 고정한다. 사용자나 포인터가 준 다른 URL의 성공은 근거가 아니다. 실패하면 `external`이고 근거 1줄("internal 정본 접근 확인 실패, URL 고정")을 남긴다. 확인 명령은 비대화식·짧은 타임아웃으로 실행한다: `GIT_TERMINAL_PROMPT=0 timeout 30 git ls-remote https://github.com/ranikun-labs/design-system.git HEAD`.
+3. 최종 조건(후보 여부와 무관하게 항상 필요): `https://github.com/ranikun-labs/design-system.git`에 대한 인증된 접근(`git ls-remote` 또는 동등한 인증 읽기)이 성공해야 `internal`이다. 이 URL을 고정한다. 사용자나 포인터가 준 다른 URL의 성공은 근거가 아니다. 실패하면 `external`이고 근거 1줄("internal 정본 접근 확인 실패, URL 고정")을 남긴다. 확인 명령은 비대화식·짧은 타임아웃으로 실행한다: `GIT_TERMINAL_PROMPT=0 timeout 30 git ls-remote https://github.com/ranikun-labs/design-system.git HEAD`. `timeout`이 없으면(macOS 등) `gtimeout 30`을 쓰고, 둘 다 없으면 timeout 없이 `GIT_TERMINAL_PROMPT=0 git ls-remote ...`로 실행한다. 명령 부재·타임아웃·인증 실패 등 어떤 실패든 `external`로 떨어진다.
 4. 우선순위 예: fork 저장소(origin owner가 다름)에서 사용자가 internal을 명시하고 접근이 성공해도 후보가 아니므로 `external`이다. 근거 1줄을 남긴다. 후보이면서 접근이 실패해도 `external`이다.
 5. 후보이고 3번 접근이 성공한 경우에만 `internal`이다. 그 밖의 모든 경우는 `external`(기본값)이다. 근거는 확인한 사실만 적는다(예: "origin 후보 아님", "정본 접근 실패").
 
-권한 경계와 안내(external 처리):
-- internal은 고정 URL 접근 권한을 가진 사용자에게만 켜진다. 권한 보유자가 외부 프로젝트의 origin을 `github.com/ranikun-labs/...`로 맞추면 internal이 될 수 있다. 외부 프로젝트 산출물에는 사용자가 명시적으로 요청하지 않는 한 내부 정본 ID·경로를 넣지 않는다.
+안내(external 처리):
 - external 근거 줄에는 내부 owner 문자열을 인용하지 않는다. "후보 조건 미충족"처럼 중립으로 쓴다.
 - 인증 접근이 실패하면 사용자에게 다음 문장을 그대로 보여 준다: "내부 디자인 정본에 접근하지 못해 외부 기준으로 검수합니다. 내부 정본이 필요하면 접근 권한을 확인해 주세요."
 
@@ -71,6 +70,7 @@ metadata:
   - 원격 HEAD는 `git ls-remote`로 확인한다. 로컬 checkout은 §0 최종 조건을 통과한 뒤에만 쓰고(origin 값만으로 신뢰하지 않는다), `git -C <경로> rev-parse HEAD`로 SHA를 확인한다. 기록에는 경로, 로컬 HEAD SHA, 원격과 같은지(확인 가능할 때)를 남긴다. `knowledge-resolve`의 리졸버는 docs 레포 대상이라 design-system 정본 확인에 쓰지 않는다.
   - 인증 접근이 안 되면 §0에서 이미 `external`로 판정된다(오프라인 내부 사용자 포함). 이 블록은 internal 확정 후에만 적용한다. 원격 최신성을 확인하지 못하면 `UNKNOWN`으로 적는다.
   - 저장소 인증이 성공한 뒤에도 개별 파일 요청이 404이면 "없음"과 "권한 없음"을 구분할 수 없다. 해당 자산의 판정은 `UNKNOWN`으로 두고 추정하지 않는다.
+  - 알려진 경계(권한 보유자 origin 맞춤): 고정 URL 접근 권한을 가진 사용자가 외부 프로젝트의 origin을 `github.com/ranikun-labs/...`로 맞추면 internal이 될 수 있다. "외부 프로젝트 산출물"은 다음 중 하나로 판별한다: 사용자가 외부 프로젝트라고 말한 경우, 또는 작업 저장소의 제품 지침이 ranikun-labs 제품이 아닌 경우. 판별 기준을 정할 수 없으면 internal 출력 형식(내부 QA ID 판정 키)을 그대로 쓰고, 이 경계를 결과에 알려진 경계로 기록한다. 외부 산출물로 판별되면 사용자가 명시 요청하지 않는 한 내부 정본 ID·경로를 넣지 않는다.
   - 원격을 확인할 수 있고 로컬 checkout이 원격 최신보다 뒤처졌으면 보고하고, 최신 HEAD 기준으로 다시 확인하기 전까지 판정은 `UNKNOWN`으로 둔다.
   - 로컬·원격 어느 쪽에서도 정본을 읽을 수 없으면 규칙 준수 주장은 모두 `UNKNOWN`이다. 규칙을 기억이나 추측으로 만들지 않는다.
 - 읽을 경로(필요한 것만, 작업 시작 시 읽는다):
