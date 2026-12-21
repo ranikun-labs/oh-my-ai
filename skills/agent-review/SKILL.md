@@ -15,7 +15,7 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
 - 검수 기준은 `skills/senior/SKILL.md`가 정본이다. 여기서 "R1"은 첫 검수(senior Review 모드)를 뜻한다. 심각도, MAJOR 4유형, Finding 판정(CLOSED / OPEN / UNKNOWN), 재검수 범위가 senior 소관이다.
 - 검수가 필요한지와 등급 추천 기준은 `instructions/harness.md`의 위험도별 검수 깊이 절이 정한다. 검수는 기본 ADVISORY 이며, 저장소가 `review.mode=required`를 켜면 필수다(RPL-401).
 - 프롬프트 본문은 `references/review-prompt-template.md`다.
-- 검수 주체는 PR 작성자와 달라야 한다. 병합 판정은 GitHub 리뷰 또는 허용된 App check로 한다. 이 Skill의 PR 기록은 사람이 읽는 기록이며 병합 증거가 아니다.
+- 검수 주체는 PR 작성자와 달라야 한다. required 저장소의 병합 가드는 같은 HEAD의 검수 기록(PR 코멘트)을 확인한다. 하네스 실행 정책 확인이며 위조 방지가 아니다.
 
 ## 절차
 1. 대상 확정: PR 번호, 고정 HEAD 전체 SHA, Base 전체 SHA와 ref, 검수 범위를 정한다. 검수 대상 HEAD가 바뀌면 이전 결과는 그 HEAD에 대한 것이 아니다.
@@ -33,7 +33,7 @@ Findings: BLOCKER n / MAJOR n / MINOR n — 핵심 1~3줄
 CI: <run 링크> <결과>
 Knowledge: <후보 n건 | 없음>
 ```
-- 이 코멘트는 기록이다. 병합 판정에 쓰지 않는다. required 저장소의 검수 증거는 GitHub 리뷰(APPROVED, 같은 HEAD, 작성자와 다른 검수자) 또는 허용된 App의 success check-run이다.
+- 이 코멘트가 병합 가드가 읽는 검수 기록이다(required 저장소). 같은 HEAD의 최신 기록이 Review: MERGE_READY이고 Writer·Reviewer가 서로 달라야 한다. 위조 방지나 서버 강제가 아니다.
 
 ## 한계
 - 공유 GitHub 계정이면 작성자와 검수자를 기술적으로 구분할 수 없다.

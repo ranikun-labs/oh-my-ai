@@ -5,41 +5,53 @@ RPL-401 P1에서 검수 증명 체계(영수증·nonce·binding·모델/강도 �
 
 ## 1. 결론
 
-- 병합 가드가 보는 것은 "검수 기록이 맞는지"가 아니라 "병합 경계를 넘었는지"다.
+- 병합 가드가 보는 것은 "검수 결과가 증명됐는가"가 아니라 "병합 경계를 넘었는가"와 "REQUIRED 저장소의 검수 기록이 같은 HEAD에 있는가"다.
 - 독립 검수는 기본 ADVISORY(권장)다. 검수가 없어도 일반 경로 PR은 병합 가드를 통과한다.
-- 저장소가 `review.mode=required`를 켜면 같은 HEAD의 승인 판정이 필수다.
+- REQUIRED는 AI 독립 검수 필수다(Writer AI와 Reviewer AI 분리, 같은 HEAD의 결과를 PR에 최소 기록).
 
 ## 2. 검수 모드
 
-| 모드 | 기본값 | 병합 조건 |
-|---|---|---|
-| `advisory` | 예 | 검수 결과를 읽지 않는다. Owner 확인 경로와 나머지 경계는 그대로 본다. |
-| `required` | 아니오(저장소가 켠다) | 아래 3절의 증거 중 하나가 같은 병합 HEAD에 있어야 한다. |
+| 모드 | 기본값 | 의미 | 병합 가드 |
+|---|---|---|---|
+| `advisory` | 예 | AI 검수를 권장하고 실행 여부는 선택한다. | 검수 기록을 읽지 않는다. |
+| `required` | 아니오(저장소가 켠다) | AI 독립 검수를 반드시 실행한다. | 같은 HEAD의 검수 기록 4조건을 확인한다(3절). |
+| AUTO | — | 자동 실행 옵션이다. 검수 정책이 아니다. | P1 범위 밖(미구현). |
 
-- REQUIRED는 "GitHub 코드 리뷰 필수"다. "AI 독립 검수 필수"가 아니다.
-- GitHub APPROVED는 PR 작성자가 아닌 사람이 같은 HEAD를 승인했다는 사실일 뿐, AI 독립 검수를 실제로 했다는 증명이 아니다.
-- PR 코멘트(`Review: MERGE_READY` 등)는 기록용이다. REQUIRED 증거로 쓰지 않는다.
-- RPL-541 Advisory 검수 결과는 REQUIRED 증거로 자동 승격되지 않는다.
+- REQUIRED는 "다른 사람의 GitHub 승인"을 요구하지 않는다. 1인 개발자도 쓸 수 있다.
+- 병합 가드의 REQUIRED 판정은 하네스 실행 정책 확인일 뿐 위조 방지·서버 강제가 아니다.
+- 실제 조직의 GitHub 승인·필수 CI·보호 규칙은 별도 정책으로 존중한다.
 
-## 3. REQUIRED 증거 (둘 중 하나)
+## 3. REQUIRED 검수 기록 (PR 코멘트)
 
-- (a) GitHub 리뷰: 작성자가 아닌 login의 최신 확정 리뷰가 `APPROVED`이고 `commit_id`가 병합 HEAD 전체 SHA다. 최신 리뷰가 `CHANGES_REQUESTED`·`DISMISSED`면 거부한다.
-- (b) App check-run: `config/review-policy.json`의 `review.required_check_apps` 항목과 다음 다섯 조건이 모두 맞아야 한다.
-  - `app.slug`와 `app.id`가 항목의 `app_slug`·`app_id`와 같다
-  - `name`이 `check_name`과 정확히 같다
-  - `head_sha`가 병합 HEAD 전체 SHA와 같다
-  - `status=completed`이고 `conclusion=success`다(neutral·skipped·action_required 거부)
-  - 같은 check의 최신 run(id 최대)이 success여야 한다
-- 허용 목록 항목 형식: `{ "app_slug": "...", "app_id": <양의 정수>, "check_name": "..." }`.
-- 허용 목록 기본값은 `[]`다. 키가 없거나, 배열이 아니거나, 항목 필드가 빠지거나 타입이 틀리면 check를 하나도 인정하지 않는다(fail-closed).
+기록 형식(한 줄에 하나):
+
+```
+Review: MERGE_READY | CHANGES_REQUIRED | BLOCKED | NOT_RUN | SKIPPED
+HEAD: <병합 HEAD 전체 SHA>
+Writer: <Writer 식별자>
+Reviewer: <Reviewer 식별자>
+Findings: BLOCKER n / MAJOR n / MINOR n — 핵심 1~3줄
+CI: <run 링크> <결과>
+Knowledge: <후보 n건 | 없음>
+```
+
+통과 조건(같은 HEAD의 최신 기록 하나 기준):
+- `Review`가 `MERGE_READY`다.
+- `HEAD`가 병합 HEAD 전체 SHA와 같다.
+- `Writer`와 `Reviewer`가 둘 다 비어 있지 않다.
+- `Writer`와 `Reviewer`가 서로 다르다(대소문자 무시).
+
+- 기록이 없거나, 다른 HEAD만 있거나, 최신 기록이 MERGE_READY가 아니거나, 기록을 읽지 못하면 거부한다(fail-closed).
+- GitHub APPROVED·App check·허용 목록은 REQUIRED 조건이 아니다.
+- REQUIRED 검수에서 나온 재사용 가능한 교훈은 기존 AI Knowledge로 Push한다. 저장 실패는 병합을 막지 않는다(RPL-294, 구현은 P2).
 
 ## 4. 계속 유지되는 경계
 
 - 통합 브랜치 목록 밖 base 거부, main 승격 거부(Owner 확인).
 - 병합 방식 `rebase` 고정(순수 동기화 PR만 예외), 병합 HEAD SHA 고정.
-- Owner 확인 경로(`delta.owner_confirm_paths`·보호 규칙 파일·신뢰 루트)는 ADVISORY여도 같은 HEAD의 신뢰 Owner APPROVED가 필요하다.
+- Owner 확인 경로(`delta.owner_confirm_paths`·보호 규칙 파일·신뢰 루트)는 모드와 무관하게 같은 HEAD의 신뢰 Owner APPROVED가 필요하다.
 - 필수 CI 성공, 보호 규칙 스냅샷 승인 검사.
 
 ## 5. 롤백
 
-- 제거 커밋 한 개를 revert하면 삭제된 파일과 이전 정책이 함께 돌아온다.
+- 제거 커밋(1fc9ac9)과 문서 커밋을 revert하면 삭제된 파일과 이전 정책이 함께 돌아온다.
