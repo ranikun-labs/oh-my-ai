@@ -36,8 +36,62 @@ import { fileURLToPath } from "node:url";
 import { buildManifestFromSource, serializeManifest } from "./lib/knowledge-core.mjs";
 import { createLocalSource } from "./lib/knowledge-local.mjs";
 import { GithubReadError, clearGithubSnapshotCache, readGithubSnapshot } from "./lib/knowledge-github.mjs";
-import { runKnowledgeResolve, outputErrors } from "../server/src/tools/knowledge-resolve.mjs";
-import { buildRepoFixture, fakeGithub } from "../server/test/fixtures/fake-github.mjs";
+import crypto from "node:crypto";
+
+// 가짜 GitHub API (이 파일 전용). server/test 픽스처에 의존하지 않는다(server/ 경계 검사 RPL-575).
+// 응답 형태는 knowledge-github.mjs 가 읽는 엔드포인트만 흉내 낸다: 레포 메타, ref, 커밋, 트리, blob.
+const sha1 = text => crypto.createHash("sha1").update(text).digest("hex");
+
+function buildRepoFixture({ files, branch = "main", truncated = false, visibility = "public" }) {
+  const blobs = new Map();
+  const tree = [];
+  for (const [p, content] of Object.entries(files)) {
+    const sha = sha1("blob:" + p + ":" + content);
+    blobs.set(sha, content);
+    tree.push({ path: p, mode: "100644", type: "blob", sha, size: Buffer.byteLength(content) });
+  }
+  const commitSha = sha1("commit:" + branch + ":" + JSON.stringify(files));
+  return { branch, commitSha, treeSha: sha1("tree:" + commitSha), truncated, visibility, tree, blobs };
+}
+
+// repos: { "owner/repo": buildRepoFixture(...) }. faults: { 경로 접두사: { status | networkError | hang, body, headers } }.
+// record: 모든 호출의 method·URL을 쌓는다(호출 0건 검사용).
+function fakeGithub(repos, { faults = {}, record = [] } = {}) {
+  const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const fetchImpl = async (url, init = {}) => {
+    record.push({ method: init.method, url: String(url) });
+    const u = new URL(url);
+    const p = u.pathname;
+    for (const [prefix, fault] of Object.entries(faults)) {
+      if (!(p + u.search).startsWith(prefix)) continue;
+      if (fault.hang) {
+        return new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }))));
+      }
+      if (fault.networkError) throw new TypeError("fetch failed");
+      return new Response(fault.body ?? "", { status: fault.status, headers: fault.headers ?? {} });
+    }
+    const meta = /^\/repos\/([^/]+)\/([^/]+)$/.exec(p);
+    if (meta) {
+      const info = repos[meta[1] + "/" + meta[2]];
+      if (!info) return json(404, { message: "Not Found" });
+      return json(200, { private: info.visibility !== "public", visibility: info.visibility });
+    }
+    const m = /^\/repos\/([^/]+)\/([^/]+)\/git\/(.+)$/.exec(p);
+    const fx = m ? repos[m[1] + "/" + m[2]] : undefined;
+    if (!fx) return json(404, { message: "Not Found" });
+    const rest = m[3];
+    if (rest.startsWith("ref/heads/")) return json(200, { ref: "refs/heads/" + fx.branch, object: { type: "commit", sha: fx.commitSha } });
+    if (rest === "commits/" + fx.commitSha) return json(200, { sha: fx.commitSha, tree: { sha: fx.treeSha } });
+    if (rest === "trees/" + fx.treeSha) return json(200, { sha: fx.treeSha, truncated: fx.truncated, tree: fx.tree });
+    if (rest.startsWith("blobs/")) {
+      const sha = rest.slice("blobs/".length);
+      if (!fx.blobs.has(sha)) return json(404, { message: "Not Found" });
+      return json(200, { encoding: "base64", content: Buffer.from(fx.blobs.get(sha)).toString("base64") });
+    }
+    return json(404, { message: "Not Found" });
+  };
+  return { fetchImpl, record };
+}
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DUMMY_TOKEN = "dummy-token-value";
@@ -290,32 +344,12 @@ await test("[core] INV-10 knowledge-core 는 fs·프로세스·네트워크를 i
   assert.deepEqual(bad, []);
 });
 
-await test("[core] INV-13 계약에 맞지 않는 출력은 검사에서 걸린다 (양성 대조 포함)", async () => {
-  // 근거: server/src/tools/knowledge-resolve.mjs:79-82 outputErrors, server/src/app.mjs:163 validateOutput 이 같은 함수를 쓴다.
-  const env = { OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST: "acme/docs-a" };
-  const gh = fakeGithub({ "acme/docs-a": buildRepoFixture({ files: BASE_FILES }) });
-  const out = await runKnowledgeResolve({ topic: "x" }, {
-    repos: [{ id: "docs-a", remote: "https://github.com/acme/docs-a", branch: "main" }],
-    env, fetchImpl: gh.fetchImpl, readOptions: { timeoutMs: 200 },
-  });
-  assert.deepEqual(outputErrors(out), [], "양성 대조(정상 출력)가 거부됐다");
-  const bad = structuredClone(out);
-  bad.results = [{ repo: "docs-a" }];
-  assert.ok(outputErrors(bad).length > 0, "results 항목 필수 키 위반 출력이 걸러지지 않았다");
-  const missing = structuredClone(out);
-  delete missing.coverage;
-  assert.ok(outputErrors(missing).length > 0, "필수 키 누락 출력이 걸러지지 않았다");
-});
-
-// 근거: contracts/knowledge-resolve.schema.json 의 output.coverage 는 {"type":"object"} 뿐이라 state 값 범위를 강제하지 않는다.
-// 서버 코드 쪽에서도 state 값을 검사하지 않는다(server/src/tools/knowledge-resolve.mjs:79-82 는 스키마만 본다). 고정 목록 검사는 없다.
-knownGap("[core] INV-13 coverage.state 값 범위 검사", "출력 계약이 coverage.state 값을 제한하지 않는다(schema coverage {type: object}). 계약 보강은 별도 결정이 필요하다.");
 
 // ---------- 결과 ----------
 
 console.log(`\nSUMMARY passed=${passed} failed=${failed} known_gap=${knownGaps.length}`);
 console.log("NOT_RUN INV-02, INV-03, INV-04, INV-07, INV-08, INV-14: 새 Owner 결정 필요(RPL-573 대기), 구현하지 않음");
 console.log("NOT_RUN INV-05·INV-06·INV-09 로컬 원천: 해당 개념 없음");
-console.log("NOT_RUN INV-13 app.mjs 차단 분기: MCP SDK 미설치 작업 트리, outputErrors 검사만 실행");
+console.log("INV-13·INV-01(서버 매핑)·INV-06(서버)·INV-09(서버)는 server/test/beta-knowledge-source-contract.test.mjs 로 옮겼다(server/ 경계).");
 console.log("NOT_RUN 외부 문서·내장 Knowledge 원천: 어댑터 없음, 픽스처 미작성");
 if (failed > 0) process.exit(1);
