@@ -1154,18 +1154,19 @@ function independenceProblem(r) {
   return null;
 }
 
-// delta 전용 판정(RPL-395 Delta). PR 등급은 full 이력의 최대 등급이며, delta 는 그 이력의 최신 full 위에서만 인정한다.
-function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
-  const fail = (reason, message) => ({ ok: false, reason, message });
+// RPL-556: delta 기준(base_sha) 규칙의 단일 원본. verify(deltaChecks)와 기록 사전 거부(record)가 함께 쓴다.
+// fulls 는 이 PR의 full 이력(추가 순서)이다. 문제가 없으면 null, 있으면 { reason, message }.
+export function deltaBaseProblem(receipt, fulls) {
+  const fail = (reason, message) => ({ reason, message });
   // N3: 같은 SHA 의 delta 는 기준 지적을 닫았다고 볼 수 없다.
   if (receipt.base_sha === receipt.head_sha) {
     return fail(RECEIPT_REASON.rejected, "delta 기준 SHA가 검수 HEAD와 같습니다. 같은 SHA의 delta로는 지적을 닫을 수 없습니다. full 검수를 받으세요");
   }
-  if (!ctx.fulls.some((f) => f.head_sha === receipt.base_sha)) {
+  if (!fulls.some((f) => f.head_sha === receipt.base_sha)) {
     return fail(RECEIPT_REASON.insufficient, `delta 검수의 기준 full 검수 기록(base_sha ${receipt.base_sha.slice(0, 12)})이 없습니다. 이 PR의 이전 SHA에 full 검수 기록이 먼저 있어야 합니다`);
   }
   // D1(b): 기준은 반드시 이 PR의 최신 full 이다. 과거의 깨끗한 full 을 골라 뒤의 지적·상향 기록을 건너뛸 수 없다.
-  const base = ctx.fulls[ctx.fulls.length - 1];
+  const base = fulls[fulls.length - 1];
   if (base.head_sha !== receipt.base_sha) {
     return fail(RECEIPT_REASON.insufficient, `기준 full 검수 기록은 이 PR의 최신 full이어야 합니다(최신 ${base.head_sha.slice(0, 12)}, 지정 ${receipt.base_sha.slice(0, 12)})`);
   }
@@ -1175,6 +1176,33 @@ function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
   if (!BASE_VERDICTS.includes(base.verdict)) {
     return fail(RECEIPT_REASON.rejected, `기준 full 검수 기록 판정이 ${BASE_VERDICTS.join("/")}가 아닙니다: ${base.verdict}`);
   }
+  return null;
+}
+
+// RPL-556: 자동 계산. --base-sha 를 생략한 delta 의 기준을 이 PR의 기존 full 기록에서만 정한다(읽기만 한다).
+// 후보는 최신 full 과 최신 MERGE_READY full 두 개뿐이다. 두 HEAD 가 다르면 애매하므로 자동으로 고르지 않는다(fail-closed).
+// 최종 값은 deltaBaseProblem 으로 확인하므로 verify 가 거부할 값을 계산해 저장하지 않는다.
+export function deriveDeltaBase(fulls, receipt) {
+  const fail = (message) => { throw new Error(message); };
+  if (fulls.length === 0) fail("기준 full 검수 기록이 없어 delta 기준(--base-sha)을 자동으로 정할 수 없습니다. 이전 full 검수 HEAD를 --base-sha 로 명시하세요");
+  const last = fulls[fulls.length - 1];
+  if (last.head_sha === receipt.head_sha) fail(`최신 full 검수 HEAD(${last.head_sha.slice(0, 12)})가 이번 SHA와 같아 delta 기준이 될 수 없습니다. --base-sha 를 명시하세요`);
+  const mergeReady = [...fulls].reverse().find((f) => f.verdict === "MERGE_READY");
+  const candidates = [...new Set([last.head_sha, ...(mergeReady ? [mergeReady.head_sha] : [])])].filter((h) => h !== receipt.head_sha);
+  if (candidates.length !== 1) {
+    fail(`delta 기준 SHA 후보가 ${candidates.length}개라 자동으로 정하지 않았습니다(최신 full ${last.head_sha.slice(0, 12)}, 최신 MERGE_READY ${mergeReady?.head_sha.slice(0, 12) ?? "없음"}). --base-sha 로 명시하세요`);
+  }
+  const problem = deltaBaseProblem({ ...receipt, base_sha: last.head_sha }, fulls);
+  if (problem) fail(`자동 계산한 기준이 검수 규칙에 맞지 않습니다(${problem.message}). --base-sha 로 명시하세요`);
+  return last.head_sha;
+}
+
+// delta 전용 판정(RPL-395 Delta). PR 등급은 full 이력의 최대 등급이며, delta 는 그 이력의 최신 full 위에서만 인정한다.
+function deltaChecks(receipt, ctx, policy, privatePolicy, prGrade, opts = {}) {
+  const fail = (reason, message) => ({ ok: false, reason, message });
+  const baseProblem = deltaBaseProblem(receipt, ctx.fulls);
+  if (baseProblem) return fail(baseProblem.reason, baseProblem.message);
+  const base = ctx.fulls[ctx.fulls.length - 1];
   // D1(c): 최신 full 의 등급도 PR 최대 등급이어야 한다(등급을 내려 기록한 full 은 기준이 될 수 없다).
   if (base.grade !== prGrade) {
     return fail(RECEIPT_REASON.insufficient, `기준 full 검수 기록 등급 ${base.grade}이 PR 최대 등급 ${prGrade}보다 낮습니다`);

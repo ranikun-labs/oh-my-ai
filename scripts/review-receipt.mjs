@@ -26,11 +26,11 @@ import { replayReceipts, loadReplayEntries, formatReplay } from "./lib/review-re
 import { EFFORT_LEVELS, reviewerDefaults } from "./lib/model-policy.mjs";
 import { prBaseRef, prBaseSha, prHarnessDevSha } from "./lib/review-receipt-merge-guard.mjs";
 import { receiptEffortFromRunnerResult } from "./lib/cross-runtime-codex-observe.mjs";
-import { strictAliasProblem, gradeMismatchProblem, recordCoverProblem, maxGrade } from "./lib/review-receipt.mjs";
+import { strictAliasProblem, gradeMismatchProblem, recordCoverProblem, maxGrade, deltaBaseProblem, deriveDeltaBase } from "./lib/review-receipt.mjs";
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 const USAGE = `사용법:
-  node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard|high|gate|expert> [--reviewer-provider <codex|claude>] --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id> [--reviewer-effort-effective <${EFFORT_LEVELS.join("|")}>] [--codex-runner-result <json 파일, codex 전용. 서명 없는 로컬 JSON이라 위조 방지가 아니며 PR·HEAD·검수자 재사용만 막는다>] [--review-kind delta --base-sha <40hex> --delta-grade <g>]
+  node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard|high|gate|expert> [--reviewer-provider <codex|claude>] --reviewer-model <m> --reviewer-effort <e> --round <n> --blocker <n> --major <n> --minor <n> --reviewer-id <id> --writer-id <id> [--reviewer-effort-effective <${EFFORT_LEVELS.join("|")}>] [--codex-runner-result <json 파일, codex 전용. 서명 없는 로컬 JSON이라 위조 방지가 아니며 PR·HEAD·검수자 재사용만 막는다>] [--review-kind delta [--base-sha <40hex>] --delta-grade <g>]   (delta 의 --base-sha 생략 시 이 PR의 최신 full 기록에서 자동 계산, 애매하면 거부)
   node scripts/review-receipt.mjs record --repo <o/r> --pr <n> --sha <40hex> --verdict <V> --grade <low|standard> --reviewer-provider external --external-reviewer <label> --owner-confirmation <text> --recorded-by <id> --verdict-text-file <path> --round <n> --blocker <n> --major <n> --minor <n> --writer-id <id>   (RPL-511 외부 검수)
   node scripts/review-receipt.mjs summary <record 와 같은 외부 검수 옵션, --owner-confirmation 제외> --summary-base <PR base 브랜치> --summary-note <NOTE 개수>   (구조화 요약과 해시만 출력)
   node scripts/review-receipt.mjs verify --repo <o/r> --pr <n> --sha <40hex>
@@ -162,9 +162,10 @@ export function parseCliArgs(argv) {
   if (!REVIEW_KINDS.includes(kind)) throw new Error(`--review-kind 는 ${REVIEW_KINDS.join("|")} 중 하나여야 합니다`);
   const deltaFields = {};
   if (kind === "delta") {
-    if (!SHA_RE.test(raw.base_sha ?? "")) throw new Error("delta 기록은 --base-sha <40자리 SHA>(이전 full 검수 기록의 SHA)가 필요합니다");
+    // RPL-556: --base-sha 는 생략할 수 있다. 생략하면 runRecord 가 이 PR의 기존 full 기록에서 자동 계산한다. 줄 때는 형식만 여기서 본다(규칙 검증은 저장 전 사전 거부).
+    if (raw.base_sha !== undefined && !SHA_RE.test(raw.base_sha)) throw new Error("--base-sha 는 40자리 소문자 hex 전체 SHA여야 합니다");
     if (!GRADE_ORDER.includes(raw.delta_grade)) throw new Error(`delta 기록은 --delta-grade <${GRADE_ORDER.join("|")}>가 필요합니다`);
-    deltaFields.base_sha = raw.base_sha;
+    if (raw.base_sha !== undefined) deltaFields.base_sha = raw.base_sha;
     deltaFields.delta_grade = raw.delta_grade;
   } else if (raw.base_sha !== undefined || raw.delta_grade !== undefined) {
     throw new Error("--base-sha·--delta-grade 는 --review-kind delta 일 때만 쓸 수 있습니다");
@@ -253,7 +254,12 @@ function recordPreflightProblem(receipt, opts, { root, policy, privatePolicy }) 
   return null;
 }
 
-export function runRecord(opts, { env = process.env, now = () => new Date(), policyPath = DEFAULT_POLICY_PATH } = {}) {
+export function runRecord(input, { env = process.env, now = () => new Date(), policyPath = DEFAULT_POLICY_PATH } = {}) {
+  const root = receiptRoot(env);
+  // RPL-556: delta 의 --base-sha 를 생략했으면 이 PR의 기존 full 기록에서 자동 계산한다(기존 기록은 읽기만 한다).
+  const opts = input.review_kind === "delta" && input.base_sha === undefined
+    ? { ...input, base_sha: deriveDeltaBase(loadPrHistory(root, input.repo, input.pr), { repo: input.repo, pr: input.pr, head_sha: input.sha }) }
+    : input;
   const isExternal = opts.reviewer_provider === "external";
   // RPL-511: 별칭(opus 등)은 비공개 정책의 정식 ID 로 정규화해 저장하고, 입력 원문은 reviewer_model_requested 에 남긴다.
   const modelFields = isExternal ? null : recordModelFields(opts.reviewer_provider ?? "claude", opts.reviewer_model, loadPrivateReviewGrades(env));
@@ -286,6 +292,11 @@ export function runRecord(opts, { env = process.env, now = () => new Date(), pol
     ...(opts.source ? { source: opts.source } : {}),
     recorded_at: now().toISOString(),
   };
+  // RPL-556: delta 기준(base_sha)은 verify 와 같은 규칙(deltaBaseProblem)으로 저장 전에 확인한다. 틀리면 저장하지 않는다(기존 기록은 건드리지 않는다).
+  if (receipt.review_kind === "delta") {
+    const baseProblem = deltaBaseProblem(receipt, loadPrHistory(root, receipt.repo, receipt.pr));
+    if (baseProblem) throw new Error(`검수 기록을 저장하지 않았습니다(사전 거부): ${baseProblem.message}`);
+  }
   // RPL-556: 거부가 확실한 기록은 저장하기 전에 실패한다. 저장 후 경고만 하면 거부된 파일이 남아 같은 nonce 재기록이 bind 를 영구히 막는다.
   if (!isExternal) {
     const preflight = recordPreflightProblem(receipt, opts, { root: receiptRoot(env), policy: loadReviewPolicy(policyPath), privatePolicy: loadPrivateReviewGrades(env) });

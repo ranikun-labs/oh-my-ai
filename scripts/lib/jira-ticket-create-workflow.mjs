@@ -70,6 +70,43 @@ function missingCreateMetadata(contract, metadata) {
   return required.filter(([, value]) => !isValidJiraTicketWorkflowText(value)).map(([field]) => field);
 }
 
+// RPL-569: Legacy 기본 경로도 Search·Preview·Create 전에 실제 Jira Create Metadata 증거를 요구한다.
+// 증거 없음·유형/ID 불일치·오래됨·필수 필드 미지원은 Search와 Create 호출 0으로 차단한다.
+// G3 Target의 targetCreateError는 cutover·ledger 증거가 필요해 그대로 쓰지 못하고, 같은 판정 규칙(출처·유형 ID·시각·권한·필수 필드)을 따른다.
+const LEGACY_METADATA_MAX_AGE_MS = 60 * 60 * 1000;
+// 이 경로가 실제 값을 실어 보내는 Create 필드만 적는다. 그 밖의 필수 필드가 있으면 추측하지 않고 차단한다.
+const LEGACY_COVERED_REQUIRED = new Set(["summary", "project", "issuetype", "description", "assignee", "priority", "labels"]);
+export function liveCreateMetadataError(metadata, now = Date.now()) {
+  const live = metadata?.create_metadata;
+  if (!live || typeof live !== "object" || Array.isArray(live)) return "실제 Jira Create Metadata 증거 없음 — Search·Create 전 차단";
+  if (live.source !== "live_jira_create_metadata") return "Create Metadata 출처가 실제 Jira 조회(live_jira_create_metadata)가 아님";
+  const typeId = TARGET_ISSUE_TYPES.get(metadata?.issue_type);
+  if (metadata?.project !== "RPL" || live.project !== "RPL") return "Create Metadata 프로젝트가 RPL이 아님";
+  if (!typeId || live.issue_type !== metadata.issue_type || live.issue_type_id !== typeId)
+    return "Issue Type 또는 Issue Type ID가 실제 Create Metadata와 불일치 — Preview 전 차단";
+  const observed = Date.parse(live.observed_at);
+  if (!Number.isFinite(observed) || observed > now || now - observed > LEGACY_METADATA_MAX_AGE_MS)
+    return "Create Metadata 시각이 없거나 오래됨 — 다시 조회";
+  if (live.can_create !== true) return "Create 권한 증거 없음";
+  const fields = live.fields;
+  if (!fields || typeof fields !== "object" || Array.isArray(fields)) return "Create Metadata 필드 목록 없음";
+  // 이 경로가 보내는 Create 필드(summary·project·issuetype)는 실제 Metadata에 필수로 있어야 한다. 빈 fields({})는 증거가 아니다.
+  for (const id of ["summary", "project", "issuetype"]) {
+    if (fields[id]?.required !== true) return `Create 필드(${id})가 실제 Metadata에 필수로 없다 — 증거 불충분`;
+  }
+  for (const [id, field] of Object.entries(fields)) {
+    if (field?.required === true && !LEGACY_COVERED_REQUIRED.has(id))
+      return `필수 필드(${id})를 이 경로가 채우지 않는다 — 추측하지 않고 차단`;
+  }
+  // 보내는 Priority는 실제 허용 옵션 목록(allowedValues)에 있어야 한다. 목록이 없으면 확인할 수 없으므로 차단한다.
+  const priority = fields.priority;
+  if (!Array.isArray(priority?.allowedValues) || priority.allowedValues.length === 0)
+    return "Priority 허용 옵션 증거 없음 — Preview 전 차단";
+  if (!priority.allowedValues.some(option => option?.name === metadata.priority))
+    return "Priority 값이 실제 허용 옵션과 불일치 — Preview 전 차단";
+  return null;
+}
+
 const CARD_KEYS = ["one_line", "when_done", "now", "owner_todo"];
 const CARD_LABELS = { one_line: "💡 한 줄", when_done: "✨ 끝나면", now: "🚦 지금", owner_todo: "🙋 Owner 할 일" };
 
@@ -383,6 +420,8 @@ function previewPayload(state, search) {
     ...(state.target_mode ? { target_create: state.metadata.target_create } : {}),
     // §8.3 설정도 Preview에 넣어야 승인 뒤 Metadata·옵션·요청 ID가 바뀌지 않는다. 일반 경로면 키를 만들지 않아 기존 해시가 그대로다.
     ...(state.task83_mode ? { task_83: state.metadata.task_83 } : {}),
+    // RPL-569: Legacy Preview에 실제 Create Metadata(유형 ID·필수 필드·허용 옵션)를 넣어 사람이 보고 승인하게 하고, 승인 뒤 바뀌면 preview_id가 달라진다.
+    ...(state.metadata.create_metadata != null && !state.target_mode && !state.task83_mode ? { create_metadata: state.metadata.create_metadata } : {}),
     duplicate_search: search,
     reuse_candidate: search.issue ?? null,
     runtime: state.runtime,
@@ -609,6 +648,13 @@ export function beginJiraTicketCreateWorkflow(input) {
     verification_status: "not_verifiable",
     allowed_next_step: "하위 작업은 상위 이슈 키(RPL-<번호>)가 필요하다. 상위 없이 최상위 이슈를 만들지 말고 Owner에게 상위 이슈를 확인",
   });
+  // RPL-569: Legacy 경로도 Search 전에 실제 Create Metadata 증거를 확인한다(Search·Create 0).
+  if (!state.target_mode && !state.task83_mode) {
+    const legacyProblem = liveCreateMetadataError(state.metadata);
+    if (legacyProblem) return terminal(state, {
+      approval_status: "blocked", verification_status: "not_verifiable", allowed_next_step: legacyProblem,
+    });
+  }
   if (!hasCapability(state, "jira.search")) return terminal(state, {
     allowed_next_step: "Connect Jira MCP/Plugin or review the Ticket Contract manually",
   });
@@ -711,6 +757,13 @@ export function applyJiraPreviewApproval(state, approval) {
     return terminal(state, {
       approval_status: "stale_or_missing", verification_status: "not_verifiable", allowed_next_step: "현재 Preview를 다시 승인",
     });
+  }
+  // RPL-569: Legacy도 승인 시점에 Create Metadata를 다시 확인한다(시간 경과로 증거가 만료되면 Create를 허가하지 않는다).
+  // 증거 내용이 바뀐 경우는 위 preview_id 비교에서 이미 걸린다.
+  if (!state.target_mode && !state.task83_mode) {
+    const legacyProblem = liveCreateMetadataError(state.metadata);
+    if (legacyProblem) return terminal(state, { approval_status: "blocked", verification_status: "not_verifiable",
+      allowed_next_step: legacyProblem + " (Create 직전 재확인 실패)" });
   }
   // 레거시 경로: 소비 표지는 상태 JSON 안에만 두면 저장본 재적재로 되돌아간다. 소비 기록을 상태 밖 원장에 원자적으로 남긴다.
   if (!state.target_mode) {

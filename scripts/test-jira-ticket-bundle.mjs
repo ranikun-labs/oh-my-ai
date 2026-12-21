@@ -12,7 +12,9 @@ const origin = "https://jira.example";
 const capabilities = { "jira.search": { available: true, connection_verified: true }, "jira.create": { available: true, connection_verified: true } };
 const runtime_evidence = { jira_site_origin: origin, jira_site_origin_source: "mcp_resource", adapter: "codex" };
 const mkContract = (s) => Object.fromEntries(CONTRACT_FIELDS.map((f) => [f, f === "Summary" ? s : `Verified ${f}`]));
-const mkItem = (s, extra = {}) => ({ contract: mkContract(s), metadata: { project: "RPL", issue_type: "Task", assignee: "Park", priority: "High", product: "Dev Harness", repository: "ranikun-labs/oh-my-ai", area: "Jira Workflow", parent: "RPL-286", ...extra } });
+// RPL-569: 묶음 자식도 Search 전에 실제 Create Metadata 증거가 있어야 한다.
+const liveEvidence = () => ({ source: "live_jira_create_metadata", project: "RPL", issue_type: "Task", issue_type_id: "10010", observed_at: new Date().toISOString(), can_create: true, fields: { summary: { required: true }, project: { required: true }, issuetype: { required: true }, priority: { required: false, allowedValues: [{ id: "3", name: "High" }] } } });
+const mkItem = (s, extra = {}) => ({ contract: mkContract(s), metadata: { project: "RPL", issue_type: "Task", assignee: "Park", priority: "High", product: "Dev Harness", repository: "ranikun-labs/oh-my-ai", area: "Jira Workflow", parent: "RPL-286", create_metadata: liveEvidence(), ...extra } });
 const run = (input) => {
   const cli = spawnSync(process.execPath, ["scripts/oh-my-ai.mjs", "jira-ticket", "--json", JSON.stringify(input)], { encoding: "utf8" });
   assert.equal(cli.status, 0, cli.stderr);
@@ -137,7 +139,7 @@ assert.equal(s.required_action, null);
 console.log("passed: bundle-missing-required-stops-before-search");
 
 // 6. 단건 경로 불변: 기존 start는 그대로 단건 search action
-const single = run({ event: "start", runtime: "codex", contract: mkContract("Single"), metadata: mkItem("Single").metadata, capabilities, runtime_evidence });
+const single = run({ event: "start", runtime: "codex", contract: mkContract("Single"), metadata: { ...mkItem("Single").metadata, create_metadata: { source: "live_jira_create_metadata", project: "RPL", issue_type: "Task", issue_type_id: "10010", observed_at: new Date().toISOString(), can_create: true, fields: { summary: { required: true }, project: { required: true }, issuetype: { required: true }, priority: { required: false, allowedValues: [{ id: "3", name: "High" }] } } } }, capabilities, runtime_evidence });
 assert.equal(single.required_action.type, "jira.search_required");
 console.log("passed: single-path-unchanged");
 

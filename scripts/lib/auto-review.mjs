@@ -92,9 +92,10 @@ export function isProtectedAutoPath(p, policy = defaultPolicy()) {
   if (typeof p !== "string" || p === "") return true;
   // 절대 경로·상위 이동·역슬래시·빈 세그먼트는 정규화 없이 판정할 수 없으므로 보호로 본다.
   if (p.startsWith("/") || p.includes("\\") || p.split("/").some((s) => s === "" || s === "." || s === "..")) return true;
-  if (PROTECTED_AUTO_PATHS.some((x) => legacyMatch(p, x))) return true;
-  if (!policy || typeof policy !== "object") return true;
+  // 원형과 소문자 모두에 하한 목록을 적용한다(RPL-541 MINOR-a). "Scripts/lib/Auto-Review.mjs" 같은 변형을 놓치지 않는다.
   const forms = [p, p.toLowerCase()];
+  if (forms.some((f) => PROTECTED_AUTO_PATHS.some((x) => legacyMatch(f, x)))) return true;
+  if (!policy || typeof policy !== "object") return true;
   return forms.some((f) => {
     if (isOwnerConfirmPath(f, policy)) return true;
     // 경계 판정(instructions·계약·스킬 등)도 보호와 같이 본다. 판정이 예외를 내면 보호로 본다(fail-closed).

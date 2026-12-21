@@ -105,9 +105,16 @@ await check("보호 경로 MINOR-1: 경계 경로(instructions·docs/contracts·
 await check("보호 경로 MINOR-1: 경계가 아닌 일반 문서 docs/readme.md 는 비보호", () => {
   assert.equal(isProtectedAutoPath("docs/readme.md"), false);
 });
-await check("보호 경로 MINOR-1: 정책 경계 판정이 예외를 내면 보호로 본다(fail-closed)", () => {
-  const broken = { delta: { boundary_paths: "not-array", boundary_path_keywords: [], owner_confirm_paths: [] } };
+// RPL-541 MINOR-b: boundary_paths 가 배열이지만 원소가 문자열이 아니면 isBoundaryPath 가 예외를 던진다(TypeError).
+// owner 판정은 false 를 돌려주므로, 이 테스트가 통과하려면 경계 판정의 catch 경로(보호로 본다)를 실제로 지나야 한다.
+await check("보호 경로 MINOR-b: 경계 판정이 실제로 예외를 내는 정책(boundary_paths 원소 깨짐)이면 보호로 본다(fail-closed)", () => {
+  const broken = { delta: { boundary_paths: [1], boundary_path_keywords: [], owner_confirm_paths: [] } };
   assert.equal(isProtectedAutoPath("docs/readme.md", broken), true);
+});
+await check("보호 경로 MINOR-a: 하한 목록은 대소문자 변형도 막는다(Scripts/lib/Auto-Review.mjs 등)", () => {
+  for (const p of ["Scripts/lib/auto-review.mjs", "scripts/lib/Auto-Review.mjs", "SCRIPTS/CI/check.mjs", ".GitHub/Workflows/a.yml"]) {
+    assert.equal(isProtectedAutoPath(p), true, `통과함: ${p}`);
+  }
 });
 
 await check("가드: 변경 파일이 비어 있으면 실행하지 않는다(판정 불가)", () => {

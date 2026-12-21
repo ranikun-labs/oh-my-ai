@@ -185,7 +185,8 @@ assertBlockedBeforeSearch("non-task-type-with-task83-blocked",
 
 // 9) 비 Task 유형은 §8.3 없이 기존 계약을 그대로 탄다.
 {
-  const bug = { ...structuredClone(fixture.base_metadata), issue_type: "Bug" };
+  // RPL-569: Legacy 경로는 실제 Create Metadata 증거가 있어야 Search한다(Bug 유형 증거 포함).
+  const bug = { ...structuredClone(fixture.base_metadata), issue_type: "Bug", create_metadata: { source: "live_jira_create_metadata", project: "RPL", issue_type: "Bug", issue_type_id: "10012", observed_at: new Date().toISOString(), can_create: true, fields: { summary: { required: true }, project: { required: true }, issuetype: { required: true }, priority: { required: false, allowedValues: [{ id: "3", name: "High" }] } } } };
   const step = beginJiraTicketCreateWorkflow({ runtime: "codex", contract, metadata: bug, capabilities: CAPS, runtime_evidence: SITE });
   assert.equal(step.required_action?.type, "jira.search_required", "Bug without task_83 keeps the existing contract");
   console.log("PASS: non-task-type-keeps-legacy-contract");
@@ -194,7 +195,7 @@ assertBlockedBeforeSearch("non-task-type-with-task83-blocked",
 // 10) §8.3 설정이 없는 Task는 기존 Legacy 요청을 그대로 만든다(Target 필드 없음).
 {
   const calls = counters();
-  const legacyTask = { ...structuredClone(fixture.base_metadata) };
+  const legacyTask = { ...structuredClone(fixture.base_metadata), create_metadata: { source: "live_jira_create_metadata", project: "RPL", issue_type: "Task", issue_type_id: "10010", observed_at: new Date().toISOString(), can_create: true, fields: { summary: { required: true }, project: { required: true }, issuetype: { required: true }, priority: { required: false, allowedValues: [{ id: "3", name: "High" }] } } } };
   await runJiraTicketCreateWorkflow({ adapter: adapterFor(calls), contract, metadata: legacyTask, approval: APPROVED });
   assert.equal(calls.create, 1);
   assert.ok(!("fields" in calls.createRequests[0]), "no task_83 means no Target fields in the Create request");
