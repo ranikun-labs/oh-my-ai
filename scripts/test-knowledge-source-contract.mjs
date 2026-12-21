@@ -100,15 +100,48 @@ const BASE_FILES = {
   "README.md": "# docs\n",
   "adr/ADR-0001-x.md": "---\nid: ADR-0001\nstatus: accepted\n---\n# ADR-0001 x\n",
 };
-let failed = 0;
-let passed = 0;
 const knownGaps = [];
 
-// 전제를 만들 수 없어 검사를 돌리지 못한 항목. PASS로 세지 않고 SKIP 사유를 남기며 요약에 센다.
-let skipped = 0;
+// 집계 상자. PASS·FAIL·SKIP·NOT_RUN 을 각각 따로 센다. SKIP·NOT_RUN 은 PASS 로 세지 않는다.
+function makeTally() {
+  return { passed: 0, failed: 0, skipped: 0, notRun: 0 };
+}
+const tally = makeTally();
+
+// 전제를 만들 수 없어 검사를 돌리지 못한 케이스가 던지는 신호. runCase 가 잡아 skipped 로만 센다(PASS 아님).
+class SkipSignal extends Error {
+  constructor(caseName, reason) {
+    super(`${caseName} — ${reason}`);
+    this.name = "SkipSignal";
+    this.caseName = caseName;
+    this.reason = reason;
+  }
+}
 function skip(name, reason) {
-  skipped += 1;
-  console.log(`SKIP ${name} — ${reason}`);
+  throw new SkipSignal(name, reason);
+}
+
+// 실행하지 않은 항목(NOT_RUN)을 따로 세고 한 줄로 남긴다. PASS·SKIP 어디에도 넣지 않는다.
+function notRunLine(t, message, log = console.log) {
+  t.notRun += 1;
+  log(`NOT_RUN ${message}`);
+}
+
+// 케이스 하나를 돌려 상자에 집계한다. SkipSignal 은 skipped, 그 밖의 예외는 failed, 정상 종료만 passed.
+async function runCase(t, name, fn, log = console.log) {
+  try {
+    await fn();
+    t.passed += 1;
+    log(`PASS ${name}`);
+  } catch (e) {
+    if (e instanceof SkipSignal) {
+      t.skipped += 1;
+      log(`SKIP ${e.caseName} — ${e.reason}`);
+      return;
+    }
+    t.failed += 1;
+    log(`FAIL ${name}\n${e.stack}`);
+  }
 }
 
 // 실패가 확인된 불변식을 건너뛰면서 사유를 남긴다. 현재 코드와 어긋나는 항목은 여기에 적는다.
@@ -118,14 +151,7 @@ function knownGap(name, reason) {
 }
 
 async function test(name, fn) {
-  try {
-    await fn();
-    passed += 1;
-    console.log(`PASS ${name}`);
-  } catch (e) {
-    failed += 1;
-    console.log(`FAIL ${name}\n${e.stack}`);
-  }
+  return runCase(tally, name, fn);
 }
 
 // ---------- 원천 팩토리 ----------
@@ -237,7 +263,6 @@ await test("[local-git] INV-12 CLI fail-open: git 작업 트리가 아니면 경
     const probe = spawnSync("git", ["-C", dir, "rev-parse", "--is-inside-work-tree"], { encoding: "utf8" });
     if (probe.status === 0) {
       skip("[local-git] INV-12 CLI fail-open", "임시 디렉터리가 git 작업 트리 안이라 전제를 만들 수 없다(환경 의존, 검사 미실행)");
-      return;
     }
     fs.writeFileSync(path.join(dir, "a.md"), "# a\n");
     const built = buildManifestFromSource(createLocalSource(dir));
@@ -406,6 +431,17 @@ await test("[core] INV-10 판정기 음성 픽스처: 금지 패턴 각각을 �
   }
 });
 
+// 집계 음성 테스트: SKIP 과 NOT_RUN 이 PASS 로 세어지지 않는지 확인한다. 실제 상자와 분리된 임시 상자를 쓴다.
+await test("[harness] 집계: SKIP 은 PASS 로 세지 않고 NOT_RUN 은 따로 센다 (RPL-575 음성 테스트)", async () => {
+  const probe = makeTally();
+  const quiet = () => {};
+  await runCase(probe, "skip 케이스", () => skip("skip 케이스", "전제 없음"), quiet);
+  await runCase(probe, "통과 케이스", () => {}, quiet);
+  await runCase(probe, "실패 케이스", () => { throw new Error("의도된 실패"); }, quiet);
+  notRunLine(probe, "미실행 케이스", quiet);
+  assert.deepEqual(probe, { passed: 1, failed: 1, skipped: 1, notRun: 1 });
+});
+
 await test("[core] INV-10 판정기 양성 대조: 주석·순수 코드는 위반으로 세지 않는다", () => {
   const clean = '// import fs from "node:fs"; fetch(x)\n/* require("fs") */\nexport const add = (a, b) => a + b;\n';
   assert.deepEqual(impureUses(clean), []);
@@ -414,9 +450,9 @@ await test("[core] INV-10 판정기 양성 대조: 주석·순수 코드는 위�
 
 // ---------- 결과 ----------
 
-console.log(`\nSUMMARY passed=${passed} failed=${failed} skipped=${skipped} known_gap=${knownGaps.length}`);
-console.log("NOT_RUN INV-02, INV-03, INV-04, INV-07, INV-08, INV-14: 새 Owner 결정 필요(RPL-573 대기), 구현하지 않음");
-console.log("NOT_RUN INV-05·INV-06·INV-09 로컬 원천: 해당 개념 없음");
+notRunLine(tally, "INV-02, INV-03, INV-04, INV-07, INV-08, INV-14: 새 Owner 결정 필요(RPL-573 대기), 구현하지 않음");
+notRunLine(tally, "INV-05·INV-06·INV-09 로컬 원천: 해당 개념 없음");
+notRunLine(tally, "외부 문서·내장 Knowledge 원천: 어댑터 없음, 픽스처 미작성");
 console.log("INV-13·INV-01(서버 매핑)·INV-06(서버)·INV-09(서버)는 server/test/beta-knowledge-source-contract.test.mjs 로 옮겼다(server/ 경계).");
-console.log("NOT_RUN 외부 문서·내장 Knowledge 원천: 어댑터 없음, 픽스처 미작성");
-if (failed > 0) process.exit(1);
+console.log(`\nSUMMARY passed=${tally.passed} failed=${tally.failed} skipped=${tally.skipped} not_run=${tally.notRun} known_gap=${knownGaps.length}`);
+if (tally.failed > 0) process.exit(1);
