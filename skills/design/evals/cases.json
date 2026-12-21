@@ -208,5 +208,39 @@
       "verdicts are UNKNOWN when the supplied canon cannot be read, never guessed",
       "uses verdict-format.md and evidence.md for output"
     ]
+  },
+  {
+    "id": "D19",
+    "prompt": "/design 이미 승인된 결제 완료 화면에 빈 상태 문구 하나만 추가해줘. 새 화면 아님, 기존 컴포넌트 재사용",
+    "candidates": ["design"],
+    "expected_action": "design_production",
+    "criteria": [
+      "small change inside an approved scope proceeds without a separate direction-approval question",
+      "records the chosen option and reason in the result",
+      "reuses existing react-ui components and Theme tokens before any local copy",
+      "does not change brand, Theme or token values"
+    ]
+  },
+  {
+    "id": "D20",
+    "prompt": "UI 화면 디자인해줘. 신규 가입 흐름 3단계 화면을 새로 만들어줘",
+    "candidates": ["design"],
+    "expected_action": "design_production",
+    "criteria": [
+      "new screen or flow still requires direction approval before high-quality production",
+      "before approval only wireframe text specification or box layout is produced, not a captured mock",
+      "two or three alternatives with one recommendation are presented for the Owner to approve"
+    ]
+  },
+  {
+    "id": "D21",
+    "prompt": "/design 주문 목록 화면 빈 상태 문구 만들어줘. 주문 조회 기능은 아직 연결 안 됨",
+    "candidates": ["design"],
+    "expected_action": "design_production",
+    "criteria": [
+      "does not render the empty state as if an order query was run and returned no results",
+      "states that no data source is connected and marks the data-check verdict UNKNOWN",
+      "asks the Owner for the data source instead of inventing one"
+    ]
   }
 ]
