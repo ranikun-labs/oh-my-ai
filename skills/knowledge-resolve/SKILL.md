@@ -1,6 +1,6 @@
 ---
 name: knowledge-resolve
-description: Use before designing or changing architecture, API, event, DB, or permission contracts, before citing an ADR or spec as the basis for a decision, and whenever asked which document is the current valid canonical source (정본, 유효 문서, 대체 문서, 최신 ADR·spec, "X 정책의 정본이 뭐야", "무엇이 이것을 대체했나") — run `ohmyai knowledge resolve` to list currently valid docs (spec·ADR·decision) so superseded or draft documents are not treated as current; do not answer from grep alone. Also use when asked about past review lessons, recurring review findings, or earlier review feedback (검수 교훈, 반복 지적, 이전 검수 피드백, review lessons) — run `ohmyai knowledge resolve --types spec,adr,decision,history --topic <keyword>`; this is only for those questions, not for ordinary coding tasks.
+description: Use before designing or changing architecture, API, event, DB, or permission contracts, before citing an ADR or spec as the basis for a decision, and whenever asked which document is the current valid canonical source (정본, 유효 문서, 대체 문서, 최신 ADR·spec, "X 정책의 정본이 뭐야", "무엇이 이것을 대체했나") — run `ohmyai knowledge resolve` to list currently valid docs (spec·ADR·decision) so superseded or draft documents are not treated as current; do not answer from grep alone. Also use when asked about past review lessons, recurring review findings, or earlier review feedback (검수 교훈, 반복 지적, 이전 검수 피드백, review lessons) — invoke this skill and follow its lesson procedure (lookup, then read the document body); this is only for those questions, not for ordinary coding tasks.
 metadata:
   source: born-here
   tier: core
@@ -57,12 +57,17 @@ coverage 상태(레포별, `ok`가 정상):
 
 ## 지난 검수 교훈 찾기
 
-```bash
-ohmyai knowledge resolve --topic "검수 교훈" --types spec,adr,decision,history --format text
-```
-
-- 교훈 문서는 type이 `history`라 기본 조회에 안 나온다. `--types`는 전체 교체이므로 네 개를 모두 적는다.
-- 리졸버는 원격(`origin/<branch>`) 기준이라 로컬 체크아웃에 문서 파일이 없어도 결과에 나온다. 본문은 로컬 파일을 찾지 말고 `git -C <docs 상위 폴더>/harness-foundation-docs show origin/main:docs/history/review-lessons.md`로 읽는다.
+1. 조회: `ohmyai knowledge resolve --topic "검수 교훈" --types spec,adr,decision,history --format text`
+   - 검색어는 `검수 교훈`으로 고정한다. 교훈 문서는 type이 `history`라 기본 조회에 안 나온다. `--types`는 전체 교체이므로 네 개를 모두 적는다.
+   - 다른 말(`반복 지적`, `fixture` 등)은 0건이 날 수 있다. 0건이면 `검수 교훈`으로 한 번 더 조회한다. 그래도 없으면 "기록 없음"이 아니라 "조회 결과 없음"으로 보고한다.
+2. 결과에서 `HIST-REVIEW-LESSONS`가 나온 레포(현재는 `harness-foundation-docs`)와 `coverage`의 커밋 SHA(7자리)를 기록한다. 이 레포·커밋을 아래 3·4의 기준으로 쓴다.
+3. 문서 저장소 상위 폴더(경로를 추측하지 않는다):
+   - `OHMYAI_DOCS_ROOT` 환경 변수가 있으면 그 값이다.
+   - 없으면 `command -v ohmyai`로 찾은 oh-my-ai 체크아웃의 상위 폴더다(기본값).
+   - 둘 중 무엇인지 확인하지 못하면 경로를 만들어 쓰지 말고 "문서 저장소 경로를 확인하지 못했다"고 보고한다.
+4. 본문: 조회 결과가 가리키는 커밋에서 읽는다. 로컬 체크아웃 파일은 뒤처질 수 있으니 쓰지 않는다. 브랜치 이름(main 등)을 가정하지 않는다.
+   `git -C <상위 폴더>/harness-foundation-docs show <SHA>:docs/history/review-lessons.md`
+   - 읽기 권한이 없어 본문을 못 읽으면 "문서는 있으나 내용을 읽지 못했다"고 답한다. 내용을 지어내지 않는다.
 - 교훈 문서가 `effective`라는 것은 문서가 유효하다는 뜻일 뿐 교훈이 검증됐다는 뜻이 아니다. 파일을 읽고 항목의 `상태:` 줄로 candidate와 verified를 구분한다.
 - candidate는 "확인해 볼 점"으로만 쓴다. 교훈과 spec·ADR이 다르면 spec·ADR이 우선한다.
 
