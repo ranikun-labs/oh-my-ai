@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { evaluateScopeFailures } from "./lib/failure-ledger.mjs";
+import { isolatedGitEnv } from "./lib/merge-boundary.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const LEDGER_CLI = path.join(here, "failure-ledger.mjs");
@@ -22,7 +23,10 @@ const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), "oh-my-ai-rpl534-rep
 const repository = path.join(temporaryRoot, "repository");
 const stateRoot = path.join(temporaryRoot, "state-root");
 fs.mkdirSync(repository);
-const env = { ...process.env, OH_MY_AI_STATE_ROOT: stateRoot };
+// git hook 안처럼 GIT_DIR 등이 설정된 환경에서도 임시 저장소 밖에 커밋하지 않게 한다.
+const env = { ...isolatedGitEnv(process.env), OH_MY_AI_STATE_ROOT: stateRoot };
+// gate()는 이 프로세스에서 git을 부르므로 같은 변수를 여기서도 지운다.
+for (const name of Object.keys(process.env)) if (!(name in env)) delete process.env[name];
 
 const ALLOW = 0;
 const STOPPED = 2;
