@@ -443,17 +443,23 @@ const STANDARD_FORM_HINT = "표준 형태로 다시 쓰세요: gh api -X PUT rep
 // 서브에이전트 요청(agent_id 가 있음)은 사람 확인 없이 병합되지 않도록 거부한다.
 // 명령은 표준 단일 형태만 허용한다: gh api -X PUT repos/<o>/<r>/pulls/<n>/merge -f merge_method=rebase -f sha=<HEAD> (-f 순서만 바뀜).
 const ASK_PERMISSION_MODES = new Set(["default", "acceptEdits", "auto"]);
-export function askEnvelopeOk(hookInput, targets) {
-  if (!ASK_PERMISSION_MODES.has(hookInput?.permission_mode)) return false;
-  if (hookInput.agent_id !== undefined && hookInput.agent_id !== null && hookInput.agent_id !== "") return false;
-  if (!Array.isArray(targets) || targets.length !== 1) return false;
+// 확인 창을 띄울 수 없는 이유(없으면 null). 사람에게 보이는 거부 문구에 그대로 넣는다.
+export function askEnvelopeProblem(hookInput, targets) {
+  const mode = hookInput?.permission_mode;
+  if (!ASK_PERMISSION_MODES.has(mode)) return `권한 모드가 ${mode === undefined ? "없음" : mode}이어서 확인 창을 띄우지 않았습니다(default·acceptEdits·auto 만 가능)`;
+  if (hookInput.agent_id !== undefined && hookInput.agent_id !== null && hookInput.agent_id !== "") return "하위 에이전트 요청이어서 확인 창을 띄우지 않았습니다";
+  if (!Array.isArray(targets) || targets.length !== 1) return "병합 대상이 한 개가 아니어서 확인 창을 띄우지 않았습니다";
   const t = targets[0];
-  if (!isSha(t.sha) || !isValidRepo(t.repo)) return false;
+  if (!isSha(t.sha) || !isValidRepo(t.repo)) return "병합 대상 SHA 또는 저장소 이름이 올바르지 않아 확인 창을 띄우지 않았습니다";
   const tokens = String(hookInput.tool_input?.command ?? "").trim().split(/\s+/);
-  if (tokens.length !== 9) return false;
-  if (tokens.slice(0, 5).join(" ") !== `gh api -X PUT repos/${t.repo}/pulls/${t.pr}/merge`) return false;
+  const shape = "병합 명령이 표준 단일 형태가 아니어서 확인 창을 띄우지 않았습니다(gh api -X PUT repos/<o>/<r>/pulls/<n>/merge -f merge_method=rebase -f sha=<HEAD>)";
+  if (tokens.length !== 9) return shape;
+  if (tokens.slice(0, 5).join(" ") !== `gh api -X PUT repos/${t.repo}/pulls/${t.pr}/merge`) return shape;
   const pairs = new Set([`${tokens[5]} ${tokens[6]}`, `${tokens[7]} ${tokens[8]}`]);
-  return pairs.size === 2 && pairs.has("-f merge_method=rebase") && pairs.has(`-f sha=${t.sha}`);
+  return pairs.size === 2 && pairs.has("-f merge_method=rebase") && pairs.has(`-f sha=${t.sha}`) ? null : shape;
+}
+export function askEnvelopeOk(hookInput, targets) {
+  return askEnvelopeProblem(hookInput, targets) === null;
 }
 
 // 사람에게 보이는 문자열: 제어문자 제거, 큰따옴표는 작은따옴표로, 길이 제한(신뢰하지 않는 입력).
@@ -485,10 +491,12 @@ function askGate({ t, v, base, branchPolicy, policy, deps, cwd, env }) {
   const reason = [
     `[RPL-533] Owner 확인 카드: ${t.repo}#${t.pr} "${askTitle(v, deps)}"`,
     `대상 브랜치: ${base} · HEAD(전체 SHA): ${t.sha}`,
+    `확인 시각(UTC): ${new Date().toISOString()}`,
     `보호 확인 경로 ${names.length}개: ${names.slice(0, 5).join(", ")}${more}`,
-    "검수: 같은 HEAD 의 검수 기록(Review: MERGE_READY, Writer·Reviewer 분리) 확인됨",
+    "검수: 같은 HEAD 의 검수 기록 있음(MERGE_READY, 작성자가 조직 구성원·협업자, Writer·Reviewer 분리)",
     `체크: ${raw.check_runs.length}개 모두 완료(성공·건너뜀·중립)`,
     "허용하면 AI 가 이 HEAD 를 rebase 방식으로 병합합니다(merge_method=rebase, sha 고정). 허용하지 않으면 병합하지 않습니다.",
+    "알려진 한계: 이 시각 이후의 검수·체크 철회는 반영되지 않습니다(허용 뒤 훅이 다시 확인하지 않습니다).",
   ].join("\n");
   return { ok: true, reason };
 }
@@ -600,7 +608,8 @@ export function evaluateMergeBoundaryGuard(hookInput, env = process.env, deps = 
       const v = verifyMergeBoundary({ repo: t.repo, pr: t.pr, sha: t.sha, base, baseSha: baseSha ?? undefined, branchPolicy, facts, policy, cwd, env, listReviews: deps.listReviews, listComments: deps.listComments, listFiles: deps.listFiles });
       if (!v.ok) {
         // RPL-533: Owner 승인 병합이 꺼진 보호 경로만 사람 확인 카드로 넘긴다. 나머지 거부와 확인 조건 미달은 deny 다.
-        if (v.code !== OWNER_CONFIRM_CODE || !askEnvelope) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}]`);
+        if (v.code !== OWNER_CONFIRM_CODE) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}]`);
+        if (!askEnvelope) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}] ${askEnvelopeProblem(hookInput, targets)}`);
         const gate = askGate({ t, v, base, branchPolicy, policy, deps, cwd, env });
         if (!gate.ok) return denyOutput(`${t.repo}#${t.pr}: ${gate.message} [${OWNER_CONFIRM_CODE}]`);
         askInfo = gate;
