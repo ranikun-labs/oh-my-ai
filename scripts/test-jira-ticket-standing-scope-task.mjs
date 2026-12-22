@@ -159,6 +159,40 @@ console.log("PASS: similar-or-unclear-no-create");
   console.log("PASS: write-restriction-wins");
 }
 
+// 10b. 쓰기 제한 표지는 시작 입력 최상위·metadata·authority 세 곳 모두에서 본다. 없음과 false만 허용, 문자열 "true"도 거부
+{
+  const places = [
+    ["top-level write_restricted", (extra) => ({ extra: { write_restricted: extra } }), "write_restricted"],
+    ["top-level read_only", (extra) => ({ extra: { read_only: extra } }), "read_only"],
+    ["metadata write_restricted", (v) => ({ meta: { write_restricted: v } }), "write_restricted"],
+    ["metadata read_only", (v) => ({ meta: { read_only: v } }), "read_only"],
+    ["authority write_restricted", (v) => ({ auth: { write_restricted: v } }), "write_restricted"],
+    ["authority read_only", (v) => ({ auth: { read_only: v } }), "read_only"],
+  ];
+  for (const [label, make] of places) {
+    for (const value of ["true", true, 1]) {
+      const patch = make(value);
+      const { step } = start(patch.meta ? { ...task83Metadata(), ...patch.meta } : task83Metadata(), {
+        level: "delegate",
+        authority: patch.auth ? { ...AUTHORITY, ...patch.auth } : AUTHORITY,
+        extra: patch.extra ?? {},
+      });
+      assert.equal(search(step.state).required_action.type, "preview_required", `${label} ${String(value)} refuses standing`);
+    }
+    // false와 없음은 제한이 아니다.
+    for (const value of [false, undefined]) {
+      const patch = make(value);
+      const { step } = start(patch.meta ? { ...task83Metadata(), ...patch.meta } : task83Metadata(), {
+        level: "delegate",
+        authority: patch.auth ? { ...AUTHORITY, ...patch.auth } : AUTHORITY,
+        extra: patch.extra ?? {},
+      });
+      assert.equal(search(step.state).required_action.type, "jira.create_required", `${label} ${String(value)} does not restrict`);
+    }
+  }
+  console.log("PASS: write-restriction-three-places-strict");
+}
+
 // 11. Bug·Sub-task·Epic·하위 작업(sub_issue)은 standing scope 대상이 아니다(순수 판정)
 {
   const base = { approvalLevel: "delegate", authority: AUTHORITY, effective: fixture.base_task_83.effective,
