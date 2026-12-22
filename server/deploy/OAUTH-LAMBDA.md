@@ -92,7 +92,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | `DisconnectInteraction#` | 토큰 | Put, Get, Delete | 아니오 | `disconnect-flow.mjs:62`(Put), `:115`(Get), `:145`(Delete) |
 | `DisconnectOp#` | 토큰 | Put(조건부), Get, Update | 아니오 | `disconnect.mjs:131`(Put), `:142`(Get), `:153`(Update). `dynamo-adapter.mjs:183`은 접두사 상수(폐기 표식의 `disconnectKey` 검사) |
 | `LoginOnce#` | (폐기, DEC-168) | 없음 | 아니오 | 런타임 미사용. 권한을 주지 않는다. E22 |
-| `Consent#` | 동의 | Get, Update, ConditionCheck | 예 | `consent-store.mjs:197`·`:374`(Get), `:60-70`·`:604-608`·`:667-670`(TransactWrite), `:705`(ConditionCheck). 토큰 테이블 코드 발급 트랜잭션에서 `issueGuard`가 ConditionCheck(`assemble.mjs` `issueGuard`). `backlink-proof.mjs:32`·`:113`(Get) |
+| `Consent#` | 동의 | Get, Update, ConditionCheck | 예 | `consent-store.mjs:197`·`:374`(Get), `:60-70`·`:604-608`·`:667-670`(TransactWrite), `:705`(ConditionCheck). 토큰 테이블 코드 발급 트랜잭션에서 `issueGuard`가 ConditionCheck(`assemble.mjs` `issueGuard`). `backlink-proof.mjs:32`·`:127`(Get) |
 | `AuthTx#` | 동의 | Get, Update, ConditionCheck | 예 | `consent-store.mjs:547`(`markAuthorizationStart` Update), `:636`(`closeAuthorizationTransaction` Update), `:604-608`·`:667-670`(TransactWrite), `:148`(백링크 ConditionCheck), `handoff-step2.mjs:194`(Update) |
 | `ClientEpoch#` | 동의 | Get, Update, ConditionCheck | 예 | `consent-store.mjs:44`(Get), `:60-70`(TransactWrite Update), `:606`(ConditionCheck), `assemble.mjs` `issueGuard`(토큰 테이블 트랜잭션의 ConditionCheck) |
 
@@ -147,7 +147,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | 분리(다른 테이블) | `AccessToken#`, `RefreshToken#`, `AuthorizationCode#`, `Grant#`, `RevokeRetry#`, `RevokedChain#`, `Session#`, `Interaction#`, `LoginInteraction#`, `DisconnectInteraction#`, `DisconnectOp#` | `Consent#`, `AuthTx#`, `ClientEpoch#` (`GetItem`, `UpdateItem`, `ConditionCheckItem`, `TransactWriteItems`) | 토큰 테이블 트랜잭션이 동의 테이블 항목을 `ConditionCheck`하므로(`issueGuard`), 토큰 테이블을 쓰는 이 Lambda 역할에 **동의 테이블의 `ConditionCheckItem`도** 필요하다. 로그인 step2도 두 테이블에 쓴다. 코드는 동의 테이블에 `Put`·`Delete`를 보내지 않는다(`consent-store.mjs`, `handoff-step2.mjs`, `backlink-proof.mjs`의 명령 종류 검색으로 확인) |
 
 - 분리 때의 실제 동작은 이 저장소의 시험이나 배포로 확인하지 않았다. 코드가 두 테이블 이름을 따로 받는다는 점(`grantTable`/`consentTable`, `stateTable`/`consentTable` 인자)만 확인했다 (**UNKNOWN**: 분리 시험 NOT_RUN).
-- `createBacklinkProof`(`backlink-proof.mjs:69`)는 토큰 테이블 `Scan`(`:86`)과 동의 테이블 `GetItem`을 쓴다. Lambda 코드는 이 함수를 호출하지 않는다. 호출처는 운영자가 로컬에서 돌리는 `server/deploy/scripts/backlink-proof.mjs` 하나이며, 이 파일은 Lambda 패키지에 들어가지 않는다. 돌리는 주체에게는 토큰 테이블 `dynamodb:Scan`과 동의 테이블 `dynamodb:GetItem`만 필요하다(쓰기 권한 없음). 이 권한은 Lambda 실행 역할에 넣지 않는다. 누구에게 어떻게 줄지는 이 문서가 정하지 않는다.
+- `createBacklinkProof`(`backlink-proof.mjs:89`)는 토큰 테이블 `Scan`(`:106`)과 동의 테이블 `GetItem`을 쓴다. Lambda 코드는 이 함수를 호출하지 않는다. 호출처는 운영자가 로컬에서 돌리는 `server/deploy/scripts/backlink-proof.mjs` 하나이며, 이 파일은 Lambda 패키지에 들어가지 않는다. 돌리는 주체에게는 토큰 테이블 `dynamodb:Scan`과 동의 테이블 `dynamodb:GetItem`만 필요하다(쓰기 권한 없음). 이 권한은 Lambda 실행 역할에 넣지 않는다. 누구에게 어떻게 줄지는 이 문서가 정하지 않는다.
 
 ### B. `oauth-state` 인덱스 질의 (좁힐 수 없음)
 
@@ -227,7 +227,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 ### E. 현재 허용하지 않는 것
 
-- `dynamodb:Scan`, `BatchGetItem`, `BatchWriteItem`: Lambda 요청 경로에는 없다. `Scan`은 활성화 전 점검 도구(`createBacklinkProof`, `backlink-proof.mjs:86`)만 쓴다. 운영자 명령 `server/deploy/scripts/backlink-proof.mjs`로만 돌리고 Lambda에서는 호출되지 않는다(§3 A-2). 실행 역할에 `Scan`은 계속 넣지 않는다.
+- `dynamodb:Scan`, `BatchGetItem`, `BatchWriteItem`: Lambda 요청 경로에는 없다. `Scan`은 활성화 전 점검 도구(`createBacklinkProof`, `backlink-proof.mjs:106`)만 쓴다. 운영자 명령 `server/deploy/scripts/backlink-proof.mjs`로만 돌리고 Lambda에서는 호출되지 않는다(§3 A-2). 실행 역할에 `Scan`은 계속 넣지 않는다.
 - `RevokeRetry#*`의 `Query` (`revoke-retry-index` GSI): 없다. 드레인 연결 때 추가 (E18).
 - `ssm:*`, `kms:*`: 이번 초안에 없다. 키 연결 PR에서 추가 (F).
 - `iam:*`, `lambda:*`: 없다.
@@ -330,8 +330,10 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
   ```
 
   - `--run`이 없으면 계획만 출력하고 네트워크를 호출하지 않는다. 테이블 이름은 배포된 함수에 넣은 값과 같아야 한다. 명령은 이 일치와 AWS 계정을 확인하지 않는다.
-  - 종료 코드: 0 PASS, 1 FAIL(미연결 있음), 2 확인 불가(UNKNOWN: 읽기 실패·해석 불가·0건), 3 실행 안 함(계획만·입력 오류). 0건은 `no_grants`로 표시하며 PASS가 아니다.
+  - 종료 코드: 0 PASS, 1 FAIL(미연결 있음), 2 확인 불가(UNKNOWN: 읽기 실패·해석 불가·0건), 3 실행 안 함(계획만·입력 오류·의존성 없음). 0건은 `no_grants`로 표시하며 PASS가 아니다.
   - 출력(판정·개수·시각·소스 SHA)을 점검 기록으로 남긴다. PASS가 기능을 켜지 않는다. 활성화는 Owner 승인이다.
+  - PASS는 점검 시각 기준 백링크 누락 0건만 뜻하며 P1–P4 충족이 아니다.
+  - 운영자는 배포 함수의 테이블 설정과 대조했다는 확인을 점검 기록과 함께 비공개 기록으로 남긴다. 테이블 이름과 계정 정보는 공개 저장소·PR에 적지 않는다.
 - 스크립트는 켜기를 `OAUTH_DISCONNECT_ACTIVATION_CONFIRM=backlink-pass-owner-approved`가 있을 때만 진행한다. 이 값은 사람의 확인 표시일 뿐 PASS 증명이 아니다. 함수 환경에는 저장하지 않는다.
 - 스크립트는 점검 기록과 Owner 승인을 검사하지 않는다. 확인 표시가 있어도 사실과 다를 수 있으니 켜기 전에 원문과 기록을 먼저 확인한다.
 - 확인 표시가 필요한 경우: 꺼짐(또는 새 함수)→켜짐, 그리고 주소가 없던 켜진 함수에 주소를 새로 주는 경우. 이미 켜져 있고 주소도 유효한 함수를 이어받는 재배포에는 필요 없다.
