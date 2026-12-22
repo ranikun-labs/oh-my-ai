@@ -700,7 +700,7 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
 1. 레포 위치 확인: 이미 clone되어 있으면 그 경로로 `cd`한다. 없으면 [Quick Start](#quick-start)의 clone 명령을 쓴다.
 2. 읽기 전용 점검: `make doctor`. 기존 스킬·설정·훅을 바꾸지 않는다. 충돌(`conflict`), 손상(`incomplete`), 기존 로컬 Skill 이름 충돌을 먼저 확인한다.
 3. 승인: 2단계의 점검 결과(충돌·손상·기존 Skill 이름 충돌 포함)를 사용자에게 보여주고 설치 승인을 받는다. 승인 전에는 `~/.claude`, `~/.codex`, `~/.agents`, `~/.local/bin`의 설정·Hook·Skill을 수정하는 명령을 실행하지 않는다.
-4. 설치(승인 후에만): `make install-shared`. 승인 후에는 추가 입력 없이 끝난다. 관리 Hook만 기존 settings/hooks에 additive merge하고 `work-start`만 개별 링크한다.
+4. 설치(승인 후에만): `make install-shared`. 승인 후에는 추가 입력 없이 끝난다. 관리 Hook만 기존 settings/hooks에 additive merge하고, Core Skill을 Claude와 Codex 양쪽에 개별 링크한다(같은 이름의 기존 항목은 보존하고 경고).
    Codex용 workflow Skill 3개(`dev-main-flow`, `adaptive-goal-closure`, `engineering-communication-ko`)를 `~/.agents/skills`에 따로 연결하려면 `make install-dev-main-flow`를 추가로 실행한다(옵트인). 먼저 `make doctor-dev-main-flow`(읽기 전용)나 `make install-dev-main-flow DRY_RUN=1`로 확인할 수 있다.
 5. 검증: `make doctor-strict`(실패 시 nonzero 종료), 아래 "검증" 절.
 5a. (선택, Owner 프로필 옵트인) `skills/`의 **모든** Skill을 Claude(`~/.claude/skills`)와 Codex(`~/.agents/skills`)에 심링크로 연결한다. `make install`·`make install-shared`에는 포함되지 않는다. 목적: 다른 저장소의 Claude 세션과 Codex에서 `f1`, `senior`, `dev-main-flow`, `jira-ticket` 등이 보이지 않는 문제를 없앤다.
@@ -733,7 +733,7 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
 |------|------|
 | 로컬 / WSL | 위 공통 순서를 그대로 실행한다. 링크 대상은 `~/.claude`, `~/.codex`, `~/.agents`, `~/.local/bin`이다. |
 | Claude 클라우드 세션 | 환경 설정의 setup script에 아래 명령을 넣는다. setup script는 root로, 세션 레포를 clone한 뒤 실행된다. 레포 디렉터리명은 환경마다 다르므로 상대 경로를 쓴다. |
-| Codex | `make install-shared`가 Codex 쪽 hook과 `work-start`를 연결한다. Codex trust는 자동 승인되지 않으므로 Codex `/hooks`에서 직접 확인한다. workflow Skill 3개를 `$HOME/.agents/skills`에 따로 연결하는 옵트인은 `make install-dev-main-flow`이며, 먼저 `make doctor-dev-main-flow`(읽기 전용)로 상태를 본다. |
+| Codex | `make install-shared`가 Codex 쪽 hook과 Core Skill을 연결한다. Codex trust는 자동 승인되지 않으므로 Codex `/hooks`에서 직접 확인한다. workflow Skill 3개를 `$HOME/.agents/skills`에 따로 연결하는 옵트인은 `make install-dev-main-flow`이며, 먼저 `make doctor-dev-main-flow`(읽기 전용)로 상태를 본다. |
 
 클라우드 setup script 예시(레포 디렉터리명 `oh-my-ai`를 가정):
 
@@ -759,11 +759,11 @@ fi
 
 **로컬 설치·업데이트·점검·되돌리기 (단계별)**
 
-- 설치: `./setup.sh --install-shared`와 `./setup.sh --install-core`가 둘 다 필요하다. `./install`은 두 단계를 함께 실행한다.
-  - `--install-shared`: CLI(`ohmyai`·`oh-my-ai`), 공용 지침, 훅, `work-start` 등과 Claude Core Skill까지 연결한다.
-  - `--install-core`: Claude·Codex 양쪽의 Core Skill 링크만 만든다. Codex Core Skill은 이 단계에서만 전부 연결된다. 이것만 하면 Skill은 보이지만 `ohmyai` 명령이 없다.
-- 업데이트: 권장 경로는 `oh-my-ai update`로 확인한 뒤 `oh-my-ai update --apply`로 적용하는 것이다. 대안인 `make update`는 브랜치를 체크아웃한 상태에서만 동작한다(Stable Tag·detached HEAD에서는 실패). `make update`는 `--install-shared`까지만 하므로 Codex의 새 Core Skill은 `./setup.sh --install-core`로 연결한다.
-- 점검: `./setup.sh --doctor --strict`(= `make doctor-strict`)를 쓴다. `--strict` 없는 `--doctor`는 Skill 링크가 빠져도 exit 0이다. `ohmyai`만 없는 경우는 `--strict`도 exit 0이므로 `command -v ohmyai`를 따로 확인한다. Codex 쪽 링크 누락 검출은 시험하지 않았다.
+- 설치: `./setup.sh --install-shared` 하나로 충분하다. `./install`은 충돌을 먼저 점검한 뒤 `--install-shared`와 `--install-core`를 함께 실행한다.
+  - `--install-shared`: CLI(`ohmyai`·`oh-my-ai`), 공용 지침, 훅, Claude·Codex 양쪽의 Core Skill까지 연결한다. 같은 이름의 사용자 Skill이 있으면 보존하고 경고하며, 요약에 `Core skills: incomplete`가 나온다.
+  - `--install-core`: Claude·Codex 양쪽의 Core Skill 링크만 만든다. 충돌이 있으면 exit 1이다. 이것만 하면 Skill은 보이지만 `ohmyai` 명령이 없다.
+- 업데이트: 권장 경로는 `oh-my-ai update`로 확인한 뒤 `oh-my-ai update --apply`로 적용하는 것이다. 대안인 `make update`는 브랜치를 체크아웃한 상태에서만 동작한다(Stable Tag·detached HEAD에서는 실패). 두 경로 모두 새 Core Skill을 Claude·Codex 양쪽에 연결한다.
+- 점검: `./setup.sh --doctor --strict`(= `make doctor-strict`)를 쓴다. `--strict` 없는 `--doctor`는 Skill 링크가 빠져도 exit 0이다. `ohmyai`만 없는 경우는 `--strict`도 exit 0이므로 `command -v ohmyai`를 따로 확인한다. `--strict`는 Claude·Codex 어느 쪽이든 Core Skill 링크가 빠지면 실패한다. 점검 범위는 링크까지다. Codex가 실제로 읽었는지는 `codex debug prompt-input` 출력에서 Skill 이름을 확인한다.
 - 되돌리기: 업데이트 전에 `git rev-parse HEAD` 값을 적고 `~/.claude/settings.json`·`~/.codex/hooks.json`을 백업한다.
   - 코드를 이전 커밋으로 돌려도 새 버전이 추가한 훅 등록과 새 링크는 남는다. 백업 복원과 새 링크 삭제를 직접 해야 한다. 제거(uninstall) 명령은 없다.
   - 백업 파일 복원 절차는 시험하지 않았다. 복원하면 설치 뒤 직접 고친 설정은 사라진다.
@@ -823,7 +823,7 @@ make install-profile PROFILE=<name>
 
 `skills/*`는 이 shared repo에 커밋해도 되는 공유/custom skill 원본으로 간주한다. 개인 장비·회사 계정·비공개 워크플로에 묶인 local skill은 shared repo에 넣지 않고 `~/.claude/skills`, `~/.agents/skills`, 별도 private repo, 또는 private plugin으로 관리한다.
 
-기존 `~/.claude/skills`와 `~/.agents/skills`는 디렉터리 단위로 대체하지 않는다. `make install-shared`는 `work-start`만 개별 연결하고, 같은 이름의 local Skill은 보존한 채 conflict를 보고한다. `make doctor`는 현재 runtime readiness와 충돌을 읽기 전용으로 보여준다.
+기존 `~/.claude/skills`와 `~/.agents/skills`는 디렉터리 단위로 대체하지 않는다. `make install-shared`는 Core Skill 등 관리 Skill을 하나씩 개별 연결하고, 같은 이름의 local Skill은 보존한 채 conflict를 보고한다. `make doctor`는 현재 runtime readiness와 충돌을 읽기 전용으로 보여준다.
 
 기존 local skills와 shared skills를 동시에 쓰고 싶다면 자동 병합에 의존하지 말고 다음 중 하나를 수동으로 고른다.
 

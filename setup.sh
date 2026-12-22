@@ -23,6 +23,7 @@ CORE_LINKED=0
 CORE_READY=0
 CORE_PLANNED=0
 CORE_SKIPPED=0
+SHARED_CORE_INCOMPLETE=0
 FORCE=0
 OWNER_LINKED=0
 OWNER_FORCED=0
@@ -723,29 +724,54 @@ SKILL_NAMES
   say "  installed: $installed_count, not installed: $absent_count (optional)"
 }
 
-# RPL-205: Claude 새 세션에서 Core Skill이 처음부터 보이려면 ~/.claude/skills 에 링크가 있어야 한다.
-# 하나라도 없으면(absent) 정상이 아니라 실패로 센다. 상태가 absent 가 아닌 항목은 doctor_skill_links 가 이미 판정한다.
+# RPL-205·RPL-481: 새 세션에서 Core Skill이 보이려면 런타임의 skills 루트($2)에 링크가 있어야 한다. $1 = Claude | Codex.
+# 하나라도 없으면(absent) 실패로 센다. 충돌·끊어진 링크는 doctor_skill_links 가 이미 실패로 셌으므로 여기서는 이름만 모은다.
+# Codex 정책 공백으로 설치기가 일부러 뺀 Skill은 누락이 아니라 skipped 로 표시만 한다.
 doctor_core_skill_exposure() {
-  root="$1"
+  runtime="$1"
+  root="$2"
   is_legacy_dir_link "$root" && return 0
   command -v node >/dev/null 2>&1 || return 0
   core_names="$(node "$REPO/scripts/lib/skill-discovery.mjs" --list --tier core --format names --root "$REPO" 2>/dev/null)" || return 0
   missing=""
+  unusable=""
+  skipped=""
   while IFS= read -r skill_id; do
     [ -n "$skill_id" ] || continue
     source_dir="$(resolve_skill_source "$skill_id" 2>/dev/null)" || source_dir=""
-    if [ "$(skill_link_state "$root/$skill_id" "$skill_id" "$source_dir")" = "absent" ]; then
-      missing="$missing $skill_id"
-    fi
+    case "$(skill_link_state "$root/$skill_id" "$skill_id" "$source_dir")" in
+      ready) ;;
+      absent)
+        if [ "$runtime" = "Codex" ] && [ -n "$source_dir" ] && codex_policy_gap "$source_dir"; then
+          skipped="$skipped $skill_id"
+        else
+          missing="$missing $skill_id"
+        fi
+        ;;
+      *) unusable="$unusable $skill_id" ;;
+    esac
   done <<CORE_NAMES
 $core_names
 CORE_NAMES
+  if [ -n "$skipped" ]; then
+    say "  skipped: $runtime Core skills left out on purpose (no explicit-only policy file):$skipped"
+  fi
   if [ -n "$missing" ]; then
-    say "  missing: Claude Core skills not reachable from new sessions:$missing"
+    say "  missing: $runtime Core skills not reachable from new sessions:$missing"
     say "      fix: setup.sh --install-core (or make install-shared); existing files are never overwritten"
     DOCTOR_FAIL_COUNT=$((DOCTOR_FAIL_COUNT + 1))
+  fi
+  if [ -n "$unusable" ]; then
+    say "  not linked to this repo: $runtime Core skills (see their state above; resolve those paths yourself):$unusable"
+  fi
+  if [ -z "$missing$unusable" ]; then
+    say "  core: all required Core skills linked for $runtime"
+  fi
+  # 링크가 있다고 런타임이 읽었다는 뜻은 아니다. 확인 범위를 밝혀 거짓 성공을 막는다.
+  if [ "$runtime" = "Codex" ]; then
+    say "  scope: links only; runtime discovery is not checked here (verify: codex debug prompt-input)"
   else
-    say "  core: all Core skills reachable from Claude"
+    say "  scope: links only; runtime discovery is not checked here (verify: the skill list in a new session)"
   fi
 }
 
@@ -755,8 +781,9 @@ doctor() {
   path_state "$CLAUDE_DIR/agents" "$REPO/claude/agents"
   path_state "$CODEX_DIR/AGENTS.md" "$REPO/AGENTS.md"
   doctor_skill_links "Claude" "$CLAUDE_DIR/skills"
-  doctor_core_skill_exposure "$CLAUDE_DIR/skills"
+  doctor_core_skill_exposure Claude "$CLAUDE_DIR/skills"
   doctor_skill_links "Codex" "$AGENT_DIR/skills"
+  doctor_core_skill_exposure Codex "$AGENT_DIR/skills"
   path_state "$LOCAL_BIN/oh-my-ai" "$REPO/scripts/oh-my-ai.mjs"
   path_state "$LOCAL_BIN/ohmyai" "$REPO/scripts/oh-my-ai.mjs"
   path_state "$LOCAL_BIN/harness-event" "$REPO/scripts/harness-event.mjs"
@@ -800,25 +827,33 @@ doctor() {
   fi
 }
 
-# install-shared 전용: Claude(~/.claude/skills)만 링크하고, 충돌·실패는 경고로만 남긴다(종료코드·INSTALL_FAILURE 불변).
+# install-shared 전용: Core Skill을 Claude(~/.claude/skills)와 Codex(~/.agents/skills) 양쪽에 링크한다(RPL-481).
+# 충돌·실패는 경고로만 남긴다(종료코드·INSTALL_FAILURE 불변). Cloud 세션 시작이 막히지 않게 하기 위해서다.
+# 대신 연결하지 못한 것이 있으면 SHARED_CORE_INCOMPLETE=1 로 남겨 설치 요약이 성공처럼 보이지 않게 한다.
 # 사용자 파일은 보존한다. --install-core 의 동작과 종료코드는 바꾸지 않는다.
 install_shared_core_skills() {
-  command -v node >/dev/null 2>&1 || { say "warn: node is missing; Core skills were not linked into $CLAUDE_DIR/skills"; return 0; }
+  SHARED_CORE_INCOMPLETE=1
+  command -v node >/dev/null 2>&1 || { say "warn: node is missing; Core skills were not linked into $CLAUDE_DIR/skills and $AGENT_DIR/skills"; return 0; }
   core_names="$(node "$REPO/scripts/lib/skill-discovery.mjs" --list --tier core --format names --root "$REPO" 2>/dev/null)" \
     || { say "warn: skill discovery failed; Core skills were not linked (run: node scripts/lib/skill-discovery.mjs --check)"; discovery_failure_guidance; return 0; }
-  root="$CLAUDE_DIR/skills"
-  # 파이프라인은 subshell 이므로 CORE_FAIL 등 부모 상태를 바꾸지 않는다. FAIL 줄만 warn 으로 낮춘다.
-  {
-    if core_root_check Claude "$root"; then
-      while IFS= read -r skill_id; do
-        [ -n "$skill_id" ] || continue
-        core_link_one Claude "$root" "$skill_id"
-      done <<CORE_IDS
+  # 명령 치환은 subshell 이므로 CORE_FAIL 등 부모 상태를 바꾸지 않는다. FAIL 줄만 warn 으로 낮춘다.
+  core_output="$({
+    install_shared_core_root Claude "$CLAUDE_DIR/skills"
+    install_shared_core_root Codex "$AGENT_DIR/skills"
+  } 2>&1 | sed 's/^FAIL:/warn:/')"
+  say "$core_output"
+  if ! grep -q '^warn:' <<<"$core_output"; then SHARED_CORE_INCOMPLETE=0; fi
+  return 0
+}
+
+install_shared_core_root() {
+  core_root_check "$1" "$2" || return 0
+  while IFS= read -r skill_id; do
+    [ -n "$skill_id" ] || continue
+    core_link_one "$1" "$2" "$skill_id"
+  done <<CORE_IDS
 $core_names
 CORE_IDS
-    fi
-  } 2>&1 | sed 's/^FAIL:/warn:/'
-  return 0
 }
 
 install_shared() {
@@ -840,7 +875,7 @@ install_shared() {
   install_repo_skill_link ci-watch Claude "$CLAUDE_DIR/skills/ci-watch"
   install_repo_skill_link ci-watch Codex "$AGENT_DIR/skills/ci-watch"
   safe_link "$REPO/claude/agents" "$CLAUDE_DIR/agents" "Claude shared agents"
-  # RPL-205: 어떤 저장소에서 새 세션을 열어도 Core Skill이 보이도록 ~/.claude/skills 에도 링크한다(충돌은 보존하고 보고).
+  # RPL-205·RPL-481: 어떤 저장소에서 새 세션을 열어도 Core Skill이 보이도록 Claude·Codex 양쪽에 링크한다(충돌은 보존하고 보고).
   install_shared_core_skills
   install_git_hook
 
@@ -870,7 +905,13 @@ install_shared() {
     say "=== incomplete: existing user files were preserved; no manual merge was applied automatically ==="
     return 1
   fi
-  say "=== done: Runtime hook definitions are configured and work-start was installed without replacing existing directories ==="
+  if [ "$SHARED_CORE_INCOMPLETE" -ne 0 ]; then
+    say "Core skills: incomplete — some required skills were not linked (see the warn: lines above; check: setup.sh --doctor)"
+    say "=== done with warnings: Runtime hook definitions are configured, but not every Core skill is linked; existing user files were preserved ==="
+  else
+    say "Core skills: linked for Claude and Codex (runtime discovery is not checked here)"
+    say "=== done: Runtime hook definitions are configured and Core skills were linked without replacing existing directories ==="
+  fi
   say "Codex trust: unverified — review the installed hook in Codex /hooks before relying on execution."
 }
 
