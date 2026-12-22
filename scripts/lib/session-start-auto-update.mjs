@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
  *    사람이 다른 SHA로 고정했거나 기록이 없으면 옮기지 않는다.
  *    갱신 후에는 설치 명령을 백그라운드로 다시 실행한다(아래 runSetupInstall 참고).
  * 실패·타임아웃·오프라인은 모두 조용히 건너뛰고 세션을 막지 않는다.
- * 적용된 경우에만 한 줄 안내 메시지를 돌려준다.
+ * 적용된 경우와, 켜 두었는데 체크아웃 상태 때문에 건너뛴 경우(skipNotice, 같은 이유는 하루 1회)에 한 줄 안내 메시지를 돌려준다.
  */
 export const AUTO_UPDATE_ENV = "OH_MY_AI_AUTO_UPDATE";
 export const AUTO_UPDATE_THROTTLE_MS = 6 * 60 * 60 * 1000;
@@ -27,6 +27,13 @@ const STAMP_FILE = "auto-update-last-attempt";
 // 상태 파일 한 개(JSON)가 체크아웃 SHA·설치 SHA·설치 상태를 구분해 담는다. 잠금은 동시 갱신·설치를 한 번에 하나로 막는다.
 const STATE_FILE = "auto-update-state.json";
 const LOCK_FILE = "auto-update.lock";
+// 건너뛴 이유별 마지막 안내 시각(JSON). 갱신 판단에는 쓰지 않는다.
+const SKIP_NOTICE_FILE = "auto-update-skip-notice";
+const SKIP_NOTICE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+// 안내용 git 호출 전체의 상한. SessionStart 훅 제한(5초)을 안내 때문에 넘기지 않게 한다.
+const SKIP_NOTICE_BUDGET_MS = 1000;
+// origin/HEAD 가 없어 기본 브랜치를 알 수 없을 때만 쓴다. 이 이름이 아니면 의도한 작업 브랜치로 보고 알리지 않는다.
+const DEFAULT_BRANCH_NAMES = ["main", "master", "dev"];
 const LOCK_STALE_MS = 30 * 60 * 1000;
 const RUNNING_STALE_MS = 30 * 60 * 1000;
 const CI_ENV_NAMES = ["CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "JENKINS_URL"];
@@ -90,6 +97,7 @@ function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin, targetBranch, r
   const repo = target.dir;
   const branch = eligibleBranch(repo, env, timeoutMs);
   const detached = branch === "" && eligibleDetached(repo, env, timeoutMs);
+  if (!branch && !detached) return note(skipNotice({ repo, env, timeoutMs, stateDir, state, now }));
   if (!branch && !detached) return NONE;
 
   // 시도 자체를 기록해 오프라인·실패 상태에서 매 세션 fetch하지 않게 한다.
@@ -167,6 +175,72 @@ function updateDetached({ repo, target, env, timeoutMs, targetBranch, home, stat
   } finally {
     if (!handedOff) releaseLock(stateDir);
   }
+}
+
+// 갱신 조건에 막혀 건너뛴 이유와 조치를 한 줄로 만든다. 알릴 것이 없으면 "". 체크아웃은 읽기만 한다.
+// 파일 이름·경로·원격 주소는 넣지 않고 개수만 적는다. 상태를 확인하지 못하면 추측하지 않고 조용히 넘어간다.
+function skipNotice({ repo, env, timeoutMs, stateDir, state, now }) {
+  const reasons = skipReasons(repo, env, timeoutMs, state);
+  if (reasons.length === 0) return "";
+
+  const noticePath = path.join(stateDir, SKIP_NOTICE_FILE);
+  let shown = {};
+  try {
+    shown = JSON.parse(fs.readFileSync(noticePath, "utf8")) ?? {};
+  } catch {
+    // 기록이 없거나 깨졌으면 처음 알리는 것으로 본다.
+  }
+  const recentlyShown = ({ id }) => now - shown[id] >= 0 && now - shown[id] < SKIP_NOTICE_INTERVAL_MS;
+  if (reasons.every(recentlyShown)) return "";
+  try {
+    fs.writeFileSync(noticePath, `${JSON.stringify({ ...shown, ...Object.fromEntries(reasons.map(({ id }) => [id, now])) })}\n`);
+  } catch {
+    // 기록하지 못하면 다음 세션에 다시 알릴 뿐, 세션 시작은 막지 않는다.
+  }
+  return `oh-my-ai 자동 갱신 건너뜀: ${reasons.map(({ text }) => text).join(", ")}. 설치 저장소에서 모두 해결해야 갱신을 다시 시도한다`;
+}
+
+function skipReasons(repo, env, timeoutMs, state) {
+  const deadline = Date.now() + Math.min(timeoutMs, SKIP_NOTICE_BUDGET_MS);
+  const run = (args) => git(repo, args, env, Math.max(1, deadline - Date.now()));
+
+  // 브랜치·upstream·작업 트리 상태를 한 번에 읽는다.
+  const status = run(["status", "--porcelain=v2", "--branch", "--untracked-files=normal"]);
+  if (!status.ok) return [];
+  const lines = status.stdout.split("\n");
+  const header = (name) => lines.find((line) => line.startsWith(`# branch.${name} `))?.slice(`# branch.${name} `.length);
+  const branch = header("head");
+  const reasons = [];
+
+  if (branch === "(detached)") {
+    // 사람이 고정한 HEAD는 원래 갱신 대상이 아니므로 알리지 않는다.
+    if (!state || state.checkout_sha !== header("oid")) return [];
+  } else {
+    const originHead = run(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
+    if (originHead.ok) {
+      if (originHead.stdout !== `origin/${branch}`) return [];
+    } else {
+      // 1 = origin/HEAD 없음. 시간 초과 등 다른 실패는 원인을 단정하지 않는다.
+      if (originHead.status !== 1 || !DEFAULT_BRANCH_NAMES.includes(branch)) return [];
+      reasons.push({ id: "origin-head", text: "원격 기본 브랜치 정보 없음(git remote set-head origin -a 실행)" });
+    }
+    // branch.ab 는 추적 ref 가 실제로 있을 때만 나온다.
+    if (header("upstream") !== `origin/${branch}` || header("ab") === undefined) {
+      reasons.push({ id: "upstream", text: "추적 브랜치가 원격의 같은 브랜치가 아님(git branch -u 로 지정)" });
+    }
+  }
+
+  const entries = lines.filter((line) => line && !line.startsWith("# "));
+  const untracked = entries.filter((line) => line.startsWith("? ")).length;
+  const changed = entries.length - untracked;
+  if (untracked > 0) reasons.push({ id: "untracked", text: `추적 안 된 항목 ${untracked}개(확인 후 커밋하거나 다른 곳으로 옮기기)` });
+  if (changed > 0) reasons.push({ id: "changed", text: `커밋 안 된 변경 ${changed}개(확인 후 커밋하거나 되돌리기)` });
+
+  const gitPaths = run(["rev-parse", ...IN_PROGRESS_GIT_PATHS.flatMap((name) => ["--git-path", name])]);
+  if (gitPaths.ok && gitPaths.stdout.split("\n").some((gitPath) => fs.existsSync(path.resolve(repo, gitPath)))) {
+    reasons.push({ id: "in-progress", text: "진행 중인 병합·리베이스 등이 있음(마치거나 취소하기)" });
+  }
+  return reasons;
 }
 
 // 설치 대상. 기존 Makefile 타깃만 쓴다(make install-shared 는 instructions 재생성을 포함한다).
