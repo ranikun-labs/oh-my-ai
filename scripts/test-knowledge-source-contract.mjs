@@ -19,7 +19,7 @@
 //   INV-13 계약에 맞지 않는 출력은 돌려주지 않는다: knowledge_resolve 출력 검사(app.mjs 차단 분기는 아래 NOT_RUN 참고).
 //
 // NOT_RUN (이 테스트에서 검사하지 않음, 사유 포함):
-//   - INV-02·INV-07: 승인된 v2(RPL-573) 정의를 따르며, v2 구현 PR이 테스트한다. 지금은 NOT_RUN.
+//   - INV-02·INV-07: 여기서 실행하지 않는다. server/test/beta-knowledge-resolve-v2.test.mjs 가 검사한다(RPL-573 2단계).
 //   - INV-03·INV-04: 문서 단위 접근 범위. 로그인·사용자 상태(RPL-282·284) 뒤에만 가능하다. 지금은 NOT_RUN.
 //   - INV-14: 이전 revision 인용 표시. 인용 저장 기능이 없다. 지금은 NOT_RUN.
 //   (항목별 정의·사유·필요 조건은 결과 블록의 NOT_RUN_INVARIANTS 참고)
@@ -631,13 +631,8 @@ await test("[harness] INV-08 음성 대조: 목록 첫 항목에 의존하는 �
 // ---------- 결과 ----------
 
 // 실행하지 않은 불변식은 항목마다 따로 센다(NOT_RUN). 정의·사유·필요 조건을 한 줄씩 남기고 PASS 에는 넣지 않는다.
+// INV-02·INV-07은 v2 구현 PR에서 server/test/beta-knowledge-resolve-v2.test.mjs 가 검사한다(CI가 beta-*.test.mjs를 실행).
 const NOT_RUN_INVARIANTS = [
-  {
-    id: "INV-02",
-    definition: "반환 항목마다 repo·path가 있고, coverage[repo].source_revision이 null이 아닌 커밋 SHA다.",
-    reason: "v2 응답 형태가 아직 없다. 승인된 v2 정의(RPL-573)는 있으나 구현 전이다.",
-    need: "v2 구현 PR이 이 검사를 추가해 실행한다.",
-  },
   {
     id: "INV-03",
     definition: "요청자 접근 범위(access_scope)와 교집합이 없는 문서는 반환하지 않는다. excluded에도 제목·본문을 넣지 않고 이유 코드만 쓴다.",
@@ -649,12 +644,6 @@ const NOT_RUN_INVARIANTS = [
     definition: "접근 범위 집합이 비면 결과는 0건이고, coverage는 '접근 범위 없음'을 보고한다.",
     reason: "INV-03과 같은 이유로 로그인·사용자 상태(RPL-282·284) 뒤에만 가능하다.",
     need: "RPL-282·284 완료 후 접근 범위 구현 PR이 테스트한다. 레포 단위 허용 목록(INV-06)은 이 항목을 대신하지 않는다.",
-  },
-  {
-    id: "INV-07",
-    definition: "원천에서 사라진 문서는 MCP 결과의 excluded에 source_removed 사유로 남는다(CLI는 기존 경고를 유지한다).",
-    reason: "excluded 목록은 이미 있으나 source_removed 이유 코드가 없다. 승인된 v2 정의(RPL-573)는 있으나 구현 전이다.",
-    need: "v2 구현 PR이 이 검사를 추가해 실행한다.",
   },
   {
     id: "INV-14",

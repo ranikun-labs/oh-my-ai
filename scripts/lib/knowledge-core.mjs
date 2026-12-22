@@ -680,7 +680,30 @@ export function judgeRepo(repoId, docs, opts, keys) {
 //  - state: ok | manifest_missing | structure_error | drift
 //  - warnings: 목록 경고(manifest_warning), 문서 누락(doc_missing), 그리고 state 가 ok 가 아니면 그 사유 1건. 순서 고정.
 //  - judged: ok 일 때만 { results, excluded }, 아니면 null
-export function judgeSnapshot({ repoId, ref, source, opts, keys }) {
+// effective_from(발효일, frontmatter 키 하나만 읽는다. RPL-573 §12.3).
+// 반환: { value: "YYYY-MM-DD" | null, invalid: boolean }. 키 없음·null·~·빈 값은 invalid가 아니다.
+const EFFECTIVE_FROM_RE = /^\d{4}-\d{2}-\d{2}$/;
+export function readEffectiveFrom(text) {
+  const raw = parseFrontmatter(text)?.effective_from;
+  if (raw === undefined) return { value: null, invalid: false };
+  if (Array.isArray(raw)) return { value: null, invalid: raw.length > 0 };
+  if (raw === "" || raw === "null" || raw === "~") return { value: null, invalid: false };
+  if (!EFFECTIVE_FROM_RE.test(raw)) return { value: null, invalid: true };
+  const [y, m, d] = raw.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const real = dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  return real ? { value: raw, invalid: false } : { value: null, invalid: true };
+}
+
+// 레포 한 개의 커밋 스냅샷을 판정한다. 목록 존재·구조·drift 확인 뒤 문서를 읽어 판정까지 한다.
+// ref 는 메시지에 쓰는 이름(예: origin/main). 반환: { state, warnings: [{code, message}], judged }
+//  - state: ok | manifest_missing | structure_error | drift
+//  - warnings: 목록 경고(manifest_warning), 문서 누락(doc_missing), 그리고 state 가 ok 가 아니면 그 사유 1건. 순서 고정.
+//  - judged: ok 일 때만 { results, excluded }, 아니면 null
+// v2 (true): MCP 스키마 v2용. 항목에 effective_from 과 내부 표지 effective_from_invalid 를 붙이고,
+//   doc_missing 문서를 excluded 에 reason "source_removed" 로 남긴다. CLI 는 이 옵션을 쓰지 않아 출력이 그대로다.
+//   effective_from_invalid 경고는 여기서 만들지 않는다. 응답에 실제로 나온 항목을 본 서버가 고른다.
+export function judgeSnapshot({ repoId, ref, source, opts, keys, v2 = false }) {
   const warnings = [];
   const stop = (state, message) => {
     warnings.push({ code: state, message });
@@ -699,16 +722,41 @@ export function judgeSnapshot({ repoId, ref, source, opts, keys }) {
   }
 
   const docs = [];
+  const missing = [];
+  const dateByPath = new Map();
   for (const d of built.manifest.documents) {
     if (!source.exists(d.path)) {
       warnings.push({ code: "doc_missing", message: `${d.id}: ${d.path} 파일 없음 (제외)` });
+      missing.push(d);
       continue;
     }
     // 본문은 제목을 읽으려고 이미 읽는다. 소제목도 같은 텍스트에서 뽑아 추가 읽기를 만들지 않는다.
     const text = source.readFile(d.path);
+    if (v2) dateByPath.set(d.path, readEffectiveFrom(text));
     const unparsed = built.unparsedSupersededBy.get(d.path);
     docs.push({ ...d, title: readTitle(text), headings: readHeadings(text), ...(unparsed ? { unparsed_relation: unparsed } : {}) });
   }
   // doc_missing 문서는 판정 대상에서만 빠진다. 대체 그래프는 나머지로 만든다.
-  return { state: "ok", warnings, judged: judgeRepo(repoId, docs, opts, keys) };
+  const judged = judgeRepo(repoId, docs, opts, keys);
+  if (!v2) return { state: "ok", warnings, judged };
+
+  for (const r of [...judged.results, ...judged.excluded]) {
+    const date = dateByPath.get(r.path);
+    r.effective_from = date.value;
+    r.effective_from_invalid = date.invalid;
+  }
+  // 원천에서 빠진 문서: 목록 값만 쓴다. title·effective_from은 null, 경고는 doc_missing 하나만 유지한다.
+  for (const d of missing) {
+    if (!opts.types.includes(d.type)) continue;
+    const matched = keys.length ? matchTopic({ id: d.id, path: d.path, title: null, superseded_scope: d.superseded_scope, remaining_valid_scope: d.remaining_valid_scope, headings: [] }, keys) : [];
+    if (keys.length && matched.length === 0) continue;
+    judged.excluded.push({
+      repo: repoId, id: d.id, path: d.path, type: d.type, title: null, status: d.status,
+      ...(d.status_raw !== undefined ? { status_raw: d.status_raw } : {}),
+      reason: "source_removed", superseded_by: d.superseded_by, effective_from: null, effective_from_invalid: false,
+    });
+  }
+  // 기본 정렬은 목록과 같은 기준(id, path, localeCompare)이다. 원천 제거 항목을 섞어도 순서 규칙이 같다.
+  judged.excluded.sort((a, b) => a.id.localeCompare(b.id) || a.path.localeCompare(b.path));
+  return { state: "ok", warnings, judged };
 }

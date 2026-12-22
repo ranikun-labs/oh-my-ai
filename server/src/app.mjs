@@ -160,7 +160,8 @@ export function createMcpServer(options = {}) {
     const inputErrors = tool.validateInput(args);
     if (inputErrors.length > 0) {
       // 입력 값은 오류 메시지에 되돌려 쓰지 않는다 (규칙 경로만).
-      return errorResult(`입력이 계약(tool_schema_version 1)과 맞지 않습니다: ${inputErrors.join("; ")}`);
+      // 도구별 실제 버전을 쓴다. 버전을 밝히지 않은 도구는 1이다.
+      return errorResult(`입력이 계약(tool_schema_version ${tool.toolSchemaVersion ?? 1})과 맞지 않습니다: ${inputErrors.join("; ")}`);
     }
     let output;
     try {

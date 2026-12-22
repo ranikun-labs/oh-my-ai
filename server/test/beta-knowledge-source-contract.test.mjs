@@ -42,11 +42,13 @@ describe("RPL-575 server 원천 계약", () => {
     assert.ok(outputErrors(missing).length > 0, "필수 키 누락이 걸러지지 않았다");
   });
 
-  test("INV-13 KNOWN_GAP: coverage.state 값 범위를 계약이 강제하지 않는다", { skip: "KNOWN_GAP: output.coverage 가 {type: object} 뿐이라 state 값을 제한하지 않는다. 계약 보강은 RPL-573 결정 대기." }, async () => {
+  test("INV-13 coverage.state가 5종 밖이면 계약이 걸러낸다(v2 스키마, CLI 전용 값 포함)", async () => {
     const out = await run(ALLOW);
-    const bad = structuredClone(out);
-    bad.coverage["docs-a"].state = "not-a-real-state";
-    assert.ok(outputErrors(bad).length > 0);
+    for (const state of ["not-a-real-state", "offline", "stale_clone", "remote_mismatch"]) {
+      const bad = structuredClone(out);
+      bad.coverage["docs-a"].state = state;
+      assert.ok(outputErrors(bad).length > 0, `${state} 가 걸러지지 않았다`);
+    }
   });
 
   test("INV-06 허용 목록이 비어 있으면 GitHub를 한 번도 부르지 않는다", async () => {
