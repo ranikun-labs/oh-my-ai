@@ -648,8 +648,8 @@ describe("RPL-447 · 연결 해제는 허용 계정만 처리한다", () => {
   const rowsOf = (ddb, prefix) => ddb.dump().filter((row) => String(row.item?.pk ?? "").startsWith(prefix)).map((row) => row.item);
   const guarded = (ddb) => JSON.stringify([rowsOf(ddb, "DisconnectOp#"), rowsOf(ddb, "Consent#"), rowsOf(ddb, "Grant#"), rowsOf(ddb, "RevokeRetry#")]);
 
-  /** 동의·발급을 마친 계정 하나와, 그 계정의 해제 핸드오프를 준비한다. */
-  async function connected(allow) {
+  /** 동의·발급을 마친 계정 하나와, 그 계정의 해제 핸드오프를 준비한다. link: false면 연결하지 않는다. */
+  async function connected(allow, { link = true } = {}) {
     const ddb = newDynamo();
     await seed(ddb);
     const env = { ...enabledEnv, [ALLOW]: allow };
@@ -668,8 +668,8 @@ describe("RPL-447 · 연결 해제는 허용 계정만 처리한다", () => {
       const cookie = start.cookies[0].split(";")[0];
       return sendEvent(asm.handler, { method: "POST", rawPath: "/disconnect/consume", headers: { origin: ISSUER, cookie }, body: JSON.stringify({ nonce: VALID_NONCE, interactionUid, ...extraBody }) });
     };
-    const issued = await connect("ref-allow-1");
-    assert.equal(issued.status, 200, "전제: 연결이 돼 있다");
+    const issued = link ? await connect("ref-allow-1") : undefined;
+    if (link) assert.equal(issued.status, 200, "전제: 연결이 돼 있다");
     return { ...asm, ddb, issued, connect, disconnect, handoffCalls };
   }
 
@@ -682,6 +682,15 @@ describe("RPL-447 · 연결 해제는 허용 계정만 처리한다", () => {
       assert.equal(rowsOf(c.ddb, "DisconnectOp#").length, 1);
       assert.equal((await c.service.verifyAccess(c.issued.body.access_token)).ok, false);
     }
+  });
+
+  // RPL-619: 조립이 발급 이력 테이블을 동의 저장소에 넘겨야 통과한다(넘기지 않으면 부재를 확인하지 못해 incomplete다).
+  test("연결 이력이 없는 허용 계정도 조립된 해제 경로에서 완료된다", async () => {
+    const c = await connected(allowHash(ACCOUNT), { link: false });
+    assert.deepEqual([rowsOf(c.ddb, "Consent#").length, rowsOf(c.ddb, "GrantHistory#").length], [0, 0], "전제: 연결 이력이 없다");
+    const r = await c.disconnect();
+    assert.equal(r.statusCode, 200, r.body);
+    assert.equal(JSON.parse(r.body).status, "completed");
   });
 
   test("목록 밖 계정은 503이고 해제 기록·동의·Grant를 쓰지 않으며, 기존 연결과 새 연결이 모두 된다", async () => {

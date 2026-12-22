@@ -286,7 +286,10 @@ describe("RPL-619 · 발급 이력의 ttl은 가장 늦은 Grant 이상이고 �
     const longer = await reissue(w, 2, 5000);
     assert.ok(longer > first);
     assert.equal((await w.history()).ttl, longer);
-    assert.ok((await reissue(w, 3, 100)) < longer);
+    const shorter = await reissue(w, 3, 100);
+    assert.equal(typeof shorter, "number", "더 짧은 Grant도 발급된다");
+    assert.equal((await w.grant("g3"))?.ttl, shorter, "Grant가 저장됐다");
+    assert.ok(shorter < longer);
     assert.equal((await w.history()).ttl, longer, "줄지 않는다");
   });
 

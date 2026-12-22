@@ -84,6 +84,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | `RefreshToken#` | 토큰 | Get, Put, Update(소비 표시·폐기 의도), Delete(조건부) | 예(회전: 이전 RT Update + 새 RT Put) | `:513`(회전 TransactWrite), `:602`(`consume` Update), `:636`·`:693`·`:748`(조건부 Delete), `:708`·`:723`(폐기 상태 Update) |
 | `AuthorizationCode#` | 토큰 | Get, Put, Update(소비), Delete | 예(발급 `issueCodeGuarded`) | `:477`(발급 TransactWrite: 코드 Put + 다른 항목 ConditionCheck), `:602`(소비 Update), `:650`(Delete) |
 | `Grant#` | 토큰 | Get, Put, Update(폐기 표시), ConditionCheck | 예(발급 시 동의 테이블 `Consent#` Update와 함께 Put, 코드·회전 트랜잭션의 ConditionCheck) | `consent-store.mjs:146-155`(`createGrantBacklink`, Grant Put은 `extraItems`), `dynamo-adapter.mjs:477`·`:513`(ConditionCheck), `:776`·`:1102`(`revokeGrantRecord` Update). `Grant#`의 `destroy`는 Delete 대신 폐기 표시(`:621-625`)라 `Grant#`에 Delete는 없다 |
+| `GrantHistory#` | 토큰 | Update, ConditionCheck | 예(Grant 발급에서 Update 또는 ConditionCheck, 연결 해제에서 부재 ConditionCheck) | `dynamo-adapter.mjs` `grantHistoryItem`, `consent-store.mjs` `disconnect`(RPL-619). Delete는 없다. **연결 해제가 꺼져 있어도 발급에 필요하다. 이 버전을 배포하기 전에 권한을 넣는다. 빠지면 새 연결이 실패한다** |
 | `RevokeRetry#` | 토큰 | Get, Put, Update, Delete | 아니오 | `:821`(Put), `:831`(Get), `:847`(Update), `:1119`(드레인 Delete). 질의는 §B의 `revoke-retry-index`(드레인 연결 뒤) |
 | `RevokedChain#` | 토큰 | Get, Put, ConditionCheck | 예(회전의 ConditionCheck, 폐기 표식 Put) | `:376`(ConditionCheck), `:505`(`rawGet`), `:678`(Put, `:684` TransactWrite) |
 | `Session#` | 토큰 | Get, Put, Delete, **Query(`uid-index`)** | 아니오 | oidc-provider 내부 모델. `Session.findByUid` → 어댑터 `findByUid`(`dynamo-adapter.mjs:906-908`) → `uid-index` Query(§B-2, 필수). 어댑터 `upsert`(Put)·`find`(Get)·`destroy`(Delete `:650`). **Delete는 oidc-provider가 부른다**: `node_modules/oidc-provider/lib/actions/end_session.js:169`(`session.destroy()`) |
@@ -118,7 +119,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
     "ForAllValues:StringLike": {
       "dynamodb:LeadingKeys": [
         "AccessToken#*", "RefreshToken#*", "AuthorizationCode#*",
-        "Grant#*", "RevokeRetry#*", "RevokedChain#*", "Session#*", "Interaction#*",
+        "Grant#*", "GrantHistory#*", "RevokeRetry#*", "RevokedChain#*", "Session#*", "Interaction#*",
         "LoginInteraction#*", "DisconnectInteraction#*", "DisconnectOp#*",
         "Consent#*", "AuthTx#*", "ClientEpoch#*"
       ]
@@ -144,10 +145,10 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | 경우 | 토큰 테이블에 필요한 접두사 | 동의 테이블에 필요한 접두사 | 추가로 필요한 것 |
 |---|---|---|---|
 | 공용(같은 테이블, 현재 기본 `dev-platform-oauth-state`) | A-1 표의 모든 접두사 | (같은 테이블) | 정책 하나. GSI(`grantId-index`·`uid-index`·`userCode-index`·`revoke-retry-index`)도 이 테이블 것이다 |
-| 분리(다른 테이블) | `AccessToken#`, `RefreshToken#`, `AuthorizationCode#`, `Grant#`, `RevokeRetry#`, `RevokedChain#`, `Session#`, `Interaction#`, `LoginInteraction#`, `DisconnectInteraction#`, `DisconnectOp#` | `Consent#`, `AuthTx#`, `ClientEpoch#` (`GetItem`, `UpdateItem`, `ConditionCheckItem`, `TransactWriteItems`) | 토큰 테이블 트랜잭션이 동의 테이블 항목을 `ConditionCheck`하므로(`issueGuard`), 토큰 테이블을 쓰는 이 Lambda 역할에 **동의 테이블의 `ConditionCheckItem`도** 필요하다. 로그인 step2도 두 테이블에 쓴다. 코드는 동의 테이블에 `Put`·`Delete`를 보내지 않는다(`consent-store.mjs`, `handoff-step2.mjs`, `backlink-proof.mjs`의 명령 종류 검색으로 확인) |
+| 분리(다른 테이블) | `AccessToken#`, `RefreshToken#`, `AuthorizationCode#`, `Grant#`, `GrantHistory#`, `RevokeRetry#`, `RevokedChain#`, `Session#`, `Interaction#`, `LoginInteraction#`, `DisconnectInteraction#`, `DisconnectOp#` | `Consent#`, `AuthTx#`, `ClientEpoch#` (`GetItem`, `UpdateItem`, `ConditionCheckItem`, `TransactWriteItems`) | 토큰 테이블 트랜잭션이 동의 테이블 항목을 `ConditionCheck`하므로(`issueGuard`), 토큰 테이블을 쓰는 이 Lambda 역할에 **동의 테이블의 `ConditionCheckItem`도** 필요하다. 로그인 step2도 두 테이블에 쓴다. 코드는 동의 테이블에 `Put`·`Delete`를 보내지 않는다(`consent-store.mjs`, `handoff-step2.mjs`, `backlink-proof.mjs`의 명령 종류 검색으로 확인) |
 
 - 분리 때의 실제 동작은 이 저장소의 시험이나 배포로 확인하지 않았다. 코드가 두 테이블 이름을 따로 받는다는 점(`grantTable`/`consentTable`, `stateTable`/`consentTable` 인자)만 확인했다 (**UNKNOWN**: 분리 시험 NOT_RUN).
-- `createBacklinkProof`(`backlink-proof.mjs:89`)는 토큰 테이블 `Scan`(`:106`)과 동의 테이블 `GetItem`을 쓴다. Lambda 코드는 이 함수를 호출하지 않는다. 호출처는 운영자가 로컬에서 돌리는 `server/deploy/scripts/backlink-proof.mjs` 하나이며, 이 파일은 Lambda 패키지에 들어가지 않는다. 돌리는 주체에게는 토큰 테이블 `dynamodb:Scan`과 동의 테이블 `dynamodb:GetItem`만 필요하다(쓰기 권한 없음). 이 권한은 Lambda 실행 역할에 넣지 않는다. 누구에게 어떻게 줄지는 이 문서가 정하지 않는다.
+- `createBacklinkProof`(`backlink-proof.mjs:89`)는 토큰 테이블 `Scan`(`:106`)과 동의 테이블 `GetItem`을 쓴다. Lambda 코드는 이 함수를 호출하지 않는다. 호출처는 운영자가 로컬에서 돌리는 `server/deploy/scripts/backlink-proof.mjs` 하나이며, 이 파일은 Lambda 패키지에 들어가지 않는다. 발급 이력(`GrantHistory#`)은 토큰 테이블 `GetItem`으로 읽는다(RPL-619). 돌리는 주체에게는 토큰 테이블 `dynamodb:Scan`·`dynamodb:GetItem`(`GrantHistory#*`만)과 동의 테이블 `dynamodb:GetItem`만 필요하다(쓰기 권한 없음). 이 권한은 Lambda 실행 역할에 넣지 않는다. 누구에게 어떻게 줄지는 이 문서가 정하지 않는다.
 
 ### B. `oauth-state` 인덱스 질의 (좁힐 수 없음)
 
@@ -330,6 +331,13 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
   3. 켠 직후, 시험 계정을 해제하기 전에: 목록 밖 시험용 계정 1개가 거부되는지 로그 코드 `disconnect_account_not_allowed`와 쓰기 0건으로 확인한다. 실패하면 바로 끈다.
   4. 시험 배포는 **커밋 SHA + 비식별 설정 버전 번호**로 식별해 점검 기록에 남긴다. 허용 목록이 바뀔 때마다 새 번호를 쓴다. 목록의 값이나 해시는 기록하지 않는다. 둘 중 하나라도 다르면 다른 배포이므로 2번부터 다시 확인하고, 이전 결과와 합쳐 PASS로 하지 않는다.
   5. 한 번의 시험이 끝나면 끈다. 실패하거나 결과가 불명확해도 끈다. 이 시험의 성공은 일반 공개 조건의 PASS가 아니다.
+- 발급 이력을 쓰는 버전의 배포와 켜기 순서 (RPL-619, 계약 §10.2.a "발급 이력"):
+  1. 먼저 Lambda 역할에 `GrantHistory#*` 권한을 넣는다(§3 A-1). 연결 해제가 꺼져 있어도 필요하다.
+  2. 새 버전은 `OAUTH_DISCONNECT_ENABLED=false`로 배포한다.
+  3. 옛 버전이 요청을 더는 받지 않고 진행 중이던 요청도 끝난 뒤에 백링크 점검을 새로 돌린다. 그 전의 PASS는 쓰지 않는다.
+  4. 점검이 PASS여야 켤 수 있다. 발급 이력이 없는 Grant가 하나라도 있으면 FAIL이다. 이력을 나중에 채우는 작업은 별도 승인이 필요하다.
+  5. 계약이 main에 병합되기 전의 시험은 **실제로 연결된 시험 계정으로만** 한다. 연결 이력이 없는 계정의 해제 완료 판정은 그 전에 쓰지 않는다. 코드는 이를 막지 않으므로 절차로 지킨다.
+  6. 발급 이력을 쓰지 않는 버전으로 되돌리기 전에 연결 해제를 먼저 끈다. 다시 켜려면 이력을 쓰는 버전을 배포하고 3번부터 다시 한다.
 - **이전 버전으로 되돌리기 전에는 반드시 먼저 끈다.** 허용 계정 판정이 없는 버전은 목록을 적용하지 않는다. 순서는 아래 "이전 버전으로 되돌리기"를 따른다.
 - 백링크 점검 실행 (운영자, DEV 테이블 읽기 전용, 먼저 `server/`에서 `npm ci`):
 
@@ -352,7 +360,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
   - 입력한 값은 빼지 않는다. 입력한 주소·재동의 주소가 서버 검사에서 틀리면 중단한다.
   - 예외 (끌 수 없음, 중단): ChatGPT 클라이언트 ID가 깨진 경우. 스크립트는 이 값을 뺄 수 없다. 올바른 값을 주거나 함수 설정을 직접 고친다.
   - 예외 (끌 수 없음, 중단): 환경 조회 실패(`Environment.Error`, 읽기 오류). 값을 알 수 없어 추측하지 않는다.
-- 이전 버전으로 되돌리기 (허용 계정 판정이 없는 SHA, RPL-447 이전):
+- 이전 버전으로 되돌리기 (허용 계정 판정이 없는 SHA, RPL-447 이전. 발급 이력을 쓰지 않는 SHA도 같은 순서다):
   1. 현재 버전에서 `OAUTH_DISCONNECT_ENABLED=false`로 배포한다.
   2. 배포가 끝났고 로그가 `켜짐 → 꺼짐`(이미 꺼져 있었으면 `꺼짐 → 꺼짐`)인지, `/disconnect/start`가 503인지 확인한다.
   3. 확인한 뒤에만 이전 SHA를 배포한다. 1번이나 2번이 실패하면 되돌리기를 진행하지 않는다.
