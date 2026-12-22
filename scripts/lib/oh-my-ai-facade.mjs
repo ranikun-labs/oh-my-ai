@@ -923,11 +923,16 @@ function safeHookLines(g) {
   return lines;
 }
 
-// 화면에 낼 주소. 기존 정리 함수를 쓰고, 그래도 '@' 가 남으면(비밀번호 안의 '@' 등) 주소를 내지 않는다.
+// 화면에 낼 주소. 정리 함수는 쿼리를 자르며 '@' 까지 지울 수 있으므로 자르기 전 원문의 모양을 먼저 본다.
+// '@' 가 하나이고 host 바로 앞(https://user:pw@host/…) 또는 비밀번호 없는 git@host:path 일 때만 정리해서 내고, 나머지는 숨긴다.
 function shownRemote(raw) {
-  const s = sanitizeUrl(raw);
-  return /:\/\/.*@/.test(s) ? "(인증 정보가 섞여 있어 표시하지 않음)" : s;
+  const s = String(raw ?? "").trim();
+  const known = /^[a-z][a-z0-9+.-]*:\/\/[^@/?#]*@[^@]*$/i.test(s) || /^[^@:/?#\s]+@[^@]*$/.test(s);
+  return s.includes("@") && !known ? "(인증 정보가 섞여 있을 수 있어 표시하지 않음)" : sanitizeUrl(s);
 }
+
+// doctor 는 바로 끝나야 하는 점검이라 resolve(120초)보다 짧게 기다린다.
+const DOCS_GIT_TIMEOUT_MS = 5000;
 
 // 받아 둔 폴더 하나가 resolve 가 읽을 수 있는 상태인지 로컬 git 으로만 본다. 순서와 주소 비교는 resolve(processRepo)와 같다.
 // 네트워크 명령은 부르지 않는다. 일부만 받은(partial) 클론이 조회 중 몰래 받지 않도록 lazy fetch 도 끈다.
@@ -935,8 +940,10 @@ function docsRepoState(repo, root) {
   const dir = path.join(root, repo.id);
   if (!fs.existsSync(dir)) return { state: "missing" };
   if (!fs.existsSync(path.join(dir, ".git"))) return { state: "notClone" };
-  const run = args => docsGit(dir, args, { GIT_NO_LAZY_FETCH: "1" });
-  const unknown = r => ({ state: "unknown", reason: redactText(r.error?.message || (r.stderr ?? "").split("\n").find(Boolean) || `git 종료 코드 ${r.status}`) });
+  const run = args => docsGit(dir, args, { GIT_NO_LAZY_FETCH: "1" }, DOCS_GIT_TIMEOUT_MS);
+  const unknown = r => r.error?.code === "ETIMEDOUT"
+    ? { state: "unknown", timedOut: true, reason: `git 이 ${DOCS_GIT_TIMEOUT_MS / 1000}초 안에 끝나지 않음` }
+    : ({ state: "unknown", reason: redactText(r.error?.message || (r.stderr ?? "").split("\n").find(Boolean) || `git 종료 코드 ${r.status}`) });
   const top = run(["rev-parse", "--show-toplevel"]);
   if (top.status !== 0) return unknown(top);
   if (fs.realpathSync(top.stdout.trim()) !== fs.realpathSync(dir)) return { state: "notClone" };
@@ -955,7 +962,13 @@ function docsRootLines(env) {
   try {
     const { root, guide } = docsRootReport(env);
     const config = env.OHMYAI_KNOWLEDGE_REPO_CONFIG;
-    const repos = loadRepoConfig(config ? path.resolve(config) : undefined).map(r => ({ ...r, ...docsRepoState(r, root) }));
+    const repos = loadRepoConfig(config ? path.resolve(config) : undefined).map(r => ({ ...r }));
+    // git 이 한 번 멈추면 나머지도 멈출 가능성이 커서 더 부르지 않는다(저장소 수만큼 기다리지 않게).
+    let hung = false;
+    for (const r of repos) {
+      Object.assign(r, hung ? { state: "unknown", reason: "앞 저장소에서 git 이 멈춰 확인하지 않음" } : docsRepoState(r, root));
+      hung ||= Boolean(r.timedOut);
+    }
     const of = state => repos.filter(r => r.state === state);
     const found = of("connected").length;
     const state = found === 0 ? "연결 안 됨" : found < repos.length ? "일부만 연결됨" : "모두 연결됨";
