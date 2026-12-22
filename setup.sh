@@ -306,35 +306,47 @@ runtime_status() {
   fi
 }
 
+# 심링크·끝 슬래시 차이를 없앤 실제 폴더 경로. 폴더가 없으면 적힌 경로에서 끝 슬래시만 뗀다.
+real_dir_path() {
+  (CDPATH="" cd -- "$1" 2>/dev/null && pwd -P) || printf '%s\n' "${1%/}"
+}
+
 # Codex 전역 지시문이 Codex가 읽는 자리에 놓였는지만 본다(파일 상태). Codex가 실제로 읽었는지·모델이 따르는지는 판정하지 않는다.
-# 실제 Codex 홈은 CODEX_HOME 이고, 그 안의 AGENTS.override.md(빈 파일 제외)가 AGENTS.md 보다 먼저 쓰인다.
+# Codex가 읽는 홈은 CODEX_HOME(없으면 ~/.codex)이고 CODEX_DIR은 이 설치기만 쓰는 값이다. 둘이 다르면 지시문도 Hook도 닿지 않는다.
+# 같은 홈 안에서는 AGENTS.override.md(빈 파일 제외)가 AGENTS.md 보다 먼저 쓰인다.
 codex_instruction_state() {
-  codex_home="${CODEX_HOME:-$CODEX_DIR}"
-  if grep -q '[^[:space:]]' "$codex_home/AGENTS.override.md" 2>/dev/null; then
+  codex_home="${CODEX_HOME:-$HOME/.codex}"
+  if [ "$(real_dir_path "$codex_home")" != "$(real_dir_path "$CODEX_DIR")" ]; then
+    printf '%s\n' "other-home"
+  elif grep -q '[^[:space:]]' "$codex_home/AGENTS.override.md" 2>/dev/null; then
     printf '%s\n' "override"
   elif same_managed_path "$REPO/AGENTS.md" "$codex_home/AGENTS.md" || cmp -s "$REPO/AGENTS.md" "$codex_home/AGENTS.md"; then
     printf '%s\n' "installed"
-  elif [ "$codex_home" != "$CODEX_DIR" ]; then
-    printf '%s\n' "other-home"
   elif [ -e "$codex_home/AGENTS.md" ]; then
     printf '%s\n' "own-file"
+  elif [ -L "$codex_home/AGENTS.md" ]; then
+    printf '%s\n' "broken-link"
   else
     printf '%s\n' "missing"
   fi
 }
 
-# "configured" 는 CLI·Hook·work-start Skill 만 본 결과다. 지시문이 빠졌으면 성공으로 읽히지 않게 partial 로 표시한다(종료 코드는 그대로).
+# "configured" 는 설치 위치의 CLI·Hook·work-start Skill 만 본 결과다. 지시문이 닿지 않으면 성공으로 읽히지 않게 partial 로 표시한다(종료 코드는 그대로).
 codex_status_label() {
-  if [ "$1" = "configured" ] && [ "$(codex_instruction_state)" != "installed" ]; then
-    printf '%s\n' "partial (CLI, hooks and work-start skill are ready; oh-my-ai instructions are not installed)"
-  else
+  if [ "$1" != "configured" ]; then
     printf '%s\n' "$1"
+    return 0
   fi
+  case "$(codex_instruction_state)" in
+    installed) printf '%s\n' "configured" ;;
+    other-home) printf '%s\n' "partial (hooks and instructions were set up in a folder Codex does not read)" ;;
+    *) printf '%s\n' "partial (CLI, hooks and work-start skill are ready; oh-my-ai instructions are not installed)" ;;
+  esac
 }
 
 report_codex_instructions() {
   state="$(codex_instruction_state)"
-  codex_home="${CODEX_HOME:-$CODEX_DIR}"
+  codex_home="${CODEX_HOME:-$HOME/.codex}"
   # 설치기가 아는 것은 Installed 뿐이다. 나머지는 추측하지 않고 확인 안 함으로 둔다.
   installed="yes"
   [ "$state" = "installed" ] || installed="no ($state)"
@@ -342,7 +354,8 @@ report_codex_instructions() {
   case "$state" in
     override) say "      $codex_home/AGENTS.override.md takes precedence over AGENTS.md; your file was preserved" ;;
     own-file) say "      $codex_home/AGENTS.md is not the oh-my-ai file; it was preserved. To use both, copy the rules you want from $REPO/AGENTS.md yourself (hand-merged rules are not detected)" ;;
-    other-home) say "      CODEX_HOME=$codex_home has no oh-my-ai AGENTS.md; this installer writes to CODEX_DIR=$CODEX_DIR" ;;
+    other-home) say "      Codex reads $codex_home (CODEX_HOME, default ~/.codex) but this installer writes to CODEX_DIR=$CODEX_DIR; point both to the same folder and install again" ;;
+    broken-link) say "      $codex_home/AGENTS.md is a broken symlink (target: $(readlink "$codex_home/AGENTS.md")); it was preserved. Check where it should point and fix it yourself before installing again" ;;
     missing) say "      $codex_home/AGENTS.md is missing; run make install-shared" ;;
   esac
   say "      Loaded: run in your project (no model call): codex debug prompt-input hello"

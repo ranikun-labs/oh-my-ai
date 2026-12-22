@@ -504,7 +504,7 @@ make doctor-strict   # 위와 동일한 점검을 하되, 문제 발견 시 exit
 
 `doctor-strict`는 CLI, Runtime별 필수 Hook, `work-start` Skill, `harness-event`, Hook 활성화 상태와 설치된 Public Engine Entry를 모두 확인한다. Public Entry가 현재 source의 실행 가능한 `scripts/work-start.sh` 또는 Skill 계약으로 이어지지 않으면 Runtime은 `incomplete`이며 strict는 실패한다. Codex trust 미확인만으로는 strict를 실패시키지 않지만 `/hooks`의 수동 검토는 별도로 필요하다. `doctor-strict`가 실패해도 원인이 이 레포가 만들지 않은 기존 dangling link라면, 그 실패는 이 레포의 결함이 아니라 Host Pre-existing 상태다. `make doctor`로 원인을 먼저 구분한다.
 
-`Codex: configured`는 CLI·Hook·`work-start` Skill과 전역 지시문 파일이 제자리에 있다는 뜻이다. 지시문이 빠졌으면(개인 `AGENTS.md`·`AGENTS.override.md`가 있거나 `CODEX_HOME`이 다른 곳) `Codex: partial`로 표시한다. 개인 파일은 바꾸지 않고 종료 코드도 그대로다.
+`Codex: configured`는 CLI·Hook·`work-start` Skill이 준비됐고, 전역 지시문이 Codex가 읽는 홈(`CODEX_HOME`, 없으면 `~/.codex`)에 있다는 뜻이다. 지시문이 빠졌거나(개인 `AGENTS.md`·`AGENTS.override.md`, 끊긴 링크) 설치 위치 `CODEX_DIR`이 그 홈과 다른 폴더이면 `Codex: partial`로 표시한다. `CODEX_DIR`은 이 설치기만 쓰는 값이라 Codex는 읽지 않는다. 개인 파일은 바꾸지 않고 종료 코드도 그대로다.
 
 `Codex instructions:` 줄은 네 상태를 나눠 보여 준다. 설치기가 판정하는 것은 Installed뿐이고, 나머지는 추측하지 않는다.
 
