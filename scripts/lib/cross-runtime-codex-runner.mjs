@@ -486,6 +486,17 @@ function fileStamp(fs, file) {
   try { return stampOf(fs.lstatSync(file, { bigint: true })); } catch { return null; }
 }
 
+// Tracked files that the index marks as "do not look" (assume-unchanged or skip-worktree), with their state on disk.
+// `git diff` never reports a change to one, whatever the settings are. A sparse checkout has many, all missing.
+function unwatchedFiles(git, fs, cwd) {
+  const stateOf = file => {
+    try { return stampOf(fs.lstatSync(path.join(cwd, file), { bigint: true })); }
+    catch (error) { if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return "missing"; throw error; }
+  };
+  return new Map(exactPaths(splitZ(git(cwd, ["ls-files", "-v", "-z"])).filter(entry => /^[a-zS] /.test(entry))
+    .map(entry => entry.slice(2))).map(file => [file, stateOf(file)]));
+}
+
 // What the index recorded about each file when git last wrote or verified it, down to the nanosecond. Git keeps the
 // low 32 bits of each number. A listing in another format yields no entry, so the file then counts as changed.
 function indexStats(git, cwd) {
@@ -620,12 +631,15 @@ async function runCodexWriterCore(input, deps = {}) {
   // fsmonitor command, which git runs whenever it reads the index. `git diff` must
   // not look inside nested repositories, whose config the Writer can edit. That has to be the command line option:
   // .gitmodules wins over a -c setting. A run never starts with one in place (see populatedGitlinks).
+  // The stat settings are forced to git's defaults: with a relaxed one git takes a file whose size and mtime were kept
+  // for unchanged, and only ctime gives the edit away. ignoreStat would hide every file that git stages or refreshes.
   const noHooks = paths.join(stateRoot, "writer-git-guard", "no-hooks");
   const git = (cwd, args) => {
     let at = 0;
     while (args[at] === "-c") at += 2;
     at = args[at] === "diff" ? at + 1 : 0;
     return (deps.git || defaultGit)(cwd, ["-c", `core.hooksPath=${noHooks}`, "-c", "core.fsmonitor=false",
+      "-c", "core.trustctime=true", "-c", "core.checkStat=default", "-c", "core.ignoreStat=false",
       ...args.slice(0, at), ...(at > 0 ? ["--ignore-submodules=dirty"] : []), ...args.slice(at)]);
   };
   const lease = request?.writerLease;
@@ -724,9 +738,15 @@ async function runCodexWriterCore(input, deps = {}) {
     const stamp = convertedAtStart.get(file);
     return !stamp || stamp !== fileStamp(fs, path.join(worktree, file));
   };
+  // Files git does not watch are compared with their state at the start. One marked during the run counts as changed.
+  let unwatchedAtStart = new Map();
+  const unwatchedChanges = () => {
+    const current = unwatchedFiles(git, fs, worktree);
+    return [...current].filter(([file, state]) => unwatchedAtStart.get(file) !== state).map(([file]) => file);
+  };
   // No gitlink had content at the start, so one that has some now was filled during the run and counts as changed.
   const changedPaths = pre => [...worktreePaths(git, worktree, pre).filter(touchedSinceStart),
-    ...populatedGitlinks(git, fs, worktree)];
+    ...unwatchedChanges(), ...populatedGitlinks(git, fs, worktree)];
   // Puts the index back after a refusal that follows our own `git add`. Only called once the index was verified to
   // hold nothing but our own staging. It takes git's index.lock and acts only while that is still what is there.
   const restoreIndex = ({ file, before, stagedEntries }) => {
@@ -764,6 +784,8 @@ async function runCodexWriterCore(input, deps = {}) {
       const pending = exactPaths([...new Set(changedPaths(safe))].sort());
       if (pending.length === 0) return outcome;
       if (pending.some(file => !inScope(file, scope))) return failed();
+      // Git would leave out a change to a file it does not watch, so the commit could not match what was verified.
+      if (unwatchedChanges().length > 0) return failed();
       // Attributes can name a filter whose command comes from Main's config and would run as Main. A Writer-authored
       // .gitattributes is refused, and so is any file that attributes already in place send to such a filter.
       if (pending.some(file => path.posix.basename(file).toLowerCase() === ".gitattributes")) return failed();
@@ -829,7 +851,10 @@ async function runCodexWriterCore(input, deps = {}) {
     };
     const nestedAtEntry = nestedRefusal();
     if (nestedAtEntry) return nestedAtEntry;
-    try { convertedAtStart = cleanStart(git, fs, worktree); } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
+    try {
+      convertedAtStart = cleanStart(git, fs, worktree);
+      unwatchedAtStart = unwatchedFiles(git, fs, worktree);
+    } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
     if (convertedAtStart === null) return blocked("WRITER_WORKTREE_DIRTY");
     let remoteBefore;
     try { remoteBefore = remoteState(git, worktree); } catch { return blocked("WRITER_REMOTE_UNVERIFIED"); }

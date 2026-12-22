@@ -169,11 +169,16 @@
 - **실행 전 dirty 검사 (RPL-238)**: 이 검사도 filter를 실행하지 않는다. filter를 끄면 손대지 않은 git-lfs 파일도 변경으로 나올 수 있다. 그런 파일은 index가 기록한 시각(나노초)·inode·크기와 정확히 같을 때만 깨끗하다고 본다. 그 밖의 변경은 모두 `WRITER_WORKTREE_DIRTY`다.
   - 내용은 같지만 시각이나 inode가 바뀐 filter 대상 파일(`touch`, 디렉터리 복사 등)도 막힌다. 사람이 직접 만든 상태가 맞는지 확인하고 `git status`를 한 번 실행하면 index가 갱신되어 풀린다. 이 명령은 filter를 사람 권한으로 실행하므로, 앞선 Writer 실행이 남긴 변경이 있으면 먼저 내용을 확인한다.
 - **중첩 저장소 (RPL-238)**: 중첩 저장소의 git 설정은 Writer가 고칠 수 있어 그 안의 filter도 Main 권한으로 실행될 수 있다. 그래서 모든 Writer 실행의 `git diff`에 `--ignore-submodules=dirty`를 명령줄로 준다(`.gitmodules`가 `-c` 설정보다 우선하기 때문). 이 옵션 때문에 안쪽의 미커밋 변경을 볼 수 없으므로, 내용이 있는 gitlink가 하나라도 있으면 Codex 실행 전에 `WRITER_NESTED_REPOSITORY`로 막고 `nestedRepositories`에 경로를 최대 50개 적는다. `.git` 없이 파일만 있어도 막는다. 이 확인은 Codex를 띄우기 직전에 한 번 더 한다. 확인하다 오류가 나거나 gitlink 이름이 UTF-8이 아니면 `WRITER_GUARD_UNAVAILABLE`로 막는다. 초기화되지 않은(비어 있는) gitlink만 있으면 정상 진행한다. 실행 중 gitlink가 채워지거나 새 중첩 저장소가 생기면 커밋하지 않는다. 이 거부는 `writerCommit`을 끈 실행에도 적용한다. 초기화된 submodule이 있는 worktree에서는 Writer를 실행할 수 없으므로, submodule을 비운 별도 worktree를 쓴다.
+- **git 설정이나 표시로 가려진 변경 (RPL-622)**: 모든 git 호출에 `core.trustctime=true`, `core.checkStat=default`, `core.ignoreStat=false`를 명령줄로 준다. 사용자가 이 설정을 느슨하게 두었어도 변경을 놓치지 않기 위해서다. 사용자의 설정 파일은 바꾸지 않는다.
+  - index에 assume-unchanged나 skip-worktree 표시가 있는 파일은 git이 변경을 알려 주지 않는다. 그래서 실행 전 상태(시각·inode·크기)를 적어 두고 실행 뒤 비교한다. 달라졌으면 변경으로 보고, 범위 안이어도 커밋하지 않는다(`WRITER_COMMIT_FAILED`). 그대로면 영향이 없으므로 sparse checkout은 계속 쓸 수 있다.
+  - 실행 전부터 그런 파일에 있던 사용자의 변경은 알리지 않는다.
+  - `core.trustctime=false`를 쓰는 환경에서 git-lfs 파일의 ctime만 바뀌면 실행 전 검사에 걸리고, 일반 `git status`로는 풀리지 않는다. `git -c core.trustctime=true -c core.checkStat=default status`를 한 번 실행한다.
+  - `core.fileMode=false`인 저장소에서 실행 권한만 바꾼 변경은 여전히 보이지 않는다.
 - **UTF-8이 아닌 이름 (RPL-238)**: git 출력을 UTF-8로 읽으므로 그런 이름은 정확히 알 수 없다. 안전 판단에 쓰는 경로가 이런 이름이면 없는 파일로 보지 않고 거부한다. 추적 파일에 이런 이름이 있으면 `git add` 뒤 거부할 때 index를 되돌리지 않는다.
 - **잔여 위험 (추적 디렉터리 안의 `.git`)**: Codex가 추적 중인 디렉터리 안에 `.git`을 만들어도 드러나지 않고 성공으로 끝날 수 있다. 이 실행은 그 안에서 명령을 실행하지 않지만, 나중에 사람이 그 디렉터리에서 git을 쓰면 심어진 설정이 실행될 수 있다.
 - **잔여 위험 (clean filter)**: 드라이버 목록을 읽은 직후 새 드라이버가 git 설정에 추가되면 그 명령은 막지 못한다. 파일 시스템의 시각 단위 안에서 checkout 직후 같은 크기로 바뀐 filter 대상 파일은 실행 전 검사가 구별하지 못할 수 있다. 끄는 것은 filter뿐이다. git 설정이 저장소 안 파일을 include하면 Writer가 그 파일에 적은 다른 명령 설정은 막지 못한다. 실측으로 `remote.origin.uploadpack`이 Codex 종료 뒤 원격 확인(`git ls-remote`)에서 Main 권한으로 1회 실행됐다.
 
-단위 검증: `scripts/test-cross-runtime-codex-writer.mjs` 섹션 J (T1–T6), 섹션 K (K1–K16).
+단위 검증: `scripts/test-cross-runtime-codex-writer.mjs` 섹션 J (T1–T6), 섹션 K (K1–K17).
 - K1 숨은 staged 변경(worktree에서 되돌린 out-of-scope 파일)이 커밋되지 않는다.
 - K2 staged 내용이 worktree와 다른 in-scope 파일은 `WRITER_COMMIT_FAILED`로 거부된다.
 - K3 `git add`·`commit`이 `post-index-change` 훅과 fsmonitor를 실행하지 않는다.
@@ -187,6 +192,7 @@
 - K13 이름이 UTF-8이 아닌 gitlink와 filter 드라이버는 Codex 실행 전에 거부된다.
 - K15 앞선 실행이 남긴 속성·드라이버 스크립트·include 설정·중첩 저장소 설정으로 filter가 실행되지 않는다(`writerCommit` 켬·끔, 첫 실행과 다음 실행).
 - K16 깨끗한 git-lfs worktree는 막히지 않고, 사용자의 미커밋 변경과 범위 밖 변경은 계속 막힌다.
+- K17 느슨한 git 설정(저장소·전역·환경변수)이나 index 표시가 있어도 범위 밖 변경은 `WRITER_SCOPE_VIOLATION`이다.
 
 ## 재사용 계약
 
