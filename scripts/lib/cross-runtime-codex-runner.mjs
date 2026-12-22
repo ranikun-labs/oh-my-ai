@@ -458,24 +458,14 @@ function untrustedAttributes(git, fs, cwd, files, revision) {
 const gitlinksIn = entries => splitZ(entries).filter(entry => entry.startsWith("160000 "))
   .map(entry => entry.slice(entry.indexOf("\t") + 1));
 
-// Digest of the stamps of every file below a nested repository, its own .git left out. Git never runs there: the
-// Writer can edit that repository's config, and git would run the commands it names as Main.
-function treeStamp(fs, dir) {
-  const digest = createHash("sha256");
-  const walk = current => {
-    let names;
-    try { names = fs.readdirSync(current).sort(); }
-    catch (error) { if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return; throw error; }
-    for (const name of names) {
-      const full = path.join(current, name);
-      if (current === dir && name === ".git") continue;
-      const isDir = fs.lstatSync(full).isDirectory();
-      digest.update(JSON.stringify([full, isDir ? "dir" : fileStamp(fs, full)]));
-      if (isDir) walk(full);
-    }
-  };
-  walk(dir);
-  return digest.digest("hex");
+// Nested repositories (gitlinks) with anything in their directory. Git never runs inside: their config can name
+// commands. Files without a .git count too, because git does not report them either. One that is not initialized is an
+// empty or missing directory. Any other error is thrown, so the caller refuses.
+function populatedGitlinks(git, fs, cwd) {
+  return [...new Set(gitlinksIn(git(cwd, ["ls-files", "-s", "-z"])))].filter(dir => {
+    try { return fs.readdirSync(path.join(cwd, dir)).length > 0; }
+    catch (error) { if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return false; throw error; }
+  });
 }
 
 // Identity of a file on disk. ctime is included because a process cannot set it back after a write.
@@ -577,7 +567,7 @@ async function runCodexWriterCore(input, deps = {}) {
   // stops post-index-change and post-commit (--no-verify does not skip post-commit); core.fsmonitor=false stops the
   // fsmonitor command, which git runs whenever it reads the index. In a run that will be committed, `git diff` must
   // not look inside nested repositories, whose config the Writer can edit. That has to be the command line option:
-  // .gitmodules wins over a -c setting. Changes in there are found by treeStamp instead.
+  // .gitmodules wins over a -c setting. A run never starts with one in place (see populatedGitlinks).
   const noHooks = paths.join(stateRoot, "writer-git-guard", "no-hooks");
   const git = (cwd, args) => {
     let at = 0;
@@ -682,10 +672,9 @@ async function runCodexWriterCore(input, deps = {}) {
     const stamp = convertedAtStart.get(file);
     return !stamp || stamp !== fileStamp(fs, path.join(worktree, file));
   };
-  // Nested repositories known at the start, with the state of their files.
-  const nestedAtStart = new Map();
+  // No gitlink had content at the start, so one that has some now was filled during the run and counts as changed.
   const changedPaths = pre => [...worktreePaths(git, worktree, pre).filter(touchedSinceStart),
-    ...[...nestedAtStart].filter(([dir, stamp]) => stamp !== treeStamp(fs, path.join(worktree, dir))).map(([dir]) => dir)];
+    ...populatedGitlinks(git, fs, worktree)];
   // Puts the index back after a refusal that follows our own `git add`. Only called once the index was verified to
   // hold nothing but our own staging. It takes git's index.lock and acts only while that is still what is there.
   const restoreIndex = ({ file, before, stagedEntries }) => {
@@ -777,6 +766,13 @@ async function runCodexWriterCore(input, deps = {}) {
     try { preHead = head(); } catch { return blocked("WRITER_WORKTREE_INVALID"); }
     if (preHead !== ownerApproval.revision) return blocked("REVISION_MISMATCH");
     try { fs.mkdirSync(noHooks, { recursive: true }); } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
+    // `git diff` does not look inside nested repositories here, so uncommitted work in one could not be seen and Codex
+    // could overwrite it. The run is refused before anything starts; deeper nesting sits inside one of these.
+    if (request.writerCommit === true) {
+      let nested;
+      try { nested = populatedGitlinks(git, fs, worktree); } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
+      if (nested.length > 0) return { ...blocked("WRITER_NESTED_REPOSITORY"), nestedRepositories: nested.slice(0, 50) };
+    }
     if (dirtyPaths(git, worktree).length > 0) return blocked("WRITER_WORKTREE_DIRTY");
     if (request.writerCommit === true) {
       try {
@@ -784,10 +780,9 @@ async function runCodexWriterCore(input, deps = {}) {
         for (const file of worktreePaths(git, worktree, safe)) {
           convertedAtStart.set(file, fileStamp(fs, path.join(worktree, file)));
         }
-        for (const dir of gitlinksIn(git(worktree, ["ls-files", "-s", "-z"]))) {
-          nestedAtStart.set(dir, treeStamp(fs, path.join(worktree, dir)));
-        }
       } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
+      // A user edit made between the check and the record above would be taken for a converted file and overlooked.
+      if (dirtyPaths(git, worktree).length > 0) return blocked("WRITER_WORKTREE_DIRTY");
     }
     let remoteBefore;
     try { remoteBefore = remoteState(git, worktree); } catch { return blocked("WRITER_REMOTE_UNVERIFIED"); }
