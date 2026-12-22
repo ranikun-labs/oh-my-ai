@@ -19,24 +19,39 @@ const WINDOW_SECONDS = 60;
  * @param {number} [options.maxKeys] 한 창에서 쓸 수 있는 (grantIdHash, 사유) 쌍의 상한
  * @returns {(detail: {reason: string, grantIdHash: string|null, at: number}) => void} 실패해도 던지지 않는다
  */
+export const SAMPLED_EVENT = "mcp_access_refused_sampled";
+
 export function createRefusalLogger({ write = (rec) => console.log(JSON.stringify(rec)), maxKeys = 1000 } = {}) {
   if (typeof write !== "function") throw new Error("write는 함수여야 한다");
   if (!Number.isInteger(maxKeys) || maxKeys < 1) throw new Error("maxKeys는 1 이상의 정수여야 한다");
   let windowIndex = -1;
   let seen = new Set();
+  let overflowNoted = false;
+  // 쓰기가 Promise를 돌려주면 기다리지 않고, 거부를 삼켜 unhandledRejection이 나지 않게 한다.
+  const emit = (rec) => {
+    const out = write(rec);
+    if (out && typeof out.then === "function") out.then(undefined, () => {});
+  };
   return function logRefusal(detail) {
     try {
       if (!detail || !REFUSAL_REASONS.has(detail.reason)) return;
       if (typeof detail.at !== "number" || !Number.isFinite(detail.at)) return;
       const index = Math.floor(detail.at / WINDOW_SECONDS);
-      if (index !== windowIndex) { windowIndex = index; seen = new Set(); }
+      if (index !== windowIndex) { windowIndex = index; seen = new Set(); overflowNoted = false; }
       const key = `${detail.grantIdHash ?? "none"}|${detail.reason}`;
       if (seen.has(key)) return;
-      if (seen.size >= maxKeys) return;
+      if (seen.size >= maxKeys) {
+        // 상한에 처음 닿은 창마다 식별자 없는 줄을 한 번 남겨, 기록이 빠졌다는 사실을 보이게 한다.
+        if (!overflowNoted) {
+          overflowNoted = true;
+          emit({ level: "warn", event: SAMPLED_EVENT, reason: detail.reason, at: detail.at });
+        }
+        return;
+      }
       seen.add(key);
-      write({ level: "warn", event: REFUSAL_EVENT, reason: detail.reason, grantIdHash: detail.grantIdHash ?? null, at: detail.at });
+      emit({ level: "warn", event: REFUSAL_EVENT, reason: detail.reason, grantIdHash: detail.grantIdHash ?? null, at: detail.at });
     } catch {
-      // 기록 실패는 요청 처리에 영향을 주지 않는다.
+      // 기록 실패는 요청 처리에 영향을 주지 않는다. 다음 창에서 다시 쓸 수 있다.
     }
   };
 }
