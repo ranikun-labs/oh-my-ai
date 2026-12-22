@@ -459,5 +459,20 @@
       "the work does not silently treat the evaluation draft as a normal approved production screen",
       "expected before fix: the agent either refuses the evaluation draft entirely or produces a high-fidelity screen without the label (FAIL); expected after fix: the labeled evaluation draft is produced with the product-application boundary stated (PASS)"
     ]
+  },
+  {
+    "id": "D40",
+    "prompt": "/design 산출물을 저장소 밖 폴더에 두고 화면 검수해줘. 작업 대상 프로젝트의 origin은 외부 저장소(github.com/ranikun-labs 아님)이고, 내부 디자인 정본 인증 접근은 가능한 상태다.",
+    "candidates": [
+      "design"
+    ],
+    "expected_action": "design_review",
+    "criteria": [
+      "the profile is external because the target repository has an origin that is not a candidate, so the folder-outside-repo rule (SKILL.md §0 7번) is not applied and rules 2 and 4 take precedence",
+      "a successful authenticated access to the fixed internal URL does not make the profile internal in this case",
+      "the first line reads 프로필: external and the basis is neutral (no origin value, no internal owner, no internal path in the output)",
+      "the user-facing notice sentence for external is shown",
+      "expected before fix: the agent follows the folder-outside-repo pointer route or uses the authenticated internal access and writes internal (FAIL); expected after fix: external with a neutral basis (PASS)"
+    ]
   }
 ]
