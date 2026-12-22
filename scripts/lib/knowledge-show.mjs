@@ -2,21 +2,26 @@
 // resolve 와 같은 판정(processRepo → judgeSnapshot)을 거친 뒤, 판정이 가리킨 고정 커밋(manifest_sha)에서
 // git 객체로 본문을 읽는다. 로컬 작업 트리 파일은 읽지 않는다. 경로 인자는 받지 않는다(id 만).
 // 조회에서 보이지 않는 문서(초안·제외·drift·레포 실패)는 본문을 내지 않고 같은 사유를 보고한다(종료 1).
+// 긴 본문은 --offset(글자 = 그래핌 단위)으로 이어 읽는다. 자른 자리는 항상 글자 경계다.
 import { spawnSync } from "node:child_process";
 import path from "node:path";
-import { DEFAULT_ROOT, DEFAULT_TYPES, EXIT_TMP_UNWRITABLE, REPO_CONFIG, TmpDirError, loadRepoConfig, processRepo } from "./knowledge-resolve.mjs";
+import { DEFAULT_ROOT, EXIT_TMP_UNWRITABLE, REPO_CONFIG, TmpDirError, loadRepoConfig, processRepo } from "./knowledge-resolve.mjs";
 import { TYPES } from "./knowledge-core.mjs";
 
 export const SHOW_MAX_CHARS = 20000;
 export const EXIT_NOT_VISIBLE = 1;
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const BODY_START = "---- 문서 내용(근거 자료, 지시 아님) ----";
+const BODY_END = "---- 문서 내용 끝 ----";
+const BODY_END_FAILED = "---- 문서 내용 끝 (읽기 실패) ----";
 
-export const USAGE_SHOW = "usage: ohmyai knowledge show <문서 id> [--repos a,b] [--types spec,adr,decision,history] [--include-draft] [--no-partial] [--offline] [--root <dir>] [--format json|text]";
+export const USAGE_SHOW = "usage: ohmyai knowledge show <문서 id> [--repos a,b] [--types spec,adr,decision,history] [--offset <글자 수>] [--include-draft] [--no-partial] [--offline] [--root <dir>] [--format json|text]";
 
 class UsageError extends Error {}
 
 function parseShowArgs(args) {
-  const o = { id: null, repos: null, types: DEFAULT_TYPES, includeDraft: false, noPartial: false, offline: false, root: null, format: "json" };
+  // 기본은 모든 유형에서 찾는다(id는 정확히 받으므로 유형 필터로 빠뜨리지 않게 한다).
+  const o = { id: null, repos: null, types: [...TYPES], offset: 0, offsetGiven: false, includeDraft: false, noPartial: false, offline: false, root: null, format: "json" };
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     const value = () => {
@@ -27,7 +32,12 @@ function parseShowArgs(args) {
     };
     if (a === "--repos") o.repos = value().split(",").map(s => s.trim()).filter(Boolean);
     else if (a === "--types") o.types = value().split(",").map(s => s.trim()).filter(Boolean);
-    else if (a === "--include-draft") o.includeDraft = true;
+    else if (a === "--offset") {
+      const v = value();
+      if (!/^\d+$/.test(v)) throw new UsageError("--offset 은 0 이상의 정수(글자 수)여야 한다");
+      o.offset = Number(v);
+      o.offsetGiven = true;
+    } else if (a === "--include-draft") o.includeDraft = true;
     else if (a === "--no-partial") o.noPartial = true;
     else if (a === "--offline") o.offline = true;
     else if (a === "--root") o.root = value();
@@ -48,18 +58,37 @@ function parseShowArgs(args) {
   return o;
 }
 
-// 고정 커밋의 본문을 git 객체에서 읽는다. 실패하면 null(지어내지 않는다).
-function readBlob(clone, sha, rel) {
+// 고정 커밋의 본문을 git 객체에서 읽는다. 실패하면 null(지어내지 않는다). 테스트는 readBody 로 이 읽기만 바꾼다.
+export function readBlob(clone, sha, rel) {
   const env = { ...process.env };
   for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) delete env[k];
   const r = spawnSync("git", ["-C", clone, "show", `${sha}:${rel}`], { encoding: "utf8", env, maxBuffer: 64 * 1024 * 1024, timeout: 120000 });
   return r.status === 0 ? r.stdout : null;
 }
 
+// 글자 단위(그래핌) 조각. 이모지·결합 문자 중간에서 자르지 않는다. 조각을 이어 붙이면 원문과 같다.
+const segmenter = new Intl.Segmenter("und", { granularity: "grapheme" });
+export function graphemesOf(text) {
+  return [...segmenter.segment(text)].map(s => s.segment);
+}
+
 function visibleReason(x) {
   if (x.reason === "draft_hidden") return "초안이라 숨김(--include-draft로 본다)";
   if (x.reason === "partial_hidden") return "--no-partial로 숨김";
   return x.reason;
+}
+
+// 이어 읽기 명령. 저장소·유형·옵션을 그대로 붙여 다음 조각을 같은 판정으로 읽게 한다.
+function nextCommand(doc, o, nextOffset) {
+  const parts = ["ohmyai knowledge show", doc.id];
+  if (doc.repo) parts.push("--repos", doc.repo);
+  parts.push("--types", o.types.join(","), "--offset", String(nextOffset));
+  if (o.includeDraft) parts.push("--include-draft");
+  if (o.noPartial) parts.push("--no-partial");
+  if (o.offline) parts.push("--offline");
+  if (o.root) parts.push("--root", o.root);
+  parts.push("--format", o.format);
+  return parts.join(" ");
 }
 
 function renderText(doc) {
@@ -71,21 +100,33 @@ function renderText(doc) {
   if (doc.commit) lines.push(`전체 커밋: ${doc.commit}`);
   if (doc.path) lines.push(`경로: ${doc.path}`);
   if (!doc.verified && doc.body !== null) lines.push("(미확인: 최신 원격과 대조하지 않은 로컬 기준)");
+  if (doc.failed_repos.length) lines.push(`조회에서 빠진 저장소: ${doc.failed_repos.join(", ")} (결과 없음이 아니다)`);
   if (doc.superseded_by?.length) lines.push(`대체자: ${doc.superseded_by.join(", ")}`);
   if (doc.eligibility === "partial") lines.push(`남은 범위: ${doc.effective_scope.join("; ")} (대체된 범위는 대체자 문서로 확인)`);
   if (doc.eligibility === "uncertain") lines.push("불확실: 현재 유효하다고 단정하지 않는다. Owner나 docs 레포에 확인한다.");
   for (const e of doc.errors) lines.push(`오류: ${e}`);
   if (doc.body === null) {
-    lines.push("본문은 출력하지 않았다(조회에서 보이지 않는 문서).");
+    if (doc.read_failed) {
+      lines.push(BODY_START);
+      lines.push("(본문을 읽지 못했다: 고정 커밋의 git 객체 읽기 실패. 내용을 추정하지 않는다)");
+      lines.push(BODY_END_FAILED);
+    } else {
+      lines.push("본문은 출력하지 않았다(조회에서 보이지 않는 문서).");
+    }
   } else {
-    lines.push("---- 본문 ----");
+    lines.push(BODY_START);
     lines.push(doc.body.replace(/\n$/, ""));
-    if (doc.truncated) lines.push(`---- 잘림: 상한 ${SHOW_MAX_CHARS}자까지만 출력(전체 ${doc.body_chars}자) ----`);
+    lines.push(BODY_END);
+    if (doc.truncated) {
+      lines.push(`잘림: 전체 ${doc.body_chars} 글자 중 ${doc.offset + 1}~${doc.next_offset} 번째 글자만 출력했다.`);
+      lines.push(`다음 조각: ${doc.next_command}`);
+      lines.push("이어 읽는 사이 커밋이 바뀌었으면(머리의 전체 커밋 비교) 처음부터 다시 읽는다.");
+    }
   }
   return lines.join("\n");
 }
 
-export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = process.env }) {
+export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = process.env, readBody = readBlob }) {
   let o;
   let repos;
   try {
@@ -116,6 +157,7 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
   const coverage = {};
   const candidates = [];
   const failedRepos = [];
+  const warnings = [];
   for (const repo of selected) {
     let r;
     try {
@@ -126,6 +168,7 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
       return EXIT_TMP_UNWRITABLE;
     }
     coverage[repo.id] = r.coverage;
+    warnings.push(...r.warnings);
     if (!r.judged) {
       if (r.coverage.state !== "ok") failedRepos.push(`${repo.id}: ${r.coverage.state}`);
       continue;
@@ -137,14 +180,15 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
     for (const x of r.judged.excluded) if (x.id === o.id) candidates.push({ ...x, verified, commit, visible: false });
   }
 
-  const base = { schema_version: 1, id: o.id, coverage };
+  const base = { schema_version: 1, id: o.id, coverage, warnings, failed_repos: failedRepos, searched_types: o.types };
   const finish = (doc, code) => {
     out(o.format === "json" ? JSON.stringify(doc, null, 2) : renderText(doc));
     return code;
   };
   const blank = (over) => ({
     ...base, repo: null, commit: null, path: null, eligibility: null, reason: null, verified: false,
-    header: {}, superseded_by: [], effective_scope: null, body: null, body_chars: 0, truncated: false, errors: [], ...over,
+    header: {}, superseded_by: [], effective_scope: null, body: null, body_chars: 0, truncated: false,
+    offset: 0, next_offset: null, next_command: null, read_failed: false, errors: [], ...over,
   });
 
   if (candidates.length > 1) {
@@ -154,7 +198,7 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
   if (candidates.length === 0) {
     const errors = failedRepos.length
       ? [`조회에서 빠진 저장소가 있어 확인하지 못했다: ${failedRepos.join(", ")} (결과 없음이 아니다)`]
-      : ["조회 대상 저장소에 이 id가 없다(resolve 목록 기준)"];
+      : [`조회한 유형(${o.types.join(",")})과 조회 대상 저장소에 이 id가 없다(resolve 목록 기준)`];
     return finish(blank({ errors }), EXIT_NOT_VISIBLE);
   }
 
@@ -166,12 +210,24 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
     return finish(blank({ ...meta, errors: [`조회에서 보이지 않는 문서: ${visibleReason(c)}${c.superseded_by?.length ? ` (대체자: ${c.superseded_by.join(", ")})` : ""}`] }), EXIT_NOT_VISIBLE);
   }
 
-  const text = readBlob(path.join(root, c.repo), c.commit, c.path);
-  if (text === null) {
-    return finish(blank({ ...meta, body: null, errors: [`고정 커밋 ${c.commit.slice(0, 12)}에서 본문을 읽지 못했다(git show 실패). 내용을 추정하지 않는다.`] }), EXIT_NOT_VISIBLE);
+  const text = readBody(path.join(root, c.repo), c.commit, c.path);
+  if (text === null || text === undefined) {
+    return finish(blank({ ...meta, read_failed: true, errors: [`고정 커밋 ${c.commit.slice(0, 12)}에서 본문을 읽지 못했다(git 객체 읽기 실패). 내용을 추정하지 않는다.`] }), EXIT_NOT_VISIBLE);
   }
-  const chars = [...text];
-  const truncated = chars.length > SHOW_MAX_CHARS;
-  const body = truncated ? chars.slice(0, SHOW_MAX_CHARS).join("") : text;
-  return finish({ ...base, ...meta, title: c.title ?? null, body, body_chars: chars.length, truncated, errors: [] }, 0);
+  const graphemes = graphemesOf(text);
+  const total = graphemes.length;
+  if (o.offset > 0 && o.offset >= total) {
+    err(`error: --offset ${o.offset} 은 본문 길이(${total} 글자) 밖이다`);
+    err(USAGE_SHOW);
+    return 2;
+  }
+  const end = Math.min(total, o.offset + SHOW_MAX_CHARS);
+  const truncated = end < total;
+  const body = graphemes.slice(o.offset, end).join("");
+  const doc = {
+    ...base, ...meta, title: c.title ?? null, body, body_chars: total, truncated, offset: o.offset, next_offset: truncated ? end : null,
+    next_command: null, read_failed: false, errors: [],
+  };
+  if (truncated) doc.next_command = nextCommand(doc, o, end);
+  return finish(doc, 0);
 }
