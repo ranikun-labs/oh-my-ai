@@ -587,21 +587,42 @@ function parseArgs(argv) {
   return a;
 }
 
-function promptLine(question) {
-  return new Promise((resolve) => {
-    // TTY면 입력을 화면에 되울리지 않는다(출력 스트림을 버리는 쪽으로 보낸다). TTY가 아니면(파이프) 되울림이 없다.
-    const sink = new Writable({ write(_c, _e, cb) { cb(); } });
-    const rl = createInterface({ input: process.stdin, output: sink, terminal: Boolean(process.stdin.isTTY) });
-    process.stderr.write(question);
-    rl.once("line", (l) => { rl.close(); resolve(l.trim()); });
-    rl.once("close", () => resolve(undefined));
+/**
+ * 입력 한 줄씩 질문에 답하는 리더. 줄은 한 번만 읽고 큐에 쌓아 두므로, 여러 줄이 한꺼번에 들어와도 뒤 줄이 버려지지 않는다.
+ * 입력이 끝나면(EOF) 남은 질문은 undefined로 답한다(NOT_RUN으로 집계된다).
+ * TTY면 입력을 화면에 되울리지 않는다. 질문 문구는 errStream에 쓴다.
+ */
+export function createPrompter(input, errStream = process.stderr) {
+  const pending = [];
+  const waiters = [];
+  let ended = false;
+  // 출력은 버린다(TTY 되울림 방지). 되울림은 질문 문구만 errStream에 쓴다.
+  const sink = new Writable({ write(_c, _e, cb) { cb(); } });
+  const rl = createInterface({ input, output: sink, terminal: Boolean(input.isTTY) });
+  rl.on("line", (l) => {
+    const v = l.trim();
+    const w = waiters.shift();
+    if (w) w(v); else pending.push(v);
   });
+  rl.on("close", () => {
+    ended = true;
+    while (waiters.length) waiters.shift()(undefined);
+  });
+  return {
+    ask(question) {
+      errStream.write(question);
+      if (pending.length) return Promise.resolve(pending.shift());
+      if (ended) return Promise.resolve(undefined);
+      return new Promise((resolve) => waiters.push(resolve));
+    },
+    close() { rl.close(); },
+  };
 }
 
 const PROMPTS = {
   code: "\n[S3] 이메일로 받은 인증 코드를 입력하세요(화면에 표시되지 않습니다): ",
   granted: "\n[S3d] 먼저 Claude에서 연결을 시도해 승인 대기에서 멈추는지 확인하세요(S3c).\n그다음 운영자 부여를 마쳤으면 granted 를 입력하세요(화면에 표시되지 않습니다): ",
-  sesReal: "\n[S3] 이 코드를 실제 수신함의 메일로 받았습니까? yes 또는 엔터(아니오, 기본): ",
+  sesReal: "\n[S3] 이 코드를 실제 수신함의 메일로 받았습니까? yes 또는 엔터(아니오, 기본)(화면에 표시되지 않습니다): ",
 };
 
 /** 출력 직전 문자열 값마다 마스킹을 거쳐 JSON 한 덩어리로 낸다(키는 고정 이름이라 그대로 둔다). */
@@ -647,7 +668,10 @@ export async function main(argv, env = process.env, io = { out: (s) => process.s
   if (!loginId || !email || !password) { io.err("테스트 계정 loginId·email·password가 필요하다(입력 파일 또는 OBE_LOGIN_ID·OBE_EMAIL·OBE_PASSWORD). 실제 개인 이메일을 쓰지 않는다."); return 1; }
 
   // 인증 코드는 가입 뒤에 오고, 운영자 부여는 S3b 뒤에 해야 한다. 둘 다 실행 중에 묻는다.
-  const getHumanInput = async (kind) => (kind === "code" && typeof inputs.code === "string" && inputs.code ? inputs.code : promptLine(PROMPTS[kind]));
+  // 표준 입력은 실제로 질문이 필요할 때만 연다(입력 파일에 code가 있으면 읽지 않는다).
+  let prompter = null;
+  const ask = (kind) => { prompter ??= createPrompter(process.stdin); return prompter.ask(PROMPTS[kind]); };
+  const getHumanInput = async (kind) => (kind === "code" && typeof inputs.code === "string" && inputs.code ? inputs.code : ask(kind));
   let result;
   try {
     result = await runE2E(cfgResult, {
@@ -655,6 +679,7 @@ export async function main(argv, env = process.env, io = { out: (s) => process.s
       manual: inputs.manual ?? {}, prerequisites: inputs.prerequisites ?? {}, ...extraDeps,
     });
   } catch { io.err("설정 오류 또는 실행 중 오류로 중단했다(상세 값은 출력하지 않는다)"); return 1; }
+  finally { prompter?.close(); }
   io.out(render(result, masker));
   return result.verdict === "PASS" ? 0 : 1;
 }
