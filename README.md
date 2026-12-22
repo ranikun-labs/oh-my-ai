@@ -72,6 +72,7 @@ oh-my-ai doctor
 
 단계별 확인 사항:
 
+- **지식 문서 연결(선택)**: 설치는 문서 저장소를 받지 않는다. `oh-my-ai doctor`의 `지식 문서 연결` 절에 없는 저장소와 받는 명령이 나온다. 직접 받거나, 이미 받아 둔 상위 폴더를 `OHMYAI_DOCS_ROOT`로 지정한다.
 - **PATH와 설치 위치**: `install`은 `oh-my-ai`를 `LOCAL_BIN`(기본 `$HOME/.local/bin`)에 링크한다. 셸에서 `oh-my-ai` 명령을 치려면 그 경로가 PATH에 있어야 한다. 없으면 `oh-my-ai doctor`가 `로컬 bin 미포함`을 표시한다. 단 이 표시는 명령 실행만의 문제다.
 - **훅은 PATH·`LOCAL_BIN`을 보지 않는다**: Claude·Codex 훅 래퍼는 `$HOME/.local/bin/oh-my-ai`를 고정 경로로 부른다. 그 파일이 없거나 실행 불가면 훅은 아무것도 하지 않고 통과시킨다(무음 no-op). 그래서 `LOCAL_BIN`을 다른 경로로 바꾸면 명령은 동작해도 안전 훅은 보호하지 않는다. `oh-my-ai doctor`는 이 경우 `LOCAL_BIN ... 와 다릅니다` 경고와 함께 `미보장`으로 표시한다. 안전 훅을 쓰려면 `LOCAL_BIN`을 해제하거나 `$HOME/.local/bin`에 설치한다. 이 상태는 "정상 보호"가 아니다.
 - **Codex `/hooks` 수동 신뢰**: 설치 후 Codex에서 `/hooks`를 열어 훅을 직접 검토·승인해야 한다. 자동 승인되지 않으며 `oh-my-ai doctor`에서도 Codex trust는 `unverified`로 표시된다.

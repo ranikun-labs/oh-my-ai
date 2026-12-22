@@ -353,6 +353,24 @@ test("클론 없음 안내: text 는 stdout 에 받기 명령·위치·변경 �
   assert.equal(fs.existsSync(path.join(root, "docs-missing")), false, "CLI 가 스스로 받으면 안 된다");
 });
 
+test("저장소 설명: 등록된 저장소는 모두 한 줄 설명이 있고, 안내에서 받는 명령 바로 위에 나온다", () => {
+  const real = JSON.parse(fs.readFileSync(path.join(repoRoot, "config", "knowledge-repos.json"), "utf8")).repos;
+  assert.deepEqual(real.filter(r => typeof r.about !== "string" || !r.about.trim() || /[\r\n]/.test(r.about)).map(r => r.id), []);
+  const root = path.join(base, "root-guide-about");
+  fs.mkdirSync(root);
+  const file = path.join(root, "repos.json");
+  const run = about => {
+    fs.writeFileSync(file, JSON.stringify({ repos: [{ id: "docs-missing", about, remote: "https://example.com/o/docs-missing", branch: "main" }] }));
+    return spawnSync(process.execPath, [CLI, "knowledge", "resolve", "--offline", "--format", "text", "--root", root], { encoding: "utf8", env: { ...process.env, OHMYAI_KNOWLEDGE_REPO_CONFIG: file } });
+  };
+  const lines = run("메시징 ADR").stdout.split("\n");
+  const at = lines.findIndex(l => l.trim() === "# docs-missing — 메시징 ADR");
+  assert.ok(at >= 0, lines.join("\n"));
+  assert.match(lines[at + 1], /^ +git clone -- 'https:\/\/example\.com\/o\/docs-missing'/);
+  // 줄바꿈이 들어가면 주석을 벗어나 명령처럼 보일 수 있어 거부한다.
+  assert.equal(run("설명\n다음 줄").status, 1);
+});
+
 test("클론 없음 안내: json 은 stdout 계약을 그대로 두고 stderr 로만 안내한다", () => {
   const root = path.join(base, "root-guide-json");
   fs.mkdirSync(root);

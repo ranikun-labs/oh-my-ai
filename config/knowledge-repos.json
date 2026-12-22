@@ -1,8 +1,8 @@
 {
   "repos": [
-    {"id": "harness-foundation-docs", "remote": "https://github.com/ranikun-labs/harness-foundation-docs", "branch": "main"},
-    {"id": "carelog-architecture", "remote": "https://github.com/ranikun-labs/carelog-architecture", "branch": "main"},
-    {"id": "finance-harness-architecture", "remote": "https://github.com/ranikun-labs/finance-harness-architecture", "branch": "main"},
-    {"id": "shared-ai-architecture", "remote": "https://github.com/ranikun-labs/shared-ai-architecture", "branch": "main"}
+    {"id": "harness-foundation-docs", "about": "플랫폼 공통: 인증·결제 경계, 배포, PostgreSQL 데이터 소유권, 메시징, 감사 ADR과 결정 기록, 검수 교훈", "remote": "https://github.com/ranikun-labs/harness-foundation-docs", "branch": "main"},
+    {"id": "carelog-architecture", "about": "Carelog 제품: 시스템 구조, 고객 소유권·고객 이벤트·인증 연동 ADR과 계약", "remote": "https://github.com/ranikun-labs/carelog-architecture", "branch": "main"},
+    {"id": "finance-harness-architecture", "about": "Finance 제품: 시스템 구조, ADR, 연동 계약, 데이터 소유·수명 규칙", "remote": "https://github.com/ranikun-labs/finance-harness-architecture", "branch": "main"},
+    {"id": "shared-ai-architecture", "about": "Shared AI: 책임 경계, 런타임 배치·언어, 검색, 모델 제공자 ADR과 docs 저장소 운영 규칙", "remote": "https://github.com/ranikun-labs/shared-ai-architecture", "branch": "main"}
   ]
 }

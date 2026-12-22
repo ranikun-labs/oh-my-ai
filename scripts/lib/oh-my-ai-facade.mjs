@@ -19,6 +19,7 @@ import {
   writeConfigFile,
 } from "./oh-my-ai-config.mjs";
 import { runKnowledge } from "./knowledge.mjs";
+import { docsRootReport } from "./knowledge-resolve.mjs";
 import { DEFAULT_POLICY_PATH, loadActiveBranchPolicy } from "./merge-boundary.mjs";
 
 export const FACADE_COMMANDS = Object.freeze([
@@ -922,6 +923,23 @@ function safeHookLines(g) {
   return lines;
 }
 
+// RPL-608: 설치가 정상이어도 docs 클론이 없으면 knowledge 조회는 0건이다.
+// 알리기만 한다. 받지 않고, 문서 연결은 선택이라 종료 코드에도 넣지 않는다.
+function docsRootLines(env) {
+  try {
+    const r = docsRootReport(env);
+    const state = r.found === 0 ? "연결 안 됨" : r.found < r.total ? "일부만 연결됨" : "모두 연결됨";
+    return [
+      `  문서 저장소    ${state} (${r.found}/${r.total}, 폴더만 확인. 최신 여부는 knowledge resolve 로 확인)`,
+      `  찾는 위치      ${r.root}`,
+      ...(r.notClone.length ? [`  WARN           폴더는 있으나 git 클론이 아님: ${r.notClone.join(", ")}`] : []),
+      ...(r.guide ? r.guide.split("\n").map(l => `  ${l}`) : []),
+    ];
+  } catch (e) {
+    return [`  WARN           확인하지 못했다: ${e.message}`];
+  }
+}
+
 function cmdDoctor(repoRoot, env, args, { out, err }) {
   const strict = args.includes("--strict");
   if (args.some(a => a !== "--strict")) {
@@ -962,6 +980,9 @@ function cmdDoctor(repoRoot, env, args, { out, err }) {
   out("");
   out("=== 안전 훅 보장 (등록 ≠ 보장) ===");
   for (const line of safeHookLines(guarantee)) out(line);
+  out("");
+  out("=== 지식 문서 연결 (설치됨 ≠ 문서에 닿음) ===");
+  for (const line of docsRootLines(env)) out(line);
   // strict: CLI가 ready가 아니면(absent·dangling·conflict·not-executable) 훅 래퍼가 무음 no-op 이므로 실패.
   // codex 가드 부재는 경고만(기존 정책 유지).
   const cliNotReady = !guarantee.cli.ready;
