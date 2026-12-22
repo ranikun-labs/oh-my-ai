@@ -662,7 +662,94 @@ export function createF4AutoContinue(deps) {
     return null;
   }
 
-  return Object.freeze({ dispatch: explicitDispatch, onCompletion, resume, inspect });
+  // RPL-240: operator entry point that stores a fresh trusted observation for one FAILED/BLOCKED task, so that a later
+  // explicit dispatch can see a new READY observation. It never dispatches, never changes an Attempt, and grants no
+  // approval: dispatch still applies the order rule, the Owner approval gate and the repeated-failure ledger.
+  // The only input is taskId. The automatic chain never calls this.
+  async function reobserve(taskId) {
+    // Checked before the locks too: an explicit dispatch holds the scope lock while its runner runs, and a call made
+    // during that run must be refused now, not applied to whatever the run ends with.
+    const early = reobserveBlock(taskId);
+    if (early) return early;
+    return locked(`scope:${objectiveId}`, () => locked(taskId, () => reobserveLocked(taskId)));
+  }
+
+  function reobserveBlock(taskId) {
+    const stop = (code, extra = {}) => ({ status: "STOPPED", code, taskId, saved: false, ...extra });
+    if (!approvedScope.items.some(item => item.id === taskId)) return stop("NOT_IN_APPROVED_SCOPE");
+    const attempt = ledger.readAttempt(taskId);
+    if (attempt === null) return stop("NO_SETTLED_ATTEMPT");
+    // STARTING, UNKNOWN and unproven results need a human to confirm what the runner did; an observation cannot.
+    if (needsRecovery(attempt)) return stop("RECOVERY_REQUIRED", { attemptId: attempt.attemptId });
+    if (attempt.state === "COMPLETED") return stop("ALREADY_COMPLETED", { attemptId: attempt.attemptId });
+    if (!RETRYABLE.has(attempt.state)) return stop("ALREADY_DISPATCHED", { attemptId: attempt.attemptId });
+    // Saving here moves the Checkpoint revision. Another task that is still open, or whose completion has not been
+    // saved yet, would then lose its own revision-checked save, so it goes first.
+    for (const { id } of approvedScope.items) {
+      if (id === taskId) continue;
+      const other = ledger.readAttempt(id);
+      if (OPEN_ATTEMPT_STATES.has(other?.state)) return stop("NOT_AFTER_COMPLETION", { blockingTaskId: id });
+      if (other?.state === "COMPLETED" && nonEmpty(other.completedBy)
+        && ["RECEIVED", "SAVING"].includes(ledger.readEvent(other.completedBy)?.state)) {
+        return stop("COMPLETION_SAVE_PENDING", { blockingTaskId: id });
+      }
+    }
+    return null;
+  }
+
+  async function reobserveLocked(taskId) {
+    const stop = (code, extra = {}) => ({ status: "STOPPED", code, taskId, saved: false, ...extra });
+    const before = reobserveBlock(taskId);
+    if (before) return before;
+    const attempt = ledger.readAttempt(taskId);
+    // A cause that already reached the repeated-failure limit gets no new observation either.
+    const ledgerStop = await failureStop(taskId, attempt);
+    if (ledgerStop) return { ...ledgerStop, saved: false };
+    // The Checkpoint is read before the source, so its revision CAS also covers the time spent observing.
+    const stored = await readStored();
+    if (!stored.ok || !stored.value) return stop("CHECKPOINT_UNAVAILABLE");
+    const current = stored.value;
+    const row = current.inventory.find(item => item.id === taskId && item.scopeMember);
+    if (!row) return stop("NOT_IN_APPROVED_SCOPE");
+    if (row.status === "DONE") return stop("ALREADY_COMPLETED");
+    let observed;
+    try { observed = await observeSource({ taskId }); } catch { return stop("SOURCE_UNAVAILABLE"); }
+    // Only a complete read may be stored: a partial one would erase the source revision every other row relies on.
+    if (observed?.coverage !== "COMPLETE" || observed.refreshScope !== "FULL_SOURCE") return stop("PARTIAL_DISCOVERY");
+    const seen = (observed.observations ?? []).filter(item => item.id === taskId);
+    if (seen.length !== 1) return stop("TASK_NOT_OBSERVED");
+    if (observed.sourceRevision === row.sourceRevision || observed.sourceRevision === attempt.sourceRevision) {
+      return stop("NO_NEW_OBSERVATION", { observedStatus: seen[0].status });
+    }
+    // nextReadyId stays with the projection: naming a task here must not move it ahead of an earlier READY task.
+    const projected = createF4ScopePreservingCheckpoint({ approvedScope: projectionScope, currentCheckpoint: current,
+      expectedCheckpointRevision: current.checkpointRevision, refresh: rebaseOnStored(observed, current),
+      recentExecution: null, nextReadyId: null, stopReason: null });
+    if (!projected.ok) return stop(projected.reason ?? "CHECKPOINT_REJECTED");
+    // The awaits above may have let another task start or complete.
+    const changed = reobserveBlock(taskId);
+    if (changed) return changed;
+    if (!isDeepStrictEqual(ledger.readAttempt(taskId), attempt)) return stop("ATTEMPT_STATE_CHANGED");
+    let landed = false;
+    try {
+      landed = (await checkpointStore.compareAndSetCheckpoint({ objectiveId, expectedRevision: current.checkpointRevision,
+        checkpoint: projected.checkpoint }))?.ok === true;
+    } catch { landed = false; }
+    if (!landed) {
+      // The response may have been lost after the write. Only a re-read with exactly this content proves the save.
+      const reread = await readStored();
+      if (!reread.ok) return stop("CHECKPOINT_SAVE_UNCONFIRMED", { saved: null });
+      const plain = value => JSON.parse(JSON.stringify(value));
+      if (!isDeepStrictEqual(plain(reread.value), plain(projected.checkpoint))) return stop("CHECKPOINT_CONFLICT");
+    }
+    const result = { taskId, saved: true, observedStatus: seen[0].status, sourceRevision: observed.sourceRevision,
+      checkpointRevision: projected.checkpoint.checkpointRevision, nextReadyId: projected.checkpoint.nextReadyId };
+    // A non-READY observation is stored as well, so an older stored READY cannot be dispatched after the source changed.
+    return seen[0].status === "READY" ? { status: "REOBSERVED", code: null, ...result }
+      : { status: "STOPPED", code: "OBSERVED_NOT_READY", ...result };
+  }
+
+  return Object.freeze({ dispatch: explicitDispatch, onCompletion, resume, inspect, reobserve });
 }
 
 // A SAVING retry projects onto the stored Checkpoint, whose revision advance() has just checked. An in-memory source
