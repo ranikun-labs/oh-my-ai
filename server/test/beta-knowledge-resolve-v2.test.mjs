@@ -23,6 +23,7 @@ const FILES = {
   "adr/ADR-0003-time.md": "---\nid: ADR-0003\nstatus: accepted\neffective_from: 2026-12-31T09:00:00+09:00\n---\n# ADR-0003 retriever 시각\n",
   "adr/ADR-0005-empty.md": "---\nid: ADR-0005\nstatus: accepted\neffective_from:\n---\n# ADR-0005 retriever 빈 값\n",
   "adr/ADR-0006-none.md": "---\nid: ADR-0006\nstatus: accepted\n---\n# ADR-0006 retriever 키 없음\n",
+  "adr/ADR-0004-future.md": "---\nid: ADR-0004\nstatus: accepted\neffective_from: 2099-01-01\n---\n# ADR-0004 retriever 미래 발효\n",
 };
 
 const fixture = () => buildRepoFixture({ files: FILES });
@@ -74,6 +75,15 @@ describe("MCP v2 응답 형태", () => {
     const out = await run({ topic: "retriever" });
     assert.equal(byId(out.results, "ADR-0003").eligibility, "effective");
     assert.equal(byId(out.results, "ADR-0002").eligibility, "effective");
+  });
+
+  test("유효한 미래 effective_from(2099-01-01)은 날짜만 표시하고 eligibility를 바꾸지 않으며 경고도 내지 않는다", async () => {
+    const out = await run({ topic: "retriever" });
+    const future = byId(out.results, "ADR-0004");
+    assert.equal(future.effective_from, "2099-01-01");
+    assert.equal(future.eligibility, "effective");
+    assert.equal(future.eligibility, byId(out.results, "ADR-0001").eligibility);
+    assert.ok(!out.warnings.some(w => w.message.includes("ADR-0004")));
   });
 
   test("effective_from 형식 오류 경고는 응답에 나온 문서에만 나오고 원문 값을 담지 않는다", async () => {
