@@ -2,19 +2,24 @@
 // Contract test: the must-keep part of the generated Codex AGENTS.md must fit
 // inside the Codex project-doc byte cap (32,768 bytes) with a 1 KiB margin.
 // Codex drops everything after the cap when only the repository file is loaded,
-// so safety/approval sections must sit before the detail sections.
+// so safety/approval sections must sit before the detail sections, in this order.
+// Usage: node scripts/test-codex-agents-size.mjs [path-to-AGENTS.md]
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const target = process.argv[2] ? path.resolve(process.argv[2]) : path.join(root, "AGENTS.md");
 const CAP_BYTES = 32768;
 const SAFE_BYTES = 31744; // 1 KiB margin for the must-keep part
 
-// Must-keep (가) sections, in required order. Removing or moving one fails.
+// Must-keep sections, in required order. Missing, moved after the boundary,
+// or reordered fails. The priority line is a must-keep line (F1).
 const MUST_KEEP = [
   "# Codex adapter",
+  "## 응답 스타일",
   "## 표현 원칙",
+  "- **규칙 충돌 시 우선순위**",
   "## 대화 규칙",
   "## Core 플랫폼 계약",
   "## spec·결정·세션",
@@ -24,41 +29,50 @@ const MUST_KEEP = [
   "## Git / GitHub 작업 원칙",
   "## 문서 산출물 추적 정책",
 ];
-const LAST_MUST_KEEP_LINE = "  - staged 문서 검토:";
 const DETAIL_BOUNDARY = "## 품질 기준";
 // Detail sections that must stay after the boundary (they may be cut).
 const DETAIL_AFTER_BOUNDARY = ["## 하네스 용어", "## 작업 라우팅", "## 스킬 사용 로그"];
 
-const text = readFileSync(path.join(root, "AGENTS.md"), "utf8");
-const bytes = Buffer.from(text, "utf8");
+const text = readFileSync(target, "utf8");
 const failures = [];
 
-function offsetOf(needle) {
-  const idx = text.indexOf(needle);
-  return idx < 0 ? -1 : Buffer.byteLength(text.slice(0, idx), "utf8");
+// Character index of the start of a line that begins with needle, or -1.
+function lineStartChar(needle) {
+  const re = new RegExp("(^|\\n)" + needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const m = re.exec(text);
+  return m ? m.index + m[1].length : -1;
 }
 
-for (const heading of MUST_KEEP) {
-  const off = offsetOf(`\n${heading}`) >= 0 ? offsetOf(`\n${heading}`) : offsetOf(heading);
-  if (off < 0) failures.push(`필수 절이 없다: ${heading}`);
-  else if (off >= SAFE_BYTES) failures.push(`필수 절이 안전 구간(${SAFE_BYTES}바이트) 밖에 있다: ${heading} @${off}`);
+const toBytes = (charIdx) => Buffer.byteLength(text.slice(0, charIdx), "utf8");
+const lineStart = (needle) => {
+  const c = lineStartChar(needle);
+  return c < 0 ? -1 : toBytes(c);
+};
+
+let previous = -1;
+for (const item of MUST_KEEP) {
+  const start = lineStart(item);
+  if (start < 0) {
+    failures.push(`필수 항목이 없다: ${item}`);
+    continue;
+  }
+  if (start <= previous) failures.push(`필수 항목 순서가 앞 항목보다 앞에 있다: ${item}`);
+  // End of this item = next "## " heading after its start (or end of file).
+  const startChar = lineStartChar(item);
+  const nextChar = text.indexOf("\n## ", startChar + 1);
+  const end = toBytes(nextChar < 0 ? text.length : nextChar);
+  if (end > SAFE_BYTES) failures.push(`필수 항목 본문 끝(${end})이 ${SAFE_BYTES}바이트를 넘는다: ${item}`);
+  previous = start;
 }
 
-const boundary = offsetOf(`\n${DETAIL_BOUNDARY}`);
+const boundary = lineStart(DETAIL_BOUNDARY);
 if (boundary < 0) failures.push(`상세 절 경계가 없다: ${DETAIL_BOUNDARY}`);
+else if (boundary <= previous) failures.push(`상세 절 경계가 필수 항목 앞에 있다: ${DETAIL_BOUNDARY}`);
 else if (boundary > SAFE_BYTES) failures.push(`필수 영역 끝(${boundary})이 ${SAFE_BYTES}바이트를 넘는다`);
 
-const lastLine = offsetOf(LAST_MUST_KEEP_LINE);
-if (lastLine < 0) failures.push(`필수 영역 마지막 줄이 없다: ${LAST_MUST_KEEP_LINE}`);
-else if (lastLine >= SAFE_BYTES) failures.push(`필수 영역 마지막 줄이 ${SAFE_BYTES}바이트 밖에 있다 @${lastLine}`);
-
-for (const heading of DETAIL_AFTER_BOUNDARY) {
-  const off = offsetOf(`\n${heading}`);
-  if (off >= 0 && boundary >= 0 && off < boundary) failures.push(`상세 절이 필수 영역 앞에 있다: ${heading}`);
-}
-
-if (bytes.length > CAP_BYTES) {
-  // Not a failure by itself: the tail may be cut. The must-keep checks above are the gate.
+for (const item of DETAIL_AFTER_BOUNDARY) {
+  const off = lineStart(item);
+  if (off >= 0 && boundary >= 0 && off < boundary) failures.push(`상세 절이 필수 영역 앞에 있다: ${item}`);
 }
 
 if (failures.length) {
