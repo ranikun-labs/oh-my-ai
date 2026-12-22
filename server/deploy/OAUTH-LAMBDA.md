@@ -322,13 +322,13 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 3. 기존 ChatGPT 연결은 `devai-claude` 이름의 grant로 남아 있다. 해제 또는 재연결로 정리한다.
 
 **연결 해제 켜기 전 조건 (꺼짐→켜짐, RPL-447 3차)**
-- 켜기 조건의 원문은 harness-foundation-docs의 `docs/contracts/backend-service-foundation/platform-v2-auth-contract.md` §10.2.a(P1–P4)에 있다. 이 문서는 현재 상태값을 복사하지 않는다. 원문을 본다.
-- 조건: 네 조건이 모두 닫히고, 백링크 점검(`createBacklinkProof`) PASS 기록과 Owner 승인이 있어야 켠다. 일반 공개 조건은 이 변경으로 달라지지 않는다. 서버 게이트 주석은 `server/oauth/assemble.mjs`의 연결 해제 "활성화 게이트"와 `server/oauth/backlink-proof.mjs`에 있다.
-- 격리된 시험 예외(DEC-181, Owner 결정 2026-12-22): 이 예외를 담은 계약 변경(harness-foundation-docs PR 151, §10.2.a·§10.2.b)이 **그 저장소의 dev에 병합된 때부터**, DEV의 지정 시험 계정에만 효력이 있다. 병합 전에는 위 조건이 그대로 적용된다. 일반 계정과 PROD에는 적용하지 않는다. 서버 측 격리 검증(아래 2·3번)은 필수다. 조건 원문은 계약을 따르고, 여기에는 실행 순서만 적는다.
+- 켜기 조건의 원문은 harness-foundation-docs dev의 [platform-v2-auth-contract.md](https://github.com/ranikun-labs/harness-foundation-docs/blob/dev/docs/contracts/backend-service-foundation/platform-v2-auth-contract.md) §10.2.a(P1–P4)에 있다. 이 문서는 현재 상태값을 복사하지 않는다. 원문을 본다.
+- 조건: 네 조건이 모두 닫히고, 백링크 점검(`createBacklinkProof`) PASS 기록과 Owner 승인이 있어야 켠다. **RPL-619(연결 해제 뒤 재연결 문제)가 해결되기 전에는 일반 계정에 열지 않는다.** 서버 게이트 주석은 `server/oauth/assemble.mjs`의 연결 해제 "활성화 게이트"와 `server/oauth/backlink-proof.mjs`에 있다.
+- 격리된 시험 예외(DEC-181, Owner 결정 2026-12-22): DEV의 지정 시험 계정에만 효력이 있다. 근거는 dev에 병합된 [계약](https://github.com/ranikun-labs/harness-foundation-docs/blob/dev/docs/contracts/backend-service-foundation/platform-v2-auth-contract.md) §10.2.a·§10.2.b(harness-foundation-docs PR 151)다. 일반 계정과 PROD에는 적용하지 않는다. 서버 측 격리 검증(아래 2·3번)은 필수다. 조건 원문은 계약을 따르고, 여기에는 실행 순서만 적는다.
   1. DEV에서만, 허용 목록에 시험 계정만 넣고 한다. `all`은 이 예외로 쓸 수 없다.
   2. 켜기 전: 배포할 SHA와 같은 커밋에서 목록 밖 거부와 쓰기 0건(해제 기록·동의·Grant) 자동 시험이 통과했는지, 배포 로그의 `범위: 허용 계정 N개`가 시험 계정 수와 같은지 확인한다. 격리를 확인할 수 없으면 켜지 않는다.
   3. 켠 직후, 시험 계정을 해제하기 전에: 목록 밖 시험용 계정 1개가 거부되는지 로그 코드 `disconnect_account_not_allowed`와 쓰기 0건으로 확인한다. 실패하면 바로 끈다.
-  4. 시험 대상은 **커밋 SHA + 허용 목록 설정** 조합으로 식별해 점검 기록에 남긴다. 둘 중 하나라도 바뀌면 다른 대상이므로 2번부터 다시 확인하고, 이전 결과와 합치지 않는다. 목록 값은 비공개 기록에만 남긴다.
+  4. 시험 배포는 **커밋 SHA + 비식별 설정 버전 번호**로 식별해 점검 기록에 남긴다. 허용 목록이 바뀔 때마다 새 번호를 쓴다. 목록의 값이나 해시는 기록하지 않는다. 둘 중 하나라도 다르면 다른 배포이므로 2번부터 다시 확인하고, 이전 결과와 합쳐 PASS로 하지 않는다.
   5. 한 번의 시험이 끝나면 끈다. 실패하거나 결과가 불명확해도 끈다. 이 시험의 성공은 일반 공개 조건의 PASS가 아니다.
 - **이전 버전으로 되돌리기 전에는 반드시 먼저 끈다.** 허용 계정 판정이 없는 버전은 목록을 적용하지 않는다. 순서는 아래 "이전 버전으로 되돌리기"를 따른다.
 - 백링크 점검 실행 (운영자, DEV 테이블 읽기 전용, 먼저 `server/`에서 `npm ci`):
@@ -362,7 +362,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 **연결 해제 허용 계정 (RPL-447)**
 - 목적: 연결 해제를 시험할 때 일반 사용자의 연결에 영향이 없게 한다. 목록에 있는 계정만 해제하고, 나머지는 503 `DisconnectUnavailable`이다. 판정은 서버가 일회용 전달에서 얻은 계정으로 하며, 해제 기록·동의·Grant를 쓰기 전에 한다.
-- **이 설정은 활성화 승인이 아니다.** 스위치 기본값은 꺼짐이고 위 "켜기 전 조건"은 그대로다. `all`은 P1–P4가 모두 닫히고, 계약의 ④a·④b 조건을 충족하고, Owner가 따로 승인한 뒤에만 쓴다.
+- **이 설정은 활성화 승인이 아니다.** 스위치 기본값은 꺼짐이고 위 "켜기 전 조건"은 그대로다. `all`은 P1–P4가 모두 닫히고, 계약의 ④a·④b 조건을 충족하고, Owner가 따로 승인한 뒤에만 쓴다. RPL-619가 해결되기 전에는 이 조건과 상관없이 `all`을 쓰지 않는다.
 - 값 만들기: `devai-disconnect-allow-v1:<계정 ID>`의 SHA-256, 소문자 16진수 64자. 여러 개면 공백 없이 쉼표로 잇는다. 계정 ID가 셸 기록에 남지 않게 입력으로 받는다.
 
   ```text
