@@ -250,7 +250,7 @@ Order가 하위 세션에 승인을 전달할 때는 아래 일곱 항목을 모
 
 필수 Gate 목록: 제품 결정, 권한·설정 변경, 보호 경로 병합, 비용·유료 결제, Secret·운영 배포·PROD, Jira 신규 생성 미리보기 승인, YOU-CORE 위임, main 승격, 실제 제품 보안·권한·인증, Actor dispatch·Writer 재배정.
 이 목록은 예시이며 instructions/harness.md의 Owner 확인 대상과 dev-main-flow 승인 경계를 모두 포함한다. 애매하면 Gate로 본다.
-일반 dev 통합 브랜치(dev·develop) 대상 PR 병합은 필수 Gate가 아니라 실행 대상이다. 독립 검수·고정 HEAD·필수 CI 등 기존 병합 조건이 확인되면 AI가 병합하고 결과만 보고한다(RPL-555). main 승격과 Owner 확인 대상 병합(보호 규칙·신뢰 루트·보안·PROD·migration·secret)은 계속 Gate다.
+일반 dev 통합 브랜치(dev·develop) 대상 PR 병합은 필수 Gate가 아니라 실행 대상이다. 고정 HEAD·필수 CI 등 기존 병합 조건이 확인되면(required 저장소는 같은 HEAD의 검수 기록도 확인) AI가 병합하고 결과만 보고한다(RPL-555). main 승격과 Owner 확인 대상 병합(보호 규칙·신뢰 루트·보안·PROD·migration·secret)은 계속 Gate다.
 
 턴 종료 규칙:
 - goal/F4 실행 중 질문으로 턴을 끝내려면 (a) 승인 범위 안 READY가 남지 않았고 (b) bounded coverage 점검을 한 번 마쳤어야 한다.

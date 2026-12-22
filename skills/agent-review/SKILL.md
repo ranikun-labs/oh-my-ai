@@ -30,6 +30,8 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
 ```
 Review: MERGE_READY | CHANGES_REQUIRED | BLOCKED | NOT_RUN | SKIPPED
 HEAD: <전체 SHA>
+Writer: <Writer 식별자>
+Reviewer: <Reviewer 식별자>
 Findings: BLOCKER n / MAJOR n / MINOR n — 핵심 1~3줄
 CI: <run 링크> <결과>
 Knowledge: <후보 n건 | 없음>

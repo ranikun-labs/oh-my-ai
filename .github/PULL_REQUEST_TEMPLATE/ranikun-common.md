@@ -31,7 +31,7 @@
 | E2E | PASS / FAIL / NOT_RUN | |
 | Build / Docker | PASS / FAIL / NOT_RUN | |
 | CI | PASS / FAIL / NOT_RUN | |
-| 독립 Review | PASS / CHANGES_REQUIRED / NOT_RUN | Reviewed HEAD: |
+| 독립 검수 기록 (`Review:`) | MERGE_READY / CHANGES_REQUIRED / BLOCKED / NOT_RUN / SKIPPED | HEAD: <전체 SHA>, Writer·Reviewer 기록 (형식은 `skills/agent-review` PR 기록 형식 참고) |
 
 - **검증 대상 HEAD:** `<commit sha>`
 - **SKIP / NOT_RUN 및 제한:**

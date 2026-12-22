@@ -72,7 +72,7 @@ Ranikun 기본 동작을 유지한다. 정책 파일의 값은 코드 기본값�
 정책 문서에 이미 있는 문장을 근거로 한다.
 
 - S 분류: "코드에 고정. 설정으로 바꿀 수 없다" (`instructions/execution-policy.md` 180행).
-- 모든 레벨의 고정 목록은 완화할 수 없다. 독립 검수는 항상 필요하다 (`instructions/execution-policy.md` 87-96행).
+- 모든 레벨의 고정 목록은 완화할 수 없다. 독립 검수는 기본 권장(ADVISORY)이고, required 저장소만 같은 HEAD의 검수 기록이 필요하다 (`instructions/execution-policy.md` 87-96행).
 - 필수 체크나 보호 규칙 게이트를 없애거나 약화하는 변경은 Owner 확인 대상이다 (`instructions/harness.md` 66-73행의 "보고만 하는 병합" 보호 목록).
 - 보호 목록에 걸린 파일(보호 규칙 파일, 신뢰 루트, `owner_confirm_paths`)은 설정으로 예외를 만들 수 없다. `owner_confirm_exceptions`는 근거가 있는 advisory 항목만 예외로 등록한다(`instructions/harness.md` 67행).
 - 도달 가능한 안전 경계 우회는 MAJOR 이상이며 병합 전에 고친다 (`instructions/harness.md` 73행 부근의 relay·senior 규칙).
