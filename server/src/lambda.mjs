@@ -20,7 +20,7 @@ import { createMcpServer } from "./app.mjs";
 import { createTechHiveGate } from "./tools/tech-hive-check.mjs";
 import { createRequestGuard, LOOPBACK_HOSTNAMES, MAX_BODY_BYTES, MCP_PATH } from "./request-guard.mjs";
 import { createAuthFailureLimiter } from "./auth-failure-limit.mjs";
-import { protectedResourceBodyFromEnv } from "./protected-resource.mjs";
+import { protectedResourceBodyFromEnv } from "../oauth/protected-resource.mjs";
 
 export const TOKEN_ENV = "REMOTE_HARNESS_PILOT_TOKEN";
 export const ALLOWED_HOSTS_ENV = "REMOTE_HARNESS_ALLOWED_HOSTS";

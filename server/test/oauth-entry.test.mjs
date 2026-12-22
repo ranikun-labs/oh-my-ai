@@ -421,6 +421,10 @@ describe("MCP 호스트 PRM 문서 (RPL-446)", () => {
     assert.equal((await noIssuer(mcpGetEvent({ rawPath: MCP_PRM_PATH }))).statusCode, 404);
     const badResource = createLambdaHandler({ ...MCP_PRM_ENV, OAUTH_RESOURCE_ID: `${RESOURCE}?x=1` }, { verifyAccess });
     assert.equal((await badResource(mcpGetEvent({ rawPath: MCP_PRM_PATH }))).statusCode, 404);
+    for (const bad of [`${RESOURCE}?`, `${RESOURCE}#frag`, `${RESOURCE}?#`]) {
+      const h = createLambdaHandler({ ...MCP_PRM_ENV, OAUTH_RESOURCE_ID: bad }, { verifyAccess });
+      assert.equal((await h(mcpGetEvent({ rawPath: MCP_PRM_PATH }))).statusCode, 404, bad);
+    }
     const res = await noIssuer(mcpEvent({ authorization: undefined }));
     assert.equal(res.statusCode, 401);
     assert.equal(res.headers["WWW-Authenticate"] ?? res.headers["www-authenticate"], `Bearer resource_metadata="${PRM_URL}"`);
