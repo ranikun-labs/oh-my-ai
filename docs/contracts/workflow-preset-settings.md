@@ -31,7 +31,7 @@ Ranikun 기본 동작을 유지한다. 정책 파일의 값은 코드 기본값�
 - `platform-infra`는 경로 허용 목록을 읽지 못하면 어떤 브랜치도 열지 않는다. 근거: `scripts/lib/merge-boundary.mjs` `PATH_GUARD_REQUIRED_REPOS`.
 - 통합 브랜치 병합 방식은 `rebase`만 허용한다. 다른 값(squash, merge, 오타)은 경고하고 `rebase`로 처리하며 넓히지 않는다. 근거: `scripts/lib/merge-boundary.mjs` `MERGE_METHODS`.
 - 병합 방식을 생략하거나 다른 방식을 쓰면 병합 가드가 거부한다. 근거: `scripts/lib/merge-boundary-guard.mjs`.
-- 병합 시 검수 고정 HEAD SHA를 함께 넘긴다(`sha=`). 근거: `scripts/pr-finish.mjs` 262행.
+- 병합 시 검수 고정 HEAD SHA를 함께 넘긴다(`sha=`). 근거: `scripts/pr-finish.mjs` 255행.
 
 ### O (조직 정책): `config/review-policy.json`에 둠
 
@@ -70,7 +70,7 @@ Ranikun 기본 동작을 유지한다. 정책 파일의 값은 코드 기본값�
 
 `HARNESS_PRESET`은 "조직 프리셋"이 아니다. 개인 실행 방식 3개 값(실행 모드, 승인 레벨, 진행 방식)을 한 번에 고르는 묶음이며 U 분류다. 조직 단위 값은 O(`config/review-policy.json`)에만 있다.
 
-현재 값과 출처는 `scripts/lib/oh-my-ai-facade.mjs`의 `branchPolicyView`·`branchPolicyLines`(799-846행)와 `policyLines`(835행)가 `status`·`doctor`에 표시한다. 출처 표기는 `policy-file`, `default`, `failsafe` 중 하나다.
+현재 값과 출처는 `scripts/lib/oh-my-ai-facade.mjs`의 `branchPolicyView`·`branchPolicyLines`(800-856행)와 `policyLines`(843행)가 `status`·`doctor`에 표시한다. 출처 표기는 `policy-file`, `default`, `failsafe` 중 하나다.
 
 ## 안전 계약은 설정으로 끌 수 없음
 
@@ -96,8 +96,8 @@ Ranikun 기본 동작을 유지한다. 정책 파일의 값은 코드 기본값�
 | `scripts/lib/merge-boundary.mjs` | (줄 번호 생략) | 기준 표, fail-safe 기준, 병합 방식, 승격 이름 규칙, `BASE_REF` |
 | `scripts/lib/merge-boundary.mjs` | (줄 번호 생략) | 정책 로딩, 병합 방식 파싱, 통합 base 판정, Owner 확인 경로 판정 |
 | `scripts/lib/merge-boundary-guard.mjs` | (줄 번호 생략) | 통합 브랜치 병합 방식 검사, 순수 동기화 예외 |
-| `scripts/pr-finish.mjs` | 261-262 | 병합 방식과 SHA 전달 |
-| `scripts/lib/oh-my-ai-facade.mjs` | 799-846 | `status`·`doctor` 표시 (값과 출처) |
+| `scripts/pr-finish.mjs` | 254-255 | 병합 방식과 SHA 전달 |
+| `scripts/lib/oh-my-ai-facade.mjs` | 800-856 | `status`·`doctor` 표시 (값과 출처) |
 | `scripts/test-rpl511-preset-defaults.mjs` | 전체 | 정책 파일 값과 코드 기본값 일치 검사 |
 
 ## 미확인

@@ -48,7 +48,7 @@
   - **승인 레벨 (RPL-317).** 승인 레벨(`careful`·`report`·`delegate`)에 따라 확인 범위가 달라진다. 정의는 `instructions/execution-policy.md` 승인 레벨. 고정 목록(실제 제품 보안·권한·인증 포함)과 아래 "보고만 하는 병합"의 Owner 확인 대상은 모든 레벨에서 적용되고, 레벨은 그 밖에 무엇을 묻는지만 바꾼다.
   - **보고만 하는 병합 (RPL-290, RPL-316, standing Owner approval).** Owner 확인 대상(아래 목록)이 아니고 아래 조건을 모두 충족하면 Owner에게 묻지 않고 병합한 뒤 결과만 보고한다. 정본: Jira RPL-290 코멘트 11107·11108, RPL-316(2026-12-07 Owner 결정: 되돌리기 어려운 것만 확인).
     - 대상이 저장소별 통합 브랜치다(`config/review-policy.json` 목록: oh-my-ai는 master·dev, platform-infra는 dev). oh-my-ai는 dev가 기본 통합 브랜치이고 master도 목록에 남아 있어 master 대상 PR도 포함한다. 승격 이름(main 등)은 목록에 있어도 통합 브랜치가 아니다.
-    - 에픽 브랜치(RPL-629, `epic_branches`에 등록한 저장소의 `epic/RPL-<번호>-<slug>`): 작업 브랜치 → 에픽은 검수 모드와 무관하게 같은 HEAD의 검수 기록과 체크 통과가 있으면 Owner 확인 없이 병합한다(rebase, dev 동기화 PR만 merge commit). 에픽 → dev는 하위 PR의 기록을 쓰지 않고 누적된 전체 변경으로 검수·체크·보호 대상을 다시 판정한다. `to_integration: owner_confirm`인 에픽은 항상 Owner 확인이다. 등록되지 않은 저장소·이름은 거부한다.
+    - 에픽(RPL-629): 등록된 에픽 대상 PR은 같은 HEAD의 검수 기록·체크 통과면 AI가 병합한다. 에픽 → dev는 전체 변경으로 재판정한다(`docs/contracts/review-merge-responsibility.md` 5절).
     - 위험 등급은 추천 기준이다. Owner 확인 대상 해당 여부가 애매하면 Owner 확인 대상으로 본다. Writer·Main의 자기 판정은 인정하지 않는다.
     - 검수 모드가 advisory인 저장소는 검수 기록을 병합 조건으로 요구하지 않는다. required 저장소는 같은 HEAD의 최신 검수 기록(PR 코멘트: Review: MERGE_READY, HEAD 전체 SHA, Writer·Reviewer가 비어 있지 않고 서로 다름)이 있어야 한다. 같은 HEAD에서 필수 체크가 모두 성공하고 저장소 규칙을 충족한다.
     - 병합 방식이 rebase merge다. 예외: 아래 "순수 동기화(main → 통합 브랜치)" 조건을 모두 만족하는 PR만 merge commit(`merge_method=merge`)을 쓸 수 있다.
