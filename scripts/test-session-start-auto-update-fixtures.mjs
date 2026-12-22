@@ -384,6 +384,24 @@ test("skip notice: following the advice for untracked or modified files really r
   assert.equal(head(changed), changedTarget);
 });
 
+test("skip notice: cancelling a merge in progress as advised really resumes the update", () => {
+  const f = makeFixture("skip-advice-merge");
+  git(f.seed, ["checkout", "-q", "-b", "side"]);
+  fs.writeFileSync(path.join(f.seed, "side.txt"), "side\n");
+  git(f.seed, ["add", "."]);
+  git(f.seed, ["commit", "-qm", "side"]);
+  git(f.seed, ["push", "-q", "origin", "side"]);
+  git(f.seed, ["checkout", "-q", "main"]);
+  git(f.clone, ["fetch", "-q", "origin", "side"]);
+  git(f.clone, ["merge", "-q", "--no-ff", "--no-commit", "FETCH_HEAD"]);
+  const target = advanceRemote(f);
+  const out = startSession(f);
+  assertSkipped(f, out, /진행 중인 병합·리베이스 등이 있음\(확인 후 필요한 내용을 저장소 밖에 보관하고 취소하기\)/);
+  git(f.clone, ["merge", "--abort"]);
+  assert.equal(startSession(f).applied, true);
+  assert.equal(head(f), target);
+});
+
 test("skip notice: the upstream command is complete and works as printed", () => {
   const f = makeFixture("skip-advice-upstream");
   const target = advanceRemote(f);

@@ -245,7 +245,7 @@ function skipReasons(repo, env, timeoutMs, state) {
 
   const gitPaths = run(["rev-parse", ...IN_PROGRESS_GIT_PATHS.flatMap((name) => ["--git-path", name])]);
   if (gitPaths.ok && gitPaths.stdout.split("\n").some((gitPath) => fs.existsSync(path.resolve(repo, gitPath)))) {
-    reasons.push({ id: "in-progress", text: "진행 중인 병합·리베이스 등이 있음(마치거나 취소하기)" });
+    reasons.push({ id: "in-progress", text: "진행 중인 병합·리베이스 등이 있음(확인 후 필요한 내용을 저장소 밖에 보관하고 취소하기)" });
   }
   return reasons;
 }
