@@ -658,6 +658,131 @@ check("[RPL-534 지적 번호 키] 이미 저장된 지적 번호 기록은 손�
   }
 });
 
+function cliAt(cwd, args, env = process.env) {
+  return spawnSync(process.execPath, [cli, ...args, "--cwd", cwd], { encoding: "utf8", env });
+}
+
+function addWorktree(name) {
+  const git = (...args) => {
+    const result = spawnSync("git", ["-c", "user.name=ledger-test", "-c", "user.email=ledger@example.invalid",
+      "-c", "commit.gpgsign=false", ...args], { cwd: repository, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  git("commit", "-q", "--allow-empty", "-m", "base");
+  const worktree = path.join(temporaryRoot, name);
+  git("worktree", "add", "-q", "--detach", worktree);
+  return worktree;
+}
+
+function recordReview(cwd, scope, key, strategy, env) {
+  return cliAt(cwd, ["record", "--scope", scope, "--source", "review", "--invariant-key", key, "--strategy", strategy], env);
+}
+
+function changeAt(cwd, scope, key, strategy) {
+  return cliAt(cwd, ["approach-change", "--scope", scope, "--invariant-key", key,
+    "--by", "o", "--reason", "r", "--new-strategy", strategy, "--ref", "ref"]);
+}
+
+check("[RPL-534 worktree 공유] 예전 worktree별 파일의 STOP·CHECKPOINT는 계속 막고 파일은 그대로 남는다", () => {
+  const worktree = addWorktree("legacy-worktree");
+  const key = "legacy:cause";
+  // 라이브러리를 worktree 경로로 직접 부르면 예전 CLI와 같은 worktree별 파일에 쓴다.
+  const old = (scope, strategy) => recordFailure(worktree, { scope, source: "review", invariantKey: key, strategy }, gateOptions);
+  for (const scope of ["legacy.stop", "legacy.checkpoint"]) {
+    old(scope, "옛 1");
+    old(scope, "옛 2");
+  }
+  recordApproachChange(worktree, { scope: "legacy.checkpoint", invariantKey: key, by: "o", reason: "r",
+    newStrategy: "옛 3", ref: "ref" }, gateOptions);
+  old("legacy.checkpoint", "옛 3");
+  old("legacy.checkpoint", "옛 4");
+  const legacyFile = resolveUserLocalStateLocation(worktree, LEDGER_FILE, gateOptions).filePath;
+  const before = fs.readFileSync(legacyFile, "utf8");
+
+  for (const [scope, status] of [["legacy.stop", "STOP"], ["legacy.checkpoint", "CHECKPOINT"]]) {
+    const target = ["--scope", scope, "--invariant-key", key];
+    const blocked = () => {
+      for (const args of [["evaluate", ...target], ["retry-check", ...target, "--candidate-head-sha", "abcdef1"]]) {
+        const result = cliAt(worktree, args);
+        assert.equal(result.status, 2, result.stdout + result.stderr);
+      }
+    };
+    blocked();
+    const recorded = recordReview(worktree, scope, key, "새 기록");
+    assert.equal(recorded.status, 2, recorded.stdout + recorded.stderr);
+    assert.ok(recorded.stdout.includes(`판정: ${status} (`), recorded.stdout);
+    assert.equal(readEvents().filter(event => event.scope === scope).length, 1, "새 기록은 공유 장부에 남는다");
+    blocked();
+  }
+  const rejected = changeAt(worktree, "legacy.checkpoint", key, "완전히 새 전략");
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /approach_change_checkpoint_active/);
+  assert.equal(changeAt(worktree, "legacy.stop", key, "옛 1").status, 1, "예전 전략의 반복은 거부한다");
+  assert.equal(fs.readFileSync(legacyFile, "utf8"), before, "예전 파일은 바뀌지 않는다");
+
+  // 예전 STOP은 기존처럼 전략 변경으로 풀 수 있어야 한다. 예전 파일에는 감사 기록만 덧붙는다.
+  const changed = changeAt(worktree, "legacy.stop", key, "완전히 새 전략");
+  assert.equal(changed.status, 0, changed.stderr);
+  assert.equal(cliAt(worktree, ["evaluate", "--scope", "legacy.stop", "--invariant-key", key]).status, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(legacyFile, "utf8")).events.slice(0, -1), JSON.parse(before).events);
+
+  fs.writeFileSync(legacyFile, "{");
+  const count = readEvents().length;
+  assert.equal(recordReview(worktree, "legacy.stop", key, "손상 뒤 기록").status, 1);
+  assert.equal(readEvents().length, count, "예전 파일이 손상되면 기록 전에 멈춘다");
+});
+
+check("[RPL-534 worktree 공유] git hook 환경 변수가 있어도 공유 장부에 기록하고, 위치를 정할 수 없으면 멈춘다", () => {
+  const worktree = addWorktree("hook-worktree");
+  const hookEnv = { ...process.env, GIT_DIR: path.join(repository, ".git", "worktrees", "hook-worktree") };
+  assert.equal(recordReview(worktree, "hook.env", "hook:cause", "1", hookEnv).status, 0);
+  assert.equal(recordReview(repository, "hook.env", "hook:cause", "2").status, 2);
+
+  const plain = path.join(temporaryRoot, "not-git");
+  fs.mkdirSync(plain);
+  const separate = path.join(temporaryRoot, "separate");
+  const init = spawnSync("git", ["init", "-q", "--separate-git-dir", path.join(temporaryRoot, "elsewhere"), separate]);
+  assert.equal(init.status, 0);
+  for (const cwd of [plain, separate]) {
+    const result = recordReview(cwd, "no.anchor", "anchor:none", "1");
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, /ledger_anchor_unavailable/);
+  }
+});
+
+check("[RPL-534 다른 범위 안내] 같은 원인 키가 다른 범위에 있으면 안내만 하고 종료 코드와 판정은 그대로다", () => {
+  const key = "notice:same-cause";
+  const first = recordReview(repository, "notice:pr-1", key, "수정 1");
+  assert.deepEqual([first.status, first.stderr], [0, ""]);
+  for (const [scope, previous] of [["notice:pr-2", "notice:pr-1"], ["notice:pr-3", "notice:pr-1, notice:pr-2"]]) {
+    const result = recordReview(repository, scope, key, "수정");
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /^ALLOW /);
+    assert.ok(result.stderr.includes(`다른 범위에도 있습니다: ${previous}.`), result.stderr);
+    assert.match(result.stderr, /같은 원인이면 그 범위로 다시 기록/);
+  }
+  const stopped = recordReview(repository, "notice:pr-3", key, "수정 다시");
+  assert.equal(stopped.status, 2);
+  assert.match(stopped.stderr, /다른 범위/);
+});
+
+check("[RPL-534 다른 범위 안내] 다른 키와 Writer 일반 키는 안내하지 않고, 긴 범위 이름과 개수는 제한한다", () => {
+  assert.equal(recordReview(repository, "quiet:1", "quiet:a", "1").stderr, "");
+  assert.equal(recordReview(repository, "quiet:2", "quiet:b", "1").stderr, "");
+  for (const key of ["writer:app_timeout", "appserver:failed"]) {
+    for (const scope of ["quiet:3", "quiet:4"]) assert.equal(recordCli(scope, key, "1").stderr, "");
+  }
+  recordCli("quiet:5", "writer-owned:cause", "1");
+  assert.match(recordCli("quiet:6", "writer-owned:cause", "1").stderr, /quiet:5/, "Writer가 적은 원인 키는 안내한다");
+
+  const long = `A${"B".repeat(300)}-1`;
+  recordReview(repository, long, "quiet:long", "1");
+  for (const index of [1, 2, 3]) recordReview(repository, `long:${index}`, "quiet:long", "1");
+  const { stderr } = recordReview(repository, "long:4", "quiet:long", "1");
+  assert.ok(stderr.includes(`${long.slice(0, 128)}..., long:1, long:2 외 1개`), stderr);
+  assert.equal(stderr.split("\n").length, 2, "한 줄이어야 한다");
+});
+
 try {
   fs.mkdirSync(repository, { recursive: true });
   const init = spawnSync("git", ["init", "-q", repository], { encoding: "utf8" });
