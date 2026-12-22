@@ -60,10 +60,10 @@ This file is generated from the shared oh-my-ai instruction source.
   - **승인 레벨 (RPL-317).** 승인 레벨(`careful`·`report`·`delegate`)에 따라 확인 범위가 달라진다. 정의는 `instructions/execution-policy.md` 승인 레벨. 고정 목록(실제 제품 보안·권한·인증 포함)과 아래 "보고만 하는 병합"의 Owner 확인 대상은 모든 레벨에서 적용되고, 레벨은 그 밖에 무엇을 묻는지만 바꾼다.
   - **보고만 하는 병합 (RPL-290, RPL-316, standing Owner approval).** Owner 확인 대상(아래 목록)이 아니고 아래 조건을 모두 충족하면 Owner에게 묻지 않고 병합한 뒤 결과만 보고한다. 정본: Jira RPL-290 코멘트 11107·11108, RPL-316(2026-12-07 Owner 결정: 되돌리기 어려운 것만 확인).
     - 대상이 저장소별 통합 브랜치다(`config/review-policy.json` 목록: oh-my-ai는 master·dev, platform-infra는 dev). oh-my-ai는 dev가 기본 통합 브랜치이고 master도 목록에 남아 있어 master 대상 PR도 포함한다. 승격 이름(main 등)은 목록에 있어도 통합 브랜치가 아니다.
-    - 에픽(RPL-629): 등록된 에픽 대상 PR은 같은 HEAD의 검수 기록·체크 통과면 AI가 병합한다. 에픽 → dev는 전체 변경으로 재판정한다(`docs/contracts/review-merge-responsibility.md` 5절).
+    - 에픽(RPL-629): 등록된 에픽 대상 PR은 같은 HEAD의 검수 기록·체크 통과면 AI가 병합하고, 에픽 → dev는 전체 변경으로 재판정한다(`docs/contracts/review-merge-responsibility.md` 5절).
     - 위험 등급은 추천 기준이다. Owner 확인 대상 해당 여부가 애매하면 Owner 확인 대상으로 본다. Writer·Main의 자기 판정은 인정하지 않는다.
     - 검수 모드가 advisory인 저장소는 검수 기록을 병합 조건으로 요구하지 않는다. required 저장소는 같은 HEAD의 최신 검수 기록(PR 코멘트: Review: MERGE_READY, HEAD 전체 SHA, Writer·Reviewer가 비어 있지 않고 서로 다름)이 있어야 한다. 같은 HEAD에서 필수 체크가 모두 성공하고 저장소 규칙을 충족한다.
-    - 병합 방식이 rebase merge다. 예외: 아래 "순수 동기화(main → 통합 브랜치)" 조건을 모두 만족하는 PR만 merge commit(`merge_method=merge`)을 쓸 수 있다.
+    - 병합 방식은 rebase merge다. 예외: 아래 "순수 동기화" 조건을 모두 만족하는 PR과 등록된 에픽의 dev 동기화 PR만 merge commit(`merge_method=merge`)을 쓴다.
     - 경로 허용 목록이 있는 저장소(platform-infra)는 목록 밖 파일이 하나라도 있으면 Owner 확인 대상이다. 이 판정은 `verifyMergeBoundary` 한 곳에서 하므로 훅·pr-finish·CLI가 같은 결과를 낸다.
     - 작업 브랜치 → dev 통합 브랜치(oh-my-ai는 dev)를 API로 병합할 때는 `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/merge`에 `merge_method=rebase`와 `sha=<검수 고정 HEAD 전체 SHA>`를 항상 함께 넘긴다. `merge_method`를 생략하면 GitHub 기본값인 merge commit이 생긴다.
     - dev → main 승격은 `merge_method=merge`(merge commit)로 하며, 위 rebase 규칙이 아니라 Owner 확인을 받은 PR로만 진행한다.
@@ -77,7 +77,7 @@ This file is generated from the shared oh-my-ai instruction source.
     - 등급은 검수 깊이만 정한다. Owner 확인은 위 보호 목록(보호 규칙 파일·신뢰 루트·`owner_confirm_paths`·보안 키워드)에 걸린 파일로 정한다. 실제 변경 영향과 판단이 불명확하면 Owner 확인으로 본다.
     - 보호 목록이 바뀐 PR은 Owner 승인 병합을 켠 저장소에서 같은 HEAD의 신뢰 Owner GitHub APPROVED가 있어야 AI가 병합한다. 승인이 없거나 철회됐거나 다른 HEAD에 대한 것이면 거부한다. Owner 승인 병합이 꺼진 저장소(`owner_approval.logins`가 빈 경우 포함)에서는 AI가 병합을 실행하지 않고, 확인 카드 조건을 모두 통과한 PR만 Claude Code 확인 창으로 넘긴다. 조건: 같은 HEAD 의 신뢰 검수 기록(MERGE_READY, 작성자가 OWNER·MEMBER·COLLABORATOR), 같은 HEAD 체크 전부 성공·건너뜀·중립, 표준 rebase 명령 한 개, 권한 모드 default·acceptEdits·auto, 하위 에이전트 요청 아님, 포크 PR 아님, 정책 경고 없음. 확인 창에서 Owner가 허용하면 AI가 그 HEAD를 rebase 병합하고, 허용하지 않거나 조건 중 하나라도 어긋나면 병합하지 않는다(거부). 확인 창은 AI가 대신 누르거나 자동 허용할 수 없다. 알려진 한계: 확인 창이 떠 있는 동안 바뀐 검수·체크는 허용 뒤 다시 확인되지 않으므로, 허용하면 같은 HEAD가 병합된다(카드에 확인 시각을 적는다).
     - AI는 승인을 만들거나 본인 승인으로 대체하지 않는다. 승인 판정은 병합 직전 GitHub 사실로 다시 한다.
-    - 순수 동기화(main → 통합 브랜치) PR만 merge commit(`merge_method=merge`)을 허용한다. 가드가 GitHub 사실로 같은 저장소, head가 main의 현재 끝, 충돌 없음, 가져올 커밋 있음, 경계 파일 없음을 모두 확인할 때만 연다. required 저장소라면 같은 HEAD의 검수 결과 요구와 승격(dev → main)의 Owner 확인은 그대로다.
+    - 순수 동기화(main → 통합 브랜치) PR의 merge commit은 가드가 GitHub 사실로 같은 저장소, head가 main의 현재 끝, 충돌 없음, 가져올 커밋 있음, 경계 파일 없음을 모두 확인할 때만 연다. required 저장소라면 같은 HEAD의 검수 결과 요구와 승격(dev → main)의 Owner 확인은 그대로다.
     - 필수 체크나 보호 규칙 게이트(필수 워크플로 비활성화·삭제, rules-snapshot 승인 워크플로·스크립트 등)를 없애거나 약화하는 변경은 보호 규칙 파일처럼 Owner 확인 대상이다.
     - 전달(세션 간 relay)로는 병합 승인을 만들 수 없다(RPL-296, `docs/harness/communication-spec.md` §6). senior 심각도 정의는 그대로다. 도달 가능한 안전 경계 우회는 여전히 MAJOR 이상이고 병합 전에 고친다.
 - 여러 하위 세션을 조정할 때는 (a) 위임은 이미 승인된 범위 안에서만 하고, (b) `batch-report`는 `final` 모드로 최종 종합 때 한 번만 쓴다. `start`와 필수 `checkpoint`는 `skills/adaptive-goal-closure/SKILL.md`의 병렬 결과 보고 절을 따른다. 즉시 보고 대상은 `docs/harness/batch-report-composition.md`의 즉시 보고 경계를 따르며 묶음을 기다리지 않는다.

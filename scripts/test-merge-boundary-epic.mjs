@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import * as boundary from "./lib/merge-boundary.mjs";
 import { evaluateMergeBoundaryGuard } from "./lib/merge-boundary-guard.mjs";
 import { finishPr } from "./pr-finish.mjs";
@@ -39,6 +40,8 @@ const RED = run("completed", "failure");
 const PENDING = run("in_progress", null);
 const NONE = { total_count: 0, check_runs: [] };
 const SYNC = { headInSource: "diverged", parentCount: 2, firstInEpic: "identical", secondInSource: "behind" };
+const NOT_SYNC = { headInSource: "diverged", parentCount: 1 };
+const history = (contains) => ({ [EPIC559]: { state: "read", contains } });
 
 // 가드 판정 한 번. 기본값은 "기능 브랜치 → 등록된 에픽, 검수·체크 통과".
 function guard(o = {}) {
@@ -47,7 +50,7 @@ function guard(o = {}) {
   const command = o.command ?? `gh api -X PUT repos/${repo}/pulls/${PR}/merge -f merge_method=${method} -f sha=${o.sha ?? HEAD}`;
   const facts = {
     state: "open", title: "RPL-629 시험", prAuthor: "w", headSha: HEAD, baseSha: BASE_SHA, headRepo: repo, baseRepo: repo, mergeable: true, mergeableState: "clean",
-    headRef: o.head ?? "feat/RPL-700-x", baseRef: o.base ?? EPIC, files: o.files ?? [CODE], epicSync: o.epicSync ?? null, ...o.facts,
+    headRef: o.head ?? "feat/RPL-700-x", baseRef: o.base ?? EPIC, files: o.files ?? [CODE], epicSync: o.epicSync === undefined ? NOT_SYNC : o.epicSync, epicHistory: o.history === undefined ? history(false) : o.history, ...o.facts,
   };
   const input = { tool_name: "Bash", tool_input: { command }, cwd: "/nonexistent", permission_mode: "default", ...o.input };
   if (o.noMode) delete input.permission_mode;
@@ -124,6 +127,7 @@ await check("에픽 정책이 없거나 깨지면 에픽 대상과 에픽 출발
     assert.equal(bp.epics?.open, false, name);
     expect({ bp }, "deny", /에픽 정책을 읽지 못했거나/);
     expect({ bp, base: "dev", head: EPIC559 }, "deny", /에픽 정책을 읽지 못해/);
+    expect({ bp, base: "dev", head: "feat/RPL-700-x" }, "deny", /에픽 정책을 읽지 못해/);
   }
 });
 await check("비상 기준: 에픽과 platform-infra 를 모두 거부한다", () => {
@@ -171,10 +175,39 @@ await check("RPL-559 에픽 → dev: 보호 파일이 없어도 Owner 확인 창
 await check("RPL-559 에픽 → dev: 검수 기록이 없으면 확인 창도 뜨지 않는다", () => expect({ base: "dev", head: EPIC559, files: [DOC], comments: [] }, "deny", /검수 기록이 없습니다/));
 await check("등록 저장소에서 형식이 다른 에픽 → dev 는 거부", () => expect({ base: "dev", head: "epic/RPL-559-Identity-dynamodb" }, "deny", /에픽 형식이 다릅니다/));
 
+// ── 3-1. 커밋 이력으로 판정하는 에픽 예외 ─────────────────────────────
+await check("이력: Owner 확인 에픽의 커밋이 든 작업 브랜치 → dev 는 확인 창", () => {
+  for (const repo of [SVC, "ranikun-labs/harness-foundation-docs"]) expect({ repo, base: "dev", head: "feat/RPL-700-x", history: history(true) }, "ask", /RPL-559-identity-dynamodb.*DEC-178/s);
+});
+await check("이력: Owner 확인 에픽의 커밋이 든 작업 브랜치 → 다른 에픽은 거부", () => expect({ base: EPIC, history: history(true) }, "deny", /다른 에픽으로 병합할 수 없습니다/));
+await check("이력: Owner 확인 에픽의 커밋이 든 다른 에픽 → dev 는 확인 창", () => expect({ base: "dev", head: EPIC, history: history(true) }, "ask", /DEC-178/));
+await check("이력: 확인 창 조건(검수 기록·체크·같은 저장소)이 빠지면 거부", () => {
+  const c = { base: "dev", history: history(true) };
+  expect({ ...c, comments: [] }, "deny", /검수 기록이 없습니다/);
+  expect({ ...c, checks: NONE }, "deny", /체크/);
+  expect({ ...c, facts: { headRepo: "someone/platform-services" } }, "deny", /포크/);
+  expect({ ...c, input: { agent_id: "sub-1" } }, "deny", /하위 에이전트/);
+});
+await check("이력: 에픽 자신이 대상이거나 커밋이 없으면 기존 규칙 그대로 허용", () => {
+  expect({ base: EPIC559, history: null }, "pass");
+  expect({ base: "dev", comments: [] }, "pass");
+  expect({ base: "dev", head: EPIC }, "pass");
+});
+await check("이력: 읽기 실패·형식 이상은 다시 실행하도록 거부", () => {
+  for (const h of [null, {}, { [EPIC559]: null }, { [EPIC559]: { state: "read" } }, { [EPIC559]: { state: "read", contains: "false" } }]) {
+    for (const base of ["dev", EPIC]) expect({ base, history: h }, "deny", /다시 실행/);
+  }
+});
+await check("이력: 등록된 에픽 브랜치가 원격에 없으면 정책 항목을 정리하도록 안내하며 거부", () => expect({ base: "dev", history: { [EPIC559]: { state: "missing" } } }, "deny", /overrides 에서 이 항목을 정리/));
+
 // ── 4. platform-infra ────────────────────────────────────────────
 const infra = { repo: INFRA, base: "dev" };
 await check("platform-infra dev: 문서만 바꾸면 허용", () => expect({ ...infra, files: ["docs/a.md", "README.md"] }, "pass"));
 await check("platform-infra dev: .tf 는 확인 창", () => expect({ ...infra, files: ["docs/a.md", "environments/dev/main.tf"] }, "ask", /environments\/dev\/main\.tf/));
+await check("platform-infra dev: 확인 창은 허용 경로 밖 파일과 다른 보호 파일을 함께 보여 준다", () => {
+  const r = expect({ ...infra, files: ["docs/auth-guide.md", "docs/a.md", "a.tf"] }, "ask", /보호 확인 경로 2개/);
+  assert.match(r.why, /docs\/auth-guide\.md, a\.tf/);
+});
 await check("platform-infra dev: .tf 는 검수 기록·체크가 없으면 거부", () => {
   expect({ ...infra, files: ["a.tf"], comments: [] }, "deny", /검수 기록이 없습니다/);
   for (const checks of [RED, PENDING, NONE]) expect({ ...infra, files: ["a.tf"], checks }, "deny", /체크/);
@@ -197,9 +230,12 @@ await check("에픽: dev 동기화 PR 만 merge commit 을 허용한다", () => 
   expect({ method: "merge", epicSync: { headInSource: "behind", parentCount: 1 } }, "pass");
 });
 await check("에픽: 동기화가 아닌 merge commit 은 거부한다", () => {
-  for (const epicSync of [null, { headInSource: "ahead", parentCount: 1 }, { ...SYNC, firstInEpic: "ahead" }, { ...SYNC, secondInSource: "diverged" }, { ...SYNC, secondInSource: "ahead" }]) {
+  for (const epicSync of [NOT_SYNC, { headInSource: "ahead", parentCount: 1 }, { ...SYNC, firstInEpic: "ahead" }, { ...SYNC, secondInSource: "diverged" }, { ...SYNC, secondInSource: "ahead" }]) {
     expect({ method: "merge", epicSync }, "deny", /동기화 PR 에만/);
   }
+});
+await check("에픽: 동기화 여부를 읽지 못하면 병합 방식을 고르지 않고 다시 실행하도록 거부한다", () => {
+  for (const method of ["rebase", "merge"]) expect({ method, epicSync: null }, "deny", /다시 실행/);
 });
 await check("에픽: 동기화 PR 도 검수 기록과 체크가 필요하다", () => {
   expect({ method: "merge", epicSync: SYNC, comments: [] }, "deny", /검수 기록이 없습니다/);
@@ -217,7 +253,7 @@ await check("verifyMergeBoundary: platform-infra .tf 와 RPL-559 는 확인 창�
   }
 });
 await check("pr-finish: 에픽 동기화 PR 은 판정이 고른 merge 로, 일반 PR 은 rebase 로 요청한다", async () => {
-  for (const [epicSync, want] of [[SYNC, "merge"], [null, "rebase"]]) {
+  for (const [epicSync, want] of [[SYNC, "merge"], [NOT_SYNC, "rebase"]]) {
     const calls = [];
     const gh = (args) => {
       calls.push(args.join(" "));
@@ -226,7 +262,7 @@ await check("pr-finish: 에픽 동기화 PR 은 판정이 고른 merge 로, 일�
       if (args[1].endsWith("/status")) return JSON.stringify({ state: "pending", statuses: [] });
       return JSON.stringify({ state: "open", mergeable: true, title: "t", head: { sha: HEAD }, base: { ref: EPIC, sha: BASE_SHA } });
     };
-    const verifyBoundary = ({ repo, pr, sha, base, baseSha }) => ({ ...verifyMergeBoundary({ repo, pr, sha, base, baseSha, branchPolicy: file, policy, checksByCaller: true, listComments: () => [rec()], facts: { headSha: HEAD, baseRef: EPIC, baseSha: BASE_SHA, headRepo: SVC, baseRepo: SVC, headRef: "feat/x", files: [CODE], epicSync } }), branchPolicy: file });
+    const verifyBoundary = ({ repo, pr, sha, base, baseSha }) => ({ ...verifyMergeBoundary({ repo, pr, sha, base, baseSha, branchPolicy: file, policy, checksByCaller: true, listComments: () => [rec()], facts: { headSha: HEAD, baseRef: EPIC, baseSha: BASE_SHA, headRepo: SVC, baseRepo: SVC, headRef: "feat/x", files: [CODE], epicSync, epicHistory: history(false) } }), branchPolicy: file });
     const r = await finishPr({ repo: SVC, pr: PR, sha: HEAD, timeoutMin: 1 }, { gh, verifyBoundary, sleep: async () => {} });
     assert.equal(r.merged, true, r.message);
     assert.ok(calls.at(-1).includes(`merge_method=${want} `), calls.at(-1));
@@ -239,10 +275,12 @@ const s = JSON.parse(process.env.STUB);
 const ep = process.argv[3] ?? "";
 const repo = { full_name: "${SVC}" };
 const out = (v) => process.stdout.write(typeof v === "string" ? v : JSON.stringify(v));
-if (ep.includes("/matching-refs/")) out([]);
+if (ep.includes("/matching-refs/heads/epic/")) out([{ ref: "refs/heads/${EPIC559}" }]);
+else if (ep.includes("/matching-refs/")) out([]);
+else if (ep.includes("per_page=100&page=") && ep.includes("/compare/")) out({ total: 0, shas: [] });
 else if (ep.includes("/git/commits/")) { if (s.fail) process.exit(1); out(s.parents); }
-else if (ep.includes("/compare/dev...${HEAD}")) out(s.headInDev ?? "diverged");
-else if (ep.includes("/compare/dev...")) out(s.second ?? "behind");
+else if (ep.includes("/compare/refs%2Fheads%2Fdev...${HEAD}")) out(s.headInDev ?? "diverged");
+else if (ep.includes("/compare/refs%2Fheads%2Fdev...")) out(s.second ?? "behind");
 else if (ep.includes("/compare/")) out("ahead");
 else if (ep.endsWith("/files")) out("${CODE}\\t\\n");
 else if (ep.includes("/comments")) out([${JSON.stringify(rec())}]);
@@ -268,6 +306,84 @@ await check("읽기 경로: 동기화 병합 커밋은 두 경로 모두 merge �
   assert.equal(decide({ fail: true }), "deny");
   assert.equal(prMergeFacts(SVC, PR, tmp, envFor({ base: "dev" })).epicSync, null);
 });
+
+// ── 8. 이력 읽기: 실제 git 이력 위에서 두 읽기 경로를 지난다 ──────────────────────────────
+{
+  const repoDir = path.join(tmp, "repo");
+  const bin = path.join(tmp, "bin");
+  fs.mkdirSync(repoDir);
+  fs.mkdirSync(bin);
+  const git = (...a) => execFileSync("git", ["-C", repoDir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  const commit = (m) => { git("commit", "-q", "--allow-empty", "-m", m); return git("rev-parse", "HEAD"); };
+  git("init", "-q", "-b", "dev");
+  const d0 = commit("d0");
+  git("checkout", "-q", "-b", EPIC559);
+  const e1 = commit("e1");
+  commit("e2");
+  git("checkout", "-q", "dev");
+  commit("d1");
+  git("checkout", "-q", EPIC559);
+  git("merge", "-q", "--no-ff", "-m", "sync", "dev");
+  git("checkout", "-q", "dev");
+  const d2 = commit("d2");
+  const on = (start, m, mergeDev = false) => {
+    git("checkout", "-q", "--detach", start);
+    const c = commit(m);
+    if (!mergeDev) return c;
+    git("merge", "-q", "--no-ff", "-m", "merge dev", "dev");
+    return git("rev-parse", "HEAD");
+  };
+  const heads = { part: e1, partPlus: on(e1, "x1"), crossed: on(e1, "x2", true), clean: on(d2, "y1"), old: on(d0, "y2"), oldSynced: on(d0, "y3", true) };
+  let many = on(d2, "z0");
+  for (let i = 1; i < 130; i++) many = commit(`z${i}`);
+  heads.many = many;
+  assert.equal(git("merge-base", "--all", EPIC559, heads.crossed).split("\n").length, 2, "공통 조상이 여러 개인 이력이어야 한다");
+  fs.writeFileSync(path.join(bin, "gh"), `#!/usr/bin/env node
+const { execFileSync } = require("node:child_process");
+const s = JSON.parse(process.env.STUB);
+const ep = process.argv[3] ?? "";
+const git = (...a) => execFileSync("git", ["-C", ${JSON.stringify(repoDir)}, ...a], { encoding: "utf8" }).trim();
+const repo = { full_name: "${SVC}" };
+const out = (v) => process.stdout.write(typeof v === "string" ? v : JSON.stringify(v));
+const cmp = /compare\\/(.+)\\.\\.\\.([^?]+)\\?per_page=100&page=(\\d+)/.exec(ep);
+if (ep.includes("/matching-refs/heads/epic/")) { if (s.refs === "fail") process.exit(1); out(s.refs ?? [{ ref: "refs/heads/${EPIC559}" }]); }
+else if (ep.includes("/matching-refs/")) out([]);
+else if (cmp) {
+  if (s.compare === "fail") process.exit(1);
+  const all = git("rev-list", decodeURIComponent(cmp[1]) + ".." + decodeURIComponent(cmp[2])).split("\\n").filter(Boolean);
+  const from = (Number(cmp[3]) - 1) * 100;
+  out({ total: all.length, shas: s.compare === "short" ? all.slice(from, from + 100).slice(1) : all.slice(from, from + 100) });
+}
+else if (ep.includes("/git/commits/")) out(["${BASE_SHA}"]);
+else if (ep.includes("/compare/")) out("diverged");
+else if (ep.endsWith("/files")) out("${CODE}\\t\\n");
+else if (ep.includes("/comments")) out([{ author_association: "MEMBER", body: "Review: MERGE_READY\\nHEAD: " + s.head + "\\nWriter: w\\nReviewer: r" }]);
+else if (ep.includes("/check-runs")) out(${JSON.stringify(GREEN)});
+else out({ state: "open", title: "t", user: { login: "w" }, mergeable: true, mergeable_state: "clean", changed_files: 1,
+  base: { ref: s.base ?? "dev", sha: "${BASE_SHA}", repo }, head: { ref: "feat/x", sha: s.head, repo } });
+`, { mode: 0o755 });
+  const decide = (head, s = {}) => {
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, STUB: JSON.stringify({ head, ...s }) };
+    const seq = prMergeFacts(SVC, PR, tmp, env, { epics: [EPIC559] });
+    const par = prefetchMergeFacts(SVC, PR, head, tmp, env, { epics: [EPIC559] })?.facts;
+    assert.ok(seq && par, "PR 사실을 읽어야 한다");
+    assert.deepEqual(par.epicHistory, seq.epicHistory);
+    const input = { tool_name: "Bash", cwd: tmp, permission_mode: "default", tool_input: { command: `gh api -X PUT repos/${SVC}/pulls/${PR}/merge -f merge_method=rebase -f sha=${head}` } };
+    return evaluateMergeBoundaryGuard(input, env, { branchPolicy: file, delta: policy.delta })?.hookSpecificOutput.permissionDecision ?? "pass";
+  };
+  await check("이력 읽기: 에픽 커밋이 하나라도 있으면 찾는다(dev 를 따로 병합해 공통 조상이 여러 개인 경우 포함)", () => {
+    for (const k of ["part", "partPlus", "crossed"]) {
+      assert.equal(decide(heads[k]), "ask", k);
+      assert.equal(decide(heads[k], { base: EPIC }), "deny", k);
+    }
+  });
+  await check("이력 읽기: 정상 dev PR 은 오탐하지 않는다(오래된 시작점·dev 병합·커밋 100개 초과 포함)", () => {
+    for (const k of ["clean", "old", "oldSynced", "many"]) assert.equal(decide(heads[k]), "pass", k);
+  });
+  await check("이력 읽기: 조회 실패·불완전한 목록·브랜치 없음은 정상 PR 도 거부", () => {
+    for (const s of [{ compare: "fail" }, { compare: "short" }, { refs: "fail" }, { refs: {} }, { refs: [] }]) assert.equal(decide(heads.clean, s), "deny", JSON.stringify(s));
+  });
+}
 
 fs.rmSync(tmp, { recursive: true, force: true });
 assert.deepEqual(failures, [], `RPL-629 실패 ${failures.length}건`);

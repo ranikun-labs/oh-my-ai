@@ -15,7 +15,7 @@
 // 알려진 한계: Claude PreToolUse(Bash)에만 연결된다(Codex는 pr-finish 경로만). node·python 등 다른 인터프리터 안에서
 // 실행되는 gh는 보지 않는다.
 import { execFileSync } from "node:child_process";
-import { OWNER_CONFIRM_CODE, DEFAULT_POLICY_PATH, SYNC_MERGE_METHOD, budgetTimeout, checksProblem, classifyMergeBase, epicSyncProblem, harnessSnapshot, isValidRepo, listCheckRuns, loadBranchPolicy, loadDeltaPolicy, prefetchMergeFacts, pureSyncVerdict, requiredReviewProblem, verifyMergeBoundary } from "./merge-boundary.mjs";
+import { OWNER_CONFIRM_CODE, DEFAULT_POLICY_PATH, SYNC_MERGE_METHOD, budgetTimeout, checksProblem, classifyMergeBase, epicSyncProblem, harnessSnapshot, isValidRepo, listCheckRuns, loadBranchPolicy, loadDeltaPolicy, ownerConfirmEpics, prefetchMergeFacts, pureSyncVerdict, requiredReviewProblem, verifyMergeBoundary } from "./merge-boundary.mjs";
 
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 // 래퍼별로 값을 받는 옵션만 나눈다(sudo -n 은 값이 없다. 전역 집합으로 두면 gh 가 건너뛰어진다).
@@ -543,7 +543,7 @@ export function evaluateMergeBoundaryGuard(hookInput, env = process.env, deps = 
       // RPL-495 후속: base 를 한 번 정한다. 통합 브랜치가 아니면(main·그 밖·조회 실패) 영수증과 무관하게 거부한다.
       // RPL-533 #644 1b: PR 상세 읽기는 facts 한 번으로 모은다(base 이름·base SHA 를 따로 조회하지 않는다).
       // RPL-533 Delta N-3: PR 사실은 자식 프로세스에서 동시에 읽는다. 필수 읽기 실패는 정책 거부가 아니라 조회 실패로 먼저 말한다(N-4).
-      const pre = deps.prFacts ? { facts: deps.prFacts(t) ?? null } : prefetchMergeFacts(t.repo, t.pr, t.sha, cwd, env);
+      const pre = deps.prFacts ? { facts: deps.prFacts(t) ?? null } : prefetchMergeFacts(t.repo, t.pr, t.sha, cwd, env, { epics: ownerConfirmEpics(t.repo, branchPolicy) });
       const factsEarly = pre?.facts ?? null;
       if (!factsEarly) return denyOutput(`${t.repo}#${t.pr}: GitHub 조회 실패 또는 시간 초과로 PR 사실을 확인하지 못했습니다. 정책 거부가 아니므로 다시 실행하세요(fail-closed)`);
       // 읽기 성공분만 넘긴다. 없는 값은 기존 읽기 경로가 다시 읽고, 그때도 실패하면 fail-closed 로 거부한다.
@@ -582,7 +582,8 @@ export function evaluateMergeBoundaryGuard(hookInput, env = process.env, deps = 
       }
       if (isSyncMerge && toEpic) {
         const problem = epicSyncProblem(facts);
-        if (problem) return syncDeny(problem);
+        // 사실을 못 읽은 경우는 아래 verifyMergeBoundary 가 다시 실행하라는 안내로 거부한다.
+        if (problem && facts.epicSync) return syncDeny(problem);
       } else if (isSyncMerge) {
         let delta = null;
         try {
