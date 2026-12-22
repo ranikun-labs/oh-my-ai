@@ -316,7 +316,16 @@ Steps 8 and 9 use the same write path as `apply` (`replaceActivePolicy` in `scri
 - `approved_by` remains a declaration. The code checks presence and format only.
 - `apply` and `rollback` are unchanged and still need a TTY. `install-approved` is the only non-interactive write path. `trust-source` is TTY-gated like `apply`.
 
-**Cloud session start:** `scripts/cloud-setup-model-policy.sh` runs `model-policy.mjs trusted-source --field branch`, then `git fetch origin +refs/heads/<branch>:refs/remotes/origin/<branch>` in the policy repo, then `install-approved` for `policy/model-policy.v5.3.json`. The policy repo defaults to the sibling `../ai-instructions` checkout and can be overridden with `AI_INSTRUCTIONS_DIR` (and the file with `AI_INSTRUCTIONS_POLICY_FILE`). With no trusted source, or if the repo is missing, not a git repo, origin does not match, or the fetch fails, it prints `skip` and exits 0. A denied install also exits 0 with the reason printed, so session start never fails because of the policy. Fail-closed still holds: without an installed ACTIVE policy the guard denies execution (`POLICY_MISSING`).
+**Cloud setup:** `scripts/cloud-setup-model-policy.sh` (called by `make install-shared` in a Cloud session) does this, in order:
+
+1. Find the policy repo. With `AI_INSTRUCTIONS_DIR` set, only that path. Otherwise the first git repository among the sibling `../ai-instructions`, `$CLAUDE_PROJECT_DIR/ai-instructions` and `/home/user/ai-instructions`. The found repo must still match the trusted source; a mismatch is refused and no other candidate is tried.
+2. Run `trusted-source --field branch`, then `git fetch origin +refs/heads/<branch>:refs/remotes/origin/<branch>`.
+3. Choose the policy file: `AI_INSTRUCTIONS_POLICY_FILE` if set, else `policy/model-policy.json` if the trusted ref has it, else `policy/model-policy.v5.3.json`.
+4. Create a temporary detached worktree of `refs/remotes/origin/<branch>` with a unique name, and run `install-approved` against it. The worktree is removed on every exit, including a refused install (RPL-502).
+
+The worktree exists because the user's checkout is often on another branch, where the approved file is missing or older; check 4 (`INSTALL_WORKTREE_MISMATCH`) then refused a valid approval. No check is relaxed: all of them run against the worktree. The user's checkout, branch and index are not touched, and local edits there have no effect on the install. Only a forced kill (`SIGKILL`) can leave the temporary worktree behind.
+
+With no trusted source, or if the repo is missing, not a git repo, origin does not match, or the fetch fails, it prints `skip` and exits 0. A denied install also exits 0 with the reason printed, so session start never fails because of the policy. Nothing retries a failed run at session start. Fail-closed still holds: without an installed ACTIVE policy the guard denies execution (`POLICY_MISSING`).
 
 Example registration (generic; use your own host, owner, repo and branch):
 
