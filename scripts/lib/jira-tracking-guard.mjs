@@ -123,6 +123,25 @@ function readBacktick(s, start) {
   return { body: s.slice(start, j), end: j + 1 };
 }
 
+// Whether `word`, ending right before the `>` at s[i], is a file descriptor: bare digits or `{name}`, unquoted and standing alone.
+// `x2>f` or `'2'>f` keeps its 2 as an argument.
+function isDescriptor(s, i, word) {
+  if (s[i] !== ">" || word === null || !/^(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\})$/u.test(word)) return false;
+  const start = i - word.length;
+  return s.slice(start, i) === word && (start === 0 || /[\s;|&()]/u.test(s[start - 1]));
+}
+
+// Whether these words already name a git subcommand, so a later word is an argument of it.
+function hasGitSubcommand(words) {
+  const git = words.findIndex(token => baseName(token) === "git");
+  if (git === -1) return false;
+  for (let k = git + 1; k < words.length; k += 1) {
+    if (GIT_OPTS_WITH_VALUE.has(words[k])) k += 1;
+    else if (!words[k].startsWith("-")) return true;
+  }
+  return false;
+}
+
 // Returns { commands: string[][], bodies: string[], terminators: string[] }. Words are dequoted.
 // terminators[k] is the operator that ended commands[k]: "&&", "||", ";", "|", "&", "(", ")", "\n", or "end" for the last.
 //
@@ -131,6 +150,8 @@ function readBacktick(s, start) {
 // parser cannot settle (expansion in the file name, no file name, process substitution) is kept as one extra word at the END of
 // its command, so a push still sees it as a refspec and is refused (fail closed). A command with --no-verify keeps all of its
 // redirections the same way: that combination was refused before, and leaving it out must not open it.
+// A descriptor of two or more digits, or `{name}`, is dropped before the git subcommand, so the push behind it is seen. After the
+// subcommand it stays in place as one word (`10>file`): dash reads it as an argument, and the push is judged as strictly as before.
 // push-guard uses the same option, so both guards judge the same words. It is off by default (ci-watch reads the plain words).
 export function parseShellCommands(input, { dropRedirects = false } = {}) {
   const s = String(input ?? "");
@@ -140,10 +161,15 @@ export function parseShellCommands(input, { dropRedirects = false } = {}) {
   let words = [];
   let word = null;
   let redirect = null; // redirection still waiting for its file name, as text
+  let redirectInPlace = false; // the pending redirection stays a word where it was written (see above)
   let redirects = []; // finished redirections of the current command: { text, settled }
   const endWord = () => {
     if (word === null) return;
     if (redirect === null) words.push(word);
+    else if (redirectInPlace) {
+      words.push(redirect + word.replaceAll(DYN, "$"));
+      if (word.includes(DYN)) words.dynamicRedirect = true;
+    }
     // The expansion mark is shown as "$": a NUL in a branch name makes the later git lookup throw, and a guard fault allows the call.
     else redirects.push({ text: redirect + word.replaceAll(DYN, "$"), settled: !word.includes(DYN), dynamic: word.includes(DYN) });
     redirect = null;
@@ -163,14 +189,14 @@ export function parseShellCommands(input, { dropRedirects = false } = {}) {
   let i = 0;
   while (i < s.length) {
     const c = s[i];
-    // A `<`-led operator (`<>`) or a `{name}>` prefix is not settled here: it stays a word, as before.
-    if (dropRedirects && (c === ">" || (c === "&" && s[i + 1] === ">")) && !/<$|^\{.*\}$/u.test(word ?? "")) {
+    // A `<`-led operator (`<>`) or a quoted `{name}` before `>` is not settled here: it stays a word, as before.
+    if (dropRedirects && (c === ">" || (c === "&" && s[i + 1] === ">")) && (isDescriptor(s, i, word) || !/<$|^\{.*\}$/u.test(word ?? ""))) {
       const op = /^(?:&>>|&>|>>|>\||>&|>)/u.exec(s.slice(i, i + 3))[0];
-      // Only one bare digit, standing alone right before `>`, is a file descriptor. `x2>f` or `'2'>f` keeps its 2 as an argument.
-      const isFd = c === ">" && redirect === null && /^[0-9]$/u.test(word ?? "") && /^(?:|[\s;|&()])[0-9]$/u.test(s.slice(Math.max(0, i - 2), i));
+      const isFd = redirect === null && isDescriptor(s, i, word);
       const fd = isFd ? word : "";
       if (isFd) word = null;
       endRedirect();
+      redirectInPlace = fd.length > 1 && hasGitSubcommand(words);
       redirect = fd + op;
       i += op.length;
       continue;
@@ -896,6 +922,7 @@ function resolvePushTarget(where, target, headBranch) {
 // RPL-392: the owner of a push remote, read from the URL git would push to (the pushurl when one is set, as the pre-push hook
 // receives it). A name that does not resolve and is not a URL stays unknown (null), which cloud enforcement applies to.
 function pushOwnerOf(where, remote) {
+  if (remote.includes(DYN)) return null; // RPL-392: an expanded remote is unknown, and git cannot be asked for it (NUL argument)
   const url = gitQuery(["remote", "get-url", "--push", remote], where);
   if (url !== null) return remoteOwnerOf(url);
   return /[:/@]/u.test(remote) ? remoteOwnerOf(remote) : null;
@@ -1071,7 +1098,7 @@ function resolveSrcSha(where, src) {
 // show-ref on the full remote-tracking name, so a tag with the same name cannot stand in for it.
 // RPL-392 (round 4): both ends are fixed to SHAs first (src via resolveSrcSha, dst via show-ref), then rev-list runs on the SHAs.
 function newCommitsCarryKeys(where, src, dst, remote) {
-  if (!src || !dst || !remote) return false;
+  if (!src || !dst || !remote || `${src}${dst}${remote}`.includes(DYN)) return false;
   const srcSha = resolveSrcSha(where, src);
   if (srcSha === null) return false;
   const dstSha = gitQuery(["show-ref", "--verify", "--hash", `refs/remotes/${remote}/${dst}`], where);
@@ -1142,6 +1169,12 @@ function branchNameVerdicts(target, ctx) {
     // RPL-392 review (fail closed): a name the guard cannot read is blocked, never passed.
     if (!name) {
       out.push({ deny: `${target.action} 대상 브랜치 이름을 알 수 없어 차단합니다 (RPL-392). 리터럴 브랜치 이름으로 다시 실행하세요 (예: \`git push -u origin <type>/RPL-<번호>-<설명>\`).` });
+      continue;
+    }
+    // RPL-392: a name with a shell expansion is unknown. It is refused before any git lookup: the lookup throws on the expansion
+    // mark (NUL), and a guard fault allows the call.
+    if (name.includes(DYN)) {
+      out.push({ deny: `${target.action} 대상 브랜치 이름에 셸 변수·치환이 있어 확정할 수 없으므로 차단합니다 (RPL-392): \`${name.replaceAll(DYN, "$…")}\`. 변수 없이 리터럴 브랜치 이름으로 다시 실행하세요 (${BRANCH_NAME_EXAMPLE}).` });
       continue;
     }
     if (target.deleted?.includes(name) || isTagTarget(name, ctx.where)) continue;

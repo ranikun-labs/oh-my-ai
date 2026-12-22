@@ -41,7 +41,7 @@ const base = (t) => String(t).split("/").pop();
 const isAssignment = (t) => /^[A-Za-z_][A-Za-z0-9_]*=/u.test(t);
 // 붙여 쓴 리다이렉션(`master>/dev/null`)을 떼어낸다 (검수 1차 MINOR 3).
 // bash는 단어 전체가 숫자일 때만 fd 번호로 읽으므로 `feat/x2>/dev/null`의 `2`는 브랜치 이름이다 (검수 2차 MINOR 4).
-const stripRedirect = (t) => (/^[0-9]*[<>]/u.test(t) ? "" : String(t).replace(/[<>].*$/u, ""));
+const stripRedirect = (t) => (/^(?:[0-9]*|\{[^{}]*\})[<>]/u.test(t) ? "" : String(t).replace(/[<>].*$/u, ""));
 // 단독 리다이렉션 연산자(`>`, `2>`, `>>`, `<`)는 다음 단어(파일)를 함께 소비한다 (검수 2차 MINOR 3).
 const isBareRedirect = (t) => /^[0-9]*(>>?|<|>\|)$/u.test(t);
 const GIT_REPO_ENV = /^(GIT_DIR|GIT_WORK_TREE)=/u;
@@ -142,13 +142,14 @@ export function analyzePush(args) {
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i];
     if (isBareRedirect(a)) { i += 1; continue; }
-    if (a === "--") { positional.push(...args.slice(i + 1).filter((x) => !isBareRedirect(x))); break; }
+    if (a === "--") { positional.push(...args.slice(i + 1).filter((x) => !isBareRedirect(x)).map(stripRedirect).filter(Boolean)); break; }
     if (a === "--force" || a === "-f") flags.force = true;
     else if (a.startsWith("--force-with-lease") || a === "--force-if-includes") flags.lease = true;
     else if (a === "--delete" || a === "-d") flags.del = true;
     else if (a === "--mirror") flags.mirror = true;
     else if (a === "--all" || a === "--branches") flags.all = true;
-    else if (/^-[a-zA-Z]+$/u.test(a) && a.includes("f")) flags.force = true; // 묶음 짧은 옵션(-uf 등)
+    // 묶음 짧은 옵션(-uf 등). RPL-392: 숫자 옵션이 섞여도 읽는다. `o` 뒤는 push-option 값이라 새 판정에서 뺀다.
+    else if ((/^-[a-zA-Z]+$/u.test(a) && a.includes("f")) || /^-[^-o]*f/u.test(a)) flags.force = true;
     else if (a === "-o" || a === "--push-option" || a === "--repo" || a === "--receive-pack" || a === "--exec") i += 1;
     else if (!a.startsWith("-")) {
       const cleaned = stripRedirect(a);

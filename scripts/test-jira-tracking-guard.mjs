@@ -999,6 +999,9 @@ const redirectAllowed = [
   `git push --force-with-lease=feat/RPL-1-x:${"a".repeat(40)}>/tmp/o origin HEAD:feat/RPL-1-x`,
   // Passed before the fix only because the guard did not see a push at all; now it is seen and judged.
   `2>&1 ${redirectPush}`, `> /tmp/o ${redirectPush}`, "git 2>&1 push -u origin HEAD:feat/RPL-1-x",
+  ...["10>/tmp/o", "{fd}>/tmp/o", "10>&1"].flatMap(fd => [`${fd} ${redirectPush}`, `git ${fd} push -u origin HEAD:feat/RPL-1-x`]),
+  // An expansion outside the destination name is not a branch name.
+  "git push -u $REMOTE HEAD:feat/RPL-1-x", "git push origin $SHA:feat/RPL-1-x", "echo $X 10>o", "gh pr view $X 2>&1 | tail -3",
 ];
 const redirectDenied = [
   // Protected branches, keyless names, force, --no-verify.
@@ -1026,11 +1029,19 @@ const redirectDenied = [
   `${redirectPush} master 2>&1`, `${redirectPush} 2>&1 feat/x`, `${redirectPush} > x feat/x`,
   // A digit is a file descriptor only when it is bare and touches the operator.
   "git push origin 2 > x", "git push origin 2>x", `${redirectPush} 2 > x`, `${redirectPush} '2'>x`, `${redirectPush} \\2>x`, `${redirectPush} 22>x`, "git push origin feat/x2>/dev/null",
+  // A descriptor of two or more digits, or a named one, before the subcommand used to hide the push (FAIL->PASS).
+  ...["10>x", "{fd}>x", "10>&1"].flatMap(fd => [`${fd} git push origin feat/x`, `git ${fd} push origin feat/x`, `A=1 ${fd} git push -f origin feat/RPL-1-x`]),
+  `10>$F ${redirectPush}`, `${redirectPush} 10>x`,
+  // An expansion in the destination made the git lookup throw, and the fault allowed the push (FAIL->PASS).
+  "git push origin HEAD:feat/RPL-1-$X", "git push origin feat/RPL-1-`date`", "git push origin $X", "git push origin --delete feat/RPL-1-$X", "git push $REMOTE feat/x",
 ];
 for (const cloud of [false, true]) {
   const options = { branch: "feat/RPL-1-x", optedIn: true, cloud };
   // jiraPreToolUsePayload is the hook path: an internal fault there allows the call, so a throw counts as "not denied".
   const refused = command => denied(jiraPreToolUsePayload(bash(command), { options })) || denied(evaluatePushGuard(bash(command), { resolveBranch: () => "feat/RPL-1-x" }));
+  // The refusal is a decision with guidance, not a guard fault.
+  const expanded = jiraPreToolUsePayload(bash("git push origin HEAD:feat/RPL-1-$X"), { options });
+  if (!denied(expanded) || !/리터럴 브랜치 이름/u.test(expanded.hookSpecificOutput.permissionDecisionReason)) nameFailures.push(`expanded name (cloud=${cloud}): ${JSON.stringify(expanded)}`);
   for (const command of redirectAllowed) if (refused(command)) nameFailures.push(`redirect (cloud=${cloud}) must pass: ${command}`);
   for (const command of redirectDenied) if (!refused(command)) nameFailures.push(`redirect (cloud=${cloud}) must be denied: ${command}`);
 }
