@@ -125,16 +125,93 @@ S2의 거부 사유는 계정 존재를 드러내지 않으려고 "미인증"이
 
 ### S10. Dev AI에서 Claude 연결 해제
 
-기대값: 화면에 **"완료"가 뜬 뒤의 첫 요청부터** access와 refresh가 모두 거부된다. 허용 지연은 없다.
+두 가지를 따로 판정한다. **둘 다 합격이어야 S10이 합격이다.** 결과의 `parts`에 각각 나온다.
 
-근거: MCP 서버는 요청마다 저장된 연결 기록을 캐시 없이 강한 일관성으로 다시 읽는다(`server/oauth/verify-access.mjs`의 grant 확인, `server/oauth/dynamo-adapter.mjs`의 `createDynamoReadStore`). 해제는 그 기록에 폐기 표시를 쓰고 다시 읽어 확인한 뒤에만 "완료"를 낸다(`server/oauth/disconnect.mjs`).
+| 판정 | 뜻 | 근거 |
+|---|---|---|
+| 접근 차단 (`accessBlocked`) | 해제 직전에는 되던 도구가 해제 뒤 앱에서 안 된다 | 사람이 앱에서 본 것 (`observed`) |
+| 해제 증명 (`disconnectProof`) | 시험한 그 연결이 이번 해제로 폐기됐다 | 저장된 기록을 해제 전후로 읽은 값 |
 
-1. Claude에서 도구가 되는 것을 확인한다. **마지막 연결·갱신 뒤 30분 안에 한다.** 넘으면 단순 만료와 구분되지 않는다.
-2. 웹 `/connect` → "연결 해제 시작" → 로그인 → "완료"를 확인한다.
-3. 1분 안에 Claude에서 도구를 다시 쓴다. 실패하고 다시 연결을 요구해야 한다.
-4. 서버 기록 확인(`serverRecordConfirmed`): 운영자가 `/mcp` 401(기존 access 거부)과 `/token` 400 `invalid_grant`(refresh 거부)를 서버 기록에서 각각 찾는다.
-   - **현재 이 확인은 할 수 없다.** `server/src`·`server/oauth`·`server/deploy`에는 요청별 상태 코드를 남기는 로그가 없다. 있는 `console.log`는 폐기 재시도·드레인 경로뿐이다.
-   - 따라서 S10은 서버 기록 항목이 채워질 수 없어 **실행 안 함(NOT_RUN)으로 남고, 6절의 남은 막힘**이다. 요청 기록을 남기는 수단이 정해지기 전까지 S10을 합격으로 적지 않는다.
+- 접근 차단만으로는 이유를 알 수 없다(만료·장애일 수도 있다). 해제 증명만으로는 앱에서 막혔는지 알 수 없다.
+- 두 판정 모두 access와 refresh 중 무엇이 거부됐는지는 구분하지 않는다. 토큰이 즉시 무효가 된다고 말하는 근거로 쓰지 않는다.
+
+순서
+
+1. 운영자가 아래 읽기 명령을 준비한다(함수 정의와 변수 입력까지).
+2. Claude에서 도구가 되는 것을 확인한다. **마지막 연결·갱신 뒤 30분 안에 한다.** 넘으면 단순 만료와 구분되지 않는다.
+3. 바로 `before`를 실행한다.
+4. `date +%s`로 시작 시각(`startedAt`)을 적고, 웹 `/connect` → "연결 해제 시작" → 로그인 → "완료"를 확인한다. 완료를 본 시각(`completedAt`)도 적는다.
+5. 1분 안에 Claude에서 도구를 다시 쓴다. 실패하고 다시 연결을 요구해야 한다. 결과가 나오면 `status`를 `FAIL`로 적는다.
+6. `after`를 실행한다. **그 전에 다시 연결하지 않는다.** 다시 연결하면 새 연결이 살아 있어 증명이 되지 않는다.
+7. `before`·`after`가 출력한 값과 두 시각을 입력 파일의 `disconnectProof`에 옮긴다.
+
+읽기 명령 (bash, `aws`·`jq` 필요). `get-item`과 `query`만 쓴다. 계정·연결 식별자는 셸 변수에만 두고, 화면에는 개수·참거짓·시각만 나온다. 오류 원문에는 계정 번호가 들어갈 수 있어 출력하지 않는다. 결과 파일·메모·PR에 식별자를 적지 않는다. 끝나면 셸을 닫는다.
+
+```bash
+# 값은 화면에 나오지 않게 입력한다. 동의 테이블을 따로 두지 않았으면 두 테이블 이름이 같다.
+read -rsp "accountId: " ACCOUNT_ID; echo; read -rsp "clientId: " CLIENT_ID; echo
+read -rp "토큰 테이블: " TOKEN_TABLE; read -rp "동의 테이블: " CONSENT_TABLE
+
+get() { # 테이블 키 속성목록. 읽기 실패는 "없음"과 구분해 실패로 끝낸다.
+  local out
+  out=$(aws dynamodb get-item --consistent-read --output json --table-name "$1" --key "$(jq -nc --arg p "$2" '{pk:{S:$p}}')" --projection-expression "$3" 2>/dev/null) || return 1
+  [ -n "$out" ] && printf '%s' "$out" || printf '{}'
+}
+scan_grants() { # CONSENT, LIVE(살아 있는 연결 수), LIVE_ID를 채운다
+  local g ids row
+  CONSENT=$(get "$CONSENT_TABLE" "Consent#$ACCOUNT_ID#$CLIENT_ID" "grantIds,disconnectId,disconnectedAt") || return 1
+  ids=$(jq -r '.Item.grantIds.SS[]?' <<<"$CONSENT") || return 1
+  LIVE=0; LIVE_ID=
+  for g in $ids; do
+    row=$(get "$TOKEN_TABLE" "Grant#$g" "pk,revoked") || return 1
+    if jq -e '.Item != null and .Item.revoked == null' <<<"$row" >/dev/null; then LIVE=$((LIVE + 1)); LIVE_ID=$g; fi
+  done
+}
+unused_tokens() { # 연결 하나의 쓰지 않은 토큰 기록 수. 이미 쓴 refresh 기록은 해제 뒤에도 남는 것이 정상이라 세지 않는다.
+  local pks pk row n=0
+  pks=$(aws dynamodb query --output json --table-name "$TOKEN_TABLE" --index-name grantId-index --key-condition-expression "grantId = :g" --expression-attribute-values "$(jq -nc --arg g "$1" '{":g":{S:$g}}')" --projection-expression pk 2>/dev/null) || return 1
+  pks=$(jq -r '.Items[]?.pk.S | select(startswith("AccessToken#") or startswith("RefreshToken#"))' <<<"$pks") || return 1
+  for pk in $pks; do
+    row=$(get "$TOKEN_TABLE" "$pk" "pk,consumed") || return 1
+    if jq -e '.Item != null and .Item.consumed == null' <<<"$row" >/dev/null; then n=$((n + 1)); fi
+  done
+  echo "$n"
+}
+before() {
+  local n
+  GRANT_ID=; OLD_DISCONNECT=
+  scan_grants || { echo "읽기 실패"; return 1; }
+  [ "$LIVE" -eq 1 ] || { echo "살아 있는 연결 수: $LIVE (1이어야 한다)"; return 1; }
+  GRANT_ID=$LIVE_ID; OLD_DISCONNECT=$(jq -r '.Item.disconnectId.S // ""' <<<"$CONSENT")
+  n=$(unused_tokens "$GRANT_ID") || { echo "읽기 실패"; GRANT_ID=; return 1; }
+  jq -n --argjson n "$n" --argjson t "$(date +%s)" '{liveGrantsBefore: 1, unusedTokensBefore: $n, readBeforeAt: $t}'
+}
+after() {
+  local n t row
+  [ -n "$GRANT_ID" ] || { echo "before를 먼저 실행한다"; return 1; }
+  t=$(date +%s)
+  scan_grants && row=$(get "$TOKEN_TABLE" "Grant#$GRANT_ID" "pk,revoked,consentedAt") && n=$(unused_tokens "$GRANT_ID") || { echo "읽기 실패"; return 1; }
+  jq -n --argjson c "$CONSENT" --argjson r "$row" --argjson live "$LIVE" --argjson n "$n" --argjson t "$t" --arg g "$GRANT_ID" --arg old "$OLD_DISCONNECT" '{
+    liveGrantsAfter: $live, unusedTokensAfter: $n,
+    sameGrantAfter: ($r.Item != null and (($c.Item.grantIds.SS // []) | index($g)) != null),
+    grantRevokedAfter: ($r.Item.revoked.BOOL == true),
+    disconnectIdChanged: (($c.Item.disconnectId.S // "") as $d | $d != "" and $d != $old),
+    readAfterAt: $t,
+    grantConsentedAt: ($r.Item.consentedAt.N // "0" | tonumber),
+    recordedDisconnectAt: ($c.Item.disconnectedAt.N // "0" | tonumber)}'
+}
+```
+
+해제 증명의 판정 (실행기 `judgeDisconnectProof`)
+
+- 합격: 해제 전에 살아 있는 연결이 1개였고, 같은 연결에 폐기 표식이 생겼고, 새 해제 작업 기록(`disconnectId`)이 생겼고, 그 시각이 시작과 완료 사이(시계 차이 10초 허용)이고, 쓰지 않은 토큰 기록이 0건이다.
+- 불합격: "완료" 뒤에 읽었는데 그 연결에 폐기 표식이 없다.
+- 실행 안 함: 값이 빠졌거나, 시각 순서가 맞지 않거나, 다른 연결이거나, 새 해제 작업 기록이 없거나, 토큰 기록이 남아 있다. 토큰 기록은 정리가 늦을 수 있으므로 잠시 뒤 `after`를 다시 실행한다.
+- 폐기 표식만으로는 사용자 해제인지 알 수 없다. 재사용 감지나 계정 차단도 같은 표식을 쓴다. 새 `disconnectId`는 해제 처리에서만 생긴다.
+- 저장된 `disconnectedAt`은 해제 처리 시각에 10초를 더한 값이다. 실행기가 10초를 빼고 비교하므로 읽은 값을 그대로 적는다. 연결 기록 자체에는 폐기 시각이 없다.
+- 연결 기록은 발급 뒤 약 90일이 지나면 지워질 수 있고, 다음 해제는 `disconnectId`와 `disconnectedAt`을 덮어쓴다. 그래서 시험 직후에 읽는다.
+- 해제 처리가 `before`와 시작 사이에 다른 이유로 이미 폐기된 연결을 다시 처리한 경우는 이 값으로 구분하지 못한다. 도구 성공 확인, `before`, 시작을 이어서 한다.
+- **읽기 권한은 확인되지 않았다.** 두 테이블의 `GetItem`과 `grantId-index`의 `Query`가 모두 있어야 한다. 이 저장소에는 이 읽기를 허용한 운영자 역할의 근거가 없다. "읽기 실패"가 나오면 해제 증명은 실행 안 함으로 남기고, 권한은 운영 세션에 요청한다. 이 시험을 위해 권한을 직접 바꾸지 않는다.
 
 - 503은 거부로 세지 않는다. 저장소 장애일 수 있다.
 - "미완료"가 뜨면 해제가 확정되지 않은 것이다. 합격이 아니며 "다시 시도"로 끝낸다.
@@ -230,7 +307,10 @@ node server/deploy/scripts/open-beta-e2e.mjs --merge <결과.json> --inputs <입
     "S3c": { "status": "NOT_RUN", "note": "", "observed": { "approvalPendingShown": false, "appNotConnected": false } },
     "S5": { "status": "NOT_RUN", "note": "", "observed": { "appConnected": false, "toolsListed": false } },
     "S6": { "status": "NOT_RUN", "note": "", "observed": { "toolResultSeen": false } },
-    "S10": { "status": "NOT_RUN", "note": "", "observed": { "toolWorkedJustBefore": false, "completedShown": false, "accessDenied": false, "refreshDenied": false, "serverRecordConfirmed": false } }
+    "S10": { "status": "NOT_RUN", "note": "", "observed": { "toolWorkedJustBefore": false, "completedShown": false, "accessDenied": false },
+      "disconnectProof": { "liveGrantsBefore": null, "unusedTokensBefore": null, "readBeforeAt": null, "startedAt": null, "completedAt": null,
+        "liveGrantsAfter": null, "unusedTokensAfter": null, "sameGrantAfter": null, "grantRevokedAfter": null, "disconnectIdChanged": null,
+        "readAfterAt": null, "grantConsentedAt": null, "recordedDisconnectAt": null } }
   }
 }
 ```
@@ -253,5 +333,5 @@ node server/deploy/scripts/open-beta-e2e.mjs --merge <결과.json> --inputs <입
 - 필수 단계가 모두 합격이면 `verdict`가 `PASS`, 아니면 `HOLD`다. `PASS`도 출시 승인이 아니다. 출시는 Owner가 정한다.
 - MCP 토큰 원문이 필요한 단계를 실행하지 못하면 결과는 `HOLD`로 남는다. 이 단계를 어떻게 실행할지, 또는 남은 위험으로 받아들일지는 Owner가 정한다.
 - 운영 기록에 시험한 커밋, 실행 시각, `stages` 세 값, 단계별 결과, 실행 안 함의 이유를 적는다.
-- 남은 막힘(현재): S10의 서버 기록 확인(`serverRecordConfirmed`)은 요청 기록 로그가 없어 할 수 없다. 따라서 S10과 `stages.activated.disconnect`는 `NOT_RUN`이며, 로그 수단이 정해질 때까지 연결 해제 합격은 없다.
+- 남은 막힘(현재): S10의 해제 증명은 저장된 기록으로 판정할 수 있지만, 운영자가 두 테이블을 읽을 권한이 있는지는 확인되지 않았다. 읽지 못하면 접근 차단이 합격이어도 S10과 `stages.activated.disconnect`는 `NOT_RUN`이다.
 - 이 시험은 CI가 아니다. PR에는 결과 요약만 남긴다.

@@ -124,10 +124,10 @@ const OBSERVATIONS = {
   S12: ["carelogDenied", "financeDenied"],
   S5c: ["appConnected", "toolsListed"],
   S6c: ["toolResultSeen"],
-  // S10·S10c의 serverRecordConfirmed: 서버 요청 기록(/mcp 401, /token 400)을 실제로 확인했을 때만 true. 현재 코드에 요청별 기록이 없어 확인 수단이 없다.
-  S10: ["toolWorkedJustBefore", "completedShown", "accessDenied", "refreshDenied", "serverRecordConfirmed"],
+  // S10·S10c의 아래 항목은 "접근 차단" 판정이다. "해제 증명"은 disconnectProof 값으로 따로 판정한다(judgeDisconnectProof). 둘 다 PASS여야 단계가 PASS다.
+  S10: ["toolWorkedJustBefore", "completedShown", "accessDenied"],
   S10b: ["otherClientToolResultSeen"],
-  S10c: ["toolWorkedJustBefore", "completedShown", "accessDenied", "refreshDenied", "otherClientToolResultSeen", "serverRecordConfirmed"],
+  S10c: ["toolWorkedJustBefore", "completedShown", "accessDenied", "otherClientToolResultSeen"],
   S11: ["toolWorkedJustBefore", "accessDenied", "refreshDenied", "loginDenied"],
 };
 
@@ -308,6 +308,54 @@ export function judgeDeployed(targetCommits, deployedCommits) {
 
 const validManual = (m) => Boolean(m) && (m.status === "PASS" || m.status === "FAIL") && typeof m.note === "string" && m.note !== "";
 
+/** 해제 증명이 필요한 단계. */
+const DISCONNECT_STEPS = new Set(["S10", "S10c"]);
+/** 저장된 disconnectedAt은 해제 처리 시각에 이 여유(초)를 더한 값이다(server/oauth/consent-store.mjs CONSENT_DISCONNECT_SKEW_SECONDS). */
+const DISCONNECT_MARKER_OFFSET_SECONDS = 10;
+/** 시험자 기기와 서버의 시계 차이 허용(초). */
+const CLOCK_TOLERANCE_SECONDS = 10;
+const PROOF_COUNTS = ["liveGrantsBefore", "unusedTokensBefore", "liveGrantsAfter", "unusedTokensAfter"];
+const PROOF_FLAGS = ["sameGrantAfter", "grantRevokedAfter", "disconnectIdChanged"];
+const PROOF_TIMES = ["readBeforeAt", "startedAt", "completedAt", "readAfterAt", "grantConsentedAt", "recordedDisconnectAt"];
+
+/**
+ * 해제 증명: 같은 연결을 해제 전후로 읽은 값이 해제 기록과 맞는지 본다. 식별자는 받지 않고 개수·참거짓·시각(epoch 초)만 받는다.
+ * 값이 없거나 이 연결의 해제라고 가리킬 수 없으면 NOT_RUN, "완료" 뒤에도 연결에 폐기 표식이 없으면 FAIL이다.
+ */
+export function judgeDisconnectProof(p) {
+  const missing = [
+    ...PROOF_COUNTS.filter((k) => !Number.isInteger(p?.[k]) || p[k] < 0),
+    ...PROOF_FLAGS.filter((k) => typeof p?.[k] !== "boolean"),
+    ...PROOF_TIMES.filter((k) => !Number.isInteger(p?.[k]) || p[k] <= 0),
+  ];
+  if (missing.length) return notRun(`해제 증명 값 없음: ${missing.join(", ")}`);
+  if (!(p.readBeforeAt <= p.startedAt && p.startedAt <= p.completedAt && p.completedAt <= p.readAfterAt)) return notRun("시각 순서가 맞지 않음(해제 전 읽기 → 시작 → 완료 → 해제 뒤 읽기)");
+  if (p.liveGrantsBefore !== 1) return notRun("해제 전에 살아 있는 연결이 정확히 1개가 아니어서 시험 연결을 특정할 수 없음");
+  if (p.unusedTokensBefore < 1) return notRun("해제 전에 쓸 수 있는 토큰 기록이 없어 전후를 비교할 수 없음");
+  if (!p.sameGrantAfter) return notRun("해제 뒤 읽은 연결이 해제 전 연결과 같지 않음");
+  if (!p.grantRevokedAfter) return fail("완료 표시 뒤에도 연결에 폐기 표식이 없음");
+  if (!p.disconnectIdChanged) return notRun("새 해제 작업 기록이 없음(다른 이유의 폐기와 구분되지 않음)");
+  const actual = p.recordedDisconnectAt - DISCONNECT_MARKER_OFFSET_SECONDS;
+  if (actual < p.startedAt - CLOCK_TOLERANCE_SECONDS || actual > p.completedAt + CLOCK_TOLERANCE_SECONDS) return notRun("해제 기록의 시각이 이번 해제 구간 밖임");
+  if (p.grantConsentedAt > p.recordedDisconnectAt) return notRun("연결의 동의 시각이 해제 기록보다 늦음(재연결된 다른 연결)");
+  if (p.liveGrantsAfter !== 0) return notRun("해제 뒤 살아 있는 연결이 있음(재연결됐으면 새로 시험한다)");
+  if (p.unusedTokensAfter !== 0) return notRun("쓰지 않은 토큰 기록이 남아 있음(정리 뒤 다시 읽는다)");
+  return { status: "PASS", source: "manual" };
+}
+
+/** 두 판정을 합친다. 하나라도 FAIL이면 FAIL, 하나라도 NOT_RUN이면 NOT_RUN이다. 각 판정은 parts에 따로 남긴다. */
+function judgeDisconnect(m, need, evidence) {
+  const unseen = need.filter((k) => m.observed?.[k] !== true);
+  const parts = {
+    accessBlocked: unseen.length ? notRun(`직접 관찰하지 않은 항목: ${unseen.join(", ")}`) : { status: "PASS", source: "manual" },
+    disconnectProof: judgeDisconnectProof(m.disconnectProof),
+  };
+  const open = Object.entries(parts).filter(([, r]) => r.status !== "PASS");
+  if (!open.length) return { status: "PASS", source: "manual", evidence: { ...evidence, observed: need }, parts };
+  const status = open.some(([, r]) => r.status === "FAIL") ? "FAIL" : "NOT_RUN";
+  return { status, source: "manual", reason: open.map(([k, r]) => `${k} ${r.status}: ${r.reason}`).join(" / "), evidence, parts };
+}
+
 /**
  * 사람 단계 하나를 판정한다. FAIL은 전제와 상관없이 그대로 남긴다.
  * phase "execute"(--execute 중)에서는 PASS를 받지 않는다. 사람 단계는 실행 뒤에 하므로 --merge에서만 PASS가 될 수 있다.
@@ -322,6 +370,7 @@ export function judgeManual(id, m, prerequisites, phase = "merge") {
   if (!need) return notRun("직접 관찰 항목이 정의되지 않아 PASS로 받지 않음");
   const pre = PREREQUISITES[id];
   if (pre && prerequisites?.[pre] !== true) return notRun(`전제 미확인: prerequisites.${pre}`);
+  if (DISCONNECT_STEPS.has(id)) return judgeDisconnect(m, need, evidence);
   const unseen = need.filter((k) => m.observed?.[k] !== true);
   if (unseen.length) return notRun(`직접 관찰하지 않은 항목: ${unseen.join(", ")}`);
   return { status: "PASS", source: "manual", evidence: { ...evidence, observed: need } };
@@ -372,6 +421,7 @@ export function buildPlan(cfgResult) {
     ...(AUTOMATED.has(id) ? {} : { reason: NOT_AUTOMATED_REASON[id] }),
     ...(PREREQUISITES[id] ? { prerequisite: PREREQUISITES[id] } : {}),
     ...(OBSERVATIONS[id] ? { observe: OBSERVATIONS[id] } : {}),
+    ...(DISCONNECT_STEPS.has(id) ? { disconnectProof: [...PROOF_COUNTS, ...PROOF_FLAGS, ...PROOF_TIMES] } : {}),
   }));
   return { mode: "dry-run", network: false, missingConfig: missing, plan };
 }
