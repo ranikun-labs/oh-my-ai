@@ -13,7 +13,8 @@ import { loadRepoConfig } from "../../../scripts/lib/knowledge-resolve.mjs";
 import { schemaErrors } from "./json-schema-lite.mjs";
 
 export const TOOL_NAME = "knowledge_resolve";
-export const TOOL_SCHEMA_VERSION = 1;
+// v2(RPL-573 §12): effective_from, coverage 6개 필드, source_kind·source_revision, source_removed. v1 필드는 그대로다.
+export const TOOL_SCHEMA_VERSION = 2;
 export const TOKEN_ENV = "OHMYAI_GITHUB_TOKEN";
 // 공개 베타 허용 목록(RPL-357). 쉼표로 구분한 "owner/repo" 목록. 기본(미설정·빈 값)은 전부 거부(fail-closed).
 export const PUBLIC_ALLOWLIST_ENV = "OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST";
@@ -83,6 +84,12 @@ export function outputErrors(output) {
 
 const WARN_RETRY = at => (at ? ` 재시도 가능 시각: ${at}.` : "");
 
+// MCP coverage 항목: 6개 필드만 쓴다(§12.8 Q7). 읽지 못한 원천은 sha가 null이다(§12.4).
+// source_revision은 manifest_sha와 같은 고정 커밋 SHA다(§12.4). source_kind는 지금 git만 쓴다.
+const coverageOf = (state, reason, sha, verified) => ({
+  state, reason, manifest_sha: sha, verified, source_kind: "git", source_revision: sha,
+});
+
 // 레포 한 개를 읽고 판정한다. 실패는 레포 상태로 바꾸고, 다른 레포에 번지지 않는다.
 async function resolveOne(repo, { fetchImpl, token, opts, keys, readOptions, allowlist }) {
   const id = repo.id;
@@ -97,24 +104,24 @@ async function resolveOne(repo, { fetchImpl, token, opts, keys, readOptions, all
   } catch (e) {
     const err = e instanceof GithubReadError ? e : new GithubReadError("internal_error");
     return {
-      coverage: { state: err.state, reason: err.reason, manifest_sha: null, verified: false },
+      coverage: coverageOf(err.state, err.reason, null, false),
       warnings: [{ repo: id, code: err.reason, message: `${err.message}${WARN_RETRY(err.retryAt)}` }],
       judged: null,
     };
   }
   let snap;
   try {
-    snap = judgeSnapshot({ repoId: id, ref: repo.branch, source: read.source, opts, keys });
+    snap = judgeSnapshot({ repoId: id, ref: repo.branch, source: read.source, opts, keys, v2: true });
   } catch (e) {
     // 원천 예외(예: 무시 판정 실패)는 그 레포만 제외한다(fail-closed). 원문 메시지는 내보내지 않는다.
     const err = e instanceof GithubReadError ? e : new GithubReadError("internal_error");
     return {
-      coverage: { state: err.state, reason: err.reason, manifest_sha: read.sha, verified: false },
+      coverage: coverageOf(err.state, err.reason, read.sha, false),
       warnings: [{ repo: id, code: err.reason, message: err.message }],
       judged: null,
     };
   }
-  const coverage = { state: snap.state, reason: null, manifest_sha: read.sha, verified: snap.state === "ok" };
+  const coverage = coverageOf(snap.state, null, read.sha, snap.state === "ok");
   const warnings = snap.warnings.map(w => ({ repo: id, code: w.code, message: w.message }));
   return { coverage, warnings, judged: snap.state === "ok" ? snap.judged : null };
 }
@@ -132,7 +139,10 @@ const toResult = (r, verified) => ({
   effective_scope: r.effective_scope ?? null,
   superseded_by: r.superseded_by ?? [],
   matched: r.matched ?? [],
+  effective_from: r.effective_from ?? null,
   verified,
+  // 내부 표지: 응답 경고를 고를 때만 쓴다. 응답 항목에는 나가지 않는다(finalize에서 뗀다).
+  _effective_from_invalid: r.effective_from_invalid === true,
 });
 
 const toExcluded = (e, verified) => ({
@@ -145,7 +155,20 @@ const toExcluded = (e, verified) => ({
   ...(e.status_raw !== undefined ? { status_raw: e.status_raw } : {}),
   reason: e.reason,
   superseded_by: e.superseded_by ?? [],
+  effective_from: e.effective_from ?? null,
   verified,
+  _effective_from_invalid: e.effective_from_invalid === true,
+});
+
+// 응답에 나가는 항목에서 내부 표지를 뗀다.
+const publicItem = ({ _effective_from_invalid, ...rest }) => rest;
+
+// effective_from 형식 오류 경고. 응답에 실제로 나온 문서에만 낸다(경고는 MAX_WARNINGS에서 잘리므로).
+// 메시지에는 id와 경로만 쓴다. 원문 값은 쓰지 않는다(§12.3).
+const effectiveFromWarning = item => ({
+  repo: item.repo,
+  code: "effective_from_invalid",
+  message: `${item.id}: ${item.path} effective_from 값이 날짜 형식이 아니어서 null로 표시했다 (판정 영향 없음)`,
 });
 
 /**
@@ -158,6 +181,7 @@ export function buildKnowledgeToolDef({ repos, env, fetchImpl, readOptions } = {
   const contract = loadToolContract();
   return {
     name: TOOL_NAME,
+    toolSchemaVersion: TOOL_SCHEMA_VERSION,
     description: "docs 레포 4개(허용 목록 고정)에서 주제에 맞는 현재 유효 문서를 고른다(spec·adr·decision). GitHub 고정 커밋 SHA 기준 읽기 전용이며 쓰지 않는다. 레포 하나라도 읽지 못하면 그 레포는 결과에서 빠지고 coverage에 이유가 남는다. 결과 없음은 문서 없음이 아니다.",
     inputSchema: contract.input,
     outputSchema: contract.output,
@@ -210,6 +234,13 @@ export async function runKnowledgeResolve(args, { repos, env = process.env, fetc
     }
   });
 
+  // 응답에 실제로 나갈 항목(잘린 뒤)에서만 effective_from 경고를 만든다. 그 뒤 경고 목록 전체를 자른다.
+  const shownResults = allResults.slice(0, MAX_RESULTS);
+  const shownExcluded = allExcluded.slice(0, MAX_EXCLUDED);
+  const allWarningsFinal = [
+    ...allWarnings,
+    ...[...shownResults, ...shownExcluded].filter(x => x._effective_from_invalid).map(effectiveFromWarning),
+  ];
   return {
     schema_version: 1,
     tool_schema_version: TOOL_SCHEMA_VERSION,
@@ -222,15 +253,15 @@ export async function runKnowledgeResolve(args, { repos, env = process.env, fetc
       include_partial: includePartial,
     },
     coverage,
-    results: allResults.slice(0, MAX_RESULTS),
-    excluded: allExcluded.slice(0, MAX_EXCLUDED),
-    warnings: allWarnings.slice(0, MAX_WARNINGS),
+    results: shownResults.map(publicItem),
+    excluded: shownExcluded.map(publicItem),
+    warnings: allWarningsFinal.slice(0, MAX_WARNINGS),
     truncated_results: {
       results: allResults.length > MAX_RESULTS,
       excluded: allExcluded.length > MAX_EXCLUDED,
-      warnings: allWarnings.length > MAX_WARNINGS,
+      warnings: allWarningsFinal.length > MAX_WARNINGS,
     },
-    counts: { results: allResults.length, excluded: allExcluded.length, warnings: allWarnings.length },
+    counts: { results: allResults.length, excluded: allExcluded.length, warnings: allWarningsFinal.length },
     note: NOTE,
   };
 }

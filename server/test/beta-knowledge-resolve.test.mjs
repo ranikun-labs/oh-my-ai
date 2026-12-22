@@ -114,7 +114,10 @@ describe("정상 조회와 레포 격리", () => {
     const fa = fixtureA();
     const { out } = await run({ topic: "retriever" }, { repoFixtures: { "acme/docs-a": fa, "acme/docs-b": fixtureB() } });
     assert.deepEqual(outputErrors(out), []);
-    assert.deepEqual(out.coverage["docs-a"], { state: "ok", reason: null, manifest_sha: fa.commitSha, verified: true });
+    // v2: 6개 필드 전부 비교한다(source_kind·source_revision 포함). 느슨한 비교로 바꾸지 않는다.
+    assert.deepEqual(out.coverage["docs-a"], {
+      state: "ok", reason: null, manifest_sha: fa.commitSha, verified: true, source_kind: "git", source_revision: fa.commitSha,
+    });
     assert.equal(out.coverage["docs-b"].state, "structure_error");
     assert.equal(out.coverage["docs-b"].reason, "tree_truncated");
     assert.equal(out.coverage["docs-b"].verified, false);
@@ -125,7 +128,7 @@ describe("정상 조회와 레포 격리", () => {
     assert.equal(out.results.some(r => r.repo === "docs-b"), false, "실패 레포의 결과가 섞였다");
     assert.ok(out.warnings.some(w => w.repo === "docs-b" && w.code === "tree_truncated"));
     assert.equal(out.source, "github");
-    assert.equal(out.tool_schema_version, 1);
+    assert.equal(out.tool_schema_version, 2);
   });
 
   test("기본은 draft를 숨기고, include_draft면 보인다", async () => {
