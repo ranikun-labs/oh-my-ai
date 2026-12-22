@@ -83,6 +83,9 @@ const CASES = [
   { name: "user_ignore_file_xdg", expect: false, env: { XDG_CONFIG_HOME: "__USER_IGNORE__" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
   { name: "template_dir_env", expect: false, env: { GIT_TEMPLATE_DIR: "__TEMPLATE__" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
   { name: "manifest_symlink", expect: false, files: { [MANIFEST]: { link: "adr/A.md" }, "adr/A.md": md("A") } },
+  { name: "env_config_excludes_rejected", expect: false, env: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.excludesFile", GIT_CONFIG_VALUE_0: "/dev/null" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "env_config_harmless_allowed", expect: true, env: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "user.name", GIT_CONFIG_VALUE_0: "x" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "env_object_directory_rejected", expect: false, env: { GIT_OBJECT_DIRECTORY: "/nonexistent-objects" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
 ];
 
 for (const c of CASES) {

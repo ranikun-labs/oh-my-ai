@@ -81,9 +81,12 @@ export function directReadEligibility(clone, sha) {
     if (!tree) return { ok: false, reasons: ["tree_unreadable"] };
 
     // 환경: 템플릿·설정·속성 주입 경로. 하나라도 있으면 거부한다.
-    for (const v of ["GIT_TEMPLATE_DIR", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_ATTR_SOURCE", "GIT_ATTR_NOSYSTEM"]) {
+    // 설정 주입 환경(GIT_CONFIG_*)은 존재만으로 거부하지 않는다. git config 조회가 그 값까지 합쳐 돌려주므로 아래 키 검사가 실제 값을 본다.
+    // 템플릿·속성 원천·객체 저장소 교체처럼 config 조회에 보이지 않는 환경은 거부한다.
+    for (const v of ["GIT_TEMPLATE_DIR", "GIT_ATTR_SOURCE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE"]) {
       if (process.env[v] !== undefined && process.env[v] !== "") add(`env:${v}`);
     }
+    // GIT_DIR·GIT_WORK_TREE·GIT_INDEX_FILE 은 gitRun 이 자식 프로세스에서 지운다(기존 코드와 같다). 그래서 거부하지 않는다.
 
     // 설정: 체크아웃 바이트·무시·속성·템플릿·조건부 포함을 바꿀 수 있는 키는 하나라도 있으면 거부한다.
     for (const key of ["core.autocrlf", "core.eol", "core.excludesFile", "core.attributesFile", "core.ignorecase", "init.templateDir"]) {
