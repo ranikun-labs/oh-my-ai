@@ -98,7 +98,7 @@ const rowGuards = [
   [
     "COMPLETED",
     "Original Acceptance Criteria and required acceptance proven, including verified target branch and merge SHA when merged Source is required",
-    "User effect; PR and actual Merge SHA when applicable; verification and independent review; acceptance and Runtime/apply/deployment states; remaining separately owned work or none."
+    "User effect; PR and actual Merge SHA when applicable; verification and independent review (NOT_RUN or SKIPPED when no review was run; never PASS or MERGE_READY without one); acceptance and Runtime/apply/deployment states; remaining separately owned work or none."
   ]
 ];
 // Match complete safety clauses rather than an isolated keyword.
@@ -222,7 +222,7 @@ const rpl290Requirements = [
   ["dev-main-flow ambiguous means Owner confirm", flow, "ambiguous Owner-confirm items are Owner-confirm"],
   ["dev-main-flow Owner-confirm list", flow, "production deployment or production configuration, PROD DB migration (DEV is auto-applied by CD after pre-checks; destructive changes require an approval annotation), main promotion, protected rule files, security/permission/authentication of a real product (service), and secrets"],
   ["dev-main-flow weakening required check stays Owner confirm", flow, "removes or weakens a required check or the protected-rule gate"],
-  ["dev-main-flow report-only pinned rebase", flow, "MERGE_READY on that HEAD; required checks and repository rules passing on the same HEAD; rebase merge pinned to the reviewed SHA"],
+  ["dev-main-flow report-only pinned rebase", flow, "for a repository with `review.mode=required` only, a same-HEAD review record (`Review: MERGE_READY`, distinct Writer and Reviewer) on that HEAD; required checks and repository rules passing on the same HEAD; rebase merge pinned to the reviewed SHA"],
   ["dev-main-flow relay never approves merge", flow, "Relay between sessions never creates merge approval (RPL-296)"],
 ];
 for (const [name, text, needle] of rpl290Requirements) {
@@ -290,4 +290,16 @@ for (const [name, needle] of proofPhrases) {
     assert.ok(!text.includes(needle), `RPL-401 proof wording must be gone: ${name} in ${label}`);
   }
 }
-console.log("passed: RPL-401 review request and proof-removal wording (" + (rpl401Requirements.length + proofPhrases.length * 4) + " assertions)");
+// 옛 모순 문장(PR 코멘트는 병합 근거가 아니다, GitHub APPROVED·App check 필수, advisory에서 MERGE_READY 필수)이 다시 들어오면 실패한다.
+const staleContradictions = [
+  ["PR comment is never merge evidence", "A PR comment is a record only and is never merge evidence."],
+  ["GitHub APPROVED or App check required", "shown as a GitHub APPROVED review or as an allowed GitHub App check-run"],
+  ["merge still needs GitHub review", "the merge still needs a GitHub review or allowed App check-run"],
+  ["advisory report-only needs MERGE_READY", "MERGE_READY on that HEAD; required checks"],
+];
+for (const [name, needle] of staleContradictions) {
+  for (const [label, text] of [["flow", flow], ["agent-review", agentReviewSkill]]) {
+    assert.ok(!text.includes(needle), "RPL-401 stale contradiction must be gone: " + name + " in " + label);
+  }
+}
+console.log("passed: RPL-401 review request and proof-removal wording (" + (rpl401Requirements.length + proofPhrases.length * 4 + staleContradictions.length * 2) + " assertions)");

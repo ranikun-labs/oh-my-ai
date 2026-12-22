@@ -382,7 +382,7 @@ The guard keeps its generic reasoning allowlist (`low|medium|high|max`) as a cap
 ## Review grades: `review_grades` (RPL-395)
 
 An optional top-level key of the private policy file. It answers one question: which reviewer
-(provider, model, effort) may approve a change of a given review grade. The public repository
+(provider, model, effort) is a recommended reviewer for a change of a given review grade. The grade is a recommendation, not a merge basis. The public repository
 never names the models; the names live only here, in the private file.
 
 - Grades, low to high: `low`, `standard`, `high`, `gate`, `expert`. The public criteria are in `config/review-policy.json`.

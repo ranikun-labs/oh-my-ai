@@ -43,7 +43,7 @@ Knowledge: <후보 n건 | 없음>
 
 - 기록이 없거나, 다른 HEAD만 있거나, 최신 기록이 MERGE_READY가 아니거나, 기록을 읽지 못하면 거부한다(fail-closed).
 - GitHub APPROVED·App check·허용 목록은 REQUIRED 조건이 아니다.
-- REQUIRED 검수에서 나온 재사용 가능한 교훈은 기존 AI Knowledge로 Push한다. 저장 실패는 병합을 막지 않는다(RPL-294, 구현은 P2).
+- REQUIRED 검수에서 나온 재사용 가능한 교훈은 기존 AI Knowledge로 수동 기록한다(계약: `docs/contracts/review-knowledge-push.md`). 자동 전송은 없고, 기록 실패는 병합을 막지 않는다.
 
 ## 4. 계속 유지되는 경계
 

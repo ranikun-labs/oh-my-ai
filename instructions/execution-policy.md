@@ -71,7 +71,7 @@ shared 기본값은 `patch-with-approval`이다. (`HARNESS_PRESET`을 쓰면 묶
 
 | 항목 | careful (꼼꼼) | report (보고형, 기본) | delegate (위임) |
 |---|---|---|---|
-| PR 생성·병합·Jira 쓰기 | 매번 Owner 확인 | 고정 목록만 확인. 나머지는 같은 HEAD의 필수 체크 통과 후 병합하고 보고(검수 모드가 required인 저장소는 같은 HEAD의 PR 작성자와 다른 검수 주체의 승인 판정도 필요). Jira 신규 생성은 Preview 승인(아래 Jira 티켓 생성 계약) | report와 같음 (병합 확인 범위는 같다). Jira 신규 생성은 Preview 승인(아래 Jira 티켓 생성 계약) |
+| PR 생성·병합·Jira 쓰기 | 매번 Owner 확인 | 고정 목록만 확인. 나머지는 같은 HEAD의 필수 체크 통과 후 병합하고 보고(검수 모드가 required인 저장소는 같은 HEAD의 검수 기록(PR 코멘트, Writer·Reviewer 분리)도 필요. GitHub 승인은 요구하지 않는다). Jira 신규 생성은 Preview 승인(아래 Jira 티켓 생성 계약) | report와 같음 (병합 확인 범위는 같다). Jira 신규 생성은 Preview 승인(아래 Jira 티켓 생성 계약) |
 | 보고 시점 | 단계마다 | batch 끝 | batch 끝 |
 | 결정 질문 | 하나씩 | 묶어서 | 되돌릴 수 있는 설계 선택은 AI 추천안으로 정하고 보고 |
 | Jira 후속 티켓 | 확인 후 생성 | 제안 후 생성 | 기존 티켓 재사용은 묻지 않음. 신규 생성은 Preview 승인(preview_id) 후 생성 |
@@ -130,7 +130,7 @@ AI는 레벨을 바꾸지 않는다. 레벨 변경은 Owner만 한다. AI가 파
 - `goal`: 승인된 Objective 안의 일을 끝까지 구현하고 검수는 마지막에 한 번만 받는다.
   - 구현을 모두 먼저 하고, 독립 작업은 병렬로 한다.
   - Writer가 테스트와 CI까지 확인한다.
-  - 독립 검수는 마지막에 1번, 그 목표의 모든 PR과 고정 HEAD를 묶어서 받는다.
+  - 독립 검수는(기본 권장, required 저장소는 필수) 마지막에 1번, 그 목표의 모든 PR과 고정 HEAD를 묶어서 받는다.
   - BLOCKER나 게이트 MAJOR가 나오면 같은 Writer가 고치고, 바뀐 부분만 Delta 검수를 1번 받는다.
   - 병합은 승인 레벨 규칙을 따른다.
   - 보고는 목표 단위로 1번 한다.
@@ -163,7 +163,7 @@ goal의 연속 실행은 Owner가 승인한 Objective에만 적용한다. 명시
 
 - 진행 방식은 승인 범위를 넓히지 않는다.
 - 승인 레벨이 `careful`이면 단계마다 확인한다. 두 설정이 부딪히면 더 자주 멈추는 쪽을 따른다.
-- 위 고정 목록, 즉시 보고 경계(`docs/harness/batch-report-composition.md`), required 저장소의 독립 검수 승인 요구, senior MAJOR 규칙, 세션 간 전달(relay) 규칙은 모든 값에서 그대로다.
+- 위 고정 목록, 즉시 보고 경계(`docs/harness/batch-report-composition.md`), required 저장소의 같은 HEAD 검수 기록 요구, senior MAJOR 규칙, 세션 간 전달(relay) 규칙은 모든 값에서 그대로다.
 - 하위 세션이 승인된 Objective 안의 일반 개발을 이어가는 규칙(위임)은 `docs/harness/communication-spec.md` §6.2.1이 정본이다. `goal`·`delegate`의 "같은 Objective 안의 READY 작업은 이어감"과 같은 뜻이며, 전달의 "1회용"은 같은 전달 ID 재실행 금지이지 업무 범위 소진이 아니다. 병합·고정 목록은 위임 대상이 아니다.
 - 알려진 비용: 검수를 끝에 몰면 앞 작업의 결함을 늦게 발견해 재작업이 커질 수 있다. 서로 의존하는 작업이 많으면 Owner가 `step`을 고를 수 있다.
 
