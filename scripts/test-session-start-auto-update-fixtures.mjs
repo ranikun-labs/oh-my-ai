@@ -305,6 +305,124 @@ test("in-progress merge: skipped", () => {
   assert.equal(head(f), before);
 });
 
+// RPL-481: 자동 갱신을 켰는데 건너뛰면 이유와 조치를 한 줄로 알린다. 갱신 조건 자체는 바뀌지 않는다.
+const DAY = 24 * 60 * 60 * 1000;
+const dropOriginHead = (f) => git(f.clone, ["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"]);
+const addUntracked = (f, name = "private-notes.txt") => fs.writeFileSync(path.join(f.clone, name), "scratch\n");
+const startSession = (f, now = NOW, env = {}) => runSessionStartAutoUpdate({ env: f.env(env), now, canonicalOrigin: f.origin });
+function assertSkipped(f, out, ...patterns) {
+  assert.equal(out.applied, false);
+  for (const pattern of patterns) assert.match(out.message, pattern);
+  assert.equal(out.message.includes("\n"), false, "notice must be one line");
+  assert.equal(fs.existsSync(f.stamp), false, "a skipped run must not consume the update throttle");
+}
+
+test("skip notice: missing origin/HEAD is reported with the fix", () => {
+  const f = makeFixture("skip-origin-head");
+  advanceRemote(f);
+  dropOriginHead(f);
+  const before = head(f);
+  const out = startSession(f);
+  assertSkipped(f, out, /자동 갱신 건너뜀/, /원격 기본 브랜치 정보 없음/, /git remote set-head origin -a/);
+  assert.doesNotMatch(out.message, /추적 안 된/);
+  assert.equal(head(f), before);
+});
+
+test("skip notice: untracked files are reported as a count and left alone", () => {
+  const f = makeFixture("skip-untracked");
+  advanceRemote(f);
+  addUntracked(f);
+  addUntracked(f, "second.txt");
+  assertSkipped(f, startSession(f), /추적 안 된 항목 2개/);
+  assert.equal(fs.existsSync(path.join(f.clone, "private-notes.txt")), true);
+});
+
+test("skip notice: both causes appear in one line; the update resumes only after both are fixed", () => {
+  const f = makeFixture("skip-both");
+  const target = advanceRemote(f);
+  dropOriginHead(f);
+  addUntracked(f);
+  assertSkipped(f, startSession(f), /원격 기본 브랜치 정보 없음/, /추적 안 된 항목 1개/);
+  fs.rmSync(path.join(f.clone, "private-notes.txt"));
+  assert.equal(startSession(f).applied, false);
+  git(f.clone, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+  const out = startSession(f);
+  assert.equal(out.applied, true);
+  assert.equal(head(f), target);
+  assert.doesNotMatch(out.message, /건너뜀/);
+});
+
+test("skip notice: modified files, merge in progress and wrong upstream are reported", () => {
+  const f = makeFixture("skip-others");
+  fs.writeFileSync(path.join(f.clone, "VERSION"), "local edit\n");
+  fs.writeFileSync(path.join(f.clone, ".git", "MERGE_HEAD"), `${head(f)}\n`);
+  git(f.clone, ["branch", "--unset-upstream"]);
+  assertSkipped(f, startSession(f), /커밋 안 된 변경 1개/, /진행 중인 병합/, /추적 브랜치/);
+});
+
+test("skip notice: silent when opted out, in CI, up to date, or on a work branch", () => {
+  const off = makeFixture("skip-off");
+  dropOriginHead(off);
+  addUntracked(off);
+  assert.equal(startSession(off, NOW, { OH_MY_AI_AUTO_UPDATE: undefined }).message, "");
+  assert.equal(startSession(off, NOW, { CI: "true" }).message, "");
+
+  assert.equal(startSession(makeFixture("skip-current")).message, "");
+
+  const work = makeFixture("skip-work");
+  git(work.clone, ["checkout", "-q", "-b", "feature/x"]);
+  addUntracked(work);
+  assert.equal(startSession(work).message, "", "work branch with a known default branch");
+  dropOriginHead(work);
+  assert.equal(startSession(work).message, "", "work branch with an unknown default branch");
+});
+
+test("skip notice: detached checkout warns only when the harness manages that HEAD", () => {
+  const f = makeFixture("skip-detached");
+  git(f.clone, ["checkout", "-q", "--detach"]);
+  addUntracked(f);
+  assert.equal(startSession(f).message, "", "a HEAD pinned by the user must stay silent");
+  fs.rmSync(path.join(f.clone, "private-notes.txt"));
+  assert.equal(recordManagedHead({ env: f.env(), canonicalOrigin: f.origin }), true);
+  addUntracked(f);
+  assertSkipped(f, startSession(f), /추적 안 된 항목 1개/);
+});
+
+test("skip notice: the same reason is shown once a day; a new reason is shown at once", () => {
+  const f = makeFixture("skip-repeat");
+  addUntracked(f);
+  assert.notEqual(startSession(f).message, "");
+  addUntracked(f, "second.txt");
+  assert.equal(startSession(f, NOW + 1000).message, "", "a changed count is still the same reason");
+  dropOriginHead(f);
+  assertSkipped(f, startSession(f, NOW + 2000), /원격 기본 브랜치 정보 없음/, /추적 안 된 항목 2개/);
+  assert.equal(startSession(f, NOW + DAY).message, "");
+  assert.notEqual(startSession(f, NOW + 2000 + DAY).message, "");
+});
+
+test("skip notice: state that cannot be saved never blocks the session", () => {
+  const f = makeFixture("skip-state-fail");
+  addUntracked(f);
+  // 기록 파일 자리에 디렉터리가 있어 읽기·쓰기가 모두 실패하는 경우: 알림은 나오고 예외는 없다.
+  fs.mkdirSync(path.join(f.stateHome, "oh-my-ai", "auto-update-skip-notice"), { recursive: true });
+  assertSkipped(f, startSession(f), /추적 안 된 항목 1개/);
+  // 상태 디렉터리 자체를 만들 수 없는 경우: 기존 동작대로 조용히 건너뛴다.
+  const blocked = path.join(f.root, "not-a-directory");
+  fs.writeFileSync(blocked, "");
+  assert.deepEqual(startSession(f, NOW, { XDG_STATE_HOME: blocked }), { applied: false, message: "" });
+});
+
+test("skip notice: never prints file names, local paths, remote URL or credentials", () => {
+  const f = makeFixture("skip-sensitive", { origin: "https://x-access-token:fixture-credential@github.com/ranikun-labs/oh-my-ai.git" });
+  dropOriginHead(f);
+  addUntracked(f);
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW });
+  assertSkipped(f, out, /추적 안 된 항목 1개/);
+  for (const secret of ["private-notes", f.root, tempRoot, "github.com", "https:", "x-access-token", "fixture-credential"]) {
+    assert.equal(out.message.includes(secret), false, `must not print ${secret}`);
+  }
+});
+
 test("throttle: second attempt within 6h skipped, allowed after window", () => {
   const f = makeFixture("throttle");
   const first = advanceRemote(f);
@@ -467,7 +585,8 @@ test("detached + dirty tracked file: skipped without fetch, stamp, or install", 
   fs.writeFileSync(path.join(f.clone, "VERSION"), "local edit\n");
   const calls = [];
   const out = runDetached(f, { calls });
-  assert.deepEqual(out, { applied: false, message: "" });
+  // 갱신·설치는 그대로 하지 않고, 건너뛴 이유만 알린다(RPL-481).
+  assertSkipped(f, out, /커밋 안 된 변경 1개/);
   assert.equal(head(f), before);
   assert.equal(fs.existsSync(f.stamp), false);
   assert.equal(calls.length, 0);
