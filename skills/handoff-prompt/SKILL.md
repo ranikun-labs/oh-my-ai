@@ -217,11 +217,14 @@ source가 기록되지 않아 이후 Handoff 재사용 판정은 `checkpoint_sou
 - <범위 밖 Repository나 기능>
 
 ## Confirmed Facts
+- observed_head: <전체 SHA> (<YYYY-MM-DDTHH:MM:SSZ>)
+- verified_sha: <검수·시험 이름과 결과> @ <전체 SHA> (안 했으면 NOT_RUN). 현재 HEAD와 다르면 현재 결과로 쓰지 말고 다시 확인한다.
 - <확인된 사실과 source>
 - <없으면 N/A>
 
 ## Confirmed Decisions
-- <이미 결정된 내용과 이유>
+- <이미 결정된 내용과 이유> (원문: <결정별 링크>)
+- 이유가 비어 있으면 원문을 열어 확인한다. 열 수 없으면 "이유 미확인"이라고 말하고 추측하지 않는다.
 - <없으면 N/A>
 
 ## Assumptions
@@ -291,6 +294,7 @@ Handoff를 받는 하위 세션이 Order 세션과 주고받는 방식이다. �
 - [ ] secret / token / 개인 경로가 포함돼 있지 않은가
 - [ ] 자동 summary가 아니라 사람이 확인한 사실만 담겨 있는가
 - [ ] Goal / Scope / Do Not Touch가 명시돼 있는가
+- [ ] 관측한 HEAD, 검수·시험이 묶인 SHA, 결정별 원문 링크가 있는가
 - [ ] allowed_actions와 prohibited_actions가 분리돼 있는가
 - [ ] confirmed_facts와 assumptions가 분리돼 있는가
 - [ ] validation_required가 있고, 미수행 검증 보고 방식이 명시돼 있는가
