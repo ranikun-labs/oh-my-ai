@@ -92,8 +92,11 @@ function seedPr(store, plan, mutate = () => {}, { commitOverrides = {} } = {}) {
 
 function makeFake(store, opts = {}) {
   const client = {
-    async listOpenPulls({ head_prefix }) {
-      return store.pulls.filter(p => p.state === "open" && p.head.ref.startsWith(head_prefix));
+    // 실제 GitHub처럼 접두사 필터 없이 전체 열린 PR을 돌려준다. 응답 형태는 { items, complete }다.
+    async listOpenPulls() {
+      if (opts.listResponses?.length) return opts.listResponses.shift();
+      if (opts.listResponse !== undefined) return opts.listResponse;
+      return { items: store.pulls.filter(p => p.state === "open"), complete: true };
     },
     async getRef({ ref }) {
       if (opts.getRefOverride) return opts.getRefOverride;
@@ -129,6 +132,10 @@ function makeFake(store, opts = {}) {
     },
     async createPull({ head, base }) {
       if (opts.createPullError) throw opts.createPullError;
+      if (opts.createPullResponse !== undefined) {
+        store.pulls.push({ state: "open", head: { ref: head }, base: { ref: base } });
+        return opts.createPullResponse;
+      }
       const number = store.pulls.length + 1;
       const refSha = store.refs.get(`refs/heads/${head}`)?.object.sha ?? null;
       const pr = {
@@ -278,12 +285,105 @@ test("(2a) 우리 App이 만든 열린 PR이 계획과 맞으면 existing_pr", a
   assertNoForbiddenOrDefaultWrites(store, log);
 });
 
-test("(2b) F2: fork에서 연 같은 이름의 PR은 ref_conflict(fork), 쓰기 0", async () => {
-  await assertForeignConflict(pr => { pr.head.repo = { full_name: "attacker/docs-two" }; }, "foreign_pr_fork");
+test("(2b) m1: fork에서 연 같은 이름의 PR은 후보에서 빼고 무시한다. 우리 쪽은 생성 가능, fork PR은 건드리지 않는다", async () => {
+  const store = newStore();
+  const fork = seedPr(store, makePlan(), pr => { pr.head.repo = { full_name: "attacker/docs-two" }; });
+  const before = JSON.stringify(fork);
+  const { result, log } = await run(store, {});
+  assert.equal(result.status, "created");
+  assert.equal(count(log, "createPull"), 1);
+  assert.equal(JSON.stringify(fork), before, "fork PR은 고치지 않는다");
+  assert.equal(store.pulls.length, 2);
+  assertNoForbiddenOrDefaultWrites(store, log);
 });
 
-test("(2c) F2: head 레포 정보가 없으면 fork로 보고 신뢰하지 않는다(fail-closed)", async () => {
+test("(2b-mix) m1: fork PR 2개와 우리 PR 1개가 섞이면 우리 PR만 후보가 되어 existing_pr", async () => {
+  const store = newStore();
+  const plan = makePlan();
+  seedPr(store, plan, pr => { pr.head.repo = { full_name: "attacker/docs-two" }; });
+  seedPr(store, plan, pr => { pr.head.repo = { full_name: "other/docs-two" }; });
+  const ours = seedPr(store, plan);
+  const { result, log } = await run(store, {});
+  assert.equal(result.status, "existing_pr");
+  assert.equal(result.pr.number, ours.number);
+  assert.equal(count(log, "createRef"), 0);
+  assert.equal(count(log, "createPull"), 0);
+  assertNoForbiddenOrDefaultWrites(store, log);
+});
+
+test("(2c) F2: head 레포 정보가 null이거나 이름이 없으면 fork인지 확인되지 않으므로 막는다(fail-closed)", async () => {
   await assertForeignConflict(pr => { pr.head.repo = null; }, "foreign_pr_fork");
+  await assertForeignConflict(pr => { pr.head.repo = {}; }, "foreign_pr_fork");
+});
+
+test("M2: 목록이 잘렸거나(complete 아님) complete가 없으면 not_started(list_incomplete), 쓰기 0건", async () => {
+  for (const listResponse of [{ items: [], complete: false }, { items: [] }, [], null]) {
+    const store = newStore();
+    const { result, log } = await run(store, { listResponse });
+    assert.equal(result.status, "not_started", JSON.stringify(listResponse));
+    assert.equal(result.reason, "list_incomplete");
+    assert.equal(writesOf(log), 0);
+    assert.equal(count(log, "createRef"), 0);
+    assert.equal(count(log, "createPull"), 0);
+    assert.equal(store.refs.size, 0);
+  }
+});
+
+test("M2: 형식이 깨진 항목이 하나라도 있으면 목록 불완전으로 쓰기 0건", async () => {
+  for (const items of [[null], [{}], [{ head: null }], [{ head: { ref: 7 } }]]) {
+    const store = newStore();
+    const { result, log } = await run(store, { listResponse: { items, complete: true } });
+    assert.equal(result.status, "not_started", JSON.stringify(items));
+    assert.equal(result.reason, "list_incomplete");
+    assert.equal(writesOf(log), 0);
+  }
+});
+
+test("M2: createPull 422 뒤 재조회가 불완전하면 outcome_unknown(list_incomplete_after_pull), 잠금 유지", async () => {
+  const store = newStore();
+  const lock = memoryLock();
+  const { result, log } = await run(store, {
+    createPullError: http(422, "exists"),
+    listResponses: [{ items: [], complete: true }, { items: [], complete: false }],
+  }, { lock });
+  assert.equal(result.status, "outcome_unknown");
+  assert.equal(result.reason, "list_incomplete_after_pull");
+  assert.equal(count(log, "listOpenPulls"), 2);
+  assert.equal(lock.held.size, 1, "outcome_unknown은 만료에 맡긴다");
+});
+
+test("M1: createPull 응답이 비정상이면 created가 아니라 outcome_unknown(create_pull_unexpected), 재시도 없음, 잠금 유지", async () => {
+  const goodShape = (sha) => ({
+    number: 1, state: "open", html_url: "https://example.invalid/pull/1",
+    head: { ref: branchOf(makePlan()), sha, repo: { full_name: FULL_NAME } },
+    base: { ref: BASE_BRANCH, repo: { full_name: FULL_NAME } },
+    user: { id: ACTOR_ID },
+  });
+  const cases = [
+    {}, // 번호 없음
+    { status: 201, data: goodShape("0".repeat(40)) }, // 래퍼 객체: 번호 없음
+  ];
+  for (const createPullResponse of cases) {
+    const lock = memoryLock();
+    const { result, log } = await run(newStore(), { createPullResponse }, { lock });
+    assert.equal(result.status, "outcome_unknown", JSON.stringify(createPullResponse));
+    assert.equal(result.reason, "create_pull_unexpected");
+    assert.equal(count(log, "createPull"), 1, "재시도하지 않는다");
+    assert.equal(lock.held.size, 1, "잠금 유지");
+  }
+  // 다른 head.sha: 번호·이름은 맞아도 기대 커밋이 아니면 거부
+  const store = newStore();
+  const lock = memoryLock();
+  const wrongSha = await run(store, { createPullResponse: goodShape("e".repeat(40)) }, { lock });
+  assert.equal(wrongSha.result.status, "outcome_unknown");
+  assert.equal(wrongSha.result.reason, "create_pull_unexpected");
+  assert.equal(count(wrongSha.log, "createPull"), 1);
+  assert.equal(lock.held.size, 1);
+});
+
+test("M1 기준선: 정상 응답이면 created", async () => {
+  const { result } = await run(newStore(), {});
+  assert.equal(result.status, "created");
 });
 
 test("(2d) F2: base가 기본 브랜치가 아니면 ref_conflict(base)", async () => {
@@ -403,7 +503,7 @@ test("(7) 422 + getRef가 다른 ref 이름을 돌려주면 ref_conflict (접두
   assertNoForbiddenOrDefaultWrites(store, log);
 });
 
-test("(8) ref 생성이 500이면 outcome_unknown, 기존 ref 확인·PR 생성 없이 멈추고 잠금을 두지 않는다", async () => {
+test("(8) ref 생성이 500이면 outcome_unknown, 기존 ref 확인·PR 생성 없이 멈추고 잠금은 유지해 만료에 맡긴다", async () => {
   const store = newStore();
   const { result, log, lock } = await run(store, { createRefError: http(500, "boom") });
   assert.equal(result.status, "outcome_unknown");

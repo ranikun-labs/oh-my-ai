@@ -199,9 +199,9 @@ export async function writeInitPlan({ plan, creates, client, base, target, actor
 }
 
 async function runLocked(ctx) {
-  const { call, branch, plan } = ctx;
-  const listed = await listInitCandidates(call);
-  if (listed === null) return outcome("not_started", { branch, reason: "list_unexpected" });
+  const { call, branch, plan, fullName } = ctx;
+  const listed = await listInitCandidates(call, fullName);
+  if (listed === null) return outcome("not_started", { branch, reason: "list_incomplete" });
   if (listed.length > 0) return reviewCandidates(ctx, listed);
 
   const baseCommit = await readBaseCommit(ctx);
@@ -223,14 +223,29 @@ async function runLocked(ctx) {
   if (!ref || ref.ref !== fullRef || ref.object?.sha !== commit.sha) {
     return outcome("outcome_unknown", { branch, reason: "create_ref_unexpected" });
   }
-  return openPull(ctx, { reusedRef: false });
+  return openPull(ctx, { reusedRef: false, expectedSha: commit.sha });
 }
 
-/** 열린 PR 목록에서 head가 knowledge-init/로 시작하는 것만 남긴다. 응답 형식이 배열이 아니면 null(확인 불가). */
-async function listInitCandidates(call) {
-  const pulls = await call("listOpenPulls", { head_prefix: BRANCH_PREFIX });
-  if (!Array.isArray(pulls)) return null;
-  return pulls.filter(p => typeof p?.head?.ref === "string" && p.head.ref.startsWith(BRANCH_PREFIX));
+/**
+ * 열린 PR 목록에서 후보(head가 knowledge-init/로 시작)를 고른다. null이면 목록이 불완전하다(쓰기 금지).
+ * 계약(client.listOpenPulls): 반환은 { items, complete: true }다.
+ * 요구 조건(client 구현 측): GitHub 목록은 페이지로 나뉘고 head 접두사 필터가 없다. client는 전 페이지를 모두 읽어
+ * 전체 열린 PR을 items로 넘겨야 한다. 일부만 읽었으면 complete를 true로 두면 안 된다(RPL-284 구현 PR에서 확인).
+ * fork PR은 head 레포 이름이 확인되고 대상과 다를 때만 후보에서 뺀다(외부인이 fork PR을 열어 둬도 막히지 않게).
+ * 이름이 없거나 null이면 후보로 남겨 막는다(fail-closed).
+ */
+async function listInitCandidates(call, fullName) {
+  const listing = await call("listOpenPulls", { head_prefix: BRANCH_PREFIX });
+  if (!listing || listing.complete !== true || !Array.isArray(listing.items)) return null;
+  const candidates = [];
+  for (const p of listing.items) {
+    if (!p || typeof p !== "object" || !p.head || typeof p.head !== "object" || typeof p.head.ref !== "string") return null;
+    if (!p.head.ref.startsWith(BRANCH_PREFIX)) continue;
+    const headRepo = p.head.repo?.full_name;
+    if (typeof headRepo === "string" && headRepo.toLowerCase() !== fullName) continue;
+    candidates.push(p);
+  }
+  return candidates;
 }
 
 async function readBaseCommit({ call, plan }) {
@@ -339,11 +354,11 @@ async function reuseExistingRef(ctx) {
     return outcome("ref_conflict", { branch, reason: "content_mismatch" });
   }
   // 확인 통과: 이 ref를 재사용해 PR만 만든다. ref는 건드리지 않는다.
-  return openPull(ctx, { reusedRef: true });
+  return openPull(ctx, { reusedRef: true, expectedSha: ref.object.sha });
 }
 
 /** PR 생성. 422면 다른 실행이 만든 PR을 같은 소유 검사로 다시 본다(경합). */
-async function openPull(ctx, { reusedRef }) {
+async function openPull(ctx, { reusedRef, expectedSha }) {
   const { call, branch, base, plan } = ctx;
   const title = `knowledge: 정본 초기화 계획 적용 (${branch})`;
   const body = [
@@ -353,16 +368,30 @@ async function openPull(ctx, { reusedRef }) {
     `- 기준 커밋: ${plan.source_revision}`,
     `- 생성 ${plan.counts.create}건 · 기존 유지 ${plan.counts.exists}건 · 수동 확인 ${plan.counts.manual}건`,
   ].join("\n");
+  let pr;
   try {
-    const pr = await call("createPull", { head: branch, base, title, body });
-    return outcome("created", { branch, pr: summarizePr(pr), reused_ref: reusedRef });
+    pr = await call("createPull", { head: branch, base, title, body });
   } catch (e) {
     if (e instanceof LockLost) throw e;
     if (e?.status === 422) {
       // 다른 실행이 방금 PR을 만들었을 수 있다. 다시 확인하고 같은 소유 검사를 거친다.
-      const again = await listInitCandidates(call);
-      if (again && again.length > 0) return reviewCandidates(ctx, again);
+      const again = await listInitCandidates(call, ctx.fullName);
+      if (again === null) return outcome("outcome_unknown", { branch, reused_ref: reusedRef, reason: "list_incomplete_after_pull" });
+      if (again.length > 0) return reviewCandidates(ctx, again);
     }
     return outcome("outcome_unknown", { branch, reused_ref: reusedRef, reason: "create_pull_failed" });
   }
+  // M1: 응답이 우리가 만든 PR인지 확인한 뒤에만 created. 아니면 재시도 없이 outcome_unknown(잠금 유지).
+  if (!isCreatedPullAsExpected(pr, ctx, expectedSha)) {
+    return outcome("outcome_unknown", { branch, reused_ref: reusedRef, reason: "create_pull_unexpected" });
+  }
+  return outcome("created", { branch, pr: summarizePr(pr), reused_ref: reusedRef });
+}
+
+/** createPull 응답 검사: 양의 정수 번호, 우리 PR 소유 조건, head 이름과 기대 커밋 SHA가 모두 맞아야 한다. */
+function isCreatedPullAsExpected(pr, { fullName, base, actorId, branch }, expectedSha) {
+  if (!Number.isSafeInteger(pr?.number) || pr.number <= 0) return false;
+  if (pullOwnershipReason(pr, { fullName, base, actorId }) !== null) return false;
+  if (pr.head?.ref !== branch) return false;
+  return pr.head.sha === expectedSha;
 }
