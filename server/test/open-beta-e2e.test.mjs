@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,15 +29,17 @@ const RAW = {
   notGrantedErrorCode: "not_granted",
   targetCommits: COMMITS,
   alpha: { mcpUrl: "https://mcp.example.test/mcp" },
+  allowedHosts: ["127.0.0.1", "fe.example.test", "mcp.example.test"],
   requests: {
     signup: { method: "POST", path: "/t/signup", okStatus: [202], body: { loginId: "${loginId}", email: "${email}", password: "${password}" } },
-    verify: { method: "POST", path: "/t/verify", okStatus: [200], body: { loginId: "${loginId}", code: "${code}" } },
+    verifyRequest: { method: "POST", path: "/t/verify-request", okStatus: [202], body: { loginId: "${loginId}" } },
+    verify:{ method: "POST", path: "/t/verify", okStatus: [200], body: { loginId: "${loginId}", code: "${code}" } },
     login: { method: "POST", path: "/t/login", okStatus: [200], body: { loginId: "${loginId}", password: "${password}" } },
     refresh: { method: "POST", path: "/t/refresh", okStatus: [200], body: {} },
     logout: { method: "POST", path: "/t/logout", okStatus: [204], body: {} },
   },
 };
-const MANUAL_S4 = { S4: { status: "PASS", note: "브라우저 저장소 점검(시험용)" } };
+const MANUAL_S4 = { S4: { status: "PASS", note: "브라우저 저장소 점검(시험용)", observed: { accessNotInBrowserStorage: true } } };
 
 /** 모의 Identity: 미인증·미승인 로그인 거부, 회전·재사용 시 family 폐기, Origin 정확 일치. */
 function mockServer(opts = {}) {
@@ -56,7 +58,14 @@ function mockServer(opts = {}) {
     const cookie = /rt_cookie=([^;]+)/.exec(hd.cookie ?? "")?.[1];
     switch (u.pathname) {
       case "/t/signup": return json(202, opts.signupIssuesToken ? { data: { accessToken: "AT-SECRET-signup" } } : {});
-      case "/t/verify": return JSON.parse(init.body).code === CODE ? (st.verified = true, json(200, {})) : json(400, { error: "invalid_code" });
+      case "/t/verify-request":
+        if (opts.verifyRequestStatus) return json(opts.verifyRequestStatus, {});
+        if (opts.verifyRequestIssuesToken) return json(202, { data: { accessToken: "AT-SECRET-vr" } });
+        if (opts.exposeCodeOnRequest) return json(202, { code: CODE });
+        st.mailSent = true; return json(202, {});
+      case "/t/verify":
+        if (!st.mailSent) return json(400, { error: "no_mail_requested" });
+        return JSON.parse(init.body).code === CODE ? (st.verified = true, json(200, {})) : json(400, { error: "invalid_code" });
       case "/t/login":
         if (!st.verified && !opts.issueBeforeVerify) return json(opts.unverifiedStatus ?? 401, { error: "unauthenticated" });
         if (st.verified && !st.granted && !opts.issueBeforeGrant) return json(403, { error: opts.ungrantedCode ?? "not_granted" });
@@ -102,7 +111,8 @@ const byId = (r) => Object.fromEntries(r.steps.map((s) => [s.id, s]));
 function withFiles(files, fn) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "obe-"));
   const paths = {};
-  for (const [name, value] of Object.entries(files)) { paths[name] = path.join(dir, `${name}.json`); writeFileSync(paths[name], JSON.stringify(value)); }
+  // 입력 파일에는 비밀번호가 들어갈 수 있으므로 본인만 읽도록 만든다(실행기는 넓은 권한이면 멈춘다).
+  for (const [name, value] of Object.entries(files)) { paths[name] = path.join(dir, `${name}.json`); writeFileSync(paths[name], JSON.stringify(value), { mode: 0o600 }); }
   return Promise.resolve(fn(paths)).finally(() => rmSync(dir, { recursive: true, force: true }));
 }
 
@@ -178,7 +188,9 @@ describe("실행과 집계", () => {
   test("모의 서버에서 자동 단계는 PASS, 사람·범위 밖 단계는 NOT_RUN, 출시 판정은 HOLD", async () => {
     const { r } = await execute(mockServer());
     const s = byId(r);
-    for (const id of ["V0", "S0", "S1", "S2", "S3", "S3b", "S3d", "S4", "S7-W", "S8-W", "S9a", "S9"]) assert.equal(s[id].status, "PASS", id);
+    for (const id of ["V0", "S0", "S1", "S2", "S3", "S3b", "S3d", "S7-W", "S8-W", "S9a", "S9"]) assert.equal(s[id].status, "PASS", id);
+    // S4는 HTTP만으로는 PASS가 아니다. 브라우저 저장소 점검은 --merge에서만 받는다(리뷰 r1 MAJOR-1).
+    assert.equal(s.S4.status, "NOT_RUN"); assert.match(s.S4.reason, /--merge/);
     for (const id of ["S3a", "S3c", "S5", "S6", "S7-M", "S8-M", "S10", "S12", ...OPTIONAL_STEPS]) assert.equal(s[id].status, "NOT_RUN", id);
     assert.equal(r.verdict, "HOLD");
     assert.match(r.verdictReason, /loopback/);
@@ -299,7 +311,7 @@ describe("사람 단계: 전제와 직접 관찰", () => {
     assert.equal(judgeManual("S5", { status: "PASS", note: "ok", observed: seen("appConnected", "toolsListed") }, {}).status, "PASS");
   });
   test("ChatGPT 등록·회수 명령·해제 스위치 전제가 없으면 NOT_RUN으로 남는다", () => {
-    const observed = seen("appConnected", "toolsListed", "toolResultSeen", "otherClientToolResultSeen", "toolWorkedJustBefore", "completedShown", "accessDenied", "refreshDenied", "loginDenied");
+    const observed = seen("appConnected", "toolsListed", "toolResultSeen", "otherClientToolResultSeen", "toolWorkedJustBefore", "completedShown", "accessDenied", "refreshDenied", "loginDenied", "serverRecordConfirmed");
     for (const [id, pre] of [["S5c", "chatgptClientRegistered"], ["S6c", "chatgptClientRegistered"], ["S10b", "chatgptClientRegistered"], ["S10c", "chatgptClientRegistered"], ["S11", "operatorRevokeCli"], ["S10", "disconnectEnabled"]]) {
       const m = { status: "PASS", note: "x", observed };
       assert.equal(judgeManual(id, m, {}).status, "NOT_RUN", id);
@@ -427,5 +439,133 @@ describe("출시 판정", () => {
     assert.match(f.verdictReason, /미실행: S11/);
     r.S11 = { status: "FAIL" };
     assert.equal(finalize(r, { cfg: { loopback: false } }).verdict, "HOLD");
+  });
+});
+
+// ---------- 리뷰 r1 지적 회귀 (RPL-547) ----------
+
+const MANUAL_HUMAN = {
+  ...MANUAL_S4,
+  S3c: { status: "PASS", note: "승인 대기 화면", observed: { approvalPendingShown: true, appNotConnected: true } },
+  S5: { status: "PASS", note: "연결됨", observed: { appConnected: true, toolsListed: true } },
+  S6: { status: "PASS", note: "도구 결과", observed: { toolResultSeen: true } },
+  S10: { status: "PASS", note: "해제 완료", observed: { toolWorkedJustBefore: true, completedShown: true, accessDenied: true, refreshDenied: true, serverRecordConfirmed: true } },
+};
+const HUMAN_IDS = ["S3c", "S4", "S5", "S6", "S10"];
+const PREREQ_ON = { disconnectEnabled: true };
+
+describe("MAJOR-1 회귀: --execute는 사람 단계를 PASS로 받지 않고 --merge에서만 PASS가 된다", () => {
+  test("미리 채운 manual로 --execute하면 사람 단계와 activated.disconnect가 PASS가 아니다", async () => {
+    const { r, text } = await execute(mockServer(), { manual: MANUAL_HUMAN, prerequisites: PREREQ_ON });
+    const s = byId(r);
+    for (const id of HUMAN_IDS) {
+      assert.notEqual(s[id].status, "PASS", id);
+      assert.equal(s[id].status, "NOT_RUN", id);
+      assert.match(s[id].reason, /--merge/, id);
+    }
+    assert.notEqual(r.stages.activated.disconnect, "PASS");
+    assert.equal(r.stages.activated.disconnect, "NOT_RUN");
+    assert.equal(r.verdict, "HOLD");
+    assert.ok(!text.includes(PASSWORD));
+  });
+  test("같은 manual을 --merge로 합치면 사람 단계가 PASS가 되고 해제 단계도 PASS가 된다", async () => {
+    const { text } = await execute(mockServer(), { manual: MANUAL_HUMAN, prerequisites: PREREQ_ON });
+    const merged = mergeManual(JSON.parse(text), { manual: MANUAL_HUMAN, prerequisites: PREREQ_ON });
+    const s = byId(merged);
+    for (const id of HUMAN_IDS) assert.equal(s[id].status, "PASS", id);
+    assert.equal(merged.stages.activated.disconnect, "PASS");
+    assert.equal(merged.verdict, "HOLD"); // 모의 대상은 합쳐도 HOLD
+  });
+  test("manual FAIL은 --execute에서도 그대로 FAIL이다", async () => {
+    const { r } = await execute(mockServer(), { manual: { ...MANUAL_S4, S5: { status: "FAIL", note: "동의 화면 오류" } } });
+    assert.equal(byId(r).S5.status, "FAIL");
+  });
+  test("S4 브라우저 점검은 --execute에서 PASS가 아니고 --merge에서 PASS가 된다", async () => {
+    const { text } = await execute(mockServer(), { manual: MANUAL_S4 });
+    assert.equal(byId(JSON.parse(text)).S4.status, "NOT_RUN");
+    const merged = mergeManual(JSON.parse(text), { manual: MANUAL_S4 });
+    assert.equal(byId(merged).S4.status, "PASS");
+    assert.equal(byId(merged).S4.source, "auto+manual");
+  });
+});
+
+describe("MINOR-3 회귀: 관찰 항목이 없는 사람 단계는 메모만으로 PASS가 되지 않는다", () => {
+  for (const id of ["S3a", "S5a", "S5b", "S7-M", "S8-M", "S8a-W", "S8a-M", "S8b", "S10a", "S12"]) {
+    test(`${id}은 관찰 항목 없이 PASS로 받지 않는다`, () => {
+      assert.equal(judgeManual(id, { status: "PASS", note: "503" }, {}).status, "NOT_RUN");
+    });
+  }
+  test("S10은 서버 기록 확인(serverRecordConfirmed)이 없으면 PASS가 아니다", () => {
+    const observed = { toolWorkedJustBefore: true, completedShown: true, accessDenied: true, refreshDenied: true };
+    const r = judgeManual("S10", { status: "PASS", note: "x", observed }, PREREQ_ON);
+    assert.equal(r.status, "NOT_RUN"); assert.match(r.reason, /serverRecordConfirmed/);
+  });
+  test("관찰 항목을 모두 적으면 PASS다", () => {
+    const m = { status: "PASS", note: "x", observed: { tamperedAccessRejected401: true } };
+    assert.equal(judgeManual("S5a", m, {}).status, "PASS");
+  });
+  test("S4 브라우저 점검도 관찰 항목(accessNotInBrowserStorage) 없이는 PASS가 아니다", async () => {
+    const { text } = await execute(mockServer(), { manual: {} });
+    const merged = mergeManual(JSON.parse(text), { manual: { S4: { status: "PASS", note: "x" } } });
+    assert.equal(byId(merged).S4.status, "NOT_RUN");
+  });
+});
+
+describe("MINOR-1 회귀: 인증 메일 요청 단계(verifyRequest)가 코드 입력 전에 호출된다", () => {
+  test("정상 흐름은 로그인 거부 뒤 인증 메일 요청, 그 뒤 코드 확인 순서로 호출되고 S3이 PASS다", async () => {
+    const srv = mockServer();
+    const { r } = await execute(srv);
+    assert.equal(byId(r).S3.status, "PASS");
+    const calls = srv.st.calls;
+    assert.ok(calls.indexOf("POST /t/verify-request") > calls.indexOf("POST /t/login"), "S2 뒤");
+    assert.ok(calls.indexOf("POST /t/verify-request") < calls.indexOf("POST /t/verify"), "코드 확인 전");
+  });
+  test("인증 메일 요청이 기대 상태가 아니면 S3 FAIL이고 코드 확인을 호출하지 않는다", async () => {
+    const srv = mockServer({ verifyRequestStatus: 503 });
+    const { r } = await execute(srv);
+    assert.equal(byId(r).S3.status, "FAIL");
+    assert.ok(!srv.st.calls.includes("POST /t/verify"));
+  });
+  test("인증 메일 요청 응답이 세션을 주면 S3 FAIL", async () => {
+    assert.equal(byId((await execute(mockServer({ verifyRequestIssuesToken: true }))).r).S3.status, "FAIL");
+  });
+  test("인증 메일 요청 응답에 코드 필드가 있으면 S3 FAIL이고 값을 출력하지 않는다", async () => {
+    const { r, text } = await execute(mockServer({ exposeCodeOnRequest: true }));
+    assert.equal(byId(r).S3.status, "FAIL");
+    assert.ok(!text.includes(CODE));
+  });
+});
+
+describe("MINOR-4 회귀: 요청 대상 호스트는 allowedHosts에 있어야 한다", () => {
+  test("allowedHosts가 없으면 누락이다", () => {
+    const raw = structuredClone(RAW); delete raw.allowedHosts;
+    assert.ok(validateConfig(raw).missing.includes("allowedHosts"));
+  });
+  test("identityOrigin 호스트가 목록에 없으면 누락이다", () => {
+    const raw = { ...RAW, allowedHosts: ["fe.example.test", "mcp.example.test"] };
+    assert.ok(validateConfig(raw).missing.some((m) => m.includes("identityOrigin")));
+  });
+  test("alpha.mcpUrl 호스트가 목록에 없으면 누락이다", () => {
+    const raw = { ...RAW, allowedHosts: ["127.0.0.1", "fe.example.test"] };
+    assert.ok(validateConfig(raw).missing.some((m) => m.includes("alpha.mcpUrl")));
+  });
+  test("모든 대상이 목록에 있으면 설정 검사를 통과한다", () => {
+    assert.equal(validateConfig(RAW).ok, true);
+  });
+});
+
+describe("MINOR-5 회귀: 넓은 권한의 입력 파일(비밀번호 포함)은 읽지 않는다", () => {
+  test("그룹·기타 읽기 권한이 있으면 --execute는 호출 없이 멈춘다", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "obe-perm-"));
+    try {
+      const c = path.join(dir, "c.json"); const i = path.join(dir, "i.json");
+      writeFileSync(c, JSON.stringify(RAW_ON)); writeFileSync(i, JSON.stringify({ ...SECRETS, deployedCommits: COMMITS }));
+      chmodSync(i, 0o644);
+      let called = 0; const errs = [];
+      const code = await main(["--config", c, "--execute", "--inputs", i], {}, { out: () => {}, err: (s) => errs.push(s) }, async () => { called += 1; });
+      assert.equal(code, 1); assert.equal(called, 0);
+      assert.match(errs.join("\n"), /chmod 600/);
+      assert.ok(!errs.join("\n").includes(PASSWORD));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

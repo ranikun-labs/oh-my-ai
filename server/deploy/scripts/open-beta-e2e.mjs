@@ -17,7 +17,7 @@
 //   node server/deploy/scripts/open-beta-e2e.mjs --merge <앞 실행 결과.json> --inputs <입력.json>             (사람 단계 합치기, 네트워크 없음)
 // 종료 코드: 출시 판정 PASS면 0, 그 밖(HOLD·설정 오류)은 1.
 
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
 import { createHash } from "node:crypto";
@@ -108,16 +108,31 @@ const PREREQUISITES = {
 
 /** 사람이 직접 봐야 하는 것. 서버의 200·401만으로는 채울 수 없는 항목이다. 하나라도 빠지면 PASS로 받지 않는다. */
 const OBSERVATIONS = {
+  S3a: ["wrongCodeRejected", "reusedCodeRejected", "expiredCodeRejected", "otherAccountCodeRejected"],
   S3c: ["approvalPendingShown", "appNotConnected"],
+  S4: ["accessNotInBrowserStorage"],
   S5: ["appConnected", "toolsListed"],
+  S5a: ["tamperedAccessRejected401"],
+  S5b: ["reconnectedWithoutLogin"],
   S6: ["toolResultSeen"],
+  "S7-M": ["mcpRefreshRotated"],
+  "S8-M": ["reusedMcpRtRejected", "familyRtRejected"],
+  "S8a-W": ["concurrentSingleSuccess"],
+  "S8a-M": ["concurrentSingleSuccess"],
+  S8b: ["webRtRejectedAtMcp", "mcpRtRejectedAtWeb"],
+  S10a: ["revokeReturned200", "revokedRtInvalidGrant", "accessDiedAtExpiry"],
+  S12: ["carelogDenied", "financeDenied"],
   S5c: ["appConnected", "toolsListed"],
   S6c: ["toolResultSeen"],
-  S10: ["toolWorkedJustBefore", "completedShown", "accessDenied", "refreshDenied"],
+  // S10·S10c의 serverRecordConfirmed: 서버 요청 기록(/mcp 401, /token 400)을 실제로 확인했을 때만 true. 현재 코드에 요청별 기록이 없어 확인 수단이 없다.
+  S10: ["toolWorkedJustBefore", "completedShown", "accessDenied", "refreshDenied", "serverRecordConfirmed"],
   S10b: ["otherClientToolResultSeen"],
-  S10c: ["toolWorkedJustBefore", "completedShown", "accessDenied", "refreshDenied", "otherClientToolResultSeen"],
+  S10c: ["toolWorkedJustBefore", "completedShown", "accessDenied", "refreshDenied", "otherClientToolResultSeen", "serverRecordConfirmed"],
   S11: ["toolWorkedJustBefore", "accessDenied", "refreshDenied", "loginDenied"],
 };
+
+/** 실행 중(--execute)에는 사람 단계와 S4 브라우저 점검의 PASS를 받지 않는다. 이 단계들은 실행 뒤 Claude 앱 등에서 하고 --merge로 적는다. */
+const DEFERRED_NOTE = "실행 뒤 --merge로 적는 사람 단계(실행 중에는 PASS로 받지 않음)";
 
 // ---------- 설정 ----------
 
@@ -159,7 +174,7 @@ export function validateConfig(cfg) {
   } else missing.push("identityOrigin");
   if (typeof cfg.feOrigin === "string" && cfg.feOrigin) out.feOrigin = parseOrigin(cfg.feOrigin, "feOrigin").origin;
   else missing.push("feOrigin");
-  for (const name of ["signup", "verify", "login", "refresh", "logout"]) {
+  for (const name of ["signup", "verifyRequest", "verify", "login", "refresh", "logout"]) {
     const r = cfg.requests?.[name];
     if (r && typeof r.path === "string" && isSafePath(r.path) && typeof r.method === "string") {
       out.requests[name] = {
@@ -178,6 +193,16 @@ export function validateConfig(cfg) {
     else missing.push(`targetCommits.${name}(40자리 SHA)`);
   }
   if (cfg.alpha && typeof cfg.alpha.mcpUrl === "string") out.alpha = { mcpUrl: cfg.alpha.mcpUrl, oauthUrl: cfg.alpha.oauthUrl ?? "", expectFlag: cfg.alpha.expectFlag ?? "on" };
+  // 요청 대상 호스트는 allowedHosts에 적힌 것만 허용한다. 운영 주소를 잘못 적어도 거기로 요청이 나가지 않게 한다.
+  const allowed = Array.isArray(cfg.allowedHosts) ? cfg.allowedHosts.filter((h) => typeof h === "string" && h !== "") : [];
+  if (allowed.length === 0) missing.push("allowedHosts");
+  const hostTargets = [["identityOrigin", cfg.identityOrigin], ["feOrigin", cfg.feOrigin], ["alpha.mcpUrl", cfg.alpha?.mcpUrl], ["alpha.oauthUrl", cfg.alpha?.oauthUrl]];
+  for (const [name, raw] of hostTargets) {
+    if (typeof raw !== "string" || raw === "") continue; // 빈 값은 위에서 따로 본다(oauthUrl은 선택)
+    let host = null;
+    try { host = new URL(raw).hostname; } catch { /* 형식 오류는 위 검사에서 나온다 */ }
+    if (allowed.length && (!host || !allowed.includes(host))) missing.push(`allowedHosts에 ${name} 호스트가 없음`);
+  }
   return { ok: missing.length === 0, missing, config: out };
 }
 
@@ -246,7 +271,10 @@ async function call(ctx, reqName, { headers = {}, vars = {}, cookie, bearer, ori
   const access = json ? getPath(json, ctx.cfg.fields.accessTokenPath) : undefined;
   if (typeof access === "string") ctx.masker.add(access);
   const rawCode = json ? getPath(json, ctx.cfg.fields.errorCodeField) : undefined;
+  // 인증 메일 요청 응답에 인증 코드 필드가 실려 나오는지만 본다(값은 읽지도 출력하지도 않는다).
+  const exposesCode = json !== null && /"(?:code|verificationCode|otp|authCode)"\s*:/i.test(JSON.stringify(json));
   return {
+    exposesCode,
     status: res.status,
     errorCode: typeof rawCode === "string" && SAFE_CODE.test(rawCode) ? rawCode : null, // 오류 코드는 증거로 허용, 형식이 다르면 버린다
     hasAccess: typeof access === "string" && access.length > 0,
@@ -280,24 +308,31 @@ export function judgeDeployed(targetCommits, deployedCommits) {
 
 const validManual = (m) => Boolean(m) && (m.status === "PASS" || m.status === "FAIL") && typeof m.note === "string" && m.note !== "";
 
-/** 사람 단계 하나를 판정한다. FAIL은 전제와 상관없이 그대로 남긴다. PASS는 전제와 직접 관찰이 모두 있어야 한다. */
-export function judgeManual(id, m, prerequisites) {
+/**
+ * 사람 단계 하나를 판정한다. FAIL은 전제와 상관없이 그대로 남긴다.
+ * phase "execute"(--execute 중)에서는 PASS를 받지 않는다. 사람 단계는 실행 뒤에 하므로 --merge에서만 PASS가 될 수 있다.
+ * phase "merge"에서 PASS는 전제·직접 관찰 항목이 모두 있어야 하고, 관찰 항목 정의가 없는 단계는 PASS가 되지 않는다.
+ */
+export function judgeManual(id, m, prerequisites, phase = "merge") {
   if (!validManual(m)) return notRun(NOT_AUTOMATED_REASON[id] ?? "실행되지 않음");
   const evidence = { note: safeNote(m.note) };
   if (m.status === "FAIL") return { status: "FAIL", source: "manual", evidence };
+  if (phase === "execute") return notRun(DEFERRED_NOTE);
+  const need = OBSERVATIONS[id];
+  if (!need) return notRun("직접 관찰 항목이 정의되지 않아 PASS로 받지 않음");
   const pre = PREREQUISITES[id];
   if (pre && prerequisites?.[pre] !== true) return notRun(`전제 미확인: prerequisites.${pre}`);
-  const unseen = (OBSERVATIONS[id] ?? []).filter((k) => m.observed?.[k] !== true);
+  const unseen = need.filter((k) => m.observed?.[k] !== true);
   if (unseen.length) return notRun(`직접 관찰하지 않은 항목: ${unseen.join(", ")}`);
-  return { status: "PASS", source: "manual", evidence: { ...evidence, observed: OBSERVATIONS[id] ?? [] } };
+  return { status: "PASS", source: "manual", evidence: { ...evidence, observed: need } };
 }
 
 /** 자동화하지 않은 단계에 사람 입력을 반영한다. 순서상 앞의 필수 단계가 FAIL이면 뒤 입력은 받지 않는다. */
-function applyManual(results, manual, prerequisites) {
+function applyManual(results, manual, prerequisites, phase = "merge") {
   let earlierFail = null;
   for (const [id] of STEPS) {
     if (!results[id]) {
-      const judged = judgeManual(id, manual?.[id], prerequisites);
+      const judged = judgeManual(id, manual?.[id], prerequisites, phase);
       results[id] = earlierFail && judged.status !== "FAIL" ? notRun(`BLOCKED: ${earlierFail} FAIL`) : judged;
     }
     if (results[id].status === "FAIL" && !earlierFail) earlierFail = id;
@@ -305,10 +340,12 @@ function applyManual(results, manual, prerequisites) {
 }
 
 /** S4의 브라우저 점검(access 저장 위치)을 합친다. HTTP 확인이 통과한 경우에만 부른다. */
-function withStorageCheck(httpPass, m) {
+function withStorageCheck(httpPass, m, phase = "merge") {
   if (validManual(m) && m.status === "FAIL") return { ...fail("브라우저 점검 FAIL", { note: safeNote(m.note) }), source: "manual" };
-  if (validManual(m)) return { status: "PASS", evidence: httpPass.evidence, source: "auto+manual" };
-  return { ...notRun("HTTP 속성은 통과, access 저장 위치(브라우저 점검)는 manual 입력(note 필수) 없음"), evidence: httpPass.evidence, httpPassed: true };
+  if (validManual(m) && phase === "execute") return { ...notRun(DEFERRED_NOTE), evidence: httpPass.evidence, httpPassed: true };
+  if (validManual(m) && m.observed?.accessNotInBrowserStorage === true) return { status: "PASS", evidence: httpPass.evidence, source: "auto+manual" };
+  if (validManual(m)) return { ...notRun("HTTP 속성은 통과, 브라우저 저장소 점검의 관찰 항목(accessNotInBrowserStorage) 없음"), evidence: httpPass.evidence, httpPassed: true };
+  return { ...notRun("HTTP 속성은 통과, access 저장 위치(브라우저 점검)는 manual 입력(note·observed 필수) 없음"), evidence: httpPass.evidence, httpPassed: true };
 }
 
 // ---------- 계획(dry-run) ----------
@@ -321,7 +358,7 @@ export function buildPlan(cfgResult) {
     S0: () => [c.alpha ? "alpha-smoke (읽기 전용)" : "(alpha 설정 없음)"],
     S1: () => [reqLine("signup")],
     S2: () => [reqLine("login")],
-    S3: () => ["사람: 인증 코드 입력", reqLine("verify")],
+    S3: () => [`${reqLine("verifyRequest")} (인증 메일 요청)`, "사람: 인증 코드 입력", reqLine("verify")],
     S3b: () => [`${reqLine("login")} (승인 전)`],
     S3d: () => ["사람: 운영자 부여 완료 입력"],
     S4: () => [reqLine("login")],
@@ -389,18 +426,25 @@ export async function runE2E(cfgResult, deps) {
     const r = await call(ctx, "login", { vars, origin: ctx.cfg.feOrigin });
     record("S2", denied(ctx, r) ? pass(ev(r)) : fail(r.hasAccess ? "토큰이 발급됨" : "거부되지 않음", ev(r)));
   }
-  // S3 사람 단계: 코드 + 실제 SES 경로 확인 서약이 모두 있어야 PASS 가능
+  // S3 사람 단계: 인증 메일 요청 → 코드 입력 → 확인. 가입 API는 메일을 보내지 않으므로 먼저 인증 메일을 요청한다(verifyRequest).
+  // 코드와 실제 SES 경로 확인 서약이 모두 있어야 PASS 가능
   if (!guard("S3")) {
     const attested = deps.attest?.sesRealPath === true;
-    const code = await deps.getHumanInput?.("code");
-    if (!code) record("S3", notRun("인증 코드 입력 없음(사람 단계)"));
+    const sent = await call(ctx, "verifyRequest", { vars, origin: ctx.cfg.feOrigin });
+    if (!ok(ctx, "verifyRequest", sent)) record("S3", fail("인증 메일 요청 응답이 기대 상태가 아님", ev(sent)));
+    else if (sent.hasAccess || sent.cookies.some((c) => c.name === ctx.cfg.fields.refreshCookieName && c.value !== "")) record("S3", fail("인증 메일 요청만으로 세션이 발급됨", ev(sent)));
+    else if (sent.exposesCode) record("S3", fail("인증 메일 요청 응답에 인증 코드 필드가 노출됨", ev(sent)));
     else {
-      ctx.masker.add(code);
-      const r = await call(ctx, "verify", { vars: { ...vars, code }, origin: ctx.cfg.feOrigin });
-      if (!ok(ctx, "verify", r)) record("S3", fail("인증 응답이 기대 상태가 아님", ev(r)));
-      else if (r.hasAccess) record("S3", fail("이메일 인증만으로 토큰이 발급됨", ev(r)));
-      else if (!attested) record("S3", notRun("HTTP는 성공했으나 실제 SES 경로(시험 Adapter 아님) 확인 서약 없음"));
-      else record("S3", pass(ev(r)));
+      const code = await deps.getHumanInput?.("code");
+      if (!code) record("S3", notRun("인증 코드 입력 없음(사람 단계)"));
+      else {
+        ctx.masker.add(code);
+        const r = await call(ctx, "verify", { vars: { ...vars, code }, origin: ctx.cfg.feOrigin });
+        if (!ok(ctx, "verify", r)) record("S3", fail("인증 응답이 기대 상태가 아님", ev(r)));
+        else if (r.hasAccess) record("S3", fail("이메일 인증만으로 토큰이 발급됨", ev(r)));
+        else if (!attested) record("S3", notRun("HTTP는 성공했으나 실제 SES 경로(시험 Adapter 아님) 확인 서약 없음"));
+        else record("S3", pass({ ...ev(r), requestedWith: ev(sent) }));
+      }
     }
     mustPass("S3");
   }
@@ -425,7 +469,7 @@ export async function runE2E(cfgResult, deps) {
     const need = ["httponly", "secure", "samesite"];
     const miss = rc ? need.filter((a) => !rc.attrs.includes(a)) : need;
     const good = ok(ctx, "login", r) && r.hasAccess && rc && miss.length === 0;
-    record("S4", good ? withStorageCheck(pass({ ...ev(r), refreshCookieAttrs: rc.attrs }), manual.S4) : fail(!rc ? "refresh 쿠키 없음" : miss.length ? `쿠키 속성 누락: ${miss.join(",")}` : !r.hasAccess ? "access 없음" : "로그인 응답이 기대 상태가 아님", ev(r)));
+    record("S4", good ? withStorageCheck(pass({ ...ev(r), refreshCookieAttrs: rc.attrs }), manual.S4, "execute") : fail(!rc ? "refresh 쿠키 없음" : miss.length ? `쿠키 속성 누락: ${miss.join(",")}` : !r.hasAccess ? "access 없음" : "로그인 응답이 기대 상태가 아님", ev(r)));
   }
   const rt1 = login ? login.cookies.find((c) => c.name === ctx.cfg.fields.refreshCookieName) : null;
   const loggedIn = Boolean(rt1);
@@ -481,7 +525,7 @@ export async function runE2E(cfgResult, deps) {
     record("S9", ok(ctx, "logout", lo) && refreshRejected && noStore ? pass({ logout: ev(lo), refreshAfter: ev(rf) }) : fail(!ok(ctx, "logout", lo) ? "로그아웃 응답이 기대 상태가 아님" : !refreshRejected ? "로그아웃 후 refresh가 거부되지 않음" : "Cache-Control no-store 없음", { logout: ev(lo), refreshAfter: ev(rf) }));
   }
 
-  applyManual(results, manual, deps.prerequisites);
+  applyManual(results, manual, deps.prerequisites, "execute");
   return finalize(results, ctx);
 }
 
@@ -496,8 +540,8 @@ export function mergeManual(prior, { manual = {}, prerequisites = {} } = {}) {
   }
   const results = {};
   for (const { id, title: _title, ...rest } of rows) if (AUTOMATED.has(id)) results[id] = rest;
-  if (results.S4.status === "NOT_RUN" && results.S4.httpPassed === true) results.S4 = withStorageCheck(pass(results.S4.evidence), manual.S4);
-  applyManual(results, manual, prerequisites);
+  if (results.S4.status === "NOT_RUN" && results.S4.httpPassed === true) results.S4 = withStorageCheck(pass(results.S4.evidence), manual.S4, "merge");
+  applyManual(results, manual, prerequisites, "merge");
   return finalize(results, { cfg: { loopback: prior.loopback !== false } }); // 표시가 없으면 모의 결과로 본다
 }
 
@@ -566,6 +610,8 @@ export async function main(argv, env = process.env, io = { out: (s) => process.s
   try { args = parseArgs(argv); } catch (e) { io.err(e.message); return 1; }
   let inputs = {};
   if (args.inputs) {
+    // 입력 파일에는 비밀번호가 들어갈 수 있다. 그룹·기타 사용자가 읽을 수 있으면 읽지 않고 멈춘다.
+    try { if ((statSync(args.inputs).mode & 0o077) !== 0) { io.err("입력 파일 권한이 넓다. 본인만 읽도록 chmod 600 (또는 umask 077)으로 바꾼 뒤 다시 실행한다"); return 1; } } catch { io.err("입력 파일을 읽을 수 없다"); return 1; }
     try { inputs = readJson(args.inputs) ?? {}; } catch { io.err("입력 파일을 읽을 수 없다"); return 1; }
   }
   const loginId = inputs.loginId ?? env.OBE_LOGIN_ID;

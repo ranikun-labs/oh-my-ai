@@ -13,13 +13,14 @@
 - [ ] 배포된 MCP·OAuth 서버의 커밋이 시험할 커밋과 같다 → [1절](#1-시험-전-확인-배포된-버전이-시험-대상-커밋인가)
 - [ ] 연결 해제 기능이 DEV에서 켜져 있다 → [2절](#2-켜져-있어야-하는-것)
 - [ ] 시험 전용 계정과 전용 수신함이 있다 (개인 이메일 금지)
+- [ ] Identity·OAuth 두 곳의 연결 해제 스위치 상태를 확인했다 (2절, 둘 다 켜져 있어야 함)
 - [ ] 설정·입력 파일을 저장소 밖에 만들었다 → [5절](#5-실행기-사용법)
 
 실행
 
 | # | 누르는 것 | 보여야 하는 것 | 단계 |
 |---|---|---|---|
-| 1 | 실행기를 `--execute`로 시작 | 가입·인증 전 거부를 자동 확인하고 인증 코드를 묻는다 | V0~S2 |
+| 1 | 실행기를 `--execute`로 시작 | 가입·인증 전 거부를 자동 확인하고, 실행기가 인증 메일을 요청한 뒤 인증 코드를 묻는다 | V0~S3 앞 |
 | 2 | 메일의 인증 코드를 입력 | 코드 확인 뒤 "승인 전 로그인"이 권한 없음으로 거부된다 | S3, S3b |
 | 3 | Claude에서 Dev AI 커넥터 연결 → 시험 계정으로 로그인 | **"아직 이용 승인 전이에요"**. Claude는 연결되지 않는다 | S3c |
 | 4 | 운영자가 이용 권한 부여 → 실행기에 `granted` 입력 | 실행기가 로그인·갱신·로그아웃을 끝까지 확인한다. 결과를 파일로 저장한다 | S3d~S9 |
@@ -28,6 +29,9 @@
 | 7 | 바로 이어서 웹 `/connect`의 "연결 해제 시작" → 로그인 | **"완료"**가 보인다 ("미완료"면 해제된 것이 아니다) | S10 |
 | 8 | 1분 안에 Claude에서 같은 도구를 다시 사용 | **실패하고 다시 연결하라고 한다.** 결과가 나오면 불합격 | S10 |
 | 9 | 본 것을 입력 파일에 적고 `--merge` 실행 | 단계별 합격·불합격·실행 안 함 표 | 5절 |
+
+- 실행기(`--execute`) 중에는 사람 단계(S3c·S5·S6·S10 등)와 S4 브라우저 점검이 PASS가 되지 않는다. 4번까지 끝난 뒤 본 것을 입력 파일에 적고 9번에서 `--merge`로 합칠 때만 PASS가 될 수 있다.
+- 자동 확인 단계도 HTTP만으로는 끝나지 않는다. S4 브라우저 점검은 `--merge` 때 적는다.
 
 바로 멈출 때: 화면·로그에 토큰이나 인증 코드가 보임, 승인 전인데 연결됨, 해제 뒤에도 도구가 됨.
 
@@ -73,6 +77,7 @@
 | 공개 가입·이메일 발송 (Identity) | S1·S3 진행 불가 | 가입 화면에서 제출이 된다 |
 | 운영자 권한 부여 명령 (Identity) | S3d 이후 진행 불가 | platform-services 운영자 Runbook |
 | 연결 해제: `OAUTH_DISCONNECT_ENABLED=true`, `OAUTH_ORIGIN`, `OAUTH_DISCONNECT_RETURN_URL`, 웹의 해제 버튼 | S10 실행 안 함 | `/connect`의 버튼이 "연결 해제 시작"이다 |
+| 연결 해제 (Identity): `PLATFORM_IDENTITY_DISCONNECT_ENABLED=true` | S10 실행 안 함 | 기본은 꺼짐이다. 웹 버튼만 보고는 알 수 없다. 근거: platform-services `docs/runbooks/dev-ai-auth-config.md` |
 | ChatGPT 클라이언트: Identity 동의 목록에 먼저 등록, 그다음 `OAUTH_CHATGPT_CLIENT_ID`, ChatGPT 쪽 앱 등록 | S5c·S6c·S10b·S10c 실행 안 함 | `OAUTH-LAMBDA.md` 5절 "ChatGPT 연결 배포 순서" |
 | 운영자 권한 회수 명령 (RPL-611) | S11 실행 안 함 | platform-services 운영자 Runbook |
 
@@ -89,7 +94,7 @@
 | S0 | `alpha-smoke.mjs`를 켜짐 기대값으로 실행 | 전부 통과 | 하나라도 실패. S1을 시작하지 않는다 |
 | S1 | 가입 요청 | 접수됨. 토큰·쿠키 없음 | 5xx, 가입만으로 세션 발급 |
 | S2 | 인증 전 로그인 | 거부, 토큰 없음 | 토큰 발급, 5xx |
-| S3 | 실제 메일의 코드로 인증(`/beta/verify-email`) | 메일이 오고 인증된다. 토큰 없음 | 메일 없음, 코드가 화면·응답에 노출 |
+| S3 | 인증 메일을 요청한 뒤, 실제 메일의 코드로 인증 | 요청이 202로 접수되고 메일이 온다. 요청·인증 모두 토큰 없음 | 메일 없음, 요청 응답에 세션이나 코드 필드, 코드가 화면·응답에 노출 |
 | S3a | 틀린·이미 쓴·만료된·다른 계정의 코드 제출 | 모두 거부, 계정 상태 그대로 | 하나라도 인증됨 |
 | **S3b** | **인증 뒤, 승인 전 로그인** | **"권한 없음" 오류로 거부, 토큰 없음** | **토큰 발급**, 또는 다른 오류 |
 | **S3c** | **승인 전 Claude 연결 시도** | **승인 대기 화면에서 멈추고 앱은 연결되지 않음** | **연결되거나 도구 목록이 보임** |
@@ -97,6 +102,8 @@
 | S4 | 승인 뒤 로그인 | 성공. refresh 쿠키가 `HttpOnly`·`Secure`·`SameSite`. access는 브라우저 저장소에 없음(직접 확인) | 속성 누락, access가 저장소에 남음 |
 
 S2의 거부 사유는 계정 존재를 드러내지 않으려고 "미인증"이라고 따로 알려 주지 않을 수 있다. 거부됐고 토큰이 없으면 합격이다.
+
+**인증 메일은 가입으로 나가지 않는다.** 가입 API(S1)는 메일을 보내지 않는다. 인증 메일은 인증 메일 요청(`verifyRequest`, 설정 `requests.verifyRequest`)에서만 나간다. 실행기는 S2 뒤, S3의 코드 입력 전에 이 요청을 보낸다. 웹 `/beta/verify-email`이 가입 뒤 이 요청을 자동으로 보내는 수정은 별도 작업 중이므로, 이 시험은 웹 화면의 요청에 기대지 않는다.
 
 ### Claude 연결과 웹 세션
 
@@ -126,7 +133,9 @@ S2의 거부 사유는 계정 존재를 드러내지 않으려고 "미인증"이
 1. Claude에서 도구가 되는 것을 확인한다. **마지막 연결·갱신 뒤 30분 안에 한다.** 넘으면 단순 만료와 구분되지 않는다.
 2. 웹 `/connect` → "연결 해제 시작" → 로그인 → "완료"를 확인한다.
 3. 1분 안에 Claude에서 도구를 다시 쓴다. 실패하고 다시 연결을 요구해야 한다.
-4. 운영자가 서버 기록에서 `/mcp` 401(기존 access 거부)과 `/token` 400 `invalid_grant`(refresh 거부)를 각각 확인한다. 하나라도 기록에서 확인하지 못하면 실행 안 함으로 남긴다.
+4. 서버 기록 확인(`serverRecordConfirmed`): 운영자가 `/mcp` 401(기존 access 거부)과 `/token` 400 `invalid_grant`(refresh 거부)를 서버 기록에서 각각 찾는다.
+   - **현재 이 확인은 할 수 없다.** `server/src`·`server/oauth`·`server/deploy`에는 요청별 상태 코드를 남기는 로그가 없다. 있는 `console.log`는 폐기 재시도·드레인 경로뿐이다.
+   - 따라서 S10은 서버 기록 항목이 채워질 수 없어 **실행 안 함(NOT_RUN)으로 남고, 6절의 남은 막힘**이다. 요청 기록을 남기는 수단이 정해지기 전까지 S10을 합격으로 적지 않는다.
 
 - 503은 거부로 세지 않는다. 저장소 장애일 수 있다.
 - "미완료"가 뜨면 해제가 확정되지 않은 것이다. 합격이 아니며 "다시 시도"로 끝낸다.
@@ -172,8 +181,8 @@ node server/deploy/scripts/open-beta-e2e.mjs --config <설정.json> --execute --
 node server/deploy/scripts/open-beta-e2e.mjs --merge <결과.json> --inputs <입력.json>
 ```
 
-- 시험 계정은 실행할 때마다 새로 만든다. 이미 인증된 계정으로 다시 돌리면 S2가 불합격으로 나온다.
-- 설정·입력·결과 파일은 저장소 밖에 두고 커밋하지 않는다. 비밀번호가 든 입력 파일은 시험 뒤 지운다.
+- 시험 계정은 실행할 때마다 새로 만든다. 계정이 이미 승인된 상태면 S2가 불합격(로그인 성공)으로 나온다. 인증만 끝나고 승인 전인 계정은 S2가 거부로 PASS지만, 새 인증 코드를 받을 수 없어 S3에서 막힌다. S2 증거는 "계정이 새것이라는 전제"에서만 뜻이 있다.
+- 설정·입력·결과 파일은 저장소 밖에 두고 커밋하지 않는다. 비밀번호가 든 입력 파일은 본인만 읽게 만든다(`umask 077` 또는 `chmod 600`). 실행기는 그룹·기타 읽기 권한이 있으면 읽지 않고 멈춘다. 시험 뒤 지운다.
 
 설정 파일. Identity 값은 platform-services `DevAiAuthController`·`DevAiRefreshCookie`와 대조해 채운다. 실행기에는 기본값이 없다.
 
@@ -181,6 +190,7 @@ node server/deploy/scripts/open-beta-e2e.mjs --merge <결과.json> --inputs <입
 {
   "identityOrigin": "<Identity Origin, https>",
   "feOrigin": "<웹 Origin>",
+  "allowedHosts": ["<Identity 호스트>", "<웹 호스트>", "<MCP 호스트>", "<OAuth 호스트>"],
   "targetCommits": { "mcp": "<40자리 SHA>", "oauth": "<40자리 SHA>" },
   "accessTokenPath": "accessToken",
   "errorCodeField": "error",
@@ -188,6 +198,7 @@ node server/deploy/scripts/open-beta-e2e.mjs --merge <결과.json> --inputs <입
   "refreshCookieName": "<refresh 쿠키 이름>",
   "requests": {
     "signup":  { "method": "POST", "path": "<가입 경로>", "okStatus": [201], "body": { "loginId": "${loginId}", "email": "${email}", "password": "${password}" } },
+    "verifyRequest": { "method": "POST", "path": "<인증 메일 요청 경로>", "okStatus": [202], "body": { "loginId": "${loginId}" } },
     "verify":  { "method": "POST", "path": "<인증 확인 경로>", "okStatus": [200], "body": { "loginId": "${loginId}", "code": "${code}" } },
     "login":   { "method": "POST", "path": "<로그인 경로>", "okStatus": [200], "body": { "loginId": "${loginId}", "password": "${password}" } },
     "refresh": { "method": "POST", "path": "<갱신 경로>", "okStatus": [200], "body": {} },
@@ -197,38 +208,52 @@ node server/deploy/scripts/open-beta-e2e.mjs --merge <결과.json> --inputs <입
 }
 ```
 
-입력 파일. `loginId`·`email`·`password`는 환경변수 `OBE_LOGIN_ID`·`OBE_EMAIL`·`OBE_PASSWORD`로 줘도 된다.
+입력 파일. `loginId`·`email`·`password`는 환경변수 `OBE_LOGIN_ID`·`OBE_EMAIL`·`OBE_PASSWORD`로 줘도 된다. 입력 파일은 두 종류다. 실행할 때와 합칠 때 쓰는 내용이 다르다.
+
+실행용 입력(`--execute --inputs`). `manual`은 넣지 않는다. 사람 단계는 실행 중에 PASS가 되지 않는다.
 
 ```
 {
   "loginId": "...", "email": "...", "password": "...",
   "deployedCommits": { "mcp": "<함수 설명에서 읽은 SHA>", "oauth": "<함수 설명에서 읽은 SHA>" },
-  "sesRealPathConfirmed": true,
+  "sesRealPathConfirmed": false,
+  "prerequisites": { "disconnectEnabled": false, "chatgptClientRegistered": false, "operatorRevokeCli": false }
+}
+```
+
+합치기용 입력(`--merge <결과.json> --inputs`). 실행 뒤 Claude 앱 등에서 직접 본 것만 바꾼다. 안 본 것은 `NOT_RUN`과 `false`로 그대로 둔다.
+
+```
+{
+  "loginId": "...", "email": "...", "password": "...",
   "prerequisites": { "disconnectEnabled": true, "chatgptClientRegistered": false, "operatorRevokeCli": false },
   "manual": {
-    "S4": { "status": "PASS", "note": "브라우저 저장소에 토큰 없음" },
-    "S3c": { "status": "PASS", "note": "...", "observed": { "approvalPendingShown": true, "appNotConnected": true } },
-    "S5": { "status": "PASS", "note": "...", "observed": { "appConnected": true, "toolsListed": true } },
-    "S6": { "status": "PASS", "note": "...", "observed": { "toolResultSeen": true } },
-    "S10": { "status": "PASS", "note": "...", "observed": { "toolWorkedJustBefore": true, "completedShown": true, "accessDenied": true, "refreshDenied": true } }
+    "S4": { "status": "NOT_RUN", "note": "", "observed": { "accessNotInBrowserStorage": false } },
+    "S3c": { "status": "NOT_RUN", "note": "", "observed": { "approvalPendingShown": false, "appNotConnected": false } },
+    "S5": { "status": "NOT_RUN", "note": "", "observed": { "appConnected": false, "toolsListed": false } },
+    "S6": { "status": "NOT_RUN", "note": "", "observed": { "toolResultSeen": false } },
+    "S10": { "status": "NOT_RUN", "note": "", "observed": { "toolWorkedJustBefore": false, "completedShown": false, "accessDenied": false, "refreshDenied": false, "serverRecordConfirmed": false } }
   }
 }
 ```
 
-- `sesRealPathConfirmed`는 인증 코드를 시험용 우회 경로가 아니라 실제 메일로 받았을 때만 `true`로 둔다.
-- 단계마다 필요한 `observed` 이름은 1) 계획 출력의 `observe`에 나온다. 직접 본 것만 `true`로 둔다. 하나라도 빠지면 실행 안 함으로 남는다.
+- 본 단계는 `status`를 `PASS`로, 본 항목은 `observed`를 `true`로 바꾼다. `disconnectEnabled`는 Identity와 OAuth 두 스위치를 모두 확인했을 때만 `true`다.
+- `sesRealPathConfirmed`는 인증 코드를 시험용 우회 경로가 아니라 실제 메일로 받았을 때만 `true`로 둔다. 기본은 `false`다.
+- 단계마다 필요한 `observed` 이름은 계획 출력의 `observe`에 나온다. 하나라도 `true`가 아니면 실행 안 함으로 남는다. 관찰 항목이 정의되지 않은 사람 단계는 메모만으로 PASS가 되지 않는다.
 - 합칠 때마다 입력 파일의 `manual` 전체를 다시 읽는다. 앞서 적은 단계를 지우지 않는다.
+- 입력 파일은 본인만 읽게 만든다(`chmod 600`). 넓은 권한이면 실행기가 읽지 않고 멈춘다.
 
 안전 규칙
 
 - 토큰·쿠키·인증 코드·비밀번호·아이디·이메일은 출력하지 않는다. 메모에 이메일이나 긴 값이 있으면 메모 전체를 가린다.
 - 사람이 적은 합격은 `PASS_manual`로 따로 센다. 실행기가 검증한 값이 아니다.
 - 자동 단계를 사람 입력으로 합격시킬 수 없다. 모의 서버 결과는 항상 보류(HOLD)다.
-- 요청은 설정한 Identity Origin 밖으로 나가지 않는다.
+- 요청은 설정한 Identity·웹·MCP·OAuth 주소로만 나간다. 대상 호스트는 설정의 `allowedHosts`에 적힌 것만 허용하고, 목록에 없으면 설정 검사에서 멈춘다.
 
 ## 6. 판정과 기록
 
 - 필수 단계가 모두 합격이면 `verdict`가 `PASS`, 아니면 `HOLD`다. `PASS`도 출시 승인이 아니다. 출시는 Owner가 정한다.
 - MCP 토큰 원문이 필요한 단계를 실행하지 못하면 결과는 `HOLD`로 남는다. 이 단계를 어떻게 실행할지, 또는 남은 위험으로 받아들일지는 Owner가 정한다.
 - 운영 기록에 시험한 커밋, 실행 시각, `stages` 세 값, 단계별 결과, 실행 안 함의 이유를 적는다.
+- 남은 막힘(현재): S10의 서버 기록 확인(`serverRecordConfirmed`)은 요청 기록 로그가 없어 할 수 없다. 따라서 S10과 `stages.activated.disconnect`는 `NOT_RUN`이며, 로그 수단이 정해질 때까지 연결 해제 합격은 없다.
 - 이 시험은 CI가 아니다. PR에는 결과 요약만 남긴다.
