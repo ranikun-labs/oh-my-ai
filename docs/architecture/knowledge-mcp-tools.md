@@ -190,9 +190,9 @@ ADR-0009 §3.1 입력 계약은 `offline: bool`(기본 false, 로컬 `origin/*` 
 
 ## 12. 원천 계약 v2 (Owner 승인 2026-12-21·2026-12-22, RPL-573)
 
-- 상태: 12.1 결정 4건은 2026-12-21, 12.8 결정 Q1~Q9는 2026-12-22에 Owner가 추천 방향대로 승인했다(RPL-573 코멘트 12042·12097). 원천 계약 v2 범위의 스키마·코드·테스트 구현은 2026-12-22에 위임됐다. 이 절의 문서 변경은 구현 완료나 배포가 아니다. 구현은 12.9 순서를 따른다. 12.2~12.7의 명확화 항목 중 12.8 결정이 다루는 부분은 확정됐다.
+- 상태: 12.1 결정 4건은 2026-12-21, 12.8 결정 Q1~Q9는 2026-12-22에 Owner가 추천 방향대로 승인했다(RPL-573 코멘트 12042·12097). 원천 계약 v2 범위의 스키마·코드·테스트 구현은 2026-12-22에 위임됐다. 이 절의 문서 변경은 구현 완료나 배포가 아니다. 구현은 12.9 순서를 따랐다. 전환은 PR #621로 dev에 병합됐다(326276b5, 운영 배포 아님). 12.2~12.7의 명확화 항목 중 12.8 결정이 다루는 부분은 확정됐다.
 - 기준 코드: `origin/dev` `88ad491e`. 기존 파일:행은 이 SHA 기준이다. 이 절에서 새로 적은 근거는 `0383837c`에서 확인했다.
-- 용어: "v1"은 `tool_schema_version` 1(현재), "v2"는 이 절이 정한 다음 버전이다.
+- 용어: "v1"은 `tool_schema_version` 1(v2 전환 전 버전), "v2"는 이 절이 정한 버전이다. v2 전환(스키마·서버·테스트)은 PR #621로 dev에 병합됐다(326276b5). 이는 dev 병합이며 운영 배포가 아니다.
 
 ### 12.1 승인된 결정 4건 (2026-12-21 Owner 승인, RPL-573 코멘트 12042)
 
@@ -235,10 +235,10 @@ ADR-0009 §3.1 입력 계약은 `offline: bool`(기본 false, 로컬 `origin/*` 
 
 1. 버전: `tool_schema_version`은 1에서 2로 올렸다(`server/src/tools/knowledge-resolve.mjs`의 `TOOL_SCHEMA_VERSION`, `contracts/knowledge-resolve.schema.json`의 `tool_schema_version`과 output `const`). v1 값은 1이었다.
 2. v2 변경은 **추가만** 허용한다. 기존 필드의 이름·타입·의미는 그대로 둔다. 필드 제거, 이름 변경, 타입 변경, 의미 변경은 v3에서만 한다.
-3. 왜 버전을 올리나: v1 스키마의 item은 `additionalProperties: false`다(`contracts/knowledge-resolve.schema.json:68`). 서버는 출력을 이 계약으로 검사하므로(`server/src/tools/knowledge-resolve.mjs:79–81`) v1 상태에서는 item에 필드를 하나도 더할 수 없다.
+3. 왜 버전을 올리나: v1 스키마의 item은 `additionalProperties: false`였다(전환 전 `contracts/knowledge-resolve.schema.json`의 `results` item 정의). 서버는 출력을 이 계약으로 검사하므로(`server/src/tools/knowledge-resolve.mjs:79–81`) v1 상태에서는 item에 필드를 하나도 더할 수 없다.
 4. 소비자 규칙: 소비자는 자기가 선언한 버전의 계약만 받아들인다. 선언과 다른 `tool_schema_version`은 거부한다. 구버전을 조용히 해석하지 않는다.
 5. 서버 규칙: 서버는 v1 필드를 제거하지 않는다. v2 전환은 한 번에 한다(12.8 Q3). 요청 인자나 설정으로 v1·v2를 골라 주는 기능은 이 계약에 없다.
-6. v1 소비자 확인(2026-12-22, 저장소 안 `git grep`, 기준 `0383837c`): 버전 값에 의존하는 곳은 서버 도구, 계약 파일, 서버 테스트, 입력 오류 문구(`server/src/app.mjs:163`)뿐이다. 배포 점검 스크립트는 도구 이름만 본다. 저장소 밖 MCP 클라이언트 수는 UNKNOWN이다. 공존 기간은 두지 않는다(12.8 Q3).
+6. v1 소비자 확인(2026-12-22, 저장소 안 `git grep`, 기준 `0383837c`): 버전 값에 의존하는 곳은 서버 도구, 계약 파일, 서버 테스트, 입력 오류 문구(`server/src/app.mjs:164`)뿐이다. 배포 점검 스크립트는 도구 이름만 본다. 저장소 밖 MCP 클라이언트 수는 UNKNOWN이다. 공존 기간은 두지 않는다(12.8 Q3).
 7. 입력 필드 추가도 추가 변경이다. 이번 결정으로 v2 입력에 `rank`는 넣지 않는다(12.8 Q8·Q9). 입력 스키마도 `additionalProperties: false`다(`contracts/knowledge-resolve.schema.json:10`).
 8. CLI JSON: 로컬 CLI는 `schema_version` 1을 출력하고 `tool_schema_version`은 출력하지 않는다(`scripts/lib/knowledge-resolve.mjs:278`). v2 전환은 **MCP 도구 출력에만** 적용한다. CLI JSON·골든 출력·`schema_version` 1은 바뀌지 않는다. CLI에 `effective_from`은 넣지 않는다(12.8 Q2).
 
@@ -267,10 +267,10 @@ ADR-0009 §3.1 입력 계약은 `offline: bool`(기본 false, 로컬 `origin/*` 
 
 | state | 뜻 | 현재 발생 위치 | 그 레포의 항목 | 경고 코드 | 소비자 행동 |
 |---|---|---|---|---|---|
-| `ok` | 고정 SHA에서 목록·구조·drift 검사를 통과했다 | 서버 `scripts/lib/knowledge-core.mjs:713`(판정 반환), 서버 `server/src/tools/knowledge-resolve.mjs:117`, CLI `scripts/lib/knowledge-resolve.mjs:138` | 결과에 포함 | `manifest_warning`, `doc_missing` 등 | 결과를 쓴다. `verified=true`는 이번 요청의 고정 SHA 기준이다 |
-| `manifest_missing` | 목록 파일이 없다 | `knowledge-core.mjs:689` | 없음(결과·제외 모두) | `manifest_missing` | "문서 없음"으로 결론 내리지 않는다. 목록 생성 안내를 한다 |
-| `drift` | 커밋된 목록이 원본과 다르다 | `knowledge-core.mjs:698` | 없음 | `drift` | 결론 내리지 않는다. 목록 재생성 안내를 한다 |
-| `structure_error` | 목록 구조 오류, 트리 잘림, `.gitignore` 해석 불가, 상한 초과 등 | `knowledge-core.mjs:695`; 서버 `scripts/lib/knowledge-github.mjs:40–60`(`tree_truncated`, `gitignore_unsupported`, `nested_gitignore`, `too_large`, `internal_error`, `unsupported_remote`) | 없음 | 원인 코드 | 결론 내리지 않는다. 원천 구조를 고친다 |
+| `ok` | 고정 SHA에서 목록·구조·drift 검사를 통과했다 | 서버 `scripts/lib/knowledge-core.mjs`의 `judgeSnapshot` ok 반환, 서버 `server/src/tools/knowledge-resolve.mjs`의 coverage 구성, CLI `scripts/lib/knowledge-resolve.mjs:138` | 결과에 포함 | `manifest_warning`, `doc_missing` 등 | 결과를 쓴다. `verified=true`는 이번 요청의 고정 SHA 기준이다 |
+| `manifest_missing` | 목록 파일이 없다 | `knowledge-core.mjs:712` | 없음(결과·제외 모두) | `manifest_missing` | "문서 없음"으로 결론 내리지 않는다. 목록 생성 안내를 한다 |
+| `drift` | 커밋된 목록이 원본과 다르다 | `knowledge-core.mjs:721` | 없음 | `drift` | 결론 내리지 않는다. 목록 재생성 안내를 한다 |
+| `structure_error` | 목록 구조 오류, 트리 잘림, `.gitignore` 해석 불가, 상한 초과 등 | `knowledge-core.mjs:718`; 서버 `scripts/lib/knowledge-github.mjs:40–60`(`tree_truncated`, `gitignore_unsupported`, `nested_gitignore`, `too_large`, `internal_error`, `unsupported_remote`) | 없음 | 원인 코드 | 결론 내리지 않는다. 원천 구조를 고친다 |
 | `unreachable` | 읽지 못했다(권한, 401·403·404, 429, 5xx, 연결·시간 초과, 허용 목록 밖, 공개 아님) | `knowledge-github.mjs:40–60`(`github_*`, `network_error`, `timeout`, `repo_not_allowed`, `repo_not_public`); CLI `knowledge-resolve.mjs:145`, `:148`, `:150`, `:170`, `:182` | 없음 | 원인 코드, 재시도 가능 시각(있으면) | "문서 없음"이 아니다. 권한·네트워크를 확인하고 나중에 다시 조회한다 |
 
 공통 규칙:
@@ -290,7 +290,7 @@ coverage 필드 계약(6개 모두 필수):
 | `verified` | 불리언 | `state`가 `ok`일 때만 `true`. `drift`는 SHA를 고정했어도 `false` |
 | `source_kind` | 문자열 | `"git"` 고정 |
 | `source_revision` | 문자열 또는 `null` | 고정 커밋 SHA(`manifest_sha`와 같은 값, 같은 SHA 형식) |
-- `source_kind`는 지금 `"git"`만 쓴다.
+- `source_kind`는 지금 `"git"`만 쓴다. 새 `source_kind` 값을 추가할 때 스키마 버전을 올리는 규칙은 미결정이다(문서에 규칙이 없다).
 - `manifest_sha`와 `source_revision`은 같은 값인 고정 커밋 SHA다. 이름에 manifest가 있지만 manifest 파일의 해시가 아니다.
 - 원천을 읽기 전에 실패하면(권한·네트워크·허용 목록 등) 둘 다 `null`이다.
 - 원천을 읽은 뒤 판정에서 예외가 나면 SHA는 유지하고 `state`만 `structure_error` 등으로 바꾼다. `verified`는 `false`다.
@@ -316,7 +316,7 @@ coverage 필드 계약(6개 모두 필수):
 
 상태 뜻:
 - **지금 검증**: 기존 테스트가 있다는 뜻이다. 이 문서 PR에서는 실행하지 않았다(NOT_RUN).
-- **v2 구현 때 검증**: v2 구현 PR에서 테스트를 추가해야 검증된다. 이 PR에서는 NOT_RUN이다.
+- **v2 구현 때 검증**: v2 구현 PR(#621)에서 테스트를 추가했다. 이 문서 PR에서는 실행하지 않았다.
 - **미래 기능 필요**: 해당 기능이 생기기 전에는 검증할 수 없다. NOT_RUN을 유지한다.
 
 RPL-604 병합 후 이름 기준(검증 위치의 서버 테스트 파일명은 `beta-knowledge-*`로 바뀐다).
@@ -330,7 +330,7 @@ RPL-604 병합 후 이름 기준(검증 위치의 서버 테스트 파일명은 
 | INV-05 | 원천 응답이 잘리면(truncated) 일부만으로 결과를 만들지 않고 그 원천을 `structure_error`로 제외한다. | 지금 검증 | `server/test/beta-knowledge-github.test.mjs`, `server/test/beta-knowledge-resolve.test.mjs` |
 | INV-06 | 허용 목록(또는 visibility)이 확인되지 않으면 원천을 읽지 않는다. 읽기 전 거부가 읽기 후 필터보다 우선한다. | 지금 검증(레포 단위) | `server/test/beta-knowledge-public-allowlist.test.mjs` |
 | INV-07 | 목록에 있고 레포 상태가 `ok`인데 원천에 파일이 없는(`doc_missing`) 문서는 MCP v2 `excluded`에 `source_removed`로 남긴다. 경고에만 두지 않는다. CLI 출력은 바뀌지 않는다. 실제 GitHub 원천 삭제는 목록이 달라져 레포 전체가 `drift`로 멈추므로 이 경로로 나오지 않는다. 지금은 가짜 원천으로만 재현된다(12.8 Q6). | 지금 검증(메모리 원천 픽스처로만 재현). CLI는 기존 경고를 `scripts/test-knowledge-core.mjs`가 고정한다. | `server/test/beta-knowledge-resolve-v2.test.mjs`(`INV-07`) |
-| INV-08 | 같은 (원천, 고정 커밋 SHA, 질의)이면 같은 결과를 낸다. 시각·입력 순서에 의존하지 않는다. | 지금 검증(결정성 테스트는 PR #615(RPL-575)가 추가한다. #615가 먼저 병합되어야 한다) | `scripts/test-knowledge-source-contract.mjs` |
+| INV-08 | 같은 (원천, 고정 커밋 SHA, 질의)이면 같은 결과를 낸다. 시각·입력 순서에 의존하지 않는다. | 지금 검증(결정성 테스트는 PR #615(RPL-575)가 추가했고 dev에 병합됐다, a66efe41) | `scripts/test-knowledge-source-contract.mjs` |
 | INV-09 | 어댑터 오류·응답·로그에 토큰·비밀값·서명된 URL을 넣지 않는다. | 지금 검증(개별 검사만. 금지 패턴 전역 검사는 없다) | `server/test/beta-knowledge-github.test.mjs`, `server/test/beta-knowledge-resolve.test.mjs`, `server/test/beta-knowledge-public-allowlist.test.mjs` |
 | INV-10 | 판정 코어(`judgeSnapshot`)는 파일시스템·네트워크·프로세스를 import하지 않는다. 입력은 source 객체뿐이다. | 지금 검증 | `scripts/test-knowledge-core.mjs` |
 | INV-11 | 기존 CLI 출력과 manifest 바이트가 바뀌지 않는다. | 부분: manifest 직렬화 바이트 골든은 있다(`[core] INV-11`). CLI JSON 바이트 골든은 1단계에서 추가했다(`scripts/test-knowledge-resolve-golden.mjs`, 픽스처 2종, 12.9). | `scripts/test-knowledge-source-contract.mjs`(`[core] INV-11`, 약 363행) |
@@ -340,10 +340,9 @@ RPL-604 병합 후 이름 기준(검증 위치의 서버 테스트 파일명은 
 
 - 현재 레포 단위 허용 목록 거부는 INV-06이 검증한다. 이 검증은 INV-03·INV-04(문서 단위 접근 범위)를 대신하지 않는다.
 - 외부 문서·내장 Knowledge 원천은 어댑터가 없어 모든 불변식이 NOT_RUN이다.
-- 미실행 6개는 세 부류다.
-  - v2 구현 때 검증: INV-02·INV-07.
-  - 지금 구현으로 검증: INV-08(결정성 테스트는 PR #615가 추가한다).
-  - 미래 기능 필요(NOT_RUN 유지): INV-03·INV-04·INV-14.
+- 미실행은 3개(INV-03·INV-04·INV-14)다. 전부 미래 기능이 필요한 부류이며 NOT_RUN을 유지한다.
+- INV-02·INV-07은 `server/test/beta-knowledge-resolve-v2.test.mjs`가, INV-08은 `scripts/test-knowledge-source-contract.mjs`가 실행한다.
+- INV-07은 가짜 원천으로만 재현된다는 한계가 남는다(실제 GitHub 원천 삭제는 drift로 먼저 멈춘다, 12.8 Q6).
 
 추가 계약 규칙(표에 없는 것도 구현 테스트에 같이 넣는다):
 - 비-`ok` 레포의 항목은 `results`와 `excluded` 어디에도 없다.
@@ -360,11 +359,11 @@ RPL-604 병합 후 이름 기준(검증 위치의 서버 테스트 파일명은 
 - Q1 (5종 밖 CLI 상태): MCP `coverage.state`는 5종만 낸다. `remote_mismatch`·`stale_clone`·`offline`은 CLI 전용 이름으로 유지하고 MCP로 매핑하지 않는다. (추천 채택)
 - Q2 (CLI JSON·골든·`schema_version`): 바꾸지 않는다. CLI `schema_version`은 1이고 CLI JSON에 `effective_from`·`rank`를 넣지 않는다. (추천 채택)
 - Q3 (v1 소비자와 전환 방식): 한 번에 전환한다. (추천 채택) 전환 전 확인 결과(2026-12-22):
-  - 저장소 안에서 버전 값에 의존하는 곳은 서버 도구, 계약 파일, 서버 테스트, 입력 오류 문구(`server/src/app.mjs:163`)뿐이다.
+  - 저장소 안에서 버전 값에 의존하는 곳은 서버 도구, 계약 파일, 서버 테스트, 입력 오류 문구(`server/src/app.mjs:164`)뿐이다.
   - 배포 점검 스크립트(`scripts/deploy/build-package.sh`, `server/deploy/lambda-pilot.sh`)는 도구 이름만 본다.
   - 연결된 다른 저장소의 로컬 사본 13개에서는 문서 언급만 있고 코드 호출은 없었다(작업 시점 확인이며 이 PR에서 재확인하지 않았다).
   - 저장소 밖 MCP 클라이언트는 UNKNOWN이다.
-  - 추가 확인: `server/src/app.mjs:163`의 입력 오류 문구가 `tool_schema_version 1`을 고정해 쓴다. 이 문구도 소비자 목록에 든다. 구현 PR은 도구별 버전을 쓰게 바꾼다.
+  - 추가 확인: `server/src/app.mjs:164`의 입력 오류 문구가 `tool_schema_version 1`을 고정해 썼다(전환 전). 이 문구도 소비자 목록에 들었다. 구현 PR(#621)에서 도구별 버전을 쓰게 바꿨다(`tool.toolSchemaVersion`).
   - 호환 문제가 나오면 전환 방식을 다시 제안한다. 공존 기간은 없다.
 - Q4 (`effective_from` 형식 오류): 그 문서의 `effective_from`만 `null`로 두고 경고한다. 레포는 제외하지 않는다. 옛 추천("레포를 `structure_error`로 제외")을 대체한다. 바뀐 이유: 표시용 필드 하나의 형식 오류 때문에 레포 전체 결과(다른 문서 포함)를 지우지 않기 위해서다. 판정(`eligibility`)은 status 기반 그대로라 이 경우 결과가 바뀌지 않는다.
 - Q5 (미래 `effective_from`의 표시): 날짜만 표시한다. 유효성 판정과 별도 플래그는 없다. `effective_from`은 `eligibility`를 바꾸지 않는다.
@@ -378,7 +377,7 @@ RPL-604 병합 후 이름 기준(검증 위치의 서버 테스트 파일명은 
 
 확인된 차이(배경, 결정 아님):
 - 차이 A (CLI 전용 상태 3종, 5종 밖): `remote_mismatch`(`scripts/lib/knowledge-resolve.mjs:156`, `:160`), `stale_clone`(`:173`), `offline`(`:176`). 서버는 이 값을 내지 않는다(Q1).
-- 차이 B (coverage 객체 모양): 서버는 `{state, reason, manifest_sha, verified}`를 낸다(`server/src/tools/knowledge-resolve.mjs:100`, `:112`, `:117`). CLI는 `{state, manifest_sha, fetched}`를 낸다(`scripts/lib/knowledge-resolve.mjs:138`). 스키마의 `coverage`는 자유 객체라(`contracts/knowledge-resolve.schema.json:39`) enum이 강제되지 않았다. v2에서 필드 목록을 고정한다(Q7).
+- 차이 B (coverage 객체 모양): 전환 전 서버는 `{state, reason, manifest_sha, verified}`를 냈다(`server/src/tools/knowledge-resolve.mjs`의 coverage 구성 함수). v2에서 `source_kind`·`source_revision`을 더하고 6개 필드로 고정했다. CLI는 `{state, manifest_sha, fetched}`를 낸다(`scripts/lib/knowledge-resolve.mjs:138`). 전환 전 스키마의 `coverage`는 자유 객체라(`contracts/knowledge-resolve.schema.json:39`) enum이 강제되지 않았다. v2에서 enum과 필드 목록을 고정했다(Q7).
 - 차이 C (실패 처리 방식): CLI의 `.gitignore` 판정은 실패하면 경고 후 필터를 건너뛴다(fail-open). 서버는 그 레포를 `structure_error`로 제외한다(fail-closed). 설계 §3에 기록된 차이이며, CLI 동작은 유지한다.
 
 ### 12.9 구현 PR이 지킬 점
@@ -390,6 +389,6 @@ RPL-604 병합 후 이름 기준(검증 위치의 서버 테스트 파일명은 
   - CLI JSON은 전환 전후 바이트 동일이다. CLI JSON 바이트 골든은 전환 전에 추가했다(`scripts/test-knowledge-resolve-golden.mjs`, 픽스처 2종). 전환 뒤에도 같은 골든이 통과한다.
   - MCP 출력은 v1 필드 값이 동일하다. 버전 값, 승인된 추가 필드, 그리고 12.7의 예외(`excluded`·`counts.excluded`의 `source_removed` 추가분, 새 경고 `effective_from_invalid`)는 제외한다.
 - 스키마 검사기: `server/src/tools/json-schema-lite.mjs`는 객체형 `additionalProperties`를 검사한다(1단계에서 확장했다). 아직 무시하는 키워드(`minimum`, `not`, `oneOf`, `format`, `patternProperties`, 배열형 `items`)는 PR 알려진 한계로 적는다. v2 스키마는 이 키워드에 의존하지 않는다.
-- 버전 고정 문구: `server/src/app.mjs:163`의 입력 오류 문구는 도구별 버전을 쓴다(1단계에서 바꿨다).
+- 버전 고정 문구: `server/src/app.mjs:164`의 입력 오류 문구는 도구별 버전을 쓴다(1단계에서 바꿨다).
 - 5종 밖 값이 생기면 스키마 버전을 올린다. 조용히 추가하지 않는다.
 - 전환 위험: 버전 값을 `const: 1`로 검사하는 v1 소비자는 전환 순간 거부된다(12.8 Q3). 공존 기간이 없으므로 PR 설명에 소비자 영향을 적는다.
