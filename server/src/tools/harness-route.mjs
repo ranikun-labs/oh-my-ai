@@ -62,11 +62,41 @@ const HIGH_RISK_PATTERNS = [
 const MEDICINE = /(?<![가-힣])약(?:을|은|이랑|도)?\s*(?:안\s*)?(?:먹|끊|줄|바꾸|바꿔)/;
 export const SAFETY_NOTE = "건강·법률·투자·위급 관련 표현이 있다. 개인의 판단이면 일반 정보, 확인할 곳, 전문가에게 물을 질문까지만 돕는다. 급한 위험 신호가 있으면 119 등 바로 도움받을 곳이 먼저다.";
 
+// 일상 절차가 후보에 있으면 항상 붙인다. 목록이 놓친 위험한 질문의 low를 "안전하다"로 읽지 않게 한다.
+export const RISK_BASIS_NOTE = "등급은 키워드 기준이며 질문의 위험을 판정한 것이 아니다.";
+
 /** 고위험 표현이 있으면 true. 인용·부정 안의 표현도 센다(놓치는 쪽보다 넓게 잡는다). */
 export function hasHighRiskExpression(request) {
   const text = norm(request ?? "");
   const squashed = text.replace(/\s+/g, "");
   return MEDICINE.test(text) || HIGH_RISK_PATTERNS.some(pattern => pattern.test(squashed));
+}
+
+const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const GAP = "[^\\S\\n]*"; // 줄바꿈은 문장 경계라 넘지 않는다
+
+/**
+ * 일상 절차 키워드의 띄어쓰기 차이를 허용하는 정규식.
+ * - 키워드 안의 공백은 있어도 없어도 된다("뭐가 나아" = "뭐가나아").
+ * - 붙여 쓴 3글자 이상 키워드는 단어 첫머리에서 한 번 띄어 써도 된다("팩트체크" = "팩트 체크").
+ *   첫머리와 길이 조건은 "최근 거래"(근거), "요 약 먹어"(요약) 같은 단어 경계 오탐을 막는다.
+ */
+function spacingTolerantPattern(keyword) {
+  const parts = norm(keyword).trim().split(/\s+/);
+  const forms = [parts.map(escapeRegExp).join(GAP)];
+  const [word] = parts;
+  if (parts.length === 1 && word.length >= 3) {
+    for (let i = 1; i < word.length; i += 1) {
+      forms.push(`(?<![가-힣a-z0-9])${escapeRegExp(word.slice(0, i))}${GAP}${escapeRegExp(word.slice(i))}`);
+    }
+  }
+  return new RegExp(forms.join("|"));
+}
+
+/** 키워드 일치. 기존 6개 절차는 글자 그대로 비교하고, 일상 절차만 띄어쓰기 차이를 허용한다. */
+function keywordHit(procedureId, text, keyword) {
+  if (typeof keyword !== "string" || keyword.trim() === "") return false;
+  return EVERYDAY.has(procedureId) ? spacingTolerantPattern(keyword).test(text) : text.includes(norm(keyword));
 }
 
 /** 한 절차의 일치 점수와 이유(계약에 있는 값만). 점수 0이면 후보가 아니다. */
@@ -79,7 +109,7 @@ export function scoreProcedure(procedureId, route, { request, taskType }) {
     reasons.push(`작업 유형 ${taskType}`);
   }
   for (const keyword of Array.isArray(route.keywords) ? route.keywords : []) {
-    if (typeof keyword === "string" && keyword !== "" && req.includes(norm(keyword))) {
+    if (keywordHit(procedureId, req, keyword)) {
       score += 2;
       reasons.push(`키워드 일치: ${keyword}`);
     }
@@ -91,6 +121,7 @@ export function scoreProcedure(procedureId, route, { request, taskType }) {
  * 후보 선택. 점수 내림차순, 같으면 절차 이름순, 최대 3개.
  * 일상 질문용 절차는 항상 기존 절차 뒤에 두어 기존 추천을 밀어내지 않는다.
  * 고위험 표현이 있으면 일상 질문용 절차를 low로 안내하지 않고(medium) note에 안전 안내를 넣는다.
+ * 일상 질문용 절차가 후보에 있으면 등급이 위험 판정이 아니라는 문장을 note에 항상 넣는다.
  * hiddenSkills에 들어 있는 스킬과 연결된 절차는 제외한다.
  * 반환: { candidates, note }. 일치가 없으면 빈 배열과 안내 문장을 준다.
  */
@@ -138,7 +169,12 @@ export function selectCandidates(summaries, { request, task_type: taskType } = {
     if (route.skill && hiddenSkills.has(route.skill)) continue;
     if (route.risk_level === "high") continue;
     const keywords = Array.isArray(route.keywords) ? route.keywords : [];
-    const hits = classifyKeywordMatches(analysis, keywords);
+    const hits = EVERYDAY.has(id)
+      ? {
+        affirmative: keywords.filter(k => keywordHit(id, norm(analysis.affText), k)),
+        negated: keywords.filter(k => keywordHit(id, norm(analysis.negText), k)),
+      }
+      : classifyKeywordMatches(analysis, keywords);
     // M-01 R3: 명령 이름(절차 ID·스킬 이름)이 부정 절에 있으면 키워드와 같게 제외한다. task_type 점수로 되살리지 않는다.
     if (hits.negated.length > 0 || negatedCommandMention(analysis.negText, id, route)) {
       excludedByNegation = true;
@@ -165,7 +201,8 @@ export function selectCandidates(summaries, { request, task_type: taskType } = {
   // 부정·범위 불명확으로 뺀 절차는 진단 문장으로만 알린다(후보로 노출하지 않는다).
   const negationNote = excludedByNegation ? "실행을 금지했거나 범위가 불명확한 표현이 있어 일부 절차를 후보에서 뺐다." : "";
   const noMatchNote = candidates.length === 0 ? "일치하는 절차가 없다. 일반 원칙만 적용한다. 원격에서 제공하지 않는 스킬은 추천하지 않는다." : "";
-  const note = [highRisk ? SAFETY_NOTE : "", noMatchNote, negationNote].filter(Boolean).join(" ") || null;
+  const riskBasisNote = candidates.some(c => EVERYDAY.has(c.procedure)) ? RISK_BASIS_NOTE : "";
+  const note = [highRisk ? SAFETY_NOTE : "", riskBasisNote, noMatchNote, negationNote].filter(Boolean).join(" ") || null;
   // uncappedCount: 상한(MAX_CANDIDATES) 적용 전 일치 수. 상한 테스트가 실제로 자르는 입력인지 확인하는 근거다.
   return { candidates, note, uncappedCount: scored.length };
 }

@@ -17,7 +17,7 @@
 **일상 질문용 절차와 고위험 경계 (RPL-628)**
 
 - 1차 방어는 절차 본문이다. `harness_procedure`는 질문을 받지 않아 위험을 판단할 수 없으므로, 다섯 절차 모두 `steps` 첫 줄에 같은 안전 확인을 둔다. 건강·법률·투자 판단은 일반 정보, 확인할 곳, 전문가에게 물을 질문까지만 돕고, 급한 위험 신호가 있으면 119 등 도움받을 곳을 먼저 말한다.
-- `harness_route`는 보조다. 건강·법률·투자·위급 표현이 있으면 이 다섯 절차를 `low`로 안내하지 않고(`medium`) `note`에 안전 안내를 넣는다. 한국어 표현 목록이라 놓치거나 넓게 잡을 수 있다. 분류용 모델은 쓰지 않는다. 출력 구조는 그대로이고 `procedure`가 가질 수 있는 값만 늘었다.
+- `harness_route`는 보조다. 건강·법률·투자·위급 표현이 있으면 이 다섯 절차를 `low`로 안내하지 않고(`medium`) `note`에 안전 안내를 넣는다. 일상 절차가 후보에 있으면 `note`에 "등급은 키워드 기준이며 질문의 위험을 판정한 것이 아니다"를 항상 넣는다. 한국어 표현 목록이라 놓치거나 넓게 잡을 수 있다. 분류용 모델은 쓰지 않는다. 출력 구조는 그대로이고 `procedure`가 가질 수 있는 값만 늘었다.
 - 기존 6개 절차의 내용과 추천 순서는 바뀌지 않는다. 일상 절차는 항상 기존 절차 뒤에 놓인다.
 - `source_version`: `contracts/harness-procedures.v1.json`의 절차 내용이 바뀌면 함께 올린다. 절차 추가와 문구 수정은 `v1.1`처럼 뒤 숫자를, 출력 구조가 달라지면 앞 숫자를 올린다.
 
@@ -39,6 +39,12 @@ curl -s http://127.0.0.1:8787/mcp -H 'Content-Type: application/json' -H 'Accept
 
 자동 선택은 Claude Code에 붙여 도구 이름 없이 물어 확인한다: `claude mcp add --transport http dev-ai http://127.0.0.1:8787/mcp`. DEV 배포는 이 변경에 들어 있지 않으며 Owner가 따로 실행한다.
 
+**서버 안내문과 도구 설명 (RPL-628)**
+
+- MCP `initialize` 응답의 선택 필드 `instructions`로 이 서버가 무엇을 주고 언제 유용한지 알린다(`server/src/app.mjs`의 `SERVER_INSTRUCTIONS`, 512자 이하). 이 필드를 읽지 않는 클라이언트는 그대로 동작한다.
+- 도구 설명은 언제 쓰는지로 시작하고, 행동 지시·다른 도구 유도·입증하지 않은 효과는 쓰지 않는다.
+- `harness_procedure`는 사용자의 질문을 받지 않는다. 검색하거나 답을 만들지 않고 절차만 돌려준다. 한 질문에 두 유형이 섞여 있으면 절차마다 한 번씩 받을 수 있다.
+
 계약 사본: `contracts/harness-route.schema.json`, `contracts/harness-procedure.schema.json`, `contracts/harness-check.schema.json`.
 
 **한계 (반드시 읽을 것)**
@@ -47,6 +53,7 @@ curl -s http://127.0.0.1:8787/mcp -H 'Content-Type: application/json' -H 'Accept
 - `harness_check`는 형식과 언어만 본다. F2·F3·F6 판정(사실 근거, 독립 검토, 게이트 통과 여부)은 제공하지 않는다. URL·SHA·테스트 결과의 진위도 확인하지 않는다.
 - F4(목표 연속 실행)는 서버가 실행하지 않는다. `harness_procedure`는 절차 요약만 준다.
 - `harness_route`는 공개 절차 11개에 연결된 것만 추천한다(`callable: true`, `next`는 `harness_procedure`). 연결 절차가 없는 스킬은 추천하지 않는다.
+- 일상 절차 5개만 키워드의 띄어쓰기 차이를 허용한다("뭐가나아", "팩트 체크"). 기존 6개는 글자 그대로 비교한다.
 - 매칭은 단순 키워드·의도 일치다. 의미 이해나 순위 학습은 없다.
 - 베타 모드(`OH_MY_AI_BETA_MODE`)에서는 허용 목록(`BETA_TOOL_NAMES`: 하네스 도구 3개)만 보인다. `knowledge_resolve`는 공개 베타에 넣지 않는다(RPL-357). `model_policy`와 `tech_hive_check_draft`는 목록에도 호출에도 나오지 않는다. 자연어 4문장 시험은 서버의 키워드 연결만 확인하며, Host가 실제로 고르는지는 증명하지 않는다.
 - 배포 패키지에는 `skills/skill-index.json`, `capabilities/runtime-capabilities.json`, 새 계약 파일과 `scripts/f1-report-advisory.mjs`를 넣었다. 실제 배포는 하지 않았다 (NOT_RUN).
