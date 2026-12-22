@@ -74,12 +74,32 @@ const CASES = [
   { name: "uppercase_extension", expect: true, files: { [MANIFEST]: "{}\n", "adr/README.MD": md("R") } },
   { name: "nomatch_simple_rule", expect: true, files: { [MANIFEST]: "{}\n", ".gitignore": "tmpdir\n", "adr/A.md": md("A") } },
   { name: "global_excludes", expect: false, global: true, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "case_insensitive_rule_vs_path", expect: false, files: { [MANIFEST]: "{}\n", ".gitignore": "ADR\n", "adr/A.md": md("A") } },
+  { name: "init_templatedir_config", expect: false, setup: d => git(d, ["config", "init.templateDir", "/nonexistent-template"]), files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "includeif_config", expect: false, setup: d => git(d, ["config", "includeIf.gitdir:/nowhere/.path", "/nonexistent-include"]), files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "core_symlinks_false", expect: false, setup: d => git(d, ["config", "core.symlinks", "false"]), files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "info_attributes_rule", expect: false, setup: d => fs.appendFileSync(path.join(d, ".git", "info", "attributes"), "* text eol=crlf\n"), files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "user_attributes_file", expect: false, env: { XDG_CONFIG_HOME: "__USER_ATTR__" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "user_ignore_file_xdg", expect: false, env: { XDG_CONFIG_HOME: "__USER_IGNORE__" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "template_dir_env", expect: false, env: { GIT_TEMPLATE_DIR: "__TEMPLATE__" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "manifest_symlink", expect: false, files: { [MANIFEST]: { link: "adr/A.md" }, "adr/A.md": md("A") } },
 ];
 
 for (const c of CASES) {
   const name = `case ${c.name}`;
   try {
     const { dir, sha } = mkRepo(c.name, c.files, { setup: c.setup });
+    const saved = {};
+    if (c.env) {
+      for (const [k, v] of Object.entries(c.env)) {
+        saved[k] = process.env[k];
+        let val = v;
+        if (v === "__USER_ATTR__") { fs.mkdirSync(path.join(base, "xdg-attr", "git"), { recursive: true }); fs.writeFileSync(path.join(base, "xdg-attr", "git", "attributes"), "* text eol=crlf\n"); val = path.join(base, "xdg-attr"); }
+        if (v === "__USER_IGNORE__") { fs.mkdirSync(path.join(base, "xdg-ign", "git"), { recursive: true }); fs.writeFileSync(path.join(base, "xdg-ign", "git", "ignore"), "zzz\n"); val = path.join(base, "xdg-ign"); }
+        if (v === "__TEMPLATE__") { fs.mkdirSync(path.join(base, "tpl", "info"), { recursive: true }); fs.writeFileSync(path.join(base, "tpl", "info", "exclude"), "adr/\n"); val = path.join(base, "tpl"); }
+        process.env[k] = val;
+      }
+    }
     const prevGlobal = process.env.GIT_CONFIG_GLOBAL;
     if (c.global) {
       const gc = path.join(base, `gitconfig-${c.name}`);
@@ -105,6 +125,10 @@ for (const c of CASES) {
         console.log(`PASS ${name} (직접 읽기 거부: ${elig.reasons.join(",")})`);
       }
     } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
       if (c.global) {
         if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
         else process.env.GIT_CONFIG_GLOBAL = prevGlobal;

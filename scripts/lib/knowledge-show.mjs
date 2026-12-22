@@ -158,6 +158,7 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
   const candidates = [];
   const failedRepos = [];
   const warnings = [];
+  const directRepos = [];
   for (const repo of selected) {
     let r;
     try {
@@ -169,6 +170,7 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
     }
     coverage[repo.id] = r.coverage;
     warnings.push(...r.warnings);
+    if (r.direct) directRepos.push(repo.id);
     if (!r.judged) {
       if (r.coverage.state !== "ok") failedRepos.push(`${repo.id}: ${r.coverage.state}`);
       continue;
@@ -180,6 +182,7 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
     for (const x of r.judged.excluded) if (x.id === o.id) candidates.push({ ...x, verified, commit, visible: false });
   }
 
+  if (directRepos.length) err(`note: 임시 폴더를 만들 수 없어 git 객체를 직접 읽었다 (${directRepos.join(", ")})`);
   const base = { schema_version: 1, id: o.id, coverage, warnings, failed_repos: failedRepos, searched_types: o.types };
   const finish = (doc, code) => {
     out(o.format === "json" ? JSON.stringify(doc, null, 2) : renderText(doc));

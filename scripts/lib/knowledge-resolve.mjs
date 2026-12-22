@@ -182,29 +182,35 @@ export function processRepo(repo, root, opts, keys) {
     coverage.state = "offline";
     warnings.push({ repo: repo.id, code: "offline", message: `--offline: fetch 없이 로컬 ${ref}(${coverage.manifest_sha.slice(0, 7)}) 기준. 최신이 아닐 수 있다` });
   }
-  // RPL-608 2단계: 무시 대상이 없음이 확실하면 고정 커밋의 git 객체를 바로 읽는다(임시 폴더 없음, 읽기 전용 TMPDIR 에서도 동작).
-  // 확실하지 않으면 기존 임시 폴더 방식을 그대로 쓴다. 결과 형식은 같다(scripts/test-knowledge-git-source.mjs 가 바이트 동등성을 확인).
-  const direct = directReadEligibility(clone, coverage.manifest_sha);
+  // RPL-608 2단계(수정): 임시 폴더 방식이 기본이다. 임시 폴더를 만들 수 없을 때만 직접 읽기 조건을 확인한다.
+  // 조건이 하나라도 불확실하면 기존처럼 TmpDirError(종료 3)로 끝낸다. 쓰기 가능한 환경의 결과·속도는 그대로다.
   let tmp = null;
-  let source;
-  if (direct.ok) {
-    source = createGitSource(clone, coverage.manifest_sha, listTree(clone, coverage.manifest_sha));
-  } else {
+  try {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ohmyai-resolve-"));
+  } catch (e) {
+    const elig = directReadEligibility(clone, coverage.manifest_sha);
+    if (!elig.ok) {
+      throw new TmpDirError(`임시 폴더를 만들 수 없어 조회하지 못했다 (${e.code ?? e.message}: ${os.tmpdir()}). 쓰기 가능한 TMPDIR 이 필요하다. 직접 읽기 조건을 확인하지 못했다(${elig.reasons.join(",")}). 결과 없음이 아니다.`);
+    }
     try {
-      tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ohmyai-resolve-"));
-    } catch (e) {
-      throw new TmpDirError(`임시 폴더를 만들 수 없어 조회하지 못했다 (${e.code ?? e.message}: ${os.tmpdir()}). 쓰기 가능한 TMPDIR 이 필요하다. 결과 없음이 아니다.`);
+      const tree = listTree(clone, coverage.manifest_sha);
+      const snap = judgeSnapshot({ repoId: repo.id, ref, source: createGitSource(clone, coverage.manifest_sha, tree), opts, keys });
+      for (const w of snap.warnings) warnings.push({ repo: repo.id, ...w });
+      if (snap.state !== "ok") {
+        coverage.state = snap.state;
+        return { coverage, warnings, judged: null, direct: true };
+      }
+      return { coverage, warnings, judged: snap.judged, direct: true };
+    } catch (err) {
+      // 직접 읽기 중 예외는 이 저장소만 unreachable로 둔다. 다른 저장소 결과는 유지한다.
+      return stop("unreachable", `직접 읽기 실패(이 저장소만 제외): ${err.code ?? err.message}`);
     }
-    const ex = extractTree(clone, coverage.manifest_sha, tmp);
-    if (!ex.ok) {
-      fs.rmSync(tmp, { recursive: true, force: true });
-      return stop("unreachable", ex.error);
-    }
-    source = createLocalSource(tmp);
   }
   try {
-    // 판정은 코어가 한다. 원천(임시 트리 또는 git 객체)을 넘기고, 코어가 낸 경고·상태를 레포 id와 함께 옮긴다.
-    const snap = judgeSnapshot({ repoId: repo.id, ref, source, opts, keys });
+    const ex = extractTree(clone, coverage.manifest_sha, tmp);
+    if (!ex.ok) return stop("unreachable", ex.error);
+    // 판정은 코어가 한다. 임시 트리를 로컬 원천으로 넘기고, 코어가 낸 경고·상태를 레포 id와 함께 옮긴다.
+    const snap = judgeSnapshot({ repoId: repo.id, ref, source: createLocalSource(tmp), opts, keys });
     for (const w of snap.warnings) warnings.push({ repo: repo.id, ...w });
     if (snap.state !== "ok") {
       coverage.state = snap.state;
@@ -212,7 +218,7 @@ export function processRepo(repo, root, opts, keys) {
     }
     return { coverage, warnings, judged: snap.judged };
   } finally {
-    if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
 
@@ -286,6 +292,7 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
   const coverage = {};
   const warnings = [];
   const results = [];
+  const directRepos = [];
   const excluded = [];
   for (const repo of selected) {
     let r;
@@ -298,6 +305,7 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
     }
     coverage[repo.id] = r.coverage;
     warnings.push(...r.warnings);
+    if (r.direct) directRepos.push(repo.id);
     if (r.judged) {
       // verified: 이번 실행에서 origin 을 fetch 해 최신 원격과 대조한 결과만 true.
       const verified = r.coverage.state === "ok";
@@ -305,6 +313,9 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
       excluded.push(...r.judged.excluded.map(x => ({ ...x, verified })));
     }
   }
+
+  // 직접 읽기로 답했음을 stderr 한 줄로만 알린다(JSON·텍스트 출력 계약은 바꾸지 않는다).
+  if (directRepos.length) err(`note: 임시 폴더를 만들 수 없어 git 객체를 직접 읽었다 (${directRepos.join(", ")})`);
 
   // --sort relevance 는 --topic 이 있을 때만 의미가 있다. topic 이 없으면 기준이 없으므로 순서를 바꾸지 않는다.
   // 옵션을 주지 않으면 이 줄을 타지 않아 출력이 기존과 바이트 단위로 같다.
