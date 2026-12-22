@@ -227,45 +227,24 @@ function readKnown(file) {
   return parseKnownLessons(fs.readFileSync(p, "utf8"));
 }
 
-const repoOfItem = (c) => (typeof c.repo === "string" && c.repo.includes("/") ? c.repo : null);
-
-// 입력 코멘트를 저장소별 분류 결과로 묶는다. 검증 실패 항목은 malformed 로 남긴다.
+// 입력 코멘트를 저장소별 분류 결과로 묶는다. 출처 판정(URL·명시값 대조)은 extractFromComment 가 맡는다.
 function classifyAll(comments, opts) {
   const groups = new Map();
   let skipped = 0;
-  const push = (key, list) => {
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(...list);
-  };
   for (const c of comments) {
     if (!c || typeof c !== "object") {
       skipped++;
       continue;
     }
-    const repo = opts.input !== undefined ? repoOfItem(c) ?? opts.repo ?? null : opts.repo;
-    const prRaw = opts.input !== undefined ? c.pr ?? opts.pr : opts.pr;
-    const prStr = prRaw === undefined || prRaw === null ? "" : String(prRaw);
-    const pr = PR_RE.test(prStr) ? Number(prStr) : null;
-    if (repo !== null && !REPO_RE.test(repo)) {
-      push(null, [{ class: "excluded", reason: "malformed", detail: "bad-repo", comment_id: Number(c.id) || null }]);
-      continue;
-    }
-    if (repo === null || pr === null) {
-      // 검수 기록인지 먼저 본다. 기록이 아니면 개수만 센다.
-      const probe = extractFromComment(c, { repo: "x/y", pr: 1 });
-      if (probe.skipped) {
-        skipped++;
-        continue;
-      }
-      push(null, [{ class: "excluded", reason: "malformed", detail: repo === null ? "no-repo" : "no-pr", comment_id: Number(c.id) || null }]);
-      continue;
-    }
-    const r = extractFromComment(c, { repo, pr });
+    const r = extractFromComment(c, { repo: opts.repo ?? null, pr: opts.pr !== undefined ? Number(opts.pr) : null });
     if (r.skipped) {
       skipped++;
       continue;
     }
-    push(repo, r.outcomes);
+    // 출처가 정해지지 않았거나 어긋난 항목은 저장소 없음(null) 묶음으로 간다. 저장되지 않는다.
+    const key = r.outcomes[0].repo ?? null;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(...r.outcomes);
   }
   return { groups, skipped };
 }

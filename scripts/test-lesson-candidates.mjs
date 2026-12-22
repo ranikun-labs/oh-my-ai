@@ -167,7 +167,7 @@ test("중복: 표현만 같은 교훈은 합치고, 다른 교훈은 합치지 �
 });
 
 test("멱등: 같은 입력을 여러 번 적용해도 직렬화 결과가 바이트 단위로 같다", () => {
-  const outs = [...classify("Knowledge: 후보 1건 — 원인과 해결을 함께 적는다"), ...classify("Knowledge: 후보 1건 — 증분 관측은 기준점이 같을 때만 성립한다", { id: 7 })];
+  const outs = [...classify("Knowledge: 후보 1건 — 원인과 해결을 함께 적는다"), ...classify("Knowledge: 후보 1건 — 증분 관측은 기준점이 같을 때만 성립한다", { id: 7, html_url: "https://github.com/o/r/pull/1#issuecomment-7" })];
   const first = serializeStore(applyOutcomes(emptyStore(REPO), outs).store);
   const again = applyOutcomes(parseStore(first, REPO), outs);
   assert.equal(serializeStore(again.store), first);
@@ -356,6 +356,83 @@ function fakeGh(dir, { exit, pages = {}, marker } = {}) {
   if (!pages[1]) fs.writeFileSync(path.join(dir, "page1.json"), "[]");
   return f;
 }
+
+// ---------- 2차 수정 (출처·원인 미확정·진행 상태) ----------
+const bodyOf = (knowledge, extraLines = "", extra = {}) => comment(1, review(knowledge) + extraLines, extra);
+
+test("출처: URL 의 저장소·PR 을 따른다 (--repo 가 없어도)", () => {
+  const c = comment(5, review("Knowledge: 후보 1건 — 검색 규칙은 항상 적용한다"), { html_url: "https://github.com/other/repo/pull/9#issuecomment-5", pr: undefined });
+  const o = extractFromComment(c, { repo: null, pr: null }).outcomes[0];
+  assert.equal(o.class, "candidate");
+  assert.equal(o.repo, "other/repo");
+  assert.equal(o.pr, 9);
+});
+
+test("출처: URL 의 저장소가 --repo 와 다르면 source_mismatch", () => {
+  const c = comment(5, review("Knowledge: 후보 1건 — 검색 규칙은 항상 적용한다"), { html_url: "https://github.com/other/repo/pull/9#issuecomment-5" });
+  const o = extractFromComment(c, { repo: REPO, pr: 1 }).outcomes[0];
+  assert.equal(o.class, "excluded");
+  assert.equal(o.reason, "source_mismatch");
+});
+
+test("출처: URL 의 코멘트 번호가 id 와 다르면 source_mismatch", () => {
+  const c = comment(5, review("Knowledge: 후보 1건 — 검색 규칙은 항상 적용한다"), { html_url: "https://github.com/o/r/pull/1#issuecomment-6" });
+  assert.equal(extractFromComment(c, { repo: REPO, pr: 1 }).outcomes[0].reason, "source_mismatch");
+});
+
+test("출처: 항목의 repo 필드가 URL 과 다르면 source_mismatch", () => {
+  const c = comment(5, review("Knowledge: 후보 1건 — 검색 규칙은 항상 적용한다"), { repo: "x/y" });
+  assert.equal(extractFromComment(c, { repo: null, pr: null }).outcomes[0].reason, "source_mismatch");
+});
+
+test("출처: URL 도 명시값도 없으면 malformed(no-repo)", () => {
+  const c = comment(5, review("Knowledge: 후보 1건 — 검색 규칙은 항상 적용한다"), { html_url: undefined });
+  const o = extractFromComment(c, { repo: null, pr: null }).outcomes[0];
+  assert.equal(o.reason, "malformed");
+  assert.equal(o.detail, "no-repo");
+});
+
+test("CLI: --repo 없이 입력해도 URL 의 저장소 파일에 기록된다", () => {
+  const state = newState();
+  const input = writeJson(tmp(), "in.json", [comment(51, review("Knowledge: 후보 1건 — 검색 규칙은 항상 적용한다"), { html_url: "https://github.com/x/y/issues/3#issuecomment-51", pr: 3 })]);
+  const r = cli(["extract", "--input", input, "--save"], { state });
+  assert.equal(r.status, 0, r.stderr);
+  const doc = parseStore(fs.readFileSync(path.join(state, "oh-my-ai", "lesson-candidates", "x__y.json"), "utf8"), "x/y");
+  assert.equal(doc.candidates[0].sources[0].pr, 3);
+});
+
+test("원인 미확정: 본문의 원인 추정 문장이 있으면 hold", () => {
+  const c = bodyOf("Knowledge: 후보 1건 — 검색 규칙은 항상 적용한다", "\n원인은 캐시 키 충돌로 추정이다. 재현하지 못했다.");
+  assert.equal(extractFromComment(c, { repo: REPO, pr: 1 }).outcomes[0].class, "hold");
+});
+
+test("원인 미확정: UNKNOWN 단어만 있으면 hold 가 아니다", () => {
+  const c = bodyOf("Knowledge: 후보 1건 — 검색 규칙은 항상 적용한다", "\nCI: UNKNOWN (테스트 환경 미확인)");
+  assert.equal(extractFromComment(c, { repo: REPO, pr: 1 }).outcomes[0].class, "candidate");
+});
+
+test("진행 상태: 지적 처리 상태만 말하면 status_note", () => {
+  assert.equal(classOf("Knowledge: 후보 1건 — 이전 지적을 닫음"), "excluded:status_note");
+  assert.equal(classOf("Knowledge: 후보 1건 — 부분 종결, 나머지는 남음"), "excluded:status_note");
+});
+
+test("진행 상태: 규칙 표현이 있으면 명사가 있어도 남긴다 (PoC 진짜 교훈)", () => {
+  assert.equal(classOf("Knowledge: 후보 1건 — 판정 코어의 경고 순서는 원천의 목록 순서를 따른다"), "candidate:");
+  assert.equal(classOf("Knowledge: 후보 1건 — 증분 관측은 기준점이 같을 때만 성립한다"), "candidate:");
+});
+
+test("environment·one_off 가 실제로 걸린다 (명사만 있는 문장)", () => {
+  assert.equal(classOf("Knowledge: 후보 1건 — 로컬 환경 설치 문제가 있었고 원인은 PATH였다"), "excluded:environment");
+  assert.equal(classOf("Knowledge: 후보 1건 — 오늘 이 PR에서 원인을 봤다"), "excluded:one_off");
+});
+
+test("진행 상태: '남음' 이라는 단어만으로는 status_note 가 아니다 (진짜 교훈 보존)", () => {
+  assert.equal(classOf("Knowledge: 후보 1건 — 마스킹 정규식이 개행 값을 놓쳐 민감값이 로그에 남음, 다중 행 매칭으로 해결"), "candidate:");
+});
+
+test("environment: 설정 누락 결함을 검증으로 차단했다는 재발 방지 문장은 남긴다", () => {
+  assert.equal(classOf("Knowledge: 후보 1건 — 배포 환경 문제로 설정 키가 빠진 채 기동되던 결함, 기동 시 스키마 검증으로 차단"), "candidate:");
+});
 
 // ---------- 실행 ----------
 let failed = 0;

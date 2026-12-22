@@ -135,6 +135,9 @@ Research 결과를 다음 작업에서 다시 쓰기 위해 Owner가 확정한 �
 - 명령: `ohmyai lessons extract|list|clear`. 검수 기록(PR 코멘트의 `Review:`·`Knowledge:` 줄)에서 후보를 뽑아 이 PC의 상태 폴더에 모은다. 모델을 부르지 않는다.
 - 후보 생성과 정본 기록은 나뉜다. 이 명령은 정본 문서(`docs/history/review-lessons.md`)를 쓰지 않고, 승격(candidate → verified)도 하지 않는다. 정본에 옮기는 것은 사람(Main)이 §4 절차로 한다.
 - 입력: `--input <JSON 배열 파일|->`(GitHub 코멘트 형식) 또는 `--repo <owner/name> --pr <번호>`(gh api 읽기 전용, 100개씩 끝까지). 기본은 미리보기이고 `--save`일 때만 저장한다.
+- 출처: 저장소·PR·코멘트 번호는 코멘트 URL(https://github.com/<owner>/<repo>/pull 또는 issues/<n>#issuecomment-<id>)이 정한다. URL의 코멘트 번호가 id와 다르면 제외한다(source_mismatch). URL이 있는데 --repo·--pr·항목의 repo 필드와 다르면 제외한다(source_mismatch, 개수에 표시). URL이 없을 때만 명시값을 쓴다.
+- 원인 미확정: 검수 기록 본문의 다른 줄(Knowledge 줄 제외)이 원인을 추정·미확정·재현 못 함이라고 밝히면 그 기록의 교훈은 hold로 둔다. UNKNOWN 단어 하나만으로는 hold로 만들지 않는다.
+- 진행 상태: "지적을 닫음"·"부분 종결"처럼 지적 처리 상태만 말하는 문장은 status_note로 제외한다. 재사용 규칙(행동을 요구하는 표현, 또는 "으로 차단·해결" 같은 재발 방지 수단)이 있으면 단어가 있어도 남긴다.
 - 저장 위치: `${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/lesson-candidates/<owner>__<name>.json`. 폴더 0700, 파일 0600. 임시 파일을 쓴 뒤 rename하고, 저장 파일 단위 잠금으로 동시 저장이 서로 덮어쓰지 않게 한다. 깨진 파일은 덮어쓰지 않고 멈춘다.
 - 분류: `candidate` · `hold`(기록이 추정·미재현이라고 밝힘) · `none` · `excluded`(environment·one_off·status_note·secret·injection·malformed·untrusted_author) · `duplicate`(기존 후보에 출처 추가, 또는 `--known` 문서와 중복).
 - 저장되는 것은 `candidate`와 `hold`뿐이다. `verified`는 어디서도 만들지 않으며, 입력의 `verified`는 거부한다(malformed).

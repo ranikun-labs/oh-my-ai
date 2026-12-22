@@ -22,12 +22,30 @@ const STATUS_WORDS = ["candidate", "hold", "hold_unconfirmed", "verified"];
 
 // 저장 금지 사유 (단어 하나가 아니라 "재사용 규칙 없이 사건만 말하는가"로 좁힌다).
 // 교훈 문장 속 '타임아웃'·'토큰'·'환경' 같은 단어만으로는 버리지 않는다.
-const RULE_RE = /해야|한다|않는다|않아야|말아야|말 것|금지|항상|반드시|먼저|때는|때마다|하면|방지|검증|대조|검색|원인|결함|누락|빠진|불변|구분|분리|고정|재발|예방|규칙|기준|정한다|둔다|남긴다|적는다|쓴다|막는|막아/;
+// 행동을 요구하는 문장(규칙 표현). 명사("규칙", "원인", "결함" 등)만으로는 규칙이 아니다.
+// 재발 방지 수단("으로 차단·해결·방지")도 교훈 구조로 본다.
+const DEMAND_RE = /(?:한다|따른다|정한다|둔다|남긴다|적는다|쓴다|막는다|나눈다|붙인다|준다)(?![가-힣])|해야|말아야|말 것|않는다|않아야|금지|항상|반드시|먼저|하면|때는|때마다|으로\s*(차단|해결|방지|막|예방|대조|검증)/;
 const ENV_INCIDENT_RE = /환경\s*(문제|탓|이슈|오류|차이)|로컬\s*(환경|PC|머신)|설치\s*(문제|실패|오류)|미설치|command not found|일시(적)?\s*(오류|장애)|flaky|네트워크\s*(문제|오류|장애)|타임아웃(이|으로)?\s*(났|발생|나|걸렸)/i;
 const ONE_OFF_RE = /오늘|이번\s*(PR|요약|검수|작업|세션)|1회성|이번에만|방금/;
-const STATUS_NOTE_RE = /진행\s*중|대기\s*중|보류\s*중|병합\s*대기|머지\s*(됨|완료)|병합\s*완료|완료됨|검수\s*(완료|중)|현재\s*상태/;
+// 지적 처리 상태만 말하는 문장(닫음·종결·남음 등)과 병합·검수 진행 상태.
+const STATUS_NOTE_RE = /진행\s*중|대기\s*중|보류\s*중|병합\s*대기|머지\s*(됨|완료)|병합\s*완료|완료됨|검수\s*(완료|중)|현재\s*상태|지적[^.]{0,8}(닫음|닫았|처리됨)|부분\s*종결|종결(함|됨)|(지적|항목|이슈)[^.]{0,12}(남음|남았)/;
 // 기록 스스로 추정·미확정·재현 실패라고 밝힌 문장만 hold 로 둔다.
 const HOLD_RE = /추정(이다|입니다|임|이며|이지만|됨)|추측(이다|임)|미확정|재현(하지|은|는)?\s*못|재현되지\s*않|unconfirmed|not reproduced|hypothes/i;
+// 검수 본문의 다른 줄이 원인과 미확정을 함께 말하는지 본다. UNKNOWN 단어 하나로는 판정하지 않는다.
+const CAUSE_RE = /원인|cause|root/i;
+const HEDGE_WORD_RE = /추정|미확정|재현(하지|은|는|을)?\s*(못|않)|재현되지\s*않|확인하지\s*못|확인되지\s*않|unconfirmed|not reproduced|hypothes/i;
+const URL_RE = /^https:\/\/github\.com\/([A-Za-z0-9-]{1,39}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99})\/(?:pull|issues)\/(\d{1,7})#issuecomment-(\d+)$/;
+export const REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+
+// 코멘트 URL 에서 저장소·PR·코멘트 번호를 읽는다. 형식이 다르면 null.
+export function parseCommentUrl(url) {
+  const m = String(url).match(URL_RE);
+  if (!m) return null;
+  const pr = Number(m[2]);
+  const commentId = Number(m[3]);
+  if (!Number.isSafeInteger(pr) || pr < 1 || !Number.isSafeInteger(commentId)) return null;
+  return { repo: m[1], pr, commentId };
+}
 
 // 비밀값은 단어가 아니라 값의 모양으로 본다. 라벨 뒤 값은 길이 16 이상이고 영문과 숫자를 함께 가진 것만 비밀로 본다.
 const SECRET_SHAPES = [
@@ -103,8 +121,10 @@ export function parseReviewComment(body) {
   if (!rv) return { isReview: false };
   const head = (text.match(HEAD_RE) || [])[1] || null; // HEAD 는 40자 SHA 만 인정한다
   const reviewer = ((text.match(/^Reviewer:\s*(.+)$/m) || [])[1] || "").trim().slice(0, 120) || null;
-  const base = { isReview: true, review: rv[1], head, reviewer };
   const lines = text.split(/\r?\n/);
+  // 본문의 다른 줄(Knowledge 줄과 블록 필드 제외)이 원인을 미확정이라고 밝혔는지 본다.
+  const hedged = lines.some((l) => !/^\s*(Knowledge:|-\s*요지:|\s{2}\S)/.test(l) && CAUSE_RE.test(l) && HEDGE_WORD_RE.test(l));
+  const base = { isReview: true, review: rv[1], head, reviewer, hedged };
   const kLines = lines.filter((l) => /^\s*Knowledge:/.test(l));
   if (kLines.length === 0) return { ...base, error: "no-knowledge-line", items: [] };
   if (kLines.length > 1) return { ...base, error: "multiple-knowledge-lines", items: [] };
@@ -169,8 +189,7 @@ export function screenText(text) {
 
 // 재사용 규칙 없이 사건만 말하는 문장만 버린다. 규칙 표현이 있으면 단어가 있어도 남긴다.
 export function dropReason(text) {
-  const rule = RULE_RE.test(text);
-  if (rule) return null;
+  if (DEMAND_RE.test(text)) return null;
   if (ENV_INCIDENT_RE.test(text)) return "environment";
   if (ONE_OFF_RE.test(text)) return "one_off";
   if (STATUS_NOTE_RE.test(text)) return "status_note";
@@ -201,7 +220,7 @@ export function candidateIdOf(summary) {
 const clip = (s, max) => (typeof s === "string" && s.length > max ? s.slice(0, max) : s ?? null);
 
 // 항목 하나를 분류한다. 저장 대상은 candidate·hold 뿐이다.
-function classifyItem(it, meta) {
+function classifyItem(it, meta, hedged = false) {
   const base = { ...meta, class: null, reason: null, detail: null, summary: null, scope: null, recheck: null, status: null, evidence: null };
   const fail = (reason, detail = null) => ({ ...base, class: "excluded", reason, detail });
   let screen;
@@ -221,7 +240,7 @@ function classifyItem(it, meta) {
   const text = [summary, it.scope, it.recheck].filter(Boolean).join("\n");
   const drop = dropReason(text);
   if (drop) return fail(drop);
-  const cls = status === "hold" || HOLD_RE.test(text) ? "hold" : "candidate";
+  const cls = status === "hold" || HOLD_RE.test(text) || hedged ? "hold" : "candidate";
   return {
     ...base,
     class: cls,
@@ -234,37 +253,74 @@ function classifyItem(it, meta) {
 }
 
 // 코멘트 하나를 분류한다. 검수 기록이 아니면 skipped: true (개수만 센다).
-// meta: { repo, pr } 는 호출자가 검증해서 넘긴다.
-export function extractFromComment(c, { repo, pr }) {
+// 출처(저장소·PR)는 코멘트 URL 이 정한다. URL 이 없을 때만 명시값(claims)을 쓴다.
+// claims: { repo, pr } 는 --repo·--pr 또는 항목의 repo 필드(owner/name 형식)·pr 필드다. 서로 다르면 제외한다.
+export function extractFromComment(c, { repo = null, pr = null } = {}) {
   const p = parseReviewComment(c && c.body);
   if (!p.isReview) return { skipped: true, outcomes: [] };
   const association = typeof c.author_association === "string" ? c.author_association : null;
   const cid = Number(c.id);
-  const meta = {
-    repo,
-    pr,
-    comment_id: Number.isSafeInteger(cid) && cid > 0 ? cid : null,
-    url: typeof c.html_url === "string" ? c.html_url : typeof c.url === "string" ? c.url : null,
+  const commentId = Number.isSafeInteger(cid) && cid > 0 ? cid : null;
+  const htmlUrl = typeof c.html_url === "string" ? c.html_url : typeof c.url === "string" ? c.url : null;
+  const base = {
+    repo: null,
+    pr: null,
+    comment_id: commentId,
+    url: htmlUrl,
     observed_at: typeof c.created_at === "string" ? c.created_at : typeof c.at === "string" ? c.at : null,
     head: p.head,
     review: p.review,
     reviewer: p.reviewer,
     author_association: association,
+    class: null,
+    reason: null,
+    detail: null,
+    summary: null,
+    scope: null,
+    recheck: null,
+    status: null,
+    evidence: null,
   };
-  const base = { ...meta, class: null, reason: null, detail: null, summary: null, scope: null, recheck: null, status: null, evidence: null };
-  if (meta.comment_id === null) return { skipped: false, outcomes: [{ ...base, class: "excluded", reason: "malformed", detail: "no-comment-id" }] };
-  if (p.kind === "none") return { skipped: false, outcomes: [{ ...base, class: "none" }] };
+  const fail = (reason, detail = null) => ({ ...base, class: "excluded", reason, detail });
+  const one = (o) => ({ skipped: false, outcomes: [o] });
+  if (commentId === null) return one(fail("malformed", "no-comment-id"));
+
+  // 주장된 값: 명시 인자(--repo·--pr), 항목의 repo(owner/name)·pr 필드
+  const claimRepos = [repo, typeof c.repo === "string" && c.repo.includes("/") ? c.repo : null].filter((v) => v !== null && v !== undefined);
+  const claimPrs = [pr, c.pr].filter((v) => v !== null && v !== undefined).map((v) => (typeof v === "string" && /^\d+$/.test(v) ? Number(v) : v));
+  if (claimRepos.some((r) => !REPO_RE.test(r))) return one(fail("malformed", "bad-repo"));
+  if (claimPrs.some((n) => !Number.isSafeInteger(n) || n < 1)) return one(fail("malformed", "bad-pr"));
+  let srcRepo = claimRepos[0] ?? null;
+  let srcPr = claimPrs[0] ?? null;
+  if (htmlUrl !== null) {
+    const u = parseCommentUrl(htmlUrl);
+    if (!u) return one(fail("malformed", "bad-url"));
+    if (u.commentId !== commentId) return one(fail("source_mismatch", "comment-id"));
+    if (claimRepos.some((r) => r !== u.repo)) return one(fail("source_mismatch", "repo"));
+    if (claimPrs.some((n) => n !== u.pr)) return one(fail("source_mismatch", "pr"));
+    srcRepo = u.repo;
+    srcPr = u.pr;
+  } else {
+    if (claimRepos.some((r) => r !== srcRepo)) return one(fail("source_mismatch", "repo"));
+    if (claimPrs.some((n) => n !== srcPr)) return one(fail("source_mismatch", "pr"));
+  }
+  if (!srcRepo) return one(fail("malformed", "no-repo"));
+  if (srcPr === null) return one(fail("malformed", "no-pr"));
+  const meta = { ...base, repo: srcRepo, pr: srcPr };
+  const outBase = { ...base, repo: srcRepo, pr: srcPr };
+
+  if (p.kind === "none") return one({ ...outBase, class: "none" });
   if (!TRUSTED_ASSOCIATIONS.includes(association)) {
     // 신뢰하지 않는 작성자의 후보는 내용을 보지 않고 제외한다. 필드가 없으면 표시한다.
     const unverified = association === null;
     const list = p.items.length ? p.items : [null];
     return {
       skipped: false,
-      outcomes: list.map(() => ({ ...base, class: "excluded", reason: "untrusted_author", author_unverified: unverified || undefined })),
+      outcomes: list.map(() => ({ ...outBase, class: "excluded", reason: "untrusted_author", author_unverified: unverified || undefined })),
     };
   }
-  if (p.error) return { skipped: false, outcomes: [{ ...base, class: "excluded", reason: "malformed", detail: p.error }] };
-  return { skipped: false, outcomes: p.items.map((it) => classifyItem(it, meta)) };
+  if (p.error) return one({ ...outBase, class: "excluded", reason: "malformed", detail: p.error });
+  return { skipped: false, outcomes: p.items.map((it) => classifyItem(it, meta, p.hedged)) };
 }
 
 // 기존 교훈 문서(review-lessons.md 등)의 줄을 중복 비교용 문장 목록으로 만든다.
