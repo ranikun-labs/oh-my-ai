@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PassThrough, Writable } from "node:stream";
-import { createPrompter, isSafePath, judgeDeployed, judgeManual, Masker, mergeManual, OPTIONAL_STEPS, STEPS, buildPlan, finalize, main, render, runE2E, validateConfig } from "../deploy/scripts/open-beta-e2e.mjs";
+import { createPrompter, isSafePath, judgeDeployed, judgeDisconnectProof, judgeManual, Masker, mergeManual, OPTIONAL_STEPS, STEPS, buildPlan, finalize, main, render, runE2E, validateConfig } from "../deploy/scripts/open-beta-e2e.mjs";
 
 const SCRIPT = fileURLToPath(new URL("../deploy/scripts/open-beta-e2e.mjs", import.meta.url));
 const LOGIN_ID = "fake-login-id";
@@ -20,6 +20,12 @@ const ALL_SECRETS = ["AT-SECRET", "RT-SECRET", PASSWORD, CODE, EMAIL, LOGIN_ID];
 const SHA_A = "a".repeat(40);
 const SHA_B = "b".repeat(40);
 const COMMITS = { mcp: SHA_A, oauth: SHA_B };
+// 정상 해제의 증명 값(모두 가짜). 저장된 해제 시각은 실제 처리 시각(1_800_000_030) + 10초다.
+const PROOF = {
+  liveGrantsBefore: 1, unusedTokensBefore: 2, readBeforeAt: 1_800_000_000, startedAt: 1_800_000_010, completedAt: 1_800_000_040,
+  liveGrantsAfter: 0, unusedTokensAfter: 0, sameGrantAfter: true, grantRevokedAfter: true, disconnectIdChanged: true,
+  readAfterAt: 1_800_000_080, grantConsentedAt: 1_799_999_000, recordedDisconnectAt: 1_800_000_040,
+};
 
 const RAW = {
   identityOrigin: "http://127.0.0.1:9", // loopback 모의 대상
@@ -313,18 +319,19 @@ describe("사람 단계: 전제와 직접 관찰", () => {
     assert.equal(judgeManual("S5", { status: "PASS", note: "ok", observed: seen("appConnected", "toolsListed") }, {}).status, "PASS");
   });
   test("ChatGPT 등록·회수 명령·해제 스위치 전제가 없으면 NOT_RUN으로 남는다", () => {
-    const observed = seen("appConnected", "toolsListed", "toolResultSeen", "otherClientToolResultSeen", "toolWorkedJustBefore", "completedShown", "accessDenied", "refreshDenied", "loginDenied", "serverRecordConfirmed");
+    const observed = seen("appConnected", "toolsListed", "toolResultSeen", "otherClientToolResultSeen", "toolWorkedJustBefore", "completedShown", "accessDenied", "refreshDenied", "loginDenied");
     for (const [id, pre] of [["S5c", "chatgptClientRegistered"], ["S6c", "chatgptClientRegistered"], ["S10b", "chatgptClientRegistered"], ["S10c", "chatgptClientRegistered"], ["S11", "operatorRevokeCli"], ["S10", "disconnectEnabled"]]) {
-      const m = { status: "PASS", note: "x", observed };
+      const m = { status: "PASS", note: "x", observed, disconnectProof: PROOF };
       assert.equal(judgeManual(id, m, {}).status, "NOT_RUN", id);
       assert.match(judgeManual(id, m, {}).reason, new RegExp(pre));
       assert.equal(judgeManual(id, m, { [pre]: true }).status, "PASS", id);
     }
   });
-  test("해제는 access와 refresh 거부를 둘 다 봐야 PASS다", () => {
-    const m = { status: "PASS", note: "x", observed: seen("toolWorkedJustBefore", "completedShown", "refreshDenied") };
+  test("해제 증명이 있어도 앱에서 거부를 보지 않았으면 PASS가 아니다", () => {
+    const m = { status: "PASS", note: "x", observed: seen("toolWorkedJustBefore", "completedShown"), disconnectProof: PROOF };
     const r = judgeManual("S10", m, { disconnectEnabled: true });
     assert.equal(r.status, "NOT_RUN"); assert.match(r.reason, /accessDenied/);
+    assert.equal(r.parts.accessBlocked.status, "NOT_RUN"); assert.equal(r.parts.disconnectProof.status, "PASS");
   });
   test("전제가 없어도 FAIL은 숨기지 않는다", () => {
     assert.equal(judgeManual("S10b", { status: "FAIL", note: "다른 연결도 끊김" }, {}).status, "FAIL");
@@ -451,7 +458,7 @@ const MANUAL_HUMAN = {
   S3c: { status: "PASS", note: "승인 대기 화면", observed: { approvalPendingShown: true, appNotConnected: true } },
   S5: { status: "PASS", note: "연결됨", observed: { appConnected: true, toolsListed: true } },
   S6: { status: "PASS", note: "도구 결과", observed: { toolResultSeen: true } },
-  S10: { status: "PASS", note: "해제 완료", observed: { toolWorkedJustBefore: true, completedShown: true, accessDenied: true, refreshDenied: true, serverRecordConfirmed: true } },
+  S10: { status: "PASS", note: "해제 완료", observed: { toolWorkedJustBefore: true, completedShown: true, accessDenied: true }, disconnectProof: PROOF },
 };
 const HUMAN_IDS = ["S3c", "S4", "S5", "S6", "S10"];
 const PREREQ_ON = { disconnectEnabled: true };
@@ -497,10 +504,11 @@ describe("MINOR-3 회귀: 관찰 항목이 없는 사람 단계는 메모만으�
       assert.equal(judgeManual(id, { status: "PASS", note: "503" }, {}).status, "NOT_RUN");
     });
   }
-  test("S10은 서버 기록 확인(serverRecordConfirmed)이 없으면 PASS가 아니다", () => {
-    const observed = { toolWorkedJustBefore: true, completedShown: true, accessDenied: true, refreshDenied: true };
+  test("S10은 접근 차단만 있고 해제 증명이 없으면 PASS가 아니다", () => {
+    const observed = { toolWorkedJustBefore: true, completedShown: true, accessDenied: true };
     const r = judgeManual("S10", { status: "PASS", note: "x", observed }, PREREQ_ON);
-    assert.equal(r.status, "NOT_RUN"); assert.match(r.reason, /serverRecordConfirmed/);
+    assert.equal(r.status, "NOT_RUN"); assert.match(r.reason, /해제 증명 값 없음/);
+    assert.equal(r.parts.accessBlocked.status, "PASS"); assert.equal(r.parts.disconnectProof.status, "NOT_RUN");
   });
   test("관찰 항목을 모두 적으면 PASS다", () => {
     const m = { status: "PASS", note: "x", observed: { tamperedAccessRejected401: true } };
@@ -747,4 +755,107 @@ describe("S8a 관찰 (C): winnerRtRejectedAfter가 없으면 PASS가 아니다",
       assert.equal(judgeManual(id, m, {}).status, "PASS");
     });
   }
+});
+
+describe("S10 해제 증명: 이번 해제로 그 연결이 폐기됐다고 가리킬 수 있을 때만 PASS다", () => {
+  const observed = { toolWorkedJustBefore: true, completedShown: true, accessDenied: true };
+  const s10 = (disconnectProof) => judgeManual("S10", { status: "PASS", note: "x", observed, disconnectProof }, PREREQ_ON);
+  test("두 판정이 모두 충족되면 PASS다", () => {
+    const r = s10(PROOF);
+    assert.equal(r.status, "PASS");
+    assert.deepEqual(Object.values(r.parts).map((x) => x.status), ["PASS", "PASS"]);
+  });
+  for (const key of Object.keys(PROOF)) {
+    test(`${key}가 없거나 형식이 다르면 NOT_RUN이고 이름이 나온다`, () => {
+      for (const bad of [undefined, null, "1", -1]) {
+        const r = s10({ ...PROOF, [key]: bad });
+        assert.equal(r.status, "NOT_RUN"); assert.match(r.reason, new RegExp(key));
+      }
+    });
+  }
+  const cases = [
+    ["해제 전 읽기가 시작보다 늦음", { readBeforeAt: PROOF.startedAt + 1 }, "NOT_RUN", /시각 순서/],
+    ["완료가 시작보다 이름", { completedAt: PROOF.startedAt - 1 }, "NOT_RUN", /시각 순서/],
+    ["해제 뒤 읽기가 완료보다 이름", { readAfterAt: PROOF.completedAt - 1 }, "NOT_RUN", /시각 순서/],
+    ["예전 해제의 기록", { recordedDisconnectAt: PROOF.startedAt - 1 }, "NOT_RUN", /구간 밖/],
+    ["완료보다 한참 뒤의 해제 기록", { recordedDisconnectAt: PROOF.completedAt + 21 }, "NOT_RUN", /구간 밖/],
+    ["동의가 해제보다 늦은 연결", { grantConsentedAt: PROOF.recordedDisconnectAt + 1 }, "NOT_RUN", /재연결된 다른 연결/],
+    ["해제 뒤 다른 연결을 읽음", { sameGrantAfter: false }, "NOT_RUN", /같지 않음/],
+    ["다시 연결돼 새 연결이 살아 있음", { liveGrantsAfter: 1 }, "NOT_RUN", /재연결/],
+    ["재사용 감지로만 폐기됨(새 해제 기록 없음)", { disconnectIdChanged: false }, "NOT_RUN", /다른 이유의 폐기/],
+    ["해제 전에 이미 폐기된 연결", { liveGrantsBefore: 0 }, "NOT_RUN", /정확히 1개/],
+    ["해제 전 연결이 여러 개", { liveGrantsBefore: 2 }, "NOT_RUN", /정확히 1개/],
+    ["해제 전 토큰 기록이 없음", { unusedTokensBefore: 0 }, "NOT_RUN", /전후를 비교/],
+    ["쓰지 않은 토큰 기록이 남음", { unusedTokensAfter: 1 }, "NOT_RUN", /남아 있음/],
+    ["완료 뒤에도 폐기 표식이 없음", { grantRevokedAfter: false }, "FAIL", /폐기 표식이 없음/],
+  ];
+  for (const [name, change, status, reason] of cases) {
+    test(`${name}: ${status}`, () => {
+      const r = s10({ ...PROOF, ...change });
+      assert.equal(r.status, status); assert.match(r.reason, reason);
+      assert.equal(judgeDisconnectProof({ ...PROOF, ...change }).status, status);
+    });
+  }
+  test("S10c도 같은 증명이 필요하다", () => {
+    const m = { status: "PASS", note: "x", observed: { ...observed, otherClientToolResultSeen: true } };
+    assert.equal(judgeManual("S10c", m, { chatgptClientRegistered: true }).status, "NOT_RUN");
+    assert.equal(judgeManual("S10c", { ...m, disconnectProof: PROOF }, { chatgptClientRegistered: true }).status, "PASS");
+  });
+});
+
+const hasTools = ["bash", "jq"].every((c) => spawnSync(c, ["--version"]).status === 0);
+describe("S10 절차서의 읽기 명령 (가짜 aws)", { skip: hasTools ? false : "bash·jq 없음" }, () => {
+  const doc = readFileSync(fileURLToPath(new URL("../deploy/open-beta-e2e.md", import.meta.url)), "utf8");
+  const snippet = /```bash\n(# 값은 화면에[\s\S]*?)```/.exec(doc)[1];
+  const IDS = ["ACCT-FAKE", "CLI-FAKE", "GRANT-OLD-FAKE", "GRANT-FAKE", "GRANT-NEW-FAKE", "DISC-OLD-FAKE", "DISC-NEW-FAKE"];
+  const row = (pk, extra = {}) => ({ pk: { S: pk }, ...extra });
+  const revoked = { revoked: { BOOL: true } };
+  const consent = (ids, disc, at) => row("Consent#ACCT-FAKE#CLI-FAKE", { grantIds: { SS: ids }, disconnectId: { S: disc }, disconnectedAt: { N: String(at) } });
+  const token = (kind, id, extra = {}) => row(`${kind}#${id}`, { grantId: { S: "GRANT-FAKE" }, ...extra });
+  const used = token("RefreshToken", "used", { consumed: { N: "1" } });
+  const base = [row("Grant#GRANT-OLD-FAKE", revoked), row("Grant#GRANT-FAKE", { consentedAt: { N: "1700" } }), token("AccessToken", "a"), token("RefreshToken", "r"), used, consent(["GRANT-OLD-FAKE", "GRANT-FAKE"], "DISC-OLD-FAKE", 900)];
+  const done = [row("Grant#GRANT-OLD-FAKE", revoked), row("Grant#GRANT-FAKE", { consentedAt: { N: "1700" }, ...revoked }), used, consent(["GRANT-OLD-FAKE", "GRANT-FAKE"], "DISC-NEW-FAKE", 1800)];
+
+  /** 절차서 명령을 그대로 돌린다. before와 after 사이에 가짜 저장소를 바꾼다. */
+  function run(first, second) {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "obe-aws-"));
+    try {
+      writeFileSync(path.join(dir, "1.json"), JSON.stringify(first)); writeFileSync(path.join(dir, "2.json"), JSON.stringify(second));
+      writeFileSync(path.join(dir, "aws"), `#!${process.execPath}
+const fs = require("node:fs"); const a = process.argv.slice(2); const v = (k) => a[a.indexOf(k) + 1];
+fs.appendFileSync(${JSON.stringify(path.join(dir, "calls"))}, a[0] + " " + a[1] + "\\n");
+const rows = JSON.parse(fs.readFileSync(process.env.DB, "utf8"));
+if (rows === null) { console.error("AccessDenied arn:aws:iam::000000000000:user/x"); process.exit(254); }
+if (a[1] === "get-item") { const r = rows.find((x) => x.pk.S === JSON.parse(v("--key")).pk.S); if (r) console.log(JSON.stringify({ Item: Object.fromEntries(v("--projection-expression").split(",").filter((k) => r[k]).map((k) => [k, r[k]])) })); }
+else { const g = JSON.parse(v("--expression-attribute-values"))[":g"].S; console.log(JSON.stringify({ Items: rows.filter((x) => x.grantId?.S === g).map((x) => ({ pk: x.pk })) })); }
+`, { mode: 0o755 });
+      const script = `${snippet}\nexport DB=${dir}/1.json; before; echo ---; export DB=${dir}/2.json; after\n`;
+      const file = path.join(dir, "s.sh"); writeFileSync(file, script);
+      const r = spawnSync("bash", [file], { input: "ACCT-FAKE\nCLI-FAKE\ntok\ncon\n", encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } });
+      const [b, a] = r.stdout.trim().split("---");
+      return { all: r.stdout + r.stderr, b: b.trim(), a: a.trim(), calls: new Set(readFileSync(path.join(dir, "calls"), "utf8").trim().split("\n")) };
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+  const noIds = (text) => { for (const id of IDS) assert.ok(!text.includes(id), "출력에 식별자가 있다"); };
+
+  test("정상 해제: 출력 값이 실행기 입력 이름과 맞고 식별자가 없으며 읽기 명령만 쓴다", () => {
+    const { all, b, a, calls } = run(base, done);
+    const got = { ...JSON.parse(b.slice(b.indexOf("{"))), ...JSON.parse(a) };
+    const { readBeforeAt, readAfterAt, ...rest } = got;
+    assert.ok(readAfterAt >= readBeforeAt);
+    assert.deepEqual(rest, { liveGrantsBefore: 1, unusedTokensBefore: 2, liveGrantsAfter: 0, unusedTokensAfter: 0, sameGrantAfter: true, grantRevokedAfter: true, disconnectIdChanged: true, grantConsentedAt: 1700, recordedDisconnectAt: 1800 });
+    assert.deepEqual(Object.keys({ ...got, startedAt: 0, completedAt: 0 }).sort(), Object.keys(PROOF).sort());
+    assert.deepEqual([...calls].sort(), ["dynamodb get-item", "dynamodb query"]);
+    noIds(all);
+  });
+  test("재연결·재사용 감지는 각각 살아 있는 연결 수와 해제 기록 불변으로 드러난다", () => {
+    const re = JSON.parse(run(base, [...done.slice(0, 3), row("Grant#GRANT-NEW-FAKE", { consentedAt: { N: "1900" } }), consent(["GRANT-OLD-FAKE", "GRANT-FAKE", "GRANT-NEW-FAKE"], "DISC-NEW-FAKE", 1800)]).a);
+    assert.equal(re.liveGrantsAfter, 1);
+    const reuse = JSON.parse(run(base, [...done.slice(0, 3), base.at(-1)]).a);
+    assert.equal(reuse.grantRevokedAfter, true); assert.equal(reuse.disconnectIdChanged, false);
+  });
+  test("읽기 실패는 값을 내지 않고 오류 원문도 내지 않는다", () => {
+    const { all, a } = run(base, null);
+    assert.equal(a, "읽기 실패"); assert.doesNotMatch(all, /AccessDenied|000000000000/); noIds(all);
+  });
 });
