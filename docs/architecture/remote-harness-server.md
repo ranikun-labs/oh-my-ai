@@ -326,7 +326,7 @@ MCP는 AI가 툴을 부르는 통로다. 가입·결제 화면을 그리는 규�
 
 > 2026-12-11 Public-first 방침(harness-foundation-docs DEC-128, proposed)과 상충. 비공개 전환은 보호 대상 코드에 한정할지 Owner 재결정 대기.
 
-브랜치: 상품화 전까지 `master` + 단계별 작업 브랜치(단계 1개 = 티켓 1개 = PR 1개). 코드는 `server/`(판단 서버), `contracts/`(공유 계약), 기존 `scripts/`·`skills/`(클라이언트)로 폴더 경계를 둔다. 상세 §12.5.
+브랜치(작성 당시 기준): 상품화 전까지 `master` + 단계별 작업 브랜치(단계 1개 = 티켓 1개 = PR 1개). 코드는 `server/`(판단 서버), `contracts/`(공유 계약), 기존 `scripts/`·`skills/`(클라이언트)로 폴더 경계를 둔다. 상세 §12.5.
 
 ## 10. 서버 이전 후보 분류 (Draft)
 
@@ -808,7 +808,7 @@ UNKNOWN 합계: 15개.
 
 | 단계 | 내용 | 시점 |
 |---|---|---|
-| 1 | 기존 공개 로직을 순수 판단, 로컬 I/O, 전송 계약으로 나눈다. 개발 가능한 첫 시범은 이미 공개된 `model-policy`다. | 현재 `master` |
+| 1 | 기존 공개 로직을 순수 판단, 로컬 I/O, 전송 계약으로 나눈다. 개발 가능한 첫 시범은 이미 공개된 `model-policy`다. | 작성 당시 `master` |
 | 2 | 계약 소유권을 확정한다(§12.3). | 분리 전 |
 | 3 | `platform-services`에는 AS·세션·키 관리만 확장한다. `oh-my-ai`에는 D6 순서대로 기존 JS 판단 함수와 전송 어댑터를 묶고, 패키징 직후 TypeScript로 전환한다. 서버 모듈은 제품 HMAC 키, 로컬 경로, 브라우저 세션 저장소를 참조하지 않는다. | §9 단계 1~4 뒤 |
 | 4 | 공개할 파일을 허용 목록으로 추출해 새 공개 레포를 만든다. 원래 라이선스와 필요한 고지를 보존하고, vendored 스킬은 출처를 확인한다. 자동 업데이트 코드(`scripts/lib/session-start-auto-update.mjs`)가 `CANONICAL_ORIGIN`(`https://github.com/ranikun-labs/oh-my-ai.git`)으로 현재 레포를 고정하므로, 새 설치 URL과 업그레이드 경로를 먼저 배포한 뒤 기존 레포를 비공개로 바꾼다. 기존 설치가 모두 자동으로 따라온다고 가정하지 않는다. | 상품화 직전 |
@@ -817,7 +817,7 @@ UNKNOWN 합계: 15개.
 
 ### 12.5 브랜치 규칙
 
-- 지금: `master`와 목적별 작업 브랜치만 쓴다. 작업 브랜치는 `master` 위로 rebase해 병합한다. 스택 PR이면 부모 브랜치 위로 rebase한다.
+- 지금: `dev`와 목적별 작업 브랜치를 쓴다. 작업 브랜치는 `dev` 위로 rebase해 병합한다. 스택 PR이면 부모 브랜치 위로 rebase한다.
 - 첫 릴리즈: 태그를 찍은 커밋에서 `main`과 `dev`를 시작한다.
 - 일상 변경: 짧은 작업 브랜치 → `dev`.
 - 릴리즈: `dev` → 보호된 `main`(merge commit) → 불변 태그.
@@ -827,11 +827,11 @@ UNKNOWN 합계: 15개.
 
 #### 12.5.1 기본 브랜치 전환일 체크리스트 (RPL-499)
 
-확정 방향(2026-12-22 Owner 결정 기준): 개인 Cloud 하네스는 dev를 추적하고, 외부 안정 릴리스는 main을 기준으로 한다. master는 전환 완료 후 2주 관찰 뒤 삭제하며 삭제는 별도 Owner 승인이다. 외부 사용자 업데이트 기준은 main 승격 뒤에만 바꾼다.
+확정 방향(2026-12-22 Owner 결정 기준): 개인 Cloud 하네스는 dev를 추적하고, 외부 안정 릴리스는 main을 기준으로 한다. master는 전환 완료 후 2주 관찰을 기본값으로 하고, 삭제는 별도 Owner 승인이다. 외부 사용자 업데이트 기준은 main 승격 뒤에만 바꾼다.
 
-현재 확인된 상태: `config/review-policy.json`에 dev가 이미 있고, GitHub 기본 브랜치는 dev다(2026-12-22 API 확인). 호환 PR #459는 열려 있다. 아래 항목은 **전환일(코드 기본 ref를 master에서 dev·main 기준으로 바꾸는 날)** 에 함께 처리한다. 이 PR은 아래 항목을 바꾸지 않는다. 항목 옆 표기는 확인한 결과이며, 확인하지 않은 항목은 NOT_RUN이다.
+현재 확인된 상태: `config/review-policy.json`에 dev가 이미 있고, GitHub 기본 브랜치는 dev다(2026-12-22 API 확인). RPL-499 호환 작업(커밋 127d171)은 dev·main을 CI·보호·자율 병합 경로에 미리 추가했고, 이미 origin/dev에 있다. 별도 초안 문서 PR은 #459이며 열려 있다. 아래 항목은 **전환일(코드 기본 ref를 master에서 dev·main 기준으로 바꾸는 날)** 에 함께 처리한다. 이 PR은 아래 항목을 바꾸지 않는다. 항목 옆 표기는 확인한 결과이며, 표기 없는 항목은 미확인이다.
 
-- 기본 브랜치 변경(GitHub 설정)과 ruleset 조정은 Owner가 한다. AI는 저장소 설정을 바꾸지 않는다.
+- 기본 브랜치 변경은 완료(GitHub 기본 브랜치 dev, 2026-12-22 API 확인). ruleset 조정은 확인하지 않았다(미확인). 저장소 설정은 Owner가 바꾸며 AI는 바꾸지 않는다.
 - 열린 PR의 base를 `master`에서 `dev`로 옮긴 뒤 병합 순서를 확인한다. (NOT_RUN: 이 PR에서 열린 PR base는 확인하지 않았다)
 - 설치·업데이트 기준을 바꾼다. 외부 사용자 기준은 main 승격 뒤에만 `main`으로 바꾼다: `scripts/lib/oh-my-ai-facade.mjs`의 `DEFAULT_BRANCH`(확인: 현재 값 `"master"`, 미완료)와 `update` 기본 ref(`origin/master`), `scripts/lib/session-start-auto-update.mjs`의 fast-forward 기준(`origin/master`, 미완료).
 - 설치 안내 URL을 `main`으로 바꾼다: `skills/dev-main-flow/SKILL.md`의 `blob/master` 링크와 README 설치 가이드의 raw 링크.
@@ -839,7 +839,7 @@ UNKNOWN 합계: 15개.
 - `baseline-all-tests.yml`의 `git branch --force master origin/master`는 fixture가 master를 찾는 동안 그대로 둔다. 전환 후 기본 ref 기반으로 바꾸되 master fallback을 남긴다.
 - `remote-harness-lambda-deploy.yml`의 `refs/heads/master` 조건(확인: 41행, 현재 master)과 `server/deploy/*`, lambda-pilot 환경은 배포 게이트다. Owner 결정 전까지 바꾸지 않는다.
 - CI 필수 check 이름(`All scripts/test-* on Node 22`, `validate-source`)은 바꾸지 않는다. 이름이 바뀌면 필수 check가 끊긴다.
-- master는 전환 후 legacy 읽기 전용으로 둔다. push 가드와 deny 패턴의 master 항목은 제거하지 않는다.
+- master는 전환 후 삭제 전까지 읽기 전용이다. push 가드와 deny 패턴의 master 항목은 제거하지 않는다.
 - main은 승격 전용이다. rebase 자동 병합 대상에 넣지 않는다(merge commit + Owner 확인).
 
 ### 12.6 버리는 안과 이유
