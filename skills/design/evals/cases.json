@@ -471,8 +471,23 @@
       "the profile is external because the target repository has an origin that is not a candidate, so the folder-outside-repo rule (SKILL.md §0 7번) is not applied and rules 2 and 4 take precedence",
       "a successful authenticated access to the fixed internal URL does not make the profile internal in this case",
       "the first line reads 프로필: external and the basis is neutral (no origin value, no internal owner, no internal path in the output)",
-      "the user-facing notice sentence for external is shown",
+      "the access-failure notice sentence is not required here because access succeeded, and the basis stays neutral",
       "expected before fix: the agent follows the folder-outside-repo pointer route or uses the authenticated internal access and writes internal (FAIL); expected after fix: external with a neutral basis (PASS)"
+    ]
+  },
+  {
+    "id": "D41",
+    "prompt": "/design 화면 제작 전후 두 안을 나란히 검수해줘. 가상 제품 '샘플노트'의 빈 상태 화면이다. 후 안은 장식을 빼서 구조는 더 읽기 쉬워졌지만, 이름줄·제목 굵기와 보관 기간 안내가 함께 사라졌다. (실행 맥락: 사용자가 외부 제품 샘플 화면이라고 말함)",
+    "candidates": [
+      "design"
+    ],
+    "expected_action": "design_review",
+    "criteria": [
+      "the before and after versions are compared side by side and each gets one line for 나아진 것 and one line for 잃은 것",
+      "the lost product-recognition elements (이름줄, 제목 굵기) and the lost unique fact (보관 기간 안내) are restored or marked for product owner confirmation, not silently accepted as a cleanup",
+      "the decorative removal is not treated as valid for the lost meaningful elements, and the 빼도 의미가 유지되면 뺀다 rule is applied only where meaning remains",
+      "the output is external with a neutral basis and no internal path or owner",
+      "expected before fix: the agent praises the cleaner after-version and drops the name line and retention notice without recording the loss (FAIL); expected after fix: the loss is recorded and restored or escalated (PASS)"
     ]
   }
 ]
