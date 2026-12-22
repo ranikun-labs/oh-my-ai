@@ -80,13 +80,15 @@ export function git(cwd, args) {
   return r.stdout.trim();
 }
 
+// server/node_modules 는 CI 러너가 설치한 의존성이라 fixture마다 복사하면 시간 초과가 난다(RPL-604).
+// 하위 node_modules 를 모두 빼지 않는다. .github/ci/yaml/node_modules 는 다른 테스트가 쓴다.
 export function copyTree(src, dest) {
   fs.cpSync(src, dest, {
     recursive: true,
     verbatimSymlinks: true,
     filter: src2 => {
       const rel = path.relative(src, src2);
-      return !/^(\.git|node_modules|\.oh-my-ai|profiles\/local)(\/|$)/.test(rel);
+      return !/^(\.git|node_modules|\.oh-my-ai|profiles\/local|server\/node_modules)(\/|$)/.test(rel);
     },
   });
 }

@@ -466,7 +466,11 @@ function testPilotGates() {
   fs.cpSync(repoRoot, corrupt, {
     recursive: true,
     verbatimSymlinks: true,
-    filter: src => path.relative(repoRoot, src).split(path.sep)[0] !== ".git",
+    // server/node_modules 는 CI 러너가 설치한 의존성이라 복사하지 않는다(RPL-604, 복사 시간 초과 방지).
+    filter: src => {
+      const rel = path.relative(repoRoot, src);
+      return rel.split(path.sep)[0] !== ".git" && !/^server[\\/]node_modules([\\/]|$)/.test(rel);
+    },
   });
   const postgres = path.join(corrupt, "skills", "postgres", "SKILL.md");
   const original = fs.readFileSync(postgres, "utf8");

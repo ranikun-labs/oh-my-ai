@@ -22,7 +22,7 @@ export const DEFAULT_TIMEOUT_MS = 4000;
 // 호출 한 번(4개 레포 합계)의 시간 예산. 서버 람다 제한시간(lambda-pilot.sh FUNCTION_TIMEOUT=10초)보다 작아야 한다.
 export const DEFAULT_TOTAL_BUDGET_MS = 7000;
 // 호출 한 번의 GET 총합 상한. 4개 레포 콜드 호출은 약 141회가 필요해 120으로는 모자란다.
-// 141 수치는 손으로 기록한 값이다(측정 코드 없음). 이 상한이 141 이상인지는 server/test/knowledge-github.test.mjs 의 '기본 예산' 테스트가 검사한다.
+// 141 수치는 손으로 기록한 값이다(측정 코드 없음). 이 상한이 141 이상인지는 server/test/beta-knowledge-github.test.mjs 의 '기본 예산' 테스트가 검사한다.
 export const DEFAULT_MAX_REQUESTS = 200;
 export const MAX_MARKDOWN_FILES = 300;
 export const MAX_TOTAL_BYTES = 5 * 1024 * 1024;
