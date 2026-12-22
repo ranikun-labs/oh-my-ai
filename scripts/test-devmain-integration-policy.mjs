@@ -89,8 +89,15 @@ t("RPL-612 비상 기준에서 dev 는 기준 통과 후 검수 기록 부재로
   assert.equal(baseRefused(r), false, "기준은 통과해야 한다");
   assert.ok(r.message.includes(REVIEW_REQUIRED_MESSAGE), `검수 기록 거부여야 한다: ${r.message}`);
   // 같은 HEAD 의 검수 기록이 있으면 dev 대상은 통과한다.
-  const ok = verifyAt("dev", bp, () => [{ body: `Review: MERGE_READY\nHEAD: ${SHA}\nWriter: ai-writer\nReviewer: ai-reviewer` }]);
+  const record = { body: `Review: MERGE_READY\nHEAD: ${SHA}\nWriter: ai-writer\nReviewer: ai-reviewer` };
+  const ok = verifyAt("dev", bp, () => [{ ...record, author_association: "OWNER" }]);
   assert.equal(ok.ok, true, ok.message);
+  // 내용이 같아도 신뢰 작성자가 아니면 검수 기록으로 세지 않는다(RPL-533).
+  for (const untrusted of [record, { ...record, author_association: "NONE" }]) {
+    const refused = verifyAt("dev", bp, () => [untrusted]);
+    assert.equal(refused.ok, false, `author_association=${untrusted.author_association} 기록으로 병합이 열렸다`);
+    assert.ok(refused.message.includes(REVIEW_REQUIRED_MESSAGE), `검수 기록 거부여야 한다: ${refused.message}`);
+  }
 });
 
 t("RPL-612 실제로 깨진 정책을 신뢰 기준에서 읽으면 비상 표로 간다(읽기 실패 경로가 아니라 파싱 실패 경로)", () => {
