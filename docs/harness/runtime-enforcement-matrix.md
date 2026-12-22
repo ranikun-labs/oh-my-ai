@@ -52,7 +52,7 @@ Owner와 AI가 "이 규칙은 기계가 막는가, 사람이 지켜야 하는가
 
 | ruleset | 대상 | enforcement | bypass_actors | 필수 체크 | 병합 방식 |
 |---|---|---|---|---|---|
-| 28459557 protect-master | master (기본 브랜치) | active | 없음 | validate-source, All scripts/test-* on Node 22 | rebase만 |
+| 28459557 protect-master | master (2026-12-17 당시 기본 브랜치. 2026-12-22 기준 기본 브랜치는 dev) | active | 없음 | validate-source, All scripts/test-* on Node 22 | rebase만 |
 | 29543779 protect-dev | dev | active | 없음 | validate-source, All scripts/test-* on Node 22 | rebase만 |
 | 29543771 protect-main | main | active | 없음 | validate-source, All scripts/test-* on Node 22 | merge만 |
 | 29543776 protect-master-ref | master ref | active | 세부 NOT_RUN | 세부 NOT_RUN | 세부 NOT_RUN |

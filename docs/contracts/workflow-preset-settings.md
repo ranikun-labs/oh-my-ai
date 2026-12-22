@@ -14,7 +14,7 @@
 
 Ranikun 기본 동작을 유지한다. 정책 파일의 값은 코드 기본값과 같다(`scripts/test-rpl511-preset-defaults.mjs`가 확인).
 
-- 통합 브랜치: `ranikun-labs/oh-my-ai`는 `master`, `dev`. `ranikun-labs/platform-infra`는 `develop`.
+- 통합 브랜치: `ranikun-labs/oh-my-ai`는 `dev`(기본)이며 목록에 `master`도 전환 기간 동안 남아 있다. `ranikun-labs/platform-infra`는 `develop`.
 - 병합 방식: `rebase`(커밋 단위 이력 보존). merge commit은 순수 동기화 PR에만 허용된다.
 
 ## 분류 정의
