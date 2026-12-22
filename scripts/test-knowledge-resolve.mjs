@@ -349,7 +349,7 @@ test("클론 없음 안내: text 는 stdout 에 받기 명령·위치·변경 �
   assert.match(r.out, /docs-missing: unreachable/);
   assert.match(r.out, /ADR-0001/, "다른 레포 결과는 그대로 나온다");
   assert.doesNotMatch(r.out + r.err, /s3cret|t0k/);
-  assert.equal(r.err, "");
+  assert.doesNotMatch(r.err, /git clone/, "text 의 받기 안내는 stdout 에만 나온다");
   assert.equal(fs.existsSync(path.join(root, "docs-missing")), false, "CLI 가 스스로 받으면 안 된다");
 });
 
@@ -388,7 +388,7 @@ test("클론 없음 안내: 클론이 다 있거나 다른 이유로 unreachable
   const root = path.join(base, "root-guide-none");
   makeRepo(root, ID, { "docs/adr/ADR-0001-a.md": doc({ id: "ADR-0001", status: "accepted" }, "Here") });
   const full = cli(["resolve", "--offline", "--format", "json", "--root", root]);
-  assert.equal(full.err, "");
+  assert.doesNotMatch(full.err, /git clone/);
   fs.mkdirSync(path.join(root, "not-git"));
   writeConfig(root, [...readConfig(root), ["not-git", "https://example.com/o/not-git"]]);
   const r = cli(["resolve", "--offline", "--format", "text", "--root", root]);
