@@ -18,6 +18,7 @@ import { isOriginAllowed } from "../src/request-guard.mjs";
 import { disconnectPageResponse } from "./disconnect-page.mjs";
 import { reconnectHtmlResponse, wantsHtml } from "./user-guide.mjs";
 import { StorageUnavailableError } from "./dynamo-adapter.mjs";
+import { buildProtectedResourceMetadata } from "../src/protected-resource.mjs";
 
 export const PRM_PATH = "/.well-known/oauth-protected-resource";
 export const INTERACTION_PREFIX = "/interaction";
@@ -29,15 +30,8 @@ export const RESPONSE_DEADLINE_MS = 9000; // 10초 목표에 1초 여유
 export const MAX_OAUTH_BODY_BYTES = 64 * 1024;
 export const MCP_SCOPE = "mcp:read";
 
-/** RFC 9728 Protected Resource Metadata. resource는 MCP URL과 정확히 같아야 한다. */
-export function buildProtectedResourceMetadata({ resourceId, issuer }) {
-  return {
-    resource: resourceId,
-    authorization_servers: [issuer],
-    bearer_methods_supported: ["header"],
-    scopes_supported: [MCP_SCOPE],
-  };
-}
+// PRM 생성은 src/protected-resource.mjs 한 곳에 둔다(MCP 호스트와 OAuth 호스트가 같은 문서를 만든다, RPL-446).
+export { buildProtectedResourceMetadata };
 
 function jsonResult(statusCode, payload, extraHeaders = {}) {
   return {

@@ -185,7 +185,8 @@ export function buildKnowledgeToolDef({ repos, env, fetchImpl, readOptions } = {
     description: "docs 레포 4개(허용 목록 고정)에서 주제에 맞는 현재 유효 문서를 고른다(spec·adr·decision). GitHub 고정 커밋 SHA 기준 읽기 전용이며 쓰지 않는다. 레포 하나라도 읽지 못하면 그 레포는 결과에서 빠지고 coverage에 이유가 남는다. 결과 없음은 문서 없음이 아니다.",
     inputSchema: contract.input,
     outputSchema: contract.output,
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    title: "Knowledge Document Resolver",
+    annotations: { title: "Knowledge Document Resolver", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     run: args => runKnowledgeResolve(args, {
       repos: list, env, fetchImpl: fetchImpl ?? globalThis.fetch, readOptions,
     }),

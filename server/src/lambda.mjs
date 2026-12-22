@@ -20,6 +20,7 @@ import { createMcpServer } from "./app.mjs";
 import { createTechHiveGate } from "./tools/tech-hive-check.mjs";
 import { createRequestGuard, LOOPBACK_HOSTNAMES, MAX_BODY_BYTES, MCP_PATH } from "./request-guard.mjs";
 import { createAuthFailureLimiter } from "./auth-failure-limit.mjs";
+import { protectedResourceBodyFromEnv } from "./protected-resource.mjs";
 
 export const TOKEN_ENV = "REMOTE_HARNESS_PILOT_TOKEN";
 export const ALLOWED_HOSTS_ENV = "REMOTE_HARNESS_ALLOWED_HOSTS";
@@ -67,14 +68,14 @@ function isValidPrmUrl(raw) {
 }
 
 /** 설정이 안전하면 검사기를, 아니면 null을 돌려준다. 어떤 설정값도 밖으로 내보내지 않는다. */
-function buildGuard(env, requestLimit, oauthMode) {
+function buildGuard(env, requestLimit, oauthMode, servesProtectedResource) {
   const hosts = parseAllowedHosts(env[ALLOWED_HOSTS_ENV]);
   const nonLoopbackHosts = hosts.filter(name => !LOOPBACK_HOSTNAMES.has(name.toLowerCase()));
   if (nonLoopbackHosts.length === 0) return null;
   if (oauthMode) {
     // OAuth 모드: 토큰 검사는 verifyAccess가 맡는다. 고정 토큰은 읽지 않는다.
     try {
-      return createRequestGuard({ allowedHosts: hosts, externalAuth: true, requestLimit });
+      return createRequestGuard({ allowedHosts: hosts, externalAuth: true, requestLimit, servesProtectedResource });
     } catch {
       return null;
     }
@@ -136,7 +137,13 @@ function responseHeadersOf(headers) {
   return out;
 }
 
-async function handleEvent(event, guard, serverOptions, oauth) {
+/** PRM 문서 응답. 인증 없이 읽는다. 문서는 설정에서 만들어 두므로 요청마다 다시 만들지 않는다. */
+function protectedResourceResponse(prmBody) {
+  if (typeof prmBody !== "string") return jsonResponse(404, { error: "not_found", error_description: "경로가 없습니다." });
+  return { statusCode: 200, headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=3600" }, body: prmBody };
+}
+
+async function handleEvent(event, guard, serverOptions, oauth, prmBody) {
   const headers = event.headers ?? {};
   const http = event.requestContext?.http ?? {};
   const verdict = guard.check({
@@ -149,6 +156,7 @@ async function handleEvent(event, guard, serverOptions, oauth) {
     method: http.method,
   });
   if (!verdict.ok) return rpcError(verdict.status, verdict.code, verdict.message, verdict.headers);
+  if (verdict.protectedResource === true) return protectedResourceResponse(prmBody);
 
   let requestOptions = serverOptions;
   if (oauth !== null) {
@@ -219,7 +227,9 @@ export function createLambdaHandler(env = {}, options = {}) {
       authFailures: createAuthFailureLimiter(options.authFailureLimit ?? {}),
     };
   }
-  const guard = buildGuard(env, options.requestLimit, oauthMode);
+  // PRM 문서(RFC 9728)는 OAuth 모드에서 OAUTH_RESOURCE_ID·OAUTH_ISSUER가 올바를 때만 낸다. 그 밖에는 well-known 경로가 404다.
+  const prmBody = oauthMode ? protectedResourceBodyFromEnv(env) : null;
+  const guard = buildGuard(env, options.requestLimit, oauthMode, prmBody !== null);
   if (guard === null) {
     // fail closed: 설정이 안전하지 않으면 모든 이벤트에 고정 500을 준다.
     return misconfigured;
@@ -227,7 +237,7 @@ export function createLambdaHandler(env = {}, options = {}) {
   const serverOptions = { env, techHiveGate: createTechHiveGate() };
   return async function lambdaHandler(event) {
     try {
-      return await handleEvent(event ?? {}, guard, serverOptions, oauth);
+      return await handleEvent(event ?? {}, guard, serverOptions, oauth, prmBody);
     } catch {
       // 예외 내용과 요청 본문·토큰은 응답에 넣지 않는다.
       return rpcError(500, -32603, INTERNAL_MESSAGE);

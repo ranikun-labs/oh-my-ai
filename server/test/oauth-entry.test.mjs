@@ -346,3 +346,89 @@ describe("MCP 인증 플래그 on: /revoke 경로와 로그 토큰 원문 (RPL-4
     assert.equal(output.includes(PROBE_TOKEN), false, "토큰 원문이 어떤 출력에도 없어야 한다");
   });
 });
+
+// ---- MCP 호스트의 PRM 문서 (RPL-446 디렉터리 등록 1단계) ----
+
+const MCP_PRM_PATH = "/.well-known/oauth-protected-resource";
+const MCP_PRM_PATH_SUFFIXED = "/.well-known/oauth-protected-resource/mcp";
+const MCP_PRM_ENV = { ...OAUTH_ENV, OAUTH_RESOURCE_ID: RESOURCE, OAUTH_ISSUER: ISSUER };
+
+function mcpGetEvent({ rawPath, method = "GET", authorization = undefined } = {}) {
+  const headers = { host: MCP_HOST };
+  if (authorization !== undefined) headers.authorization = authorization;
+  return fnEvent({ method, rawPath, headers, sourceIp: "203.0.113.31" });
+}
+
+describe("MCP 호스트 PRM 문서 (RPL-446)", () => {
+  test("두 well-known 경로가 인증 없이 같은 PRM을 준다: resource는 MCP URL과 정확히 같다", async () => {
+    const seen = [];
+    const handler = createLambdaHandler(MCP_PRM_ENV, { verifyAccess: acceptingVerifier(seen) });
+    const bodies = [];
+    for (const rawPath of [MCP_PRM_PATH, MCP_PRM_PATH_SUFFIXED]) {
+      const res = await handler(mcpGetEvent({ rawPath }));
+      assert.equal(res.statusCode, 200, rawPath);
+      assert.match(res.headers["Content-Type"] ?? res.headers["content-type"], /application\/json/);
+      assert.equal(res.headers["Cache-Control"], "public, max-age=3600");
+      const prm = JSON.parse(res.body);
+      assert.equal(prm.resource, RESOURCE);
+      assert.deepEqual(prm.authorization_servers, [ISSUER]);
+      assert.deepEqual(prm.bearer_methods_supported, ["header"]);
+      assert.deepEqual(prm.scopes_supported, ["mcp:read"]);
+      bodies.push(res.body);
+    }
+    assert.equal(bodies[0], bodies[1]);
+    assert.equal(seen.length, 0, "PRM 응답은 토큰 검증기를 부르지 않는다");
+  });
+
+  test("PRM 경로는 Authorization 헤더가 틀려도 200이다(인증 면제)", async () => {
+    const handler = createLambdaHandler(MCP_PRM_ENV, { verifyAccess: acceptingVerifier() });
+    const res = await handler(mcpGetEvent({ rawPath: MCP_PRM_PATH, authorization: "Bearer wrong-token" }));
+    assert.equal(res.statusCode, 200);
+  });
+
+  test("다른 well-known 경로와 임의의 하위 경로는 404다", async () => {
+    const handler = createLambdaHandler(MCP_PRM_ENV, { verifyAccess: acceptingVerifier() });
+    for (const rawPath of ["/.well-known/oauth-authorization-server", `${MCP_PRM_PATH}/other`, `${MCP_PRM_PATH_SUFFIXED}/x`]) {
+      const res = await handler(mcpGetEvent({ rawPath }));
+      assert.equal(res.statusCode, 404, rawPath);
+    }
+  });
+
+  test("PRM 경로는 GET만 받는다: POST와 HEAD는 405다", async () => {
+    const handler = createLambdaHandler(MCP_PRM_ENV, { verifyAccess: acceptingVerifier() });
+    for (const method of ["POST", "HEAD", "DELETE"]) {
+      const res = await handler(mcpGetEvent({ rawPath: MCP_PRM_PATH, method }));
+      assert.equal(res.statusCode, 405, method);
+    }
+  });
+
+  test("PRM 경로도 허용 Host가 아니면 거부한다", async () => {
+    const handler = createLambdaHandler(MCP_PRM_ENV, { verifyAccess: acceptingVerifier() });
+    const res = await handler(fnEvent({ method: "GET", rawPath: MCP_PRM_PATH, headers: { host: "evil.example.test" }, sourceIp: "203.0.113.32" }));
+    assert.equal(res.statusCode, 403);
+  });
+
+  test("401 챌린지는 바뀌지 않는다: resource_metadata는 기존 OAuth 호스트 주소를 가리킨다", async () => {
+    const handler = createLambdaHandler(MCP_PRM_ENV, { verifyAccess: acceptingVerifier() });
+    const res = await handler(mcpEvent({ authorization: undefined }));
+    assert.equal(res.statusCode, 401);
+    assert.equal(res.headers["WWW-Authenticate"] ?? res.headers["www-authenticate"], `Bearer resource_metadata="${PRM_URL}"`);
+  });
+
+  test("OAUTH_ISSUER가 없거나 잘못되면 PRM은 404이고 401 챌린지는 그대로다", async () => {
+    const verifyAccess = acceptingVerifier();
+    const noIssuer = createLambdaHandler({ ...OAUTH_ENV, OAUTH_RESOURCE_ID: RESOURCE }, { verifyAccess });
+    assert.equal((await noIssuer(mcpGetEvent({ rawPath: MCP_PRM_PATH }))).statusCode, 404);
+    const badResource = createLambdaHandler({ ...MCP_PRM_ENV, OAUTH_RESOURCE_ID: `${RESOURCE}?x=1` }, { verifyAccess });
+    assert.equal((await badResource(mcpGetEvent({ rawPath: MCP_PRM_PATH }))).statusCode, 404);
+    const res = await noIssuer(mcpEvent({ authorization: undefined }));
+    assert.equal(res.statusCode, 401);
+    assert.equal(res.headers["WWW-Authenticate"] ?? res.headers["www-authenticate"], `Bearer resource_metadata="${PRM_URL}"`);
+  });
+
+  test("플래그가 꺼진 고정 토큰 경로에서는 PRM 경로가 기존처럼 404다", async () => {
+    const handler = createLambdaHandler({ ...MCP_PRM_ENV, [OAUTH_FLAG_ENV]: "off", REMOTE_HARNESS_PILOT_TOKEN: "test-only-pilot-token-0123456789abcdef" });
+    const res = await handler(mcpGetEvent({ rawPath: MCP_PRM_PATH }));
+    assert.equal(res.statusCode, 404);
+  });
+});
