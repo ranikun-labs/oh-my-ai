@@ -391,5 +391,23 @@ await test("RPL-534 사례 6 CLI: a Writer run killed by its time limit is recor
   assert.match(ledger.evidence[0].strategy, /시간 초과/);
 });
 
+// 예전 버전이 worktree별 파일에 남긴 1회와 이번 1회를 합쳐 판정한다. 따로 판정하면 둘 다 1회라 한 번 더 실행된다.
+await test("RPL-534 CLI gate: one legacy worktree failure plus one new failure stops the next Writer run", async () => {
+  const f = fixture("edit_out_of_scope_worktree", "RPL-GATE-60");
+  const ledgerOptions = { stateRootOverride: f.ledgerRoot };
+  recordFailure(f.request.writerLease.worktreePath, { scope: "RPL-GATE-60", source: "writer", invariantKey: SCOPE_KEY,
+    strategy: "예전 실패" }, ledgerOptions);
+  const legacy = resolveUserLocalStateLocation(f.request.writerLease.worktreePath, "diagnostics/failure-ledger.json",
+    ledgerOptions).filePath;
+  const bytes = fs.readFileSync(legacy, "utf8");
+  const r1 = await cli(f);
+  assert.equal(spawnCount(f), 1, "one earlier failure alone must not block");
+  assert.equal(r1.exitCode, 2, JSON.stringify(r1.result));
+  const r2 = await cli(f);
+  assert.equal(r2.result.code, "FAILURE_LEDGER_STOP", JSON.stringify(r2.result));
+  assert.equal(spawnCount(f), 1, "no spawn after the merged second failure");
+  assert.equal(fs.readFileSync(legacy, "utf8"), bytes, "the legacy file must stay byte-identical");
+});
+
 console.log(`cli failure gate tests passed: ${count}`);
 fs.rmSync(root, { recursive: true, force: true });

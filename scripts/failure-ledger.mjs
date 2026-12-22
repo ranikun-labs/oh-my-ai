@@ -8,15 +8,13 @@ import {
   checkCodeRetry,
   evaluateFailure,
   FailureLedgerError,
-  LEDGER_FILE,
-  recordApproachChangeInLedgers,
+  recordApproachChange,
   recordClear,
   recordFailure,
   renderCriticalReport,
   renderSameKeyScopeWarning,
   resolveLedgerAnchor,
 } from "./lib/failure-ledger.mjs";
-import { resolveUserLocalStateLocation } from "./lib/user-local-state.mjs";
 
 const USAGE = `사용법:
   node scripts/failure-ledger.mjs record --scope <task|RPL-키> --source <writer|review|ci> --invariant-key <key> --strategy "<수정 전략 한 줄>" [--class <class>] [--head-sha <sha>] [--pr <번호>] [--task <task>] [--impact "<영향>"] [--owner-decision-required <true|false>] [--release-blocker] [--cwd <dir>]
@@ -87,41 +85,18 @@ function reportDecision(result, values) {
   return 0;
 }
 
-const isBlocked = result => result.status === "STOP" || result.status === "CHECKPOINT";
-
-// 기록·조회 위치. anchor는 저장소의 모든 worktree가 함께 쓰는 장부이고, legacy는 예전 CLI가 지금 worktree에
-// 따로 남긴 장부다(main worktree에서는 같은 파일이라 null). 위치를 정할 수 없으면 예외로 멈춘다.
-function resolveLedgers(cwdValue) {
+// 기록·조회 위치. anchor는 저장소의 모든 worktree가 함께 쓰는 장부다. 예전 CLI가 지금 worktree에 따로 남긴
+// 장부(legacyCwd)는 읽기만 해서 합쳐 판정한다. 위치를 정할 수 없으면 예외로 멈춘다.
+function resolveLedger(cwdValue) {
   // git hook이 넘긴 GIT_DIR 등이 남아 있으면 anchor에서도 원래 worktree로 읽혀 장부가 다시 갈라진다.
   for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]) delete process.env[name];
   const cwd = path.resolve(cwdValue ?? process.cwd());
+  return [resolveLedgerAnchor(cwd), { legacyCwd: cwd }];
+}
+
+function warnSameKeyScopes(anchor, input, options) {
   try {
-    const anchor = resolveLedgerAnchor(cwd);
-    const fileOf = dir => resolveUserLocalStateLocation(dir, LEDGER_FILE).filePath;
-    return { anchor, legacy: fileOf(anchor) === fileOf(cwd) ? null : cwd };
-  } catch (error) {
-    if (/^(?:ledger_anchor_|repository_)/.test(error?.code ?? "")) {
-      process.stderr.write("기록되지 않았습니다. 일반 clone의 작업 폴더를 --cwd로 지정하세요.\n");
-    }
-    throw error;
-  }
-}
-
-// 예전 장부가 막고 있으면 공유 장부가 ALLOW여도 막는다(cross-runtime-codex-run.mjs의 게이트와 같은 방식).
-function strictest(anchorResult, legacyResult) {
-  return !isBlocked(anchorResult) && legacyResult && isBlocked(legacyResult) ? legacyResult : anchorResult;
-}
-
-function legacyRetry(legacy, input, anchorResult) {
-  const result = checkCodeRetry(legacy, input);
-  // 최신 실패가 공유 장부에 있으면, 예전 실패의 tree를 모른다는 이유만으로는 계속 막지 않는다.
-  return result.code === "CODE_TREE_UNKNOWN" && anchorResult.code !== "FIRST_ATTEMPT"
-    ? evaluateFailure(legacy, input) : result;
-}
-
-function warnSameKeyScopes(ledgers, input) {
-  try {
-    const warning = renderSameKeyScopeWarning([ledgers.anchor, ledgers.legacy].filter(Boolean), input);
+    const warning = renderSameKeyScopeWarning(anchor, input, options);
     if (warning) process.stderr.write(`경고: ${warning}\n`);
   } catch {
     // 기록은 이미 끝났다. 안내를 만들지 못해도 판정과 종료 코드는 바꾸지 않는다.
@@ -131,7 +106,7 @@ function warnSameKeyScopes(ledgers, input) {
 function run(argv) {
   const { command, values } = parseArgs(argv);
   ownerDecisionRequired(values); // 모든 명령에서 플래그 형식을 먼저 검증한다.
-  const ledgers = () => resolveLedgers(values.cwd);
+  const ledger = () => resolveLedger(values.cwd);
   switch (command) {
     case "record": {
       const input = {
@@ -143,21 +118,19 @@ function run(argv) {
         headSha: values["head-sha"],
         releaseBlocker: values["release-blocker"] === "true",
       };
-      const target = ledgers();
-      // 예전 장부를 먼저 읽는다. 손상됐으면 기록하기 전에 멈춰 다시 실행해도 두 번 세지 않는다.
-      const legacyResult = target.legacy && evaluateFailure(target.legacy, input);
-      const result = recordFailure(target.anchor, input);
+      const [anchor, options] = ledger();
+      const result = recordFailure(anchor, input, options);
       if (result.warning) process.stderr.write(`경고: ${result.warning}\n`);
-      if (result.recorded) warnSameKeyScopes(target, input);
-      return reportDecision(strictest(result, legacyResult), values);
+      if (result.recorded) warnSameKeyScopes(anchor, input, options);
+      return reportDecision(result, values);
     }
     case "evaluate": {
       const input = {
         scope: requireValue(values, "scope"),
         invariantKey: values["invariant-key"],
       };
-      const { anchor, legacy } = ledgers();
-      return reportDecision(strictest(evaluateFailure(anchor, input), legacy && evaluateFailure(legacy, input)), values);
+      const [anchor, options] = ledger();
+      return reportDecision(evaluateFailure(anchor, input, options), values);
     }
     case "retry-check": {
       const input = {
@@ -165,9 +138,8 @@ function run(argv) {
         invariantKey: values["invariant-key"],
         candidateHeadSha: requireValue(values, "candidate-head-sha"),
       };
-      const { anchor, legacy } = ledgers();
-      const result = checkCodeRetry(anchor, input);
-      return reportDecision(strictest(result, legacy && legacyRetry(legacy, input, result)), values);
+      const [anchor, options] = ledger();
+      return reportDecision(checkCodeRetry(anchor, input, options), values);
     }
     case "approach-change": {
       const input = {
@@ -178,7 +150,8 @@ function run(argv) {
         newStrategy: values["new-strategy"],
         ref: requireValue(values, "ref"),
       };
-      const result = recordApproachChangeInLedgers(ledgers(), input);
+      const [anchor, options] = ledger();
+      const result = recordApproachChange(anchor, input, options);
       process.stdout.write(`approach-change 기록 완료 (seq ${result.seq}, key ${result.invariant_key})\n`);
       return 0;
     }
@@ -199,6 +172,9 @@ function run(argv) {
 try {
   process.exitCode = run(process.argv.slice(2));
 } catch (error) {
+  if (/^(?:ledger_anchor_|repository_)/.test(error?.code ?? "")) {
+    process.stderr.write("기록되지 않았습니다. 일반 clone의 작업 폴더를 --cwd로 지정하세요.\n");
+  }
   if (error instanceof UsageError) {
     process.stderr.write(`${error.message}\n${USAGE}\n`);
     process.exitCode = 1;
