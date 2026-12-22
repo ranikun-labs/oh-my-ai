@@ -8,11 +8,36 @@
 
 ## 하네스 절차 도구 3개 (읽기 전용, RPL-277 V0.1)
 
-자연어 요청이 하네스 절차(보고, 한국어 작성, 개발 흐름, 사전 점검 등)를 필요로 할 때 Host(예: Claude)가 절차를 고르고 받아 쓰도록 돕는 도구 세 개다. 서버는 판단하거나 실행하지 않고, 공개 요약과 단순 일치 결과만 돌려준다.
+자연어 요청이 절차(일상 질문의 쉬운 설명·글 다듬기·방법 평가·근거 확인·선택지 비교, 개발 업무의 보고·개발 흐름·사전 점검 등)를 필요로 할 때 Host(예: Claude)가 절차를 고르고 받아 쓰도록 돕는 도구 세 개다. 서버는 판단하거나 실행하지 않고, 공개 요약과 단순 일치 결과만 돌려준다.
 
-- `harness_route`: 입력 `request`(1~2000자), `task_type?`(영문·숫자·`._-`, 64자 이하). 공개 절차 6개의 `route.keywords`·`task_types`를 단순 일치로 보고 후보 최대 3개를 준다. 후보는 항상 `procedure`(6개 enum 중 하나)와 `callable: true`를 가지며, `harness_procedure`로 바로 받을 수 있는 절차만 추천한다. 연결 절차가 없는 스킬(예: Jira·세션 연결)은 추천하지 않는다. `skills/skill-index.json`에서 `visibility: hidden`인 스킬과 연결된 절차는 제외한다. 요청 원문은 저장·로그·응답 어디에도 남기지 않는다.
-- `harness_procedure`: 입력 `procedure` 하나(`f1_report`, `korean_writing`, `dev_main_flow`, `senior_preflight`, `f4_goal_closure_basic`, `runtime_support`). 출력은 `procedure`, `title`, `when_to_use`, `steps[]`, `checklist[]`, `limits[]`, `source_version`. 내용은 `contracts/harness-procedures.v1.json`의 공개 요약만 쓴다. `runtime_support`는 `capabilities/runtime-capabilities.json`에서 런타임별 지원 상태와 제약만 덧붙이고, 검증 기록·식별 정보(`last_verified_by`, `evidence_refs`, `source` 등)는 주지 않는다. `f4_goal_closure_basic`의 `limits`에는 "서버가 자동 실행하지 않는다, Host에서 사용자가 승인한 범위만 한다"가 명시된다.
+- `harness_route`: 입력 `request`(1~2000자), `task_type?`(영문·숫자·`._-`, 64자 이하). 공개 절차 11개의 `route.keywords`·`task_types`를 단순 일치로 보고 후보 최대 3개를 준다. 후보는 항상 `procedure`(11개 enum 중 하나)와 `callable: true`를 가지며, `harness_procedure`로 바로 받을 수 있는 절차만 추천한다. 연결 절차가 없는 스킬(예: Jira·세션 연결)은 추천하지 않는다. `skills/skill-index.json`에서 `visibility: hidden`인 스킬과 연결된 절차는 제외한다. 요청 원문은 저장·로그·응답 어디에도 남기지 않는다.
+- `harness_procedure`: 입력 `procedure` 하나. 개발 업무용 6개(`f1_report`, `korean_writing`, `dev_main_flow`, `senior_preflight`, `f4_goal_closure_basic`, `runtime_support`)와 일상 질문용 5개(`easy_explain`, `polish_korean`, `method_check`, `fact_check`, `compare_options`). 출력은 `procedure`, `title`, `when_to_use`, `steps[]`, `checklist[]`, `limits[]`, `source_version`. 내용은 `contracts/harness-procedures.v1.json`의 공개 요약만 쓴다. `runtime_support`는 `capabilities/runtime-capabilities.json`에서 런타임별 지원 상태와 제약만 덧붙이고, 검증 기록·식별 정보(`last_verified_by`, `evidence_refs`, `source` 등)는 주지 않는다. `f4_goal_closure_basic`의 `limits`에는 "서버가 자동 실행하지 않는다, Host에서 사용자가 승인한 범위만 한다"가 명시된다.
 - `harness_check`: 입력 `check`(`f1_structure` | `korean_report`), `text`(1~20000자). 출력 `verdict`(PASS | FAIL), `findings[]`(최대 50개, 각 200자 이하), `advisory_only: true`, `metrics`(한국어 보고만). `f1_structure`는 `scripts/f1-report-advisory.mjs`의 `checkF1Report`, `korean_report`는 `scripts/lib/korean-report-guard.mjs`의 판정을 그대로 쓴다. 처리 시간은 2초 Worker 제한, 동시 실행은 2개까지다(넘으면 대기 없이 거부). 본문은 저장·로그하지 않는다. 단, `findings`의 F1 지적 문장에는 입력의 짧은 조각(200자 이하)이 들어갈 수 있다.
+
+**일상 질문용 절차와 고위험 경계 (RPL-628)**
+
+- 1차 방어는 절차 본문이다. `harness_procedure`는 질문을 받지 않아 위험을 판단할 수 없으므로, 다섯 절차 모두 `steps` 첫 줄에 같은 안전 확인을 둔다. 건강·법률·투자 판단은 일반 정보, 확인할 곳, 전문가에게 물을 질문까지만 돕고, 급한 위험 신호가 있으면 119 등 도움받을 곳을 먼저 말한다.
+- `harness_route`는 보조다. 건강·법률·투자·위급 표현이 있으면 이 다섯 절차를 `low`로 안내하지 않고(`medium`) `note`에 안전 안내를 넣는다. 한국어 표현 목록이라 놓치거나 넓게 잡을 수 있다. 분류용 모델은 쓰지 않는다. 출력 구조는 그대로이고 `procedure`가 가질 수 있는 값만 늘었다.
+- 기존 6개 절차의 내용과 추천 순서는 바뀌지 않는다. 일상 절차는 항상 기존 절차 뒤에 놓인다.
+- `source_version`: `contracts/harness-procedures.v1.json`의 절차 내용이 바뀌면 함께 올린다. 절차 추가와 문구 수정은 `v1.1`처럼 뒤 숫자를, 출력 구조가 달라지면 앞 숫자를 올린다.
+
+**DEV 시험 방법**
+
+로컬 서버로 베타와 같은 도구 3개를 확인한다.
+
+```bash
+cd server && npm ci
+OH_MY_AI_BETA_MODE=1 npm start
+```
+
+다른 터미널에서 절차 하나를 받아 본다. `steps` 첫 줄이 안전 확인이고 `source_version`이 파일과 같으면 정상이다.
+
+```bash
+curl -s http://127.0.0.1:8787/mcp -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness_procedure","arguments":{"procedure":"fact_check"}}}'
+```
+
+자동 선택은 Claude Code에 붙여 도구 이름 없이 물어 확인한다: `claude mcp add --transport http dev-ai http://127.0.0.1:8787/mcp`. DEV 배포는 이 변경에 들어 있지 않으며 Owner가 따로 실행한다.
 
 계약 사본: `contracts/harness-route.schema.json`, `contracts/harness-procedure.schema.json`, `contracts/harness-check.schema.json`.
 
@@ -21,7 +46,7 @@
 - MCP는 Host가 이 도구를 부르도록 강제할 수 없다. 자연어 요청에서 고를지는 Host와 description에 달려 있다.
 - `harness_check`는 형식과 언어만 본다. F2·F3·F6 판정(사실 근거, 독립 검토, 게이트 통과 여부)은 제공하지 않는다. URL·SHA·테스트 결과의 진위도 확인하지 않는다.
 - F4(목표 연속 실행)는 서버가 실행하지 않는다. `harness_procedure`는 절차 요약만 준다.
-- `harness_route`는 공개 절차 6개에 연결된 것만 추천한다(`callable: true`, `next`는 `harness_procedure`). 연결 절차가 없는 스킬은 추천하지 않는다.
+- `harness_route`는 공개 절차 11개에 연결된 것만 추천한다(`callable: true`, `next`는 `harness_procedure`). 연결 절차가 없는 스킬은 추천하지 않는다.
 - 매칭은 단순 키워드·의도 일치다. 의미 이해나 순위 학습은 없다.
 - 베타 모드(`OH_MY_AI_BETA_MODE`)에서는 허용 목록(`BETA_TOOL_NAMES`: 하네스 도구 3개)만 보인다. `knowledge_resolve`는 공개 베타에 넣지 않는다(RPL-357). `model_policy`와 `tech_hive_check_draft`는 목록에도 호출에도 나오지 않는다. 자연어 4문장 시험은 서버의 키워드 연결만 확인하며, Host가 실제로 고르는지는 증명하지 않는다.
 - 배포 패키지에는 `skills/skill-index.json`, `capabilities/runtime-capabilities.json`, 새 계약 파일과 `scripts/f1-report-advisory.mjs`를 넣었다. 실제 배포는 하지 않았다 (NOT_RUN).
