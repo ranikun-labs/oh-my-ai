@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // RPL-401 회귀 테스트: 검수자의 실제 추론 강도(effort)가 UNKNOWN 이어도 병합 가드가 차단 사유로 쓰지 않는지 고정한다.
-// 배경: 2026-12-14 구버전 설치가 "강도 UNKNOWN → EVIDENCE_INSUFFICIENT" 로 Foundation #141 병합을 막았다. 현재 가드에는 그 분기가 없다(제거 3940c81).
+// 배경: Foundation #141 은 구버전 설치본(master 끝 1c1feb9, 2026-12-14 시점)의 옛 영수증 명령이 "강도 UNKNOWN → EVIDENCE_INSUFFICIENT" 로 막았다. 현재 가드에는 그 분기가 없다(제거 3940c81).
 // 이 테스트는 Owner 결정(2026-12-21, D1~D6)을 고정한다.
-// - D2: 모델·effort 증명은 병합 차단 조건이 아니다. 관측하지 못하면 UNKNOWN 으로 기록하고 PASS·MERGE_READY 로 바꾸지 않는다.
+// - D2: 검수자의 실제 추론 강도는 병합 차단 조건이 아니다. 관측하지 못하면 UNKNOWN 으로 기록한다. 그 사실만으로 검수 결과를 낮추지 않고, UNKNOWN 을 확인됨이나 PASS 로 바꿔 적지도 않는다. HEAD 고정·독립 검수·필수 CI·Owner 확인 조건은 그대로다.
 // - 기존 경계(고정 HEAD·독립 Writer/Reviewer·필수 검수 기록·Owner 확인 경로·rebase·SHA 고정)는 그대로 유지한다.
 // - 영수증·nonce·binding 체계는 부활시키지 않는다.
 // 네트워크·GitHub 에 닿지 않는다. 모든 GitHub 사실은 주입한다.
@@ -60,6 +60,7 @@ const record = (over = {}, extraLines = []) => {
 };
 const EFFORT_UNKNOWN_LINES = ["Effort: 요청 medium / 실제 UNKNOWN (런타임에서 관측하지 못함)"];
 const comment = (c) => ({ body: c.body });
+const review = (login, state, commit = HEAD) => ({ user: { login }, state, commit_id: commit });
 
 let n = 0;
 const ok = (name) => { n++; console.log(`ok - ${name}`); };
@@ -88,6 +89,20 @@ const denials = [];
   const v = verify({ branchPolicy: bp, facts: facts(), listReviews: () => [], listComments: () => comments });
   assert.equal(v.ok, true, v.message);
   ok("required + 같은 HEAD MERGE_READY + Writer≠Reviewer + 실제 effort UNKNOWN: 허용한다(effort 는 사유가 아니다)");
+}
+
+// 2b. required + Owner 확인 경로 포함 + 같은 HEAD 의 신뢰 Owner APPROVED + 같은 HEAD MERGE_READY(effort UNKNOWN 표기) → 허용.
+{
+  const bp = withReview("required", { logins: ["owner1"] });
+  const comments = [comment(record({}, EFFORT_UNKNOWN_LINES))];
+  const v = verify({ branchPolicy: bp, facts: facts([PROTECTED]), listReviews: () => [review("owner1", "APPROVED")], listComments: () => comments });
+  assert.equal(v.ok, true, v.message);
+  const out = guard(mergeCmd(), {
+    branchPolicy: bp, resolveBase: () => "dev", prFacts: () => facts([PROTECTED]), listComments: () => comments,
+    listReviews: () => [review("owner1", "APPROVED")],
+  });
+  assert.equal(out, null, JSON.stringify(out));
+  ok("required + Owner 확인 경로 + 같은 HEAD 의 Owner APPROVED + 같은 HEAD MERGE_READY(effort UNKNOWN): 허용한다");
 }
 
 // 3. 음성 대조: 경계는 그대로 차단한다. 각 사유에 effort·강도·영수증 문구가 없어야 한다.
@@ -120,15 +135,18 @@ const denials = [];
   const merge = guard(mergeCmd({ method: "merge" }), { branchPolicy: bp, resolveBase: () => "dev", prFacts: () => facts(), listComments: () => [comment(record())] });
   assert.ok(merge, "merge_method=merge(순수 동기화 아님)는 차단이어야 한다");
   assert.equal(merge.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(denyReason(merge), /merge_method=rebase만 허용합니다/);
   noEffortWords(denyReason(merge), "(d) merge_method 위반");
   denials.push(denyReason(merge));
   const noMethod = guard(mergeCmd({ method: null }), { branchPolicy: bp, resolveBase: () => "dev", prFacts: () => facts(), listComments: () => [comment(record())] });
   assert.ok(noMethod, "merge_method 생략은 차단이어야 한다");
+  assert.match(denyReason(noMethod), /merge_method=rebase만 허용합니다/);
   noEffortWords(denyReason(noMethod), "(d) merge_method 생략");
   denials.push(denyReason(noMethod));
   const noSha = guard(mergeCmd({ sha: null }), { branchPolicy: bp, resolveBase: () => "dev", prFacts: () => facts(), listComments: () => [comment(record())] });
   assert.ok(noSha, "SHA 미고정은 차단이어야 한다");
   assert.equal(noSha.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(denyReason(noSha), /SHA 고정 병합 규칙 위반/);
   noEffortWords(denyReason(noSha), "(d) SHA 미고정");
   denials.push(denyReason(noSha));
   ok("음성 (d): merge_method 가 rebase 가 아니거나 생략, SHA 미고정이면 차단한다(사유에 effort 문구 없음)");
