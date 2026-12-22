@@ -27,6 +27,32 @@ export function parseMainTip(text) {
   return sha;
 }
 
+// RPL-629: 에픽 브랜치 이름은 이 형식만 받는다. 코드 고정이며 정책 파일로 넓힐 수 없다(승격 이름은 이 형식에 들어갈 수 없다).
+export const EPIC_NAME_RE = /^epic\/RPL-[1-9][0-9]*-[a-z0-9]+(?:-[a-z0-9]+)*$/;
+// 에픽이 정기적으로 받아 오는 통합 브랜치. 에픽 동기화(merge commit) 판정의 기준이다.
+export const EPIC_SYNC_SOURCE = "dev";
+// 에픽 동기화 판정에 필요한 GitHub 읽기 경로. 훅(동시 읽기)과 pr-finish(순차 읽기)가 같은 경로를 쓴다.
+export const commitParentsArgs = (repo, sha) => [`repos/${repo}/git/commits/${sha}`, "--jq", "[.parents[].sha]"];
+export const compareStatusArgs = (repo, from, to) => [`repos/${repo}/compare/${from}...${to}?per_page=1`, "--jq", ".status"];
+
+// 에픽이 base 일 때만 읽는다. 실패하면 null 이고, 그러면 merge commit 만 거부된다(rebase 판정에는 쓰지 않는다).
+export async function readEpicSync(gh, repo, detail) {
+  if (!EPIC_NAME_RE.test(detail?.base?.ref ?? "")) return null;
+  try {
+    const head = detail.head.sha;
+    const status = async (from, to) => (from === to ? "identical" : (await gh(compareStatusArgs(repo, from, to))).trim());
+    const [headInSource, parents] = await Promise.all([
+      status(EPIC_SYNC_SOURCE, head),
+      Promise.resolve(gh(commitParentsArgs(repo, head))).then((t) => JSON.parse(t)),
+    ]);
+    if (!Array.isArray(parents) || parents.length !== 2) return { headInSource, parentCount: Array.isArray(parents) ? parents.length : null };
+    const [firstInEpic, secondInSource] = await Promise.all([status(detail.base.sha, parents[0]), status(EPIC_SYNC_SOURCE, parents[1])]);
+    return { headInSource, parentCount: 2, firstInEpic, secondInSource };
+  } catch {
+    return null;
+  }
+}
+
 export async function readAll(repo, pr, sha, budgetMs) {
   const deadline = Date.now() + budgetMs;
   const left = () => {
@@ -63,10 +89,11 @@ export async function readAll(repo, pr, sha, budgetMs) {
     const failed = [before, mainTip].filter((r) => r.status !== "fulfilled").map((r) => String(r.reason?.message ?? r.reason));
     return { ok: false, error: `필수 읽기 실패: ${failed.join("; ")}` };
   }
-  // 2차(동시): 첫 PR 상세의 base·head SHA 로 비교를 읽고, 같은 PR 의 파일 목록을 읽는다.
-  const [compare, files] = await Promise.allSettled([
+  // 2차(동시): 첫 PR 상세의 base·head SHA 로 비교를 읽고, 같은 PR 의 파일 목록을 읽는다. base 가 에픽이면 동기화 사실도 읽는다(RPL-629).
+  const [compare, files, epicSync] = await Promise.allSettled([
     gh([`${base}/compare/${before.value.base.sha}...${before.value.head.sha}`, "--jq", ".status"]).then((t) => t.trim()),
     gh([`${base}/pulls/${pr}/files`, "--paginate", "--jq", '.[] | [.filename, (.previous_filename // "")] | @tsv']),
+    readEpicSync(gh, repo, before.value),
   ]);
   if (compare.status !== "fulfilled" || files.status !== "fulfilled") {
     const failed = [compare, files].filter((r) => r.status !== "fulfilled").map((r) => String(r.reason?.message ?? r.reason));
@@ -84,6 +111,7 @@ export async function readAll(repo, pr, sha, budgetMs) {
     mainTipSha: mainTip.value,
     compareStatus: compare.value,
     filesText: files.value,
+    epicSync: epicSync.status === "fulfilled" ? epicSync.value : null,
     comments: comments.status === "fulfilled" && Array.isArray(comments.value) ? comments.value : null,
     checks: checks.status === "fulfilled" && checks.value && typeof checks.value === "object" ? checks.value : null,
   };

@@ -1,7 +1,8 @@
 // RPL-401: 병합 경계 판정 모듈. 검수 영수증(증명) 체계를 걷어낸 뒤 실제로 남는 경계만 둔다.
 //
 // 남는 경계(모든 판정은 GitHub 사실 또는 신뢰 기준(origin/dev)의 정책에서 읽는다):
-//  - 통합 브랜치 대상만 병합한다. main·승격 이름은 거부한다(Owner 확인).
+//  - 통합 브랜치와 등록된 에픽 브랜치 대상만 병합한다. main·승격 이름은 거부한다(Owner 확인).
+//  - 에픽 대상은 검수 모드와 무관하게 같은 HEAD 의 검수 기록과 체크 통과가 필요하다. 에픽 → 통합 브랜치는 전체 변경으로 다시 판정한다(RPL-629).
 //  - 통합 브랜치 병합 방식은 rebase 다. 순수 동기화(main → 통합 브랜치)만 merge 를 허용한다.
 //  - 병합 요청의 SHA 를 고정하고, 병합 직전 PR 의 HEAD·base 이름·base SHA 가 그 값과 같아야 한다.
 //  - 경로 허용 목록(integration_path_guard)이 있는 저장소는 목록 밖 파일이 있으면 거부한다.
@@ -18,7 +19,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 // 보호 규칙 파일 목록과 Owner APPROVED 판정은 병합 승인 검사기가 정본이다(이 모듈을 가져와도 부작용은 없다).
 import { PROTECTED_PATHS, evaluateApproval } from "../ci/check-rules-snapshot-approval.mjs";
-import { mainRefEndpoint, parseMainTip } from "./merge-boundary-reads.mjs";
+import { EPIC_NAME_RE, EPIC_SYNC_SOURCE, commitParentsArgs, compareStatusArgs, mainRefEndpoint, parseMainTip } from "./merge-boundary-reads.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_POLICY_PATH = path.resolve(HERE, "..", "..", "config", "review-policy.json");
@@ -54,8 +55,14 @@ export const FALLBACK_INTEGRATION_BASES = Object.freeze({
 // master 는 더 이상 정상 통합 대상이 아니므로 비상 기준에서도 열지 않는다. 여는 개수는 1개로 같다.
 export const FAILSAFE_INTEGRATION_BASES = Object.freeze({
   default: Object.freeze(["dev"]),
-  repos: Object.freeze({ "ranikun-labs/oh-my-ai": Object.freeze(["dev"]) }),
+  // RPL-629: platform-infra 는 경로 허용 목록 없이 열 수 없으므로 비상 기준에서는 닫는다(빈 목록 = 허용 브랜치 없음).
+  repos: Object.freeze({ "ranikun-labs/oh-my-ai": Object.freeze(["dev"]), "ranikun-labs/platform-infra": Object.freeze([]) }),
 });
+// 경로 허용 목록이 반드시 있어야 하는 저장소(코드 고정). 목록을 읽지 못했으면 default(dev)로도 열지 않는다.
+const PATH_GUARD_REQUIRED_REPOS = Object.freeze(["ranikun-labs/platform-infra"]);
+// 에픽 정책의 닫힌 상태. 키가 없거나 깨졌거나 비상 기준이면 이 값이다(에픽을 하나도 열지 않는다).
+export const CLOSED_EPICS = Object.freeze({ open: false, repos: Object.freeze({}) });
+export const EPIC_TO_INTEGRATION = Object.freeze(["owner_confirm"]);
 export const FALLBACK_MERGE_METHOD = "rebase";
 // 통합 브랜치 병합 방식은 코드 고정 계약이다. rebase 만 허용한다(정책 파일이 다른 값을 주면 rebase 로 둔다).
 export const MERGE_METHODS = Object.freeze(["rebase"]);
@@ -64,6 +71,7 @@ export const REVIEW_MODES = Object.freeze(["advisory", "required"]);
 export const FALLBACK_REVIEW_MODE = Object.freeze({ default: "advisory", repos: Object.freeze({}) });
 // REQUIRED 는 "AI 독립 검수 필수"다(Writer·Reviewer 분리, 같은 HEAD 결과를 PR 에 최소 기록). 다른 사람의 GitHub 승인·App check 는 요구하지 않는다.
 export const PROTECTED_REVIEW_MESSAGE = "보호 경로 PR은 저장소의 검수 모드와 무관하게 같은 HEAD 의 AI 독립 검수 기록(Review: MERGE_READY, Writer·Reviewer 분리, 신뢰 작성자)이 있어야 병합합니다";
+export const EPIC_REVIEW_MESSAGE = "에픽 브랜치가 대상이거나 출발점인 PR은 저장소의 검수 모드와 무관하게 이 PR 의 같은 HEAD 에 AI 독립 검수 기록(Review: MERGE_READY, Writer·Reviewer 분리, 신뢰 작성자)이 있어야 병합합니다(하위 PR 의 기록은 쓰지 않습니다)";
 export const REVIEW_REQUIRED_MESSAGE = "검수 모드 required 저장소는 같은 HEAD 의 AI 독립 검수 기록(Review: MERGE_READY, Writer·Reviewer 분리)이 있어야 병합합니다";
 
 // 승격 대상 이름(main·master·release*·prod*·production*). 정책 파일은 이런 이름을 통합 브랜치로 추가할 수 없다.
@@ -152,6 +160,30 @@ function parseIntegrationBranches(value) {
   return { value: Object.freeze({ default: Object.freeze([...value.default]), repos: Object.freeze(repos) }) };
 }
 
+// epic_branches.repos.<저장소>.overrides.<에픽 이름>: { to_integration: "owner_confirm", basis }. 등록한 저장소만 에픽을 연다.
+// 이름 형식(EPIC_NAME_RE)은 코드 고정이다. 모르는 키·값이 하나라도 있으면 전체를 깨진 것으로 본다(예외가 조용히 빠지지 않게).
+function parseEpicBranches(value) {
+  const isObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+  const onlyKeys = (v, keys) => Object.keys(v).every((k) => keys.includes(k));
+  if (!isObj(value) || !isObj(value.repos) || !onlyKeys(value, ["repos"])) return { error: "repos 객체 하나만 있어야 합니다" };
+  const repos = {};
+  for (const [repo, spec] of Object.entries(value.repos)) {
+    if (!REPO_NAME_RE.test(repo)) return { error: `repos 의 저장소 이름이 올바르지 않습니다: ${repo}` };
+    if (!isObj(spec) || !onlyKeys(spec, ["overrides"])) return { error: `repos.${repo} 형식이 맞지 않습니다` };
+    const overrides = {};
+    if (spec.overrides !== undefined && !isObj(spec.overrides)) return { error: `repos.${repo}.overrides 는 객체여야 합니다` };
+    for (const [name, o] of Object.entries(spec.overrides ?? {})) {
+      if (!EPIC_NAME_RE.test(name)) return { error: `repos.${repo}.overrides 의 에픽 이름 형식이 맞지 않습니다: ${name}` };
+      if (!isObj(o) || !onlyKeys(o, ["to_integration", "basis"]) || !EPIC_TO_INTEGRATION.includes(o.to_integration) || !isNonEmptyString(o.basis)) {
+        return { error: `repos.${repo}.overrides.${name} 는 to_integration(${EPIC_TO_INTEGRATION.join("|")})과 basis 가 필요합니다` };
+      }
+      overrides[name] = Object.freeze({ toIntegration: o.to_integration, basis: o.basis });
+    }
+    repos[repo] = Object.freeze({ overrides: Object.freeze(overrides) });
+  }
+  return { value: Object.freeze({ open: true, repos: Object.freeze(repos) }) };
+}
+
 // owner_approval.repos.<저장소>.logins: Owner GitHub 로그인 배열. 빈 배열이면 그 저장소의 Owner 승인 병합은 꺼져 있다(fail-closed).
 function parseOwnerApproval(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "객체여야 합니다" };
@@ -206,6 +238,7 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
     integration: FALLBACK_INTEGRATION_BASES,
     mergeMethod: FALLBACK_MERGE_METHOD,
     pathGuard: Object.freeze({ repos: Object.freeze({}) }),
+    epics: CLOSED_EPICS,
     ownerApproval: Object.freeze({ repos: Object.freeze({}) }),
     reviewMode: FALLBACK_REVIEW_MODE,
     sources: { integration: "default", mergeMethod: "default", reviewMode: "default" },
@@ -277,6 +310,12 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
       out.warnings.push(`integration_path_guard: ${unguarded.join(", ")} 의 경로 허용 목록이 없어 통합 브랜치를 fail-safe 기준으로 줄입니다`);
     }
   }
+  // RPL-629: 에픽은 정책을 온전히 읽었을 때만 연다. 통합 브랜치 표가 정책 파일 값이 아니면(비상 기준·기본값) 닫힌 채로 둔다.
+  if (raw?.epic_branches !== undefined) {
+    const ep = parseEpicBranches(raw.epic_branches);
+    if (ep.error) out.warnings.push(`epic_branches: ${ep.error} → 에픽 브랜치 병합을 모두 닫습니다(fail-closed)`);
+    else if (out.sources.integration === "policy-file") out.epics = ep.value;
+  }
   // 키가 없으면 기본값(경고 없음). 값이 있는데 rebase 가 아니면 경고하고 rebase 로 둔다(더 넓은 방식으로 넓히지 않는다).
   const declared = raw?.merge_methods;
   const v = declared && typeof declared === "object" && !Array.isArray(declared) ? declared.integration : (declared === undefined ? undefined : null);
@@ -336,8 +375,51 @@ export function isIntegrationBase(repo, base, branchPolicy = null) {
   if (typeof repo !== "string" || typeof base !== "string") return false;
   if (isPromotionBranchName(base) && !baselineAllows(repo, base)) return false;
   const bp = branchPolicy ?? loadActiveBranchPolicy();
+  if (PATH_GUARD_REQUIRED_REPOS.includes(repo) && !bp.pathGuard?.repos?.[repo]) return false;
   const allowed = Object.hasOwn(bp.integration.repos, repo) ? bp.integration.repos[repo] : bp.integration.default;
   return allowed.includes(base);
+}
+
+const epicRepoSpec = (repo, bp) => (bp?.epics?.open === true && Object.hasOwn(bp.epics.repos, repo) ? bp.epics.repos[repo] : null);
+// 병합 대상 분류(RPL-629). kind: "integration" | "epic" | null. null 이면 message 에 거부 사유와 할 일을 담는다.
+// 훅·pr-finish 가 모두 이 함수로 대상을 정한다.
+export function classifyMergeBase(repo, base, branchPolicy = null) {
+  const bp = branchPolicy ?? loadActiveBranchPolicy();
+  if (isIntegrationBase(repo, base, bp)) return { kind: "integration", message: null };
+  const refuse = (why) => ({ kind: null, message: `${OWNER_CONFIRM_BASE_MESSAGE}(base: ${base ?? "알 수 없음"}) — ${why}` });
+  if (typeof repo !== "string" || typeof base !== "string") return refuse("대상 브랜치를 확인하지 못했습니다. PR 상태를 확인한 뒤 다시 실행하세요");
+  if (isPromotionBranchName(base)) return refuse("main 승격입니다. Owner 승인을 받은 승격 PR 로 Owner 가 처리합니다");
+  if (/^epic\//i.test(base)) {
+    if (bp?.epics?.open !== true) return refuse("에픽 정책을 읽지 못했거나 비상 기준이라 에픽을 닫았습니다. config/review-policy.json 의 epic_branches 와 정책 경고를 확인하세요");
+    if (!epicRepoSpec(repo, bp)) return refuse("에픽을 쓰도록 등록되지 않은 저장소입니다. epic_branches 등록은 Owner 확인을 거친 정책 PR 로 합니다");
+    if (!EPIC_NAME_RE.test(base)) return refuse("에픽 형식이 다릅니다. 이름은 epic/RPL-<번호>-<소문자 slug> 여야 합니다");
+    return { kind: "epic", message: null };
+  }
+  return refuse("등록되지 않은 브랜치입니다. PR 대상을 통합 브랜치나 등록된 에픽으로 바꾸거나, integration_branches 등록을 Owner 확인을 거친 정책 PR 로 요청하세요");
+}
+
+// 에픽에서 나온 PR(epic → 통합 브랜치)의 판정 조건. 에픽이 아니면 null, 막아야 하면 { problem }.
+function epicHeadRule(repo, headRef, bp) {
+  if (typeof headRef !== "string" || !/^epic\//i.test(headRef)) return null;
+  if (bp?.epics?.open !== true) return { problem: "에픽 정책을 읽지 못해 에픽 → 통합 브랜치 병합을 판정할 수 없습니다(fail-closed)" };
+  const spec = epicRepoSpec(repo, bp);
+  if (!spec) return { override: null };
+  if (!EPIC_NAME_RE.test(headRef)) return { problem: `에픽 형식이 다릅니다(head: ${headRef}). 이름은 epic/RPL-<번호>-<소문자 slug> 여야 합니다` };
+  return { override: Object.hasOwn(spec.overrides, headRef) ? spec.overrides[headRef] : null };
+}
+
+// 에픽 대상 merge commit 허용 조건: 통합 브랜치(dev)를 에픽으로 가져오는 동기화 PR 일 때만. 입력은 GitHub 읽기 사실이다.
+//  (가) head 자체가 dev 이력 안에 있다(dev → epic PR), 또는
+//  (나) head 가 병합 커밋이고 첫 부모는 에픽 이력, 둘째 부모는 dev 이력 안에 있다(충돌을 풀어 올린 동기화 PR).
+export function epicSyncProblem(facts) {
+  const s = facts?.epicSync;
+  if (!s || typeof s !== "object") return "동기화 사실을 GitHub 에서 읽지 못함";
+  const within = (v) => v === "behind" || v === "identical";
+  if (within(s.headInSource)) return null;
+  if (s.parentCount !== 2) return `head 의 마지막 커밋이 ${EPIC_SYNC_SOURCE} 를 병합한 커밋이 아님`;
+  if (!within(s.firstInEpic)) return "병합 커밋의 첫 부모가 에픽 이력에 없음";
+  if (!within(s.secondInSource)) return `병합 커밋의 둘째 부모가 ${EPIC_SYNC_SOURCE} 이력에 없음`;
+  return null;
 }
 
 // 검수 모드(저장소별, 없으면 기본값).
@@ -396,7 +478,7 @@ export function parsePrFileRecords(text, changedFilesCount) {
 }
 
 // 같은 PR 상세 응답 두 번(파일 목록 조회 전후)으로 Base 이름·Base SHA·HEAD 를 고정한다. 바뀌었으면 null(경쟁으로 본다).
-export function buildPrMergeFacts({ detailBefore, detailAfter, mainTipSha, compareStatus, filesText }) {
+export function buildPrMergeFacts({ detailBefore, detailAfter, mainTipSha, compareStatus, filesText, epicSync }) {
   const a = detailBefore;
   const b = detailAfter;
   if (!a || !b) return null;
@@ -423,7 +505,23 @@ export function buildPrMergeFacts({ detailBefore, detailAfter, mainTipSha, compa
     prAuthor: a.user?.login ?? null,
     title: a.title ?? null,
     files,
+    epicSync: epicSync ?? null,
   };
+}
+
+// readEpicSync(동시 읽기)와 같은 사실을 순차로 읽는다. 실패하면 null(merge commit 만 거부된다).
+function epicSyncFacts(gh, repo, detail) {
+  if (!EPIC_NAME_RE.test(detail?.base?.ref ?? "")) return null;
+  try {
+    const head = detail.head.sha;
+    const status = (from, to) => (from === to ? "identical" : gh(compareStatusArgs(repo, from, to)).trim());
+    const headInSource = status(EPIC_SYNC_SOURCE, head);
+    const parents = JSON.parse(gh(commitParentsArgs(repo, head)));
+    if (!Array.isArray(parents) || parents.length !== 2) return { headInSource, parentCount: Array.isArray(parents) ? parents.length : null };
+    return { headInSource, parentCount: 2, firstInEpic: status(detail.base.sha, parents[0]), secondInSource: status(EPIC_SYNC_SOURCE, parents[1]) };
+  } catch {
+    return null;
+  }
 }
 
 // GitHub 읽기 API 만 호출한다(PR 상세 → main 끝 → 비교 → 파일 목록 → PR 상세 재확인). 하나라도 실패하면 null.
@@ -436,8 +534,9 @@ export function prMergeFacts(repo, pr, cwd, processEnv = process.env) {
     const mainTipSha = parseMainTip(gh([mainRefEndpoint(repo)]));
     const compareStatus = gh([`repos/${repo}/compare/${before.base.sha}...${before.head.sha}`, "--jq", ".status"]).trim();
     const filesText = gh([`repos/${repo}/pulls/${pr}/files`, "--paginate", "--jq", ".[] | [.filename, (.previous_filename // \"\")] | @tsv"]);
+    const epicSync = epicSyncFacts(gh, repo, before);
     const after = JSON.parse(gh([`repos/${repo}/pulls/${pr}`]));
-    const facts = buildPrMergeFacts({ detailBefore: before, detailAfter: after, mainTipSha, compareStatus, filesText });
+    const facts = buildPrMergeFacts({ detailBefore: before, detailAfter: after, mainTipSha, compareStatus, filesText, epicSync });
     if (facts) {
       facts.baseRepo = before.base?.repo?.full_name ?? null;
       facts.headRepo = before.head?.repo?.full_name ?? null;
@@ -469,7 +568,7 @@ export function prefetchMergeFacts(repo, pr, sha, cwd, processEnv = process.env)
   // RPL-612: null(main 없음 확정)과 SHA 만 받는다. 값이 빠졌거나 깨졌으면 조회 실패로 본다.
   if (parsed.mainTipSha !== null && !SHA_RE.test(parsed.mainTipSha ?? "")) return null;
   const facts = buildPrMergeFacts({
-    detailBefore: parsed.before, detailAfter: parsed.after, mainTipSha: parsed.mainTipSha, compareStatus: parsed.compareStatus, filesText: parsed.filesText,
+    detailBefore: parsed.before, detailAfter: parsed.after, mainTipSha: parsed.mainTipSha, compareStatus: parsed.compareStatus, filesText: parsed.filesText, epicSync: parsed.epicSync,
   });
   if (!facts) return null;
   facts.baseRepo = parsed.before.base?.repo?.full_name ?? null;
@@ -487,11 +586,12 @@ export function prefetchMergeFacts(repo, pr, sha, cwd, processEnv = process.env)
 export function globMatches(glob, file) {
   return globToRe(glob).test(file);
 }
+const pathsOutsideGuard = (spec, files) => files.filter((f) => !spec.allowGlobs.some((g) => globMatches(g, f)));
 export function pathGuardProblem(repo, files, branchPolicy) {
   const spec = branchPolicy?.pathGuard?.repos?.[repo];
   if (!spec) return null;
   if (!Array.isArray(files) || files.length === 0) return "변경 파일 목록을 확인하지 못해 경로 허용 목록을 판정할 수 없습니다(Owner 확인 대상)";
-  const outside = files.filter((f) => !spec.allowGlobs.some((g) => globMatches(g, f)));
+  const outside = pathsOutsideGuard(spec, files);
   return outside.length > 0 ? `허용 경로 밖 파일이 있어 Owner 확인 대상입니다(${outside.slice(0, 3).join(", ")})` : null;
 }
 
@@ -632,8 +732,8 @@ export function listPrComments(repo, pr, cwd, env = process.env) {
 }
 
 const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
-export function requiredReviewProblem({ repo, pr, sha, branchPolicy, cwd = process.cwd(), env = process.env, listComments, force = false }) {
-  const msg = force && reviewModeFor(branchPolicy, repo) !== "required" ? PROTECTED_REVIEW_MESSAGE : REVIEW_REQUIRED_MESSAGE;
+export function requiredReviewProblem({ repo, pr, sha, branchPolicy, cwd = process.cwd(), env = process.env, listComments, force = false, forceMessage = PROTECTED_REVIEW_MESSAGE }) {
+  const msg = force && reviewModeFor(branchPolicy, repo) !== "required" ? forceMessage : REVIEW_REQUIRED_MESSAGE;
   if (!force && reviewModeFor(branchPolicy, repo) !== "required") return null;
   let comments;
   try {
@@ -677,38 +777,65 @@ export function listCheckRuns(repo, sha, cwd, env = process.env) {
 }
 const CHECK_OK_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);
 // 같은 HEAD 의 체크가 1개 이상 있고 모두 completed 이며 성공·건너뜀·중립이어야 통과. 읽기 실패·잘림·없음은 거부.
-export function checksProblem(raw) {
+// allowEmpty: 통합 브랜치 대상 일반 PR 만 쓴다. 체크가 0개인 저장소의 기존 동작을 유지하고, 있는 체크의 실패·미완료는 거부한다.
+export function checksProblem(raw, { allowEmpty = false } = {}) {
   if (!raw || typeof raw !== "object" || !Array.isArray(raw.check_runs) || !Number.isInteger(raw.total_count)) return "체크 결과를 읽지 못해 거부합니다(fail-closed)";
   if (raw.total_count !== raw.check_runs.length) return "체크 목록이 잘렸거나 개수가 맞지 않아 거부합니다(fail-closed)";
-  if (raw.check_runs.length === 0) return "같은 HEAD 의 체크가 없어 거부합니다";
+  if (raw.check_runs.length === 0) return allowEmpty ? null : "같은 HEAD 의 체크가 없어 거부합니다";
   const bad = raw.check_runs.filter((c) => c?.status !== "completed" || !CHECK_OK_CONCLUSIONS.has(c?.conclusion));
   if (bad.length > 0) return `체크가 모두 성공·건너뜀·중립으로 끝나지 않았습니다(${bad.slice(0, 3).map((c) => String(c?.name ?? "?")).join(", ")})`;
   return null;
 }
 
-// 병합 경계 판정 한 번. 통과면 { ok: true }, 거부면 { ok: false, stopped_reason, message }.
+// 병합 경계 판정 한 번. 통과면 { ok: true, mergeMethod }, 거부면 { ok: false, stopped_reason, message }.
+// checksByCaller: 호출자가 체크 완료를 직접 기다리고 확인할 때만 켠다(pr-finish). 기본은 여기서 체크를 본다.
 // 호출자(훅·pr-finish)는 facts 를 병합 직전에 한 번 읽어 넘긴다. facts 가 null 이면 거부한다(fail-closed).
-export function verifyMergeBoundary({ repo, pr, sha, base, baseSha, branchPolicy, facts, policy, cwd = process.cwd(), env = process.env, listReviews, listComments, listFiles }) {
+export function verifyMergeBoundary({ repo, pr, sha, base, baseSha, branchPolicy, facts, policy, cwd = process.cwd(), env = process.env, listReviews, listComments, listChecks, checksByCaller = false }) {
   const refused = (message) => ({ ok: false, stopped_reason: BOUNDARY_REASON.refused, message });
   try {
     if (!isValidRepo(repo)) return refused("저장소 이름이 올바르지 않습니다");
     if (!SHA_RE.test(sha ?? "")) return refused("검사 대상 SHA 가 40자리 hex 가 아닙니다");
-    if (!isIntegrationBase(repo, base, branchPolicy)) return refused(`${OWNER_CONFIRM_BASE_MESSAGE}(base: ${base ?? "알 수 없음"})`);
+    const target = classifyMergeBase(repo, base, branchPolicy);
+    if (target.kind === null) return refused(target.message);
     if (!facts || typeof facts !== "object") return refused("PR 사실을 GitHub 에서 확인하지 못해 거부합니다(fail-closed)");
     if (facts.headSha !== sha) return refused("PR HEAD 가 검사 대상 SHA 와 다릅니다");
     if (facts.baseRef !== base) return refused("PR base 이름이 검사 대상과 다릅니다");
     if (typeof baseSha !== "string" || facts.baseSha !== baseSha) return refused("PR Base SHA 가 검사 대상 Base SHA 와 다르거나 확인되지 않았습니다");
+    // 정책은 저장소 이름으로 찾으므로 GitHub 이 준 이름과 정확히 같아야 한다.
+    if (typeof facts.baseRepo === "string" && facts.baseRepo !== repo) return refused(`저장소 이름이 GitHub 의 실제 이름(${facts.baseRepo})과 다릅니다`);
+    const toEpic = target.kind === "epic";
+    const headRule = epicHeadRule(repo, facts.headRef, branchPolicy);
+    if (toEpic || headRule) {
+      if (toEpic && headRule) return refused("에픽끼리의 병합은 허용하지 않습니다. 에픽은 통합 브랜치로만 합칩니다");
+      if (headRule?.problem) return refused(headRule.problem);
+      if (facts.headRepo !== repo) return refused("포크 PR 이거나 head 저장소를 확인하지 못해 에픽 병합을 거부합니다");
+      if (!Array.isArray(facts.files) || facts.files.length === 0 || facts.files.length >= SYNC_FILES_LIMIT) return refused("PR 전체 변경 파일 목록을 확인하지 못했거나 목록이 잘렸을 수 있어 거부합니다(fail-closed)");
+    }
+    const epicReview = toEpic || headRule !== null;
+    // confirmReason 은 확인 창에, message 는 거부 문구에 쓴다.
+    const ownerConfirm = (message, ownerPaths, confirmReason = message) => ({
+      ok: false, stopped_reason: BOUNDARY_REASON.refused, code: OWNER_CONFIRM_CODE, message, confirmReason, ownerPaths, facts,
+      reviewMessage: epicReview ? EPIC_REVIEW_MESSAGE : PROTECTED_REVIEW_MESSAGE,
+    });
     const pathProblem = pathGuardProblem(repo, facts.files, branchPolicy);
-    if (pathProblem) return refused(pathProblem);
+    if (pathProblem) {
+      // 목록 밖 파일을 확인한 경우만 확인 창으로 넘긴다. 파일 목록을 못 읽었으면 사유 코드 없이 거부한다.
+      if (!Array.isArray(facts.files) || facts.files.length === 0) return refused(pathProblem);
+      return ownerConfirm(pathProblem, pathsOutsideGuard(branchPolicy.pathGuard.repos[repo], facts.files));
+    }
     const pol = policy ?? loadDeltaPolicy(DEFAULT_POLICY_PATH, { trust: "base-ref" });
     // Owner 확인 경로가 바뀐 PR 은 Owner 승인 병합이 켜진 저장소에서만, 같은 HEAD 의 신뢰 Owner APPROVED 가 있어야 한다.
     // 검수 기록(같은 HEAD MERGE_READY)만으로 보호 경로를 통과시키지 않는다(RPL-533: 같은 계정의 기록은 위조 가능하므로 허가 근거가 아니다).
-    const ownerPaths = facts.files.filter((f) => isOwnerConfirmPath(f, pol));
+    // RPL-629: 대상이 에픽이면 보호 경로 판정을 에픽 → 통합 브랜치 PR 로 미룬다. 그때 누적된 전체 파일로 다시 판정한다.
+    const ownerPaths = toEpic ? [] : facts.files.filter((f) => isOwnerConfirmPath(f, pol));
+    if (headRule?.override?.toIntegration === "owner_confirm") {
+      return ownerConfirm(`이 에픽(${facts.headRef})은 통합 브랜치 병합에 Owner 확인이 필요합니다(근거: ${headRule.override.basis})`, ownerPaths);
+    }
     if (ownerPaths.length > 0) {
       const ownerMessage = `Owner 확인 경로(${ownerPaths.slice(0, 3).join(", ")})가 바뀌었지만 이 저장소의 Owner 승인 병합이 꺼져 있거나 정책 형식이 맞지 않아 AI 병합을 거부합니다. Owner 가 직접 처리하세요(fail-closed)`;
       if (!ownerApprovalEnabled(branchPolicy, repo)) {
         // 거부 문구는 그대로 두고, 훅이 확인 카드로 바꿀 수 있도록 사유 코드와 사실만 덧붙인다.
-        return { ok: false, stopped_reason: BOUNDARY_REASON.refused, code: OWNER_CONFIRM_CODE, message: ownerMessage, ownerPaths, facts };
+        return ownerConfirm(ownerMessage, ownerPaths, "보호 대상 파일이 바뀌었습니다");
       }
       let reviews = null;
       try {
@@ -719,9 +846,21 @@ export function verifyMergeBoundary({ repo, pr, sha, base, baseSha, branchPolicy
       const problem = ownerApprovalDecision({ ownerPaths, reviews, headSha: sha, prAuthor: facts.prAuthor ?? null, logins: branchPolicy.ownerApproval.repos[repo].logins });
       if (problem) return refused(problem);
     }
-    const reviewProblem = requiredReviewProblem({ repo, pr, sha, branchPolicy, cwd, env, listComments });
+    const reviewProblem = requiredReviewProblem({ repo, pr, sha, branchPolicy, cwd, env, listComments, force: epicReview, forceMessage: EPIC_REVIEW_MESSAGE });
     if (reviewProblem) return refused(reviewProblem);
-    return { ok: true, stopped_reason: null, message: null };
+    if (!checksByCaller) {
+      let raw = null;
+      try {
+        raw = listChecks ? listChecks() : listCheckRuns(repo, sha, cwd, env);
+      } catch {
+        raw = null;
+      }
+      const checks = checksProblem(raw, { allowEmpty: !epicReview });
+      if (checks) return refused(checks);
+    }
+    // 에픽 동기화 PR 은 rebase 하면 dev 커밋이 에픽에 새 SHA 로 복제되므로 merge commit 을 쓴다.
+    const mergeMethod = toEpic && epicSyncProblem(facts) === null ? SYNC_MERGE_METHOD : (branchPolicy?.mergeMethod ?? FALLBACK_MERGE_METHOD);
+    return { ok: true, stopped_reason: null, message: null, mergeMethod };
   } catch (e) {
     return refused(`병합 경계 판정 중 오류(fail-closed): ${e.message}`);
   }

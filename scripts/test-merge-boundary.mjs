@@ -30,7 +30,7 @@ const withReview = (mode, extra = {}) => ({
   ownerApproval: extra.logins ? { repos: { [REPO]: { logins: extra.logins } } } : file.ownerApproval,
 });
 const facts = (files = DOC_FILES, over = {}) => ({ headSha: HEAD, baseRef: "dev", baseSha: BASE_SHA, files, prAuthor: AUTHOR, ...over });
-const verify = (o) => verifyMergeBoundary({ repo: REPO, pr: PR, sha: HEAD, base: "dev", baseSha: BASE_SHA, policy, cwd: "/nonexistent", ...o });
+const verify = (o) => verifyMergeBoundary({ repo: REPO, pr: PR, sha: HEAD, base: "dev", baseSha: BASE_SHA, policy, cwd: "/nonexistent", listChecks: () => GREEN, ...o });
 const review = (login, state, commit = HEAD) => ({ user: { login }, state, commit_id: commit });
 // 검수 기록 코멘트 본문. 값을 null 로 주면 그 줄을 뺀다.
 const record = (over = {}) => {
@@ -46,6 +46,8 @@ const record = (over = {}) => {
   ];
   return { body: lines.filter((l) => l !== null).join("\n"), author_association: "MEMBER" };
 };
+// RPL-629: 가드가 통합 브랜치 대상에서도 체크를 읽으므로 체크 사실을 주입한다(기대값은 그대로).
+const GREEN = { total_count: 1, check_runs: [{ name: "test", status: "completed", conclusion: "success" }] };
 const comment = (body) => ({ body, author_association: "MEMBER" });
 
 let n = 0;
@@ -195,7 +197,7 @@ const ok = (name) => { n++; console.log(`ok - ${name}`); };
     cwd: "/nonexistent",
     tool_input: { command: `gh api -X PUT repos/${REPO}/pulls/${PR}/merge -f merge_method=${method} -f sha=${HEAD}` },
   });
-  const guard = (method, deps) => evaluateMergeBoundaryGuard(hook(method), {}, { branchPolicy: bp, delta: policy.delta, resolveBaseSha: () => BASE_SHA, ...deps });
+  const guard = (method, deps) => evaluateMergeBoundaryGuard(hook(method), {}, { branchPolicy: bp, delta: policy.delta, resolveBaseSha: () => BASE_SHA, listChecks: () => GREEN, ...deps });
 
   const main = guard("rebase", { resolveBase: () => "main", prFacts: () => facts() });
   assert.ok(main, "main 승격은 차단 결과여야 한다");
