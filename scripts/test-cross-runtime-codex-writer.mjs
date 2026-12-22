@@ -912,6 +912,131 @@ try {
     assert.equal(headOf(f), revision, "HEAD must not move");
     assert.deepEqual(lockFiles(f), []);
   });
+  // K8 (RPL-238): a clean/process filter named by attributes Main already trusts must never run under Main.
+  // Only repo-local config is used. The fake filter creates a marker file whenever it is executed.
+  const filterFixture = ({ attrs = {}, edit, config } = {}) => {
+    const f = fixture();
+    const marker = path.join(f.repo.dir, "filter.marker");
+    const script = path.join(f.repo.dir, "filter.sh");
+    fs.writeFileSync(script, `#!/bin/sh\ntouch '${marker}'\nexec cat\n`, { mode: 0o755 });
+    for (const [name, text] of Object.entries(attrs)) fs.writeFileSync(path.join(f.repo.wt, name), text);
+    if (Object.keys(attrs).length > 0) {
+      git(f.repo.wt, "add", "-A");
+      git(f.repo.wt, "commit", "-q", "-m", "fixture");
+    }
+    for (const [key, value] of Object.entries(config ?? { "filter.probe.clean": script })) {
+      git(f.repo.main, "config", key, value === "SCRIPT" ? script : value);
+    }
+    reApprove(f, { revision: headOf(f) });
+    f.request.writerCommit = true;
+    const inner = f.deps.spawn;
+    f.deps.spawn = (exe, args, options) => {
+      if (args.includes("exec")) {
+        fs.rmSync(marker, { force: true });
+        (edit ?? (wt => fs.writeFileSync(path.join(wt, "src", "new.txt"), "in scope\n")))(f.repo.wt);
+      }
+      return inner(exe, args, options);
+    };
+    return { f, marker, script, revision: headOf(f) };
+  };
+  const writeInfoAttributes = (f, text) => {
+    fs.mkdirSync(path.join(f.repo.main, ".git", "info"), { recursive: true });
+    fs.writeFileSync(path.join(f.repo.main, ".git", "info", "attributes"), text);
+  };
+  const indexState = f => git(f.repo.wt, "ls-files", "-s");
+  const assertFilterRefused = async ({ f, marker, revision }, expected, label) => {
+    const before = indexState(f);
+    const result = await run(f);
+    assert.equal(fs.existsSync(marker), false, `${label}: the filter must not run`);
+    assert.equal(result.status, "INDETERMINATE", `${label}: ${JSON.stringify(result)}`);
+    assert.equal(result.code, "WRITER_COMMIT_FAILED", label);
+    assert.deepEqual(result.filterBlocked, expected, label);
+    assert.equal(headOf(f), revision, `${label}: HEAD must not move`);
+    assert.equal(indexState(f), before, `${label}: index must be unchanged`);
+    assert.deepEqual(lockFiles(f), [], label);
+  };
+  const probe = file => [{ file, driver: "probe" }];
+  await test("K8 writerCommit: a filter from attributes already in place is refused before the index changes", async () => {
+    const attrs = { ".gitattributes": "src/** filter=probe\n" };
+    await assertFilterRefused(filterFixture({ attrs }), probe("src/new.txt"), "root, clean");
+    await assertFilterRefused(filterFixture({ attrs, config: { "filter.probe.process": "SCRIPT" } }),
+      probe("src/new.txt"), "root, process");
+    await assertFilterRefused(filterFixture({ attrs: { "src/.gitattributes": "*.txt filter=probe\n" } }),
+      probe("src/new.txt"), "subdirectory");
+    const info = filterFixture();
+    writeInfoAttributes(info.f, "src/new.txt filter=probe\n");
+    await assertFilterRefused(info, probe("src/new.txt"), "info/attributes");
+    const user = filterFixture();
+    const userAttrs = path.join(user.f.repo.dir, "user-attributes");
+    fs.writeFileSync(userAttrs, "src/new.txt filter=probe\n");
+    git(user.f.repo.main, "config", "core.attributesFile", userAttrs);
+    await assertFilterRefused(user, probe("src/new.txt"), "core.attributesFile");
+    const odd = "src/a b\nc.txt";
+    await assertFilterRefused(filterFixture({ attrs, edit: wt => fs.writeFileSync(path.join(wt, odd), "odd\n") }),
+      probe(odd), "space and newline in name");
+  });
+  await test("K8 writerCommit: reading a modified tracked file does not run its filter, and the edit is kept", async () => {
+    const c = filterFixture({ attrs: { ".gitattributes": "src/** filter=probe\n" },
+      edit: wt => fs.writeFileSync(path.join(wt, "src", "a.txt"), "b\n") });
+    await assertFilterRefused(c, probe("src/a.txt"), "tracked");
+    assert.equal(fs.readFileSync(path.join(c.f.repo.wt, "src", "a.txt"), "utf8"), "b\n");
+  });
+  await test("K8 writerCommit: no command, unfiltered file and deleted file are still committed, no filter runs", async () => {
+    const attrs = { ".gitattributes": "src/** filter=probe\n" };
+    const cases = {
+      "name without command": filterFixture({ attrs, config: {} }),
+      "smudge only": filterFixture({ attrs, config: { "filter.probe.smudge": "SCRIPT" } }),
+      "changed file has no filter": filterFixture({ attrs: { ".gitattributes": "docs/** filter=probe\n" } }),
+      "deleted file": filterFixture({ attrs, edit: wt => fs.rmSync(path.join(wt, "src", "a.txt")) }),
+    };
+    for (const [name, { f, marker, revision }] of Object.entries(cases)) {
+      const result = await run(f);
+      assert.equal(result.status, "SUCCEEDED", `${name}: ${JSON.stringify(result)}`);
+      assert.equal(commitsSince(f, revision), "1", name);
+      assert.equal(fs.existsSync(marker), false, `${name}: the filter must not run`);
+    }
+  });
+  await test("K8 writerCommit: an untouched file whose stored form differs from its worktree form does not block", async () => {
+    // Like git-lfs: HEAD holds the converted form. Its stat data is racy because it was just added.
+    const c = filterFixture({ attrs: { ".gitattributes": "docs/*.bin filter=probe\n" } });
+    fs.writeFileSync(c.script, `#!/bin/sh\ntouch '${c.marker}'\ntr a-z A-Z\n`);
+    fs.writeFileSync(path.join(c.f.repo.wt, "docs", "big.bin"), "large\n");
+    git(c.f.repo.wt, "add", "docs");
+    git(c.f.repo.wt, "commit", "-q", "-m", "converted");
+    const revision = headOf(c.f);
+    reApprove(c.f, { revision });
+    const result = await run(c.f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(fs.existsSync(c.marker), false, "the filter must not run after Codex");
+    assert.equal(git(c.f.repo.wt, "show", "HEAD:docs/big.bin"), "LARGE");
+    assert.equal(git(c.f.repo.wt, "diff", "--name-only", revision, "HEAD"), "src/new.txt");
+  });
+  await test("K8 writerCommit: attributes that change between the check and git add are caught, index restored", async () => {
+    const c = filterFixture();
+    c.f.deps.git = (cwd, args) => {
+      if (args.includes("add")) writeInfoAttributes(c.f, "src/** filter=probe\n");
+      return realGit(cwd, args);
+    };
+    await assertFilterRefused(c, probe("src/new.txt"), "race");
+  });
+  await test("K8 writerCommit: a refusal after git add restores the index but keeps staging done by someone else", async () => {
+    for (const foreign of [false, true]) {
+      const { f, revision } = filterFixture();
+      const before = indexState(f);
+      f.deps.git = (cwd, args) => {
+        if (args.includes("commit")) {
+          if (foreign) { fs.writeFileSync(path.join(cwd, "docs", "user.md"), "user\n"); git(cwd, "add", "docs/user.md"); }
+          throw new Error("simulated commit failure");
+        }
+        return realGit(cwd, args);
+      };
+      const result = await run(f);
+      assert.equal(result.code, "WRITER_COMMIT_FAILED", JSON.stringify(result));
+      assert.equal(headOf(f), revision);
+      if (foreign) assert.match(indexState(f), /docs\/user\.md/); else assert.equal(indexState(f), before);
+      assert.equal(fs.readFileSync(path.join(f.repo.wt, "src", "new.txt"), "utf8"), "in scope\n");
+    }
+  });
   // K4-K6: faults injected after the commit. The commit exists, so the outcome must be INDETERMINATE, never SUCCEEDED.
   await test("K4-K6 writerCommit: post-commit verification failures are INDETERMINATE WRITER_COMMIT_FAILED", async () => {
     const faults = {
