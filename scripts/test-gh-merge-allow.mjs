@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+const PLAIN_FILES = [{ filename: "docs/context/x.md", status: "modified" }];
 import { classifyRebaseMerge, decideRebaseMerge, rebaseMergeAllowOutput } from "./lib/gh-merge-allow.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -35,10 +36,10 @@ const ok = (name, fn) => {
 // 1. 정확한 형태 + head 일치 + base master → 허용
 ok("allow: exact form with matching head and base master", () => {
   const f = fakeFetch(goodPull);
-  const d = decideRebaseMerge(cmd(), { fetchPull: f.fn });
+  const d = decideRebaseMerge(cmd(), { fetchPull: f.fn, fetchFiles: () => PLAIN_FILES });
   assert.deepEqual(d, { pr: 319, sha: SHA });
   assert.deepEqual(f.calls, [319]);
-  const out = rebaseMergeAllowOutput({ tool_name: "Bash", tool_input: { command: cmd() } }, { fetchPull: f.fn });
+  const out = rebaseMergeAllowOutput({ tool_name: "Bash", tool_input: { command: cmd() } }, { fetchPull: f.fn, fetchFiles: () => PLAIN_FILES });
   assert.equal(out.hookSpecificOutput.permissionDecision, "allow");
 });
 
@@ -73,31 +74,31 @@ for (const [name, c] of Object.entries(shapeDeny)) {
 // 3. 형태는 맞지만 PR 상태가 맞지 않거나 fetch가 실패 → null
 ok("deny: head mismatch (PR head moved after review)", () => {
   const f = fakeFetch({ head: { sha: OTHER }, base: { ref: "master" } });
-  assert.equal(decideRebaseMerge(cmd(), { fetchPull: f.fn }), null);
+  assert.equal(decideRebaseMerge(cmd(), { fetchPull: f.fn, fetchFiles: () => PLAIN_FILES }), null);
   assert.deepEqual(f.calls, [319]);
 });
 // RPL-264: dev 는 rebase 자동 허용 대상이다(FAIL→PASS). 이전 master 전용 판정에서는 null 이었다.
 ok("allow: base dev (RPL-264 통합 브랜치)", () => {
   // 기본 목록은 신뢰 기준 정책에서 읽는다(test-devmain-integration-policy.mjs 가 검사). 여기서는 목록을 주입해 판정만 본다.
   const f = fakeFetch({ head: { sha: SHA }, base: { ref: "dev" } });
-  assert.deepEqual(decideRebaseMerge(cmd(), { fetchPull: f.fn, integrationBases: ["master", "dev"] }), { pr: 319, sha: SHA });
+  assert.deepEqual(decideRebaseMerge(cmd(), { fetchPull: f.fn, fetchFiles: () => PLAIN_FILES, integrationBases: ["master", "dev"] }), { pr: 319, sha: SHA });
 });
 // main 은 승격(merge commit) 경로라 rebase 자동 허용 대상이 아니다. Owner 확인을 유지한다.
 ok("deny: base main (승격은 자동 허용 안 함)", () => {
   const f = fakeFetch({ head: { sha: SHA }, base: { ref: "main" } });
-  assert.equal(decideRebaseMerge(cmd(), { fetchPull: f.fn }), null);
+  assert.equal(decideRebaseMerge(cmd(), { fetchPull: f.fn, fetchFiles: () => PLAIN_FILES }), null);
 });
 ok("deny: base other branch (feature)", () => {
   const f = fakeFetch({ head: { sha: SHA }, base: { ref: "feat/x" } });
-  assert.equal(decideRebaseMerge(cmd(), { fetchPull: f.fn }), null);
+  assert.equal(decideRebaseMerge(cmd(), { fetchPull: f.fn, fetchFiles: () => PLAIN_FILES }), null);
 });
 ok("deny: base missing", () => {
   const f = fakeFetch({ head: { sha: SHA } });
-  assert.equal(decideRebaseMerge(cmd(), { fetchPull: f.fn }), null);
+  assert.equal(decideRebaseMerge(cmd(), { fetchPull: f.fn, fetchFiles: () => PLAIN_FILES }), null);
 });
 ok("deny: fetch throws (network / auth / timeout)", () => {
   const f = fakeFetch(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }));
-  assert.equal(decideRebaseMerge(cmd(), { fetchPull: f.fn }), null);
+  assert.equal(decideRebaseMerge(cmd(), { fetchPull: f.fn, fetchFiles: () => PLAIN_FILES }), null);
 });
 ok("deny: fetch returns null / non-object", () => {
   assert.equal(decideRebaseMerge(cmd(), { fetchPull: () => null }), null);
