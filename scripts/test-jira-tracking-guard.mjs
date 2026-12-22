@@ -994,6 +994,9 @@ const redirectAllowed = [
   "git push 2>&1 -u origin HEAD:feat/RPL-1-x",
   "git push -u origin 2>/dev/null HEAD:feat/RPL-1-x",
   `bash -c '${redirectPush} 2>&1'`,
+  // --force-with-lease on a work branch stays the allowed rewrite path.
+  ...["2>&1", ">| /tmp/o", "&> /tmp/o"].map(tail => `git push --force-with-lease=feat/RPL-1-x:${"a".repeat(40)} origin HEAD:feat/RPL-1-x ${tail}`),
+  `git push --force-with-lease=feat/RPL-1-x:${"a".repeat(40)}>/tmp/o origin HEAD:feat/RPL-1-x`,
   // Passed before the fix only because the guard did not see a push at all; now it is seen and judged.
   `2>&1 ${redirectPush}`, `> /tmp/o ${redirectPush}`, "git 2>&1 push -u origin HEAD:feat/RPL-1-x",
 ];
@@ -1002,6 +1005,13 @@ const redirectDenied = [
   "git push origin master 2>&1", "git push origin HEAD:main > x", "git push origin HEAD:dev &> x", "bash -c 'git push origin master 2>&1'",
   "git push origin feat/x 2>&1", `${redirectPush} --force 2>&1`, "git push -f origin HEAD:feat/RPL-1-x > x",
   "git push --no-verify origin HEAD:feat/RPL-1-x 2>&1", "2>&1 git push --no-verify origin HEAD:feat/RPL-1-x", "eval git push --no-verify origin feat/RPL-1-x '2>&1'",
+  // Force push with a redirection glued to an option or placed first: push-guard must see the option (it missed these before).
+  "git push origin HEAD:feat/RPL-1-x --force>/dev/null 2>&1", "git push >| o --force origin HEAD:feat/RPL-1-x", "git push origin>|o +HEAD:feat/RPL-1-x",
+  "git push >|o -f origin HEAD:feat/RPL-1-x", "git push --force&> o origin HEAD:feat/RPL-1-x", "git push -f>o origin HEAD:feat/RPL-1-x",
+  "git push origin +HEAD:feat/RPL-1-x>o", "2>&1 git push --force origin HEAD:feat/RPL-1-x", ">|o git push -f origin HEAD:feat/RPL-1-x", "git >|o push --force origin HEAD:feat/RPL-1-x",
+  "git push --mirror>o origin", "git push >|o --all origin", "git push >|o --delete origin master", "git push >|o origin :main",
+  // An unknown program with an expansion in the file name stays refused.
+  "$CMD > $F",
   // A redirection before the subcommand used to hide the push (FAIL->PASS).
   "> x git push origin master", "2>&1 git push origin HEAD:main", "git 2>&1 push origin master", "> x git push origin feat/x", "git 2>&1 push origin feat/x",
   // Quoted or escaped `>` is part of the name.

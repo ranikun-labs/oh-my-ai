@@ -131,7 +131,7 @@ function readBacktick(s, start) {
 // parser cannot settle (expansion in the file name, no file name, process substitution) is kept as one extra word at the END of
 // its command, so a push still sees it as a refspec and is refused (fail closed). A command with --no-verify keeps all of its
 // redirections the same way: that combination was refused before, and leaving it out must not open it.
-// The option is off by default: push-guard and ci-watch read redirections themselves.
+// push-guard uses the same option, so both guards judge the same words. It is off by default (ci-watch reads the plain words).
 export function parseShellCommands(input, { dropRedirects = false } = {}) {
   const s = String(input ?? "");
   const commands = [];
@@ -145,7 +145,7 @@ export function parseShellCommands(input, { dropRedirects = false } = {}) {
     if (word === null) return;
     if (redirect === null) words.push(word);
     // The expansion mark is shown as "$": a NUL in a branch name makes the later git lookup throw, and a guard fault allows the call.
-    else redirects.push({ text: redirect + word.replaceAll(DYN, "$"), settled: !word.includes(DYN) });
+    else redirects.push({ text: redirect + word.replaceAll(DYN, "$"), settled: !word.includes(DYN), dynamic: word.includes(DYN) });
     redirect = null;
     word = null;
   };
@@ -153,6 +153,8 @@ export function parseShellCommands(input, { dropRedirects = false } = {}) {
   const endCommand = (how = "end") => {
     endRedirect();
     const keepAll = words.some(token => token.startsWith("--no-veri")); // git also accepts the shortened option name
+    // The kept text no longer carries the expansion mark, so the command itself records it (see the dynamic program name check).
+    if (redirects.some(item => item.dynamic)) words.dynamicRedirect = true;
     words.push(...redirects.filter(item => keepAll || !item.settled).map(item => item.text));
     redirects = [];
     if (words.length) { commands.push(words); terminators.push(how); }
@@ -676,7 +678,7 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
   const args = words.slice(i + 1);
   // A program name produced by expansion (`$CMD push`, `$GIT`) could be git: unknown unless it names no push or PR.
   if (words[i].includes(DYN)) {
-    const risky = args.some(token => token.includes(DYN) || token === "push" || token === "pr" || token === "api");
+    const risky = words.dynamicRedirect === true || args.some(token => token.includes(DYN) || token === "push" || token === "pr" || token === "api");
     if (depth > 0 || risky) return unknownEvent(words.slice(i), cwd, "실행할 명령 이름이 셸 변수·치환이라 git push·gh pr create 여부를 확인할 수 없음");
     return [];
   }

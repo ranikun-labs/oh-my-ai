@@ -60,6 +60,16 @@ const blocked = [
   // MINOR 3: 붙여 쓴 리다이렉션
   "git push origin master>/dev/null",
   "git push origin master 2>/dev/null",
+  // RPL-392: 옵션에 붙거나 앞에 온 출력 연결이 강제 push·전체 push·삭제를 가리면 안 된다
+  "git push origin HEAD:feat/x --force>/dev/null 2>&1",
+  "git push >| o --force origin HEAD:feat/x",
+  "git push origin>|o +HEAD:feat/x",
+  "git push >|o -f origin HEAD:feat/x",
+  "git push --force&> o origin HEAD:feat/x",
+  "git push -f>o origin HEAD:feat/x",
+  "2>&1 git push --force origin HEAD:feat/x",
+  "git push --mirror>o origin",
+  "git push >|o origin :master",
   // RPL-499: dev 는 통합 브랜치라 직접 push 도 차단한다(master·main과 같은 계약)
   "git push origin dev",
   "git push origin HEAD:dev",
@@ -83,6 +93,8 @@ const allowed = [
   "git push origin feat/dev-compat-x",                   // RPL-499: dev 를 부분 문자열로 포함한 작업 브랜치는 허용
   "git push origin dev2",                                // RPL-499: 이름이 dev 로 시작해도 정확히 dev 가 아니면 허용
   "git push --force-with-lease origin feat/RPL-185-x",  // 팀 rebase 흐름(.claude/settings.json allow)
+  "git push --force-with-lease=feat/x:0123456 origin HEAD:feat/x 2>&1",
+  "git push --force-with-lease=feat/x:0123456>|o origin HEAD:feat/x",
   "git push",                                            // 현재 브랜치 = 작업 브랜치
   "git status && git log -1",
   "echo 'git push origin master는 금지'",                 // 문자열 안 문구는 명령이 아님
