@@ -22,6 +22,7 @@
 2. 잠긴 SHA로 임시 루트를 만든다(원본은 읽기만 하고, 네트워크 fetch도 없다):
    - `node evals/knowledge-resolve/prepare-docs-root.mjs --src <루트> --out <빈 임시 디렉터리>`
    - 잠긴 SHA가 원본 클론에 없으면 "클론에 없다" 오류로 끝나고 아무 것도 만들지 않는다.
+   - 원본 클론은 shallow(얕은 클론)가 아니어야 한다. 얕은 원본으로 만든 임시 루트는 이력이 끊겨 있다. 임시 루트를 다시 `--src`로 재사용하지 않는다(얕은 임시 루트에서 다시 만들면 실패한다). 잠긴 커밋의 파일 내용은 온전하므로 이 제약이 점수에 영향을 주지는 않는다.
 3. 23문항 또는 보충 세트를 임시 루트로 실행한다(항상 `--offline`):
    - `node evals/knowledge-resolve/run-eval.mjs --root <임시 루트> --offline --lock-check --out <결과 디렉터리>` (`--lock-check`는 선택. 재지정 루트 문항이 조회한 레포 전체를 잠금과 대조하고 `resolved-sha.json`을 남긴다)
    - `node evals/knowledge-resolve/run-supplement.mjs --root <임시 루트> --out <결과 디렉터리>`
