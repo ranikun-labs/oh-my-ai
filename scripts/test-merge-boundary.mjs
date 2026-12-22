@@ -44,9 +44,9 @@ const record = (over = {}) => {
     "CI: run 1 success",
     "Knowledge: 없음",
   ];
-  return { body: lines.filter((l) => l !== null).join("\n") };
+  return { body: lines.filter((l) => l !== null).join("\n"), author_association: "MEMBER" };
 };
-const comment = (body) => ({ body });
+const comment = (body) => ({ body, author_association: "MEMBER" });
 
 let n = 0;
 const ok = (name) => { n++; console.log(`ok - ${name}`); };

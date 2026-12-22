@@ -15,7 +15,7 @@
 // 알려진 한계: Claude PreToolUse(Bash)에만 연결된다(Codex는 pr-finish 경로만). node·python 등 다른 인터프리터 안에서
 // 실행되는 gh는 보지 않는다.
 import { execFileSync } from "node:child_process";
-import { OWNER_CONFIRM_BASE_MESSAGE, OWNER_CONFIRM_CODE, DEFAULT_POLICY_PATH, SYNC_MERGE_METHOD, checksProblem, harnessSnapshot, isIntegrationBase, isValidRepo, listCheckRuns, loadBranchPolicy, loadDeltaPolicy, prMergeFacts, pureSyncVerdict, requiredReviewProblem, verifyMergeBoundary } from "./merge-boundary.mjs";
+import { OWNER_CONFIRM_BASE_MESSAGE, OWNER_CONFIRM_CODE, DEFAULT_POLICY_PATH, SYNC_MERGE_METHOD, budgetTimeout, checksProblem, harnessSnapshot, isIntegrationBase, isValidRepo, listCheckRuns, loadBranchPolicy, loadDeltaPolicy, prMergeFacts, pureSyncVerdict, requiredReviewProblem, verifyMergeBoundary } from "./merge-boundary.mjs";
 
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 // 래퍼별로 값을 받는 옵션만 나눈다(sudo -n 은 값이 없다. 전역 집합으로 두면 gh 가 건너뛰어진다).
@@ -457,17 +457,11 @@ export function askEnvelopeOk(hookInput, targets) {
 }
 
 // 사람에게 보이는 문자열: 제어문자 제거, 큰따옴표는 작은따옴표로, 길이 제한(신뢰하지 않는 입력).
-const askClean = (v, max) => String(v ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/"/g, "'").slice(0, max);
+const askClean = (v, max) => String(v ?? "").replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, " ").replace(/"/g, "'").slice(0, max);
 
-function askTitle(t, cwd, env, deps) {
-  try {
-    const raw = deps.prTitle ? deps.prTitle() : execFileSync("gh", ["api", `repos/${t.repo}/pulls/${t.pr}`, "--jq", ".title"], {
-      cwd, env, encoding: "utf8", timeout: GIT_TIMEOUT_MS * 3, stdio: ["ignore", "pipe", "ignore"],
-    });
-    return askClean(String(raw).trim(), 80) || "(제목 없음)";
-  } catch {
-    return "(제목 조회 실패)";
-  }
+function askTitle(v, deps) {
+  const raw = deps.prTitle ? deps.prTitle() : v.facts?.title;
+  return askClean(String(raw ?? "").trim(), 80) || "(제목 없음)";
 }
 
 // 확인 카드 조건: 같은 HEAD 검수 기록(보호 경로는 advisory 여도 필수), 같은 HEAD 체크 전부 성공·건너뜀·중립, 정책 경고 없음, 같은 저장소 PR.
@@ -489,7 +483,7 @@ function askGate({ t, v, base, branchPolicy, policy, deps, cwd, env }) {
   const names = v.ownerPaths.map((f) => askClean(f, 200));
   const more = names.length > 5 ? ` 외 ${names.length - 5}개` : "";
   const reason = [
-    `[RPL-533] Owner 확인 카드: ${t.repo}#${t.pr} "${askTitle(t, cwd, env, deps)}"`,
+    `[RPL-533] Owner 확인 카드: ${t.repo}#${t.pr} "${askTitle(v, deps)}"`,
     `대상 브랜치: ${base} · HEAD(전체 SHA): ${t.sha}`,
     `보호 확인 경로 ${names.length}개: ${names.slice(0, 5).join(", ")}${more}`,
     "검수: 같은 HEAD 의 검수 기록(Review: MERGE_READY, Writer·Reviewer 분리) 확인됨",
@@ -520,7 +514,7 @@ function denyOutput(reason) {
 export function prBaseRef(repo, pr, cwd, processEnv = process.env) {
   try {
     const out = execFileSync("gh", ["api", `repos/${repo}/pulls/${pr}`, "--jq", ".base.ref"], {
-      cwd, env: processEnv, encoding: "utf8", timeout: GIT_TIMEOUT_MS * 3, stdio: ["ignore", "pipe", "ignore"],
+      cwd, env: processEnv, encoding: "utf8", timeout: budgetTimeout(GIT_TIMEOUT_MS * 3), stdio: ["ignore", "pipe", "ignore"],
     });
     return out.trim() || null;
   } catch {
@@ -532,7 +526,7 @@ export function prBaseRef(repo, pr, cwd, processEnv = process.env) {
 export function prBaseSha(repo, pr, cwd, processEnv = process.env) {
   try {
     const out = execFileSync("gh", ["api", `repos/${repo}/pulls/${pr}`, "--jq", ".base.sha"], {
-      cwd, env: processEnv, encoding: "utf8", timeout: GIT_TIMEOUT_MS * 3, stdio: ["ignore", "pipe", "ignore"],
+      cwd, env: processEnv, encoding: "utf8", timeout: budgetTimeout(GIT_TIMEOUT_MS * 3), stdio: ["ignore", "pipe", "ignore"],
     });
     return out.trim() || null;
   } catch {
@@ -562,20 +556,21 @@ export function evaluateMergeBoundaryGuard(hookInput, env = process.env, deps = 
       if (t.problem) return denyOutput(t.problem);
       if (!isSha(t.sha)) return denyOutput("sha 인자가 없거나 40자리 소문자 hex가 아니어서 병합할 HEAD를 고정할 수 없습니다(SHA 고정 병합 규칙 위반)");
       // RPL-495 후속: base 를 한 번 정한다. 통합 브랜치가 아니면(main·그 밖·조회 실패) 영수증과 무관하게 거부한다.
-      const resolveBase = deps.resolveBase ?? (() => prBaseRef(t.repo, t.pr, cwd, env));
-      const base = resolveBase() ?? null;
+      // RPL-533 #644 1b: PR 상세 읽기는 facts 한 번으로 모은다(base 이름·base SHA 를 따로 조회하지 않는다).
+      const factsEarly = deps.prFacts ? deps.prFacts(t) : prMergeFacts(t.repo, t.pr, cwd, env);
+      const base = deps.resolveBase ? (deps.resolveBase() ?? null) : (factsEarly?.baseRef ?? null);
       if (!isIntegrationBase(t.repo, base, branchPolicy)) return denyOutput(`${t.repo}#${t.pr}: ${OWNER_CONFIRM_BASE_MESSAGE}(base: ${base ?? "알 수 없음"})`);
       // 통합 브랜치 병합은 정책의 병합 방식(기본 rebase)만 일반 계약이다. merge(merge commit)는 순수 동기화로 판정된 PR 에서만 허용한다(RPL-526).
       // 생략·그 밖의 방식은 거부한다.
       const isSyncMerge = t.mergeMethod === SYNC_MERGE_METHOD && t.mergeMethod !== branchPolicy.mergeMethod;
       if (t.mergeMethod !== branchPolicy.mergeMethod && !isSyncMerge) return denyOutput(`${t.repo}#${t.pr}: 통합 브랜치 병합은 merge_method=${branchPolicy.mergeMethod}만 허용합니다(생략·다른 방식 거부)`);
       // RPL-366 MAJOR-02: 변경 파일 판정 기준은 API 의 실제 base SHA다(deps.resolveBaseSha 는 테스트용 주입점).
-      const baseSha = deps.resolveBaseSha ? deps.resolveBaseSha() : prBaseSha(t.repo, t.pr, cwd, env);
+      const baseSha = deps.resolveBaseSha ? deps.resolveBaseSha() : (factsEarly?.baseSha ?? null);
       // RPL-526: PR 사실(head·base·main 끝·충돌·변경 파일)은 병합 직전 이 호출에서 다시 읽는다(HEAD/Base 변경 뒤 병합 방지).
       // RPL-526 B: Owner 승인 병합이 켜진 저장소도 같은 PR 사실(HEAD·Base·파일 목록)을 병합 직전에 고정해 판정한다.
       // RPL-526 M-02: 보호 판정은 Owner 기능 설정과 무관하게 모든 병합 대상에서 GitHub 사실로 한다(꺼져 있어도 보호 경로면 거부해야 하므로).
       const needFacts = true;
-      const facts = needFacts ? (deps.prFacts ? deps.prFacts(t) : prMergeFacts(t.repo, t.pr, cwd, env)) : null;
+      const facts = needFacts ? factsEarly : null;
       // 거부 문구는 기존 계약 문구(merge_method=<정책 방식>만 허용)를 앞에 유지하고, 동기화 판정 사유를 뒤에 붙인다.
       const syncDeny = (reason) => denyOutput(`${t.repo}#${t.pr}: 통합 브랜치 병합은 merge_method=${branchPolicy.mergeMethod}만 허용합니다. 순수 동기화로 확인되지 않아 거부(${reason})`);
       // RPL-526 R2(M-04): 한 번 고정한 PR 사실의 Base 이름·Base SHA·HEAD 가 요청·검수 대상과 같아야 한다.

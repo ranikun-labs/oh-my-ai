@@ -417,6 +417,7 @@ export function buildPrMergeFacts({ detailBefore, detailAfter, mainTipSha, compa
     mainTipSha: mainTipSha || null,
     compareStatus: compareStatus || null,
     prAuthor: a.user?.login ?? null,
+    title: a.title ?? null,
     files,
   };
 }
@@ -424,7 +425,7 @@ export function buildPrMergeFacts({ detailBefore, detailAfter, mainTipSha, compa
 // GitHub 읽기 API 만 호출한다(PR 상세 → main 끝 → 비교 → 파일 목록 → PR 상세 재확인). 하나라도 실패하면 null.
 export function prMergeFacts(repo, pr, cwd, processEnv = process.env) {
   const gh = (args) => execFileSync("gh", ["api", ...args], {
-    cwd, env: processEnv, encoding: "utf8", timeout: GIT_TIMEOUT_MS * 3, stdio: ["ignore", "pipe", "ignore"],
+    cwd, env: processEnv, encoding: "utf8", timeout: budgetTimeout(GIT_TIMEOUT_MS * 3), stdio: ["ignore", "pipe", "ignore"],
   });
   try {
     const before = JSON.parse(gh([`repos/${repo}/pulls/${pr}`]));
@@ -477,16 +478,10 @@ export const OWNER_CONFIRM_BASE_MESSAGE = "main 승격·비통합 브랜치 병�
 export const OWNER_CONFIRM_CODE = "owner_confirm_required";
 
 // RPL-533 B: 키워드에만 걸리는 파일 중 정책의 review_required_paths 에 명시된 파일은 Owner 카드 없이 검수 기록(같은 HEAD MERGE_READY)만 요구한다.
-// 정책 값으로 내릴 수 없는 파일은 코드에 고정한다(정책 파일을 바꿔도 이 목록이 이긴다).
-export const WORKFLOW_DOWNGRADE_CANDIDATES = Object.freeze([
-  ".github/workflows/f4-native-runtime-node22.yml",
-  ".github/workflows/rpl-116-agent-manifest-guard.yml",
-  ".github/workflows/rpl118-capability-mvp.yml",
-  ".github/workflows/rpl120-capability.yml",
-  ".github/workflows/rpl95-user-local-state.yml",
-]);
-// 표시 전용 OAuth 파일(권한 판정·토큰 처리 없음을 코드로 확인). server/oauth 의 나머지는 내릴 수 없다.
+// 하향 가능 범위는 코드 상수(아래 목록)와 정책의 교집합이다. 정책에 ** 를 넣어도 이 목록 밖 파일은 내려가지 않는다.
+// 검사 workflow(.github/**)는 하향 대상이 아니다(RPL-533 #644 2번: 패치의 위험 표현만으로는 보호 수준 하향을 막을 수 없다).
 export const OAUTH_DISPLAY_ONLY = Object.freeze(["server/oauth/disconnect-page.mjs", "server/oauth/user-guide.mjs"]);
+export const DOWNGRADE_CODE_ALLOW = Object.freeze(["server/test/**", ...OAUTH_DISPLAY_ONLY]);
 const DOWNGRADE_NEVER_GLOBS = Object.freeze([
   "scripts/lib/merge-boundary*.mjs", "scripts/merge-boundary*.mjs", "config/**", "scripts/ci/**", "hooks/**",
   ".claude/**", "claude/**", "codex/**", ".github/**", "scripts/fixtures/**",
@@ -497,8 +492,6 @@ const DOWNGRADE_NEVER_GLOBS = Object.freeze([
   "server/oauth/**", "server/deploy/**", "**/auto-review-advisory*", "**/remote-harness-lambda-deploy*",
   "**/lambda-package-digest*", "**/baseline-all-tests*", "**/validate-*", "**/rules-snapshot-*", "**/pr-key-check*", "**/verify-jira-*",
 ]);
-// 검사 전용 workflow 의 PR patch 추가 줄에 있으면 Owner 확인으로 되돌리는 표현(권한·비밀값·배포·필수 체크 변경 신호).
-const WORKFLOW_DANGER_RE = /secrets|id-token|pull_request_target|workflow_run|environment:|permissions:|:\s*write|write-all/i;
 
 // 보호 목록(자기 보호): 이 파일들은 정책 키와 무관하게 Owner 확인 대상이다. 신뢰 루트 테스트도 포함한다.
 export const GATE_OWNER_TRUST_ROOTS = Object.freeze([
@@ -561,13 +554,22 @@ export function ownerApprovalDecision({ ownerPaths, reviews, headSha, prAuthor, 
   return `Owner 확인 경로(${ownerPaths.slice(0, 3).join(", ")})가 바뀌어 head ${String(headSha).slice(0, 12)}에 대한 Owner APPROVED 가 필요합니다. AI 는 승인을 만들거나 대신하지 않습니다.\n${r.message}`;
 }
 
+// RPL-533 #644 1a: 훅 프로세스 시작 기준 예산(4초). 각 gh 호출의 timeout 은 남은 시간으로 자른다.
+// 남은 시간이 거의 없으면 throw 한다. 호출자는 모두 거부(fail-closed)로 처리하므로 훅은 예산 안에 deny 를 낸다.
+export const HOOK_BUDGET_MS = 3800;
+export function budgetTimeout(ms) {
+  const left = Math.floor(HOOK_BUDGET_MS - process.uptime() * 1000);
+  if (left < 200) throw new Error("훅 시간 예산이 다 되어 GitHub 읽기를 중단합니다");
+  return Math.min(ms, left);
+}
+
 // 페이지마다 목록을 읽는다(읽기 전용 GitHub API). 실패하면 throw 하고 호출자가 거부한다.
 function listPaged(endpoint, cwd, env) {
   const rows = [];
   for (let page = 1; page <= 100; page++) {
     const sep = endpoint.includes("?") ? "&" : "?";
     const text = execFileSync("gh", ["api", `${endpoint}${sep}per_page=100&page=${page}`], {
-      cwd, env, encoding: "utf8", timeout: GIT_TIMEOUT_MS * 3, stdio: ["ignore", "pipe", "ignore"],
+      cwd, env, encoding: "utf8", timeout: budgetTimeout(GIT_TIMEOUT_MS * 3), stdio: ["ignore", "pipe", "ignore"],
     });
     const batch = JSON.parse(text);
     if (!Array.isArray(batch)) throw new Error("응답 형식 오류");
@@ -602,6 +604,7 @@ export function listPrComments(repo, pr, cwd, env = process.env) {
   return listPaged(`repos/${repo}/issues/${pr}/comments`, cwd, env);
 }
 
+const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 export function requiredReviewProblem({ repo, pr, sha, branchPolicy, cwd = process.cwd(), env = process.env, listComments, force = false }) {
   if (!force && reviewModeFor(branchPolicy, repo) !== "required") return null;
   let comments;
@@ -611,11 +614,18 @@ export function requiredReviewProblem({ repo, pr, sha, branchPolicy, cwd = proce
     return `검수 기록(PR 코멘트)을 GitHub 에서 읽지 못해 거부합니다(fail-closed, 다시 실행): ${e.message}`;
   }
   if (!Array.isArray(comments)) return "검수 기록(PR 코멘트) 응답 형식이 맞지 않아 거부합니다(fail-closed)";
+  // 신뢰 작성자: GitHub 응답의 author_association 이 OWNER·MEMBER·COLLABORATOR 인 코멘트만 검수 기록으로 센다.
+  // 외부인(NONE·CONTRIBUTOR 등)과 값 없음은 무시한다. 같은 계정이 검수 없이 쓴 기록은 막지 못한다(하네스 실행 정책 확인이지 위조 방지가 아니다).
   let latest = null;
+  let shortStale = false;
   for (const c of comments) {
+    if (!TRUSTED_ASSOCIATIONS.has(c?.author_association)) continue;
     const rec = parseReviewRecord(c?.body);
     if (rec.HEAD === sha) latest = rec;
+    // 짧은 SHA(7자 이상 접두)로 쓴 신뢰 기록이 MERGE_READY 가 아니면 최신 판정을 가리는 것으로 보고 거부한다.
+    else if (typeof rec.HEAD === "string" && rec.HEAD.length >= 7 && rec.HEAD.length < 40 && sha.startsWith(rec.HEAD) && rec.Review !== "MERGE_READY") shortStale = true;
   }
+  if (shortStale) return `${REVIEW_REQUIRED_MESSAGE}. 짧은 SHA 로 쓴 신뢰 검수 기록이 MERGE_READY 가 아니어서 거부합니다(전체 SHA 기록만 인정)`;
   const head = `PR #${pr} HEAD ${sha.slice(0, 12)}`;
   if (!latest) return `${REVIEW_REQUIRED_MESSAGE}. ${head}에 같은 HEAD의 검수 기록이 없습니다`;
   if (latest.Review !== "MERGE_READY") return `${REVIEW_REQUIRED_MESSAGE}. ${head}의 최신 검수 기록이 MERGE_READY 가 아닙니다(${latest.Review ?? "없음"})`;
@@ -631,7 +641,7 @@ export function listPrFiles(repo, pr, cwd, env = process.env) {
 // RPL-533 A: 같은 HEAD 의 체크 런(읽기 전용 GitHub API). 100개까지 읽는다(잘리면 checksProblem 이 거부한다).
 export function listCheckRuns(repo, sha, cwd, env = process.env) {
   const text = execFileSync("gh", ["api", `repos/${repo}/commits/${sha}/check-runs?per_page=100`], {
-    cwd, env, encoding: "utf8", timeout: GIT_TIMEOUT_MS * 3, stdio: ["ignore", "pipe", "ignore"],
+    cwd, env, encoding: "utf8", timeout: budgetTimeout(GIT_TIMEOUT_MS * 3), stdio: ["ignore", "pipe", "ignore"],
   });
   return JSON.parse(text);
 }
@@ -645,33 +655,40 @@ export function checksProblem(raw) {
   if (bad.length > 0) return `체크가 모두 성공·건너뜀·중립으로 끝나지 않았습니다(${bad.slice(0, 3).map((c) => String(c?.name ?? "?")).join(", ")})`;
   return null;
 }
-// 검사 workflow 의 patch 가 안전한지: 수정(modified)이고 patch 를 읽었으며 추가 줄에 위험 표현이 없어야 한다.
-function workflowPatchClean(file, getRecs) {
-  const recs = getRecs();
-  if (!Array.isArray(recs)) return false;
-  const rec = recs.find((r) => r && r.filename === file);
-  if (!rec || rec.status !== "modified" || rec.previous_filename || typeof rec.patch !== "string") return false;
-  const added = rec.patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++"));
-  return !added.some((l) => WORKFLOW_DANGER_RE.test(l));
-}
 // 보호 파일이라 정책으로 내릴 수 없는가(코드 고정 목록).
 function downgradeNever(file) {
-  if (WORKFLOW_DOWNGRADE_CANDIDATES.includes(file)) return false;
   if (OAUTH_DISPLAY_ONLY.includes(file)) return false;
   if (PROTECTED_PATHS.includes(file)) return true;
-  if (file.startsWith(".github/workflows/")) return true;
+  if (file.startsWith(".github/")) return true;
   if (file.startsWith("server/oauth/") || file.startsWith("server/deploy/")) return true;
   return DOWNGRADE_NEVER_GLOBS.some((g) => globMatches(g, file));
 }
-// 정책 목록(review_required_paths)에 명시되고 코드 고정 목록에 걸리지 않으면 항목을, 아니면 null 을 돌려준다.
+// 구조 경계인가(Owner 확인 경로·신뢰 루트·보호 규칙 파일). 정책 파일 구조가 깨졌으면 구조 경계로 본다(fail-closed).
+function ownerStructural(file, delta) {
+  if (PROTECTED_PATHS.includes(file)) return true;
+  if (GATE_OWNER_TRUST_ROOTS.some((g) => globToRe(g).test(file))) return true;
+  if (GATE_OWNER_TRUST_TESTS.some((g) => globToRe(g).test(file))) return true;
+  if (!Array.isArray(delta.owner_confirm_paths) || !delta.owner_confirm_paths.every(isNonEmptyString)) return true;
+  return delta.owner_confirm_paths.some((g) => globToRe(g).test(file));
+}
+// 검수 필수 단계로 내릴 수 있는 파일이면 정책 항목을, 아니면 null 을 돌려준다.
+// 조건(모두): 코드 하향 목록 안, 고정 거부 목록 밖, 구조 경계(owner_confirm_paths·신뢰 루트) 밖, 키워드에만 걸림,
+// 정책 목록에 명시, PR 에서 추가(added)·수정(modified)된 파일(삭제·이름 변경은 Owner 확인).
 export function reviewDowngradeEntry(file, delta, getRecs) {
   const list = delta?.review_required_paths;
   if (!Array.isArray(list)) return null;
   if (typeof file !== "string" || file === "" || file.startsWith("/") || file.split("/").includes("..")) return null;
+  if (!DOWNGRADE_CODE_ALLOW.some((g) => globMatches(g, file))) return null;
   if (downgradeNever(file)) return null;
+  if (ownerStructural(file, delta)) return null;
+  const lower = file.toLowerCase();
+  if (!(Array.isArray(delta.boundary_path_keywords) && delta.boundary_path_keywords.some((k) => lower.includes(k)))) return null;
   const entry = list.find((e) => e && typeof e === "object" && isNonEmptyString(e.path) && isNonEmptyString(e.class) && isNonEmptyString(e.basis) && globMatches(e.path, file));
   if (!entry) return null;
-  if (WORKFLOW_DOWNGRADE_CANDIDATES.includes(file)) return workflowPatchClean(file, getRecs) ? entry : null;
+  const recs = getRecs();
+  if (!Array.isArray(recs)) return null;
+  const rec = recs.find((r) => r && r.filename === file);
+  if (!rec || (rec.status !== "added" && rec.status !== "modified") || rec.previous_filename) return null;
   return entry;
 }
 
