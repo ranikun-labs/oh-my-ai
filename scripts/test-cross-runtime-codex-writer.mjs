@@ -1207,6 +1207,22 @@ try {
     assert.equal(c.f.calls.some(call => call.args.includes("exec")), false, "codex exec was not spawned");
     assert.deepEqual(lockFiles(c.f), []);
   });
+  await test("K14 writerCommit: a repository whose index listing is larger than 1 MiB still commits", async () => {
+    // Index entries only, marked skip-worktree, so no file has to exist on disk. Long names keep the count low.
+    const { f } = filterFixture({ config: {} });
+    const blob = git(f.repo.wt, "rev-parse", "HEAD:src/a.txt");
+    const names = Array.from({ length: 5000 }, (_, i) => `docs/${String(i).padStart(240, "0")}`);
+    const feed = (args, input) => execFileSync("git", ["-C", f.repo.wt, "update-index", "-z", ...args],
+      { input, stdio: ["pipe", "ignore", "pipe"] });
+    feed(["--index-info"], names.map(name => `100644 ${blob}\t${name}\0`).join(""));
+    feed(["--skip-worktree", "--stdin"], names.map(name => `${name}\0`).join(""));
+    git(f.repo.wt, "commit", "-q", "-m", "many entries");
+    const revision = headOf(f);
+    reApprove(f, { revision });
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(git(f.repo.wt, "diff", "--name-only", revision, "HEAD"), "src/new.txt");
+  });
   await test("K10 writerCommit: no git call of the Writer path runs fsmonitor, on success and on refusal", async () => {
     for (const fail of [false, true]) {
       const { f, marker, script } = filterFixture({ config: { "core.fsmonitor": "SCRIPT" } });
