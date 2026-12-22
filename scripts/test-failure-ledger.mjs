@@ -556,6 +556,53 @@ check("[RPL-534 요구 3] 출시 차단 보고는 반복 문구 없이 차단 �
   assert.match(plain, /반복 횟수: 1회/);
 });
 
+// RPL-534: 검수 지적 번호는 라운드마다 바뀌므로 원인 키로 쓰면 반복이 세어지지 않는다. 새 검수 기록에서만 거부한다.
+function recordSource(scope, source, key) {
+  return recordFailure(repository, { scope, source, invariantKey: key, strategy: "키 규칙" }, gateOptions);
+}
+
+check("[RPL-534 지적 번호 키] 검수 기록의 지적 번호 키는 저장하지 않고 안내와 함께 거부한다", () => {
+  const before = readRawLedger();
+  for (const key of ["finding:f-1", "finding:scope-gate", "f-01", "f_12", "f-123", "finding-3", "finding12",
+    "review:f-07", "oauth:f-07:callback", "f-07-callback", "review:major:m-01", "b-2", "n-3", "p-1"]) {
+    assert.throws(() => recordSource("RPL-534-FID1", "review", key),
+      error => error.code === "invariant_key_unstable" && /review:major:scope-gate/.test(error.message), key);
+  }
+  assert.equal(readRawLedger(), before, "거부한 기록은 장부를 바꾸지 않는다");
+});
+
+check("[RPL-534 지적 번호 키] 안정적인 검수 키와 검수가 아닌 source의 키는 그대로 기록한다", () => {
+  for (const key of ["review:major:scope-gate", "oauth:consent-binding", "f4:auto-continue", "utf-8", "pdf-1",
+    "n-1-query", "crypto:p-256", "findings-count", "auto-review:request:400", "rpl-534"]) {
+    assert.equal(recordSource("RPL-534-FID2", "review", key).recorded, true, key);
+  }
+  for (const source of ["writer", "ci"]) {
+    for (const key of ["finding:f-1", "f-1", "m-01"]) {
+      assert.equal(recordSource(`RPL-534-FID2-${source}`, source, key).recorded, true, `${source} ${key}`);
+    }
+  }
+  assert.equal(recordFailure(repository, { scope: "RPL-534-FID2", source: "review", strategy: "키 없음" }, gateOptions).status,
+    "UNKNOWN", "키 누락은 기존대로 UNKNOWN이다");
+});
+
+check("[RPL-534 지적 번호 키] 이미 저장된 지적 번호 기록은 손상으로 보지 않고 판정과 전략 변경이 그대로 된다", () => {
+  const scope = "rpl-534-fid3";
+  const original = readRawLedger() ?? JSON.stringify({ version: 1, events: [] });
+  const { events } = JSON.parse(original);
+  const old = [1, 2].map(number => ({ seq: events.length + number, ts: new Date().toISOString(), scope, kind: "failure",
+    invariant_key: "finding:f-1", source: "review", class: null, strategy: `옛 전략 ${number}`, head_sha: null }));
+  try {
+    publishUserLocalStateAtomically(ledgerLocation(), JSON.stringify({ version: 1, events: [...events, ...old] }));
+    assert.equal(evaluateFailure(repository, { scope, invariantKey: "finding:f-1" }, gateOptions).status, "STOP");
+    assert.equal(evaluateScopeFailures(repository, { scope }, gateOptions).status, "STOP");
+    assert.equal(recordApproachChange(repository, { scope, invariantKey: "finding:f-1", by: "owner", reason: "새 전략",
+      newStrategy: "새 접근", ref: "RPL-534" }, gateOptions).status, "RECORDED");
+    assert.equal(recordSource(scope, "review", "review:major:scope-gate").recorded, true, "옛 기록 뒤에도 새 기록이 된다");
+  } finally {
+    publishUserLocalStateAtomically(ledgerLocation(), original);
+  }
+});
+
 try {
   fs.mkdirSync(repository, { recursive: true });
   const init = spawnSync("git", ["init", "-q", repository], { encoding: "utf8" });

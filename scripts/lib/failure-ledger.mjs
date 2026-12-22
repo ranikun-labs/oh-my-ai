@@ -29,6 +29,9 @@ const JIRA_SCOPE_PATTERN = /^[A-Z][A-Z0-9]+-[0-9]+$/;
 const JIRA_SHAPED_ANY_CASE_PATTERN = /^[a-z][a-z0-9]+-[0-9]+$/i;
 const TASK_SCOPE_PATTERN = /^[a-z0-9][a-z0-9._:/-]{0,127}$/;
 const INVARIANT_KEY_PATTERN = /^[a-z0-9:_-]{1,128}$/;
+// 검수 지적 번호(라운드마다 새로 붙는 이름). ':'로 나눈 조각 단위로 본다. F-번호는 뒤에 설명이 붙어도 번호로 본다.
+// 이 저장소 검수가 쓰는 M·B·N·P 번호는 조각 전체가 번호일 때만 본다(n-1-query, p-256 같은 정상 키를 막지 않는다).
+const FINDING_ID_KEY_PATTERN = /^finding:|(?:^|:)(?:finding[-_]?\d+|f[-_]\d+)(?:$|[:_-])|(?:^|:)[bmnp][-_]\d{1,2}(?:$|:)/;
 const CLASS_PATTERN = /^[a-z][a-z_]{0,31}$/;
 const SHA_PATTERN = /^[0-9a-f]{7,64}$/;
 const SOURCES = new Set(["writer", "review", "ci"]);
@@ -103,6 +106,17 @@ function readInvariantKey(value) {
     throw fail("invariant_key_invalid", "invariant_key must use lowercase letters, digits, ':', '-', '_' (max 128)");
   }
   return value;
+}
+
+// RPL-534: 지적 번호를 원인 키로 쓰면 같은 원인이 매번 새 원인으로 세어져 반복 정지가 작동하지 않는다.
+// 새 검수 기록에만 적용한다. 저장된 옛 기록의 읽기 검증(validateStoredEvents)은 이 함수를 부르지 않는다.
+function rejectFindingIdKey(source, key) {
+  if (source !== "review" || !FINDING_ID_KEY_PATTERN.test(key)) return;
+  throw fail(
+    "invariant_key_unstable",
+    `검수 지적 번호(${key})는 라운드마다 바뀌어 원인 키로 쓸 수 없습니다. 이 실패는 아직 기록되지 않았습니다. `
+      + "깨진 불변조건을 가리키는 안정적인 키로 다시 기록하세요(예: review:major:scope-gate). 지적 번호는 strategy에 적습니다.",
+  );
 }
 
 function requireInvariantKey(value) {
@@ -351,6 +365,7 @@ export function recordFailure(cwd, input = {}, options = {}) {
   const key = readInvariantKey(input.invariantKey);
   if (key === null) return unknownResult(scope, key);
   const source = readSource(input.source);
+  rejectFindingIdKey(source, key);
   const strategy = requiredOneLine("strategy", input.strategy, 300);
   const headSha = readHeadSha(input.headSha);
   const cls = readClass(input.class);

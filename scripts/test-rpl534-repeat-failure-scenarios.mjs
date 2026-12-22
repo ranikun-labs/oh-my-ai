@@ -91,11 +91,21 @@ scenario("(a) Finding ID가 달라도 invariant_key가 같으면 2회째부터 4
   }
 });
 
-knownGap("(a) Finding ID를 invariant_key로 적으면 같은 결함 4회가 모두 다른 원인으로 세어진다", {
-  current: ALLOW,
-  desired: STOPPED,
-  observe: () => Math.max(...OAUTH_FINDINGS.map((strategy, index) => (
-    record("oauth-finding-id-key", `finding:f-${index + 1}`, strategy, { head: sha(index + 1) }).status))),
+scenario("(a) Finding ID를 invariant_key로 적으면 새 원인으로 세지 않고 거부하며, 안정적인 키로 다시 적으면 멈춘다", () => {
+  const scope = "oauth-finding-id-key";
+  OAUTH_FINDINGS.forEach((strategy, index) => {
+    const rejected = record(scope, `finding:f-${index + 1}`, strategy, { head: sha(index + 1) });
+    assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
+    assert.match(rejected.stderr, /invariant_key_unstable/);
+  });
+  // 오류 안내대로 같은 실패를 안정적인 키로 다시 적으면 반복이 이어서 세어진다.
+  const key = "oauth:consent-binding";
+  assert.equal(record(scope, key, OAUTH_FINDINGS[0], { head: sha(1) }).status, ALLOW);
+  for (let count = 2; count <= 4; count += 1) {
+    assertStopped(record(scope, key, OAUTH_FINDINGS[count - 1], { head: sha(count) }),
+      { status: "STOP", key, count, strategies: OAUTH_FINDINGS.slice(0, count) });
+  }
+  assert.equal(gate(scope), "STOP");
 });
 
 scenario("(a 반례) 서로 다른 독립 결함은 합쳐서 멈추지 않는다", () => {
