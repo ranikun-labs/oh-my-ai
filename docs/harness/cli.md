@@ -129,7 +129,7 @@ ohmyai status
 - CHECK(기본): fetch 후 `ahead / behind / dirty` 를 보고한다. 아무것도 바꾸지 않는다.
 - `--apply`: 아래 조건을 모두 만족할 때만 `git merge --ff-only` 를 수행한다.
   - 작업 트리가 clean
-  - **기준 ref(코드 기본값 `origin/master`, 전환 전 기준)의 브랜치이거나, `--ref origin/<현재 브랜치>` 로 그 브랜치를 명시한 경우**. GitHub 기본 브랜치는 dev다.
+  - **코드의 `DEFAULT_BRANCH`(현재 `master`)에 해당하는 기준 ref(`origin/master`)의 브랜치이거나, `--ref origin/<현재 브랜치>` 로 그 브랜치를 명시한 경우**. GitHub 기본 브랜치는 dev다.
     다른 브랜치에서 `--ref` 없이 실행하면 거부한다(실수로 feature 브랜치를 옮기지 않도록).
   - **같은 레포의 다른 worktree 중 미커밋 변경이 있는 것이 없음.** 있으면 목록을 보여 주고 거부한다
     (다른 Writer가 작업 중일 수 있다). 현재 worktree는 제외한다.
