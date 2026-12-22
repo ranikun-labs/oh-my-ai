@@ -11,7 +11,7 @@
 //     행이 있고 재사용할 수 없으면 재동의로 보고 새 consentVersion·consentRef·consentedAt을 적용한다(b). 클라이언트 에폭은 올리지 않는다.
 // 세대 값은 OAuth 서버 기록에서만 읽는다. 핸드오프와 호출자가 준 값은 권위가 아니다.
 // 실패는 모두 같은 거부(Step2RejectedError)다. 어떤 행도 바뀌지 않는다(한 TransactWrite). 저장소 장애는 StorageUnavailableError(503)다.
-import { continuationTxId, consentKey, authTxKey, clientEpochKey, newConsentVersion, consentTtl, CONSENT_FRESHNESS_SECONDS, CONSENT_REUSE_WINDOW_SECONDS, changedAfterStart, startedAtMsOf, CHANGED_AT_ATTR } from "./consent-store.mjs";
+import { continuationTxId, consentKey, authTxKey, clientEpochKey, newConsentVersion, consentTtl, CONSENT_FRESHNESS_SECONDS, CONSENT_REUSE_WINDOW_SECONDS, changedAfterStart, startedAtMsOf, CHANGED_AT_ATTR, clearConsentAbsence } from "./consent-store.mjs";
 import { pkFor, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
 export class Step2RejectedError extends Error {
@@ -160,7 +160,7 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
         if (isNum(consent.consentedAt) && !(consent.consentedAt < consentedAt)) throw new Step2RejectedError();
         const consentVersion = newConsentVersion();
         bound = { consentRef, consentedAt, consentVersion };
-        ops.push({ Update: {
+        ops.push({ Update: clearConsentAbsence({
           TableName: consentTable,
           Key: { pk: consentKey(accountId, clientId) },
           UpdateExpression: "SET #cr = :cr, #ca = :ca, #vt = :nv, #res = :res, #scp = :scp, #ttl = :ttl, #bt = :true, #chg = :now, #cby = :tx",
@@ -168,7 +168,7 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
           ConditionExpression: "#vt = :ov AND (attribute_not_exists(#ca) OR #ca < :ca) AND (attribute_not_exists(#dc) OR #dc < :ca)",
           ExpressionAttributeNames: { "#cr": "consentRef", "#ca": "consentedAt", "#vt": "consentVersion", "#res": "resource", "#scp": "scope", "#ttl": "ttl", "#bt": "backlinkTracked", "#dc": "disconnectedAt", "#chg": CHANGED_AT_ATTR, "#cby": "changedBy" },
           ExpressionAttributeValues: { ":cr": consentRef, ":ca": consentedAt, ":nv": consentVersion, ":ov": consent.consentVersion, ":res": resource, ":scp": scope, ":ttl": consentTtl(consentedAt), ":true": true, ":now": changedAt, ":tx": transactionId },
-        } });
+        }) });
       }
       // 세대 기준 (a): 클라이언트 에폭이 시작 시점과 같은지만 본다. 사용자 범위 재동의는 에폭을 올리지 않으므로 항상 ConditionCheck로 넣는다.
       ops.push({ ConditionCheck: {

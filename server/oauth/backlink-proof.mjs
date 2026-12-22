@@ -12,13 +12,14 @@
 //
 // 증명 도구(createBacklinkProof): 활성화 전 점검이다. 토큰 테이블의 Grant 항목을 ConsistentRead Scan으로 끝까지 읽고,
 //   각 grantId가 자기 (accountId, clientId) 동의 기록의 grantIds에 있는지 ConsistentRead로 확인한다.
+//   그 (accountId, clientId)의 발급 이력이 있고 ttl이 Grant ttl보다 이르지 않은지도 본다(RPL-619). 어긋나면 누락이다.
 //   결과는 PASS(누락 0건)·FAIL(누락 1건 이상 또는 읽기 실패)이다. 누락 grantId는 해시로만 출력한다(원문 ID 미출력).
 //
 // [활성화 게이트] 이 점검 결과가 PASS로 기록돼 있어야만 OAUTH_DISCONNECT_ENABLED=true로 켠다.
 //   코드는 기록 여부를 읽지 않는다. 기록 확인은 Owner 활성화 게이트의 절차다(P1–P4와 함께 차단 조건).
 //   기본값은 꺼짐이다.
-import { consentKey, grantIdsOf } from "./consent-store.mjs";
-import { pkFor, sha256Hex } from "./dynamo-adapter.mjs";
+import { CONSENT_ABSENT_FIELD, consentKey, grantIdsOf } from "./consent-store.mjs";
+import { grantHistoryKey, pkFor, sha256Hex } from "./dynamo-adapter.mjs";
 
 /**
  * 연결 해제용 열거기. createFamilyRevoke의 enumerate 자리에 넣는다.
@@ -35,9 +36,15 @@ export function createBacklinkEnumerator({ client, commands, grantTable, consent
     }
     // 기록 부재·grantIds 형식 오류는 "빈 목록"이 아니라 확정 불가다(fail-closed). 증명된 빈 목록(기록 있음, grantIds 유효)만 complete다.
     if (!consent) return { complete: false, reason: "consent_record_absent" };
-    // 증명된 빈 목록은 "살아 있는 동의 기록(consentedAt 있음)이 백링크 추적 표식(true)을 달고 grantIds가 아예 없을 때"뿐이다(O472-M02).
-    // 묘비(consentedAt 없음)는 표식이 있어도 증명이 아니다. 묘비에서 빈 목록으로 읽으면 기록이 사라진 뒤 남은 Grant를 놓친다.
-    const provenEmpty = consent.grantIds === undefined && consent.backlinkTracked === true && typeof consent.consentedAt === "number";
+    // 증명된 빈 목록은 두 가지뿐이다. 둘 다 grantIds가 아예 없어야 한다.
+    //   (1) 살아 있는 동의 기록(consentedAt 있음)이 백링크 추적 표식(true)을 단 경우(O472-M02).
+    //   (2) 해제가 쓰는 순간 동의 기록과 발급 이력이 모두 없음을 확인해 남긴 묘비(RPL-619). 발급 이력은 Grant와 한 트랜잭션으로 쓰이고
+    //       Grant보다 먼저 만료되지 않으므로, 이력이 없었다면 유효한 Grant도 없다. 이력이 빠진 Grant가 없음은 활성화 전 점검이 확인한다.
+    // 확인 기록이 없는 묘비(이 규칙 전의 묘비 포함)와 형식이 어긋난 묘비는 계속 확정 불가다.
+    const trackedConsent = consent.backlinkTracked === true && typeof consent.consentedAt === "number";
+    const absenceConfirmed = consent[CONSENT_ABSENT_FIELD] === true && consent.consentedAt === undefined
+      && consent.backlinkTracked === false && Number.isFinite(consent.disconnectedAt);
+    const provenEmpty = consent.grantIds === undefined && (trackedConsent || absenceConfirmed);
     const ids = provenEmpty ? [] : grantIdsOf(consent);
     if (ids === null) return { complete: false, reason: "grant_ids_malformed" };
     const grants = [];
@@ -63,6 +70,10 @@ export function createBacklinkEnumerator({ client, commands, grantTable, consent
 }
 
 const GRANT_PREFIX = pkFor("Grant", "");
+
+/** 발급 이력이 이 Grant보다 먼저 사라지지 않는가. 어느 한쪽이라도 ttl을 읽을 수 없으면 아니다. */
+const historyCovers = (history, grant) => history !== null
+  && Number.isFinite(history.ttl) && Number.isFinite(grant.ttl) && history.ttl >= grant.ttl;
 
 /**
  * 저장된 Grant 항목에서 식별자와 동의 키를 읽는다. 읽을 수 없으면 null이다.
@@ -91,6 +102,7 @@ export function createBacklinkProof({ client, commands, grantTable, consentTable
   return async function runBacklinkProof() {
     const missing = [];
     const consentCache = new Map();
+    const historyCache = new Map();
     let scanned = 0;
     let startKey;
     const finish = (extra = {}) => ({
@@ -122,10 +134,13 @@ export function createBacklinkProof({ client, commands, grantTable, consentTable
           continue;
         }
         const { grantId, consentPk: key } = read;
+        const historyPk = grantHistoryKey(item.accountId, item.clientId);
         if (!consentCache.has(key)) {
           try {
             const rec = (await client.send(new commands.GetCommand({ TableName: consentTable, Key: { pk: key }, ConsistentRead: true })))?.Item;
             consentCache.set(key, rec ?? null);
+            const history = (await client.send(new commands.GetCommand({ TableName: grantTable, Key: { pk: historyPk }, ConsistentRead: true })))?.Item;
+            historyCache.set(key, history ?? null);
           } catch {
             return finish({ reason: "read_failed" });
           }
@@ -133,7 +148,7 @@ export function createBacklinkProof({ client, commands, grantTable, consentTable
         const rec = consentCache.get(key);
         // 기록 부재·형식 오류(null)는 누락으로 센다. 증명은 확정된 목록에서만 통과한다.
         const ids = rec ? grantIdsOf(rec) : null;
-        if (ids === null || !ids.includes(grantId)) missing.push(sha256Hex(grantId));
+        if (ids === null || !ids.includes(grantId) || !historyCovers(historyCache.get(key), item)) missing.push(sha256Hex(grantId));
       }
       startKey = out?.LastEvaluatedKey;
     } while (startKey);

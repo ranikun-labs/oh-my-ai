@@ -20,7 +20,8 @@ const CONSENT_TABLE = "test-consent-table";
 const ACC = "test-only-account";
 const CLI = "test-only-client";
 
-const grant = (grantId, accountId = ACC, clientId = CLI, consentedAt = 100) => ({ pk: pkFor("Grant", grantId), model: "Grant", accountId, clientId, consentedAt }); // 실제 발급처럼 최상위 grantId가 없다(식별자는 pk)
+const GRANT_TTL = 9_000_000_000; // 실제 발급은 Grant에 ttl을 쓴다(RPL-619 점검이 이력과 비교한다)
+const grant = (grantId, accountId = ACC, clientId = CLI, consentedAt = 100) => ({ pk: pkFor("Grant", grantId), model: "Grant", accountId, clientId, consentedAt, ttl: GRANT_TTL }); // 실제 발급처럼 최상위 grantId가 없다(식별자는 pk)
 const consent = (accountId, clientId, ids) => ({ pk: consentKey(accountId, clientId), accountId, clientId, consentedAt: 1, grantIds: new Set(ids) });
 
 /** 가짜 저장소. Scan은 pageSize씩 나눠 주고 LastEvaluatedKey를 돌려준다. */
@@ -38,6 +39,8 @@ function fakeStore({ grants = [], consents = [], failScan = false, failConsentGe
       }
       if (cmd instanceof GetCommand) {
         const pk = cmd.input.Key.pk;
+        // 실제 발급은 Grant와 함께 발급 이력을 쓴다(RPL-619).
+        if (pk.startsWith("GrantHistory#")) return { Item: grants.some((g) => pk === `GrantHistory#${g.accountId}#${g.clientId}`) ? { pk, ttl: GRANT_TTL } : undefined };
         if (pk.startsWith("Consent#")) {
           if (failConsentGet) throw new Error("boom");
           return { Item: structuredClone(consentMap.get(pk)) };

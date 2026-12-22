@@ -105,6 +105,32 @@ export function pkFor(model, id) {
   return HASHED_MODELS.has(model) ? `${model}#${sha256Hex(id)}` : `${model}#${id}`;
 }
 
+/**
+ * 발급 이력 키(RPL-619). Grant와 같은 테이블에 (계정, 클라이언트)마다 하나를 둔다.
+ * 동의 기록이 사라져도 "Grant를 발급한 적이 있다"는 사실이 남는다. 해제는 이 항목이 없을 때만 연결 이력이 없다고 본다.
+ */
+export function grantHistoryKey(accountId, clientId) {
+  for (const v of [accountId, clientId]) {
+    if (typeof v !== "string" || v === "" || v.includes("#")) throw new Error("발급 이력 키에는 '#'이 없는 accountId와 clientId가 필요하다");
+  }
+  return `GrantHistory#${accountId}#${clientId}`;
+}
+
+// 이력의 ttl은 가장 늦은 Grant ttl 이상이고 줄지 않는다. DynamoDB에는 max가 없어 두 쓰기 중 하나를 쓴다.
+//   늘리기: 이력이 없거나 ttl이 이 Grant보다 이르거나 같다. 유지: 이력의 ttl이 더 늦다.
+//   Grant의 ttl을 정할 수 없으면 이력도 쓸 수 없으므로 발급하지 않는다(DEC-183).
+function grantHistoryItem(tableName, { accountId, clientId, ttl }, keep) {
+  const Key = { pk: grantHistoryKey(accountId, clientId) };
+  if (!Number.isFinite(ttl)) throw new errors.InvalidGrant({ detail: "만료를 정할 수 없는 grant는 발급하지 않는다" });
+  if (keep) {
+    return { ConditionCheck: { TableName: tableName, Key, ConditionExpression: "#ttl > :ttl",
+      ExpressionAttributeNames: { "#ttl": "ttl" }, ExpressionAttributeValues: { ":ttl": ttl } } };
+  }
+  return { Update: { TableName: tableName, Key, UpdateExpression: "SET #m = :m, #acc = :acc, #cli = :cli, #ttl = :ttl",
+    ConditionExpression: "attribute_not_exists(#pk) OR #ttl <= :ttl",
+    ExpressionAttributeNames: { "#pk": "pk", "#m": "model", "#acc": "accountId", "#cli": "clientId", "#ttl": "ttl" }, ExpressionAttributeValues: { ":m": "GrantHistory", ":acc": accountId, ":cli": clientId, ":ttl": ttl } } };
+}
+
 // oidc-provider의 InvalidGrant를 상속한다. 던지면 HTTP 400 invalid_grant로 응답한다.
 export class ConsumeConflictError extends errors.InvalidGrant {
   constructor() {
@@ -424,11 +450,18 @@ class DynamoAdapter {
       if (this.grantBacklink) {
         // 백링크(AuthTx 예약·동의 버전 확인)와 Grant 쓰기를 한 트랜잭션으로 묶는다(R8 MAJOR).
         // 쓰기 직전에 예약이 만료되거나 해제되면 백링크와 Grant 쓰기가 함께 취소된다. Grant만 남는 중간 상태가 없다.
-        try {
-          await this.grantBacklink({ accountId: payload?.accountId, clientId: payload?.clientId, grantId: id, expected: grantConsentScope.getStore(), extraItems: [{ Put: putSpec }] });
-        } catch (err) {
-          if (err?.code === "GRANT_PUT_REJECTED") throw rejected();
-          throw err;
+        // 발급 이력도 같은 트랜잭션에 넣는다(RPL-619). 이력 조건만 실패하면 아무것도 쓰이지 않았으므로 다른 형태로 다시 보낸다.
+        const history = { accountId: payload?.accountId, clientId: payload?.clientId, ttl: item.ttl };
+        for (let attempt = 1; ; attempt += 1) {
+          try {
+            await this.grantBacklink({ accountId: payload?.accountId, clientId: payload?.clientId, grantId: id, expected: grantConsentScope.getStore(),
+              extraItems: [{ Put: putSpec }], historyItem: grantHistoryItem(this.tableName, history, attempt % 2 === 0) });
+            break;
+          } catch (err) {
+            if (err?.code === "GRANT_PUT_REJECTED") throw rejected();
+            if (err?.code !== "GRANT_HISTORY_CONFLICT") throw err;
+            if (attempt >= 4) throw new StorageUnavailableError(err);
+          }
         }
       } else {
         try {
