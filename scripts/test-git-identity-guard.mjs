@@ -593,6 +593,78 @@ test("prove: unmapped remote exits 1 without touching the network", () => {
   assert.match(run.stderr, /UNMAPPED_REMOTE/);
 });
 
+// ---------- credentials in the remote URL (RPL-608) ----------
+// Synthetic secrets start with "SYNTH_". The author identity is wrong on purpose, so a pass means "not checked".
+
+const SYNTH_AMBIGUOUS = {
+  "raw @": "https://user:SYNTH_a@SYNTH_b@github.com/acme-work/repo",
+  "raw /": "https://user:SYNTH_a/SYNTH_b@github.com/acme-work/repo",
+  "digits then / and ?": "https://user:12/SYNTH_a/SYNTH_b?SYNTH_c@github.com/acme-work/repo",
+  "token then / and #": "https://SYNTH_a/SYNTH_b/SYNTH_c#x@github.com/acme-work/repo",
+  "raw space": "https://user:SYNTH_a SYNTH_b@github.com/acme-work/repo",
+  "scp with password": "user:SYNTH_a@github.com:acme-work/repo",
+  "query with @": "https://github.com/acme-work/repo?t=SYNTH_a@SYNTH_b",
+  "ssh raw @": "ssh://user:SYNTH_a@SYNTH_b@github.com/acme-work/repo",
+};
+const noSynth = (run, label) => assert.doesNotMatch(`${run.stdout}${run.stderr}`, /synth_/i, label);
+
+test("RPL-608: ambiguous credentials are never normalized into host/owner/repo", () => {
+  for (const [label, url] of Object.entries(SYNTH_AMBIGUOUS)) assert.equal(normalizeRemote(url), null, label);
+});
+
+test("RPL-608: doctor, pre-commit and pre-push hide ambiguous credentials and pre-commit/pre-push block", () => {
+  writeConfig(baseConfig());
+  const repo = makeRepo({ origin: "https://github.com/acme-work/repo", userEmail: PERSONAL_EMAIL });
+  const sha = commit(repo, { authorEmail: PERSONAL_EMAIL, committerEmail: PERSONAL_EMAIL });
+  for (const [label, url] of Object.entries(SYNTH_AMBIGUOUS)) {
+    git(repo, ["config", "remote.origin.url", url]);
+    noSynth(runCli(["doctor"], { cwd: repo, env: envFor() }), `doctor ${label}`);
+    const pre = runCli(["pre-commit"], { cwd: repo, env: envFor() });
+    noSynth(pre, `pre-commit ${label}`);
+    assert.equal(pre.status, 1, `pre-commit must not pass unchecked: ${label}`);
+    assert.match(pre.stderr, /BLOCKED AMBIGUOUS_REMOTE/, label);
+    for (const name of ["origin", url]) {
+      const push = runCli(["pre-push", name, url], { cwd: repo, env: envFor(), input: pushLine(sha) });
+      noSynth(push, `pre-push ${label}`);
+      assert.equal(push.status, 1, label);
+      assert.match(push.stderr, /BLOCKED AMBIGUOUS_REMOTE/, label);
+    }
+  }
+});
+
+test("RPL-608: git push <url> does not print the credentials that git passes as the remote name", () => {
+  writeConfig(baseConfig());
+  const repo = makeRepo({ origin: "https://github.com/acme-work/repo" });
+  git(repo, ["config", "credential.username", "work-example"]);
+  const unmapped = "https://user:SYNTH_a@example.invalid/o/r";
+  const run = runCli(["pre-push", unmapped, unmapped], { cwd: repo, env: envFor(), input: pushLine("1".repeat(40)) });
+  assert.equal(run.status, 1);
+  noSynth(run, "unmapped");
+  assert.match(run.stderr, /Remote: https:\/\/example\.invalid\/o\/r /);
+  // An unknown sha makes git rev-list fail; its error repeats the command line.
+  const mapped = "https://user:SYNTH_a@github.com/acme-work/repo";
+  const failedList = runCli(["pre-push", mapped, mapped], { cwd: repo, env: envFor(), input: pushLine("1".repeat(40)) });
+  assert.equal(failedList.status, 1);
+  assert.match(failedList.stderr, /BLOCKED GIT_ERROR/);
+  noSynth(failedList, "git error");
+});
+
+test("RPL-608: pre-commit does not print credentials when the remote name itself is a URL", () => {
+  writeConfig({ ...baseConfig(), allow_env_overrides: true });
+  const name = "https://user:SYNTH_a@example.invalid/o/r";
+  const repo = makeRepo({ origin: "https://github.com/acme-work/repo" });
+  const env = envFor({ [REMOTE_ENV]: name });
+  const unmapped = runCli(["pre-commit"], { cwd: repo, env });
+  assert.equal(unmapped.status, 0);
+  assert.match(unmapped.stderr, /WARN UNMAPPED_REMOTE\nRemote: https:\/\/example\.invalid\/o\/r /);
+  noSynth(unmapped, "unmapped");
+  git(repo, ["config", `remote.${name}.url`, SYNTH_AMBIGUOUS["raw @"]]);
+  const ambiguous = runCli(["pre-commit"], { cwd: repo, env });
+  assert.equal(ambiguous.status, 1);
+  assert.match(ambiguous.stderr, /BLOCKED AMBIGUOUS_REMOTE\nRemote: https:\/\/example\.invalid\/o\/r /);
+  noSynth(ambiguous, "ambiguous");
+});
+
 // ---------- runner ----------
 
 let failed = 0;

@@ -291,6 +291,24 @@ test("hook: payload cwd is used for the mapped-repo gate", () => {
   assert.match(r.stdout, /NATIVE_GUARD_INACTIVE/);
 });
 
+test("RPL-608: ambiguous credentials in the remote are gated like a mapped repo, without printing them", () => {
+  writeMapping(validMapping());
+  for (const url of [
+    "https://user:SYNTH_a@SYNTH_b@github.com/acme-work/repo",
+    "https://user:SYNTH_a/SYNTH_b@github.com/acme-work/repo",
+    "user:SYNTH_a@github.com:acme-work/repo",
+    "https://github.com/acme-work/repo?t=SYNTH_a@SYNTH_b",
+  ]) {
+    const repo = makeRepo({ origin: url });
+    for (const command of ["git push origin main", "gh pr create --fill", `git push '${url}' main`]) {
+      const r = runHook(bash(command, repo));
+      assert.match(r.stdout, /"permissionDecision":"deny"/, `${command} must not pass`);
+      assert.match(r.stdout, /AMBIGUOUS_REMOTE/);
+      assert.doesNotMatch(`${r.stdout}${r.stderr}`, /synth_/i);
+    }
+  }
+});
+
 // ---------- runner ----------
 
 let failed = 0;
