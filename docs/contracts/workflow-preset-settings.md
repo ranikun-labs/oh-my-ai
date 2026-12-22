@@ -14,7 +14,7 @@
 
 Ranikun 기본 동작을 유지한다. 정책 파일의 값은 코드 기본값과 같다(`scripts/test-rpl511-preset-defaults.mjs`가 확인).
 
-- 통합 브랜치: `ranikun-labs/oh-my-ai`는 `dev`(기본)이며 목록에 `master`도 전환 기간 동안 남아 있다. `ranikun-labs/platform-infra`는 `dev`(RPL-629, 이전 `develop`).
+- 통합 브랜치: `ranikun-labs/oh-my-ai`는 `dev`(기본)이며 목록에 `master`도 전환 기간 동안 남아 있다. `ranikun-labs/platform-infra`는 `dev`(RPL-629, `guarded_integration_branches`).
 - 에픽 브랜치: `ranikun-labs/platform-services`, `ranikun-labs/harness-foundation-docs` 두 저장소만 연다(RPL-629).
 - 병합 방식: `rebase`(커밋 단위 이력 보존). merge commit은 순수 동기화 PR(main → 통합 브랜치)과 에픽 동기화 PR(dev → 에픽)에만 허용된다.
 
@@ -39,6 +39,9 @@ Ranikun 기본 동작을 유지한다. 정책 파일의 값은 코드 기본값�
 정책 파일 자체가 `owner_confirm_paths` 대상이므로, 정책 값을 바꾸는 PR도 Owner 확인을 거친다.
 
 - `integration_branches`: 저장소별 통합 브랜치 목록. 기본값은 `["dev"]`.
+- `guarded_integration_branches.repos.<repo>`: 경로 허용 목록이 필수인 저장소(`platform-infra`)의 실제 통합 브랜치. `integration_branches`의 같은 저장소 값을 대체하며, 없거나 형식이 틀리면 그 저장소를 닫는다.
+  - 값이 두 곳인 이유: 정책 파일은 아직 갱신하지 않은 설치본도 읽는다. `integration_branches`의 `develop`은 그 설치본의 판정을 그대로 두기 위한 이전 값이고, 갱신한 설치본은 쓰지 않는다. 소스 병합과 정책 활성화를 나누기 위해서다.
+  - 합치는 시점: 모든 설치본이 이 키를 읽는 버전으로 갱신된 것을 확인한 뒤, `integration_branches`를 `dev`로 바꾸고 이 키를 없애는 별도 PR로 한다.
 - `epic_branches.repos.<repo>`: 에픽 병합을 여는 저장소. `overrides.<에픽 이름>`에 `to_integration: "owner_confirm"`과 `basis`를 적으면 그 에픽 → 통합 브랜치 병합은 보호 파일이 없어도 Owner 확인이다. 판정 규칙은 `docs/contracts/review-merge-responsibility.md` 5절.
 - `merge_methods.integration`: 통합 브랜치 병합 방식. 값은 `rebase`만 유효하다.
 - `integration_path_guard.repos.<repo>.allow_globs`: 경로 허용 목록. `platform-infra`는 `docs/**`, `README.md`만 허용한다. 목록 밖 파일이 있으면 Owner 확인 대상이며, 확인 창 조건(같은 HEAD의 검수 기록, 체크 통과, 표준 명령)을 모두 통과할 때만 확인 창으로 넘긴다.
@@ -91,7 +94,7 @@ Ranikun 기본 동작을 유지한다. 정책 파일의 값은 코드 기본값�
 | `instructions/execution-policy.md` | 87-96 | 모든 레벨의 고정 목록 |
 | `instructions/execution-policy.md` | 174-190 | S/O/U 분류와 우선순위 (요약 정본) |
 | `instructions/harness.md` | 66-73 | 보고만 하는 병합, 보호 목록, Owner 확인 조건 |
-| `config/review-policy.json` | `integration_branches`, `epic_branches`, `integration_path_guard`, `owner_approval`, `merge_methods` | O 값 (통합 브랜치, 에픽, 경로 허용, Owner 승인, 병합 방식) |
+| `config/review-policy.json` | `integration_branches`, `guarded_integration_branches`, `epic_branches`, `integration_path_guard`, `owner_approval`, `merge_methods` | O 값 (통합 브랜치, 에픽, 경로 허용, Owner 승인, 병합 방식) |
 | `config/review-policy.json` | `delta.boundary_paths`, `delta.owner_confirm_paths`, `delta.owner_confirm_exceptions` | 경계 파일, Owner 확인 경로, 예외 목록 |
 | `scripts/lib/merge-boundary.mjs` | (줄 번호 생략) | 기준 표, fail-safe 기준, 병합 방식, 승격 이름 규칙, `BASE_REF` |
 | `scripts/lib/merge-boundary.mjs` | (줄 번호 생략) | 정책 로딩, 병합 방식 파싱, 통합 base 판정, Owner 확인 경로 판정 |

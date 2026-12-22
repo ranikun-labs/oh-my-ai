@@ -59,6 +59,8 @@ export const FAILSAFE_INTEGRATION_BASES = Object.freeze({
   repos: Object.freeze({ "ranikun-labs/oh-my-ai": Object.freeze(["dev"]), "ranikun-labs/platform-infra": Object.freeze([]) }),
 });
 // 경로 허용 목록이 반드시 있어야 하는 저장소(코드 고정). 목록을 읽지 못했으면 default(dev)로도 열지 않는다.
+// 이 저장소의 통합 브랜치는 guarded_integration_branches 만 쓰고 integration_branches 의 값은 쓰지 않는다.
+// 정책 파일은 갱신 전 설치본도 읽으므로, 소스 병합만으로 그쪽 판정이 바뀌지 않게 값을 나눠 둔다(합치는 시점은 workflow-preset-settings.md).
 const PATH_GUARD_REQUIRED_REPOS = Object.freeze(["ranikun-labs/platform-infra"]);
 // 에픽 예외가 있는 저장소(코드 고정). 에픽 정책을 읽지 못하면 예외를 알 수 없으므로 통합 브랜치 병합도 닫는다.
 const EPIC_POLICY_REQUIRED_REPOS = Object.freeze(["ranikun-labs/platform-services", "ranikun-labs/harness-foundation-docs"]);
@@ -184,6 +186,15 @@ function parseEpicBranches(value) {
     repos[repo] = Object.freeze({ overrides: Object.freeze(overrides) });
   }
   return { value: Object.freeze({ open: true, repos: Object.freeze(repos) }) };
+}
+
+// guarded_integration_branches: { "repos": { "<경로 허용 목록 필수 저장소>": ["dev"] } }. 그 밖의 키·저장소가 있으면 깨진 것으로 본다.
+function parseGuardedIntegration(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some((k) => k !== "repos") || !value.repos) return { error: "repos 객체 하나만 있어야 합니다" };
+  const parsed = parseIntegrationBranches({ default: FALLBACK_INTEGRATION_BASES.default, repos: value.repos });
+  if (parsed.error) return parsed;
+  const other = Object.keys(parsed.value.repos).filter((r) => !PATH_GUARD_REQUIRED_REPOS.includes(r));
+  return other.length > 0 ? { error: `경로 허용 목록 필수 저장소만 둘 수 있습니다: ${other.join(", ")}` } : { value: parsed.value.repos };
 }
 
 // owner_approval.repos.<저장소>.logins: Owner GitHub 로그인 배열. 빈 배열이면 그 저장소의 Owner 승인 병합은 꺼져 있다(fail-closed).
@@ -312,6 +323,14 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
       out.warnings.push(`integration_path_guard: ${unguarded.join(", ")} 의 경로 허용 목록이 없어 통합 브랜치를 fail-safe 기준으로 줄입니다`);
     }
   }
+  // RPL-629: 경로 허용 목록 필수 저장소의 통합 브랜치를 전용 키 값으로 바꾼다. 키가 없거나 깨졌거나 비상 기준이면 닫는다(빈 목록).
+  const guarded = raw?.guarded_integration_branches === undefined ? { value: {} } : parseGuardedIntegration(raw.guarded_integration_branches);
+  if (guarded.error) out.warnings.push(`guarded_integration_branches: ${guarded.error} → ${PATH_GUARD_REQUIRED_REPOS.join(", ")} 의 통합 브랜치를 닫습니다(fail-closed)`);
+  const guardedRepos = out.sources.integration === "policy-file" ? guarded.value ?? {} : {};
+  out.integration = Object.freeze({
+    default: out.integration.default,
+    repos: Object.freeze({ ...out.integration.repos, ...Object.fromEntries(PATH_GUARD_REQUIRED_REPOS.map((r) => [r, guardedRepos[r] ?? Object.freeze([])])) }),
+  });
   // RPL-629: 에픽은 정책을 온전히 읽었을 때만 연다. 통합 브랜치 표가 정책 파일 값이 아니면(비상 기준·기본값) 닫힌 채로 둔다.
   if (raw?.epic_branches !== undefined) {
     const ep = parseEpicBranches(raw.epic_branches);

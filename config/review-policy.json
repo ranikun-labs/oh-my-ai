@@ -11,6 +11,13 @@
         "dev"
       ],
       "ranikun-labs/platform-infra": [
+        "develop"
+      ]
+    }
+  },
+  "guarded_integration_branches": {
+    "repos": {
+      "ranikun-labs/platform-infra": [
         "dev"
       ]
     }
