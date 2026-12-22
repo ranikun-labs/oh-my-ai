@@ -85,12 +85,6 @@ export function tokenize(text) {
     if (ch === '"') { state = "double"; markQuoted(); continue; }
     if (ch === " " || ch === "\t") { endTok(); continue; }
     if (ch === "\n" || ch === "\r" || ch === ";" || ch === "&" || ch === "|" || ch === "(" || ch === ")") { endSeg(); continue; }
-    // RPL-533 Delta O-1: 따옴표 밖 단어 시작의 # 는 셸처럼 줄 끝까지 주석이다. 주석 다음 줄의 명령은 따로 판정한다.
-    // 단어 가운데의 #(foo#bar)와 따옴표 안의 #("a#b")는 리터럴이다.
-    if (ch === "#" && cur === null) {
-      while (i + 1 < text.length && text[i + 1] !== "\n" && text[i + 1] !== "\r") i++;
-      continue;
-    }
     // 단독 중괄호({ ... })는 명령 묶음이다. {owner}처럼 단어 일부인 중괄호는 리터럴이다.
     if ((ch === "{" || ch === "}") && cur === null && (i + 1 >= text.length || /[\s;]/.test(text[i + 1]))) { endSeg(); continue; }
     add(ch, ch === "$" || ch === "`", true);

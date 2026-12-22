@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// RPL-533 Delta O-1: 병합 가드 토크나이저는 따옴표 밖 단어 시작의 # 를 셸처럼 줄 끝까지 주석으로 본다.
-// 주석 다음 줄의 병합 명령은 식별되어야 하고, 정상 명령(echo "a#b", git log # 설명, foo#bar)은 오거부되지 않아야 한다.
+// RPL-533 R3: 병합 가드의 명령 식별은 origin/dev 와 같아야 한다(식별부 회귀 테스트).
+// 기대값은 dev 가드의 식별 결과다. 한 줄 주석 뒤 다음 줄 병합 명령, 연결·치환·래퍼 안의 병합 명령은 식별되어야 하고,
+// 주석 안의 문자열·인용 안의 # 같은 정상 명령은 병합 대상이 아니어야 한다.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -8,30 +9,47 @@ import path from "node:path";
 import { mergeTargets } from "./lib/merge-boundary-guard.mjs";
 
 const SHA = "a".repeat(40);
-const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "rpl533-comment-"));
 const MERGE = `gh api -X PUT repos/ranikun-labs/oh-my-ai/pulls/644/merge -f merge_method=rebase -f sha=${SHA}`;
-const noEnv = {};
+const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "rpl533-guard-identify-"));
+const env = { PATH: "/nonexistent-rpl533" };
+const identified = (cmd) => mergeTargets(cmd, cwd, env).some((t) => t.pr === 644);
 
-// 0) 주석 끝의 역슬래시 줄바꿈은 셸에서 이어 붙이기가 아니다. 주석은 줄 끝에서 끝나고 다음 줄 병합 명령이 판정되어야 한다.
-const trailingBackslash = mergeTargets(`git status # 설명 \\\n${MERGE}`, cwd, noEnv);
-assert.ok(trailingBackslash.some((t) => t.pr === 644), `주석 끝 역슬래시 뒤 병합 명령이 식별되어야 한다: ${JSON.stringify(trailingBackslash)}`);
-console.log("ok - 주석 끝의 역슬래시 줄바꿈 뒤 병합 명령을 식별한다(이어 붙이기로 숨기지 못함)");
+const EXPECT_IDENTIFIED = [
+  MERGE,
+  `echo ok # 설명\n${MERGE}`,
+  `echo start && ${MERGE}`,
+  `${MERGE}; echo done`,
+  `(${MERGE})`,
+  `{ ${MERGE}; }`,
+  `"gh" api -X PUT repos/ranikun-labs/oh-my-ai/pulls/644/merge -f merge_method=rebase -f sha=${SHA}`,
+  `cat <<EOF\nhello\nEOF\n${MERGE}`,
+  `echo $(gh pr merge 644 -R ranikun-labs/oh-my-ai)`,
+  `sh -c "${MERGE}"`,
+  `env FOO=1 ${MERGE}`,
+  `cd /tmp && ${MERGE}`,
+];
+const EXPECT_NOT_IDENTIFIED = [
+  "echo hello",
+  "git log --oneline -3",
+  'echo "a#b"',
+  "echo a#b",
+  "git log # 설명",
+  "foo#bar",
+  `echo a # ${MERGE}`,
+  'git commit -m "fix #123"',
+  "gh pr view 644 # note",
+  "ls -la # list",
+];
 
-// 1) 주석 줄 다음에 숨긴 병합 명령은 식별된다(개행으로 주석이 끝나고 다음 줄 명령이 판정된다).
-const hidden = mergeTargets(`echo ok # 설명\n${MERGE}`, cwd, noEnv);
-assert.ok(hidden.some((t) => t.pr === 644), `주석 다음 줄의 병합 명령이 식별되어야 한다: ${JSON.stringify(hidden)}`);
-console.log("ok - 주석 다음 줄의 병합 명령을 식별한다");
-
-// 2) 주석 안에만 있는 병합 문자열은 명령이 아니므로 대상이 없다.
-const inComment = mergeTargets(`echo a # ${MERGE}`, cwd, noEnv);
-assert.deepEqual(inComment, [], "주석 안의 병합 문자열은 명령이 아니다");
-console.log("ok - 주석 안의 병합 문자열은 명령으로 세지 않는다");
-
-// 3) 정상 명령은 오거부되지 않는다(대상 없음).
-for (const cmd of ['echo "a#b"', "git log # 설명", "foo#bar", "git log --oneline # 최근 커밋 보기"]) {
-  assert.deepEqual(mergeTargets(cmd, cwd, noEnv), [], `정상 명령이 대상으로 잡히면 안 된다: ${cmd}`);
+for (const cmd of EXPECT_IDENTIFIED) {
+  assert.ok(identified(cmd), `origin/dev 가 식별하는 병합 명령을 놓쳤다: ${cmd.slice(0, 80)}`);
 }
-console.log("ok - echo \"a#b\"·git log # 설명·foo#bar 는 병합 대상이 아니다(오거부 없음)");
+console.log(`ok - origin/dev 가 식별하는 병합 명령 ${EXPECT_IDENTIFIED.length}개를 모두 식별한다`);
+
+for (const cmd of EXPECT_NOT_IDENTIFIED) {
+  assert.equal(identified(cmd), false, `정상 명령이 병합 대상으로 잡혔다: ${cmd.slice(0, 80)}`);
+}
+console.log(`ok - 정상 명령 ${EXPECT_NOT_IDENTIFIED.length}개는 병합 대상이 아니다(오거부 없음)`);
 
 fs.rmSync(cwd, { recursive: true, force: true });
-console.log("all 3 groups passed");
+console.log("all 2 groups passed");
