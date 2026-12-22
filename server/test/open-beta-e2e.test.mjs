@@ -352,7 +352,7 @@ describe("사람 단계: 전제와 직접 관찰", () => {
 describe("사람 단계 합치기 (--merge)", () => {
   test("자동 단계 판정은 그대로 두고 사람 단계와 S4만 완성한다", async () => {
     const prior = JSON.parse((await execute(mockServer(), { manual: {} })).text);
-    const r = mergeManual(prior, { manual: { ...MANUAL_S4, S6: { status: "PASS", note: "x", observed: { toolResultSeen: true } } } });
+    const r = mergeManual(prior, { deployedCommits: COMMITS, manual: { ...MANUAL_S4, S6: { status: "PASS", note: "x", observed: { toolResultSeen: true } } } });
     const s = byId(r);
     assert.equal(s.S4.status, "PASS"); assert.equal(s.S4.source, "auto+manual");
     assert.equal(s.S6.status, "PASS");
@@ -363,7 +363,7 @@ describe("사람 단계 합치기 (--merge)", () => {
   test("실행되지 않은 자동 단계는 사람 입력으로 PASS가 되지 않는다", async () => {
     const prior = JSON.parse((await execute(mockServer(), { grant: false })).text);
     const manual = Object.fromEntries(STEPS.map(([id]) => [id, { status: "PASS", note: "x" }]));
-    const s = byId(mergeManual(prior, { manual }));
+    const s = byId(mergeManual(prior, { deployedCommits: COMMITS, manual }));
     for (const id of ["S3d", "S4", "S7-W", "S9"]) assert.equal(s[id].status, "NOT_RUN", id);
   });
   test("dry-run 결과나 다른 파일은 거부한다", () => {
@@ -372,7 +372,7 @@ describe("사람 단계 합치기 (--merge)", () => {
   });
   test("CLI --merge는 네트워크를 호출하지 않는다", async () => {
     const prior = JSON.parse((await execute(mockServer())).text);
-    await withFiles({ p: prior, i: { manual: MANUAL_S4 } }, async ({ p, i }) => {
+    await withFiles({ p: prior, i: { deployedCommits: COMMITS, manual: MANUAL_S4 } }, async ({ p, i }) => {
       let called = 0; const out = [];
       const code = await main(["--merge", p, "--inputs", i], {}, { out: (s) => out.push(s), err: () => {} }, async () => { called += 1; });
       assert.equal(code, 1); assert.equal(called, 0);
@@ -487,7 +487,7 @@ describe("MAJOR-1 회귀: --execute는 사람 단계를 PASS로 받지 않고 --
   });
   test("같은 manual을 --merge로 합치면 사람 단계가 PASS가 되고 해제 단계도 PASS가 된다", async () => {
     const { text } = await execute(mockServer(), { manual: MANUAL_HUMAN, prerequisites: PREREQ_ON });
-    const merged = mergeManual(JSON.parse(text), { manual: MANUAL_HUMAN, prerequisites: PREREQ_ON });
+    const merged = mergeManual(JSON.parse(text), { deployedCommits: COMMITS, manual: MANUAL_HUMAN, prerequisites: PREREQ_ON });
     const s = byId(merged);
     for (const id of HUMAN_IDS) assert.equal(s[id].status, "PASS", id);
     assert.equal(merged.stages.activated.disconnect, "PASS");
@@ -500,7 +500,7 @@ describe("MAJOR-1 회귀: --execute는 사람 단계를 PASS로 받지 않고 --
   test("S4 브라우저 점검은 --execute에서 PASS가 아니고 --merge에서 PASS가 된다", async () => {
     const { text } = await execute(mockServer(), { manual: MANUAL_S4 });
     assert.equal(byId(JSON.parse(text)).S4.status, "NOT_RUN");
-    const merged = mergeManual(JSON.parse(text), { manual: MANUAL_S4 });
+    const merged = mergeManual(JSON.parse(text), { deployedCommits: COMMITS, manual: MANUAL_S4 });
     assert.equal(byId(merged).S4.status, "PASS");
     assert.equal(byId(merged).S4.source, "auto+manual");
   });
@@ -524,7 +524,7 @@ describe("MINOR-3 회귀: 관찰 항목이 없는 사람 단계는 메모만으�
   });
   test("S4 브라우저 점검도 관찰 항목(accessNotInBrowserStorage) 없이는 PASS가 아니다", async () => {
     const { text } = await execute(mockServer(), { manual: {} });
-    const merged = mergeManual(JSON.parse(text), { manual: { S4: { status: "PASS", note: "x" } } });
+    const merged = mergeManual(JSON.parse(text), { deployedCommits: COMMITS, manual: { S4: { status: "PASS", note: "x" } } });
     assert.equal(byId(merged).S4.status, "NOT_RUN");
   });
 });
@@ -1007,7 +1007,7 @@ describe("MCP 토큰 단계 (실제 OAuth·MCP 서버 코드, 가짜 저장소)"
     assert.ok(w.secrets.size > 10); noSecrets(w, text); noSecrets(w, raw); // 마스킹 전 결과에도 원문이 없다
     // 앞 실행의 다른 단계는 그대로다. 합치기에서 사람 입력으로 토큰 단계를 바꾸지 못한다.
     for (const row of w.prior.steps) if (!TOKEN_STEPS.has(row.id)) assert.equal(s[row.id].status, row.status);
-    const merged = byId(mergeManual(r, { manual: { S5a: { status: "FAIL", note: "x" } } }));
+    const merged = byId(mergeManual(r, { deployedCommits: COMMITS, manual: { S5a: { status: "FAIL", note: "x" } } }));
     for (const id of TOKEN_IDS) assert.equal(merged[id].status, "PASS");
     // 이미 PASS인 묶음은 다시 로그인을 요구하지 않는다.
     const again = await w.run({ prior: r, ask: async () => assert.fail("다시 묻지 않는다") });
@@ -1144,9 +1144,11 @@ describe("MCP 토큰 단계 (실제 OAuth·MCP 서버 코드, 가짜 저장소)"
     const good = (await (await tokenWorld()).run()).s;
     assert.equal(good["S7-M"].evidence.newAccess.status, 200); assert.equal(good["S8-M"].evidence.accessAfterReuse.status, 401);
     const dead = await tokenWorld((c) => (c.at === "mcp/mcp" && c.n === 4 ? jsonRes(401) : undefined));
-    assert.equal((await dead.run()).s["S7-M"].status, "NOT_RUN");
+    const s7 = (await dead.run()).s["S7-M"];
+    assert.equal(s7.status, "NOT_RUN"); assert.match(s7.reason, /기대와 다름/);
     const alive = await tokenWorld((c) => (c.at === "mcp/mcp" && c.n === 5 ? jsonRes(200, { result: { tools: [{ name: "x" }] } }) : undefined));
-    assert.equal((await alive.run()).s["S8-M"].status, "NOT_RUN");
+    const s8 = (await alive.run()).s["S8-M"];
+    assert.equal(s8.status, "NOT_RUN"); assert.match(s8.reason, /기대와 다름/);
   });
 
   test("다른 배포본·다른 주소의 앞 결과에는 토큰 단계를 붙이지 않는다(네트워크 호출 0건)", async () => {
@@ -1180,11 +1182,19 @@ describe("MCP 토큰 단계 (실제 OAuth·MCP 서버 코드, 가짜 저장소)"
 
   test("합치기는 시험 대상을 보존하고, 기록이 없거나 다른 배포본의 입력이면 거부한다", async () => {
     const { prior } = await tokenWorld();
-    assert.deepEqual(mergeManual(prior, {}).target, prior.target);
     assert.deepEqual(mergeManual(prior, { deployedCommits: COMMITS }).target, prior.target);
-    assert.throws(() => mergeManual(prior, { deployedCommits: { mcp: SHA_B, oauth: SHA_B } }), /다르다/);
+    // 값 없음·일부 누락·형식 오류·다른 SHA는 모두 거부하고, 무엇을 적어야 하는지 알려 준다.
+    const bad = { none: undefined, empty: {}, mcpOnly: { mcp: SHA_A }, oauthOnly: { oauth: SHA_B }, short: { mcp: SHA_A, oauth: "abc" }, other: { mcp: SHA_B, oauth: SHA_B } };
+    for (const [name, deployedCommits] of Object.entries(bad)) {
+      assert.throws(() => mergeManual(prior, { deployedCommits }), /deployedCommits/, name);
+      await withFiles({ p: prior, i: { ...SECRETS, deployedCommits } }, async ({ p, i }) => {
+        const err = [];
+        assert.equal(await main(["--merge", p, "--inputs", i], {}, { out: () => assert.fail("결과를 내지 않는다"), err: (x) => err.push(x) }), 1, name);
+        assert.match(err.join(), /배포본 SHA를 .*deployedCommits/);
+      });
+    }
     const old = { ...prior }; delete old.target;
-    assert.throws(() => mergeManual(old, {}), /기록이 없다/);
+    assert.throws(() => mergeManual(old, { deployedCommits: COMMITS }), /기록이 없다/);
   });
 
   test("앞 실행이 부족하거나 배포·점검·설정이 맞지 않으면 토큰 요청 없이 NOT_RUN이다", async () => {

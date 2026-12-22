@@ -619,6 +619,9 @@ function priorResults(prior) {
   return Object.fromEntries(rows.map(({ id, title: _title, ...rest }) => [id, rest]));
 }
 
+/** 배포본 SHA가 확인되지 않아 합치지 못한 오류. 문구는 고정 안내와 서비스 이름뿐이라 그대로 보여 줘도 된다. */
+class DeployedCommitsError extends Error {}
+
 /**
  * 앞 실행 결과에 사람 단계를 합친다. 네트워크를 호출하지 않고 자동 단계의 판정을 바꾸지 않는다.
  * 사람 단계는 입력 파일에 있는 것만 반영한다(입력 파일은 매번 전체를 담는다). S4는 HTTP 확인이 통과했던 경우에만 완성한다.
@@ -626,8 +629,9 @@ function priorResults(prior) {
 export function mergeManual(prior, { manual = {}, prerequisites = {}, deployedCommits } = {}) {
   const results = {};
   if (typeof prior?.target?.commits !== "object" || prior.target.commits === null) throw new Error("앞 실행 결과에 시험 대상 기록이 없다");
-  // 재배포 뒤에 본 사람 단계를 앞 배포본의 결과에 붙이지 않는다. 입력에 배포본 SHA가 있으면 대조한다.
-  if (judgeDeployed(prior.target.commits, deployedCommits).status === "FAIL") throw new Error("배포본이 앞 실행의 시험 대상과 다르다");
+  // 재배포 뒤에 본 사람 단계를 앞 배포본의 결과에 붙이지 않는다. 배포본 SHA를 모두 읽어 같다고 확인된 때만 합친다.
+  const deployed = judgeDeployed(prior.target.commits, deployedCommits);
+  if (deployed.status !== "PASS") throw new DeployedCommitsError(`${deployed.reason}. 사람 단계를 본 배포본 SHA를 함수 설명에서 읽어 입력 파일 deployedCommits에 적는다. 앞 실행과 다르면 --execute부터 새로 한다`);
   // MCP 토큰 단계를 실행한 결과(auto-token)도 자동 단계처럼 유지한다. 사람 입력으로 바꾸지 못한다.
   for (const [id, r] of Object.entries(priorResults(prior))) if (AUTOMATED.has(id) || isTokenResult(id, r)) results[id] = r;
   if (results.S4.status === "NOT_RUN" && results.S4.httpPassed === true) results.S4 = withStorageCheck(pass(results.S4.evidence), manual.S4, "merge");
@@ -825,7 +829,7 @@ async function runReuseGroup(ctx, http, t, put) {
   // 새 access가 실제로 되는지도 본다. 절차서의 불합격 조건은 아니므로 안 되면 FAIL이 아니라 합격 보류(NOT_RUN)다.
   const fresh = rotated ? await http.mcp(r1.access) : null;
   const e7 = { ...tev(r1), ...(fresh ? { newAccess: tev(fresh) } : {}) };
-  if (rotated) put("S7-M", fresh.toolResponse ? pass(e7) : notRunWith("새 토큰은 발급됐지만 새 access의 도구 응답을 확인하지 못함", e7));
+  if (rotated) put("S7-M", fresh.toolResponse ? pass(e7) : notRunWith(fresh.status === 401 ? "기대와 다름: 새로 받은 access가 401로 거부됨" : "새 토큰은 발급됐지만 새 access의 도구 응답을 확인하지 못함", e7));
   else put("S7-M", unexpected(issuedTokens(r1) ? "토큰이 교체되지 않음" : "갱신으로 새 토큰이 발급되지 않음", e7, r1));
 
   // S8b 판정
@@ -847,7 +851,7 @@ async function runReuseGroup(ctx, http, t, put) {
   if (leaked(reuse)) put("S8-M", fail("이미 쓴 refresh의 재사용이 거부되지 않음", e8));
   else if (leaked(family)) put("S8-M", inconclusive(reuse) ? notRunWith("재사용 요청이 판정되지 않아 연결 폐기를 확인할 수 없음", e8) : fail("재사용 뒤 새 refresh가 거부되지 않음", e8));
   else if (!grantDenied(reuse) || !grantDenied(family)) put("S8-M", unexpected("재사용 뒤 응답이 거부가 아님", e8, reuse, family));
-  else put("S8-M", accessAfter.status === 401 ? pass(e8) : notRunWith("refresh는 모두 거부됐지만 같은 연결의 access가 401인지 확인하지 못함", e8));
+  else put("S8-M", accessAfter.status === 401 ? pass(e8) : notRunWith(accessAfter.status === 200 ? "기대와 다름: refresh는 모두 거부됐지만 같은 연결의 access가 계속 됨" : "refresh는 모두 거부됐지만 같은 연결의 access가 401인지 확인하지 못함", e8));
 }
 
 /**
@@ -1054,7 +1058,7 @@ export async function main(argv, env = process.env, io = { out: (s) => process.s
 
   if (args.merge) {
     let merged;
-    try { merged = mergeManual(readJson(args.merge), inputs); } catch { io.err("앞 실행 결과 파일을 읽을 수 없거나 이 실행기의 결과가 아니거나, 시험 대상 커밋이 다르다"); return 1; }
+    try { merged = mergeManual(readJson(args.merge), inputs); } catch (e) { io.err(e instanceof DeployedCommitsError ? e.message : "앞 실행 결과 파일을 읽을 수 없거나 이 실행기의 결과가 아니다"); return 1; }
     io.out(render(merged, masker));
     return merged.verdict === "PASS" ? 0 : 1;
   }
