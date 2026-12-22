@@ -40,7 +40,7 @@ ohmyai status                             # 설치 결과 확인 (또는 node sc
 | `ohmyai status [--json]` | 한 화면 요약 (읽기 전용). OK/WARN/FAIL 집계 후 `doctor` 안내 | skill-discovery, merge-runtime-hooks, render-instructions(임시 복사본) |
 | `ohmyai doctor [--strict]` | 점검 결과 + 상태별 수정 안내 + 안전 훅 보장 절(RPL-214). `--strict`에서는 `oh-my-ai` CLI가 실행 가능한 ready 상태가 아니면(absent·dangling·conflict·not-executable) 실패로 본다 | `setup.sh --doctor`, `setup.sh --doctor-dev-main-flow` |
 | `ohmyai install [--profile N] [--dev-main-flow [--with-handoff] [--with-record-sync] [--with-spec]] [--apply]` | 기본은 dry-run. `--apply` 해야 변경 | `setup.sh --install-shared` / `--install-profile` / `--install-dev-main-flow` |
-| `ohmyai update [--ref REF] [--apply]` | `git fetch` 후 기준 ref와 비교. 기준은 `--ref`, 없으면 현재 브랜치 upstream(`origin/dev`·`origin/main`·`origin/master`, 이름이 같을 때만), 그 밖엔 `origin/master` | git; `--apply` 시 render + doctor |
+| `ohmyai update [--ref REF] [--apply]` | `git fetch` 후 기준 ref와 비교. 기준은 `--ref`, 없으면 현재 브랜치 upstream(`origin/dev`·`origin/main`·`origin/master`, 이름이 같을 때만), 그 밖엔 `origin/master` | git; `--apply` 시 render + shared + Core 링크 + doctor |
 | `ohmyai config list|get|set` | 사용자 설정 조회·저장 | 직접 (`config.json`) |
 | `ohmyai skills [--core\|--library\|--all] [--json]` | Skill 목록, 출처, explicit-only, 노출 상태 | skill-discovery |
 | `ohmyai models status [--show-approver]\|validate\|diff\|check\|apply\|rollback` | model policy 위임. `apply`·`rollback`은 `--apply` 필요(파사드 게이트, 스크립트로는 넘기지 않음). `status --show-approver`는 승인자 전체 표시를 스크립트에 그대로 넘긴다(기본은 스크립트가 마스킹). 상태 줄(`ohmyai status`)은 `policy_status`(ACTIVE/DRAFT_*)를 그대로 읽고, 필드가 없는 구버전 #227에서만 `status`로 추론하며 `(inferred)`로 표시한다. 승인자는 스크립트가 준 값만 보여준다. 종료 코드는 스크립트 그대로. `scripts/model-policy.mjs`(#227)가 없으면 status는 "not available" 안내 후 0, 변경 명령은 2 | `scripts/model-policy.mjs` (정책 로직 없음) |
@@ -135,7 +135,11 @@ ohmyai status
     (다른 Writer가 작업 중일 수 있다). 현재 worktree는 제외한다.
   - 로컬과 ref가 분기(diverged)되지 않음
   - 실패하면 변경 없이 종료
-  - 성공 후 `render-instructions.sh` 와 `setup.sh --doctor` 를 실행한다.
+  - 성공 후 `render-instructions.sh` → `setup.sh --install-shared` → `--install-core` → `--doctor` 를 실행한다.
+    새로 가져온 커밋이 없어도 실행한다. 한 단계가 실패해도 나머지를 실행하고 `PARTIAL` 과 exit 1 로 끝난다.
+  - `--install-shared` 는 신규 설치와 같은 단계다. 빠진 CLI·지침 링크와 관리 훅을 채우고 사용자 훅·설정은 보존한다.
+    직접 지운 관리 훅은 다시 생긴다. Claude 훅을 `disableAllHooks` 로 껐다면 그 값은 보존되고, 결과는 신규 설치처럼 `PARTIAL` 이다.
+  - 갱신을 실행한 프로세스는 갱신 전 코드다. 이 단계가 없던 버전에서 올릴 때는 `update --apply` 를 한 번 더 실행해야 훅이 병합된다.
 - `--force-worktrees`: 위 worktree 거부를 무시한다. **사람 전용 override다.** 에이전트나 자동화는 이 플래그를 붙이지 않는다.
   사용하면 경고를 출력하고 진행한다.
 - merge·rebase·stash는 자동으로 하지 않는다.
@@ -198,7 +202,7 @@ Tier 는 `scripts/lib/skill-discovery.mjs` 가 Skill마다 계산한다. 우선�
 `ohmyai install --apply` 는 shared 설치 뒤 Core 를 claude/codex skill 디렉터리에 심볼릭 링크한다.
 예외: 명시 전용(`disable-model-invocation: true`) Skill 은 `agents/openai.yaml` 에 `allow_implicit_invocation: false` 가 있을 때만 Codex 루트에 링크한다. 없으면 `skip:` 사유를 출력하고 링크하지 않는다 (Codex 암묵 호출 방지). 정책 파일을 추가한 뒤 다시 install 하면 링크된다.
 이미 있는 사용자 파일·디렉터리·옛 링크는 덮어쓰지 않고 `FAIL` 로 보고하며 `PARTIAL` 요약과 exit 1 이 된다. Skill 루트가 옛 디렉터리 링크이거나 디렉터리가 아니면 그 런타임 전체가 `FAIL` 이다.
-Library 는 기본으로 링크하지 않고 `--with <id>` 로만 추가한다. `ohmyai update --apply` 는 fast-forward 뒤 render → Core 링크 → doctor 를 같은 방식으로 판정한다.
+Library 는 기본으로 링크하지 않고 `--with <id>` 로만 추가한다. `ohmyai update --apply` 는 fast-forward 뒤 render → shared → Core 링크 → doctor 를 같은 방식으로 판정한다.
 `batch-report` 처럼 소스가 없는 Core id 는 `missing-source` 로 표시되고 링크되지 않는다.
 
 ## 안전 경계

@@ -688,7 +688,7 @@ git clone https://github.com/ranikun-labs/oh-my-ai && cd oh-my-ai && ./install
 ```
 
 - `./install`은 읽기 전용 점검 → 공용 지침·CLI·훅 연결 → Core Skill(Claude·Codex) 연결을 순서대로 실행한다. 기존 파일과 충돌하면 아무것도 바꾸지 않고 멈추며 충돌 경로를 보여준다.
-- 설치 후 최신화는 같은 저장소에서 `oh-my-ai update`로 변경 내용을 먼저 확인하고, `oh-my-ai update --apply`로 적용한다. 적용은 clean fast-forward만 하며 render·Core 링크·doctor까지 이어진다. `oh-my-ai install`은 기본 dry-run이고 `--apply`를 붙여야 적용된다.
+- 설치 후 최신화는 같은 저장소에서 `oh-my-ai update`로 변경 내용을 먼저 확인하고, `oh-my-ai update --apply`로 적용한다. 적용은 clean fast-forward만 하며 render·공용 설치(CLI·지침·훅)·Core 링크·doctor까지 이어진다. 기존 사용자 훅·설정은 보존한다. `oh-my-ai install`은 기본 dry-run이고 `--apply`를 붙여야 적용된다.
 - 마지막에 Codex에서 `/hooks`를 한 번 열어 훅을 신뢰(trust)로 승인해야 한다. 자동 승인되지 않는다.
 - `oh-my-ai`가 PATH에 없다고 나오면 셸 설정에 `export PATH="$HOME/.local/bin:$PATH"` 한 줄을 추가한다.
 
@@ -762,7 +762,8 @@ fi
 - 설치: `./setup.sh --install-shared` 하나로 충분하다. `./install`은 충돌을 먼저 점검한 뒤 `--install-shared`와 `--install-core`를 함께 실행한다.
   - `--install-shared`: CLI(`ohmyai`·`oh-my-ai`), 공용 지침, 훅, Claude·Codex 양쪽의 Core Skill까지 연결한다. 같은 이름의 사용자 Skill이 있으면 보존하고 경고하며, 요약에 `Core skills: incomplete`가 나온다.
   - `--install-core`: Claude·Codex 양쪽의 Core Skill 링크만 만든다. 충돌이 있으면 exit 1이다. 이것만 하면 Skill은 보이지만 `ohmyai` 명령이 없다.
-- 업데이트: 권장 경로는 `oh-my-ai update`로 확인한 뒤 `oh-my-ai update --apply`로 적용하는 것이다. 대안인 `make update`는 브랜치를 체크아웃한 상태에서만 동작한다(Stable Tag·detached HEAD에서는 실패). 두 경로 모두 새 Core Skill을 Claude·Codex 양쪽에 연결한다.
+- 업데이트: 권장 경로는 `oh-my-ai update`로 확인한 뒤 `oh-my-ai update --apply`로 적용하는 것이다. 대안인 `make update`는 브랜치를 체크아웃한 상태에서만 동작한다(Stable Tag·detached HEAD에서는 실패). 두 경로 모두 새 관리 훅을 기존 설정에 병합하고 새 Core Skill을 Claude·Codex 양쪽에 연결한다.
+  - `update --apply`의 훅 병합은 이 기능이 들어간 버전으로 올린 다음 실행부터 적용된다. 처음 올릴 때는 `oh-my-ai update --apply`를 한 번 더 실행한다.
 - 점검: `./setup.sh --doctor --strict`(= `make doctor-strict`)를 쓴다. `--strict` 없는 `--doctor`는 Skill 링크가 빠져도 exit 0이다. `ohmyai`만 없는 경우는 `--strict`도 exit 0이므로 `command -v ohmyai`를 따로 확인한다. `--strict`는 Claude·Codex 어느 쪽이든 Core Skill 링크가 빠지면 실패한다. 점검 범위는 링크까지다. Codex가 실제로 읽었는지는 `codex debug prompt-input` 출력에서 Skill 이름을 확인한다.
 - 되돌리기: 업데이트 전에 `git rev-parse HEAD` 값을 적고 `~/.claude/settings.json`·`~/.codex/hooks.json`을 백업한다.
   - 코드를 이전 커밋으로 돌려도 새 버전이 추가한 훅 등록과 새 링크는 남는다. 백업 복원과 새 링크 삭제를 직접 해야 한다. 제거(uninstall) 명령은 없다.
