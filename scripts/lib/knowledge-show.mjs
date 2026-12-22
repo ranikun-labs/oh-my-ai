@@ -5,7 +5,7 @@
 // 긴 본문은 --offset(글자 = 그래핌 단위)으로 이어 읽는다. 자른 자리는 항상 글자 경계다.
 import { spawnSync } from "node:child_process";
 import path from "node:path";
-import { DEFAULT_ROOT, EXIT_TMP_UNWRITABLE, REPO_CONFIG, TmpDirError, loadRepoConfig, processRepo } from "./knowledge-resolve.mjs";
+import { DEFAULT_ROOT, EXIT_TMP_UNWRITABLE, REPO_CONFIG, TmpDirError, loadRepoConfig, missingCloneGuide, processRepo, shellQuote } from "./knowledge-resolve.mjs";
 import { TYPES } from "./knowledge-core.mjs";
 
 export const SHOW_MAX_CHARS = 20000;
@@ -78,10 +78,7 @@ function visibleReason(x) {
   return x.reason;
 }
 
-// 셸 인용: 작은따옴표로 감싸고 안쪽 작은따옴표는 '\'' 로 이스케이프한다(공백·; 가 든 경로도 한 인자로 남는다).
-export function shellQuote(v) {
-  return `'${String(v).split("'").join("'\\''")}'`;
-}
+export { shellQuote };
 
 // 이어 읽기 명령. 저장소·유형·옵션을 그대로 붙여 다음 조각을 같은 판정으로 읽게 한다.
 function nextCommand(doc, o, nextOffset) {
@@ -96,7 +93,7 @@ function nextCommand(doc, o, nextOffset) {
   return parts.join(" ");
 }
 
-function renderText(doc) {
+function renderText(doc, guide) {
   const lines = [];
   const h = doc.header;
   lines.push(`knowledge show: ${doc.id}`);
@@ -110,6 +107,7 @@ function renderText(doc) {
   if (doc.eligibility === "partial") lines.push(`남은 범위: ${doc.effective_scope.join("; ")} (대체된 범위는 대체자 문서로 확인)`);
   if (doc.eligibility === "uncertain") lines.push("불확실: 현재 유효하다고 단정하지 않는다. Owner나 docs 레포에 확인한다.");
   for (const e of doc.errors) lines.push(`오류: ${e}`);
+  if (guide) lines.push(guide);
   // 잘림 안내와 다음 명령은 본문 앞 머리에만 낸다. 본문 안의 문구가 안내를 흉내 내지 못하도록 본문 뒤에는 아무것도 붙이지 않는다.
   if (doc.body !== null && doc.truncated) {
     lines.push(`잘림: 전체 ${doc.body_chars} 글자 중 ${doc.offset + 1}~${doc.next_offset} 번째 글자만 출력한다.`);
@@ -163,6 +161,7 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
   const coverage = {};
   const candidates = [];
   const failedRepos = [];
+  const missing = [];
   const warnings = [];
   for (const repo of selected) {
     let r;
@@ -175,6 +174,7 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
     }
     coverage[repo.id] = r.coverage;
     warnings.push(...r.warnings);
+    if (r.missingClone) missing.push(repo);
     if (!r.judged) {
       if (r.coverage.state !== "ok") failedRepos.push(`${repo.id}: ${r.coverage.state}`);
       continue;
@@ -187,8 +187,9 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
   }
 
   const base = { schema_version: 1, id: o.id, coverage, warnings, failed_repos: failedRepos, searched_types: o.types };
-  const finish = (doc, code) => {
-    out(o.format === "json" ? JSON.stringify(doc, null, 2) : renderText(doc));
+  const finish = (doc, code, guide = null) => {
+    out(o.format === "json" ? JSON.stringify(doc, null, 2) : renderText(doc, guide));
+    if (guide && o.format === "json") err(guide);
     return code;
   };
   const blank = (over) => ({
@@ -205,7 +206,7 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
     const errors = failedRepos.length
       ? [`조회에서 빠진 저장소가 있어 확인하지 못했다: ${failedRepos.join(", ")} (결과 없음이 아니다)`]
       : [`조회한 유형(${o.types.join(",")})과 조회 대상 저장소에 이 id가 없다(resolve 목록 기준)`];
-    return finish(blank({ errors }), EXIT_NOT_VISIBLE);
+    return finish(blank({ errors }), EXIT_NOT_VISIBLE, missingCloneGuide(missing, selected.length, root));
   }
 
   const c = candidates[0];
