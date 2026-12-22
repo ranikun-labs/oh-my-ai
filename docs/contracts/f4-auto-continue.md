@@ -165,11 +165,13 @@
   - 명령이 없는 filter 이름, smudge만 있는 filter, 삭제된 파일, symlink는 막지 않는다. `required`가 켜졌는데 명령이 없으면 거부한다.
   - `git diff` 같은 조회도 바뀐 파일을 비교할 때 filter를 실행한다. 그래서 `writerCommit` 실행에서는 Codex가 끝난 뒤의 조회·add·commit에 filter를 끄는 `-c` 옵션을 준다. 끈 채로 원본이 커밋되지 않도록 commit 직전에 같은 검사를 한 번 더 한다.
   - git-lfs 대상 파일을 바꾼 Writer 결과는 자동 커밋되지 않는다. 사람이 확인하고 커밋한다. 내용이 같아도 다시 저장한 파일은 바뀐 것으로 본다.
-  - 이름에 `=`가 든 filter 드라이버는 `-c`로 끌 수 없어 Codex 실행 전에 `WRITER_GUARD_UNAVAILABLE`로 막는다.
-- **중첩 저장소 (RPL-238)**: 중첩 저장소의 git 설정은 Writer가 고칠 수 있어 그 안의 filter도 Main 권한으로 실행될 수 있다. 그래서 `writerCommit` 실행의 모든 `git diff`에 `--ignore-submodules=dirty`를 명령줄로 준다(`.gitmodules`가 `-c` 설정보다 우선하기 때문). 이 옵션 때문에 안쪽의 미커밋 변경을 볼 수 없으므로, 내용이 있는 gitlink가 하나라도 있으면 Codex 실행 전에 `WRITER_NESTED_REPOSITORY`로 막고 `nestedRepositories`에 경로를 최대 50개 적는다. `.git` 없이 파일만 있어도 막는다. 확인하다 오류가 나면 `WRITER_GUARD_UNAVAILABLE`로 막는다. 초기화되지 않은(비어 있거나 없는) gitlink만 있으면 정상 진행한다. 실행 중 gitlink가 채워지거나 새 중첩 저장소가 생기면 커밋하지 않는다. 초기화된 submodule이 필요한 작업은 `writerCommit` 없이 실행하고 사람이 커밋한다.
+  - 이름에 `=`가 들었거나 이름이 UTF-8이 아닌 filter 드라이버는 `-c`로 끌 수 없어 Codex 실행 전에 `WRITER_GUARD_UNAVAILABLE`로 막는다.
+- **중첩 저장소 (RPL-238)**: 중첩 저장소의 git 설정은 Writer가 고칠 수 있어 그 안의 filter도 Main 권한으로 실행될 수 있다. 그래서 `writerCommit` 실행의 모든 `git diff`에 `--ignore-submodules=dirty`를 명령줄로 준다(`.gitmodules`가 `-c` 설정보다 우선하기 때문). 이 옵션 때문에 안쪽의 미커밋 변경을 볼 수 없으므로, 내용이 있는 gitlink가 하나라도 있으면 Codex 실행 전에 `WRITER_NESTED_REPOSITORY`로 막고 `nestedRepositories`에 경로를 최대 50개 적는다. `.git` 없이 파일만 있어도 막는다. 이 확인은 Codex를 띄우기 직전에 한 번 더 한다. 확인하다 오류가 나거나 gitlink 이름이 UTF-8이 아니면 `WRITER_GUARD_UNAVAILABLE`로 막는다. 초기화되지 않은(비어 있는) gitlink만 있으면 정상 진행한다. 실행 중 gitlink가 채워지거나 새 중첩 저장소가 생기면 커밋하지 않는다. 초기화된 submodule이 필요한 작업은 `writerCommit` 없이 실행하고 사람이 커밋한다.
+- **UTF-8이 아닌 이름 (RPL-238)**: git 출력을 UTF-8로 읽으므로 그런 이름은 정확히 알 수 없다. `writerCommit` 실행에서 안전 판단에 쓰는 경로가 이런 이름이면 없는 파일로 보지 않고 거부한다. 추적 파일에 이런 이름이 있으면 `git add` 뒤 거부할 때 index를 되돌리지 않는다.
+- **잔여 위험 (추적 디렉터리 안의 `.git`)**: Codex가 추적 중인 디렉터리 안에 `.git`을 만들어도 드러나지 않고 성공으로 끝날 수 있다. 이 실행은 그 안에서 명령을 실행하지 않지만, 나중에 사람이 그 디렉터리에서 git을 쓰면 심어진 설정이 실행될 수 있다.
 - **잔여 위험 (clean filter)**: Codex 실행 전 dirty 검사는 filter를 끄지 않는다. 앞선 실행이 남긴 변경이 있으면, 다음 실행을 막는 이 검사 자체가 Writer 내용에 filter를 Main 권한으로 실행한다. `writerCommit`이 꺼진 실행은 scope 검사도 filter를 끄지 않고 중첩 저장소 안의 filter도 실행할 수 있다. 드라이버 목록을 읽은 직후 새 드라이버가 git 설정에 추가되면 그 명령은 막지 못한다.
 
-단위 검증: `scripts/test-cross-runtime-codex-writer.mjs` 섹션 J (T1–T6), 섹션 K (K1–K12).
+단위 검증: `scripts/test-cross-runtime-codex-writer.mjs` 섹션 J (T1–T6), 섹션 K (K1–K13).
 - K1 숨은 staged 변경(worktree에서 되돌린 out-of-scope 파일)이 커밋되지 않는다.
 - K2 staged 내용이 worktree와 다른 in-scope 파일은 `WRITER_COMMIT_FAILED`로 거부된다.
 - K3 `git add`·`commit`이 `post-index-change` 훅과 fsmonitor를 실행하지 않는다.
@@ -180,6 +182,7 @@
 - K10 Writer 경로의 어떤 git 호출도 fsmonitor를 실행하지 않는다.
 - K11 ignore로 숨긴 `.gitattributes`는 거부된다.
 - K12 `git add` 전후에 다른 곳에서 stage한 변경은 지워지지 않는다.
+- K13 이름이 UTF-8이 아닌 gitlink와 filter 드라이버는 Codex 실행 전에 거부된다.
 
 ## 재사용 계약
 

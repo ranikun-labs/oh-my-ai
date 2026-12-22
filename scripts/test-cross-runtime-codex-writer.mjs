@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { main } from "./cross-runtime-codex-run.mjs";
 import { runCodexReadOnly, runCodexRequest, runCodexWriter, ownerApprovalDigest, releaseWriterLock,
   writerGitGuard } from "./lib/cross-runtime-codex-runner.mjs";
+import * as runner from "./lib/cross-runtime-codex-runner.mjs";
 import { recordFailure } from "./lib/failure-ledger.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "writer-tests-"));
@@ -1152,6 +1153,59 @@ try {
     };
     assert.equal((await run(f)).code, "WRITER_WORKTREE_DIRTY");
     assert.equal(f.calls.length, 0);
+  });
+  // K13: git paths are bytes. A name that is not UTF-8 is decoded to U+FFFD and then names no file on disk.
+  const badName = Buffer.from([0x73, 0xff]);
+  await test("K13 path parsing: a git path that was not decoded exactly is an error, never a missing path", () => {
+    const decoded = badName.toString("utf8");
+    const entry = name => `160000 ${"a".repeat(40)} 0\tsrc/${name}\0`;
+    assert.deepEqual(runner.gitlinksIn(entry("sub") + `100644 ${"b".repeat(40)} 0\tsrc/${decoded}\0`), ["src/sub"]);
+    assert.throws(() => runner.gitlinksIn(entry("sub") + entry(decoded)), /not valid UTF-8/);
+    assert.deepEqual(runner.exactPaths(["src/a b\nc", "src/한글"]), ["src/a b\nc", "src/한글"]);
+    assert.throws(() => runner.exactPaths(["src/a", `src/${decoded}`]), /not valid UTF-8/);
+  });
+  await test("K13 writerCommit: a gitlink whose name is not UTF-8 is refused before Codex", async () => {
+    // The index entry is written directly, so this runs on file systems that reject such a name.
+    const c = filterFixture({ config: {} });
+    execFileSync("git", ["-C", c.f.repo.wt, "update-index", "-z", "--index-info"], { input: Buffer.concat([
+      Buffer.from(`160000 ${c.revision}\tsrc/`), badName, Buffer.from([0])]), stdio: ["pipe", "ignore", "pipe"] });
+    git(c.f.repo.wt, "commit", "-q", "-m", "gitlink");
+    reApprove(c.f, { revision: headOf(c.f) });
+    const dir = Buffer.concat([Buffer.from(`${path.join(c.f.repo.wt, "src")}/`), badName]);
+    const file = Buffer.concat([dir, Buffer.from("/x.txt")]);
+    let onDisk = true;
+    try { fs.mkdirSync(dir); fs.writeFileSync(file, "user work\n"); } catch { onDisk = false; }
+    const result = await run(c.f);
+    assert.equal(result.code, "WRITER_GUARD_UNAVAILABLE", JSON.stringify(result));
+    assert.equal(c.f.calls.length, 0, "Codex must not start");
+    if (onDisk) assert.equal(fs.readFileSync(file, "utf8"), "user work\n");
+  });
+  await test("K13 writerCommit: a filter driver whose name is not UTF-8 cannot be switched off, so the run is refused", async () => {
+    const c = filterFixture({ config: {}, edit: wt => fs.writeFileSync(path.join(wt, "src", "a.txt"), "b\n") });
+    fs.writeFileSync(path.join(c.f.repo.wt, ".gitattributes"),
+      Buffer.concat([Buffer.from("src/** filter="), badName, Buffer.from("\n")]));
+    git(c.f.repo.wt, "add", "-A");
+    git(c.f.repo.wt, "commit", "-q", "-m", "attributes");
+    reApprove(c.f, { revision: headOf(c.f) });
+    fs.appendFileSync(path.join(c.f.repo.main, ".git", "config"),
+      Buffer.concat([Buffer.from('[filter "'), badName, Buffer.from(`"]\n\tclean = ${c.script}\n`)]));
+    const result = await run(c.f);
+    // Refused before any Writer content exists. The start check itself may still run the filter on committed content.
+    assert.equal(result.code, "WRITER_GUARD_UNAVAILABLE", JSON.stringify(result));
+    assert.equal(c.f.calls.length, 0, "Codex must not start");
+    assert.equal(fs.readFileSync(path.join(c.f.repo.wt, "src", "a.txt"), "utf8"), "a\n");
+  });
+  await test("K9 writerCommit: a gitlink filled after the first check is found right before Codex starts", async () => {
+    const c = emptyGitlink(filterFixture({ config: {} }));
+    let filled = false;
+    c.f.deps.git = (cwd, args) => {
+      if (!filled && args.includes("remote")) { filled = true; fs.writeFileSync(path.join(sub(c.f), "x.txt"), "user\n"); }
+      return realGit(cwd, args);
+    };
+    const result = await run(c.f);
+    assert.equal(result.code, "WRITER_NESTED_REPOSITORY", JSON.stringify(result));
+    assert.equal(c.f.calls.some(call => call.args.includes("exec")), false, "codex exec was not spawned");
+    assert.deepEqual(lockFiles(c.f), []);
   });
   await test("K10 writerCommit: no git call of the Writer path runs fsmonitor, on success and on refusal", async () => {
     for (const fail of [false, true]) {

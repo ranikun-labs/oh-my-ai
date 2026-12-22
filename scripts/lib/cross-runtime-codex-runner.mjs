@@ -370,6 +370,13 @@ function validScope(scope) {
 
 const inScope = (file, scope) => scope.some(entry => entry.endsWith("/") ? file.startsWith(entry) : file === entry);
 const splitZ = text => text.split("\0").filter(Boolean);
+// Git output is decoded as UTF-8, and bytes that are not valid become U+FFFD. Such a name matches nothing on disk, so
+// a check would take the file for missing. Names used for a safety decision go through here and throw instead.
+const inexact = text => text.includes("\ufffd");
+export function exactPaths(names) {
+  if (names.some(inexact)) throw new Error("git returned a name that is not valid UTF-8");
+  return names;
+}
 
 // `pre` holds leading git options (e.g. -c flags) so the Writer commit path can isolate hooks and fsmonitor.
 // The index is listed on its own: `git diff HEAD` cannot see a path that was staged and then reverted in the
@@ -404,8 +411,10 @@ function filterDrivers(git, cwd) {
 }
 
 // Flags that keep every driver from running. They are never a way to commit a filtered file: that file is refused
-// (see filteredFiles). A name containing "=" cannot be written as a -c flag, so it throws and the caller refuses.
+// (see filteredFiles). A name that contains "=" or is not valid UTF-8 cannot be written as a -c flag, so it throws and
+// the caller refuses.
 function filterOffFlags(drivers) {
+  exactPaths(drivers);
   if (drivers.some(name => name.includes("="))) throw new Error("filter driver name cannot be overridden");
   return drivers.flatMap(name => ["-c", `filter.${name}.clean=`, "-c", `filter.${name}.process=`,
     "-c", `filter.${name}.required=false`]);
@@ -455,8 +464,8 @@ function untrustedAttributes(git, fs, cwd, files, revision) {
 }
 
 // Paths recorded as a nested repository (mode 160000) in `git ls-files -s -z` output.
-const gitlinksIn = entries => splitZ(entries).filter(entry => entry.startsWith("160000 "))
-  .map(entry => entry.slice(entry.indexOf("\t") + 1));
+export const gitlinksIn = entries => exactPaths(splitZ(entries).filter(entry => entry.startsWith("160000 "))
+  .map(entry => entry.slice(entry.indexOf("\t") + 1)));
 
 // Nested repositories (gitlinks) with anything in their directory. Git never runs inside: their config can name
 // commands. Files without a .git count too, because git does not report them either. One that is not initialized is an
@@ -683,7 +692,8 @@ async function runCodexWriterCore(input, deps = {}) {
     try {
       fs.writeFileSync(lock, before, { flag: "wx", mode: fs.statSync(file).mode & 0o777 });
       held = true;
-      if (git(worktree, ["ls-files", "-s", "-z"]) !== stagedEntries) return;
+      // Two different names can decode to the same text, so an equal listing proves nothing when one is inexact.
+      if (inexact(stagedEntries) || git(worktree, ["ls-files", "-s", "-z"]) !== stagedEntries) return;
       fs.renameSync(lock, file);
       held = false;
     } catch {} finally { if (held) { try { fs.unlinkSync(lock); } catch {} } }
@@ -708,7 +718,7 @@ async function runCodexWriterCore(input, deps = {}) {
       if (cachedPaths(git, worktree).length > 0) return failed();
       const drivers = filterDrivers(git, worktree);
       const safe = filterOffFlags(drivers);
-      const pending = [...new Set(changedPaths(safe))].sort();
+      const pending = exactPaths([...new Set(changedPaths(safe))].sort());
       if (pending.length === 0) return outcome;
       if (pending.some(file => !inScope(file, scope))) return failed();
       // Attributes can name a filter whose command comes from Main's config and would run as Main. A Writer-authored
@@ -768,16 +778,20 @@ async function runCodexWriterCore(input, deps = {}) {
     try { fs.mkdirSync(noHooks, { recursive: true }); } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
     // `git diff` does not look inside nested repositories here, so uncommitted work in one could not be seen and Codex
     // could overwrite it. The run is refused before anything starts; deeper nesting sits inside one of these.
-    if (request.writerCommit === true) {
+    const nestedRefusal = () => {
+      if (request.writerCommit !== true) return null;
       let nested;
       try { nested = populatedGitlinks(git, fs, worktree); } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
-      if (nested.length > 0) return { ...blocked("WRITER_NESTED_REPOSITORY"), nestedRepositories: nested.slice(0, 50) };
-    }
+      return nested.length > 0
+        ? { ...blocked("WRITER_NESTED_REPOSITORY"), nestedRepositories: nested.slice(0, 50) } : null;
+    };
+    const nestedAtEntry = nestedRefusal();
+    if (nestedAtEntry) return nestedAtEntry;
     if (dirtyPaths(git, worktree).length > 0) return blocked("WRITER_WORKTREE_DIRTY");
     if (request.writerCommit === true) {
       try {
         const safe = filterOffFlags(filterDrivers(git, worktree));
-        for (const file of worktreePaths(git, worktree, safe)) {
+        for (const file of exactPaths(worktreePaths(git, worktree, safe))) {
           convertedAtStart.set(file, fileStamp(fs, path.join(worktree, file)));
         }
       } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
@@ -824,6 +838,8 @@ async function runCodexWriterCore(input, deps = {}) {
     };
     // Synchronous HEAD gate run by runCodex immediately before the exec spawn (see runCodex).
     const beforeExecSync = () => {
+      const nested = nestedRefusal();
+      if (nested) return nested;
       let current;
       try { current = head(); } catch { return blocked("WRITER_WORKTREE_INVALID"); }
       return current === ownerApproval.revision ? null : blocked("REVISION_MISMATCH");
