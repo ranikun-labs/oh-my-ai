@@ -14,7 +14,11 @@ const STOP_DECISIONS = new Set(["STOP", "CHECKPOINT"]);
 function createCliFailureLedger(lease, options) {
   const worktreePath = lease.worktreePath;
   const anchor = resolveLedgerAnchor(worktreePath);
-  const ledgerOptions = { stateRootOverride: options.stateRootOverride, env: options.env, legacyCwd: worktreePath };
+  const ledgerOptions = {
+    stateRootOverride: options.stateRootOverride,
+    env: options.env,
+    legacyCwd: worktreePath,
+  };
   const scope = lease.taskId;
   // The last STOP or CHECKPOINT the gate returned. The in-runner gate call reports through this (see main).
   let lastBlock = null;
@@ -24,7 +28,6 @@ function createCliFailureLedger(lease, options) {
     // and let the Writer run once more (RPL-534).
     const decision = evaluateScopeFailures(anchor, { scope }, ledgerOptions);
     if (decision.status === "ALLOW") return null;
-
     lastBlock = decision;
     return decision;
   };
@@ -32,10 +35,7 @@ function createCliFailureLedger(lease, options) {
   const releaseBlocker = () => {
     try {
       const decision = checkReleaseBlocker(anchor, { scope }, ledgerOptions);
-      // The blocker counts in either file, and approach-change in either file does not lift it.
-      // See releaseBlockerOf.
       if (decision.code === "RELEASE_BLOCKER") return decision;
-
       return null;
     } catch {
       return "UNREADABLE";

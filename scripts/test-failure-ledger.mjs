@@ -945,6 +945,97 @@ check("[RPL-534 장부 합산] 다른 범위와 다른 clone의 실패는 합치
   assert.deepEqual([clone.status, clone.stderr], [0, ""]);
 });
 
+// 각 파일만 보면 이미 막힌 기록에, 다른 파일의 더 이른 전략 변경이 시각순으로 끼어드는 경우.
+const ONE_FILE_CHECKPOINT = [failed(1, "A"), failed(2, "B"), changedTo(3, "C"), failed(4, "C"), failed(6, "C2")];
+const PRESERVED_STOPS = [
+  { name: "P1", status: "CHECKPOINT", legacy: ONE_FILE_CHECKPOINT, shared: [changedTo(5, "D")] },
+  { name: "P2", status: "CHECKPOINT", legacy: [changedTo(5, "D")], shared: ONE_FILE_CHECKPOINT },
+  { name: "P3", status: "STOP", legacy: [failed(2, "A"), failed(3, "B"), changedTo(4, "D")], shared: [failed(1, "X"), failed(5, "Y")] },
+  { name: "P4", status: "STOP", legacy: [failed(1, "A"), failed(3, "B")], shared: [changedTo(2, "D")] },
+];
+
+check("[RPL-534 정지 보존] 한 파일만으로 막힌 기록은 다른 파일의 더 이른 전략 변경으로 풀리지 않는다", () => {
+  const repo = mergedRepository("preserve-stops");
+  const [cwd] = repo.wt;
+  const wrong = [];
+  for (const { name, status, legacy, shared } of PRESERVED_STOPS) {
+    repo.legacy.write(legacy);
+    repo.shared.write(shared);
+    const before = repo.legacy.text();
+    const cliResult = evaluateMerged(cwd);
+    const seen = [cliResult.status, cliResult.stdout.includes(`판정: ${status} (`), gateMerged(repo)];
+    if (JSON.stringify(seen) !== JSON.stringify([2, true, status])) {
+      wrong.push(`${name}: ${JSON.stringify(seen)}`);
+      continue;
+    }
+    const changed = changeAt(cwd, MERGE_SCOPE, MERGE_KEY, "E");
+    if (status === "CHECKPOINT") {
+      assert.match(changed.stderr, /approach_change_checkpoint_active/, name);
+      assert.equal(gateMerged(repo), "CHECKPOINT", name);
+    } else {
+      assert.equal(changed.status, 0, `${name}: ${changed.stderr}`);
+      assert.equal(evaluateMerged(cwd).status, 0, `${name}: 새 전략 변경 뒤에는 풀려야 한다`);
+      assert.equal(gateMerged(repo), "ALLOW", name);
+      assert.equal(recordMerged(cwd, "E").status, 0, name);
+      assertBlocked(recordMerged(cwd, "E2"), "CHECKPOINT", 2);
+    }
+    assert.equal(repo.legacy.text(), before, name);
+  }
+  assert.deepEqual(wrong, []);
+});
+
+check("[RPL-534 정지 보존] 무작위로 나눈 기록에서 파일별 판정보다 느슨해지지 않고, STOP은 새 전략 변경으로 풀린다", () => {
+  const repo = mergedRepository("preserve-property");
+  const [cwd] = repo.wt;
+  const target = { scope: MERGE_SCOPE, invariantKey: MERGE_KEY };
+  const strictness = { ALLOW: 0, STOP: 1, CHECKPOINT: 2 };
+  const merged = { ...gateOptions, legacyCwd: cwd };
+  let state = 534;
+  const random = limit => {
+    state = (Math.imul(state, 1103515245) + 12345) >>> 0;
+    return (state >>> 16) % limit;
+  };
+  // 한 파일의 전략 변경은 그 파일만 보던 이전 버전이 받아들였을 때만 만든다(CHECKPOINT 뒤에는 거부).
+  const accepts = events => {
+    const last = events.findLastIndex(event => event.kind === "approach_change");
+    return last < 0 || events.length - last - 1 < 2;
+  };
+  const counts = { ALLOW: 0, STOP: 0, CHECKPOINT: 0 };
+  let released = 0;
+  for (let round = 0; round < 80; round += 1) {
+    const files = [[], []];
+    const size = 3 + random(7);
+    for (let step = 1; step <= size; step += 1) {
+      const file = files[random(2)];
+      file.push(random(3) === 0 && accepts(file) ? changedTo(step, `변경 ${step}`) : failed(step, `수정 ${step}`));
+    }
+    const [legacy, shared] = files;
+    repo.legacy.write(legacy);
+    repo.shared.write(shared);
+    const label = `round ${round}: ${JSON.stringify(files.map(file => file.map(event => `${event.kind[0]}${event.ts.slice(17, 19)}`)))}`;
+    const actual = evaluateFailure(repo.main, target, merged).status;
+    assert.equal(gateMerged(repo), actual, label);
+    counts[actual] += 1;
+    // legacyCwd 없이 한 파일만 읽으면 이전 버전의 판정과 같다.
+    [[cwd, legacy, shared], [repo.main, shared, legacy]].forEach(([dir, own, other]) => {
+      const alone = evaluateFailure(dir, target, gateOptions).status;
+      if (strictness[actual] >= strictness[alone]) return;
+      const lastFailure = own.findLast(event => event.kind === "failure").ts;
+      const later = other.some(event => event.kind === "approach_change" && event.ts > lastFailure);
+      assert.ok(alone === "STOP" && later, `${label}: ${alone} -> ${actual}`);
+      released += 1;
+    });
+    const change = () => recordApproachChange(repo.main, { ...target, by: "o", reason: "r", newStrategy: "새 전략", ref: "ref" }, merged);
+    if (actual === "CHECKPOINT") {
+      assert.throws(change, error => error.code === "approach_change_checkpoint_active", label);
+    } else {
+      change();
+      assert.equal(evaluateFailure(repo.main, target, merged).status, "ALLOW", `${label}: 새 전략 변경으로 풀려야 한다`);
+    }
+  }
+  assert.ok(Math.min(released, ...Object.values(counts)) > 0, `모든 경우가 나와야 한다: ${JSON.stringify({ counts, released })}`);
+});
+
 check("[RPL-534 worktree 공유] git hook 환경 변수가 있어도 공유 장부에 기록하고, 위치를 정할 수 없으면 멈춘다", () => {
   const worktree = addWorktree("hook-worktree");
   const hookEnv = { ...process.env, GIT_DIR: path.join(repository, ".git", "worktrees", "hook-worktree") };
