@@ -417,6 +417,7 @@ test("ON: OAUTH_CHATGPT_CLIENT_ID가 형식 오류이거나 OAUTH_CLIENT_ID와 �
 // RPL-447: 연결 해제 설정. 배포는 함수 환경을 통째로 쓰므로, 입력이 없으면 함수에 있던 값을 유지하고 바꾸는 것은 명시 입력으로만 한다.
 const DISC_ON = { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL };
 const DISC_KEYS = Object.keys(DISC_ON);
+const ACTIVATION = "backlink-pass-owner-approved"; // 꺼짐→켜짐 사람 확인 표시(스크립트 상수와 같은 값)
 const NEW_ORIGIN = "https://oauth-new.example.invalid";
 const NEW_RETURN_URL = "https://app-new.example.invalid/settings";
 
@@ -466,7 +467,7 @@ test("연결 해제: 스위치 없이 주소 두 개만 있던 함수는 주소�
 
 test("연결 해제: true와 주소 두 개를 명시하면 켜지고, 바뀌는 내용이 첫 쓰기 전에 드러난다", () => {
   for (const current of [null, {}]) {
-    const r = runDisconnect(current, DISC_ON);
+    const r = runDisconnect(current, { ...DISC_ON, OAUTH_DISCONNECT_ACTIVATION_CONFIRM: ACTIVATION });
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(r.disc, DISC_ON);
     assert.match(r.stderr, /연결 해제 스위치: 꺼짐 → 켜짐 \(명시 입력\)/);
@@ -503,12 +504,10 @@ test("연결 해제: true인데 주소가 빠졌거나 스위치가 true·false�
   }
 });
 
-test("연결 해제: 함수의 기존 값이 일부만 있거나 읽을 수 없으면 지우지 않고 쓰기 전에 중단한다", () => {
+test("연결 해제: 켜진 함수의 주소가 일부만 있거나 읽을 수 없으면 지우지 않고 쓰기 전에 중단한다", () => {
   const cases = [
     { OAUTH_DISCONNECT_ENABLED: "true" },
     { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_ORIGIN: ORIGIN },
-    { OAUTH_ORIGIN: ORIGIN },
-    { OAUTH_DISCONNECT_RETURN_URL: RETURN_URL },
     { ...DISC_ON, OAUTH_DISCONNECT_ENABLED: "TRUE" },
     { ...DISC_ON, OAUTH_ORIGIN: `${ORIGIN}/path` },
   ];
@@ -520,7 +519,7 @@ test("연결 해제: 함수의 기존 값이 일부만 있거나 읽을 수 없�
 test("연결 해제: 서버가 거부하는 주소는 서버와 같은 검사로 쓰기 전에 중단한다", () => {
   // 둘 다 모양 검사는 통과하지만 서버(readOAuthEnv)는 거부한다. 기본 포트를 적은 origin은 배포되면 모든 요청이 403이다.
   for (const extra of [{ OAUTH_ORIGIN: `${ORIGIN}:443` }, { OAUTH_DISCONNECT_RETURN_URL: "https:///" }]) {
-    assertRefused(runDisconnect({}, { ...DISC_ON, ...extra }), /서버 설정 검사/, JSON.stringify(extra));
+    assertRefused(runDisconnect({}, { ...DISC_ON, ...extra, OAUTH_DISCONNECT_ACTIVATION_CONFIRM: ACTIVATION }), /서버 설정 검사/, JSON.stringify(extra));
   }
 });
 
@@ -705,4 +704,80 @@ test("서버가 읽는 OAuth 환경변수 이름 전부가 배포 스크립트�
   assert.ok(m, "SERVER_ENV_NAMES 목록이 스크립트에 없다");
   assert.deepEqual(m[1].trim().split(/\s+/).sort(), serverNames);
   for (const n of serverNames) assert.ok(sh.includes(`"${n}":`), `${n}: 환경 파일에 쓰지 않는다`);
+});
+
+// 2차 보강(독립 검수 M-1·MINOR 1·3·5). 켜기는 사람 확인을 요구하고, 끄기는 깨진 주소가 있어도 열려 있다.
+const ACT_KEY = "OAUTH_DISCONNECT_ACTIVATION_CONFIRM";
+
+test("연결 해제 켜기(꺼짐·새 함수→켜짐): 확인 표시가 없거나 다르면 AWS 쓰기 전에 거부한다", () => {
+  for (const current of [null, {}, { OAUTH_DISCONNECT_ENABLED: "false" }]) {
+    assertRefused(runDisconnect(current, DISC_ON), new RegExp(ACT_KEY), `없음 ${JSON.stringify(current)}`);
+  }
+  assertRefused(runDisconnect(null, { ...DISC_ON, [ACT_KEY]: "yes" }), new RegExp(ACT_KEY), "다른 값");
+});
+
+test("연결 해제 켜기: 확인 표시를 주면 켜지고, 표시는 함수 환경에 저장되지 않는다", () => {
+  const r = runWithFunction(null, { ...DISC_ON, [ACT_KEY]: ACTIVATION });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(ACT_KEY in r.vars, false, "확인 표시가 함수 환경에 저장됐다");
+  assert.equal(r.vars.OAUTH_DISCONNECT_ENABLED, "true");
+});
+
+test("연결 해제: 이미 켜진 함수는 확인 표시 없이 같은 명시 입력으로 재배포된다", () => {
+  const r = runDisconnect(DISC_ON, DISC_ON);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.disc, DISC_ON);
+  assert.doesNotMatch(r.stderr, new RegExp(ACT_KEY));
+});
+
+test("연결 해제 끄기: 주소가 없거나 깨졌거나 한쪽만 있어도 false만으로 끌 수 있고, 깨진 주소는 넣지 않는다", () => {
+  const cases = [
+    { OAUTH_ORIGIN: ORIGIN },
+    { OAUTH_DISCONNECT_RETURN_URL: RETURN_URL },
+    { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_ORIGIN: "http://bad.example.invalid", OAUTH_DISCONNECT_RETURN_URL: RETURN_URL },
+    { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: "https:///" },
+  ];
+  for (const current of cases) {
+    const r = runWithFunction(current, { OAUTH_DISCONNECT_ENABLED: "false" });
+    assert.equal(r.status, 0, `${Object.keys(current).join(",")}: ${r.stderr}`);
+    assert.deepEqual(Object.keys(r.vars).sort(), [...REQUIRED_ENV].sort());
+  }
+});
+
+test("연결 해제 끄기: 주소 두 개가 모양은 맞지만 서버가 거부하면 주소를 뺀 뒤 다시 검사해 끌 수 있다", () => {
+  const r = runWithFunction({ OAUTH_DISCONNECT_ENABLED: "true", OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: "https:///" }, { OAUTH_DISCONNECT_ENABLED: "false" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /서버 검사에서 막혀 넣지 않음/);
+  assert.deepEqual(Object.keys(r.vars).sort(), [...REQUIRED_ENV].sort());
+});
+
+test("연결 해제 끄기: 유효한 주소 두 개는 끌 때도 그대로 남는다 (기존 동작 유지)", () => {
+  const r = runWithFunction(DISC_ON, { OAUTH_DISCONNECT_ENABLED: "false" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.vars.OAUTH_ORIGIN, ORIGIN);
+  assert.equal(r.vars.OAUTH_DISCONNECT_RETURN_URL, RETURN_URL);
+  assert.equal("OAUTH_DISCONNECT_ENABLED" in r.vars, false);
+});
+
+test("guard_known_names 호출이 배포 본문에 있고 서버 검사보다 먼저 돈다 (호출을 지우면 실패)", () => {
+  const m = /cmd_deploy_oauth\(\) \{([\s\S]*?)\n\}/.exec(fs.readFileSync(SCRIPT, "utf8"));
+  assert.ok(m, "cmd_deploy_oauth가 없다");
+  const lines = m[1].split("\n").map((s) => s.trim());
+  const g = lines.indexOf("guard_known_names");
+  assert.ok(g >= 0, "guard_known_names 호출이 없다");
+  assert.ok(g < lines.indexOf("check_env_with_server"), "guard가 서버 검사 뒤에 있다");
+  assert.ok(lines.indexOf("recheck_inherited") < lines.indexOf("write_env_file"), "쓰기 직전 재확인이 쓰기보다 뒤에 있다");
+});
+
+test("쓰기 직전 재확인: 패키지 준비 중 함수의 이어받은 값이 바뀌면 쓰기 전에 중단한다", () => {
+  const ctx = setup();
+  fs.writeFileSync(path.join(ctx.state, `cur-OAUTH_CHATGPT_CLIENT_ID`), CHATGPT_OLD);
+  // 패키지 빌드(npm 호출) 중에 함수 값이 바뀌었다고 흉내 낸다.
+  const moved = FAKE_NPM.replace("#!/usr/bin/env bash\n", `#!/usr/bin/env bash\nprintf '%s' test-chatgpt-moved > "$FAKE_STATE/cur-OAUTH_CHATGPT_CLIENT_ID"\n`);
+  fs.writeFileSync(path.join(ctx.bin, "npm"), moved, { mode: 0o755 });
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1 });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /배포 준비 중에 바뀌었습니다/);
+  assert.doesNotMatch(r.calls, writeCalls);
+  assert.equal(r.stderr.includes("test-chatgpt-moved"), false);
 });

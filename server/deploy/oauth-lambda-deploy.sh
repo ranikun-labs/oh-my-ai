@@ -87,6 +87,12 @@ OAUTH_RECONSENT_URL="${OAUTH_RECONSENT_URL:-}"              # 재동의 주소(h
 # 서버가 읽는 환경변수 이름(assemble.mjs의 OAUTH_ENV_NAMES·OAUTH_OPTIONAL_ENV_NAMES·OAUTH_DISCONNECT_ENV_NAME, 16개).
 # 배포는 함수 환경을 통째로 쓰므로 이 목록의 이름이 환경 파일에서 빠지면 조용히 지워진다. guard_known_names가 막는다.
 SERVER_ENV_NAMES=(OAUTH_ISSUER OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM OAUTH_CONSENT_PATH OAUTH_RECONSENT_URL OAUTH_IDENTITY_LOGIN_URL OAUTH_HANDOFF_TABLE OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL OAUTH_DISCONNECT_ENABLED OAUTH_CHATGPT_CLIENT_ID)
+# 연결 해제 켜기(꺼짐→켜짐)의 사람 확인 표시. PASS 증명이 아니다. 함수 환경에는 저장하지 않는다.
+# 서버 게이트(assemble.mjs 활성화 게이트, backlink-proof.mjs)는 백링크 점검 PASS 기록과 Owner 승인 뒤에만 켜라고 정한다.
+readonly DISC_ACTIVATION_PHRASE="backlink-pass-owner-approved"
+OAUTH_DISCONNECT_ACTIVATION_CONFIRM="${OAUTH_DISCONNECT_ACTIVATION_CONFIRM:-}"
+DISC_ADDR_DROPPED=0   # 꺼짐 상태에서 깨졌거나 한쪽만 남은 연결 해제 주소를 넣지 않기로 했으면 1
+SNAP_FIRST=""         # 이어받는 함수 값의 첫 읽기 결과 (쓰기 직전 재확인용)
 
 usage() {
   cat <<'EOF'
@@ -98,6 +104,7 @@ usage() {
 환경변수(값은 출력하지 않는다): 필수 OAUTH_ISSUER(기본 https://oauth.devai.ranikunlabs.com) OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM OAUTH_CONSENT_PATH OAUTH_IDENTITY_LOGIN_URL OAUTH_HANDOFF_TABLE
 선택(주지 않으면 함수에 있던 값을 유지): OAUTH_CHATGPT_CLIENT_ID OAUTH_RECONSENT_URL
 연결 해제(선택, 주지 않으면 함수에 있던 값을 유지): OAUTH_DISCONNECT_ENABLED(true 또는 false) OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL. true면 주소 두 개도 함께 준다.
+  꺼짐→켜짐은 OAUTH_DISCONNECT_ACTIVATION_CONFIRM=backlink-pass-owner-approved 도 함께 줘야 한다(사람 확인 표시, PASS 증명 아님).
 EOF
 }
 
@@ -335,13 +342,31 @@ resolve_disconnect_env() {
     OAUTH_DISCONNECT_RETURN_URL="$cur_return"
   fi
   if [ "$OAUTH_DISCONNECT_ENABLED" = "true" ]; then after="켜짐"; fi
-  if [ "$after" = "켜짐" ] || [ -n "$OAUTH_ORIGIN$OAUTH_DISCONNECT_RETURN_URL" ]; then
+  if [ "$after" = "켜짐" ]; then
+    # 켜짐: 주소 두 개가 모두 있고 모양이 맞아야 한다. 이어받은 값이 깨졌으면 추측하지 않고 중단한다.
     { origin_shape_ok "$OAUTH_ORIGIN" && return_url_shape_ok "$OAUTH_DISCONNECT_RETURN_URL"; } \
-      || die "함수에 있는 연결 해제 주소가 일부만 있거나 형식이 틀려 이어받을 수 없습니다. OAUTH_ORIGIN과 OAUTH_DISCONNECT_RETURN_URL을 함께 명시하세요 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
+      || die "연결 해제 주소가 일부만 있거나 형식이 틀려 켤 수 없습니다. OAUTH_ORIGIN과 OAUTH_DISCONNECT_RETURN_URL을 함께 명시하세요 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
+    # 꺼짐→켜짐만 사람 확인을 요구한다. 이미 켜진 함수를 이어받는 재배포에는 요구하지 않는다.
+    if [ "$before" != "켜짐" ] && [ "$OAUTH_DISCONNECT_ACTIVATION_CONFIRM" != "$DISC_ACTIVATION_PHRASE" ]; then
+      die "연결 해제를 꺼짐에서 켜짐으로 바꾸려면 OAUTH_DISCONNECT_ACTIVATION_CONFIRM=$DISC_ACTIVATION_PHRASE 를 함께 주세요. 이 값은 사람이 백링크 점검 PASS 기록과 Owner 승인을 확인했다는 표시일 뿐이며, 스크립트가 PASS를 증명하지 않습니다. 함수 환경에는 저장하지 않습니다. 아무것도 바꾸지 않았습니다."
+    fi
+  else
+    # 꺼짐: 끄는 길은 항상 열려 있어야 한다. 주소가 둘 다 맞으면 그대로 두고, 없거나 깨졌거나 한쪽만 있으면 넣지 않는다.
+    # 서버는 깨진 OAUTH_ORIGIN이 있으면 스위치와 상관없이 모든 요청을 403으로 막으므로(assemble.mjs readOAuthEnv·조립), 넣지 않는 것이 안전하다.
+    if ! { origin_shape_ok "$OAUTH_ORIGIN" && return_url_shape_ok "$OAUTH_DISCONNECT_RETURN_URL"; }; then
+      if [ -n "$OAUTH_ORIGIN$OAUTH_DISCONNECT_RETURN_URL" ]; then
+        log "연결 해제 주소: 넣지 않음 (꺼짐 상태에서 한쪽만 있거나 형식이 틀림. 값은 출력하지 않음)"
+      fi
+      OAUTH_ORIGIN=""
+      OAUTH_DISCONNECT_RETURN_URL=""
+      DISC_ADDR_DROPPED=1
+    fi
   fi
   log "연결 해제 스위치: $before → $after ($source)"
-  log_change OAUTH_ORIGIN "$cur_origin" "$OAUTH_ORIGIN"
-  log_change OAUTH_DISCONNECT_RETURN_URL "$cur_return" "$OAUTH_DISCONNECT_RETURN_URL"
+  if [ "$DISC_ADDR_DROPPED" != 1 ]; then
+    log_change OAUTH_ORIGIN "$cur_origin" "$OAUTH_ORIGIN"
+    log_change OAUTH_DISCONNECT_RETURN_URL "$cur_return" "$OAUTH_DISCONNECT_RETURN_URL"
+  fi
 }
 
 # RPL-447 2차: 입력이 없는 선택 값(ChatGPT 클라이언트 ID, 재동의 주소)은 함수에 있던 값을 이어받는다(lambda-pilot.sh RPL-545와 같은 규칙).
@@ -365,6 +390,26 @@ resolve_optional_env() {
   fi
   log_change OAUTH_CHATGPT_CLIENT_ID "$cur_chatgpt" "$OAUTH_CHATGPT_CLIENT_ID"
   log_change OAUTH_RECONSENT_URL "$cur_reconsent" "$OAUTH_RECONSENT_URL"
+  SNAP_FIRST="$(inherited_snapshot)"
+}
+
+# 이어받는 함수 값(연결 해제 3개, ChatGPT, 재동의)의 현재 상태를 한 줄로 만든다. 값은 비교에만 쓰고 출력하지 않는다.
+# 함수가 없으면 nofn이다. 첫 읽기와 쓰기 직전 읽기가 같아야 한다.
+inherited_snapshot() {
+  local a b c d e
+  if ! function_exists; then printf 'nofn'; return 0; fi
+  a="$(existing_var OAUTH_DISCONNECT_ENABLED)"
+  b="$(existing_var OAUTH_ORIGIN)"
+  c="$(existing_var OAUTH_DISCONNECT_RETURN_URL)"
+  d="$(existing_var OAUTH_CHATGPT_CLIENT_ID)"
+  e="$(existing_var OAUTH_RECONSENT_URL)"
+  printf '%s\037%s\037%s\037%s\037%s' "$a" "$b" "$c" "$d" "$e"
+}
+
+# 패키지 빌드·점검 동안 함수 값이 바뀌었으면 쓰지 않고 중단한다. 줄어든 창이지만 읽기와 쓰기 사이의 완전한 원자성은 아니다(한계).
+recheck_inherited() {
+  [ "$(inherited_snapshot)" = "$SNAP_FIRST" ] \
+    || die "함수의 연결 해제·선택 설정이 배포 준비 중에 바뀌었습니다. 아무것도 바꾸지 않았습니다. 다시 실행하세요 (값은 출력하지 않음)."
 }
 
 # 함수에 값이 있는 서버 이름이 새 환경 파일에서 빠지면 배포를 막는다. 배포는 환경을 통째로 쓰므로 빠진 이름은 조용히 지워진다.
@@ -376,6 +421,7 @@ guard_known_names() {
     cur="$(existing_var "$n")"
     [ -n "$cur" ] || continue
     if [ "$n" = OAUTH_DISCONNECT_ENABLED ] && [ "$OAUTH_DISCONNECT_ENABLED" != true ]; then continue; fi
+    if [ "$DISC_ADDR_DROPPED" = 1 ] && { [ "$n" = OAUTH_ORIGIN ] || [ "$n" = OAUTH_DISCONNECT_RETURN_URL ]; }; then continue; fi
     grep -q "\"$n\":" "$ENV_FILE" \
       || die "함수에 있는 $n 이(가) 새 환경 파일에 없습니다. 배포하면 지워지므로 중단합니다 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
   done
@@ -496,10 +542,27 @@ const cfg = readOAuthEnv(vars);
 const usesDisconnect = "OAUTH_ORIGIN" in vars || vars.OAUTH_DISCONNECT_ENABLED === "true";
 if (cfg === null || cfg.originInvalid || (usesDisconnect && (cfg.origin === null || cfg.disconnectReturnUrl === null))) process.exit(1);
 CHECK_JS
-  if ! ( cd "$stage" && env -i PATH="$PATH" HOME="$TMP_DIR" CHECK_ENV_FILE="$ENV_FILE" CHECK_ASSEMBLE_URL="file://$stage/server/oauth/assemble.mjs" node "$check_file" >&2 ); then
-    die "서버 설정 검사를 통과하지 못했습니다. OAUTH_ORIGIN(기본 포트 443은 적지 않음)·OAUTH_DISCONNECT_RETURN_URL·OAUTH_RECONSENT_URL 등 주소 형식을 확인하세요 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
+  if ! run_env_check "$stage" "$check_file"; then
+    # 끄기 상태에서만: 연결 해제 주소가 서버 검사에서 막히면 넣지 않고 한 번 더 검사한다. 끄는 길은 항상 열려 있어야 한다.
+    # 근거: 서버 판정에서 깨진 주소는 스위치와 상관없이 막는 원인이 된다(OAUTH_ORIGIN은 모든 요청 403). 주소를 빼면 서버는 연결 해제를 꺼진 것으로 본다.
+    if [ "$OAUTH_DISCONNECT_ENABLED" != true ] && [ -n "$OAUTH_ORIGIN$OAUTH_DISCONNECT_RETURN_URL" ] && [ "$DISC_ADDR_DROPPED" != 1 ]; then
+      log "연결 해제 주소: 서버 검사에서 막혀 넣지 않음 (꺼짐 상태, 값은 출력하지 않음)"
+      OAUTH_ORIGIN=""
+      OAUTH_DISCONNECT_RETURN_URL=""
+      DISC_ADDR_DROPPED=1
+      write_env_file
+      run_env_check "$stage" "$check_file" \
+        || die "서버 설정 검사를 통과하지 못했습니다 (주소를 뺀 뒤에도 실패). OAUTH_RECONSENT_URL·ChatGPT·필수 값을 확인하세요 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
+    else
+      die "서버 설정 검사를 통과하지 못했습니다. OAUTH_ORIGIN(기본 포트 443은 적지 않음)·OAUTH_DISCONNECT_RETURN_URL·OAUTH_RECONSENT_URL 등 주소 형식을 확인하세요 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
+    fi
   fi
   log "서버 설정 검사 통과"
+}
+
+# 서버 검사 실행. 격리 환경(env -i)에서 돈다. 인자: 패키지 stage 경로, 검사 스크립트 경로.
+run_env_check() {
+  ( cd "$1" && env -i PATH="$PATH" HOME="$TMP_DIR" CHECK_ENV_FILE="$ENV_FILE" CHECK_ASSEMBLE_URL="file://$1/server/oauth/assemble.mjs" node "$2" >&2 )
 }
 
 create_function() {
@@ -543,6 +606,7 @@ cmd_deploy_oauth() {
   resolve_optional_env
   build_package
   smoke_check_oauth
+  recheck_inherited
   write_env_file
   guard_known_names
   check_env_with_server
