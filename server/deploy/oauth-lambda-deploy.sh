@@ -311,7 +311,6 @@ log_change() {
 # RPL-447: 배포는 함수 환경을 통째로 쓴다. 입력하지 않은 연결 해제 설정은 함수에 있던 값을 이어받아 말없이 지워지지 않게 한다.
 # 이어받을 값이 일부뿐이거나 형식이 틀리면 추측하지 않고 중단한다. 읽기만 하며, 무엇이 바뀌는지 첫 쓰기 전에 알린다.
 # 함수 환경변수를 읽을 수 있는지 확인한다. 복호화에 실패하면 Variables가 비어 보인다. "설정 없음"으로 오해해 지우지 않도록 먼저 본다.
-# 함수가 있을 때만 부른다. 연결 해제·선택 값 해석이 모두 이 확인을 거친 뒤에 existing_var을 읽는다.
 function_env_readable() {
   local env_error
   env_error="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" \
@@ -319,97 +318,131 @@ function_env_readable() {
   { [ -z "$env_error" ] || [ "$env_error" = "None" ]; } || die "함수의 환경변수를 읽지 못했습니다 (AWS가 환경변수 오류를 돌려줌). 아무것도 바꾸지 않았습니다."
 }
 
-resolve_disconnect_env() {
-  local cur_on="" cur_origin="" cur_return="" before="꺼짐" after="꺼짐" source="명시 입력"
+# 판정 플래그(전역). 입력이 명시했는지, 함수에서 이어받았는지, 실제로 뺐는지를 구분한다.
+DISC_EXPLICIT_OFF=0    # OAUTH_DISCONNECT_ENABLED=false를 이번 명령에서 명시했다
+DISC_ADDR_INHERITED=0  # 연결 해제 주소를 함수에서 이어받았다(입력 없음)
+RECON_INHERITED=0      # 재동의 주소를 함수에서 이어받았다(입력 없음)
+RECON_DROPPED=0        # 재동의 주소를 넣지 않기로 했다
+
+snap_of() { printf '%s\037%s\037%s\037%s\037%s\037%s' "$@"; }
+
+# 이어받는 함수 값을 한 번만 읽는다. 판정과 쓰기 직전 재확인은 모두 이 첫 읽기를 기준으로 삼는다.
+read_inherited() {
+  CUR_FN=0
+  CUR_ON=""
+  CUR_ORIGIN=""
+  CUR_RETURN=""
+  CUR_CHATGPT=""
+  CUR_RECON=""
   if function_exists; then
+    CUR_FN=1
     function_env_readable
-    cur_on="$(existing_var OAUTH_DISCONNECT_ENABLED)"
-    cur_origin="$(existing_var OAUTH_ORIGIN)"
-    cur_return="$(existing_var OAUTH_DISCONNECT_RETURN_URL)"
+    CUR_ON="$(existing_var OAUTH_DISCONNECT_ENABLED)"
+    CUR_ORIGIN="$(existing_var OAUTH_ORIGIN)"
+    CUR_RETURN="$(existing_var OAUTH_DISCONNECT_RETURN_URL)"
+    CUR_CHATGPT="$(existing_var OAUTH_CHATGPT_CLIENT_ID)"
+    CUR_RECON="$(existing_var OAUTH_RECONSENT_URL)"
   fi
-  case "$cur_on" in
+  SNAP_FIRST="$(snap_of "$CUR_FN" "$CUR_ON" "$CUR_ORIGIN" "$CUR_RETURN" "$CUR_CHATGPT" "$CUR_RECON")"
+}
+
+# 쓰기 직전에 같은 값을 다시 읽는다. 값 자체는 비교에만 쓰고 출력하지 않는다.
+snapshot_fresh() {
+  local f=0 a="" b="" c="" d="" e=""
+  if function_exists; then
+    f=1
+    function_env_readable
+    a="$(existing_var OAUTH_DISCONNECT_ENABLED)"
+    b="$(existing_var OAUTH_ORIGIN)"
+    c="$(existing_var OAUTH_DISCONNECT_RETURN_URL)"
+    d="$(existing_var OAUTH_CHATGPT_CLIENT_ID)"
+    e="$(existing_var OAUTH_RECONSENT_URL)"
+  fi
+  snap_of "$f" "$a" "$b" "$c" "$d" "$e"
+}
+
+# 쓰기 직전 재확인. 첫 읽기와 다르면 아무것도 바꾸지 않고 중단한다.
+# 재확인 뒤 update-function 호출 전까지 로그 그룹 확인·생성 호출이 한 번 있다. 그 사이에 바뀐 값은 이번 실행이 잡지 못한다(한계).
+recheck_inherited() {
+  [ "$(snapshot_fresh)" = "$SNAP_FIRST" ] \
+    || die "함수의 연결 해제·선택 설정이 배포 준비 중에 바뀌었습니다. 아무것도 바꾸지 않았습니다. 다시 실행하세요 (값은 출력하지 않음)."
+}
+
+# 연결 해제 스위치와 주소를 정한다. 입력이 있으면 입력을, 없으면 함수의 첫 읽기 값을 쓴다.
+resolve_disconnect_env() {
+  local before="꺼짐" after="꺼짐" source="명시 입력" input_addr=0 pair_cur=0 pair_ok=0
+  case "$CUR_ON" in
     true) before="켜짐" ;;
     ""|false) ;;
     *) before="알 수 없음" ;;
   esac
+  DISC_EXPLICIT_OFF=0
+  if [ "$OAUTH_DISCONNECT_ENABLED" = false ]; then DISC_EXPLICIT_OFF=1; fi
   if [ -z "$OAUTH_DISCONNECT_ENABLED" ]; then
     [ "$before" != "알 수 없음" ] || die "함수에 있는 연결 해제 스위치 값을 해석할 수 없습니다. OAUTH_DISCONNECT_ENABLED를 true 또는 false로 명시하세요. 아무것도 바꾸지 않았습니다."
-    OAUTH_DISCONNECT_ENABLED="$cur_on"
+    OAUTH_DISCONNECT_ENABLED="$CUR_ON"
     source="기존 값 유지"
   fi
-  if [ -z "$OAUTH_ORIGIN" ]; then
-    OAUTH_ORIGIN="$cur_origin"
-    OAUTH_DISCONNECT_RETURN_URL="$cur_return"
-  fi
-  if [ "$OAUTH_DISCONNECT_ENABLED" = "true" ]; then after="켜짐"; fi
-  if [ "$after" = "켜짐" ]; then
-    # 켜짐: 주소 두 개가 모두 있고 모양이 맞아야 한다. 이어받은 값이 깨졌으면 추측하지 않고 중단한다.
-    { origin_shape_ok "$OAUTH_ORIGIN" && return_url_shape_ok "$OAUTH_DISCONNECT_RETURN_URL"; } \
-      || die "연결 해제 주소가 일부만 있거나 형식이 틀려 켤 수 없습니다. OAUTH_ORIGIN과 OAUTH_DISCONNECT_RETURN_URL을 함께 명시하세요 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
-    # 꺼짐→켜짐만 사람 확인을 요구한다. 이미 켜진 함수를 이어받는 재배포에는 요구하지 않는다.
-    if [ "$before" != "켜짐" ] && [ "$OAUTH_DISCONNECT_ACTIVATION_CONFIRM" != "$DISC_ACTIVATION_PHRASE" ]; then
-      die "연결 해제를 꺼짐에서 켜짐으로 바꾸려면 OAUTH_DISCONNECT_ACTIVATION_CONFIRM=$DISC_ACTIVATION_PHRASE 를 함께 주세요. 이 값은 사람이 백링크 점검 PASS 기록과 Owner 승인을 확인했다는 표시일 뿐이며, 스크립트가 PASS를 증명하지 않습니다. 함수 환경에는 저장하지 않습니다. 아무것도 바꾸지 않았습니다."
-    fi
+  DISC_ADDR_INHERITED=0
+  if [ -n "$OAUTH_ORIGIN" ]; then
+    input_addr=1
   else
-    # 꺼짐: 끄는 길은 항상 열려 있어야 한다. 주소가 둘 다 맞으면 그대로 두고, 없거나 깨졌거나 한쪽만 있으면 넣지 않는다.
-    # 서버는 깨진 OAUTH_ORIGIN이 있으면 스위치와 상관없이 모든 요청을 403으로 막으므로(assemble.mjs readOAuthEnv·조립), 넣지 않는 것이 안전하다.
-    if ! { origin_shape_ok "$OAUTH_ORIGIN" && return_url_shape_ok "$OAUTH_DISCONNECT_RETURN_URL"; }; then
-      if [ -n "$OAUTH_ORIGIN$OAUTH_DISCONNECT_RETURN_URL" ]; then
-        log "연결 해제 주소: 넣지 않음 (꺼짐 상태에서 한쪽만 있거나 형식이 틀림. 값은 출력하지 않음)"
-      fi
+    OAUTH_ORIGIN="$CUR_ORIGIN"
+    OAUTH_DISCONNECT_RETURN_URL="$CUR_RETURN"
+    if [ -n "$CUR_ORIGIN$CUR_RETURN" ]; then DISC_ADDR_INHERITED=1; fi
+  fi
+  if origin_shape_ok "$CUR_ORIGIN" && return_url_shape_ok "$CUR_RETURN"; then pair_cur=1; fi
+  if origin_shape_ok "$OAUTH_ORIGIN" && return_url_shape_ok "$OAUTH_DISCONNECT_RETURN_URL"; then pair_ok=1; fi
+  if [ "$OAUTH_DISCONNECT_ENABLED" = true ]; then after="켜짐"; fi
+  if [ "$after" = "켜짐" ]; then
+    [ "$pair_ok" = 1 ] || die "연결 해제 주소가 일부만 있거나 형식이 틀려 켤 수 없습니다. OAUTH_ORIGIN과 OAUTH_DISCONNECT_RETURN_URL을 함께 명시하세요 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
+    # 확인 표시는 꺼짐(또는 새 함수)→켜짐, 또는 주소가 없던 켜진 함수에 주소를 새로 주는 경우에만 요구한다.
+    if [ "$before" != "켜짐" ] || { [ "$pair_cur" = 0 ] && [ "$input_addr" = 1 ]; }; then
+      [ "$OAUTH_DISCONNECT_ACTIVATION_CONFIRM" = "$DISC_ACTIVATION_PHRASE" ] \
+        || die "연결 해제를 켜려면 OAUTH_DISCONNECT_ACTIVATION_CONFIRM=$DISC_ACTIVATION_PHRASE 를 함께 주세요. 이 값은 사람의 확인 표시일 뿐 PASS 증명이 아니며 함수 환경에 저장하지 않습니다. 켜기 조건은 harness-foundation-docs의 docs/contracts/backend-service-foundation/platform-v2-auth-contract.md §10.2.a에 있습니다. 네 조건이 모두 닫히고, 점검 PASS 기록과 Owner 승인이 있어야 켭니다. 아무것도 바꾸지 않았습니다."
+    fi
+  elif [ -n "$OAUTH_ORIGIN$OAUTH_DISCONNECT_RETURN_URL" ] && [ "$pair_ok" = 0 ]; then
+    # 끄기: 함수에서 이어받은 깨진 주소는 명시 false일 때만 뺀다. 입력 없는 재배포는 막힌 함수를 말없이 다시 열지 않도록 중단한다.
+    if [ "$DISC_EXPLICIT_OFF" = 1 ] && [ "$DISC_ADDR_INHERITED" = 1 ]; then
+      log "연결 해제 주소: 넣지 않음 (명시 꺼짐 + 함수의 깨진 값, 값은 출력하지 않음)"
       OAUTH_ORIGIN=""
       OAUTH_DISCONNECT_RETURN_URL=""
       DISC_ADDR_DROPPED=1
+    else
+      die "함수에 있는 연결 해제 주소가 깨졌거나 한쪽만 있어 그대로 둘 수 없습니다. 주소를 버리려면 OAUTH_DISCONNECT_ENABLED=false를 명시해 다시 배포하세요(주소 두 개가 빠지고 꺼짐으로 바뀝니다). 주소를 고치려면 OAUTH_ORIGIN과 OAUTH_DISCONNECT_RETURN_URL을 올바른 값으로 함께 주세요 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
     fi
   fi
   log "연결 해제 스위치: $before → $after ($source)"
   if [ "$DISC_ADDR_DROPPED" != 1 ]; then
-    log_change OAUTH_ORIGIN "$cur_origin" "$OAUTH_ORIGIN"
-    log_change OAUTH_DISCONNECT_RETURN_URL "$cur_return" "$OAUTH_DISCONNECT_RETURN_URL"
+    log_change OAUTH_ORIGIN "$CUR_ORIGIN" "$OAUTH_ORIGIN"
+    log_change OAUTH_DISCONNECT_RETURN_URL "$CUR_RETURN" "$OAUTH_DISCONNECT_RETURN_URL"
   fi
 }
 
 # RPL-447 2차: 입력이 없는 선택 값(ChatGPT 클라이언트 ID, 재동의 주소)은 함수에 있던 값을 이어받는다(lambda-pilot.sh RPL-545와 같은 규칙).
 # 이어받은 값도 환경 파일에 JSON으로 그대로 들어가므로 셸에서 모양을 본다. 서버 판정(readOAuthEnv)은 check_env_with_server가 한다.
 resolve_optional_env() {
-  local cur_chatgpt="" cur_reconsent=""
-  if function_exists; then
-    function_env_readable
-    cur_chatgpt="$(existing_var OAUTH_CHATGPT_CLIENT_ID)"
-    cur_reconsent="$(existing_var OAUTH_RECONSENT_URL)"
+  if [ -z "$OAUTH_CHATGPT_CLIENT_ID" ]; then OAUTH_CHATGPT_CLIENT_ID="$CUR_CHATGPT"; fi
+  RECON_INHERITED=0
+  if [ -z "$OAUTH_RECONSENT_URL" ]; then
+    OAUTH_RECONSENT_URL="$CUR_RECON"
+    if [ -n "$CUR_RECON" ]; then RECON_INHERITED=1; fi
   fi
-  if [ -z "$OAUTH_CHATGPT_CLIENT_ID" ]; then OAUTH_CHATGPT_CLIENT_ID="$cur_chatgpt"; fi
-  if [ -z "$OAUTH_RECONSENT_URL" ]; then OAUTH_RECONSENT_URL="$cur_reconsent"; fi
   if [ -n "$OAUTH_CHATGPT_CLIENT_ID" ]; then
     [[ "$OAUTH_CHATGPT_CLIENT_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] && [ "$OAUTH_CHATGPT_CLIENT_ID" != "$OAUTH_CLIENT_ID" ] \
-      || die "OAUTH_CHATGPT_CLIENT_ID(입력 또는 함수의 기존 값)가 형식에 어긋나거나 OAUTH_CLIENT_ID와 같습니다 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
+      || die "OAUTH_CHATGPT_CLIENT_ID(입력 또는 함수의 기존 값)가 형식에 어긋나거나 OAUTH_CLIENT_ID와 같습니다 (값은 출력하지 않음). 함수의 값이 깨졌다면 스크립트로는 지울 수 없습니다. 올바른 값을 주거나 함수 설정을 직접 고치세요. 아무것도 바꾸지 않았습니다."
   fi
-  if [ -n "$OAUTH_RECONSENT_URL" ]; then
-    return_url_shape_ok "$OAUTH_RECONSENT_URL" \
-      || die "OAUTH_RECONSENT_URL(입력 또는 함수의 기존 값)의 모양이 https 주소가 아닙니다 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
+  if [ -n "$OAUTH_RECONSENT_URL" ] && ! return_url_shape_ok "$OAUTH_RECONSENT_URL"; then
+    if [ "$DISC_EXPLICIT_OFF" = 1 ] && [ "$RECON_INHERITED" = 1 ]; then
+      log "재동의 주소: 넣지 않음 (명시 꺼짐 + 함수의 깨진 값, 값은 출력하지 않음)"
+      OAUTH_RECONSENT_URL=""
+      RECON_DROPPED=1
+    else
+      die "OAUTH_RECONSENT_URL의 모양이 https 주소가 아닙니다. 함수의 깨진 값이면 OAUTH_DISCONNECT_ENABLED=false를 명시해 다시 배포하면 빠집니다. 입력한 값이면 올바른 주소로 고치세요 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
+    fi
   fi
-  log_change OAUTH_CHATGPT_CLIENT_ID "$cur_chatgpt" "$OAUTH_CHATGPT_CLIENT_ID"
-  log_change OAUTH_RECONSENT_URL "$cur_reconsent" "$OAUTH_RECONSENT_URL"
-  SNAP_FIRST="$(inherited_snapshot)"
-}
-
-# 이어받는 함수 값(연결 해제 3개, ChatGPT, 재동의)의 현재 상태를 한 줄로 만든다. 값은 비교에만 쓰고 출력하지 않는다.
-# 함수가 없으면 nofn이다. 첫 읽기와 쓰기 직전 읽기가 같아야 한다.
-inherited_snapshot() {
-  local a b c d e
-  if ! function_exists; then printf 'nofn'; return 0; fi
-  a="$(existing_var OAUTH_DISCONNECT_ENABLED)"
-  b="$(existing_var OAUTH_ORIGIN)"
-  c="$(existing_var OAUTH_DISCONNECT_RETURN_URL)"
-  d="$(existing_var OAUTH_CHATGPT_CLIENT_ID)"
-  e="$(existing_var OAUTH_RECONSENT_URL)"
-  printf '%s\037%s\037%s\037%s\037%s' "$a" "$b" "$c" "$d" "$e"
-}
-
-# 패키지 빌드·점검 동안 함수 값이 바뀌었으면 쓰지 않고 중단한다. 줄어든 창이지만 읽기와 쓰기 사이의 완전한 원자성은 아니다(한계).
-recheck_inherited() {
-  [ "$(inherited_snapshot)" = "$SNAP_FIRST" ] \
-    || die "함수의 연결 해제·선택 설정이 배포 준비 중에 바뀌었습니다. 아무것도 바꾸지 않았습니다. 다시 실행하세요 (값은 출력하지 않음)."
+  log_change OAUTH_CHATGPT_CLIENT_ID "$CUR_CHATGPT" "$OAUTH_CHATGPT_CLIENT_ID"
+  if [ "$RECON_DROPPED" != 1 ]; then log_change OAUTH_RECONSENT_URL "$CUR_RECON" "$OAUTH_RECONSENT_URL"; fi
 }
 
 # 함수에 값이 있는 서버 이름이 새 환경 파일에서 빠지면 배포를 막는다. 배포는 환경을 통째로 쓰므로 빠진 이름은 조용히 지워진다.
@@ -422,6 +455,7 @@ guard_known_names() {
     [ -n "$cur" ] || continue
     if [ "$n" = OAUTH_DISCONNECT_ENABLED ] && [ "$OAUTH_DISCONNECT_ENABLED" != true ]; then continue; fi
     if [ "$DISC_ADDR_DROPPED" = 1 ] && { [ "$n" = OAUTH_ORIGIN ] || [ "$n" = OAUTH_DISCONNECT_RETURN_URL ]; }; then continue; fi
+    if [ "$RECON_DROPPED" = 1 ] && [ "$n" = OAUTH_RECONSENT_URL ]; then continue; fi
     grep -q "\"$n\":" "$ENV_FILE" \
       || die "함수에 있는 $n 이(가) 새 환경 파일에 없습니다. 배포하면 지워지므로 중단합니다 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
   done
@@ -543,18 +577,27 @@ const usesDisconnect = "OAUTH_ORIGIN" in vars || vars.OAUTH_DISCONNECT_ENABLED =
 if (cfg === null || cfg.originInvalid || (usesDisconnect && (cfg.origin === null || cfg.disconnectReturnUrl === null))) process.exit(1);
 CHECK_JS
   if ! run_env_check "$stage" "$check_file"; then
-    # 끄기 상태에서만: 연결 해제 주소가 서버 검사에서 막히면 넣지 않고 한 번 더 검사한다. 끄는 길은 항상 열려 있어야 한다.
-    # 근거: 서버 판정에서 깨진 주소는 스위치와 상관없이 막는 원인이 된다(OAUTH_ORIGIN은 모든 요청 403). 주소를 빼면 서버는 연결 해제를 꺼진 것으로 본다.
-    if [ "$OAUTH_DISCONNECT_ENABLED" != true ] && [ -n "$OAUTH_ORIGIN$OAUTH_DISCONNECT_RETURN_URL" ] && [ "$DISC_ADDR_DROPPED" != 1 ]; then
-      log "연결 해제 주소: 서버 검사에서 막혀 넣지 않음 (꺼짐 상태, 값은 출력하지 않음)"
-      OAUTH_ORIGIN=""
-      OAUTH_DISCONNECT_RETURN_URL=""
-      DISC_ADDR_DROPPED=1
+    # 서버 검사가 막혔을 때 빼도 되는 것은 명시 false + 함수에서 이어받은 값뿐이다. 입력한 값은 빼지 않고 중단한다.
+    # 1단계: 이어받은 재동의 주소를 뺀다(서버가 이 주소를 깨진 것으로 보면 조립 전체가 503으로 닫힌다).
+    if [ "$DISC_EXPLICIT_OFF" = 1 ] && [ "$RECON_INHERITED" = 1 ] && [ -n "$OAUTH_RECONSENT_URL" ] && [ "$RECON_DROPPED" != 1 ]; then
+      log "재동의 주소: 서버 검사에서 막혀 넣지 않음 (명시 꺼짐 + 함수 값, 값은 출력하지 않음)"
+      OAUTH_RECONSENT_URL=""
+      RECON_DROPPED=1
       write_env_file
-      run_env_check "$stage" "$check_file" \
-        || die "서버 설정 검사를 통과하지 못했습니다 (주소를 뺀 뒤에도 실패). OAUTH_RECONSENT_URL·ChatGPT·필수 값을 확인하세요 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
-    else
-      die "서버 설정 검사를 통과하지 못했습니다. OAUTH_ORIGIN(기본 포트 443은 적지 않음)·OAUTH_DISCONNECT_RETURN_URL·OAUTH_RECONSENT_URL 등 주소 형식을 확인하세요 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
+    fi
+    if ! run_env_check "$stage" "$check_file"; then
+      # 2단계: 이어받은 연결 해제 주소를 뺀다. 깨진 OAUTH_ORIGIN은 스위치와 상관없이 모든 요청을 403으로 막는다.
+      if [ "$DISC_EXPLICIT_OFF" = 1 ] && [ "$DISC_ADDR_INHERITED" = 1 ] && [ -n "$OAUTH_ORIGIN$OAUTH_DISCONNECT_RETURN_URL" ] && [ "$DISC_ADDR_DROPPED" != 1 ]; then
+        log "연결 해제 주소: 서버 검사에서 막혀 넣지 않음 (명시 꺼짐 + 함수 값, 값은 출력하지 않음)"
+        OAUTH_ORIGIN=""
+        OAUTH_DISCONNECT_RETURN_URL=""
+        DISC_ADDR_DROPPED=1
+        write_env_file
+        run_env_check "$stage" "$check_file" \
+          || die "서버 설정 검사를 통과하지 못했습니다 (이어받은 값을 뺀 뒤에도 실패). ChatGPT 클라이언트 ID 등 나머지 값을 확인하세요 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
+      else
+        die "서버 설정 검사를 통과하지 못했습니다. OAUTH_ORIGIN(기본 포트 443은 적지 않음)·OAUTH_DISCONNECT_RETURN_URL·OAUTH_RECONSENT_URL 등 입력한 값의 형식을 확인하세요. 함수에서 이어받은 값이면 OAUTH_DISCONNECT_ENABLED=false를 명시해 다시 배포하면 빠질 수 있습니다 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
+      fi
     fi
   fi
   log "서버 설정 검사 통과"
@@ -602,14 +645,15 @@ cmd_deploy_oauth() {
   DEPLOY_SHA="$(deploy_source_sha)"
   check_package_inputs_clean
   preflight_oauth
+  read_inherited
   resolve_disconnect_env
   resolve_optional_env
   build_package
   smoke_check_oauth
-  recheck_inherited
   write_env_file
   guard_known_names
   check_env_with_server
+  recheck_inherited
   ensure_log_group
   if function_exists; then
     update_function
