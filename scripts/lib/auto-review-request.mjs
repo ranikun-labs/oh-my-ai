@@ -3,13 +3,16 @@
 // - 이 모듈은 네트워크를 호출하지 않고, 환경 변수를 읽지 않으며, API Key 를 다루지 않는다. 실제 호출은 이 모듈 밖의 승인된 Adapter 가 한다.
 // - 요청에는 PR 제목·본문·커밋 메시지를 넣지 않는다. 검수 대상은 고정 HEAD 의 patch 뿐이다.
 // - 도구(tool)는 0개다. 요청 객체에 tools 필드를 만들지 않는다.
-// - 추론 강도(effort)는 요청 본문에 싣지 않는다(API 파라미터를 이 저장소에서 검증하지 못했다). 요청 강도는 meta 에만 기록하고, 관측 강도는 항상 null(UNKNOWN)이다.
+// - 추론 강도(effort)는 output_config.effort 로 보내며 허용값(low/medium/high/xhigh/max) 밖이면 호출 전에 BLOCKED 다. 요청 강도는 meta 에 기록하고, 관측 강도는 항상 null(UNKNOWN)이다.
+// - 응답의 thinking·redacted_thinking 블록은 무시한다(모델 기본 adaptive thinking). 그 밖의 블록은 text 1개여야 한다. thinking 원문은 결과·로그에 싣지 않는다.
 // - 판정은 advisory 다. 이 모듈의 결과로 영수증을 기록하거나 증거를 인정하지 않는다.
 import { randomBytes } from "node:crypto";
 
 const FULL_SHA = /^[0-9a-f]{40}$/;
 const VERDICTS = Object.freeze(["MERGE_READY", "CHANGES_REQUIRED", "BLOCKED"]);
 const VERDICT_KEYS = Object.freeze(["verdict", "blocker", "major", "minor", "reviewed_files"]);
+const EFFORT_LEVELS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
+const THINKING_TYPES = Object.freeze(["thinking", "redacted_thinking"]);
 const SPEND_LIMIT_RE = /credit balance is too low|spend limit|spend cap|usage limit|billing/i;
 
 const SYSTEM_PROMPT = [
@@ -29,6 +32,8 @@ export function buildReviewRequest({ pr, headSha, files, model, effort = null, m
   if (typeof model !== "string" || model.trim() === "") return blockedOut("모델 미지정");
   if (!Number.isInteger(maxInputBytes) || maxInputBytes <= 0) return blockedOut("입력 바이트 상한 미지정");
   if (!Number.isInteger(maxTokens) || maxTokens <= 0) return blockedOut("최대 출력 토큰 미지정");
+  // effort 가 null·undefined 면 output_config 를 만들지 않는다(모델 기본값). 값이 있으면 허용값만 통과한다.
+  if (effort !== null && effort !== undefined && !EFFORT_LEVELS.includes(effort)) return blockedOut("추론 강도 값이 허용 목록(low·medium·high·xhigh·max)에 없음");
   if (!Array.isArray(files) || files.length === 0) return blockedOut("변경 파일 확인 불가");
   for (const f of files) {
     if (!f || typeof f !== "object" || typeof f.path !== "string" || f.path === "") return blockedOut("변경 파일 경로 확인 불가");
@@ -55,10 +60,12 @@ export function buildReviewRequest({ pr, headSha, files, model, effort = null, m
 
   const request = {
     model,
+    // thinking 이 켜져도 max_tokens 는 thinking 과 본문을 합친 상한이라 1024 면 잘린다(RPL-541 문서 확인). 호출 1회·재시도 0회는 그대로다.
     max_tokens: maxTokens,
     system: SYSTEM_PROMPT,
     messages: [{ role: "user", content: userText }],
   };
+  if (effort !== null && effort !== undefined) request.output_config = { effort };
   const inputBytes = Buffer.byteLength(JSON.stringify(request), "utf8");
   if (inputBytes > maxInputBytes) return blockedOut(`입력 바이트 상한 초과(${inputBytes} > ${maxInputBytes})`);
 
@@ -117,7 +124,8 @@ export function parseReviewResponse(responseJson, changedPaths) {
   if (!responseJson || typeof responseJson !== "object" || !Array.isArray(responseJson.content)) return parseError("응답 형식 오류");
   // RPL-541 MINOR-3: 정상 종료(end_turn)만 인정한다. max_tokens·refusal·pause_turn·null·누락은 모두 ERROR.
   if (responseJson.stop_reason !== "end_turn") return parseError("stop_reason 이 end_turn 이 아님");
-  const blocks = responseJson.content;
+  // thinking 블록만 무시한다. 나머지 블록은 text 1개여야 하고, tool_use 등 다른 블록은 그대로 거부한다.
+  const blocks = responseJson.content.filter((b) => !(b && typeof b === "object" && THINKING_TYPES.includes(b.type)));
   if (blocks.length !== 1 || !blocks[0] || blocks[0].type !== "text" || typeof blocks[0].text !== "string") {
     return parseError("텍스트 블록 1개가 아닌 응답(도구 사용 또는 빈 응답 포함)");
   }

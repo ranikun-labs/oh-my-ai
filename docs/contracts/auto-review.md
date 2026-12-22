@@ -126,7 +126,9 @@ PR 한 건의 입력(PR 번호, 고정 HEAD, 변경 파일, 위임 범위, Write
 Owner 승인 전 준비 단계다. 네트워크 호출·환경 변수 읽기·API Key 처리를 하지 않는다. 실제 호출 Adapter가 이 함수들을 쓴다.
 
 - `buildReviewRequest`: 고정 HEAD의 patch만으로 Messages API 요청 객체를 만든다. 도구 0개, PR 제목·본문·커밋 메시지 미포함, diff는 무작위 경계로 감싸 "신뢰할 수 없는 데이터"로 표시한다. 입력 바이트 상한 초과, patch 누락·비어 있음·잘림 표시는 `{blocked: true, reason}`로 돌려준다(BLOCKED → MANUAL).
-- 추론 강도(effort)는 요청 본문에 싣지 않는다. API 파라미터를 이 저장소에서 검증하지 못했기 때문이다. 요청 강도는 `meta.requestedEffort`에만 기록한다.
+- 추론 강도(effort)는 `output_config.effort`로 보낸다(허용값 low·medium·high·xhigh·max). 허용 밖 값이면 호출 전에 BLOCKED다. 최상위 `effort` 필드는 쓰지 않는다. CI(`scripts/auto-review-ci.mjs`)는 medium을 고정 요청한다. 요청 강도는 `meta.requestedEffort`와 결과 `effort.requested`에 기록하고, 관측 강도는 응답에서 얻지 못하므로 항상 null(UNKNOWN)이다. 코멘트는 "추론 강도: 요청 medium / 실제 UNKNOWN"으로 요청과 관측을 나눠 쓴다.
+- API 버전은 `anthropic-version: 2026-10-21`(effort 문서 예제 버전)이다. max_tokens는 4096이다. thinking 블록과 본문을 합친 상한이라 1024면 잘릴 수 있다. 호출 1회·재시도 0회는 그대로다.
+- 응답 검증: `thinking`·`redacted_thinking` 블록만 무시하고, 나머지 블록은 text 1개여야 한다. tool_use 등 다른 블록은 거부한다. thinking 원문은 결과·로그·코멘트에 싣지 않는다.
 - `parseReviewResponse`: `stop_reason`이 `end_turn`일 때만 받는다(max_tokens·refusal·pause_turn·null·누락은 ERROR). 텍스트 블록 1개 안의 판정 JSON만 받는다(코드 펜스·추가 필드·도구 블록 거부). 최상위 키가 중복되면(디코드 후 비교) ERROR다. JSON.parse가 마지막 값으로 덮어써 통과시키는 것을 막는다. verdict는 MERGE_READY·CHANGES_REQUIRED·BLOCKED 중 하나다. MERGE_READY인데 blocker 또는 major가 0이 아니면 ERROR다. `reviewed_files`는 실제 변경 파일과 집합이 같아야 한다. 응답 `model`은 있으면 기록하고, 관측 강도는 항상 null(UNKNOWN)이다.
 - `classifyApiFailure`: `environment`는 명시 목록뿐이다. 잔액·한도 400(spend limit 등), 402, 429, 5xx(529 포함), 네트워크 오류는 `API_OR_USAGE`다. 401·403은 `API_ACCESS`다. 그 밖의 4xx(400 invalid_request, 404, 413, 422 등)는 `code`·`REQUEST_DEFECT`이고 `auto-review:request:<status>`로 센다. 상태 코드 없는 예외(`{}` 포함)와 그 밖의 상태 코드는 `code`·`UNCLASSIFIED`이고 `auto-review:request:unclassified`로 센다. 결과에 오류 메시지 원문을 싣지 않는다.
 - 보호 경로 정본: `isProtectedAutoPath(p, policy)`(§4-3). 정책 파일 로드는 `loadAutoReviewPolicy`가 한다. 실패하면 null이고 모든 경로가 보호된다.
@@ -143,7 +145,7 @@ NOT_RUN (Owner 승인 전, 이번 범위 밖):
 Owner 결정(2026-12-21)에 따른 비보호 준비 단계다. AUTO 검수 결과를 **병합 자격 없는 advisory 기록**으로만 남긴다. 구현은 `scripts/lib/auto-review-advisory.mjs`(순수 함수 `buildAdvisoryRecord`)와 `scripts/auto-review-ingest.mjs`(CLI)다.
 
 Owner 조건(지켜야 하는 경계):
-1. 기존 병합 가드(`scripts/lib/merge-boundary*.mjs`; RPL-401로 영수증 체계 제거됨)·신뢰 루트(`config/review-policy.json`, `hooks/**`, `scripts/ci/**`, `.github/**`)는 바꾸지 않는다. `review-receipts` 저장소에 쓰지 않는다.
+1. 기존 병합 가드(`scripts/lib/merge-boundary*.mjs`; RPL-401로 영수증 체계 제거됨)·신뢰 루트(`config/review-policy.json`, `hooks/**`, `scripts/ci/**`, `.github/**`)는 바꾸지 않는다. 영수증 저장소(`review-receipts`) 체계는 RPL-401로 제거됐으므로 영수증을 쓰지 않는다.
 2. AUTO 결과는 advisory로만 기록한다. low·standard라는 이유만으로 병합 자격을 주지 않는다. 기록의 `mergeEligible`은 항상 `false`다.
 3. 증거 검증은 기존 `evaluateEvidenceAcceptance`를 재사용한다(관측 모델·추론 강도, Reviewer 독립성, 고정 HEAD, 위임 `validateDelegation`, 예산, 중복 방지).
 4. 증거가 부족하거나 UNKNOWN이면 `MANUAL_REQUIRED`다. 정식 검수 기록(PR 코멘트)으로 승격하지 않는다.

@@ -216,6 +216,85 @@ await check("응답 검증 MINOR-3: 이스케이프로 숨긴 중복 키도 디�
   assert.equal(r.status, "ERROR");
 });
 
+// RPL-541 RESP: adaptive thinking 이 켜진 모델은 thinking·redacted_thinking 블록을 먼저 낸다. 이 블록만 무시하고, 나머지는 text 1개여야 한다.
+const THINK_SECRET = "THINKING-SECRET-DO-NOT-LEAK";
+const thinkBlock = { type: "thinking", thinking: THINK_SECRET, signature: "sig-fake" };
+const redactedBlock = { type: "redacted_thinking", data: THINK_SECRET };
+const textBlock = (body) => ({ type: "text", text: typeof body === "string" ? body : JSON.stringify(body) });
+
+await check("RESP-1: thinking + text 1개는 OK 이고 thinking 원문은 결과에 없다", () => {
+  const r = parseReviewResponse(apiResponse(null, { content: [thinkBlock, textBlock(verdict())] }), CHANGED);
+  assert.equal(r.status, "OK", r.reason);
+  assert.equal(r.verdict, "MERGE_READY");
+  assert.ok(!JSON.stringify(r).includes(THINK_SECRET), "thinking 원문이 결과에 실렸다");
+});
+
+await check("RESP-2: redacted_thinking + text 1개는 OK", () => {
+  const r = parseReviewResponse(apiResponse(null, { content: [redactedBlock, textBlock(verdict())] }), CHANGED);
+  assert.equal(r.status, "OK", r.reason);
+  assert.ok(!JSON.stringify(r).includes(THINK_SECRET));
+});
+
+await check("RESP-3: thinking 만 있고 text 가 없으면 ERROR", () => {
+  const r = parseReviewResponse(apiResponse(null, { content: [thinkBlock] }), CHANGED);
+  assert.equal(r.status, "ERROR");
+  assert.ok(!JSON.stringify(r).includes(THINK_SECRET), "오류 사유에 thinking 원문이 있다");
+});
+
+await check("RESP-4: thinking + tool_use 는 ERROR(tool_use 는 무시하지 않는다)", () => {
+  const r = parseReviewResponse(apiResponse(null, { content: [thinkBlock, { type: "tool_use", id: "t", name: "x", input: {} }] }), CHANGED);
+  assert.equal(r.status, "ERROR");
+  assert.ok(!JSON.stringify(r).includes(THINK_SECRET));
+});
+
+await check("RESP-5: thinking + text 2개는 ERROR", () => {
+  const r = parseReviewResponse(apiResponse(null, { content: [thinkBlock, textBlock(verdict()), textBlock(verdict())] }), CHANGED);
+  assert.equal(r.status, "ERROR");
+});
+
+await check("RESP-6: thinking + text 라도 stop_reason 이 max_tokens 면 ERROR", () => {
+  const r = parseReviewResponse(apiResponse(null, { content: [thinkBlock, textBlock(verdict())], stop_reason: "max_tokens" }), CHANGED);
+  assert.equal(r.status, "ERROR");
+});
+
+await check("RESP-7: 알 수 없는 블록(null 항목 포함)은 thinking 으로 무시하지 않고 ERROR", () => {
+  assert.equal(parseReviewResponse(apiResponse(null, { content: [null, textBlock(verdict())] }), CHANGED).status, "ERROR");
+  assert.equal(parseReviewResponse(apiResponse(null, { content: [{ type: "server_tool_use" }, textBlock(verdict())] }), CHANGED).status, "ERROR");
+});
+
+// ---- buildReviewRequest effort (RPL-541 EFFORT) ----
+
+await check("EFFORT-1: effort medium 이면 output_config.effort 로 보내고 최상위 effort 는 없다", () => {
+  const r = buildReviewRequest(baseReq({ effort: "medium" }));
+  assert.equal(r.blocked, false);
+  assert.deepEqual(r.request.output_config, { effort: "medium" });
+  assert.equal("effort" in r.request, false, "최상위 effort 필드가 있다");
+  assert.equal(r.meta.requestedEffort, "medium");
+});
+
+await check("EFFORT-2: 허용값 low·medium·high·xhigh·max 는 모두 통과한다", () => {
+  for (const e of ["low", "medium", "high", "xhigh", "max"]) {
+    const r = buildReviewRequest(baseReq({ effort: e }));
+    assert.equal(r.blocked, false, e);
+    assert.equal(r.request.output_config.effort, e);
+  }
+});
+
+await check("EFFORT-3: effort 가 null 이면 output_config 를 만들지 않는다(모델 기본값)", () => {
+  const r = buildReviewRequest(baseReq({ effort: null }));
+  assert.equal(r.blocked, false);
+  assert.equal("output_config" in r.request, false);
+  assert.equal(r.meta.requestedEffort, null);
+});
+
+await check("EFFORT-4: 허용 밖 effort 는 호출 전에 blocked(대소문자·빈 값·숫자·임의 문자열 포함)", () => {
+  for (const e of ["MEDIUM", "turbo", "", " high", 1, true, {}]) {
+    const r = buildReviewRequest(baseReq({ effort: e }));
+    assert.equal(r.blocked, true, JSON.stringify(e));
+    assert.match(r.reason, /추론 강도/);
+  }
+});
+
 // ---- classifyApiFailure ----
 
 const env = (r) => r.failureClass === "environment" && r.kind === "API_OR_USAGE";
