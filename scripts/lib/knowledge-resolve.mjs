@@ -158,7 +158,20 @@ export function showHint(results, opts, root, rootGiven) {
   if (opts.offline) parts.push("--offline");
   if (rootGiven) parts.push("--root", shellQuote(root));
   parts.push("--format text");
-  return `본문을 읽어야 근거로 쓸 수 있다(이 목록은 본문이 아니다). ${note ? `유효 판정 문서가 없어 첫 후보(${note})` : "유효 판정 첫 문서"}의 본문 읽기:\n  ${parts.join(" ")}`;
+  return `질문과 맞는 제목이 있으면 그 문서의 본문을 읽어야 근거로 쓸 수 있다(이 목록은 본문이 아니다). 아래 예가 질문과 맞는지는 판단하지 않았다. 다른 문서면 id 와 --repos 값을 바꾼다. ${note ? `유효 판정 문서가 없어 첫 후보(${note})` : "유효 판정 첫 문서"}의 본문 읽기:\n  ${parts.join(" ")}`;
+}
+
+// 조회 직후 할 일을 한 곳에서 알린다(RPL-608): 맞는 문서의 본문 읽기, 없으면 말을 바꿔 한 번만 다시 조회.
+// 제목이 질문과 맞는지는 읽는 쪽이 판단한다. 여기서는 단정하지 않고, 검색어도 바꿔 주지 않는다.
+// 검색어가 없거나 저장소를 하나도 읽지 못했으면(anyRead=false) 말을 바꿔도 소용없으므로 다시 조회 안내를 내지 않는다.
+export function nextStepHint(results, opts, root, rootGiven, { hasTopic, anyRead }) {
+  const steps = [];
+  const show = showHint(results, opts, root, rootGiven);
+  if (show) steps.push(show);
+  if (hasTopic && anyRead) {
+    steps.push(`${results.length ? "맞는 제목이 없으면 결과가 있어도" : "결과가 0건이다."} 질문의 핵심 개념을 다른 말(영어)로 바꿔 한 번만 더 조회한다. 이미 바꿔 조회했으면 반복하지 않고 찾지 못했다고 밝힌다('문서 없음'이 아니다).`);
+  }
+  return steps.length ? ["다음 행동:", ...steps.map(s => `- ${s}`)].join("\n") : null;
 }
 
 // doctor 용 읽기 전용 점검: 등록된 docs 레포가 찾는 위치에 받아져 있는지 파일 존재만 본다.
@@ -327,6 +340,7 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
   const results = [];
   const excluded = [];
   const missing = [];
+  let anyRead = false;
   for (const repo of selected) {
     let r;
     try {
@@ -340,6 +354,7 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
     if (r.missingClone) missing.push(repo);
     warnings.push(...r.warnings);
     if (r.judged) {
+      anyRead = true;
       // verified: 이번 실행에서 origin 을 fetch 해 최신 원격과 대조한 결과만 true.
       const verified = r.coverage.state === "ok";
       results.push(...r.judged.results.map(x => ({ ...x, verified })));
@@ -368,8 +383,8 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
   };
   // JSON stdout 은 기존과 같게 두고 안내는 stderr 로만 낸다(경고 문자열을 비교하는 소비자를 깨지 않는다).
   const guide = missingCloneGuide(missing, selected.length, root);
-  // 본문 읽기 안내는 모든 형식에서 stderr 로만 낸다. 출력을 앞부분만 잘라 읽어도 보이도록 결과보다 먼저 낸다.
-  const hint = showHint(results, opts, root, opts.root !== null || env.OHMYAI_DOCS_ROOT !== undefined);
+  // 다음 행동 안내는 모든 형식에서 stderr 로만 낸다. 출력을 앞부분만 잘라 읽어도 보이도록 결과보다 먼저 낸다.
+  const hint = nextStepHint(results, opts, root, opts.root !== null || env.OHMYAI_DOCS_ROOT !== undefined, { hasTopic: keys.length > 0, anyRead });
   if (hint) err(hint);
   out(opts.format === "json" ? JSON.stringify(doc, null, 2) : renderText(doc, guide));
   if (guide && opts.format === "json") err(guide);

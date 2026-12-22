@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { showHint } from "./lib/knowledge-resolve.mjs";
+import { nextStepHint, showHint } from "./lib/knowledge-resolve.mjs";
 import { readBlob, runKnowledgeShow, shellQuote } from "./lib/knowledge-show.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -334,19 +334,60 @@ test("resolve 안내: 공백·따옴표·셸 특수문자가 든 위치와 환�
   assert.equal(fs.existsSync(path.join(base, "HINT_PWNED")), false);
 });
 
-test("resolve 안내: 결과가 0건이거나 저장소에 접근하지 못하면 내지 않는다", () => {
-  const none = resolve(root, ["--topic", "없는주제어", "--root", root]);
-  assert.equal(none.code, 0);
-  assert.equal(none.err, "");
+const RETRY = /다른 말\(영어\)로 바꿔 한 번만 더 조회한다/;
+const STOP = /이미 바꿔 조회했으면 반복하지 않고/;
+
+test("resolve 다음 행동: 결과가 있어도 맞는 제목이 없을 때 다시 조회할 것을 한 번으로 한정해 알리고, 본문 명령과 함께 stderr 로만 낸다", () => {
+  for (const format of ["json", "text"]) {
+    const r = resolve(root, ["--topic", "ADR-0030", "--format", format, "--root", root]);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.err, /질문과 맞는 제목이 있으면/);
+    assert.match(r.err, /질문과 맞는지는 판단하지 않았다/);
+    assert.match(r.err, /맞는 제목이 없으면 결과가 있어도/);
+    assert.match(r.err, RETRY);
+    assert.match(r.err, STOP);
+    assert.ok(hintCommand(r.err), r.err);
+    assert.doesNotMatch(r.out, /다음 행동|한 번만 더 조회/);
+    if (format === "json") assert.equal(r.out, `${JSON.stringify(JSON.parse(r.out), null, 2)}\n`);
+  }
+  // 검색어가 없으면 바꿀 말이 없으므로 다시 조회하라고 하지 않는다.
+  const all = resolve(root, ["--root", root]);
+  assert.ok(hintCommand(all.err), all.err);
+  assert.doesNotMatch(all.err, RETRY);
+});
+
+test("resolve 다음 행동: 0건이면 본문 명령 없이 다시 조회할 것만 알리고, 문서가 없다고 하지 않는다", () => {
+  for (const format of ["json", "text"]) {
+    const none = resolve(root, ["--topic", "없는주제어", "--root", root, "--format", format]);
+    assert.equal(none.code, 0);
+    assert.match(none.err, /결과가 0건이다/);
+    assert.match(none.err, RETRY);
+    assert.match(none.err, STOP);
+    assert.match(none.err, /'문서 없음'이 아니다/);
+    assert.doesNotMatch(none.err, /knowledge show|맞는 제목/);
+    assert.doesNotMatch(none.out, /다음 행동|한 번만 더 조회/);
+  }
+});
+
+test("resolve 다음 행동: 저장소를 하나도 읽지 못하면 검색어 문제가 아니므로 내지 않는다", () => {
   const gone = path.join(base, "root-hint-gone");
   fs.mkdirSync(gone);
   writeConfig(gone, [["docs-gone", "https://user:s3cret@example.com/o/docs-gone?token=t0k"]]);
   for (const format of ["json", "text"]) {
-    const r = resolve(gone, ["--root", gone, "--format", format]);
+    const r = resolve(gone, ["--topic", "ADR-0030", "--root", gone, "--format", format]);
     assert.equal(r.code, 0);
-    assert.doesNotMatch(r.err, /knowledge show/);
+    assert.match(r.out, /unreachable/);
+    assert.doesNotMatch(r.err, /knowledge show|다음 행동|한 번만 더 조회/);
     assert.doesNotMatch(r.out + r.err, /s3cret|t0k/);
   }
+});
+
+test("resolve 다음 행동: 열 수 없는 id 는 명령에 넣지 않고 다시 조회 안내만 남긴다", () => {
+  const bad = [{ id: "$(x)", repo: "x", eligibility: "effective" }];
+  const hint = nextStepHint(bad, {}, "/r", true, { hasTopic: true, anyRead: true });
+  assert.match(hint, RETRY);
+  assert.doesNotMatch(hint, /knowledge show|\$\(x\)/);
+  assert.equal(nextStepHint(bad, {}, "/r", true, { hasTopic: false, anyRead: true }), null);
 });
 
 test("resolve 안내: 기본 위치를 --root 로 직접 줘도 붙여서, 환경 변수가 다른 곳이어도 같은 문서가 열린다", () => {
