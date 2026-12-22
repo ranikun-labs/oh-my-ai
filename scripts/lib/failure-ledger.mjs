@@ -110,13 +110,13 @@ function readInvariantKey(value) {
 
 // RPL-534: 지적 번호를 원인 키로 쓰면 같은 원인이 매번 새 원인으로 세어져 반복 정지가 작동하지 않는다.
 // 새 검수 기록에만 적용한다. 저장된 옛 기록의 읽기 검증(validateStoredEvents)은 이 함수를 부르지 않는다.
-function rejectFindingIdKey(source, key) {
-  if (source !== "review" || !FINDING_ID_KEY_PATTERN.test(key)) return;
-  throw fail(
-    "invariant_key_unstable",
-    `검수 지적 번호(${key})는 라운드마다 바뀌어 원인 키로 쓸 수 없습니다. 이 실패는 아직 기록되지 않았습니다. `
-      + "깨진 불변조건을 가리키는 안정적인 키로 다시 기록하세요(예: review:major:scope-gate). 지적 번호는 strategy에 적습니다.",
-  );
+// 예외: 출시 차단 표식은 반복 횟수와 무관하게 즉시 멈추므로 거부하지 않고 저장하며, 경고 문구만 돌려준다.
+function checkFindingIdKey(source, key, releaseBlocker) {
+  if (source !== "review" || !FINDING_ID_KEY_PATTERN.test(key)) return null;
+  const reason = `검수 지적 번호(${key})는 라운드마다 바뀌어 원인 키로 쓸 수 없습니다.`;
+  const guide = "깨진 불변조건을 가리키는 안정적인 키를 쓰세요(예: review:major:scope-gate). 지적 번호는 strategy에 적습니다.";
+  if (releaseBlocker === true) return `${reason} 출시 차단이라 그대로 기록했습니다. 다음 기록부터 ${guide}`;
+  throw fail("invariant_key_unstable", `${reason} 이 실패는 아직 기록되지 않았습니다. 다시 기록할 때 ${guide}`);
 }
 
 function requireInvariantKey(value) {
@@ -365,7 +365,7 @@ export function recordFailure(cwd, input = {}, options = {}) {
   const key = readInvariantKey(input.invariantKey);
   if (key === null) return unknownResult(scope, key);
   const source = readSource(input.source);
-  rejectFindingIdKey(source, key);
+  const warning = checkFindingIdKey(source, key, input.releaseBlocker);
   const strategy = requiredOneLine("strategy", input.strategy, 300);
   const headSha = readHeadSha(input.headSha);
   const cls = readClass(input.class);
@@ -389,7 +389,8 @@ export function recordFailure(cwd, input = {}, options = {}) {
   const result = decide(state.events, scope, key);
   if (input.releaseBlocker === true) {
     // RPL-534 사례 5: 출시 차단 표식이 달린 기록은 판정과 무관하게 즉시 STOP(RELEASE_BLOCKER)으로 보고한다.
-    return { ...result, status: "STOP", code: "RELEASE_BLOCKER", release_blocker: true, recorded: true };
+    return { ...result, status: "STOP", code: "RELEASE_BLOCKER", release_blocker: true, recorded: true,
+      ...(warning ? { warning } : {}) };
   }
   return { ...result, recorded: true };
 }

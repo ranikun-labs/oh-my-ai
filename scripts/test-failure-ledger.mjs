@@ -585,6 +585,34 @@ check("[RPL-534 지적 번호 키] 안정적인 검수 키와 검수가 아닌 s
     "UNKNOWN", "키 누락은 기존대로 UNKNOWN이다");
 });
 
+check("[RPL-534 지적 번호 키] 출시 차단 표식은 지적 번호 키여도 저장하고 STOP하며 안정적인 키를 쓰라고 경고한다", () => {
+  const scope = "RPL-534-FID4";
+  const result = recordFailure(repository, { scope, source: "review", invariantKey: "finding:f-1", strategy: "출시 차단",
+    releaseBlocker: true }, gateOptions);
+  assert.deepEqual([result.status, result.code, result.recorded], ["STOP", "RELEASE_BLOCKER", true]);
+  assert.match(result.warning, /review:major:scope-gate/);
+  assert.equal(evaluateScopeFailures(repository, { scope }, gateOptions).code, "RELEASE_BLOCKER");
+  const stable = recordFailure(repository, { scope, source: "review", invariantKey: "review:major:scope-gate",
+    strategy: "출시 차단", releaseBlocker: true }, gateOptions);
+  assert.ok(!("warning" in stable), "안정적인 키에는 경고가 없다");
+});
+
+check("[RPL-534 지적 번호 키] CLI도 출시 차단은 저장·STOP·경고하고, 일반 검수 기록은 계속 거부한다", () => {
+  const scope = "RPL-534-FID5";
+  const args = ["record", "--scope", scope, "--source", "review", "--invariant-key", "f-07", "--strategy", "수정"];
+  const rejected = runCli(args);
+  assert.equal(rejected.status, 1, rejected.stdout);
+  assert.match(rejected.stderr, /invariant_key_unstable/);
+  assert.equal(readEvents().filter(event => event.scope === scope.toLowerCase()).length, 0);
+  const blocked = runCli([...args, "--release-blocker"]);
+  assert.equal(blocked.status, 2, blocked.stdout + blocked.stderr);
+  assert.match(blocked.stdout, /판정: STOP \(RELEASE_BLOCKER\)/);
+  assert.match(blocked.stderr, /경고.*f-07.*review:major:scope-gate/);
+  const stored = readEvents().filter(event => event.scope === scope.toLowerCase());
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].release_blocker, true);
+});
+
 check("[RPL-534 지적 번호 키] 이미 저장된 지적 번호 기록은 손상으로 보지 않고 판정과 전략 변경이 그대로 된다", () => {
   const scope = "rpl-534-fid3";
   const original = readRawLedger() ?? JSON.stringify({ version: 1, events: [] });
