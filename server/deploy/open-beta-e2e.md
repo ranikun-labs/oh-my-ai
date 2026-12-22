@@ -81,7 +81,11 @@
 | 운영자 권한 회수 명령 (RPL-611) | S11 실행 안 함 | platform-services 운영자 Runbook |
 
 - **공개 가입은 허용한다.** 가입이 열려 있는 것은 불합격이 아니다. 지켜야 할 것은 "가입·인증·로그인만으로는 MCP 권한이 생기지 않는다"이다.
-- 주의: `oauth-lambda-deploy.sh`는 함수 환경변수를 통째로 다시 쓰고, 현재 `OAUTH_DISCONNECT_ENABLED`는 넣지 않는다. OAuth 서버를 다시 배포했으면 연결 해제가 꺼졌는지 다시 확인한다. 켜는 것은 Owner 승인 대상이다.
+- 주의: `oauth-lambda-deploy.sh`의 연결 해제 스위치 규칙은 아래와 같다. 자세한 규칙과 예외는 `OAUTH-LAMBDA.md` 5절을 따른다.
+  - 유지: `OAUTH_DISCONNECT_ENABLED`를 주지 않으면 함수의 기존 상태(켜짐 또는 꺼짐)를 유지한다. 새 함수는 꺼짐이다. 기존 값을 읽거나 해석할 수 없으면 배포를 중단한다.
+  - 끄기: `OAUTH_DISCONNECT_ENABLED=false`를 명시한다.
+  - 켜기: `OAUTH_DISCONNECT_ENABLED=true`와 `OAUTH_ORIGIN`, `OAUTH_DISCONNECT_RETURN_URL`을 함께 준다. 꺼짐에서 켤 때는 `OAUTH_DISCONNECT_ACTIVATION_CONFIRM=backlink-pass-owner-approved`도 필요하다. 이 값은 사람의 확인 표시일 뿐이다. 먼저 백링크 점검 PASS 기록과 Owner 승인 등 켜기 전 조건을 모두 갖춘다.
+  - 확인: 다시 배포했으면 배포 로그의 "연결 해제 스위치" 줄에서 바뀌기 전후 상태를 본다.
 
 ## 3. 필수 단계
 
