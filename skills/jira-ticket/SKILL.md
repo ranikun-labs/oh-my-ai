@@ -204,9 +204,17 @@ object. Do not infer approval from general positivity, a previous session, Contr
 edits, `검토해줘`, or `계속해`. Rejected, missing, or stale approval leaves
 `Create Attempted: false` and `Mutation: 0`.
 
-### Standing scope (RPL-225): not supported
+### Standing scope (RPL-225): Task only, on the §8.3 path
 
-An `authority` field on the approval object is rejected in every Create path. Standing scope for Task and Bug is a proposal in Foundation Taxonomy §8.3 (extension revision, not effective). Subtasks stay unsupported until the Owner decides their classification field. 정본(Foundation) 발효 전에는 기존 승인 절차를 따른다.
+Inputs go on `start` only: `approval_level` (`careful`|`report`|`delegate`) and `authority` (`{kind: "standing_scope", authority_ref, scope}`). The runtime supplies them; Core trusts only runtime-supplied values. A missing or unknown `approval_level` is treated as `careful`.
+
+- Per-Preview approval is skipped only when every check holds: RPL Task (10010), §8.3 effective, non-empty `authority_ref` and `scope`, duplicate search `none`, Metadata valid, request ID still available, `approval_level` not `careful`, and not Target mode.
+- The synthetic approval passes the same checks as a per-Preview approval (Preview hash, consumption ledger, request ID reservation, Metadata recheck). Evidence shows `approval_source: standing_scope` and `authority_ref`.
+- An approval object carrying `authority`, `source`, or `authority_ref` is refused. Standing approval is created only by the Search-stage decision.
+- `approval_level` and `authority` are inside the Preview hash. Changing either invalidates an earlier approval.
+- Bug waits for the extension's effective evidence, and Sub-task is unimplemented. Both, like any ineligible item, fall back to per-Preview approval.
+- Bundles do not use standing scope. Their children cannot be §8.3 items, so a bundle keeps per-bundle approval.
+- Duplicate checks, Metadata validation, Create once, and result verification are unchanged.
 
 ## E. Create
 
@@ -330,7 +338,7 @@ Applies only to RPL Task (`issuetype` 10010) after §8.3 is effective. The runti
 - **Source reference (required):** `effective.source_ref` = `{docs_main_sha, path}`. Missing or malformed values block. The `effective` block sits inside `task_83`, so the Preview hash covers it: a changed source reference invalidates the approval.
 - **Live metadata, checked at begin and again right before Create:** Product `customfield_10108` and Component `customfield_10109` are required, default-free, option-typed, and their selected `id`/`value` must appear in `allowedValues`. Concern `customfield_10110` is optional, default-free, and holds 0–3 distinct options. Legacy `customfield_10042`–`10044` must not be required and must have no default. Any other required field blocks; nothing is guessed or defaulted.
 - **Authority and freshness:** the approval must be a registered request or an approved standing scope. Metadata older than 60 minutes, or with `can_create` not `true`, blocks.
-- **Flow:** duplicate Search and reuse as in E. One explicit `preview_id` approval; the Preview hash includes `task_83`. The `request_id` is reserved in a durable ledger before Create. A reused `request_id` blocks without calling Create.
+- **Flow:** duplicate Search and reuse as in E. One explicit `preview_id` approval; the Preview hash includes `task_83`. Standing scope (see above) may skip this approval. The `request_id` is reserved in a durable ledger before Create. A reused `request_id` blocks without calling Create.
 - **Create:** exactly once. Product, Component, and Concern go only in `fields`, never in Description. No pass-through of arbitrary custom fields. The 14-field Ticket Contract is kept in Description.
 - **Read back:** GET the returned key and confirm Issue Type 10010 and the saved option IDs. On any mismatch, absence, or unclear result: `possibly_applied`, quarantine, no automatic retry, no regeneration, no Legacy fallback.
 - **Request ID:** derive `request_id` deterministically from the registration request. A retry reuses the same ID and must never generate a new one. A new ID on retry would bypass the duplicate reservation.
