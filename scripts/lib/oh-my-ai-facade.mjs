@@ -1185,6 +1185,22 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
     err(`fetch failed for remote "${remote}": ${fetched.err || "unknown error"} (no changes made)`);
     return 1;
   }
+  // RPL-612 후속: 원격에서 기준 브랜치가 삭제돼도 로컬 추적 ref(옛 기록)는 남는다. 그것으로 "최신"이라 말하지 않도록
+  // 원격 존재를 먼저 확인한다. 기준이 <remote>/<branch> 형태일 때만 본다(SHA·태그·사용자 refspec 은 그대로 둔다).
+  // 전체 --prune 은 쓰지 않는다(사용자의 다른 원격 추적 ref 를 지우지 않는다).
+  if (ref.startsWith(`${remote}/`) && ref.length > remote.length + 1) {
+    const branch = ref.slice(remote.length + 1);
+    const listed = git(repoRoot, ["ls-remote", "--heads", remote, `refs/heads/${branch}`]);
+    if (!listed.ok) {
+      err(`확인 불가: 원격 ${remote}의 브랜치 ${branch}를 확인하지 못했습니다: ${listed.err || "unknown error"} (no changes made)`);
+      return 1;
+    }
+    const present = listed.out.split("\n").some(line => line.trim().endsWith(`\trefs/heads/${branch}`));
+    if (!present) {
+      err(`확인 불가: 원격 ${remote}에 브랜치 ${branch}가 없습니다(삭제됐을 수 있음). 옛 로컬 기록으로 비교하지 않습니다 (no changes made)`);
+      return 1;
+    }
+  }
   const verify = git(repoRoot, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
   if (!verify.ok) {
     err(`ref not found: ${ref}`);

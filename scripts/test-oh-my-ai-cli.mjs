@@ -641,6 +641,52 @@ test("update --apply: refuses while another worktree has uncommitted changes; --
   assert.equal(git(sb.clone, ["rev-parse", "HEAD"]), git(sb.clone, ["rev-parse", "origin/master"]));
 });
 
+test("RPL-612 update: main upstream 은 origin/main 을 따른다(근거 줄 포함)", () => {
+  const sb = makeFixture("update-main-upstream");
+  git(sb.clone, ["push", "-q", "origin", "HEAD:refs/heads/main"]);
+  git(sb.clone, ["fetch", "-q", "origin"]);
+  git(sb.clone, ["checkout", "-q", "-B", "main", "--track", "origin/main"]);
+  pushPeerToBranch(sb, "main", "peer-main.txt", "x\n");
+  const check = cli(sb, ["update"]);
+  assert.equal(check.status, 0, check.stderr);
+  assert.match(check.stdout, /ref\s+origin\/main \(fetched from origin\)/);
+  assert.match(check.stdout, /basis\s+.*upstream origin\/main/);
+  assert.match(check.stdout, /ahead 0 · behind 1 · dirty no → behind/);
+});
+
+// RPL-612 후속: 원격에서 기준 브랜치가 삭제돼도 로컬 추적 ref(옛 기록)는 남는다. 그것으로 "최신"이라 말하지 않는다.
+test("RPL-612 후속 update: 원격에서 기준 브랜치가 삭제되면 확인 불가로 끝내고 아무것도 옮기지 않는다", () => {
+  const sb = devFixture("update-remote-deleted");
+  git(sb.clone, ["--git-dir", sb.remote, "update-ref", "-d", "refs/heads/dev"]);
+  const head = git(sb.clone, ["rev-parse", "HEAD"]);
+  const check = cli(sb, ["update"]);
+  assert.equal(check.status, 1, `${check.stdout}\n${check.stderr}`);
+  assert.match(check.stderr, /확인 불가/);
+  assert.match(check.stderr, /브랜치 dev/);
+  assert.doesNotMatch(check.stdout, /up-to-date|최신/);
+  const apply = cli(sb, ["update", "--apply"], { CODEX_DIR: sb.codex });
+  assert.equal(apply.status, 1);
+  assert.equal(git(sb.clone, ["rev-parse", "HEAD"]), head);
+});
+
+test("RPL-612 후속 update: 기준 확인은 전체 --prune 을 쓰지 않아 다른 원격 추적 ref 를 지우지 않는다", () => {
+  const sb = devFixture("update-no-prune");
+  git(sb.clone, ["push", "-q", "origin", "HEAD:refs/heads/side"]);
+  git(sb.clone, ["fetch", "-q", "origin"]);
+  git(sb.clone, ["--git-dir", sb.remote, "update-ref", "-d", "refs/heads/side"]);
+  const check = cli(sb, ["update"]);
+  assert.equal(check.status, 0, check.stderr);
+  assert.equal(git(sb.clone, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/side"]).length > 0, true, "옛 추적 ref 는 사용자 환경이므로 남아 있어야 한다");
+});
+
+test("RPL-612 후속 update: --ref SHA 는 원격 브랜치 존재 확인 없이 기존대로 동작한다", () => {
+  const sb = devFixture("update-ref-sha");
+  const sha = git(sb.clone, ["rev-parse", "origin/master"]);
+  const r = cli(sb, ["update", "--ref", sha]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, new RegExp(`ref\\s+${sha} \\(fetched from origin\\)`));
+});
+
 // RPL-150: Windows Native에서 install·doctor·update --apply는 UNSUPPORTED로 종료 1이며(docs/harness/cli.md 플랫폼 절),
 // 임시 HOME 안에 아무 파일도 만들지 않아야 한다. process.platform 덮어쓰기는 자식 프로세스에만 건다(실제 설치 없음).
 const WIN32_PRELOAD = "data:text/javascript,Object.defineProperty(process,'platform',{value:'win32'});";

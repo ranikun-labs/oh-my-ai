@@ -130,7 +130,6 @@ ohmyai status
 - `--apply`: 아래 조건을 모두 만족할 때만 `git merge --ff-only` 를 수행한다.
   - 작업 트리가 clean
   - **기준 ref의 브랜치와 현재 브랜치가 같은 경우**: `--ref origin/<현재 브랜치>` 로 명시했거나, `--ref` 없이 현재 브랜치 upstream이 `origin/<같은 이름>`인 경우(dev·main·master만). 그 밖의 브랜치에서 `--ref` 없이 실행하면 거부한다(실수로 feature 브랜치를 옮기지 않도록).
-
   - **같은 레포의 다른 worktree 중 미커밋 변경이 있는 것이 없음.** 있으면 목록을 보여 주고 거부한다
     (다른 Writer가 작업 중일 수 있다). 현재 worktree는 제외한다.
   - 로컬과 ref가 분기(diverged)되지 않음
