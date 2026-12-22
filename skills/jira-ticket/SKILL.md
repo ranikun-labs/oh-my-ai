@@ -219,6 +219,10 @@ Inputs go on `start` only: `approval_level` and `authority`.
 - Bug waits for the extension's effective evidence, and Sub-task is unimplemented. Both, like any ineligible item, fall back to per-Preview approval.
 - Bundles do not use standing scope. Their children cannot be §8.3 items, so a bundle keeps per-bundle approval.
 - Duplicate checks, Metadata validation, Create once, and result verification are unchanged.
+- Write restriction: `write_restricted` or `read_only` counts when given on the Start input, on the metadata, or on the authority. Only absent or `false` allows standing scope; any other value, including the string `"true"`, refuses it.
+- Limit: writing an original Start state back after `similar` counts as a new Start. The code cannot tell it apart from a fresh Start, so reuse of a decided Start state is a human process rule.
+- Limit: the code checks the form and presence of `scope`, `revocation`, and `requester`. It does not read the scope text or whether the authority has been revoked.
+- The Create report records `authority_ref`, so the Owner can check the basis afterwards.
 
 ## E. Create
 
