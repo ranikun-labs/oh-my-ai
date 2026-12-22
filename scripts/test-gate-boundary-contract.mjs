@@ -62,8 +62,10 @@ const SHA_B = "b".repeat(40);
 const PROTECTED_FILE = "scripts/lib/jira-tracking-guard.mjs";
 const factsOf = (files, prAuthor = "ai-writer") => ({ headSha: SHA_H, baseRef: "dev", baseSha: SHA_B, files, prAuthor });
 const bpWith = (logins) => ({ ...bp, ownerApproval: { repos: { [REPO]: { logins } } } });
+// RPL-629: 가드가 통합 브랜치 대상에서도 체크를 읽으므로 체크 사실을 주입한다(기대값은 그대로).
+const GREEN = { total_count: 1, check_runs: [{ name: "test", status: "completed", conclusion: "success" }] };
 const verify = (o) => verifyMergeBoundary({
-  repo: REPO, pr: 1, sha: SHA_H, cwd: tmpdir(), base: "dev", baseSha: SHA_B, policy, branchPolicy: bp, ...o,
+  repo: REPO, pr: 1, sha: SHA_H, cwd: tmpdir(), base: "dev", baseSha: SHA_B, policy, branchPolicy: bp, listChecks: () => GREEN, ...o,
 });
 const approved = [{ user: { login: "owner1" }, state: "APPROVED", commit_id: SHA_H }];
 

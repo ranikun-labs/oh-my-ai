@@ -11,8 +11,28 @@
         "dev"
       ],
       "ranikun-labs/platform-infra": [
-        "develop"
+        "dev"
       ]
+    }
+  },
+  "epic_branches": {
+    "repos": {
+      "ranikun-labs/platform-services": {
+        "overrides": {
+          "epic/RPL-559-identity-dynamodb": {
+            "to_integration": "owner_confirm",
+            "basis": "DEC-178: 에픽 → dev 병합은 V0.1 출시 이후 별도 승인으로 한다"
+          }
+        }
+      },
+      "ranikun-labs/harness-foundation-docs": {
+        "overrides": {
+          "epic/RPL-559-identity-dynamodb": {
+            "to_integration": "owner_confirm",
+            "basis": "DEC-178: 에픽 → dev 병합은 V0.1 출시 이후 별도 승인으로 한다"
+          }
+        }
+      }
     }
   },
   "integration_path_guard": {

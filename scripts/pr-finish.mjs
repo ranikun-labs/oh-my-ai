@@ -112,7 +112,8 @@ function boundaryFor({ repo, pr, sha, p, env }) {
     return { ok: false, stopped_reason: e.reason ?? BOUNDARY_REASON.policy, message: e.message };
   }
   const facts = prMergeFacts(repo, pr, process.cwd(), env);
-  const v = verifyMergeBoundary({ repo, pr, sha, base: p.base?.ref, baseSha: p.base?.sha, branchPolicy, facts, policy, cwd: process.cwd(), env });
+  // checksByCaller: 체크는 finishPr 이 끝날 때까지 기다려 직접 확인한다(체크 0개·실패·미완료는 병합하지 않음).
+  const v = verifyMergeBoundary({ repo, pr, sha, base: p.base?.ref, baseSha: p.base?.sha, branchPolicy, facts, policy, cwd: process.cwd(), env, checksByCaller: true });
   return v.ok ? { ...v, branchPolicy } : v;
 }
 
@@ -238,6 +239,7 @@ export async function finishPr(opts, deps = {}) {
     // RPL-401: 병합 직전에 경계를 다시 판정한다(PR 사실은 이 호출에서 새로 읽는다). 병합 방식도 이 판정의 정책 값을 쓴다.
     const finalCheck = verifyBoundary(p);
     if (!finalCheck.ok) throw new Stop(finalCheck.stopped_reason, finalCheck.message);
+    // RPL-629: 판정이 고른 방식(에픽 동기화 PR 은 merge, 그 밖은 정책 값)을 쓴다.
     const finalBranchPolicy = finalCheck.branchPolicy ?? deps.branchPolicy ?? loadActiveBranchPolicy();
 
     if (opts.dryRun) {
@@ -250,7 +252,7 @@ export async function finishPr(opts, deps = {}) {
     try {
       out = JSON.parse(
         // RPL-511: 병합 방식은 정책 파일의 통합 브랜치 값(기본 rebase). 훅 가드와 같은 값을 쓴다.
-        gh(["api", "-X", "PUT", `repos/${repo}/pulls/${pr}/merge`, "-f", `merge_method=${finalBranchPolicy.mergeMethod}`, "-f", `sha=${sha}`]),
+        gh(["api", "-X", "PUT", `repos/${repo}/pulls/${pr}/merge`, "-f", `merge_method=${finalCheck.mergeMethod ?? finalBranchPolicy.mergeMethod}`, "-f", `sha=${sha}`]),
       );
     } catch (e) {
       throw new Stop("merge_failed", `병합 요청 실패: ${e.message}`);

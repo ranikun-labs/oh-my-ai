@@ -803,6 +803,7 @@ export function branchPolicyView() {
   const bp = loadActiveBranchPolicy(DEFAULT_POLICY_PATH);
   return {
     integration: { default: [...bp.integration.default], repos: structuredClone(bp.integration.repos), source: bp.sources.integration },
+    epics: { open: bp.epics.open, repos: structuredClone(bp.epics.repos) },
     merge_method: { value: bp.mergeMethod, source: bp.sources.mergeMethod },
     policy_path: bp.path,
     trust: bp.trust,
@@ -813,8 +814,13 @@ export function branchPolicyView() {
 function branchPolicyLines(view) {
   const repos = Object.entries(view.integration.repos).map(([repo, list]) => `${repo}: ${list.join(",")}`);
   const integration = [`default: ${view.integration.default.join(",")}`, ...repos].join(" · ");
+  const epics = Object.entries(view.epics?.repos ?? {}).map(([repo, spec]) => {
+    const confirm = Object.keys(spec.overrides);
+    return `${repo}${confirm.length > 0 ? ` (통합 브랜치 병합에 Owner 확인: ${confirm.join(",")})` : ""}`;
+  });
   return [
     `  integration   ${integration} (${view.integration.source})`,
+    `  epic          ${view.epics?.open ? epics.join(" · ") || "등록 없음" : "닫힘(정책 없음 또는 오류)"}`,
     `  merge method  ${view.merge_method.value} (${view.merge_method.source})`,
     `  review policy ${view.policy_path} (기준: ${view.trust})`,
     ...view.warnings.map(w => `  WARN          ${w}`),
