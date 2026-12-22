@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOOK = path.join(HERE, "oh-my-ai.mjs");
@@ -30,10 +30,27 @@ const r = spawnSync("node", [HOOK, "hook", "claude", "PreToolUse"], {
   timeout: 20000,
 });
 const elapsed = Date.now() - started;
+
+// RPL-401: 모듈을 읽는 데 1.6초가 걸려도(느린 디스크·CPU 경합) 예산은 프로세스 시작부터 세므로 같은 상한 안에 deny 가 나와야 한다.
+const bootDelay = path.join(stubDir, "boot-delay.mjs");
+fs.writeFileSync(bootDelay, 'if ((process.argv[1] ?? "").endsWith("oh-my-ai.mjs")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1600);\n');
+const slowBootStarted = Date.now();
+const slowBoot = spawnSync("node", ["--import", pathToFileURL(bootDelay).href, HOOK, "hook", "claude", "PreToolUse"], {
+  input,
+  encoding: "utf8",
+  env: { ...process.env, PATH: `${stubDir}:${process.env.PATH}` },
+  timeout: 20000,
+});
+const slowBootElapsed = Date.now() - slowBootStarted;
 fs.rmSync(stubDir, { recursive: true, force: true });
 
 assert.ok(elapsed < 4600, `훅이 ${elapsed}ms 걸렸다(상한 4600ms, 훅 제한 5초 안에서 deny 가 나와야 한다)`);
 const out = JSON.parse(r.stdout.trim() || "{}");
 assert.equal(out.hookSpecificOutput?.permissionDecision, "deny", "시간 예산을 넘기면 deny 여야 한다");
 console.log(`ok - 느린 gh 대역에서도 훅이 ${elapsed}ms 안에 deny 를 낸다`);
-console.log("all 1 groups passed");
+
+assert.ok(slowBootElapsed >= 1600, "시작 지연이 주입되지 않았다");
+assert.ok(slowBootElapsed < 4600, `모듈 읽기가 느릴 때 훅이 ${slowBootElapsed}ms 걸렸다(상한 4600ms)`);
+assert.equal(JSON.parse(slowBoot.stdout.trim() || "{}").hookSpecificOutput?.permissionDecision, "deny", "시작이 느려도 시간 예산을 넘기면 deny 여야 한다");
+console.log(`ok - 모듈 읽기가 1.6초 늦어도 훅이 ${slowBootElapsed}ms 안에 deny 를 낸다`);
+console.log("all 2 groups passed");
