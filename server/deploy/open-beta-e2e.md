@@ -125,7 +125,7 @@ S2의 거부 사유는 계정 존재를 드러내지 않으려고 "미인증"이
 | S12 | Carelog·Finance 로그아웃 뒤 옛 access 호출 | 두 서비스 모두 거부 | 하나라도 성공 |
 
 - "거부"는 400·401·403만 인정한다. 429·404·5xx는 거부를 증명하지 않는다.
-- S5a·S7-M·S8-M·S8a-M·S8b·S10a는 MCP 토큰 원문이 있어야 한다. **Claude 앱에서는 토큰을 볼 수 없어 이 절차만으로는 실행할 수 없다.** 실행하지 못하면 실행 안 함으로 남기고, 로컬 시험(`server/test/oauth-*.test.mjs`) 통과를 대신 적지 않는다.
+- S5a·S7-M·S8-M·S8a-M·S8b·S10a는 MCP 토큰 원문이 있어야 한다. **Claude 앱에서는 토큰을 볼 수 없으므로 실행기의 `--token-steps`로 따로 실행한다**([5절](#5-실행기-사용법)). 실행하지 못하면 실행 안 함으로 남기고, 로컬 시험(`server/test/oauth-*.test.mjs`) 통과를 대신 적지 않는다.
 
 ### S10. Dev AI에서 Claude 연결 해제
 
@@ -272,12 +272,24 @@ node server/deploy/scripts/open-beta-e2e.mjs --config <설정.json>
 # 2) 실제 실행. 터미널에서 직접 실행한다(중간에 인증 코드와 granted를 묻는다).
 node server/deploy/scripts/open-beta-e2e.mjs --config <설정.json> --execute --inputs <입력.json> > <결과.json>
 
+# 2-1) MCP 토큰 단계(S5a·S7-M·S8-M·S8a-M·S8b·S10a). S10을 끝낸 뒤 터미널에서 직접 실행한다.
+node server/deploy/scripts/open-beta-e2e.mjs --token-steps <결과.json> --config <설정.json> --execute --inputs <입력.json> > <새 결과.json>
+
 # 3) 사람 단계를 적은 뒤 합치기. 네트워크를 쓰지 않는다.
 node server/deploy/scripts/open-beta-e2e.mjs --merge <결과.json> --inputs <입력.json>
 ```
 
 - 시험 계정은 실행할 때마다 새로 만든다. 계정이 이미 승인된 상태면 S2가 불합격(로그인 성공)으로 나온다. 인증만 끝나고 승인 전인 계정은 S2가 거부로 PASS지만, 새 인증 코드를 받을 수 없어 S3에서 막힌다. S2 증거는 "계정이 새것이라는 전제"에서만 뜻이 있다.
 - 설정·입력·결과 파일은 저장소 밖에 두고 커밋하지 않는다. 비밀번호가 든 입력 파일은 본인만 읽게 만든다(`umask 077` 또는 `chmod 600`). 실행기는 그룹·기타 읽기 권한이 있으면 읽지 않고 멈춘다. 시험 뒤 지운다.
+
+MCP 토큰 단계 (`--token-steps`)
+
+- 설정 파일에 `mcpOAuthClientId`를 적는다. OAuth 서버의 `OAUTH_CLIENT_ID`와 같은 기존 Claude용 공개 클라이언트 식별자이며 비밀값이 아니다. 없으면 이 단계만 실행 안 함이다.
+- 앞 결과와 설정의 커밋·주소가 같아야 한다. 다시 배포해 커밋이 바뀌었으면 `--execute`부터 새로 한다.
+- 새 브라우저 프로필에서 claude.ai 접속을 막는다. 막지 않으면 페이지가 바뀌어 복귀 주소를 읽지 못할 수 있다.
+- 화면에 나온 주소를 열어 시험 계정으로 로그인·동의한다. 열리지 않는 claude.ai 페이지의 주소 전체를 60초 안에 붙여 넣는다. 입력은 화면에 나오지 않는다. 로그인은 최소 3번이다.
+- S10a는 access 만료까지 약 30분 기다린다. 창을 닫으면 이번 실행 결과가 사라진다.
+- 끝나면 시험용 브라우저 프로필과 클립보드를 지운다. 이어지는 `--merge`에는 새 결과 파일을 쓴다.
 
 설정 파일. Identity 값은 platform-services `DevAiAuthController`·`DevAiRefreshCookie`와 대조해 채운다. 실행기에는 기본값이 없다.
 
@@ -299,7 +311,8 @@ node server/deploy/scripts/open-beta-e2e.mjs --merge <결과.json> --inputs <입
     "refresh": { "method": "POST", "path": "<갱신 경로>", "okStatus": [200], "body": {} },
     "logout":  { "method": "POST", "path": "<로그아웃 경로>", "okStatus": [200], "body": {} }
   },
-  "alpha": { "mcpUrl": "<MCP 주소>", "oauthUrl": "<OAuth 주소>", "expectFlag": "on" }
+  "alpha": { "mcpUrl": "<MCP 주소>", "oauthUrl": "<OAuth 주소>", "expectFlag": "on" },
+  "mcpOAuthClientId": "<Claude용 공개 클라이언트 식별자>"
 }
 ```
 
@@ -315,11 +328,12 @@ node server/deploy/scripts/open-beta-e2e.mjs --merge <결과.json> --inputs <입
 }
 ```
 
-합치기용 입력(`--merge <결과.json> --inputs`). 실행 뒤 Claude 앱 등에서 직접 본 것만 바꾼다. 안 본 것은 `NOT_RUN`과 `false`로 그대로 둔다.
+합치기용 입력(`--merge <결과.json> --inputs`). 실행 뒤 Claude 앱 등에서 직접 본 것만 바꾼다. 안 본 것은 `NOT_RUN`과 `false`로 그대로 둔다. `deployedCommits`는 합치기 직전에 함수 설명에서 다시 읽는다. 없거나 일부만 있거나 앞 실행과 다르면 합치지 않는다.
 
 ```
 {
   "loginId": "...", "email": "...", "password": "...",
+  "deployedCommits": { "mcp": "<함수 설명에서 읽은 SHA>", "oauth": "<함수 설명에서 읽은 SHA>" },
   "prerequisites": { "disconnectEnabled": false, "chatgptClientRegistered": false, "operatorRevokeCli": false },
   "manual": {
     "S4": { "status": "NOT_RUN", "note": "", "observed": { "accessNotInBrowserStorage": false } },
