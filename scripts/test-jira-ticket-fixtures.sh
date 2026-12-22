@@ -123,6 +123,7 @@ node scripts/test-jira-ticket-mcp-create-workflow.mjs
 node scripts/test-jira-ticket-preview-regression.mjs
 node scripts/test-jira-ticket-runtime-protocol.mjs
 node scripts/test-jira-ticket-create-metadata-gate.mjs
+node scripts/test-jira-ticket-standing-scope.mjs
 node scripts/test-jira-ticket-bundle.mjs
 node scripts/test-jira-ticket-g3-supervised-adapter.mjs
 node scripts/test-jira-ticket-duplicate-guard.mjs

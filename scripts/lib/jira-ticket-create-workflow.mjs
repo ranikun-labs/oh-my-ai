@@ -436,6 +436,21 @@ function previewId(payload) {
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 }
 
+/** RPL-225: standing_scope 근거의 형식 검사. 비어 있거나 다른 kind면 거부한다(fail-closed). */
+function validStandingScopeAuthority(authority) {
+  const text = (value) => typeof value === "string" && value.trim().length > 0;
+  return authority !== null && typeof authority === "object" && !Array.isArray(authority)
+    && authority.kind === "standing_scope" && text(authority.ref) && text(authority.scope);
+}
+
+/** 근거를 승인 객체의 preview_id에 묶어 결과 Evidence에 남긴다. 원문 scope는 그대로 보존한다. */
+function standingScopeEvidence(previewIdValue, authority) {
+  const binding = createHash("sha256")
+    .update(JSON.stringify({ preview_id: previewIdValue, ref: authority.ref, scope: authority.scope }))
+    .digest("hex");
+  return { kind: "standing_scope", ref: authority.ref, scope: authority.scope, binding_sha256: binding };
+}
+
 // 소비 원장 위치: 명시 환경변수 우선, 없으면 사용자 state 디렉터리. 시도(attempt)마다 파일 하나를 'wx'로 만든다.
 function legacyConsumptionDir() {
   if (process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR) return process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR;
@@ -758,6 +773,18 @@ export function applyJiraPreviewApproval(state, approval) {
       approval_status: "stale_or_missing", verification_status: "not_verifiable", allowed_next_step: "현재 Preview를 다시 승인",
     });
   }
+  // RPL-225: standing_scope 근거는 Legacy 신규 생성에만 받는다. Target·§8.3 경로는 기존 승인을 유지한다(게이트 약화 금지).
+  // 여기서는 형식과 preview_id 현재성만 확인한다. Owner 기록의 실재·범위 적합성은 호출자가 Taxonomy §8.3 조건 (a)~(h)로 판정한다.
+  if (approval.authority !== undefined) {
+    if (state.target_mode || state.task83_mode) return terminal(state, {
+      approval_status: "blocked", verification_status: "not_verifiable",
+      allowed_next_step: "standing_scope 근거는 Legacy 신규 생성에만 쓴다. Target Create·§8.3 경로는 건별 Preview 승인을 받는다",
+    });
+    if (!validStandingScopeAuthority(approval.authority)) return terminal(state, {
+      approval_status: "blocked", verification_status: "not_verifiable",
+      allowed_next_step: "standing_scope 근거(kind·ref·scope)가 비었거나 형식이 잘못됐다. 건별 Owner 승인을 받는다",
+    });
+  }
   // RPL-569: Legacy도 승인 시점에 Create Metadata를 다시 확인한다(시간 경과로 증거가 만료되면 Create를 허가하지 않는다).
   // 증거 내용이 바뀐 경우는 위 preview_id 비교에서 이미 걸린다.
   if (!state.target_mode && !state.task83_mode) {
@@ -785,6 +812,7 @@ export function applyJiraPreviewApproval(state, approval) {
         : "요청 ID 예약 원장을 쓸 수 없어 Create를 허가하지 않는다(fail-closed)",
     });
   }
+  if (approval.authority !== undefined) state.report.approval_authority = standingScopeEvidence(state.preview_id, approval.authority);
   state.report.approval_status = "approved";
   // Snapshot through the JSON protocol boundary before emitting the mutation.
   // The Create request and later result verification share this exact snapshot;
