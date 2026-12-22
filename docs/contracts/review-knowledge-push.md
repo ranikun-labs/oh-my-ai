@@ -135,14 +135,18 @@ Research 결과를 다음 작업에서 다시 쓰기 위해 Owner가 확정한 �
 - 명령: `ohmyai lessons extract|list|clear`. 검수 기록(PR 코멘트의 `Review:`·`Knowledge:` 줄)에서 후보를 뽑아 이 PC의 상태 폴더에 모은다. 모델을 부르지 않는다.
 - 후보 생성과 정본 기록은 나뉜다. 이 명령은 정본 문서(`docs/history/review-lessons.md`)를 쓰지 않고, 승격(candidate → verified)도 하지 않는다. 정본에 옮기는 것은 사람(Main)이 §4 절차로 한다.
 - 입력: `--input <JSON 배열 파일|->`(GitHub 코멘트 형식) 또는 `--repo <owner/name> --pr <번호>`(gh api 읽기 전용, 100개씩 끝까지). 기본은 미리보기이고 `--save`일 때만 저장한다.
+- 5줄 블록: `Knowledge:` 뒤가 비었거나 "후보 n건"이고, 바로 아래(또는 "Knowledge 후보" 제목 아래)에 `- 요지:` 블록이 온다. 필드 줄은 `  적용 범위:`와 `- 적용 범위:`를 모두 받는다.
 - 출처: 저장소·PR·코멘트 번호는 코멘트 URL(https://github.com/<owner>/<repo>/pull 또는 issues/<n>#issuecomment-<id>)이 정한다. URL의 코멘트 번호가 id와 다르면 제외한다(source_mismatch). URL이 있는데 --repo·--pr·항목의 repo 필드와 다르면 제외한다(source_mismatch, 개수에 표시). URL이 없을 때만 명시값을 쓴다.
-- 원인 미확정: 검수 기록 본문의 다른 줄(Knowledge 줄 제외)이 원인을 추정·미확정·재현 못 함이라고 밝히면 그 기록의 교훈은 hold로 둔다. UNKNOWN 단어 하나만으로는 hold로 만들지 않는다.
-- 진행 상태: "지적을 닫음"·"부분 종결"처럼 지적 처리 상태만 말하는 문장은 status_note로 제외한다. 재사용 규칙(행동을 요구하는 표현, 또는 "으로 차단·해결" 같은 재발 방지 수단)이 있으면 단어가 있어도 남긴다.
+- 원인 미확정: 검수 기록 본문의 다른 줄(Knowledge 줄 제외)이 원인을 추정·미확정·재현 못 함이라고 밝히고, 그 교훈이 규칙 서술이면 `hold`로 둔다. UNKNOWN 단어 하나만으로는 hold로 만들지 않는다.
+- 진행 상태: "지적을 닫음"·"부분 종결"·"~할 예정이다" 같은 처리 메모는 status_note로 제외한다. 단어 "남음"이 문장 중간에만 있으면 메모가 아니다.
 - 저장 위치: `${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/lesson-candidates/<owner>__<name>.json`. 폴더 0700, 파일 0600. 임시 파일을 쓴 뒤 rename하고, 저장 파일 단위 잠금으로 동시 저장이 서로 덮어쓰지 않게 한다. 깨진 파일은 덮어쓰지 않고 멈춘다.
-- 분류: `candidate` · `hold`(기록이 추정·미재현이라고 밝힘) · `none` · `excluded`(environment·one_off·status_note·secret·injection·malformed·untrusted_author) · `duplicate`(기존 후보에 출처 추가, 또는 `--known` 문서와 중복).
-- 저장되는 것은 `candidate`와 `hold`뿐이다. `verified`는 어디서도 만들지 않으며, 입력의 `verified`는 거부한다(malformed).
+- 분류: `candidate` · `hold` · `none` · `needs_review`(사람 확인) · `excluded`(environment·one_off·status_note·secret·secret_suspect·injection·malformed·untrusted_author·source_mismatch) · `duplicate`(기존 후보에 출처 추가, 또는 `--known` 문서와 중복).
+- 저장 기준(교훈임이 분명한 것만 저장): 비밀·주입 검사를 통과하고, 문장 끝이 현재형 규칙 서술(~ㄴ다: 한다·않는다·된다·둔다 등)이어야 `candidate`로 저장한다. 조건 어미(~하면·~면)만으로는 규칙이 아니다.
+- 사람 확인(`needs_review`): 규칙 서술이 없거나 과거형 사건만 말하거나, 과거 사건과 규칙이 섞여 환경·외부 장애 쪽이면 저장하지 않고 화면·`--json`에만 요지와 출처를 보인다. 개수는 따로 센다. 확실하지 않은 제외는 `excluded` 대신 이 분류로 보낸다(진짜 교훈을 조용히 버리지 않기 위해서다).
+- `excluded`는 확실한 경우만 쓴다: 처리 메모(예정·닫음·남음·종결)는 status_note, 오늘·이번 PR 사건은 one_off, 과거 환경 사건은 environment.
+- 저장되는 것은 `candidate`와 `hold`뿐이다. `needs_review`·`excluded`는 저장하지 않는다. `verified`는 어디서도 만들지 않으며, 입력의 `verified`는 거부한다(malformed).
 - 신뢰: `author_association`이 OWNER·MEMBER·COLLABORATOR가 아니면 제외한다. 필드가 없으면 `author_unverified: true`로 표시하고 제외한다.
-- 비밀·주입: 원문을 출력하거나 저장하지 않고 종류와 코멘트 id만 남긴다. 검사 중 예외가 나면 거부한다(fail-closed).
+- 비밀·주입: 원문을 출력하거나 저장하지 않고 종류와 코멘트 id만 남긴다. 알려진 모양(GitHub·AWS·Slack·Stripe·Google·OpenAI/Anthropic·npm 토큰, URL 자격증명, 라벨 뒤 값)은 `secret`이다. 그 밖에 공백 없는 20자 이상 토큰이 영문+숫자이거나 숫자·하이픈 덩어리인데 git SHA·URL·파일 경로·점·밑줄 식별자로 설명되지 않으면 `secret_suspect`로 제외한다. 주입은 AI·Main·검수자·Owner에게 승인·병합·승격·무시·실행을 시키는 명령문(~하라·~해라·~하세요)만 해당한다. "사람이 확인한다" 같은 일반 규칙은 해당하지 않는다. 검사 중 예외가 나면 거부한다(fail-closed). `needs_review` 원문도 내보내기 전에 같은 검사를 거친다.
 - 저장 금지 규칙은 Hermes Agent(NousResearch, MIT, a6a705983d77be85fa50121eb5f7768f4f6c321d, agent/background_review.py)의 "저장하지 말 것" 목록 취지를 참고해 새로 썼다. 문구와 코드는 복사하지 않았다.
 - 정본 옮기기: `ohmyai lessons list`로 후보를 보고, §4 절차(중복 검색, 출처 PR·커밋 기록)로 `review-lessons.md`에 옮긴다. 옮긴 뒤 `ohmyai lessons clear --id <id>`로 로컬 후보를 지울 수 있다.
 - 숨은 비용: 후보는 이 PC에만 있어 다른 PC와 공유되지 않는다. 사람이 옮기지 않으면 축적되지 않는다. 임계값(글자쌍 Jaccard 0.8)은 표현만 다른 같은 교훈을 일부 따로 남길 수 있다. 다른 교훈을 합치지 않는 쪽을 택했기 때문이다.

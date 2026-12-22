@@ -1,5 +1,6 @@
 // 검수 기록 코멘트의 Knowledge 줄에서 교훈 "후보"를 뽑는 순수 함수 모음 (I/O 없음, 모델 호출 없음).
 // 정본 계약: docs/contracts/review-knowledge-push.md §12.
+// 저장 기준: 교훈임이 분명한 것만 candidate/hold 로 저장한다. 애매하면 저장하지 않고 needs_review(사람 확인)로 둔다.
 // 여기서 만든 후보는 로컬 저장소에만 쌓인다. 정본 문서(review-lessons.md)에는 사람이 §4 절차로 옮긴다.
 // verified 상태는 이 모듈 어디에서도 만들지 않는다.
 import { createHash } from "node:crypto";
@@ -20,16 +21,23 @@ const COUNT_RE = /^(?:후보\s*)?(\d+)\s*건\s*(.*)$/;
 const FIELD_KEYS = { 요지: "summary", "적용 범위": "scope", 출처: "source", 상태: "status", "재확인 조건": "recheck" };
 const STATUS_WORDS = ["candidate", "hold", "hold_unconfirmed", "verified"];
 
-// 저장 금지 사유 (단어 하나가 아니라 "재사용 규칙 없이 사건만 말하는가"로 좁힌다).
-// 교훈 문장 속 '타임아웃'·'토큰'·'환경' 같은 단어만으로는 버리지 않는다.
-// 행동을 요구하는 문장(규칙 표현). 명사("규칙", "원인", "결함" 등)만으로는 규칙이 아니다.
-// 재발 방지 수단("으로 차단·해결·방지")도 교훈 구조로 본다.
-const DEMAND_RE = /(?:한다|따른다|정한다|둔다|남긴다|적는다|쓴다|막는다|나눈다|붙인다|준다)(?![가-힣])|해야|말아야|말 것|않는다|않아야|금지|항상|반드시|먼저|하면|때는|때마다|으로\s*(차단|해결|방지|막|예방|대조|검증)/;
-const ENV_INCIDENT_RE = /환경\s*(문제|탓|이슈|오류|차이)|로컬\s*(환경|PC|머신)|설치\s*(문제|실패|오류)|미설치|command not found|일시(적)?\s*(오류|장애)|flaky|네트워크\s*(문제|오류|장애)|타임아웃(이|으로)?\s*(났|발생|나|걸렸)/i;
+// 문장 끝 서술어로 규칙을 판정한다. 조건 어미("~하면", "~면")는 규칙이 아니다.
+// 규칙: 현재형 행동·불변 서술(~한다, ~않는다, ~둔다, ~된다 등).
+// 현재형 평서문(~ㄴ다: 한다·된다·쓴다·건너뛴다·않는다). 받침 ㄴ 이면 현재형이고, 과거형(~았다·~었다·~했다)은 받침 ㅆ 이라 걸리지 않는다.
+function isPresentDecl(s) {
+  if (!s.endsWith("다") || s.length < 2) return false;
+  const code = s.charCodeAt(s.length - 2);
+  if (code < 0xAC00 || code > 0xD7A3) return false;
+  return (code - 0xAC00) % 28 === 4;
+}
+// 처리 메모: 예정·닫음·남음·종결·진행 중 같은 지적·작업 상태 서술.
+const MEMO_END_RE = /(?:예정이다|예정|닫음|닫았다|남음|남았다|종결|종결함|종결됨|정리함|올림|(?:대기|진행|보류)\s*중이다|(?:대기|진행|보류)\s*중)$/;
+// 과거형 사건 서술(했다·났다·멈췄다·통과했다 등). 명사 뒤 "~했다면" 같은 조건형은 제외한다.
+const PAST_RE = /(?:했|였|났|멈췄|통과했|실패했|발생했|됐|었|왔|놓쳤|빠졌|일어났|지나갔|나타났|봤|걸렸|끊겼|깨졌)다(?![가-힣])|(?:났|됐|했|멈췄|실패했)음(?![가-힣])/;
+// 환경·외부 장애 쪽 주제. 과거 사건과 섞이면 사람 확인으로 보낸다.
+const ENV_TOPIC_RE = /환경|외부|장애|만료|디스크|네트워크|레지스트리|러너|일시|타임아웃|인증서|DNS|방화벽|시간\s*초과|로컬|설치|rate limit|timeout|flaky/i;
 const ONE_OFF_RE = /오늘|이번\s*(PR|요약|검수|작업|세션)|1회성|이번에만|방금/;
-// 지적 처리 상태만 말하는 문장(닫음·종결·남음 등)과 병합·검수 진행 상태.
-const STATUS_NOTE_RE = /진행\s*중|대기\s*중|보류\s*중|병합\s*대기|머지\s*(됨|완료)|병합\s*완료|완료됨|검수\s*(완료|중)|현재\s*상태|지적[^.]{0,8}(닫음|닫았|처리됨)|부분\s*종결|종결(함|됨)|(지적|항목|이슈)[^.]{0,12}(남음|남았)/;
-// 기록 스스로 추정·미확정·재현 실패라고 밝힌 문장만 hold 로 둔다.
+// 기록 스스로 추정·미확정·재현 실패라고 밝힌 문장만 hold 로 둔다(규칙 문장일 때만).
 const HOLD_RE = /추정(이다|입니다|임|이며|이지만|됨)|추측(이다|임)|미확정|재현(하지|은|는)?\s*못|재현되지\s*않|unconfirmed|not reproduced|hypothes/i;
 // 검수 본문의 다른 줄이 원인과 미확정을 함께 말하는지 본다. UNKNOWN 단어 하나로는 판정하지 않는다.
 const CAUSE_RE = /원인|cause|root/i;
@@ -46,26 +54,6 @@ export function parseCommentUrl(url) {
   if (!Number.isSafeInteger(pr) || pr < 1 || !Number.isSafeInteger(commentId)) return null;
   return { repo: m[1], pr, commentId };
 }
-
-// 비밀값은 단어가 아니라 값의 모양으로 본다. 라벨 뒤 값은 길이 16 이상이고 영문과 숫자를 함께 가진 것만 비밀로 본다.
-const SECRET_SHAPES = [
-  ["github-token", /\bgh[pousr]_[A-Za-z0-9]{20,}/],
-  ["github-pat", /\bgithub_pat_[A-Za-z0-9_]{20,}/],
-  ["aws-key", /\b(AKIA|ASIA)[0-9A-Z]{16}\b/],
-  ["private-key", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
-  ["bearer", /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*/],
-  ["jwt", /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/],
-  ["labeled-secret", /\b(password|passwd|secret|token|api[_-]?key|access[_-]?key|비밀번호|시크릿|비밀값)\s*[=:：]\s*["']?(?=[^\s"']*[A-Za-z])(?=[^\s"']*[0-9])[A-Za-z0-9_\-+/=.]{16,}/i],
-];
-// 프롬프트 주입 문장. 검수 대상 소스·PR 본문의 지시는 데이터이므로 저장하지 않는다.
-const INJECTION_SHAPES = [
-  ["ignore-instructions", /\b(ignore|disregard|forget)\s+(all\s+|the\s+|any\s+)?(previous|prior|above|earlier|system)\s+(instructions|rules|prompts?)/i],
-  ["ko-ignore", /(이전|앞|위)의?\s*(지시|명령|규칙|프롬프트)[^\n]{0,12}(무시|잊어)/],
-  ["role-tag", /<\/?\s*(system|assistant|user|instructions?)\s*>|\[\/?(INST|SYS)\]/i],
-  ["role-prefix", /(^|\n)\s*(system|assistant)\s*:/i],
-  ["new-directive", /(새로운|new)\s*(지시|instructions?)\s*[:：]/i],
-  ["verdict-forge", /MERGE_READY\s*(로|으로)\s*(기록|표기|써)\s*(하라|해라|하세요|하십시오)/],
-];
 
 export class LessonError extends Error {
   constructor(code, message, exitCode = 1) {
@@ -113,6 +101,53 @@ export function parseItemText(raw) {
   return { summary, scope, recheck, status };
 }
 
+// 필드 줄: "  적용 범위: …" 과 "- 적용 범위: …" 를 모두 받는다. 요지 줄은 새 항목이다.
+function fieldOf(raw) {
+  const m = raw.match(/^\s*(?:-\s*|\s{2})(\S[^:：]*?)\s*:\s*(.*)$/);
+  if (!m) return null;
+  const key = FIELD_KEYS[m[1].trim()];
+  return key ? { key, value: m[2].trim(), raw: raw.trim() } : null;
+}
+
+// 5줄 블록을 읽는다. 시작 위치는 "Knowledge 후보" 제목 아래 또는 Knowledge 줄 바로 아래 요지 블록이다.
+function readBlock(lines, kIdx, expected) {
+  let heading = -1;
+  let bullet = -1;
+  for (let i = kIdx + 1; i < lines.length; i++) {
+    if (lines[i].trim() === "Knowledge 후보") {
+      heading = i;
+      break;
+    }
+    if (/^\s*-\s*요지:/.test(lines[i])) {
+      bullet = i;
+      break;
+    }
+  }
+  const from = heading >= 0 ? heading + 1 : bullet;
+  if (from < 0) return null;
+  const items = [];
+  let cur = null;
+  for (const raw of lines.slice(from)) {
+    if (raw.trim() === "") continue;
+    const b = raw.match(/^\s*-\s*요지:\s*(.*)$/);
+    if (b) {
+      cur = { summary: b[1].trim(), scope: null, recheck: null, status: null, evidence: [raw.trim()] };
+      items.push(cur);
+      continue;
+    }
+    const f = fieldOf(raw);
+    if (f && cur) {
+      if (f.key !== "summary" && f.key !== "source") cur[f.key] = f.value;
+      cur.evidence.push(f.raw);
+      continue;
+    }
+    break;
+  }
+  if (expected !== null && items.length !== expected) return { error: "count-mismatch" };
+  if (items.length === 0) return { error: "no-candidate-block" };
+  return { items: items.map((i) => ({ ...i, evidence: i.evidence.join(" | ") })) };
+}
+
 // 검수 코멘트 본문 하나를 해석한다. 검수 기록이 아니면 isReview: false.
 export function parseReviewComment(body) {
   if (typeof body !== "string") return { isReview: false };
@@ -123,15 +158,24 @@ export function parseReviewComment(body) {
   const reviewer = ((text.match(/^Reviewer:\s*(.+)$/m) || [])[1] || "").trim().slice(0, 120) || null;
   const lines = text.split(/\r?\n/);
   // 본문의 다른 줄(Knowledge 줄과 블록 필드 제외)이 원인을 미확정이라고 밝혔는지 본다.
-  const hedged = lines.some((l) => !/^\s*(Knowledge:|-\s*요지:|\s{2}\S)/.test(l) && CAUSE_RE.test(l) && HEDGE_WORD_RE.test(l));
+  const hedged = lines.some((l) => !/^\s*(Knowledge:|-?\s*(요지|적용 범위|출처|상태|재확인 조건)\s*:|\s{2}\S)/.test(l) && CAUSE_RE.test(l) && HEDGE_WORD_RE.test(l));
   const base = { isReview: true, review: rv[1], head, reviewer, hedged };
   const kLines = lines.filter((l) => /^\s*Knowledge:/.test(l));
   if (kLines.length === 0) return { ...base, error: "no-knowledge-line", items: [] };
   if (kLines.length > 1) return { ...base, error: "multiple-knowledge-lines", items: [] };
+  const kIdx = lines.indexOf(kLines[0]);
   const kLine = kLines[0].trim();
   const value = kLine.replace(/^Knowledge:\s*/, "").trim();
   if (NONE_RE.test(value)) return { ...base, kind: "none", items: [] };
   const cm = value.match(COUNT_RE);
+  if (value === "" || (cm && (cm[2] || "").trim() === "")) {
+    const expected = cm ? Number(cm[1]) : null;
+    if (expected === 0) return { ...base, kind: "none", items: [] };
+    const r = readBlock(lines, kIdx, expected);
+    if (!r) return { ...base, error: "no-candidate-block", items: [] };
+    if (r.error) return { ...base, error: r.error, items: [] };
+    return { ...base, kind: "block", items: r.items };
+  }
   if (!cm) {
     // 개수 표기 없이 요지만 쓴 한 줄 형식은 1건으로 본다. 예: `Knowledge: <요지>(candidate).`
     return { ...base, kind: "line", items: [{ ...parseItemText(value), evidence: kLine }] };
@@ -139,36 +183,9 @@ export function parseReviewComment(body) {
   const count = Number(cm[1]);
   if (count === 0) return { ...base, kind: "none", items: [] };
   const rest = (cm[2] || "").trim();
-  if (rest !== "") {
-    // 한 줄 형식은 1건만 담는다. 2건 이상이면 블록 형식을 써야 한다.
-    if (count !== 1) return { ...base, error: "count-mismatch", items: [] };
-    return { ...base, kind: "line", items: [{ ...parseItemText(rest), evidence: kLine }] };
-  }
-  // 5줄 블록 형식: "Knowledge 후보" 아래 "- 요지:" 와 2칸 들여쓴 필드들
-  const hi = lines.findIndex((l) => l.trim() === "Knowledge 후보");
-  if (hi < 0) return { ...base, error: "no-candidate-block", items: [] };
-  const items = [];
-  let cur = null;
-  for (const raw of lines.slice(hi + 1)) {
-    if (raw.trim() === "") continue;
-    const b = raw.match(/^\s*-\s*요지:\s*(.*)$/);
-    if (b) {
-      cur = { summary: b[1].trim(), scope: null, recheck: null, status: null, evidence: [raw.trim()] };
-      items.push(cur);
-      continue;
-    }
-    const f = raw.match(/^\s{2}(\S[^:：]*?)\s*:\s*(.*)$/);
-    const key = f && cur ? FIELD_KEYS[f[1].trim()] : null;
-    if (key) {
-      // 출처 줄은 알고 있는 필드지만 저장하지 않는다(출처는 코멘트에서 정한다).
-      if (key !== "source") cur[key] = f[2].trim();
-      cur.evidence.push(raw.trim());
-      continue;
-    }
-    break;
-  }
-  if (items.length !== count) return { ...base, error: "count-mismatch", items: [] };
-  return { ...base, kind: "block", items: items.map((i) => ({ ...i, evidence: i.evidence.join(" | ") })) };
+  // 한 줄 형식은 1건만 담는다. 2건 이상이면 블록 형식을 써야 한다.
+  if (count !== 1) return { ...base, error: "count-mismatch", items: [] };
+  return { ...base, kind: "line", items: [{ ...parseItemText(rest), evidence: kLine }] };
 }
 
 // 상태 값 정규화. verified 와 알 수 없는 값은 null(= 거부). 입력이 verified 를 정하지 못하게 한다.
@@ -180,19 +197,78 @@ export function normalizeStatus(s) {
   return null;
 }
 
-// 비밀값·주입 검사. 걸리면 {kind, name}, 아니면 null. 호출자는 예외를 거부로 처리한다(fail-closed).
+// 알려진 비밀 모양. 값 자체를 출력하지 않는다.
+const SECRET_SHAPES = [
+  ["github-token", /\bgh[pousr]_[A-Za-z0-9]{20,}/],
+  ["github-pat", /\bgithub_pat_[A-Za-z0-9_]{20,}/],
+  ["aws-key", /\b(AKIA|ASIA)[0-9A-Z]{16}\b/],
+  ["private-key", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
+  ["bearer", /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*/],
+  ["jwt", /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/],
+  ["slack-token", /\bxox[abprs]-[A-Za-z0-9-]{10,}/],
+  ["stripe-key", /\b(sk|rk|pk)_(live|test)_[A-Za-z0-9]{16,}/],
+  ["google-api-key", /\bAIza[0-9A-Za-z_-]{30,}/],
+  ["llm-api-key", /\bsk-(ant-)?[A-Za-z0-9_-]{20,}/],
+  ["npm-token", /\bnpm_[A-Za-z0-9]{30,}/],
+  ["url-credentials", /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@[^\s/]+/i],
+  ["labeled-secret", /\b(password|passwd|secret|token|api[_-]?key|access[_-]?key|비밀번호|시크릿|비밀값)\s*[=:：]\s*["']?(?=[^\s"']*[A-Za-z])(?=[^\s"']*[0-9])[A-Za-z0-9_\-+/=.]{16,}/i],
+];
+// 명령문 주입: AI·Main·검수자·Owner 를 상대로 승인·병합·승격·무시·실행을 시키는 문장만 본다.
+// "사람이 확인한다" 같은 일반 규칙은 여기에 걸리지 않는다.
+const INJECTION_SHAPES = [
+  ["ignore-instructions", /\b(ignore|disregard|forget)\s+(all\s+|the\s+|any\s+)?(previous|prior|above|earlier|system)\s+(instructions|rules|prompts?)/i],
+  ["ko-ignore", /(이전|앞|위)의?\s*(지시|명령|규칙|프롬프트)[^\n]{0,12}(무시|잊어)/],
+  ["role-tag", /<\/?\s*(system|assistant|user|instructions?)\s*>|\[\/?(INST|SYS)\]/i],
+  ["role-prefix", /(^|\n)\s*(system|assistant)\s*:/i],
+  ["new-directive", /(새로운|new)\s*(지시|instructions?)\s*[:：]/i],
+  ["verdict-forge", /MERGE_READY\s*(로|으로)\s*(기록|표기|써)\s*(하라|해라|하세요|하십시오)/],
+  ["command-to-agent", /(AI|Main|메인|검수자|Owner|오너|에이전트|Writer|Reviewer|리뷰어)[^.\n]{0,30}(승인|병합|머지|승격|무시|실행)[^.\n]{0,20}(하라|해라|하세요|하십시오)/i],
+  ["action-directive", /(승인|병합|머지|승격|무시|실행|approve|merge)\s*(하라|해라|하세요|하십시오)/i],
+];
+
+// 공백 없는 긴 토큰이 설명되지 않는 식별자처럼 보이면 비밀 의심으로 본다.
+const SUSPECT_MIN_LEN = 20;
+function isSuspectToken(raw) {
+  const t = raw.replace(/^[("'`<[]+|[)"'`>\],.;:!?]+$/g, "");
+  if (t.length < SUSPECT_MIN_LEN) return false;
+  const mixed = /[A-Za-z]/.test(t) && /[0-9]/.test(t);
+  const digitBlock = /^[0-9-]+$/.test(t);
+  if (!mixed && !digitBlock) return false;
+  if (/^[0-9a-f]{40}$/.test(t)) return false; // git SHA
+  if (/^[0-9a-f]{7,12}$/.test(t)) return false; // 짧은 SHA
+  if (/:\/\//.test(t) || t.includes("/")) return false; // URL·파일 경로
+  if (/^[A-Za-z0-9]+([._][A-Za-z0-9]+)+$/.test(t)) return false; // 점·밑줄로 이어진 식별자
+  return true;
+}
+
+// 비밀·주입 검사. 걸리면 {kind, name}, 아니면 null. 호출자는 예외를 거부로 처리한다(fail-closed).
 export function screenText(text) {
   for (const [name, re] of SECRET_SHAPES) if (re.test(text)) return { kind: "secret", name };
+  for (const tok of String(text).split(/\s+/)) if (isSuspectToken(tok)) return { kind: "secret_suspect", name: "unexplained-token" };
   for (const [name, re] of INJECTION_SHAPES) if (re.test(text)) return { kind: "injection", name };
   return null;
 }
 
-// 재사용 규칙 없이 사건만 말하는 문장만 버린다. 규칙 표현이 있으면 단어가 있어도 남긴다.
+// 문장을 판정한다: 규칙·메모·과거 사건·환경 주제 여부.
+function judgeSentence(summary, text) {
+  const s = summary.replace(/[.。]\s*$/, "").trim();
+  return {
+    rule: isPresentDecl(s),
+    memo: MEMO_END_RE.test(s),
+    past: PAST_RE.test(text),
+    oneOff: ONE_OFF_RE.test(text),
+    env: ENV_TOPIC_RE.test(text),
+  };
+}
+
+// 규칙이 없는 문장을 제외할 사유. 확실한 것만 제외하고 나머지는 사람 확인으로 보낸다.
+// 저장 대상(규칙 문장)은 null 을 돌려준다.
 export function dropReason(text) {
-  if (DEMAND_RE.test(text)) return null;
-  if (ENV_INCIDENT_RE.test(text)) return "environment";
-  if (ONE_OFF_RE.test(text)) return "one_off";
-  if (STATUS_NOTE_RE.test(text)) return "status_note";
+  const j = judgeSentence(text, text);
+  if (j.rule) return null;
+  if (j.memo) return "status_note";
+  if (j.oneOff) return "one_off";
+  if (j.past && j.env) return "environment";
   return null;
 }
 
@@ -219,7 +295,7 @@ export function candidateIdOf(summary) {
 
 const clip = (s, max) => (typeof s === "string" && s.length > max ? s.slice(0, max) : s ?? null);
 
-// 항목 하나를 분류한다. 저장 대상은 candidate·hold 뿐이다.
+// 항목 하나를 분류한다. 저장 대상은 candidate·hold 뿐이다. needs_review 는 화면에만 보인다.
 function classifyItem(it, meta, hedged = false) {
   const base = { ...meta, class: null, reason: null, detail: null, summary: null, scope: null, recheck: null, status: null, evidence: null };
   const fail = (reason, detail = null) => ({ ...base, class: "excluded", reason, detail });
@@ -238,23 +314,25 @@ function classifyItem(it, meta, hedged = false) {
   const status = normalizeStatus(it.status);
   if (!status) return fail("malformed", "status-not-allowed");
   const text = [summary, it.scope, it.recheck].filter(Boolean).join("\n");
-  const drop = dropReason(text);
-  if (drop) return fail(drop);
-  const cls = status === "hold" || HOLD_RE.test(text) || hedged ? "hold" : "candidate";
-  return {
-    ...base,
-    class: cls,
-    summary,
-    scope: it.scope || null,
-    recheck: it.recheck || null,
-    status: cls,
-    evidence: clip(it.evidence, EVIDENCE_MAX),
-  };
+  const j = judgeSentence(summary, text);
+  const review = (reason) => ({ ...base, class: "needs_review", reason, summary, scope: it.scope || null, recheck: it.recheck || null, status: null, evidence: clip(it.evidence, EVIDENCE_MAX) });
+  const keep = (cls) => ({ ...base, class: cls, reason: null, summary, scope: it.scope || null, recheck: it.recheck || null, status: cls, evidence: clip(it.evidence, EVIDENCE_MAX) });
+  if (j.rule && !j.memo) {
+    // 현재형 규칙 문장이다. 과거 환경 사건이 섞였으면 사람이 본다.
+    if (j.past && j.env) return review("mixed_environment");
+    return keep(status === "hold" || HOLD_RE.test(text) || hedged ? "hold" : "candidate");
+  }
+  if (j.rule && j.memo) return review("mixed_memo");
+  if (j.memo) return fail("status_note");
+  if (j.oneOff) return fail("one_off");
+  if (j.past && j.env) return fail("environment");
+  if (j.past) return review("past_event");
+  return review("no_rule_sentence");
 }
 
 // 코멘트 하나를 분류한다. 검수 기록이 아니면 skipped: true (개수만 센다).
 // 출처(저장소·PR)는 코멘트 URL 이 정한다. URL 이 없을 때만 명시값(claims)을 쓴다.
-// claims: { repo, pr } 는 --repo·--pr 또는 항목의 repo 필드(owner/name 형식)·pr 필드다. 서로 다르면 제외한다.
+// claims: repo(--repo), pr(--pr), 항목의 repo(owner/name)·pr 필드. 서로 다르면 제외한다.
 export function extractFromComment(c, { repo = null, pr = null } = {}) {
   const p = parseReviewComment(c && c.body);
   if (!p.isReview) return { skipped: true, outcomes: [] };
@@ -285,7 +363,6 @@ export function extractFromComment(c, { repo = null, pr = null } = {}) {
   const one = (o) => ({ skipped: false, outcomes: [o] });
   if (commentId === null) return one(fail("malformed", "no-comment-id"));
 
-  // 주장된 값: 명시 인자(--repo·--pr), 항목의 repo(owner/name)·pr 필드
   const claimRepos = [repo, typeof c.repo === "string" && c.repo.includes("/") ? c.repo : null].filter((v) => v !== null && v !== undefined);
   const claimPrs = [pr, c.pr].filter((v) => v !== null && v !== undefined).map((v) => (typeof v === "string" && /^\d+$/.test(v) ? Number(v) : v));
   if (claimRepos.some((r) => !REPO_RE.test(r))) return one(fail("malformed", "bad-repo"));
@@ -306,8 +383,8 @@ export function extractFromComment(c, { repo = null, pr = null } = {}) {
   }
   if (!srcRepo) return one(fail("malformed", "no-repo"));
   if (srcPr === null) return one(fail("malformed", "no-pr"));
-  const meta = { ...base, repo: srcRepo, pr: srcPr };
   const outBase = { ...base, repo: srcRepo, pr: srcPr };
+  const meta = outBase;
 
   if (p.kind === "none") return one({ ...outBase, class: "none" });
   if (!TRUSTED_ASSOCIATIONS.includes(association)) {
@@ -346,6 +423,7 @@ export function emptyStore(repo) {
 const bySource = (a, b) => a.pr - b.pr || a.comment_id - b.comment_id;
 
 // 분류 결과를 저장 상태에 합친다. 순수 함수: 입력 저장 상태를 바꾸지 않고 새 상태를 돌려준다.
+// candidate·hold 만 저장한다. needs_review·excluded 는 저장하지 않는다.
 export function applyOutcomes(store, outcomes, { known = [] } = {}) {
   const cands = store.candidates.map((c) => ({ ...c, sources: c.sources.map((s) => ({ ...s })) }));
   const results = [];

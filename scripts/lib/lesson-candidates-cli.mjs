@@ -264,6 +264,10 @@ function outcomeLine(r) {
     const id = r.id ?? "-";
     return `- ${tag} ${id} ${o.summary} · ${RESULT_LABEL[r.result]} · PR #${o.pr} 코멘트 ${cid}`;
   }
+  if (o.class === "needs_review") {
+    // 저장하지 않는다. 사람이 원문을 보고 옮길지 정하는 목록이다.
+    return `- 사람 확인(needs_review): ${o.reason} · ${o.summary} · PR #${o.pr} 코멘트 ${cid}`;
+  }
   if (o.class === "excluded") {
     // 비밀·주입은 원문 없이 종류와 코멘트 id 만 낸다.
     const detail = o.detail ? ` (${o.detail})` : "";
@@ -273,10 +277,11 @@ function outcomeLine(r) {
 }
 
 function countsOf(results) {
-  const c = { candidate: 0, hold: 0, duplicate: 0, none: 0, excluded: 0 };
+  const c = { candidate: 0, hold: 0, duplicate: 0, none: 0, excluded: 0, needs_review: 0 };
   for (const r of results) {
     const o = r.o;
     if (o.class === "none") c.none++;
+    else if (o.class === "needs_review") c.needs_review++;
     else if (o.class === "excluded") c.excluded++;
     else if (r.result === "duplicate-known" || r.result === "already" || r.result === "merged") c.duplicate++;
     else if (o.class === "hold") c.hold++;
@@ -288,6 +293,11 @@ function countsOf(results) {
 function jsonItem(r) {
   const o = r.o;
   const item = { comment_id: o.comment_id ?? null, class: o.class, reason: o.reason ?? null, detail: o.detail ?? null, result: r.result, id: r.id ?? null };
+  if (o.class === "needs_review") {
+    item.pr = o.pr;
+    item.summary = o.summary;
+    item.url = o.url;
+  }
   if (o.class === "candidate" || o.class === "hold") {
     item.pr = o.pr;
     item.summary = o.summary;
@@ -356,7 +366,7 @@ function cmdExtract(argv, io) {
   io.out(`검수 기록이 아닌 코멘트 건너뜀: ${skipped}건`);
   for (const r of repos) {
     const c = r.counts;
-    io.out(`${r.repo}: 후보 ${c.candidate} · 보류 ${c.hold} · 중복 ${c.duplicate} · 없음 ${c.none} · 제외 ${c.excluded}`);
+    io.out(`${r.repo}: 후보 ${c.candidate} · 보류 ${c.hold} · 중복 ${c.duplicate} · 사람 확인 ${c.needs_review} · 없음 ${c.none} · 제외 ${c.excluded}`);
     if (r.file) io.out(`  저장: ${r.file}`);
   }
   for (const row of allRows) {
