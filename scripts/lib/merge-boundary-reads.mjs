@@ -31,40 +31,90 @@ export function parseMainTip(text) {
 export const EPIC_NAME_RE = /^epic\/RPL-[1-9][0-9]*-[a-z0-9]+(?:-[a-z0-9]+)*$/;
 // 에픽이 정기적으로 받아 오는 통합 브랜치. 에픽 동기화(merge commit) 판정의 기준이다.
 export const EPIC_SYNC_SOURCE = "dev";
-// 에픽 동기화 판정에 필요한 GitHub 읽기 경로. 훅(동시 읽기)과 pr-finish(순차 읽기)가 같은 경로를 쓴다.
-export const commitParentsArgs = (repo, sha) => [`repos/${repo}/git/commits/${sha}`, "--jq", "[.parents[].sha]"];
-export const compareStatusArgs = (repo, from, to) => [`repos/${repo}/compare/${from}...${to}?per_page=1`, "--jq", ".status"];
+// 브랜치는 완전한 이름으로 비교한다(같은 이름의 태그와 섞이지 않게).
+const branchRef = (name) => encodeURIComponent(`refs/heads/${name}`);
+const SOURCE_REF = branchRef(EPIC_SYNC_SOURCE);
+const COMPARE_PAGE = 100;
+const COMPARE_MAX_PAGES = 10;
 
-// 에픽이 base 일 때만 읽는다. 실패하면 null 이고, 그러면 merge commit 만 거부된다(rebase 판정에는 쓰지 않는다).
+// dev 에 아직 없는 커밋 SHA 전체. 개수가 맞지 않거나 너무 많으면 throw 한다(호출자는 판정 불가로 거부한다).
+async function unmergedCommits(gh, repo, to) {
+  const page = async (n) => JSON.parse(await gh([`repos/${repo}/compare/${SOURCE_REF}...${to}?per_page=${COMPARE_PAGE}&page=${n}`, "--jq", "{total: .total_commits, shas: [.commits[].sha]}"]));
+  const first = await page(1);
+  if (!Number.isInteger(first?.total) || first.total < 0 || first.total > COMPARE_PAGE * COMPARE_MAX_PAGES) throw new Error("비교 응답 형식 오류 또는 상한 초과");
+  const rest = await Promise.all(Array.from({ length: Math.max(0, Math.ceil(first.total / COMPARE_PAGE) - 1) }, (_, i) => page(i + 2)));
+  const shas = new Set([first, ...rest].flatMap((r) => r.shas));
+  if (shas.size !== first.total || [...shas].some((s) => typeof s !== "string" || !SHA_RE.test(s))) throw new Error("비교 커밋 목록이 완전하지 않음");
+  return shas;
+}
+
+// Owner 확인으로 등록된 에픽마다, dev 에 아직 없는 에픽 커밋이 head 에 들어 있는지 읽는다(브랜치 이름이 아니라 커밋 이력으로 판정).
+// 공통 조상 하나가 아니라 "dev 에 없는 커밋" 두 목록의 교집합을 쓴다. 양쪽이 dev 를 따로 병합하면 공통 조상이 여러 개라 하나만으로는 놓칠 수 있다.
+// 값: { state: "read", contains } | { state: "missing" }(브랜치 없음 확인) | null(읽기 실패).
+export async function readEpicHistory(gh, repo, head, epics) {
+  if (epics.length === 0) return {};
+  const headCommits = unmergedCommits(gh, repo, head).catch(() => null);
+  const one = async (epic) => {
+    try {
+      const [refs, epicCommits, mine] = await Promise.all([
+        Promise.resolve(gh([`repos/${repo}/git/matching-refs/heads/${epic}`])).then((t) => JSON.parse(t)),
+        unmergedCommits(gh, repo, branchRef(epic)).catch(() => null),
+        headCommits,
+      ]);
+      if (!Array.isArray(refs)) return null;
+      if (!refs.some((r) => r?.ref === `refs/heads/${epic}`)) return { state: "missing" };
+      if (!epicCommits || !mine) return null;
+      return { state: "read", contains: [...epicCommits].some((s) => mine.has(s)) };
+    } catch {
+      return null;
+    }
+  };
+  return Object.fromEntries(await Promise.all(epics.map(async (epic) => [epic, await one(epic)])));
+}
+
+// 에픽이 base 일 때만 읽는다. 실패하면 null 이고, 에픽 대상 병합은 다시 실행하도록 거부된다.
 export async function readEpicSync(gh, repo, detail) {
   if (!EPIC_NAME_RE.test(detail?.base?.ref ?? "")) return null;
   try {
     const head = detail.head.sha;
-    const status = async (from, to) => (from === to ? "identical" : (await gh(compareStatusArgs(repo, from, to))).trim());
+    const status = async (from, to) => (from === to ? "identical" : (await gh([`repos/${repo}/compare/${from}...${to}?per_page=1`, "--jq", ".status"])).trim());
     const [headInSource, parents] = await Promise.all([
-      status(EPIC_SYNC_SOURCE, head),
-      Promise.resolve(gh(commitParentsArgs(repo, head))).then((t) => JSON.parse(t)),
+      status(SOURCE_REF, head),
+      Promise.resolve(gh([`repos/${repo}/git/commits/${head}`, "--jq", "[.parents[].sha]"])).then((t) => JSON.parse(t)),
     ]);
-    if (!Array.isArray(parents) || parents.length !== 2) return { headInSource, parentCount: Array.isArray(parents) ? parents.length : null };
-    const [firstInEpic, secondInSource] = await Promise.all([status(detail.base.sha, parents[0]), status(EPIC_SYNC_SOURCE, parents[1])]);
+    if (!Array.isArray(parents)) return null;
+    if (parents.length !== 2) return { headInSource, parentCount: parents.length };
+    const [firstInEpic, secondInSource] = await Promise.all([status(detail.base.sha, parents[0]), status(SOURCE_REF, parents[1])]);
     return { headInSource, parentCount: 2, firstInEpic, secondInSource };
   } catch {
     return null;
   }
 }
 
-export async function readAll(repo, pr, sha, budgetMs) {
+// 남은 예산으로 시간을 자르는 비동기 gh api 읽기.
+function ghReader(budgetMs) {
   const deadline = Date.now() + budgetMs;
   const left = () => {
     const l = deadline - Date.now();
     if (l < 150) throw new Error("시간 예산 부족");
     return l;
   };
-  const gh = (args) => new Promise((resolve, reject) => {
+  return (args) => new Promise((resolve, reject) => {
     execFile("gh", ["api", ...args], {
       encoding: "utf8", timeout: left(), killSignal: "SIGKILL", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 16 * 1024 * 1024,
     }, (err, out) => (err ? reject(err) : resolve(out)));
   });
+}
+
+// pr-finish 의 순차 읽기가 쓰는 에픽 사실 묶음. 훅의 readAll 과 같은 함수로 읽는다.
+export async function readEpicFacts(repo, detail, epics, budgetMs) {
+  const gh = ghReader(budgetMs);
+  const [epicSync, epicHistory] = await Promise.all([readEpicSync(gh, repo, detail), readEpicHistory(gh, repo, detail.head.sha, epics)]);
+  return { epicSync, epicHistory };
+}
+
+export async function readAll(repo, pr, sha, budgetMs, epics = []) {
+  const gh = ghReader(budgetMs);
   const listPaged = async (endpoint) => {
     const rows = [];
     for (let page = 1; page <= PAGE_LIMIT; page++) {
@@ -79,11 +129,13 @@ export async function readAll(repo, pr, sha, budgetMs) {
   const base = `repos/${repo}`;
   const detailUrl = `${base}/pulls/${pr}`;
   // 1차(동시): PR 상세, main 끝, 코멘트, 체크 런. 파일 목록은 아직 읽지 않는다(R3-2: 첫 PR 상세가 확정된 뒤에 읽는다).
-  const [before, mainTip, comments, checks] = await Promise.allSettled([
+  // 에픽 이력은 저장소와 HEAD 만 알면 되므로 여기서 함께 읽는다. 읽기 실패는 값(null)으로 돌아온다.
+  const [before, mainTip, comments, checks, epicHistory] = await Promise.allSettled([
     gh([detailUrl]).then((t) => JSON.parse(t)),
     gh([mainRefEndpoint(repo)]).then(parseMainTip),
     listPaged(`${base}/issues/${pr}/comments`),
     gh([`${base}/commits/${sha}/check-runs?per_page=100`]).then((t) => JSON.parse(t)),
+    readEpicHistory(gh, repo, sha, epics),
   ]);
   if (before.status !== "fulfilled" || mainTip.status !== "fulfilled") {
     const failed = [before, mainTip].filter((r) => r.status !== "fulfilled").map((r) => String(r.reason?.message ?? r.reason));
@@ -112,6 +164,7 @@ export async function readAll(repo, pr, sha, budgetMs) {
     compareStatus: compare.value,
     filesText: files.value,
     epicSync: epicSync.status === "fulfilled" ? epicSync.value : null,
+    epicHistory: epicHistory.status === "fulfilled" ? epicHistory.value : null,
     comments: comments.status === "fulfilled" && Array.isArray(comments.value) ? comments.value : null,
     checks: checks.status === "fulfilled" && checks.value && typeof checks.value === "object" ? checks.value : null,
   };
@@ -119,12 +172,19 @@ export async function readAll(repo, pr, sha, budgetMs) {
 
 // 직접 실행된 경우에만 동작한다(부모가 execFileSync 로 부른다).
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
-  const [repo, pr, sha, budget] = process.argv.slice(2);
-  if (!REPO_RE.test(repo ?? "") || !/^\d+$/.test(pr ?? "") || !SHA_RE.test(sha ?? "") || !/^\d+$/.test(budget ?? "")) {
+  // --epic-facts <repo> <HEAD> <base 이름> <base SHA> <예산 ms> <에픽 목록>, 그 밖은 위 인자 + 선택 인자 <에픽 목록(쉼표)>.
+  const epicMode = process.argv[2] === "--epic-facts";
+  const args = process.argv.slice(epicMode ? 3 : 2);
+  const [repo, pr, sha, budget] = epicMode ? [args[0], "0", args[1], args[4]] : args;
+  const epics = (args[epicMode ? 5 : 4] ?? "").split(",").filter(Boolean);
+  if (!epics.every((e) => EPIC_NAME_RE.test(e)) || (epicMode && !SHA_RE.test(args[3] ?? "")) || !REPO_RE.test(repo ?? "") || !/^\d+$/.test(pr ?? "") || !SHA_RE.test(sha ?? "") || !/^\d+$/.test(budget ?? "")) {
     process.stdout.write(JSON.stringify({ ok: false, error: "인자 형식 오류" }));
     process.exit(0);
   }
-  readAll(repo, pr, sha, Number(budget))
+  const read = epicMode
+    ? readEpicFacts(repo, { head: { sha }, base: { ref: args[2], sha: args[3] } }, epics, Number(budget))
+    : readAll(repo, pr, sha, Number(budget), epics);
+  read
     .then((r) => process.stdout.write(JSON.stringify(r)))
     .catch((e) => process.stdout.write(JSON.stringify({ ok: false, error: String(e?.message ?? e) })));
 }

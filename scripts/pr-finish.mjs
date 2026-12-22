@@ -4,7 +4,7 @@
 // 병합 직전에 병합 경계(통합 브랜치·Owner 확인 경로·검수 모드 required 의 같은 HEAD 결과)만 판정한다(RPL-401). 검수 등급은 판단하지 않는다.
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { BOUNDARY_REASON, DEFAULT_POLICY_PATH, harnessSnapshot, loadActiveBranchPolicy, loadBranchPolicy, loadDeltaPolicy, prMergeFacts, verifyMergeBoundary } from "./lib/merge-boundary.mjs";
+import { BOUNDARY_REASON, DEFAULT_POLICY_PATH, harnessSnapshot, loadActiveBranchPolicy, loadBranchPolicy, loadDeltaPolicy, ownerConfirmEpics, prMergeFacts, verifyMergeBoundary } from "./lib/merge-boundary.mjs";
 
 export const EXIT = {
   merged: 0,
@@ -111,7 +111,7 @@ function boundaryFor({ repo, pr, sha, p, env }) {
   } catch (e) {
     return { ok: false, stopped_reason: e.reason ?? BOUNDARY_REASON.policy, message: e.message };
   }
-  const facts = prMergeFacts(repo, pr, process.cwd(), env);
+  const facts = prMergeFacts(repo, pr, process.cwd(), env, { epics: ownerConfirmEpics(repo, branchPolicy) });
   // checksByCaller: 체크는 finishPr 이 끝날 때까지 기다려 직접 확인한다(체크 0개·실패·미완료는 병합하지 않음).
   const v = verifyMergeBoundary({ repo, pr, sha, base: p.base?.ref, baseSha: p.base?.sha, branchPolicy, facts, policy, cwd: process.cwd(), env, checksByCaller: true });
   return v.ok ? { ...v, branchPolicy } : v;
