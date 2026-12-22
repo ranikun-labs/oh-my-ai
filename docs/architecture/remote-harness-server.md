@@ -827,15 +827,17 @@ UNKNOWN 합계: 15개.
 
 #### 12.5.1 기본 브랜치 전환일 체크리스트 (RPL-499)
 
-RPL-499 호환 PR은 dev·main을 CI·보호·자율 병합 경로에 미리 추가했다. 아래 항목은 **전환일(기본 브랜치를 master에서 dev로 바꾸는 날)** 에 함께 처리한다. 이 PR은 아래 항목을 바꾸지 않는다.
+확정 방향(2026-12-22 Owner 결정 기준): 개인 Cloud 하네스는 dev를 추적하고, 외부 안정 릴리스는 main을 기준으로 한다. master는 전환 완료 후 2주 관찰 뒤 삭제하며 삭제는 별도 Owner 승인이다. 외부 사용자 업데이트 기준은 main 승격 뒤에만 바꾼다.
+
+현재 확인된 상태: `config/review-policy.json`에 dev가 이미 있고, GitHub 기본 브랜치는 dev다(2026-12-22 API 확인). 호환 PR #459는 열려 있다. 아래 항목은 **전환일(코드 기본 ref를 master에서 dev·main 기준으로 바꾸는 날)** 에 함께 처리한다. 이 PR은 아래 항목을 바꾸지 않는다. 항목 옆 표기는 확인한 결과이며, 확인하지 않은 항목은 NOT_RUN이다.
 
 - 기본 브랜치 변경(GitHub 설정)과 ruleset 조정은 Owner가 한다. AI는 저장소 설정을 바꾸지 않는다.
-- 열린 PR의 base를 `master`에서 `dev`로 옮긴 뒤 병합 순서를 확인한다.
-- 설치·업데이트 기준을 `main`으로 바꾼다: `scripts/lib/oh-my-ai-facade.mjs`의 `DEFAULT_BRANCH`와 `update` 기본 ref(`origin/master`), `scripts/lib/session-start-auto-update.mjs`의 fast-forward 기준(`origin/master`).
+- 열린 PR의 base를 `master`에서 `dev`로 옮긴 뒤 병합 순서를 확인한다. (NOT_RUN: 이 PR에서 열린 PR base는 확인하지 않았다)
+- 설치·업데이트 기준을 바꾼다. 외부 사용자 기준은 main 승격 뒤에만 `main`으로 바꾼다: `scripts/lib/oh-my-ai-facade.mjs`의 `DEFAULT_BRANCH`(확인: 현재 값 `"master"`, 미완료)와 `update` 기본 ref(`origin/master`), `scripts/lib/session-start-auto-update.mjs`의 fast-forward 기준(`origin/master`, 미완료).
 - 설치 안내 URL을 `main`으로 바꾼다: `skills/dev-main-flow/SKILL.md`의 `blob/master` 링크와 README 설치 가이드의 raw 링크.
-- 검수 신뢰 기준을 바꾼다: `scripts/lib/merge-boundary.mjs`의 `BASE_REF`(현재 값 `origin/dev`)는 병합 판정이 정책 파일을 읽는 신뢰 출처다(RPL-401로 영수증 체계는 제거됨). 값을 바꾸는 것은 보호 파일 변경이므로 Owner 확인 후 바꾼다.
+- 검수 신뢰 기준: `scripts/lib/merge-boundary.mjs`의 `BASE_REF`는 현재 `origin/dev`다(확인 완료, 전환 완료 표시 불필요). 값을 바꾸는 것은 보호 파일 변경이므로 Owner 확인 후 바꾼다.
 - `baseline-all-tests.yml`의 `git branch --force master origin/master`는 fixture가 master를 찾는 동안 그대로 둔다. 전환 후 기본 ref 기반으로 바꾸되 master fallback을 남긴다.
-- `remote-harness-lambda-deploy.yml`의 `refs/heads/master` 조건과 `server/deploy/*`, lambda-pilot 환경은 배포 게이트다. Owner 결정 전까지 바꾸지 않는다.
+- `remote-harness-lambda-deploy.yml`의 `refs/heads/master` 조건(확인: 41행, 현재 master)과 `server/deploy/*`, lambda-pilot 환경은 배포 게이트다. Owner 결정 전까지 바꾸지 않는다.
 - CI 필수 check 이름(`All scripts/test-* on Node 22`, `validate-source`)은 바꾸지 않는다. 이름이 바뀌면 필수 check가 끊긴다.
 - master는 전환 후 legacy 읽기 전용으로 둔다. push 가드와 deny 패턴의 master 항목은 제거하지 않는다.
 - main은 승격 전용이다. rebase 자동 병합 대상에 넣지 않는다(merge commit + Owner 확인).

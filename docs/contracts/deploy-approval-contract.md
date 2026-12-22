@@ -9,7 +9,7 @@
 이 계약은 각 단계가 무엇을 주고받는지, 어떤 기록을 남기는지, 실패하면 어디서 멈추는지를 정한다.
 목표는 "승인 뒤에 파일이 바뀌어 배포되는 일"을 막는 것이다.
 
-> **현재와 목표의 차이:** 현재 운영 방식은 master 병합이 곧 자동 배포다(`remote-harness-lambda-deploy.yml`의 push 트리거, 승인 버튼 없음). 이 계약은 build·승인·배포를 분리하는 Draft 목표 상태다.
+> **현재와 목표의 차이:** 현재 운영 방식은 병합이 배포를 실행하지 않는다. `remote-harness-lambda-deploy.yml`에는 push 트리거가 없고(RPL-459 제거), Owner가 `workflow_dispatch`로 직접 실행한다. 승인 버튼은 없으며, job 조건은 아직 `refs/heads/master`다. 이 계약은 build·승인·배포를 분리하는 Draft 목표 상태다.
 
 ## 책임 경계
 
