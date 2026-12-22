@@ -8,7 +8,7 @@
 //   INV-06 허용 목록에 없는 레포는 GitHub를 한 번도 부르지 않는다.
 //   INV-09 토큰 값은 응답 전체(JSON)에 나오지 않는다.
 //   INV-13 계약에 맞지 않는 출력은 outputErrors 가 걸러낸다(양성 대조 포함).
-// KNOWN_GAP: coverage.state 값 범위가 출력 계약에 없다(contracts/knowledge-resolve.schema.json output.coverage = {type: object}).
+// coverage.state 5종 범위와 coverage 6개 필드는 v2 계약(contracts/knowledge-resolve.schema.json output.coverage)이 강제한다. 추가 속성은 거부한다(INV-13).
 // NOT_RUN: app.mjs 의 validateOutput 차단 분기(createMcpServer 경로)는 MCP SDK 설치가 필요해 여기서 띄우지 않는다.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";

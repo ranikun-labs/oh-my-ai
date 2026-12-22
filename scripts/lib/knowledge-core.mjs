@@ -675,11 +675,6 @@ export function judgeRepo(repoId, docs, opts, keys) {
   return { results, excluded };
 }
 
-// 레포 한 개의 커밋 스냅샷을 판정한다. 목록 존재·구조·drift 확인 뒤 문서를 읽어 판정까지 한다.
-// ref 는 메시지에 쓰는 이름(예: origin/main). 반환: { state, warnings: [{code, message}], judged }
-//  - state: ok | manifest_missing | structure_error | drift
-//  - warnings: 목록 경고(manifest_warning), 문서 누락(doc_missing), 그리고 state 가 ok 가 아니면 그 사유 1건. 순서 고정.
-//  - judged: ok 일 때만 { results, excluded }, 아니면 null
 // effective_from(발효일, frontmatter 키 하나만 읽는다. RPL-573 §12.3).
 // 반환: { value: "YYYY-MM-DD" | null, invalid: boolean }. 키 없음·null·~·빈 값은 invalid가 아니다.
 const EFFECTIVE_FROM_RE = /^\d{4}-\d{2}-\d{2}$/;
