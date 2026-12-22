@@ -25,28 +25,20 @@ export const DECISION_CODES = Object.freeze([
   "EFFORT_DISABLED", "MODE_DISABLED", "ROLE_NOT_ALLOWED", "RUNTIME_UNSUPPORTED",
   "SUBSTITUTION_NOT_APPROVED", "NO_DEFAULT", "DEFAULT_SELECTED", "APPLIED", "ROLLED_BACK",
   "APPLY_REQUIRES_TTY", "APPLY_NOT_CONFIRMED", "ROLLBACK_REQUIRES_TTY", "ROLLBACK_NOT_CONFIRMED",
-  "INSTALLED", "ALREADY_INSTALLED", "INSTALL_SOURCE_INVALID", "INSTALL_NOT_COMMITTED", "INSTALL_WORKTREE_MISMATCH",
-  "INSTALL_SHA_MISSING", "INSTALL_SHA_MISMATCH", "SHA_APPROVED",
+  "INSTALLED", "ALREADY_INSTALLED", "INSTALL_SOURCE_INVALID", "INSTALL_NOT_COMMITTED", "INSTALL_WORKTREE_MISMATCH", "INSTALL_SHA_MISSING", "INSTALL_SHA_MISMATCH", "SHA_APPROVED",
   "SOURCE_NOT_REGISTERED", "SOURCE_CONFLICT", "SOURCE_INVALID", "SOURCE_OK", "TRUSTED", "TRUST_REQUIRES_TTY", "TRUST_NOT_CONFIRMED",
   "RUNTIME_CAPABILITIES_INVALID",
 ]);
 
 const TOP_KEYS = [
   "schema_version", "policy_version", "previous_version", "status", "approved_by", "approved_at",
-  "allow_path_override", "models", "roles", "cost_limits", "substitutions", "evaluation_ref", "review_grades",
-  "temporary_overrides",
+  "allow_path_override", "models", "roles", "cost_limits", "substitutions", "evaluation_ref", "review_grades", "temporary_overrides",
 ];
 const REQUIRED_TOP_KEYS = ["schema_version", "policy_version", "previous_version", "status", "models", "roles"];
 const MODEL_KEYS = ["provider", "family", "version", "id", "enabled", "efforts", "modes"];
 const ROLE_KEYS = ["allowed", "default"];
 const DEFAULT_KEYS = ["runtime", "risk", "provider", "model", "effort", "mode"];
 const TUPLE_KEYS = ["provider", "model", "effort", "mode"];
-// RPL-142: time-boxed role defaults. Every key is required.
-const OVERRIDE_KEYS = ["id", "role", "runtime", "risk", ...TUPLE_KEYS, "starts_at", "ends_at", "reason", "approval_ref"];
-export const REVIEWER_ROLE = "reviewer";
-// Reviewer provider per runtime, used only to pick a review_grades tuple (selectReviewer).
-const REVIEW_PROVIDER_BY_RUNTIME = Object.freeze({ claude: "anthropic", codex: "openai" });
-const ISO_INSTANT = /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/;
 // RPL-395: 검수 등급별 허용 검수자(review_grades). 높은 등급부터 확인해야 가장 높은 등급을 찾는다.
 export const REVIEW_GRADES = Object.freeze(["low", "standard", "high", "gate", "expert"]);
 const REVIEW_GRADES_DESC = Object.freeze([...REVIEW_GRADES].reverse());
@@ -123,81 +115,6 @@ function reviewGradeErrors(grades, policy) {
   }
   return errors;
 }
-
-/** Epoch ms of an ISO-8601 instant that names its offset (Z or +hh:mm). NaN for anything else, including 02-30. */
-export function parseInstant(value) {
-  const m = typeof value === "string" ? ISO_INSTANT.exec(value) : null;
-  if (!m) return NaN;
-  const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
-  const calendar = new Date(Date.UTC(year, month - 1, day));
-  if (calendar.getUTCMonth() !== month - 1 || calendar.getUTCDate() !== day) return NaN;
-  return Date.parse(value);
-}
-
-const risksOf = risk => (risk === WILDCARD ? RISK_LEVELS : [risk]);
-const ruleCovers = (rule, runtime, risk) => isRecord(rule) && (rule.runtime === WILDCARD || rule.runtime === runtime)
-  && (rule.risk === WILDCARD || rule.risk === risk);
-
-// RPL-142 temporary_overrides. An override may only pick among tuples the role already allows, never for the reviewer
-// role, and only where a permanent default exists to return to at expiry.
-function temporaryOverrideErrors(overrides, policy, modelKeys) {
-  if (!Array.isArray(overrides)) return ["temporary_overrides must be an array"];
-  const errors = [];
-  const ids = new Set();
-  const placed = [];
-  overrides.forEach((o, i) => {
-    const where = `temporary_overrides[${i}]`;
-    if (!isRecord(o)) { errors.push(where + " must be an object"); return; }
-    for (const key of Object.keys(o)) if (!OVERRIDE_KEYS.includes(key)) errors.push(`${where}.${key} is not allowed`);
-    for (const key of ["role", "reason", "approval_ref"]) if (!present(o[key])) errors.push(`${where}.${key} missing`);
-    if (!present(o.id) || !VERSION.test(o.id)) errors.push(where + ".id missing or not [A-Za-z0-9._-]+");
-    else if (ids.has(o.id)) errors.push(`${where} duplicates id ${o.id}`);
-    else ids.add(o.id);
-
-    const runtimeOk = present(o.runtime) && o.runtime !== WILDCARD;
-    if (!runtimeOk) errors.push(where + ".runtime must be a concrete runtime");
-    const riskOk = [...RISK_LEVELS, WILDCARD].includes(o.risk);
-    if (!riskOk) errors.push(where + ".risk must be low/medium/high/*");
-    const start = parseInstant(o.starts_at);
-    const end = parseInstant(o.ends_at);
-    if (Number.isNaN(start)) errors.push(where + ".starts_at must be ISO-8601 with Z or an explicit offset");
-    if (Number.isNaN(end)) errors.push(where + ".ends_at must be ISO-8601 with Z or an explicit offset");
-    if (start >= end) errors.push(where + ".starts_at must be before ends_at");
-
-    const tuple = { provider: o.provider, model: o.model, effort: o.effort, mode: o.mode };
-    const tErrors = tupleErrors(tuple, where, modelKeys);
-    errors.push(...tErrors);
-    const entry = isRecord(policy.roles) && hasOwn(policy.roles, o.role) && isRecord(policy.roles[o.role]) ? policy.roles[o.role] : null;
-    if (o.role === REVIEWER_ROLE) errors.push(`${where}.role reviewer cannot be overridden (review strength is never time-boxed)`);
-    else if (present(o.role) && entry === null) errors.push(`${where}.role ${o.role} is not defined in roles`);
-    if (entry !== null && tErrors.length === 0) {
-      if (!list(entry.allowed).some(item => sameTuple(item, tuple))) errors.push(`${where} is not listed in roles.${o.role}.allowed`);
-      const model = list(policy.models).find(m => isRecord(m) && m.provider === tuple.provider && m.id === tuple.model);
-      if (model && !selectionOn(model, tuple)) errors.push(where + " selects an option that is OFF");
-    }
-    if (entry !== null && runtimeOk && riskOk) {
-      const bare = risksOf(o.risk).filter(risk => !list(entry.default).some(rule => ruleCovers(rule, o.runtime, risk)));
-      if (bare.length > 0) errors.push(`${where} has no permanent default to return to for risk ${bare.join("/")}`);
-    }
-    if (!present(o.role) || !runtimeOk || !riskOk || !(start < end)) return;
-    for (const p of placed) {
-      const sameSlot = p.role === o.role && p.runtime === o.runtime && risksOf(p.risk).some(risk => risksOf(o.risk).includes(risk));
-      if (sameSlot && start < p.end && p.start < end) errors.push(`${where} overlaps ${p.where} (same role, runtime, risk and time)`);
-    }
-    placed.push({ where, role: o.role, runtime: o.runtime, risk: o.risk, start, end });
-  });
-  return errors;
-}
-
-/** scheduled / active / expired at `now` (ms). The window is [starts_at, ends_at): the end instant is expired. */
-function overrideState(override, now) {
-  if (Number.isNaN(now)) return "unknown";
-  if (now < parseInstant(override.starts_at)) return "scheduled";
-  return now < parseInstant(override.ends_at) ? "active" : "expired";
-}
-
-// ms or Date -> ms. Anything else is NaN, which never activates an override.
-const toMs = now => (now instanceof Date ? now.getTime() : (typeof now === "number" ? now : NaN));
 
 /**
  * Structural validation of a parsed policy object. Returns { valid, errors }.
@@ -429,6 +346,90 @@ export function resolveModelSelection({ policy, role, requested, runtimeCapabili
   const alt = evaluate(policy, role, substitute, runtimeCapabilities, requireModelEvidence);
   return { ...alt, substituted_for: requested };
 }
+
+// ---------- temporary overrides (RPL-142) ----------
+
+// RPL-142: time-boxed role defaults. Every key is required.
+const OVERRIDE_KEYS = ["id", "role", "runtime", "risk", ...TUPLE_KEYS, "starts_at", "ends_at", "reason", "approval_ref"];
+export const REVIEWER_ROLE = "reviewer";
+// Reviewer provider per runtime, used only to pick a review_grades tuple (selectReviewer).
+const REVIEW_PROVIDER_BY_RUNTIME = Object.freeze({ claude: "anthropic", codex: "openai" });
+const ISO_INSTANT = /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+/** Epoch ms of an ISO-8601 instant that names its offset (Z or +hh:mm). NaN for anything else, including 02-30. */
+export function parseInstant(value) {
+  const m = typeof value === "string" ? ISO_INSTANT.exec(value) : null;
+  if (!m) return NaN;
+  const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const calendar = new Date(Date.UTC(year, month - 1, day));
+  if (calendar.getUTCMonth() !== month - 1 || calendar.getUTCDate() !== day) return NaN;
+  return Date.parse(value);
+}
+
+const risksOf = risk => (risk === WILDCARD ? RISK_LEVELS : [risk]);
+const ruleCovers = (rule, runtime, risk) => isRecord(rule) && (rule.runtime === WILDCARD || rule.runtime === runtime)
+  && (rule.risk === WILDCARD || rule.risk === risk);
+
+// RPL-142 temporary_overrides. An override may only pick among tuples the role already allows, never for the reviewer
+// role, and only where a permanent default exists to return to at expiry.
+function temporaryOverrideErrors(overrides, policy, modelKeys) {
+  if (!Array.isArray(overrides)) return ["temporary_overrides must be an array"];
+  const errors = [];
+  const ids = new Set();
+  const placed = [];
+  overrides.forEach((o, i) => {
+    const where = `temporary_overrides[${i}]`;
+    if (!isRecord(o)) { errors.push(where + " must be an object"); return; }
+    for (const key of Object.keys(o)) if (!OVERRIDE_KEYS.includes(key)) errors.push(`${where}.${key} is not allowed`);
+    for (const key of ["role", "reason", "approval_ref"]) if (!present(o[key])) errors.push(`${where}.${key} missing`);
+    if (!present(o.id) || !VERSION.test(o.id)) errors.push(where + ".id missing or not [A-Za-z0-9._-]+");
+    else if (ids.has(o.id)) errors.push(`${where} duplicates id ${o.id}`);
+    else ids.add(o.id);
+
+    const runtimeOk = present(o.runtime) && o.runtime !== WILDCARD;
+    if (!runtimeOk) errors.push(where + ".runtime must be a concrete runtime");
+    const riskOk = [...RISK_LEVELS, WILDCARD].includes(o.risk);
+    if (!riskOk) errors.push(where + ".risk must be low/medium/high/*");
+    const start = parseInstant(o.starts_at);
+    const end = parseInstant(o.ends_at);
+    if (Number.isNaN(start)) errors.push(where + ".starts_at must be ISO-8601 with Z or an explicit offset");
+    if (Number.isNaN(end)) errors.push(where + ".ends_at must be ISO-8601 with Z or an explicit offset");
+    if (start >= end) errors.push(where + ".starts_at must be before ends_at");
+
+    const tuple = { provider: o.provider, model: o.model, effort: o.effort, mode: o.mode };
+    const tErrors = tupleErrors(tuple, where, modelKeys);
+    errors.push(...tErrors);
+    const entry = isRecord(policy.roles) && hasOwn(policy.roles, o.role) && isRecord(policy.roles[o.role]) ? policy.roles[o.role] : null;
+    if (o.role === REVIEWER_ROLE) errors.push(`${where}.role reviewer cannot be overridden (review strength is never time-boxed)`);
+    else if (present(o.role) && entry === null) errors.push(`${where}.role ${o.role} is not defined in roles`);
+    if (entry !== null && tErrors.length === 0) {
+      if (!list(entry.allowed).some(item => sameTuple(item, tuple))) errors.push(`${where} is not listed in roles.${o.role}.allowed`);
+      const model = list(policy.models).find(m => isRecord(m) && m.provider === tuple.provider && m.id === tuple.model);
+      if (model && !selectionOn(model, tuple)) errors.push(where + " selects an option that is OFF");
+    }
+    if (entry !== null && runtimeOk && riskOk) {
+      const bare = risksOf(o.risk).filter(risk => !list(entry.default).some(rule => ruleCovers(rule, o.runtime, risk)));
+      if (bare.length > 0) errors.push(`${where} has no permanent default to return to for risk ${bare.join("/")}`);
+    }
+    if (!present(o.role) || !runtimeOk || !riskOk || !(start < end)) return;
+    for (const p of placed) {
+      const sameSlot = p.role === o.role && p.runtime === o.runtime && risksOf(p.risk).some(risk => risksOf(o.risk).includes(risk));
+      if (sameSlot && start < p.end && p.start < end) errors.push(`${where} overlaps ${p.where} (same role, runtime, risk and time)`);
+    }
+    placed.push({ where, role: o.role, runtime: o.runtime, risk: o.risk, start, end });
+  });
+  return errors;
+}
+
+/** scheduled / active / expired at `now` (ms). The window is [starts_at, ends_at): the end instant is expired. */
+function overrideState(override, now) {
+  if (Number.isNaN(now)) return "unknown";
+  if (now < parseInstant(override.starts_at)) return "scheduled";
+  return now < parseInstant(override.ends_at) ? "active" : "expired";
+}
+
+// ms or Date -> ms. Anything else is NaN, which never activates an override.
+const toMs = now => (now instanceof Date ? now.getTime() : (typeof now === "number" ? now : NaN));
 
 // Missing, invalid or non-ACTIVE policy -> DENY decision, else null.
 function executablePolicyError(policy) {
