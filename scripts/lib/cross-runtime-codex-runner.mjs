@@ -352,10 +352,8 @@ function remoteState(git, cwd) {
 
 // The only settings accepted from a file that a Writer can edit. None of them changes what the calls here list, commit
 // or read from a remote. Everything else is refused, so a setting this list does not know cannot slip through.
-// Filters: every driver is switched off by name and a filtered file is never committed (see filterDrivers).
-// Aliases: git also looks one up for a credential or remote helper that is not installed, so those names are left out.
-const harmlessSettings = [/^alias\.(?!credential-|remote-)[^.]+$/, /^color\./, /^core\.quotepath$/,
-  /^filter\.[^]*\.(clean|smudge|process|required)$/];
+// Aliases and filters are not harmless: the user's own commands and the refusal to commit a filtered file rely on them.
+const harmlessSettings = [/^color\./, /^core\.quotepath$/];
 
 // The root directory below which `file` can be changed, or undefined. The path is followed one step at a time, as the
 // system does, because a link anywhere on the way can sit inside a root while both ends are outside.
@@ -381,8 +379,8 @@ function rootOnTheWay(fs, roots, file) {
 
 // Settings that are not on the list above and come from a file inside a linked worktree of this repository, where a
 // Writer can edit: git config can include a file from there. Settings from anywhere else (.git/config, user, system)
-// are the user's own. A file in a worktree may include another one only inside the same worktree, because only that
-// one is judged too. Returns names with the middle part masked: it can hold an address with a token, or a path.
+// are the user's own. A file in a worktree may include another one only without a condition and only inside the same
+// worktree, because only that one is judged too. Returns names with the middle part masked: it can hold an address with a token, or a path.
 function untrustedSettings(git, fs, cwd) {
   const linked = git(cwd, ["worktree", "list", "--porcelain"]).split("\n").filter(line => line.startsWith("worktree "))
     .slice(1).map(line => line.slice("worktree ".length));
@@ -407,7 +405,7 @@ function untrustedSettings(git, fs, cwd) {
     if (file !== null && !origins.has(file)) origins.set(file, rootOnTheWay(fs, roots, file));
     const root = file === null ? null : origins.get(file);
     if (root === undefined) continue;
-    if (/^(?:include|includeif\.[^]*)\.path$/.test(key) && root !== null && !value.startsWith("~") &&
+    if (key === "include.path" && root !== null && !value.startsWith("~") &&
         !value.startsWith("%(") && inside(root, path.resolve(fs.realpathSync.native(path.dirname(file)), value))) continue;
     found.push(key.replace(/\.[^]*\./, ".*."));
   }
