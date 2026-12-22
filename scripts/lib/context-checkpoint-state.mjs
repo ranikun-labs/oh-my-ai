@@ -10,8 +10,13 @@ const SUPPORTED_RUNTIMES = new Set(["claude", "codex"]);
 const SUPPORTED_SIGNALS = new Set(["file_mutation", "validation_run", "explicit_handoff_boundary"]);
 const SUPPORTED_RESOLUTIONS = new Set(["checkpointed", "no_update"]);
 const MAX_EVENT_HASHES = 64;
-const LOCK_ATTEMPTS = 20;
 const LOCK_WAIT_MS = 5;
+// A holder fsyncs while it owns the lock, so a slow disk can hold it for hundreds of ms.
+// Waiters use the remaining operation budget, capped at 1 s: nothing reclaims an orphaned
+// lock, so every later hook pays this wait in full. The floor keeps the original 100 ms
+// wait when git already used up the budget.
+const LOCK_WAIT_MIN_MS = 100;
+const LOCK_WAIT_MAX_MS = 1000;
 
 // Every git-touching entry point runs under one total deadline. Git calls inside
 // it share the remaining budget, so a hook's time limit bounds the whole run,
@@ -862,7 +867,13 @@ function withStateLock(location, options, callback) {
   ensureSafeLocation(location);
   const lockPath = `${location}.lock`;
   let locked = false;
-  for (let attempt = 0; attempt < LOCK_ATTEMPTS; attempt += 1) {
+  const startedAt = Date.now();
+  const remaining = gitDeadlineAt === null ? 0 : gitDeadlineAt - startedAt;
+  const waitMs = Math.max(LOCK_WAIT_MIN_MS, Math.min(LOCK_WAIT_MAX_MS, remaining));
+  // The attempt limit also bounds the wait if the system clock moves backwards.
+  const attempts = Math.ceil(waitMs / LOCK_WAIT_MS);
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (attempt > 0 && Date.now() - startedAt >= waitMs) break;
     try {
       fs.mkdirSync(lockPath, { mode: 0o700 });
       locked = true;
