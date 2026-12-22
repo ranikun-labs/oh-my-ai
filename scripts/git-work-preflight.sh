@@ -87,9 +87,21 @@ safe_report_value() {
 
 sanitize_remote_url() {
   printf '%s' "$1" | sed -E \
-    -e 's#(https?://)[^/@]+:[^/@]+@#\1#' \
-    -e 's#(https?://)[^/@]+@#\1#' \
+    -e 's#([Hh][Tt][Tt][Pp][Ss]?://)[^/@]+:[^/@]+@#\1#' \
+    -e 's#([Hh][Tt][Tt][Pp][Ss]?://)[^/@]+@#\1#' \
+    -e 's#(://[^/@:]*):[^/@]*@#\1@#' \
     -e 's#[?#].*$##'
+}
+
+# RPL-608: a URL whose credentials end at an ambiguous point cannot be sanitized. Same rule as knowledge resolve.
+# The URL goes through stdin, not argv. If the check itself cannot run, the URL counts as ambiguous (fail-closed).
+remote_url_is_ambiguous() {
+  ! printf '%s' "$1" | node -e '
+const { pathToFileURL } = require("node:url");
+const url = require("node:fs").readFileSync(0, "utf8");
+import(pathToFileURL(require("node:path").resolve(process.argv[1])).href)
+  .then((m) => { process.exitCode = m.isAmbiguousRemote(url) ? 1 : 0; }, () => { process.exitCode = 1; });
+' "$(dirname -- "${BASH_SOURCE[0]}")/lib/remote-redaction.mjs" >/dev/null 2>&1
 }
 
 report_field() {
@@ -349,6 +361,7 @@ fetch_url_output="$(git -C "$repository" remote get-url --all "$push_remote" 2>/
 fetch_url_count="$(printf '%s\n' "$fetch_url_output" | sed '/^$/d' | wc -l | tr -d ' ')"
 [ "$fetch_url_count" -eq 1 ] || hard_stop NOT_VERIFIABLE 'Configured Fetch URL must resolve to exactly one destination'
 fetch_remote_url="$fetch_url_output"
+remote_url_is_ambiguous "$fetch_remote_url" && hard_stop NOT_VERIFIABLE 'Configured Fetch URL has ambiguous credentials (value not shown)'
 configured_fetch_url="$(sanitize_remote_url "$fetch_remote_url")"
 
 push_url_output="$(git -C "$repository" remote get-url --push --all "$push_remote" 2>/dev/null)" || hard_stop NOT_VERIFIABLE 'Configured Push URL cannot be resolved'
@@ -358,6 +371,7 @@ if [ "$push_url_count" -ne 1 ]; then
   hard_stop NOT_VERIFIABLE 'Configured Push URL must resolve to exactly one destination'
 fi
 push_remote_url="$push_url_output"
+remote_url_is_ambiguous "$push_remote_url" && hard_stop NOT_VERIFIABLE 'Configured Push URL has ambiguous credentials (value not shown)'
 configured_push_url="$(sanitize_remote_url "$push_remote_url")"
 
 repository_relation() {
