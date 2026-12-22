@@ -7,9 +7,22 @@
 - 현재 상태: **Advisory PoC**. 결과는 독립 검수 증거로 기록하지 않는다. 결과 필드는 항상 `advisory: true`다.
 - 기본 경로는 MANUAL(기존 외부 독립 검수)이다. AUTO는 명시 위임이 있을 때만 열린다.
 - 이번 단계에서 하지 않는 것: API Key 등록, 실제 유료 API 호출, GitHub 설정 변경, Required Check 지정, 검수 적격성 정책(`config/review-policy.json`) 변경.
-- 선택형 CI 실증(Owner 2026-12-21, RPL-541 HOLD 해제 범위): `.github/workflows/auto-review-advisory.yml`(PR에 `ai-review` 라벨을 달 때만, 포크 제외)과 `scripts/auto-review-ci.mjs`(Messages API 1회, 재시도 0회)가 추가됐다. 결과는 PR 코멘트 advisory뿐이며 영수증을 쓰지 않고 required check가 아니다. 키 등록과 유료 호출은 Owner 승인 대기이고, 실제 호출은 아직 NOT_RUN이다. 키가 없으면 job은 성공으로 끝나고 NOT_RUN 사유만 남긴다.
-- 보안(실제 보장 범위): 트리거는 `pull_request_target`이라 워크플로 정의(YAML)는 PR이 아니라 base 브랜치 것이 실행된다. 키를 쓰는 스크립트도 base 커밋에서 가져오고, PR head는 git 객체로만 fetch해 diff 계산에만 쓴다(head 코드 실행 없음). 키는 Environment `ai-review`의 secret으로만 둔다. 저장소 secret에는 등록하지 않는다. job이 `environment: ai-review`를 지정하므로 Environment 보호 규칙이 키 접근을 막는다.
-- 운영 세션(RPL-400) 몫(이 PR은 GitHub 설정을 바꾸지 않는다): Environment `ai-review` 생성, secret 등록, 보호 브랜치 제한(배포 브랜치는 dev만), 필수 reviewer. 이 설정 전에는 키가 없어 NOT_RUN으로 끝난다. 이 설정이 없으면 위 보장은 성립하지 않는다.
+- 선택형 CI 실증(Owner 2026-12-21, RPL-541 HOLD 해제 범위): `.github/workflows/auto-review-advisory.yml`(PR에 `ai-review` 라벨을 달 때만, 포크 제외, 기본 브랜치 대상 PR만)과 `scripts/auto-review-ci.mjs`(Messages API 1회, 재시도 0회)가 있다. 결과는 PR 코멘트 advisory뿐이며 영수증을 쓰지 않고 required check가 아니다. 실제 교환·호출은 Owner 승인 후 NOT_RUN이다.
+- 인증 방식: **WIF(Workload Identity Federation)만 쓴다.** 장기 `ANTHROPIC_API_KEY`는 등록하지 않고 워크플로·스크립트 어디에서도 읽지 않는다. 순서는 (1) GitHub OIDC 요청 토큰을 `ACTIONS_ID_TOKEN_REQUEST_URL`에 `audience=https://api.anthropic.com`을 붙여 `Authorization: Bearer <요청 토큰>`으로 GET해 JWT를 받고, (2) `POST https://api.anthropic.com/v1/oauth/token`에 `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, `assertion`(JWT), `federation_rule_id`, `organization_id`(+ 설정된 경우 `service_account_id`, `workspace_id`)를 보내 단기 access token을 받고, (3) Messages 호출에 `authorization: Bearer <access token>`을 쓴다. 헤더 `anthropic-version`은 `2026-10-21`이다.
+- 실행 기준: 검수 스크립트와 워크플로 정의는 **신뢰된 기본 브랜치의 고정 SHA**(`github.sha`, `pull_request_target`에서 기본 브랜치 최신 커밋)에서만 실행한다. PR head는 git 객체로만 fetch해 diff 입력으로 쓰고 코드를 실행하지 않는다. diff는 `--no-ext-diff --no-textconv`로 계산한다. PR이 기본 브랜치가 아닌 브랜치를 향하면 job 조건에서 제외한다.
+- 필요한 변수(Environment `ai-review`의 variables, secret 아님): `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID`(선택, 설정 시 교환 본문에 포함), `ANTHROPIC_WORKSPACE_ID`(선택), `AI_REVIEW_MODEL`. 네 변수는 검수 step의 env에만 전달된다. 저장소 ID·Environment·Workflow·이벤트 제한은 federation rule 쪽에서도 제한한다(운영 세션 설정).
+- 실패 처리(유료 호출 0회 경로 포함):
+  - 보호 경로·모델·입력 가드 실패: 교환도 호출도 하지 않는다(BLOCKED 또는 NOT_RUN).
+  - WIF 변수 또는 OIDC 요청 환경 없음: NOT_RUN, 정상 종료(설정 전 기본 상태).
+  - OIDC 요청 실패·토큰 교환 거절(401 등)·네트워크 오류·응답 형식 오류: Messages 호출 0회, 상태 NOT_RUN(사유에 `WIF 인증 실패`), 프로세스는 실패 종료(초록으로 숨기지 않음). NOT_RUN이라 같은 HEAD 재실행은 막지 않는다.
+  - 교환 재시도는 0회다. 토큰 교환 응답·요청 토큰·JWT·access token은 디스크에 쓰지 않고 결과·코멘트·로그에 싣지 않는다(scrub).
+- 운영 세션(RPL-400) 몫(이 PR은 GitHub 설정·Console·Terraform을 바꾸지 않는다): Environment `ai-review` 변수 설정, federation rule 생성과 제한, 보호 브랜치 제한(배포 브랜치는 기본 브랜치만), 필수 reviewer. 이 설정 전에는 WIF 변수가 없어 NOT_RUN으로 끝난다.
+- 알려진 한계:
+  - `id-token: write`는 job 단위 권한이라 이 job의 모든 step(중복 확인·checkout·fetch 포함)이 OIDC 요청 환경 변수를 볼 수 있다. 실제 토큰 교환은 스크립트 한 곳(`scripts/auto-review-ci.mjs`)만 하며 다른 파일은 이 변수를 읽지 않는다(테스트가 단언). diff 준비를 id-token 없는 별도 job으로 나누는 안은 구조가 커져 이번 PR에서 구현하지 않았다.
+  - JWT 클레임 값(sub·ref·repository 등)과 실제 federation rule 매칭은 첫 교환에서 확인해야 한다. 이번 PR에서는 실제 교환을 하지 않았다(NOT_RUN).
+  - 서드파티 action(`actions/checkout@v4`, `actions/setup-node@v4`)은 태그 고정이며 커밋 SHA 고정은 아니다. 버전 변경은 하지 않았다(보고만).
+  - 토큰 수명과 job 실행 시간: 교환 1회로 호출 1회를 끝내므로 장시간 갱신 로직은 없다(timeout 10분).
+- 보안(실제 보장 범위): 트리거는 `pull_request_target`이라 워크플로 정의(YAML)는 PR이 아니라 base 브랜치 것이 실행된다. 검수 스크립트도 기본 브랜치 고정 SHA에서 실행된다. job이 `environment: ai-review`를 지정하므로 Environment 보호 규칙과 변수 접근 제한이 적용된다. 이 설정이 없으면 위 보장은 성립하지 않는다.
 - 자격 증명 비보존: checkout은 `persist-credentials: false`다. 이후 `git fetch`는 토큰 없이 한다(공개 저장소 전제).
 - 모델: 코드에 고정하지 않는다. Environment 변수 `AI_REVIEW_MODEL`(형식 `claude-…`)로만 받고, 미설정·형식 오류면 호출 없이 NOT_RUN(사유 "모델 미설정(AI_REVIEW_MODEL)")이다. 모델 선택은 비공개 정책 몫이다.
 - 같은 HEAD 재호출 방지: 코멘트 첫 줄에 숨은 마커 `<!-- auto-review-advisory head=<SHA> -->`를 넣고, 워크플로가 API 호출 전에 같은 HEAD 마커가 있는 `github-actions[bot]` 코멘트를 찾으면 건너뛴다(NOT_RUN 코멘트는 호출이 없었으므로 제외). 라벨을 다시 달아도 같은 HEAD는 재호출 0회다.
