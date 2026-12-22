@@ -745,6 +745,18 @@ fi
 - 훅 동작: 새 세션에서 Core Skill 하나를 명시 호출한 뒤 `harness-event report`(`~/.local/bin/harness-event`)에 해당 Skill 기록이 남는지 본다. 기록되면 PostToolUse 훅이 동작한 것이다. 기록이 없으면 훅 미연결로 보고한다.
 - 통과 기준: `make doctor-strict` 종료 코드 0, Skill 목록 확인, 훅 기록 확인. 세 가지 중 하나라도 확인하지 못하면 "미검증"으로 남긴다.
 
+**로컬 설치·업데이트·점검·되돌리기 (단계별)**
+
+- 설치: `./setup.sh --install-shared`와 `./setup.sh --install-core`가 둘 다 필요하다. `./install`은 두 단계를 함께 실행한다.
+  - `--install-shared`: CLI(`ohmyai`·`oh-my-ai`), 공용 지침, 훅, `work-start`를 연결한다.
+  - `--install-core`: Core Skill 링크만 만든다. 이것만 하면 Skill은 보이지만 `ohmyai` 명령이 없다.
+- 업데이트: `make update`는 브랜치를 체크아웃한 상태에서만 동작한다(Stable Tag·detached HEAD에서는 실패). `make update`는 `--install-shared`까지만 하므로 새 Core Skill은 `./setup.sh --install-core`로 연결한다.
+- 점검: `./setup.sh --doctor --strict`(= `make doctor-strict`)를 쓴다. `--strict` 없는 `--doctor`는 Skill 링크가 빠져도 exit 0이다. `ohmyai`만 없는 경우는 `--strict`도 exit 0이므로 `command -v ohmyai`를 따로 확인한다. Codex 쪽 링크 누락 검출은 시험하지 않았다.
+- 되돌리기: 업데이트 전에 `git rev-parse HEAD` 값을 적고 `~/.claude/settings.json`·`~/.codex/hooks.json`을 백업한다.
+  - 코드를 이전 커밋으로 돌려도 새 버전이 추가한 훅 등록과 새 링크는 남는다. 백업 복원과 새 링크 삭제를 직접 해야 한다. 제거(uninstall) 명령은 없다.
+  - 백업 파일 복원 절차는 시험하지 않았다. 복원하면 설치 뒤 직접 고친 설정은 사라진다.
+  - `git switch --detach`로 돌린 뒤에는 `make update`를 쓰려면 먼저 브랜치로 다시 전환한다.
+
 ### 실제 머신 (심링크 방식)
 
 Quick Start의 clone + `make install-shared`(`make install`은 동일 동작의 별칭)가 기본 흐름이다. `make doctor`는 읽기 전용이며 기존 스킬·설정·훅을 바꾸지 않는다.
