@@ -92,14 +92,14 @@ metadata:
 
 - 적용 조건: §0 결과가 `internal`이고 §0 최종 조건(고정 URL 인증 접근)을 통과한 경우에만 쓴다. external이면 이 절을 읽지 않는다.
 - 경로는 design-system 저장소 기준 상대 경로다. 제안 폴더와 초안 자산은 이 Skill에 경로를 쓰지 않는다. 그 자산은 "design-system 저장소가 관리하는 규칙→실행 위치 연결표를 따른다(internal 전용)"로만 가리킨다.
-- 연결표 찾기(결정적): design-system 원격 dev HEAD 전체 SHA를 먼저 기록한 뒤 `git -C <design-system 체크아웃> grep -lE '^# .*실행 위치 연결표' <dev HEAD SHA> -- '*.md'`를 실행한다. 결과가 정확히 1개면 그 파일을 읽는다. 0개·2개 이상·명령 실패면 `UNKNOWN`으로 적고 멈추지 말고 렌더 관찰로 계속한다.
+- 연결표 찾기(결정적): design-system 원격 dev HEAD 전체 SHA를 먼저 기록한다. 그 SHA가 로컬에 없으면 design-system 체크아웃에서 `git fetch origin dev`를 1회 실행하고 다시 찾는다. 찾는 명령은 `git -C <design-system 체크아웃> grep -lE '^# .*실행 위치 연결표' <dev HEAD SHA> -- '*.md'`다. 결과가 정확히 1개면 `git -C <design-system 체크아웃> show <dev HEAD SHA>:<경로>`로 읽는다(작업 트리 파일을 읽지 않는다). fetch 후에도 0개·2개 이상·명령 실패면 연결표 조회를 `UNKNOWN`으로 적고 멈추지 말고 렌더 관찰로 계속한다.
 - 연결표는 design-system dev의 제안 문서(비규범)다. 판정 정본이 아니라 실행 도구 안내로만 쓴다. 판정 기준은 `docs/rules/*.md`가 정한다.
 
 | 단계 | 읽을 정본 | 실행 자산 | 남길 증거 |
 |------|------|------|------|
 | 탐색·기존 확인(§3 1~2) | `docs/rules/README.md`, 주제별 `docs/rules/*.md`, `docs/cases/README.md`(해당 주제만) | 없음(읽기만) | 탐색 기록의 규칙 경로, 중복·충돌 기록 |
 | 콘텐츠 제작(§3 5) | `docs/rules/ux-writing.md`, 연결표(위 안내) | 연결표가 지정한 측정 도구. 이 Skill은 도구 이름을 고정하지 않는다 | 실행 명령, 날짜, 요약 수치. 미실행이면 `NOT_RUN`과 사유 |
-| 문구·글자 배치 검수(§4 3) | `docs/rules/ux-writing.md`, `docs/rules/responsive-layout.md`, 연결표(위 안내) | 연결표가 지정한 측정 도구를 먼저 쓴다. 새 측정 스크립트는 기존 도구로 안 될 때만 쓴다 | 실행 명령, 자동 결과, 직접 본 이미지 결과를 나눠 적는다. 도구를 못 쓰면 `NOT_RUN`과 사유 |
+| 문구·글자 배치 검수(§4 3) | `docs/rules/ux-writing.md`, `docs/rules/responsive-layout.md`, 연결표(위 안내) | 연결표가 지정한 측정 도구를 먼저 쓴다. 새 측정 스크립트는 기존 도구로 안 될 때만 쓴다. 측정 출력은 design-system 체크아웃 밖 작업 폴더에 둔다. 측정 요소가 0개면 통과가 아니라 `NOT_RUN`이다(화면에 측정 표식이 없는 경우). 이때 저장소 파일은 고치지 말고 작업 폴더의 사본에 표식을 넣어 다시 측정한다 | 실행 명령, 자동 결과, 직접 본 이미지 결과를 나눠 적는다. 도구를 못 쓰면 `NOT_RUN`과 사유 |
 | 실제 관찰(§3 6) | 주제별 규칙의 렌더 관찰 항목 | 렌더 관찰(스크린샷·DOM). 자동 측정은 근거 보조일 뿐이다 | 관찰 위치, 해시 |
 | 검수 판정(§4 2~3) | `docs/06-qa-checklist.md`, `docs/rules/README.md` | 자동 항목은 검사 명령·테스트 결과 | 항목 ID, 등급, 검증 방법, 관찰 근거 |
 | 공통 기록(§3 근거 검사) | 없음 | oh-my-ai `scripts/design-evidence-check.mjs`(경고 전용) | 경고 출력과 결과 파일 sha256 |
