@@ -189,8 +189,9 @@ MCP 함수가 OAuth Access Token을 DynamoDB로 검증하게 하는 설정을 `l
   - `OAUTH_RESOURCE_ID`: MCP 주소 (https, query·fragment 없음)
   - `OAUTH_RESOURCE_METADATA_URL`: Protected Resource Metadata 주소 (https)
   - `OAUTH_TOKEN_TABLE`, `OAUTH_ACCOUNT_STATUS_TABLE`: DynamoDB 테이블 이름
+- 선택 값 `OAUTH_ISSUER`(발급자 https origin, OAuth 함수와 같은 값, RPL-547): 있으면 MCP 함수가 `GET /.well-known/oauth-protected-resource`와 `GET /.well-known/oauth-protected-resource/mcp`에서 Protected Resource Metadata 문서를 낸다. 공개 읽기 전용 문서 2개뿐이다. 없으면 두 경로는 404다. 형식이 틀리면 쓰기 전에 중단한다. API Gateway 뒤에서는 이 두 GET 라우트가 MCP 함수로 연결돼야 문서가 보인다. 라우트는 이 스크립트가 만들지 않는다.
 - 실행 역할은 `--role-arn`으로 이미 있는 역할을 지정한다(예: platform-infra U-10 `mcp_resource` 역할). 지정하면 스크립트는 역할을 만들거나 정책을 쓰지 않고, `destroy`도 그 역할을 지우지 않는다. 이 역할에는 토큰 검증용 DynamoDB 읽기 권한이 있어야 한다. 이 스크립트는 그 권한을 확인하지 않는다(Owner 확인 필요).
-- 쓰기 전 거부: 켜진 상태에서 위 5개 중 하나가 없거나 형식이 틀리거나, `--role-arn`·`--name`이 없으면 AWS 쓰기 없이 중단한다. 역할 계정이 `--account`와 다르면 AWS를 부르기 전에 중단한다.
+- 쓰기 전 거부: 켜진 상태에서 `OAUTH_MCP_AUTH`와 위 필수 값 4개 중 하나가 없거나 형식이 틀리거나, `--role-arn`·`--name`이 없으면 AWS 쓰기 없이 중단한다. 역할 계정이 `--account`와 다르면 AWS를 부르기 전에 중단한다.
 - 끄기: `OAUTH_MCP_AUTH=off`로 배포하면 OAuth 키를 넣지 않는다. 플래그를 주지 않으면 함수에 있던 설정을 유지한다.
 - 꺼진 기본 경로: 환경 파일은 기존과 같다(토큰·허용 호스트·허용 목록만). 시험이 이를 확인한다.
 - Terraform이 미리 만든 로그 그룹(`RanikunRuntime=password-dev` 태그)은 OAuth 모드에서만 소유로 인정한다. 이 로그 그룹의 보관 기간은 스크립트가 바꾸지 않는다. 기본(OAuth 꺼짐) 경로는 `Project`·`ManagedBy` 태그가 맞는 로그 그룹만 쓴다.
