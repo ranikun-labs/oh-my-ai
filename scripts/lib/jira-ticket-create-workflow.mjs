@@ -58,11 +58,29 @@ function hasValidContract(contract) {
   return isValidJiraTicketContract(contract);
 }
 
+// RPL-569: 실제 Create Metadata 필드 목록에 priority 키가 없으면 Priority는 Create 화면에 없다(필수로 요구하지 않고 payload에 넣지 않는다).
+// 필드 목록 자체가 없으면 판정할 근거가 없으므로 기존대로 '있음'으로 본다(다른 게이트가 차단한다).
+function priorityOnCreateScreen(metadata) {
+  const fields = metadata?.create_metadata?.fields;
+  if (!fields || typeof fields !== "object" || Array.isArray(fields)) return true;
+  return Object.hasOwn(fields, "priority");
+}
+
+// RPL-569: 필수이고 기본값이 true인 필드는 Jira가 Create 때 채운다. 이 경로가 값을 보내지 않는 것만 모아 Preview·승인 해시에 드러낸다.
+// hasDefaultValue가 boolean이 아닌 필드는 여기서 세지 않는다(호출 전 게이트가 차단한다).
+function jiraFilledRequiredFields(liveFields, covered) {
+  if (!liveFields || typeof liveFields !== "object" || Array.isArray(liveFields)) return [];
+  return Object.entries(liveFields)
+    .filter(([id, field]) => field?.required === true && field.hasDefaultValue === true && !covered.has(id))
+    .map(([id]) => id).sort();
+}
+
 function missingCreateMetadata(contract, metadata) {
   // Area는 최소 Create 입력이 아니다(Governance v1.4 Foundation 기준). 값이 있으면 Description에 기록하고 없으면 Not Verifiable로 둔다.
   const required = [
     ["Project", metadata?.project], ["Issue Type", metadata?.issue_type], ["Summary", contract?.Summary],
-    ["Assignee", metadata?.assignee], ["Priority", metadata?.priority], ["Product", metadata?.product],
+    ["Assignee", metadata?.assignee], ...(priorityOnCreateScreen(metadata) ? [["Priority", metadata?.priority]] : []),
+    ["Product", metadata?.product],
     ["Primary Repository", metadata?.repository],
   ];
   // RPL-198: 10초 카드는 선택이다. 주면 4줄이 모두 유효해야 하고, 일부만 있으면 Create 전에 멈춘다.
@@ -95,15 +113,22 @@ export function liveCreateMetadataError(metadata, now = Date.now()) {
     if (fields[id]?.required !== true) return `Create 필드(${id})가 실제 Metadata에 필수로 없다 — 증거 불충분`;
   }
   for (const [id, field] of Object.entries(fields)) {
-    if (field?.required === true && !LEGACY_COVERED_REQUIRED.has(id))
-      return `필수 필드(${id})를 이 경로가 채우지 않는다 — 추측하지 않고 차단`;
+    if (field?.required !== true || LEGACY_COVERED_REQUIRED.has(id)) continue;
+    if (typeof field.hasDefaultValue !== "boolean")
+      return `필수 필드(${id})의 기본값 정보(hasDefaultValue)가 없거나 boolean이 아니다 — 추측하지 않고 차단`;
+    // hasDefaultValue===false(기본값 없음)는 이 경로가 값을 채울 수 없으므로 차단하고 필드명을 알린다.
+    if (field.hasDefaultValue === false)
+      return `필수 필드(${id})는 기본값이 없어 이 경로가 값을 채울 수 없다 — 미지원, 차단`;
+    // hasDefaultValue===true는 Jira가 Create 때 채운다. 어떤 필드인지는 Preview·승인 해시(jira_filled_fields)에 드러난다.
   }
-  // 보내는 Priority는 실제 허용 옵션 목록(allowedValues)에 있어야 한다. 목록이 없으면 확인할 수 없으므로 차단한다.
-  const priority = fields.priority;
-  if (!Array.isArray(priority?.allowedValues) || priority.allowedValues.length === 0)
-    return "Priority 허용 옵션 증거 없음 — Preview 전 차단";
-  if (!priority.allowedValues.some(option => option?.name === metadata.priority))
-    return "Priority 값이 실제 허용 옵션과 불일치 — Preview 전 차단";
+  // 보내는 Priority는 실제 허용 옵션 목록(allowedValues)에 있어야 한다. Create 화면에 없으면 검사하지 않는다.
+  if (priorityOnCreateScreen(metadata)) {
+    const priority = fields.priority;
+    if (!Array.isArray(priority?.allowedValues) || priority.allowedValues.length === 0)
+      return "Priority 허용 옵션 증거 없음 — Preview 전 차단";
+    if (!priority.allowedValues.some(option => option?.name === metadata.priority))
+      return "Priority 값이 실제 허용 옵션과 불일치 — Preview 전 차단";
+  }
   return null;
 }
 
@@ -226,7 +251,9 @@ export function task83MetadataError(metadata, now = Date.now()) {
   if (concern && (concern.required === true || concern.hasDefaultValue !== false || concern.defaultValue != null))
     return "Concern(10110)은 선택 필드이고 기본값이 없어야 한다";
   for (const [id, field] of Object.entries(fields)) {
-    if (field?.required === true && !TASK83_COVERED_REQUIRED.has(id))
+    // RPL-569: 기본값이 true인 필수 필드는 Jira가 채운다. 기본값 정보가 없거나 false면 추측하지 않고 차단한다.
+    if (field?.required === true && !TASK83_COVERED_REQUIRED.has(id)
+      && (typeof field.hasDefaultValue !== "boolean" || field.hasDefaultValue === false))
       return `§8.3이 값을 채우지 않는 필수 필드(${id}) — 추측하지 않고 차단`;
   }
   const s = t.selection;
@@ -494,7 +521,11 @@ function previewPayload(state, search) {
     project: state.metadata.project,
     issue_type: state.metadata.issue_type,
     assignee: state.metadata.assignee,
-    priority: state.metadata.priority,
+    // Create 화면에 없는 Priority는 Preview에서 null로 두고 '없음'을 표시한다(payload에도 넣지 않는다).
+    priority: priorityOnCreateScreen(state.metadata) ? state.metadata.priority : null,
+    ...(priorityOnCreateScreen(state.metadata) ? {} : { priority_on_create_screen: false }),
+    // RPL-569: Jira가 Create 때 채우는 필수 필드(기본값 있음)를 Preview·승인 해시에 드러낸다. 없으면 키를 만들지 않아 기존 해시가 그대로다.
+    ...(jiraFilledFieldIds(state).length ? { jira_filled_fields: jiraFilledFieldIds(state) } : {}),
     labels: canonicalLabels(state.metadata.labels),
     product: state.metadata.product,
     primary_repository: state.metadata.repository,
@@ -522,6 +553,12 @@ function previewPayload(state, search) {
     ...(state.approval_level !== undefined ? { approval_level: state.approval_level } : {}),
     ...(state.authority !== undefined ? { authority: state.authority } : {}),
   });
+}
+
+function jiraFilledFieldIds(state) {
+  if (state.target_mode) return [];
+  if (state.task83_mode) return jiraFilledRequiredFields(state.metadata.task_83?.create_metadata?.fields, TASK83_COVERED_REQUIRED);
+  return jiraFilledRequiredFields(state.metadata.create_metadata?.fields, LEGACY_COVERED_REQUIRED);
 }
 
 function previewId(payload) {
@@ -559,7 +596,7 @@ function createDescription(snapshot) {
   const header = [
     `Product: ${snapshot.product}`, `Primary Repository: ${snapshot.primary_repository}`,
     `Area: ${normalizedArea(snapshot.area)}`,
-    `Assignee: ${snapshot.assignee}`, `Priority: ${snapshot.priority}`,
+    `Assignee: ${snapshot.assignee}`, `Priority: ${snapshot.priority ?? "Not on Create screen"}`,
     `Branch: ${normalizedText(snapshot.branch) || "Not Verifiable"}`,
     `PR: ${snapshot.pr ?? "Not created"}`, `Current HEAD: ${snapshot.current_head ?? "Not Verifiable"}`,
   ];
@@ -640,6 +677,7 @@ export function buildJiraTicketCreateRequest(snapshot) {
   const usesTaskMetadata = snapshot.project === "RPL" && snapshot.issue_type === "Task"
     && metadata?.issue_type_id === "10010" && metadata.fields != null;
   const wrappers = Object.fromEntries(["assignee", "priority", "labels"]
+    .filter(field => !(field === "priority" && snapshot.priority_on_create_screen === false))
     .filter(field => !usesTaskMetadata || Object.hasOwn(metadata.fields, field))
     .map(field => [field, snapshot[field]]));
   return {
