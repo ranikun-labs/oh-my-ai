@@ -3,12 +3,15 @@
 > 상태: **설계 확정(Owner 결정 D6, RPL-294 코멘트 12029, 2026-12-21), 구현 범위는 검수 프롬프트 후보 절과 이 계약 문서까지.**
 > 이 문서는 자동 기록 스크립트·훅·DB를 만들지 않는다. 기록은 Main이 기존 문서 흐름으로 수행한다.
 > 관련: [검수·병합 책임 계약](review-merge-responsibility.md) · [Agent Review 스킬](../../skills/agent-review/SKILL.md) · [검수 프롬프트 템플릿](../../skills/agent-review/references/review-prompt-template.md)
+>
+> 범위: 이 문서는 검수 교훈(후보) 기록 계약이다. 같은 기록 흐름을 쓰는 "반복 실패 경험"(§10)과 "Research 결론"(§11)의 기록 규칙도 함께 정한다. 파일 이름은 바꾸지 않는다.
 
 ## 1. 결론
 
 - 목적은 검수를 "통과 증명 기록"이 아니라 "개발 경험의 축적"으로 쓰는 것이다.
 - 독립 검수에서 나온 교훈 중 다음 개발에 다시 쓸 가치가 있는 것만 **후보(candidate)** 로 남긴다.
-- 후보는 병합 후 제품 docs 레포의 `docs/history/review-lessons.md`에 모은다. 저장 실패는 로그 한 줄로 끝내고 개발·검수·병합을 막지 않는다(비차단).
+- 후보는 병합 후 기록 위치에 모은다. 공통 하네스 교훈은 harness-foundation-docs의 `docs/history/review-lessons.md`, 제품 고유 교훈은 그 제품 docs 레포의 같은 경로다. 어느 쪽인지 애매하면 기록하지 않고 Owner에게 묻는다.
+- 저장 실패는 로그 한 줄로 끝내고 개발·검수·병합을 막지 않는다(비차단).
 - 새 DB, 벡터 DB, 감시용 Agent, 새 훅은 만들지 않는다.
 
 ## 2. 무엇을 남기고 무엇을 남기지 않나
@@ -45,16 +48,24 @@
 ## 4. 기록 흐름 (병합 후 비동기)
 
 1. 검수 결과에 후보가 있으면 Main이 PR 기록에 `Knowledge: <후보 n건 | 없음>` 한 줄을 남긴다(`skills/agent-review/SKILL.md` PR 기록 형식).
-2. PR이 병합된 뒤 Main이 제품 docs 레포의 `docs/history/review-lessons.md`에 후보를 추가한다.
+2. PR이 병합된 뒤 Main이 §1에 정한 `docs/history/review-lessons.md`(공통 또는 제품 고유)에 후보를 추가한다.
    - 다음 docs PR 묶음에 함께 넣는다. docs PR마다 따로 열지 않는다.
-   - 파일이 없으면 첫 기록 때 만든다(이 구현 범위 밖, 첫 병합 후 Main이 수행).
-3. 항목 추가 전에 같은 요지가 이미 있는지 `docs/history/review-lessons.md`를 검색한다. 있으면 새 항목을 만들지 않고 기존 항목의 출처에 PR·커밋을 덧붙인다.
+   - 파일 실제 생성은 harness-foundation-docs PR로 진행 중이다(생성 PR 진행 중). 파일이 없는 동안 기록할 후보는 그 PR이 머지된 뒤 추가한다.
+3. 항목 추가 전에 같은 요지가 이미 있는지 해당 `docs/history/review-lessons.md`를 검색한다. 있으면 새 항목을 만들지 않고 기존 항목의 출처에 PR·커밋을 덧붙인다.
 4. 기록 실패(docs 레포 접근 불가, 연결 없음, 쓰기 실패)는 로그 한 줄만 남긴다. 병합과 개발 흐름을 멈추지 않는다.
 
 기존 자산 재사용
 - 현재 유효한 docs 위치 확인: `knowledge-resolve` 스킬 (`ohmyai knowledge resolve`). 정본 질문은 이 명령을 먼저 쓴다.
-- 기록 위치: 제품 docs 레포의 `docs/history/` 디렉터리 규칙을 따른다.
+- 기록 위치: 대상 docs 레포의 `docs/history/` 디렉터리 규칙을 따른다.
 - 새 저장소, 새 인덱스, 새 자동화는 만들지 않는다.
+- 다시 찾는 방법: `ohmyai knowledge resolve --types spec,adr,decision,history --topic "<단어>"`.
+  - 기본 조회(`--types` 생략)에는 `history`가 포함되지 않는다(기본값 spec·adr·decision). 교훈을 찾으려면 `history`를 명시한다.
+  - 교훈은 후보 기록일 뿐이므로 찾은 뒤에도 정식 문서(spec·ADR·결정 기록)를 먼저 확인한다.
+
+교훈과 정식 계약의 관계
+- 교훈(`history`)은 후보 기록이다. spec·ADR·결정 기록을 바꾸거나 대신하지 않는다.
+- 교훈과 정식 계약이 어긋나면 정식 계약이 우선한다. 교훈은 그 자리에서 무시하고, 어긋남은 Owner에게 알린다.
+- 교훈을 규칙으로 올리려면 정식 문서를 고치는 별도 절차(계약 변경, 결정 기록)를 거친다. 교훈 파일을 고쳐서 규칙이 되게 하지 않는다.
 
 ## 5. 상태 전이 (candidate → verified)
 
@@ -92,6 +103,29 @@
 
 ## 9. 범위 밖
 
-- `docs/history/review-lessons.md` 실제 파일 생성 (첫 병합 후 Main이 수행)
+- `docs/history/review-lessons.md` 실제 파일 생성: harness-foundation-docs PR로 진행 중이다(생성 PR 진행 중, 이 저장소 범위 밖).
+- `docs/history/failure-lessons.md` 실제 파일 생성: 기록할 실제 사례가 생길 때 Main이 만든다. 사례 없이 미리 만들지 않는다.
 - 자동 기록 스크립트, 훅, config 변경 (이 구현에서 하지 않는다)
 - 후보의 검색 인덱스, 벡터 저장소, 감시 Agent
+
+## 10. 반복 실패 경험
+
+실행 장애(도구·명령 실패)를 복구하면서 얻은 원인과 방지 규칙을 다음 작업에서 다시 찾을 수 있게 남긴다. 장애 처리 자체(재시도 상한, 대피 경로)는 `skills/execution-recovery/SKILL.md`가 정본이다.
+
+- 대상: 같은 원인이 2회 이상 반복됐거나, 중대한 장애였던 경우만. 한 번 나고 끝난 실패는 기록하지 않는다.
+- 담당: 복구를 수행한 세션의 Main이 쓴다. Writer·Reviewer가 임의로 쓰지 않는다.
+- 기록 항목 5개: 원인, 영향, 방지 규칙, 검증, 적용 범위. 한 항목에 사실 하나만 쓴다.
+- 상태: `candidate`로 시작한다. `verified` 전환 조건은 §5와 같다(같은 패턴이 다시 확인되거나 Owner가 수락).
+- 위치: 공통 하네스 실패는 harness-foundation-docs `docs/history/failure-lessons.md`, 제품 고유 실패는 그 제품 docs 레포의 같은 경로다.
+- 금지: 개인 장부 원문, 기기 경로, 비밀값, 비공개 결정. 요지·원인·규칙만 쓴다.
+- 중복 방지: 기록 전에 같은 원인을 `ohmyai knowledge resolve --types history --topic "<단어>"`로 조회한다. 있으면 새 항목을 만들지 않고 기존 항목의 출처에 사례를 덧붙인다.
+- 개인 장부와의 관계: 개인 장부는 그대로 개인 것이다. 이 절은 그중 조건(§10 대상)을 채운 것만 요지로 옮기는 절차다. 기존 `docs/incidents/` 문서는 옮기지 않는다.
+
+## 11. Research 결론
+
+Research 결과를 다음 작업에서 다시 쓰기 위해 Owner가 확정한 결정만 기존 결정 기록에 남긴다. 새 결론 저장소를 만들지 않는다.
+
+- 대상: Owner가 확정했고 공개해도 되는 결정만 쓴다. 미확정·보류 결론은 쓰지 않는다.
+- 위치와 형식: `instructions/harness.md`의 "spec·결정·세션 — 원칙" 절에 있는 결정 한 줄 규칙을 따른다(여기서 복사하지 않는다). 그 줄에 결정, 근거 링크, 출처, 재검토 조건을 함께 둔다.
+- 비공개 경계: 비공개 연구 본문, 사업 판단, 가격, 내부 정책은 공개 저장소에 적지 않는다. 승인된 비공개 위치에만 남긴다.
+- Tech Hive 게시 절차와 승인 경계는 그대로다. 이 절은 게시 승인을 대신하지 않는다.
