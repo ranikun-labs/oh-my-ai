@@ -40,6 +40,11 @@ function check(value, schema, root, where, errors) {
     }
     if (schema.additionalProperties === false) {
       for (const key of Object.keys(value)) if (!Object.prototype.hasOwnProperty.call(props, key)) errors.push(`${where}.${key}: additional`);
+    } else if (jsType(schema.additionalProperties) === "object") {
+      // 객체형: 키 이름이 properties에 없는 값은 그 스키마로 검사한다(coverage처럼 레포 id가 키인 객체).
+      for (const key of Object.keys(value)) {
+        if (!Object.prototype.hasOwnProperty.call(props, key)) check(value[key], schema.additionalProperties, root, `${where}.${key}`, errors);
+      }
     }
     for (const [key, sub] of Object.entries(props)) {
       if (Object.prototype.hasOwnProperty.call(value, key)) check(value[key], sub, root, `${where}.${key}`, errors);
