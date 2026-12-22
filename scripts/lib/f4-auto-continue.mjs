@@ -726,6 +726,12 @@ export function createF4AutoContinue(deps) {
       expectedCheckpointRevision: current.checkpointRevision, refresh: rebaseOnStored(observed, current),
       recentExecution: null, nextReadyId: null, stopReason: null });
     if (!projected.ok) return stop(projected.reason ?? "CHECKPOINT_REJECTED");
+    // The projection files an observation from a source outside the approved scope as unverified and leaves the row as it
+    // was. Only a row that really carries this observation may be saved and reported.
+    const applied = projected.checkpoint.inventory.find(item => item.id === taskId);
+    if (applied?.sourceRevision !== observed.sourceRevision || applied.status !== seen[0].status) {
+      return stop("OBSERVATION_NOT_APPLIED");
+    }
     // The awaits above may have let another task start or complete.
     const changed = reobserveBlock(taskId);
     if (changed) return changed;
