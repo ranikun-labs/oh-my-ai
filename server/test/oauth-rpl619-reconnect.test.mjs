@@ -24,6 +24,27 @@ const DAY = 86_400;
 const PROOF = "consentAbsentAtDisconnect";
 const SYNCED = () => "synced";
 
+// 저장소 항목 크기 한도(400KB). 공용 가짜 저장소에는 없으므로 여기서 실제 저장소와 같은 모양으로 거부한다. 크기는 이름·값의 바이트 합으로 어림한다.
+// 실제 한도는 같은 시험을 DynamoDB Local에서 돌려 확인한다.
+const ITEM_LIMIT = 400 * 1024;
+const sizeOf = (v) => {
+  if (typeof v === "string") return Buffer.byteLength(v);
+  if (v instanceof Set || Array.isArray(v)) return [...v].reduce((n, x) => n + sizeOf(x) + 1, 3);
+  if (v !== null && typeof v === "object") return Object.entries(v).reduce((n, [k, x]) => n + Buffer.byteLength(k) + sizeOf(x) + 1, 3);
+  return typeof v === "number" ? 8 : 1;
+};
+function rejectOversized(input) {
+  // Update는 이 쓰기가 남기는 속성(키와 SET 대상)으로 센다. 조건에만 쓰는 값은 항목에 남지 않는다.
+  const written = (op) => op?.Item ?? { ...op?.Key, ...Object.fromEntries([...(op?.UpdateExpression ?? "").matchAll(/(#\w+) = (:\w+)/g)].map(([, n, v]) => [op.ExpressionAttributeNames[n], op.ExpressionAttributeValues[v]])) };
+  const tooBig = (op) => sizeOf(written(op)) > ITEM_LIMIT;
+  if (Array.isArray(input.TransactItems)) {
+    const reasons = input.TransactItems.map((i) => (tooBig(i.Put ?? i.Update) ? { Code: "ValidationError", Message: "Item size to update has exceeded the maximum allowed size" } : { Code: "None" }));
+    if (reasons.some((x) => x.Code !== "None")) throw Object.assign(new Error("Transaction cancelled"), { name: "TransactionCanceledException", CancellationReasons: reasons });
+  } else if (tooBig(input)) {
+    throw Object.assign(new Error("Item size has exceeded the maximum allowed size"), { name: "ValidationException" });
+  }
+}
+
 async function backend() {
   const consents = `t619-consent-${crypto.randomUUID()}`;
   const tokens = `t619-token-${crypto.randomUUID()}`;
@@ -31,9 +52,11 @@ async function backend() {
     const ddb = createFakeDynamo({ schemas: { [consents]: Object.freeze(["pk"]), [tokens]: Object.freeze(["pk"]) } });
     // 공용 가짜 저장소에는 Scan이 없다. 백링크 점검이 쓰는 모양(model = Grant)만 여기서 답한다.
     class ScanCommand { constructor(input) { this.input = input; } }
-    const send = async (cmd) => (cmd instanceof ScanCommand
-      ? { Items: ddb.dump().filter((r) => r.table === cmd.input.TableName && r.item.model === "Grant").map((r) => r.item) }
-      : ddb.client.send(cmd));
+    const send = async (cmd) => {
+      if (cmd instanceof ScanCommand) return { Items: ddb.dump().filter((r) => r.table === cmd.input.TableName && r.item.model === "Grant").map((r) => r.item) };
+      rejectOversized(cmd.input);
+      return ddb.client.send(cmd);
+    };
     return { consents, tokens, commands: { ...fakeCommands, ScanCommand }, client: { ...ddb.client, send } };
   }
   if (!["127.0.0.1", "localhost"].includes(new URL(LOCAL).hostname)) throw new Error("로컬 주소만 쓴다");
@@ -348,7 +371,7 @@ describe("RPL-619 · 발급 이력의 ttl은 가장 늦은 Grant 이상이고 �
     for (const id of all) assert.equal((await w.grant(id)).revoked, true, id);
   });
 
-  test("이력이 저장소 크기 한도를 넘으면 Grant를 발급하지 않고 기존 목록을 유지한다", { skip: !LOCAL && "가짜 저장소에는 크기 한도가 없다" }, async () => {
+  test("이력이 저장소 크기 한도를 넘으면 Grant를 발급하지 않고 기존 목록을 유지한다", async () => {
     const w = await world();
     const until = T0 + 90 * DAY;
     const grants = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`g-${String(i).padStart(4, "0")}-${"x".repeat(390)}`, until]));
