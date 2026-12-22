@@ -42,6 +42,8 @@ export function loadRepoConfig(file = REPO_CONFIG) {
     if (seen.has(r.id)) throw new Error(`${file}: repo id 중복 ${r.id}`);
     if (typeof r.branch !== "string" || !BRANCH_RE.test(r.branch) || r.branch.includes("..")) throw new Error(`${file}: ${r.id} branch 값이 잘못됐다`);
     if (typeof r.remote !== "string" || !r.remote) throw new Error(`${file}: ${r.id} remote 값이 없다`);
+    // about(선택): 무엇이 들어 있는 저장소인지 한 줄. 받는 명령 옆에 주석으로 나가므로 줄바꿈을 막는다.
+    if (r.about !== undefined && (typeof r.about !== "string" || !r.about.trim() || /[\r\n]/.test(r.about))) throw new Error(`${file}: ${r.id} about 은 비어 있지 않은 한 줄이어야 한다`);
     seen.add(r.id);
   }
   return data.repos;
@@ -132,9 +134,19 @@ export function missingCloneGuide(missing, total, root) {
   return [
     `문서 저장소 클론 없음 (${missing.length}/${total}): ${missing.map(r => r.id).join(", ")}. 이 저장소의 문서는 확인하지 못했다('문서 없음'이 아니다).`,
     "  받는 명령(자동으로 받지 않는다. 사용자 확인 뒤 실행하고, 저장소 접근 권한이 필요하다):",
-    ...missing.map(r => `    git clone -- ${shellQuote(sanitizeUrl(r.remote))} ${shellQuote(path.join(root, r.id))}`),
+    ...missing.flatMap(r => [...(r.about ? [`    # ${r.id} — ${r.about}`] : []), `    git clone -- ${shellQuote(sanitizeUrl(r.remote))} ${shellQuote(path.join(root, r.id))}`]),
     `  지금 찾는 위치: ${root}. 이미 다른 곳에 있으면 그 상위 디렉터리를 --root <dir> 또는 환경 변수 OHMYAI_DOCS_ROOT 로 지정한다.`,
   ].join("\n");
+}
+
+// doctor 용 읽기 전용 점검: 등록된 docs 레포가 찾는 위치에 받아져 있는지 파일 존재만 본다.
+// git·네트워크를 쓰지 않는다. 최신 여부·원격 일치는 resolve 가 판정한다.
+export function docsRootReport(env = process.env, cwd = process.cwd()) {
+  const repos = loadRepoConfig(env.OHMYAI_KNOWLEDGE_REPO_CONFIG ? path.resolve(cwd, env.OHMYAI_KNOWLEDGE_REPO_CONFIG) : REPO_CONFIG);
+  const root = path.resolve(cwd, env.OHMYAI_DOCS_ROOT ?? DEFAULT_ROOT);
+  const missing = repos.filter(r => !fs.existsSync(path.join(root, r.id)));
+  const notClone = repos.filter(r => !missing.includes(r) && !fs.existsSync(path.join(root, r.id, ".git"))).map(r => r.id);
+  return { root, total: repos.length, found: repos.length - missing.length - notClone.length, notClone, guide: missingCloneGuide(missing, repos.length, root) };
 }
 
 // 커밋 트리를 임시 디렉터리에 푼다. 작업 트리·export-ignore 와 무관하게 index 의 blob 을 그대로 쓴다.

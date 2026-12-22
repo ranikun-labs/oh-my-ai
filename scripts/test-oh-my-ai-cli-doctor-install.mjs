@@ -465,6 +465,44 @@ test("models: status line shows version, approval and validation result for each
   assert.match(cli(sb, ["status"]).stdout, /model policy  not configured \(UNREADABLE\)/);
 });
 
+// RPL-608: 설치가 정상이어도 docs 클론이 없으면 조회는 0건이다. doctor 가 둘을 구분해 알리되 받거나 종료 코드를 바꾸지 않는다.
+test("doctor: 문서 연결을 0/N·일부·전부로 구분하고, 받거나 종료 코드를 바꾸지 않는다", () => {
+  const sb = makeFixture("doctor-docs-root");
+  const docs = path.join(sb.base, "docs-root");
+  fs.mkdirSync(docs);
+  const file = path.join(sb.base, "repos.json");
+  fs.writeFileSync(file, JSON.stringify({ repos: ["docs-a", "docs-b"].map(id => ({ id, about: `${id} 설명`, remote: `https://example.com/o/${id}`, branch: "main" })) }));
+  // git 호출을 기록하고 실제 git 으로 넘긴다. doctor 의 다른 점검은 로컬 git 을 쓰므로 네트워크 명령만 금지한다.
+  const stub = path.join(sb.base, "stub");
+  const log = path.join(sb.base, "git.log");
+  fs.mkdirSync(stub);
+  const basePath = envFor(sb).PATH;
+  const realGit = basePath.split(path.delimiter).map(d => path.join(d, "git")).find(p => fs.existsSync(p));
+  fs.writeFileSync(path.join(stub, "git"), `#!/bin/sh\necho "$*" >> '${log}'\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+  const run = () => cli(sb, ["doctor"], { OHMYAI_DOCS_ROOT: docs, OHMYAI_KNOWLEDGE_REPO_CONFIG: file, PATH: `${stub}${path.delimiter}${basePath}` });
+
+  const none = run();
+  assert.match(none.stdout, /지식 문서 연결 \(설치됨 ≠ 문서에 닿음\)/);
+  assert.match(none.stdout, /연결 안 됨 \(0\/2/);
+  assert.ok(none.stdout.includes(`git clone -- 'https://example.com/o/docs-a' '${docs}/docs-a'`), none.stdout);
+  assert.deepEqual(fs.readdirSync(docs), [], "doctor 가 스스로 받으면 안 된다");
+
+  fs.mkdirSync(path.join(docs, "docs-a", ".git"), { recursive: true });
+  const some = run();
+  assert.match(some.stdout, /일부만 연결됨 \(1\/2/);
+  assert.doesNotMatch(some.stdout, /git clone -- 'https:\/\/example\.com\/o\/docs-a'/);
+
+  fs.mkdirSync(path.join(docs, "docs-b"));
+  assert.match(run().stdout, /일부만 연결됨 \(1\/2[\s\S]*git 클론이 아님: docs-b/);
+
+  fs.mkdirSync(path.join(docs, "docs-b", ".git"));
+  const all = run();
+  assert.match(all.stdout, /모두 연결됨 \(2\/2/);
+  assert.doesNotMatch(all.stdout, /받는 명령/);
+  assert.equal(none.status, all.status, "문서 연결 여부는 종료 코드에 영향을 주지 않는다");
+  assert.doesNotMatch(fs.readFileSync(log, "utf8"), /(^|\s)(clone|fetch|pull|ls-remote)(\s|$)/m);
+});
+
 test("pr-finish (RPL-334): 인자 오류는 exit 2, 어느 cwd 에서나 pr-finish.mjs 로 전달, help 에 노출", () => {
   const sb = makeFixture("pr-finish");
   const elsewhere = fs.mkdtempSync(path.join(sb.base, "elsewhere-"));
