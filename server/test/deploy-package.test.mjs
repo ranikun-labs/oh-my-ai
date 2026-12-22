@@ -118,19 +118,90 @@ describe("Knowledge 노출 플래그 경계 (정적 검사, AWS 없음)", () => 
   });
 });
 
-describe("GitHub 읽기 토큰 전달 (정적 검사, 값은 다루지 않는다)", () => {
+describe("GitHub 읽기 토큰 전달 (가짜 배포 실행과 정적 검사, 실제 값·AWS 없음)", () => {
   const lines = script.split("\n");
   const tokenLines = lines.map((l, i) => [l, i]).filter(([l]) => /OHMYAI_GITHUB_TOKEN|GITHUB_TOKEN_VALUE/.test(l));
   const workflow = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "remote-harness-lambda-deploy.yml"), "utf8");
 
-  test("스크립트가 OHMYAI_GITHUB_TOKEN을 함수 환경변수 갱신 파일에 넣는다", () => {
-    // RPL-357: write_env_file은 선택 변수를 extra 문자열로 모은 뒤 env 파일 printf에 붙인다.
-    // 토큰 키·값 조립 줄과, 그 extra를 env 파일(\$ENV_FILE)에 쓰는 줄을 둘 다 확인한다.
-    assert.match(script, /extra="\$extra,\\"OHMYAI_GITHUB_TOKEN\\":\\"\$GITHUB_TOKEN_VALUE\\""/);
-    assert.match(script, /"\$extra" > "\$ENV_FILE"/);
-    assert.match(script, /resolve_github_token "\$exists"/);
-    assert.ok(script.indexOf("resolve_github_token") < script.indexOf("write_env_file \"$cur_host\""), "토큰 결정이 env 파일 쓰기보다 뒤에 있다");
-  });
+  // RPL-547: 줄 모양이 아니라 동작을 본다. 실제 main deploy 흐름을 돌리고, AWS 호출 함수(aws_cli)와 주변 단계만 가짜로 바꾼다.
+  // 함수 생성·설정 갱신 호출에 넘어간 --environment 파일을 그 시점에 복사해 확인한다. 값은 모두 가짜다.
+  const STUBS = String.raw`
+aws_probe() { "$@"; }
+aws_cli() {
+  printf '%s\n' "$*" >> "$CAPTURE/args.txt"
+  case "$*" in
+    *Environment.Variables.OHMYAI_GITHUB_TOKEN*) printf '%s' "$FAKE_EXISTING_GH" ;;
+    *Environment.Variables.REMOTE_HARNESS_PILOT_TOKEN*) printf 'fakepilot' ;;
+    *Environment.Variables.REMOTE_HARNESS_ALLOWED_HOSTS*) printf 'old.example.test' ;;
+  esac
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--environment" ]; then
+      n=$(($(ls "$CAPTURE" | grep -c '^env-' || true) + 1))
+      cp "$(printf '%s' "$2" | sed 's,^file://,,')" "$CAPTURE/env-$n.json"
+    fi
+    shift
+  done
+}
+function_exists() { [ "$FAKE_EXISTS" = 1 ]; }
+deploy_source_sha() { printf 'fakesha'; }
+ensure_url() { URL_HOST="new.example.test"; }
+read_concurrency_strict() { printf '2'; }
+for f in check_account require_cmd check_package_inputs_clean validate_url_mode resolve_oauth_env \
+  preflight_deploy_ownership preflight_url_mode guard_not_stopped resolve_knowledge_env build_package smoke_check_package \
+  ensure_role ensure_log_group ensure_url_permission ensure_budgets verify_deploy_sha print_deploy_summary; do
+  eval "$f() { :; }"
+done
+`;
+
+  function runDeploy({ exists, input = "", existing = "None" }) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "deploy-token-"));
+    try {
+      const body = script.replace(/\nmain "\$@"\s*$/, "\n");
+      assert.notEqual(body, script, "스크립트 끝의 main 호출을 찾지 못했다");
+      // 가짜로 바꾸지 못한 경로가 진짜 AWS CLI에 닿지 않게 PATH 맨 앞에 항상 실패하는 aws를 둔다.
+      const bin = path.join(dir, "bin");
+      const capture = path.join(dir, "capture");
+      fs.mkdirSync(bin);
+      fs.mkdirSync(capture);
+      fs.writeFileSync(path.join(bin, "aws"), "#!/bin/sh\nexit 97\n", { mode: 0o755 });
+      const file = path.join(dir, "run.sh");
+      fs.writeFileSync(file, body + STUBS + 'main deploy --account 000000000000 --name fake-fn\n');
+      // 호출자의 환경변수(실제 토큰·배포 설정)는 물려주지 않는다.
+      const r = spawnSync("bash", [file], {
+        encoding: "utf8",
+        timeout: 30000,
+        env: {
+          PATH: bin + path.delimiter + process.env.PATH, HOME: dir, TMPDIR: dir, CAPTURE: capture,
+          FAKE_EXISTS: exists ? "1" : "0", FAKE_EXISTING_GH: existing, OHMYAI_GITHUB_TOKEN: input,
+        },
+      });
+      const envs = fs.readdirSync(capture).filter(f => f.startsWith("env-")).sort()
+        .map(f => JSON.parse(fs.readFileSync(path.join(capture, f), "utf8")).Variables);
+      assert.equal(r.status, 0, "가짜 배포가 실패했다: " + r.stderr);
+      const args = fs.readFileSync(path.join(capture, "args.txt"), "utf8");
+      return { envs, visible: r.stdout + r.stderr + args };
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  for (const [name, opts, expected] of [
+    ["새 함수: 실행 환경의 토큰을 넣는다", { exists: false, input: "fake_input_token" }, "fake_input_token"],
+    ["기존 함수: 실행 환경의 토큰이 함수에 있던 값보다 우선한다", { exists: true, input: "fake_input_token", existing: "fake_existing_token" }, "fake_input_token"],
+    ["기존 함수: 입력이 없으면 함수에 있던 토큰을 유지한다", { exists: true, existing: "fake_existing_token" }, "fake_existing_token"],
+    ["둘 다 없으면 키를 넣지 않는다", { exists: true }, undefined],
+  ]) {
+    test(`함수에 넘기는 환경변수 파일의 OHMYAI_GITHUB_TOKEN — ${name}`, () => {
+      const { envs, visible } = runDeploy(opts);
+      // 첫 반영(생성 또는 갱신)과 Function URL 호스트 반영, 두 번 모두 토큰이 있어야 한다(뒤의 갱신이 지우지 않는다).
+      assert.equal(envs.length, 2, "환경변수 파일을 넘긴 횟수가 다르다");
+      for (const env of envs) {
+        assert.equal(env.OHMYAI_GITHUB_TOKEN, expected);
+        assert.equal("OHMYAI_GITHUB_TOKEN" in env, expected !== undefined);
+      }
+      assert.equal(/fake_(input|existing)_token/.test(visible), false, "토큰 값이 출력이나 AWS 명령 인자에 나왔다");
+    });
+  }
 
   test("토큰 값(변수 확장)을 출력하는 줄이 없다: echo·log·warn·die·record·>&2·xtrace", () => {
     const expansion = /\$\{?(GITHUB_TOKEN_VALUE|OHMYAI_GITHUB_TOKEN)\b/;
