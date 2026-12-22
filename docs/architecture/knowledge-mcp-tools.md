@@ -203,7 +203,24 @@ ADR-0009 §3.1 입력 계약은 `offline: bool`(기본 false, 로컬 `origin/*` 
 | D-3 | 정렬 | 관련도 정렬은 선택 옵션이며 기본 정렬은 그대로 둔다(12.5) |
 | D-4 | 본문 검색 | 현재 구현안 채택 안 함. 재설계(12.6) |
 
-- 결정 기록: `shared-ai-architecture`의 `docs/decisions/README.md`에 남긴다. 기록 PR은 https://github.com/ranikun-labs/shared-ai-architecture/pull/29 이며, 병합 전이다(병합 여부는 이 문서에서 단정하지 않는다).
+- 결정 기록: 12.1의 4건도 PR #29에 함께 기록한다(병합 전). 위치는 `shared-ai-architecture`의 `docs/decisions/README.md`이며, 기록 PR은 https://github.com/ranikun-labs/shared-ai-architecture/pull/29 다. 병합 여부는 이 문서에서 단정하지 않는다.
+
+결정 대응표(12건, 번호·결정·이 문서 위치):
+
+| 번호 | 결정 | 문서 위치 |
+|---|---|---|
+| D-1 | 스키마 v2, `effective_from` 추가 | 12.1, 12.2, 12.3 |
+| D-2 | `coverage.state` 5종 고정 | 12.4 |
+| D-3 | 기본 정렬 유지, 관련도 정렬은 선택 옵션 | 12.5 |
+| D-4 | 본문 검색 현행 구현안 불채택, 재설계 | 12.6 |
+| Q1 | MCP 5종, CLI 전용 3종 유지 | 12.4, 12.8 |
+| Q2 | CLI JSON·골든·`schema_version` 불변 | 12.2(8), 12.8 |
+| Q3 | v1 소비자 확인 후 한 번에 전환 | 12.2(5·6), 12.8, 12.9 |
+| Q4 | `effective_from` 형식 오류: 그 값만 `null` + 경고 | 12.3 |
+| Q5 | 미래 `effective_from`은 날짜만 표시 | 12.3 |
+| Q6 | `doc_missing` 문서를 `excluded`(`source_removed`)에도 남김 | 12.4, 12.7(INV-07), 12.8 |
+| Q7 | MCP coverage 필드 고정, 추가 속성 거부 | 12.4, 12.8 |
+| Q8·Q9 | 기본 정렬만, `rank` 입력·응답 `query`의 `rank` 없음 | 12.5, 12.8 |
 
 ### 12.2 스키마 v2 호환 규칙
 
@@ -220,10 +237,20 @@ ADR-0009 §3.1 입력 계약은 `offline: bool`(기본 false, 로컬 `origin/*` 
 
 1. 출처: 문서 frontmatter의 `effective_from` 키 하나만 읽는다.
 2. 읽지 않는 곳: 본문, 상태 셀("Accepted — effective 2026-08-26" 같은 문구), git 커밋 날짜, 파일명. 상태 셀의 날짜는 지금도 `status_raw` 원문으로만 남는다(`scripts/lib/knowledge-core.mjs:266`, `:295`).
-3. 형식: ISO 날짜 `YYYY-MM-DD`다. 형식이 틀리면(ISO가 아니거나 없는 날짜) 그 문서의 `effective_from`만 `null`로 두고 경고를 낸다. 레포는 제외하지 않는다(12.8 Q4).
-4. 키가 없는 문서: 값은 `null`이다. 기존 문서는 모두 `null`로 시작한다. 판정은 지금처럼 status 기반(`eligibility`)으로 한다.
+3. 형식 규칙(12.8 Q4):
+   - 키 없음, `null`, `~`, 빈 값은 `null`이고 경고가 없다.
+   - `YYYY-MM-DD` 실제 날짜만 값으로 낸다.
+   - 그 밖의 값(시각이 붙은 ISO 값 포함)은 `null`이고 경고 `effective_from_invalid`를 낸다. 레포는 제외하지 않는다.
+   - 한계: 시각이 붙은 값을 쓰는 문서(리뷰에서 확인한 예: harness-foundation-docs ADR-0023)는 날짜가 표시되지 않는다. 시각 형식 허용은 Owner 결정이 필요한 후속 제안이며 이번 결정에 없다.
+4. 키가 없는 문서: 값은 `null`이고 경고는 없다. 판정은 지금처럼 status 기반(`eligibility`)으로 한다. "기존 문서는 모두 `null`"이라는 가정은 사실이 아니다. 이 키를 가진 문서가 있으므로(예: 다른 docs 레포의 ADR) 구현 PR이 실제 값을 확인한다.
 5. 미래 날짜: 날짜는 표시만 한다. 날짜로 유효성을 판정하지 않으며 별도 플래그도 없다. `effective_from`은 어떤 경우에도 `eligibility`를 바꾸지 않는다(12.8 Q5).
 6. 현재 코드에는 날짜 기반 판정이 없다(`scripts/lib/knowledge-core.mjs`에 `effective_from` 처리 없음). 따라서 v2 전환이 기존 결과의 `eligibility`를 바꾸면 안 된다.
+7. 필드 계약(F4):
+
+| 위치 | 키 | 타입 | 비고 |
+|---|---|---|---|
+| `results` 항목·`excluded` 항목 | 필수 | 문자열(`YYYY-MM-DD`) 또는 `null` | 경고 코드 `effective_from_invalid`는 MCP 출력에만 나온다. CLI `warnings`는 바뀌지 않는다. |
+| 목록(manifest) | 싣지 않는다 | - | 싣으면 목록이 바뀌어 drift가 난다. |
 
 ### 12.4 coverage.state (원천 상태 5종)
 
@@ -242,7 +269,18 @@ ADR-0009 §3.1 입력 계약은 `offline: bool`(기본 false, 로컬 `origin/*` 
 - 경고 코드는 원인 코드다. 소비자 판단은 `coverage.state`로 한다.
 - 레포 상태가 `ok`가 아니면 `verified`는 `false`다.
 - CLI 전용 이름 `remote_mismatch`·`stale_clone`·`offline`은 CLI 출력에만 남는다. MCP는 이 세 값을 내지 않고, 5종 중 다른 값으로도 옮기지 않는다(12.8 Q1).
-- MCP coverage 항목은 `{state, reason, manifest_sha, verified, source_kind, source_revision}`만 쓴다. 추가 속성은 스키마가 거부한다. CLI 전용 `fetched`는 CLI 출력에만 둔다(12.8 Q7).
+- MCP coverage 항목은 `{state, reason, manifest_sha, verified, source_kind, source_revision}`만 쓴다. 추가 속성은 스키마가 거부해야 한다(12.9 N1). CLI 전용 `fetched`는 CLI 출력에만 둔다(12.8 Q7).
+
+coverage 필드 계약(F4, 6개 모두 필수):
+
+| 필드 | 타입 | 값 |
+|---|---|---|
+| `state` | 문자열 | 5종 enum 중 하나 |
+| `reason` | 문자열 또는 `null` | 원인 코드 |
+| `manifest_sha` | 문자열 또는 `null` | 고정 커밋 SHA(40자 소문자 16진수) |
+| `verified` | 불리언 | 이번 요청에서 고정했는지 |
+| `source_kind` | 문자열 | `"git"` 고정 |
+| `source_revision` | 문자열 또는 `null` | 고정 커밋 SHA(`manifest_sha`와 같은 값) |
 - `source_kind`는 지금 `"git"`만 쓴다.
 - `manifest_sha`와 `source_revision`은 같은 값인 고정 커밋 SHA다. 이름에 manifest가 있지만 manifest 파일의 해시가 아니다. 원천을 읽지 못하면 둘 다 `null`이다.
 - `output.source`(`"github"`)와 `manifest_sha` 이름은 v2에서 그대로 두고, 정리는 v3에서 한다.
@@ -250,7 +288,7 @@ ADR-0009 §3.1 입력 계약은 `offline: bool`(기본 false, 로컬 `origin/*` 
 ### 12.5 정렬
 
 1. 기본 정렬은 바꾸지 않는다. 문서 목록은 지금처럼 `id`, 그다음 `path` 사전순이다(`scripts/lib/knowledge-core.mjs:502`). 기본 출력의 v1 필드 값은 v1과 같다(버전 값과 승인된 추가 필드는 제외).
-2. 관련도 정렬(`rank`)은 이번 결정으로 열지 않는다. v2에는 `rank` 입력도 `query` 반환도 없다(12.8 Q8·Q9). 정렬은 기본 정렬 하나만 있다.
+2. 관련도 정렬(`rank`)은 이번 결정으로 열지 않는다. v2에는 `rank` 입력이 없고, 응답 `query`에도 `rank`를 넣지 않는다. 기존 `query` 객체와 필드는 v1 그대로 둔다(12.8 Q8·Q9). 정렬은 기본 정렬 하나만 있다.
 3. 관련도 정렬을 여는 날에는 그때 별도 결정과 골든을 함께 만든다. 이번 변경에는 포함되지 않는다.
 4. 관련도 점수를 어떤 신호로 계산할지는 12.6 재설계 결과를 본 뒤 정한다. 이 절은 점수 방식을 정하지 않는다.
 
@@ -280,12 +318,12 @@ RPL-604 병합 후 이름 기준(검증 위치의 서버 테스트 파일명은 
 | INV-04 | `access_scope` 집합이 비면 결과는 0건이고, `coverage`는 "접근 범위 없음"을 보고한다. | 미래 기능 필요(NOT_RUN). INV-03과 같은 설계 뒤에 정한다. | 미정 |
 | INV-05 | 원천 응답이 잘리면(truncated) 일부만으로 결과를 만들지 않고 그 원천을 `structure_error`로 제외한다. | 지금 검증 | `server/test/beta-knowledge-github.test.mjs`, `server/test/beta-knowledge-resolve.test.mjs` |
 | INV-06 | 허용 목록(또는 visibility)이 확인되지 않으면 원천을 읽지 않는다. 읽기 전 거부가 읽기 후 필터보다 우선한다. | 지금 검증(레포 단위) | `server/test/beta-knowledge-public-allowlist.test.mjs` |
-| INV-07 | 원천에서 사라진 문서는 MCP v2 `excluded`에 `source_removed`로 남긴다. 경고에만 두지 않는다. CLI 출력은 바뀌지 않는다. | v2 구현 때 검증. 현재는 경고만 있고, `scripts/test-knowledge-core.mjs`가 그 경고 동작을 고정한다. | v2 서버 테스트(구현 PR에서 추가) |
+| INV-07 | 목록에 있고 레포 상태가 `ok`인데 원천에 파일이 없는(`doc_missing`) 문서는 MCP v2 `excluded`에 `source_removed`로 남긴다. 경고에만 두지 않는다. CLI 출력은 바뀌지 않는다. 실제 GitHub 원천 삭제는 목록이 달라져 레포 전체가 `drift`로 멈추므로 이 경로로 나오지 않는다. 지금은 가짜 원천으로만 재현된다(12.8 Q6). | v2 구현 때 검증(가짜 원천 픽스처로만 재현). 현재는 경고만 있고 `scripts/test-knowledge-core.mjs`가 그 경고 동작을 고정한다. | v2 서버 테스트(구현 PR에서 추가) |
 | INV-08 | 같은 (원천, 고정 커밋 SHA, 질의)이면 같은 결과를 낸다. 시각·입력 순서에 의존하지 않는다. | 지금 검증(결정성 테스트는 PR #615(RPL-575)가 추가한다. #615가 먼저 병합되어야 한다) | `scripts/test-knowledge-source-contract.mjs` |
 | INV-09 | 어댑터 오류·응답·로그에 토큰·비밀값·서명된 URL을 넣지 않는다. | 지금 검증(개별 검사만. 금지 패턴 전역 검사는 없다) | `server/test/beta-knowledge-github.test.mjs`, `server/test/beta-knowledge-resolve.test.mjs`, `server/test/beta-knowledge-public-allowlist.test.mjs` |
 | INV-10 | 판정 코어(`judgeSnapshot`)는 파일시스템·네트워크·프로세스를 import하지 않는다. 입력은 source 객체뿐이다. | 지금 검증 | `scripts/test-knowledge-core.mjs` |
-| INV-11 | 기존 CLI 출력과 manifest 바이트가 바뀌지 않는다. | 지금 검증(부분: 키 집합·구조 기준이며 바이트 골든 스냅샷은 없다) | `scripts/test-knowledge-manifest.mjs`, `scripts/test-knowledge-resolve.mjs` |
-| INV-12 | `isIgnored`가 예외를 던지면 서버는 그 원천을 `structure_error`로 제외한다(fail-closed). CLI는 경고 후 계속한다(fail-open). 두 동작의 차이는 테스트에 명시한다. | 부분(CLI fail-open 경로 테스트가 확인되지 않았다) | `server/test/beta-knowledge-github.test.mjs`, `scripts/test-knowledge-core.mjs` |
+| INV-11 | 기존 CLI 출력과 manifest 바이트가 바뀌지 않는다. | 부분: manifest 직렬화 바이트 골든은 있다(`[core] INV-11`). CLI JSON 바이트 골든은 없다. v2 구현 PR이 전환 전에 먼저 만든다(12.9). | `scripts/test-knowledge-source-contract.mjs`(`[core] INV-11`, 약 363행) |
+| INV-12 | `isIgnored`가 예외를 던지면 서버는 그 원천을 `structure_error`로 제외한다(fail-closed). CLI는 경고 후 계속한다(fail-open). 두 동작의 차이는 테스트에 명시한다. | 부분: 서버 fail-closed 테스트는 있다. CLI fail-open 테스트(`[local-git] INV-12`, 약 254행)는 임시 디렉터리가 git 작업 트리 안이면 skip되므로 PASS로 세지 않는다. | `server/test/beta-knowledge-github.test.mjs`, `scripts/test-knowledge-source-contract.mjs` |
 | INV-13 | 출력이 `contracts/knowledge-resolve.schema.json`에 맞지 않으면 응답하지 않는다. `coverage.state`는 5종 enum이다. | 미완. 현재 테스트는 `KNOWN_GAP`으로 skip된다. skip은 PASS로 세지 않는다. 구현 PR이 skip을 활성화한다. | `server/test/beta-knowledge-source-contract.test.mjs` |
 | INV-14 | 원천이 바뀌어 같은 문서의 `revision`이 달라지면, 이전 `revision`으로 만든 인용은 "이전 버전"으로 표시한다. 새 내용을 덮어 쓴 것처럼 보이면 안 된다. | 미래 기능 필요(NOT_RUN). 인용 저장 기능이 없다. | 미정 |
 
@@ -298,7 +336,7 @@ RPL-604 병합 후 이름 기준(검증 위치의 서버 테스트 파일명은 
 
 추가 계약 규칙(표에 없는 것도 구현 테스트에 같이 넣는다):
 - 비-`ok` 레포의 항목은 `results`와 `excluded` 어디에도 없다.
-- v2 출력의 v1 필드는 이름·타입·의미가 같고, 값도 같다. 스냅샷으로 비교한다.
+- v2 출력의 v1 필드는 이름·타입·의미가 같고, 값도 같다. 스냅샷으로 비교한다. 예외: `excluded`와 `counts.excluded`에 `source_removed` 추가분이 생기고, 새 경고 `effective_from_invalid`가 생긴다.
 - `effective_from`이 없거나 형식이 틀리면 그 문서의 값은 `null`이다. 형식 오류는 경고를 낸다. git 날짜나 파일명에서 온 값은 없다.
 - 미래 `effective_from`은 `eligibility`를 바꾸지 않는다.
 - CLI JSON 골든 출력은 이 전환으로 바뀌지 않는다.
@@ -307,7 +345,7 @@ RPL-604 병합 후 이름 기준(검증 위치의 서버 테스트 파일명은 
 
 ### 12.8 결정된 질문 (2026-12-22 Owner 승인, RPL-573 코멘트 12097)
 
-- 결정 기록: `shared-ai-architecture`의 `docs/decisions/README.md`에 남긴다. 기록 PR은 https://github.com/ranikun-labs/shared-ai-architecture/pull/29 이며, 병합 전이다(12.1과 같다). 이 절 밖의 후속 항목은 RPL-604에서 다룬다.
+- 결정 기록: 12.1 4건과 함께 PR #29에 기록한다(병합 전). 위치는 `shared-ai-architecture`의 `docs/decisions/README.md`다. 이 절 밖의 후속 항목은 RPL-604에서 다룬다.
 - Q1 (5종 밖 CLI 상태): MCP `coverage.state`는 5종만 낸다. `remote_mismatch`·`stale_clone`·`offline`은 CLI 전용 이름으로 유지하고 MCP로 매핑하지 않는다. (추천 채택)
 - Q2 (CLI JSON·골든·`schema_version`): 바꾸지 않는다. CLI `schema_version`은 1이고 CLI JSON에 `effective_from`·`rank`를 넣지 않는다. (추천 채택)
 - Q3 (v1 소비자와 전환 방식): 한 번에 전환한다. (추천 채택) 전환 전 확인 결과(2026-12-22):
@@ -315,12 +353,17 @@ RPL-604 병합 후 이름 기준(검증 위치의 서버 테스트 파일명은 
   - 배포 점검 스크립트(`scripts/deploy/build-package.sh`, `server/deploy/lambda-pilot.sh`)는 도구 이름만 본다.
   - 연결된 다른 저장소의 로컬 사본 13개에서는 문서 언급만 있고 코드 호출은 없었다(작업 시점 확인이며 이 PR에서 재확인하지 않았다).
   - 저장소 밖 MCP 클라이언트는 UNKNOWN이다.
+  - 추가 확인(F7): `server/src/app.mjs:163`의 입력 오류 문구가 `tool_schema_version 1`을 고정해 쓴다. 이 문구도 소비자 목록에 든다. 구현 PR은 도구별 버전을 쓰게 바꾼다.
   - 호환 문제가 나오면 전환 방식을 다시 제안한다. 공존 기간은 없다.
 - Q4 (`effective_from` 형식 오류): 그 문서의 `effective_from`만 `null`로 두고 경고한다. 레포는 제외하지 않는다. 옛 추천("레포를 `structure_error`로 제외")을 대체한다. 바뀐 이유: 표시용 필드 하나의 형식 오류 때문에 레포 전체 결과(다른 문서 포함)를 지우지 않기 위해서다. 판정(`eligibility`)은 status 기반 그대로라 이 경우 결과가 바뀌지 않는다.
 - Q5 (미래 `effective_from`의 표시): 날짜만 표시한다. 유효성 판정과 별도 플래그는 없다. `effective_from`은 `eligibility`를 바꾸지 않는다.
-- Q6 (`doc_missing`): MCP v2 `excluded`에 `source_removed` 이유로도 남긴다. 기존 경고는 유지한다. CLI 출력은 바꾸지 않는다.
+- Q6 (`doc_missing`): MCP v2 `excluded`에 `source_removed` 이유로도 남긴다. 대상은 `doc_missing`(레포 상태 `ok`, 목록에는 있고 원천에 파일이 없는 문서)으로 한정한다. 기존 경고는 유지한다. CLI 출력은 바꾸지 않는다.
+  - 한계: 실제 GitHub 원천에서 문서를 지우면 목록이 달라져 레포 전체가 `drift`로 먼저 멈추므로 `source_removed`는 나오지 않는다. 지금은 가짜 원천으로만 재현된다.
+  - drift인 레포에서 삭제 문서를 보여 주는 안은 승인되지 않은 별도 제안이다.
+  - 항목 값: `id`·`path`·`title`·`status`는 목록 값을 쓰고, 목록에 없으면 `title`·`status`는 `null`이다. `type`은 스키마 enum(`spec`·`adr`·`decision`·`history`)이어야 하므로 목록에서 정할 수 없으면 항목을 만들지 않는다(구현 PR이 확정). 기존 `excluded`와 같은 `types`·`topic` 필터를 적용한다. `verified`는 `true`다(레포 `ok` 조건).
+  - v1 필드 값 동일 규칙의 예외: `excluded`와 `counts.excluded`에 `source_removed` 추가분이 생기고, 새 경고 `effective_from_invalid`가 생긴다.
 - Q7 (coverage 필드): MCP coverage 항목은 `{state, reason, manifest_sha, verified, source_kind, source_revision}`로 고정하고 추가 속성을 거부한다. CLI 전용 `fetched`는 CLI에만 둔다.
-- Q8·Q9 (정렬과 `rank`): 기본 정렬만 둔다. `rank` 입력과 `query` 반환은 없다. 본문 검색은 현재 동작을 유지한다.
+- Q8·Q9 (정렬과 `rank`): 기본 정렬만 둔다. `rank` 입력은 없고, 응답 `query`에도 `rank`를 넣지 않는다. 기존 `query` 객체와 필드는 v1 그대로 둔다. 본문 검색은 현재 동작을 유지한다.
 
 확인된 차이(배경, 결정 아님):
 - 차이 A (CLI 전용 상태 3종, 5종 밖): `remote_mismatch`(`scripts/lib/knowledge-resolve.mjs:156`, `:160`), `stale_clone`(`:173`), `offline`(`:176`). 서버는 이 값을 내지 않는다(Q1).
@@ -333,7 +376,9 @@ RPL-604 병합 후 이름 기준(검증 위치의 서버 테스트 파일명은 
 - 병합 단위: **스키마와 서버 전환은 같은 PR에서 한 번에 병합한다.** 스키마만 먼저 병합하지 않는다.
   - 이유: 서버는 모든 응답을 계약 스키마로 검사한다(`outputErrors`, `server/src/tools/knowledge-resolve.mjs`). 스키마만 먼저 병합하면 서버는 아직 v1 응답을 내고, 그 응답이 v2 스키마로 검사되어 모든 응답이 거부된다.
 - 골든 두 종:
-  - CLI JSON은 전환 전후 바이트 동일이다.
-  - MCP 출력은 v1 필드 값이 동일하다. 버전 값과 승인된 추가 필드는 제외한다.
+  - CLI JSON은 전환 전후 바이트 동일이다. 현재 저장소에는 CLI JSON 바이트 골든이 없다(manifest 바이트 골든만 있다). v2 구현 PR은 전환 전에 CLI JSON 골든을 먼저 만든다.
+  - MCP 출력은 v1 필드 값이 동일하다. 버전 값, 승인된 추가 필드, 그리고 12.7의 예외(`excluded`·`counts.excluded`의 `source_removed` 추가분, 새 경고 `effective_from_invalid`)는 제외한다.
+- 스키마 검사기(N1): `server/src/tools/json-schema-lite.mjs`는 `additionalProperties`를 불리언 `false`일 때만 검사한다. `coverage`처럼 레포 id가 키인 객체에 객체형 `additionalProperties`를 주면 검사하지 않는다. 구현 PR이 검사기를 확장하지 않으면 5종 enum과 추가 속성 거부가 실제로 강제되지 않는다. 검사기 확장을 구현 PR 범위에 넣는다.
+- 버전 고정 문구(F7): `server/src/app.mjs:163`의 입력 오류 문구가 `tool_schema_version 1`을 고정해 쓴다. 구현 PR은 도구별 버전을 쓰게 한다.
 - 5종 밖 값이 생기면 스키마 버전을 올린다. 조용히 추가하지 않는다.
 - 전환 위험: 버전 값을 `const: 1`로 검사하는 v1 소비자는 전환 순간 거부된다(12.8 Q3). 공존 기간이 없으므로 PR 설명에 소비자 영향을 적는다.
