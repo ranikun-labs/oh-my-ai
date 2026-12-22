@@ -289,7 +289,7 @@ else process.exit(1);
     assert.equal(v(HEAD, HEAD).ok, true);
   });
   check("main 없음: base 가 main 인 승격은 거부한다", () => denied(guard({ main: "absent", base: "main" }), /Owner 확인 대상/));
-  check("main 없음: 보호 경로는 거부한다", () => denied(guard({ main: "absent", file: PROTECTED }), /Owner/));
+  check("main 없음: 보호 경로는 거부한다", () => denied(guard({ main: "absent", file: PROTECTED }), /Owner 확인 경로\(scripts\/lib\/jira-tracking-guard\.mjs\)가 바뀌었지만/));
   check("main 없음: HEAD 불일치는 거부한다", () => denied(guard({ main: "absent", headSha: OLD }), /HEAD 가 바뀌었습니다/));
   check("main 없음: 검수 필수 저장소에 기록이 없으면 거부한다", () => denied(guard({ main: "absent" }, { mode: "required" }), /검수 기록이 없습니다/));
 
