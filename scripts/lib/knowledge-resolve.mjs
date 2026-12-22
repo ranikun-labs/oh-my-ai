@@ -140,6 +140,27 @@ export function missingCloneGuide(missing, total, root) {
   ].join("\n");
 }
 
+// show 가 받는 문서 id 모양. show 의 인자 검사와 아래 안내가 같은 규칙을 쓴다(셸 특수문자·공백이 없다).
+export const SHOW_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const GROUP_ORDER = ["effective", "partial", "uncertain", "draft"];
+
+// 결과가 있을 때 본문을 여는 명령을 알린다(RPL-608). 조회만 하고 본문을 읽지 않은 채 답하는 일을 줄인다.
+// 화면에 맨 위로 보이는 결과를 고른다(text 는 판정별 묶음 순서). show 로 열 수 없는 결과면 null.
+// 이번 조회와 같은 저장소·초안·오프라인·위치 조건을 붙여 같은 문서가 열리게 한다. 원격 주소는 넣지 않는다.
+export function showHint(results, opts, root) {
+  const top = opts.format === "text"
+    ? GROUP_ORDER.map(g => results.find(r => r.eligibility === g)).find(Boolean)
+    : results[0];
+  // 제어 문자가 든 위치는 한 줄 명령으로 안전하게 보여 줄 수 없다.
+  if (!top || !SHOW_ID_RE.test(top.id) || /\.md$/i.test(top.id) || /\p{Cc}/u.test(root)) return null;
+  const parts = ["ohmyai knowledge show", top.id, "--repos", top.repo];
+  if (opts.includeDraft) parts.push("--include-draft");
+  if (opts.offline) parts.push("--offline");
+  if (root !== DEFAULT_ROOT) parts.push("--root", shellQuote(root));
+  parts.push("--format text");
+  return `본문을 읽어야 근거로 쓸 수 있다(이 목록은 본문이 아니다). 맨 위 결과의 본문 읽기:\n  ${parts.join(" ")}`;
+}
+
 // doctor 용 읽기 전용 점검: 등록된 docs 레포가 찾는 위치에 받아져 있는지 파일 존재만 본다.
 // git·네트워크를 쓰지 않는다. 최신 여부·원격 일치는 resolve 가 판정한다.
 export function docsRootReport(env = process.env, cwd = process.cwd()) {
@@ -347,6 +368,9 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
   };
   // JSON stdout 은 기존과 같게 두고 안내는 stderr 로만 낸다(경고 문자열을 비교하는 소비자를 깨지 않는다).
   const guide = missingCloneGuide(missing, selected.length, root);
+  // 본문 읽기 안내는 모든 형식에서 stderr 로만 낸다. 출력을 앞부분만 잘라 읽어도 보이도록 결과보다 먼저 낸다.
+  const hint = showHint(results, opts, root);
+  if (hint) err(hint);
   out(opts.format === "json" ? JSON.stringify(doc, null, 2) : renderText(doc, guide));
   if (guide && opts.format === "json") err(guide);
   return 0;

@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { showHint } from "./lib/knowledge-resolve.mjs";
 import { readBlob, runKnowledgeShow, shellQuote } from "./lib/knowledge-show.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -288,6 +289,72 @@ test("클론 없음 안내: 문서를 못 찾으면 text 는 stdout, json 은 st
   assert.equal(JSON.stringify(j.doc).includes("git clone"), false);
   assert.ok(j.err.includes(cmd), j.err);
   assert.doesNotMatch(t.out + t.err + j.err, /s3cret/);
+});
+
+// --- resolve 의 본문 읽기 안내 ---
+function resolve(rootDir, args, env = {}) {
+  const r = spawnSync(process.execPath, [CLI, "knowledge", "resolve", "--offline", ...args], {
+    encoding: "utf8", env: { ...process.env, OHMYAI_KNOWLEDGE_REPO_CONFIG: configFor(rootDir), OHMYAI_DOCS_ROOT: "", ...env },
+  });
+  return { code: r.status, out: r.stdout, err: r.stderr };
+}
+const hintCommand = err => /^ {2}(ohmyai knowledge show .*)$/m.exec(err)?.[1];
+// 안내에 나온 글자를 그대로 셸에 넣는다. ohmyai 만 이 저장소의 CLI 로 잇는다.
+function runHint(rootDir, command) {
+  assert.ok(command, "안내 명령이 없다");
+  const r = spawnSync("sh", ["-c", `ohmyai() { "$NODE_BIN" "$CLI" "$@"; }\n${command}`], {
+    encoding: "utf8", cwd: base,
+    env: { ...process.env, NODE_BIN: process.execPath, CLI, OHMYAI_KNOWLEDGE_REPO_CONFIG: configFor(rootDir), OHMYAI_DOCS_ROOT: "" },
+  });
+  return { code: r.status, out: r.stdout, err: r.stderr };
+}
+
+test("resolve 안내: 모든 형식에서 맨 위 결과의 본문을 여는 명령을 stderr 로만 내고, 그 명령이 실제로 본문을 연다", () => {
+  for (const format of ["json", "text"]) {
+    const r = resolve(root, ["--topic", "ADR-0030", "--format", format, "--root", root]);
+    assert.equal(r.code, 0, r.err);
+    assert.doesNotMatch(r.out, /본문을 읽어야|knowledge show/);
+    assert.match(r.err, /본문을 읽어야 근거로 쓸 수 있다/);
+    const command = hintCommand(r.err);
+    // 같은 id 가 docs-a·docs-c 에 있어도 저장소를 지정하므로 하나로 열린다.
+    assert.equal(command, `ohmyai knowledge show ADR-0030 --repos docs-a --offline --root '${root}' --format text`);
+    const opened = runHint(root, command);
+    assert.equal(opened.code, 0, opened.out + opened.err);
+    assert.match(opened.out, /# ADR-0030 A쪽/);
+  }
+});
+
+test("resolve 안내: 공백·따옴표·셸 특수문자가 든 위치와 환경 변수 위치, 초안도 그대로 열린다", () => {
+  const odd = path.join(base, "ro ot'; touch HINT_PWNED; $(touch HINT_PWNED) #");
+  makeRepo(odd, "docs-odd", { "adr/ADR-0001-x.md": doc({ id: "ADR-0001", type: "adr", status: "draft" }, "ADR-0001 초안 본문") });
+  const r = resolve(odd, ["--include-draft"], { OHMYAI_DOCS_ROOT: odd });
+  const opened = runHint(odd, hintCommand(r.err));
+  assert.equal(opened.code, 0, opened.out + opened.err);
+  assert.match(opened.out, /# ADR-0001 초안 본문/);
+  assert.equal(fs.existsSync(path.join(base, "HINT_PWNED")), false);
+});
+
+test("resolve 안내: 결과가 0건이거나 저장소에 접근하지 못하면 내지 않는다", () => {
+  const none = resolve(root, ["--topic", "없는주제어", "--root", root]);
+  assert.equal(none.code, 0);
+  assert.equal(none.err, "");
+  const gone = path.join(base, "root-hint-gone");
+  fs.mkdirSync(gone);
+  writeConfig(gone, [["docs-gone", "https://user:s3cret@example.com/o/docs-gone?token=t0k"]]);
+  for (const format of ["json", "text"]) {
+    const r = resolve(gone, ["--root", gone, "--format", format]);
+    assert.equal(r.code, 0);
+    assert.doesNotMatch(r.err, /knowledge show/);
+    assert.doesNotMatch(r.out + r.err, /s3cret|t0k/);
+  }
+});
+
+test("resolve 안내: text 는 화면 맨 위 결과를 고르고, show 가 받지 않는 id·제어 문자 위치면 내지 않는다", () => {
+  const results = [{ id: "ADR-1", repo: "x", eligibility: "uncertain" }, { id: "ADR-2", repo: "x", eligibility: "effective" }];
+  assert.match(showHint(results, { format: "json" }, "/r"), /show ADR-1 /);
+  assert.match(showHint(results, { format: "text" }, "/r"), /show ADR-2 /);
+  for (const id of ["a b", "$(x)", "a;b", "-x", "a/b", "x.md", "한글"]) assert.equal(showHint([{ id, repo: "x" }], { format: "json" }, "/r"), null, id);
+  assert.equal(showHint(results, { format: "json" }, "/r\nx"), null);
 });
 
 test("readBlob 은 없는 저장소·객체에서 null 을 돌려준다(F5)", () => {
