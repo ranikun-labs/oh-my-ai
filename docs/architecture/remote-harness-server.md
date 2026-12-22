@@ -832,6 +832,7 @@ RPL-499 호환 PR은 dev·main을 CI·보호·자율 병합 경로에 미리 추
 - 기본 브랜치 변경(GitHub 설정)과 ruleset 조정은 Owner가 한다. AI는 저장소 설정을 바꾸지 않는다.
 - 열린 PR의 base를 `master`에서 `dev`로 옮긴 뒤 병합 순서를 확인한다.
 - 설치·업데이트 기준을 `main`으로 바꾼다: `scripts/lib/oh-my-ai-facade.mjs`의 `DEFAULT_BRANCH`와 `update` 기본 ref(`origin/master`), `scripts/lib/session-start-auto-update.mjs`의 fast-forward 기준(`origin/master`).
+  - 예외(2026-12-22 Owner 결정, RPL-481): Cloud 자동 갱신(`session-start-auto-update.mjs`)의 기준은 `dev`로 먼저 바꿨다. `dev`는 내부 개발용 임시 갱신 채널이며, `main` 안정 릴리스 전환은 별도 Owner 결정이다. 위 `session-start-auto-update.mjs` 항목은 `main`이 아니라 이 결정으로 대체된다. `oh-my-ai-facade.mjs`와 외부 사용자 설치 기준은 이번에 바꾸지 않았다.
 - 설치 안내 URL을 `main`으로 바꾼다: `skills/dev-main-flow/SKILL.md`의 `blob/master` 링크와 README 설치 가이드의 raw 링크.
 - 검수 신뢰 기준을 바꾼다: `scripts/lib/merge-boundary.mjs`의 `BASE_REF`(현재 값 `origin/dev`)는 병합 판정이 정책 파일을 읽는 신뢰 출처다(RPL-401로 영수증 체계는 제거됨). 값을 바꾸는 것은 보호 파일 변경이므로 Owner 확인 후 바꾼다.
 - `baseline-all-tests.yml`의 `git branch --force master origin/master`는 fixture가 master를 찾는 동안 그대로 둔다. 전환 후 기본 ref 기반으로 바꾸되 master fallback을 남긴다.

@@ -450,6 +450,41 @@ test("detached + managed + clean + ancestor: moves to origin tip, runs install o
   assert.equal(state.install_status, "running");
 });
 
+// Owner 결정(2026-12-22, RPL-481): Cloud 자동 갱신 기준은 dev 다. 기본값(targetBranch 미지정)으로 dev 끝까지 따라가고 main·master 는 따라가지 않는다.
+test("detached + managed + default target: follows remote dev tip, not main (RPL-481 Owner decision)", () => {
+  const f = manage(detachedFixture("detached-dev-default"));
+  const base = head(f);
+  // 원격 dev 를 만든 뒤 main 을 더 앞으로 민다. 기본 대상이 dev 라면 dev 끝으로만 가야 한다.
+  git(f.seed, ["checkout", "-q", "-b", "dev"]);
+  fs.writeFileSync(path.join(f.seed, "VERSION"), "dev-channel\n");
+  git(f.seed, ["commit", "-qam", "dev channel"]);
+  git(f.seed, ["push", "-q", "origin", "dev"]);
+  const devTip = git(f.seed, ["rev-parse", "HEAD"]);
+  git(f.seed, ["checkout", "-q", "main"]);
+  advanceRemote(f);
+  const mainTip = git(f.seed, ["rev-parse", "HEAD"]);
+  assert.notEqual(devTip, mainTip);
+  const calls = [];
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, runInstall: fakeInstall(calls) });
+  assert.equal(out.applied, true, "must move to origin/dev");
+  assert.equal(head(f), devTip, "HEAD must be the remote dev tip");
+  assert.notEqual(head(f), mainTip, "must not follow main");
+  assert.notEqual(head(f), base);
+  assert.deepEqual(calls, [["install-shared"]]);
+});
+
+test("detached + managed + default target: remote dev missing → HEAD kept, nothing installed (fetch failure keeps the existing version)", () => {
+  const f = manage(detachedFixture("detached-dev-missing"));
+  const before = head(f);
+  advanceRemote(f); // main 만 있고 dev 는 없다. main 으로 이동하면 실패다.
+  const calls = [];
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, runInstall: fakeInstall(calls) });
+  assert.equal(out.applied, false);
+  assert.equal(head(f), before, "existing HEAD must be preserved");
+  // 설치 확정 기록이 없는 체크아웃은 HEAD가 그대로여도 설치를 다시 시도한다(기존 계약). 이 테스트는 이동 여부만 본다.
+  assert.equal(calls.length <= 1, true);
+});
+
 test("detached + clean: installs dev-main-flow only when it was installed before", () => {
   const f = manage(detachedFixture("detached-devflow"));
   advanceRemote(f);

@@ -11,7 +11,8 @@ import { fileURLToPath } from "node:url";
  *  - 브랜치 경로(기존): 기본 브랜치를 체크아웃한 로컬 설치. `git fetch` + `git merge --ff-only @{u}`.
  *  - detached 관리 체크아웃 경로(Cloud 개인 환경): HEAD가 분리(detached)된 체크아웃. 작업 트리가 깨끗하고
  *    하네스가 관리한다고 기록된 HEAD(managed-head, recordManagedHead 참고)와 현재 HEAD가 같고, 작업 트리가 깨끗하며
- *    HEAD가 원격 master의 조상일 때만 `git checkout --detach origin/master`로 옮긴다(fast-forward와 같은 의미).
+ *    HEAD가 원격 dev의 조상일 때만 `git checkout --detach origin/dev`로 옮긴다(fast-forward와 같은 의미).
+ *    기준 브랜치 dev는 내부 개발용 임시 갱신 채널이다(Owner 결정 2026-12-22, RPL-481). main 안정 릴리스 전환은 별도 Owner 결정이다.
  *    사람이 다른 SHA로 고정했거나 기록이 없으면 옮기지 않는다.
  *    갱신 후에는 설치 명령을 백그라운드로 다시 실행한다(아래 runSetupInstall 참고).
  * 실패·타임아웃·오프라인은 모두 조용히 건너뛰고 세션을 막지 않는다.
@@ -20,7 +21,8 @@ import { fileURLToPath } from "node:url";
 export const AUTO_UPDATE_ENV = "OH_MY_AI_AUTO_UPDATE";
 export const AUTO_UPDATE_THROTTLE_MS = 6 * 60 * 60 * 1000;
 export const AUTO_UPDATE_GIT_TIMEOUT_MS = 3000;
-export const AUTO_UPDATE_TARGET_BRANCH = "master";
+// dev 는 내부 개발용 임시 갱신 채널이다(Owner 결정 2026-12-22, RPL-481). main 안정 릴리스 전환은 별도 Owner 결정이다.
+export const AUTO_UPDATE_TARGET_BRANCH = "dev";
 export const AUTO_UPDATE_INSTALL_LOG = "auto-update-install.log";
 
 const STAMP_FILE = "auto-update-last-attempt";
@@ -48,7 +50,7 @@ const NONE = Object.freeze({ applied: false, message: "" });
  *
  * @param {{env?: Record<string,string|undefined>, now?: number, gitTimeoutMs?: number, canonicalOrigin?: string,
  *   targetBranch?: string, runInstall?: (ctx: {repo: string, env: Record<string,string|undefined>, steps: string[], logPath: string}) => string}} [options]
- *   `targetBranch` 는 detached 경로가 따라갈 원격 브랜치(기본 master). `runInstall` 은 테스트가 설치 실행을 대체할 때만 넘긴다.
+ *   `targetBranch` 는 detached 경로가 따라갈 원격 브랜치(기본 dev). `runInstall` 은 테스트가 설치 실행을 대체할 때만 넘긴다.
  * @returns {{applied: boolean, message: string}}
  */
 export function runSessionStartAutoUpdate({
