@@ -37,39 +37,73 @@ const SOURCE_REF = branchRef(EPIC_SYNC_SOURCE);
 const COMPARE_PAGE = 100;
 const COMPARE_MAX_PAGES = 10;
 
-// dev 에 아직 없는 커밋 SHA 전체. 개수가 맞지 않거나 너무 많으면 throw 한다(호출자는 판정 불가로 거부한다).
-async function unmergedCommits(gh, repo, to) {
-  const page = async (n) => JSON.parse(await gh([`repos/${repo}/compare/${SOURCE_REF}...${to}?per_page=${COMPARE_PAGE}&page=${n}`, "--jq", "{total: .total_commits, shas: [.commits[].sha]}"]));
+const COMPARE_FILES_LIMIT = 300; // compare 응답의 files 상한. 이 수에 닿으면 잘렸을 수 있다.
+const EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+const MOVED_FILE_MIN_LINES = 10; // 경로가 다른 새 파일은 이보다 짧으면 흔한 내용일 수 있어 같은 작업으로 보지 않는다.
+// PR 파일 목록의 열: 이름, 이전 이름, blob SHA, 상태. 훅과 pr-finish 가 같은 값을 쓴다.
+export const PR_FILES_JQ = '.[] | [.filename, (.previous_filename // ""), (.sha // ""), (.status // "")] | @tsv';
+
+// dev 에 아직 없는 커밋(SHA, 원저작 정보)과 dev 대비 변경 파일. 커밋 개수가 맞지 않거나 너무 많으면 throw 한다(호출자는 판정 불가로 거부한다).
+async function unmergedWork(gh, repo, to) {
+  const jq = "{total: .total_commits, commits: [.commits[] | {sha, by: .commit.author.email, at: .commit.author.date}], files: (if .files then [.files[] | {path: ([.filename] | @tsv), blob: .sha, status, additions, changes}] else null end)}";
+  const page = async (n) => JSON.parse(await gh([`repos/${repo}/compare/${SOURCE_REF}...${to}?per_page=${COMPARE_PAGE}&page=${n}`, "--jq", jq]));
   const first = await page(1);
   if (!Number.isInteger(first?.total) || first.total < 0 || first.total > COMPARE_PAGE * COMPARE_MAX_PAGES) throw new Error("비교 응답 형식 오류 또는 상한 초과");
   const rest = await Promise.all(Array.from({ length: Math.max(0, Math.ceil(first.total / COMPARE_PAGE) - 1) }, (_, i) => page(i + 2)));
-  const shas = new Set([first, ...rest].flatMap((r) => r.shas));
-  if (shas.size !== first.total || [...shas].some((s) => typeof s !== "string" || !SHA_RE.test(s))) throw new Error("비교 커밋 목록이 완전하지 않음");
-  return shas;
+  const commits = [first, ...rest].flatMap((r) => r.commits);
+  if (commits.some((c) => !SHA_RE.test(c?.sha ?? "") || !c.by || !c.at)) throw new Error("비교 커밋 형식 오류");
+  const shas = new Set(commits.map((c) => c.sha));
+  if (shas.size !== first.total) throw new Error("비교 커밋 목록이 완전하지 않음");
+  return { shas, authored: new Set(commits.map((c) => `${c.by} ${c.at}`)), files: first.files };
 }
 
 // Owner 확인으로 등록된 에픽마다, dev 에 아직 없는 에픽 커밋이 head 에 들어 있는지 읽는다(브랜치 이름이 아니라 커밋 이력으로 판정).
-// 공통 조상 하나가 아니라 "dev 에 없는 커밋" 두 목록의 교집합을 쓴다. 양쪽이 dev 를 따로 병합하면 공통 조상이 여러 개라 하나만으로는 놓칠 수 있다.
-// 값: { state: "read", contains } | { state: "missing" }(브랜치 없음 확인) | null(읽기 실패).
+// 공통 조상 하나가 아니라 "dev 에 없는 커밋" 두 목록을 비교한다. 양쪽이 dev 를 따로 병합하면 공통 조상이 여러 개라 하나만으로는 놓칠 수 있다.
+// 커밋 SHA 와 원저작 정보(author 이메일·시각) 중 하나가 같으면 같은 커밋으로 본다.
+// 값: { state: "read", contains, files }(files 는 내용 판정용, applyEpicContent 가 쓴다) | { state: "missing" }(브랜치 없음 확인) | null(읽기 실패).
 export async function readEpicHistory(gh, repo, head, epics) {
   if (epics.length === 0) return {};
-  const headCommits = unmergedCommits(gh, repo, head).catch(() => null);
+  const headWork = unmergedWork(gh, repo, head).catch(() => null);
   const one = async (epic) => {
     try {
-      const [refs, epicCommits, mine] = await Promise.all([
+      const [refs, work, mine] = await Promise.all([
         Promise.resolve(gh([`repos/${repo}/git/matching-refs/heads/${epic}`])).then((t) => JSON.parse(t)),
-        unmergedCommits(gh, repo, branchRef(epic)).catch(() => null),
-        headCommits,
+        unmergedWork(gh, repo, branchRef(epic)).catch(() => null),
+        headWork,
       ]);
       if (!Array.isArray(refs)) return null;
       if (!refs.some((r) => r?.ref === `refs/heads/${epic}`)) return { state: "missing" };
-      if (!epicCommits || !mine) return null;
-      return { state: "read", contains: [...epicCommits].some((s) => mine.has(s)) };
+      if (!work || !mine) return null;
+      const contains = [...work.shas].some((v) => mine.shas.has(v)) || [...work.authored].some((v) => mine.authored.has(v));
+      return { state: "read", contains, files: work.files };
     } catch {
       return null;
     }
   };
   return Object.fromEntries(await Promise.all(epics.map(async (epic) => [epic, await one(epic)])));
+}
+
+// 이력 사실에 변경 내용 판정을 더한다. PR 파일 하나라도 에픽의 dev 대비 변경 파일과 내용(blob)이 같으면 contains 로 본다.
+// 삭제된 파일과 빈 파일은 근거로 쓰지 않는다. 경로가 다르면 에픽이 실제로 바꾼 파일이고 흔한 짧은 새 파일이 아닐 때만 본다.
+// 반환 값: { state: "read", contains, complete }. complete 가 false 면 어느 한쪽 파일 목록을 끝까지 확인하지 못한 것이다.
+export function applyEpicContent(epicHistory, filesText) {
+  if (!epicHistory || typeof epicHistory !== "object") return null;
+  const usable = (f) => f.status !== "removed" && f.blob !== EMPTY_BLOB;
+  const known = (f) => f?.status === "removed" || (SHA_RE.test(f?.blob ?? "") && Boolean(f.status));
+  const prFiles = String(filesText ?? "").split("\n").filter(Boolean).map((line) => {
+    const [name, , blob, status] = line.split("\t");
+    return { path: name, blob, status };
+  });
+  return Object.fromEntries(Object.entries(epicHistory).map(([epic, h]) => {
+    if (h?.state !== "read") return [epic, h];
+    const list = Array.isArray(h.files) ? h.files : [];
+    const complete = Array.isArray(h.files) && list.length < COMPARE_FILES_LIMIT && list.every(known) && prFiles.length > 0 && prFiles.every(known);
+    const mine = list.filter(known).filter(usable);
+    const same = new Set(mine.map((f) => `${f.path}\t${f.blob}`));
+    const moved = new Set(mine.filter((f) => (f.status === "added" ? f.additions >= MOVED_FILE_MIN_LINES : f.changes > 0)).map((f) => f.blob));
+    const content = prFiles.filter(known).filter(usable).some((f) => same.has(`${f.path}\t${f.blob}`) || moved.has(f.blob));
+    return [epic, { state: "read", contains: h.contains === true || content, complete }];
+  }));
 }
 
 // 에픽이 base 일 때만 읽는다. 실패하면 null 이고, 에픽 대상 병합은 다시 실행하도록 거부된다.
@@ -144,7 +178,7 @@ export async function readAll(repo, pr, sha, budgetMs, epics = []) {
   // 2차(동시): 첫 PR 상세의 base·head SHA 로 비교를 읽고, 같은 PR 의 파일 목록을 읽는다. base 가 에픽이면 동기화 사실도 읽는다(RPL-629).
   const [compare, files, epicSync] = await Promise.allSettled([
     gh([`${base}/compare/${before.value.base.sha}...${before.value.head.sha}`, "--jq", ".status"]).then((t) => t.trim()),
-    gh([`${base}/pulls/${pr}/files`, "--paginate", "--jq", '.[] | [.filename, (.previous_filename // "")] | @tsv']),
+    gh([`${base}/pulls/${pr}/files`, "--paginate", "--jq", PR_FILES_JQ]),
     readEpicSync(gh, repo, before.value),
   ]);
   if (compare.status !== "fulfilled" || files.status !== "fulfilled") {
