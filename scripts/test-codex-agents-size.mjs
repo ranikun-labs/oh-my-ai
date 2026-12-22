@@ -29,6 +29,11 @@ const MUST_KEEP = [
   "## Git / GitHub 작업 원칙",
   "## 문서 산출물 추적 정책",
 ];
+// Single lines that must sit before the boundary: the truncation notice and the
+// merge-approval rules. Checked by line because their section heading alone
+// would still pass if the block were deleted or moved to a detail section.
+const NOTICE = "마지막 절 `## ";
+const MUST_KEEP_LINES = [NOTICE, "  - **보고만 하는 병합", "    - Owner 확인 대상은 "];
 const DETAIL_BOUNDARY = "## 품질 기준";
 // Quality lines with no full equivalent in the must-keep part. They sit right
 // after the boundary, so only the real cap applies, not the 1 KiB margin.
@@ -72,6 +77,21 @@ const boundary = lineStart(DETAIL_BOUNDARY);
 if (boundary < 0) failures.push(`상세 절 경계가 없다: ${DETAIL_BOUNDARY}`);
 else if (boundary <= previous) failures.push(`상세 절 경계가 필수 항목 앞에 있다: ${DETAIL_BOUNDARY}`);
 else if (boundary > SAFE_BYTES) failures.push(`필수 영역 끝(${boundary})이 ${SAFE_BYTES}바이트를 넘는다`);
+
+for (const item of MUST_KEEP_LINES) {
+  const start = lineStart(item);
+  if (start < 0) failures.push(`필수 줄이 없다: ${item}`);
+  else if (boundary >= 0 && start > boundary) failures.push(`필수 줄이 상세 절 뒤에 있다: ${item}`);
+}
+
+// The notice tells readers which last section to look for, so it must name the real one.
+const lastHeading = text.split("\n").filter((l) => l.startsWith("## ")).at(-1) ?? "";
+for (const line of text.split("\n").filter((l) => l.startsWith(NOTICE))) {
+  const named = line.split("`")[1];
+  if (lastHeading !== named && !lastHeading.startsWith(`${named} — `)) {
+    failures.push(`안내문의 마지막 절(${named})이 실제 마지막 절(${lastHeading})과 다르다`);
+  }
+}
 
 for (const item of DELIVERED_LINES) {
   const startChar = lineStartChar(item);
