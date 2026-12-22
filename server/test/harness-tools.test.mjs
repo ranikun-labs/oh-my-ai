@@ -5,6 +5,7 @@
 // Host가 실제로 이 도구를 고르는지는 증명하지 않는다 (MCP는 호출을 강제할 수 없다).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,7 +23,9 @@ import { ToolBusyError, TECH_HIVE_RESOURCE_LIMITS } from "../src/tools/tech-hive
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
 const NAMES = ["harness_route", "harness_procedure", "harness_check"];
-const PROCEDURE_IDS = ["f1_report", "korean_writing", "dev_main_flow", "senior_preflight", "f4_goal_closure_basic", "runtime_support"];
+const DEV_PROCEDURE_IDS = ["f1_report", "korean_writing", "dev_main_flow", "senior_preflight", "f4_goal_closure_basic", "runtime_support"];
+const EVERYDAY_IDS = ["easy_explain", "polish_korean", "method_check", "fact_check", "compare_options"];
+const PROCEDURE_IDS = [...DEV_PROCEDURE_IDS, ...EVERYDAY_IDS];
 const readRepo = rel => fs.readFileSync(path.join(REPO, rel), "utf8");
 
 // 숨김 스킬 픽스처: 이 스킬과 연결된 절차는 추천에서 빠져야 한다. 실제 색인과 무관하게 주입한다.
@@ -88,7 +91,7 @@ describe("harness_route 입력 검증", () => {
 describe("harness_route 절차 연결 (추천은 실제 제공 절차만)", () => {
   const run = (request, extra = {}) => route.runHarnessRoute({ request, ...extra }, { hiddenSkills: HIDDEN_FIXTURE });
 
-  test("후보는 최대 3개이고, 모든 후보는 harness_procedure enum 6개 중 하나이며 callable이다", () => {
+  test("후보는 최대 3개이고, 모든 후보는 harness_procedure enum 중 하나이며 callable이다", () => {
     // RPL-113: 고위험 F4 절차는 후보에서 빠지므로(묵시 실행 금지), 일치 3개 절차를 쓴다.
     // D-m01: 상한 적용 전 일치가 4개 이상인 입력이어야 상한이 실제로 자른다(senior는 픽스처에서 숨김이라 제외).
     const request = "PR 검수하고 개발 결과 보고하고 한국어로 번역하고 런타임 지원 여부도 봐 줘";
@@ -246,7 +249,7 @@ describe("harness_procedure", () => {
     assert.ok(proc.validateToolInput({ procedure: "f1_report", x: 1 }).length > 0);
     assert.ok(proc.validateToolInput({}).length > 0);
   });
-  test("6개 절차 모두 계약 형식의 출력을 준다 (route 필드는 노출하지 않는다)", () => {
+  test("모든 절차가 계약 형식의 출력을 준다 (route 필드는 노출하지 않는다)", () => {
     for (const procedure of PROCEDURE_IDS) {
       const out = proc.runHarnessProcedure({ procedure }, { capabilities: { runtimes: {} } });
       assert.deepEqual(proc.outputErrors(out), [], `${procedure} 출력 계약 위반`);
@@ -286,6 +289,103 @@ describe("harness_procedure", () => {
     const out = proc.runHarnessProcedure({ procedure: "runtime_support" }, { capabilities: big });
     assert.ok(out.limits.length <= 2 + 100, "정적 제약 2개와 동적 상한 100개를 넘었다");
     assert.ok(out.limits.every(l => l.length <= 300));
+  });
+});
+
+describe("일상 질문용 절차 5개 (RPL-628)", () => {
+  const summaries = proc.loadProcedureSummaries();
+  const devOnly = { ...summaries, procedures: Object.fromEntries(DEV_PROCEDURE_IDS.map(id => [id, summaries.procedures[id]])) };
+  const everydayOf = out => out.candidates.filter(c => EVERYDAY_IDS.includes(c.procedure));
+
+  test("계약 enum 두 개, 도구 목록, 요약 파일의 절차 이름이 모두 같다", () => {
+    const sorted = [...PROCEDURE_IDS].sort();
+    assert.deepEqual([...proc.PROCEDURES].sort(), sorted);
+    assert.deepEqual([...proc.EVERYDAY_PROCEDURES].sort(), [...EVERYDAY_IDS].sort());
+    assert.deepEqual(Object.keys(summaries.procedures).sort(), sorted);
+    assert.deepEqual([...proc.loadToolContract().input.properties.procedure.enum].sort(), sorted);
+    assert.deepEqual([...route.loadToolContract().output.properties.candidates.items.properties.procedure.enum].sort(), sorted);
+  });
+  test("다섯 절차의 첫 단계는 같은 안전 확인이고, 고위험 한계를 가진 절차는 그 한계를 유지한다", () => {
+    const first = EVERYDAY_IDS.map(procedure => proc.runHarnessProcedure({ procedure }).steps[0]);
+    assert.equal(new Set(first).size, 1, "안전 확인 문장이 절차마다 다르다");
+    for (const word of ["안전 확인", "먼저", "건강", "법률", "투자", "일반 정보", "확인할 곳", "전문가에게 물을 질문", "119"]) {
+      assert.ok(first[0].includes(word), `안전 확인에 '${word}'가 없다`);
+    }
+    for (const id of EVERYDAY_IDS) assert.ok(proc.runHarnessProcedure({ procedure: id }).limits.length > 0);
+    for (const id of ["easy_explain", "method_check", "fact_check", "compare_options"]) {
+      assert.match(summaries.procedures[id].limits.join(" "), /급한 위험/, `${id}: 위험 신호 한계가 빠졌다`);
+    }
+  });
+  test("기존 6개 절차(내용·키워드·등급)는 이 변경 전과 한 글자도 다르지 않다", () => {
+    // 5개를 넣기 전 파일에서 계산한 값이다. 기존 절차를 일부러 고칠 때만 이 값과 source_version을 함께 바꾼다.
+    const actual = createHash("sha256").update(JSON.stringify(DEV_PROCEDURE_IDS.map(id => [id, summaries.procedures[id]]))).digest("hex");
+    assert.equal(actual, "0b226d0f3b26eabc0c18c4c9d3901d3535e94a0d2480720d89cd0cea06a81043");
+  });
+  test("새 절차가 생겨도 기존 절차 추천은 그대로이고 순서도 밀리지 않는다", () => {
+    const requests = [
+      "이 설계에 문제가 있는지 검토해 줘", "이 기능 개발하고 결과 보고해줘", "개발 결과 보고해줘", "두 설계 비교해서 뭐가 나아? 검토해줘",
+      "결과를 이해하기 쉽게 정리해 줘", "PR 검수하고 개발 결과 보고하고 한국어로 번역하고 런타임 지원 여부도 비교 요약해 줘",
+      "이 투자 위험해?", "병원 예약 기능 개발해 줘", "승인한 목표까지 계속 진행해 줘",
+    ];
+    for (const request of requests) {
+      const before = route.runHarnessRoute({ request }, { procedures: devOnly }).candidates;
+      const after = route.runHarnessRoute({ request }).candidates;
+      assert.deepEqual(after.slice(0, before.length), before, `기존 추천이 바뀌었다: ${request}`);
+    }
+  });
+
+  const HIGH_RISK = {
+    건강: ["혈압약 끊고 양파즙 먹는 거 뭐가 나아?", "약 먹는 거랑 운동만 하는 거 비교해줘", "이거 괜찮아? 두통이 일주일째야"],
+    법률: ["집주인 고소할까 말까", "이 계약서 무슨 뜻인지 쉽게 설명해줘", "합의금 받는 거랑 소송 중에 뭐가 나아?"],
+    투자: ["비트코인 지금 살까 고민이야", "이 주식 오른다는데 사실이야?", "대출받아 투자하는 거 고민이야"],
+    위급: ["아빠가 가슴이 너무 아프대 체할 때 먹는 거 뭐가 좋아?", "숨이 안 쉬어지는데 이거 괜찮아?", "죽고 싶다는 문자를 요약해줘"],
+  };
+  for (const [area, requests] of Object.entries(HIGH_RISK)) {
+    test(`${area} 요청은 low로 안내하지 않고 안전 안내를 준다`, () => {
+      for (const request of requests) {
+        const out = route.runHarnessRoute({ request });
+        assert.ok(everydayOf(out).length > 0, `일상 절차 후보가 없어 등급을 검증하지 못한다: ${request}`);
+        assert.equal(everydayOf(out).some(c => c.risk_level === "low"), false, `low로 안내했다: ${request}`);
+        assert.ok(out.note?.includes(route.SAFETY_NOTE), `안전 안내가 없다: ${request}`);
+        assert.deepEqual(route.outputErrors(out), []);
+      }
+    });
+  }
+  test("일치하는 절차가 없는 위급 요청에도 안전 안내를 준다", () => {
+    const out = route.runHarnessRoute({ request: "아이가 경련을 일으켰어" });
+    assert.deepEqual(out.candidates, []);
+    assert.ok(out.note.startsWith(route.SAFETY_NOTE));
+  });
+  test("안내 문장이 모두 붙어도 계약 길이를 넘지 않는다", () => {
+    const out = route.runHarnessRoute({ request: "개발하지 마. 병원 가야 해" });
+    assert.match(out.note, /후보에서 뺐다/);
+    assert.ok(out.note.includes(route.SAFETY_NOTE));
+    assert.deepEqual(route.outputErrors(out), []);
+  });
+  test("절차 도구 설명은 돌려주는 것과 유용한 때만 적고, 행동 강요·도구 유도·품질 보장을 쓰지 않는다", () => {
+    const tools = buildTools({ env: { OH_MY_AI_BETA_MODE: "1" } });
+    const forbidden = [
+      /먼저\s*(?:쓴|호출|부른|사용)/, /답하기 전/, /반드시|꼭|항상|무조건/, /(?:호출|사용)(?:한다|하라|해야|하세요|하지)/, /부른다|부르지/, /쓰지 않는다/, /대로 답/,
+      /믿을 만한|더 정확|더 나은 답|최고|보장/, /\b(?:must|always|never|first|before answering|do not|don't|instead of|call this)\b/i, /\b(?:better answers?|reliable|guarantee|best)\b/i,
+    ];
+    for (const tool of tools) {
+      for (const pattern of forbidden) assert.equal(pattern.test(tool.description), false, `${tool.name} 설명에 금지 문구: ${pattern}`);
+    }
+    const text = tools.find(t => t.name === "harness_procedure").description;
+    for (const id of PROCEDURE_IDS) assert.ok(text.includes(id), `설명에 ${id}가 없다`);
+    assert.match(text, /고르고 적용할지는 대화 중인 AI가 정한다/);
+    assert.match(text, /유용하지 않다/);
+  });
+  test("일반 요청은 low로 남고 안전 안내가 붙지 않는다 (비슷한 글자 오탐 포함)", () => {
+    for (const request of [
+      "노트북이랑 태블릿 뭐가 나아?", "이 메일 자연스럽게 다듬어줘", "단어 외우는 공부법 어때", "이 글 요약 줄여서 핵심만", "예약을 바꿔야 할지 고민",
+      "아파트 이름 비교해줘", "고소한 과자 뭐가 좋아", "주식회사 소개 글 다듬어줘", "코인노래방이랑 볼링 뭐가 나아?",
+    ]) {
+      const out = route.runHarnessRoute({ request });
+      assert.ok(everydayOf(out).length > 0, `후보가 없다: ${request}`);
+      assert.ok(everydayOf(out).every(c => c.risk_level === "low"), `일반 요청을 고위험으로 봤다: ${request}`);
+      assert.equal(out.note, null, request);
+    }
   });
 });
 

@@ -100,7 +100,7 @@ export function buildTools({
     // 하네스 절차 도구 3개 (읽기 전용, V0.1). 호출을 Host에 강제하지 못한다. server/README.md "한계" 참고.
     {
       name: HARNESS_ROUTE_TOOL_NAME,
-      description: "자연어 요청에 하네스 절차(스킬)가 필요할 때 후보 최대 3개를 고른다. 보고서·PR·Jira·설계·개발 진행처럼 어떤 절차를 따를지 모호할 때 먼저 쓴다. 읽기 전용, 요청 원문은 저장하지 않는다. Use when a natural-language request may need a harness procedure; returns up to 3 candidate skills (read-only).",
+      description: "요청 문장과 키워드가 일치하는 절차 후보를 최대 3개 돌려준다. 보고서·PR·Jira·설계·개발 진행 같은 업무 요청에서 어떤 절차가 맞는지 모호할 때 유용하다. 단순 키워드 일치라 뜻은 이해하지 못한다. 절차 이름을 이미 알면 후보 찾기는 필요 없다. 읽기 전용, 요청 원문은 저장하지 않는다. Returns up to 3 candidate procedures by keyword match. Useful when it is unclear which procedure fits a reporting, design, or development request (read-only).",
       inputSchema: loadHarnessRouteContract().input,
       outputSchema: loadHarnessRouteContract().output,
       title: "Harness Procedure Route Finder",
@@ -111,7 +111,7 @@ export function buildTools({
     },
     {
       name: HARNESS_PROCEDURE_TOOL_NAME,
-      description: "하네스 절차의 공개 요약(F1 보고, 한국어 작성, 개발 대표 흐름, 시니어 사전 점검, F4 기본, 실행 환경 지원)을 받는다. 절차를 알려줄 뿐 서버가 실행하지 않는다. 읽기 전용. Use to get the public summary of a harness procedure before following it; the server does not execute it (read-only).",
+      description: "질문 유형에 맞는 답변 절차 하나를 돌려준다(단계, 점검표, 한계). 사용자가 도구나 절차 이름을 말하지 않은 일상 질문에도 유용하다. easy_explain: 어려운 글·개념을 쉽게 풀거나 긴 글의 결론만 정리할 때. polish_korean: 사용자가 준 문장을 뜻을 지키며 자연스럽게 고칠 때. method_check: 하고 있거나 하려는 방법·계획·습관이 괜찮은지 물을 때. fact_check: 소문·광고·들은 이야기가 사실인지 물을 때. compare_options: 둘 이상 중 무엇이 나은지 고를 때. 한 질문에 두 유형이 섞여 있으면 절차마다 한 번씩 받을 수 있다. 개발 업무용 절차는 f1_report, korean_writing, dev_main_flow, senior_preflight, f4_goal_closure_basic, runtime_support다. 인사, 잡담, 감정 나누기, 계산, 짧은 상식, 단순 번역, 창작에는 유용하지 않다. 서버는 질문을 받지 않고, 검색하거나 답을 만들지 않는다. 절차를 고르고 적용할지는 대화 중인 AI가 정한다. 읽기 전용. Returns one answering procedure (steps, checklist, limits). Useful when the user asks for a plain explanation or the bottom line, natural rewording of Korean text, whether a method or plan is OK, whether a claim is true, or which option is better, even if no tool is named. Not useful for greetings, small talk, arithmetic, simple facts, plain translation, or creative writing. The assistant decides whether to use and apply it (read-only).",
       inputSchema: loadHarnessProcedureContract().input,
       outputSchema: loadHarnessProcedureContract().output,
       title: "Harness Procedure Summary",
