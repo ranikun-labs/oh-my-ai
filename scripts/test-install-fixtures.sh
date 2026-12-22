@@ -1773,6 +1773,47 @@ check_doctor_flags_missing_core_skill() {
   echo "passed: doctor reports a missing Core skill as failure and session notice names it"
 }
 
+check_install_core_links_knowledge_resolve() {
+  local clone home_dir
+
+  clone="$(clone_fixture_repo knowledge-resolve-fresh)"
+  home_dir="$TEMP_ROOT/knowledge-resolve-fresh/home"
+  # 빈 HOME에 --install-core 를 실행하면 Claude(~/.claude/skills)와 Codex(~/.agents/skills) 양쪽에 knowledge-resolve 링크가 생겨야 한다.
+  run_setup "$clone" "$home_dir" --install-core >/dev/null
+  assert_link "$home_dir/.claude/skills/knowledge-resolve" "$clone/skills/knowledge-resolve"
+  assert_link "$home_dir/.agents/skills/knowledge-resolve" "$clone/skills/knowledge-resolve"
+
+  echo "passed: fresh --install-core links knowledge-resolve for Claude and Codex"
+}
+
+check_install_core_adds_only_missing_knowledge_resolve() {
+  local clone home_dir senior_before user_file output
+
+  clone="$(clone_fixture_repo knowledge-resolve-partial)"
+  home_dir="$TEMP_ROOT/knowledge-resolve-partial/home"
+  run_setup "$clone" "$home_dir" --install-core >/dev/null
+  # 예전 설치 흉내: knowledge-resolve 링크만 Claude·Codex 양쪽에서 빠진 상태. 다른 링크와 사용자 Skill은 남긴다.
+  rm -f "$home_dir/.claude/skills/knowledge-resolve" "$home_dir/.agents/skills/knowledge-resolve"
+  user_file="$home_dir/.claude/skills/my-own-skill/SKILL.md"
+  mkdir -p "$(dirname "$user_file")"
+  printf 'user skill\n' >"$user_file"
+  senior_before="$(readlink "$home_dir/.claude/skills/senior")"
+
+  # doctor 는 빠진 Claude 링크를 이름과 갱신 명령으로 알려야 한다(읽기 전용).
+  output="$(run_setup "$clone" "$home_dir" --doctor 2>&1)" || true
+  require_fixed "knowledge-resolve" "$output"
+  require_fixed "setup.sh --install-core" "$output"
+
+  run_setup "$clone" "$home_dir" --install-core >/dev/null
+  assert_link "$home_dir/.claude/skills/knowledge-resolve" "$clone/skills/knowledge-resolve"
+  assert_link "$home_dir/.agents/skills/knowledge-resolve" "$clone/skills/knowledge-resolve"
+  [ "$(readlink "$home_dir/.claude/skills/senior")" = "$senior_before" ] || fail "existing senior link changed on partial install"
+  grep -q 'user skill' "$user_file" || fail "user skill was overwritten on partial install"
+  [ ! -L "$user_file" ] || fail "user skill file was replaced with a link"
+
+  echo "passed: partial --install-core adds only the missing knowledge-resolve links and keeps other links and user files"
+}
+
 run_isolated_check check_skill_doctor_per_skill
 run_isolated_check check_legacy_dir_link_warning
 run_isolated_check check_discovery_blocked_guidance
@@ -1781,5 +1822,7 @@ run_isolated_check check_default_core_install_includes_work_assignment
 run_isolated_check check_default_shared_install_links_work_assignment
 run_isolated_check check_shared_install_exposes_core_skills_to_claude
 run_isolated_check check_doctor_flags_missing_core_skill
+run_isolated_check check_install_core_links_knowledge_resolve
+run_isolated_check check_install_core_adds_only_missing_knowledge_resolve
 
 echo "all install fixtures passed"

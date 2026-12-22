@@ -129,6 +129,8 @@ Unread required material is `NOT_VERIFIABLE`; a URL alone is not verified
 content. `MAIN_HANDOFF` is approved planning provenance, not permission to
 override a higher-priority accepted decision.
 
+Optional Knowledge check: only when the ticket's work rests on a design, architecture, or contract basis (API, event, DB, or permission), confirm the currently valid document with the `knowledge-resolve` Skill (`ohmyai knowledge resolve`). Do not require it for other tickets. If it was not run or failed, report that as NOT_RUN (or with the failure reason) and never present it as checked. This instruction creates no new permission or Gate.
+
 ## Jira freshness claim
 
 Evaluate Jira freshness independently from Repository claims.
