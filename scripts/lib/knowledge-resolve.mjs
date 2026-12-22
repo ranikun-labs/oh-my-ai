@@ -12,7 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { TYPES, judgeSnapshot, keywordsOf } from "./knowledge-core.mjs";
+import { TYPES, judgeSnapshot, keywordsOf, sortByRelevance } from "./knowledge-core.mjs";
 import { createLocalSource } from "./knowledge-local.mjs";
 
 export { judge } from "./knowledge-core.mjs";
@@ -26,7 +26,7 @@ const ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const DEFAULT_TYPES = ["spec", "adr", "decision"];
 
-export const USAGE_RESOLVE = "usage: ohmyai knowledge resolve [--repos a,b] [--topic \"text\"] [--include-draft] [--no-partial] [--types spec,adr,decision] [--offline] [--root <dir>] [--format json|text]";
+export const USAGE_RESOLVE = "usage: ohmyai knowledge resolve [--repos a,b] [--topic \"text\"] [--sort relevance] [--include-draft] [--no-partial] [--types spec,adr,decision] [--offline] [--root <dir>] [--format json|text]";
 
 class UsageError extends Error {}
 
@@ -45,7 +45,7 @@ export function loadRepoConfig(file = REPO_CONFIG) {
 }
 
 function parseArgs(args) {
-  const o = { repos: null, topic: null, includeDraft: false, noPartial: false, types: DEFAULT_TYPES, offline: false, root: null, format: "json" };
+  const o = { repos: null, topic: null, sort: null, includeDraft: false, noPartial: false, types: DEFAULT_TYPES, offline: false, root: null, format: "json" };
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     const value = () => {
@@ -56,6 +56,7 @@ function parseArgs(args) {
     };
     if (a === "--repos") o.repos = value().split(",").map(s => s.trim()).filter(Boolean);
     else if (a === "--topic") o.topic = value();
+    else if (a === "--sort") o.sort = value();
     else if (a === "--include-draft") o.includeDraft = true;
     else if (a === "--no-partial") o.noPartial = true;
     else if (a === "--types") o.types = value().split(",").map(s => s.trim()).filter(Boolean);
@@ -67,6 +68,7 @@ function parseArgs(args) {
   if (o.repos && o.repos.length === 0) throw new UsageError("--repos 값이 비어 있다");
   if (o.types.length === 0 || o.types.some(t => !TYPES.includes(t))) throw new UsageError(`--types 는 ${TYPES.join(",")} 중에서 고른다`);
   if (!["json", "text"].includes(o.format)) throw new UsageError("--format 은 json 또는 text");
+  if (o.sort !== null && o.sort !== "relevance") throw new UsageError("--sort 는 relevance 만 쓸 수 있다(생략하면 기본 순서)");
   return o;
 }
 
@@ -273,6 +275,10 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
       excluded.push(...r.judged.excluded.map(x => ({ ...x, verified })));
     }
   }
+
+  // --sort relevance 는 --topic 이 있을 때만 의미가 있다. topic 이 없으면 기준이 없으므로 순서를 바꾸지 않는다.
+  // 옵션을 주지 않으면 이 줄을 타지 않아 출력이 기존과 바이트 단위로 같다.
+  if (opts.sort === "relevance" && keys.length) results.splice(0, results.length, ...sortByRelevance(results));
 
   const doc = {
     schema_version: 1,

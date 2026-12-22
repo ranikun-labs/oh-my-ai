@@ -608,6 +608,15 @@ export function keywordsOf(topic) {
   return (topic ?? "").split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
 }
 
+// 선택 정렬(CLI --sort relevance, Owner 승인 2026-12-22). 맞은 검색어 수(matched) 내림차순이고 동점은 입력 순서를 유지한다.
+// 원본 배열을 바꾸지 않는다. 결과 집합·필드·점수는 바꾸지 않는다(순서만 바꾼다). 기본 동작은 이 함수를 타지 않는다.
+export function sortByRelevance(results) {
+  return results
+    .map((r, i) => ({ r, i }))
+    .sort((a, b) => (b.r.matched?.length ?? 0) - (a.r.matched?.length ?? 0) || a.i - b.i)
+    .map(x => x.r);
+}
+
 // 본문 H1~H3 소제목(코드 펜스 안 줄 제외). 매칭 전용이다. 응답·manifest에는 싣지 않는다(ADR-0009 §3.1, RPL-418).
 export function readHeadings(text) {
   const out = [];
