@@ -309,7 +309,8 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | `OAUTH_PROVIDER_JWK_PARAM` | `assemble.mjs` | 필수. SSM Parameter **이름**만 전달한다 (값 아님) |
 | `OAUTH_COOKIE_KEYS_PARAM` | `assemble.mjs` | 필수. SSM Parameter **이름**만 전달한다 (값 아님) |
 | `OAUTH_ORIGIN`, `OAUTH_DISCONNECT_RETURN_URL` | `assemble.mjs` | 선택, 둘이 함께. 연결 해제용. 주지 않으면 함수에 있던 값을 유지한다. 쓰기 전에 서버와 같은 검사(`readOAuthEnv`)로 확인한다 |
-| `OAUTH_DISCONNECT_ENABLED` | `assemble.mjs` (RPL-447), `oauth-lambda-deploy.sh` | 선택, 기본 꺼짐. 정확히 `true`(켜기) 또는 `false`(끄기)만 받는다. 주지 않으면 함수의 현재 상태를 유지한다. `true`면 위 주소 두 개를 같은 명령에 함께 준다. 꺼짐→켜짐은 `OAUTH_DISCONNECT_ACTIVATION_CONFIRM` 확인 표시가 필요하다(아래 "연결 해제 켜기 전 조건"). `false`면 스위치를 빼고, 주소는 모양이 맞을 때만 남긴다(없거나 깨졌거나 한쪽뿐이면 넣지 않는다). 켜진 함수의 주소가 일부만 있거나 읽을 수 없으면 쓰기 전에 중단한다 |
+| `OAUTH_DISCONNECT_ENABLED` | `assemble.mjs` (RPL-447), `oauth-lambda-deploy.sh` | 선택, 기본 꺼짐. 정확히 `true`(켜기) 또는 `false`(끄기)만 받는다. 주지 않으면 함수의 현재 상태를 유지한다. `true`면 위 주소 두 개와 아래 허용 계정을 같은 명령에 함께 준다. 꺼짐→켜짐은 `OAUTH_DISCONNECT_ACTIVATION_CONFIRM` 확인 표시가 필요하다(아래 "연결 해제 켜기 전 조건"). `false`면 스위치를 빼고, 주소는 모양이 맞을 때만 남긴다(없거나 깨졌거나 한쪽뿐이면 넣지 않는다). 켜진 함수의 주소가 일부만 있거나 읽을 수 없으면 쓰기 전에 중단한다 |
+| `OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES` | `assemble.mjs`, `disconnect-allowlist.mjs` (RPL-447), `oauth-lambda-deploy.sh` | 선택. 연결 해제를 처리할 계정. 계정 해시의 쉼표 목록 또는 단독 `all`. 스위치가 `true`여도 이 값이 없거나, 비었거나, 형식이 틀리거나, `all`과 해시가 섞이면 연결 해제 세 경로만 503이다(로그인·토큰은 그대로). 주지 않으면 함수에 있던 값을 유지한다. 값을 바꾸면 확인 표시가 필요하다(아래 "연결 해제 허용 계정") |
 | `OAUTH_CONSENT_PATH` | `assemble.mjs` (RPL-447 G3) | 필수. 상호작용 주소 기준 경로(예: `/oauth/interaction`). 코드 기본값 없음. 빠지면 로그인 단계는 503 |
 | `OAUTH_IDENTITY_LOGIN_URL` | `assemble.mjs` (RPL-447 G3) | 필수. Identity 로그인 주소(https, query·fragment 없음). 코드 기본값 없음. 값은 FE 로그인 경로의 운영 주소를 Owner가 정한다. 빠지거나 형식이 틀리면 로그인 시작은 503 |
 | `OAUTH_HANDOFF_TABLE` | `assemble.mjs` (RPL-447 G3) | 필수. Identity 핸드오프 테이블 이름. Core가 쓰고 OAuth가 1회 소비한다. 빠지면 로그인 콜백과 시작 모두 503 |
@@ -336,8 +337,9 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
   - 운영자는 배포 함수의 테이블 설정과 대조했다는 확인을 점검 기록과 함께 비공개 기록으로 남긴다. 테이블 이름과 계정 정보는 공개 저장소·PR에 적지 않는다.
 - 스크립트는 켜기를 `OAUTH_DISCONNECT_ACTIVATION_CONFIRM=backlink-pass-owner-approved`가 있을 때만 진행한다. 이 값은 사람의 확인 표시일 뿐 PASS 증명이 아니다. 함수 환경에는 저장하지 않는다.
 - 스크립트는 점검 기록과 Owner 승인을 검사하지 않는다. 확인 표시가 있어도 사실과 다를 수 있으니 켜기 전에 원문과 기록을 먼저 확인한다.
-- 확인 표시가 필요한 경우: 꺼짐(또는 새 함수)→켜짐, 그리고 주소가 없던 켜진 함수에 주소를 새로 주는 경우. 이미 켜져 있고 주소도 유효한 함수를 이어받는 재배포에는 필요 없다.
+- 확인 표시가 필요한 경우: 꺼짐(또는 새 함수)→켜짐, 주소가 없던 켜진 함수에 주소를 새로 주는 경우, 허용 계정을 바꾸는 경우(`all` 전환 포함, 스위치가 꺼져 있어도 같다). 이미 켜져 있고 주소와 허용 계정도 유효한 함수를 이어받는 재배포에는 필요 없다.
 - 끄기 (예외가 있다):
+  - 허용 계정: 끌 때 유효한 값은 남기고, 함수에서 이어받은 깨진 값은 명시 `false`일 때만 뺀다. 입력 없는 재배포는 깨진 값이 있으면 중단한다.
   - 항상 열려 있는 것: 명시 `OAUTH_DISCONNECT_ENABLED=false`로 끌 때, 함수에서 이어받은 연결 해제 주소(깨졌거나 한쪽만 있거나 서버가 거부하는 값)와 재동의 주소(깨진 값)는 넣지 않고 끈다. 로그에 알린다. 근거: 서버는 깨진 `OAUTH_ORIGIN`이 있으면 스위치와 상관없이 모든 요청을 403으로 막는다(`readOAuthEnv`·조립의 `originInvalid`).
   - 입력 없는 재배포: 깨진 주소가 있으면 말없이 빼지 않고 중단한다. 해결 방법(명시 false, 또는 올바른 주소 입력)을 안내한다.
   - 입력한 값은 빼지 않는다. 입력한 주소·재동의 주소가 서버 검사에서 틀리면 중단한다.
@@ -345,6 +347,20 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
   - 예외 (끌 수 없음, 중단): 환경 조회 실패(`Environment.Error`, 읽기 오류). 값을 알 수 없어 추측하지 않는다.
 - 되돌리기(ChatGPT 클라이언트 ID·재동의 주소): 스크립트로는 지울 수 없다. 함수 환경은 통째로 바뀌므로, 나머지 키를 보존해 직접 고치거나(Owner 승인 후) 바꿀 값을 명시해 다시 배포한다.
 - 쓰기 직전 재확인: 이어받는 값은 첫 읽기 한 번으로 정하고, 설정 쓰기(`update-function`) 바로 앞에 같은 값을 다시 읽어 다르면 중단한다. 재확인과 설정 쓰기 사이에는 로그 그룹 확인·생성 호출이 한 번 있다. 그 사이에 바뀐 값은 이번 실행이 잡지 못한다(한계).
+
+**연결 해제 허용 계정 (RPL-447)**
+- 목적: 연결 해제를 시험할 때 일반 사용자의 연결에 영향이 없게 한다. 목록에 있는 계정만 해제하고, 나머지는 503 `DisconnectUnavailable`이다. 판정은 서버가 일회용 전달에서 얻은 계정으로 하며, 해제 기록·동의·Grant를 쓰기 전에 한다.
+- **이 설정은 활성화 승인이 아니다.** 스위치 기본값은 꺼짐이고 위 "켜기 전 조건"은 그대로다. `all`은 P1–P4가 모두 닫히고 Owner가 승인한 뒤에만 쓴다.
+- 값 만들기: `devai-disconnect-allow-v1:<계정 ID>`의 SHA-256, 소문자 16진수 64자. 여러 개면 공백 없이 쉼표로 잇는다. 계정 ID가 셸 기록에 남지 않게 입력으로 받는다.
+
+  ```text
+  read -rs ID && printf 'devai-disconnect-allow-v1:%s' "$ID" | sha256sum | cut -d' ' -f1; unset ID
+  ```
+
+- 계정 ID와 해시는 공개 저장소·PR에 적지 않는다. 해시도 계정 ID를 아는 사람은 대조할 수 있다.
+- Lambda 환경변수는 전부 합쳐 4KB까지다. 목록은 시험 계정 몇 개만 넣는 용도다.
+- 알려진 한계: 목록 밖 사람도 시작과 화면은 열린다. 그때 시작 기록 한 줄이 남고, 본인의 60초짜리 일회용 전달이 소모된다. 연결 자체는 바뀌지 않는다.
+- 알려진 한계: 목록에서 계정을 빼도 이미 접수된 해제의 폐기 재시도는 끝까지 진행된다.
 
 - 값은 이 문서와 스크립트 출력에 넣지 않는다. 스크립트는 위 이름만 함수에 넣고, 값을 출력하지 않는다 (시험으로 확인).
 
