@@ -29,6 +29,9 @@ const DEFAULT_TYPES = ["spec", "adr", "decision"];
 export const USAGE_RESOLVE = "usage: ohmyai knowledge resolve [--repos a,b] [--topic \"text\"] [--sort relevance] [--include-draft] [--no-partial] [--types spec,adr,decision] [--offline] [--root <dir>] [--format json|text]";
 
 class UsageError extends Error {}
+// 커밋 트리를 풀 임시 폴더를 만들지 못한 경우(읽기 전용 샌드박스 등). 일반 오류(1)·사용 오류(2)와 구분해 3으로 끝낸다.
+class TmpDirError extends Error {}
+export const EXIT_TMP_UNWRITABLE = 3;
 
 export function loadRepoConfig(file = REPO_CONFIG) {
   const data = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -178,7 +181,12 @@ function processRepo(repo, root, opts, keys) {
     coverage.state = "offline";
     warnings.push({ repo: repo.id, code: "offline", message: `--offline: fetch 없이 로컬 ${ref}(${coverage.manifest_sha.slice(0, 7)}) 기준. 최신이 아닐 수 있다` });
   }
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ohmyai-resolve-"));
+  let tmp;
+  try {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ohmyai-resolve-"));
+  } catch (e) {
+    throw new TmpDirError(`임시 폴더를 만들 수 없어 조회하지 못했다 (${e.code ?? e.message}: ${os.tmpdir()}). 쓰기 가능한 TMPDIR 이 필요하다. 결과 없음이 아니다.`);
+  }
   try {
     const ex = extractTree(clone, coverage.manifest_sha, tmp);
     if (!ex.ok) return stop("unreachable", ex.error);
@@ -213,7 +221,9 @@ function renderText(doc) {
       if (r.eligibility === "partial") extra.push(`남은 범위: ${r.effective_scope.join("; ")}`);
       if (r.reason && r.eligibility === "uncertain") extra.push(`사유: ${r.reason}`);
       const mark = r.verified ? "" : " (미확인)";
-      lines.push(`  ${r.repo} ${r.id}${mark}${extra.length ? ` — ${extra.join(" / ")}` : ""}`);
+      // partial 은 대체된 범위가 있으므로 대체 문서를 text 에서도 보여 준다(excluded 줄과 같은 표기).
+      const by = r.eligibility === "partial" && r.superseded_by?.length ? ` (대체자: ${r.superseded_by.join(", ")})` : "";
+      lines.push(`  ${r.repo} ${r.id}${mark}${extra.length ? ` — ${extra.join(" / ")}` : ""}${by}`);
     }
   };
   group("effective", r => r.eligibility === "effective");
@@ -265,7 +275,14 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
   const results = [];
   const excluded = [];
   for (const repo of selected) {
-    const r = processRepo(repo, root, opts, keys);
+    let r;
+    try {
+      r = processRepo(repo, root, opts, keys);
+    } catch (e) {
+      if (!(e instanceof TmpDirError)) throw e;
+      err(`error: ${e.message}`);
+      return EXIT_TMP_UNWRITABLE;
+    }
     coverage[repo.id] = r.coverage;
     warnings.push(...r.warnings);
     if (r.judged) {
