@@ -94,8 +94,9 @@ export function createDisconnectStart({ clientId, clientIds, client, commands, t
  * @param {{consume: Function}} deps.service createDisconnectService 결과
  * @param {(accountId: string) => boolean} deps.accountAllowed 해제를 처리할 계정인지(parseDisconnectAllowlist 결과). 필수다
  * @param {() => number} deps.now 시계(초)
+ * @param {(rec: {event: string}) => void} [deps.log] 거부 사유 기록. 고정 코드만 넘긴다
  */
-export function createDisconnectConsume({ client, commands, tableName, handoff, service, accountAllowed, now }) {
+export function createDisconnectConsume({ client, commands, tableName, handoff, service, accountAllowed, now, log = (rec) => console.log(JSON.stringify(rec)) }) {
   if (!client || typeof client.send !== "function" || typeof tableName !== "string" || tableName === "") throw new Error("해제 소비 저장소가 없다");
   if (!handoff || typeof handoff.consume !== "function") throw new Error("해제 핸드오프 소비자 주입이 없다");
   if (!service || typeof service.consume !== "function") throw new Error("해제 서비스 주입이 없다");
@@ -139,7 +140,11 @@ export function createDisconnectConsume({ client, commands, tableName, handoff, 
     // 핸드오프 값과 interaction 값이 다르면 거부한다(핸드오프는 이미 소비됐다. 재사용할 수 없다).
     if (!h?.ok || h.clientId !== rec.clientId || h.disconnectKey !== rec.disconnectKey || typeof h.accountId !== "string") return forbidden();
     // 허용 계정만 처리한다. 해제 서비스가 첫 쓰기이므로 그 앞에서 막는다. 일시 오류와 같은 응답을 내고 쿠키는 지우지 않는다.
-    if (accountAllowed(h.accountId) !== true) return unavailable();
+    // 응답만으로는 저장소 장애와 구분되지 않으므로 고정 코드를 로그에 남긴다. 계정·해시·nonce는 넣지 않는다.
+    if (accountAllowed(h.accountId) !== true) {
+      try { log({ event: "disconnect_account_not_allowed" }); } catch { /* 기록 실패가 거부 응답을 바꾸지 않는다 */ }
+      return unavailable();
+    }
 
     let r;
     try {

@@ -713,6 +713,8 @@ test("서버가 읽는 OAuth 환경변수 이름 전부가 배포 스크립트�
 
 // 2차 보강(독립 검수 M-1·MINOR 1·3·5). 켜기는 사람 확인을 요구하고, 끄기는 깨진 주소가 있어도 열려 있다.
 const ACT_KEY = "OAUTH_DISCONNECT_ACTIVATION_CONFIRM";
+const ACTIVATION_ALL = "all-accounts-p1-p4-closed-owner-approved"; // 전체 계정(all) 전용 확인 표시
+const phraseFor = (allow) => (allow === "all" ? ACTIVATION_ALL : ACTIVATION);
 
 test("연결 해제 켜기(꺼짐·새 함수→켜짐): 확인 표시가 없거나 다르면 AWS 쓰기 전에 거부한다", () => {
   for (const current of [null, {}, { OAUTH_DISCONNECT_ENABLED: "false" }]) {
@@ -770,12 +772,33 @@ test("허용 계정: 목록 변경과 all 전환은 확인 표시가 있어야 �
     for (const current of [DISC_ON, { ...DISC_ON, OAUTH_DISCONNECT_ENABLED: "false" }, {}]) {
       const label = `${Object.keys(current).length} ${next.length}`;
       assertRefused(runDisconnect(current, { [ALLOW_KEY]: next }), new RegExp(ACT_KEY), label);
-      const ok = runDisconnect(current, { [ALLOW_KEY]: next, [ACT_KEY]: ACTIVATION });
+      const ok = runDisconnect(current, { [ALLOW_KEY]: next, [ACT_KEY]: phraseFor(next) });
       assert.equal(ok.status, 0, ok.stderr);
       assert.equal(ok.disc[ALLOW_KEY], next);
       assert.equal(ok.disc.OAUTH_DISCONNECT_ENABLED, current.OAUTH_DISCONNECT_ENABLED === "true" ? "true" : undefined, "목록만으로 켜지지 않는다");
       assert.match(ok.stderr, new RegExp(`${ALLOW_KEY}: (바뀜|새로 넣음)`));
     }
+  }
+});
+
+test("허용 계정: 시험용 확인 문구로는 all이 통과하지 않고, 전체 계정 문구로는 목록이 통과하지 않는다", () => {
+  const ALL_ON = { ...DISC_ON, [ALLOW_KEY]: "all" };
+  // 켜기, 켜진 채 전환, 꺼진 채 미리 넣기 모두 막는다.
+  for (const [current, input] of [[null, ALL_ON], [{}, ALL_ON], [DISC_ON, ALL_ON], [DISC_ON, { [ALLOW_KEY]: "all" }], [{}, { [ALLOW_KEY]: "all" }]]) {
+    assertRefused(runDisconnect(current, { ...input, [ACT_KEY]: ACTIVATION }), new RegExp(ACTIVATION_ALL), "all + 시험용 문구");
+    assert.equal(runDisconnect(current, { ...input, [ACT_KEY]: ACTIVATION_ALL }).status, 0, "all + 전체 문구");
+  }
+  // 이미 all이 들어 있는 꺼진 함수를 켜는 경우도 같다.
+  assertRefused(runDisconnect({ ...ALL_ON, OAUTH_DISCONNECT_ENABLED: "false" }, { ...ALL_ON, [ACT_KEY]: ACTIVATION }), new RegExp(ACTIVATION_ALL), "all이 있던 함수 켜기");
+  assertRefused(runDisconnect({}, { ...DISC_ON, [ACT_KEY]: ACTIVATION_ALL }), new RegExp(ACTIVATION), "목록 + 전체 문구");
+});
+
+test("허용 계정: 배포 로그는 범위를 개수로만 알리고 첫 쓰기 전에 나온다", () => {
+  for (const [allow, scope] of [[ALLOW_A, "범위: 허용 계정 1개"], [`${ALLOW_A},${ALLOW_B}`, "범위: 허용 계정 2개"], [`${ALLOW_A},${ALLOW_A}`, "범위: 허용 계정 1개"], ["all", "범위: 전체 계정"]]) {
+    const r = runDisconnect({ ...DISC_ON, [ALLOW_KEY]: allow }); // 이어받기. 해시 미출력은 runDisconnect가 확인한다
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.stderr.split("\n").filter((l) => l.startsWith("범위:")), [scope]);
+    assert.ok(r.stderr.indexOf(scope) < r.stderr.indexOf("패키지 생성 완료"));
   }
 });
 
