@@ -338,7 +338,7 @@ const PUSH_DENIED_BASE = "oh-my-ai-writer-push-denied://";
 // Raw stdout: callers trim single-value output themselves; -z lists must not be trimmed.
 function defaultGit(cwd, args) {
   return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
-    timeout: 60000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+    timeout: 60000, maxBuffer: 256 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
 }
 
 // Advertised refs of every configured remote. Read-only. A remote that cannot be read throws.
