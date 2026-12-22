@@ -156,7 +156,7 @@ function seed(ctx, marks) {
   for (const mark of marks) fs.writeFileSync(path.join(ctx.state, mark), "");
 }
 
-function run(ctx, args, { enable = true, fnExists = 0, url = 0, roleExists = 1, extraEnv = {}, omitEnv = [], account = ACCOUNT } = {}) {
+function run(ctx, args, { enable = true, fnExists = 0, url = 0, roleExists = 1, extraEnv = {}, omitEnv = [], account = ACCOUNT, script = SCRIPT } = {}) {
   const env = {
     PATH: `${ctx.bin}:${process.env.PATH}`,
     HOME: ctx.dir,
@@ -190,7 +190,7 @@ function run(ctx, args, { enable = true, fnExists = 0, url = 0, roleExists = 1, 
   for (const k of omitEnv) delete env[k];
   // 켜짐은 --enable 인자로 준다. OFF 시험은 인자와 환경변수 모두 없는 상태를 만든다.
   const cliArgs = enable ? [args[0], "--enable", ...args.slice(1)] : args;
-  const result = spawnSync("bash", [SCRIPT, ...cliArgs], { env, encoding: "utf8" });
+  const result = spawnSync("bash", [script, ...cliArgs], { env, encoding: "utf8" });
   const calls = fs.existsSync(ctx.log) ? fs.readFileSync(ctx.log, "utf8") : "";
   return { status: result.status, stdout: result.stdout, stderr: result.stderr, calls };
 }
@@ -766,7 +766,9 @@ test("guard_known_names 호출이 배포 본문에 있고 서버 검사보다 �
   const g = lines.indexOf("guard_known_names");
   assert.ok(g >= 0, "guard_known_names 호출이 없다");
   assert.ok(g < lines.indexOf("check_env_with_server"), "guard가 서버 검사 뒤에 있다");
-  assert.ok(lines.indexOf("recheck_inherited") < lines.indexOf("write_env_file"), "쓰기 직전 재확인이 쓰기보다 뒤에 있다");
+  const rc = lines.indexOf("recheck_inherited");
+  assert.ok(rc > lines.indexOf("check_env_with_server"), "쓰기 직전 재확인이 서버 검사 뒤에 있다");
+  assert.ok(rc < lines.indexOf("ensure_log_group"), "쓰기 직전 재확인이 로그 그룹 호출·설정 쓰기 앞에 있다");
 });
 
 test("쓰기 직전 재확인: 패키지 준비 중 함수의 이어받은 값이 바뀌면 쓰기 전에 중단한다", () => {
@@ -780,4 +782,99 @@ test("쓰기 직전 재확인: 패키지 준비 중 함수의 이어받은 값�
   assert.match(r.stderr, /배포 준비 중에 바뀌었습니다/);
   assert.doesNotMatch(r.calls, writeCalls);
   assert.equal(r.stderr.includes("test-chatgpt-moved"), false);
+});
+
+// 3차 보강(독립 검수 재검수 지적). 입력한 주소는 빼지 않고, 함수에서 이어받은 깨진 값만 명시 false일 때 뺀다.
+test("재현 1: 꺼진 함수의 정상 주소에 새 :443 origin을 입력하면 서버 검사에서 중단하고 아무것도 쓰지 않는다", () => {
+  const r = runDisconnect(
+    { OAUTH_DISCONNECT_ENABLED: "false", OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL },
+    { OAUTH_DISCONNECT_ENABLED: "false", OAUTH_ORIGIN: `${ORIGIN}:443`, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL },
+  );
+  assertRefused(r, /서버 설정 검사/, "입력 :443");
+  assert.doesNotMatch(r.stderr, /넣지 않음/, "입력한 주소를 말없이 뺐다");
+});
+
+test("재현 2: 꺼진 함수의 깨진 origin을 입력 없이 재배포하면 말없이 빼지 않고 해결 방법을 안내하며 중단한다", () => {
+  const r = runDisconnect({ OAUTH_DISCONNECT_ENABLED: "false", OAUTH_ORIGIN: "http://bad.example.invalid", OAUTH_DISCONNECT_RETURN_URL: RETURN_URL });
+  assertRefused(r, /OAUTH_DISCONNECT_ENABLED=false/, "깨진 함수 값, 입력 없음");
+});
+
+test("재현 2의 해결: 같은 깨진 함수를 false로 명시하면 주소를 로그로 알리고 빼서 끈다", () => {
+  const r = runWithFunction(
+    { OAUTH_DISCONNECT_ENABLED: "false", OAUTH_ORIGIN: "http://bad.example.invalid", OAUTH_DISCONNECT_RETURN_URL: RETURN_URL },
+    { OAUTH_DISCONNECT_ENABLED: "false" },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /연결 해제 주소: 넣지 않음/);
+  assert.deepEqual(Object.keys(r.vars).sort(), [...REQUIRED_ENV].sort());
+});
+
+test("스위치만 켜져 있고 주소가 없던 함수에 주소를 새로 주면 확인 표시를 요구한다", () => {
+  const r = runDisconnect({ OAUTH_DISCONNECT_ENABLED: "true" }, { OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL });
+  assertRefused(r, /OAUTH_DISCONNECT_ACTIVATION_CONFIRM/, "확인 없음");
+  const ok = runDisconnect({ OAUTH_DISCONNECT_ENABLED: "true" }, { OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL, [ACT_KEY]: ACTIVATION });
+  assert.equal(ok.status, 0, ok.stderr);
+});
+
+test("재동의 주소가 깨진 꺼진 함수도 false로 끌 수 있다 (입력한 재동의 주소는 빼지 않는다)", () => {
+  for (const recon of ["http://bad.example.invalid/r", "https:///"]) {
+    const r = runWithFunction(
+      { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL, OAUTH_RECONSENT_URL: recon },
+      { OAUTH_DISCONNECT_ENABLED: "false" },
+    );
+    assert.equal(r.status, 0, `${recon}: ${r.stderr}`);
+    assert.equal("OAUTH_RECONSENT_URL" in r.vars, false, recon);
+    assert.equal(r.vars.OAUTH_ORIGIN, ORIGIN, recon);
+  }
+  const typed = runWithFunction({ OAUTH_DISCONNECT_ENABLED: "false" }, { OAUTH_RECONSENT_URL: "http://bad.example.invalid/r" });
+  assert.notEqual(typed.status, 0);
+  assert.doesNotMatch(typed.calls, writeCalls);
+});
+
+test("ChatGPT 클라이언트 ID가 깨진 함수는 false로도 끌 수 없다 (문서화된 예외, 값을 말없이 빼지 않는다)", () => {
+  const r = runWithFunction({ OAUTH_CHATGPT_CLIENT_ID: "bad.chatgpt" }, { OAUTH_DISCONNECT_ENABLED: "false" });
+  assertRefused(r, /OAUTH_CHATGPT_CLIENT_ID/, "깨진 ChatGPT ID");
+});
+
+// 재발 방지: guard_known_names가 실제로 거부해야 한다. 쓰기 목록에서 ChatGPT 줄을 빼는 변이를 만들어 가드가 잡는지 본다.
+function mutantScript(ctx, transform) {
+  const repo = path.join(ctx.dir, "repo");
+  fs.mkdirSync(path.join(repo, "server", "deploy"), { recursive: true });
+  fs.mkdirSync(path.join(repo, "server", "src"), { recursive: true });
+  fs.cpSync(path.join(ROOT, "server", "oauth"), path.join(repo, "server", "oauth"), { recursive: true });
+  for (const f of ["server/src/request-guard.mjs", "server/package.json", "server/package-lock.json"]) {
+    fs.copyFileSync(path.join(ROOT, f), path.join(repo, f));
+  }
+  const script = path.join(repo, "server", "deploy", "oauth-lambda-deploy.sh");
+  fs.writeFileSync(script, transform(fs.readFileSync(SCRIPT, "utf8")), { mode: 0o755 });
+  spawnSync("git", ["-C", repo, "init", "-q"], { encoding: "utf8" });
+  spawnSync("git", ["-C", repo, "add", "-A"], { encoding: "utf8" });
+  spawnSync("git", ["-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "mutant base"], { encoding: "utf8" });
+  return script;
+}
+const DROP_CHATGPT_WRITE = (s) => s.replace(`printf ',"OAUTH_CHATGPT_CLIENT_ID":"%s"' "$OAUTH_CHATGPT_CLIENT_ID"`, "true");
+const GUARD_RETURNS_EARLY = (s) => s.replace("guard_known_names() {", "guard_known_names() {\n  return 0");
+
+test("가드 시험(대조군): 변이가 없는 사본은 같은 입력에서 배포 준비까지 통과하고 환경에 ChatGPT ID를 넣는다", () => {
+  const ctx = setup();
+  fs.writeFileSync(path.join(ctx.state, "cur-OAUTH_CHATGPT_CLIENT_ID"), CHATGPT_OLD);
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, script: mutantScript(ctx, (s) => s) });
+  assert.equal(r.status, 0, r.stderr);
+  const env = JSON.parse(fs.readFileSync(path.join(ctx.state, "last-env.json"), "utf8"));
+  assert.equal(env.Variables.OAUTH_CHATGPT_CLIENT_ID, CHATGPT_OLD);
+});
+
+test("가드 시험: 환경 파일에서 함수의 알려진 이름이 빠지면 가드가 쓰기 전에 거부한다", () => {
+  const ctx = setup();
+  fs.writeFileSync(path.join(ctx.state, "cur-OAUTH_CHATGPT_CLIENT_ID"), CHATGPT_OLD);
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, script: mutantScript(ctx, DROP_CHATGPT_WRITE) });
+  assertRefused(r, /함수에 있는 OAUTH_CHATGPT_CLIENT_ID 이\(가\) 새 환경 파일에 없습니다/, "가드 거부");
+});
+
+test("가드 시험(반대 변이): 가드 본문을 바로 끝내면 같은 변이가 쓰기까지 나간다 (가드가 유일한 방어선임을 고정)", () => {
+  const ctx = setup();
+  fs.writeFileSync(path.join(ctx.state, "cur-OAUTH_CHATGPT_CLIENT_ID"), CHATGPT_OLD);
+  const script = mutantScript(ctx, (s) => GUARD_RETURNS_EARLY(DROP_CHATGPT_WRITE(s)));
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, script });
+  assert.match(r.calls, / lambda update-function-code /, "가드를 끝내도 쓰기가 나가지 않으면 가드 시험이 의미가 없다");
 });
