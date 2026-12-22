@@ -678,8 +678,95 @@ const cliConfigCases = [
   }],
 ];
 
+// RPL-534 후속: 시험 파일 안에 이미 있던 기본값(제한 시간·재시도·허용치·상한)이 바뀌면 안내만 한다(CI를 막지 않는다).
+const DEFAULT_CODE = 'IN_TEST_DEFAULT_CHANGED';
+const defaultDetails = result => result.violations.filter(v => v.code === DEFAULT_CODE).map(v => v.detail);
+
+function defaultChange(baseLines, headLines, path = 'scripts/test-default.mjs') {
+  return defaultDetails(realRepoCheck(path, baseLines, headLines));
+}
+
+const defaultCases = [
+  ['FX-RPL534-D1-CLI-ONE-LINE-ADVISORY-EXIT0', () => {
+    const base = ["import assert from 'node:assert/strict';", 'const MAX_RETRY = 2;', 'run(MAX_RETRY);'];
+    const run = runRealCli({ 'scripts/test-d1.mjs': base }, dir => {
+      writeLines(dir, 'scripts/test-d1.mjs', [base[0], '// 설명 추가', 'const MAX_RETRY = 99;', base[2]]);
+    });
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    assert.equal(run.stdout, [
+      '[ADVISORY] IN_TEST_DEFAULT_CHANGED scripts/test-d1.mjs: MAX_RETRY 값이 바뀜: 2 → 99 (scripts/test-d1.mjs:3)',
+      'test-contract check: PASS (block 0, advisory 1)',
+      '',
+    ].join('\n'));
+  }],
+  // 방향은 단정하지 않는다. 줄이는 변경도 같은 문구로 알린다.
+  ...[
+    ['OPTION', ['spawnSync(cmd, {', '  timeout: 5000,', '});'], ['spawnSync(cmd, {', '  timeout: 1000,', '});'], 'timeout 값이 바뀜: 5000 → 1000'],
+    ['INLINE-OPTIONS', ['run({ retries: 1, timeoutMs: 50 });'], ['run({ retries: 1, timeoutMs: 60 * 1000 });'], 'timeoutMs 값이 바뀜: 50 → 60 * 1000'],
+    ['ENV-FALLBACK', ['const LIMIT = Number(process.env.LIMIT ?? 2);'], ['const LIMIT = Number(process.env.LIMIT ?? 9);'], 'LIMIT 값이 바뀜: 2 → 9'],
+    ['PARAMETER', ['async function wait(file, timeoutMs = 5_000) {}'], ['async function wait(file, timeoutMs = 90_000) {}'], 'timeoutMs 값이 바뀜: 5_000 → 90_000'],
+    ['BOOLEAN', ['const strictMode = true;'], ['const strictMode = false;'], 'strictMode 값이 바뀜: true → false'],
+    ['QUOTED-ENV', ['  RETRY_SLEEP: "0",'], ['  RETRY_SLEEP: "5",'], 'RETRY_SLEEP 값이 바뀜: 0 → 5'],
+    ['FLOAT', ['const tolerance = 0.01;'], ['const tolerance = 0.5;'], 'tolerance 값이 바뀜: 0.01 → 0.5'],
+  ].map(([id, base, head, expected]) => [`FX-RPL534-D2-${id}-NOTICE`, () => {
+    const details = defaultChange(base, head);
+    assert.equal(details.length, 1, JSON.stringify(details));
+    assert.ok(details[0].startsWith(`${expected} (scripts/test-default.mjs:`), details[0]);
+  }]),
+  ['FX-RPL534-D3-SHELL-NOTICE', () => {
+    const details = defaultChange(
+      ['#!/bin/sh', 'MAX_WAIT=5  # 초', 'limit="${LIMIT:-3}"'],
+      ['#!/bin/sh', 'MAX_WAIT=50  # 초', 'limit="${LIMIT:-30}"'],
+      'scripts/test-default.sh',
+    );
+    assert.deepEqual(details, [
+      'MAX_WAIT 값이 바뀜: 5 → 50 (scripts/test-default.sh:2)',
+      'LIMIT 값이 바뀜: 3 → 30 (scripts/test-default.sh:3)',
+    ]);
+  }],
+  ['FX-RPL534-D4-RENAMED-FILE-NOTICE', () => {
+    const body = ['const a = 1;', 'const b = 2;', 'const c = 3;', 'const d = 4;', 'const e = 5;'];
+    const result = checkRealRange({ 'scripts/test-old.mjs': [...body, 'const MAX = 2;'] }, dir => {
+      gitIn(dir, ['mv', 'scripts/test-old.mjs', 'scripts/test-new.mjs']);
+      writeLines(dir, 'scripts/test-new.mjs', [...body, 'const MAX = 9;']);
+    });
+    assert.deepEqual(defaultDetails(result), ['MAX 값이 바뀜: 2 → 9 (scripts/test-new.mjs:6)']);
+  }],
+  // 알리지 않아야 하는 경우.
+  ...[
+    ['NEW-SETTING', ['run(1);'], ['run(1);', 'const MAX_RETRY = 5;', "test('new', { timeout: 9000 }, () => {});"]],
+    ['NEW-TEST-BESIDE-SAME-NAME', ['a({ timeout: 100 });'], ['a({ timeout: 100 });', 'b({ timeout: 9000 });']],
+    ['REMOVED-SETTING', ['const MAX_RETRY = 5;', 'run();'], ['run();']],
+    ['NAME-ONLY', ['const MAX_RETRY = 2;'], ['const RETRY_LIMIT = 2;']],
+    ['COMMENT', ['run(); // timeout: 5', '/* limit = 5', ' * max: 3', ' */'], ['run(); // timeout: 50', '/* limit = 50', ' * max: 30', ' */']],
+    ['UNRELATED-NUMBER', ['const port = 3000;', 'const second = 1;'], ['const port = 3001;', 'const second = 2;']],
+    ['COMPARISON', ['if (attempts <= 5 || max === 3) run();'], ['if (attempts <= 6 || max === 4) run();']],
+    ['ASSERTION', ['assert.deepEqual(read(), { timeout: 5 });'], ['assert.deepEqual(read(), { timeout: 6 });']],
+    ['SAME-VALUE-OTHER-SPELLING', ['const timeoutMs = 60000;'], ['const timeoutMs = 60 * 1_000; // 1분']],
+    ['REINDENT', ['run({ timeout: 5000, retries: 2 });'], ['run({', '  timeout: 5000,', '  retries: 2,', '});']],
+  ].map(([id, base, head]) => [`FX-RPL534-D5-${id}-SILENT`, () => assert.deepEqual(defaultChange(base, head), [])]),
+  ['FX-RPL534-D6-NEW-FILE-AND-PRODUCT-FILE-SILENT', () => {
+    const result = checkRealRange({ 'scripts/run.mjs': ['const MAX = 2;'] }, dir => {
+      writeLines(dir, 'scripts/run.mjs', ['const MAX = 9;']);
+      writeLines(dir, 'scripts/test-added.mjs', ['const MAX = 9;']);
+    });
+    assert.deepEqual(result.violations, []);
+  }],
+  // 기존 판정 불변: 안내가 BLOCK을 만들거나 없애지 않는다.
+  ['FX-RPL534-D7-EXISTING-GRADES-UNCHANGED', () => {
+    const base = { 'scripts/test-d7.mjs': ['const MAX = 2;'], 'scripts/test-gone.mjs': ['run();'] };
+    const result = checkRealRange(base, dir => {
+      writeLines(dir, 'scripts/test-d7.mjs', ['const MAX = 9;', "test.skip('x', () => {});"]);
+      gitIn(dir, ['rm', '-q', 'scripts/test-gone.mjs']);
+    });
+    assert.equal(result.status, 'FAIL');
+    assert.deepEqual(result.violations.map(v => `${v.severity} ${v.code}`),
+      ['BLOCK TEST_FILE_DELETED', 'ADVISORY SKIP_OR_ONLY_ADDED', `ADVISORY ${DEFAULT_CODE}`]);
+  }],
+];
+
 const failures = [];
-const all = [...cases, ...realCases, ...cliCases, ...configCases, ...cliConfigCases];
+const all = [...cases, ...realCases, ...cliCases, ...configCases, ...cliConfigCases, ...defaultCases];
 for (const [id, run] of all) {
   try {
     run();

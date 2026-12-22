@@ -220,16 +220,12 @@ scenario("(d 반례) 근거를 적은 기본값 변경과 일반 테스트 보�
   assert.match(strengthened.stdout, /PASS \(block 0, advisory 0\)/);
 });
 
-knownGap("(d) 개별 테스트 파일 안의 기본값을 느슨하게 바꾸면 차단도 안내도 없다", {
-  current: "안내 없음",
-  desired: "안내 또는 차단",
-  observe: () => {
-    const result = contractCheck("in-test-default",
-      { [PRODUCT_TEST]: BASE_FILES[PRODUCT_TEST].replace("?? 2", "?? 99") });
-    // 검사 CLI가 끝까지 돌았는지 먼저 확인한다. 실행 오류를 틈으로 세지 않는다.
-    assert.match(result.stdout, /test-contract check: \w+ \(block \d+, advisory \d+\)/, result.stderr);
-    return result.status === 0 && result.stdout.includes("(block 0, advisory 0)") ? "안내 없음" : "안내 또는 차단";
-  },
+scenario("(d) 개별 테스트 파일 안의 기본값을 바꾸면 막지는 않고 이전 값과 새 값을 안내한다", () => {
+  const result = contractCheck("in-test-default",
+    { [PRODUCT_TEST]: BASE_FILES[PRODUCT_TEST].replace("?? 2", "?? 99") });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /\[ADVISORY\] IN_TEST_DEFAULT_CHANGED .*MAX_RETRY 값이 바뀜: 2 → 99 \(scripts\/test-retry\.mjs:1\)/);
+  assert.match(result.stdout, /PASS \(block 0, advisory 1\)/);
 });
 
 // (e) 같은 저장소에서 worktree만 바꿔 같은 원인이 반복됐다.
