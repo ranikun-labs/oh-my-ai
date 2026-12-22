@@ -7,10 +7,11 @@
 - 현재 상태: **Advisory PoC**. 결과는 독립 검수 증거로 기록하지 않는다. 결과 필드는 항상 `advisory: true`다.
 - 기본 경로는 MANUAL(기존 외부 독립 검수)이다. AUTO는 명시 위임이 있을 때만 열린다.
 - 이번 단계에서 하지 않는 것: API Key 등록, 실제 유료 API 호출, GitHub 설정 변경, Required Check 지정, 검수 적격성 정책(`config/review-policy.json`) 변경.
-- 선택형 CI 실증(Owner 2026-12-21, RPL-541 HOLD 해제 범위): `.github/workflows/auto-review-advisory.yml`(PR에 `ai-review` 라벨을 달 때만, 포크 제외, 기본 브랜치 대상 PR만)과 `scripts/auto-review-ci.mjs`(Messages API 1회, 재시도 0회)가 있다. 결과는 PR 코멘트 advisory뿐이며 영수증을 쓰지 않고 required check가 아니다. 실제 교환·호출은 Owner 승인 후 NOT_RUN이다.
+- 선택형 CI 실증(Owner 2026-12-21, RPL-541 HOLD 해제 범위): `.github/workflows/auto-review-advisory.yml`(PR에 `ai-review` 라벨을 달 때만, 포크 제외, 기본 브랜치 대상 PR만)과 `scripts/auto-review-ci.mjs`(Messages API 1회, 재시도 0회)가 있다. 결과는 PR 코멘트 advisory뿐이며 영수증을 쓰지 않고 required check가 아니다. 실제 교환·호출은 Owner의 Console·환경 설정 전이라 아직 NOT_RUN이다.
 - 인증 방식: **WIF(Workload Identity Federation)만 쓴다.** 장기 `ANTHROPIC_API_KEY`는 등록하지 않고 워크플로·스크립트 어디에서도 읽지 않는다. 순서는 (1) GitHub OIDC 요청 토큰을 `ACTIONS_ID_TOKEN_REQUEST_URL`에 `audience=https://api.anthropic.com`을 붙여 `Authorization: Bearer <요청 토큰>`으로 GET해 JWT를 받고, (2) `POST https://api.anthropic.com/v1/oauth/token`에 `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, `assertion`(JWT), `federation_rule_id`, `organization_id`(+ 설정된 경우 `service_account_id`, `workspace_id`)를 보내 단기 access token을 받고, (3) Messages 호출에 `authorization: Bearer <access token>`을 쓴다. 헤더 `anthropic-version`은 `2026-10-21`이다.
 - 실행 기준: 검수 스크립트와 워크플로 정의는 **신뢰된 기본 브랜치의 고정 SHA**(`github.sha`, `pull_request_target`에서 기본 브랜치 최신 커밋)에서만 실행한다. PR head는 git 객체로만 fetch해 diff 입력으로 쓰고 코드를 실행하지 않는다. diff는 `--no-ext-diff --no-textconv`로 계산한다. PR이 기본 브랜치가 아닌 브랜치를 향하면 job 조건에서 제외한다.
-- 필요한 변수(Environment `ai-review`의 variables, secret 아님): `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID`(선택, 설정 시 교환 본문에 포함), `ANTHROPIC_WORKSPACE_ID`(선택), `AI_REVIEW_MODEL`. 네 변수는 검수 step의 env에만 전달된다. 저장소 ID·Environment·Workflow·이벤트 제한은 federation rule 쪽에서도 제한한다(운영 세션 설정).
+- 필요한 변수(Environment `ai-review`의 variables, secret 아님): `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID`(선택, 설정 시 교환 본문에 포함), `ANTHROPIC_WORKSPACE_ID`(선택), `AI_REVIEW_MODEL`. 네 변수는 검수 step의 env에만 전달된다. 연결 규칙(federation rule) 설정 시 Owner는 네 변수를 모두 등록한다. 서비스 계정 ID(`ANTHROPIC_SERVICE_ACCOUNT_ID`)가 선택인지는 아직 미확인이라 등록을 권장하며, 코드는 값이 있을 때만 교환 본문에 넣는다. 저장소 ID·Environment·Workflow·이벤트 제한은 federation rule 쪽에서도 제한한다(운영 세션 설정).
+- 미검증 항목(완료로 보지 않는다): 실제 연결 규칙(federation rule)의 신뢰 조건, 서비스 계정의 권한 범위, 월간 크레딧 적용 여부는 아직 검증되지 않았다.
 - 실패 처리(유료 호출 0회 경로 포함):
   - 보호 경로·모델·입력 가드 실패: 교환도 호출도 하지 않는다(BLOCKED 또는 NOT_RUN).
   - WIF 변수 또는 OIDC 요청 환경 없음: NOT_RUN, 정상 종료(설정 전 기본 상태).
@@ -18,16 +19,16 @@
   - 교환 재시도는 0회다. 토큰 교환 응답·요청 토큰·JWT·access token은 디스크에 쓰지 않고 결과·코멘트·로그에 싣지 않는다(scrub).
 - 운영 세션(RPL-400) 몫(이 PR은 GitHub 설정·Console·Terraform을 바꾸지 않는다): Environment `ai-review` 변수 설정, federation rule 생성과 제한, 보호 브랜치 제한(배포 브랜치는 기본 브랜치만), 필수 reviewer. 이 설정 전에는 WIF 변수가 없어 NOT_RUN으로 끝난다.
 - 알려진 한계:
-  - `id-token: write`는 job 단위 권한이라 이 job의 모든 step(중복 확인·checkout·fetch 포함)이 OIDC 요청 환경 변수를 볼 수 있다. 실제 토큰 교환은 스크립트 한 곳(`scripts/auto-review-ci.mjs`)만 하며 다른 파일은 이 변수를 읽지 않는다(테스트가 단언). diff 준비를 id-token 없는 별도 job으로 나누는 안은 구조가 커져 이번 PR에서 구현하지 않았다.
+  - `id-token: write`는 job 단위 권한이라 이 job의 모든 step(중복 확인·checkout·fetch 포함)이 OIDC 요청 환경 변수를 볼 수 있다. 실제 토큰 교환은 스크립트 한 곳(`scripts/auto-review-ci.mjs`)만 하며, 테스트는 `scripts/*.mjs`와 `scripts/lib/*.mjs`(테스트 파일 제외)에서 이 변수 이름을 읽는 파일이 그 한 곳뿐인지 단언한다. 워크플로 파일 자체와 그 밖의 디렉터리는 이 정적 검사 범위 밖이다. diff 준비를 id-token 없는 별도 job으로 나누는 안은 구조가 커져 이번 PR에서 구현하지 않았다.
   - JWT 클레임 값(sub·ref·repository 등)과 실제 federation rule 매칭은 첫 교환에서 확인해야 한다. 이번 PR에서는 실제 교환을 하지 않았다(NOT_RUN).
-  - 서드파티 action(`actions/checkout@v4`, `actions/setup-node@v4`)은 태그 고정이며 커밋 SHA 고정은 아니다. 버전 변경은 하지 않았다(보고만).
+  - GitHub 공식 action(`actions/checkout`, `actions/setup-node`)은 커밋 SHA로 고정했다. checkout은 `11d5960a326750d5838078e36cf38b85af677262`(v4.4.0), setup-node는 `49933ea5288caeca8642d1e84afbd3f7d6820020`(v4.4.0)이며, 둘 다 `git ls-remote https://github.com/actions/<name> refs/tags/v4.4.0`으로 직접 확인한 값이다. 테스트가 `uses:` 줄마다 40자 SHA와 버전 주석이 있는지 단언한다. 이 SHA는 이후 버전 갱신 때 다시 확인해야 한다.
   - 토큰 수명과 job 실행 시간: 교환 1회로 호출 1회를 끝내므로 장시간 갱신 로직은 없다(timeout 10분).
 - 보안(실제 보장 범위): 트리거는 `pull_request_target`이라 워크플로 정의(YAML)는 PR이 아니라 base 브랜치 것이 실행된다. 검수 스크립트도 기본 브랜치 고정 SHA에서 실행된다. job이 `environment: ai-review`를 지정하므로 Environment 보호 규칙과 변수 접근 제한이 적용된다. 이 설정이 없으면 위 보장은 성립하지 않는다.
 - 자격 증명 비보존: checkout은 `persist-credentials: false`다. 이후 `git fetch`는 토큰 없이 한다(공개 저장소 전제).
 - 모델: 코드에 고정하지 않는다. Environment 변수 `AI_REVIEW_MODEL`(형식 `claude-…`)로만 받고, 미설정·형식 오류면 호출 없이 NOT_RUN(사유 "모델 미설정(AI_REVIEW_MODEL)")이다. 모델 선택은 비공개 정책 몫이다.
 - 같은 HEAD 재호출 방지: 코멘트 첫 줄에 숨은 마커 `<!-- auto-review-advisory head=<SHA> -->`를 넣고, 워크플로가 API 호출 전에 같은 HEAD 마커가 있는 `github-actions[bot]` 코멘트를 찾으면 건너뛴다(NOT_RUN 코멘트는 호출이 없었으므로 제외). 라벨을 다시 달아도 같은 HEAD는 재호출 0회다.
 - 보호 경로가 하나라도 있으면 호출하지 않는다(BLOCKED → MANUAL).
-- 종료 코드: 결과 status가 ERROR이면 스크립트 종료 코드가 0이 아니다(job 실패로 보인다). NOT_RUN·BLOCKED는 0이다. 코멘트 step은 `if: always()`라 실패해도 남는다.
+- 종료 코드: 결과 status가 ERROR이면 스크립트 종료 코드가 0이 아니다(job 실패로 보인다). NOT_RUN·BLOCKED는 0이다. 단, WIF 교환 실패는 NOT_RUN이지만 종료 코드 1이다(`exchange_failed: true`, `exitCodeFor`와 일치). 설정 없음·모델 미설정·가드 차단은 종료 코드 0이다. 코멘트 step은 `if: always()`라 실패해도 남는다.
 
 ## 2. 검수 모드
 
@@ -98,7 +99,7 @@ PoC 단계 규칙:
 
 ## 6. 남은 Owner Gate
 
-- API Key 발급·등록, 실제 유료 API 호출 승인.
+- 연결 규칙(federation rule)·환경 변수 설정(Console·Environment 변수), 실제 교환과 유료 호출 승인. 장기 API Key는 등록하지 않는다.
 - workflow_dispatch 추가와 GitHub 설정 변경.
 - Required Check 지정, 검수 적격성 정책 변경.
 - 위험 등급별 `approved_risk_grade` 승인.
@@ -126,10 +127,10 @@ PR 한 건의 입력(PR 번호, 고정 HEAD, 변경 파일, 위임 범위, Write
 - 검증하는 단계: 모드 해석, 위임 범위, 실행 전 가드(고정 HEAD·독립성·중복 키·예산), 보호 경로, 비용 상한, 가짜 transport 실행, 증거 인정 조건.
 - dry-run 결과는 PR 검수 기록(코멘트)으로 남기지 않는다. 병합 가드 코드는 바꾸지 않는다.
 - 증거 인정은 항상 누락이다. 예산·중복 방지 영속 증거는 Adapter 책임이라 dry-run이 만들지 않고, `approved_risk_grade`는 Owner 승인 전이다.
-- NOT_RUN: 실제 API 호출, API Key 발급·등록, 실제 모델 추론 강도 관측, workflow 실행, PR 검수 기록 작성.
+- NOT_RUN: 실제 API 호출, WIF 연결 규칙·변수 설정, 실제 모델 추론 강도 관측, workflow 실행, PR 검수 기록 작성.
 
 남은 Owner Gate 4개(dry-run으로 대신하지 못하는 것):
-1. API Key 발급·등록.
+1. 연결 규칙(federation rule)·환경 변수 설정(WIF, API Key 아님).
 2. 실제 유료 API 호출 승인.
 3. `.github/workflows` 추가(workflow_dispatch 연결).
 4. 위험 등급별 `approved_risk_grade` 인정 승인.
