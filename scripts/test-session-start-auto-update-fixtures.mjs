@@ -644,14 +644,16 @@ test("detached + managed + clean + ancestor: moves to origin tip, runs install o
   assert.equal(state.install_status, "running");
 });
 
-test("detached + clean: installs dev-main-flow only when it was installed before", () => {
+// RPL-481: install-shared 가 Core Skill 을 Codex 에도 연결하므로 dev-main-flow 가 이미 있어도 단계를 더하지 않는다.
+// 더하면 이름 충돌만으로 설치 전체가 failed 로 남아 세션마다 재설치한다.
+test("detached + clean: an existing dev-main-flow entry adds no extra install step", () => {
   const f = manage(detachedFixture("detached-devflow"));
   advanceRemote(f);
   fs.mkdirSync(path.join(f.home, ".agents", "skills", "dev-main-flow"), { recursive: true });
   const calls = [];
   const out = runDetached(f, { calls });
   assert.equal(out.applied, true);
-  assert.deepEqual(calls, [["install-shared", "install-dev-main-flow"]]);
+  assert.deepEqual(calls, [["install-shared"]]);
 });
 
 test("detached + dirty tracked file: skipped without fetch, stamp, or install", () => {
@@ -964,6 +966,133 @@ test("installer in a temp copy with temp HOME: a conflicting install keeps the u
   assert.equal(typeof result.status, "number", result.error ? String(result.error) : "installer did not finish");
   assert.equal(fs.readFileSync(path.join(home, ".local", "bin", "oh-my-ai"), "utf8"), "user-owned\n", "conflicting user file must not be replaced");
   assert.equal(JSON.parse(fs.readFileSync(path.join(home, ".claude", "settings.json"), "utf8")).theme, "dark", "user settings must survive the merge");
+});
+
+// ---- 실제 make install-shared·setup.sh 로 도는 자동 갱신 (RPL-481) ----
+// 원본 저장소의 복사본을 원격으로 삼아 독립 clone 과 임시 HOME 에서만 설치한다.
+let realRemote = null;
+function realInstallFixture(label) {
+  if (!realRemote) {
+    const base = fs.mkdtempSync(path.join(tempRoot, "real-install-"));
+    const seed = path.join(base, "seed");
+    realRemote = path.join(base, "remote.git");
+    const skip = (src) => !path.relative(repoRoot, src).split(path.sep).some((part) => part === ".git" || part === "node_modules");
+    fs.cpSync(repoRoot, seed, { recursive: true, filter: skip, verbatimSymlinks: true });
+    git(base, ["init", "-q", "-b", "main", seed]);
+    git(seed, ["add", "-f", "-A"]);
+    git(seed, ["commit", "-q", "-m", "installed"]);
+    git(seed, ["commit", "-q", "--allow-empty", "-m", "upgrade"]);
+    git(base, ["clone", "-q", "--bare", seed, realRemote]);
+  }
+  const root = fs.mkdtempSync(path.join(tempRoot, `real-${label}-`));
+  const clone = path.join(root, "clone");
+  const home = path.join(root, "home");
+  const stateHome = path.join(root, "state");
+  const origin = `file://${realRemote}`;
+  git(root, ["clone", "-q", origin, clone]);
+  git(clone, ["checkout", "-q", "--detach", "HEAD~1"]);
+  fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+  fs.symlinkSync(path.join(clone, "claude", "CLAUDE.md"), path.join(home, ".claude", "CLAUDE.md"));
+  return manage({
+    root, clone, home, stateHome, origin,
+    skills: path.join(home, ".agents", "skills"),
+    // 호출자의 환경(CLAUDE_DIR·AGENT_DIR·CI 등)을 물려받지 않게 필요한 값만 넘긴다.
+    env: () => ({ PATH: process.env.PATH, HOME: home, XDG_STATE_HOME: stateHome, OH_MY_AI_AUTO_UPDATE: "1" }),
+  });
+}
+
+// 제품과 같은 설치 스크립트를 자동 갱신이 정한 단계 그대로 돌린다. 분리 실행만 동기 실행으로 바꿔 끝난 상태를 바로 확인한다.
+function realInstall({ repo, env, steps, logPath, sha }) {
+  const lib = path.join(repoRoot, "scripts", "lib", "session-start-auto-update.mjs");
+  const result = spawnSync("bash", ["-c", installScript(), "oh-my-ai-auto-install", repo, logPath, sha, process.execPath, lib, ...steps], { env, encoding: "utf8", timeout: 120000 });
+  assert.equal(result.status, 0, `install script did not finish: ${result.error ?? result.stderr}`);
+  return { started: true, note: "finished" };
+}
+
+const realSession = (f, now) => runDetached(f, { now, runInstall: realInstall });
+const installLog = (f) => fs.readFileSync(path.join(stateDirOf(f), "auto-update-install.log"), "utf8");
+const installRuns = (f) => installLog(f).match(/make install-shared start/g).length;
+
+// HOME 아래 모든 항목의 종류·내용·수정 시각. 두 시점을 비교해 바뀐 것이 없는지 본다.
+function snapshot(root) {
+  return fs.readdirSync(root, { recursive: true }).sort().map((name) => {
+    const file = path.join(root, name);
+    const stat = fs.lstatSync(file);
+    const body = stat.isSymbolicLink() ? fs.readlinkSync(file) : stat.isFile() ? fs.readFileSync(file, "base64") : "dir";
+    return `${name} ${stat.mtimeMs} ${body}`;
+  });
+}
+
+// 첫 자동 갱신이 성공으로 확정되고, 이어지는 두 세션(6시간 제한 안·밖)이 설치를 다시 하지 않고 HOME 도 바꾸지 않는지 본다.
+function assertInstallsOnce(f) {
+  const start = Date.now();
+  assert.equal(realSession(f, start).applied, true);
+  const state = readState(f);
+  assert.equal(state.install_status, "succeeded", installLog(f));
+  assert.equal(state.installed_sha, head(f));
+  const before = snapshot(f.home);
+  for (const later of [MINUTE, 7 * HOUR]) {
+    assert.deepEqual(realSession(f, start + later), { applied: false, message: "" });
+  }
+  assert.equal(installRuns(f), 1, "later sessions must not reinstall");
+  assert.deepEqual(snapshot(f.home), before, "later sessions must not change HOME");
+}
+
+test("real install: a clean HOME succeeds once, links the Codex Core Skills, and a second install changes nothing", () => {
+  const f = realInstallFixture("clean");
+  assertInstallsOnce(f);
+  for (const name of ["dev-main-flow", "adaptive-goal-closure", "engineering-communication-ko"]) {
+    assert.ok(fs.lstatSync(path.join(f.skills, name)).isSymbolicLink(), `${name} must be linked`);
+    assert.ok(fs.existsSync(path.join(f.skills, name, "SKILL.md")), `${name} must resolve`);
+  }
+  // 설치 자체를 한 번 더 돌려도 HOME 이 그대로여야 한다(멱등).
+  const before = snapshot(f.home);
+  const again = spawnSync("make", ["install-shared"], { cwd: f.clone, env: f.env(), encoding: "utf8", timeout: 120000 });
+  assert.equal(again.status, 0, again.stdout + again.stderr);
+  assert.deepEqual(snapshot(f.home), before, "a second install must be idempotent");
+});
+
+test("real install: a user Skill with a managed name is kept and does not cause a reinstall every session", () => {
+  const f = realInstallFixture("name-conflict");
+  const userSkill = path.join(f.skills, "dev-main-flow");
+  const body = "---\nname: dev-main-flow\ndescription: user-owned\n---\nmine\n";
+  fs.mkdirSync(userSkill, { recursive: true });
+  fs.writeFileSync(path.join(userSkill, "SKILL.md"), body);
+  assertInstallsOnce(f);
+  assert.equal(fs.lstatSync(userSkill).isDirectory(), true, "user directory must not become a link");
+  assert.deepEqual(fs.readdirSync(userSkill), ["SKILL.md"]);
+  assert.equal(fs.readFileSync(path.join(userSkill, "SKILL.md"), "utf8"), body);
+  assert.match(installLog(f), /warn: Codex dev-main-flow .*not overwritten/, "the conflict must stay visible in the install log");
+});
+
+test("real install: a symlinked ~/.agents is kept and does not cause a reinstall every session", () => {
+  const f = realInstallFixture("agents-link");
+  const real = path.join(f.root, "dotfiles-agents");
+  fs.mkdirSync(path.join(real, "skills", "dev-main-flow"), { recursive: true });
+  fs.writeFileSync(path.join(real, "skills", "dev-main-flow", "SKILL.md"), "mine\n");
+  fs.symlinkSync(real, path.join(f.home, ".agents"));
+  assertInstallsOnce(f);
+  assert.equal(fs.readlinkSync(path.join(f.home, ".agents")), real);
+  assert.equal(fs.readFileSync(path.join(real, "skills", "dev-main-flow", "SKILL.md"), "utf8"), "mine\n");
+});
+
+test("real install: a failing install-shared stays failed, and the next session retries and recovers", () => {
+  const f = realInstallFixture("recover");
+  const settings = path.join(f.home, ".claude", "settings.json");
+  fs.writeFileSync(settings, "{ broken\n");
+  const start = Date.now();
+  assert.equal(realSession(f, start).applied, true);
+  const failed = readState(f);
+  assert.equal(failed.install_status, "failed", installLog(f));
+  assert.equal(failed.installed_sha, null);
+  assert.equal(fs.readFileSync(settings, "utf8"), "{ broken\n", "broken user settings must be preserved");
+
+  fs.writeFileSync(settings, "{}\n");
+  assert.match(realSession(f, start + MINUTE).message, /설치 재시도/);
+  const recovered = readState(f);
+  assert.equal(recovered.install_status, "succeeded", installLog(f));
+  assert.equal(recovered.installed_sha, head(f));
+  assert.equal(installRuns(f), 2);
 });
 
 test("settings merge (install path): existing user keys and hooks survive merge-runtime-hooks", () => {

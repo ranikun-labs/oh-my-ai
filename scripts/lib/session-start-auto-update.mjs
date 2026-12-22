@@ -103,7 +103,7 @@ function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin, targetBranch, r
   // 시도 자체를 기록해 오프라인·실패 상태에서 매 세션 fetch하지 않게 한다.
   if (!writeStamp(stampPath, now)) return NONE;
 
-  if (detached) return updateDetached({ repo, target, env, timeoutMs, targetBranch, home, stateDir, runInstall, now });
+  if (detached) return updateDetached({ repo, target, env, timeoutMs, targetBranch, stateDir, runInstall, now });
 
   const before = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
   // 정체성을 확인한 바로 그 주소(target.fetchUrl)로 fetch한다. "origin" 이름으로 다시 풀면 확인한 값과 달라질 수 있다.
@@ -127,7 +127,7 @@ function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin, targetBranch, r
 // detached 관리 체크아웃 경로. 호출 전에 정체성(resolveRepo)과 stamp 확인이 끝나 있어야 한다.
 // 관리 대상 판정: 상태 파일의 checkout_sha 가 현재 HEAD와 같아야 한다(setup 이 record-managed-head 로 기록). 기록이 없거나 다르면 아무것도 하지 않는다.
 // 설치 성공은 설치 프로세스가 끝나 finishInstall 이 기록한 뒤에만 인정한다. 체크아웃 갱신은 설치 성공의 증거가 아니다.
-function updateDetached({ repo, target, env, timeoutMs, targetBranch, home, stateDir, runInstall, now }) {
+function updateDetached({ repo, target, env, timeoutMs, targetBranch, stateDir, runInstall, now }) {
   const ref = `refs/remotes/origin/${targetBranch}`;
   const before = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
   const state = readState(stateDir);
@@ -161,7 +161,7 @@ function updateDetached({ repo, target, env, timeoutMs, targetBranch, home, stat
     // HEAD가 그대로이고 설치도 확정돼 있으면 할 일이 없다. 설치가 실패·불명확했다면 HEAD가 최신이어도 다시 설치한다.
     if (!moved && !installNeeded(state, now)) return NONE;
 
-    const steps = installSteps(env, home);
+    const steps = INSTALL_STEPS;
     const logPath = path.join(stateDir, AUTO_UPDATE_INSTALL_LOG);
     const outcome = startInstall({ repo, env, steps, logPath, stateDir, sha: current, previous: state, runInstall, now });
     handedOff = outcome.started;
@@ -251,13 +251,9 @@ function skipReasons(repo, env, timeoutMs, state) {
 }
 
 // 설치 대상. 기존 Makefile 타깃만 쓴다(make install-shared 는 instructions 재생성을 포함한다).
-// dev-main-flow 는 Codex 쪽 명시 옵트인이라 기존에 연결된 적이 있을 때만 다시 맞춘다.
-function installSteps(env, home) {
-  const agentDir = env.AGENT_DIR || path.join(home, ".agents");
-  const steps = ["install-shared"];
-  if (exists(path.join(agentDir, "skills", "dev-main-flow"))) steps.push("install-dev-main-flow");
-  return steps;
-}
+// install-dev-main-flow 는 넣지 않는다. install-shared 가 같은 Skill 을 Codex 에도 연결하며, 그 명령은 사용자 Skill 과
+// 이름만 겹쳐도 실패로 끝나 설치 전체가 failed 로 남고 세션마다 재설치한다(RPL-481).
+const INSTALL_STEPS = ["install-shared"];
 
 // 상태를 "설치 진행 중(running)"으로 먼저 남기고 설치를 분리 프로세스로 넘긴다. 실행이 안 되면 failed 로 남긴다.
 // previous 의 installed_sha 는 그대로 둔다(이전 정상 설치 기록 보존).
@@ -488,15 +484,6 @@ function spawnDetached(argv, env) {
     return child;
   } catch {
     return null;
-  }
-}
-
-function exists(p) {
-  try {
-    fs.lstatSync(p);
-    return true;
-  } catch {
-    return false;
   }
 }
 
