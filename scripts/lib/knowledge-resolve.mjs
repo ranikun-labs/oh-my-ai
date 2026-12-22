@@ -14,6 +14,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { TYPES, judgeSnapshot, keywordsOf, sortByRelevance } from "./knowledge-core.mjs";
 import { createLocalSource } from "./knowledge-local.mjs";
+import { createGitSource, directReadEligibility, listTree } from "./knowledge-git-source.mjs";
 
 export { judge } from "./knowledge-core.mjs";
 
@@ -181,17 +182,29 @@ export function processRepo(repo, root, opts, keys) {
     coverage.state = "offline";
     warnings.push({ repo: repo.id, code: "offline", message: `--offline: fetch 없이 로컬 ${ref}(${coverage.manifest_sha.slice(0, 7)}) 기준. 최신이 아닐 수 있다` });
   }
-  let tmp;
-  try {
-    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ohmyai-resolve-"));
-  } catch (e) {
-    throw new TmpDirError(`임시 폴더를 만들 수 없어 조회하지 못했다 (${e.code ?? e.message}: ${os.tmpdir()}). 쓰기 가능한 TMPDIR 이 필요하다. 결과 없음이 아니다.`);
+  // RPL-608 2단계: 무시 대상이 없음이 확실하면 고정 커밋의 git 객체를 바로 읽는다(임시 폴더 없음, 읽기 전용 TMPDIR 에서도 동작).
+  // 확실하지 않으면 기존 임시 폴더 방식을 그대로 쓴다. 결과 형식은 같다(scripts/test-knowledge-git-source.mjs 가 바이트 동등성을 확인).
+  const direct = directReadEligibility(clone, coverage.manifest_sha);
+  let tmp = null;
+  let source;
+  if (direct.ok) {
+    source = createGitSource(clone, coverage.manifest_sha, listTree(clone, coverage.manifest_sha));
+  } else {
+    try {
+      tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ohmyai-resolve-"));
+    } catch (e) {
+      throw new TmpDirError(`임시 폴더를 만들 수 없어 조회하지 못했다 (${e.code ?? e.message}: ${os.tmpdir()}). 쓰기 가능한 TMPDIR 이 필요하다. 결과 없음이 아니다.`);
+    }
+    const ex = extractTree(clone, coverage.manifest_sha, tmp);
+    if (!ex.ok) {
+      fs.rmSync(tmp, { recursive: true, force: true });
+      return stop("unreachable", ex.error);
+    }
+    source = createLocalSource(tmp);
   }
   try {
-    const ex = extractTree(clone, coverage.manifest_sha, tmp);
-    if (!ex.ok) return stop("unreachable", ex.error);
-    // 판정은 코어가 한다. 임시 트리를 로컬 원천으로 넘기고, 코어가 낸 경고·상태를 레포 id와 함께 옮긴다.
-    const snap = judgeSnapshot({ repoId: repo.id, ref, source: createLocalSource(tmp), opts, keys });
+    // 판정은 코어가 한다. 원천(임시 트리 또는 git 객체)을 넘기고, 코어가 낸 경고·상태를 레포 id와 함께 옮긴다.
+    const snap = judgeSnapshot({ repoId: repo.id, ref, source, opts, keys });
     for (const w of snap.warnings) warnings.push({ repo: repo.id, ...w });
     if (snap.state !== "ok") {
       coverage.state = snap.state;
@@ -199,7 +212,7 @@ export function processRepo(repo, root, opts, keys) {
     }
     return { coverage, warnings, judged: snap.judged };
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
 

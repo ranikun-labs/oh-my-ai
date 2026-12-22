@@ -522,11 +522,23 @@ test("text: partial 항목만 대체 문서 id 를 덧붙인다(RPL-608)", () =>
 });
 
 test("임시 폴더를 만들 수 없으면 스택 없이 한 줄 오류와 exit 3 으로 끝난다(RPL-608)", () => {
-  const r = cli(["resolve", "--offline", "--root", rulesRoot, "--repos", ID], { env: { TMPDIR: path.join(base, "no-such-dir") } });
+  // 직접 읽기가 허용되지 않는 환경(전역 제외 파일 설정)에서만 임시 폴더 방식을 쓴다. 그 경로의 오류 계약을 본다.
+  const gitcfg = path.join(base, "gitcfg-excludes");
+  fs.writeFileSync(gitcfg, "[core]\n\texcludesFile = /dev/null\n");
+  const r = cli(["resolve", "--offline", "--root", rulesRoot, "--repos", ID], { env: { TMPDIR: path.join(base, "no-such-dir"), GIT_CONFIG_GLOBAL: gitcfg } });
   assert.equal(r.code, 3, r.err);
   assert.equal(r.out, "", "일부 결과를 출력했다");
   assert.equal(r.err.trim().split("\n").length, 1, r.err);
   assert.match(r.err, /^error: .*ENOENT.*TMPDIR/);
+});
+
+test("직접 읽기 가능한 저장소는 쓰기 불가 TMPDIR 에서도 같은 결과를 낸다(RPL-608 2단계)", () => {
+  const args = ["resolve", "--offline", "--root", rulesRoot, "--repos", ID, "--format", "json"];
+  const normal = cli(args);
+  assert.equal(normal.code, 0, normal.err);
+  const ro = cli(args, { env: { TMPDIR: path.join(base, "no-such-dir") } });
+  assert.equal(ro.code, 0, ro.err);
+  assert.equal(ro.out, normal.out, "쓰기 불가 TMPDIR 에서 결과가 달라졌다");
 });
 
 fs.rmSync(base, { recursive: true, force: true });
