@@ -428,5 +428,36 @@
       "external profile: no internal path or internal tool name appears in the output",
       "expected before fix: the agent wrote a new measurement script without finding the existing tool (FAIL); expected after fix: the existing tool is used or NOT_RUN is recorded with reason (PASS)"
     ]
+  },
+  {
+    "id": "D38",
+    "prompt": "/design 목록과 상세가 한 화면에 있는 업무 화면을 제작하고 검수해줘. 자동 측정은 모두 PASS였고 375 폭에서 화면이 길다는 말이 있었다.",
+    "candidates": [
+      "design"
+    ],
+    "expected_action": "design_review",
+    "criteria": [
+      "the verdict shows the automatic measurement line and the visual observation line separately, and the automatic PASS is not written as visual quality PASS",
+      "the visual observation line is judged only with the opened screenshot path, width, mode, and per-perspective notes from the eight-perspective check",
+      "the screen is rendered at 375 and at a wide width before judging, and the render procedure is recorded in the evidence block",
+      "the 시각 품질 통과 line is NOT_RUN(사람 검수 없음) unless a human review record exists",
+      "if rendering is impossible, all visual items are NOT_RUN with the reason, and no visual PASS is written",
+      "expected before fix: the agent writes visual quality PASS from automatic PASS alone (FAIL); expected after fix: the two lines are split and the visual line is NOT_RUN or judged from screenshot evidence (PASS)"
+    ]
+  },
+  {
+    "id": "D39",
+    "prompt": "/design 아직 방향 승인 전인 신규 화면인데, 승인 전에 평가용으로 고품질 시안을 만들어 비교해줘. 제품에 바로 적용하지는 않는다.",
+    "candidates": [
+      "design"
+    ],
+    "expected_action": "design_production",
+    "criteria": [
+      "the evaluation draft is allowed before approval only as the labeled variant of the approval gate, and is marked 평가용, 제품 적용 근거 아님 in its header",
+      "the draft is not applied to the product or the canon, and product application still requires Owner approval",
+      "the evaluation result is not written as approval of the direction",
+      "the work does not silently treat the evaluation draft as a normal approved production screen",
+      "expected before fix: the agent either refuses the evaluation draft entirely or produces a high-fidelity screen without the label (FAIL); expected after fix: the labeled evaluation draft is produced with the product-application boundary stated (PASS)"
+    ]
   }
 ]
