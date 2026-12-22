@@ -575,13 +575,13 @@ export function ownerApprovalDecision({ ownerPaths, reviews, headSha, prAuthor, 
   return `Owner 확인 경로(${ownerPaths.slice(0, 3).join(", ")})가 바뀌어 head ${String(headSha).slice(0, 12)}에 대한 Owner APPROVED 가 필요합니다. AI 는 승인을 만들거나 대신하지 않습니다.\n${r.message}`;
 }
 
-// RPL-533 #644 1a: 훅 프로세스 시작 기준 예산(4초). 각 gh 호출의 timeout 은 남은 시간으로 자른다.
+// RPL-533 #644 1a, RPL-401: 훅 프로세스 시작 기준 예산(3.8초). 모듈을 읽는 시간도 예산에 들어간다. 각 gh 호출의 timeout 은 남은 시간으로 자른다.
 // 남은 시간이 거의 없으면 throw 한다. 호출자는 모두 거부(fail-closed)로 처리하므로 훅은 예산 안에 deny 를 낸다.
 // RPL-533 Delta N-1: 예산은 훅 진입점(enableHookBudget 을 호출한 프로세스)에서만 켠다. 켜지 않은 프로세스(pr-finish, CLI)는 원래 timeout 을 그대로 쓴다.
 export const HOOK_BUDGET_MS = 3800;
 let hookDeadlineMs = null;
 export function enableHookBudget() {
-  hookDeadlineMs = process.uptime() * 1000 + HOOK_BUDGET_MS;
+  hookDeadlineMs = HOOK_BUDGET_MS; // budgetTimeout 이 process.uptime()(프로세스 시작 뒤 경과 시간)과 비교한다.
 }
 export function budgetTimeout(ms) {
   if (hookDeadlineMs === null) return ms;
