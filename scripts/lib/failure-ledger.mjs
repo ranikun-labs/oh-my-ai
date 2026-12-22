@@ -273,7 +273,7 @@ function historicalStrategies(events, scope, key) {
   return seen;
 }
 
-function decide(events, scope, key) {
+function decideByWindow(events, scope, key) {
   const { failures, lastChange } = countWindow(events, scope, key);
   const evidence = failures.map(event => ({
     seq: event.seq,
@@ -754,6 +754,25 @@ function orderForDecision(scoped, key) {
     window = [];
     return true;
   });
+}
+
+const STRICTNESS = { ALLOW: 0, STOP: 1, CHECKPOINT: 2 };
+
+// 모든 판정의 입구. 합산 판정과 파일별 판정 중 가장 엄격한 것을 고른다.
+// 합치기만 하면 다른 파일의 더 이른 전략 변경이 두 실패 사이에 끼어들어, 이미 걸린 정지가 풀린다.
+function decide(events, scope, key) {
+  const merged = decideByWindow(events, scope, key);
+  const sides = [events.filter(isLegacyEvent), events.filter(event => !isLegacyEvent(event))];
+  if (sides.some(side => side.length === 0)) return merged;
+  const ordered = orderForDecision(events.filter(event => event.scope === scope), key);
+  const lastChange = ordered.findLastIndex(event => event.kind === "approach_change");
+  return sides.reduce((strictest, side) => {
+    const own = decideByWindow(side, scope, key);
+    // 한 파일의 STOP은 그 파일의 마지막 실패 뒤에 인정된 전략 변경이 있을 때만 풀린다(어느 파일에 있든).
+    const released = own.status === "STOP"
+      && lastChange > ordered.findLastIndex(event => event.kind === "failure" && side.includes(event));
+    return !released && STRICTNESS[own.status] > STRICTNESS[strictest.status] ? own : strictest;
+  }, merged);
 }
 
 // 파일 안에서 시각이 뒤집힌 경우를 파일 순서에 맞춘다. 전략 변경은 이르게, 실패는 늦게 잡는다.
