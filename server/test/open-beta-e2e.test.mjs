@@ -7,7 +7,8 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isSafePath, judgeDeployed, judgeManual, Masker, mergeManual, OPTIONAL_STEPS, STEPS, buildPlan, finalize, main, render, runE2E, validateConfig } from "../deploy/scripts/open-beta-e2e.mjs";
+import { PassThrough, Writable } from "node:stream";
+import { createPrompter, isSafePath, judgeDeployed, judgeManual, Masker, mergeManual, OPTIONAL_STEPS, STEPS, buildPlan, finalize, main, render, runE2E, validateConfig } from "../deploy/scripts/open-beta-e2e.mjs";
 
 const SCRIPT = fileURLToPath(new URL("../deploy/scripts/open-beta-e2e.mjs", import.meta.url));
 const LOGIN_ID = "fake-login-id";
@@ -661,6 +662,76 @@ describe("문서 예시 회귀 (A): 실행용 예시 JSON을 그대로 읽어 gr
       assert.equal(byId(res).S3.status, "PASS");
       assert.ok(asked.indexOf("code") < asked.indexOf("sesReal"), "코드 입력 뒤 실제 메일 질문");
       assert.ok(asked.indexOf("sesReal") < asked.indexOf("granted"), "granted 질문까지 도달");
+    });
+  });
+});
+
+// ---------- 입력 리더 (BLOCKER-1, RPL-547 r3) ----------
+
+describe("입력 리더 회귀: 실제 입력 스트림에서 답을 잃지 않는다", () => {
+  const sinkErr = () => new Writable({ write(_c, _e, cb) { cb(); } });
+  test("여러 줄이 한꺼번에 들어와도 질문 순서대로 한 줄씩 답한다(뒤 줄 유실 없음)", async () => {
+    const input = new PassThrough(); input.end("123456\nyes\ngranted\n");
+    const p = createPrompter(input, sinkErr());
+    assert.equal(await p.ask("q1"), "123456");
+    assert.equal(await p.ask("q2"), "yes");
+    assert.equal(await p.ask("q3"), "granted");
+    p.close();
+  });
+  test("질문마다 나중에 들어오는 답도 받는다", async () => {
+    const input = new PassThrough();
+    const p = createPrompter(input, sinkErr());
+    const first = p.ask("q1");
+    input.write("123456\n");
+    assert.equal(await first, "123456");
+    const second = p.ask("q2");
+    input.write("yes\n");
+    assert.equal(await second, "yes");
+    p.close();
+  });
+  test("엔터만 치면 빈 답이다(실제 메일 질문의 기본 아니오가 된다)", async () => {
+    const input = new PassThrough(); input.end("\n");
+    const p = createPrompter(input, sinkErr());
+    assert.equal(await p.ask("q"), "");
+    p.close();
+  });
+  test("입력이 끝나면(EOF) 남은 질문은 undefined다", async () => {
+    const input = new PassThrough(); input.end("only\n");
+    const p = createPrompter(input, sinkErr());
+    assert.equal(await p.ask("q1"), "only");
+    assert.equal(await p.ask("q2"), undefined);
+    p.close();
+  });
+  test("질문 문구는 입력 값을 되울리지 않고 질문 자체만 쓴다", async () => {
+    const written = [];
+    const err = new Writable({ write(c, _e, cb) { written.push(String(c)); cb(); } });
+    const input = new PassThrough(); input.end("secret-code\n");
+    const p = createPrompter(input, err);
+    await p.ask("[S3] 코드: ");
+    assert.deepEqual(written, ["[S3] 코드: "]);
+    p.close();
+  });
+  test("실제 표준 입력(자식 프로세스 파이프)으로 main을 돌리면 code·sesReal·granted까지 도달한다", () => {
+    const ALL200 = structuredClone(RAW);
+    for (const k of Object.keys(ALL200.requests)) ALL200.requests[k].okStatus = [200];
+    ALL200.notGrantedErrorCode = "NG";
+    const child = [
+      "const { main } = await import(process.env.OBE_SCRIPT);",
+      "const f = async (u) => (new URL(u).pathname.endsWith('/login') ? new Response('{\"error\":\"NG\"}', { status: 403 }) : new Response('{}', { status: 200 }));",
+      "const out = [];",
+      "await main(['--config', process.env.OBE_CFG, '--execute', '--inputs', process.env.OBE_IN], {}, { out: (s) => out.push(s), err: () => {} }, f, { runSmoke: async () => [{ status: 'PASS' }] });",
+      "process.stdout.write(out.join('\\n'));",
+    ].join("\n");
+    return withFiles({ c: ALL200, i: { ...SECRETS, deployedCommits: COMMITS } }, (paths) => {
+      const p = spawnSync(process.execPath, ["--input-type=module", "-e", child], {
+        encoding: "utf8", input: "123456\nyes\ngranted\n",
+        env: { ...process.env, OBE_SCRIPT: SCRIPT, OBE_CFG: paths.c, OBE_IN: paths.i },
+      });
+      const res = JSON.parse(p.stdout);
+      const s = byId(res);
+      assert.equal(s.S3.status, "PASS", s.S3.reason);
+      assert.equal(s.S3b.status, "PASS", s.S3b.reason);
+      assert.equal(s.S3d.status, "PASS", s.S3d.reason);
     });
   });
 });
