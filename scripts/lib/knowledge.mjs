@@ -12,6 +12,7 @@ import { MANIFEST_FILE, UNLISTED_REASONS, buildManifestFromSource, coverageLine,
 import { createLocalSource } from "./knowledge-local.mjs";
 import { INIT_PROBE_PATHS, planInitFromSnapshot } from "./knowledge-init-plan.mjs";
 import { runKnowledgeResolve } from "./knowledge-resolve.mjs";
+import { runKnowledgeShow } from "./knowledge-show.mjs";
 
 // 기존 공개 이름 유지(외부 import 호환).
 export { MANIFEST_FILE, TEMPLATE_FILE, TYPES, STATUSES, UNLISTED_REASONS, parseFrontmatter, readMeta, serializeManifest, coverageLine } from "./knowledge-core.mjs";
@@ -209,6 +210,7 @@ function appendStepSummary(text, env = process.env) {
 const USAGE = [
   "usage: ohmyai knowledge init <docs-repo> [--apply]       4칸 구조 계획 (기본 dry-run). --apply: 없는 파일만 생성",
   "       ohmyai knowledge resolve [--topic \"text\"] [--repos a,b] [--sort relevance] [--format json|text]   작업 주제의 현재 유효 docs 문서 선택 (ADR-0009)",
+  "       ohmyai knowledge show <문서 id> [--repos a,b] [--types ...] [--include-draft] [--no-partial] [--offline] [--root <dir>] [--format json|text]   현재 판정된 문서 본문을 고정 커밋에서 읽는다 (RPL-608)",
   "       ohmyai knowledge manifest <docs-repo> [--apply]   문서 목록 JSON 출력. --apply: knowledge-manifest.json 쓰기",
   "       ohmyai knowledge check <docs-repo>                목록이 원본과 다르거나 구조 오류면 exit 1",
 ];
@@ -217,6 +219,8 @@ export function runKnowledge(args, { out, err, cwd = process.cwd() }) {
   const [sub, ...rest] = args;
   // RPL-319: resolve 는 docs 레포 positional 이 없고 설정 파일의 레포 목록을 읽는다. 로직은 knowledge-resolve.mjs.
   if (sub === "resolve") return runKnowledgeResolve(rest, { out, err, cwd });
+  // RPL-608: show 는 resolve 와 같은 판정으로 본문 하나를 읽는다. 로직은 knowledge-show.mjs.
+  if (sub === "show") return runKnowledgeShow(rest, { out, err, cwd });
   let apply = false;
   const positional = [];
   for (const a of rest) {

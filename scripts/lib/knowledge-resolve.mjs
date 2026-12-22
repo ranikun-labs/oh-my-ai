@@ -20,17 +20,17 @@ export { judge } from "./knowledge-core.mjs";
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_CONFIG = path.resolve(here, "..", "..", "config", "knowledge-repos.json");
 // 기본 docs 루트 = oh-my-ai 레포 루트의 부모 디렉터리.
-const DEFAULT_ROOT = path.resolve(here, "..", "..", "..");
+export const DEFAULT_ROOT = path.resolve(here, "..", "..", "..");
 const NOTE = "결과 없음 ≠ 문서 없음. coverage.state가 ok가 아닌 레포 중 drift·structure_error·manifest_missing·unreachable·remote_mismatch는 결과에서 빠졌고, offline·stale_clone 레포 결과는 최신 원격과 대조되지 않았다(verified=false).";
 const ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
-const DEFAULT_TYPES = ["spec", "adr", "decision"];
+export const DEFAULT_TYPES = ["spec", "adr", "decision"];
 
 export const USAGE_RESOLVE = "usage: ohmyai knowledge resolve [--repos a,b] [--topic \"text\"] [--sort relevance] [--include-draft] [--no-partial] [--types spec,adr,decision] [--offline] [--root <dir>] [--format json|text]";
 
 class UsageError extends Error {}
 // 커밋 트리를 풀 임시 폴더를 만들지 못한 경우(읽기 전용 샌드박스 등). 일반 오류(1)·사용 오류(2)와 구분해 3으로 끝낸다.
-class TmpDirError extends Error {}
+export class TmpDirError extends Error {}
 export const EXIT_TMP_UNWRITABLE = 3;
 
 export function loadRepoConfig(file = REPO_CONFIG) {
@@ -136,7 +136,7 @@ function extractTree(clone, sha, tmp) {
 }
 
 // 레포 한 개를 조회한다. 반환: { coverage, warnings, judged: {results, excluded} | null }
-function processRepo(repo, root, opts, keys) {
+export function processRepo(repo, root, opts, keys) {
   const clone = path.join(root, repo.id);
   const ref = `origin/${repo.branch}`;
   const warnings = [];
