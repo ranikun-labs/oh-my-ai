@@ -1114,10 +1114,36 @@ function classify(ahead, behind) {
   return "diverged";
 }
 
+// RPL-612: --ref 가 없을 때 기준 ref. 현재 브랜치의 upstream 이 origin/<같은 이름> 이고
+// 그 이름이 통합 브랜치(dev|main|master)일 때만 그 ref 를 쓴다. 나머지는 기존 기본값 origin/master 를 유지한다.
+// 추측으로 dev·main 을 고르지 않는다. 반환 reason 은 사람이 읽는 근거 한 줄이다.
+const UPSTREAM_FOLLOW_NAMES = Object.freeze(["dev", "main", "master"]);
+function defaultUpdateRef(repoRoot, branch) {
+  const fallback = `origin/${DEFAULT_BRANCH}`;
+  if (!branch || branch === "HEAD" || branch === "unknown") {
+    return { ref: fallback, followUpstream: false, reason: `detached HEAD 라 기본값 ${fallback} 사용` };
+  }
+  const up = git(repoRoot, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]);
+  if (!up.ok || !up.out) {
+    return { ref: fallback, followUpstream: false, reason: `upstream 없음 → 기본값 ${fallback} 사용` };
+  }
+  if (!up.out.startsWith("origin/")) {
+    return { ref: fallback, followUpstream: false, reason: `origin이 아닌 원격 upstream(${up.out}) → 기본값 ${fallback} 사용` };
+  }
+  const name = up.out.slice("origin/".length);
+  if (name !== branch) {
+    return { ref: fallback, followUpstream: false, reason: `upstream 이름이 다름(${branch} → ${up.out}) → 기본값 ${fallback} 사용` };
+  }
+  if (!UPSTREAM_FOLLOW_NAMES.includes(name)) {
+    return { ref: fallback, followUpstream: false, reason: `기능 브랜치(${name})는 upstream을 따르지 않음 → 기본값 ${fallback} 사용(--apply 는 --ref 명시 없이 거부됨)` };
+  }
+  return { ref: up.out, followUpstream: true, reason: `현재 브랜치 ${branch}의 upstream ${up.out} 사용` };
+}
+
 function cmdUpdate(repoRoot, env, args, { out, err }) {
   let apply = false;
   let forceWorktrees = false;
-  let ref = `origin/${DEFAULT_BRANCH}`;
+  let ref = null;
   let refGiven = false;
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] === "--apply") apply = true;
@@ -1132,7 +1158,7 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
       return 2;
     }
   }
-  if (!ref || ref.startsWith("-")) {
+  if (refGiven && (!ref || ref.startsWith("-"))) {
     err("--ref requires a git ref");
     return 2;
   }
@@ -1140,6 +1166,16 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
   if (!g.isRepo) {
     err("update requires a git checkout of oh-my-ai");
     return 1;
+  }
+  let basis;
+  let refFromUpstream = false;
+  if (refGiven) {
+    basis = "--ref 명시값 사용";
+  } else {
+    const picked = defaultUpdateRef(repoRoot, g.branch);
+    ref = picked.ref;
+    refFromUpstream = picked.followUpstream;
+    basis = picked.reason;
   }
   const config = safeConfig(env);
   const policy = config.values?.["update.policy"] ?? "CHECK";
@@ -1161,15 +1197,17 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
   // 기본 브랜치가 아니면 --ref 가 그 브랜치를 명시할 때만 갱신한다 (실수로 feature 브랜치를 옮기지 않도록).
   const refBranch = ref.replace(/^origin\//, "");
   const nonDefaultBranch = g.branch !== DEFAULT_BRANCH;
-  const branchAllowed = !nonDefaultBranch || (refGiven && refBranch === g.branch);
+  // upstream 자동 선택은 이름이 같은 통합 브랜치(dev|main|master)만 허용하므로 자기 자신을 추적하는 경우다.
+  const branchAllowed = !nonDefaultBranch || (refGiven && refBranch === g.branch) || refFromUpstream;
   const otherDirty = otherDirtyWorktrees(repoRoot);
 
   out(`${BIN} update check`);
   out(`  local   ${g.branch} @ ${g.head}`);
   out(`  ref     ${ref} (fetched from ${remote})`);
+  out(`  basis   ${basis}`);
   out(`  ahead ${ahead} · behind ${behind} · dirty ${dirty ? `yes (${g.dirtyFiles} files)` : "no"} → ${state}`);
   out(`  policy  update.policy=${policy} (AUTO is stored only; nothing runs automatically)`);
-  if (nonDefaultBranch) out(`  branch  ${g.branch} is not ${DEFAULT_BRANCH}; --apply needs --ref origin/${g.branch}`);
+  if (nonDefaultBranch && !refFromUpstream) out(`  branch  ${g.branch} is not ${DEFAULT_BRANCH}; --apply needs --ref origin/${g.branch}`);
   if (otherDirty.length) {
     out(`  worktrees  ${otherDirty.length} other worktree(s) have uncommitted changes; --apply refuses unless --force-worktrees`);
   }
@@ -1480,7 +1518,7 @@ function cmdHelp({ out }) {
   out("  doctor [--strict]            setup.sh --doctor / --doctor-dev-main-flow 위임 + 수정 안내");
   out("  install [--profile N] [--dev-main-flow [--with-handoff] [--with-record-sync] [--with-spec]] [--with <id>]... [--apply]");
   out("                               기본 dry-run. --apply: shared + Core 링크(claude/codex). Library는 --with <id>로만 추가. 기존 파일 보존, 실패는 PARTIAL + exit 1");
-  out("  update [--ref REF] [--apply] [--force-worktrees]  fetch 후 비교 (기본 origin/master). --apply: clean fast-forward → render → Core 링크 → doctor");
+  out("  update [--ref REF] [--apply] [--force-worktrees]  fetch 후 비교 (기본: 현재 브랜치 upstream이 dev/main/master면 그 ref, 아니면 origin/master). --apply: clean fast-forward → render → Core 링크 → doctor");
   out("  config list|get|set         ~/.config/oh-my-ai/config.json (update.policy, context.inject, context.preload)");
   out("  skills [--core|--library|--all] [--json]   Skill 목록, 출처, explicit-only, 노출 상태");
   out("  models status|validate|diff|check|apply|rollback   model policy (scripts/model-policy.mjs 위임, 없으면 not available). apply/rollback은 --apply 필요. status --show-approver: 승인자 전체 표시(passthrough)");
