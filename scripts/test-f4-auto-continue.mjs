@@ -110,7 +110,8 @@ function build({ statuses, plan = {}, failureGate, failureLedger, scope = approv
     return outcome;
   };
   const makeEngine = runner => createF4AutoContinue({
-    ledger, checkpointStore: store, approvedScope: scope, observeSource: source.observe,
+    ledger, checkpointStore: store, approvedScope: scope,
+    observeSource: () => (source.intercept ? source.intercept(source.observe) : source.observe()),
     buildRequest: ({ taskId, attemptId, sourceRevision, checkpoint }) => {
       const ownerApproval = approvals[taskId];
       return { taskId, attemptId, sourceRevision, checkpointRevision: checkpoint.checkpointRevision,
@@ -1039,6 +1040,179 @@ await test("RPL-168 의존 정보 없음: 막힌 B 뒤의 READY E에 의존 정�
   assert.equal(h.calls.some(request => request.taskId === "E"), false, "E is not dispatched without dependency info");
   assert.equal(h.ledger.readAttempt("B").state, "UNKNOWN");
   assert.equal(h.calls.filter(request => request.taskId === "B").length, 1, "UNKNOWN B is never retried");
+});
+
+// RPL-240: operator re-observation. B runs once and settles FAILED/BLOCKED/UNKNOWN; A is already DONE.
+async function settledB(outcome = { status: "FAILED" }, options = {}) {
+  let runs = 0;
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" },
+    plan: { B: () => (runs++ === 0 ? outcome : succeed()) }, ...options });
+  await h.engine.onCompletion(await startA(h));
+  assert.equal(h.calls.length, 2);
+  return h;
+}
+async function refusedUnchanged(h, code, taskId = "B") {
+  const before = JSON.stringify(h.store.value);
+  const attempt = JSON.stringify(h.ledger.readAttempt(taskId));
+  const calls = h.calls.length;
+  const res = await h.engine.reobserve(taskId);
+  assert.equal(res.status, "STOPPED");
+  assert.equal(res.code, code);
+  assert.equal(res.saved, false);
+  assert.equal(JSON.stringify(h.store.value), before, `${code}: checkpoint unchanged`);
+  assert.equal(JSON.stringify(h.ledger.readAttempt(taskId)), attempt, `${code}: Attempt unchanged`);
+  assert.equal(h.calls.length, calls, `${code}: no runner call`);
+  return res;
+}
+
+await test("RPL-240 재관측: FAILED·BLOCKED 업무의 새 READY 관측을 저장만 하고, 이후 명시 dispatch가 한 번 실행한다", async () => {
+  for (const outcome of [{ status: "FAILED" }, { status: "BLOCKED", code: "WRITER_LEASE_HELD" }]) {
+    const h = await settledB(outcome);
+    assert.equal((await h.engine.dispatch("B", h.store.value)).code, "ALREADY_DISPATCHED");
+    const before = h.store.value;
+    const attempt = h.ledger.readAttempt("B");
+    // Extra caller values are ignored: only the observer decides the revision and the status.
+    const res = await h.engine.reobserve("B", { sourceRevision: "forged/rev", status: "DONE" });
+    assert.equal(res.status, "REOBSERVED", JSON.stringify(res));
+    assert.equal(res.sourceRevision, `jira-snapshot/rev-${h.source.revision}`);
+    assert.equal(h.store.value.checkpointRevision, before.checkpointRevision + 1);
+    assert.deepEqual(h.store.value.inventory.map(row => [row.id, row.status]), [["A", "DONE"], ["B", "READY"], ["C", "WAITING"]]);
+    assert.deepEqual({ ...h.store.value.recentExecution }, { ...before.recentExecution }, "last execution kept");
+    assert.equal(h.calls.length, 2, "re-observation never runs the task");
+    assert.deepEqual(h.ledger.readAttempt("B"), attempt);
+    assert.equal((await h.engine.dispatch("B", h.store.value)).status, "DISPATCHED");
+    assert.equal(h.calls.length, 3);
+  }
+});
+
+await test("RPL-240 거부: 결과 불명·완료·실행 중·미실행·범위 밖 업무는 관측도 저장도 하지 않는다", async () => {
+  const h = await settledB({ status: "INDETERMINATE" });
+  const observed = h.source.observed;
+  await refusedUnchanged(h, "RECOVERY_REQUIRED");
+  await refusedUnchanged(h, "ALREADY_COMPLETED", "A");
+  await refusedUnchanged(h, "NO_SETTLED_ATTEMPT", "C");
+  assert.equal((await h.engine.reobserve("../B")).code, "NOT_IN_APPROVED_SCOPE");
+  assert.equal(h.source.observed, observed);
+
+  // Running: refused at once, not queued behind the run.
+  let finish;
+  const r = build({ statuses: { A: "READY", B: "READY", C: "WAITING" },
+    plan: { A: () => new Promise(resolve => { finish = resolve; }) } });
+  const running = r.engine.dispatch("A", r.store.value);
+  while (!finish) await new Promise(resolve => setImmediate(resolve));
+  await refusedUnchanged(r, "RECOVERY_REQUIRED", "A");
+  finish({ status: "SUCCEEDED" });
+  assert.equal((await running).status, "DISPATCHED");
+  await refusedUnchanged(r, "ALREADY_DISPATCHED", "A");
+});
+
+await test("RPL-240 다른 업무 보존: 열린 Attempt나 저장이 끝나지 않은 완료가 있으면 멈추고, 그 완료는 이후 저장된다", async () => {
+  const h = await settledB();
+  h.ledger.createAttempt("C", { taskId: "C", attemptId: "c-1", sourceRevision: "x", state: "UNKNOWN" });
+  assert.equal((await refusedUnchanged(h, "NOT_AFTER_COMPLETION")).blockingTaskId, "C");
+
+  const g = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  const completionA = await startA(g);
+  g.ledger.createAttempt("B", { taskId: "B", attemptId: "b-1", sourceRevision: "jira-snapshot/rev-0", state: "FAILED" });
+  g.store.saveFaults.push("before");
+  assert.equal((await g.engine.onCompletion(completionA)).last.code, "CHECKPOINT_CONFLICT");
+  assert.equal((await refusedUnchanged(g, "COMPLETION_SAVE_PENDING")).blockingTaskId, "A");
+  await g.engine.resume(completionA);
+  assert.equal(g.store.value.inventory.find(row => row.id === "A").status, "DONE");
+  assert.equal((await g.engine.reobserve("B")).status, "REOBSERVED");
+});
+
+await test("RPL-240 관측: READY 아님은 저장 후 멈추고, 같은 revision·부분 관측·observer 오류는 저장하지 않는다", async () => {
+  const h = await settledB();
+  h.source.revision -= 1; // the next observation repeats the stored revision
+  await refusedUnchanged(h, "NO_NEW_OBSERVATION");
+  h.source.intercept = async observe => ({ ...await observe(), sourceRevision: null, coverage: "PARTIAL_DISCOVERY",
+    partialReasons: ["NETWORK"] });
+  await refusedUnchanged(h, "PARTIAL_DISCOVERY");
+  h.source.intercept = async observe => ({ ...await observe(), observations: [{ id: "A", status: "DONE" }] });
+  await refusedUnchanged(h, "TASK_NOT_OBSERVED");
+  h.source.intercept = async () => { throw new Error("reader down"); };
+  await refusedUnchanged(h, "SOURCE_UNAVAILABLE");
+  // A restarted in-memory observer has no prior revision; the save is anchored on the stored one.
+  h.source.intercept = async observe => ({ ...await observe(), expectedPriorRevision: null });
+  assert.equal((await h.engine.reobserve("B")).status, "REOBSERVED");
+  // The stored READY is now dispatchable. Once the source leaves READY, storing that closes it again.
+  h.source.statuses.B = "WAITING";
+  const res = await h.engine.reobserve("B");
+  assert.deepEqual([res.status, res.code, res.saved], ["STOPPED", "OBSERVED_NOT_READY", true]);
+  assert.equal((await h.engine.dispatch("B", h.store.value)).status, "STOPPED");
+  assert.equal(h.calls.length, 2);
+});
+
+await test("RPL-240 미반영: 승인 범위 밖 source의 관측은 업무 행에 반영되지 않으므로 OBSERVATION_NOT_APPLIED로 멈추고 저장하지 않는다", async () => {
+  const h = await settledB();
+  h.source.intercept = async observe => ({ ...await observe(), sourceUri: "https://github.com/ranikun-labs/oh-my-ai/pull/1" });
+  await refusedUnchanged(h, "OBSERVATION_NOT_APPLIED");
+});
+
+await test("RPL-240 관측 중 변경: 관측 도중 C가 시작되거나 B의 Attempt가 바뀌면 저장하지 않는다", async () => {
+  const h = await settledB();
+  const before = JSON.stringify(h.store.value);
+  const saveCalls = h.store.saveCalls;
+  h.source.intercept = async observe => {
+    h.ledger.createAttempt("C", { taskId: "C", attemptId: "c-1", sourceRevision: "x", state: "DISPATCHED", runnerStatus: "SUCCEEDED" });
+    return observe();
+  };
+  const started = await h.engine.reobserve("B");
+  assert.deepEqual([started.code, started.blockingTaskId, started.saved], ["NOT_AFTER_COMPLETION", "C", false]);
+  assert.equal(h.store.saveCalls, saveCalls);
+  assert.equal(JSON.stringify(h.store.value), before);
+
+  const g = await settledB();
+  const beforeG = JSON.stringify(g.store.value);
+  const saveCallsG = g.store.saveCalls;
+  g.source.intercept = async observe => {
+    const attempt = g.ledger.readAttempt("B");
+    assert.ok(g.ledger.updateAttempt("B", attempt, { ...attempt, attemptId: "b-other" })); // still FAILED, another run
+    return observe();
+  };
+  const changed = await g.engine.reobserve("B");
+  assert.deepEqual([changed.code, changed.saved], ["ATTEMPT_STATE_CHANGED", false]);
+  assert.equal(g.store.saveCalls, saveCallsG);
+  assert.equal(JSON.stringify(g.store.value), beforeG);
+});
+
+await test("RPL-240 저장: CAS 충돌·저장 실패는 성공으로 보고하지 않고, 응답 유실은 재조회로만 확정한다", async () => {
+  const h = await settledB();
+  // Another process saves while this one observes: its Checkpoint must survive.
+  let other;
+  h.source.intercept = async observe => {
+    const observed = await observe();
+    other = { ...h.store.value, checkpointRevision: h.store.value.checkpointRevision + 1 };
+    h.store.value = other;
+    return observed;
+  };
+  const conflict = await h.engine.reobserve("B");
+  assert.deepEqual([conflict.status, conflict.code, conflict.saved], ["STOPPED", "CHECKPOINT_CONFLICT", false]);
+  assert.equal(h.store.value, other);
+  h.source.intercept = null;
+  h.store.saveFaults.push("before");
+  await refusedUnchanged(h, "CHECKPOINT_CONFLICT");
+  h.store.saveFaults.push("after-unreadable");
+  const unclear = await h.engine.reobserve("B");
+  assert.deepEqual([unclear.status, unclear.code, unclear.saved], ["STOPPED", "CHECKPOINT_SAVE_UNCONFIRMED", null]);
+  h.store.saveFaults.push("after");
+  assert.equal((await h.engine.reobserve("B")).status, "REOBSERVED");
+  // Two calls at once are serialized; neither runs the task.
+  const both = await Promise.all([h.engine.reobserve("B"), h.engine.reobserve("B")]);
+  assert.deepEqual(both.map(item => item.status), ["REOBSERVED", "REOBSERVED"]);
+  assert.equal(both[1].checkpointRevision, both[0].checkpointRevision + 1);
+  assert.equal(h.calls.length, 2);
+});
+
+await test("RPL-240 상한·승인: 장부 정지는 관측 저장도 막고, 저장된 관측이 Owner 승인 gate를 대신하지 않는다", async () => {
+  const stopped = await settledB({ status: "FAILED", ledgerKey: "writer:x" }, { failureGate: async () => ({ status: "STOP" }) });
+  await refusedUnchanged(stopped, "FAILURE_LEDGER_STOP");
+  const h = await settledB();
+  h.approvals.B = null;
+  assert.equal((await h.engine.reobserve("B")).status, "REOBSERVED");
+  assert.equal((await h.engine.dispatch("B", h.store.value)).code, "OWNER_APPROVAL_REQUIRED");
+  assert.equal(h.calls.length, 2, "no runner call without the Owner approval");
 });
 
 process.stdout.write(`\n${count} passed, ${failed} failed\n`);

@@ -222,6 +222,8 @@
 - **이벤트 기록 후 중단**: 이벤트가 `RECEIVED`이고 Attempt가 `DISPATCHED`(COMPLETED 쓰기 전 중단)이면 `resume()`이 `RECOVERY_REQUIRED`로 멈춘다. runner 결과를 알 수 없으므로 자동으로 이어 가지 않는다.
 - **늦은 callback 거부**: `UNKNOWN` Attempt에 도착한 callback은 authoritative 결과로 인정하지 않고 `RECOVERY_REQUIRED`로 거부한다. 결과 유실 뒤 실제로 성공했는지는 사람이 확인해야 하며, 이를 callback으로 정하는 정책은 Owner 결정이 필요하다.
 - **재dispatch 기준**: `FAILED`/`BLOCKED` Attempt의 재dispatch는 checkpoint row의 sourceRevision이 바뀐 새 READY 관측이 있을 때만 허용한다. 같은 관측으로는 재시도하지 않는다. 이 규칙은 단위 테스트(test 5)로 확인했다. 재dispatch 판정의 sourceRevision은 **저장된 Checkpoint row**에서만 읽으며, 호출자가 넘긴 사본의 row sourceRevision은 무시한다 (위조 revision으로 재실행 불가, 테스트 V1).
+- **재관측 진입점 (RPL-240)**: 실패·차단된 업무를 다시 실행하려면 운영자가 `await engine.reobserve(taskId)`를 부른 뒤 기존 `dispatch()`를 따로 부른다. 입력은 `taskId`뿐이고, 주입된 `observeSource`의 전체 관측만 Checkpoint에 revision CAS로 저장한다. 실행하지 않고 Attempt도 바꾸지 않는다. `FAILED`/`BLOCKED`만 받으며 실행 중·완료·결과 불명 업무, 다른 업무의 실행·완료 저장이 끝나지 않은 경우, 장부 정지, 부분 관측, 이전과 같은 revision은 저장 없이 `STOPPED`다. READY가 아닌 새 관측은 오래된 READY가 실행되지 않도록 저장하되 `OBSERVED_NOT_READY`로 알린다. `REOBSERVED`는 실행 승인이 아니다. 순서 규칙, Owner 승인 gate, 반복 실패 정지는 `dispatch()`에서 그대로 적용되며, 승인 gate로 막힌 업무는 여전히 새 승인 revision이 있어야 한다. 한계: 호출자가 사람인지 확인하지 않으며, 실제 reader를 연결한 CLI는 없다. 메모리 revision만 쓰는 observer는 저장하지 못한 관측 뒤 다음 완료 처리에서 revision 충돌이 나므로 `readPriorRevision`에 저장된 revision을 연결해야 한다.
+  - 관측이 해당 업무 행에 반영되지 않으면(예: 승인 범위 밖 `sourceUri`) 저장 없이 `OBSERVATION_NOT_APPLIED`로 멈춘다.
 - **CLI completion 전달 누락**: `dispatch()`가 돌려준 CLI completion을 호출자가 `onCompletion()`에 넘기지 않으면 Attempt는 `DISPATCHED`로 남는다. 이 경우 `resume(completion)`으로 저장된 결과를 처리할 수 있고, runner는 다시 부르지 않는다.
 - 위 규칙의 단위 검증은 `scripts/test-f4-auto-continue.mjs`(fake runner/source, 실제 ledger 파일)로 한다. 실제 App Server 연동은 여전히 NOT_RUN이다.
 
