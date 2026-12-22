@@ -41,7 +41,8 @@ jobs:
           hits=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | contains(\"${marker}\")) and ((.body | contains(\"- 상태: NOT_RUN\")) | not)) | .id")
           if [ -n "$hits" ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
       # 보안: 검수 스크립트는 신뢰된 기본 브랜치의 고정 SHA(github.sha, pull_request_target 에서 기본 브랜치 최신 커밋)에서만 실행한다. PR head 는 git 객체로만 가져와 diff 입력으로만 쓰고 실행하지 않는다.
-      - uses: actions/checkout@v4
+      # 외부 action 은 커밋 SHA 로 고정한다(태그 v4.4.0, git ls-remote 로 직접 확인). 임의 버전 변경 없음.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: steps.dedupe.outputs.skip != 'true'
         with:
           ref: ${{ github.sha }}
@@ -56,7 +57,7 @@ jobs:
         run: |
           git fetch --no-tags origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/pull/${PR_NUMBER}"
           test "$(git rev-parse "refs/remotes/pull/${PR_NUMBER}")" = "${HEAD_SHA}"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         if: steps.dedupe.outputs.skip != 'true'
         with:
           node-version: 22
