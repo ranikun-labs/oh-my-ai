@@ -204,17 +204,9 @@ object. Do not infer approval from general positivity, a previous session, Contr
 edits, `검토해줘`, or `계속해`. Rejected, missing, or stale approval leaves
 `Create Attempted: false` and `Mutation: 0`.
 
-### Standing scope authority (RPL-225)
+### Standing scope (RPL-225): not supported
 
-When the Owner has directed a scope and Foundation `jira-field-taxonomy.md` §8.3 is merged and effective, the approval object may carry an `authority` in place of a per-create answer:
-
-```json
-{ "status": "approved", "preview_id": "<current SHA-256 preview_id>", "authority": { "kind": "standing_scope", "ref": "<retrievable Owner instruction record>", "scope": "<scope summary>" } }
-```
-
-The Core checks only shape and currency: `kind` is `standing_scope`, `ref` and `scope` are non-empty, `preview_id` is current, and the Legacy path is in use. It binds `sha256(preview_id, ref, scope)` into the report as `approval_authority`. Target Create and the §8.3 Task path reject `authority` and keep the per-create approval.
-
-The caller must verify Taxonomy §8.3 conditions (a)–(h) before passing `authority`: a retrievable Owner record, scope match, no duplicate, live Create metadata, Parent for Subtasks, one Create plus read-back, no retry on an unclear result, and fallback to a per-create question when any condition fails. 정본(Foundation) 발효 전에는 기존 승인 절차를 따른다. Standing scope never grants edit, delete, transition, Done, merge, deploy, or governance approval.
+An `authority` field on the approval object is rejected in every Create path. Standing scope for Task and Bug is a proposal in Foundation Taxonomy §8.3 (extension revision, not effective). Subtasks stay unsupported until the Owner decides their classification field. 정본(Foundation) 발효 전에는 기존 승인 절차를 따른다.
 
 ## E. Create
 
