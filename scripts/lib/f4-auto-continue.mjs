@@ -353,11 +353,19 @@ export function createF4AutoContinue(deps) {
         code: checkpoint.stopReason, checkpointRevision: checkpoint.checkpointRevision };
     }
     // A stored Checkpoint (savedBy path) was projected from an earlier observation. Dispatch only if the observation
-    // made in this call still shows the next task READY; otherwise the stored READY is stale and must not start work.
+    // made in this call does not contradict the next task's READY (RPL-236: see below); otherwise the stored READY is
+    // stale and must not start work.
     if (observed.coverage !== "COMPLETE") {
       return { status: "STOPPED", code: "PARTIAL_DISCOVERY", checkpointRevision: checkpoint.checkpointRevision };
     }
-    const nextStillReady = (observed.observations ?? []).some(item => item.id === checkpoint.nextReadyId && item.status === "READY");
+    // RPL-236: an incremental delta lists only changed rows. A row it does not mention is unchanged since the revision
+    // the Checkpoint was projected from, so its stored READY stands. A full refresh that omits the row means it is gone.
+    const mentions = (observed.observations ?? []).filter(item => item.id === checkpoint.nextReadyId);
+    const deltaChainsOnCheckpoint = observed.refreshScope === "INCREMENTAL_DELTA"
+      && checkpoint.sourceCoverage.some(row => row.uri === observed.sourceUri && row.revision === observed.sourceRevision);
+    const nextStillReady = mentions.length > 0
+      ? mentions.every(item => item.status === "READY")
+      : deltaChainsOnCheckpoint;
     if (!nextStillReady) {
       return { status: "STOPPED", code: "NEXT_NOT_READY", taskId: checkpoint.nextReadyId,
         checkpointRevision: checkpoint.checkpointRevision };
