@@ -1,7 +1,7 @@
 // 사용자용 명령 파사드 (ohmyai / oh-my-ai 공용). 새 설치 엔진을 만들지 않는다.
 //  - version / status / skills: 읽기 전용 조회 (skill-discovery, merge-runtime-hooks 재사용)
 //  - doctor / install: setup.sh 위임 (install 기본은 --dry-run)
-//  - update: git fetch + 기준 ref 비교, --apply는 clean fast-forward 뒤 render + doctor
+//  - update: git fetch + 기준 ref 비교, --apply는 clean fast-forward 뒤 render + shared(훅 포함) + Core 링크 + doctor
 //  - config: ${XDG_CONFIG_HOME:-~/.config}/oh-my-ai/config.json 검증/저장
 // 안전 경계: 이 파사드는 Hook/guard/권한 파일을 직접 쓰지 않는다. 쓰기는 setup.sh 또는 config.json 뿐이다.
 import fs from "node:fs";
@@ -1348,10 +1348,11 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
     }
     out(`fast-forwarded to ${ref}`);
   } else {
-    out(`nothing to fast-forward (state: ${state}); refreshing render and Core links`);
+    out(`nothing to fast-forward (state: ${state}); refreshing render, shared install and Core links`);
   }
 
-  // 단계별 결과를 모두 모은 뒤 판정한다: render → Core 링크(새 Core Skill 포함) → doctor.
+  // 단계별 결과를 모두 모은 뒤 판정한다: render → shared → Core 링크(새 Core Skill 포함) → doctor.
+  // shared 를 빼면 새 관리 훅이 기존 설정에 병합되지 않은 채 OK 가 나온다(RPL-150). 순서는 cmdInstallShared 와 같다.
   const render = spawnSync("sh", [path.join(repoRoot, "scripts", "render-instructions.sh")], { cwd: repoRoot, encoding: "utf8" });
   const renderStep = {
     label: "render",
@@ -1359,16 +1360,18 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
     reasons: render.status === 0 ? [] : [`render failed (run make instructions manually): ${(render.stderr || "").trim()}`],
   };
   if (renderStep.ok) out("instructions re-rendered");
+  const shared = runStep("shared", repoRoot, env, ["--install-shared"]);
+  printStep(out, err, shared);
   const core = runStep("core-links", repoRoot, env, ["--install-core"]);
   printStep(out, err, core);
   const doctor = runStep("doctor", repoRoot, env, ["--doctor"]);
   printStep(out, err, doctor);
-  const steps = [renderStep, core, doctor];
+  const steps = [renderStep, shared, core, doctor];
   if (steps.some(s => !s.ok)) {
     reportPartial(err, steps);
     return 1;
   }
-  out(`update --apply: OK (${state === "behind" ? "fast-forwarded" : "no fast-forward needed"}, render, Core links, doctor)`);
+  out(`update --apply: OK (${state === "behind" ? "fast-forwarded" : "no fast-forward needed"}, render, shared, Core links, doctor)`);
   return 0;
 }
 
@@ -1616,7 +1619,7 @@ function cmdHelp({ out }) {
   out("  doctor [--strict]            setup.sh --doctor / --doctor-dev-main-flow 위임 + 수정 안내");
   out("  install [--profile N] [--dev-main-flow [--with-handoff] [--with-record-sync] [--with-spec]] [--with <id>]... [--apply]");
   out("                               기본 dry-run. --apply: shared + Core 링크(claude/codex). Library는 --with <id>로만 추가. 기존 파일 보존, 실패는 PARTIAL + exit 1");
-  out("  update [--ref REF] [--apply] [--force-worktrees]  fetch 후 비교 (기본: 현재 브랜치 upstream이 dev/main/master면 그 ref, 아니면 origin/master). --apply: clean fast-forward → render → Core 링크 → doctor");
+  out("  update [--ref REF] [--apply] [--force-worktrees]  fetch 후 비교 (기본: 현재 브랜치 upstream이 dev/main/master면 그 ref, 아니면 origin/master). --apply: clean fast-forward → render → shared(훅 포함) → Core 링크 → doctor");
   out("  config list|get|set         ~/.config/oh-my-ai/config.json (update.policy, context.inject, context.preload)");
   out("  skills [--core|--library|--all] [--json]   Skill 목록, 출처, explicit-only, 노출 상태");
   out("  models status|validate|diff|check|default|apply|rollback   model policy (scripts/model-policy.mjs 위임, 없으면 not available). apply/rollback은 --apply 필요. status --show-approver: 승인자 전체 표시(passthrough)");

@@ -55,6 +55,96 @@ test("update --apply: a Core skill that appears upstream is linked for both runt
   assertLinkedTo(path.join(sb.agents, "skills", "brand-new-core"), path.join(sb.clone, "skills", "brand-new-core"));
 });
 
+// RPL-150: update 가 훅 설정을 갱신하지 않으면 옛 설치에 새 관리 훅이 영영 생기지 않는다.
+const readJson = file => JSON.parse(fs.readFileSync(file, "utf8"));
+const writeJson = (file, value) => fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
+const flatHooks = settings => Object.entries(settings.hooks)
+  .flatMap(([event, groups]) => groups.flatMap(g => g.hooks.map(h => JSON.stringify([event, g.matcher ?? null, h]))))
+  .sort();
+// 경로·종류뿐 아니라 파일 내용과 링크 대상까지 비교한다.
+const contentSnapshot = dir => snapshot(dir).map(line => {
+  const [p, kind] = line.split("|");
+  if (kind === "file") return `${line}|${fs.readFileSync(p, "utf8")}`;
+  return kind === "link" ? `${line}|${fs.readlinkSync(p)}` : line;
+});
+
+test("RPL-150 update --apply: 옛 설치에 빠진 관리 훅이 생기고 사용자 것은 그대로이며 신규 설치와 같다", () => {
+  const sb = makeFixture("update-refresh-hooks");
+  const claudeFile = path.join(sb.claude, "settings.json");
+  const codexFile = path.join(sb.codex, "hooks.json");
+  const installed = cli(sb, ["install", "--apply"]);
+  assert.equal(installed.status, 0, `${installed.stdout}\n${installed.stderr}`);
+
+  // 옛 설치: 관리 훅(Claude Stop, Codex SessionEnd)이 아직 없던 때의 설정 + 사용자가 넣은 훅·설정·Skill.
+  const userHook = { type: "command", command: "echo user-hook" };
+  const oldClaude = readJson(claudeFile);
+  delete oldClaude.hooks.Stop;
+  oldClaude.hooks.UserPromptSubmit.push({ hooks: [userHook] });
+  oldClaude.model = "user-choice";
+  oldClaude.permissions = { allow: ["Bash(ls:*)"] };
+  writeJson(claudeFile, oldClaude);
+  const oldCodex = readJson(codexFile);
+  delete oldCodex.hooks.SessionEnd;
+  oldCodex.hooks.UserPromptSubmit.push({ hooks: [userHook] });
+  writeJson(codexFile, oldCodex);
+  const userSkill = path.join(sb.claude, "skills", "my-own-skill", "SKILL.md");
+  fs.mkdirSync(path.dirname(userSkill), { recursive: true });
+  fs.writeFileSync(userSkill, "user skill\n");
+
+  pushPeerCommit(sb, "peer-hooks.txt", "x\n");
+  const first = cli(sb, ["update", "--apply"]);
+  assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
+  assert.match(first.stdout, /update --apply: OK/);
+  const claude = readJson(claudeFile);
+  const codex = readJson(codexFile);
+  assert.ok(claude.hooks.Stop, "Claude Stop hook must be added by update");
+  assert.ok(codex.hooks.SessionEnd, "Codex SessionEnd hook must be added by update");
+  assert.equal(claude.model, "user-choice");
+  assert.deepEqual(claude.permissions, { allow: ["Bash(ls:*)"] });
+  assert.equal(fs.readFileSync(userSkill, "utf8"), "user skill\n");
+
+  // 같은 소스를 빈 HOME 에 새로 설치한 결과와 관리 훅이 같다. 남는 차이는 사용자 훅 하나뿐이다.
+  const home = path.join(sb.base, "fresh-home");
+  fs.mkdirSync(home);
+  const freshDirs = {
+    HOME: home,
+    CLAUDE_DIR: path.join(home, ".claude"),
+    CODEX_DIR: path.join(home, ".codex"),
+    AGENT_DIR: path.join(home, ".agents"),
+    LOCAL_BIN: path.join(home, ".local", "bin"),
+  };
+  const fresh = cli(sb, ["install", "--apply"], freshDirs);
+  assert.equal(fresh.status, 0, `${fresh.stdout}\n${fresh.stderr}`);
+  const userEntry = JSON.stringify(["UserPromptSubmit", null, userHook]);
+  for (const [updated, freshFile] of [
+    [claude, path.join(freshDirs.CLAUDE_DIR, "settings.json")],
+    [codex, path.join(freshDirs.CODEX_DIR, "hooks.json")],
+  ]) {
+    assert.deepEqual(flatHooks(updated), [...flatHooks(readJson(freshFile)), userEntry].sort());
+  }
+
+  const before = contentSnapshot(sb.home);
+  const second = cli(sb, ["update", "--apply"]);
+  assert.equal(second.status, 0, `${second.stdout}\n${second.stderr}`);
+  assert.deepEqual(contentSnapshot(sb.home), before, "a second update must change nothing");
+});
+
+test("RPL-150 update --apply: 훅 병합이 실패하면 OK 라고 하지 않고 나머지 단계는 끝까지 실행한다", () => {
+  const sb = makeFixture("update-shared-fail");
+  const file = path.join(sb.claude, "settings.json");
+  fs.mkdirSync(sb.claude, { recursive: true });
+  const broken = "{ user is editing\n";
+  fs.writeFileSync(file, broken);
+  const r = cli(sb, ["update", "--apply"]);
+  assert.equal(r.status, 1, `${r.stdout}\n${r.stderr}`);
+  assert.match(r.stderr, /PARTIAL: 1 step\(s\) failed/);
+  assert.match(r.stderr, /\[shared\]/);
+  assert.doesNotMatch(r.stdout, /update --apply: OK/);
+  assert.equal(fs.readFileSync(file, "utf8"), broken);
+  assert.match(r.stdout, /CORE-LINKS: /);
+  assert.match(r.stdout, /=== oh-my-ai doctor \(read-only\) ===/);
+});
+
 test("preload clip: a cut never splits a backtick span or a bare token, and the id line stays whole", () => {
   // 백틱 span 이 상한 안에서 열린 채 끝나면 span 시작 전에서 자른다.
   assert.equal(clipSummary(`abc \`${"y".repeat(80)}\` tail`), "abc…");
