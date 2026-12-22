@@ -1,7 +1,7 @@
 # 원격 하네스 시범 서버 배포 (AWS Lambda Function URL)
 
 `server/`의 MCP 서버를 개인 시범용으로 AWS Lambda Function URL에 올리는 스크립트다 (RPL-292).
-스크립트는 `lambda-pilot.sh` 하나이고, 명령은 `deploy`, `status`, `stop`, `resume`, `delete-url`, `destroy`, `fetch-token`이다.
+스크립트는 `lambda-pilot.sh` 하나이고, 명령은 `deploy`, `status`, `stop`, `resume`, `set-concurrency`, `delete-url`, `destroy`, `fetch-token`이다.
 이 문서는 배포 절차가 아니라 **긴급 정지 절차**와 **각 단계가 실제로 하는 일**, 그리고 **알아 두어야 할 한계**를 적는다.
 배포 후 연결 절차는 `docs/architecture/remote-harness-local-client-test.md` 13절을 본다.
 
@@ -28,7 +28,7 @@
 
 | 단계 | 명령 | 하는 일 | 되돌리기 |
 |---|---|---|---|
-| 1. 정지 | `lambda-pilot.sh stop --account <ID>` | 동시 실행을 0으로 바꾼다. 새 요청은 Lambda 단계에서 거부된다(429). 함수·URL·토큰은 그대로다. 확인 질문 없이 바로 실행한다. | `resume` (동시 실행 2) |
+| 1. 정지 | `lambda-pilot.sh stop --account <ID>` | 동시 실행을 0으로 바꾼다. 새 요청은 Lambda 단계에서 거부된다(429). 함수·URL·토큰은 그대로다. 확인 질문 없이 바로 실행한다. | `resume` (동시 실행 2). 올려 둔 값이 있으면 `resume --concurrency <그 값>`으로 준다 |
 | 2. URL 제거 | `lambda-pilot.sh delete-url --account <ID>` | Function URL과 공개 호출 권한을 지운다. 외부에서 주소로 접근할 길이 없어진다. 함수와 토큰은 남는다. | `deploy` 재실행 (새 URL이 생기며 주소가 바뀐다) |
 | 3. 완전 삭제 | `lambda-pilot.sh destroy --account <ID>` | 함수·URL·로그 그룹(로그 포함)·역할·Budgets를 지운다. 함수를 먼저 지우고 다시 조회해 확인한 뒤에만 역할과 Budgets를 지운다. `DESTROY <이름> <리전>` 문구를 입력해야 실행하고, `--yes`로 생략할 수 있다. | 되돌릴 수 없다. 다시 쓰려면 `deploy`로 새로 만든다. |
 
@@ -101,6 +101,7 @@ master 병합은 배포하지 않는다(RPL-459). 병합된 `server/**`, `contra
 | `deploy` | git HEAD의 추적 파일로 패키지(운영 의존성, `server/`·`scripts/lib/`·`contracts/`·`config/knowledge-repos.json`)를 만든다. 패키지 입력에 커밋되지 않은 변경이나 추적되지 않은 파일이 있으면 배포하지 않는다. 먼저 기존 리소스의 소유 태그를 전부 확인하고, 올리기 전에 같은 패키지로 실행 점검(tools/list에 knowledge_resolve 포함, tech_hive_check_draft, model_policy)을 한다. 점검이 실패하면 배포하지 않는다. 역할·로그 그룹(보관 7일)·함수(nodejs22.x, arm64, 256MB, timeout 10초)·동시 실행 2·Function URL·공개 권한·허용 호스트·Budgets 순으로 맞춘다. 같은 명령을 다시 실행해도 결과가 같다. 토큰은 처음에만 만들고 이후에는 기존 값을 유지한다. |
 | `status` | 함수 상태, 토큰 설정 여부(값은 가림), 허용 호스트, 동시 실행, URL, 로그 보관, Budgets 존재 여부를 보여준다. |
 | `stop` / `resume` | 동시 실행을 0 / 2로 바꾸고 값을 다시 읽어 확인한다. `resume --concurrency N`은 N(1~100)으로 바꾼다. 값 없이 실행했는데 이미 2가 아닌 양수면 바꾸지 않고 중단한다. |
+| `set-concurrency --concurrency N` | 정지가 아닌 함수의 동시 실행 상한만 바꾸고 다시 읽어 확인한다. 정지(0) 상태면 쓰지 않고 중단한다. |
 | `delete-url` | URL과 공개 권한을 지운다. |
 | `destroy` | 위 긴급 정지 3단계. 지우기 전에 모든 리소스의 소유 태그를 확인하고, 하나라도 맞지 않으면 아무것도 지우지 않는다. |
 | `fetch-token` | 함수 환경변수의 토큰을 `~/.config/remote-harness/pilot-token`(권한 600)에 쓴다. stdout에는 아무것도 쓰지 않는다. |
@@ -187,25 +188,27 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
 
 | 함수 | DEV 현재 값 (2026-12-22 읽기 확인) | 추천 시작값 |
 |---|---|---|
-| OAuth `dev-platform-oauth` | 상한 없음 | **20** |
-| MCP | 2 | **10** |
+| OAuth `<env>-platform-oauth` | 상한 없음 | **20** |
+| MCP `<env>-platform-mcp-resource` | 2 | **10** |
 
 근거
 
 - 필요한 수 = 초당 요청 × 평균 처리 시간(초). API 입구는 OAuth·MCP 각각 초당 10건, 순간 20건이다.
 - **OAuth·MCP의 실제 평균 처리 시간은 UNKNOWN이다.** 저장소에 실측 기록이 없다. 그래서 아래는 버틸 수 있는 처리 시간으로 정한 시작값이다.
 
-| 상한 | 초당 10건이 계속될 때 버티는 평균 처리 시간 | 순간 20건이 겹칠 때 |
+| 상한 | 초당 10건이 계속될 때 버티는 평균 처리 시간 | 처리 중인 요청이 없을 때 순간 20건이 겹치면 |
 |---|---|---|
 | 2 (MCP 현재) | 0.2초 | 최대 18건 거부 |
 | 10 (MCP 추천) | 1초 | 최대 10건 거부 |
 | 20 (OAuth 추천) | 2초 | 모두 받는다 |
 
+이미 처리 중인 요청이 있으면 그 수만큼 덜 받는다. 그래서 상한 20이어도 순간 20건 중 일부가 거부될 수 있다.
+
 - OAuth는 로그인·토큰 갱신이 거부되면 연결이 끊긴 것처럼 보이므로 순간 허용량 20에 맞춘다.
 - MCP는 거부돼도 다시 시도할 수 있고 도구마다 처리 시간이 다르다. 현재 2에서 한 번에 크게 올리지 않고 10으로 시작한다.
 - 두 함수의 제한 시간은 10초다. 최악의 처리 시간까지 다 받으려면 100이 필요하지만, 장애 때 비용과 저장소 부하가 함께 커지므로 추천하지 않는다.
 - Identity의 상한 10과의 관계: OAuth 함수는 Identity를 직접 호출하지 않는다(`server/oauth`에 서버 간 HTTP 호출이 없다). 브라우저가 Identity 로그인으로 이동하고 결과는 DynamoDB로 전달된다. 그래서 OAuth를 20으로 둬도 OAuth 실행이 Identity 응답을 기다리며 묶이지 않고, Identity를 10보다 많이 쓰게 하지도 않는다. 다만 로그인 전체의 처리량은 Identity의 10에도 묶인다.
-- 상한은 그 수만큼을 계정 몫에서 떼어 둔다. OAuth 20 + MCP 10 + Identity 10 = 40이고 계정 전체는 1001이다.
+- 상한은 그 수만큼을 계정 몫에서 떼어 둔다. OAuth 20 + MCP 10 + Identity 10 = 40이다. 적용 전에 `aws lambda get-account-settings`로 남은 몫을 확인한다.
 - MCP에 공개 Function URL이 있으면 API 입구 제한을 거치지 않는다. 그 경로는 이 상한이 사실상 유일한 제한이므로, 올리기 전에 `status`로 URL이 없는지 확인한다.
 
 적용 (승인 뒤)
@@ -217,14 +220,14 @@ aws lambda get-function-concurrency --function-name <함수 이름> --query Rese
 # OAuth: 배포와 함께 준다. 필요한 OAUTH_* 환경변수는 평소 배포와 같다.
 server/deploy/oauth-lambda-deploy.sh deploy --enable --account <ID> --concurrency 20
 
-# MCP: 코드 배포 없이 값만 바꾼다. 정지(0) 상태였다면 정지도 풀린다.
-server/deploy/lambda-pilot.sh resume --account <ID> --name <함수 이름> --concurrency 10
+# MCP: 코드 배포 없이 값만 바꾼다. 정지(0) 상태면 쓰지 않고 중단한다.
+server/deploy/lambda-pilot.sh set-concurrency --account <ID> --name <env>-platform-mcp-resource --concurrency 10
 ```
 
 - `--concurrency`를 주지 않은 배포는 두 함수 모두 현재 값을 바꾸지 않는다. 1~100만 받고, 0과 형식이 틀린 값은 AWS를 부르기 전에 거부한다.
 - OAuth 스크립트는 함수가 정지(0) 상태면 값을 쓰지 않고 중단한다. 배포 중 들어온 정지도 덮지 않는다. 확인과 쓰기 사이의 짧은 틈은 남는다.
 - MCP를 `stop`한 뒤 값 없이 `resume`하면 2가 된다. 올려 둔 값으로 돌아가려면 `resume --concurrency 10`을 쓴다.
-- **MCP를 2가 아닌 값으로 두면** GitHub workflow `remote-harness-lambda-deploy.yml`의 배포 뒤 검사가 실패한다. 그 검사가 2를 고정값으로 기대하기 때문이다. 이 workflow로 배포하는 함수라면 올리기 전에 검사부터 고친다.
+- **`ranikun-remote-harness-pilot` 함수를 2가 아닌 값으로 두면** GitHub workflow `remote-harness-lambda-deploy.yml`의 배포 뒤 검사가 실패한다. 그 검사가 이 함수의 값을 2로 고정해 기대하기 때문이다. 이 함수를 올리려면 검사부터 고친다.
 
 적용 뒤 확인: 값을 다시 읽고, 거부 수를 본다.
 
@@ -240,13 +243,17 @@ aws cloudwatch get-metric-statistics --namespace AWS/Lambda --metric-name Thrott
 되돌리기
 
 ```bash
-# OAuth: 상한 없음(현재 상태)으로 되돌린다.
-aws lambda delete-function-concurrency --function-name dev-platform-oauth
+# OAuth: 상한 없음(현재 상태)으로 되돌린다. 정지(0)도 함께 풀리므로 먼저 현재 값이 0이 아닌지 확인한다.
+aws lambda delete-function-concurrency --function-name <env>-platform-oauth
 # MCP: 2로 되돌린다.
-server/deploy/lambda-pilot.sh resume --account <ID> --name <함수 이름> --concurrency 2
+server/deploy/lambda-pilot.sh set-concurrency --account <ID> --name <env>-platform-mcp-resource --concurrency 2
 ```
 
-필요한 권한 (해당 함수 하나로 한정): `lambda:GetFunctionConcurrency`, `lambda:PutFunctionConcurrency`. OAuth 되돌리기에는 `lambda:DeleteFunctionConcurrency`, 지표 확인에는 `cloudwatch:GetMetricStatistics`가 더 필요하다. `OAUTH-LAMBDA.md` §4의 배포 역할 초안에는 동시 실행 권한이 일부러 빠져 있으므로, 그 역할로 적용하려면 Owner 승인을 받아 더해야 한다.
+필요한 권한
+
+- 해당 함수 하나로 좁힌다: `lambda:GetFunctionConfiguration`, `lambda:ListTags`(함수 존재·소유 확인), `lambda:GetFunctionConcurrency`, `lambda:PutFunctionConcurrency`. OAuth 되돌리기에는 `lambda:DeleteFunctionConcurrency`가 더 필요하다.
+- 함수 하나로 좁힐 수 없다(`Resource: "*"`): 지표 확인용 `cloudwatch:GetMetricStatistics`, 계정 몫 확인용 `lambda:GetAccountSettings`. 둘 다 읽기 전용이다.
+- OAuth는 배포와 함께 적용하므로 평소 배포 권한도 필요하다. `OAUTH-LAMBDA.md` §4의 배포 역할 초안에는 동시 실행 권한이 일부러 빠져 있으므로, 그 역할로 적용하려면 Owner 승인을 받아 더해야 한다.
 
 ## MCP OAuth 설정 배포 (RPL-545, 기본 꺼짐)
 

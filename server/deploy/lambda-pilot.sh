@@ -101,6 +101,7 @@ usage() {
   stop          긴급 정지: 동시 실행 0 (확인 없이 바로 실행)
   resume        정지 해제: 동시 실행 2. --concurrency N을 주면 N으로 바꾼다 (정지 상태가 아니어도 된다)
                 값을 주지 않았는데 이미 2가 아닌 양수면 바꾸지 않고 중단한다
+  set-concurrency  정지가 아닌 함수의 동시 실행 상한만 바꾼다. --concurrency N 필수. 정지(0)면 쓰지 않고 중단한다
   delete-url    Function URL과 공개 호출 권한 2개 제거
   destroy       함수·URL·로그 그룹·역할·Budgets 삭제 (확인 문구 또는 --yes 필요)
   fetch-token   Lambda 환경변수의 토큰을 로컬 파일에 쓴다 (stdout에는 아무것도 쓰지 않는다)
@@ -119,7 +120,7 @@ usage() {
                      CI처럼 IAM 쓰기 권한이 없는 배포용. 기본은 꺼짐.
   --role-arn ARN     이미 있는 실행 역할 ARN(계정 일치). 지정하면 역할을 만들거나 정책을 쓰지 않고, destroy도 지우지 않는다.
                      OAuth 모드에서는 필수다 (DynamoDB 읽기 권한이 있는 역할, 예: U-10 mcp_resource 역할).
-  --concurrency N    resume 전용. 동시 실행 상한(1~100). 0은 거부한다 (정지는 stop으로만 한다)
+  --concurrency N    set-concurrency·resume 전용. 동시 실행 상한(1~100). 0은 거부한다 (정지는 stop으로만 한다)
   --yes              destroy 확인 문구를 생략한다
   --no-function-url  Function URL과 공개 호출 권한을 만들지 않는다 (API Gateway 뒤에 둘 때). --allowed-hosts가 필요하다.
                      Function URL이 이미 있으면 중단한다 (공개 URL을 남기지 않는다. 먼저 delete-url로 지운다).
@@ -640,7 +641,7 @@ update_function() {
 }
 
 # 동시 실행 쓰기 호출 지점은 이 함수 하나다. 호출처는 세 곳뿐이다:
-#   cmd_stop(0), cmd_resume(--concurrency 값 또는 RESERVED_CONCURRENCY), cmd_deploy의 최초 생성 분기(RESERVED_CONCURRENCY).
+#   cmd_stop(0), write_positive_concurrency(cmd_resume과 cmd_set_concurrency가 쓴다), cmd_deploy의 최초 생성 분기(RESERVED_CONCURRENCY).
 # deploy의 기존 함수 경로는 여기를 부르지 않는다. 그래서 정지 값을 양수로 되돌리지 않는다.
 set_concurrency() {
   aws_cli lambda put-function-concurrency --function-name "$NAME" \
@@ -992,10 +993,39 @@ cmd_resume() {
     die "정지 상태가 아니고 동시 실행이 이미 $conc 입니다. 바꾸려면 --concurrency로 값을 명시하세요. 아무것도 바꾸지 않았습니다."
   fi
   log "동시 실행: $conc -> $want (None은 상한 없음)"
-  set_concurrency "$want"
-  conc="$(read_concurrency)"
-  [ "$conc" = "$want" ] || die "정지 해제가 반영되지 않았습니다 (동시 실행 값: $conc)."
+  write_positive_concurrency "$want" "정지 해제가"
   log "정지 해제 완료: 동시 실행 $want"
+}
+
+# 정지(0)가 아닌 함수의 상한만 바꾼다. 정지를 푸는 명령은 resume 하나로 남긴다 (RPL-450).
+cmd_set_concurrency() {
+  check_account
+  function_exists || die "리전 $REGION에 함수 $NAME이(가) 없습니다. 리전을 확인하세요."
+  assert_function_owned
+  local before now
+  before="$(read_concurrency)" || die "동시 실행 값을 읽지 못했습니다. 아무것도 바꾸지 않았습니다."
+  refuse_if_stopped_or_unknown "$before"
+  log "동시 실행: $before -> $CONCURRENCY_IN (None은 상한 없음). 되돌릴 때 필요하니 앞의 값을 적어 둔다."
+  # 쓰기 직전에 다시 읽어 그 사이 들어온 정지를 덮지 않는다. 읽기와 쓰기 사이의 짧은 틈은 남는다.
+  now="$(read_concurrency)" || die "동시 실행 값을 다시 읽지 못했습니다. 아무것도 바꾸지 않았습니다."
+  refuse_if_stopped_or_unknown "$now"
+  [ "$now" = "$before" ] || die "확인하는 사이 동시 실행 값이 $before 에서 $now (으)로 바뀌었습니다. 아무것도 바꾸지 않았습니다."
+  write_positive_concurrency "$CONCURRENCY_IN" "동시 실행 상한이"
+  log "동시 실행 상한 변경 완료: $CONCURRENCY_IN"
+}
+
+refuse_if_stopped_or_unknown() {
+  [ "$1" != 0 ] || die "함수가 긴급 정지(동시 실행 0) 상태입니다. 정지를 풀려면 resume을 쓰세요. 아무것도 바꾸지 않았습니다."
+  [[ "$1" =~ ^(None|[1-9][0-9]*)$ ]] || die "동시 실행 값을 확인하지 못했습니다. 아무것도 바꾸지 않았습니다."
+}
+
+# 양수 값을 쓰고 다시 읽어 확인한다. 인자: 값, 실패 문구의 주어
+write_positive_concurrency() {
+  local got
+  WROTE_ANY=1   # 이 뒤의 실패를 "아무것도 바꾸지 않았다"고 안내하지 않게 한다
+  set_concurrency "$1"
+  got="$(read_concurrency)" || die "동시 실행 값을 썼지만 다시 읽지 못했습니다. status로 확인하세요."
+  [ "$got" = "$1" ] || die "$2 반영되지 않았습니다 (동시 실행 값: $got)."
 }
 
 # URL과 공개 권한 2개를 지운다. 호출 전에 함수 존재와 소유를 확인해야 한다.
@@ -1172,8 +1202,11 @@ main() {
   shift
   parse_options "$@"
   validate_common
-  if [ -n "$CONCURRENCY_IN" ] && [ "$COMMAND" != resume ]; then
-    die "--concurrency는 resume에서만 씁니다. deploy는 동시 실행 값을 바꾸지 않습니다. 아무것도 바꾸지 않았습니다."
+  if [ "$COMMAND" = set-concurrency ] && [ -z "$CONCURRENCY_IN" ]; then
+    die "set-concurrency에는 --concurrency N(1~$CONCURRENCY_MAX)이 필요합니다. 아무것도 바꾸지 않았습니다."
+  fi
+  if [ -n "$CONCURRENCY_IN" ] && [ "$COMMAND" != resume ] && [ "$COMMAND" != set-concurrency ]; then
+    die "--concurrency는 set-concurrency와 resume에서만 씁니다. deploy는 동시 실행 값을 바꾸지 않습니다. 아무것도 바꾸지 않았습니다."
   fi
   set_names
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lambda-pilot.XXXXXX")"
@@ -1182,6 +1215,7 @@ main() {
     status) cmd_status ;;
     stop) cmd_stop ;;
     resume) cmd_resume ;;
+    set-concurrency) cmd_set_concurrency ;;
     delete-url) cmd_delete_url ;;
     destroy) cmd_destroy ;;
     fetch-token) cmd_fetch_token ;;

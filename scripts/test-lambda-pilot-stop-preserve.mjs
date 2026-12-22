@@ -75,7 +75,7 @@ case "$SVC:$SUB" in
   lambda:put-function-concurrency)
     v=""; prev=""
     for a in "$@"; do if [ "$prev" = "--reserved-concurrent-executions" ]; then v="$a"; fi; prev="$a"; done
-    echo "$v" > "$S/conc"; exit 0 ;;
+    if [ "$FAKE_CONC_STICKY" != "1" ]; then echo "$v" > "$S/conc"; fi; exit 0 ;;
   lambda:create-function) touch "$S/fn"; set_desc "$@"; exit 0 ;;
   lambda:update-function-code)
     if [ "$FAKE_STOP_DURING" = "1" ]; then echo 0 > "$S/conc"; fi
@@ -311,6 +311,47 @@ test("(f4) --concurrency: 잘못된 값과 resume이 아닌 명령은 AWS 호출
   const ctx = setup(); seed(ctx, { conc: 10 });
   const r = run(ctx, deployArgs);
   assert.equal(r.status, 0, r.out); assert.equal(concFile(ctx), "10"); assert.equal(calls(ctx).filter(isConcWrite).length, 0);
+});
+
+const setArgs = ["set-concurrency", ...resumeArgs.slice(1)];
+
+test("(f5) set-concurrency: 정지가 아닌 함수의 상한만 바꾸고, 정지·값 누락·잘못된 값은 쓰지 않는다 (RPL-450)", () => {
+  for (const [cur, n] of [[2, "10"], [10, "2"], [null, "10"]]) {
+    const ctx = setup(); seed(ctx, { conc: cur });
+    const r = run(ctx, [...setArgs, "--concurrency", n]);
+    assert.equal(r.status, 0, r.out); assert.equal(concFile(ctx), n);
+    assert.equal(calls(ctx).filter(isConcWrite).length, 1);
+    assert.ok(r.out.includes(`${cur ?? "None"} -> ${n}`), r.out);
+  }
+  // 처음부터 정지(0)이거나, 쓰기 직전 읽기(2번째)에서 정지가 들어온 경우
+  for (const [cur, extra] of [[0, {}], [2, { FAKE_STOP_ON_READ: "2" }]]) {
+    const ctx = setup(); seed(ctx, { conc: cur });
+    const r = run(ctx, [...setArgs, "--concurrency", "10"], extra);
+    assert.notEqual(r.status, 0); assert.ok(r.out.includes("긴급 정지"), r.out);
+    assert.equal(concFile(ctx), "0"); assert.equal(calls(ctx).filter(isConcWrite).length, 0);
+  }
+  for (const extra of [[], ["--concurrency", "0"], ["--concurrency", "101"]]) {
+    const ctx = setup(); seed(ctx, { conc: 2 });
+    const r = run(ctx, [...setArgs, ...extra]);
+    assert.notEqual(r.status, 0); assert.equal(calls(ctx).length, 0);
+  }
+});
+
+test("(f6) resume·set-concurrency: 첫 읽기 실패는 쓰지 않고, 쓴 뒤 값이 다르면 실패한다 (RPL-450)", () => {
+  for (const base of [resumeArgs, setArgs]) {
+    const args = [...base, "--concurrency", "10"];
+    for (const mode of ["1", "2"]) {
+      const ctx = setup(); seed(ctx, { conc: 2 });
+      const r = run(ctx, args, { FAKE_CONC_READ_FAIL: mode });
+      assert.notEqual(r.status, 0); assert.ok(r.out.includes("아무것도 바꾸지 않았습니다"), r.out);
+      assert.equal(calls(ctx).filter(isConcWrite).length, 0); assert.equal(concFile(ctx), "2");
+    }
+    const ctx = setup(); seed(ctx, { conc: 2 });
+    const r = run(ctx, args, { FAKE_CONC_STICKY: "1" });
+    assert.notEqual(r.status, 0); assert.ok(r.out.includes("반영되지 않았습니다 (동시 실행 값: 2)"), r.out);
+    assert.ok(!r.out.includes("완료") && !r.out.includes("아무것도 바꾸지 않았습니다"), r.out);
+    assert.equal(calls(ctx).filter(isConcWrite).length, 1);
+  }
 });
 
 test("(g) workflow push paths가 패키지 입력(PACKAGE_PATHS)을 모두 덮는다 (스크립트에서 읽어 대조)", (t) => {
