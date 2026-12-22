@@ -34,7 +34,6 @@ const TIMEOUT_MS = 120000;
 const ADVISORY_HEADLINE = "ADVISORY — 병합 자격 없음, 독립 검수 영수증 아님";
 
 function defaultGit(args) {
-  // --no-ext-diff·--no-textconv: 외부 diff 드라이버·textconv 가 실행되지 않게 한다(PR 쪽 속성이 코드를 실행하지 못하게).
   return execFileSync("git", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 }
 
@@ -124,6 +123,7 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, env = {}, fe
 
   let files;
   try {
+    // --no-ext-diff·--no-textconv: 외부 diff 드라이버·textconv 가 실행되지 않게 한다(PR 쪽 속성이 코드를 실행하지 못하게).
     const names = git(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", `${baseSha}...${headSha}`]).split("\0").filter((s) => s !== "");
     files = names.map((path) => ({ path, patch: git(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", `${baseSha}...${headSha}`, "--", path]) }));
   } catch {
