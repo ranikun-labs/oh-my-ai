@@ -62,6 +62,7 @@ export const MERGE_METHODS = Object.freeze(["rebase"]);
 export const REVIEW_MODES = Object.freeze(["advisory", "required"]);
 export const FALLBACK_REVIEW_MODE = Object.freeze({ default: "advisory", repos: Object.freeze({}) });
 // REQUIRED 는 "AI 독립 검수 필수"다(Writer·Reviewer 분리, 같은 HEAD 결과를 PR 에 최소 기록). 다른 사람의 GitHub 승인·App check 는 요구하지 않는다.
+export const PROTECTED_REVIEW_MESSAGE = "보호 경로 PR은 저장소의 검수 모드와 무관하게 같은 HEAD 의 AI 독립 검수 기록(Review: MERGE_READY, Writer·Reviewer 분리, 신뢰 작성자)이 있어야 병합합니다";
 export const REVIEW_REQUIRED_MESSAGE = "검수 모드 required 저장소는 같은 HEAD 의 AI 독립 검수 기록(Review: MERGE_READY, Writer·Reviewer 분리)이 있어야 병합합니다";
 
 // 승격 대상 이름(main·master·release*·prod*·production*). 정책 파일은 이런 이름을 통합 브랜치로 추가할 수 없다.
@@ -606,6 +607,7 @@ export function listPrComments(repo, pr, cwd, env = process.env) {
 
 const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 export function requiredReviewProblem({ repo, pr, sha, branchPolicy, cwd = process.cwd(), env = process.env, listComments, force = false }) {
+  const msg = force && reviewModeFor(branchPolicy, repo) !== "required" ? PROTECTED_REVIEW_MESSAGE : REVIEW_REQUIRED_MESSAGE;
   if (!force && reviewModeFor(branchPolicy, repo) !== "required") return null;
   let comments;
   try {
@@ -625,12 +627,12 @@ export function requiredReviewProblem({ repo, pr, sha, branchPolicy, cwd = proce
     // 짧은 SHA(7자 이상 접두)로 쓴 신뢰 기록이 MERGE_READY 가 아니면 최신 판정을 가리는 것으로 보고 거부한다.
     else if (typeof rec.HEAD === "string" && rec.HEAD.length >= 7 && rec.HEAD.length < 40 && sha.startsWith(rec.HEAD) && rec.Review !== "MERGE_READY") shortStale = true;
   }
-  if (shortStale) return `${REVIEW_REQUIRED_MESSAGE}. 짧은 SHA 로 쓴 신뢰 검수 기록이 MERGE_READY 가 아니어서 거부합니다(전체 SHA 기록만 인정)`;
+  if (shortStale) return `${msg}. 짧은 SHA 로 쓴 신뢰 검수 기록이 MERGE_READY 가 아니어서 거부합니다(전체 SHA 기록만 인정)`;
   const head = `PR #${pr} HEAD ${sha.slice(0, 12)}`;
-  if (!latest) return `${REVIEW_REQUIRED_MESSAGE}. ${head}에 같은 HEAD의 검수 기록이 없습니다`;
-  if (latest.Review !== "MERGE_READY") return `${REVIEW_REQUIRED_MESSAGE}. ${head}의 최신 검수 기록이 MERGE_READY 가 아닙니다(${latest.Review ?? "없음"})`;
-  if (!latest.Writer || !latest.Reviewer) return `${REVIEW_REQUIRED_MESSAGE}. ${head}의 검수 기록에 Writer 또는 Reviewer 가 없습니다`;
-  if (latest.Writer.toLowerCase() === latest.Reviewer.toLowerCase()) return `${REVIEW_REQUIRED_MESSAGE}. ${head}의 Writer 와 Reviewer 가 같습니다`;
+  if (!latest) return `${msg}. ${head}에 같은 HEAD의 검수 기록이 없습니다`;
+  if (latest.Review !== "MERGE_READY") return `${msg}. ${head}의 최신 검수 기록이 MERGE_READY 가 아닙니다(${latest.Review ?? "없음"})`;
+  if (!latest.Writer || !latest.Reviewer) return `${msg}. ${head}의 검수 기록에 Writer 또는 Reviewer 가 없습니다`;
+  if (latest.Writer.toLowerCase() === latest.Reviewer.toLowerCase()) return `${msg}. ${head}의 Writer 와 Reviewer 가 같습니다`;
   return null;
 }
 

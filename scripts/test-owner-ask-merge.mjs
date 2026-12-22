@@ -255,4 +255,28 @@ const DISPLAY = "server/oauth/disconnect-page.mjs";
   ok("verifyMergeBoundary 도 검수 필수 파일에 검수 기록을 요구한다");
 }
 
+// ── C. 확인 카드 문구와 거부 사유(RPL-533 #644 10)
+{
+  const reason = guard(hook(), D()).hookSpecificOutput.permissionDecisionReason;
+  assert.ok(reason.includes("확인 시각(UTC)"), "확인 시각을 적는다");
+  assert.ok(reason.includes("이 시각 이후의 검수·체크 철회는 반영되지 않습니다"), "철회 한계를 적는다");
+  assert.ok(reason.includes("조직 구성원·협업자"), "검수 확인은 사실만 적는다");
+  assert.ok(!reason.includes("검수 확인됨"), "과한 표현을 쓰지 않는다");
+  ok("확인 카드: 확인 시각·철회 한계·사실 중심 검수 문구");
+}
+{
+  const h = hook({ mode: "bypassPermissions" });
+  const reason = guard(h, D()).hookSpecificOutput.permissionDecisionReason;
+  assert.ok(reason.includes("권한 모드가 bypassPermissions"), reason);
+  const a = guard(hook({ agent: true }), D()).hookSpecificOutput.permissionDecisionReason;
+  assert.ok(a.includes("하위 에이전트 요청이어서"), a);
+  ok("거부 문구에 확인 창을 띄우지 않은 이유(모드·하위 에이전트)를 적는다");
+}
+{
+  const reason = guard(hook(), D({ comments: [] })).hookSpecificOutput.permissionDecisionReason;
+  assert.ok(reason.includes("보호 경로 PR은"), reason);
+  assert.ok(!reason.includes("required 저장소는"), "advisory 저장소의 보호 경로 거부 문구가 required 저장소 문구를 쓰지 않는다");
+  ok("advisory 저장소의 보호 경로 검수 기록 없음 거부 문구는 사실에 맞는다");
+}
+
 console.log(`all ${n} groups passed`);
