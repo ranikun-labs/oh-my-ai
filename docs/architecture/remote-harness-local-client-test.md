@@ -121,7 +121,7 @@ curl -i -X POST http://127.0.0.1:8787/mcp \
 
 기대 결과 (확인됨: `model-policy.test.mjs` (a))
 - 상태 코드 `200`.
-- 본문 `result.serverInfo.name`이 `oh-my-ai-remote-harness`.
+- 본문 `result.serverInfo.name`이 `dev-ai`, `result.serverInfo.title`이 `Dev AI`.
 - 본문 `result.capabilities.tools`가 있다.
 - `Mcp-Session-Id` 헤더가 없다 (stateless 서버).
 
@@ -369,7 +369,7 @@ Codex TUI 안에서 `/mcp`로 목록을 보는 방법은 (공식 문서로 확�
 
 ## 12. 이 환경의 서버 측 실측 (참고)
 
-이 문서 작성 환경에서 서버 측만 실행했다 (Node v22.23.5, 루프백 127.0.0.1:8787, 토큰은 셸 변수로만 만들었고 값은 출력하지 않았다). 클라이언트 연결은 실행하지 않았다 (NOT_RUN). 아래 값은 실행자가 같은 절차를 반복할 때 비교용이다.
+이 문서 작성 환경에서 서버 측만 실행했다 (Node v22.23.5, 루프백 127.0.0.1:8787, 토큰은 셸 변수로만 만들었고 값은 출력하지 않았다). 클라이언트 연결은 실행하지 않았다 (NOT_RUN). 아래 값은 실행자가 같은 절차를 반복할 때 비교용이다. 단 `serverInfo.name`은 실측 뒤 `dev-ai`로 바뀌었으므로(RPL-527) 4-2절의 기대 결과와 비교한다.
 
 토큰 있음 모드 (4절 curl 그대로 실행)
 
