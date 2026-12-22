@@ -123,36 +123,79 @@ describe("DynamoDB Local: 해제 마커 분기 h1–h3 (단일 조건부 쓰기,
 });
 
 describe("DynamoDB Local: 해제끼리 동시 실행", { skip: SKIP }, () => {
-  test("8개 해제를 동시에 보내도 최종 마커는 가장 큰 해제 시각이고 ttl은 max(기존, 하한)이다 (20회 반복)", async () => {
-    let unsettled = 0;
-    let wrote = 0;
-    const ROUNDS = 20;
-    for (let round = 0; round < ROUNDS; round += 1) {
-      const client = realClient();
-      const acc = uniq("cc");
-      const pk = consentKey(acc, "cli");
-      await putRaw(client, realCommands, pk, BRANCHES.h2(T0));
-      const offsets = [0, 3, 1, 7, 5, 2, 6, 4];
-      const results = await Promise.all(offsets.map((o, i) => storeFor(client, realCommands).disconnect({
-        accountId: acc, clientId: "cli", disconnectedAt: T0 + o, disconnectId: `dis-${i}`,
-      }).catch((e) => ({ thrown: e?.name }))));
-      const okResults = results.filter((r) => r && r.markerOk === true);
-      unsettled += results.filter((r) => r?.reason === "unsettled").length;
-      wrote += results.filter((r) => r?.markerWritten === true).length;
-      const final = await readRaw(client, realCommands, pk);
-      const dmax = T0 + Math.max(...offsets);
-      // 불변식 1: 성공한 모든 해제의 마커는 최종 마커 이하다(옛 마커가 최종을 이기지 못한다).
-      for (const r of okResults) assert.ok(final.disconnectedAt >= MARKER(T0 + offsets[results.indexOf(r)]), "성공한 해제보다 옛 마커가 남았다");
-      // 불변식 2: 최종 마커는 가능한 최대 마커 이하다.
-      assert.ok(final.disconnectedAt <= MARKER(dmax), "최종 마커가 가능한 최대를 넘었다");
-      // 불변식 3: 가장 큰 해제가 성공했으면 최종 마커와 ttl은 정확히 그 해제의 결과다.
-      const maxIdx = offsets.indexOf(Math.max(...offsets));
-      if (results[maxIdx]?.markerOk === true) {
-        assert.equal(final.disconnectedAt, MARKER(dmax), "가장 큰 해제가 성공했는데 최종 마커가 다르다");
-        assert.equal(final.ttl, Math.max(BRANCHES.h2(T0).ttl, FLOOR(dmax)), "ttl이 max(기존, 하한)이 아니다");
+  const OFFSETS = [0, 3, 1, 7, 5, 2, 6, 4];
+  const MAX_IDX = OFFSETS.indexOf(Math.max(...OFFSETS));
+  const DMAX = T0 + Math.max(...OFFSETS);
+  const STARTS = { h1: BRANCHES.h1, h2: BRANCHES.h2, none: null };
+  for (const [start, seedFn] of Object.entries(STARTS)) {
+    test(`시작 ${start}: 8개 해제를 동시에 보내면 마커는 가장 큰 해제이고 ttl은 계약대로다 (20회 반복)`, async () => {
+      const ROUNDS = 20;
+      let unsettled = 0; let wrote = 0; let maxOk = 0;
+      for (let round = 0; round < ROUNDS; round += 1) {
+        const client = realClient();
+        const acc = uniq(`cc-${start}`);
+        const pk = consentKey(acc, "cli");
+        const seed = seedFn ? seedFn(T0) : undefined;
+        if (seed) await putRaw(client, realCommands, pk, seed);
+        const results = await Promise.all(OFFSETS.map((o, i) => storeFor(client, realCommands).disconnect({
+          accountId: acc, clientId: "cli", disconnectedAt: T0 + o, disconnectId: `dis-${i}`,
+        }).catch((e) => ({ thrown: e?.name ?? String(e) }))));
+        assert.equal(results.filter((r) => r.thrown).length, 0, "해제가 예외로 끝났다");
+        unsettled += results.filter((r) => r.reason === "unsettled").length;
+        wrote += results.filter((r) => r.markerWritten === true).length;
+        const final = await readRaw(client, realCommands, pk);
+        // 최소 성공: 여덟 해제 중 하나라도 성공하면 마커가 남는다. 전부 unsettled면 마커가 없고 이 단언이 실패한다.
+        assert.notEqual(final?.disconnectedAt, undefined, `회차 ${round}: 마커가 남지 않았다`);
+        // 불변식 1: 성공한 해제의 마커는 최종 마커 이하다.
+        results.forEach((r, i) => {
+          if (r.markerOk === true) assert.ok(final.disconnectedAt >= MARKER(T0 + OFFSETS[i]), `회차 ${round}: 성공한 해제보다 옛 마커가 남았다`);
+        });
+        // 불변식 2: 최종 마커는 가능한 최대 마커 이하다.
+        assert.ok(final.disconnectedAt <= MARKER(DMAX), `회차 ${round}: 최종 마커가 최대를 넘었다`);
+        // 불변식 3: 가장 큰 해제가 성공했으면 최종 마커는 정확히 그 값이다. 실패(unsettled)는 fail-closed로 허용한다.
+        if (results[MAX_IDX].markerOk === true) {
+          maxOk += 1;
+          assert.equal(final.disconnectedAt, MARKER(DMAX), `회차 ${round}: 가장 큰 해제가 성공했는데 마커가 다르다`);
+        } else {
+          assert.equal(results[MAX_IDX].reason, "unsettled", `회차 ${round}: 가장 큰 해제가 unsettled가 아닌 이유로 실패했다`);
+        }
+        // ttl 계약: h1은 기존 ttl을 그대로 두고, h2는 max(기존, 하한), 묘비(none)는 첫 쓰기의 해제 시각 + 보관 기간이다.
+        if (start === "h1") assert.equal(final.ttl, seed.ttl, `회차 ${round}: h1 ttl이 바뀌었다`);
+        if (start === "h2" && results[MAX_IDX].markerOk === true) assert.equal(final.ttl, Math.max(seed.ttl, FLOOR(DMAX)), `회차 ${round}: h2 ttl이 max(기존, 하한)이 아니다`);
+        if (start === "none") {
+          assert.equal(final.backlinkTracked, false, `회차 ${round}: 묘비 표식이 틀렸다`);
+          assert.equal(final.consentedAt, undefined, `회차 ${round}: 묘비에 consentedAt이 생겼다`);
+          assert.ok(OFFSETS.map((o) => T0 + o + CONSENT_RETENTION_SECONDS).includes(final.ttl), `회차 ${round}: 묘비 ttl이 어떤 해제 시각 + 보관 기간도 아니다`);
+        }
       }
-    }
-    console.log(`[ddb-local] 해제 동시 실행: ${ROUNDS}회 반복, 쓰기 성공 ${wrote}건, unsettled(3회 재시도 후 거부) ${unsettled}건`);
+      console.log(`[ddb-local] 해제 동시 실행(시작 ${start}) ${ROUNDS}회: 최대 해제 성공 ${maxOk}회, 쓰기 성공 ${wrote}건, unsettled ${unsettled}건`);
+    });
+  }
+
+  test("옛 해제가 읽은 뒤 새 마커가 생기면 옛 마커로 되돌리지 않는다 (쓰기 직전 주입, 결정적)", async () => {
+    const client = realClient();
+    const acc = uniq("stale");
+    const pk = consentKey(acc, "cli");
+    await putRaw(client, realCommands, pk, BRANCHES.h2(T0));
+    let injected = false;
+    const hooked = {
+      config: client.config,
+      send: async (cmd) => {
+        const items = cmd instanceof lib.TransactWriteCommand ? cmd.input.TransactItems : [];
+        const isMarker = items.some((t) => t.Update?.Key?.pk === pk && Object.values(t.Update?.ExpressionAttributeNames ?? {}).includes("disconnectedAt"));
+        if (isMarker && !injected) {
+          injected = true;
+          await client.send(new lib.UpdateCommand({ TableName: TABLE, Key: { pk }, UpdateExpression: "SET #dc = :d", ExpressionAttributeNames: { "#dc": "disconnectedAt" }, ExpressionAttributeValues: { ":d": MARKER(T0 + 30) } }));
+        }
+        return client.send(cmd);
+      },
+    };
+    const old = await storeFor(hooked, realCommands).disconnect({ accountId: acc, clientId: "cli", disconnectedAt: T0, disconnectId: "old" });
+    assert.equal(injected, true, "전제: 주입 지점에 도달했다");
+    assert.equal(old.markerOk, true, JSON.stringify(old));
+    assert.equal(old.markerWritten, false, "옛 마커가 새 마커를 덮어썼다");
+    const final = await readRaw(client, realCommands, pk);
+    assert.equal(final.disconnectedAt, MARKER(T0 + 30));
   });
 });
 
@@ -355,5 +398,65 @@ describe("DynamoDB Local: 재시도 소진(unsettled) 경로 강제 충돌", { s
     assert.equal(flips, 3, "재시도는 정확히 3회여야 한다");
     const item = await readRaw(real, realCommands, pk);
     assert.equal(item.disconnectedAt, undefined, "막힌 해제가 마커를 남겼다");
+  });
+});
+
+// ---- 묘비, 옛 동의 거부, 발급의 마커 조건 단독 시험 ----
+describe("DynamoDB Local: 묘비·옛 동의·발급 마커 조건", { skip: SKIP }, () => {
+  test("동의 기록이 없으면 해제는 묘비를 만든다 (h3 계약): ttl = 해제 + 보관 기간, backlinkTracked false, consentedAt 없음", async () => {
+    const client = realClient();
+    const acc = uniq("tomb");
+    const pk = consentKey(acc, "cli");
+    const r = await storeFor(client, realCommands).disconnect({ accountId: acc, clientId: "cli", disconnectedAt: T0, disconnectId: "d-tomb" });
+    assert.equal(r.markerWritten, true, JSON.stringify(r));
+    const item = await readRaw(client, realCommands, pk);
+    assert.equal(item.disconnectedAt, MARKER(T0));
+    assert.equal(item.ttl, T0 + CONSENT_RETENTION_SECONDS);
+    assert.equal(item.backlinkTracked, false);
+    assert.equal(item.consentedAt, undefined);
+  });
+
+  test("마커가 있으면 그보다 옛 동의는 record가 거부하고(마커 조건), 마커 뒤의 새 동의는 받는다", async () => {
+    const client = realClient();
+    const acc = uniq("late");
+    const pk = consentKey(acc, "cli");
+    await putRaw(client, realCommands, pk, BRANCHES.h2(T0));
+    const store = storeFor(client, realCommands); // 가족 완료 확인은 통과로 둔다: 마커 조건만 시험한다
+    const dis = await store.disconnect({ accountId: acc, clientId: "cli", disconnectedAt: T0, disconnectId: "d-late" });
+    assert.equal(dis.markerOk, true, JSON.stringify(dis));
+    const late = await store.record({ accountId: acc, clientId: "cli", resource: RES, consentedAt: T0 + 5, consentRef: "ref-late", transactionId: "tx-late" });
+    assert.equal(late.written, false, `옛 동의(consentedAt ≤ 마커)가 기록됐다: ${JSON.stringify(late)}`);
+    const fresh = await store.record({ accountId: acc, clientId: "cli", resource: RES, consentedAt: T0 + 20, consentRef: "ref-new", transactionId: "tx-new" });
+    assert.equal(fresh.written, true, JSON.stringify(fresh));
+    const item = await readRaw(client, realCommands, pk);
+    assert.equal(item.consentRef, "ref-new");
+  });
+
+  test("대조: 해제가 없으면 현재 버전의 발급은 성공한다", async () => {
+    const client = realClient();
+    const acc = uniq("ctl");
+    const { expected } = await setupIssuance(client, acc);
+    const iss = await issue(client, acc, "g-ctl", expected);
+    assert.equal(iss.ok, true, JSON.stringify(iss));
+    assert.equal((await readTok(client, GRANT_PK("g-ctl")))?.grantId, "g-ctl");
+  });
+
+  test("해제 뒤 새 버전으로 인가 트랜잭션을 다시 넣어도, 마커 조건만이 같은 버전의 발급을 막는다", async () => {
+    const client = realClient();
+    const acc = uniq("mk");
+    const { expected: old } = await setupIssuance(client, acc);
+    const dis = await storeFor(client, realCommands).disconnect({ accountId: acc, clientId: "cli", disconnectedAt: T0, disconnectId: "d-mk" });
+    assert.equal(dis.markerWritten, true, JSON.stringify(dis));
+    const cons = await readRaw(client, realCommands, consentKey(acc, "cli"));
+    assert.notEqual(cons.consentVersion, old.version, "전제: 해제가 동의 버전을 바꿨다");
+    assert.ok(cons.consentedAt <= cons.disconnectedAt, "전제: 마커가 이 동의를 덮는다");
+    const tx = `tx-after-${acc}`;
+    await client.send(new lib.PutCommand({ TableName: TABLE, Item: {
+      pk: authTxKey(tx), issuedAt: T0 - 100, expiresAt: T0 + 10_000,
+      boundRef: cons.consentRef, boundAt: cons.consentedAt, boundVersion: cons.consentVersion,
+    } }));
+    const iss = await issue(client, acc, "g-mk", { consentRef: cons.consentRef, consentedAt: cons.consentedAt, version: cons.consentVersion, transactionId: tx });
+    assert.equal(iss.ok, false, "마커 뒤 발급이 성공했다");
+    assert.equal(await readTok(client, GRANT_PK("g-mk")), undefined, "마커 뒤 Grant가 남았다");
   });
 });

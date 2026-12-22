@@ -14,6 +14,21 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const TEST_FILE = path.resolve(here, "..", "oauth-ddb-local-atomicity.test.mjs");
 const SRC = process.env.OAUTH_DDB_LOCAL_SRC ?? "";
+// --require 또는 OAUTH_DDB_LOCAL_REQUIRE=1: 설치 폴더·Java·포트 문제가 있으면 시험을 건너뛰지 않고 실패 코드 2로 끝낸다.
+const REQUIRE = process.argv.includes("--require") || process.env.OAUTH_DDB_LOCAL_REQUIRE === "1";
+const KEEP_ENV = ["PATH", "JAVA_HOME", "LANG", "LC_ALL", "TMPDIR"];
+
+// Java 자식과 시험 프로세스에는 AWS 자격 환경변수를 넘기지 않는다(허용 목록만 넘긴다).
+function javaEnv() {
+  const env = {};
+  for (const k of KEEP_ENV) if (process.env[k] !== undefined) env[k] = process.env[k];
+  return env;
+}
+function stripAws(env) {
+  const out = { ...env };
+  for (const k of Object.keys(out)) if (k.startsWith("AWS_")) delete out[k];
+  return out;
+}
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -44,23 +59,31 @@ function waitForPort(port, timeoutMs) {
 }
 
 function runTests(endpoint) {
-  const env = { ...process.env };
+  const env = stripAws({ ...process.env });
   if (endpoint) env.OAUTH_DDB_LOCAL_ENDPOINT = endpoint;
   else delete env.OAUTH_DDB_LOCAL_ENDPOINT;
   const r = spawnSync(process.execPath, ["--test", TEST_FILE], { env, stdio: "inherit" });
   return r.status ?? 1;
 }
 
-async function main() {
-  if (!SRC || !fs.existsSync(path.join(SRC, "DynamoDBLocal.jar"))) {
-    console.log("[ddb-local] 건너뜀: OAUTH_DDB_LOCAL_SRC에 DynamoDBLocal.jar가 없다. 실제 엔진 시험은 통과로 세지 않는다.");
-    process.exitCode = runTests("");
+function skipOrFail(reason) {
+  if (REQUIRE) {
+    console.log(`[ddb-local] 실패(--require): ${reason}. 실제 엔진 시험을 돌리지 못했다.`);
+    process.exitCode = 2;
     return;
   }
-  const java = spawnSync("java", ["-version"], { encoding: "utf8" });
+  console.log(`[ddb-local] 건너뜀: ${reason}. 실제 엔진 시험은 통과로 세지 않는다.`);
+  process.exitCode = runTests("");
+}
+
+async function main() {
+  if (!SRC || !fs.existsSync(path.join(SRC, "DynamoDBLocal.jar"))) {
+    skipOrFail("OAUTH_DDB_LOCAL_SRC에 DynamoDBLocal.jar가 없다");
+    return;
+  }
+  const java = spawnSync("java", ["-version"], { encoding: "utf8", env: javaEnv() });
   if (java.error || java.status !== 0) {
-    console.log("[ddb-local] 건너뜀: java를 실행할 수 없다. 실제 엔진 시험은 통과로 세지 않는다.");
-    process.exitCode = runTests("");
+    skipOrFail("java를 실행할 수 없다");
     return;
   }
   const work = fs.mkdtempSync(path.join(process.env.OAUTH_DDB_LOCAL_WORKDIR || os.tmpdir(), "ddb-local-run-"));
@@ -73,15 +96,14 @@ async function main() {
     const port = await freePort();
     child = spawn("java", [
       "-Djava.library.path=./DynamoDBLocal_lib", "-jar", "DynamoDBLocal.jar",
-      "-inMemory", "-port", String(port),
-    ], { cwd: work, stdio: "ignore" });
+      "-inMemory", "-disableTelemetry", "-port", String(port),
+    ], { cwd: work, stdio: "ignore", env: javaEnv() });
     const exited = new Promise((resolve) => child.once("exit", resolve));
     await Promise.race([waitForPort(port, 60_000), exited.then(() => { throw new Error("DynamoDB Local이 바로 종료됐다"); })]);
     console.log(`[ddb-local] DynamoDB Local 시작: 127.0.0.1:${port} (이 실행 전용, 종료 시 이 프로세스만 끝낸다)`);
     process.exitCode = runTests(`http://127.0.0.1:${port}`);
   } catch (err) {
-    console.log(`[ddb-local] 건너뜀: ${err.message}. 실제 엔진 시험은 통과로 세지 않는다.`);
-    process.exitCode = runTests("");
+    skipOrFail(err.message);
   } finally {
     if (child && child.exitCode === null) {
       child.kill("SIGTERM");
