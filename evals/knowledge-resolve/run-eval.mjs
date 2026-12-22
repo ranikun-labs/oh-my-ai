@@ -6,6 +6,7 @@
 //   node evals/knowledge-resolve/run-eval.mjs --root <docs 클론 부모 디렉터리> --out <결과 디렉터리>
 //   또는 환경 변수 OHMYAI_EVAL_ROOT=<루트> node evals/knowledge-resolve/run-eval.mjs --out <결과 디렉터리>
 //   --allow-unreachable: 모든 레포 접근 불가 문항이 있어도 종료 코드 0으로 끝낸다(기본은 1).
+//   --offline: resolver에 --offline을 넘겨 fetch 없이 실행한다. 잠금 재현에는 prepare-docs-root.mjs로 만든 루트와 함께 쓴다.
 //
 // 각 문항의 args·topic을 `knowledge resolve`에 넘기고 원시 stdout·stderr·종료 코드를 저장한다.
 // eval-set.json은 읽기만 한다. 실행 시 --root 값(기록된 /home/user)만 지정한 루트로 바꾼다.
@@ -47,6 +48,7 @@ if (override !== null) {
   }
 }
 const allowUnreachable = process.argv.includes('--allow-unreachable');
+const offline = process.argv.includes('--offline');
 const outDir = resolve(outOpt);
 mkdirSync(outDir, { recursive: true });
 
@@ -55,7 +57,7 @@ const unreachableIds = [];
 const staleIds = new Map();
 for (const q of evalSet.questions) {
   const { args: rootArgs, targetsRoot } = applyRootOverride(q.args, override);
-  const args = ['scripts/oh-my-ai.mjs', 'knowledge', 'resolve', ...rootArgs, '--topic', q.topic, '--format', 'json'];
+  const args = ['scripts/oh-my-ai.mjs', 'knowledge', 'resolve', ...rootArgs, ...(offline ? ['--offline'] : []), '--topic', q.topic, '--format', 'json'];
   const run = spawnSync('node', args, { cwd: repoRoot, encoding: 'utf8', timeout: 300000 });
   const stdout = run.stdout ?? '';
   writeFileSync(join(outDir, `${q.id}.stdout.json`), stdout, 'utf8');

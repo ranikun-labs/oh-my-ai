@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "purpose": "조회 평가에 쓸 docs 레포 4개의 커밋을 고정한다(RPL-574 재현성). 원본 클론은 읽기만 하고 임시 루트를 이 SHA로 맞춘다.",
+  "locked_on": "2026-12-22",
+  "source_of_sha": "각 레포 origin/main (ls-remote로 확인). 기준점 2026-12-21 실행 때 resolver가 판정한 SHA와 같다.",
+  "repos": [
+    {"id": "harness-foundation-docs", "remote": "https://github.com/ranikun-labs/harness-foundation-docs", "branch": "main", "sha": "5d5b35109be8fce7e554fb188839ce1581b93d80"},
+    {"id": "shared-ai-architecture", "remote": "https://github.com/ranikun-labs/shared-ai-architecture", "branch": "main", "sha": "2b4a38c2e50029712181a69f075d5b8e8dac21b3"},
+    {"id": "carelog-architecture", "remote": "https://github.com/ranikun-labs/carelog-architecture", "branch": "main", "sha": "787da9e81450152e8f6db3b5093169c3701684cc"},
+    {"id": "finance-harness-architecture", "remote": "https://github.com/ranikun-labs/finance-harness-architecture", "branch": "main", "sha": "a0b1d4a911bb72c637de6f8fa2939082857ff900"}
+  ]
+}
