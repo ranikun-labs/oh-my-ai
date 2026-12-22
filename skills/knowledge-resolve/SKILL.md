@@ -35,6 +35,7 @@ ohmyai knowledge resolve --topic "배포" --offline --format text   # 네트워�
   3. 그래도 없고 단어 경계로 맞는 소제목이 있으면 그 절을 읽는다.
   4. 위치를 구분할 수 없으면 전문을 읽는다. 누락보다 과독이 낫다.
   - `partial` 문서는 `effective_scope`(남은 유효 범위)만 현재 내용으로 인용한다. 대체된 범위는 인용하지 않는다.
+  - `partial`이면 대체 문서(text의 `대체자:`, json의 `superseded_by`)도 읽는다. 대체된 범위의 현재 내용은 거기 있다.
 - `--format text`로 사람이 읽고, 기본(json)은 도구 처리용이다.
 - 기타 옵션: `--include-draft`, `--no-partial`, `--types spec,adr,decision`, `--repos a,b`.
 
@@ -49,10 +50,20 @@ coverage 상태(레포별, `ok`가 정상):
 문서 판정(`eligibility`):
 
 - `effective`: 유효. 근거로 인용 가능(단, `(미확인)`이면 확인 표시).
-- `partial`: 일부만 유효. `남은 범위`만 근거로 쓴다.
+- `partial`: 일부만 유효. `남은 범위`만 근거로 쓰고, `대체자` 문서도 읽는다.
 - `uncertain`: 불확실(`사유`: cycle·unparsed_relation·unmapped_status·multiple_superseders·scope_field_conflict). 단정하지 않고 Owner나 docs 레포에 확인한다. `unparsed_relation`은 `superseded_by` 표기를 읽지 못했다는 뜻이다. 원문은 manifest 경고(`manifest_warning`)에 있다. 관계 값은 한 줄이면 따옴표로 감싼다(`superseded_by: "[[ADR-0013]]"`). 따옴표 없는 `[[ID]]`는 해석에 실패한다.
 - `draft`: 초안. `--include-draft`일 때만 나온다. 확정 결정으로 인용하지 않는다.
 - `excluded`: 제외(deprecated·superseded 등). 현재 근거가 아니다. 대체자가 있으면 그 문서를 본다.
+
+## 지난 검수 교훈 찾기
+
+```bash
+ohmyai knowledge resolve --topic "검수 교훈" --types spec,adr,decision,history --format text
+```
+
+- 교훈 문서는 type이 `history`라 기본 조회에 안 나온다. `--types`는 전체 교체이므로 네 개를 모두 적는다.
+- 교훈 문서가 `effective`라는 것은 문서가 유효하다는 뜻일 뿐 교훈이 검증됐다는 뜻이 아니다. 파일을 읽고 항목의 `상태:` 줄로 candidate와 verified를 구분한다.
+- candidate는 "확인해 볼 점"으로만 쓴다. 교훈과 spec·ADR이 다르면 spec·ADR이 우선한다.
 
 ## 숨은 결과 보기 (draft·partial)
 
@@ -73,6 +84,9 @@ coverage 상태(레포별, `ok`가 정상):
 ## 리졸버를 쓸 수 없을 때
 
 리졸버를 쓸 수 없는 경우는 다음과 같다: `ohmyai` 명령이 없거나 실행이 실패함, 또는 레포가 `unreachable`·`drift`·`structure_error`·`manifest_missing`·`remote_mismatch`로 빠짐.
+
+- `ohmyai` 명령이 없으면 oh-my-ai 레포에서 `./setup.sh --install-shared`가 필요하다(`--install-core`는 Skill 링크만 만든다).
+- 종료 코드 3은 임시 폴더를 만들 수 없다는 뜻이다(읽기 전용 샌드박스 등). 쓰기 가능한 `TMPDIR`이 필요하다.
 
 1. 실패 사실을 그대로 보고한다. 명령, 종료 코드, `coverage` 상태, 빠진 레포를 적는다.
 2. 각 docs 레포의 `knowledge-manifest.json`과 ADR·spec 목록을 직접 읽어 후보를 찾는다.

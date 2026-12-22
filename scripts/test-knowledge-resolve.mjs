@@ -510,6 +510,25 @@ test("--sort: relevance 외 값은 exit 2로 거부한다", () => {
   assert.equal(cli(["resolve", "--offline", "--sort"]).code, 2);
 });
 
+test("text: partial 항목만 대체 문서 id 를 덧붙인다(RPL-608)", () => {
+  const args = ["resolve", "--offline", "--root", rulesRoot, "--repos", ID];
+  const r = cli([...args, "--format", "text"]);
+  assert.equal(r.code, 0, r.err);
+  const lines = r.out.split("\n");
+  assert.match(lines.find(l => l.includes(" ADR-R11a ")), /남은 범위: 남은 범위 하나; 남은 범위 둘 \(대체자: ADR-R11b\)$/);
+  // partial 이 아닌 항목 줄에는 붙지 않는다(uncertain 도 superseded_by 를 가진다).
+  assert.doesNotMatch(lines.find(l => l.includes(" ADR-R7a ")), /대체자/);
+  assert.doesNotMatch(lines.find(l => l.includes(" ADR-R11b ")), /대체자/);
+});
+
+test("임시 폴더를 만들 수 없으면 스택 없이 한 줄 오류와 exit 3 으로 끝난다(RPL-608)", () => {
+  const r = cli(["resolve", "--offline", "--root", rulesRoot, "--repos", ID], { env: { TMPDIR: path.join(base, "no-such-dir") } });
+  assert.equal(r.code, 3, r.err);
+  assert.equal(r.out, "", "일부 결과를 출력했다");
+  assert.equal(r.err.trim().split("\n").length, 1, r.err);
+  assert.match(r.err, /^error: .*ENOENT.*TMPDIR/);
+});
+
 fs.rmSync(base, { recursive: true, force: true });
 if (failed) {
   console.log(`${failed} test(s) failed`);
