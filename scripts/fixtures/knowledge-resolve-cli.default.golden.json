@@ -1,0 +1,133 @@
+{
+  "schema_version": 1,
+  "query": {
+    "topic": null,
+    "repos": [
+      "fx-docs"
+    ],
+    "types": [
+      "spec",
+      "adr",
+      "decision"
+    ],
+    "include": {
+      "draft": false,
+      "partial": true
+    },
+    "offline": false
+  },
+  "coverage": {
+    "fx-docs": {
+      "state": "ok",
+      "manifest_sha": "21b874649d6c6354bbf9fbe84dcb7ef3ffb09709",
+      "fetched": true
+    }
+  },
+  "results": [
+    {
+      "repo": "fx-docs",
+      "id": "ADR-0001",
+      "path": "adr/ADR-0001-valid.md",
+      "type": "adr",
+      "title": "ADR-0001 retriever 결정",
+      "status": "accepted",
+      "eligibility": "effective",
+      "effective_scope": null,
+      "superseded_by": [],
+      "matched": [],
+      "verified": true
+    },
+    {
+      "repo": "fx-docs",
+      "id": "ADR-0002",
+      "path": "adr/ADR-0002-bad-date.md",
+      "type": "adr",
+      "title": "ADR-0002 retriever 잘못된 날짜",
+      "status": "accepted",
+      "eligibility": "effective",
+      "effective_scope": null,
+      "superseded_by": [],
+      "matched": [],
+      "verified": true
+    },
+    {
+      "repo": "fx-docs",
+      "id": "ADR-0003",
+      "path": "adr/ADR-0003-time.md",
+      "type": "adr",
+      "title": "ADR-0003 retriever 시각 포함",
+      "status": "accepted",
+      "eligibility": "effective",
+      "effective_scope": null,
+      "superseded_by": [],
+      "matched": [],
+      "verified": true
+    },
+    {
+      "repo": "fx-docs",
+      "id": "ADR-0005",
+      "path": "adr/ADR-0005-new.md",
+      "type": "adr",
+      "title": "ADR-0005 retriever 새 결정",
+      "status": "accepted",
+      "eligibility": "effective",
+      "effective_scope": null,
+      "superseded_by": [],
+      "matched": [],
+      "verified": true
+    },
+    {
+      "repo": "fx-docs",
+      "id": "SPEC-2",
+      "path": "spec/SPEC-2.md",
+      "type": "spec",
+      "title": "SPEC-2 명세",
+      "status": "accepted",
+      "eligibility": "effective",
+      "effective_scope": null,
+      "superseded_by": [],
+      "matched": [],
+      "verified": true
+    }
+  ],
+  "excluded": [
+    {
+      "repo": "fx-docs",
+      "id": "ADR-0004",
+      "path": "adr/ADR-0004-old.md",
+      "type": "adr",
+      "title": "ADR-0004 retriever 이전 결정",
+      "status": "superseded",
+      "reason": "superseded_status",
+      "superseded_by": [
+        "ADR-0005"
+      ],
+      "evidence": {
+        "superseded_by": [
+          "ADR-0005"
+        ],
+        "superseded_scope": null,
+        "remaining_valid_scope": null
+      },
+      "verified": true
+    },
+    {
+      "repo": "fx-docs",
+      "id": "SPEC-1",
+      "path": "spec/SPEC-1.md",
+      "type": "spec",
+      "title": "SPEC-1 retriever 명세",
+      "status": "draft",
+      "reason": "draft_hidden",
+      "superseded_by": [],
+      "evidence": {
+        "superseded_by": [],
+        "superseded_scope": null,
+        "remaining_valid_scope": null
+      },
+      "verified": true
+    }
+  ],
+  "warnings": [],
+  "note": "결과 없음 ≠ 문서 없음. coverage.state가 ok가 아닌 레포 중 drift·structure_error·manifest_missing·unreachable·remote_mismatch는 결과에서 빠졌고, offline·stale_clone 레포 결과는 최신 원격과 대조되지 않았다(verified=false)."
+}
