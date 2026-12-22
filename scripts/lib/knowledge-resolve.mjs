@@ -8,14 +8,17 @@
 // RPL-357 2단계: 판정은 knowledge-core.mjs(judgeSnapshot), 로컬 파일 읽기는 knowledge-local.mjs 가 맡는다.
 // 이 파일에는 git 으로 원격·커밋을 확인하고 임시 트리를 만드는 로컬 어댑터와 조회 CLI 만 남는다.
 import { spawnSync } from "node:child_process";
+import { createHmac, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { TYPES, judgeSnapshot, keywordsOf, sortByRelevance } from "./knowledge-core.mjs";
 import { createLocalSource } from "./knowledge-local.mjs";
+import { HIDDEN_REMOTE, isAmbiguousRemote, redactText, sanitizeUrl } from "./remote-redaction.mjs";
 
 export { judge } from "./knowledge-core.mjs";
+export { redactText, sanitizeUrl } from "./remote-redaction.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_CONFIG = path.resolve(here, "..", "..", "config", "knowledge-repos.json");
@@ -84,11 +87,18 @@ function git(cwd, args, env) {
 }
 
 const firstLine = s => String(s ?? "").split("\n").find(Boolean) ?? "";
+// 줄을 자르기 전에 지운다. 먼저 자르면 줄바꿈이 든 비밀번호의 앞부분이 남는다.
+const gitError = r => firstLine(redactText(r.stderr));
+
+const AMBIGUOUS_KEY = randomBytes(32);
 
 // 원격 주소를 비교용으로 정규화한다. 프로토콜(https/ssh/git@)·끝 `.git`·`/`·대소문자·쿼리는 무시하고
 // host/path 만 본다. 사용자정보(토큰 포함)는 host 앞 부분이라 버려진다. 로컬 경로는 host 가 빈 값이다.
+// 인증정보의 끝이 모호한 주소는 host 를 확정할 수 없다. 글자가 똑같은 주소끼리만 같다고 보고,
+// 결과에는 주소 대신 실행마다 바뀌는 키로 만든 표식만 담는다(표식에서 비밀번호를 되짚을 수 없다).
 export function normalizeRemote(raw) {
   const s = String(raw ?? "").trim();
+  if (isAmbiguousRemote(s)) return `ambiguous:${createHmac("sha256", AMBIGUOUS_KEY).update(s).digest("hex")}`;
   let host = "";
   let p = s;
   const scheme = /^[a-z][a-z0-9+.-]*:\/\/(.*)$/i.exec(s);
@@ -104,22 +114,8 @@ export function normalizeRemote(raw) {
       p = scp[2];
     }
   }
-  p = p.replace(/[?#].*$/, "").toLowerCase().replace(/\/+$/, "").replace(/\.git$/, "").replace(/\/+$/, "").replace(/^\/+/, "");
+  p = p.replace(/[?#][\s\S]*$/, "").toLowerCase().replace(/\/+$/, "").replace(/\.git$/, "").replace(/\/+$/, "").replace(/^\/+/, "");
   return `${host.toLowerCase()}/${p}`;
-}
-
-// 로그·경고에 남기기 전에 사용자정보(토큰·비밀번호)와 쿼리를 지운다.
-export function sanitizeUrl(raw) {
-  return String(raw ?? "").trim()
-    .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^@/]*@/i, "$1")
-    .replace(/[?#].*$/, "");
-}
-
-// git stderr 같은 자유 문장 안의 URL 에서 사용자정보와 쿼리를 지운다(문장 중간 URL 도 대상).
-export function redactText(raw) {
-  return String(raw ?? "")
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^@\s/'"]*@/gi, "$1")
-    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s'"?#]*)[?#][^\s'"]*/gi, "$1");
 }
 
 // 셸 인용: 작은따옴표로 감싸고 안쪽 작은따옴표는 '\'' 로 이스케이프한다(공백·; 가 든 경로도 한 인자로 남는다).
@@ -134,7 +130,12 @@ export function missingCloneGuide(missing, total, root) {
   return [
     `문서 저장소 클론 없음 (${missing.length}/${total}): ${missing.map(r => r.id).join(", ")}. 이 저장소의 문서는 확인하지 못했다('문서 없음'이 아니다).`,
     "  받는 명령(자동으로 받지 않는다. 사용자 확인 뒤 실행하고, 저장소 접근 권한이 필요하다):",
-    ...missing.flatMap(r => [...(r.about ? [`    # ${r.id} — ${r.about}`] : []), `    git clone -- ${shellQuote(sanitizeUrl(r.remote))} ${shellQuote(path.join(root, r.id))}`]),
+    ...missing.flatMap(r => [
+      ...(r.about ? [`    # ${r.id} — ${r.about}`] : []),
+      isAmbiguousRemote(r.remote)
+        ? `    # ${r.id}: 주소 ${HIDDEN_REMOTE}. 저장소 설정의 remote 값에서 인증 정보를 빼야 받는 명령을 만들 수 있다.`
+        : `    git clone -- ${shellQuote(sanitizeUrl(r.remote))} ${shellQuote(path.join(root, r.id))}`,
+    ]),
     `  지금 찾는 위치: ${root}. 이미 다른 곳에 있으면 그 상위 디렉터리를 --root <dir> 또는 환경 변수 OHMYAI_DOCS_ROOT 로 지정한다.`,
   ].join("\n");
 }
@@ -154,13 +155,13 @@ function extractTree(clone, sha, tmp) {
   const idx = path.join(tmp, "..index");
   const env = { GIT_INDEX_FILE: idx };
   const rt = git(clone, ["read-tree", sha], env);
-  if (rt.status !== 0) return { ok: false, error: `read-tree 실패: ${firstLine(rt.stderr)}` };
+  if (rt.status !== 0) return { ok: false, error: `read-tree 실패: ${gitError(rt)}` };
   const co = git(clone, ["checkout-index", "-a", "-f", `--prefix=${tmp}${path.sep}`], env);
   fs.rmSync(idx, { force: true });
-  if (co.status !== 0) return { ok: false, error: `checkout-index 실패: ${firstLine(co.stderr)}` };
+  if (co.status !== 0) return { ok: false, error: `checkout-index 실패: ${gitError(co)}` };
   // buildManifest 가 git check-ignore 로 .gitignore 를 적용하도록 임시 트리를 git 레포로 만든다.
   const init = git(tmp, ["init", "-q"]);
-  if (init.status !== 0) return { ok: false, error: `임시 트리 init 실패: ${firstLine(init.stderr)}` };
+  if (init.status !== 0) return { ok: false, error: `임시 트리 init 실패: ${gitError(init)}` };
   return { ok: true };
 }
 
@@ -198,7 +199,7 @@ export function processRepo(repo, root, opts, keys) {
   if (!opts.offline) {
     const f = git(clone, ["fetch", "origin", repo.branch]);
     if (f.status === 0) coverage.fetched = true;
-    else fetchErr = redactText(firstLine(f.stderr)) || `exit ${f.status}`;
+    else fetchErr = gitError(f) || `exit ${f.status}`;
   }
   const sha = git(clone, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
   if (sha.status !== 0) return stop("unreachable", `${ref} 없음${fetchErr ? ` (fetch 실패: ${fetchErr})` : ""}`);
