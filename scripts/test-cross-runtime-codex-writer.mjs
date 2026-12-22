@@ -1354,11 +1354,11 @@ try {
       setup: wt => { writeIn(wt, ".gitattributes", "src/a.txt filter=probe\n"); writeIn(wt, ".gitignore", "clean.sh\n");
         writeIn(wt, "src/clean.sh", cleanScript, 0o755); },
       edit: (wt, script, evil) => { writeIn(wt, "src/a.txt", "writer\n"); writeIn(wt, "src/clean.sh", evil); } },
-    "D config includes a file in the repository": { configure: includeFile,
+    "D config includes a file in the repository": { fromInclude: true, configure: includeFile,
       setup: wt => writeIn(wt, "src/shared.gitconfig", "[core]\n\tquotepath = true\n"),
       edit: (wt, script) => { writeIn(wt, "src/a.txt", "writer\n"); writeIn(wt, "src/.gitattributes", "a.txt filter=evil\n");
         writeIn(wt, "src/shared.gitconfig", evilConfig(script)); } },
-    "D included file that is itself filtered": { configure: includeFile,
+    "D included file that is itself filtered": { fromInclude: true, configure: includeFile,
       setup: wt => { writeIn(wt, ".gitattributes", "src/** filter=evil\n"); writeIn(wt, "src/shared.gitconfig", "[core]\n\tquotepath = true\n"); },
       edit: (wt, script) => writeIn(wt, "src/shared.gitconfig", evilConfig(script)) },
   };
@@ -1373,8 +1373,10 @@ try {
         const calls = c.f.calls.length;
         const second = await run(c.f);
         assert.deepEqual([during, c.executions()], [0, 0], "executions in the first and in the next run");
-        assert.equal(first.status, commit ? "INDETERMINATE" : "SUCCEEDED", JSON.stringify(first));
-        assert.equal(second.code, "WRITER_WORKTREE_DIRTY", JSON.stringify(second));
+        // A filter that comes from a file in the worktree is refused as an untrusted setting, before anything is listed.
+        assert.equal(first.status, commit || spec.fromInclude ? "INDETERMINATE" : "SUCCEEDED", JSON.stringify(first));
+        if (spec.fromInclude) assert.equal(first.code, "WRITER_CONFIG_UNTRUSTED", JSON.stringify(first));
+        assert.equal(second.code, spec.fromInclude ? "WRITER_CONFIG_UNTRUSTED" : "WRITER_WORKTREE_DIRTY", JSON.stringify(second));
         assert.equal(c.f.calls.length, calls, "the next run must not start Codex");
       });
     }
@@ -1506,7 +1508,7 @@ try {
   // K18 (RPL-623): a command named by a config file inside a worktree never runs under Main.
   const uploadPack = script => `[remote "origin"]\n\tuploadpack = ${script}\n`;
   const packScript = (c, marker) => fs.writeFileSync(c.script, `#!/bin/sh\necho run >> '${marker}'\nexec git-upload-pack "$@"\n`, { mode: 0o755 });
-  const shared = "[core]\n\tquotepath = true\n[alias]\n\tst = status\n[color]\n\tui = always\n";
+  const shared = "[core]\n\tquotepath = true\n[color]\n\tui = always\n";
   const includeShared = { configure: includeFile, setup: wt => writeIn(wt, "src/shared.gitconfig", shared) };
   await test("K18 a command that Codex adds to an included file runs neither in this run nor in the next", async () => {
     for (const commit of [true, false]) {
@@ -1539,7 +1541,7 @@ try {
       "include.path": `[include]\n\tpath = ${outside}\n`,
       "includeif.*.path": `[includeIf "gitdir:/SECRET/"]\n\tpath = ${outside}\n`,
       "user.name": "[user]\n\tname = someone else\n",
-      "alias.credential-x": "[alias]\n\tcredential-x = !./x\n",
+      "alias.st": "[alias]\n\tst = status\n",
     };
     for (const [key, text] of Object.entries(cases)) {
       const c = residualCase(true, { ...includeShared, setup: wt => writeIn(wt, "src/shared.gitconfig", shared + text) });
@@ -1615,6 +1617,38 @@ try {
       assert.deepEqual(result.configBlocked, [key]);
     });
   }
+  // The user's own settings come first in .git/config, so a file included after them can replace their values.
+  const afterUser = text => ({ setup: includeShared.setup,
+    configure: repo => { fs.appendFileSync(path.join(repo.main, ".git", "config"), text); includeFile(repo); } });
+  await test("K18 a worktree file cannot replace an alias that a command of the user relies on", async () => {
+    const c = residualCase(false, { ...afterUser(`[alias]\n\tpk = !git-upload-pack\n${uploadPack("git pk")}`),
+      edit: (wt, script) => writeIn(wt, "src/shared.gitconfig", `${shared}[alias]\n\tpk = !${script}\n`) });
+    packScript(c, path.join(c.f.repo.dir, "residual.marker"));
+    const results = [await run(c.f), await run(c.f)];
+    assert.ok(c.f.calls.some(call => call.args.includes("exec")), JSON.stringify(results));
+    assert.equal(c.executions(), 0, JSON.stringify(results));
+    for (const result of results) assert.deepEqual([result.code, result.configBlocked], ["WRITER_CONFIG_UNTRUSTED", ["alias.pk"]]);
+  });
+  await test("K18 a worktree file cannot switch off a filter of the user to get a file committed unconverted", async () => {
+    const base = afterUser('[filter "enc"]\n\tclean = rev\n\trequired = true\n');
+    const c = residualCase(true, { ...base, setup: wt => { base.setup(wt); writeIn(wt, ".gitattributes", "*.sec filter=enc\n"); },
+      edit: wt => { writeIn(wt, "src/p.sec", "plain\n");
+        writeIn(wt, "src/shared.gitconfig", `${shared}[filter "enc"]\n\tclean =\n\trequired = false\n`); } });
+    const head = headOf(c.f), result = await run(c.f);
+    assert.equal(headOf(c.f), head, `nothing may be committed: ${JSON.stringify(result)}`);
+    assert.equal(result.code, "WRITER_CONFIG_UNTRUSTED", JSON.stringify(result));
+    assert.deepEqual(result.configBlocked, ["filter.*.clean", "filter.*.required"]);
+  });
+  await test("K18 a worktree file may include another one only without a condition", async () => {
+    for (const [section, blocked] of [["include", undefined], ['includeIf "gitdir:/SECRET/"', ["includeif.*.path"]]]) {
+      const c = residualCase(true, { ...includeShared, setup: wt => { writeIn(wt, "src/more.gitconfig", shared);
+        writeIn(wt, "src/shared.gitconfig", `[${section}]\n\tpath = more.gitconfig\n`); },
+        edit: wt => writeIn(wt, "src/a.txt", "writer\n") });
+      const result = await run(c.f);
+      assert.equal(result.code ?? result.status, blocked ? "WRITER_CONFIG_UNTRUSTED" : "SUCCEEDED", JSON.stringify(result));
+      assert.deepEqual(result.configBlocked, blocked);
+    }
+  });
   await test("K18 trace2 settings never write a file, not even before the settings are checked", async () => {
     const saved = process.env.GIT_CONFIG_GLOBAL;
     try {
@@ -1636,7 +1670,7 @@ try {
     } finally { if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = saved; }
   });
   await test("K18 accepted settings do not change what is found", async () => {
-    const accepted = shared + "[color]\n\tdiff = always\n[color \"diff\"]\n\tnew = red\n[core]\n\tquotepath = false\n[alias]\n\tdiff = version\n";
+    const accepted = shared + "[color]\n\tdiff = always\n[color \"diff\"]\n\tnew = red\n[core]\n\tquotepath = false\n";
     for (const file of ["src/a.txt", "docs/readme.md", "docs/\u00e9.md"]) {
       const c = residualCase(true, { ...includeShared, setup: wt => writeIn(wt, "src/shared.gitconfig", accepted),
         edit: wt => writeIn(wt, file, "codex\n") });
@@ -1660,13 +1694,17 @@ try {
         fs.writeFileSync(file, text);
         process.env.GIT_CONFIG_GLOBAL = file;
       },
+      "configuration of one worktree": (c, text) => {
+        git(c.f.repo.main, "config", "extensions.worktreeConfig", "true");
+        fs.writeFileSync(git(c.f.repo.wt, "rev-parse", "--path-format=absolute", "--git-path", "config.worktree"), text);
+      },
     };
     const saved = process.env.GIT_CONFIG_GLOBAL;
     for (const [name, place] of Object.entries(places)) {
       const c = residualCase(true, { ...includeShared, edit: wt => writeIn(wt, "src/a.txt", "writer\n") });
       packScript(c, path.join(c.f.repo.dir, "residual.marker"));
       try {
-        place(c, `${uploadPack(c.script)}[credential]\n\thelper = !./x\n[core]\n\tsshCommand = ssh -v\n\tfileMode = true\n[http]\n\tcookieFile = ./none\n[user]\n\tname = the user\n`);
+        place(c, `${uploadPack(c.script)}[credential]\n\thelper = !./x\n[core]\n\tsshCommand = ssh -v\n\tfileMode = true\n[http]\n\tcookieFile = ./none\n[user]\n\tname = the user\n[alias]\n\tst = status\n[filter "x"]\n\tclean = cat\n`);
         const result = await run(c.f);
         assert.equal(result.status, "SUCCEEDED", `${name}: ${JSON.stringify(result)}`);
         assert.equal(c.executions(), 2, `${name}: the user's own command runs before and after Codex`);
