@@ -60,6 +60,7 @@ Node·Shell 실행이 가능한 Runtime(Claude Code, Codex 등)에서는 (a)가 
 - 일반적 긍정·이전 대화 승인은 불인정이다.
 - Preview가 바뀌면 재승인을 받는다.
 - 승인 없이는 Create 0이다.
+- 상시 범위(standing scope, RPL-225) 자동 승인은 이 Web 경로에 적용하지 않는다. 판정 코드는 Node·Shell 경로에만 있다. Web에서는 Preview마다 명시 승인을 받는다.
 
 ## 5. 생성 직전 검사
 
