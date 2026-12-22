@@ -1,6 +1,6 @@
 ---
 name: knowledge-resolve
-description: Use before designing or changing architecture, API, event, DB, or permission contracts, before citing an ADR or spec as the basis for a decision, and whenever asked which document is the current valid canonical source (정본, 유효 문서, 대체 문서, 최신 ADR·spec, "X 정책의 정본이 뭐야", "무엇이 이것을 대체했나") — run `ohmyai knowledge resolve` to list currently valid docs (spec·ADR·decision) so superseded or draft documents are not treated as current; do not answer from grep alone.
+description: Use before designing or changing architecture, API, event, DB, or permission contracts, before citing an ADR or spec as the basis for a decision, and whenever asked which document is the current valid canonical source (정본, 유효 문서, 대체 문서, 최신 ADR·spec, "X 정책의 정본이 뭐야", "무엇이 이것을 대체했나") — run `ohmyai knowledge resolve` to list currently valid docs (spec·ADR·decision) so superseded or draft documents are not treated as current; do not answer from grep alone. Also use when asked about past review lessons, recurring review findings, or earlier review feedback (검수 교훈, 반복 지적, 이전 검수 피드백, review lessons) — run `ohmyai knowledge resolve --types spec,adr,decision,history --topic <keyword>`; this is only for those questions, not for ordinary coding tasks.
 metadata:
   source: born-here
   tier: core
@@ -62,6 +62,7 @@ ohmyai knowledge resolve --topic "검수 교훈" --types spec,adr,decision,histo
 ```
 
 - 교훈 문서는 type이 `history`라 기본 조회에 안 나온다. `--types`는 전체 교체이므로 네 개를 모두 적는다.
+- 리졸버는 원격(`origin/<branch>`) 기준이라 로컬 체크아웃에 문서 파일이 없어도 결과에 나온다. 본문은 로컬 파일을 찾지 말고 `git -C <docs 상위 폴더>/harness-foundation-docs show origin/main:docs/history/review-lessons.md`로 읽는다.
 - 교훈 문서가 `effective`라는 것은 문서가 유효하다는 뜻일 뿐 교훈이 검증됐다는 뜻이 아니다. 파일을 읽고 항목의 `상태:` 줄로 candidate와 verified를 구분한다.
 - candidate는 "확인해 볼 점"으로만 쓴다. 교훈과 spec·ADR이 다르면 spec·ADR이 우선한다.
 
