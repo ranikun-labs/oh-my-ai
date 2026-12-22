@@ -14,6 +14,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { HIDDEN_REMOTE, isAmbiguousRemote, sanitizeUrl } from "./remote-redaction.mjs";
 
 export const SCHEMA_VERSION = 1;
 export const EFFORT_LEVELS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
@@ -880,6 +881,7 @@ function replaceActivePolicy(env, { candidateText, candidate, confirm, successCo
 
 /** Strip userinfo (user:password@), query and fragment so no credential reaches a record or output. */
 export function stripUrlCredentials(url) {
+  if (isAmbiguousRemote(url)) return HIDDEN_REMOTE;
   try {
     const parsed = new URL(url);
     parsed.username = "";
@@ -888,8 +890,9 @@ export function stripUrlCredentials(url) {
     parsed.hash = "";
     return parsed.toString();
   } catch {
-    // scp-like form (user@host:path) or a local path: drop anything before "@" and any query/fragment.
-    return url.replace(/^[^@/]*@/, "").replace(/[?#].*$/, "");
+    // scp-like form (user@host:path), a local path, or a URL that does not parse (e.g. a bad port):
+    // drop anything before "@" and any query/fragment.
+    return sanitizeUrl(url).replace(/^[^@/]*@/, "");
   }
 }
 
@@ -923,6 +926,8 @@ const gitText = (dir, args) => {
 
 export const TRUSTED_SOURCE_ENV = "OH_MY_AI_POLICY_TRUSTED_SOURCE";
 export const TRUSTED_SOURCE_FILE = "policy-source.json";
+// A file registered before RPL-608 may hold pieces of a password that look like a normal slug, so its value is never printed.
+const REREGISTER_HINT = `the value in ${TRUSTED_SOURCE_FILE} is not shown; if it is wrong, register again with trust-source`;
 const jsonText = value => JSON.stringify(value, null, 2) + "\n";
 const SLUG_RE = /^[a-z0-9.-]+(?:\/[a-z0-9._-]+){2,}$/;
 const BRANCH_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
@@ -933,23 +938,26 @@ function validBranch(branch) {
 }
 
 /**
- * "host/owner/repo" from a git remote URL. Credentials, query and fragment are removed first, then
+ * "host/owner/repo" from a git remote URL. Credentials, query, fragment,
  * scheme, port, a trailing "/" and ".git" are dropped. Null for anything that is not a hosted URL
- * (local paths, file://, too few path segments). Lowercased: hosted owner/repo names are case-insensitive.
+ * (local paths, file://, too few path segments) and for ambiguous credentials, where a slug could hold
+ * secret pieces or name the wrong repository. Lowercased: hosted owner/repo names are case-insensitive.
  */
 export function normalizeRemoteSlug(url) {
-  if (!present(url)) return null;
-  const clean = stripUrlCredentials(url.trim());
+  if (!present(url) || isAmbiguousRemote(url)) return null;
+  const raw = url.trim();
   let host;
   let repoPath;
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(clean)) {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+    // Parse the original, not the stripped text: stripping "https://a@/github.com/o/r" (empty host) would leave
+    // a URL that parses as github.com, a host the original never named.
     let parsed;
-    try { parsed = new URL(clean); } catch { return null; }
+    try { parsed = new URL(raw); } catch { return null; }
     if (!["https:", "http:", "ssh:", "git:"].includes(parsed.protocol)) return null;
     host = parsed.hostname;
     repoPath = parsed.pathname;
   } else {
-    const m = /^([^:/]+):(.+)$/.exec(clean); // scp-like form: host:owner/repo
+    const m = /^([^:/]+):(.+)$/.exec(stripUrlCredentials(raw)); // scp-like form: host:owner/repo
     if (!m) return null;
     host = m[1];
     repoPath = m[2];
@@ -1001,7 +1009,7 @@ export function resolveTrustedSource(env = process.env) {
   const fromFile = file.state === "ok" ? file.source : null;
   if (fromEnv && fromFile) {
     if (fromEnv.remote_url !== fromFile.remote_url || fromEnv.branch !== fromFile.branch) {
-      return deny("SOURCE_CONFLICT", `env source ${fromEnv.remote_url}@${fromEnv.branch} differs from file source ${fromFile.remote_url}@${fromFile.branch}`);
+      return deny("SOURCE_CONFLICT", `env source ${fromEnv.remote_url}@${fromEnv.branch} differs from the file source; ${REREGISTER_HINT}`);
     }
     return { source: fromEnv, kind: "env" };
   }
@@ -1032,7 +1040,8 @@ export function checkTrustedSource(env = process.env, { policyRepo } = {}) {
   const origin = gitText(repoDir, ["config", "--get", "remote.origin.url"]);
   const originSlug = origin.ok ? normalizeRemoteSlug(origin.text) : null;
   if (originSlug !== resolved.source.remote_url) {
-    return deny("INSTALL_SOURCE_INVALID", `origin URL does not match the trusted source ${resolved.source.remote_url}`);
+    const expected = resolved.kind === "env" ? resolved.source.remote_url : `(${REREGISTER_HINT})`;
+    return deny("INSTALL_SOURCE_INVALID", `origin ${originSlug ?? "(not a usable hosted URL)"} does not match the trusted source ${expected}`);
   }
   return decision("ALLOW", "SOURCE_OK", [], {
     remote_url: resolved.source.remote_url, branch: resolved.source.branch, kind: resolved.kind,
