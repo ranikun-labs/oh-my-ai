@@ -71,6 +71,7 @@ fi
 # The unique directory name is also the worktree's name in the repository, so concurrent runs do not share one.
 # The trap is set first, so an interrupted run leaves nothing behind.
 TMP_DIR=""
+WORKTREE=""
 cleanup() {
   [ -n "$TMP_DIR" ] || return 0
   git -C "$POLICY_REPO" worktree remove --force "${WORKTREE:-$TMP_DIR}" >/dev/null 2>&1
