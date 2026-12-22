@@ -70,6 +70,14 @@ const blocked = [
   "2>&1 git push --force origin HEAD:feat/x",
   "git push --mirror>o origin",
   "git push >|o origin :master",
+  // RPL-392: 숫자가 섞인 묶음 짧은 옵션, 두 자리 이상·이름 붙은 fd 출력 연결 뒤의 push
+  "git push -f4 origin feat/x",
+  "git push -u4f origin feat/x",
+  "10>o git push origin dev",
+  "{fd}>o git push origin dev",
+  "git 10>o push origin dev",
+  "git -C . {fd}>o push origin dev",
+  "10>o gh pr merge 1",
   // RPL-499: dev 는 통합 브랜치라 직접 push 도 차단한다(master·main과 같은 계약)
   "git push origin dev",
   "git push origin HEAD:dev",
@@ -95,6 +103,8 @@ const allowed = [
   "git push --force-with-lease origin feat/RPL-185-x",  // 팀 rebase 흐름(.claude/settings.json allow)
   "git push --force-with-lease=feat/x:0123456 origin HEAD:feat/x 2>&1",
   "git push --force-with-lease=feat/x:0123456>|o origin HEAD:feat/x",
+  ...["-4", "-6", "-q", "-v", "-u4", "-4of"].map((o) => `git push ${o} origin feat/x`), // RPL-392: `-4of`의 f는 push-option 값
+  "10>o git push origin feat/x",
   "git push",                                            // 현재 브랜치 = 작업 브랜치
   "git status && git log -1",
   "echo 'git push origin master는 금지'",                 // 문자열 안 문구는 명령이 아님
@@ -136,6 +146,9 @@ for (const c of ["env -i git push -f origin x", "env -i gh pr merge 1", "time -p
 if (verdict("time -p git push", onMaster) !== "deny") { failures += 1; console.error("master 위 time -p git push 차단돼야 함"); }
 // 띄어 쓴 리다이렉션 대상 파일은 refspec이 아니다
 if (verdict("git push origin > /tmp/push.log 2>&1", onMaster) !== "deny") { failures += 1; console.error("리다이렉션 파일을 refspec으로 오인"); }
+for (const c of ["git push 10>o origin", "git push {fd}>o origin", "git push -- 10>o origin"]) {
+  if (verdict(c, onMaster) !== "deny") { failures += 1; console.error(`fd 출력 연결을 원격으로 오인: ${c}`); }
+}
 if (verdict("git push origin feat/x2>/dev/null") !== "allow") { failures += 1; console.error("브랜치 이름 끝 숫자 오절단"); }
 if (verdict("git push origin master2>/dev/null") !== "allow") { failures += 1; console.error("master2는 보호 브랜치가 아님"); }
 // 인자 없는 push: 현재 브랜치가 master면 차단, 확인 불가면 차단
