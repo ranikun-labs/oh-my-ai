@@ -125,18 +125,54 @@ function readBacktick(s, start) {
 
 // Returns { commands: string[][], bodies: string[], terminators: string[] }. Words are dequoted.
 // terminators[k] is the operator that ended commands[k]: "&&", "||", ";", "|", "&", "(", ")", "\n", or "end" for the last.
-export function parseShellCommands(input) {
+//
+// RPL-392: with `dropRedirects`, an unquoted output redirection (`2>&1`, `> file`, `>> file`, `>| file`, `>& file`, `&> file`,
+// `&>> file`) and its file are left out of the words, because the shell never passes them to the program. A redirection this
+// parser cannot settle (expansion in the file name, no file name, process substitution) is kept as one extra word at the END of
+// its command, so a push still sees it as a refspec and is refused (fail closed). A command with --no-verify keeps all of its
+// redirections the same way: that combination was refused before, and leaving it out must not open it.
+// The option is off by default: push-guard and ci-watch read redirections themselves.
+export function parseShellCommands(input, { dropRedirects = false } = {}) {
   const s = String(input ?? "");
   const commands = [];
   const terminators = [];
   const bodies = [];
   let words = [];
   let word = null;
-  const endWord = () => { if (word !== null) { words.push(word); word = null; } };
-  const endCommand = (how = "end") => { endWord(); if (words.length) { commands.push(words); terminators.push(how); } words = []; };
+  let redirect = null; // redirection still waiting for its file name, as text
+  let redirects = []; // finished redirections of the current command: { text, settled }
+  const endWord = () => {
+    if (word === null) return;
+    if (redirect === null) words.push(word);
+    // The expansion mark is shown as "$": a NUL in a branch name makes the later git lookup throw, and a guard fault allows the call.
+    else redirects.push({ text: redirect + word.replaceAll(DYN, "$"), settled: !word.includes(DYN) });
+    redirect = null;
+    word = null;
+  };
+  const endRedirect = () => { endWord(); if (redirect !== null) { redirects.push({ text: redirect, settled: false }); redirect = null; } };
+  const endCommand = (how = "end") => {
+    endRedirect();
+    const keepAll = words.some(token => token.startsWith("--no-veri")); // git also accepts the shortened option name
+    words.push(...redirects.filter(item => keepAll || !item.settled).map(item => item.text));
+    redirects = [];
+    if (words.length) { commands.push(words); terminators.push(how); }
+    words = [];
+  };
   let i = 0;
   while (i < s.length) {
     const c = s[i];
+    // A `<`-led operator (`<>`) or a `{name}>` prefix is not settled here: it stays a word, as before.
+    if (dropRedirects && (c === ">" || (c === "&" && s[i + 1] === ">")) && !/<$|^\{.*\}$/u.test(word ?? "")) {
+      const op = /^(?:&>>|&>|>>|>\||>&|>)/u.exec(s.slice(i, i + 3))[0];
+      // Only one bare digit, standing alone right before `>`, is a file descriptor. `x2>f` or `'2'>f` keeps its 2 as an argument.
+      const isFd = c === ">" && redirect === null && /^[0-9]$/u.test(word ?? "") && /^(?:|[\s;|&()])[0-9]$/u.test(s.slice(Math.max(0, i - 2), i));
+      const fd = isFd ? word : "";
+      if (isFd) word = null;
+      endRedirect();
+      redirect = fd + op;
+      i += op.length;
+      continue;
+    }
     if (c === " " || c === "\t" || c === "\r") { endWord(); i += 1; continue; }
     if (c === "\n" || c === ";" || c === "|" || c === "(" || c === ")") {
       const how = c === "|" && s[i + 1] === "|" ? "||" : c;
@@ -534,7 +570,7 @@ function changesTargetEnv(words, depth = 0) {
   const program = baseName(words[i]);
   if (program === "." || program === "source") return true;
   if (program === "eval") {
-    return parseShellCommands(words.slice(i + 1).join(" ")).commands.some(inner => changesTargetEnv(inner, depth + 1));
+    return parseShellCommands(words.slice(i + 1).join(" "), { dropRedirects: true }).commands.some(inner => changesTargetEnv(inner, depth + 1));
   }
   if (ENV_BUILTINS.has(program)) {
     return words.slice(i + 1).some(token => {
@@ -690,7 +726,7 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
 // `inheritedUnverified`: the caller's command line already changed its environment (export/source) or is unverified.
 export function commandEvents(command, cwd, depth = 0, inheritedUnverified = false, inheritedCwd = false) {
   if (depth > MAX_NESTING) throw new Error(`command nesting deeper than ${MAX_NESTING}`);
-  const { commands, bodies } = parseShellCommands(command);
+  const { commands, bodies } = parseShellCommands(command, { dropRedirects: true });
   // Line-level flags: an export/source anywhere in the line makes every guarded call in it unverified; so does a cd/pushd.
   const unverified = inheritedUnverified || commands.some(words => changesTargetEnv(words));
   const cwdChanged = inheritedCwd || commands.some(words => changesCwd(words));
