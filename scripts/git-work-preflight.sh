@@ -93,6 +93,13 @@ sanitize_remote_url() {
     -e 's#[?#].*$##'
 }
 
+# Display form: an ssh user other than git may be a token. The unmasked value is used only to run git itself.
+mask_remote_user() {
+  printf '%s' "$1" | sed -E \
+    -e '/^([A-Za-z][A-Za-z0-9+.-]*:\/\/)?git@/b' \
+    -e 's#^([A-Za-z][A-Za-z0-9+.-]*://)?[^/@:]+@#\1#'
+}
+
 # RPL-608: a URL whose credentials end at an ambiguous point cannot be sanitized. Same rule as knowledge resolve.
 # The URL goes through stdin, not argv. If the check itself cannot run, the URL counts as ambiguous (fail-closed).
 remote_url_is_ambiguous() {
@@ -139,8 +146,8 @@ report() {
   report_field 'Canonical Repository Verification' "$canonical_repository_verification"
   report_field 'Push Remote' "${push_remote:-NOT_PROVIDED}"
   report_field 'Push Remote Verification' "$push_remote_verification"
-  report_field 'Configured Fetch URL' "$configured_fetch_url"
-  report_field 'Configured Push URL' "$configured_push_url"
+  report_field 'Configured Fetch URL' "$(mask_remote_user "$configured_fetch_url")"
+  report_field 'Configured Push URL' "$(mask_remote_user "$configured_push_url")"
   report_field 'Fetch Repository Relation' "$fetch_repository_relation"
   report_field 'Push Repository Relation' "$push_repository_relation"
   report_field 'Actual Feature Push Target' "$actual_feature_push_target"
@@ -397,7 +404,7 @@ process.stdin.on("end", () => {
 ' "$canonical_repository_id"
 }
 
-fetch_repository_meta="$(repository_relation "$configured_fetch_url")" || hard_stop NOT_VERIFIABLE 'Configured Fetch Repository relation cannot be verified'
+fetch_repository_meta="$(repository_relation "$(mask_remote_user "$configured_fetch_url")")" || hard_stop NOT_VERIFIABLE 'Configured Fetch Repository relation cannot be verified'
 IFS=$'\t' read -r fetch_repository_relation fetch_repository_id <<< "$fetch_repository_meta"
 if [ "$fetch_repository_relation" = 'UNRELATED_REPOSITORY' ]; then
   repository_verification='UNRELATED_REPOSITORY'
@@ -406,7 +413,7 @@ fi
 repository_verification="$fetch_repository_relation"
 append_executed "Local Repository identity=${repository_verification}"
 
-push_repository_meta="$(repository_relation "$configured_push_url")" || hard_stop NOT_VERIFIABLE 'Configured Push Repository relation cannot be verified'
+push_repository_meta="$(repository_relation "$(mask_remote_user "$configured_push_url")")" || hard_stop NOT_VERIFIABLE 'Configured Push Repository relation cannot be verified'
 IFS=$'\t' read -r push_repository_relation push_repository_id <<< "$push_repository_meta"
 if [ "$push_repository_relation" = 'UNRELATED_REPOSITORY' ]; then
   repository_verification='UNRELATED_REPOSITORY'
@@ -574,7 +581,7 @@ if ! evidence_has_marker 'repository-naming-rule-verified'; then
 fi
 
 local_branch_output="$(git -C "$repository" branch --list -- "$expected_branch_name" 2>/dev/null)" || hard_stop NOT_VERIFIABLE 'Local Branch cannot be queried'
-actual_feature_push_target="${configured_push_url} refs/heads/${expected_branch_name}"
+actual_feature_push_target="$(mask_remote_user "$configured_push_url") refs/heads/${expected_branch_name}"
 remote_branch_output="$(git -C "$repository" ls-remote --heads "$configured_push_url" "refs/heads/${expected_branch_name}" 2>/dev/null)" || {
   feature_remote_verification='NOT_VERIFIABLE'
   hard_stop NOT_VERIFIABLE 'Remote Branch cannot be queried'

@@ -15,7 +15,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { TYPES, judgeSnapshot, keywordsOf, sortByRelevance } from "./knowledge-core.mjs";
 import { createLocalSource } from "./knowledge-local.mjs";
-import { HIDDEN_REMOTE, isAmbiguousRemote, redactText, sanitizeUrl } from "./remote-redaction.mjs";
+import { hasSshSecret, isAmbiguousRemote, redactGitError, sanitizeUrl } from "./remote-redaction.mjs";
 
 export { judge } from "./knowledge-core.mjs";
 export { redactText, sanitizeUrl } from "./remote-redaction.mjs";
@@ -88,7 +88,7 @@ export function git(cwd, args, env, timeout = 120000) {
 
 const firstLine = s => String(s ?? "").split("\n").find(Boolean) ?? "";
 // 줄을 자르기 전에 지운다. 먼저 자르면 줄바꿈이 든 비밀번호의 앞부분이 남는다.
-const gitError = r => firstLine(redactText(r.stderr));
+const gitError = (r, remote) => firstLine(redactGitError(r.stderr, remote, r.status));
 
 const AMBIGUOUS_KEY = randomBytes(32);
 
@@ -132,8 +132,8 @@ export function missingCloneGuide(missing, total, root) {
     "  받는 명령(자동으로 받지 않는다. 사용자 확인 뒤 실행하고, 저장소 접근 권한이 필요하다):",
     ...missing.flatMap(r => [
       ...(r.about ? [`    # ${r.id} — ${r.about}`] : []),
-      isAmbiguousRemote(r.remote)
-        ? `    # ${r.id}: 주소 ${HIDDEN_REMOTE}. 저장소 설정의 remote 값에서 인증 정보를 빼야 받는 명령을 만들 수 있다.`
+      isAmbiguousRemote(r.remote) || hasSshSecret(r.remote)
+        ? `    # ${r.id}: 주소 ${sanitizeUrl(r.remote)}. 저장소 설정의 remote 값에 인증 정보나 git 이 아닌 사용자 이름이 있어 받는 명령을 만들지 않는다.`
         : `    git clone -- ${shellQuote(sanitizeUrl(r.remote))} ${shellQuote(path.join(root, r.id))}`,
     ]),
     `  지금 찾는 위치: ${root}. 이미 다른 곳에 있으면 그 상위 디렉터리를 --root <dir> 또는 환경 변수 OHMYAI_DOCS_ROOT 로 지정한다.`,
@@ -151,17 +151,17 @@ export function docsRootReport(env = process.env, cwd = process.cwd()) {
 }
 
 // 커밋 트리를 임시 디렉터리에 푼다. 작업 트리·export-ignore 와 무관하게 index 의 blob 을 그대로 쓴다.
-function extractTree(clone, sha, tmp) {
+function extractTree(clone, sha, tmp, remote) {
   const idx = path.join(tmp, "..index");
   const env = { GIT_INDEX_FILE: idx };
   const rt = git(clone, ["read-tree", sha], env);
-  if (rt.status !== 0) return { ok: false, error: `read-tree 실패: ${gitError(rt)}` };
+  if (rt.status !== 0) return { ok: false, error: `read-tree 실패: ${gitError(rt, remote)}` };
   const co = git(clone, ["checkout-index", "-a", "-f", `--prefix=${tmp}${path.sep}`], env);
   fs.rmSync(idx, { force: true });
-  if (co.status !== 0) return { ok: false, error: `checkout-index 실패: ${gitError(co)}` };
+  if (co.status !== 0) return { ok: false, error: `checkout-index 실패: ${gitError(co, remote)}` };
   // buildManifest 가 git check-ignore 로 .gitignore 를 적용하도록 임시 트리를 git 레포로 만든다.
   const init = git(tmp, ["init", "-q"]);
-  if (init.status !== 0) return { ok: false, error: `임시 트리 init 실패: ${gitError(init)}` };
+  if (init.status !== 0) return { ok: false, error: `임시 트리 init 실패: ${gitError(init, remote)}` };
   return { ok: true };
 }
 
@@ -199,7 +199,7 @@ export function processRepo(repo, root, opts, keys) {
   if (!opts.offline) {
     const f = git(clone, ["fetch", "origin", repo.branch]);
     if (f.status === 0) coverage.fetched = true;
-    else fetchErr = gitError(f) || `exit ${f.status}`;
+    else fetchErr = gitError(f, actualRemote) || `exit ${f.status}`;
   }
   const sha = git(clone, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
   if (sha.status !== 0) return stop("unreachable", `${ref} 없음${fetchErr ? ` (fetch 실패: ${fetchErr})` : ""}`);
@@ -218,7 +218,7 @@ export function processRepo(repo, root, opts, keys) {
     throw new TmpDirError(`임시 폴더를 만들 수 없어 조회하지 못했다 (${e.code ?? e.message}: ${os.tmpdir()}). 쓰기 가능한 TMPDIR 이 필요하다. 결과 없음이 아니다.`);
   }
   try {
-    const ex = extractTree(clone, coverage.manifest_sha, tmp);
+    const ex = extractTree(clone, coverage.manifest_sha, tmp, actualRemote);
     if (!ex.ok) return stop("unreachable", ex.error);
     // 판정은 코어가 한다. 임시 트리를 로컬 원천으로 넘기고, 코어가 낸 경고·상태를 레포 id와 함께 옮긴다.
     const snap = judgeSnapshot({ repoId: repo.id, ref, source: createLocalSource(tmp), opts, keys });

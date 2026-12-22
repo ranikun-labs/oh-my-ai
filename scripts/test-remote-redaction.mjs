@@ -16,6 +16,9 @@ const env = {
   GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0",
 };
 const HOST = "127.0.0.1:1";
+// 실제 ssh 접속 대신 ssh 처럼 user@host 를 넣어 거부하는 가짜를 쓴다.
+fs.writeFileSync(path.join(base, "ssh"), '#!/bin/sh\nfor a; do case "$a" in *@*) echo "$a: Permission denied (publickey)." >&2;; esac; done\nexit 255\n', { mode: 0o755 });
+Object.assign(env, { GIT_SSH_COMMAND: path.join(base, "ssh"), GIT_SSH_VARIANT: "ssh" });
 const AMBIGUOUS = {
   at: `https://zzuser:zz1@zz2@${HOST}/o/r`,
   slash: `https://zzuser:zz1/zz2@${HOST}/o/r`,
@@ -42,6 +45,8 @@ const CLEAR = {
   "empty user": `https://:zz1@${HOST}/o/r`,
   "upper scheme": `HTTPS://zztok@${HOST}/o/r`,
   ssh: `ssh://git:zz1@${HOST}/o/r`,
+  "ssh user": `ssh://zztok@${HOST}/o/r`,
+  "scp user": "zztok@127.0.0.1:o/r",
   "scp+query": "git@127.0.0.1:o/r?token=zz1",
 };
 const LEAKY = { ...AMBIGUOUS, ...CLEAR };
@@ -82,6 +87,7 @@ test("sanitizeUrl: 정상 주소의 표시는 그대로다", () => {
     ["https://user:zz@github.com/o/r.git?x=1#y", "https://github.com/o/r.git"],
     ["https://zz%40a%2Fb@github.com/o/r", "https://github.com/o/r"],
     ["git@github.com:o/r.git", "git@github.com:o/r.git"],
+    ["deploy@github.com:o/r.git", "github.com:o/r.git"],
     ["ssh://git@github.com:22/o/r.git", "ssh://github.com:22/o/r.git"],
     ["/srv/a@b/r.git", "/srv/a@b/r.git"],
     ["../a@b/r", "../a@b/r"],
@@ -125,7 +131,7 @@ test("normalizeRemote: 모호한 주소는 다른 어떤 주소와도 같다고 
 
 test("normalizeRemote: 정상 주소의 판정은 그대로다", () => {
   const want = "github.com/o/r";
-  for (const u of ["https://github.com/O/R.git/", "https://u:zz@github.com/o/r", "ssh://git@github.com/o/r.git", "git@github.com:o/r.git", "https://github.com/o/r?x=1"]) assert.equal(normalizeRemote(u), want, u);
+  for (const u of ["https://github.com/O/R.git/", "https://u:zz@github.com/o/r", "ssh://git@github.com/o/r.git", "git@github.com:o/r.git", "deploy@github.com:o/r.git", "ssh://deploy@github.com/o/r", "https://github.com/o/r?x=1"]) assert.equal(normalizeRemote(u), want, u);
   assert.equal(normalizeRemote("/srv/a@b/r.git"), "/srv/a@b/r");
   assert.notEqual(normalizeRemote("https://github.com/o/r2"), want);
 });
@@ -134,18 +140,32 @@ test("missingCloneGuide: 주소를 숨겨야 하면 실행할 수 없는 받기 
   const g = missingCloneGuide([{ id: "x", remote: AMBIGUOUS.at }], 1, "/root");
   assert.doesNotMatch(g, /zz|git clone/);
   assert.match(g, /x: .*표시하지 않음/);
+  // 사용자 이름을 뺀 ssh 주소는 다른 계정으로 접속하므로 명령으로 내지 않는다. git@ 은 그대로 낸다.
+  assert.doesNotMatch(missingCloneGuide([{ id: "x", remote: CLEAR["scp user"] }], 1, "/root"), /zz|git clone/);
+  assert.match(missingCloneGuide([{ id: "x", remote: "git@github.com:o/r.git" }], 1, "/root"), /git clone -- 'git@github\.com:o\/r\.git'/);
 });
 
-test("knowledge resolve 실제 실행: 받는 안내·불일치 경고·fetch 실패 경고 어디에도 남지 않는다", () => {
+const pick = {
+  ...CLEAR,
+  // git 이 주소를 다르게 끊어 오류 문장에 옮기는 모양: host 로 읽힌 토큰, 공백·줄바꿈이 든 쿼리
+  "host is token ?": `https://zz1?zz2@${HOST}/o/r`,
+  "host is token #": `https://zz1#zz2@${HOST}/o/r`,
+  "query+space": `https://${HOST}/o/r?token=zz1 zz2`,
+  "query+newline": `https://${HOST}/o/r?token=zz1\nzz2`,
+  "fragment+space": `https://${HOST}/o/r#zz1 zz2`,
+};
+for (const k of ["at", "slash", "both", "port+question", "newline", "scp+password"]) pick[k] = AMBIGUOUS[k];
+test("knowledge resolve 실제 실행: 받는 안내와 불일치 경고에 남지 않는다", () => {
   const empty = path.join(base, "empty");
   fs.mkdirSync(empty);
-  const pick = { ...CLEAR };
-  for (const k of ["at", "slash", "both", "port+question", "newline", "scp+password"]) pick[k] = AMBIGUOUS[k];
-  delete pick.ssh; delete pick["scp+query"]; // ssh 접속을 시도하지 않는다
   noLeak(pick, u => resolve(u, empty));
   noLeak(pick, u => { withOrigin(u); return resolve("https://h.invalid/a/b"); });
-  delete pick["scp+password"];
+});
+
+test("knowledge resolve 실제 실행: fetch 실패 경고에 남지 않고, 정상 주소의 실패 이유는 보인다", () => {
   noLeak(pick, u => { withOrigin(u); return resolve(u); });
+  // 정상 주소와 비밀번호만 지우면 되는 주소의 실패 이유는 계속 보여 준다.
+  for (const u of [`https://${HOST}/o/r`, CLEAR.password]) { withOrigin(u); assert.match(resolve(u), /fetch 실패: fatal: unable to access 'https:\/\/127/); }
 });
 
 test("사용 로그: repo 값에 인증정보 조각을 저장하지 않고, 정상 주소는 그대로 저장한다", () => {
