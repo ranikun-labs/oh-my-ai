@@ -63,5 +63,7 @@ export function redactGitError(stderr, remote, status) {
     return `원격 주소에 인증 정보가 섞여 있을 수 있어 git 오류 원문을 표시하지 않음 (exit ${status})`;
   }
   const text = String(stderr ?? "");
-  return redactText(s ? text.replaceAll(s, () => sanitizeUrl(s)) : text);
+  const known = s ? text.replaceAll(s, () => sanitizeUrl(s)) : text;
+  // git 은 병합을 막은 파일 이름을 탭으로 들여 한 줄씩 적는다. 그 줄의 '@'(icon@2x.png)는 주소가 아니다.
+  return known.split(/^(\t.*)$/m).map((part, i) => (i % 2 && !part.includes("://") ? part : redactText(part))).join("");
 }

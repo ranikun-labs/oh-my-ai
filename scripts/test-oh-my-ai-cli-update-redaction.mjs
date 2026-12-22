@@ -77,11 +77,60 @@ test("update: 정상 주소의 실패 이유는 git 이 준 그대로 보인다"
   }
 });
 
+const config = (...args) => {
+  const c = spawnSync(realGit, ["-C", sb.clone, "config", ...args], { encoding: "utf8" });
+  assert.equal(c.status, 0, c.stderr);
+};
+const head = () => spawnSync(realGit, ["-C", sb.clone, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+
+test("update --apply: 일부만 받은 클론에서 병합 중 추가 받기가 실패해도 인증정보가 남지 않는다", () => {
+  spawnSync(realGit, ["-C", sb.remote, "config", "uploadpack.allowFilter", "true"]);
+  pushPeerCommit(sb, "img/icon@2x.txt", "peer\n");
+  config("remote.origin.promisor", "true");
+  config("remote.origin.partialclonefilter", "blob:none");
+  // 병합 전의 fetch·ls-remote 는 실제 저장소로 잇고, 병합이 시작된 뒤의 추가 받기만 거부한다.
+  const merging = path.join(sb.base, "merging");
+  script("ssh-until-merge", `[ -e '${merging}' ] && exec '${path.join(bin, "fake-ssh")}' "$@"\nexec '${realGit}' upload-pack '${sb.remote}'`);
+  fs.mkdirSync(path.join(bin, "mark-merge"));
+  script("mark-merge/git", `for a; do [ "$a" = merge ] && : > '${merging}'; done\nexec '${realGit}' "$@"`);
+  const extra = { ...env, GIT_SSH_COMMAND: path.join(bin, "ssh-until-merge"), PATH: `${path.join(bin, "mark-merge")}:${process.env.PATH}` };
+  const before = head();
+  const apply = url => {
+    fs.rmSync(merging, { force: true });
+    config("remote.origin.url", url);
+    const run = cli(sb, ["update", "--ref", "origin/master", "--apply"], extra);
+    assert.equal(run.status, 1, run.stdout);
+    assert.match(run.stderr, /^fast-forward failed: [\s\S]*\(nothing applied\)\n$/);
+    assert.equal(head(), before);
+    return run;
+  };
+  const leaky = apply("zztok@h.invalid:o/r");
+  assert.doesNotMatch(leaky.stdout + leaky.stderr, /zz/);
+  assert.match(apply("git@h.invalid:o/r").stderr, /git@h\.invalid .*: Permission denied \(publickey\)/);
+  config("--unset", "remote.origin.promisor");
+  config("--unset", "remote.origin.partialclonefilter");
+});
+
+test("update --apply: 로컬 파일과 겹쳐 병합이 거부되면 파일 이름까지 그대로 보인다", () => {
+  pushPeerCommit(sb, "img/other@2x.txt", "peer\n");
+  config("status.showUntrackedFiles", "no"); // 추적하지 않는 파일을 dirty 로 세지 않아 병합까지 간다
+  config("remote.origin.url", sb.remote);
+  const local = path.join(sb.clone, "img", "other@2x.txt");
+  fs.mkdirSync(path.dirname(local));
+  fs.writeFileSync(local, "local\n");
+  const run = cli(sb, ["update", "--ref", "origin/master", "--apply"], env);
+  assert.equal(run.status, 1, run.stdout);
+  assert.match(run.stderr, /^fast-forward failed: error: .*would be overwritten by merge:\n\timg\/other@2x\.txt\n.*\nAborting \(nothing applied\)\n$/);
+  assert.equal(fs.readFileSync(local, "utf8"), "local\n");
+  fs.rmSync(path.dirname(local), { recursive: true });
+  config("--unset", "status.showUntrackedFiles");
+});
+
 test("update: 정상 원격이면 확인과 갱신이 그대로 성공한다", () => {
   pushPeerCommit(sb, "peer.txt", "peer\n");
   const check = update(sb.remote, env);
   assert.equal(check.status, 0, check.stderr);
-  assert.match(check.stdout, /ahead 0 · behind 1 .* behind/);
+  assert.match(check.stdout, /ahead 0 · behind 3 .* behind/);
   const apply = cli(sb, ["update", "--ref", "origin/master", "--apply"], env);
   assert.equal(apply.status, 0, `${apply.stdout}\n${apply.stderr}`);
   assert.match(apply.stdout, /fast-forwarded to origin\/master/);

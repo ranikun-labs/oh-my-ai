@@ -1342,7 +1342,7 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
   if (state === "behind") {
     const ff = git(repoRoot, ["merge", "--ff-only", ref]);
     if (!ff.ok) {
-      err(`fast-forward failed: ${ff.err} (nothing applied)`);
+      err(`fast-forward failed: ${reason(ff)} (nothing applied)`);
       return 1;
     }
     out(`fast-forwarded to ${ref}`);
