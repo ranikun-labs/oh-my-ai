@@ -37,6 +37,9 @@ const verifyAt = (base, branchPolicy) => {
   });
 };
 
+// 통합 브랜치 목록 때문에 막힌 것인지(Owner 확인 대상 base 메시지). 검수 기록 등 다른 게이트 거부와 구분한다.
+const baseRefused = (r) => !r.ok && typeof r.message === "string" && r.message.includes(OWNER_CONFIRM_BASE_MESSAGE);
+
 // 작업 트리 정책(trust=file): 이 브랜치가 바꾼 정책 파일을 그대로 읽는다.
 const workTreePolicy = () => loadBranchPolicy(DEFAULT_POLICY_PATH, { trust: "file" });
 // 신뢰 기준 읽기가 실패하는 경우: 존재하지 않는 경로를 base-ref 로 읽으면 git 이 실패하고 fail-closed 기준이 된다.
@@ -61,18 +64,37 @@ t("병합 경계: master 대상은 기존대로 허용한다(회귀 가드)", ()
   assert.equal(r.ok, true, r.message);
 });
 
-t("정책 로드 실패(신뢰 기준 읽기 실패): dev 대상 병합을 거부한다(fail-closed)", () => {
+// RPL-612: 비상 기준의 통합 브랜치는 master 하나에서 dev 하나로 바뀌었다(여는 개수는 그대로 1개).
+t("RPL-612 정책 로드 실패(신뢰 기준 읽기 실패): dev 대상은 허용, master·main 대상은 거부한다", () => {
   const bp = brokenTrustPolicy();
   assert.ok(bp.warnings.length > 0, "읽기 실패는 경고로 남아야 한다");
-  assert.deepEqual(bp.integration.repos[REPO], ["master"]);
+  assert.deepEqual(bp.integration.repos[REPO], ["dev"]);
   assert.equal(bp.reviewMode.default, "required", "신뢰 기준을 못 읽으면 검수 모드도 required 로 올린다");
-  const r = verifyAt("dev", bp);
-  assert.equal(r.ok, false, "정책을 못 읽으면 dev 를 열지 않는다");
+  // 판정 축은 "통합 브랜치 여부"다. required 검수 기록이 없어 막히는 것은 기준 통과 뒤의 다른 게이트이므로 구분한다.
+  const dev = verifyAt("dev", bp);
+  assert.equal(baseRefused(dev), false, "dev 는 비상 기준의 통합 브랜치로 통과해야 한다");
+  const master = verifyAt("master", bp);
+  assert.equal(baseRefused(master), true, "비상 기준은 master 를 더 이상 열지 않는다");
+  const main = verifyAt("main", bp);
+  assert.equal(baseRefused(main), true, "main 은 비상 기준에서도 통합 브랜치가 아니다");
 });
 
-t("fail-closed 기준 표는 oh-my-ai 에 master 만 두고, 정상 기본 표는 dev 를 더한다", () => {
-  assert.deepEqual([...FAILSAFE_INTEGRATION_BASES.repos[REPO]], ["master"]);
+t("RPL-612 정책 경고가 있는 비상 기준: dev 만 열고 master·main 은 거부한다", () => {
+  const warned = { ...workTreePolicy(), warnings: ["integration_branches: 값이 깨짐 → 기본값 사용"], integration: FAILSAFE_INTEGRATION_BASES };
+  assert.equal(baseRefused(verifyAt("dev", warned)), false);
+  assert.equal(baseRefused(verifyAt("master", warned)), true);
+  assert.equal(baseRefused(verifyAt("main", warned)), true);
+});
+
+t("RPL-612 fail-closed 기준 표는 oh-my-ai 에 dev 만 두고, 정상 기본 표는 master·dev 를 유지한다", () => {
+  assert.deepEqual([...FAILSAFE_INTEGRATION_BASES.repos[REPO]], ["dev"]);
   assert.deepEqual([...FALLBACK_INTEGRATION_BASES.repos[REPO]], ["master", "dev"]);
+  // 다른 저장소(목록에 없음)는 비상 기준에서 default(dev) 그대로다. 이 변경으로 넓어지지 않는다.
+  assert.deepEqual([...FAILSAFE_INTEGRATION_BASES.default], ["dev"]);
+  assert.equal(Object.hasOwn(FAILSAFE_INTEGRATION_BASES.repos, "other/repo"), false);
+  const other = brokenTrustPolicy();
+  assert.deepEqual([...other.integration.default], ["dev"]);
+  assert.equal(Object.hasOwn(other.integration.repos, "other/repo"), false);
 });
 
 t("gh 자동 병합 대상: 정책이 dev 를 주면 dev 가 rebase 자동 허용 목록에 들어가고 main 은 빠진다", () => {
@@ -82,9 +104,14 @@ t("gh 자동 병합 대상: 정책이 dev 를 주면 dev 가 rebase 자동 허�
   assert.deepEqual(rebaseAutoBases({ loader: sneaky }), ["master", "dev"]);
 });
 
-t("gh 자동 병합 대상: 정책을 읽지 못하면 master 만 허용한다(fail-closed)", () => {
-  assert.deepEqual(rebaseAutoBases({ loader: () => { throw new Error("읽기 실패"); } }), ["master"]);
-  assert.deepEqual(rebaseAutoBases({ loader: () => ({ warnings: ["정책 파일 JSON 형식이 깨져 기본값을 씁니다"], integration: FALLBACK_INTEGRATION_BASES }) }), ["master"]);
+t("RPL-612 gh 자동 병합 대상: 정책을 읽지 못하거나 경고가 있으면 dev 만 허용한다(master 는 열지 않는다)", () => {
+  assert.deepEqual(rebaseAutoBases({ loader: () => { throw new Error("읽기 실패"); } }), ["dev"]);
+  assert.deepEqual(rebaseAutoBases({ loader: () => ({ warnings: ["정책 파일 JSON 형식이 깨져 기본값을 씁니다"], integration: FALLBACK_INTEGRATION_BASES }) }), ["dev"]);
+});
+
+t("RPL-612 정상 정책(master·dev)에서는 자동 병합 대상이 바뀌지 않는다(회귀 가드)", () => {
+  const ok = () => ({ warnings: [], integration: { default: ["dev"], repos: { [REPO]: ["master", "dev"] } } });
+  assert.deepEqual(rebaseAutoBases({ loader: ok }), ["master", "dev"]);
 });
 
 t("push 보호: 정책의 통합 브랜치(master·dev)는 모두 직접 push 보호 대상이다(판정 소스 일치)", () => {

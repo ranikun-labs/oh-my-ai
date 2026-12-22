@@ -49,10 +49,11 @@ export const FALLBACK_INTEGRATION_BASES = Object.freeze({
   default: Object.freeze(["dev"]),
   repos: Object.freeze({ "ranikun-labs/oh-my-ai": Object.freeze(["master", "dev"]) }),
 });
-// 신뢰 기준을 읽지 못했을 때의 기준(fail-closed). oh-my-ai 는 master 만 연다.
+// 신뢰 기준을 읽지 못했을 때의 기준(fail-closed). oh-my-ai 는 통합 브랜치 dev 하나만 연다(RPL-612: 이전 master → dev).
+// master 는 더 이상 정상 통합 대상이 아니므로 비상 기준에서도 열지 않는다. 여는 개수는 1개로 같다.
 export const FAILSAFE_INTEGRATION_BASES = Object.freeze({
   default: Object.freeze(["dev"]),
-  repos: Object.freeze({ "ranikun-labs/oh-my-ai": Object.freeze(["master"]) }),
+  repos: Object.freeze({ "ranikun-labs/oh-my-ai": Object.freeze(["dev"]) }),
 });
 export const FALLBACK_MERGE_METHOD = "rebase";
 // 통합 브랜치 병합 방식은 코드 고정 계약이다. rebase 만 허용한다(정책 파일이 다른 값을 주면 rebase 로 둔다).
