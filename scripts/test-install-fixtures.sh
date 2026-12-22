@@ -1789,8 +1789,8 @@ check_install_core_links_knowledge_resolve() {
 check_install_core_adds_only_missing_knowledge_resolve() {
   local clone home_dir senior_before user_file output
 
-  clone="$(clone_fixture_repo knowledge-resolve-partial)"
-  home_dir="$TEMP_ROOT/knowledge-resolve-partial/home"
+  clone="$(clone_fixture_repo kr-partial-install)"
+  home_dir="$TEMP_ROOT/kr-partial-install/home"
   run_setup "$clone" "$home_dir" --install-core >/dev/null
   # 예전 설치 흉내: knowledge-resolve 링크만 Claude·Codex 양쪽에서 빠진 상태. 다른 링크와 사용자 Skill은 남긴다.
   rm -f "$home_dir/.claude/skills/knowledge-resolve" "$home_dir/.agents/skills/knowledge-resolve"
@@ -1801,8 +1801,9 @@ check_install_core_adds_only_missing_knowledge_resolve() {
 
   # doctor 는 빠진 Claude 링크를 이름과 갱신 명령으로 알려야 한다(읽기 전용).
   output="$(run_setup "$clone" "$home_dir" --doctor 2>&1)" || true
-  require_fixed "knowledge-resolve" "$output"
-  require_fixed "setup.sh --install-core" "$output"
+  # doctor 가 실제로 출력하는 문구(setup.sh 의 missing 줄)와 정확히 같아야 한다. 이름만 우연히 들어 있는 출력은 통과시키지 않는다.
+  require_fixed "missing: Claude Core skills not reachable from new sessions: knowledge-resolve" "$output"
+  require_fixed "fix: setup.sh --install-core" "$output"
 
   run_setup "$clone" "$home_dir" --install-core >/dev/null
   assert_link "$home_dir/.claude/skills/knowledge-resolve" "$clone/skills/knowledge-resolve"
