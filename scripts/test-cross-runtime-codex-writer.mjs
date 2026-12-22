@@ -1296,6 +1296,186 @@ try {
     fs.appendFileSync(path.join(c.f.repo.main, ".git", "config"), `[filter ""]\n\tclean = ${c.script}\n`);
     await assertFilterRefused(c, [{ file: "src/new.txt", driver: "" }], "empty name");
   });
+  // K15-K16 (RPL-238 follow-up): no filter runs before or after Codex, with writerCommit on or off.
+  // Counts executions of the command per run. `setup` prepares the committed state, `edit` is what Codex does.
+  const writeIn = (wt, name, text, mode) => {
+    fs.mkdirSync(path.dirname(path.join(wt, name)), { recursive: true });
+    fs.writeFileSync(path.join(wt, name), text, mode ? { mode } : {});
+  };
+  const residualCase = (commit, { setup, config = {}, configure, edit }) => {
+    const f = fixture();
+    const marker = path.join(f.repo.dir, "residual.marker");
+    const script = path.join(f.repo.dir, "residual.sh");
+    const evil = `#!/bin/sh\necho run >> '${marker}'\nexec cat\n`;
+    fs.writeFileSync(script, evil, { mode: 0o755 });
+    setup?.(f.repo.wt);
+    git(f.repo.wt, "add", "-A");
+    git(f.repo.wt, "commit", "-q", "--allow-empty", "-m", "fixture");
+    for (const [key, value] of Object.entries(config)) git(f.repo.main, "config", key, value === "SCRIPT" ? script : value);
+    configure?.(f.repo);
+    reApprove(f, { revision: headOf(f) });
+    f.request.writerCommit = commit;
+    const inner = f.deps.spawn;
+    let edited = false;
+    f.deps.spawn = (exe, args, options) => {
+      if (args.includes("exec") && !edited) { edited = true; edit?.(f.repo.wt, script, evil); }
+      return inner(exe, args, options);
+    };
+    const executions = () => {
+      const count = fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").trim().split("\n").length : 0;
+      fs.rmSync(marker, { force: true });
+      return count;
+    };
+    return { f, script, evil, executions };
+  };
+  const includeFile = repo => git(repo.main, "config", "include.path", path.join(repo.wt, "src", "shared.gitconfig"));
+  const cleanScript = "#!/bin/sh\nexec cat\n";
+  const evilConfig = script => `[filter "evil"]\n\tclean = ${script}\n`;
+  const residual = {
+    "A driver and attributes already in place": { config: { "filter.probe.clean": "SCRIPT" },
+      setup: wt => writeIn(wt, ".gitattributes", "src/** filter=probe\n"),
+      edit: wt => writeIn(wt, "src/a.txt", "writer\n") },
+    "B attributes added by Codex": { config: { "filter.probe.clean": "SCRIPT" }, edit: wt => {
+      writeIn(wt, "src/a.txt", "writer\n");
+      writeIn(wt, "src/.gitattributes", "* filter=probe\n");
+    } },
+    "B attributes added by Codex and hidden by an ignore rule": { config: { "filter.probe.clean": "SCRIPT" }, edit: wt => {
+      writeIn(wt, "src/a.txt", "writer\n");
+      writeIn(wt, "src/.gitignore", "*\n");
+      writeIn(wt, "src/.gitattributes", "* filter=probe\n");
+    } },
+    "C driver script in the repository": { config: { "filter.probe.clean": "./src/clean.sh" },
+      setup: wt => { writeIn(wt, ".gitattributes", "src/a.txt filter=probe\n"); writeIn(wt, "src/clean.sh", cleanScript, 0o755); },
+      edit: (wt, script, evil) => { writeIn(wt, "src/a.txt", "writer\n"); writeIn(wt, "src/clean.sh", evil); } },
+    "C driver script that is itself filtered": { config: { "filter.probe.clean": "./src/clean.sh" },
+      setup: wt => { writeIn(wt, ".gitattributes", "src/** filter=probe\n"); writeIn(wt, "src/clean.sh", cleanScript, 0o755); },
+      edit: (wt, script, evil) => writeIn(wt, "src/clean.sh", evil) },
+    "C driver script that is ignored": { config: { "filter.probe.clean": "./src/clean.sh" },
+      setup: wt => { writeIn(wt, ".gitattributes", "src/a.txt filter=probe\n"); writeIn(wt, ".gitignore", "clean.sh\n");
+        writeIn(wt, "src/clean.sh", cleanScript, 0o755); },
+      edit: (wt, script, evil) => { writeIn(wt, "src/a.txt", "writer\n"); writeIn(wt, "src/clean.sh", evil); } },
+    "D config includes a file in the repository": { configure: includeFile,
+      setup: wt => writeIn(wt, "src/shared.gitconfig", "[core]\n\tquotepath = true\n"),
+      edit: (wt, script) => { writeIn(wt, "src/a.txt", "writer\n"); writeIn(wt, "src/.gitattributes", "a.txt filter=evil\n");
+        writeIn(wt, "src/shared.gitconfig", evilConfig(script)); } },
+    "D included file that is itself filtered": { configure: includeFile,
+      setup: wt => { writeIn(wt, ".gitattributes", "src/** filter=evil\n"); writeIn(wt, "src/shared.gitconfig", "[core]\n\tquotepath = true\n"); },
+      edit: (wt, script) => writeIn(wt, "src/shared.gitconfig", evilConfig(script)) },
+  };
+  for (const commit of [true, false]) {
+    for (const [name, spec] of Object.entries(residual)) {
+      await test(`K15 writerCommit ${commit ? "on" : "off"}: no filter runs in this run or the next (${name})`, async () => {
+        const c = residualCase(commit, spec);
+        c.executions();
+        const first = await run(c.f);
+        assert.ok(c.f.calls.some(call => call.args.includes("exec")), `Codex must have run: ${JSON.stringify(first)}`);
+        const during = c.executions();
+        const calls = c.f.calls.length;
+        const second = await run(c.f);
+        assert.deepEqual([during, c.executions()], [0, 0], "executions in the first and in the next run");
+        assert.equal(first.status, commit ? "INDETERMINATE" : "SUCCEEDED", JSON.stringify(first));
+        assert.equal(second.code, "WRITER_WORKTREE_DIRTY", JSON.stringify(second));
+        assert.equal(c.f.calls.length, calls, "the next run must not start Codex");
+      });
+    }
+    await test(`K15 writerCommit ${commit ? "on" : "off"}: no filter from an initialized submodule runs (E)`, async () => {
+      const c = residualCase(commit, { setup: wt => nestedRepo(path.join(wt, "src", "sub")) });
+      armNested(path.join(c.f.repo.wt, "src", "sub"), c.script);
+      c.executions();
+      const result = await run(c.f);
+      assert.equal(c.executions(), 0, JSON.stringify(result));
+      assert.equal(result.code, "WRITER_NESTED_REPOSITORY", JSON.stringify(result));
+      assert.equal(c.f.calls.length, 0);
+    });
+    await test(`K15 writerCommit ${commit ? "on" : "off"}: no filter from a submodule filled during the run runs (E)`, async () => {
+      const c = residualCase(commit, { setup: wt => nestedRepo(path.join(wt, "src", "sub")),
+        edit: (wt, script) => nestedRepo(path.join(wt, "src", "sub"), script) });
+      fs.rmSync(path.join(c.f.repo.wt, "src", "sub"), { recursive: true });
+      fs.mkdirSync(path.join(c.f.repo.wt, "src", "sub"));
+      c.executions();
+      const first = await run(c.f);
+      assert.ok(c.f.calls.some(call => call.args.includes("exec")), JSON.stringify(first));
+      const during = c.executions();
+      const second = await run(c.f);
+      assert.deepEqual([during, c.executions()], [0, 0], JSON.stringify([first, second]));
+      assert.equal(second.code, "WRITER_NESTED_REPOSITORY", JSON.stringify(second));
+    });
+    await test(`K16 writerCommit ${commit ? "on" : "off"}: user changes are dirty, out-of-scope changes are caught`, async () => {
+      const spec = { config: { "filter.probe.clean": "SCRIPT" }, setup: wt => writeIn(wt, ".gitattributes", "*.bin filter=probe\n*.txt filter=probe\n") };
+      const userEdits = { filtered: wt => writeIn(wt, "src/a.txt", "b\n"), unfiltered: wt => writeIn(wt, "docs/readme.md", "user\n"),
+        untracked: wt => writeIn(wt, "src/new.bin", "user\n"), deleted: wt => fs.rmSync(path.join(wt, "src", "a.txt")),
+        staged: wt => { writeIn(wt, "docs/readme.md", "user\n"); git(wt, "add", "docs/readme.md"); } };
+      for (const [name, edit] of Object.entries(userEdits)) {
+        const c = residualCase(commit, spec);
+        edit(c.f.repo.wt);
+        assert.equal((await run(c.f)).code, "WRITER_WORKTREE_DIRTY", name);
+        assert.equal(c.f.calls.length, 0, name);
+      }
+      for (const file of ["docs/readme.md", "docs/out.bin", "docs/new.md"]) {
+        const c = residualCase(commit, { ...spec, setup: wt => { spec.setup(wt); writeIn(wt, "docs/out.bin", "x\n"); },
+          edit: wt => writeIn(wt, file, "codex\n") });
+        const result = await run(c.f);
+        assert.equal(result.code, "WRITER_SCOPE_VIOLATION", `${file}: ${JSON.stringify(result)}`);
+        assert.deepEqual(result.outOfScope, [file]);
+      }
+    });
+  }
+  // Real git-lfs, configured in the repository only. A skipped case is reported and not counted as passed.
+  let skipped = 0;
+  if (spawnSync("git-lfs", ["version"]).status !== 0) {
+    skipped++;
+    console.log("SKIP K16 git-lfs: git-lfs is not installed, clean git-lfs worktrees were NOT checked");
+  } else {
+    await test("K16 git-lfs: clean worktrees are never refused, a touched file is dirty until git status", async () => {
+      const f = fixture();
+      for (const [key, value] of [["clean", "git-lfs clean -- %f"], ["smudge", "git-lfs smudge -- %f"],
+        ["process", "git-lfs filter-process"], ["required", "true"]]) git(f.repo.main, "config", `filter.lfs.${key}`, value);
+      writeIn(f.repo.main, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+      for (let i = 0; i < 20; i++) writeIn(f.repo.main, `docs/f${i}.bin`, `large content ${i}\n`);
+      git(f.repo.main, "add", "-A");
+      git(f.repo.main, "commit", "-q", "-m", "lfs");
+      assert.match(git(f.repo.main, "cat-file", "-p", "HEAD:docs/f0.bin"), /^version https:\/\/git-lfs/);
+      const revision = git(f.repo.main, "rev-parse", "HEAD");
+      let flagged = 0, last;
+      for (let i = 0; i < 20; i++) {
+        last = path.join(f.repo.dir, `lfs-${i}`);
+        git(f.repo.main, "worktree", "add", "-q", "--detach", last);
+        if (git(last, "-c", "filter.lfs.clean=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false",
+          "diff", "--name-only", "HEAD") !== "") flagged++;
+        reApprove(f, { worktreePath: last, revision }, { worktreePath: last });
+        f.request.writerCommit = i % 2 === 0;
+        const result = await run(f);
+        assert.equal(result.status, "SUCCEEDED", `worktree ${i}: ${JSON.stringify(result)}`);
+      }
+      assert.ok(flagged > 0, "the case must include worktrees that look changed with filters off");
+      const file = path.join(last, "docs", "f0.bin");
+      fs.utimesSync(file, new Date(1000), new Date(1000));
+      assert.equal((await run(f)).code, "WRITER_WORKTREE_DIRTY");
+      git(last, "status", "--short");
+      assert.equal((await run(f)).status, "SUCCEEDED");
+      writeIn(last, "docs/f0.bin", "large content X\n");
+      assert.equal((await run(f)).code, "WRITER_WORKTREE_DIRTY");
+    });
+    await test("K16 git-lfs: a clean worktree in which 2500 files look changed still runs", async () => {
+      const f = fixture();
+      git(f.repo.main, "config", "filter.lfs.clean", "git-lfs clean -- %f");
+      git(f.repo.main, "config", "filter.lfs.process", "git-lfs filter-process");
+      writeIn(f.repo.main, ".gitattributes", "*.bin filter=lfs -text\n");
+      for (let i = 0; i < 2500; i++) writeIn(f.repo.main, `docs/${"n".repeat(60)}-${i}.bin`, `content ${i}\n`);
+      git(f.repo.main, "add", "-A");
+      git(f.repo.main, "commit", "-q", "-m", "lfs");
+      const wt = path.join(f.repo.dir, "lfs-many");
+      git(f.repo.main, "worktree", "add", "-q", "--detach", wt);
+      // An index older than every file makes git compare the content of all of them.
+      fs.utimesSync(git(wt, "rev-parse", "--path-format=absolute", "--git-path", "index"), new Date(1000), new Date(1000));
+      reApprove(f, { worktreePath: wt, revision: git(wt, "rev-parse", "HEAD") }, { worktreePath: wt });
+      for (const commit of [true, false]) {
+        f.request.writerCommit = commit;
+        const result = await run(f);
+        assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+      }
+    });
+  }
   // K4-K6: faults injected after the commit. The commit exists, so the outcome must be INDETERMINATE, never SUCCEEDED.
   await test("K4-K6 writerCommit: post-commit verification failures are INDETERMINATE WRITER_COMMIT_FAILED", async () => {
     const faults = {
@@ -1423,7 +1603,7 @@ try {
     assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
     assert.equal(calls, 0);
   });
-  console.log(`cross-runtime writer tests passed: ${count}`);
+  console.log(`cross-runtime writer tests passed: ${count}${skipped ? `, skipped: ${skipped}` : ""}`);
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }
