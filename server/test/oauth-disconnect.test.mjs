@@ -208,7 +208,7 @@ function httpFlow({ handoffResult = null, serviceResult = { status: "completed",
   const start = createDisconnectStart({
     clientId: CLIENT, client, commands: cmds, tableName: TABLE, now: () => NOW, newUid: () => UID, newSecret: () => SECRET, returnUrl,
   });
-  const consume = createDisconnectConsume({ client, commands: cmds, tableName: TABLE, handoff, service: svc, now: () => NOW });
+  const consume = createDisconnectConsume({ client, commands: cmds, tableName: TABLE, handoff, service: svc, accountAllowed: (id) => id === ACCOUNT, now: () => NOW });
   return { client, start, consume, handoffCalls, serviceCalls };
 }
 
@@ -664,7 +664,7 @@ describe("D4 · 해제 시작 303은 한 번이고, 같은 소비를 다시 보�
       },
     };
     const svc = { consume: async (a) => { serviceCalls.push(a); return { status: "completed", disconnectId: "dx-d4" }; } };
-    const consume = createDisconnectConsume({ client: f.client, commands: cmds, tableName: TABLE, handoff, service: svc, now: () => NOW });
+    const consume = createDisconnectConsume({ client: f.client, commands: cmds, tableName: TABLE, handoff, service: svc, accountAllowed: (id) => id === ACCOUNT, now: () => NOW });
     const body = JSON.stringify({ nonce: NONCE, interactionUid: UID });
     const first = await consume({ method: "POST", body, headers: { cookie: cookieHeader() } });
     assert.equal(first.statusCode, 200);
