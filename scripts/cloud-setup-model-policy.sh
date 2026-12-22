@@ -13,8 +13,11 @@
 # Policy file: AI_INSTRUCTIONS_POLICY_FILE, else policy/model-policy.json when the approved commit has it, else the v5.3 file.
 # RPL-502: the install reads a temporary detached worktree of the approved commit, because the user's checkout can be on
 # a branch without the approved file. That checkout, its branch and its index are never touched.
+# Output goes to a log at session start, so the declared approver is masked in everything this script prints.
 set -u
 export GIT_TERMINAL_PROMPT=0
+# A git hook or tool that started the session must not redirect the git calls below to its own repository.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -22,6 +25,10 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 skip() {
   echo "[model-policy] skip: $*"
   exit 0
+}
+
+mask_approver() {
+  sed 's/\("approved_by": "\).*"/\1***"/'
 }
 
 is_repo() {
@@ -76,11 +83,11 @@ git -C "$POLICY_REPO" -c core.hooksPath=/dev/null worktree add --quiet --detach 
 
 OUT="$(node "$ROOT/scripts/model-policy.mjs" install-approved --policy-repo "$WORKTREE" --file "$POLICY_FILE" 2>&1)"
 RC=$?
-echo "$OUT"
+echo "$OUT" | mask_approver
 if [ "$RC" -eq 0 ]; then
   echo "[model-policy] install-approved: ok"
 else
   echo "[model-policy] install-approved: denied (exit $RC); active policy unchanged"
 fi
-node "$ROOT/scripts/model-policy.mjs" status 2>&1 || true
+node "$ROOT/scripts/model-policy.mjs" status 2>&1 | mask_approver
 exit 0

@@ -1847,6 +1847,7 @@ check("FX-MP-081 RPL-502: cloud setup installs the approved file while the check
   const r = runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, TMPDIR: tmp, ...approve(fx) });
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /"INSTALLED"/);
+  assert.ok(!r.stdout.includes(APPROVAL.approved_by), "the approver never reaches the log");
   assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), fx.text);
   assert.deepEqual(checkoutState(fx.repo), before);
   assert.deepEqual(fs.readdirSync(tmp), [], "the temporary worktree is removed");

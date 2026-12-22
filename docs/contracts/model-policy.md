@@ -331,11 +331,11 @@ Developing a policy and putting it into effect are separate steps. A new commit 
 **Limits (not a security boundary):**
 - A local user who can write the policy repo (including its remote-tracking refs and `origin` config), the environment, or `~/.config/oh-my-ai/` can forge the approval, for example by editing the config or moving a remote-tracking ref. The same applies to `apply`. Stopping this needs a control outside this code, such as signed commits, a protected remote read by the trusted checker, or a root-owned config.
 - The check trusts the local clone's view of `refs/remotes/origin/<branch>`. `scripts/cloud-setup-model-policy.sh` fetches that ref first. If the fetch fails, it skips and leaves the active policy unchanged.
-- **Cloud new-container only.** `scripts/cloud-setup-model-policy.sh` is meant for a cloud session that starts in a fresh container. Do not wire it to a local `SessionStart` hook. On a machine that stays up, a rollback can be undone by the next run: the install sees the newest approved file as missing from the active location and installs it again. Rollback on such a machine is only durable when the script is not run afterwards.
+- **Cloud new-container only.** `scripts/cloud-setup-model-policy.sh` is meant for a cloud session that starts in a fresh container. Do not wire it to a local `SessionStart` hook; the hook in this repository starts it only in Cloud sessions. On a machine that stays up, a rollback can be undone by the next run: the install sees the newest approved file as missing from the active location and installs it again. Rollback on such a machine is only durable when the script is not run afterwards.
 - `approved_by` remains a declaration. The code checks presence and format only.
 - `apply` and `rollback` are unchanged and still need a TTY. `install-approved` is the only non-interactive write path. `trust-source` is TTY-gated like `apply`.
 
-**Cloud setup:** `scripts/cloud-setup-model-policy.sh` (called by `make install-shared` in a Cloud session) does this, in order:
+**Cloud setup:** `scripts/cloud-setup-model-policy.sh` (called by `make install-shared` in a Cloud session, and at every Cloud session start) does this, in order:
 
 1. Find the policy repo. With `AI_INSTRUCTIONS_DIR` set, only that path. Otherwise the first git repository among the sibling `../ai-instructions`, `$CLAUDE_PROJECT_DIR/ai-instructions` and `/home/user/ai-instructions`. The found repo must still match the trusted source; a mismatch is refused and no other candidate is tried.
 2. Run `trusted-source --field branch`, then `git fetch origin +refs/heads/<branch>:refs/remotes/origin/<branch>`.
@@ -345,7 +345,16 @@ Developing a policy and putting it into effect are separate steps. A new commit 
 
 The worktree exists because the user's checkout is often on another branch, where the approved file is missing or older; check 4 (`INSTALL_WORKTREE_MISMATCH`) then refused a valid approval. No check is relaxed: all of them run against the worktree. The user's checkout, branch and index are not touched, and local edits there have no effect on the install. Only a forced kill (`SIGKILL`) can leave the temporary worktree behind.
 
-With no trusted source, or if the repo is missing, not a git repo, origin does not match, or the fetch fails, it prints `skip` and exits 0. A denied install also exits 0 with the reason printed, so session start never fails because of the policy. Nothing retries a failed run at session start. Fail-closed still holds: without an installed ACTIVE policy the guard denies execution (`POLICY_MISSING`).
+With no trusted source, or if the repo is missing, not a git repo, origin does not match, or the fetch fails, it prints `skip` and exits 0. A denied install also exits 0 with the reason printed, so session start never fails because of the policy. Fail-closed still holds: without an installed ACTIVE policy the guard denies execution (`POLICY_MISSING`).
+
+**Every Cloud session start (RPL-502).** The container can be built before the private repo is reachable, so one attempt at build time is not enough. The SessionStart hook (Claude and Codex) starts the same script again through `scripts/lib/session-start-model-policy.mjs`.
+
+- It runs only when `CLAUDE_CODE_REMOTE=true` and `OH_MY_AI_POLICY_TRUSTED_SOURCE` is set. It never runs on another machine.
+- It is a detached background process. The hook does not wait for it, and a failure never affects the session. A policy that was not installed yet is therefore available a few seconds after the session starts; until then `default` and the guard deny with `POLICY_MISSING`.
+- It installs only the approved SHA, by the rules above. A refusal keeps the installed policy.
+- The result is appended to `${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/model-policy-install.log` with the code, for example `INSTALL_SHA_MISSING` or `INSTALL_SHA_MISMATCH`. The approver is masked and no secret is written.
+- Concurrent runs are safe: each has its own worktree, every file is replaced atomically, and all of them can install only the one approved commit.
+- A `rollback` in a Cloud container lasts until the next session start while the environment still approves the newer commit. To go back for good, the Owner approves another commit.
 
 Example registration (generic; use your own host, owner, repo and branch):
 

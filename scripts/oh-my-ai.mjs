@@ -39,6 +39,7 @@ import { JIRA_GUARD_FAILURE_ERROR_CODE, jiraPostToolUseFields, jiraPreToolUsePay
 const CONFIG_FALLBACK_MESSAGE = "[oh-my-ai] config.json을 읽지 못해 기본값(context.inject=on, preload 없음)으로 동작합니다. `ohmyai config list`로 확인하세요.";
 import { coreSkillNotice } from "./lib/core-skill-exposure.mjs";
 import { runSessionStartAutoUpdate } from "./lib/session-start-auto-update.mjs";
+import { startSessionModelPolicyInstall } from "./lib/session-start-model-policy.mjs";
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -314,6 +315,7 @@ function runHook(args) {
     if (eventName === "PostToolUse") output = mergePromptPreflightAdvisory(output, input);
     if (eventName === "SessionStart") applySessionStartContext("claude", output);
     if (eventName === "SessionStart") appendAutoUpdateNote(output);
+    if (eventName === "SessionStart") startSessionModelPolicyInstall();
     if (eventName === "SessionStart") appendCoreSkillNotice(output);
     if (eventName === "PostToolUse") {
       // RPL-389: AskUserQuestion 답 기록과 결정 로그 커밋 감지로 대기 큐를 갱신한다. 실패해도 도구 결과를 막지 않는다.
@@ -367,6 +369,7 @@ function runHook(args) {
     // RPL-261: Codex apply_patch 결과의 위임 프롬프트 advisory. 차단하지 않는다.
     if (eventName === "PostToolUse") codexCheckpointOutput = mergePromptPreflightAdvisory(codexCheckpointOutput, input);
     if (eventName === "SessionStart") appendAutoUpdateNote(codexCheckpointOutput);
+    if (eventName === "SessionStart") startSessionModelPolicyInstall();
     if (eventName !== "UserPromptSubmit") {
       if (eventName === "SessionStart") applySessionStartContext("codex", codexCheckpointOutput);
       writeHookOutput(eventName, codexCheckpointOutput);
