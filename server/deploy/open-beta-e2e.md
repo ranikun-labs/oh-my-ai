@@ -141,20 +141,35 @@ S2의 거부 사유는 계정 존재를 드러내지 않으려고 "미인증"이
 2. Claude에서 도구가 되는 것을 확인한다. **마지막 연결·갱신 뒤 30분 안에 한다.** 넘으면 단순 만료와 구분되지 않는다.
 3. 바로 `before`를 실행한다.
 4. `date +%s`로 시작 시각(`startedAt`)을 적고, 웹 `/connect` → "연결 해제 시작" → 로그인 → "완료"를 확인한다. 완료를 본 시각(`completedAt`)도 적는다.
-5. 1분 안에 Claude에서 도구를 다시 쓴다. 실패하고 다시 연결을 요구해야 한다. 결과가 나오면 `status`를 `FAIL`로 적는다.
+5. 1분 안에 Claude에서 도구를 다시 쓴다. 실패하고 다시 연결을 요구해야 한다. 결과가 나오면 `status`를 `FAIL`로, `accessDenied`는 `false`로 적고 6번도 이어서 한다. 해제 증명은 따로 판정돼 `parts`에 남는다.
 6. `after`를 실행한다. **그 전에 다시 연결하지 않는다.** 다시 연결하면 새 연결이 살아 있어 증명이 되지 않는다.
 7. `before`·`after`가 출력한 값과 두 시각을 입력 파일의 `disconnectProof`에 옮긴다.
 
-읽기 명령 (bash, `aws`·`jq` 필요). `get-item`과 `query`만 쓴다. 계정·연결 식별자는 셸 변수에만 두고, 화면에는 개수·참거짓·시각만 나온다. 오류 원문에는 계정 번호가 들어갈 수 있어 출력하지 않는다. 결과 파일·메모·PR에 식별자를 적지 않는다. 끝나면 셸을 닫는다.
+읽기 명령 (bash, `aws`·`jq` 필요). `get-item`과 `query`만 쓴다. 계정·연결 식별자는 셸 변수에만 두고, 화면에는 개수·참거짓·시각만 나온다. 오류 원문에는 계정 번호가 들어갈 수 있어 오류 종류만 보여 준다. 결과 파일·메모·PR에 식별자를 적지 않는다. 끝나면 셸을 닫는다.
+
+- 혼자 쓰는 기기에서 실행한다. 식별자가 `aws` 실행 인자로 넘어가 같은 기기의 다른 사용자에게 보일 수 있다. AWS CLI의 `cli_history`는 꺼 둔다.
+- 새 시험 계정을 쓴다. 이전 연결이나 해제 기록이 섞이지 않는다.
 
 ```bash
 # 값은 화면에 나오지 않게 입력한다. 동의 테이블을 따로 두지 않았으면 두 테이블 이름이 같다.
 read -rsp "accountId: " ACCOUNT_ID; echo; read -rsp "clientId: " CLIENT_ID; echo
 read -rp "토큰 테이블: " TOKEN_TABLE; read -rp "동의 테이블: " CONSENT_TABLE
 
-get() { # 테이블 키 속성목록. 읽기 실패는 "없음"과 구분해 실패로 끝낸다.
-  local out
-  out=$(aws dynamodb get-item --consistent-read --output json --table-name "$1" --key "$(jq -nc --arg p "$2" '{pk:{S:$p}}')" --projection-expression "$3" 2>/dev/null) || return 1
+error_kind() { # 오류 원문 대신 알려진 종류 이름만 낸다
+  local kind
+  kind=$(grep -oE '\((AccessDeniedException|ValidationException|ResourceNotFoundException|ExpiredTokenException|UnrecognizedClientException|ThrottlingException|ProvisionedThroughputExceededException)\)' | head -n 1 | tr -d '()')
+  echo "${kind:-기타}"
+}
+ddb() { # aws dynamodb 읽기. 실패하면 오류 종류만 보여 준다.
+  local kind
+  { kind=$(aws dynamodb "$@" --output json 2>&1 >&3 3>&- | error_kind; exit "${PIPESTATUS[0]}"); } 3>&1 && return 0
+  echo "오류 종류: $kind" >&2
+  return 1
+}
+get() { # 테이블 키 속성목록(쉼표). 속성 이름은 예약어일 수 있어 모두 #이름으로 바꾼다. 읽기 실패는 "없음"과 구분해 실패로 끝낸다.
+  local out names
+  names=$(jq -nc --arg a "$3" '$a | split(",") | map({("#" + .): .}) | add') || return 1
+  out=$(ddb get-item --consistent-read --table-name "$1" --key "$(jq -nc --arg p "$2" '{pk:{S:$p}}')" --projection-expression "#${3//,/,#}" --expression-attribute-names "$names") || return 1
   [ -n "$out" ] && printf '%s' "$out" || printf '{}'
 }
 scan_grants() { # CONSENT, LIVE(살아 있는 연결 수), LIVE_ID를 채운다
@@ -169,7 +184,7 @@ scan_grants() { # CONSENT, LIVE(살아 있는 연결 수), LIVE_ID를 채운다
 }
 unused_tokens() { # 연결 하나의 쓰지 않은 토큰 기록 수. 이미 쓴 refresh 기록은 해제 뒤에도 남는 것이 정상이라 세지 않는다.
   local pks pk row n=0
-  pks=$(aws dynamodb query --output json --table-name "$TOKEN_TABLE" --index-name grantId-index --key-condition-expression "grantId = :g" --expression-attribute-values "$(jq -nc --arg g "$1" '{":g":{S:$g}}')" --projection-expression pk 2>/dev/null) || return 1
+  pks=$(ddb query --table-name "$TOKEN_TABLE" --index-name grantId-index --key-condition-expression "#grantId = :g" --expression-attribute-names '{"#grantId":"grantId","#pk":"pk"}' --expression-attribute-values "$(jq -nc --arg g "$1" '{":g":{S:$g}}')" --projection-expression "#pk") || return 1
   pks=$(jq -r '.Items[]?.pk.S | select(startswith("AccessToken#") or startswith("RefreshToken#"))' <<<"$pks") || return 1
   for pk in $pks; do
     row=$(get "$TOKEN_TABLE" "$pk" "pk,consumed") || return 1
@@ -211,7 +226,7 @@ after() {
 - 저장된 `disconnectedAt`은 해제 처리 시각에 10초를 더한 값이다. 실행기가 10초를 빼고 비교하므로 읽은 값을 그대로 적는다. 연결 기록 자체에는 폐기 시각이 없다.
 - 연결 기록은 발급 뒤 약 90일이 지나면 지워질 수 있고, 다음 해제는 `disconnectId`와 `disconnectedAt`을 덮어쓴다. 그래서 시험 직후에 읽는다.
 - 해제 처리가 `before`와 시작 사이에 다른 이유로 이미 폐기된 연결을 다시 처리한 경우는 이 값으로 구분하지 못한다. 도구 성공 확인, `before`, 시작을 이어서 한다.
-- **읽기 권한은 확인되지 않았다.** 두 테이블의 `GetItem`과 `grantId-index`의 `Query`가 모두 있어야 한다. 이 저장소에는 이 읽기를 허용한 운영자 역할의 근거가 없다. "읽기 실패"가 나오면 해제 증명은 실행 안 함으로 남기고, 권한은 운영 세션에 요청한다. 이 시험을 위해 권한을 직접 바꾸지 않는다.
+- **읽기 권한은 확인되지 않았다.** 두 테이블의 `GetItem`과 `grantId-index`의 `Query`가 모두 있어야 한다. 이 저장소에는 이 읽기를 허용한 운영자 역할의 근거가 없다. "읽기 실패"가 나오면 해제 증명은 실행 안 함으로 남긴다. 오류 종류가 `AccessDeniedException`일 때만 운영 세션에 권한을 요청한다. 그 밖의 종류는 권한 문제가 아니므로 테이블 이름·로그인 만료·명령을 먼저 확인한다. 이 시험을 위해 권한을 직접 바꾸지 않는다.
 
 - 503은 거부로 세지 않는다. 저장소 장애일 수 있다.
 - "미완료"가 뜨면 해제가 확정되지 않은 것이다. 합격이 아니며 "다시 시도"로 끝낸다.
@@ -334,4 +349,5 @@ node server/deploy/scripts/open-beta-e2e.mjs --merge <결과.json> --inputs <입
 - MCP 토큰 원문이 필요한 단계를 실행하지 못하면 결과는 `HOLD`로 남는다. 이 단계를 어떻게 실행할지, 또는 남은 위험으로 받아들일지는 Owner가 정한다.
 - 운영 기록에 시험한 커밋, 실행 시각, `stages` 세 값, 단계별 결과, 실행 안 함의 이유를 적는다.
 - 남은 막힘(현재): S10의 해제 증명은 저장된 기록으로 판정할 수 있지만, 운영자가 두 테이블을 읽을 권한이 있는지는 확인되지 않았다. 읽지 못하면 접근 차단이 합격이어도 S10과 `stages.activated.disconnect`는 `NOT_RUN`이다.
+- S10·S10c는 `/token` 갱신 거부를 직접 확인하지 않는다. 합격이어도 결과의 `notVerified`에 남는다. 간접 근거는 "연결이 폐기되고 쓰지 않은 refresh 기록이 0건이면 갱신은 `invalid_grant`로 거부된다"이며, 이것은 가짜 저장소 시험으로만 확인했다. 실제 DEV에서 확인한 것으로 적지 않는다.
 - 이 시험은 CI가 아니다. PR에는 결과 요약만 남긴다.

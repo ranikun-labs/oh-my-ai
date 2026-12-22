@@ -310,6 +310,8 @@ const validManual = (m) => Boolean(m) && (m.status === "PASS" || m.status === "F
 
 /** 해제 증명이 필요한 단계. */
 const DISCONNECT_STEPS = new Set(["S10", "S10c"]);
+/** 합격이어도 직접 확인하지 않은 것. 결과에 항상 남긴다. */
+const DISCONNECT_NOT_VERIFIED = ["/token 갱신 거부를 직접 확인하지 않음. 연결 폐기와 쓰지 않은 refresh 0건이면 invalid_grant라는 간접 근거는 가짜 저장소로만 확인함"];
 /** 저장된 disconnectedAt은 해제 처리 시각에 이 여유(초)를 더한 값이다(server/oauth/consent-store.mjs CONSENT_DISCONNECT_SKEW_SECONDS). */
 const DISCONNECT_MARKER_OFFSET_SECONDS = 10;
 /** 시험자 기기와 서버의 시계 차이 허용(초). */
@@ -343,17 +345,19 @@ export function judgeDisconnectProof(p) {
   return { status: "PASS", source: "manual" };
 }
 
-/** 두 판정을 합친다. 하나라도 FAIL이면 FAIL, 하나라도 NOT_RUN이면 NOT_RUN이다. 각 판정은 parts에 따로 남긴다. */
+/** 두 판정을 합친다. 사람이 FAIL로 적었거나 하나라도 FAIL이면 FAIL, 하나라도 NOT_RUN이면 NOT_RUN이다. 각 판정은 parts에 따로 남긴다. */
 function judgeDisconnect(m, need, evidence) {
   const unseen = need.filter((k) => m.observed?.[k] !== true);
+  const declaredFail = m.status === "FAIL";
+  const stillWorks = declaredFail && m.observed?.toolWorkedJustBefore === true && m.observed?.completedShown === true && m.observed?.accessDenied === false;
   const parts = {
-    accessBlocked: unseen.length ? notRun(`직접 관찰하지 않은 항목: ${unseen.join(", ")}`) : { status: "PASS", source: "manual" },
+    accessBlocked: stillWorks ? fail("해제 뒤에도 앱에서 거부되지 않음") : unseen.length ? notRun(`직접 관찰하지 않은 항목: ${unseen.join(", ")}`) : { status: "PASS", source: "manual" },
     disconnectProof: judgeDisconnectProof(m.disconnectProof),
   };
   const open = Object.entries(parts).filter(([, r]) => r.status !== "PASS");
-  if (!open.length) return { status: "PASS", source: "manual", evidence: { ...evidence, observed: need }, parts };
-  const status = open.some(([, r]) => r.status === "FAIL") ? "FAIL" : "NOT_RUN";
-  return { status, source: "manual", reason: open.map(([k, r]) => `${k} ${r.status}: ${r.reason}`).join(" / "), evidence, parts };
+  if (!open.length && !declaredFail) return { status: "PASS", source: "manual", evidence: { ...evidence, observed: need }, parts };
+  const status = declaredFail || open.some(([, r]) => r.status === "FAIL") ? "FAIL" : "NOT_RUN";
+  return { status, source: "manual", reason: open.map(([k, r]) => `${k} ${r.status}: ${r.reason}`).join(" / ") || "사람이 불합격으로 적음", evidence, parts };
 }
 
 /**
@@ -364,6 +368,7 @@ function judgeDisconnect(m, need, evidence) {
 export function judgeManual(id, m, prerequisites, phase = "merge") {
   if (!validManual(m)) return notRun(NOT_AUTOMATED_REASON[id] ?? "실행되지 않음");
   const evidence = { note: safeNote(m.note) };
+  if (m.status === "FAIL" && DISCONNECT_STEPS.has(id)) return judgeDisconnect(m, OBSERVATIONS[id], evidence);
   if (m.status === "FAIL") return { status: "FAIL", source: "manual", evidence };
   if (phase === "execute") return notRun(DEFERRED_NOTE);
   const need = OBSERVATIONS[id];
@@ -600,7 +605,7 @@ export function mergeManual(prior, { manual = {}, prerequisites = {} } = {}) {
 }
 
 export function finalize(results, ctx) {
-  const rows = STEPS.map(([id, title]) => ({ id, title, ...results[id] }));
+  const rows = STEPS.map(([id, title]) => ({ id, title, ...results[id], ...(DISCONNECT_STEPS.has(id) ? { notVerified: DISCONNECT_NOT_VERIFIED } : {}) }));
   const optionalNotRun = rows.filter((r) => OPTIONAL_STEPS.has(r.id) && r.status === "NOT_RUN").map((r) => r.id);
   const allPass = rows.every((r) => r.status === "PASS" || optionalNotRun.includes(r.id));
   const loopback = Boolean(ctx.cfg.loopback);

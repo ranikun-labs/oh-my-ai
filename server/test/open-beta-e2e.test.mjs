@@ -796,6 +796,23 @@ describe("S10 해제 증명: 이번 해제로 그 연결이 폐기됐다고 가�
       assert.equal(judgeDisconnectProof({ ...PROOF, ...change }).status, status);
     });
   }
+  test("해제 증명은 PASS인데 도구가 계속 되면 종합은 FAIL이고 두 판정이 따로 남는다", () => {
+    const m = { status: "FAIL", note: "해제 뒤에도 도구가 됨", observed: { ...observed, accessDenied: false }, disconnectProof: PROOF };
+    for (const [id, prereq] of [["S10", PREREQ_ON], ["S10c", { chatgptClientRegistered: true }]]) {
+      const r = judgeManual(id, m, prereq);
+      assert.equal(r.status, "FAIL", id);
+      assert.equal(r.parts.accessBlocked.status, "FAIL", id); assert.equal(r.parts.disconnectProof.status, "PASS", id);
+    }
+    const bare = judgeManual("S10", { status: "FAIL", note: "x" }, PREREQ_ON);
+    assert.equal(bare.status, "FAIL"); assert.deepEqual(Object.values(bare.parts).map((x) => x.status), ["NOT_RUN", "NOT_RUN"]);
+  });
+  test("S10·S10c 결과에는 상태와 상관없이 갱신 거부 미확인이 남는다", () => {
+    for (const status of ["PASS", "FAIL", "NOT_RUN"]) {
+      const rows = byId(finalize(Object.fromEntries(STEPS.map(([id]) => [id, { status }])), { cfg: { loopback: false } }));
+      for (const id of ["S10", "S10c"]) assert.match(rows[id].notVerified.join(), /\/token/);
+      assert.equal(rows.S6.notVerified, undefined);
+    }
+  });
   test("S10c도 같은 증명이 필요하다", () => {
     const m = { status: "PASS", note: "x", observed: { ...observed, otherClientToolResultSeen: true } };
     assert.equal(judgeManual("S10c", m, { chatgptClientRegistered: true }).status, "NOT_RUN");
@@ -825,8 +842,14 @@ describe("S10 절차서의 읽기 명령 (가짜 aws)", { skip: hasTools ? false
 const fs = require("node:fs"); const a = process.argv.slice(2); const v = (k) => a[a.indexOf(k) + 1];
 fs.appendFileSync(${JSON.stringify(path.join(dir, "calls"))}, a[0] + " " + a[1] + "\\n");
 const rows = JSON.parse(fs.readFileSync(process.env.DB, "utf8"));
-if (rows === null) { console.error("AccessDenied arn:aws:iam::000000000000:user/x"); process.exit(254); }
-if (a[1] === "get-item") { const r = rows.find((x) => x.pk.S === JSON.parse(v("--key")).pk.S); if (r) console.log(JSON.stringify({ Item: Object.fromEntries(v("--projection-expression").split(",").filter((k) => r[k]).map((k) => [k, r[k]])) })); }
+const die = (kind) => { console.error("An error occurred (" + kind + ") when calling: arn:aws:iam::000000000000:user/x"); process.exit(254); };
+if (typeof rows === "string") die(rows);
+// 실제 DynamoDB처럼 예약어를 그대로 쓴 식, 정의하지 않은 이름, 쓰지 않은 이름을 거부한다.
+const names = a.includes("--expression-attribute-names") ? JSON.parse(v("--expression-attribute-names")) : {};
+const words = ["--projection-expression", "--key-condition-expression"].filter((k) => a.includes(k)).flatMap((k) => v(k).split(/[^#:\\w]+/)).filter(Boolean);
+const RESERVED = new Set(["CONSUMED", "TTL", "STATUS", "KEY", "KEYS", "NAME", "VALUE", "TOKEN", "COUNT"]);
+if (words.some((w) => RESERVED.has(w.toUpperCase()) || (w[0] === "#" && !names[w])) || Object.keys(names).some((n) => !words.includes(n))) die("ValidationException");
+if (a[1] === "get-item") { const r = rows.find((x) => x.pk.S === JSON.parse(v("--key")).pk.S); if (r) console.log(JSON.stringify({ Item: Object.fromEntries(v("--projection-expression").split(",").map((k) => names[k] ?? k).filter((k) => r[k]).map((k) => [k, r[k]])) })); }
 else { const g = JSON.parse(v("--expression-attribute-values"))[":g"].S; console.log(JSON.stringify({ Items: rows.filter((x) => x.grantId?.S === g).map((x) => ({ pk: x.pk })) })); }
 `, { mode: 0o755 });
       const script = `${snippet}\nexport DB=${dir}/1.json; before; echo ---; export DB=${dir}/2.json; after\n`;
@@ -854,8 +877,11 @@ else { const g = JSON.parse(v("--expression-attribute-values"))[":g"].S; console
     const reuse = JSON.parse(run(base, [...done.slice(0, 3), base.at(-1)]).a);
     assert.equal(reuse.grantRevokedAfter, true); assert.equal(reuse.disconnectIdChanged, false);
   });
-  test("읽기 실패는 값을 내지 않고 오류 원문도 내지 않는다", () => {
-    const { all, a } = run(base, null);
-    assert.equal(a, "읽기 실패"); assert.doesNotMatch(all, /AccessDenied|000000000000/); noIds(all);
+  test("읽기 실패는 값을 내지 않고 오류 종류만 보여 준다(원문 없음)", () => {
+    for (const [kind, shown] of [["AccessDeniedException", "AccessDeniedException"], ["ValidationException", "ValidationException"], ["SomethingElseException", "기타"]]) {
+      const { all, a } = run(base, kind);
+      assert.equal(a, "읽기 실패"); assert.match(all, new RegExp(`오류 종류: ${shown}\\n`));
+      assert.doesNotMatch(all, /SomethingElse|arn:|000000000000|An error/); noIds(all);
+    }
   });
 });
