@@ -327,6 +327,10 @@ function legacyState(target, operation) {
   return { matches, ambiguous };
 }
 
+// RPL-401: 관리 훅은 명령뿐 아니라 제한 시간·실패 시 동작도 원본과 같아야 최신이다. 명령만 비교하면 이 값의 변경이 배포되지 않는다.
+const MANAGED_HOOK_FIELDS = ["command", "timeout", "onFailure"];
+const sameManagedFields = (hook, sourceHook) => MANAGED_HOOK_FIELDS.every((field) => hook[field] === sourceHook[field]);
+
 function statusFor(target, operations) {
   if (!isObject(target)) return "conflict";
   if (!Object.hasOwn(target, "hooks")) return "incomplete";
@@ -339,7 +343,7 @@ function statusFor(target, operations) {
       const state = operationState(target, operation);
       if (state.ambiguous) return "conflict";
       if (state.matches.length !== 1) return "incomplete";
-      if (state.matches[0].hook.command !== operation.sourceHook.command) return "incomplete";
+      if (!sameManagedFields(state.matches[0].hook, operation.sourceHook)) return "incomplete";
     }
   } catch {
     return "conflict";
@@ -396,9 +400,9 @@ function mergeManagedHooks(target, operations) {
         return duplicates.has(hook) ? [] : [hook];
       });
     }
-    // A legacy command or duplicate was normalised to the one canonical
-    // source hook. Exact canonical reinstallation remains a byte-stable no-op.
-    if (state.matches.length !== 1 || retained.command !== operation.sourceHook.command) changed = true;
+    // A legacy command, duplicate, or outdated timeout/onFailure was normalised
+    // to the one canonical source hook. Exact canonical reinstallation remains a byte-stable no-op.
+    if (state.matches.length !== 1 || !sameManagedFields(retained, operation.sourceHook)) changed = true;
   }
   return { merged, changed };
 }
