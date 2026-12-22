@@ -10,6 +10,7 @@
  * checked after policy permission. Both must pass.
  */
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -25,6 +26,7 @@ export const DECISION_CODES = Object.freeze([
   "SUBSTITUTION_NOT_APPROVED", "NO_DEFAULT", "DEFAULT_SELECTED", "APPLIED", "ROLLED_BACK",
   "APPLY_REQUIRES_TTY", "APPLY_NOT_CONFIRMED", "ROLLBACK_REQUIRES_TTY", "ROLLBACK_NOT_CONFIRMED",
   "INSTALLED", "ALREADY_INSTALLED", "INSTALL_SOURCE_INVALID", "INSTALL_NOT_COMMITTED", "INSTALL_WORKTREE_MISMATCH",
+  "INSTALL_SHA_MISSING", "INSTALL_SHA_MISMATCH", "SHA_APPROVED",
   "SOURCE_NOT_REGISTERED", "SOURCE_CONFLICT", "SOURCE_INVALID", "SOURCE_OK", "TRUSTED", "TRUST_REQUIRES_TTY", "TRUST_NOT_CONFIRMED",
   "RUNTIME_CAPABILITIES_INVALID",
 ]);
@@ -685,6 +687,7 @@ export function describeActivePolicy(env = process.env, { showApprover = false, 
     policy_version: policy.policy_version,
     previous_version: policy.previous_version,
     previous_copy_available: archive !== null && fs.existsSync(archive),
+    installed_commit: readInstalledCommit(loaded.path),
     evaluation_ref: policy.evaluation_ref ?? null,
     enabled_models: policy.models.filter(m => m.enabled === true).map(m => ({
       provider: m.provider,
@@ -978,7 +981,7 @@ function readTrustedSourceFile(file) {
     || !SLUG_RE.test(obj.remote_url) || !validBranch(obj.branch)) {
     return { state: "invalid" };
   }
-  return { state: "ok", source: { remote_url: obj.remote_url, branch: obj.branch } };
+  return { state: "ok", source: { remote_url: obj.remote_url, branch: obj.branch }, approved_sha: obj.approved_sha };
 }
 
 /**
@@ -1032,6 +1035,79 @@ export function checkTrustedSource(env = process.env, { policyRepo } = {}) {
   return decision("ALLOW", "SOURCE_OK", [], {
     remote_url: resolved.source.remote_url, branch: resolved.source.branch, kind: resolved.kind,
   });
+}
+
+// ---------- approved commit SHA (RPL-475) ----------
+// Only the exact commit the Owner approved is installed. The SHA comes from Owner configuration: the environment, or
+// approved_sha in policy-source.json. It is never derived from the repo, a branch, a tag or the policy file, and nothing
+// in this repository writes it. Limit: whoever controls the environment or the config directory controls the value.
+export const APPROVED_SHA_ENV = "OH_MY_AI_POLICY_APPROVED_SHA";
+const FULL_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/** { sha, via: "env" | "file" | "both" } or { error: DENY decision }. Never throws. */
+export function resolveApprovedSha(env = process.env) {
+  const deny = (code, reason) => ({ error: decision("DENY", code, [reason]) });
+  const file = readTrustedSourceFile(trustedSourceFilePath(env));
+  if (file.state === "invalid") return deny("SOURCE_INVALID", `${TRUSTED_SOURCE_FILE} is unreadable or invalid`);
+  const found = [];
+  if (present(env[APPROVED_SHA_ENV])) found.push({ via: "env", name: APPROVED_SHA_ENV, value: env[APPROVED_SHA_ENV] });
+  if (file.approved_sha !== undefined) found.push({ via: "file", name: `${TRUSTED_SOURCE_FILE} approved_sha`, value: file.approved_sha });
+  if (found.length === 0) {
+    return deny("INSTALL_SHA_MISSING", `no approved commit SHA: the Owner sets ${APPROVED_SHA_ENV} or approved_sha in ${TRUSTED_SOURCE_FILE}`);
+  }
+  for (const entry of found) {
+    entry.sha = typeof entry.value === "string" ? entry.value.trim().toLowerCase() : "";
+    if (!FULL_SHA_RE.test(entry.sha)) return deny("INSTALL_SHA_MISSING", `${entry.name} must be a full 40- or 64-character hex commit SHA`);
+  }
+  if (found.length === 2 && found[0].sha !== found[1].sha) {
+    return deny("INSTALL_SHA_MISMATCH", `${found[0].name} and ${found[1].name} name different commits`);
+  }
+  return { sha: found[0].sha, via: found.length === 2 ? "both" : found[0].via };
+}
+
+/**
+ * The fetched trusted tip must be exactly the approved commit (no ancestor allowance). ALLOW SHA_APPROVED carries
+ * {approved_sha, approved_sha_via, ref} plus the trusted source fields; anything else is a DENY decision. Read-only.
+ */
+export function checkApprovedCommit(env = process.env, { policyRepo } = {}) {
+  const trusted = checkTrustedSource(env, { policyRepo });
+  if (trusted.status !== "ALLOW") return trusted;
+  const approved = resolveApprovedSha(env);
+  if (approved.error) return approved.error;
+  // The full ref name avoids any ambiguity with a local branch called origin/<branch>.
+  const ref = `refs/remotes/origin/${trusted.branch}`;
+  const tip = gitText(path.resolve(policyRepo), ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+  if (!tip.ok || !FULL_SHA_RE.test(tip.text)) {
+    return decision("DENY", "INSTALL_SOURCE_INVALID", [`trusted branch ${trusted.branch} is not fetched as ${ref}`]);
+  }
+  if (tip.text !== approved.sha) {
+    return decision("DENY", "INSTALL_SHA_MISMATCH", [`trusted branch ${trusted.branch} is at ${tip.text}, not at the approved commit ${approved.sha}; nothing written`]);
+  }
+  return decision("ALLOW", "SHA_APPROVED", [], {
+    remote_url: trusted.remote_url, branch: trusted.branch, kind: trusted.kind, ref, approved_sha: approved.sha, approved_sha_via: approved.via,
+  });
+}
+
+// Which approved commit the installed policy came from, for status only (never read by a decision). The hash ties the
+// record to the policy bytes, so a later apply, rollback or manual edit makes it UNKNOWN instead of wrong.
+export const INSTALL_RECORD_FILE = "policy-install.json";
+const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
+
+function recordInstalledCommit(activePath, bytes, commit) {
+  const file = path.join(path.dirname(activePath), INSTALL_RECORD_FILE);
+  const text = jsonText({ schema_version: 1, commit, policy_sha256: sha256(bytes) });
+  try {
+    if (!fs.existsSync(file) || fs.readFileSync(file, "utf8") !== text) writeFileAtomic(file, text);
+  } catch { /* the install itself succeeded; status then shows UNKNOWN or the earlier commit of the same bytes */ }
+}
+
+function readInstalledCommit(policyPath) {
+  try {
+    const activePath = fs.realpathSync(policyPath);
+    const record = JSON.parse(fs.readFileSync(path.join(path.dirname(activePath), INSTALL_RECORD_FILE), "utf8"));
+    if (FULL_SHA_RE.test(record.commit) && record.policy_sha256 === sha256(fs.readFileSync(activePath))) return record.commit;
+  } catch { /* absent or unreadable record */ }
+  return "UNKNOWN";
 }
 
 // ---------- runtime capabilities source (RPL-395) ----------
@@ -1175,6 +1251,7 @@ function readApprovedFile(repoDir, commit, refName, file, { allowAbsent = false 
  * Install the approved policy file (and the runtime capabilities file, RPL-395) from the trusted branch, without a TTY.
  * The ref is fixed to refs/remotes/origin/<trusted branch>: no caller can choose another ref or remote. Both files are
  * read from the same resolved commit and validated before anything is written; any refusal writes nothing.
+ * RPL-475: that commit must be exactly the SHA the Owner approved (checkApprovedCommit).
  *
  * Approval means: the file is committed on that remote-tracking ref, which the Owner-approved merge reached. Local
  * branches, uncommitted files, local edits, and untracked or ignored copies are refused. The installed bytes are the
@@ -1199,16 +1276,12 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file, cap
   if (!cleanRelativePath(file) || !cleanRelativePath(capsRel) || file === capsRel) {
     return deny("INSTALL_SOURCE_INVALID", "file and capabilities-file must be different clean relative paths inside the policy repo");
   }
+  const approved = checkApprovedCommit(env, { policyRepo });
+  if (approved.status !== "ALLOW") return approved;
+  const refName = approved.ref;
+  const commit = approved.approved_sha;
 
-  // The trusted branch must have been fetched as its remote-tracking ref. The full ref name avoids any
-  // ambiguity with a local branch called origin/<branch>.
-  const refName = `refs/remotes/origin/${trusted.branch}`;
-  const commit = gitText(repoDir, ["rev-parse", "--verify", "--quiet", `${refName}^{commit}`]);
-  if (!commit.ok || !/^[0-9a-f]{40,64}$/.test(commit.text)) {
-    return deny("INSTALL_SOURCE_INVALID", `trusted branch ${trusted.branch} is not fetched as ${refName}`);
-  }
-
-  const policyRead = readApprovedFile(repoDir, commit.text, refName, file);
+  const policyRead = readApprovedFile(repoDir, commit, refName, file);
   if (policyRead.deny) return policyRead.deny;
   const approvedBytes = policyRead.bytes;
 
@@ -1225,7 +1298,7 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file, cap
 
   // RPL-395: the capabilities file, same commit, same rules. Default path absent everywhere is a valid outcome
   // (policy alone). An explicit path is never absent: readApprovedFile denies it with INSTALL_NOT_COMMITTED (RPL-436).
-  const capsRead = readApprovedFile(repoDir, commit.text, refName, capsRel, { allowAbsent: !capsExplicit });
+  const capsRead = readApprovedFile(repoDir, commit, refName, capsRel, { allowAbsent: !capsExplicit });
   if (capsRead.deny) return capsRead.deny;
   const capsBytes = capsRead.absent ? null : capsRead.bytes;
   if (capsBytes !== null) {
@@ -1240,7 +1313,7 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file, cap
     remote: "origin",
     remote_url: trusted.remote_url,
     ref: refName,
-    commit: commit.text,
+    commit,
     file,
     kind: trusted.kind,
   };
@@ -1256,10 +1329,14 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file, cap
   }
   const capsSame = capsBytes === null ? capsCurrent === null : (capsCurrent !== null && capsCurrent.equals(capsBytes));
   const capsState = capsBytes === null ? "absent" : (capsSame ? "already_installed" : "installed");
-  const withCaps = fields => decision("ALLOW", fields.code, [], {
-    ...fields.body, source, approved_by: policy.approved_by, capabilities: capsState,
-    ...(capsBytes === null && capsCurrent !== null ? { capabilities_removed: true } : {}),
-  });
+  const withCaps = fields => {
+    recordInstalledCommit(activePath, approvedBytes, commit);
+    return decision("ALLOW", fields.code, [], {
+      ...fields.body, source, approved_by: policy.approved_by, capabilities: capsState,
+      approved_sha: commit, approved_sha_via: approved.approved_sha_via,
+      ...(capsBytes === null && capsCurrent !== null ? { capabilities_removed: true } : {}),
+    });
+  };
 
   // Idempotent no-op: the identical policy and capabilities are already installed (every cloud session start).
   const policyInstalled = fs.existsSync(activePath) && fs.readFileSync(activePath).equals(approvedBytes);
