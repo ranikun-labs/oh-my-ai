@@ -254,8 +254,9 @@ Preview Snapshot; do not reread mutable Contract or Metadata. Technical Labels
 are canonicalized as a trimmed, deduplicated, lexically sorted set, so their
 order is not meaningful but an addition, removal, or value change is stale.
 Call `jira.create` exactly once with Project `RPL`, Issue Type,
-Summary, Description, Assignee, Priority, and needed technical Labels. No
-custom field is created. Description order (human-readable first, machine
+Summary, Description, Assignee, Priority, and needed technical Labels, minus
+those not on the live Create screen. The only custom fields sent are the explicit
+`create_fields` below; no field definition is created. Description order (human-readable first, machine
 contract last; card format source is `docs/harness/communication-spec.md` §4,
 not copied here):
 
@@ -282,7 +283,13 @@ Product and Repository remain required Description facts; Area is an optional
 Description fact. Generic Labels do not replace them. Append all 14 Contract fields to the Description. Record the
 actual invocation only in Write Evidence.
 
-**Legacy Create evidence (RPL-569).** The default Legacy path also needs live Create Metadata before Search. The runtime adapter must fill `metadata.create_metadata` from the actual Jira Create Metadata: `source=live_jira_create_metadata`, `project`, `issue_type` and `issue_type_id` (known Type ID only), `observed_at` (60-minute max age), `can_create=true`, and `fields` that include `summary`, `project`, and `issuetype` as required, plus, only when `priority` is on the Create screen, `priority.allowedValues` containing the sent Priority. A required field that this path does not fill passes only when `hasDefaultValue` is `true`: Jira fills it, and the Preview lists it in `jira_filled_fields`. It blocks when `hasDefaultValue` is `false`, missing, or not a boolean, or when `defaultValue` is present but empty (`null`, `""`, `[]`); an absent `defaultValue` key does not block. Missing or empty evidence (`fields: {}`) is BLOCKED before Search, and the evidence is checked again at approval. Bundle children follow the same rule.
+**Legacy Create evidence (RPL-569).** The default Legacy path also needs live Create Metadata before Search. The runtime adapter must fill `metadata.create_metadata` from the actual Jira Create Metadata: `source=live_jira_create_metadata`, `project`, `issue_type` and `issue_type_id` (known Type ID only), `observed_at` (60-minute max age), `can_create=true`, and `fields` that include `summary`, `project`, and `issuetype` as required, plus, only when `priority` is on the Create screen, `priority.allowedValues` containing the sent Priority. A required field that this path does not fill passes only when `hasDefaultValue` is `true`: Jira fills it, and the Preview lists it in `jira_filled_fields`. It blocks when `hasDefaultValue` is `false`, missing, or not a boolean, or when `defaultValue` is present but empty (`null`, `""`, `[]`); an absent `defaultValue` key does not block. A required field without a default passes only with an explicit value (next paragraph). Missing or empty evidence (`fields: {}`) is BLOCKED before Search, and the evidence is checked again at approval. Bundle children follow the same rule.
+
+**Explicit required fields on Legacy (RPL-569).** Supply `metadata.create_fields`, keyed by field ID: Product `customfield_10108` and Component `customfield_10109` as `{id, value}`, and start date `customfield_10015` as `YYYY-MM-DD`. Each is accepted only when the live screen marks it required without a default, the schema type matches, and the option `id`/`value` is in `allowedValues`. Any other field, a wrong value, or a missing value blocks before Search with the field ID; ask the user, never guess. The values and the Issue Type ID are in the Preview and its hash, and the Create request is derived from that approved Snapshot (`fields` and `issue_type_id`). Epic stays Target-only, bundles included. This input is not for §8.3 or G3 Target.
+
+**Not on the Create screen.** On Legacy, bundle, and §8.3, Assignee, Labels, and Priority missing from the live screen are listed in `fields_not_on_create_screen` and omitted from the request. The final report lists the supplied ones in `fields_not_sent`; tell the user they were not set on the Issue.
+
+**Create 400.** The adapter passes `http_status: 400` and Jira's `field_errors` (`{fieldId: message}`). The report's `create_failure` classifies each field (`required_field_missing`, `field_not_on_screen`, `invalid_field_value`, or `unclassified`). Stop after that one call: no automatic retry, and the result stays `possibly_applied` until a new duplicate Search.
 
 ## E.0 Ticket writing rules (RPL-198)
 
@@ -309,7 +316,7 @@ This section holds only Jira-specific rules. Before/After examples:
 
 ## E.1 G3 Target Create — optional, activation-gated
 
-**Legacy Create remains the default until §8.3 is effective.** After §8.3 is effective, the default for RPL Task is the **§8.3 발효 후 Task 한정 Target** path (section E.2 below); other Issue Types stay Legacy, except Epic, which is created only through the Target path (see the Epic subsection below). The runtime selects §8.3 by supplying `metadata.task_83`. A request without `metadata.target_create` or `metadata.task_83` MUST produce the existing `jira.create_required` payload unchanged. Target mode is **preparation only** until Jira Admin/Owner separately approves G3 activation. This Skill/PR does not authorize a test Issue, Admin change, or Cutover.
+**Legacy Create remains the default until §8.3 is effective.** After §8.3 is effective, the default for RPL Task is the **§8.3 발효 후 Task 한정 Target** path (section E.2 below); other Issue Types stay Legacy, except Epic, which is created only through the Target path (see the Epic subsection below). The runtime selects §8.3 by supplying `metadata.task_83`. A request without `metadata.target_create` or `metadata.task_83` MUST produce the existing Legacy `jira.create_required` payload, plus `fields` and `issue_type_id` only when `metadata.create_fields` is supplied, minus fields not on the live screen (section E). Target mode is **preparation only** until Jira Admin/Owner separately approves G3 activation. This Skill/PR does not authorize a test Issue, Admin change, or Cutover.
 
 **Epic (RPL-532).** An Epic is created only through this Target path. Legacy Create never substitutes for it.
 - Target fields: Product `customfield_10108` and Component `customfield_10109` (required options), Concern `customfield_10110` (optional, 0–3).
