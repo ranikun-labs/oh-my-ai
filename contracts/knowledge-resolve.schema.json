@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://oh-my-ai.local/contracts/knowledge-resolve.schema.json",
-  "title": "knowledge_resolve 도구 계약 (tool_schema_version 1, 읽기 전용)",
-  "description": "설계 docs/architecture/knowledge-mcp-tools.md §5.1의 기계 판독 사본. 설계 문서가 정본이다. 배열의 중복·최소 개수·허용 repo id 목록은 서버 코드(server/src/tools/knowledge-resolve.mjs validateToolInput)가 따로 검사한다.",
+  "title": "knowledge_resolve 도구 계약 (tool_schema_version 2, 읽기 전용)",
+  "description": "설계 docs/architecture/knowledge-mcp-tools.md §5.1·§12의 기계 판독 사본. 설계 문서가 정본이다. 배열의 중복·최소 개수·허용 repo id 목록은 서버 코드(server/src/tools/knowledge-resolve.mjs validateToolInput)가 따로 검사하고, 달력 날짜 실재 여부(예: 2026-02-30)도 서버 코드가 검사한다. 이 파일은 형식만 본다.",
   "tool_name": "knowledge_resolve",
-  "tool_schema_version": 1,
+  "tool_schema_version": 2,
   "input": {
     "type": "object",
     "additionalProperties": false,
@@ -22,7 +22,7 @@
     "required": ["schema_version", "tool_schema_version", "source", "query", "coverage", "results", "excluded", "warnings", "truncated_results", "counts", "note"],
     "properties": {
       "schema_version": { "type": "number", "const": 1 },
-      "tool_schema_version": { "type": "number", "const": 1 },
+      "tool_schema_version": { "type": "number", "const": 2 },
       "source": { "type": "string", "const": "github" },
       "query": {
         "type": "object",
@@ -36,7 +36,22 @@
           "include_partial": { "type": "boolean" }
         }
       },
-      "coverage": { "type": "object" },
+      "coverage": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "reason", "manifest_sha", "verified", "source_kind", "source_revision"],
+          "properties": {
+            "state": { "type": "string", "enum": ["ok", "manifest_missing", "drift", "structure_error", "unreachable"] },
+            "reason": { "type": ["string", "null"] },
+            "manifest_sha": { "type": ["string", "null"], "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+            "verified": { "type": "boolean" },
+            "source_kind": { "type": "string", "const": "git" },
+            "source_revision": { "type": ["string", "null"], "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" }
+          }
+        }
+      },
       "results": { "type": "array", "items": { "$ref": "#/$defs/item" } },
       "excluded": { "type": "array", "items": { "$ref": "#/$defs/item" } },
       "warnings": { "type": "array", "items": { "$ref": "#/$defs/warning" } },
@@ -66,7 +81,7 @@
       "item": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["repo", "id", "path", "type", "title", "status", "verified"],
+        "required": ["repo", "id", "path", "type", "title", "status", "effective_from", "verified"],
         "properties": {
           "repo": { "type": "string" },
           "id": { "type": "string" },
@@ -75,6 +90,7 @@
           "title": { "type": ["string", "null"] },
           "status": { "type": ["string", "null"] },
           "status_raw": { "type": "string" },
+          "effective_from": { "type": ["string", "null"], "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
           "eligibility": { "type": "string", "enum": ["effective", "partial", "uncertain", "draft"] },
           "reason": { "type": ["string", "null"] },
           "effective_scope": { "type": ["array", "null"], "items": { "type": "string" } },
