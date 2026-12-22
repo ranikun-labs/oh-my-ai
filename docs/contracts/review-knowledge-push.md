@@ -1,7 +1,7 @@
 # 검수 교훈 Knowledge Push 계약 (RPL-294)
 
-> 상태: **설계 확정(Owner 결정 D6, RPL-294 코멘트 12029, 2026-12-21), 구현 범위는 검수 프롬프트 후보 절과 이 계약 문서까지.**
-> 이 문서는 자동 기록 스크립트·훅·DB를 만들지 않는다. 기록은 Main이 기존 문서 흐름으로 수행한다.
+> 상태: **설계 확정(Owner 결정 D6, RPL-294 코멘트 12029, 2026-12-21), 구현 범위는 검수 프롬프트 후보 절과 이 계약 문서까지. RPL-355에서 로컬 후보 추출 명령(§12)을 추가했다.**
+> 이 문서는 정본 문서에 자동으로 기록하는 스크립트·훅·DB를 만들지 않는다. 정본 기록은 Main이 기존 문서 흐름으로 수행한다. 로컬 후보를 모으는 `ohmyai lessons` 명령(§12)은 있으며, 정본 문서에는 쓰지 않는다.
 > 관련: [검수·병합 책임 계약](review-merge-responsibility.md) · [Agent Review 스킬](../../skills/agent-review/SKILL.md) · [검수 프롬프트 템플릿](../../skills/agent-review/references/review-prompt-template.md)
 >
 > 범위: 이 문서는 검수 교훈(후보) 기록 계약이다. 같은 기록 흐름을 쓰는 "반복 실패 경험"(§10)과 "Research 결론"(§11)의 기록 규칙도 함께 정한다. 파일 이름은 바꾸지 않는다.
@@ -97,7 +97,7 @@
 
 ## 8. 숨은 비용
 
-- 사람이 기록을 빠뜨리면 축적이 끊긴다. 자동 기록이 없으므로 Main의 수행 규칙에 의존한다.
+- 사람이 기록을 빠뜨리면 축적이 끊긴다. 정본 기록은 자동이 아니므로 Main의 수행 규칙에 의존한다. 로컬 후보 추출(§12)은 후보만 모을 뿐 정본을 채우지 않는다.
 - 후보 절이 검수 출력을 길게 만든다. 해당 없으면 `없음` 한 줄로 끝내 비용을 막는다.
 - docs 레포와 이 레포가 나뉘어 있어, 교훈의 출처 링크가 깨질 수 있다. 출처에는 PR 번호와 커밋 SHA를 같이 적는다.
 
@@ -105,7 +105,7 @@
 
 - `docs/history/review-lessons.md` 실제 파일 생성: harness-foundation-docs PR로 진행 중이다(생성 PR 진행 중, 이 저장소 범위 밖).
 - `docs/history/failure-lessons.md` 실제 파일 생성: 기록할 실제 사례가 생길 때 Main이 만든다. 사례 없이 미리 만들지 않는다.
-- 자동 기록 스크립트, 훅, config 변경 (이 구현에서 하지 않는다)
+- 정본 문서에 자동으로 쓰는 스크립트, 훅, config 변경 (이 구현에서 하지 않는다. 로컬 후보 추출 명령은 §12에 있다)
 - 후보의 검색 인덱스, 벡터 저장소, 감시 Agent
 
 ## 10. 반복 실패 경험
@@ -129,3 +129,17 @@ Research 결과를 다음 작업에서 다시 쓰기 위해 Owner가 확정한 �
 - 위치와 형식: `instructions/harness.md`의 "spec·결정·세션 — 원칙" 절에 있는 결정 한 줄 규칙을 따른다(여기서 복사하지 않는다). 그 줄에 결정, 근거 링크, 출처, 재검토 조건을 함께 둔다.
 - 비공개 경계: 비공개 연구 본문, 사업 판단, 가격, 내부 정책은 공개 저장소에 적지 않는다. 승인된 비공개 위치에만 남긴다.
 - Tech Hive 게시 절차와 승인 경계는 그대로다. 이 절은 게시 승인을 대신하지 않는다.
+
+## 12. 로컬 후보 추출 명령 (RPL-355)
+
+- 명령: `ohmyai lessons extract|list|clear`. 검수 기록(PR 코멘트의 `Review:`·`Knowledge:` 줄)에서 후보를 뽑아 이 PC의 상태 폴더에 모은다. 모델을 부르지 않는다.
+- 후보 생성과 정본 기록은 나뉜다. 이 명령은 정본 문서(`docs/history/review-lessons.md`)를 쓰지 않고, 승격(candidate → verified)도 하지 않는다. 정본에 옮기는 것은 사람(Main)이 §4 절차로 한다.
+- 입력: `--input <JSON 배열 파일|->`(GitHub 코멘트 형식) 또는 `--repo <owner/name> --pr <번호>`(gh api 읽기 전용, 100개씩 끝까지). 기본은 미리보기이고 `--save`일 때만 저장한다.
+- 저장 위치: `${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/lesson-candidates/<owner>__<name>.json`. 폴더 0700, 파일 0600. 임시 파일을 쓴 뒤 rename하고, 저장 파일 단위 잠금으로 동시 저장이 서로 덮어쓰지 않게 한다. 깨진 파일은 덮어쓰지 않고 멈춘다.
+- 분류: `candidate` · `hold`(기록이 추정·미재현이라고 밝힘) · `none` · `excluded`(environment·one_off·status_note·secret·injection·malformed·untrusted_author) · `duplicate`(기존 후보에 출처 추가, 또는 `--known` 문서와 중복).
+- 저장되는 것은 `candidate`와 `hold`뿐이다. `verified`는 어디서도 만들지 않으며, 입력의 `verified`는 거부한다(malformed).
+- 신뢰: `author_association`이 OWNER·MEMBER·COLLABORATOR가 아니면 제외한다. 필드가 없으면 `author_unverified: true`로 표시하고 제외한다.
+- 비밀·주입: 원문을 출력하거나 저장하지 않고 종류와 코멘트 id만 남긴다. 검사 중 예외가 나면 거부한다(fail-closed).
+- 저장 금지 규칙은 Hermes Agent(NousResearch, MIT, a6a705983d77be85fa50121eb5f7768f4f6c321d, agent/background_review.py)의 "저장하지 말 것" 목록 취지를 참고해 새로 썼다. 문구와 코드는 복사하지 않았다.
+- 정본 옮기기: `ohmyai lessons list`로 후보를 보고, §4 절차(중복 검색, 출처 PR·커밋 기록)로 `review-lessons.md`에 옮긴다. 옮긴 뒤 `ohmyai lessons clear --id <id>`로 로컬 후보를 지울 수 있다.
+- 숨은 비용: 후보는 이 PC에만 있어 다른 PC와 공유되지 않는다. 사람이 옮기지 않으면 축적되지 않는다. 임계값(글자쌍 Jaccard 0.8)은 표현만 다른 같은 교훈을 일부 따로 남길 수 있다. 다른 교훈을 합치지 않는 쪽을 택했기 때문이다.

@@ -36,6 +36,7 @@ Findings: BLOCKER n / MAJOR n / MINOR n — 핵심 1~3줄
 CI: <run 링크> <결과>
 Knowledge: <후보 n건 | 없음>
 ```
+- Knowledge 줄 권장 형식(한 줄): `Knowledge: 후보 1건 — <요지> (적용 범위: …, 상태: candidate, 재확인 조건: …)`, 없으면 `Knowledge: 없음`. 5줄 블록도 읽을 수 있다. 로컬 추출은 `ohmyai lessons` (계약 §12).
 - 이 코멘트가 병합 가드가 읽는 검수 기록이다(required 저장소). 같은 HEAD의 최신 기록이 Review: MERGE_READY이고 Writer·Reviewer가 서로 달라야 한다. 위조 방지나 서버 강제가 아니다.
 
 ## 한계

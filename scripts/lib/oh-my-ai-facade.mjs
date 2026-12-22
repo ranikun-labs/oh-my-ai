@@ -19,10 +19,11 @@ import {
   writeConfigFile,
 } from "./oh-my-ai-config.mjs";
 import { runKnowledge } from "./knowledge.mjs";
+import { runLessons } from "./lesson-candidates-cli.mjs";
 import { DEFAULT_POLICY_PATH, loadActiveBranchPolicy } from "./merge-boundary.mjs";
 
 export const FACADE_COMMANDS = Object.freeze([
-  "version", "--version", "status", "doctor", "install", "update", "config", "skills", "models", "knowledge", "help", "--help", "-h",
+  "version", "--version", "status", "doctor", "install", "update", "config", "skills", "models", "knowledge", "lessons", "help", "--help", "-h",
 ]);
 
 // model policy 는 scripts/model-policy.mjs (PR #227) 에 있다. 이 파사드는 정책 로직을 갖지 않고 그대로 넘긴다.
@@ -86,6 +87,9 @@ export function runFacade(command, args, ctx) {
     case "knowledge":
       // RPL-295: 대상은 oh-my-ai 가 아니라 인자로 받은 docs 레포다. 로직은 knowledge.mjs 에 있다.
       return runKnowledge(args, io);
+    case "lessons":
+      // RPL-355: 검수 Knowledge 교훈 후보를 로컬에만 모은다(모델 호출 없음, 정본 문서 미변경). 로직은 lesson-candidates-cli.mjs.
+      return runLessons(args, io);
     case "help":
     case "--help":
     case "-h":
@@ -1487,6 +1491,7 @@ function cmdHelp({ out }) {
   out("  knowledge init|manifest|check <docs-repo> [--apply]   docs 레포 지식 구조(4칸·머리말·knowledge-manifest.json). init/manifest 기본 dry-run");
   out("  pr-finish --repo <o/r> --pr <n> --sha <40-hex> [--dry-run] [--json]   CI 완료를 기다린 뒤 검수 SHA에 고정해 rebase merge (--dry-run은 대기만)");
   out("  knowledge resolve [--topic \"text\"] [--repos a,b] [--sort relevance] [--include-draft] [--no-partial] [--types ...] [--offline] [--root <dir>] [--format json|text]   작업 주제의 현재 유효 docs 문서 선택 (ADR-0009)");
+  out("  lessons extract|list|clear   검수 기록(Knowledge)의 교훈 후보를 로컬에 모은다. extract 기본은 미리보기, --save 일 때만 저장. 정본 문서는 쓰지 않음");
   out("  help                         이 도움말 (--help, -h 동일)");
   out("");
   out("내부 명령 (hook, context-checkpoint, work-start, jira-ticket, work-view)은 기존과 동일하게 동작합니다.");
