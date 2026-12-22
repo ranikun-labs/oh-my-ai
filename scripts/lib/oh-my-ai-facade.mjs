@@ -19,6 +19,7 @@ import {
   writeConfigFile,
 } from "./oh-my-ai-config.mjs";
 import { runKnowledge } from "./knowledge.mjs";
+import { redactGitError } from "./remote-redaction.mjs";
 import { docsRootReport, git as docsGit, loadRepoConfig, normalizeRemote, redactText, sanitizeUrl } from "./knowledge-resolve.mjs";
 import { DEFAULT_POLICY_PATH, loadActiveBranchPolicy } from "./merge-boundary.mjs";
 
@@ -101,7 +102,7 @@ export function runFacade(command, args, ctx) {
 
 function git(repoRoot, args) {
   const r = spawnSync("git", ["-C", repoRoot, ...args], { encoding: "utf8" });
-  return { ok: r.status === 0, out: (r.stdout || "").trim(), err: (r.stderr || r.error?.message || "").trim() };
+  return { ok: r.status === 0, status: r.status, out: (r.stdout || "").trim(), err: (r.stderr || r.error?.message || "").trim() };
 }
 
 function readVersion(repoRoot) {
@@ -923,14 +924,6 @@ function safeHookLines(g) {
   return lines;
 }
 
-// 화면에 낼 주소. 정리 함수는 쿼리를 자르며 '@' 까지 지울 수 있으므로 자르기 전 원문의 모양을 먼저 본다.
-// '@' 가 하나이고 host 바로 앞(https://user:pw@host/…) 또는 비밀번호 없는 git@host:path 일 때만 정리해서 내고, 나머지는 숨긴다.
-function shownRemote(raw) {
-  const s = String(raw ?? "").trim();
-  const known = /^[a-z][a-z0-9+.-]*:\/\/[^@/?#]*@[^@]*$/i.test(s) || /^[^@:/?#\s]+@[^@]*$/.test(s);
-  return s.includes("@") && !known ? "(인증 정보가 섞여 있을 수 있어 표시하지 않음)" : sanitizeUrl(s);
-}
-
 // doctor 는 바로 끝나야 하는 점검이라 resolve(120초)보다 짧게 기다린다.
 const DOCS_GIT_TIMEOUT_MS = 5000;
 
@@ -943,14 +936,14 @@ function docsRepoState(repo, root) {
   const run = args => docsGit(dir, args, { GIT_NO_LAZY_FETCH: "1" }, DOCS_GIT_TIMEOUT_MS);
   const unknown = r => r.error?.code === "ETIMEDOUT"
     ? { state: "unknown", timedOut: true, reason: `git 이 ${DOCS_GIT_TIMEOUT_MS / 1000}초 안에 끝나지 않음` }
-    : ({ state: "unknown", reason: redactText(r.error?.message || (r.stderr ?? "").split("\n").find(Boolean) || `git 종료 코드 ${r.status}`) });
+    : ({ state: "unknown", reason: redactText(r.error?.message || r.stderr).split("\n").find(Boolean) || `git 종료 코드 ${r.status}` });
   const top = run(["rev-parse", "--show-toplevel"]);
   if (top.status !== 0) return unknown(top);
   if (fs.realpathSync(top.stdout.trim()) !== fs.realpathSync(dir)) return { state: "notClone" };
   const origin = run(["remote", "get-url", "origin"]);
   if (origin.status === null) return unknown(origin);
   const actual = origin.status === 0 ? origin.stdout.trim() : "";
-  if (!actual || normalizeRemote(actual) !== normalizeRemote(repo.remote)) return { state: "other", actual: actual ? shownRemote(actual) : "없음" };
+  if (!actual || normalizeRemote(actual) !== normalizeRemote(repo.remote)) return { state: "other", actual: actual ? sanitizeUrl(actual) : "없음" };
   const ref = run(["rev-parse", "--verify", "--quiet", `origin/${repo.branch}^{commit}`]);
   if (ref.status === null) return unknown(ref);
   return { state: ref.status === 0 ? "connected" : "partial" };
@@ -981,7 +974,7 @@ function docsRootLines(env) {
     ];
     if (of("notClone").length) lines.push(`  WARN           폴더는 있으나 git 클론이 아님: ${of("notClone").map(r => r.id).join(", ")}`);
     for (const r of of("unknown")) lines.push(`  WARN           확인 못 함: ${r.id} (${r.reason})`);
-    for (const r of of("other")) lines.push(`  WARN           다른 저장소: ${r.id} (기대: ${shownRemote(r.remote)} / 실제: ${r.actual})`);
+    for (const r of of("other")) lines.push(`  WARN           다른 저장소: ${r.id} (기대: ${sanitizeUrl(r.remote)} / 실제: ${r.actual})`);
     if (of("other").length) {
       lines.push(
         "    이 폴더의 문서는 조회에서 빠진다. 폴더에 필요한 자료가 있는지 먼저 직접 확인한다.",
@@ -1265,9 +1258,12 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
   const config = safeConfig(env);
   const policy = config.values?.["update.policy"] ?? "CHECK";
   const remote = ref.includes("/") ? ref.split("/")[0] : "origin";
+  // git 오류에는 주소가 섞여 나온다. 실행에 쓴 주소를 먼저 보고 원문을 낼지 정한다(RPL-608, 문서 조회와 같은 규칙).
+  const remoteUrl = git(repoRoot, ["remote", "get-url", remote]);
+  const reason = r => redactGitError(r.err, remoteUrl.ok ? remoteUrl.out : "", r.status) || "unknown error";
   const fetched = git(repoRoot, ["fetch", "--quiet", remote]);
   if (!fetched.ok) {
-    err(`fetch failed for remote "${remote}": ${fetched.err || "unknown error"} (no changes made)`);
+    err(`fetch failed for remote "${remote}": ${reason(fetched)} (no changes made)`);
     return 1;
   }
   // RPL-612 후속: 원격에서 기준 브랜치가 삭제돼도 로컬 추적 ref(옛 기록)는 남는다. 그것으로 "최신"이라 말하지 않도록
@@ -1277,7 +1273,7 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
     const branch = ref.slice(remote.length + 1);
     const listed = git(repoRoot, ["ls-remote", "--heads", remote, `refs/heads/${branch}`]);
     if (!listed.ok) {
-      err(`확인 불가: 원격 ${remote}의 브랜치 ${branch}를 확인하지 못했습니다: ${listed.err || "unknown error"} (no changes made)`);
+      err(`확인 불가: 원격 ${remote}의 브랜치 ${branch}를 확인하지 못했습니다: ${reason(listed)} (no changes made)`);
       return 1;
     }
     const present = listed.out.split("\n").some(line => line.trim().endsWith(`\trefs/heads/${branch}`));
