@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -57,7 +57,7 @@ function mockServer(opts = {}) {
     const hd = Object.fromEntries(Object.entries(init.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
     const cookie = /rt_cookie=([^;]+)/.exec(hd.cookie ?? "")?.[1];
     switch (u.pathname) {
-      case "/t/signup": return json(202, opts.signupIssuesToken ? { data: { accessToken: "AT-SECRET-signup" } } : {});
+      case "/t/signup": return json(opts.signupStatus ?? 202, opts.signupIssuesToken ? { data: { accessToken: "AT-SECRET-signup" } } : {});
       case "/t/verify-request":
         if (opts.verifyRequestStatus) return json(opts.verifyRequestStatus, {});
         if (opts.verifyRequestIssuesToken) return json(202, { data: { accessToken: "AT-SECRET-vr" } });
@@ -82,7 +82,7 @@ function mockServer(opts = {}) {
       case "/t/logout":
         if (originBad(hd.origin)) return json(403, { error: "origin_denied" });
         st.loggedOut.add(cookie); st.current = null;
-        return json(204, null, [["cache-control", "no-store"]]);
+        return json(opts.logoutStatus ?? 204, null, [["cache-control", "no-store"]]);
       default: return json(404, null);
     }
   };
@@ -93,8 +93,9 @@ const SMOKE_PASS = async () => [{ step: "x", status: "PASS" }];
 const RAW_ON = { ...RAW, alpha: { ...RAW.alpha, expectFlag: "on" } };
 const cfgOf = (raw = RAW_ON) => validateConfig(raw);
 /** 사람 입력 흉내. granted를 입력하면 모의 서버의 계정에도 권한이 생긴다. */
-const human = (srv, { code = CODE, grant = true } = {}) => async (kind) => {
+const human = (srv, { code = CODE, grant = true, attest = true } = {}) => async (kind) => {
   if (kind === "code") return code ?? undefined;
+  if (kind === "sesReal") return attest ? "yes" : "no";
   if (kind === "granted" && grant) { srv.st.granted = true; return "granted"; }
   return undefined;
 };
@@ -102,7 +103,7 @@ async function execute(srv, { code = CODE, grant = true, attest = true, manual =
   const masker = new Masker();
   const r = await runE2E(cfgOf(raw), {
     fetch: srv.fetch, masker, secrets: SECRETS, runSmoke: SMOKE_PASS, deployedCommits: COMMITS,
-    getHumanInput: human(srv, { code, grant }), attest: { sesRealPath: attest }, manual, ...rest,
+    getHumanInput: human(srv, { code, grant, attest }), manual, ...rest,
   });
   return { r, masker, text: render(r, masker) };
 }
@@ -209,7 +210,7 @@ describe("실행과 집계", () => {
   });
   test("main이 입력 파일로 실행하고 출력에 비밀이 없다", () => {
     const srv = mockServer();
-    return withFiles({ c: RAW_ON, i: { ...SECRETS, code: CODE, deployedCommits: COMMITS, sesRealPathConfirmed: true, manual: MANUAL_S4 } }, async ({ c, i }) => {
+    return withFiles({ c: RAW_ON, i: { ...SECRETS, code: CODE, deployedCommits: COMMITS, manual: MANUAL_S4 } }, async ({ c, i }) => {
       const out = [];
       const code = await main(["--config", c, "--execute", "--inputs", i], {}, { out: (s) => out.push(s), err: () => {} }, srv.fetch, { runSmoke: SMOKE_PASS, getHumanInput: human(srv) });
       const text = out.join("\n");
@@ -568,4 +569,111 @@ describe("MINOR-5 회귀: 넓은 권한의 입력 파일(비밀번호 포함)은
       assert.ok(!errs.join("\n").includes(PASSWORD));
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+});
+
+// ---------- 2차 지적 (RPL-547 r2): 실제 메일 서약·문서 예시 회귀·S8a 관찰 ----------
+
+describe("실제 메일 서약 (A): 사람이 yes라고 답해야만 코드를 제출한다", () => {
+  test("아니오(기본)면 코드를 제출하지 않고 S3은 NOT_RUN이다", async () => {
+    const srv = mockServer();
+    const { r } = await execute(srv, { attest: false });
+    assert.equal(byId(r).S3.status, "NOT_RUN");
+    assert.match(byId(r).S3.reason, /SES/);
+    assert.ok(!srv.st.calls.includes("POST /t/verify"));
+  });
+  test("입력 파일의 sesRealPathConfirmed는 더 이상 서약으로 쓰이지 않는다", () => withFiles({ c: RAW_ON, i: { ...SECRETS, code: CODE, deployedCommits: COMMITS, sesRealPathConfirmed: true } }, async ({ c, i }) => {
+    const srv = mockServer(); let asked = [];
+    const code = await main(["--config", c, "--execute", "--inputs", i], {}, { out: () => {}, err: () => {} }, srv.fetch, {
+      runSmoke: SMOKE_PASS,
+      getHumanInput: async (kind) => { asked.push(kind); return kind === "code" ? CODE : undefined; },
+    });
+    assert.equal(code, 1);
+    assert.ok(asked.includes("sesReal"));
+    assert.ok(!srv.st.calls.includes("POST /t/verify"));
+  }));
+});
+
+describe("문서 예시 회귀 (A): 실행용 예시 JSON을 그대로 읽어 granted 질문까지 간다", () => {
+  const DOC = readFileSync(fileURLToPath(new URL("../deploy/open-beta-e2e.md", import.meta.url)), "utf8");
+  const docBlockAfter = (anchor) => {
+    const at = DOC.indexOf(anchor);
+    assert.ok(at >= 0, `문서에 "${anchor}" 절이 없다`);
+    const start = DOC.indexOf("```\n", at);
+    const end = DOC.indexOf("\n```", start + 4);
+    assert.ok(start >= 0 && end > start, `"${anchor}" 아래 예시 블록이 없다`);
+    return DOC.slice(start + 4, end);
+  };
+  const FAKE_HOSTS = ["127.0.0.1", "fe.example.test", "mcp.example.test", "mcp.example.test"]; // 문서 allowedHosts 순서
+  const SHA_FOR = { mcp: SHA_A, oauth: SHA_B };
+  const PATH_FOR = { verifyRequest: "/t/verify-request" };
+  const FAKE_VALUE = { loginId: LOGIN_ID, email: EMAIL, password: PASSWORD };
+  /** 문서의 자리표시자(<...>, "...")만 가짜 값으로 바꾼다. 알 수 없는 자리표시자는 그대로 둬서 설정 검사가 실패하게 한다. */
+  const fillDoc = (node, p = []) => {
+    const key = p[p.length - 1] ?? ""; const parent = p[p.length - 2] ?? "";
+    if (typeof node === "string") {
+      if (node === "...") return FAKE_VALUE[key] ?? node;
+      if (!/^<.*>$/.test(node)) return node;
+      if (parent === "targetCommits" || parent === "deployedCommits") return SHA_FOR[key] ?? node;
+      if (parent === "allowedHosts") return FAKE_HOSTS[Number(key)] ?? node;
+      if (key === "identityOrigin") return "http://127.0.0.1:9";
+      if (key === "feOrigin") return "https://fe.example.test";
+      if (key === "refreshCookieName") return "rt_cookie";
+      if (key === "mcpUrl") return "https://mcp.example.test/mcp";
+      if (key === "oauthUrl") return "https://mcp.example.test/oauth";
+      if (key === "path") return PATH_FOR[parent] ?? `/t/${parent}`;
+      return node;
+    }
+    if (Array.isArray(node)) return node.map((v, i) => fillDoc(v, [...p, String(i)]));
+    if (node && typeof node === "object") return Object.fromEntries(Object.entries(node).map(([k, v]) => [k, fillDoc(v, [...p, k])]));
+    return node;
+  };
+
+  test("문서 설정이 실행기 검사를 통과하고, 실행용 입력에 사람 단계·sesRealPathConfirmed가 없다", () => {
+    const cfgDoc = fillDoc(JSON.parse(docBlockAfter("설정 파일. Identity 값은")));
+    const cfg = validateConfig(cfgDoc);
+    assert.equal(cfg.ok, true, `문서 설정이 실행기와 어긋남: ${cfg.missing.join(", ")}`);
+    const inputDoc = JSON.parse(docBlockAfter("실행용 입력(`--execute --inputs`)"));
+    assert.equal("manual" in inputDoc, false);
+    assert.equal("sesRealPathConfirmed" in inputDoc, false);
+  });
+
+  test("문서 예시를 그대로 --execute로 돌리면 code·sesReal을 거쳐 granted 질문에 도달한다", () => {
+    const cfgDoc = fillDoc(JSON.parse(docBlockAfter("설정 파일. Identity 값은")));
+    const inputDoc = fillDoc(JSON.parse(docBlockAfter("실행용 입력(`--execute --inputs`)")));
+    // 문서의 상태 코드(가입 201, 로그아웃 200)대로 모의 서버가 응답한다. 어긋나면 S1·S9가 FAIL로 드러난다.
+    const srv = mockServer({ signupStatus: 201, logoutStatus: 200, ungrantedCode: "DEV_AI_NOT_GRANTED" });
+    const asked = [];
+    return withFiles({ c: cfgDoc, i: inputDoc }, async ({ c, i }) => {
+      const out = [];
+      const code = await main(["--config", c, "--execute", "--inputs", i], {}, { out: (s) => out.push(s), err: () => {} }, srv.fetch, {
+        runSmoke: SMOKE_PASS,
+        getHumanInput: async (kind) => {
+          asked.push(kind);
+          if (kind === "code") return CODE;
+          if (kind === "sesReal") return "yes";
+          if (kind === "granted") { srv.st.granted = true; return "granted"; }
+          return undefined;
+        },
+      });
+      assert.equal(code, 1); // 모의 대상은 HOLD
+      const res = JSON.parse(out.join("\n"));
+      assert.equal(byId(res).S1.status, "PASS", "S1 가입 상태 코드가 문서와 어긋남");
+      assert.equal(byId(res).S3.status, "PASS");
+      assert.ok(asked.indexOf("code") < asked.indexOf("sesReal"), "코드 입력 뒤 실제 메일 질문");
+      assert.ok(asked.indexOf("sesReal") < asked.indexOf("granted"), "granted 질문까지 도달");
+    });
+  });
+});
+
+describe("S8a 관찰 (C): winnerRtRejectedAfter가 없으면 PASS가 아니다", () => {
+  for (const id of ["S8a-W", "S8a-M"]) {
+    test(`${id}은 이긴 쪽 새 refresh 거부 관찰이 없으면 NOT_RUN이다`, () => {
+      const r = judgeManual(id, { status: "PASS", note: "x", observed: { concurrentSingleSuccess: true } }, {});
+      assert.equal(r.status, "NOT_RUN"); assert.match(r.reason, /winnerRtRejectedAfter/);
+    });
+    test(`${id}은 두 관찰을 모두 적으면 PASS다`, () => {
+      const m = { status: "PASS", note: "x", observed: { concurrentSingleSuccess: true, winnerRtRejectedAfter: true } };
+      assert.equal(judgeManual(id, m, {}).status, "PASS");
+    });
+  }
 });
