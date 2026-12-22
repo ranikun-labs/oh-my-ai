@@ -638,7 +638,7 @@ try {
     let moved = false;
     f.deps.git = (cwd, args) => {
       // The guard-env lookups are the last git calls before spawn; move HEAD right there.
-      if (!moved && args[0] === "config") {
+      if (!moved && args.includes("config")) {
         moved = true;
         execFileSync("git", ["-C", cwd, "commit", "-q", "--allow-empty", "-m", "moved before spawn"], { stdio: "ignore" });
       }
@@ -684,7 +684,7 @@ try {
     f.deps.git = (cwd, args) => {
       // The first HEAD read after app-server (the usage probe) is runCodex's beforeExecSync re-check.
       // Replace the executable at that point via rename so its inode, and therefore its identity, changes.
-      if (appServerRan && !swapped && args.join(" ") === "rev-parse HEAD") {
+      if (appServerRan && !swapped && args.slice(-2).join(" ") === "rev-parse HEAD") {
         swapped = true;
         const next = `${exe}.next`;
         fs.writeFileSync(next, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
@@ -1036,6 +1036,134 @@ try {
       if (foreign) assert.match(indexState(f), /docs\/user\.md/); else assert.equal(indexState(f), before);
       assert.equal(fs.readFileSync(path.join(f.repo.wt, "src", "new.txt"), "utf8"), "in scope\n");
     }
+  });
+  // K9-K12 (RPL-238 review): nested repositories, fsmonitor on every call, hidden attributes, foreign staging.
+  const nestedRepo = (dir, script) => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.mkdirSync(dir);
+    git(dir, "init", "-q");
+    fs.writeFileSync(path.join(dir, "x.txt"), "x\n");
+    git(dir, "add", "-A");
+    git(dir, "-c", "user.name=w", "-c", "user.email=w@example.invalid", "commit", "-q", "-m", "nested");
+    if (script) armNested(dir, script);
+  };
+  const armNested = (dir, script) => {
+    git(dir, "config", "filter.evil.clean", script);
+    fs.writeFileSync(path.join(dir, ".git", "info", "attributes"), "* filter=evil\n");
+    fs.writeFileSync(path.join(dir, "x.txt"), "y\n");
+  };
+  const withGitlink = c => {
+    nestedRepo(path.join(c.f.repo.wt, "src", "sub"));
+    // ignore=none would win over a diff.ignoreSubmodules setting; only the command line option beats it.
+    fs.writeFileSync(path.join(c.f.repo.wt, ".gitmodules"),
+      "[submodule \"sub\"]\n\tpath = src/sub\n\turl = ./sub\n\tignore = none\n");
+    git(c.f.repo.wt, "add", "-A");
+    git(c.f.repo.wt, "commit", "-q", "-m", "gitlink");
+    c.revision = headOf(c.f);
+    reApprove(c.f, { revision: c.revision });
+    return c;
+  };
+  const refusedWithoutCommand = async (c, label) => {
+    const before = indexState(c.f);
+    const result = await run(c.f);
+    assert.equal(fs.existsSync(c.marker), false, `${label}: no command from the nested repository may run`);
+    assert.equal(result.code, "WRITER_COMMIT_FAILED", `${label}: ${JSON.stringify(result)}`);
+    assert.equal(headOf(c.f), c.revision, label);
+    assert.equal(indexState(c.f), before, label);
+  };
+  await test("K9 writerCommit: a filter configured inside a nested repository never runs, nested changes are refused", async () => {
+    let c = filterFixture({ config: {}, edit: wt => nestedRepo(path.join(wt, "src", "sub"), c.script) });
+    await refusedWithoutCommand(c, "untracked nested repository");
+    c = filterFixture({ config: {}, edit: wt => {
+      fs.rmSync(path.join(wt, "src", "a.txt"));
+      nestedRepo(path.join(wt, "src", "a.txt"), c.script);
+    } });
+    await refusedWithoutCommand(c, "tracked file replaced by a nested repository");
+    c = withGitlink(filterFixture({ config: {}, edit: wt => {
+      armNested(path.join(wt, "src", "sub"), c.script);
+      fs.writeFileSync(path.join(wt, "src", "new.txt"), "in scope\n");
+    } }));
+    await refusedWithoutCommand(c, "edit inside an existing gitlink");
+  });
+  await test("K9 writerCommit: a repository with an untouched gitlink still commits", async () => {
+    const c = withGitlink(filterFixture({ config: {}, edit: wt => fs.writeFileSync(path.join(wt, "diff"), "in scope\n") }));
+    reApprove(c.f, { scope: ["diff"] }); // a file named like the subcommand must not receive its option
+    const result = await run(c.f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(git(c.f.repo.wt, "diff", "--name-only", c.revision, "HEAD"), "diff");
+  });
+  await test("K10 writerCommit: no git call of the Writer path runs fsmonitor, on success and on refusal", async () => {
+    for (const fail of [false, true]) {
+      const { f, marker, script } = filterFixture({ config: { "core.fsmonitor": "SCRIPT" } });
+      assert.ok(script);
+      const triggers = [];
+      f.deps.git = (cwd, args) => {
+        if (fail && args.includes("commit")) throw new Error("simulated commit failure");
+        fs.rmSync(marker, { force: true });
+        try { return realGit(cwd, args); } finally { if (fs.existsSync(marker)) triggers.push(args.join(" ")); }
+      };
+      const result = await run(f);
+      assert.equal(result.code ?? null, fail ? "WRITER_COMMIT_FAILED" : null, JSON.stringify(result));
+      assert.deepEqual(triggers, []);
+    }
+  });
+  await test("K11 writerCommit: a .gitattributes hidden by an ignore rule cannot switch a filter off", async () => {
+    const attrs = { ".gitattributes": "src/** filter=probe\n" };
+    const hide = (wt, dir, name = ".gitattributes") => {
+      fs.mkdirSync(path.join(wt, dir), { recursive: true });
+      fs.writeFileSync(path.join(wt, dir, ".gitignore"), "/.gitignore\n/.git[aA]ttributes\n");
+      fs.writeFileSync(path.join(wt, dir, name), "* -filter\n");
+    };
+    for (const [dir, name, file] of [["src", ".gitattributes", "src/big.bin"], ["src", ".gitattributes", "src/d/e/big.bin"],
+      ["src", ".gitAttributes", "src/big.bin"]]) {
+      const { f, revision } = filterFixture({ attrs, edit: wt => {
+        hide(wt, dir, name);
+        fs.mkdirSync(path.dirname(path.join(wt, file)), { recursive: true });
+        fs.writeFileSync(path.join(wt, file), "raw\n");
+      } });
+      const before = indexState(f);
+      const result = await run(f);
+      assert.equal(result.code, "WRITER_COMMIT_FAILED", `${name} ${file}: ${JSON.stringify(result)}`);
+      assert.deepEqual(result.attributesBlocked, [`${dir}/${name}`]);
+      assert.equal(headOf(f), revision);
+      assert.equal(indexState(f), before);
+    }
+    const late = filterFixture({ attrs: { ".gitattributes": "docs/** filter=probe\n" } });
+    late.f.deps.git = (cwd, args) => {
+      const out = realGit(cwd, args);
+      if (args.includes("add")) hide(cwd, "src");
+      return out;
+    };
+    const result = await run(late.f);
+    assert.deepEqual(result.attributesBlocked, ["src/.gitattributes"], JSON.stringify(result));
+    assert.equal(headOf(late.f), late.revision);
+  });
+  await test("K12 writerCommit: a change someone else stages around git add is never dropped", async () => {
+    for (const when of ["before", "after"]) {
+      const { f, revision } = filterFixture();
+      const foreign = cwd => {
+        const file = path.join(cwd, "docs", "readme.md");
+        fs.writeFileSync(file, "user staged\n");
+        git(cwd, "add", "docs/readme.md");
+        fs.writeFileSync(file, "readme\n");
+      };
+      f.deps.git = (cwd, args) => {
+        const isAdd = args.includes("add");
+        if (isAdd && when === "before") foreign(cwd);
+        const out = realGit(cwd, args);
+        if (isAdd && when === "after") foreign(cwd);
+        return out;
+      };
+      const result = await run(f);
+      assert.equal(result.code, "WRITER_COMMIT_FAILED", JSON.stringify(result));
+      assert.equal(headOf(f), revision);
+      assert.equal(git(f.repo.wt, "show", ":docs/readme.md"), "user staged", `${when} git add`);
+    }
+  });
+  await test("K8 writerCommit: a driver with an empty name is refused like any other", async () => {
+    const c = filterFixture({ attrs: { ".gitattributes": "src/** filter=\n" }, config: {} });
+    fs.appendFileSync(path.join(c.f.repo.main, ".git", "config"), `[filter ""]\n\tclean = ${c.script}\n`);
+    await assertFilterRefused(c, [{ file: "src/new.txt", driver: "" }], "empty name");
   });
   // K4-K6: faults injected after the commit. The commit exists, so the outcome must be INDETERMINATE, never SUCCEEDED.
   await test("K4-K6 writerCommit: post-commit verification failures are INDETERMINATE WRITER_COMMIT_FAILED", async () => {
