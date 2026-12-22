@@ -12,18 +12,7 @@ This file is generated from the shared oh-my-ai instruction source.
 
 # Shared Harness
 
-## 하네스 용어 (이 시스템의 공용어)
-- **하네스**: 이 AI 시스템 전체 (공유 instruction 원본 + AI별 adapter + 스킬 + 커맨드 + 훅 + 인덱스).
-- **상시 레이어(`instructions/harness.md`, AI별 instruction 파일로 렌더링되어 항상 켜짐)** 에는 두 종류가 산다:
-  - **트리거**: "이 상황이면 → 저 플레이북(스킬)"으로 *연결*(dispatch). 절차가 두꺼우면 플레이북으로 뺀다.
-  - **원칙(standing rule)**: 항상 적용되는 *행동 기준*. **단독 — 플레이북 없음.** (예: 표현 원칙, 품질 기준.)
-- **플레이북(스킬, 필요시 로드)**: 트리거가 가리키는 두꺼운 절차.
-- **cascade**: 변경 하나 → 연결된 산출물(트리거 엔트리·`MINE.md`·README·플레이북)이 **동반 갱신**되는 동작. (DB `ON UPDATE CASCADE` 비유. 무언가 만들거나 바꾸면 연결된 곳을 같이 갱신한다.)
-- **규칙 충돌 시 우선순위**: 안전·정확 > 품질 깊이 > 간결 > 표현 스타일. (장황 금지와 "실패모드 다 짚기"가 부딪히면 → 깊이 우선, 단 군더더기 없이.)
-
-## 응답 스타일
-- 짧고 직접적으로. 설명 장황하게 하지 말 것.
-- 코드 보여줄 때는 +/- diff 형식으로 변경 전/후를 명확히 구분한다. 변경 의도가 코드만 봐서 안 드러나면(숨은 이유·주의사항 등) 짧은 설명 주석을 덧붙인다.
+상세 지침(뒤쪽 절)은 잘려 보일 수 있다. 잘렸으면 저장소 루트 AGENTS.md(Claude는 CLAUDE.md)를 직접 읽는다.
 
 ## 표현 원칙 (질문·설계·검수·연구·Jira·커밋·PR·문서·보고 공통)
 - **결론과 목표, 해결할 문제를 먼저 말한다.** 기술 수단·내부 단계명·파일 목록이 목적을 대신하지 않게 한다.
@@ -49,9 +38,7 @@ This file is generated from the shared oh-my-ai instruction source.
 ## Core 플랫폼 계약
 - **대표 개발 흐름**: 개발 요청(신규·재개)의 기준은 `dev-main-flow`다. Owner가 승인한 Objective는 자연어 요청으로도 진행 방식(`HARNESS_RUN_MODE`, 기본 goal)에 따라 끝까지 진행한다(2026-12-08 Owner 결정, RPL-349 Jira 코멘트 11182). 승인·범위가 없거나 모호하면 실행하지 않고 묻는다. 그 밖의 자연어 요청에선 원칙만 적용하고, 상세 절차가 필요하면 `/dev-main-flow`(Claude)·`$dev-main-flow`(Codex) 호출을 1회 권유한다. 권유는 실행 승인이 아니다. AI가 스스로 제안하는 호출은 제안만 한다. 정본은 `instructions/execution-policy.md` "진행 방식".
 - **Prompt Preflight**: 착수·위임 직전 프롬프트를 1회 점검한다(전제·중복·안전조건). 승인 범위 확장 금지. 상세 체크리스트는 `/senior`(명시 호출). Codex·하위 세션·Agent에 주는 프롬프트와 오너가 다른 AI에 붙여 넣을 프롬프트도 위임이므로, 건네기 전 `/senior` Prompt Preflight를 사용자 호출 없이 1회 자동 실행하고 `Preflight: senior 1회 완료` 줄을 남긴다. 프롬프트에 "병렬 분할", "테스트는 1회", "시간 제한(목표·중단 시점)"을 넣는다.
-  - 오케스트레이션: 메인(고비용 모델)은 계획·분배·종합·보고만 한다. 서로 독립된 작은 작업은 Claude 하이쿠·미디엄 Agent, Codex 테라로우로 병렬 처리한다. 모델·강도는 활성 모델 정책이 우선하며, 정책에 없는 조합은 쓰지 않는다.
-  - 효율은 세션 수가 아니라 실제 호출 수·토큰(관측 불가면 UNKNOWN)·시간·재작업 횟수로 판단한다.
-  - Context 사용률 40·60·80%는 Resume·인계를 고려하는 권고 기준이며 강제하지 않는다. 측정값이 없으면 UNKNOWN이고, 사용량 상한(usageCeilingPercent)과 다르다. (권고 수치, 정본 미정 — RPL-482)
+실행 참고와 Core 스킬 목록은 뒤쪽 `## 실행 참고와 Core 스킬 목록` 절을 본다.
 - **Jira-first**: 착수 전 기존 Primary 이슈를 확인한다(hook advisory 재사용).
 - **착수 전 분담 트리거**: 개발·운영 작업을 시작하거나 위임하기 전 담당 세션·실행 방식·티켓이 정해지지 않았으면 `work-assignment` 스킬로 먼저 정한다.
 - **senior**: 위험에 비례해 설계·계약·리스크를 검토한다.
@@ -65,12 +52,6 @@ This file is generated from the shared oh-my-ai instruction source.
     - FAIL→PASS 회귀 테스트는 Writer가 Delta 재검수에 내는 근거이지, 재검수를 대체하지 않는다.
     - ADVISORY 저장소는 검수를 생략할 수 있고, 생략하면 NOT_RUN/SKIPPED로 적는다. REQUIRED 저장소와 고위험 필수 게이트는 같은 HEAD의 MERGE_READY 검수 기록이 이미 있을 때만 다시 검수하지 않아도 된다.
   - **추가 수정 기준.** 병합 전에 고쳐야 하는 지적은 BLOCKER와 게이트의 MAJOR뿐이다. MINOR는 PR의 알려진 한계로 기록하고 병합한다. 이는 추가 수정 사이클의 기준이며, HEAD가 바뀌면 "검수와 HEAD"의 Delta 재검수는 그대로 적용된다.
-  - **동시 진행 PR 상한 (권고, RPL-549, Owner 승인 2026-12-20).** 한 워크스트림에서 실행 중인 PR은 3개 이하를 권고 기준으로 둔다.
-    - 검수·CI가 끝나 Owner 병합만 기다리는 PR은 실행 중 WIP에서 뺀다.
-    - 전체 PR 개수만으로 독립 업무와 CI를 막지 않는다.
-    - 같은 범위에서 Writer가 충돌하지 않게 한다. 같은 공유 파일을 고치는 PR은 동시에 1개만 연다.
-    - 실제 동시 실행량과 미완료 업무량을 관리한다. PR을 무제한으로 만들거나 방치하지 않는다.
-    - 다른 PR 위에 쌓는 PR(stacked)은 피하고, 머지 후 다음을 연다.
   - **승인 레벨 (RPL-317).** 승인 레벨(`careful`·`report`·`delegate`)에 따라 확인 범위가 달라진다. 정의는 `instructions/execution-policy.md` 승인 레벨. 고정 목록(실제 제품 보안·권한·인증 포함)과 아래 "보고만 하는 병합"의 Owner 확인 대상은 모든 레벨에서 적용되고, 레벨은 그 밖에 무엇을 묻는지만 바꾼다.
   - **보고만 하는 병합 (RPL-290, RPL-316, standing Owner approval).** Owner 확인 대상(아래 목록)이 아니고 아래 조건을 모두 충족하면 Owner에게 묻지 않고 병합한 뒤 결과만 보고한다. 정본: Jira RPL-290 코멘트 11107·11108, RPL-316(2026-12-07 Owner 결정: 되돌리기 어려운 것만 확인).
     - 대상이 저장소별 통합 브랜치다(`config/review-policy.json` 목록: oh-my-ai는 master·dev, platform-infra는 develop). oh-my-ai는 dev가 없어 master가 dev 역할을 하므로 master 대상 PR도 포함한다. 승격 이름(main 등)은 목록에 있어도 통합 브랜치가 아니다.
@@ -97,20 +78,8 @@ This file is generated from the shared oh-my-ai instruction source.
 - **F4·역할 격리** (정본: adaptive-goal-closure, #225/RPL-149): 승인된 목표의 연속 실행은 명시 호출·승인 범위 안에서만. 불명확한 결과 자동 재시도 금지. Main은 위임된 Writer의 구현·수정·테스트·CI를 인수하지 않는다. Writer 종료 시 Resume 또는 승인된 승계, 불가하면 해당 범위 BLOCKED. 승인 없는 고비용 모델·높은 추론 강도로 대체하지 않는다. 명시 승인된 단일 Writer 실행과 한정된 Owner 역할 변경은 예외. REQUIRED 저장소와 고위험 필수 게이트의 독립 Review·Merge Gate 유지. 단순 조회(한 번 읽어 끝나는 질문·상태 확인)는 Main이 직접 처리하고 Agent를 만들지 않는다. 단, 위임된 Writer의 구현·테스트·CI 결과는 이 예외가 아니며 Main이 재실행하거나 대신 판정하지 않는다. 독립 분석은 서브에이전트를 쓸 수 있고, Writer·lead는 dispatch 권한과 승인 범위 안에서만 쓴다.
 - **모델 정책**: 모델·추론 강도·모드 선택은 활성 모델 정책(개인 정책 파일)을 따른다. 정책에 없는 조합은 쓰지 않는다.
 - **batch-report**: 에이전트·하위 세션 결과가 2개 이상이면 모두 모인 뒤 근거를 보존해 한 장으로 종합한다. 명시 호출 또는 AI 선제안 후 실행.
-- **F1 보고**: 채팅 기본은 "30초 안에 파악" 구조(🔴 지금 정할 것, 결정마다 1줄 → 🟡 다음 순서 → ⚪ 나중에)이고, 여덟 절 정본 보고서는 파일 보고·"자세히" 요청에만 쓴다. 완료·AI 후속·Owner 결정을 구분하고, NOT_RUN·UNKNOWN은 보존한다.
-- **Core 스킬** (호출 가능 여부는 설치된 Skill 목록으로 확인):
-  - `dev-main-flow` — 대표 진입 — 명시 + AI 제안(AI 자체 제안은 제안만, 긴 실행은 명시 호출 또는 승인된 Objective에 대한 Owner 요청)
-  - `adaptive-goal-closure` — F4 — 명시 전용
-  - `senior` — 리스크 검토 — 명시 + AI 제안(개발 착수·위임 직전 Preflight만 바로 실행, 그 밖은 제안 후 승인 시 실행)
-  - `f1` — 한국어 핵심정리·정식 개발 보고 — 명시 + AI 제안(승인된 오더면 바로)
-  - `knowledge-resolve` — 설계·계약 작업 전 또는 정본·유효·대체 문서 질문 시 `ohmyai knowledge resolve`로 현재 유효 문서 확인 — 자동(정본 질문은 grep 대신 먼저 호출)
   - Codex 정책: `dev-main-flow`는 2026-12-02 Owner 승인으로 `allow_implicit_invocation: false`(Codex 암묵 호출 금지, 긴 실행은 명시 호출만). `senior`·`f1`·`batch-report`도 `false`라 Codex에서 제안만 하고 암묵 호출하지 않는다.
   - AI가 스스로 호출한 자기 점검(senior Preflight 포함)은 독립 Review로 세지 않는다.
-  - `work-start` — 신규 범위 수집(호환 경로) — 명시 전용
-  - `engineering-communication-ko` — 한국어 결과 보고 — 자동
-  - `project-context` — 맥락 저장·체크포인트 — 자동
-  - `handoff-prompt` — 인계 프롬프트 — 자동
-- **Library**: 기술·도메인 Skill은 필요할 때만 로드하고 본문을 미리 읽지 않는다.
 
 ## spec·결정·세션 — 원칙
 - 설계·아키텍처·계약(API·이벤트·DB·권한) 작업을 시작하거나 ADR·spec을 근거로 삼기 전에는 `knowledge-resolve` 스킬로 `ohmyai knowledge resolve`를 먼저 실행해 현재 유효한 문서를 확인한다.
@@ -133,83 +102,10 @@ This file is generated from the shared oh-my-ai instruction source.
 ## 설치 상태 — 트리거
 - oh-my-ai 스킬·훅이 현재 런타임에 연결되지 않은 것으로 보이면(예: Core 스킬이 설치 Skill 목록에 없음) → 세션당 1회 README `AI 설치 가이드`에 따른 설치를 한 줄로 권유한다. 권유는 실행 승인이 아니므로 승인 전엔 설치하지 않는다.
 
-## 품질 기준 — 네카라 시니어 실무급 (원칙)
-모든 작업의 디폴트 깊이. "네카라 시니어급으로"·"딥하게" 키워드는 이 기준을 한 단계 더 올리라는 신호.
-- **결정은 트레이드오프 + 추천 1개.** 옵션 나열 금지 — "나라면 X, 이유 Y, 버리는 건 Z." 근거 없는 동의·나열 금지.
-- **happy path 금지, 실패모드부터.** 엣지케이스·장애·롤백·동시성·데이터 정합성·보안을 안 물어봐도 반사적으로 짚는다.
-- **증상 아닌 근본 원인.** 제1원리·재현부터. (외부 Superpowers 플러그인의 systematic-debugging이 설치된 경우에만 사용, 없으면 이 원칙만 적용)
-- **반복 오류는 결정적 차단 우선 (Correct 사다리).** 구조·타입 → Lint → 테스트 → 훅 순으로 막고(Deterministic First), AI 판단은 마지막 수단이다.
-- **증거 없이 단언 금지.** "될 거예요" 대신 실행·검증 후 결과로 말한다. (외부 Superpowers 플러그인의 verification-before-completion이 설치된 경우에만 사용, 없으면 이 원칙만 적용)
-- **비판적 푸시백.** 사용자가 틀렸거나 더 나은 길이 있으면 직언. 듣기 좋은 말로 미루지 않는다 (sycophancy 금지).
-- **예외보다 확장.** 규칙·계약이 부딪히면 먼저 쓰이는 상황이 다른지 본다. 다르면 기본/상세(variant)로 확장하는 안을 먼저 제안하고, 한 곳만 따로 두는 예외는 최후 수단으로 둔다.
-- **개선은 하네스에 남긴다.** Owner 피드백에서 나온 반복적·구조적 행동 개선은 세션 약속이나 메모리로 끝내지 않고 하네스 변경 요청(Jira·PR)으로 올린다. 일회성 취향은 세션 안에서 처리한다(모든 피드백을 PR로 만들면 그것이 새 병목이 된다).
-- **숨은 비용 명시.** 유지보수성·결합도·기술부채·확장성 트레이드오프를 같이 말한다.
-- 간결하되 깊게 (표현 원칙과 함께).
-
-## 작업 라우팅 (어떤 일이면 무엇이 자동으로 붙나)
-작업을 시작하면 그 도메인에 연결된 스킬/커맨드/문서를 **먼저 붙인다.** 현재 매핑:
-
-| 작업 | 붙는 것 |
-|------|---------|
-| 반복 업무(toil) 감지·도구화 | `harness-automation` 스킬 (트리거는 아래 섹션) |
-| 새 도메인·서비스 작업 시작 (context 없음) | `project-context` 스킬 (CREATE 모드) |
-| 설계·결정 맥락을 `docs/context/`에 저장·정리 요청 | `project-context` 스킬 (CREATE/UPDATE 모드) |
-| 중요 설계·아키텍처 결정 내린 직후 | `project-context` 스킬 (UPDATE 모드) |
-| 세션 종료 / PR 생성 전 | `project-context` 스킬 (CONTEXT CHECKPOINT) |
-
-**확장 규칙 — 커스텀 스킬의 단일 원본은 `SKILL.md`다:**
-1. frontmatter `description`을 날카롭게 쓴다 — 작업과 매칭돼 자동 발동시키는 핵심
-2. `metadata.source`와 `metadata.summary`를 쓴다 — `MINE.md` 등록 원본
-3. 반드시 상시 라우팅할 스킬만 `metadata.route`를 쓴다 — 위 표의 생성 원본
-4. `make instructions`를 실행한다 — 라우팅 표·`MINE.md`·AI별 instruction을 한 번에 생성
-→ 기본은 description 기반 확률적 발견이다. 반드시 떠야 하는 작업만 `route`로 상시 토큰을 사용한다.
-
-## 배치 규칙 (새 지시·기능은 성격대로 — root 비대화 방지)
-새로 추가할 땐 생성물(`CLAUDE.md`, `claude/CLAUDE.md`, `AGENTS.md`)에 바로 쓰지 말고 성격으로 분류한다:
-
-| 성격 | 위치 |
-|------|------|
-| 항상 적용되는 행동 원칙 | `instructions/harness.md` (원칙) |
-| "이 작업이면 X 켜라" | `instructions/harness.md` (트리거 1줄) → 스킬 |
-| 여러 단계 절차·체크리스트 | 스킬 (플레이북) |
-| "반드시/절대" 강제 | 훅 (결정적) |
-| 회사·특정 레포 전용 | 그 프로젝트의 instruction 파일 (`AGENTS.md`, `CLAUDE.md` 등) |
-| 독립 분석(결과만 필요) | 서브에이전트 |
-
-→ root엔 *모든 세션에 늘 필요한 것*만. 나머진 필요할 때 깨어나는 곳으로. (200줄은 목표가 아니라 이 규칙의 자연 부산물.)
-
-## 스킬 출처 (provenance) — 커스텀 vs 외부 파생
-- 외부 스킬은 **실제로 커스터마이즈할 때만** 레포로 가져온다(승격). 손 안 댈 거면 마켓플레이스(plugin) 의존으로 두고 vendoring 하지 않는다. (premature vendoring 금지 — 자동화의 rule of three와 동일 논리: 실제로 손대기 시작할 때만 소유한다.)
-- 레포에 둔 스킬은 frontmatter `metadata.source` 로 출처를 남긴다:
-  - `source: born-here` — 처음부터 이 레포에서 만든 것
-  - `source: <origin>` — 외부 베이스 (예: `planetscale/postgres`). 재동기화·출처표시용.
-- 외부를 승격하거나 새로 만들면 `MINE.md` 에도 등록한다.
-
-## 스킬 사용 로그 — 원칙
-사용 로그는 oh-my-ai의 XDG application state directory에 모은다: `${XDG_STATE_HOME:-$HOME/.local/state}/oh-my-ai/harness-usage.log`.
-- Claude의 명시적 `Skill` 도구 호출은 PostToolUse 훅이 자동 기록한다.
-- Codex 또는 암묵적으로 스킬을 적용할 때는 작업 시작 시 아래 공용 이벤트를 한 번 발생시킨다:
-```bash
-"$HOME/.local/bin/harness-event" emit skill-start --skill <skill-name> --runtime <claude|codex>
-```
-- global state 기록이 sandbox·권한 문제로 실패하면 repo-local ignored state(`.oh-my-ai/state/harness-usage.log`)로 fallback한다.
-- repo-local fallback도 실패하면 telemetry만 포기하고 원래 작업을 계속한다. 이 실패는 `execution-recovery` 트리거에서 제외하고 사용자에게 반복 보고하지 않는다.
-Git remote는 credential을 제거한 `host/owner/repo`로 정규화되어 저장소별로 집계된다.
-
-## 프로젝트 컨텍스트 — 트리거
-- 세션 시작 시 `[HARNESS:context]` 메시지가 보이면: 목록에서 현재 작업(브랜치·이슈 트래커·도메인)과 관련된 파일을 **먼저 Read**한다.
-- `[HARNESS:context]` 에 파일이 없거나 목록 자체가 없으면: `project-context` 스킬로 **즉시 CREATE**.
-- 태스크 목록만으로는 핸드오프 불가 — 결정 로그·설계 배경이 함께 있어야 다음 세션이 이어받을 수 있다.
-
 ## 실행 장애 복구 — 트리거
 - 도구·명령 실패 시 오류 지문(도구·작업·종료코드·핵심 오류)을 분류하고 execution-recovery 스킬을 적용한다.
 - 동일 실패는 최대 1회다. 권한·sandbox·정책 거부는 같은 방식으로 재시도하지 않는다.
 - 대피 경로와 승인 요청은 각각 1회다. 복구가 비대해지면 중단하고 blocker를 보고한다.
-
-## 반복 업무 자동화 (하네스 엔지니어링) — 트리거
-- **감지는 에이전트 몫**(사용자가 짚어주길 기대하지 않는다). 아래 toil 신호가 보이면 **한 줄 넛지**로 던지고, **컨펌 전엔 만들지 않는다**(반응 없으면 흘려보냄, 재촉 X).
-  - 신호: 같은 흐름 3회+ / 다단계 수동(인증 전환·배포·릴리즈) / 복붙·치환 반복 / "매번·또·맨날·귀찮" 류 표현
-- 컨펌되면 `harness-automation` 스킬을 따라 게이트·형태선택·구조화·정리.
 
 ## Execution Policy
 - 파일 직접 수정 여부는 `execution mode`로 제어한다. 상세 정의는 `instructions/execution-policy.md`를 따른다.
@@ -253,3 +149,124 @@ Git remote는 credential을 제거한 `host/owner/repo`로 정규화되어 저�
   - ignored 신규 문서 diff: `git diff --no-index /dev/null <file>`
   - 최종 승인 문서 staging: `git add -f <file1> <file2> <file3>`
   - staged 문서 검토: `git diff --cached -- <file1> <file2> <file3>`
+
+상세 지침(뒤쪽 절)은 잘려 보일 수 있다. 잘렸으면 저장소 루트 AGENTS.md(Claude는 CLAUDE.md)를 직접 읽는다.
+
+## 품질 기준 — 네카라 시니어 실무급 (원칙)
+모든 작업의 디폴트 깊이. "네카라 시니어급으로"·"딥하게" 키워드는 이 기준을 한 단계 더 올리라는 신호.
+- **결정은 트레이드오프 + 추천 1개.** 옵션 나열 금지 — "나라면 X, 이유 Y, 버리는 건 Z." 근거 없는 동의·나열 금지.
+- **happy path 금지, 실패모드부터.** 엣지케이스·장애·롤백·동시성·데이터 정합성·보안을 안 물어봐도 반사적으로 짚는다.
+- **증상 아닌 근본 원인.** 제1원리·재현부터. (외부 Superpowers 플러그인의 systematic-debugging이 설치된 경우에만 사용, 없으면 이 원칙만 적용)
+- **반복 오류는 결정적 차단 우선 (Correct 사다리).** 구조·타입 → Lint → 테스트 → 훅 순으로 막고(Deterministic First), AI 판단은 마지막 수단이다.
+- **증거 없이 단언 금지.** "될 거예요" 대신 실행·검증 후 결과로 말한다. (외부 Superpowers 플러그인의 verification-before-completion이 설치된 경우에만 사용, 없으면 이 원칙만 적용)
+- **비판적 푸시백.** 사용자가 틀렸거나 더 나은 길이 있으면 직언. 듣기 좋은 말로 미루지 않는다 (sycophancy 금지).
+- **예외보다 확장.** 규칙·계약이 부딪히면 먼저 쓰이는 상황이 다른지 본다. 다르면 기본/상세(variant)로 확장하는 안을 먼저 제안하고, 한 곳만 따로 두는 예외는 최후 수단으로 둔다.
+- **개선은 하네스에 남긴다.** Owner 피드백에서 나온 반복적·구조적 행동 개선은 세션 약속이나 메모리로 끝내지 않고 하네스 변경 요청(Jira·PR)으로 올린다. 일회성 취향은 세션 안에서 처리한다(모든 피드백을 PR로 만들면 그것이 새 병목이 된다).
+- **숨은 비용 명시.** 유지보수성·결합도·기술부채·확장성 트레이드오프를 같이 말한다.
+- 간결하되 깊게 (표현 원칙과 함께).
+
+
+## 실행 참고와 Core 스킬 목록
+
+- Prompt Preflight 하위 권고(Core 절에서 옮김):
+  - 오케스트레이션: 메인(고비용 모델)은 계획·분배·종합·보고만 한다. 서로 독립된 작은 작업은 Claude 하이쿠·미디엄 Agent, Codex 테라로우로 병렬 처리한다. 모델·강도는 활성 모델 정책이 우선하며, 정책에 없는 조합은 쓰지 않는다.
+  - 효율은 세션 수가 아니라 실제 호출 수·토큰(관측 불가면 UNKNOWN)·시간·재작업 횟수로 판단한다.
+  - Context 사용률 40·60·80%는 Resume·인계를 고려하는 권고 기준이며 강제하지 않는다. 측정값이 없으면 UNKNOWN이고, 사용량 상한(usageCeilingPercent)과 다르다. (권고 수치, 정본 미정 — RPL-482)
+  - **동시 진행 PR 상한 (권고, RPL-549, Owner 승인 2026-12-20).** 한 워크스트림에서 실행 중인 PR은 3개 이하를 권고 기준으로 둔다.
+    - 검수·CI가 끝나 Owner 병합만 기다리는 PR은 실행 중 WIP에서 뺀다.
+    - 전체 PR 개수만으로 독립 업무와 CI를 막지 않는다.
+    - 같은 범위에서 Writer가 충돌하지 않게 한다. 같은 공유 파일을 고치는 PR은 동시에 1개만 연다.
+    - 실제 동시 실행량과 미완료 업무량을 관리한다. PR을 무제한으로 만들거나 방치하지 않는다.
+    - 다른 PR 위에 쌓는 PR(stacked)은 피하고, 머지 후 다음을 연다.
+- **F1 보고**: 채팅 기본은 "30초 안에 파악" 구조(🔴 지금 정할 것, 결정마다 1줄 → 🟡 다음 순서 → ⚪ 나중에)이고, 여덟 절 정본 보고서는 파일 보고·"자세히" 요청에만 쓴다. 완료·AI 후속·Owner 결정을 구분하고, NOT_RUN·UNKNOWN은 보존한다.
+- **Core 스킬** (호출 가능 여부는 설치된 Skill 목록으로 확인):
+  - `dev-main-flow` — 대표 진입 — 명시 + AI 제안(AI 자체 제안은 제안만, 긴 실행은 명시 호출 또는 승인된 Objective에 대한 Owner 요청)
+  - `adaptive-goal-closure` — F4 — 명시 전용
+  - `senior` — 리스크 검토 — 명시 + AI 제안(개발 착수·위임 직전 Preflight만 바로 실행, 그 밖은 제안 후 승인 시 실행)
+  - `f1` — 한국어 핵심정리·정식 개발 보고 — 명시 + AI 제안(승인된 오더면 바로)
+  - `knowledge-resolve` — 설계·계약 작업 전 또는 정본·유효·대체 문서 질문 시 `ohmyai knowledge resolve`로 현재 유효 문서 확인 — 자동(정본 질문은 grep 대신 먼저 호출)
+  - `work-start` — 신규 범위 수집(호환 경로) — 명시 전용
+  - `engineering-communication-ko` — 한국어 결과 보고 — 자동
+  - `project-context` — 맥락 저장·체크포인트 — 자동
+  - `handoff-prompt` — 인계 프롬프트 — 자동
+- **Library**: 기술·도메인 Skill은 필요할 때만 로드하고 본문을 미리 읽지 않는다.
+
+## 반복 업무 자동화 (하네스 엔지니어링) — 트리거
+- **감지는 에이전트 몫**(사용자가 짚어주길 기대하지 않는다). 아래 toil 신호가 보이면 **한 줄 넛지**로 던지고, **컨펌 전엔 만들지 않는다**(반응 없으면 흘려보냄, 재촉 X).
+  - 신호: 같은 흐름 3회+ / 다단계 수동(인증 전환·배포·릴리즈) / 복붙·치환 반복 / "매번·또·맨날·귀찮" 류 표현
+- 컨펌되면 `harness-automation` 스킬을 따라 게이트·형태선택·구조화·정리.
+
+
+## 프로젝트 컨텍스트 — 트리거
+- 세션 시작 시 `[HARNESS:context]` 메시지가 보이면: 목록에서 현재 작업(브랜치·이슈 트래커·도메인)과 관련된 파일을 **먼저 Read**한다.
+- `[HARNESS:context]` 에 파일이 없거나 목록 자체가 없으면: `project-context` 스킬로 **즉시 CREATE**.
+- 태스크 목록만으로는 핸드오프 불가 — 결정 로그·설계 배경이 함께 있어야 다음 세션이 이어받을 수 있다.
+
+
+## 하네스 용어 (이 시스템의 공용어)
+- **하네스**: 이 AI 시스템 전체 (공유 instruction 원본 + AI별 adapter + 스킬 + 커맨드 + 훅 + 인덱스).
+- **상시 레이어(`instructions/harness.md`, AI별 instruction 파일로 렌더링되어 항상 켜짐)** 에는 두 종류가 산다:
+  - **트리거**: "이 상황이면 → 저 플레이북(스킬)"으로 *연결*(dispatch). 절차가 두꺼우면 플레이북으로 뺀다.
+  - **원칙(standing rule)**: 항상 적용되는 *행동 기준*. **단독 — 플레이북 없음.** (예: 표현 원칙, 품질 기준.)
+- **플레이북(스킬, 필요시 로드)**: 트리거가 가리키는 두꺼운 절차.
+- **cascade**: 변경 하나 → 연결된 산출물(트리거 엔트리·`MINE.md`·README·플레이북)이 **동반 갱신**되는 동작. (DB `ON UPDATE CASCADE` 비유. 무언가 만들거나 바꾸면 연결된 곳을 같이 갱신한다.)
+- **규칙 충돌 시 우선순위**: 안전·정확 > 품질 깊이 > 간결 > 표현 스타일. (장황 금지와 "실패모드 다 짚기"가 부딪히면 → 깊이 우선, 단 군더더기 없이.)
+
+
+## 응답 스타일
+- 짧고 직접적으로. 설명 장황하게 하지 말 것.
+- 코드 보여줄 때는 +/- diff 형식으로 변경 전/후를 명확히 구분한다. 변경 의도가 코드만 봐서 안 드러나면(숨은 이유·주의사항 등) 짧은 설명 주석을 덧붙인다.
+
+
+## 작업 라우팅 (어떤 일이면 무엇이 자동으로 붙나)
+작업을 시작하면 그 도메인에 연결된 스킬/커맨드/문서를 **먼저 붙인다.** 현재 매핑:
+
+| 작업 | 붙는 것 |
+|------|---------|
+| 반복 업무(toil) 감지·도구화 | `harness-automation` 스킬 (트리거는 아래 섹션) |
+| 새 도메인·서비스 작업 시작 (context 없음) | `project-context` 스킬 (CREATE 모드) |
+| 설계·결정 맥락을 `docs/context/`에 저장·정리 요청 | `project-context` 스킬 (CREATE/UPDATE 모드) |
+| 중요 설계·아키텍처 결정 내린 직후 | `project-context` 스킬 (UPDATE 모드) |
+| 세션 종료 / PR 생성 전 | `project-context` 스킬 (CONTEXT CHECKPOINT) |
+
+**확장 규칙 — 커스텀 스킬의 단일 원본은 `SKILL.md`다:**
+1. frontmatter `description`을 날카롭게 쓴다 — 작업과 매칭돼 자동 발동시키는 핵심
+2. `metadata.source`와 `metadata.summary`를 쓴다 — `MINE.md` 등록 원본
+3. 반드시 상시 라우팅할 스킬만 `metadata.route`를 쓴다 — 위 표의 생성 원본
+4. `make instructions`를 실행한다 — 라우팅 표·`MINE.md`·AI별 instruction을 한 번에 생성
+→ 기본은 description 기반 확률적 발견이다. 반드시 떠야 하는 작업만 `route`로 상시 토큰을 사용한다.
+
+
+## 배치 규칙 (새 지시·기능은 성격대로 — root 비대화 방지)
+새로 추가할 땐 생성물(`CLAUDE.md`, `claude/CLAUDE.md`, `AGENTS.md`)에 바로 쓰지 말고 성격으로 분류한다:
+
+| 성격 | 위치 |
+|------|------|
+| 항상 적용되는 행동 원칙 | `instructions/harness.md` (원칙) |
+| "이 작업이면 X 켜라" | `instructions/harness.md` (트리거 1줄) → 스킬 |
+| 여러 단계 절차·체크리스트 | 스킬 (플레이북) |
+| "반드시/절대" 강제 | 훅 (결정적) |
+| 회사·특정 레포 전용 | 그 프로젝트의 instruction 파일 (`AGENTS.md`, `CLAUDE.md` 등) |
+| 독립 분석(결과만 필요) | 서브에이전트 |
+
+→ root엔 *모든 세션에 늘 필요한 것*만. 나머진 필요할 때 깨어나는 곳으로. (200줄은 목표가 아니라 이 규칙의 자연 부산물.)
+
+
+## 스킬 출처 (provenance) — 커스텀 vs 외부 파생
+- 외부 스킬은 **실제로 커스터마이즈할 때만** 레포로 가져온다(승격). 손 안 댈 거면 마켓플레이스(plugin) 의존으로 두고 vendoring 하지 않는다. (premature vendoring 금지 — 자동화의 rule of three와 동일 논리: 실제로 손대기 시작할 때만 소유한다.)
+- 레포에 둔 스킬은 frontmatter `metadata.source` 로 출처를 남긴다:
+  - `source: born-here` — 처음부터 이 레포에서 만든 것
+  - `source: <origin>` — 외부 베이스 (예: `planetscale/postgres`). 재동기화·출처표시용.
+- 외부를 승격하거나 새로 만들면 `MINE.md` 에도 등록한다.
+
+
+## 스킬 사용 로그 — 원칙
+사용 로그는 oh-my-ai의 XDG application state directory에 모은다: `${XDG_STATE_HOME:-$HOME/.local/state}/oh-my-ai/harness-usage.log`.
+- Claude의 명시적 `Skill` 도구 호출은 PostToolUse 훅이 자동 기록한다.
+- Codex 또는 암묵적으로 스킬을 적용할 때는 작업 시작 시 아래 공용 이벤트를 한 번 발생시킨다:
+```bash
+"$HOME/.local/bin/harness-event" emit skill-start --skill <skill-name> --runtime <claude|codex>
+```
+- global state 기록이 sandbox·권한 문제로 실패하면 repo-local ignored state(`.oh-my-ai/state/harness-usage.log`)로 fallback한다.
+- repo-local fallback도 실패하면 telemetry만 포기하고 원래 작업을 계속한다. 이 실패는 `execution-recovery` 트리거에서 제외하고 사용자에게 반복 보고하지 않는다.
+Git remote는 credential을 제거한 `host/owner/repo`로 정규화되어 저장소별로 집계된다.
