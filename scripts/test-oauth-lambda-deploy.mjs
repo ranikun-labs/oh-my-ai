@@ -70,6 +70,12 @@ case "$SVC:$SUB" in
   lambda:get-function-configuration)
     if ! fn_exists; then fail ResourceNotFoundException; fi
     case "$*" in
+      *Environment.Error*) if [ -f "$S/env-error" ]; then cat "$S/env-error"; else echo None; fi ;;
+      *Environment.Variables.*)
+        for a in "$@"; do
+          case "$a" in Environment.Variables.*) k=$(printf '%s' "$a" | sed 's|^Environment.Variables.||') ;; esac
+        done
+        if [ -f "$S/cur-$k" ]; then cat "$S/cur-$k"; else echo None; fi ;;
       *FunctionArn*) echo "arn:aws:lambda:$REG:$FAKE_ACCOUNT:function:$FAKE_FN_NAME" ;;
       *Description*) if [ -f "$S/desc" ]; then cat "$S/desc"; else echo "$FAKE_DESC"; fi ;;
       *) echo "Active" ;;
@@ -405,6 +411,116 @@ test("ON: OAUTH_CHATGPT_CLIENT_ID가 형식 오류이거나 OAUTH_CLIENT_ID와 �
     const r = run(ctx, ["deploy", "--account", ACCOUNT], { extraEnv: { OAUTH_CHATGPT_CLIENT_ID: bad } });
     assert.notEqual(r.status, 0, bad);
     assert.equal(r.calls, "", `${bad}: AWS 호출이 있었다`);
+  }
+});
+
+// RPL-447: 연결 해제 설정. 배포는 함수 환경을 통째로 쓰므로, 입력이 없으면 함수에 있던 값을 유지하고 바꾸는 것은 명시 입력으로만 한다.
+const DISC_ON = { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL };
+const DISC_KEYS = Object.keys(DISC_ON);
+const NEW_ORIGIN = "https://oauth-new.example.invalid";
+const NEW_RETURN_URL = "https://app-new.example.invalid/settings";
+
+// current: 함수에 이미 있는 환경값. null이면 함수가 없다.
+function runDisconnect(current, extraEnv = {}, { envError } = {}) {
+  const ctx = setup();
+  for (const [k, v] of Object.entries(current ?? {})) fs.writeFileSync(path.join(ctx.state, `cur-${k}`), v);
+  if (envError) fs.writeFileSync(path.join(ctx.state, "env-error"), envError);
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: current === null ? 0 : 1, extraEnv });
+  const file = path.join(ctx.state, "last-env.json");
+  const vars = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")).Variables : null;
+  const disc = vars && Object.fromEntries(DISC_KEYS.filter((k) => k in vars).map((k) => [k, vars[k]]));
+  for (const v of [ORIGIN, RETURN_URL, NEW_ORIGIN, NEW_RETURN_URL, ACCOUNT]) {
+    assert.equal(r.stdout.includes(v) || r.stderr.includes(v), false, "값이 출력됐다");
+  }
+  for (const v of [ORIGIN, RETURN_URL, NEW_ORIGIN, NEW_RETURN_URL]) assert.equal(r.calls.includes(v), false, "호출 인자에 값이 있다");
+  return { ...r, disc };
+}
+
+function assertRefused(r, pattern, label) {
+  assert.notEqual(r.status, 0, label);
+  assert.match(r.stderr, pattern, label);
+  assert.doesNotMatch(r.calls, writeCalls, label);
+}
+
+test("연결 해제: 켜져 있는 함수를 설정 없이 다시 배포해도 세 값이 그대로 남는다", () => {
+  const r = runDisconnect(DISC_ON);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.disc, DISC_ON);
+  assert.match(r.stderr, /연결 해제 스위치: 켜짐 → 켜짐 \(기존 값 유지\)/);
+});
+
+test("연결 해제: 새 함수나 꺼진 함수는 입력이 없으면 꺼진 채로 둔다", () => {
+  for (const current of [null, {}, { OAUTH_DISCONNECT_ENABLED: "false" }]) {
+    const r = runDisconnect(current);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.disc, {});
+  }
+});
+
+test("연결 해제: 스위치 없이 주소 두 개만 있던 함수는 주소를 유지하고 켜지 않는다", () => {
+  const { OAUTH_DISCONNECT_ENABLED: _on, ...urls } = DISC_ON;
+  const r = runDisconnect(urls);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.disc, urls);
+});
+
+test("연결 해제: true와 주소 두 개를 명시하면 켜지고, 바뀌는 내용이 첫 쓰기 전에 드러난다", () => {
+  for (const current of [null, {}]) {
+    const r = runDisconnect(current, DISC_ON);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.disc, DISC_ON);
+    assert.match(r.stderr, /연결 해제 스위치: 꺼짐 → 켜짐 \(명시 입력\)/);
+    assert.ok(r.stderr.indexOf("연결 해제 스위치:") < r.stderr.indexOf("패키지 생성 완료"));
+  }
+});
+
+test("연결 해제: 끄기는 false를 명시했을 때만 되고, 주소 두 개는 남는다", () => {
+  const r = runDisconnect(DISC_ON, { OAUTH_DISCONNECT_ENABLED: "false" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.disc, { OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL });
+  assert.match(r.stderr, /연결 해제 스위치: 켜짐 → 꺼짐 \(명시 입력\)/);
+});
+
+test("연결 해제: 주소만 새로 주면 스위치는 유지하고 주소가 바뀐다고 알린다", () => {
+  const r = runDisconnect(DISC_ON, { OAUTH_ORIGIN: NEW_ORIGIN, OAUTH_DISCONNECT_RETURN_URL: NEW_RETURN_URL });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.disc, { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_ORIGIN: NEW_ORIGIN, OAUTH_DISCONNECT_RETURN_URL: NEW_RETURN_URL });
+  assert.match(r.stderr, /OAUTH_ORIGIN: 바뀜/);
+  assert.match(r.stderr, /OAUTH_DISCONNECT_RETURN_URL: 바뀜/);
+});
+
+test("연결 해제: true인데 주소가 빠졌거나 스위치가 true·false가 아니면 AWS 호출 없이 중단한다", () => {
+  const bad = [
+    { OAUTH_DISCONNECT_ENABLED: "true" },
+    { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_ORIGIN: ORIGIN },
+    { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_DISCONNECT_RETURN_URL: RETURN_URL },
+    ...["TRUE", "1", "yes", "on", " true", "False"].map((v) => ({ ...DISC_ON, OAUTH_DISCONNECT_ENABLED: v })),
+  ];
+  for (const extra of bad) {
+    const r = runDisconnect(DISC_ON, extra);
+    assertRefused(r, /OAUTH_DISCONNECT_ENABLED/, JSON.stringify(extra));
+    assert.equal(r.calls, "", "AWS 호출이 있었다");
+  }
+});
+
+test("연결 해제: 함수의 기존 값이 일부만 있거나 읽을 수 없으면 지우지 않고 쓰기 전에 중단한다", () => {
+  const cases = [
+    { OAUTH_DISCONNECT_ENABLED: "true" },
+    { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_ORIGIN: ORIGIN },
+    { OAUTH_ORIGIN: ORIGIN },
+    { OAUTH_DISCONNECT_RETURN_URL: RETURN_URL },
+    { ...DISC_ON, OAUTH_DISCONNECT_ENABLED: "TRUE" },
+    { ...DISC_ON, OAUTH_ORIGIN: `${ORIGIN}/path` },
+  ];
+  for (const current of cases) assertRefused(runDisconnect(current), /연결 해제/, JSON.stringify(current));
+  // 환경변수 복호화 실패는 "값 없음"처럼 보인다. 없음으로 오해하면 켜진 설정이 지워진다.
+  assertRefused(runDisconnect({}, {}, { envError: "AccessDeniedException" }), /환경변수를 읽지 못했습니다/);
+});
+
+test("연결 해제: 서버가 거부하는 주소는 서버와 같은 검사로 쓰기 전에 중단한다", () => {
+  // 둘 다 모양 검사는 통과하지만 서버(readOAuthEnv)는 거부한다. 기본 포트를 적은 origin은 배포되면 모든 요청이 403이다.
+  for (const extra of [{ OAUTH_ORIGIN: `${ORIGIN}:443` }, { OAUTH_DISCONNECT_RETURN_URL: "https:///" }]) {
+    assertRefused(runDisconnect({}, { ...DISC_ON, ...extra }), /서버 설정 검사/, JSON.stringify(extra));
   }
 });
 
