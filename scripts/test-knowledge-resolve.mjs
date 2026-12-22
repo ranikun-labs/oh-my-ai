@@ -472,6 +472,44 @@ test("topic 기준선(RPL-487): auth → ADR-P1 partial·ADR-P3 effective, 1단�
   assert.deepEqual(refresh, ["ADR-T1", "ADR-T3"]);
 });
 
+// --sort relevance(Owner 승인 2026-12-22): 옵션 없음은 기존과 같고, 켜면 같은 문서 집합에서 맞은 검색어 수 내림차순이다.
+// 동점은 기존 상대 순서를 유지한다. topic 이 없으면 순서를 바꾸지 않는다. 잘못된 값은 exit 2다.
+test("--sort relevance: 켜면 id 집합·문서 수·coverage·제외·경고는 같고 맞은 검색어 수 내림차순이다", () => {
+  const root = path.join(base, "root-sort-on");
+  makeRepo(root, ID, CONTRACT_FILES);
+  const topic = "Refresh Session Policy";
+  const off = resolveJson(["--root", root, "--repos", ID, "--topic", topic]);
+  const on = resolveJson(["--root", root, "--repos", ID, "--topic", topic, "--sort", "relevance"]);
+  assert.deepEqual(on.results.map(r => r.id).sort(), off.results.map(r => r.id).sort(), "결과 집합이 달라졌다");
+  assert.equal(on.results.length, off.results.length);
+  assert.deepEqual(on.coverage, off.coverage);
+  assert.deepEqual(on.excluded, off.excluded);
+  assert.deepEqual(on.warnings, off.warnings);
+  const counts = on.results.map(r => r.matched.length);
+  for (let i = 1; i < counts.length; i++) assert.ok(counts[i - 1] >= counts[i], `내림차순이 아니다: ${counts}`);
+  assert.equal(on.results[0].id, "ADR-T3", "맞은 검색어 3개인 문서가 먼저 와야 한다");
+  const tie = x => x.results.filter(r => r.matched.length === 1).map(r => r.id);
+  assert.deepEqual(tie(on), tie(off), "동점 문서의 상대 순서가 바뀌었다");
+});
+
+test("--sort relevance: 옵션 없음 출력은 기존과 바이트 단위로 같고, topic 없이 옵션만 주면 순서가 그대로다", () => {
+  const root = path.join(base, "root-sort-off");
+  makeRepo(root, ID, CONTRACT_FILES);
+  const plain = cli(["resolve", "--offline", "--format", "json", "--root", root, "--repos", ID, "--topic", "Refresh Session Policy"]);
+  const plainAgain = cli(["resolve", "--offline", "--format", "json", "--root", root, "--repos", ID, "--topic", "Refresh Session Policy", "--sort", "relevance"]);
+  assert.equal(plain.code, 0);
+  assert.notEqual(plainAgain.out, plain.out, "옵션을 켜면 순서가 바뀌어야 한다(이 픽스처에서)");
+  const noTopic = cli(["resolve", "--offline", "--format", "json", "--root", root, "--repos", ID]);
+  const noTopicSort = cli(["resolve", "--offline", "--format", "json", "--root", root, "--repos", ID, "--sort", "relevance"]);
+  assert.equal(noTopicSort.code, 0);
+  assert.equal(noTopicSort.out, noTopic.out, "topic 없이 옵션만 줬는데 순서가 바뀌었다");
+});
+
+test("--sort: relevance 외 값은 exit 2로 거부한다", () => {
+  assert.equal(cli(["resolve", "--offline", "--sort", "score"]).code, 2);
+  assert.equal(cli(["resolve", "--offline", "--sort"]).code, 2);
+});
+
 fs.rmSync(base, { recursive: true, force: true });
 if (failed) {
   console.log(`${failed} test(s) failed`);

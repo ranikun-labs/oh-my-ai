@@ -208,7 +208,7 @@ function appendStepSummary(text, env = process.env) {
 
 const USAGE = [
   "usage: ohmyai knowledge init <docs-repo> [--apply]       4칸 구조 계획 (기본 dry-run). --apply: 없는 파일만 생성",
-  "       ohmyai knowledge resolve [--topic \"text\"] [--repos a,b] [--format json|text]   작업 주제의 현재 유효 docs 문서 선택 (ADR-0009)",
+  "       ohmyai knowledge resolve [--topic \"text\"] [--repos a,b] [--sort relevance] [--format json|text]   작업 주제의 현재 유효 docs 문서 선택 (ADR-0009)",
   "       ohmyai knowledge manifest <docs-repo> [--apply]   문서 목록 JSON 출력. --apply: knowledge-manifest.json 쓰기",
   "       ohmyai knowledge check <docs-repo>                목록이 원본과 다르거나 구조 오류면 exit 1",
 ];
