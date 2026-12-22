@@ -5,10 +5,10 @@
   "purpose": "기존 23문항(eval-set.json)이 거의 다루지 않는 두 유형을 따로 잰다: (a) 본문·머리말 제약에만 답이 있는 질문, (b) 결정 근거·발효 시점을 찾는 질문. 음성 문항은 관련 없는 문서가 섞이는지 본다. 기존 23문항 점수와 합치지 않는다.",
   "scoring_rule_ref": "evals/knowledge-resolve/eval-supplement-lib.mjs (PASS/PARTIAL/FAIL/NOT_RUN 규칙, README.md와 같은 내용)",
   "expectation_rules": {
-    "when_written": "기대값은 실행 전에 docs 레포 파일(머리말·본문)을 읽어 정했다. resolver 출력을 보고 맞추지 않았다.",
+    "when_written": "기대값은 실행 전에 docs 레포 파일(머리말·본문)을 읽어 정했다. resolver 출력을 보고 맞추지 않았다. 예외: S01의 검색어(topic)는 resolver 출력 형식을 보려는 예비 실행 뒤에 바꿨다. 기대값(ADR-0023 effective)은 바꾸지 않았다. 예비 실행 결과는 점수에 쓰지 않았다(supplement-baseline-2026-12-22.md 참고).",
     "source_snapshot": "docs-lock.json의 SHA (harness-foundation-docs 5d5b351, shared-ai-architecture 2b4a38c, carelog-architecture 787da9e, finance-harness-architecture a0b1d4a)",
     "status_rules": "effective·partial·draft_hidden 판정은 ADR-0009 §3.4 규칙(README 참고)을 따른다. 기대 eligibility는 결과 객체의 eligibility 필드와 대조한다.",
-    "public_repo_guard": "문항 설명에는 문서 id·기술 주제만 쓴다. 비공개 docs 본문은 인용하지 않는다."
+    "public_repo_guard": "docs 레포 4개는 공개 저장소다. 문항에는 문서 id·기술 주제와 짧은 근거 위치(레포·경로·절 이름)만 쓰고, 본문을 길게 옮기지 않는다. 사업 판단·비용 정책·임상·개인 식별 정보 주제는 피한다."
   },
   "questions": [
     {
