@@ -36,26 +36,30 @@ export async function readAll(repo, pr, sha, budgetMs) {
   };
   const base = `repos/${repo}`;
   const detailUrl = `${base}/pulls/${pr}`;
-  // 1차(동시): PR 상세, main 끝, 파일 목록, 코멘트, 체크 런.
-  const [before, mainTip, files, comments, checks] = await Promise.allSettled([
+  // 1차(동시): PR 상세, main 끝, 코멘트, 체크 런. 파일 목록은 아직 읽지 않는다(R3-2: 첫 PR 상세가 확정된 뒤에 읽는다).
+  const [before, mainTip, comments, checks] = await Promise.allSettled([
     gh([detailUrl]).then((t) => JSON.parse(t)),
     gh([`${base}/git/ref/heads/main`, "--jq", ".object.sha"]).then((t) => t.trim()),
-    gh([`${base}/pulls/${pr}/files`, "--paginate", "--jq", '.[] | [.filename, (.previous_filename // "")] | @tsv']),
     listPaged(`${base}/issues/${pr}/comments`),
     gh([`${base}/commits/${sha}/check-runs?per_page=100`]).then((t) => JSON.parse(t)),
   ]);
-  if (before.status !== "fulfilled" || mainTip.status !== "fulfilled" || files.status !== "fulfilled") {
-    const failed = [before, mainTip, files].filter((r) => r.status !== "fulfilled").map((r) => String(r.reason?.message ?? r.reason));
+  if (before.status !== "fulfilled" || mainTip.status !== "fulfilled") {
+    const failed = [before, mainTip].filter((r) => r.status !== "fulfilled").map((r) => String(r.reason?.message ?? r.reason));
     return { ok: false, error: `필수 읽기 실패: ${failed.join("; ")}` };
   }
-  // 2차(동시): 비교(앞 단계의 base·head SHA 가 필요)와 PR 상세 재확인(경쟁 확인).
-  const [compare, after] = await Promise.allSettled([
+  // 2차(동시): 첫 PR 상세의 base·head SHA 로 비교를 읽고, 같은 PR 의 파일 목록을 읽는다.
+  const [compare, files] = await Promise.allSettled([
     gh([`${base}/compare/${before.value.base.sha}...${before.value.head.sha}`, "--jq", ".status"]).then((t) => t.trim()),
-    gh([detailUrl]).then((t) => JSON.parse(t)),
+    gh([`${base}/pulls/${pr}/files`, "--paginate", "--jq", '.[] | [.filename, (.previous_filename // "")] | @tsv']),
   ]);
-  if (compare.status !== "fulfilled" || after.status !== "fulfilled") {
-    const failed = [compare, after].filter((r) => r.status !== "fulfilled").map((r) => String(r.reason?.message ?? r.reason));
+  if (compare.status !== "fulfilled" || files.status !== "fulfilled") {
+    const failed = [compare, files].filter((r) => r.status !== "fulfilled").map((r) => String(r.reason?.message ?? r.reason));
     return { ok: false, error: `필수 읽기 실패: ${failed.join("; ")}` };
+  }
+  // 3차: 파일 목록과 비교가 끝난 뒤 PR 상세를 다시 읽어 경쟁(병합 직전 HEAD·base 변경)을 확인한다.
+  const after = await gh([detailUrl]).then((t) => ({ status: "fulfilled", value: JSON.parse(t) })).catch((e) => ({ status: "rejected", reason: e }));
+  if (after.status !== "fulfilled") {
+    return { ok: false, error: `필수 읽기 실패: ${String(after.reason?.message ?? after.reason)}` };
   }
   return {
     ok: true,
