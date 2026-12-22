@@ -15,7 +15,9 @@
 #         OAUTH_CONSENT_PATH(상호작용 주소 기준) OAUTH_IDENTITY_LOGIN_URL(Identity 로그인 주소, https, query 없음) OAUTH_HANDOFF_TABLE(Identity 핸드오프 테이블, RPL-447 G3)
 #   선택(연결 해제, RPL-447): OAUTH_DISCONNECT_ENABLED(true|false), OAUTH_ORIGIN·OAUTH_DISCONNECT_RETURN_URL(둘이 함께). 기본 꺼짐.
 #         주지 않으면 함수에 있던 값을 유지한다. 켜기·끄기는 true·false를 명시할 때만 되고, true면 주소 두 개도 함께 줘야 한다.
-#   선택: OAUTH_CHATGPT_CLIENT_ID (RPL-605, ChatGPT 전용 클라이언트. 값이 있을 때만 함수 환경에 넣는다. 없으면 ChatGPT는 꺼진 상태). 비밀값은 넣지 않는다. 키는 SSM Parameter 이름으로만 전달한다.
+#   선택: OAUTH_CHATGPT_CLIENT_ID (RPL-605, ChatGPT 전용 클라이언트. 주지 않으면 함수에 있던 값을 유지하고, 함수에도 없으면 ChatGPT는 꺼진 상태). 비밀값은 넣지 않는다. 키는 SSM Parameter 이름으로만 전달한다.
+#   선택: OAUTH_RECONSENT_URL (재동의 주소, https. 서버가 읽는다. 주지 않으면 함수에 있던 값을 유지한다). 서버 검사(readOAuthEnv)에 어긋나면 쓰기 전에 중단한다.
+#   이름 목록(SERVER_ENV_NAMES)은 서버가 읽는 이름과 같아야 한다. scripts/test-oauth-lambda-deploy.mjs가 대조한다.
 # - 패키지는 git HEAD에 있는 server/oauth와 server/package*.json만 담는다. 커밋되지 않은 변경이 있으면 배포하지 않는다.
 # - 함수 Description에 src=<git HEAD SHA>를 남기고 배포 뒤 그 값을 확인한다.
 #
@@ -80,7 +82,11 @@ OAUTH_DISCONNECT_ENABLED="${OAUTH_DISCONNECT_ENABLED:-}"    # 연결 해제 스�
 OAUTH_CONSENT_PATH="${OAUTH_CONSENT_PATH:-}"              # 상호작용 주소 기준 경로(예: /oauth/interaction). 값은 운영 설정에서 받는다
 OAUTH_IDENTITY_LOGIN_URL="${OAUTH_IDENTITY_LOGIN_URL:-}"    # Identity 로그인 주소(https, query·fragment 없음). 코드에 기본값 없음
 OAUTH_HANDOFF_TABLE="${OAUTH_HANDOFF_TABLE:-}"              # Identity 핸드오프 테이블 이름
-OAUTH_CHATGPT_CLIENT_ID="${OAUTH_CHATGPT_CLIENT_ID:-}"      # RPL-605: ChatGPT 전용 클라이언트 식별자(선택). 값이 없으면 함수 환경에 넣지 않는다
+OAUTH_CHATGPT_CLIENT_ID="${OAUTH_CHATGPT_CLIENT_ID:-}"      # RPL-605: ChatGPT 전용 클라이언트 식별자(선택). 비면 함수에 있던 값을 유지한다
+OAUTH_RECONSENT_URL="${OAUTH_RECONSENT_URL:-}"              # 재동의 주소(https, 선택). 비면 함수에 있던 값을 유지한다
+# 서버가 읽는 환경변수 이름(assemble.mjs의 OAUTH_ENV_NAMES·OAUTH_OPTIONAL_ENV_NAMES·OAUTH_DISCONNECT_ENV_NAME, 16개).
+# 배포는 함수 환경을 통째로 쓰므로 이 목록의 이름이 환경 파일에서 빠지면 조용히 지워진다. guard_known_names가 막는다.
+SERVER_ENV_NAMES=(OAUTH_ISSUER OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM OAUTH_CONSENT_PATH OAUTH_RECONSENT_URL OAUTH_IDENTITY_LOGIN_URL OAUTH_HANDOFF_TABLE OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL OAUTH_DISCONNECT_ENABLED OAUTH_CHATGPT_CLIENT_ID)
 
 usage() {
   cat <<'EOF'
@@ -89,7 +95,8 @@ usage() {
   --account A        AWS 계정 ID (또는 LAMBDA_PILOT_ACCOUNT)
   --region R         리전, 기본 ap-northeast-2 (또는 LAMBDA_PILOT_REGION)
   --profile P        AWS 프로필 (또는 LAMBDA_PILOT_PROFILE)
-환경변수(값은 출력하지 않는다): 필수 OAUTH_ISSUER(기본 https://oauth.devai.ranikunlabs.com) OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM OAUTH_CONSENT_PATH OAUTH_IDENTITY_LOGIN_URL OAUTH_HANDOFF_TABLE, 선택 OAUTH_CHATGPT_CLIENT_ID
+환경변수(값은 출력하지 않는다): 필수 OAUTH_ISSUER(기본 https://oauth.devai.ranikunlabs.com) OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM OAUTH_CONSENT_PATH OAUTH_IDENTITY_LOGIN_URL OAUTH_HANDOFF_TABLE
+선택(주지 않으면 함수에 있던 값을 유지): OAUTH_CHATGPT_CLIENT_ID OAUTH_RECONSENT_URL
 연결 해제(선택, 주지 않으면 함수에 있던 값을 유지): OAUTH_DISCONNECT_ENABLED(true 또는 false) OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL. true면 주소 두 개도 함께 준다.
 EOF
 }
@@ -185,6 +192,10 @@ validate_inputs() {
   if [ -n "$OAUTH_CHATGPT_CLIENT_ID" ]; then
     [[ "$OAUTH_CHATGPT_CLIENT_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "환경변수 OAUTH_CHATGPT_CLIENT_ID의 형식이 올바르지 않습니다 (값은 출력하지 않음)."
     [ "$OAUTH_CHATGPT_CLIENT_ID" != "$OAUTH_CLIENT_ID" ] || die "환경변수 OAUTH_CHATGPT_CLIENT_ID가 OAUTH_CLIENT_ID와 같습니다 (값은 출력하지 않음)."
+  fi
+  # 재동의 주소: 서버 판정(readOAuthEnv)은 check_env_with_server가 한다. 여기서는 JSON에 그대로 넣어도 안전한 모양만 본다.
+  if [ -n "$OAUTH_RECONSENT_URL" ]; then
+    return_url_shape_ok "$OAUTH_RECONSENT_URL" || die "환경변수 OAUTH_RECONSENT_URL은 https 주소(영문·숫자·. _ / - 만, query·fragment 없음)여야 합니다 (값은 출력하지 않음)."
   fi
   [[ "$OAUTH_CONSENT_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_CONSENT_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
   [[ "$OAUTH_HANDOFF_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] || die "환경변수 OAUTH_HANDOFF_TABLE이 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
@@ -292,13 +303,19 @@ log_change() {
 
 # RPL-447: 배포는 함수 환경을 통째로 쓴다. 입력하지 않은 연결 해제 설정은 함수에 있던 값을 이어받아 말없이 지워지지 않게 한다.
 # 이어받을 값이 일부뿐이거나 형식이 틀리면 추측하지 않고 중단한다. 읽기만 하며, 무엇이 바뀌는지 첫 쓰기 전에 알린다.
+# 함수 환경변수를 읽을 수 있는지 확인한다. 복호화에 실패하면 Variables가 비어 보인다. "설정 없음"으로 오해해 지우지 않도록 먼저 본다.
+# 함수가 있을 때만 부른다. 연결 해제·선택 값 해석이 모두 이 확인을 거친 뒤에 existing_var을 읽는다.
+function_env_readable() {
+  local env_error
+  env_error="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" \
+    --query Environment.Error.ErrorCode --output text)" || die "함수의 환경변수를 읽지 못했습니다. 아무것도 바꾸지 않았습니다."
+  { [ -z "$env_error" ] || [ "$env_error" = "None" ]; } || die "함수의 환경변수를 읽지 못했습니다 (AWS가 환경변수 오류를 돌려줌). 아무것도 바꾸지 않았습니다."
+}
+
 resolve_disconnect_env() {
-  local cur_on="" cur_origin="" cur_return="" env_error before="꺼짐" after="꺼짐" source="명시 입력"
+  local cur_on="" cur_origin="" cur_return="" before="꺼짐" after="꺼짐" source="명시 입력"
   if function_exists; then
-    # 환경변수 복호화에 실패하면 Variables가 비어 보인다. "설정 없음"으로 오해하지 않도록 먼저 확인한다.
-    env_error="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" \
-      --query Environment.Error.ErrorCode --output text)" || die "함수의 환경변수를 읽지 못했습니다. 아무것도 바꾸지 않았습니다."
-    { [ -z "$env_error" ] || [ "$env_error" = "None" ]; } || die "함수의 환경변수를 읽지 못했습니다 (AWS가 환경변수 오류를 돌려줌). 아무것도 바꾸지 않았습니다."
+    function_env_readable
     cur_on="$(existing_var OAUTH_DISCONNECT_ENABLED)"
     cur_origin="$(existing_var OAUTH_ORIGIN)"
     cur_return="$(existing_var OAUTH_DISCONNECT_RETURN_URL)"
@@ -325,6 +342,43 @@ resolve_disconnect_env() {
   log "연결 해제 스위치: $before → $after ($source)"
   log_change OAUTH_ORIGIN "$cur_origin" "$OAUTH_ORIGIN"
   log_change OAUTH_DISCONNECT_RETURN_URL "$cur_return" "$OAUTH_DISCONNECT_RETURN_URL"
+}
+
+# RPL-447 2차: 입력이 없는 선택 값(ChatGPT 클라이언트 ID, 재동의 주소)은 함수에 있던 값을 이어받는다(lambda-pilot.sh RPL-545와 같은 규칙).
+# 이어받은 값도 환경 파일에 JSON으로 그대로 들어가므로 셸에서 모양을 본다. 서버 판정(readOAuthEnv)은 check_env_with_server가 한다.
+resolve_optional_env() {
+  local cur_chatgpt="" cur_reconsent=""
+  if function_exists; then
+    function_env_readable
+    cur_chatgpt="$(existing_var OAUTH_CHATGPT_CLIENT_ID)"
+    cur_reconsent="$(existing_var OAUTH_RECONSENT_URL)"
+  fi
+  if [ -z "$OAUTH_CHATGPT_CLIENT_ID" ]; then OAUTH_CHATGPT_CLIENT_ID="$cur_chatgpt"; fi
+  if [ -z "$OAUTH_RECONSENT_URL" ]; then OAUTH_RECONSENT_URL="$cur_reconsent"; fi
+  if [ -n "$OAUTH_CHATGPT_CLIENT_ID" ]; then
+    [[ "$OAUTH_CHATGPT_CLIENT_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] && [ "$OAUTH_CHATGPT_CLIENT_ID" != "$OAUTH_CLIENT_ID" ] \
+      || die "OAUTH_CHATGPT_CLIENT_ID(입력 또는 함수의 기존 값)가 형식에 어긋나거나 OAUTH_CLIENT_ID와 같습니다 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
+  fi
+  if [ -n "$OAUTH_RECONSENT_URL" ]; then
+    return_url_shape_ok "$OAUTH_RECONSENT_URL" \
+      || die "OAUTH_RECONSENT_URL(입력 또는 함수의 기존 값)의 모양이 https 주소가 아닙니다 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
+  fi
+  log_change OAUTH_CHATGPT_CLIENT_ID "$cur_chatgpt" "$OAUTH_CHATGPT_CLIENT_ID"
+  log_change OAUTH_RECONSENT_URL "$cur_reconsent" "$OAUTH_RECONSENT_URL"
+}
+
+# 함수에 값이 있는 서버 이름이 새 환경 파일에서 빠지면 배포를 막는다. 배포는 환경을 통째로 쓰므로 빠진 이름은 조용히 지워진다.
+# 연결 해제 스위치는 이번 입력·유지 결과가 true가 아니면(끄기 명시, 이미 꺼짐) 파일에 넣지 않는 것이 맞으므로 예외다.
+guard_known_names() {
+  local n cur
+  function_exists || return 0
+  for n in "${SERVER_ENV_NAMES[@]}"; do
+    cur="$(existing_var "$n")"
+    [ -n "$cur" ] || continue
+    if [ "$n" = OAUTH_DISCONNECT_ENABLED ] && [ "$OAUTH_DISCONNECT_ENABLED" != true ]; then continue; fi
+    grep -q "\"$n\":" "$ENV_FILE" \
+      || die "함수에 있는 $n 이(가) 새 환경 파일에 없습니다. 배포하면 지워지므로 중단합니다 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
+  done
 }
 
 deploy_source_sha() {
@@ -415,6 +469,9 @@ write_env_file() {
       if [ -n "$OAUTH_CHATGPT_CLIENT_ID" ]; then
         printf ',"OAUTH_CHATGPT_CLIENT_ID":"%s"' "$OAUTH_CHATGPT_CLIENT_ID"
       fi
+      if [ -n "$OAUTH_RECONSENT_URL" ]; then
+        printf ',"OAUTH_RECONSENT_URL":"%s"' "$OAUTH_RECONSENT_URL"
+      fi
       if [ -n "$OAUTH_ORIGIN" ]; then
         printf ',"OAUTH_ORIGIN":"%s","OAUTH_DISCONNECT_RETURN_URL":"%s"' "$OAUTH_ORIGIN" "$OAUTH_DISCONNECT_RETURN_URL"
       fi
@@ -440,7 +497,7 @@ const usesDisconnect = "OAUTH_ORIGIN" in vars || vars.OAUTH_DISCONNECT_ENABLED =
 if (cfg === null || cfg.originInvalid || (usesDisconnect && (cfg.origin === null || cfg.disconnectReturnUrl === null))) process.exit(1);
 CHECK_JS
   if ! ( cd "$stage" && env -i PATH="$PATH" HOME="$TMP_DIR" CHECK_ENV_FILE="$ENV_FILE" CHECK_ASSEMBLE_URL="file://$stage/server/oauth/assemble.mjs" node "$check_file" >&2 ); then
-    die "서버 설정 검사를 통과하지 못했습니다. OAUTH_ORIGIN(기본 포트 443은 적지 않음)·OAUTH_DISCONNECT_RETURN_URL 등 주소 형식을 확인하세요 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
+    die "서버 설정 검사를 통과하지 못했습니다. OAUTH_ORIGIN(기본 포트 443은 적지 않음)·OAUTH_DISCONNECT_RETURN_URL·OAUTH_RECONSENT_URL 등 주소 형식을 확인하세요 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
   fi
   log "서버 설정 검사 통과"
 }
@@ -483,9 +540,11 @@ cmd_deploy_oauth() {
   check_package_inputs_clean
   preflight_oauth
   resolve_disconnect_env
+  resolve_optional_env
   build_package
   smoke_check_oauth
   write_env_file
+  guard_known_names
   check_env_with_server
   ensure_log_group
   if function_exists; then

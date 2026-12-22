@@ -617,3 +617,92 @@ test("패키지에 request-guard가 빠진 채 점검하면 배포를 막고, �
   assert.match(r.stderr, /OAuth 핸들러 실행 점검 실패/);
   assert.doesNotMatch(r.calls, writeCalls);
 });
+
+// RPL-447 2차: 배포는 함수 환경을 통째로 쓰므로, 입력이 없는 ChatGPT 클라이언트 ID와 재동의 주소도 함수에 있던 값을 이어받는다.
+const CHATGPT_OLD = "test-chatgpt-old";
+const RECONSENT_URL = "https://app.example.invalid/reconsent";
+const NEW_RECONSENT_URL = "https://app-new.example.invalid/reconsent";
+
+// 함수 환경(current)을 넣고 배포한 뒤 최종 환경 파일을 돌려준다. 긴 값(주소·ID)은 출력과 호출 인자에 나오면 안 된다.
+function runWithFunction(current, extraEnv = {}) {
+  const ctx = setup();
+  for (const [k, v] of Object.entries(current ?? {})) fs.writeFileSync(path.join(ctx.state, `cur-${k}`), v);
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: current === null ? 0 : 1, extraEnv });
+  const file = path.join(ctx.state, "last-env.json");
+  const vars = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")).Variables : null;
+  for (const v of [...Object.values(current ?? {}), ...Object.values(extraEnv)].filter((x) => x.length > 8)) {
+    assert.equal(r.stdout.includes(v) || r.stderr.includes(v), false, "값이 출력됐다");
+    assert.equal(r.calls.includes(v), false, "호출 인자에 값이 있다");
+  }
+  return { ...r, vars };
+}
+
+test("ChatGPT 클라이언트 ID: 입력이 없으면 함수에 있던 값을 유지하고, 값 없이 유지라고만 알린다", () => {
+  const r = runWithFunction({ OAUTH_CHATGPT_CLIENT_ID: CHATGPT_OLD });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.vars.OAUTH_CHATGPT_CLIENT_ID, CHATGPT_OLD);
+  assert.match(r.stderr, /OAUTH_CHATGPT_CLIENT_ID: 유지/);
+});
+
+test("ChatGPT 클라이언트 ID: 새 값을 주면 바꾸고, 값 없이 바뀜이라고만 알린다", () => {
+  const r = runWithFunction({ OAUTH_CHATGPT_CLIENT_ID: CHATGPT_OLD }, { OAUTH_CHATGPT_CLIENT_ID: CHATGPT_ID });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.vars.OAUTH_CHATGPT_CLIENT_ID, CHATGPT_ID);
+  assert.match(r.stderr, /OAUTH_CHATGPT_CLIENT_ID: 바뀜/);
+});
+
+test("ChatGPT 클라이언트 ID: 함수에 있던 값이 형식에 어긋나거나 OAUTH_CLIENT_ID와 같으면 쓰기 전에 거부한다", () => {
+  for (const bad of ["bad.chatgpt", "a".repeat(65), CLIENT_ID]) {
+    assertRefused(runWithFunction({ OAUTH_CHATGPT_CLIENT_ID: bad }), /OAUTH_CHATGPT_CLIENT_ID/, bad);
+  }
+});
+
+test("재동의 주소: 입력이 없으면 함수에 있던 값을 유지하고, 새 값을 주면 바꾸고 알린다", () => {
+  let r = runWithFunction({ OAUTH_RECONSENT_URL: RECONSENT_URL });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.vars.OAUTH_RECONSENT_URL, RECONSENT_URL);
+  assert.match(r.stderr, /OAUTH_RECONSENT_URL: 유지/);
+  r = runWithFunction({ OAUTH_RECONSENT_URL: RECONSENT_URL }, { OAUTH_RECONSENT_URL: NEW_RECONSENT_URL });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.vars.OAUTH_RECONSENT_URL, NEW_RECONSENT_URL);
+  assert.match(r.stderr, /OAUTH_RECONSENT_URL: 바뀜/);
+});
+
+test("재동의 주소: 입력이나 함수 값이 https 형식이 아니거나 서버 검사(readOAuthEnv)에 어긋나면 쓰기 전에 거부한다", () => {
+  const bad = ["http://app.example.invalid/reconsent", "https://user:pw@app.example.invalid/x", "https:///"];
+  for (const v of bad) {
+    assertRefused(runWithFunction({}, { OAUTH_RECONSENT_URL: v }), /OAUTH_RECONSENT_URL/, `입력 ${v}`);
+    assertRefused(runWithFunction({ OAUTH_RECONSENT_URL: v }), /OAUTH_RECONSENT_URL|서버 설정 검사/, `함수 ${v}`);
+  }
+});
+
+test("함수에 있는 서버 설정 이름이 재배포 뒤에도 모두 남는다 (연결 해제·ChatGPT·재동의)", () => {
+  const current = {
+    OAUTH_DISCONNECT_ENABLED: "true",
+    OAUTH_ORIGIN: ORIGIN,
+    OAUTH_DISCONNECT_RETURN_URL: RETURN_URL,
+    OAUTH_CHATGPT_CLIENT_ID: CHATGPT_OLD,
+    OAUTH_RECONSENT_URL: RECONSENT_URL,
+  };
+  const r = runWithFunction(current);
+  assert.equal(r.status, 0, r.stderr);
+  for (const [k, v] of Object.entries(current)) assert.equal(r.vars[k], v, k);
+  assert.deepEqual(Object.keys(r.vars).sort(), [...REQUIRED_ENV, ...Object.keys(current)].sort());
+});
+
+test("연결 해제 스위치가 false인 함수는 false를 넣지 않아도 남는 이름이 없다 (꺼짐과 같다)", () => {
+  const r = runWithFunction({ OAUTH_DISCONNECT_ENABLED: "false" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(Object.keys(r.vars).sort(), [...REQUIRED_ENV].sort());
+});
+
+// 재발 방지 대조: 서버가 읽는 이름(assemble.mjs의 따옴표 이름 전부)과 스크립트의 목록·환경 파일 쓰기가 같아야 한다.
+test("서버가 읽는 OAuth 환경변수 이름 전부가 배포 스크립트의 목록과 환경 파일 쓰기에 있다", () => {
+  const assembleSrc = fs.readFileSync(path.join(ROOT, "server", "oauth", "assemble.mjs"), "utf8");
+  const serverNames = [...new Set([...assembleSrc.matchAll(/"(OAUTH_[A-Z_]+)"/g)].map((m) => m[1]))].sort();
+  const sh = fs.readFileSync(SCRIPT, "utf8");
+  const m = /SERVER_ENV_NAMES=\(([^)]*)\)/.exec(sh);
+  assert.ok(m, "SERVER_ENV_NAMES 목록이 스크립트에 없다");
+  assert.deepEqual(m[1].trim().split(/\s+/).sort(), serverNames);
+  for (const n of serverNames) assert.ok(sh.includes(`"${n}":`), `${n}: 환경 파일에 쓰지 않는다`);
+});
