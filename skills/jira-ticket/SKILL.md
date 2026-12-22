@@ -206,9 +206,13 @@ edits, `검토해줘`, or `계속해`. Rejected, missing, or stale approval leav
 
 ### Standing scope (RPL-225): Task only, on the §8.3 path
 
-Inputs go on `start` only: `approval_level` (`careful`|`report`|`delegate`) and `authority` (`{kind: "standing_scope", authority_ref, scope}`). The runtime supplies them; Core trusts only runtime-supplied values. A missing or unknown `approval_level` is treated as `careful`.
+Inputs go on `start` only: `approval_level` and `authority`.
 
-- Per-Preview approval is skipped only when every check holds: RPL Task (10010), §8.3 effective, non-empty `authority_ref` and `scope`, duplicate search `none`, Metadata valid, request ID still available, `approval_level` not `careful`, and not Target mode.
+- Level: the entry point resolves the configured level with the same policy as the CLI (`HARNESS_APPROVAL_LEVEL`, then the profile) and caps the request to the stricter of the two. A request can only lower the configured level. A missing or unknown request is `careful`. Search re-applies the cap, so editing the saved state cannot raise it.
+- Authority is structured: `{kind: "standing_scope", requester, project: "RPL", issue_type: "Task", action: "create", scope, revocation, authority_ref}`. `authority_ref` is a DEC number or a Jira comment ID (for example `RPL-225 comment 12140`). It must equal `metadata.task_83.authority_ref`, and `task_83.authority_kind` must be `standing_scope`.
+- Core checks form, required fields, and the match only. It cannot verify that the Owner actually gave the instruction. That trust sits with the authority record and the runtime.
+
+- Per-Preview approval is skipped only when every check holds: RPL Task (10010), not a sub-issue (`sub_issue`), §8.3 effective, structured authority valid, no write restriction (`write_restricted` or `read_only` on the metadata, or `write_restricted` on the authority), duplicate search `none` on the first result after Start, Metadata valid, request ID still available, the Start checks re-run right before approval, `approval_level` not `careful`, and not Target mode.
 - The synthetic approval passes the same checks as a per-Preview approval (Preview hash, consumption ledger, request ID reservation, Metadata recheck). Evidence shows `approval_source: standing_scope` and `authority_ref`.
 - An approval object carrying `authority`, `source`, or `authority_ref` is refused. Standing approval is created only by the Search-stage decision.
 - `approval_level` and `authority` are inside the Preview hash. Changing either invalidates an earlier approval.
