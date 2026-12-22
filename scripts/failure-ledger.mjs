@@ -9,7 +9,7 @@ import {
   evaluateFailure,
   FailureLedgerError,
   LEDGER_FILE,
-  recordApproachChange,
+  recordApproachChangeInLedgers,
   recordClear,
   recordFailure,
   renderCriticalReport,
@@ -95,9 +95,16 @@ function resolveLedgers(cwdValue) {
   // git hook이 넘긴 GIT_DIR 등이 남아 있으면 anchor에서도 원래 worktree로 읽혀 장부가 다시 갈라진다.
   for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]) delete process.env[name];
   const cwd = path.resolve(cwdValue ?? process.cwd());
-  const anchor = resolveLedgerAnchor(cwd);
-  const fileOf = dir => resolveUserLocalStateLocation(dir, LEDGER_FILE).filePath;
-  return { anchor, legacy: fileOf(anchor) === fileOf(cwd) ? null : cwd };
+  try {
+    const anchor = resolveLedgerAnchor(cwd);
+    const fileOf = dir => resolveUserLocalStateLocation(dir, LEDGER_FILE).filePath;
+    return { anchor, legacy: fileOf(anchor) === fileOf(cwd) ? null : cwd };
+  } catch (error) {
+    if (/^(?:ledger_anchor_|repository_)/.test(error?.code ?? "")) {
+      process.stderr.write("기록되지 않았습니다. 일반 clone의 작업 폴더를 --cwd로 지정하세요.\n");
+    }
+    throw error;
+  }
 }
 
 // 예전 장부가 막고 있으면 공유 장부가 ALLOW여도 막는다(cross-runtime-codex-run.mjs의 게이트와 같은 방식).
@@ -171,13 +178,7 @@ function run(argv) {
         newStrategy: values["new-strategy"],
         ref: requireValue(values, "ref"),
       };
-      const { anchor, legacy } = ledgers();
-      // 예전 장부가 막고 있으면 거기에도 전략 변경을 남겨야 풀린다. CHECKPOINT·중복 전략은 그쪽 규칙대로 거부된다.
-      // 공유 장부가 CHECKPOINT면 아래 기록이 거부되므로 예전 장부는 건드리지 않는다.
-      if (legacy && evaluateFailure(anchor, input).status !== "CHECKPOINT" && isBlocked(evaluateFailure(legacy, input))) {
-        recordApproachChange(legacy, input);
-      }
-      const result = recordApproachChange(anchor, input);
+      const result = recordApproachChangeInLedgers(ledgers(), input);
       process.stdout.write(`approach-change 기록 완료 (seq ${result.seq}, key ${result.invariant_key})\n`);
       return 0;
     }

@@ -732,6 +732,67 @@ check("[RPL-534 worktree 공유] 예전 worktree별 파일의 STOP·CHECKPOINT�
   assert.equal(readEvents().length, count, "예전 파일이 손상되면 기록 전에 멈춘다");
 });
 
+// 예전 파일에 STOP(전략 A, B)을 만들고 그 worktree의 상태를 읽는 도구를 돌려준다.
+function legacyStop(name) {
+  const worktree = addWorktree(name);
+  const scope = `${name}:task`;
+  const key = "legacy:partial";
+  for (const strategy of ["전략 A", "전략 B"]) {
+    recordFailure(worktree, { scope, source: "review", invariantKey: key, strategy }, gateOptions);
+  }
+  const legacyFile = resolveUserLocalStateLocation(worktree, LEDGER_FILE, gateOptions).filePath;
+  return {
+    worktree, scope, key, legacyFile,
+    legacyText: () => fs.readFileSync(legacyFile, "utf8"),
+    change: strategy => changeAt(worktree, scope, key, strategy),
+    evaluate: () => cliAt(worktree, ["evaluate", "--scope", scope, "--invariant-key", key]).status,
+  };
+}
+
+check("[RPL-534 전략 변경] 공유 장부와 예전 파일 중 하나라도 거부하면 양쪽 모두 바뀌지 않고 계속 막는다", () => {
+  const { worktree, scope, key, legacyText, change, evaluate } = legacyStop("reject-worktree");
+  assert.equal(recordReview(worktree, scope, key, "전략 C").status, 2);
+  const before = [readRawLedger(), legacyText()];
+  // 전략 C는 공유 장부만, 전략 A는 예전 파일만 이미 시도한 전략이다.
+  for (const strategy of ["전략 C", "전략 A"]) {
+    const rejected = change(strategy);
+    assert.equal(rejected.status, 1, rejected.stdout);
+    assert.match(rejected.stderr, /approach_change_duplicate_strategy/);
+    assert.equal(evaluate(), 2, `${strategy} 거부 뒤에도 막혀 있어야 한다`);
+    assert.deepEqual([readRawLedger(), legacyText()], before, `${strategy} 거부는 아무것도 쓰지 않는다`);
+  }
+  assert.equal(change("전략 D").status, 0);
+  assert.equal(evaluate(), 0);
+});
+
+check("[RPL-534 전략 변경] 예전 파일 쓰기만 실패하면 계속 막고, 같은 명령을 다시 실행하면 회복한다", () => {
+  const { worktree, scope, key, legacyFile, legacyText, change, evaluate } = legacyStop("partial-worktree");
+  const before = legacyText();
+  // 자식 CLI에서 예전 파일로 바꿔 넣는 마지막 단계만 실패시킨다.
+  const fault = path.join(temporaryRoot, "fail-legacy-publish.mjs");
+  fs.writeFileSync(fault, `import fs from "node:fs";
+const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  if (to === ${JSON.stringify(legacyFile)}) throw Object.assign(new Error("injected"), { code: "EIO" });
+  return rename(from, to);
+};
+`);
+  const partial = spawnSync(process.execPath, ["--import", fault, cli, "approach-change", "--scope", scope,
+    "--invariant-key", key, "--by", "o", "--reason", "r", "--new-strategy", "전략 C", "--ref", "ref", "--cwd", worktree],
+  { encoding: "utf8", env: process.env });
+  assert.equal(partial.status, 1, partial.stdout);
+  assert.match(partial.stderr, /approach_change_partial.*공유 장부에는 기록했지만.*state_publish_failed.*다시 실행/);
+  assert.equal(legacyText(), before);
+  assert.equal(evaluate(), 2);
+  const changes = () => readEvents().filter(event => event.scope === scope && event.kind === "approach_change").length;
+  assert.equal(changes(), 1);
+
+  const retried = change("전략 C");
+  assert.equal(retried.status, 0, retried.stderr);
+  assert.equal(changes(), 1, "공유 장부에는 다시 쓰지 않는다");
+  assert.equal(evaluate(), 0);
+});
+
 check("[RPL-534 worktree 공유] git hook 환경 변수가 있어도 공유 장부에 기록하고, 위치를 정할 수 없으면 멈춘다", () => {
   const worktree = addWorktree("hook-worktree");
   const hookEnv = { ...process.env, GIT_DIR: path.join(repository, ".git", "worktrees", "hook-worktree") };
@@ -747,6 +808,7 @@ check("[RPL-534 worktree 공유] git hook 환경 변수가 있어도 공유 장�
     const result = recordReview(cwd, "no.anchor", "anchor:none", "1");
     assert.equal(result.status, 1, result.stdout);
     assert.match(result.stderr, /ledger_anchor_unavailable/);
+    assert.match(result.stderr, /기록되지 않았습니다. 일반 clone의 작업 폴더를 --cwd로 지정하세요/);
   }
 });
 
