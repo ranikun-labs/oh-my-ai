@@ -552,7 +552,7 @@ export function recordApproachChange(cwd, input = {}, options = {}) {
   const newStrategy = requiredOneLine("new_strategy", input.newStrategy, 300);
   const ref = requiredOneLine("ref", input.ref, 300);
   const location = locate(cwd, options);
-  const { stored } = appendEvent(location, scope, {
+  const { stored } = (options.checkOnly === true ? checkAppend : appendEvent)(location, scope, {
     kind: "approach_change",
     ts: new Date().toISOString(),
     scope,
@@ -576,7 +576,7 @@ export function recordApproachChange(cwd, input = {}, options = {}) {
       );
     }
   });
-  return { status: "RECORDED", kind: "approach_change", seq: stored.seq, scope, invariant_key: key };
+  return { status: options.checkOnly === true ? "CHECKED" : "RECORDED", kind: "approach_change", seq: stored.seq, scope, invariant_key: key };
 }
 
 /**
@@ -681,4 +681,50 @@ export function renderSameKeyScopeWarning(cwds, input = {}, options = {}) {
   const rest = others.length > MAX_WARNED_SCOPES ? ` 외 ${others.length - MAX_WARNED_SCOPES}개` : "";
   return `같은 원인 키(${key})의 실패가 다른 범위에도 있습니다: ${shown}${rest}. `
     + "범위가 다르면 반복으로 세지 않습니다. 같은 원인이면 그 범위로 다시 기록하세요.";
+}
+
+// appendEvent와 같은 순서로 거부 조건만 확인하고 쓰지 않는다(recordApproachChange의 checkOnly 전용).
+function checkAppend(location, scope, event, guard) {
+  return withPhysicalStateLock(location, () => {
+    const state = loadState(location);
+    if (guard) guard(state);
+    if (state.events.filter(item => item.scope === scope).length >= MAX_EVENTS_PER_SCOPE) {
+      throw fail("scope_entry_limit", `scope 장부가 상한(${MAX_EVENTS_PER_SCOPE}건)에 도달해 새 기록을 막았습니다. Owner 수동 복구 절차 필요`);
+    }
+    return { stored: { seq: null, ...event }, state };
+  });
+}
+
+/**
+ * RPL-534: 전략 변경을 공유 장부(anchor)와 지금 worktree의 예전 장부(legacy)에 함께 적용한다.
+ * 먼저 양쪽을 읽기만으로 검사해 하나라도 거부하면 아무것도 쓰지 않는다. 그다음 공유 장부, 예전 장부 순서로 쓴다.
+ * 둘째 쓰기가 실패하면 예전 장부의 STOP이 남아 이 worktree는 계속 막힌다. 같은 명령을 다시 실행하면 남은 쪽만 쓴다.
+ */
+export function recordApproachChangeInLedgers({ anchor, legacy }, input = {}, options = {}) {
+  if (!legacy) return recordApproachChange(anchor, input, options);
+  const checkOnly = { ...options, checkOnly: true };
+  if (evaluateFailure(legacy, input, options).status === "ALLOW") {
+    try {
+      recordApproachChange(legacy, input, checkOnly);
+    } catch (error) {
+      // 막고 있지 않은 예전 장부에는 쓰지 않으므로 상한은 상관없다.
+      if (error?.code !== "scope_entry_limit") throw error;
+    }
+    return recordApproachChange(anchor, input, options);
+  }
+  // 지난 실행이 공유 장부에만 쓰고 끝났는지 본다. 그 뒤 새 실패가 있으면 일반 규칙(중복 전략 거부)을 따른다.
+  const current = evaluateFailure(anchor, input, options);
+  const alreadyInAnchor = current.occurrences === 0 && current.approach_change !== null
+    && typeof input.newStrategy === "string"
+    && normalizeStrategy(current.approach_change.new_strategy) === normalizeStrategy(input.newStrategy);
+  if (!alreadyInAnchor) recordApproachChange(anchor, input, checkOnly);
+  recordApproachChange(legacy, input, checkOnly);
+  const written = alreadyInAnchor ? null : recordApproachChange(anchor, input, options);
+  try {
+    const legacyWritten = recordApproachChange(legacy, input, options);
+    return written ?? legacyWritten;
+  } catch (error) {
+    throw fail("approach_change_partial", "일부만 기록됐습니다. 공유 장부에는 기록했지만 이 worktree의 예전 장부에는 "
+      + `기록을 확인하지 못했습니다(${error?.code ?? "unknown"}). 원인을 해결한 뒤 같은 명령을 다시 실행하세요.`);
+  }
 }
