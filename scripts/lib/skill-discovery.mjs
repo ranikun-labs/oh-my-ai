@@ -5,6 +5,7 @@
 //
 //   node scripts/lib/skill-discovery.mjs --list [--root <dir>] [--tier core|library] [--format paths|json|names]
 //   node scripts/lib/skill-discovery.mjs --check [--root <dir>]
+//   node scripts/lib/skill-discovery.mjs --missing-core [--root <dir>]   (필수인데 원본이 없는 ID. 모두 있으면 출력 없음)
 //   node scripts/lib/skill-discovery.mjs --resolve <id> [--root <dir>]   (절대 Source 디렉터리 1개 출력)
 //
 // Tier(Core/Library) 분류의 단일 원본은 이 파일이다. 우선순위:
@@ -274,7 +275,7 @@ function parseArgs(argv) {
   const opts = { mode: null, root: DEFAULT_REPO_ROOT, format: "paths", tier: "all" };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--list" || arg === "--check") {
+    if (arg === "--list" || arg === "--check" || arg === "--missing-core") {
       opts.mode = arg.slice(2);
     } else if (arg === "--resolve") {
       if (!argv[i + 1]) throw new Error("--resolve requires a skill id");
@@ -301,7 +302,7 @@ function parseArgs(argv) {
       throw new Error(`unknown argument: ${arg}`);
     }
   }
-  if (!opts.mode) throw new Error("usage: skill-discovery.mjs (--list [--tier core|library] [--format paths|json|names] | --check | --resolve <id>) [--root <dir>]");
+  if (!opts.mode) throw new Error("usage: skill-discovery.mjs (--list [--tier core|library] [--format paths|json|names] | --check | --missing-core | --resolve <id>) [--root <dir>]");
   if (!["paths", "json", "names"].includes(opts.format)) throw new Error("--format must be paths, json or names");
   if (![...TIERS, "all"].includes(opts.tier)) throw new Error("--tier must be core, library or all");
   return opts;
@@ -336,6 +337,11 @@ function main(argv) {
 
   if (opts.mode === "check") {
     console.log(`skill-discovery: OK (${result.skills.length} skills)`);
+    return 0;
+  }
+  // 필수(Core)인데 원본이 없는 ID. --list 는 발견된 Skill만 보여 주므로 설치기·점검은 이 목록으로 누락을 안다.
+  if (opts.mode === "missing-core") {
+    for (const { id, present } of coreIdsOf(result)) if (!present) console.log(id);
     return 0;
   }
   const shown = result.skills.filter(skill => opts.tier === "all" || skill.tier === opts.tier);
