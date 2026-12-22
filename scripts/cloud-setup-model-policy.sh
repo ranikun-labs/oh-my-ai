@@ -2,14 +2,16 @@
 # RPL-414: cloud session start. Installs the Owner-approved model policy without a TTY.
 # Never fails the session start: every problem is reported as a skip and the script exits 0.
 # Fail-closed still holds: a skip leaves the active policy unchanged, and the guard denies execution
-# when no active policy exists. Approval = the file committed on the trusted source's branch
+# when no active policy exists. Approval = the exact commit SHA the Owner approved on the trusted source's branch
 # (see docs/contracts/model-policy.md, "Non-interactive approved install").
 # Trusted source: registered with `model-policy.mjs trust-source` or set by OH_MY_AI_POLICY_TRUSTED_SOURCE.
 # No trusted source -> skip. The branch comes from that source only; no caller picks the ref.
+# Approved commit (RPL-475): OH_MY_AI_POLICY_APPROVED_SHA or approved_sha in policy-source.json. This script only reads
+# it. Missing or different from the trusted tip -> denied (INSTALL_SHA_MISSING / INSTALL_SHA_MISMATCH), active policy kept.
 # Policy repo: AI_INSTRUCTIONS_DIR (when set, only that), else the first git repository among the sibling
 # ai-instructions, $CLAUDE_PROJECT_DIR/ai-instructions and /home/user/ai-instructions.
-# Policy file: AI_INSTRUCTIONS_POLICY_FILE, else policy/model-policy.json when the trusted ref has it, else the v5.3 file.
-# RPL-502: the install reads a temporary detached worktree of the trusted ref, because the user's checkout can be on
+# Policy file: AI_INSTRUCTIONS_POLICY_FILE, else policy/model-policy.json when the approved commit has it, else the v5.3 file.
+# RPL-502: the install reads a temporary detached worktree of the approved commit, because the user's checkout can be on
 # a branch without the approved file. That checkout, its branch and its index are never touched.
 set -u
 export GIT_TERMINAL_PROMPT=0
@@ -49,10 +51,14 @@ FETCH=(git -C "$POLICY_REPO" fetch --quiet origin "+refs/heads/${BRANCH}:${REF}"
 if command -v timeout >/dev/null 2>&1; then FETCH=(timeout 60 "${FETCH[@]}"); fi
 "${FETCH[@]}" >/dev/null 2>&1 || skip "git fetch origin +refs/heads/${BRANCH} failed (offline or no access); active policy unchanged"
 
+# No worktree and no install before the fetched tip is exactly the approved commit. install-approved checks it again.
+APPROVED_SHA="$(node "$ROOT/scripts/model-policy.mjs" approved-commit --policy-repo "$POLICY_REPO" 2>&1)" \
+  || skip "install denied: $APPROVED_SHA; active policy unchanged"
+
 POLICY_FILE="${AI_INSTRUCTIONS_POLICY_FILE:-}"
 if [ -z "$POLICY_FILE" ]; then
   POLICY_FILE="policy/model-policy.v5.3.json"
-  if git -C "$POLICY_REPO" cat-file -e "${REF}:policy/model-policy.json" 2>/dev/null; then POLICY_FILE="policy/model-policy.json"; fi
+  if git -C "$POLICY_REPO" cat-file -e "${APPROVED_SHA}:policy/model-policy.json" 2>/dev/null; then POLICY_FILE="policy/model-policy.json"; fi
 fi
 
 # The unique directory name is also the worktree's name in the repository, so concurrent runs do not share one.
@@ -65,8 +71,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 0' HUP INT TERM
 # The repository's own post-checkout hook is for the user's checkouts, not for this internal copy.
-git -C "$POLICY_REPO" -c core.hooksPath=/dev/null worktree add --quiet --detach "$WORKTREE" "$REF" >/dev/null 2>&1 \
-  || skip "cannot create a temporary worktree of ${REF}; active policy unchanged"
+git -C "$POLICY_REPO" -c core.hooksPath=/dev/null worktree add --quiet --detach "$WORKTREE" "$APPROVED_SHA" >/dev/null 2>&1 \
+  || skip "cannot create a temporary worktree of ${APPROVED_SHA}; active policy unchanged"
 
 OUT="$(node "$ROOT/scripts/model-policy.mjs" install-approved --policy-repo "$WORKTREE" --file "$POLICY_FILE" 2>&1)"
 RC=$?

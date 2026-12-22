@@ -10,7 +10,8 @@
 //   model-policy.mjs rollback
 //   model-policy.mjs trust-source --repo-url URL --branch B          (TTY-confirmed; registers the trusted policy source, RPL-414)
 //   model-policy.mjs trusted-source --policy-repo DIR [--field NAME] (prints the trusted branch when origin matches, RPL-414)
-//   model-policy.mjs install-approved --policy-repo DIR --file REL_PATH [--capabilities-file REL] (non-interactive; source = trusted source only, RPL-414; capabilities RPL-395)
+//   model-policy.mjs approved-commit --policy-repo DIR               (prints the approved SHA when the fetched trusted tip is exactly it, RPL-475)
+//   model-policy.mjs install-approved --policy-repo DIR --file REL_PATH [--capabilities-file REL] (non-interactive; source = trusted source at the Owner-approved SHA only, RPL-414/RPL-475; capabilities RPL-395)
 // check without --runtime-capabilities reads the installed runtime-capabilities.json (RPL-395); absent -> RUNTIME_UNSUPPORTED.
 // Path rules (docs/contracts/model-policy.md):
 //   validate / diff / check  -> OH_MY_AI_MODEL_POLICY if set, else the default location (dry, never execution)
@@ -20,11 +21,11 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   applyPolicy, describeActivePolicy, diffPolicies, readPolicyFile, resolveDryPolicy, resolveDryPolicyPath,
-  installApprovedPolicy, resolveModelSelection, rollbackPolicy, checkTrustedSource, trustSource, readInstalledCapabilities,
+  installApprovedPolicy, resolveModelSelection, rollbackPolicy, checkTrustedSource, checkApprovedCommit, trustSource, readInstalledCapabilities,
   loadExecutionPolicy, parseInstant, resolveDefaultSelection, RISK_LEVELS, REVIEW_GRADES, REVIEWER_ROLE,
 } from "./lib/model-policy.mjs";
 
-const USAGE = "usage: model-policy.mjs status [--show-approver] | validate [FILE] [--runtime-capabilities F] | check --role R --model M --effort E --mode X [--provider P] [--runtime-capabilities F] | default --role R --runtime RT (--risk low|medium|high | --grade low|standard|high|gate|expert) [--at ISO] | diff CANDIDATE | apply CANDIDATE | rollback | install-approved --policy-repo DIR --file REL_PATH [--capabilities-file REL] | trust-source --repo-url URL --branch B | trusted-source --policy-repo DIR [--field NAME]";
+const USAGE = "usage: model-policy.mjs status [--show-approver] | validate [FILE] [--runtime-capabilities F] | check --role R --model M --effort E --mode X [--provider P] [--runtime-capabilities F] | default --role R --runtime RT (--risk low|medium|high | --grade low|standard|high|gate|expert) [--at ISO] | diff CANDIDATE | apply CANDIDATE | rollback | install-approved --policy-repo DIR --file REL_PATH [--capabilities-file REL] | trust-source --repo-url URL --branch B | trusted-source --policy-repo DIR [--field NAME] | approved-commit --policy-repo DIR";
 
 const BOOLEAN_FLAGS = new Set(["show-approver"]);
 
@@ -200,7 +201,7 @@ function main(argv, env = process.env) {
     return outcome.code === "APPLIED" ? 0 : 1;
   }
   if (command === "install-approved") {
-    // Non-interactive by design: no TTY gate. The approval is the committed file on the trusted branch.
+    // Non-interactive by design: no TTY gate. The approval is the Owner-approved commit SHA on the trusted branch.
     if (!flags["policy-repo"] || !flags.file || !onlyFlags(flags, ["policy-repo", "file", "capabilities-file"])) {
       process.stderr.write(USAGE + "\n");
       return 2;
@@ -224,6 +225,13 @@ function main(argv, env = process.env) {
     }
     print(outcome);
     return outcome.status === "ALLOW" ? 0 : 1;
+  }
+  if (command === "approved-commit") {
+    if (!flags["policy-repo"] || !onlyFlags(flags, ["policy-repo"])) { process.stderr.write(USAGE + "\n"); return 2; }
+    const outcome = checkApprovedCommit(env, { policyRepo: flags["policy-repo"] });
+    if (outcome.status !== "ALLOW") { print(outcome); return 1; }
+    process.stdout.write(outcome.approved_sha + "\n");
+    return 0;
   }
   if (command === "trust-source") {
     if (!flags["repo-url"] || !flags.branch || !onlyFlags(flags, ["repo-url", "branch"])) { process.stderr.write(USAGE + "\n"); return 2; }

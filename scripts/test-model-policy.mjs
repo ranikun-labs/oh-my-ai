@@ -957,9 +957,20 @@ function installIso(name, { source = ENV_SOURCE } = {}) {
   return iso;
 }
 
-function installCli(fx, env, { file = REL, repo = fx.repo, extra = [] } = {}) {
+// RPL-475: install fixtures approve the current trusted tip unless a test says otherwise.
+// approvedSha: undefined -> current tip of origin/<trusted branch> (when it exists), null -> no approval in the env.
+const APPROVED_ENV = "OH_MY_AI_POLICY_APPROVED_SHA";
+function approvalEnv(repo, env, approvedSha) {
+  if (approvedSha === null) return {};
+  if (approvedSha !== undefined) return { [APPROVED_ENV]: approvedSha };
+  const branch = String(env[TRUSTED_ENV] ?? "").split("@")[1] || "dev";
+  const tip = spawnSync("git", ["-C", repo, "rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}^{commit}`], { encoding: "utf8", env: FIXTURE_GIT_ENV });
+  return tip.status === 0 ? { [APPROVED_ENV]: tip.stdout.trim() } : {};
+}
+
+function installCli(fx, env, { file = REL, repo = fx.repo, extra = [], approvedSha } = {}) {
   const args = [CLI, "install-approved", "--policy-repo", repo, "--file", file, ...extra];
-  const out = spawnSync(process.execPath, args, { encoding: "utf8", env: { PATH: process.env.PATH, ...env } });
+  const out = spawnSync(process.execPath, args, { encoding: "utf8", env: { PATH: process.env.PATH, ...env, ...approvalEnv(repo, env, approvedSha) } });
   let json = null;
   try { json = JSON.parse(out.stdout); } catch { json = null; }
   return { status: out.status, json, stdout: out.stdout, stderr: out.stderr };
@@ -1128,7 +1139,7 @@ check("FX-MP-043 cloud-setup-model-policy.sh: skip (exit 0) when repo missing, n
   assert.match(noSource.stdout, /skip/);
   assert.equal(fs.existsSync(iso.defaultFile), false, "no trusted source means nothing is installed");
 
-  const ok = runCloud({ HOME: iso.env.HOME, XDG_CONFIG_HOME: iso.env.XDG_CONFIG_HOME, [TRUSTED_ENV]: ENV_SOURCE, AI_INSTRUCTIONS_DIR: fx.repo });
+  const ok = runCloud({ HOME: iso.env.HOME, XDG_CONFIG_HOME: iso.env.XDG_CONFIG_HOME, [TRUSTED_ENV]: ENV_SOURCE, [APPROVED_ENV]: git(fx.repo, ["rev-parse", "origin/dev"]), AI_INSTRUCTIONS_DIR: fx.repo });
   assert.equal(ok.status, 0, ok.stdout + ok.stderr);
   assert.match(ok.stdout, /INSTALLED/);
   assert.equal(JSON.parse(fs.readFileSync(iso.defaultFile, "utf8")).policy_version, "v1");
@@ -1812,6 +1823,7 @@ check("FX-MP-080 RPL-142: ohmyai models default reaches the same command", () =>
 const CLOUD_FILES = ["scripts/cloud-setup-model-policy.sh", "scripts/model-policy.mjs", "scripts/lib/model-policy.mjs"];
 const runCloudSetup = (iso, extra = {}, script = path.join(root, CLOUD_FILES[0])) =>
   spawnSync("bash", [script], { encoding: "utf8", env: { ...FIXTURE_GIT_ENV, ...iso.env, ...extra } });
+const approve = fx => ({ [APPROVED_ENV]: git(fx.repo, ["rev-parse", "refs/remotes/origin/dev"]) });
 const checkoutState = repo => [["rev-parse", "HEAD"], ["symbolic-ref", "HEAD"], ["status", "--porcelain"], ["diff", "--cached", "--name-only"],
   ["worktree", "list", "--porcelain"], ["for-each-ref", "refs/heads"]].map(args => git(repo, args));
 // Moves the clone to a branch without the policy file, plus a staged and an untracked user file.
@@ -1832,7 +1844,7 @@ check("FX-MP-081 RPL-502: cloud setup installs the approved file while the check
   const iso = installIso("cloud-worktree");
   const tmp = path.join(sandbox, "cloud-worktree-tmp");
   fs.mkdirSync(tmp);
-  const r = runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, TMPDIR: tmp });
+  const r = runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, TMPDIR: tmp, ...approve(fx) });
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /"INSTALLED"/);
   assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), fx.text);
@@ -1840,7 +1852,7 @@ check("FX-MP-081 RPL-502: cloud setup installs the approved file while the check
   assert.deepEqual(fs.readdirSync(tmp), [], "the temporary worktree is removed");
   // Removed after a refused install too, and nothing replaces the active policy.
   pushRemoteVersion(fx, jsonText(draftOf(basePolicy({ policy_version: "v2", previous_version: "v1" }))));
-  const denied = runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, TMPDIR: tmp });
+  const denied = runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, TMPDIR: tmp, ...approve(fx) });
   assert.equal(denied.status, 0);
   assert.match(denied.stdout, /POLICY_NOT_APPROVED/);
   assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), fx.text);
@@ -1854,14 +1866,14 @@ check("FX-MP-082 RPL-502: policy file order is the explicit file, policy/model-p
   // Only in the working copy: not on the trusted ref, so the v5.3 file is still used.
   fs.writeFileSync(path.join(fx.repo, NEW_REL), jsonText(basePolicy({ policy_version: "local-only" })));
   const fallback = installIso("cloud-file-fallback");
-  assert.equal(runCloudSetup(fallback, { AI_INSTRUCTIONS_DIR: fx.repo }).status, 0);
+  assert.equal(runCloudSetup(fallback, { AI_INSTRUCTIONS_DIR: fx.repo, ...approve(fx) }).status, 0);
   assert.equal(version(fallback), "old");
   pushRemoteVersion(fx, jsonText(basePolicy({ policy_version: "new", previous_version: "old" })), NEW_REL);
   const preferred = installIso("cloud-file-preferred");
-  assert.equal(runCloudSetup(preferred, { AI_INSTRUCTIONS_DIR: fx.repo }).status, 0);
+  assert.equal(runCloudSetup(preferred, { AI_INSTRUCTIONS_DIR: fx.repo, ...approve(fx) }).status, 0);
   assert.equal(version(preferred), "new");
   const explicit = installIso("cloud-file-explicit");
-  assert.equal(runCloudSetup(explicit, { AI_INSTRUCTIONS_DIR: fx.repo, AI_INSTRUCTIONS_POLICY_FILE: REL }).status, 0);
+  assert.equal(runCloudSetup(explicit, { AI_INSTRUCTIONS_DIR: fx.repo, AI_INSTRUCTIONS_POLICY_FILE: REL, ...approve(fx) }).status, 0);
   assert.equal(version(explicit), "old");
 });
 
@@ -1878,17 +1890,17 @@ check("FX-MP-083 RPL-502: repo lookup is AI_INSTRUCTIONS_DIR only when set, else
   const version = iso => JSON.parse(fs.readFileSync(iso.defaultFile, "utf8")).policy_version;
 
   const viaProject = installIso("cloud-lookup-project-env");
-  const r = runCloudSetup(viaProject, { CLAUDE_PROJECT_DIR: project.base }, script);
+  const r = runCloudSetup(viaProject, { CLAUDE_PROJECT_DIR: project.base, ...approve(project) }, script);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(version(viaProject), "project");
 
   const sibling = policyRepoFixture("cloud-lookup-install", jsonText(basePolicy({ policy_version: "sibling" })));
   const viaSibling = installIso("cloud-lookup-sibling-env");
-  runCloudSetup(viaSibling, { CLAUDE_PROJECT_DIR: project.base }, script);
+  runCloudSetup(viaSibling, { CLAUDE_PROJECT_DIR: project.base, ...approve(sibling) }, script);
   assert.equal(version(viaSibling), "sibling");
 
   const only = installIso("cloud-lookup-only");
-  const missing = runCloudSetup(only, { AI_INSTRUCTIONS_DIR: path.join(sandbox, "nope"), CLAUDE_PROJECT_DIR: project.base }, script);
+  const missing = runCloudSetup(only, { AI_INSTRUCTIONS_DIR: path.join(sandbox, "nope"), CLAUDE_PROJECT_DIR: project.base, ...approve(project) }, script);
   assert.equal(missing.status, 0);
   assert.match(missing.stdout, /skip/);
   assert.equal(fs.existsSync(only.defaultFile), false, "a set AI_INSTRUCTIONS_DIR never falls through to another repo");
@@ -1896,7 +1908,7 @@ check("FX-MP-083 RPL-502: repo lookup is AI_INSTRUCTIONS_DIR only when set, else
   // The found repo must still be the trusted one: no install and no fall through to the next candidate.
   git(sibling.repo, ["remote", "set-url", "origin", "https://example.invalid/attacker/policy.git"]);
   const refused = installIso("cloud-lookup-mismatch");
-  const m = runCloudSetup(refused, { CLAUDE_PROJECT_DIR: project.base }, script);
+  const m = runCloudSetup(refused, { CLAUDE_PROJECT_DIR: project.base, ...approve(project) }, script);
   assert.equal(m.status, 0);
   assert.match(m.stdout, /INSTALL_SOURCE_INVALID/);
   assert.equal(fs.existsSync(refused.defaultFile), false);
@@ -1912,10 +1924,145 @@ check("FX-MP-084 RPL-502: concurrent cloud setups on one repo end with the appro
   const iso = installIso("cloud-concurrent");
   const script = path.join(root, CLOUD_FILES[0]);
   const r = spawnSync("bash", ["-c", "for i in 1 2 3 4; do bash \"$0\" & done; wait", script],
-    { encoding: "utf8", env: { ...FIXTURE_GIT_ENV, ...iso.env, AI_INSTRUCTIONS_DIR: fx.repo } });
+    { encoding: "utf8", env: { ...FIXTURE_GIT_ENV, ...iso.env, ...approve(fx), AI_INSTRUCTIONS_DIR: fx.repo } });
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), fx.text);
   assert.deepEqual(checkoutState(fx.repo), before);
+});
+
+// ---------- RPL-475: only the exact commit the Owner approved is installed ----------
+const SOURCE_NAME = "policy-source.json";
+const OTHER_SHA = "a".repeat(40);
+const tipOf = fx => git(fx.repo, ["rev-parse", "refs/remotes/origin/dev"]);
+const writeSource = (iso, extra = {}) => writeJson(path.join(iso.dir, SOURCE_NAME), { schema_version: 1, remote_url: FX_SLUG, branch: "dev", ...extra });
+const dirBytes = dir => Object.fromEntries(fs.readdirSync(dir).sort().map(name => [name, fs.readFileSync(path.join(dir, name), "utf8")]));
+const policyV = (version, previous = null) => jsonText(basePolicy({ policy_version: version, previous_version: previous }));
+
+check("FX-MP-085 RPL-475: without an approved SHA the trusted tip is INSTALL_SHA_MISSING; nothing written (CLI and cloud script)", () => {
+  const fx = policyRepoFixture("sha-missing", policyV("v1"));
+  const iso = installIso("sha-missing");
+  const r = installCli(fx, iso.env, { approvedSha: null });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(r.json.code, "INSTALL_SHA_MISSING");
+  const cloud = runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo });
+  assert.equal(cloud.status, 0, "session start never fails");
+  assert.match(cloud.stdout, /INSTALL_SHA_MISSING/);
+  assert.equal(fs.existsSync(iso.defaultFile), false);
+});
+
+check("FX-MP-086 RPL-475: a short, long, non-hex, branch or tag value is INSTALL_SHA_MISSING in env and in policy-source.json", () => {
+  const fx = policyRepoFixture("sha-format", policyV("v1"));
+  const sha = tipOf(fx);
+  git(fx.repo, ["tag", "approved"]);
+  for (const bad of [sha.slice(0, 12), sha.slice(0, 39), `${sha}0`, `${sha.slice(0, 39)}g`, "dev", "origin/dev", "approved", "HEAD"]) {
+    const iso = installIso("sha-format-env");
+    assert.equal(installCli(fx, iso.env, { approvedSha: bad }).json.code, "INSTALL_SHA_MISSING", bad);
+    const isoFile = installIso("sha-format-file");
+    writeSource(isoFile, { approved_sha: bad });
+    assert.equal(installCli(fx, isoFile.env, { approvedSha: null }).json.code, "INSTALL_SHA_MISSING", `file ${bad}`);
+    assert.equal(fs.existsSync(iso.defaultFile) || fs.existsSync(isoFile.defaultFile), false);
+  }
+});
+
+check("FX-MP-087 RPL-475: the matching SHA installs from env, file or both; env and file that disagree are INSTALL_SHA_MISMATCH", () => {
+  const fx = policyRepoFixture("sha-match", policyV("v1"));
+  const sha = tipOf(fx);
+  for (const [via, envSha, fileSha] of [["env", sha.toUpperCase(), undefined], ["file", null, sha], ["both", sha, sha]]) {
+    const iso = installIso(`sha-match-${via}`);
+    if (fileSha) writeSource(iso, { approved_sha: fileSha });
+    const r = installCli(fx, iso.env, { approvedSha: envSha });
+    assert.equal(r.json.code, "INSTALLED", r.stdout + r.stderr);
+    assert.equal(r.json.approved_sha, sha);
+    assert.equal(r.json.approved_sha_via, via);
+  }
+  const iso = installIso("sha-disagree");
+  writeSource(iso, { approved_sha: OTHER_SHA });
+  assert.equal(installCli(fx, iso.env, { approvedSha: sha }).json.code, "INSTALL_SHA_MISMATCH");
+  assert.equal(fs.existsSync(iso.defaultFile), false);
+});
+
+check("FX-MP-088 RPL-475: a newer tip, an ancestor approval or another branch's commit is INSTALL_SHA_MISMATCH; the installed files stay byte-identical, no archive", () => {
+  const fx = policyRepoWithCaps("sha-moved", jsonText(reviewerPolicy("v1")), jsonText(capsOk()));
+  const approved = tipOf(fx);
+  const iso = installIso("sha-moved");
+  assert.equal(installCli(fx, iso.env, { approvedSha: approved }).json.code, "INSTALLED");
+  const before = dirBytes(iso.dir);
+  // An unrelated commit moves the tip as well: the rule is the exact commit, not "the policy did not change".
+  pushRemoteVersion(fx, "# unrelated\n", "docs/unrelated.md");
+  const unrelated = installCli(fx, iso.env, { approvedSha: approved });
+  assert.equal(unrelated.status, 1);
+  assert.equal(unrelated.json.code, "INSTALL_SHA_MISMATCH");
+  pushRemoteVersion(fx, jsonText(reviewerPolicy("v2", "v1")));
+  assert.equal(installCli(fx, iso.env, { approvedSha: approved }).json.code, "INSTALL_SHA_MISMATCH");
+  assert.equal(installCli(fx, iso.env, { approvedSha: OTHER_SHA }).json.code, "INSTALL_SHA_MISMATCH");
+  const cloud = runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, [APPROVED_ENV]: approved });
+  assert.equal(cloud.status, 0);
+  assert.match(cloud.stdout, /INSTALL_SHA_MISMATCH/);
+  assert.equal(runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo }).status, 0);
+  assert.deepEqual(dirBytes(iso.dir), before);
+  // The Owner approves the new tip: the same script installs it.
+  assert.match(runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, ...approve(fx) }).stdout, /"INSTALLED"/);
+  assert.equal(readPolicyFile(iso.defaultFile).policy.policy_version, "v2");
+});
+
+check("FX-MP-089 RPL-475: the cloud script creates no worktree before the approved SHA equals the tip", () => {
+  const fx = policyRepoFixture("sha-no-worktree", policyV("v1"));
+  // git wrapper that records every worktree call, then runs the real git.
+  const bin = path.join(sandbox, "sha-no-worktree-bin");
+  const calls = path.join(sandbox, "sha-no-worktree-calls");
+  const realGit = spawnSync("bash", ["-c", "command -v git"], { encoding: "utf8", env: { PATH: process.env.PATH } }).stdout.trim();
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "git"), `#!/bin/bash\ncase " $* " in *" worktree add "*) echo "$*" >> "${calls}";; esac\nexec "${realGit}" "$@"\n`, { mode: 0o755 });
+  const PATH = `${bin}:${process.env.PATH}`;
+  const iso = installIso("sha-no-worktree");
+  for (const extra of [{}, { [APPROVED_ENV]: OTHER_SHA }]) runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, PATH, ...extra });
+  assert.equal(fs.existsSync(calls), false, "no worktree for a refused approval");
+  runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, PATH, ...approve(fx) });
+  const added = fs.readFileSync(calls, "utf8").trim().split("\n");
+  assert.equal(added.length, 1);
+  assert.ok(added[0].endsWith(` ${tipOf(fx)}`), "the worktree is created at the approved SHA, not at a moving ref");
+});
+
+check("FX-MP-090 RPL-475: trust-source never writes an approved SHA and drops an old one, so the next install is refused and the policy kept", () => {
+  const fx = policyRepoFixture("sha-retrust", policyV("v1"));
+  const iso = installIso("sha-retrust", { source: null });
+  writeSource(iso, { approved_sha: tipOf(fx) });
+  assert.equal(installCli(fx, iso.env, { approvedSha: null }).json.code, "INSTALLED");
+  const before = fs.readFileSync(iso.defaultFile, "utf8");
+  assert.equal(trustSource(iso.env, { remoteUrl: FX_URL, branch: "dev", isTTY: true, confirm: () => true }).code, "TRUSTED");
+  assert.equal("approved_sha" in JSON.parse(fs.readFileSync(path.join(iso.dir, SOURCE_NAME), "utf8")), false);
+  assert.equal(installCli(fx, iso.env, { approvedSha: null }).json.code, "INSTALL_SHA_MISSING");
+  assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), before);
+});
+
+check("FX-MP-091 RPL-475: no repository file that runs at setup or session start sets an approval input", () => {
+  for (const rel of ["Makefile", "setup.sh", ".claude/settings.json", "claude/settings.json", "codex/hooks.json", CLOUD_FILES[0]]) {
+    const file = path.join(root, rel);
+    if (!fs.existsSync(file)) continue;
+    assert.doesNotMatch(fs.readFileSync(file, "utf8"), /OH_MY_AI_POLICY_(?:APPROVED_SHA|TRUSTED_SOURCE)["']?\s*[=:]\s*\S/, rel);
+  }
+});
+
+check("FX-MP-092 RPL-475: status shows installed_commit of the installed policy; UNKNOWN when unrecorded or changed by another path", () => {
+  const fx = policyRepoFixture("sha-status", policyV("v1"));
+  const iso = installIso("sha-status");
+  const first = tipOf(fx);
+  installCli(fx, iso.env);
+  const commit = () => describeActivePolicy(iso.env).installed_commit;
+  assert.equal(commit(), first);
+  assert.equal(JSON.parse(runCli(["status"], iso.env).stdout).installed_commit, first);
+  // Same policy bytes at a newly approved commit: already installed, and the record follows the approval.
+  pushRemoteVersion(fx, "# unrelated\n", "docs/unrelated.md");
+  assert.equal(installCli(fx, iso.env).json.code, "ALREADY_INSTALLED");
+  assert.equal(commit(), tipOf(fx));
+  assert.notEqual(commit(), first);
+  const candidate = path.join(sandbox, "sha-status", "v2.json");
+  writeJson(candidate, basePolicy({ policy_version: "v2", previous_version: "v1" }));
+  assert.equal(applyPolicy(iso.env, candidate, { isTTY: true, confirm: () => true }).code, "APPLIED");
+  assert.equal(commit(), "UNKNOWN", "apply does not come from an approved commit");
+  const bare = isolatedEnv("sha-status-bare");
+  writeJson(bare.defaultFile, basePolicy());
+  assert.equal(describeActivePolicy(bare.env).installed_commit, "UNKNOWN");
 });
 
 let passed = 0;
