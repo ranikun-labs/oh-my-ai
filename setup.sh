@@ -306,6 +306,49 @@ runtime_status() {
   fi
 }
 
+# Codex 전역 지시문이 Codex가 읽는 자리에 놓였는지만 본다(파일 상태). Codex가 실제로 읽었는지·모델이 따르는지는 판정하지 않는다.
+# 실제 Codex 홈은 CODEX_HOME 이고, 그 안의 AGENTS.override.md(빈 파일 제외)가 AGENTS.md 보다 먼저 쓰인다.
+codex_instruction_state() {
+  codex_home="${CODEX_HOME:-$CODEX_DIR}"
+  if grep -q '[^[:space:]]' "$codex_home/AGENTS.override.md" 2>/dev/null; then
+    printf '%s\n' "override"
+  elif same_managed_path "$REPO/AGENTS.md" "$codex_home/AGENTS.md" || cmp -s "$REPO/AGENTS.md" "$codex_home/AGENTS.md"; then
+    printf '%s\n' "installed"
+  elif [ "$codex_home" != "$CODEX_DIR" ]; then
+    printf '%s\n' "other-home"
+  elif [ -e "$codex_home/AGENTS.md" ]; then
+    printf '%s\n' "own-file"
+  else
+    printf '%s\n' "missing"
+  fi
+}
+
+# "configured" 는 CLI·Hook·work-start Skill 만 본 결과다. 지시문이 빠졌으면 성공으로 읽히지 않게 partial 로 표시한다(종료 코드는 그대로).
+codex_status_label() {
+  if [ "$1" = "configured" ] && [ "$(codex_instruction_state)" != "installed" ]; then
+    printf '%s\n' "partial (CLI, hooks and work-start skill are ready; oh-my-ai instructions are not installed)"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+report_codex_instructions() {
+  state="$(codex_instruction_state)"
+  codex_home="${CODEX_HOME:-$CODEX_DIR}"
+  # 설치기가 아는 것은 Installed 뿐이다. 나머지는 추측하지 않고 확인 안 함으로 둔다.
+  installed="yes"
+  [ "$state" = "installed" ] || installed="no ($state)"
+  say "Codex instructions: Installed=$installed, Loaded=NOT_CHECKED, Compliant=NOT_RUN, Enforced=NOT_CHECKED"
+  case "$state" in
+    override) say "      $codex_home/AGENTS.override.md takes precedence over AGENTS.md; your file was preserved" ;;
+    own-file) say "      $codex_home/AGENTS.md is not the oh-my-ai file; it was preserved. To use both, copy the rules you want from $REPO/AGENTS.md yourself (hand-merged rules are not detected)" ;;
+    other-home) say "      CODEX_HOME=$codex_home has no oh-my-ai AGENTS.md; this installer writes to CODEX_DIR=$CODEX_DIR" ;;
+    missing) say "      $codex_home/AGENTS.md is missing; run make install-shared" ;;
+  esac
+  say "      Loaded: run in your project (no model call): codex debug prompt-input hello"
+  say "      Enforced: only trusted hooks can block an action, instructions cannot; see the safe-hook section of oh-my-ai doctor"
+}
+
 install_runtime_hooks() {
   runtime="$1"
   source="$2"
@@ -408,7 +451,11 @@ report_runtime_readiness() {
   esac
   case "$status" in
     configured)
-      say "$runtime_label: configured"
+      if [ "$runtime" = "codex" ]; then
+        say "$runtime_label: $(codex_status_label configured)"
+      else
+        say "$runtime_label: configured"
+      fi
       if [ "$runtime" = "codex" ]; then
         say "      trust: unverified — review the installed hook in Codex /hooks; oh-my-ai does not auto-approve trust"
       fi
@@ -709,6 +756,7 @@ doctor() {
   say "=== Runtime readiness ==="
   report_runtime_readiness claude
   report_runtime_readiness codex
+  report_codex_instructions
   hook_path="$(git_hook_path 2>/dev/null || true)"
   if [ -n "$hook_path" ]; then
     hook_dir="$(dirname "$hook_path")"
@@ -794,7 +842,8 @@ install_shared() {
   claude_status="$(runtime_status claude)"
   codex_status="$(runtime_status codex)"
   say "Claude: $claude_status"
-  say "Codex: $codex_status"
+  say "Codex: $(codex_status_label "$codex_status")"
+  report_codex_instructions
   if [ "$claude_status" = "incomplete" ] && [ "$(runtime_hooks_enabled_status claude "$CLAUDE_DIR/settings.json")" = "disabled" ]; then
     say "      Claude hooks are disabled by $CLAUDE_DIR/settings.json (disableAllHooks=true); preserving the setting"
   fi

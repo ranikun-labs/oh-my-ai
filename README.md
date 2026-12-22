@@ -503,6 +503,17 @@ make doctor-strict   # 위와 동일한 점검을 하되, 문제 발견 시 exit
 
 `doctor-strict`는 CLI, Runtime별 필수 Hook, `work-start` Skill, `harness-event`, Hook 활성화 상태와 설치된 Public Engine Entry를 모두 확인한다. Public Entry가 현재 source의 실행 가능한 `scripts/work-start.sh` 또는 Skill 계약으로 이어지지 않으면 Runtime은 `incomplete`이며 strict는 실패한다. Codex trust 미확인만으로는 strict를 실패시키지 않지만 `/hooks`의 수동 검토는 별도로 필요하다. `doctor-strict`가 실패해도 원인이 이 레포가 만들지 않은 기존 dangling link라면, 그 실패는 이 레포의 결함이 아니라 Host Pre-existing 상태다. `make doctor`로 원인을 먼저 구분한다.
 
+`Codex: configured`는 CLI·Hook·`work-start` Skill과 전역 지시문 파일이 제자리에 있다는 뜻이다. 지시문이 빠졌으면(개인 `AGENTS.md`·`AGENTS.override.md`가 있거나 `CODEX_HOME`이 다른 곳) `Codex: partial`로 표시한다. 개인 파일은 바꾸지 않고 종료 코드도 그대로다.
+
+`Codex instructions:` 줄은 네 상태를 나눠 보여 준다. 설치기가 판정하는 것은 Installed뿐이고, 나머지는 추측하지 않는다.
+
+| 상태 | 뜻 | 표시 |
+|---|---|---|
+| Installed (설치됨) | 전역 지시문이 Codex가 읽는 자리에 있다 | `yes` / `no (이유)` |
+| Loaded (전달됨) | Codex가 잘림 없이 실제로 읽었다 | `NOT_CHECKED`. 작업할 저장소에서 `codex debug prompt-input hello`(모델 호출 없음)로 직접 본다 |
+| Compliant (정책 준수) | 모델이 규칙대로 행동한다 | `NOT_RUN` |
+| Enforced (강제됨) | 훅이 위반 동작을 실제로 막는다. 지시문만으로는 막지 못한다 | `NOT_CHECKED`. 등록 조건은 `oh-my-ai doctor`의 "안전 훅 보장" 절, 신뢰는 Codex `/hooks`에서 본다 |
+
 정상 설치의 Runtime 상태는 `configured`다. `disableAllHooks: true`(Claude) 또는 `~/.codex/config.toml`의 `[features] hooks = false`(Codex)는 정의된 Hook을 실행하지 않으므로 `incomplete`와 non-zero로 처리하며, 설치기는 해당 사용자 설정을 자동 변경하지 않는다. Codex는 CLI에서 Hook trust를 신뢰성 있게 읽을 수 없어 `trust: unverified`로 표시한다. 설치 후 Codex `/hooks`에서 Hook을 직접 검토·승인해야 한다.
 
 ### Release Notes
