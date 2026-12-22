@@ -78,6 +78,22 @@ const blocked = [
   "git 10>o push origin dev",
   "git -C . {fd}>o push origin dev",
   "10>o gh pr merge 1",
+  "bash -c '10>o git push origin dev'",
+  // 쉼표가 든 중괄호 전개는 fd가 아니라 원격·refspec 단어다
+  "git push {origin,}>o +feat/RPL-1-x",
+  "git push {origin,feat/RPL-1-a}>o +feat/RPL-1-b",
+  "git push {origin,}>o :",
+  "git push {origin,}<o +feat/RPL-1-x",
+  "git push {origin,}<o :",
+  // 옵션 값·환경 대입에 든 `git`은 명령이 아니다
+  "sudo -u git env 10>o git push origin dev",
+  "env A=/srv/git B=1 10>o git push origin dev",
+  "sudo -u git timeout 5 10>o git push origin dev",
+  "sudo -u git env 10>o git push -f origin feat/RPL-1-x",
+  "env -C /srv/git A=1 10>o git push origin dev",
+  // `--` 뒤 인용된 단어는 출력 연결이 아니다
+  "git push -- '<x' +feat/RPL-1-x",
+  "git push -- origin 'refs/heads/a>*:refs/heads/*'",
   // RPL-499: dev 는 통합 브랜치라 직접 push 도 차단한다(master·main과 같은 계약)
   "git push origin dev",
   "git push origin HEAD:dev",

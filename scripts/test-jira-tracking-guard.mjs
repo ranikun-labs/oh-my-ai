@@ -1042,6 +1042,10 @@ for (const cloud of [false, true]) {
   // The refusal is a decision with guidance, not a guard fault.
   const expanded = jiraPreToolUsePayload(bash("git push origin HEAD:feat/RPL-1-$X"), { options });
   if (!denied(expanded) || !/리터럴 브랜치 이름/u.test(expanded.hookSpecificOutput.permissionDecisionReason)) nameFailures.push(`expanded name (cloud=${cloud}): ${JSON.stringify(expanded)}`);
+  for (const command of ["git push $FLAGS origin HEAD:feat/RPL-1-x", "git push $REMOTE feat/x", "git push $REMOTE"]) {
+    const reason = jiraPreToolUsePayload(bash(command), { options })?.hookSpecificOutput?.permissionDecisionReason ?? "";
+    if (!/셸 변수·치환이 있어 대상을 확정할 수 없습니다/u.test(reason)) nameFailures.push(`expansion note (cloud=${cloud}): ${command}: ${reason}`);
+  }
   for (const command of redirectAllowed) if (refused(command)) nameFailures.push(`redirect (cloud=${cloud}) must pass: ${command}`);
   for (const command of redirectDenied) if (!refused(command)) nameFailures.push(`redirect (cloud=${cloud}) must be denied: ${command}`);
 }

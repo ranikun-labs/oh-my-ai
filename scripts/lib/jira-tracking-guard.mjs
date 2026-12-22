@@ -123,23 +123,16 @@ function readBacktick(s, start) {
   return { body: s.slice(start, j), end: j + 1 };
 }
 
-// Whether `word`, ending right before the `>` at s[i], is a file descriptor: bare digits or `{name}`, unquoted and standing alone.
-// `x2>f` or `'2'>f` keeps its 2 as an argument.
-function isDescriptor(s, i, word) {
-  if (s[i] !== ">" || word === null || !/^(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\})$/u.test(word)) return false;
-  const start = i - word.length;
-  return s.slice(start, i) === word && (start === 0 || /[\s;|&()]/u.test(s[start - 1]));
-}
-
-// Whether these words already name a git subcommand, so a later word is an argument of it.
-function hasGitSubcommand(words) {
-  const git = words.findIndex(token => baseName(token) === "git");
-  if (git === -1) return false;
-  for (let k = git + 1; k < words.length; k += 1) {
-    if (GIT_OPTS_WITH_VALUE.has(words[k])) k += 1;
-    else if (!words[k].startsWith("-")) return true;
-  }
-  return false;
+// RPL-392: an output redirection with a descriptor of two or more digits, or `{name}`, reads two ways. bash takes `10>file` as a
+// redirection; dash, and parseShellCommands below, take `10` as a word. A guard judges both readings and refuses when either one is
+// refused, so the added reading can only add refusals. The bash reading is the same text with each such descriptor written as `1`,
+// which the parser settles. Quoted text is rewritten too (`bash -c '10>x ...'`); the text as written is always judged as well.
+const WIDE_DESCRIPTOR = /(^|[\s;|&()"'`])(?:[0-9]{2,}|\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]\s]*\])?\})(?=>)/gu;
+export function denyEitherReading(command, judge) {
+  const asWritten = judge(command);
+  if (asWritten?.hookSpecificOutput?.permissionDecision === "deny") return asWritten;
+  const asBash = command.replace(WIDE_DESCRIPTOR, (_, before) => `${before}1`);
+  return asBash === command ? asWritten : (judge(asBash) ?? asWritten);
 }
 
 // Returns { commands: string[][], bodies: string[], terminators: string[] }. Words are dequoted.
@@ -150,8 +143,6 @@ function hasGitSubcommand(words) {
 // parser cannot settle (expansion in the file name, no file name, process substitution) is kept as one extra word at the END of
 // its command, so a push still sees it as a refspec and is refused (fail closed). A command with --no-verify keeps all of its
 // redirections the same way: that combination was refused before, and leaving it out must not open it.
-// A descriptor of two or more digits, or `{name}`, is dropped before the git subcommand, so the push behind it is seen. After the
-// subcommand it stays in place as one word (`10>file`): dash reads it as an argument, and the push is judged as strictly as before.
 // push-guard uses the same option, so both guards judge the same words. It is off by default (ci-watch reads the plain words).
 export function parseShellCommands(input, { dropRedirects = false } = {}) {
   const s = String(input ?? "");
@@ -161,15 +152,10 @@ export function parseShellCommands(input, { dropRedirects = false } = {}) {
   let words = [];
   let word = null;
   let redirect = null; // redirection still waiting for its file name, as text
-  let redirectInPlace = false; // the pending redirection stays a word where it was written (see above)
   let redirects = []; // finished redirections of the current command: { text, settled }
   const endWord = () => {
     if (word === null) return;
     if (redirect === null) words.push(word);
-    else if (redirectInPlace) {
-      words.push(redirect + word.replaceAll(DYN, "$"));
-      if (word.includes(DYN)) words.dynamicRedirect = true;
-    }
     // The expansion mark is shown as "$": a NUL in a branch name makes the later git lookup throw, and a guard fault allows the call.
     else redirects.push({ text: redirect + word.replaceAll(DYN, "$"), settled: !word.includes(DYN), dynamic: word.includes(DYN) });
     redirect = null;
@@ -189,14 +175,14 @@ export function parseShellCommands(input, { dropRedirects = false } = {}) {
   let i = 0;
   while (i < s.length) {
     const c = s[i];
-    // A `<`-led operator (`<>`) or a quoted `{name}` before `>` is not settled here: it stays a word, as before.
-    if (dropRedirects && (c === ">" || (c === "&" && s[i + 1] === ">")) && (isDescriptor(s, i, word) || !/<$|^\{.*\}$/u.test(word ?? ""))) {
+    // A `<`-led operator (`<>`) or a `{name}>` prefix is not settled here: it stays a word, as before.
+    if (dropRedirects && (c === ">" || (c === "&" && s[i + 1] === ">")) && !/<$|^\{.*\}$/u.test(word ?? "")) {
       const op = /^(?:&>>|&>|>>|>\||>&|>)/u.exec(s.slice(i, i + 3))[0];
-      const isFd = redirect === null && isDescriptor(s, i, word);
+      // Only one bare digit, standing alone right before `>`, is a file descriptor. `x2>f` or `'2'>f` keeps its 2 as an argument.
+      const isFd = c === ">" && redirect === null && /^[0-9]$/u.test(word ?? "") && /^(?:|[\s;|&()])[0-9]$/u.test(s.slice(Math.max(0, i - 2), i));
       const fd = isFd ? word : "";
       if (isFd) word = null;
       endRedirect();
-      redirectInPlace = fd.length > 1 && hasGitSubcommand(words);
       redirect = fd + op;
       i += op.length;
       continue;
@@ -1221,7 +1207,7 @@ export function evaluatePreToolUse(event, options = {}) {
   const toolName = event?.tool_name;
   const input = event?.tool_input && typeof event.tool_input === "object" ? event.tool_input : {};
 
-  if (toolName === "Bash") return evaluateBashCommand(event, input, options);
+  if (toolName === "Bash") return denyEitherReading(String(input.command ?? ""), command => evaluateBashCommand(event, command, options));
   if (!optedIn(event, options)) return null;
 
   if (isJiraCreateTool(toolName)) return evaluateJiraCreateArgs(input);
@@ -1243,8 +1229,7 @@ export function evaluatePreToolUse(event, options = {}) {
 // RPL-166 review: each guarded call is judged in the repository it targets (its marker, its branch and its key), not the hook cwd.
 // RPL-371: a key clears a call only from its branch or from its own PR title/body (target.prText). Command text outside
 // those positions (commit messages, `# comments`, `echo RPL-1;`, another call's arguments) never clears anything.
-function evaluateBashCommand(event, input, options) {
-  const command = String(input.command ?? "");
+function evaluateBashCommand(event, command, options) {
   const targets = guardedTargets(command, event?.cwd || process.cwd());
   const cloud = isCloudSession(options);
   const warnings = [];
@@ -1253,6 +1238,9 @@ function evaluateBashCommand(event, input, options) {
   const hookEnforced = () => optedIn(event, options)
     || isEnforcedContext(resolveGuardContext({ cwd: event?.cwd || process.cwd(), gitDir: null, workTree: null }, {}), cloud);
   for (const target of targets) {
+    // RPL-392: an expansion in the remote or option place shifts the words, so the reason below may name the wrong word. Say why.
+    const expansionNote = target.action === "git push" && target.remote?.includes(DYN)
+      ? " 원격·옵션 자리에 셸 변수·치환이 있어 대상을 확정할 수 없습니다. 변수 대신 값을 직접 적으세요." : "";
     // RPL-392: the branch-name rule runs first, in enforced repositories (opted in, or cloud in a Ranikun repository), before the key checks.
     const nameCtx = target.unverified ? null : resolveCallContext(target, options);
     // RPL-392 (R10): a context that cannot be fixed is refused in a cloud session, and in an enforced target. The hook's directory
@@ -1286,14 +1274,14 @@ function evaluateBashCommand(event, input, options) {
     // RPL-392 (round 8, Owner-approved direction "대상을 명시한 push만 허용"): a push into a managed repository names its remote and
     // branch refspec. An implicit push (no refspec) is refused; the destination is never inferred for a managed repository.
     if (nameCtx && target.action === "git push" && target.implicit && isEnforcedContext(nameCtx, cloud)) {
-      return deny("관리 대상 저장소로 가는 push는 remote와 브랜치 refspec을 명시해야 합니다 (RPL-392). 예: git push -u origin feat/RPL-1-x:feat/RPL-1-x");
+      return deny(`관리 대상 저장소로 가는 push는 remote와 브랜치 refspec을 명시해야 합니다 (RPL-392). 예: git push -u origin feat/RPL-1-x:feat/RPL-1-x${expansionNote}`);
     }
     if (nameCtx && target.action === "git push" && nameCtx.implicitUnresolved && isEnforcedContext(nameCtx, cloud)) {
       return deny("push 대상(remote·브랜치)을 확정할 수 없어 차단합니다 (RPL-392). 추적 대상이 없는 암묵적 push입니다. 명시적 remote와 refspec으로 다시 실행하세요. 예: git push -u origin feat/RPL-1-x:feat/RPL-1-x");
     }
     if (nameCtx && BRANCH_RULE_ACTIONS.has(target.action) && isEnforcedContext(nameCtx, cloud)) {
       for (const verdict of branchNameVerdicts(target, nameCtx)) {
-        if (verdict.deny) return deny(verdict.deny);
+        if (verdict.deny) return deny(verdict.deny + expansionNote);
         warnings.push(verdict.warn);
       }
     }
@@ -1328,7 +1316,7 @@ function evaluateBashCommand(event, input, options) {
     }
     if (missing.length) {
       const shown = missing.map(branch => branch || "(확인 불가)").join(", ");
-      return deny(`연결된 RPL 키가 없어 ${target.action}(대상 브랜치: ${shown})를 차단합니다 (RPL-166). 브랜치명 또는 명령(PR 제목·본문)에 RPL 키가 있어야 합니다. ${TICKET_CHOICE_HINT}`);
+      return deny(`연결된 RPL 키가 없어 ${target.action}(대상 브랜치: ${shown})를 차단합니다 (RPL-166). 브랜치명 또는 명령(PR 제목·본문)에 RPL 키가 있어야 합니다. ${TICKET_CHOICE_HINT}${expansionNote}`);
     }
   }
   return warnings.length ? { systemMessage: warnings.join("\n") } : null;
