@@ -2066,6 +2066,56 @@ check("FX-MP-092 RPL-475: status shows installed_commit of the installed policy;
   assert.equal(describeActivePolicy(bare.env).installed_commit, "UNKNOWN");
 });
 
+check("FX-MP-093 RPL-475: a skipped version stays refused, and status and default show the drift without changing the selection", () => {
+  const caps = defaultCaps();
+  const fx = policyRepoWithCaps("sha-skip", policyV("v1"), jsonText(caps));
+  const iso = installIso("sha-skip");
+  assert.equal(installCli(fx, iso.env).json.code, "INSTALLED");
+  const read = env => [JSON.parse(runCli(["status"], env).stdout), JSON.parse(runCli(["default", ...WRITER_ARGS], env).stdout)];
+  const installed = tipOf(fx);
+  const same = read({ ...iso.env, [APPROVED_ENV]: installed });
+  for (const out of same) {
+    assert.equal(out.approval_drift, false);
+    assert.equal(out.installed_file, REL);
+    assert.equal("approval_warning" in out, false);
+  }
+  pushRemoteVersion(fx, policyV("v3", "v2"));
+  const before = dirBytes(iso.dir);
+  const refused = runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, ...approve(fx) });
+  assert.match(refused.stdout, /POLICY_INVALID/);
+  assert.deepEqual(dirBytes(iso.dir), before);
+  const drifted = read({ ...iso.env, ...approve(fx) });
+  for (const out of drifted) {
+    assert.equal(out.approval_drift, true);
+    assert.equal(out.installed_commit, installed);
+    assert.equal(out.approved_sha, tipOf(fx));
+    assert.match(out.approval_warning, /not from the approved commit/);
+  }
+  assert.equal(drifted[1].status, "ALLOW");
+  assert.deepEqual(drifted[1].requested, same[1].requested);
+  // Unknown on either side is not drift.
+  for (const out of read(iso.env)) assert.deepEqual([out.approved_sha, out.approval_drift], ["UNKNOWN", null]);
+  fs.rmSync(path.join(iso.dir, "policy-install.json"));
+  for (const out of read({ ...iso.env, ...approve(fx) })) assert.deepEqual([out.installed_commit, out.installed_file, out.approval_drift], ["UNKNOWN", "UNKNOWN", null]);
+  // Recovery: approve the intermediate release first, then the newest one.
+  pushRemoteVersion(fx, policyV("v2", "v1"));
+  assert.match(runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, ...approve(fx) }).stdout, /"INSTALLED"/);
+  pushRemoteVersion(fx, policyV("v3", "v2"));
+  assert.match(runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, ...approve(fx) }).stdout, /"INSTALLED"/);
+  assert.equal(read({ ...iso.env, ...approve(fx) })[0].approval_drift, false);
+});
+
+check("FX-MP-094 RPL-142: NO_DEFAULT names a role the policy does not define apart from a missing rule", () => {
+  const iso = defaultIso("default-unknown-role", basePolicy());
+  const ghost = runDefault(iso, ["--role", "ghost", "--runtime", "claude", "--risk", "low"]);
+  assert.equal(ghost.status, 1);
+  assert.equal(ghost.json.code, "NO_DEFAULT");
+  assert.deepEqual(ghost.json.reasons, ["role ghost is not defined in the policy"]);
+  const p = basePolicy();
+  p.roles.writer.default = [];
+  assert.match(pick(p, OV_START).reasons[0], /^no default for role writer/);
+});
+
 let passed = 0;
 const failures = [];
 for (const { name, fn } of cases) {

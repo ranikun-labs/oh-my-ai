@@ -469,6 +469,7 @@ export function selectDefault({ policy, role, runtime, risk, now = Date.now() } 
   }
   const rules = hasOwn(policy.roles, role) && isRecord(policy.roles[role]) ? list(policy.roles[role].default) : [];
   const matches = rules.filter(rule => ruleCovers(rule, runtime, risk));
+  if (!hasOwn(policy.roles, role)) return decision("DENY", "NO_DEFAULT", [`role ${role} is not defined in the policy`]);
   if (matches.length === 0) return decision("DENY", "NO_DEFAULT", [`no default for role ${role} runtime ${runtime} risk ${risk} (blocked, not substituted)`]);
   const rank = rule => (rule.runtime === runtime ? 2 : 0) * 10 + (rule.risk === risk ? 1 : 0);
   const best = [...matches].sort((a, b) => rank(b) - rank(a))[0];
@@ -687,7 +688,7 @@ export function describeActivePolicy(env = process.env, { showApprover = false, 
     policy_version: policy.policy_version,
     previous_version: policy.previous_version,
     previous_copy_available: archive !== null && fs.existsSync(archive),
-    installed_commit: readInstalledCommit(loaded.path),
+    ...describeApproval(env, loaded.path),
     evaluation_ref: policy.evaluation_ref ?? null,
     enabled_models: policy.models.filter(m => m.enabled === true).map(m => ({
       provider: m.provider,
@@ -1088,26 +1089,45 @@ export function checkApprovedCommit(env = process.env, { policyRepo } = {}) {
   });
 }
 
-// Which approved commit the installed policy came from, for status only (never read by a decision). The hash ties the
-// record to the policy bytes, so a later apply, rollback or manual edit makes it UNKNOWN instead of wrong.
+// Which approved commit and file the installed policy came from, for display only (never read by a decision). The hash
+// ties the record to the policy bytes, so a later apply, rollback or manual edit makes it UNKNOWN instead of wrong.
 export const INSTALL_RECORD_FILE = "policy-install.json";
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 
-function recordInstalledCommit(activePath, bytes, commit) {
-  const file = path.join(path.dirname(activePath), INSTALL_RECORD_FILE);
-  const text = jsonText({ schema_version: 1, commit, policy_sha256: sha256(bytes) });
+function recordInstall(activePath, bytes, { commit, file }) {
+  const target = path.join(path.dirname(activePath), INSTALL_RECORD_FILE);
+  const text = jsonText({ schema_version: 1, commit, file, policy_sha256: sha256(bytes) });
   try {
-    if (!fs.existsSync(file) || fs.readFileSync(file, "utf8") !== text) writeFileAtomic(file, text);
+    if (!fs.existsSync(target) || fs.readFileSync(target, "utf8") !== text) writeFileAtomic(target, text);
   } catch { /* the install itself succeeded; status then shows UNKNOWN or the earlier commit of the same bytes */ }
 }
 
-function readInstalledCommit(policyPath) {
+function readInstallRecord(policyPath) {
   try {
     const activePath = fs.realpathSync(policyPath);
     const record = JSON.parse(fs.readFileSync(path.join(path.dirname(activePath), INSTALL_RECORD_FILE), "utf8"));
-    if (FULL_SHA_RE.test(record.commit) && record.policy_sha256 === sha256(fs.readFileSync(activePath))) return record.commit;
+    if (FULL_SHA_RE.test(record.commit) && record.policy_sha256 === sha256(fs.readFileSync(activePath))) {
+      return { commit: record.commit, file: present(record.file) ? record.file : "UNKNOWN" };
+    }
   } catch { /* absent or unreadable record */ }
-  return "UNKNOWN";
+  return { commit: "UNKNOWN", file: "UNKNOWN" };
+}
+
+/**
+ * Installed policy against the Owner-approved commit, for `status` and `default` output. approval_drift is null unless
+ * both commits are known. Display only: it never changes a selection and nothing is repaired here.
+ */
+export function describeApproval(env, policyPath) {
+  const installed = readInstallRecord(policyPath);
+  const approved = resolveApprovedSha(env).sha ?? "UNKNOWN";
+  const drift = installed.commit === "UNKNOWN" || approved === "UNKNOWN" ? null : installed.commit !== approved;
+  return {
+    installed_commit: installed.commit,
+    installed_file: installed.file,
+    approved_sha: approved,
+    approval_drift: drift,
+    ...(drift === true ? { approval_warning: "the installed policy is not from the approved commit; the approved one was not installed (see the install log)" } : {}),
+  };
 }
 
 // ---------- runtime capabilities source (RPL-395) ----------
@@ -1330,7 +1350,7 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file, cap
   const capsSame = capsBytes === null ? capsCurrent === null : (capsCurrent !== null && capsCurrent.equals(capsBytes));
   const capsState = capsBytes === null ? "absent" : (capsSame ? "already_installed" : "installed");
   const withCaps = fields => {
-    recordInstalledCommit(activePath, approvedBytes, commit);
+    recordInstall(activePath, approvedBytes, { commit, file });
     return decision("ALLOW", fields.code, [], {
       ...fields.body, source, approved_by: policy.approved_by, capabilities: capsState,
       approved_sha: commit, approved_sha_via: approved.approved_sha_via,

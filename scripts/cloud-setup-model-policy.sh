@@ -69,14 +69,17 @@ if [ -z "$POLICY_FILE" ]; then
 fi
 
 # The unique directory name is also the worktree's name in the repository, so concurrent runs do not share one.
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/oh-my-ai-policy.XXXXXXXX")" || skip "cannot create a temporary directory; active policy unchanged"
-WORKTREE="$TMP_DIR/$(basename "$TMP_DIR")"
+# The trap is set first, so an interrupted run leaves nothing behind.
+TMP_DIR=""
 cleanup() {
-  git -C "$POLICY_REPO" worktree remove --force "$WORKTREE" >/dev/null 2>&1
+  [ -n "$TMP_DIR" ] || return 0
+  git -C "$POLICY_REPO" worktree remove --force "${WORKTREE:-$TMP_DIR}" >/dev/null 2>&1
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
 trap 'exit 0' HUP INT TERM
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/oh-my-ai-policy.XXXXXXXX")" || skip "cannot create a temporary directory; active policy unchanged"
+WORKTREE="$TMP_DIR/$(basename "$TMP_DIR")"
 # The repository's own post-checkout hook is for the user's checkouts, not for this internal copy.
 git -C "$POLICY_REPO" -c core.hooksPath=/dev/null worktree add --quiet --detach "$WORKTREE" "$APPROVED_SHA" >/dev/null 2>&1 \
   || skip "cannot create a temporary worktree of ${APPROVED_SHA}; active policy unchanged"
