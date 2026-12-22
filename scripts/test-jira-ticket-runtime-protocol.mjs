@@ -60,7 +60,7 @@ function createRequestFromSnapshot(snapshot) {
   ].join("\n");
   return {
     project: snapshot.project,
-    issue_type: snapshot.issue_type,
+    issue_type: snapshot.issue_type, issue_type_id: snapshot.create_metadata.issue_type_id,
     summary: snapshot.contract.Summary,
     description,
     assignee: snapshot.assignee,
@@ -89,7 +89,7 @@ let step = previewState();
 let approved = applyJiraPreviewApproval(step.state, { status: "approved", preview_id: step.state.preview_id });
 assert.equal(approved.required_action?.type, "jira.create_required");
 assert.deepEqual(approved.required_action.request, {
-  project: "RPL", issue_type: "Task", summary: "Runtime protocol ticket",
+  project: "RPL", issue_type: "Task", issue_type_id: "10010", summary: "Runtime protocol ticket",
   description: approved.required_action.request.description, assignee: "Park", priority: "High", labels: [],
 });
 for (const field of CONTRACT_FIELDS) assert.ok(approved.required_action.request.description.includes(`## ${field}\n`), `description missing ${field}`);

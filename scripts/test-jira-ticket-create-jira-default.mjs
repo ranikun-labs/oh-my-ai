@@ -184,24 +184,26 @@ await check("§8.3 종단: search→preview→승인→create→재조회", asyn
   assert.equal(report.verification_status, "verified");
   assert.equal(report.task_83_status, "created_and_read_back");
   // 요청의 모든 필드가 실제 Create 화면에 있어야 한다.
-  const sent = [...Object.keys(request).filter((key) => key !== "fields").map((key) => (key === "issue_type" ? "issuetype" : key)), ...Object.keys(request.fields)];
+  const sent = [...Object.keys(request).filter((key) => key !== "fields").map((key) => (["issue_type", "issue_type_id"].includes(key) ? "issuetype" : key)), ...Object.keys(request.fields)];
   assert.deepEqual(sent.filter((id) => !Object.hasOwn(task83Fixture.observed_task_fields, id)), [], "화면에 없는 필드를 보내지 않는다");
 });
 
-// 7) Legacy 단건: 실제 관측한 작업(10010) 형태와, 시작 날짜까지 필수라고 가정한 버그(10012) 형태.
-// 버그의 실제 Create 화면은 아직 조회하지 않았다. 아래 버그 형태는 가정이다.
-const PRODUCT = "customfield_10108", COMPONENT = "customfield_10109", START = "customfield_10015";
+// 7) Legacy·묶음: 실제 관측한 작업 화면은 Product·Component가 필수라 이 경로로 만들 수 없다(§8.3·유형별 활성화 계약 우회 금지).
+// 버그·리서치의 실제 Create 화면은 아직 조회하지 않았다. 작업과 같은 형태라고 가정한다.
+const PRODUCT = "customfield_10108", COMPONENT = "customfield_10109";
 const OPTIONS = { [PRODUCT]: { id: "10001", value: "Dev Harness" }, [COMPONENT]: { id: "10101", value: "Jira Workflow" } };
-const SENT = { [PRODUCT]: { id: "10001" }, [COMPONENT]: { id: "10101" } };
+const TYPE_IDS = { Task: "10010", Bug: "10012", Research: "10013" };
 const observedFields = () => structuredClone(task83Fixture.observed_task_fields);
-function legacyObserved(type, overrides = {}) {
-  const bug = type === "Bug", fields = observedFields();
-  if (bug) fields[START].required = true;
-  return {
-    ...structuredClone(task83Fixture.base_metadata), issue_type: type,
-    create_metadata: liveMetadata(fields, bug ? { issue_type: "Bug", issue_type_id: "10012" } : {}),
-    create_fields: { ...structuredClone(OPTIONS), ...(bug ? { [START]: "2026-12-22" } : {}) }, ...overrides,
-  };
+const legacyObserved = (type, overrides = {}) => ({
+  ...structuredClone(task83Fixture.base_metadata), issue_type: type,
+  create_metadata: liveMetadata(observedFields(), { issue_type: type, issue_type_id: TYPE_IDS[type] }), ...overrides,
+});
+// 가상의 화면: Product·Component가 필수가 아닌 Legacy 화면. 실제 RPL 작업 화면이 아니며, 공통 동작(화면에 없는 필드·400)만 확인한다.
+function legacyHypothetical(type) {
+  const metadata = legacyObserved(type);
+  delete metadata.create_metadata.fields[PRODUCT];
+  delete metadata.create_metadata.fields[COMPONENT];
+  return metadata;
 }
 const goodCreate = { tool_call_count: 1, ...task83Fixture.create_ok, summary: contract.Summary };
 async function runLegacy(metadata, create = async () => goodCreate) {
@@ -213,14 +215,14 @@ async function runLegacy(metadata, create = async () => goodCreate) {
   } });
   return { report, calls };
 }
-for (const [type, typeId] of [["Task", "10010"], ["Bug", "10012"]]) {
-  await check(`Legacy ${type} 종단: search→preview→승인→create→결과 확인`, async () => {
-    const { report, calls } = await runLegacy(legacyObserved(type));
-    assert.equal(calls.search, 1, report.allowed_next_step); assert.equal(calls.create, 1);
+for (const [type, typeId] of Object.entries(TYPE_IDS)) {
+  await check(`가상 Legacy 화면 ${type}: 유형 ID 전송, 화면에 없는 필드 제외·보고`, async () => {
+    const { report, calls } = await runLegacy(legacyHypothetical(type));
+    assert.equal(calls.create, 1, report.allowed_next_step);
     assert.equal(report.verification_status, "verified");
     const request = calls.requests[0];
     assert.equal(request.issue_type_id, typeId);
-    assert.deepEqual(request.fields, { ...SENT, ...(type === "Bug" ? { [START]: "2026-12-22" } : {}) });
+    assert.equal(Object.hasOwn(request, "fields"), false);
     for (const field of OFF_SCREEN) assert.equal(Object.hasOwn(request, field), false, `요청에 ${field} 없음`);
     assert.deepEqual(report.fields_not_sent, OFF_SCREEN, "빠진 입력을 최종 결과에 알린다");
   });
@@ -233,50 +235,59 @@ await check("§8.3 최종 결과에도 보내지 않은 입력 표시", async ()
   assert.deepEqual(report.fields_not_sent, ["assignee", "labels"], "넣지 않은 priority는 제외");
 });
 
-// AC3: Preview·승인 해시·payload 일치, 승인 뒤 변경 거부.
-const legacyPreview = () => {
-  const start = begin(legacyObserved("Bug"));
-  assert.equal(start.required_action?.type, "jira.search_required", start.report.allowed_next_step);
-  return applyJiraSearchResult(start.state, searchNone);
-};
-check("Legacy Preview에 필드 ID·옵션 ID·값·유형 ID 표시", () => {
-  const { preview } = legacyPreview().required_action;
-  assert.deepEqual(preview.create_fields, { ...OPTIONS, [START]: "2026-12-22" });
-  assert.equal(preview.create_metadata.issue_type_id, "10012");
-  assert.deepEqual(preview.fields_not_on_create_screen, OFF_SCREEN);
-});
-for (const [name, mutate] of [
-  ["날짜", (m) => { m.create_fields[START] = "2026-12-23"; }],
-  ["옵션(메타데이터에도 있는 다른 값)", (m) => { const other = { id: "10002", value: "Other" }; m.create_metadata.fields[PRODUCT].allowedValues.push(other); m.create_fields[PRODUCT] = other; }],
-  ["유형 ID", (m) => { m.create_metadata.issue_type_id = "10010"; }],
-]) check(`Legacy 승인 뒤 ${name} 변경 거부`, () => {
-  const shown = legacyPreview();
-  mutate(shown.state.metadata);
+// AC3: 승인 뒤 유형 ID가 바뀌면 거부하고, §8.3 요청에도 승인된 유형 ID를 싣는다.
+check("승인 뒤 유형 ID 변경 거부", () => {
+  const shown = applyJiraSearchResult(begin(legacyHypothetical("Bug")).state, searchNone);
+  assert.equal(shown.required_action.preview.create_metadata.issue_type_id, "10012");
+  shown.state.metadata.create_metadata.issue_type_id = "10010";
   const step = applyJiraPreviewApproval(shown.state, { status: "approved", preview_id: shown.state.preview_id });
   assert.equal(step.required_action, null);
   assert.equal(step.report.approval_status, "stale_or_missing");
 });
-
-// 잘못된 입력은 Search 전에 필드 이름과 함께 차단한다.
-for (const [name, fields, pattern, adjust] of [
-  ["허용 목록 밖 옵션", { ...OPTIONS, [PRODUCT]: { id: "99999", value: "Dev Harness" } }, /customfield_10108/],
-  ["옵션 ID와 값 불일치", { ...OPTIONS, [PRODUCT]: { id: "10001", value: "Other" } }, /customfield_10108/],
-  ["Component 누락", { [PRODUCT]: OPTIONS[PRODUCT] }, /customfield_10109/],
-  ["없는 날짜", { ...OPTIONS, [START]: "2026-02-30" }, /customfield_10015/, (f) => { f[START].required = true; }],
-  ["옵션 필드의 스키마 종류 불일치", OPTIONS, /customfield_10108/, (f) => { f[PRODUCT].schema = { type: "string" }; }],
-  ["필수가 아닌 필드 입력", { ...OPTIONS, [START]: "2026-12-22" }, /customfield_10015/],
-  ["지원하지 않는 필드 입력", { ...OPTIONS, customfield_10144: "x" }, /customfield_10144/],
-  ["지원하지 않는 필수 필드", OPTIONS, /customfield_10144/, (f) => { f.customfield_10144.required = true; }],
-  ["객체가 아닌 입력", [], /create_fields/],
-]) check(`Legacy 입력 차단: ${name}`, () => {
-  const metadata = legacyObserved("Task", { create_fields: structuredClone(fields) });
-  adjust?.(metadata.create_metadata.fields);
-  assertBlocked(metadata, pattern, name);
+check("§8.3 요청에 승인된 유형 ID 포함", () => {
+  const shown = applyJiraSearchResult(begin83(observedTask83()).state, searchNone);
+  const step = applyJiraPreviewApproval(shown.state, { status: "approved", preview_id: shown.state.preview_id });
+  assert.equal(step.required_action.request.issue_type_id, "10010");
 });
-check("§8.3에 Legacy create_fields를 섞으면 차단", () => {
+check("§8.3 표시용 Product와 실제 옵션이 다르면 차단", () => {
+  const step = begin83(observedTask83({}, { product: "Carelog" }));
+  assert.equal(step.required_action, null);
+  assert.match(step.report.allowed_next_step, /Product/);
+});
+
+// Legacy·묶음에 Product·Component를 넣어 §8.3·유형별 활성화 계약을 우회할 수 없다. Search 0.
+const bundleStart = (metadata) => handleJiraTicketBundleInput({ event: "bundle_start", runtime: "codex", capabilities, runtime_evidence, items: [{ contract, metadata }] });
+for (const type of Object.keys(TYPE_IDS)) for (const withInput of [true, false]) {
+  const name = `${type} Product·Component ${withInput ? "입력" : "미입력"}`;
+  const pattern = type === "Task" ? /§8\.3/ : /유형별 활성화 필요\(Owner 결정\)/;
+  const metadata = () => legacyObserved(type, withInput ? { create_fields: structuredClone(OPTIONS) } : {});
+  check(`Legacy 차단: ${name}`, () => assertBlocked(metadata(), pattern, name));
+  check(`묶음 차단: ${name}`, () => {
+    const step = bundleStart(metadata());
+    assert.equal(step.required_action, null);
+    assert.equal(step.report.search_attempted, false);
+    assert.match(step.report.item_problems[0].reason, pattern);
+  });
+}
+check("Product가 필수가 아닌 화면에서도 create_fields 입력은 차단", () =>
+  assertBlocked({ ...legacyHypothetical("Bug"), create_fields: OPTIONS }, /create_fields/, "create_fields"));
+check("§8.3에 create_fields를 섞으면 차단", () => {
   const step = begin83(observedTask83({}, { create_fields: OPTIONS }));
   assert.equal(step.required_action, null);
   assert.match(step.report.allowed_next_step, /create_fields/);
+});
+
+// hasDefaultValue 키가 없는 응답은 기본값 유무를 추측하지 않고 Search 전에 막는다.
+const withoutDefaultInfo = (fields) => Object.fromEntries(Object.entries(fields).map(([id, { hasDefaultValue, ...field }]) => [id, field]));
+check("hasDefaultValue 없는 응답: §8.3 Search 전 차단", () => {
+  const step = begin83(observedTask83(withoutDefaultInfo(observedFields())));
+  assert.equal(step.required_action, null);
+  assert.equal(step.report.search_attempted, false);
+});
+check("hasDefaultValue 없는 응답: Legacy Search 전 차단", () => {
+  const metadata = legacyHypothetical("Bug");
+  metadata.create_metadata.fields = withoutDefaultInfo(metadata.create_metadata.fields);
+  assertBlocked(metadata, /hasDefaultValue/, "hasDefaultValue 없음");
 });
 
 // AC4: Create가 호출된 뒤 돌아온 400은 원인을 분류하고 1회에서 멈춘다. 변경 0으로 단정하지 않는다.
@@ -284,7 +295,7 @@ for (const [message, category] of [["Product is required.", "required_field_miss
   ["Field 'x' cannot be set. It is not on the appropriate screen, or unknown.", "field_not_on_screen"],
   ["Option id 'x' is not valid", "invalid_field_value"]]) {
   await check(`Create 400 분류: ${category}, 재시도 없음`, async () => {
-    const { report, calls } = await runLegacy(legacyObserved("Task"), async () => {
+    const { report, calls } = await runLegacy(legacyHypothetical("Task"), async () => {
       throw Object.assign(new Error("Bad Request"), { http_status: 400, field_errors: { [PRODUCT]: message } });
     });
     assert.equal(calls.create, 1);
@@ -297,22 +308,21 @@ for (const [message, category] of [["Product is required.", "required_field_miss
   });
 }
 await check("Create 400 필드 정보 없음은 unclassified", async () => {
-  const { report, calls } = await runLegacy(legacyObserved("Task"), async () => ({ kind: "http_error", http_status: 400, tool_call_count: 1 }));
+  const { report, calls } = await runLegacy(legacyHypothetical("Task"), async () => ({ kind: "http_error", http_status: 400, tool_call_count: 1 }));
   assert.equal(calls.create, 1);
   assert.deepEqual(report.create_failure, { http_status: 400, categories: ["unclassified"], fields: {} });
 });
 
-// 묶음: Legacy와 같은 입력·검사를 쓴다. Epic은 묶음에서도 막는다.
-const bundleStart = (metadata) => handleJiraTicketBundleInput({ event: "bundle_start", runtime: "codex", capabilities, runtime_evidence, items: [{ contract, metadata }] });
+// 묶음: Legacy와 같은 검사를 쓴다. Epic은 묶음에서도 막는다.
 const bundleCreate = () => {
-  let step = bundleStart(legacyObserved("Bug"));
+  let step = bundleStart(legacyHypothetical("Bug"));
   assert.equal(step.required_action?.type, "jira.bundle_search_required", JSON.stringify(step.report.item_problems));
   step = handleJiraTicketBundleInput({ event: "bundle_search_result", state: step.state, result: { tool_call_count: 1, results: [{ index: 0, status: "none" }] } });
   return handleJiraTicketBundleInput({ event: "bundle_approval", state: step.state, approval: { status: "approved", preview_id: step.state.preview_id } });
 };
-check("묶음 버그 종단", () => {
+check("가상 화면 묶음: 유형 ID 전송, 보내지 않은 필드 보고", () => {
   let step = bundleCreate();
-  assert.deepEqual(step.required_action.request.fields, { ...SENT, [START]: "2026-12-22" });
+  assert.equal(step.required_action.request.issue_type_id, "10012");
   step = handleJiraTicketBundleInput({ event: "bundle_create_result", state: step.state, result: goodCreate });
   assert.equal(step.report.items[0].status, "created");
   assert.deepEqual(step.report.items[0].fields_not_sent, OFF_SCREEN);
@@ -323,8 +333,8 @@ check("묶음 Create 400 분류", () => {
   assert.equal(step.required_action, null);
   assert.deepEqual(step.report.items[0].create_failure.categories, ["required_field_missing"]);
 });
-check("묶음 Epic은 create_fields로도 우회할 수 없다", () => {
-  const metadata = legacyObserved("Task", { issue_type: "Epic" });
+check("묶음 Epic 차단", () => {
+  const metadata = { ...legacyHypothetical("Task"), issue_type: "Epic" };
   Object.assign(metadata.create_metadata, { issue_type: "Epic", issue_type_id: "10007" });
   const step = bundleStart(metadata);
   assert.equal(step.required_action, null);
