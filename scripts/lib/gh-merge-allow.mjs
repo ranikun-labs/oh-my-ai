@@ -52,15 +52,16 @@ export function fetchPullWithGh(pr) {
 }
 
 // RPL-264: rebase 자동 허용 base 는 신뢰 기준(origin/dev)의 integration_branches 에서 읽는다(판정 기준 단일화).
-// 정책을 못 읽거나 경고가 있으면 master 만 허용한다(fail-closed). 승격 이름(main 등)은 master 외에는 목록에 있어도 제외한다.
+// 정책을 못 읽거나 경고가 있으면 비상 기준 dev 만 허용한다(fail-closed, RPL-612: 이전 master → dev). master 는 열지 않는다.
+// 승격 이름(main 등)은 master 외에는 목록에 있어도 제외한다.
 export function rebaseAutoBases({ loader = loadActiveBranchPolicy } = {}) {
   let bp;
   try {
     bp = loader();
   } catch {
-    return ["master"];
+    return ["dev"];
   }
-  if (!bp || (bp.warnings ?? []).length > 0) return ["master"];
+  if (!bp || (bp.warnings ?? []).length > 0) return ["dev"];
   const list = Object.hasOwn(bp.integration.repos, REPO) ? bp.integration.repos[REPO] : bp.integration.default;
   return list.filter((b) => b === "master" || !isPromotionBranchName(b));
 }
