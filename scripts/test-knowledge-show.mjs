@@ -309,7 +309,7 @@ function runHint(rootDir, command) {
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
 
-test("resolve 안내: 모든 형식에서 맨 위 결과의 본문을 여는 명령을 stderr 로만 내고, 그 명령이 실제로 본문을 연다", () => {
+test("resolve 안내: 모든 형식에서 결과의 본문을 여는 명령을 stderr 로만 내고, 그 명령이 실제로 본문을 연다", () => {
   for (const format of ["json", "text"]) {
     const r = resolve(root, ["--topic", "ADR-0030", "--format", format, "--root", root]);
     assert.equal(r.code, 0, r.err);
@@ -349,12 +349,39 @@ test("resolve 안내: 결과가 0건이거나 저장소에 접근하지 못하�
   }
 });
 
-test("resolve 안내: text 는 화면 맨 위 결과를 고르고, show 가 받지 않는 id·제어 문자 위치면 내지 않는다", () => {
-  const results = [{ id: "ADR-1", repo: "x", eligibility: "uncertain" }, { id: "ADR-2", repo: "x", eligibility: "effective" }];
-  assert.match(showHint(results, { format: "json" }, "/r"), /show ADR-1 /);
-  assert.match(showHint(results, { format: "text" }, "/r"), /show ADR-2 /);
-  for (const id of ["a b", "$(x)", "a;b", "-x", "a/b", "x.md", "한글"]) assert.equal(showHint([{ id, repo: "x" }], { format: "json" }, "/r"), null, id);
-  assert.equal(showHint(results, { format: "json" }, "/r\nx"), null);
+test("resolve 안내: 기본 위치를 --root 로 직접 줘도 붙여서, 환경 변수가 다른 곳이어도 같은 문서가 열린다", () => {
+  // 기본 위치 = CLI 저장소의 부모. CLI 를 임시 폴더에 복사해 기본 위치에 문서 저장소가 있는 상태를 만든다.
+  const home = path.join(base, "default-root");
+  const elsewhere = path.join(base, "elsewhere");
+  fs.mkdirSync(elsewhere);
+  for (const d of ["scripts", "config"]) fs.cpSync(path.join(repoRoot, d), path.join(home, "oh-my-ai", d), { recursive: true });
+  makeRepo(home, "docs-def", { "adr/ADR-0001-x.md": doc({ id: "ADR-0001", type: "adr", status: "accepted" }, "ADR-0001 기본 위치") });
+  const cli = path.join(home, "oh-my-ai", "scripts", "oh-my-ai.mjs");
+  const env = { ...process.env, NODE_BIN: process.execPath, CLI: cli, OHMYAI_KNOWLEDGE_REPO_CONFIG: configFor(home), OHMYAI_DOCS_ROOT: elsewhere };
+  const sh = command => spawnSync("sh", ["-c", `ohmyai() { "$NODE_BIN" "$CLI" "$@"; }\n${command}`], { encoding: "utf8", cwd: base, env });
+  const r = sh(`ohmyai knowledge resolve --offline --root ${shellQuote(home)}`);
+  assert.equal(r.status, 0, r.stderr);
+  const command = hintCommand(r.stderr);
+  assert.ok(command, r.stderr);
+  const opened = sh(command);
+  assert.equal(opened.status, 0, `${command}\n${opened.stdout}${opened.stderr}`);
+  assert.match(opened.stdout, /# ADR-0001 기본 위치/);
+  // 위치를 정하지 않았으면 붙이지 않는다.
+  delete env.OHMYAI_DOCS_ROOT;
+  assert.equal(hintCommand(sh("ohmyai knowledge resolve --offline").stderr), "ohmyai knowledge show ADR-0001 --repos docs-def --offline --format text");
+});
+
+test("resolve 안내: 유효 판정 문서를 먼저 고르고, 없으면 판정을 밝힌다. 열 수 없는 id·제어 문자 위치면 내지 않는다", () => {
+  const of = (...es) => es.map((eligibility, i) => ({ id: `ADR-${i + 1}`, repo: "x", eligibility }));
+  for (const format of ["json", "text"]) {
+    const hint = (...es) => showHint(of(...es), { format }, "/r", false);
+    assert.match(hint("uncertain", "partial", "effective"), /유효 판정 첫 문서의 본문 읽기:\n.*show ADR-3 /);
+    assert.match(hint("uncertain", "partial"), /첫 후보\(일부 범위만 유효\)의 본문 읽기:\n.*show ADR-2 /);
+    assert.match(hint("draft", "uncertain"), /첫 후보\(효력 불확실\)의 본문 읽기:\n.*show ADR-2 /);
+    assert.match(hint("draft"), /첫 후보\(초안\)의 본문 읽기:\n.*show ADR-1 /);
+  }
+  for (const id of ["a b", "$(x)", "a;b", "-x", "a/b", "x.md", "한글"]) assert.equal(showHint([{ id, repo: "x", eligibility: "effective" }], {}, "/r", true), null, id);
+  assert.equal(showHint(of("effective"), {}, "/r\nx", true), null);
 });
 
 test("readBlob 은 없는 저장소·객체에서 null 을 돌려준다(F5)", () => {
