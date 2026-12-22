@@ -93,6 +93,8 @@ A comment draft is not publication, a Jira transition, or write approval. Read t
 
 Done is a separate approved transition under section 5 and the owning workflow, never a side effect of a comment. Do not mark a ticket Done without its original acceptance evidence, required gates and exact transition authority. Record only the approved delta, and verify the stored comment or transition separately. No new Skill, record engine, ledger, or automatic Jira write is introduced.
 
+If the run produced experiments or measurements, link the record ID and location in the draft per [Research record](../research/SKILL.md); do not copy the body.
+
 ### 4. Enter the existing F4 playbook without weakening its gates
 
 The full-wrapper request above is the explicit request to apply the existing adaptive-goal-closure playbook, so no second prompt is needed. Read the actual dependency through supported Skill discovery/catalog or an approved source reader; retain its source URI and revision and follow its current contract. If Native Skill discovery or Apply is unavailable but the approved source is readable and the existing authority permits manual use, label that evidence `MANUAL_READ_APPLY`; never report it as Native. Do not treat the copy in this Skill or a manually remembered procedure as proof that the dependency was loaded. If the source or required authority cannot be verified, mark only the F4 execution stage `BLOCKED/NOT_RUN`, report the actual limit and safe alternatives, and continue independent read-only review or other approved READY work.
