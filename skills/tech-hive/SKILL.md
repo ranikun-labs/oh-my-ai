@@ -75,6 +75,7 @@ metadata:
 ## Research record
 - When publishing, place the Research record block (fields, observed dates and resume steps: [research](../research/SKILL.md), "Research record") in the subject's Tech Hive detail document.
 - On a follow-up, start from that record and re-check only changed or decision-critical evidence, as the Research record section defines; do not repeat the initial research.
+- Owner-confirmed, publicly shareable conclusions also get one line in the existing decision record per `docs/contracts/review-knowledge-push.md` §11. This does not authorize publication; the Publish approval below stays required.
 
 ## Rediscovery, on request
 - Read the configured knowledge catalog and relevant detail documents if available. Search by subject, aliases, source URL and problem; return links, last verified evidence and decision/revisit conditions. Do not create records or assume unavailable content.

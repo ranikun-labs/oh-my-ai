@@ -57,6 +57,7 @@ metadata:
 - Fields: question (decision and subject); evidence (each source as link + observed date + version/revision, or `not recorded`); alternatives and why they lost; recommendation with revisit trigger; unverified (NOT_RUN/UNKNOWN with reason); resume point (the next check and which evidence is decision-critical); decision status (proposed | Owner-decided with date and link | on hold).
 - A conclusion without an observed date is not reusable. Always record the date so an old conclusion does not harden into a fact.
 - Storage: keep the record in the Tech Hive detail document for the subject, or where the research lives. When a decision is confirmed, add one line (date, decision, evidence link, Jira key) to the product docs repository decision record. Do not create a new directory for records.
+- Owner-confirmed and publicly shareable conclusions follow `docs/contracts/review-knowledge-push.md` §11 (one line in the existing decision record). Unconfirmed, on-hold or private conclusions are not written to a public repository.
 - Resume: first find and read the existing record (from the user's handoff or the authorized detail document). Re-check only evidence whose observed date is older than the change window or whose version changed, and only the decision-critical items. Do not re-run the full research. Mark anything stale as "재확인 필요" until re-checked.
 
 ## Output
