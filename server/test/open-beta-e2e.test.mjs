@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PassThrough, Writable } from "node:stream";
-import { createPrompter, isSafePath, judgeDeployed, judgeDisconnectProof, judgeManual, Masker, mergeManual, OPTIONAL_STEPS, RESULT_FORMAT, STEPS, buildPlan, finalize, main, render, runE2E, runTokenSteps, TOKEN_REDIRECT_URI, TOKEN_SCOPE, TOKEN_STEPS, validateConfig } from "../deploy/scripts/open-beta-e2e.mjs";
+import { CONFIG_BOUND_STEPS, createPrompter, isSafePath, judgeDeployed, judgeDisconnectProof, judgeManual, Masker, mergeManual, OPTIONAL_STEPS, RESULT_FORMAT, STEPS, buildPlan, finalize, main, render, runE2E, runTokenSteps, TOKEN_REDIRECT_URI, TOKEN_SCOPE, TOKEN_STEPS, validateConfig } from "../deploy/scripts/open-beta-e2e.mjs";
 import { createDynamoReadStore } from "../oauth/dynamo-adapter.mjs";
 import { createOAuthService } from "../oauth/handler.mjs";
 import { createOAuthLambdaHandler } from "../oauth/lambda-entry.mjs";
@@ -29,7 +29,9 @@ const BLOCKED = { loginId: "fake-blocked-id", password: "pw-BLOCKED-0123456789",
 const ALL_SECRETS = ["AT-SECRET", "RT-SECRET", PASSWORD, CODE, EMAIL, LOGIN_ID, BLOCKED.loginId, BLOCKED.password];
 const SHA_A = "a".repeat(40);
 const SHA_B = "b".repeat(40);
-const COMMITS = { mcp: SHA_A, oauth: SHA_B };
+const SHA_C = "c".repeat(40);
+const COMMITS = { mcp: SHA_A, oauth: SHA_B, identity: SHA_C };
+const CV = 3; // OAuth 설정 버전 번호(가짜)
 // 정상 해제의 증명 값(모두 가짜). 저장된 해제 시각은 실제 처리 시각(1_800_000_030) + 10초다.
 const PROOF = {
   liveGrantsBefore: 1, unusedTokensBefore: 2, readBeforeAt: 1_800_000_000, startedAt: 1_800_000_010, completedAt: 1_800_000_040,
@@ -156,7 +158,7 @@ describe("dry-run", () => {
     const r = validateConfig({});
     assert.equal(r.ok, false);
     for (const k of ["identityOrigin", "feOrigin", "requests.login", "accessTokenPath", "refreshCookieName", "notGrantedErrorCode"]) assert.ok(r.missing.includes(k), k);
-    assert.equal(r.missing.filter((m) => m.startsWith("targetCommits.")).length, 2);
+    assert.equal(r.missing.filter((m) => m.startsWith("targetCommits.")).length, 3);
   });
   test("main --execute는 설정 누락이면 호출 없이 실패한다", () => withFiles({ c: {} }, async ({ c }) => {
     let called = 0;
@@ -190,11 +192,11 @@ describe("설정 검사", () => {
 describe("배포 버전 확인 (V0)", () => {
   test("같으면 PASS, 다르면 FAIL, 읽지 않았으면 NOT_RUN", () => {
     assert.equal(judgeDeployed(COMMITS, COMMITS).status, "PASS");
-    assert.equal(judgeDeployed(COMMITS, { mcp: SHA_B, oauth: SHA_B }).status, "FAIL");
+    assert.equal(judgeDeployed(COMMITS, { ...COMMITS, mcp: SHA_B }).status, "FAIL");
     assert.equal(judgeDeployed(COMMITS, { mcp: SHA_A }).status, "NOT_RUN");
     assert.equal(judgeDeployed(COMMITS, undefined).status, "NOT_RUN");
   });
-  for (const [name, deployedCommits, status] of [["다르면", { mcp: SHA_B, oauth: SHA_B }, "FAIL"], ["모르면", undefined, "NOT_RUN"]]) {
+  for (const [name, deployedCommits, status] of [["다르면", { ...COMMITS, mcp: SHA_B }, "FAIL"], ["Identity만 다르면", { ...COMMITS, identity: SHA_A }, "FAIL"], ["Identity만 모르면", { mcp: SHA_A, oauth: SHA_B }, "NOT_RUN"], ["모르면", undefined, "NOT_RUN"]]) {
     test(`배포 버전이 ${name} 서버를 한 번도 호출하지 않는다`, async () => {
       const srv = mockServer(); let smoke = 0;
       const { r } = await execute(srv, { deployedCommits, runSmoke: async () => { smoke += 1; return SMOKE_PASS(); } });
@@ -328,7 +330,8 @@ describe("회수·정지된 계정의 거부 (S13-L·S13-C)", () => {
   test("회수·정지된 별도 계정이 권한 없음으로 거부되면 PASS이고 계정 값은 출력에 없다", async () => {
     for (const state of ["revoked", "suspended"]) {
       const { r, text } = await execute(mockServer(), { blockedAccount: { ...BLOCKED, state } });
-      assert.equal(byId(r)["S13-L"].status, "PASS"); assert.equal(byId(r)["S13-L"].evidence.accountState, state);
+      assert.equal(byId(r)["S13-L"].status, "PASS"); assert.equal(byId(r)["S13-L"].evidence.accountStateReportedByOperator, state);
+      assert.equal(byId(r)["S13-L"].source, "auto+manual"); assert.ok(r.counts.PASS_manual >= 1);
       for (const v of ALL_SECRETS) assert.ok(!text.includes(v), "비밀값이 출력에 있다");
     }
   });
@@ -357,23 +360,89 @@ describe("회수·정지된 계정의 거부 (S13-L·S13-C)", () => {
     for (const id of ["S13-L", "S13-C"]) {
       assert.ok(!OPTIONAL_STEPS.has(id), id);
       const res = Object.fromEntries(STEPS.map(([x]) => [x, { status: x === id ? "NOT_RUN" : "PASS" }]));
-      const f = finalize(res, { cfg: { loopback: false } });
+      const f = finalize(res, { cfg: { loopback: false }, configVersion: CV });
       assert.equal(f.verdict, "HOLD", id); assert.equal(f.stages.tested, "NOT_RUN", id); assert.ok(!f.optionalNotRun.includes(id));
     }
   });
   test("S13-L이 NOT_RUN이면 합치기의 사람 입력으로 PASS가 되지 않는다", async () => {
     const prior = JSON.parse((await execute(mockServer(), { blockedAccount: undefined })).text);
-    const merged = mergeManual({ ...prior, loopback: false }, { deployedCommits: COMMITS, prerequisites: PREREQ_ON, manual: { ...MANUAL_HUMAN, "S13-L": { status: "PASS", note: "x" } } });
+    const merged = mergeManual({ ...prior, loopback: false }, { deployedCommits: COMMITS, oauthConfigVersion: CV, prerequisites: PREREQ_ON, manual: { ...MANUAL_HUMAN, "S13-L": { status: "PASS", note: "x" } } });
     assert.equal(byId(merged)["S13-L"].status, "NOT_RUN"); assert.equal(merged.verdict, "HOLD");
   });
 });
 
+describe("M1 회귀: Identity 배포 버전도 필수다", () => {
+  const noIdentity = { mcp: SHA_A, oauth: SHA_B };
+  test("설정에 identity가 없으면 누락이고 V0은 PASS가 아니다", () => {
+    assert.ok(validateConfig({ ...RAW, targetCommits: noIdentity }).missing.some((m) => m.startsWith("targetCommits.identity")));
+    assert.equal(judgeDeployed(noIdentity, noIdentity).status, "NOT_RUN");
+  });
+  test("앞 결과나 합치기 입력에서 identity가 빠지거나 다르면 합치지 않는다", async () => {
+    const prior = JSON.parse((await execute(mockServer())).text);
+    const old = { ...prior, target: { ...prior.target, commits: noIdentity } };
+    const input = (deployedCommits) => ({ deployedCommits, oauthConfigVersion: CV });
+    assert.doesNotThrow(() => mergeManual(prior, input(COMMITS)));
+    for (const [name, p, deployed] of [["앞 결과에 없음", old, COMMITS], ["둘 다 없음", old, noIdentity], ["입력에 없음", prior, noIdentity], ["입력이 다름", prior, { ...COMMITS, identity: SHA_A }]]) {
+      assert.throws(() => mergeManual(p, input(deployed)), /identity/, name);
+    }
+  });
+});
+
+describe("OAuth 설정 버전 번호: S5 이후는 한 배포에서만 합쳐진다", () => {
+  const priorOf = async () => JSON.parse((await execute(mockServer())).text);
+  const input = (extra = {}) => ({ deployedCommits: COMMITS, oauthConfigVersion: CV, prerequisites: PREREQ_ON, manual: MANUAL_HUMAN, ...extra });
+  const BOUND = ["S4a", "S5", "S6", "S10", "S13-C"];
+  test("번호가 없거나 정수가 아니면 S4a·S5 이후는 NOT_RUN이고, 넣은 값은 출력에 없다", async () => {
+    const prior = await priorOf(); const hash = "f".repeat(64);
+    assert.equal(prior.oauthConfigVersion, null);
+    for (const v of [undefined, null, 0, "3", 1.5, 1_000_000, hash]) {
+      const r = mergeManual(prior, input({ oauthConfigVersion: v }));
+      for (const id of BOUND) assert.equal(byId(r)[id].status, "NOT_RUN", `${id} ${v}`);
+      assert.equal(byId(r).S4.status, "PASS"); assert.equal(r.oauthConfigVersion, null);
+      assert.ok(!JSON.stringify(r).includes(hash));
+    }
+  });
+  test("단계를 본 번호가 이번 번호와 다르거나 없으면 그 단계는 NOT_RUN이다", async () => {
+    const prior = await priorOf();
+    for (const configVersion of [CV - 1, undefined, "f".repeat(64)]) {
+      const r = mergeManual(prior, input({ manual: { ...MANUAL_HUMAN, S5: { ...MANUAL_HUMAN.S5, configVersion } } }));
+      assert.equal(byId(r).S5.status, "NOT_RUN"); assert.match(byId(r).S5.reason, /설정 버전 번호/);
+      assert.equal(byId(r).S6.status, "PASS"); assert.ok(!JSON.stringify(r).includes("ffff"));
+    }
+  });
+  test("번호가 적힌 결과에 다른 번호나 번호 없는 입력을 합치지 않는다", async () => {
+    const once = mergeManual(await priorOf(), input());
+    assert.equal(once.oauthConfigVersion, CV);
+    assert.doesNotThrow(() => mergeManual(once, input()));
+    for (const v of [CV + 1, undefined]) {
+      assert.throws(() => mergeManual(once, input({ oauthConfigVersion: v })), /설정 버전 번호/);
+      await assert.rejects(() => runTokenSteps(cfgOf({ ...RAW_ON, alpha: { ...RAW_ON.alpha, oauthUrl: "https://mcp.example.test" } }), {
+        prior: { ...once, target: { ...once.target, origins: { ...once.target.origins, oauth: "https://mcp.example.test" } } },
+        oauthConfigVersion: v, fetch: async () => assert.fail("호출하지 않는다"),
+      }), /설정 버전 번호/);
+    }
+  });
+  test("S4a는 필수이고 로그와 쓰기 0건을 모두 봐야 PASS다", () => {
+    assert.ok(!OPTIONAL_STEPS.has("S4a"));
+    const ids = STEPS.map(([id]) => id); assert.equal(ids.indexOf("S4a"), ids.indexOf("S4") + 1); assert.equal(ids.indexOf("S5"), ids.indexOf("S4a") + 1);
+    const m = MANUAL_HUMAN.S4a;
+    assert.equal(judgeManual("S4a", m, PREREQ_ON).status, "PASS");
+    for (const k of Object.keys(m.observed)) assert.equal(judgeManual("S4a", { ...m, observed: { ...m.observed, [k]: false } }, PREREQ_ON).status, "NOT_RUN", k);
+  });
+  test("모든 토큰 단계와 앱 단계가 번호에 묶이고, 번호 없이는 PASS 판정이 없다", () => {
+    for (const id of [...TOKEN_STEPS, ...OPTIONAL_STEPS, ...BOUND, "S5b"]) assert.ok(CONFIG_BOUND_STEPS.has(id), id);
+    const all = Object.fromEntries(STEPS.map(([id]) => [id, { status: "PASS" }]));
+    assert.equal(finalize(all, { cfg: { loopback: false }, configVersion: CV }).verdict, "PASS");
+    assert.equal(finalize(all, { cfg: { loopback: false } }).verdict, "HOLD");
+  });
+});
+
 describe("옛 형식의 결과 파일은 새 기준으로 합쳐지지 않는다", () => {
-  const allPass = () => ({ ...finalize(Object.fromEntries(STEPS.map(([id]) => [id, { status: "PASS" }])), { cfg: { loopback: false }, target: { commits: COMMITS } }) });
+  const allPass = () => ({ ...finalize(Object.fromEntries(STEPS.map(([id]) => [id, { status: "PASS" }])), { cfg: { loopback: false }, configVersion: CV, target: { commits: COMMITS } }) });
   test("현재 형식만 받는다. 형식 표시가 없거나 다르거나 승인 단계가 든 결과는 거부한다", async () => {
     const now = allPass();
     assert.equal(now.format, RESULT_FORMAT);
-    assert.doesNotThrow(() => mergeManual(now, { deployedCommits: COMMITS }));
+    assert.doesNotThrow(() => mergeManual(now, { deployedCommits: COMMITS, oauthConfigVersion: CV }));
     const noFormat = { ...now }; delete noFormat.format;
     const oldSteps = now.steps.filter((x) => !x.id.startsWith("S13")).flatMap((x) => (x.id === "S4" ? ["S3b", "S3c", "S3d"].map((id) => ({ id, title: "x", status: "PASS" })).concat(x) : [x]));
     for (const [name, prior] of Object.entries({ noFormat, other: { ...now, format: "open-beta-1" }, old: { ...noFormat, steps: oldSteps }, relabeled: { ...now, steps: oldSteps } })) {
@@ -421,7 +490,7 @@ describe("사람 단계: 전제와 직접 관찰", () => {
 describe("사람 단계 합치기 (--merge)", () => {
   test("자동 단계 판정은 그대로 두고 사람 단계와 S4만 완성한다", async () => {
     const prior = JSON.parse((await execute(mockServer(), { manual: {} })).text);
-    const r = mergeManual(prior, { deployedCommits: COMMITS, manual: { ...MANUAL_S4, S6: { status: "PASS", note: "x", observed: { toolResultSeen: true } } } });
+    const r = mergeManual(prior, { deployedCommits: COMMITS, oauthConfigVersion: CV, manual: { ...MANUAL_S4, S6: { status: "PASS", note: "x", configVersion: CV, observed: { toolResultSeen: true } } } });
     const s = byId(r);
     assert.equal(s.S4.status, "PASS"); assert.equal(s.S4.source, "auto+manual");
     assert.equal(s.S6.status, "PASS");
@@ -473,7 +542,7 @@ describe("manual 서약 집계 (F1-2)", () => {
   test("manual PASS가 있으면 counts를 나누고 verdictReason에 서약 건수를 적는다", () => {
     const res = Object.fromEntries(STEPS.map(([id]) => [id, { status: "PASS" }]));
     res.S6 = { status: "PASS", source: "manual" }; res.S5 = { status: "PASS", source: "manual" };
-    const f = finalize(res, { cfg: { loopback: false } });
+    const f = finalize(res, { cfg: { loopback: false }, configVersion: CV });
     assert.equal(f.verdict, "PASS");
     assert.equal(f.counts.PASS_manual, 2);
     assert.equal(f.counts.PASS_auto, STEPS.length - 2);
@@ -509,22 +578,22 @@ describe("오류 처리 (F1-5)", () => {
 describe("출시 판정", () => {
   const all = (status) => Object.fromEntries(STEPS.map(([id]) => [id, { status }]));
   test("모든 단계 PASS + 비-loopback일 때만 PASS", () => {
-    assert.equal(finalize(all("PASS"), { cfg: { loopback: false } }).verdict, "PASS");
+    assert.equal(finalize(all("PASS"), { cfg: { loopback: false }, configVersion: CV }).verdict, "PASS");
     assert.equal(finalize(all("PASS"), { cfg: { loopback: true } }).verdict, "HOLD");
   });
   test("필수 단계는 NOT_RUN 하나라도 있으면 HOLD", () => {
     for (const [id] of STEPS.filter(([x]) => !OPTIONAL_STEPS.has(x))) {
       const r = all("PASS"); r[id] = { status: "NOT_RUN", reason: "x" };
-      assert.equal(finalize(r, { cfg: { loopback: false } }).verdict, "HOLD", id);
+      assert.equal(finalize(r, { cfg: { loopback: false }, configVersion: CV }).verdict, "HOLD", id);
     }
   });
   test("선택 단계 NOT_RUN은 PASS로 세지 않고 이름을 드러낸다. FAIL이면 HOLD", () => {
     const r = all("PASS"); r.S11 = { status: "NOT_RUN", reason: "x" };
-    const f = finalize(r, { cfg: { loopback: false } });
+    const f = finalize(r, { cfg: { loopback: false }, configVersion: CV });
     assert.equal(f.verdict, "PASS"); assert.equal(f.counts.NOT_RUN, 1); assert.deepEqual(f.optionalNotRun, ["S11"]);
     assert.match(f.verdictReason, /미실행: S11/);
     r.S11 = { status: "FAIL" };
-    assert.equal(finalize(r, { cfg: { loopback: false } }).verdict, "HOLD");
+    assert.equal(finalize(r, { cfg: { loopback: false }, configVersion: CV }).verdict, "HOLD");
   });
 });
 
@@ -532,12 +601,13 @@ describe("출시 판정", () => {
 
 const MANUAL_HUMAN = {
   ...MANUAL_S4,
-  S5: { status: "PASS", note: "연결됨", observed: { appConnected: true, toolsListed: true } },
-  S6: { status: "PASS", note: "도구 결과", observed: { toolResultSeen: true } },
-  S10: { status: "PASS", note: "해제 완료", observed: { toolWorkedJustBefore: true, completedShown: true, accessDenied: true }, disconnectProof: PROOF },
-  "S13-C": { status: "PASS", note: "이용 자격 없음 안내", observed: { separateAccountUsed: true, workedBeforeBlock: true, accessDeniedShown: true, appNotConnected: true } },
+  S4a: { status: "PASS", configVersion: CV, note: "목록 밖 거부 로그 확인", observed: { separateAccountUsed: true, notAllowedLogSeen: true, noWritesConfirmed: true } },
+  S5: { status: "PASS", configVersion: CV, note: "연결됨", observed: { appConnected: true, toolsListed: true } },
+  S6: { status: "PASS", configVersion: CV, note: "도구 결과", observed: { toolResultSeen: true } },
+  S10: { status: "PASS", configVersion: CV, note: "해제 완료", observed: { toolWorkedJustBefore: true, completedShown: true, accessDenied: true }, disconnectProof: PROOF },
+  "S13-C": { status: "PASS", configVersion: CV, note: "이용 자격 없음 안내", observed: { separateAccountUsed: true, workedBeforeBlock: true, accessDeniedShown: true, appNotConnected: true } },
 };
-const HUMAN_IDS = ["S4", "S5", "S6", "S10", "S13-C"];
+const HUMAN_IDS = ["S4", "S4a", "S5", "S6", "S10", "S13-C"];
 const PREREQ_ON = { disconnectEnabled: true, blockedAccountReady: true };
 
 describe("MAJOR-1 회귀: --execute는 사람 단계를 PASS로 받지 않고 --merge에서만 PASS가 된다", () => {
@@ -556,7 +626,7 @@ describe("MAJOR-1 회귀: --execute는 사람 단계를 PASS로 받지 않고 --
   });
   test("같은 manual을 --merge로 합치면 사람 단계가 PASS가 되고 해제 단계도 PASS가 된다", async () => {
     const { text } = await execute(mockServer(), { manual: MANUAL_HUMAN, prerequisites: PREREQ_ON });
-    const merged = mergeManual(JSON.parse(text), { deployedCommits: COMMITS, manual: MANUAL_HUMAN, prerequisites: PREREQ_ON });
+    const merged = mergeManual(JSON.parse(text), { deployedCommits: COMMITS, oauthConfigVersion: CV, manual: MANUAL_HUMAN, prerequisites: PREREQ_ON });
     const s = byId(merged);
     for (const id of HUMAN_IDS) assert.equal(s[id].status, "PASS", id);
     assert.equal(merged.stages.activated.disconnect, "PASS");
@@ -690,7 +760,7 @@ describe("문서 예시 회귀 (A): 실행용 예시 JSON을 그대로 읽어 �
     return DOC.slice(start + 4, end);
   };
   const FAKE_HOSTS = ["127.0.0.1", "fe.example.test", "mcp.example.test", "mcp.example.test"]; // 문서 allowedHosts 순서
-  const SHA_FOR = { mcp: SHA_A, oauth: SHA_B, identity: SHA_A };
+  const SHA_FOR = COMMITS;
   const PATH_FOR = { verifyRequest: "/t/verify-request" };
   const FAKE_VALUE = { loginId: LOGIN_ID, email: EMAIL, password: PASSWORD };
   /** 문서의 자리표시자(<...>, "...")만 가짜 값으로 바꾼다. 알 수 없는 자리표시자는 그대로 둬서 설정 검사가 실패하게 한다. */
@@ -721,6 +791,10 @@ describe("문서 예시 회귀 (A): 실행용 예시 JSON을 그대로 읽어 �
     const inputDoc = JSON.parse(docBlockAfter("실행용 입력(`--execute --inputs`)"));
     assert.equal("manual" in inputDoc, false);
     assert.equal("sesRealPathConfirmed" in inputDoc, false);
+    const mergeDoc = JSON.parse(docBlockAfter("합치기용 입력(`--merge"));
+    assert.deepEqual(Object.keys(mergeDoc.blockedAccount), ["loginId", "password", "state"]); // 메모의 ID를 가리려면 합칠 때도 필요하다
+    assert.ok("oauthConfigVersion" in mergeDoc);
+    for (const [id, m] of Object.entries(mergeDoc.manual)) assert.equal("configVersion" in m, CONFIG_BOUND_STEPS.has(id), id);
   });
 
   test("문서 예시를 그대로 --execute로 돌리면 code·sesReal만 묻고 로그인과 회수 계정 거부까지 간다", () => {
@@ -884,7 +958,7 @@ describe("S10 해제 증명: 이번 해제로 그 연결이 폐기됐다고 가�
   });
   test("S10·S10c 결과에는 상태와 상관없이 갱신 거부 미확인이 남는다", () => {
     for (const status of ["PASS", "FAIL", "NOT_RUN"]) {
-      const rows = byId(finalize(Object.fromEntries(STEPS.map(([id]) => [id, { status }])), { cfg: { loopback: false } }));
+      const rows = byId(finalize(Object.fromEntries(STEPS.map(([id]) => [id, { status }])), { cfg: { loopback: false }, configVersion: CV }));
       for (const id of ["S10", "S10c"]) assert.match(rows[id].notVerified.join(), /\/token/);
       assert.equal(rows.S6.notVerified, undefined);
     }
@@ -1049,7 +1123,7 @@ async function tokenWorld(intercept = () => undefined, { interleave = false } = 
   const run = async ({ ask = async ({ url }) => (await mint(url)).url, raw = RAW_T, ...rest } = {}) => {
     const masker = new Masker(); const notices = [];
     const r = await runTokenSteps(cfgOf(raw), {
-      prior, fetch, masker, secrets: SECRETS, deployedCommits: COMMITS, askCallback: ask,
+      prior, fetch, masker, secrets: SECRETS, deployedCommits: COMMITS, oauthConfigVersion: CV, askCallback: ask,
       now: () => Date.now() + clock.shift, sleep: async (ms) => { clock.shift += ms; }, notice: (s) => notices.push(s), ...rest,
     });
     return { r, s: byId(r), text: render(r, masker) + notices.join("\n"), raw: JSON.stringify(r) };
@@ -1075,7 +1149,7 @@ describe("MCP 토큰 단계 (실제 OAuth·MCP 서버 코드, 가짜 저장소)"
     assert.ok(w.secrets.size > 10); noSecrets(w, text); noSecrets(w, raw); // 마스킹 전 결과에도 원문이 없다
     // 앞 실행의 다른 단계는 그대로다. 합치기에서 사람 입력으로 토큰 단계를 바꾸지 못한다.
     for (const row of w.prior.steps) if (!TOKEN_STEPS.has(row.id)) assert.equal(s[row.id].status, row.status);
-    const merged = byId(mergeManual(r, { deployedCommits: COMMITS, manual: { S5a: { status: "FAIL", note: "x" } } }));
+    const merged = byId(mergeManual(r, { deployedCommits: COMMITS, oauthConfigVersion: CV, manual: { S5a: { status: "FAIL", note: "x" } } }));
     for (const id of TOKEN_IDS) assert.equal(merged[id].status, "PASS");
     // 이미 PASS인 묶음은 다시 로그인을 요구하지 않는다.
     const again = await w.run({ prior: r, ask: async () => assert.fail("다시 묻지 않는다") });
@@ -1224,11 +1298,14 @@ describe("MCP 토큰 단계 (실제 OAuth·MCP 서버 코드, 가짜 저장소)"
     const ask = async () => assert.fail("로그인을 요구하지 않는다");
     assert.deepEqual(w.prior.target, { commits: COMMITS, origins: { identity: "http://127.0.0.1:9", mcp: "https://mcp.example.test", oauth: T_ISSUER } });
     const hosts = [...RAW_T.allowedHosts, "other.example.test"];
-    const B = { mcp: SHA_B, oauth: SHA_B };
+    const B = { ...COMMITS, mcp: SHA_B };
+    const noIdentity = { mcp: SHA_A, oauth: SHA_B };
     const noTarget = { ...w.prior }; delete noTarget.target;
     const cases = {
       redeployed: { raw: { ...RAW_T, targetCommits: B }, deployedCommits: B },
-      extraService: { raw: { ...RAW_T, targetCommits: { ...COMMITS, identity: SHA_A } }, deployedCommits: { ...COMMITS, identity: SHA_A } },
+      extraService: { raw: { ...RAW_T, targetCommits: { ...COMMITS, web: SHA_A } }, deployedCommits: { ...COMMITS, web: SHA_A } },
+      identityRedeployed: { raw: { ...RAW_T, targetCommits: { ...COMMITS, identity: SHA_A } }, deployedCommits: { ...COMMITS, identity: SHA_A } },
+      identityMissing: { raw: { ...RAW_T, targetCommits: noIdentity }, deployedCommits: noIdentity, prior: { ...w.prior, target: { ...w.prior.target, commits: noIdentity } } },
       identity: { raw: { ...RAW_T, identityOrigin: "http://127.0.0.1:10" } },
       mcp: { raw: { ...RAW_T, allowedHosts: hosts, alpha: { ...RAW_T.alpha, mcpUrl: "https://other.example.test/mcp" } } },
       oauth: { raw: { ...RAW_T, allowedHosts: hosts, alpha: { ...RAW_T.alpha, oauthUrl: "https://other.example.test" } } },
@@ -1271,7 +1348,7 @@ describe("MCP 토큰 단계 (실제 OAuth·MCP 서버 코드, 가짜 저장소)"
     const ask = async () => assert.fail("로그인을 요구하지 않는다");
     const cases = {
       V0: { prior: edit("V0", "NOT_RUN") }, S3: { prior: edit("S3", "NOT_RUN") }, S4: { prior: edit("S4", "NOT_RUN") }, fail: { prior: edit("S9", "FAIL") },
-      sha: { deployedCommits: { ...COMMITS, oauth: SHA_A } }, client: { raw: { ...RAW_T, mcpOAuthClientId: undefined } },
+      sha: { deployedCommits: { ...COMMITS, oauth: SHA_A } }, client: { raw: { ...RAW_T, mcpOAuthClientId: undefined } }, config: { oauthConfigVersion: undefined }, configHash: { oauthConfigVersion: "f".repeat(64) },
       smoke: { runSmoke: async () => [{ step: "x", status: "FAIL" }] }, smokeZero: { runSmoke: async () => [] },
     };
     for (const [name, opts] of Object.entries(cases)) {
@@ -1287,7 +1364,7 @@ describe("MCP 토큰 단계 (실제 OAuth·MCP 서버 코드, 가짜 저장소)"
 
   test("CLI: 허용 목록 밖 주소는 거부하고, 파이프 입력을 받지 않으며, 출력과 오류에 비밀값이 없다", async () => {
     const w = await tokenWorld();
-    const inputs = { ...SECRETS, deployedCommits: COMMITS };
+    const inputs = { ...SECRETS, deployedCommits: COMMITS, oauthConfigVersion: CV };
     await withFiles({ c: RAW_T, badHost: { ...RAW_T, allowedHosts: RAW_ON.allowedHosts }, i: inputs, p: w.prior, junk: {} }, async ({ c, badHost, i, p, junk }) => {
       const lines = [];
       const io = { out: (s) => lines.push(s), err: (s) => lines.push(s) };
