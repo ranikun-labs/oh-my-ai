@@ -2,9 +2,10 @@
 // 환경변수(OAUTH_*)가 모두 있으면 콜드 스타트에 한 번만 조립(assembleOAuthLambda)하고, 이후 요청은 조립 결과로 위임한다.
 // 설정이 없거나 조립이 실패하면 모든 요청을 503 OAuthUnavailable로 닫는다. 값과 오류 내용은 응답·로그에 넣지 않는다.
 // 조립 실패는 캐시하지 않는다. 다음 요청이 다시 조립을 시도한다(일시 장애 뒤 자동 회복).
-// 이 모듈은 정적 import를 clock-sync.mjs 하나만 둔다. 조립 모듈(oidc-provider 등 서버 의존성)은 설정이 갖춰진 뒤에야 동적으로 읽는다.
+// 이 모듈의 정적 import는 의존성이 없는 clock-sync.mjs와 init-warmup.mjs뿐이다. 조립 모듈(oidc-provider 등 서버 의존성)은 설정이 갖춰진 뒤에야 동적으로 읽는다.
 // 이렇게 해야 설정이 없을 때 서버 의존성 없이도 503을 돌려줄 수 있다(루트 CI 잡은 server/ 의존성을 설치하지 않는다).
 import { createClockMonitor } from "./clock-sync.mjs";
+import { warmUpInInit } from "./init-warmup.mjs";
 
 // 필수 환경변수 8개(assemble.mjs의 OAUTH_ENV_NAMES와 같은 이름). 전체 형식 검증은 조립 모듈이 한다.
 const REQUIRED_ENV_NAMES = Object.freeze([
@@ -87,25 +88,33 @@ export function createOAuthLambdaEntry({ env, loadDeps, assemble = lazyAssemble,
     // service가 없으면 실패 결과다(설정 오류의 503·403 등). 실패 결과는 캐시하지 않아 다음 요청이 다시 조립한다(D472-R9-m01).
     return { handler, cache: service !== null && service !== undefined };
   };
-  return async function handler(event, context) {
+  // 조립을 한 번만 진행한다. 실패하면 null이고, 성공한 결과만 남긴다.
+  const ensureAssembled = async () => {
+    if (inflight === null) {
+      inflight = build().then(
+        (r) => { inflight = null; return r; },
+        () => { inflight = null; return null; }, // 조립 실패: 503으로 닫고 다음 요청이 다시 시도한다
+      );
+    }
+    const r = await inflight;
+    if (r?.cache) assembled = r.handler;
+    return r;
+  };
+  const handler = async (event, context) => {
     clock?.beginInvocation(); // 요청마다 시계 기준점을 잡는다
     if (assembled === null) {
       const quick = await answerWithoutAssembly(env, event);
       if (quick !== null) return quick;
-      if (inflight === null) {
-        inflight = build().then(
-          (r) => { inflight = null; return r; },
-          () => { inflight = null; return null; }, // 조립 실패: 503으로 닫고 다음 요청이 다시 시도한다
-        );
-      }
-      const r = await inflight;
+      const r = await ensureAssembled();
       if (r === null) return unavailable();
-      if (r.cache) assembled = r.handler;
       return r.handler(event, context);
     }
     return assembled(event, context);
   };
+  handler.prepare = ensureAssembled; // 요청 없이 조립만 미리 한다(INIT 단계)
+  return handler;
 }
 
 // 배포 진입점: process.env로 한 번 조립한다.
 export const handler = createOAuthLambdaEntry({ env: process.env, loadDeps: () => defaultLoadDeps(clock, process.env), clock });
+await warmUpInInit(process.env, handler.prepare);

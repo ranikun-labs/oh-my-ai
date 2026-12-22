@@ -4,9 +4,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { describe, test } from "node:test";
+import { warmUpInInit } from "../oauth/init-warmup.mjs";
 import { createOAuthLambdaEntry } from "../oauth/lambda-handler.mjs";
 import { createOAuthLambdaHandler } from "../oauth/lambda-entry.mjs";
-import { buildDefaultHandler } from "../src/lambda.mjs";
+import { buildDefaultHandler, createLambdaHandler } from "../src/lambda.mjs";
 
 const PRM = "/.well-known/oauth-protected-resource";
 const MCP_HOST = "mcp.example.test";
@@ -34,19 +35,21 @@ const MCP_ENV = {
 const event = (method, rawPath, headers = {}, body = "") => ({ rawPath, headers, body, requestContext: { http: { method, sourceIp: "203.0.113.40" } } });
 
 /** 새 프로세스에서 진입점의 handler를 부르고, 응답과 읽은 node_modules 패키지 목록을 돌려준다. */
-function coldRequest(entryUrl, env, ev) {
+function coldRequest(entryUrl, env, ev = null) {
   const hook = `export async function load(url, ctx, next) { if (url.includes("/node_modules/")) process._rawDebug("LOAD " + url); return next(url, ctx); }`;
   const code = `
     import { register } from "node:module";
     register("data:text/javascript," + encodeURIComponent(${JSON.stringify(hook)}));
     const { handler } = await import(${JSON.stringify(entryUrl)});
-    const res = await handler(${JSON.stringify(ev)}, {});
-    process.stdout.write(JSON.stringify(res));
+    process._rawDebug("INIT DONE");
+    const ev = ${JSON.stringify(ev)};
+    process.stdout.write(JSON.stringify(ev === null ? null : await handler(ev, {})));
     process.exit(0);`;
   const r = spawnSync(process.execPath, ["--input-type=module", "-e", code], { env: { PATH: process.env.PATH, ...env }, encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
-  const packages = new Set([...r.stderr.matchAll(/^LOAD .*\/node_modules\/((?:@[^/]+\/)?[^/]+)/gm)].map((m) => m[1]));
-  return { res: JSON.parse(r.stdout), packages: [...packages] };
+  const packagesIn = (text) => [...new Set([...text.matchAll(/^LOAD .*\/node_modules\/((?:@[^/]+\/)?[^/]+)/gm)].map((m) => m[1]))];
+  const [init, request] = r.stderr.split("INIT DONE");
+  return { res: JSON.parse(r.stdout), packages: packagesIn(r.stderr), initPackages: packagesIn(init), requestPackages: packagesIn(request) };
 }
 
 const MCP_ENTRY = new URL("../src/lambda.mjs", import.meta.url).href;
@@ -157,5 +160,73 @@ describe("RPL-547 MCP 함수: 검증기를 늦게 읽어도 거부 규칙은 그
     }
     const storeDown = await buildDefaultHandler(MCP_ENV, { loadVerifier: async () => async () => { throw new Error("store"); } });
     assert.equal((await storeDown(post(BEARER))).statusCode, 503);
+  });
+});
+
+describe("RPL-547 함수가 뜰 때(INIT) 미리 준비해, 다음 요청으로 기다림이 옮겨가지 않는다", () => {
+  const LAMBDA = { AWS_LAMBDA_FUNCTION_NAME: "fn-test", AWS_REGION: "us-east-1" };
+
+  test("MCP 함수: SDK·검증기·AWS SDK를 INIT에서 읽고, 첫 요청은 새로 읽지 않는다", () => {
+    const { res, initPackages, requestPackages } = coldRequest(MCP_ENTRY, { ...MCP_ENV, ...LAMBDA }, event("POST", "/mcp", { host: MCP_HOST }, "{}"));
+    assert.equal(res.statusCode, 401);
+    for (const name of ["@modelcontextprotocol/sdk", "oidc-provider", "@aws-sdk/client-dynamodb", "@aws-sdk/lib-dynamodb"]) assert.ok(initPackages.includes(name), name);
+    assert.deepEqual(requestPackages, []);
+  });
+
+  test("OAuth 함수: 조립을 INIT에서 시작한다. 키 저장소가 닫혀 있어도 뜨고, 안내 문서는 200이다", () => {
+    const env = { ...OAUTH_ENV, ...LAMBDA, AWS_ACCESS_KEY_ID: "test", AWS_SECRET_ACCESS_KEY: "test", AWS_ENDPOINT_URL: "http://127.0.0.1:9" };
+    const { res, initPackages } = coldRequest(OAUTH_ENTRY, env, event("GET", PRM));
+    assert.equal(res.statusCode, 200);
+    for (const name of ["oidc-provider", "@aws-sdk/client-dynamodb", "@aws-sdk/client-ssm"]) assert.ok(initPackages.includes(name), name);
+  });
+
+  test("OAuth 함수: 조립은 요청 없이 끝나고, 다음 요청은 그 결과를 쓴다", async () => {
+    let loads = 0;
+    const entry = createOAuthLambdaEntry({ env: OAUTH_ENV, loadDeps: async () => { loads += 1; return {}; }, assemble: async () => ({ handler: async () => ({ statusCode: 200, body: "assembled" }), service: {} }) });
+    await warmUpInInit(LAMBDA, entry.prepare);
+    assert.equal(loads, 1);
+    assert.equal((await entry(event("GET", "/.well-known/oauth-authorization-server"), {})).body, "assembled");
+    assert.equal(loads, 1);
+  });
+
+  test("OAuth 함수: INIT 조립이 실패해도 남지 않는다. 다음 요청이 다시 조립하고, 계속 실패하면 503이다", async () => {
+    let loads = 0;
+    const entry = createOAuthLambdaEntry({ env: OAUTH_ENV, loadDeps: async () => { loads += 1; if (loads < 3) throw new Error("down"); return {}; }, assemble: async () => ({ handler: async () => ({ statusCode: 200 }), service: {} }) });
+    await warmUpInInit(LAMBDA, entry.prepare);
+    assert.equal((await entry(event("GET", "/authorize"), {})).statusCode, 503);
+    assert.equal((await entry(event("GET", "/authorize"), {})).statusCode, 200);
+    assert.equal(loads, 3);
+  });
+
+  test("필수 설정이 없으면 INIT에서도 외부 패키지를 읽지 않는다", () => {
+    assert.deepEqual(coldRequest(OAUTH_ENTRY, LAMBDA).packages, []);
+    assert.deepEqual(coldRequest(MCP_ENTRY, { ...LAMBDA, OAUTH_MCP_AUTH: "on" }).packages, []);
+  });
+
+  test("Lambda 밖에서는 준비하지 않고, 안에서는 오류를 던지지 않으며 한도를 넘으면 기다리지 않는다", async () => {
+    await warmUpInInit({}, () => assert.fail("부르면 안 된다"));
+    await warmUpInInit(LAMBDA, async () => { throw new Error("down"); });
+    await warmUpInInit(LAMBDA, () => { throw new Error("sync"); });
+    await warmUpInInit(LAMBDA, () => new Promise(() => {}), { limitMs: 10 });
+  });
+});
+
+describe("RPL-547 늦게 읽기의 재시도와 인스턴스 공유 상태", () => {
+  test("검증기 준비가 한 번 실패해도 다음 요청은 다시 준비해 통과한다", async () => {
+    let loads = 0;
+    const loadVerifier = async () => { loads += 1; return loads === 1 ? null : async () => ({ ok: false, status: 401 }); };
+    const handler = await buildDefaultHandler(MCP_ENV, { loadVerifier });
+    const ev = event("POST", "/mcp", { host: MCP_HOST, authorization: "Bearer opaque-test" }, "{}");
+    assert.equal((await handler(ev)).statusCode, 500);
+    assert.equal((await handler(ev)).statusCode, 401);
+    assert.equal(loads, 2);
+  });
+
+  test("동시 검사 요청은 인스턴스의 같은 상한(2)을 나눠 쓴다: 3개 중 1개는 거부된다", async () => {
+    const handler = createLambdaHandler({ REMOTE_HARNESS_ALLOWED_HOSTS: MCP_HOST, REMOTE_HARNESS_PILOT_TOKEN: "test-only-token" });
+    const headers = { host: MCP_HOST, authorization: "Bearer test-only-token", "content-type": "application/json", accept: "application/json, text/event-stream" };
+    const call = (id) => handler(event("POST", "/mcp", headers, JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "tech_hive_check_draft", arguments: { draft: "점검 초안" } } })));
+    const bodies = (await Promise.all([call(1), call(2), call(3)])).map((r) => r.body);
+    assert.equal(bodies.filter((b) => b.includes("검사 요청이 많아")).length, 1);
   });
 });
