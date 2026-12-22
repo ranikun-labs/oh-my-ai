@@ -10,6 +10,7 @@
 //
 // 상태: 한도 카운터와 실패 카운터는 createRequestGuard가 만든 클로저에 든다. 요청마다 새로 만들면 한도가 무의미하다.
 import crypto from "node:crypto";
+import { PRM_PATHS } from "./protected-resource.mjs";
 
 export const MCP_PATH = "/mcp";
 export const MAX_BODY_BYTES = 256 * 1024; // 계약 §2.5 요청 본문 최대 256 KB
@@ -110,6 +111,8 @@ export function createRequestGuard(config = {}) {
   }
   const tokenHash = pilotToken === undefined ? null : sha256(pilotToken);
 
+  // servesProtectedResource: MCP 호스트가 PRM 문서를 실제로 낼 때만 true다(RPL-446). 꺼져 있으면 well-known 경로는 기존처럼 404다.
+  const servesProtectedResource = config.servesProtectedResource === true;
   const exemptTokenPaths = new Set(config.exemptTokenPaths ?? DEFAULT_EXEMPT_TOKEN_PATHS);
   const limit = resolveRequestLimit(config.requestLimit, pilotToken !== undefined || externalAuth);
 
@@ -166,6 +169,11 @@ export function createRequestGuard(config = {}) {
     }
     if (!originAllowed(input.origin)) {
       return deny(403, -32000, "허용되지 않은 Origin이어서 거부합니다.");
+    }
+    if (servesProtectedResource && PRM_PATHS.includes(input.path)) {
+      // PRM 문서는 인증 없이 읽는다(RFC 9728). GET만 받고, 한도 카운터는 건드리지 않는다.
+      if (input.method !== "GET") return deny(405, -32000, "이 경로는 GET만 받습니다.");
+      return { ok: true, protectedResource: true };
     }
     if (input.path !== MCP_PATH) {
       return deny(404, -32000, "경로가 없습니다. 엔드포인트는 POST /mcp 입니다.");

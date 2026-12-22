@@ -15,6 +15,7 @@ import { createMcpServer, buildTools, BETA_TOOL_NAMES } from "../src/app.mjs";
 import * as route from "../src/tools/harness-route.mjs";
 import * as proc from "../src/tools/harness-procedure.mjs";
 import * as check from "../src/tools/harness-check.mjs";
+import { buildKnowledgeToolDef } from "../src/tools/knowledge-resolve.mjs";
 import { checkF1Report, validateF1Report } from "../../scripts/f1-report-advisory.mjs";
 import { checkServerBoundary } from "../../scripts/ci/check-server-boundary.mjs";
 import { ToolBusyError, TECH_HIVE_RESOURCE_LIMITS } from "../src/tools/tech-hive-check.mjs";
@@ -364,5 +365,58 @@ describe("F1 advisory 판정 분리 (CLI 회귀 없음)", () => {
 describe("서버 경계", () => {
   test("scripts/ci/check-server-boundary.mjs 위반이 없다", () => {
     assert.deepEqual(checkServerBoundary({ root: REPO }), []);
+  });
+});
+
+// RPL-446 디렉터리 등록 1단계: 모든 도구에 사람이 읽는 title과 세 hint(readOnly·destructive·openWorld)를 명시한다.
+// openWorldHint는 도구가 저장소 밖(GitHub)을 읽는지로 정한다. 근거는 도구별 설명 줄 참고.
+describe("도구 표시 정보와 annotations (RPL-446)", () => {
+  const MAX_TOOL_NAME_LENGTH = 64;
+  // 도구별 openWorldHint 근거. 로컬 파일·Worker만 쓰면 false, GitHub 고정 커밋을 읽으면 true.
+  const OPEN_WORLD_BY_NAME = {
+    model_policy: false, // 로컬 계약 파일만 읽는다
+    tech_hive_check_draft: false, // 본문을 받아 로컬 Worker에서 검사한다
+    harness_route: false, // 로컬 색인만 읽는다
+    harness_procedure: false, // 로컬 계약·요약 파일만 읽는다
+    harness_check: false, // 로컬 Worker에서 텍스트만 검사한다
+  };
+
+  function assertDisplayFields(tool) {
+    assert.ok(tool.name.length > 0 && tool.name.length <= MAX_TOOL_NAME_LENGTH, `도구 이름 길이 위반: ${tool.name}`);
+    assert.equal(typeof tool.title, "string", `${tool.name}: title이 없다`);
+    assert.ok(tool.title.trim().length > 0, `${tool.name}: title이 비었다`);
+    assert.equal(tool.annotations.title, tool.title, `${tool.name}: annotations.title이 title과 다르다`);
+    for (const key of ["readOnlyHint", "destructiveHint", "openWorldHint"]) {
+      assert.equal(typeof tool.annotations[key], "boolean", `${tool.name}: ${key}가 boolean이 아니다`);
+    }
+    assert.equal(tool.annotations.readOnlyHint, true, `${tool.name}: 읽기 전용이어야 한다`);
+    assert.equal(tool.annotations.destructiveHint, false, `${tool.name}: 파괴적이면 안 된다`);
+  }
+
+  test("tools/list의 모든 도구에 title과 세 hint가 명시돼 있고, openWorldHint는 도구별 근거와 같다", async () => {
+    const server = createMcpServer({ env: {} });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    const client = new Client({ name: "rpl446-test", version: "0.0.0" });
+    await client.connect(clientTransport);
+    try {
+      const { tools } = await client.listTools();
+      assert.ok(tools.length >= 5, "도구 목록이 비었다");
+      for (const tool of tools) {
+        assertDisplayFields(tool);
+        if (tool.name in OPEN_WORLD_BY_NAME) {
+          assert.equal(tool.annotations.openWorldHint, OPEN_WORLD_BY_NAME[tool.name], `${tool.name}: openWorldHint 근거와 다르다`);
+        }
+      }
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  test("knowledge_resolve 정의도 같은 형식이며 GitHub를 읽으므로 openWorldHint는 true다", () => {
+    const tool = buildKnowledgeToolDef({ repos: [{ id: "spec-repo" }], env: {} });
+    assertDisplayFields(tool);
+    assert.equal(tool.annotations.openWorldHint, true);
   });
 });

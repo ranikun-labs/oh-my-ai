@@ -73,7 +73,8 @@ export function buildTools({
       description: "승인된 모델 정책으로 역할·위험도에 맞는 기본 모델을 고르거나(default), 요청한 모델 조합이 허용되는지 확인한다(check). 읽기 전용이며 파일을 쓰지 않는다.",
       inputSchema: contract.input,
       outputSchema: contract.output,
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      title: "Model Policy Lookup",
+      annotations: { title: "Model Policy Lookup", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       run: args => runModelPolicy(args, { env, runtimeCapabilities }),
       validateInput: validateToolInput,
       validateOutput: outputErrors,
@@ -83,7 +84,8 @@ export function buildTools({
       description: "Tech Hive 게시 전 검사. 초안(draft)과 승인 원본(original)을 비교해 PASS 또는 BLOCK을 돌려준다. 읽기 전용. 이 도구만 본문을 서버로 받는 예외이며, 본문은 저장하지 않고 로그에도 남기지 않는다. 로컬에서 실행할 수 없는 클라이언트용이고, Claude Code·Codex는 로컬 CLI를 쓴다.",
       inputSchema: loadTechHiveContract().input,
       outputSchema: loadTechHiveContract().output,
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      title: "Tech Hive Draft Pre-Publish Check",
+      annotations: { title: "Tech Hive Draft Pre-Publish Check", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       run: args => runTechHiveCheck(args, {
         timeoutMs: techHiveTimeoutMs, gate: techHiveGate, resourceLimits: techHiveResourceLimits,
       }),
@@ -99,7 +101,8 @@ export function buildTools({
       description: "자연어 요청에 하네스 절차(스킬)가 필요할 때 후보 최대 3개를 고른다. 보고서·PR·Jira·설계·개발 진행처럼 어떤 절차를 따를지 모호할 때 먼저 쓴다. 읽기 전용, 요청 원문은 저장하지 않는다. Use when a natural-language request may need a harness procedure; returns up to 3 candidate skills (read-only).",
       inputSchema: loadHarnessRouteContract().input,
       outputSchema: loadHarnessRouteContract().output,
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      title: "Harness Procedure Route Finder",
+      annotations: { title: "Harness Procedure Route Finder", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       run: args => runHarnessRoute(args, { hiddenSkills: harnessHiddenSkills, procedures: harnessProcedures }),
       validateInput: validateHarnessRouteInput,
       validateOutput: harnessRouteOutputErrors,
@@ -109,7 +112,8 @@ export function buildTools({
       description: "하네스 절차의 공개 요약(F1 보고, 한국어 작성, 개발 대표 흐름, 시니어 사전 점검, F4 기본, 실행 환경 지원)을 받는다. 절차를 알려줄 뿐 서버가 실행하지 않는다. 읽기 전용. Use to get the public summary of a harness procedure before following it; the server does not execute it (read-only).",
       inputSchema: loadHarnessProcedureContract().input,
       outputSchema: loadHarnessProcedureContract().output,
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      title: "Harness Procedure Summary",
+      annotations: { title: "Harness Procedure Summary", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       run: args => runHarnessProcedure(args, { capabilities: harnessCapabilities }),
       validateInput: validateHarnessProcedureInput,
       validateOutput: harnessProcedureOutputErrors,
@@ -119,7 +123,8 @@ export function buildTools({
       description: "짧은 텍스트의 구조·언어를 검사한다. f1_structure는 F1 보고 구조(advisory), korean_report는 한국어 보고 여부를 본다. 사실(URL·SHA·테스트 결과)은 검증하지 않는다. 읽기 전용, 본문 미저장. Use to run an advisory structure (f1_structure) or Korean-language (korean_report) check on report text; facts are not verified (read-only).",
       inputSchema: loadHarnessCheckContract().input,
       outputSchema: loadHarnessCheckContract().output,
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      title: "Harness Report Text Check",
+      annotations: { title: "Harness Report Text Check", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       run: args => runHarnessCheck(args, { timeoutMs: harnessCheckTimeoutMs, gate: harnessCheckGate }),
       summarize: harnessCheckSummaryLine,
       validateInput: validateHarnessCheckInput,
@@ -147,8 +152,8 @@ export function createMcpServer(options = {}) {
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: tools.map(({ name, description, inputSchema, outputSchema, annotations }) => ({
-      name, description, inputSchema, outputSchema, annotations,
+    tools: tools.map(({ name, title, description, inputSchema, outputSchema, annotations }) => ({
+      name, title, description, inputSchema, outputSchema, annotations,
     })),
   }));
 
