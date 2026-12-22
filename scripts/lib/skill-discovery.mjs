@@ -23,7 +23,8 @@ export const RESERVED_GROUPS = Object.freeze(["core", "library"]);
 export const NON_SKILL_DIRS = Object.freeze([]);
 export const TIERS = Object.freeze(["core", "library"]);
 
-// 과도기 Core 목록. Skill을 skills/core/ 로 물리적으로 옮기거나 metadata.tier 를 쓰면 이 목록에서 빼고 삭제한다.
+// 과도기 Core 목록. Skill을 물리 그룹 skills/core/ 로 옮기면 이 목록에서 뺀다.
+// metadata.tier: core 만 쓴 Skill은 원본이 사라지면 필수였다는 정보도 사라지므로 이 목록에 함께 둔다(tierSource 는 metadata 로 유지).
 // 이 배열이 Core 목록의 유일한 정의다. 다른 파일은 이 목록을 복사하지 말고 discovery 결과의 tier 를 읽는다.
 // 목록에 있어도 source 트리에 없으면 coreIdsOf() 가 present:false 로 돌려준다(missing-source 표시용).
 export const TRANSITIONAL_CORE_IDS = Object.freeze([
@@ -39,6 +40,8 @@ export const TRANSITIONAL_CORE_IDS = Object.freeze([
   "execution-recovery",
   "work-start",
   "batch-report",
+  "knowledge-resolve",
+  "work-assignment",
 ]);
 
 // 진입점 판정. Node 는 메인 모듈의 import.meta.url 을 realpath 로 주고 argv[1] 은 호출 경로(심링크 포함)다.
