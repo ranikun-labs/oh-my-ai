@@ -272,6 +272,24 @@ test("다음 명령의 --root 는 공백·; 가 든 경로를 한 인자로 남�
   assert.equal(echo.stdout, weird, "셸 인용이 경로를 깨뜨렸다");
 });
 
+test("클론 없음 안내: 문서를 못 찾으면 text 는 stdout, json 은 stderr 로 받기 명령을 내고 종료 1을 유지한다", () => {
+  const r2 = path.join(base, "root-missing");
+  fs.mkdirSync(r2);
+  writeConfig(r2, [["docs-missing", "https://user:s3cret@example.com/o/docs-missing"]]);
+  const cmd = `git clone -- 'https://example.com/o/docs-missing' '${r2}/docs-missing'`;
+  const t = show(r2, ["ADR-0001", "--format", "text", "--offline"]);
+  assert.equal(t.code, 1);
+  assert.ok(t.out.includes(cmd), t.out);
+  assert.match(t.out, /OHMYAI_DOCS_ROOT/);
+  assert.match(t.out, /결과 없음이 아니다/);
+  const j = showJson(r2, ["ADR-0001"]);
+  assert.equal(j.code, 1);
+  assert.deepEqual(j.doc.failed_repos, ["docs-missing: unreachable"]);
+  assert.equal(JSON.stringify(j.doc).includes("git clone"), false);
+  assert.ok(j.err.includes(cmd), j.err);
+  assert.doesNotMatch(t.out + t.err + j.err, /s3cret/);
+});
+
 test("readBlob 은 없는 저장소·객체에서 null 을 돌려준다(F5)", () => {
   assert.equal(readBlob(path.join(base, "no-such-repo"), "0123456789012345678901234567890123456789", "x.md"), null);
   assert.equal(readBlob(path.join(root, "docs-a"), "0123456789012345678901234567890123456789", "x.md"), null);

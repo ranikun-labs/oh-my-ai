@@ -120,6 +120,23 @@ export function redactText(raw) {
     .replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s'"?#]*)[?#][^\s'"]*/gi, "$1");
 }
 
+// 셸 인용: 작은따옴표로 감싸고 안쪽 작은따옴표는 '\'' 로 이스케이프한다(공백·; 가 든 경로도 한 인자로 남는다).
+export function shellQuote(v) {
+  return `'${String(v).split("'").join("'\\''")}'`;
+}
+
+// 클론이 없는 레포가 있을 때 사람에게 보여 줄 다음 행동(RPL-608). 없으면 null.
+// CLI 는 스스로 받지 않는다(네트워크·디스크·권한을 사용자 모르게 쓰지 않는다). 주소는 자격 정보를 지우고 낸다.
+export function missingCloneGuide(missing, total, root) {
+  if (!missing.length) return null;
+  return [
+    `문서 저장소 클론 없음 (${missing.length}/${total}): ${missing.map(r => r.id).join(", ")}. 이 저장소의 문서는 확인하지 못했다('문서 없음'이 아니다).`,
+    "  받는 명령(자동으로 받지 않는다. 사용자 확인 뒤 실행하고, 저장소 접근 권한이 필요하다):",
+    ...missing.map(r => `    git clone -- ${shellQuote(sanitizeUrl(r.remote))} ${shellQuote(path.join(root, r.id))}`),
+    `  지금 찾는 위치: ${root}. 이미 다른 곳에 있으면 그 상위 디렉터리를 --root <dir> 또는 환경 변수 OHMYAI_DOCS_ROOT 로 지정한다.`,
+  ].join("\n");
+}
+
 // 커밋 트리를 임시 디렉터리에 푼다. 작업 트리·export-ignore 와 무관하게 index 의 blob 을 그대로 쓴다.
 function extractTree(clone, sha, tmp) {
   const idx = path.join(tmp, "..index");
@@ -135,7 +152,7 @@ function extractTree(clone, sha, tmp) {
   return { ok: true };
 }
 
-// 레포 한 개를 조회한다. 반환: { coverage, warnings, judged: {results, excluded} | null }
+// 레포 한 개를 조회한다. 반환: { coverage, warnings, judged: {results, excluded} | null, missingClone?: true }
 export function processRepo(repo, root, opts, keys) {
   const clone = path.join(root, repo.id);
   const ref = `origin/${repo.branch}`;
@@ -147,7 +164,7 @@ export function processRepo(repo, root, opts, keys) {
     return { coverage, warnings, judged: null };
   };
 
-  if (!fs.existsSync(clone)) return stop("unreachable", `클론 없음: ${clone}`);
+  if (!fs.existsSync(clone)) return { ...stop("unreachable", `클론 없음: ${clone}`), missingClone: true };
   // 클론 경로의 최상위가 그 경로 자체인지 확인한다. 하위 디렉터리면 상위 레포의 origin 을 읽게 되므로 제외한다(fail-closed).
   const top = git(clone, ["rev-parse", "--show-toplevel"]);
   if (top.status !== 0) return stop("unreachable", `git 클론이 아님: ${clone}`);
@@ -203,7 +220,7 @@ export function processRepo(repo, root, opts, keys) {
   }
 }
 
-function renderText(doc) {
+function renderText(doc, guide) {
   const lines = [];
   lines.push(`knowledge resolve${doc.query.topic ? ` (topic: ${doc.query.topic})` : ""}`);
   lines.push("coverage:");
@@ -211,6 +228,7 @@ function renderText(doc) {
     const sha = c.manifest_sha ? ` ${c.manifest_sha.slice(0, 7)}` : "";
     lines.push(`  ${id}: ${c.state}${sha}${c.fetched ? "" : " (fetch 안 함)"}`);
   }
+  if (guide) lines.push(guide);
   const group = (name, pred) => {
     const items = doc.results.filter(pred);
     lines.push(`${name} (${items.length}):`);
@@ -274,6 +292,7 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
   const warnings = [];
   const results = [];
   const excluded = [];
+  const missing = [];
   for (const repo of selected) {
     let r;
     try {
@@ -284,6 +303,7 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
       return EXIT_TMP_UNWRITABLE;
     }
     coverage[repo.id] = r.coverage;
+    if (r.missingClone) missing.push(repo);
     warnings.push(...r.warnings);
     if (r.judged) {
       // verified: 이번 실행에서 origin 을 fetch 해 최신 원격과 대조한 결과만 true.
@@ -312,6 +332,9 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
     warnings,
     note: NOTE,
   };
-  out(opts.format === "json" ? JSON.stringify(doc, null, 2) : renderText(doc));
+  // JSON stdout 은 기존과 같게 두고 안내는 stderr 로만 낸다(경고 문자열을 비교하는 소비자를 깨지 않는다).
+  const guide = missingCloneGuide(missing, selected.length, root);
+  out(opts.format === "json" ? JSON.stringify(doc, null, 2) : renderText(doc, guide));
+  if (guide && opts.format === "json") err(guide);
   return 0;
 }
