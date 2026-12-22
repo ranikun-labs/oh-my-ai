@@ -240,6 +240,33 @@ test("ON 재배포: OAuth 입력이 없어도 함수에 있던 OAuth 값과 토�
   assert.doesNotMatch(r.calls, IAM_WRITE);
 });
 
+const ISSUER = "https://oauth.example.invalid";
+
+test("OAUTH_ISSUER(RPL-547): 주면 환경에 들어가고, 재배포 때 유지되며, 없으면 키를 넣지 않는다", () => {
+  const given = run(setup(), DEPLOY, { extraEnv: { ...ONE, OAUTH_ISSUER: ISSUER } });
+  assert.equal(given.status, 0, given.out);
+  assert.equal(given.written.OAUTH_ISSUER, ISSUER);
+  assert.equal(given.out.includes(ISSUER), false, "값은 출력하지 않는다");
+
+  const kept = run(setup(), DEPLOY, { fnExists: 1, url: 1, extraEnv: { ...ONE, FAKE_VAR_OAUTH_ISSUER: ISSUER } });
+  assert.equal(kept.status, 0, kept.out);
+  assert.equal(kept.written.OAUTH_ISSUER, ISSUER, "재배포로 발급자 값이 사라지면 안 된다");
+
+  const none = run(setup(), DEPLOY, { extraEnv: ONE });
+  assert.equal(none.status, 0, none.out);
+  assert.equal("OAUTH_ISSUER" in none.written, false);
+});
+
+test("OAUTH_ISSUER(RPL-547): 형식이 틀리면 쓰기 전에 중단하고 값을 출력하지 않는다", () => {
+  for (const bad of ["http://oauth.example.invalid", "https://oauth.example.invalid/", "https://oauth.example.invalid?x=1", "https://u@oauth.example.invalid"]) {
+    const r = run(setup(), DEPLOY, { extraEnv: { ...ONE, OAUTH_ISSUER: bad } });
+    assert.notEqual(r.status, 0, bad);
+    assert.doesNotMatch(r.calls, WRITE, bad);
+    assert.equal(r.written, null, bad);
+    assert.equal(r.out.includes(bad), false);
+  }
+});
+
 test("ON 필수값 누락: 값 4개 중 하나가 없으면 AWS 쓰기 전에 중단한다 (플래그 누락은 꺼짐이다)", () => {
   for (const omit of Object.keys(ONE).filter(k => k !== "OAUTH_MCP_AUTH")) {
     const ctx = setup();
