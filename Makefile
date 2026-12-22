@@ -87,6 +87,7 @@ test-design-evidence-check:
 
 test-oh-my-ai-cli:
 	node ./scripts/test-oh-my-ai-cli.mjs
+	node ./scripts/test-oh-my-ai-cli-update.mjs
 	node ./scripts/test-oh-my-ai-cli-doctor.mjs
 	node ./scripts/test-oh-my-ai-cli-doctor-hook-path.mjs
 	node ./scripts/test-oh-my-ai-cli-doctor-docs.mjs
