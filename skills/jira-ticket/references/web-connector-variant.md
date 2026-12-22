@@ -67,6 +67,8 @@ Node·Shell 실행이 가능한 Runtime(Claude Code, Codex 등)에서는 (a)가 
 - 최소 입력은 SKILL.md E절 목록을 그대로 따른다.
 - 최소 입력 7종: Project, Issue Type, Summary, Assignee, Priority, Product, Primary Repository.
 - 단, 실제 Create Metadata에 `priority` 필드가 없으면 Priority는 요구하지 않고 요청에도 넣지 않는다(RPL-569).
+- Assignee·Labels도 화면에 없으면 요청에서 빼고, Preview와 최종 보고에 보내지 않은 필드로 적는다.
+- 기본값 없는 필수 필드(Product `customfield_10108`, Component `customfield_10109`, 시작 날짜 `customfield_10015`)는 사용자가 정한 값만 쓴다. 필드 ID·옵션 ID·값과 이슈 유형 ID를 Preview에 적는다. 값이 없거나 허용 목록에 없으면 Create 0이다.
 - Area는 최소 입력이 아니다.
 - Area가 없으면 Description에 Not Verifiable로 적고, Create를 차단하지 않는다.
 - 필수 필드 누락 시 Create 0이다.

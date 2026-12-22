@@ -23,7 +23,9 @@
 - Assignee:
 - Priority:
 - Technical Labels:
-- Issue Type:
+- Issue Type (name and ID):
+- Required Create Fields (`create_fields`: field ID, option ID, value):
+- Not on Create Screen (will not be sent):
 
 All Target values except Technical Labels are minimum Create input,
 except Priority when it is not on the live Create screen (RPL-569). Missing,

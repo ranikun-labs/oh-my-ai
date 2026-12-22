@@ -70,11 +70,20 @@ function priorityOnCreateScreen(metadata) {
   return Object.hasOwn(fields, "priority");
 }
 
-// RPL-569: §8.3은 실제 Create 화면에 있는 공통 필드만 보낸다. 없는 필드는 Preview에 드러내고 요청에서 뺀다.
+// RPL-569: §8.3·Legacy(묶음 포함)는 실제 Create 화면에 있는 공통 필드만 보낸다. 없는 필드는 Preview에 드러내고 요청에서 뺀다.
+// G3 Target은 자체 계약을 쓰므로 해당 없다.
 const SCREEN_DEPENDENT_FIELDS = ["assignee", "labels", "priority"];
-function task83OffScreenFields(task83) {
-  const fields = task83?.create_metadata?.fields ?? {};
-  return SCREEN_DEPENDENT_FIELDS.filter(id => !Object.hasOwn(fields, id));
+function offScreenFields(metadata) {
+  if (metadata?.target_create != null) return [];
+  const live = metadata?.task_83 != null ? metadata.task_83.create_metadata : metadata?.create_metadata;
+  if (!live?.fields) return [];
+  return SCREEN_DEPENDENT_FIELDS.filter(id => !Object.hasOwn(live.fields, id));
+}
+
+/** 사용자가 값을 넣었지만 화면에 없어 Jira로 보내지 않는 필드. 최종 결과에 알린다. */
+function unsentInputFields(metadata) {
+  return offScreenFields(metadata).filter(id => id === "labels"
+    ? canonicalLabels(metadata.labels).length > 0 : normalizedText(metadata[id]) !== "");
 }
 
 // RPL-569: hasDefaultValue=true인데 defaultValue 키가 비어 있으면 증거가 모순이다. 키가 없으면(실제 reporter 형태) 모순이 아니다.
@@ -112,7 +121,33 @@ function missingCreateMetadata(contract, metadata) {
 const LEGACY_METADATA_MAX_AGE_MS = 60 * 60 * 1000;
 // 이 경로가 실제 값을 실어 보내는 Create 필드만 적는다. 그 밖의 필수 필드가 있으면 추측하지 않고 차단한다.
 const LEGACY_COVERED_REQUIRED = new Set(["summary", "project", "issuetype", "description", "assignee", "priority", "labels"]);
+// RPL-569: Legacy(묶음 포함)에서 사용자가 명시해 보낼 수 있는 필수 필드와 스키마 종류. 이 밖의 필드는 받지 않는다.
+const LEGACY_INPUT_FIELDS = new Map([["customfield_10108", "option"], ["customfield_10109", "option"], ["customfield_10015", "date"]]);
+
+/** 명시 입력은 실제 화면에서 "필수·기본값 없음"인 필드에만 허용한다. 선택 Target 필드를 G3 활성화 없이 쓰는 우회로가 되지 않게 한다. */
+function legacyCreateFieldsError(input, fields) {
+  if (input == null) return null;
+  if (typeof input !== "object" || Array.isArray(input)) return "create_fields는 필드 ID별 객체여야 한다 — 차단";
+  for (const [id, value] of Object.entries(input)) {
+    const type = LEGACY_INPUT_FIELDS.get(id), field = Object.hasOwn(fields, id) ? fields[id] : null;
+    if (!type) return `create_fields 입력(${id})은 이 경로가 지원하지 않는 필드 — 차단`;
+    if (field?.required !== true || field.hasDefaultValue !== false || field.defaultValue != null)
+      return `create_fields 입력(${id})이 실제 Metadata에서 필수·기본값 없음 필드가 아니다 — 차단`;
+    if (field.schema?.type !== type) return `create_fields 입력(${id})의 스키마 종류가 ${type}이 아니다 — 차단`;
+    if (type === "option" ? !task83OptionPicked(field, value) || Object.keys(value).length !== 2 : !validSupplementalValue(id, value))
+      return `create_fields 입력(${id})의 ${type === "option" ? "옵션 ID/값이 실제 허용 목록과 불일치" : "날짜 형식 오류(YYYY-MM-DD)"} — 차단`;
+  }
+  return null;
+}
+
+function legacyCreateFields(input) {
+  return Object.fromEntries(Object.entries(input)
+    .map(([id, value]) => [id, LEGACY_INPUT_FIELDS.get(id) === "option" ? { id: value.id } : value]));
+}
+
 export function liveCreateMetadataError(metadata, now = Date.now()) {
+  // Epic은 E.1 Target 전용이다. 묶음도 이 검사를 거치므로 create_fields로 우회할 수 없다.
+  if (isEpicIssueType(metadata?.issue_type)) return "Epic은 E.1 Target 경로로만 만든다 — Legacy·묶음 Create 차단";
   const live = metadata?.create_metadata;
   if (!live || typeof live !== "object" || Array.isArray(live)) return "실제 Jira Create Metadata 증거 없음 — Search·Create 전 차단";
   if (live.source !== "live_jira_create_metadata") return "Create Metadata 출처가 실제 Jira 조회(live_jira_create_metadata)가 아님";
@@ -130,11 +165,16 @@ export function liveCreateMetadataError(metadata, now = Date.now()) {
   for (const id of ["summary", "project", "issuetype"]) {
     if (fields[id]?.required !== true) return `Create 필드(${id})가 실제 Metadata에 필수로 없다 — 증거 불충분`;
   }
+  const inputProblem = legacyCreateFieldsError(metadata.create_fields, fields);
+  if (inputProblem) return inputProblem;
   for (const [id, field] of Object.entries(fields)) {
     if (field?.required !== true || LEGACY_COVERED_REQUIRED.has(id)) continue;
+    if (metadata.create_fields != null && Object.hasOwn(metadata.create_fields, id)) continue; // 위에서 값까지 검증했다
     if (typeof field.hasDefaultValue !== "boolean")
       return `필수 필드(${id})의 기본값 정보(hasDefaultValue)가 없거나 boolean이 아니다 — 추측하지 않고 차단`;
-    // hasDefaultValue===false(기본값 없음)는 이 경로가 값을 채울 수 없으므로 차단하고 필드명을 알린다.
+    // hasDefaultValue===false(기본값 없음)인데 명시 입력이 없으면 추측하지 않고 차단하고 필드명을 알린다.
+    if (field.hasDefaultValue === false && LEGACY_INPUT_FIELDS.has(id))
+      return `필수 필드(${id})는 기본값이 없다 — metadata.create_fields에 값을 명시해야 한다, 차단`;
     if (field.hasDefaultValue === false)
       return `필수 필드(${id})는 기본값이 없어 이 경로가 값을 채울 수 없다 — 미지원, 차단`;
     if (emptyDeclaredDefault(field))
@@ -560,8 +600,9 @@ function previewPayload(state, search) {
     ...(state.target_mode ? { target_create: state.metadata.target_create } : {}),
     // §8.3 설정도 Preview에 넣어야 승인 뒤 Metadata·옵션·요청 ID가 바뀌지 않는다. 일반 경로면 키를 만들지 않아 기존 해시가 그대로다.
     ...(state.task83_mode ? { task_83: state.metadata.task_83 } : {}),
-    ...(state.task83_mode && task83OffScreenFields(state.metadata.task_83).length
-      ? { fields_not_on_create_screen: task83OffScreenFields(state.metadata.task_83) } : {}),
+    ...(offScreenFields(state.metadata).length ? { fields_not_on_create_screen: offScreenFields(state.metadata) } : {}),
+    // RPL-569: Legacy 명시 필수 필드(필드 ID·옵션 ID·값)도 Preview·승인 해시에 묶는다.
+    ...(state.metadata.create_fields != null && !state.target_mode && !state.task83_mode ? { create_fields: state.metadata.create_fields } : {}),
     // RPL-569: Legacy Preview에 실제 Create Metadata(유형 ID·필수 필드·허용 옵션)를 넣어 사람이 보고 승인하게 하고, 승인 뒤 바뀌면 preview_id가 달라진다.
     ...(state.metadata.create_metadata != null && !state.target_mode && !state.task83_mode ? { create_metadata: state.metadata.create_metadata } : {}),
     duplicate_search: search,
@@ -698,7 +739,7 @@ export function buildJiraTicketCreateRequest(snapshot) {
   const metadata = snapshot.target_create?.create_metadata;
   const usesTaskMetadata = snapshot.project === "RPL" && snapshot.issue_type === "Task"
     && metadata?.issue_type_id === "10010" && metadata.fields != null;
-  const offScreen = snapshot.task_83 ? task83OffScreenFields(snapshot.task_83) : [];
+  const offScreen = snapshot.fields_not_on_create_screen ?? [];
   const wrappers = Object.fromEntries(["assignee", "priority", "labels"]
     .filter(field => !(field === "priority" && snapshot.priority_on_create_screen === false))
     .filter(field => !offScreen.includes(field))
@@ -712,6 +753,7 @@ export function buildJiraTicketCreateRequest(snapshot) {
     ...(snapshot.parent != null ? { parent: snapshot.parent } : {}),
     ...(snapshot.target_create ? { fields: targetCreateFields(snapshot) } : {}),
     ...(snapshot.task_83 ? { fields: task83CreateFields(snapshot.task_83) } : {}),
+    ...(snapshot.create_fields ? { issue_type_id: snapshot.create_metadata.issue_type_id, fields: legacyCreateFields(snapshot.create_fields) } : {}),
   };
 }
 
@@ -789,6 +831,9 @@ export function beginJiraTicketCreateWorkflow(input) {
       });
     }
   }
+  if (state.metadata?.create_fields != null && (state.target_mode || state.task83_mode)) return terminal(state, {
+    approval_status: "blocked", allowed_next_step: "create_fields는 Legacy 전용 입력이다. G3 Target·§8.3은 각자의 selection을 쓴다",
+  });
   const missing = missingCreateMetadata(state.contract, state.metadata);
   if (missing.length) return terminal(state, {
     missing_metadata: missing, approval_status: "blocked", verification_status: "NOT_VERIFIABLE", allowed_next_step: "누락 Metadata 보완",
@@ -988,6 +1033,8 @@ function approvePreview(state, approval) {
   // The Create request and later result verification share this exact snapshot;
   // neither rereads mutable state.preview, state.contract, or state.metadata.
   state.approved_snapshot = JSON.parse(JSON.stringify(currentSnapshot));
+  const unsent = unsentInputFields(state.metadata);
+  if (unsent.length) state.report.fields_not_sent = unsent;
   if (state.task83_mode) state.stage = "task83_await_create";
   if (state.target_mode) {
     state.stage = "await_intent";
@@ -1005,10 +1052,23 @@ function approvePreview(state, approval) {
   return { state, report: state.report, required_action: { type: "jira.create_required", request: buildJiraTicketCreateRequest(state.approved_snapshot), preview_id: state.preview_id } };
 }
 
+/** RPL-569: Create 400의 원인을 필드별로 분류한다. 진단용이며 변경 0의 증거로 쓰지 않는다. 응답 원문은 남기지 않는다. */
+function classifyCreateFailure(created) {
+  if (created?.http_status !== 400 || created.key) return null;
+  const errors = created.field_errors && typeof created.field_errors === "object" && !Array.isArray(created.field_errors)
+    ? Object.entries(created.field_errors).filter(([id]) => /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(id)) : [];
+  const fields = Object.fromEntries(errors.map(([id, message]) => [id,
+    /cannot be set|appropriate screen|설정할 수 없/i.test(message) ? "field_not_on_screen"
+      : /required|필수/i.test(message) ? "required_field_missing" : "invalid_field_value"]));
+  return { http_status: 400, categories: errors.length ? [...new Set(Object.values(fields))].sort() : ["unclassified"], fields };
+}
+
 /** Only an explicit pre-call rejection (no Jira tool invoked) may record zero writes; any other throw stays ambiguous. */
 function createCallFailure(error) {
   if (error?.tool_call_count === 0 && error?.mutation_status === "not_started")
     return { kind: "rejected_before_call", tool_call_count: 0, mutation_status: "not_started" };
+  if (error?.http_status === 400)
+    return { kind: "http_error", http_status: 400, field_errors: error.field_errors, tool_call_count: 1 };
   return { kind: "timeout", tool_call_count: 1 };
 }
 
@@ -1056,6 +1116,12 @@ export function applyJiraCreateResult(state, rawCreated) {
       mutation_status: "0", verification_status: "not_verifiable", automatic_retry: false,
       allowed_next_step: "Jira Create was not called; obtain a fresh approved Preview before any retry",
     });
+  }
+  const failure = classifyCreateFailure(created);
+  if (failure) {
+    created.tool_call_count ??= 1; // 400은 호출이 있었다는 뜻이므로 0회로 적지 않는다.
+    state.report.create_failure = failure;
+    state.report.write_evidence.push(`Create rejected by Jira (400): ${failure.categories.join(", ")}`);
   }
   // A Jira Create result may already represent a real mutation. Until both GET
   // and durable Origin registration pass it is never safe to report 0 writes.
@@ -1273,4 +1339,4 @@ export async function runJiraTicketCreateWorkflow({ adapter, contract, metadata,
   return step.report;
 }
 
-export { BLOCKING_SENTINELS, CONTRACT_FIELDS, canonicalLabels, claimLegacyConsumption, createDescription, hasCapability, hasValidContract, isSubIssue, issueUrlMatches, missingCreateMetadata, previewId, previewPayload, searchRequest, validSiteOrigin };
+export { BLOCKING_SENTINELS, CONTRACT_FIELDS, canonicalLabels, claimLegacyConsumption, createDescription, hasCapability, hasValidContract, isSubIssue, issueUrlMatches, missingCreateMetadata, previewId, previewPayload, searchRequest, unsentInputFields, classifyCreateFailure, validSiteOrigin };

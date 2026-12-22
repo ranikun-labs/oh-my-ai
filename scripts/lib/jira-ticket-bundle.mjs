@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   CONTRACT_FIELDS, claimLegacyConsumption, buildJiraTicketCreateRequest, hasCapability, hasValidContract,
   isSubIssue, issueUrlMatches, liveCreateMetadataError, missingCreateMetadata, previewId, previewPayload, searchRequest, trustedSiteOrigin, validSiteOrigin,
+  classifyCreateFailure, unsentInputFields,
 } from "./jira-ticket-create-workflow.mjs";
 
 // RPL-286 묶음 생성: 기존 단건 프로토콜(검색 → Preview → 승인 → Create → 검증)을 N건으로 확장한다.
@@ -148,6 +149,10 @@ export function applyJiraBundleApproval(state, approval) {
   state.report.approval_status = "approved";
   state.preview_status = "consumed";
   state.approved_snapshot = JSON.parse(JSON.stringify(state.preview));
+  state.items.forEach((item, i) => {
+    const unsent = unsentInputFields(item.metadata);
+    if (unsent.length && state.verdicts[i].action === "create") state.report.items[i].fields_not_sent = unsent;
+  });
   state.stage = "await_create";
   state.cursor = -1;
   return nextCreate(state);
@@ -231,9 +236,10 @@ export function applyJiraBundleCreateResult(state, raw) {
     && raw.project === "RPL" && raw.summary === payload.contract.Summary
     && issueUrlMatches(raw.url, trustedSiteOrigin(state.runtime_evidence), raw.key);
   if (!verified) {
+    const failure = classifyCreateFailure(raw);
     r.mutation_status = "possibly_applied";
     return stopAfterFailure(state, { status: "possibly_applied", reason: "Create 결과 미검증(Key/URL/Summary 불일치 또는 응답 없음)",
-      partial_key: raw?.key ?? null, partial_url: raw?.url ?? null }, "possibly_applied");
+      partial_key: raw?.key ?? null, partial_url: raw?.url ?? null, ...(failure ? { create_failure: failure } : {}) }, "possibly_applied");
   }
   r.mutation_status = "applied";
   Object.assign(r.items[i], { status: "created", key: raw.key, url: raw.url });
