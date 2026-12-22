@@ -20,9 +20,11 @@ export const ACCOUNT_ACTIVE = ACCOUNT_ACTIVE_STATUS;
  * @param {string} options.resourceId 이 리소스 서버의 식별자(aud)
  * @param {string} options.requiredScope 요구 scope (예: mcp:read)
  * @param {() => number} [options.now] 서버 시계 (epoch 초)
+ * @param {(detail: {reason: string, grantIdHash: string|null, at: number}) => void} [options.onRevokedRefusal]
+ *   폐기 표식 거부(revoked·grant_revoked)를 알린다. 거부 결정을 바꾸지 않으며, 던져도 무시한다(refusal-log.mjs).
  * @returns {(rawToken: string) => Promise<{ok: true, accountId: string, clientId: string, grantId: string, scope: string} | {ok: false, status: 401|503, reason: string}>}
  */
-export function createAccessVerifier({ store, resourceId, requiredScope, now = () => Math.floor(Date.now() / 1000) }) {
+export function createAccessVerifier({ store, resourceId, requiredScope, now = () => Math.floor(Date.now() / 1000), onRevokedRefusal = null }) {
   if (!store || typeof store.getAccessRecord !== "function" || typeof store.getGrant !== "function" || typeof store.getAccountStatus !== "function") {
     throw new Error("검증기 저장소 주입이 없다");
   }
@@ -31,6 +33,16 @@ export function createAccessVerifier({ store, resourceId, requiredScope, now = (
 
   const deny = (reason) => ({ ok: false, status: 401, reason });
   const unavailable = () => ({ ok: false, status: 503, reason: "store_unavailable" });
+  // 기록용 상관값: 기존 grantIdHash와 같은 sha256 hex. 원문 grant id·토큰은 밖으로 내보내지 않는다.
+  const reportRevoked = (reason, grantId, at) => {
+    if (typeof onRevokedRefusal !== "function") return;
+    try {
+      const grantIdHash = typeof grantId === "string" && grantId !== "" ? crypto.createHash("sha256").update(grantId, "utf8").digest("hex") : null;
+      onRevokedRefusal({ reason, grantIdHash, at });
+    } catch {
+      // 기록 실패는 거부 결정을 바꾸지 않는다.
+    }
+  };
 
   return async function verifyAccessToken(rawToken) {
     if (typeof rawToken !== "string" || rawToken === "") return deny("no_token");
@@ -50,7 +62,7 @@ export function createAccessVerifier({ store, resourceId, requiredScope, now = (
     if (rec.kind !== MCP_KIND) return deny("wrong_kind");
     if (rec.resource !== resourceId) return deny("wrong_resource");
     if (!scopeIncludes(rec.scope, requiredScope)) return deny("insufficient_scope");
-    if (rec.revoked === true) return deny("revoked");
+    if (rec.revoked === true) { reportRevoked("revoked", rec.grantId, t); return deny("revoked"); }
     if (!(typeof rec.expiresAt === "number" && rec.expiresAt > t)) return deny("expired");
 
     // 3. grant
@@ -61,7 +73,7 @@ export function createAccessVerifier({ store, resourceId, requiredScope, now = (
       return unavailable();
     }
     if (!grant) return deny("grant_missing");
-    if (grant.revoked === true) return deny("grant_revoked");
+    if (grant.revoked === true) { reportRevoked("grant_revoked", rec.grantId, t); return deny("grant_revoked"); }
     if (grant.clientId !== rec.clientId || grant.accountId !== rec.accountId) return deny("grant_mismatch");
     if (!(typeof grant.expiresAt === "number" && grant.expiresAt > t)) return deny("grant_expired");
 

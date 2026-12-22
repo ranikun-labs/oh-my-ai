@@ -124,10 +124,11 @@ const OBSERVATIONS = {
   S12: ["carelogDenied", "financeDenied"],
   S5c: ["appConnected", "toolsListed"],
   S6c: ["toolResultSeen"],
-  // S10·S10c의 serverRecordConfirmed: 서버 요청 기록(/mcp 401, /token 400)을 실제로 확인했을 때만 true. 현재 코드에 요청별 기록이 없어 확인 수단이 없다.
-  S10: ["toolWorkedJustBefore", "completedShown", "accessDenied", "refreshDenied", "serverRecordConfirmed"],
+  // 서버 기록 두 항목: serverMcpRefusalRecorded는 MCP 거부 기록(event mcp_access_refused, reason revoked|grant_revoked)을 실제로 찾았을 때만 true.
+  // serverRecordConfirmed는 /token 400 invalid_grant 기록을 찾았을 때만 true. /token 기록은 아직 없어 이 항목은 채울 수 없다.
+  S10: ["toolWorkedJustBefore", "completedShown", "accessDenied", "refreshDenied", "serverMcpRefusalRecorded", "serverRecordConfirmed"],
   S10b: ["otherClientToolResultSeen"],
-  S10c: ["toolWorkedJustBefore", "completedShown", "accessDenied", "refreshDenied", "otherClientToolResultSeen", "serverRecordConfirmed"],
+  S10c: ["toolWorkedJustBefore", "completedShown", "accessDenied", "refreshDenied", "otherClientToolResultSeen", "serverMcpRefusalRecorded", "serverRecordConfirmed"],
   S11: ["toolWorkedJustBefore", "accessDenied", "refreshDenied", "loginDenied"],
 };
 

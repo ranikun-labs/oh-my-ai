@@ -132,9 +132,11 @@ S2의 거부 사유는 계정 존재를 드러내지 않으려고 "미인증"이
 1. Claude에서 도구가 되는 것을 확인한다. **마지막 연결·갱신 뒤 30분 안에 한다.** 넘으면 단순 만료와 구분되지 않는다.
 2. 웹 `/connect` → "연결 해제 시작" → 로그인 → "완료"를 확인한다.
 3. 1분 안에 Claude에서 도구를 다시 쓴다. 실패하고 다시 연결을 요구해야 한다.
-4. 서버 기록 확인(`serverRecordConfirmed`): 운영자가 `/mcp` 401(기존 access 거부)과 `/token` 400 `invalid_grant`(refresh 거부)를 서버 기록에서 각각 찾는다.
-   - **현재 이 확인은 할 수 없다.** `server/src`·`server/oauth`·`server/deploy`에는 요청별 상태 코드를 남기는 로그가 없다. 있는 `console.log`는 폐기 재시도·드레인 경로뿐이다.
-   - 따라서 S10은 서버 기록 항목이 채워질 수 없어 **실행 안 함(NOT_RUN)으로 남고, 6절의 남은 막힘**이다. 요청 기록을 남기는 수단이 정해지기 전까지 S10을 합격으로 적지 않는다.
+4. 서버 기록 확인 (두 항목을 따로 본다)
+   - `serverMcpRefusalRecorded`: 서버 로그에서 `event: "mcp_access_refused"`이고 `reason`이 `revoked` 또는 `grant_revoked`인 줄을 찾는다. 줄의 `at`이 "완료" 시각 뒤 1분 안에 있어야 한다. 이 줄은 폐기 표식이 있는 연결로 온 MCP 요청이 거부됐다는 사실만 말한다. 해제 때문인지 다른 폐기 때문인지는 구분하지 않는다. 그래서 판정은 앱에서 본 `accessDenied`와 함께 보고, 줄을 "해제 확인"이라고 적지 않는다.
+   - `serverRecordConfirmed`: `/token` 400 `invalid_grant`(refresh 거부)의 서버 기록. **현재 이 기록은 없다.** `server/oauth`에서 토큰 엔드포인트 거부를 남기는 코드가 없다(확인함).
+   - 따라서 `serverRecordConfirmed`를 채울 수 없고, S10은 **실행 안 함(NOT_RUN)으로 남고, 6절의 남은 막힘**이다. `/token` 거부 기록 수단이 정해지기 전까지 S10을 합격으로 적지 않는다.
+   - 로그를 읽을 곳: 배포된 MCP 함수의 표준 출력 로그(CloudWatch Logs). 로그 그룹 이름은 배포 설정에서 확인하고, 이 절차서에 추측으로 적지 않는다.
 
 - 503은 거부로 세지 않는다. 저장소 장애일 수 있다.
 - "미완료"가 뜨면 해제가 확정되지 않은 것이다. 합격이 아니며 "다시 시도"로 끝낸다.
@@ -253,5 +255,5 @@ node server/deploy/scripts/open-beta-e2e.mjs --merge <결과.json> --inputs <입
 - 필수 단계가 모두 합격이면 `verdict`가 `PASS`, 아니면 `HOLD`다. `PASS`도 출시 승인이 아니다. 출시는 Owner가 정한다.
 - MCP 토큰 원문이 필요한 단계를 실행하지 못하면 결과는 `HOLD`로 남는다. 이 단계를 어떻게 실행할지, 또는 남은 위험으로 받아들일지는 Owner가 정한다.
 - 운영 기록에 시험한 커밋, 실행 시각, `stages` 세 값, 단계별 결과, 실행 안 함의 이유를 적는다.
-- 남은 막힘(현재): S10의 서버 기록 확인(`serverRecordConfirmed`)은 요청 기록 로그가 없어 할 수 없다. 따라서 S10과 `stages.activated.disconnect`는 `NOT_RUN`이며, 로그 수단이 정해질 때까지 연결 해제 합격은 없다.
+- 남은 막힘(현재): S10의 `/token` 거부 서버 기록(`serverRecordConfirmed`)이 없다. MCP 거부 기록(`serverMcpRefusalRecorded`)은 추가됐지만 이것만으로 S10을 채우지 않는다. 따라서 S10과 `stages.activated.disconnect`는 `NOT_RUN`이며, `/token` 거부 기록 수단이 정해질 때까지 연결 해제 합격은 없다.
 - 이 시험은 CI가 아니다. PR에는 결과 요약만 남긴다.

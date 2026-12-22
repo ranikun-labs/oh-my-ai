@@ -7,6 +7,7 @@ import { loadProviderKeys } from "./keys.mjs";
 import { createProviderConfig } from "./provider-config.mjs";
 import { createDynamoAdapterFactory, createDynamoReadStore, runInRevocationScope, runInRotationScope } from "./dynamo-adapter.mjs";
 import { createAccessVerifier } from "./verify-access.mjs";
+import { createRefusalLogger } from "./refusal-log.mjs";
 
 const REVOCATION_PATH = "/revoke";
 
@@ -53,6 +54,6 @@ export async function createOAuthService(deps) {
       const run = () => runInRotationScope(() => providerCallback(req, res));
       return isRevocationPath(req.url) ? runInRevocationScope(run) : run();
     },
-    verifyAccess: createAccessVerifier({ store: readStore, resourceId: deps.resourceId, requiredScope: "mcp:read", now }),
+    verifyAccess: createAccessVerifier({ store: readStore, resourceId: deps.resourceId, requiredScope: "mcp:read", now, onRevokedRefusal: createRefusalLogger() }),
   };
 }

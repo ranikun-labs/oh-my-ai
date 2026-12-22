@@ -313,7 +313,7 @@ describe("사람 단계: 전제와 직접 관찰", () => {
     assert.equal(judgeManual("S5", { status: "PASS", note: "ok", observed: seen("appConnected", "toolsListed") }, {}).status, "PASS");
   });
   test("ChatGPT 등록·회수 명령·해제 스위치 전제가 없으면 NOT_RUN으로 남는다", () => {
-    const observed = seen("appConnected", "toolsListed", "toolResultSeen", "otherClientToolResultSeen", "toolWorkedJustBefore", "completedShown", "accessDenied", "refreshDenied", "loginDenied", "serverRecordConfirmed");
+    const observed = seen("appConnected", "toolsListed", "toolResultSeen", "otherClientToolResultSeen", "toolWorkedJustBefore", "completedShown", "accessDenied", "refreshDenied", "loginDenied", "serverMcpRefusalRecorded", "serverRecordConfirmed");
     for (const [id, pre] of [["S5c", "chatgptClientRegistered"], ["S6c", "chatgptClientRegistered"], ["S10b", "chatgptClientRegistered"], ["S10c", "chatgptClientRegistered"], ["S11", "operatorRevokeCli"], ["S10", "disconnectEnabled"]]) {
       const m = { status: "PASS", note: "x", observed };
       assert.equal(judgeManual(id, m, {}).status, "NOT_RUN", id);
@@ -451,7 +451,7 @@ const MANUAL_HUMAN = {
   S3c: { status: "PASS", note: "승인 대기 화면", observed: { approvalPendingShown: true, appNotConnected: true } },
   S5: { status: "PASS", note: "연결됨", observed: { appConnected: true, toolsListed: true } },
   S6: { status: "PASS", note: "도구 결과", observed: { toolResultSeen: true } },
-  S10: { status: "PASS", note: "해제 완료", observed: { toolWorkedJustBefore: true, completedShown: true, accessDenied: true, refreshDenied: true, serverRecordConfirmed: true } },
+  S10: { status: "PASS", note: "해제 완료", observed: { toolWorkedJustBefore: true, completedShown: true, accessDenied: true, refreshDenied: true, serverMcpRefusalRecorded: true, serverRecordConfirmed: true } },
 };
 const HUMAN_IDS = ["S3c", "S4", "S5", "S6", "S10"];
 const PREREQ_ON = { disconnectEnabled: true };

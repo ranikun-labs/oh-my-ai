@@ -9,6 +9,7 @@
 // 로드 실패·설정 누락은 모두 null이다. 설정 값과 오류 내용은 밖으로 내보내지 않는다.
 import { createDynamoReadStore } from "./dynamo-adapter.mjs";
 import { createAccessVerifier } from "./verify-access.mjs";
+import { createRefusalLogger } from "./refusal-log.mjs";
 import { MCP_SCOPE } from "./provider-config.mjs";
 
 
@@ -40,7 +41,7 @@ export async function createRuntimeVerifier(env, { loadSdk = defaultLoadSdk, now
   try {
     const { client, commands } = await loadSdk();
     const store = createDynamoReadStore({ client, commands, tableName, accountStatusTable });
-    return createAccessVerifier({ store, resourceId, requiredScope: MCP_SCOPE, ...(now ? { now } : {}) });
+    return createAccessVerifier({ store, resourceId, requiredScope: MCP_SCOPE, onRevokedRefusal: createRefusalLogger(), ...(now ? { now } : {}) });
   } catch {
     return null;
   }
