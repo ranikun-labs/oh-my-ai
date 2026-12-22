@@ -18,6 +18,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 // 보호 규칙 파일 목록과 Owner APPROVED 판정은 병합 승인 검사기가 정본이다(이 모듈을 가져와도 부작용은 없다).
 import { PROTECTED_PATHS, evaluateApproval } from "../ci/check-rules-snapshot-approval.mjs";
+import { mainRefEndpoint, parseMainTip } from "./merge-boundary-reads.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_POLICY_PATH = path.resolve(HERE, "..", "..", "config", "review-policy.json");
@@ -366,6 +367,8 @@ export function pureSyncVerdict({ repo, sha, base, facts, delta }) {
   if (facts.baseRef !== base || isPromotionBranchName(base)) return fail("base 가 확인된 통합 브랜치가 아님");
   if (facts.headSha !== sha) return fail("요청 SHA가 PR head와 다름");
   // PR 의 head 가 main 의 현재 끝이어야 한다. 그러면 PR 이 새로 만든 커밋이 없고, 가져오는 내용은 이미 main 에 들어간 것이다.
+  // RPL-612: main 이 없는 저장소(null)에는 순수 동기화가 성립하지 않는다.
+  if (!SHA_RE.test(facts.mainTipSha ?? "")) return fail("main 의 현재 끝을 확인하지 못함(main 브랜치 없음 포함)");
   if (facts.mainTipSha !== sha) return fail("PR head가 main의 현재 끝이 아님(main 이 바뀌었거나 다른 커밋)");
   if (facts.mergeable !== true || facts.mergeableState === "dirty") return fail("충돌 없음을 확인하지 못함");
   if (facts.compareStatus !== "ahead" && facts.compareStatus !== "diverged") return fail("가져올 main 커밋이 없거나 base 가 main 보다 앞섬");
@@ -430,7 +433,7 @@ export function prMergeFacts(repo, pr, cwd, processEnv = process.env) {
   });
   try {
     const before = JSON.parse(gh([`repos/${repo}/pulls/${pr}`]));
-    const mainTipSha = gh([`repos/${repo}/git/ref/heads/main`, "--jq", ".object.sha"]).trim();
+    const mainTipSha = parseMainTip(gh([mainRefEndpoint(repo)]));
     const compareStatus = gh([`repos/${repo}/compare/${before.base.sha}...${before.head.sha}`, "--jq", ".status"]).trim();
     const filesText = gh([`repos/${repo}/pulls/${pr}/files`, "--paginate", "--jq", ".[] | [.filename, (.previous_filename // \"\")] | @tsv"]);
     const after = JSON.parse(gh([`repos/${repo}/pulls/${pr}`]));
@@ -463,6 +466,8 @@ export function prefetchMergeFacts(repo, pr, sha, cwd, processEnv = process.env)
     return null;
   }
   if (!parsed || parsed.ok !== true) return null;
+  // RPL-612: null(main 없음 확정)과 SHA 만 받는다. 값이 빠졌거나 깨졌으면 조회 실패로 본다.
+  if (parsed.mainTipSha !== null && !SHA_RE.test(parsed.mainTipSha ?? "")) return null;
   const facts = buildPrMergeFacts({
     detailBefore: parsed.before, detailAfter: parsed.after, mainTipSha: parsed.mainTipSha, compareStatus: parsed.compareStatus, filesText: parsed.filesText,
   });

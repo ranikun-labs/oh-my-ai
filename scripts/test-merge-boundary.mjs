@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_POLICY_PATH, loadBranchPolicy, loadDeltaPolicy, verifyMergeBoundary } from "./lib/merge-boundary.mjs";
+import { DEFAULT_POLICY_PATH, loadBranchPolicy, loadDeltaPolicy, prMergeFacts, pureSyncVerdict, verifyMergeBoundary } from "./lib/merge-boundary.mjs";
 import { evaluateMergeBoundaryGuard } from "./lib/merge-boundary-guard.mjs";
 
 const REPO = "ranikun-labs/oh-my-ai";
@@ -211,6 +211,90 @@ const ok = (name) => { n++; console.log(`ok - ${name}`); };
   const rebaseOk = guard("rebase", { resolveBase: () => "dev", prFacts: () => facts() });
   assert.equal(rebaseOk, null, JSON.stringify(rebaseOk));
   ok("통합 브랜치 dev 대상 rebase 병합 + 같은 HEAD 사실은 ADVISORY 에서 통과한다");
+}
+
+// 6. RPL-612: main 브랜치가 없는 저장소. gh 대역으로 실제 읽기 경로 두 곳(훅의 동시 읽기, pr-finish 의 순차 읽기)을 지난다.
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rpl612-main-absent-"));
+  fs.writeFileSync(path.join(tmp, "gh"), `#!/usr/bin/env node
+const s = JSON.parse(process.env.STUB);
+const ep = process.argv[3] ?? "";
+const bail = (body) => { process.stdout.write(body); process.exit(1); };
+const MAIN = { ref: "refs/heads/main", object: { type: "commit", sha: s.mainSha } };
+const SIBLING = { ref: "refs/heads/main-x", object: { type: "commit", sha: s.mainSha } };
+const lists = { present: [MAIN], withSibling: [MAIN, SIBLING], absent: [], siblingOnly: [SIBLING], badSha: [{ ref: "refs/heads/main", object: {} }], notList: {}, nullItem: [null] };
+if (ep.includes("/git/")) {
+  if (s.main.startsWith("http")) bail(JSON.stringify({ status: s.main.slice(4) }));
+  if (s.main === "network") process.exit(1);
+  if (s.main === "timeout") { setTimeout(() => {}, 60000); return; }
+  if (ep.endsWith("/git/ref/heads/main")) {
+    if (s.main === "present" || s.main === "withSibling") process.stdout.write(s.mainSha + "\\n");
+    else bail(JSON.stringify({ message: "Not Found", status: "404" }));
+  } else if (ep.endsWith("/git/matching-refs/heads/main")) {
+    process.stdout.write(s.main === "broken" ? "[{" : s.main === "empty" ? "" : JSON.stringify(lists[s.main]));
+  } else process.exit(1);
+  return;
+}
+const repo = { full_name: "${REPO}" };
+if (ep.includes("/compare/")) process.stdout.write("ahead\\n");
+else if (ep.endsWith("/pulls/${PR}/files")) process.stdout.write(s.file + "\\t\\n");
+else if (ep.endsWith("/pulls/${PR}")) process.stdout.write(JSON.stringify({ state: "open", title: "t", user: { login: "${AUTHOR}" }, mergeable: true, mergeable_state: "clean",
+  changed_files: 1, base: { ref: s.base, sha: "${BASE_SHA}", repo }, head: { ref: s.headRef, sha: s.headSha, repo } }));
+else if (ep.includes("/comments")) process.stdout.write("[]");
+else if (ep.includes("/check-runs")) process.stdout.write(JSON.stringify({ total_count: 0, check_runs: [] }));
+else process.exit(1);
+`, { mode: 0o755 });
+  const envFor = (s) => ({ ...process.env, PATH: `${tmp}:${process.env.PATH}`, STUB: JSON.stringify({ main: "present", mainSha: BASE_SHA, file: DOC_FILES[0], base: "dev", headRef: "feat/x", headSha: HEAD, ...s }) });
+  const hook = (method) => ({ tool_name: "Bash", cwd: tmp, tool_input: { command: `gh api -X PUT repos/${REPO}/pulls/${PR}/merge -f merge_method=${method} -f sha=${HEAD}` } });
+  const guard = (s, { method = "rebase", mode = "advisory" } = {}) =>
+    evaluateMergeBoundaryGuard(hook(method), envFor(s), { branchPolicy: withReview(mode), delta: policy.delta })?.hookSpecificOutput ?? null;
+  const seq = (s) => prMergeFacts(REPO, PR, tmp, envFor(s));
+  // 한 경우가 실패해도 나머지를 끝까지 확인하고 마지막에 한 번에 알린다(수정 전/후 비교용).
+  const failures = [];
+  const check = (name, fn) => {
+    try { fn(); ok(name); } catch (e) { failures.push(name); console.log(`not ok - ${name}: ${String(e.message).split("\n")[0]}`); }
+  };
+  const denied = (out, re) => {
+    assert.equal(out?.permissionDecision, "deny");
+    assert.match(out.permissionDecisionReason, re);
+  };
+
+  check("main 없음: 훅은 정상 rebase 병합을 통과시킨다", () => assert.equal(guard({ main: "absent" }), null));
+  check("main 없음: 순차 읽기(pr-finish)는 mainTipSha=null 로 PR 사실을 준다", () => {
+    const f = seq({ main: "absent" });
+    assert.equal(f?.headSha, HEAD);
+    assert.equal(f.mainTipSha, null);
+  });
+  for (const main of ["present", "withSibling"]) {
+    check(`main 있음(${main}): rebase 통과, 순차 읽기는 main 끝 SHA 를 준다`, () => {
+      assert.equal(guard({ main }), null);
+      assert.equal(seq({ main })?.mainTipSha, BASE_SHA);
+    });
+  }
+  check("main 있음: head 가 main 끝인 순수 동기화 merge 는 통과한다", () => assert.equal(guard({ mainSha: HEAD, headRef: "main" }, { method: "merge" }), null));
+  check("main 있음: head 가 main 끝이 아닌 merge 는 거부한다", () => denied(guard({ headRef: "main" }, { method: "merge" }), /main의 현재 끝이 아님/));
+
+  for (const main of ["http401", "http403", "http404", "http500", "http503", "network", "timeout", "broken", "empty", "notList", "nullItem", "badSha", "siblingOnly"]) {
+    check(`main 조회가 확정되지 않으면(${main}) 두 경로 모두 거부한다`, () => {
+      assert.equal(seq({ main }), null);
+      denied(guard({ main }), /GitHub 조회 실패/);
+    });
+  }
+
+  check("main 없음: head 이름이 main 이어도 merge commit 은 거부한다", () => denied(guard({ main: "absent", headRef: "main" }, { method: "merge" }), /main 브랜치 없음 포함/));
+  check("main 없음: null·빈 SHA 끼리 같다고 순수 동기화로 통과하지 않는다", () => {
+    const f = { state: "open", baseRepo: REPO, headRepo: REPO, headRef: "main", baseRef: "dev", mergeable: true, mergeableState: "clean", compareStatus: "ahead", files: DOC_FILES };
+    const v = (tip, sha) => pureSyncVerdict({ repo: REPO, sha, base: "dev", facts: { ...f, headSha: sha, mainTipSha: tip }, delta: policy.delta });
+    for (const [tip, sha] of [[null, null], [undefined, undefined], ["", ""], [null, HEAD], [undefined, HEAD]]) assert.equal(v(tip, sha).ok, false);
+    assert.equal(v(HEAD, HEAD).ok, true);
+  });
+  check("main 없음: base 가 main 인 승격은 거부한다", () => denied(guard({ main: "absent", base: "main" }), /Owner 확인 대상/));
+  check("main 없음: 보호 경로는 거부한다", () => denied(guard({ main: "absent", file: PROTECTED }), /Owner/));
+  check("main 없음: HEAD 불일치는 거부한다", () => denied(guard({ main: "absent", headSha: OLD }), /HEAD 가 바뀌었습니다/));
+  check("main 없음: 검수 필수 저장소에 기록이 없으면 거부한다", () => denied(guard({ main: "absent" }, { mode: "required" }), /검수 기록이 없습니다/));
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+  assert.deepEqual(failures, [], `RPL-612 실패 ${failures.length}건`);
 }
 
 console.log(`test-merge-boundary: ${n} checks passed`);
