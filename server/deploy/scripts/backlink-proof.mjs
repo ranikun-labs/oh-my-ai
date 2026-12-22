@@ -4,7 +4,7 @@
 // 사용 (저장소 루트, 먼저 server/에서 npm ci):
 //   AWS_REGION=<리전> OAUTH_TOKEN_TABLE=<dev-...> OAUTH_CONSENT_TABLE=<dev-...> node server/deploy/scripts/backlink-proof.mjs [--run]
 //   --run이 없으면 계획만 출력한다(네트워크 없음).
-// 종료 코드: 0 PASS / 1 FAIL / 2 UNKNOWN(확인 불가, 0건 포함) / 3 실행 안 함(계획만, 입력 오류).
+// 종료 코드: 0 PASS / 1 FAIL / 2 UNKNOWN(확인 불가, 0건 포함) / 3 실행 안 함(계획만, 입력 오류, 의존성 없음).
 //
 // - PASS는 기능을 켜지 않는다. 활성화는 Owner 승인이다.
 // - 출력은 판정·개수·시각·소스 SHA와 고정 사유, 오류 이름뿐이다. 테이블 이름·식별자·해시·오류 메시지는 내지 않는다.
@@ -12,9 +12,6 @@
 import { execFileSync } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createBacklinkProof } from "../../oauth/backlink-proof.mjs";
-import { consentKey, grantIdsOf } from "../../oauth/consent-store.mjs";
-import { pkFor } from "../../oauth/dynamo-adapter.mjs";
 
 export const EXIT = Object.freeze({ PASS: 0, FAIL: 1, UNKNOWN: 2, NOT_RUN: 3 });
 const REQUIRED_ENV = Object.freeze(["AWS_REGION", "OAUTH_TOKEN_TABLE", "OAUTH_CONSENT_TABLE"]);
@@ -24,20 +21,18 @@ const NOTICE = "PASS여도 기능은 켜지지 않는다. 활성화는 Owner 승
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const safeErrorName = (err) => (typeof err?.name === "string" && /^[A-Za-z]{1,64}$/.test(err.name) ? err.name : "UnknownError");
 
-function grantReadable(item) {
-  try {
-    consentKey(item.accountId, item.clientId); // 형식이 틀리면 던진다
-    return typeof item.grantId === "string" && item.grantId !== "" && item.pk === pkFor("Grant", item.grantId);
-  } catch {
-    return false;
-  }
+// 서버 모듈은 의존성(npm ci)이 필요하다. 정적 import로 두면 의존성이 없을 때 Node가 종료 코드 1(FAIL과 같음)로 끝나므로 main 안에서 읽는다.
+async function loadModules() {
+  const { createBacklinkProof, readGrant } = await import("../../oauth/backlink-proof.mjs");
+  const { grantIdsOf } = await import("../../oauth/consent-store.mjs");
+  return { createBacklinkProof, readGrant, grantIdsOf };
 }
 
 /**
  * 읽기 전용 클라이언트. 허용한 두 테이블의 Scan·Get만 보내고 나머지는 보내기 전에 거부한다.
  * 점검 함수는 해석할 수 없는 응답을 누락이나 빈 페이지로 센다. 여기서 따로 세어, 명령이 "확인 불가"로 구분하게 한다.
  */
-export function createReadOnlyClient({ client, commands, grantTable, consentTable }) {
+export function createReadOnlyClient({ client, commands, grantTable, consentTable, readGrant, grantIdsOf }) {
   const seen = { unreadable: 0, errorName: null };
   return {
     seen,
@@ -49,7 +44,7 @@ export function createReadOnlyClient({ client, commands, grantTable, consentTabl
         const out = await client.send(cmd);
         if (scan) {
           if (!Array.isArray(out?.Items)) seen.unreadable += 1;
-          else seen.unreadable += out.Items.filter((item) => !grantReadable(item)).length;
+          else seen.unreadable += out.Items.filter((item) => readGrant(item) === null).length;
           if (out?.LastEvaluatedKey !== undefined && !isObject(out.LastEvaluatedKey)) seen.unreadable += 1;
         } else if (!isObject(out)) {
           seen.unreadable += 1;
@@ -110,8 +105,21 @@ export async function main(argv, env, { loadSdk = defaultLoadReadSdk, sourceSha 
   if (!run) {
     return notRun("plan_only", { plan: ["OAUTH_TOKEN_TABLE: Scan(ConsistentRead)", "OAUTH_CONSENT_TABLE: GetItem(ConsistentRead)"], next: "실제로 읽으려면 --run" });
   }
+  const loadFailed = (err) => notRun("dependency_load_failed", { errorName: safeErrorName(err) });
+  let modules;
+  try {
+    modules = await loadModules();
+  } catch (err) {
+    return loadFailed(err);
+  }
   const sha = sourceSha();
   if (typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) return notRun("source_sha_unavailable_or_dirty");
+  let sdk;
+  try {
+    sdk = await loadSdk();
+  } catch (err) {
+    return loadFailed(err); // 아직 아무것도 읽지 않았다
+  }
 
   const startedAt = now().toISOString();
   const finish = (verdict, body) => {
@@ -119,9 +127,10 @@ export async function main(argv, env, { loadSdk = defaultLoadReadSdk, sourceSha 
     return EXIT[verdict];
   };
   try {
-    const { client, commands } = await loadSdk();
+    const { client, commands } = sdk;
+    const { createBacklinkProof, readGrant, grantIdsOf } = modules;
     const tables = { grantTable: env.OAUTH_TOKEN_TABLE, consentTable: env.OAUTH_CONSENT_TABLE };
-    const readOnly = createReadOnlyClient({ client, commands, ...tables });
+    const readOnly = createReadOnlyClient({ client, commands, ...tables, readGrant, grantIdsOf });
     const result = await createBacklinkProof({ client: readOnly, commands, ...tables })();
     const { verdict, reason } = judge(result, readOnly.seen);
     return finish(verdict, {
