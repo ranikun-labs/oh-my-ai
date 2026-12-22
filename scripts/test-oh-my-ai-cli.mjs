@@ -247,6 +247,134 @@ test("update: unreachable remote fails without changes", () => {
   assert.match(r.stderr, /fetch failed/);
 });
 
+// RPL-612: 기본 기준 ref 는 현재 브랜치의 upstream(origin/dev|main|master)을 따른다. --ref 는 항상 우선.
+// 원격에 dev 를 만들고 로컬 dev 를 origin/dev 로 추적하게 한다.
+function devFixture(name) {
+  const sb = makeFixture(name);
+  git(sb.clone, ["push", "-q", "origin", "HEAD:refs/heads/dev"]);
+  git(sb.clone, ["fetch", "-q", "origin"]);
+  git(sb.clone, ["checkout", "-q", "-B", "dev", "--track", "origin/dev"]);
+  return sb;
+}
+
+function pushPeerToBranch(sb, branch, file, text) {
+  const peer = path.join(sb.base, `peer-${Math.random().toString(36).slice(2)}`);
+  spawnSync("git", ["clone", "-q", "-b", branch, sb.remote, peer], { encoding: "utf8" });
+  fs.writeFileSync(path.join(peer, file), text);
+  git(peer, ["add", file]);
+  git(peer, ["commit", "-q", "-m", `peer ${file}`]);
+  git(peer, ["push", "-q", "origin", `HEAD:${branch}`]);
+}
+
+test("RPL-612 update: dev upstream 이면 origin/dev 와 비교하고 clean fast-forward 로 dev 를 따른다", () => {
+  const sb = devFixture("update-dev-upstream");
+  pushPeerToBranch(sb, "dev", "peer-dev.txt", "x\n");
+  const check = cli(sb, ["update"]);
+  assert.equal(check.status, 0, check.stderr);
+  assert.match(check.stdout, /ref\s+origin\/dev \(fetched from origin\)/);
+  assert.match(check.stdout, /basis\s+.*upstream origin\/dev/);
+  assert.match(check.stdout, /ahead 0 · behind 1 · dirty no → behind/);
+  const apply = cli(sb, ["update", "--apply"], { CODEX_DIR: sb.codex });
+  assert.equal(apply.status, 0, `${apply.stdout}\n${apply.stderr}`);
+  assert.equal(git(sb.clone, ["rev-parse", "HEAD"]), git(sb.clone, ["rev-parse", "origin/dev"]));
+  assert.ok(fs.existsSync(path.join(sb.clone, "peer-dev.txt")));
+});
+
+test("RPL-612 update: master upstream 은 기존처럼 origin/master 를 쓴다(근거 줄 포함)", () => {
+  const sb = makeFixture("update-master-upstream");
+  pushPeerCommit(sb, "peer-m.txt", "x\n");
+  const check = cli(sb, ["update"]);
+  assert.equal(check.status, 0, check.stderr);
+  assert.match(check.stdout, /ref\s+origin\/master/);
+  assert.match(check.stdout, /basis\s+.*upstream origin\/master/);
+  assert.match(check.stdout, /behind 1 · dirty no → behind/);
+});
+
+test("RPL-612 update: detached HEAD 는 origin/master 를 유지하고 이유를 한 줄 출력한다", () => {
+  const sb = makeFixture("update-detached");
+  git(sb.clone, ["checkout", "-q", "--detach"]);
+  const check = cli(sb, ["update"]);
+  assert.equal(check.status, 0, check.stderr);
+  assert.match(check.stdout, /ref\s+origin\/master/);
+  assert.match(check.stdout, /basis\s+.*detached HEAD/);
+});
+
+test("RPL-612 update: upstream 없음은 origin/master 를 유지하고 이유를 출력한다", () => {
+  const sb = makeFixture("update-no-upstream");
+  git(sb.clone, ["branch", "-q", "--unset-upstream"]);
+  const check = cli(sb, ["update"]);
+  assert.equal(check.status, 0, check.stderr);
+  assert.match(check.stdout, /ref\s+origin\/master/);
+  assert.match(check.stdout, /basis\s+.*upstream 없음/);
+});
+
+test("RPL-612 update: origin 이 아닌 원격 upstream 은 추측하지 않고 origin/master 를 유지한다", () => {
+  const sb = devFixture("update-other-remote");
+  git(sb.clone, ["remote", "add", "mirror", sb.remote]);
+  git(sb.clone, ["fetch", "-q", "mirror"]);
+  git(sb.clone, ["branch", "-q", "--set-upstream-to=mirror/dev", "dev"]);
+  const check = cli(sb, ["update"]);
+  assert.equal(check.status, 0, check.stderr);
+  assert.match(check.stdout, /ref\s+origin\/master/);
+  assert.match(check.stdout, /basis\s+.*origin이 아닌 원격/);
+});
+
+test("RPL-612 update: 로컬 dev 가 origin/master 를 추적하면 dev 기준으로 고르지 않는다(이름 불일치)", () => {
+  const sb = devFixture("update-name-mismatch");
+  git(sb.clone, ["branch", "-q", "--set-upstream-to=origin/master", "dev"]);
+  const check = cli(sb, ["update"]);
+  assert.equal(check.status, 0, check.stderr);
+  assert.match(check.stdout, /ref\s+origin\/master/);
+  assert.match(check.stdout, /basis\s+.*이름이 다름/);
+});
+
+test("RPL-612 update: --ref 는 upstream 보다 우선한다", () => {
+  const sb = devFixture("update-ref-priority");
+  const check = cli(sb, ["update", "--ref", "origin/master"]);
+  assert.equal(check.status, 0, check.stderr);
+  assert.match(check.stdout, /ref\s+origin\/master/);
+  assert.match(check.stdout, /basis\s+--ref 명시값/);
+});
+
+test("RPL-612 update: 기능 브랜치 upstream 은 origin/master 로 비교하고 --apply 는 기존 가드로 거부된다", () => {
+  const sb = makeFixture("update-feature-upstream");
+  git(sb.clone, ["checkout", "-q", "-b", "feature/y"]);
+  git(sb.clone, ["push", "-q", "-u", "origin", "feature/y"]);
+  const head = git(sb.clone, ["rev-parse", "HEAD"]);
+  const check = cli(sb, ["update"]);
+  assert.equal(check.status, 0, check.stderr);
+  assert.match(check.stdout, /ref\s+origin\/master/);
+  assert.match(check.stdout, /basis\s+.*기능 브랜치/);
+  const apply = cli(sb, ["update", "--apply"]);
+  assert.equal(apply.status, 1);
+  assert.match(apply.stderr, /non-default branch "feature\/y"/);
+  assert.equal(git(sb.clone, ["rev-parse", "HEAD"]), head);
+});
+
+test("RPL-612 update --apply: dev upstream 이어도 dirty 트리는 거부하고 HEAD 를 보존한다", () => {
+  const sb = devFixture("update-dev-dirty");
+  pushPeerToBranch(sb, "dev", "peer-dev-dirty.txt", "x\n");
+  fs.appendFileSync(path.join(sb.clone, "README.md"), "\nlocal edit\n");
+  const head = git(sb.clone, ["rev-parse", "HEAD"]);
+  const apply = cli(sb, ["update", "--apply"]);
+  assert.equal(apply.status, 1);
+  assert.match(apply.stderr, /dirty/);
+  assert.equal(git(sb.clone, ["rev-parse", "HEAD"]), head);
+});
+
+test("RPL-612 update --apply: dev upstream 과 갈라지면(비 fast-forward) 거부하고 HEAD 를 보존한다", () => {
+  const sb = devFixture("update-dev-diverged");
+  pushPeerToBranch(sb, "dev", "peer-dev-div.txt", "x\n");
+  fs.writeFileSync(path.join(sb.clone, "local-dev-div.txt"), "y\n");
+  git(sb.clone, ["add", "local-dev-div.txt"]);
+  git(sb.clone, ["commit", "-q", "-m", "local dev"]);
+  const head = git(sb.clone, ["rev-parse", "HEAD"]);
+  const apply = cli(sb, ["update", "--apply"]);
+  assert.equal(apply.status, 1);
+  assert.match(apply.stderr, /diverged/);
+  assert.equal(git(sb.clone, ["rev-parse", "HEAD"]), head);
+});
+
 test("install: default is dry-run and changes nothing", () => {
   const sb = makeFixture("install-dry");
   const before = snapshot(sb.home);

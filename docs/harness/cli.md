@@ -40,7 +40,7 @@ ohmyai status                             # 설치 결과 확인 (또는 node sc
 | `ohmyai status [--json]` | 한 화면 요약 (읽기 전용). OK/WARN/FAIL 집계 후 `doctor` 안내 | skill-discovery, merge-runtime-hooks, render-instructions(임시 복사본) |
 | `ohmyai doctor [--strict]` | 점검 결과 + 상태별 수정 안내 + 안전 훅 보장 절(RPL-214). `--strict`에서는 `oh-my-ai` CLI가 실행 가능한 ready 상태가 아니면(absent·dangling·conflict·not-executable) 실패로 본다 | `setup.sh --doctor`, `setup.sh --doctor-dev-main-flow` |
 | `ohmyai install [--profile N] [--dev-main-flow [--with-handoff] [--with-record-sync] [--with-spec]] [--apply]` | 기본은 dry-run. `--apply` 해야 변경 | `setup.sh --install-shared` / `--install-profile` / `--install-dev-main-flow` |
-| `ohmyai update [--ref REF] [--apply]` | `git fetch` 후 기준 ref(기본 `origin/master`)와 비교 | git; `--apply` 시 render + doctor |
+| `ohmyai update [--ref REF] [--apply]` | `git fetch` 후 기준 ref와 비교. 기준은 `--ref`, 없으면 현재 브랜치 upstream(`origin/dev`·`origin/main`·`origin/master`, 이름이 같을 때만), 그 밖엔 `origin/master` | git; `--apply` 시 render + doctor |
 | `ohmyai config list|get|set` | 사용자 설정 조회·저장 | 직접 (`config.json`) |
 | `ohmyai skills [--core\|--library\|--all] [--json]` | Skill 목록, 출처, explicit-only, 노출 상태 | skill-discovery |
 | `ohmyai models status [--show-approver]\|validate\|diff\|check\|apply\|rollback` | model policy 위임. `apply`·`rollback`은 `--apply` 필요(파사드 게이트, 스크립트로는 넘기지 않음). `status --show-approver`는 승인자 전체 표시를 스크립트에 그대로 넘긴다(기본은 스크립트가 마스킹). 상태 줄(`ohmyai status`)은 `policy_status`(ACTIVE/DRAFT_*)를 그대로 읽고, 필드가 없는 구버전 #227에서만 `status`로 추론하며 `(inferred)`로 표시한다. 승인자는 스크립트가 준 값만 보여준다. 종료 코드는 스크립트 그대로. `scripts/model-policy.mjs`(#227)가 없으면 status는 "not available" 안내 후 0, 변경 명령은 2 | `scripts/model-policy.mjs` (정책 로직 없음) |
@@ -129,8 +129,8 @@ ohmyai status
 - CHECK(기본): fetch 후 `ahead / behind / dirty` 를 보고한다. 아무것도 바꾸지 않는다.
 - `--apply`: 아래 조건을 모두 만족할 때만 `git merge --ff-only` 를 수행한다.
   - 작업 트리가 clean
-  - **코드의 `DEFAULT_BRANCH`(현재 `master`)에 해당하는 기준 ref(`origin/master`)의 브랜치이거나, `--ref origin/<현재 브랜치>` 로 그 브랜치를 명시한 경우**. GitHub 기본 브랜치는 dev다.
-    다른 브랜치에서 `--ref` 없이 실행하면 거부한다(실수로 feature 브랜치를 옮기지 않도록).
+  - **기준 ref의 브랜치와 현재 브랜치가 같은 경우**: `--ref origin/<현재 브랜치>` 로 명시했거나, `--ref` 없이 현재 브랜치 upstream이 `origin/<같은 이름>`인 경우(dev·main·master만). 그 밖의 브랜치에서 `--ref` 없이 실행하면 거부한다(실수로 feature 브랜치를 옮기지 않도록).
+
   - **같은 레포의 다른 worktree 중 미커밋 변경이 있는 것이 없음.** 있으면 목록을 보여 주고 거부한다
     (다른 Writer가 작업 중일 수 있다). 현재 worktree는 제외한다.
   - 로컬과 ref가 분기(diverged)되지 않음
@@ -140,6 +140,21 @@ ohmyai status
   사용하면 경고를 출력하고 진행한다.
 - merge·rebase·stash는 자동으로 하지 않는다.
 - `update.policy=AUTO` 는 설정으로 저장만 된다. 자동으로 실행되는 경로는 아직 없다(status에 NOT IMPLEMENTED로 표시).
+
+### update 기준 ref 선택 (RPL-612)
+
+| 상황 | 기준 ref | `--apply` |
+|---|---|---|
+| `--ref REF` 지정 | REF 그대로 | 기존 조건대로 |
+| `dev` 가 `origin/dev` 추적 | `origin/dev` | clean fast-forward 허용 |
+| `master` 가 `origin/master` 추적 | `origin/master` | clean fast-forward 허용 |
+| `main` 이 `origin/main` 추적 | `origin/main` | clean fast-forward 허용 |
+| 기능 브랜치(예: `feature/x`) | `origin/master`(보수적 기본값) | `--ref origin/feature/x` 명시가 없으면 거부 |
+| detached HEAD / upstream 없음 / origin이 아닌 원격 / upstream 이름 불일치 | `origin/master` | 기존 조건대로 |
+
+- 기준을 고른 이유는 `basis` 줄에 한 줄로 출력한다.
+- 추측으로 dev나 main을 고르지 않는다. 기능 브랜치를 `origin/master` 기준으로 두는 이유는 명시 없이 기능 브랜치를 옮기지 않기 위해서다(비교 결과는 master 기준이라 참고용으로만 본다).
+- 안전 조건(clean 트리, fast-forward 전용, 다른 worktree 보호, diverged 거부, 실패 시 HEAD 보존)은 기준 ref와 무관하게 그대로다.
 
 ## config
 
