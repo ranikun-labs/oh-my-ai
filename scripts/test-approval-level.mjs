@@ -254,7 +254,9 @@ ok("AP-002 RPL-326 common rules in harness.md", () => {
   const h = fs.readFileSync(path.join(root, "instructions", "harness.md"), "utf8");
   const conv = h.split("## 대화 규칙")[1]?.split("\n## ")[0] ?? "";
   assert.match(conv, /항상 한국어로 쓴다/);
-  assert.match(conv, /더 높은 등급\(Owner 확인\)을 적용한다/);
+  assert.match(conv, /더 높은 등급의 검수 깊이를 적용한다/);
+  assert.match(conv, /등급은 Owner 병합 근거가 아니다/);
+  assert.match(conv, /`보고만`\/`Owner 확인` 판단이 라운드마다 다르면 묻지 않고 `Owner 확인`을 적용한다/);
   assert.match(conv, /같은 Writer에게 전달한다/);
 });
 

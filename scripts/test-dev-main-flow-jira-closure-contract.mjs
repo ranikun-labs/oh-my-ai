@@ -222,7 +222,7 @@ const rpl290Requirements = [
   ["dev-main-flow ambiguous means Owner confirm", flow, "ambiguous Owner-confirm items are Owner-confirm"],
   ["dev-main-flow Owner-confirm list", flow, "production deployment or production configuration, PROD DB migration (DEV is auto-applied by CD after pre-checks; destructive changes require an approval annotation), main promotion, protected rule files, security/permission/authentication of a real product (service), and secrets"],
   ["dev-main-flow weakening required check stays Owner confirm", flow, "removes or weakens a required check or the protected-rule gate"],
-  ["dev-main-flow report-only pinned rebase", flow, "for a repository with `review.mode=required` only, a same-HEAD review record (`Review: MERGE_READY`, distinct Writer and Reviewer) on that HEAD; required checks and repository rules passing on the same HEAD; rebase merge pinned to the reviewed SHA"],
+  ["dev-main-flow report-only pinned rebase", flow, "for a repository with `review.mode=required` (the merge guard reads this record only there; a high-risk mandatory gate still needs its own independent review), a same-HEAD review record (`Review: MERGE_READY`, distinct Writer and Reviewer) on that HEAD; required checks and repository rules passing on the same HEAD; rebase merge pinned to the reviewed SHA"],
   ["dev-main-flow relay never approves merge", flow, "Relay between sessions never creates merge approval (RPL-296)"],
 ];
 for (const [name, text, needle] of rpl290Requirements) {
