@@ -913,7 +913,7 @@ const formInit = (fields) => ({ method: "POST", headers: { "content-type": "appl
  */
 async function tokenWorld(intercept = () => undefined, { interleave = false } = {}) {
   const web = mockServer();
-  const { r: prior } = await execute(web);
+  const { r: prior } = await execute(web, { raw: RAW_T });
   const ddb = createFakeDynamo();
   ddb.rawPut("live-status-table", { accountId: T_ACCOUNT, accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
   const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -1061,13 +1061,13 @@ describe("MCP 토큰 단계 (실제 OAuth·MCP 서버 코드, 가짜 저장소)"
   });
 
   // refresh 요청 순번: 1=S8b 웹 RT 제출, 2=S7-M, 3=S8-M 재사용, 4=S8-M 새 RT, 5·6=S8a-M 동시, 7=이긴 쪽 새 RT, 8=S10a 폐기 뒤.
-  // MCP 요청 순번(/mcp): 1=자동 점검, 2=원본, 3=변조, 4=폐기 전, 5=폐기 뒤, 6부터=만료 뒤.
+  // MCP 요청 순번(/mcp): 1=자동 점검, 2=원본, 3=변조, 4=회전 뒤 새 access, 5=재사용 뒤 같은 access, 6=폐기 전, 7=폐기 뒤, 8부터=만료 뒤.
   const REFRESH = "auth/token:refresh_token";
   const FAKE_TOKENS = { access_token: "AT-SECRET-leak", refresh_token: "RT-SECRET-leak", expires_in: 1800 };
   const TARGETS = [["S5a", "mcp/mcp", 3], ["S8b", REFRESH, 1], ["S7-M", REFRESH, 2], ["S8-M", REFRESH, 3], ["S8-M", REFRESH, 4], ["S8a-M", REFRESH, 7], ["S10a", "auth/revoke", 1], ["S10a", REFRESH, 8]];
 
   test("네트워크 오류·404·429·5xx는 어느 단계에서도 PASS나 FAIL이 되지 않는다", async () => {
-    for (const [id, at, n] of [...TARGETS, ["S10a", "mcp/mcp", 5]]) {
+    for (const [id, at, n] of [...TARGETS, ["S7-M", "mcp/mcp", 4], ["S8-M", "mcp/mcp", 5], ["S10a", "mcp/mcp", 7]]) {
       for (const status of [0, 404, 429, 500, 503]) {
         const w = await tokenWorld((c) => { if (c.at !== at || c.n !== n) return undefined; if (status === 0) throw new Error(`boom ${JSON.stringify(c.fields)}`); return jsonRes(status, { error: "invalid_grant" }); });
         const { s, raw } = await w.run();
@@ -1075,7 +1075,7 @@ describe("MCP 토큰 단계 (실제 OAuth·MCP 서버 코드, 가짜 저장소)"
         noSecrets(w, raw);
       }
     }
-    const down = await tokenWorld((c) => (c.at === "mcp/mcp" && c.n >= 6 ? jsonRes(503) : undefined));
+    const down = await tokenWorld((c) => (c.at === "mcp/mcp" && c.n >= 8 ? jsonRes(503) : undefined));
     assert.equal((await down.run()).s.S10a.status, "NOT_RUN", "만료 뒤 확인이 계속 503이면 판정하지 않는다");
   });
 
@@ -1088,7 +1088,7 @@ describe("MCP 토큰 단계 (실제 OAuth·MCP 서버 코드, 가짜 저장소)"
       if (id !== "S10a") assert.match(s.S10a.reason, new RegExp(`BLOCKED: ${id} FAIL`));
       noSecrets(w, raw);
     }
-    const alive = await tokenWorld((c) => (c.at === "mcp/mcp" && c.n === 6 ? jsonRes(200, { result: { tools: [{ name: "x" }] } }) : undefined));
+    const alive = await tokenWorld((c) => (c.at === "mcp/mcp" && c.n === 8 ? jsonRes(200, { result: { tools: [{ name: "x" }] } }) : undefined));
     assert.equal((await alive.run()).s.S10a.status, "FAIL", "만료 뒤에도 access가 되면 불합격");
     const path = await tokenWorld((c) => (c.at === "mcp/revoke" && c.n === 2 ? jsonRes(200) : undefined));
     assert.equal((await path.run()).s.S10a.status, "FAIL", "MCP 주소의 /revoke가 404가 아니면 불합격");
@@ -1140,6 +1140,53 @@ describe("MCP 토큰 단계 (실제 OAuth·MCP 서버 코드, 가짜 저장소)"
     assert.equal((await revoked.run()).s["S8a-M"].status, "FAIL");
   });
 
+  test("회전으로 받은 새 access가 되고 재사용 뒤 401인지 본다. 어긋나면 FAIL이 아니라 합격 보류(NOT_RUN)다", async () => {
+    const good = (await (await tokenWorld()).run()).s;
+    assert.equal(good["S7-M"].evidence.newAccess.status, 200); assert.equal(good["S8-M"].evidence.accessAfterReuse.status, 401);
+    const dead = await tokenWorld((c) => (c.at === "mcp/mcp" && c.n === 4 ? jsonRes(401) : undefined));
+    assert.equal((await dead.run()).s["S7-M"].status, "NOT_RUN");
+    const alive = await tokenWorld((c) => (c.at === "mcp/mcp" && c.n === 5 ? jsonRes(200, { result: { tools: [{ name: "x" }] } }) : undefined));
+    assert.equal((await alive.run()).s["S8-M"].status, "NOT_RUN");
+  });
+
+  test("다른 배포본·다른 주소의 앞 결과에는 토큰 단계를 붙이지 않는다(네트워크 호출 0건)", async () => {
+    const w = await tokenWorld();
+    const ask = async () => assert.fail("로그인을 요구하지 않는다");
+    assert.deepEqual(w.prior.target, { commits: COMMITS, origins: { identity: "http://127.0.0.1:9", mcp: "https://mcp.example.test", oauth: T_ISSUER } });
+    const hosts = [...RAW_T.allowedHosts, "other.example.test"];
+    const B = { mcp: SHA_B, oauth: SHA_B };
+    const noTarget = { ...w.prior }; delete noTarget.target;
+    const cases = {
+      redeployed: { raw: { ...RAW_T, targetCommits: B }, deployedCommits: B },
+      extraService: { raw: { ...RAW_T, targetCommits: { ...COMMITS, identity: SHA_A } }, deployedCommits: { ...COMMITS, identity: SHA_A } },
+      identity: { raw: { ...RAW_T, identityOrigin: "http://127.0.0.1:10" } },
+      mcp: { raw: { ...RAW_T, allowedHosts: hosts, alpha: { ...RAW_T.alpha, mcpUrl: "https://other.example.test/mcp" } } },
+      oauth: { raw: { ...RAW_T, allowedHosts: hosts, alpha: { ...RAW_T.alpha, oauthUrl: "https://other.example.test" } } },
+      noTarget: { prior: noTarget },
+      noOauth: { prior: { ...w.prior, target: { ...w.prior.target, origins: { ...w.prior.target.origins, oauth: null } } } },
+    };
+    for (const [name, opts] of Object.entries(cases)) await assert.rejects(() => w.run({ ask, ...opts }), /시험 대상이 다르다/, name);
+    // CLI도 같은 이유로 멈추고 다른 항목의 이름만 알린다.
+    await withFiles({ c: cases.redeployed.raw, i: { ...SECRETS, deployedCommits: B }, p: w.prior }, async ({ c, i, p }) => {
+      const err = [];
+      assert.equal(await main(["--token-steps", p, "--config", c, "--inputs", i, "--execute"], {}, { out: () => assert.fail("결과를 내지 않는다"), err: (x) => err.push(x) }, w.fetch, { askCallback: ask }), 1);
+      assert.match(err.join("\n"), /commits\.mcp/);
+    });
+    assert.equal(w.calls.length, 0);
+    // 스위치만 바꾼 같은 SHA 재배포는 대상이 같으므로 이어서 쓴다.
+    const same = await w.run({ raw: structuredClone(RAW_T) });
+    assert.equal(same.s.S5a.status, "PASS"); assert.deepEqual(same.r.target, w.prior.target);
+  });
+
+  test("합치기는 시험 대상을 보존하고, 기록이 없거나 다른 배포본의 입력이면 거부한다", async () => {
+    const { prior } = await tokenWorld();
+    assert.deepEqual(mergeManual(prior, {}).target, prior.target);
+    assert.deepEqual(mergeManual(prior, { deployedCommits: COMMITS }).target, prior.target);
+    assert.throws(() => mergeManual(prior, { deployedCommits: { mcp: SHA_B, oauth: SHA_B } }), /다르다/);
+    const old = { ...prior }; delete old.target;
+    assert.throws(() => mergeManual(old, {}), /기록이 없다/);
+  });
+
   test("앞 실행이 부족하거나 배포·점검·설정이 맞지 않으면 토큰 요청 없이 NOT_RUN이다", async () => {
     const w = await tokenWorld();
     const edit = (id, status) => ({ ...w.prior, steps: w.prior.steps.map((x) => (x.id === id ? { id, title: x.title, status, reason: "x" } : x)) });
@@ -1171,7 +1218,7 @@ describe("MCP 토큰 단계 (실제 OAuth·MCP 서버 코드, 가짜 저장소)"
       assert.equal(await main([...args, "--execute"], {}, io, w.fetch, deps), 1, "모의 대상은 HOLD다");
       const text = lines.join("\n");
       for (const id of TOKEN_IDS) assert.equal(byId(JSON.parse(lines.at(-1)))[id].status, "PASS");
-      noSecrets(w, text);
+      noSecrets(w, text); assert.match(text, /S10\(연결 해제\)을 끝낸 뒤/);
       const before = w.calls.length;
       assert.equal(await main(args, {}, io, w.fetch, deps), 1, "--execute가 없으면 계획만 낸다");
       assert.equal(await main(["--token-steps", p, "--config", badHost, "--inputs", i, "--execute"], {}, io, w.fetch, deps), 1);

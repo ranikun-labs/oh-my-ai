@@ -588,7 +588,26 @@ export async function runE2E(cfgResult, deps) {
   }
 
   applyManual(results, manual, deps.prerequisites, "execute");
-  return finalize(results, ctx);
+  return finalize(results, { ...ctx, target: targetOf(ctx.cfg) });
+}
+
+/** 이 결과가 어느 배포본·어느 주소를 시험한 것인지. 공개 식별값(커밋 SHA와 Origin)만 담는다. 설정에 없으면 null이다. */
+export function targetOf(cfg) {
+  const originOf = (raw) => { try { return new URL(raw).origin; } catch { return null; } };
+  return { commits: { ...cfg.targetCommits }, origins: { identity: cfg.identity ?? null, mcp: originOf(cfg.alpha?.mcpUrl), oauth: originOf(cfg.alpha?.oauthUrl) } };
+}
+
+/** 앞 결과와 현재 설정의 시험 대상이 다른 항목 이름들. 어느 한쪽에 값이 없어도 다른 것으로 본다. 값은 돌려주지 않는다. */
+export function targetDiff(prior, cfg) {
+  const now = targetOf(cfg); const before = prior?.target;
+  const diff = [];
+  for (const [part, required] of [["commits", REQUIRED_SERVICES], ["origins", ["identity", "mcp", "oauth"]]]) {
+    for (const k of new Set([...required, ...Object.keys(now[part]), ...Object.keys(before?.[part] ?? {})])) {
+      const a = before?.[part]?.[k]; const b = now[part][k];
+      if (typeof a !== "string" || typeof b !== "string" || a !== b) diff.push(`${part}.${k}`);
+    }
+  }
+  return diff;
 }
 
 /** 앞 실행 결과를 단계별로 돌려준다. 이 실행기의 결과 모양이 아니면 던진다. */
@@ -604,13 +623,16 @@ function priorResults(prior) {
  * 앞 실행 결과에 사람 단계를 합친다. 네트워크를 호출하지 않고 자동 단계의 판정을 바꾸지 않는다.
  * 사람 단계는 입력 파일에 있는 것만 반영한다(입력 파일은 매번 전체를 담는다). S4는 HTTP 확인이 통과했던 경우에만 완성한다.
  */
-export function mergeManual(prior, { manual = {}, prerequisites = {} } = {}) {
+export function mergeManual(prior, { manual = {}, prerequisites = {}, deployedCommits } = {}) {
   const results = {};
+  if (typeof prior?.target?.commits !== "object" || prior.target.commits === null) throw new Error("앞 실행 결과에 시험 대상 기록이 없다");
+  // 재배포 뒤에 본 사람 단계를 앞 배포본의 결과에 붙이지 않는다. 입력에 배포본 SHA가 있으면 대조한다.
+  if (judgeDeployed(prior.target.commits, deployedCommits).status === "FAIL") throw new Error("배포본이 앞 실행의 시험 대상과 다르다");
   // MCP 토큰 단계를 실행한 결과(auto-token)도 자동 단계처럼 유지한다. 사람 입력으로 바꾸지 못한다.
   for (const [id, r] of Object.entries(priorResults(prior))) if (AUTOMATED.has(id) || isTokenResult(id, r)) results[id] = r;
   if (results.S4.status === "NOT_RUN" && results.S4.httpPassed === true) results.S4 = withStorageCheck(pass(results.S4.evidence), manual.S4, "merge");
   applyManual(results, manual, prerequisites, "merge");
-  return finalize(results, { cfg: { loopback: prior.loopback !== false } }); // 표시가 없으면 모의 결과로 본다
+  return finalize(results, { cfg: { loopback: prior.loopback !== false }, target: prior.target }); // 표시가 없으면 모의 결과로 본다
 }
 
 export function finalize(results, ctx) {
@@ -623,7 +645,7 @@ export function finalize(results, ctx) {
   for (const r of rows) counts[r.status === "PASS" ? ((r.source ?? "").includes("manual") ? "PASS_manual" : "PASS_auto") : r.status] += 1;
   const basis = counts.PASS_manual > 0 ? `자동 ${counts.PASS_auto}건 + 운영자 서약 ${counts.PASS_manual}건(실행기가 검증하지 않은 값 포함)` : "필수 단계 전부 자동 PASS";
   return {
-    mode: "execute", loopback, counts, verdict,
+    mode: "execute", loopback, target: ctx.target ?? null, counts, verdict,
     verdictReason: verdict === "PASS" ? `${basis}${optionalNotRun.length ? `. 선택 단계 미실행: ${optionalNotRun.join(", ")}` : ""}` : loopback ? "loopback(모의) 대상은 출시 판정에 쓸 수 없음" : "PASS가 아닌 필수 단계 또는 FAIL이 있음",
     // 배포됨·활성화됨은 시험 통과가 아니다. 읽는 사람이 섞지 않도록 따로 낸다.
     stages: {
@@ -800,7 +822,11 @@ async function runReuseGroup(ctx, http, t, put) {
   // S7-M
   const r1 = await http.refresh(t.refresh);
   const rotated = issuedTokens(r1) && fp(r1.refresh) !== fp(t.refresh) && fp(r1.access) !== fp(t.access);
-  put("S7-M", rotated ? pass(tev(r1)) : unexpected(issuedTokens(r1) ? "토큰이 교체되지 않음" : "갱신으로 새 토큰이 발급되지 않음", tev(r1), r1));
+  // 새 access가 실제로 되는지도 본다. 절차서의 불합격 조건은 아니므로 안 되면 FAIL이 아니라 합격 보류(NOT_RUN)다.
+  const fresh = rotated ? await http.mcp(r1.access) : null;
+  const e7 = { ...tev(r1), ...(fresh ? { newAccess: tev(fresh) } : {}) };
+  if (rotated) put("S7-M", fresh.toolResponse ? pass(e7) : notRunWith("새 토큰은 발급됐지만 새 access의 도구 응답을 확인하지 못함", e7));
+  else put("S7-M", unexpected(issuedTokens(r1) ? "토큰이 교체되지 않음" : "갱신으로 새 토큰이 발급되지 않음", e7, r1));
 
   // S8b 판정
   if (!cross) put("S8b", notRunWith("웹 로그인에 실패해 웹 refresh가 없음", { webLogin: ev(web) }));
@@ -814,10 +840,14 @@ async function runReuseGroup(ctx, http, t, put) {
   // S8-M
   const reuse = await http.refresh(t.refresh);
   const family = await http.refresh(r1.refresh);
-  const e8 = { reuse: tev(reuse), family: tev(family) };
+  // 연결이 폐기되면 access도 만료를 기다리지 않고 거부된다(verify-access.mjs 3번 grant 검사). 절차서의 불합격 조건은 아니므로
+  // 401이 아니면 FAIL이 아니라 합격 보류(NOT_RUN)다. 새 access가 직전에 됐을 때만 401이 폐기의 증거가 된다(S7-M 참고).
+  const accessAfter = await http.mcp(r1.access);
+  const e8 = { reuse: tev(reuse), family: tev(family), accessAfterReuse: tev(accessAfter) };
   if (leaked(reuse)) put("S8-M", fail("이미 쓴 refresh의 재사용이 거부되지 않음", e8));
   else if (leaked(family)) put("S8-M", inconclusive(reuse) ? notRunWith("재사용 요청이 판정되지 않아 연결 폐기를 확인할 수 없음", e8) : fail("재사용 뒤 새 refresh가 거부되지 않음", e8));
-  else put("S8-M", grantDenied(reuse) && grantDenied(family) ? pass(e8) : unexpected("재사용 뒤 응답이 거부가 아님", e8, reuse, family));
+  else if (!grantDenied(reuse) || !grantDenied(family)) put("S8-M", unexpected("재사용 뒤 응답이 거부가 아님", e8, reuse, family));
+  else put("S8-M", accessAfter.status === 401 ? pass(e8) : notRunWith("refresh는 모두 거부됐지만 같은 연결의 access가 401인지 확인하지 못함", e8));
 }
 
 /**
@@ -892,6 +922,9 @@ async function runRevokeGroup(ctx, http, t, put) {
 export async function runTokenSteps(cfgResult, deps) {
   const cfg = cfgResult.config;
   const results = priorResults(deps.prior);
+  // 다른 배포본·다른 주소의 결과를 한 장으로 합치지 않는다. 네트워크 호출 전에 거부한다.
+  if (targetDiff(deps.prior, cfg).length) throw new Error("앞 결과와 현재 설정의 시험 대상이 다르다");
+  const target = deps.prior.target;
   const loopback = Boolean(cfg.loopback) || deps.prior.loopback !== false;
   const { loginId, email, password } = deps.secrets ?? {};
   const alphaEnv = { ALPHA_MCP_URL: cfg.alpha?.mcpUrl, ALPHA_OAUTH_URL: cfg.alpha?.oauthUrl, ALPHA_EXPECT_FLAG: "on" };
@@ -909,7 +942,7 @@ export async function runTokenSteps(cfgResult, deps) {
   const put = (id, r) => { pending.delete(id); results[id] = { ...r, source: "auto-token" }; };
   const finish = (reason) => {
     for (const id of [...pending]) put(id, notRun(reason));
-    return finalize(results, { cfg: { loopback } });
+    return finalize(results, { cfg: { loopback }, target });
   };
 
   const failedId = STEPS.map(([id]) => id).find((id) => results[id].status === "FAIL");
@@ -940,7 +973,7 @@ export async function runTokenSteps(cfgResult, deps) {
     if (failed) return finish(`BLOCKED: ${failed} FAIL`);
     for (const id of group) if (pending.has(id)) put(id, notRun(t.reason ?? "BLOCKED: 같은 연결의 앞 단계가 PASS 아님"));
   }
-  return finalize(results, { cfg: { loopback } });
+  return finalize(results, { cfg: { loopback }, target });
 }
 
 // ---------- CLI ----------
@@ -1021,7 +1054,7 @@ export async function main(argv, env = process.env, io = { out: (s) => process.s
 
   if (args.merge) {
     let merged;
-    try { merged = mergeManual(readJson(args.merge), inputs); } catch { io.err("앞 실행 결과 파일을 읽을 수 없거나 이 실행기의 결과가 아니다"); return 1; }
+    try { merged = mergeManual(readJson(args.merge), inputs); } catch { io.err("앞 실행 결과 파일을 읽을 수 없거나 이 실행기의 결과가 아니거나, 시험 대상 커밋이 다르다"); return 1; }
     io.out(render(merged, masker));
     return merged.verdict === "PASS" ? 0 : 1;
   }
@@ -1044,6 +1077,9 @@ export async function main(argv, env = process.env, io = { out: (s) => process.s
   if (args.tokenSteps !== undefined) {
     let prior;
     try { prior = readJson(args.tokenSteps); priorResults(prior); } catch { io.err("앞 실행 결과 파일을 읽을 수 없거나 이 실행기의 결과가 아니다"); return 1; }
+    const diff = targetDiff(prior, cfgResult.config);
+    if (diff.length) { io.err(`앞 결과와 현재 설정의 시험 대상이 다르거나 기록이 없다: ${diff.join(", ")}. 다시 배포했으면 --execute부터 새로 한다`); return 1; }
+    io.err("같은 시험 계정이면 S10(연결 해제)을 끝낸 뒤 실행한다. 먼저 하면 S10의 해제 증명이 성립하지 않는다.");
     // 파이프로 넣으면 복귀 주소가 셸 기록이나 파일에 남을 수 있다. 터미널에서 직접 입력할 때만 실행한다.
     if (!extraDeps.askCallback && !process.stdin.isTTY) { io.err("MCP 토큰 단계는 터미널에서 직접 실행한다(파이프·파일 입력 불가)"); return 1; }
     let callbackPrompter = null;
