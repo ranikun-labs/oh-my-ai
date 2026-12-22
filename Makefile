@@ -89,6 +89,17 @@ test-oh-my-ai-cli:
 	node ./scripts/test-oh-my-ai-cli.mjs
 	node ./scripts/test-oh-my-ai-cli-doctor-install.mjs
 
+# Skill 문서 크기·중복·사용 기록 읽기 전용 보고 (파일을 쓰지 않음, 종료 코드는 읽기 실패일 때만 1).
+#   make skill-report                         Markdown 화면 출력
+#   make skill-report ARGS="--json"           JSON 출력
+#   make skill-report ARGS="--oversize-bytes 15000"   큰 Skill 참고 기준 변경 (기본 20000 바이트)
+.PHONY: skill-report test-skill-size-report
+skill-report:
+	node ./scripts/skill-size-report.mjs $(ARGS)
+
+test-skill-size-report:
+	node ./scripts/test-skill-size-report.mjs
+
 test-claude-session-usage:
 	node ./scripts/test-claude-session-usage.mjs
 
