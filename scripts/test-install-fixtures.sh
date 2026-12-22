@@ -1911,6 +1911,60 @@ check_doctor_flags_missing_core_skill() {
   echo "passed: doctor reports a missing Core skill as failure and session notice names it"
 }
 
+# RPL-205: 필수 Skill의 원본이 체크아웃에서 사라지면 요약·점검·세션 안내가 "모두 연결됨"이라고 하면 안 된다.
+check_missing_core_source_is_reported() {
+  local clone home_dir output status
+
+  clone="$(clone_fixture_repo missing-core-source)"
+  home_dir="$TEMP_ROOT/missing-core-source/home"
+  mv "$clone/skills/senior" "$TEMP_ROOT/missing-core-source/senior-moved"
+
+  # 신규 설치: 세션 시작을 막지 않도록 exit 0 이지만, 요약은 incomplete 와 빠진 이름을 보여 준다.
+  status=0
+  output="$(run_setup "$clone" "$home_dir" --install-shared 2>&1)" || status=$?
+  [ "$status" -eq 0 ] || fail "install-shared exited $status with a missing Core source: $output"
+  require_fixed "Core skills: incomplete" "$output"
+  require_fixed "Core skills with no source in this checkout: senior" "$output"
+  require_fixed "git -C \"$clone\" status -- skills" "$output"
+  require_not_fixed "Core skills: linked for Claude and Codex" "$output"
+  require_not_fixed "=== done:" "$output"
+  [ ! -e "$clone/skills/senior" ] || fail "installer restored a source the user moved"
+  assert_link "$home_dir/.claude/skills/f1" "$clone/skills/f1"
+
+  # 점검: 알리기만 하면 exit 0, --strict 는 실패.
+  output="$(run_setup "$clone" "$home_dir" --doctor 2>&1)" || fail "non-strict doctor must stay exit 0"
+  require_fixed "missing source: Core skills not in this checkout: senior" "$output"
+  status=0
+  output="$(run_setup "$clone" "$home_dir" --doctor --strict 2>&1)" || status=$?
+  [ "$status" -ne 0 ] || fail "doctor --strict passed although a Core skill source is missing"
+  require_not_fixed "all required Core skills linked" "$output"
+  require_fixed "git -C \"$clone\" status -- skills" "$output"
+  [ ! -e "$clone/skills/senior" ] || fail "doctor restored a source the user moved"
+
+  # 세션 시작 안내: 설치로는 풀리지 않으므로 설치 명령을 권하지 않는다.
+  output="$(core_skill_notice "$clone" "$home_dir" "$home_dir/.claude")"
+  require_fixed "Core Skill 원본이 없습니다: 1개(senior)" "$output"
+  require_not_fixed "setup.sh --install-shared" "$output"
+
+  # 원본을 되돌리고 다시 설치하면 모두 정상으로 돌아온다.
+  mv "$TEMP_ROOT/missing-core-source/senior-moved" "$clone/skills/senior"
+  output="$(run_setup "$clone" "$home_dir" --install-shared 2>&1)" || fail "install-shared failed after restoring the source"
+  require_fixed "Core skills: linked for Claude and Codex" "$output"
+  output="$(run_setup "$clone" "$home_dir" --doctor --strict 2>&1)" || fail "doctor --strict failed after restoring the source: $output"
+  require_not_fixed "missing source:" "$output"
+  output="$(core_skill_notice "$clone" "$home_dir" "$home_dir/.claude")"
+  [ -z "$output" ] || fail "session notice remained after restoring the source: $output"
+
+  # 설치 뒤에 원본이 사라져 링크가 끊어진 경우도 같다.
+  mv "$clone/skills/senior" "$TEMP_ROOT/missing-core-source/senior-moved"
+  status=0
+  output="$(run_setup "$clone" "$home_dir" --doctor --strict 2>&1)" || status=$?
+  [ "$status" -ne 0 ] || fail "doctor --strict passed although an installed Core skill lost its source"
+  require_fixed "missing source: Core skills not in this checkout: senior" "$output"
+
+  echo "passed: a Core skill without a source is reported by install summary, doctor and session notice"
+}
+
 check_install_core_links_knowledge_resolve() {
   local clone home_dir
 
@@ -1965,6 +2019,7 @@ run_isolated_check check_doctor_codex_core_exposure
 run_isolated_check check_codex_policy_gap_is_not_missing
 run_isolated_check check_core_skill_notice_runtimes
 run_isolated_check check_doctor_flags_missing_core_skill
+run_isolated_check check_missing_core_source_is_reported
 run_isolated_check check_install_core_links_knowledge_resolve
 run_isolated_check check_install_core_adds_only_missing_knowledge_resolve
 

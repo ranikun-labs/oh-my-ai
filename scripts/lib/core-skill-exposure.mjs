@@ -59,12 +59,19 @@ function describe(exposure, key) {
     .join(", ");
 }
 
+// 필수인데 이 체크아웃에 원본이 없는 ID. 설치로는 풀리지 않으므로 링크 누락과 따로 알린다.
+function missingCoreSources({ repoRoot = DEFAULT_REPO_ROOT } = {}) {
+  return coreIdsOf(discoverSkills(repoRoot)).filter((c) => !c.present).map((c) => c.id);
+}
+
 export function coreSkillNotice(options = {}) {
   try {
+    const noSource = missingCoreSources(options);
     const exposure = coreSkillExposure(options);
     const missing = describe(exposure, "missing");
     const blocked = describe(exposure, "blocked");
     const parts = [];
+    if (noSource.length > 0) parts.push(`oh-my-ai 체크아웃에 Core Skill 원본이 없습니다: ${noSource.length}개(${noSource.slice(0, 4).join(", ")}${noSource.length > 4 ? " …" : ""}). 그 저장소에서 git status -- skills 로 확인하고 직접 되돌리세요(자동 복구 없음).`);
     if (missing) parts.push(`Core Skill이 없습니다: ${missing}. setup.sh --install-shared 를 실행하세요.`);
     if (blocked) parts.push(`같은 이름의 기존 항목이 Core Skill을 막고 있습니다: ${blocked}. setup.sh --doctor 로 확인하고 직접 정리하세요(자동으로 덮어쓰지 않음).`);
     return parts.length > 0 ? `[oh-my-ai] ${parts.join(" ")}` : "";

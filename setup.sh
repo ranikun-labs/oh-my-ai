@@ -24,6 +24,7 @@ CORE_READY=0
 CORE_PLANNED=0
 CORE_SKIPPED=0
 SHARED_CORE_INCOMPLETE=0
+CORE_SOURCE_MISSING=""
 FORCE=0
 OWNER_LINKED=0
 OWNER_FORCED=0
@@ -724,6 +725,29 @@ SKILL_NAMES
   say "  installed: $installed_count, not installed: $absent_count (optional)"
 }
 
+# RPL-205: 필수(Core)인데 이 체크아웃에 원본이 없는 Skill ID를 CORE_SOURCE_MISSING 에 공백으로 이어 담는다.
+# 목록과 판정은 skill-discovery 의 coreIdsOf() 하나다. 읽기만 하며 원본을 되돌리지 않는다. 확인하지 못하면 1.
+read_missing_core_sources() {
+  CORE_SOURCE_MISSING=""
+  missing_ids="$(node "$REPO/scripts/lib/skill-discovery.mjs" --missing-core --root "$REPO" 2>/dev/null)" || return 1
+  CORE_SOURCE_MISSING="$(printf '%s' "$missing_ids" | tr '\n' ' ')"
+}
+
+missing_core_source_hint() {
+  say "      fix (직접 실행): git -C \"$REPO\" status -- skills   # 지워졌거나 옮겨진 Skill 폴더 확인"
+  say "                      그 폴더를 원래 자리로 되돌리거나 체크아웃을 최신화한 뒤 make install-shared 재실행 (자동 복구 없음)"
+}
+
+# 원본 누락은 런타임과 무관하므로 한 번만 센다. node 없음·탐색 실패는 다른 점검이 이미 보고한다.
+doctor_core_sources() {
+  command -v node >/dev/null 2>&1 || return 0
+  read_missing_core_sources || return 0
+  [ -n "$CORE_SOURCE_MISSING" ] || return 0
+  say "missing source: Core skills not in this checkout: $CORE_SOURCE_MISSING"
+  missing_core_source_hint
+  DOCTOR_FAIL_COUNT=$((DOCTOR_FAIL_COUNT + 1))
+}
+
 # RPL-205·RPL-481: 새 세션에서 Core Skill이 보이려면 런타임의 skills 루트($2)에 링크가 있어야 한다. $1 = Claude | Codex.
 # 하나라도 없으면(absent) 실패로 센다. 충돌·끊어진 링크는 doctor_skill_links 가 이미 실패로 셌으므로 여기서는 이름만 모은다.
 # Codex 정책 공백으로 설치기가 일부러 뺀 Skill은 누락이 아니라 skipped 로 표시만 한다.
@@ -764,12 +788,13 @@ CORE_NAMES
   if [ -n "$unusable" ]; then
     say "  not linked to this repo: $runtime Core skills (see their state above; resolve those paths yourself):$unusable"
   fi
-  if [ -z "$missing$unusable" ]; then
+  if [ -z "$missing$unusable$CORE_SOURCE_MISSING" ]; then
     say "  core: all required Core skills linked for $runtime"
   fi
   # 링크가 있다고 런타임이 읽었다는 뜻은 아니다. 확인 범위를 밝혀 거짓 성공을 막는다.
   if [ "$runtime" = "Codex" ]; then
     say "  scope: links only; runtime discovery is not checked here (verify: codex debug prompt-input)"
+    say "      explicit-only skills (agents/openai.yaml allow_implicit_invocation: false, e.g. senior) are not listed there even when healthy"
   else
     say "  scope: links only; runtime discovery is not checked here (verify: the skill list in a new session)"
   fi
@@ -780,6 +805,7 @@ doctor() {
   path_state "$CLAUDE_DIR/CLAUDE.md" "$REPO/claude/CLAUDE.md"
   path_state "$CLAUDE_DIR/agents" "$REPO/claude/agents"
   path_state "$CODEX_DIR/AGENTS.md" "$REPO/AGENTS.md"
+  doctor_core_sources
   doctor_skill_links "Claude" "$CLAUDE_DIR/skills"
   doctor_core_skill_exposure Claude "$CLAUDE_DIR/skills"
   doctor_skill_links "Codex" "$AGENT_DIR/skills"
@@ -842,6 +868,14 @@ install_shared_core_skills() {
     install_shared_core_root Codex "$AGENT_DIR/skills"
   } 2>&1 | sed 's/^FAIL:/warn:/')"
   say "$core_output"
+  if ! read_missing_core_sources; then
+    say "warn: could not check whether every Core skill has a source in this checkout"
+    return 0
+  fi
+  if [ -n "$CORE_SOURCE_MISSING" ]; then
+    say "warn: Core skills with no source in this checkout: $CORE_SOURCE_MISSING"
+    return 0
+  fi
   if ! grep -q '^warn:' <<<"$core_output"; then SHARED_CORE_INCOMPLETE=0; fi
   return 0
 }
@@ -907,6 +941,10 @@ install_shared() {
   fi
   if [ "$SHARED_CORE_INCOMPLETE" -ne 0 ]; then
     say "Core skills: incomplete — some required skills were not linked (see the warn: lines above; check: setup.sh --doctor)"
+    if [ -n "$CORE_SOURCE_MISSING" ]; then
+      say "      Core skills with no source in this checkout: $CORE_SOURCE_MISSING"
+      missing_core_source_hint
+    fi
     say "=== done with warnings: Runtime hook definitions are configured, but not every Core skill is linked; existing user files were preserved ==="
   else
     say "Core skills: linked for Claude and Codex (runtime discovery is not checked here)"
