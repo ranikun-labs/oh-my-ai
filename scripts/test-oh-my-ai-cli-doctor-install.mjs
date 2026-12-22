@@ -483,6 +483,7 @@ echo "$*" >> '${log}'
 case "$DOCS_GIT_FAIL:$*" in
   1:*docs-root*) echo "fatal: cannot use https://user:s3cret@example.com/x" >&2; exit 128;;
   kill:*docs-root*) kill -9 $$;;
+  hang:*docs-root*) exec sleep 12;;
 esac
 exec '${realGit}' "$@"
 `, { mode: 0o755 });
@@ -546,6 +547,35 @@ test("doctor: 이름만 같은 다른 저장소는 연결로 세지 않고, 주�
   assert.match(r.stdout, /필요한 자료가 있는지 먼저 직접 확인/);
   assert.doesNotMatch(r.stdout, /rm -/);
   noNetwork();
+});
+
+test("doctor: 자르기 전 주소에 인증 정보가 섞이면 숨기고, 정상 주소는 그대로 보인다", () => {
+  const remotes = {
+    "docs-a": "https://user:LEAK4/a?b@github.com/x/pq",
+    "docs-b": "user:LEAK5@github.com/x/scpw",
+    "docs-c": "git@github.com:x/ssh.git",
+    "docs-d": "https://github.com/x/plain",
+    "docs-e": "https://x-access-token:LEAK6@github.com/x/token.git",
+  };
+  const { run, clone } = docsFixture("doctor-docs-redact", Object.keys(remotes));
+  for (const [id, remote] of Object.entries(remotes)) clone(id, { remote });
+  const r = run();
+  assert.doesNotMatch(r.stdout + r.stderr, /LEAK/);
+  assert.equal(r.stdout.match(/실제: \(인증 정보가 섞여/g)?.length, 2, r.stdout);
+  for (const shown of ["git@github.com:x/ssh.git", "https://github.com/x/plain", "https://github.com/x/token.git"]) assert.ok(r.stdout.includes(`실제: ${shown})`), r.stdout);
+});
+
+test("doctor: git 이 멈춰도 저장소 수만큼 기다리지 않고 확인 못 함으로 알린다", () => {
+  const ids = ["docs-a", "docs-b", "docs-c", "docs-d"];
+  const { run, clone } = docsFixture("doctor-docs-hang", ids);
+  for (const id of ids) clone(id);
+  const timed = extra => { const t = Date.now(); const r = run([], extra); return { r, ms: Date.now() - t }; };
+  const base = timed({});
+  const hung = timed({ DOCS_GIT_FAIL: "hang" });
+  assert.match(hung.r.stdout, /연결됨 0 .* 확인 못 함 4\n/);
+  assert.match(hung.r.stdout, /확인 못 함: docs-a \(git 이 5초 안에 끝나지 않음\)/);
+  assert.equal(hung.r.status, base.r.status);
+  assert.ok(hung.ms - base.ms < 10000, `멈춘 git 때문에 ${hung.ms - base.ms}ms 더 걸렸다`);
 });
 
 test("doctor: 섞인 네 상태를 나눠 세고, 종료 코드와 --strict 결과는 그대로다", () => {
