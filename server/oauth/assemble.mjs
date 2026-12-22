@@ -24,8 +24,11 @@ import { parseDisconnectAllowlist } from "./disconnect-allowlist.mjs";
 import { createBacklinkEnumerator, createLostConsentGrantLister } from "./backlink-proof.mjs";
 import { createDisconnectHandoffConsumer, createLoginBridgeConsumer, createLoginInteractionHandler, LOGIN_CALLBACK_PATH, LOGIN_NONCE_PARAM } from "./identity-bridge.mjs";
 import { createConsentHandler } from "./consent-flow.mjs";
+import { httpsUrl, nonEmpty, OAUTH_ENV_NAMES, OAUTH_OPTIONAL_ENV_NAMES, readOAuthCoreEnv } from "./env-core.mjs";
 import { createHandoffStep2 } from "./handoff-step2.mjs";
 import { createLoginStart, identityLoginTarget, LOGIN_INTERACTION_PREFIX } from "./login-start.mjs";
+
+export { OAUTH_ENV_NAMES, OAUTH_OPTIONAL_ENV_NAMES };
 
 // 선택 설정(없어도 조립은 된다). 없으면 동의 경로가 꺼져 승인을 받을 수 없다(fail-closed).
 // 연결 해제 기능 스위치. "true"일 때만 /disconnect/start·/disconnect/consume을 연다. 기본은 꺼짐(P1–P4 활성화 차단).
@@ -40,90 +43,25 @@ export const OAUTH_DISCONNECT_ALLOW_ENV_NAME = "OAUTH_DISCONNECT_ALLOWED_ACCOUNT
 // 로그인 설정(RPL-447 G3). 셋 다 있어야 로그인 시작·콜백이 열린다. 하나라도 없으면 해당 단계는 503이다(fail-closed).
 //   OAUTH_CONSENT_PATH: 상호작용 주소 기준(배포 필수). OAUTH_IDENTITY_LOGIN_URL: Identity 로그인 주소(https, query 없음).
 //   OAUTH_HANDOFF_TABLE: Identity 핸드오프 테이블 이름(Core가 쓰고 OAuth가 1회 소비한다).
-// 클라이언트 식별자 형식(G3 로그인 쿼리 형식과 같다, login-start.mjs CLIENT_ID_RE와 동일).
-const CLIENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
-
-export const OAUTH_OPTIONAL_ENV_NAMES = Object.freeze({
-  consentPath: "OAUTH_CONSENT_PATH",
-  reconsentUrl: "OAUTH_RECONSENT_URL",
-  disconnectReturnUrl: "OAUTH_DISCONNECT_RETURN_URL",
-  origin: "OAUTH_ORIGIN",
-  identityLoginUrl: "OAUTH_IDENTITY_LOGIN_URL",
-  handoffTable: "OAUTH_HANDOFF_TABLE",
-  // RPL-605: ChatGPT 전용 정적 공개 클라이언트 식별자. 없으면 ChatGPT 클라이언트를 등록하지 않는다(fail-closed).
-  chatgptClientId: "OAUTH_CHATGPT_CLIENT_ID",
-});
-
 const plainHttpsUrl = (raw) => {
   const u = httpsUrl(raw);
   if (u === null) return null;
   const parsed = new URL(u);
   return parsed.search === "" && parsed.hash === "" && !u.includes("#") ? u : null;
 };
-// OAUTH_ORIGIN은 정확한 https origin 문자열만 받는다(https://host[:port], 경로·후행 슬래시·대문자 호스트 없음).
-// Host·X-Forwarded-Host 헤더에서 만들지 않는다. 형식이 틀리면 null이다.
-const httpsOrigin = (raw) => {
-  const u = httpsUrl(raw);
-  if (u === null) return null;
-  return new URL(u).origin === u ? u : null;
-};
-
 const pathOrNull = (raw) => (typeof raw === "string" && raw.startsWith("/") && raw.length > 1 && !raw.endsWith("/") && !/[?#]|\.\./.test(raw) ? raw : null);
 
-export const OAUTH_ENV_NAMES = Object.freeze({
-  issuer: "OAUTH_ISSUER",
-  resourceId: "OAUTH_RESOURCE_ID",
-  clientId: "OAUTH_CLIENT_ID",
-  tokenTable: "OAUTH_TOKEN_TABLE",
-  accountStatusTable: "OAUTH_ACCOUNT_STATUS_TABLE",
-  consentTable: "OAUTH_CONSENT_TABLE",
-  providerJwkParam: "OAUTH_PROVIDER_JWK_PARAM",
-  cookieKeysParam: "OAUTH_COOKIE_KEYS_PARAM",
-});
-
 const UNAVAILABLE_BODY = { error: "ServiceUnavailable", error_description: "서비스 설정이 준비되지 않았다." };
-
-function nonEmpty(env, key) {
-  const v = env[key];
-  return typeof v === "string" && v.trim() !== "" ? v.trim() : null;
-}
-
-function httpsUrl(raw) {
-  if (raw === null) return null;
-  try {
-    const url = new URL(raw);
-    return url.protocol === "https:" && url.username === "" && url.password === "" ? raw : null;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * env를 검사해 설정을 돌려준다. 하나라도 없거나 잘못되면 null이다. 오류 내용과 값은 밖으로 내보내지 않는다.
  * @returns {object|null}
  */
 export function readOAuthEnv(env) {
-  const issuer = httpsUrl(nonEmpty(env, OAUTH_ENV_NAMES.issuer));
-  const resourceId = httpsUrl(nonEmpty(env, OAUTH_ENV_NAMES.resourceId));
-  const clientId = nonEmpty(env, OAUTH_ENV_NAMES.clientId);
-  const tokenTable = nonEmpty(env, OAUTH_ENV_NAMES.tokenTable);
-  const accountStatusTable = nonEmpty(env, OAUTH_ENV_NAMES.accountStatusTable);
-  const consentTable = nonEmpty(env, OAUTH_ENV_NAMES.consentTable);
-  const providerJwk = nonEmpty(env, OAUTH_ENV_NAMES.providerJwkParam);
-  const cookieKeys = nonEmpty(env, OAUTH_ENV_NAMES.cookieKeysParam);
-  if ([issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys].some((v) => v === null)) {
-    return null;
-  }
+  const core = readOAuthCoreEnv(env);
+  if (core === null) return null;
   const consentPath = pathOrNull(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.consentPath));
-  const reconsentRaw = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl);
-  const reconsentUrl = httpsUrl(reconsentRaw);
-  // D2: 재동의 URL이 주어졌는데 형식이 틀리면 설정 오류다. 조용히 빼지 않고 조립 자체를 실패시킨다(503으로 닫힘).
-  if (reconsentRaw !== null && reconsentUrl === null) return null;
   const disconnectReturnUrl = plainHttpsUrl(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.disconnectReturnUrl));
-  const originRaw = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.origin);
-  const origin = originRaw === null ? null : httpsOrigin(originRaw);
-  // OAUTH_ORIGIN이 주어졌는데 형식이 틀리면 설정 오류다. 호출자는 모든 요청을 403으로 닫는다.
-  const originInvalid = originRaw !== null && origin === null;
   // 로그인 주소가 형식이 틀리면 로그인 시작을 열지 않는다(null → 로그인 단계 503).
   const identityLoginRaw = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.identityLoginUrl);
   let identityLoginUrl = null;
@@ -131,12 +69,8 @@ export function readOAuthEnv(env) {
     try { identityLoginUrl = identityLoginTarget(identityLoginRaw); } catch { identityLoginUrl = null; }
   }
   const handoffTable = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.handoffTable);
-  // RPL-605: ChatGPT 클라이언트 식별자. 형식이 틀리거나 claude.ai 클라이언트와 같으면 설정 오류다(조립 실패 → 503으로 닫힘).
-  const chatgptClientIdRaw = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.chatgptClientId);
-  if (chatgptClientIdRaw !== null && (!CLIENT_ID_RE.test(chatgptClientIdRaw) || chatgptClientIdRaw === clientId)) return null;
-  const chatgptClientId = chatgptClientIdRaw;
   const disconnectAccountAllowed = parseDisconnectAllowlist(env[OAUTH_DISCONNECT_ALLOW_ENV_NAME]); // 무효면 null(조립은 계속한다)
-  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, consentPath, reconsentUrl, disconnectReturnUrl, disconnectAccountAllowed, origin, originInvalid, identityLoginUrl, handoffTable, chatgptClientId };
+  return { ...core, consentPath, disconnectReturnUrl, disconnectAccountAllowed, identityLoginUrl, handoffTable };
 }
 
 /**

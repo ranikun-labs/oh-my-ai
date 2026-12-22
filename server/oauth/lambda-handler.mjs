@@ -21,6 +21,19 @@ async function lazyAssemble(env, deps) {
   return assembleOAuthLambda(env, deps);
 }
 
+/**
+ * PRM은 설정값만으로 만들 수 있으므로 조립(서버 의존성·Parameter Store)을 기다리지 않고 답한다 (RPL-547).
+ * PRM이 아니거나 설정이 없거나 틀리면 null이고, 기존 조립 경로가 그대로 처리한다(503·403).
+ */
+async function answerWithoutAssembly(env, event) {
+  if (!hasRequiredEnv(env ?? {})) return null;
+  const { readOAuthCoreEnv } = await import("./env-core.mjs");
+  const cfg = readOAuthCoreEnv(env);
+  if (cfg === null || cfg.originInvalid) return null;
+  const { answerProtectedResource } = await import("./lambda-entry.mjs");
+  return answerProtectedResource(event, cfg);
+}
+
 const unavailable = () => ({
   statusCode: 503,
   headers: { "content-type": "application/json", "cache-control": "no-store", "retry-after": "60" },
@@ -77,6 +90,8 @@ export function createOAuthLambdaEntry({ env, loadDeps, assemble = lazyAssemble,
   return async function handler(event, context) {
     clock?.beginInvocation(); // 요청마다 시계 기준점을 잡는다
     if (assembled === null) {
+      const quick = await answerWithoutAssembly(env, event);
+      if (quick !== null) return quick;
       if (inflight === null) {
         inflight = build().then(
           (r) => { inflight = null; return r; },
