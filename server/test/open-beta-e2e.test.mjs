@@ -1,6 +1,7 @@
 // Open Beta E2E 실행기(server/deploy/scripts/open-beta-e2e.mjs) 단위 시험 (RPL-547).
 // 네트워크를 호출하지 않는다. 가짜 fetch가 Identity 모의 서버 역할을 한다. 시험 값은 모두 가짜다.
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { describe, test } from "node:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -8,7 +9,14 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PassThrough, Writable } from "node:stream";
-import { createPrompter, isSafePath, judgeDeployed, judgeDisconnectProof, judgeManual, Masker, mergeManual, OPTIONAL_STEPS, STEPS, buildPlan, finalize, main, render, runE2E, validateConfig } from "../deploy/scripts/open-beta-e2e.mjs";
+import { createPrompter, isSafePath, judgeDeployed, judgeDisconnectProof, judgeManual, Masker, mergeManual, OPTIONAL_STEPS, STEPS, buildPlan, finalize, main, render, runE2E, runTokenSteps, TOKEN_REDIRECT_URI, TOKEN_SCOPE, TOKEN_STEPS, validateConfig } from "../deploy/scripts/open-beta-e2e.mjs";
+import { createDynamoReadStore } from "../oauth/dynamo-adapter.mjs";
+import { createOAuthService } from "../oauth/handler.mjs";
+import { createOAuthLambdaHandler } from "../oauth/lambda-entry.mjs";
+import { CLAUDE_CALLBACK_URI, MCP_SCOPE } from "../oauth/provider-config.mjs";
+import { createAccessVerifier } from "../oauth/verify-access.mjs";
+import { createLambdaHandler } from "../src/lambda.mjs";
+import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
 const SCRIPT = fileURLToPath(new URL("../deploy/scripts/open-beta-e2e.mjs", import.meta.url));
 const LOGIN_ID = "fake-login-id";
@@ -883,5 +891,296 @@ else { const g = JSON.parse(v("--expression-attribute-values"))[":g"].S; console
       assert.equal(a, "읽기 실패"); assert.match(all, new RegExp(`오류 종류: ${shown}\\n`));
       assert.doesNotMatch(all, /SomethingElse|arn:|000000000000|An error/); noIds(all);
     }
+  });
+});
+
+// ---------- MCP 토큰 단계 (RPL-447) ----------
+// OAuth·MCP 쪽은 실제 서버 코드(oidc-provider 조립 + MCP Lambda 처리기)를 가짜 저장소 위에서 돌린다. 로그인·동의 화면만 건너뛰고
+// 인가 주소의 PKCE 값으로 code를 직접 만든다. 실제 DEV와 AWS는 호출하지 않는다.
+const T_ISSUER = "https://auth.example.test";
+const T_MCP = "https://mcp.example.test/mcp";
+const T_CLIENT = "fake-claude-client";
+const T_ACCOUNT = "acct-token-steps-fake";
+const RAW_T = { ...RAW_ON, alpha: { ...RAW_ON.alpha, oauthUrl: T_ISSUER }, allowedHosts: [...RAW_ON.allowedHosts, "auth.example.test"], mcpOAuthClientId: T_CLIENT };
+const TOKEN_IDS = [...TOKEN_STEPS];
+const jsonRes = (status, body = {}) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const formInit = (fields) => ({ method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(fields).toString() });
+
+/**
+ * intercept({ at, fields, n, forward })가 Response를 주면 그 요청의 응답만 바꾼다.
+ * 토큰 요청은 기본으로 한 건씩 끝낸다(동시 요청의 승자가 항상 한쪽으로 정해진다). interleave면 실제로 겹쳐 돌린다.
+ * at은 "auth/token:refresh_token"처럼 서버·경로·grant_type이고 n은 같은 at의 순번(1부터)이다. forward()는 실제 서버로 보낸다.
+ */
+async function tokenWorld(intercept = () => undefined, { interleave = false } = {}) {
+  const web = mockServer();
+  const { r: prior } = await execute(web);
+  const ddb = createFakeDynamo();
+  ddb.rawPut("live-status-table", { accountId: T_ACCOUNT, accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
+  const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const jwk = { ...privateKey.export({ format: "jwk" }), kid: "obe-kid", alg: "ES256", use: "sig" };
+  const service = await createOAuthService({
+    getParameter: async (n) => (n === "p-jwk" ? JSON.stringify(jwk) : JSON.stringify([crypto.randomBytes(32).toString("base64url")])),
+    names: { providerJwk: "p-jwk", cookieKeys: "p-cookie" }, issuer: T_ISSUER, resourceId: T_MCP,
+    clients: [{ client_id: T_CLIENT, redirect_uris: [CLAUDE_CALLBACK_URI], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none", scope: "mcp:read" }],
+    dynamo: { client: ddb.client, commands, tableName: "live-token-table", accountStatusTable: "live-status-table" },
+    consent: { hasExplicitConsent: async () => true, hasReusableConsent: async () => true },
+  });
+  const oauth = createOAuthLambdaHandler({ service, issuer: T_ISSUER, resourceId: T_MCP });
+  const clock = { shift: 0 };
+  const verifyAccess = createAccessVerifier({
+    store: createDynamoReadStore({ client: ddb.client, commands, tableName: "live-token-table", accountStatusTable: "live-status-table" }),
+    resourceId: T_MCP, requiredScope: "mcp:read", now: () => Math.floor((Date.now() + clock.shift) / 1000),
+  });
+  const mcp = createLambdaHandler({
+    OAUTH_MCP_AUTH: "on", OAUTH_RESOURCE_METADATA_URL: `${T_ISSUER}/.well-known/oauth-protected-resource`,
+    REMOTE_HARNESS_ALLOWED_HOSTS: "mcp.example.test", OAUTH_RESOURCE_ID: T_MCP, OAUTH_ISSUER: T_ISSUER,
+  }, { verifyAccess });
+  const secrets = new Set(); const calls = []; let queue = Promise.resolve();
+  const keep = (...values) => { for (const v of values) if (v) secrets.add(v); };
+  const lambda = async (url, init = {}) => {
+    const u = new URL(url); const method = init.method ?? "GET";
+    const headers = { host: u.host, ...Object.fromEntries(Object.entries(init.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])) };
+    const res = await (u.host === "mcp.example.test" ? mcp : oauth)({
+      version: "2.0", rawPath: u.pathname, rawQueryString: u.search.slice(1), headers, body: init.body, isBase64Encoded: false,
+      requestContext: { http: { method, path: u.pathname, sourceIp: "203.0.113.5" } },
+    });
+    return new Response(res.body || null, { status: res.statusCode, headers: res.headers });
+  };
+  const fetch = async (url, init = {}) => {
+    const u = new URL(url);
+    const host = u.host === "127.0.0.1:9" ? "web" : u.host.split(".")[0];
+    const fields = host === "auth" && init.body ? Object.fromEntries(new URLSearchParams(init.body)) : {};
+    keep(fields.code, fields.code_verifier, fields.refresh_token, fields.token, init.headers?.authorization?.slice(7));
+    const at = `${host}${u.pathname}${fields.grant_type ? `:${fields.grant_type}` : ""}`;
+    calls.push(at);
+    const forward = () => (host === "web" ? web.fetch(url, init) : lambda(url, init));
+    const n = calls.filter((c) => c === at).length;
+    const answer = async () => (await intercept({ at, fields, n, forward })) ?? await forward();
+    let res;
+    if (host === "auth" && !interleave) { const turn = queue.then(answer); queue = turn.catch(() => {}); res = await turn; } else res = await answer();
+    const body = await res.clone().json().catch(() => null);
+    keep(body?.access_token, body?.refresh_token);
+    return res;
+  };
+  /** 사람 흉내: 로그인·동의를 마친 브라우저가 받게 될 복귀 주소를 돌려준다. */
+  const mint = async (authorizeUrl, { expired = false } = {}) => {
+    const q = new URL(authorizeUrl).searchParams;
+    assert.deepEqual([q.get("response_type"), q.get("redirect_uri"), q.get("client_id"), q.get("code_challenge_method"), q.get("resource"), q.get("scope")],
+      ["code", CLAUDE_CALLBACK_URI, T_CLIENT, "S256", T_MCP, "mcp:read"]);
+    const grant = new service.provider.Grant({ clientId: T_CLIENT, accountId: T_ACCOUNT });
+    grant.addResourceScope(T_MCP, "mcp:read");
+    const record = new service.provider.AuthorizationCode({
+      accountId: T_ACCOUNT, clientId: T_CLIENT, grantId: await grant.save(), redirectUri: CLAUDE_CALLBACK_URI, scope: "mcp:read",
+      codeChallenge: q.get("code_challenge"), codeChallengeMethod: "S256", resource: T_MCP, sessionUid: `s-${crypto.randomUUID()}`,
+      ...(expired ? { expiresIn: 1 } : {}),
+    });
+    const code = await record.save(); keep(code);
+    if (expired) await new Promise((resolve) => { setTimeout(resolve, 2100); });
+    return { code, url: `${CLAUDE_CALLBACK_URI}?${new URLSearchParams({ code, state: q.get("state"), iss: T_ISSUER })}` };
+  };
+  const run = async ({ ask = async ({ url }) => (await mint(url)).url, raw = RAW_T, ...rest } = {}) => {
+    const masker = new Masker(); const notices = [];
+    const r = await runTokenSteps(cfgOf(raw), {
+      prior, fetch, masker, secrets: SECRETS, deployedCommits: COMMITS, askCallback: ask,
+      now: () => Date.now() + clock.shift, sleep: async (ms) => { clock.shift += ms; }, notice: (s) => notices.push(s), ...rest,
+    });
+    return { r, s: byId(r), text: render(r, masker) + notices.join("\n"), raw: JSON.stringify(r) };
+  };
+  return { prior, fetch, lambda, mint, run, calls, secrets, clock };
+}
+const noSecrets = (w, text) => { for (const v of [...w.secrets, ...ALL_SECRETS]) assert.ok(!text.includes(v), "비밀값이 출력에 있다"); };
+
+describe("MCP 토큰 단계 (실제 OAuth·MCP 서버 코드, 가짜 저장소)", () => {
+  test("고정 복귀 주소와 scope가 서버 등록 값과 같다", () => {
+    assert.equal(TOKEN_REDIRECT_URI, CLAUDE_CALLBACK_URI); assert.equal(TOKEN_SCOPE, MCP_SCOPE);
+  });
+
+  test("로그인 3번으로 여섯 단계가 모두 PASS이고 비밀값이 없다. 모의 대상이라 판정은 HOLD다", async () => {
+    const w = await tokenWorld();
+    let asked = 0;
+    const { r, s, raw, text } = await w.run({ ask: async ({ url }) => { asked += 1; return (await w.mint(url)).url; } });
+    assert.equal(asked, 3);
+    for (const id of TOKEN_IDS) assert.equal(s[id].status, "PASS", `${id} ${JSON.stringify(s[id])}`);
+    assert.ok(w.clock.shift >= 1_800_000, "access 만료까지 기다린 뒤 판정한다");
+    assert.equal(s.S10a.evidence.accessAfterRevoke.status, 200); assert.equal(s.S10a.evidence.accessAfterExpiry.status, 401);
+    assert.equal(r.verdict, "HOLD");
+    assert.ok(w.secrets.size > 10); noSecrets(w, text); noSecrets(w, raw); // 마스킹 전 결과에도 원문이 없다
+    // 앞 실행의 다른 단계는 그대로다. 합치기에서 사람 입력으로 토큰 단계를 바꾸지 못한다.
+    for (const row of w.prior.steps) if (!TOKEN_STEPS.has(row.id)) assert.equal(s[row.id].status, row.status);
+    const merged = byId(mergeManual(r, { manual: { S5a: { status: "FAIL", note: "x" } } }));
+    for (const id of TOKEN_IDS) assert.equal(merged[id].status, "PASS");
+    // 이미 PASS인 묶음은 다시 로그인을 요구하지 않는다.
+    const again = await w.run({ prior: r, ask: async () => assert.fail("다시 묻지 않는다") });
+    for (const id of TOKEN_IDS) assert.equal(again.s[id].status, "PASS");
+  });
+
+  test("복귀 페이지가 code를 먼저 제출해도 verifier가 없으면 실패하고 code는 소비되지 않는다", async () => {
+    const w = await tokenWorld();
+    const { s } = await w.run({ ask: async ({ url }) => {
+      const m = await w.mint(url);
+      const form = { grant_type: "authorization_code", code: m.code, redirect_uri: CLAUDE_CALLBACK_URI, client_id: T_CLIENT, resource: T_MCP };
+      for (const extra of [{}, { code_verifier: crypto.randomBytes(32).toString("base64url") }]) {
+        const early = await w.lambda(`${T_ISSUER}/token`, formInit({ ...form, ...extra }));
+        assert.equal(early.status, 400); assert.equal((await early.json()).access_token, undefined);
+      }
+      return m.url;
+    } });
+    for (const id of TOKEN_IDS) assert.equal(s[id].status, "PASS", id);
+  });
+
+  test("상태값·발급자·주소가 다르거나 인가가 거절되면 code를 서버에 보내지 않고 NOT_RUN이다", async () => {
+    const edits = {
+      state: (u) => u.searchParams.set("state", "wrong"), dupState: (u) => u.searchParams.append("state", "x"), noIss: (u) => u.searchParams.delete("iss"),
+      iss: (u) => u.searchParams.set("iss", "https://other.example.test"), host: (u) => { u.hostname = "claude.example.test"; },
+      denied: (u) => { u.searchParams.delete("code"); u.searchParams.set("error", "access_denied"); }, noCode: (u) => u.searchParams.delete("code"),
+    };
+    const w = await tokenWorld();
+    for (const [name, edit] of Object.entries(edits)) {
+      const { s, raw } = await w.run({ ask: async ({ url }) => { const u = new URL((await w.mint(url)).url); edit(u); return u.href; } });
+      for (const id of TOKEN_IDS) assert.equal(s[id].status, "NOT_RUN", `${name} ${id}`);
+      noSecrets(w, raw);
+    }
+    const garbage = await w.run({ ask: async () => "not a url SECRET-LINE-FAKE" });
+    assert.ok(!garbage.raw.includes("SECRET-LINE")); assert.equal(garbage.s.S5a.status, "NOT_RUN");
+    const skipped = await w.run({ ask: async () => undefined });
+    for (const id of TOKEN_IDS) assert.equal(skipped.s[id].status, "NOT_RUN");
+    assert.ok(!w.calls.some((c) => c.startsWith("auth/token")), "검사에서 걸린 code는 제출하지 않는다");
+  });
+
+  test("만료된 code와 이미 쓴 code는 거부되고, 새 주소로 다시 시도한다. 세 번 실패하면 NOT_RUN이다", async () => {
+    // 두 번째 교환은 같은 요청을 먼저 한 번 보내 code를 소비시킨다(실제 재사용).
+    const w = await tokenWorld(async ({ at, n, forward }) => { if (at === "auth/token:authorization_code" && n === 2) assert.equal((await forward()).status, 200); });
+    const reasons = [];
+    const { s, raw } = await w.run({ ask: async ({ url, retryReason }) => { reasons.push(retryReason); return (await w.mint(url, { expired: reasons.length === 1 })).url; } });
+    assert.match(reasons[1], /만료/); assert.match(reasons[2], /이미 쓰였거나/);
+    for (const id of TOKEN_IDS) assert.equal(s[id].status, "PASS", id);
+    noSecrets(w, raw);
+    const never = await tokenWorld(({ at }) => (at === "auth/token:authorization_code" ? jsonRes(400, { error: "invalid_grant" }) : undefined));
+    const f = await never.run();
+    for (const id of TOKEN_IDS) assert.equal(f.s[id].status, "NOT_RUN");
+  });
+
+  // refresh 요청 순번: 1=S8b 웹 RT 제출, 2=S7-M, 3=S8-M 재사용, 4=S8-M 새 RT, 5·6=S8a-M 동시, 7=이긴 쪽 새 RT, 8=S10a 폐기 뒤.
+  // MCP 요청 순번(/mcp): 1=자동 점검, 2=원본, 3=변조, 4=폐기 전, 5=폐기 뒤, 6부터=만료 뒤.
+  const REFRESH = "auth/token:refresh_token";
+  const FAKE_TOKENS = { access_token: "AT-SECRET-leak", refresh_token: "RT-SECRET-leak", expires_in: 1800 };
+  const TARGETS = [["S5a", "mcp/mcp", 3], ["S8b", REFRESH, 1], ["S7-M", REFRESH, 2], ["S8-M", REFRESH, 3], ["S8-M", REFRESH, 4], ["S8a-M", REFRESH, 7], ["S10a", "auth/revoke", 1], ["S10a", REFRESH, 8]];
+
+  test("네트워크 오류·404·429·5xx는 어느 단계에서도 PASS나 FAIL이 되지 않는다", async () => {
+    for (const [id, at, n] of [...TARGETS, ["S10a", "mcp/mcp", 5]]) {
+      for (const status of [0, 404, 429, 500, 503]) {
+        const w = await tokenWorld((c) => { if (c.at !== at || c.n !== n) return undefined; if (status === 0) throw new Error(`boom ${JSON.stringify(c.fields)}`); return jsonRes(status, { error: "invalid_grant" }); });
+        const { s, raw } = await w.run();
+        assert.equal(s[id].status, "NOT_RUN", `${id} ${at}#${n} ${status} ${JSON.stringify(s[id])}`);
+        noSecrets(w, raw);
+      }
+    }
+    const down = await tokenWorld((c) => (c.at === "mcp/mcp" && c.n >= 6 ? jsonRes(503) : undefined));
+    assert.equal((await down.run()).s.S10a.status, "NOT_RUN", "만료 뒤 확인이 계속 503이면 판정하지 않는다");
+  });
+
+  test("거부돼야 할 요청이 성공하면 FAIL이고 뒤 단계를 하지 않는다", async () => {
+    for (const [id, at, n] of TARGETS.filter(([id]) => id !== "S7-M")) {
+      if (at === "auth/revoke") continue;
+      const w = await tokenWorld((c) => (c.at === at && c.n === n ? jsonRes(200, at === REFRESH ? FAKE_TOKENS : { result: { tools: [{ name: "x" }] } }) : undefined));
+      const { s, raw } = await w.run();
+      assert.equal(s[id].status, "FAIL", `${id} #${n}`);
+      if (id !== "S10a") assert.match(s.S10a.reason, new RegExp(`BLOCKED: ${id} FAIL`));
+      noSecrets(w, raw);
+    }
+    const alive = await tokenWorld((c) => (c.at === "mcp/mcp" && c.n === 6 ? jsonRes(200, { result: { tools: [{ name: "x" }] } }) : undefined));
+    assert.equal((await alive.run()).s.S10a.status, "FAIL", "만료 뒤에도 access가 되면 불합격");
+    const path = await tokenWorld((c) => (c.at === "mcp/revoke" && c.n === 2 ? jsonRes(200) : undefined));
+    assert.equal((await path.run()).s.S10a.status, "FAIL", "MCP 주소의 /revoke가 404가 아니면 불합격");
+    const both = await tokenWorld((c) => (c.at === REFRESH && (c.n === 5 || c.n === 6) ? jsonRes(200, FAKE_TOKENS) : undefined));
+    assert.equal((await both.run()).s["S8a-M"].status, "FAIL", "동시 요청 2건 성공은 불합격");
+  });
+
+  test("invalid_grant가 아닌 거부는 PASS가 아니다", async () => {
+    for (const [id, at, n] of TARGETS.filter(([, at]) => at === REFRESH)) {
+      const w = await tokenWorld((c) => (c.at === at && c.n === n ? jsonRes(400, { error: "invalid_request" }) : undefined));
+      assert.equal((await w.run()).s[id].status, "FAIL", `${id} #${n}`);
+    }
+  });
+
+  test("S8b: MCP refresh가 웹에서 통하면 FAIL, 대조 요청이 실패하면 NOT_RUN이다", async () => {
+    // 앞 실행이 쓴 웹 요청과 섞이지 않게 토큰 단계의 웹 갱신만 센다: 1=MCP RT 제출, 2=웹 RT 대조.
+    const accept = await tokenWorld((c) => (c.at === "web/t/refresh" && c.n === 1 ? jsonRes(200, { data: { accessToken: "AT-SECRET-x" } }) : undefined));
+    assert.equal((await accept.run()).s.S8b.status, "FAIL");
+    const control = await tokenWorld((c) => (c.at === "web/t/refresh" && c.n === 2 ? jsonRes(403, { error: "origin_denied" }) : undefined));
+    assert.equal((await control.run()).s.S8b.status, "NOT_RUN");
+    const noLogin = await tokenWorld((c) => (c.at === "web/t/login" ? jsonRes(429) : undefined));
+    const r = await noLogin.run();
+    assert.equal(r.s.S8b.status, "NOT_RUN"); assert.equal(r.s["S8-M"].status, "PASS");
+  });
+
+  test("S8a-M: 두 요청이 겹쳐 둘 다 거부되면 PASS로 세지 않고 새 연결로 다시 묻는다", async () => {
+    const w = await tokenWorld(undefined, { interleave: true });
+    const labels = [];
+    const { s, raw } = await w.run({ ask: async ({ url, label }) => { labels.push(label); return (await w.mint(url)).url; } });
+    const st = s["S8a-M"];
+    assert.notEqual(st.status, "FAIL");
+    if (st.evidence.concurrent.every((x) => x.status === 400)) {
+      assert.equal(st.status, "NOT_RUN"); assert.equal(st.evidence.accessAfter.status, 401);
+      assert.equal(labels.filter((x) => x.includes("S8a-M")).length, 3);
+    }
+    assert.equal(s.S10a.status, "PASS"); noSecrets(w, raw);
+    // 첫 연결에서 승자가 없어도 다음 연결에서 승자가 정해지면 판정한다.
+    const second = await tokenWorld((c) => (c.at === "auth/token:refresh_token" && (c.n === 5 || c.n === 6) ? jsonRes(400, { error: "invalid_grant" }) : undefined));
+    assert.equal((await second.run()).s["S8a-M"].status, "PASS");
+  });
+
+  test("S8a-M: 진 쪽이 503이면 연결이 살아 있어도 PASS가 아니고, 폐기됐으면 FAIL이다", async () => {
+    // 6번째 요청을 서버로 보내지 않고 503으로 답하면 이긴 쪽의 연결은 살아 있다. 서버로 보낸 뒤 503으로 바꾸면 폐기돼 있다.
+    // 503이면 새 연결로 다시 묻는다. 두 번째 물음에 엔터만 누르면 NOT_RUN으로 남는다.
+    const kept = await tokenWorld((c) => (c.at === REFRESH && c.n === 6 ? jsonRes(503) : undefined));
+    const once = await kept.run({ ask: async ({ url, label }) => (label.includes("다시") ? undefined : (await kept.mint(url)).url) });
+    assert.equal(once.s["S8a-M"].status, "NOT_RUN"); assert.match(once.s["S8a-M"].reason, /503/); assert.equal(once.s.S10a.status, "PASS");
+    const revoked = await tokenWorld(async (c) => { if (c.at !== REFRESH || (c.n !== 5 && c.n !== 6)) return undefined; const real = await c.forward(); return real.status === 200 ? real : jsonRes(503); });
+    assert.equal((await revoked.run()).s["S8a-M"].status, "FAIL");
+  });
+
+  test("앞 실행이 부족하거나 배포·점검·설정이 맞지 않으면 토큰 요청 없이 NOT_RUN이다", async () => {
+    const w = await tokenWorld();
+    const edit = (id, status) => ({ ...w.prior, steps: w.prior.steps.map((x) => (x.id === id ? { id, title: x.title, status, reason: "x" } : x)) });
+    const ask = async () => assert.fail("로그인을 요구하지 않는다");
+    const cases = {
+      V0: { prior: edit("V0", "NOT_RUN") }, S3d: { prior: edit("S3d", "NOT_RUN") }, S4: { prior: edit("S4", "NOT_RUN") }, fail: { prior: edit("S9", "FAIL") },
+      sha: { deployedCommits: { ...COMMITS, oauth: SHA_A } }, client: { raw: { ...RAW_T, mcpOAuthClientId: undefined } },
+      smoke: { runSmoke: async () => [{ step: "x", status: "FAIL" }] }, smokeZero: { runSmoke: async () => [] },
+    };
+    for (const [name, opts] of Object.entries(cases)) {
+      const { s } = await w.run({ ask, ...opts });
+      for (const id of TOKEN_IDS) assert.equal(s[id].status, "NOT_RUN", `${name} ${id}`);
+    }
+    // 메타데이터가 다른 Origin의 토큰 주소를 알려 주면 거기로 보내지 않는다.
+    const evil = await tokenWorld(async (c) => (c.at === "auth/.well-known/oauth-authorization-server" && c.n === 2 ? jsonRes(200, { ...(await (await c.forward()).json()), token_endpoint: "https://other.example.test/token" }) : undefined));
+    assert.equal((await evil.run({ ask })).s.S5a.status, "NOT_RUN");
+    // 앞 결과가 실제 대상이었더라도 이번 대상이 모의 서버면 HOLD다. 반대도 같다.
+    assert.equal((await w.run({ ask, prior: { ...edit("V0", "NOT_RUN"), loopback: false } })).r.loopback, true);
+  });
+
+  test("CLI: 허용 목록 밖 주소는 거부하고, 파이프 입력을 받지 않으며, 출력과 오류에 비밀값이 없다", async () => {
+    const w = await tokenWorld();
+    const inputs = { ...SECRETS, deployedCommits: COMMITS };
+    await withFiles({ c: RAW_T, badHost: { ...RAW_T, allowedHosts: RAW_ON.allowedHosts }, i: inputs, p: w.prior, junk: {} }, async ({ c, badHost, i, p, junk }) => {
+      const lines = [];
+      const io = { out: (s) => lines.push(s), err: (s) => lines.push(s) };
+      const deps = { askCallback: async ({ url }) => (await w.mint(url)).url, now: () => Date.now() + w.clock.shift, sleep: async (ms) => { w.clock.shift += ms; } };
+      const args = ["--token-steps", p, "--config", c, "--inputs", i];
+      assert.equal(await main([...args, "--execute"], {}, io, w.fetch, deps), 1, "모의 대상은 HOLD다");
+      const text = lines.join("\n");
+      for (const id of TOKEN_IDS) assert.equal(byId(JSON.parse(lines.at(-1)))[id].status, "PASS");
+      noSecrets(w, text);
+      const before = w.calls.length;
+      assert.equal(await main(args, {}, io, w.fetch, deps), 1, "--execute가 없으면 계획만 낸다");
+      assert.equal(await main(["--token-steps", p, "--config", badHost, "--inputs", i, "--execute"], {}, io, w.fetch, deps), 1);
+      assert.match(lines.at(-1), /allowedHosts에 alpha\.oauthUrl/);
+      assert.equal(await main(["--token-steps", junk, "--config", c, "--inputs", i, "--execute"], {}, io, w.fetch, deps), 1);
+      assert.equal(await main([...args, "--merge", p], {}, io, w.fetch, deps), 1);
+      assert.equal(w.calls.length, before, "거부된 실행은 요청을 보내지 않는다");
+      const piped = spawnSync(process.execPath, [SCRIPT, ...args, "--execute"], { encoding: "utf8", input: "https://claude.ai/api/mcp/auth_callback?code=PIPED-FAKE\n", timeout: 30_000 });
+      assert.equal(piped.status, 1); assert.match(piped.stderr, /터미널에서 직접/); assert.equal(piped.stdout, ""); assert.ok(!piped.stderr.includes("PIPED-FAKE"));
+    });
   });
 });

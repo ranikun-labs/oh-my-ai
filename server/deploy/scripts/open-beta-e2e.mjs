@@ -15,14 +15,15 @@
 //   node server/deploy/scripts/open-beta-e2e.mjs --config <설정.json>                                        (dry-run)
 //   node server/deploy/scripts/open-beta-e2e.mjs --config <설정.json> --execute --inputs <입력.json>          (자동 단계)
 //   node server/deploy/scripts/open-beta-e2e.mjs --merge <앞 실행 결과.json> --inputs <입력.json>             (사람 단계 합치기, 네트워크 없음)
+//   node server/deploy/scripts/open-beta-e2e.mjs --token-steps <앞 실행 결과.json> --config <설정.json> --inputs <입력.json> --execute  (MCP 토큰 단계, 아래 "MCP 토큰 단계" 절)
 // 종료 코드: 출시 판정 PASS면 0, 그 밖(HOLD·설정 오류)은 1.
 
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { runAlphaSmoke } from "../alpha-smoke.mjs";
+import { readConfig as readAlphaConfig, runAlphaSmoke } from "../alpha-smoke.mjs";
 
 const TIMEOUT_MS = 15_000;
 const SAFE_CODE = /^[A-Za-z0-9_.:-]{1,64}$/;
@@ -78,18 +79,18 @@ const NOT_AUTOMATED_REASON = {
   S3a: "별도 테스트 계정·만료 코드가 필요해 이 실행기가 자동화하지 않음",
   S3c: "Claude 앱에서 직접 확인(사람 단계)",
   S5: "Claude 앱 동의 화면(사람 단계)",
-  S5a: "MCP access 사본이 필요(Claude 앱에서는 볼 수 없음)",
+  S5a: "MCP access 사본이 필요(--token-steps로 따로 실행)",
   S5b: "Claude 앱 재시작(사람 단계)",
   S5c: "ChatGPT 앱 등록·연결(사람 단계, 전제 필요)",
   S6: "Claude 도구 호출(사람 단계)",
   S6c: "ChatGPT 도구 호출(사람 단계, S5c 선행)",
-  "S7-M": "MCP refresh 토큰이 필요(Claude 앱에서는 볼 수 없음)",
-  "S8-M": "S7-M 선행",
+  "S7-M": "MCP refresh 토큰이 필요(--token-steps로 따로 실행)",
+  "S8-M": "S7-M 선행(--token-steps로 따로 실행)",
   "S8a-W": "동시 요청 시험은 이 실행기가 자동화하지 않음",
-  "S8a-M": "동시 요청 시험은 이 실행기가 자동화하지 않음",
-  S8b: "S7-W·S7-M 양쪽 토큰이 필요",
+  "S8a-M": "MCP refresh 토큰이 필요(--token-steps로 따로 실행)",
+  S8b: "웹·MCP 양쪽 토큰이 필요(--token-steps로 따로 실행)",
   S10: "Dev AI 연결 해제 화면(사람 단계)",
-  S10a: "MCP refresh 토큰이 필요(Claude 앱에서는 볼 수 없음)",
+  S10a: "MCP refresh 토큰이 필요(--token-steps로 따로 실행)",
   S10b: "Claude·ChatGPT 둘 다 연결돼 있어야 함(전제 필요)",
   S10c: "Claude·ChatGPT 둘 다 연결돼 있어야 함(전제 필요)",
   S11: "운영자 회수 명령이 DEV에 있어야 함(전제 필요)",
@@ -166,7 +167,7 @@ function parseOrigin(raw, name) {
  */
 export function validateConfig(cfg) {
   const missing = [];
-  const out = { identity: null, feOrigin: null, loopback: false, requests: {}, fields: {}, alpha: null, targetCommits: {} };
+  const out = { identity: null, feOrigin: null, loopback: false, requests: {}, fields: {}, alpha: null, targetCommits: {}, mcpOAuthClientId: null };
   if (cfg === null || typeof cfg !== "object") return { ok: false, missing: ["config"], config: out };
   if (typeof cfg.identityOrigin === "string" && cfg.identityOrigin) {
     const o = parseOrigin(cfg.identityOrigin, "identityOrigin");
@@ -193,6 +194,8 @@ export function validateConfig(cfg) {
     else missing.push(`targetCommits.${name}(40자리 SHA)`);
   }
   if (cfg.alpha && typeof cfg.alpha.mcpUrl === "string") out.alpha = { mcpUrl: cfg.alpha.mcpUrl, oauthUrl: cfg.alpha.oauthUrl ?? "", expectFlag: cfg.alpha.expectFlag ?? "on" };
+  // MCP 토큰 단계에서만 쓴다. 기존 Claude용 공개 클라이언트의 식별자다. 없으면 그 단계만 시작하지 않는다.
+  if (typeof cfg.mcpOAuthClientId === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(cfg.mcpOAuthClientId)) out.mcpOAuthClientId = cfg.mcpOAuthClientId;
   // 요청 대상 호스트는 allowedHosts에 적힌 것만 허용한다. 운영 주소를 잘못 적어도 거기로 요청이 나가지 않게 한다.
   const allowed = Array.isArray(cfg.allowedHosts) ? cfg.allowedHosts.filter((h) => typeof h === "string" && h !== "") : [];
   if (allowed.length === 0) missing.push("allowedHosts");
@@ -588,17 +591,23 @@ export async function runE2E(cfgResult, deps) {
   return finalize(results, ctx);
 }
 
+/** 앞 실행 결과를 단계별로 돌려준다. 이 실행기의 결과 모양이 아니면 던진다. */
+function priorResults(prior) {
+  const rows = Array.isArray(prior?.steps) ? prior.steps : [];
+  if (prior?.mode !== "execute" || rows.length !== STEPS.length || rows.some((r, i) => r?.id !== STEPS[i][0] || !["PASS", "FAIL", "NOT_RUN"].includes(r.status))) {
+    throw new Error("앞 실행 결과 파일이 이 실행기의 결과가 아니다");
+  }
+  return Object.fromEntries(rows.map(({ id, title: _title, ...rest }) => [id, rest]));
+}
+
 /**
  * 앞 실행 결과에 사람 단계를 합친다. 네트워크를 호출하지 않고 자동 단계의 판정을 바꾸지 않는다.
  * 사람 단계는 입력 파일에 있는 것만 반영한다(입력 파일은 매번 전체를 담는다). S4는 HTTP 확인이 통과했던 경우에만 완성한다.
  */
 export function mergeManual(prior, { manual = {}, prerequisites = {} } = {}) {
-  const rows = Array.isArray(prior?.steps) ? prior.steps : [];
-  if (prior?.mode !== "execute" || rows.length !== STEPS.length || rows.some((r, i) => r?.id !== STEPS[i][0] || !["PASS", "FAIL", "NOT_RUN"].includes(r.status))) {
-    throw new Error("앞 실행 결과 파일이 이 실행기의 결과가 아니다");
-  }
   const results = {};
-  for (const { id, title: _title, ...rest } of rows) if (AUTOMATED.has(id)) results[id] = rest;
+  // MCP 토큰 단계를 실행한 결과(auto-token)도 자동 단계처럼 유지한다. 사람 입력으로 바꾸지 못한다.
+  for (const [id, r] of Object.entries(priorResults(prior))) if (AUTOMATED.has(id) || isTokenResult(id, r)) results[id] = r;
   if (results.S4.status === "NOT_RUN" && results.S4.httpPassed === true) results.S4 = withStorageCheck(pass(results.S4.evidence), manual.S4, "merge");
   applyManual(results, manual, prerequisites, "merge");
   return finalize(results, { cfg: { loopback: prior.loopback !== false } }); // 표시가 없으면 모의 결과로 본다
@@ -627,6 +636,313 @@ export function finalize(results, ctx) {
   };
 }
 
+// ---------- MCP 토큰 단계 ----------
+// S5a·S7-M·S8-M·S8a-M·S8b·S10a는 MCP 토큰 원문이 있어야 판정된다. 앱은 토큰을 보여 주지 않으므로 이 실행기가
+// 기존 Claude용 공개 클라이언트로 PKCE 인가를 직접 시작하고, 사람이 로그인·동의한 뒤 복귀 주소를 넘긴다.
+//  - 토큰·code·verifier는 이 프로세스의 메모리에만 있다. 결과에는 상태 코드와 알려진 오류 코드만 담는다.
+//  - 복귀 주소는 화면에 보이지 않는 터미널 입력으로만 받는다(파이프·인자·환경변수·파일 입력 없음).
+//  - 복귀 페이지(claude.ai)가 먼저 열려도 verifier가 없어 토큰을 받을 수 없고, 서버는 PKCE를 먼저 검사하므로 code가 소비되지 않는다.
+//    그래도 그 페이지가 주소를 바꾸면 사람이 code를 읽지 못하므로, 시험용 브라우저에서 claude.ai 접속을 막아 두고 진행한다.
+//  - 거부는 원인이 맞을 때만 PASS로 센다. 네트워크 오류·404·429·5xx는 판정 불가(NOT_RUN)다.
+
+/** 서버에 등록된 Claude 콜백과 scope. server/oauth/provider-config.mjs와 같아야 한다(시험이 대조한다). */
+export const TOKEN_REDIRECT_URI = "https://claude.ai/api/mcp/auth_callback";
+export const TOKEN_SCOPE = "mcp:read";
+export const TOKEN_STEPS = new Set(["S5a", "S7-M", "S8-M", "S8a-M", "S8b", "S10a"]);
+/** 로그인 한 번으로 얻은 연결 하나에서 하는 단계. 재사용 시험은 연결을 폐기하므로 연결을 나눈다. S10a는 30분을 기다리므로 마지막이다. */
+const TOKEN_GROUPS = [["S5a", "S8b", "S7-M", "S8-M"], ["S8a-M"], ["S10a"]];
+const TOKEN_PREREQUISITES = ["V0", "S0", "S3d"];
+const LOGIN_ATTEMPTS = 3;
+const ACCESS_MAX_SECONDS = 30 * 60;
+const EXPIRY_MARGIN_MS = 15_000;
+// 응답의 오류 코드는 아는 것만 기록한다. 서버가 다른 값을 되돌려도 결과에 남지 않는다.
+const OAUTH_ERRORS = new Set(["invalid_grant", "invalid_request", "invalid_client", "invalid_target", "invalid_scope", "unauthorized_client", "unsupported_grant_type", "access_denied", "login_required", "consent_required", "temporarily_unavailable", "server_error", "StorageUnavailable"]);
+const oauthError = (v) => (v === undefined || v === null ? null : OAUTH_ERRORS.has(v) ? v : "other");
+const nonEmpty = (v) => typeof v === "string" && v !== "";
+const isTokenResult = (id, r) => TOKEN_STEPS.has(id) && r?.source === "auto-token";
+
+/** 사람이 넘긴 복귀 주소를 검사한다. 실패 사유에는 입력값을 넣지 않는다. */
+export function parseCallback(line, { state, issuer }) {
+  let u;
+  try { u = new URL(line); } catch { return { reason: "복귀 주소가 올바른 URL이 아님" }; }
+  if (`${u.origin}${u.pathname}` !== TOKEN_REDIRECT_URI || u.username || u.password) return { reason: "등록된 복귀 주소가 아님" };
+  const one = (k) => { const v = u.searchParams.getAll(k); return v.length === 1 && v[0] !== "" ? v[0] : null; };
+  if (one("state") !== state) return { reason: "상태값(state)이 이번 요청과 다름" };
+  if (one("iss") !== issuer) return { reason: "발급자(iss)가 대상 서버와 다름" };
+  if (u.searchParams.has("error")) return { reason: `인가가 거절됨(${oauthError(u.searchParams.get("error"))})` };
+  const code = one("code");
+  return code ? { code } : { reason: "복귀 주소에 code가 없음" };
+}
+
+/** access 토큰의 가운데 한 글자를 바꾼다. 길이와 문자 종류는 그대로 둔다. */
+function tamper(token) {
+  const i = Math.floor(token.length / 2);
+  return `${token.slice(0, i)}${token[i] === "A" ? "B" : "A"}${token.slice(i + 1)}`;
+}
+
+/** 토큰을 쓰는 HTTP 호출. 원문은 돌려주는 객체 안에만 있고, 결과에는 tev()로 상태만 옮긴다. */
+function tokenClient(ctx, as) {
+  const { masker } = ctx;
+  const clientId = ctx.cfg.mcpOAuthClientId;
+  const send = async (url, init) => {
+    try {
+      const res = await ctx.fetch(url, { redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS), ...init });
+      let json = null;
+      try { json = await res.json(); } catch { /* 본문 없음 */ }
+      return { status: res.status, json };
+    } catch { return { network: true, status: 0, json: null }; } // 오류 원문은 버린다(요청 값이 섞일 수 있다)
+  };
+  const form = async (url, fields) => {
+    const r = await send(url, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" }, body: new URLSearchParams(fields).toString() });
+    const access = nonEmpty(r.json?.access_token) ? r.json.access_token : null;
+    const refresh = nonEmpty(r.json?.refresh_token) ? r.json.refresh_token : null;
+    masker.add(access); masker.add(refresh);
+    return { status: r.status, network: r.network, error: oauthError(r.json?.error), access, refresh, expiresIn: r.json?.expires_in };
+  };
+  return {
+    exchange: (code, verifier) => form(as.token, { grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: TOKEN_REDIRECT_URI, client_id: clientId, resource: ctx.mcpUrl }),
+    refresh: (rt) => form(as.token, { grant_type: "refresh_token", refresh_token: rt, client_id: clientId, resource: ctx.mcpUrl }),
+    revoke: (rt) => form(as.revoke, { token: rt, token_type_hint: "refresh_token", client_id: clientId }),
+    /** 인증된 도구 목록 요청. toolResponse는 실제 도구 목록이 왔을 때만 true다. */
+    mcp: async (access) => {
+      const r = await send(ctx.mcpUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18", authorization: `Bearer ${access}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      });
+      return { status: r.status, network: r.network, toolResponse: r.status === 200 && Array.isArray(r.json?.result?.tools) && r.json.result.tools.length > 0 };
+    },
+    /** MCP 주소의 /revoke. 토큰은 싣지 않는다. */
+    mcpRevokePath: () => send(new URL("/revoke", ctx.mcpUrl), { method: "POST" }),
+  };
+}
+
+const tev = (r) => ({ status: r.network ? "network_error" : r.status, ...(r.error ? { errorCode: r.error } : {}) });
+/** MCP 토큰 엔드포인트의 거부. 이미 쓴·폐기된·모르는 토큰이라는 뜻의 invalid_grant만 인정한다. */
+const grantDenied = (r) => !r.network && r.status === 400 && r.error === "invalid_grant" && !r.access && !r.refresh;
+const issuedTokens = (r) => r.status === 200 && Boolean(r.access) && Boolean(r.refresh);
+const leaked = (r) => Boolean(r.access || r.refresh);
+/** 장애·한도·경로 오류. 합격도 불합격도 증명하지 않는다. */
+const inconclusive = (r) => Boolean(r.network) || r.status === 404 || r.status === 429 || r.status >= 500;
+const notRunWith = (reason, evidence) => ({ ...notRun(reason), evidence });
+/** 기대와 다른 응답을 판정 불가(NOT_RUN)와 불합격(FAIL)으로 나눈다. */
+const unexpected = (reason, evidence, ...rs) => (rs.some(inconclusive) ? notRunWith(`판정 불가(네트워크·404·429·5xx): ${reason}`, evidence) : fail(reason, evidence));
+
+/** AS 메타데이터를 읽어 엔드포인트가 모두 설정한 OAuth Origin 안에 있는지 확인한다. */
+async function discover(ctx) {
+  let m;
+  try {
+    const res = await ctx.fetch(new URL("/.well-known/oauth-authorization-server", ctx.oauthOrigin), { redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS), headers: { accept: "application/json" } });
+    m = res.status === 200 ? await res.json() : null;
+  } catch { return null; }
+  const urls = [m?.issuer, m?.authorization_endpoint, m?.token_endpoint, m?.revocation_endpoint];
+  const inside = urls.every((x) => { try { return nonEmpty(x) && new URL(x).origin === ctx.oauthOrigin; } catch { return false; } });
+  return inside ? { issuer: urls[0], authorize: urls[1], token: urls[2], revoke: urls[3] } : null;
+}
+
+/** 사람의 로그인·동의 한 번으로 새 연결의 토큰을 얻는다. 시도마다 state와 verifier를 새로 만든다. 빈 입력은 건너뛴다는 뜻이다. */
+async function connect(ctx, as, http, label) {
+  let reason = "";
+  for (let n = 1; n <= LOGIN_ATTEMPTS; n += 1) {
+    const verifier = randomBytes(32).toString("base64url");
+    const state = randomBytes(24).toString("base64url");
+    ctx.masker.add(verifier);
+    const u = new URL(as.authorize);
+    for (const [k, v] of Object.entries({
+      response_type: "code", client_id: ctx.cfg.mcpOAuthClientId, redirect_uri: TOKEN_REDIRECT_URI, scope: TOKEN_SCOPE, resource: ctx.mcpUrl,
+      code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256", state,
+    })) u.searchParams.set(k, v);
+    const line = await ctx.askCallback({ label, url: u.href, retryReason: reason });
+    if (!line) return { reason: reason || "복귀 주소 입력 없음(사람 단계)" };
+    ctx.masker.add(line);
+    const cb = parseCallback(line, { state, issuer: as.issuer });
+    if (!cb.code) { reason = cb.reason; continue; }
+    ctx.masker.add(cb.code);
+    const t = await http.exchange(cb.code, verifier);
+    if (issuedTokens(t)) return { ...t, receivedAt: ctx.now() }; // 응답 뒤 시각이라 서버의 발급 시각보다 늦다
+    reason = t.error === "invalid_grant" ? "code가 만료됐거나 이미 쓰였거나 요청과 맞지 않음(code는 60초만 유효)" : `code 교환 실패(${tev(t).status}${t.error ? ` ${t.error}` : ""})`;
+  }
+  return { reason };
+}
+
+/** 첫 연결: S5a → S8b → S7-M → S8-M. S7-M 성공이 S8b에서 제출한 MCP refresh가 살아 있었다는 대조가 된다. */
+async function runReuseGroup(ctx, http, t, put) {
+  // S5a. 원본 access가 되는 것을 먼저 봐야 401의 원인이 변조라고 말할 수 있다.
+  const original = await http.mcp(t.access);
+  const bad = tamper(t.access);
+  ctx.masker.add(bad);
+  const tampered = await http.mcp(bad);
+  const e5 = { original: tev(original), tampered: tev(tampered) };
+  if (tampered.status === 200) put("S5a", fail("변조한 access가 거부되지 않음", e5));
+  else if (!original.toolResponse) put("S5a", notRunWith("원본 access의 도구 응답을 확인하지 못해 401의 원인을 특정할 수 없음", e5));
+  else put("S5a", tampered.status === 401 ? pass(e5) : unexpected("변조한 access의 응답이 401이 아님", e5, tampered));
+  if (ctx.failed()) return;
+
+  // S8b. 웹 refresh → MCP, MCP refresh → 웹. 뒤에 각 refresh를 제 경로에서 써서 살아 있었음을 확인한다.
+  const origin = ctx.cfg.feOrigin;
+  const web = await call(ctx, "login", { vars: ctx.vars, origin });
+  const cookieOf = (r) => r.cookies.find((c) => c.name === ctx.cfg.fields.refreshCookieName && c.value !== "") ?? null;
+  const webRt = ok(ctx, "login", web) ? cookieOf(web) : null;
+  let cross = null;
+  if (webRt) {
+    const atMcp = await http.refresh(webRt.value);
+    const atWeb = await call(ctx, "refresh", { cookie: { name: webRt.name, value: t.refresh }, origin });
+    const webControl = await call(ctx, "refresh", { cookie: webRt, origin });
+    cross = { atMcp, atWeb, webAlive: ok(ctx, "refresh", webControl) && webControl.hasAccess, evidence: { webRtAtMcp: tev(atMcp), mcpRtAtWeb: ev(atWeb), webControl: ev(webControl) } };
+    const live = cookieOf(webControl);
+    if (live) await call(ctx, "logout", { cookie: live, bearer: webControl.access, origin }); // 시험용 웹 세션 정리
+    if (leaked(atMcp) || atMcp.status === 200 || ok(ctx, "refresh", atWeb) || atWeb.hasAccess || cookieOf(atWeb)) {
+      put("S8b", fail("다른 경로의 refresh가 거부되지 않음", cross.evidence));
+      return;
+    }
+  }
+
+  // S7-M
+  const r1 = await http.refresh(t.refresh);
+  const rotated = issuedTokens(r1) && fp(r1.refresh) !== fp(t.refresh) && fp(r1.access) !== fp(t.access);
+  put("S7-M", rotated ? pass(tev(r1)) : unexpected(issuedTokens(r1) ? "토큰이 교체되지 않음" : "갱신으로 새 토큰이 발급되지 않음", tev(r1), r1));
+
+  // S8b 판정
+  if (!cross) put("S8b", notRunWith("웹 로그인에 실패해 웹 refresh가 없음", { webLogin: ev(web) }));
+  else {
+    const e = { ...cross.evidence, mcpControl: tev(r1) };
+    if (!grantDenied(cross.atMcp) || !denied(ctx, cross.atWeb)) put("S8b", unexpected("다른 경로의 refresh 응답이 거부가 아님", e, cross.atMcp, cross.atWeb));
+    else put("S8b", cross.webAlive && rotated ? pass(e) : notRunWith("제 경로에서 살아 있는 refresh였는지 확인하지 못해 거부의 원인을 특정할 수 없음", e));
+  }
+  if (!rotated || ctx.failed()) return;
+
+  // S8-M
+  const reuse = await http.refresh(t.refresh);
+  const family = await http.refresh(r1.refresh);
+  const e8 = { reuse: tev(reuse), family: tev(family) };
+  if (leaked(reuse)) put("S8-M", fail("이미 쓴 refresh의 재사용이 거부되지 않음", e8));
+  else if (leaked(family)) put("S8-M", inconclusive(reuse) ? notRunWith("재사용 요청이 판정되지 않아 연결 폐기를 확인할 수 없음", e8) : fail("재사용 뒤 새 refresh가 거부되지 않음", e8));
+  else put("S8-M", grantDenied(reuse) && grantDenied(family) ? pass(e8) : unexpected("재사용 뒤 응답이 거부가 아님", e8, reuse, family));
+}
+
+/**
+ * 두 번째 연결: S8a-M. 503으로 끝난 쪽이 있으면 연결이 폐기되지 않아야 하고, 그때는 합격 조건을 확인하지 못한 것이다.
+ * 진 쪽의 폐기가 이긴 쪽의 발급보다 먼저 끝나면 둘 다 거부된다. "이긴 쪽의 새 refresh도 거부"를 볼 수 없으므로 PASS로 세지 않는다.
+ * 두 경우 모두 불합격이 아니라 확인하지 못한 것이라, true를 돌려 새 연결로 다시 하게 한다.
+ */
+async function runConcurrentGroup(ctx, http, t, put) {
+  const both = await Promise.all([http.refresh(t.refresh), http.refresh(t.refresh)]);
+  const wins = both.filter(leaked);
+  const e = { concurrent: both.map(tev) };
+  const done = (r) => put("S8a-M", r);
+  if (wins.length === 2) return done(fail("동시 요청이 2건 모두 성공함", e));
+  const winner = wins[0];
+  if (!winner?.refresh) {
+    const denials = both.every(grantDenied);
+    if (denials) e.accessAfter = tev(await http.mcp(t.access)); // 401이면 연결이 폐기된 것이다(판정에는 쓰지 않는 참고 값)
+    done(notRunWith("이긴 쪽의 새 refresh가 없어 이후 거부를 확인할 수 없음", e));
+    return denials;
+  }
+  const loser = both.find((r) => r !== winner);
+  const after = await http.refresh(winner.refresh);
+  e.winnerAfter = tev(after);
+  if (loser.status === 503) {
+    done(grantDenied(after) ? fail("503으로 끝났는데 연결이 폐기됨", e) : notRunWith("진 쪽이 503으로 끝나 재사용 판정이 확정되지 않음", e));
+    return !grantDenied(after);
+  }
+  if (!grantDenied(loser)) return done(unexpected("진 쪽의 응답이 거부가 아님", e, loser));
+  if (leaked(after)) return done(fail("이긴 쪽의 새 refresh가 이후에도 성공함", e));
+  return done(grantDenied(after) ? pass(e) : unexpected("이긴 쪽의 새 refresh 응답이 거부가 아님", e, after));
+}
+
+/** 세 번째 연결: S10a. 폐기한 refresh는 바로 거부되고, 이미 발급된 access는 자기 만료까지만 된다. */
+async function runRevokeGroup(ctx, http, t, put) {
+  const done = (r) => put("S10a", r);
+  const e = {};
+  if (!Number.isInteger(t.expiresIn) || t.expiresIn <= 0) return done(notRun("access 수명(expires_in)을 알 수 없음"));
+  if (t.expiresIn > ACCESS_MAX_SECONDS) return done(fail("access 수명이 30분을 넘음", { expiresIn: t.expiresIn }));
+  const before = await http.mcp(t.access);
+  e.accessBefore = tev(before);
+  if (!before.toolResponse) return done(notRunWith("폐기 전 access의 도구 응답을 확인하지 못함", e));
+  const revoked = await http.revoke(t.refresh);
+  e.revoke = tev(revoked);
+  if (revoked.status !== 200) return done(unexpected("/revoke 응답이 200이 아님", e, revoked));
+  const after = await http.refresh(t.refresh);
+  e.refreshAfter = tev(after);
+  if (!grantDenied(after)) return done(unexpected("폐기한 refresh가 invalid_grant로 거부되지 않음", e, after));
+  const path = await http.mcpRevokePath();
+  e.mcpRevokePath = tev(path);
+  if (path.status !== 404) return done(unexpected("MCP 주소의 /revoke가 404가 아님", e, path));
+  const alive = await http.mcp(t.access);
+  e.accessAfterRevoke = tev(alive);
+  if (!alive.toolResponse) return done(unexpected("refresh 폐기가 이미 발급된 access까지 막음", e, alive));
+  const deadline = t.receivedAt + t.expiresIn * 1000 + EXPIRY_MARGIN_MS;
+  ctx.notice(`[S10a] access 만료(약 ${Math.ceil((deadline - ctx.now()) / 60_000)}분 뒤)까지 기다린다. 이 창을 닫으면 이번 실행 결과가 모두 사라진다.`);
+  // 벽시계로 확인한다. 기기가 잠들었다 깨어나도 만료 전에 판정하지 않는다.
+  while (ctx.now() < deadline) await ctx.sleep(Math.min(30_000, deadline - ctx.now()));
+  let expired;
+  for (let i = 0; i < 3; i += 1) {
+    if (i > 0) await ctx.sleep(10_000);
+    expired = await http.mcp(t.access);
+    if (!inconclusive(expired)) break;
+  }
+  e.accessAfterExpiry = tev(expired);
+  return done(expired.status === 401 ? pass(e) : unexpected("만료 뒤 access의 응답이 401이 아님", e, expired));
+}
+
+/**
+ * MCP 토큰 단계를 실행해 앞 실행 결과에 채운다. 다른 단계의 판정은 바꾸지 않는다.
+ * @param deps { prior, secrets, deployedCommits, askCallback({label,url,retryReason})->string|undefined, fetch, masker, now, sleep, notice, runSmoke }
+ */
+export async function runTokenSteps(cfgResult, deps) {
+  const cfg = cfgResult.config;
+  const results = priorResults(deps.prior);
+  const loopback = Boolean(cfg.loopback) || deps.prior.loopback !== false;
+  const { loginId, email, password } = deps.secrets ?? {};
+  const alphaEnv = { ALPHA_MCP_URL: cfg.alpha?.mcpUrl, ALPHA_OAUTH_URL: cfg.alpha?.oauthUrl, ALPHA_EXPECT_FLAG: "on" };
+  const alpha = readAlphaConfig(alphaEnv); // https와 /mcp 경로를 강제한다
+  const ctx = {
+    cfg, fetch: deps.fetch ?? globalThis.fetch, masker: deps.masker ?? new Masker(), vars: { loginId, email, password },
+    mcpUrl: alpha.mcpUrl.href, oauthOrigin: alpha.oauthOrigin, askCallback: deps.askCallback, now: deps.now ?? Date.now,
+    sleep: deps.sleep ?? ((ms) => new Promise((resolve) => { setTimeout(resolve, ms); })), notice: deps.notice ?? (() => {}),
+    failed: () => Object.values(results).some((r) => r.status === "FAIL"),
+  };
+  for (const v of [loginId, email, password]) ctx.masker.add(v);
+  // 이미 모두 PASS인 묶음은 다시 하지 않는다. 앞 결과의 FAIL은 지우지 않는다.
+  const todo = TOKEN_GROUPS.filter((g) => !g.every((id) => isTokenResult(id, results[id]) && results[id].status === "PASS"));
+  const pending = new Set(todo.flat().filter((id) => results[id].status !== "FAIL"));
+  const put = (id, r) => { pending.delete(id); results[id] = { ...r, source: "auto-token" }; };
+  const finish = (reason) => {
+    for (const id of [...pending]) put(id, notRun(reason));
+    return finalize(results, { cfg: { loopback } });
+  };
+
+  const failedId = STEPS.map(([id]) => id).find((id) => results[id].status === "FAIL");
+  if (failedId) return finish(`BLOCKED: ${failedId} FAIL`);
+  const loginOk = results.S4.status === "PASS" || results.S4.httpPassed === true;
+  const unmet = TOKEN_PREREQUISITES.find((id) => results[id].status !== "PASS") ?? (loginOk ? undefined : "S4");
+  if (unmet) return finish(`BLOCKED: ${unmet} PASS 아님`);
+  if (!cfg.mcpOAuthClientId) return finish("설정 mcpOAuthClientId 없음");
+  if (!ctx.oauthOrigin) return finish("설정 alpha.oauthUrl 없음");
+  // 앞 실행 뒤 다시 배포됐을 수 있으므로 배포 버전과 자동 점검을 다시 본다.
+  if (judgeDeployed(cfg.targetCommits, deps.deployedCommits).status !== "PASS") return finish("BLOCKED: 배포본 SHA가 시험 대상과 다르거나 읽지 않음");
+  const smoke = await (deps.runSmoke ?? runAlphaSmoke)(alphaEnv, ctx.fetch);
+  if (smoke.length === 0 || smoke.some((r) => r.status !== "PASS")) return finish("BLOCKED: 자동 점검(alpha-smoke)이 모두 PASS가 아님");
+  const as = await discover(ctx);
+  if (!as) return finish("OAuth 메타데이터를 읽지 못했거나 엔드포인트가 설정한 OAuth 주소 밖을 가리킴");
+
+  const http = tokenClient(ctx, as);
+  const runners = [runReuseGroup, runConcurrentGroup, runRevokeGroup];
+  for (const [i, group] of todo.entries()) {
+    const label = `${i + 1}/${todo.length} ${group.join("·")}`;
+    let t = await connect(ctx, as, http, label);
+    for (let n = 1; t.access; n += 1) {
+      const again = await runners[TOKEN_GROUPS.indexOf(group)](ctx, http, t, put);
+      if (again !== true || n >= LOGIN_ATTEMPTS) break;
+      t = await connect(ctx, as, http, `${label} 다시(${results[group[0]].reason})`);
+    }
+    const failed = group.find((id) => results[id].status === "FAIL");
+    if (failed) return finish(`BLOCKED: ${failed} FAIL`);
+    for (const id of group) if (pending.has(id)) put(id, notRun(t.reason ?? "BLOCKED: 같은 연결의 앞 단계가 PASS 아님"));
+  }
+  return finalize(results, { cfg: { loopback } });
+}
+
 // ---------- CLI ----------
 
 function parseArgs(argv) {
@@ -636,9 +952,11 @@ function parseArgs(argv) {
     else if (argv[i] === "--config") a.config = argv[++i];
     else if (argv[i] === "--inputs") a.inputs = argv[++i];
     else if (argv[i] === "--merge") a.merge = argv[++i];
+    else if (argv[i] === "--token-steps") a.tokenSteps = argv[++i] ?? "";
     else throw new Error(`알 수 없는 인자: ${argv[i]}`);
   }
   if (a.merge && a.execute) throw new Error("--merge와 --execute는 함께 쓰지 않는다");
+  if (a.merge && a.tokenSteps !== undefined) throw new Error("--merge와 --token-steps는 함께 쓰지 않는다");
   return a;
 }
 
@@ -677,6 +995,7 @@ export function createPrompter(input, errStream = process.stderr) {
 const PROMPTS = {
   code: "\n[S3] 이메일로 받은 인증 코드를 입력하세요(화면에 표시되지 않습니다): ",
   granted: "\n[S3d] 먼저 Claude에서 연결을 시도해 승인 대기에서 멈추는지 확인하세요(S3c).\n그다음 운영자 부여를 마쳤으면 granted 를 입력하세요(화면에 표시되지 않습니다): ",
+  callback: "\n복귀 주소 전체를 60초 안에 붙여 넣고 엔터를 누르세요(화면에 표시되지 않습니다. 건너뛰려면 엔터만): ",
   sesReal: "\n[S3] 이 코드를 실제 수신함의 메일로 받았습니까? yes 또는 엔터(아니오, 기본)(화면에 표시되지 않습니다): ",
 };
 
@@ -721,6 +1040,28 @@ export async function main(argv, env = process.env, io = { out: (s) => process.s
   }
   if (!cfgResult.ok) { io.err(`설정 누락: ${cfgResult.missing.join(", ")}`); return 1; }
   if (!loginId || !email || !password) { io.err("테스트 계정 loginId·email·password가 필요하다(입력 파일 또는 OBE_LOGIN_ID·OBE_EMAIL·OBE_PASSWORD). 실제 개인 이메일을 쓰지 않는다."); return 1; }
+
+  if (args.tokenSteps !== undefined) {
+    let prior;
+    try { prior = readJson(args.tokenSteps); priorResults(prior); } catch { io.err("앞 실행 결과 파일을 읽을 수 없거나 이 실행기의 결과가 아니다"); return 1; }
+    // 파이프로 넣으면 복귀 주소가 셸 기록이나 파일에 남을 수 있다. 터미널에서 직접 입력할 때만 실행한다.
+    if (!extraDeps.askCallback && !process.stdin.isTTY) { io.err("MCP 토큰 단계는 터미널에서 직접 실행한다(파이프·파일 입력 불가)"); return 1; }
+    let callbackPrompter = null;
+    const askCallback = ({ label, url, retryReason }) => {
+      if (retryReason) io.err(`다시 시도: ${retryReason}`);
+      io.err(`\n[연결 ${label}]\nclaude.ai 접속을 막은 시험용 브라우저에서 아래 주소를 열고, 시험 계정으로 로그인·동의한다.\n마지막에 열리지 않는 claude.ai 페이지의 주소창 전체를 복사한다.\n${url}`);
+      callbackPrompter ??= createPrompter(process.stdin);
+      return callbackPrompter.ask(PROMPTS.callback);
+    };
+    try {
+      const done = await runTokenSteps(cfgResult, {
+        prior, fetch: fetchImpl, masker, secrets: { loginId, email, password }, deployedCommits: inputs.deployedCommits, askCallback, notice: io.err, ...extraDeps,
+      });
+      io.out(render(done, masker));
+      return done.verdict === "PASS" ? 0 : 1;
+    } catch { io.err("설정 오류 또는 실행 중 오류로 중단했다(상세 값은 출력하지 않는다)"); return 1; }
+    finally { callbackPrompter?.close(); }
+  }
 
   // 인증 코드는 가입 뒤에 오고, 운영자 부여는 S3b 뒤에 해야 한다. 둘 다 실행 중에 묻는다.
   // 표준 입력은 실제로 질문이 필요할 때만 연다(입력 파일에 code가 있으면 읽지 않는다).
