@@ -77,7 +77,7 @@ Owner가 정해야 하는 일은 문단 속에 묻지 않고 질문 박스로 �
 작업 중 새 범위·후속 작업·버그·범위 밖 요청을 발견하면, Owner가 말하기 전에 티켓을 먼저 제안한다.
 
 - **생성 권한이 있으면:** `jira-ticket`으로 Preview(제목·유형·상위 티켓·완료 기준·중복 검색 결과)를 만들고, 질문 박스(1.2)로 그 Preview의 `preview_id` 승인을 받는다. 승인 전에는 만들지 않는다.
-  - 기존 티켓 재사용은 묻지 않는다. 신규 생성은 승인 레벨(`delegate` 포함)과 무관하게 Preview 승인이 필요하다.
+  - 기존 티켓 재사용은 묻지 않는다. 신규 생성은 승인 레벨(`delegate` 포함)과 무관하게 Preview 승인이 필요하다. 예외: Owner 지시 범위의 standing scope 조건(Foundation Taxonomy §8.3)이 정본 발효 후 모두 충족되면 건별 승인을 생략하고 보고한다.
   - 생성 승인은 구현 승인이 아니다. 생성 후 `dev-main-flow` 연결은 6.2.1 좁은 예외의 네 조건(parent 키 = Primary Jira, Owner 원문 포함, Repo 동일, Writer가 같다)을 모두 만족할 때만 착수 질문 없이 잇는다. 작업 대상은 위임된 parent Primary 그대로다(Foundation harness-foundation-docs docs/governance/ai-session-governance.md §3, §4.1). Owner 원문 인용 1줄과 출처(Jira 코멘트 ID 또는 대화 위치)를 보고에 남기고, 인용할 수 없거나 조건을 확인하지 못하면 확인 못 함으로 보고하고 1회 묻는다. 하위 티켓을 자기 Primary로 하는 별도 실행은 새 Writer 배정으로 하며, 기존 Owner 승인 원문이 그 하위 작업을 포함하면 새 Owner 승인이나 착수 질문 없이 배정해 진행한다(포함 근거: Owner 원문 인용 1줄과 출처). 포함하지 않거나 인용할 수 없으면 새 Owner 승인을 1회 묻는다. 하위 작업 1개는 PR 1개다. 한 Writer 세션은 Primary를 바꾸지 않는다. 예외 대상은 jira-ticket Preview 승인으로 생성·read-back 확인된 티켓이다(`instructions/execution-policy.md` Jira 티켓 생성 계약, `skills/jira-ticket` F.1).
 - **생성 권한이 없거나 이번 오더 범위 밖이면:** 아래 "티켓 요청 표"를 보고에 넣어 오더(작업을 맡긴 세션)에 전달한다.
 
