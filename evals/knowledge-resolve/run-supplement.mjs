@@ -60,15 +60,15 @@ for (const item of set.questions) {
   const stdoutSha256 = createHash('sha256').update(stdout).digest('hex');
   scored.push(scoreItem(item, { stdout, exit: run.status, error: run.error ? String(run.error.message) : undefined, stdout_sha256: stdoutSha256 }));
 
-  // 잠금 대조: 결과를 낸 레포의 manifest_sha가 잠금 SHA와 같아야 한다.
+  // 잠금 대조: 문항이 조회한 레포 전체가 잠금 SHA와 같아야 한다(일부만 대조하지 않는다).
+  // JSON이 아니면 채점기가 NOT_RUN으로 처리한다(대조할 coverage가 없다).
   try {
     const doc = JSON.parse(stdout);
-    const subset = { repos: lock.repos.filter(r => doc.coverage && doc.coverage[r.id] && ['ok', 'offline', 'stale_clone'].includes(doc.coverage[r.id].state)) };
-    for (const r of subset.repos) actualShas[r.id] = doc.coverage[r.id].manifest_sha;
-    const mism = checkCoverageAgainstLock(subset, doc.coverage);
-    if (mism.length > 0 && !lockMismatch) lockMismatch = { item: item.id, mism };
+    const { mismatches, resolved } = checkCoverageAgainstLock(lock, doc.coverage ?? {});
+    Object.assign(actualShas, resolved);
+    if (mismatches.length > 0 && !lockMismatch) lockMismatch = { item: item.id, mism: mismatches };
   } catch {
-    // JSON이 아니면 채점기가 NOT_RUN으로 처리한다.
+    // JSON 파싱 실패 또는 coverage 없음: 채점기가 NOT_RUN으로 처리한다.
   }
   console.log(`${item.id} exit=${run.status}`);
 }

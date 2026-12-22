@@ -84,6 +84,24 @@ check('NOT_RUN: 결과를 낸 레포가 하나도 없으면 NOT_RUN(접근 불�
   assert.equal(scoreItem(posItem, out([], [], cov)).status, 'NOT_RUN');
 });
 
+check('NOT_RUN: 조회한 레포 일부가 unreachable이면 음성 문항도 NOT_RUN(일부만 읽힌 결과로 채점하지 않는다)', () => {
+  const cov = {
+    'harness-foundation-docs': { state: 'offline', manifest_sha: 'a'.repeat(40) },
+    'shared-ai-architecture': { state: 'unreachable', manifest_sha: null },
+  };
+  const neg = item({ include: [], exclude: [{ repo: 'harness-foundation-docs', id: 'ADR-0020' }], expect_empty: true });
+  assert.equal(scoreItem(neg, out([], [], cov)).status, 'NOT_RUN');
+  assert.equal(scoreItem(posItem, out([hit], [], cov)).status, 'NOT_RUN');
+});
+
+check('NOT_RUN: 조회한 레포 중 remote_mismatch·drift 같은 제외 상태가 있어도 NOT_RUN', () => {
+  const cov = {
+    'harness-foundation-docs': { state: 'ok', manifest_sha: 'a'.repeat(40) },
+    'shared-ai-architecture': { state: 'drift', manifest_sha: 'b'.repeat(40) },
+  };
+  assert.equal(scoreItem(posItem, out([hit], [], cov)).status, 'NOT_RUN');
+});
+
 check('NOT_RUN: spawn 오류도 NOT_RUN', () => {
   assert.equal(scoreItem(posItem, { stdout: '', exit: null, error: 'ENOENT' }).status, 'NOT_RUN');
 });
