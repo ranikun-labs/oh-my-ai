@@ -1249,6 +1249,66 @@ check("FX-MP-050 RPL-414 F1: trustSource writes the file only after typed confir
   assert.ok(!fs.readFileSync(path.join(iso.dir, "policy-source.json"), "utf8").includes("fixture-secret"), "credentials must not be stored");
 });
 
+check("FX-MP-050a RPL-608: ambiguous or unparseable credentials never reach the slug, the confirmation, or policy-source.json", () => {
+  const { normalizeRemoteSlug, stripUrlCredentials } = libModelPolicy;
+  const ambiguous = [
+    `https://user:SYNTH_a@SYNTH_b@${FX_SLUG}`,
+    `https://user:SYNTH_a/SYNTH_b@${FX_SLUG}`,
+    `https://user:12/SYNTH_a/SYNTH_b?SYNTH_c@${FX_SLUG}`,
+    `https://SYNTH_a/SYNTH_b/SYNTH_c#x@${FX_SLUG}`,
+    `https://${FX_SLUG}?t=SYNTH_a@SYNTH_b`,
+  ];
+  for (const url of ambiguous) {
+    assert.doesNotMatch(stripUrlCredentials(url), /synth_/i);
+    assert.equal(normalizeRemoteSlug(url), null);
+    const iso = isolatedEnv(`trust-ambiguous-${ambiguous.indexOf(url)}`);
+    const seen = [];
+    const r = trustSource(iso.env, { remoteUrl: url, branch: "dev", isTTY: true, confirm: s => { seen.push(s); return true; } });
+    assert.equal(r.code, "SOURCE_INVALID");
+    assert.doesNotMatch(JSON.stringify([r, seen]), /synth_/i);
+    assert.equal(fs.existsSync(path.join(iso.dir, "policy-source.json")), false);
+  }
+  assert.doesNotMatch(stripUrlCredentials("https://SYNTH_a@example.invalid:99999/o/r"), /synth_/i, "a URL that does not parse");
+  for (const url of [`https://${FX_SLUG}.git`, `https://user:SYNTH_a@${FX_SLUG}`, `ssh://git@${FX_SLUG}.git`, `git@${FX_SLUG.replace("/", ":")}.git`]) {
+    assert.equal(normalizeRemoteSlug(url), FX_SLUG);
+  }
+});
+
+check("FX-MP-050b RPL-608: a URL with an empty host is refused, not read as the host in its path", () => {
+  const fx = policyRepoFixture("empty-host", jsonText(basePolicy()));
+  const iso = installIso("empty-host");
+  for (const url of [`https://a@/${FX_SLUG}`, `https://a:SYNTH_a@/${FX_SLUG}`, `ssh://git@/${FX_SLUG}`]) {
+    git(fx.repo, ["config", "remote.origin.url", url]);
+    assert.equal(libModelPolicy.normalizeRemoteSlug(url), null, url);
+    assert.equal(libModelPolicy.checkTrustedSource(iso.env, { policyRepo: fx.repo }).code, "INSTALL_SOURCE_INVALID", url);
+  }
+  git(fx.repo, ["config", "remote.origin.url", `https://a:SYNTH_a@${FX_SLUG}`]);
+  assert.equal(libModelPolicy.checkTrustedSource(iso.env, { policyRepo: fx.repo }).code, "SOURCE_OK");
+});
+
+check("FX-MP-050c RPL-608: a stored source that may hold password pieces is never printed; the message says how to register again", () => {
+  const fx = policyRepoFixture("stored-pieces", jsonText(basePolicy()));
+  git(fx.repo, ["config", "remote.origin.url", FX_URL]);
+  const iso = installIso("stored-pieces", { source: null });
+  fs.mkdirSync(iso.dir, { recursive: true });
+  // The second host has a dot, so a "looks like a hostname" rule would not catch it.
+  for (const stored of ["user/synth_a/synth_b", "first.last/synth_a/synth_b"]) {
+    fs.writeFileSync(path.join(iso.dir, "policy-source.json"), jsonText({ schema_version: 1, remote_url: stored, branch: "dev" }));
+    const mismatch = libModelPolicy.checkTrustedSource(iso.env, { policyRepo: fx.repo });
+    assert.equal(mismatch.code, "INSTALL_SOURCE_INVALID");
+    const conflict = libModelPolicy.resolveTrustedSource({ ...iso.env, [TRUSTED_ENV]: ENV_SOURCE }).error;
+    assert.equal(conflict.code, "SOURCE_CONFLICT");
+    for (const r of [mismatch, conflict]) {
+      assert.doesNotMatch(JSON.stringify(r), /synth_/i);
+      assert.match(JSON.stringify(r), /trust-source/);
+      assert.ok(JSON.stringify(r).includes(FX_SLUG), "the safe side of the comparison stays visible");
+    }
+  }
+  // Registering again replaces the stored value.
+  assert.equal(trustSource(iso.env, { remoteUrl: FX_URL, branch: "dev", isTTY: true, confirm: () => true }).code, "TRUSTED");
+  assert.equal(libModelPolicy.checkTrustedSource(iso.env, { policyRepo: fx.repo }).code, "SOURCE_OK");
+});
+
 check("FX-MP-051 RPL-414 F1: file source (registered by trust-source) installs; env value that conflicts with the file is refused in trust-source", () => {
   const fx = policyRepoFixture("install-file-source", jsonText(basePolicy({ policy_version: "v1", previous_version: null })));
   const iso = installIso("install-file-source", { source: null });
@@ -1820,7 +1880,7 @@ check("FX-MP-080 RPL-142: ohmyai models default reaches the same command", () =>
 });
 
 // ---------- RPL-502: cloud setup reads the approved commit, not the user's checkout ----------
-const CLOUD_FILES = ["scripts/cloud-setup-model-policy.sh", "scripts/model-policy.mjs", "scripts/lib/model-policy.mjs"];
+const CLOUD_FILES = ["scripts/cloud-setup-model-policy.sh", "scripts/model-policy.mjs", "scripts/lib/model-policy.mjs", "scripts/lib/remote-redaction.mjs"];
 const runCloudSetup = (iso, extra = {}, script = path.join(root, CLOUD_FILES[0])) =>
   spawnSync("bash", [script], { encoding: "utf8", env: { ...FIXTURE_GIT_ENV, ...iso.env, ...extra } });
 const approve = fx => ({ [APPROVED_ENV]: git(fx.repo, ["rev-parse", "refs/remotes/origin/dev"]) });
