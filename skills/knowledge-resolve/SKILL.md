@@ -25,6 +25,8 @@ ohmyai knowledge resolve --topic "인증 토큰" --repos shared-ai-architecture 
 ohmyai knowledge resolve --topic "배포" --offline --format text   # 네트워크 없이 로컬 기준
 ```
 
+본문 읽기(RPL-608): `ohmyai knowledge show <id> [--types ...] [--format text]`. 같은 판정을 거친 문서의 본문을 판정된 고정 커밋에서 읽는다. 경로 인자는 받지 않는다. 보이지 않는 문서는 본문 없이 사유와 종료 코드 1을 낸다.
+
 - `--topic`: 공백·쉼표로 나눈 키워드 중 하나라도 id·경로·제목·범위(부분 일치)나 본문 소제목(H1~H3, 코드 펜스 제외)에 맞으면 올라온다(넓게 매칭, 노이즈 허용. 누락을 피하는 것이 목적이다).
   - 소제목의 영문·숫자 키워드는 단어 경계에서만 맞는다(`resolve`는 `resolver`에 맞고, `auth`는 소제목 `Authority`에 안 맞는다).
   - 질문 전체 문장 대신 핵심 키워드 1~2개나 ID로 검색한다. 무관한 문서가 섞일 수 있으므로 결과의 제목·범위를 읽고 거른다.
@@ -61,13 +63,12 @@ coverage 상태(레포별, `ok`가 정상):
    - 검색어는 `검수 교훈`으로 고정한다. 교훈 문서는 type이 `history`라 기본 조회에 안 나온다. `--types`는 전체 교체이므로 네 개를 모두 적는다.
    - 다른 말(`반복 지적`, `fixture` 등)은 0건이 날 수 있다. 0건이면 `검수 교훈`으로 한 번 더 조회한다. 그래도 없으면 "기록 없음"이 아니라 "조회 결과 없음"으로 보고한다.
 2. 결과에서 `HIST-REVIEW-LESSONS`가 나온 레포(현재는 `harness-foundation-docs`)와 `coverage`의 커밋 SHA(7자리)를 기록한다. 이 레포·커밋을 아래 3·4의 기준으로 쓴다.
-3. 문서 저장소 상위 폴더(경로를 추측하지 않는다):
-   - `OHMYAI_DOCS_ROOT` 환경 변수가 있으면 그 값이다.
-   - 없으면 `command -v ohmyai`로 찾은 oh-my-ai 체크아웃의 상위 폴더다(기본값).
-   - 둘 중 무엇인지 확인하지 못하면 경로를 만들어 쓰지 말고 "문서 저장소 경로를 확인하지 못했다"고 보고한다.
-4. 본문: 조회 결과가 가리키는 커밋에서 읽는다. 로컬 체크아웃 파일은 뒤처질 수 있으니 쓰지 않는다. 브랜치 이름(main 등)을 가정하지 않는다.
-   `git -C <상위 폴더>/harness-foundation-docs show <SHA>:docs/history/review-lessons.md`
-   - 읽기 권한이 없어 본문을 못 읽으면 "문서는 있으나 내용을 읽지 못했다"고 답한다. 내용을 지어내지 않는다.
+3. 본문: `ohmyai knowledge show <id> --types spec,adr,decision,history --format text`로 읽는다(`<id>`는 1단계 결과의 id, 예: `HIST-REVIEW-LESSONS`).
+   - 저장소 폴더·경로를 셸로 추론하지 않는다(`OHMYAI_DOCS_ROOT`·`command -v` 기반 경로 조합 금지). `show`가 판정된 저장소·고정 커밋·경로를 머리에 보여 준다.
+   - 종료 1이면 출력의 사유를 그대로 보고한다(조회에서 보이지 않음·drift·저장소 실패·같은 id 중복). "기록 없음"이 아니다.
+   - 출력에 `잘림` 줄이 있으면 일부만 읽은 것이라고 보고한다.
+   - `(미확인)`이 붙으면 최신 원격과 대조하지 않은 로컬 기준이라고 표시한다.
+   - 본문을 읽지 못하면(git 읽기 실패) "문서는 있으나 내용을 읽지 못했다"고 답한다. 내용을 지어내지 않는다.
 - 교훈 문서가 `effective`라는 것은 문서가 유효하다는 뜻일 뿐 교훈이 검증됐다는 뜻이 아니다. 파일을 읽고 항목의 `상태:` 줄로 candidate와 verified를 구분한다.
 - candidate는 "확인해 볼 점"으로만 쓴다. 교훈과 spec·ADR이 다르면 spec·ADR이 우선한다.
 
